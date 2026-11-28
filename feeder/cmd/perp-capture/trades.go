@@ -24,6 +24,7 @@ func publicLighterTrades(raw []byte) ([]byte, error) {
 			BlockHeight     *uint64 `json:"block_height,omitempty"`
 			// Trade messages need not expose this transaction-scoped counter.
 			SequenceIndex *uint64 `json:"sequence_index,omitempty"`
+			TradeIndex    *uint64 `json:"trade_index,omitempty"`
 			MakerFee      *int64  `json:"maker_fee,omitempty"`
 			TakerFee      *int64  `json:"taker_fee,omitempty"`
 		} `json:"trades"`

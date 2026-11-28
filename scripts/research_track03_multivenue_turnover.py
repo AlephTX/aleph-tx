@@ -1835,16 +1835,19 @@ def run_duckdb_multivenue_eval(
             }
             rows = con.execute(
                 f"""
-                SELECT MIN(available_at_ms) AS ts_ms,
-                       arg_min(bid_px_f64, available_at_ms) AS bid_px,
-                       arg_min(CAST(bid_sz AS DOUBLE), available_at_ms) AS bid_sz,
-                       arg_min(ask_px_f64, available_at_ms) AS ask_px,
-                       arg_min(CAST(ask_sz AS DOUBLE), available_at_ms) AS ask_sz
+                SELECT available_at_ms AS ts_ms,
+                       bid_px_f64 AS bid_px,
+                       CAST(bid_sz AS DOUBLE) AS bid_sz,
+                       ask_px_f64 AS ask_px,
+                       CAST(ask_sz AS DOUBLE) AS ask_sz
                 FROM read_parquet({f_list_sql})
                 WHERE market = ?
                   AND tradable = true
                   AND bid_px_f64 > 0 AND ask_px_f64 > bid_px_f64
-                GROUP BY (available_at_ms // {int(bucket_ms)})
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY (available_at_ms // {int(bucket_ms)})
+                    ORDER BY available_at_ms ASC, sequence ASC
+                ) = 1
                 ORDER BY ts_ms ASC
                 """,
                 [market],

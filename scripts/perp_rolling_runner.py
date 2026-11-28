@@ -41,6 +41,106 @@ WINDOW_RE = re.compile(
 )
 
 
+def collect_chronyc_tracking(*, runner=subprocess.run, timeout_secs: float = 3.0) -> dict:
+    """Capture a best-effort `chronyc tracking` snapshot for per-window clock audit."""
+    captured_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        proc = runner(
+            ["chronyc", "tracking"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_secs,
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.SubprocessError, OSError) as exc:
+        return {"status": "unavailable", "captured_at_utc": captured_at, "error": type(exc).__name__}
+    if proc.returncode != 0:
+        return {
+            "status": "error",
+            "captured_at_utc": captured_at,
+            "returncode": proc.returncode,
+        }
+    parsed: dict[str, object] = {"status": "ok", "captured_at_utc": captured_at}
+    for line in proc.stdout.splitlines():
+        if ":" not in line:
+            continue
+        raw_key, raw_val = line.split(":", 1)
+        key = re.sub(r"[^a-z0-9]+", "_", raw_key.strip().lower()).strip("_")
+        val = raw_val.strip()
+        if key:
+            parsed[key] = val
+    return parsed
+
+
+def resolve_cgroup_cpu_stat_path(
+    *,
+    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> Path | None:
+    """Locate the cgroup v2 `cpu.stat` file for the current capture supervisor."""
+    if proc_cgroup_path.is_file():
+        try:
+            for line in proc_cgroup_path.read_text(encoding="utf-8").splitlines():
+                parts = line.split(":", 2)
+                if len(parts) == 3 and parts[0] == "0":
+                    rel = parts[2].strip().lstrip("/")
+                    candidate = cgroup_root / rel / "cpu.stat" if rel else cgroup_root / "cpu.stat"
+                    if candidate.is_file():
+                        return candidate
+        except OSError:
+            pass
+    fallback = cgroup_root / "cpu.stat"
+    return fallback if fallback.is_file() else None
+
+
+def collect_cgroup_cpu_stat(
+    cpu_stat_path: Path | None = None,
+    *,
+    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> dict:
+    """Read cgroup `cpu.stat` counters (`nr_throttled`, `throttled_usec`, etc.)."""
+    captured_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    target = cpu_stat_path or resolve_cgroup_cpu_stat_path(
+        proc_cgroup_path=proc_cgroup_path,
+        cgroup_root=cgroup_root,
+    )
+    if target is None or not target.is_file():
+        return {"status": "unavailable", "captured_at_utc": captured_at}
+    counters: dict[str, int] = {}
+    try:
+        for line in target.read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) == 2:
+                try:
+                    counters[parts[0]] = int(parts[1])
+                except ValueError:
+                    continue
+    except OSError as exc:
+        return {"status": "error", "captured_at_utc": captured_at, "error": type(exc).__name__}
+    return {
+        "status": "ok",
+        "captured_at_utc": captured_at,
+        "path": str(target),
+        "nr_throttled": counters.get("nr_throttled", 0),
+        "throttled_usec": counters.get("throttled_usec", 0),
+        "counters": counters,
+    }
+
+
+def compute_cpu_stat_delta(pre_stat: dict, post_stat: dict) -> dict | None:
+    """Compute per-window cgroup throttling deltas when both snapshots succeeded."""
+    if pre_stat.get("status") != "ok" or post_stat.get("status") != "ok":
+        return None
+    pre_c = pre_stat.get("counters") or {}
+    post_c = post_stat.get("counters") or {}
+    return {
+        "nr_throttled": max(0, int(post_c.get("nr_throttled", 0)) - int(pre_c.get("nr_throttled", 0))),
+        "throttled_usec": max(0, int(post_c.get("throttled_usec", 0)) - int(pre_c.get("throttled_usec", 0))),
+        "usage_usec": max(0, int(post_c.get("usage_usec", 0)) - int(pre_c.get("usage_usec", 0))),
+    }
+
+
 def _sha256_and_size(path: Path) -> tuple[str, int]:
     h = sha256()
     total = 0
@@ -217,6 +317,8 @@ def run_rolling_loop(
     evict_below_free_gib: float = 16.0,
     max_windows: int = 0,
     failure_backoff_secs: float = 3.0,
+    chronyc_fn=collect_chronyc_tracking,
+    cpu_stat_fn=collect_cgroup_cpu_stat,
 ) -> dict:
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", stream_name):
         raise ValueError(f"invalid stream_name: {stream_name!r}")
@@ -255,6 +357,7 @@ def run_rolling_loop(
 
     completed_windows: list[str] = []
     quarantined_windows: list[str] = []
+    health_snapshots: list[str] = []
 
     try:
         while not stop_requested:
@@ -269,6 +372,8 @@ def run_rolling_loop(
             campaign_id = f"{collector_region}-{stream_name}-{utc_stamp}-w{win_idx:02d}"
             partial_path = output_dir / f"{campaign_id}.ndjson.gz.partial"
             final_path = output_dir / f"{campaign_id}.ndjson.gz"
+            pre_chronyc = chronyc_fn()
+            pre_cpu = cpu_stat_fn()
 
             cmd = [
                 str(perp_capture_bin),
@@ -288,10 +393,29 @@ def run_rolling_loop(
             rc = active_proc.wait()
             active_proc = None
             ended_epoch = time.time()
+            post_chronyc = chronyc_fn()
+            post_cpu = cpu_stat_fn()
+            health_payload = {
+                "schema_version": 1,
+                "campaign_id": campaign_id,
+                "stream_name": stream_name,
+                "collector_region": collector_region,
+                "started_epoch": started_epoch,
+                "ended_epoch": ended_epoch,
+                "pre_chronyc_tracking": pre_chronyc,
+                "post_chronyc_tracking": post_chronyc,
+                "pre_cpu_stat": pre_cpu,
+                "post_cpu_stat": post_cpu,
+                "cpu_stat_delta": compute_cpu_stat_delta(pre_cpu, post_cpu),
+            }
 
             if rc == 0 and not stop_requested and partial_path.exists():
                 os.replace(partial_path, final_path)
                 completed_windows.append(final_path.name)
+                health_path = output_dir / f"{campaign_id}.window_health.json"
+                if not health_path.exists():
+                    write_immutable_json(health_path, health_payload)
+                    health_snapshots.append(health_path.name)
                 print(
                     f"[rolling:{stream_name}] sealed window w{win_idx:02d} -> {final_path.name}; spawning async Bronze shipper",
                     flush=True,
@@ -337,6 +461,10 @@ def run_rolling_loop(
             )
             if q_dest is not None:
                 quarantined_windows.append(q_dest.name)
+                health_path = quarantine_dir / f"{campaign_id}.window_health.json"
+                if not health_path.exists():
+                    write_immutable_json(health_path, health_payload)
+                    health_snapshots.append(health_path.name)
                 print(
                     f"[rolling:{stream_name}] quarantined {q_dest.name} (reason={reason})",
                     flush=True,
@@ -365,6 +493,7 @@ def run_rolling_loop(
         "quarantine_manifests_backfilled": backfilled,
         "completed_windows": completed_windows,
         "quarantined_windows": quarantined_windows,
+        "window_health_snapshots": health_snapshots,
     }
 
 

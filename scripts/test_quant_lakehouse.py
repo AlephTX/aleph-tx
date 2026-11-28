@@ -15,10 +15,14 @@ from archive_public_capture import ingest, records
 from quant_lakehouse import (
     WithheldBookScope,
     ZeroSizeTradeScope,
+    audit_same_ms_bbo_collisions,
     build_duckdb_lakehouse,
     bundle_directory_tar,
+    deterministic_bbo_bucket_sql,
     evict_local_capture,
+    generate_duckdb_sql,
     normalize_capture,
+    repair_window_lakehouse,
     seal_bronze_capture,
     seal_bronze_segment_chain,
     unpack_bundle_tar,
@@ -1400,6 +1404,276 @@ class QuantLakehouseTests(unittest.TestCase):
         self.assertFalse(bbos[5]["tradable"])
 
         build_duckdb_lakehouse(silver_dir, self.root / "hl_pq", self.root / "hl.duckdb")
+
+    def test_arcus_funding_and_ctx_normalization_and_sql(self) -> None:
+        row = self._timed_row
+        rows = [
+            row(1, "collector", "start", 0),
+            row(
+                2,
+                "arcus",
+                "message",
+                10,
+                market="NVDA-USD",
+                payload={
+                    "type": "channel_data",
+                    "channel": "funding_and_ctx",
+                    "id": "NVDA-USD",
+                    "contents": {
+                        "ctxKind": "market_ctx",
+                        "oraclePrice": "135.50",
+                        "markPrice": "135.62",
+                        "fundingRate": "0.000125",
+                        "nextFundingAt": self.t0 + 3_600_000,
+                    },
+                },
+            ),
+            row(
+                3,
+                "arcus",
+                "message",
+                20,
+                market="NVDA-USD",
+                payload={
+                    "type": "subscribed",
+                    "channel": "funding_and_ctx",
+                    "id": "NVDA-USD",
+                    "contents": {
+                        "ctxKind": "hourly_funding_history",
+                        "fundingRates": [
+                            {"time": (self.t0 - 1_800_000) * 1_000, "fundingRate": "0.000100"},
+                            {"time": self.t0, "fundingRate": "-0.000050"},
+                        ],
+                    },
+                },
+            ),
+            row(4, "collector", "end", 30),
+        ]
+        capture = self._write_gz_capture("arcus-funding-ctx.ndjson.gz", rows)
+        silver_dir = self.root / "arcus_ctx_silver"
+        silver = normalize_capture(
+            capture,
+            silver_dir,
+            campaign_id="arcus-ctx-test",
+            collector_region="tokyo",
+            precise_times=True,
+        )
+        self.assertEqual(silver["tables"]["funding_and_ctx"]["rows"], 3)
+        ctx_rows = _read_gz_ndjson(silver_dir / "funding_and_ctx.ndjson.gz")
+        self.assertEqual(ctx_rows[0]["ctx_kind"], "market_ctx")
+        self.assertEqual(ctx_rows[0]["venue"], "arcus")
+        self.assertEqual(ctx_rows[0]["domain"], "mainnet")
+        self.assertEqual(ctx_rows[0]["oracle_px"], "135.5")
+        self.assertEqual(ctx_rows[0]["mark_px"], "135.62")
+        self.assertEqual(ctx_rows[0]["funding_rate_raw"], "0.000125")
+        self.assertEqual(ctx_rows[0]["funding_rate_bps"], "1.25")
+        self.assertEqual(ctx_rows[0]["funding_slot_ms"], self.t0 + 3_600_000)
+
+        self.assertEqual(ctx_rows[1]["ctx_kind"], "hourly_funding_history")
+        self.assertEqual(ctx_rows[1]["source_time_ms"], self.t0 - 1_800_000)
+        self.assertEqual(ctx_rows[1]["funding_rate_bps"], "1")
+        self.assertEqual(ctx_rows[2]["ctx_kind"], "hourly_funding_history")
+        self.assertEqual(ctx_rows[2]["source_time_ms"], self.t0)
+        self.assertEqual(ctx_rows[2]["funding_rate_bps"], "-0.5")
+
+        sql_text = generate_duckdb_sql(silver_dir, self.root / "arcus_ctx_pq")
+        self.assertIn("CAST(trade_index AS BIGINT) AS trade_index", sql_text)
+        self.assertIn("ORDER BY venue, domain, market, available_at_ms, sequence, trade_index", sql_text)
+        duck = build_duckdb_lakehouse(silver_dir, self.root / "arcus_ctx_pq", self.root / "arcus_ctx.duckdb")
+        if duck["engine"] == "python_duckdb":
+            self.assertEqual(duck["table_rows"]["funding_and_ctx"], 3)
+
+    def test_trade_index_persists_explicit_and_fallback_ordering(self) -> None:
+        row = self._timed_row
+        rows = [
+            row(1, "collector", "start", 0),
+            row(
+                2,
+                "arcus_trades",
+                "subscribed",
+                5,
+                market="BTC-USD",
+                payload={"type": "subscribed", "channel": "trades", "id": "BTC-USD", "contents": []},
+            ),
+            row(
+                3,
+                "arcus_trades",
+                "message",
+                10,
+                market="BTC-USD",
+                payload={
+                    "type": "channel_data",
+                    "channel": "trades",
+                    "id": "BTC-USD",
+                    "contents": [
+                        {
+                            "marketDisplayName": "BTC-USD",
+                            "tradeId": "t-a1",
+                            "side": "BUY",
+                            "price": "70000.0",
+                            "size": "0.1",
+                            "timestamp": (self.t0 + 10) * 1000,
+                            "tradeIndex": 7,
+                        },
+                        {
+                            "marketDisplayName": "BTC-USD",
+                            "tradeId": "t-a2",
+                            "side": "SELL",
+                            "price": "70001.0",
+                            "size": "0.2",
+                            "timestamp": (self.t0 + 10) * 1000,
+                        },
+                    ],
+                },
+            ),
+            row(
+                4,
+                "lighter_trades",
+                "message",
+                15,
+                market="0",
+                payload={"channel": "trade:0", "type": "subscribed/trade", "trades": []},
+            ),
+            row(
+                5,
+                "lighter_trades",
+                "message",
+                20,
+                market="0",
+                payload={
+                    "channel": "trade:0",
+                    "type": "update/trade",
+                    "trades": [
+                        {
+                            "market_id": 0,
+                            "trade_id": 9001,
+                            "is_maker_ask": True,
+                            "price": "3000.5",
+                            "size": "1.0",
+                            "timestamp": self.t0 + 20,
+                            "trade_index": 42,
+                        },
+                        {
+                            "market_id": 0,
+                            "trade_id": 9002,
+                            "is_maker_ask": False,
+                            "price": "3000.0",
+                            "size": "0.5",
+                            "timestamp": self.t0 + 20,
+                        },
+                    ],
+                },
+            ),
+            row(6, "collector", "end", 30),
+        ]
+        capture = self._write_gz_capture("trades-idx.ndjson.gz", rows)
+        silver_dir = self.root / "trades_idx_silver"
+        normalize_capture(
+            capture,
+            silver_dir,
+            campaign_id="trades-idx-test",
+            collector_region="tokyo",
+            precise_times=True,
+        )
+        trades = _read_gz_ndjson(silver_dir / "public_trades.ndjson.gz")
+        self.assertEqual([t["trade_id"] for t in trades], ["t-a1", "t-a2", "9001", "9002"])
+        self.assertEqual([t["trade_index"] for t in trades], [7, 1, 42, 1])
+
+    def test_w29_same_ms_collision_audit_deterministic_sql_and_repair_cli(self) -> None:
+        row = self._timed_row
+        # Place two tradable BBO updates in the same millisecond (avail_ms = self.t0 + 10 + 1)
+        # via identical offset_ms=10 and advancing sub-ms avail_sub_ns timestamps.
+        rows = [
+            row(1, "collector", "start", 0),
+            row(
+                2,
+                "hyperliquid",
+                "message",
+                10,
+                avail_sub_ns=100_000,
+                market="BTC",
+                payload={
+                    "channel": "bbo",
+                    "data": {
+                        "coin": "BTC",
+                        "time": self.t0 + 10,
+                        "bbo": [{"px": "100.0", "sz": "2.0", "n": 1}, {"px": "100.2", "sz": "3.0", "n": 1}],
+                    },
+                },
+            ),
+            row(
+                3,
+                "hyperliquid",
+                "message",
+                10,
+                avail_sub_ns=400_000,
+                market="BTC",
+                payload={
+                    "channel": "bbo",
+                    "data": {
+                        "coin": "BTC",
+                        "time": self.t0 + 10,
+                        "bbo": [{"px": "101.0", "sz": "4.0", "n": 1}, {"px": "101.2", "sz": "5.0", "n": 1}],
+                    },
+                },
+            ),
+            row(4, "collector", "end", 300),
+        ]
+        capture = self._write_gz_capture("w29-collision.ndjson.gz", rows)
+        sql_preview = deterministic_bbo_bucket_sql("read_parquet(['x.parquet'])", bucket_ms=250)
+        self.assertNotIn("arg_min(", sql_preview)
+        self.assertIn("QUALIFY ROW_NUMBER() OVER", sql_preview)
+        self.assertIn("ORDER BY available_at_ms ASC, sequence ASC", sql_preview)
+
+        staging = self.root / "w29_repair_silver"
+        receipt = repair_window_lakehouse(
+            capture,
+            staging_dir=staging,
+            campaign_id="tokyo-crypto-20261128T000000Z-w29",
+            collector_region="tokyo",
+            precise_times=True,
+            bucket_ms=250,
+            parquet_root=self.root / "w29_pq",
+            db_path=self.root / "w29.duckdb",
+            require_duckdb=False,
+        )
+        self.assertEqual(receipt["artifact_kind"], "silver_window_repair_receipt")
+        self.assertTrue(receipt["trade_index_persisted"])
+        audit = receipt["same_ms_bbo_audit"]
+        self.assertEqual(audit["tradable_rows_scanned"], 2)
+        self.assertEqual(audit["same_ms_collision_buckets"], 1)
+        self.assertEqual(audit["same_ms_divergent_quote_buckets"], 1)
+        self.assertEqual(audit["deterministic_order_key"], ["available_at_ms", "sequence"])
+        self.assertTrue((staging / "repair_manifest.json").exists())
+
+        # Verify standalone audit helper and CLI entrypoint (`repair-window`).
+        direct_audit = audit_same_ms_bbo_collisions(staging / "bbo_quotes.ndjson.gz", bucket_ms=250)
+        self.assertEqual(direct_audit, audit)
+
+        cli_staging = self.root / "w29_repair_cli_silver"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).with_name("quant_lakehouse.py")),
+                "repair-window",
+                str(capture),
+                "--staging-dir",
+                str(cli_staging),
+                "--campaign-id",
+                "tokyo-crypto-20261128T000000Z-w29",
+                "--collector-region",
+                "tokyo",
+                "--precise-times",
+                "--bucket-ms",
+                "250",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        cli_receipt = json.loads(proc.stdout)
+        self.assertEqual(cli_receipt["same_ms_bbo_audit"], audit)
+        self.assertTrue((cli_staging / "repair_manifest.json").exists())
 
 
 if __name__ == "__main__":

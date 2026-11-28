@@ -8,7 +8,6 @@ Type=simple
 User=aleph-tx
 Group=aleph-tx
 Nice=10
-CPUQuota=35%
 Environment="RCLONE_CONFIG=/etc/aleph-tx/rclone.conf"
 Environment="ALEPH_PUBLIC_BRONZE_REMOTE="
 EnvironmentFile=-/etc/aleph-tx/flywheel.env

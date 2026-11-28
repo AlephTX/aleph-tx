@@ -110,14 +110,18 @@ def load_bucket_rows(con, files: Sequence[str], market: str, step_ms: int):
     ).fetchone()
     cols = con.execute(
         f"""
-        SELECT available_at_ms // {int(step_ms)} AS b,
-               arg_max(bid_px_f64, available_at_ms) AS bid,
-               arg_max(ask_px_f64, available_at_ms) AS ask,
-               arg_max(CAST(bid_sz AS DOUBLE), available_at_ms) AS bsz,
-               arg_max(CAST(ask_sz AS DOUBLE), available_at_ms) AS asz
+        SELECT (available_at_ms // {int(step_ms)}) AS b,
+               bid_px_f64 AS bid,
+               ask_px_f64 AS ask,
+               CAST(bid_sz AS DOUBLE) AS bsz,
+               CAST(ask_sz AS DOUBLE) AS asz
         FROM read_parquet({src})
         WHERE market = ? AND tradable AND bid_px_f64 > 0 AND ask_px_f64 > bid_px_f64
-        GROUP BY 1 ORDER BY 1
+        QUALIFY ROW_NUMBER() OVER (
+            PARTITION BY (available_at_ms // {int(step_ms)})
+            ORDER BY available_at_ms DESC, sequence DESC
+        ) = 1
+        ORDER BY 1
         """,
         [market],
     ).fetchnumpy()

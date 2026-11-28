@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -214,6 +215,9 @@ func TestHyperliquidWebSocketReaderLoopEndToEnd(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if snap, ok := matrix.ReadBBO(ExchangeTradeXYZ, 1003); ok && snap.BidPrice == 145.03 {
+			if snap.FeederReceiptNs == 0 {
+				t.Fatal("expected non-zero FeederReceiptNs from HL bbo channel")
+			}
 			if _, dok := depth.ReadDepth(1003, ExchangeTradeXYZ); !dok {
 				t.Fatal("expected HL depth populated from WS loop")
 			}
@@ -227,6 +231,78 @@ func TestHyperliquidWebSocketReaderLoopEndToEnd(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("timed out waiting for HL WS BBO")
+}
+
+func TestHyperliquidBBOSubscriptionWireRequestAndReceiptTimestamp(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("ALEPH_SHM_DIR", tmp)
+	matrix, err := shm.NewMatrix("hl-bbo-sub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer matrix.Close()
+
+	var gotL2Sub, gotBBOSub atomic.Bool
+	tsMs := time.Now().UnixMilli()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		for range 2 {
+			var sub struct {
+				Method       string         `json:"method"`
+				Subscription map[string]any `json:"subscription"`
+			}
+			if wsjson.Read(r.Context(), c, &sub) != nil {
+				return
+			}
+			if sub.Method == "subscribe" && sub.Subscription["coin"] == "BTC" {
+				switch sub.Subscription["type"] {
+				case "l2Book":
+					gotL2Sub.Store(true)
+				case "bbo":
+					gotBBOSub.Store(true)
+				}
+			}
+		}
+		_ = c.Write(r.Context(), websocket.MessageText, []byte(fmt.Sprintf(`{"channel":"bbo","data":{"coin":"BTC","time":%d,"bbo":[{"px":"90000.5","sz":"1.2","n":1},{"px":"90001.5","sz":"0.8","n":1}]}}`, tsMs)))
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	withTestSymbolRegistry(t, map[string]uint16{"BTC": SymbolBTCPERP})
+	hl := NewHyperliquidWithDepth(config.ExchangeConfig{
+		Enabled:    true,
+		WSURL:      "ws" + strings.TrimPrefix(srv.URL, "http"),
+		Symbols:    map[string]string{"BTC": "BTC"},
+		BBOChannel: true,
+	}, matrix, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- hl.connect(ctx, make(map[hlTarget]int64), make(map[hlTarget]int64))
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if snap, ok := matrix.ReadBBO(ExchangeHyperliquid, SymbolBTCPERP); ok && snap.BidPrice == 90000.5 {
+			if !gotL2Sub.Load() || !gotBBOSub.Load() {
+				t.Fatalf("missing expected subscriptions: l2=%v bbo=%v", gotL2Sub.Load(), gotBBOSub.Load())
+			}
+			if snap.FeederReceiptNs == 0 {
+				t.Fatal("expected ABI v2 FeederReceiptNs populated by HL bbo handler")
+			}
+			cancel()
+			<-done
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for HL bbo subscription update")
 }
 
 func BenchmarkHyperliquidL2Book20Levels(b *testing.B) {

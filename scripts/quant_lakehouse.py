@@ -1006,6 +1006,86 @@ def normalize_capture(
                 arcus_chan = None
                 if raw_source == "arcus":
                     arcus_chan = payload.get("channel")
+                    if arcus_chan == "funding_and_ctx":
+                        if payload.get("type") not in ("subscribed", "channel_data", "message"):
+                            continue
+                        contents = payload.get("contents")
+                        mkt = payload.get("id") or market or ""
+                        if not isinstance(contents, dict) or not mkt:
+                            continue
+                        venue, domain = classify_venue_domain(raw_source, mkt)
+                        ctx_kind = contents.get("ctxKind")
+                        if ctx_kind == "market_ctx":
+                            raw_oracle = contents.get("oraclePrice") or contents.get("indexPrice")
+                            raw_mark = contents.get("markPrice")
+                            oracle_dec = parse_positive_dec(raw_oracle) if raw_oracle else None
+                            mark_dec = parse_positive_dec(raw_mark) if raw_mark else None
+                            raw_rate = contents.get("fundingRate") if contents.get("fundingRate") not in (None, "") else contents.get("nextFundingRate")
+                            rate_dec = Decimal(str(raw_rate)) if raw_rate not in (None, "") else None
+                            rate_bps = rate_dec * Decimal("10000") if rate_dec is not None else None
+                            next_at = contents.get("nextFundingAt")
+                            slot_ms = (int(next_at) // 1_000 if int(next_at) >= 10**14 else int(next_at)) if next_at is not None else None
+                            emit(
+                                "funding_and_ctx",
+                                {
+                                    "campaign_id": campaign_id,
+                                    "collector_region": collector_region,
+                                    "utc_date": utc_date_str(avail_ms),
+                                    "venue": venue,
+                                    "domain": domain,
+                                    "raw_source": raw_source,
+                                    "market": mkt,
+                                    "ctx_kind": "market_ctx",
+                                    "sequence": seq,
+                                    "available_at_ms": avail_ms,
+                                    "received_at_ms": received_ms,
+                                    "source_time_ms": None,
+                                    "funding_slot_ms": slot_ms,
+                                    "oracle_px": format_dec(oracle_dec) if oracle_dec is not None else None,
+                                    "mark_px": format_dec(mark_dec) if mark_dec is not None else None,
+                                    "funding_rate_raw": format_dec(rate_dec) if rate_dec is not None else None,
+                                    "funding_rate_bps": format_dec(rate_bps) if rate_bps is not None else None,
+                                    "oracle_px_f64": float(oracle_dec) if oracle_dec is not None else None,
+                                    "mark_px_f64": float(mark_dec) if mark_dec is not None else None,
+                                    "funding_rate_bps_f64": float(rate_bps) if rate_bps is not None else None,
+                                },
+                            )
+                        elif ctx_kind == "hourly_funding_history":
+                            raw_rates = contents.get("fundingRates")
+                            if isinstance(raw_rates, dict):
+                                raw_rates = raw_rates.get("fundingRates")
+                            for point in raw_rates or []:
+                                raw_t = int(point["time"])
+                                stamp_ms = raw_t // 1_000 if raw_t >= 10**14 else raw_t
+                                slot_ms = (stamp_ms // 3_600_000) * 3_600_000
+                                rate_dec = Decimal(str(point["fundingRate"]))
+                                rate_bps = rate_dec * Decimal("10000")
+                                emit(
+                                    "funding_and_ctx",
+                                    {
+                                        "campaign_id": campaign_id,
+                                        "collector_region": collector_region,
+                                        "utc_date": utc_date_str(avail_ms),
+                                        "venue": venue,
+                                        "domain": domain,
+                                        "raw_source": raw_source,
+                                        "market": mkt,
+                                        "ctx_kind": "hourly_funding_history",
+                                        "sequence": seq,
+                                        "available_at_ms": avail_ms,
+                                        "received_at_ms": received_ms,
+                                        "source_time_ms": stamp_ms,
+                                        "funding_slot_ms": slot_ms,
+                                        "oracle_px": None,
+                                        "mark_px": None,
+                                        "funding_rate_raw": format_dec(rate_dec),
+                                        "funding_rate_bps": format_dec(rate_bps),
+                                        "oracle_px_f64": None,
+                                        "mark_px_f64": None,
+                                        "funding_rate_bps_f64": float(rate_bps),
+                                    },
+                                )
+                        continue
                     if arcus_chan not in ("l2Orderbook", "bbo") or payload.get("type") not in ("subscribed", "channel_data", "message"):
                         continue
                     book_body = payload.get("contents")
@@ -1464,7 +1544,7 @@ def normalize_capture(
                     if payload.get("channel") != "trades" or payload.get("id") != mkt:
                         raise ValueError(f"invalid Arcus trade channel or market envelope on {mkt}")
                     seen = trade_seen.setdefault((raw_source, mkt), {})
-                    for trd in payload.get("contents") or []:
+                    for trade_idx, trd in enumerate(payload.get("contents") or []):
                         if trd.get("marketDisplayName") != mkt:
                             continue
                         tid = str(trd["tradeId"])
@@ -1481,6 +1561,7 @@ def normalize_capture(
                                 raise ValueError("conflicting duplicate Arcus trade")
                             continue
                         seen[tid] = dedup_val
+                        explicit_idx = trd.get("tradeIndex")
                         emit(
                             "public_trades",
                             {
@@ -1492,6 +1573,7 @@ def normalize_capture(
                                 "raw_source": raw_source,
                                 "market": mkt,
                                 "sequence": seq,
+                                "trade_index": int(explicit_idx) if explicit_idx is not None else trade_idx,
                                 "available_at_ms": avail_ms,
                                 "received_at_ms": received_ms,
                                 "source_time_ms": stamp,
@@ -1518,7 +1600,7 @@ def normalize_capture(
                     if online_since is None:
                         raise ValueError(f"Hyperliquid trade batch received before subscription ack on {mkt}")
                     seen = trade_seen.setdefault((raw_source, mkt), {})
-                    for trd in payload.get("data", []):
+                    for trade_idx, trd in enumerate(payload.get("data", [])):
                         if trd.get("coin") != mkt:
                             continue
                         tid = str(trd["tid"])
@@ -1546,6 +1628,7 @@ def normalize_capture(
                                 "raw_source": raw_source,
                                 "market": mkt,
                                 "sequence": seq,
+                                "trade_index": trade_idx,
                                 "available_at_ms": avail_ms,
                                 "received_at_ms": received_ms,
                                 "source_time_ms": stamp,
@@ -1575,7 +1658,7 @@ def normalize_capture(
                     if online_since is None:
                         raise ValueError(f"Extended trade received before subscription snapshot on {mkt}")
                     seen = trade_seen.setdefault((raw_source, mkt), {})
-                    for trd in payload.get("data", []):
+                    for trade_idx, trd in enumerate(payload.get("data", [])):
                         if trd.get("m") != mkt or trd.get("tT") != "TRADE":
                             continue
                         tid = str(trd["i"])
@@ -1602,6 +1685,7 @@ def normalize_capture(
                                 "raw_source": raw_source,
                                 "market": mkt,
                                 "sequence": seq,
+                                "trade_index": trade_idx,
                                 "available_at_ms": avail_ms,
                                 "received_at_ms": received_ms,
                                 "source_time_ms": stamp,
@@ -1635,7 +1719,7 @@ def normalize_capture(
                         raise ValueError(f"Lighter trade received before subscribed/trade on {mkt}")
                     seen = trade_seen.setdefault((raw_source, mkt), {})
                     fee_ver = payload.get("fee_fields_version")
-                    for trd in payload.get("trades") or []:
+                    for trade_idx, trd in enumerate(payload.get("trades") or []):
                         if str(trd.get("market_id")) != mkt or type(trd.get("is_maker_ask")) is not bool:
                             continue
                         tid = str(trd["trade_id"])
@@ -1661,6 +1745,7 @@ def normalize_capture(
                         # Keep identities in the duplicate check even for omitted observations.
                         if is_sub or sz_dec == 0:
                             continue
+                        explicit_idx = trd.get("trade_index")
                         emit(
                             "public_trades",
                             {
@@ -1672,6 +1757,7 @@ def normalize_capture(
                                 "raw_source": raw_source,
                                 "market": mkt,
                                 "sequence": seq,
+                                "trade_index": int(explicit_idx) if explicit_idx is not None else trade_idx,
                                 "available_at_ms": avail_ms,
                                 "received_at_ms": received_ms,
                                 "source_time_ms": stamp,
@@ -1816,6 +1902,7 @@ COPY (
         CAST(raw_source AS VARCHAR) AS raw_source,
         CAST(market AS VARCHAR) AS market,
         CAST(sequence AS BIGINT) AS sequence,
+        CAST(trade_index AS BIGINT) AS trade_index,
         CAST(available_at_ms AS BIGINT) AS available_at_ms,
         CAST(received_at_ms AS BIGINT) AS received_at_ms,
         CAST(source_time_ms AS BIGINT) AS source_time_ms,
@@ -1835,14 +1922,14 @@ COPY (
     FROM read_json('{trd_src}', format='newline_delimited', columns={{
         campaign_id: 'VARCHAR', collector_region: 'VARCHAR', utc_date: 'VARCHAR',
         venue: 'VARCHAR', domain: 'VARCHAR', raw_source: 'VARCHAR', market: 'VARCHAR',
-        sequence: 'BIGINT', available_at_ms: 'BIGINT', received_at_ms: 'BIGINT',
+        sequence: 'BIGINT', trade_index: 'BIGINT', available_at_ms: 'BIGINT', received_at_ms: 'BIGINT',
         source_time_ms: 'BIGINT', trade_id: 'VARCHAR', aggressor_side: 'VARCHAR',
         price: 'VARCHAR', size: 'VARCHAR', price_f64: 'DOUBLE', size_f64: 'DOUBLE',
         notional_f64: 'DOUBLE', is_zero_price_transfer: 'BOOLEAN',
         fee_fields_version: 'INTEGER', maker_fee_raw: 'BIGINT', taker_fee_raw: 'BIGINT',
         transaction_time_us: 'BIGINT', block_height: 'BIGINT'
     }})
-    ORDER BY venue, domain, market, available_at_ms, sequence
+    ORDER BY venue, domain, market, available_at_ms, sequence, trade_index
 ) TO '{trd_dst}' (
     FORMAT PARQUET,
     PARTITION_BY (collector_region, venue, utc_date, campaign_id),
@@ -1901,6 +1988,7 @@ COPY (
         CAST(raw_source AS VARCHAR) AS raw_source,
         CAST(market AS VARCHAR) AS market,
         CAST(sequence AS BIGINT) AS sequence,
+        CAST(trade_index AS BIGINT) AS trade_index,
         CAST(available_at_ms AS BIGINT) AS available_at_ms,
         CAST(received_at_ms AS BIGINT) AS received_at_ms,
         CAST(request_sent_at_ms AS BIGINT) AS request_sent_at_ms,
@@ -2042,6 +2130,125 @@ def build_duckdb_lakehouse(
             if key in manifest:
                 result[key] = manifest[key]
     return result
+
+
+def deterministic_bbo_bucket_sql(
+    src_expr: str,
+    *,
+    bucket_ms: int = 250,
+    where_clause: str = "tradable = true AND bid_px_f64 > 0 AND ask_px_f64 > bid_px_f64",
+    per_market: bool = True,
+) -> str:
+    """Build tear-free first-in-bucket BBO SQL ordered deterministically by (available_at_ms, sequence)."""
+    part = "market, (available_at_ms // {b})".format(b=int(bucket_ms)) if per_market else f"(available_at_ms // {int(bucket_ms)})"
+    cols = "market, available_at_ms AS ts_ms" if per_market else "available_at_ms AS ts_ms"
+    order = "market ASC, ts_ms ASC" if per_market else "ts_ms ASC"
+    return f"""
+        SELECT {cols},
+               bid_px_f64 AS bid_px,
+               CAST(bid_sz AS DOUBLE) AS bid_sz,
+               ask_px_f64 AS ask_px,
+               CAST(ask_sz AS DOUBLE) AS ask_sz
+        FROM {src_expr}
+        WHERE {where_clause}
+        QUALIFY ROW_NUMBER() OVER (
+            PARTITION BY {part}
+            ORDER BY available_at_ms ASC, sequence ASC
+        ) = 1
+        ORDER BY {order}
+    """
+
+
+def audit_same_ms_bbo_collisions(bbo_ndjson_gz: Path, *, bucket_ms: int = 250) -> dict:
+    """Count buckets where multiple tradable rows share the minimum available_at_ms (W29 tear vector)."""
+    resolved = reject_unsafe_path(bbo_ndjson_gz)
+    if bucket_ms <= 0:
+        raise ValueError("bucket_ms must be positive")
+    first_by_bucket: dict[tuple[str, str, str, int], tuple[int, int, str, str, str, str]] = {}
+    same_ms_ties: dict[tuple[str, str, str, int], int] = {}
+    divergent_ties: set[tuple[str, str, str, int]] = set()
+    rows_scanned = 0
+    with gzip.open(resolved, "rt", encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if not row.get("tradable"):
+                continue
+            rows_scanned += 1
+            avail_ms = int(row["available_at_ms"])
+            seq = int(row["sequence"])
+            key = (str(row["venue"]), str(row["domain"]), str(row["market"]), avail_ms // bucket_ms)
+            quote_sig = (str(row.get("bid_px")), str(row.get("bid_sz")), str(row.get("ask_px")), str(row.get("ask_sz")))
+            prev = first_by_bucket.get(key)
+            if prev is None:
+                first_by_bucket[key] = (avail_ms, seq, *quote_sig)
+                continue
+            prev_ms, prev_seq, *prev_sig = prev
+            if avail_ms < prev_ms:
+                first_by_bucket[key] = (avail_ms, seq, *quote_sig)
+                same_ms_ties.pop(key, None)
+                divergent_ties.discard(key)
+            elif avail_ms == prev_ms:
+                same_ms_ties[key] = same_ms_ties.get(key, 1) + 1
+                if tuple(prev_sig) != quote_sig:
+                    divergent_ties.add(key)
+                if seq < prev_seq:
+                    first_by_bucket[key] = (avail_ms, seq, *quote_sig)
+    return {
+        "bucket_ms": bucket_ms,
+        "tradable_rows_scanned": rows_scanned,
+        "total_buckets": len(first_by_bucket),
+        "same_ms_collision_buckets": len(same_ms_ties),
+        "same_ms_divergent_quote_buckets": len(divergent_ties),
+        "deterministic_order_key": ["available_at_ms", "sequence"],
+    }
+
+
+def repair_window_lakehouse(
+    capture_input: Path,
+    *,
+    staging_dir: Path,
+    campaign_id: str,
+    collector_region: str,
+    precise_times: bool = True,
+    bucket_ms: int = 250,
+    parquet_root: Path | None = None,
+    db_path: Path | None = None,
+    require_duckdb: bool = False,
+) -> dict:
+    """Cleanly re-normalize a window (e.g. W29) with trade_index and tear-free (available_at_ms, sequence) audit."""
+    silver = normalize_capture(
+        capture_input,
+        staging_dir,
+        campaign_id=campaign_id,
+        collector_region=collector_region,
+        precise_times=precise_times,
+    )
+    collision_audit = audit_same_ms_bbo_collisions(
+        staging_dir / "bbo_quotes.ndjson.gz",
+        bucket_ms=bucket_ms,
+    )
+    duck_receipt = None
+    if parquet_root is not None and db_path is not None:
+        duck_receipt = build_duckdb_lakehouse(
+            staging_dir,
+            parquet_root,
+            db_path,
+            require_duckdb=require_duckdb,
+        )
+    receipt = {
+        "schema_version": 1,
+        "artifact_kind": "silver_window_repair_receipt",
+        "campaign_id": campaign_id,
+        "collector_region": collector_region,
+        "trade_index_persisted": True,
+        "silver_manifest_tables": silver["tables"],
+        "same_ms_bbo_audit": collision_audit,
+        "duckdb_build": duck_receipt,
+    }
+    write_immutable_json(staging_dir / "repair_manifest.json", receipt)
+    return receipt
 
 
 def bundle_directory_tar(source_dir: Path, bundle_out: Path, *, campaign_id: str) -> dict:
@@ -2202,6 +2409,17 @@ def main() -> None:
     p_chain.add_argument("--split-role", choices=VALID_ROLES, required=True)
     p_chain.add_argument("--manifest-out", type=Path, required=True)
 
+    p_rep = sub.add_parser("repair-window", help="Re-normalize a window (e.g. W29) with trade_index and tear-free ordering audit")
+    p_rep.add_argument("input", type=Path)
+    p_rep.add_argument("--staging-dir", type=Path, required=True)
+    p_rep.add_argument("--campaign-id", required=True)
+    p_rep.add_argument("--collector-region", choices=VALID_REGIONS, required=True)
+    p_rep.add_argument("--precise-times", action="store_true")
+    p_rep.add_argument("--bucket-ms", type=int, default=250)
+    p_rep.add_argument("--parquet-root", type=Path)
+    p_rep.add_argument("--db-path", type=Path)
+    p_rep.add_argument("--require-duckdb", action="store_true")
+
     args = parser.parse_args()
     if args.command == "seal-bronze":
         result = seal_bronze_capture(
@@ -2261,6 +2479,18 @@ def main() -> None:
         )
     elif args.command == "bundle-parquet":
         result = bundle_directory_tar(args.source_dir, args.bundle_out, campaign_id=args.campaign_id)
+    elif args.command == "repair-window":
+        result = repair_window_lakehouse(
+            args.input,
+            staging_dir=args.staging_dir,
+            campaign_id=args.campaign_id,
+            collector_region=args.collector_region,
+            precise_times=args.precise_times,
+            bucket_ms=args.bucket_ms,
+            parquet_root=args.parquet_root,
+            db_path=args.db_path,
+            require_duckdb=args.require_duckdb,
+        )
     else:
         result = unpack_bundle_tar(args.bundle, args.manifest, args.target_dir)
 
