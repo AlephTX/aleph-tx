@@ -1,0 +1,437 @@
+//! WP3 anti-orphan single-leg recovery guardrails, hedge-leg fee selection,
+//! and implementation-shortfall breakdown logging.
+
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use serde::{Deserialize, Serialize};
+
+/// Venue identifier for two-leg basis execution ordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BasisVenue {
+    Arcus,
+    Hyperliquid,
+}
+
+/// Ordered leg plan preferring to keep Arcus off the urgent taker hedge leg.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LegOrderPlan {
+    pub first_leg: BasisVenue,
+    pub hedge_leg: BasisVenue,
+    pub first_leg_is_buy: bool,
+    pub hedge_leg_is_buy: bool,
+    pub hedge_fee_bps: f64,
+    pub avoided_arcus_taker_on_hedge: bool,
+    pub rationale: String,
+}
+
+/// Choose first-leg vs hedge-leg ordering so the urgent hedge leg prefers avoiding
+/// Arcus's 2.25 bp taker fee unless fees reverse that preference.
+pub fn select_first_and_hedge_legs(
+    direction_arcus_buy: bool,
+    arcus_taker_fee_bps: f64,
+    hl_taker_fee_bps: f64,
+    prefer_avoid_arcus_taker_on_hedge: bool,
+) -> LegOrderPlan {
+    let hedge_on_hl =
+        if prefer_avoid_arcus_taker_on_hedge && hl_taker_fee_bps <= arcus_taker_fee_bps {
+            true
+        } else {
+            hl_taker_fee_bps < arcus_taker_fee_bps
+        };
+    if hedge_on_hl {
+        LegOrderPlan {
+            first_leg: BasisVenue::Arcus,
+            hedge_leg: BasisVenue::Hyperliquid,
+            first_leg_is_buy: direction_arcus_buy,
+            hedge_leg_is_buy: !direction_arcus_buy,
+            hedge_fee_bps: hl_taker_fee_bps,
+            avoided_arcus_taker_on_hedge: true,
+            rationale: format!(
+                "hedge_on_hl_avoids_arcus_taker(hl={hl_taker_fee_bps:.2}bp<=arc={arcus_taker_fee_bps:.2}bp)"
+            ),
+        }
+    } else {
+        LegOrderPlan {
+            first_leg: BasisVenue::Hyperliquid,
+            hedge_leg: BasisVenue::Arcus,
+            first_leg_is_buy: !direction_arcus_buy,
+            hedge_leg_is_buy: direction_arcus_buy,
+            hedge_fee_bps: arcus_taker_fee_bps,
+            avoided_arcus_taker_on_hedge: false,
+            rationale: format!(
+                "hedge_on_arcus(arc={arcus_taker_fee_bps:.2}bp<hl={hl_taker_fee_bps:.2}bp)"
+            ),
+        }
+    }
+}
+
+/// Configuration for WP3 P&L-bounded single-leg recovery and early adverse-move abort.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OneLegRecoveryConfig {
+    /// Maximum acceptable net loss (bps, after entry+hedge fees) when completing the orphan hedge.
+    pub max_recovery_loss_bps: f64,
+    /// Adverse price move on the filled first leg's own venue (bps) triggering immediate flatten/abort.
+    pub first_leg_adverse_abort_bps: f64,
+    /// Extra slippage cushion (bps) used when sending a protective flatten IOC on the first-leg venue.
+    pub flatten_slippage_bps: f64,
+    /// Maximum elapsed ms since first-leg fill before forcing abort & flatten.
+    pub max_recovery_window_ms: i64,
+    /// Prefer avoiding Arcus 2.25 bp taker on the hedge leg when choosing sequential leg order.
+    pub prefer_avoid_arcus_taker_on_hedge: bool,
+}
+
+impl Default for OneLegRecoveryConfig {
+    fn default() -> Self {
+        Self {
+            max_recovery_loss_bps: 3.0,
+            first_leg_adverse_abort_bps: 8.0,
+            flatten_slippage_bps: 15.0,
+            max_recovery_window_ms: 1_500,
+            prefer_avoid_arcus_taker_on_hedge: true,
+        }
+    }
+}
+
+/// Decision for recovering or aborting/flattening a single-leg (orphan) fill.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum OneLegRecoveryDecision {
+    PlaceBoundedHedge {
+        hedge_venue: BasisVenue,
+        hedge_is_buy: bool,
+        hedge_limit_px: Decimal,
+        projected_net_bps: f64,
+    },
+    AbortAndFlattenFirstLeg {
+        first_leg_venue: BasisVenue,
+        flatten_is_buy: bool,
+        flatten_limit_px: Decimal,
+        adverse_move_bps: f64,
+        projected_hedge_net_bps: f64,
+        reason: String,
+    },
+}
+
+/// Input evidence for evaluating an unmatched first-leg fill.
+#[derive(Debug, Clone, Copy)]
+pub struct OneLegRecoveryInput {
+    pub first_leg_venue: BasisVenue,
+    pub first_leg_is_buy: bool,
+    pub first_leg_fill_px: Decimal,
+    pub first_leg_current_bid: Decimal,
+    pub first_leg_current_ask: Decimal,
+    pub hedge_venue_touch_px: Decimal,
+    pub roundtrip_fee_bps: f64,
+    pub elapsed_ms: i64,
+}
+
+/// Evaluate whether an unmatched first-leg fill can still be hedged within the P&L bound
+/// derived from its actual fill price, or must be aborted & flattened on the first-leg venue.
+pub fn evaluate_oneleg_recovery(
+    cfg: &OneLegRecoveryConfig,
+    input: &OneLegRecoveryInput,
+) -> OneLegRecoveryDecision {
+    let hedge_venue = match input.first_leg_venue {
+        BasisVenue::Arcus => BasisVenue::Hyperliquid,
+        BasisVenue::Hyperliquid => BasisVenue::Arcus,
+    };
+    let fill_f64 = input.first_leg_fill_px.to_f64().unwrap_or(0.0);
+    let first_current_mark = if input.first_leg_is_buy {
+        input.first_leg_current_bid
+    } else {
+        input.first_leg_current_ask
+    };
+    let mark_f64 = first_current_mark.to_f64().unwrap_or(fill_f64);
+    let touch_f64 = input.hedge_venue_touch_px.to_f64().unwrap_or(0.0);
+
+    let adverse_move_bps = if fill_f64 > 0.0 && mark_f64 > 0.0 {
+        if input.first_leg_is_buy {
+            ((fill_f64 - mark_f64) / fill_f64) * 10_000.0
+        } else {
+            ((mark_f64 - fill_f64) / fill_f64) * 10_000.0
+        }
+    } else {
+        f64::INFINITY
+    };
+
+    // If first leg is BUY, hedge leg is SELL; net bps = (hedge - fill) / fill * 10000 - roundtrip_fee.
+    // Bounded hedge requires hedge >= fill * (1 + (roundtrip_fee - max_loss)/10000).
+    let projected_hedge_net_bps = if fill_f64 > 0.0 && touch_f64 > 0.0 {
+        let gross_bps = if input.first_leg_is_buy {
+            ((touch_f64 - fill_f64) / fill_f64) * 10_000.0
+        } else {
+            ((fill_f64 - touch_f64) / fill_f64) * 10_000.0
+        };
+        gross_bps - input.roundtrip_fee_bps
+    } else {
+        f64::NEG_INFINITY
+    };
+
+    let flatten_slip = cfg.flatten_slippage_bps.max(0.0) / 10_000.0;
+    let flatten_mult = if input.first_leg_is_buy {
+        Decimal::from_f64_retain(1.0 - flatten_slip).unwrap_or(Decimal::ONE)
+    } else {
+        Decimal::from_f64_retain(1.0 + flatten_slip).unwrap_or(Decimal::ONE)
+    };
+    let flatten_limit_px = (first_current_mark * flatten_mult).max(Decimal::ZERO);
+
+    let abort_reason = if input.elapsed_ms > cfg.max_recovery_window_ms {
+        Some("oneleg_recovery_window_expired")
+    } else if adverse_move_bps >= cfg.first_leg_adverse_abort_bps {
+        Some("first_leg_adverse_move_exceeded")
+    } else if projected_hedge_net_bps < -cfg.max_recovery_loss_bps {
+        Some("hedge_outside_pnl_recovery_bound")
+    } else {
+        None
+    };
+
+    if let Some(reason) = abort_reason {
+        return OneLegRecoveryDecision::AbortAndFlattenFirstLeg {
+            first_leg_venue: input.first_leg_venue,
+            flatten_is_buy: !input.first_leg_is_buy,
+            flatten_limit_px,
+            adverse_move_bps,
+            projected_hedge_net_bps,
+            reason: reason.to_string(),
+        };
+    }
+
+    let bound_shift = (input.roundtrip_fee_bps - cfg.max_recovery_loss_bps) / 10_000.0;
+    let shift_dec = Decimal::new((bound_shift * 1e8).round() as i64, 8);
+    let hedge_limit_mult = if input.first_leg_is_buy {
+        (Decimal::ONE + shift_dec).max(Decimal::new(1, 4))
+    } else {
+        (Decimal::ONE - shift_dec).max(Decimal::new(1, 4))
+    };
+    let hedge_limit_px = (input.first_leg_fill_px * hedge_limit_mult).normalize();
+
+    OneLegRecoveryDecision::PlaceBoundedHedge {
+        hedge_venue,
+        hedge_is_buy: !input.first_leg_is_buy,
+        hedge_limit_px,
+        projected_net_bps: projected_hedge_net_bps,
+    }
+}
+
+/// Terminal outcome of an orphan leg recovery or flatten cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrphanOutcome {
+    RecoveredWithinBound,
+    AbortedAndFlattened,
+    UnhedgedExposureRemaining,
+}
+
+/// Implementation-shortfall attribution breakdown for orphan legs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrphanImplementationShortfall {
+    pub intent_id: String,
+    pub first_leg_venue: BasisVenue,
+    pub recovery_venue: BasisVenue,
+    pub qty: Decimal,
+    pub expected_paired_edge_bps: f64,
+    pub first_leg_slippage_bps: f64,
+    pub adverse_drift_bps: f64,
+    pub hedge_or_flatten_slippage_bps: f64,
+    pub fees_paid_bps: f64,
+    pub total_shortfall_bps: f64,
+    pub shortfall_usd: f64,
+    pub outcome: OrphanOutcome,
+}
+
+impl OrphanImplementationShortfall {
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute(
+        intent_id: impl Into<String>,
+        first_leg_venue: BasisVenue,
+        recovery_venue: BasisVenue,
+        first_leg_is_buy: bool,
+        qty: Decimal,
+        decision_first_px: Decimal,
+        actual_first_fill_px: Decimal,
+        decision_hedge_px: Decimal,
+        actual_recovery_px: Decimal,
+        expected_paired_edge_bps: f64,
+        fees_paid_bps: f64,
+        outcome: OrphanOutcome,
+    ) -> Self {
+        let df = decision_first_px.to_f64().unwrap_or(0.0);
+        let af = actual_first_fill_px.to_f64().unwrap_or(df);
+        let dh = decision_hedge_px.to_f64().unwrap_or(df);
+        let ar = actual_recovery_px.to_f64().unwrap_or(dh);
+        let sign = if first_leg_is_buy { 1.0 } else { -1.0 };
+
+        let first_leg_slippage_bps = if df > 0.0 {
+            sign * ((af - df) / df) * 10_000.0
+        } else {
+            0.0
+        };
+        let (adverse_drift_bps, hedge_or_flatten_slippage_bps) = match outcome {
+            OrphanOutcome::RecoveredWithinBound => {
+                // Recovery leg runs opposite to first leg; worse price means positive shortfall.
+                let recovery_slip = if dh > 0.0 {
+                    sign * ((dh - ar) / dh) * 10_000.0
+                } else {
+                    0.0
+                };
+                (0.0, recovery_slip)
+            }
+            OrphanOutcome::AbortedAndFlattened | OrphanOutcome::UnhedgedExposureRemaining => {
+                // Flatten runs on first venue against the entry price.
+                let drift = if af > 0.0 {
+                    sign * ((af - ar) / af) * 10_000.0
+                } else {
+                    0.0
+                };
+                (drift, 0.0)
+            }
+        };
+        let realized_net_bps = match outcome {
+            OrphanOutcome::RecoveredWithinBound if af > 0.0 => {
+                sign * ((ar - af) / af) * 10_000.0 - fees_paid_bps
+            }
+            OrphanOutcome::AbortedAndFlattened if af > 0.0 => {
+                sign * ((ar - af) / af) * 10_000.0 - fees_paid_bps
+            }
+            _ => -fees_paid_bps,
+        };
+        let total_shortfall_bps = expected_paired_edge_bps - realized_net_bps;
+        let notional_usd = qty.to_f64().unwrap_or(0.0) * af.max(df);
+        let shortfall_usd = notional_usd * (total_shortfall_bps / 10_000.0);
+
+        Self {
+            intent_id: intent_id.into(),
+            first_leg_venue,
+            recovery_venue,
+            qty,
+            expected_paired_edge_bps,
+            first_leg_slippage_bps,
+            adverse_drift_bps,
+            hedge_or_flatten_slippage_bps,
+            fees_paid_bps,
+            total_shortfall_bps,
+            shortfall_usd,
+            outcome,
+        }
+    }
+
+    pub fn to_log_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| {
+            format!(
+                "{{\"intent_id\":\"{}\",\"total_shortfall_bps\":{:.4}}}",
+                self.intent_id, self.total_shortfall_bps
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn select_legs_prefers_avoiding_arcus_taker_on_hedge() {
+        let plan = select_first_and_hedge_legs(true, 2.25, 0.90, true);
+        assert_eq!(plan.first_leg, BasisVenue::Arcus);
+        assert_eq!(plan.hedge_leg, BasisVenue::Hyperliquid);
+        assert!(plan.avoided_arcus_taker_on_hedge);
+        assert!((plan.hedge_fee_bps - 0.90).abs() < 1e-9);
+    }
+
+    #[test]
+    fn oneleg_recovery_places_bounded_hedge_or_aborts_on_adverse_move() {
+        let cfg = OneLegRecoveryConfig {
+            max_recovery_loss_bps: 3.0,
+            first_leg_adverse_abort_bps: 8.0,
+            flatten_slippage_bps: 15.0,
+            max_recovery_window_ms: 1_500,
+            prefer_avoid_arcus_taker_on_hedge: true,
+        };
+        // Arcus bought at 100.00; HL bid is 100.04 (+4 bp gross vs 3.15 bp fees -> +0.85 bp net)
+        let bounded = evaluate_oneleg_recovery(
+            &cfg,
+            &OneLegRecoveryInput {
+                first_leg_venue: BasisVenue::Arcus,
+                first_leg_is_buy: true,
+                first_leg_fill_px: d("100.00"),
+                first_leg_current_bid: d("99.98"),
+                first_leg_current_ask: d("100.00"),
+                hedge_venue_touch_px: d("100.04"),
+                roundtrip_fee_bps: 3.15,
+                elapsed_ms: 120,
+            },
+        );
+        match bounded {
+            OneLegRecoveryDecision::PlaceBoundedHedge {
+                hedge_venue,
+                hedge_is_buy,
+                hedge_limit_px,
+                projected_net_bps,
+            } => {
+                assert_eq!(hedge_venue, BasisVenue::Hyperliquid);
+                assert!(!hedge_is_buy);
+                // 100.00 * (1 + (3.15 - 3.0)/10000) = 100.0015
+                assert_eq!(hedge_limit_px, d("100.0015"));
+                assert!(projected_net_bps > 0.0);
+            }
+            other => panic!("expected PlaceBoundedHedge, got {other:?}"),
+        }
+
+        // First leg moved adversely by 10 bp (100.00 -> 99.90) -> immediate abort & flatten!
+        let aborted = evaluate_oneleg_recovery(
+            &cfg,
+            &OneLegRecoveryInput {
+                first_leg_venue: BasisVenue::Arcus,
+                first_leg_is_buy: true,
+                first_leg_fill_px: d("100.00"),
+                first_leg_current_bid: d("99.90"),
+                first_leg_current_ask: d("99.92"),
+                hedge_venue_touch_px: d("100.04"),
+                roundtrip_fee_bps: 3.15,
+                elapsed_ms: 200,
+            },
+        );
+        match aborted {
+            OneLegRecoveryDecision::AbortAndFlattenFirstLeg {
+                flatten_is_buy,
+                reason,
+                adverse_move_bps,
+                ..
+            } => {
+                assert!(!flatten_is_buy);
+                assert_eq!(reason, "first_leg_adverse_move_exceeded");
+                assert!(adverse_move_bps >= 8.0);
+            }
+            other => panic!("expected AbortAndFlattenFirstLeg, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn implementation_shortfall_accounts_slippage_drift_and_fees() {
+        let report = OrphanImplementationShortfall::compute(
+            "pair-1",
+            BasisVenue::Arcus,
+            BasisVenue::Arcus,
+            true,
+            d("2.0"),
+            d("100.00"),
+            d("100.02"),
+            d("100.08"),
+            d("99.90"),
+            4.85,
+            4.50,
+            OrphanOutcome::AbortedAndFlattened,
+        );
+        assert!(report.first_leg_slippage_bps > 1.9);
+        assert!(report.adverse_drift_bps > 11.5);
+        assert!(report.total_shortfall_bps > 20.0);
+        assert!(report.shortfall_usd > 0.4);
+        assert!(report.to_log_json().contains("aborted_and_flattened"));
+    }
+}

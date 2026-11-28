@@ -20,14 +20,15 @@ use crate::live_hedge::{
 };
 use crate::order_budget::OrderBudgetConfig;
 use crate::shm_reader::{NUM_EXCHANGES, NUM_SYMBOLS};
-use crate::strategy::basis_core::quantize_shared_step_qty;
-use crate::strategy::kalman_basis::{
-    KalmanBasisConfig, KalmanBasisFilter, KalmanBasisSnapshot, MakerEntrySide, SessionRegime,
+use crate::strategy::basis_core::{
+    BasisCoreAction, BasisCoreConfig, BasisCoreEngine, BasisLegConstraints, BasisMarketContext,
+    FundingSettlementConfig, LatencyBudgetConfig, NormalizedLegBook, ResidualRecoveryPolicy,
+    quantize_shared_step_qty, quantize_step_qty, session_regime_at,
 };
+use crate::strategy::kalman_basis::{KalmanBasisConfig, KalmanBasisSnapshot, SessionRegime};
 use crate::strategy::tail_risk::{
-    AdlDeltaAction, AdlDeltaBreakerConfig, AdlRiskLevel, NetDeltaSnapshot, TailRiskAction,
-    TailRiskAssessment, TailRiskConfig, VenueMarginSnapshot, evaluate_adl_delta_breaker,
-    evaluate_tail_risk,
+    AdlDeltaAction, AdlDeltaBreakerConfig, AdlRiskLevel, TailRiskAction, TailRiskAssessment,
+    TailRiskConfig, VenueMarginSnapshot, evaluate_tail_risk,
 };
 use crate::strategy::venue_guards::{
     VenueMarketMetadata, VenuePreflightPolicy, evaluate_reference_oracle_divergence_bps,
@@ -111,6 +112,30 @@ fn default_arcus_shm_exchange_id() -> u8 {
 }
 fn default_hl_shm_exchange_id() -> u8 {
     10
+}
+fn default_arcus_entry_fee_bps() -> f64 {
+    2.25
+}
+fn default_arcus_exit_fee_bps() -> f64 {
+    2.25
+}
+fn default_hl_entry_fee_bps() -> f64 {
+    0.9
+}
+fn default_hl_exit_fee_bps() -> f64 {
+    0.9
+}
+fn default_take_fraction() -> f64 {
+    0.5
+}
+fn default_equity_weight() -> f64 {
+    1.0
+}
+fn default_leverage() -> f64 {
+    1.0
+}
+fn default_max_mtm_drawdown_pct() -> f64 {
+    0.03
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -235,11 +260,150 @@ pub struct ArcusXyzBasisConfig {
     pub kalman_basis: Option<KalmanBasisConfig>,
     #[serde(default)]
     pub shm_book_feed: ShmBookFeedConfig,
+    /// Explicit Arcus entry taker fee in bps (zero rebate; default 2.25 bp for RWA level_0).
+    #[serde(default = "default_arcus_entry_fee_bps")]
+    pub arcus_entry_fee_bps: f64,
+    /// Explicit Arcus exit taker fee in bps (zero rebate; default 2.25 bp for RWA level_0).
+    #[serde(default = "default_arcus_exit_fee_bps")]
+    pub arcus_exit_fee_bps: f64,
+    /// Explicit Hyperliquid entry taker fee in bps (default 0.90 bp for HIP-3 growth mode).
+    #[serde(default = "default_hl_entry_fee_bps")]
+    pub hl_entry_fee_bps: f64,
+    /// Explicit Hyperliquid exit taker fee in bps (default 0.90 bp for HIP-3 growth mode).
+    #[serde(default = "default_hl_exit_fee_bps")]
+    pub hl_exit_fee_bps: f64,
+    /// Fee rebate credit in bps (must remain 0.0 under zero-rebate accounting).
+    #[serde(default)]
+    pub fee_rebate_bps: f64,
+    /// Fraction of fee-filtered profitable L2 depth to consume per entry (`(0.0, 1.0]`, default `0.5`).
+    #[serde(default = "default_take_fraction")]
+    pub take_fraction: f64,
+    /// Residual / ADL recovery policy for the unified basis engine.
+    #[serde(default)]
+    pub residual_policy: ResidualRecoveryPolicy,
+    /// Optional entry hurdle surcharge proportional to simultaneous top-of-book spread sum (`>= 0.0`).
+    #[serde(default)]
+    pub spread_cost_entry_coeff: f64,
+    #[serde(default)]
+    pub funding_settlement: FundingSettlementConfig,
+    #[serde(default)]
+    pub latency_budget: LatencyBudgetConfig,
+    /// Enable WP3 slow-band mean-reversion entry gating (`false` preserves legacy test fixtures).
+    #[serde(default)]
+    pub slow_band_enabled: bool,
+    /// WP3 slow-band rolling median, OU, and Leung-Li parameters.
+    #[serde(default)]
+    pub slow_band: crate::strategy::slow_band::SlowBandConfig,
+    /// Enable WP3 3-gate staleness & asymmetric pause checks (`false` preserves legacy test fixtures).
+    #[serde(default)]
+    pub scan_gates_enabled: bool,
+    /// WP3 scan staleness & asymmetric pause parameters.
+    #[serde(default)]
+    pub scan_gates: crate::strategy::scan_gates::ScanGateConfig,
+    /// WP3 P&L-bounded single-leg recovery & hedge-leg fee ordering config.
+    #[serde(default)]
+    pub oneleg_recovery: crate::strategy::oneleg::OneLegRecoveryConfig,
+    /// Optional minimum preserved net margin (bps) enforced via binary search on normal exits (`0.0` disables).
+    #[serde(default)]
+    pub min_protective_close_margin_bps: f64,
+    /// Maximum MTM equity drawdown fraction before tripping sticky halt (`default 0.03`).
+    #[serde(default = "default_max_mtm_drawdown_pct")]
+    pub max_mtm_equity_drawdown_pct: f64,
+    /// Optional read-only (`chmod 0444`) hard-cap file path enforced by live/canary runtime.
+    #[serde(default)]
+    pub hard_cap_file_path: Option<PathBuf>,
+    /// Optional sticky manual-unlock halt state path enforced by RTS 6 runtime.
+    #[serde(default)]
+    pub halt_state_path: Option<PathBuf>,
+    /// Dynamic equity allocation weight (`0.0` enforces exit-only mode).
+    #[serde(default = "default_equity_weight")]
+    pub equity_weight: f64,
+    /// Reserved equity buffer on Arcus (USD) deducted before scaling dynamic max notional.
+    #[serde(default)]
+    pub equity_buffer_arcus_usd: f64,
+    /// Reserved equity buffer on Hyperliquid (USD) deducted before scaling dynamic max notional.
+    #[serde(default)]
+    pub equity_buffer_hl_usd: f64,
+    /// Dynamic leverage multiplier for `MaxNotional = weight * min(Eq_A - Buf_A, Eq_B - Buf_B) * leverage`.
+    #[serde(default = "default_leverage")]
+    pub leverage: f64,
     pub journal_path: PathBuf,
     pub daily_loss_state_path: PathBuf,
 }
 
 impl ArcusXyzBasisConfig {
+    /// Convert this venue-specific profile into the unified [`BasisCoreConfig`].
+    pub fn to_basis_core_config(&self) -> BasisCoreConfig {
+        BasisCoreConfig {
+            primary_venue_id: "arcus".into(),
+            hedge_venue_id: if self.hl_dex.trim().is_empty() {
+                "hyperliquid".into()
+            } else {
+                format!("hyperliquid:{}", self.hl_dex)
+            },
+            entry_bp: self.entry_bp,
+            exit_bp: self.exit_bp,
+            max_entry_bp: self.max_entry_bp,
+            persist_ms: self.persist_ms,
+            post_trade_refresh_lock: self.post_trade_refresh_lock,
+            clip_usd: self.clip_usd,
+            max_notional_usd: self.max_notional_usd,
+            max_order_usd: self.canary_max_order_usd,
+            max_total_notional_usd: self.canary_max_total_notional_usd,
+            ladder_floor_frac: self.ladder_floor_frac,
+            ladder_scale_bps: self.ladder_scale_bps,
+            ladder_convex_power: self.ladder_convex_power,
+            max_hold_ms: self.max_hold_ms,
+            max_primary_book_age_ms: self.max_arcus_book_age_ms,
+            max_hedge_book_age_ms: self.max_hl_book_age_ms,
+            max_venue_clock_skew_ms: self.max_venue_clock_skew_ms,
+            slippage_bps: self.slippage_bps,
+            max_oracle_divergence_bps: self.max_oracle_divergence_bps,
+            require_reference_oracle_for_entry: false,
+            residual_policy: self.residual_policy,
+            adl_delta_breaker: self.adl_delta_breaker,
+            kalman_basis: self.kalman_basis,
+            funding_settlement: self.funding_settlement,
+            multi_oracle: None,
+            latency_budget: self.latency_budget,
+            spread_cost_entry_coeff: self.spread_cost_entry_coeff,
+            primary_entry_fee_bps: self.arcus_entry_fee_bps,
+            primary_exit_fee_bps: self.arcus_exit_fee_bps,
+            hedge_entry_fee_bps: self.hl_entry_fee_bps,
+            hedge_exit_fee_bps: self.hl_exit_fee_bps,
+            fee_rebate_bps: self.fee_rebate_bps,
+            take_fraction: self.take_fraction,
+        }
+    }
+
+    /// Total 4-leg round-trip taker fee hurdle in bps with zero rebate credit.
+    pub fn total_roundtrip_fee_bps(&self) -> f64 {
+        self.arcus_entry_fee_bps
+            + self.arcus_exit_fee_bps
+            + self.hl_entry_fee_bps
+            + self.hl_exit_fee_bps
+    }
+
+    /// Fractional Arcus fee rate for fill valuation (`bps / 10_000`).
+    pub fn arcus_fee_rate(&self, is_exit: bool) -> f64 {
+        let bps = if is_exit {
+            self.arcus_exit_fee_bps
+        } else {
+            self.arcus_entry_fee_bps
+        };
+        bps / 10_000.0
+    }
+
+    /// Fractional Hyperliquid fee rate for fill valuation (`bps / 10_000`).
+    pub fn hl_fee_rate(&self, is_exit: bool) -> f64 {
+        let bps = if is_exit {
+            self.hl_exit_fee_bps
+        } else {
+            self.hl_entry_fee_bps
+        };
+        bps / 10_000.0
+    }
+
     /// Require Hyperliquid HIP-3 Growth Mode (`growth_mode == "enabled"`) by default on HIP-3 DEXes (`!hl_dex.is_empty()`).
     pub fn effective_require_hl_growth_mode(&self) -> bool {
         self.require_hl_growth_mode
@@ -252,44 +416,10 @@ impl ArcusXyzBasisConfig {
         xyz: &ValidatedBook,
         xyz_rx_ms: u64,
     ) -> Option<&'static str> {
-        if now_ms == 0 {
-            return Some("invalid_eval_time");
-        }
-        if arc.bid_px <= Decimal::ZERO
-            || arc.ask_px <= arc.bid_px
-            || arc.bid_sz <= Decimal::ZERO
-            || arc.ask_sz <= Decimal::ZERO
-        {
-            return Some("invalid_arcus_book");
-        }
-        if arc.receipt_ms == 0 || arc.receipt_ms > now_ms {
-            return Some("invalid_arcus_receipt_time");
-        }
-        if now_ms.saturating_sub(arc.receipt_ms) > self.max_arcus_book_age_ms {
-            return Some("stale_arcus_book");
-        }
-        if xyz_rx_ms == 0 || xyz_rx_ms > now_ms {
-            return Some("invalid_xyz_receipt_time");
-        }
-        if now_ms.saturating_sub(xyz_rx_ms) > self.max_hl_book_age_ms {
-            return Some("stale_xyz_book");
-        }
-        let skew = self.max_venue_clock_skew_ms;
-        if arc.source_ms == 0 || arc.source_ms > now_ms.saturating_add(skew) {
-            return Some("invalid_arcus_source_time");
-        }
-        if now_ms.saturating_sub(arc.source_ms) > self.max_arcus_book_age_ms.saturating_add(skew) {
-            return Some("stale_arcus_source_book");
-        }
-        if xyz.bbo.timestamp_ms == 0 || xyz.bbo.timestamp_ms > now_ms.saturating_add(skew) {
-            return Some("invalid_xyz_source_time");
-        }
-        if now_ms.saturating_sub(xyz.bbo.timestamp_ms)
-            > self.max_hl_book_age_ms.saturating_add(skew)
-        {
-            return Some("stale_xyz_source_book");
-        }
-        None
+        let (p, h) = to_normalized_pair(arc, xyz, xyz_rx_ms);
+        self.to_basis_core_config()
+            .book_problem(now_ms, &p, &h)
+            .map(translate_core_reason)
     }
 
     /// Largest additional quantity permitted at this leg's protected execution value.
@@ -300,25 +430,8 @@ impl ArcusXyzBasisConfig {
         buy: bool,
         reduce_only: bool,
     ) -> Decimal {
-        if price <= Decimal::ZERO {
-            return Decimal::ZERO;
-        }
-        let order = decimal_from_f64(self.canary_max_order_usd.min(self.clip_usd))
-            .unwrap_or_default()
-            / price;
-        let along = if buy { position } else { -position };
-        let room = if reduce_only {
-            -along
-        } else {
-            decimal_from_f64(
-                self.max_notional_usd
-                    .min(self.canary_max_total_notional_usd),
-            )
-            .unwrap_or_default()
-                / price
-                - along
-        };
-        order.min(room).max(Decimal::ZERO)
+        self.to_basis_core_config()
+            .leg_capacity(price, position, buy, reduce_only)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -436,6 +549,26 @@ impl ArcusXyzBasisConfig {
             kalman.validate()?;
         }
         self.shm_book_feed.validate()?;
+        ensure!(
+            self.arcus_entry_fee_bps.is_finite()
+                && self.arcus_exit_fee_bps.is_finite()
+                && self.hl_entry_fee_bps.is_finite()
+                && self.hl_exit_fee_bps.is_finite()
+                && self.arcus_entry_fee_bps >= 0.0
+                && self.arcus_exit_fee_bps >= 0.0
+                && self.hl_entry_fee_bps >= 0.0
+                && self.hl_exit_fee_bps >= 0.0,
+            "explicit 4-leg fee rates must be finite and >= 0"
+        );
+        ensure!(
+            self.fee_rebate_bps.is_finite() && self.fee_rebate_bps == 0.0,
+            "fee_rebate_bps must be 0.0 under zero-rebate accounting"
+        );
+        ensure!(
+            self.take_fraction.is_finite() && self.take_fraction > 0.0 && self.take_fraction <= 1.0,
+            "take_fraction must be finite and in (0.0, 1.0]"
+        );
+        self.to_basis_core_config().validate()?;
         Ok(())
     }
 
@@ -523,6 +656,17 @@ pub enum BasisAction {
     Hold {
         reason: &'static str,
     },
+    HaltAndFlatten {
+        net_delta_base: f64,
+        elapsed_ms: u64,
+        reason: String,
+    },
+    EmergencyReduceArcus {
+        is_buy: bool,
+        qty: Decimal,
+        limit_price: Decimal,
+        reduce_only: bool,
+    },
     HedgeResidualXyz {
         is_buy: bool,
         qty: Decimal,
@@ -547,15 +691,14 @@ pub enum BasisAction {
     },
 }
 
-/// Quantize base size down conservatively to HL's lot precision (`sz_decimals`).
+/// Quantize base size down conservatively to HL's lot precision (`sz_decimals`) via [`quantize_step_qty`].
 pub fn quantize_hl_base_qty(raw_qty: Decimal, hl_sz_decimals: u32) -> Result<Decimal> {
     ensure!(
         raw_qty > Decimal::ZERO && hl_sz_decimals <= 6,
         "invalid HL quantization parameters"
     );
-    Ok(raw_qty
-        .round_dp_with_strategy(hl_sz_decimals, RoundingStrategy::ToZero)
-        .normalize())
+    let hl_step = Decimal::new(1, hl_sz_decimals).normalize();
+    quantize_step_qty(raw_qty, hl_step)
 }
 
 /// Quantize base size down onto the exact common LCM grid of Arcus `step_size` and HL `sz_decimals`.
@@ -601,6 +744,17 @@ impl Default for VenueOrderConstraints {
 }
 
 impl VenueOrderConstraints {
+    pub fn to_basis_leg_constraints(&self) -> BasisLegConstraints {
+        BasisLegConstraints {
+            primary_step_size: self.arcus_step_size,
+            primary_min_order_size: self.arcus_min_order_size,
+            primary_min_order_notional_usd: self.arcus_min_order_notional_usd,
+            hedge_step_size: Decimal::new(1, self.hl_sz_decimals).normalize(),
+            hedge_min_order_size: Decimal::new(1, self.hl_sz_decimals).normalize(),
+            hedge_min_order_notional_usd: self.hl_min_order_notional_usd,
+        }
+    }
+
     pub fn from_markets(arc: &ArcusMarket, hl: &HlPerpAsset) -> Result<Self> {
         ensure!(
             arc.step_size > Decimal::ZERO
@@ -825,22 +979,51 @@ pub fn quantize_arcus_limit_price(
     Ok((ticks * tick).normalize())
 }
 
-fn decimal_from_f64(value: f64) -> Option<Decimal> {
-    if !value.is_finite() {
-        return None;
-    }
-    Decimal::from_f64_retain(value)
+fn to_normalized_pair(
+    arc: &ArcusBookSnapshot,
+    xyz: &ValidatedBook,
+    xyz_rx_ms: u64,
+) -> (NormalizedLegBook, NormalizedLegBook) {
+    let p = NormalizedLegBook {
+        source_ms: arc.source_ms,
+        receipt_ms: arc.receipt_ms,
+        bid_px: arc.bid_px,
+        bid_sz: arc.bid_sz,
+        ask_px: arc.ask_px,
+        ask_sz: arc.ask_sz,
+        bids: vec![(arc.bid_px, arc.bid_sz)],
+        asks: vec![(arc.ask_px, arc.ask_sz)],
+    };
+    let h = NormalizedLegBook {
+        source_ms: xyz.bbo.timestamp_ms,
+        receipt_ms: xyz_rx_ms,
+        bid_px: xyz.bbo.bid,
+        bid_sz: xyz.bbo.bid_size,
+        ask_px: xyz.bbo.ask,
+        ask_sz: xyz.bbo.ask_size,
+        bids: xyz.bids.clone(),
+        asks: xyz.asks.clone(),
+    };
+    (p, h)
 }
 
-fn protective_limit(touch_px: Decimal, is_buy: bool, slippage_bps: f64) -> Option<Decimal> {
-    let slip = decimal_from_f64(slippage_bps / 10_000.0)?;
-    let mult = if is_buy {
-        Decimal::ONE + slip
-    } else {
-        Decimal::ONE - slip
-    };
-    let px = touch_px * mult;
-    (px > Decimal::ZERO).then_some(px)
+fn translate_core_reason(reason: &'static str) -> &'static str {
+    match reason {
+        "invalid_primary_book" => "invalid_arcus_book",
+        "invalid_hedge_book" => "invalid_xyz_book",
+        "invalid_primary_receipt_time" => "invalid_arcus_receipt_time",
+        "stale_primary_book" => "stale_arcus_book",
+        "invalid_hedge_receipt_time" => "invalid_xyz_receipt_time",
+        "stale_hedge_book" => "stale_xyz_book",
+        "invalid_primary_source_time" => "invalid_arcus_source_time",
+        "stale_primary_source_book" => "stale_arcus_source_book",
+        "invalid_hedge_source_time" => "invalid_xyz_source_time",
+        "stale_hedge_source_book" => "stale_xyz_source_book",
+        "primary_px_overflow" => "arc_px_overflow",
+        "hedge_px_overflow" => "xyz_px_overflow",
+        "primary_lease_required" => "arcus_cancel_lease_required",
+        other => other,
+    }
 }
 
 #[derive(Debug, Default)]
@@ -858,51 +1041,152 @@ pub struct BasisEngineCounters {
 pub struct ArcusXyzBasisEngine {
     config: ArcusXyzBasisConfig,
     constraints: VenueOrderConstraints,
-    inv_arc: Decimal,
-    inv_xyz: Decimal,
-    in_flight: bool,
-    residual_blocked_reason: Option<&'static str>,
-    entry_open_ms: Option<u64>,
-    unplanned_residual_since_ms: Option<u64>,
-    last_trade_arc_rx_ms: u64,
-    last_trade_xyz_rx_ms: u64,
-    armed_dir: Option<i8>,
-    armed_since_ms: u64,
-    dust_qty: Decimal,
-    kalman: Option<KalmanBasisFilter>,
-    last_kalman_snapshot: Option<KalmanBasisSnapshot>,
+    core: BasisCoreEngine,
+    slow_band: crate::strategy::slow_band::SlowBandTracker,
+    scan_gates: crate::strategy::scan_gates::ScanGateEvaluator,
+    lot_book: crate::strategy::lots::LotBook,
+    corp_action: Option<crate::strategy::slow_band::CorporateActionGuard>,
+    mtm_stop: Option<crate::strategy::slow_band::MtmEquityStopLoss>,
+    dynamic_max_notional_override_usd: Option<f64>,
     pub counters: BasisEngineCounters,
 }
 
 impl ArcusXyzBasisEngine {
     pub fn new(config: ArcusXyzBasisConfig) -> Result<Self> {
         config.validate()?;
-        let kalman = config
-            .kalman_basis
-            .map(KalmanBasisFilter::new)
-            .transpose()?;
+        ensure!(
+            config.equity_weight.is_finite() && config.equity_weight >= 0.0,
+            "equity_weight must be >= 0"
+        );
+        ensure!(
+            config.leverage.is_finite() && config.leverage >= 0.0,
+            "leverage must be >= 0"
+        );
+        ensure!(
+            config.max_mtm_equity_drawdown_pct.is_finite()
+                && config.max_mtm_equity_drawdown_pct >= 0.0,
+            "max_mtm_equity_drawdown_pct must be >= 0"
+        );
+        let constraints = VenueOrderConstraints::default();
+        let core = BasisCoreEngine::new(
+            config.to_basis_core_config(),
+            constraints.to_basis_leg_constraints(),
+        )?;
+        let slow_band = crate::strategy::slow_band::SlowBandTracker::new(config.slow_band.clone());
+        let scan_gates =
+            crate::strategy::scan_gates::ScanGateEvaluator::new(config.scan_gates.clone());
+        let mtm_stop = (config.allocated_capital_usd > 0.0).then(|| {
+            crate::strategy::slow_band::MtmEquityStopLoss::new(
+                config.allocated_capital_usd,
+                config.max_mtm_equity_drawdown_pct,
+                0.0,
+            )
+        });
         Ok(Self {
             config,
-            constraints: VenueOrderConstraints::default(),
-            inv_arc: Decimal::ZERO,
-            inv_xyz: Decimal::ZERO,
-            in_flight: false,
-            residual_blocked_reason: None,
-            entry_open_ms: None,
-            unplanned_residual_since_ms: None,
-            last_trade_arc_rx_ms: 0,
-            last_trade_xyz_rx_ms: 0,
-            armed_dir: None,
-            armed_since_ms: 0,
-            dust_qty: Decimal::new(1, 6),
-            kalman,
-            last_kalman_snapshot: None,
+            constraints,
+            core,
+            slow_band,
+            scan_gates,
+            lot_book: crate::strategy::lots::LotBook::default(),
+            corp_action: None,
+            mtm_stop,
+            dynamic_max_notional_override_usd: None,
             counters: BasisEngineCounters::default(),
         })
     }
 
+    pub fn set_dynamic_max_notional_usd(&mut self, cap_usd: Option<f64>) {
+        self.dynamic_max_notional_override_usd =
+            cap_usd.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
+    }
+
+    pub fn dynamic_max_notional_usd(&self) -> f64 {
+        self.dynamic_max_notional_override_usd
+            .unwrap_or(self.config.max_notional_usd)
+    }
+
+    pub fn config(&self) -> &ArcusXyzBasisConfig {
+        &self.config
+    }
+
+    pub fn slow_band(&self) -> &crate::strategy::slow_band::SlowBandTracker {
+        &self.slow_band
+    }
+
+    pub fn scan_gates(&self) -> &crate::strategy::scan_gates::ScanGateEvaluator {
+        &self.scan_gates
+    }
+
+    pub fn lot_book(&self) -> &crate::strategy::lots::LotBook {
+        &self.lot_book
+    }
+
+    pub fn lot_book_mut(&mut self) -> &mut crate::strategy::lots::LotBook {
+        &mut self.lot_book
+    }
+
+    pub fn record_hedge_miss(&mut self, now_ms: i64) {
+        self.scan_gates.record_hedge_miss(now_ms);
+    }
+
+    pub fn set_corporate_action(
+        &mut self,
+        guard: Option<crate::strategy::slow_band::CorporateActionGuard>,
+    ) {
+        self.corp_action = guard;
+    }
+
+    pub fn update_mtm_equity(&mut self, total_mtm_equity_usd: f64) -> bool {
+        let stop = self.mtm_stop.get_or_insert_with(|| {
+            crate::strategy::slow_band::MtmEquityStopLoss::new(
+                self.config.allocated_capital_usd.max(total_mtm_equity_usd),
+                self.config.max_mtm_equity_drawdown_pct,
+                0.0,
+            )
+        });
+        stop.update_total_equity(total_mtm_equity_usd)
+    }
+
+    pub fn select_leg_plan(
+        &self,
+        direction_arcus_buy: bool,
+    ) -> crate::strategy::oneleg::LegOrderPlan {
+        crate::strategy::oneleg::select_first_and_hedge_legs(
+            direction_arcus_buy,
+            self.config
+                .arcus_entry_fee_bps
+                .max(self.config.arcus_exit_fee_bps),
+            self.config
+                .hl_entry_fee_bps
+                .max(self.config.hl_exit_fee_bps),
+            self.config
+                .oneleg_recovery
+                .prefer_avoid_arcus_taker_on_hedge,
+        )
+    }
+
+    fn sync_counters(&mut self) {
+        let c = &self.core.counters;
+        self.counters = BasisEngineCounters {
+            entries_emitted: c.entries_emitted,
+            exits_emitted: c.exits_emitted,
+            residual_hedges_emitted: c.hedge_residual_hedges + c.primary_residual_hedges,
+            residual_blocked: c.residual_blocked,
+            leung_li_blocked: c.leung_li_blocked,
+            persist_reset_count: c.persist_reset_count,
+            brake_scaled_count: c.brake_scaled_count,
+        };
+    }
+
+    pub fn core(&self) -> &BasisCoreEngine {
+        &self.core
+    }
+
     pub fn set_constraints(&mut self, constraints: VenueOrderConstraints) {
         self.constraints = constraints;
+        self.core
+            .set_constraints(constraints.to_basis_leg_constraints());
     }
 
     pub fn constraints(&self) -> VenueOrderConstraints {
@@ -910,44 +1194,32 @@ impl ArcusXyzBasisEngine {
     }
 
     pub fn residual_blocked(&self) -> Option<&'static str> {
-        self.residual_blocked_reason
+        self.core.residual_blocked()
     }
 
     pub fn inv_arc(&self) -> Decimal {
-        self.inv_arc
+        self.core.inv_primary()
     }
 
     pub fn inv_xyz(&self) -> Decimal {
-        self.inv_xyz
+        self.core.inv_hedge()
     }
 
     pub fn in_flight(&self) -> bool {
-        self.in_flight
+        self.core.in_flight()
     }
 
     pub fn last_kalman_snapshot(&self) -> Option<KalmanBasisSnapshot> {
-        self.last_kalman_snapshot
+        self.core.last_kalman_snapshot()
     }
 
     pub fn unplanned_residual_since_ms(&self) -> Option<u64> {
-        self.unplanned_residual_since_ms
+        self.core.unplanned_residual_since_ms()
     }
 
     /// Evaluate unplanned paired-leg delta for sub-100ms ADL recovery / 200ms halt escalation.
     pub fn evaluate_adl_delta(&self, now_ms: u64) -> Result<AdlDeltaAction> {
-        let snap = NetDeltaSnapshot {
-            now_ms,
-            unplanned_since_ms: self.unplanned_residual_since_ms,
-            target_leg_base: self.inv_arc.to_f64().unwrap_or(f64::NAN),
-            hedge_leg_base: self.inv_xyz.to_f64().unwrap_or(f64::NAN),
-            reference_gross_base: self
-                .inv_arc
-                .abs()
-                .max(self.inv_xyz.abs())
-                .to_f64()
-                .unwrap_or(f64::NAN),
-        };
-        evaluate_adl_delta_breaker(&self.config.adl_delta_breaker, &snap)
+        self.core.evaluate_adl_delta(now_ms)
     }
 
     /// Reconcile venue positions cleanly after a dispatch settles or on startup.
@@ -959,55 +1231,11 @@ impl ArcusXyzBasisEngine {
         xyz_rx_ms: u64,
         now_ms: u64,
     ) {
-        self.inv_arc = inv_arc;
-        self.inv_xyz = inv_xyz;
-        self.in_flight = false;
-        let residual = (self.inv_arc + self.inv_xyz).abs();
-        if residual <= self.dust_qty {
-            self.residual_blocked_reason = None;
-            self.unplanned_residual_since_ms = None;
-        } else if self.unplanned_residual_since_ms.is_none() {
-            self.unplanned_residual_since_ms = Some(now_ms);
-        }
-        self.last_trade_arc_rx_ms = self.last_trade_arc_rx_ms.max(arc_rx_ms);
-        self.last_trade_xyz_rx_ms = self.last_trade_xyz_rx_ms.max(xyz_rx_ms);
-        if self.inv_arc.abs() <= self.dust_qty && self.inv_xyz.abs() <= self.dust_qty {
-            self.entry_open_ms = None;
-        } else if self.entry_open_ms.is_none() {
-            self.entry_open_ms = Some(now_ms);
-        }
+        self.core
+            .reconcile_positions(inv_arc, inv_xyz, arc_rx_ms, xyz_rx_ms, now_ms);
     }
 
-    fn reset_persist(&mut self) {
-        if self.armed_dir.take().is_some() {
-            self.armed_since_ms = 0;
-            self.counters.persist_reset_count += 1;
-        }
-    }
-
-    fn dual_refresh_ok(&self, arc_rx_ms: u64, xyz_rx_ms: u64) -> bool {
-        if !self.config.post_trade_refresh_lock
-            || (self.last_trade_arc_rx_ms == 0 && self.last_trade_xyz_rx_ms == 0)
-        {
-            return true;
-        }
-        arc_rx_ms > self.last_trade_arc_rx_ms && xyz_rx_ms > self.last_trade_xyz_rx_ms
-    }
-
-    fn ladder_add_penalty_bp(&self, abs_pos_usd: f64) -> f64 {
-        if self.config.ladder_scale_bps <= 0.0 || self.config.max_notional_usd <= 0.0 {
-            return 0.0;
-        }
-        let u = (abs_pos_usd / self.config.max_notional_usd).clamp(0.0, 1.0);
-        if u <= self.config.ladder_floor_frac {
-            return 0.0;
-        }
-        let frac =
-            (u - self.config.ladder_floor_frac) / (1.0 - self.config.ladder_floor_frac).max(1e-9);
-        self.config.ladder_scale_bps * frac.powf(self.config.ladder_convex_power)
-    }
-
-    /// Evaluate the latest cross-venue snapshots and emit at most one guarded action.
+    /// Evaluate the latest cross-venue snapshots using dynamic UTC/ET [`session_regime_at`].
     pub fn on_books(
         &mut self,
         now_ms: u64,
@@ -1024,12 +1252,12 @@ impl ArcusXyzBasisEngine {
             xyz_rx_ms,
             daily_loss,
             cancel_lease_ok,
-            SessionRegime::UsRth,
+            session_regime_at(now_ms),
         )
     }
 
     /// Evaluate cross-venue snapshots under an explicit market session regime
-    /// (used when optional `kalman_basis` filtering is enabled).
+    /// via the unified [`BasisCoreEngine`].
     #[allow(clippy::too_many_arguments)]
     pub fn on_books_with_regime(
         &mut self,
@@ -1041,423 +1269,295 @@ impl ArcusXyzBasisEngine {
         cancel_lease_ok: bool,
         regime: SessionRegime,
     ) -> BasisAction {
-        if self.in_flight {
-            return BasisAction::Hold {
-                reason: "in_flight",
+        self.on_books_with_context(
+            now_ms,
+            arc,
+            xyz,
+            xyz_rx_ms,
+            daily_loss,
+            cancel_lease_ok,
+            None,
+            regime,
+            BasisMarketContext::default(),
+        )
+    }
+
+    /// Full context evaluation delegating directly to [`BasisCoreEngine::on_books_with_context`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_books_with_context(
+        &mut self,
+        now_ms: u64,
+        arc: &ArcusBookSnapshot,
+        xyz: &ValidatedBook,
+        xyz_rx_ms: u64,
+        daily_loss: &DailyLossGuard,
+        cancel_lease_ok: bool,
+        reference_oracle_px: Option<Decimal>,
+        regime: SessionRegime,
+        ctx: BasisMarketContext<'_>,
+    ) -> BasisAction {
+        let (p_book, h_book) = to_normalized_pair(arc, xyz, xyz_rx_ms);
+        let p_mid = (p_book.bid_px + p_book.ask_px) / Decimal::TWO;
+        let h_mid = (h_book.bid_px + h_book.ask_px) / Decimal::TWO;
+        let h_mid_f64 = h_mid.to_f64().unwrap_or(0.0);
+        let raw_mid_basis_bps = if p_mid > Decimal::ZERO && h_mid > Decimal::ZERO {
+            ((h_mid - p_mid) / p_mid).to_f64().unwrap_or(0.0) * 10_000.0
+        } else {
+            0.0
+        };
+        self.scan_gates.on_hedge_tick(xyz_rx_ms as i64, h_mid_f64);
+        self.slow_band
+            .observe(now_ms as i64, raw_mid_basis_bps, regime);
+
+        let sb_decision = self.slow_band.evaluate(
+            now_ms as i64,
+            raw_mid_basis_bps,
+            regime,
+            self.corp_action.as_ref(),
+            self.mtm_stop.as_ref(),
+        );
+        if sb_decision.force_flat {
+            let reason = if self.mtm_stop.as_ref().is_some_and(|m| m.breached) {
+                "mtm_equity_stop_loss"
+            } else {
+                "corporate_action_force_flat"
             };
-        }
-        if let Some(reason) = self.config.book_problem(now_ms, arc, xyz, xyz_rx_ms) {
-            self.reset_persist();
+            if self.core.inv_primary().abs() > Decimal::ZERO
+                || self.core.inv_hedge().abs() > Decimal::ZERO
+            {
+                return BasisAction::HaltAndFlatten {
+                    net_delta_base: (self.core.inv_primary() + self.core.inv_hedge())
+                        .to_f64()
+                        .unwrap_or(0.0),
+                    elapsed_ms: 0,
+                    reason: reason.to_string(),
+                };
+            }
             return BasisAction::Hold { reason };
         }
 
-        // Priority 0: Hedge unhedged single-leg residual before any exit or new entry.
-        let unhedged = self.inv_arc + self.inv_xyz;
-        if unhedged.abs() > self.dust_qty {
-            let is_buy = unhedged < Decimal::ZERO;
-            let touch = if is_buy { xyz.bbo.ask } else { xyz.bbo.bid };
-            let Some(limit_price) = protective_limit(touch, is_buy, self.config.slippage_bps)
-            else {
-                return BasisAction::Hold {
-                    reason: "invalid_hedge_limit",
+        let mut wp3_open_block: Option<&'static str> = None;
+        if self.config.equity_weight <= 0.0 {
+            wp3_open_block = Some("equity_weight_zero_exit_only");
+        }
+        if self.config.scan_gates_enabled {
+            let scan_status = self.scan_gates.evaluate(
+                now_ms as i64,
+                Some(p_book.source_ms as i64),
+                p_book.receipt_ms as i64,
+                Some(h_book.source_ms as i64),
+                h_book.receipt_ms as i64,
+            );
+            if !scan_status.allows_exit {
+                let reason = match scan_status.reason.as_deref() {
+                    Some("scan_gate_hedge_quiet") => "scan_gate_hedge_quiet",
+                    Some("scan_gate_age_plus_arrival_latency") => {
+                        "scan_gate_age_plus_arrival_latency"
+                    }
+                    _ => "scan_gate_exit_stale",
                 };
-            };
-            let cons_px = touch.min(limit_price);
-            let q_unhedged = quantize_hl_base_qty(unhedged.abs(), self.constraints.hl_sz_decimals)
-                .unwrap_or(Decimal::ZERO);
-            if q_unhedged <= Decimal::ZERO {
-                self.reset_persist();
-                self.residual_blocked_reason = Some("residual_below_hl_min_lot");
-                self.counters.residual_blocked += 1;
-                return BasisAction::Hold {
-                    reason: "residual_below_hl_min_lot",
-                };
+                return BasisAction::Hold { reason };
             }
-            let reduce_only_full =
-                (is_buy && self.inv_xyz < Decimal::ZERO && self.inv_xyz.abs() >= q_unhedged)
-                    || (!is_buy && self.inv_xyz > Decimal::ZERO && self.inv_xyz >= q_unhedged);
-            let unhedged_notional = (q_unhedged * cons_px).to_f64().unwrap_or(0.0);
-            if !reduce_only_full && unhedged_notional < self.constraints.hl_min_order_notional_usd {
-                self.reset_persist();
-                self.residual_blocked_reason = Some("residual_below_hl_min_notional");
-                self.counters.residual_blocked += 1;
-                return BasisAction::Hold {
-                    reason: "residual_below_hl_min_notional",
-                };
+            if !scan_status.allows_open && wp3_open_block.is_none() {
+                wp3_open_block = Some(match scan_status.reason.as_deref() {
+                    Some("scan_gate_io_momentum") => "scan_gate_io_momentum",
+                    Some("hedge_misses_threshold") | Some("hedge_60s_move_exceeded") => {
+                        "scan_gate_asymmetric_open_pause"
+                    }
+                    _ => "scan_gate_blocked",
+                });
             }
+        }
+        if self.config.slow_band_enabled && !sb_decision.allows_open && wp3_open_block.is_none() {
+            wp3_open_block = Some(match sb_decision.reason.as_str() {
+                "slow_band_warmup_exit_only" => "slow_band_warmup_exit_only",
+                "ou_kappa_too_slow" => "ou_kappa_too_slow",
+                "ou_not_stationary" => "ou_not_stationary",
+                "ou_s_score_below_entry" => "ou_s_score_below_entry",
+                "within_regime_bandwidth" => "within_regime_bandwidth",
+                r if r.starts_with("corporate_action_open_halted") => {
+                    "corporate_action_open_halted"
+                }
+                _ => "slow_band_blocked",
+            });
+        }
 
-            let visible = xyz.visible_size_within_limit(is_buy, limit_price);
-            let raw_qty = unhedged.abs().min(visible).min(self.config.leg_capacity(
-                touch.max(limit_price),
-                self.inv_xyz,
-                is_buy,
-                reduce_only_full,
-            ));
-            let qty = if raw_qty > Decimal::ZERO {
-                quantize_hl_base_qty(raw_qty, self.constraints.hl_sz_decimals)
-                    .unwrap_or(Decimal::ZERO)
-            } else {
-                Decimal::ZERO
-            };
-            let reduce_only = (is_buy && self.inv_xyz < Decimal::ZERO && self.inv_xyz.abs() >= qty)
-                || (!is_buy && self.inv_xyz > Decimal::ZERO && self.inv_xyz >= qty);
-            let visible_notional = (qty * cons_px).to_f64().unwrap_or(0.0);
-            if qty <= Decimal::ZERO
-                || (!reduce_only && visible_notional < self.constraints.hl_min_order_notional_usd)
-            {
-                return BasisAction::Hold {
-                    reason: "thin_xyz_hedge_book",
-                };
+        let effective_lease_ok = cancel_lease_ok && wp3_open_block.is_none();
+        let core_action = self.core.on_books_with_context(
+            now_ms,
+            &p_book,
+            &h_book,
+            daily_loss,
+            effective_lease_ok,
+            reference_oracle_px,
+            regime,
+            ctx,
+        );
+        self.sync_counters();
+        match core_action {
+            BasisCoreAction::Hold { reason } => {
+                if reason == "primary_lease_required" && cancel_lease_ok {
+                    BasisAction::Hold {
+                        reason: wp3_open_block.unwrap_or("wp3_gate_blocked"),
+                    }
+                } else {
+                    BasisAction::Hold {
+                        reason: translate_core_reason(reason),
+                    }
+                }
             }
-            self.residual_blocked_reason = None;
-            self.reset_persist();
-            self.in_flight = true;
-            self.counters.residual_hedges_emitted += 1;
-            return BasisAction::HedgeResidualXyz {
+            BasisCoreAction::HaltAndFlatten {
+                net_delta_base,
+                elapsed_ms,
+                reason,
+            } => BasisAction::HaltAndFlatten {
+                net_delta_base,
+                elapsed_ms,
+                reason,
+            },
+            BasisCoreAction::EmergencyReducePrimary {
                 is_buy,
                 qty,
                 limit_price,
                 reduce_only,
-            };
-        }
-
-        let Some(ab) = arc.bid_px.to_f64() else {
-            return BasisAction::Hold {
-                reason: "arc_px_overflow",
-            };
-        };
-        let Some(aa) = arc.ask_px.to_f64() else {
-            return BasisAction::Hold {
-                reason: "arc_px_overflow",
-            };
-        };
-        let Some(xb) = xyz.bbo.bid.to_f64() else {
-            return BasisAction::Hold {
-                reason: "xyz_px_overflow",
-            };
-        };
-        let Some(xa) = xyz.bbo.ask.to_f64() else {
-            return BasisAction::Hold {
-                reason: "xyz_px_overflow",
-            };
-        };
-        let am = 0.5 * (ab + aa);
-        let xm = 0.5 * (xb + xa);
-        if am <= 0.0 || aa <= 0.0 || xa <= 0.0 || xm <= 0.0 {
-            return BasisAction::Hold {
-                reason: "invalid_prices",
-            };
-        }
-        let kalman_snap = if let Some(kalman) = self.kalman.as_mut() {
-            let basis_bps = (am / xm - 1.0) * 1e4;
-            let combined_spread_bps = ((aa - ab) / am + (xa - xb) / xm) * 1e4;
-            let snap = kalman.observe(now_ms, basis_bps, combined_spread_bps.max(0.0), regime);
-            self.last_kalman_snapshot = Some(snap);
-            Some(snap)
-        } else {
-            None
-        };
-        // Raw executable basis edges (bps): +1 buy Arcus / sell xyz; -1 sell Arcus / buy xyz.
-        let edge_pos_bp = (xb / aa - 1.0) * 1e4;
-        let edge_neg_bp = (ab / xa - 1.0) * 1e4;
-        let refresh_ok = self.dual_refresh_ok(arc.receipt_ms, xyz_rx_ms);
-
-        // Priority 1: Check exit while carrying paired delta-neutral inventory.
-        if self.inv_arc.abs() > self.dust_qty {
-            let pos_sign: i8 = if self.inv_arc > Decimal::ZERO { 1 } else { -1 };
-            let hold_ms = now_ms.saturating_sub(self.entry_open_ms.unwrap_or(now_ms));
-            let kalman_time_stop = self
-                .kalman
-                .as_ref()
-                .zip(kalman_snap.as_ref())
-                .is_some_and(|(k, s)| k.should_time_stop(s, hold_ms));
-            let timed_out = hold_ms >= self.config.max_hold_ms || kalman_time_stop;
-            let close_edge_bp = if pos_sign > 0 {
-                edge_neg_bp
-            } else {
-                edge_pos_bp
-            };
-            if timed_out || (close_edge_bp >= self.config.exit_bp && refresh_ok) {
-                let direction_arcus_buy = pos_sign < 0;
-                let arc_touch = if direction_arcus_buy {
-                    arc.ask_px
-                } else {
-                    arc.bid_px
-                };
-                let xyz_touch = if direction_arcus_buy {
-                    xyz.bbo.bid
-                } else {
-                    xyz.bbo.ask
-                };
-                let Some(arcus_limit_px) =
-                    protective_limit(arc_touch, direction_arcus_buy, self.config.slippage_bps)
-                else {
-                    return BasisAction::Hold {
-                        reason: "invalid_exit_limit",
+            } => BasisAction::EmergencyReduceArcus {
+                is_buy,
+                qty,
+                limit_price,
+                reduce_only,
+            },
+            BasisCoreAction::EmergencyReduceHedge {
+                is_buy,
+                qty,
+                limit_price,
+                reduce_only,
+            } => BasisAction::HedgeResidualXyz {
+                is_buy,
+                qty,
+                limit_price,
+                reduce_only,
+            },
+            BasisCoreAction::ExitPairIoc {
+                direction_primary_buy,
+                mut qty,
+                mut primary_limit_px,
+                hedge_limit_px,
+                timed_out,
+            } => {
+                if !timed_out && self.config.min_protective_close_margin_bps > 0.0 {
+                    let levels = if direction_primary_buy {
+                        &p_book.asks
+                    } else {
+                        &p_book.bids
                     };
-                };
-                let Some(xyz_limit_px) =
-                    protective_limit(xyz_touch, !direction_arcus_buy, self.config.slippage_bps)
-                else {
-                    return BasisAction::Hold {
-                        reason: "invalid_exit_limit",
+                    let hedge_touch = if direction_primary_buy {
+                        h_book.bid_px
+                    } else {
+                        h_book.ask_px
                     };
-                };
-                let arc_vis = if direction_arcus_buy {
-                    arc.ask_sz
-                } else {
-                    arc.bid_sz
-                };
-                let xyz_vis = xyz.visible_size_within_limit(!direction_arcus_buy, xyz_limit_px);
-                let raw_close = self
-                    .inv_arc
-                    .abs()
-                    .min(arc_vis)
-                    .min(xyz_vis)
-                    .min(self.config.leg_capacity(
-                        arc_touch.max(arcus_limit_px),
-                        self.inv_arc,
-                        direction_arcus_buy,
-                        true,
-                    ))
-                    .min(self.config.leg_capacity(
-                        xyz_touch.max(xyz_limit_px),
-                        self.inv_xyz,
-                        !direction_arcus_buy,
-                        true,
-                    ));
-                let max_close = if raw_close > Decimal::ZERO {
-                    quantize_shared_base_qty(
-                        raw_close,
+                    if let Some(sol) = crate::strategy::lots::binary_search_protective_close_limit(
+                        direction_primary_buy,
+                        qty,
                         self.constraints.arcus_step_size,
-                        self.constraints.hl_sz_decimals,
-                    )
-                    .unwrap_or(Decimal::ZERO)
-                } else {
-                    Decimal::ZERO
-                };
-                if max_close <= self.dust_qty || max_close < self.constraints.arcus_min_order_size {
-                    return BasisAction::Hold {
-                        reason: "thin_exit_book",
-                    };
-                }
-                self.reset_persist();
-                self.in_flight = true;
-                self.counters.exits_emitted += 1;
-                return BasisAction::ExitPairIoc {
-                    direction_arcus_buy,
-                    qty: max_close,
-                    arcus_limit_px,
-                    xyz_limit_px,
-                    timed_out,
-                };
-            }
-        }
-
-        // Priority 2: Evaluate opening or adding-side scaling under strict risk gates.
-        let brake_scale = daily_loss.risk_scale();
-        if brake_scale <= 0.0 {
-            self.reset_persist();
-            return BasisAction::Hold {
-                reason: "daily_loss_halted",
-            };
-        }
-        if self.config.require_arcus_cancel_lease && !cancel_lease_ok {
-            self.reset_persist();
-            return BasisAction::Hold {
-                reason: "arcus_cancel_lease_required",
-            };
-        }
-        if !refresh_ok {
-            return BasisAction::Hold {
-                reason: "awaiting_post_trade_refresh",
-            };
-        }
-
-        let min_entry_usd = self.constraints.min_entry_notional_usd();
-        let pos_usd = self.inv_arc.abs().to_f64().unwrap_or(f64::MAX) * am;
-        let remaining_usd = self.config.max_notional_usd - pos_usd;
-        if remaining_usd < min_entry_usd {
-            self.reset_persist();
-            return BasisAction::Hold {
-                reason: "max_notional_reached",
-            };
-        }
-
-        let allowed_dirs: [i8; 2] = if self.inv_arc.abs() > self.dust_qty {
-            let s = if self.inv_arc > Decimal::ZERO { 1 } else { -1 };
-            [s, 0]
-        } else {
-            [1, -1]
-        };
-
-        let penalty_bp = self.ladder_add_penalty_bp(pos_usd);
-        let req_edge_bp = self.config.entry_bp + penalty_bp;
-        let mut best_dir = 0_i8;
-        let mut best_raw_bp = f64::NEG_INFINITY;
-        let mut leung_li_hit = false;
-        let mut kalman_blocked = false;
-        let kalman_eval = self
-            .kalman
-            .as_ref()
-            .zip(kalman_snap.as_ref())
-            .map(|(k, s)| k.evaluate_entry(s));
-
-        for &dir in &allowed_dirs {
-            if dir == 0 {
-                continue;
-            }
-            let raw_bp = if dir > 0 { edge_pos_bp } else { edge_neg_bp };
-            if raw_bp > self.config.max_entry_bp {
-                leung_li_hit = true;
-                continue;
-            }
-            if let Some(eval) = kalman_eval {
-                let side_matches = (dir > 0 && eval.preferred_side == Some(MakerEntrySide::Buy))
-                    || (dir < 0 && eval.preferred_side == Some(MakerEntrySide::Sell));
-                if !eval.allowed || !side_matches {
-                    if raw_bp >= req_edge_bp {
-                        kalman_blocked = true;
+                        Decimal::new(1, 6),
+                        hedge_touch,
+                        levels,
+                        self.config.arcus_exit_fee_bps + self.config.hl_exit_fee_bps,
+                        self.config.min_protective_close_margin_bps,
+                    ) {
+                        qty = qty.min(sol.executable_qty);
+                        primary_limit_px = if direction_primary_buy {
+                            primary_limit_px.min(sol.protective_limit_px)
+                        } else {
+                            primary_limit_px.max(sol.protective_limit_px)
+                        };
+                    } else {
+                        self.core.reconcile_positions(
+                            self.core.inv_primary(),
+                            self.core.inv_hedge(),
+                            arc.receipt_ms,
+                            xyz_rx_ms,
+                            now_ms,
+                        );
+                        return BasisAction::Hold {
+                            reason: "protective_close_margin_unmet",
+                        };
                     }
-                    continue;
+                }
+                BasisAction::ExitPairIoc {
+                    direction_arcus_buy: direction_primary_buy,
+                    qty,
+                    arcus_limit_px: primary_limit_px,
+                    xyz_limit_px: hedge_limit_px,
+                    timed_out,
                 }
             }
-            if raw_bp >= req_edge_bp && raw_bp > best_raw_bp {
-                best_raw_bp = raw_bp;
-                best_dir = dir;
-            }
-        }
-
-        if best_dir == 0 {
-            if leung_li_hit {
-                self.counters.leung_li_blocked += 1;
-            }
-            self.reset_persist();
-            return BasisAction::Hold {
-                reason: if leung_li_hit {
-                    "leung_li_structural_cap"
-                } else if kalman_blocked {
-                    "kalman_ou_entry_blocked"
-                } else {
-                    "below_entry_threshold"
-                },
-            };
-        }
-
-        if self.config.persist_ms > 0 {
-            if self.armed_dir != Some(best_dir) {
-                if self.armed_dir.is_some() {
-                    self.counters.persist_reset_count += 1;
+            BasisCoreAction::EnterPairIoc {
+                direction_primary_buy,
+                mut qty,
+                primary_limit_px,
+                hedge_limit_px,
+                raw_edge_bp,
+                req_edge_bp,
+                brake_scale,
+            } => {
+                if let Some(dyn_cap) = self.dynamic_max_notional_override_usd {
+                    if !dyn_cap.is_finite() || dyn_cap <= 0.0 {
+                        self.core.reconcile_positions(
+                            self.core.inv_primary(),
+                            self.core.inv_hedge(),
+                            arc.receipt_ms,
+                            xyz_rx_ms,
+                            now_ms,
+                        );
+                        return BasisAction::Hold {
+                            reason: "dynamic_equity_cap_zero_exit_only",
+                        };
+                    }
+                    let ref_px = primary_limit_px.max(hedge_limit_px).to_f64().unwrap_or(0.0);
+                    let open_qty = self
+                        .core
+                        .inv_primary()
+                        .abs()
+                        .max(self.core.inv_hedge().abs());
+                    let open_usd = open_qty.to_f64().unwrap_or(0.0) * ref_px;
+                    let remaining_usd = (dyn_cap - open_usd).max(0.0);
+                    let max_dyn_raw = if ref_px > 0.0 {
+                        Decimal::from_f64_retain(remaining_usd / ref_px).unwrap_or(Decimal::ZERO)
+                    } else {
+                        Decimal::ZERO
+                    };
+                    let leg_c = self.constraints.to_basis_leg_constraints();
+                    let max_dyn_qty = crate::strategy::basis_core::quantize_shared_step_qty(
+                        max_dyn_raw,
+                        leg_c.primary_step_size,
+                        leg_c.hedge_step_size,
+                    )
+                    .unwrap_or(Decimal::ZERO);
+                    qty = qty.min(max_dyn_qty);
+                    if qty <= Decimal::ZERO {
+                        self.core.reconcile_positions(
+                            self.core.inv_primary(),
+                            self.core.inv_hedge(),
+                            arc.receipt_ms,
+                            xyz_rx_ms,
+                            now_ms,
+                        );
+                        return BasisAction::Hold {
+                            reason: "dynamic_equity_cap_reached",
+                        };
+                    }
                 }
-                self.armed_dir = Some(best_dir);
-                self.armed_since_ms = now_ms;
-                return BasisAction::Hold {
-                    reason: "persistence_arming",
-                };
+                BasisAction::EnterPairIoc {
+                    direction_arcus_buy: direction_primary_buy,
+                    qty,
+                    arcus_limit_px: primary_limit_px,
+                    xyz_limit_px: hedge_limit_px,
+                    raw_edge_bp,
+                    req_edge_bp,
+                    brake_scale,
+                }
             }
-            if now_ms.saturating_sub(self.armed_since_ms) < self.config.persist_ms {
-                return BasisAction::Hold {
-                    reason: "persistence_waiting",
-                };
-            }
-        }
-
-        let eff_clip_usd = (self.config.clip_usd * brake_scale).min(remaining_usd);
-        if eff_clip_usd < min_entry_usd {
-            self.reset_persist();
-            return BasisAction::Hold {
-                reason: "braked_below_min_notional",
-            };
-        }
-        let direction_arcus_buy = best_dir > 0;
-        let arc_touch = if direction_arcus_buy {
-            arc.ask_px
-        } else {
-            arc.bid_px
-        };
-        let xyz_touch = if direction_arcus_buy {
-            xyz.bbo.bid
-        } else {
-            xyz.bbo.ask
-        };
-        let Some(arcus_limit_px) =
-            protective_limit(arc_touch, direction_arcus_buy, self.config.slippage_bps)
-        else {
-            return BasisAction::Hold {
-                reason: "invalid_entry_limit",
-            };
-        };
-        let Some(xyz_limit_px) =
-            protective_limit(xyz_touch, !direction_arcus_buy, self.config.slippage_bps)
-        else {
-            return BasisAction::Hold {
-                reason: "invalid_entry_limit",
-            };
-        };
-        let arc_vis = if direction_arcus_buy {
-            arc.ask_sz
-        } else {
-            arc.bid_sz
-        };
-        let xyz_vis = xyz.visible_size_within_limit(!direction_arcus_buy, xyz_limit_px);
-        let arc_bound = arc_touch.max(arcus_limit_px);
-        let xyz_bound = xyz_touch.max(xyz_limit_px);
-        let clip = decimal_from_f64(eff_clip_usd).unwrap_or_default() / arc_bound.max(xyz_bound);
-        let raw_capped_qty = clip
-            .min(arc_vis)
-            .min(xyz_vis)
-            .min(
-                self.config
-                    .leg_capacity(arc_bound, self.inv_arc, direction_arcus_buy, false),
-            )
-            .min(
-                self.config
-                    .leg_capacity(xyz_bound, self.inv_xyz, !direction_arcus_buy, false),
-            );
-        let qty = if raw_capped_qty > Decimal::ZERO {
-            quantize_shared_base_qty(
-                raw_capped_qty,
-                self.constraints.arcus_step_size,
-                self.constraints.hl_sz_decimals,
-            )
-            .unwrap_or(Decimal::ZERO)
-        } else {
-            Decimal::ZERO
-        };
-        if qty <= self.dust_qty || qty < self.constraints.arcus_min_order_size {
-            self.reset_persist();
-            return BasisAction::Hold {
-                reason: "thin_entry_book",
-            };
-        }
-        let arc_notional_usd = (qty * arc_touch.min(arcus_limit_px))
-            .to_f64()
-            .unwrap_or(0.0);
-        let hl_notional_usd = (qty * xyz_touch.min(xyz_limit_px)).to_f64().unwrap_or(0.0);
-        if arc_notional_usd < self.constraints.arcus_min_order_notional_usd
-            || hl_notional_usd < self.constraints.hl_min_order_notional_usd
-        {
-            self.reset_persist();
-            return BasisAction::Hold {
-                reason: "entry_below_venue_min",
-            };
-        }
-
-        self.armed_dir = None;
-        self.armed_since_ms = 0;
-        self.in_flight = true;
-        self.counters.entries_emitted += 1;
-        if brake_scale < 1.0 - 1e-9 {
-            self.counters.brake_scaled_count += 1;
-        }
-        BasisAction::EnterPairIoc {
-            direction_arcus_buy,
-            qty,
-            arcus_limit_px,
-            xyz_limit_px,
-            raw_edge_bp: best_raw_bp,
-            req_edge_bp,
-            brake_scale,
         }
     }
 }
@@ -2552,9 +2652,41 @@ mod tests {
             adl_delta_breaker: AdlDeltaBreakerConfig::default(),
             kalman_basis: None,
             shm_book_feed: ShmBookFeedConfig::default(),
+            arcus_entry_fee_bps: default_arcus_entry_fee_bps(),
+            arcus_exit_fee_bps: default_arcus_exit_fee_bps(),
+            hl_entry_fee_bps: default_hl_entry_fee_bps(),
+            hl_exit_fee_bps: default_hl_exit_fee_bps(),
+            fee_rebate_bps: 0.0,
+            take_fraction: default_take_fraction(),
+            residual_policy: ResidualRecoveryPolicy::PreferReduceOnlySurvivingLeg,
+            spread_cost_entry_coeff: 0.0,
+            funding_settlement: FundingSettlementConfig::default(),
+            latency_budget: LatencyBudgetConfig::default(),
+            slow_band_enabled: false,
+            slow_band: crate::strategy::slow_band::SlowBandConfig::default(),
+            scan_gates_enabled: false,
+            scan_gates: crate::strategy::scan_gates::ScanGateConfig::default(),
+            oneleg_recovery: crate::strategy::oneleg::OneLegRecoveryConfig::default(),
+            min_protective_close_margin_bps: 0.0,
+            max_mtm_equity_drawdown_pct: default_max_mtm_drawdown_pct(),
+            hard_cap_file_path: None,
+            halt_state_path: None,
+            equity_weight: default_equity_weight(),
+            equity_buffer_arcus_usd: 0.0,
+            equity_buffer_hl_usd: 0.0,
+            leverage: default_leverage(),
             journal_path: PathBuf::from("state/test-journal.ndjson"),
             daily_loss_state_path: PathBuf::from("state/test-daily-loss.json"),
         }
+    }
+
+    fn zero_fee_test_config() -> ArcusXyzBasisConfig {
+        let mut cfg = test_config();
+        cfg.arcus_entry_fee_bps = 0.0;
+        cfg.arcus_exit_fee_bps = 0.0;
+        cfg.hl_entry_fee_bps = 0.0;
+        cfg.hl_exit_fee_bps = 0.0;
+        cfg
     }
 
     fn d(s: &str) -> Decimal {
@@ -2594,6 +2726,7 @@ mod tests {
         cfg.clip_usd = 50.0;
         cfg.canary_max_order_usd = 50.0;
         cfg.max_notional_usd = 100.0;
+        cfg.residual_policy = ResidualRecoveryPolicy::PreferHedgeVenue;
         let g = DailyLossGuard::open(None, 0.05, 500.0, 1).unwrap();
         let mut engine = ArcusXyzBasisEngine::new(cfg.clone()).unwrap();
         let now = cfg.max_hold_ms + 10;
@@ -2627,7 +2760,7 @@ mod tests {
                 assert_eq!(qty, d(pos));
             }
         }
-        engine.reconcile_positions(d("1"), Decimal::ZERO, 1, 1, 1);
+        engine.reconcile_positions(d("1"), Decimal::ZERO, now - 50, now - 50, now - 50);
         let BasisAction::HedgeResidualXyz {
             qty, limit_price, ..
         } = engine.on_books(now, &a, &x, now, &g, true)
@@ -2704,7 +2837,7 @@ mod tests {
 
     #[test]
     fn causal_persistence_blocks_spike_and_admits_sustained_edge() {
-        let mut engine = ArcusXyzBasisEngine::new(test_config()).unwrap();
+        let mut engine = ArcusXyzBasisEngine::new(zero_fee_test_config()).unwrap();
         let guard = DailyLossGuard::open(None, 0.05, 1_000.0, 100).unwrap();
 
         // +12.99 bp edge (buy Arcus @ 99.92, sell xyz @ 100.05) -> first tick only arms persistence!
@@ -2755,7 +2888,7 @@ mod tests {
 
     #[test]
     fn leung_li_cap_and_asymmetric_ladder_and_progressive_brake_work_together() {
-        let mut cfg = test_config();
+        let mut cfg = zero_fee_test_config();
         cfg.persist_ms = 0;
         let mut engine = ArcusXyzBasisEngine::new(cfg).unwrap();
         let mut guard = DailyLossGuard::open(None, 0.05, 1_000.0, 100).unwrap();
@@ -2804,10 +2937,11 @@ mod tests {
     fn unhedged_residual_prioritizes_visible_depth_xyz_hedge() {
         let mut cfg = test_config();
         cfg.persist_ms = 0;
+        cfg.residual_policy = ResidualRecoveryPolicy::PreferHedgeVenue;
         let mut engine = ArcusXyzBasisEngine::new(cfg).unwrap();
         let guard = DailyLossGuard::open(None, 0.05, 1_000.0, 100).unwrap();
         // Long 5 Arcus, short only 2 xyz -> unhedged +3 needs sell 3 on xyz, but only 1.8 within limit!
-        engine.reconcile_positions(d("5"), d("-2"), 1_000, 1_000, 1_000);
+        engine.reconcile_positions(d("5"), d("-2"), 1_450, 1_450, 1_450);
         let a = arc_book(1_500, "99.90", "99.92", "50");
         let x = xyz_book(
             1_500,
@@ -3833,6 +3967,7 @@ mod tests {
     fn engine_enforces_hl_min_notional_arcus_min_notional_and_unhedgeable_residual_halt() {
         let mut cfg = test_config();
         cfg.persist_ms = 0;
+        cfg.residual_policy = ResidualRecoveryPolicy::PreferHedgeVenue;
         let mut engine = ArcusXyzBasisEngine::new(cfg).unwrap();
         engine.set_constraints(VenueOrderConstraints {
             arcus_step_size: d("0.01"),
@@ -3861,7 +3996,7 @@ mod tests {
             hl_sz_decimals: 2,
             hl_min_order_notional_usd: 10.0,
         });
-        let a_sub_arc = arc_book(1_100, "99.90", "99.92", "0.12"); // $12 >= $10 HL, < $15 Arcus min!
+        let a_sub_arc = arc_book(1_100, "99.90", "99.92", "0.24"); // take_fraction=0.5 => 0.12 ($12 >= $10 HL min, < $15 Arcus min!)
         assert_eq!(
             engine.on_books(1_100, &a_sub_arc, &x_thin, 1_100, &guard, true),
             BasisAction::Hold {
@@ -3886,7 +4021,8 @@ mod tests {
         );
 
         // Sub-lot residual (< 0.01 lot when sz_decimals=2) -> permanent halt!
-        engine.reconcile_positions(d("0.004"), Decimal::ZERO, 1_400, 1_400, 1_400);
+        engine.reconcile_positions(Decimal::ZERO, Decimal::ZERO, 1_420, 1_420, 1_420);
+        engine.reconcile_positions(d("0.004"), Decimal::ZERO, 1_450, 1_450, 1_450);
         assert_eq!(
             engine.on_books(1_500, &a_ok, &x_ok, 1_500, &guard, true),
             BasisAction::Hold {
@@ -3895,6 +4031,8 @@ mod tests {
         );
         assert_eq!(engine.residual_blocked(), Some("residual_below_hl_min_lot"));
 
+        // Reset residual episode to flat before testing an independent reduce-only residual scenario.
+        engine.reconcile_positions(Decimal::ZERO, Decimal::ZERO, 1_580, 1_580, 1_580);
         // Reduce-only residual < $10 (but >= 1 lot): HL closes existing long position from +0.05 -> 0!
         engine.reconcile_positions(Decimal::ZERO, d("0.05"), 1_600, 1_600, 1_600);
         let a_red = arc_book(1_700, "99.90", "99.92", "5.0");
@@ -4210,7 +4348,7 @@ mod tests {
 
     #[test]
     fn optional_kalman_basis_filter_gates_non_stationary_entries_and_triggers_time_stop() {
-        let mut cfg = test_config();
+        let mut cfg = zero_fee_test_config();
         cfg.persist_ms = 0;
         cfg.entry_bp = 5.0;
         cfg.kalman_basis = Some(KalmanBasisConfig {
@@ -4360,5 +4498,487 @@ mod tests {
         assert!(cfg.validate().is_err());
         cfg.max_oracle_age_ms = cfg.poll_interval_ms;
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn wp1a_arcus_xyz_characterization_matches_frozen_baseline() {
+        use crate::strategy::basis_core::wp1_shared_fixtures::*;
+
+        let mut cfg = zero_fee_test_config();
+        cfg.persist_ms = 0;
+        cfg.take_fraction = 1.0;
+        cfg.residual_policy = ResidualRecoveryPolicy::PreferHedgeVenue;
+        cfg.post_trade_refresh_lock = true;
+        let constraints = VenueOrderConstraints {
+            arcus_step_size: dec("0.01"),
+            arcus_min_order_size: dec("0.01"),
+            arcus_min_order_notional_usd: 5.0,
+            hl_sz_decimals: 2,
+            hl_min_order_notional_usd: 10.0,
+        };
+        let to_arc_hl = |f: SharedTickInput| -> (ArcusBookSnapshot, ValidatedBook, u64) {
+            let arc = ArcusBookSnapshot {
+                source_ms: f.primary_source_ms,
+                receipt_ms: f.primary_receipt_ms,
+                bid_px: dec(f.primary_bid),
+                bid_sz: dec(f.primary_bid_sz),
+                ask_px: dec(f.primary_ask),
+                ask_sz: dec(f.primary_ask_sz),
+            };
+            let hl = xyz_book(
+                f.hedge_source_ms,
+                &[(f.hedge_bid, f.hedge_bid_sz)],
+                &[(f.hedge_ask, f.hedge_ask_sz)],
+            );
+            (arc, hl, f.hedge_receipt_ms)
+        };
+        let guard = healthy_guard();
+
+        // 1. Entry (+20 bp) -> ArcusXyzBasisEngine takes full clip (4.98) without fee deduction.
+        let mut engine = ArcusXyzBasisEngine::new(cfg.clone()).unwrap();
+        engine.set_constraints(constraints);
+        let f_entry = fixture_entry_20bp();
+        let (a, x, x_rx) = to_arc_hl(f_entry);
+        match engine.on_books(f_entry.now_ms, &a, &x, x_rx, &guard, true) {
+            BasisAction::EnterPairIoc {
+                direction_arcus_buy,
+                qty,
+                raw_edge_bp,
+                req_edge_bp,
+                brake_scale,
+                ..
+            } => {
+                assert!(direction_arcus_buy);
+                assert_eq!(qty, d("4.99"));
+                assert!((raw_edge_bp - 20.0).abs() < 1e-6);
+                assert!((req_edge_bp - 10.0).abs() < 1e-6);
+                assert_eq!(brake_scale, 1.0);
+            }
+            other => panic!("expected EnterPairIoc, got {other:?}"),
+        }
+
+        // 2. Leung-Li structural cap (+45 bp > 35 bp).
+        let mut engine = ArcusXyzBasisEngine::new(cfg.clone()).unwrap();
+        engine.set_constraints(constraints);
+        let f_ll = fixture_leung_li_45bp();
+        let (a, x, x_rx) = to_arc_hl(f_ll);
+        assert_eq!(
+            engine.on_books(f_ll.now_ms, &a, &x, x_rx, &guard, true),
+            BasisAction::Hold {
+                reason: "leung_li_structural_cap"
+            }
+        );
+
+        // 3. Asymmetric ladder penalty (10 units open -> req = 10.67 bp > 10.5 bp).
+        let mut engine = ArcusXyzBasisEngine::new(cfg.clone()).unwrap();
+        engine.set_constraints(constraints);
+        engine.reconcile_positions(d("10"), d("-10"), 1_000, 1_000, 1_000);
+        let f_lad = fixture_ladder_10_5bp();
+        let (a, x, x_rx) = to_arc_hl(f_lad);
+        assert_eq!(
+            engine.on_books(f_lad.now_ms, &a, &x, x_rx, &guard, true),
+            BasisAction::Hold {
+                reason: "below_entry_threshold"
+            }
+        );
+
+        // 4. Exit reversal (+2 arc, -2 xyz -> closes 2 units).
+        let mut engine = ArcusXyzBasisEngine::new(cfg.clone()).unwrap();
+        engine.set_constraints(constraints);
+        engine.reconcile_positions(d("2"), d("-2"), 1_000, 1_000, 1_000);
+        let f_exit = fixture_exit_reversal();
+        let (a, x, x_rx) = to_arc_hl(f_exit);
+        assert!(matches!(
+            engine.on_books(f_exit.now_ms, &a, &x, x_rx, &guard, true),
+            BasisAction::ExitPairIoc {
+                direction_arcus_buy: false,
+                qty,
+                timed_out: false,
+                ..
+            } if qty == d("2")
+        ));
+
+        // 5. Unhedged residual (+5 arc, -2 xyz): DIFF vs BasisCoreEngine!
+        // ArcusXyzBasisEngine emits HedgeResidualXyz (sell 3 on xyz, reduce_only=false).
+        let mut engine = ArcusXyzBasisEngine::new(cfg.clone()).unwrap();
+        engine.set_constraints(constraints);
+        engine.reconcile_positions(d("5"), d("-2"), 9_950, 9_950, 9_950);
+        let (a, x, x_rx) = to_arc_hl(f_entry);
+        assert!(matches!(
+            engine.on_books(f_entry.now_ms, &a, &x, x_rx, &guard, true),
+            BasisAction::HedgeResidualXyz {
+                is_buy: false,
+                qty,
+                reduce_only: false,
+                ..
+            } if qty == d("3")
+        ));
+
+        // 6. Stale primary/Arcus book (300 ms > 250 ms).
+        let mut engine = ArcusXyzBasisEngine::new(cfg.clone()).unwrap();
+        engine.set_constraints(constraints);
+        let f_stale = fixture_stale_primary();
+        let (a, x, x_rx) = to_arc_hl(f_stale);
+        assert_eq!(
+            engine.on_books(f_stale.now_ms, &a, &x, x_rx, &guard, true),
+            BasisAction::Hold {
+                reason: "stale_arcus_book"
+            }
+        );
+
+        // 7. Daily loss halted.
+        let halted = breached_guard();
+        let mut engine = ArcusXyzBasisEngine::new(cfg).unwrap();
+        engine.set_constraints(constraints);
+        let (a, x, x_rx) = to_arc_hl(f_entry);
+        assert_eq!(
+            engine.on_books(f_entry.now_ms, &a, &x, x_rx, &halted, true),
+            BasisAction::Hold {
+                reason: "daily_loss_halted"
+            }
+        );
+    }
+
+    #[test]
+    fn wp1b_entry_gate_deducts_four_leg_fees_and_enforces_zero_rebate() {
+        let guard = DailyLossGuard::open(None, 0.05, 1_000.0, 100).unwrap();
+
+        // 1. Default RWA level_0 + HL growth mode: 2.25 + 2.25 + 0.90 + 0.90 = 6.30 bp.
+        // With entry_bp = 10.0, required raw edge is 16.30 bp.
+        let mut rwa_cfg = test_config();
+        rwa_cfg.persist_ms = 0;
+        assert!((rwa_cfg.total_roundtrip_fee_bps() - 6.30).abs() < 1e-12);
+        let mut engine = ArcusXyzBasisEngine::new(rwa_cfg).unwrap();
+
+        // Just below threshold: 100.1629 / 100.0000 - 1 = 16.29 bp < 16.30 bp -> blocked.
+        let arc_in = arc_book(10_000, "99.98", "100.0000", "20");
+        let xyz_below = xyz_book(10_000, &[("100.1629", "20")], &[("100.18", "20")]);
+        assert_eq!(
+            engine.on_books(10_000, &arc_in, &xyz_below, 10_000, &guard, true),
+            BasisAction::Hold {
+                reason: "below_entry_threshold"
+            }
+        );
+
+        // Just above threshold: 100.1631 / 100.0000 - 1 = 16.31 bp >= 16.30 bp -> admitted.
+        let xyz_above = xyz_book(10_100, &[("100.1631", "20")], &[("100.18", "20")]);
+        match engine.on_books(10_100, &arc_in, &xyz_above, 10_100, &guard, true) {
+            BasisAction::EnterPairIoc { req_edge_bp, .. } => {
+                assert!((req_edge_bp - 16.30).abs() < 1e-9);
+            }
+            other => panic!("expected EnterPairIoc, got {other:?}"),
+        }
+
+        // 2. ANT-USD custom fee schedule: 1.12 + 1.12 + 0.90 + 0.90 = 4.04 bp -> req = 14.04 bp.
+        let mut ant_cfg = test_config();
+        ant_cfg.persist_ms = 0;
+        ant_cfg.arcus_entry_fee_bps = 1.12;
+        ant_cfg.arcus_exit_fee_bps = 1.12;
+        assert!((ant_cfg.total_roundtrip_fee_bps() - 4.04).abs() < 1e-12);
+        let mut ant_engine = ArcusXyzBasisEngine::new(ant_cfg).unwrap();
+        let xyz_ant_below = xyz_book(10_000, &[("100.1403", "20")], &[("100.16", "20")]);
+        assert_eq!(
+            ant_engine.on_books(10_000, &arc_in, &xyz_ant_below, 10_000, &guard, true),
+            BasisAction::Hold {
+                reason: "below_entry_threshold"
+            }
+        );
+        let xyz_ant_above = xyz_book(10_100, &[("100.1405", "20")], &[("100.16", "20")]);
+        match ant_engine.on_books(10_100, &arc_in, &xyz_ant_above, 10_100, &guard, true) {
+            BasisAction::EnterPairIoc { req_edge_bp, .. } => {
+                assert!((req_edge_bp - 14.04).abs() < 1e-9);
+            }
+            other => panic!("expected EnterPairIoc for ANT fee boundary, got {other:?}"),
+        }
+
+        // 3. Rebate must stay 0.0 and negative fees are rejected.
+        let mut bad_rebate = test_config();
+        bad_rebate.fee_rebate_bps = 0.5;
+        assert!(bad_rebate.validate().is_err());
+        let mut bad_neg = test_config();
+        bad_neg.arcus_entry_fee_bps = -0.1;
+        assert!(bad_neg.validate().is_err());
+    }
+
+    #[test]
+    fn wp1c_unified_engine_parity_and_dynamic_session_regime() {
+        use crate::strategy::basis_core::wp1_shared_fixtures::*;
+        use crate::strategy::kalman_basis::KalmanBasisConfig;
+
+        let mut cfg = test_config();
+        cfg.persist_ms = 0;
+        cfg.spread_cost_entry_coeff = 0.5;
+        let constraints = VenueOrderConstraints {
+            arcus_step_size: dec("0.01"),
+            arcus_min_order_size: dec("0.01"),
+            arcus_min_order_notional_usd: 5.0,
+            hl_sz_decimals: 2,
+            hl_min_order_notional_usd: 10.0,
+        };
+
+        // 1. Unified engine parity across ArcusXyzBasisEngine and BasisCoreEngine on identical L2 depth & spread surcharge.
+        let mut arc_eng = ArcusXyzBasisEngine::new(cfg.clone()).unwrap();
+        arc_eng.set_constraints(constraints);
+        let mut core_eng = BasisCoreEngine::new(
+            cfg.to_basis_core_config(),
+            constraints.to_basis_leg_constraints(),
+        )
+        .unwrap();
+
+        let guard = healthy_guard();
+        let a = arc_book(10_000, "99.98", "100.00", "4.0");
+        let x = xyz_book(10_000, &[("100.25", "4.0")], &[("100.27", "4.0")]);
+        let p_norm = NormalizedLegBook::from_l1(
+            10_000,
+            10_000,
+            dec("99.98"),
+            dec("4.0"),
+            dec("100.00"),
+            dec("4.0"),
+        )
+        .unwrap();
+        let h_norm = NormalizedLegBook::from_l1(
+            10_000,
+            10_000,
+            dec("100.25"),
+            dec("4.0"),
+            dec("100.27"),
+            dec("4.0"),
+        )
+        .unwrap();
+
+        let arc_act = arc_eng.on_books(10_000, &a, &x, 10_000, &guard, true);
+        let core_act = core_eng.on_books(
+            10_000,
+            &p_norm,
+            &h_norm,
+            &guard,
+            true,
+            None,
+            session_regime_at(10_000),
+        );
+        match (arc_act, core_act) {
+            (
+                BasisAction::EnterPairIoc {
+                    qty: aq,
+                    req_edge_bp: ar,
+                    ..
+                },
+                BasisCoreAction::EnterPairIoc {
+                    qty: cq,
+                    req_edge_bp: cr,
+                    ..
+                },
+            ) => {
+                // Depth = 4.0 * take_fraction (0.5) = 2.0 (smaller than $500 clip = 4.98).
+                assert_eq!(aq, d("2.0"));
+                assert_eq!(aq, cq);
+                assert!((ar - cr).abs() < 1e-12);
+            }
+            other => panic!("expected matching EnterPairIoc, got {other:?}"),
+        }
+
+        // 2. Adopted ADL surviving-leg reduce-only recovery (PreferReduceOnlySurvivingLeg) -> EmergencyReduceArcus -> HaltAndFlatten.
+        arc_eng.reconcile_positions(d("5"), d("-3"), 10_100, 10_100, 10_100);
+        let a_adl = arc_book(10_150, "99.98", "100.00", "4.0");
+        let x_adl = xyz_book(10_150, &[("100.25", "4.0")], &[("100.27", "4.0")]);
+        let act_adl = arc_eng.on_books(10_150, &a_adl, &x_adl, 10_150, &guard, true);
+        assert!(matches!(
+            act_adl,
+            BasisAction::EmergencyReduceArcus {
+                is_buy: false,
+                qty,
+                reduce_only: true,
+                ..
+            } if qty == d("2")
+        ));
+        arc_eng.reconcile_positions(d("5"), d("-3"), 10_100, 10_100, 10_100);
+        let a_halt = arc_book(10_350, "99.98", "100.00", "4.0");
+        let x_halt = xyz_book(10_350, &[("100.25", "4.0")], &[("100.27", "4.0")]);
+        let act_halt = arc_eng.on_books(10_350, &a_halt, &x_halt, 10_350, &guard, true);
+        assert!(matches!(act_halt, BasisAction::HaltAndFlatten { .. }));
+
+        // 3. Dynamic session regime (NOT hardcoded SessionRegime::UsRth) propagates into KalmanBasisFilter!
+        let mut k_cfg = zero_fee_test_config();
+        k_cfg.persist_ms = 0;
+        k_cfg.kalman_basis = Some(KalmanBasisConfig::default());
+        let mut k_eng = ArcusXyzBasisEngine::new(k_cfg).unwrap();
+        // 2026-01-15 14:30 UTC (UsRth) then 2026-01-15 21:00 UTC (PostMarket).
+        let rth_ms = 1_768_487_400_000_u64;
+        let post_ms = rth_ms + 23_400_000;
+        let _ = k_eng.on_books(
+            rth_ms,
+            &arc_book(rth_ms, "99.98", "100.00", "5"),
+            &xyz_book(rth_ms, &[("100.00", "5")], &[("100.02", "5")]),
+            rth_ms,
+            &guard,
+            true,
+        );
+        assert_eq!(
+            k_eng.last_kalman_snapshot().unwrap().regime,
+            SessionRegime::UsRth
+        );
+        let _ = k_eng.on_books(
+            post_ms,
+            &arc_book(post_ms, "99.98", "100.00", "5"),
+            &xyz_book(post_ms, &[("100.00", "5")], &[("100.02", "5")]),
+            post_ms,
+            &guard,
+            true,
+        );
+        assert_eq!(
+            k_eng.last_kalman_snapshot().unwrap().regime,
+            SessionRegime::PostMarket
+        );
+    }
+
+    #[test]
+    fn wp3_slow_band_scan_gates_mtm_stop_and_protective_close_integrate_with_engine() {
+        let mut cfg = test_config();
+        cfg.persist_ms = 0;
+        cfg.slow_band_enabled = true;
+        cfg.scan_gates_enabled = true;
+        cfg.min_protective_close_margin_bps = 1.0;
+        cfg.max_mtm_equity_drawdown_pct = 0.05;
+        let mut engine = ArcusXyzBasisEngine::new(cfg).unwrap();
+        let guard = DailyLossGuard::open(None, 0.05, 1_000.0, 1).unwrap();
+
+        // Warmup (<60 minute buckets) blocks new opens even with a 20 bp spread.
+        let t0 = 1_768_487_400_000_u64;
+        let act_warm = engine.on_books(
+            t0,
+            &arc_book(t0, "99.89", "99.90", "5"),
+            &xyz_book(t0, &[("100.10", "5")], &[("100.11", "5")]),
+            t0,
+            &guard,
+            true,
+        );
+        assert!(matches!(
+            act_warm,
+            BasisAction::Hold {
+                reason: "slow_band_warmup_exit_only"
+            }
+        ));
+
+        // Feed 65 minute samples so slow_band warms up with stationary mean reversion,
+        // then test asymmetric open pause after 2 hedge misses keeps exits active.
+        for m in 1..=65_u64 {
+            let tm = t0 + m * 60_000;
+            let osc = if m % 2 == 0 { "100.04" } else { "99.96" };
+            let _ = engine.on_books(
+                tm,
+                &arc_book(tm, "99.99", "100.00", "5"),
+                &xyz_book(tm, &[(osc, "5")], &[(osc, "5")]),
+                tm,
+                &guard,
+                true,
+            );
+        }
+        let tp = t0 + 66 * 60_000;
+        engine.record_hedge_miss((tp - 10_000) as i64);
+        engine.record_hedge_miss((tp - 1_000) as i64);
+        // Existing open position can still exit under asymmetric pause!
+        engine.reconcile_positions(d("1.0"), d("-1.0"), tp, tp, tp);
+        let exit_act = engine.on_books(
+            tp + 10,
+            &arc_book(tp + 10, "100.06", "100.07", "5"),
+            &xyz_book(tp + 10, &[("99.99", "5")], &[("100.00", "5")]),
+            tp + 10,
+            &guard,
+            true,
+        );
+        assert!(
+            matches!(exit_act, BasisAction::ExitPairIoc { .. }),
+            "{exit_act:?}"
+        );
+
+        // MTM equity stop loss trips HaltAndFlatten when positioned.
+        assert!(engine.update_mtm_equity(940.0));
+        let stop_act = engine.on_books(
+            tp + 100,
+            &arc_book(tp + 100, "100.06", "100.07", "5"),
+            &xyz_book(tp + 100, &[("99.99", "5")], &[("100.00", "5")]),
+            tp + 100,
+            &guard,
+            true,
+        );
+        assert!(matches!(
+            stop_act,
+            BasisAction::HaltAndFlatten { ref reason, .. } if reason == "mtm_equity_stop_loss"
+        ));
+    }
+
+    #[test]
+    fn wp3_dynamic_max_notional_caps_and_blocks_entries_while_allowing_exits() {
+        let mut cfg = test_config();
+        cfg.persist_ms = 0;
+        cfg.clip_usd = 500.0;
+        cfg.max_notional_usd = 2_000.0;
+        let mut engine = ArcusXyzBasisEngine::new(cfg).unwrap();
+        engine.set_constraints(VenueOrderConstraints {
+            arcus_step_size: d("0.1"),
+            arcus_min_order_size: d("0.1"),
+            arcus_min_order_notional_usd: 5.0,
+            hl_sz_decimals: 1,
+            hl_min_order_notional_usd: 10.0,
+        });
+        let guard = DailyLossGuard::open(None, 0.05, 1_000.0, 1).unwrap();
+        let t0 = 1_768_487_400_000_u64;
+
+        // Dynamic cap = $150 restricts $500 clip down to <= 1.4 @ 100.08 (= $140.11 <= $150).
+        engine.set_dynamic_max_notional_usd(Some(150.0));
+        let act = engine.on_books(
+            t0,
+            &arc_book(t0, "99.89", "99.90", "10"),
+            &xyz_book(t0, &[("100.10", "10")], &[("100.11", "10")]),
+            t0,
+            &guard,
+            true,
+        );
+        match act {
+            BasisAction::EnterPairIoc {
+                qty,
+                arcus_limit_px,
+                xyz_limit_px,
+                ..
+            } => {
+                let ref_px = arcus_limit_px.max(xyz_limit_px);
+                assert!(qty > Decimal::ZERO && qty < d("2.0"));
+                assert!((qty * ref_px) <= d("150.0"));
+            }
+            other => panic!("expected capped EnterPairIoc, got {other:?}"),
+        }
+
+        // When existing open position >= dynamic cap ($150), new entries are blocked.
+        engine.reconcile_positions(d("2.0"), d("-2.0"), t0 + 10, t0 + 10, t0 + 10);
+        let blocked = engine.on_books(
+            t0 + 20,
+            &arc_book(t0 + 20, "99.89", "99.90", "10"),
+            &xyz_book(t0 + 20, &[("100.10", "10")], &[("100.11", "10")]),
+            t0 + 20,
+            &guard,
+            true,
+        );
+        assert!(matches!(
+            blocked,
+            BasisAction::Hold {
+                reason: "dynamic_equity_cap_reached"
+            }
+        ));
+
+        // weight=0 dynamic cap (0.0) blocks opens via exit-only while permitting exits!
+        engine.set_dynamic_max_notional_usd(Some(0.0));
+        let exit_act = engine.on_books(
+            t0 + 30,
+            &arc_book(t0 + 30, "100.05", "100.06", "10"),
+            &xyz_book(t0 + 30, &[("99.99", "10")], &[("100.00", "10")]),
+            t0 + 30,
+            &guard,
+            true,
+        );
+        assert!(
+            matches!(exit_act, BasisAction::ExitPairIoc { .. }),
+            "{exit_act:?}"
+        );
     }
 }

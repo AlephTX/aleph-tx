@@ -1092,6 +1092,12 @@ pub fn run_basis_benchmark() -> Result<BasisBenchmarkReport> {
         multi_oracle: None,
         latency_budget: Default::default(),
         spread_cost_entry_coeff: 0.0,
+        primary_entry_fee_bps: 0.0,
+        primary_exit_fee_bps: 0.0,
+        hedge_entry_fee_bps: 0.0,
+        hedge_exit_fee_bps: 0.0,
+        fee_rebate_bps: 0.0,
+        take_fraction: 0.5,
     };
     let constraints = BasisLegConstraints {
         primary_step_size: dec_s("0.01"),
@@ -1184,6 +1190,12 @@ mod tests {
                 multi_oracle: None,
                 latency_budget: Default::default(),
                 spread_cost_entry_coeff: 0.0,
+                primary_entry_fee_bps: 0.0,
+                primary_exit_fee_bps: 0.0,
+                hedge_entry_fee_bps: 0.0,
+                hedge_exit_fee_bps: 0.0,
+                fee_rebate_bps: 0.0,
+                take_fraction: 0.5,
             },
             constraints: BasisLegConstraints::default(),
             window: ReplayWindowSpec {
@@ -1294,6 +1306,12 @@ mod tests {
                 multi_oracle: None,
                 latency_budget: Default::default(),
                 spread_cost_entry_coeff: 0.0,
+                primary_entry_fee_bps: 0.0,
+                primary_exit_fee_bps: 0.0,
+                hedge_entry_fee_bps: 0.0,
+                hedge_exit_fee_bps: 0.0,
+                fee_rebate_bps: 0.0,
+                take_fraction: 0.5,
             },
             constraints: BasisLegConstraints {
                 primary_step_size: dec_s("0.01"),
@@ -1503,6 +1521,12 @@ mod tests {
             multi_oracle: None,
             latency_budget: Default::default(),
             spread_cost_entry_coeff: 0.0,
+            primary_entry_fee_bps: 0.0,
+            primary_exit_fee_bps: 0.0,
+            hedge_entry_fee_bps: 0.0,
+            hedge_exit_fee_bps: 0.0,
+            fee_rebate_bps: 0.0,
+            take_fraction: 0.5,
         };
         core_cfg.require_reference_oracle_for_entry = false;
         let mut engine = BasisCoreEngine::new(core_cfg, BasisLegConstraints::default()).unwrap();
@@ -1640,6 +1664,12 @@ mod tests {
                 multi_oracle: None,
                 latency_budget: Default::default(),
                 spread_cost_entry_coeff: 0.0,
+                primary_entry_fee_bps: 0.0,
+                primary_exit_fee_bps: 0.0,
+                hedge_entry_fee_bps: 0.0,
+                hedge_exit_fee_bps: 0.0,
+                fee_rebate_bps: 0.0,
+                take_fraction: 1.0,
             },
             constraints: BasisLegConstraints::default(),
             window: ReplayWindowSpec {
@@ -1655,8 +1685,8 @@ mod tests {
             tape_session_regime: SessionRegime::OffHours,
         };
 
-        // Entry frame (t=2_000): primary L1=100.00 (0.4), L2=100.20 (0.6) => 1.0 VWAP = 100.12.
-        // Hedge L1 bid=100.20 (5.0). L1-priced replay would record entry at 100.00; L2 VWAP records 100.12.
+        // Entry frame (t=2_000): primary L1=100.00 (0.4), L2=100.05 (0.6, +14.99 bp >= 10 bp) => 1.0 VWAP = 100.03.
+        // Hedge L1 bid=100.20 (5.0). L1-priced replay would record entry at 100.00; L2 VWAP records 100.03.
         let mut p_entry = NormalizedLegBook::from_l1(
             2_000,
             2_000,
@@ -1668,7 +1698,7 @@ mod tests {
         .unwrap();
         p_entry.asks = vec![
             (dec_s("100.00"), dec_s("0.4")),
-            (dec_s("100.20"), dec_s("0.6")),
+            (dec_s("100.05"), dec_s("0.6")),
         ];
         let h_entry = NormalizedLegBook::from_l1(
             2_000,
@@ -1681,7 +1711,7 @@ mod tests {
         .unwrap();
 
         // Exit frame (t=3_000): primary L1=100.20 (0.25), L2=100.00 (0.75) => 1.0 VWAP = 100.05.
-        // Hedge L1 ask=100.20 (5.0). Net PnL = (100.05 - 100.12) + (100.20 - 100.20) = -0.07 USD
+        // Hedge L1 ask=100.20 (5.0). Net PnL = (100.05 - 100.03) + (100.20 - 100.20) = +0.02 USD
         // (whereas buggy L1-touch pricing would claim +0.20 USD).
         let mut p_exit = NormalizedLegBook::from_l1(
             3_000,
@@ -1738,9 +1768,9 @@ mod tests {
         assert_eq!(report.exits_filled, 1);
         assert!(report.terminal_inv_primary.abs() <= 1e-12);
         assert!(report.terminal_inv_hedge.abs() <= 1e-12);
-        // Primary buy 100.12 + Hedge sell 100.20 + Primary sell 100.05 + Hedge buy 100.20 = 400.57.
-        assert!((report.traded_notional_usd - 400.57).abs() <= 1e-9);
-        assert!((report.realized_pnl_usd - (-0.07)).abs() <= 1e-9);
-        assert!((report.net_cash_usd - (-0.07)).abs() <= 1e-9);
+        // Primary buy 100.03 + Hedge sell 100.20 + Primary sell 100.05 + Hedge buy 100.20 = 400.48.
+        assert!((report.traded_notional_usd - 400.48).abs() <= 1e-9);
+        assert!((report.realized_pnl_usd - 0.02).abs() <= 1e-9);
+        assert!((report.net_cash_usd - 0.02).abs() <= 1e-9);
     }
 }
