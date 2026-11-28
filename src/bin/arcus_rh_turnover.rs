@@ -1256,6 +1256,7 @@ struct ArcusFillSnap {
     side: OrderSide,
     qty: f64,
     price: f64,
+    fee_usd: Option<f64>,
     created_at_us: u64,
 }
 
@@ -1460,6 +1461,7 @@ impl CanaryVenueApi for LiveVenueApi {
                 },
                 qty: f.size.to_f64().unwrap_or(f64::NAN),
                 price: f.price.to_f64().unwrap_or(f64::NAN),
+                fee_usd: f.fee.to_f64(),
                 created_at_us: f.created_at,
             })
             .collect())
@@ -1985,7 +1987,14 @@ fn apply_arcus_fill(
         return Ok(());
     }
     let matched_seq = oms.find_seq(fill.client_id.as_deref(), Some(fill.order_id.as_str()));
-    engine.on_passive_fill(unix_ms()?, fill.side, matched_seq, fill.qty, fill.price)?;
+    engine.on_passive_fill_with_actual_fee(
+        unix_ms()?,
+        fill.side,
+        matched_seq,
+        fill.qty,
+        fill.price,
+        fill.fee_usd,
+    )?;
     if let Some(released) = oms.on_fill_observed(
         fill.client_id.as_deref(),
         Some(fill.order_id.as_str()),
@@ -2253,6 +2262,7 @@ async fn handle_private_ws_event(
                     },
                     qty: f.size.to_f64().unwrap_or(f64::NAN),
                     price: f.price.to_f64().unwrap_or(f64::NAN),
+                    fee_usd: f.fee.to_f64(),
                     created_at_us: f.created_at,
                 };
                 apply_arcus_fill(
@@ -2286,6 +2296,7 @@ async fn handle_private_ws_event(
                     },
                     qty: f.size.to_f64().unwrap_or(f64::NAN),
                     price: f.price.to_f64().unwrap_or(f64::NAN),
+                    fee_usd: f.fee.to_f64(),
                     created_at_us: f.created_at,
                 };
                 apply_arcus_fill(
@@ -3381,7 +3392,7 @@ async fn run_canary_live_inner(
         journal_ms: unix_ms()?,
     })?;
 
-    let mut engine = ArcusRhTurnoverEngine::new(cfg.clone())?;
+    let mut engine = ArcusRhTurnoverEngine::new_live(cfg.clone())?;
     engine.reconcile_positions(unix_ms()?, inv_arc, inv_rh)?;
     tokio::pin!(shutdown);
 
@@ -3413,6 +3424,7 @@ async fn run_canary_live_inner(
     }
 
     let mut last_fills_poll_ms = 0_u64;
+    let mut last_cost_breaker_eval_ms = unix_ms()?;
     let mut last_valuation_ms = unix_ms()?;
     let mut observed_dual_eq = session_start_eq;
     let mut pnl_at_last_refresh = 0.0_f64;
@@ -3661,6 +3673,30 @@ async fn run_canary_live_inner(
                 max_skew_us,
             )
             .await?;
+
+            // Every 60 s (`cfg.cost_breaker_eval_interval_ms`), reconcile real exchange fills via
+            // `mandatory_fills_backfill` and recalculate `$/M` for the cost circuit breaker.
+            if loop_now_ms.saturating_sub(last_cost_breaker_eval_ms)
+                >= cfg.cost_breaker_eval_interval_ms
+            {
+                mandatory_fills_backfill(
+                    api,
+                    &mut arcus_budget.ip_read,
+                    &mut engine,
+                    &mut oms,
+                    journal,
+                    &mut seen_trade_ids,
+                    &mut last_fill_ts_us,
+                    &mut last_fills_poll_ms,
+                    "60s cost-breaker fills reconciliation",
+                )
+                .await?;
+                let eval_now = unix_ms()?;
+                let arc_vol = engine.metrics().arcus_volume_usd;
+                let arc_fees = engine.arcus_fees_usd();
+                engine.evaluate_reconciled_cost_breaker(eval_now, arc_vol, arc_fees)?;
+                last_cost_breaker_eval_ms = eval_now;
+            }
 
             // Mandatory dual-leg SHM BBO (zero REST BBO fallback).
             let now_ms = unix_ms()?;
@@ -4818,6 +4854,7 @@ mod tests {
                     },
                     qty: f.size.to_f64().unwrap_or(f64::NAN),
                     price: f.price.to_f64().unwrap_or(f64::NAN),
+                    fee_usd: f.fee.to_f64(),
                     created_at_us: f.created_at,
                 })
                 .collect())
@@ -8029,6 +8066,7 @@ mod tests {
                 side: OrderSide::Buy,
                 qty: q,
                 price: 100.0,
+                fee_usd: None,
                 created_at_us: 1_700_000_000_100_000 + idx * 1_000,
             };
             apply_arcus_fill(1, &f, &mut engine, &mut oms, &journal, &mut seen).unwrap();
@@ -8244,6 +8282,7 @@ mod tests {
                 side: OrderSide::Buy,
                 qty: 0.4,
                 price: 100.0,
+                fee_usd: None,
                 created_at_us: 1_700_000_000_000_000,
             },
             &mut engine,
@@ -8615,6 +8654,7 @@ mod tests {
             side: OrderSide::Buy,
             qty: f64::NAN,
             price: 100.0,
+            fee_usd: None,
             created_at_us: 1_700_000_000_000_000,
         };
         let err = apply_arcus_fill(1, &fill, &mut engine, &mut oms, &journal, &mut seen)
@@ -8741,6 +8781,74 @@ mod tests {
         };
         assert!(err.to_string().contains("unhedged"), "err={err}");
         assert!(engine_b.is_halted());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mandatory_fills_backfill_recalculates_real_fill_cost_breaker() {
+        let dir = test_dir("reconciled_cost_breaker");
+        let shm_path = dir.join("bbo_shm");
+        let mut cfg = base_live_test_cfg(&dir, &shm_path);
+        cfg.arcus_maker_fee_bps = 0.0; // Configured fee says 0 bp
+        cfg.max_cost_per_million_usd = 5.0;
+        cfg.min_cost_breaker_volume_usd = 100.0;
+
+        let now_us = unix_ms().unwrap() * 1_000;
+        let srv = spawn_fake_venue(FakeVenueState {
+            arcus_equity: 250.0,
+            rh_equity: 250.0,
+            arcus_fills: vec![json!({
+                "tradeId": "tr-cb-1",
+                "orderId": "oid-cb-1",
+                "clientId": "a-0001-000000000001",
+                "marketId": 1,
+                "side": "BUY",
+                "size": "2.0",
+                "price": "100.0",
+                "fee": "0.05",
+                "role": "MAKER",
+                "createdAt": now_us,
+            })],
+            ..Default::default()
+        })
+        .await;
+        let api = HttpFakeVenueApi::new(srv.base_url.clone());
+        let mut ip_bucket = IpReadBucketGuard::default();
+        let mut engine = ArcusRhTurnoverEngine::new_live(cfg).unwrap();
+        let mut oms = ArcusMakerOms::new();
+        let journal = TurnoverJournal::open_and_check_restart(dir.join("j.ndjson")).unwrap();
+        let mut seen = HashSet::new();
+        let mut last_fill_us = 0_u64;
+        let mut last_poll_ms = 0_u64;
+
+        mandatory_fills_backfill(
+            &api,
+            &mut ip_bucket,
+            &mut engine,
+            &mut oms,
+            &journal,
+            &mut seen,
+            &mut last_fill_us,
+            &mut last_poll_ms,
+            "cost-breaker-test",
+        )
+        .await
+        .unwrap();
+
+        assert!((engine.arcus_fees_usd() - 0.05).abs() < 1e-9);
+        let cost = engine
+            .evaluate_reconciled_cost_breaker(
+                unix_ms().unwrap(),
+                engine.metrics().arcus_volume_usd,
+                engine.arcus_fees_usd(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!((cost - 250.0).abs() < 1e-6, "got {cost}");
+        assert_eq!(
+            engine.halt_reason(),
+            Some(aleph_tx::strategy::arcus_rh_turnover::HaltReason::CostPerMillionBreached)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

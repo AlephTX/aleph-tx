@@ -29,6 +29,10 @@ pub enum PassiveExitStage {
     Stage3Touch,
 }
 
+fn default_urgent_ioc_unrealized_pnl_bps() -> f64 {
+    -1.0
+}
+
 /// Configuration for queue-position-aware exit escalation. Default `enabled = false`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -38,8 +42,12 @@ pub struct QueueExitConfig {
     pub fill_intensity_base_per_sec: f64,
     /// Advance passive exit stage one step if `queue_ahead / intensity` exceeds this threshold (`> 0`).
     pub max_expected_fill_sec: f64,
-    /// Multiple of `max_expected_fill_sec` triggering immediate reduce-only IOC when unrealized PnL < 0 (`> 1`).
+    /// Multiple of `max_expected_fill_sec` triggering escalation when unrealized PnL <= `urgent_ioc_unrealized_pnl_bps` (`> 1`).
     pub urgent_ioc_fill_sec_mult: f64,
+    /// Minimum unrealized loss (bps, `<= 0.0`, default `-1.0`) required before deep-queue backlog
+    /// escalates to urgent exit, preventing `-0.01 bp` micro-noise from firing taker IOCs.
+    #[serde(default = "default_urgent_ioc_unrealized_pnl_bps")]
+    pub urgent_ioc_unrealized_pnl_bps: f64,
 }
 
 impl Default for QueueExitConfig {
@@ -49,6 +57,7 @@ impl Default for QueueExitConfig {
             fill_intensity_base_per_sec: 2.0,
             max_expected_fill_sec: 6.0,
             urgent_ioc_fill_sec_mult: 2.5,
+            urgent_ioc_unrealized_pnl_bps: default_urgent_ioc_unrealized_pnl_bps(),
         }
     }
 }
@@ -66,6 +75,11 @@ impl QueueExitConfig {
         ensure!(
             self.urgent_ioc_fill_sec_mult.is_finite() && self.urgent_ioc_fill_sec_mult > 1.0,
             "queue_exit.urgent_ioc_fill_sec_mult must be finite and > 1.0"
+        );
+        ensure!(
+            self.urgent_ioc_unrealized_pnl_bps.is_finite()
+                && self.urgent_ioc_unrealized_pnl_bps <= 0.0,
+            "queue_exit.urgent_ioc_unrealized_pnl_bps must be finite and <= 0.0"
         );
         Ok(())
     }
@@ -135,6 +149,22 @@ impl Default for HybridExitConfig {
 }
 
 impl HybridExitConfig {
+    /// Safe RWA exit configuration: escalates mild hazards & deep queue backlogs to
+    /// `Stage3Touch` passive `reduce_only` quoting before taker IOC, reserving IOC for
+    /// catastrophe stop-loss (`-10.0 bps`) or `timeout_ms`.
+    pub fn rwa_safe() -> Self {
+        Self {
+            passive_touch_before_hazard_ioc: true,
+            catastrophe_ioc_unrealized_pnl_bps: Some(-10.0),
+            queue_exit: QueueExitConfig {
+                enabled: true,
+                urgent_ioc_unrealized_pnl_bps: -1.5,
+                ..QueueExitConfig::default()
+            },
+            ..Self::default()
+        }
+    }
+
     /// Fail closed on invalid stage ordering, thresholds, or missing reduce-only exemptions.
     pub fn validate(&self) -> Result<()> {
         self.queue_exit.validate()?;
@@ -384,17 +414,23 @@ impl HybridExitController {
             let expected_fill_s = queue_ahead / self.config.queue_exit.fill_intensity_base_per_sec;
             let urgent_limit_s = self.config.queue_exit.max_expected_fill_sec
                 * self.config.queue_exit.urgent_ioc_fill_sec_mult;
-            if expected_fill_s > urgent_limit_s && signed_unrealized_bps < 0.0 {
-                self.active_slot = None;
-                return Ok(self.early_hazard_hedge_lock(
-                    is_buy,
-                    abs_inv,
-                    input.bid_touch,
-                    input.ask_touch,
-                    input.tick_size,
-                    signed_unrealized_bps,
-                    adverse_momentum_bps,
-                ));
+            if expected_fill_s > urgent_limit_s
+                && signed_unrealized_bps <= self.config.queue_exit.urgent_ioc_unrealized_pnl_bps
+            {
+                if self.config.passive_touch_before_hazard_ioc {
+                    stage = PassiveExitStage::Stage3Touch;
+                } else {
+                    self.active_slot = None;
+                    return Ok(self.early_hazard_hedge_lock(
+                        is_buy,
+                        abs_inv,
+                        input.bid_touch,
+                        input.ask_touch,
+                        input.tick_size,
+                        signed_unrealized_bps,
+                        adverse_momentum_bps,
+                    ));
+                }
             }
             if expected_fill_s > self.config.queue_exit.max_expected_fill_sec {
                 stage = match stage {
@@ -1185,5 +1221,33 @@ mod tests {
             } if (qty - 3.0).abs() < 1e-12
         ));
         assert!(ctrl.active_slot().is_none());
+    }
+
+    #[test]
+    fn micro_noise_minus_one_hundredth_bp_does_not_trigger_queue_exit_ioc() {
+        // Default queue_exit requires <= -1.0 bp unrealized loss before urgent IOC escalation;
+        // -0.01 bp micro-noise advances passive stage only, avoiding unnecessary taker IOC fees.
+        let mut cfg = HybridExitConfig::default();
+        cfg.queue_exit.enabled = true;
+        let mut ctrl = HybridExitController::new(cfg).unwrap();
+
+        let mut tiny_loss = base_input(1_001_000, 5.0, 99.9999, 0.0); // -0.01 bp
+        tiny_loss.queue_ahead_base = Some(40.0); // 20s > 15s urgent threshold
+        let directive = ctrl.evaluate(tiny_loss).unwrap();
+        assert!(matches!(
+            directive,
+            ExitDirective::PassiveReduce(slot) if slot.stage == PassiveExitStage::Stage2Mid
+        ));
+
+        // With rwa_safe() (passive_touch_before_hazard_ioc = true), even -3.0 bp deep-queue
+        // stays on Stage3Touch passive reduce_only instead of paying taker IOC fees.
+        let mut rwa_ctrl = HybridExitController::new(HybridExitConfig::rwa_safe()).unwrap();
+        let mut mild_loss = base_input(1_001_000, 5.0, 99.97, 0.0); // -3.0 bp
+        mild_loss.queue_ahead_base = Some(40.0);
+        let rwa_dir = rwa_ctrl.evaluate(mild_loss).unwrap();
+        assert!(matches!(
+            rwa_dir,
+            ExitDirective::PassiveReduce(slot) if slot.stage == PassiveExitStage::Stage3Touch && slot.reduce_only
+        ));
     }
 }

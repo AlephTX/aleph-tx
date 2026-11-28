@@ -105,6 +105,12 @@ fn default_requote_threshold_ticks() -> u32 {
 fn default_hedge_delay_ms() -> u64 {
     DEFAULT_HEDGE_DELAY_MS
 }
+fn default_rh_speedbump_ms() -> u64 {
+    300
+}
+fn default_cost_breaker_eval_interval_ms() -> u64 {
+    60_000
+}
 fn default_submit_rtt_ms() -> u64 {
     50
 }
@@ -167,6 +173,76 @@ fn default_cancel_lease_refresh_after_secs() -> u64 {
 }
 fn default_cancel_lease_stop_before_expiry_secs() -> u64 {
     8
+}
+fn default_carry_min_hold_ms() -> u64 {
+    4 * 3_600_000
+}
+fn default_carry_max_hold_ms() -> u64 {
+    24 * 3_600_000
+}
+fn default_carry_max_spread_ticks() -> u32 {
+    1
+}
+fn default_carry_quiet_book_ms() -> u64 {
+    300
+}
+
+/// Configuration for the `4-24h` funding-carry subsidized low-frequency rotation prototype.
+/// Default `enabled = false` to preserve existing high-frequency Method 2 baseline behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CarryRotationConfig {
+    pub enabled: bool,
+    /// Minimum holding duration before rotation unwind (`ms`, default `4h = 14_400_000`).
+    #[serde(default = "default_carry_min_hold_ms")]
+    pub min_hold_ms: u64,
+    /// Hard maximum holding duration forcing rotation unwind (`ms`, default `24h = 86_400_000`).
+    #[serde(default = "default_carry_max_hold_ms")]
+    pub max_hold_ms: u64,
+    /// Maximum allowed L1 spread in ticks on Arcus and RH (`default 1`).
+    #[serde(default = "default_carry_max_spread_ticks")]
+    pub max_spread_ticks: u32,
+    /// Quiet-book gate: minimum milliseconds since last Arcus or RH BBO price change (`default 300`).
+    #[serde(default = "default_carry_quiet_book_ms")]
+    pub quiet_book_ms: u64,
+    /// Minimum projected net funding carry over `min_hold_ms` (`bps`, default `0.0`).
+    #[serde(default)]
+    pub min_net_carry_bps: f64,
+    /// Alternate opening direction (`Buy -> Sell -> Buy`) across completed rotation cycles (`default true`).
+    #[serde(default = "default_true")]
+    pub alternate_sides: bool,
+}
+
+impl Default for CarryRotationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_hold_ms: default_carry_min_hold_ms(),
+            max_hold_ms: default_carry_max_hold_ms(),
+            max_spread_ticks: default_carry_max_spread_ticks(),
+            quiet_book_ms: default_carry_quiet_book_ms(),
+            min_net_carry_bps: 0.0,
+            alternate_sides: true,
+        }
+    }
+}
+
+impl CarryRotationConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.min_hold_ms > 0 && self.max_hold_ms >= self.min_hold_ms,
+            "carry_rotation requires 0 < min_hold_ms <= max_hold_ms"
+        );
+        ensure!(
+            self.max_spread_ticks > 0,
+            "carry_rotation.max_spread_ticks must be > 0"
+        );
+        ensure!(
+            self.min_net_carry_bps.is_finite(),
+            "carry_rotation.min_net_carry_bps must be finite"
+        );
+        Ok(())
+    }
 }
 
 /// Configuration for Method 2 (`Arcus Passive PostOnly Maker x Lighter-RH Taker Hedge`).
@@ -247,6 +323,10 @@ pub struct ArcusRhTurnoverConfig {
     /// Mandatory non-zero Lighter-RH taker hedge latency (330 ms default; 0 rejected by `--check`).
     #[serde(default = "default_hedge_delay_ms")]
     pub hedge_delay_ms: u64,
+    /// Lighter-RH venue taker speed-bump already enforced by the exchange (`300 ms` default),
+    /// subtracted in live mode so the engine never double-delays to `630 ms + RTT`.
+    #[serde(default = "default_rh_speedbump_ms")]
+    pub rh_speedbump_ms: u64,
     #[serde(default = "default_submit_rtt_ms")]
     pub submit_rtt_ms: u64,
     #[serde(default = "default_cancel_rtt_ms")]
@@ -282,6 +362,16 @@ pub struct ArcusRhTurnoverConfig {
     pub max_cost_per_million_usd: f64,
     #[serde(default = "default_min_cost_breaker_volume_usd")]
     pub min_cost_breaker_volume_usd: f64,
+    /// Cadence (`ms`, default `60_000`) for recalculating `$/M` from real reconciled exchange fills.
+    #[serde(default = "default_cost_breaker_eval_interval_ms")]
+    pub cost_breaker_eval_interval_ms: u64,
+    /// When `true` (enabled in live canary), `CostPerMillionBreached` triggers exclusively on
+    /// real reconciled exchange fill checkpoints rather than configured-rate running estimates.
+    #[serde(default)]
+    pub use_reconciled_cost_breaker: bool,
+    /// Optional `4-24h` funding-carry subsidized low-frequency rotation prototype.
+    #[serde(default)]
+    pub carry_rotation: CarryRotationConfig,
     #[serde(default = "default_max_l1_depth_fraction")]
     pub max_l1_depth_fraction: f64,
     #[serde(default = "default_queue_ahead_fraction")]
@@ -343,6 +433,7 @@ impl Default for ArcusRhTurnoverConfig {
             max_improve_ticks: default_max_improve_ticks(),
             requote_threshold_ticks: default_requote_threshold_ticks(),
             hedge_delay_ms: default_hedge_delay_ms(),
+            rh_speedbump_ms: default_rh_speedbump_ms(),
             submit_rtt_ms: default_submit_rtt_ms(),
             cancel_rtt_ms: default_cancel_rtt_ms(),
             hedge_slippage_bps: default_hedge_slippage_bps(),
@@ -358,6 +449,9 @@ impl Default for ArcusRhTurnoverConfig {
             require_fresh_usdg_usdc_peg: false,
             max_cost_per_million_usd: default_max_cost_per_million_usd(),
             min_cost_breaker_volume_usd: default_min_cost_breaker_volume_usd(),
+            cost_breaker_eval_interval_ms: default_cost_breaker_eval_interval_ms(),
+            use_reconciled_cost_breaker: false,
+            carry_rotation: CarryRotationConfig::default(),
             max_l1_depth_fraction: default_max_l1_depth_fraction(),
             queue_ahead_fraction: default_queue_ahead_fraction(),
             declared_end_ms: None,
@@ -528,6 +622,11 @@ impl ArcusRhTurnoverConfig {
             self.min_cost_breaker_volume_usd.is_finite() && self.min_cost_breaker_volume_usd >= 0.0,
             "min_cost_breaker_volume_usd must be >= 0"
         );
+        ensure!(
+            self.cost_breaker_eval_interval_ms > 0,
+            "cost_breaker_eval_interval_ms must be > 0"
+        );
+        self.carry_rotation.validate()?;
         ensure!(
             self.max_l1_depth_fraction.is_finite()
                 && self.max_l1_depth_fraction > 0.0
@@ -936,7 +1035,25 @@ pub struct ArcusRhTurnoverEngine {
     consecutive_hedge_failures: u32,
     realized_spread_pnl_usd: f64,
     fees_usd: f64,
+    rh_fees_usd: f64,
     fx_drag_usd: f64,
+
+    // Reconciled 60s real-fill cost breaker & live double-delay avoidance
+    live_execution_mode: bool,
+    reconciled_arcus_volume_usd: f64,
+    reconciled_fees_usd: f64,
+    last_cost_breaker_eval_ms: Option<u64>,
+    last_cost_per_m_reconciled_usd: Option<f64>,
+
+    // 4-24h funding-carry subsidized low-frequency rotation prototype state
+    last_bbo_change_ms: u64,
+    prev_arc_touch: Option<(f64, f64)>,
+    prev_rh_touch: Option<(f64, f64)>,
+    carry_next_side: OrderSide,
+    carry_open_since_ms: Option<u64>,
+    carry_open_side: Option<OrderSide>,
+    arc_funding_bps_per_hr: Option<f64>,
+    rh_funding_bps_per_hr: Option<f64>,
 
     halt_reason: Option<HaltReason>,
 }
@@ -977,9 +1094,111 @@ impl ArcusRhTurnoverEngine {
             consecutive_hedge_failures: 0,
             realized_spread_pnl_usd: 0.0,
             fees_usd: 0.0,
+            rh_fees_usd: 0.0,
             fx_drag_usd: 0.0,
+            live_execution_mode: false,
+            reconciled_arcus_volume_usd: 0.0,
+            reconciled_fees_usd: 0.0,
+            last_cost_breaker_eval_ms: None,
+            last_cost_per_m_reconciled_usd: None,
+            last_bbo_change_ms: 0,
+            prev_arc_touch: None,
+            prev_rh_touch: None,
+            carry_next_side: OrderSide::Buy,
+            carry_open_since_ms: None,
+            carry_open_side: None,
+            arc_funding_bps_per_hr: None,
+            rh_funding_bps_per_hr: None,
             halt_reason: None,
         })
+    }
+
+    /// Construct a live-canary engine that avoids double-sleeping `330 ms` on top of RH's
+    /// `300 ms` venue speed-bump (`effective_pre_send_hedge_delay_ms() == 0`) and gates the
+    /// `$/M` cost circuit breaker on 60 s reconciled exchange fills.
+    pub fn new_live(mut cfg: ArcusRhTurnoverConfig) -> Result<Self> {
+        cfg.use_reconciled_cost_breaker = true;
+        let mut eng = Self::new(cfg)?;
+        eng.live_execution_mode = true;
+        Ok(eng)
+    }
+
+    /// Pre-send delay added locally after an Arcus passive fill before dispatching the RH IOC.
+    ///
+    /// Offline deterministic replay (`live_execution_mode = false`) uses the full
+    /// `hedge_delay_ms` (`330 ms`, modeling RH's `300 ms` speed-bump + RTT). Live execution
+    /// (`live_execution_mode = true`) subtracts `rh_speedbump_ms` + `submit_rtt_ms` (0 ms for
+    /// `330 ms` vs `300 ms + 50 ms`) so we never double-delay to `630 ms + RTT`.
+    #[inline]
+    pub fn effective_pre_send_hedge_delay_ms(&self) -> u64 {
+        if self.live_execution_mode {
+            self.cfg.hedge_delay_ms.saturating_sub(
+                self.cfg
+                    .rh_speedbump_ms
+                    .saturating_add(self.cfg.submit_rtt_ms),
+            )
+        } else {
+            self.cfg.hedge_delay_ms
+        }
+    }
+
+    /// Update observed hourly funding rates (`bps / hour`, positive = longs pay shorts) for
+    /// the `4-24h` funding-carry subsidized rotation prototype.
+    pub fn on_funding_rates(
+        &mut self,
+        now_ms: u64,
+        arc_rate_bps_per_hr: f64,
+        rh_rate_bps_per_hr: f64,
+    ) -> Result<()> {
+        self.check_monotonic_clock(now_ms)?;
+        ensure!(
+            arc_rate_bps_per_hr.is_finite() && rh_rate_bps_per_hr.is_finite(),
+            "funding rates must be finite"
+        );
+        self.arc_funding_bps_per_hr = Some(arc_rate_bps_per_hr);
+        self.rh_funding_bps_per_hr = Some(rh_rate_bps_per_hr);
+        Ok(())
+    }
+
+    /// Accumulated Arcus-side fees (real exchange fill fees when supplied, else configured rate).
+    #[inline]
+    pub fn arcus_fees_usd(&self) -> f64 {
+        self.fees_usd - self.rh_fees_usd
+    }
+
+    /// Recalculate `$/M` cost from real reconciled exchange fills (invoked every `60 s`
+    /// alongside `mandatory_fills_backfill`) and trip `CostPerMillionBreached` if over cap.
+    pub fn evaluate_reconciled_cost_breaker(
+        &mut self,
+        now_ms: u64,
+        reconciled_arcus_volume_usd: f64,
+        reconciled_arcus_fees_usd: f64,
+    ) -> Result<Option<f64>> {
+        self.check_monotonic_clock(now_ms)?;
+        ensure!(
+            reconciled_arcus_volume_usd.is_finite()
+                && reconciled_arcus_volume_usd >= 0.0
+                && reconciled_arcus_fees_usd.is_finite(),
+            "reconciled cost inputs must be finite and volume >= 0"
+        );
+        self.reconciled_arcus_volume_usd = reconciled_arcus_volume_usd;
+        self.reconciled_fees_usd = reconciled_arcus_fees_usd + self.rh_fees_usd;
+        self.last_cost_breaker_eval_ms = Some(now_ms);
+        let realized_cash =
+            self.realized_spread_pnl_usd - self.reconciled_fees_usd - self.fx_drag_usd;
+        if reconciled_arcus_volume_usd >= self.cfg.min_cost_breaker_volume_usd
+            && reconciled_arcus_volume_usd > 0.0
+        {
+            let cost_per_m = (-realized_cash / reconciled_arcus_volume_usd) * 1_000_000.0;
+            self.last_cost_per_m_reconciled_usd = Some(cost_per_m);
+            if cost_per_m > self.cfg.max_cost_per_million_usd {
+                self.halt_reason = Some(HaltReason::CostPerMillionBreached);
+            }
+            Ok(Some(cost_per_m))
+        } else {
+            self.last_cost_per_m_reconciled_usd = None;
+            Ok(None)
+        }
     }
 
     #[inline]
@@ -1203,7 +1422,8 @@ impl ArcusRhTurnoverEngine {
             self.halt_reason = Some(HaltReason::DailyLossLimit);
             return;
         }
-        if self.arcus_volume_usd >= self.cfg.min_cost_breaker_volume_usd
+        if !self.cfg.use_reconciled_cost_breaker
+            && self.arcus_volume_usd >= self.cfg.min_cost_breaker_volume_usd
             && self.arcus_volume_usd > 0.0
         {
             let cost_per_m = (-self.realized_cash_pnl_usd() / self.arcus_volume_usd) * 1_000_000.0;
@@ -1517,6 +1737,15 @@ impl ArcusRhTurnoverEngine {
             return Ok(actions);
         }
 
+        let arc_touch = (arc_book.bid_px, arc_book.ask_px);
+        let rh_touch = (rh_book.bid_px, rh_book.ask_px);
+        if self.prev_arc_touch != Some(arc_touch) || self.prev_rh_touch != Some(rh_touch) {
+            self.prev_arc_touch = Some(arc_touch);
+            self.prev_rh_touch = Some(rh_touch);
+            self.last_bbo_change_ms = now_ms;
+        }
+        let quiet_elapsed_ms = now_ms.saturating_sub(self.last_bbo_change_ms);
+
         // Update causal microprice, lead impulse, and causal EWMA fair basis.
         let arc_micro = arc_book.microprice(self.cfg.microprice_alpha_weight);
         let rh_micro = rh_book.microprice(self.cfg.microprice_alpha_weight);
@@ -1648,7 +1877,44 @@ impl ArcusRhTurnoverEngine {
                     self.arc_confirmed_pos > 1e-9 && pos_usd >= self.cfg.min_notional_usd
                 }
             };
-            let desired_qty = if non_crossing_pair && room_base > 0.0 {
+            let carry_allows_side = if self.cfg.carry_rotation.enabled {
+                let cr = self.cfg.carry_rotation;
+                let max_spr = f64::from(cr.max_spread_ticks) * self.cfg.tick_size + 1e-9;
+                let spread_ok = (arc_book.ask_px - arc_book.bid_px) <= max_spr
+                    && (rh_book.ask_px - rh_book.bid_px) <= max_spr;
+                let quiet_ok = quiet_elapsed_ms >= cr.quiet_book_ms;
+                let carrying = self.arc_confirmed_pos.abs() > 1e-9;
+                if carrying {
+                    if !is_reducing {
+                        false
+                    } else {
+                        let hold_ms = self
+                            .carry_open_since_ms
+                            .map_or(0, |t0| now_ms.saturating_sub(t0));
+                        if hold_ms >= cr.max_hold_ms {
+                            true
+                        } else {
+                            hold_ms >= cr.min_hold_ms && spread_ok && quiet_ok
+                        }
+                    }
+                } else if cr.alternate_sides && side != self.carry_next_side {
+                    false
+                } else {
+                    let carry_ok = match (self.arc_funding_bps_per_hr, self.rh_funding_bps_per_hr) {
+                        (Some(arc_r), Some(rh_r)) => {
+                            // Long Arcus / Short RH receives `rh_r - arc_r` bps/hr; Short Arcus / Long RH receives `arc_r - rh_r`.
+                            let hourly_carry = side.sign() * (rh_r - arc_r);
+                            let hold_hours = (cr.min_hold_ms as f64) / 3_600_000.0;
+                            hourly_carry * hold_hours >= cr.min_net_carry_bps
+                        }
+                        _ => cr.min_net_carry_bps <= 0.0,
+                    };
+                    spread_ok && quiet_ok && carry_ok
+                }
+            } else {
+                true
+            };
+            let desired_qty = if non_crossing_pair && room_base > 0.0 && carry_allows_side {
                 if is_reducing {
                     let target_usd = pos_usd.min(self.cfg.clip_usd);
                     let q = round_qty_down_to_lot(
@@ -1733,11 +1999,30 @@ impl ArcusRhTurnoverEngine {
         fill_qty: f64,
         fill_px: f64,
     ) -> Result<()> {
+        self.on_passive_fill_with_actual_fee(now_ms, side, order_seq, fill_qty, fill_px, None)
+    }
+
+    /// Record a passive Arcus maker fill with optional authoritative exchange fee (`actual_fee_usd`).
+    ///
+    /// In live mode (`effective_pre_send_hedge_delay_ms()`), this schedules the hedge without
+    /// actively sleeping `330 ms` on top of Lighter-RH's `300 ms` venue speed-bump.
+    pub fn on_passive_fill_with_actual_fee(
+        &mut self,
+        now_ms: u64,
+        side: OrderSide,
+        order_seq: Option<u64>,
+        fill_qty: f64,
+        fill_px: f64,
+        actual_fee_usd: Option<f64>,
+    ) -> Result<()> {
         self.check_monotonic_clock(now_ms)?;
         ensure!(
             fill_qty.is_finite() && fill_qty > 0.0 && fill_px.is_finite() && fill_px > 0.0,
             "invalid passive fill qty/price"
         );
+        if let Some(fee) = actual_fee_usd {
+            ensure!(fee.is_finite(), "actual_fee_usd must be finite");
+        }
         // Only a fill attributed to the slot's own order consumes its reservation. A fill that
         // matches no tracked order (`None`, e.g. a late fill on an already released order) still
         // moves the position and gets hedged below, but must not shrink the reservation of a
@@ -1753,14 +2038,29 @@ impl ArcusRhTurnoverEngine {
             }
         }
 
+        let prev_pos = self.arc_confirmed_pos;
         self.arc_confirmed_pos += side.sign() * fill_qty;
+        if self.cfg.carry_rotation.enabled {
+            if prev_pos.abs() <= 1e-9 && self.arc_confirmed_pos.abs() > 1e-9 {
+                self.carry_open_since_ms = Some(now_ms);
+                self.carry_open_side = Some(side);
+            } else if prev_pos.abs() > 1e-9 && self.arc_confirmed_pos.abs() <= 1e-9 {
+                let opened = self.carry_open_side.unwrap_or(side);
+                if self.cfg.carry_rotation.alternate_sides {
+                    self.carry_next_side = opened.opposite();
+                }
+                self.carry_open_since_ms = None;
+                self.carry_open_side = None;
+            }
+        }
         let notional = fill_qty * fill_px;
         self.arcus_volume_usd += notional;
-        self.fees_usd += notional * (self.cfg.arcus_maker_fee_bps / 10_000.0);
+        self.fees_usd +=
+            actual_fee_usd.unwrap_or_else(|| notional * (self.cfg.arcus_maker_fee_bps / 10_000.0));
         self.passive_fills += 1;
         self.apply_fifo_lot(side, fill_qty, fill_px);
 
-        let exec_at_ms = now_ms.saturating_add(self.cfg.hedge_delay_ms);
+        let exec_at_ms = now_ms.saturating_add(self.effective_pre_send_hedge_delay_ms());
         self.enqueue_hedge_with_residual(side.opposite(), fill_qty, exec_at_ms, 0, fill_px)?;
         self.check_risk_breakers();
         Ok(())
@@ -1824,7 +2124,9 @@ impl ArcusRhTurnoverEngine {
             self.rh_confirmed_pos += h.side.sign() * actual_filled;
             let notional = actual_filled * fill_px;
             self.rh_volume_usd += notional;
-            self.fees_usd += notional * (self.cfg.rh_taker_fee_bps / 10_000.0);
+            let rh_fee = notional * (self.cfg.rh_taker_fee_bps / 10_000.0);
+            self.fees_usd += rh_fee;
+            self.rh_fees_usd += rh_fee;
             self.fx_drag_usd += notional * (self.cfg.fx_drag_bps / 10_000.0);
             self.apply_fifo_lot(h.side, actual_filled, fill_px);
             self.hedges_completed += 1;
@@ -4558,5 +4860,196 @@ mod tests {
 
         let _ = fs::remove_file(&jpath);
         let _ = fs::remove_file(&ep_path);
+    }
+
+    #[test]
+    fn live_mode_avoids_double_330ms_delay_and_60s_reconciled_cost_breaker_uses_real_fills() {
+        let mut cfg = test_cfg();
+        cfg.hedge_delay_ms = 330;
+        cfg.rh_speedbump_ms = 300;
+        cfg.submit_rtt_ms = 50;
+        cfg.max_cost_per_million_usd = 5.0;
+        cfg.min_cost_breaker_volume_usd = 100.0;
+        cfg.cost_breaker_eval_interval_ms = 60_000;
+
+        let mut eng = ArcusRhTurnoverEngine::new_live(cfg).unwrap();
+        assert_eq!(eng.effective_pre_send_hedge_delay_ms(), 0);
+
+        // Passive fill with real exchange fee $0.05 on $100 notional ($500/M > $5/M):
+        // (1) Must dispatch hedge IMMEDIATELY on next tick (0 ms pre-send delay, avoiding 630ms+RTT);
+        // (2) Cost breaker must NOT trip until 60s reconciled checkpoint evaluate_reconciled_cost_breaker().
+        eng.on_passive_fill_with_actual_fee(10_000, OrderSide::Buy, None, 1.0, 100.0, Some(0.05))
+            .unwrap();
+        assert_eq!(eng.halt_reason(), None);
+
+        let step = eng
+            .on_book(
+                10_001,
+                book(99.98, 100.02, 5.0, 10_001),
+                book(99.99, 100.01, 5.0, 10_001),
+            )
+            .unwrap();
+        let d = step
+            .hedge_dispatch
+            .expect("live mode must dispatch immediately without double-sleeping 330ms");
+        eng.on_hedge_complete(10_310, d.hedge_id, 1.0, 100.00, false)
+            .unwrap();
+        assert_eq!(eng.halt_reason(), None);
+
+        // At 60s checkpoint with real reconciled exchange fills, cost breaker evaluates $/M and halts.
+        let cost = eng
+            .evaluate_reconciled_cost_breaker(70_000, 100.0, 0.05)
+            .unwrap()
+            .unwrap();
+        assert!(cost > 5.0, "expected > $5/M, got {cost}");
+        assert_eq!(eng.halt_reason(), Some(HaltReason::CostPerMillionBreached));
+    }
+
+    #[test]
+    fn carry_rotation_enforces_1tick_spread_300ms_quiet_4h_to_24h_hold_and_side_alternation() {
+        let mut cfg = test_cfg();
+        cfg.tick_size = 0.01;
+        cfg.clip_usd = 100.0;
+        cfg.max_inventory_usd = 200.0;
+        cfg.carry_rotation = CarryRotationConfig {
+            enabled: true,
+            min_hold_ms: 4 * 3_600_000,
+            max_hold_ms: 24 * 3_600_000,
+            max_spread_ticks: 1,
+            quiet_book_ms: 300,
+            min_net_carry_bps: 1.0,
+            alternate_sides: true,
+        };
+        let mut eng = ArcusRhTurnoverEngine::new(cfg).unwrap();
+        // Long Arcus / Short RH receives (rh_rate - arc_rate) = +0.5 bp/hr -> +2.0 bps over 4h >= 1.0 bp.
+        eng.on_funding_rates(1_000, -0.2, 0.3).unwrap();
+
+        // 1) Wide spread (2 ticks = 0.02 > 1 tick) blocked even after 300ms quiet.
+        let wide = eng
+            .on_book(
+                1_000,
+                book(99.99, 100.01, 5.0, 1_000),
+                book(99.99, 100.01, 5.0, 1_000),
+            )
+            .unwrap();
+        assert_eq!(wide.quote_action_len, 0);
+
+        // 2) 1-tick spread arrives at t=2_000 -> book changed, so quiet_book_ms=300 blocks at t=2_000 & t=2_200.
+        let moved = eng
+            .on_book(
+                2_000,
+                book(100.00, 100.01, 5.0, 2_000),
+                book(100.00, 100.01, 5.0, 2_000),
+            )
+            .unwrap();
+        assert_eq!(moved.quote_action_len, 0);
+        let too_soon = eng
+            .on_book(
+                2_200,
+                book(100.00, 100.01, 5.0, 2_200),
+                book(100.00, 100.01, 5.0, 2_200),
+            )
+            .unwrap();
+        assert_eq!(too_soon.quote_action_len, 0);
+
+        // 3) At t=2_300 (>= 300ms quiet), 1-tick spread + favorable carry opens ONLY Buy (side alternation #1).
+        let open_buy = eng
+            .on_book(
+                2_300,
+                book(100.00, 100.01, 5.0, 2_300),
+                book(100.00, 100.01, 5.0, 2_300),
+            )
+            .unwrap();
+        assert_eq!(open_buy.quote_action_len, 1);
+        let buy_seq = match open_buy.quote_actions[0].unwrap() {
+            QuoteActionKind::PlacePostOnly {
+                side: OrderSide::Buy,
+                order_seq,
+                ..
+            } => order_seq,
+            other => panic!("expected Buy open, got {other:?}"),
+        };
+
+        // Fill Buy @ 100.00 and hedge Sell @ 100.00.
+        eng.on_passive_fill(2_350, OrderSide::Buy, Some(buy_seq), 1.0, 100.00)
+            .unwrap();
+        let h_buy = eng
+            .on_book(
+                2_700,
+                book(100.00, 100.01, 5.0, 2_700),
+                book(100.00, 100.01, 5.0, 2_700),
+            )
+            .unwrap()
+            .hedge_dispatch
+            .unwrap();
+        eng.on_hedge_complete(2_710, h_buy.hedge_id, 1.0, 100.00, false)
+            .unwrap();
+
+        // 4) Inside 4h min_hold (e.g. +2h): zero opening or unwinding quotes!
+        let mid_hold = eng
+            .on_book(
+                2_350 + 2 * 3_600_000,
+                book(100.00, 100.01, 5.0, 2_350 + 2 * 3_600_000),
+                book(100.00, 100.01, 5.0, 2_350 + 2 * 3_600_000),
+            )
+            .unwrap();
+        assert_eq!(mid_hold.quote_action_len, 0);
+
+        // 5) After 4h min_hold (+4h + 300ms quiet), Sell unwind activates and closes flat!
+        let t_unwind = 2_350 + 4 * 3_600_000 + 500;
+        let unwind = eng
+            .on_book(
+                t_unwind,
+                book(100.00, 100.01, 5.0, t_unwind),
+                book(100.00, 100.01, 5.0, t_unwind),
+            )
+            .unwrap();
+        assert_eq!(unwind.quote_action_len, 1);
+        let sell_unwind_seq = match unwind.quote_actions[0].unwrap() {
+            QuoteActionKind::PlacePostOnly {
+                side: OrderSide::Sell,
+                order_seq,
+                ..
+            } => order_seq,
+            other => panic!("expected Sell unwind, got {other:?}"),
+        };
+        eng.on_passive_fill(
+            t_unwind + 50,
+            OrderSide::Sell,
+            Some(sell_unwind_seq),
+            1.0,
+            100.01,
+        )
+        .unwrap();
+        let h_sell = eng
+            .on_book(
+                t_unwind + 400,
+                book(100.00, 100.01, 5.0, t_unwind + 400),
+                book(100.00, 100.01, 5.0, t_unwind + 400),
+            )
+            .unwrap()
+            .hedge_dispatch
+            .unwrap();
+        eng.on_hedge_complete(t_unwind + 410, h_sell.hedge_id, 1.0, 100.01, false)
+            .unwrap();
+
+        // 6) Flip carry sign for short Arcus / Long RH (+0.5 bp/hr) -> next open alternates to Sell!
+        let t_cycle2 = t_unwind + 1_000;
+        eng.on_funding_rates(t_cycle2, 0.3, -0.2).unwrap();
+        let open_sell = eng
+            .on_book(
+                t_cycle2 + 300,
+                book(100.00, 100.01, 5.0, t_cycle2 + 300),
+                book(100.00, 100.01, 5.0, t_cycle2 + 300),
+            )
+            .unwrap();
+        assert_eq!(open_sell.quote_action_len, 1);
+        assert!(matches!(
+            open_sell.quote_actions[0],
+            Some(QuoteActionKind::PlacePostOnly {
+                side: OrderSide::Sell,
+                ..
+            })
+        ));
     }
 }

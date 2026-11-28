@@ -572,6 +572,8 @@ pub struct MakerHedgeQuoter {
     fast_fair: Option<f64>,
     first_ms: Option<u64>,
     last_ms: Option<u64>,
+    last_maker_recv_ms: Option<u64>,
+    last_hedge_recv_ms: Option<u64>,
     ref_ring: [RefPoint; REF_RING_CAP],
     ref_head: usize,
     ref_len: usize,
@@ -589,6 +591,8 @@ impl MakerHedgeQuoter {
             fast_fair: None,
             first_ms: None,
             last_ms: None,
+            last_maker_recv_ms: None,
+            last_hedge_recv_ms: None,
             ref_ring: [RefPoint::default(); REF_RING_CAP],
             ref_head: 0,
             ref_len: 0,
@@ -750,14 +754,24 @@ impl MakerHedgeQuoter {
         {
             return Err(QuoteBlock::InvalidBook);
         }
-        // Check book staleness before folding into `self.fair` or advancing `self.last_ms`,
-        // so frozen/stale feeds never poison the fair-basis EMA or mask `max_gap_ms` re-seeding.
-        if now_ms - maker.recv_ms > self.cfg.max_book_age_ms {
+        // Check book staleness and per-feed receipt monotonicity before folding into `self.fair`
+        // or advancing `self.last_ms`, so frozen/regressed feeds never poison the fair-basis EMA.
+        if now_ms - maker.recv_ms > self.cfg.max_book_age_ms
+            || self
+                .last_maker_recv_ms
+                .is_some_and(|prev| maker.recv_ms < prev)
+        {
             return Err(QuoteBlock::StaleMaker);
         }
-        if now_ms - hedge.recv_ms > self.cfg.max_book_age_ms {
+        if now_ms - hedge.recv_ms > self.cfg.max_book_age_ms
+            || self
+                .last_hedge_recv_ms
+                .is_some_and(|prev| hedge.recv_ms < prev)
+        {
             return Err(QuoteBlock::StaleHedge);
         }
+        self.last_maker_recv_ms = Some(maker.recv_ms);
+        self.last_hedge_recv_ms = Some(hedge.recv_ms);
         let (maker_anchor, hedge_anchor) = if self.cfg.use_microprice_anchor {
             let ma = match maker_l1 {
                 Some((bs, as_)) => maker.microprice(bs, as_),
@@ -2043,5 +2057,48 @@ mod tests {
         ] {
             assert!(bad.validate().is_err());
         }
+    }
+
+    #[test]
+    fn regressed_maker_or_hedge_recv_ms_fails_closed_without_polluting_fair() {
+        let mut q = MakerHedgeQuoter::new(cfg()).unwrap();
+        let now = warm(&mut q, (99.99, 100.01), (99.99, 100.01));
+
+        // Regressed maker.recv_ms (< last fresh recv_ms `now - 100`) even within max_book_age_ms
+        // must fail closed with StaleMaker and leave fair basis untouched.
+        assert_eq!(
+            q.step(
+                now,
+                t(109.99, 110.01, now - 200),
+                t(99.99, 100.01, now),
+                0.0,
+            ),
+            Err(QuoteBlock::StaleMaker)
+        );
+
+        // Regressed hedge.recv_ms (< last fresh recv_ms `now - 100`) must fail closed with StaleHedge.
+        assert_eq!(
+            q.step(
+                now + 50,
+                t(99.99, 100.01, now + 50),
+                t(94.99, 95.01, now - 200),
+                0.0,
+            ),
+            Err(QuoteBlock::StaleHedge)
+        );
+
+        let out = q
+            .step(
+                now + 100,
+                t(99.99, 100.01, now + 100),
+                t(99.99, 100.01, now + 100),
+                0.0,
+            )
+            .unwrap();
+        assert!(
+            out.fair_basis_bps.abs() < 1e-9,
+            "regressed snapshots polluted fair basis: {}",
+            out.fair_basis_bps
+        );
     }
 }

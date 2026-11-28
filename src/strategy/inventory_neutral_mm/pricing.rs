@@ -68,17 +68,46 @@ pub(super) struct AnchorParams {
 }
 
 pub(super) fn anchor_quotes_to_touch(params: &AnchorParams) -> (f64, f64) {
-    let join_buffer = (params.penny_ticks.max(1.0) * params.tick_size).max(params.tick_size);
-    let flatten_bias = params.inventory_urgency_ratio.abs().clamp(0.0, 1.0) * params.tick_size;
-    let bid_join_buffer = if params.inventory_urgency_ratio > 0.0 {
-        join_buffer + flatten_bias
+    const TICK_EPS: f64 = 1e-9;
+    let tick = if params.tick_size.is_finite() && params.tick_size > 0.0 {
+        params.tick_size
     } else {
-        (join_buffer - flatten_bias).max(params.tick_size)
+        return (params.raw_bid, params.raw_ask);
     };
-    let ask_join_buffer = if params.inventory_urgency_ratio < 0.0 {
+    let floor_tick = |px: f64| ((px / tick) + TICK_EPS).floor().max(1.0) * tick;
+    let ceil_tick = |px: f64| ((px / tick) - TICK_EPS).ceil().max(1.0) * tick;
+
+    if !params.raw_bid.is_finite()
+        || !params.raw_ask.is_finite()
+        || !params.bid_touch.is_finite()
+        || !params.ask_touch.is_finite()
+        || params.bid_touch <= 0.0
+        || params.ask_touch <= params.bid_touch
+    {
+        return (params.raw_bid, params.raw_ask);
+    }
+
+    let penny = if params.penny_ticks.is_finite() {
+        params.penny_ticks.max(1.0)
+    } else {
+        1.0
+    };
+    let urgency = if params.inventory_urgency_ratio.is_finite() {
+        params.inventory_urgency_ratio
+    } else {
+        0.0
+    };
+    let join_buffer = (penny * tick).max(tick);
+    let flatten_bias = urgency.abs().clamp(0.0, 1.0) * tick;
+    let bid_join_buffer = if urgency > 0.0 {
         join_buffer + flatten_bias
     } else {
-        (join_buffer - flatten_bias).max(params.tick_size)
+        (join_buffer - flatten_bias).max(tick)
+    };
+    let ask_join_buffer = if urgency < 0.0 {
+        join_buffer + flatten_bias
+    } else {
+        (join_buffer - flatten_bias).max(tick)
     };
     let join_bid = if params.ask_touch - params.bid_touch > bid_join_buffer {
         params.ask_touch - bid_join_buffer
@@ -93,17 +122,25 @@ pub(super) fn anchor_quotes_to_touch(params: &AnchorParams) -> (f64, f64) {
     // Touch limits may make a quote less aggressive, never more aggressive
     // than its fair-value/fee-aware model price. Pulling distant quotes toward
     // the local book can erase edge when the venue dislocates from the anchor.
-    let mut bid = params
-        .raw_bid
-        .min(join_bid)
-        .min(params.ask_touch - params.tick_size);
-    let mut ask = params
-        .raw_ask
-        .max(join_ask)
-        .max(params.bid_touch + params.tick_size);
+    let mut bid = floor_tick(
+        params
+            .raw_bid
+            .min(join_bid)
+            .min(params.ask_touch - tick)
+            .max(tick),
+    );
+    let mut ask = ceil_tick(
+        params
+            .raw_ask
+            .max(join_ask)
+            .max(params.bid_touch + tick)
+            .max(tick),
+    );
 
-    bid = (bid / params.tick_size).floor() * params.tick_size;
-    ask = (ask / params.tick_size).ceil() * params.tick_size;
+    if bid >= ask {
+        bid = floor_tick(bid.min(params.bid_touch).max(tick));
+        ask = ceil_tick(ask.max(params.ask_touch).max(tick));
+    }
     (bid, ask)
 }
 
@@ -136,8 +173,18 @@ pub(super) fn stabilize_crossed_quotes(
         return None;
     }
 
-    let safe_bid = (bid_touch / tick_size).floor() * tick_size;
-    let safe_ask = (ask_touch / tick_size).ceil() * tick_size;
+    const TICK_EPS: f64 = 1e-9;
+    let touch_bid = (((bid_touch / tick_size) + TICK_EPS).floor().max(1.0)) * tick_size;
+    let touch_ask = (((ask_touch / tick_size) - TICK_EPS).ceil().max(1.0)) * tick_size;
+    // Never pull either quote more aggressive than the model's already computed price.
+    let safe_bid = (((bid.min(touch_bid) / tick_size) + TICK_EPS)
+        .floor()
+        .max(1.0))
+        * tick_size;
+    let safe_ask = (((ask.max(touch_ask) / tick_size) - TICK_EPS)
+        .ceil()
+        .max(1.0))
+        * tick_size;
 
     if safe_bid < safe_ask {
         Some((safe_bid, safe_ask))
@@ -167,13 +214,22 @@ pub(super) fn fee_aware_half_spread(
 }
 
 pub(super) fn momentum_half_spreads(half_spread: f64, momentum_bps: f64, scale: f64) -> (f64, f64) {
+    if !half_spread.is_finite() || half_spread <= 0.0 {
+        return (0.0, 0.0);
+    }
+    if !momentum_bps.is_finite() || !scale.is_finite() {
+        return (half_spread, half_spread);
+    }
     let adjustment = (momentum_bps / 10.0).clamp(-0.5, 0.5) * scale.clamp(0.0, 1.0);
     // Rising fair value exposes the resting ask to informed buyers; widen the
-    // ask. Falling fair value symmetrically widens the bid against sellers.
-    (
-        half_spread * (1.0 - adjustment),
-        half_spread * (1.0 + adjustment),
-    )
+    // ask fully while capping tightening on the trailing bid (at most 50% of `adjustment`)
+    // so two-sided spread never shrinks below `2 * half_spread` and one-sided fee edge holds.
+    let (bid_mult, ask_mult) = if adjustment >= 0.0 {
+        (1.0 - 0.5 * adjustment, 1.0 + adjustment)
+    } else {
+        (1.0 - adjustment, 1.0 + 0.5 * adjustment)
+    };
+    (half_spread * bid_mult, half_spread * ask_mult)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -233,5 +289,46 @@ impl MakerPriceBounds {
             OrderSide::Buy => price <= self.max_bid,
             OrderSide::Sell => price >= self.min_ask,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anchor_quotes_narrow_spread_never_crosses_and_stabilize_never_pulls_more_aggressive() {
+        // 3-tick spread with penny_ticks=1.0 previously allowed join_bid > join_ask (2105.02 > 2105.01).
+        let (bid, ask) = anchor_quotes_to_touch(&AnchorParams {
+            raw_bid: 2105.05,
+            raw_ask: 2105.00,
+            bid_touch: 2105.00,
+            ask_touch: 2105.03,
+            tick_size: 0.01,
+            penny_ticks: 1.0,
+            inventory_urgency_ratio: 0.0,
+        });
+        assert!(bid < ask, "anchored quotes crossed: bid={bid}, ask={ask}");
+        assert!(bid <= 2105.00 + 1e-9 && ask >= 2105.03 - 1e-9);
+
+        // When crossed quotes are already wider/safer than touch on one side, stabilize_crossed_quotes
+        // must never pull that side MORE aggressive than its input price.
+        let (sb, sa) = stabilize_crossed_quotes(2180.00, 2179.00, 2188.07, 2188.17, 0.01).unwrap();
+        assert!(sb < sa);
+        assert!(sb <= 2180.00 + 1e-9, "pulled bid up from 2180.00 to {sb}");
+        assert!((sa - 2188.17).abs() < 1e-9);
+    }
+
+    #[test]
+    fn momentum_half_spreads_guards_nan_and_bounds_trailing_tightening() {
+        assert_eq!(momentum_half_spreads(2.0, f64::NAN, 1.0), (2.0, 2.0));
+        assert_eq!(momentum_half_spreads(-1.0, 10.0, 1.0), (0.0, 0.0));
+
+        // Extreme upward momentum widens ask +50% (3.0) while capping bid tightening at -25% (1.5),
+        // keeping two-sided spread >= 2 * half_spread (4.5 >= 4.0) and never collapsing by 50%.
+        let (bid, ask) = momentum_half_spreads(2.0, 50.0, 1.0);
+        assert!((ask - 3.0).abs() < 1e-9);
+        assert!((bid - 1.5).abs() < 1e-9);
+        assert!(bid + ask >= 4.0 - 1e-9);
     }
 }
