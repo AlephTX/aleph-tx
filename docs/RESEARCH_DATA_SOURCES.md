@@ -2957,3 +2957,29 @@ what became visible at recovery without determining the complete number
 of missing trades or an alternative cash outcome. All 12 original Core
 BTC cash results retain their frozen status.
 [W23 same-venue reconnect snapshot](../.agent-state/forward_ops_20261118/w23_core_native_reconnect_ack_trade_witness_20261125/REPORT.md)
+
+The P3 spread-cost-filter sensitivity audit reuses the original
+hash-verified basis OFAT summaries. It matches the four 300- and
+500-clip comparisons within each of the original W21 and W23 BTC/ETH
+units, preserving the producer's split labels and existing fees. The
+six eligible traded selection units exclude the two noncontinuous
+W14 units and three zero-turnover RWA units, all retained in the
+inventory. In the four holdout-labelled units, coefficient 0.35
+improves unit modeled PnL on all four versus zero. Applying only to
+that arm an additional 0.10 bp on traded notional leaves two
+improvements, and 0.15 bp leaves none. The replay metric is realized
+model PnL less modeled fees. This sensitivity does not supply actual
+settled funding, account costs, or cash.
+[P3 same-window friction sensitivity](../.agent-state/forward_ops_20261118/basis_ofat_same_window_friction_sensitivity_20261126/REPORT.md)
+
+The P1 cash-component comparison uses both original, hash-verified
+book-diff replay summaries and the ledger identity at 6ade2dd. It
+retains all seven arms, eight selection units, and four holdout-labelled
+units across W21 and W23. Under each arm's respective modeled notional,
+S1_db05 improves the holdout-labeled metric by 0.30421 bp versus the
+base, with 0.25297 bp from the combined funding-minus-paired-fees
+residual. This arithmetic decomposition leaves individual funding and
+paired fees unknown in the summary and does not establish actual
+account cash or a causal cancellation attribution. All twelve
+S1_db05 model nets remain negative.
+[P1 cash components](../.agent-state/forward_ops_20261118/p1_mm_modeled_edge_cash_components_20261126/REPORT.md)

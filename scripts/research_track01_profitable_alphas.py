@@ -623,8 +623,13 @@ def _check_print_fill(
     target_notional_usd: float,
     l1_depth_usd: float,
 ) -> tuple[bool, float, int]:
-    """Strict `public_trades` print verification for a resting PostOnly limit order."""
-    if tr_tuple is None or target_notional_usd <= 0.0 or l1_depth_usd <= 0.0:
+    """Strict `public_trades` print verification for a resting PostOnly limit order.
+
+    Participation (`L1_DEPTH_CAP_FRAC * sz`) is valued at the resting limit price `rest_px`
+    so trade-through prints at `px != rest_px` conserve base quantity rather than distorting
+    budget up/down by print-price drift.
+    """
+    if tr_tuple is None or rest_px <= 0.0 or target_notional_usd <= 0.0 or l1_depth_usd <= 0.0:
         return False, 0.0, t_start
     tr_ts, tr_sgn, tr_px, tr_sz = tr_tuple
     if not tr_ts:
@@ -649,7 +654,8 @@ def _check_print_fill(
         else:
             matched = (sgn > 0 and px >= rest_px - 1e-12) or (px > rest_px + 1e-12)
         if matched:
-            acc_print_notl += px * sz
+            # Measure matched print capacity in base units valued at rest_px (fill execution price).
+            acc_print_notl += rest_px * sz
             fill_ts = tr_ts[idx]
             if L1_DEPTH_CAP_FRAC * acc_print_notl >= cap_l1:
                 return True, cap_l1, fill_ts
@@ -894,10 +900,16 @@ def _execute_exit(
 ) -> tuple[float, float, float, float, float, float, int, bool, float, int]:
     """Execute exit with optional PostOnly chase + iterative 0.5*L1 IOC unwinds + MTM residual.
 
+    Tracks remaining inventory and per-quote L1 visible depth (`rem_avail_base_by_quote`) in
+    **base quantity** (`notl / px_in`), while charging execution volume (`maker_vol` / `taker_vol`)
+    at actual exit fill prices and converting remaining base quantity back to entry-cost USD
+    residual (`rem_base * px_in`).
+
     When `conserve_exit_depth=True` (default P0 fix):
-      - Tracks `rem_avail_by_quote` keyed by displayed quote timestamp so a single book snapshot
-        is never reused across subsequent `j_cur` steps or double-counted across maker partial
-        exit + taker fallback on the same touch.
+      - Tracks `rem_avail_base_by_quote` keyed by `(quote_ts_ms, book_side)` (`+1` = bid,
+        `-1` = ask) so a passive exit resting on `-side` only consumes `-side` L1 depth
+        (leaving opposite-side IOC liquidity untouched), while repeated IOC steps hitting
+        `side` on the same book snapshot share one `0.5 * L1` cap without double-counting.
       - Enforces strict declared cutoff `ts_ms[j_cur] + TAKER_DELAY_MS <= sig.t1_ms` so exits
         arriving past `t1_ms` stay explicit terminal residual MTM/exposure.
 
@@ -907,46 +919,66 @@ def _execute_exit(
     ts_ms = sig.ts_ms
     n = len(ts_ms)
     t_exit_dec = ts_ms[j_exit]
-    rem = notl
     last_fill_out = min(sig.t1_ms, t_exit_dec + TAKER_DELAY_MS)
+    if px_in <= 0.0 or notl <= 0.0 or not (math.isfinite(px_in) and math.isfinite(notl)):
+        return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, last_fill_out, False, 0.0, j_exit
+
+    rem_base = notl / px_in
     clipped_here = False
     realized_px_pnl = 0.0
     realized_fnd = 0.0
     maker_vol = 0.0
     taker_vol = 0.0
-    rem_avail_by_quote: dict[int, float] = {}
+    # Keyed by `(quote_ts_ms, book_side)` (+1 bid, -1 ask) so opposite book sides stay independent.
+    rem_avail_base_by_quote: dict[tuple[int, int], float] = {}
 
     if exec_mode == "maker_postonly" and exit_reason in passive_exit_reasons:
         t_xr = t_exit_dec + MAKER_DELAY_MS
         t_xc = min(t_xr + MAKER_CHASE_WINDOW_MS, sig.t1_ms - 1_000)
+        maker_posted = False
         q_o = _latest_at(sig.bbo, sig.bbo_ts, t_xr)
         if q_o is not None and (t_xr - q_o[0]) <= DEFAULT_MAX_QUOTE_AGE_MS:
             rp = q_o[1] if (-side) > 0 else q_o[3]
             rs = q_o[2] if (-side) > 0 else q_o[4]
             if rp > 0.0 and rs > 0.0:
-                q_ts_m = int(q_o[0])
-                cap_m = L1_DEPTH_CAP_FRAC * rp * rs
-                avail_m = rem_avail_by_quote.get(q_ts_m, cap_m) if conserve_exit_depth else cap_m
-                ok_o, fill_o, fo_ts = _check_print_fill(
-                    sig.tr, t_xr, t_xc, -side, rp, min(rem, avail_m), rp * rs
+                maker_posted = True
+                q_ts_m = (int(q_o[0]), -side)
+                cap_m_base = L1_DEPTH_CAP_FRAC * rs
+                avail_m_base = (
+                    rem_avail_base_by_quote.get(q_ts_m, cap_m_base)
+                    if conserve_exit_depth
+                    else cap_m_base
                 )
-                if ok_o and fill_o > 0.0:
-                    sl = min(rem, avail_m, fill_o) if conserve_exit_depth else min(rem, fill_o)
+                target_m_notl = min(rem_base, avail_m_base) * rp
+                ok_o, fill_o_notl, fo_ts = _check_print_fill(
+                    sig.tr, t_xr, t_xc, -side, rp, target_m_notl, rp * rs
+                )
+                if ok_o and fill_o_notl > 0.0:
+                    fill_o_base = fill_o_notl / rp
+                    sl_base = (
+                        min(rem_base, avail_m_base, fill_o_base)
+                        if conserve_exit_depth
+                        else min(rem_base, fill_o_base)
+                    )
                     if conserve_exit_depth:
-                        rem_avail_by_quote[q_ts_m] = max(0.0, avail_m - sl)
-                    if sl > 0.0:
-                        realized_px_pnl += side * (rp / px_in - 1.0) * sl
+                        rem_avail_base_by_quote[q_ts_m] = max(0.0, avail_m_base - sl_base)
+                    if sl_base > 0.0:
+                        sl_entry_notl = sl_base * px_in
+                        sl_exec_notl = sl_base * rp
+                        realized_px_pnl += side * (rp - px_in) * sl_base
                         realized_fnd += _funding_cash_usd(
-                            sig.ctx, sig.ctx_ts, t_fill_in, fo_ts, side * sl
+                            sig.ctx, sig.ctx_ts, t_fill_in, fo_ts, side * sl_entry_notl
                         )
-                        maker_vol += sl
-                        rem -= sl
+                        maker_vol += sl_exec_notl
+                        rem_base = max(0.0, rem_base - sl_base)
                         last_fill_out = max(last_fill_out, fo_ts)
-        j_cur = max(j_exit, bisect.bisect_left(ts_ms, t_xc))
+        # Only wait until chase-window end if a passive exit actually rested; otherwise fall back from t_xr.
+        fallback_from = max(t_xr, t_xc) if maker_posted else t_xr
+        j_cur = max(j_exit, bisect.bisect_left(ts_ms, fallback_from))
     else:
         j_cur = j_exit
 
-    while rem > 1e-6 and j_cur < n:
+    while (rem_base * px_in) > 1e-6 and j_cur < n:
         if conserve_exit_depth and ts_ms[j_cur] + TAKER_DELAY_MS > sig.t1_ms:
             break
         t_ex = (
@@ -956,42 +988,51 @@ def _execute_exit(
         )
         f_out = _taker_fill(sig.bbo, sig.bbo_ts, t_ex, -side, DEFAULT_MAX_QUOTE_AGE_MS)
         if f_out is not None:
-            q_ts = int(f_out[2])
-            cap_raw = L1_DEPTH_CAP_FRAC * f_out[1]
+            px_out, l1_out_usd, q_ts_raw = f_out
+            # IOC exit of direction `-side` crosses against book side `side`.
+            q_ts = (int(q_ts_raw), side)
+            cap_raw_base = L1_DEPTH_CAP_FRAC * (l1_out_usd / px_out)
             if conserve_exit_depth:
-                avail = (
-                    min(cap_raw, rem_avail_by_quote[q_ts])
-                    if q_ts in rem_avail_by_quote
-                    else cap_raw
+                avail_base = (
+                    min(cap_raw_base, rem_avail_base_by_quote[q_ts])
+                    if q_ts in rem_avail_base_by_quote
+                    else cap_raw_base
                 )
             else:
-                avail = cap_raw
-            sl = min(rem, avail)
-            if sl < rem - 1e-6:
+                avail_base = cap_raw_base
+            sl_base = min(rem_base, avail_base)
+            if (sl_base * px_in) < (rem_base * px_in) - 1e-6:
                 clipped_here = True
-            if sl > 0.0:
+            if sl_base > 0.0:
                 if conserve_exit_depth:
-                    rem_avail_by_quote[q_ts] = max(0.0, avail - sl)
-                realized_px_pnl += side * (f_out[0] / px_in - 1.0) * sl
+                    rem_avail_base_by_quote[q_ts] = max(0.0, avail_base - sl_base)
+                sl_entry_notl = sl_base * px_in
+                sl_exec_notl = sl_base * px_out
+                realized_px_pnl += side * (px_out - px_in) * sl_base
                 realized_fnd += _funding_cash_usd(
-                    sig.ctx, sig.ctx_ts, t_fill_in, t_ex, side * sl
+                    sig.ctx, sig.ctx_ts, t_fill_in, t_ex, side * sl_entry_notl
                 )
-                taker_vol += sl
-                rem -= sl
+                taker_vol += sl_exec_notl
+                rem_base = max(0.0, rem_base - sl_base)
                 last_fill_out = max(last_fill_out, t_ex)
-        if rem <= 1e-6:
+        if (rem_base * px_in) <= 1e-6:
             break
         j_cur += 1
 
     res_mtm_px_pnl = 0.0
     res_fnd = 0.0
-    if rem > 1e-6:
-        last_q = (_latest_at(sig.bbo, sig.bbo_ts, sig.t1_ms) or sig.bbo[-1]) if conserve_exit_depth else sig.bbo[-1]
+    rem_res = rem_base * px_in
+    if rem_res > 1e-6:
+        last_q = (
+            (_latest_at(sig.bbo, sig.bbo_ts, sig.t1_ms) or sig.bbo[-1])
+            if conserve_exit_depth
+            else sig.bbo[-1]
+        )
         px_mtm = last_q[1] if side > 0 else last_q[3]
-        res_mtm_px_pnl = side * (px_mtm / px_in - 1.0) * rem
-        res_fnd = _funding_cash_usd(sig.ctx, sig.ctx_ts, t_fill_in, sig.t1_ms, side * rem)
+        res_mtm_px_pnl = side * (px_mtm - px_in) * rem_base
+        res_fnd = _funding_cash_usd(sig.ctx, sig.ctx_ts, t_fill_in, sig.t1_ms, side * rem_res)
     else:
-        rem = 0.0
+        rem_res = 0.0
 
     return (
         realized_px_pnl,
@@ -1002,7 +1043,7 @@ def _execute_exit(
         taker_vol,
         last_fill_out,
         clipped_here,
-        rem,
+        rem_res,
         j_cur,
     )
 

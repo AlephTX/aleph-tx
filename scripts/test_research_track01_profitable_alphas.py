@@ -162,8 +162,9 @@ class TestResearchTrack01ProfitableAlphas(unittest.TestCase):
         self.assertTrue(math.isclose(res_legacy[5], 500.0, abs_tol=1e-9))
         self.assertTrue(math.isclose(res_legacy[8], 0.0, abs_tol=1e-9))
 
-        # (a2) Maker partial exit ($60) + taker fallback on the SAME touch ($200 L1 @ 50% cap = $100)
-        # -> total exit fill capped at $100 ($60 maker + $40 taker), $400 residual
+        # (a2) Maker partial exit ($60 @ 100.04 on ask side) + taker fallback on bid side
+        # (bid_sz = 2.0 -> 0.5*L1 = 1.0 base) use separate per-side budgets at the same snapshot,
+        # while repeated taker fallback steps still consume the single 1.0-base bid budget once.
         steps_mk = list(range(1_000, 16_000, 1_000))
         ask_px = 100.04
         ask_sz = 200.0 / ask_px
@@ -190,9 +191,197 @@ class TestResearchTrack01ProfitableAlphas(unittest.TestCase):
         res_mk = mod._execute_exit(
             sig_mk, 0, 1, 100.0, 500.0, 500, "mean_reversion", ("mean_reversion",), "maker_postonly"
         )
-        self.assertTrue(math.isclose(res_mk[4], 60.0, abs_tol=1e-9))  # maker_vol
-        self.assertTrue(math.isclose(res_mk[5], 40.0, abs_tol=1e-9))  # taker_vol
-        self.assertTrue(math.isclose(res_mk[8], 400.0, abs_tol=1e-9))  # rem_residual
+        expected_mk_base = 60.0 / ask_px
+        expected_tk_base = 1.0  # 0.5 * bid_sz (opposite side from maker ask queue)
+        self.assertTrue(math.isclose(res_mk[4], 60.0, abs_tol=1e-9))  # maker_vol at ask_px
+        self.assertTrue(math.isclose(res_mk[5], expected_tk_base * 100.0, abs_tol=1e-9))  # taker_vol
+        self.assertTrue(
+            math.isclose(res_mk[8], (5.0 - expected_mk_base - expected_tk_base) * 100.0, abs_tol=1e-9)
+        )
+
+    def test_p0_exit_side_scoped_depth_independence_and_same_side_cap(self) -> None:
+        # Both long and short mixed exits keep bid & ask L1 budgets independent on the same
+        # quote snapshot, while repeated IOC unwinds on one snapshot still cap at 0.5*L1 once.
+        for label, direction, printed_price in (
+            ("long", 1, 110.0),
+            ("short", -1, 90.0),
+        ):
+            bid_sz = 10.0 if direction == 1 else 2.0
+            ask_sz = 2.0 if direction == 1 else 10.0
+            maker_px, taker_px = (101.0, 99.0) if direction == 1 else (99.0, 101.0)
+            for case, print_sz, refresh, exp_mk, exp_tk, exp_res in (
+                ("same_snapshot", 2.0, False, 1.0, 5.0, 0.0),
+                ("single_through_print", 1.0, False, 0.5, 5.0, 0.5),
+                ("no_maker_repeated_ioc", 0.0, False, 0.0, 5.0, 1.0),
+                ("fresh_snapshot", 2.0, True, 1.0, 5.0, 0.0),
+            ):
+                bbo = [(1_000, 99.0, bid_sz, 101.0, ask_sz)]
+                if refresh:
+                    bbo.append((11_400, 99.0, bid_sz, 101.0, ask_sz))
+                tr = ([1_500], [direction], [printed_price], [print_sz]) if print_sz > 0.0 else None
+                sig = mod.PrecomputedDirectionalSeries(
+                    t0_ms=0,
+                    t1_ms=17_000,
+                    ts_ms=[1_000, 11_200, 11_700, 12_200],
+                    mom_ready=[],
+                    mom_sig_bps=[],
+                    rev_ready=[],
+                    rev_r15_bps=[],
+                    rev_r60_bps=[],
+                    spread_bps=[],
+                    fnd_bps=[],
+                    bid_px=[],
+                    ask_px=[],
+                    bbo=bbo,
+                    bbo_ts=[q[0] for q in bbo],
+                    tr=tr,
+                    ctx=[],
+                    ctx_ts=[],
+                )
+                out = mod._execute_exit(
+                    sig, 0, direction, 100.0, 600.0, 500, "mean_reversion", ("mean_reversion",), "maker_postonly"
+                )
+                msg = f"{label}:{case}"
+                self.assertTrue(math.isclose(out[4] / maker_px, exp_mk, abs_tol=1e-9), msg=msg)
+                self.assertTrue(math.isclose(out[5] / taker_px, exp_tk, abs_tol=1e-9), msg=msg)
+                self.assertTrue(math.isclose(out[8] / 100.0, exp_res, abs_tol=1e-9), msg=msg)
+
+    def test_p0_exit_base_quantity_budget_across_unequal_exit_prices(self) -> None:
+        # Holding 5 base units entered at $100 ($500 notional) vs a 2.0 base unit L1 book (cap = 1.0 base/side).
+        # At exit prices ($50, $100, $200), taker alone fills 1.0 base on the bid; maker (0.5 base on ask)
+        # + taker fallback (1.0 base on opposite bid) fill 1.5 base with exact cash conservation.
+        for exit_px in (50.0, 100.0, 200.0):
+            ask_px = exit_px + 0.04
+            steps = [1_000, 2_000, 16_000]
+            sig_tk = mod.PrecomputedDirectionalSeries(
+                t0_ms=0,
+                t1_ms=17_000,
+                ts_ms=steps,
+                mom_ready=[],
+                mom_sig_bps=[],
+                rev_ready=[],
+                rev_r15_bps=[],
+                rev_r60_bps=[],
+                spread_bps=[],
+                fnd_bps=[],
+                bid_px=[],
+                ask_px=[],
+                bbo=[(1_000, exit_px, 2.0, ask_px, 2.0)],
+                bbo_ts=[1_000],
+                tr=None,
+                ctx=[],
+                ctx_ts=[],
+            )
+            res_tk = mod._execute_exit(sig_tk, 0, 1, 100.0, 500.0, 500, "max_hold", (), "taker")
+            self.assertTrue(math.isclose(res_tk[5], 1.0 * exit_px, abs_tol=1e-9))
+            self.assertTrue(math.isclose(res_tk[8], 400.0, abs_tol=1e-9))
+            self.assertTrue(math.isclose(res_tk[0], 1.0 * (exit_px - 100.0), abs_tol=1e-9))
+            self.assertTrue(math.isclose(res_tk[2], 4.0 * (exit_px - 100.0), abs_tol=1e-9))
+
+            # Maker fills 0.5 base (1.0 print * 50%) on ask @ ask_px; taker fallback fills 1.0 base on bid @ exit_px
+            sig_mk = mod.PrecomputedDirectionalSeries(
+                t0_ms=0,
+                t1_ms=17_000,
+                ts_ms=list(range(1_000, 18_000, 1_000)),
+                mom_ready=[],
+                mom_sig_bps=[],
+                rev_ready=[],
+                rev_r15_bps=[],
+                rev_r60_bps=[],
+                spread_bps=[],
+                fnd_bps=[],
+                bid_px=[],
+                ask_px=[],
+                bbo=[(1_000, exit_px, 2.0, ask_px, 2.0)],
+                bbo_ts=[1_000],
+                tr=([1_500], [1], [ask_px], [1.0]),
+                ctx=[],
+                ctx_ts=[],
+            )
+            res_mk = mod._execute_exit(
+                sig_mk, 0, 1, 100.0, 500.0, 500, "mean_reversion", ("mean_reversion",), "maker_postonly"
+            )
+            self.assertTrue(math.isclose(res_mk[4], 0.5 * ask_px, abs_tol=1e-9))
+            self.assertTrue(math.isclose(res_mk[5], 1.0 * exit_px, abs_tol=1e-9))
+            self.assertTrue(math.isclose(res_mk[8], 350.0, abs_tol=1e-9))
+            expected_realized = 0.5 * (ask_px - 100.0) + 1.0 * (exit_px - 100.0)
+            self.assertTrue(math.isclose(res_mk[0], expected_realized, abs_tol=1e-9))
+            self.assertTrue(math.isclose(res_mk[2], 3.5 * (exit_px - 100.0), abs_tol=1e-9))
+
+        # Short position entered at $100 ($500 = 5.0 base) closing at $50 (ask=50.0, cap=1.0 base)
+        sig_short = mod.PrecomputedDirectionalSeries(
+            t0_ms=0,
+            t1_ms=3_000,
+            ts_ms=[1_000, 2_000],
+            mom_ready=[],
+            mom_sig_bps=[],
+            rev_ready=[],
+            rev_r15_bps=[],
+            rev_r60_bps=[],
+            spread_bps=[],
+            fnd_bps=[],
+            bid_px=[],
+            ask_px=[],
+            bbo=[(1_000, 49.96, 2.0, 50.0, 2.0)],
+            bbo_ts=[1_000],
+            tr=None,
+            ctx=[],
+            ctx_ts=[],
+        )
+        res_sh = mod._execute_exit(sig_short, 0, -1, 100.0, 500.0, 500, "max_hold", (), "taker")
+        self.assertTrue(math.isclose(res_sh[5], 50.0, abs_tol=1e-9))
+        self.assertTrue(math.isclose(res_sh[8], 400.0, abs_tol=1e-9))
+        self.assertTrue(math.isclose(res_sh[0], 50.0, abs_tol=1e-9))
+        self.assertTrue(math.isclose(res_sh[2], 200.0, abs_tol=1e-9))
+
+    def test_print_through_participation_conserves_base_quantity(self) -> None:
+        # Trade-through prints (1.0 base @ $110 for resting ask @ $100; 1.0 base @ $90 for resting
+        # bid @ $100) must each deliver 0.50 base fill ($50.00 at resting limit) and $450.00 residual.
+        for label, direction, print_px in (
+            ("long_through", 1, 110.0),
+            ("long_at", 1, 100.0),
+            ("short_through", -1, 90.0),
+            ("short_at", -1, 100.0),
+        ):
+            ok, filled, fill_ts = mod._check_print_fill(
+                ([1_500], [direction], [print_px], [1.0]),
+                1_000,
+                5_000,
+                -direction,
+                100.0,
+                500.0,
+                1_000.0,
+            )
+            self.assertTrue(ok, msg=label)
+            self.assertEqual(fill_ts, 1_500, msg=label)
+            self.assertTrue(math.isclose(filled, 50.0, abs_tol=1e-9), msg=label)
+
+            bbo = [(1_000, 99.96 if direction == 1 else 100.0, 10.0, 100.0 if direction == 1 else 100.04, 10.0)]
+            sig = mod.PrecomputedDirectionalSeries(
+                t0_ms=0,
+                t1_ms=17_000,
+                ts_ms=[1_000],
+                mom_ready=[],
+                mom_sig_bps=[],
+                rev_ready=[],
+                rev_r15_bps=[],
+                rev_r60_bps=[],
+                spread_bps=[],
+                fnd_bps=[],
+                bid_px=[],
+                ask_px=[],
+                bbo=bbo,
+                bbo_ts=[1_000],
+                tr=([1_500], [direction], [print_px], [1.0]),
+                ctx=[],
+                ctx_ts=[],
+            )
+            res = mod._execute_exit(
+                sig, 0, direction, 100.0, 500.0, 500, "mean_reversion", ("mean_reversion",), "maker_postonly"
+            )
+            self.assertTrue(math.isclose(res[4], 50.0, abs_tol=1e-9), msg=label)
+            self.assertTrue(math.isclose(res[5], 0.0, abs_tol=1e-9), msg=label)
+            self.assertTrue(math.isclose(res[8], 450.0, abs_tol=1e-9), msg=label)
 
     def test_p0_exit_depth_new_book_update_unblocks_and_cutoff_leaves_residual(self) -> None:
         # (b) Explicit new book snapshot at t=3_000 ($1,000 L1 bid) unblocks remaining $400
@@ -250,6 +439,60 @@ class TestResearchTrack01ProfitableAlphas(unittest.TestCase):
         self.assertTrue(math.isclose(res_cut[5], 0.0, abs_tol=1e-9))  # zero taker fill past cutoff
         self.assertTrue(math.isclose(res_cut[8], 500.0, abs_tol=1e-9))  # full $500 terminal residual
         self.assertTrue(math.isclose(res_cut[2], -5.0, abs_tol=1e-9))  # residual MTM (99/100 - 1)*500
+
+    def test_p0_unposted_maker_exit_falls_back_from_reject_clock_not_chase_end(self) -> None:
+        # When a passive exit cannot post at t_xr (missing, stale, or zero depth on target side),
+        # IOC fallback must start from t_xr (100_830) instead of stalling 10s until t_xc (110_530),
+        # while valid quotes keep the full 10s passive chase clock.
+        opening = 100_000
+        ts = [opening, 100_500, 101_000, 110_200, 110_500]
+        fresh = (100_260, 99.99, 10.0, 100.01, 10.0)
+        worse = (110_100, 98.0, 10.0, 102.0, 10.0)
+        for direction in (1, -1):
+            for mode in ("missing", "stale", "zero_post_side", "valid_no_print", "valid_with_print"):
+                quote_ok = mode.startswith("valid") or mode == "zero_post_side"
+                q_time = opening - (25 if quote_ok else 61_000)
+                book = [fresh, worse] if mode == "missing" else [(q_time, *fresh[1:]), fresh, worse]
+                if mode == "zero_post_side":
+                    book[0] = (q_time, 99.99, 10.0 if direction == 1 else 0.0, 100.01, 0.0 if direction == 1 else 10.0)
+                tr = ([100_400], [direction], [110.0 if direction == 1 else 90.0], [2.0]) if mode == "valid_with_print" else None
+                sig = mod.PrecomputedDirectionalSeries(
+                    t0_ms=0,
+                    t1_ms=125_000,
+                    ts_ms=ts,
+                    mom_ready=[],
+                    mom_sig_bps=[],
+                    rev_ready=[],
+                    rev_r15_bps=[],
+                    rev_r60_bps=[],
+                    spread_bps=[],
+                    fnd_bps=[],
+                    bid_px=[],
+                    ask_px=[],
+                    bbo=book,
+                    bbo_ts=[row[0] for row in book],
+                    tr=tr,
+                    ctx=[],
+                    ctx_ts=[],
+                )
+                out = mod._execute_exit(
+                    sig, 0, direction, 100.0, 100.0, 90_000, "mean_reversion", ("mean_reversion",), "maker_postonly"
+                )
+                msg = f"dir={direction}:{mode}"
+                self.assertTrue(math.isclose(out[8], 0.0, abs_tol=1e-9), msg=msg)
+                if mode in ("missing", "stale", "zero_post_side"):
+                    self.assertTrue(math.isclose(out[4], 0.0, abs_tol=1e-9), msg=msg)
+                    self.assertEqual(out[6], 100_830, msg=msg)
+                    self.assertTrue(math.isclose(out[0], -0.01, abs_tol=1e-9), msg=msg)
+                elif mode == "valid_no_print":
+                    self.assertTrue(math.isclose(out[4], 0.0, abs_tol=1e-9), msg=msg)
+                    self.assertEqual(out[6], 110_530, msg=msg)
+                    self.assertTrue(math.isclose(out[0], -2.0, abs_tol=1e-9), msg=msg)
+                else:
+                    self.assertGreater(out[4], 0.0, msg=msg)
+                    self.assertTrue(math.isclose(out[5], 0.0, abs_tol=1e-9), msg=msg)
+                    self.assertEqual(out[6], 100_400, msg=msg)
+                    self.assertTrue(math.isclose(out[0], 0.01, abs_tol=1e-9), msg=msg)
 
     def test_no_unpenalized_persym_argmax_oos_bypass(self) -> None:
         # Build synthetic multi-window, multi-symbol cohort rows covering dev, holdout, w26_w27_oos.
