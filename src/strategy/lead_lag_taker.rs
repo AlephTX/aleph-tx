@@ -353,6 +353,23 @@ impl LeadLagTaker {
         self.position = None;
     }
 
+    /// Return `true` when an open position has already triggered an exit (`Exit`) and is
+    /// waiting for authoritative terminal fill confirmation via [`Self::notify_exit_filled`].
+    pub fn is_exit_pending(&self) -> bool {
+        self.position.is_some_and(|p| p.exit_triggered)
+    }
+
+    /// Clear `self.position` ONLY if no exit has been triggered yet (e.g. rejected/skipped entry).
+    /// Returns `false` and retains `self.position` once an exit is in flight (`exit_triggered = true`),
+    /// enforcing authoritative terminal confirmation via [`Self::notify_exit_filled`].
+    pub fn clear_unfilled_entry(&mut self) -> bool {
+        if self.is_exit_pending() {
+            return false;
+        }
+        self.position = None;
+        true
+    }
+
     /// Close the open position cleanly when the execution layer confirms the `reduce_only`
     /// passive exit order filled before `exit_due_ms`.
     pub fn notify_passive_exit_filled(&mut self) {
@@ -1771,5 +1788,60 @@ mod tests {
             LeadLagAction::Idle
         );
         assert_eq!(e2.position(), None);
+    }
+
+    #[test]
+    fn exit_retains_position_without_terminal_evidence_and_clear_unfilled_refuses_post_exit() {
+        let mut e = LeadLagTaker::new(LeadLagTakerConfig {
+            ref_reversal_exit_bps: Some(3.0),
+            ..cfg()
+        })
+        .unwrap();
+        let t = warm_l1(&mut e, 10_000, 20);
+        let enter = e.observe(t, 100.06, t, 100.0, t);
+        assert!(matches!(
+            enter,
+            LeadLagAction::Enter {
+                side: LeadLagSide::Long,
+                ..
+            }
+        ));
+        assert!(!e.is_exit_pending());
+
+        // Before exit triggers, clear_unfilled_entry() succeeds cleanly (e.g. skipped entry).
+        assert!(e.clear_unfilled_entry());
+        assert_eq!(e.position(), None);
+
+        // Re-enter and trigger timeout Exit -> exit_triggered becomes true.
+        let t2 = warm_l1(&mut e, t + 500, 20);
+        assert!(matches!(
+            e.observe(t2, 100.06, t2, 100.0, t2),
+            LeadLagAction::Enter {
+                side: LeadLagSide::Long,
+                ..
+            }
+        ));
+        let ex = e.observe(t2 + 1_300, 100.06, t2 + 1_300, 100.0, t2 + 1_300);
+        assert_eq!(
+            ex,
+            LeadLagAction::Exit {
+                side: LeadLagSide::Long
+            }
+        );
+        assert!(e.is_exit_pending());
+        assert_eq!(e.position(), Some(LeadLagSide::Long));
+
+        // Subsequent stale-target ticks or clear_unfilled_entry() MUST NOT drop open exposure
+        // without authoritative notify_exit_filled().
+        assert_eq!(
+            e.observe(t2 + 1_400, 100.06, t2 + 1_400, 100.0, t2 - 6_000),
+            LeadLagAction::Blocked(LeadLagBlock::StaleTarget)
+        );
+        assert!(!e.clear_unfilled_entry());
+        assert_eq!(e.position(), Some(LeadLagSide::Long));
+
+        e.notify_exit_filled();
+        assert!(!e.is_exit_pending());
+        assert_eq!(e.position(), None);
     }
 }

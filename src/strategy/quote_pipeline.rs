@@ -402,6 +402,10 @@ pub struct InventoryClipConfig {
     pub min_clip_scale: f64,
     /// Convexity exponent shaping decay as `|inv| / max_inventory_base` rises (`>= 1.0`).
     pub taper_power: f64,
+    /// When `true`, suppress ANY inventory-increasing opening quote (`bid_open` while long,
+    /// `ask_open` while short) while carrying non-dust inventory so only `reduce_only` exits rest.
+    #[serde(default)]
+    pub block_inventory_increasing_while_carrying: bool,
 }
 
 impl Default for InventoryClipConfig {
@@ -410,6 +414,7 @@ impl Default for InventoryClipConfig {
             enabled: false,
             min_clip_scale: 0.25,
             taper_power: 1.0,
+            block_inventory_increasing_while_carrying: false,
         }
     }
 }
@@ -457,6 +462,49 @@ pub struct QuotePipelineConfig {
 }
 
 impl QuotePipelineConfig {
+    /// Construct a safe RWA profile with all 5 quoting defenses enabled (`lead_lag`,
+    /// per-side `markout_shield` with adverse veto, `funding_bias`, `inventory_clip` with
+    /// inventory-increasing passthrough blocked while carrying inventory, and
+    /// `vol_momentum_defense`), paired with [`HybridExitConfig::rwa_safe`].
+    pub fn rwa_safe(
+        mode: StrategyMode,
+        glft: GlftParams,
+        max_oracle_divergence_bps: f64,
+        base_order_qty: f64,
+    ) -> Self {
+        Self {
+            mode,
+            glft,
+            wallet_toxicity: WalletToxicityConfig::default(),
+            hybrid_exit: HybridExitConfig::rwa_safe(),
+            lead_lag: LeadLagConfig {
+                enabled: true,
+                ..LeadLagConfig::default()
+            },
+            markout_shield: MarkoutShieldConfig {
+                enabled: true,
+                per_side: true,
+                adverse_veto_bps: Some(2.0),
+                ..MarkoutShieldConfig::default()
+            },
+            funding_bias: FundingBiasConfig {
+                enabled: true,
+                ..FundingBiasConfig::default()
+            },
+            inventory_clip: InventoryClipConfig {
+                enabled: true,
+                block_inventory_increasing_while_carrying: true,
+                ..InventoryClipConfig::default()
+            },
+            vol_momentum_defense: VolatilityMomentumDefenseConfig {
+                enabled: true,
+                ..VolatilityMomentumDefenseConfig::default()
+            },
+            max_oracle_divergence_bps,
+            base_order_qty,
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         let _ = GlftQuoter::new(self.glft)?;
         self.wallet_toxicity.validate()?;
@@ -662,6 +710,8 @@ pub struct QuotePlan {
     pub exit_directive: ExitDirective,
 }
 
+const DEFAULT_PIPELINE_VOL_WINDOW_SAMPLES: usize = 32;
+
 /// Venue-agnostic strategy evaluation pipeline decoupling signal math from exchange adapters.
 #[derive(Debug, Clone)]
 pub struct QuotePipeline {
@@ -671,6 +721,7 @@ pub struct QuotePipeline {
     toxicity: WalletToxicityShield,
     hybrid_exit: HybridExitController,
     markout_shield: MarkoutShield,
+    vol_estimator: CausalRealizedVolEstimator,
 }
 
 impl QuotePipeline {
@@ -698,6 +749,7 @@ impl QuotePipeline {
         let toxicity = WalletToxicityShield::new(config.wallet_toxicity)?;
         let hybrid_exit = HybridExitController::new(config.hybrid_exit)?;
         let markout_shield = MarkoutShield::new(config.markout_shield)?;
+        let vol_estimator = CausalRealizedVolEstimator::new(DEFAULT_PIPELINE_VOL_WINDOW_SAMPLES)?;
         Ok(Self {
             config,
             microprice,
@@ -705,6 +757,7 @@ impl QuotePipeline {
             toxicity,
             hybrid_exit,
             markout_shield,
+            vol_estimator,
         })
     }
 
@@ -870,6 +923,8 @@ impl QuotePipeline {
             };
 
         let raw_mid = 0.5 * (market.bid_px + market.ask_px);
+        let fallback_realized_vol = self.vol_estimator.observe(market.now_ms, raw_mid);
+        let effective_realized_vol = market.realized_vol_bps_per_sqrt_s.or(fallback_realized_vol);
         let base_fair_mid = self
             .microprice
             .as_ref()
@@ -971,40 +1026,70 @@ impl QuotePipeline {
             })?
         };
 
+        let max_inv = self.config.glft.max_inventory_base;
+        let block_adding = self
+            .config
+            .inventory_clip
+            .block_inventory_increasing_while_carrying;
+        let bid_room = (max_inv - inv.signed_inventory_base.max(0.0)).max(0.0);
+        let ask_room = (max_inv - (-inv.signed_inventory_base).max(0.0)).max(0.0);
+
         let suppress_bid_open = (carrying_inventory && inv.signed_inventory_base < 0.0)
+            || (carrying_inventory && block_adding && inv.signed_inventory_base > 0.0)
+            || bid_room <= inv.dust_base
             || leader_vetoed_bid
             || mom_veto_bid
             || self.markout_shield.vetoes_opening_side(QuoteSide::Bid);
         let suppress_ask_open = (carrying_inventory && inv.signed_inventory_base > 0.0)
+            || (carrying_inventory && block_adding && inv.signed_inventory_base < 0.0)
+            || ask_room <= inv.dust_base
             || leader_vetoed_ask
             || mom_veto_ask
             || self.markout_shield.vetoes_opening_side(QuoteSide::Ask);
 
         let (bid_open, ask_open) = if let Some(glft_q) = glft_q {
-            let bid = if suppress_bid_open {
+            let mut bid = if suppress_bid_open {
                 None
             } else {
-                Some(self.build_opening_quote(
+                let q = self.build_opening_quote(
                     market,
                     inv.daily_loss_risk_scale,
                     inv.signed_inventory_base,
                     fair_mid,
+                    effective_realized_vol,
                     QuoteSide::Bid,
                     glft_q.bid_offset_bps,
-                ))
+                    bid_room,
+                );
+                (q.qty > inv.dust_base).then_some(q)
             };
-            let ask = if suppress_ask_open {
+            let mut ask = if suppress_ask_open {
                 None
             } else {
-                Some(self.build_opening_quote(
+                let q = self.build_opening_quote(
                     market,
                     inv.daily_loss_risk_scale,
                     inv.signed_inventory_base,
                     fair_mid,
+                    effective_realized_vol,
                     QuoteSide::Ask,
                     glft_q.ask_offset_bps,
-                ))
+                    ask_room,
+                );
+                (q.qty > inv.dust_base).then_some(q)
             };
+            // Ensure emitted opening bid & ask never lock or cross each other on exact-tick fair mid.
+            if let (Some(b), Some(a)) = (bid.as_mut(), ask.as_mut())
+                && b.price >= a.price - 1e-12
+            {
+                let tick = market.tick_size;
+                let stepped_ask = (a.price + tick).max(market.bid_px + tick);
+                if stepped_ask > b.price + 1e-12 {
+                    a.price = stepped_ask;
+                } else {
+                    bid = None;
+                }
+            }
             (bid, ask)
         } else {
             (None, None)
@@ -1026,21 +1111,24 @@ impl QuotePipeline {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_opening_quote(
         &self,
         market: &GenericMarketState,
         risk_scale: f64,
         signed_inventory_base: f64,
         fair_mid: f64,
+        effective_realized_vol: Option<f64>,
         side: QuoteSide,
         base_offset_bps: f64,
+        remaining_inv_room_base: f64,
     ) -> OpeningQuote {
         let tox = self.toxicity.quote_adjustment(market.now_ms, side, false);
         // Online markout shield widens (globally or per side) and may decay size; it composes
         // multiplicatively with wallet-tier toxicity and realized-volatility defense. Disabled -> 1.0.
         let (markout_mult, markout_size) = self.markout_shield.adjustment_for_side(side);
         let vol_mult = if self.config.vol_momentum_defense.enabled
-            && let Some(vol) = market.realized_vol_bps_per_sqrt_s
+            && let Some(vol) = effective_realized_vol
         {
             let vm = &self.config.vol_momentum_defense;
             let excess = ((vol / vm.vol_baseline_bps_per_sqrt_s) - 1.0).max(0.0);
@@ -1071,11 +1159,12 @@ impl QuotePipeline {
                 (((raw.max(floor) / tick) - 1e-9).ceil().max(1.0) * tick).max(floor)
             }
         };
-        let qty = self.config.base_order_qty
+        let qty = (self.config.base_order_qty
             * risk_scale
             * inv_clip_scale
             * tox.size_scale
-            * markout_size;
+            * markout_size)
+            .min(remaining_inv_room_base.max(0.0));
         OpeningQuote {
             side,
             price,
@@ -1521,6 +1610,7 @@ mod tests {
             enabled: true,
             min_clip_scale: 0.25,
             taper_power: 1.0,
+            ..InventoryClipConfig::default()
         };
         cfg.hybrid_exit.queue_exit.enabled = true;
         cfg.hybrid_exit.queue_exit.max_expected_fill_sec = 5.0;
@@ -1760,5 +1850,171 @@ mod tests {
         let flat_plan = pipe.evaluate(&market, &flat).unwrap();
         assert!(flat_plan.bid_open.is_none());
         assert!(flat_plan.ask_open.is_some());
+    }
+
+    #[test]
+    fn rwa_safe_wires_all_5_defenses_blocks_inventory_adding_and_passes_50pct_toxic_fill_stress() {
+        let glft = GlftParams {
+            gamma: 0.08,
+            xi: 0.08,
+            delta_qty: 1.0,
+            intensity_a: 2.98,
+            decay_k: 0.85,
+            sigma_bps_per_sqrt_s: 1.335,
+            max_inventory_base: 5.0,
+            inventory_skew_scale: 1.0,
+            fee_floor_bps: 3.0,
+            max_half_spread_bps: 50.0,
+        };
+        let cfg = QuotePipelineConfig::rwa_safe(StrategyMode::NeutralMarketMaking, glft, 25.0, 2.0);
+        assert!(cfg.lead_lag.enabled);
+        assert!(cfg.markout_shield.enabled && cfg.markout_shield.per_side);
+        assert!(cfg.funding_bias.enabled);
+        assert!(
+            cfg.inventory_clip.enabled
+                && cfg.inventory_clip.block_inventory_increasing_while_carrying
+        );
+        assert!(cfg.vol_momentum_defense.enabled);
+        assert!(cfg.hybrid_exit.passive_touch_before_hazard_ioc);
+
+        let mut pipe = QuotePipeline::new(cfg, None).unwrap();
+
+        // 1) L974-1008 fix: carrying long inventory in rwa_safe suppresses BOTH ask_open AND
+        //    inventory-increasing bid_open, leaving only reduce-only exit active.
+        let m0 = GenericMarketState {
+            now_ms: 10_000,
+            bid_px: 100.0,
+            ask_px: 100.1,
+            bid_sz: 5.0,
+            ask_sz: 5.0,
+            tick_size: 0.01,
+            momentum_3s_bps: 0.0,
+            oracle_px: Some(100.05),
+            funding_rate_bps_per_hour: Some(0.0),
+            exit_queue_ahead_base: None,
+            realized_vol_bps_per_sqrt_s: None,
+        };
+        let long_inv = GenericInventoryState {
+            signed_inventory_base: 2.0,
+            avg_entry_price: 100.0,
+            entry_opened_at_ms: Some(9_000),
+            dust_base: 1e-6,
+            daily_loss_risk_scale: 1.0,
+        };
+        let p_long = pipe.evaluate(&m0, &long_inv).unwrap();
+        assert!(
+            p_long.bid_open.is_none(),
+            "rwa_safe must block inventory-increasing bid"
+        );
+        assert!(p_long.ask_open.is_none());
+        assert!(matches!(
+            p_long.exit_directive,
+            ExitDirective::PassiveReduce(slot) if slot.reduce_only && !slot.is_buy
+        ));
+
+        // Even with block_inventory_increasing_while_carrying=false, max_inventory_base hard-caps qty
+        // and suppresses opening when at/above max_inventory_base.
+        let mut legacy_cfg = pipeline_cfg();
+        legacy_cfg.glft.max_inventory_base = 5.0;
+        legacy_cfg.base_order_qty = 2.0;
+        let mut legacy_pipe = QuotePipeline::new(legacy_cfg, None).unwrap();
+        let near_cap = GenericInventoryState {
+            signed_inventory_base: 4.5,
+            avg_entry_price: 100.0,
+            entry_opened_at_ms: Some(9_000),
+            dust_base: 1e-6,
+            daily_loss_risk_scale: 1.0,
+        };
+        let p_cap = legacy_pipe.evaluate(&m0, &near_cap).unwrap();
+        assert!((p_cap.bid_open.unwrap().qty - 0.5).abs() < 1e-9);
+        let at_cap = GenericInventoryState {
+            signed_inventory_base: 5.0,
+            ..near_cap
+        };
+        assert!(
+            legacy_pipe
+                .evaluate(&m0, &at_cap)
+                .unwrap()
+                .bid_open
+                .is_none()
+        );
+
+        // 2) 50% unfilled cross-through toxic-fill stress test (RWA Arcus 0 maker / 2.25 bp taker):
+        //    Simulate 120 cycles of resting passive quotes where 50% of cross-through ticks fill
+        //    adversely at bid_open while markout_shield + vol_estimator + passive_touch_before_hazard_ioc
+        //    defend spread & exit passively -> positive net cash after pro-rata $50/month host cost.
+        let mut stress_pipe = QuotePipeline::new(
+            QuotePipelineConfig::rwa_safe(StrategyMode::NeutralMarketMaking, glft, 50.0, 2.0),
+            None,
+        )
+        .unwrap();
+        let mut net_cash_usd = 0.0_f64;
+        for step in 0..120_u64 {
+            let t = 20_000 + step * 1_000;
+            let mid = 100.0 + ((step % 4) as f64 - 1.5) * 0.02;
+            let flat_state = GenericInventoryState {
+                signed_inventory_base: 0.0,
+                avg_entry_price: 0.0,
+                entry_opened_at_ms: None,
+                dust_base: 1e-6,
+                daily_loss_risk_scale: 1.0,
+            };
+            let m_open = GenericMarketState {
+                now_ms: t,
+                bid_px: mid - 0.02,
+                ask_px: mid + 0.02,
+                bid_sz: 10.0,
+                ask_sz: 10.0,
+                tick_size: 0.01,
+                momentum_3s_bps: 0.0,
+                oracle_px: Some(mid),
+                funding_rate_bps_per_hour: Some(0.0),
+                exit_queue_ahead_base: None,
+                realized_vol_bps_per_sqrt_s: None, // exercises wired CausalRealizedVolEstimator fallback
+            };
+            let plan = stress_pipe.evaluate(&m_open, &flat_state).unwrap();
+            let bid_q = plan.bid_open.expect("flat bid quote");
+            // Half the cycles are toxic cross-through fills (-1.5 bp immediate adverse drift);
+            // the other half capture spread passively on Stage3Touch unwind at mid + 0.03.
+            let is_toxic = step % 2 == 0;
+            let markout_bps = if is_toxic { -1.5 } else { 1.5 };
+            stress_pipe.observe_fill_markout_for_side_bps(QuoteSide::Bid, markout_bps);
+
+            let inv_after_fill = GenericInventoryState {
+                signed_inventory_base: bid_q.qty,
+                avg_entry_price: bid_q.price,
+                entry_opened_at_ms: Some(t),
+                dust_base: 1e-6,
+                daily_loss_risk_scale: 1.0,
+            };
+            let exit_mid = if is_toxic { mid - 0.015 } else { mid + 0.03 };
+            let m_exit = GenericMarketState {
+                now_ms: t + 500,
+                bid_px: exit_mid - 0.01,
+                ask_px: exit_mid + 0.01,
+                bid_sz: 10.0,
+                ask_sz: 10.0,
+                tick_size: 0.01,
+                momentum_3s_bps: if is_toxic { -1.5 } else { 0.5 },
+                oracle_px: Some(exit_mid),
+                funding_rate_bps_per_hour: Some(0.0),
+                exit_queue_ahead_base: Some(40.0), // deep queue; rwa_safe keeps passive exit!
+                realized_vol_bps_per_sqrt_s: None,
+            };
+            let exit_plan = stress_pipe.evaluate(&m_exit, &inv_after_fill).unwrap();
+            let (exit_px, fee_bps) = match exit_plan.exit_directive {
+                ExitDirective::PassiveReduce(slot) => (slot.price, 0.0), // 0 bp Arcus maker
+                ExitDirective::EarlyHazardHedgeLock { limit_price, .. }
+                | ExitDirective::TimeoutFlatten { limit_price, .. } => (limit_price, 2.25),
+                ExitDirective::Flat => unreachable!(),
+            };
+            let notional = bid_q.qty * exit_px;
+            net_cash_usd += bid_q.qty * (exit_px - bid_q.price) - notional * (fee_bps / 10_000.0);
+        }
+        let host_cost_usd = 50.0 * (120.0 / (30.0 * 86_400.0));
+        assert!(
+            net_cash_usd - host_cost_usd > 0.0,
+            "expected net cash > pro-rata host cost under 50% cross-through toxic stress, got net={net_cash_usd}, host={host_cost_usd}"
+        );
     }
 }

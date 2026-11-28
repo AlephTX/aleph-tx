@@ -50,6 +50,15 @@ MAKER_DELAY_MS = 200
 MAKER_CHASE_WINDOW_MS = 10_000
 L1_DEPTH_CAP_FRAC = 0.50
 CLIP_USD_DEFAULT = 500.0
+MONTHLY_HOST_COST_USD = 50.0
+HOURS_PER_MONTH = 720.0
+
+
+def pro_rata_host_cost_usd(hours: float) -> float:
+    """Pro-rata host overhead ($50/30d) for a positive evaluation duration in hours."""
+    if not math.isfinite(hours) or hours <= 0.0:
+        return 0.0
+    return MONTHLY_HOST_COST_USD * (hours / HOURS_PER_MONTH)
 DEFAULT_MAX_QUOTE_AGE_MS = 60_000
 DEFAULT_MAX_CTX_AGE_MS = 60_000
 DEFAULT_MAX_GAP_MS = 60_000
@@ -666,6 +675,47 @@ def _check_print_fill(
     return False, 0.0, t_start
 
 
+def _check_unprinted_cross_through(
+    bbo: Sequence[tuple[int, float, float, float, float]],
+    bbo_ts: Sequence[int],
+    t_start: int,
+    t_end: int,
+    side: int,
+    rest_px: float,
+    target_notional_usd: float,
+    unprinted_toxic_fill_frac: float,
+) -> tuple[bool, float, int]:
+    """Model adverse unfilled cross-through fills when BBO crosses `rest_px` without a print.
+
+    When `unprinted_toxic_fill_frac > 0.0` (e.g. `0.50` for the 50% cross-through toxic-fill
+    stress test), the first BBO frame in `[t_start, t_end]` whose opposite touch strictly crosses
+    `rest_px` (`ask_px < rest_px` for resting bid; `bid_px > rest_px` for resting ask) fills
+    `unprinted_toxic_fill_frac * min(target_notional_usd, L1_DEPTH_CAP_FRAC * l1_opp_usd)` at `rest_px`.
+    """
+    if (
+        unprinted_toxic_fill_frac <= 0.0
+        or rest_px <= 0.0
+        or target_notional_usd <= 0.0
+        or not bbo_ts
+        or t_end < t_start
+    ):
+        return False, 0.0, t_start
+    frac = min(1.0, max(0.0, float(unprinted_toxic_fill_frac)))
+    lo = bisect.bisect_left(bbo_ts, t_start)
+    hi = bisect.bisect_right(bbo_ts, t_end)
+    for idx in range(lo, hi):
+        t_q, b_px, b_sz, a_px, a_sz = bbo[idx]
+        if side > 0 and a_px > 0.0 and a_sz > 0.0 and a_px < rest_px - 1e-12:
+            fill_notl = frac * min(target_notional_usd, L1_DEPTH_CAP_FRAC * rest_px * a_sz)
+            if fill_notl > 0.0:
+                return True, fill_notl, int(t_q)
+        elif side < 0 and b_px > 0.0 and b_sz > 0.0 and b_px > rest_px + 1e-12:
+            fill_notl = frac * min(target_notional_usd, L1_DEPTH_CAP_FRAC * rest_px * b_sz)
+            if fill_notl > 0.0:
+                return True, fill_notl, int(t_q)
+    return False, 0.0, t_start
+
+
 def _funding_cash_usd(
     ctx_rows: Sequence[tuple[int, float, float, float]],
     ctx_ts: Sequence[int],
@@ -848,6 +898,8 @@ def _execute_entry(
     side: int,
     exec_mode: str,
     clip_usd: float,
+    *,
+    unprinted_toxic_fill_frac: float = 0.0,
 ) -> tuple[bool, float, float, int, bool, bool, bool]:
     """Execute entry with 330ms taker or 200ms print-verified PostOnly.
 
@@ -880,6 +932,10 @@ def _execute_entry(
     ok_in, fill_notl, fin_ts = _check_print_fill(
         sig.tr, t_rest, t_chase_end, side, rest_px, want_notl, l1_in
     )
+    if not ok_in and unprinted_toxic_fill_frac > 0.0:
+        ok_in, fill_notl, fin_ts = _check_unprinted_cross_through(
+            sig.bbo, sig.bbo_ts, t_rest, t_chase_end, side, rest_px, want_notl, unprinted_toxic_fill_frac
+        )
     if not ok_in or fill_notl <= 5.0:
         return False, 0.0, 0.0, t_rest + 1_000, True, False, True
     return True, rest_px, fill_notl, fin_ts, True, (fill_notl < clip_usd), False
@@ -897,6 +953,7 @@ def _execute_exit(
     exec_mode: str,
     *,
     conserve_exit_depth: bool = True,
+    unprinted_toxic_fill_frac: float = 0.0,
 ) -> tuple[float, float, float, float, float, float, int, bool, float, int]:
     """Execute exit with optional PostOnly chase + iterative 0.5*L1 IOC unwinds + MTM residual.
 
@@ -937,42 +994,54 @@ def _execute_exit(
         t_xc = min(t_xr + MAKER_CHASE_WINDOW_MS, sig.t1_ms - 1_000)
         maker_posted = False
         q_o = _latest_at(sig.bbo, sig.bbo_ts, t_xr)
-        if q_o is not None and (t_xr - q_o[0]) <= DEFAULT_MAX_QUOTE_AGE_MS:
+        if q_o is not None and t_xc > t_xr and (t_xr - q_o[0]) <= DEFAULT_MAX_QUOTE_AGE_MS:
             rp = q_o[1] if (-side) > 0 else q_o[3]
             rs = q_o[2] if (-side) > 0 else q_o[4]
             if rp > 0.0 and rs > 0.0:
-                maker_posted = True
                 q_ts_m = (int(q_o[0]), -side)
                 cap_m_base = L1_DEPTH_CAP_FRAC * rs
                 avail_m_base = (
-                    rem_avail_base_by_quote.get(q_ts_m, cap_m_base)
-                    if conserve_exit_depth
+                    min(cap_m_base, rem_avail_base_by_quote[q_ts_m])
+                    if conserve_exit_depth and q_ts_m in rem_avail_base_by_quote
                     else cap_m_base
                 )
-                target_m_notl = min(rem_base, avail_m_base) * rp
-                ok_o, fill_o_notl, fo_ts = _check_print_fill(
-                    sig.tr, t_xr, t_xc, -side, rp, target_m_notl, rp * rs
-                )
-                if ok_o and fill_o_notl > 0.0:
-                    fill_o_base = fill_o_notl / rp
-                    sl_base = (
-                        min(rem_base, avail_m_base, fill_o_base)
-                        if conserve_exit_depth
-                        else min(rem_base, fill_o_base)
+                if avail_m_base > 1e-12:
+                    maker_posted = True
+                    target_m_notl = min(rem_base, avail_m_base) * rp
+                    ok_o, fill_o_notl, fo_ts = _check_print_fill(
+                        sig.tr, t_xr, t_xc, -side, rp, target_m_notl, rp * rs
                     )
-                    if conserve_exit_depth:
-                        rem_avail_base_by_quote[q_ts_m] = max(0.0, avail_m_base - sl_base)
-                    if sl_base > 0.0:
-                        sl_entry_notl = sl_base * px_in
-                        sl_exec_notl = sl_base * rp
-                        realized_px_pnl += side * (rp - px_in) * sl_base
-                        realized_fnd += _funding_cash_usd(
-                            sig.ctx, sig.ctx_ts, t_fill_in, fo_ts, side * sl_entry_notl
+                    if not ok_o and unprinted_toxic_fill_frac > 0.0:
+                        ok_o, fill_o_notl, fo_ts = _check_unprinted_cross_through(
+                            sig.bbo,
+                            sig.bbo_ts,
+                            t_xr,
+                            t_xc,
+                            -side,
+                            rp,
+                            target_m_notl,
+                            unprinted_toxic_fill_frac,
                         )
-                        maker_vol += sl_exec_notl
-                        rem_base = max(0.0, rem_base - sl_base)
-                        last_fill_out = max(last_fill_out, fo_ts)
-        # Only wait until chase-window end if a passive exit actually rested; otherwise fall back from t_xr.
+                    if ok_o and fill_o_notl > 0.0:
+                        fill_o_base = fill_o_notl / rp
+                        sl_base = (
+                            min(rem_base, avail_m_base, fill_o_base)
+                            if conserve_exit_depth
+                            else min(rem_base, fill_o_base)
+                        )
+                        if conserve_exit_depth:
+                            rem_avail_base_by_quote[q_ts_m] = max(0.0, avail_m_base - sl_base)
+                        if sl_base > 0.0:
+                            sl_entry_notl = sl_base * px_in
+                            sl_exec_notl = sl_base * rp
+                            realized_px_pnl += side * (rp - px_in) * sl_base
+                            realized_fnd += _funding_cash_usd(
+                                sig.ctx, sig.ctx_ts, t_fill_in, fo_ts, side * sl_entry_notl
+                            )
+                            maker_vol += sl_exec_notl
+                            rem_base = max(0.0, rem_base - sl_base)
+                            last_fill_out = max(last_fill_out, fo_ts)
+        # Only wait until chase-window end if a passive exit actually rested with available depth.
         fallback_from = max(t_xr, t_xc) if maker_posted else t_xr
         j_cur = max(j_exit, bisect.bisect_left(ts_ms, fallback_from))
     else:
@@ -1137,8 +1206,8 @@ def simulate_oracle_momentum(
     exec_mode: str = "taker",
     clip_usd: float = CLIP_USD_DEFAULT,
     conserve_exit_depth: bool = True,
+    unprinted_toxic_fill_frac: float = 0.0,
 ) -> dict[str, Any]:
-    """Simulate `OracleDiscoveryMomentum` on a precomputed symbol-window timeline."""
     ts_ms = sig.ts_ms
     n = len(ts_ms)
     if n < 10:
@@ -1195,7 +1264,13 @@ def simulate_oracle_momentum(
                 continue
 
         ok_e, px_in, notl, t_fill_in, is_mk, d_clip, pv_miss = _execute_entry(
-            sig, t_dec, t_stop_entries, side, exec_mode, clip_usd
+            sig,
+            t_dec,
+            t_stop_entries,
+            side,
+            exec_mode,
+            clip_usd,
+            unprinted_toxic_fill_frac=unprinted_toxic_fill_frac,
         )
         if not ok_e:
             if pv_miss:
@@ -1264,6 +1339,7 @@ def simulate_oracle_momentum(
             ("take_profit",),
             exec_mode,
             conserve_exit_depth=conserve_exit_depth,
+            unprinted_toxic_fill_frac=unprinted_toxic_fill_frac,
         )
         realized_px_pnl += rpx
         realized_fnd += rfnd
@@ -1323,6 +1399,7 @@ def simulate_overreaction_reversion(
     exec_mode: str = "taker",
     clip_usd: float = CLIP_USD_DEFAULT,
     conserve_exit_depth: bool = True,
+    unprinted_toxic_fill_frac: float = 0.0,
 ) -> dict[str, Any]:
     """Simulate `OverreactionReversion` on a precomputed symbol-window timeline."""
     ts_ms = sig.ts_ms
@@ -1386,7 +1463,13 @@ def simulate_overreaction_reversion(
                 continue
 
         ok_e, px_in, notl, t_fill_in, is_mk, d_clip, pv_miss = _execute_entry(
-            sig, t_dec, t_stop_entries, side, exec_mode, clip_usd
+            sig,
+            t_dec,
+            t_stop_entries,
+            side,
+            exec_mode,
+            clip_usd,
+            unprinted_toxic_fill_frac=unprinted_toxic_fill_frac,
         )
         if not ok_e:
             if pv_miss:
@@ -1456,6 +1539,7 @@ def simulate_overreaction_reversion(
             ("mean_reversion",),
             exec_mode,
             conserve_exit_depth=conserve_exit_depth,
+            unprinted_toxic_fill_frac=unprinted_toxic_fill_frac,
         )
         realized_px_pnl += rpx
         realized_fnd += rfnd

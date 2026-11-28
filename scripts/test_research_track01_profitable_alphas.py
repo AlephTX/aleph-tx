@@ -564,6 +564,84 @@ class TestResearchTrack01ProfitableAlphas(unittest.TestCase):
         self.assertGreaterEqual(res["multiple_testing_persym_w01_w27"]["num_trials_total"], 4)
         self.assertEqual(res["multiple_testing_persym_w01_w27"]["status"], "ok")
 
+    def test_exit_expired_chase_window_falls_back_without_delay_and_50pct_toxic_cross_through_stress(self) -> None:
+        # 1) When t_xr >= sig.t1_ms - 1000 (chase window expired), maker_posted must remain False
+        #    so IOC fallback starts at t_xr instead of stalling past expired t_xc.
+        steps = [1_000, 1_200, 1_500]
+        sig_exp = mod.PrecomputedDirectionalSeries(
+            t0_ms=0,
+            t1_ms=2_000,  # t_xr = 1_200, t_xc = min(11_200, 1_000) = 1_000 < t_xr
+            ts_ms=steps,
+            mom_ready=[],
+            mom_sig_bps=[],
+            rev_ready=[],
+            rev_r15_bps=[],
+            rev_r60_bps=[],
+            spread_bps=[],
+            fnd_bps=[],
+            bid_px=[],
+            ask_px=[],
+            bbo=[(1_000, 100.0, 2.0, 100.04, 2.0)],
+            bbo_ts=[1_000],
+            tr=None,
+            ctx=[],
+            ctx_ts=[],
+        )
+        res_exp = mod._execute_exit(
+            sig_exp, 0, 1, 100.0, 100.0, 500, "mean_reversion", ("mean_reversion",), "maker_postonly"
+        )
+        self.assertTrue(math.isclose(res_exp[4], 0.0, abs_tol=1e-9))  # 0 maker_vol
+        self.assertTrue(math.isclose(res_exp[5], 100.0, abs_tol=1e-9))  # immediate taker_vol @ 1_200+330=1_530
+        self.assertEqual(res_exp[6], 1_530)
+
+        # 2) 50% unfilled cross-through toxic-fill stress test (maker_postonly without public prints):
+        #    Verify unprinted_toxic_fill_frac=0.50 fills 50% of capped L1 on BBO cross-through,
+        #    and strong RWA discovery signal stays positive net of $50/month pro-rata host cost.
+        t0 = 1_000_000
+        bbo_s: list[tuple[int, float, float, float, float]] = []
+        ctx_s: list[tuple[int, float, float, float]] = []
+        for i in range(600):
+            t = t0 + i * 1_000
+            if i < 120:
+                px, ora = 100.0, 100.0
+            elif i < 125:
+                # 5s window where mark jumps +25 bps while resting bid at 99.99 is NOT crossed
+                px, ora = 100.25, 100.00
+            elif i < 130:
+                # BBO dips strictly below resting 100.24 bid -> 50% unprinted cross-through toxic fill!
+                px, ora = 100.18, 100.00
+            else:
+                # Re-converges upward toward 100.60 so take_profit +40 bps exits cleanly!
+                px, ora = 100.60, 100.60
+            bbo_s.append((t, px - 0.01, 20.0, px + 0.01, 20.0))
+            ctx_s.append((t, px, ora, 0.0))
+
+        sig_s = mod.precompute_directional_series(bbo_s, [b[0] for b in bbo_s], ctx_s, [c[0] for c in ctx_s])
+        assert sig_s is not None
+        res_0 = mod.simulate_oracle_momentum(
+            sig_s,
+            min_dislocation_bps=15.0,
+            take_profit_bps=25.0,
+            exec_mode="maker_postonly",
+            clip_usd=500.0,
+            unprinted_toxic_fill_frac=0.0,
+        )
+        self.assertEqual(res_0["trades"], 0)  # zero prints -> 0 trades without cross-through model
+
+        res_50 = mod.simulate_oracle_momentum(
+            sig_s,
+            min_dislocation_bps=15.0,
+            take_profit_bps=25.0,
+            exec_mode="maker_postonly",
+            clip_usd=500.0,
+            unprinted_toxic_fill_frac=0.50,
+        )
+        self.assertGreaterEqual(res_50["trades"], 1)
+        self.assertTrue(math.isclose(res_50["total_entry_notl_usd"], 250.0, abs_tol=1e-6))  # 50% of $500
+        host_cost = mod.pro_rata_host_cost_usd(600.0 / 3600.0)  # 10 min pro-rata of $50/mo (~$0.0116)
+        net_after_host = res_50["mtm_incl_residual_gross_usd"] - host_cost
+        self.assertGreater(net_after_host, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

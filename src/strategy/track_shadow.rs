@@ -1037,6 +1037,12 @@ impl Track02ShadowConfig {
                 "pair '{}' min_net_edge_bps must be finite",
                 pair.label
             );
+            ensure!(
+                pair.economics.expected_hedge_slip_bps.is_finite()
+                    && pair.economics.expected_hedge_slip_bps >= 0.0,
+                "pair '{}' expected_hedge_slip_bps must be finite and >= 0",
+                pair.label
+            );
             pair.strategy.validate()?;
             if pair.require_fail_closed_shield {
                 ensure!(
@@ -1208,6 +1214,8 @@ struct Track02PairRuntime {
     latest_quotes: Option<MakerHedgeQuotes>,
     latest_bid_defense_scale: f64,
     latest_ask_defense_scale: f64,
+    latest_bid_risk_scale: f64,
+    latest_ask_risk_scale: f64,
     last_maker_touch: Option<MakerTouch>,
     last_hedge_touch: Option<MakerTouch>,
     last_ref_sample: Option<(u64, f64)>,
@@ -1337,6 +1345,8 @@ impl Track02ShadowSession {
                 latest_quotes: None,
                 latest_bid_defense_scale: 1.0,
                 latest_ask_defense_scale: 1.0,
+                latest_bid_risk_scale: 1.0,
+                latest_ask_risk_scale: 1.0,
                 last_maker_touch: None,
                 last_hedge_touch: None,
                 last_ref_sample: None,
@@ -1647,12 +1657,15 @@ impl Track02ShadowSession {
             }
         }
 
+        let risk_scale = self.daily_loss.risk_scale().clamp(0.0, 1.0);
         let mut defense_blocked = 0_u64;
         let pair = &mut self.pairs[idx];
         let Ok(mut quotes) = step_res else {
             pair.latest_quotes = None;
             pair.latest_bid_defense_scale = 1.0;
             pair.latest_ask_defense_scale = 1.0;
+            pair.latest_bid_risk_scale = 1.0;
+            pair.latest_ask_risk_scale = 1.0;
             return Ok(None);
         };
         if pair
@@ -1665,11 +1678,21 @@ impl Track02ShadowSession {
             pair.latest_quotes = None;
             pair.latest_bid_defense_scale = 1.0;
             pair.latest_ask_defense_scale = 1.0;
+            pair.latest_bid_risk_scale = 1.0;
+            pair.latest_ask_risk_scale = 1.0;
             return Ok(None);
         }
+        let bid_is_reduce = pair.inventory_clips < -1e-9;
+        let ask_is_reduce = pair.inventory_clips > 1e-9;
+        pair.latest_bid_risk_scale = if bid_is_reduce { 1.0 } else { risk_scale };
+        pair.latest_ask_risk_scale = if ask_is_reduce { 1.0 } else { risk_scale };
+        if pair.latest_bid_risk_scale <= 0.0 {
+            quotes.bid = None;
+        }
+        if pair.latest_ask_risk_scale <= 0.0 {
+            quotes.ask = None;
+        }
         if let Some(ref fsm) = self.defense {
-            let bid_is_reduce = pair.inventory_clips < -1e-9;
-            let ask_is_reduce = pair.inventory_clips > 1e-9;
             if quotes.bid.is_some() {
                 let scale = if bid_is_reduce {
                     1.0
@@ -1748,32 +1771,38 @@ impl Track02ShadowSession {
         let Some((fill_side, maker_px)) = hit else {
             return Ok(false);
         };
-        let quote_defense_scale = match fill_side {
+        let (quote_defense_scale, posted_risk_scale) = match fill_side {
             FillSide::MakerBought => {
                 if self.pairs[idx].inventory_clips < -1e-9 {
-                    1.0
+                    (1.0, 1.0)
                 } else {
-                    self.pairs[idx].latest_bid_defense_scale
+                    (
+                        self.pairs[idx].latest_bid_defense_scale,
+                        self.pairs[idx].latest_bid_risk_scale,
+                    )
                 }
             }
             FillSide::MakerSold => {
                 if self.pairs[idx].inventory_clips > 1e-9 {
-                    1.0
+                    (1.0, 1.0)
                 } else {
-                    self.pairs[idx].latest_ask_defense_scale
+                    (
+                        self.pairs[idx].latest_ask_defense_scale,
+                        self.pairs[idx].latest_ask_risk_scale,
+                    )
                 }
             }
-        }
-        .clamp(0.0, 1.0);
+        };
+        let quote_defense_scale = quote_defense_scale.clamp(0.0, 1.0);
+        let posted_risk_scale = posted_risk_scale.clamp(0.0, 1.0);
 
         let hedge_fresh = valid_bid_ask(hedge.bid, hedge.ask)
             && hedge.recv_ms <= now_ms
             && now_ms - hedge.recv_ms <= self.pairs[idx].cfg.max_hedge_stale_ms;
         if !hedge_fresh {
             let pair_clip = self.pairs[idx].cfg.clip_usd;
-            let risk_scale = self.daily_loss.risk_scale();
             let fill_notional =
-                pair_clip.min(trade_px * trade_sz) * risk_scale.max(0.0) * quote_defense_scale;
+                pair_clip.min(trade_px * trade_sz) * posted_risk_scale * quote_defense_scale;
             let did_fill = {
                 let pair = &mut self.pairs[idx];
                 pair.unhedged_stale_halts += 1;
@@ -1781,6 +1810,8 @@ impl Track02ShadowSession {
                 pair.latest_quotes = None;
                 pair.latest_bid_defense_scale = 1.0;
                 pair.latest_ask_defense_scale = 1.0;
+                pair.latest_bid_risk_scale = 1.0;
+                pair.latest_ask_risk_scale = 1.0;
 
                 if fill_notional.is_finite() && fill_notional > 0.0 {
                     let qty = fill_notional / maker_px;
@@ -1807,12 +1838,14 @@ impl Track02ShadowSession {
             return Ok(false);
         }
 
-        let risk_scale = self.daily_loss.risk_scale();
-        if risk_scale <= 0.0 || quote_defense_scale <= 0.0 {
+        // Preserve posted quote scale so a resting quote fill is never silently dropped if
+        // `daily_loss.risk_scale()` drops after the quote was already posted on the book.
+        if posted_risk_scale <= 0.0 || quote_defense_scale <= 0.0 {
             return Ok(false);
         }
         let pair_clip = self.pairs[idx].cfg.clip_usd;
-        let fill_notional = pair_clip.min(trade_px * trade_sz) * risk_scale * quote_defense_scale;
+        let fill_notional =
+            pair_clip.min(trade_px * trade_sz) * posted_risk_scale * quote_defense_scale;
         if !fill_notional.is_finite() || fill_notional <= 0.0 {
             return Ok(false);
         }
@@ -1890,14 +1923,18 @@ impl Track02ShadowSession {
             self.pairs[idx].latest_quotes = None;
             return Ok(false);
         }
-        if !valid_bid_ask(maker.bid, maker.ask)
-            || maker.recv_ms > now_ms
+        if !valid_bid_ask(maker.bid, maker.ask) {
+            self.pairs[idx].maker_feed.record_crossed_drop();
+            return Ok(false);
+        }
+        if maker.recv_ms > now_ms
             || now_ms - maker.recv_ms > self.pairs[idx].cfg.strategy.max_book_age_ms
             || self.pairs[idx]
                 .maker_feed
                 .last_recv_ms
                 .is_some_and(|prev| maker.recv_ms < prev)
         {
+            self.pairs[idx].maker_feed.stale_book_drops += 1;
             return Ok(false);
         }
         let Some(quotes) = self.pairs[idx].latest_quotes else {
@@ -1995,11 +2032,20 @@ impl Track02ShadowSession {
                 .iter()
                 .flat_map(|p| [p.maker_feed, p.hedge_feed, p.ref_feed]),
         );
+        let hedge_slip_mode = if self
+            .pairs
+            .iter()
+            .all(|p| p.cfg.economics.expected_hedge_slip_bps > 0.0)
+        {
+            "expected_adverse_bps_applied"
+        } else {
+            "partial_or_zero_slippage_configured"
+        };
         Track02ShadowReport {
             track: "02_hedge_arbitrage",
             fill_evidence_mode: self.fill_evidence_mode,
             fill_evidence_note: self.fill_evidence_note(),
-            hedge_slip_mode: "expected_adverse_bps_applied",
+            hedge_slip_mode,
             capital_usd: self.cfg.capital_usd,
             equity_usd: self.cfg.capital_usd + realized + unrealized,
             realized_pnl_usd: realized,
@@ -6627,5 +6673,50 @@ mod tests {
         assert_eq!(rep.crossed_book_drops, 1);
         assert_eq!(rep.clock_regression_drops, 1);
         assert_eq!(rep.stale_exit_blocks, 0);
+    }
+
+    #[test]
+    fn track02_resting_quote_fill_not_dropped_after_risk_scale_drops_and_zero_slip_flagged() {
+        // 1) Zero-slippage economics must report `"partial_or_zero_slippage_configured"` instead of
+        //    falsely claiming modeled adverse slippage was applied.
+        let mut zero_slip_cfg = t2_cfg();
+        zero_slip_cfg.pairs[0].economics.expected_hedge_slip_bps = 0.0;
+        let (s_zero, _, _) = warm_track02_session(zero_slip_cfg);
+        assert_eq!(
+            s_zero.report().hedge_slip_mode,
+            "partial_or_zero_slippage_configured"
+        );
+
+        // 2) If a resting maker quote was posted while `daily_loss.risk_scale() > 0` and daily
+        //    loss later drops `risk_scale()` to 0 before the next `on_pair_books`, an incoming
+        //    trade-through fill on that resting quote MUST NOT be silently dropped.
+        let mut cfg = t2_cfg();
+        cfg.capital_usd = 1_000.0;
+        cfg.daily_loss_limit_pct = 0.02; // $20 budget
+        cfg.pairs[0].clip_usd = 200.0;
+        let (mut s, mut t, q) = warm_track02_session(cfg);
+        let bid = q.bid.expect("bid resting");
+
+        // Force daily_loss into Halt (risk_scale == 0.0) directly at equity = 975.0 (loss $25 > $20).
+        assert!(s.daily_loss.check(975.0, utc_day_from_ms(t)).is_err());
+        assert_eq!(s.daily_loss.risk_scale(), 0.0);
+
+        // Trade-through arrives against the ALREADY-RESTING bid before quotes are withdrawn.
+        t += 10;
+        assert!(
+            s.on_maker_trade_print(
+                1002,
+                t,
+                bid - 0.01,
+                5.0,
+                false,
+                mk_touch(99.99, 100.01, t),
+                utc_day_from_ms(t),
+            )
+            .unwrap()
+        );
+        let rep = s.report();
+        assert_eq!(rep.fills, 1, "resting maker fill must not be dropped");
+        assert!(rep.pairs[0].net_unhedged_base_qty.abs() < 1e-12);
     }
 }
