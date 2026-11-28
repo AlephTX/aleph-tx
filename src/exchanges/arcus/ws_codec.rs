@@ -700,10 +700,15 @@ pub fn classify_ws_value(val: &serde_json::Value) -> ArcusWsResponseClass {
 
     // 4. 202 ACK. Cancel acks echo exactly one of `orderId` / `clientId` (cancel-order.md),
     // and cancel-all acks read `CANCEL_ALL_ACKNOWLEDGED` with neither.
+    // Any error marker (an `error` / `errorType` field of any JSON type, or an error frame)
+    // rules out a success class: such a reply falls through to rejection or `Uncertain`.
+    let error_marked = msg_type == "error" || has_err_fields;
     let ack_status = status_str
         .as_deref()
         .is_some_and(|s| s.eq_ignore_ascii_case("ACK") || s.ends_with("ACKNOWLEDGED"));
-    if http_status == Some(202) || (ack_status && http_status.is_none_or(|s| s == 200)) {
+    if !error_marked
+        && (http_status == Some(202) || (ack_status && http_status.is_none_or(|s| s == 200)))
+    {
         // Only methods whose documented ack carries no order id may omit both ids
         // (cancel-all-open-orders.md: `CANCEL_ALL_ACKNOWLEDGED`; orderoperations.md:
         // `setLeverage` / `adjustIsolatedMargin` reply `status: ACK`). A `placeOrder` /
@@ -756,7 +761,7 @@ pub fn classify_ws_value(val: &serde_json::Value) -> ArcusWsResponseClass {
 
     // 6. `200` acknowledgement. `CANCELED` / `FILLED` on a cancel is best-effort state and
     // is carried in `status` only; the OMS waits for the `orders` channel.
-    if err_obj.is_none()
+    if !error_marked
         && (http_status == Some(200)
             || (http_status.is_none()
                 && status_str.as_deref().is_some_and(|s| {
@@ -781,7 +786,7 @@ pub fn classify_ws_value(val: &serde_json::Value) -> ArcusWsResponseClass {
     }
 
     // 7. Monotonic ID / generic `error` frame or 5xx -> Uncertain unless explicitly 4xx.
-    if msg_type == "error" || err_str.is_some() || err_obj.is_some() || http_status.is_some() {
+    if error_marked || err_str.is_some() || err_obj.is_some() || http_status.is_some() {
         return ArcusWsResponseClass::Uncertain {
             id,
             status: http_status,
@@ -1170,6 +1175,30 @@ mod tests {
             classify_ws_response(r#"{"method":"placeOrder","id":13,"status":202,"result":{}}"#),
             ArcusWsResponseClass::Uncertain { id: Some(13), .. }
         ));
+    }
+
+    #[test]
+    fn error_marked_replies_are_never_success_classes() {
+        // A flat string `error`, a string `errorType`, or an error frame must never be read
+        // as `Confirmed200` / `Accepted202`, whatever the status says.
+        let frames = [
+            r#"{"method":"cancelOrder","id":21,"status":200,"orderId":"o-1","error":"INTERNAL_TIMEOUT"}"#,
+            r#"{"method":"cancelOrder","id":21,"status":200,"orderId":"o-1","errorType":"Internal"}"#,
+            r#"{"type":"error","method":"cancelOrder","id":21,"status":200,"orderId":"o-1"}"#,
+            r#"{"method":"cancelOrder","id":21,"status":202,"clientId":"c-1","error":"INTERNAL_TIMEOUT"}"#,
+            r#"{"type":"error","method":"cancelAllOrders","id":21,"status":202}"#,
+            r#"{"id":21,"status":"CANCELED","orderId":"o-1","error":"INTERNAL_TIMEOUT"}"#,
+        ];
+        for frame in frames {
+            assert!(
+                matches!(
+                    classify_ws_response(frame),
+                    ArcusWsResponseClass::Uncertain { id: Some(21), .. }
+                ),
+                "{frame} -> {:?}",
+                classify_ws_response(frame)
+            );
+        }
     }
 
     #[test]
