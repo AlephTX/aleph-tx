@@ -24,12 +24,13 @@ impl Default for HttpRestConfig {
     }
 }
 
-/// Build a hardened `reqwest::Client` with `TCP_NODELAY`, strict timeouts, and no redirects.
+/// Build a hardened `reqwest::Client` with `TCP_NODELAY`, strict timeouts, no redirects, and no implicit system/env proxies.
 pub fn build_http_client(cfg: &HttpRestConfig) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .connect_timeout(cfg.connect_timeout)
         .timeout(cfg.request_timeout)
         .tcp_nodelay(cfg.tcp_nodelay)
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .user_agent(&cfg.user_agent)

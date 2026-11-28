@@ -569,10 +569,10 @@ pub fn classify_ws_value(val: &serde_json::Value) -> ArcusWsResponseClass {
         .and_then(|s| u16::try_from(s).ok());
 
     let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    let has_err_fields = val.get("error").is_some()
-        || val.get("errorType").is_some()
-        || body.get("error").is_some()
-        || body.get("errorType").is_some();
+    let has_err_fields = val.get("error").is_some_and(|v| !v.is_null())
+        || val.get("errorType").is_some_and(|v| !v.is_null())
+        || body.get("error").is_some_and(|v| !v.is_null())
+        || body.get("errorType").is_some_and(|v| !v.is_null());
     if msg_type != "error"
         && !has_err_fields
         && http_status.is_none_or(|s| s == 200)
@@ -1199,6 +1199,23 @@ mod tests {
                 classify_ws_response(frame)
             );
         }
+        // Explicit JSON `null` on `error` / `errorType` does not invalidate a valid 200/202 ack.
+        assert!(matches!(
+            classify_ws_response(
+                r#"{"method":"cancelOrder","id":22,"status":200,"orderId":"o-1","error":null,"errorType":null}"#,
+            ),
+            ArcusWsResponseClass::Confirmed200 {
+                id: Some(22),
+                order_id: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify_ws_response(
+                r#"{"method":"placeOrder","id":23,"status":202,"clientId":"c-1","error":null}"#,
+            ),
+            ArcusWsResponseClass::Accepted202 { id: Some(23), .. }
+        ));
     }
 
     #[test]
