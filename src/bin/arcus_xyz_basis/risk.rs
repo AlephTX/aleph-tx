@@ -401,6 +401,19 @@ impl PersistentHaltGate {
         }
         Ok(())
     }
+
+    pub(super) fn record_sticky_breach(
+        &mut self,
+        now_ms: i64,
+        reason: impl Into<String>,
+    ) -> Result<()> {
+        self.record_halt(
+            now_ms,
+            HaltClassification::ManualUnlockRequired {
+                reason: reason.into(),
+            },
+        )
+    }
 }
 
 #[cfg(test)]

@@ -1047,6 +1047,7 @@ pub struct ArcusXyzBasisEngine {
     lot_book: crate::strategy::lots::LotBook,
     corp_action: Option<crate::strategy::slow_band::CorporateActionGuard>,
     mtm_stop: Option<crate::strategy::slow_band::MtmEquityStopLoss>,
+    dynamic_max_notional_override_usd: Option<f64>,
     pub counters: BasisEngineCounters,
 }
 
@@ -1090,8 +1091,19 @@ impl ArcusXyzBasisEngine {
             lot_book: crate::strategy::lots::LotBook::default(),
             corp_action: None,
             mtm_stop,
+            dynamic_max_notional_override_usd: None,
             counters: BasisEngineCounters::default(),
         })
+    }
+
+    pub fn set_dynamic_max_notional_usd(&mut self, cap_usd: Option<f64>) {
+        self.dynamic_max_notional_override_usd =
+            cap_usd.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
+    }
+
+    pub fn dynamic_max_notional_usd(&self) -> f64 {
+        self.dynamic_max_notional_override_usd
+            .unwrap_or(self.config.max_notional_usd)
     }
 
     pub fn config(&self) -> &ArcusXyzBasisConfig {
@@ -1482,21 +1494,70 @@ impl ArcusXyzBasisEngine {
             }
             BasisCoreAction::EnterPairIoc {
                 direction_primary_buy,
-                qty,
+                mut qty,
                 primary_limit_px,
                 hedge_limit_px,
                 raw_edge_bp,
                 req_edge_bp,
                 brake_scale,
-            } => BasisAction::EnterPairIoc {
-                direction_arcus_buy: direction_primary_buy,
-                qty,
-                arcus_limit_px: primary_limit_px,
-                xyz_limit_px: hedge_limit_px,
-                raw_edge_bp,
-                req_edge_bp,
-                brake_scale,
-            },
+            } => {
+                if let Some(dyn_cap) = self.dynamic_max_notional_override_usd {
+                    if !dyn_cap.is_finite() || dyn_cap <= 0.0 {
+                        self.core.reconcile_positions(
+                            self.core.inv_primary(),
+                            self.core.inv_hedge(),
+                            arc.receipt_ms,
+                            xyz_rx_ms,
+                            now_ms,
+                        );
+                        return BasisAction::Hold {
+                            reason: "dynamic_equity_cap_zero_exit_only",
+                        };
+                    }
+                    let ref_px = primary_limit_px.max(hedge_limit_px).to_f64().unwrap_or(0.0);
+                    let open_qty = self
+                        .core
+                        .inv_primary()
+                        .abs()
+                        .max(self.core.inv_hedge().abs());
+                    let open_usd = open_qty.to_f64().unwrap_or(0.0) * ref_px;
+                    let remaining_usd = (dyn_cap - open_usd).max(0.0);
+                    let max_dyn_raw = if ref_px > 0.0 {
+                        Decimal::from_f64_retain(remaining_usd / ref_px).unwrap_or(Decimal::ZERO)
+                    } else {
+                        Decimal::ZERO
+                    };
+                    let leg_c = self.constraints.to_basis_leg_constraints();
+                    let max_dyn_qty = crate::strategy::basis_core::quantize_shared_step_qty(
+                        max_dyn_raw,
+                        leg_c.primary_step_size,
+                        leg_c.hedge_step_size,
+                    )
+                    .unwrap_or(Decimal::ZERO);
+                    qty = qty.min(max_dyn_qty);
+                    if qty <= Decimal::ZERO {
+                        self.core.reconcile_positions(
+                            self.core.inv_primary(),
+                            self.core.inv_hedge(),
+                            arc.receipt_ms,
+                            xyz_rx_ms,
+                            now_ms,
+                        );
+                        return BasisAction::Hold {
+                            reason: "dynamic_equity_cap_reached",
+                        };
+                    }
+                }
+                BasisAction::EnterPairIoc {
+                    direction_arcus_buy: direction_primary_buy,
+                    qty,
+                    arcus_limit_px: primary_limit_px,
+                    xyz_limit_px: hedge_limit_px,
+                    raw_edge_bp,
+                    req_edge_bp,
+                    brake_scale,
+                }
+            }
         }
     }
 }
@@ -4845,5 +4906,79 @@ mod tests {
             stop_act,
             BasisAction::HaltAndFlatten { ref reason, .. } if reason == "mtm_equity_stop_loss"
         ));
+    }
+
+    #[test]
+    fn wp3_dynamic_max_notional_caps_and_blocks_entries_while_allowing_exits() {
+        let mut cfg = test_config();
+        cfg.persist_ms = 0;
+        cfg.clip_usd = 500.0;
+        cfg.max_notional_usd = 2_000.0;
+        let mut engine = ArcusXyzBasisEngine::new(cfg).unwrap();
+        engine.set_constraints(VenueOrderConstraints {
+            arcus_step_size: d("0.1"),
+            arcus_min_order_size: d("0.1"),
+            arcus_min_order_notional_usd: 5.0,
+            hl_sz_decimals: 1,
+            hl_min_order_notional_usd: 10.0,
+        });
+        let guard = DailyLossGuard::open(None, 0.05, 1_000.0, 1).unwrap();
+        let t0 = 1_768_487_400_000_u64;
+
+        // Dynamic cap = $150 restricts $500 clip down to <= 1.4 @ 100.08 (= $140.11 <= $150).
+        engine.set_dynamic_max_notional_usd(Some(150.0));
+        let act = engine.on_books(
+            t0,
+            &arc_book(t0, "99.89", "99.90", "10"),
+            &xyz_book(t0, &[("100.10", "10")], &[("100.11", "10")]),
+            t0,
+            &guard,
+            true,
+        );
+        match act {
+            BasisAction::EnterPairIoc {
+                qty,
+                arcus_limit_px,
+                xyz_limit_px,
+                ..
+            } => {
+                let ref_px = arcus_limit_px.max(xyz_limit_px);
+                assert!(qty > Decimal::ZERO && qty < d("2.0"));
+                assert!((qty * ref_px) <= d("150.0"));
+            }
+            other => panic!("expected capped EnterPairIoc, got {other:?}"),
+        }
+
+        // When existing open position >= dynamic cap ($150), new entries are blocked.
+        engine.reconcile_positions(d("2.0"), d("-2.0"), t0 + 10, t0 + 10, t0 + 10);
+        let blocked = engine.on_books(
+            t0 + 20,
+            &arc_book(t0 + 20, "99.89", "99.90", "10"),
+            &xyz_book(t0 + 20, &[("100.10", "10")], &[("100.11", "10")]),
+            t0 + 20,
+            &guard,
+            true,
+        );
+        assert!(matches!(
+            blocked,
+            BasisAction::Hold {
+                reason: "dynamic_equity_cap_reached"
+            }
+        ));
+
+        // weight=0 dynamic cap (0.0) blocks opens via exit-only while permitting exits!
+        engine.set_dynamic_max_notional_usd(Some(0.0));
+        let exit_act = engine.on_books(
+            t0 + 30,
+            &arc_book(t0 + 30, "100.05", "100.06", "10"),
+            &xyz_book(t0 + 30, &[("99.99", "10")], &[("100.00", "10")]),
+            t0 + 30,
+            &guard,
+            true,
+        );
+        assert!(
+            matches!(exit_act, BasisAction::ExitPairIoc { .. }),
+            "{exit_act:?}"
+        );
     }
 }

@@ -120,6 +120,7 @@ enum Command {
     Shadow {
         config: PathBuf,
         duration_secs: u64,
+        env: Option<PathBuf>,
     },
     CanaryPreflight {
         config: PathBuf,
@@ -183,6 +184,7 @@ fn parse_command(args: &[String]) -> Result<Command> {
             ensure!(args.len() >= 2, "{usage}");
             let config = PathBuf::from(&args[1]);
             let mut duration_secs = 0_u64;
+            let mut env: Option<PathBuf> = None;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
@@ -193,6 +195,10 @@ fn parse_command(args: &[String]) -> Result<Command> {
                             .context("missing --duration-secs value")?
                             .parse()?;
                     }
+                    "--env" => {
+                        i += 1;
+                        env = Some(PathBuf::from(args.get(i).context("missing --env path")?));
+                    }
                     other => bail!("unknown flag {other}\n{usage}"),
                 }
                 i += 1;
@@ -200,6 +206,7 @@ fn parse_command(args: &[String]) -> Result<Command> {
             Ok(Command::Shadow {
                 config,
                 duration_secs,
+                env,
             })
         }
         "--canary-preflight" | "--canary" => {
@@ -642,6 +649,13 @@ impl ShadowRunnerState {
         }
         let mut engine = ArcusXyzBasisEngine::new(cfg.clone())?;
         engine.set_constraints(constraints);
+        let dyn_cap = update_dynamic_equity_cap(
+            &mut engine,
+            &cfg,
+            cfg.allocated_capital_usd * 0.5,
+            cfg.allocated_capital_usd * 0.5,
+        );
+        let _ = dyn_cap;
         let daily_loss = DailyLossGuard::open(
             Some(cfg.daily_loss_state_path.clone()),
             cfg.daily_loss_limit_pct,
@@ -899,8 +913,188 @@ impl ShadowRunnerState {
     }
 }
 
-async fn run_shadow(config_path: &Path, duration_secs: u64) -> Result<()> {
+/// Read-only venue account identifiers resolved for periodic shadow reconciliation.
+/// Uses public/account addresses only — never reads or requires signing keys.
+#[derive(Debug, Clone)]
+struct ShadowReadOnlyAccounts {
+    arc_account: ArcusAccount,
+    hl_account: String,
+}
+
+#[derive(Debug, Clone)]
+enum ShadowLivePollOutcome {
+    NotDue,
+    Unconfigured,
+    ReconciledOk { live_arc: Decimal, live_hl: Decimal },
+    DriftDetected(ShadowLiveDrift),
+    Offline { error: String },
+}
+
+fn resolve_shadow_readonly_accounts(
+    env_path: Option<&Path>,
+) -> Result<Option<ShadowReadOnlyAccounts>> {
+    let file_map = match env_path {
+        Some(p) => read_env(p)?,
+        None => HashMap::new(),
+    };
+    let lookup = |key: &str| -> Option<String> {
+        file_map
+            .get(key)
+            .cloned()
+            .or_else(|| env::var(key).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let (Some(arc_addr), Some(hl_master)) = (
+        lookup("ARCUS_ACCOUNT_ADDRESS"),
+        lookup("HYPERLIQUID_ACCOUNT_ADDRESS"),
+    ) else {
+        return Ok(None);
+    };
+    let arc_idx: u8 = lookup("ARCUS_ACCOUNT_INDEX")
+        .as_deref()
+        .unwrap_or("0")
+        .parse()
+        .context("invalid ARCUS_ACCOUNT_INDEX")?;
+    let vault = lookup("HYPERLIQUID_VAULT_ADDRESS");
+    let (_, hl_account) = resolve_hl_trading_account(&hl_master, vault.as_deref());
+    let arc_account = ArcusAccount::new(&arc_addr, arc_idx)?;
+    Ok(Some(ShadowReadOnlyAccounts {
+        arc_account,
+        hl_account,
+    }))
+}
+
+fn update_dynamic_equity_cap(
+    engine: &mut ArcusXyzBasisEngine,
+    cfg: &ArcusXyzBasisConfig,
+    arc_eq_usd: f64,
+    hl_eq_usd: f64,
+) -> f64 {
+    let cap = compute_dynamic_max_notional_usd(
+        cfg.equity_weight,
+        arc_eq_usd,
+        cfg.equity_buffer_arcus_usd,
+        hl_eq_usd,
+        cfg.equity_buffer_hl_usd,
+        cfg.leverage,
+    );
+    engine.set_dynamic_max_notional_usd(Some(cap));
+    cap
+}
+
+fn enforce_rts6_startup_gates(
+    cfg: &ArcusXyzBasisConfig,
+    daily_loss: &mut DailyLossGuard,
+    halt_gate: &mut PersistentHaltGate,
+    session_eq: f64,
+    today: i32,
+    now_ms: i64,
+) -> Result<()> {
+    if let Err(reason) = halt_gate.can_resume(now_ms) {
+        bail!("refusing startup while persistent halt is active: {reason}");
+    }
+    if let Some(ref cap_path) = cfg.hard_cap_file_path {
+        let cap = match HardCapPolicy::load_readonly(cap_path) {
+            Ok(cap) => cap,
+            Err(err) => {
+                let _ = halt_gate.record_sticky_breach(
+                    now_ms,
+                    format!("hard_cap_readonly_check_failed: {err:#}"),
+                );
+                return Err(err);
+            }
+        };
+        if cfg.canary_max_order_usd > cap.max_order_usd
+            || cfg.canary_max_total_notional_usd > cap.max_total_notional_usd
+            || cfg.daily_loss_limit_pct > cap.max_daily_loss_pct
+        {
+            let reason = format!(
+                "hard_cap_policy_exceeded: order={}/{} total={}/{} loss_pct={}/{}",
+                cfg.canary_max_order_usd,
+                cap.max_order_usd,
+                cfg.canary_max_total_notional_usd,
+                cap.max_total_notional_usd,
+                cfg.daily_loss_limit_pct,
+                cap.max_daily_loss_pct
+            );
+            halt_gate.record_sticky_breach(now_ms, reason.clone())?;
+            bail!("{reason}");
+        }
+    }
+    if let Err(err) = daily_loss.check(session_eq, today) {
+        let _ = halt_gate.record_sticky_breach(now_ms, format!("daily_loss_breached: {err:#}"));
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn reconcile_shadow_positions_from_readings(
+    shadow: &mut ShadowRunnerState,
+    now_ms: u64,
+    reading: Option<std::result::Result<(Decimal, Decimal), String>>,
+) -> ShadowLivePollOutcome {
+    if now_ms.saturating_sub(shadow.last_reconcile_ms) < shadow.cfg.account_refresh_interval_ms {
+        return ShadowLivePollOutcome::NotDue;
+    }
+    match reading {
+        None => {
+            shadow.last_reconcile_ms = now_ms;
+            ShadowLivePollOutcome::Unconfigured
+        }
+        Some(Err(error)) => {
+            shadow.last_reconcile_ms = now_ms;
+            ShadowLivePollOutcome::Offline { error }
+        }
+        Some(Ok((live_arc, live_hl))) => {
+            if let Some(drift) = shadow.reconcile_live_positions_readonly(now_ms, live_arc, live_hl)
+            {
+                ShadowLivePollOutcome::DriftDetected(drift)
+            } else {
+                ShadowLivePollOutcome::ReconciledOk { live_arc, live_hl }
+            }
+        }
+    }
+}
+
+async fn poll_and_reconcile_shadow_live_positions(
+    shadow: &mut ShadowRunnerState,
+    now_ms: u64,
+    arc_info: &ArcusInfo,
+    hl_info: &HyperliquidInfo,
+    arc_market_id: u16,
+    accounts: Option<&ShadowReadOnlyAccounts>,
+) -> ShadowLivePollOutcome {
+    if now_ms.saturating_sub(shadow.last_reconcile_ms) < shadow.cfg.account_refresh_interval_ms {
+        return ShadowLivePollOutcome::NotDue;
+    }
+    let Some(acct) = accounts else {
+        return reconcile_shadow_positions_from_readings(shadow, now_ms, None);
+    };
+    let (arc_res, hl_res) = tokio::join!(
+        arc_info.positions(&acct.arc_account),
+        hl_info.account_state_for_dex(&acct.hl_account, &shadow.cfg.hl_dex),
+    );
+    let reading = match (arc_res, hl_res) {
+        (Ok(arc_positions), Ok(dex_state)) => {
+            let live_arc = arc_positions
+                .get(&arc_market_id)
+                .map(|p| p.size)
+                .unwrap_or(Decimal::ZERO);
+            match parse_hl_market_position(&dex_state, &shadow.cfg.hl_coin) {
+                Ok(live_hl) => Ok((live_arc, live_hl)),
+                Err(e) => Err(format!("hl_position_parse_failed: {e:#}")),
+            }
+        }
+        (Err(e), _) => Err(format!("arcus_readonly_positions_offline: {e:#}")),
+        (_, Err(e)) => Err(format!("hl_readonly_positions_offline: {e:#}")),
+    };
+    reconcile_shadow_positions_from_readings(shadow, now_ms, Some(reading))
+}
+
+async fn run_shadow(config_path: &Path, duration_secs: u64, env_path: Option<&Path>) -> Result<()> {
     let cfg = load_config(config_path)?;
+    let readonly_accounts = resolve_shadow_readonly_accounts(env_path)?;
     let (arc_net, hl_net) = parse_networks(&cfg.network)?;
     let arc_info = ArcusInfo::new(arc_net)?;
     let hl_info = HyperliquidInfo::new(hl_net)?;
@@ -929,6 +1123,12 @@ async fn run_shadow(config_path: &Path, duration_secs: u64) -> Result<()> {
     let started = Instant::now();
     let deadline = (duration_secs > 0).then(|| started + Duration::from_secs(duration_secs));
     let mut polls = 0_u64;
+    let mut last_reconcile_status = if readonly_accounts.is_some() {
+        "pending"
+    } else {
+        "unconfigured"
+    }
+    .to_string();
     let shutdown = registered_shutdown()?;
     tokio::pin!(shutdown);
 
@@ -964,15 +1164,46 @@ async fn run_shadow(config_path: &Path, duration_secs: u64) -> Result<()> {
         polls += 1;
         match (arc_snap_res, hl_book_res) {
             (Ok(arc_snap), Ok(hl_book)) => {
-                if let Some(drift) = shadow.reconcile_live_positions_readonly(
+                match poll_and_reconcile_shadow_live_positions(
+                    &mut shadow,
                     eval_now_ms,
-                    shadow.sim_inv_arc,
-                    shadow.sim_inv_xyz,
-                ) {
-                    println!(
-                        "{{\"mode\":\"shadow\",\"event\":\"reconcile_drift\",\"sim_arc\":{},\"live_arc\":{},\"sim_hl\":{},\"live_hl\":{}}}",
-                        drift.sim_arc, drift.live_arc, drift.sim_hl, drift.live_hl
-                    );
+                    &arc_info,
+                    &hl_info,
+                    arc_market.market_id,
+                    readonly_accounts.as_ref(),
+                )
+                .await
+                {
+                    ShadowLivePollOutcome::NotDue => {}
+                    ShadowLivePollOutcome::Unconfigured => {
+                        last_reconcile_status = "unconfigured".to_string();
+                        if polls == 1 {
+                            println!(
+                                "{{\"mode\":\"shadow\",\"event\":\"reconcile_unconfigured\",\"reason\":\"missing_readonly_account_env\"}}"
+                            );
+                        }
+                    }
+                    ShadowLivePollOutcome::ReconciledOk { live_arc, live_hl } => {
+                        last_reconcile_status = "ok".to_string();
+                        println!(
+                            "{{\"mode\":\"shadow\",\"event\":\"reconcile_ok\",\"sim_arc\":{},\"live_arc\":{},\"sim_hl\":{},\"live_hl\":{}}}",
+                            shadow.sim_inv_arc, live_arc, shadow.sim_inv_xyz, live_hl
+                        );
+                    }
+                    ShadowLivePollOutcome::DriftDetected(drift) => {
+                        last_reconcile_status = "drift".to_string();
+                        println!(
+                            "{{\"mode\":\"shadow\",\"event\":\"reconcile_drift\",\"sim_arc\":{},\"live_arc\":{},\"sim_hl\":{},\"live_hl\":{}}}",
+                            drift.sim_arc, drift.live_arc, drift.sim_hl, drift.live_hl
+                        );
+                    }
+                    ShadowLivePollOutcome::Offline { error } => {
+                        last_reconcile_status = "offline".to_string();
+                        eprintln!(
+                            "{{\"mode\":\"shadow\",\"event\":\"reconcile_offline\",\"error\":{:?}}}",
+                            error
+                        );
+                    }
                 }
                 let action = shadow.step(
                     eval_now_ms,
@@ -989,14 +1220,14 @@ async fn run_shadow(config_path: &Path, duration_secs: u64) -> Result<()> {
                     BasisAction::Hold { reason } => {
                         if polls == 1 || reason != "below_entry_threshold" {
                             println!(
-                                "{{\"mode\":\"shadow\",\"poll\":{polls},\"ms\":{now_ms},\"eq\":{eq:.4},\"sim_fills\":{},\"action\":\"hold\",\"reason\":\"{reason}\"}}",
+                                "{{\"mode\":\"shadow\",\"poll\":{polls},\"ms\":{now_ms},\"eq\":{eq:.4},\"sim_fills\":{},\"reconcile_status\":\"{last_reconcile_status}\",\"action\":\"hold\",\"reason\":\"{reason}\"}}",
                                 shadow.simulated_fills
                             );
                         }
                     }
                     other => {
                         println!(
-                            "{{\"mode\":\"shadow\",\"poll\":{polls},\"ms\":{now_ms},\"eq\":{eq:.4},\"sim_fills\":{},\"signal\":{:?}}}",
+                            "{{\"mode\":\"shadow\",\"poll\":{polls},\"ms\":{now_ms},\"eq\":{eq:.4},\"sim_fills\":{},\"reconcile_status\":\"{last_reconcile_status}\",\"signal\":{:?}}}",
                             shadow.simulated_fills,
                             format!("{other:?}")
                         );
@@ -1027,6 +1258,7 @@ async fn run_shadow(config_path: &Path, duration_secs: u64) -> Result<()> {
             "polls": polls,
             "simulated_fills": shadow.simulated_fills,
             "reconcile_drifts": shadow.reconcile_drifts,
+            "reconcile_status": last_reconcile_status,
             "entries_signaled": shadow.engine.counters.entries_emitted,
             "leung_li_blocked": shadow.engine.counters.leung_li_blocked,
             "persist_resets": shadow.engine.counters.persist_reset_count,
@@ -1914,6 +2146,7 @@ async fn finalize_reconciled_intent(
     arc_ctx: Option<(&ArcusLegIntent, &ArcusSubmitOutcome)>,
     hl_ctx: Option<(&HlLegIntent, &HlSubmitOutcome)>,
     exec_ms: f64,
+    halt_gate: Option<&mut PersistentHaltGate>,
 ) -> Result<bool> {
     let rec_started = Instant::now();
     let mut resolved: Option<(
@@ -2029,6 +2262,10 @@ async fn finalize_reconciled_intent(
         unix_ms()?,
     );
     if let Err(err) = loss_check {
+        if let Some(gate) = halt_gate {
+            let now_ms = unix_ms().unwrap_or(0) as i64;
+            let _ = gate.record_sticky_breach(now_ms, format!("daily_loss_breached: {err:#}"));
+        }
         emit_basis_snapshot(
             telemetry,
             cfg,
@@ -2370,6 +2607,7 @@ async fn verify_and_mark_valuation(
     session_eq: &mut f64,
     session_start_equity: f64,
     lease_ok: bool,
+    halt_gate: Option<&mut PersistentHaltGate>,
 ) -> Result<()> {
     let halt_reason = if let Err(err) = v.verify_positions(engine.inv_arc(), engine.inv_xyz()) {
         Some(("position_mismatch", err))
@@ -2386,6 +2624,12 @@ async fn verify_and_mark_valuation(
         }
     };
     if let Some((reason, err)) = halt_reason {
+        if reason == "daily_loss_breached"
+            && let Some(gate) = halt_gate
+        {
+            let now_ms = unix_ms().unwrap_or(0) as i64;
+            let _ = gate.record_sticky_breach(now_ms, format!("daily_loss_breached: {err:#}"));
+        }
         emit_basis_snapshot(
             telemetry,
             cfg,
@@ -2627,13 +2871,22 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
     let mut session_eq = basis.equity(handles.hl_equity, Decimal::ZERO)?.0;
     let session_start_equity = session_eq;
     let today = utc_day_now();
+    let mut halt_gate = PersistentHaltGate::open(cfg.halt_state_path.clone())?;
+    let init_ms = unix_ms()?;
     let mut daily_loss = DailyLossGuard::open(
         Some(cfg.daily_loss_state_path.clone()),
         cfg.daily_loss_limit_pct,
         session_eq.max(f64::MIN_POSITIVE),
         today,
     )?;
-    daily_loss.check(session_eq, today)?;
+    enforce_rts6_startup_gates(
+        &cfg,
+        &mut daily_loss,
+        &mut halt_gate,
+        session_eq,
+        today,
+        init_ms as i64,
+    )?;
     if let Some(binding) = binding {
         binding.record()?;
     }
@@ -2653,40 +2906,25 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
         handles.arc_trading.renew_cancel_lease(&mut lease).await?;
     }
 
-    if let Some(ref cap_path) = cfg.hard_cap_file_path {
-        let cap = HardCapPolicy::load_readonly(cap_path)?;
-        ensure!(
-            cfg.canary_max_order_usd <= cap.max_order_usd
-                && cfg.canary_max_total_notional_usd <= cap.max_total_notional_usd
-                && cfg.daily_loss_limit_pct <= cap.max_daily_loss_pct,
-            "canary config exceeds read-only 0444 hard-cap policy"
-        );
-    }
-    let mut halt_gate = PersistentHaltGate::open(cfg.halt_state_path.clone())?;
-    let init_ms = unix_ms()?;
-    if let Err(reason) = halt_gate.can_resume(init_ms as i64) {
-        bail!("refusing canary start while persistent halt is active: {reason}");
-    }
-    let dynamic_max_notional_usd = compute_dynamic_max_notional_usd(
-        cfg.equity_weight,
-        session_eq * 0.5,
-        cfg.equity_buffer_arcus_usd,
-        session_eq * 0.5,
-        cfg.equity_buffer_hl_usd,
-        cfg.leverage,
-    );
-    if dynamic_max_notional_usd <= 0.0 {
-        eprintln!(
-            "{{\"mode\":\"canary_info\",\"event\":\"exit_only_dynamic_cap\",\"dynamic_max_notional_usd\":0.0}}"
-        );
-    }
-
     let mut engine = ArcusXyzBasisEngine::new(cfg.clone())?;
     engine.set_constraints(VenueOrderConstraints::from_markets(
         &handles.arc_market,
         &handles.hl_market.asset,
     )?);
-    engine.update_mtm_equity(session_eq);
+    let hl_eq_init = handles.hl_equity.to_f64().unwrap_or(0.0);
+    let arc_eq_init = (session_eq - hl_eq_init).max(0.0);
+    let mut dynamic_max_notional_usd =
+        update_dynamic_equity_cap(&mut engine, &cfg, arc_eq_init, hl_eq_init);
+    if dynamic_max_notional_usd <= 0.0 {
+        eprintln!(
+            "{{\"mode\":\"canary_info\",\"event\":\"exit_only_dynamic_cap\",\"dynamic_max_notional_usd\":0.0}}"
+        );
+    }
+    if engine.update_mtm_equity(session_eq) {
+        let reason = format!("mtm_equity_stop_loss_at_startup: session_eq={session_eq:.4}");
+        halt_gate.record_sticky_breach(init_ms as i64, reason.clone())?;
+        bail!("{reason}");
+    }
     engine.reconcile_positions(handles.inv_arc, handles.inv_xyz, init_ms, init_ms, init_ms);
 
     let mut consecutive_poll_errors: u32 = 0;
@@ -2968,8 +3206,19 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
             &mut session_eq,
             session_start_equity,
             lease_ok,
+            Some(&mut halt_gate),
         )
         .await?;
+        let hl_eq_cur = v.account.hl_equity.to_f64().unwrap_or(0.0);
+        let arc_eq_cur = (session_eq - hl_eq_cur).max(0.0);
+        dynamic_max_notional_usd =
+            update_dynamic_equity_cap(&mut engine, &cfg, arc_eq_cur, hl_eq_cur);
+        if engine.update_mtm_equity(session_eq) {
+            let _ = halt_gate.record_sticky_breach(
+                eval_now_ms as i64,
+                format!("mtm_equity_stop_loss: session_eq={session_eq:.4}"),
+            );
+        }
         last_arc_snap = Some(v.arc.clone());
 
         let action = engine.on_books(eval_now_ms, &v.arc, &v.hl, v.hl_rx, &daily_loss, lease_ok);
@@ -3494,8 +3743,19 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                 &mut session_eq,
                 session_start_equity,
                 lease_ok,
+                Some(&mut halt_gate),
             )
             .await?;
+            let hl_eq_cur = v.account.hl_equity.to_f64().unwrap_or(0.0);
+            let arc_eq_cur = (session_eq - hl_eq_cur).max(0.0);
+            dynamic_max_notional_usd =
+                update_dynamic_equity_cap(&mut engine, &cfg, arc_eq_cur, hl_eq_cur);
+            if engine.update_mtm_equity(session_eq) {
+                let _ = halt_gate.record_sticky_breach(
+                    eval_now_ms as i64,
+                    format!("mtm_equity_stop_loss: session_eq={session_eq:.4}"),
+                );
+            }
             let fresh_now_ms = unix_ms()?;
             match evaluate_runtime_hl_market_policy(v.account.hl_market.as_ref(), &cfg) {
                 RuntimeHlMarketStatus::HaltAndFlatten { reason } => {
@@ -3752,6 +4012,10 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
             match action {
                 BasisAction::Hold { .. } => {}
                 BasisAction::HaltAndFlatten { reason, .. } => {
+                    let _ = halt_gate.record_sticky_breach(
+                        eval_now_ms as i64,
+                        format!("engine_halt_and_flatten: {reason}"),
+                    );
                     eprintln!(
                         "{}",
                         json!({
@@ -3882,6 +4146,7 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                         Some((&arc_intent, &arc_submit)),
                         None,
                         exec_ms,
+                        Some(&mut halt_gate),
                     )
                     .await?;
                     cached_account = None;
@@ -4067,6 +4332,7 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                         None,
                         Some((&hl_intent, &hl_submit)),
                         exec_ms,
+                        Some(&mut halt_gate),
                     )
                     .await?;
                     cached_account = None;
@@ -4207,6 +4473,23 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                                 ),
                             "normalized pair exceeds order or position cap"
                         );
+                        if !reduce_only {
+                            let ref_px = arc_px
+                                .max(arc_touch)
+                                .max(hl_order.limit_price.max(hl_touch))
+                                .to_f64()
+                                .unwrap_or(0.0);
+                            let projected_open_usd =
+                                (engine.inv_arc().abs().max(engine.inv_xyz().abs()) + q)
+                                    .to_f64()
+                                    .unwrap_or(f64::INFINITY)
+                                    * ref_px;
+                            ensure!(
+                                dynamic_max_notional_usd > 0.0
+                                    && projected_open_usd <= dynamic_max_notional_usd + 1e-6,
+                                "normalized entry exceeds dynamic equity cap ({projected_open_usd:.2} > {dynamic_max_notional_usd:.2})"
+                            );
+                        }
                         let (arc_prepared, hl_prepared) = prepare_pair(
                             &handles.arc_trading,
                             &handles.arc_market,
@@ -4424,9 +4707,15 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                             Some((&arc_intent, &arc_submit)),
                             Some((&hl_intent, &hl_submit)),
                             exec_ms,
+                            Some(&mut halt_gate),
                         )
                         .await?;
-                        engine.update_mtm_equity(session_eq);
+                        if engine.update_mtm_equity(session_eq) {
+                            let _ = halt_gate.record_sticky_breach(
+                                sent_at_ms as i64,
+                                format!("mtm_equity_stop_loss: session_eq={session_eq:.4}"),
+                            );
+                        }
                         cached_account = None;
                         last_snapshot_at = Instant::now();
                         if arc_halted || hl_halted {
@@ -4502,7 +4791,8 @@ async fn main() -> Result<()> {
         Command::Shadow {
             config,
             duration_secs,
-        } => run_shadow(&config, duration_secs).await,
+            env,
+        } => run_shadow(&config, duration_secs, env.as_deref()).await,
         Command::CanaryPreflight { config, env_path } => {
             let cfg = load_config(&config)?;
             let handles = load_and_preflight(&cfg, &env_path, false).await?;
@@ -5869,6 +6159,202 @@ mod tests {
 
         assert_eq!(arc_req_task.await.unwrap().len(), 2);
         assert_eq!(hl_req_task.await.unwrap().len(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&cap_path, fs::Permissions::from_mode(0o644));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wp3_gap1_shadow_readonly_reconciliation_handles_unconfigured_offline_and_drift() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&root).unwrap();
+        let mut cfg: ArcusXyzBasisConfig =
+            toml::from_str(include_str!("../../config.arcus_xyz_basis.example.toml")).unwrap();
+        cfg.daily_loss_state_path = root.join("shadow-gap1-dl.json");
+        cfg.account_refresh_interval_ms = 500;
+
+        // Read-only env lookup parses public account identifiers without private signing keys.
+        let ro_env = root.join("readonly.env");
+        fs::write(
+            &ro_env,
+            "ARCUS_ACCOUNT_ADDRESS=0x1111111111111111111111111111111111111111\nARCUS_ACCOUNT_INDEX=2\nHYPERLIQUID_ACCOUNT_ADDRESS=0x2222222222222222222222222222222222222222\n",
+        )
+        .unwrap();
+        let parsed = resolve_shadow_readonly_accounts(Some(&ro_env))
+            .unwrap()
+            .expect("should resolve readonly accounts without private keys");
+        assert_eq!(
+            parsed.hl_account,
+            "0x2222222222222222222222222222222222222222"
+        );
+
+        let mut shadow =
+            ShadowRunnerState::open_with_constraints(cfg, VenueOrderConstraints::default())
+                .unwrap();
+        shadow.sim_inv_arc = Decimal::ONE;
+        shadow.sim_inv_xyz = -Decimal::ONE;
+
+        // Unconfigured fallback returns explicit Unconfigured outcome gracefully.
+        assert!(matches!(
+            reconcile_shadow_positions_from_readings(&mut shadow, 1_000, None),
+            ShadowLivePollOutcome::Unconfigured
+        ));
+        // Offline endpoint falls back gracefully without failing shadow execution.
+        assert!(matches!(
+            reconcile_shadow_positions_from_readings(
+                &mut shadow,
+                1_600,
+                Some(Err("network_timeout".to_string()))
+            ),
+            ShadowLivePollOutcome::Offline { .. }
+        ));
+        // Live match returns ReconciledOk; divergence increments drift counter.
+        assert!(matches!(
+            reconcile_shadow_positions_from_readings(
+                &mut shadow,
+                2_200,
+                Some(Ok((Decimal::ONE, -Decimal::ONE)))
+            ),
+            ShadowLivePollOutcome::ReconciledOk { .. }
+        ));
+        assert!(matches!(
+            reconcile_shadow_positions_from_readings(
+                &mut shadow,
+                2_800,
+                Some(Ok((Decimal::ZERO, Decimal::ZERO)))
+            ),
+            ShadowLivePollOutcome::DriftDetected(_)
+        ));
+        assert_eq!(shadow.reconcile_drifts, 1);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wp3_gap2_dynamic_max_notional_enforced_as_open_cap() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&root).unwrap();
+        let mut cfg: ArcusXyzBasisConfig =
+            toml::from_str(include_str!("../../config.arcus_xyz_basis.example.toml")).unwrap();
+        cfg.daily_loss_state_path = root.join("shadow-gap2-dl.json");
+        cfg.persist_ms = 0;
+        cfg.clip_usd = 500.0;
+        cfg.max_notional_usd = 2_000.0;
+        cfg.equity_weight = 0.5;
+        cfg.equity_buffer_arcus_usd = 100.0;
+        cfg.equity_buffer_hl_usd = 100.0;
+        cfg.leverage = 1.0;
+
+        let mut engine = ArcusXyzBasisEngine::new(cfg.clone()).unwrap();
+        engine.set_constraints(VenueOrderConstraints {
+            arcus_step_size: Decimal::new(1, 1),
+            arcus_min_order_size: Decimal::new(1, 1),
+            arcus_min_order_notional_usd: 5.0,
+            hl_sz_decimals: 1,
+            hl_min_order_notional_usd: 10.0,
+        });
+        // min(500 - 100, 400 - 100) * 0.5 * 1.0 = $150 dynamic max notional!
+        let cap = update_dynamic_equity_cap(&mut engine, &cfg, 500.0, 400.0);
+        assert!((cap - 150.0).abs() < 1e-9);
+
+        let guard = DailyLossGuard::open(None, 0.05, 1_000.0, 1).unwrap();
+        let arc = ArcusBookSnapshot {
+            source_ms: 10_000,
+            receipt_ms: 10_000,
+            bid_px: Decimal::new(9989, 2),
+            bid_sz: Decimal::from(10),
+            ask_px: Decimal::new(9990, 2),
+            ask_sz: Decimal::from(10),
+        };
+        let hl = hyperliquid::ValidatedBook {
+            bbo: hyperliquid::BestBidAsk {
+                coin: "xyz:ANT".into(),
+                timestamp_ms: 10_000,
+                bid: Decimal::new(10010, 2),
+                bid_size: Decimal::from(10),
+                ask: Decimal::new(10011, 2),
+                ask_size: Decimal::from(10),
+            },
+            bids: vec![(Decimal::new(10010, 2), Decimal::from(10))],
+            asks: vec![(Decimal::new(10011, 2), Decimal::from(10))],
+        };
+        match engine.on_books(10_000, &arc, &hl, 10_000, &guard, true) {
+            BasisAction::EnterPairIoc {
+                qty,
+                arcus_limit_px,
+                xyz_limit_px,
+                ..
+            } => {
+                let ref_px = arcus_limit_px.max(xyz_limit_px).to_f64().unwrap();
+                assert!(qty > Decimal::ZERO);
+                assert!(qty.to_f64().unwrap() * ref_px <= 150.0 + 1e-6);
+            }
+            other => panic!("expected capped EnterPairIoc, got {other:?}"),
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wp3_gap3_daily_loss_hard_cap_and_mtm_breaches_persist_sticky_halt() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&root).unwrap();
+
+        // Case A: hard-cap file violation writes sticky manual-unlock halt.
+        let cap_path = root.join("hard-cap-a.json");
+        fs::write(
+            &cap_path,
+            r#"{"max_order_usd":10.0,"max_position_usd":100.0,"max_total_notional_usd":100.0,"max_daily_loss_pct":0.02,"equity_weight":1.0}"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cap_path, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        let halt_cap = root.join("halt-cap.json");
+        let mut cfg: ArcusXyzBasisConfig =
+            toml::from_str(include_str!("../../config.arcus_xyz_basis.example.toml")).unwrap();
+        cfg.hard_cap_file_path = Some(cap_path.clone());
+        cfg.halt_state_path = Some(halt_cap.clone());
+        cfg.canary_max_order_usd = 100.0; // exceeds hard cap 10.0 while remaining valid for example total notional
+        let mut dl_a = DailyLossGuard::open(None, 0.05, 1_000.0, 1).unwrap();
+        let mut gate_a = PersistentHaltGate::open(Some(halt_cap.clone())).unwrap();
+        assert!(
+            enforce_rts6_startup_gates(&cfg, &mut dl_a, &mut gate_a, 1_000.0, 1, 50_000).is_err()
+        );
+        let mut reopened_a = PersistentHaltGate::open(Some(halt_cap.clone())).unwrap();
+        assert!(reopened_a.can_resume(999_999_999).is_err());
+        reopened_a.manual_unlock().unwrap();
+        assert!(reopened_a.can_resume(999_999_999).is_ok());
+
+        // Case B: daily-loss breach at startup writes sticky manual-unlock halt.
+        let halt_dl = root.join("halt-dl.json");
+        cfg.hard_cap_file_path = None;
+        cfg.halt_state_path = Some(halt_dl.clone());
+        let mut dl_b = DailyLossGuard::open(None, 0.05, 1_000.0, 1).unwrap();
+        let mut gate_b = PersistentHaltGate::open(Some(halt_dl.clone())).unwrap();
+        assert!(
+            enforce_rts6_startup_gates(&cfg, &mut dl_b, &mut gate_b, 900.0, 1, 60_000).is_err()
+        );
+        let mut reopened_b = PersistentHaltGate::open(Some(halt_dl.clone())).unwrap();
+        assert!(reopened_b.can_resume(999_999_999).is_err());
+
+        // Case C: MTM stop loss breach writes sticky manual-unlock halt.
+        let halt_mtm = root.join("halt-mtm.json");
+        cfg.allocated_capital_usd = 1_000.0;
+        cfg.halt_state_path = Some(halt_mtm.clone());
+        let mut eng_c = ArcusXyzBasisEngine::new(cfg.clone()).unwrap();
+        let mut gate_c = PersistentHaltGate::open(Some(halt_mtm.clone())).unwrap();
+        assert!(eng_c.update_mtm_equity(940.0));
+        gate_c
+            .record_sticky_breach(70_000, "mtm_equity_stop_loss")
+            .unwrap();
+        let mut reopened_c = PersistentHaltGate::open(Some(halt_mtm)).unwrap();
+        assert!(reopened_c.can_resume(999_999_999).is_err());
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
