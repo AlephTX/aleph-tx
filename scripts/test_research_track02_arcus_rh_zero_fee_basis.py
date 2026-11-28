@@ -209,6 +209,92 @@ class TestResearchTrack02ArcusRhZeroFeeBasis(unittest.TestCase):
         for k in ("fx_drag_usd", "intraday_realized_pnl_usd", "terminal_drain_pnl_usd", "realized_only_pnl_usd", "mtm_incl_residual_pnl_usd"):
             self.assertAlmostEqual(res_fx3_cloned[k], res_fx3_direct[k], places=3, msg=f"mismatch on {k}")
 
+    def test_wp_r1_b0_lifecycle_rate_limits_wp_r2_redesign_and_row_tearing_fix(self) -> None:
+        import wp_r_rate_limit as wr
+
+        n = 160
+        t0 = 1_700_000_400_000
+        a_bid = [99.99] * n
+        a_ask = [100.01] * n
+        a_bsz = [20.0] * n
+        a_asz = [20.0] * n
+        a_age = [0] * n
+        h_bid = [99.99] * n
+        h_ask = [100.01] * n
+        h_bsz = [20.0] * n
+        h_asz = [20.0] * n
+        h_age = [0] * n
+
+        # Make Arcus rich on steps 70..100 so B0 maker BID on Lighter Core gets edge & fills
+        a_bid[70:100] = [100.15] * 30
+        a_ask[70:100] = [100.17] * 30
+        causal = mod.compute_causal_basis_2h(a_bid, a_ask, a_age, h_bid, h_ask, h_age, step_ms=mod.STEP_MS)
+        tf_buy_entry = t0 + 80 * mod.STEP_MS + 100
+        tf_sell_exit = t0 + 120 * mod.STEP_MS + 100
+        h_tr = {"ts": [tf_buy_entry, tf_sell_exit], "sgn": [-1, 1], "px": [99.95, 100.05], "sz": [15.0, 15.0]}
+
+        p_b0 = mod.BasisArbParams(
+            name="b0_wp_r1",
+            arm="B0_hedge_mk_arcus_tk",
+            flipped_role=False,
+            hedge_mode="taker",
+            e0_bps=4.0,
+            basis_drift_guard_bps=0.0,
+            min_hedge_l1_notional_usd=0.0,
+        )
+        # 1. Soft cooldown blocks opens (no fill when entry trade hits during soft cooldown)
+        gate_soft = wr.TieredRateLimitGate.from_tier("40_min")
+        gate_soft.set_soft_cooldown(t0, t0 + 100 * mod.STEP_MS)
+        res_soft = mod.simulate_ws_basis_arb(
+            arcus_bid=a_bid, arcus_ask=a_ask, arcus_bsz=a_bsz, arcus_asz=a_asz, arcus_age=a_age,
+            hedge_bid=h_bid, hedge_ask=h_ask, hedge_bsz=h_bsz, hedge_asz=h_asz, hedge_age=h_age,
+            causal=causal, arcus_trades=None, hedge_trades=h_tr, t0_ms=t0, tick=0.01, params=p_b0,
+            arcus_delay_ms=36, hedge_maker_delay_ms=0, hedge_taker_delay_ms=300, hedge_speedbump_ms=300,
+            arcus_mk_fee_bps=0.0, arcus_tk_fee_bps=2.25, hedge_mk_fee_bps=0.0, hedge_tk_fee_bps=0.0,
+            warmup_steps=50, decision_steps=100,
+            lifecycle_mode="wp_r1", maker_cancel_delay_ms=300, maker_modify_delay_ms=300, rate_limit_gate=gate_soft,
+        )
+        self.assertGreaterEqual(res_soft["soft_cooldown_blocks"], 1)
+        self.assertEqual(res_soft["fills"], 0)
+
+        # 2. Unconstrained WP-R1 fills & counts reprices when Arcus price moves step-by-step
+        res_r1 = mod.simulate_ws_basis_arb(
+            arcus_bid=a_bid, arcus_ask=a_ask, arcus_bsz=a_bsz, arcus_asz=a_asz, arcus_age=a_age,
+            hedge_bid=h_bid, hedge_ask=h_ask, hedge_bsz=h_bsz, hedge_asz=h_asz, hedge_age=h_age,
+            causal=causal, arcus_trades=None, hedge_trades=h_tr, t0_ms=t0, tick=0.01, params=p_b0,
+            arcus_delay_ms=36, hedge_maker_delay_ms=0, hedge_taker_delay_ms=300, hedge_speedbump_ms=300,
+            arcus_mk_fee_bps=0.0, arcus_tk_fee_bps=2.25, hedge_mk_fee_bps=0.0, hedge_tk_fee_bps=0.0,
+            warmup_steps=50, decision_steps=100,
+            lifecycle_mode="wp_r1", maker_cancel_delay_ms=300, maker_modify_delay_ms=300,
+        )
+        self.assertGreaterEqual(res_r1["orders_placed"], 1)
+
+        # 3. WP-R2 candidate + run_wp_r_b0_on_streams produces WP-R1 & WP-R2 blind holdout verdicts
+        win_data = [{
+            "NVDA": {
+                "window": "w26", "window_num": 26, "t0_ms": t0, "tick": 0.01,
+                "a_bid": a_bid, "a_ask": a_ask, "a_bsz": a_bsz, "a_asz": a_asz, "a_age": a_age,
+                "h_bid": h_bid, "h_ask": h_ask, "h_bsz": h_bsz, "h_asz": h_asz, "h_age": h_age,
+                "causal": causal, "a_trades": None, "h_trades": h_tr,
+                "warmup_steps": 50, "decision_steps": 100,
+            }
+        }]
+        rep = mod.run_wp_r_b0_on_streams("lighter", win_data, win_data, wp_r1_e0_bps=4.0)
+        self.assertEqual(rep["maker_latency_ms"], [0, 300, 300])
+        self.assertIn("40_min", rep["wp_r1_as_is"])
+        self.assertIn("canary_45_60", rep["wp_r1_as_is"])
+        self.assertIn("60_min", rep["wp_r1_as_is"])
+        self.assertIn("verdict", rep["wp_r2_redesign"]["40_min"])
+
+        # 4. WP0 freeze blocks B0_funding_flat
+        with self.assertRaises(wr.WP0FreezeError):
+            wr.assert_wp0_not_frozen(strategy_id="track02", venue="lighter", symbol="NVDA", mode="B0_funding_flat")
+
+        # 5. Row tearing check: no arg_max in script, uses (available_at_ms, sequence)
+        src_text = (SCRIPT_DIR / "research_track02_arcus_rh_zero_fee_basis.py").read_text(encoding="utf-8")
+        self.assertNotIn("arg_max(", src_text)
+        self.assertIn("ORDER BY available_at_ms DESC, sequence DESC", src_text)
+
 
 if __name__ == "__main__":
     unittest.main()

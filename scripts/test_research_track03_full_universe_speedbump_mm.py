@@ -255,6 +255,111 @@ class Track03FullUniverseSpeedbumpTests(unittest.TestCase):
         self.assertEqual(payload["lighter_robinhood_mkts"], 18)
         self.assertEqual(payload["lighter_mkts"], 19)
 
+    def test_issue179_three_boundary_defects_and_wp0_and_row_tearing_fix(self) -> None:
+        arm = mm.SpeedbumpArmConfig(
+            name="G5_microprice_tfi",
+            order_delay_ms=200,
+            cancel_delay_ms=300,
+            exit_delay_ms=330,
+            quote_usd=200.0,
+            max_pos_usd=400.0,
+            max_hold_ms=10_000,
+            max_book_age_ms=5_000,
+            terminal_flatten_lead_ms=1_000,
+            **mm.G5_BASE_PARAMS,
+        )
+
+        # (a) Exact 5,000 ms gap must NOT settle pending IOC against stale pre-gap 100.00 book!
+        events_5s_gap = [
+            {"ts": 0, "kind": "book", "bids": [(100.00, 10.0)], "asks": [(100.04, 10.0)]},
+            {"ts": 250, "kind": "trade", "side": "SELL", "price": 99.99, "size": 5.0},
+            {"ts": 10_000, "kind": "book", "bids": [(100.00, 10.0)], "asks": [(100.04, 10.0)]},
+            # At 10_300: IOC queued for 10_630 against 100.00 book.
+            {"ts": 10_300, "kind": "book", "bids": [(100.00, 10.0)], "asks": [(100.04, 10.0)]},
+            # Exact 5,000 ms gap at 15_300 with repriced bid 99.50 -> pre-gap book must NOT fill at 100.00!
+            {"ts": 15_300, "kind": "book", "bids": [(99.50, 10.0)], "asks": [(99.54, 10.0)]},
+            {"ts": 15_630, "kind": "book", "bids": [(99.25, 10.0)], "asks": [(99.29, 10.0)]},
+        ]
+        res_5s = mm.simulate_arm(events_5s_gap, 0.01, arm)
+        self.assertEqual(res_5s["stale_exit_blocks"], 1)
+        self.assertEqual(res_5s["taker_exits"], 1)
+        self.assertTrue(res_5s["terminal_flat"])
+        # Exit settled at 99.25 (after re-queue), NOT 100.00!
+        self.assertLess(res_5s["realized_net_usd"], -1.0)
+
+        # (b) decide() freezes new opens while exit/reduce IOC is pending
+        events_freeze = [
+            {"ts": 0, "kind": "book", "bids": [(100.00, 10.0)], "asks": [(100.04, 10.0)]},
+            {"ts": 250, "kind": "trade", "side": "SELL", "price": 99.99, "size": 5.0},
+            # At 10_300: max_hold_ms=10_000 -> SELL IOC queued for 10_630.
+            # Book at 10_400 would otherwise allow opening BID if position were below cap or flipped;
+            # verify no new open orders are placed while IOC is pending!
+            {"ts": 10_300, "kind": "book", "bids": [(100.00, 10.0)], "asks": [(100.04, 10.0)]},
+            {"ts": 10_400, "kind": "book", "bids": [(99.98, 10.0)], "asks": [(100.02, 10.0)]},
+            {"ts": 10_500, "kind": "trade", "side": "SELL", "price": 99.97, "size": 5.0},
+            {"ts": 10_650, "kind": "book", "bids": [(99.98, 10.0)], "asks": [(100.02, 10.0)]},
+        ]
+        res_freeze = mm.simulate_arm(events_freeze, 0.01, arm, declared_end_ms=20_000)
+        # Only initial BID+ASK at t=0 + reducing ASK after fill = 3 orders; NO new opening BID during pending IOC!
+        self.assertEqual(res_freeze["maker_fills"], 1)
+
+        # (c) Backoff scheduling on rejected cancels and reduce_ioc (no 0 ms spin-retry) + deferred IOC routed through request_gate
+        gate_calls: list[tuple[int, str, bool]] = []
+
+        def reject_cancel_and_ioc_gate(at_ms: int, op: str) -> bool:
+            allowed = op == "open"
+            gate_calls.append((at_ms, op, allowed))
+            return allowed
+
+        events_backoff = [
+            {"ts": 0, "kind": "book", "bids": [(100.00, 10.0)], "asks": [(100.04, 10.0)]},
+            {"ts": 250, "kind": "trade", "side": "SELL", "price": 99.99, "size": 5.0},
+            # Book moves sharply at 1_000 & 1_050 (triggers cancel attempts; 1_050 must be suppressed by backoff!)
+            {"ts": 1_000, "kind": "book", "bids": [(100.20, 10.0)], "asks": [(100.24, 10.0)]},
+            {"ts": 1_050, "kind": "book", "bids": [(100.25, 10.0)], "asks": [(100.29, 10.0)]},
+            # Pending IOC at 10_300 & 10_350 (10_350 must be suppressed by backoff!)
+            {"ts": 10_300, "kind": "book", "bids": [(100.25, 10.0)], "asks": [(100.29, 10.0)]},
+            {"ts": 10_350, "kind": "book", "bids": [(100.25, 10.0)], "asks": [(100.29, 10.0)]},
+            # Print at 1_200 fills resting ASK (whose cancel was rejected, so it stayed fillable!)
+            {"ts": 1_200, "kind": "trade", "side": "BUY", "price": 100.04, "size": 5.0},
+        ]
+        res_bk = mm.simulate_arm(
+            events_backoff, 0.01, arm, request_gate=reject_cancel_and_ioc_gate, retry_backoff_ms=250
+        )
+        self.assertGreaterEqual(res_bk["cancel_rejected"], 1)
+        # No duplicate same-ms or within-250ms spin-retries for reduce_ioc or cancel
+        cancel_ts = [t for t, op, ok in gate_calls if op == "cancel" and not ok]
+        ioc_ts = [t for t, op, ok in gate_calls if op == "reduce_ioc" and not ok]
+        for a, b in zip(cancel_ts, cancel_ts[1:]):
+            self.assertGreaterEqual(b - a, 250)
+        for a, b in zip(ioc_ts, ioc_ts[1:]):
+            self.assertGreaterEqual(b - a, 250)
+
+        # Deferred IOC on stale book must also route through request_gate!
+        def reject_ioc_at_recovery(at_ms: int, op: str) -> bool:
+            allowed = not (op == "reduce_ioc" and at_ms >= 15_000)
+            gate_calls.append((at_ms, op, allowed))
+            return allowed
+
+        gate_calls.clear()
+        res_def = mm.simulate_arm(events_5s_gap, 0.01, arm, request_gate=reject_ioc_at_recovery, retry_backoff_ms=250)
+        self.assertEqual(res_def["stale_exit_blocks"], 1)
+        self.assertGreaterEqual(res_def["ioc_rejected"], 1)
+        self.assertFalse(res_def["terminal_flat"])
+
+        # WP0 exclusion filters out BTC & ETH on lighter Core
+        targets_wp0, prov_wp0 = mm.build_full_universe_targets(exclude_wp0_frozen=True)
+        lt_syms = {t.symbol for t in targets_wp0 if t.venue == "lighter"}
+        self.assertNotIn("BTC", lt_syms)
+        self.assertNotIn("ETH", lt_syms)
+        self.assertIn("SOL", lt_syms)
+        self.assertEqual(len(prov_wp0["wp0_excluded_targets"]), 2)
+
+        # Row-tearing fix: no arg_min in script, uses deterministic (available_at_ms, sequence)
+        src_text = (SCRIPT_DIR / "research_track03_full_universe_speedbump_mm.py").read_text(encoding="utf-8")
+        self.assertNotIn("arg_min(", src_text)
+        self.assertIn("ORDER BY available_at_ms ASC, sequence ASC", src_text)
+
 
 if __name__ == "__main__":
     unittest.main()

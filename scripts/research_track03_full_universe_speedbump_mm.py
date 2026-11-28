@@ -56,6 +56,10 @@ from track_fee_evidence import (  # noqa: E402
     load_track_fee_evidence,
     resolve_venue_fee,
 )
+from wp_r_rate_limit import (  # noqa: E402
+    WP0_STOP_RESEARCH_FREEZE_LIST,
+    filter_wp0_targets,
+)
 
 TEN_HOURS_MS = 36_000_000
 MAX_CONTINUOUS_GAP_MS = 60_000
@@ -245,6 +249,7 @@ def build_full_universe_targets(
     domains: Sequence[str] = ("crypto", "rwa"),
     venues: Sequence[str] = ("lighter_robinhood", "lighter"),
     symbols: Sequence[str] | None = None,
+    exclude_wp0_frozen: bool = False,
 ) -> tuple[list[UniverseTarget], dict[str, Any]]:
     """Build full 18 `lighter_robinhood` + 19 `lighter` target matrix with OPT-01 fee provenance."""
     ev = load_track_fee_evidence(fee_evidence_path)
@@ -298,6 +303,10 @@ def build_full_universe_targets(
     prov["lighter_standard_scenario"] = True
     prov["lighter_fee_status"] = "lighter_standard_zero_scenario"
     prov["lighter_premium_reference_bps"] = [0.40, 2.80]
+    if exclude_wp0_frozen:
+        kept_targets, excluded_wp0 = filter_wp0_targets(targets, strategy_id="track03_mm", allow_wp0_frozen=False)
+        prov["wp0_excluded_targets"] = excluded_wp0
+        return kept_targets, prov
     return targets, prov
 
 
@@ -625,6 +634,8 @@ def simulate_prepared_arm(
     *,
     markout_horizons_ms: tuple[int, ...] = (1_000, 5_000, 10_000),
     declared_end_ms: int | None = None,
+    request_gate: Any = None,
+    retry_backoff_ms: int = 250,
 ) -> dict[str, Any]:
     """Run causal FIFO simulation with Codex #140 realism & speed-bump quoting controls."""
     if tick <= 0.0 or not math.isfinite(tick):
@@ -637,6 +648,7 @@ def simulate_prepared_arm(
         if isinstance(declared_end_ms, bool) or not isinstance(declared_end_ms, (int, float)) or not math.isfinite(declared_end_ms):
             raise ValueError(f"declared_end_ms must be finite integer ms or None, got {declared_end_ms!r}")
         declared_end_ms = int(declared_end_ms)
+    eff_backoff_ms = max(1, int(retry_backoff_ms))
 
     tuples = stream.tuples
     mid_times = stream.mid_times
@@ -708,6 +720,9 @@ def simulate_prepared_arm(
             "taker_exits": 0,
             "orders_placed": 0,
             "alo_rejected": 0,
+            "open_rejected": 0,
+            "cancel_rejected": 0,
+            "ioc_rejected": 0,
             "cancel_in_flight_fills": 0,
             "cancel_in_flight_notional_usd": 0.0,
             "cancel_in_flight_share": 0.0,
@@ -821,6 +836,12 @@ def simulate_prepared_arm(
     qpres = 0
     orders_placed = 0
     alo_rejected = 0
+    open_rejected = 0
+    cancel_rejected = 0
+    ioc_rejected = 0
+    cancel_retry_after_ms: dict[str, int | None] = {"BID": None, "ASK": None}
+    open_retry_after_ms: dict[str, int | None] = {"BID": None, "ASK": None}
+    ioc_retry_after_ms: int | None = None
     maker_fills = 0
     taker_exits = 0
 
@@ -1072,20 +1093,34 @@ def simulate_prepared_arm(
                 if o.remaining <= 1e-12:
                     bid_ord = None
 
+    def _try_cancel_side(side: str, now_ms: int) -> bool:
+        nonlocal can, cancel_rejected
+        ord_obj = bid_ord if side == "BID" else ask_ord
+        if ord_obj is None or ord_obj.cancel_effective_ms is not None:
+            return False
+        retry_at = cancel_retry_after_ms[side]
+        if retry_at is not None and now_ms < retry_at:
+            return False
+        if request_gate is not None and not request_gate(now_ms, "cancel"):
+            cancel_retry_after_ms[side] = now_ms + eff_backoff_ms
+            cancel_rejected += 1
+            return False
+        cancel_retry_after_ms[side] = None
+        ord_obj.cancel_requested_ms = now_ms
+        ord_obj.cancel_effective_ms = now_ms + arm.cancel_delay_ms
+        can += 1
+        return True
+
     def cancel_resting_sides(now_ms: int, *, cancel_bid: bool = True, cancel_ask: bool = True) -> None:
-        nonlocal can
-        if cancel_bid and bid_ord is not None and bid_ord.cancel_effective_ms is None:
-            bid_ord.cancel_requested_ms = now_ms
-            bid_ord.cancel_effective_ms = now_ms + arm.cancel_delay_ms
-            can += 1
-        if cancel_ask and ask_ord is not None and ask_ord.cancel_effective_ms is None:
-            ask_ord.cancel_requested_ms = now_ms
-            ask_ord.cancel_effective_ms = now_ms + arm.cancel_delay_ms
-            can += 1
+        if cancel_bid:
+            _try_cancel_side("BID", now_ms)
+        if cancel_ask:
+            _try_cancel_side("ASK", now_ms)
 
     def decide(now_ms: int, sigma_bps: float) -> None:
         nonlocal ewma_basis, last_basis_ts, bid_ord, ask_ord, can, orders_placed, qpres
         nonlocal tfi_veto_cancels, tfi_veto_blocks, reduce_penny_placements, stale_book_cancels
+        nonlocal open_rejected
         if not has_book:
             return
         if bid_ord is not None and bid_ord.cancel_effective_ms is not None and now_ms >= bid_ord.cancel_effective_ms:
@@ -1094,11 +1129,9 @@ def simulate_prepared_arm(
             ask_ord = None
 
         if not book_is_fresh(now_ms):
-            had_active = (bid_ord is not None and bid_ord.cancel_effective_ms is None) or (
-                ask_ord is not None and ask_ord.cancel_effective_ms is None
-            )
+            cancels_before = can
             cancel_resting_sides(now_ms)
-            if had_active:
+            if can > cancels_before:
                 stale_book_cancels += 1
             return
 
@@ -1211,11 +1244,13 @@ def simulate_prepared_arm(
             arm.maker_fee_bps - arm.inventory_skew_bps_per_full_limit - arm.tfi_skew_bps - max_micro_skew
         )
 
-        # BID (opening quotes blocked by toxicity_paused / quiet_blocked / tfi_vetoed / terminal drain;
+        # BID (opening quotes blocked by toxicity_paused / quiet_blocked / tfi_vetoed / terminal drain / pending exit IOC;
         # reduce_only exits remain completely exempt!).
+        has_pending_exit_ioc = bool(pending_ioc_exits)
         is_red_bid = pos_usd < -10.0
         if not is_red_bid and (
             in_terminal_drain
+            or has_pending_exit_ioc
             or pos_usd >= arm.max_pos_usd
             or now_ms < markout_cd_bid
             or quiet_blocked
@@ -1223,10 +1258,7 @@ def simulate_prepared_arm(
             or tfi_bid_vetoed
             or stale_suppress_side == "BID"
         ):
-            if bid_ord is not None and bid_ord.cancel_effective_ms is None:
-                bid_ord.cancel_requested_ms = now_ms
-                bid_ord.cancel_effective_ms = now_ms + arm.cancel_delay_ms
-                can += 1
+            if _try_cancel_side("BID", now_ms):
                 if tfi_bid_vetoed and not quiet_blocked:
                     tfi_veto_cancels += 1
             elif bid_ord is None and tfi_bid_vetoed and not quiet_blocked:
@@ -1255,10 +1287,7 @@ def simulate_prepared_arm(
             desired_edge_b = (r_px - px_b) / r_px * 1e4 if r_px > 0 else -1e9
             edge_ok_b = desired_edge_b >= (reducing_edge_floor if is_red_bid else open_req_b)
             if not edge_ok_b or px_b >= ba - 1e-12 or px_b <= 0.0:
-                if bid_ord is not None and bid_ord.cancel_effective_ms is None:
-                    bid_ord.cancel_requested_ms = now_ms
-                    bid_ord.cancel_effective_ms = now_ms + arm.cancel_delay_ms
-                    can += 1
+                _try_cancel_side("BID", now_ms)
             elif bid_ord is not None:
                 if bid_ord.cancel_effective_ms is None:
                     ord_cross = bid_ord.price >= ba - 1e-12
@@ -1269,26 +1298,32 @@ def simulate_prepared_arm(
                     if not ord_cross and r_edge_ok_b and tdiff <= arm.keep_queue_ticks and not better_red:
                         qpres += 1
                     else:
-                        bid_ord.cancel_requested_ms = now_ms
-                        bid_ord.cancel_effective_ms = now_ms + arm.cancel_delay_ms
-                        can += 1
+                        _try_cancel_side("BID", now_ms)
             else:
-                sc = (
-                    arm.markout_shield_size_scale
-                    if (not is_red_bid and arm.markout_shield_adverse_threshold_bps > 0.0 and markout_ewma_bid < -arm.markout_shield_adverse_threshold_bps)
-                    else 1.0
-                )
-                ousd = abs(pos_usd) if is_red_bid else arm.quote_usd * sc
-                q_b = abs(pos_qty) if is_red_bid else (ousd / px_b)
-                bid_ord = _RestingOrder("BID", px_b, q_b, q_b, 0.0, now_ms, now_ms + arm.order_delay_ms, False)
-                orders_placed += 1
-                if is_red_bid and arm.reduce_only_penny_ticks > 0 and px_b > bb + tol_tick_10:
-                    reduce_penny_placements += 1
+                retry_open_b = open_retry_after_ms["BID"]
+                if retry_open_b is None or now_ms >= retry_open_b:
+                    if request_gate is None or request_gate(now_ms, "open"):
+                        open_retry_after_ms["BID"] = None
+                        sc = (
+                            arm.markout_shield_size_scale
+                            if (not is_red_bid and arm.markout_shield_adverse_threshold_bps > 0.0 and markout_ewma_bid < -arm.markout_shield_adverse_threshold_bps)
+                            else 1.0
+                        )
+                        ousd = abs(pos_usd) if is_red_bid else arm.quote_usd * sc
+                        q_b = abs(pos_qty) if is_red_bid else (ousd / px_b)
+                        bid_ord = _RestingOrder("BID", px_b, q_b, q_b, 0.0, now_ms, now_ms + arm.order_delay_ms, False)
+                        orders_placed += 1
+                        if is_red_bid and arm.reduce_only_penny_ticks > 0 and px_b > bb + tol_tick_10:
+                            reduce_penny_placements += 1
+                    else:
+                        open_retry_after_ms["BID"] = now_ms + eff_backoff_ms
+                        open_rejected += 1
 
         # ASK
         is_red_ask = pos_usd > 10.0
         if not is_red_ask and (
             in_terminal_drain
+            or has_pending_exit_ioc
             or pos_usd <= -arm.max_pos_usd
             or now_ms < markout_cd_ask
             or quiet_blocked
@@ -1296,10 +1331,7 @@ def simulate_prepared_arm(
             or tfi_ask_vetoed
             or stale_suppress_side == "ASK"
         ):
-            if ask_ord is not None and ask_ord.cancel_effective_ms is None:
-                ask_ord.cancel_requested_ms = now_ms
-                ask_ord.cancel_effective_ms = now_ms + arm.cancel_delay_ms
-                can += 1
+            if _try_cancel_side("ASK", now_ms):
                 if tfi_ask_vetoed and not quiet_blocked:
                     tfi_veto_cancels += 1
             elif ask_ord is None and tfi_ask_vetoed and not quiet_blocked:
@@ -1328,10 +1360,7 @@ def simulate_prepared_arm(
             desired_edge_a = (px_a - r_px) / r_px * 1e4 if r_px > 0 else -1e9
             edge_ok_a = desired_edge_a >= (reducing_edge_floor if is_red_ask else open_req_a)
             if not edge_ok_a or px_a <= bb + 1e-12 or px_a <= 0.0:
-                if ask_ord is not None and ask_ord.cancel_effective_ms is None:
-                    ask_ord.cancel_requested_ms = now_ms
-                    ask_ord.cancel_effective_ms = now_ms + arm.cancel_delay_ms
-                    can += 1
+                _try_cancel_side("ASK", now_ms)
             elif ask_ord is not None:
                 if ask_ord.cancel_effective_ms is None:
                     ord_cross = ask_ord.price <= bb + 1e-12
@@ -1342,27 +1371,33 @@ def simulate_prepared_arm(
                     if not ord_cross and r_edge_ok_a and tdiff <= arm.keep_queue_ticks and not better_red:
                         qpres += 1
                     else:
-                        ask_ord.cancel_requested_ms = now_ms
-                        ask_ord.cancel_effective_ms = now_ms + arm.cancel_delay_ms
-                        can += 1
+                        _try_cancel_side("ASK", now_ms)
             else:
-                sc = (
-                    arm.markout_shield_size_scale
-                    if (not is_red_ask and arm.markout_shield_adverse_threshold_bps > 0.0 and markout_ewma_ask < -arm.markout_shield_adverse_threshold_bps)
-                    else 1.0
-                )
-                ousd = abs(pos_usd) if is_red_ask else arm.quote_usd * sc
-                q_a = abs(pos_qty) if is_red_ask else (ousd / px_a)
-                ask_ord = _RestingOrder("ASK", px_a, q_a, q_a, 0.0, now_ms, now_ms + arm.order_delay_ms, False)
-                orders_placed += 1
-                if is_red_ask and arm.reduce_only_penny_ticks > 0 and px_a < ba - tol_tick_10:
-                    reduce_penny_placements += 1
+                retry_open_a = open_retry_after_ms["ASK"]
+                if retry_open_a is None or now_ms >= retry_open_a:
+                    if request_gate is None or request_gate(now_ms, "open"):
+                        open_retry_after_ms["ASK"] = None
+                        sc = (
+                            arm.markout_shield_size_scale
+                            if (not is_red_ask and arm.markout_shield_adverse_threshold_bps > 0.0 and markout_ewma_ask < -arm.markout_shield_adverse_threshold_bps)
+                            else 1.0
+                        )
+                        ousd = abs(pos_usd) if is_red_ask else arm.quote_usd * sc
+                        q_a = abs(pos_qty) if is_red_ask else (ousd / px_a)
+                        ask_ord = _RestingOrder("ASK", px_a, q_a, q_a, 0.0, now_ms, now_ms + arm.order_delay_ms, False)
+                        orders_placed += 1
+                        if is_red_ask and arm.reduce_only_penny_ticks > 0 and px_a < ba - tol_tick_10:
+                            reduce_penny_placements += 1
+                    else:
+                        open_retry_after_ms["ASK"] = now_ms + eff_backoff_ms
+                        open_rejected += 1
 
-    def process_pending_iocs(now_ms: int) -> None:
+    def process_pending_iocs(now_ms: int, *, prev_fresh: bool | None = None) -> None:
         nonlocal cur_bsz, cur_asz, haz, depth_clipped_exits, stale_exit_blocks, pending_ioc_exits
+        nonlocal ioc_rejected, ioc_retry_after_ms
         if not pending_ioc_exits or not has_book:
             return
-        fresh_now = book_is_fresh(now_ms)
+        fresh_now = book_is_fresh(now_ms) if prev_fresh is None else (prev_fresh and book_is_fresh(now_ms))
         mid_now_ioc = 0.5 * (cur_bb + cur_ba)
         still: list[tuple[int, str, float]] = []
         for exec_ts, iside, iqty in pending_ioc_exits:
@@ -1371,6 +1406,13 @@ def simulate_prepared_arm(
                 continue
             if not fresh_now:
                 stale_exit_blocks += 1
+                if ioc_retry_after_ms is not None and now_ms < ioc_retry_after_ms:
+                    continue
+                if request_gate is not None and not request_gate(now_ms, "reduce_ioc"):
+                    ioc_rejected += 1
+                    ioc_retry_after_ms = now_ms + eff_backoff_ms
+                    continue
+                ioc_retry_after_ms = None
                 still.append((now_ms + arm.exit_delay_ms, iside, iqty))
                 continue
             if iside == "SELL" and pos_qty > 1e-12:
@@ -1396,16 +1438,24 @@ def simulate_prepared_arm(
         pending_ioc_exits = still
 
     def maybe_queue_exit_ioc(now_ms: int) -> None:
+        nonlocal ioc_rejected, ioc_retry_after_ms
         if not open_lots or not book_is_fresh(now_ms):
             return
         should_flatten = ((now_ms - open_lots[0].entry_ts) >= arm.max_hold_ms) or (now_ms >= terminal_drain_start_ts)
         if not should_flatten:
+            return
+        if ioc_retry_after_ms is not None and now_ms < ioc_retry_after_ms:
             return
         tside = "SELL" if pos_qty > 1e-12 else ("BUY" if pos_qty < -1e-12 else None)
         if tside is not None:
             pend_q = sum(q for _, s, q in pending_ioc_exits if s == tside)
             needed = abs(pos_qty) - pend_q
             if needed > 1e-12:
+                if request_gate is not None and not request_gate(now_ms, "reduce_ioc"):
+                    ioc_rejected += 1
+                    ioc_retry_after_ms = now_ms + eff_backoff_ms
+                    return
+                ioc_retry_after_ms = None
                 pending_ioc_exits.append((now_ms + arm.exit_delay_ms, tside, needed))
 
     mk_thresh = arm.markout_shield_adverse_threshold_bps
@@ -1419,13 +1469,25 @@ def simulate_prepared_arm(
         if ask_ord is not None and ask_ord.cancel_effective_ms is not None and ts >= ask_ord.cancel_effective_ms:
             ask_ord = None
 
-        process_pending_iocs(ts)
-        maybe_queue_exit_ioc(ts)
-
         if kind == 0:
-            cur_bb, cur_bsz, cur_ba, cur_asz = c2, c3, c4, c5
-            has_book = True
-            last_book_ts = ts
+            prev_age_ms = (ts - last_book_ts) if (has_book and last_book_ts is not None) else None
+            update_before_ioc = prev_age_ms is not None and (
+                prev_age_ms >= max_book_age_ms
+                or abs(c2 - cur_bb) > 1e-12
+                or abs(c4 - cur_ba) > 1e-12
+            )
+            if update_before_ioc:
+                prev_fresh_flag = prev_age_ms < max_book_age_ms
+                cur_bb, cur_bsz, cur_ba, cur_asz = c2, c3, c4, c5
+                has_book = True
+                last_book_ts = ts
+                process_pending_iocs(ts, prev_fresh=prev_fresh_flag)
+            else:
+                process_pending_iocs(ts)
+                cur_bb, cur_bsz, cur_ba, cur_asz = c2, c3, c4, c5
+                has_book = True
+                last_book_ts = ts
+            maybe_queue_exit_ioc(ts)
             activate_arrivals(ts)
             if bid_ord is not None and bid_ord.activated and abs(bid_ord.price - cur_bb) <= tol_tick_25 and cur_bsz < bid_ord.queue_ahead:
                 bid_ord.queue_ahead = cur_bsz
@@ -1543,12 +1605,16 @@ def simulate_prepared_arm(
             decide(ts, last_sigma_bps)
 
         elif kind == 1:
+            process_pending_iocs(ts)
+            maybe_queue_exit_ioc(ts)
             activate_arrivals(ts)
             ref_books[c2] = (ts, 0.5 * (c3 + c4))
             if arm.use_oracle_anchor and has_book:
                 decide(ts, last_sigma_bps)
 
         else:
+            process_pending_iocs(ts)
+            maybe_queue_exit_ioc(ts)
             if tfi_tau > 0.0:
                 decay_tfi_to(ts)
                 if last_tfi_ts is None or (last_tfi_ts - ts) <= max_book_age_ms:
@@ -1683,6 +1749,9 @@ def simulate_prepared_arm(
         "taker_exits": taker_exits,
         "orders_placed": orders_placed,
         "alo_rejected": alo_rejected,
+        "open_rejected": open_rejected,
+        "cancel_rejected": cancel_rejected,
+        "ioc_rejected": ioc_rejected,
         "cancel_in_flight_fills": cancel_in_flight_fills,
         "cancel_in_flight_notional_usd": round(cancel_in_flight_notional_usd, 6),
         "cancel_in_flight_share": round(cif_share, 6),
@@ -1721,6 +1790,8 @@ def simulate_arm(
     *,
     markout_horizons_ms: tuple[int, ...] = (1_000, 5_000, 10_000),
     declared_end_ms: int | None = None,
+    request_gate: Any = None,
+    retry_backoff_ms: int = 250,
 ) -> dict[str, Any]:
     """Convenience wrapper preparing `events` and simulating `arm`."""
     return simulate_prepared_arm(
@@ -1729,6 +1800,8 @@ def simulate_arm(
         arm,
         markout_horizons_ms=markout_horizons_ms,
         declared_end_ms=declared_end_ms,
+        request_gate=request_gate,
+        retry_backoff_ms=retry_backoff_ms,
     )
 
 
@@ -2248,17 +2321,20 @@ def _eval_single_window(
         bucket_rows = con.execute(
             f"""
             SELECT market,
-                   MIN(available_at_ms) AS ts_ms,
-                   arg_min(bid_px_f64, available_at_ms) AS bid_px,
-                   arg_min(CAST(bid_sz AS DOUBLE), available_at_ms) AS bid_sz,
-                   arg_min(ask_px_f64, available_at_ms) AS ask_px,
-                   arg_min(CAST(ask_sz AS DOUBLE), available_at_ms) AS ask_sz
+                   available_at_ms AS ts_ms,
+                   bid_px_f64 AS bid_px,
+                   CAST(bid_sz AS DOUBLE) AS bid_sz,
+                   ask_px_f64 AS ask_px,
+                   CAST(ask_sz AS DOUBLE) AS ask_sz
             FROM read_parquet({f_list_sql})
             WHERE market IN ({mkt_list_sql})
               AND tradable = true
               AND bid_px_f64 > 0
               AND ask_px_f64 > bid_px_f64
-            GROUP BY market, (available_at_ms // {int(bucket_ms)})
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY market, (available_at_ms // {int(bucket_ms)})
+                ORDER BY available_at_ms ASC, sequence ASC
+            ) = 1
             ORDER BY market ASC, ts_ms ASC
             """
         ).fetchall()
@@ -2295,7 +2371,7 @@ def _eval_single_window(
               AND NOT is_zero_price_transfer
               AND price_f64 > 0
               AND size_f64 > 0
-            ORDER BY market ASC, available_at_ms ASC
+            ORDER BY market ASC, available_at_ms ASC, sequence ASC
             """
         ).fetchall()
 
@@ -2458,6 +2534,7 @@ def run_duckdb_eval(
     param_overrides: dict[str, dict[str, Any]] | None = None,
     top_tier_by_venue: dict[str, Sequence[str]] | None = None,
     max_workers: int = 1,
+    allow_wp0_frozen: bool = False,
 ) -> dict[str, Any]:
     """Run read-only DuckDB `:memory:` evaluation across W01-W26 full 18/19-market universe."""
     selected_windows = discover_campaigns(lakehouse_dir, split, window_ids)
@@ -2469,6 +2546,7 @@ def run_duckdb_eval(
         domains=domains,
         venues=venues,
         symbols=symbols,
+        exclude_wp0_frozen=not allow_wp0_frozen,
     )
 
     rows_out: list[dict[str, Any]] = []
@@ -2552,6 +2630,8 @@ def run_duckdb_eval(
     return {
         "schema": "track03_full_universe_speedbump_v1",
         "mode": mode,
+        "wp0_freeze_list": dict(WP0_STOP_RESEARCH_FREEZE_LIST),
+        "wp0_excluded_targets": fee_prov.get("wp0_excluded_targets", []),
         "venue_capability_snapshot_version": VENUE_CAPABILITY_SNAPSHOT_VERSION,
         "fee_provenance": fee_prov,
         "split": split,
@@ -2639,6 +2719,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--fee-evidence", type=Path, default=None)
     ap.add_argument("--top-tier-from", type=Path, default=None, help="Stage A JSON to freeze Top-Tier universe")
     ap.add_argument("--max-workers", type=int, default=1)
+    ap.add_argument("--allow-wp0-frozen", action="store_true", help="Include WP0-frozen BTC/ETH Core MM targets")
     ap.add_argument("--output", type=Path, default=None)
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
@@ -2686,6 +2767,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         fee_evidence_path=args.fee_evidence,
         top_tier_by_venue=top_tier_map,
         max_workers=args.max_workers,
+        allow_wp0_frozen=args.allow_wp0_frozen,
     )
     rendered = json.dumps(result, indent=2, allow_nan=False)
     if args.output:

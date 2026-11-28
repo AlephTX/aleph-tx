@@ -61,6 +61,17 @@ from track_fee_evidence import (  # noqa: E402
     load_track_fee_evidence,
     resolve_venue_fee,
 )
+from wp_r_rate_limit import (  # noqa: E402
+    KNOWN_REBATE_BPS,
+    RATE_LIMIT_TIER_SPECS,
+    RollingRequestTracker,
+    TieredLimitSpec,
+    TieredRateLimitGate,
+    WP0_STOP_RESEARCH_FREEZE_LIST,
+    allocate_symbol_budgets,
+    assert_wp0_not_frozen,
+    evaluate_b0_verdict,
+)
 
 HOUR_MS = 3_600_000
 TEN_HOURS_MS = 36_000_000
@@ -146,6 +157,8 @@ VENUE_TIMING: dict[str, dict[str, Any]] = {
     "arcus": {
         "settlement": "USDC",
         "maker_delay_ms": 36,
+        "cancel_delay_ms": 33,
+        "modify_delay_ms": 33,
         "taker_delay_ms": 36,
         "speedbump_ms": 0,
         "bbo_cadence": "ws_50ms",
@@ -153,13 +166,26 @@ VENUE_TIMING: dict[str, dict[str, Any]] = {
     "lighter_robinhood": {
         "settlement": "USDG",
         "maker_delay_ms": 200,
+        "cancel_delay_ms": 200,
+        "modify_delay_ms": 200,
         "taker_delay_ms": 330,
         "speedbump_ms": 200,
+        "bbo_cadence": "ws_50ms",
+    },
+    "lighter_core_std": {
+        "settlement": "USDC",
+        "maker_delay_ms": 0,
+        "cancel_delay_ms": 300,
+        "modify_delay_ms": 300,
+        "taker_delay_ms": 300,
+        "speedbump_ms": 300,
         "bbo_cadence": "ws_50ms",
     },
     "lighter_std": {
         "settlement": "USDC",
         "maker_delay_ms": 40,
+        "cancel_delay_ms": 300,
+        "modify_delay_ms": 300,
         "taker_delay_ms": 330,
         "speedbump_ms": 300,
         "bbo_cadence": "ws_50ms",
@@ -167,6 +193,8 @@ VENUE_TIMING: dict[str, dict[str, Any]] = {
     "lighter_prem": {
         "settlement": "USDC",
         "maker_delay_ms": 40,
+        "cancel_delay_ms": 0,
+        "modify_delay_ms": 0,
         "taker_delay_ms": 140,
         "speedbump_ms": 140,
         "bbo_cadence": "ws_50ms",
@@ -211,6 +239,23 @@ class BasisArbParams:
     reversion_tp_bps: float = 0.5
     reversion_max_hold_ms: int = 3_600_000
     depth_impact_bps: float = 2.0
+    # WP-R2 constrained redesign knobs (default off for backward compatibility)
+    reprice_threshold_ticks: int = 0
+    reprice_threshold_bps: float = 0.0
+    min_resting_lifetime_ms: int = 0
+    use_modify: bool = False
+
+
+@dataclass
+class _BasisRestingOrder:
+    side: int  # +1 BID, -1 ASK
+    price: float
+    placed_at_ms: int
+    active_at_ms: int
+    activated: bool = False
+    cancel_effective_ms: int | None = None
+    modify_target_px: float | None = None
+    modify_effective_ms: int | None = None
 
 
 def split_for_window(w_num: int) -> str:
@@ -630,6 +675,11 @@ def simulate_ws_basis_arb(
     pre_hedge_by_step: dict[int, list[int]] | None = None,
     pre_hedge_ts: list[int] | None = None,
     record_trades: bool = False,
+    lifecycle_mode: str = "legacy",
+    maker_cancel_delay_ms: int = 300,
+    maker_modify_delay_ms: int = 300,
+    rate_limit_gate: TieredRateLimitGate | None = None,
+    retry_backoff_ms: int = 250,
 ) -> dict[str, Any]:
     """Causal P0-clean simulation for Flipped-Role & Benchmark WS Basis Arbitrage."""
     n = len(arcus_bid)
@@ -669,6 +719,21 @@ def simulate_ws_basis_arb(
         "peak_gross_notional_usd": 0.0,
         "mean_hold_min": 0.0,
         "mean_effective_e0_bps": params.e0_bps,
+        "reprice_count": 0,
+        "modify_count": 0,
+        "cancel_count": 0,
+        "orders_placed": 0,
+        "open_rejected": 0,
+        "cancel_rejected": 0,
+        "modify_rejected": 0,
+        "reduce_ioc_rejected": 0,
+        "soft_cooldown_blocks": 0,
+        "hard_cooldown_blocks": 0,
+        "halted_by_429": 0,
+        "max_rolling_60s_requests": 0,
+        "minutes_over_40": 0,
+        "minutes_over_45": 0,
+        "minutes_over_60": 0,
     }
     if n < 2:
         return empty
@@ -771,6 +836,45 @@ def simulate_ws_basis_arb(
     peak_gross_notl = 0.0
     hold_mins: list[float] = []
     eff_edges: list[float] = []
+
+    pressure_tracker = RollingRequestTracker()
+    eff_backoff_ms = max(1, int(retry_backoff_ms))
+    reprice_count = 0
+    modify_count = 0
+    cancel_count = 0
+    orders_placed = 0
+    open_rejected = 0
+    cancel_rejected = 0
+    modify_rejected = 0
+    reduce_ioc_rejected = 0
+    soft_cooldown_blocks = 0
+    hard_cooldown_blocks = 0
+    halted_429_blocks = 0
+
+    def _admit_b0(at_ms: int, op: str) -> bool:
+        nonlocal open_rejected, cancel_rejected, modify_rejected, reduce_ioc_rejected
+        nonlocal soft_cooldown_blocks, hard_cooldown_blocks, halted_429_blocks
+        if rate_limit_gate is None:
+            pressure_tracker.record(int(at_ms))
+            return True
+        status = rate_limit_gate.request_status(int(at_ms), op)
+        if status.value == "admitted":
+            return True
+        if op == "open":
+            open_rejected += 1
+        elif op == "cancel":
+            cancel_rejected += 1
+        elif op in ("modify_open", "modify_reduce"):
+            modify_rejected += 1
+        elif op == "reduce_ioc":
+            reduce_ioc_rejected += 1
+        if status.value in ("soft_cooldown", "soft_entry_cap"):
+            soft_cooldown_blocks += 1
+        elif status.value == "external_cooldown":
+            hard_cooldown_blocks += 1
+        elif status.value == "halted_429":
+            halted_429_blocks += 1
+        return False
 
     def _unwind_orphan_at(orp: dict[str, Any], t_attempt: int, *, force_end: bool = False) -> bool:
         nonlocal fees_usd, depth_slip_usd, funding_leg_mk_usd, funding_payments
@@ -1160,8 +1264,236 @@ def simulate_ws_basis_arb(
                             depth_clipped_exits += 1
                         _book_matched_fill(exit_side, ex_notl, mp, hp, m_ms, h_ms, mk_tk_fee, hd_tk_fee, sw_m + sw_h)
             k += stride
+    elif lifecycle_mode in ("wp_r1", "wp_r2"):
+        # WP-R1 / WP-R2 causal resting-order lifecycle with latency, repricing, and rate-limit admission
+        tr_sgn = mk_trades["sgn"]
+        tr_px = mk_trades["px"]
+        tr_sz = mk_trades["sz"]
+        tr_ts = mk_trades["ts"]
+
+        def _ref_idx_lc(t_ms: int) -> int:
+            return min(max(int((t_ms - t0_ms) // step_ms) - 1, 0), n - 1)
+
+        resting_b0: dict[int, _BasisRestingOrder | None] = {1: None, -1: None}
+        open_retry_after_b0: dict[int, int | None] = {1: None, -1: None}
+        cancel_retry_after_b0: dict[int, int | None] = {1: None, -1: None}
+        modify_retry_after_b0: dict[int, int | None] = {1: None, -1: None}
+        ioc_retry_after_b0: int | None = None
+
+        def _cancel_b0(side: int, now_ms: int) -> bool:
+            nonlocal cancel_count
+            ord_obj = resting_b0[side]
+            if ord_obj is None or ord_obj.cancel_effective_ms is not None:
+                return False
+            r_at = cancel_retry_after_b0[side]
+            if r_at is not None and now_ms < r_at:
+                return False
+            if not _admit_b0(now_ms, "cancel"):
+                cancel_retry_after_b0[side] = now_ms + eff_backoff_ms
+                return False
+            cancel_retry_after_b0[side] = None
+            ord_obj.cancel_effective_ms = now_ms + maker_cancel_delay_ms
+            ord_obj.modify_target_px = None
+            ord_obj.modify_effective_ms = None
+            cancel_count += 1
+            return True
+
+        def _advance_orders(now_ms: int, mb_px: float, ma_px: float, book_ok: bool) -> None:
+            for side in (1, -1):
+                ord_obj = resting_b0[side]
+                if ord_obj is None:
+                    continue
+                if ord_obj.cancel_effective_ms is not None and now_ms >= ord_obj.cancel_effective_ms:
+                    resting_b0[side] = None
+                    continue
+                if not ord_obj.activated and now_ms >= ord_obj.active_at_ms:
+                    if book_ok and ((side == 1 and ord_obj.price >= ma_px - 1e-12) or (side == -1 and ord_obj.price <= mb_px + 1e-12)):
+                        resting_b0[side] = None
+                        continue
+                    ord_obj.activated = True
+                if ord_obj.activated and ord_obj.modify_effective_ms is not None and now_ms >= ord_obj.modify_effective_ms:
+                    new_px = float(ord_obj.modify_target_px or 0.0)
+                    ord_obj.modify_target_px = None
+                    ord_obj.modify_effective_ms = None
+                    if book_ok and ((side == 1 and new_px >= ma_px - 1e-12) or (side == -1 and new_px <= mb_px + 1e-12)):
+                        resting_b0[side] = None
+                        continue
+                    ord_obj.price = new_px
+                    ord_obj.placed_at_ms = now_ms
+
+        max_k = min(warmup_steps + decision_steps, n - 1)
+        for k in range(warmup_steps, max_k):
+            t_cur = t0_ms + (k + 1) * step_ms
+            mb, ma = float(mk_bid[k]), float(mk_ask[k])
+            hb, ha = float(hd_bid[k]), float(hd_ask[k])
+            mk_book_ok = mb > 0.0 and ma > mb
+            hd_book_ok = hb > 0.0 and ha > hb
+            books_fresh = mk_age[k] <= max_age_steps and hd_age[k] <= max_age_steps
+
+            _advance_orders(t_cur, mb, ma, mk_book_ok)
+
+            if open_orphans:
+                rem_o: list[dict[str, Any]] = []
+                for orp in open_orphans:
+                    if t_cur < int(orp["earliest_ms"]):
+                        rem_o.append(orp)
+                        continue
+                    if ioc_retry_after_b0 is not None and t_cur < ioc_retry_after_b0:
+                        rem_o.append(orp)
+                        continue
+                    if not _admit_b0(t_cur, "reduce_ioc"):
+                        ioc_retry_after_b0 = t_cur + eff_backoff_ms
+                        rem_o.append(orp)
+                        continue
+                    ioc_retry_after_b0 = None
+                    if not _unwind_orphan_at(orp, t_cur):
+                        rem_o.append(orp)
+                open_orphans = rem_o
+
+            # Match trades against active resting orders before deciding on new quotes at step k
+            bucket_indices = by_step.get(k)
+            if bucket_indices and mk_book_ok:
+                for side in (1, -1):
+                    ord_obj = resting_b0[side]
+                    if ord_obj is None or not ord_obj.activated:
+                        continue
+                    qp = ord_obj.price
+                    through_notl = 0.0
+                    first_tf: int | None = None
+                    for idx_t in bucket_indices:
+                        t_tr = int(tr_ts[idx_t])
+                        if t_tr < ord_obj.active_at_ms:
+                            continue
+                        if ord_obj.cancel_effective_ms is not None and t_tr >= ord_obj.cancel_effective_ms:
+                            continue
+                        sg = int(tr_sgn[idx_t])
+                        px = float(tr_px[idx_t])
+                        if (side == 1 and sg == -1 and px < qp) or (side == -1 and sg == 1 and px > qp):
+                            if first_tf is None:
+                                first_tf = t_tr
+                            through_notl += px * float(tr_sz[idx_t])
+                    if first_tf is None or through_notl < MIN_FILL_USD:
+                        continue
+                    if params.shield_bps is not None and not params.flipped_role and hedge_speedbump_ms > 80:
+                        i0 = _ref_idx_lc(first_tf - hedge_speedbump_ms + 40)
+                        i1 = _ref_idx_lc(first_tf - 40)
+                        if hd_age[i0] <= max_age_steps and hd_age[i1] <= max_age_steps:
+                            r0 = 0.5 * (float(hd_bid[i0]) + float(hd_ask[i0]))
+                            r1 = 0.5 * (float(hd_bid[i1]) + float(hd_ask[i1]))
+                            if r0 > 0.0 and r1 > 0.0:
+                                rmv = (r1 / r0 - 1.0) * 1e4
+                                if (side == 1 and rmv <= -params.shield_bps) or (side == -1 and rmv >= params.shield_bps):
+                                    blocked_toxic += 1
+                                    continue
+                    resting_b0[side] = None
+                    _execute_hedge_and_book(side, min(clip_usd, through_notl), qp, first_tf)
+
+            fb_raw = prior_fair[k]
+            b_raw = raw_b[k]
+            fast_raw = prior_fast[k]
+            if not (books_fresh and mk_book_ok and hd_book_ok and math.isfinite(fb_raw) and math.isfinite(b_raw)):
+                _cancel_b0(1, t_cur)
+                _cancel_b0(-1, t_cur)
+                continue
+
+            fb = b_sign * fb_raw
+            b_now = b_sign * b_raw
+            f_now = b_sign * fast_raw if math.isfinite(fast_raw) else fb
+            mk_mid_k = 0.5 * (mb + ma)
+            q = pos_mk * mk_mid_k / clip_usd
+            eff_e0 = params.e0_bps + (params.vol_edge_mult * prior_sigma[k] if params.vol_edge_mult > 0.0 else 0.0)
+            eff_edges.append(eff_e0)
+            sk_q = _skew_q(q, q_max_clips, params.nonlinear_skew_power)
+
+            drift_bps = (b_now - f_now) * 1e4
+            drift_block_bid = params.basis_drift_guard_bps > 0.0 and q >= 0.0 and drift_bps <= -params.basis_drift_guard_bps
+            drift_block_ask = params.basis_drift_guard_bps > 0.0 and q <= 0.0 and drift_bps >= params.basis_drift_guard_bps
+            hb_notl = hb * float(hd_bsz[k]) if math.isfinite(float(hd_bsz[k])) else 0.0
+            ha_notl = ha * float(hd_asz[k]) if math.isfinite(float(hd_asz[k])) else 0.0
+            l1_block_bid = params.min_hedge_l1_notional_usd > 0.0 and q >= 0.0 and hb_notl < params.min_hedge_l1_notional_usd
+            l1_block_ask = params.min_hedge_l1_notional_usd > 0.0 and q <= 0.0 and ha_notl < params.min_hedge_l1_notional_usd
+
+            desired_px_by_side: dict[int, float | None] = {1: None, -1: None}
+            freeze_opens = bool(open_orphans)
+            if q < q_max_clips and not (freeze_opens and q >= 0.0):
+                if drift_block_bid:
+                    blocked_drift += 1
+                elif l1_block_bid:
+                    blocked_l1_thin += 1
+                else:
+                    e_bid = eff_e0 + params.skew_bps_per_clip * sk_q
+                    cap = hb * math.exp(fb - e_bid * 1e-4)
+                    bid_q = min(mb, math.floor(cap / tick + 1e-9) * tick)
+                    if 0.0 < bid_q < ma:
+                        desired_px_by_side[1] = bid_q
+            if q > -q_max_clips and not (freeze_opens and q <= 0.0):
+                if drift_block_ask:
+                    blocked_drift += 1
+                elif l1_block_ask:
+                    blocked_l1_thin += 1
+                else:
+                    e_ask = eff_e0 - params.skew_bps_per_clip * sk_q
+                    floor_ = ha * math.exp(fb + e_ask * 1e-4)
+                    ask_q = max(ma, math.ceil(floor_ / tick - 1e-9) * tick)
+                    if ask_q > mb:
+                        desired_px_by_side[-1] = ask_q
+
+            for side in (1, -1):
+                desired_px = desired_px_by_side[side]
+                ord_obj = resting_b0[side]
+                is_reducing = (side == 1 and q < 0.0) or (side == -1 and q > 0.0)
+                if desired_px is None:
+                    _cancel_b0(side, t_cur)
+                    continue
+                if ord_obj is not None:
+                    if ord_obj.cancel_effective_ms is not None:
+                        continue
+                    ord_crosses = (ord_obj.price >= ma - 1e-12) if side == 1 else (ord_obj.price <= mb + 1e-12)
+                    px_move = abs(ord_obj.price - desired_px)
+                    min_move = max(
+                        params.reprice_threshold_ticks * tick,
+                        ord_obj.price * params.reprice_threshold_bps * 1e-4,
+                    )
+                    unchanged = px_move <= 1e-12
+                    below_thr = min_move > 0.0 and px_move < (min_move - 1e-12)
+                    young = params.min_resting_lifetime_ms > 0 and (t_cur - ord_obj.placed_at_ms) < params.min_resting_lifetime_ms
+                    if not ord_crosses and (unchanged or below_thr or young):
+                        continue
+                    if params.use_modify and not ord_crosses and ord_obj.activated and ord_obj.modify_effective_ms is None:
+                        r_mod = modify_retry_after_b0[side]
+                        if r_mod is not None and t_cur < r_mod:
+                            continue
+                        mod_op = "modify_reduce" if is_reducing else "modify_open"
+                        if _admit_b0(t_cur, mod_op):
+                            modify_retry_after_b0[side] = None
+                            ord_obj.modify_target_px = desired_px
+                            ord_obj.modify_effective_ms = t_cur + maker_modify_delay_ms
+                            reprice_count += 1
+                            modify_count += 1
+                        else:
+                            modify_retry_after_b0[side] = t_cur + eff_backoff_ms
+                        continue
+                    if _cancel_b0(side, t_cur):
+                        reprice_count += 1
+                    continue
+
+                r_open = open_retry_after_b0[side]
+                if r_open is not None and t_cur < r_open:
+                    continue
+                if not _admit_b0(t_cur, "open"):
+                    open_retry_after_b0[side] = t_cur + eff_backoff_ms
+                    continue
+                open_retry_after_b0[side] = None
+                resting_b0[side] = _BasisRestingOrder(
+                    side=side,
+                    price=desired_px,
+                    placed_at_ms=t_cur,
+                    active_at_ms=t_cur + mk_delay,
+                    activated=(mk_delay == 0),
+                )
+                orders_placed += 1
     else:
-        # Arms A0, A1, B0: Continuous inventory-skewed Basis Maker-Hedge
+        # Arms A0, A1, B0 (legacy instantaneous step matching): Continuous inventory-skewed Basis Maker-Hedge
         tr_sgn = mk_trades["sgn"]
         tr_px = mk_trades["px"]
         tr_sz = mk_trades["sz"]
@@ -1267,10 +1599,12 @@ def simulate_ws_basis_arb(
     # Terminal unwind of open orphans and remaining matched lots with explicit exit delay!
     rem_orphans_end: list[dict[str, Any]] = []
     for orp in open_orphans:
-        if not _unwind_orphan_at(orp, max(t_end_ms, int(orp["earliest_ms"])), force_end=True):
+        t_term_orp = max(t_end_ms, int(orp["earliest_ms"]))
+        can_term_orp = True if (lifecycle_mode == "legacy" or rate_limit_gate is None) else _admit_b0(t_term_orp, "reduce_ioc")
+        if not can_term_orp or not _unwind_orphan_at(orp, t_term_orp, force_end=True):
             rem_orphans_end.append(orp)
 
-    terminal_flat = True
+    terminal_flat = len(rem_orphans_end) == 0
     terminal_residual_notl = 0.0
     terminal_drain_pnl = 0.0
     residual_mtm_pnl = 0.0
@@ -1283,8 +1617,9 @@ def simulate_ws_basis_arb(
             residual_mtm_pnl += int(orp["side"]) * float(orp["qty"]) * (end_m - float(orp["qp"])) - float(orp["mk_ent_fee"])
 
     if lots:
-        hit_m_end = _lookup_valid_step(mk_age, mk_bid, mk_ask, t_end_ms + mk_delay, t0_ms, step_ms, max_age_steps, max_rec_steps)
-        hit_h_end = _lookup_valid_step(hd_age, hd_bid, hd_ask, t_end_ms + hd_tk_delay, t0_ms, step_ms, max_age_steps, max_rec_steps)
+        can_term_lots = True if (lifecycle_mode == "legacy" or rate_limit_gate is None) else _admit_b0(t_end_ms, "reduce_ioc")
+        hit_m_end = _lookup_valid_step(mk_age, mk_bid, mk_ask, t_end_ms + mk_delay, t0_ms, step_ms, max_age_steps, max_rec_steps) if can_term_lots else None
+        hit_h_end = _lookup_valid_step(hd_age, hd_bid, hd_ask, t_end_ms + hd_tk_delay, t0_ms, step_ms, max_age_steps, max_rec_steps) if can_term_lots else None
         if hit_m_end is not None and hit_h_end is not None:
             jm, m_exit_ms = hit_m_end
             jh, h_exit_ms = hit_h_end
@@ -1362,6 +1697,7 @@ def simulate_ws_basis_arb(
     mtm_incl_residual = realized_only + residual_mtm_pnl
     funding_cash = funding_leg_mk_usd + funding_leg_hd_usd
 
+    gate_m = rate_limit_gate.metrics() if rate_limit_gate is not None else pressure_tracker.metrics()
     out: dict[str, Any] = {
         "fills": fills,
         "maker_filled_notional_usd": round(maker_filled_notl, 2),
@@ -1398,6 +1734,21 @@ def simulate_ws_basis_arb(
         "peak_gross_notional_usd": round(peak_gross_notl, 2),
         "mean_hold_min": round(sum(hold_mins) / len(hold_mins), 2) if hold_mins else 0.0,
         "mean_effective_e0_bps": round(sum(eff_edges) / len(eff_edges), 3) if eff_edges else params.e0_bps,
+        "reprice_count": reprice_count,
+        "modify_count": modify_count,
+        "cancel_count": cancel_count,
+        "orders_placed": orders_placed,
+        "open_rejected": open_rejected,
+        "cancel_rejected": cancel_rejected,
+        "modify_rejected": modify_rejected,
+        "reduce_ioc_rejected": reduce_ioc_rejected,
+        "soft_cooldown_blocks": soft_cooldown_blocks,
+        "hard_cooldown_blocks": hard_cooldown_blocks,
+        "halted_by_429": int(gate_m.get("halted", False)),
+        "max_rolling_60s_requests": int(gate_m.get("max_rolling_60s_requests", 0)),
+        "minutes_over_40": int(gate_m.get("minutes_over_40", 0)),
+        "minutes_over_45": int(gate_m.get("minutes_over_45", 0)),
+        "minutes_over_60": int(gate_m.get("minutes_over_60", 0)),
     }
     if record_trades:
         out["trade_events"] = trade_events
@@ -1524,14 +1875,17 @@ def _load_venue_bbo_buckets(
         f"""
         SELECT market,
                available_at_ms // {int(step_ms)} AS b,
-               arg_max(bid_px_f64, available_at_ms) AS bid,
-               arg_max(CAST(bid_sz AS DOUBLE), available_at_ms) AS bsz,
-               arg_max(ask_px_f64, available_at_ms) AS ask,
-               arg_max(CAST(ask_sz AS DOUBLE), available_at_ms) AS asz
+               bid_px_f64 AS bid,
+               CAST(bid_sz AS DOUBLE) AS bsz,
+               ask_px_f64 AS ask,
+               CAST(ask_sz AS DOUBLE) AS asz
         FROM read_parquet({src})
         WHERE market IN ({ph}) AND tradable AND bid_px_f64 > 0 AND ask_px_f64 > bid_px_f64
           AND NOT regexp_matches(campaign_id, '-w28$')
-        GROUP BY 1, 2
+        QUALIFY ROW_NUMBER() OVER (
+            PARTITION BY market, (available_at_ms // {int(step_ms)})
+            ORDER BY available_at_ms DESC, sequence DESC
+        ) = 1
         ORDER BY 1, 2
         """,
         list(markets),
@@ -1585,7 +1939,7 @@ def _load_venue_trades(
         FROM read_parquet({src})
         WHERE market IN ({ph}) AND NOT is_zero_price_transfer AND price_f64 > 0 AND size_f64 > 0
           AND NOT regexp_matches(campaign_id, '-w28$')
-        ORDER BY 1, 2
+        ORDER BY 1, 2, sequence
         """,
         list(markets),
     ).fetchnumpy()
@@ -2118,6 +2472,331 @@ def run_lakehouse_evaluation(
     return report
 
 
+def build_b0_wp_r2_candidates(
+    *,
+    e0_grid: Sequence[float] = (4.0, 6.0, 10.0),
+) -> list[BasisArbParams]:
+    """Pre-registered WP-R2 constrained B0 redesign grid (modify, threshold, min-life)."""
+    cands: list[BasisArbParams] = []
+    for e0 in e0_grid:
+        for thr_ticks, thr_bps in ((2, 1.0), (5, 2.5)):
+            for min_life_ms in (2_000, 10_000):
+                cands.append(
+                    BasisArbParams(
+                        name=f"b0_wp_r2_e{int(e0)}_t{thr_ticks}_m{min_life_ms // 1000}s",
+                        arm="B0_hedge_mk_arcus_tk",
+                        flipped_role=False,
+                        hedge_mode="taker",
+                        e0_bps=float(e0),
+                        tau_s=7200.0,
+                        vol_edge_mult=0.0,
+                        shield_bps=None,
+                        reprice_threshold_ticks=thr_ticks,
+                        reprice_threshold_bps=thr_bps,
+                        min_resting_lifetime_ms=min_life_ms,
+                        use_modify=True,
+                    )
+                )
+    return cands
+
+
+def run_wp_r_b0_on_streams(
+    venue_hedge: str,
+    selection_windows_data: Sequence[dict[str, dict[str, Any]]],
+    holdout_windows_data: Sequence[dict[str, dict[str, Any]]],
+    *,
+    tiers: Sequence[str] = ("40_min", "canary_45_60", "60_min"),
+    arcus_mk_fee_bps: float = 0.0,
+    arcus_tk_fee_bps: float = 2.25,
+    hedge_mk_fee_bps: float = 0.0,
+    hedge_tk_fee_bps: float = 0.0,
+    allow_wp0_frozen: bool = False,
+    wp_r1_e0_bps: float = 10.0,
+) -> dict[str, Any]:
+    """Run WP-R1 as-is re-audit and WP-R2 constrained redesign + blind holdout for B0."""
+    assert_wp0_not_frozen(
+        strategy_id="track02_b0",
+        venue=venue_hedge,
+        arm="B0_hedge_mk_arcus_tk",
+        allow_wp0_frozen=allow_wp0_frozen,
+    )
+    if venue_hedge == "lighter_robinhood":
+        ht_meta = VENUE_TIMING["lighter_robinhood"]
+    else:
+        ht_meta = VENUE_TIMING["lighter_core_std"]
+    arc_meta = VENUE_TIMING["arcus"]
+
+    b0_as_is = BasisArbParams(
+        name=f"b0_e{int(wp_r1_e0_bps)}_v0_sh0",
+        arm="B0_hedge_mk_arcus_tk",
+        flipped_role=False,
+        hedge_mode="taker",
+        e0_bps=float(wp_r1_e0_bps),
+        tau_s=7200.0,
+        vol_edge_mult=0.0,
+        shield_bps=None,
+    )
+
+    def _run_window_group(
+        win_list: Sequence[dict[str, dict[str, Any]]],
+        cand: BasisArbParams,
+        *,
+        lifecycle_mode: str,
+        tier_name: str | None,
+        per_symbol_limits: dict[str, TieredLimitSpec] | None = None,
+    ) -> dict[str, Any]:
+        runs: list[dict[str, Any]] = []
+        max_rpm = 0
+        halted_429 = 0
+        for w_map in win_list:
+            shared_gate = TieredRateLimitGate.from_tier(tier_name) if (tier_name and per_symbol_limits is None) else None
+            for sym in sorted(w_map):
+                if per_symbol_limits is not None and sym not in per_symbol_limits:
+                    continue
+                d = w_map[sym]
+                gate = TieredRateLimitGate(per_symbol_limits[sym]) if per_symbol_limits is not None else shared_gate
+                res = simulate_ws_basis_arb(
+                    arcus_bid=d["a_bid"],
+                    arcus_ask=d["a_ask"],
+                    arcus_bsz=d["a_bsz"],
+                    arcus_asz=d["a_asz"],
+                    arcus_age=d["a_age"],
+                    hedge_bid=d["h_bid"],
+                    hedge_ask=d["h_ask"],
+                    hedge_bsz=d["h_bsz"],
+                    hedge_asz=d["h_asz"],
+                    hedge_age=d["h_age"],
+                    causal=d["causal"],
+                    arcus_trades=d.get("a_trades"),
+                    hedge_trades=d.get("h_trades"),
+                    t0_ms=int(d["t0_ms"]),
+                    tick=float(d["tick"]),
+                    params=cand,
+                    arcus_delay_ms=int(arc_meta["maker_delay_ms"]),
+                    hedge_maker_delay_ms=int(ht_meta["maker_delay_ms"]),
+                    hedge_taker_delay_ms=int(ht_meta["taker_delay_ms"]),
+                    hedge_speedbump_ms=int(ht_meta["speedbump_ms"]),
+                    arcus_mk_fee_bps=arcus_mk_fee_bps,
+                    arcus_tk_fee_bps=arcus_tk_fee_bps,
+                    hedge_mk_fee_bps=hedge_mk_fee_bps,
+                    hedge_tk_fee_bps=hedge_tk_fee_bps,
+                    warmup_steps=int(d.get("warmup_steps", WARMUP_MS // STEP_MS)),
+                    decision_steps=int(d.get("decision_steps", TEN_HOURS_MS // STEP_MS)),
+                    arcus_funding=d.get("a_funding"),
+                    hedge_funding=d.get("h_funding"),
+                    lifecycle_mode=lifecycle_mode,
+                    maker_cancel_delay_ms=int(ht_meta["cancel_delay_ms"]),
+                    maker_modify_delay_ms=int(ht_meta["modify_delay_ms"]),
+                    rate_limit_gate=gate,
+                )
+                res["window"] = d.get("window", "w")
+                res["window_num"] = int(d.get("window_num", 1))
+                res["symbol"] = sym
+                runs.append(res)
+                if gate is not None:
+                    gm = gate.metrics()
+                    max_rpm = max(max_rpm, int(gm["max_rolling_60s_requests"]))
+                    halted_429 += int(gm["halt_count"])
+                else:
+                    max_rpm = max(max_rpm, int(res.get("max_rolling_60s_requests", 0)))
+        agg = _aggregate_window_runs(runs)
+        agg["reprice_count"] = sum(int(r.get("reprice_count", 0)) for r in runs)
+        agg["modify_count"] = sum(int(r.get("modify_count", 0)) for r in runs)
+        agg["cancel_count"] = sum(int(r.get("cancel_count", 0)) for r in runs)
+        agg["open_rejected"] = sum(int(r.get("open_rejected", 0)) for r in runs)
+        agg["cancel_rejected"] = sum(int(r.get("cancel_rejected", 0)) for r in runs)
+        agg["max_rolling_60s_requests"] = max_rpm
+        agg["halted_by_429"] = halted_429
+        ex_nvda = _aggregate_window_runs([r for r in runs if r["symbol"] != "NVDA"])
+        return {"agg": agg, "ex_nvda": ex_nvda, "runs": runs}
+
+    wp_r1: dict[str, Any] = {}
+    for tier in (None, *tiers):
+        t_key = tier or "unlimited"
+        sel_g = _run_window_group(selection_windows_data, b0_as_is, lifecycle_mode="wp_r1", tier_name=tier)
+        hold_g = _run_window_group(holdout_windows_data, b0_as_is, lifecycle_mode="wp_r1", tier_name=tier)
+        wp_r1[t_key] = {
+            "selection_dev": sel_g["agg"],
+            "holdout": hold_g["agg"],
+            "ex_nvda_holdout": hold_g["ex_nvda"],
+            "verdict": evaluate_b0_verdict(
+                selection_summary=sel_g["agg"],
+                holdout_summary=hold_g["agg"],
+                ex_nvda_holdout_summary=hold_g["ex_nvda"] if any(r["symbol"] != "NVDA" for r in hold_g["runs"]) else None,
+            ),
+        }
+
+    # WP-R2: Measure per-symbol marginal edge on selection_dev, allocate 40/60 budgets, freeze best candidate
+    sel_base = _run_window_group(selection_windows_data, b0_as_is, lifecycle_mode="wp_r1", tier_name=None)
+    sym_edges: dict[str, float] = {}
+    for r in sel_base["runs"]:
+        sym = str(r["symbol"])
+        sym_edges[sym] = sym_edges.get(sym, 0.0) + float(r["mtm_incl_residual_pnl_usd"])
+
+    candidates = build_b0_wp_r2_candidates()
+    wp_r2: dict[str, Any] = {}
+    for tier in tiers:
+        spec = RATE_LIMIT_TIER_SPECS[tier]
+        alloc_limit = spec.soft_entry_cap if spec.soft_entry_cap is not None else spec.hard_limit
+        allocs = allocate_symbol_budgets(
+            alloc_limit,
+            sym_edges,
+            min_viable_limit=8,
+            cancel_reserve=1,
+            exit_reserve=1,
+            halt_on_429=spec.halt_on_429,
+        )
+        best_cand: BasisArbParams | None = None
+        best_score = (-1e18, 0)
+        best_sel_g: dict[str, Any] = {}
+        for cand in candidates:
+            sg = _run_window_group(
+                selection_windows_data,
+                cand,
+                lifecycle_mode="wp_r2",
+                tier_name=tier,
+                per_symbol_limits=allocs if allocs else None,
+            )
+            pnl_v = float(sg["agg"]["mtm_incl_residual_pnl_usd"])
+            fills_v = int(sg["agg"]["fills"])
+            score = (pnl_v, fills_v)
+            if best_cand is None or score > best_score:
+                best_cand = cand
+                best_score = score
+                best_sel_g = sg
+
+        assert best_cand is not None
+        hold_g = _run_window_group(
+            holdout_windows_data,
+            best_cand,
+            lifecycle_mode="wp_r2",
+            tier_name=tier,
+            per_symbol_limits=allocs if allocs else None,
+        )
+        wp_r2[tier] = {
+            "frozen_param": best_cand.name,
+            "per_symbol_budget": {s: asdict(sp) for s, sp in allocs.items()},
+            "selection_dev": best_sel_g["agg"],
+            "holdout": hold_g["agg"],
+            "ex_nvda_holdout": hold_g["ex_nvda"],
+            "verdict": evaluate_b0_verdict(
+                selection_summary=best_sel_g["agg"],
+                holdout_summary=hold_g["agg"],
+                ex_nvda_holdout_summary=hold_g["ex_nvda"] if any(r["symbol"] != "NVDA" for r in hold_g["runs"]) else None,
+            ),
+        }
+
+    return {
+        "schema": "wp_r_b0_audit_redesign_v1",
+        "wp0_freeze_list": dict(WP0_STOP_RESEARCH_FREEZE_LIST),
+        "venue_hedge": venue_hedge,
+        "maker_latency_ms": [int(ht_meta["maker_delay_ms"]), int(ht_meta["cancel_delay_ms"]), int(ht_meta["taker_delay_ms"])],
+        "arcus_fees_bps": [arcus_mk_fee_bps, arcus_tk_fee_bps],
+        "hedge_fees_bps": [hedge_mk_fee_bps, hedge_tk_fee_bps],
+        "rebate_bps": KNOWN_REBATE_BPS,
+        "wp_r1_as_is": wp_r1,
+        "wp_r2_redesign": wp_r2,
+    }
+
+
+def run_duckdb_wp_r_b0(
+    lakehouse_dir: Path,
+    *,
+    venue_hedge: str = "lighter",
+    selection_windows: Sequence[str] = ("w26", "w27"),
+    holdout_windows: Sequence[str] = ("w29",),
+    tiers: Sequence[str] = ("40_min", "canary_45_60", "60_min"),
+    domains: tuple[str, ...] = ("rwa",),
+    allow_wp0_frozen: bool = False,
+) -> dict[str, Any]:
+    """Load lakehouse B0 windows (e.g. W26-W29 on aleph) and run WP-R1 + WP-R2."""
+    import duckdb
+
+    con = duckdb.connect(":memory:")
+    con.execute("SET preserve_insertion_order=false; SET threads=2; SET memory_limit='2GB';")
+    sel_set = set(selection_windows)
+    hold_set = set(holdout_windows)
+    all_camps: list[dict[str, Any]] = []
+    for dom in domains:
+        all_camps.extend(discover_w01_w27_campaigns(lakehouse_dir, dom, min_window=1, max_window=40))
+
+    specs = [s for s in build_symbol_catalog() if s.domain in domains and s.venue_hedge == venue_hedge]
+    sel_data: list[dict[str, dict[str, Any]]] = []
+    hold_data: list[dict[str, dict[str, Any]]] = []
+
+    for camp in all_camps:
+        wname = camp["window"]
+        if wname not in sel_set and wname not in hold_set:
+            continue
+        cid = camp["campaign_id"]
+        udate = camp["utc_date"]
+        arcus_mkts = sorted({VENUE_SYMBOL_MAP["arcus"][s.symbol] for s in specs})
+        h_mkts = sorted({VENUE_SYMBOL_MAP[venue_hedge][s.symbol] for s in specs})
+        bbo_a = _load_venue_bbo_buckets(con, campaign_parquet_files(lakehouse_dir, "bbo_quotes", "arcus", udate, cid), arcus_mkts)
+        bbo_h = _load_venue_bbo_buckets(con, campaign_parquet_files(lakehouse_dir, "bbo_quotes", venue_hedge, udate, cid), h_mkts)
+        tr_a = _load_venue_trades(con, campaign_parquet_files(lakehouse_dir, "public_trades", "arcus", udate, cid), arcus_mkts)
+        tr_h = _load_venue_trades(con, campaign_parquet_files(lakehouse_dir, "public_trades", venue_hedge, udate, cid), h_mkts)
+        h_sym_map = {s.symbol: VENUE_SYMBOL_MAP[venue_hedge][s.symbol] for s in specs}
+        fn_h = _load_venue_funding(con, campaign_parquet_files(lakehouse_dir, "funding_and_ctx", venue_hedge, udate, cid), venue_hedge, h_sym_map)
+
+        w_map: dict[str, dict[str, Any]] = {}
+        for spec in specs:
+            am = VENUE_SYMBOL_MAP["arcus"][spec.symbol]
+            hm = VENUE_SYMBOL_MAP[venue_hedge][spec.symbol]
+            if am not in bbo_a or hm not in bbo_h:
+                continue
+            acols, acont = bbo_a[am]
+            hcols, hcont = bbo_h[hm]
+            t0 = max(int(acont["t0_ms"]), int(hcont["t0_ms"]))
+            t1 = min(int(acont["t1_ms"]), int(hcont["t1_ms"]))
+            if t1 - t0 < WARMUP_MS + 60_000:
+                continue
+            ga = _build_grid_np(acols, t0, t1, STEP_MS)
+            gh = _build_grid_np(hcols, t0, t1, STEP_MS)
+            causal = compute_causal_basis_2h(ga["bid"], ga["ask"], ga["age"], gh["bid"], gh["ask"], gh["age"])
+            n_steps = len(ga["bid"])
+            dec_steps = max(1, min(TEN_HOURS_MS // STEP_MS, n_steps - WARMUP_MS // STEP_MS))
+            w_map[spec.symbol] = {
+                "window": wname,
+                "window_num": int(camp["window_num"]),
+                "t0_ms": t0,
+                "tick": _infer_tick(hcols["bid"]),
+                "a_bid": ga["bid"],
+                "a_ask": ga["ask"],
+                "a_bsz": ga["bsz"],
+                "a_asz": ga["asz"],
+                "a_age": ga["age"],
+                "h_bid": gh["bid"],
+                "h_ask": gh["ask"],
+                "h_bsz": gh["bsz"],
+                "h_asz": gh["asz"],
+                "h_age": gh["age"],
+                "causal": causal,
+                "a_trades": tr_a.get(am),
+                "h_trades": tr_h.get(hm),
+                "h_funding": fn_h.get(hm),
+                "decision_steps": dec_steps,
+            }
+        if w_map:
+            if wname in sel_set:
+                sel_data.append(w_map)
+            if wname in hold_set:
+                hold_data.append(w_map)
+
+    con.close()
+    return run_wp_r_b0_on_streams(
+        venue_hedge,
+        sel_data,
+        hold_data,
+        tiers=tiers,
+        arcus_mk_fee_bps=0.0,
+        arcus_tk_fee_bps=2.25,
+        hedge_mk_fee_bps=0.0,
+        hedge_tk_fee_bps=0.0,
+        allow_wp0_frozen=allow_wp0_frozen,
+    )
+
+
 def run_self_test() -> dict[str, Any]:
     """Deterministic stdlib-only self-test verifying zero-fee flipped role, L1 clamp, orphan unwind & funding skew."""
     n = 160
@@ -2214,6 +2893,12 @@ def main() -> int:
         default=Path("/tmp/profitability_upgrade_20261127/t2/track02_arcus_rh_zero_fee_basis_w01_w27.json"),
     )
     ap.add_argument("--domains", type=str, default="rwa,crypto")
+    ap.add_argument("--wp-r-eval", action="store_true", help="Run WP-R1 (as-is) + WP-R2 (redesign) B0 evaluation")
+    ap.add_argument("--wp-r-venue", type=str, default="lighter", choices=("lighter", "lighter_robinhood"))
+    ap.add_argument("--selection-windows", type=str, default="w26,w27")
+    ap.add_argument("--holdout-windows", type=str, default="w29")
+    ap.add_argument("--tiers", type=str, default="40_min,canary_45_60,60_min")
+    ap.add_argument("--allow-wp0-frozen", action="store_true")
     args = ap.parse_args()
 
     if args.self_test:
@@ -2221,6 +2906,23 @@ def main() -> int:
         return 0
 
     doms = tuple(d.strip().lower() for d in args.domains.split(",") if d.strip())
+    if args.wp_r_eval:
+        sel_w = tuple(w.strip() for w in args.selection_windows.split(",") if w.strip())
+        hold_w = tuple(w.strip() for w in args.holdout_windows.split(",") if w.strip())
+        tier_list = tuple(t.strip() for t in args.tiers.split(",") if t.strip())
+        report = run_duckdb_wp_r_b0(
+            args.lakehouse,
+            venue_hedge=args.wp_r_venue,
+            selection_windows=sel_w,
+            holdout_windows=hold_w,
+            tiers=tier_list,
+            domains=doms,
+            allow_wp0_frozen=args.allow_wp0_frozen,
+        )
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(json.dumps({"status": "ok", "output": str(args.output), "schema": report["schema"]}))
+        return 0
     report = run_lakehouse_evaluation(
         args.lakehouse,
         fee_evidence_path=args.fee_evidence,

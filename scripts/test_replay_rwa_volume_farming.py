@@ -50,9 +50,11 @@ class ReplayRwaVolumeFarmingTests(unittest.TestCase):
         self.assertEqual(rwa.VENUE_SYMBOL_MAP["lighter_robinhood"]["NVDA"], "15")
         self.assertEqual(rwa.VENUE_SYMBOL_MAP["arcus"]["NVDA"], "NVDA-USD")
         self.assertEqual(rwa.VENUE_SYMBOL_MAP["trade_xyz"]["DRAM"], "xyz:DRAM")
-        self.assertEqual(rwa.VENUE_LATENCY_MS["lighter"], (200, 200, 330))
+        self.assertEqual(rwa.VENUE_LATENCY_MS["lighter"], (0, 300, 300))
         self.assertEqual(rwa.VENUE_LATENCY_MS["lighter_robinhood"], (200, 200, 330))
-        self.assertEqual(rwa.build_arms("lighter")[0].exit_delay_ms, 330)
+        self.assertEqual(rwa.build_arms("lighter")[0].order_delay_ms, 0)
+        self.assertEqual(rwa.build_arms("lighter")[0].cancel_delay_ms, 300)
+        self.assertEqual(rwa.build_arms("lighter")[0].exit_delay_ms, 300)
         self.assertEqual(rwa.build_arms("lighter_robinhood")[0].exit_delay_ms, 330)
 
         by_venue_settlement = {(t.venue, t.settlement, t.account_fee_status) for t in rwa.DEFAULT_TARGETS}
@@ -498,6 +500,98 @@ class ReplayRwaVolumeFarmingTests(unittest.TestCase):
         self.assertEqual(payload["self_test"], "ok")
         self.assertEqual(len(payload["arms_verified"]), 6)
         self.assertEqual(payload["tradeless_fills"], 0)
+
+    def test_wp_r1_rate_limits_and_wp_r2_redesign_and_row_tearing_fix(self) -> None:
+        import wp_r_rate_limit as wr
+
+        # 1. Rejected opens never fill; rejected cancels keep resting order fillable
+        g4 = rwa.build_arms("lighter", maker_fee_bps=0.0, taker_fee_bps=0.0, arm_names=["G4_quiet_regime_only"])[0]
+        gate_soft = wr.TieredRateLimitGate.from_tier("40_min")
+        gate_soft.set_soft_cooldown(0, 500)
+        events = [
+            {"ts": 0, "kind": "book", "bids": [(100.00, 10.0)], "asks": [(100.04, 10.0)]},
+            # Blocked by soft cooldown at ts=0 -> trade at ts=100 must NOT fill!
+            {"ts": 100, "kind": "trade", "side": "SELL", "price": 99.99, "size": 5.0},
+            # At ts=600 soft cooldown expired -> places open BID @ 100.00 (0 ms delay on Lighter Core!)
+            {"ts": 600, "kind": "book", "bids": [(100.00, 10.0)], "asks": [(100.04, 10.0)]},
+            {"ts": 650, "kind": "trade", "side": "SELL", "price": 99.99, "size": 5.0},
+            # At ts=1_000 external 429 hard cooldown blocks cancels + terminal exit -> residual MTM!
+            {"ts": 1_000, "kind": "book", "bids": [(100.00, 10.0)], "asks": [(100.04, 10.0)]},
+        ]
+        res_soft = rwa.simulate_rwa_cycle_arm(events, 0.01, g4, rate_limit_gate=gate_soft)
+        self.assertEqual(res_soft["maker_fills"], 1)  # only the ts=650 fill after soft cooldown
+        self.assertGreaterEqual(res_soft["soft_cooldown_blocks"], 1)
+
+        # Rejected cancel keeps resting ASK fillable
+        gate_429 = wr.TieredRateLimitGate.from_tier("canary_45_60")
+        ev_cancel_rej = [
+            {"ts": 0, "kind": "book", "bids": [(100.00, 10.0)], "asks": [(100.04, 10.0)]},
+            {"ts": 50, "kind": "trade", "side": "SELL", "price": 99.99, "size": 5.0},
+        ]
+        # Run up to ts=50, then test hard cooldown blocking cancel on a resting quote
+        g_hard = wr.TieredRateLimitGate.from_tier("canary_45_60")
+        # Place at ts=0, trigger 429 at ts=100 so cancel at ts=200 is rejected, then trade fills resting ASK at ts=600
+        class _Inject429Gate(wr.TieredRateLimitGate):
+            def __init__(self) -> None:
+                super().__init__(wr.RATE_LIMIT_TIER_SPECS["canary_45_60"])
+                self._injected = False
+
+            def request_status(self, at_ms: int, op: str):
+                if not self._injected and at_ms >= 200:
+                    self._injected = True
+                    super().external_cooldown(at_ms, 700, is_429=True)
+                return super().request_status(at_ms, op)
+
+        g_inj = _Inject429Gate()
+        ev_rej_c = [
+            {"ts": 0, "kind": "book", "bids": [(100.00, 10.0)], "asks": [(100.04, 10.0)]},
+            {"ts": 200, "kind": "book", "bids": [(100.20, 10.0)], "asks": [(100.24, 10.0)]},
+            # Resting ASK @ 100.04 whose cancel at 200 was rejected by 429 stays fillable at 500!
+            {"ts": 500, "kind": "trade", "side": "BUY", "price": 100.05, "size": 5.0},
+            {"ts": 600, "kind": "book", "bids": [(100.20, 10.0)], "asks": [(100.24, 10.0)]},
+        ]
+        res_inj = rwa.simulate_rwa_cycle_arm(ev_rej_c, 0.01, g4, rate_limit_gate=g_inj)
+        self.assertEqual(res_inj["halted_by_429"], 1)
+        self.assertGreaterEqual(res_inj["cancel_rejected"], 1)
+        self.assertGreaterEqual(res_inj["maker_fills"], 1)
+        self.assertFalse(res_inj["terminal_flat"])  # terminal exit at ts=600 blocked by 429 cooldown!
+
+        # 2. WP-R2 modify replaces cancel+replace and reduces request count vs WP-R1
+        stream_reprice = []
+        for i in range(20):
+            ts = i * 500
+            px = 100.00 + (0.04 if (i % 2 == 0) else 0.0)
+            stream_reprice.append({"ts": ts, "kind": "book", "bids": [(px, 5.0)], "asks": [(px + 0.04, 5.0)]})
+        res_r1 = rwa.simulate_rwa_cycle_arm(stream_reprice, 0.01, g4)
+        g4_r2 = rwa.build_g4_wp_r2_candidates("lighter")[0]
+        res_r2 = rwa.simulate_rwa_cycle_arm(stream_reprice, 0.01, g4_r2)
+        self.assertGreater(res_r1["can"], 0)
+        self.assertLessEqual(res_r2["reprice_count"], res_r1["reprice_count"])
+
+        # 3. Multi-symbol WP-R1 + WP-R2 blind holdout synthetic runner
+        sym_a_evs = [
+            {"ts": 0, "kind": "book", "bids": [(100.00, 10.0)], "asks": [(100.06, 10.0)]},
+            {"ts": 100, "kind": "trade", "side": "SELL", "price": 99.99, "size": 5.0},
+            {"ts": 500, "kind": "trade", "side": "BUY", "price": 100.07, "size": 5.0},
+            {"ts": 1_000, "kind": "book", "bids": [(100.00, 10.0)], "asks": [(100.06, 10.0)]},
+        ]
+        sym_b_evs = [
+            {"ts": 0, "kind": "book", "bids": [(50.00, 10.0)], "asks": [(50.03, 10.0)]},
+            {"ts": 150, "kind": "trade", "side": "SELL", "price": 49.99, "size": 10.0},
+            {"ts": 600, "kind": "trade", "side": "BUY", "price": 50.04, "size": 10.0},
+            {"ts": 1_000, "kind": "book", "bids": [(50.00, 10.0)], "asks": [(50.03, 10.0)]},
+        ]
+        win_streams = [{"NVDA": (sym_a_evs, 0.01), "SPY": (sym_b_evs, 0.01)}]
+        wp_r_rep = rwa.run_wp_r_g4_on_streams("lighter", win_streams, win_streams)
+        self.assertIn("40_min", wp_r_rep["wp_r1_as_is"])
+        self.assertIn("canary_45_60", wp_r_rep["wp_r1_as_is"])
+        self.assertIn("60_min", wp_r_rep["wp_r1_as_is"])
+        self.assertIn("verdict", wp_r_rep["wp_r2_redesign"]["40_min"])
+
+        # 4. Row tearing check: no arg_min in script, uses (available_at_ms, sequence)
+        src_text = (SCRIPT_DIR / "replay_rwa_volume_farming.py").read_text(encoding="utf-8")
+        self.assertNotIn("arg_min(", src_text)
+        self.assertIn("ORDER BY available_at_ms ASC, sequence ASC", src_text)
 
 
 if __name__ == "__main__":
