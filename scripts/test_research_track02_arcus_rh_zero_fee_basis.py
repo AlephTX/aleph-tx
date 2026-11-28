@@ -231,7 +231,7 @@ class TestResearchTrack02ArcusRhZeroFeeBasis(unittest.TestCase):
         causal = mod.compute_causal_basis_2h(a_bid, a_ask, a_age, h_bid, h_ask, h_age, step_ms=mod.STEP_MS)
         tf_buy_entry = t0 + 80 * mod.STEP_MS + 100
         tf_sell_exit = t0 + 120 * mod.STEP_MS + 100
-        h_tr = {"ts": [tf_buy_entry, tf_sell_exit], "sgn": [-1, 1], "px": [99.95, 100.05], "sz": [15.0, 15.0]}
+        h_tr = {"ts": [tf_buy_entry, tf_sell_exit], "sgn": [-1, 1], "px": [99.80, 100.20], "sz": [15.0, 15.0]}
 
         p_b0 = mod.BasisArbParams(
             name="b0_wp_r1",
@@ -244,7 +244,7 @@ class TestResearchTrack02ArcusRhZeroFeeBasis(unittest.TestCase):
         )
         # 1. Soft cooldown blocks opens (no fill when entry trade hits during soft cooldown)
         gate_soft = wr.TieredRateLimitGate.from_tier("40_min")
-        gate_soft.set_soft_cooldown(t0, t0 + 100 * mod.STEP_MS)
+        gate_soft.set_soft_cooldown(t0, t0 + 130 * mod.STEP_MS)
         res_soft = mod.simulate_ws_basis_arb(
             arcus_bid=a_bid, arcus_ask=a_ask, arcus_bsz=a_bsz, arcus_asz=a_asz, arcus_age=a_age,
             hedge_bid=h_bid, hedge_ask=h_ask, hedge_bsz=h_bsz, hedge_asz=h_asz, hedge_age=h_age,
@@ -269,15 +269,51 @@ class TestResearchTrack02ArcusRhZeroFeeBasis(unittest.TestCase):
         )
         self.assertGreaterEqual(res_r1["orders_placed"], 1)
 
-        # 3. WP-R2 candidate + run_wp_r_b0_on_streams produces WP-R1 & WP-R2 blind holdout verdicts
+        # 3. Multi-symbol (>=2 symbols with staggered t0_ms!) WP-R1 shared-gate + WP-R2 blind holdout
+        # Build a 260-step stream where Arcus richness stabilizes >5s (steps 55..175) so real drift guard passes,
+        # while 1-tick alternating wobbles (105..150) cause WP-R1 to burn 40/min quota and miss fills,
+        # whereas WP-R2 skips 1-tick noise and uses modify to fill cleanly.
+        n2 = 260
+        a_bid_2 = [99.99] * n2
+        a_ask_2 = [100.01] * n2
+        a_bsz_2 = [20.0] * n2
+        a_asz_2 = [20.0] * n2
+        a_age_2 = [0] * n2
+        h_bid_2 = [99.99] * n2
+        h_ask_2 = [100.01] * n2
+        h_bsz_2 = [20.0] * n2
+        h_asz_2 = [20.0] * n2
+        h_age_2 = [0] * n2
+        for i in range(55, 175):
+            bump = 0.01 if (105 <= i < 150 and i % 2 == 1) else 0.0
+            a_bid_2[i] = 100.15 + bump
+            a_ask_2[i] = 100.17 + bump
+        h_bid_2[152] = 99.80
+        h_ask_2[152] = 99.90
+        for i in range(180, 220):
+            a_bid_2[i] = 100.00
+            a_ask_2[i] = 100.05
+            h_bid_2[i] = 100.10
+            h_ask_2[i] = 100.20
+        causal_2 = mod.compute_causal_basis_2h(a_bid_2, a_ask_2, a_age_2, h_bid_2, h_ask_2, h_age_2, step_ms=mod.STEP_MS)
+        h_tr_2a = {"ts": [t0 + 152 * mod.STEP_MS + 100, t0 + 200 * mod.STEP_MS + 100], "sgn": [-1, 1], "px": [99.80, 100.20], "sz": [15.0, 15.0]}
+        t0_b = t0 + 100
+        h_tr_2b = {"ts": [t0_b + 152 * mod.STEP_MS + 100, t0_b + 200 * mod.STEP_MS + 100], "sgn": [-1, 1], "px": [99.80, 100.20], "sz": [15.0, 15.0]}
         win_data = [{
             "NVDA": {
                 "window": "w26", "window_num": 26, "t0_ms": t0, "tick": 0.01,
-                "a_bid": a_bid, "a_ask": a_ask, "a_bsz": a_bsz, "a_asz": a_asz, "a_age": a_age,
-                "h_bid": h_bid, "h_ask": h_ask, "h_bsz": h_bsz, "h_asz": h_asz, "h_age": h_age,
-                "causal": causal, "a_trades": None, "h_trades": h_tr,
-                "warmup_steps": 50, "decision_steps": 100,
-            }
+                "a_bid": a_bid_2, "a_ask": a_ask_2, "a_bsz": a_bsz_2, "a_asz": a_asz_2, "a_age": a_age_2,
+                "h_bid": h_bid_2, "h_ask": h_ask_2, "h_bsz": h_bsz_2, "h_asz": h_asz_2, "h_age": h_age_2,
+                "causal": causal_2, "a_trades": None, "h_trades": h_tr_2a,
+                "warmup_steps": 50, "decision_steps": 200,
+            },
+            "SPY": {
+                "window": "w26", "window_num": 26, "t0_ms": t0_b, "tick": 0.01,
+                "a_bid": a_bid_2, "a_ask": a_ask_2, "a_bsz": a_bsz_2, "a_asz": a_asz_2, "a_age": a_age_2,
+                "h_bid": h_bid_2, "h_ask": h_ask_2, "h_bsz": h_bsz_2, "h_asz": h_asz_2, "h_age": h_age_2,
+                "causal": causal_2, "a_trades": None, "h_trades": h_tr_2b,
+                "warmup_steps": 50, "decision_steps": 200,
+            },
         }]
         rep = mod.run_wp_r_b0_on_streams("lighter", win_data, win_data, wp_r1_e0_bps=4.0)
         self.assertEqual(rep["maker_latency_ms"], [0, 300, 300])
@@ -285,6 +321,10 @@ class TestResearchTrack02ArcusRhZeroFeeBasis(unittest.TestCase):
         self.assertIn("canary_45_60", rep["wp_r1_as_is"])
         self.assertIn("60_min", rep["wp_r1_as_is"])
         self.assertIn("verdict", rep["wp_r2_redesign"]["40_min"])
+        self.assertGreaterEqual(rep["wp_r1_as_is"]["unlimited"]["holdout"]["fills"], 1)
+        self.assertGreaterEqual(rep["wp_r1_as_is"]["40_min"]["holdout"]["open_rejected"], 1)
+        self.assertGreaterEqual(rep["wp_r2_redesign"]["40_min"]["holdout"]["fills"], 1)
+        self.assertGreaterEqual(rep["wp_r2_redesign"]["40_min"]["holdout"]["modify_count"], 1)
 
         # 4. WP0 freeze blocks B0_funding_flat
         with self.assertRaises(wr.WP0FreezeError):

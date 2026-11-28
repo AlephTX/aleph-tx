@@ -636,7 +636,7 @@ def _settle_lot_funding(
     return f_mk, f_hd, pays
 
 
-def simulate_ws_basis_arb(
+def _build_ws_basis_lifecycle_runner(
     *,
     arcus_bid: Sequence[float],
     arcus_ask: Sequence[float],
@@ -681,7 +681,7 @@ def simulate_ws_basis_arb(
     rate_limit_gate: TieredRateLimitGate | None = None,
     retry_backoff_ms: int = 250,
 ) -> dict[str, Any]:
-    """Causal P0-clean simulation for Flipped-Role & Benchmark WS Basis Arbitrage."""
+    """Build causal runner supporting single-symbol or monotone multi-symbol synchronized stepping."""
     n = len(arcus_bid)
     empty = {
         "fills": 0,
@@ -736,7 +736,7 @@ def simulate_ws_basis_arb(
         "minutes_over_60": 0,
     }
     if n < 2:
-        return empty
+        return {"t_steps": [], "t_end_ms": t0_ms, "step": lambda _k: None, "finalize": lambda: dict(empty)}
 
     if params.flipped_role:
         mk_bid, mk_ask, mk_bsz, mk_asz, mk_age = arcus_bid, arcus_ask, arcus_bsz, arcus_asz, arcus_age
@@ -764,7 +764,7 @@ def simulate_ws_basis_arb(
         b_sign = -1.0
 
     if mk_trades is None or len(mk_trades["ts"]) == 0:
-        return empty
+        return {"t_steps": [], "t_end_ms": t0_ms, "step": lambda _k: None, "finalize": lambda: dict(empty)}
 
     raw_b = causal["raw_b"]
     prior_fair = causal["prior_fair"]
@@ -1322,7 +1322,11 @@ def simulate_ws_basis_arb(
                     ord_obj.placed_at_ms = now_ms
 
         max_k = min(warmup_steps + decision_steps, n - 1)
-        for k in range(warmup_steps, max_k):
+        t_steps = [(t0_ms + (k + 1) * step_ms, k) for k in range(warmup_steps, max_k)]
+
+        def _step_wp_r(k: int) -> None:
+            nonlocal open_orphans, ioc_retry_after_b0, blocked_toxic, blocked_drift, blocked_l1_thin
+            nonlocal orders_placed, reprice_count, modify_count
             t_cur = t0_ms + (k + 1) * step_ms
             mb, ma = float(mk_bid[k]), float(mk_ask[k])
             hb, ha = float(hd_bid[k]), float(hd_ask[k])
@@ -1394,7 +1398,7 @@ def simulate_ws_basis_arb(
             if not (books_fresh and mk_book_ok and hd_book_ok and math.isfinite(fb_raw) and math.isfinite(b_raw)):
                 _cancel_b0(1, t_cur)
                 _cancel_b0(-1, t_cur)
-                continue
+                return
 
             fb = b_sign * fb_raw
             b_now = b_sign * b_raw
@@ -1492,8 +1496,285 @@ def simulate_ws_basis_arb(
                     activated=(mk_delay == 0),
                 )
                 orders_placed += 1
-    else:
-        # Arms A0, A1, B0 (legacy instantaneous step matching): Continuous inventory-skewed Basis Maker-Hedge
+
+        def _finalize_wp_r() -> dict[str, Any]:
+            nonlocal fees_usd, fx_drag_usd, fx_drag_unit_usd, drain_fx_unit_usd
+            nonlocal residual_fx_unit_usd, depth_slip_usd, funding_leg_mk_usd, funding_leg_hd_usd
+            nonlocal funding_payments, depth_clipped_exits
+            # Terminal unwind of open orphans and remaining matched lots with explicit exit delay!
+            rem_orphans_end: list[dict[str, Any]] = []
+            for orp in open_orphans:
+                t_term_orp = max(t_end_ms, int(orp["earliest_ms"]))
+                can_term_orp = True if rate_limit_gate is None else _admit_b0(t_term_orp, "reduce_ioc")
+                if not can_term_orp or not _unwind_orphan_at(orp, t_term_orp, force_end=True):
+                    rem_orphans_end.append(orp)
+
+            terminal_flat = len(rem_orphans_end) == 0
+            terminal_residual_notl = 0.0
+            terminal_drain_pnl = 0.0
+            residual_mtm_pnl = 0.0
+
+            for orp in rem_orphans_end:
+                terminal_flat = False
+                terminal_residual_notl += float(orp["notl"])
+                end_m = 0.5 * (float(mk_bid[end_k]) + float(mk_ask[end_k]))
+                if end_m > 0.0 and math.isfinite(end_m):
+                    residual_mtm_pnl += int(orp["side"]) * float(orp["qty"]) * (end_m - float(orp["qp"])) - float(orp["mk_ent_fee"])
+
+            if lots:
+                can_term_lots = True if rate_limit_gate is None else _admit_b0(t_end_ms, "reduce_ioc")
+                hit_m_end = _lookup_valid_step(mk_age, mk_bid, mk_ask, t_end_ms + mk_delay, t0_ms, step_ms, max_age_steps, max_rec_steps) if can_term_lots else None
+                hit_h_end = _lookup_valid_step(hd_age, hd_bid, hd_ask, t_end_ms + hd_tk_delay, t0_ms, step_ms, max_age_steps, max_rec_steps) if can_term_lots else None
+                if hit_m_end is not None and hit_h_end is not None:
+                    jm, m_exit_ms = hit_m_end
+                    jh, h_exit_ms = hit_h_end
+                    m_exit_ms = min(m_exit_ms, t_end_ms + max(mk_delay, hd_tk_delay))
+                    h_exit_ms = min(h_exit_ms, t_end_ms + max(mk_delay, hd_tk_delay))
+                    tot_qty = sum(float(l["qty"]) for l in lots)
+                    ldir = int(lots[0]["dir"])
+                    exit_side = -ldir
+                    mp_end = float(mk_ask[jm] if exit_side == 1 else mk_bid[jm])
+                    hp_end = float(hd_bid[jh] if exit_side == 1 else hd_ask[jh])
+                    msz_end = float(mk_asz[jm] if exit_side == 1 else mk_bsz[jm])
+                    hsz_end = float(hd_bsz[jh] if exit_side == 1 else hd_asz[jh])
+                    sw_m, cl_m = _depth_sweep_cost(tot_qty * mp_end, mp_end * msz_end, params.depth_impact_bps)
+                    sw_h, cl_h = _depth_sweep_cost(tot_qty * hp_end, hp_end * hsz_end, params.depth_impact_bps)
+                    if cl_m or cl_h:
+                        depth_clipped_exits += 1
+                    depth_slip_usd += sw_m + sw_h
+                    drain_fees = tot_qty * mp_end * mk_tk_fee * 1e-4 + tot_qty * hp_end * hd_tk_fee * 1e-4
+                    fees_usd += drain_fees
+                    drain_fx_exit_unit = (tot_qty * mp_end) * 1e-4
+                    drain_fx = drain_fx_exit_unit * fx_drag_bps if fx_drag_bps > 0.0 else 0.0
+                    fx_drag_usd += drain_fx
+                    fx_drag_unit_usd += drain_fx_exit_unit
+                    drain_fx_unit_usd += drain_fx_exit_unit
+
+                    drain_gross = 0.0
+                    drain_entry_costs = 0.0
+                    drain_funding = 0.0
+                    for lot in lots:
+                        dq = float(lot["qty"])
+                        d_gross = int(lot["dir"]) * dq * ((mp_end - float(lot["qp"])) + (float(lot["hp"]) - hp_end))
+                        d_ent = float(lot["mk_fee"]) + float(lot["hd_fee"]) + float(lot["fx"])
+                        drain_fx_unit_usd += float(lot["fx_unit"])
+                        f_mk, f_hd, pays = _settle_lot_funding(
+                            lot_dir=int(lot["dir"]),
+                            qty_base=dq,
+                            mk_fill_ms=int(lot["mk_ms"]),
+                            hd_fill_ms=int(lot["hd_ms"]),
+                            mk_exit_ms=m_exit_ms,
+                            hd_exit_ms=h_exit_ms,
+                            mk_funding=mk_fund_map,
+                            hd_funding=hd_fund_map,
+                            mk_hours=mk_hours,
+                            hd_hours=hd_hours,
+                            mk_bid=mk_bid,
+                            mk_ask=mk_ask,
+                            hd_bid=hd_bid,
+                            hd_ask=hd_ask,
+                            t0_ms=t0_ms,
+                            step_ms=step_ms,
+                        )
+                        funding_leg_mk_usd += f_mk
+                        funding_leg_hd_usd += f_hd
+                        funding_payments += pays
+                        hold_mins.append(max(0.0, (m_exit_ms - int(lot["mk_ms"])) / 60_000.0))
+                        drain_gross += d_gross
+                        drain_entry_costs += d_ent
+                        drain_funding += f_mk + f_hd
+
+                    terminal_drain_pnl = drain_gross + drain_funding - drain_entry_costs - drain_fees - drain_fx - (sw_m + sw_h)
+                else:
+                    terminal_flat = False
+                    m_mid = 0.5 * (float(mk_bid[end_k]) + float(mk_ask[end_k]))
+                    h_mid = 0.5 * (float(hd_bid[end_k]) + float(hd_ask[end_k]))
+                    for lot in lots:
+                        dq = float(lot["qty"])
+                        terminal_residual_notl += dq * float(lot["qp"])
+                        if m_mid > 0.0 and h_mid > 0.0 and math.isfinite(m_mid) and math.isfinite(h_mid):
+                            d_gross = int(lot["dir"]) * dq * ((m_mid - float(lot["qp"])) + (float(lot["hp"]) - h_mid))
+                            d_ent = float(lot["mk_fee"]) + float(lot["hd_fee"]) + float(lot["fx"])
+                            residual_mtm_pnl += d_gross - d_ent
+                            residual_fx_unit_usd += float(lot["fx_unit"])
+
+            realized_only = intraday_realized_pnl + terminal_drain_pnl
+            mtm_incl_residual = realized_only + residual_mtm_pnl
+            funding_cash = funding_leg_mk_usd + funding_leg_hd_usd
+            gate_m = rate_limit_gate.metrics() if rate_limit_gate is not None else pressure_tracker.metrics()
+            out_r: dict[str, Any] = {
+                "fills": fills,
+                "maker_filled_notional_usd": round(maker_filled_notl, 2),
+                "hedged_notional_usd": round(hedged_notl_tot, 2),
+                "orphan_events": orphan_events,
+                "orphan_notional_usd": round(orphan_notl_tot, 2),
+                "orphan_unwind_rate": round(orphan_notl_tot / maker_filled_notl, 6) if maker_filled_notl > 0.0 else 0.0,
+                "orphan_unwind_pnl_usd": round(orphan_unwind_pnl, 4),
+                "orphan_unwind_cost_usd": round(orphan_unwind_cost, 4),
+                "hedge_passive_fills": hedge_passive_fills,
+                "hedge_taker_fallbacks": hedge_taker_fallbacks,
+                "depth_clipped_entries": depth_clipped_entries,
+                "depth_clipped_exits": depth_clipped_exits,
+                "blocked_toxic": blocked_toxic,
+                "blocked_drift": blocked_drift,
+                "blocked_l1_thin": blocked_l1_thin,
+                "fees_usd": round(fees_usd, 4),
+                "fx_drag_usd": round(fx_drag_usd, 4),
+                "fx_drag_unit_usd": round(fx_drag_unit_usd, 6),
+                "intraday_fx_unit_usd": round(intraday_fx_unit_usd, 6),
+                "drain_fx_unit_usd": round(drain_fx_unit_usd, 6),
+                "residual_fx_unit_usd": round(residual_fx_unit_usd, 6),
+                "depth_slip_usd": round(depth_slip_usd, 4),
+                "funding_leg_mk_usd": round(funding_leg_mk_usd, 4),
+                "funding_leg_hd_usd": round(funding_leg_hd_usd, 4),
+                "funding_cash_usd": round(funding_cash, 4),
+                "funding_payments": funding_payments,
+                "intraday_realized_pnl_usd": round(intraday_realized_pnl, 4),
+                "terminal_drain_pnl_usd": round(terminal_drain_pnl, 4),
+                "realized_only_pnl_usd": round(realized_only, 4),
+                "mtm_incl_residual_pnl_usd": round(mtm_incl_residual, 4),
+                "terminal_flat": terminal_flat,
+                "terminal_residual_notional_usd": round(terminal_residual_notl, 4),
+                "peak_gross_notional_usd": round(peak_gross_notl, 2),
+                "mean_hold_min": round(sum(hold_mins) / len(hold_mins), 2) if hold_mins else 0.0,
+                "mean_effective_e0_bps": round(sum(eff_edges) / len(eff_edges), 3) if eff_edges else params.e0_bps,
+                "reprice_count": reprice_count,
+                "modify_count": modify_count,
+                "cancel_count": cancel_count,
+                "orders_placed": orders_placed,
+                "open_rejected": open_rejected,
+                "cancel_rejected": cancel_rejected,
+                "modify_rejected": modify_rejected,
+                "reduce_ioc_rejected": reduce_ioc_rejected,
+                "soft_cooldown_blocks": soft_cooldown_blocks,
+                "hard_cooldown_blocks": hard_cooldown_blocks,
+                "halted_by_429": int(gate_m.get("halted", False)),
+                "max_rolling_60s_requests": int(gate_m.get("max_rolling_60s_requests", 0)),
+                "minutes_over_40": int(gate_m.get("minutes_over_40", 0)),
+                "minutes_over_45": int(gate_m.get("minutes_over_45", 0)),
+                "minutes_over_60": int(gate_m.get("minutes_over_60", 0)),
+            }
+            if record_trades:
+                out_r["trade_events"] = trade_events
+            return out_r
+
+        return {"t_steps": t_steps, "t_end_ms": t_end_ms, "step": _step_wp_r, "finalize": _finalize_wp_r}
+
+    def _run_legacy_all() -> dict[str, Any]:
+        nonlocal open_orphans, blocked_toxic, blocked_drift, blocked_l1_thin
+        if params.hedge_mode == "reversion":
+            # Arm A2: Demeaned (b - 2h_MA) reversion with passive Arcus maker entry & exit
+            mk_tr_ts = mk_trades["ts"]
+            mk_tr_sgn = mk_trades["sgn"]
+            mk_tr_px = mk_trades["px"]
+            mk_tr_sz = mk_trades["sz"]
+            k = warmup_steps
+            stride = max(1_000 // step_ms, 1)  # 1s decision cadence
+            while k < min(warmup_steps + decision_steps, n - 1):
+                t_cur = t0_ms + (k + 1) * step_ms
+                if open_orphans:
+                    rem_o: list[dict[str, Any]] = []
+                    for orp in open_orphans:
+                        if t_cur < int(orp["earliest_ms"]) or not _unwind_orphan_at(orp, t_cur):
+                            rem_o.append(orp)
+                    open_orphans = rem_o
+                if mk_age[k] > max_age_steps or hd_age[k] > max_age_steps:
+                    k += stride
+                    continue
+                fb_raw = prior_fair[k]
+                b_raw = raw_b[k]
+                if not (math.isfinite(fb_raw) and math.isfinite(b_raw)):
+                    k += stride
+                    continue
+                dm_bps = b_sign * (b_raw - fb_raw) * 1e4
+                mb, ma = float(mk_bid[k]), float(mk_ask[k])
+                hb, ha = float(hd_bid[k]), float(hd_ask[k])
+                if not (mb > 0.0 and ma > mb and hb > 0.0 and ha > hb):
+                    k += stride
+                    continue
+
+                if not lots and not open_orphans:
+                    cand_side = 0
+                    if dm_bps >= params.reversion_dev_bps:
+                        cand_side = -1
+                    elif dm_bps <= -params.reversion_dev_bps:
+                        cand_side = 1
+                    if cand_side != 0:
+                        fb = b_sign * fb_raw
+                        qp = mb if cand_side == 1 else ma
+                        edge_now = (
+                            (math.log(hb) + fb - math.log(qp)) * 1e4
+                            if cand_side == 1
+                            else (math.log(qp) - math.log(ha) - fb) * 1e4
+                        )
+                        if edge_now >= params.reversion_min_edge_bps:
+                            t_post = t_cur + mk_delay
+                            lo = bisect_left(mk_tr_ts, t_post)
+                            hi = bisect_right(mk_tr_ts, t_post + 2_000)
+                            th = 0.0
+                            ft: int | None = None
+                            for ii in range(lo, hi):
+                                sg = int(mk_tr_sgn[ii])
+                                px = float(mk_tr_px[ii])
+                                if (cand_side == 1 and sg == -1 and px < qp) or (cand_side == -1 and sg == 1 and px > qp):
+                                    if ft is None:
+                                        ft = int(mk_tr_ts[ii])
+                                    th += px * float(mk_tr_sz[ii])
+                                    if th >= clip_usd:
+                                        break
+                            if ft is not None and th >= MIN_FILL_USD:
+                                _execute_hedge_and_book(cand_side, min(clip_usd, th), qp, ft)
+                                k = max(k + stride, int((ft + hd_tk_delay - t0_ms) // step_ms))
+                                continue
+                elif lots:
+                    lot0 = lots[0]
+                    ldir = int(lot0["dir"])
+                    held_ms = t_cur - int(lot0["mk_ms"])
+                    reverted = (ldir == 1 and dm_bps >= -params.reversion_tp_bps) or (
+                        ldir == -1 and dm_bps <= params.reversion_tp_bps
+                    )
+                    if reverted:
+                        exit_side = -ldir
+                        qp = mb if exit_side == 1 else ma
+                        t_post = t_cur + mk_delay
+                        lo = bisect_left(mk_tr_ts, t_post)
+                        hi = bisect_right(mk_tr_ts, t_post + 2_000)
+                        th = 0.0
+                        ft = None
+                        target_n = abs(pos_mk) * qp
+                        for ii in range(lo, hi):
+                            sg = int(mk_tr_sgn[ii])
+                            px = float(mk_tr_px[ii])
+                            if (exit_side == 1 and sg == -1 and px < qp) or (exit_side == -1 and sg == 1 and px > qp):
+                                if ft is None:
+                                    ft = int(mk_tr_ts[ii])
+                                th += px * float(mk_tr_sz[ii])
+                                if th >= target_n:
+                                    break
+                        if ft is not None and th >= MIN_FILL_USD:
+                            _execute_hedge_and_book(exit_side, min(target_n, th), qp, ft)
+                            k = max(k + stride, int((ft + hd_tk_delay - t0_ms) // step_ms))
+                            continue
+                    elif held_ms >= params.reversion_max_hold_ms:
+                        hit_m = _lookup_valid_step(mk_age, mk_bid, mk_ask, t_cur + mk_delay, t0_ms, step_ms, max_age_steps, max_rec_steps)
+                        hit_h = _lookup_valid_step(hd_age, hd_bid, hd_ask, t_cur + hd_tk_delay, t0_ms, step_ms, max_age_steps, max_rec_steps)
+                        if hit_m is not None and hit_h is not None:
+                            jm, m_ms = hit_m
+                            jh, h_ms = hit_h
+                            exit_side = -ldir
+                            mp = float(mk_ask[jm] if exit_side == 1 else mk_bid[jm])
+                            hp = float(hd_bid[jh] if exit_side == 1 else hd_ask[jh])
+                            msz = float(mk_asz[jm] if exit_side == 1 else mk_bsz[jm])
+                            hsz = float(hd_bsz[jh] if exit_side == 1 else hd_asz[jh])
+                            ex_notl = abs(pos_mk) * mp
+                            sw_m, cl_m = _depth_sweep_cost(ex_notl, mp * msz, params.depth_impact_bps)
+                            sw_h, cl_h = _depth_sweep_cost(abs(pos_mk) * hp, hp * hsz, params.depth_impact_bps)
+                            if cl_m or cl_h:
+                                pass
+                            _book_matched_fill(exit_side, ex_notl, mp, hp, m_ms, h_ms, mk_tk_fee, hd_tk_fee, sw_m + sw_h)
+                k += stride
+            return _finalize_legacy()
+
         tr_sgn = mk_trades["sgn"]
         tr_px = mk_trades["px"]
         tr_sz = mk_trades["sz"]
@@ -1595,164 +1876,176 @@ def simulate_ws_basis_arb(
                                 continue
 
                 _execute_hedge_and_book(side, min(clip_usd, through_notl), qp, first_tf)
+        return _finalize_legacy()
 
-    # Terminal unwind of open orphans and remaining matched lots with explicit exit delay!
-    rem_orphans_end: list[dict[str, Any]] = []
-    for orp in open_orphans:
-        t_term_orp = max(t_end_ms, int(orp["earliest_ms"]))
-        can_term_orp = True if (lifecycle_mode == "legacy" or rate_limit_gate is None) else _admit_b0(t_term_orp, "reduce_ioc")
-        if not can_term_orp or not _unwind_orphan_at(orp, t_term_orp, force_end=True):
-            rem_orphans_end.append(orp)
+    def _finalize_legacy() -> dict[str, Any]:
+        nonlocal fees_usd, fx_drag_usd, fx_drag_unit_usd, drain_fx_unit_usd
+        nonlocal residual_fx_unit_usd, depth_slip_usd, funding_leg_mk_usd, funding_leg_hd_usd
+        nonlocal funding_payments, depth_clipped_exits
+        rem_orphans_end: list[dict[str, Any]] = []
+        for orp in open_orphans:
+            if not _unwind_orphan_at(orp, max(t_end_ms, int(orp["earliest_ms"])), force_end=True):
+                rem_orphans_end.append(orp)
 
-    terminal_flat = len(rem_orphans_end) == 0
-    terminal_residual_notl = 0.0
-    terminal_drain_pnl = 0.0
-    residual_mtm_pnl = 0.0
+        terminal_flat = True
+        terminal_residual_notl = 0.0
+        terminal_drain_pnl = 0.0
+        residual_mtm_pnl = 0.0
 
-    for orp in rem_orphans_end:
-        terminal_flat = False
-        terminal_residual_notl += float(orp["notl"])
-        end_m = 0.5 * (float(mk_bid[end_k]) + float(mk_ask[end_k]))
-        if end_m > 0.0 and math.isfinite(end_m):
-            residual_mtm_pnl += int(orp["side"]) * float(orp["qty"]) * (end_m - float(orp["qp"])) - float(orp["mk_ent_fee"])
-
-    if lots:
-        can_term_lots = True if (lifecycle_mode == "legacy" or rate_limit_gate is None) else _admit_b0(t_end_ms, "reduce_ioc")
-        hit_m_end = _lookup_valid_step(mk_age, mk_bid, mk_ask, t_end_ms + mk_delay, t0_ms, step_ms, max_age_steps, max_rec_steps) if can_term_lots else None
-        hit_h_end = _lookup_valid_step(hd_age, hd_bid, hd_ask, t_end_ms + hd_tk_delay, t0_ms, step_ms, max_age_steps, max_rec_steps) if can_term_lots else None
-        if hit_m_end is not None and hit_h_end is not None:
-            jm, m_exit_ms = hit_m_end
-            jh, h_exit_ms = hit_h_end
-            m_exit_ms = min(m_exit_ms, t_end_ms + max(mk_delay, hd_tk_delay))
-            h_exit_ms = min(h_exit_ms, t_end_ms + max(mk_delay, hd_tk_delay))
-            tot_qty = sum(float(l["qty"]) for l in lots)
-            ldir = int(lots[0]["dir"])
-            exit_side = -ldir
-            mp_end = float(mk_ask[jm] if exit_side == 1 else mk_bid[jm])
-            hp_end = float(hd_bid[jh] if exit_side == 1 else hd_ask[jh])
-            msz_end = float(mk_asz[jm] if exit_side == 1 else mk_bsz[jm])
-            hsz_end = float(hd_bsz[jh] if exit_side == 1 else hd_asz[jh])
-            sw_m, cl_m = _depth_sweep_cost(tot_qty * mp_end, mp_end * msz_end, params.depth_impact_bps)
-            sw_h, cl_h = _depth_sweep_cost(tot_qty * hp_end, hp_end * hsz_end, params.depth_impact_bps)
-            if cl_m or cl_h:
-                depth_clipped_exits += 1
-            depth_slip_usd += sw_m + sw_h
-            drain_fees = tot_qty * mp_end * mk_tk_fee * 1e-4 + tot_qty * hp_end * hd_tk_fee * 1e-4
-            fees_usd += drain_fees
-            drain_fx_exit_unit = (tot_qty * mp_end) * 1e-4
-            drain_fx = drain_fx_exit_unit * fx_drag_bps if fx_drag_bps > 0.0 else 0.0
-            fx_drag_usd += drain_fx
-            fx_drag_unit_usd += drain_fx_exit_unit
-            drain_fx_unit_usd += drain_fx_exit_unit
-
-            drain_gross = 0.0
-            drain_entry_costs = 0.0
-            drain_funding = 0.0
-            for lot in lots:
-                dq = float(lot["qty"])
-                d_gross = int(lot["dir"]) * dq * ((mp_end - float(lot["qp"])) + (float(lot["hp"]) - hp_end))
-                d_ent = float(lot["mk_fee"]) + float(lot["hd_fee"]) + float(lot["fx"])
-                drain_fx_unit_usd += float(lot["fx_unit"])
-                f_mk, f_hd, pays = _settle_lot_funding(
-                    lot_dir=int(lot["dir"]),
-                    qty_base=dq,
-                    mk_fill_ms=int(lot["mk_ms"]),
-                    hd_fill_ms=int(lot["hd_ms"]),
-                    mk_exit_ms=m_exit_ms,
-                    hd_exit_ms=h_exit_ms,
-                    mk_funding=mk_fund_map,
-                    hd_funding=hd_fund_map,
-                    mk_hours=mk_hours,
-                    hd_hours=hd_hours,
-                    mk_bid=mk_bid,
-                    mk_ask=mk_ask,
-                    hd_bid=hd_bid,
-                    hd_ask=hd_ask,
-                    t0_ms=t0_ms,
-                    step_ms=step_ms,
-                )
-                funding_leg_mk_usd += f_mk
-                funding_leg_hd_usd += f_hd
-                funding_payments += pays
-                hold_mins.append(max(0.0, (m_exit_ms - int(lot["mk_ms"])) / 60_000.0))
-                drain_gross += d_gross
-                drain_entry_costs += d_ent
-                drain_funding += f_mk + f_hd
-
-            terminal_drain_pnl = drain_gross + drain_funding - drain_entry_costs - drain_fees - drain_fx - (sw_m + sw_h)
-        else:
+        for orp in rem_orphans_end:
             terminal_flat = False
-            m_mid = 0.5 * (float(mk_bid[end_k]) + float(mk_ask[end_k]))
-            h_mid = 0.5 * (float(hd_bid[end_k]) + float(hd_ask[end_k]))
-            for lot in lots:
-                dq = float(lot["qty"])
-                terminal_residual_notl += dq * float(lot["qp"])
-                if m_mid > 0.0 and h_mid > 0.0 and math.isfinite(m_mid) and math.isfinite(h_mid):
-                    d_gross = int(lot["dir"]) * dq * ((m_mid - float(lot["qp"])) + (float(lot["hp"]) - h_mid))
+            terminal_residual_notl += float(orp["notl"])
+            end_m = 0.5 * (float(mk_bid[end_k]) + float(mk_ask[end_k]))
+            if end_m > 0.0 and math.isfinite(end_m):
+                residual_mtm_pnl += int(orp["side"]) * float(orp["qty"]) * (end_m - float(orp["qp"])) - float(orp["mk_ent_fee"])
+
+        if lots:
+            hit_m_end = _lookup_valid_step(mk_age, mk_bid, mk_ask, t_end_ms + mk_delay, t0_ms, step_ms, max_age_steps, max_rec_steps)
+            hit_h_end = _lookup_valid_step(hd_age, hd_bid, hd_ask, t_end_ms + hd_tk_delay, t0_ms, step_ms, max_age_steps, max_rec_steps)
+            if hit_m_end is not None and hit_h_end is not None:
+                jm, m_exit_ms = hit_m_end
+                jh, h_exit_ms = hit_h_end
+                m_exit_ms = min(m_exit_ms, t_end_ms + max(mk_delay, hd_tk_delay))
+                h_exit_ms = min(h_exit_ms, t_end_ms + max(mk_delay, hd_tk_delay))
+                tot_qty = sum(float(l["qty"]) for l in lots)
+                ldir = int(lots[0]["dir"])
+                exit_side = -ldir
+                mp_end = float(mk_ask[jm] if exit_side == 1 else mk_bid[jm])
+                hp_end = float(hd_bid[jh] if exit_side == 1 else hd_ask[jh])
+                msz_end = float(mk_asz[jm] if exit_side == 1 else mk_bsz[jm])
+                hsz_end = float(hd_bsz[jh] if exit_side == 1 else hd_asz[jh])
+                sw_m, cl_m = _depth_sweep_cost(tot_qty * mp_end, mp_end * msz_end, params.depth_impact_bps)
+                sw_h, cl_h = _depth_sweep_cost(tot_qty * hp_end, hp_end * hsz_end, params.depth_impact_bps)
+                if cl_m or cl_h:
+                    depth_clipped_exits += 1
+                depth_slip_usd += sw_m + sw_h
+                drain_fees = tot_qty * mp_end * mk_tk_fee * 1e-4 + tot_qty * hp_end * hd_tk_fee * 1e-4
+                fees_usd += drain_fees
+                drain_fx_exit_unit = (tot_qty * mp_end) * 1e-4
+                drain_fx = drain_fx_exit_unit * fx_drag_bps if fx_drag_bps > 0.0 else 0.0
+                fx_drag_usd += drain_fx
+                fx_drag_unit_usd += drain_fx_exit_unit
+                drain_fx_unit_usd += drain_fx_exit_unit
+
+                drain_gross = 0.0
+                drain_entry_costs = 0.0
+                drain_funding = 0.0
+                for lot in lots:
+                    dq = float(lot["qty"])
+                    d_gross = int(lot["dir"]) * dq * ((mp_end - float(lot["qp"])) + (float(lot["hp"]) - hp_end))
                     d_ent = float(lot["mk_fee"]) + float(lot["hd_fee"]) + float(lot["fx"])
-                    residual_mtm_pnl += d_gross - d_ent
-                    residual_fx_unit_usd += float(lot["fx_unit"])
+                    drain_fx_unit_usd += float(lot["fx_unit"])
+                    f_mk, f_hd, pays = _settle_lot_funding(
+                        lot_dir=int(lot["dir"]),
+                        qty_base=dq,
+                        mk_fill_ms=int(lot["mk_ms"]),
+                        hd_fill_ms=int(lot["hd_ms"]),
+                        mk_exit_ms=m_exit_ms,
+                        hd_exit_ms=h_exit_ms,
+                        mk_funding=mk_fund_map,
+                        hd_funding=hd_fund_map,
+                        mk_hours=mk_hours,
+                        hd_hours=hd_hours,
+                        mk_bid=mk_bid,
+                        mk_ask=mk_ask,
+                        hd_bid=hd_bid,
+                        hd_ask=hd_ask,
+                        t0_ms=t0_ms,
+                        step_ms=step_ms,
+                    )
+                    funding_leg_mk_usd += f_mk
+                    funding_leg_hd_usd += f_hd
+                    funding_payments += pays
+                    hold_mins.append(max(0.0, (m_exit_ms - int(lot["mk_ms"])) / 60_000.0))
+                    drain_gross += d_gross
+                    drain_entry_costs += d_ent
+                    drain_funding += f_mk + f_hd
 
-    realized_only = intraday_realized_pnl + terminal_drain_pnl
-    mtm_incl_residual = realized_only + residual_mtm_pnl
-    funding_cash = funding_leg_mk_usd + funding_leg_hd_usd
+                terminal_drain_pnl = drain_gross + drain_funding - drain_entry_costs - drain_fees - drain_fx - (sw_m + sw_h)
+            else:
+                terminal_flat = False
+                m_mid = 0.5 * (float(mk_bid[end_k]) + float(mk_ask[end_k]))
+                h_mid = 0.5 * (float(hd_bid[end_k]) + float(hd_ask[end_k]))
+                for lot in lots:
+                    dq = float(lot["qty"])
+                    terminal_residual_notl += dq * float(lot["qp"])
+                    if m_mid > 0.0 and h_mid > 0.0 and math.isfinite(m_mid) and math.isfinite(h_mid):
+                        d_gross = int(lot["dir"]) * dq * ((m_mid - float(lot["qp"])) + (float(lot["hp"]) - h_mid))
+                        d_ent = float(lot["mk_fee"]) + float(lot["hd_fee"]) + float(lot["fx"])
+                        residual_mtm_pnl += d_gross - d_ent
+                        residual_fx_unit_usd += float(lot["fx_unit"])
 
-    gate_m = rate_limit_gate.metrics() if rate_limit_gate is not None else pressure_tracker.metrics()
-    out: dict[str, Any] = {
-        "fills": fills,
-        "maker_filled_notional_usd": round(maker_filled_notl, 2),
-        "hedged_notional_usd": round(hedged_notl_tot, 2),
-        "orphan_events": orphan_events,
-        "orphan_notional_usd": round(orphan_notl_tot, 2),
-        "orphan_unwind_rate": round(orphan_notl_tot / maker_filled_notl, 6) if maker_filled_notl > 0.0 else 0.0,
-        "orphan_unwind_pnl_usd": round(orphan_unwind_pnl, 4),
-        "orphan_unwind_cost_usd": round(orphan_unwind_cost, 4),
-        "hedge_passive_fills": hedge_passive_fills,
-        "hedge_taker_fallbacks": hedge_taker_fallbacks,
-        "depth_clipped_entries": depth_clipped_entries,
-        "depth_clipped_exits": depth_clipped_exits,
-        "blocked_toxic": blocked_toxic,
-        "blocked_drift": blocked_drift,
-        "blocked_l1_thin": blocked_l1_thin,
-        "fees_usd": round(fees_usd, 4),
-        "fx_drag_usd": round(fx_drag_usd, 4),
-        "fx_drag_unit_usd": round(fx_drag_unit_usd, 6),
-        "intraday_fx_unit_usd": round(intraday_fx_unit_usd, 6),
-        "drain_fx_unit_usd": round(drain_fx_unit_usd, 6),
-        "residual_fx_unit_usd": round(residual_fx_unit_usd, 6),
-        "depth_slip_usd": round(depth_slip_usd, 4),
-        "funding_leg_mk_usd": round(funding_leg_mk_usd, 4),
-        "funding_leg_hd_usd": round(funding_leg_hd_usd, 4),
-        "funding_cash_usd": round(funding_cash, 4),
-        "funding_payments": funding_payments,
-        "intraday_realized_pnl_usd": round(intraday_realized_pnl, 4),
-        "terminal_drain_pnl_usd": round(terminal_drain_pnl, 4),
-        "realized_only_pnl_usd": round(realized_only, 4),
-        "mtm_incl_residual_pnl_usd": round(mtm_incl_residual, 4),
-        "terminal_flat": terminal_flat,
-        "terminal_residual_notional_usd": round(terminal_residual_notl, 4),
-        "peak_gross_notional_usd": round(peak_gross_notl, 2),
-        "mean_hold_min": round(sum(hold_mins) / len(hold_mins), 2) if hold_mins else 0.0,
-        "mean_effective_e0_bps": round(sum(eff_edges) / len(eff_edges), 3) if eff_edges else params.e0_bps,
-        "reprice_count": reprice_count,
-        "modify_count": modify_count,
-        "cancel_count": cancel_count,
-        "orders_placed": orders_placed,
-        "open_rejected": open_rejected,
-        "cancel_rejected": cancel_rejected,
-        "modify_rejected": modify_rejected,
-        "reduce_ioc_rejected": reduce_ioc_rejected,
-        "soft_cooldown_blocks": soft_cooldown_blocks,
-        "hard_cooldown_blocks": hard_cooldown_blocks,
-        "halted_by_429": int(gate_m.get("halted", False)),
-        "max_rolling_60s_requests": int(gate_m.get("max_rolling_60s_requests", 0)),
-        "minutes_over_40": int(gate_m.get("minutes_over_40", 0)),
-        "minutes_over_45": int(gate_m.get("minutes_over_45", 0)),
-        "minutes_over_60": int(gate_m.get("minutes_over_60", 0)),
-    }
-    if record_trades:
-        out["trade_events"] = trade_events
-    return out
+        realized_only = intraday_realized_pnl + terminal_drain_pnl
+        mtm_incl_residual = realized_only + residual_mtm_pnl
+        funding_cash = funding_leg_mk_usd + funding_leg_hd_usd
+        gate_m = rate_limit_gate.metrics() if rate_limit_gate is not None else pressure_tracker.metrics()
+        out_l: dict[str, Any] = {
+            "fills": fills,
+            "maker_filled_notional_usd": round(maker_filled_notl, 2),
+            "hedged_notional_usd": round(hedged_notl_tot, 2),
+            "orphan_events": orphan_events,
+            "orphan_notional_usd": round(orphan_notl_tot, 2),
+            "orphan_unwind_rate": round(orphan_notl_tot / maker_filled_notl, 6) if maker_filled_notl > 0.0 else 0.0,
+            "orphan_unwind_pnl_usd": round(orphan_unwind_pnl, 4),
+            "orphan_unwind_cost_usd": round(orphan_unwind_cost, 4),
+            "hedge_passive_fills": hedge_passive_fills,
+            "hedge_taker_fallbacks": hedge_taker_fallbacks,
+            "depth_clipped_entries": depth_clipped_entries,
+            "depth_clipped_exits": depth_clipped_exits,
+            "blocked_toxic": blocked_toxic,
+            "blocked_drift": blocked_drift,
+            "blocked_l1_thin": blocked_l1_thin,
+            "fees_usd": round(fees_usd, 4),
+            "fx_drag_usd": round(fx_drag_usd, 4),
+            "fx_drag_unit_usd": round(fx_drag_unit_usd, 6),
+            "intraday_fx_unit_usd": round(intraday_fx_unit_usd, 6),
+            "drain_fx_unit_usd": round(drain_fx_unit_usd, 6),
+            "residual_fx_unit_usd": round(residual_fx_unit_usd, 6),
+            "depth_slip_usd": round(depth_slip_usd, 4),
+            "funding_leg_mk_usd": round(funding_leg_mk_usd, 4),
+            "funding_leg_hd_usd": round(funding_leg_hd_usd, 4),
+            "funding_cash_usd": round(funding_cash, 4),
+            "funding_payments": funding_payments,
+            "intraday_realized_pnl_usd": round(intraday_realized_pnl, 4),
+            "terminal_drain_pnl_usd": round(terminal_drain_pnl, 4),
+            "realized_only_pnl_usd": round(realized_only, 4),
+            "mtm_incl_residual_pnl_usd": round(mtm_incl_residual, 4),
+            "terminal_flat": terminal_flat,
+            "terminal_residual_notional_usd": round(terminal_residual_notl, 4),
+            "peak_gross_notional_usd": round(peak_gross_notl, 2),
+            "mean_hold_min": round(sum(hold_mins) / len(hold_mins), 2) if hold_mins else 0.0,
+            "mean_effective_e0_bps": round(sum(eff_edges) / len(eff_edges), 3) if eff_edges else params.e0_bps,
+            "reprice_count": reprice_count,
+            "modify_count": modify_count,
+            "cancel_count": cancel_count,
+            "orders_placed": orders_placed,
+            "open_rejected": open_rejected,
+            "cancel_rejected": cancel_rejected,
+            "modify_rejected": modify_rejected,
+            "reduce_ioc_rejected": reduce_ioc_rejected,
+            "soft_cooldown_blocks": soft_cooldown_blocks,
+            "hard_cooldown_blocks": hard_cooldown_blocks,
+            "halted_by_429": int(gate_m.get("halted", False)),
+            "max_rolling_60s_requests": int(gate_m.get("max_rolling_60s_requests", 0)),
+            "minutes_over_40": int(gate_m.get("minutes_over_40", 0)),
+            "minutes_over_45": int(gate_m.get("minutes_over_45", 0)),
+            "minutes_over_60": int(gate_m.get("minutes_over_60", 0)),
+        }
+        if record_trades:
+            out_l["trade_events"] = trade_events
+        return out_l
+
+    return {"legacy_run": _run_legacy_all}
+
+
+def simulate_ws_basis_arb(**kwargs: Any) -> dict[str, Any]:
+    """Causal P0-clean simulation for Flipped-Role & Benchmark WS Basis Arbitrage."""
+    runner = _build_ws_basis_lifecycle_runner(**kwargs)
+    if "legacy_run" in runner:
+        return runner["legacy_run"]()
+    for _, k in runner["t_steps"]:
+        runner["step"](k)
+    return runner["finalize"]()
 
 
 def discover_w01_w27_campaigns(
@@ -2550,12 +2843,19 @@ def run_wp_r_b0_on_streams(
         halted_429 = 0
         for w_map in win_list:
             shared_gate = TieredRateLimitGate.from_tier(tier_name) if (tier_name and per_symbol_limits is None) else None
+            runners: dict[str, dict[str, Any]] = {}
+            sym_meta: dict[str, dict[str, Any]] = {}
+            per_sym_gates: dict[str, TieredRateLimitGate] = {}
+            timeline: list[tuple[int, int, str, int | None]] = []
+
             for sym in sorted(w_map):
                 if per_symbol_limits is not None and sym not in per_symbol_limits:
                     continue
                 d = w_map[sym]
                 gate = TieredRateLimitGate(per_symbol_limits[sym]) if per_symbol_limits is not None else shared_gate
-                res = simulate_ws_basis_arb(
+                if gate is not None:
+                    per_sym_gates[sym] = gate
+                runner = _build_ws_basis_lifecycle_runner(
                     arcus_bid=d["a_bid"],
                     arcus_ask=d["a_ask"],
                     arcus_bsz=d["a_bsz"],
@@ -2589,16 +2889,38 @@ def run_wp_r_b0_on_streams(
                     maker_modify_delay_ms=int(ht_meta["modify_delay_ms"]),
                     rate_limit_gate=gate,
                 )
-                res["window"] = d.get("window", "w")
-                res["window_num"] = int(d.get("window_num", 1))
-                res["symbol"] = sym
-                runs.append(res)
-                if gate is not None:
-                    gm = gate.metrics()
-                    max_rpm = max(max_rpm, int(gm["max_rolling_60s_requests"]))
-                    halted_429 += int(gm["halt_count"])
+                runners[sym] = runner
+                sym_meta[sym] = d
+                for t_cur, k in runner["t_steps"]:
+                    timeline.append((t_cur, 0, sym, k))
+                timeline.append((int(runner["t_end_ms"]), 1, sym, None))
+
+            # Strictly monotone chronological stepping across all symbols in the window
+            timeline.sort(key=lambda item: (item[0], item[1], item[2]))
+            for _, phase, sym, k in timeline:
+                if phase == 0:
+                    assert k is not None
+                    runners[sym]["step"](k)
                 else:
-                    max_rpm = max(max_rpm, int(res.get("max_rolling_60s_requests", 0)))
+                    res = runners[sym]["finalize"]()
+                    d = sym_meta[sym]
+                    res["window"] = d.get("window", "w")
+                    res["window_num"] = int(d.get("window_num", 1))
+                    res["symbol"] = sym
+                    runs.append(res)
+                    if shared_gate is None:
+                        gate = per_sym_gates.get(sym)
+                        if gate is not None:
+                            gm = gate.metrics()
+                            max_rpm = max(max_rpm, int(gm["max_rolling_60s_requests"]))
+                            halted_429 += int(gm["halt_count"])
+                        else:
+                            max_rpm = max(max_rpm, int(res.get("max_rolling_60s_requests", 0)))
+
+            if shared_gate is not None:
+                gm = shared_gate.metrics()
+                max_rpm = max(max_rpm, int(gm["max_rolling_60s_requests"]))
+                halted_429 += int(gm["halt_count"])
         agg = _aggregate_window_runs(runs)
         agg["reprice_count"] = sum(int(r.get("reprice_count", 0)) for r in runs)
         agg["modify_count"] = sum(int(r.get("modify_count", 0)) for r in runs)
