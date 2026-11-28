@@ -194,6 +194,215 @@ impl EquityBasis {
     }
 }
 
+/// Read-only (`chmod 0444`) hard-cap policy enforced fail-closed at startup and runtime.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct HardCapPolicy {
+    pub max_order_usd: f64,
+    pub max_position_usd: f64,
+    pub max_total_notional_usd: f64,
+    pub max_daily_loss_pct: f64,
+    pub equity_weight: f64,
+}
+
+impl HardCapPolicy {
+    /// Load and validate a hard-cap JSON/TOML policy file, refusing any file that is not
+    /// strictly read-only (`mode & 0o222 == 0`, e.g., `chmod 0444`).
+    pub(super) fn load_readonly(path: &Path) -> Result<Self> {
+        let meta = fs::metadata(path)
+            .with_context(|| format!("failed to stat hard-cap file {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o222 != 0 {
+                bail!(
+                    "hard-cap file {} must be read-only (chmod 0444, no write bits), found mode {mode:04o}",
+                    path.display()
+                );
+            }
+        }
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read hard-cap file {}", path.display()))?;
+        let parsed: Self = if raw.trim_start().starts_with('{') {
+            serde_json::from_str(&raw)
+                .with_context(|| format!("invalid JSON hard-cap file {}", path.display()))?
+        } else {
+            toml::from_str(&raw)
+                .with_context(|| format!("invalid TOML hard-cap file {}", path.display()))?
+        };
+        if !parsed.max_order_usd.is_finite()
+            || parsed.max_order_usd <= 0.0
+            || !parsed.max_position_usd.is_finite()
+            || parsed.max_position_usd <= 0.0
+            || !parsed.max_total_notional_usd.is_finite()
+            || parsed.max_total_notional_usd <= 0.0
+            || !parsed.max_daily_loss_pct.is_finite()
+            || parsed.max_daily_loss_pct <= 0.0
+            || parsed.max_daily_loss_pct > 1.0
+            || !parsed.equity_weight.is_finite()
+            || parsed.equity_weight < 0.0
+        {
+            bail!(
+                "invalid non-positive or non-finite values in hard-cap file {}",
+                path.display()
+            );
+        }
+        Ok(parsed)
+    }
+}
+
+/// Compute RTS 6 dynamic equity cap:
+/// `MaxNotional = weight * min(Equity_A - Buffer_A, Equity_B - Buffer_B) * leverage`.
+/// `weight <= 0.0` yields `0.0` (exit-only mode).
+pub(super) fn compute_dynamic_max_notional_usd(
+    weight: f64,
+    equity_a_usd: f64,
+    buffer_a_usd: f64,
+    equity_b_usd: f64,
+    buffer_b_usd: f64,
+    leverage: f64,
+) -> f64 {
+    if !weight.is_finite()
+        || weight <= 0.0
+        || !leverage.is_finite()
+        || leverage <= 0.0
+        || !equity_a_usd.is_finite()
+        || !equity_b_usd.is_finite()
+    {
+        return 0.0;
+    }
+    let eff_a = (equity_a_usd - buffer_a_usd.max(0.0)).max(0.0);
+    let eff_b = (equity_b_usd - buffer_b_usd.max(0.0)).max(0.0);
+    weight * eff_a.min(eff_b) * leverage
+}
+
+/// Classification separating transient rate-limit/outage halts (auto-resumable) from
+/// risk/limit breaches (requiring explicit manual operator unlock).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum HaltClassification {
+    AutoResumeTransient { backoff_ms: u64, reason: String },
+    ManualUnlockRequired { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StickyHaltRecord {
+    halted_at_ms: i64,
+    reason: String,
+    unlocked: bool,
+}
+
+/// Sticky RTS 6 halt gate persisting manual-unlock halts across restarts while allowing
+/// transient 429 / outage events to auto-resume after backoff.
+#[derive(Debug, Clone)]
+pub(super) struct PersistentHaltGate {
+    state_path: Option<std::path::PathBuf>,
+    sticky_reason: Option<String>,
+    transient_resume_at_ms: Option<i64>,
+}
+
+impl PersistentHaltGate {
+    pub(super) fn open(state_path: Option<std::path::PathBuf>) -> Result<Self> {
+        let mut sticky_reason = None;
+        if let Some(ref path) = state_path
+            && path.exists()
+        {
+            let raw = fs::read_to_string(path)
+                .with_context(|| format!("failed reading halt state {}", path.display()))?;
+            let rec: StickyHaltRecord = serde_json::from_str(&raw)
+                .with_context(|| format!("corrupt halt state {}", path.display()))?;
+            if !rec.unlocked {
+                sticky_reason = Some(rec.reason);
+            }
+        }
+        Ok(Self {
+            state_path,
+            sticky_reason,
+            transient_resume_at_ms: None,
+        })
+    }
+
+    pub(super) fn classify_error(err_msg: &str) -> HaltClassification {
+        let lower = err_msg.to_ascii_lowercase();
+        if lower.contains("429")
+            || lower.contains("rate limit")
+            || lower.contains("too many requests")
+            || lower.contains("timeout")
+            || lower.contains("temporarily unavailable")
+            || lower.contains("503")
+            || lower.contains("connection reset")
+        {
+            HaltClassification::AutoResumeTransient {
+                backoff_ms: 5_000,
+                reason: err_msg.to_string(),
+            }
+        } else {
+            HaltClassification::ManualUnlockRequired {
+                reason: err_msg.to_string(),
+            }
+        }
+    }
+
+    pub(super) fn record_halt(&mut self, now_ms: i64, class: HaltClassification) -> Result<()> {
+        match class {
+            HaltClassification::AutoResumeTransient { backoff_ms, .. } => {
+                let resume_at = now_ms.saturating_add(backoff_ms as i64);
+                self.transient_resume_at_ms = Some(
+                    self.transient_resume_at_ms
+                        .map_or(resume_at, |prev| prev.max(resume_at)),
+                );
+                Ok(())
+            }
+            HaltClassification::ManualUnlockRequired { reason } => {
+                self.sticky_reason = Some(reason.clone());
+                if let Some(ref path) = self.state_path {
+                    if let Some(parent) = path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    let rec = StickyHaltRecord {
+                        halted_at_ms: now_ms,
+                        reason,
+                        unlocked: false,
+                    };
+                    fs::write(path, serde_json::to_string_pretty(&rec)?)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Clear transient backoff once time passes; sticky manual-unlock halts refuse to auto-resume.
+    pub(super) fn can_resume(&mut self, now_ms: i64) -> std::result::Result<(), String> {
+        if let Some(ref reason) = self.sticky_reason {
+            return Err(format!("manual_unlock_required: {reason}"));
+        }
+        if let Some(until) = self.transient_resume_at_ms {
+            if now_ms < until {
+                return Err(format!("transient_backoff_until_{until}"));
+            }
+            self.transient_resume_at_ms = None;
+        }
+        Ok(())
+    }
+
+    /// Explicit operator unlock (never called automatically by runtime).
+    #[allow(dead_code)]
+    pub(super) fn manual_unlock(&mut self) -> Result<()> {
+        self.sticky_reason = None;
+        if let Some(ref path) = self.state_path
+            && path.exists()
+        {
+            let rec = StickyHaltRecord {
+                halted_at_ms: 0,
+                reason: "operator_unlocked".to_string(),
+                unlocked: true,
+            };
+            fs::write(path, serde_json::to_string_pretty(&rec)?)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,6 +563,68 @@ mod tests {
         assert!((eq_after - 455.0).abs() < 1e-9);
         assert!(guard.check(eq_after, 1).is_err());
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wp3_rts6_readonly_hard_cap_dynamic_equity_cap_and_sticky_halt_gate() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&root).unwrap();
+        let cap_path = root.join("hard_cap.json");
+        fs::write(
+            &cap_path,
+            r#"{"max_order_usd":250.0,"max_position_usd":1000.0,"max_total_notional_usd":2000.0,"max_daily_loss_pct":0.04,"equity_weight":0.5}"#,
+        )
+        .unwrap();
+
+        // Writable file must fail closed!
+        assert!(HardCapPolicy::load_readonly(&cap_path).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cap_path, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        let cap = HardCapPolicy::load_readonly(&cap_path).unwrap();
+        assert_eq!(cap.max_position_usd, 1000.0);
+
+        // Dynamic equity cap: weight * min(Eq_A - Buf_A, Eq_B - Buf_B) * leverage
+        let dyn_cap = compute_dynamic_max_notional_usd(0.5, 1_200.0, 200.0, 900.0, 100.0, 2.0);
+        // min(1000, 800) = 800 * 0.5 * 2.0 = 800
+        assert!((dyn_cap - 800.0).abs() < 1e-9);
+        assert_eq!(
+            compute_dynamic_max_notional_usd(0.0, 1_200.0, 200.0, 900.0, 100.0, 2.0),
+            0.0
+        );
+
+        // Auto-resume transient vs manual-unlock sticky halt across restart
+        let halt_path = root.join("halt.json");
+        let mut gate = PersistentHaltGate::open(Some(halt_path.clone())).unwrap();
+        let t_class = PersistentHaltGate::classify_error("HTTP 429 too many requests");
+        assert!(matches!(
+            t_class,
+            HaltClassification::AutoResumeTransient { .. }
+        ));
+        gate.record_halt(10_000, t_class).unwrap();
+        assert!(gate.can_resume(11_000).is_err());
+        assert!(gate.can_resume(16_000).is_ok());
+
+        let m_class = PersistentHaltGate::classify_error("daily_loss_limit_breached");
+        assert!(matches!(
+            m_class,
+            HaltClassification::ManualUnlockRequired { .. }
+        ));
+        gate.record_halt(20_000, m_class).unwrap();
+        // Simulated restart reloads sticky halt and refuses auto-resume
+        let mut reopened = PersistentHaltGate::open(Some(halt_path.clone())).unwrap();
+        assert!(reopened.can_resume(99_999_999).is_err());
+        reopened.manual_unlock().unwrap();
+        assert!(reopened.can_resume(100_000_000).is_ok());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&cap_path, fs::Permissions::from_mode(0o644));
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -128,6 +128,15 @@ fn default_hl_exit_fee_bps() -> f64 {
 fn default_take_fraction() -> f64 {
     0.5
 }
+fn default_equity_weight() -> f64 {
+    1.0
+}
+fn default_leverage() -> f64 {
+    1.0
+}
+fn default_max_mtm_drawdown_pct() -> f64 {
+    0.03
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -279,6 +288,45 @@ pub struct ArcusXyzBasisConfig {
     pub funding_settlement: FundingSettlementConfig,
     #[serde(default)]
     pub latency_budget: LatencyBudgetConfig,
+    /// Enable WP3 slow-band mean-reversion entry gating (`false` preserves legacy test fixtures).
+    #[serde(default)]
+    pub slow_band_enabled: bool,
+    /// WP3 slow-band rolling median, OU, and Leung-Li parameters.
+    #[serde(default)]
+    pub slow_band: crate::strategy::slow_band::SlowBandConfig,
+    /// Enable WP3 3-gate staleness & asymmetric pause checks (`false` preserves legacy test fixtures).
+    #[serde(default)]
+    pub scan_gates_enabled: bool,
+    /// WP3 scan staleness & asymmetric pause parameters.
+    #[serde(default)]
+    pub scan_gates: crate::strategy::scan_gates::ScanGateConfig,
+    /// WP3 P&L-bounded single-leg recovery & hedge-leg fee ordering config.
+    #[serde(default)]
+    pub oneleg_recovery: crate::strategy::oneleg::OneLegRecoveryConfig,
+    /// Optional minimum preserved net margin (bps) enforced via binary search on normal exits (`0.0` disables).
+    #[serde(default)]
+    pub min_protective_close_margin_bps: f64,
+    /// Maximum MTM equity drawdown fraction before tripping sticky halt (`default 0.03`).
+    #[serde(default = "default_max_mtm_drawdown_pct")]
+    pub max_mtm_equity_drawdown_pct: f64,
+    /// Optional read-only (`chmod 0444`) hard-cap file path enforced by live/canary runtime.
+    #[serde(default)]
+    pub hard_cap_file_path: Option<PathBuf>,
+    /// Optional sticky manual-unlock halt state path enforced by RTS 6 runtime.
+    #[serde(default)]
+    pub halt_state_path: Option<PathBuf>,
+    /// Dynamic equity allocation weight (`0.0` enforces exit-only mode).
+    #[serde(default = "default_equity_weight")]
+    pub equity_weight: f64,
+    /// Reserved equity buffer on Arcus (USD) deducted before scaling dynamic max notional.
+    #[serde(default)]
+    pub equity_buffer_arcus_usd: f64,
+    /// Reserved equity buffer on Hyperliquid (USD) deducted before scaling dynamic max notional.
+    #[serde(default)]
+    pub equity_buffer_hl_usd: f64,
+    /// Dynamic leverage multiplier for `MaxNotional = weight * min(Eq_A - Buf_A, Eq_B - Buf_B) * leverage`.
+    #[serde(default = "default_leverage")]
+    pub leverage: f64,
     pub journal_path: PathBuf,
     pub daily_loss_state_path: PathBuf,
 }
@@ -994,23 +1042,116 @@ pub struct ArcusXyzBasisEngine {
     config: ArcusXyzBasisConfig,
     constraints: VenueOrderConstraints,
     core: BasisCoreEngine,
+    slow_band: crate::strategy::slow_band::SlowBandTracker,
+    scan_gates: crate::strategy::scan_gates::ScanGateEvaluator,
+    lot_book: crate::strategy::lots::LotBook,
+    corp_action: Option<crate::strategy::slow_band::CorporateActionGuard>,
+    mtm_stop: Option<crate::strategy::slow_band::MtmEquityStopLoss>,
     pub counters: BasisEngineCounters,
 }
 
 impl ArcusXyzBasisEngine {
     pub fn new(config: ArcusXyzBasisConfig) -> Result<Self> {
         config.validate()?;
+        ensure!(
+            config.equity_weight.is_finite() && config.equity_weight >= 0.0,
+            "equity_weight must be >= 0"
+        );
+        ensure!(
+            config.leverage.is_finite() && config.leverage >= 0.0,
+            "leverage must be >= 0"
+        );
+        ensure!(
+            config.max_mtm_equity_drawdown_pct.is_finite()
+                && config.max_mtm_equity_drawdown_pct >= 0.0,
+            "max_mtm_equity_drawdown_pct must be >= 0"
+        );
         let constraints = VenueOrderConstraints::default();
         let core = BasisCoreEngine::new(
             config.to_basis_core_config(),
             constraints.to_basis_leg_constraints(),
         )?;
+        let slow_band = crate::strategy::slow_band::SlowBandTracker::new(config.slow_band.clone());
+        let scan_gates =
+            crate::strategy::scan_gates::ScanGateEvaluator::new(config.scan_gates.clone());
+        let mtm_stop = (config.allocated_capital_usd > 0.0).then(|| {
+            crate::strategy::slow_band::MtmEquityStopLoss::new(
+                config.allocated_capital_usd,
+                config.max_mtm_equity_drawdown_pct,
+                0.0,
+            )
+        });
         Ok(Self {
             config,
             constraints,
             core,
+            slow_band,
+            scan_gates,
+            lot_book: crate::strategy::lots::LotBook::default(),
+            corp_action: None,
+            mtm_stop,
             counters: BasisEngineCounters::default(),
         })
+    }
+
+    pub fn config(&self) -> &ArcusXyzBasisConfig {
+        &self.config
+    }
+
+    pub fn slow_band(&self) -> &crate::strategy::slow_band::SlowBandTracker {
+        &self.slow_band
+    }
+
+    pub fn scan_gates(&self) -> &crate::strategy::scan_gates::ScanGateEvaluator {
+        &self.scan_gates
+    }
+
+    pub fn lot_book(&self) -> &crate::strategy::lots::LotBook {
+        &self.lot_book
+    }
+
+    pub fn lot_book_mut(&mut self) -> &mut crate::strategy::lots::LotBook {
+        &mut self.lot_book
+    }
+
+    pub fn record_hedge_miss(&mut self, now_ms: i64) {
+        self.scan_gates.record_hedge_miss(now_ms);
+    }
+
+    pub fn set_corporate_action(
+        &mut self,
+        guard: Option<crate::strategy::slow_band::CorporateActionGuard>,
+    ) {
+        self.corp_action = guard;
+    }
+
+    pub fn update_mtm_equity(&mut self, total_mtm_equity_usd: f64) -> bool {
+        let stop = self.mtm_stop.get_or_insert_with(|| {
+            crate::strategy::slow_band::MtmEquityStopLoss::new(
+                self.config.allocated_capital_usd.max(total_mtm_equity_usd),
+                self.config.max_mtm_equity_drawdown_pct,
+                0.0,
+            )
+        });
+        stop.update_total_equity(total_mtm_equity_usd)
+    }
+
+    pub fn select_leg_plan(
+        &self,
+        direction_arcus_buy: bool,
+    ) -> crate::strategy::oneleg::LegOrderPlan {
+        crate::strategy::oneleg::select_first_and_hedge_legs(
+            direction_arcus_buy,
+            self.config
+                .arcus_entry_fee_bps
+                .max(self.config.arcus_exit_fee_bps),
+            self.config
+                .hl_entry_fee_bps
+                .max(self.config.hl_exit_fee_bps),
+            self.config
+                .oneleg_recovery
+                .prefer_avoid_arcus_taker_on_hedge,
+        )
     }
 
     fn sync_counters(&mut self) {
@@ -1143,23 +1284,116 @@ impl ArcusXyzBasisEngine {
         regime: SessionRegime,
         ctx: BasisMarketContext<'_>,
     ) -> BasisAction {
-        let _ = &self.config;
         let (p_book, h_book) = to_normalized_pair(arc, xyz, xyz_rx_ms);
+        let p_mid = (p_book.bid_px + p_book.ask_px) / Decimal::TWO;
+        let h_mid = (h_book.bid_px + h_book.ask_px) / Decimal::TWO;
+        let h_mid_f64 = h_mid.to_f64().unwrap_or(0.0);
+        let raw_mid_basis_bps = if p_mid > Decimal::ZERO && h_mid > Decimal::ZERO {
+            ((h_mid - p_mid) / p_mid).to_f64().unwrap_or(0.0) * 10_000.0
+        } else {
+            0.0
+        };
+        self.scan_gates.on_hedge_tick(xyz_rx_ms as i64, h_mid_f64);
+        self.slow_band
+            .observe(now_ms as i64, raw_mid_basis_bps, regime);
+
+        let sb_decision = self.slow_band.evaluate(
+            now_ms as i64,
+            raw_mid_basis_bps,
+            regime,
+            self.corp_action.as_ref(),
+            self.mtm_stop.as_ref(),
+        );
+        if sb_decision.force_flat {
+            let reason = if self.mtm_stop.as_ref().is_some_and(|m| m.breached) {
+                "mtm_equity_stop_loss"
+            } else {
+                "corporate_action_force_flat"
+            };
+            if self.core.inv_primary().abs() > Decimal::ZERO
+                || self.core.inv_hedge().abs() > Decimal::ZERO
+            {
+                return BasisAction::HaltAndFlatten {
+                    net_delta_base: (self.core.inv_primary() + self.core.inv_hedge())
+                        .to_f64()
+                        .unwrap_or(0.0),
+                    elapsed_ms: 0,
+                    reason: reason.to_string(),
+                };
+            }
+            return BasisAction::Hold { reason };
+        }
+
+        let mut wp3_open_block: Option<&'static str> = None;
+        if self.config.equity_weight <= 0.0 {
+            wp3_open_block = Some("equity_weight_zero_exit_only");
+        }
+        if self.config.scan_gates_enabled {
+            let scan_status = self.scan_gates.evaluate(
+                now_ms as i64,
+                Some(p_book.source_ms as i64),
+                p_book.receipt_ms as i64,
+                Some(h_book.source_ms as i64),
+                h_book.receipt_ms as i64,
+            );
+            if !scan_status.allows_exit {
+                let reason = match scan_status.reason.as_deref() {
+                    Some("scan_gate_hedge_quiet") => "scan_gate_hedge_quiet",
+                    Some("scan_gate_age_plus_arrival_latency") => {
+                        "scan_gate_age_plus_arrival_latency"
+                    }
+                    _ => "scan_gate_exit_stale",
+                };
+                return BasisAction::Hold { reason };
+            }
+            if !scan_status.allows_open && wp3_open_block.is_none() {
+                wp3_open_block = Some(match scan_status.reason.as_deref() {
+                    Some("scan_gate_io_momentum") => "scan_gate_io_momentum",
+                    Some("hedge_misses_threshold") | Some("hedge_60s_move_exceeded") => {
+                        "scan_gate_asymmetric_open_pause"
+                    }
+                    _ => "scan_gate_blocked",
+                });
+            }
+        }
+        if self.config.slow_band_enabled && !sb_decision.allows_open && wp3_open_block.is_none() {
+            wp3_open_block = Some(match sb_decision.reason.as_str() {
+                "slow_band_warmup_exit_only" => "slow_band_warmup_exit_only",
+                "ou_kappa_too_slow" => "ou_kappa_too_slow",
+                "ou_not_stationary" => "ou_not_stationary",
+                "ou_s_score_below_entry" => "ou_s_score_below_entry",
+                "within_regime_bandwidth" => "within_regime_bandwidth",
+                r if r.starts_with("corporate_action_open_halted") => {
+                    "corporate_action_open_halted"
+                }
+                _ => "slow_band_blocked",
+            });
+        }
+
+        let effective_lease_ok = cancel_lease_ok && wp3_open_block.is_none();
         let core_action = self.core.on_books_with_context(
             now_ms,
             &p_book,
             &h_book,
             daily_loss,
-            cancel_lease_ok,
+            effective_lease_ok,
             reference_oracle_px,
             regime,
             ctx,
         );
         self.sync_counters();
         match core_action {
-            BasisCoreAction::Hold { reason } => BasisAction::Hold {
-                reason: translate_core_reason(reason),
-            },
+            BasisCoreAction::Hold { reason } => {
+                if reason == "primary_lease_required" && cancel_lease_ok {
+                    BasisAction::Hold {
+                        reason: wp3_open_block.unwrap_or("wp3_gate_blocked"),
+                    }
+                } else {
+                    BasisAction::Hold {
+                        reason: translate_core_reason(reason),
+                    }
+                }
+            }
             BasisCoreAction::HaltAndFlatten {
                 net_delta_base,
                 elapsed_ms,
@@ -1193,17 +1427,59 @@ impl ArcusXyzBasisEngine {
             },
             BasisCoreAction::ExitPairIoc {
                 direction_primary_buy,
-                qty,
-                primary_limit_px,
+                mut qty,
+                mut primary_limit_px,
                 hedge_limit_px,
                 timed_out,
-            } => BasisAction::ExitPairIoc {
-                direction_arcus_buy: direction_primary_buy,
-                qty,
-                arcus_limit_px: primary_limit_px,
-                xyz_limit_px: hedge_limit_px,
-                timed_out,
-            },
+            } => {
+                if !timed_out && self.config.min_protective_close_margin_bps > 0.0 {
+                    let levels = if direction_primary_buy {
+                        &p_book.asks
+                    } else {
+                        &p_book.bids
+                    };
+                    let hedge_touch = if direction_primary_buy {
+                        h_book.bid_px
+                    } else {
+                        h_book.ask_px
+                    };
+                    if let Some(sol) = crate::strategy::lots::binary_search_protective_close_limit(
+                        direction_primary_buy,
+                        qty,
+                        self.constraints.arcus_step_size,
+                        Decimal::new(1, 6),
+                        hedge_touch,
+                        levels,
+                        self.config.arcus_exit_fee_bps + self.config.hl_exit_fee_bps,
+                        self.config.min_protective_close_margin_bps,
+                    ) {
+                        qty = qty.min(sol.executable_qty);
+                        primary_limit_px = if direction_primary_buy {
+                            primary_limit_px.min(sol.protective_limit_px)
+                        } else {
+                            primary_limit_px.max(sol.protective_limit_px)
+                        };
+                    } else {
+                        self.core.reconcile_positions(
+                            self.core.inv_primary(),
+                            self.core.inv_hedge(),
+                            arc.receipt_ms,
+                            xyz_rx_ms,
+                            now_ms,
+                        );
+                        return BasisAction::Hold {
+                            reason: "protective_close_margin_unmet",
+                        };
+                    }
+                }
+                BasisAction::ExitPairIoc {
+                    direction_arcus_buy: direction_primary_buy,
+                    qty,
+                    arcus_limit_px: primary_limit_px,
+                    xyz_limit_px: hedge_limit_px,
+                    timed_out,
+                }
+            }
             BasisCoreAction::EnterPairIoc {
                 direction_primary_buy,
                 qty,
@@ -2325,6 +2601,19 @@ mod tests {
             spread_cost_entry_coeff: 0.0,
             funding_settlement: FundingSettlementConfig::default(),
             latency_budget: LatencyBudgetConfig::default(),
+            slow_band_enabled: false,
+            slow_band: crate::strategy::slow_band::SlowBandConfig::default(),
+            scan_gates_enabled: false,
+            scan_gates: crate::strategy::scan_gates::ScanGateConfig::default(),
+            oneleg_recovery: crate::strategy::oneleg::OneLegRecoveryConfig::default(),
+            min_protective_close_margin_bps: 0.0,
+            max_mtm_equity_drawdown_pct: default_max_mtm_drawdown_pct(),
+            hard_cap_file_path: None,
+            halt_state_path: None,
+            equity_weight: default_equity_weight(),
+            equity_buffer_arcus_usd: 0.0,
+            equity_buffer_hl_usd: 0.0,
+            leverage: default_leverage(),
             journal_path: PathBuf::from("state/test-journal.ndjson"),
             daily_loss_state_path: PathBuf::from("state/test-daily-loss.json"),
         }
@@ -4480,5 +4769,81 @@ mod tests {
             k_eng.last_kalman_snapshot().unwrap().regime,
             SessionRegime::PostMarket
         );
+    }
+
+    #[test]
+    fn wp3_slow_band_scan_gates_mtm_stop_and_protective_close_integrate_with_engine() {
+        let mut cfg = test_config();
+        cfg.persist_ms = 0;
+        cfg.slow_band_enabled = true;
+        cfg.scan_gates_enabled = true;
+        cfg.min_protective_close_margin_bps = 1.0;
+        cfg.max_mtm_equity_drawdown_pct = 0.05;
+        let mut engine = ArcusXyzBasisEngine::new(cfg).unwrap();
+        let guard = DailyLossGuard::open(None, 0.05, 1_000.0, 1).unwrap();
+
+        // Warmup (<60 minute buckets) blocks new opens even with a 20 bp spread.
+        let t0 = 1_768_487_400_000_u64;
+        let act_warm = engine.on_books(
+            t0,
+            &arc_book(t0, "99.89", "99.90", "5"),
+            &xyz_book(t0, &[("100.10", "5")], &[("100.11", "5")]),
+            t0,
+            &guard,
+            true,
+        );
+        assert!(matches!(
+            act_warm,
+            BasisAction::Hold {
+                reason: "slow_band_warmup_exit_only"
+            }
+        ));
+
+        // Feed 65 minute samples so slow_band warms up with stationary mean reversion,
+        // then test asymmetric open pause after 2 hedge misses keeps exits active.
+        for m in 1..=65_u64 {
+            let tm = t0 + m * 60_000;
+            let osc = if m % 2 == 0 { "100.04" } else { "99.96" };
+            let _ = engine.on_books(
+                tm,
+                &arc_book(tm, "99.99", "100.00", "5"),
+                &xyz_book(tm, &[(osc, "5")], &[(osc, "5")]),
+                tm,
+                &guard,
+                true,
+            );
+        }
+        let tp = t0 + 66 * 60_000;
+        engine.record_hedge_miss((tp - 10_000) as i64);
+        engine.record_hedge_miss((tp - 1_000) as i64);
+        // Existing open position can still exit under asymmetric pause!
+        engine.reconcile_positions(d("1.0"), d("-1.0"), tp, tp, tp);
+        let exit_act = engine.on_books(
+            tp + 10,
+            &arc_book(tp + 10, "100.06", "100.07", "5"),
+            &xyz_book(tp + 10, &[("99.99", "5")], &[("100.00", "5")]),
+            tp + 10,
+            &guard,
+            true,
+        );
+        assert!(
+            matches!(exit_act, BasisAction::ExitPairIoc { .. }),
+            "{exit_act:?}"
+        );
+
+        // MTM equity stop loss trips HaltAndFlatten when positioned.
+        assert!(engine.update_mtm_equity(940.0));
+        let stop_act = engine.on_books(
+            tp + 100,
+            &arc_book(tp + 100, "100.06", "100.07", "5"),
+            &xyz_book(tp + 100, &[("99.99", "5")], &[("100.00", "5")]),
+            tp + 100,
+            &guard,
+            true,
+        );
+        assert!(matches!(
+            stop_act,
+            BasisAction::HaltAndFlatten { ref reason, .. } if reason == "mtm_equity_stop_loss"
+        ));
     }
 }

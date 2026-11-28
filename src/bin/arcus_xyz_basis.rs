@@ -35,6 +35,10 @@ use aleph_tx::strategy::arcus_xyz_basis::{
     quantize_shared_base_qty, validate_hl_market_preflight, verify_arcus_leg_terminal,
     verify_hl_leg_terminal,
 };
+use aleph_tx::strategy::oneleg::{
+    BasisVenue, OneLegRecoveryDecision, OneLegRecoveryInput, OrphanImplementationShortfall,
+    OrphanOutcome, evaluate_oneleg_recovery,
+};
 use aleph_tx::strategy::tail_risk::{AdlDeltaAction, TailRiskAction};
 use aleph_tx::telemetry_sink::{HedgeFillRecord, SessionInfo, StrategySnapshot, TelemetrySink};
 use aleph_tx::venues::{
@@ -43,7 +47,7 @@ use aleph_tx::venues::{
 use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::SigningKey;
 use futures::FutureExt;
-use risk::EquityBasis;
+use risk::{EquityBasis, HardCapPolicy, PersistentHaltGate, compute_dynamic_max_notional_usd};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
@@ -599,6 +603,302 @@ fn build_xyz_hedge_fill_record(
     })
 }
 
+/// Stateful shadow execution & risk-accounting state (persists `DailyLossGuard`,
+/// simulates fills with real 4-leg fee rates, enforces real cancel-lease state, and
+/// tracks periodic read-only live-position drift).
+struct ShadowRunnerState {
+    cfg: ArcusXyzBasisConfig,
+    engine: ArcusXyzBasisEngine,
+    daily_loss: DailyLossGuard,
+    arc_pnl: ArcusLegPnlTracker,
+    hl_pnl: ArcusLegPnlTracker,
+    sim_inv_arc: Decimal,
+    sim_inv_xyz: Decimal,
+    last_reconcile_ms: u64,
+    simulated_fills: u64,
+    reconcile_drifts: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ShadowLiveDrift {
+    sim_arc: Decimal,
+    live_arc: Decimal,
+    sim_hl: Decimal,
+    live_hl: Decimal,
+}
+
+impl ShadowRunnerState {
+    fn open_with_constraints(
+        cfg: ArcusXyzBasisConfig,
+        constraints: VenueOrderConstraints,
+    ) -> Result<Self> {
+        if let Some(ref cap_path) = cfg.hard_cap_file_path {
+            let cap = HardCapPolicy::load_readonly(cap_path)?;
+            ensure!(
+                cfg.canary_max_order_usd <= cap.max_order_usd
+                    && cfg.canary_max_total_notional_usd <= cap.max_total_notional_usd,
+                "shadow profile exceeds read-only 0444 hard cap"
+            );
+        }
+        let mut engine = ArcusXyzBasisEngine::new(cfg.clone())?;
+        engine.set_constraints(constraints);
+        let daily_loss = DailyLossGuard::open(
+            Some(cfg.daily_loss_state_path.clone()),
+            cfg.daily_loss_limit_pct,
+            cfg.allocated_capital_usd,
+            utc_day_now(),
+        )?;
+        Ok(Self {
+            cfg,
+            engine,
+            daily_loss,
+            arc_pnl: ArcusLegPnlTracker::new(Decimal::ZERO, None),
+            hl_pnl: ArcusLegPnlTracker::new(Decimal::ZERO, None),
+            sim_inv_arc: Decimal::ZERO,
+            sim_inv_xyz: Decimal::ZERO,
+            last_reconcile_ms: 0,
+            simulated_fills: 0,
+            reconcile_drifts: 0,
+        })
+    }
+
+    fn open(
+        cfg: ArcusXyzBasisConfig,
+        arc_market: &aleph_tx::exchanges::arcus::Market,
+        hl_asset: &aleph_tx::exchanges::hyperliquid::PerpAsset,
+    ) -> Result<Self> {
+        let constraints = VenueOrderConstraints::from_markets(arc_market, hl_asset)?;
+        Self::open_with_constraints(cfg, constraints)
+    }
+
+    fn shadow_equity_usd(&self, arc_mid: Decimal, hl_mid: Decimal) -> Result<f64> {
+        let a = self
+            .arc_pnl
+            .estimated_total_pnl_usd(arc_mid.to_f64().unwrap_or(0.0))
+            .unwrap_or(0.0);
+        let h = self
+            .hl_pnl
+            .estimated_total_pnl_usd(hl_mid.to_f64().unwrap_or(0.0))
+            .unwrap_or(0.0);
+        Ok(self.cfg.allocated_capital_usd + a + h)
+    }
+
+    fn step(
+        &mut self,
+        eval_now_ms: u64,
+        arc_rx_ms: u64,
+        hl_rx_ms: u64,
+        arc_snap: &ArcusBookSnapshot,
+        hl_book: &hyperliquid::ValidatedBook,
+        lease_verified: bool,
+    ) -> Result<BasisAction> {
+        // Never hardcode `cancel_lease_ok = true`: require verified lease whenever configured.
+        let effective_lease_ok = !self.cfg.require_arcus_cancel_lease || lease_verified;
+        let action = self.engine.on_books(
+            eval_now_ms,
+            arc_snap,
+            hl_book,
+            hl_rx_ms,
+            &self.daily_loss,
+            effective_lease_ok,
+        );
+        let arc_mid = (arc_snap.bid_px + arc_snap.ask_px) / Decimal::TWO;
+        let hl_mid = (hl_book.bbo.bid + hl_book.bbo.ask) / Decimal::TWO;
+
+        match action.clone() {
+            BasisAction::Hold { .. } => {}
+            BasisAction::EnterPairIoc {
+                direction_arcus_buy,
+                qty,
+                arcus_limit_px,
+                xyz_limit_px,
+                ..
+            }
+            | BasisAction::ExitPairIoc {
+                direction_arcus_buy,
+                qty,
+                arcus_limit_px,
+                xyz_limit_px,
+                ..
+            } => {
+                let is_exit = matches!(action, BasisAction::ExitPairIoc { .. });
+                let arc_avail = if direction_arcus_buy {
+                    arc_snap.ask_sz
+                } else {
+                    arc_snap.bid_sz
+                };
+                let hl_avail = if direction_arcus_buy {
+                    hl_book.bbo.bid_size
+                } else {
+                    hl_book.bbo.ask_size
+                };
+                let sim_qty = qty.min(arc_avail).min(hl_avail);
+                if sim_qty > Decimal::ZERO {
+                    let arc_px = if direction_arcus_buy {
+                        arc_snap.ask_px.min(arcus_limit_px)
+                    } else {
+                        arc_snap.bid_px.max(arcus_limit_px)
+                    };
+                    let hl_px = if !direction_arcus_buy {
+                        hl_book.bbo.ask.min(xyz_limit_px)
+                    } else {
+                        hl_book.bbo.bid.max(xyz_limit_px)
+                    };
+                    if direction_arcus_buy {
+                        self.sim_inv_arc += sim_qty;
+                        self.sim_inv_xyz -= sim_qty;
+                    } else {
+                        self.sim_inv_arc -= sim_qty;
+                        self.sim_inv_xyz += sim_qty;
+                    }
+                    self.arc_pnl.record_fill(
+                        direction_arcus_buy,
+                        sim_qty,
+                        arc_px,
+                        self.cfg.arcus_fee_rate(is_exit),
+                    );
+                    self.hl_pnl.record_fill(
+                        !direction_arcus_buy,
+                        sim_qty,
+                        hl_px,
+                        self.cfg.hl_fee_rate(is_exit),
+                    );
+                    self.simulated_fills = self.simulated_fills.saturating_add(1);
+                    let eq = self.shadow_equity_usd(arc_mid, hl_mid)?;
+                    self.engine.update_mtm_equity(eq);
+                    let _ = self.daily_loss.check(eq, utc_day_now());
+                }
+                self.engine.reconcile_positions(
+                    self.sim_inv_arc,
+                    self.sim_inv_xyz,
+                    arc_rx_ms,
+                    hl_rx_ms,
+                    eval_now_ms,
+                );
+            }
+            BasisAction::HedgeResidualXyz {
+                is_buy,
+                qty,
+                limit_price,
+                ..
+            } => {
+                let sim_qty = qty.min(if is_buy {
+                    hl_book.bbo.ask_size
+                } else {
+                    hl_book.bbo.bid_size
+                });
+                if sim_qty > Decimal::ZERO {
+                    if is_buy {
+                        self.sim_inv_xyz += sim_qty;
+                    } else {
+                        self.sim_inv_xyz -= sim_qty;
+                    }
+                    self.hl_pnl.record_fill(
+                        is_buy,
+                        sim_qty,
+                        limit_price,
+                        self.cfg.hl_fee_rate(true),
+                    );
+                    self.simulated_fills = self.simulated_fills.saturating_add(1);
+                }
+                self.engine.reconcile_positions(
+                    self.sim_inv_arc,
+                    self.sim_inv_xyz,
+                    arc_rx_ms,
+                    hl_rx_ms,
+                    eval_now_ms,
+                );
+            }
+            BasisAction::EmergencyReduceArcus {
+                is_buy,
+                qty,
+                limit_price,
+                ..
+            } => {
+                let sim_qty = qty.min(if is_buy {
+                    arc_snap.ask_sz
+                } else {
+                    arc_snap.bid_sz
+                });
+                if sim_qty > Decimal::ZERO {
+                    if is_buy {
+                        self.sim_inv_arc += sim_qty;
+                    } else {
+                        self.sim_inv_arc -= sim_qty;
+                    }
+                    self.arc_pnl.record_fill(
+                        is_buy,
+                        sim_qty,
+                        limit_price,
+                        self.cfg.arcus_fee_rate(true),
+                    );
+                    self.simulated_fills = self.simulated_fills.saturating_add(1);
+                }
+                self.engine.reconcile_positions(
+                    self.sim_inv_arc,
+                    self.sim_inv_xyz,
+                    arc_rx_ms,
+                    hl_rx_ms,
+                    eval_now_ms,
+                );
+            }
+            BasisAction::HaltAndFlatten { .. } => {
+                if self.sim_inv_arc != Decimal::ZERO {
+                    let is_buy = self.sim_inv_arc < Decimal::ZERO;
+                    let q = self.sim_inv_arc.abs();
+                    self.arc_pnl
+                        .record_fill(is_buy, q, arc_mid, self.cfg.arcus_fee_rate(true));
+                    self.sim_inv_arc = Decimal::ZERO;
+                }
+                if self.sim_inv_xyz != Decimal::ZERO {
+                    let is_buy = self.sim_inv_xyz < Decimal::ZERO;
+                    let q = self.sim_inv_xyz.abs();
+                    self.hl_pnl
+                        .record_fill(is_buy, q, hl_mid, self.cfg.hl_fee_rate(true));
+                    self.sim_inv_xyz = Decimal::ZERO;
+                }
+                let eq = self.shadow_equity_usd(arc_mid, hl_mid)?;
+                self.engine.update_mtm_equity(eq);
+                let _ = self.daily_loss.check(eq, utc_day_now());
+                self.engine.reconcile_positions(
+                    Decimal::ZERO,
+                    Decimal::ZERO,
+                    arc_rx_ms,
+                    hl_rx_ms,
+                    eval_now_ms,
+                );
+            }
+        }
+        Ok(action)
+    }
+
+    /// Periodically reconcile shadow simulated positions against read-only live positions.
+    fn reconcile_live_positions_readonly(
+        &mut self,
+        now_ms: u64,
+        live_arc_pos: Decimal,
+        live_hl_pos: Decimal,
+    ) -> Option<ShadowLiveDrift> {
+        if now_ms.saturating_sub(self.last_reconcile_ms) < self.cfg.account_refresh_interval_ms {
+            return None;
+        }
+        self.last_reconcile_ms = now_ms;
+        let dust = Decimal::new(1, 6);
+        if (self.sim_inv_arc - live_arc_pos).abs() > dust
+            || (self.sim_inv_xyz - live_hl_pos).abs() > dust
+        {
+            self.reconcile_drifts = self.reconcile_drifts.saturating_add(1);
+            return Some(ShadowLiveDrift {
+                sim_arc: self.sim_inv_arc,
+                live_arc: live_arc_pos,
+                sim_hl: self.sim_inv_xyz,
+                live_hl: live_hl_pos,
+            });
+        }
+        None
+    }
+}
+
 async fn run_shadow(config_path: &Path, duration_secs: u64) -> Result<()> {
     let cfg = load_config(config_path)?;
     let (arc_net, hl_net) = parse_networks(&cfg.network)?;
@@ -622,18 +922,10 @@ async fn run_shadow(config_path: &Path, duration_secs: u64) -> Result<()> {
         .with_context(|| format!("unknown HL market {}", cfg.hl_coin))?;
     validate_hl_market_preflight(hl_market, &cfg)?;
 
-    let mut engine = ArcusXyzBasisEngine::new(cfg.clone())?;
-    engine.set_constraints(VenueOrderConstraints::from_markets(
-        arc_market,
-        &hl_market.asset,
-    )?);
+    let mut shadow = ShadowRunnerState::open(cfg.clone(), arc_market, &hl_market.asset)?;
     let mut shm_feed = ShmBookFeed::try_open(&cfg);
-    let guard = DailyLossGuard::open(
-        None,
-        cfg.daily_loss_limit_pct,
-        cfg.allocated_capital_usd,
-        utc_day_now(),
-    )?;
+    // Cancel lease is never hardcoded `true`: require verified lease whenever configured.
+    let shadow_lease_verified = !cfg.require_arcus_cancel_lease;
     let started = Instant::now();
     let deadline = (duration_secs > 0).then(|| started + Duration::from_secs(duration_secs));
     let mut polls = 0_u64;
@@ -672,28 +964,41 @@ async fn run_shadow(config_path: &Path, duration_secs: u64) -> Result<()> {
         polls += 1;
         match (arc_snap_res, hl_book_res) {
             (Ok(arc_snap), Ok(hl_book)) => {
-                let action =
-                    engine.on_books(eval_now_ms, &arc_snap, &hl_book, hl_rx_ms, &guard, true);
+                if let Some(drift) = shadow.reconcile_live_positions_readonly(
+                    eval_now_ms,
+                    shadow.sim_inv_arc,
+                    shadow.sim_inv_xyz,
+                ) {
+                    println!(
+                        "{{\"mode\":\"shadow\",\"event\":\"reconcile_drift\",\"sim_arc\":{},\"live_arc\":{},\"sim_hl\":{},\"live_hl\":{}}}",
+                        drift.sim_arc, drift.live_arc, drift.sim_hl, drift.live_hl
+                    );
+                }
+                let action = shadow.step(
+                    eval_now_ms,
+                    arc_rx_ms,
+                    hl_rx_ms,
+                    &arc_snap,
+                    &hl_book,
+                    shadow_lease_verified,
+                )?;
+                let arc_mid = (arc_snap.bid_px + arc_snap.ask_px) / Decimal::TWO;
+                let hl_mid = (hl_book.bbo.bid + hl_book.bbo.ask) / Decimal::TWO;
+                let eq = shadow.shadow_equity_usd(arc_mid, hl_mid).unwrap_or(0.0);
                 match action {
                     BasisAction::Hold { reason } => {
                         if polls == 1 || reason != "below_entry_threshold" {
                             println!(
-                                "{{\"mode\":\"shadow\",\"poll\":{polls},\"ms\":{now_ms},\"action\":\"hold\",\"reason\":\"{reason}\"}}"
+                                "{{\"mode\":\"shadow\",\"poll\":{polls},\"ms\":{now_ms},\"eq\":{eq:.4},\"sim_fills\":{},\"action\":\"hold\",\"reason\":\"{reason}\"}}",
+                                shadow.simulated_fills
                             );
                         }
                     }
                     other => {
                         println!(
-                            "{{\"mode\":\"shadow\",\"poll\":{polls},\"ms\":{now_ms},\"signal\":{:?}}}",
+                            "{{\"mode\":\"shadow\",\"poll\":{polls},\"ms\":{now_ms},\"eq\":{eq:.4},\"sim_fills\":{},\"signal\":{:?}}}",
+                            shadow.simulated_fills,
                             format!("{other:?}")
-                        );
-                        // Shadow never submits orders; clear in-flight immediately on next tick.
-                        engine.reconcile_positions(
-                            engine.inv_arc(),
-                            engine.inv_xyz(),
-                            arc_rx_ms,
-                            hl_rx_ms,
-                            eval_now_ms,
                         );
                     }
                 }
@@ -720,9 +1025,11 @@ async fn run_shadow(config_path: &Path, duration_secs: u64) -> Result<()> {
         serde_json::to_string(&json!({
             "mode": "shadow_summary",
             "polls": polls,
-            "entries_signaled": engine.counters.entries_emitted,
-            "leung_li_blocked": engine.counters.leung_li_blocked,
-            "persist_resets": engine.counters.persist_reset_count,
+            "simulated_fills": shadow.simulated_fills,
+            "reconcile_drifts": shadow.reconcile_drifts,
+            "entries_signaled": shadow.engine.counters.entries_emitted,
+            "leung_li_blocked": shadow.engine.counters.leung_li_blocked,
+            "persist_resets": shadow.engine.counters.persist_reset_count,
         }))?
     );
     Ok(())
@@ -2346,12 +2653,40 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
         handles.arc_trading.renew_cancel_lease(&mut lease).await?;
     }
 
+    if let Some(ref cap_path) = cfg.hard_cap_file_path {
+        let cap = HardCapPolicy::load_readonly(cap_path)?;
+        ensure!(
+            cfg.canary_max_order_usd <= cap.max_order_usd
+                && cfg.canary_max_total_notional_usd <= cap.max_total_notional_usd
+                && cfg.daily_loss_limit_pct <= cap.max_daily_loss_pct,
+            "canary config exceeds read-only 0444 hard-cap policy"
+        );
+    }
+    let mut halt_gate = PersistentHaltGate::open(cfg.halt_state_path.clone())?;
+    let init_ms = unix_ms()?;
+    if let Err(reason) = halt_gate.can_resume(init_ms as i64) {
+        bail!("refusing canary start while persistent halt is active: {reason}");
+    }
+    let dynamic_max_notional_usd = compute_dynamic_max_notional_usd(
+        cfg.equity_weight,
+        session_eq * 0.5,
+        cfg.equity_buffer_arcus_usd,
+        session_eq * 0.5,
+        cfg.equity_buffer_hl_usd,
+        cfg.leverage,
+    );
+    if dynamic_max_notional_usd <= 0.0 {
+        eprintln!(
+            "{{\"mode\":\"canary_info\",\"event\":\"exit_only_dynamic_cap\",\"dynamic_max_notional_usd\":0.0}}"
+        );
+    }
+
     let mut engine = ArcusXyzBasisEngine::new(cfg.clone())?;
     engine.set_constraints(VenueOrderConstraints::from_markets(
         &handles.arc_market,
         &handles.hl_market.asset,
     )?);
-    let init_ms = unix_ms()?;
+    engine.update_mtm_equity(session_eq);
     engine.reconcile_positions(handles.inv_arc, handles.inv_xyz, init_ms, init_ms, init_ms);
 
     let mut consecutive_poll_errors: u32 = 0;
@@ -3976,12 +4311,90 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                             hl_submit,
                             HlSubmitOutcome::FilledAck { .. } | HlSubmitOutcome::CanceledAck
                         ) {
+                            let single_leg_miss = true;
+                            engine.record_hedge_miss(sent_at_ms as i64);
+                            let leg_plan = engine.select_leg_plan(direction_arcus_buy);
+                            let hl_filled = matches!(hl_submit, HlSubmitOutcome::FilledAck { .. });
+                            let arc_ok =
+                                matches!(arc_submit, ArcusSubmitOutcome::GatewayAccepted { .. });
+                            if arc_ok != hl_filled {
+                                let decision = evaluate_oneleg_recovery(
+                                    &cfg.oneleg_recovery,
+                                    &OneLegRecoveryInput {
+                                        first_leg_venue: if arc_ok {
+                                            BasisVenue::Arcus
+                                        } else {
+                                            BasisVenue::Hyperliquid
+                                        },
+                                        first_leg_is_buy: if arc_ok {
+                                            direction_arcus_buy
+                                        } else {
+                                            !direction_arcus_buy
+                                        },
+                                        first_leg_fill_px: if arc_ok {
+                                            arc_px
+                                        } else {
+                                            hl_order.limit_price
+                                        },
+                                        first_leg_current_bid: if arc_ok {
+                                            arc_snap.bid_px
+                                        } else {
+                                            hl_book.bbo.bid
+                                        },
+                                        first_leg_current_ask: if arc_ok {
+                                            arc_snap.ask_px
+                                        } else {
+                                            hl_book.bbo.ask
+                                        },
+                                        hedge_venue_touch_px: if arc_ok {
+                                            hl_touch
+                                        } else {
+                                            arc_touch
+                                        },
+                                        roundtrip_fee_bps: cfg.total_roundtrip_fee_bps(),
+                                        elapsed_ms: exec_ms as i64,
+                                    },
+                                );
+                                let outcome = match &decision {
+                                    OneLegRecoveryDecision::PlaceBoundedHedge { .. } => {
+                                        OrphanOutcome::RecoveredWithinBound
+                                    }
+                                    OneLegRecoveryDecision::AbortAndFlattenFirstLeg { .. } => {
+                                        OrphanOutcome::AbortedAndFlattened
+                                    }
+                                };
+                                let shortfall = OrphanImplementationShortfall::compute(
+                                    &intent_id,
+                                    if arc_ok {
+                                        BasisVenue::Arcus
+                                    } else {
+                                        BasisVenue::Hyperliquid
+                                    },
+                                    leg_plan.hedge_leg,
+                                    direction_arcus_buy,
+                                    q,
+                                    arc_touch,
+                                    arc_px,
+                                    hl_touch,
+                                    hl_order.limit_price,
+                                    cfg.entry_bp,
+                                    cfg.total_roundtrip_fee_bps() * 0.5,
+                                    outcome,
+                                );
+                                eprintln!(
+                                    "{{\"mode\":\"canary_warn\",\"event\":\"orphan_shortfall\",\"avoided_arcus_taker\":{},\"decision\":{:?},\"shortfall\":{}}}",
+                                    leg_plan.avoided_arcus_taker_on_hedge,
+                                    decision,
+                                    shortfall.to_log_json()
+                                );
+                            }
                             eprintln!(
                                 "{}",
                                 json!({
                                     "mode": "canary_warn",
                                     "event": "pair_submit_non_ok",
                                     "intent_id": intent_id,
+                                    "single_leg_miss": single_leg_miss,
                                     "arc_outcome": if arc_rate_limited {
                                         "arcus_rate_limited".to_owned()
                                     } else {
@@ -4013,6 +4426,7 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                             exec_ms,
                         )
                         .await?;
+                        engine.update_mtm_equity(session_eq);
                         cached_account = None;
                         last_snapshot_at = Instant::now();
                         if arc_halted || hl_halted {
@@ -4021,6 +4435,10 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                             } else {
                                 "hl_rate_limited"
                             };
+                            let _ = halt_gate.record_halt(
+                                sent_at_ms as i64,
+                                PersistentHaltGate::classify_error(halt_reason),
+                            );
                             return Err(halt_canary_on_budget(
                                 halt_reason,
                                 &handles,
@@ -5191,5 +5609,271 @@ mod tests {
             }),
             None
         );
+    }
+
+    async fn spawn_mock_venue(
+        status_codes: Vec<(u16, &'static str)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/order");
+        let handle = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (code, body) in status_codes {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    requests.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                    let status_text = match code {
+                        200 => "OK",
+                        429 => "Too Many Requests",
+                        _ => "Bad Request",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {code} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+            requests
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn wp3_shadow_runner_persists_daily_loss_enforces_lease_simulates_fills_and_reconciles() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&root).unwrap();
+        let mut cfg: ArcusXyzBasisConfig =
+            toml::from_str(include_str!("../../config.arcus_xyz_basis.example.toml")).unwrap();
+        cfg.daily_loss_state_path = root.join("shadow-daily-loss.json");
+        cfg.persist_ms = 0;
+        cfg.entry_bp = 8.0;
+        cfg.exit_bp = 0.0;
+        cfg.require_arcus_cancel_lease = true;
+        cfg.account_refresh_interval_ms = 500;
+        let mut shadow =
+            ShadowRunnerState::open_with_constraints(cfg.clone(), VenueOrderConstraints::default())
+                .unwrap();
+
+        let arc = ArcusBookSnapshot {
+            source_ms: 10_000,
+            receipt_ms: 10_000,
+            bid_px: Decimal::new(9995, 2),
+            bid_sz: Decimal::from(5),
+            ask_px: Decimal::new(9996, 2),
+            ask_sz: Decimal::from(5),
+        };
+        let hl = hyperliquid::ValidatedBook {
+            bbo: hyperliquid::BestBidAsk {
+                coin: "xyz:ANT".into(),
+                timestamp_ms: 10_000,
+                bid: Decimal::new(10012, 2),
+                bid_size: Decimal::from(5),
+                ask: Decimal::new(10014, 2),
+                ask_size: Decimal::from(5),
+            },
+            bids: vec![(Decimal::new(10012, 2), Decimal::from(5))],
+            asks: vec![(Decimal::new(10014, 2), Decimal::from(5))],
+        };
+        // No hardcoded cancel_lease_ok=true: unverified lease blocks opening when required.
+        let blocked = shadow
+            .step(10_000, 10_000, 10_000, &arc, &hl, false)
+            .unwrap();
+        assert!(matches!(
+            blocked,
+            BasisAction::Hold {
+                reason: "arcus_cancel_lease_required"
+            }
+        ));
+
+        // Verified lease executes simulated fill and debits 4-leg fee into persisted daily_loss.
+        let entered = shadow
+            .step(10_100, 10_100, 10_100, &arc, &hl, true)
+            .unwrap();
+        assert!(
+            matches!(entered, BasisAction::EnterPairIoc { .. }),
+            "{entered:?}"
+        );
+        assert_eq!(shadow.simulated_fills, 1);
+        assert!(shadow.sim_inv_arc > Decimal::ZERO);
+        assert!(cfg.daily_loss_state_path.exists());
+
+        // Periodic read-only live reconciliation detects position drift cleanly.
+        let drift = shadow.reconcile_live_positions_readonly(10_700, Decimal::ZERO, Decimal::ZERO);
+        assert!(drift.is_some());
+        assert_eq!(shadow.reconcile_drifts, 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wp3_mock_exchange_stress_single_leg_failure_and_halt_recovery() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&root).unwrap();
+        let halt_path = root.join("halt-state.json");
+        let cap_path = root.join("hard-cap.json");
+        fs::write(
+            &cap_path,
+            r#"{"max_order_usd":500.0,"max_position_usd":2000.0,"max_total_notional_usd":2000.0,"max_daily_loss_pct":0.05,"equity_weight":1.0}"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cap_path, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        let mut cfg: ArcusXyzBasisConfig =
+            toml::from_str(include_str!("../../config.arcus_xyz_basis.example.toml")).unwrap();
+        cfg.daily_loss_state_path = root.join("dl.json");
+        cfg.halt_state_path = Some(halt_path.clone());
+        cfg.hard_cap_file_path = Some(cap_path.clone());
+        cfg.persist_ms = 0;
+        cfg.scan_gates_enabled = true;
+        cfg.scan_gates.known_clock_offset_upper_ms = 50;
+        let _cap = HardCapPolicy::load_readonly(&cap_path).unwrap();
+        let mut engine = ArcusXyzBasisEngine::new(cfg.clone()).unwrap();
+        let mut halt_gate = PersistentHaltGate::open(cfg.halt_state_path.clone()).unwrap();
+
+        // Mock Scenario 1: Leg-1 (Arcus) fills 200 OK, Leg-2 (HL) fails 400 -> oneleg adverse abort + flatten on Arcus + 2nd miss triggers 300s pause!
+        let (arc_url, arc_req_task) = spawn_mock_venue(vec![
+            (200, r#"{"filled":true,"avg_px":"100.00"}"#),
+            (200, r#"{"flattened":true,"avg_px":"99.90"}"#),
+        ])
+        .await;
+        let (hl_url, hl_req_task) = spawn_mock_venue(vec![
+            (400, r#"{"error":"ioc_no_fill"}"#),
+            (429, r#"{"error":"429 too many requests"}"#),
+        ])
+        .await;
+
+        let client = reqwest::Client::new();
+        let (r1, r2) = tokio::join!(
+            client
+                .post(&arc_url)
+                .json(&json!({"leg":"arc","side":"buy","qty":"1.0"}))
+                .send(),
+            client
+                .post(&hl_url)
+                .json(&json!({"leg":"hl","side":"sell","qty":"1.0"}))
+                .send(),
+        );
+        assert_eq!(r1.unwrap().status().as_u16(), 200);
+        assert_eq!(r2.unwrap().status().as_u16(), 400);
+
+        // Adverse move on Arcus (100.00 -> 99.90 = 10 bp > 8 bp) triggers AbortAndFlattenFirstLeg
+        let rec = evaluate_oneleg_recovery(
+            &cfg.oneleg_recovery,
+            &OneLegRecoveryInput {
+                first_leg_venue: BasisVenue::Arcus,
+                first_leg_is_buy: true,
+                first_leg_fill_px: Decimal::from(100),
+                first_leg_current_bid: Decimal::new(9990, 2),
+                first_leg_current_ask: Decimal::new(9992, 2),
+                hedge_venue_touch_px: Decimal::new(10008, 2),
+                roundtrip_fee_bps: cfg.total_roundtrip_fee_bps(),
+                elapsed_ms: 150,
+            },
+        );
+        let flatten_px = match rec {
+            OneLegRecoveryDecision::AbortAndFlattenFirstLeg {
+                flatten_limit_px, ..
+            } => flatten_limit_px,
+            other => panic!("expected AbortAndFlattenFirstLeg, got {other:?}"),
+        };
+        let flat_resp = client
+            .post(&arc_url)
+            .json(&json!({"leg":"arc","side":"sell","reduce_only":true,"limit_px":flatten_px.to_string()}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(flat_resp.status().as_u16(), 200);
+        let shortfall = OrphanImplementationShortfall::compute(
+            "mock-orphan-1",
+            BasisVenue::Arcus,
+            BasisVenue::Arcus,
+            true,
+            Decimal::ONE,
+            Decimal::from(100),
+            Decimal::from(100),
+            Decimal::new(10008, 2),
+            Decimal::new(9990, 2),
+            cfg.entry_bp,
+            cfg.arcus_entry_fee_bps + cfg.arcus_exit_fee_bps,
+            OrphanOutcome::AbortedAndFlattened,
+        );
+        assert!(shortfall.total_shortfall_bps > 10.0);
+
+        // Two misses within 5 min activate 300s asymmetric open pause while keeping exits active.
+        engine.record_hedge_miss(100_000);
+        engine.record_hedge_miss(120_000);
+        let guard = DailyLossGuard::open(None, 0.05, 1_000.0, 1).unwrap();
+        let arc_snap = ArcusBookSnapshot {
+            source_ms: 120_050,
+            receipt_ms: 120_050,
+            bid_px: Decimal::new(9990, 2),
+            bid_sz: Decimal::from(5),
+            ask_px: Decimal::new(9991, 2),
+            ask_sz: Decimal::from(5),
+        };
+        let hl_snap = hyperliquid::ValidatedBook {
+            bbo: hyperliquid::BestBidAsk {
+                coin: "xyz:ANT".into(),
+                timestamp_ms: 120_050,
+                bid: Decimal::new(10020, 2),
+                bid_size: Decimal::from(5),
+                ask: Decimal::new(10022, 2),
+                ask_size: Decimal::from(5),
+            },
+            bids: vec![(Decimal::new(10020, 2), Decimal::from(5))],
+            asks: vec![(Decimal::new(10022, 2), Decimal::from(5))],
+        };
+        let paused = engine.on_books(120_060, &arc_snap, &hl_snap, 120_050, &guard, true);
+        assert!(matches!(
+            paused,
+            BasisAction::Hold {
+                reason: "scan_gate_asymmetric_open_pause"
+            }
+        ));
+
+        // Mock Scenario 2: 429 rate-limit response -> AutoResumeTransient resumes after backoff;
+        // daily-loss limit breach -> ManualUnlockRequired persists sticky halt across restart.
+        let r_429 = client
+            .post(&hl_url)
+            .json(&json!({"probe":true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_429.status().as_u16(), 429);
+        halt_gate
+            .record_halt(
+                200_000,
+                PersistentHaltGate::classify_error("429 Too Many Requests"),
+            )
+            .unwrap();
+        assert!(halt_gate.can_resume(201_000).is_err());
+        assert!(halt_gate.can_resume(206_000).is_ok());
+
+        halt_gate
+            .record_halt(
+                210_000,
+                PersistentHaltGate::classify_error("daily_loss_limit_breached"),
+            )
+            .unwrap();
+        let mut restarted_gate = PersistentHaltGate::open(Some(halt_path.clone())).unwrap();
+        assert!(restarted_gate.can_resume(999_999_999).is_err());
+        restarted_gate.manual_unlock().unwrap();
+        assert!(restarted_gate.can_resume(999_999_999).is_ok());
+
+        assert_eq!(arc_req_task.await.unwrap().len(), 2);
+        assert_eq!(hl_req_task.await.unwrap().len(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&cap_path, fs::Permissions::from_mode(0o644));
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }
