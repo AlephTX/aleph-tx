@@ -68,14 +68,20 @@ func TestPublicWebSocketSnapshotsArchiveOnlyRequestedFullBooks(t *testing.T) {
 	if len(sources) != 2 {
 		t.Fatalf("expected two WebSocket sources, got %d", len(sources))
 	}
-	fixtures := map[string]struct{ request, control, publication string }{
+	fixtures := map[string]struct {
+		requests             []string
+		control, publication string
+	}{
 		"arcus": {
-			`{"type":"subscribe","channel":"l2Orderbook","id":"ETH-USD","nLevels":20}`,
+			[]string{
+				`{"type":"subscribe","channel":"l2Orderbook","id":"ETH-USD","nLevels":20}`,
+				`{"type":"subscribe","channel":"bbo","id":"ETH-USD"}`,
+			},
 			`{"type":"connected"}`,
 			`{"type":"subscribed","channel":"l2Orderbook","id":"ETH-USD","contents":{"timestamp":1794325133390000,"bids":[["1999","1"]],"asks":[["2001","1"]]}}`,
 		},
 		"bulk": {
-			`{"method":"subscribe","subscription":[{"type":"l2Snapshot","symbol":"ETH-USD","nlevels":20}]}`,
+			[]string{`{"method":"subscribe","subscription":[{"type":"l2Snapshot","symbol":"ETH-USD","nlevels":20}]}`},
 			`{"type":"subscriptionResponse","topics":["l2snapshot.ETH-USD.20"]}`,
 			`{"type":"l2Snapshot","topic":"l2snapshot.ETH-USD.20","data":{"book":{"symbol":"ETH-USD","updateType":"snapshot","timestamp":1794325133390,"levels":[[{"px":1999,"sz":1}],[{"px":2001,"sz":1}]]}}}`,
 		},
@@ -93,12 +99,14 @@ func TestPublicWebSocketSnapshotsArchiveOnlyRequestedFullBooks(t *testing.T) {
 				defer conn.CloseNow()
 				ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 				defer cancel()
-				_, request, err := conn.Read(ctx)
-				var got, want any
-				if err != nil || json.Unmarshal(request, &got) != nil ||
-					json.Unmarshal([]byte(fixture.request), &want) != nil || !reflect.DeepEqual(got, want) {
-					t.Errorf("unexpected %s subscription", source.source)
-					return
+				for _, wantReq := range fixture.requests {
+					_, request, err := conn.Read(ctx)
+					var got, want any
+					if err != nil || json.Unmarshal(request, &got) != nil ||
+						json.Unmarshal([]byte(wantReq), &want) != nil || !reflect.DeepEqual(got, want) {
+						t.Errorf("unexpected %s subscription: %s", source.source, string(request))
+						return
+					}
 				}
 				marketField := `"id"`
 				if source.source == "bulk" {
@@ -112,6 +120,8 @@ func TestPublicWebSocketSnapshotsArchiveOnlyRequestedFullBooks(t *testing.T) {
 						return
 					}
 				}
+				// Wait for client to consume fixture.publication and close before server RSTs.
+				_, _, _ = conn.Read(ctx)
 			}))
 			defer server.Close()
 			source.url = "ws" + strings.TrimPrefix(server.URL, "http")
