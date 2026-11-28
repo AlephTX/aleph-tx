@@ -1,5 +1,5 @@
 use super::{
-    Account, ArcusInfo, ArcusSigner, CancelLease, LimitOrder, Market, Network,
+    Account, ArcusInfo, ArcusSigner, CancelLease, LimitOrder, Market, ModifyOrder, Network,
     ScheduledCancelReceipt, Side, SignedRequest,
 };
 use anyhow::{Context, Result, ensure};
@@ -40,6 +40,53 @@ impl OrderReceipt {
     }
 }
 
+/// Parsed Arcus 429 `RateLimitedError` payload (`reason` and precise `retryAfterMs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitedError {
+    #[serde(default = "default_rate_limit_reason")]
+    pub reason: String,
+    #[serde(default)]
+    pub retry_after_ms: Option<u64>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub client_ids: Vec<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+fn default_rate_limit_reason() -> String {
+    "unknown".to_owned()
+}
+
+/// Per-pool quota snapshot returned inside `/v1/rateLimit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitPool {
+    pub used: u64,
+    pub cap: u64,
+    #[serde(default)]
+    pub next_available_ms: Option<u64>,
+}
+
+impl RateLimitPool {
+    /// Remaining points in this pool (`cap.saturating_sub(used)`).
+    pub fn remaining(&self) -> u64 {
+        self.cap.saturating_sub(self.used)
+    }
+}
+
+/// Account rate-limit snapshot from `GET /v1/rateLimit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitSnapshot {
+    pub address: String,
+    pub account_index: u32,
+    pub order: RateLimitPool,
+    pub cancel: RateLimitPool,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ExecutionError {
     #[error("Arcus rejected {path} with HTTP {status}: {message}")]
@@ -48,11 +95,27 @@ pub enum ExecutionError {
         status: StatusCode,
         message: String,
     },
+    #[error(
+        "Arcus rate-limited {path} (reason={reason}, retry_after_ms={retry_after_ms:?}): {message}"
+    )]
+    RateLimited {
+        path: &'static str,
+        reason: String,
+        retry_after_ms: Option<u64>,
+        client_id: Option<String>,
+        client_ids: Vec<String>,
+        message: String,
+    },
+    #[error(
+        "Arcus transmission failed for {path} (not delivered to engine, safe to retry): {message}"
+    )]
+    TransmissionFailed { path: &'static str, message: String },
     #[error("Unknown Arcus outcome for {path}: {message}. Reconcile the order before retrying")]
     Uncertain { path: &'static str, message: String },
 }
 
 pub struct PreparedLimit(SignedRequest);
+pub struct PreparedModify(SignedRequest);
 
 pub struct ArcusTrading {
     info: ArcusInfo,
@@ -110,6 +173,31 @@ impl ArcusTrading {
     }
 
     pub async fn submit_limit(&self, order: PreparedLimit) -> Result<OrderReceipt> {
+        self.submit(order.0).await
+    }
+
+    pub async fn modify_limit(
+        &self,
+        market: &Market,
+        order: ModifyOrder<'_>,
+    ) -> Result<OrderReceipt> {
+        self.submit_modify_limit(self.prepare_modify_limit(market, order)?)
+            .await
+    }
+
+    pub fn prepare_modify_limit(
+        &self,
+        market: &Market,
+        order: ModifyOrder<'_>,
+    ) -> Result<PreparedModify> {
+        Ok(PreparedModify(self.signer.modify_limit(
+            market,
+            order,
+            self.timestamp()?,
+        )?))
+    }
+
+    pub async fn submit_modify_limit(&self, order: PreparedModify) -> Result<OrderReceipt> {
         self.submit(order.0).await
     }
 
@@ -276,6 +364,12 @@ impl ArcusTrading {
             .await
             .map_err(|error| uncertain(error.to_string()))?;
         let status = response.status();
+        let retry_after_header_ms = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|secs| secs.saturating_mul(1_000));
         if matches!(status, StatusCode::OK | StatusCode::ACCEPTED) {
             let mut receipt: OrderReceipt = response
                 .json()
@@ -297,21 +391,89 @@ impl ArcusTrading {
             }
             return Ok(receipt);
         }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ErrorResponse {
+            #[serde(default)]
+            error: Option<String>,
+            #[serde(default)]
+            message: Option<String>,
+            #[serde(default)]
+            error_type: Option<String>,
+            #[serde(default)]
+            reason: Option<String>,
+            #[serde(default)]
+            retry_after_ms: Option<u64>,
+            #[serde(default)]
+            client_id: Option<String>,
+            #[serde(default)]
+            client_ids: Option<Vec<String>>,
+        }
+
+        let body_bytes = response.bytes().await.ok();
+        let parsed = body_bytes
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice::<ErrorResponse>(bytes).ok());
+
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let (reason, retry_after_ms, client_id, client_ids, message) = match parsed {
+                Some(body) => {
+                    let msg = body
+                        .error
+                        .or(body.message)
+                        .unwrap_or_else(|| "rate limited".to_owned());
+                    (
+                        body.reason.unwrap_or_else(|| "unknown".to_owned()),
+                        body.retry_after_ms.or(retry_after_header_ms),
+                        body.client_id,
+                        body.client_ids.unwrap_or_default(),
+                        msg.chars().take(240).collect(),
+                    )
+                }
+                None => (
+                    "unknown".to_owned(),
+                    retry_after_header_ms,
+                    None,
+                    Vec::new(),
+                    "HTTP 429 Too Many Requests".to_owned(),
+                ),
+            };
+            return Err(ExecutionError::RateLimited {
+                path,
+                reason,
+                retry_after_ms,
+                client_id,
+                client_ids,
+                message,
+            }
+            .into());
+        }
+
+        if let Some(ref body) = parsed
+            && body.error_type.as_deref() == Some("Transmission")
+        {
+            let message = body
+                .error
+                .as_deref()
+                .or(body.message.as_deref())
+                .unwrap_or("OrderTransmissionFailed")
+                .chars()
+                .take(240)
+                .collect();
+            return Err(ExecutionError::TransmissionFailed { path, message }.into());
+        }
+
         // Only documented gateway validation/auth failures prove this request
         // was rejected. A duplicate ID still requires reconciling the original.
         if matches!(
             status,
             StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
         ) {
-            #[derive(Deserialize)]
-            struct ErrorResponse {
-                error: String,
-            }
-            let message = response
-                .json::<ErrorResponse>()
-                .await
-                .map(|body| body.error.chars().take(240).collect())
-                .unwrap_or_else(|_| "no exchange error detail".into());
+            let message = parsed
+                .and_then(|body| body.error.or(body.message))
+                .map(|m| m.chars().take(240).collect())
+                .unwrap_or_else(|| "no exchange error detail".into());
             return Err(ExecutionError::Rejected {
                 path,
                 status,
@@ -386,7 +548,7 @@ pub struct Position {
 
 /// Inclusive Unix-microsecond bounds for one page. An empty page is only a
 /// snapshot; it does not prove that a recent submission failed.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct HistoryWindow {
     #[serde(rename = "from", skip_serializing_if = "Option::is_none")]
     pub from_us: Option<u64>,
@@ -394,6 +556,24 @@ pub struct HistoryWindow {
     pub to_us: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u16>,
+}
+
+/// Apply the documented single-market `market` filter (display name or numeric id) of
+/// `/v1/openOrders`, `/v1/orders`, and `/v1/fills`, and the `/v1/orders` `status` filter as a
+/// comma-separated list (documented as equivalent to repeated params). Without `market`, rows
+/// from every market of the account count toward `limit`.
+fn apply_list_scope(
+    mut request: RequestBuilder,
+    market_id: Option<u16>,
+    statuses: &[&str],
+) -> RequestBuilder {
+    if let Some(market_id) = market_id {
+        request = request.query(&[("market", market_id)]);
+    }
+    if !statuses.is_empty() {
+        request = request.query(&[("status", statuses.join(","))]);
+    }
+    request
 }
 
 impl ArcusInfo {
@@ -434,41 +614,90 @@ impl ArcusInfo {
         self.orders("/v1/orders", account, window).await
     }
 
+    /// `GET /v1/openOrders` restricted to one market (documented `market` filter).
+    pub async fn open_orders_scoped(
+        &self,
+        account: &Account,
+        window: &HistoryWindow,
+        market_id: Option<u16>,
+    ) -> Result<Vec<Order>> {
+        self.orders_scoped("/v1/openOrders", account, window, market_id, &[])
+            .await
+    }
+
+    /// `GET /v1/orders` (newest-first by `updatedAt`, inclusive `from`/`to` on `updatedAt`)
+    /// restricted by the documented `market` and `status` filters.
+    pub async fn order_history_scoped(
+        &self,
+        account: &Account,
+        window: &HistoryWindow,
+        market_id: Option<u16>,
+        statuses: &[&str],
+    ) -> Result<Vec<Order>> {
+        self.orders_scoped("/v1/orders", account, window, market_id, statuses)
+            .await
+    }
+
     async fn orders(
         &self,
         path: &str,
         account: &Account,
         window: &HistoryWindow,
     ) -> Result<Vec<Order>> {
+        self.orders_scoped(path, account, window, None, &[]).await
+    }
+
+    async fn orders_scoped(
+        &self,
+        path: &str,
+        account: &Account,
+        window: &HistoryWindow,
+        market_id: Option<u16>,
+        statuses: &[&str],
+    ) -> Result<Vec<Order>> {
         #[derive(Deserialize)]
         struct Response {
             orders: Vec<Order>,
         }
-        Ok(self
-            .account_get(path, account)
-            .query(window)
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<Response>()
-            .await?
-            .orders)
+        Ok(apply_list_scope(
+            self.account_get(path, account).query(window),
+            market_id,
+            statuses,
+        )
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Response>()
+        .await?
+        .orders)
     }
 
     pub async fn fills(&self, account: &Account, window: &HistoryWindow) -> Result<Vec<Fill>> {
+        self.fills_scoped(account, window, None).await
+    }
+
+    /// `GET /v1/fills` restricted to one market (documented `market` filter).
+    pub async fn fills_scoped(
+        &self,
+        account: &Account,
+        window: &HistoryWindow,
+        market_id: Option<u16>,
+    ) -> Result<Vec<Fill>> {
         #[derive(Deserialize)]
         struct Response {
             fills: Vec<Fill>,
         }
-        Ok(self
-            .account_get("/v1/fills", account)
-            .query(window)
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<Response>()
-            .await?
-            .fills)
+        Ok(apply_list_scope(
+            self.account_get("/v1/fills", account).query(window),
+            market_id,
+            &[],
+        )
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Response>()
+        .await?
+        .fills)
     }
 
     pub async fn account(&self, account: &Account) -> Result<AccountSummary> {
@@ -500,6 +729,33 @@ impl ArcusInfo {
             .json::<Response>()
             .await?
             .positions)
+    }
+
+    /// Query `GET /v1/rateLimit?address=<0x...>&accountIndex=<n>` and assert that the
+    /// echoed `accountIndex` matches the requested index (guards silent fallback to `0`).
+    pub async fn rate_limit(&self, address: &str, account_index: u32) -> Result<RateLimitSnapshot> {
+        super::super::hyperliquid::validate_hex(address, 20)?;
+        let normalized_address = address.to_ascii_lowercase();
+        let snapshot: RateLimitSnapshot = self
+            .client
+            .get(format!("{}/v1/rateLimit", self.base_url))
+            .query(&[("address", normalized_address.as_str())])
+            .query(&[("accountIndex", account_index)])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        ensure!(
+            snapshot.account_index == account_index,
+            "Arcus /v1/rateLimit accountIndex mismatch: expected {account_index}, got {}",
+            snapshot.account_index
+        );
+        ensure!(
+            snapshot.address.eq_ignore_ascii_case(&normalized_address),
+            "Arcus /v1/rateLimit address mismatch"
+        );
+        Ok(snapshot)
     }
 
     fn account_get(&self, path: &str, account: &Account) -> RequestBuilder {
@@ -774,6 +1030,230 @@ mod tests {
         assert_eq!(summary.sequence_number, 42);
 
         assert!(trading.info.account(&trading.signer.account).await.is_err());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn scoped_list_reads_send_documented_market_and_status_filters() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trading = local_client(&listener);
+        let server = tokio::spawn(async move {
+            let expected = [
+                format!(
+                    "GET /v1/fills?address={ADDRESS}&accountIndex=2&from=100000000000000&limit=1000&market=7 HTTP/1.1\r\n"
+                ),
+                format!(
+                    "GET /v1/openOrders?address={ADDRESS}&accountIndex=2&market=7 HTTP/1.1\r\n"
+                ),
+                format!(
+                    "GET /v1/orders?address={ADDRESS}&accountIndex=2&from=100000000000000&market=7&status=FILLED%2CCANCELED HTTP/1.1\r\n"
+                ),
+            ];
+            for (i, want) in expected.iter().enumerate() {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (socket, line, _, _) = read_request(socket).await;
+                assert_eq!(&line, want);
+                let body = if i == 0 {
+                    json!({ "fills": [] })
+                } else {
+                    json!({ "orders": [] })
+                };
+                respond(socket, "200 OK", body).await;
+            }
+        });
+        let account = Account::new(ADDRESS, 2).unwrap();
+        let fills_win = HistoryWindow {
+            from_us: Some(100_000_000_000_000),
+            to_us: None,
+            limit: Some(1_000),
+        };
+        assert!(
+            trading
+                .info
+                .fills_scoped(&account, &fills_win, Some(7))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            trading
+                .info
+                .open_orders_scoped(&account, &HistoryWindow::default(), Some(7))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let hist_win = HistoryWindow {
+            from_us: Some(100_000_000_000_000),
+            ..HistoryWindow::default()
+        };
+        assert!(
+            trading
+                .info
+                .order_history_scoped(&account, &hist_win, Some(7), &["FILLED", "CANCELED"])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rate_limit_validates_account_index_and_parses_pools() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trading = local_client(&listener);
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (socket, line, _, _) = read_request(socket).await;
+            assert_eq!(
+                line,
+                format!("GET /v1/rateLimit?address={ADDRESS}&accountIndex=2 HTTP/1.1\r\n")
+            );
+            respond(
+                socket,
+                "200 OK",
+                json!({
+                    "address": ADDRESS,
+                    "accountIndex": 2,
+                    "order": { "used": 120, "cap": 20000, "nextAvailableMs": 0 },
+                    "cancel": { "used": 45, "cap": 40000, "nextAvailableMs": null }
+                }),
+            )
+            .await;
+
+            // Silent fallback to accountIndex 0 must be rejected!
+            let (socket, _) = listener.accept().await.unwrap();
+            let (socket, _, _, _) = read_request(socket).await;
+            respond(
+                socket,
+                "200 OK",
+                json!({
+                    "address": ADDRESS,
+                    "accountIndex": 0,
+                    "order": { "used": 0, "cap": 20000, "nextAvailableMs": 0 },
+                    "cancel": { "used": 0, "cap": 40000, "nextAvailableMs": 0 }
+                }),
+            )
+            .await;
+        });
+
+        let snap = trading.info.rate_limit(ADDRESS, 2).await.unwrap();
+        assert_eq!(snap.account_index, 2);
+        assert_eq!(snap.order.used, 120);
+        assert_eq!(snap.order.cap, 20000);
+        assert_eq!(snap.order.remaining(), 19880);
+        assert_eq!(snap.cancel.used, 45);
+        assert_eq!(snap.cancel.next_available_ms, None);
+
+        assert!(trading.info.rate_limit(ADDRESS, 2).await.is_err());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn modify_order_and_429_or_transmission_errors_parse_precisely() {
+        use crate::exchanges::arcus::{ModifyOrder, ModifyTarget, TimeInForce};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trading = local_client(&listener);
+        let server = tokio::spawn(async move {
+            // 1. Successful modifyOrder 202
+            let (socket, _) = listener.accept().await.unwrap();
+            let (socket, line, _, body) = read_request(socket).await;
+            assert_eq!(
+                line,
+                format!("POST /v1/modifyOrder?address={ADDRESS} HTTP/1.1\r\n")
+            );
+            let val: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(val["side"], "BUY");
+            assert!(val.get("orderSide").is_none());
+            assert!(val.get("orderType").is_none());
+            assert_eq!(val["clientId"], "a-0001-000000000001");
+            respond(
+                socket,
+                "202 Accepted",
+                json!({"orderId":"oid-1","clientId":"a-0001-000000000001","status":"ACK"}),
+            )
+            .await;
+
+            // 2. 429 RateLimitedError
+            let (socket, _) = listener.accept().await.unwrap();
+            let (socket, _, _, _) = read_request(socket).await;
+            respond(
+                socket,
+                "429 Too Many Requests",
+                json!({
+                    "reason": "account_empty",
+                    "retryAfterMs": 2350,
+                    "clientId": "a-0001-000000000002",
+                    "error": "order pool exhausted"
+                }),
+            )
+            .await;
+
+            // 3. OrderTransmissionFailed (errorType == "Transmission")
+            let (socket, _) = listener.accept().await.unwrap();
+            let (socket, _, _, _) = read_request(socket).await;
+            respond(
+                socket,
+                "503 Service Unavailable",
+                json!({
+                    "errorType": "Transmission",
+                    "error": "gateway could not deliver order to matching engine"
+                }),
+            )
+            .await;
+        });
+
+        let market = serde_json::from_value(json!({
+            "marketId": 1, "marketDisplayName": "BTC-USD", "status": "ONLINE",
+            "type": "PERPETUAL", "baseAsset": "BTC", "quoteAsset": "USD",
+            "tickSize": "0.1", "stepSize": "0.001", "minOrderSize": "0.001",
+            "maxOrderSize": "10", "minOrderNotional": "5"
+        }))
+        .unwrap();
+
+        let receipt = trading
+            .modify_limit(
+                &market,
+                ModifyOrder {
+                    target: ModifyTarget::ClientId("a-0001-000000000001"),
+                    side: Side::Buy,
+                    quantity: Decimal::new(2, 3),
+                    price: Decimal::new(600005, 1),
+                    time_in_force: TimeInForce::Alo,
+                    reduce_only: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt.http_status, 202);
+        assert_eq!(receipt.order_id.as_deref(), Some("oid-1"));
+
+        let err_429 = trading
+            .cancel_by_client_id(1, "a-0001-000000000002")
+            .await
+            .unwrap_err();
+        match err_429.downcast_ref::<ExecutionError>().unwrap() {
+            ExecutionError::RateLimited {
+                reason,
+                retry_after_ms,
+                client_id,
+                ..
+            } => {
+                assert_eq!(reason, "account_empty");
+                assert_eq!(*retry_after_ms, Some(2350));
+                assert_eq!(client_id.as_deref(), Some("a-0001-000000000002"));
+            }
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+
+        let err_tx = trading
+            .cancel_by_client_id(1, "a-0001-000000000003")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err_tx.downcast_ref::<ExecutionError>(),
+            Some(ExecutionError::TransmissionFailed { .. })
+        ));
         server.await.unwrap();
     }
 }

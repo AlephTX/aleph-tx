@@ -32,6 +32,7 @@ num-traits = "0.2"
 ed25519-dalek = "3"
 base64 = "0.23"
 futures = "0.3"
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 toml = "1"
 uuid = { version = "1", features = ["v4"] }
 dotenv = "0.15"

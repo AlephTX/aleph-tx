@@ -3,6 +3,7 @@ package exchanges
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -701,4 +702,292 @@ func TestArcusConcurrentBBOAndL2Race(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestArcusSubscribeRequestsWithOptionsAndThrottleMsSerialization(t *testing.T) {
+	// Zero throttle preserves default l2Orderbook + bbo and omits throttleMs.
+	reqs, err := arcusSubscribeRequestsWithOptions([]string{"BTC-USD"}, 0, false)
+	if err != nil {
+		t.Fatalf("unexpected error for throttleMs=0: %v", err)
+	}
+	if len(reqs) != 2 {
+		t.Fatalf("got %d requests, want 2", len(reqs))
+	}
+	for i, req := range reqs {
+		b, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(b), "throttleMs") {
+			t.Fatalf("req %d unexpectedly serialized throttleMs when 0: %s", i, b)
+		}
+	}
+
+	// Discrete valid throttleMs values attach ONLY to bbo, NEVER to l2Orderbook.
+	for _, ms := range []int{100, 250, 500, 1000, 2000} {
+		reqs, err := arcusSubscribeRequestsWithOptions([]string{"BTC-USD", "ETH-USD"}, ms, false)
+		if err != nil {
+			t.Fatalf("valid throttleMs=%d failed: %v", ms, err)
+		}
+		if len(reqs) != 4 {
+			t.Fatalf("throttleMs=%d got %d requests, want 4", ms, len(reqs))
+		}
+		for _, req := range reqs {
+			b, err := json.Marshal(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := string(b)
+			switch req.Channel {
+			case "l2Orderbook":
+				if strings.Contains(s, "throttleMs") {
+					t.Fatalf("l2Orderbook MUST NOT serialize throttleMs: %s", s)
+				}
+			case "bbo":
+				wantField := fmt.Sprintf(`"throttleMs":%d`, ms)
+				if !strings.Contains(s, wantField) {
+					t.Fatalf("bbo missing %s: %s", wantField, s)
+				}
+			default:
+				t.Fatalf("unexpected channel: %s", s)
+			}
+		}
+	}
+
+	// disableL2Depth=true omits l2Orderbook and keeps bbo throttleMs.
+	bboOnly, err := arcusSubscribeRequestsWithOptions([]string{"BTC-USD"}, 500, true)
+	if err != nil {
+		t.Fatalf("disableL2Depth failed: %v", err)
+	}
+	if len(bboOnly) != 1 {
+		t.Fatalf("got %d requests, want 1", len(bboOnly))
+	}
+	b, err := json.Marshal(bboOnly[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != `{"type":"subscribe","channel":"bbo","id":"BTC-USD","throttleMs":500}` {
+		t.Fatalf("unexpected bbo-only subscription JSON: %s", b)
+	}
+
+	// Invalid throttleMs values are rejected cleanly.
+	for _, bad := range []int{-1, 50, 150, 300, 750, 1500, 3000} {
+		if _, err := arcusSubscribeRequestsWithOptions([]string{"BTC-USD"}, bad, false); err == nil {
+			t.Fatalf("expected error for invalid throttleMs=%d", bad)
+		}
+	}
+}
+
+func TestArcusFeederRingIsolatesSlowDownstreamAndValidatesThrottleMs(t *testing.T) {
+	t.Run("validates_throttle_ms_and_subscription_wire_format", func(t *testing.T) {
+		arcBad, _, _ := newArcusBBOTestFeed(t, "arcus-ring-bad-throttle")
+		arcBad.cfg.ArcusThrottleMs = 300
+		if err := arcBad.connect(context.Background(), make(map[uint16]arcusSymbolState)); err == nil {
+			t.Fatal("expected connect to reject invalid ArcusThrottleMs=300")
+		}
+		if err := arcBad.Run(context.Background()); err == nil {
+			t.Fatal("expected Run to reject invalid ArcusThrottleMs=300")
+		}
+
+		// Verify wire subscriptions with ArcusThrottleMs=250 and ArcusDisableL2Depth=false/true.
+		for _, disableL2 := range []bool{false, true} {
+			arc, _, _ := newArcusBBOTestFeed(t, fmt.Sprintf("arcus-wire-sub-%v", disableL2))
+			arc.cfg.ArcusThrottleMs = 250
+			arc.cfg.ArcusDisableL2Depth = disableL2
+
+			wantSubs := 2
+			if disableL2 {
+				wantSubs = 1
+			}
+			gotSubs := make(chan []map[string]any, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				c, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer c.CloseNow()
+				var received []map[string]any
+				for range wantSubs {
+					var sub map[string]any
+					if wsjson.Read(r.Context(), c, &sub) != nil {
+						return
+					}
+					received = append(received, sub)
+				}
+				gotSubs <- received
+				<-r.Context().Done()
+			}))
+			defer srv.Close()
+			arc.cfg.WSURL = "ws" + strings.TrimPrefix(srv.URL, "http")
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() {
+				done <- arc.connect(ctx, make(map[uint16]arcusSymbolState))
+			}()
+
+			select {
+			case subs := <-gotSubs:
+				if len(subs) != wantSubs {
+					t.Fatalf("disableL2=%v: got %d subs, want %d", disableL2, len(subs), wantSubs)
+				}
+				for _, sub := range subs {
+					ch, _ := sub["channel"].(string)
+					_, hasThrottle := sub["throttleMs"]
+					if ch == "l2Orderbook" && hasThrottle {
+						t.Fatalf("l2Orderbook wire subscription must not include throttleMs: %+v", sub)
+					}
+					if ch == "bbo" && sub["throttleMs"] != float64(250) {
+						t.Fatalf("bbo wire subscription throttleMs=%v, want 250", sub["throttleMs"])
+					}
+				}
+			case <-time.After(2 * time.Second):
+				cancel()
+				<-done
+				t.Fatalf("timed out waiting for wire subscriptions (disableL2=%v)", disableL2)
+			}
+			cancel()
+			<-done
+		}
+	})
+
+	t.Run("isolates_transient_slow_downstream_within_ring", func(t *testing.T) {
+		arc, matrix, _ := newArcusBBOTestFeed(t, "arcus-ring-slow-ok")
+		releaseConsumer := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseConsumer) }) }
+		consumerEntered := make(chan struct{}, 1)
+		arc.onFrameConsume = func(ctx context.Context) {
+			select {
+			case consumerEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseConsumer:
+			case <-ctx.Done():
+			}
+		}
+
+		const numFrames = 64
+		serverSentAll := make(chan struct{})
+		tsBase := time.Now().UnixMicro()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			for range 2 {
+				var sub map[string]any
+				if wsjson.Read(r.Context(), c, &sub) != nil {
+					return
+				}
+			}
+			for i := 1; i <= numFrames; i++ {
+				bid := fmt.Sprintf("60400.%d", i)
+				ask := fmt.Sprintf("60500.%d", i)
+				if err := c.Write(r.Context(), websocket.MessageText, arcusBBOFrame("channel_data", tsBase+int64(i), uint64(i), bid, ask)); err != nil {
+					return
+				}
+			}
+			close(serverSentAll)
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+		arc.cfg.WSURL = "ws" + strings.TrimPrefix(srv.URL, "http")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- arc.connect(ctx, make(map[uint16]arcusSymbolState))
+		}()
+		var stopOnce sync.Once
+		stop := func() { stopOnce.Do(func() { release(); cancel(); <-done }) }
+		t.Cleanup(stop)
+
+		select {
+		case <-consumerEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("consumer never received first frame")
+		}
+		select {
+		case <-serverSentAll:
+		case <-time.After(2 * time.Second):
+			t.Fatal("server stalled while consumer paused (reader not decoupled)")
+		}
+
+		// Release downstream consumer and verify all queued frames drain cleanly.
+		release()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if bbo, ok := matrix.ReadBBO(ExchangeArcus, 1); ok && bbo.BidPrice == 60400.64 {
+				if arc.FramesDropped() != 0 || arc.RingOverflows() != 0 {
+					t.Fatalf("unexpected drops during bounded slowdown: dropped=%d overflows=%d", arc.FramesDropped(), arc.RingOverflows())
+				}
+				if arc.FramesEnqueued() != numFrames {
+					t.Fatalf("FramesEnqueued=%d, want %d", arc.FramesEnqueued(), numFrames)
+				}
+				stop()
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatal("timed out waiting for buffered frames to publish after consumer resumed")
+	})
+
+	t.Run("overflow_drops_records_metrics_and_disconnects_cleanly", func(t *testing.T) {
+		arc, matrix, _ := newArcusBBOTestFeed(t, "arcus-ring-overflow")
+		// Seed SHM with an initial valid quote to verify overflow invalidates SHM on exit.
+		now := time.Now()
+		initStates := make(map[uint16]arcusSymbolState)
+		if err := arc.handleMessage(arcusBBOFrame("channel_data", now.UnixMicro(), 1, "60415.1", "60415.2"), now, initStates); err != nil {
+			t.Fatal(err)
+		}
+
+		// Stall the consumer until connCtx is canceled by overflow.
+		arc.onFrameConsume = func(ctx context.Context) {
+			<-ctx.Done()
+		}
+
+		tsBase := now.UnixMicro()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			for range 2 {
+				var sub map[string]any
+				if wsjson.Read(r.Context(), c, &sub) != nil {
+					return
+				}
+			}
+			// Send well over cap(1024)+1 frames; reader must overflow and disconnect
+			// without blocking TCP.
+			for i := 1; i <= arcusFrameRingCapacity+128; i++ {
+				if err := c.Write(r.Context(), websocket.MessageText, arcusBBOFrame("channel_data", tsBase+int64(i), uint64(i), "60415.1", "60415.2")); err != nil {
+					return
+				}
+			}
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+		arc.cfg.WSURL = "ws" + strings.TrimPrefix(srv.URL, "http")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err := arc.connect(ctx, make(map[uint16]arcusSymbolState))
+		if !errors.Is(err, errArcusFrameRingOverflow) {
+			t.Fatalf("expected errArcusFrameRingOverflow, got %v", err)
+		}
+		if arc.FramesDropped() == 0 || arc.RingOverflows() == 0 {
+			t.Fatalf("expected non-zero overflow metrics, got dropped=%d overflows=%d", arc.FramesDropped(), arc.RingOverflows())
+		}
+		if arc.FramesEnqueued() < arcusFrameRingCapacity || arc.FramesEnqueued() > arcusFrameRingCapacity+1 {
+			t.Fatalf("FramesEnqueued=%d, want %d..%d", arc.FramesEnqueued(), arcusFrameRingCapacity, arcusFrameRingCapacity+1)
+		}
+		if _, live := matrix.ReadBBO(ExchangeArcus, 1); live {
+			t.Fatal("expected SHM BBO invalidated after ring overflow disconnect")
+		}
+	})
 }

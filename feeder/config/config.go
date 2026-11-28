@@ -38,6 +38,16 @@ type ExchangeSection struct {
 	FeederFastBook      bool              `toml:"feeder_fast_book"`
 	FeederBBOChannel    bool              `toml:"feeder_bbo_channel"`
 
+	// ArcusThrottleMs sets the optional Arcus `bbo` subscription throttleMs
+	// (default 0 = unthrottled). Allowed values: 0, 100, 250, 500, 1000, 2000.
+	// Note: throttleMs is for reference-only non-quoting symbols; NEVER use
+	// throttleMs on active quoting symbols.
+	ArcusThrottleMs int `toml:"arcus_throttle_ms"`
+
+	// ArcusDisableL2Depth disables Arcus `l2Orderbook` depth subscription when
+	// true. Default false preserves `l2Orderbook + bbo` subscriptions.
+	ArcusDisableL2Depth bool `toml:"arcus_disable_l2_depth"`
+
 	// Strategy settings (ignored by feeder)
 	ExchangeID uint16 `toml:"exchange_id"`
 	// ... other fields ignored by feeder
@@ -53,6 +63,16 @@ type ExchangeConfig struct {
 	PublicSymbols map[string]string `toml:"public_symbols"`
 	FastBook      bool              `toml:"fast_book"`
 	BBOChannel    bool              `toml:"bbo_channel"`
+
+	// ArcusThrottleMs sets the optional Arcus `bbo` subscription throttleMs
+	// (default 0 = unthrottled). Allowed values: 0, 100, 250, 500, 1000, 2000.
+	// Note: throttleMs is for reference-only non-quoting symbols; NEVER use
+	// throttleMs on active quoting symbols.
+	ArcusThrottleMs int `toml:"arcus_throttle_ms"`
+
+	// ArcusDisableL2Depth disables Arcus `l2Orderbook` depth subscription when
+	// true. Default false preserves `l2Orderbook + bbo` subscriptions.
+	ArcusDisableL2Depth bool `toml:"arcus_disable_l2_depth"`
 }
 
 // AllPublicSymbols merges primary Symbols with optional PublicSymbols for
@@ -112,10 +132,12 @@ func (c *Config) ToExchangeMap() map[string]ExchangeConfig {
 			BBOChannel: c.TradeXYZ.FeederBBOChannel,
 		},
 		"arcus": {
-			Enabled: c.Arcus.FeederEnabled,
-			WSURL:   c.Arcus.FeederWSURL,
-			RESTURL: c.Arcus.FeederRESTURL,
-			Symbols: c.Arcus.FeederSymbols,
+			Enabled:             c.Arcus.FeederEnabled,
+			WSURL:               c.Arcus.FeederWSURL,
+			RESTURL:             c.Arcus.FeederRESTURL,
+			Symbols:             c.Arcus.FeederSymbols,
+			ArcusThrottleMs:     c.Arcus.ArcusThrottleMs,
+			ArcusDisableL2Depth: c.Arcus.ArcusDisableL2Depth,
 		},
 		"binance": {
 			Enabled: c.Binance.FeederEnabled,
@@ -141,6 +163,14 @@ func LoadWithMode(path string, publicOnly bool) (*Config, error) {
 		return nil, err
 	}
 
+	if raw, ok := os.LookupEnv("ARCUS_THROTTLE_MS"); ok && strings.TrimSpace(raw) != "" {
+		v, err := strconv.Atoi(strings.TrimSpace(raw))
+		if err != nil {
+			return nil, fmt.Errorf("invalid ARCUS_THROTTLE_MS %q: %w", raw, err)
+		}
+		c.Arcus.ArcusThrottleMs = v
+	}
+
 	if err := c.ValidateWithMode(publicOnly); err != nil {
 		return nil, err
 	}
@@ -163,6 +193,19 @@ func (c *Config) SymbolTable() map[string]uint16 {
 	return c.Symbols
 }
 
+// ValidateArcusThrottleMs validates that throttleMs is 0 (unthrottled) or one
+// of the discrete Arcus-supported throttle intervals: 100, 250, 500, 1000, 2000.
+// Note: throttleMs is strictly for reference-only non-quoting symbols; NEVER
+// use throttleMs on active quoting symbols.
+func ValidateArcusThrottleMs(throttleMs int) error {
+	switch throttleMs {
+	case 0, 100, 250, 500, 1000, 2000:
+		return nil
+	default:
+		return fmt.Errorf("arcus feeder invalid throttleMs %d: must be one of 0, 100, 250, 500, 1000, 2000", throttleMs)
+	}
+}
+
 // Validate rejects configurations that cannot be represented by the current
 // single-position account SHM ABI when private account tracking is active.
 func (c *Config) Validate() error {
@@ -173,6 +216,9 @@ func (c *Config) Validate() error {
 // publicOnly is true, [lighter] is not bound to the single-market private
 // account-stats SHM limit and may subscribe multiple public markets directly.
 func (c *Config) ValidateWithMode(publicOnly bool) error {
+	if err := ValidateArcusThrottleMs(c.Arcus.ArcusThrottleMs); err != nil {
+		return err
+	}
 	seen := make(map[uint16]string, len(c.Symbols))
 	for name, id := range c.Symbols {
 		if name == "" || id == 0 || id >= MaxSymbolID {

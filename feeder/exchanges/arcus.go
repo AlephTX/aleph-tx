@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -30,7 +31,25 @@ type Arcus struct {
 	matrix      *shm.Matrix
 	depthWriter *shm.DepthWriter
 	symMap      map[string]uint16
+
+	framesEnqueued atomic.Uint64
+	framesDropped  atomic.Uint64
+	ringOverflows  atomic.Uint64
+
+	// Optional hook invoked by the frame consumer before handleMessage (tests only).
+	onFrameConsume func(context.Context)
 }
+
+// FramesEnqueued returns the cumulative count of WebSocket frames pushed into
+// the bounded decode ring.
+func (a *Arcus) FramesEnqueued() uint64 { return a.framesEnqueued.Load() }
+
+// FramesDropped returns the cumulative count of WebSocket frames dropped due
+// to bounded ring overflow.
+func (a *Arcus) FramesDropped() uint64 { return a.framesDropped.Load() }
+
+// RingOverflows returns the number of bounded ring overflow events observed.
+func (a *Arcus) RingOverflows() uint64 { return a.ringOverflows.Load() }
 
 func NewArcus(cfg config.ExchangeConfig, matrix *shm.Matrix, depthWriter *shm.DepthWriter) *Arcus {
 	return &Arcus{
@@ -503,6 +522,9 @@ func (st *arcusSymbolState) markDepth(seq uint64, tsUs int64) {
 }
 
 func (a *Arcus) Run(ctx context.Context) error {
+	if err := config.ValidateArcusThrottleMs(a.cfg.ArcusThrottleMs); err != nil {
+		return err
+	}
 	a.invalidateAll()
 	states := make(map[uint16]arcusSymbolState, len(a.symMap))
 	return RunConnectionLoop(ctx, "arcus", func(ctx context.Context) error {
@@ -534,27 +556,89 @@ func (a *Arcus) invalidateAll() {
 }
 
 type arcusSubscribeRequest struct {
-	Type    string `json:"type"`
-	Channel string `json:"channel"`
-	ID      string `json:"id"`
-	NLevels int    `json:"nLevels,omitempty"`
+	Type       string `json:"type"`
+	Channel    string `json:"channel"`
+	ID         string `json:"id"`
+	NLevels    int    `json:"nLevels,omitempty"`
+	ThrottleMs int    `json:"throttleMs,omitempty"`
 }
 
 // arcusSubscribeRequests subscribes each market to the event-driven `bbo`
 // channel (top of book) and the fixed-cadence `l2Orderbook` channel (depth).
 func arcusSubscribeRequests(coins []string) []arcusSubscribeRequest {
-	requests := make([]arcusSubscribeRequest, 0, 2*len(coins))
+	requests, _ := arcusSubscribeRequestsWithOptions(coins, 0, false)
+	return requests
+}
+
+// arcusSubscribeRequestsWithOptions builds Arcus channel subscriptions.
+// ThrottleMs is validated strictly and attached ONLY to `bbo` subscriptions
+// when > 0 (never to `l2Orderbook`). Setting disableL2Depth omits `l2Orderbook`.
+func arcusSubscribeRequestsWithOptions(coins []string, throttleMs int, disableL2Depth bool) ([]arcusSubscribeRequest, error) {
+	if err := config.ValidateArcusThrottleMs(throttleMs); err != nil {
+		return nil, err
+	}
+	perCoin := 2
+	if disableL2Depth {
+		perCoin = 1
+	}
+	requests := make([]arcusSubscribeRequest, 0, perCoin*len(coins))
 	for _, coin := range coins {
+		if !disableL2Depth {
+			requests = append(requests,
+				arcusSubscribeRequest{Type: "subscribe", Channel: "l2Orderbook", ID: coin, NLevels: 20},
+			)
+		}
 		requests = append(requests,
-			arcusSubscribeRequest{Type: "subscribe", Channel: "l2Orderbook", ID: coin, NLevels: 20},
-			arcusSubscribeRequest{Type: "subscribe", Channel: "bbo", ID: coin},
+			arcusSubscribeRequest{Type: "subscribe", Channel: "bbo", ID: coin, ThrottleMs: throttleMs},
 		)
 	}
-	return requests
+	return requests, nil
+}
+
+const (
+	arcusFrameRingCapacity = 1024
+	maxArcusPooledFrameCap = 64 << 10
+)
+
+var errArcusFrameRingOverflow = errors.New("arcus frame ring overflow")
+
+var arcusFramePool = sync.Pool{
+	New: func() any {
+		b := new(bytes.Buffer)
+		b.Grow(4096)
+		return b
+	},
+}
+
+func getArcusFrameBuf() *bytes.Buffer {
+	b := arcusFramePool.Get().(*bytes.Buffer)
+	b.Reset()
+	return b
+}
+
+func putArcusFrameBuf(b *bytes.Buffer) {
+	if b == nil {
+		return
+	}
+	if b.Cap() > maxArcusPooledFrameCap {
+		return
+	}
+	b.Reset()
+	arcusFramePool.Put(b)
 }
 
 func (a *Arcus) connect(ctx context.Context, states map[uint16]arcusSymbolState) error {
 	defer a.invalidateAll()
+
+	coins := make([]string, 0, len(a.symMap))
+	for coin := range a.symMap {
+		coins = append(coins, coin)
+	}
+	slices.Sort(coins)
+	subs, err := arcusSubscribeRequestsWithOptions(coins, a.cfg.ArcusThrottleMs, a.cfg.ArcusDisableL2Depth)
+	if err != nil {
+		return err
+	}
 
 	// Sequence numbers are only compared within one connection.
 	for symID, st := range states {
@@ -563,7 +647,10 @@ func (a *Arcus) connect(ctx context.Context, states map[uint16]arcusSymbolState)
 		states[symID] = st
 	}
 
-	c, _, err := websocket.Dial(ctx, a.cfg.WSURL, nil)
+	connCtx, connCancel := context.WithCancel(ctx)
+	defer connCancel()
+
+	c, _, err := websocket.Dial(connCtx, a.cfg.WSURL, nil)
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
 	}
@@ -572,39 +659,114 @@ func (a *Arcus) connect(ctx context.Context, states map[uint16]arcusSymbolState)
 
 	log.Printf("arcus: connected to %s", a.cfg.WSURL)
 
-	coins := make([]string, 0, len(a.symMap))
-	for coin := range a.symMap {
-		coins = append(coins, coin)
-	}
-	slices.Sort(coins)
-	for _, sub := range arcusSubscribeRequests(coins) {
-		if err := wsjson.Write(ctx, c, sub); err != nil {
+	for _, sub := range subs {
+		if err := wsjson.Write(connCtx, c, sub); err != nil {
 			return fmt.Errorf("subscribe %s %s: %w", sub.Channel, sub.ID, err)
 		}
 	}
-	log.Printf("arcus: subscribed to l2Orderbook+bbo for %v", coins)
+	if a.cfg.ArcusDisableL2Depth {
+		log.Printf("arcus: subscribed to bbo (l2Orderbook disabled, throttleMs=%d) for %v", a.cfg.ArcusThrottleMs, coins)
+	} else {
+		log.Printf("arcus: subscribed to l2Orderbook+bbo (throttleMs=%d) for %v", a.cfg.ArcusThrottleMs, coins)
+	}
 
-	stopKeepalive := wsutil.StartKeepalive(ctx, "arcus", c, 15*time.Second, nil)
+	stopKeepalive := wsutil.StartKeepalive(connCtx, "arcus", c, 15*time.Second, nil)
 	defer stopKeepalive()
 
-	var frameBuf bytes.Buffer
-	frameBuf.Grow(4096)
-	for {
-		msgType, r, err := c.Reader(ctx)
-		if err != nil {
-			return err
+	frameCh := make(chan *bytes.Buffer, arcusFrameRingCapacity)
+	var errMu sync.Mutex
+	var firstErr error
+	setErr := func(err error) {
+		if err == nil {
+			return
 		}
-		if msgType != websocket.MessageText && msgType != websocket.MessageBinary {
-			continue
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
 		}
-		frameBuf.Reset()
-		if _, err := frameBuf.ReadFrom(r); err != nil {
-			return err
-		}
-		if err := a.handleMessage(frameBuf.Bytes(), time.Now(), states); err != nil {
-			return err
-		}
+		errMu.Unlock()
 	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// Reader goroutine: drains socket frames into the bounded non-blocking ring
+	// so transient downstream decode/SHM stalls never back up TCP into 4408.
+	go func() {
+		defer wg.Done()
+		defer close(frameCh)
+		for {
+			msgType, r, err := c.Reader(connCtx)
+			if err != nil {
+				setErr(err)
+				return
+			}
+			if msgType != websocket.MessageText && msgType != websocket.MessageBinary {
+				continue
+			}
+			frame := getArcusFrameBuf()
+			if _, err := frame.ReadFrom(r); err != nil {
+				putArcusFrameBuf(frame)
+				setErr(err)
+				return
+			}
+			select {
+			case frameCh <- frame:
+				a.framesEnqueued.Add(1)
+			default:
+				putArcusFrameBuf(frame)
+				if connCtx.Err() != nil {
+					setErr(connCtx.Err())
+					return
+				}
+				a.framesDropped.Add(1)
+				a.ringOverflows.Add(1)
+				log.Printf("arcus: frame ring overflow (cap=%d, dropped=%d); closing connection for clean reconnect",
+					arcusFrameRingCapacity, a.framesDropped.Load())
+				setErr(errArcusFrameRingOverflow)
+				connCancel()
+				return
+			}
+		}
+	}()
+
+	// Consumer goroutine: owns `states` exclusively and decodes/publishes frames.
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-connCtx.Done():
+				return
+			case frame, ok := <-frameCh:
+				if !ok {
+					return
+				}
+				if a.onFrameConsume != nil {
+					a.onFrameConsume(connCtx)
+				}
+				if connCtx.Err() != nil {
+					putArcusFrameBuf(frame)
+					return
+				}
+				err := a.handleMessage(frame.Bytes(), time.Now(), states)
+				putArcusFrameBuf(frame)
+				if err != nil {
+					setErr(err)
+					connCancel()
+					return
+				}
+			}
+		}
+	}()
+
+	wg.Wait()
+	for frame := range frameCh {
+		putArcusFrameBuf(frame)
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+	return connCtx.Err()
 }
 
 var (

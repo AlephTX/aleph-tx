@@ -78,6 +78,9 @@ async fn schedule_failures_are_not_order_acks_or_successful_renewals() {
         match error.downcast_ref::<ExecutionError>().unwrap() {
             ExecutionError::Rejected { .. } => assert!(rejected, "{status}"),
             ExecutionError::Uncertain { .. } => assert!(!rejected, "{status}"),
+            ExecutionError::RateLimited { .. } | ExecutionError::TransmissionFailed { .. } => {
+                panic!("unexpected ExecutionError variant for scheduleCancel {status}")
+            }
         }
         server.await.unwrap();
     }

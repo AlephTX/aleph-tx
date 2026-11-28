@@ -1,7 +1,9 @@
 pub mod error;
 pub mod ffi;
+pub mod private_ws;
 pub mod risk;
 pub mod trading;
+pub mod ws_codec;
 
 pub(crate) fn valid_market_id(id: i64) -> bool {
     // v1.0.12 reserves 255 as the null market index.

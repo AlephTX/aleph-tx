@@ -7,7 +7,9 @@
 
 mod client;
 mod model;
+pub mod private_ws;
 mod signing;
+pub mod ws_codec;
 
 pub use client::{
     AccountState, AssetPosition, HyperliquidInfo, HyperliquidTrading, LocatedOrder, MarginSummary,
@@ -15,7 +17,17 @@ pub use client::{
     UserFill, aggregate_multi_dex_equity, aggregate_multi_dex_margin_used,
 };
 pub use model::*;
+pub use private_ws::{
+    DEFAULT_HL_FILL_DEDUP_CAPACITY, DEFAULT_HL_IDLE_PING_INTERVAL,
+    DEFAULT_HL_SUBSCRIBE_ACK_TIMEOUT, HyperliquidCoinFilter, HyperliquidPrivateChannel,
+    HyperliquidPrivateWs, HyperliquidPrivateWsConfig, HyperliquidPrivateWsEvent,
+    HyperliquidPrivateWsMetrics,
+};
 pub use signing::{HyperliquidSigner, L1Signature, action_hash};
+pub use ws_codec::{
+    HyperliquidSignedAction, HyperliquidWsCodec, HyperliquidWsOp, ModifyAction,
+    classify_ws_response, hyperliquid_ws_url,
+};
 
 #[cfg(test)]
 mod tests;

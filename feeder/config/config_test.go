@@ -1,6 +1,11 @@
 package config
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 func TestValidateLighterPositionScope(t *testing.T) {
 	c := Config{Lighter: ExchangeSection{FeederEnabled: true, FeederWSURL: "wss://example.test", FeederSymbols: map[string]string{"ETH": "0", "BTC": "1"}}}
@@ -141,5 +146,101 @@ func TestOasisFeederConfigEnablesHyperliquidLowLatency(t *testing.T) {
 		if !cfg.FastBook || !cfg.BBOChannel {
 			t.Fatalf("%s: ToExchangeMap FastBook=%v BBOChannel=%v, want true/true", name, cfg.FastBook, cfg.BBOChannel)
 		}
+	}
+}
+
+func TestArcusThrottleMsValidationAndDefaults(t *testing.T) {
+	base := func() Config {
+		return Config{
+			Symbols: map[string]uint16{"BTC": 1001},
+			Arcus: ExchangeSection{
+				FeederEnabled: true,
+				FeederWSURL:   "wss://api.arcus.xyz/v1/ws",
+				FeederSymbols: map[string]string{"BTC": "BTC-USD"},
+			},
+		}
+	}
+
+	// Backward-compatible defaults: 0 = unthrottled, L2 depth enabled.
+	defCfg := base()
+	if err := defCfg.Validate(); err != nil {
+		t.Fatalf("default Arcus config rejected: %v", err)
+	}
+	arcMap := defCfg.ToExchangeMap()["arcus"]
+	if arcMap.ArcusThrottleMs != 0 || arcMap.ArcusDisableL2Depth {
+		t.Fatalf("unexpected Arcus defaults: %+v", arcMap)
+	}
+
+	for _, valid := range []int{0, 100, 250, 500, 1000, 2000} {
+		cfg := base()
+		cfg.Arcus.ArcusThrottleMs = valid
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("valid throttleMs %d rejected: %v", valid, err)
+		}
+		if got := cfg.ToExchangeMap()["arcus"].ArcusThrottleMs; got != valid {
+			t.Fatalf("ToExchangeMap ArcusThrottleMs=%d, want %d", got, valid)
+		}
+	}
+
+	for _, invalid := range []int{-100, -1, 1, 50, 150, 300, 750, 1500, 5000} {
+		cfg := base()
+		cfg.Arcus.ArcusThrottleMs = invalid
+		err := cfg.Validate()
+		if err == nil {
+			t.Fatalf("invalid throttleMs %d accepted", invalid)
+		}
+		if !strings.Contains(err.Error(), "throttleMs") {
+			t.Fatalf("error for throttleMs %d should mention throttleMs: %v", invalid, err)
+		}
+		if err := ValidateArcusThrottleMs(invalid); err == nil {
+			t.Fatalf("ValidateArcusThrottleMs(%d) returned nil", invalid)
+		}
+	}
+}
+
+func TestArcusConfigTOMLAndEnvOverrides(t *testing.T) {
+	dir := t.TempDir()
+	tomlPath := filepath.Join(dir, "arcus.toml")
+	content := `
+[symbols]
+BTC = 1001
+
+[arcus]
+feeder_enabled = true
+feeder_ws_url = "wss://api.arcus.xyz/v1/ws"
+feeder_symbols = { BTC = "BTC-USD" }
+arcus_throttle_ms = 250
+arcus_disable_l2_depth = true
+`
+	if err := os.WriteFile(tomlPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := Load(tomlPath)
+	if err != nil {
+		t.Fatalf("Load valid TOML failed: %v", err)
+	}
+	arc := c.ToExchangeMap()["arcus"]
+	if arc.ArcusThrottleMs != 250 || !arc.ArcusDisableL2Depth {
+		t.Fatalf("unexpected TOML Arcus config: %+v", arc)
+	}
+
+	t.Setenv("ARCUS_THROTTLE_MS", "500")
+	cEnv, err := Load(tomlPath)
+	if err != nil {
+		t.Fatalf("Load with valid ARCUS_THROTTLE_MS failed: %v", err)
+	}
+	if got := cEnv.ToExchangeMap()["arcus"].ArcusThrottleMs; got != 500 {
+		t.Fatalf("ARCUS_THROTTLE_MS override=%d, want 500", got)
+	}
+
+	t.Setenv("ARCUS_THROTTLE_MS", "300")
+	if _, err := Load(tomlPath); err == nil {
+		t.Fatal("Load accepted invalid ARCUS_THROTTLE_MS=300")
+	}
+
+	t.Setenv("ARCUS_THROTTLE_MS", "not-an-int")
+	if _, err := Load(tomlPath); err == nil {
+		t.Fatal("Load accepted non-integer ARCUS_THROTTLE_MS")
 	}
 }

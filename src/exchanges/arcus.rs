@@ -1,13 +1,15 @@
 //! Arcus perpetual-market data, order signing, and REST execution.
 mod cancel_lease;
+pub mod private_ws;
 mod rest;
 mod scheduled_cancel;
+pub mod ws_codec;
 use anyhow::{Context, Result, ensure};
 pub use cancel_lease::{CancelLease, CancelLeasePolicy, CancelRenewal};
 use ed25519_dalek::{Signer, SigningKey};
 pub use rest::{
     AccountSummary, ArcusTrading, ExecutionError, Fill, HistoryWindow, Order, OrderReceipt,
-    Position, PreparedLimit,
+    Position, PreparedLimit, PreparedModify, RateLimitPool, RateLimitSnapshot, RateLimitedError,
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 pub use scheduled_cancel::ScheduledCancelReceipt;
@@ -186,6 +188,26 @@ pub struct LimitOrder<'a> {
     pub client_id: &'a str,
 }
 
+/// Target identifier for an Arcus `/v1/modifyOrder` request (`orderId` XOR `clientId`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModifyTarget<'a> {
+    OrderId(&'a str),
+    ClientId(&'a str),
+}
+
+/// Parameters for modifying an existing resting Arcus limit order (`op = 3`).
+///
+/// `quantity` is the new **total** order quantity (inclusive of any already-filled size).
+#[derive(Debug, Clone)]
+pub struct ModifyOrder<'a> {
+    pub target: ModifyTarget<'a>,
+    pub side: Side,
+    pub quantity: Decimal,
+    pub price: Decimal,
+    pub time_in_force: TimeInForce,
+    pub reduce_only: bool,
+}
+
 /// Timestamp and signature headers must accompany this exact body.
 pub struct SignedRequest {
     pub path: &'static str,
@@ -209,6 +231,14 @@ impl Account {
             address: address.to_ascii_lowercase(),
             index,
         })
+    }
+
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    pub const fn index(&self) -> u8 {
+        self.index
     }
 }
 
@@ -297,6 +327,120 @@ impl ArcusSigner {
             "timeInForce": order.time_in_force, "reduceOnly": order.reduce_only,
             "goodTilTime": expiry_us.to_string(), "timestamp": timestamp_ns,
         }))
+    }
+
+    /// Sign an Arcus `modifyOrder` (`op = 3`) payload using the standard 40-day `goodTilTime`.
+    pub fn modify_limit(
+        &self,
+        market: &Market,
+        order: ModifyOrder<'_>,
+        timestamp_ns: u64,
+    ) -> Result<SignedRequest> {
+        const FORTY_DAYS_US: u64 = 40 * 86_400 * 1_000_000;
+        let expiry_us = (timestamp_ns / 1_000)
+            .checked_add(FORTY_DAYS_US)
+            .context("Arcus modify expiry overflow")?;
+        self.modify_limit_with_expiry(market, order, expiry_us, timestamp_ns)
+    }
+
+    /// Sign an Arcus `modifyOrder` (`op = 3`) payload with an explicit `goodTilTime` in Unix µs.
+    pub fn modify_limit_with_expiry(
+        &self,
+        market: &Market,
+        order: ModifyOrder<'_>,
+        good_til_time_us: u64,
+        timestamp_ns: u64,
+    ) -> Result<SignedRequest> {
+        ensure!(
+            market.status == "ONLINE" && market.contract_type == "PERPETUAL",
+            "Arcus market is not an online perpetual"
+        );
+        let (order_id, client_id) = match order.target {
+            ModifyTarget::OrderId(oid) => {
+                validate_id(oid)?;
+                (Some(oid), None)
+            }
+            ModifyTarget::ClientId(cid) => {
+                validate_client_id(cid)?;
+                (None, Some(cid))
+            }
+        };
+        let p = validate_price_tick(order.price, market.tick_size, &market.tick_tiers)?;
+        let q = units(order.quantity, market.step_size)?;
+        ensure!(
+            order.quantity >= market.min_order_size
+                && order.quantity <= market.max_order_size
+                && (order.reduce_only
+                    || order
+                        .quantity
+                        .checked_mul(order.price)
+                        .context("Arcus notional overflow")?
+                        >= market.min_order_notional),
+            "Arcus size/notional outside market limits"
+        );
+        let expiry_ns = good_til_time_us
+            .checked_mul(1_000)
+            .context("Arcus modify expiry overflow")?;
+        ensure!(
+            expiry_ns > timestamp_ns,
+            "Arcus modify goodTilTime must be in the future"
+        );
+        // Canonical op=3 payload with strict lexical field ordering.
+        #[derive(Serialize)]
+        struct Payload<'a> {
+            ad: &'a str,
+            ai: u8,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            c: Option<&'a str>,
+            ct: u64,
+            g: u64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            id: Option<&'a str>,
+            m: u16,
+            op: u8,
+            p: u64,
+            q: u64,
+            r: u8,
+            s: u8,
+            t: u8,
+            v: u8,
+        }
+        let payload = Payload {
+            ad: &self.account.address,
+            ai: self.account.index,
+            c: client_id,
+            ct: timestamp_ns,
+            g: expiry_ns,
+            id: order_id,
+            m: market.market_id,
+            op: 3,
+            p,
+            q,
+            r: u8::from(order.reduce_only),
+            s: order.side as u8,
+            t: order.time_in_force as u8,
+            v: 1,
+        };
+        // Exact modifyOrder body schema (additionalProperties: false):
+        // uses `side` (NOT `orderSide`), omits `orderType`, uses `clientTime` ns string.
+        let mut body = serde_json::json!({
+            "address": self.account.address,
+            "accountIndex": self.account.index,
+            "marketId": market.market_id,
+            "quantity": order.quantity.normalize().to_string(),
+            "price": order.price.normalize().to_string(),
+            "side": order.side,
+            "timeInForce": order.time_in_force,
+            "reduceOnly": order.reduce_only,
+            "goodTilTime": good_til_time_us.to_string(),
+            "clientTime": timestamp_ns.to_string(),
+        });
+        match (order_id, client_id) {
+            (Some(id), None) => body["orderId"] = id.into(),
+            (None, Some(cid)) => body["clientId"] = cid.into(),
+            _ => unreachable!(),
+        }
+        self.sign("/v1/modifyOrder", timestamp_ns, &payload, body)
     }
 
     pub fn cancel_by_order_id(
@@ -610,5 +754,66 @@ mod tests {
         .unwrap();
         book.validate().unwrap();
         assert!(book.best_bid.is_none() && book.best_ask.is_none());
+    }
+
+    #[test]
+    fn modify_limit_signs_exact_op3_payload_and_body_schema() {
+        let signer = ArcusSigner::new(SigningKey::from_bytes(&[7; 32]), ADDRESS, 2).unwrap();
+        let m = market();
+
+        let by_cid = signer
+            .modify_limit(
+                &m,
+                ModifyOrder {
+                    target: ModifyTarget::ClientId("a-0001-000000000007"),
+                    side: Side::Buy,
+                    quantity: Decimal::new(3, 3),
+                    price: Decimal::new(600005, 1),
+                    time_in_force: TimeInForce::Alo,
+                    reduce_only: false,
+                },
+                TS,
+            )
+            .unwrap();
+        assert_eq!(by_cid.path, "/v1/modifyOrder");
+        assert_eq!(by_cid.body["side"], "BUY");
+        assert!(by_cid.body.get("orderSide").is_none());
+        assert!(by_cid.body.get("orderType").is_none());
+        assert!(by_cid.body.get("timestamp").is_none());
+        assert_eq!(by_cid.body["clientTime"], TS.to_string());
+        assert_eq!(by_cid.body["goodTilTime"], "1803456000000000");
+        assert_eq!(by_cid.body["reduceOnly"], false);
+        assert_eq!(by_cid.body["clientId"], "a-0001-000000000007");
+        assert!(by_cid.body.get("orderId").is_none());
+        assert_eq!(by_cid.body.as_object().unwrap().len(), 11);
+        verify(
+            &signer,
+            &by_cid,
+            br#"{"ad":"0x11111111111111111111111111111111111111ab","ai":2,"c":"a-0001-000000000007","ct":1800000000000000000,"g":1803456000000000000,"m":1,"op":3,"p":600005,"q":3,"r":0,"s":0,"t":3,"v":1}"#,
+        );
+
+        let by_oid = signer
+            .modify_limit(
+                &m,
+                ModifyOrder {
+                    target: ModifyTarget::OrderId("ord-999"),
+                    side: Side::Sell,
+                    quantity: Decimal::new(2, 3),
+                    price: Decimal::new(600010, 1),
+                    time_in_force: TimeInForce::Gtt,
+                    reduce_only: true,
+                },
+                TS,
+            )
+            .unwrap();
+        assert_eq!(by_oid.body["orderId"], "ord-999");
+        assert!(by_oid.body.get("clientId").is_none());
+        assert_eq!(by_oid.body["side"], "SELL");
+        assert_eq!(by_oid.body.as_object().unwrap().len(), 11);
+        verify(
+            &signer,
+            &by_oid,
+            br#"{"ad":"0x11111111111111111111111111111111111111ab","ai":2,"ct":1800000000000000000,"g":1803456000000000000,"id":"ord-999","m":1,"op":3,"p":600010,"q":2,"r":1,"s":1,"t":0,"v":1}"#,
+        );
     }
 }

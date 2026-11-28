@@ -6,6 +6,7 @@ pub mod data_plane;
 pub mod error;
 pub mod exchange;
 pub mod exchanges;
+pub mod execution;
 pub mod funding_evidence;
 pub mod hedging;
 pub mod live_hedge;
@@ -19,6 +20,7 @@ pub mod shm_reader;
 pub mod strategy;
 pub mod telemetry;
 pub mod telemetry_sink;
+pub mod transport;
 pub mod types;
 pub mod venues;
 

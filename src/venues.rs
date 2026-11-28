@@ -963,6 +963,360 @@ pub fn compute_hip3_execution_fees(
     })
 }
 
+/// Scope of a published WebSocket limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WsLimitScope {
+    /// Enforced separately for each socket.
+    PerConnection,
+    /// One budget per source IP, summed across every connection from that IP and, when
+    /// [`VenueTransportProfile::ws_ip_budget_group`] is set, across every venue in the group.
+    PerIp,
+}
+
+/// A published WebSocket limit together with the scope it is enforced over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct WsLimit {
+    pub value: u32,
+    pub scope: WsLimitScope,
+}
+
+impl WsLimit {
+    pub const fn per_connection(value: u32) -> Self {
+        Self {
+            value,
+            scope: WsLimitScope::PerConnection,
+        }
+    }
+
+    pub const fn per_ip(value: u32) -> Self {
+        Self {
+            value,
+            scope: WsLimitScope::PerIp,
+        }
+    }
+}
+
+/// Transport, WS lifecycle, rate-limit, and client-order-ID profile for a venue (§2.1).
+///
+/// Values are the venue's published limits at `primary_source`, not measured headroom.
+/// Per-IP limits are shared by every process on the host, so a budget guard must be keyed by
+/// [`Self::ws_ip_budget_group`] (or `venue_id` when `None`), never by connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct VenueTransportProfile {
+    pub venue_id: &'static str,
+    pub ws_endpoint: Option<&'static str>,
+    pub ws_testnet_endpoint: Option<&'static str>,
+    pub supports_ws_write: bool,
+    pub supports_modify_order: bool,
+    /// Same vocabulary as [`VenueExecutionCapability::scheduled_cancel_support`]. The
+    /// registries agree except where the pinned capability snapshot predates the venue docs
+    /// (listed and checked by test).
+    pub scheduled_cancel: ScheduledCancelSupport,
+    pub supports_disconnect_cancel: bool,
+    pub has_private_ws_stream: bool,
+    /// Venues that draw from one shared per-IP WS budget (e.g. Hyperliquid core and its HIP-3
+    /// dexes on the same API host). `None` means the venue has its own budget.
+    pub ws_ip_budget_group: Option<&'static str>,
+    pub ws_max_inflight_posts: Option<WsLimit>,
+    pub ws_max_subs_per_conn: Option<u32>,
+    pub ws_max_subs_per_ip: Option<u32>,
+    pub ws_max_connections_per_ip: Option<u32>,
+    pub ws_max_new_connections_per_min_per_ip: Option<u32>,
+    /// Client-to-server messages per minute per IP (each venue documents what is exempt).
+    pub ws_max_client_msgs_per_min_per_ip: Option<u32>,
+    pub ws_max_conn_age_secs: Option<u64>,
+    pub ws_proactive_reconnect_secs: Option<u64>,
+    /// Client keepalive interval chosen by this codebase; must stay below
+    /// `ws_server_idle_close_secs` when both are set.
+    pub ws_idle_ping_interval_secs: Option<u64>,
+    /// The venue closes a connection after this many seconds without the documented
+    /// client traffic.
+    pub ws_server_idle_close_secs: Option<u64>,
+    pub ip_read_bucket_cap: Option<u32>,
+    pub ip_read_refill_per_sec: Option<u32>,
+    /// REST requests per rolling minute for the venue's Standard account tier only. Higher
+    /// tiers use weighted budgets that this profile does not model.
+    pub standard_tier_req_per_min_cap: Option<u32>,
+    /// Static cooldown after a firewall rate-limit hit. API-server cooldowns are
+    /// weight-dependent and not represented here.
+    pub firewall_cooldown_ms: Option<u64>,
+    /// Sustained WS trading actions per second (actions inside submitted transactions, not
+    /// messages), with the scope the venue enforces it over.
+    pub ws_trading_actions_per_sec: Option<WsLimit>,
+    /// Token-bucket burst capacity for WS trading actions.
+    pub ws_trading_action_burst: Option<WsLimit>,
+    /// REST request weight per rolling minute per account, shared by all API keys and
+    /// subaccounts of the account.
+    pub rest_account_weight_per_min_cap: Option<u32>,
+    /// REST requests per minute per source IP across all endpoints, public included.
+    pub rest_ip_req_per_min_cap: Option<u32>,
+    /// Lower per-IP budget shared by the venue's history endpoints:
+    /// `rest_history_ip_req_cap` requests per `rest_history_window_secs`.
+    pub rest_history_ip_req_cap: Option<u32>,
+    pub rest_history_window_secs: Option<u64>,
+    pub client_id_scheme: &'static str,
+    pub primary_source: &'static str,
+}
+
+const HL_RATE_LIMITS_SOURCE: &str = "https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits";
+
+/// Hyperliquid core and HIP-3 dexes served by `api.hyperliquid.xyz` share one per-IP budget:
+/// 10 connections, 30 new connections/min, 1000 subscriptions, 2000 messages/min and 100
+/// simultaneous inflight posts "across all websocket connections".
+const fn hyperliquid_family_profile(
+    venue_id: &'static str,
+    ws_testnet_endpoint: Option<&'static str>,
+) -> VenueTransportProfile {
+    VenueTransportProfile {
+        venue_id,
+        ws_endpoint: Some("wss://api.hyperliquid.xyz/ws"),
+        ws_testnet_endpoint,
+        supports_ws_write: true,
+        supports_modify_order: true,
+        scheduled_cancel: ScheduledCancelSupport::Supported,
+        supports_disconnect_cancel: false,
+        has_private_ws_stream: true,
+        ws_ip_budget_group: Some("hyperliquid_api"),
+        ws_max_inflight_posts: Some(WsLimit::per_ip(100)),
+        ws_max_subs_per_conn: None,
+        ws_max_subs_per_ip: Some(1_000),
+        ws_max_connections_per_ip: Some(10),
+        ws_max_new_connections_per_min_per_ip: Some(30),
+        ws_max_client_msgs_per_min_per_ip: Some(2_000),
+        ws_max_conn_age_secs: None,
+        ws_proactive_reconnect_secs: None,
+        ws_idle_ping_interval_secs: Some(45),
+        ws_server_idle_close_secs: Some(60),
+        ip_read_bucket_cap: None,
+        ip_read_refill_per_sec: None,
+        standard_tier_req_per_min_cap: None,
+        firewall_cooldown_ms: None,
+        ws_trading_actions_per_sec: None,
+        ws_trading_action_burst: None,
+        rest_account_weight_per_min_cap: None,
+        rest_ip_req_per_min_cap: None,
+        rest_history_ip_req_cap: None,
+        rest_history_window_secs: None,
+        client_id_scheme: "128-bit hex cloid (0x{epoch:016x}{seq:016x})",
+        primary_source: HL_RATE_LIMITS_SOURCE,
+    }
+}
+
+/// Audited transport profiles for Arcus, Hyperliquid (plus HIP-3 peers), Lighter, Bulk, and Backpack.
+pub fn audited_transport_profiles() -> Vec<VenueTransportProfile> {
+    vec![
+        // https://docs.arcus.xyz/api-reference/rate-limits.md ("WebSocket limits") and
+        // websocket.md ("Dead man's switch (scheduleCancel)"; "No cancel-on-disconnect").
+        VenueTransportProfile {
+            venue_id: "arcus",
+            ws_endpoint: Some("wss://api.arcus.xyz/v1/ws"),
+            ws_testnet_endpoint: Some("wss://api.testnet.arcus.xyz/v1/ws"),
+            supports_ws_write: true,
+            supports_modify_order: true,
+            scheduled_cancel: ScheduledCancelSupport::Supported,
+            supports_disconnect_cancel: false,
+            has_private_ws_stream: true,
+            ws_ip_budget_group: None,
+            ws_max_inflight_posts: Some(WsLimit::per_connection(50)),
+            ws_max_subs_per_conn: Some(100),
+            ws_max_subs_per_ip: Some(1_000),
+            ws_max_connections_per_ip: Some(50),
+            ws_max_new_connections_per_min_per_ip: Some(50),
+            ws_max_client_msgs_per_min_per_ip: Some(1_000),
+            ws_max_conn_age_secs: Some(86_400),
+            ws_proactive_reconnect_secs: Some(82_800),
+            ws_idle_ping_interval_secs: None,
+            ws_server_idle_close_secs: None,
+            ip_read_bucket_cap: Some(1_500),
+            ip_read_refill_per_sec: Some(25),
+            standard_tier_req_per_min_cap: None,
+            firewall_cooldown_ms: None,
+            ws_trading_actions_per_sec: None,
+            ws_trading_action_burst: None,
+            rest_account_weight_per_min_cap: None,
+            rest_ip_req_per_min_cap: None,
+            rest_history_ip_req_cap: None,
+            rest_history_window_secs: None,
+            client_id_scheme: "1..=36 ASCII (a-{epoch:04x}-{seq:012x})",
+            primary_source: "https://docs.arcus.xyz/api-reference/rate-limits.md",
+        },
+        hyperliquid_family_profile("hyperliquid", Some("wss://api.hyperliquid-testnet.xyz/ws")),
+        // HIP-3 peers: no testnet deployment of these specific dexes is documented.
+        hyperliquid_family_profile("trade_xyz", None),
+        hyperliquid_family_profile("entropy", None),
+        // https://docs.lighter.xyz/developers/reference/rate-limits.md (Lighter tab) and
+        // https://docs.lighter.xyz/api/websocket.md ("Keepalive Requirements": a client frame
+        // at least every 2 minutes). Scheduled cancel-all is cancel-all TIF `1` per
+        // https://docs.lighter.xyz/developers/integration-guides/signing-transactions.md,
+        // not yet probed on this stack.
+        VenueTransportProfile {
+            venue_id: "lighter",
+            ws_endpoint: Some("wss://mainnet.zklighter.elliot.ai/stream"),
+            ws_testnet_endpoint: Some("wss://api.testnet.lighter.xyz/stream"),
+            supports_ws_write: true,
+            supports_modify_order: true,
+            scheduled_cancel: ScheduledCancelSupport::SdkDocumentedProbeRequired,
+            supports_disconnect_cancel: false,
+            has_private_ws_stream: true,
+            ws_ip_budget_group: None,
+            // Unauthenticated limits; sendTx/sendTxBatch are not counted in inflight or
+            // messages/min.
+            ws_max_inflight_posts: Some(WsLimit::per_ip(50)),
+            ws_max_subs_per_conn: Some(1_000),
+            ws_max_subs_per_ip: Some(1_000),
+            ws_max_connections_per_ip: Some(50),
+            ws_max_new_connections_per_min_per_ip: None,
+            ws_max_client_msgs_per_min_per_ip: Some(200),
+            ws_max_conn_age_secs: None,
+            ws_proactive_reconnect_secs: None,
+            ws_idle_ping_interval_secs: Some(60),
+            ws_server_idle_close_secs: Some(120),
+            ip_read_bucket_cap: None,
+            ip_read_refill_per_sec: None,
+            standard_tier_req_per_min_cap: Some(60),
+            firewall_cooldown_ms: Some(60_000),
+            ws_trading_actions_per_sec: None,
+            ws_trading_action_burst: None,
+            rest_account_weight_per_min_cap: None,
+            rest_ip_req_per_min_cap: None,
+            rest_history_ip_req_cap: None,
+            rest_history_window_secs: None,
+            client_id_scheme: "startup-ms counter 1..=(1<<48)-1",
+            primary_source: "https://docs.lighter.xyz/developers/reference/rate-limits.md",
+        },
+        // Same pages, "Lighter on Robinhood Chain" tab, plus
+        // https://docs.lighter.xyz/developers/robinhood-chain/overview.md for endpoints.
+        VenueTransportProfile {
+            venue_id: "lighter_robinhood",
+            ws_endpoint: Some("wss://api.rh.lighter.xyz/stream"),
+            ws_testnet_endpoint: Some("wss://api.rh-testnet.lighter.xyz/stream"),
+            supports_ws_write: true,
+            supports_modify_order: true,
+            scheduled_cancel: ScheduledCancelSupport::SdkDocumentedProbeRequired,
+            supports_disconnect_cancel: false,
+            has_private_ws_stream: true,
+            ws_ip_budget_group: None,
+            ws_max_inflight_posts: Some(WsLimit::per_ip(50)),
+            ws_max_subs_per_conn: Some(500),
+            ws_max_subs_per_ip: Some(5_000),
+            ws_max_connections_per_ip: Some(255),
+            ws_max_new_connections_per_min_per_ip: None,
+            ws_max_client_msgs_per_min_per_ip: Some(200),
+            ws_max_conn_age_secs: None,
+            ws_proactive_reconnect_secs: None,
+            ws_idle_ping_interval_secs: Some(60),
+            ws_server_idle_close_secs: Some(120),
+            ip_read_bucket_cap: None,
+            ip_read_refill_per_sec: None,
+            standard_tier_req_per_min_cap: Some(60),
+            firewall_cooldown_ms: Some(60_000),
+            ws_trading_actions_per_sec: None,
+            ws_trading_action_burst: None,
+            rest_account_weight_per_min_cap: None,
+            rest_ip_req_per_min_cap: None,
+            rest_history_ip_req_cap: None,
+            rest_history_window_secs: None,
+            client_id_scheme: "startup-ms counter 1..=(1<<48)-1",
+            primary_source: "https://docs.lighter.xyz/developers/reference/rate-limits.md",
+        },
+        // https://docs.bulk.trade/api-reference/rate-limits.md ("WebSocket"): 15 concurrent
+        // connections and 45 new connection attempts/minute per IP; trading actions 32/s
+        // with a 96-action burst per connection. Server pings every 30 s, pong within 10 s.
+        // WS writes: https://docs.bulk.trade/api-reference/ws-trading.md ("Post Request
+        // Format": orders and other actions use the `post` method). This repository has
+        // no BULK writer yet; the pinned capability row keeps the venue `ReadOnly` here.
+        VenueTransportProfile {
+            venue_id: "bulk",
+            ws_endpoint: Some("wss://mainnet-ws1.bulk.trade"),
+            ws_testnet_endpoint: Some("wss://exchange-ws1.bulk.trade"),
+            supports_ws_write: true,
+            supports_modify_order: false,
+            scheduled_cancel: ScheduledCancelSupport::Unsupported,
+            supports_disconnect_cancel: false,
+            has_private_ws_stream: true,
+            ws_ip_budget_group: None,
+            ws_max_inflight_posts: None,
+            ws_max_subs_per_conn: None,
+            ws_max_subs_per_ip: None,
+            ws_max_connections_per_ip: Some(15),
+            ws_max_new_connections_per_min_per_ip: Some(45),
+            ws_max_client_msgs_per_min_per_ip: None,
+            ws_max_conn_age_secs: None,
+            ws_proactive_reconnect_secs: None,
+            ws_idle_ping_interval_secs: None,
+            ws_server_idle_close_secs: None,
+            ip_read_bucket_cap: None,
+            ip_read_refill_per_sec: None,
+            standard_tier_req_per_min_cap: None,
+            firewall_cooldown_ms: None,
+            ws_trading_actions_per_sec: Some(WsLimit::per_connection(32)),
+            ws_trading_action_burst: Some(WsLimit::per_connection(96)),
+            rest_account_weight_per_min_cap: None,
+            rest_ip_req_per_min_cap: None,
+            rest_history_ip_req_cap: None,
+            rest_history_window_secs: None,
+            client_id_scheme: "read_only",
+            primary_source: "https://docs.bulk.trade/api-reference/rate-limits.md",
+        },
+        // https://docs.backpack.exchange ("Keeping the connection alive": server Ping every
+        // 60 s; closes after 120 s with no Ping or Pong from the client). No published WS
+        // connection or subscription limits. REST ("Rate limits"): 1,000 request weight per
+        // minute per account (shared by all API keys and subaccounts), 2,000 requests per
+        // minute per IP across all endpoints, and 60 requests per 2 minutes per IP shared by
+        // the order, fill and trade history endpoints. A request over a limit gets a 429.
+        VenueTransportProfile {
+            venue_id: "backpack",
+            ws_endpoint: Some("wss://ws.backpack.exchange"),
+            ws_testnet_endpoint: None,
+            supports_ws_write: false,
+            supports_modify_order: false,
+            scheduled_cancel: ScheduledCancelSupport::Unsupported,
+            supports_disconnect_cancel: false,
+            has_private_ws_stream: true,
+            ws_ip_budget_group: None,
+            ws_max_inflight_posts: None,
+            ws_max_subs_per_conn: None,
+            ws_max_subs_per_ip: None,
+            ws_max_connections_per_ip: None,
+            ws_max_new_connections_per_min_per_ip: None,
+            ws_max_client_msgs_per_min_per_ip: None,
+            ws_max_conn_age_secs: None,
+            ws_proactive_reconnect_secs: None,
+            ws_idle_ping_interval_secs: Some(20),
+            ws_server_idle_close_secs: Some(120),
+            ip_read_bucket_cap: None,
+            ip_read_refill_per_sec: None,
+            standard_tier_req_per_min_cap: None,
+            firewall_cooldown_ms: None,
+            ws_trading_actions_per_sec: None,
+            ws_trading_action_burst: None,
+            rest_account_weight_per_min_cap: Some(1_000),
+            rest_ip_req_per_min_cap: Some(2_000),
+            rest_history_ip_req_cap: Some(60),
+            rest_history_window_secs: Some(120),
+            client_id_scheme: "uint32 clientId",
+            primary_source: "https://docs.backpack.exchange",
+        },
+    ]
+}
+
+/// Look up a venue's transport profile by canonical ID or known alias.
+pub fn lookup_venue_transport_profile(venue_id: &str) -> Option<VenueTransportProfile> {
+    let canonical = match venue_id {
+        "lighter_core" | "lighter-core" => "lighter",
+        "lighter_rh" | "lighter-robinhood" => "lighter_robinhood",
+        "hl" => "hyperliquid",
+        "tradexyz" | "trade-xyz" | "xyz" => "trade_xyz",
+        "io" => "entropy",
+        "bp" => "backpack",
+        other => other,
+    };
+    audited_transport_profiles()
+        .into_iter()
+        .find(|profile| profile.venue_id == canonical)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1548,5 +1902,201 @@ mod tests {
                 .reasons
                 .contains(&"stablecoin_depeg_halt:USDG".to_string())
         );
+    }
+
+    #[test]
+    fn transport_profiles_cover_eight_venues_and_aliases() {
+        let profiles = audited_transport_profiles();
+        assert_eq!(profiles.len(), 8);
+
+        let arcus = lookup_venue_transport_profile("arcus").unwrap();
+        assert_eq!(arcus.ws_endpoint, Some("wss://api.arcus.xyz/v1/ws"));
+        assert_eq!(
+            arcus.ws_max_inflight_posts,
+            Some(WsLimit::per_connection(50))
+        );
+        assert_eq!(arcus.scheduled_cancel, ScheduledCancelSupport::Supported);
+        assert_eq!(arcus.ws_max_conn_age_secs, Some(86_400));
+        assert_eq!(arcus.ws_proactive_reconnect_secs, Some(82_800));
+        assert_eq!(arcus.ip_read_bucket_cap, Some(1_500));
+        assert_eq!(arcus.ip_read_refill_per_sec, Some(25));
+        assert!(!arcus.supports_disconnect_cancel);
+
+        let hl = lookup_venue_transport_profile("hl").unwrap();
+        assert_eq!(hl.venue_id, "hyperliquid");
+        assert_eq!(hl.ws_max_inflight_posts, Some(WsLimit::per_ip(100)));
+        assert_eq!(hl.ws_max_subs_per_ip, Some(1_000));
+        assert_eq!(hl.ws_max_subs_per_conn, None);
+        assert_eq!(hl.ws_max_connections_per_ip, Some(10));
+        assert_eq!(hl.ws_max_client_msgs_per_min_per_ip, Some(2_000));
+        assert_eq!(hl.ws_ip_budget_group, Some("hyperliquid_api"));
+        assert_eq!(
+            hl.ws_testnet_endpoint,
+            Some("wss://api.hyperliquid-testnet.xyz/ws")
+        );
+        assert_eq!(hl.ws_idle_ping_interval_secs, Some(45));
+
+        let core = lookup_venue_transport_profile("lighter_core").unwrap();
+        assert_eq!(core.venue_id, "lighter");
+        assert_eq!(core.standard_tier_req_per_min_cap, Some(60));
+        assert_eq!(core.firewall_cooldown_ms, Some(60_000));
+        assert_eq!(core.ws_max_inflight_posts, Some(WsLimit::per_ip(50)));
+        assert_eq!(core.ws_max_subs_per_conn, Some(1_000));
+        assert_eq!(core.ws_server_idle_close_secs, Some(120));
+        assert_eq!(
+            core.scheduled_cancel,
+            ScheduledCancelSupport::SdkDocumentedProbeRequired
+        );
+
+        let rh = lookup_venue_transport_profile("lighter_rh").unwrap();
+        assert_eq!(rh.venue_id, "lighter_robinhood");
+        assert_eq!(rh.ws_endpoint, Some("wss://api.rh.lighter.xyz/stream"));
+        assert_eq!(
+            rh.ws_testnet_endpoint,
+            Some("wss://api.rh-testnet.lighter.xyz/stream")
+        );
+        assert_eq!(rh.standard_tier_req_per_min_cap, Some(60));
+        assert_eq!(rh.ws_max_subs_per_conn, Some(500));
+        assert_eq!(rh.ws_max_inflight_posts, Some(WsLimit::per_ip(50)));
+
+        let bulk = lookup_venue_transport_profile("bulk").unwrap();
+        assert_eq!(bulk.ws_endpoint, Some("wss://mainnet-ws1.bulk.trade"));
+        assert_eq!(
+            bulk.ws_testnet_endpoint,
+            Some("wss://exchange-ws1.bulk.trade")
+        );
+        // ws-trading.md documents `post` order actions over the socket.
+        assert!(bulk.supports_ws_write);
+        assert!(bulk.has_private_ws_stream);
+        assert_eq!(bulk.ws_max_new_connections_per_min_per_ip, Some(45));
+        assert_eq!(
+            bulk.ws_trading_actions_per_sec,
+            Some(WsLimit::per_connection(32))
+        );
+        assert_eq!(
+            bulk.ws_trading_action_burst,
+            Some(WsLimit::per_connection(96))
+        );
+
+        let backpack = lookup_venue_transport_profile("bp").unwrap();
+        assert_eq!(backpack.venue_id, "backpack");
+        assert_eq!(backpack.ws_endpoint, Some("wss://ws.backpack.exchange"));
+        assert!(!backpack.supports_ws_write);
+        assert!(backpack.has_private_ws_stream);
+        assert_eq!(backpack.rest_account_weight_per_min_cap, Some(1_000));
+        assert_eq!(backpack.rest_ip_req_per_min_cap, Some(2_000));
+        assert_eq!(backpack.rest_history_ip_req_cap, Some(60));
+        assert_eq!(backpack.rest_history_window_secs, Some(120));
+
+        for (alias, canonical) in [
+            ("tradexyz", "trade_xyz"),
+            ("trade-xyz", "trade_xyz"),
+            ("xyz", "trade_xyz"),
+            ("io", "entropy"),
+        ] {
+            let peer = lookup_venue_transport_profile(alias).unwrap();
+            assert_eq!(peer.venue_id, canonical);
+            assert_eq!(peer.ws_endpoint, hl.ws_endpoint);
+            assert_eq!(peer.supports_ws_write, hl.supports_ws_write);
+            assert_eq!(peer.has_private_ws_stream, hl.has_private_ws_stream);
+            assert_eq!(peer.ws_max_inflight_posts, hl.ws_max_inflight_posts);
+            assert_eq!(peer.ws_ip_budget_group, hl.ws_ip_budget_group);
+            assert_eq!(
+                peer.ws_idle_ping_interval_secs,
+                hl.ws_idle_ping_interval_secs
+            );
+        }
+
+        assert!(lookup_venue_transport_profile("unknown").is_none());
+    }
+
+    #[test]
+    fn transport_profiles_are_internally_consistent_and_sourced() {
+        for p in audited_transport_profiles() {
+            assert!(
+                p.primary_source.starts_with("https://"),
+                "{} missing primary_source",
+                p.venue_id
+            );
+            if let (Some(ping), Some(idle)) =
+                (p.ws_idle_ping_interval_secs, p.ws_server_idle_close_secs)
+            {
+                assert!(
+                    ping < idle,
+                    "{}: ping {ping}s >= idle close {idle}s",
+                    p.venue_id
+                );
+            }
+            if let (Some(age), Some(roll)) = (p.ws_max_conn_age_secs, p.ws_proactive_reconnect_secs)
+            {
+                assert!(roll < age, "{}", p.venue_id);
+            }
+            if let (Some(per_conn), Some(per_ip)) = (p.ws_max_subs_per_conn, p.ws_max_subs_per_ip) {
+                assert!(per_conn <= per_ip, "{}", p.venue_id);
+            }
+            // A trading-action budget implies WS writes, and burst covers the sustained rate.
+            if let Some(rate) = p.ws_trading_actions_per_sec {
+                assert!(p.supports_ws_write, "{}", p.venue_id);
+                let burst = p.ws_trading_action_burst.expect("burst with rate");
+                assert_eq!(burst.scope, rate.scope, "{}", p.venue_id);
+                assert!(burst.value >= rate.value, "{}", p.venue_id);
+            }
+            // History cap and window are published together.
+            assert_eq!(
+                p.rest_history_ip_req_cap.is_some(),
+                p.rest_history_window_secs.is_some(),
+                "{}",
+                p.venue_id
+            );
+        }
+        // Venues sharing a per-IP budget group must publish identical per-IP limits.
+        let hl_group: Vec<_> = audited_transport_profiles()
+            .into_iter()
+            .filter(|p| p.ws_ip_budget_group == Some("hyperliquid_api"))
+            .collect();
+        assert_eq!(hl_group.len(), 3);
+        for p in &hl_group {
+            assert_eq!(p.ws_max_subs_per_ip, hl_group[0].ws_max_subs_per_ip);
+            assert_eq!(
+                p.ws_max_connections_per_ip,
+                hl_group[0].ws_max_connections_per_ip
+            );
+            assert_eq!(p.ws_max_inflight_posts.unwrap().scope, WsLimitScope::PerIp);
+        }
+    }
+
+    /// The capability table is a pinned snapshot (`VENUE_CAPABILITY_SNAPSHOT_VERSION`) that
+    /// research scripts cite, so its rows change only with a version bump. Arcus documents
+    /// `scheduleCancel` (dead man's switch) after that snapshot was taken; the transport
+    /// profile records it as `Supported`. Every other venue must agree.
+    ///
+    /// The Arcus exemption is valid only for snapshot `2026-11-22.v2`. The next version bump
+    /// must update the Arcus `scheduled_cancel_support` rows to match the transport profile
+    /// and delete `KNOWN_SNAPSHOT_LAG`; the version assertion below fails until it does.
+    #[test]
+    fn scheduled_cancel_agrees_between_capability_and_transport_registries() {
+        const KNOWN_SNAPSHOT_LAG: &[&str] = &["arcus"];
+        for cap in audited_execution_capabilities() {
+            let profile = lookup_venue_transport_profile(cap.venue_id)
+                .unwrap_or_else(|| panic!("no transport profile for {}", cap.venue_id));
+            if KNOWN_SNAPSHOT_LAG.contains(&cap.venue_id) {
+                assert_eq!(
+                    VENUE_CAPABILITY_SNAPSHOT_VERSION, "2026-11-22.v2",
+                    "the snapshot version changed: reconcile the Arcus scheduled-cancel \
+                     capability rows with the transport profile and delete KNOWN_SNAPSHOT_LAG"
+                );
+                assert_eq!(
+                    cap.scheduled_cancel_support,
+                    ScheduledCancelSupport::Unsupported
+                );
+                assert_eq!(profile.scheduled_cancel, ScheduledCancelSupport::Supported);
+                continue;
+            }
+            assert_eq!(
+                cap.scheduled_cancel_support, profile.scheduled_cancel,
+                "scheduled cancel disagreement for {} tier {}",
+                cap.venue_id, cap.tier
+            );
+        }
     }
 }
