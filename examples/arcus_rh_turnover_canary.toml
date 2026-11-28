@@ -21,6 +21,9 @@ lighter_rh_exchange_id = 8
 dry_run = true
 live_enabled = false
 require_arcus_cancel_lease = true
+cancel_lease_lifetime_secs = 30
+cancel_lease_refresh_after_secs = 10
+cancel_lease_stop_before_expiry_secs = 8
 
 # Instrument & small-capital risk limits
 tick_size = 0.01
@@ -64,6 +67,11 @@ poll_interval_ms = 100
 max_consecutive_hedge_failures = 3
 max_orphan_retries = 3
 max_orphan_notional_usd = 150.0
+# Halt when |Arcus position + Lighter-RH position| (fills not yet offset on RH, including queued
+# hedges and the sub-lot hedge residual) is worth more than this at the reference mid. Omit to use
+# max_orphan_notional_usd. Must be > 0 and <= max_inventory_usd. lot_size must be a multiple of
+# both venues' size steps; --canary-preflight and --canary verify it against market metadata.
+max_net_unhedged_usd = 150.0
 max_usdg_usdc_divergence_bps = 30.0
 max_peg_age_ms = 60000
 require_fresh_usdg_usdc_peg = false
@@ -74,8 +82,9 @@ min_cost_breaker_volume_usd = 1000.0
 max_l1_depth_fraction = 0.50
 queue_ahead_fraction = 0.50
 
-# Optional SHM BBO matrix feed (falls back cleanly to public REST when absent)
-shm_enabled = false
+# Mandatory dual-leg SHM BBO matrix feed (--check / --shadow / --canary require shm_enabled = true)
+shm_enabled = true
+private_ws_enabled = true
 bbo_shm_path = "/dev/shm/aleph-matrix"
 
 # Durable restart-barrier state paths (kept outside Git)

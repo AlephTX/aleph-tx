@@ -10,7 +10,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
@@ -159,6 +159,15 @@ fn default_journal_path() -> PathBuf {
 fn default_daily_loss_state_path() -> PathBuf {
     PathBuf::from("state/arcus_rh_turnover_daily_loss.json")
 }
+fn default_cancel_lease_lifetime_secs() -> u64 {
+    30
+}
+fn default_cancel_lease_refresh_after_secs() -> u64 {
+    10
+}
+fn default_cancel_lease_stop_before_expiry_secs() -> u64 {
+    8
+}
 
 /// Configuration for Method 2 (`Arcus Passive PostOnly Maker x Lighter-RH Taker Hedge`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -184,6 +193,12 @@ pub struct ArcusRhTurnoverConfig {
     pub live_enabled: bool,
     #[serde(default = "default_true")]
     pub require_arcus_cancel_lease: bool,
+    #[serde(default = "default_cancel_lease_lifetime_secs")]
+    pub cancel_lease_lifetime_secs: u64,
+    #[serde(default = "default_cancel_lease_refresh_after_secs")]
+    pub cancel_lease_refresh_after_secs: u64,
+    #[serde(default = "default_cancel_lease_stop_before_expiry_secs")]
+    pub cancel_lease_stop_before_expiry_secs: u64,
     #[serde(default = "default_tick_size")]
     pub tick_size: f64,
     #[serde(default = "default_lot_size")]
@@ -250,6 +265,13 @@ pub struct ArcusRhTurnoverConfig {
     pub max_orphan_retries: u32,
     #[serde(default = "default_max_orphan_notional_usd")]
     pub max_orphan_notional_usd: f64,
+    /// Halt when `|arc_confirmed_pos + rh_confirmed_pos|` (Arcus fills not yet offset on
+    /// Lighter-RH, including queued hedges and the sub-lot hedge residual) is worth more than
+    /// this many USD at the reference mid. `None` uses `max_orphan_notional_usd`, which already
+    /// bounds the queued-hedge notional, so in a self-consistent engine this limit trips no
+    /// earlier than the orphan breaker; it catches position resets from venue reconciliation.
+    #[serde(default)]
+    pub max_net_unhedged_usd: Option<f64>,
     #[serde(default = "default_max_usdg_usdc_divergence_bps")]
     pub max_usdg_usdc_divergence_bps: f64,
     #[serde(default = "default_max_peg_age_ms")]
@@ -272,6 +294,8 @@ pub struct ArcusRhTurnoverConfig {
     pub warmup_ms: u64,
     #[serde(default)]
     pub shm_enabled: bool,
+    #[serde(default = "default_true")]
+    pub private_ws_enabled: bool,
     #[serde(default = "default_bbo_shm_path")]
     pub bbo_shm_path: String,
     #[serde(default = "default_journal_path")]
@@ -293,6 +317,9 @@ impl Default for ArcusRhTurnoverConfig {
             dry_run: true,
             live_enabled: false,
             require_arcus_cancel_lease: true,
+            cancel_lease_lifetime_secs: default_cancel_lease_lifetime_secs(),
+            cancel_lease_refresh_after_secs: default_cancel_lease_refresh_after_secs(),
+            cancel_lease_stop_before_expiry_secs: default_cancel_lease_stop_before_expiry_secs(),
             tick_size: default_tick_size(),
             lot_size: default_lot_size(),
             min_order_size: default_min_order_size(),
@@ -325,6 +352,7 @@ impl Default for ArcusRhTurnoverConfig {
             max_consecutive_hedge_failures: default_max_consecutive_hedge_failures(),
             max_orphan_retries: default_max_orphan_retries(),
             max_orphan_notional_usd: default_max_orphan_notional_usd(),
+            max_net_unhedged_usd: None,
             max_usdg_usdc_divergence_bps: default_max_usdg_usdc_divergence_bps(),
             max_peg_age_ms: default_max_peg_age_ms(),
             require_fresh_usdg_usdc_peg: false,
@@ -336,6 +364,7 @@ impl Default for ArcusRhTurnoverConfig {
             terminal_drain_ms: None,
             warmup_ms: 0,
             shm_enabled: false,
+            private_ws_enabled: true,
             bbo_shm_path: default_bbo_shm_path(),
             journal_path: default_journal_path(),
             daily_loss_state_path: default_daily_loss_state_path(),
@@ -479,6 +508,12 @@ impl ArcusRhTurnoverConfig {
             self.max_orphan_notional_usd.is_finite() && self.max_orphan_notional_usd > 0.0,
             "max_orphan_notional_usd must be > 0"
         );
+        if let Some(limit) = self.max_net_unhedged_usd {
+            ensure!(
+                limit.is_finite() && limit > 0.0 && limit <= self.max_inventory_usd,
+                "max_net_unhedged_usd ({limit}) must be finite, > 0, and <= max_inventory_usd"
+            );
+        }
         ensure!(
             self.max_usdg_usdc_divergence_bps.is_finite()
                 && self.max_usdg_usdc_divergence_bps > 0.0,
@@ -509,6 +544,23 @@ impl ArcusRhTurnoverConfig {
                 && !self.daily_loss_state_path.as_os_str().is_empty(),
             "journal_path and daily_loss_state_path must be non-empty"
         );
+        ensure!(
+            self.cancel_lease_lifetime_secs > 5 && self.cancel_lease_lifetime_secs <= 300,
+            "cancel_lease_lifetime_secs ({}) must be in 6..=300",
+            self.cancel_lease_lifetime_secs
+        );
+        ensure!(
+            self.cancel_lease_refresh_after_secs > 0
+                && self.cancel_lease_stop_before_expiry_secs >= 2
+                && self
+                    .cancel_lease_refresh_after_secs
+                    .checked_add(self.cancel_lease_stop_before_expiry_secs)
+                    .is_some_and(|sum| sum < self.cancel_lease_lifetime_secs),
+            "invalid cancel_lease policy ({}/{}/{}): require refresh > 0, stop_before >= 2, refresh + stop_before < lifetime",
+            self.cancel_lease_lifetime_secs,
+            self.cancel_lease_refresh_after_secs,
+            self.cancel_lease_stop_before_expiry_secs
+        );
         if self.live_enabled {
             ensure!(
                 !self.dry_run,
@@ -522,9 +574,30 @@ impl ArcusRhTurnoverConfig {
         Ok(())
     }
 
-    /// Fail-closed gate for `--canary`: refuses unless `dry_run == false` AND `live_enabled == true`.
-    pub fn validate_live_canary(&self, confirm_live_canary: bool) -> Result<()> {
+    /// Net unhedged USD limit in force: `max_net_unhedged_usd`, else `max_orphan_notional_usd`.
+    pub fn effective_max_net_unhedged_usd(&self) -> f64 {
+        self.max_net_unhedged_usd
+            .unwrap_or(self.max_orphan_notional_usd)
+    }
+
+    /// Enforce mandatory dual-leg SHM BBO for `--check`, `--shadow`, `--canary-preflight`, and `--canary`.
+    pub fn validate_shm_required(&self) -> Result<()> {
         self.validate()?;
+        ensure!(
+            self.shm_enabled,
+            "shm_enabled must be true for check/shadow/live modes (silent REST BBO fallback is forbidden)"
+        );
+        ensure!(
+            !self.bbo_shm_path.trim().is_empty(),
+            "bbo_shm_path must be non-empty when shm_enabled = true"
+        );
+        Ok(())
+    }
+
+    /// Fail-closed gate for `--canary`: refuses unless `dry_run == false`, `live_enabled == true`,
+    /// and `shm_enabled == true`.
+    pub fn validate_live_canary(&self, confirm_live_canary: bool) -> Result<()> {
+        self.validate_shm_required()?;
         ensure!(
             confirm_live_canary,
             "live canary refused: missing --confirm-live-canary"
@@ -589,6 +662,8 @@ pub enum HaltReason {
     DailyLossLimit,
     CostPerMillionBreached,
     ExternalHalt,
+    /// `|arc_confirmed_pos + rh_confirmed_pos|` exceeded `effective_max_net_unhedged_usd`.
+    NetUnhedgedLimit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -769,6 +844,9 @@ pub struct EngineMetricsSnapshot {
     pub arc_confirmed_pos: f64,
     pub rh_confirmed_pos: f64,
     pub net_unhedged_pos: f64,
+    /// Signed Lighter-RH quantity (buy > 0) below one dispatchable hedge, carried into the next
+    /// hedge instead of being dropped.
+    pub hedge_residual_qty: f64,
     pub arc_worst_long: f64,
     pub arc_worst_short: f64,
     pub rh_worst_long: f64,
@@ -841,6 +919,11 @@ pub struct ArcusRhTurnoverEngine {
 
     pending_hedges: [PendingHedge; MAX_PENDING_HEDGES],
     in_flight_hedge: Option<PendingHedge>,
+    /// Signed Lighter-RH hedge quantity (buy > 0) too small to dispatch: below `min_order_size`
+    /// after lot rounding, or the sub-lot remainder of a dispatch. Counted as worst-case RH
+    /// exposure and added to the next hedge, so no fill is ever left unhedged by rounding.
+    hedge_residual_qty: f64,
+    hedge_residual_ref_px: f64,
     open_lots: [OpenLot; MAX_LOTS_FIFO],
 
     // Counters & PnL ledger
@@ -882,6 +965,8 @@ impl ArcusRhTurnoverEngine {
             next_hedge_id: 1,
             pending_hedges: [PendingHedge::default(); MAX_PENDING_HEDGES],
             in_flight_hedge: None,
+            hedge_residual_qty: 0.0,
+            hedge_residual_ref_px: 0.0,
             open_lots: [OpenLot::default(); MAX_LOTS_FIFO],
             arcus_volume_usd: 0.0,
             rh_volume_usd: 0.0,
@@ -1012,6 +1097,22 @@ impl ArcusRhTurnoverEngine {
                 OrderSide::Sell => sell_qty += h.qty,
             }
         }
+        // The residual is not a queued hedge (not counted), but it is exposure the RH leg still
+        // has to take on.
+        let residual = self.hedge_residual_qty;
+        if residual.abs() > 1e-12 {
+            let px = if ref_px > 0.0 {
+                ref_px
+            } else {
+                self.hedge_residual_ref_px
+            };
+            orphan_notional += residual.abs() * px;
+            if residual > 0.0 {
+                buy_qty += residual;
+            } else {
+                sell_qty -= residual;
+            }
+        }
         (buy_qty, sell_qty, count, orphan_notional)
     }
 
@@ -1031,6 +1132,14 @@ impl ArcusRhTurnoverEngine {
             self.arc_confirmed_pos + buy_reserved,
             self.arc_confirmed_pos - sell_reserved,
         )
+    }
+
+    /// Signed Lighter-RH quantity (buy > 0) the engine still intends to trade: queued and
+    /// in-flight hedges plus the carried sub-lot residual. A self-consistent engine has
+    /// `net_unhedged_pos + pending_hedge_net_qty() == 0`.
+    pub fn pending_hedge_net_qty(&self) -> f64 {
+        let (buy, sell, _, _) = self.pending_hedge_exposure();
+        buy - sell
     }
 
     #[inline]
@@ -1076,6 +1185,18 @@ impl ArcusRhTurnoverEngine {
         let (_, _, _, orphan_notional) = self.pending_hedge_exposure();
         if orphan_notional > self.cfg.max_orphan_notional_usd + 1e-9 {
             self.halt_reason = Some(HaltReason::ExcessOrphanNotional);
+            return;
+        }
+        let ref_px = if self.last_arc_mid > 0.0 {
+            self.last_arc_mid
+        } else {
+            self.last_rh_mid
+        };
+        let net_unhedged = self.arc_confirmed_pos + self.rh_confirmed_pos;
+        if ref_px > 0.0
+            && net_unhedged.abs() * ref_px > self.cfg.effective_max_net_unhedged_usd() + 1e-9
+        {
+            self.halt_reason = Some(HaltReason::NetUnhedgedLimit);
             return;
         }
         if self.total_equity_pnl_usd() < -self.cfg.max_daily_loss_usd {
@@ -1132,6 +1253,49 @@ impl ArcusRhTurnoverEngine {
         }
         self.halt_reason = Some(HaltReason::ExcessOrphanNotional);
         bail!("pending hedge queue full (max {MAX_PENDING_HEDGES})");
+    }
+
+    /// Queue a Lighter-RH hedge of `qty` on `side` netted with the carried residual.
+    ///
+    /// Only a lot-rounded quantity of at least `min_order_size` is queued; whatever is left
+    /// (sub-lot remainder, or a total below the venue minimum) stays in `hedge_residual_qty` and
+    /// joins the next hedge. A hedge is therefore never dispatched with zero size, and rounding
+    /// never silently drops exposure. Returns the queued quantity (`0.0` if all was carried).
+    fn enqueue_hedge_with_residual(
+        &mut self,
+        side: OrderSide,
+        qty: f64,
+        exec_at_ms: u64,
+        retry_attempt: u32,
+        ref_maker_px: f64,
+    ) -> Result<f64> {
+        let signed = self.hedge_residual_qty + side.sign() * qty;
+        let hedge_side = if signed >= 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        let dispatchable = round_qty_down_to_lot(signed.abs(), self.cfg.lot_size);
+        if dispatchable + 1e-12 >= self.cfg.min_order_size && dispatchable > 0.0 {
+            self.enqueue_pending_hedge(
+                hedge_side,
+                dispatchable,
+                exec_at_ms,
+                retry_attempt,
+                ref_maker_px,
+            )?;
+            let rest = signed - hedge_side.sign() * dispatchable;
+            self.hedge_residual_qty = if rest.abs() <= 1e-12 { 0.0 } else { rest };
+            if self.hedge_residual_qty != 0.0 {
+                self.hedge_residual_ref_px = ref_maker_px;
+            }
+            return Ok(dispatchable);
+        }
+        self.hedge_residual_qty = if signed.abs() <= 1e-12 { 0.0 } else { signed };
+        if self.hedge_residual_qty != 0.0 {
+            self.hedge_residual_ref_px = ref_maker_px;
+        }
+        Ok(0.0)
     }
 
     #[inline]
@@ -1574,17 +1738,15 @@ impl ArcusRhTurnoverEngine {
             fill_qty.is_finite() && fill_qty > 0.0 && fill_px.is_finite() && fill_px > 0.0,
             "invalid passive fill qty/price"
         );
-        let idx = side.idx();
-        let slot = &mut self.slots[idx];
+        // Only a fill attributed to the slot's own order consumes its reservation. A fill that
+        // matches no tracked order (`None`, e.g. a late fill on an already released order) still
+        // moves the position and gets hedged below, but must not shrink the reservation of a
+        // different order resting in the same slot: that would understate worst-case exposure.
+        let slot = &mut self.slots[side.idx()];
         if let Some(seq) = order_seq
             && slot.status != SlotStatus::Empty
             && slot.order_seq == seq
         {
-            slot.remaining_qty = (slot.remaining_qty - fill_qty).max(0.0);
-            if slot.remaining_qty <= 1e-12 {
-                *slot = MakerSlot::default();
-            }
-        } else if order_seq.is_none() && slot.status != SlotStatus::Empty {
             slot.remaining_qty = (slot.remaining_qty - fill_qty).max(0.0);
             if slot.remaining_qty <= 1e-12 {
                 *slot = MakerSlot::default();
@@ -1599,7 +1761,7 @@ impl ArcusRhTurnoverEngine {
         self.apply_fifo_lot(side, fill_qty, fill_px);
 
         let exec_at_ms = now_ms.saturating_add(self.cfg.hedge_delay_ms);
-        self.enqueue_pending_hedge(side.opposite(), fill_qty, exec_at_ms, 0, fill_px)?;
+        self.enqueue_hedge_with_residual(side.opposite(), fill_qty, exec_at_ms, 0, fill_px)?;
         self.check_risk_breakers();
         Ok(())
     }
@@ -1625,6 +1787,12 @@ impl ArcusRhTurnoverEngine {
             self.slots[idx] = MakerSlot::default();
         }
         Ok(())
+    }
+
+    /// Clear both maker slots ONLY after `CancelLease` recovery has verified
+    /// `open_orders.is_empty()` and reconciled both venues' positions.
+    pub fn reset_maker_slots_after_cancel_all(&mut self) {
+        self.slots = [MakerSlot::default(); 2];
     }
 
     /// Complete an in-flight Lighter-RH IOC taker hedge.
@@ -1668,15 +1836,33 @@ impl ArcusRhTurnoverEngine {
             }
         }
 
-        let rem_qty = round_qty_down_to_lot(h.qty - actual_filled, self.cfg.lot_size);
-        if rem_qty >= self.cfg.min_order_size {
+        // The unfilled remainder is retried; any part too small to dispatch is carried in the
+        // residual rather than dropped (the residual stays in worst-case RH exposure and the
+        // net-unhedged breaker).
+        let rem_qty = (h.qty - actual_filled).max(0.0);
+        if rem_qty > 1e-12 {
             let next_retry = h.retry_attempt.saturating_add(1);
-            if next_retry > self.cfg.max_orphan_retries {
+            let signed_total = self.hedge_residual_qty + h.side.sign() * rem_qty;
+            let dispatchable = round_qty_down_to_lot(signed_total.abs(), self.cfg.lot_size);
+            if dispatchable > 0.0
+                && dispatchable + 1e-12 >= self.cfg.min_order_size
+                && next_retry > self.cfg.max_orphan_retries
+            {
                 self.halt_reason = Some(HaltReason::OrphanRetriesExhausted);
+                self.hedge_residual_qty = signed_total;
+                self.hedge_residual_ref_px = h.ref_maker_px;
             } else {
-                self.orphan_retries += 1;
                 let retry_at = now_ms.saturating_add(self.cfg.hedge_delay_ms);
-                self.enqueue_pending_hedge(h.side, rem_qty, retry_at, next_retry, h.ref_maker_px)?;
+                if self.enqueue_hedge_with_residual(
+                    h.side,
+                    rem_qty,
+                    retry_at,
+                    next_retry,
+                    h.ref_maker_px,
+                )? > 0.0
+                {
+                    self.orphan_retries += 1;
+                }
             }
         }
 
@@ -1697,6 +1883,7 @@ impl ArcusRhTurnoverEngine {
             arc_confirmed_pos: self.arc_confirmed_pos,
             rh_confirmed_pos: self.rh_confirmed_pos,
             net_unhedged_pos: self.arc_confirmed_pos + self.rh_confirmed_pos,
+            hedge_residual_qty: self.hedge_residual_qty,
             arc_worst_long,
             arc_worst_short,
             rh_worst_long,
@@ -2361,11 +2548,688 @@ pub fn run_deterministic_replay(
     })
 }
 
+/// Format Arcus `clientId` as fixed 19-byte ASCII `a-{epoch:04x}-{seq:012x}` (within 1..=36 ASCII).
+pub fn format_arcus_client_id(session_epoch: u16, order_seq: u64) -> Result<String> {
+    ensure!(
+        order_seq <= 0xFFFF_FFFF_FFFF,
+        "order_seq ({order_seq}) exceeds 48-bit 12-hex-digit clientId range"
+    );
+    Ok(format!("a-{session_epoch:04x}-{order_seq:012x}"))
+}
+
+// Note: `IpReadBucketGuard`, `LighterStandardBudget`, and `ArcusThreePoolBudget` live in `crate::order_budget`.
+
+/// Explicit Arcus maker order lifecycle states (splitting gateway `202` from resting `Open`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MakerOrderState {
+    PendingCreate,
+    GatewayAccepted202,
+    Open,
+    PendingCancel,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrackedMakerOrder {
+    pub order_seq: u64,
+    pub side: OrderSide,
+    pub client_id: String,
+    pub intent_id: String,
+    pub order_id: Option<String>,
+    pub state: MakerOrderState,
+    pub price: f64,
+    pub original_qty: f64,
+    pub remaining_qty: f64,
+    pub was_ever_open: bool,
+    pub created_at_ms: u64,
+    pub cancel_requested_at_ms: Option<u64>,
+    pub terminal_status: Option<String>,
+    pub reconcile_attempts: u32,
+    pub next_reconcile_at_ms: u64,
+    /// When the venue first reported more cumulative filled quantity than has been applied
+    /// locally. `Some(0)` asks for immediate reconciliation.
+    pub venue_filled_at_ms: Option<u64>,
+    /// Highest cumulative filled quantity the venue has reported for this order.
+    pub venue_filled_qty: f64,
+    /// Complete `/v1/fills` backfill rounds that still left `venue_filled_qty` unapplied.
+    pub unapplied_fill_attempts: u32,
+    /// Reconcile rounds without authoritative evidence of this order's state (see
+    /// `MAX_UNRESOLVED_EVIDENCE_ROUNDS`).
+    pub unresolved_evidence_rounds: u32,
+    /// When reconciliation of this order was first deferred because the IP budget could not
+    /// fund a round with a complete fills backfill. Cleared by any funded round.
+    pub budget_deferred_since_ms: Option<u64>,
+}
+
+/// Relative tolerance for comparing venue-reported and locally applied fill quantities.
+/// Both come from the same decimal strings, so only `f64` rounding separates them.
+const FILL_QTY_REL_TOLERANCE: f64 = 1e-9;
+
+impl TrackedMakerOrder {
+    /// Quantity filled according to locally applied fills.
+    pub fn applied_fill_qty(&self) -> f64 {
+        (self.original_qty - self.remaining_qty).max(0.0)
+    }
+
+    /// Venue-reported filled quantity that no applied fill accounts for yet.
+    pub fn unapplied_venue_fill_qty(&self) -> f64 {
+        (self.venue_filled_qty - self.applied_fill_qty()).max(0.0)
+    }
+
+    /// Whether the venue reports fills that have not been applied. Releasing such an order
+    /// would drop the reservation for exposure the engine has not seen or hedged.
+    pub fn has_unapplied_venue_fill(&self) -> bool {
+        self.unapplied_venue_fill_qty() > self.original_qty.abs() * FILL_QTY_REL_TOLERANCE
+    }
+
+    /// Record venue terminal evidence. `venue_filled_qty: None` counts as fully filled for
+    /// `FILLED` and adds nothing otherwise. Reported quantities only ratchet upward. When fills
+    /// are left unapplied, the order is scheduled for REST reconciliation (`now_ms == 0`
+    /// means immediately) unless a fills-lag retry is already scheduled.
+    fn record_venue_terminal(&mut self, status: &str, venue_filled_qty: Option<f64>, now_ms: u64) {
+        let reported = match venue_filled_qty {
+            Some(qty) if qty.is_finite() => qty.clamp(0.0, self.original_qty),
+            _ if status.eq_ignore_ascii_case("filled") => self.original_qty,
+            _ => 0.0,
+        };
+        self.was_ever_open = true;
+        self.terminal_status = Some(status.to_ascii_lowercase());
+        self.venue_filled_qty = self.venue_filled_qty.max(reported);
+        if self.has_unapplied_venue_fill() {
+            self.venue_filled_at_ms =
+                Some(self.venue_filled_at_ms.map_or(now_ms, |p| p.min(now_ms)));
+            if now_ms == 0 && self.unapplied_fill_attempts == 0 {
+                self.next_reconcile_at_ms = 0;
+            }
+        }
+    }
+}
+
+/// Whether an Arcus order `status` is terminal. `MODIFY_CANCELED` is excluded by the caller
+/// through `cancelReason`, because a modify re-places the order.
+///
+/// Source: the `order-status` enum of `GET /v1/order/{orderId}` and `GET /v1/orders`
+/// (<https://docs.arcus.xyz/api-reference/public/get-order-status.md>). Arcus names `FILLED`,
+/// `CANCELED`, and `REJECTED` as the terminal states that free a `clientId`; `MARGIN_CANCELED`
+/// and the TPSL cancel variants are recorded as `CANCELED`, and `LIQUIDATED` / `ADL` close an
+/// order through a forced-closure flow (`GET /v1/orders` `status` filter). `EXPIRED` is a
+/// rejection reason reported as `REJECTED`, not a status, and `ERROR` has no documented
+/// lifecycle meaning, so neither is terminal: see [`is_known_intermediate_order_status`].
+pub fn is_terminal_order_status(status: &str) -> bool {
+    matches!(
+        status.to_ascii_uppercase().as_str(),
+        "FILLED"
+            | "CANCELED"
+            | "MARGIN_CANCELED"
+            | "TPSL_CANCELED"
+            | "REJECTED"
+            | "LIQUIDATED"
+            | "ADL"
+    )
+}
+
+/// Documented non-terminal Arcus statuses other than the resting ones (`OPEN`, ...): the order
+/// exists but is in flight. Any status outside the documented enum (including `ERROR`, whose
+/// meaning is undocumented) is neither terminal nor known; reconciliation keeps the reservation
+/// and fails closed if it persists.
+pub fn is_known_intermediate_order_status(status: &str) -> bool {
+    matches!(
+        status.to_ascii_uppercase().as_str(),
+        "PENDING"
+            | "UNTRIGGERED"
+            | "TPSL_PLACED"
+            | "TPSL_TRIGGERED"
+            | "ACK"
+            | "CANCEL_ACKNOWLEDGED"
+            | "CANCEL_ALL_ACKNOWLEDGED"
+            | "CANCEL_PENDING"
+    )
+}
+
+/// Reconcile rounds an order may spend without authoritative evidence (absent from
+/// `/v1/openOrders`, not found by `/v1/order/{id}` or `/v1/orders`, or reported with an
+/// undocumented status) before the canary fails closed. With the `2 s .. 60 s` backoff this is
+/// about one minute.
+pub const MAX_UNRESOLVED_EVIDENCE_ROUNDS: u32 = 6;
+
+/// Classified response to a cancel RPC.
+///
+/// No variant releases an order. Arcus documents both the `200` and the `202` cancel bodies
+/// as request acknowledgements and puts definitive state on the `orders` WebSocket channel,
+/// so release waits for a WS terminal update or `/v1/order/{id}` plus fill evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelRpcOutcome {
+    /// `200` body with a definitive status (`CANCELED` / `FILLED` / `REJECTED`). Arcus marks
+    /// this enrichment as best-effort, so it is fill evidence only, never release evidence.
+    GatewayTerminal {
+        status: String,
+    },
+    Accepted202,
+    OrderNotFound,
+    RateLimited {
+        retry_after_ms: Option<u64>,
+        message: String,
+    },
+    Uncertain {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VenueOrderSnapshot {
+    pub order_id: String,
+    pub client_id: Option<String>,
+    pub status: String,
+    pub remaining_qty: f64,
+    /// Cumulative filled quantity, `originalSize − remainingSize` per the Arcus order schema.
+    /// `None` when the venue values could not be parsed.
+    pub filled_qty: Option<f64>,
+}
+
+impl VenueOrderSnapshot {
+    pub fn is_open(&self) -> bool {
+        matches!(
+            self.status.to_ascii_uppercase().as_str(),
+            "OPEN" | "PARTIALLY_FILLED" | "PENDING" | "NEW"
+        )
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        is_terminal_order_status(&self.status)
+    }
+}
+
+/// Result of the `/v1/order/{id}` lookup made for one reconcile round.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DirectLookup<'a> {
+    /// Not asked (no `order_id` yet, or no IP read budget).
+    Skipped,
+    /// Asked; the venue has no record of the order.
+    NotFound,
+    /// Asked; the venue returned the order.
+    Found(&'a VenueOrderSnapshot),
+}
+
+/// Result of the `/v1/orders` (order history) lookup for an order with no other evidence.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HistoryLookup<'a> {
+    /// History has no row for this `clientId` / `orderId` in the requested window.
+    NotFound,
+    /// History returned the order's row.
+    Found(&'a VenueOrderSnapshot),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReconcileOrderAction {
+    NoChange,
+    NeedsCancelRetry,
+    /// The order is terminal or gone. It is released only after a complete fills backfill
+    /// has applied every fill the venue reported (`ArcusMakerOms::on_venue_terminal`).
+    /// `venue_filled_qty` is `None` when the evidence (absence from the venue) carries no
+    /// fill quantity.
+    Terminal {
+        status: String,
+        venue_filled_qty: Option<f64>,
+    },
+    /// Absent from `/v1/openOrders` with no terminal evidence: `/v1/order/{id}` had no record,
+    /// or there is no `order_id` to ask. Absence is not terminal evidence, so the caller must
+    /// look the order up in `/v1/orders` by `clientId` / `orderId` (`evaluate_history`).
+    NeedsHistoryLookup,
+    /// No authoritative evidence this round (history had no row, or an undocumented status).
+    /// The reservation is kept; the caller counts it with `record_unresolved_round` and fails
+    /// closed at `MAX_UNRESOLVED_EVIDENCE_ROUNDS`.
+    Unresolved {
+        reason: String,
+    },
+}
+
+/// OMS tracker ensuring no maker slot or journal intent is released before authoritative
+/// terminal confirmation (`200` confirmed cancel or `/v1/order/{id}` / `/v1/openOrders` + `/v1/fills`).
+#[derive(Debug, Default)]
+pub struct ArcusMakerOms {
+    orders: BTreeMap<u64, TrackedMakerOrder>,
+}
+
+impl ArcusMakerOms {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.orders.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.orders.len()
+    }
+
+    pub fn get(&self, order_seq: u64) -> Option<&TrackedMakerOrder> {
+        self.orders.get(&order_seq)
+    }
+
+    pub fn pending_cancel_seqs(&self) -> Vec<u64> {
+        self.orders
+            .values()
+            .filter(|o| o.state == MakerOrderState::PendingCancel)
+            .map(|o| o.order_seq)
+            .collect()
+    }
+
+    pub fn has_pending_cancels(&self) -> bool {
+        self.orders
+            .values()
+            .any(|o| o.state == MakerOrderState::PendingCancel)
+    }
+
+    pub fn all_orders(&self) -> impl Iterator<Item = &TrackedMakerOrder> {
+        self.orders.values()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_place_submit(
+        &mut self,
+        order_seq: u64,
+        side: OrderSide,
+        client_id: String,
+        intent_id: String,
+        price: f64,
+        qty: f64,
+        now_ms: u64,
+    ) {
+        self.orders.insert(
+            order_seq,
+            TrackedMakerOrder {
+                order_seq,
+                side,
+                client_id,
+                intent_id,
+                order_id: None,
+                state: MakerOrderState::PendingCreate,
+                price,
+                original_qty: qty,
+                remaining_qty: qty,
+                was_ever_open: false,
+                created_at_ms: now_ms,
+                cancel_requested_at_ms: None,
+                terminal_status: None,
+                reconcile_attempts: 0,
+                next_reconcile_at_ms: 0,
+                venue_filled_at_ms: None,
+                venue_filled_qty: 0.0,
+                unapplied_fill_attempts: 0,
+                unresolved_evidence_rounds: 0,
+                budget_deferred_since_ms: None,
+            },
+        );
+    }
+
+    pub fn on_place_receipt(
+        &mut self,
+        order_seq: u64,
+        http_status: u16,
+        order_id: Option<String>,
+        status: &str,
+    ) {
+        if let Some(ord) = self.orders.get_mut(&order_seq) {
+            if let Some(oid) = order_id {
+                ord.order_id = Some(oid);
+            }
+            let is_open_200 = http_status == 200
+                && matches!(
+                    status.to_ascii_uppercase().as_str(),
+                    "OPEN" | "PARTIALLY_FILLED" | "NEW"
+                );
+            if is_open_200 {
+                ord.was_ever_open = true;
+                if ord.state != MakerOrderState::PendingCancel {
+                    ord.state = MakerOrderState::Open;
+                }
+            } else if ord.state == MakerOrderState::PendingCreate {
+                ord.state = MakerOrderState::GatewayAccepted202;
+            }
+        }
+    }
+
+    pub fn on_place_rejected(&mut self, order_seq: u64) -> Option<TrackedMakerOrder> {
+        self.orders.remove(&order_seq)
+    }
+
+    pub fn request_cancel(&mut self, order_seq: u64, now_ms: u64) -> Option<&TrackedMakerOrder> {
+        if let Some(ord) = self.orders.get_mut(&order_seq) {
+            ord.state = MakerOrderState::PendingCancel;
+            if ord.cancel_requested_at_ms.is_none() {
+                ord.cancel_requested_at_ms = Some(now_ms);
+            }
+            Some(ord)
+        } else {
+            None
+        }
+    }
+
+    /// Process the synchronous response to `cancel_by_client_id` / `cancel_by_order_id`.
+    ///
+    /// Never releases the order: the order stays `PendingCancel` with its worst-case reservation
+    /// until a WS terminal update or `/v1/order/{id}` proves it terminal with every fill applied.
+    /// A `200` body reporting `FILLED` is recorded as fill evidence, which can only extend the
+    /// reservation.
+    pub fn on_cancel_response(&mut self, order_seq: u64, outcome: &CancelRpcOutcome, now_ms: u64) {
+        if let CancelRpcOutcome::GatewayTerminal { status } = outcome
+            && status.eq_ignore_ascii_case("filled")
+            && let Some(ord) = self.orders.get_mut(&order_seq)
+        {
+            ord.record_venue_terminal(status, None, now_ms);
+        }
+    }
+
+    /// Apply an observed fill (by `client_id` or `order_id`).
+    ///
+    /// Returns the released order once it is fully filled, or once the venue has reported it
+    /// terminal and this fill accounts for the last venue-reported filled quantity.
+    pub fn on_fill_observed(
+        &mut self,
+        client_id: Option<&str>,
+        order_id: Option<&str>,
+        fill_qty: f64,
+    ) -> Option<TrackedMakerOrder> {
+        let seq = self.find_seq(client_id, order_id)?;
+        let ord = self.orders.get_mut(&seq)?;
+        ord.was_ever_open = true;
+        ord.remaining_qty = (ord.remaining_qty - fill_qty).max(0.0);
+        let fully_filled = ord.remaining_qty <= 1e-12;
+        let terminal_and_accounted =
+            ord.terminal_status.is_some() && !ord.has_unapplied_venue_fill();
+        if fully_filled || terminal_and_accounted {
+            return self.orders.remove(&seq);
+        }
+        None
+    }
+
+    /// Apply venue terminal evidence (`orders` WS channel, `recentClosedOrders`, or
+    /// `/v1/order/{id}` after a complete fills backfill).
+    ///
+    /// `venue_filled_qty` is the cumulative filled quantity the venue reports
+    /// (`originalSize − remainingSize`); `None` means unknown, which counts as fully filled for
+    /// `FILLED` and as nothing for other statuses. Returns the released order when every
+    /// reported fill is already applied. Otherwise the order keeps its reservation and is
+    /// scheduled for REST reconciliation; the fill path releases it once the fill arrives.
+    ///
+    /// `now_ms == 0` asks for immediate reconciliation.
+    pub fn on_venue_terminal(
+        &mut self,
+        order_seq: u64,
+        status: &str,
+        venue_filled_qty: Option<f64>,
+        now_ms: u64,
+    ) -> Option<TrackedMakerOrder> {
+        let ord = self.orders.get_mut(&order_seq)?;
+        ord.record_venue_terminal(status, venue_filled_qty, now_ms);
+        if ord.has_unapplied_venue_fill() {
+            return None;
+        }
+        self.orders.remove(&order_seq)
+    }
+
+    /// Reconcile an unresolved order against `/v1/order/{id}` and `/v1/openOrders`.
+    ///
+    /// Absence from `/v1/openOrders` counts as terminal evidence only when `/v1/order/{id}` was
+    /// actually asked and had no record (`DirectLookup::NotFound`); a skipped lookup proves
+    /// nothing. Any `Terminal` result still needs a complete fills backfill before release.
+    pub fn evaluate_reconciliation(
+        &mut self,
+        order_seq: u64,
+        direct: DirectLookup<'_>,
+        in_open_orders: bool,
+    ) -> ReconcileOrderAction {
+        let Some(ord) = self.orders.get_mut(&order_seq) else {
+            return ReconcileOrderAction::NoChange;
+        };
+        if let DirectLookup::Found(v) = direct {
+            if ord.order_id.is_none() {
+                ord.order_id = Some(v.order_id.clone());
+            }
+            if v.is_open() || is_known_intermediate_order_status(&v.status) {
+                // The venue has a documented record of the order: the evidence gap is closed.
+                ord.unresolved_evidence_rounds = 0;
+            }
+            if v.is_open() {
+                ord.was_ever_open = true;
+                if matches!(
+                    ord.state,
+                    MakerOrderState::PendingCreate | MakerOrderState::GatewayAccepted202
+                ) {
+                    ord.state = MakerOrderState::Open;
+                }
+                if ord.state == MakerOrderState::PendingCancel {
+                    return ReconcileOrderAction::NeedsCancelRetry;
+                }
+                return ReconcileOrderAction::NoChange;
+            }
+            if v.is_terminal() {
+                return ReconcileOrderAction::Terminal {
+                    status: v.status.to_ascii_lowercase(),
+                    venue_filled_qty: v.filled_qty,
+                };
+            }
+            if is_known_intermediate_order_status(&v.status) {
+                // The venue has the order in a documented intermediate state (`ACK`,
+                // `CANCEL_PENDING`, ...): it exists, so it is neither open for a cancel retry
+                // nor proven gone.
+                return ReconcileOrderAction::NoChange;
+            }
+            return ReconcileOrderAction::Unresolved {
+                reason: format!("undocumented order status {:?}", v.status),
+            };
+        }
+        if in_open_orders {
+            ord.unresolved_evidence_rounds = 0;
+            ord.was_ever_open = true;
+            if matches!(
+                ord.state,
+                MakerOrderState::PendingCreate | MakerOrderState::GatewayAccepted202
+            ) {
+                ord.state = MakerOrderState::Open;
+            }
+            if ord.state == MakerOrderState::PendingCancel {
+                return ReconcileOrderAction::NeedsCancelRetry;
+            }
+            return ReconcileOrderAction::NoChange;
+        }
+        if let Some(status) = ord.terminal_status.clone() {
+            // The venue already reported this order terminal (WS or a `200` cancel body), so a
+            // `/v1/order/{id}` 404 adds nothing. Keep the earlier status and the fill quantity it
+            // reported, and let the caller wait for those fills.
+            return ReconcileOrderAction::Terminal {
+                status,
+                venue_filled_qty: None,
+            };
+        }
+        // Absent from `/v1/openOrders`, and either `/v1/order/{id}` had no record or there is no
+        // `order_id` to ask (an uncertain placement). Neither proves the order terminal: a 404
+        // only says the venue has no record for this account, and it may still be queued in the
+        // gateway. Only the order's own history row, or a WS terminal update, can release it.
+        ReconcileOrderAction::NeedsHistoryLookup
+    }
+
+    /// Classify an order from its `/v1/orders` row after `NeedsHistoryLookup`.
+    ///
+    /// A terminal row is release evidence with the row's cumulative fill quantity (release
+    /// still needs a complete fills backfill). No row is `Unresolved`. A non-terminal row is
+    /// handled like `/v1/order/{id}`.
+    pub fn evaluate_history(
+        &mut self,
+        order_seq: u64,
+        history: HistoryLookup<'_>,
+    ) -> ReconcileOrderAction {
+        match history {
+            HistoryLookup::NotFound => {
+                if self.orders.contains_key(&order_seq) {
+                    ReconcileOrderAction::Unresolved {
+                        reason: "absent from /v1/openOrders, /v1/order and /v1/orders".to_owned(),
+                    }
+                } else {
+                    ReconcileOrderAction::NoChange
+                }
+            }
+            HistoryLookup::Found(v) => {
+                let in_open = v.is_open();
+                self.evaluate_reconciliation(order_seq, DirectLookup::Found(v), in_open)
+            }
+        }
+    }
+
+    /// Record terminal evidence from a reconcile lookup without releasing, so the fills window
+    /// of the same round can cover every fill the venue reported. Idempotent: reported fill
+    /// quantities only ratchet upward.
+    pub fn record_terminal_evidence(
+        &mut self,
+        order_seq: u64,
+        status: &str,
+        venue_filled_qty: Option<f64>,
+        now_ms: u64,
+    ) {
+        if let Some(ord) = self.orders.get_mut(&order_seq) {
+            ord.record_venue_terminal(status, venue_filled_qty, now_ms);
+        }
+    }
+
+    /// Count a reconcile round without authoritative evidence and schedule the next one with the
+    /// usual backoff. Returns the number of such rounds so the caller can fail closed at
+    /// `MAX_UNRESOLVED_EVIDENCE_ROUNDS`.
+    pub fn record_unresolved_round(&mut self, order_seq: u64, now_ms: u64) -> u32 {
+        self.record_reconcile_no_change(order_seq, now_ms);
+        let Some(ord) = self.orders.get_mut(&order_seq) else {
+            return 0;
+        };
+        ord.unresolved_evidence_rounds = ord.unresolved_evidence_rounds.saturating_add(1);
+        ord.unresolved_evidence_rounds
+    }
+
+    pub fn remove(&mut self, order_seq: u64) -> Option<TrackedMakerOrder> {
+        self.orders.remove(&order_seq)
+    }
+
+    pub fn find_seq(&self, client_id: Option<&str>, order_id: Option<&str>) -> Option<u64> {
+        self.orders.iter().find_map(|(&seq, ord)| {
+            let cid_match = client_id.is_some_and(|cid| cid == ord.client_id);
+            let oid_match = order_id.is_some_and(|oid| ord.order_id.as_deref() == Some(oid));
+            (cid_match || oid_match).then_some(seq)
+        })
+    }
+
+    /// Backfill missing `order_id` when `/v1/openOrders` confirms a `PendingCreate`/`GatewayAccepted202`
+    /// order so follow-up `/v1/order/{id}` direct lookups can verify it.
+    pub fn set_order_id(&mut self, order_seq: u64, order_id: &str) {
+        if let Some(ord) = self.orders.get_mut(&order_seq)
+            && ord.order_id.is_none()
+        {
+            ord.order_id = Some(order_id.to_owned());
+        }
+    }
+
+    /// Promote a tracked order to confirmed `Open` when observed resting via private WS.
+    /// Returns `(order_seq, needs_cancel_retry)` if matched.
+    pub fn mark_open(
+        &mut self,
+        client_id: Option<&str>,
+        order_id: Option<&str>,
+    ) -> Option<(u64, bool)> {
+        let seq = self.find_seq(client_id, order_id)?;
+        let ord = self.orders.get_mut(&seq)?;
+        if let Some(oid) = order_id
+            && ord.order_id.is_none()
+        {
+            ord.order_id = Some(oid.to_owned());
+        }
+        ord.was_ever_open = true;
+        if matches!(
+            ord.state,
+            MakerOrderState::PendingCreate | MakerOrderState::GatewayAccepted202
+        ) {
+            ord.state = MakerOrderState::Open;
+        }
+        Some((seq, ord.state == MakerOrderState::PendingCancel))
+    }
+
+    /// Return order sequences currently due for REST reconciliation at `now_ms`.
+    pub fn due_reconcile_seqs(&self, now_ms: u64, private_ws_healthy: bool) -> Vec<u64> {
+        self.orders
+            .values()
+            .filter(|ord| {
+                if now_ms < ord.next_reconcile_at_ms {
+                    return false;
+                }
+                let pending_cancel_due = ord.state == MakerOrderState::PendingCancel
+                    && (!private_ws_healthy
+                        || ord
+                            .cancel_requested_at_ms
+                            .is_some_and(|t| now_ms.saturating_sub(t) >= 1_000));
+                let venue_filled_due = ord
+                    .venue_filled_at_ms
+                    .is_some_and(|t| t == 0 || now_ms.saturating_sub(t) >= 250);
+                pending_cancel_due || venue_filled_due
+            })
+            .map(|ord| ord.order_seq)
+            .collect()
+    }
+
+    /// Record an inconclusive REST reconciliation (`NoChange`), scheduling exponential backoff:
+    /// `2s -> 4s -> 8s -> 16s -> 32s -> 60s`.
+    pub fn record_reconcile_no_change(&mut self, order_seq: u64, now_ms: u64) {
+        if let Some(ord) = self.orders.get_mut(&order_seq) {
+            ord.reconcile_attempts = ord.reconcile_attempts.saturating_add(1);
+            let shift = ord.reconcile_attempts.saturating_sub(1).min(5);
+            let backoff_ms = (2_000_u64 << shift).min(60_000);
+            ord.next_reconcile_at_ms = now_ms.saturating_add(backoff_ms);
+        }
+    }
+
+    /// Record a reconcile round where a complete fills backfill still left venue-reported fills
+    /// unapplied (fills index lag). The order keeps its slot and worst-case reservation and is
+    /// retried in 1 s. Returns the number of such rounds so the caller can fail closed.
+    pub fn record_unapplied_terminal_fill(&mut self, order_seq: u64, now_ms: u64) -> u32 {
+        let Some(ord) = self.orders.get_mut(&order_seq) else {
+            return 0;
+        };
+        ord.venue_filled_at_ms.get_or_insert(now_ms);
+        ord.unapplied_fill_attempts = ord.unapplied_fill_attempts.saturating_add(1);
+        ord.next_reconcile_at_ms = now_ms.saturating_add(1_000);
+        ord.unapplied_fill_attempts
+    }
+
+    /// Defer a reconcile round because the IP budget cannot fund it yet. Retries in 1 s and is
+    /// not counted as fills lag or as an inconclusive round. Returns how long this order's
+    /// reconciliation has been deferred, so the caller can fail closed when the budget does not
+    /// recover.
+    pub fn defer_for_budget(&mut self, order_seq: u64, now_ms: u64) -> u64 {
+        let Some(ord) = self.orders.get_mut(&order_seq) else {
+            return 0;
+        };
+        ord.next_reconcile_at_ms = now_ms.saturating_add(1_000);
+        let since = *ord.budget_deferred_since_ms.get_or_insert(now_ms);
+        now_ms.saturating_sub(since)
+    }
+
+    /// Clear the budget-deferral clock after a funded reconcile round for `order_seq`.
+    pub fn clear_budget_deferral(&mut self, order_seq: u64) {
+        if let Some(ord) = self.orders.get_mut(&order_seq) {
+            ord.budget_deferred_since_ms = None;
+        }
+    }
+
+    pub fn drain_all(&mut self) -> Vec<TrackedMakerOrder> {
+        let keys: Vec<u64> = self.orders.keys().copied().collect();
+        keys.into_iter()
+            .filter_map(|k| self.orders.remove(&k))
+            .collect()
+    }
+}
+
 /// Durable intent journal events for `--canary` restart safety.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum TurnoverJournalEvent {
     SessionStart {
+        #[serde(default)]
+        session_epoch: u16,
         network: String,
         symbol: String,
         arcus_symbol: String,
@@ -2380,6 +3244,15 @@ pub enum TurnoverJournalEvent {
         side: OrderSide,
         qty: f64,
         price: f64,
+        journal_ms: u64,
+    },
+    /// Gateway 200/202 submit acknowledgment (explicitly UNRESOLVED until terminal fill/cancel!).
+    IntentAccepted202 {
+        intent_id: String,
+        order_id: Option<String>,
+        client_id: Option<String>,
+        http_status: u16,
+        status: String,
         journal_ms: u64,
     },
     IntentNotSent {
@@ -2427,24 +3300,86 @@ pub fn lock_state_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-/// Fail-closed durable intent journal: refuses startup if any intent is unresolved or
-/// if the prior shutdown was unverified.
+fn epoch_state_path(journal_path: &Path) -> PathBuf {
+    let mut os = journal_path.as_os_str().to_owned();
+    os.push(".epoch");
+    PathBuf::from(os)
+}
+
+fn read_persisted_epoch(epoch_path: &Path) -> Result<u16> {
+    match fs::read_to_string(epoch_path) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            trimmed
+                .parse::<u16>()
+                .with_context(|| format!("corrupt session epoch file {}", epoch_path.display()))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(err).with_context(|| format!("read epoch {}", epoch_path.display())),
+    }
+}
+
+fn write_persisted_epoch(epoch_path: &Path, epoch: u16) -> Result<()> {
+    let parent = epoch_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp_os = epoch_path.as_os_str().to_owned();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+    {
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(&tmp_path)?;
+        writeln!(f, "{epoch}")?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp_path, epoch_path)?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+/// Fail-closed durable intent journal: refuses startup if any intent is unresolved,
+/// if any `SessionStart` lacks a paired `CleanShutdown`, or if the prior shutdown was unverified.
+/// Persists a monotonic `session_epoch: u16` across restarts for collision-free `clientId`s.
 #[derive(Debug)]
 pub struct TurnoverJournal {
     file: File,
+    session_epoch: u16,
 }
 
 impl TurnoverJournal {
     pub fn open_and_check_restart(path: PathBuf) -> Result<Self> {
         let file = lock_state_file(&path)?;
-        Self::check_clean_restart(&path)?;
-        Ok(Self { file })
+        let journal_max_epoch = Self::scan_clean_restart(&path)?;
+        let ep_path = epoch_state_path(&path);
+        let file_epoch = read_persisted_epoch(&ep_path)?;
+        let session_epoch = journal_max_epoch
+            .max(file_epoch)
+            .checked_add(1)
+            .context("session_epoch u16 exhausted")?;
+        write_persisted_epoch(&ep_path, session_epoch)?;
+        Ok(Self {
+            file,
+            session_epoch,
+        })
+    }
+
+    pub fn session_epoch(&self) -> u16 {
+        self.session_epoch
     }
 
     pub fn check_clean_restart(path: &Path) -> Result<()> {
+        Self::scan_clean_restart(path).map(|_| ())
+    }
+
+    fn scan_clean_restart(path: &Path) -> Result<u16> {
         let file = match File::open(path) {
             Ok(f) => f,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(err) => {
                 return Err(err).with_context(|| format!("open journal {}", path.display()));
             }
@@ -2452,6 +3387,8 @@ impl TurnoverJournal {
         let reader = BufReader::new(file);
         let mut pending = HashSet::new();
         let mut blocking_shutdown: Option<String> = None;
+        let mut in_open_session = false;
+        let mut max_epoch: u16 = 0;
         for (line_no, line) in reader.lines().enumerate() {
             let line =
                 line.with_context(|| format!("read journal {}:{}", path.display(), line_no + 1))?;
@@ -2462,7 +3399,17 @@ impl TurnoverJournal {
             let ev: TurnoverJournalEvent = serde_json::from_str(trimmed)
                 .with_context(|| format!("corrupt journal {}:{}", path.display(), line_no + 1))?;
             match ev {
-                TurnoverJournalEvent::IntentOpen { intent_id, .. } => {
+                TurnoverJournalEvent::SessionStart { session_epoch, .. } => {
+                    ensure!(
+                        !in_open_session,
+                        "dirty journal {}: unpaired SessionStart without CleanShutdown; reconcile both venues before restart",
+                        path.display()
+                    );
+                    in_open_session = true;
+                    max_epoch = max_epoch.max(session_epoch);
+                }
+                TurnoverJournalEvent::IntentOpen { intent_id, .. }
+                | TurnoverJournalEvent::IntentAccepted202 { intent_id, .. } => {
                     pending.insert(intent_id);
                 }
                 TurnoverJournalEvent::IntentNotSent { intent_id, .. }
@@ -2470,12 +3417,13 @@ impl TurnoverJournal {
                     pending.remove(&intent_id);
                 }
                 TurnoverJournalEvent::CleanShutdown { .. } => {
+                    in_open_session = false;
                     blocking_shutdown = None;
                 }
                 TurnoverJournalEvent::ShutdownUnverified { reason, .. } => {
+                    in_open_session = false;
                     blocking_shutdown = Some(reason);
                 }
-                TurnoverJournalEvent::SessionStart { .. } => {}
             }
         }
         ensure!(
@@ -2484,13 +3432,18 @@ impl TurnoverJournal {
             path.display(),
             pending
         );
+        ensure!(
+            !in_open_session,
+            "dirty journal {}: unpaired SessionStart without CleanShutdown; reconcile both venues before restart",
+            path.display()
+        );
         if let Some(reason) = blocking_shutdown {
             bail!(
                 "dirty journal {}: prior shutdown unverified ({reason}); reconcile and clear before restart",
                 path.display()
             );
         }
-        Ok(())
+        Ok(max_epoch)
     }
 
     pub fn append(&self, event: &TurnoverJournalEvent) -> Result<()> {
@@ -2560,6 +3513,9 @@ mod tests {
         let mut live = test_cfg();
         live.dry_run = false;
         live.live_enabled = true;
+        // Must still refuse live canary while shm_enabled = false!
+        assert!(live.validate_live_canary(true).is_err());
+        live.shm_enabled = true;
         assert!(live.validate_live_canary(false).is_err());
         assert!(live.validate_live_canary(true).is_ok());
     }
@@ -3074,5 +4030,533 @@ mod tests {
             "cons={}",
             rep.conservation_error_usd
         );
+    }
+
+    fn temp_journal_path(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("arht_strat_{nanos}_{tag}.ndjson"))
+    }
+
+    #[test]
+    fn shm_required_and_cancel_lease_policies_validated() {
+        let mut cfg = test_cfg();
+        cfg.shm_enabled = false;
+        assert!(cfg.validate().is_ok()); // allowed for --replay
+        assert!(cfg.validate_shm_required().is_err());
+
+        cfg.shm_enabled = true;
+        assert!(cfg.validate_shm_required().is_ok());
+
+        // 60/25/15 economy CancelLease policy supported
+        cfg.cancel_lease_lifetime_secs = 60;
+        cfg.cancel_lease_refresh_after_secs = 25;
+        cfg.cancel_lease_stop_before_expiry_secs = 15;
+        assert!(cfg.validate_shm_required().is_ok());
+
+        // Invalid: refresh + stop_before >= lifetime
+        cfg.cancel_lease_refresh_after_secs = 45;
+        cfg.cancel_lease_stop_before_expiry_secs = 15;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn post_202_cancel_order_not_found_stays_pending_until_open_and_confirmed() {
+        let mut oms = ArcusMakerOms::new();
+        let cid = format_arcus_client_id(1, 7).unwrap();
+        assert_eq!(cid.len(), 19);
+        assert_eq!(cid, "a-0001-000000000007");
+
+        oms.on_place_submit(
+            7,
+            OrderSide::Buy,
+            cid.clone(),
+            cid.clone(),
+            100.0,
+            1.0,
+            1_000,
+        );
+        assert_eq!(oms.get(7).unwrap().state, MakerOrderState::PendingCreate);
+
+        oms.on_place_receipt(7, 202, Some("ord-77".to_owned()), "ACK");
+        assert_eq!(
+            oms.get(7).unwrap().state,
+            MakerOrderState::GatewayAccepted202
+        );
+
+        // Request cancel while still 202 (not yet confirmed Open), then receive ORDER_NOT_FOUND.
+        oms.request_cancel(7, 1_050);
+        oms.on_cancel_response(7, &CancelRpcOutcome::OrderNotFound, 1_060);
+        assert_eq!(oms.get(7).unwrap().state, MakerOrderState::PendingCancel);
+
+        // /v1/order returns None (still queuing in gateway) -> MUST stay PendingCancel and ask
+        // order history; no history row is not evidence either.
+        assert_eq!(
+            oms.evaluate_reconciliation(7, DirectLookup::NotFound, false),
+            ReconcileOrderAction::NeedsHistoryLookup
+        );
+        assert!(matches!(
+            oms.evaluate_history(7, HistoryLookup::NotFound),
+            ReconcileOrderAction::Unresolved { .. }
+        ));
+        assert_eq!(oms.get(7).unwrap().state, MakerOrderState::PendingCancel);
+
+        // /v1/order now returns OPEN -> NeedsCancelRetry!
+        let snap_open = VenueOrderSnapshot {
+            order_id: "ord-77".to_owned(),
+            client_id: Some(cid.clone()),
+            status: "OPEN".to_owned(),
+            remaining_qty: 1.0,
+            filled_qty: Some(0.0),
+        };
+        assert_eq!(
+            oms.evaluate_reconciliation(7, DirectLookup::Found(&snap_open), true),
+            ReconcileOrderAction::NeedsCancelRetry
+        );
+
+        // A `200` cancel body is an acknowledgement, not release evidence.
+        oms.on_cancel_response(
+            7,
+            &CancelRpcOutcome::GatewayTerminal {
+                status: "CANCELED".to_owned(),
+            },
+            1_100,
+        );
+        assert_eq!(oms.get(7).unwrap().state, MakerOrderState::PendingCancel);
+
+        // The WS terminal update with nothing filled releases it.
+        let released = oms
+            .on_venue_terminal(7, "CANCELED", Some(0.0), 1_200)
+            .expect("unfilled cancel releases");
+        assert_eq!(released.terminal_status.as_deref(), Some("canceled"));
+        assert!(oms.is_empty());
+    }
+
+    #[test]
+    fn venue_terminal_with_unapplied_partial_fill_keeps_reservation_until_fill_applies() {
+        let mut oms = ArcusMakerOms::new();
+        let cid = format_arcus_client_id(1, 8).unwrap();
+        oms.on_place_submit(
+            8,
+            OrderSide::Sell,
+            cid.clone(),
+            cid.clone(),
+            100.0,
+            1.0,
+            1_000,
+        );
+        oms.on_place_receipt(8, 200, Some("ord-88".to_owned()), "OPEN");
+        oms.request_cancel(8, 1_100);
+
+        // A `200` cancel body says FILLED: fill evidence only, the order stays reserved.
+        oms.on_cancel_response(
+            8,
+            &CancelRpcOutcome::GatewayTerminal {
+                status: "FILLED".to_owned(),
+            },
+            1_150,
+        );
+        let ord = oms.get(8).expect("FILLED cancel body must not release");
+        assert!(ord.has_unapplied_venue_fill());
+        assert_eq!(ord.venue_filled_at_ms, Some(1_150));
+
+        // WS CANCELED after a 0.4 partial fill the engine has not seen: keep the reservation.
+        assert!(
+            oms.on_venue_terminal(8, "CANCELED", Some(0.4), 1_200)
+                .is_none()
+        );
+        // The FILLED report is not lowered by a later, smaller terminal quantity.
+        assert!((oms.get(8).unwrap().unapplied_venue_fill_qty() - 1.0).abs() < 1e-12);
+
+        // REST evidence (`/v1/order` CANCELED, filled 0.4) cannot release while fills are missing.
+        let snap = VenueOrderSnapshot {
+            order_id: "ord-88".to_owned(),
+            client_id: Some(cid.clone()),
+            status: "CANCELED".to_owned(),
+            remaining_qty: 0.6,
+            filled_qty: Some(0.4),
+        };
+        assert_eq!(
+            oms.evaluate_reconciliation(8, DirectLookup::Found(&snap), false),
+            ReconcileOrderAction::Terminal {
+                status: "canceled".to_owned(),
+                venue_filled_qty: Some(0.4),
+            }
+        );
+        // A 404 afterwards keeps the earlier terminal status.
+        assert_eq!(
+            oms.evaluate_reconciliation(8, DirectLookup::NotFound, false),
+            ReconcileOrderAction::Terminal {
+                status: "canceled".to_owned(),
+                venue_filled_qty: None,
+            }
+        );
+
+        // Applying the full reported quantity releases the order through the fill path.
+        assert!(oms.on_fill_observed(Some(&cid), None, 0.4).is_none());
+        let released = oms
+            .on_fill_observed(Some(&cid), None, 0.6)
+            .expect("fill covering the venue report releases");
+        assert!((released.applied_fill_qty() - 1.0).abs() < 1e-12);
+        assert!(oms.is_empty());
+    }
+
+    #[test]
+    fn absence_from_open_orders_is_terminal_only_after_a_direct_lookup() {
+        let mut oms = ArcusMakerOms::new();
+        let cid = format_arcus_client_id(1, 11).unwrap();
+        oms.on_place_submit(11, OrderSide::Buy, cid.clone(), cid, 100.0, 1.0, 1_000);
+        oms.on_place_receipt(11, 200, Some("ord-11".to_owned()), "OPEN");
+        oms.request_cancel(11, 1_100);
+
+        // No `/v1/order/{id}` lookup: absence from openOrders proves nothing, ask history.
+        assert_eq!(
+            oms.evaluate_reconciliation(11, DirectLookup::Skipped, false),
+            ReconcileOrderAction::NeedsHistoryLookup
+        );
+        // The venue still has the order mid-cancel: it exists, so it is not gone.
+        let pending = VenueOrderSnapshot {
+            order_id: "ord-11".to_owned(),
+            client_id: None,
+            status: "CANCEL_PENDING".to_owned(),
+            remaining_qty: 1.0,
+            filled_qty: Some(0.0),
+        };
+        assert_eq!(
+            oms.evaluate_reconciliation(11, DirectLookup::Found(&pending), false),
+            ReconcileOrderAction::NoChange
+        );
+        // Asked and not found: a 404 plus absence is not terminal evidence either.
+        assert_eq!(
+            oms.evaluate_reconciliation(11, DirectLookup::NotFound, false),
+            ReconcileOrderAction::NeedsHistoryLookup
+        );
+        // History has no row: unresolved, reservation kept, counted toward the halt.
+        assert!(matches!(
+            oms.evaluate_history(11, HistoryLookup::NotFound),
+            ReconcileOrderAction::Unresolved { .. }
+        ));
+        for round in 1..=MAX_UNRESOLVED_EVIDENCE_ROUNDS {
+            assert_eq!(
+                oms.record_unresolved_round(11, u64::from(round) * 1_000),
+                round
+            );
+        }
+        assert_eq!(oms.get(11).unwrap().state, MakerOrderState::PendingCancel);
+        // A terminal history row is evidence, carrying its own fill quantity.
+        let row = VenueOrderSnapshot {
+            order_id: "ord-11".to_owned(),
+            client_id: Some(format_arcus_client_id(1, 11).unwrap()),
+            status: "CANCELED".to_owned(),
+            remaining_qty: 0.7,
+            filled_qty: Some(0.3),
+        };
+        assert_eq!(
+            oms.evaluate_history(11, HistoryLookup::Found(&row)),
+            ReconcileOrderAction::Terminal {
+                status: "canceled".to_owned(),
+                venue_filled_qty: Some(0.3),
+            }
+        );
+    }
+
+    #[test]
+    fn documented_status_enum_drives_terminal_and_unknown_status_is_unresolved() {
+        // docs.arcus.xyz order-status enum: LIQUIDATED / ADL close an order; EXPIRED is a
+        // rejection reason (reported as REJECTED) and ERROR has no documented lifecycle.
+        for st in [
+            "FILLED",
+            "canceled",
+            "MARGIN_CANCELED",
+            "REJECTED",
+            "LIQUIDATED",
+            "ADL",
+        ] {
+            assert!(is_terminal_order_status(st), "{st}");
+        }
+        for st in [
+            "EXPIRED",
+            "CANCELLED",
+            "ERROR",
+            "CANCEL_PENDING",
+            "ACK",
+            "OPEN",
+        ] {
+            assert!(!is_terminal_order_status(st), "{st}");
+        }
+        assert!(is_known_intermediate_order_status("cancel_acknowledged"));
+        assert!(!is_known_intermediate_order_status("ERROR"));
+
+        let mut oms = ArcusMakerOms::new();
+        let cid = format_arcus_client_id(1, 12).unwrap();
+        oms.on_place_submit(12, OrderSide::Sell, cid.clone(), cid, 100.0, 1.0, 1_000);
+        oms.on_place_receipt(12, 200, Some("ord-12".to_owned()), "OPEN");
+        oms.request_cancel(12, 1_100);
+        let err_row = VenueOrderSnapshot {
+            order_id: "ord-12".to_owned(),
+            client_id: None,
+            status: "ERROR".to_owned(),
+            remaining_qty: 1.0,
+            filled_qty: Some(0.0),
+        };
+        assert!(matches!(
+            oms.evaluate_reconciliation(12, DirectLookup::Found(&err_row), false),
+            ReconcileOrderAction::Unresolved { .. }
+        ));
+        let liq_row = VenueOrderSnapshot {
+            status: "LIQUIDATED".to_owned(),
+            ..err_row
+        };
+        assert!(matches!(
+            oms.evaluate_reconciliation(12, DirectLookup::Found(&liq_row), false),
+            ReconcileOrderAction::Terminal { .. }
+        ));
+    }
+
+    #[test]
+    fn sub_lot_and_sub_minimum_hedges_are_carried_never_dispatched_as_zero() {
+        let mut cfg = test_cfg();
+        cfg.lot_size = 0.01;
+        cfg.min_order_size = 0.05;
+        let mut eng = ArcusRhTurnoverEngine::new(cfg).unwrap();
+        // 0.004 is below one lot and 0.03 below the minimum: nothing may be dispatched yet,
+        // but both stay in worst-case RH exposure.
+        eng.on_passive_fill(1_000, OrderSide::Buy, None, 0.004, 100.0)
+            .unwrap();
+        eng.on_passive_fill(1_001, OrderSide::Buy, None, 0.03, 100.0)
+            .unwrap();
+        assert_eq!(eng.metrics().pending_hedge_count, 0);
+        assert!((eng.metrics().hedge_residual_qty + 0.034).abs() < 1e-12);
+        assert!((eng.pending_hedge_net_qty() + 0.034).abs() < 1e-12);
+        assert!((eng.rh_worst_case_bounds().1 + 0.034).abs() < 1e-12);
+        assert!(
+            eng.on_book(
+                1_400,
+                book(99.98, 100.02, 5.0, 1_400),
+                book(99.99, 100.01, 5.0, 1_400),
+            )
+            .unwrap()
+            .hedge_dispatch
+            .is_none(),
+            "a hedge below min_order_size must never be sent"
+        );
+        // The next fill lifts the total over the minimum: one hedge of the lot-rounded total,
+        // with only the sub-lot remainder carried.
+        eng.on_passive_fill(1_500, OrderSide::Buy, None, 0.02, 100.0)
+            .unwrap();
+        let d = eng
+            .on_book(
+                1_900,
+                book(99.98, 100.02, 5.0, 1_900),
+                book(99.99, 100.01, 5.0, 1_900),
+            )
+            .unwrap()
+            .hedge_dispatch
+            .expect("combined residual hedge");
+        assert_eq!(d.side, OrderSide::Sell);
+        assert!((d.qty - 0.05).abs() < 1e-12, "qty={}", d.qty);
+        assert!((eng.metrics().hedge_residual_qty + 0.004).abs() < 1e-12);
+
+        // A partial IOC fill leaving less than one lot: the remainder is carried, not retried
+        // as a zero-size IOC, and not counted as a hedge failure.
+        eng.on_hedge_complete(1_901, d.hedge_id, 0.045, 99.99, false)
+            .unwrap();
+        assert_eq!(eng.metrics().consecutive_hedge_failures, 0);
+        assert_eq!(eng.metrics().pending_hedge_count, 0);
+        assert!((eng.metrics().hedge_residual_qty + 0.009).abs() < 1e-12);
+        let m = eng.metrics();
+        assert!(
+            (m.net_unhedged_pos + eng.pending_hedge_net_qty()).abs() < 1e-12,
+            "every unhedged unit is accounted for"
+        );
+        assert!(!eng.is_halted());
+    }
+
+    #[test]
+    fn net_unhedged_limit_halts_and_is_validated() {
+        let mut cfg = test_cfg();
+        cfg.max_net_unhedged_usd = Some(50.0);
+        cfg.validate().unwrap();
+        assert_eq!(cfg.effective_max_net_unhedged_usd(), 50.0);
+        let mut eng = ArcusRhTurnoverEngine::new(cfg.clone()).unwrap();
+        eng.on_book(
+            1_000,
+            book(99.98, 100.02, 5.0, 1_000),
+            book(99.99, 100.01, 5.0, 1_000),
+        )
+        .unwrap();
+        // Venue reconciliation adopts positions the engine never hedged: 0.6 * $100 = $60.
+        eng.reconcile_positions(1_100, 0.6, 0.0).unwrap();
+        eng.on_book(
+            1_200,
+            book(99.98, 100.02, 5.0, 1_200),
+            book(99.99, 100.01, 5.0, 1_200),
+        )
+        .unwrap();
+        assert_eq!(eng.halt_reason(), Some(HaltReason::NetUnhedgedLimit));
+
+        for bad in [0.0, -1.0, f64::NAN, cfg.max_inventory_usd + 1.0] {
+            let mut c = test_cfg();
+            c.max_net_unhedged_usd = Some(bad);
+            assert!(c.validate().is_err(), "{bad}");
+        }
+        let mut c = test_cfg();
+        c.max_net_unhedged_usd = None;
+        assert_eq!(
+            c.effective_max_net_unhedged_usd(),
+            c.max_orphan_notional_usd
+        );
+    }
+
+    #[test]
+    fn venue_terminal_partial_fill_releases_once_reported_quantity_is_applied() {
+        let mut oms = ArcusMakerOms::new();
+        let cid = format_arcus_client_id(1, 9).unwrap();
+        oms.on_place_submit(
+            9,
+            OrderSide::Buy,
+            cid.clone(),
+            cid.clone(),
+            100.0,
+            1.0,
+            1_000,
+        );
+        oms.on_place_receipt(9, 200, Some("ord-99".to_owned()), "OPEN");
+
+        // Terminal before the fill: reserved and due immediately.
+        assert!(
+            oms.on_venue_terminal(9, "MARGIN_CANCELED", Some(0.3), 0)
+                .is_none()
+        );
+        assert_eq!(oms.due_reconcile_seqs(1, true), vec![9]);
+
+        // The 0.3 fill accounts for the report; the remaining 0.7 was never filled.
+        let released = oms
+            .on_fill_observed(Some(&cid), None, 0.3)
+            .expect("terminal order releases once its reported fill applies");
+        assert_eq!(released.terminal_status.as_deref(), Some("margin_canceled"));
+        assert!((released.applied_fill_qty() - 0.3).abs() < 1e-12);
+
+        // Fill before the terminal update: the terminal update releases directly.
+        let cid2 = format_arcus_client_id(1, 10).unwrap();
+        oms.on_place_submit(
+            10,
+            OrderSide::Buy,
+            cid2.clone(),
+            cid2.clone(),
+            100.0,
+            1.0,
+            1_000,
+        );
+        assert!(oms.on_fill_observed(Some(&cid2), None, 0.5).is_none());
+        assert!(
+            oms.on_venue_terminal(10, "CANCELED", Some(0.5), 2_000)
+                .is_some()
+        );
+        assert!(oms.is_empty());
+        assert!(is_terminal_order_status("margin_canceled"));
+        assert!(!is_terminal_order_status("CANCEL_PENDING"));
+    }
+
+    #[test]
+    fn unpaired_session_start_blocks_restart_even_without_unverified_record() {
+        let jpath = temp_journal_path("unpaired_session");
+        let ep_path = epoch_state_path(&jpath);
+        let j = TurnoverJournal::open_and_check_restart(jpath.clone()).unwrap();
+        assert_eq!(j.session_epoch(), 1);
+        j.append(&TurnoverJournalEvent::SessionStart {
+            session_epoch: j.session_epoch(),
+            network: "mainnet".to_owned(),
+            symbol: "NVDA".to_owned(),
+            arcus_symbol: "NVDA-USD".to_owned(),
+            lighter_rh_market_id: 15,
+            dry_run: false,
+            live_enabled: true,
+            journal_ms: 1_000,
+        })
+        .unwrap();
+        drop(j);
+
+        // No ShutdownUnverified and no CleanShutdown (simulates SIGKILL / early ? bypass)
+        let err = TurnoverJournal::check_clean_restart(&jpath).unwrap_err();
+        assert!(
+            err.to_string().contains("unpaired SessionStart"),
+            "err={err}"
+        );
+        let _ = fs::remove_file(&jpath);
+        let _ = fs::remove_file(&ep_path);
+    }
+
+    #[test]
+    fn persisted_epoch_prevents_cid_collision_and_202_stays_unresolved() {
+        let jpath = temp_journal_path("epoch_and_202");
+        let ep_path = epoch_state_path(&jpath);
+
+        // Session 1: clean start + 202 accepted + later resolved terminal + clean shutdown.
+        let j1 = TurnoverJournal::open_and_check_restart(jpath.clone()).unwrap();
+        assert_eq!(j1.session_epoch(), 1);
+        let cid1 = format_arcus_client_id(j1.session_epoch(), 1).unwrap();
+        assert_eq!(cid1, "a-0001-000000000001");
+        assert_eq!(cid1.len(), 19);
+
+        j1.append(&TurnoverJournalEvent::SessionStart {
+            session_epoch: 1,
+            network: "mainnet".to_owned(),
+            symbol: "NVDA".to_owned(),
+            arcus_symbol: "NVDA-USD".to_owned(),
+            lighter_rh_market_id: 15,
+            dry_run: false,
+            live_enabled: true,
+            journal_ms: 1_000,
+        })
+        .unwrap();
+        j1.append(&TurnoverJournalEvent::IntentOpen {
+            intent_id: cid1.clone(),
+            kind: "arcus_alo_maker".to_owned(),
+            side: OrderSide::Buy,
+            qty: 1.0,
+            price: 100.0,
+            journal_ms: 1_001,
+        })
+        .unwrap();
+        j1.append(&TurnoverJournalEvent::IntentAccepted202 {
+            intent_id: cid1.clone(),
+            order_id: Some("oid-1".to_owned()),
+            client_id: Some(cid1.clone()),
+            http_status: 202,
+            status: "ACK".to_owned(),
+            journal_ms: 1_002,
+        })
+        .unwrap();
+        // While only IntentAccepted202 exists (no IntentTerminal), restart MUST fail!
+        let err = TurnoverJournal::check_clean_restart(&jpath).unwrap_err();
+        assert!(err.to_string().contains("unresolved intents"), "err={err}");
+
+        j1.append(&TurnoverJournalEvent::IntentTerminal {
+            intent_id: cid1.clone(),
+            status: "canceled".to_owned(),
+            filled_qty: 0.0,
+            avg_px: 100.0,
+            arc_pos: 0.0,
+            rh_pos: 0.0,
+            journal_ms: 1_010,
+        })
+        .unwrap();
+        j1.append(&TurnoverJournalEvent::CleanShutdown { journal_ms: 1_020 })
+            .unwrap();
+        drop(j1);
+
+        // Session 2: monotonic epoch increments to 2 -> clientId differs from session 1 even at seq=1!
+        let j2 = TurnoverJournal::open_and_check_restart(jpath.clone()).unwrap();
+        assert_eq!(j2.session_epoch(), 2);
+        let cid2 = format_arcus_client_id(j2.session_epoch(), 1).unwrap();
+        assert_eq!(cid2, "a-0002-000000000001");
+        assert_ne!(cid1, cid2);
+        drop(j2);
+
+        let _ = fs::remove_file(&jpath);
+        let _ = fs::remove_file(&ep_path);
     }
 }
