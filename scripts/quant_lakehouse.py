@@ -1988,7 +1988,6 @@ COPY (
         CAST(raw_source AS VARCHAR) AS raw_source,
         CAST(market AS VARCHAR) AS market,
         CAST(sequence AS BIGINT) AS sequence,
-        CAST(trade_index AS BIGINT) AS trade_index,
         CAST(available_at_ms AS BIGINT) AS available_at_ms,
         CAST(received_at_ms AS BIGINT) AS received_at_ms,
         CAST(request_sent_at_ms AS BIGINT) AS request_sent_at_ms,

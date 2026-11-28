@@ -1481,7 +1481,14 @@ class QuantLakehouseTests(unittest.TestCase):
         self.assertIn("ORDER BY venue, domain, market, available_at_ms, sequence, trade_index", sql_text)
         duck = build_duckdb_lakehouse(silver_dir, self.root / "arcus_ctx_pq", self.root / "arcus_ctx.duckdb")
         if duck["engine"] == "python_duckdb":
-            self.assertEqual(duck["table_rows"]["funding_and_ctx"], 3)
+            import duckdb  # type: ignore
+
+            con = duckdb.connect(str(self.root / "arcus_ctx.duckdb"), read_only=True)
+            try:
+                cnt = con.execute("SELECT COUNT(*) FROM v_funding_and_ctx").fetchone()[0]
+            finally:
+                con.close()
+            self.assertEqual(cnt, 3)
 
     def test_trade_index_persists_explicit_and_fallback_ordering(self) -> None:
         row = self._timed_row
