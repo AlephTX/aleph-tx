@@ -16,10 +16,11 @@ import math
 from pathlib import Path
 import re
 import sys
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 DEFAULT_MAX_NOTIONAL_DIFF_FRAC = 0.30
 DEFAULT_MIN_BASIS_ROUNDTRIPS = 30
+_UNSET = object()
 
 
 def require_finite_float(val: Any, name: str) -> float:
@@ -29,6 +30,39 @@ def require_finite_float(val: Any, name: str) -> float:
     if not math.isfinite(out):
         raise ValueError(f"{name} must be finite, got {val}")
     return out
+
+
+def _values_match(a: Any, b: Any, *, approx: bool) -> bool:
+    if approx:
+        tol = max(1e-6, 1e-6 * max(abs(a), abs(b)))
+        return abs(a - b) <= tol
+    return a == b
+
+
+def _resolve_consistent(
+    prefix: str,
+    sources: Sequence[tuple[str, Any]],
+    validator: Callable[[Any, str], Any],
+    *,
+    default: Any = _UNSET,
+    approx: bool = False,
+) -> Any:
+    """Resolve top-level alias and nested replay fields, rejecting contradictions."""
+    resolved: list[tuple[str, Any]] = []
+    for label, raw_val in sources:
+        if raw_val is not None:
+            resolved.append((label, validator(raw_val, f"{prefix}.{label}")))
+    if not resolved:
+        if default is not _UNSET:
+            return default
+        return validator(None, f"{prefix}.{sources[0][0]}")
+    first_label, first_val = resolved[0]
+    for other_label, other_val in resolved[1:]:
+        if not _values_match(first_val, other_val, approx=approx):
+            raise ValueError(
+                f"{prefix}.{first_label} disagrees with {other_label}: {first_val!r} != {other_val!r}"
+            )
+    return first_val
 
 
 def require_int(val: Any, name: str) -> int:
@@ -46,117 +80,213 @@ def require_bool(val: Any, name: str) -> bool:
 def require_non_empty_str(val: Any, name: str) -> str:
     if not isinstance(val, str) or not val.strip():
         raise ValueError(f"{name} must be a non-empty string")
-    return val
+    return val.strip()
 
 
 def _extract_pipeline_row(raw: dict[str, Any], idx: int) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError(f"pipeline[{idx}] must be an object")
+    prefix = f"pipeline[{idx}]"
     replay = raw.get("replay")
-    if isinstance(replay, dict):
-        eval_ledger = replay.get("eval_ledger", {})
-        net = require_finite_float(
-            raw.get("net", eval_ledger.get("paired_cycle_net_cash_usd")),
-            f"pipeline[{idx}].net",
-        )
-        ntl_default = eval_ledger.get("passive_exit_notional_usd", 0.0) + eval_ledger.get(
-            "taker_exit_notional_usd", 0.0
-        )
-        ntl = require_finite_float(
-            raw.get("ntl", replay.get("eval_traded_notional_usd", ntl_default)),
-            f"pipeline[{idx}].ntl",
-        )
-        cyc = require_int(
-            raw.get("cyc", eval_ledger.get("closed_cycles", 0)),
-            f"pipeline[{idx}].cyc",
-        )
-        can = require_int(
-            raw.get("can", replay.get("reprice_cancels", 0)),
-            f"pipeline[{idx}].can",
-        )
-        haz = require_int(
-            raw.get("haz", replay.get("hazard_ioc_fills", 0)),
-            f"pipeline[{idx}].haz",
-        )
-        qpres = require_int(
-            raw.get("qpres", replay.get("queue_preserved_ticks", 0)),
-            f"pipeline[{idx}].qpres",
-        )
-        cont = require_bool(
-            raw.get("cont", replay.get("is_full_10h_continuous", False)),
-            f"pipeline[{idx}].cont",
-        )
-        pt_fills = require_int(
-            raw.get("price_through_fills", replay.get("price_through_fills", 0)),
-            f"pipeline[{idx}].price_through_fills",
-        )
-        sc_fills = require_int(
-            raw.get("sweep_cleared_fills", replay.get("sweep_cleared_fills", 0)),
-            f"pipeline[{idx}].sweep_cleared_fills",
-        )
-        st_fills = require_int(
-            raw.get("sweep_touch_fills", replay.get("sweep_touch_fills", 0)),
-            f"pipeline[{idx}].sweep_touch_fills",
-        )
-        tr_fills = require_int(
-            raw.get("stride_touch_fills", replay.get("stride_touch_fills", 0)),
-            f"pipeline[{idx}].stride_touch_fills",
-        )
-        mk_usd_raw = raw.get(
-            "markout_1s_usd", eval_ledger.get("cumulative_1s_markout_usd")
-        )
-        buy_sweeps = require_int(
-            raw.get("inferred_buy_sweeps", raw.get("buy_sweeps", 0)),
-            f"pipeline[{idx}].inferred_buy_sweeps",
-        )
-        sell_sweeps = require_int(
-            raw.get("inferred_sell_sweeps", raw.get("sell_sweeps", 0)),
-            f"pipeline[{idx}].inferred_sell_sweeps",
-        )
-    else:
-        net = require_finite_float(raw.get("net"), f"pipeline[{idx}].net")
-        ntl = require_finite_float(raw.get("ntl"), f"pipeline[{idx}].ntl")
-        cyc = require_int(raw.get("cyc", 0), f"pipeline[{idx}].cyc")
-        can = require_int(raw.get("can", 0), f"pipeline[{idx}].can")
-        haz = require_int(raw.get("haz", 0), f"pipeline[{idx}].haz")
-        qpres = require_int(raw.get("qpres", 0), f"pipeline[{idx}].qpres")
-        cont = require_bool(raw.get("cont", False), f"pipeline[{idx}].cont")
-        pt_fills = require_int(
-            raw.get("price_through_fills", raw.get("pt_fills", 0)),
-            f"pipeline[{idx}].price_through_fills",
-        )
-        sc_fills = require_int(
-            raw.get("sweep_cleared_fills", raw.get("sc_fills", 0)),
-            f"pipeline[{idx}].sweep_cleared_fills",
-        )
-        st_fills = require_int(
-            raw.get("sweep_touch_fills", raw.get("st_fills", 0)),
-            f"pipeline[{idx}].sweep_touch_fills",
-        )
-        tr_fills = require_int(
-            raw.get("stride_touch_fills", raw.get("tr_fills", 0)),
-            f"pipeline[{idx}].stride_touch_fills",
-        )
-        buy_sweeps = require_int(
-            raw.get("inferred_buy_sweeps", raw.get("buy_sweeps", 0)),
-            f"pipeline[{idx}].inferred_buy_sweeps",
-        )
-        sell_sweeps = require_int(
-            raw.get("inferred_sell_sweeps", raw.get("sell_sweeps", 0)),
-            f"pipeline[{idx}].inferred_sell_sweeps",
-        )
-        mk_usd_raw = raw.get("markout_1s_usd")
-        if mk_usd_raw is None and raw.get("markout_1s_bps") is not None:
-            mk_bps = require_finite_float(
-                raw["markout_1s_bps"], f"pipeline[{idx}].markout_1s_bps"
-            )
-            mk_usd_raw = mk_bps * ntl / 10_000.0
+    if replay is not None and not isinstance(replay, dict):
+        raise ValueError(f"{prefix}.replay must be an object")
+    has_replay = isinstance(replay, dict)
+    replay_src = replay if has_replay else {}
+    raw_eval_ledger = replay_src.get("eval_ledger")
+    if raw_eval_ledger is not None and not isinstance(raw_eval_ledger, dict):
+        raise ValueError(f"{prefix}.replay.eval_ledger must be an object")
+    eval_ledger_src = raw_eval_ledger if isinstance(raw_eval_ledger, dict) else {}
 
-    mk_usd = (
-        require_finite_float(mk_usd_raw, f"pipeline[{idx}].markout_1s_usd")
-        if mk_usd_raw is not None
-        else None
+    net = _resolve_consistent(
+        prefix,
+        [
+            ("net", raw.get("net")),
+            (
+                "replay.eval_ledger.paired_cycle_net_cash_usd",
+                eval_ledger_src.get("paired_cycle_net_cash_usd"),
+            ),
+        ],
+        require_finite_float,
+        approx=True,
     )
+    ntl_default: Any = _UNSET
+    if has_replay:
+        ntl_default = require_finite_float(
+            eval_ledger_src.get("passive_exit_notional_usd", 0.0),
+            f"{prefix}.replay.eval_ledger.passive_exit_notional_usd",
+        ) + require_finite_float(
+            eval_ledger_src.get("taker_exit_notional_usd", 0.0),
+            f"{prefix}.replay.eval_ledger.taker_exit_notional_usd",
+        )
+    ntl = _resolve_consistent(
+        prefix,
+        [
+            ("ntl", raw.get("ntl")),
+            ("replay.eval_traded_notional_usd", replay_src.get("eval_traded_notional_usd")),
+        ],
+        require_finite_float,
+        default=ntl_default,
+        approx=True,
+    )
+    cyc = _resolve_consistent(
+        prefix,
+        [
+            ("cyc", raw.get("cyc")),
+            ("replay.eval_ledger.closed_cycles", eval_ledger_src.get("closed_cycles")),
+        ],
+        require_int,
+        default=0,
+    )
+    can = _resolve_consistent(
+        prefix,
+        [("can", raw.get("can")), ("replay.reprice_cancels", replay_src.get("reprice_cancels"))],
+        require_int,
+        default=0,
+    )
+    haz = _resolve_consistent(
+        prefix,
+        [("haz", raw.get("haz")), ("replay.hazard_ioc_fills", replay_src.get("hazard_ioc_fills"))],
+        require_int,
+        default=0,
+    )
+    qpres = _resolve_consistent(
+        prefix,
+        [
+            ("qpres", raw.get("qpres")),
+            ("replay.queue_preserved_ticks", replay_src.get("queue_preserved_ticks")),
+        ],
+        require_int,
+        default=0,
+    )
+    cont = _resolve_consistent(
+        prefix,
+        [
+            ("cont", raw.get("cont")),
+            ("replay.is_full_10h_continuous", replay_src.get("is_full_10h_continuous")),
+        ],
+        require_bool,
+        default=False,
+    )
+    pt_fills = _resolve_consistent(
+        prefix,
+        [
+            ("price_through_fills", raw.get("price_through_fills")),
+            ("pt_fills", raw.get("pt_fills")),
+            ("replay.price_through_fills", replay_src.get("price_through_fills")),
+        ],
+        require_int,
+        default=0,
+    )
+    sc_fills = _resolve_consistent(
+        prefix,
+        [
+            ("sweep_cleared_fills", raw.get("sweep_cleared_fills")),
+            ("sc_fills", raw.get("sc_fills")),
+            ("replay.sweep_cleared_fills", replay_src.get("sweep_cleared_fills")),
+        ],
+        require_int,
+        default=0,
+    )
+    st_fills = _resolve_consistent(
+        prefix,
+        [
+            ("sweep_touch_fills", raw.get("sweep_touch_fills")),
+            ("st_fills", raw.get("st_fills")),
+            ("replay.sweep_touch_fills", replay_src.get("sweep_touch_fills")),
+        ],
+        require_int,
+        default=0,
+    )
+    tr_fills = _resolve_consistent(
+        prefix,
+        [
+            ("stride_touch_fills", raw.get("stride_touch_fills")),
+            ("tr_fills", raw.get("tr_fills")),
+            ("replay.stride_touch_fills", replay_src.get("stride_touch_fills")),
+        ],
+        require_int,
+        default=0,
+    )
+    buy_sweeps = _resolve_consistent(
+        prefix,
+        [
+            ("inferred_buy_sweeps", raw.get("inferred_buy_sweeps")),
+            ("buy_sweeps", raw.get("buy_sweeps")),
+        ],
+        require_int,
+        default=0,
+    )
+    sell_sweeps = _resolve_consistent(
+        prefix,
+        [
+            ("inferred_sell_sweeps", raw.get("inferred_sell_sweeps")),
+            ("sell_sweeps", raw.get("sell_sweeps")),
+        ],
+        require_int,
+        default=0,
+    )
+    mk_usd = _resolve_consistent(
+        prefix,
+        [
+            ("markout_1s_usd", raw.get("markout_1s_usd")),
+            (
+                "replay.eval_ledger.cumulative_1s_markout_usd",
+                eval_ledger_src.get("cumulative_1s_markout_usd"),
+            ),
+        ],
+        require_finite_float,
+        default=None,
+        approx=True,
+    )
+    if mk_usd is None and raw.get("markout_1s_bps") is not None:
+        mk_bps = require_finite_float(raw["markout_1s_bps"], f"{prefix}.markout_1s_bps")
+        mk_usd = mk_bps * ntl / 10_000.0
+
+    component_specs = (
+        ("spread_capture_usd", ("spread_capture_usd", "spr")),
+        ("holding_drift_usd", ("holding_drift_usd", "drft")),
+        ("passive_exit_pnl_usd", ("passive_exit_pnl_usd", "pex")),
+        ("taker_exit_slippage_usd", ("taker_exit_slippage_usd", "tslp")),
+        ("funding_cash_usd", ("funding_cash_usd", "funding_usd")),
+        ("paired_cycle_fees_usd", ("paired_cycle_fees_usd", "paired_fees_usd")),
+        ("passive_exit_notional_usd", ("passive_exit_notional_usd",)),
+        ("taker_exit_notional_usd", ("taker_exit_notional_usd",)),
+    )
+    components: dict[str, float | None] = {}
+    for canonical, keys in component_specs:
+        sources = [
+            *((k, raw.get(k)) for k in keys),
+            *((f"replay.eval_ledger.{k}", eval_ledger_src.get(k)) for k in keys),
+        ]
+        components[canonical] = _resolve_consistent(
+            prefix, sources, require_finite_float, default=None, approx=True
+        )
+    for ntl_key in ("passive_exit_notional_usd", "taker_exit_notional_usd"):
+        ntl_val = components[ntl_key]
+        if ntl_val is not None and ntl_val < 0.0:
+            raise ValueError(f"pipeline[{idx}].{ntl_key} must be >= 0, got {ntl_val}")
+    id_keys = (
+        "spread_capture_usd",
+        "holding_drift_usd",
+        "passive_exit_pnl_usd",
+        "taker_exit_slippage_usd",
+        "funding_cash_usd",
+        "paired_cycle_fees_usd",
+    )
+    if all(components[k] is not None for k in id_keys):
+        recon = (
+            float(components["spread_capture_usd"])  # type: ignore[arg-type]
+            + float(components["holding_drift_usd"])  # type: ignore[arg-type]
+            + float(components["passive_exit_pnl_usd"])  # type: ignore[arg-type]
+            + float(components["taker_exit_slippage_usd"])  # type: ignore[arg-type]
+            + float(components["funding_cash_usd"])  # type: ignore[arg-type]
+            - float(components["paired_cycle_fees_usd"])  # type: ignore[arg-type]
+        )
+        tol = max(1e-5, 1e-6 * (abs(net) + abs(ntl) * 1e-4))
+        if abs(recon - net) > tol:
+            raise ValueError(
+                f"pipeline[{idx}] net {net} != ledger cash identity {recon}"
+            )
 
     return {
         "win": require_non_empty_str(raw.get("win"), f"pipeline[{idx}].win"),
@@ -176,29 +306,121 @@ def _extract_pipeline_row(raw: dict[str, Any], idx: int) -> dict[str, Any]:
         "inferred_buy_sweeps": buy_sweeps,
         "inferred_sell_sweeps": sell_sweeps,
         "markout_1s_usd": mk_usd,
+        **components,
     }
+
+
+def _optional_int(val: Any, name: str) -> int | None:
+    if val is None:
+        return None
+    out = require_int(val, name)
+    if out < 0:
+        raise ValueError(f"{name} must be >= 0, got {out}")
+    return out
 
 
 def _extract_basis_row(raw: dict[str, Any], idx: int) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError(f"basis[{idx}] must be an object")
-    ntl_raw = raw.get("ntl", raw.get("traded_notional_usd"))
-    ntl = (
-        require_finite_float(ntl_raw, f"basis[{idx}].ntl")
-        if ntl_raw is not None
-        else None
+    prefix = f"basis[{idx}]"
+    replay = raw.get("replay")
+    if replay is not None and not isinstance(replay, dict):
+        raise ValueError(f"{prefix}.replay must be an object")
+    replay_src = replay if isinstance(replay, dict) else {}
+
+    cont = _resolve_consistent(
+        prefix,
+        [
+            ("cont", raw.get("cont")),
+            ("replay.is_full_10h_continuous", replay_src.get("is_full_10h_continuous")),
+        ],
+        require_bool,
     )
+    ent = _resolve_consistent(
+        prefix,
+        [("ent", raw.get("ent")), ("replay.entries_filled", replay_src.get("entries_filled"))],
+        require_int,
+    )
+    ex = _resolve_consistent(
+        prefix,
+        [("ex", raw.get("ex")), ("replay.exits_filled", replay_src.get("exits_filled"))],
+        require_int,
+    )
+    if ent < 0 or ex < 0:
+        raise ValueError(f"{prefix} entries/exits must be >= 0, got ent={ent}, ex={ex}")
+    pnl = _resolve_consistent(
+        prefix,
+        [("pnl", raw.get("pnl")), ("replay.realized_pnl_usd", replay_src.get("realized_pnl_usd"))],
+        require_finite_float,
+        approx=True,
+    )
+    fee = _resolve_consistent(
+        prefix,
+        [("fee", raw.get("fee")), ("replay.fees_usd", replay_src.get("fees_usd"))],
+        require_finite_float,
+        approx=True,
+    )
+    net = _resolve_consistent(
+        prefix,
+        [("net", raw.get("net")), ("replay.net_cash_usd", replay_src.get("net_cash_usd"))],
+        require_finite_float,
+        approx=True,
+    )
+    ntl = _resolve_consistent(
+        prefix,
+        [
+            ("ntl", raw.get("ntl")),
+            ("traded_notional_usd", raw.get("traded_notional_usd")),
+            ("replay.traded_notional_usd", replay_src.get("traded_notional_usd")),
+        ],
+        require_finite_float,
+        default=None,
+        approx=True,
+    )
+    if ntl is not None and ntl < 0.0:
+        raise ValueError(f"{prefix}.ntl must be >= 0, got {ntl}")
+
+    tol = max(1e-5, 1e-6 * (abs(net) + abs(pnl) + abs(fee)))
+    if abs((pnl - fee) - net) > tol:
+        raise ValueError(
+            f"{prefix} net {net} != pnl - fee ({pnl} - {fee} = {pnl - fee})"
+        )
+
+    non_ro_res = _resolve_consistent(
+        prefix,
+        [
+            ("non_reduce_only_residual_orders", raw.get("non_reduce_only_residual_orders")),
+            (
+                "replay.non_reduce_only_residual_orders",
+                replay_src.get("non_reduce_only_residual_orders"),
+            ),
+        ],
+        _optional_int,
+        default=None,
+    )
+    adl_halts = _resolve_consistent(
+        prefix,
+        [
+            ("adl_halt_count", raw.get("adl_halt_count")),
+            ("replay.adl_halt_count", replay_src.get("adl_halt_count")),
+        ],
+        _optional_int,
+        default=None,
+    )
+
     return {
         "win": require_non_empty_str(raw.get("win"), f"basis[{idx}].win"),
         "sym": require_non_empty_str(raw.get("sym"), f"basis[{idx}].sym"),
         "arm": require_non_empty_str(raw.get("arm"), f"basis[{idx}].arm"),
-        "cont": require_bool(raw.get("cont"), f"basis[{idx}].cont"),
-        "ent": require_int(raw.get("ent"), f"basis[{idx}].ent"),
-        "ex": require_int(raw.get("ex"), f"basis[{idx}].ex"),
-        "pnl": require_finite_float(raw.get("pnl"), f"basis[{idx}].pnl"),
-        "fee": require_finite_float(raw.get("fee"), f"basis[{idx}].fee"),
-        "net": require_finite_float(raw.get("net"), f"basis[{idx}].net"),
+        "cont": cont,
+        "ent": ent,
+        "ex": ex,
+        "pnl": pnl,
+        "fee": fee,
+        "net": net,
         "ntl": ntl,
+        "non_reduce_only_residual_orders": non_ro_res,
+        "adl_halt_count": adl_halts,
     }
 
 
@@ -248,6 +470,41 @@ def _aggregate_pipeline_group(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     )
     net_bps = (net_usd / ntl_usd) * 10_000.0 if ntl_usd > 0.0 else None
 
+    def _opt_bps(field: str) -> float | None:
+        vals = [r[field] for r in rows]
+        if any(v is None for v in vals) or ntl_usd <= 0.0:
+            return None
+        return (sum(float(v) for v in vals) / ntl_usd) * 10_000.0
+
+    spr_bps = _opt_bps("spread_capture_usd")
+    drft_bps = _opt_bps("holding_drift_usd")
+    pex_bps = _opt_bps("passive_exit_pnl_usd")
+    tslp_bps = _opt_bps("taker_exit_slippage_usd")
+    fund_bps = _opt_bps("funding_cash_usd")
+    pfee_bps = _opt_bps("paired_cycle_fees_usd")
+    residual_bps = (
+        net_bps - (spr_bps + drft_bps + pex_bps + tslp_bps)
+        if net_bps is not None
+        and spr_bps is not None
+        and drft_bps is not None
+        and pex_bps is not None
+        and tslp_bps is not None
+        else None
+    )
+    passive_exit_ntls = [r["passive_exit_notional_usd"] for r in rows]
+    taker_exit_ntls = [r["taker_exit_notional_usd"] for r in rows]
+    if all(v is not None for v in passive_exit_ntls) and all(
+        v is not None for v in taker_exit_ntls
+    ):
+        pex_ntl_sum = sum(float(v) for v in passive_exit_ntls)
+        tex_ntl_sum = sum(float(v) for v in taker_exit_ntls)
+        exit_ntl_total = pex_ntl_sum + tex_ntl_sum
+        taker_exit_share = (
+            tex_ntl_sum / exit_ntl_total if exit_ntl_total > 0.0 else None
+        )
+    else:
+        taker_exit_share = None
+
     return {
         "rows": len(rows),
         "cont_true_rows": sum(1 for r in rows if r["cont"]),
@@ -266,7 +523,31 @@ def _aggregate_pipeline_group(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
         "inferred_buy_sweeps": buy_sweeps,
         "inferred_sell_sweeps": sell_sweeps,
         "price_through_only_warning": (sc_fills + st_fills + tr_fills) == 0,
+        "cash_decomposition": {
+            "spread_capture_bps": spr_bps,
+            "holding_drift_bps": drft_bps,
+            "passive_exit_pnl_bps": pex_bps,
+            "taker_exit_slippage_bps": tslp_bps,
+            "funding_cash_bps": fund_bps,
+            "paired_cycle_fees_bps": pfee_bps,
+            "funding_less_paired_fees_residual_bps": residual_bps,
+            "funding_and_fees_separated": fund_bps is not None and pfee_bps is not None,
+            "taker_exit_notional_share": taker_exit_share,
+        },
     }
+
+
+def _check_unique_window_arms(rows: Sequence[dict[str, Any]], track: str) -> None:
+    """Reject duplicate (win, sym, arm) rows within the same track to prevent double-counting."""
+    first_indices: dict[tuple[str, str, str], int] = {}
+    for idx, row in enumerate(rows):
+        key = (row["win"], row["sym"], row["arm"])
+        if key in first_indices:
+            raise ValueError(
+                f"{track}[{idx}] duplicates {track}[{first_indices[key]}] "
+                f"for window, symbol and arm {key!r}"
+            )
+        first_indices[key] = idx
 
 
 def score_pipeline_rows(
@@ -275,6 +556,7 @@ def score_pipeline_rows(
     max_notional_diff_frac: float = DEFAULT_MAX_NOTIONAL_DIFF_FRAC,
 ) -> dict[str, Any]:
     rows = [_extract_pipeline_row(r, i) for i, r in enumerate(raw_rows)]
+    _check_unique_window_arms(rows, "pipeline")
     if not rows:
         return {"present": False, "rows": 0}
 
@@ -283,7 +565,11 @@ def score_pipeline_rows(
         if r["arm"] not in arms_seen:
             arms_seen.append(r["arm"])
 
-    chosen_baseline = baseline_arm
+    chosen_baseline = (
+        require_non_empty_str(baseline_arm, "baseline_arm")
+        if baseline_arm is not None
+        else None
+    )
     if chosen_baseline is None:
         for cand in ("A0_base", "S1_base"):
             if cand in arms_seen:
@@ -304,13 +590,20 @@ def score_pipeline_rows(
         by_symbol[sym][arm] = _aggregate_pipeline_group(rs)
 
     def _compare(
-        scope: str, group_map: dict[str, dict[str, Any]]
+        scope: str,
+        group_map: dict[str, dict[str, Any]],
+        scope_rows: dict[str, list[dict[str, Any]]],
     ) -> list[dict[str, Any]]:
         if chosen_baseline not in group_map:
             return []
         base = group_map[chosen_baseline]
         base_ntl = base["traded_notional_usd"]
         base_bps = base["net_per_notional_bps"]
+        cohorts = {
+            arm: {(row["win"], row["sym"]) for row in group}
+            for arm, group in scope_rows.items()
+        }
+        base_cohort = cohorts[chosen_baseline]
         comps: list[dict[str, Any]] = []
         for arm, agg in group_map.items():
             if arm == chosen_baseline:
@@ -320,14 +613,22 @@ def score_pipeline_rows(
             if base_ntl > 0.0:
                 ratio = arm_ntl / base_ntl
                 diff_frac = abs(arm_ntl - base_ntl) / base_ntl
-                comparable = diff_frac <= max_notional_diff_frac
+                within_notional_band = diff_frac <= max_notional_diff_frac
             else:
                 ratio = None
                 diff_frac = None
-                comparable = False
+                within_notional_band = False
+            matched_cohort = cohorts[arm] == base_cohort
+            comparable = matched_cohort and within_notional_band
+            if not matched_cohort:
+                verdict = "not_comparable_cohort_mismatch"
+            elif comparable:
+                verdict = "comparable"
+            else:
+                verdict = "not_comparable_notional_divergence"
             unit_delta_bps = (
                 arm_bps - base_bps
-                if arm_bps is not None and base_bps is not None
+                if matched_cohort and arm_bps is not None and base_bps is not None
                 else None
             )
             unit_rel_impr = (
@@ -345,11 +646,7 @@ def score_pipeline_rows(
                     "notional_ratio": ratio,
                     "notional_diff_frac": diff_frac,
                     "comparable": comparable,
-                    "verdict": (
-                        "comparable"
-                        if comparable
-                        else "not_comparable_notional_divergence"
-                    ),
+                    "verdict": verdict,
                     "arm_net_per_notional_bps": arm_bps,
                     "baseline_net_per_notional_bps": base_bps,
                     "unit_delta_bps": unit_delta_bps,
@@ -358,9 +655,10 @@ def score_pipeline_rows(
             )
         return comps
 
-    comparisons = _compare("ALL", all_arms)
+    comparisons = _compare("ALL", all_arms, by_arm_rows)
     for sym in sorted(by_symbol):
-        comparisons.extend(_compare(sym, by_symbol[sym]))
+        symbol_rows = {arm: by_sym_arm_rows[(sym, arm)] for arm in by_symbol[sym]}
+        comparisons.extend(_compare(sym, by_symbol[sym], symbol_rows))
 
     return {
         "present": True,
@@ -392,6 +690,14 @@ def _aggregate_basis_group(
         if traded_ntl is not None and traded_ntl > 0.0
         else None
     )
+    all_non_ro = [
+        r["non_reduce_only_residual_orders"]
+        for r in rows
+        if r.get("non_reduce_only_residual_orders") is not None
+    ]
+    all_halts = [
+        r["adl_halt_count"] for r in rows if r.get("adl_halt_count") is not None
+    ]
     return {
         "rows": len(rows),
         "windows": [f"{r['win']}:{r['sym']}" for r in rows],
@@ -406,6 +712,10 @@ def _aggregate_basis_group(
         "traded_notional_usd": traded_ntl,
         "net_per_notional_bps": net_per_ntl_bps,
         "thin_sample_warning": roundtrips < min_basis_roundtrips,
+        "non_reduce_only_residual_orders": (
+            sum(all_non_ro) if len(all_non_ro) == len(rows) else None
+        ),
+        "adl_halt_count": sum(all_halts) if len(all_halts) == len(rows) else None,
     }
 
 
@@ -458,6 +768,7 @@ def score_basis_rows(
     raw_rows: Sequence[dict[str, Any]], min_basis_roundtrips: int = DEFAULT_MIN_BASIS_ROUNDTRIPS
 ) -> dict[str, Any]:
     rows = [_extract_basis_row(r, i) for i, r in enumerate(raw_rows)]
+    _check_unique_window_arms(rows, "basis")
     if not rows:
         return {"present": False, "rows": 0}
 
