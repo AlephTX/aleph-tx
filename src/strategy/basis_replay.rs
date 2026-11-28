@@ -461,7 +461,12 @@ pub fn run_continuous_basis_replay(
                 } else {
                     Decimal::ZERO
                 };
-                if exec_qty > Decimal::ZERO {
+                if exec_qty > Decimal::ZERO
+                    && let Some(exec_vwap) =
+                        frame
+                            .primary
+                            .vwap_within_limit(is_buy, limit_price, exec_qty)
+                {
                     fill_leg_at_touch(
                         &mut inv_primary,
                         &mut primary_cost,
@@ -469,7 +474,7 @@ pub fn run_continuous_basis_replay(
                         LegTouchFill {
                             is_buy,
                             qty: exec_qty,
-                            exec_px,
+                            exec_px: exec_vwap,
                             fee_bps: cfg.primary_taker_fee_bps,
                             count_traded_notional: true,
                         },
@@ -516,7 +521,10 @@ pub fn run_continuous_basis_replay(
                 } else {
                     Decimal::ZERO
                 };
-                if exec_qty > Decimal::ZERO {
+                if exec_qty > Decimal::ZERO
+                    && let Some(exec_vwap) =
+                        frame.hedge.vwap_within_limit(is_buy, limit_price, exec_qty)
+                {
                     fill_leg_at_touch(
                         &mut inv_hedge,
                         &mut hedge_cost,
@@ -524,7 +532,7 @@ pub fn run_continuous_basis_replay(
                         LegTouchFill {
                             is_buy,
                             qty: exec_qty,
-                            exec_px,
+                            exec_px: exec_vwap,
                             fee_bps: cfg.hedge_taker_fee_bps,
                             count_traded_notional: true,
                         },
@@ -588,7 +596,20 @@ pub fn run_continuous_basis_replay(
                     } else {
                         Decimal::ZERO
                     };
-                    if close_q > Decimal::ZERO {
+                    if close_q > Decimal::ZERO
+                        && let (Some(p_vwap), Some(h_vwap)) = (
+                            frame.primary.vwap_within_limit(
+                                direction_primary_buy,
+                                primary_limit_px,
+                                close_q,
+                            ),
+                            frame.hedge.vwap_within_limit(
+                                !direction_primary_buy,
+                                hedge_limit_px,
+                                close_q,
+                            ),
+                        )
+                    {
                         fill_leg_at_touch(
                             &mut inv_primary,
                             &mut primary_cost,
@@ -596,7 +617,7 @@ pub fn run_continuous_basis_replay(
                             LegTouchFill {
                                 is_buy: direction_primary_buy,
                                 qty: close_q,
-                                exec_px: p_exec,
+                                exec_px: p_vwap,
                                 fee_bps: cfg.primary_taker_fee_bps,
                                 count_traded_notional: true,
                             },
@@ -608,7 +629,7 @@ pub fn run_continuous_basis_replay(
                             LegTouchFill {
                                 is_buy: !direction_primary_buy,
                                 qty: close_q,
-                                exec_px: h_exec,
+                                exec_px: h_vwap,
                                 fee_bps: cfg.hedge_taker_fee_bps,
                                 count_traded_notional: true,
                             },
@@ -670,7 +691,20 @@ pub fn run_continuous_basis_replay(
                         } else {
                             Decimal::ZERO
                         };
-                        if fill_q > Decimal::ZERO {
+                        if fill_q > Decimal::ZERO
+                            && let (Some(p_vwap), Some(h_vwap)) = (
+                                frame.primary.vwap_within_limit(
+                                    direction_primary_buy,
+                                    primary_limit_px,
+                                    fill_q,
+                                ),
+                                frame.hedge.vwap_within_limit(
+                                    !direction_primary_buy,
+                                    hedge_limit_px,
+                                    fill_q,
+                                ),
+                            )
+                        {
                             fill_leg_at_touch(
                                 &mut inv_primary,
                                 &mut primary_cost,
@@ -678,7 +712,7 @@ pub fn run_continuous_basis_replay(
                                 LegTouchFill {
                                     is_buy: direction_primary_buy,
                                     qty: fill_q,
-                                    exec_px: p_exec,
+                                    exec_px: p_vwap,
                                     fee_bps: cfg.primary_taker_fee_bps,
                                     count_traded_notional: true,
                                 },
@@ -690,7 +724,7 @@ pub fn run_continuous_basis_replay(
                                 LegTouchFill {
                                     is_buy: !direction_primary_buy,
                                     qty: fill_q,
-                                    exec_px: h_exec,
+                                    exec_px: h_vwap,
                                     fee_bps: cfg.hedge_taker_fee_bps,
                                     count_traded_notional: true,
                                 },
@@ -1572,5 +1606,141 @@ mod tests {
                     * 10_000.0
             )
         );
+    }
+
+    #[test]
+    fn basis_replay_prices_multi_level_ioc_fills_at_l2_vwap_not_l1_touch() {
+        let cfg = BasisReplayConfig {
+            core: BasisCoreConfig {
+                primary_venue_id: "a".into(),
+                hedge_venue_id: "b".into(),
+                entry_bp: 10.0,
+                exit_bp: 0.0,
+                max_entry_bp: 50.0,
+                persist_ms: 0,
+                post_trade_refresh_lock: false,
+                clip_usd: 110.0,
+                max_notional_usd: 120.0,
+                max_order_usd: 120.0,
+                max_total_notional_usd: 120.0,
+                ladder_floor_frac: 0.25,
+                ladder_scale_bps: 0.0,
+                ladder_convex_power: 1.0,
+                max_hold_ms: 3_600_000,
+                max_primary_book_age_ms: 250,
+                max_hedge_book_age_ms: 2_000,
+                max_venue_clock_skew_ms: 2_000,
+                slippage_bps: 50.0,
+                max_oracle_divergence_bps: 25.0,
+                require_reference_oracle_for_entry: true,
+                residual_policy: ResidualRecoveryPolicy::PreferReduceOnlySurvivingLeg,
+                adl_delta_breaker: AdlDeltaBreakerConfig::default(),
+                kalman_basis: None,
+                funding_settlement: Default::default(),
+                multi_oracle: None,
+                latency_budget: Default::default(),
+                spread_cost_entry_coeff: 0.0,
+            },
+            constraints: BasisLegConstraints::default(),
+            window: ReplayWindowSpec {
+                warmup_start_ms: 1_000,
+                eval_start_ms: 2_000,
+                eval_end_ms: 4_000,
+                drain_end_ms: 5_000,
+            },
+            initial_capital_usd: 1_000.0,
+            daily_loss_limit_pct: 0.05,
+            primary_taker_fee_bps: 0.0,
+            hedge_taker_fee_bps: 0.0,
+            tape_session_regime: SessionRegime::OffHours,
+        };
+
+        // Entry frame (t=2_000): primary L1=100.00 (0.4), L2=100.20 (0.6) => 1.0 VWAP = 100.12.
+        // Hedge L1 bid=100.20 (5.0). L1-priced replay would record entry at 100.00; L2 VWAP records 100.12.
+        let mut p_entry = NormalizedLegBook::from_l1(
+            2_000,
+            2_000,
+            dec_s("99.90"),
+            dec_s("5"),
+            dec_s("100.00"),
+            dec_s("0.4"),
+        )
+        .unwrap();
+        p_entry.asks = vec![
+            (dec_s("100.00"), dec_s("0.4")),
+            (dec_s("100.20"), dec_s("0.6")),
+        ];
+        let h_entry = NormalizedLegBook::from_l1(
+            2_000,
+            2_000,
+            dec_s("100.20"),
+            dec_s("5"),
+            dec_s("100.22"),
+            dec_s("5"),
+        )
+        .unwrap();
+
+        // Exit frame (t=3_000): primary L1=100.20 (0.25), L2=100.00 (0.75) => 1.0 VWAP = 100.05.
+        // Hedge L1 ask=100.20 (5.0). Net PnL = (100.05 - 100.12) + (100.20 - 100.20) = -0.07 USD
+        // (whereas buggy L1-touch pricing would claim +0.20 USD).
+        let mut p_exit = NormalizedLegBook::from_l1(
+            3_000,
+            3_000,
+            dec_s("100.20"),
+            dec_s("0.25"),
+            dec_s("100.22"),
+            dec_s("5"),
+        )
+        .unwrap();
+        p_exit.bids = vec![
+            (dec_s("100.20"), dec_s("0.25")),
+            (dec_s("100.00"), dec_s("0.75")),
+        ];
+        let h_exit = NormalizedLegBook::from_l1(
+            3_000,
+            3_000,
+            dec_s("100.18"),
+            dec_s("5"),
+            dec_s("100.20"),
+            dec_s("5"),
+        )
+        .unwrap();
+
+        let frames = vec![
+            BasisReplayFrame {
+                now_ms: 2_000,
+                primary: p_entry,
+                hedge: h_entry,
+                reference_oracle_px: Some(dec_s("100.10")),
+                regime: SessionRegime::OffHours,
+                primary_lease_ok: true,
+                adl_shock: None,
+                funding_clock: None,
+                hedge_rtt_ms: None,
+                realized_vol_bps_per_sqrt_s: None,
+            },
+            BasisReplayFrame {
+                now_ms: 3_000,
+                primary: p_exit,
+                hedge: h_exit,
+                reference_oracle_px: Some(dec_s("100.20")),
+                regime: SessionRegime::OffHours,
+                primary_lease_ok: true,
+                adl_shock: None,
+                funding_clock: None,
+                hedge_rtt_ms: None,
+                realized_vol_bps_per_sqrt_s: None,
+            },
+        ];
+
+        let report = run_continuous_basis_replay(&cfg, &frames).unwrap();
+        assert_eq!(report.entries_filled, 1);
+        assert_eq!(report.exits_filled, 1);
+        assert!(report.terminal_inv_primary.abs() <= 1e-12);
+        assert!(report.terminal_inv_hedge.abs() <= 1e-12);
+        // Primary buy 100.12 + Hedge sell 100.20 + Primary sell 100.05 + Hedge buy 100.20 = 400.57.
+        assert!((report.traded_notional_usd - 400.57).abs() <= 1e-9);
+        assert!((report.realized_pnl_usd - (-0.07)).abs() <= 1e-9);
+        assert!((report.net_cash_usd - (-0.07)).abs() <= 1e-9);
     }
 }

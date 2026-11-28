@@ -164,20 +164,27 @@ impl NormalizedLegBook {
     pub fn visible_size_within_limit(&self, is_buy: bool, limit_price: Decimal) -> Decimal {
         let levels = if is_buy { &self.asks } else { &self.bids };
         if levels.is_empty() {
-            let touch = if is_buy { self.ask_px } else { self.bid_px };
+            let (touch, touch_sz) = if is_buy {
+                (self.ask_px, self.ask_sz)
+            } else {
+                (self.bid_px, self.bid_sz)
+            };
             let within = if is_buy {
                 touch <= limit_price
             } else {
                 touch >= limit_price
             };
-            return if within {
-                if is_buy { self.ask_sz } else { self.bid_sz }
+            return if touch > Decimal::ZERO && touch_sz > Decimal::ZERO && within {
+                touch_sz
             } else {
                 Decimal::ZERO
             };
         }
         let mut total = Decimal::ZERO;
         for &(px, sz) in levels {
+            if px <= Decimal::ZERO || sz <= Decimal::ZERO {
+                continue;
+            }
             let ok = if is_buy {
                 px <= limit_price
             } else {
@@ -186,9 +193,63 @@ impl NormalizedLegBook {
             if !ok {
                 break;
             }
-            total += sz;
+            total = total.saturating_add(sz);
         }
         total
+    }
+
+    /// Volume-weighted average execution price for filling `qty` across displayed levels
+    /// within `limit_price`, returning `None` if depth within `limit_price` is `< qty`.
+    pub fn vwap_within_limit(
+        &self,
+        is_buy: bool,
+        limit_price: Decimal,
+        qty: Decimal,
+    ) -> Option<Decimal> {
+        if qty <= Decimal::ZERO {
+            return None;
+        }
+        let levels = if is_buy { &self.asks } else { &self.bids };
+        if levels.is_empty() {
+            let (touch, touch_sz) = if is_buy {
+                (self.ask_px, self.ask_sz)
+            } else {
+                (self.bid_px, self.bid_sz)
+            };
+            let within = if is_buy {
+                touch <= limit_price
+            } else {
+                touch >= limit_price
+            };
+            return (touch > Decimal::ZERO && touch_sz >= qty && within).then_some(touch);
+        }
+        let mut remaining = qty;
+        let mut notional = Decimal::ZERO;
+        let mut consumed_levels = 0usize;
+        for &(px, sz) in levels {
+            if px <= Decimal::ZERO || sz <= Decimal::ZERO {
+                continue;
+            }
+            let ok = if is_buy {
+                px <= limit_price
+            } else {
+                px >= limit_price
+            };
+            if !ok {
+                break;
+            }
+            let take = remaining.min(sz);
+            consumed_levels += 1;
+            if consumed_levels == 1 && take == qty {
+                return Some(px);
+            }
+            notional = notional.checked_add(take.checked_mul(px)?)?;
+            remaining -= take;
+            if remaining.is_zero() {
+                return notional.checked_div(qty);
+            }
+        }
+        None
     }
 }
 
@@ -2172,5 +2233,52 @@ mod tests {
         let mut bad = base_cfg();
         bad.spread_cost_entry_coeff = -0.1;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn normalized_leg_book_vwap_within_limit_walks_l2_levels_and_preserves_l1_touch() {
+        let mut book =
+            NormalizedLegBook::from_l1(1_000, 1_000, d("99.9"), d("0.25"), d("100.0"), d("0.4"))
+                .unwrap();
+        book.bids = vec![(d("99.9"), d("0.25")), (d("99.5"), d("0.75"))];
+        book.asks = vec![
+            (d("100.0"), d("0.4")),
+            (d("100.5"), d("0.6")),
+            (d("102.0"), d("5.0")),
+        ];
+
+        // 1. Single-level buy fits within L1 exact price without rounding drift.
+        assert_eq!(
+            book.vwap_within_limit(true, d("101.0"), d("0.4")),
+            Some(d("100.0"))
+        );
+        // 2. Multi-level buy walks L1 (0.4 @ 100.0 = 40.0) + L2 (0.6 @ 100.5 = 60.3) => 100.3.
+        assert_eq!(
+            book.vwap_within_limit(true, d("101.0"), d("1.0")),
+            Some(d("100.3"))
+        );
+        // 3. Limit below L2 cuts off available depth (only 0.4 visible <= 100.4), returning None for 1.0.
+        assert_eq!(book.visible_size_within_limit(true, d("100.4")), d("0.4"));
+        assert_eq!(book.vwap_within_limit(true, d("100.4"), d("1.0")), None);
+
+        // 4. Multi-level sell walks L1 (0.25 @ 99.9 = 24.975) + L2 (0.75 @ 99.5 = 74.625) => 99.6.
+        assert_eq!(
+            book.vwap_within_limit(false, d("99.5"), d("1.0")),
+            Some(d("99.6"))
+        );
+        assert_eq!(book.vwap_within_limit(false, d("99.6"), d("1.0")), None);
+
+        // 5. Empty-levels L1 fallback matches touch and enforces limit + size.
+        book.asks.clear();
+        assert_eq!(
+            book.vwap_within_limit(true, d("100.0"), d("0.4")),
+            Some(d("100.0"))
+        );
+        assert_eq!(book.vwap_within_limit(true, d("100.0"), d("0.5")), None);
+        assert_eq!(book.vwap_within_limit(true, d("99.95"), d("0.4")), None);
+        assert_eq!(
+            book.vwap_within_limit(true, d("100.0"), Decimal::ZERO),
+            None
+        );
     }
 }

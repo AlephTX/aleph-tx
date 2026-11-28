@@ -1394,7 +1394,17 @@ pub fn run_continuous_pipeline_replay(
                         } else {
                             params.size
                         };
-                        let exec_qty = quantize_lot_floor(cap, cfg.slot_diff.lot_step);
+                        let touch_qty = match params.side {
+                            Side::Buy => tick.market.ask_sz,
+                            Side::Sell => tick.market.bid_sz,
+                        };
+                        // The generic tape only supplies one price level per side.
+                        let visible_cap = if touch_qty.is_finite() {
+                            cap.min(touch_qty.max(0.0))
+                        } else {
+                            0.0
+                        };
+                        let exec_qty = quantize_lot_floor(visible_cap, cfg.slot_diff.lot_step);
                         if marketable && exec_qty >= cfg.slot_diff.min_order_qty {
                             let fill_px = if params.side == Side::Buy {
                                 tick.market.ask_px
@@ -2334,6 +2344,30 @@ mod tests {
         // Touch fill at bid_px = 0.15 (`notional = 0.15`) rather than unmarketable `0.10`.
         // The flatten lands at now_ms = 11_000 < eval_end_ms = 15_000, so it is eval cash.
         assert!((report_marketable.eval_ledger.taker_exit_notional_usd - 0.15).abs() <= 1e-9);
+
+        // Visible touch cap: a thin top-of-book bid (0.35 < 1.0) only fills the quantized
+        // touch size (0.3), leaving 0.7 open.
+        let mut thin_ticks = ticks.clone();
+        thin_ticks[3].market.bid_sz = 0.35;
+        let report_thin = run_continuous_pipeline_replay(&cfg, None, &thin_ticks).unwrap();
+        assert_eq!(report_thin.passive_open_fills, 1);
+        assert_eq!(report_thin.timeout_ioc_fills, 1);
+        assert!((report_thin.terminal_open_inventory_base - 0.7).abs() <= 1e-12);
+        assert!((report_thin.eval_ledger.taker_exit_notional_usd - 0.045).abs() <= 1e-9);
+
+        // Sub-lot touch depth produces zero IOC fill.
+        let mut no_depth_ticks = ticks.clone();
+        no_depth_ticks[3].market.bid_sz = 0.05;
+        let report_no_depth = run_continuous_pipeline_replay(&cfg, None, &no_depth_ticks).unwrap();
+        assert_eq!(report_no_depth.passive_open_fills, 1);
+        assert_eq!(report_no_depth.timeout_ioc_fills, 0);
+        assert!((report_no_depth.terminal_open_inventory_base - 1.0).abs() <= 1e-12);
+        assert!(report_no_depth.eval_ledger.taker_exit_notional_usd.abs() <= 1e-12);
+
+        // Non-finite touch depth fails closed without phantom fills.
+        let mut nan_depth_ticks = ticks;
+        nan_depth_ticks[3].market.bid_sz = f64::NAN;
+        assert!(run_continuous_pipeline_replay(&cfg, None, &nan_depth_ticks).is_err());
     }
 
     #[test]
