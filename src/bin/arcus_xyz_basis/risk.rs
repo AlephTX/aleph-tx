@@ -306,4 +306,54 @@ mod tests {
         assert!(EquityBasis::restore(&cfg, &scope, Decimal::from(100)).is_err());
         fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn wp1b_daily_loss_valuation_uses_configured_arcus_fee_rate_without_phantom_5bp() {
+        let mut cfg: ArcusXyzBasisConfig =
+            toml::from_str(include_str!("../../../config.arcus_xyz_basis.example.toml")).unwrap();
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        cfg.daily_loss_state_path = root.join("guard");
+        // Default RWA level_0 taker is 2.25 bp (0.000225), NOT the erroneous 5.0 bp (0.0005).
+        assert!((cfg.arcus_fee_rate(false) - 0.000225).abs() < 1e-12);
+        assert!((cfg.hl_fee_rate(false) - 0.00009).abs() < 1e-12);
+
+        let scope = account_scopes("testnet", "synthetic", 0, "synthetic");
+        let mut basis = EquityBasis::restore(&cfg, &scope, Decimal::from(100)).unwrap();
+        // $100,000 traded notional on Arcus (buy 1000 @ $100) -> fee = $22.50 (NOT $50.00).
+        basis.arc.record_fill(
+            true,
+            Decimal::from(1000),
+            Decimal::from(100),
+            cfg.arcus_fee_rate(false),
+        );
+        let (eq, _, arc_pnl) = basis
+            .equity(Decimal::from(100), Decimal::from(100))
+            .unwrap();
+        assert!((arc_pnl - (-22.50)).abs() < 1e-9);
+        assert!((eq - (500.0 - 22.50)).abs() < 1e-9);
+
+        // Daily loss guard ($25 budget = 5% of $500) stays unbreached at $22.50 real fee,
+        // whereas the old erroneous 5.0 bp ($50.00) would have falsely tripped the guard.
+        let mut guard = DailyLossGuard::open(
+            Some(cfg.daily_loss_state_path.clone()),
+            cfg.daily_loss_limit_pct,
+            500.0,
+            1,
+        )
+        .unwrap();
+        assert!(guard.check(eq, 1).is_ok());
+
+        // Real exit fee ($22.50) + adverse move pushes total loss over $25 -> trips guard cleanly.
+        basis.arc.record_fill(
+            false,
+            Decimal::from(1000),
+            Decimal::from(100),
+            cfg.arcus_fee_rate(true),
+        );
+        let (eq_after, _, _) = basis.equity(Decimal::from(100), Decimal::ZERO).unwrap();
+        assert!((eq_after - 455.0).abs() < 1e-9);
+        assert!(guard.check(eq_after, 1).is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
 }

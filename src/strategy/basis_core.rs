@@ -20,6 +20,7 @@ use crate::strategy::venue_guards::{
     evaluate_reference_oracle_divergence_bps,
 };
 use anyhow::{Context, Result, ensure};
+use chrono::{Datelike, Duration as ChronoDuration, NaiveDate, Timelike, Weekday};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
@@ -347,6 +348,199 @@ fn default_require_reference_oracle_for_entry() -> bool {
     true
 }
 
+fn default_take_fraction() -> f64 {
+    0.5
+}
+
+fn nth_sunday_of_month(year: i32, month: u32, nth: u32) -> NaiveDate {
+    let first = NaiveDate::from_ymd_opt(year, month, 1).expect("valid first day of month");
+    let offset =
+        (7 + Weekday::Sun.num_days_from_monday() - first.weekday().num_days_from_monday()) % 7;
+    first + ChronoDuration::days(i64::from(offset) + 7 * i64::from(nth - 1))
+}
+
+/// Determine US equity/perp [`SessionRegime`] dynamically from a UTC Unix timestamp in ms,
+/// accounting for US Eastern Time (EST/EDT DST transitions) and weekends.
+pub fn session_regime_at(now_ms: u64) -> SessionRegime {
+    let Ok(secs) = i64::try_from(now_ms / 1_000) else {
+        return SessionRegime::OffHours;
+    };
+    let Some(utc_dt) = chrono::DateTime::from_timestamp(secs, 0) else {
+        return SessionRegime::OffHours;
+    };
+    let utc_naive = utc_dt.naive_utc();
+    let year = utc_naive.year();
+    // US DST: 2nd Sunday in March at 02:00 EST (07:00 UTC) .. 1st Sunday in November at 02:00 EDT (06:00 UTC).
+    let dst_start = nth_sunday_of_month(year, 3, 2)
+        .and_hms_opt(7, 0, 0)
+        .expect("valid DST start");
+    let dst_end = nth_sunday_of_month(year, 11, 1)
+        .and_hms_opt(6, 0, 0)
+        .expect("valid DST end");
+    let et_offset_hours = if utc_naive >= dst_start && utc_naive < dst_end {
+        -4
+    } else {
+        -5
+    };
+    let et = utc_naive + ChronoDuration::hours(et_offset_hours);
+    if matches!(et.weekday(), Weekday::Sat | Weekday::Sun) {
+        return SessionRegime::OffHours;
+    }
+    let minute_of_day = et.hour() * 60 + et.minute();
+    if (240..570).contains(&minute_of_day) {
+        SessionRegime::PreMarket
+    } else if (570..960).contains(&minute_of_day) {
+        SessionRegime::UsRth
+    } else if (960..1200).contains(&minute_of_day) {
+        SessionRegime::PostMarket
+    } else {
+        SessionRegime::OffHours
+    }
+}
+
+/// Output of [`plan_arb`] across fee-filtered L2 levels and `take_fraction` scaling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlanArbResult {
+    pub matched_profitable_qty: Decimal,
+    pub scaled_qty: Decimal,
+    pub worst_primary_px: Decimal,
+    pub worst_hedge_px: Decimal,
+}
+
+/// Walk L2 depth across both legs within protective price bounds, accumulating matched size
+/// only across levels whose marginal edge clears `req_edge_bp` (which already includes all 4
+/// legs' fees and ladder/spread hurdles), then scale executable depth by `take_fraction` (e.g. `0.5`).
+pub fn plan_arb(
+    primary: &NormalizedLegBook,
+    hedge: &NormalizedLegBook,
+    direction_primary_buy: bool,
+    req_edge_bp: f64,
+    primary_limit_px: Decimal,
+    hedge_limit_px: Decimal,
+    take_fraction: f64,
+) -> Option<PlanArbResult> {
+    if !req_edge_bp.is_finite()
+        || !take_fraction.is_finite()
+        || take_fraction <= 0.0
+        || take_fraction > 1.0
+    {
+        return None;
+    }
+    let frac_dec = decimal_from_f64(take_fraction)?;
+    let p_fallback = if direction_primary_buy {
+        [(primary.ask_px, primary.ask_sz)]
+    } else {
+        [(primary.bid_px, primary.bid_sz)]
+    };
+    let h_fallback = if direction_primary_buy {
+        [(hedge.bid_px, hedge.bid_sz)]
+    } else {
+        [(hedge.ask_px, hedge.ask_sz)]
+    };
+    let p_levels: &[(Decimal, Decimal)] = if direction_primary_buy {
+        if primary.asks.is_empty() {
+            &p_fallback
+        } else {
+            &primary.asks
+        }
+    } else if primary.bids.is_empty() {
+        &p_fallback
+    } else {
+        &primary.bids
+    };
+    let h_levels: &[(Decimal, Decimal)] = if direction_primary_buy {
+        if hedge.bids.is_empty() {
+            &h_fallback
+        } else {
+            &hedge.bids
+        }
+    } else if hedge.asks.is_empty() {
+        &h_fallback
+    } else {
+        &hedge.asks
+    };
+
+    let mut pi = 0usize;
+    let mut hi = 0usize;
+    let mut p_rem = Decimal::ZERO;
+    let mut h_rem = Decimal::ZERO;
+    let mut matched_profitable_qty = Decimal::ZERO;
+    let mut worst_primary_px = Decimal::ZERO;
+    let mut worst_hedge_px = Decimal::ZERO;
+
+    loop {
+        while p_rem <= Decimal::ZERO && pi < p_levels.len() {
+            let (px, sz) = p_levels[pi];
+            pi += 1;
+            if px > Decimal::ZERO && sz > Decimal::ZERO {
+                let ok = if direction_primary_buy {
+                    px <= primary_limit_px
+                } else {
+                    px >= primary_limit_px
+                };
+                if !ok {
+                    pi = p_levels.len();
+                    break;
+                }
+                p_rem = sz;
+                worst_primary_px = px;
+            }
+        }
+        while h_rem <= Decimal::ZERO && hi < h_levels.len() {
+            let (px, sz) = h_levels[hi];
+            hi += 1;
+            if px > Decimal::ZERO && sz > Decimal::ZERO {
+                let ok = if !direction_primary_buy {
+                    px <= hedge_limit_px
+                } else {
+                    px >= hedge_limit_px
+                };
+                if !ok {
+                    hi = h_levels.len();
+                    break;
+                }
+                h_rem = sz;
+                worst_hedge_px = px;
+            }
+        }
+        if p_rem <= Decimal::ZERO || h_rem <= Decimal::ZERO {
+            break;
+        }
+        let Some(p_f) = worst_primary_px.to_f64() else {
+            break;
+        };
+        let Some(h_f) = worst_hedge_px.to_f64() else {
+            break;
+        };
+        if p_f <= 0.0 || h_f <= 0.0 {
+            break;
+        }
+        let marginal_edge_bp = if direction_primary_buy {
+            (h_f / p_f - 1.0) * 1e4
+        } else {
+            (p_f / h_f - 1.0) * 1e4
+        };
+        if !marginal_edge_bp.is_finite() || marginal_edge_bp < req_edge_bp {
+            break;
+        }
+        let take = p_rem.min(h_rem);
+        matched_profitable_qty = matched_profitable_qty.saturating_add(take);
+        p_rem -= take;
+        h_rem -= take;
+    }
+
+    if matched_profitable_qty <= Decimal::ZERO {
+        return None;
+    }
+    let scaled_qty = matched_profitable_qty * frac_dec;
+    Some(PlanArbResult {
+        matched_profitable_qty,
+        scaled_qty,
+        worst_primary_px,
+        worst_hedge_px,
+    })
+}
+
 /// Cross-venue funding settlement clock snapshot passed into [`BasisCoreEngine::on_books_with_context`].
 ///
 /// `primary_funding_bps_per_period` and `hedge_funding_bps_per_period` represent cashflows
@@ -554,9 +748,31 @@ pub struct BasisCoreConfig {
     /// Optional entry hurdle surcharge proportional to simultaneous top-of-book spread sum (`>= 0.0`).
     #[serde(default)]
     pub spread_cost_entry_coeff: f64,
+    /// Explicit 4-leg taker fees in bps (zero rebate).
+    #[serde(default)]
+    pub primary_entry_fee_bps: f64,
+    #[serde(default)]
+    pub primary_exit_fee_bps: f64,
+    #[serde(default)]
+    pub hedge_entry_fee_bps: f64,
+    #[serde(default)]
+    pub hedge_exit_fee_bps: f64,
+    #[serde(default)]
+    pub fee_rebate_bps: f64,
+    /// Fraction of fee-filtered profitable L2 depth to consume per entry (`(0.0, 1.0]`, default `0.5`).
+    #[serde(default = "default_take_fraction")]
+    pub take_fraction: f64,
 }
 
 impl BasisCoreConfig {
+    /// Total 4-leg round-trip taker fee hurdle in bps with zero rebate credit.
+    pub fn total_roundtrip_fee_bps(&self) -> f64 {
+        self.primary_entry_fee_bps
+            + self.primary_exit_fee_bps
+            + self.hedge_entry_fee_bps
+            + self.hedge_exit_fee_bps
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             !self.primary_venue_id.trim().is_empty()
@@ -629,6 +845,25 @@ impl BasisCoreConfig {
                 && self.spread_cost_entry_coeff >= 0.0
                 && self.spread_cost_entry_coeff <= 5.0,
             "spread_cost_entry_coeff must be finite and in [0.0, 5.0]"
+        );
+        ensure!(
+            self.primary_entry_fee_bps.is_finite()
+                && self.primary_exit_fee_bps.is_finite()
+                && self.hedge_entry_fee_bps.is_finite()
+                && self.hedge_exit_fee_bps.is_finite()
+                && self.primary_entry_fee_bps >= 0.0
+                && self.primary_exit_fee_bps >= 0.0
+                && self.hedge_entry_fee_bps >= 0.0
+                && self.hedge_exit_fee_bps >= 0.0,
+            "explicit 4-leg fee rates must be finite and >= 0"
+        );
+        ensure!(
+            self.fee_rebate_bps.is_finite() && self.fee_rebate_bps == 0.0,
+            "fee_rebate_bps must be 0.0 under zero-rebate accounting"
+        );
+        ensure!(
+            self.take_fraction.is_finite() && self.take_fraction > 0.0 && self.take_fraction <= 1.0,
+            "take_fraction must be finite and in (0.0, 1.0]"
         );
         Ok(())
     }
@@ -765,10 +1000,12 @@ pub struct BasisCoreCounters {
     pub exits_emitted: u64,
     pub primary_residual_hedges: u64,
     pub hedge_residual_hedges: u64,
+    pub residual_blocked: u64,
     pub adl_halts_emitted: u64,
     pub oracle_blocked_entries: u64,
     pub leung_li_blocked: u64,
     pub persist_reset_count: u64,
+    pub brake_scaled_count: u64,
 }
 
 /// Venue-agnostic paired-venue basis engine.
@@ -779,6 +1016,7 @@ pub struct BasisCoreEngine {
     inv_primary: Decimal,
     inv_hedge: Decimal,
     in_flight: bool,
+    residual_blocked_reason: Option<&'static str>,
     entry_open_ms: Option<u64>,
     unplanned_residual_since_ms: Option<u64>,
     last_trade_primary_rx_ms: u64,
@@ -807,6 +1045,7 @@ impl BasisCoreEngine {
             inv_primary: Decimal::ZERO,
             inv_hedge: Decimal::ZERO,
             in_flight: false,
+            residual_blocked_reason: None,
             entry_open_ms: None,
             unplanned_residual_since_ms: None,
             last_trade_primary_rx_ms: 0,
@@ -822,6 +1061,43 @@ impl BasisCoreEngine {
             rtt_tracker: RollingRttTracker::new(rtt_cap),
             counters: BasisCoreCounters::default(),
         })
+    }
+
+    pub fn set_constraints(&mut self, constraints: BasisLegConstraints) {
+        self.constraints = constraints;
+    }
+
+    pub fn constraints(&self) -> BasisLegConstraints {
+        self.constraints
+    }
+
+    pub fn config(&self) -> &BasisCoreConfig {
+        &self.config
+    }
+
+    pub fn residual_blocked(&self) -> Option<&'static str> {
+        self.residual_blocked_reason
+    }
+
+    pub fn unplanned_residual_since_ms(&self) -> Option<u64> {
+        self.unplanned_residual_since_ms
+    }
+
+    /// Evaluate unplanned paired-leg delta for sub-100ms ADL recovery / 200ms halt escalation.
+    pub fn evaluate_adl_delta(&self, now_ms: u64) -> Result<AdlDeltaAction> {
+        let snap = NetDeltaSnapshot {
+            now_ms,
+            unplanned_since_ms: self.unplanned_residual_since_ms,
+            target_leg_base: self.inv_primary.to_f64().unwrap_or(f64::NAN),
+            hedge_leg_base: self.inv_hedge.to_f64().unwrap_or(f64::NAN),
+            reference_gross_base: self
+                .inv_primary
+                .abs()
+                .max(self.inv_hedge.abs())
+                .to_f64()
+                .unwrap_or(f64::NAN),
+        };
+        evaluate_adl_delta_breaker(&self.config.adl_delta_breaker, &snap)
     }
 
     pub fn inv_primary(&self) -> Decimal {
@@ -854,6 +1130,7 @@ impl BasisCoreEngine {
         self.in_flight = false;
         let residual = (self.inv_primary + self.inv_hedge).abs();
         if residual <= self.dust_qty {
+            self.residual_blocked_reason = None;
             self.unplanned_residual_since_ms = None;
         } else if self.unplanned_residual_since_ms.is_none() {
             self.unplanned_residual_since_ms = Some(now_ms);
@@ -894,6 +1171,36 @@ impl BasisCoreEngine {
         let frac =
             (u - self.config.ladder_floor_frac) / (1.0 - self.config.ladder_floor_frac).max(1e-9);
         self.config.ladder_scale_bps * frac.powf(self.config.ladder_convex_power)
+    }
+
+    fn classify_residual_block_reason(
+        &self,
+        hedge: &NormalizedLegBook,
+        target_delta: Decimal,
+        strict_reduce: bool,
+    ) -> &'static str {
+        if strict_reduce {
+            return "residual_recovery_blocked";
+        }
+        let is_buy = target_delta < Decimal::ZERO;
+        let touch = if is_buy { hedge.ask_px } else { hedge.bid_px };
+        let Some(limit_price) = protective_limit(touch, is_buy, self.config.slippage_bps) else {
+            return "invalid_hedge_limit";
+        };
+        let cons_px = touch.min(limit_price);
+        let q_target = quantize_step_qty(target_delta.abs(), self.constraints.hedge_step_size)
+            .unwrap_or(Decimal::ZERO);
+        if q_target <= Decimal::ZERO || q_target < self.constraints.hedge_min_order_size {
+            return "residual_below_hl_min_lot";
+        }
+        let reduce_only_full =
+            (is_buy && self.inv_hedge < Decimal::ZERO && self.inv_hedge.abs() >= q_target)
+                || (!is_buy && self.inv_hedge > Decimal::ZERO && self.inv_hedge >= q_target);
+        let target_notional = (q_target * cons_px).to_f64().unwrap_or(0.0);
+        if !reduce_only_full && target_notional < self.constraints.hedge_min_order_notional_usd {
+            return "residual_below_hl_min_notional";
+        }
+        "thin_xyz_hedge_book"
     }
 
     fn build_single_leg_residual(
@@ -1069,6 +1376,7 @@ impl BasisCoreEngine {
                     if let Some((is_buy, qty, limit_price, reduce_only)) = self
                         .build_single_leg_residual(PairedLeg::Primary, primary, net_residual, true)
                     {
+                        self.residual_blocked_reason = None;
                         self.reset_persist();
                         self.in_flight = true;
                         self.counters.primary_residual_hedges += 1;
@@ -1086,6 +1394,7 @@ impl BasisCoreEngine {
             if let Some((is_buy, qty, limit_price, reduce_only)) =
                 self.build_single_leg_residual(PairedLeg::Hedge, hedge, net_residual, strict_reduce)
             {
+                self.residual_blocked_reason = None;
                 self.reset_persist();
                 self.in_flight = true;
                 self.counters.hedge_residual_hedges += 1;
@@ -1097,9 +1406,10 @@ impl BasisCoreEngine {
                 };
             }
             self.reset_persist();
-            return BasisCoreAction::Hold {
-                reason: "residual_recovery_blocked",
-            };
+            let reason = self.classify_residual_block_reason(hedge, net_residual, strict_reduce);
+            self.residual_blocked_reason = Some(reason);
+            self.counters.residual_blocked += 1;
+            return BasisCoreAction::Hold { reason };
         }
 
         let Some(pb) = primary.bid_px.to_f64() else {
@@ -1396,7 +1706,9 @@ impl BasisCoreEngine {
         } else {
             0.0
         };
-        let req_edge_bp = self.config.entry_bp + penalty_bp + spread_surcharge_bp;
+        let roundtrip_fee_bp = self.config.total_roundtrip_fee_bps();
+        let req_edge_bp =
+            self.config.entry_bp + penalty_bp + spread_surcharge_bp + roundtrip_fee_bp;
         let mut best_dir = 0_i8;
         let mut best_raw_bp = f64::NEG_INFINITY;
         let mut leung_li_hit = false;
@@ -1521,14 +1833,25 @@ impl BasisCoreEngine {
                 reason: "invalid_entry_limit",
             };
         };
-        let p_vis = primary.visible_size_within_limit(direction_primary_buy, primary_limit_px);
-        let h_vis = hedge.visible_size_within_limit(!direction_primary_buy, hedge_limit_px);
+        let Some(arb_plan) = plan_arb(
+            primary,
+            hedge,
+            direction_primary_buy,
+            req_edge_bp,
+            primary_limit_px,
+            hedge_limit_px,
+            self.config.take_fraction,
+        ) else {
+            self.reset_persist();
+            return BasisCoreAction::Hold {
+                reason: "thin_entry_book",
+            };
+        };
         let p_bound = p_touch.max(primary_limit_px);
         let h_bound = h_touch.max(hedge_limit_px);
         let clip = decimal_from_f64(eff_clip_usd).unwrap_or_default() / p_bound.max(h_bound);
         let raw_capped_qty = clip
-            .min(p_vis)
-            .min(h_vis)
+            .min(arb_plan.scaled_qty)
             .min(
                 self.config
                     .leg_capacity(p_bound, self.inv_primary, direction_primary_buy, false),
@@ -1573,6 +1896,9 @@ impl BasisCoreEngine {
         self.armed_since_ms = 0;
         self.in_flight = true;
         self.counters.entries_emitted += 1;
+        if brake_scale < 1.0 - 1e-9 {
+            self.counters.brake_scaled_count += 1;
+        }
         BasisCoreAction::EnterPairIoc {
             direction_primary_buy,
             qty,
@@ -1582,6 +1908,188 @@ impl BasisCoreEngine {
             req_edge_bp,
             brake_scale,
         }
+    }
+}
+
+#[cfg(test)]
+/// Shared WP1-A input fixtures and explicit pre-unification diff list between
+/// [`BasisCoreEngine`] and [`crate::strategy::arcus_xyz_basis::ArcusXyzBasisEngine`].
+///
+/// ## WP1-A Explicit Diff List (BasisCoreEngine vs ArcusXyzBasisEngine)
+/// 1. **Entry Fee Deduction (`ALIGN_ADOPT`)**: Neither engine deducted 4-leg fees in `on_books` (`arcus_xyz_basis.rs:1295` used raw `entry_bp + penalty_bp`, `basis_core.rs:1399` used raw `entry_bp + penalty_bp + spread_surcharge_bp`). WP1-B/C deducts explicit 4-leg fees (`rebate = 0`).
+/// 2. **`plan_arb` L2 Fee-Filtered Depth & `take_fraction = 0.5` (`ADOPT`)**: `ArcusXyzBasisEngine` used L1 touch on Arcus and 100% of visible size; `BasisCoreEngine` used `visible_size_within_limit` at 100%. WP1-C unifies onto `plan_arb` with `take_fraction = 0.5`.
+/// 3. **Quantization Duplication (`REMOVE_LEGACY`)**: `ArcusXyzBasisEngine` called `quantize_shared_base_qty` and `quantize_hl_base_qty`; `BasisCoreEngine` called `quantize_shared_step_qty` and `quantize_step_qty`. WP1-C delegates everything to `quantize_shared_step_qty` / `quantize_step_qty`.
+/// 4. **Residual / ADL Handling (`ADOPT_BASIS_CORE`)**: `ArcusXyzBasisEngine::on_books` always emitted `HedgeResidualXyz` on hedge venue and only exposed `evaluate_adl_delta()` externally; `BasisCoreEngine::on_books_with_context` enforces `evaluate_adl_delta_breaker` + `ResidualRecoveryPolicy` inline (Priority 0).
+/// 5. **Oracle Divergence Gate (`ADOPT_BASIS_CORE`)**: `BasisCoreEngine` validates `reference_oracle_px` / `multi_oracle` inline (`require_reference_oracle_for_entry`); `ArcusXyzBasisEngine` omitted oracle gating in `on_books`.
+/// 6. **Funding Settlement Clock & Blackout (`ADOPT_BASIS_CORE`)**: `BasisCoreEngine` adjusts `exit_bp` and blocks adverse-carry entries during `pre_settlement_blackout_ms`; `ArcusXyzBasisEngine` ignored funding clock.
+/// 7. **Latency Budget & RTT Tapering (`ADOPT_BASIS_CORE`)**: `BasisCoreEngine` supports `LatencyBudgetConfig` + `RollingRttTracker` (`max_entry_rtt_ms` pause, `vol_drift_k` slippage, `min_clip_scale` taper); `ArcusXyzBasisEngine` used static `slippage_bps` and `clip_usd`.
+/// 8. **Spread Surcharge (`ADOPT_BASIS_CORE`)**: `BasisCoreEngine` supports `spread_cost_entry_coeff * combined_spread_bps`; `ArcusXyzBasisEngine` did not.
+/// 9. **SessionRegime (`REMOVE_HARDCODED_US_RTH`)**: `ArcusXyzBasisEngine::on_books` (`L1027`) hardcoded `SessionRegime::UsRth`; `BasisCoreEngine` takes explicit `SessionRegime` and WP1-C resolves regime from UTC/ET market hours (`session_regime_at(now_ms)`).
+/// 10. **Exit Leg Capacity Cap (`ALIGN_BASIS_CORE`)**: `ArcusXyzBasisConfig::leg_capacity` capped `reduce_only` exits at `canary_max_order_usd.min(clip_usd)`, whereas `BasisCoreConfig::leg_capacity` uses `max_order_usd` on `reduce_only` unwinds.
+pub(crate) mod wp1_shared_fixtures {
+    use super::*;
+    use crate::daily_loss::DailyLossGuard;
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct SharedTickInput {
+        pub now_ms: u64,
+        pub primary_source_ms: u64,
+        pub primary_receipt_ms: u64,
+        pub primary_bid: &'static str,
+        pub primary_bid_sz: &'static str,
+        pub primary_ask: &'static str,
+        pub primary_ask_sz: &'static str,
+        pub hedge_source_ms: u64,
+        pub hedge_receipt_ms: u64,
+        pub hedge_bid: &'static str,
+        pub hedge_bid_sz: &'static str,
+        pub hedge_ask: &'static str,
+        pub hedge_ask_sz: &'static str,
+    }
+
+    pub fn dec(s: &str) -> Decimal {
+        Decimal::from_str_exact(s).unwrap()
+    }
+
+    pub fn shared_constraints() -> BasisLegConstraints {
+        BasisLegConstraints {
+            primary_step_size: dec("0.01"),
+            primary_min_order_size: dec("0.01"),
+            primary_min_order_notional_usd: 5.0,
+            hedge_step_size: dec("0.01"),
+            hedge_min_order_size: dec("0.01"),
+            hedge_min_order_notional_usd: 10.0,
+        }
+    }
+
+    pub fn shared_basis_core_config() -> BasisCoreConfig {
+        BasisCoreConfig {
+            primary_venue_id: "arcus".into(),
+            hedge_venue_id: "trade_xyz".into(),
+            entry_bp: 10.0,
+            exit_bp: 0.0,
+            max_entry_bp: 35.0,
+            persist_ms: 0,
+            post_trade_refresh_lock: true,
+            clip_usd: 500.0,
+            max_notional_usd: 2_000.0,
+            max_order_usd: 500.0,
+            max_total_notional_usd: 2_000.0,
+            ladder_floor_frac: 0.25,
+            ladder_scale_bps: 2.0,
+            ladder_convex_power: 1.0,
+            max_hold_ms: 7_200_000,
+            max_primary_book_age_ms: 250,
+            max_hedge_book_age_ms: 5_000,
+            max_venue_clock_skew_ms: 2_000,
+            slippage_bps: 8.0,
+            max_oracle_divergence_bps: 25.0,
+            require_reference_oracle_for_entry: false,
+            residual_policy: ResidualRecoveryPolicy::PreferReduceOnlySurvivingLeg,
+            adl_delta_breaker: AdlDeltaBreakerConfig::default(),
+            kalman_basis: None,
+            funding_settlement: FundingSettlementConfig::default(),
+            multi_oracle: None,
+            latency_budget: LatencyBudgetConfig::default(),
+            spread_cost_entry_coeff: 0.0,
+            primary_entry_fee_bps: 0.0,
+            primary_exit_fee_bps: 0.0,
+            hedge_entry_fee_bps: 0.0,
+            hedge_exit_fee_bps: 0.0,
+            fee_rebate_bps: 0.0,
+            take_fraction: default_take_fraction(),
+        }
+    }
+
+    pub fn to_normalized_books(input: SharedTickInput) -> (NormalizedLegBook, NormalizedLegBook) {
+        let p = NormalizedLegBook::from_l1(
+            input.primary_source_ms,
+            input.primary_receipt_ms,
+            dec(input.primary_bid),
+            dec(input.primary_bid_sz),
+            dec(input.primary_ask),
+            dec(input.primary_ask_sz),
+        )
+        .unwrap();
+        let h = NormalizedLegBook::from_l1(
+            input.hedge_source_ms,
+            input.hedge_receipt_ms,
+            dec(input.hedge_bid),
+            dec(input.hedge_bid_sz),
+            dec(input.hedge_ask),
+            dec(input.hedge_ask_sz),
+        )
+        .unwrap();
+        (p, h)
+    }
+
+    pub fn fixture_entry_20bp() -> SharedTickInput {
+        SharedTickInput {
+            now_ms: 10_000,
+            primary_source_ms: 10_000,
+            primary_receipt_ms: 10_000,
+            primary_bid: "99.98",
+            primary_bid_sz: "10",
+            primary_ask: "100.00",
+            primary_ask_sz: "10",
+            hedge_source_ms: 10_000,
+            hedge_receipt_ms: 10_000,
+            hedge_bid: "100.20",
+            hedge_bid_sz: "10",
+            hedge_ask: "100.22",
+            hedge_ask_sz: "10",
+        }
+    }
+
+    pub fn fixture_leung_li_45bp() -> SharedTickInput {
+        SharedTickInput {
+            hedge_bid: "100.45",
+            hedge_ask: "100.47",
+            ..fixture_entry_20bp()
+        }
+    }
+
+    pub fn fixture_ladder_10_5bp() -> SharedTickInput {
+        SharedTickInput {
+            hedge_bid: "100.105",
+            hedge_ask: "100.125",
+            ..fixture_entry_20bp()
+        }
+    }
+
+    pub fn fixture_exit_reversal() -> SharedTickInput {
+        SharedTickInput {
+            now_ms: 20_000,
+            primary_source_ms: 20_000,
+            primary_receipt_ms: 20_000,
+            primary_bid: "100.15",
+            primary_bid_sz: "10",
+            primary_ask: "100.17",
+            primary_ask_sz: "10",
+            hedge_source_ms: 20_000,
+            hedge_receipt_ms: 20_000,
+            hedge_bid: "100.00",
+            hedge_bid_sz: "10",
+            hedge_ask: "100.02",
+            hedge_ask_sz: "10",
+        }
+    }
+
+    pub fn fixture_stale_primary() -> SharedTickInput {
+        SharedTickInput {
+            now_ms: 10_300,
+            ..fixture_entry_20bp()
+        }
+    }
+
+    pub fn healthy_guard() -> DailyLossGuard {
+        DailyLossGuard::open(None, 0.05, 1_000.0, 100).unwrap()
+    }
+
+    pub fn breached_guard() -> DailyLossGuard {
+        let mut g = healthy_guard();
+        let _ = g.check(900.0, 100);
+        g
     }
 }
 
@@ -1625,6 +2133,12 @@ mod tests {
             multi_oracle: None,
             latency_budget: LatencyBudgetConfig::default(),
             spread_cost_entry_coeff: 0.0,
+            primary_entry_fee_bps: 0.0,
+            primary_exit_fee_bps: 0.0,
+            hedge_entry_fee_bps: 0.0,
+            hedge_exit_fee_bps: 0.0,
+            fee_rebate_bps: 0.0,
+            take_fraction: default_take_fraction(),
         }
     }
 
@@ -2279,6 +2793,253 @@ mod tests {
         assert_eq!(
             book.vwap_within_limit(true, d("100.0"), Decimal::ZERO),
             None
+        );
+    }
+
+    #[test]
+    fn wp1a_basis_core_characterization_matches_frozen_baseline() {
+        use super::wp1_shared_fixtures::*;
+
+        let guard = healthy_guard();
+        let constraints = shared_constraints();
+
+        // 1. Entry (+20 bp) -> pre-WP1-C took full clip (4.99); unified WP1-C plan_arb scales available depth by take_fraction=0.5 (10*0.5=5.0 -> clip=4.99).
+        let mut engine = BasisCoreEngine::new(shared_basis_core_config(), constraints).unwrap();
+        let f_entry = fixture_entry_20bp();
+        let (p, h) = to_normalized_books(f_entry);
+        match engine.on_books(
+            f_entry.now_ms,
+            &p,
+            &h,
+            &guard,
+            true,
+            None,
+            SessionRegime::UsRth,
+        ) {
+            BasisCoreAction::EnterPairIoc {
+                direction_primary_buy,
+                qty,
+                raw_edge_bp,
+                req_edge_bp,
+                brake_scale,
+                ..
+            } => {
+                assert!(direction_primary_buy);
+                assert_eq!(qty, d("4.99"));
+                assert!((raw_edge_bp - 20.0).abs() < 1e-6);
+                assert!((req_edge_bp - 10.0).abs() < 1e-6);
+                assert_eq!(brake_scale, 1.0);
+            }
+            other => panic!("expected EnterPairIoc, got {other:?}"),
+        }
+
+        // 2. Leung-Li structural cap (+45 bp > 35 bp).
+        let mut engine = BasisCoreEngine::new(shared_basis_core_config(), constraints).unwrap();
+        let f_ll = fixture_leung_li_45bp();
+        let (p, h) = to_normalized_books(f_ll);
+        assert_eq!(
+            engine.on_books(
+                f_ll.now_ms,
+                &p,
+                &h,
+                &guard,
+                true,
+                None,
+                SessionRegime::UsRth
+            ),
+            BasisCoreAction::Hold {
+                reason: "leung_li_structural_cap"
+            }
+        );
+
+        // 3. Asymmetric ladder penalty (10 units open -> ~$1000 / $2000 -> req = 10.67 bp > 10.5 bp).
+        let mut engine = BasisCoreEngine::new(shared_basis_core_config(), constraints).unwrap();
+        engine.reconcile_positions(d("10"), d("-10"), 1_000, 1_000, 1_000);
+        let f_lad = fixture_ladder_10_5bp();
+        let (p, h) = to_normalized_books(f_lad);
+        assert_eq!(
+            engine.on_books(
+                f_lad.now_ms,
+                &p,
+                &h,
+                &guard,
+                true,
+                None,
+                SessionRegime::UsRth,
+            ),
+            BasisCoreAction::Hold {
+                reason: "below_entry_threshold"
+            }
+        );
+
+        // 4. Exit reversal (+2 primary, -2 hedge -> closes 2 units).
+        let mut engine = BasisCoreEngine::new(shared_basis_core_config(), constraints).unwrap();
+        engine.reconcile_positions(d("2"), d("-2"), 1_000, 1_000, 1_000);
+        let f_exit = fixture_exit_reversal();
+        let (p, h) = to_normalized_books(f_exit);
+        assert!(matches!(
+            engine.on_books(
+                f_exit.now_ms,
+                &p,
+                &h,
+                &guard,
+                true,
+                None,
+                SessionRegime::UsRth,
+            ),
+            BasisCoreAction::ExitPairIoc {
+                direction_primary_buy: false,
+                qty,
+                timed_out: false,
+                ..
+            } if qty == d("2")
+        ));
+
+        // 5. Unhedged residual (+5 primary, -2 hedge -> BasisCore reduces Primary with reduce_only=true).
+        let mut engine = BasisCoreEngine::new(shared_basis_core_config(), constraints).unwrap();
+        engine.reconcile_positions(d("5"), d("-2"), 9_950, 9_950, 9_950);
+        let (p, h) = to_normalized_books(f_entry);
+        assert!(matches!(
+            engine.on_books(
+                f_entry.now_ms,
+                &p,
+                &h,
+                &guard,
+                true,
+                None,
+                SessionRegime::UsRth,
+            ),
+            BasisCoreAction::EmergencyReducePrimary {
+                is_buy: false,
+                qty,
+                reduce_only: true,
+                ..
+            } if qty == d("3")
+        ));
+
+        // 6. Stale primary book (300 ms > 250 ms).
+        let mut engine = BasisCoreEngine::new(shared_basis_core_config(), constraints).unwrap();
+        let f_stale = fixture_stale_primary();
+        let (p, h) = to_normalized_books(f_stale);
+        assert_eq!(
+            engine.on_books(
+                f_stale.now_ms,
+                &p,
+                &h,
+                &guard,
+                true,
+                None,
+                SessionRegime::UsRth,
+            ),
+            BasisCoreAction::Hold {
+                reason: "stale_primary_book"
+            }
+        );
+
+        // 7. Daily loss halted.
+        let halted = breached_guard();
+        let mut engine = BasisCoreEngine::new(shared_basis_core_config(), constraints).unwrap();
+        let (p, h) = to_normalized_books(f_entry);
+        assert_eq!(
+            engine.on_books(
+                f_entry.now_ms,
+                &p,
+                &h,
+                &halted,
+                true,
+                None,
+                SessionRegime::UsRth,
+            ),
+            BasisCoreAction::Hold {
+                reason: "daily_loss_halted"
+            }
+        );
+    }
+
+    #[test]
+    fn wp1c_plan_arb_filters_l2_levels_after_fees_and_applies_half_take_fraction() {
+        let mut p =
+            NormalizedLegBook::from_l1(10_000, 10_000, d("99.95"), d("5"), d("100.00"), d("2.0"))
+                .unwrap();
+        // L1 ask: 2.0 @ 100.00 (vs hedge bid 100.25 => +25 bp >= 16.3 bp).
+        // L2 ask: 4.0 @ 100.12 (vs hedge bid 100.25 => +12.98 bp < 16.3 bp -> MUST STOP!).
+        p.asks = vec![(d("100.00"), d("2.0")), (d("100.12"), d("4.0"))];
+        let mut h =
+            NormalizedLegBook::from_l1(10_000, 10_000, d("100.25"), d("3.0"), d("100.30"), d("5"))
+                .unwrap();
+        h.bids = vec![(d("100.25"), d("3.0")), (d("100.10"), d("5.0"))];
+
+        let res = plan_arb(&p, &h, true, 16.3, d("100.20"), d("100.05"), 0.5).unwrap();
+        assert_eq!(res.matched_profitable_qty, d("2.0"));
+        assert_eq!(res.scaled_qty, d("1.0"));
+
+        // Verify engine sizes EnterPairIoc to scaled_qty (1.0) even when clip_usd allows 10.0.
+        let mut cfg = base_cfg();
+        cfg.require_reference_oracle_for_entry = false;
+        cfg.clip_usd = 1_000.0;
+        cfg.max_notional_usd = 2_000.0;
+        cfg.max_order_usd = 1_000.0;
+        cfg.max_total_notional_usd = 2_000.0;
+        cfg.primary_entry_fee_bps = 2.25;
+        cfg.primary_exit_fee_bps = 2.25;
+        cfg.hedge_entry_fee_bps = 0.90;
+        cfg.hedge_exit_fee_bps = 0.90;
+        let guard = DailyLossGuard::open(None, 0.05, 5_000.0, 100).unwrap();
+        let mut engine = BasisCoreEngine::new(cfg, BasisLegConstraints::default()).unwrap();
+        match engine.on_books(10_000, &p, &h, &guard, true, None, SessionRegime::UsRth) {
+            BasisCoreAction::EnterPairIoc {
+                qty, req_edge_bp, ..
+            } => {
+                assert_eq!(qty, d("1.0"));
+                assert!((req_edge_bp - 16.30).abs() < 1e-9);
+            }
+            other => panic!("expected EnterPairIoc with take_fraction=0.5, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wp1c_session_regime_at_tracks_et_hours_weekends_and_dst() {
+        let to_ms = |y: i32, m: u32, d: u32, hh: u32, mm: u32| -> u64 {
+            let dt = NaiveDate::from_ymd_opt(y, m, d)
+                .unwrap()
+                .and_hms_opt(hh, mm, 0)
+                .unwrap();
+            u64::try_from(dt.and_utc().timestamp_millis()).unwrap()
+        };
+        // Winter EST (UTC-5): 2026-01-15 (Thu): 09:30 ET = 14:30 UTC; 16:00 ET = 21:00 UTC.
+        assert_eq!(
+            session_regime_at(to_ms(2026, 1, 15, 13, 59)),
+            SessionRegime::PreMarket
+        );
+        assert_eq!(
+            session_regime_at(to_ms(2026, 1, 15, 14, 30)),
+            SessionRegime::UsRth
+        );
+        assert_eq!(
+            session_regime_at(to_ms(2026, 1, 15, 21, 0)),
+            SessionRegime::PostMarket
+        );
+        assert_eq!(
+            session_regime_at(to_ms(2026, 1, 15, 1, 0)),
+            SessionRegime::OffHours
+        );
+        // Summer EDT (UTC-4): 2026-07-15 (Wed): 09:30 ET = 13:30 UTC; 16:00 ET = 20:00 UTC.
+        assert_eq!(
+            session_regime_at(to_ms(2026, 7, 15, 13, 29)),
+            SessionRegime::PreMarket
+        );
+        assert_eq!(
+            session_regime_at(to_ms(2026, 7, 15, 13, 30)),
+            SessionRegime::UsRth
+        );
+        assert_eq!(
+            session_regime_at(to_ms(2026, 7, 15, 20, 0)),
+            SessionRegime::PostMarket
+        );
+        // Weekend: 2026-07-18 (Sat) -> OffHours even at 15:00 UTC.
+        assert_eq!(
+            session_regime_at(to_ms(2026, 7, 18, 15, 0)),
+            SessionRegime::OffHours
         );
     }
 }

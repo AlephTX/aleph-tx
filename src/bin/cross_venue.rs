@@ -229,6 +229,30 @@ fn print(value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+fn export_venues_json(registry: &VenueRegistry) -> Result<String> {
+    let venues: Vec<_> = registry.iter().collect();
+    Ok(serde_json::to_string_pretty(&venues)?)
+}
+
+fn export_capabilities_json() -> Result<String> {
+    let mut caps = audited_execution_capabilities();
+    caps.sort_by(|a, b| {
+        (
+            a.venue_id,
+            a.tier,
+            format!("{:?}", a.asset_scope),
+            a.liquidity_domain,
+        )
+            .cmp(&(
+                b.venue_id,
+                b.tier,
+                format!("{:?}", b.asset_scope),
+                b.liquidity_domain,
+            ))
+    });
+    Ok(serde_json::to_string_pretty(&caps)?)
+}
+
 #[derive(Deserialize)]
 struct ArchivedProof<P, R> {
     policy: P,
@@ -364,8 +388,14 @@ async fn main() -> Result<()> {
         [venue, network, command @ ..] if venue == "arcus" => {
             arcus_cli::run(network, command).await
         }
-        [command] if command == "venues" => print(&registry.iter().collect::<Vec<_>>()),
-        [command] if command == "capabilities" => print(&audited_execution_capabilities()),
+        [command] if command == "venues" => {
+            println!("{}", export_venues_json(&registry)?);
+            Ok(())
+        }
+        [command] if command == "capabilities" => {
+            println!("{}", export_capabilities_json()?);
+            Ok(())
+        }
         [command] if command == "router-fault-bench" => {
             println!(
                 "{}",
@@ -897,5 +927,41 @@ mod tests {
         assert!(basis.adl_shielded_arm.primary_adl_reduce_only_fills > 0);
         assert!(basis.adl_shielded_arm.oracle_blocked_ticks > 0);
         assert!(basis.classic_hedge_arm.non_reduce_only_residual_orders > 0);
+    }
+
+    #[test]
+    fn venues_and_capabilities_export_deterministic_python_consumable_json_snapshot() {
+        let registry = VenueRegistry::default();
+        let v1 = export_venues_json(&registry).unwrap();
+        let v2 = export_venues_json(&registry).unwrap();
+        assert_eq!(v1, v2);
+        let venues_val: serde_json::Value = serde_json::from_str(&v1).unwrap();
+        let venues_arr = venues_val.as_array().unwrap();
+        assert!(venues_arr.iter().any(|v| v["id"] == "lighter"));
+        assert!(venues_arr.iter().any(|v| v["id"] == "arcus"));
+        assert!(venues_arr.iter().any(|v| v["id"] == "trade_xyz"));
+
+        let c1 = export_capabilities_json().unwrap();
+        let c2 = export_capabilities_json().unwrap();
+        assert_eq!(c1, c2);
+        let caps_val: serde_json::Value = serde_json::from_str(&c1).unwrap();
+        let caps_arr = caps_val.as_array().unwrap();
+        let lighter_std = caps_arr
+            .iter()
+            .find(|c| c["venue_id"] == "lighter" && c["tier"] == "standard")
+            .unwrap();
+        assert_eq!(lighter_std["maker_post_only_delay_ms"], 0);
+        assert_eq!(lighter_std["cancel_delay_ms"], 300);
+        assert_eq!(lighter_std["taker_delay_ms"], 300);
+        assert_eq!(lighter_std["maker_fee_bps"], "0");
+        assert_eq!(lighter_std["taker_fee_bps"], "0");
+        let arcus_eq = caps_arr
+            .iter()
+            .find(|c| {
+                c["venue_id"] == "arcus" && c["tier"] == "level_0" && c["asset_scope"] == "equity"
+            })
+            .unwrap();
+        assert_eq!(arcus_eq["maker_fee_bps"], "0.00");
+        assert_eq!(arcus_eq["taker_fee_bps"], "2.25");
     }
 }
