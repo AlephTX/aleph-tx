@@ -434,3 +434,81 @@ func TestLighterClockProbeStaggeredCoreAndRobinhood(t *testing.T) {
 		t.Fatalf("expected staggered robinhood probe (%d) before core probe (%d)", firstRHAt, firstCoreAt)
 	}
 }
+
+func TestCaptureWithOptionsWritesPremium1mCSV(t *testing.T) {
+	wsURL := func(srv *httptest.Server) string {
+		return "ws" + strings.TrimPrefix(srv.URL, "http")
+	}
+	binSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		_ = wsjson.Write(r.Context(), conn, map[string]any{
+			"e": "bookTicker", "s": "ETHUSDT", "b": "3000.0", "B": "2.0", "a": "3000.5", "A": "2.0",
+		})
+		<-r.Context().Done()
+	}))
+	defer binSrv.Close()
+
+	hlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		if _, _, err := conn.Read(r.Context()); err != nil {
+			return
+		}
+		_ = wsjson.Write(r.Context(), conn, map[string]any{
+			"channel": "bbo",
+			"data": map[string]any{
+				"coin": "ETH",
+				"bbo": []map[string]any{
+					{"px": "3001.0", "sz": "1.5", "n": 1},
+					{"px": "3001.5", "sz": "1.5", "n": 1},
+				},
+			},
+		})
+		<-r.Context().Done()
+	}))
+	defer hlSrv.Close()
+
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "tokyo-crypto-test.ndjson")
+	out, err := openCaptureOutput(outPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	defer cancel()
+	subs := []subscription{
+		{source: "binance", url: wsURL(binSrv), market: "ETHUSDT", readTimeout: 2 * time.Second},
+		{source: "hyperliquid", url: wsURL(hlSrv), market: "ETH", requests: []any{map[string]any{"method": "subscribe"}}, coins: []string{"ETH"}, readTimeout: 2 * time.Second},
+	}
+	if err := errorsJoinClose(captureWithOptions(ctx, subs, out, nil, outPath, true, 0, true), out.Close()); err != nil {
+		t.Fatal(err)
+	}
+	csvBytes, err := os.ReadFile(premiumLogPath(outPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(csvBytes)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 17-col header + 1 flushed pair row, got %d lines:\n%s", len(lines), string(csvBytes))
+	}
+	if cols := strings.Split(lines[0], ","); len(cols) != 17 {
+		t.Fatalf("expected 17 header columns, got %d (%v)", len(cols), cols)
+	}
+	if !strings.Contains(lines[1], ",ETH,binance,hyperliquid,") {
+		t.Fatalf("unexpected premium row: %s", lines[1])
+	}
+}
+
+func errorsJoinClose(a, b error) error {
+	if a != nil {
+		return a
+	}
+	return b
+}

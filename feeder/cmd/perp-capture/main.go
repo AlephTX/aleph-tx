@@ -622,10 +622,10 @@ func captureWithOptions(ctx context.Context, sources []subscription, out syncWri
 	encoder := json.NewEncoder(writer)
 	var last int64
 	counts := make(map[string]int)
-	writeAt := func(row record, now time.Time) error {
+	writeAt := func(row *record, now time.Time) error {
 		row.AvailableAt = now.UnixMilli()
 		if precise {
-			if err := clock.stamp(&row, now); err != nil {
+			if err := clock.stamp(row, now); err != nil {
 				return err
 			}
 		}
@@ -640,7 +640,7 @@ func captureWithOptions(ctx context.Context, sources []subscription, out syncWri
 	segIdx := 0
 	if rolling != nil && segmentDuration > 0 {
 		startPayload, _ := json.Marshal(map[string]any{"segment_index": 0})
-		if err := writeAt(record{
+		if err := writeAt(&record{
 			Source:     "collector",
 			Event:      "segment_start",
 			ReceivedAt: segStarted.UnixMilli(),
@@ -656,7 +656,7 @@ func captureWithOptions(ctx context.Context, sources []subscription, out syncWri
 		now := consistentNow()
 		if rolling != nil && segmentDuration > 0 && now.Sub(segStarted) >= segmentDuration {
 			endPayload, _ := json.Marshal(map[string]any{"segment_index": segIdx, "continued": true})
-			if err := writeAt(record{
+			if err := writeAt(&record{
 				Source:     "collector",
 				Event:      "segment_end",
 				ReceivedAt: now.UnixMilli(),
@@ -683,7 +683,7 @@ func captureWithOptions(ctx context.Context, sources []subscription, out syncWri
 				"segment_index": segIdx,
 				"prev_segment":  prevBase,
 			})
-			if err := writeAt(record{
+			if err := writeAt(&record{
 				Source:     "collector",
 				Event:      "segment_start",
 				ReceivedAt: segStarted.UnixMilli(),
@@ -696,7 +696,7 @@ func captureWithOptions(ctx context.Context, sources []subscription, out syncWri
 			log.Printf("sealed rolling segment %s -> opened segment %d", prevBase, segIdx)
 			now = consistentNow()
 		}
-		if err := writeAt(row, now); err != nil {
+		if err := writeAt(&row, now); err != nil {
 			cancel(err)
 			return err
 		}
@@ -741,7 +741,7 @@ func captureWithOptions(ctx context.Context, sources []subscription, out syncWri
 	if rolling != nil && segmentDuration > 0 {
 		segEndNow := consistentNow()
 		endPayload, _ := json.Marshal(map[string]any{"segment_index": segIdx, "continued": false})
-		if err := writeAt(record{
+		if err := writeAt(&record{
 			Source:     "collector",
 			Event:      "segment_end",
 			ReceivedAt: segEndNow.UnixMilli(),
@@ -752,7 +752,7 @@ func captureWithOptions(ctx context.Context, sources []subscription, out syncWri
 		}
 	}
 	now := consistentNow()
-	if err := writeAt(record{Source: "collector", Event: "end", ReceivedAt: now.UnixMilli(), received: now}, now); err != nil {
+	if err := writeAt(&record{Source: "collector", Event: "end", ReceivedAt: now.UnixMilli(), received: now}, now); err != nil {
 		return err
 	}
 	if err := writer.Flush(); err != nil {

@@ -100,6 +100,15 @@ func openPremium1mLogger(outputPath string) (*premium1mLogger, error) {
 		_ = f.Close()
 		return nil, err
 	}
+	cw.Flush()
+	if err := cw.Error(); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if err := bw.Flush(); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
 	return &premium1mLogger{
 		finalPath:     finalPath,
 		partialPath:   partialPath,
