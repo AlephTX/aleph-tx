@@ -227,9 +227,10 @@ fn default_hedge_exchange_id() -> u8 {
 
 /// Venue-agnostic normalized L1/L2 book snapshot decoded from shared memory.
 ///
-/// 64B `ShmBboMessage` V12 carries venue source timestamps (`source_ms`) only without an
-/// independent feeder local receipt clock, so `feeder_receipt_ms` is `None` for V12 and must
-/// never alias `source_ms` as local receipt time.
+/// 64B `ShmBboMessage` ABI v2 carries both venue source timestamps (`source_ms`) and the
+/// independent feeder local receipt clock (`feeder_receipt_ns` at byte offset 48..56). When
+/// `feeder_receipt_ns` is `0` (legacy V12 or unpopulated slots), `feeder_receipt_ms` remains
+/// `None` so callers fail closed without ever aliasing `source_ms` as local receipt time.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NormalizedBookSnapshot {
     pub source_ms: u64,
@@ -520,7 +521,7 @@ impl GenericShmBookFeed {
 
         Some(FastBookSnapshot {
             source_ms: slot_ms,
-            feeder_receipt_ms: None,
+            feeder_receipt_ms: msg.feeder_receipt_ms(),
             bid_px: msg.bid_price,
             bid_sz: msg.bid_size,
             ask_px: msg.ask_price,
@@ -932,5 +933,157 @@ mod tests {
         };
         assert_eq!(degenerate.spread_bps(), 0.0);
         assert_eq!(degenerate.top_depth_imbalance(), 0.0);
+    }
+
+    #[test]
+    fn abi_v2_propagates_feeder_receipt_ms_while_zero_stays_none() {
+        let dir = std::env::temp_dir();
+        let uid = uuid::Uuid::new_v4();
+        let bbo_path = dir.join(format!("abi_v2_bbo_{uid}.shm"));
+        let depth_path = dir.join(format!("abi_v2_depth_{uid}.shm"));
+        let _bbo_guard = TempFileGuard(bbo_path.clone());
+        let _depth_guard = TempFileGuard(depth_path.clone());
+
+        let version_hdr = NUM_SYMBOLS * 8;
+        let bbo_total = version_hdr + NUM_SYMBOLS * NUM_EXCHANGES * 64;
+        let mut bbo_buf = vec![0_u8; bbo_total];
+        bbo_buf[version_hdr + 48..version_hdr + 64].copy_from_slice(&SHM_MAGIC_V12);
+
+        let src_ms: u64 = 1_700_000_000_000;
+        let rx_ms_primary: u64 = 1_700_000_000_123;
+        let write_slot = |buf: &mut [u8], exch: u8, receipt_ns: u64| {
+            let off = version_hdr + usize::from(exch) * 64;
+            buf[off..off + 4].copy_from_slice(&2_u32.to_le_bytes());
+            buf[off + 4] = 1;
+            buf[off + 5] = exch;
+            buf[off + 6..off + 8].copy_from_slice(&0_u16.to_le_bytes());
+            buf[off + 8..off + 16].copy_from_slice(&(src_ms * 1_000_000).to_le_bytes());
+            buf[off + 16..off + 24].copy_from_slice(&100.0_f64.to_le_bytes());
+            buf[off + 24..off + 32].copy_from_slice(&5.0_f64.to_le_bytes());
+            buf[off + 32..off + 40].copy_from_slice(&100.1_f64.to_le_bytes());
+            buf[off + 40..off + 48].copy_from_slice(&4.0_f64.to_le_bytes());
+            buf[off + 48..off + 56].copy_from_slice(&receipt_ns.to_ne_bytes());
+        };
+        write_slot(&mut bbo_buf, 7, rx_ms_primary * 1_000_000 + 456_789);
+        write_slot(&mut bbo_buf, 10, 0); // Legacy V12 slot without receipt clock.
+        fs::write(&bbo_path, &bbo_buf).unwrap();
+
+        let cfg = ShmPairFeedConfig {
+            enabled: true,
+            bbo_shm_path: bbo_path.display().to_string(),
+            depth_shm_path: depth_path.display().to_string(),
+            symbol_id: 0,
+            primary_exchange_id: 7,
+            hedge_exchange_id: 10,
+        };
+        let mut feed = GenericShmBookFeed::open(&cfg).unwrap().unwrap();
+        let (p_fast, h_fast) = feed.read_pair_fast().expect("fast read succeeds");
+        assert_eq!(p_fast.source_ms, src_ms);
+        assert_eq!(p_fast.feeder_receipt_ms, Some(rx_ms_primary));
+        assert_eq!(h_fast.feeder_receipt_ms, None);
+
+        let (p_dec, h_dec) = feed.read_pair().expect("decimal read succeeds");
+        assert_eq!(p_dec.feeder_receipt_ms, Some(rx_ms_primary));
+        assert_eq!(h_dec.feeder_receipt_ms, None);
+    }
+
+    #[test]
+    fn cross_process_go_to_rust_shm_abi_v2_shadow_roundtrip() {
+        let dir = std::env::temp_dir();
+        let uid = uuid::Uuid::new_v4();
+        let bbo_path = dir.join(format!("shadow_bbo_{uid}.shm"));
+        let depth_path = dir.join(format!("shadow_depth_{uid}.shm"));
+        let _bbo_guard = TempFileGuard(bbo_path.clone());
+        let _depth_guard = TempFileGuard(depth_path.clone());
+
+        let feeder_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("feeder");
+        let before_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        let out = std::process::Command::new("go")
+            .args([
+                "run",
+                "./cmd/shm-verify",
+                "-matrix",
+                bbo_path.to_str().unwrap(),
+                "-depth",
+                depth_path.to_str().unwrap(),
+                "-mode",
+                "write",
+            ])
+            .current_dir(&feeder_dir)
+            .output()
+            .expect("invoke Go shm-verify");
+        assert!(
+            out.status.success(),
+            "Go shm-verify write failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let after_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        let cfg_btc = ShmPairFeedConfig {
+            enabled: true,
+            bbo_shm_path: bbo_path.display().to_string(),
+            depth_shm_path: depth_path.display().to_string(),
+            symbol_id: 1001,
+            primary_exchange_id: 1,
+            hedge_exchange_id: 10,
+        };
+        let mut feed_btc = GenericShmBookFeed::open(&cfg_btc).unwrap().unwrap();
+        assert_eq!(feed_btc.depth_status(), &DepthStatus::Attached);
+        let hl_snap = feed_btc
+            .read_exchange(1)
+            .expect("Rust must decode Go-written HL slot");
+        assert_eq!(hl_snap.source_ms, 1_763_800_000_001);
+        let hl_rx = hl_snap
+            .feeder_receipt_ms
+            .expect("Go WriteBBO must populate ABI v2 feeder_receipt_ms");
+        assert!(
+            hl_rx >= before_ms.saturating_sub(1_000) && hl_rx <= after_ms.saturating_add(1_000),
+            "unexpected feeder_receipt_ms={hl_rx} outside [{before_ms}, {after_ms}]"
+        );
+        assert_eq!(hl_snap.bids.len(), 5);
+        assert_eq!(hl_snap.asks.len(), 5);
+
+        let cfg_nvda = ShmPairFeedConfig {
+            symbol_id: 1003,
+            ..cfg_btc
+        };
+        let mut feed_nvda = GenericShmBookFeed::open(&cfg_nvda).unwrap().unwrap();
+        let xyz_fast = feed_nvda
+            .read_exchange_fast(10)
+            .expect("Rust must decode Go-written TradeXYZ slot");
+        assert_eq!(xyz_fast.source_ms, 1_763_800_000_010);
+        assert!(xyz_fast.feeder_receipt_ms.is_some());
+        assert_eq!(xyz_fast.bid_px, 145.10);
+        assert_eq!(xyz_fast.ask_px, 145.15);
+
+        // Invalidate BBO via Go process and verify Rust observes fail-closed None.
+        let inv = std::process::Command::new("go")
+            .args([
+                "run",
+                "./cmd/shm-verify",
+                "-matrix",
+                bbo_path.to_str().unwrap(),
+                "-depth",
+                depth_path.to_str().unwrap(),
+                "-mode",
+                "invalidate-bbo",
+            ])
+            .current_dir(&feeder_dir)
+            .output()
+            .expect("invoke Go shm-verify invalidate-bbo");
+        assert!(
+            inv.status.success(),
+            "Go shm-verify invalidate-bbo failed: {}",
+            String::from_utf8_lossy(&inv.stderr)
+        );
+        assert!(feed_btc.read_exchange_fast(1).is_none());
+        assert!(feed_nvda.read_exchange_fast(10).is_none());
     }
 }

@@ -8,7 +8,6 @@ Type=simple
 User=aleph-tx
 Group=aleph-tx
 Nice=10
-CPUQuota=35%
 Environment="RCLONE_CONFIG=/etc/aleph-tx/rclone.conf"
 Environment="ALEPH_PUBLIC_BRONZE_REMOTE="
 EnvironmentFile=-/etc/aleph-tx/flywheel.env
@@ -26,15 +25,17 @@ ExecStart=/usr/bin/python3 /opt/aleph-tx/current/scripts/perp_rolling_runner.py 
   -coinbase BTC-USD,ETH-USD \
   -arcus-ws NVDA-USD,SNDK-USD,AAPL-USD,TSLA-USD,MU-USD,SPY-USD,QQQ-USD,HOOD-USD,COIN-USD,MSTR-USD,AMD-USD,MSFT-USD,GOOGL-USD,AMZN-USD,META-USD,PLTR-USD,CRCL-USD,DRAM-USD \
   -arcus-trades \
-  -hyperliquid io:NVDA,io:SNDK,io:AAPL,io:CRCL,io:DRAM,io:NBIS,xyz:NVDA,xyz:SNDK,xyz:AAPL,xyz:TSLA,xyz:MU,xyz:SP500,xyz:XYZ100,xyz:HOOD,xyz:COIN,xyz:MSTR,xyz:AMD,xyz:MSFT,xyz:GOOGL,xyz:AMZN,xyz:META,xyz:PLTR,xyz:CRCL,xyz:DRAM \
+  -arcus-funding-interval 5m \
+  -hyperliquid io:NVDA,io:SNDK,io:AAPL,io:CRCL,io:DRAM,io:NBIS,io:MU,xyz:NVDA,xyz:SNDK,xyz:AAPL,xyz:TSLA,xyz:MU,xyz:SP500,xyz:XYZ100,xyz:HOOD,xyz:COIN,xyz:MSTR,xyz:AMD,xyz:MSFT,xyz:GOOGL,xyz:AMZN,xyz:META,xyz:PLTR,xyz:CRCL,xyz:DRAM \
   -hl-fast-book \
   -hl-trades \
   -hl-funding-interval 5m \
   -lighter-robinhood 15,32,10,16,31,26,25,23,29,14,12,11,13,34,24 \
   -lighter-robinhood-trades \
-  -lighter 110,139,113,112,164,128,129,108,109,122,138,115,116,114,117,111 \
+  -lighter 110,139,113,112,164,128,129,108,109,122,138,115,116,114,117,111,11649 \
   -lighter-trades \
   -lighter-clock-refresh 4m \
+  -premium-log-1m \
   -idle-read-timeout 5m
 Restart=always
 RestartSec=5

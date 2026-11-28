@@ -212,6 +212,9 @@ func pollSnapshots(ctx context.Context, source subscription, emit func(record) e
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	defer client.CloseIdleConnections()
+	if source.source == "arcus" && source.interval > 0 {
+		return pollArcusFundingAndCtx(ctx, source, client, emit)
+	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	var workers sync.WaitGroup
@@ -528,8 +531,25 @@ func captureWithTiming(ctx context.Context, sources []subscription, out syncWrit
 }
 
 func captureWithRotation(ctx context.Context, sources []subscription, out syncWriter, rolling *rollingCaptureOutput, precise bool, segmentDuration time.Duration) error {
+	return captureWithOptions(ctx, sources, out, rolling, "", precise, segmentDuration, false)
+}
+
+func captureWithOptions(ctx context.Context, sources []subscription, out syncWriter, rolling *rollingCaptureOutput, outputPath string, precise bool, segmentDuration time.Duration, premiumLog1m bool) error {
 	if rolling != nil {
 		out = rolling
+	}
+	var pLog *premium1mLogger
+	if premiumLog1m && outputPath != "" {
+		var err error
+		pLog, err = openPremium1mLogger(outputPath)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if pLog != nil && !pLog.closed {
+				_ = pLog.Close()
+			}
+		}()
 	}
 	clock, err := newCaptureClock()
 	if err != nil {
@@ -680,6 +700,12 @@ func captureWithRotation(ctx context.Context, sources []subscription, out syncWr
 			cancel(err)
 			return err
 		}
+		if pLog != nil {
+			if err := pLog.observe(row); err != nil {
+				cancel(err)
+				return err
+			}
+		}
 		if row.Event == "message" || (row.Source == "hyperliquid_trades" || row.Source == "arcus_trades") && row.Event == "subscribed" {
 			counts[row.Source+"\x00"+row.Market]++
 		}
@@ -694,7 +720,8 @@ func captureWithRotation(ctx context.Context, sources []subscription, out syncWr
 		}
 		market := source.market
 		if source.source == "hyperliquid" || source.source == "hyperliquid_funding" ||
-			source.source == "hyperliquid_trades" || source.source == "arcus_trades" {
+			source.source == "hyperliquid_trades" || source.source == "arcus_trades" ||
+			(source.source == "arcus" && source.interval > 0) {
 			for _, coin := range source.coins {
 				if counts[source.source+"\x00"+coin] == 0 {
 					return fmt.Errorf("no publications from %s %s", source.source, coin)
@@ -704,6 +731,11 @@ func captureWithRotation(ctx context.Context, sources []subscription, out syncWr
 		}
 		if counts[source.source+"\x00"+market] == 0 {
 			return fmt.Errorf("no publications from %s %s", source.source, source.market)
+		}
+	}
+	if pLog != nil {
+		if err := pLog.Close(); err != nil {
+			return err
 		}
 	}
 	if rolling != nil && segmentDuration > 0 {
@@ -755,6 +787,8 @@ func run() error {
 	bulk := flag.String("bulk", "", "comma-separated BULK perpetuals for 1s REST snapshots")
 	arcusWS := flag.String("arcus-ws", "", "comma-separated Arcus perpetuals for WebSocket L2 books and event-driven BBO")
 	arcusTrades := flag.Bool("arcus-trades", false, "record Arcus public trades and subscription acknowledgments")
+	arcusFunding := flag.Duration("arcus-funding-interval", 0, "poll public Arcus /v1/markets context and /v1/fundingRates history (minimum 1m)")
+	premiumLog1m := flag.Bool("premium-log-1m", false, "write lightweight 17-column 1-minute cross-venue premium & executable-edge CSV sidecar")
 	bulkWS := flag.String("bulk-ws", "", "comma-separated BULK perpetuals for WebSocket L2 snapshots")
 	snapshotInterval := flag.Duration("hl-snapshot-interval", 0, "optional Hyperliquid REST L2 interval")
 	hlFastBook := flag.Bool("hl-fast-book", false, "request Hyperliquid's fast five-level WebSocket book")
@@ -799,6 +833,11 @@ func run() error {
 		return err
 	}
 	sources = append(sources, arcusExtra...)
+	arcusFund, err := arcusFundingSubscriptions(*arcusWS, *arcus, *arcusFunding)
+	if err != nil {
+		return err
+	}
+	sources = append(sources, arcusFund...)
 	rhSources, err := robinhoodSubscriptions(*rh, *rhTrades, *clockRefresh)
 	if err != nil {
 		return err
@@ -866,7 +905,7 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		if err := captureWithRotation(ctx, sources, nil, rolling, usePrecise, *segmentDuration); err != nil {
+		if err := captureWithOptions(ctx, sources, nil, rolling, *path, usePrecise, *segmentDuration, *premiumLog1m); err != nil {
 			return errors.Join(err, rolling.Abort())
 		}
 		return nil
@@ -875,7 +914,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(captureWithTiming(ctx, sources, out, usePrecise), out.Close())
+	return errors.Join(captureWithOptions(ctx, sources, out, nil, *path, usePrecise, 0, *premiumLog1m), out.Close())
 }
 
 func main() {

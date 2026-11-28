@@ -2,15 +2,21 @@ package exchanges
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/AlephTX/aleph-tx/feeder/config"
 	"github.com/AlephTX/aleph-tx/feeder/shm"
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 	"github.com/tidwall/gjson"
 )
 
@@ -609,4 +615,129 @@ func BenchmarkLighterOrderBookDelta(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func TestLighterPerMarketRecoveryPreservesHealthyMarkets(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("ALEPH_SHM_DIR", tmp)
+	matrix, err := shm.NewMatrix("lighter-per-mkt-rec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer matrix.Close()
+
+	depth, err := shm.NewDepthWriter(filepath.Join(tmp, "aleph-depth"), shm.NumSymbols)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer depth.Close()
+
+	withTestSymbolRegistry(t, map[string]uint16{
+		"ETH": SymbolETHPERP,
+		"BTC": SymbolBTCPERP,
+	})
+
+	var connCount atomic.Int64
+	var btcValidWhileEthFailed atomic.Bool
+	tsMs := time.Now().UnixMilli()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		connCount.Add(1)
+
+		for range 2 {
+			var sub map[string]any
+			if wsjson.Read(r.Context(), conn, &sub) != nil {
+				return
+			}
+		}
+
+		ethSnap := fmt.Sprintf(`{"type":"subscribed/order_book","channel":"order_book:0","timestamp":%d,"order_book":{"nonce":100,"begin_nonce":0,"last_updated_at":%d,"bids":[{"price":"2000.0","size":"2.0"}],"asks":[{"price":"2000.5","size":"2.0"}]}}`, tsMs, tsMs*1000)
+		btcSnap := fmt.Sprintf(`{"type":"subscribed/order_book","channel":"order_book:1","timestamp":%d,"order_book":{"nonce":200,"begin_nonce":0,"last_updated_at":%d,"bids":[{"price":"90000.0","size":"1.5"}],"asks":[{"price":"90001.0","size":"1.5"}]}}`, tsMs, tsMs*1000)
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte(ethSnap))
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte(btcSnap))
+
+		// Wait until both slots are populated in SHM, then inject a nonce gap on ETH (market 0) ONLY.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			_, ethOK := matrix.ReadBBO(ExchangeLighter, SymbolETHPERP)
+			_, btcOK := matrix.ReadBBO(ExchangeLighter, SymbolBTCPERP)
+			if ethOK && btcOK {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		ethGap := fmt.Sprintf(`{"type":"update/order_book","channel":"order_book:0","timestamp":%d,"order_book":{"nonce":105,"begin_nonce":102,"last_updated_at":%d,"bids":[{"price":"2001.0","size":"2.0"}],"asks":[]}}`, tsMs+10, (tsMs+10)*1000)
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte(ethGap))
+
+		// Expect unsubscribe + subscribe for order_book/0 on the SAME connection.
+		var sawUnsub, sawResub bool
+		for range 2 {
+			_, msg, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var req struct {
+				Type    string `json:"type"`
+				Channel string `json:"channel"`
+			}
+			if json.Unmarshal(msg, &req) == nil && req.Channel == "order_book/0" {
+				if req.Type == "unsubscribe" {
+					sawUnsub = true
+				} else if req.Type == "subscribe" {
+					sawResub = true
+				}
+			}
+		}
+		if _, btcStillOK := matrix.ReadBBO(ExchangeLighter, SymbolBTCPERP); btcStillOK {
+			btcValidWhileEthFailed.Store(true)
+		}
+		if sawUnsub && sawResub {
+			ethRecoverySnap := fmt.Sprintf(`{"type":"subscribed/order_book","channel":"order_book:0","timestamp":%d,"order_book":{"nonce":110,"begin_nonce":0,"last_updated_at":%d,"bids":[{"price":"2002.0","size":"3.0"}],"asks":[{"price":"2002.5","size":"3.0"}]}}`, tsMs+20, (tsMs+20)*1000)
+			_ = conn.Write(r.Context(), websocket.MessageText, []byte(ethRecoverySnap))
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	l := NewLighter(config.ExchangeConfig{
+		Enabled: true,
+		WSURL:   "ws" + strings.TrimPrefix(srv.URL, "http"),
+		Symbols: map[string]string{"ETH": "0", "BTC": "1"},
+	}, matrix, nil, depth)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- l.connectPublic(ctx)
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	recovered := false
+	for time.Now().Before(deadline) {
+		ethBBO, ethOK := matrix.ReadBBO(ExchangeLighter, SymbolETHPERP)
+		btcBBO, btcOK := matrix.ReadBBO(ExchangeLighter, SymbolBTCPERP)
+		if ethOK && btcOK && ethBBO.BidPrice == 2002.0 && btcBBO.BidPrice == 90000.0 {
+			recovered = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !recovered {
+		t.Fatal("ETH did not recover per-market without dropping BTC")
+	}
+	if !btcValidWhileEthFailed.Load() {
+		t.Fatal("BTC was invalidated during ETH per-market recovery")
+	}
+	if connCount.Load() != 1 {
+		t.Fatalf("expected single WS connection without global reconnect, got %d", connCount.Load())
+	}
+	cancel()
+	<-done
 }

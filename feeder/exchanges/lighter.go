@@ -3,6 +3,7 @@ package exchanges
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -127,15 +128,49 @@ func (l *Lighter) invalidateBook(symbolID uint16) {
 	}
 }
 
+type lighterMarketRecoveryError struct {
+	mktIdx int
+	symID  uint16
+	cause  error
+}
+
+func (e *lighterMarketRecoveryError) Error() string {
+	return fmt.Sprintf("market %d: %v", e.mktIdx, e.cause)
+}
+
+func (e *lighterMarketRecoveryError) Unwrap() error {
+	return e.cause
+}
+
 func (l *Lighter) invalidateAll() {
 	for _, symbolID := range l.mktMap {
 		l.invalidateBook(symbolID)
 	}
 }
 
-func (l *Lighter) connectPublic(ctx context.Context) error {
-	defer l.invalidateAll()
+func (l *Lighter) invalidateActiveBooks(books map[int]*lighterBook) {
+	for mktIdx, book := range books {
+		if book != nil && book.initialized {
+			if symbolID, ok := l.mktMap[mktIdx]; ok {
+				l.invalidateBook(symbolID)
+			}
+		}
+	}
+}
 
+func (l *Lighter) resubscribeMarket(ctx context.Context, c *websocket.Conn, mktIdx int) error {
+	unsub := fmt.Sprintf(`{"type":"unsubscribe","channel":"order_book/%d"}`, mktIdx)
+	if err := c.Write(ctx, websocket.MessageText, []byte(unsub)); err != nil {
+		return fmt.Errorf("unsubscribe market %d: %w", mktIdx, err)
+	}
+	sub := fmt.Sprintf(`{"type":"subscribe","channel":"order_book/%d"}`, mktIdx)
+	if err := c.Write(ctx, websocket.MessageText, []byte(sub)); err != nil {
+		return fmt.Errorf("resubscribe market %d: %w", mktIdx, err)
+	}
+	return nil
+}
+
+func (l *Lighter) connectPublic(ctx context.Context) error {
 	c, _, err := websocket.Dial(ctx, l.cfg.WSURL, nil)
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
@@ -167,6 +202,7 @@ func (l *Lighter) connectPublic(ctx context.Context) error {
 	for mktIdx := range l.mktMap {
 		books[mktIdx] = &lighterBook{}
 	}
+	defer l.invalidateActiveBooks(books)
 	stopKeepalive := wsutil.StartKeepalive(ctx, l.loopName, c, 15*time.Second, nil)
 	defer stopKeepalive()
 
@@ -188,6 +224,17 @@ func (l *Lighter) connectPublic(ctx context.Context) error {
 		}
 		sendPong, err := l.processOrderBookFrame(frameBuf.Bytes(), time.Now().UnixMilli(), guard, books, &scratch)
 		if err != nil {
+			var recErr *lighterMarketRecoveryError
+			if errors.As(err, &recErr) {
+				log.Printf("%s: per-market recovery for market %d (sym=%d): %v",
+					l.loopName, recErr.mktIdx, recErr.symID, recErr.cause)
+				l.invalidateBook(recErr.symID)
+				books[recErr.mktIdx] = &lighterBook{}
+				if writeErr := l.resubscribeMarket(guard.readContext(ctx), c, recErr.mktIdx); writeErr != nil {
+					return writeErr
+				}
+				continue
+			}
 			return err
 		}
 		if sendPong {
@@ -242,15 +289,18 @@ func (l *Lighter) processOrderBookFrame(
 		books[mktIdx] = book
 	}
 	if !isSnapshot && !book.initialized {
-		return false, fmt.Errorf("market %d: %w", mktIdx, errBookDeltaBeforeSnap)
+		l.invalidateBook(symID)
+		return false, &lighterMarketRecoveryError{mktIdx: mktIdx, symID: symID, cause: errBookDeltaBeforeSnap}
 	}
 	if err := parseLighterBookJSON(orderBookRaw, scratch); err != nil {
-		return false, fmt.Errorf("market %d: %w", mktIdx, err)
+		l.invalidateBook(symID)
+		return false, &lighterMarketRecoveryError{mktIdx: mktIdx, symID: symID, cause: err}
 	}
 	changed, err := book.applyParsed(&scratch.parsed, isSnapshot)
 	if err != nil {
-		// Resubscribe via reconnect instead of quoting a corrupted book.
-		return false, fmt.Errorf("market %d: %w", mktIdx, err)
+		// Resubscribe this market instead of dropping healthy markets or quoting a corrupted book.
+		l.invalidateBook(symID)
+		return false, &lighterMarketRecoveryError{mktIdx: mktIdx, symID: symID, cause: err}
 	}
 	if !changed {
 		return false, nil
@@ -265,10 +315,19 @@ func (l *Lighter) processOrderBookFrame(
 	}
 	if tsMs <= 0 {
 		l.invalidateBook(symID)
-		return false, fmt.Errorf("market %d: missing exchange book timestamp", mktIdx)
+		return false, &lighterMarketRecoveryError{
+			mktIdx: mktIdx,
+			symID:  symID,
+			cause:  errors.New("missing exchange book timestamp"),
+		}
 	}
 	if tsMs > nowMs+1000 {
-		return false, fmt.Errorf("market %d: future book timestamp", mktIdx)
+		l.invalidateBook(symID)
+		return false, &lighterMarketRecoveryError{
+			mktIdx: mktIdx,
+			symID:  symID,
+			cause:  errors.New("future book timestamp"),
+		}
 	}
 	tsNs := uint64(tsMs) * 1_000_000
 	if l.matrix != nil {

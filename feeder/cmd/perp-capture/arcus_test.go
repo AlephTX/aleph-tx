@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -221,5 +222,64 @@ func TestArcusWebSocketCapturesBBOAndL2Publications(t *testing.T) {
 	}
 	if len(payloads) != 2 || payloads[0] != l2 || payloads[1] != bbo {
 		t.Fatalf("raw Arcus publications not preserved:\n%v", payloads)
+	}
+}
+
+func TestArcusFundingAndCtxSubscriptionsAndPolling(t *testing.T) {
+	if _, err := arcusFundingSubscriptions("", "", time.Minute); err == nil {
+		t.Fatal("expected error when Arcus funding has no markets")
+	}
+	if _, err := arcusFundingSubscriptions("NVDA-USD", "", 30*time.Second); err == nil {
+		t.Fatal("expected error for Arcus funding interval < 1m")
+	}
+	subs, err := arcusFundingSubscriptions("NVDA-USD,SNDK-USD", "NVDA-USD", 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subs) != 1 || subs[0].source != "arcus" || subs[0].interval != 5*time.Minute || len(subs[0].coins) != 2 {
+		t.Fatalf("unexpected Arcus funding subscription: %+v", subs)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/markets":
+			_, _ = w.Write([]byte(`{"markets":[{"marketDisplayName":"NVDA-USD","oraclePrice":"150.10","markPrice":"150.20","fundingRate":"0.00015","nextFundingRate":"0.00018","nextFundingAt":1800003600000000},{"marketDisplayName":"SNDK-USD","oraclePrice":"42.50","markPrice":"42.55","fundingRate":"-0.00005"}]}`))
+		case "/v1/fundingRates":
+			mkt := r.URL.Query().Get("market")
+			_, _ = fmt.Fprintf(w, `{"fundingRates":[{"market":%q,"time":1800000000000000,"fundingRate":"0.00012"}]}`, mkt)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	sub := subs[0]
+	sub.url = srv.URL + "/v1/markets"
+	sub.snapshotURL = srv.URL + "/v1/fundingRates"
+	sub.interval = 50 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var emitted []record
+	done := make(chan error, 1)
+	go func() {
+		done <- pollSnapshots(ctx, sub, func(r record) error {
+			emitted = append(emitted, r)
+			if len(emitted) == 4 {
+				cancel()
+			}
+			return nil
+		})
+	}()
+	<-done
+	if len(emitted) != 4 {
+		t.Fatalf("expected 4 Arcus funding_and_ctx records (2 market_ctx + 2 fundingRates), got %d", len(emitted))
+	}
+	for _, r := range emitted {
+		if r.Source != "arcus" || r.Event != "message" || (r.Market != "NVDA-USD" && r.Market != "SNDK-USD") {
+			t.Fatalf("unexpected record identity: %+v", r)
+		}
+		if !strings.Contains(string(r.Payload), `"channel":"funding_and_ctx"`) {
+			t.Fatalf("missing funding_and_ctx channel in %s", string(r.Payload))
+		}
 	}
 }

@@ -1,12 +1,18 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"math"
+	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type arcusTradeSubscribe struct {
@@ -49,6 +55,269 @@ type arcusPublicTrade struct {
 	TradeID           string  `json:"tradeId"`
 	Timestamp         uint64  `json:"timestamp"`
 	SequenceNumber    *uint64 `json:"sequenceNumber,omitempty"`
+	TradeIndex        *uint64 `json:"tradeIndex,omitempty"`
+}
+
+const (
+	arcusMarketsURL      = "https://api.arcus.xyz/v1/markets"
+	arcusFundingRatesURL = "https://api.arcus.xyz/v1/fundingRates"
+)
+
+func arcusFundingSubscriptions(arcusWS, arcusREST string, interval time.Duration) ([]subscription, error) {
+	if interval == 0 {
+		return nil, nil
+	}
+	if interval < time.Minute {
+		return nil, errors.New("Arcus funding polling interval must be at least 1m")
+	}
+	wsCoins, err := perpetualSymbols(arcusWS)
+	if err != nil {
+		return nil, err
+	}
+	restCoins, err := perpetualSymbols(arcusREST)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool)
+	var coins []string
+	for _, coin := range append(wsCoins, restCoins...) {
+		if !seen[coin] {
+			seen[coin] = true
+			coins = append(coins, coin)
+		}
+	}
+	if len(coins) == 0 {
+		return nil, errors.New("Arcus funding requires -arcus-ws or -arcus markets")
+	}
+	if len(coins) > maxMarketsPerSource {
+		return nil, errors.New("too many Arcus funding markets per source")
+	}
+	return []subscription{{
+		source:      "arcus",
+		url:         arcusMarketsURL,
+		snapshotURL: arcusFundingRatesURL,
+		coins:       coins,
+		interval:    interval,
+	}}, nil
+}
+
+func emitArcusMarketContexts(coins []string, sent, received int64, receivedTime time.Time, raw []byte, emit func(record) error) error {
+	var doc struct {
+		Markets []struct {
+			MarketDisplayName string `json:"marketDisplayName"`
+			OraclePrice       string `json:"oraclePrice"`
+			IndexPrice        string `json:"indexPrice"`
+			MarkPrice         string `json:"markPrice"`
+			FundingRate       string `json:"fundingRate"`
+			NextFundingRate   string `json:"nextFundingRate"`
+			NextFundingAt     *int64 `json:"nextFundingAt,omitempty"`
+		} `json:"markets"`
+	}
+	if received < sent || json.Unmarshal(raw, &doc) != nil || doc.Markets == nil {
+		return errors.New("invalid Arcus /v1/markets response")
+	}
+	byMarket := make(map[string]int, len(doc.Markets))
+	for i, m := range doc.Markets {
+		byMarket[m.MarketDisplayName] = i
+	}
+	for _, coin := range coins {
+		idx, ok := byMarket[coin]
+		if !ok {
+			return fmt.Errorf("Arcus /v1/markets missing configured market %s", coin)
+		}
+		m := doc.Markets[idx]
+		oracle := m.OraclePrice
+		if oracle == "" {
+			oracle = m.IndexPrice
+		}
+		if oracle == "" && m.MarkPrice == "" {
+			return fmt.Errorf("Arcus /v1/markets missing prices for %s", coin)
+		}
+		payload, err := json.Marshal(struct {
+			Channel  string `json:"channel"`
+			Type     string `json:"type"`
+			ID       string `json:"id"`
+			Contents struct {
+				CtxKind           string `json:"ctxKind"`
+				MarketDisplayName string `json:"marketDisplayName"`
+				OraclePrice       string `json:"oraclePrice,omitempty"`
+				IndexPrice        string `json:"indexPrice,omitempty"`
+				MarkPrice         string `json:"markPrice,omitempty"`
+				FundingRate       string `json:"fundingRate,omitempty"`
+				NextFundingRate   string `json:"nextFundingRate,omitempty"`
+				NextFundingAt     *int64 `json:"nextFundingAt,omitempty"`
+			} `json:"contents"`
+		}{
+			Channel: "funding_and_ctx",
+			Type:    "message",
+			ID:      coin,
+			Contents: struct {
+				CtxKind           string `json:"ctxKind"`
+				MarketDisplayName string `json:"marketDisplayName"`
+				OraclePrice       string `json:"oraclePrice,omitempty"`
+				IndexPrice        string `json:"indexPrice,omitempty"`
+				MarkPrice         string `json:"markPrice,omitempty"`
+				FundingRate       string `json:"fundingRate,omitempty"`
+				NextFundingRate   string `json:"nextFundingRate,omitempty"`
+				NextFundingAt     *int64 `json:"nextFundingAt,omitempty"`
+			}{
+				CtxKind:           "market_ctx",
+				MarketDisplayName: coin,
+				OraclePrice:       oracle,
+				IndexPrice:        m.IndexPrice,
+				MarkPrice:         m.MarkPrice,
+				FundingRate:       m.FundingRate,
+				NextFundingRate:   m.NextFundingRate,
+				NextFundingAt:     m.NextFundingAt,
+			},
+		})
+		if err != nil {
+			return err
+		}
+		if err := emit(record{
+			Source:        "arcus",
+			Market:        coin,
+			Event:         "message",
+			ReceivedAt:    received,
+			received:      receivedTime,
+			RequestSentAt: sent,
+			Payload:       payload,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func emitArcusFundingRates(coin string, sent, received int64, receivedTime time.Time, raw []byte, emit func(record) error) error {
+	var doc struct {
+		FundingRates []struct {
+			Market      string `json:"market,omitempty"`
+			Time        int64  `json:"time"`
+			FundingRate string `json:"fundingRate"`
+		} `json:"fundingRates"`
+	}
+	if received < sent || json.Unmarshal(raw, &doc) != nil || doc.FundingRates == nil {
+		return fmt.Errorf("invalid Arcus /v1/fundingRates response for %s", coin)
+	}
+	for _, r := range doc.FundingRates {
+		if r.Time <= 0 || r.FundingRate == "" || (r.Market != "" && r.Market != coin) {
+			return fmt.Errorf("invalid Arcus funding rate entry for %s", coin)
+		}
+	}
+	payload, err := json.Marshal(struct {
+		Channel  string `json:"channel"`
+		Type     string `json:"type"`
+		ID       string `json:"id"`
+		Contents struct {
+			CtxKind      string          `json:"ctxKind"`
+			Market       string          `json:"market"`
+			FundingRates json.RawMessage `json:"fundingRates"`
+		} `json:"contents"`
+	}{
+		Channel: "funding_and_ctx",
+		Type:    "message",
+		ID:      coin,
+		Contents: struct {
+			CtxKind      string          `json:"ctxKind"`
+			Market       string          `json:"market"`
+			FundingRates json.RawMessage `json:"fundingRates"`
+		}{
+			CtxKind:      "hourly_funding_history",
+			Market:       coin,
+			FundingRates: raw,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	return emit(record{
+		Source:        "arcus",
+		Market:        coin,
+		Event:         "message",
+		ReceivedAt:    received,
+		received:      receivedTime,
+		RequestSentAt: sent,
+		Payload:       payload,
+	})
+}
+
+func pollArcusFundingAndCtx(ctx context.Context, source subscription, client *http.Client, emit func(record) error) error {
+	ticker := time.NewTicker(source.interval)
+	defer ticker.Stop()
+	fetchOnce := func() error {
+		sent := consistentNow().UnixMilli()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, source.url, nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("User-Agent", "AlephTX-public-capture/1.0")
+		resp, err := client.Do(req)
+		if err != nil {
+			return fmt.Errorf("arcus markets: %w", err)
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+		receivedTime := consistentNow()
+		received := receivedTime.UnixMilli()
+		closeErr := resp.Body.Close()
+		if err := errors.Join(readErr, closeErr); err != nil {
+			return err
+		}
+		if resp.StatusCode != http.StatusOK || len(body) > 4<<20 {
+			return fmt.Errorf("invalid arcus /v1/markets: HTTP %d", resp.StatusCode)
+		}
+		if err := emitArcusMarketContexts(source.coins, sent, received, receivedTime, body, emit); err != nil {
+			return err
+		}
+		if source.snapshotURL != "" {
+			for idx, coin := range source.coins {
+				if idx > 0 {
+					timer := time.NewTimer(50 * time.Millisecond)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return ctx.Err()
+					case <-timer.C:
+					}
+				}
+				query := url.Values{"market": {coin}, "limit": {"24"}}
+				fSent := consistentNow().UnixMilli()
+				fReq, err := http.NewRequestWithContext(ctx, http.MethodGet, source.snapshotURL+"?"+query.Encode(), nil)
+				if err != nil {
+					return err
+				}
+				fReq.Header.Set("User-Agent", "AlephTX-public-capture/1.0")
+				fResp, err := client.Do(fReq)
+				if err != nil {
+					return fmt.Errorf("arcus fundingRates %s: %w", coin, err)
+				}
+				fBody, fReadErr := io.ReadAll(io.LimitReader(fResp.Body, (1<<20)+1))
+				fRecvTime := consistentNow()
+				fRecv := fRecvTime.UnixMilli()
+				fCloseErr := fResp.Body.Close()
+				if err := errors.Join(fReadErr, fCloseErr); err != nil {
+					return err
+				}
+				if fResp.StatusCode != http.StatusOK || len(fBody) > 1<<20 {
+					return fmt.Errorf("invalid arcus /v1/fundingRates %s: HTTP %d", coin, fResp.StatusCode)
+				}
+				if err := emitArcusFundingRates(coin, fSent, fRecv, fRecvTime, fBody, emit); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	for {
+		if err := fetchOnce(); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 func arcusTradeSubscriptions(arcusWS, arcusREST string, enabled bool) ([]subscription, error) {

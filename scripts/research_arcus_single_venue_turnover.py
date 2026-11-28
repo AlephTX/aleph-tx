@@ -562,18 +562,21 @@ def _build_bbo_stats_sql(f_sql: str, m_sql: str) -> str:
 def _build_bbo_bucket_sql(f_sql: str, m_sql: str, bucket_ms: int = 250) -> str:
     return f"""
         SELECT market,
-               MIN(available_at_ms) AS ts_ms,
-               arg_min(bid_px_f64, available_at_ms) AS bid_px,
-               arg_min(CAST(bid_sz AS DOUBLE), available_at_ms) AS bid_sz,
-               arg_min(ask_px_f64, available_at_ms) AS ask_px,
-               arg_min(CAST(ask_sz AS DOUBLE), available_at_ms) AS ask_sz
+               available_at_ms AS ts_ms,
+               bid_px_f64 AS bid_px,
+               CAST(bid_sz AS DOUBLE) AS bid_sz,
+               ask_px_f64 AS ask_px,
+               CAST(ask_sz AS DOUBLE) AS ask_sz
         FROM read_parquet({f_sql}, hive_partitioning=true)
         WHERE NOT regexp_matches(campaign_id, '-w28$')
           AND market IN ({m_sql})
           AND tradable = true
           AND bid_px_f64 > 0
           AND ask_px_f64 > bid_px_f64
-        GROUP BY market, (available_at_ms // {int(bucket_ms)})
+        QUALIFY ROW_NUMBER() OVER (
+            PARTITION BY market, (available_at_ms // {int(bucket_ms)})
+            ORDER BY available_at_ms ASC, sequence ASC
+        ) = 1
         ORDER BY market ASC, ts_ms ASC
     """
 

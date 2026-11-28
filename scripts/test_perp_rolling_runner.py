@@ -188,6 +188,97 @@ with gzip.open(out_path, "wt", encoding="utf-8") as fh:
             [],
         )
 
+    def test_chronyc_and_cgroup_cpu_stat_window_health_snapshots(self) -> None:
+        import subprocess
+        from perp_rolling_runner import (
+            collect_cgroup_cpu_stat,
+            collect_chronyc_tracking,
+            compute_cpu_stat_delta,
+        )
+
+        sample_chronyc = (
+            "Reference ID    : A9FEA97B (metadata.google.internal)\n"
+            "Stratum         : 3\n"
+            "System time     : 0.000012345 seconds slow of NTP time\n"
+            "Last offset     : -0.000004567 seconds\n"
+            "RMS offset      : 0.000015000 seconds\n"
+            "Leap status     : Normal\n"
+        )
+        fake_proc = subprocess.CompletedProcess(["chronyc", "tracking"], 0, stdout=sample_chronyc, stderr="")
+        parsed_chronyc = collect_chronyc_tracking(runner=lambda *a, **kw: fake_proc)
+        self.assertEqual(parsed_chronyc["status"], "ok")
+        self.assertEqual(parsed_chronyc["stratum"], "3")
+        self.assertEqual(parsed_chronyc["leap_status"], "Normal")
+
+        cg_root = self.root / "cgroup"
+        unit_cg = cg_root / "system.slice" / "aleph-perp-capture-rwa.service"
+        unit_cg.mkdir(parents=True)
+        cpu_stat_file = unit_cg / "cpu.stat"
+        cpu_stat_file.write_text(
+            "usage_usec 100000\nuser_usec 70000\nsystem_usec 30000\nnr_periods 50\nnr_throttled 4\nthrottled_usec 25000\n",
+            encoding="utf-8",
+        )
+        proc_cg = self.root / "proc_cgroup"
+        proc_cg.write_text("0::/system.slice/aleph-perp-capture-rwa.service\n", encoding="utf-8")
+
+        pre_cpu = collect_cgroup_cpu_stat(proc_cgroup_path=proc_cg, cgroup_root=cg_root)
+        self.assertEqual(pre_cpu["status"], "ok")
+        self.assertEqual(pre_cpu["nr_throttled"], 4)
+        self.assertEqual(pre_cpu["throttled_usec"], 25000)
+
+        cpu_stat_file.write_text(
+            "usage_usec 220000\nnr_periods 100\nnr_throttled 7\nthrottled_usec 40000\n",
+            encoding="utf-8",
+        )
+        post_cpu = collect_cgroup_cpu_stat(proc_cgroup_path=proc_cg, cgroup_root=cg_root)
+        delta = compute_cpu_stat_delta(pre_cpu, post_cpu)
+        self.assertEqual(delta, {"nr_throttled": 3, "throttled_usec": 15000, "usage_usec": 120000})
+
+        out_dir = self.root / "rwa"
+        quar_dir = self.root / "quarantine"
+        fake_bin = self.root / "fake_capture.py"
+        self._make_fake_perp_capture(fake_bin, fail_first=False)
+        flywheel_py = Path(__file__).resolve().parent / "flywheel_sync.py"
+        cpu_calls = [pre_cpu, post_cpu]
+        summary = run_rolling_loop(
+            stream_name="rwa",
+            output_dir=out_dir,
+            quarantine_dir=quar_dir,
+            perp_capture_bin=fake_bin,
+            flywheel_script=flywheel_py,
+            capture_args=["-arcus-ws", "NVDA-USD"],
+            window_duration="5s",
+            collector_region="tokyo",
+            split_role="selection_dev",
+            remote_dir="",
+            max_windows=1,
+            chronyc_fn=lambda: parsed_chronyc,
+            cpu_stat_fn=lambda: cpu_calls.pop(0),
+        )
+        self.assertEqual(len(summary["window_health_snapshots"]), 1)
+        health_file = out_dir / summary["window_health_snapshots"][0]
+        self.assertTrue(health_file.exists())
+        health_doc = json.loads(health_file.read_text(encoding="utf-8"))
+        self.assertEqual(health_doc["cpu_stat_delta"], {"nr_throttled": 3, "throttled_usec": 15000, "usage_usec": 120000})
+        self.assertEqual(health_doc["post_chronyc_tracking"]["stratum"], "3")
+
+    def test_systemd_capture_units_preserve_eviction_and_drop_cpu_quota(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        for stream in ("rwa", "crypto", "bulk"):
+            txt = (repo_root / "deploy" / "oasis" / f"aleph-perp-capture-{stream}.service").read_text(encoding="utf-8")
+            self.assertNotIn("CPUQuota=", txt)
+            self.assertIn("Nice=10", txt)
+            self.assertIn("--evict-below-free-gib 16.0", txt)
+            self.assertIn("--quarantine-dir /var/lib/aleph-tx-captures/quarantine", txt)
+        rwa_txt = (repo_root / "deploy" / "oasis" / "aleph-perp-capture-rwa.service").read_text(encoding="utf-8")
+        self.assertIn("11649", rwa_txt)
+        self.assertIn("io:MU", rwa_txt)
+        self.assertIn("-arcus-funding-interval 5m", rwa_txt)
+        self.assertIn("-premium-log-1m", rwa_txt)
+        crypto_txt = (repo_root / "deploy" / "oasis" / "aleph-perp-capture-crypto.service").read_text(encoding="utf-8")
+        self.assertIn("-arcus-funding-interval 5m", crypto_txt)
+        self.assertIn("-premium-log-1m", crypto_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

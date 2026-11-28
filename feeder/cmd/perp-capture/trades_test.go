@@ -80,3 +80,15 @@ func TestLighterPublicFeesPreserveSignedIntegersAndOmission(t *testing.T) {
 		}
 	}
 }
+
+func TestLighterPublicTradesPreserveTradeIndexLosslessly(t *testing.T) {
+	raw := []byte(`{"type":"update/trade","channel":"trade:0","trades":[{"trade_id":1,"market_id":0,"timestamp":1700000000000,"price":"100","size":"1","is_maker_ask":true,"trade_index":9007199254740999,"ask_account_id":42}]}`)
+	got, err := publicLighterTrades(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"type":"update/trade","channel":"trade:0","fee_fields_version":1,"trades":[{"trade_id":1,"market_id":0,"timestamp":1700000000000,"price":"100","size":"1","is_maker_ask":true,"trade_index":9007199254740999}]}`
+	if string(got) != want {
+		t.Fatalf("trade_index not preserved cleanly:\ngot:  %s\nwant: %s", string(got), want)
+	}
+}

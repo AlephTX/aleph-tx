@@ -1,12 +1,14 @@
 package shm
 
 import (
+	"encoding/binary"
 	"math"
 	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -73,8 +75,60 @@ func TestMatrixRejectsInvalidAndReorderedQuotes(t *testing.T) {
 		t.Fatalf("invalid quote published: version=%d", got)
 	}
 	m.InvalidateBBO(2, 1002)
-	if m.shm.BboMatrix[1002][2].TimestampNs != 0 || m.GetVersion(1002) != 2 {
+	if m.shm.BboMatrix[1002][2].TimestampNs != 0 || m.shm.BboMatrix[1002][2].FeederReceiptNs != 0 || m.GetVersion(1002) != 2 {
 		t.Fatal("book not invalidated")
+	}
+}
+
+func TestBboLayoutMatchesRust(t *testing.T) {
+	var b ShmBboMessage
+	offsets := []struct {
+		name string
+		got  uintptr
+		want uintptr
+	}{
+		{"Seqlock", unsafe.Offsetof(b.Seqlock), 0},
+		{"MsgType", unsafe.Offsetof(b.MsgType), 4},
+		{"ExchangeID", unsafe.Offsetof(b.ExchangeID), 5},
+		{"SymbolID", unsafe.Offsetof(b.SymbolID), 6},
+		{"TimestampNs", unsafe.Offsetof(b.TimestampNs), 8},
+		{"BidPrice", unsafe.Offsetof(b.BidPrice), 16},
+		{"BidSize", unsafe.Offsetof(b.BidSize), 24},
+		{"AskPrice", unsafe.Offsetof(b.AskPrice), 32},
+		{"AskSize", unsafe.Offsetof(b.AskSize), 40},
+		{"FeederReceiptNs", unsafe.Offsetof(b.FeederReceiptNs), 48},
+		{"_Reserved", unsafe.Offsetof(b._Reserved), 56},
+	}
+	for _, o := range offsets {
+		if o.got != o.want {
+			t.Errorf("%s at %d, want %d", o.name, o.got, o.want)
+		}
+	}
+	if unsafe.Sizeof(b) != SlotSize {
+		t.Fatalf("size %d, want %d", unsafe.Sizeof(b), SlotSize)
+	}
+}
+
+func TestMatrixWriteBBOPropagatesAndClearsFeederReceiptNs(t *testing.T) {
+	m := &Matrix{shm: new(ShmMarketState)}
+	const rxNs = uint64(1_794_712_730_123_456_789)
+	m.WriteBBOWithReceipt(2, 1002, 1_794_712_730_000_000_000, rxNs, 2000.0, 1.5, 2000.5, 2.0)
+	snap, ok := m.ReadBBO(2, 1002)
+	if !ok || snap.FeederReceiptNs != rxNs {
+		t.Fatalf("expected FeederReceiptNs=%d, got ok=%v %+v", rxNs, ok, snap)
+	}
+
+	before := uint64(time.Now().UnixNano())
+	m.WriteBBO(2, 1002, 1_794_712_730_001_000_000, 2001.0, 1.5, 2001.5, 2.0)
+	after := uint64(time.Now().UnixNano())
+	snap2, ok := m.ReadBBO(2, 1002)
+	if !ok || snap2.FeederReceiptNs < before || snap2.FeederReceiptNs > after {
+		t.Fatalf("expected WriteBBO FeederReceiptNs in [%d,%d], got ok=%v %+v", before, after, ok, snap2)
+	}
+
+	m.InvalidateBBO(2, 1002)
+	if _, ok := m.ReadBBO(2, 1002); ok || m.shm.BboMatrix[1002][2].FeederReceiptNs != 0 {
+		t.Fatalf("expected FeederReceiptNs cleared on InvalidateBBO, got %+v", m.shm.BboMatrix[1002][2])
 	}
 }
 
@@ -204,7 +258,10 @@ func TestShmReopenInvalidatesWithoutTruncatingAndRecoversOddSeqlocks(t *testing.
 	if seq := atomic.LoadUint32(&m1.shm.BboMatrix[7][6].Seqlock); seq&1 != 0 || seq != 6 {
 		t.Fatalf("crashed odd seqlock not recovered cleanly: seq=%d", seq)
 	}
-	if m2.shm.BboMatrix[0][0]._Reserved != MagicV12 {
+	var gotMagic [16]byte
+	binary.LittleEndian.PutUint64(gotMagic[0:8], m2.shm.BboMatrix[0][0].FeederReceiptNs)
+	copy(gotMagic[8:16], m2.shm.BboMatrix[0][0]._Reserved[:])
+	if gotMagic != MagicV12 {
 		t.Fatal("MagicV12 missing after reopen")
 	}
 	if m2.GetVersion(1002) != 2 {

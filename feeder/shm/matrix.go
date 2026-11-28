@@ -19,6 +19,7 @@ import (
 	"os"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -33,17 +34,22 @@ var MagicV12 = [16]byte{'A', 'L', 'E', 'P', 'H', 'T', 'X', '_', 'S', 'H', 'M', '
 
 // ShmBboMessage is the 64-byte cache-line-aligned BBO message.
 // Layout must match Rust #[repr(C, align(64))] exactly.
+//
+// ABI v2 places FeederReceiptNs (local feeder receipt wall clock ns, 0 = unknown)
+// at byte offsets 48..56 (the first 8 bytes of Rust's 16-byte _reserved tail).
+// Slot [0][0] (ExchangePad) continues to stamp MagicV12 across bytes 48..64.
 type ShmBboMessage struct {
-	Seqlock     uint32   // 0..4
-	MsgType     uint8    // 4
-	ExchangeID  uint8    // 5
-	SymbolID    uint16   // 6..8
-	TimestampNs uint64   // 8..16
-	BidPrice    float64  // 16..24
-	BidSize     float64  // 24..32
-	AskPrice    float64  // 32..40
-	AskSize     float64  // 40..48
-	_Reserved   [16]byte // 48..64 padding
+	Seqlock         uint32  // 0..4
+	MsgType         uint8   // 4
+	ExchangeID      uint8   // 5
+	SymbolID        uint16  // 6..8
+	TimestampNs     uint64  // 8..16
+	BidPrice        float64 // 16..24
+	BidSize         float64 // 24..32
+	AskPrice        float64 // 32..40
+	AskSize         float64 // 40..48
+	FeederReceiptNs uint64  // 48..56
+	_Reserved       [8]byte // 56..64 padding
 }
 
 // ShmMarketState is the single flat shared memory structure.
@@ -70,11 +76,14 @@ func init() {
 		unsafe.Offsetof(msg.ExchangeID) != 5 ||
 		unsafe.Offsetof(msg.SymbolID) != 6 ||
 		unsafe.Offsetof(msg.TimestampNs) != 8 ||
+		unsafe.Offsetof(msg.TimestampNs)%8 != 0 ||
 		unsafe.Offsetof(msg.BidPrice) != 16 ||
 		unsafe.Offsetof(msg.BidSize) != 24 ||
 		unsafe.Offsetof(msg.AskPrice) != 32 ||
 		unsafe.Offsetof(msg.AskSize) != 40 ||
-		unsafe.Offsetof(msg._Reserved) != 48 {
+		unsafe.Offsetof(msg.FeederReceiptNs) != 48 ||
+		unsafe.Offsetof(msg.FeederReceiptNs)%8 != 0 ||
+		unsafe.Offsetof(msg._Reserved) != 56 {
 		panic("ShmBboMessage ABI field offset or alignment mismatch")
 	}
 	shmSize := unsafe.Sizeof(ShmMarketState{})
@@ -130,8 +139,8 @@ func NewMatrix(name string) (*Matrix, error) {
 				atomic.StoreUint64((*uint64)(unsafe.Pointer(&slot.BidSize)), 0)
 				atomic.StoreUint64((*uint64)(unsafe.Pointer(&slot.AskPrice)), 0)
 				atomic.StoreUint64((*uint64)(unsafe.Pointer(&slot.AskSize)), 0)
-				r0 := (*uint64)(unsafe.Pointer(&slot._Reserved[0]))
-				r1 := (*uint64)(unsafe.Pointer(&slot._Reserved[8]))
+				r0 := &slot.FeederReceiptNs
+				r1 := (*uint64)(unsafe.Pointer(&slot._Reserved[0]))
 				if sym == 0 && ex == 0 {
 					if atomic.LoadUint64(r0) != magicLo || atomic.LoadUint64(r1) != magicHi {
 						atomic.StoreUint64(r0, magicLo)
@@ -152,9 +161,18 @@ func NewMatrix(name string) (*Matrix, error) {
 	return &Matrix{data: data, shm: shm}, nil
 }
 
-// WriteBBO writes a BBO update to the matrix using the seqlock protocol.
+// WriteBBO writes a BBO update to the matrix using the seqlock protocol,
+// stamping the local feeder wall-clock receipt timestamp in nanoseconds.
 // It also increments the symbol version to notify the Rust reader.
 func (m *Matrix) WriteBBO(exchangeID uint8, symbolID uint16, tsNs uint64,
+	bidPrice, bidSize, askPrice, askSize float64) {
+	m.WriteBBOWithReceipt(exchangeID, symbolID, tsNs, uint64(time.Now().UnixNano()),
+		bidPrice, bidSize, askPrice, askSize)
+}
+
+// WriteBBOWithReceipt writes a BBO update with an explicit local feeder
+// receipt timestamp in nanoseconds (0 denotes legacy V12 / unknown clock).
+func (m *Matrix) WriteBBOWithReceipt(exchangeID uint8, symbolID uint16, tsNs, receiptNs uint64,
 	bidPrice, bidSize, askPrice, askSize float64) {
 
 	// Bounds check (runtime, but should never panic in practice)
@@ -182,6 +200,7 @@ func (m *Matrix) WriteBBO(exchangeID uint8, symbolID uint16, tsNs uint64,
 	atomic.StoreUint64((*uint64)(unsafe.Pointer(&slot.BidSize)), math.Float64bits(bidSize))
 	atomic.StoreUint64((*uint64)(unsafe.Pointer(&slot.AskPrice)), math.Float64bits(askPrice))
 	atomic.StoreUint64((*uint64)(unsafe.Pointer(&slot.AskSize)), math.Float64bits(askSize))
+	atomic.StoreUint64(&slot.FeederReceiptNs, receiptNs)
 
 	// Phase 3: mark write complete (even seqlock)
 	atomic.StoreUint32(&slot.Seqlock, seq+1) // now even → write complete
@@ -211,15 +230,16 @@ func (m *Matrix) ReadBBO(exchangeID uint8, symbolID uint16) (ShmBboMessage, bool
 		}
 		headerWord := atomic.LoadUint32((*uint32)(unsafe.Pointer(&slot.MsgType)))
 		snap := ShmBboMessage{
-			Seqlock:     before,
-			MsgType:     uint8(headerWord),
-			ExchangeID:  uint8(headerWord >> 8),
-			SymbolID:    uint16(headerWord >> 16),
-			TimestampNs: atomic.LoadUint64(&slot.TimestampNs),
-			BidPrice:    math.Float64frombits(atomic.LoadUint64((*uint64)(unsafe.Pointer(&slot.BidPrice)))),
-			BidSize:     math.Float64frombits(atomic.LoadUint64((*uint64)(unsafe.Pointer(&slot.BidSize)))),
-			AskPrice:    math.Float64frombits(atomic.LoadUint64((*uint64)(unsafe.Pointer(&slot.AskPrice)))),
-			AskSize:     math.Float64frombits(atomic.LoadUint64((*uint64)(unsafe.Pointer(&slot.AskSize)))),
+			Seqlock:         before,
+			MsgType:         uint8(headerWord),
+			ExchangeID:      uint8(headerWord >> 8),
+			SymbolID:        uint16(headerWord >> 16),
+			TimestampNs:     atomic.LoadUint64(&slot.TimestampNs),
+			BidPrice:        math.Float64frombits(atomic.LoadUint64((*uint64)(unsafe.Pointer(&slot.BidPrice)))),
+			BidSize:         math.Float64frombits(atomic.LoadUint64((*uint64)(unsafe.Pointer(&slot.BidSize)))),
+			AskPrice:        math.Float64frombits(atomic.LoadUint64((*uint64)(unsafe.Pointer(&slot.AskPrice)))),
+			AskSize:         math.Float64frombits(atomic.LoadUint64((*uint64)(unsafe.Pointer(&slot.AskSize)))),
+			FeederReceiptNs: atomic.LoadUint64(&slot.FeederReceiptNs),
 		}
 		after := atomic.LoadUint32(&slot.Seqlock)
 		if before == after {
@@ -252,6 +272,7 @@ func (m *Matrix) InvalidateBBO(exchangeID uint8, symbolID uint16) {
 	atomic.StoreUint64((*uint64)(unsafe.Pointer(&slot.BidSize)), 0)
 	atomic.StoreUint64((*uint64)(unsafe.Pointer(&slot.AskPrice)), 0)
 	atomic.StoreUint64((*uint64)(unsafe.Pointer(&slot.AskSize)), 0)
+	atomic.StoreUint64(&slot.FeederReceiptNs, 0)
 	atomic.StoreUint32(&slot.Seqlock, seq+1)
 	atomic.AddUint64(&m.shm.SymbolVersions[symbolID], 1)
 }

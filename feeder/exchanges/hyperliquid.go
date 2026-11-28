@@ -681,7 +681,7 @@ func (h *Hyperliquid) handleL2Book(
 
 	tsNs := uint64(book.Time) * 1_000_000 // ms -> ns
 	if bboFresh && h.matrix != nil {
-		h.matrix.WriteBBO(target.exchangeID, target.symbolID, tsNs, bids[0].Price, bids[0].Size, asks[0].Price, asks[0].Size)
+		h.matrix.WriteBBOWithReceipt(target.exchangeID, target.symbolID, tsNs, uint64(now.UnixNano()), bids[0].Price, bids[0].Size, asks[0].Price, asks[0].Size)
 		lastBboPub[target] = book.Time
 	}
 	if depthFresh && h.depthWriter != nil {
@@ -732,7 +732,7 @@ func (h *Hyperliquid) handleBBO(
 	}
 	if h.matrix != nil {
 		tsNs := uint64(ev.Time) * 1_000_000 // ms -> ns
-		h.matrix.WriteBBO(target.exchangeID, target.symbolID, tsNs, bidPx, bidSz, askPx, askSz)
+		h.matrix.WriteBBOWithReceipt(target.exchangeID, target.symbolID, tsNs, uint64(now.UnixNano()), bidPx, bidSz, askPx, askSz)
 	}
 	lastBboPub[target] = ev.Time
 	return nil

@@ -2983,3 +2983,58 @@ paired fees unknown in the summary and does not establish actual
 account cash or a causal cancellation attribution. All twelve
 S1_db05 model nets remain negative.
 [P1 cash components](../.agent-state/forward_ops_20261118/p1_mm_modeled_edge_cash_components_20261126/REPORT.md)
+
+## Continuous Capture Windows W24-W31 and Pre-Registered W32+ Boundary
+
+Rolling 10-hour multi-venue capture on `oasis-tokyo` continued seamlessly from
+`W24` through active `W31` across the `crypto`, `rwa`, and `bulk` streams under
+strict read-only research `HOLD` rules (zero live orders or cancellations; no
+secrets or private account records in this registry).
+
+- **W24 (`2026-11-25`, frozen `holdout`):** Three continuous 10-hour streams:
+  `tokyo-crypto-20261125T093007Z-w24`, `tokyo-rwa-20261125T092953Z-w24`, and
+  `tokyo-bulk-20261125T092949Z-w24`.
+- **W25 (`2026-11-25`, frozen `holdout`):** Three continuous 10-hour streams:
+  `tokyo-crypto-20261125T194507Z-w25`, `tokyo-rwa-20261125T194453Z-w25`, and
+  `tokyo-bulk-20261125T194449Z-w25`.
+- **W26 (`2026-11-26`, `w26_w27_oos` / Track 03 `selection_dev` candidate):**
+  Includes `tokyo-rwa-20261126T055953Z-w26` alongside companion rolling `crypto`
+  and `bulk` captures.
+- **W27 (`2026-11-26`, `w26_w27_oos`):** Includes `tokyo-rwa-20261126T161454Z-w27`
+  alongside companion rolling `crypto` and `bulk` captures.
+- **W28 (`2026-11-27`, strictly excluded boundary):** Includes
+  `tokyo-rwa-20261127T023000Z-w28`. All research evaluators explicitly exclude
+  `-w28` campaigns via `WHERE NOT regexp_matches(campaign_id, '-w28$')` and
+  `assert_no_w28_leak` checks to prevent holiday/boundary leakage.
+- **W29 (`2026-11-27`–`2026-11-28`, `selection_dev` diagnostic and Lakehouse repair):**
+  Cross-audit revealed `1,412` same-millisecond first-bucket BBO collisions where
+  DuckDB `arg_min(col, available_at_ms)` tore bid and ask fields across rows sharing
+  identical millisecond availability timestamps. All Silver Lakehouse queries and
+  research evaluators now enforce whole-row deterministic ordering
+  `QUALIFY ROW_NUMBER() OVER (PARTITION BY ..., (available_at_ms // bucket_ms) ORDER BY available_at_ms ASC, sequence ASC) = 1`
+  via `deterministic_bbo_bucket_sql`, `audit_same_ms_bbo_collisions`, and
+  `repair_window_lakehouse` / `repair-window` in
+  [quant_lakehouse.py](../scripts/quant_lakehouse.py), alongside persisted
+  `trade_index` in `public_trades` for intra-message trade ordering.
+- **W30 (`2026-11-28`, Track 02/03 diagnostic):** Includes the 40-point
+  `lighter_robinhood` funding witness (`40/40` verified) and Track 03
+  four-symbol request-rate audit (`61.93` `S4` / `71.01` `P3` / `93.17` `W5`
+  `tx/min` against the `60 req/min` Standard tier ceiling).
+- **W31 (`2026-11-28`, active continuous capture):** Live three-stream rolling
+  capture on `oasis-tokyo` (`2026-11-28 20:29 CST` disk snapshot reported
+  `18.718 GiB` free). Recorded pre-upgrade gaps active during `W24–W31`:
+  1. Missing `Arcus` `funding_and_ctx` stream (`market_ctx` + `hourly_funding_history`),
+     Lighter Core post-split `SNDK` (`market_id=11649`), and Entropy `io:MU`
+     subscriptions in captures recorded prior to deploying the WP2 systemd/collector
+     updates ([aleph-perp-capture-rwa.service](../deploy/oasis/aleph-perp-capture-rwa.service),
+     [aleph-perp-capture-crypto.service](../deploy/oasis/aleph-perp-capture-crypto.service)).
+  2. Omitted native `trade_index` fields, 17-column 1-minute executable premium CSVs
+     (`<stem>.premium_1m.csv`), and per-window `chronyc tracking` + cgroup `cpu.stat`
+     (`nr_throttled`, `throttled_usec`) snapshots (`<campaign_id>.window_health.json`)
+     prior to deploying the WP2 collector and rolling runner updates; host
+     `CPUQuota=35%` throttling remained in effect prior to service unit rollout.
+  3. Unresolved `Entropy` historical `bbo_quotes` cadence discrepancy (`dt_p50 =
+     12,372 ms` across `W01–W27` vs `~1 s` observed in `W29`), retained for
+     per-window normalization verification.
+- **W32+ (untouched forward validation boundary):** Designated post-freeze 10-hour
+  forward acceptance unit following WP2 capture/Lakehouse parameter lock.
