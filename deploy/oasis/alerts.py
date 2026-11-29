@@ -6,8 +6,11 @@ clock, so every rule is unit-testable without systemd, SHM or the network.
 or resolved alerts when ALEPH_MONITOR_ALERT_WEBHOOK is set.
 """
 
+import argparse
 import json
 import math
+import os
+import sys
 import threading
 import time
 from urllib.request import Request, urlopen
@@ -215,3 +218,36 @@ class Alerter:
                                    "User-Agent": "AlephTX-monitor/1.0"})
         with urlopen(request, timeout=5) as response:
             response.read(1024)
+
+
+def notify_unit_failure(unit, webhook="", post=None):
+    """Emit a CRITICAL systemd unit-failure notice to stderr and optional webhook."""
+    msg = f"[critical] systemd unit failed: {unit}"
+    print(f"AlephTX {msg}", file=sys.stderr, flush=True)
+    if not webhook:
+        return False
+    sender = post or Alerter._post
+    try:
+        sender(webhook, {"text": f"AlephTX\n{msg}"})
+        return True
+    except Exception as exc:  # notification failure must not crash oneshot handler
+        print(f"alert webhook failed: {type(exc).__name__}", file=sys.stderr, flush=True)
+        return False
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="AlephTX alert notification helper")
+    parser.add_argument(
+        "--notify-unit-failure",
+        metavar="UNIT",
+        required=True,
+        help="Send a critical failure alert for the named systemd unit",
+    )
+    args = parser.parse_args(argv)
+    webhook = os.environ.get("ALEPH_MONITOR_ALERT_WEBHOOK", "").strip()
+    notify_unit_failure(args.notify_unit_failure, webhook=webhook)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

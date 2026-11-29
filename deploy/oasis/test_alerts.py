@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from alerts import CRITICAL, WARNING, Alerter, evaluate
+from alerts import CRITICAL, WARNING, Alerter, evaluate, main as alerts_main, notify_unit_failure
 from telemetry_store import TelemetryStore
 
 DAY_MS = 86_400_000
@@ -302,6 +302,35 @@ class RestartedDrawdownTest(unittest.TestCase):
             write(restarted_file, {**later, "daily_loss_day_start_ms": next_day,
                                    "daily_loss_start_equity": later["equity"], "ts_ms": next_day})
             self.assertEqual(alerts_at(next_day), [])
+
+
+class NotifyUnitFailureCliTest(unittest.TestCase):
+    def test_notify_unit_failure_posts_critical_payload_and_survives_errors(self):
+        sent = []
+        ok = notify_unit_failure(
+            "aleph-tx-arcus-xyz.service",
+            webhook="https://hooks.example/alert",
+            post=lambda url, body: sent.append((url, body)),
+        )
+        self.assertTrue(ok)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], "https://hooks.example/alert")
+        self.assertIn("[critical]", sent[0][1]["text"])
+        self.assertIn("aleph-tx-arcus-xyz.service", sent[0][1]["text"])
+
+        self.assertFalse(notify_unit_failure("aleph-tx-arcus-xyz.service", webhook=""))
+
+        def boom(*_):
+            raise OSError("network down")
+
+        self.assertFalse(
+            notify_unit_failure(
+                "aleph-tx-arcus-xyz.service",
+                webhook="https://hooks.example/alert",
+                post=boom,
+            )
+        )
+        self.assertEqual(alerts_main(["--notify-unit-failure", "aleph-tx-arcus-xyz.service"]), 0)
 
 
 if __name__ == "__main__":

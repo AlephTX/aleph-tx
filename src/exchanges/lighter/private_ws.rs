@@ -1863,11 +1863,16 @@ mod tests {
         None
     }
 
+    fn synthetic_test_auth_token(expiry_secs: i64) -> String {
+        format!("{expiry_secs}:42:0:synthetic_test_token")
+    }
+
     #[tokio::test]
     async fn core_and_robinhood_auth_subscriptions_parse_orders_fills_positions_and_disconnect_fallback()
      {
         for domain in [LighterDomain::CoreMainnet, LighterDomain::RobinhoodMainnet] {
-            let synthetic_token = "1795900000:42:0:synthetic_test_token";
+            let token_expiry = unix_now_secs() + 3600;
+            let synthetic_token = synthetic_test_auth_token(token_expiry);
             let server = TestPrivateServer::start(move |_idx, mut ws| async move {
                 let _ = ws
                     .send(Message::Text(r#"{"type":"connected"}"#.into()))
@@ -1878,7 +1883,7 @@ mod tests {
                 for _ in 0..4 {
                     let sub = recv_json(&mut ws).await.unwrap();
                     assert_eq!(sub["type"], "subscribe");
-                    assert_eq!(sub["auth"], synthetic_token);
+                    assert_eq!(sub["auth"], synthetic_test_auth_token(token_expiry));
                     subs.push(sub["channel"].as_str().unwrap().to_owned());
                 }
                 assert!(subs.contains(&"account_all_orders/42".to_owned()));

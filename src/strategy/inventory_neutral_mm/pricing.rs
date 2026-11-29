@@ -68,6 +68,48 @@ pub(super) struct AnchorParams {
 }
 
 pub(super) fn anchor_quotes_to_touch(params: &AnchorParams) -> (f64, f64) {
+    let join_buffer = (params.penny_ticks.max(1.0) * params.tick_size).max(params.tick_size);
+    let flatten_bias = params.inventory_urgency_ratio.abs().clamp(0.0, 1.0) * params.tick_size;
+    let bid_join_buffer = if params.inventory_urgency_ratio > 0.0 {
+        join_buffer + flatten_bias
+    } else {
+        (join_buffer - flatten_bias).max(params.tick_size)
+    };
+    let ask_join_buffer = if params.inventory_urgency_ratio < 0.0 {
+        join_buffer + flatten_bias
+    } else {
+        (join_buffer - flatten_bias).max(params.tick_size)
+    };
+    let join_bid = if params.ask_touch - params.bid_touch > bid_join_buffer {
+        params.ask_touch - bid_join_buffer
+    } else {
+        params.bid_touch
+    };
+    let join_ask = if params.ask_touch - params.bid_touch > ask_join_buffer {
+        params.bid_touch + ask_join_buffer
+    } else {
+        params.ask_touch
+    };
+    // Touch limits may make a quote less aggressive, never more aggressive
+    // than its fair-value/fee-aware model price. Pulling distant quotes toward
+    // the local book can erase edge when the venue dislocates from the anchor.
+    let mut bid = params
+        .raw_bid
+        .min(join_bid)
+        .min(params.ask_touch - params.tick_size);
+    let mut ask = params
+        .raw_ask
+        .max(join_ask)
+        .max(params.bid_touch + params.tick_size);
+
+    bid = (bid / params.tick_size).floor() * params.tick_size;
+    ask = (ask / params.tick_size).ceil() * params.tick_size;
+    (bid, ask)
+}
+
+/// Explicit opt-in hardened touch anchoring for RWA quoting (not active by default).
+#[allow(dead_code)]
+pub(super) fn anchor_quotes_to_touch_rwa_safe(params: &AnchorParams) -> (f64, f64) {
     const TICK_EPS: f64 = 1e-9;
     let tick = if params.tick_size.is_finite() && params.tick_size > 0.0 {
         params.tick_size
@@ -119,9 +161,6 @@ pub(super) fn anchor_quotes_to_touch(params: &AnchorParams) -> (f64, f64) {
     } else {
         params.ask_touch
     };
-    // Touch limits may make a quote less aggressive, never more aggressive
-    // than its fair-value/fee-aware model price. Pulling distant quotes toward
-    // the local book can erase edge when the venue dislocates from the anchor.
     let mut bid = floor_tick(
         params
             .raw_bid
@@ -173,10 +212,50 @@ pub(super) fn stabilize_crossed_quotes(
         return None;
     }
 
+    let safe_bid = (bid_touch / tick_size).floor() * tick_size;
+    let safe_ask = (ask_touch / tick_size).ceil() * tick_size;
+
+    if safe_bid < safe_ask {
+        Some((safe_bid, safe_ask))
+    } else {
+        None
+    }
+}
+
+/// Explicit opt-in non-worsening crossed-quote fallback for RWA quoting (not active by default).
+#[allow(dead_code)]
+pub(super) fn stabilize_crossed_quotes_rwa_safe(
+    bid: f64,
+    ask: f64,
+    bid_touch: f64,
+    ask_touch: f64,
+    tick_size: f64,
+) -> Option<(f64, f64)> {
+    if !bid.is_finite()
+        || !ask.is_finite()
+        || !bid_touch.is_finite()
+        || !ask_touch.is_finite()
+        || !tick_size.is_finite()
+        || tick_size <= 0.0
+        || bid <= 0.0
+        || ask <= 0.0
+        || bid_touch <= 0.0
+        || ask_touch <= bid_touch
+    {
+        return None;
+    }
+
+    if bid < ask {
+        return Some((bid, ask));
+    }
+
+    if ask_touch <= bid_touch {
+        return None;
+    }
+
     const TICK_EPS: f64 = 1e-9;
     let touch_bid = (((bid_touch / tick_size) + TICK_EPS).floor().max(1.0)) * tick_size;
     let touch_ask = (((ask_touch / tick_size) - TICK_EPS).ceil().max(1.0)) * tick_size;
-    // Never pull either quote more aggressive than the model's already computed price.
     let safe_bid = (((bid.min(touch_bid) / tick_size) + TICK_EPS)
         .floor()
         .max(1.0))
@@ -214,6 +293,22 @@ pub(super) fn fee_aware_half_spread(
 }
 
 pub(super) fn momentum_half_spreads(half_spread: f64, momentum_bps: f64, scale: f64) -> (f64, f64) {
+    let adjustment = (momentum_bps / 10.0).clamp(-0.5, 0.5) * scale.clamp(0.0, 1.0);
+    // Rising fair value exposes the resting ask to informed buyers; widen the
+    // ask. Falling fair value symmetrically widens the bid against sellers.
+    (
+        half_spread * (1.0 - adjustment),
+        half_spread * (1.0 + adjustment),
+    )
+}
+
+/// Explicit opt-in asymmetric momentum half-spreads for RWA quoting (not active by default).
+#[allow(dead_code)]
+pub(super) fn momentum_half_spreads_rwa_safe(
+    half_spread: f64,
+    momentum_bps: f64,
+    scale: f64,
+) -> (f64, f64) {
     if !half_spread.is_finite() || half_spread <= 0.0 {
         return (0.0, 0.0);
     }
@@ -221,9 +316,6 @@ pub(super) fn momentum_half_spreads(half_spread: f64, momentum_bps: f64, scale: 
         return (half_spread, half_spread);
     }
     let adjustment = (momentum_bps / 10.0).clamp(-0.5, 0.5) * scale.clamp(0.0, 1.0);
-    // Rising fair value exposes the resting ask to informed buyers; widen the
-    // ask fully while capping tightening on the trailing bid (at most 50% of `adjustment`)
-    // so two-sided spread never shrinks below `2 * half_spread` and one-sided fee edge holds.
     let (bid_mult, ask_mult) = if adjustment >= 0.0 {
         (1.0 - 0.5 * adjustment, 1.0 + adjustment)
     } else {
@@ -297,9 +389,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn anchor_quotes_narrow_spread_never_crosses_and_stabilize_never_pulls_more_aggressive() {
-        // 3-tick spread with penny_ticks=1.0 previously allowed join_bid > join_ask (2105.02 > 2105.01).
-        let (bid, ask) = anchor_quotes_to_touch(&AnchorParams {
+    fn default_pricing_matches_frozen_baseline_and_rwa_safe_helpers_are_opt_in() {
+        // Default momentum_half_spreads preserves exact symmetric 6bcb3ca behavior.
+        let (sym_bid, sym_ask) = momentum_half_spreads(2.0, 50.0, 1.0);
+        assert!((sym_bid - 1.0).abs() < 1e-9);
+        assert!((sym_ask - 3.0).abs() < 1e-9);
+
+        // Opt-in RWA-safe helpers remain available and verified.
+        let (bid, ask) = anchor_quotes_to_touch_rwa_safe(&AnchorParams {
             raw_bid: 2105.05,
             raw_ask: 2105.00,
             bid_touch: 2105.00,
@@ -311,24 +408,20 @@ mod tests {
         assert!(bid < ask, "anchored quotes crossed: bid={bid}, ask={ask}");
         assert!(bid <= 2105.00 + 1e-9 && ask >= 2105.03 - 1e-9);
 
-        // When crossed quotes are already wider/safer than touch on one side, stabilize_crossed_quotes
-        // must never pull that side MORE aggressive than its input price.
-        let (sb, sa) = stabilize_crossed_quotes(2180.00, 2179.00, 2188.07, 2188.17, 0.01).unwrap();
+        let (sb, sa) =
+            stabilize_crossed_quotes_rwa_safe(2180.00, 2179.00, 2188.07, 2188.17, 0.01).unwrap();
         assert!(sb < sa);
         assert!(sb <= 2180.00 + 1e-9, "pulled bid up from 2180.00 to {sb}");
         assert!((sa - 2188.17).abs() < 1e-9);
-    }
 
-    #[test]
-    fn momentum_half_spreads_guards_nan_and_bounds_trailing_tightening() {
-        assert_eq!(momentum_half_spreads(2.0, f64::NAN, 1.0), (2.0, 2.0));
-        assert_eq!(momentum_half_spreads(-1.0, 10.0, 1.0), (0.0, 0.0));
-
-        // Extreme upward momentum widens ask +50% (3.0) while capping bid tightening at -25% (1.5),
-        // keeping two-sided spread >= 2 * half_spread (4.5 >= 4.0) and never collapsing by 50%.
-        let (bid, ask) = momentum_half_spreads(2.0, 50.0, 1.0);
-        assert!((ask - 3.0).abs() < 1e-9);
-        assert!((bid - 1.5).abs() < 1e-9);
-        assert!(bid + ask >= 4.0 - 1e-9);
+        assert_eq!(
+            momentum_half_spreads_rwa_safe(2.0, f64::NAN, 1.0),
+            (2.0, 2.0)
+        );
+        assert_eq!(momentum_half_spreads_rwa_safe(-1.0, 10.0, 1.0), (0.0, 0.0));
+        let (rwa_bid, rwa_ask) = momentum_half_spreads_rwa_safe(2.0, 50.0, 1.0);
+        assert!((rwa_ask - 3.0).abs() < 1e-9);
+        assert!((rwa_bid - 1.5).abs() < 1e-9);
+        assert!(rwa_bid + rwa_ask >= 4.0 - 1e-9);
     }
 }

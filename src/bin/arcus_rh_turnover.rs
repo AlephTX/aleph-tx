@@ -1836,6 +1836,51 @@ async fn mandatory_fills_backfill(
     Ok(())
 }
 
+/// Non-blocking 60 s cost-breaker evaluation for the hot loop.
+/// Never sleeps waiting for IP budget and defers immediately while a hedge is pending.
+#[allow(clippy::too_many_arguments)]
+async fn try_nonblocking_cost_breaker_eval(
+    api: &dyn CanaryVenueApi,
+    ip_bucket: &mut IpReadBucketGuard,
+    engine: &mut ArcusRhTurnoverEngine,
+    oms: &mut ArcusMakerOms,
+    journal: &TurnoverJournal,
+    seen_trade_ids: &mut HashSet<String>,
+    last_fill_ts_us: &mut u64,
+    last_fills_poll_ms: &mut u64,
+    last_cost_breaker_eval_ms: &mut u64,
+    loop_now_ms: u64,
+) -> Result<bool> {
+    if engine.pending_hedge_net_qty().abs() > 1e-12 {
+        return Ok(false);
+    }
+    let polled = poll_arcus_fills_paginated(
+        api,
+        ip_bucket,
+        engine,
+        oms,
+        journal,
+        seen_trade_ids,
+        last_fill_ts_us,
+        last_fills_poll_ms,
+        loop_now_ms,
+        true,
+        0,
+        None,
+    )
+    .await?;
+    if !polled.is_complete() {
+        return Ok(false);
+    }
+    let eval_now = unix_ms()?;
+    let arc_vol = engine.metrics().arcus_volume_usd;
+    let arc_fees = engine.arcus_fees_usd();
+    // Arcus fills are exchange-reconciled; Lighter-RH uses configured fee rate (`None`).
+    engine.evaluate_reconciled_cost_breaker_with_rh(eval_now, arc_vol, arc_fees, None)?;
+    *last_cost_breaker_eval_ms = eval_now;
+    Ok(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn poll_arcus_fills_paginated(
     api: &dyn CanaryVenueApi,
@@ -3674,12 +3719,12 @@ async fn run_canary_live_inner(
             )
             .await?;
 
-            // Every 60 s (`cfg.cost_breaker_eval_interval_ms`), reconcile real exchange fills via
-            // `mandatory_fills_backfill` and recalculate `$/M` for the cost circuit breaker.
+            // Every 60 s (`cfg.cost_breaker_eval_interval_ms`), non-blockingly reconcile Arcus
+            // fills (`poll_arcus_fills_paginated`) and recalculate `$/M` without stalling hedges.
             if loop_now_ms.saturating_sub(last_cost_breaker_eval_ms)
                 >= cfg.cost_breaker_eval_interval_ms
             {
-                mandatory_fills_backfill(
+                let _ = try_nonblocking_cost_breaker_eval(
                     api,
                     &mut arcus_budget.ip_read,
                     &mut engine,
@@ -3688,14 +3733,10 @@ async fn run_canary_live_inner(
                     &mut seen_trade_ids,
                     &mut last_fill_ts_us,
                     &mut last_fills_poll_ms,
-                    "60s cost-breaker fills reconciliation",
+                    &mut last_cost_breaker_eval_ms,
+                    loop_now_ms,
                 )
                 .await?;
-                let eval_now = unix_ms()?;
-                let arc_vol = engine.metrics().arcus_volume_usd;
-                let arc_fees = engine.arcus_fees_usd();
-                engine.evaluate_reconciled_cost_breaker(eval_now, arc_vol, arc_fees)?;
-                last_cost_breaker_eval_ms = eval_now;
             }
 
             // Mandatory dual-leg SHM BBO (zero REST BBO fallback).
@@ -8845,6 +8886,120 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!((cost - 250.0).abs() < 1e-6, "got {cost}");
+        assert_eq!(
+            engine.halt_reason(),
+            Some(aleph_tx::strategy::arcus_rh_turnover::HaltReason::CostPerMillionBreached)
+        );
+        assert!(!engine.metrics().rh_fees_reconciled);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn nonblocking_60s_cost_breaker_defers_without_sleeping_on_low_budget_or_pending_hedge() {
+        let dir = test_dir("nonblocking_cost_breaker");
+        let shm_path = dir.join("bbo_shm");
+        let mut cfg = base_live_test_cfg(&dir, &shm_path);
+        cfg.arcus_maker_fee_bps = 0.0;
+        cfg.max_cost_per_million_usd = 5.0;
+        cfg.min_cost_breaker_volume_usd = 100.0;
+
+        let now_ms = unix_ms().unwrap();
+        let now_us = now_ms * 1_000;
+        let srv = spawn_fake_venue(FakeVenueState {
+            arcus_equity: 250.0,
+            rh_equity: 250.0,
+            arcus_fills: vec![json!({
+                "tradeId": "tr-nb-1",
+                "orderId": "oid-nb-1",
+                "clientId": "a-0001-000000000001",
+                "marketId": 1,
+                "side": "BUY",
+                "size": "2.0",
+                "price": "100.0",
+                "fee": "0.05",
+                "role": "MAKER",
+                "createdAt": now_us,
+            })],
+            ..Default::default()
+        })
+        .await;
+        let api = HttpFakeVenueApi::new(srv.base_url.clone());
+        let mut engine = ArcusRhTurnoverEngine::new_live(cfg).unwrap();
+        let mut oms = ArcusMakerOms::new();
+        let journal = TurnoverJournal::open_and_check_restart(dir.join("j.ndjson")).unwrap();
+        let mut seen = HashSet::new();
+        let mut last_fill_us = 0_u64;
+        let mut last_poll_ms = 0_u64;
+        let mut last_cb_ms = 0_u64;
+
+        // (1) Low IP read budget -> defers immediately (< 100 ms, 0 sleep, 0 /v1/fills calls).
+        let mut low_bucket = drained_ip_bucket(5, now_ms);
+        let t0 = std::time::Instant::now();
+        let ran_low = try_nonblocking_cost_breaker_eval(
+            &api,
+            &mut low_bucket,
+            &mut engine,
+            &mut oms,
+            &journal,
+            &mut seen,
+            &mut last_fill_us,
+            &mut last_poll_ms,
+            &mut last_cb_ms,
+            now_ms,
+        )
+        .await
+        .unwrap();
+        assert!(!ran_low);
+        assert!(t0.elapsed() < Duration::from_millis(100));
+        assert_eq!(last_cb_ms, 0);
+
+        // (2) Pending RH hedge -> defers immediately without polling /v1/fills.
+        let mut full_bucket = IpReadBucketGuard::default();
+        engine
+            .on_passive_fill_with_actual_fee(now_ms, OrderSide::Buy, None, 1.0, 100.0, Some(0.0))
+            .unwrap();
+        assert!(engine.pending_hedge_net_qty().abs() > 0.5);
+        let ran_pending = try_nonblocking_cost_breaker_eval(
+            &api,
+            &mut full_bucket,
+            &mut engine,
+            &mut oms,
+            &journal,
+            &mut seen,
+            &mut last_fill_us,
+            &mut last_poll_ms,
+            &mut last_cb_ms,
+            now_ms + 1,
+        )
+        .await
+        .unwrap();
+        assert!(!ran_pending);
+        assert_eq!(last_cb_ms, 0);
+
+        // Clear hedge and verify funded non-blocking eval reconciles Arcus fills cleanly.
+        let (arc_b, rh_b) = due_books(now_ms + 2);
+        let step = engine.on_book(now_ms + 2, arc_b, rh_b).unwrap();
+        let d = step.hedge_dispatch.unwrap();
+        engine
+            .on_hedge_complete(now_ms + 10, d.hedge_id, 1.0, 100.0, false)
+            .unwrap();
+        let ran_ok = try_nonblocking_cost_breaker_eval(
+            &api,
+            &mut full_bucket,
+            &mut engine,
+            &mut oms,
+            &journal,
+            &mut seen,
+            &mut last_fill_us,
+            &mut last_poll_ms,
+            &mut last_cb_ms,
+            now_ms + 20,
+        )
+        .await
+        .unwrap();
+        assert!(ran_ok);
+        assert!(last_cb_ms > 0);
+        assert!(!engine.metrics().rh_fees_reconciled);
         assert_eq!(
             engine.halt_reason(),
             Some(aleph_tx::strategy::arcus_rh_turnover::HaltReason::CostPerMillionBreached)

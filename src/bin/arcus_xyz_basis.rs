@@ -130,10 +130,14 @@ enum Command {
         config: PathBuf,
         env_path: PathBuf,
     },
+    ManualUnlock {
+        config: PathBuf,
+        reason: String,
+    },
 }
 
 fn parse_command(args: &[String]) -> Result<Command> {
-    let usage = "Usage: arcus_xyz_basis --check <config.toml> | --probe-public [--samples N] [--arcus-symbol S] [--hl-dex D] [--hl-coin C] | --shadow <config.toml> [--duration-secs N] | --canary-preflight <config.toml> --env <file> | --canary <config.toml> --env <file> --confirm-live-canary";
+    let usage = "Usage: arcus_xyz_basis --check <config.toml> | --probe-public [--samples N] [--arcus-symbol S] [--hl-dex D] [--hl-coin C] | --shadow <config.toml> [--duration-secs N] [--env <file>] | --canary-preflight <config.toml> --env <file> | --canary <config.toml> --env <file> --confirm-live-canary | --manual-unlock <config.toml> --reason <text>";
     let Some(first) = args.first().map(String::as_str) else {
         bail!("{usage}");
     };
@@ -237,6 +241,27 @@ fn parse_command(args: &[String]) -> Result<Command> {
             } else {
                 Ok(Command::CanaryPreflight { config, env_path })
             }
+        }
+        "--manual-unlock" => {
+            ensure!(args.len() >= 2, "{usage}");
+            let config = PathBuf::from(&args[1]);
+            let mut reason: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--reason" => {
+                        i += 1;
+                        reason = Some(args.get(i).context("missing --reason text")?.clone());
+                    }
+                    other => bail!("unknown flag {other}\n{usage}"),
+                }
+                i += 1;
+            }
+            let reason = reason
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .context("--reason <non-empty text> is required for --manual-unlock")?;
+            Ok(Command::ManualUnlock { config, reason })
         }
         _ => bail!("{usage}"),
     }
@@ -613,8 +638,27 @@ fn build_xyz_hedge_fill_record(
 /// Stateful shadow execution & risk-accounting state (persists `DailyLossGuard`,
 /// simulates fills with real 4-leg fee rates, enforces real cancel-lease state, and
 /// tracks periodic read-only live-position drift).
+fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut out = path.as_os_str().to_owned();
+    out.push(suffix);
+    PathBuf::from(out)
+}
+
+/// Isolate `--shadow` daily-loss persistence from live canary state and lock files.
+fn shadow_daily_loss_state_path(live_path: &Path) -> PathBuf {
+    append_path_suffix(live_path, ".shadow")
+}
+
+/// Derive a persistent sticky halt sibling when `halt_state_path` is unset in config.
+fn effective_halt_state_path(cfg: &ArcusXyzBasisConfig) -> PathBuf {
+    cfg.halt_state_path
+        .clone()
+        .unwrap_or_else(|| append_path_suffix(&cfg.daily_loss_state_path, ".halt.json"))
+}
+
 struct ShadowRunnerState {
     cfg: ArcusXyzBasisConfig,
+    _guard_lock: fs::File,
     engine: ArcusXyzBasisEngine,
     daily_loss: DailyLossGuard,
     arc_pnl: ArcusLegPnlTracker,
@@ -656,14 +700,18 @@ impl ShadowRunnerState {
             cfg.allocated_capital_usd * 0.5,
         );
         let _ = dyn_cap;
+        let shadow_daily_loss_path = shadow_daily_loss_state_path(&cfg.daily_loss_state_path);
+        let shadow_lock_path = append_path_suffix(&shadow_daily_loss_path, ".lock");
+        let _guard_lock = aleph_tx::strategy::arcus_xyz_basis::lock_state_file(&shadow_lock_path)?;
         let daily_loss = DailyLossGuard::open(
-            Some(cfg.daily_loss_state_path.clone()),
+            Some(shadow_daily_loss_path),
             cfg.daily_loss_limit_pct,
             cfg.allocated_capital_usd,
             utc_day_now(),
         )?;
         Ok(Self {
             cfg,
+            _guard_lock,
             engine,
             daily_loss,
             arc_pnl: ArcusLegPnlTracker::new(Decimal::ZERO, None),
@@ -2647,6 +2695,7 @@ async fn verify_and_mark_valuation(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn record_poll_error(
     consecutive_poll_errors: &mut u32,
     err: &anyhow::Error,
@@ -2655,6 +2704,7 @@ async fn record_poll_error(
     cfg: &ArcusXyzBasisConfig,
     journal: &BasisJournal,
     telemetry: Option<&TelemetrySink>,
+    halt_gate: Option<&mut PersistentHaltGate>,
 ) -> Result<()> {
     *consecutive_poll_errors = consecutive_poll_errors.saturating_add(1);
     eprintln!(
@@ -2668,6 +2718,12 @@ async fn record_poll_error(
         })
     );
     if *consecutive_poll_errors >= MAX_CONSECUTIVE_POLL_ERRORS {
+        if let Some(gate) = halt_gate {
+            let _ = gate.record_sticky_breach(
+                now_ms as i64,
+                format!("consecutive_poll_errors: {}", *consecutive_poll_errors),
+            );
+        }
         let _ = handle_canary_shutdown("consecutive_poll_errors", handles, cfg, journal, telemetry)
             .await;
         bail!(
@@ -2853,10 +2909,8 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
     let shutdown = registered_shutdown()?;
     tokio::pin!(shutdown);
     let journal = BasisJournal::open_and_check_restart(cfg.journal_path.clone())?;
-    let mut guard_lock_path = cfg.daily_loss_state_path.as_os_str().to_owned();
-    guard_lock_path.push(".lock");
-    let _guard_lock =
-        aleph_tx::strategy::arcus_xyz_basis::lock_state_file(Path::new(&guard_lock_path))?;
+    let guard_lock_path = append_path_suffix(&cfg.daily_loss_state_path, ".lock");
+    let _guard_lock = aleph_tx::strategy::arcus_xyz_basis::lock_state_file(&guard_lock_path)?;
     let handles = load_and_preflight(&cfg, env_path, true).await?;
     let binding = risk::StateBinding::check(&cfg, &handles.scopes)?;
     journal.append(&BasisJournalEvent::SessionStart {
@@ -2871,7 +2925,7 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
     let mut session_eq = basis.equity(handles.hl_equity, Decimal::ZERO)?.0;
     let session_start_equity = session_eq;
     let today = utc_day_now();
-    let mut halt_gate = PersistentHaltGate::open(cfg.halt_state_path.clone())?;
+    let mut halt_gate = PersistentHaltGate::open(Some(effective_halt_state_path(&cfg)))?;
     let init_ms = unix_ms()?;
     let mut daily_loss = DailyLossGuard::open(
         Some(cfg.daily_loss_state_path.clone()),
@@ -3101,6 +3155,10 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                             })
                         );
                         if consecutive_lease_errors >= MAX_CONSECUTIVE_LEASE_RECOVERY_FAILURES {
+                            let _ = halt_gate.record_sticky_breach(
+                                unix_ms().unwrap_or(0) as i64,
+                                format!("cancel_lease_exhausted: {consecutive_lease_errors} consecutive failures"),
+                            );
                             if let Some(prev_snap) = &last_arc_snap {
                                 emit_basis_snapshot(
                                     telemetry.as_ref(),
@@ -3158,6 +3216,10 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                 {
                     let lease_ok_now = !cfg.require_arcus_cancel_lease
                         || lease.allows_new_exposure(Instant::now());
+                    let _ = halt_gate.record_halt(
+                        eval_now_ms as i64,
+                        PersistentHaltGate::classify_error(&err_msg),
+                    );
                     return Err(halt_canary_on_budget(
                         venue.label(),
                         &handles,
@@ -3181,6 +3243,7 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                     &cfg,
                     &journal,
                     telemetry.as_ref(),
+                    Some(&mut halt_gate),
                 )
                 .await?;
                 tokio::select! {
@@ -3223,6 +3286,10 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
 
         let action = engine.on_books(eval_now_ms, &v.arc, &v.hl, v.hl_rx, &daily_loss, lease_ok);
         if let Some(reason) = engine.residual_blocked() {
+            let _ = halt_gate.record_sticky_breach(
+                eval_now_ms as i64,
+                format!("unhedgeable_residual_halt: {reason}"),
+            );
             eprintln!(
                 "{}",
                 json!({
@@ -3257,6 +3324,8 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
             &cfg.tail_risk,
         ) {
             Err(err) => {
+                let _ = halt_gate
+                    .record_sticky_breach(eval_now_ms as i64, format!("tail_risk_halt: {err}"));
                 eprintln!(
                     "{}",
                     json!({
@@ -3282,6 +3351,10 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                 .await);
             }
             Ok(assess) if assess.action == TailRiskAction::HaltAndFlatten => {
+                let _ = halt_gate.record_sticky_breach(
+                    eval_now_ms as i64,
+                    format!("tail_risk_halt: {:?}", assess.reasons),
+                );
                 eprintln!(
                     "{}",
                     json!({
@@ -3719,6 +3792,7 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                         &cfg,
                         &journal,
                         telemetry.as_ref(),
+                        Some(&mut halt_gate),
                     )
                     .await?;
                     tokio::select! {
@@ -4812,7 +4886,33 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::CanaryLive { config, env_path } => run_canary_live(&config, &env_path).await,
+        Command::ManualUnlock { config, reason } => run_manual_unlock(&config, &reason),
     }
+}
+
+fn run_manual_unlock(config_path: &Path, reason: &str) -> Result<()> {
+    let cfg = load_config(config_path)?;
+    let halt_path = effective_halt_state_path(&cfg);
+    let mut gate = PersistentHaltGate::open(Some(halt_path.clone()))?;
+    gate.manual_unlock()?;
+    eprintln!(
+        "{}",
+        json!({
+            "mode": "operator",
+            "event": "manual_unlock",
+            "halt_state_path": halt_path.display().to_string(),
+            "reason": reason,
+        })
+    );
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "status": "unlocked",
+            "halt_state_path": halt_path.display().to_string(),
+            "reason": reason,
+        }))?
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5990,7 +6090,10 @@ mod tests {
         );
         assert_eq!(shadow.simulated_fills, 1);
         assert!(shadow.sim_inv_arc > Decimal::ZERO);
-        assert!(cfg.daily_loss_state_path.exists());
+        assert!(!cfg.daily_loss_state_path.exists());
+        let shadow_dl = shadow_daily_loss_state_path(&cfg.daily_loss_state_path);
+        assert!(shadow_dl.exists());
+        assert!(append_path_suffix(&shadow_dl, ".lock").exists());
 
         // Periodic read-only live reconciliation detects position drift cleanly.
         let drift = shadow.reconcile_live_positions_readonly(10_700, Decimal::ZERO, Decimal::ZERO);
@@ -6342,12 +6445,14 @@ mod tests {
         let mut reopened_b = PersistentHaltGate::open(Some(halt_dl.clone())).unwrap();
         assert!(reopened_b.can_resume(999_999_999).is_err());
 
-        // Case C: MTM stop loss breach writes sticky manual-unlock halt.
+        // Case C: MTM stop loss breach (when opted in) writes sticky manual-unlock halt.
         let halt_mtm = root.join("halt-mtm.json");
         cfg.allocated_capital_usd = 1_000.0;
+        cfg.max_mtm_equity_drawdown_pct = 0.03;
         cfg.halt_state_path = Some(halt_mtm.clone());
         let mut eng_c = ArcusXyzBasisEngine::new(cfg.clone()).unwrap();
         let mut gate_c = PersistentHaltGate::open(Some(halt_mtm.clone())).unwrap();
+        assert!(!eng_c.update_mtm_equity(1_000.0));
         assert!(eng_c.update_mtm_equity(940.0));
         gate_c
             .record_sticky_breach(70_000, "mtm_equity_stop_loss")
@@ -6360,6 +6465,119 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&cap_path, fs::Permissions::from_mode(0o644));
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shadow_daily_loss_isolation_and_default_halt_path_persist_across_restarts() {
+        let root = std::env::temp_dir().join(format!(
+            "arcus_xyz_shadow_halt_isolation_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let mut cfg: ArcusXyzBasisConfig =
+            toml::from_str(include_str!("../../config.arcus_xyz_basis.example.toml")).unwrap();
+        cfg.daily_loss_state_path = root.join("live-daily-loss.json");
+        cfg.journal_path = root.join("live-journal.jsonl");
+        cfg.halt_state_path = None;
+        cfg.allocated_capital_usd = 1_000.0;
+
+        // Shadow must isolate its daily-loss state & lock without creating or locking live paths.
+        let shadow =
+            ShadowRunnerState::open_with_constraints(cfg.clone(), VenueOrderConstraints::default())
+                .unwrap();
+        assert!(!cfg.daily_loss_state_path.exists());
+        let live_lock_path = append_path_suffix(&cfg.daily_loss_state_path, ".lock");
+        assert!(!live_lock_path.exists());
+        let shadow_dl = shadow_daily_loss_state_path(&cfg.daily_loss_state_path);
+        assert!(shadow_dl.exists());
+        assert!(append_path_suffix(&shadow_dl, ".lock").exists());
+        assert!(
+            ShadowRunnerState::open_with_constraints(
+                cfg.clone(),
+                VenueOrderConstraints::default(),
+            )
+            .is_err()
+        );
+        let live_lock =
+            aleph_tx::strategy::arcus_xyz_basis::lock_state_file(&live_lock_path).unwrap();
+        drop(shadow);
+        drop(live_lock);
+
+        // When halt_state_path is None, canary derives a persistent sibling and stays halted on restart.
+        let derived_halt = effective_halt_state_path(&cfg);
+        assert_eq!(derived_halt, root.join("live-daily-loss.json.halt.json"));
+        let mut dl =
+            DailyLossGuard::open(Some(cfg.daily_loss_state_path.clone()), 0.05, 1_000.0, 1)
+                .unwrap();
+        let mut gate = PersistentHaltGate::open(Some(derived_halt.clone())).unwrap();
+        assert!(enforce_rts6_startup_gates(&cfg, &mut dl, &mut gate, 900.0, 1, 60_000).is_err());
+        assert!(derived_halt.exists());
+
+        let mut reopened = PersistentHaltGate::open(Some(derived_halt)).unwrap();
+        assert!(reopened.can_resume(999_999_999).is_err());
+        reopened.manual_unlock().unwrap();
+        assert!(reopened.can_resume(999_999_999).is_ok());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn manual_unlock_cli_parses_and_clears_sticky_halt_across_restart() {
+        let parsed = parse_command(&[
+            "--manual-unlock".into(),
+            "cfg.toml".into(),
+            "--reason".into(),
+            "operator checked positions".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed,
+            Command::ManualUnlock {
+                config: PathBuf::from("cfg.toml"),
+                reason: "operator checked positions".into(),
+            }
+        );
+        assert!(parse_command(&["--manual-unlock".into(), "cfg.toml".into()]).is_err());
+        assert!(
+            parse_command(&[
+                "--manual-unlock".into(),
+                "cfg.toml".into(),
+                "--reason".into(),
+                "   ".into(),
+            ])
+            .is_err()
+        );
+
+        let root =
+            std::env::temp_dir().join(format!("arcus_xyz_manual_unlock_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let mut cfg: ArcusXyzBasisConfig =
+            toml::from_str(include_str!("../../config.arcus_xyz_basis.example.toml")).unwrap();
+        cfg.daily_loss_state_path = root.join("daily-loss.json");
+        cfg.journal_path = root.join("journal.jsonl");
+        cfg.halt_state_path = None;
+        let cfg_path = root.join("test.toml");
+        fs::write(&cfg_path, toml::to_string(&cfg).unwrap()).unwrap();
+
+        let halt_path = effective_halt_state_path(&cfg);
+        let mut gate = PersistentHaltGate::open(Some(halt_path.clone())).unwrap();
+        gate.record_sticky_breach(123_456, "tail_risk_halt: test")
+            .unwrap();
+        drop(gate);
+
+        let mut blocked = PersistentHaltGate::open(Some(halt_path.clone())).unwrap();
+        assert!(blocked.can_resume(999_999_999).is_err());
+        drop(blocked);
+
+        run_manual_unlock(&cfg_path, "verified flat").unwrap();
+
+        let mut unlocked = PersistentHaltGate::open(Some(halt_path)).unwrap();
+        assert!(unlocked.can_resume(999_999_999).is_ok());
+
         fs::remove_dir_all(root).unwrap();
     }
 }

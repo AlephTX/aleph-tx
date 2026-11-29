@@ -2,11 +2,9 @@
 Description=AlephTX Arcus <-> Hyperliquid HIP-3 basis strategy (manual start)
 Wants=network-online.target
 After=network-online.target
+OnFailure=aleph-tx-alert@%n.service
 ConditionPathExists=/etc/aleph-tx/arcus_xyz_basis.toml
 ConditionPathExists=/etc/aleph-tx/arcus_xyz_basis.env
-StartLimitIntervalSec=120
-StartLimitBurst=5
-OnFailure=aleph-tx-alert@%n.service
 
 [Service]
 User=aleph-tx-trader
@@ -20,8 +18,6 @@ ReadWritePaths=/var/lib/aleph-tx-telemetry
 ExecStartPre=/opt/aleph-tx/current/bin/arcus_xyz_basis --check /etc/aleph-tx/arcus_xyz_basis.toml
 ExecStartPre=/opt/aleph-tx/current/bin/arcus_xyz_basis --canary-preflight /etc/aleph-tx/arcus_xyz_basis.toml --env /etc/aleph-tx/arcus_xyz_basis.env
 ExecStart=/opt/aleph-tx/current/bin/arcus_xyz_basis --canary /etc/aleph-tx/arcus_xyz_basis.toml --env /etc/aleph-tx/arcus_xyz_basis.env --confirm-live-canary
-Restart=on-failure
-RestartSec=5
 KillMode=mixed
 TimeoutStopSec=45
 NoNewPrivileges=true

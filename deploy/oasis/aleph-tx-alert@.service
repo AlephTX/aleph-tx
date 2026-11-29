@@ -1,0 +1,14 @@
+[Unit]
+Description=AlephTX systemd unit failure alert (%i)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=aleph-tx
+Group=aleph-tx
+EnvironmentFile=-/etc/aleph-tx/monitor.env
+ExecStart=/usr/bin/python3 -E -S -B /opt/aleph-tx/current/alerts.py --notify-unit-failure %i
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true

@@ -45,6 +45,7 @@ fi
 for unit in feeder monitor live arcus-xyz flywheel; do
   sudo -n install -m 0644 "deploy/oasis/aleph-tx-$unit.service" /etc/systemd/system/
 done
+sudo -n install -m 0644 deploy/oasis/aleph-tx-alert@.service /etc/systemd/system/
 sudo -n install -m 0644 deploy/oasis/aleph-tx-flywheel.timer /etc/systemd/system/
 for stream in crypto rwa bulk; do
   sudo -n install -m 0644 "deploy/oasis/aleph-perp-capture-$stream.service" /etc/systemd/system/

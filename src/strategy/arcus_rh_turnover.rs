@@ -961,6 +961,7 @@ pub struct EngineMetricsSnapshot {
     pub consecutive_hedge_failures: u32,
     pub realized_spread_pnl_usd: f64,
     pub fees_usd: f64,
+    pub rh_fees_reconciled: bool,
     pub fx_drag_usd: f64,
     pub realized_cash_pnl_usd: f64,
     pub unrealized_pnl_usd: f64,
@@ -1042,6 +1043,7 @@ pub struct ArcusRhTurnoverEngine {
     live_execution_mode: bool,
     reconciled_arcus_volume_usd: f64,
     reconciled_fees_usd: f64,
+    rh_fees_reconciled: bool,
     last_cost_breaker_eval_ms: Option<u64>,
     last_cost_per_m_reconciled_usd: Option<f64>,
 
@@ -1099,6 +1101,7 @@ impl ArcusRhTurnoverEngine {
             live_execution_mode: false,
             reconciled_arcus_volume_usd: 0.0,
             reconciled_fees_usd: 0.0,
+            rh_fees_reconciled: false,
             last_cost_breaker_eval_ms: None,
             last_cost_per_m_reconciled_usd: None,
             last_bbo_change_ms: 0,
@@ -1167,22 +1170,36 @@ impl ArcusRhTurnoverEngine {
     }
 
     /// Recalculate `$/M` cost from real reconciled exchange fills (invoked every `60 s`
-    /// alongside `mandatory_fills_backfill`) and trip `CostPerMillionBreached` if over cap.
-    pub fn evaluate_reconciled_cost_breaker(
+    /// non-blockingly) and trip `CostPerMillionBreached` if over cap.
+    /// When `reconciled_rh_fees_usd` is `None`, configured `self.rh_fees_usd` is used and
+    /// `metrics().rh_fees_reconciled` remains `false`.
+    pub fn evaluate_reconciled_cost_breaker_with_rh(
         &mut self,
         now_ms: u64,
         reconciled_arcus_volume_usd: f64,
         reconciled_arcus_fees_usd: f64,
+        reconciled_rh_fees_usd: Option<f64>,
     ) -> Result<Option<f64>> {
         self.check_monotonic_clock(now_ms)?;
         ensure!(
             reconciled_arcus_volume_usd.is_finite()
                 && reconciled_arcus_volume_usd >= 0.0
-                && reconciled_arcus_fees_usd.is_finite(),
+                && reconciled_arcus_fees_usd.is_finite()
+                && reconciled_rh_fees_usd.is_none_or(|v| v.is_finite()),
             "reconciled cost inputs must be finite and volume >= 0"
         );
         self.reconciled_arcus_volume_usd = reconciled_arcus_volume_usd;
-        self.reconciled_fees_usd = reconciled_arcus_fees_usd + self.rh_fees_usd;
+        let rh_fee = match reconciled_rh_fees_usd {
+            Some(v) => {
+                self.rh_fees_reconciled = true;
+                v
+            }
+            None => {
+                self.rh_fees_reconciled = false;
+                self.rh_fees_usd
+            }
+        };
+        self.reconciled_fees_usd = reconciled_arcus_fees_usd + rh_fee;
         self.last_cost_breaker_eval_ms = Some(now_ms);
         let realized_cash =
             self.realized_spread_pnl_usd - self.reconciled_fees_usd - self.fx_drag_usd;
@@ -1199,6 +1216,20 @@ impl ArcusRhTurnoverEngine {
             self.last_cost_per_m_reconciled_usd = None;
             Ok(None)
         }
+    }
+
+    pub fn evaluate_reconciled_cost_breaker(
+        &mut self,
+        now_ms: u64,
+        reconciled_arcus_volume_usd: f64,
+        reconciled_arcus_fees_usd: f64,
+    ) -> Result<Option<f64>> {
+        self.evaluate_reconciled_cost_breaker_with_rh(
+            now_ms,
+            reconciled_arcus_volume_usd,
+            reconciled_arcus_fees_usd,
+            None,
+        )
     }
 
     #[inline]
@@ -2201,6 +2232,7 @@ impl ArcusRhTurnoverEngine {
             consecutive_hedge_failures: self.consecutive_hedge_failures,
             realized_spread_pnl_usd: self.realized_spread_pnl_usd,
             fees_usd: self.fees_usd,
+            rh_fees_reconciled: self.rh_fees_reconciled,
             fx_drag_usd: self.fx_drag_usd,
             realized_cash_pnl_usd: realized_cash,
             unrealized_pnl_usd: self.unrealized_pnl_usd(),

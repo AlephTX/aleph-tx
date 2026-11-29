@@ -386,7 +386,6 @@ impl PersistentHaltGate {
     }
 
     /// Explicit operator unlock (never called automatically by runtime).
-    #[allow(dead_code)]
     pub(super) fn manual_unlock(&mut self) -> Result<()> {
         self.sticky_reason = None;
         if let Some(ref path) = self.state_path
@@ -535,7 +534,11 @@ mod tests {
             toml::from_str(include_str!("../../../config.arcus_xyz_basis.example.toml")).unwrap();
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         cfg.daily_loss_state_path = root.join("guard");
-        // Default RWA level_0 taker is 2.25 bp (0.000225), NOT the erroneous 5.0 bp (0.0005).
+        // Example profile (`ANT-USD`) specifies 1.12 bp (0.000112); overriding to RWA level_0
+        // taker 2.25 bp (0.000225) confirms neither uses the erroneous 5.0 bp (0.0005).
+        assert!((cfg.arcus_fee_rate(false) - 0.000112).abs() < 1e-12);
+        cfg.arcus_entry_fee_bps = 2.25;
+        cfg.arcus_exit_fee_bps = 2.25;
         assert!((cfg.arcus_fee_rate(false) - 0.000225).abs() < 1e-12);
         assert!((cfg.hl_fee_rate(false) - 0.00009).abs() < 1e-12);
 

@@ -126,7 +126,10 @@ fn default_hl_exit_fee_bps() -> f64 {
     0.9
 }
 fn default_take_fraction() -> f64 {
-    0.5
+    1.0
+}
+fn default_residual_policy() -> ResidualRecoveryPolicy {
+    ResidualRecoveryPolicy::PreferHedgeVenue
 }
 fn default_equity_weight() -> f64 {
     1.0
@@ -135,7 +138,7 @@ fn default_leverage() -> f64 {
     1.0
 }
 fn default_max_mtm_drawdown_pct() -> f64 {
-    0.03
+    0.0
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -278,8 +281,8 @@ pub struct ArcusXyzBasisConfig {
     /// Fraction of fee-filtered profitable L2 depth to consume per entry (`(0.0, 1.0]`, default `0.5`).
     #[serde(default = "default_take_fraction")]
     pub take_fraction: f64,
-    /// Residual / ADL recovery policy for the unified basis engine.
-    #[serde(default)]
+    /// Residual / ADL recovery policy for the unified basis engine (`PreferHedgeVenue` by default).
+    #[serde(default = "default_residual_policy")]
     pub residual_policy: ResidualRecoveryPolicy,
     /// Optional entry hurdle surcharge proportional to simultaneous top-of-book spread sum (`>= 0.0`).
     #[serde(default)]
@@ -1075,13 +1078,6 @@ impl ArcusXyzBasisEngine {
         let slow_band = crate::strategy::slow_band::SlowBandTracker::new(config.slow_band.clone());
         let scan_gates =
             crate::strategy::scan_gates::ScanGateEvaluator::new(config.scan_gates.clone());
-        let mtm_stop = (config.allocated_capital_usd > 0.0).then(|| {
-            crate::strategy::slow_band::MtmEquityStopLoss::new(
-                config.allocated_capital_usd,
-                config.max_mtm_equity_drawdown_pct,
-                0.0,
-            )
-        });
         Ok(Self {
             config,
             constraints,
@@ -1090,7 +1086,7 @@ impl ArcusXyzBasisEngine {
             scan_gates,
             lot_book: crate::strategy::lots::LotBook::default(),
             corp_action: None,
-            mtm_stop,
+            mtm_stop: None,
             dynamic_max_notional_override_usd: None,
             counters: BasisEngineCounters::default(),
         })
@@ -1138,9 +1134,14 @@ impl ArcusXyzBasisEngine {
     }
 
     pub fn update_mtm_equity(&mut self, total_mtm_equity_usd: f64) -> bool {
+        if !(self.config.max_mtm_equity_drawdown_pct.is_finite()
+            && self.config.max_mtm_equity_drawdown_pct > 0.0)
+        {
+            return false;
+        }
         let stop = self.mtm_stop.get_or_insert_with(|| {
             crate::strategy::slow_band::MtmEquityStopLoss::new(
-                self.config.allocated_capital_usd.max(total_mtm_equity_usd),
+                total_mtm_equity_usd,
                 self.config.max_mtm_equity_drawdown_pct,
                 0.0,
             )
@@ -2658,7 +2659,7 @@ mod tests {
             hl_exit_fee_bps: default_hl_exit_fee_bps(),
             fee_rebate_bps: 0.0,
             take_fraction: default_take_fraction(),
-            residual_policy: ResidualRecoveryPolicy::PreferReduceOnlySurvivingLeg,
+            residual_policy: default_residual_policy(),
             spread_cost_entry_coeff: 0.0,
             funding_settlement: FundingSettlementConfig::default(),
             latency_budget: LatencyBudgetConfig::default(),
@@ -2937,6 +2938,7 @@ mod tests {
     fn unhedged_residual_prioritizes_visible_depth_xyz_hedge() {
         let mut cfg = test_config();
         cfg.persist_ms = 0;
+        cfg.take_fraction = 0.5;
         cfg.residual_policy = ResidualRecoveryPolicy::PreferHedgeVenue;
         let mut engine = ArcusXyzBasisEngine::new(cfg).unwrap();
         let guard = DailyLossGuard::open(None, 0.05, 1_000.0, 100).unwrap();
@@ -3967,6 +3969,7 @@ mod tests {
     fn engine_enforces_hl_min_notional_arcus_min_notional_and_unhedgeable_residual_halt() {
         let mut cfg = test_config();
         cfg.persist_ms = 0;
+        cfg.take_fraction = 0.5;
         cfg.residual_policy = ResidualRecoveryPolicy::PreferHedgeVenue;
         let mut engine = ArcusXyzBasisEngine::new(cfg).unwrap();
         engine.set_constraints(VenueOrderConstraints {
@@ -4708,6 +4711,8 @@ mod tests {
         let mut cfg = test_config();
         cfg.persist_ms = 0;
         cfg.spread_cost_entry_coeff = 0.5;
+        cfg.take_fraction = 0.5;
+        cfg.residual_policy = ResidualRecoveryPolicy::PreferReduceOnlySurvivingLeg;
         let constraints = VenueOrderConstraints {
             arcus_step_size: dec("0.01"),
             arcus_min_order_size: dec("0.01"),
@@ -4892,7 +4897,8 @@ mod tests {
             "{exit_act:?}"
         );
 
-        // MTM equity stop loss trips HaltAndFlatten when positioned.
+        // MTM equity stop loss (when opted in) anchors to session-start equity and trips HaltAndFlatten on drawdown.
+        assert!(!engine.update_mtm_equity(1_000.0));
         assert!(engine.update_mtm_equity(940.0));
         let stop_act = engine.on_books(
             tp + 100,
@@ -4980,5 +4986,49 @@ mod tests {
             matches!(exit_act, BasisAction::ExitPairIoc { .. }),
             "{exit_act:?}"
         );
+    }
+
+    #[test]
+    fn safe_opt_in_defaults_preserve_prefer_hedge_take_all_and_session_mtm_anchor() {
+        let minimal_toml = r#"
+network = "mainnet"
+arcus_symbol = "ANT-USD"
+hl_dex = "xyz"
+hl_coin = "xyz:ANT"
+entry_bp = 10.0
+max_entry_bp = 35.0
+persist_ms = 100
+clip_usd = 50.0
+max_notional_usd = 100.0
+max_hold_ms = 7200000
+max_arcus_book_age_ms = 250
+max_hl_book_age_ms = 5000
+allocated_capital_usd = 500.0
+daily_loss_limit_pct = 0.05
+canary_max_order_usd = 50.0
+canary_max_total_notional_usd = 100.0
+poll_interval_ms = 100
+journal_path = "state/j.ndjson"
+daily_loss_state_path = "state/d.json"
+"#;
+        let mut cfg: ArcusXyzBasisConfig = toml::from_str(minimal_toml).unwrap();
+        assert_eq!(
+            cfg.residual_policy,
+            ResidualRecoveryPolicy::PreferHedgeVenue
+        );
+        assert!((cfg.take_fraction - 1.0).abs() < 1e-12);
+        assert!((cfg.max_mtm_equity_drawdown_pct - 0.0).abs() < 1e-12);
+
+        // Default MTM stop is disabled (opt-in only).
+        let mut default_eng = ArcusXyzBasisEngine::new(cfg.clone()).unwrap();
+        assert!(!default_eng.update_mtm_equity(480.0));
+        assert!(!default_eng.update_mtm_equity(300.0));
+
+        // Opted-in MTM stop anchors to session-start equity (480.0), not historical allocated_capital_usd (500.0).
+        cfg.max_mtm_equity_drawdown_pct = 0.03;
+        let mut opted_eng = ArcusXyzBasisEngine::new(cfg).unwrap();
+        assert!(!opted_eng.update_mtm_equity(480.0));
+        assert!(!opted_eng.update_mtm_equity(470.0));
+        assert!(opted_eng.update_mtm_equity(464.0));
     }
 }
