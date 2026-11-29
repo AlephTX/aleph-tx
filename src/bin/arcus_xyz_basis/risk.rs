@@ -290,6 +290,11 @@ struct StickyHaltRecord {
     halted_at_ms: i64,
     reason: String,
     unlocked: bool,
+    /// Operator unlock audit trail; absent on halt records and on pre-audit files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unlocked_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unlock_reason: Option<String>,
 }
 
 /// Sticky RTS 6 halt gate persisting manual-unlock halts across restarts while allowing
@@ -298,12 +303,14 @@ struct StickyHaltRecord {
 pub(super) struct PersistentHaltGate {
     state_path: Option<std::path::PathBuf>,
     sticky_reason: Option<String>,
+    sticky_halted_at_ms: Option<i64>,
     transient_resume_at_ms: Option<i64>,
 }
 
 impl PersistentHaltGate {
     pub(super) fn open(state_path: Option<std::path::PathBuf>) -> Result<Self> {
         let mut sticky_reason = None;
+        let mut sticky_halted_at_ms = None;
         if let Some(ref path) = state_path
             && path.exists()
         {
@@ -313,11 +320,13 @@ impl PersistentHaltGate {
                 .with_context(|| format!("corrupt halt state {}", path.display()))?;
             if !rec.unlocked {
                 sticky_reason = Some(rec.reason);
+                sticky_halted_at_ms = Some(rec.halted_at_ms);
             }
         }
         Ok(Self {
             state_path,
             sticky_reason,
+            sticky_halted_at_ms,
             transient_resume_at_ms: None,
         })
     }
@@ -355,6 +364,7 @@ impl PersistentHaltGate {
             }
             HaltClassification::ManualUnlockRequired { reason } => {
                 self.sticky_reason = Some(reason.clone());
+                self.sticky_halted_at_ms = Some(now_ms);
                 if let Some(ref path) = self.state_path {
                     if let Some(parent) = path.parent() {
                         fs::create_dir_all(parent)?;
@@ -363,6 +373,8 @@ impl PersistentHaltGate {
                         halted_at_ms: now_ms,
                         reason,
                         unlocked: false,
+                        unlocked_at_ms: None,
+                        unlock_reason: None,
                     };
                     fs::write(path, serde_json::to_string_pretty(&rec)?)?;
                 }
@@ -385,16 +397,25 @@ impl PersistentHaltGate {
         Ok(())
     }
 
-    /// Explicit operator unlock (never called automatically by runtime).
-    pub(super) fn manual_unlock(&mut self) -> Result<()> {
-        self.sticky_reason = None;
+    /// Active sticky halt reason, if any (read-only, for operator output).
+    pub(super) fn sticky_reason(&self) -> Option<&str> {
+        self.sticky_reason.as_deref()
+    }
+
+    /// Explicit operator unlock (never called automatically by runtime). Keeps the original
+    /// halt time and reason and records when and why the operator unlocked it.
+    pub(super) fn manual_unlock(&mut self, now_ms: i64, operator_reason: &str) -> Result<()> {
+        let prior_reason = self.sticky_reason.take();
+        let prior_halted_at_ms = self.sticky_halted_at_ms.take();
         if let Some(ref path) = self.state_path
             && path.exists()
         {
             let rec = StickyHaltRecord {
-                halted_at_ms: 0,
-                reason: "operator_unlocked".to_string(),
+                halted_at_ms: prior_halted_at_ms.unwrap_or(0),
+                reason: prior_reason.unwrap_or_else(|| "no_active_sticky_halt".to_string()),
                 unlocked: true,
+                unlocked_at_ms: Some(now_ms),
+                unlock_reason: Some(operator_reason.to_string()),
             };
             fs::write(path, serde_json::to_string_pretty(&rec)?)?;
         }
@@ -412,6 +433,94 @@ impl PersistentHaltGate {
                 reason: reason.into(),
             },
         )
+    }
+}
+
+/// Persisted opted-in MTM equity stop (`<daily_loss_state_path>.mtm.json`) so its anchor and
+/// peak survive restarts; otherwise each restart would re-anchor at the current equity and
+/// drawdown across restarts would never accumulate.
+pub(super) struct MtmStopStore {
+    path: PathBuf,
+    last_written: Option<(u64, bool)>,
+}
+
+impl MtmStopStore {
+    pub fn path_for(cfg: &ArcusXyzBasisConfig) -> PathBuf {
+        let mut path = cfg.daily_loss_state_path.as_os_str().to_owned();
+        path.push(".mtm.json");
+        path.into()
+    }
+
+    pub fn open(cfg: &ArcusXyzBasisConfig) -> Self {
+        Self {
+            path: Self::path_for(cfg),
+            last_written: None,
+        }
+    }
+
+    pub fn load(&mut self) -> Result<Option<aleph_tx::strategy::slow_band::MtmEquityStopLoss>> {
+        match fs::read(&self.path) {
+            Ok(bytes) => {
+                let stop: aleph_tx::strategy::slow_band::MtmEquityStopLoss =
+                    serde_json::from_slice(&bytes).with_context(|| {
+                        format!("corrupt MTM stop state {}", self.path.display())
+                    })?;
+                ensure!(
+                    stop.start_equity_usd.is_finite()
+                        && stop.peak_equity_usd.is_finite()
+                        && stop.peak_equity_usd >= stop.start_equity_usd,
+                    "invalid MTM stop state {}",
+                    self.path.display()
+                );
+                self.last_written = Some((stop.peak_equity_usd.to_bits(), stop.breached));
+                Ok(Some(stop))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Atomically persist when the peak or breach flag changed since the last write.
+    pub fn persist_if_changed(
+        &mut self,
+        stop: &aleph_tx::strategy::slow_band::MtmEquityStopLoss,
+    ) -> Result<()> {
+        let key = (stop.peak_equity_usd.to_bits(), stop.breached);
+        if self.last_written == Some(key) {
+            return Ok(());
+        }
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)?;
+        let tmp = parent.join(format!(".mtm-{}", uuid::Uuid::new_v4()));
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&tmp)?;
+        file.write_all(&serde_json::to_vec(stop)?)?;
+        file.sync_all()?;
+        fs::rename(tmp, &self.path)?;
+        File::open(parent)?.sync_all()?;
+        self.last_written = Some(key);
+        Ok(())
+    }
+
+    /// Move the persisted stop aside on operator unlock so the next session re-anchors; the
+    /// archived file keeps the prior anchor, peak and breach as evidence.
+    pub fn archive_on_unlock(cfg: &ArcusXyzBasisConfig, now_ms: i64) -> Result<Option<PathBuf>> {
+        let path = Self::path_for(cfg);
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let mut archived = path.as_os_str().to_owned();
+        archived.push(format!(".unlocked-{now_ms}"));
+        let archived = PathBuf::from(archived);
+        fs::rename(&path, &archived)?;
+        Ok(Some(archived))
     }
 }
 
@@ -633,7 +742,7 @@ mod tests {
         // Simulated restart reloads sticky halt and refuses auto-resume
         let mut reopened = PersistentHaltGate::open(Some(halt_path.clone())).unwrap();
         assert!(reopened.can_resume(99_999_999).is_err());
-        reopened.manual_unlock().unwrap();
+        reopened.manual_unlock(100_000_001, "test unlock").unwrap();
         assert!(reopened.can_resume(100_000_000).is_ok());
 
         #[cfg(unix)]

@@ -1012,6 +1012,7 @@ async fn run_canary_preflight(config_path: &Path, env_path: &Path) -> Result<()>
         .into_iter()
         .find(|a| a.index == rh_account_idx)
         .context("Lighter-RH account missing from /api/v1/account")?;
+    ensure_rh_standard_account(rh_acct.account_type, &cfg)?;
     let rh_pos: f64 = rh_acct
         .positions
         .iter()
@@ -1273,6 +1274,28 @@ struct RhAccountSnap {
     position: f64,
     transaction_time: Option<u64>,
     equity_usd: Option<f64>,
+    /// Lighter `account_type` from `/api/v1/account` (only read with equity); `0` is Standard.
+    account_type: Option<i64>,
+}
+
+/// Lighter Standard (`account_type = 0`) is the only tier whose fees (0/0 bp) and limits
+/// (60 req/min, 300 ms taker bump) match the live RH cost model and `LighterStandardBudget`.
+/// RH fills carry no per-fill fee in this binary's REST path, so the cost breaker books RH fees
+/// at `rh_taker_fee_bps`; that estimate is only sound when the account tier is verified.
+fn ensure_rh_standard_account(
+    account_type: Option<i64>,
+    cfg: &ArcusRhTurnoverConfig,
+) -> Result<()> {
+    match account_type {
+        Some(0) => Ok(()),
+        Some(other) => bail!(
+            "Lighter-RH account_type={other} is not Standard (0); rh_taker_fee_bps={} and the 60 req/min budget assume Standard",
+            cfg.rh_taker_fee_bps
+        ),
+        None => bail!(
+            "Lighter-RH account_type missing from /api/v1/account; cannot verify the Standard fee tier"
+        ),
+    }
 }
 
 #[async_trait]
@@ -1570,16 +1593,17 @@ impl CanaryVenueApi for LiveVenueApi {
 
     async fn rh_position_and_equity(&self, include_equity: bool) -> Result<RhAccountSnap> {
         let ev = self.lighter_trading.position_evidence().await?;
-        let equity_usd = if include_equity {
+        let (equity_usd, account_type) = if include_equity {
             let entry = self.fetch_rh_account_entry().await?;
-            Some(parse_rh_equity(&entry)?)
+            (Some(parse_rh_equity(&entry)?), entry.account_type)
         } else {
-            None
+            (None, None)
         };
         Ok(RhAccountSnap {
             position: ev.position.to_f64().unwrap_or(0.0),
             transaction_time: ev.transaction_time,
             equity_usd,
+            account_type,
         })
     }
 
@@ -3399,6 +3423,7 @@ async fn run_canary_live_inner(
         inv_arc.abs() <= 1e-9 && inv_rh.abs() <= 1e-9,
         "refusing live canary startup with non-flat position (arcus={inv_arc}, rh={inv_rh})"
     );
+    ensure_rh_standard_account(rh_start_snap.account_type, cfg)?;
     let rh_start_eq = rh_start_snap
         .equity_usd
         .context("missing starting Lighter-RH equity")?;
@@ -3737,6 +3762,15 @@ async fn run_canary_live_inner(
                     loop_now_ms,
                 )
                 .await?;
+            }
+            // Deferrals never advance `last_cost_breaker_eval_ms`, so a hedge backlog or a
+            // starved IP budget cannot keep the canary trading without a measured `$/M`.
+            if engine.enforce_cost_breaker_freshness(loop_now_ms, last_cost_breaker_eval_ms) {
+                bail!(
+                    "halted live canary: no reconciled $/M evaluation for {} ms (max_cost_breaker_stale_ms={})",
+                    loop_now_ms.saturating_sub(last_cost_breaker_eval_ms),
+                    cfg.max_cost_breaker_stale_ms
+                );
             }
 
             // Mandatory dual-leg SHM BBO (zero REST BBO fallback).
@@ -4435,6 +4469,8 @@ mod tests {
 
     #[derive(Debug, Default)]
     struct FakeVenueState {
+        /// Overrides the fake `/api/v1/account` `account_type` (default Standard `0`).
+        rh_account_type: Option<serde_json::Value>,
         arcus_equity: f64,
         rh_equity: f64,
         arcus_pos: f64,
@@ -4704,6 +4740,7 @@ mod tests {
                                         "code": 200,
                                         "accounts": [{
                                             "index": 1,
+                                            "account_type": s.rh_account_type.clone().unwrap_or(json!(0)),
                                             "collateral": s.rh_equity.to_string(),
                                             "total_asset_value": s.rh_equity.to_string(),
                                             "transaction_time": s.rh_tx_time,
@@ -5154,15 +5191,16 @@ mod tests {
                 .find(|p| p.market_id == 15)
                 .map(|p| p.position.parse::<f64>().unwrap_or(0.0) * f64::from(p.sign))
                 .unwrap_or(0.0);
-            let equity_usd = if include_equity {
-                Some(parse_rh_equity(&acct)?)
+            let (equity_usd, account_type) = if include_equity {
+                (Some(parse_rh_equity(&acct)?), acct.account_type)
             } else {
-                None
+                (None, None)
             };
             Ok(RhAccountSnap {
                 position: pos,
                 transaction_time: (acct.transaction_time > 0).then_some(acct.transaction_time),
                 equity_usd,
+                account_type,
             })
         }
 
@@ -9004,6 +9042,88 @@ mod tests {
             engine.halt_reason(),
             Some(aleph_tx::strategy::arcus_rh_turnover::HaltReason::CostPerMillionBreached)
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_startup_refuses_non_standard_or_unknown_rh_account_type() {
+        for (label, account_type) in [("premium", json!(1)), ("missing", serde_json::Value::Null)] {
+            let dir = test_dir(&format!("rh_account_type_{label}"));
+            let shm_path = dir.join("bbo.shm");
+            let now_ns = u64::try_from(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+            )
+            .unwrap();
+            write_test_shm_file(
+                &shm_path,
+                1005,
+                7,
+                8,
+                Some((99.98, 100.02, 5.0, 5.0, now_ns)),
+                Some((99.99, 100.01, 5.0, 5.0, now_ns)),
+            );
+            let cfg = base_live_test_cfg(&dir, &shm_path);
+            let server = spawn_fake_venue(FakeVenueState {
+                rh_account_type: Some(account_type),
+                arcus_equity: 250.0,
+                rh_equity: 250.0,
+                rh_tx_time: 100,
+                ..Default::default()
+            })
+            .await;
+            let api = HttpFakeVenueApi::new(server.base_url.clone());
+            let err = run_canary_live_with_api(
+                &cfg,
+                true,
+                &api,
+                std::future::pending::<&'static str>(),
+                CanaryLoopOptions {
+                    max_ticks: Some(5),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("non-Standard RH account must refuse live startup");
+            assert!(
+                err.to_string().contains("account_type"),
+                "{label}: err={err}"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+        let cfg = ArcusRhTurnoverConfig::default();
+        assert!(ensure_rh_standard_account(Some(0), &cfg).is_ok());
+    }
+
+    #[test]
+    fn cost_breaker_freshness_halts_after_stale_window_despite_deferrals() {
+        let dir = test_dir("cost_breaker_stale");
+        let shm_path = dir.join("bbo_shm");
+        let mut cfg = base_live_test_cfg(&dir, &shm_path);
+        cfg.cost_breaker_eval_interval_ms = 60_000;
+        cfg.max_cost_breaker_stale_ms = 180_000;
+        assert!(cfg.validate().is_ok());
+        let mut engine = ArcusRhTurnoverEngine::new_live(cfg.clone()).unwrap();
+        let base = 1_000_000_u64;
+        assert!(!engine.enforce_cost_breaker_freshness(base + 180_000, base));
+        assert!(!engine.is_halted());
+        // A completed evaluation resets the window.
+        engine
+            .evaluate_reconciled_cost_breaker(base + 170_000, 0.0, 0.0)
+            .unwrap();
+        assert!(!engine.enforce_cost_breaker_freshness(base + 349_000, base));
+        // Repeated deferrals do not advance it; past the window the engine halts.
+        assert!(engine.enforce_cost_breaker_freshness(base + 350_001, base));
+        assert_eq!(
+            engine.halt_reason(),
+            Some(aleph_tx::strategy::arcus_rh_turnover::HaltReason::CostBreakerStale)
+        );
+
+        let mut bad = cfg;
+        bad.max_cost_breaker_stale_ms = bad.cost_breaker_eval_interval_ms - 1;
+        assert!(bad.validate().is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

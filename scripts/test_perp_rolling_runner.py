@@ -129,7 +129,6 @@ with gzip.open(out_path, "wt", encoding="utf-8") as fh:
         import re
         import shutil
         import subprocess
-        import sys
 
         repo_root = Path(__file__).resolve().parents[1]
         install_sh = (repo_root / "deploy" / "oasis" / "install.sh").read_text(encoding="utf-8")
@@ -141,13 +140,18 @@ with gzip.open(out_path, "wt", encoding="utf-8") as fh:
             isolated.mkdir()
             for name in installed:
                 shutil.copy2(repo_root / "scripts" / f"{name}.py", isolated / f"{name}.py")
-            proc = subprocess.run(
-                [sys.executable, str(isolated / "perp_rolling_runner.py"), "--help"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            for entry, args in (
+                ("perp_rolling_runner.py", ["--help"]),
+                ("flywheel_sync.py", ["ship-public", "--help"]),
+            ):
+                with self.subTest(entry=entry):
+                    proc = subprocess.run(
+                        [sys.executable, "-E", "-S", "-B", str(isolated / entry), *args],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
     def test_oasis_capture_units_guard_against_needrestart_and_short_stop_timeouts(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]

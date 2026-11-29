@@ -111,6 +111,9 @@ fn default_rh_speedbump_ms() -> u64 {
 fn default_cost_breaker_eval_interval_ms() -> u64 {
     60_000
 }
+fn default_max_cost_breaker_stale_ms() -> u64 {
+    180_000
+}
 fn default_submit_rtt_ms() -> u64 {
     50
 }
@@ -365,6 +368,11 @@ pub struct ArcusRhTurnoverConfig {
     /// Cadence (`ms`, default `60_000`) for recalculating `$/M` from real reconciled exchange fills.
     #[serde(default = "default_cost_breaker_eval_interval_ms")]
     pub cost_breaker_eval_interval_ms: u64,
+    /// Longest gap (`ms`, default `180_000`) allowed between completed reconciled `$/M`
+    /// evaluations. Deferrals for a pending hedge or a short IP budget do not reset it; past
+    /// this gap the live canary halts with `CostBreakerStale` instead of trading unmeasured.
+    #[serde(default = "default_max_cost_breaker_stale_ms")]
+    pub max_cost_breaker_stale_ms: u64,
     /// When `true` (enabled in live canary), `CostPerMillionBreached` triggers exclusively on
     /// real reconciled exchange fill checkpoints rather than configured-rate running estimates.
     #[serde(default)]
@@ -450,6 +458,7 @@ impl Default for ArcusRhTurnoverConfig {
             max_cost_per_million_usd: default_max_cost_per_million_usd(),
             min_cost_breaker_volume_usd: default_min_cost_breaker_volume_usd(),
             cost_breaker_eval_interval_ms: default_cost_breaker_eval_interval_ms(),
+            max_cost_breaker_stale_ms: default_max_cost_breaker_stale_ms(),
             use_reconciled_cost_breaker: false,
             carry_rotation: CarryRotationConfig::default(),
             max_l1_depth_fraction: default_max_l1_depth_fraction(),
@@ -626,6 +635,10 @@ impl ArcusRhTurnoverConfig {
             self.cost_breaker_eval_interval_ms > 0,
             "cost_breaker_eval_interval_ms must be > 0"
         );
+        ensure!(
+            self.max_cost_breaker_stale_ms >= self.cost_breaker_eval_interval_ms,
+            "max_cost_breaker_stale_ms must be >= cost_breaker_eval_interval_ms"
+        );
         self.carry_rotation.validate()?;
         ensure!(
             self.max_l1_depth_fraction.is_finite()
@@ -761,6 +774,8 @@ pub enum HaltReason {
     DailyLossLimit,
     CostPerMillionBreached,
     ExternalHalt,
+    /// No reconciled `$/M` evaluation completed within `max_cost_breaker_stale_ms`.
+    CostBreakerStale,
     /// `|arc_confirmed_pos + rh_confirmed_pos|` exceeded `effective_max_net_unhedged_usd`.
     NetUnhedgedLimit,
 }
@@ -1252,6 +1267,19 @@ impl ArcusRhTurnoverEngine {
         if self.halt_reason.is_none() {
             self.halt_reason = Some(HaltReason::ExternalHalt);
         }
+    }
+
+    /// Halt with `CostBreakerStale` once `max_cost_breaker_stale_ms` has passed since the last
+    /// completed reconciled `$/M` evaluation (or `baseline_ms` before the first one). Returns
+    /// `true` when the engine is halted for this reason.
+    pub fn enforce_cost_breaker_freshness(&mut self, now_ms: u64, baseline_ms: u64) -> bool {
+        let last = self.last_cost_breaker_eval_ms.unwrap_or(baseline_ms);
+        if now_ms.saturating_sub(last) > self.cfg.max_cost_breaker_stale_ms
+            && self.halt_reason.is_none()
+        {
+            self.halt_reason = Some(HaltReason::CostBreakerStale);
+        }
+        self.halt_reason == Some(HaltReason::CostBreakerStale)
     }
 
     #[inline]

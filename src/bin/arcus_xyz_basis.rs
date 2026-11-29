@@ -47,7 +47,9 @@ use aleph_tx::venues::{
 use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::SigningKey;
 use futures::FutureExt;
-use risk::{EquityBasis, HardCapPolicy, PersistentHaltGate, compute_dynamic_max_notional_usd};
+use risk::{
+    EquityBasis, HardCapPolicy, MtmStopStore, PersistentHaltGate, compute_dynamic_max_notional_usd,
+};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
@@ -1360,6 +1362,8 @@ struct LiveHandles {
     inv_arc: Decimal,
     inv_xyz: Decimal,
     hl_equity: Decimal,
+    /// Arcus `/v1/account` equity, kept separate from HL equity for the dynamic notional cap.
+    arc_equity: Decimal,
 }
 
 async fn load_and_preflight(
@@ -1446,10 +1450,11 @@ async fn load_and_preflight(
     validate_hl_market_preflight(&hl_market, cfg)?;
 
     let window = HistoryWindow::default();
-    let (arc_open, hl_open, arc_positions, core_state, dex_state) = tokio::try_join!(
+    let (arc_open, hl_open, arc_positions, arc_summary, core_state, dex_state) = tokio::try_join!(
         arc_info.open_orders(&arc_account, &window),
         hl_info.open_orders_for_dex(&hl_account, &cfg.hl_dex),
         arc_info.positions(&arc_account),
+        arc_info.account(&arc_account),
         hl_info.account_state(&hl_account),
         hl_info.account_state_for_dex(&hl_account, &cfg.hl_dex),
     )?;
@@ -1484,6 +1489,7 @@ async fn load_and_preflight(
         inv_arc,
         inv_xyz,
         hl_equity,
+        arc_equity: arc_summary.equity,
     })
 }
 
@@ -1731,11 +1737,26 @@ struct VenueSnapshot {
     inv_arc: Decimal,
     inv_xyz: Decimal,
     hl_equity: Decimal,
+    /// Arcus `/v1/account` equity sampled with the same reconcile as `hl_equity`.
+    arc_equity: Decimal,
     hl_margin_used: Decimal,
     hl_liq_px: Option<Decimal>,
     hl_oracle_px: Option<Decimal>,
     hl_market: Option<PerpMarket>,
     hl_account_time_ms: u64,
+}
+
+impl VenueSnapshot {
+    /// Per-venue account equities `(arcus, hl)` for the dynamic notional cap. Each leg uses its
+    /// own venue-reported equity; a value that cannot convert is `0.0`, which closes the cap
+    /// (`compute_dynamic_max_notional_usd` takes the smaller leg) rather than borrowing equity
+    /// from the other venue.
+    fn leg_equities_usd(&self) -> (f64, f64) {
+        (
+            self.arc_equity.to_f64().unwrap_or(0.0),
+            self.hl_equity.to_f64().unwrap_or(0.0),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1784,8 +1805,9 @@ async fn reconcile_both_venues(
     handles: &LiveHandles,
     cfg: &ArcusXyzBasisConfig,
 ) -> Result<VenueSnapshot> {
-    let (arc_res, core_res, dex_res, markets_res) = tokio::join!(
+    let (arc_res, arc_acct_res, core_res, dex_res, markets_res) = tokio::join!(
         handles.arc_info.positions(&handles.arc_account),
+        handles.arc_info.account(&handles.arc_account),
         handles.hl_info.account_state(&handles.hl_account),
         handles
             .hl_info
@@ -1795,6 +1817,9 @@ async fn reconcile_both_venues(
             .perpetual_markets((!cfg.hl_dex.is_empty()).then_some(cfg.hl_dex.as_str())),
     );
     let arc_positions = arc_res.map_err(|e| tag_venue_err(BudgetVenue::Arcus, e))?;
+    let arc_equity = arc_acct_res
+        .map_err(|e| tag_venue_err(BudgetVenue::Arcus, e))?
+        .equity;
     let core_state = core_res.map_err(|e| tag_venue_err(BudgetVenue::Hl, e))?;
     let dex_state = dex_res.map_err(|e| tag_venue_err(BudgetVenue::Hl, e))?;
     let hl_market = markets_res
@@ -1816,6 +1841,7 @@ async fn reconcile_both_venues(
         inv_arc,
         inv_xyz,
         hl_equity,
+        arc_equity,
         hl_margin_used,
         hl_liq_px,
         hl_oracle_px,
@@ -2966,7 +2992,7 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
         &handles.hl_market.asset,
     )?);
     let hl_eq_init = handles.hl_equity.to_f64().unwrap_or(0.0);
-    let arc_eq_init = (session_eq - hl_eq_init).max(0.0);
+    let arc_eq_init = handles.arc_equity.to_f64().unwrap_or(0.0);
     let mut dynamic_max_notional_usd =
         update_dynamic_equity_cap(&mut engine, &cfg, arc_eq_init, hl_eq_init);
     if dynamic_max_notional_usd <= 0.0 {
@@ -2974,11 +3000,17 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
             "{{\"mode\":\"canary_info\",\"event\":\"exit_only_dynamic_cap\",\"dynamic_max_notional_usd\":0.0}}"
         );
     }
+    let mut mtm_store = MtmStopStore::open(&cfg);
+    if let Some(stop) = mtm_store.load()? {
+        engine.restore_mtm_stop(stop);
+    }
     if engine.update_mtm_equity(session_eq) {
+        persist_mtm_stop(&engine, &mut mtm_store)?;
         let reason = format!("mtm_equity_stop_loss_at_startup: session_eq={session_eq:.4}");
         halt_gate.record_sticky_breach(init_ms as i64, reason.clone())?;
         bail!("{reason}");
     }
+    persist_mtm_stop(&engine, &mut mtm_store)?;
     engine.reconcile_positions(handles.inv_arc, handles.inv_xyz, init_ms, init_ms, init_ms);
 
     let mut consecutive_poll_errors: u32 = 0;
@@ -3272,11 +3304,12 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
             Some(&mut halt_gate),
         )
         .await?;
-        let hl_eq_cur = v.account.hl_equity.to_f64().unwrap_or(0.0);
-        let arc_eq_cur = (session_eq - hl_eq_cur).max(0.0);
+        let (arc_eq_cur, hl_eq_cur) = v.account.leg_equities_usd();
         dynamic_max_notional_usd =
             update_dynamic_equity_cap(&mut engine, &cfg, arc_eq_cur, hl_eq_cur);
-        if engine.update_mtm_equity(session_eq) {
+        let mtm_breached = engine.update_mtm_equity(session_eq);
+        persist_mtm_stop(&engine, &mut mtm_store)?;
+        if mtm_breached {
             let _ = halt_gate.record_sticky_breach(
                 eval_now_ms as i64,
                 format!("mtm_equity_stop_loss: session_eq={session_eq:.4}"),
@@ -3820,11 +3853,12 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                 Some(&mut halt_gate),
             )
             .await?;
-            let hl_eq_cur = v.account.hl_equity.to_f64().unwrap_or(0.0);
-            let arc_eq_cur = (session_eq - hl_eq_cur).max(0.0);
+            let (arc_eq_cur, hl_eq_cur) = v.account.leg_equities_usd();
             dynamic_max_notional_usd =
                 update_dynamic_equity_cap(&mut engine, &cfg, arc_eq_cur, hl_eq_cur);
-            if engine.update_mtm_equity(session_eq) {
+            let mtm_breached = engine.update_mtm_equity(session_eq);
+            persist_mtm_stop(&engine, &mut mtm_store)?;
+            if mtm_breached {
                 let _ = halt_gate.record_sticky_breach(
                     eval_now_ms as i64,
                     format!("mtm_equity_stop_loss: session_eq={session_eq:.4}"),
@@ -4784,7 +4818,9 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                             Some(&mut halt_gate),
                         )
                         .await?;
-                        if engine.update_mtm_equity(session_eq) {
+                        let mtm_breached = engine.update_mtm_equity(session_eq);
+                        persist_mtm_stop(&engine, &mut mtm_store)?;
+                        if mtm_breached {
                             let _ = halt_gate.record_sticky_breach(
                                 sent_at_ms as i64,
                                 format!("mtm_equity_stop_loss: session_eq={session_eq:.4}"),
@@ -4890,28 +4926,41 @@ async fn main() -> Result<()> {
     }
 }
 
+fn persist_mtm_stop(engine: &ArcusXyzBasisEngine, store: &mut MtmStopStore) -> Result<()> {
+    match engine.mtm_stop_state() {
+        Some(stop) => store.persist_if_changed(stop),
+        None => Ok(()),
+    }
+}
+
 fn run_manual_unlock(config_path: &Path, reason: &str) -> Result<()> {
     let cfg = load_config(config_path)?;
+    // Hold the live canary's daily-loss lock for the whole unlock, so a running canary makes the
+    // unlock fail instead of racing the halt file it is still reading and writing.
+    let guard_lock_path = append_path_suffix(&cfg.daily_loss_state_path, ".lock");
+    let _guard_lock = aleph_tx::strategy::arcus_xyz_basis::lock_state_file(&guard_lock_path)
+        .context(
+            "refusing manual unlock: live canary state lock is held (stop the canary first)",
+        )?;
     let halt_path = effective_halt_state_path(&cfg);
     let mut gate = PersistentHaltGate::open(Some(halt_path.clone()))?;
-    gate.manual_unlock()?;
+    let prior_reason = gate.sticky_reason().map(str::to_owned);
+    let now_ms = unix_ms()? as i64;
+    gate.manual_unlock(now_ms, reason)?;
+    let archived_mtm = MtmStopStore::archive_on_unlock(&cfg, now_ms)?;
+    let record = json!({
+        "status": "unlocked",
+        "halt_state_path": halt_path.display().to_string(),
+        "prior_sticky_reason": prior_reason,
+        "unlocked_at_ms": now_ms,
+        "reason": reason,
+        "archived_mtm_stop_path": archived_mtm.as_ref().map(|p| p.display().to_string()),
+    });
     eprintln!(
         "{}",
-        json!({
-            "mode": "operator",
-            "event": "manual_unlock",
-            "halt_state_path": halt_path.display().to_string(),
-            "reason": reason,
-        })
+        json!({"mode": "operator", "event": "manual_unlock", "detail": record})
     );
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "status": "unlocked",
-            "halt_state_path": halt_path.display().to_string(),
-            "reason": reason,
-        }))?
-    );
+    println!("{}", serde_json::to_string_pretty(&record)?);
     Ok(())
 }
 
@@ -4987,6 +5036,7 @@ mod tests {
                 core_time: now,
                 hl_account_time_ms: now,
                 hl_equity: 100.into(),
+                arc_equity: 100.into(),
                 hl_margin_used: Decimal::ZERO,
                 hl_liq_px: None,
                 hl_oracle_px: None,
@@ -5282,6 +5332,7 @@ mod tests {
                 inv_arc: Decimal::ZERO,
                 inv_xyz: Decimal::ZERO,
                 hl_equity: 100.into(),
+                arc_equity: 100.into(),
                 hl_margin_used: Decimal::ZERO,
                 hl_liq_px: None,
                 hl_oracle_px: None,
@@ -6257,7 +6308,9 @@ mod tests {
             .unwrap();
         let mut restarted_gate = PersistentHaltGate::open(Some(halt_path.clone())).unwrap();
         assert!(restarted_gate.can_resume(999_999_999).is_err());
-        restarted_gate.manual_unlock().unwrap();
+        restarted_gate
+            .manual_unlock(1_000_000_000, "test unlock")
+            .unwrap();
         assert!(restarted_gate.can_resume(999_999_999).is_ok());
 
         assert_eq!(arc_req_task.await.unwrap().len(), 2);
@@ -6430,7 +6483,9 @@ mod tests {
         );
         let mut reopened_a = PersistentHaltGate::open(Some(halt_cap.clone())).unwrap();
         assert!(reopened_a.can_resume(999_999_999).is_err());
-        reopened_a.manual_unlock().unwrap();
+        reopened_a
+            .manual_unlock(1_000_000_000, "test unlock")
+            .unwrap();
         assert!(reopened_a.can_resume(999_999_999).is_ok());
 
         // Case B: daily-loss breach at startup writes sticky manual-unlock halt.
@@ -6518,7 +6573,9 @@ mod tests {
 
         let mut reopened = PersistentHaltGate::open(Some(derived_halt)).unwrap();
         assert!(reopened.can_resume(999_999_999).is_err());
-        reopened.manual_unlock().unwrap();
+        reopened
+            .manual_unlock(1_000_000_000, "test unlock")
+            .unwrap();
         assert!(reopened.can_resume(999_999_999).is_ok());
 
         fs::remove_dir_all(root).unwrap();
@@ -6573,10 +6630,56 @@ mod tests {
         assert!(blocked.can_resume(999_999_999).is_err());
         drop(blocked);
 
+        // Opted-in MTM stop persists its anchor and peak across a simulated restart.
+        cfg.max_mtm_equity_drawdown_pct = 0.03;
+        let mut store = MtmStopStore::open(&cfg);
+        let mut eng1 = ArcusXyzBasisEngine::new(cfg.clone()).unwrap();
+        assert!(!eng1.update_mtm_equity(1_000.0));
+        assert!(!eng1.update_mtm_equity(1_010.0));
+        persist_mtm_stop(&eng1, &mut store).unwrap();
+        drop(eng1);
+        let mut store2 = MtmStopStore::open(&cfg);
+        let mut eng2 = ArcusXyzBasisEngine::new(cfg.clone()).unwrap();
+        eng2.restore_mtm_stop(store2.load().unwrap().unwrap());
+        // 1_010 * 0.97 = 979.7: a fresh anchor at 985 would not trip, the persisted peak does.
+        assert!(!eng2.update_mtm_equity(985.0));
+        assert!(eng2.update_mtm_equity(979.0));
+        persist_mtm_stop(&eng2, &mut store2).unwrap();
+        assert!(store2.load().unwrap().unwrap().breached);
+
+        // A running canary holds the daily-loss lock, so unlock must refuse and leave the halt.
+        let live_lock = aleph_tx::strategy::arcus_xyz_basis::lock_state_file(&append_path_suffix(
+            &cfg.daily_loss_state_path,
+            ".lock",
+        ))
+        .unwrap();
+        let busy = run_manual_unlock(&cfg_path, "verified flat").unwrap_err();
+        assert!(
+            format!("{busy:#}").contains("live canary state lock"),
+            "{busy:#}"
+        );
+        assert!(
+            PersistentHaltGate::open(Some(halt_path.clone()))
+                .unwrap()
+                .can_resume(999_999_999)
+                .is_err()
+        );
+        drop(live_lock);
+
         run_manual_unlock(&cfg_path, "verified flat").unwrap();
 
-        let mut unlocked = PersistentHaltGate::open(Some(halt_path)).unwrap();
+        let mut unlocked = PersistentHaltGate::open(Some(halt_path.clone())).unwrap();
         assert!(unlocked.can_resume(999_999_999).is_ok());
+        let rec: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&halt_path).unwrap()).unwrap();
+        assert_eq!(rec["unlocked"], true);
+        assert_eq!(rec["reason"], "tail_risk_halt: test");
+        assert_eq!(rec["halted_at_ms"], 123_456);
+        assert_eq!(rec["unlock_reason"], "verified flat");
+        assert!(rec["unlocked_at_ms"].as_i64().unwrap() > 0);
+        // Unlock archives the MTM stop, so the next session re-anchors at its own equity.
+        assert!(!MtmStopStore::path_for(&cfg).exists());
+        assert!(MtmStopStore::open(&cfg).load().unwrap().is_none());
 
         fs::remove_dir_all(root).unwrap();
     }

@@ -278,7 +278,7 @@ pub struct ArcusXyzBasisConfig {
     /// Fee rebate credit in bps (must remain 0.0 under zero-rebate accounting).
     #[serde(default)]
     pub fee_rebate_bps: f64,
-    /// Fraction of fee-filtered profitable L2 depth to consume per entry (`(0.0, 1.0]`, default `0.5`).
+    /// Fraction of fee-filtered profitable L2 depth to consume per entry (`(0.0, 1.0]`, default `1.0`).
     #[serde(default = "default_take_fraction")]
     pub take_fraction: f64,
     /// Residual / ADL recovery policy for the unified basis engine (`PreferHedgeVenue` by default).
@@ -1147,6 +1147,22 @@ impl ArcusXyzBasisEngine {
             )
         });
         stop.update_total_equity(total_mtm_equity_usd)
+    }
+
+    /// Opted-in MTM stop state (anchor, peak, breach) for persistence across restarts.
+    pub fn mtm_stop_state(&self) -> Option<&crate::strategy::slow_band::MtmEquityStopLoss> {
+        self.mtm_stop.as_ref()
+    }
+
+    /// Restore a persisted MTM stop so drawdown keeps its original anchor and peak across
+    /// restarts. The configured limit replaces the stored one. Ignored when the stop is disabled.
+    pub fn restore_mtm_stop(&mut self, mut stop: crate::strategy::slow_band::MtmEquityStopLoss) {
+        let pct = self.config.max_mtm_equity_drawdown_pct;
+        if !(pct.is_finite() && pct > 0.0) {
+            return;
+        }
+        stop.max_drawdown_pct = pct;
+        self.mtm_stop = Some(stop);
     }
 
     pub fn select_leg_plan(

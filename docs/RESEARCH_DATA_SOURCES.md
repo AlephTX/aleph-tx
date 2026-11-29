@@ -3003,9 +3003,18 @@ secrets or private account records in this registry).
 - **W27 (`2026-11-26`, `w26_w27_oos`):** Includes `tokyo-rwa-20261126T161454Z-w27`
   alongside companion rolling `crypto` and `bulk` captures.
 - **W28 (`2026-11-27`, strictly excluded boundary):** Includes
-  `tokyo-rwa-20261127T023000Z-w28`. All research evaluators explicitly exclude
-  `-w28` campaigns via `WHERE NOT regexp_matches(campaign_id, '-w28$')` and
-  `assert_no_w28_leak` checks to prevent holiday/boundary leakage.
+  `tokyo-rwa-20261127T022954Z-w28` (earlier entries used the
+  `20261127T023000Z` alias). All research evaluators exclude `-w28` campaigns
+  via `WHERE NOT regexp_matches(campaign_id, '-w28$')` and
+  `assert_no_w28_leak` checks to prevent holiday/boundary leakage. This rule
+  stays fixed; it is not relaxed after seeing results.
+  - **WP5 deviation (recorded, not adopted):** the WP5 historical report and
+    its first frozen plan listed W28 among four `selection_dev` windows, against
+    this rule. W28 alone contributed `44.68%` of the lead variant's reported net.
+    The primary WP5 result is the ex-W28 recomputation; with-W28 figures are
+    disclosed only as the deviation. WP5 remains a research hypothesis pending
+    the frozen W35+ out-of-sample windows.
+    [WP5 W28 scope reconciliation](../.agent-state/forward_ops_20261118/wp5_w28_exclusion_reconciliation_20261129/REPORT.md)
 - **W29 (`2026-11-27`–`2026-11-28`, `selection_dev` diagnostic and Lakehouse repair):**
   Cross-audit revealed `1,412` same-millisecond first-bucket BBO collisions where
   DuckDB `arg_min(col, available_at_ms)` tore bid and ask fields across rows sharing

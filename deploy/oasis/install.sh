@@ -37,6 +37,10 @@ sudo -n chmod -R u=rwX,go=rX "$dest/dashboard"
 printf '{"id":"%s","source_sha256":"%s","base_commit":"%s"}\n' "$release" "$source_sha" "$commit" |
   sudo -n tee "$dest/release.json" >/dev/null
 
+# Check the staged Python entry points with imports limited to the release and standard library.
+/usr/bin/python3 -E -S -B "$dest/scripts/perp_rolling_runner.py" --help >/dev/null
+/usr/bin/python3 -E -S -B "$dest/scripts/flywheel_sync.py" ship-public --help >/dev/null
+
 # A dry replay checks the deployed executable and native loader before switching releases.
 LD_LIBRARY_PATH="$dest/lib" "$dest/bin/cross_venue" perp-replay "$dest/examples/crypto_funding_paper.json" >/dev/null
 if [[ ! -e /etc/aleph-tx/feeder.toml ]]; then

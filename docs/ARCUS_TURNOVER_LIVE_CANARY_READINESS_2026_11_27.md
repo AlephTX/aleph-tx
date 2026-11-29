@@ -68,6 +68,11 @@ Arcus-primary zero-points turnover methods (`OPT-01` verified fee tiers: Arcus R
      - `DailyLossLimit` (`total_equity_pnl_usd < -max_daily_loss_usd` + persistent `DailyLossGuard`),
      - `CostPerMillionBreached` (realized cash cost `$/M > max_cost_per_million_usd` after
        `min_cost_breaker_volume_usd` warmup).
+     - `CostBreakerStale` (no completed reconciled `$/M` evaluation within
+       `max_cost_breaker_stale_ms`, default `180_000`). The `60 s` evaluation defers without
+       sleeping while a hedge is pending or the Arcus IP budget is short; deferrals do not reset
+       this window. RH fees in the evaluation use `rh_taker_fee_bps`, so live startup and
+       `--canary-preflight` refuse a Lighter-RH account whose `account_type` is not Standard (`0`).
 6. **Fail-Closed Live Canary Gates (`--canary`):**
    - Refuses unless `dry_run = false`, `live_enabled = true`, `require_arcus_cancel_lease = true`,
      explicit `--confirm-live-canary` flag is passed, `TurnoverJournal` passes clean-restart
