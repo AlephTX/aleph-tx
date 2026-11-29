@@ -8,11 +8,13 @@
 //! here so offline unit tests, deterministic P0 replay, read-only shadow, and live
 //! canary share one verified state machine.
 
+use crate::execution::{
+    ExecutionJournalRecord, JournalNs, TurnoverPositionAudit, TurnoverSessionContext,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -3620,63 +3622,162 @@ impl ArcusMakerOms {
     }
 }
 
-/// Durable intent journal events for `--canary` restart safety.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum TurnoverJournalEvent {
-    SessionStart {
-        #[serde(default)]
-        session_epoch: u16,
-        network: String,
-        symbol: String,
-        arcus_symbol: String,
-        lighter_rh_market_id: i64,
-        dry_run: bool,
-        live_enabled: bool,
-        journal_ms: u64,
-    },
-    IntentOpen {
-        intent_id: String,
-        kind: String,
-        side: OrderSide,
-        qty: f64,
-        price: f64,
-        journal_ms: u64,
-    },
-    /// Gateway 200/202 submit acknowledgment (explicitly UNRESOLVED until terminal fill/cancel!).
-    IntentAccepted202 {
-        intent_id: String,
-        order_id: Option<String>,
-        client_id: Option<String>,
-        http_status: u16,
-        status: String,
-        journal_ms: u64,
-    },
-    IntentNotSent {
-        intent_id: String,
-        reason: String,
-        journal_ms: u64,
-    },
-    IntentTerminal {
-        intent_id: String,
-        status: String,
-        filled_qty: f64,
-        avg_px: f64,
-        arc_pos: f64,
-        rh_pos: f64,
-        journal_ms: u64,
-    },
-    CleanShutdown {
-        journal_ms: u64,
-    },
-    ShutdownUnverified {
-        reason: String,
-        open_orders_arcus: Option<usize>,
-        open_orders_rh: Option<usize>,
-        arc_pos: Option<f64>,
-        rh_pos: Option<f64>,
-        journal_ms: u64,
-    },
+// ─── Turnover records for the shared `ExecutionJournal` ──────────────────────
+//
+// `--canary` restart safety uses `crate::execution::ExecutionJournal`. Intent mapping:
+// open -> `IntentPendingCreate`, gateway 200/202 -> `IntentAccepted202` (unresolved),
+// guaranteed-unsent -> `IntentCancelledLocally`, venue/hedge terminal -> `IntentTerminal`.
+// Quantities and prices are f64 `Display` strings (shortest round-trip representation).
+// Journal times are wall-clock milliseconds converted to `JournalNs` here, at the boundary.
+
+/// `track` recorded in the turnover `SessionStart`.
+pub const TURNOVER_JOURNAL_TRACK: &str = "arcus_rh_turnover";
+/// `venue` recorded in the turnover `SessionStart` (the session spans both legs).
+pub const TURNOVER_JOURNAL_SESSION_VENUE: &str = "arcus+lighter_rh";
+/// `venue` of Arcus maker intents.
+pub const ARCUS_JOURNAL_VENUE: &str = "arcus";
+/// `venue` of Lighter-RH hedge intents.
+pub const LIGHTER_RH_JOURNAL_VENUE: &str = "lighter_rh";
+
+/// Convert a wall-clock journal write time in milliseconds to [`JournalNs`].
+pub fn journal_ns_from_ms(journal_ms: u64) -> Result<JournalNs> {
+    journal_ms
+        .checked_mul(1_000_000)
+        .map(JournalNs)
+        .with_context(|| format!("journal_ms {journal_ms} overflows nanoseconds"))
+}
+
+/// Exact-decimal audit string for an f64 quantity, price, or position.
+pub fn turnover_journal_decimal(value: f64) -> String {
+    format!("{value}")
+}
+
+const fn journal_side(side: OrderSide) -> &'static str {
+    match side {
+        OrderSide::Buy => "buy",
+        OrderSide::Sell => "sell",
+    }
+}
+
+/// `SessionStart` with the turnover session parameters.
+pub fn turnover_session_start_record(
+    cfg: &ArcusRhTurnoverConfig,
+    session_epoch: u16,
+    journal_ms: u64,
+) -> Result<ExecutionJournalRecord> {
+    Ok(ExecutionJournalRecord::SessionStart {
+        session_epoch,
+        venue: TURNOVER_JOURNAL_SESSION_VENUE.to_owned(),
+        track: TURNOVER_JOURNAL_TRACK.to_owned(),
+        symbol: cfg.symbol.clone(),
+        journal_ns: journal_ns_from_ms(journal_ms)?,
+        context: Some(TurnoverSessionContext {
+            network: cfg.network.clone(),
+            arcus_symbol: cfg.arcus_symbol.clone(),
+            lighter_rh_market_id: cfg.lighter_rh_market_id,
+            dry_run: cfg.dry_run,
+            live_enabled: cfg.live_enabled,
+        }),
+    })
+}
+
+/// Intent opened before dispatch (`IntentPendingCreate`): unresolved until a terminal or
+/// not-sent record.
+#[allow(clippy::too_many_arguments)]
+pub fn turnover_intent_open_record(
+    intent_id: &str,
+    venue: &str,
+    market_id: u32,
+    kind: &str,
+    side: OrderSide,
+    qty: f64,
+    price: f64,
+    journal_ms: u64,
+) -> Result<ExecutionJournalRecord> {
+    Ok(ExecutionJournalRecord::IntentPendingCreate {
+        client_id: intent_id.to_owned(),
+        venue: venue.to_owned(),
+        market_id,
+        side: journal_side(side).to_owned(),
+        qty: turnover_journal_decimal(qty),
+        price: turnover_journal_decimal(price),
+        journal_ns: journal_ns_from_ms(journal_ms)?,
+        kind: Some(kind.to_owned()),
+    })
+}
+
+/// Gateway 200/202 submit acknowledgment (`IntentAccepted202`): still UNRESOLVED.
+pub fn turnover_intent_accepted_record(
+    client_id: &str,
+    order_id: Option<String>,
+    http_status: u16,
+    status: String,
+    journal_ms: u64,
+) -> Result<ExecutionJournalRecord> {
+    Ok(ExecutionJournalRecord::IntentAccepted202 {
+        client_id: client_id.to_owned(),
+        order_id,
+        journal_ns: journal_ns_from_ms(journal_ms)?,
+        http_status: Some(http_status),
+        status: Some(status),
+    })
+}
+
+/// Guaranteed-unsent intent (`IntentCancelledLocally`): resolves it. Use only when the
+/// venue provably never accepted the request.
+pub fn turnover_intent_not_sent_record(
+    intent_id: &str,
+    reason: String,
+    journal_ms: u64,
+) -> Result<ExecutionJournalRecord> {
+    Ok(ExecutionJournalRecord::IntentCancelledLocally {
+        client_id: intent_id.to_owned(),
+        reason,
+        journal_ns: journal_ns_from_ms(journal_ms)?,
+    })
+}
+
+/// Terminal intent (`IntentTerminal`) with the fill and both venue positions for audit.
+#[allow(clippy::too_many_arguments)]
+pub fn turnover_intent_terminal_record(
+    intent_id: &str,
+    order_id: Option<String>,
+    status: &str,
+    filled_qty: f64,
+    avg_px: f64,
+    arc_pos: f64,
+    rh_pos: f64,
+    journal_ms: u64,
+) -> Result<ExecutionJournalRecord> {
+    Ok(ExecutionJournalRecord::IntentTerminal {
+        client_id: intent_id.to_owned(),
+        order_id,
+        status: status.to_owned(),
+        filled_qty: turnover_journal_decimal(filled_qty),
+        avg_price: Some(turnover_journal_decimal(avg_px)),
+        journal_ns: journal_ns_from_ms(journal_ms)?,
+        positions: Some(TurnoverPositionAudit {
+            arc_pos: Some(turnover_journal_decimal(arc_pos)),
+            rh_pos: Some(turnover_journal_decimal(rh_pos)),
+            open_orders_arcus: None,
+            open_orders_rh: None,
+        }),
+    })
+}
+
+/// Best-effort post-failure venue evidence for `ShutdownUnverified`. `None` = not observed.
+pub fn turnover_shutdown_audit(
+    open_orders_arcus: Option<usize>,
+    open_orders_rh: Option<usize>,
+    arc_pos: Option<f64>,
+    rh_pos: Option<f64>,
+) -> TurnoverPositionAudit {
+    TurnoverPositionAudit {
+        arc_pos: arc_pos.map(turnover_journal_decimal),
+        rh_pos: rh_pos.map(turnover_journal_decimal),
+        open_orders_arcus,
+        open_orders_rh,
+    }
 }
 
 /// Exclusive state-file lock handle. Keep alive for the duration of a live session.
@@ -3697,165 +3798,10 @@ pub fn lock_state_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn epoch_state_path(journal_path: &Path) -> PathBuf {
-    let mut os = journal_path.as_os_str().to_owned();
-    os.push(".epoch");
-    PathBuf::from(os)
-}
-
-fn read_persisted_epoch(epoch_path: &Path) -> Result<u16> {
-    match fs::read_to_string(epoch_path) {
-        Ok(raw) => {
-            let trimmed = raw.trim();
-            trimmed
-                .parse::<u16>()
-                .with_context(|| format!("corrupt session epoch file {}", epoch_path.display()))
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(err) => Err(err).with_context(|| format!("read epoch {}", epoch_path.display())),
-    }
-}
-
-fn write_persisted_epoch(epoch_path: &Path, epoch: u16) -> Result<()> {
-    let parent = epoch_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    let mut tmp_os = epoch_path.as_os_str().to_owned();
-    tmp_os.push(".tmp");
-    let tmp_path = PathBuf::from(tmp_os);
-    {
-        let mut opts = OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        let mut f = opts.open(&tmp_path)?;
-        writeln!(f, "{epoch}")?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp_path, epoch_path)?;
-    File::open(parent)?.sync_all()?;
-    Ok(())
-}
-
-/// Fail-closed durable intent journal: refuses startup if any intent is unresolved,
-/// if any `SessionStart` lacks a paired `CleanShutdown`, or if the prior shutdown was unverified.
-/// Persists a monotonic `session_epoch: u16` across restarts for collision-free `clientId`s.
-#[derive(Debug)]
-pub struct TurnoverJournal {
-    file: File,
-    session_epoch: u16,
-}
-
-impl TurnoverJournal {
-    pub fn open_and_check_restart(path: PathBuf) -> Result<Self> {
-        let file = lock_state_file(&path)?;
-        let journal_max_epoch = Self::scan_clean_restart(&path)?;
-        let ep_path = epoch_state_path(&path);
-        let file_epoch = read_persisted_epoch(&ep_path)?;
-        let session_epoch = journal_max_epoch
-            .max(file_epoch)
-            .checked_add(1)
-            .context("session_epoch u16 exhausted")?;
-        write_persisted_epoch(&ep_path, session_epoch)?;
-        Ok(Self {
-            file,
-            session_epoch,
-        })
-    }
-
-    pub fn session_epoch(&self) -> u16 {
-        self.session_epoch
-    }
-
-    pub fn check_clean_restart(path: &Path) -> Result<()> {
-        Self::scan_clean_restart(path).map(|_| ())
-    }
-
-    fn scan_clean_restart(path: &Path) -> Result<u16> {
-        let file = match File::open(path) {
-            Ok(f) => f,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(err) => {
-                return Err(err).with_context(|| format!("open journal {}", path.display()));
-            }
-        };
-        let reader = BufReader::new(file);
-        let mut pending = HashSet::new();
-        let mut blocking_shutdown: Option<String> = None;
-        let mut in_open_session = false;
-        let mut max_epoch: u16 = 0;
-        for (line_no, line) in reader.lines().enumerate() {
-            let line =
-                line.with_context(|| format!("read journal {}:{}", path.display(), line_no + 1))?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let ev: TurnoverJournalEvent = serde_json::from_str(trimmed)
-                .with_context(|| format!("corrupt journal {}:{}", path.display(), line_no + 1))?;
-            match ev {
-                TurnoverJournalEvent::SessionStart { session_epoch, .. } => {
-                    ensure!(
-                        !in_open_session,
-                        "dirty journal {}: unpaired SessionStart without CleanShutdown; reconcile both venues before restart",
-                        path.display()
-                    );
-                    in_open_session = true;
-                    max_epoch = max_epoch.max(session_epoch);
-                }
-                TurnoverJournalEvent::IntentOpen { intent_id, .. }
-                | TurnoverJournalEvent::IntentAccepted202 { intent_id, .. } => {
-                    pending.insert(intent_id);
-                }
-                TurnoverJournalEvent::IntentNotSent { intent_id, .. }
-                | TurnoverJournalEvent::IntentTerminal { intent_id, .. } => {
-                    pending.remove(&intent_id);
-                }
-                TurnoverJournalEvent::CleanShutdown { .. } => {
-                    in_open_session = false;
-                    blocking_shutdown = None;
-                }
-                TurnoverJournalEvent::ShutdownUnverified { reason, .. } => {
-                    in_open_session = false;
-                    blocking_shutdown = Some(reason);
-                }
-            }
-        }
-        ensure!(
-            pending.is_empty(),
-            "dirty journal {}: unresolved intents {:?}; reconcile both venues before restart",
-            path.display(),
-            pending
-        );
-        ensure!(
-            !in_open_session,
-            "dirty journal {}: unpaired SessionStart without CleanShutdown; reconcile both venues before restart",
-            path.display()
-        );
-        if let Some(reason) = blocking_shutdown {
-            bail!(
-                "dirty journal {}: prior shutdown unverified ({reason}); reconcile and clear before restart",
-                path.display()
-            );
-        }
-        Ok(max_epoch)
-    }
-
-    pub fn append(&self, event: &TurnoverJournalEvent) -> Result<()> {
-        let mut file = &self.file;
-        let mut encoded = serde_json::to_vec(event)?;
-        encoded.push(b'\n');
-        file.write_all(&encoded)?;
-        file.sync_all()?;
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::execution::ExecutionJournal;
 
     fn test_cfg() -> ArcusRhTurnoverConfig {
         ArcusRhTurnoverConfig {
@@ -4857,104 +4803,264 @@ mod tests {
         assert!(!is_terminal_order_status("CANCEL_PENDING"));
     }
 
+    fn remove_journal_files(jpath: &Path) {
+        let _ = fs::remove_file(jpath);
+        let _ = fs::remove_file(crate::execution::epoch_sidecar_path(jpath));
+    }
+
     #[test]
     fn unpaired_session_start_blocks_restart_even_without_unverified_record() {
         let jpath = temp_journal_path("unpaired_session");
-        let ep_path = epoch_state_path(&jpath);
-        let j = TurnoverJournal::open_and_check_restart(jpath.clone()).unwrap();
+        let mut j = ExecutionJournal::open_and_check_restart(&jpath).unwrap();
         assert_eq!(j.session_epoch(), 1);
-        j.append(&TurnoverJournalEvent::SessionStart {
-            session_epoch: j.session_epoch(),
-            network: "mainnet".to_owned(),
-            symbol: "NVDA".to_owned(),
-            arcus_symbol: "NVDA-USD".to_owned(),
-            lighter_rh_market_id: 15,
-            dry_run: false,
-            live_enabled: true,
-            journal_ms: 1_000,
-        })
-        .unwrap();
+        let cfg = test_cfg();
+        j.append(&turnover_session_start_record(&cfg, j.session_epoch(), 1_000).unwrap())
+            .unwrap();
         drop(j);
 
         // No ShutdownUnverified and no CleanShutdown (simulates SIGKILL / early ? bypass)
-        let err = TurnoverJournal::check_clean_restart(&jpath).unwrap_err();
+        let err = ExecutionJournal::check_clean_restart(&jpath).unwrap_err();
         assert!(
             err.to_string().contains("unpaired SessionStart"),
             "err={err}"
         );
-        let _ = fs::remove_file(&jpath);
-        let _ = fs::remove_file(&ep_path);
+        remove_journal_files(&jpath);
     }
 
     #[test]
     fn persisted_epoch_prevents_cid_collision_and_202_stays_unresolved() {
         let jpath = temp_journal_path("epoch_and_202");
-        let ep_path = epoch_state_path(&jpath);
 
         // Session 1: clean start + 202 accepted + later resolved terminal + clean shutdown.
-        let j1 = TurnoverJournal::open_and_check_restart(jpath.clone()).unwrap();
+        let mut j1 = ExecutionJournal::open_and_check_restart(&jpath).unwrap();
         assert_eq!(j1.session_epoch(), 1);
         let cid1 = format_arcus_client_id(j1.session_epoch(), 1).unwrap();
         assert_eq!(cid1, "a-0001-000000000001");
         assert_eq!(cid1.len(), 19);
 
-        j1.append(&TurnoverJournalEvent::SessionStart {
-            session_epoch: 1,
-            network: "mainnet".to_owned(),
-            symbol: "NVDA".to_owned(),
-            arcus_symbol: "NVDA-USD".to_owned(),
-            lighter_rh_market_id: 15,
-            dry_run: false,
-            live_enabled: true,
-            journal_ms: 1_000,
-        })
+        let cfg = test_cfg();
+        j1.append(&turnover_session_start_record(&cfg, 1, 1_000).unwrap())
+            .unwrap();
+        j1.append(
+            &turnover_intent_open_record(
+                &cid1,
+                ARCUS_JOURNAL_VENUE,
+                1,
+                "arcus_alo_maker",
+                OrderSide::Buy,
+                1.0,
+                100.0,
+                1_001,
+            )
+            .unwrap(),
+        )
         .unwrap();
-        j1.append(&TurnoverJournalEvent::IntentOpen {
-            intent_id: cid1.clone(),
-            kind: "arcus_alo_maker".to_owned(),
-            side: OrderSide::Buy,
-            qty: 1.0,
-            price: 100.0,
-            journal_ms: 1_001,
-        })
-        .unwrap();
-        j1.append(&TurnoverJournalEvent::IntentAccepted202 {
-            intent_id: cid1.clone(),
-            order_id: Some("oid-1".to_owned()),
-            client_id: Some(cid1.clone()),
-            http_status: 202,
-            status: "ACK".to_owned(),
-            journal_ms: 1_002,
-        })
+        j1.append(
+            &turnover_intent_accepted_record(
+                &cid1,
+                Some("oid-1".to_owned()),
+                202,
+                "ACK".to_owned(),
+                1_002,
+            )
+            .unwrap(),
+        )
         .unwrap();
         // While only IntentAccepted202 exists (no IntentTerminal), restart MUST fail!
-        let err = TurnoverJournal::check_clean_restart(&jpath).unwrap_err();
+        let err = ExecutionJournal::check_clean_restart(&jpath).unwrap_err();
         assert!(err.to_string().contains("unresolved intents"), "err={err}");
 
-        j1.append(&TurnoverJournalEvent::IntentTerminal {
-            intent_id: cid1.clone(),
-            status: "canceled".to_owned(),
-            filled_qty: 0.0,
-            avg_px: 100.0,
-            arc_pos: 0.0,
-            rh_pos: 0.0,
-            journal_ms: 1_010,
-        })
+        j1.append(
+            &turnover_intent_terminal_record(
+                &cid1,
+                Some("oid-1".to_owned()),
+                "canceled",
+                0.0,
+                100.0,
+                0.0,
+                0.0,
+                1_010,
+            )
+            .unwrap(),
+        )
         .unwrap();
-        j1.append(&TurnoverJournalEvent::CleanShutdown { journal_ms: 1_020 })
+        j1.write_clean_shutdown(journal_ns_from_ms(1_020).unwrap())
             .unwrap();
         drop(j1);
 
         // Session 2: monotonic epoch increments to 2 -> clientId differs from session 1 even at seq=1!
-        let j2 = TurnoverJournal::open_and_check_restart(jpath.clone()).unwrap();
+        let j2 = ExecutionJournal::open_and_check_restart(&jpath).unwrap();
         assert_eq!(j2.session_epoch(), 2);
         let cid2 = format_arcus_client_id(j2.session_epoch(), 1).unwrap();
         assert_eq!(cid2, "a-0002-000000000001");
         assert_ne!(cid1, cid2);
         drop(j2);
 
-        let _ = fs::remove_file(&jpath);
-        let _ = fs::remove_file(&ep_path);
+        remove_journal_files(&jpath);
+    }
+
+    #[test]
+    fn format_arcus_client_id_matches_shared_arcus_client_order_id() {
+        for (epoch, seq) in [
+            (0_u16, 0_u64),
+            (1, 1),
+            (0x00ab, 0x0123_4567_89ab),
+            (u16::MAX, 0xFFFF_FFFF_FFFF),
+        ] {
+            let local = format_arcus_client_id(epoch, seq).unwrap();
+            let shared = crate::execution::ArcusClientOrderId::format(epoch, seq).unwrap();
+            assert_eq!(
+                local.as_bytes(),
+                shared.as_str().as_bytes(),
+                "{epoch}/{seq}"
+            );
+        }
+        assert!(format_arcus_client_id(1, 1 << 48).is_err());
+        assert!(crate::execution::ArcusClientOrderId::format(1, 1 << 48).is_err());
+    }
+
+    #[test]
+    fn not_sent_intent_resolves_and_allows_clean_restart() {
+        let jpath = temp_journal_path("not_sent");
+        let mut j = ExecutionJournal::open_and_check_restart(&jpath).unwrap();
+        let cfg = test_cfg();
+        j.append(&turnover_session_start_record(&cfg, j.session_epoch(), 1_000).unwrap())
+            .unwrap();
+        let cid = format_arcus_client_id(j.session_epoch(), 3).unwrap();
+        j.append(
+            &turnover_intent_open_record(
+                &cid,
+                ARCUS_JOURNAL_VENUE,
+                1,
+                "arcus_alo_maker",
+                OrderSide::Sell,
+                0.5,
+                101.25,
+                1_001,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(j.is_unresolved(&cid));
+        j.append(&turnover_intent_not_sent_record(&cid, "rejected".to_owned(), 1_002).unwrap())
+            .unwrap();
+        assert!(!j.is_unresolved(&cid));
+        assert_eq!(j.unresolved_count(), 0);
+        j.write_clean_shutdown(journal_ns_from_ms(1_003).unwrap())
+            .unwrap();
+        drop(j);
+
+        let raw = fs::read_to_string(&jpath).unwrap();
+        assert!(
+            raw.contains("\"event\":\"intent_cancelled_locally\""),
+            "{raw}"
+        );
+        let summary = ExecutionJournal::check_clean_restart(&jpath).unwrap();
+        assert_eq!(summary.next_session_epoch, 2);
+        remove_journal_files(&jpath);
+    }
+
+    #[test]
+    fn turnover_records_round_trip_audit_fields() {
+        let cfg = test_cfg();
+        let start = turnover_session_start_record(&cfg, 7, 1_234).unwrap();
+        let ExecutionJournalRecord::SessionStart {
+            session_epoch,
+            symbol,
+            journal_ns,
+            context: Some(ctx),
+            ..
+        } = &start
+        else {
+            panic!("expected SessionStart with context: {start:?}");
+        };
+        assert_eq!(*session_epoch, 7);
+        assert_eq!(symbol, &cfg.symbol);
+        assert_eq!(*journal_ns, JournalNs(1_234_000_000));
+        assert_eq!(ctx.network, cfg.network);
+        assert_eq!(ctx.arcus_symbol, cfg.arcus_symbol);
+        assert_eq!(ctx.lighter_rh_market_id, cfg.lighter_rh_market_id);
+        assert_eq!(ctx.dry_run, cfg.dry_run);
+        assert_eq!(ctx.live_enabled, cfg.live_enabled);
+
+        let terminal = turnover_intent_terminal_record(
+            "rh-0007-00000000000a",
+            None,
+            "completed",
+            0.3,
+            123.456_789,
+            -0.1,
+            0.30000000000000004,
+            2_000,
+        )
+        .unwrap();
+        let unverified = ExecutionJournalRecord::ShutdownUnverified {
+            session_epoch: 7,
+            reason: "HTTP 429".to_owned(),
+            unresolved_count: 2,
+            journal_ns: journal_ns_from_ms(3_000).unwrap(),
+            positions: Some(turnover_shutdown_audit(Some(1), None, Some(0.25), None)),
+        };
+        let accepted =
+            turnover_intent_accepted_record("a-0007-000000000001", None, 200, "OK".into(), 1)
+                .unwrap();
+        for record in [&start, &terminal, &unverified, &accepted] {
+            let line = serde_json::to_string(record).unwrap();
+            let back: ExecutionJournalRecord = serde_json::from_str(&line).unwrap();
+            assert_eq!(&back, record, "{line}");
+        }
+
+        let v: serde_json::Value = serde_json::to_value(&terminal).unwrap();
+        assert_eq!(v["event"], "intent_terminal");
+        assert_eq!(v["filled_qty"], "0.3");
+        assert_eq!(v["avg_price"], "123.456789");
+        assert_eq!(v["positions"]["arc_pos"], "-0.1");
+        // Shortest round-trip Display keeps the exact f64.
+        assert_eq!(v["positions"]["rh_pos"], "0.30000000000000004");
+        assert_eq!(
+            v["positions"]["rh_pos"]
+                .as_str()
+                .unwrap()
+                .parse::<f64>()
+                .unwrap(),
+            0.30000000000000004
+        );
+
+        let v: serde_json::Value = serde_json::to_value(&unverified).unwrap();
+        assert_eq!(v["unresolved_count"], 2);
+        assert_eq!(v["positions"]["open_orders_arcus"], 1);
+        assert_eq!(v["positions"]["arc_pos"], "0.25");
+        // Unobserved values stay absent (unknown), never zero.
+        assert!(v["positions"].get("open_orders_rh").is_none());
+        assert!(v["positions"].get("rh_pos").is_none());
+
+        let v: serde_json::Value = serde_json::to_value(&accepted).unwrap();
+        assert_eq!(v["http_status"], 200);
+        assert_eq!(v["status"], "OK");
+        assert!(journal_ns_from_ms(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn legacy_turnover_journal_lines_fail_closed() {
+        // Former private TurnoverJournal formats are not readable by ExecutionJournal:
+        // any such line must refuse restart instead of being silently skipped.
+        let legacy = [
+            r#"{"event":"session_start","session_epoch":1,"network":"mainnet","symbol":"NVDA","arcus_symbol":"NVDA-USD","lighter_rh_market_id":15,"dry_run":false,"live_enabled":true,"journal_ms":1000}"#,
+            r#"{"event":"intent_open","intent_id":"a-0001-000000000001","kind":"arcus_alo_maker","side":"buy","qty":1.0,"price":100.0,"journal_ms":1001}"#,
+            r#"{"event":"intent_not_sent","intent_id":"a-0001-000000000001","reason":"x","journal_ms":1002}"#,
+            r#"{"event":"clean_shutdown","journal_ms":1003}"#,
+        ];
+        for (i, line) in legacy.iter().enumerate() {
+            let jpath = temp_journal_path(&format!("legacy_{i}"));
+            fs::write(&jpath, format!("{line}\n")).unwrap();
+            let err = ExecutionJournal::check_clean_restart(&jpath).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("corrupt journal"),
+                "{i}: {err:#}"
+            );
+            assert!(ExecutionJournal::open_and_check_restart(&jpath).is_err());
+            remove_journal_files(&jpath);
+        }
     }
 
     #[test]

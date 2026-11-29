@@ -82,9 +82,15 @@ Arcus-primary zero-points turnover methods (`OPT-01` verified fee tiers: Arcus R
      a draining halt.
 6. **Fail-Closed Live Canary Gates (`--canary`):**
    - Refuses unless `dry_run = false`, `live_enabled = true`, `require_arcus_cancel_lease = true`,
-     explicit `--confirm-live-canary` flag is passed, `TurnoverJournal` passes clean-restart
-     verification, both venues start flat with zero open orders, and `LighterTrading`
-     can initialize the pinned Linux x86-64 signer on Robinhood Chain (`chain_id = 466324`).
+     explicit `--confirm-live-canary` flag is passed, the shared `ExecutionJournal`
+     (`src/execution/journal.rs`) passes clean-restart verification, both venues start flat
+     with zero open orders, and `LighterTrading` can initialize the pinned Linux x86-64 signer
+     on Robinhood Chain (`chain_id = 466324`).
+   - The journal refuses restart on any unresolved intent (opened or gateway 200/202 ack
+     without a terminal or not-sent record), an unpaired `SessionStart`, or a
+     `ShutdownUnverified`. Lines from the former private turnover journal format do not
+     parse and also refuse restart. The session epoch in client ids is kept in the
+     `<journal>.epoch` sidecar as well, so deleting the journal never reuses an epoch.
 
 ## 3. Verification & Operator Commands
 
@@ -113,5 +119,5 @@ cargo run --bin arcus_rh_turnover -- --canary-preflight examples/arcus_rh_turnov
 - [ ] Empirical `W01-W27` benchmark and toxic-fill stress (`strict_through 50%`, `opposite_touch`) reviewed and approved (`$/M` meets target).
 - [ ] `examples/arcus_rh_turnover_canary.toml` copied to a private runtime profile outside Git with `dry_run = false` and `live_enabled = true`.
 - [ ] `ARCUS_*` (`USDC`) and `LIGHTER_*` (`chain_id = 466324`, `USDG`, Standard `0/0 bps` verified, non-157 API key index) credentials verified via `--canary-preflight` on the target Linux x86-64 host.
-- [ ] Both venues confirmed flat (`position = 0`, `open_orders = 0`) and `TurnoverJournal` + `DailyLossGuard` state paths clean and writable (`0600`).
+- [ ] Both venues confirmed flat (`position = 0`, `open_orders = 0`) and `ExecutionJournal` (journal + `.epoch` sidecar) + `DailyLossGuard` state paths clean and writable (`0600`).
 - [ ] Explicit human authorization obtained before executing `--canary ... --confirm-live-canary`.

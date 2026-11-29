@@ -4,6 +4,12 @@
 //! `SessionStart` to pair with `CleanShutdown`, treats `ShutdownUnverified` as a startup
 //! blocker, and keeps `IntentAccepted202` UNRESOLVED until `IntentTerminal` arrives.
 //!
+//! Epoch sidecar: the highest allocated epoch is also kept in `<journal>.epoch`
+//! ([`epoch_sidecar_path`]), fsync'd when the journal is opened and before any `SessionStart`
+//! can be written. The next epoch is `max(journal, sidecar) + 1`, so deleting or replacing the
+//! journal file cannot reuse an epoch whose client ids (`a-{epoch:04x}-…`) a venue already saw.
+//! A corrupt sidecar fails closed.
+//!
 //! Torn tail: a crash during [`ExecutionJournal::append`] can leave a final line with no
 //! trailing newline that does not parse. The record was never acknowledged as durable, so no
 //! venue action depended on it. Startup reports it as [`TornJournalTail`] (still a restart
@@ -43,6 +49,31 @@ pub struct TornJournalTail {
     pub len: u64,
 }
 
+/// Arcus maker + Lighter-RH hedge (turnover track) session parameters recorded with
+/// `SessionStart` for audit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnoverSessionContext {
+    pub network: String,
+    pub arcus_symbol: String,
+    pub lighter_rh_market_id: i64,
+    pub dry_run: bool,
+    pub live_enabled: bool,
+}
+
+/// Two-venue (Arcus / Lighter-RH) position and open-order evidence for audit. Quantities
+/// are exact decimal strings; `None` means the value was not observed (unknown, not zero).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnoverPositionAudit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arc_pos: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rh_pos: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_orders_arcus: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_orders_rh: Option<usize>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum ExecutionJournalRecord {
@@ -52,6 +83,8 @@ pub enum ExecutionJournalRecord {
         track: String,
         symbol: String,
         journal_ns: JournalNs,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<TurnoverSessionContext>,
     },
     IntentPendingCreate {
         client_id: String,
@@ -61,12 +94,22 @@ pub enum ExecutionJournalRecord {
         qty: String,
         price: String,
         journal_ns: JournalNs,
+        /// Intent class for audit (e.g. `arcus_alo_maker`, `lighter_rh_ioc_hedge`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
     },
     /// HTTP/WS `202 Accepted` gateway ACK: MUST remain unresolved on crash/restart until `IntentTerminal`!
+    ///
+    /// Also used for a `200` submit receipt: neither is terminal evidence.
     IntentAccepted202 {
         client_id: String,
         order_id: Option<String>,
         journal_ns: JournalNs,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        http_status: Option<u16>,
+        /// Venue-reported submit status, verbatim.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
     },
     IntentCancelledLocally {
         client_id: String,
@@ -80,6 +123,9 @@ pub enum ExecutionJournalRecord {
         filled_qty: String,
         avg_price: Option<String>,
         journal_ns: JournalNs,
+        /// Positions observed when the intent was released.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        positions: Option<TurnoverPositionAudit>,
     },
     CleanShutdown {
         session_epoch: u16,
@@ -90,6 +136,9 @@ pub enum ExecutionJournalRecord {
         reason: String,
         unresolved_count: usize,
         journal_ns: JournalNs,
+        /// Best-effort post-failure venue state; unobserved values stay `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        positions: Option<TurnoverPositionAudit>,
     },
     /// Operator- or supervisor-recorded proof that a dirty session was reconciled against
     /// every venue it touched. Written only by [`ExecutionJournal::record_reconciled_recovery`].
@@ -155,6 +204,9 @@ impl ExecutionJournal {
             file.write_all(b"\n")?;
             file.sync_all()?;
         }
+        // Claim the epoch in the sidecar before any SessionStart can be written, so a deleted
+        // or replaced journal never hands out the same epoch (and client ids) again.
+        write_epoch_sidecar(&epoch_sidecar_path(path), summary.next_session_epoch)?;
         Ok(Self::from_locked(file, summary.next_session_epoch))
     }
 
@@ -193,13 +245,13 @@ impl ExecutionJournal {
                 path.display()
             );
         }
-        if let Some((_, reason)) = scan.blocking_unverified {
+        if let Some((_, reason)) = scan.blocking_unverified.as_ref() {
             bail!(
                 "dirty journal {}: prior shutdown unverified ({reason}); reconcile before restart",
                 path.display()
             );
         }
-        scan.summary()
+        scan.summary(read_epoch_sidecar(&epoch_sidecar_path(path))?)
     }
 
     /// Append a [`ExecutionJournalRecord::RecoveryReconciled`] record that clears a dirty
@@ -409,6 +461,7 @@ impl ExecutionJournal {
             track: track.into(),
             symbol: symbol.into(),
             journal_ns,
+            context: None,
         })
     }
 
@@ -424,11 +477,23 @@ impl ExecutionJournal {
         reason: impl Into<String>,
         journal_ns: JournalNs,
     ) -> Result<()> {
+        self.write_shutdown_unverified_with_positions(reason, None, journal_ns)
+    }
+
+    /// [`Self::write_shutdown_unverified`] plus best-effort post-failure venue evidence.
+    /// `unresolved_count` is this session's in-memory unresolved intent count.
+    pub fn write_shutdown_unverified_with_positions(
+        &mut self,
+        reason: impl Into<String>,
+        positions: Option<TurnoverPositionAudit>,
+        journal_ns: JournalNs,
+    ) -> Result<()> {
         self.append(&ExecutionJournalRecord::ShutdownUnverified {
             session_epoch: self.session_epoch,
             reason: reason.into(),
             unresolved_count: self.unresolved.len(),
             journal_ns,
+            positions,
         })
     }
 }
@@ -445,13 +510,14 @@ struct JournalScan {
 }
 
 impl JournalScan {
-    fn summary(&self) -> Result<JournalRestartSummary> {
-        let next_session_epoch = match self.max_epoch {
-            Some(prev) => prev
-                .checked_add(1)
-                .context("execution journal session_epoch u16 overflow")?,
-            None => 1,
-        };
+    /// `sidecar_epoch` is the highest epoch ever allocated per the `.epoch` sidecar (0 = none).
+    fn summary(&self, sidecar_epoch: u16) -> Result<JournalRestartSummary> {
+        let next_session_epoch = self
+            .max_epoch
+            .unwrap_or(0)
+            .max(sidecar_epoch)
+            .checked_add(1)
+            .context("execution journal session_epoch u16 overflow")?;
         Ok(JournalRestartSummary {
             next_session_epoch,
             last_completed_epoch: self.max_epoch,
@@ -616,6 +682,55 @@ fn lock_journal_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// Sidecar path `<journal>.epoch` holding the highest session epoch ever allocated.
+pub fn epoch_sidecar_path(journal_path: &Path) -> PathBuf {
+    let mut os = journal_path.as_os_str().to_owned();
+    os.push(".epoch");
+    PathBuf::from(os)
+}
+
+/// Read the sidecar epoch; a missing sidecar is 0. Anything unparsable fails closed.
+fn read_epoch_sidecar(epoch_path: &Path) -> Result<u16> {
+    match fs::read_to_string(epoch_path) {
+        Ok(raw) => raw
+            .trim()
+            .parse::<u16>()
+            .with_context(|| format!("corrupt session epoch sidecar {}", epoch_path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(err) => {
+            Err(err).with_context(|| format!("read epoch sidecar {}", epoch_path.display()))
+        }
+    }
+}
+
+/// Durably replace the sidecar with `epoch` (temp file + fsync + rename + directory fsync).
+/// Caller must hold the journal lock.
+fn write_epoch_sidecar(epoch_path: &Path, epoch: u16) -> Result<()> {
+    let parent = epoch_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp_os = epoch_path.as_os_str().to_owned();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+    {
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts
+            .open(&tmp_path)
+            .with_context(|| format!("open epoch sidecar {}", tmp_path.display()))?;
+        writeln!(f, "{epoch}")?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp_path, epoch_path)
+        .with_context(|| format!("install epoch sidecar {}", epoch_path.display()))?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,6 +745,11 @@ mod tests {
             "alephtx_exec_journal_{name}_{}_{nanos}.jsonl",
             std::process::id()
         ))
+    }
+
+    fn cleanup(path: &Path) {
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(epoch_sidecar_path(path));
     }
 
     #[test]
@@ -651,12 +771,15 @@ mod tests {
                 qty: "1".into(),
                 price: "100".into(),
                 journal_ns: JournalNs(11),
+                kind: None,
             })
             .unwrap();
             j.append(&ExecutionJournalRecord::IntentAccepted202 {
                 client_id: cid.to_string(),
                 order_id: Some("oid-1".into()),
                 journal_ns: JournalNs(12),
+                http_status: None,
+                status: None,
             })
             .unwrap();
 
@@ -676,6 +799,7 @@ mod tests {
                 filled_qty: "0".into(),
                 avg_price: None,
                 journal_ns: JournalNs(14),
+                positions: None,
             })
             .unwrap();
         }
@@ -688,7 +812,7 @@ mod tests {
             .unwrap();
         let cid2 = j2.next_arcus_client_order_id().unwrap();
         assert_eq!(cid2.as_str(), "a-0002-000000000001");
-        let _ = fs::remove_file(&path);
+        cleanup(&path);
     }
 
     #[test]
@@ -704,7 +828,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("unpaired SessionStart"));
-        let _ = fs::remove_file(&path);
+        cleanup(&path);
     }
 
     #[test]
@@ -721,7 +845,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("prior shutdown unverified"));
-        let _ = fs::remove_file(&path);
+        cleanup(&path);
     }
 
     #[test]
@@ -735,6 +859,8 @@ mod tests {
                 client_id: "a-0001-000000000001".into(),
                 order_id: None,
                 journal_ns: JournalNs(11),
+                http_status: None,
+                status: None,
             })
             .unwrap();
             j.write_shutdown_unverified("ws disconnect", JournalNs(20))
@@ -777,7 +903,7 @@ mod tests {
         assert!(
             ExecutionJournal::record_reconciled_recovery(&path, &proof, JournalNs(32)).is_err()
         );
-        let _ = fs::remove_file(&path);
+        cleanup(&path);
     }
 
     fn pending(cid: &str) -> ExecutionJournalRecord {
@@ -789,6 +915,7 @@ mod tests {
             qty: "1".into(),
             price: "100".into(),
             journal_ns: JournalNs(1),
+            kind: None,
         }
     }
 
@@ -797,6 +924,8 @@ mod tests {
             client_id: cid.into(),
             order_id: None,
             journal_ns: JournalNs(2),
+            http_status: None,
+            status: None,
         }
     }
 
@@ -808,6 +937,7 @@ mod tests {
             filled_qty: "0".into(),
             avg_price: None,
             journal_ns: JournalNs(3),
+            positions: None,
         }
     }
 
@@ -839,7 +969,7 @@ mod tests {
         j.append(&terminal("zzz")).unwrap();
         assert_eq!(j.unresolved_count(), 1);
         drop(j);
-        let _ = fs::remove_file(&path);
+        cleanup(&path);
     }
 
     #[test]
@@ -855,6 +985,7 @@ mod tests {
                 track: "t".into(),
                 symbol: "s".into(),
                 journal_ns: JournalNs(1),
+                context: None,
             })
             .is_err()
         );
@@ -872,7 +1003,7 @@ mod tests {
         j.write_clean_shutdown(JournalNs(4)).unwrap();
         drop(j);
         assert!(ExecutionJournal::check_clean_restart(&path).is_ok());
-        let _ = fs::remove_file(&path);
+        cleanup(&path);
     }
 
     fn write_clean_session(path: &Path) {
@@ -925,7 +1056,7 @@ mod tests {
         assert_eq!(summary.next_session_epoch, 2);
         // Nothing left to truncate.
         assert!(ExecutionJournal::truncate_torn_tail(&path, &torn).is_err());
-        let _ = fs::remove_file(&path);
+        cleanup(&path);
     }
 
     #[test]
@@ -948,7 +1079,7 @@ mod tests {
             len: 0,
         };
         assert!(ExecutionJournal::truncate_torn_tail(&path, &fake).is_err());
-        let _ = fs::remove_file(&path);
+        cleanup(&path);
     }
 
     #[test]
@@ -973,6 +1104,58 @@ mod tests {
         let summary = ExecutionJournal::check_clean_restart(&path).unwrap();
         assert_eq!(summary.next_session_epoch, 3);
         assert!(!summary.missing_final_newline);
-        let _ = fs::remove_file(&path);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn deleting_the_journal_never_reuses_a_session_epoch() {
+        let path = temp_journal_path("epoch_sidecar");
+        let sidecar = epoch_sidecar_path(&path);
+        write_clean_session(&path);
+        write_clean_session(&path);
+        assert_eq!(fs::read_to_string(&sidecar).unwrap().trim(), "2");
+
+        // Opening claims the epoch in the sidecar before SessionStart, so even a crash right
+        // after open (no SessionStart written) burns the epoch.
+        drop(ExecutionJournal::open_and_check_restart(&path).unwrap());
+        assert_eq!(fs::read_to_string(&sidecar).unwrap().trim(), "3");
+
+        fs::remove_file(&path).unwrap();
+        let summary = ExecutionJournal::check_clean_restart(&path).unwrap();
+        assert_eq!(summary.next_session_epoch, 4);
+        let mut j = ExecutionJournal::open_and_check_restart(&path).unwrap();
+        assert_eq!(j.session_epoch(), 4);
+        j.write_session_start("arcus", "turnover", "NVDA-USD", JournalNs(1))
+            .unwrap();
+        assert_eq!(
+            j.next_arcus_client_order_id().unwrap().as_str(),
+            "a-0004-000000000001"
+        );
+        j.write_clean_shutdown(JournalNs(2)).unwrap();
+        drop(j);
+
+        // A journal ahead of the sidecar (e.g. sidecar lost) still wins.
+        fs::remove_file(&sidecar).unwrap();
+        assert_eq!(
+            ExecutionJournal::check_clean_restart(&path)
+                .unwrap()
+                .next_session_epoch,
+            5
+        );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn corrupt_epoch_sidecar_fails_closed() {
+        let path = temp_journal_path("epoch_sidecar_corrupt");
+        write_clean_session(&path);
+        fs::write(epoch_sidecar_path(&path), "not-an-epoch\n").unwrap();
+        let err = ExecutionJournal::check_clean_restart(&path).unwrap_err();
+        assert!(format!("{err:#}").contains("corrupt session epoch sidecar"));
+        assert!(ExecutionJournal::open_and_check_restart(&path).is_err());
+        // An exhausted epoch space is refused rather than wrapped.
+        fs::write(epoch_sidecar_path(&path), format!("{}\n", u16::MAX)).unwrap();
+        assert!(ExecutionJournal::open_and_check_restart(&path).is_err());
+        cleanup(&path);
     }
 }

@@ -11,7 +11,7 @@
 //!   - `--canary-preflight <config.toml> --env <env_file>`: read-only account, fee-tier, balance,
 //!     margin, and clean-journal check (ZERO orders).
 //!   - `--canary <config.toml> --env <env_file> --confirm-live-canary`: guarded small-notional live
-//!     canary using `ArcusTrading` + `CancelLease` + `LighterTrading` IOC hedge + `TurnoverJournal` +
+//!     canary using `ArcusTrading` + `CancelLease` + `LighterTrading` IOC hedge + `ExecutionJournal` +
 //!     `DailyLossGuard` (refuses if `dry_run = true`, `live_enabled = false`, missing
 //!     `--confirm-live-canary`, or dirty journal).
 
@@ -29,6 +29,7 @@ use aleph_tx::exchanges::arcus::{
     },
 };
 use aleph_tx::exchanges::lighter::trading::{LighterCredentials, LighterDomain, LighterTrading};
+use aleph_tx::execution::{ExecutionJournal, JournalNs};
 use aleph_tx::order_budget::{
     ARCUS_IP_WEIGHT_ACCOUNT, ARCUS_IP_WEIGHT_FILLS_BASE, ARCUS_IP_WEIGHT_OPEN_ORDERS_BASE,
     ARCUS_IP_WEIGHT_OPEN_ORDERS_MAX, ARCUS_IP_WEIGHT_ORDER, ARCUS_IP_WEIGHT_ORDERS_BASE,
@@ -39,12 +40,14 @@ use aleph_tx::order_budget::{
 };
 use aleph_tx::shm_reader::{NUM_SYMBOLS, ShmReader};
 use aleph_tx::strategy::arcus_rh_turnover::{
-    ArcusMakerOms, ArcusRhTurnoverConfig, ArcusRhTurnoverEngine, CancelRpcOutcome, DirectLookup,
-    HistoryLookup, MAX_UNRESOLVED_EVIDENCE_ROUNDS, OrderSide, QuoteActionKind,
-    ReconcileOrderAction, TrackedMakerOrder, TurnoverJournal, TurnoverJournalEvent,
-    TurnoverReplayEvent, VenueBook, VenueOrderSnapshot, format_arcus_client_id,
-    is_terminal_order_status, lock_state_file, round_price_to_tick, round_qty_down_to_lot,
-    run_deterministic_replay,
+    ARCUS_JOURNAL_VENUE, ArcusMakerOms, ArcusRhTurnoverConfig, ArcusRhTurnoverEngine,
+    CancelRpcOutcome, DirectLookup, HistoryLookup, LIGHTER_RH_JOURNAL_VENUE,
+    MAX_UNRESOLVED_EVIDENCE_ROUNDS, OrderSide, QuoteActionKind, ReconcileOrderAction,
+    TrackedMakerOrder, TurnoverReplayEvent, VenueBook, VenueOrderSnapshot, format_arcus_client_id,
+    is_terminal_order_status, journal_ns_from_ms, lock_state_file, round_price_to_tick,
+    round_qty_down_to_lot, run_deterministic_replay, turnover_intent_accepted_record,
+    turnover_intent_not_sent_record, turnover_intent_open_record, turnover_intent_terminal_record,
+    turnover_session_start_record, turnover_shutdown_audit,
 };
 use aleph_tx::venues::{
     CapabilityAssetScope, CrossStablecoinHedgePolicy, audited_execution_capabilities,
@@ -922,7 +925,7 @@ fn validate_lighter_rh_env(
 async fn run_canary_preflight(config_path: &Path, env_path: &Path) -> Result<()> {
     let cfg = load_config(config_path)?;
     cfg.validate_shm_required()?;
-    TurnoverJournal::check_clean_restart(&cfg.journal_path)?;
+    ExecutionJournal::check_clean_restart(&cfg.journal_path)?;
     let env_map = read_env_map(env_path)?;
     let (arc_account, _arc_key, arc_idx, arc_addr) = parse_arcus_creds(&env_map)?;
     let (rh_account_idx, rh_chain_id) = validate_lighter_rh_env(&cfg, &env_map)?;
@@ -1816,7 +1819,7 @@ async fn mandatory_fills_backfill(
     ip_bucket: &mut IpReadBucketGuard,
     engine: &mut ArcusRhTurnoverEngine,
     oms: &mut ArcusMakerOms,
-    journal: &TurnoverJournal,
+    journal: &mut ExecutionJournal,
     seen_trade_ids: &mut HashSet<String>,
     last_fill_ts_us: &mut u64,
     last_fills_poll_ms: &mut u64,
@@ -1868,7 +1871,7 @@ async fn try_nonblocking_cost_breaker_eval(
     ip_bucket: &mut IpReadBucketGuard,
     engine: &mut ArcusRhTurnoverEngine,
     oms: &mut ArcusMakerOms,
-    journal: &TurnoverJournal,
+    journal: &mut ExecutionJournal,
     seen_trade_ids: &mut HashSet<String>,
     last_fill_ts_us: &mut u64,
     last_fills_poll_ms: &mut u64,
@@ -1911,7 +1914,7 @@ async fn poll_arcus_fills_paginated(
     ip_bucket: &mut IpReadBucketGuard,
     engine: &mut ArcusRhTurnoverEngine,
     oms: &mut ArcusMakerOms,
-    journal: &TurnoverJournal,
+    journal: &mut ExecutionJournal,
     seen_trade_ids: &mut HashSet<String>,
     last_fill_ts_us: &mut u64,
     last_fills_poll_ms: &mut u64,
@@ -2034,7 +2037,7 @@ fn apply_arcus_fill(
     fill: &ArcusFillSnap,
     engine: &mut ArcusRhTurnoverEngine,
     oms: &mut ArcusMakerOms,
-    journal: &TurnoverJournal,
+    journal: &mut ExecutionJournal,
     seen_trade_ids: &mut HashSet<String>,
 ) -> Result<()> {
     if fill.market_id != target_market_id {
@@ -2145,18 +2148,19 @@ fn release_order(
     status: &str,
     avg_px: f64,
     engine: &mut ArcusRhTurnoverEngine,
-    journal: &TurnoverJournal,
+    journal: &mut ExecutionJournal,
 ) -> Result<()> {
     let m = engine.metrics();
-    journal.append(&TurnoverJournalEvent::IntentTerminal {
-        intent_id: released.intent_id.clone(),
-        status: status.to_owned(),
-        filled_qty: released.applied_fill_qty(),
+    journal.append(&turnover_intent_terminal_record(
+        &released.intent_id,
+        released.order_id.clone(),
+        status,
+        released.applied_fill_qty(),
         avg_px,
-        arc_pos: m.arc_confirmed_pos,
-        rh_pos: m.rh_confirmed_pos,
-        journal_ms: unix_ms()?,
-    })?;
+        m.arc_confirmed_pos,
+        m.rh_confirmed_pos,
+        unix_ms()?,
+    )?)?;
     engine.on_cancel_ack(unix_ms()?, released.side, Some(released.order_seq))
 }
 
@@ -2166,7 +2170,7 @@ async fn apply_ws_order_update(
     arcus_budget: &mut ArcusThreePoolBudget,
     engine: &mut ArcusRhTurnoverEngine,
     oms: &mut ArcusMakerOms,
-    journal: &TurnoverJournal,
+    journal: &mut ExecutionJournal,
     ord: &aleph_tx::exchanges::arcus::private_ws::ArcusWsOrder,
     now_ms: u64,
     from_recent_closed: bool,
@@ -2225,7 +2229,7 @@ async fn handle_private_ws_event(
     arcus_budget: &mut ArcusThreePoolBudget,
     engine: &mut ArcusRhTurnoverEngine,
     oms: &mut ArcusMakerOms,
-    journal: &TurnoverJournal,
+    journal: &mut ExecutionJournal,
     seen_trade_ids: &mut HashSet<String>,
     last_fill_ts_us: &mut u64,
     ws_state: &mut PrivateWsRecoveryState,
@@ -2472,7 +2476,7 @@ async fn reconcile_pending_maker_orders(
     ip_bucket: &mut IpReadBucketGuard,
     engine: &mut ArcusRhTurnoverEngine,
     oms: &mut ArcusMakerOms,
-    journal: &TurnoverJournal,
+    journal: &mut ExecutionJournal,
     seen_trade_ids: &mut HashSet<String>,
     last_fill_ts_us: &mut u64,
     last_fills_poll_ms: &mut u64,
@@ -2890,7 +2894,7 @@ async fn recover_cancel_lease(
     rh_budget: &mut LighterStandardBudget,
     engine: &mut ArcusRhTurnoverEngine,
     oms: &mut ArcusMakerOms,
-    journal: &TurnoverJournal,
+    journal: &mut ExecutionJournal,
     daily_loss: &mut DailyLossGuard,
     seen_trade_ids: &mut HashSet<String>,
     last_fill_ts_us: &mut u64,
@@ -3048,15 +3052,16 @@ async fn recover_cancel_lease(
 
     // Clear all local maker slots and resolve any remaining open/accepted OMS intents.
     for ord in oms.drain_all() {
-        journal.append(&TurnoverJournalEvent::IntentTerminal {
-            intent_id: ord.intent_id.clone(),
-            status: "canceled_lease_recovery".to_owned(),
-            filled_qty: ord.applied_fill_qty(),
-            avg_px: ord.price,
+        journal.append(&turnover_intent_terminal_record(
+            &ord.intent_id,
+            ord.order_id.clone(),
+            "canceled_lease_recovery",
+            ord.applied_fill_qty(),
+            ord.price,
             arc_pos,
-            rh_pos: rh_snap.position,
-            journal_ms: unix_ms()?,
-        })?;
+            rh_snap.position,
+            unix_ms()?,
+        )?)?;
     }
     engine.reset_maker_slots_after_cancel_all();
 
@@ -3091,7 +3096,7 @@ async fn verify_rh_hedge_fill(
     cfg: &ArcusRhTurnoverConfig,
     rh_budget: &mut LighterStandardBudget,
     engine: &mut ArcusRhTurnoverEngine,
-    journal: &TurnoverJournal,
+    journal: &mut ExecutionJournal,
     dispatch: aleph_tx::strategy::arcus_rh_turnover::HedgeDispatch,
     qty: f64,
     px: f64,
@@ -3272,15 +3277,16 @@ async fn verify_rh_hedge_fill(
     *prev_rh_pos = after_pos;
     let failed = place_res.is_err() && filled <= 1e-12;
     engine.on_hedge_complete(unix_ms()?, dispatch.hedge_id, filled, px, failed)?;
-    journal.append(&TurnoverJournalEvent::IntentTerminal {
-        intent_id,
-        status: if failed { "failed" } else { "completed" }.to_owned(),
-        filled_qty: filled,
-        avg_px: px,
-        arc_pos: engine.metrics().arc_confirmed_pos,
-        rh_pos: after_pos,
-        journal_ms: unix_ms()?,
-    })?;
+    journal.append(&turnover_intent_terminal_record(
+        &intent_id,
+        None,
+        if failed { "failed" } else { "completed" },
+        filled,
+        px,
+        engine.metrics().arc_confirmed_pos,
+        after_pos,
+        unix_ms()?,
+    )?)?;
     Ok(())
 }
 
@@ -3291,7 +3297,7 @@ async fn perform_clean_shutdown(
     ip_bucket: &mut IpReadBucketGuard,
     engine: &mut ArcusRhTurnoverEngine,
     oms: &mut ArcusMakerOms,
-    journal: &TurnoverJournal,
+    journal: &mut ExecutionJournal,
     seen_trade_ids: &mut HashSet<String>,
     last_fill_ts_us: &mut u64,
     last_fills_poll_ms: &mut u64,
@@ -3346,15 +3352,16 @@ async fn perform_clean_shutdown(
     );
 
     for ord in oms.drain_all() {
-        journal.append(&TurnoverJournalEvent::IntentTerminal {
-            intent_id: ord.intent_id.clone(),
-            status: "canceled".to_owned(),
-            filled_qty: ord.applied_fill_qty(),
-            avg_px: ord.price,
-            arc_pos: arc_pos_now,
-            rh_pos: rh_snap_now.position,
-            journal_ms: unix_ms()?,
-        })?;
+        journal.append(&turnover_intent_terminal_record(
+            &ord.intent_id,
+            ord.order_id.clone(),
+            "canceled",
+            ord.applied_fill_qty(),
+            ord.price,
+            arc_pos_now,
+            rh_snap_now.position,
+            unix_ms()?,
+        )?)?;
     }
 
     if cfg.require_arcus_cancel_lease {
@@ -3363,15 +3370,13 @@ async fn perform_clean_shutdown(
             .context("disarm Arcus CancelLease during clean shutdown")?;
     }
 
-    journal.append(&TurnoverJournalEvent::CleanShutdown {
-        journal_ms: unix_ms()?,
-    })?;
+    journal.write_clean_shutdown(journal_ns_from_ms(unix_ms()?)?)?;
     Ok(())
 }
 
 async fn run_canary_live_inner(
     cfg: &ArcusRhTurnoverConfig,
-    journal: &TurnoverJournal,
+    journal: &mut ExecutionJournal,
     api: &dyn CanaryVenueApi,
     shm_reader: &mut ShmReader,
     shutdown: impl Future<Output = &'static str>,
@@ -3385,6 +3390,9 @@ async fn run_canary_live_inner(
     arcus_budget.ip_read = IpReadBucketGuard::new(1_500, 25, 10_000, 1)?;
     let mut rh_budget = LighterStandardBudget::new(45, 60_000, 1)?;
     let session_epoch = journal.session_epoch();
+    // `validate()` rejects negative ids; the journal stores venue market ids as u32.
+    let rh_journal_market_id = u32::try_from(cfg.lighter_rh_market_id)
+        .context("lighter_rh_market_id does not fit the journal market_id")?;
 
     let (arc_open, inv_arc, arc_start_eq, arc_rl_opt, rh_open_len, rh_start_snap) = tokio::try_join!(
         api.arcus_open_orders(),
@@ -3451,16 +3459,11 @@ async fn run_canary_live_inner(
         arcus_budget.record_schedule_cancel();
     }
 
-    journal.append(&TurnoverJournalEvent::SessionStart {
+    journal.append(&turnover_session_start_record(
+        cfg,
         session_epoch,
-        network: cfg.network.clone(),
-        symbol: cfg.symbol.clone(),
-        arcus_symbol: cfg.arcus_symbol.clone(),
-        lighter_rh_market_id: cfg.lighter_rh_market_id,
-        dry_run: cfg.dry_run,
-        live_enabled: cfg.live_enabled,
-        journal_ms: unix_ms()?,
-    })?;
+        unix_ms()?,
+    )?)?;
 
     let mut engine = ArcusRhTurnoverEngine::new_live(cfg.clone())?;
     engine.reconcile_positions(unix_ms()?, inv_arc, inv_rh)?;
@@ -3915,14 +3918,16 @@ async fn run_canary_live_inner(
                     cfg.tick_size,
                     dispatch.side.opposite(),
                 );
-                journal.append(&TurnoverJournalEvent::IntentOpen {
-                    intent_id: intent_id.clone(),
-                    kind: "lighter_rh_ioc_hedge".to_owned(),
-                    side: dispatch.side,
+                journal.append(&turnover_intent_open_record(
+                    &intent_id,
+                    LIGHTER_RH_JOURNAL_VENUE,
+                    rh_journal_market_id,
+                    "lighter_rh_ioc_hedge",
+                    dispatch.side,
                     qty,
-                    price: px,
-                    journal_ms: unix_ms()?,
-                })?;
+                    px,
+                    unix_ms()?,
+                )?)?;
                 verify_rh_hedge_fill(
                     api,
                     cfg,
@@ -3999,14 +4004,16 @@ async fn run_canary_live_inner(
                         }
                         let cid = format_arcus_client_id(session_epoch, order_seq)?;
                         let intent_id = cid.clone();
-                        journal.append(&TurnoverJournalEvent::IntentOpen {
-                            intent_id: intent_id.clone(),
-                            kind: "arcus_alo_maker".to_owned(),
+                        journal.append(&turnover_intent_open_record(
+                            &intent_id,
+                            ARCUS_JOURNAL_VENUE,
+                            u32::from(api.arcus_market_id()),
+                            "arcus_alo_maker",
                             side,
                             qty,
                             price,
-                            journal_ms: unix_ms()?,
-                        })?;
+                            unix_ms()?,
+                        )?)?;
                         oms.on_place_submit(
                             order_seq,
                             side,
@@ -4037,22 +4044,22 @@ async fn run_canary_live_inner(
                                     &r.status,
                                 );
                                 // Write IntentAccepted202 (remains UNRESOLVED until terminal fill/cancel!).
-                                journal.append(&TurnoverJournalEvent::IntentAccepted202 {
-                                    intent_id,
-                                    order_id: r.order_id,
-                                    client_id: Some(cid),
-                                    http_status: r.http_status,
-                                    status: r.status,
-                                    journal_ms: unix_ms()?,
-                                })?;
+                                // Turnover Arcus intent ids are the venue client id.
+                                journal.append(&turnover_intent_accepted_record(
+                                    &intent_id,
+                                    r.order_id,
+                                    r.http_status,
+                                    r.status,
+                                    unix_ms()?,
+                                )?)?;
                             }
                             Ok(r) => {
                                 oms.on_place_rejected(order_seq);
-                                journal.append(&TurnoverJournalEvent::IntentNotSent {
-                                    intent_id,
-                                    reason: r.rejection_reason.unwrap_or(r.status),
-                                    journal_ms: unix_ms()?,
-                                })?;
+                                journal.append(&turnover_intent_not_sent_record(
+                                    &intent_id,
+                                    r.rejection_reason.unwrap_or(r.status),
+                                    unix_ms()?,
+                                )?)?;
                                 engine.on_cancel_ack(unix_ms()?, side, Some(order_seq))?;
                             }
                             Err(err) => {
@@ -4077,11 +4084,11 @@ async fn run_canary_live_inner(
                                     )
                                 ) {
                                     oms.on_place_rejected(order_seq);
-                                    journal.append(&TurnoverJournalEvent::IntentNotSent {
-                                        intent_id,
-                                        reason: err.to_string(),
-                                        journal_ms: unix_ms()?,
-                                    })?;
+                                    journal.append(&turnover_intent_not_sent_record(
+                                        &intent_id,
+                                        err.to_string(),
+                                        unix_ms()?,
+                                    )?)?;
                                     engine.on_cancel_ack(unix_ms()?, side, Some(order_seq))?;
                                 } else {
                                     // Uncertain outcome: keep PendingCreate in OMS & reserve until reconciled.
@@ -4163,7 +4170,7 @@ async fn run_canary_live_with_api(
     opts: CanaryLoopOptions,
 ) -> Result<()> {
     cfg.validate_live_canary(confirm_live_canary)?;
-    let journal = TurnoverJournal::open_and_check_restart(cfg.journal_path.clone())?;
+    let mut journal = ExecutionJournal::open_and_check_restart(&cfg.journal_path)?;
     let mut lock_path = cfg.daily_loss_state_path.as_os_str().to_owned();
     lock_path.push(".lock");
     let _guard_lock = lock_state_file(Path::new(&lock_path))?;
@@ -4171,7 +4178,7 @@ async fn run_canary_live_with_api(
     let mut shm_reader = ShmReader::open(&cfg.bbo_shm_path, NUM_SYMBOLS)
         .with_context(|| format!("live canary requires BBO SHM at {}", cfg.bbo_shm_path))?;
 
-    let res = run_canary_live_inner(cfg, &journal, api, &mut shm_reader, shutdown, opts).await;
+    let res = run_canary_live_inner(cfg, &mut journal, api, &mut shm_reader, shutdown, opts).await;
     if let Err(ref err) = res {
         let _ = api.arcus_cancel_all().await;
         let open_orders_arcus = api.arcus_open_orders().await.ok().map(|v| v.len());
@@ -4182,14 +4189,21 @@ async fn run_canary_live_with_api(
             .await
             .ok()
             .map(|s| s.position);
-        let _ = journal.append(&TurnoverJournalEvent::ShutdownUnverified {
-            reason: err.to_string(),
-            open_orders_arcus,
-            open_orders_rh,
-            arc_pos,
-            rh_pos,
-            journal_ms: unix_ms().unwrap_or(0),
-        });
+        // Best effort: unresolved_count is this session's in-memory unresolved intents.
+        let journal_ns = unix_ms()
+            .ok()
+            .and_then(|ms| journal_ns_from_ms(ms).ok())
+            .unwrap_or(JournalNs(0));
+        let _ = journal.write_shutdown_unverified_with_positions(
+            err.to_string(),
+            Some(turnover_shutdown_audit(
+                open_orders_arcus,
+                open_orders_rh,
+                arc_pos,
+                rh_pos,
+            )),
+            journal_ns,
+        );
     }
     res
 }
@@ -4357,19 +4371,25 @@ mod tests {
     #[test]
     fn journal_rejects_dirty_unresolved_intent_and_unverified_shutdown() {
         let jpath = temp_file("dirty_journal.ndjson", "");
-        let j = TurnoverJournal::open_and_check_restart(jpath.clone()).unwrap();
-        j.append(&TurnoverJournalEvent::IntentOpen {
-            intent_id: "i1".to_owned(),
-            kind: "lighter_rh_ioc_hedge".to_owned(),
-            side: OrderSide::Sell,
-            qty: 1.0,
-            price: 100.0,
-            journal_ms: 1_000,
-        })
+        let mut j = ExecutionJournal::open_and_check_restart(&jpath).unwrap();
+        j.append(
+            &turnover_intent_open_record(
+                "i1",
+                LIGHTER_RH_JOURNAL_VENUE,
+                15,
+                "lighter_rh_ioc_hedge",
+                OrderSide::Sell,
+                1.0,
+                100.0,
+                1_000,
+            )
+            .unwrap(),
+        )
         .unwrap();
         drop(j);
-        let err = TurnoverJournal::check_clean_restart(&jpath).unwrap_err();
+        let err = ExecutionJournal::check_clean_restart(&jpath).unwrap_err();
         assert!(err.to_string().contains("unresolved intents"));
+        fs::remove_file(aleph_tx::execution::epoch_sidecar_path(&jpath)).unwrap();
         fs::remove_file(jpath).unwrap();
     }
 
@@ -5397,7 +5417,7 @@ mod tests {
             journal_raw.contains("\"event\":\"shutdown_unverified\""),
             "expected ShutdownUnverified in journal:\n{journal_raw}"
         );
-        let restart_err = TurnoverJournal::check_clean_restart(&cfg.journal_path).unwrap_err();
+        let restart_err = ExecutionJournal::check_clean_restart(&cfg.journal_path).unwrap_err();
         assert!(
             restart_err.to_string().contains("dirty journal"),
             "restart_err={restart_err}"
@@ -5479,7 +5499,7 @@ mod tests {
                 journal_raw.contains("\"event\":\"shutdown_unverified\""),
                 "expected ShutdownUnverified in journal:\n{journal_raw}"
             );
-            let restart_err = TurnoverJournal::check_clean_restart(&cfg.journal_path).unwrap_err();
+            let restart_err = ExecutionJournal::check_clean_restart(&cfg.journal_path).unwrap_err();
             assert!(
                 restart_err.to_string().contains("dirty journal"),
                 "restart_err={restart_err}"
@@ -5529,7 +5549,7 @@ mod tests {
         };
         let srv_dirty = spawn_fake_venue(init_dirty).await;
         let api_dirty = HttpFakeVenueApi::new(srv_dirty.base_url.clone());
-        let journal = TurnoverJournal::open_and_check_restart(cfg.journal_path.clone()).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&cfg.journal_path).unwrap();
         let mut ip_bucket = IpReadBucketGuard::default();
         let mut rh_budget = LighterStandardBudget::default();
         let mut engine = ArcusRhTurnoverEngine::new(cfg.clone()).unwrap();
@@ -5551,7 +5571,7 @@ mod tests {
             &mut rh_budget,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut daily_loss,
             &mut seen,
             &mut last_fill_us,
@@ -5616,7 +5636,7 @@ mod tests {
             &mut rh_budget,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut daily_loss,
             &mut seen,
             &mut last_fill_us,
@@ -5725,7 +5745,7 @@ mod tests {
         assert!(st.arm_calls >= 1);
         assert_eq!(st.disarm_calls, 1, "clean shutdown must disarm CancelLease");
         drop(st);
-        TurnoverJournal::check_clean_restart(&cfg.journal_path).unwrap();
+        ExecutionJournal::check_clean_restart(&cfg.journal_path).unwrap();
 
         // Also test failed disarm -> writes ShutdownUnverified and blocks restart!
         let mut init_fail_disarm = FakeVenueState {
@@ -5751,7 +5771,7 @@ mod tests {
         .await
         .expect_err("expected disarm failure to fail shutdown");
         assert!(err.to_string().contains("disarm"), "err={err}");
-        assert!(TurnoverJournal::check_clean_restart(&cfg.journal_path).is_err());
+        assert!(ExecutionJournal::check_clean_restart(&cfg.journal_path).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -5821,7 +5841,7 @@ mod tests {
             err_wm.to_string().contains("transaction_time"),
             "err={err_wm}"
         );
-        assert!(TurnoverJournal::check_clean_restart(&cfg.journal_path).is_err());
+        assert!(ExecutionJournal::check_clean_restart(&cfg.journal_path).is_err());
         let _ = fs::remove_dir_all(&dir);
 
         // Test B: Unified dual-leg equity baseline = arc_equity(200) + rh_equity(200) = 400 (NOT allocated_capital_usd=500),
@@ -5882,7 +5902,7 @@ mod tests {
     async fn fake_venue_sliding_cursor_paginates_over_50_fills() {
         let dir = test_dir("paginated_fills");
         let jpath = dir.join("journal.ndjson");
-        let journal = TurnoverJournal::open_and_check_restart(jpath).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&jpath).unwrap();
         let cfg = ArcusRhTurnoverConfig::default();
         let mut engine = ArcusRhTurnoverEngine::new(cfg).unwrap();
         let mut oms = ArcusMakerOms::new();
@@ -5924,7 +5944,7 @@ mod tests {
             &mut ip_bucket,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut seen,
             &mut last_fill_ts_us,
             &mut last_poll_ms,
@@ -6729,7 +6749,7 @@ mod tests {
     {
         let dir = test_dir("reconcile_5min_budget");
         let jpath = dir.join("journal.ndjson");
-        let journal = TurnoverJournal::open_and_check_restart(jpath).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&jpath).unwrap();
         let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
         let mut oms = ArcusMakerOms::new();
         // Uncertain never-delivered order: PendingCreate -> PendingCancel with was_ever_open=false.
@@ -6784,7 +6804,7 @@ mod tests {
                 &mut ip_bucket,
                 &mut engine,
                 &mut oms,
-                &journal,
+                &mut journal,
                 &mut seen,
                 &mut last_fill_ts_us,
                 &mut last_poll_ms,
@@ -6901,7 +6921,7 @@ mod tests {
         let api_fill = HttpFakeVenueApi::new(srv_fill.base_url.clone());
 
         let jpath = dir.join("j_a.ndjson");
-        let journal = TurnoverJournal::open_and_check_restart(jpath).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&jpath).unwrap();
         let mut engine = ArcusRhTurnoverEngine::new(cfg.clone()).unwrap();
         engine
             .on_passive_fill(1_000, OrderSide::Buy, None, 1.0, 99.99)
@@ -6938,7 +6958,7 @@ mod tests {
             &cfg,
             &mut rh_budget,
             &mut engine,
-            &journal,
+            &mut journal,
             dispatch,
             1.0,
             100.06,
@@ -7015,7 +7035,7 @@ mod tests {
             &cfg,
             &mut rh_budget_zero,
             &mut engine_zero,
-            &journal,
+            &mut journal,
             dispatch_zero,
             1.0,
             100.06,
@@ -7074,7 +7094,7 @@ mod tests {
             &cfg,
             &mut rh_budget_cap,
             &mut engine_cap,
-            &journal,
+            &mut journal,
             dispatch_cap,
             1.0,
             100.06,
@@ -7135,7 +7155,7 @@ mod tests {
         })
         .await;
         let api = HttpFakeVenueApi::new(srv.base_url.clone());
-        let journal = TurnoverJournal::open_and_check_restart(dir.join("j.ndjson")).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&dir.join("j.ndjson")).unwrap();
         let mut engine = ArcusRhTurnoverEngine::new(cfg.clone()).unwrap();
         engine
             .on_passive_fill(1_000, OrderSide::Buy, None, 1.0, 99.99)
@@ -7152,7 +7172,7 @@ mod tests {
             &cfg,
             &mut rh_budget,
             &mut engine,
-            &journal,
+            &mut journal,
             dispatch,
             1.0,
             100.06,
@@ -7189,7 +7209,7 @@ mod tests {
         })
         .await;
         let api = HttpFakeVenueApi::new(srv.base_url.clone());
-        let journal = TurnoverJournal::open_and_check_restart(dir.join("j.ndjson")).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&dir.join("j.ndjson")).unwrap();
         let mut engine = ArcusRhTurnoverEngine::new(cfg.clone()).unwrap();
         engine
             .on_passive_fill(1_000, OrderSide::Buy, None, 1.0, 99.99)
@@ -7212,7 +7232,7 @@ mod tests {
             &cfg,
             &mut rh_budget,
             &mut engine,
-            &journal,
+            &mut journal,
             first,
             1.0,
             100.06,
@@ -7253,7 +7273,7 @@ mod tests {
             &cfg,
             &mut rh_budget,
             &mut engine,
-            &journal,
+            &mut journal,
             retry,
             1.0,
             100.06,
@@ -7283,7 +7303,7 @@ mod tests {
     #[tokio::test]
     async fn venue_filled_order_without_fill_keeps_reservation_then_halts() {
         let dir = test_dir("filled_no_fill");
-        let journal = TurnoverJournal::open_and_check_restart(dir.join("j.ndjson")).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&dir.join("j.ndjson")).unwrap();
         let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
         let mut oms = ArcusMakerOms::new();
         let cid = "a-0001-000000000001";
@@ -7334,7 +7354,7 @@ mod tests {
                 &mut ip_bucket,
                 &mut engine,
                 &mut oms,
-                &journal,
+                &mut journal,
                 &mut seen,
                 &mut last_fill_ts_us,
                 &mut last_poll_ms,
@@ -7368,7 +7388,7 @@ mod tests {
     #[tokio::test]
     async fn venue_filled_order_releases_after_late_fill_is_applied() {
         let dir = test_dir("filled_late_fill");
-        let journal = TurnoverJournal::open_and_check_restart(dir.join("j.ndjson")).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&dir.join("j.ndjson")).unwrap();
         let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
         let mut oms = ArcusMakerOms::new();
         let cid = "a-0001-000000000001";
@@ -7409,7 +7429,7 @@ mod tests {
             &mut ip_bucket,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut seen,
             &mut last_fill_ts_us,
             &mut last_poll_ms,
@@ -7431,7 +7451,7 @@ mod tests {
             &mut ip_bucket,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut seen,
             &mut last_fill_ts_us,
             &mut last_poll_ms,
@@ -7451,7 +7471,7 @@ mod tests {
     #[tokio::test]
     async fn underfunded_reconcile_round_keeps_pending_cancel_and_sends_nothing() {
         let dir = test_dir("pc_no_direct");
-        let journal = TurnoverJournal::open_and_check_restart(dir.join("j.ndjson")).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&dir.join("j.ndjson")).unwrap();
         let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
         let mut oms = ArcusMakerOms::new();
         let cid = "a-0001-000000000001";
@@ -7484,7 +7504,7 @@ mod tests {
             &mut ip_bucket,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut seen,
             &mut last_fill_ts_us,
             &mut last_poll_ms,
@@ -7509,7 +7529,7 @@ mod tests {
     #[tokio::test]
     async fn underfunded_fills_backfill_defers_without_reading_or_moving_watermark() {
         let dir = test_dir("fills_deferred");
-        let journal = TurnoverJournal::open_and_check_restart(dir.join("j.ndjson")).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&dir.join("j.ndjson")).unwrap();
         let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
         let mut oms = ArcusMakerOms::new();
         let base_ts = 1_700_000_000_000_000_u64;
@@ -7539,7 +7559,7 @@ mod tests {
             &mut ip_bucket,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut seen,
             &mut last_fill_ts_us,
             &mut last_poll_ms,
@@ -7574,7 +7594,7 @@ mod tests {
             &mut big_bucket,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut seen,
             &mut last_fill_ts_us,
             &mut last_poll_ms,
@@ -7602,7 +7622,8 @@ mod tests {
             } else {
                 "filled_404_open"
             });
-            let journal = TurnoverJournal::open_and_check_restart(dir.join("j.ndjson")).unwrap();
+            let mut journal =
+                ExecutionJournal::open_and_check_restart(&dir.join("j.ndjson")).unwrap();
             let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
             let mut oms = ArcusMakerOms::new();
             let cid = "a-0001-000000000001";
@@ -7638,7 +7659,7 @@ mod tests {
                     &mut ip_bucket,
                     &mut engine,
                     &mut oms,
-                    &journal,
+                    &mut journal,
                     &mut seen,
                     &mut last_fill_ts_us,
                     &mut last_poll_ms,
@@ -7690,7 +7711,7 @@ mod tests {
         })
         .await;
         let api = HttpFakeVenueApi::new(srv.base_url.clone());
-        let journal = TurnoverJournal::open_and_check_restart(dir.join("j.ndjson")).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&dir.join("j.ndjson")).unwrap();
         let mut engine = ArcusRhTurnoverEngine::new(cfg.clone()).unwrap();
         engine
             .on_passive_fill(1_000, OrderSide::Buy, None, 1.0, 99.99)
@@ -7714,7 +7735,7 @@ mod tests {
             &cfg,
             &mut rh_budget,
             &mut engine,
-            &journal,
+            &mut journal,
             h1,
             1.0,
             100.06,
@@ -7750,7 +7771,7 @@ mod tests {
             &cfg,
             &mut rh_budget,
             &mut engine,
-            &journal,
+            &mut journal,
             aleph_tx::strategy::arcus_rh_turnover::HedgeDispatch {
                 hedge_id: 99,
                 side: OrderSide::Buy,
@@ -7806,7 +7827,7 @@ mod tests {
             &cfg,
             &mut rh_budget,
             &mut engine_b,
-            &journal,
+            &mut journal,
             aleph_tx::strategy::arcus_rh_turnover::HedgeDispatch {
                 hedge_id: 2,
                 side: OrderSide::Sell,
@@ -7841,7 +7862,7 @@ mod tests {
         // reservation, makes no partial `/v1/fills` read, and fails closed once the deferral
         // outlasts `MAX_FILLS_BUDGET_WAIT_MS`.
         let dir = test_dir("fills_defer_halt");
-        let journal = TurnoverJournal::open_and_check_restart(dir.join("j.ndjson")).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&dir.join("j.ndjson")).unwrap();
         let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
         let mut oms = ArcusMakerOms::new();
         let cid = "a-0001-000000000001";
@@ -7877,7 +7898,7 @@ mod tests {
             &mut ip_bucket,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut seen,
             &mut last_fill_ts_us,
             &mut last_poll_ms,
@@ -7901,7 +7922,7 @@ mod tests {
             &mut ip_bucket,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut seen,
             &mut last_fill_ts_us,
             &mut last_poll_ms,
@@ -8045,7 +8066,7 @@ mod tests {
             "fills_reqs={fills_reqs}"
         );
         drop(st_b);
-        assert!(TurnoverJournal::check_clean_restart(&cfg2.journal_path).is_err());
+        assert!(ExecutionJournal::check_clean_restart(&cfg2.journal_path).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -8053,7 +8074,7 @@ mod tests {
     async fn pending_create_order_id_backfilled_from_open_orders_and_partial_fill_journal_sum() {
         let dir = test_dir("oid_backfill_partial");
         let jpath = dir.join("journal.ndjson");
-        let journal = TurnoverJournal::open_and_check_restart(jpath.clone()).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&jpath).unwrap();
         let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
         let mut oms = ArcusMakerOms::new();
 
@@ -8096,7 +8117,7 @@ mod tests {
             &mut ip_bucket,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut seen,
             &mut last_fill_ts_us,
             &mut last_poll_ms,
@@ -8132,7 +8153,7 @@ mod tests {
             &mut ip_bucket,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut seen,
             &mut last_fill_ts_us,
             &mut last_poll_ms,
@@ -8170,14 +8191,16 @@ mod tests {
                 fee_usd: None,
                 created_at_us: 1_700_000_000_100_000 + idx * 1_000,
             };
-            apply_arcus_fill(1, &f, &mut engine, &mut oms, &journal, &mut seen).unwrap();
+            apply_arcus_fill(1, &f, &mut engine, &mut oms, &mut journal, &mut seen).unwrap();
         }
         let jraw = fs::read_to_string(&jpath).unwrap();
         let last_line = jraw.lines().last().unwrap();
         let val: serde_json::Value = serde_json::from_str(last_line).unwrap();
+        assert_eq!(val["event"], "intent_terminal");
         assert_eq!(val["status"], "filled");
+        let filled: f64 = val["filled_qty"].as_str().unwrap().parse().unwrap();
         assert!(
-            (val["filled_qty"].as_f64().unwrap() - 1.0).abs() < 1e-9,
+            (filled - 1.0).abs() < 1e-9,
             "expected cumulative filled_qty=1.0, got: {last_line}"
         );
         let _ = fs::remove_dir_all(&dir);
@@ -8186,7 +8209,7 @@ mod tests {
     #[tokio::test]
     async fn fills_cursor_stalled_on_one_microsecond_halts_instead_of_completing() {
         let dir = test_dir("exact_cursor_stall");
-        let journal = TurnoverJournal::open_and_check_restart(dir.join("j.ndjson")).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&dir.join("j.ndjson")).unwrap();
         let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
         let mut oms = ArcusMakerOms::new();
         let base_ts = 1_700_000_000_000_000_u64;
@@ -8219,7 +8242,7 @@ mod tests {
             &mut ip_bucket,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut seen,
             &mut last_fill_ts_us,
             &mut last_poll_ms,
@@ -8245,7 +8268,7 @@ mod tests {
     #[tokio::test]
     async fn fills_pagination_exclusive_to_retrieves_boundary_fills_via_min_ts_plus_one() {
         let dir = test_dir("exclusive_to");
-        let journal = TurnoverJournal::open_and_check_restart(dir.join("j.ndjson")).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&dir.join("j.ndjson")).unwrap();
         let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
         let mut oms = ArcusMakerOms::new();
         let mut ip_bucket = IpReadBucketGuard::default();
@@ -8298,7 +8321,7 @@ mod tests {
             &mut ip_bucket,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut seen,
             &mut last_fill_ts_us,
             &mut last_poll_ms,
@@ -8325,7 +8348,7 @@ mod tests {
         use aleph_tx::exchanges::arcus::private_ws::ArcusWsOrder;
 
         let dir = test_dir("ws_cancel_partial");
-        let journal = TurnoverJournal::open_and_check_restart(dir.join("j.ndjson")).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&dir.join("j.ndjson")).unwrap();
         let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
         let mut oms = ArcusMakerOms::new();
         let mut budget =
@@ -8358,7 +8381,7 @@ mod tests {
             &mut budget,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &canceled,
             2_000,
             false,
@@ -8388,7 +8411,7 @@ mod tests {
             },
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut seen,
         )
         .unwrap();
@@ -8401,8 +8424,10 @@ mod tests {
         let journal_text = fs::read_to_string(dir.join("j.ndjson")).unwrap();
         let last: serde_json::Value =
             serde_json::from_str(journal_text.lines().last().unwrap()).unwrap();
+        assert_eq!(last["event"], "intent_terminal");
         assert_eq!(last["status"], "canceled");
-        assert!((last["filled_qty"].as_f64().unwrap() - 0.4).abs() < 1e-12);
+        let filled: f64 = last["filled_qty"].as_str().unwrap().parse().unwrap();
+        assert!((filled - 0.4).abs() < 1e-12);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -8434,7 +8459,7 @@ mod tests {
         })
         .await;
         let api = HttpFakeVenueApi::new(srv.base_url.clone());
-        let journal = TurnoverJournal::open_and_check_restart(cfg.journal_path.clone()).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&cfg.journal_path).unwrap();
         let mut rh_budget = LighterStandardBudget::default();
         let mut engine = ArcusRhTurnoverEngine::new(cfg.clone()).unwrap();
         let mut oms = ArcusMakerOms::new();
@@ -8465,7 +8490,7 @@ mod tests {
             &mut rh_budget,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut daily_loss,
             &mut seen,
             &mut last_fill_us,
@@ -8508,7 +8533,7 @@ mod tests {
             &mut rh_budget,
             &mut engine_b,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut daily_loss,
             &mut seen,
             &mut last_fill_us,
@@ -8552,7 +8577,7 @@ mod tests {
     #[tokio::test]
     async fn pending_cancel_404_and_absence_waits_for_history_row_then_halts() {
         let dir = test_dir("pc_404_history");
-        let journal = TurnoverJournal::open_and_check_restart(dir.join("j.ndjson")).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&dir.join("j.ndjson")).unwrap();
         let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
         let cid = "a-0001-000000000001";
         let mut oms = open_pending_cancel_oms(cid, "oid-h", 1_000);
@@ -8571,7 +8596,7 @@ mod tests {
                     &mut ip_bucket,
                     &mut engine,
                     $oms,
-                    &journal,
+                    &mut journal,
                     &mut seen,
                     &mut last_fill_ts_us,
                     &mut last_poll_ms,
@@ -8638,7 +8663,7 @@ mod tests {
         // + two full fills pages 2 * (20 + floor(1000/20)) = 40 + 2 + 70 + 140.
         assert_eq!(reconcile_round_weight(1), 252);
         let dir = test_dir("round_threshold");
-        let journal = TurnoverJournal::open_and_check_restart(dir.join("j.ndjson")).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&dir.join("j.ndjson")).unwrap();
         let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
         let mut oms = open_pending_cancel_oms("a-0001-000000000001", "oid-t", 1_000);
         let srv = spawn_fake_venue(FakeVenueState::default()).await;
@@ -8653,7 +8678,7 @@ mod tests {
             &mut short,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut seen,
             &mut last_fill_ts_us,
             &mut last_poll_ms,
@@ -8672,7 +8697,7 @@ mod tests {
             &mut exact,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut seen,
             &mut last_fill_ts_us,
             &mut last_poll_ms,
@@ -8690,7 +8715,7 @@ mod tests {
     #[tokio::test]
     async fn terminal_evidence_widens_the_same_rounds_backfill_window() {
         let dir = test_dir("evidence_window");
-        let journal = TurnoverJournal::open_and_check_restart(dir.join("j.ndjson")).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&dir.join("j.ndjson")).unwrap();
         let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
         let cid = "a-0001-000000000001";
         let created_ms = 1_700_000_000_000_u64;
@@ -8725,7 +8750,7 @@ mod tests {
             &mut ip_bucket,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut seen,
             &mut last_fill_ts_us,
             &mut last_poll_ms,
@@ -8743,7 +8768,7 @@ mod tests {
     #[test]
     fn unparsable_fill_fails_closed_and_dedup_keys_on_order_and_trade() {
         let dir = test_dir("fill_parse_dedup");
-        let journal = TurnoverJournal::open_and_check_restart(dir.join("j.ndjson")).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&dir.join("j.ndjson")).unwrap();
         let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
         let mut oms = ArcusMakerOms::new();
         let mut seen = HashSet::new();
@@ -8758,7 +8783,7 @@ mod tests {
             fee_usd: None,
             created_at_us: 1_700_000_000_000_000,
         };
-        let err = apply_arcus_fill(1, &fill, &mut engine, &mut oms, &journal, &mut seen)
+        let err = apply_arcus_fill(1, &fill, &mut engine, &mut oms, &mut journal, &mut seen)
             .expect_err("an unparsable fill must fail closed");
         assert!(err.to_string().contains("unusable size/price"), "{err}");
         assert!(engine.is_halted());
@@ -8766,13 +8791,21 @@ mod tests {
 
         let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
         fill.qty = 0.1;
-        apply_arcus_fill(1, &fill, &mut engine, &mut oms, &journal, &mut seen).unwrap();
-        apply_arcus_fill(1, &fill, &mut engine, &mut oms, &journal, &mut seen).unwrap();
+        apply_arcus_fill(1, &fill, &mut engine, &mut oms, &mut journal, &mut seen).unwrap();
+        apply_arcus_fill(1, &fill, &mut engine, &mut oms, &mut journal, &mut seen).unwrap();
         let other_side = ArcusFillSnap {
             order_id: "oid-b".to_owned(),
             ..fill.clone()
         };
-        apply_arcus_fill(1, &other_side, &mut engine, &mut oms, &journal, &mut seen).unwrap();
+        apply_arcus_fill(
+            1,
+            &other_side,
+            &mut engine,
+            &mut oms,
+            &mut journal,
+            &mut seen,
+        )
+        .unwrap();
         assert_eq!(
             engine.metrics().passive_fills,
             2,
@@ -8797,7 +8830,7 @@ mod tests {
         let dir = test_dir("cl_async_net");
         let shm_path = dir.join("bbo.shm");
         let cfg = base_live_test_cfg(&dir, &shm_path);
-        let journal = TurnoverJournal::open_and_check_restart(cfg.journal_path.clone()).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&cfg.journal_path).unwrap();
         let mut rh_budget = LighterStandardBudget::default();
         let mut daily_loss =
             DailyLossGuard::open(None, cfg.daily_loss_limit_pct, 500.0, utc_day_now()).unwrap();
@@ -8832,7 +8865,7 @@ mod tests {
             &mut rh_budget,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut daily_loss,
             &mut seen,
             &mut last_fill_us,
@@ -8867,7 +8900,7 @@ mod tests {
             &mut rh_budget,
             &mut engine_b,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut daily_loss,
             &mut seen,
             &mut last_fill_us,
@@ -8917,7 +8950,7 @@ mod tests {
         let mut ip_bucket = IpReadBucketGuard::default();
         let mut engine = ArcusRhTurnoverEngine::new_live(cfg).unwrap();
         let mut oms = ArcusMakerOms::new();
-        let journal = TurnoverJournal::open_and_check_restart(dir.join("j.ndjson")).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&dir.join("j.ndjson")).unwrap();
         let mut seen = HashSet::new();
         let mut last_fill_us = 0_u64;
         let mut last_poll_ms = 0_u64;
@@ -8927,7 +8960,7 @@ mod tests {
             &mut ip_bucket,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut seen,
             &mut last_fill_us,
             &mut last_poll_ms,
@@ -8990,7 +9023,7 @@ mod tests {
         let api = HttpFakeVenueApi::new(srv.base_url.clone());
         let mut engine = ArcusRhTurnoverEngine::new_live(cfg).unwrap();
         let mut oms = ArcusMakerOms::new();
-        let journal = TurnoverJournal::open_and_check_restart(dir.join("j.ndjson")).unwrap();
+        let mut journal = ExecutionJournal::open_and_check_restart(&dir.join("j.ndjson")).unwrap();
         let mut seen = HashSet::new();
         let mut last_fill_us = 0_u64;
         let mut last_poll_ms = 0_u64;
@@ -9004,7 +9037,7 @@ mod tests {
             &mut low_bucket,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut seen,
             &mut last_fill_us,
             &mut last_poll_ms,
@@ -9028,7 +9061,7 @@ mod tests {
             &mut full_bucket,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut seen,
             &mut last_fill_us,
             &mut last_poll_ms,
@@ -9052,7 +9085,7 @@ mod tests {
             &mut full_bucket,
             &mut engine,
             &mut oms,
-            &journal,
+            &mut journal,
             &mut seen,
             &mut last_fill_us,
             &mut last_poll_ms,
