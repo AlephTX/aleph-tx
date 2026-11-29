@@ -9,11 +9,15 @@
 //! canary share one verified state machine.
 
 use crate::execution::{
-    ExecutionJournalRecord, JournalNs, TurnoverPositionAudit, TurnoverSessionContext,
+    ExecutionJournalRecord, JournalNs, LatencyTrace, OmsFill, OmsOrder, OmsOrderIdRef,
+    OmsOrderState, OmsRejectedRequest, OmsSide, OmsTimeInForce, TurnoverPositionAudit,
+    TurnoverSessionContext, UnifiedOms, VenueId, VenueMarketId,
 };
+use crate::transport::RejectEffect;
 use anyhow::{Context, Result, bail, ensure};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -3181,11 +3185,114 @@ pub enum ReconcileOrderAction {
     },
 }
 
-/// OMS tracker ensuring no maker slot or journal intent is released before authoritative
-/// terminal confirmation (`200` confirmed cancel or `/v1/order/{id}` / `/v1/openOrders` + `/v1/fills`).
+/// Significant decimal digits kept when an `f64` crosses into `UnifiedOms` `Decimal`s.
+///
+/// Prices and sizes reach the tracker as `f64` parsed from venue decimal strings or built as
+/// `lots * lot_size` (`3.0 * 0.01 == 0.030000000000000002`). Every decimal with at most 15
+/// significant digits survives an `f64` round trip, so rounding to 15 digits recovers the
+/// venue decimal exactly. An exact binary expansion (`Decimal::from_f64_retain` alone) would
+/// keep the `2e-18` error and make `UnifiedOms` see an unfilled remainder that the venue does
+/// not have.
+const F64_BOUNDARY_SIG_DIGITS: u32 = 15;
+
+/// Convert an adapter-boundary `f64` to `Decimal`, rounded to [`F64_BOUNDARY_SIG_DIGITS`].
+/// Returns `None` for NaN and infinities (and for magnitudes `Decimal` cannot hold), so no
+/// non-finite value ever reaches `UnifiedOms`.
+pub fn maker_oms_decimal_from_f64(value: f64) -> Option<Decimal> {
+    if !value.is_finite() {
+        return None;
+    }
+    Decimal::from_f64_retain(value)?
+        .round_sf(F64_BOUNDARY_SIG_DIGITS)
+        .map(|d| d.normalize())
+}
+
+/// Venue of every order this tracker holds.
+const MAKER_OMS_VENUE: VenueId = VenueId::ARCUS;
+
+/// Market scope of the `UnifiedOms` inside [`ArcusMakerOms`]. The tracker serves one Arcus
+/// market and its caller filters events to that market before calling it, so a single fixed
+/// scope keeps orders and fills in the same `(venue, market)` key. It is not the venue
+/// `marketId`, which the tracker never sees.
+const MAKER_OMS_MARKET: VenueMarketId = VenueMarketId(0);
+
+fn oms_side(side: OrderSide) -> OmsSide {
+    match side {
+        OrderSide::Buy => OmsSide::Buy,
+        OrderSide::Sell => OmsSide::Sell,
+    }
+}
+
+/// Lifecycle state of a live `UnifiedOms` order as a [`MakerOrderState`].
+///
+/// `UnifiedOms` moves an order to `PartiallyFilled` on its first fill, while the maker
+/// tracker keeps the venue-acknowledgement state (`PendingCreate`, `GatewayAccepted202`,
+/// `Open`) because a fill before `OPEN` does not prove the order rests. The venue flags
+/// recover that state. Returns `None` for a terminal order.
+fn maker_state_of(order: &OmsOrder) -> Option<MakerOrderState> {
+    match order.state {
+        OmsOrderState::PendingCancel => Some(MakerOrderState::PendingCancel),
+        OmsOrderState::PendingCreate => Some(MakerOrderState::PendingCreate),
+        OmsOrderState::GatewayAccepted202 => Some(MakerOrderState::GatewayAccepted202),
+        OmsOrderState::Open | OmsOrderState::PartiallyFilled | OmsOrderState::PendingModify => {
+            Some(if order.exchange_open_seen {
+                MakerOrderState::Open
+            } else if order.gateway_ack_seen {
+                MakerOrderState::GatewayAccepted202
+            } else {
+                MakerOrderState::PendingCreate
+            })
+        }
+        OmsOrderState::CancelledLocally
+        | OmsOrderState::Filled
+        | OmsOrderState::Canceled
+        | OmsOrderState::Rejected => None,
+    }
+}
+
+/// Whether a `UnifiedOms` order holds no reservation: terminal, nothing reserved, and no fill
+/// coverage pending.
+fn oms_order_released(order: &OmsOrder) -> bool {
+    order.state.is_terminal()
+        && order.reserved_qty.is_zero()
+        && order.pending_fill_coverage.is_none()
+}
+
+/// Arcus maker-order tracker. No maker slot or journal intent is released before
+/// authoritative terminal confirmation (a WS terminal update, or `/v1/order/{id}` /
+/// `/v1/orders` plus a complete `/v1/fills` backfill).
+///
+/// Lifecycle state, the worst-case reservation, and fill dedup live in a [`UnifiedOms`]. The
+/// tracker adds the Arcus reconcile metadata `UnifiedOms` has no notion of (backoff, budget
+/// deferral, unresolved-evidence and fills-lag counters, history lookups) and resolves order
+/// identity (`find_seq`) so the engine and the tracker always match a fill to the same slot.
+///
+/// Release requires both rules to agree, so the stricter one wins:
+/// - the tracker rule: fully filled, or venue-terminal with every venue-reported fill applied;
+/// - `UnifiedOms`: the order is retired, or its applied fills cover the venue total.
+///
+/// A non-`FILLED` terminal without a fill quantity is not release evidence: the order keeps
+/// its slot, is due for REST reconciliation, and is released once a lookup reports the total
+/// (or it fails closed through `record_unapplied_terminal_fill`). The pre-`UnifiedOms`
+/// tracker released it at once, counting the unknown total as zero.
+///
+/// Venue terminal evidence stays in the tracker until release. `UnifiedOms` would cut an
+/// order's reservation to its uncovered fill quantity on terminal evidence; the tracker keeps
+/// the full slot until the venue-reported fills are applied, so the terminal is pushed into
+/// `UnifiedOms` only at release.
 #[derive(Debug, Default)]
 pub struct ArcusMakerOms {
     orders: BTreeMap<u64, TrackedMakerOrder>,
+    oms: UnifiedOms,
+    /// Tracked orders `UnifiedOms` refused at submit (invalid price or size, or a reused
+    /// client id). They keep their slot and are released only by `drain_all` / `remove`.
+    unsynced: BTreeSet<u64>,
+    /// Tracked orders whose venue-reported cumulative fill is known: a finite quantity was
+    /// reported, or the status was `FILLED`. A terminal order outside this set has no fill
+    /// total, so it is never released as terminal-and-accounted (see `release_if_oms_covered`).
+    fill_total_known: BTreeSet<u64>,
+    /// Counter for trade keys of fills reported without a trade id (`on_fill_observed`).
+    local_fill_keys: u64,
 }
 
 impl ArcusMakerOms {
@@ -3223,6 +3330,24 @@ impl ArcusMakerOms {
         self.orders.values()
     }
 
+    /// Worst-case quantity `UnifiedOms` reserves for a tracked order. `None` when the order
+    /// is not tracked or `UnifiedOms` refused it at submit.
+    pub fn reserved_qty(&self, order_seq: u64) -> Option<Decimal> {
+        if self.unsynced.contains(&order_seq) {
+            return None;
+        }
+        let ord = self.orders.get(&order_seq)?;
+        self.oms
+            .get_by_client_id(&ord.client_id)
+            .map(|o| o.reserved_qty)
+    }
+
+    /// Total worst-case quantity reserved in `UnifiedOms`, including orders the tracker no
+    /// longer holds but `UnifiedOms` still reserves (see `on_place_submit`).
+    pub fn total_reserved_qty(&self) -> Decimal {
+        self.oms.total_reserved_qty(Some(MAKER_OMS_MARKET), None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn on_place_submit(
         &mut self,
@@ -3234,6 +3359,35 @@ impl ArcusMakerOms {
         qty: f64,
         now_ms: u64,
     ) {
+        // `UnifiedOms` refuses a non-positive or non-finite price or size and a reused client
+        // id. The order is tracked either way (the caller is about to send it), but such an
+        // order is never released automatically. Replacing a tracked `order_seq` (the engine
+        // never reuses one) leaves the earlier order reserved in `UnifiedOms`.
+        let accepted = match (
+            maker_oms_decimal_from_f64(price),
+            maker_oms_decimal_from_f64(qty),
+        ) {
+            (Some(px), Some(sz)) => self
+                .oms
+                .submit_create(
+                    client_id.as_str(),
+                    MAKER_OMS_VENUE,
+                    MAKER_OMS_MARKET,
+                    oms_side(side),
+                    OmsTimeInForce::Alo,
+                    false,
+                    px,
+                    sz,
+                    LatencyTrace::default(),
+                )
+                .is_ok(),
+            _ => false,
+        };
+        if accepted {
+            self.unsynced.remove(&order_seq);
+        } else {
+            self.unsynced.insert(order_seq);
+        }
         self.orders.insert(
             order_seq,
             TrackedMakerOrder {
@@ -3259,6 +3413,170 @@ impl ArcusMakerOms {
                 budget_deferred_since_ms: None,
             },
         );
+        self.sync_state(order_seq);
+    }
+
+    fn oms_order(&self, order_seq: u64) -> Option<&OmsOrder> {
+        if self.unsynced.contains(&order_seq) {
+            return None;
+        }
+        let ord = self.orders.get(&order_seq)?;
+        self.oms.get_by_client_id(&ord.client_id)
+    }
+
+    /// Client id of a tracked order that `UnifiedOms` accepted at submit.
+    fn synced_client_id(&self, order_seq: u64) -> Option<String> {
+        if self.unsynced.contains(&order_seq) {
+            return None;
+        }
+        self.orders.get(&order_seq).map(|o| o.client_id.clone())
+    }
+
+    /// `order_id` if `UnifiedOms` may bind it to `client_id`: non-empty and not already bound
+    /// to another order. The tracker resolves identity itself (`find_seq`), so a refused
+    /// binding only keeps the `UnifiedOms` index unambiguous.
+    fn bindable_order_id<'a>(&self, client_id: &str, order_id: Option<&'a str>) -> Option<&'a str> {
+        order_id.filter(|oid| {
+            !oid.is_empty()
+                && self
+                    .oms
+                    .get_by_order_id(MAKER_OMS_VENUE, oid)
+                    .is_none_or(|o| o.client_id == client_id)
+        })
+    }
+
+    /// Whether `order_seq` has venue terminal evidence but no venue-reported fill total, so it
+    /// is held for reconciliation (see the type docs).
+    pub fn fill_total_unknown(&self, order_seq: u64) -> bool {
+        self.orders.get(&order_seq).is_some_and(|o| {
+            o.terminal_status.is_some() && !self.fill_total_known.contains(&order_seq)
+        })
+    }
+
+    /// Remove `order_seq` and its adapter metadata.
+    fn take_order(&mut self, order_seq: u64) -> Option<TrackedMakerOrder> {
+        self.unsynced.remove(&order_seq);
+        self.fill_total_known.remove(&order_seq);
+        self.orders.remove(&order_seq)
+    }
+
+    /// Record venue terminal evidence on the tracked order and note whether it carries a fill
+    /// total (`TrackedMakerOrder::record_venue_terminal` treats `None` as zero unless `FILLED`).
+    fn record_terminal(
+        &mut self,
+        order_seq: u64,
+        status: &str,
+        venue_filled_qty: Option<f64>,
+        now_ms: u64,
+    ) -> bool {
+        let Some(ord) = self.orders.get_mut(&order_seq) else {
+            return false;
+        };
+        ord.record_venue_terminal(status, venue_filled_qty, now_ms);
+        if venue_filled_qty.is_some_and(f64::is_finite) || status.eq_ignore_ascii_case("filled") {
+            self.fill_total_known.insert(order_seq);
+        }
+        true
+    }
+
+    /// Venue evidence that `order_seq` rests (`OPEN` receipt, WS, `/v1/openOrders`,
+    /// `/v1/order/{id}`). `UnifiedOms` keeps `PendingCancel` and refuses a terminal order.
+    fn oms_exchange_open(&mut self, order_seq: u64) {
+        let Some(cid) = self.synced_client_id(order_seq) else {
+            return;
+        };
+        let Some((price, qty)) = self
+            .oms
+            .get_by_client_id(&cid)
+            .map(|o| (o.price, o.original_qty))
+        else {
+            return;
+        };
+        let _ = self
+            .oms
+            .on_exchange_open(OmsOrderIdRef::ClientId(&cid), None, price, qty);
+    }
+
+    /// Set the tracker state of `order_seq` from `UnifiedOms` after the tracker applied its own
+    /// transition for the same event.
+    ///
+    /// Both must agree for a live `UnifiedOms` order (checked in debug builds and by the
+    /// differential test). In release builds `PendingCancel` wins if either side has it, since
+    /// cancel retries and reconcile scheduling depend on it. With no live `UnifiedOms` record
+    /// (refused at submit, or terminal while the tracker still holds the slot) the tracker's
+    /// transition stands.
+    fn sync_state(&mut self, order_seq: u64) {
+        let derived = self.oms_order(order_seq).and_then(maker_state_of);
+        let (Some(derived), Some(ord)) = (derived, self.orders.get_mut(&order_seq)) else {
+            return;
+        };
+        debug_assert_eq!(
+            derived, ord.state,
+            "UnifiedOms and tracker disagree on the state of order {order_seq}"
+        );
+        if ord.state != MakerOrderState::PendingCancel {
+            ord.state = derived;
+        }
+    }
+
+    /// Release `order_seq` after the tracker rule allowed it, if `UnifiedOms` agrees.
+    ///
+    /// The tracker's terminal evidence is pushed into `UnifiedOms` here, as a reconciled
+    /// absence carrying the venue-reported fill total (see the type docs). `UnifiedOms` then
+    /// releases only once applied fills cover that total. Otherwise the tracker keeps the order
+    /// and a later fill or terminal update retries. An order `UnifiedOms` refused at submit is
+    /// never released here.
+    fn release_if_oms_covered(&mut self, order_seq: u64) -> Option<TrackedMakerOrder> {
+        let cid = self.synced_client_id(order_seq)?;
+        let ord = self.orders.get(&order_seq)?;
+        let terminal = ord.terminal_status.is_some();
+        let venue_filled = maker_oms_decimal_from_f64(ord.venue_filled_qty);
+        // An order missing from `UnifiedOms` was retired and then evicted: released.
+        let mut released = self
+            .oms
+            .get_by_client_id(&cid)
+            .is_none_or(oms_order_released);
+        if !released && terminal && !self.fill_total_known.contains(&order_seq) {
+            // Terminal with no venue fill total: unknown is not zero. Hold for reconciliation.
+            return None;
+        }
+        if !released
+            && terminal
+            && let Some(venue_filled) = venue_filled
+        {
+            let _ = self
+                .oms
+                .on_reconciled_absent(OmsOrderIdRef::ClientId(&cid), venue_filled);
+            released = self
+                .oms
+                .get_by_client_id(&cid)
+                .is_none_or(oms_order_released);
+        }
+        if !released {
+            return None;
+        }
+        self.take_order(order_seq)
+    }
+
+    /// Drop `order_seq` on the caller's authority (`remove`, `drain_all`).
+    ///
+    /// `UnifiedOms` gets a reconciled absence at its applied fill total, which releases a live
+    /// order. A terminal order still waiting for fill coverage keeps that reservation in
+    /// `UnifiedOms`: the caller's assertion is not fill evidence.
+    fn forget(&mut self, order_seq: u64) -> Option<TrackedMakerOrder> {
+        let unsynced = self.unsynced.contains(&order_seq);
+        let ord = self.take_order(order_seq)?;
+        if !unsynced
+            && let Some(filled) = self
+                .oms
+                .get_by_client_id(&ord.client_id)
+                .map(|o| o.filled_qty)
+        {
+            let _ = self
+                .oms
+                .on_reconciled_absent(OmsOrderIdRef::ClientId(&ord.client_id), filled);
+        }
+        Some(ord)
     }
 
     pub fn on_place_receipt(
@@ -3268,40 +3586,80 @@ impl ArcusMakerOms {
         order_id: Option<String>,
         status: &str,
     ) {
-        if let Some(ord) = self.orders.get_mut(&order_seq) {
-            if let Some(oid) = order_id {
-                ord.order_id = Some(oid);
+        let Some(ord) = self.orders.get_mut(&order_seq) else {
+            return;
+        };
+        let cid = ord.client_id.clone();
+        let oms_order_id = order_id.clone();
+        if let Some(oid) = order_id {
+            ord.order_id = Some(oid);
+        }
+        let is_open_200 = http_status == 200
+            && matches!(
+                status.to_ascii_uppercase().as_str(),
+                "OPEN" | "PARTIALLY_FILLED" | "NEW"
+            );
+        if is_open_200 {
+            ord.was_ever_open = true;
+            if ord.state != MakerOrderState::PendingCancel {
+                ord.state = MakerOrderState::Open;
             }
-            let is_open_200 = http_status == 200
-                && matches!(
-                    status.to_ascii_uppercase().as_str(),
-                    "OPEN" | "PARTIALLY_FILLED" | "NEW"
-                );
+        } else if ord.state == MakerOrderState::PendingCreate {
+            ord.state = MakerOrderState::GatewayAccepted202;
+        }
+        if !self.unsynced.contains(&order_seq) {
+            // A receipt overwrites the order id, as the tracker does above.
+            let oid = self.bindable_order_id(&cid, oms_order_id.as_deref());
+            let _ = self.oms.on_gateway_accepted_202(&cid, oid);
             if is_open_200 {
-                ord.was_ever_open = true;
-                if ord.state != MakerOrderState::PendingCancel {
-                    ord.state = MakerOrderState::Open;
-                }
-            } else if ord.state == MakerOrderState::PendingCreate {
-                ord.state = MakerOrderState::GatewayAccepted202;
+                self.oms_exchange_open(order_seq);
             }
         }
+        self.sync_state(order_seq);
     }
 
+    /// Definitive placement refusal (the venue never created the order).
+    ///
+    /// Releases through `UnifiedOms`, which keeps the reservation when the order already has
+    /// venue evidence (`OPEN` or a fill): such an order stays tracked and `None` is returned.
+    /// The live loop calls this only for a just-submitted order, which has no such evidence.
     pub fn on_place_rejected(&mut self, order_seq: u64) -> Option<TrackedMakerOrder> {
-        self.orders.remove(&order_seq)
+        if !self.orders.contains_key(&order_seq) {
+            return None;
+        }
+        if self.unsynced.contains(&order_seq) {
+            return self.take_order(order_seq);
+        }
+        let cid = self.synced_client_id(order_seq)?;
+        let _ = self.oms.on_exchange_rejected(
+            OmsOrderIdRef::ClientId(&cid),
+            OmsRejectedRequest::Place,
+            RejectEffect::OriginalSurvives,
+            "PLACE_REJECTED",
+            None,
+        );
+        if self
+            .oms
+            .get_by_client_id(&cid)
+            .is_none_or(oms_order_released)
+        {
+            return self.take_order(order_seq);
+        }
+        None
     }
 
     pub fn request_cancel(&mut self, order_seq: u64, now_ms: u64) -> Option<&TrackedMakerOrder> {
-        if let Some(ord) = self.orders.get_mut(&order_seq) {
-            ord.state = MakerOrderState::PendingCancel;
-            if ord.cancel_requested_at_ms.is_none() {
-                ord.cancel_requested_at_ms = Some(now_ms);
-            }
-            Some(ord)
-        } else {
-            None
+        let ord = self.orders.get_mut(&order_seq)?;
+        ord.state = MakerOrderState::PendingCancel;
+        if ord.cancel_requested_at_ms.is_none() {
+            ord.cancel_requested_at_ms = Some(now_ms);
         }
+        if let Some(cid) = self.synced_client_id(order_seq) {
+            // Refused only for a terminal `UnifiedOms` order, which keeps its own state.
+            let _ = self.oms.request_cancel(OmsOrderIdRef::ClientId(&cid));
+        }
+        self.sync_state(order_seq);
+        self.orders.get(&order_seq)
     }
 
     /// Process the synchronous response to `cancel_by_client_id` / `cancel_by_order_id`.
@@ -3309,36 +3667,127 @@ impl ArcusMakerOms {
     /// Never releases the order: the order stays `PendingCancel` with its worst-case reservation
     /// until a WS terminal update or `/v1/order/{id}` proves it terminal with every fill applied.
     /// A `200` body reporting `FILLED` is recorded as fill evidence, which can only extend the
-    /// reservation.
+    /// reservation. `ORDER_NOT_FOUND` is recorded in `UnifiedOms`, which keeps `PendingCancel`.
     pub fn on_cancel_response(&mut self, order_seq: u64, outcome: &CancelRpcOutcome, now_ms: u64) {
         if let CancelRpcOutcome::GatewayTerminal { status } = outcome
             && status.eq_ignore_ascii_case("filled")
-            && let Some(ord) = self.orders.get_mut(&order_seq)
         {
-            ord.record_venue_terminal(status, None, now_ms);
+            self.record_terminal(order_seq, status, None, now_ms);
         }
+        if matches!(outcome, CancelRpcOutcome::OrderNotFound)
+            && let Some(cid) = self.synced_client_id(order_seq)
+        {
+            let _ = self
+                .oms
+                .on_cancel_order_not_found(OmsOrderIdRef::ClientId(&cid));
+        }
+        self.sync_state(order_seq);
     }
 
-    /// Apply an observed fill (by `client_id` or `order_id`).
+    /// Apply an observed fill (by `client_id` or `order_id`) that carries no trade id.
     ///
-    /// Returns the released order once it is fully filled, or once the venue has reported it
-    /// terminal and this fill accounts for the last venue-reported filled quantity.
+    /// Each call counts as a distinct fill; the caller dedups. Prefer
+    /// [`Self::on_trade_fill_observed`]. Returns the released order as that method does.
     pub fn on_fill_observed(
         &mut self,
         client_id: Option<&str>,
         order_id: Option<&str>,
         fill_qty: f64,
     ) -> Option<TrackedMakerOrder> {
-        let seq = self.find_seq(client_id, order_id)?;
+        self.apply_fill(None, client_id, order_id, fill_qty)
+    }
+
+    /// Apply an observed fill (by `client_id` or `order_id`), deduplicated by `trade_key` in
+    /// `UnifiedOms`. `trade_key` must identify the fill within the market (the live loop uses
+    /// `marketId:orderId:tradeId`). A repeated key changes nothing and returns `None`.
+    ///
+    /// Returns the released order once it is fully filled, or once the venue has reported it
+    /// terminal and this fill accounts for the last venue-reported filled quantity. A fill that
+    /// matches no tracked order changes nothing.
+    pub fn on_trade_fill_observed(
+        &mut self,
+        trade_key: &str,
+        client_id: Option<&str>,
+        order_id: Option<&str>,
+        fill_qty: f64,
+    ) -> Option<TrackedMakerOrder> {
+        self.apply_fill(Some(trade_key), client_id, order_id, fill_qty)
+    }
+
+    fn apply_fill(
+        &mut self,
+        trade_key: Option<&str>,
+        client_id: Option<&str>,
+        order_id: Option<&str>,
+        fill_qty: f64,
+    ) -> Option<TrackedMakerOrder> {
+        let Some(seq) = self.find_seq(client_id, order_id) else {
+            // An unmatched fill never shrinks another order's slot. Its trade key is still
+            // recorded (as an orphan fill naming no order), like the live loop's own dedup, so a
+            // replay after the order id becomes known is not applied twice.
+            if let Some(key) = trade_key
+                && let Some(qty) =
+                    maker_oms_decimal_from_f64(fill_qty).filter(|q| *q > Decimal::ZERO)
+            {
+                let _ = self.oms.on_fill(OmsFill {
+                    trade_id: key.to_owned(),
+                    order_id: None,
+                    client_id: None,
+                    venue_id: MAKER_OMS_VENUE,
+                    market_id: MAKER_OMS_MARKET,
+                    side: OmsSide::Buy,
+                    fill_qty: qty,
+                    fill_price: Decimal::ONE,
+                    fee: Decimal::ZERO,
+                    timestamp_ns: 0,
+                });
+            }
+            return None;
+        };
+        if let Some(cid) = self.synced_client_id(seq)
+            && let Some(qty) = maker_oms_decimal_from_f64(fill_qty).filter(|q| *q > Decimal::ZERO)
+            && let Some((side, price)) = self.oms.get_by_client_id(&cid).map(|o| (o.side, o.price))
+        {
+            let trade_id = trade_key.map_or_else(
+                || {
+                    self.local_fill_keys = self.local_fill_keys.wrapping_add(1);
+                    format!("local-fill-{}", self.local_fill_keys)
+                },
+                str::to_owned,
+            );
+            // The tracker resolved the order, so `UnifiedOms` matches it by client id alone and
+            // never re-resolves the fill's order id to another order.
+            let outcome = self.oms.on_fill(OmsFill {
+                trade_id,
+                order_id: None,
+                client_id: Some(cid),
+                venue_id: MAKER_OMS_VENUE,
+                market_id: MAKER_OMS_MARKET,
+                side,
+                fill_qty: qty,
+                fill_price: price,
+                fee: Decimal::ZERO,
+                timestamp_ns: 0,
+            });
+            if outcome.is_ok_and(|o| o.duplicate_fill) {
+                return None;
+            }
+        }
+        // A fill `UnifiedOms` could not apply (non-positive or non-finite size, or an order it
+        // refused at submit) still updates the tracker, like the engine, but `UnifiedOms` then
+        // keeps the order reserved and the release check below holds it.
         let ord = self.orders.get_mut(&seq)?;
         ord.was_ever_open = true;
         ord.remaining_qty = (ord.remaining_qty - fill_qty).max(0.0);
         let fully_filled = ord.remaining_qty <= 1e-12;
         let terminal_and_accounted =
             ord.terminal_status.is_some() && !ord.has_unapplied_venue_fill();
-        if fully_filled || terminal_and_accounted {
-            return self.orders.remove(&seq);
+        if (fully_filled || terminal_and_accounted)
+            && let Some(released) = self.release_if_oms_covered(seq)
+        {
+            return Some(released);
         }
+        self.sync_state(seq);
         None
     }
 
@@ -3348,8 +3797,9 @@ impl ArcusMakerOms {
     /// `venue_filled_qty` is the cumulative filled quantity the venue reports
     /// (`originalSize − remainingSize`); `None` means unknown, which counts as fully filled for
     /// `FILLED` and as nothing for other statuses. Returns the released order when every
-    /// reported fill is already applied. Otherwise the order keeps its reservation and is
-    /// scheduled for REST reconciliation; the fill path releases it once the fill arrives.
+    /// reported fill is already applied and `UnifiedOms` agrees. Otherwise the order keeps its
+    /// reservation and is scheduled for REST reconciliation; the fill path releases it once the
+    /// fill arrives.
     ///
     /// `now_ms == 0` asks for immediate reconciliation.
     pub fn on_venue_terminal(
@@ -3359,12 +3809,17 @@ impl ArcusMakerOms {
         venue_filled_qty: Option<f64>,
         now_ms: u64,
     ) -> Option<TrackedMakerOrder> {
-        let ord = self.orders.get_mut(&order_seq)?;
-        ord.record_venue_terminal(status, venue_filled_qty, now_ms);
-        if ord.has_unapplied_venue_fill() {
+        if !self.record_terminal(order_seq, status, venue_filled_qty, now_ms) {
             return None;
         }
-        self.orders.remove(&order_seq)
+        if self
+            .orders
+            .get(&order_seq)
+            .is_some_and(TrackedMakerOrder::has_unapplied_venue_fill)
+        {
+            return None;
+        }
+        self.release_if_oms_covered(order_seq)
     }
 
     /// Reconcile an unresolved order against `/v1/order/{id}` and `/v1/openOrders`.
@@ -3373,6 +3828,17 @@ impl ArcusMakerOms {
     /// actually asked and had no record (`DirectLookup::NotFound`); a skipped lookup proves
     /// nothing. Any `Terminal` result still needs a complete fills backfill before release.
     pub fn evaluate_reconciliation(
+        &mut self,
+        order_seq: u64,
+        direct: DirectLookup<'_>,
+        in_open_orders: bool,
+    ) -> ReconcileOrderAction {
+        let action = self.classify_reconciliation(order_seq, direct, in_open_orders);
+        self.sync_state(order_seq);
+        action
+    }
+
+    fn classify_reconciliation(
         &mut self,
         order_seq: u64,
         direct: DirectLookup<'_>,
@@ -3397,7 +3863,9 @@ impl ArcusMakerOms {
                 ) {
                     ord.state = MakerOrderState::Open;
                 }
-                if ord.state == MakerOrderState::PendingCancel {
+                let pending_cancel = ord.state == MakerOrderState::PendingCancel;
+                self.oms_exchange_open(order_seq);
+                if pending_cancel {
                     return ReconcileOrderAction::NeedsCancelRetry;
                 }
                 return ReconcileOrderAction::NoChange;
@@ -3427,7 +3895,9 @@ impl ArcusMakerOms {
             ) {
                 ord.state = MakerOrderState::Open;
             }
-            if ord.state == MakerOrderState::PendingCancel {
+            let pending_cancel = ord.state == MakerOrderState::PendingCancel;
+            self.oms_exchange_open(order_seq);
+            if pending_cancel {
                 return ReconcileOrderAction::NeedsCancelRetry;
             }
             return ReconcileOrderAction::NoChange;
@@ -3477,7 +3947,8 @@ impl ArcusMakerOms {
 
     /// Record terminal evidence from a reconcile lookup without releasing, so the fills window
     /// of the same round can cover every fill the venue reported. Idempotent: reported fill
-    /// quantities only ratchet upward.
+    /// quantities only ratchet upward. The evidence stays in the tracker; `UnifiedOms` keeps
+    /// the order's full live reservation until release (see the type docs).
     pub fn record_terminal_evidence(
         &mut self,
         order_seq: u64,
@@ -3485,9 +3956,7 @@ impl ArcusMakerOms {
         venue_filled_qty: Option<f64>,
         now_ms: u64,
     ) {
-        if let Some(ord) = self.orders.get_mut(&order_seq) {
-            ord.record_venue_terminal(status, venue_filled_qty, now_ms);
-        }
+        self.record_terminal(order_seq, status, venue_filled_qty, now_ms);
     }
 
     /// Count a reconcile round without authoritative evidence and schedule the next one with the
@@ -3502,8 +3971,10 @@ impl ArcusMakerOms {
         ord.unresolved_evidence_rounds
     }
 
+    /// Drop a tracked order on the caller's authority. `UnifiedOms` releases a live order at
+    /// its applied fill total; see [`Self::drain_all`].
     pub fn remove(&mut self, order_seq: u64) -> Option<TrackedMakerOrder> {
-        self.orders.remove(&order_seq)
+        self.forget(order_seq)
     }
 
     pub fn find_seq(&self, client_id: Option<&str>, order_id: Option<&str>) -> Option<u64> {
@@ -3545,7 +4016,13 @@ impl ArcusMakerOms {
         ) {
             ord.state = MakerOrderState::Open;
         }
-        Some((seq, ord.state == MakerOrderState::PendingCancel))
+        self.oms_exchange_open(seq);
+        self.sync_state(seq);
+        let pending_cancel = self
+            .orders
+            .get(&seq)
+            .is_some_and(|o| o.state == MakerOrderState::PendingCancel);
+        Some((seq, pending_cancel))
     }
 
     /// Return order sequences currently due for REST reconciliation at `now_ms`.
@@ -3564,7 +4041,10 @@ impl ArcusMakerOms {
                 let venue_filled_due = ord
                     .venue_filled_at_ms
                     .is_some_and(|t| t == 0 || now_ms.saturating_sub(t) >= 250);
-                pending_cancel_due || venue_filled_due
+                // Held for its unknown fill total (see the type docs); reconcile to learn it.
+                let fill_total_due = ord.terminal_status.is_some()
+                    && !self.fill_total_known.contains(&ord.order_seq);
+                pending_cancel_due || venue_filled_due || fill_total_due
             })
             .map(|ord| ord.order_seq)
             .collect()
@@ -3614,11 +4094,12 @@ impl ArcusMakerOms {
         }
     }
 
+    /// Drop every tracked order on the caller's authority (venue-verified cancel-all recovery,
+    /// verified clean shutdown). `UnifiedOms` releases each live order at its applied fill
+    /// total; a terminal order still waiting for fill coverage keeps that reservation there.
     pub fn drain_all(&mut self) -> Vec<TrackedMakerOrder> {
         let keys: Vec<u64> = self.orders.keys().copied().collect();
-        keys.into_iter()
-            .filter_map(|k| self.orders.remove(&k))
-            .collect()
+        keys.into_iter().filter_map(|k| self.forget(k)).collect()
     }
 }
 
@@ -3797,6 +4278,11 @@ pub fn lock_state_file(path: &Path) -> Result<File> {
     File::open(parent)?.sync_all()?;
     Ok(file)
 }
+
+#[cfg(test)]
+mod legacy_maker_oms;
+#[cfg(test)]
+mod maker_oms_differential_tests;
 
 #[cfg(test)]
 mod tests {

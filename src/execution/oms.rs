@@ -293,6 +293,14 @@ pub enum OmsError {
         order_market: VenueMarketId,
         order_side: OmsSide,
     },
+    /// A venue `order_id` is already bound to another order. Nothing was bound; a fill that
+    /// named both ids was NOT applied and its `trade_id` was not recorded. Reconcile.
+    #[error("order_id {order_id} is bound to {bound_client_id}, not {client_id}")]
+    OrderIdConflict {
+        client_id: String,
+        order_id: String,
+        bound_client_id: String,
+    },
 }
 
 type TradeKey = (VenueId, VenueMarketId, String);
@@ -544,6 +552,28 @@ impl UnifiedOms {
             .ok_or_else(|| OmsError::UnknownOrder(format!("{id:?}")))
     }
 
+    /// Refuse to bind `order_id` to `client_id` when the venue-scoped index already maps it to
+    /// a different order. Rebinding would let that order's later fills (matched by order id)
+    /// shrink this order's reservation. Call before any mutation.
+    fn check_order_id_free(
+        order_id_index: &HashMap<(VenueId, String), String>,
+        venue_id: VenueId,
+        client_id: &str,
+        order_id: Option<&str>,
+    ) -> Result<(), OmsError> {
+        let Some(oid) = order_id.filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        match order_id_index.get(&(venue_id, oid.to_owned())) {
+            Some(bound) if bound != client_id => Err(OmsError::OrderIdConflict {
+                client_id: client_id.to_owned(),
+                order_id: oid.to_owned(),
+                bound_client_id: bound.clone(),
+            }),
+            _ => Ok(()),
+        }
+    }
+
     fn bind_order_id(
         order: &mut OmsOrder,
         order_id_index: &mut HashMap<(VenueId, String), String>,
@@ -682,6 +712,12 @@ impl UnifiedOms {
                 action: "on_gateway_accepted_202",
             });
         }
+        Self::check_order_id_free(
+            &self.order_id_to_client_id,
+            order.venue_id,
+            client_id,
+            order_id,
+        )?;
         Self::bind_order_id(order, &mut self.order_id_to_client_id, order_id);
         if order.state.is_active() {
             order.gateway_ack_seen = true;
@@ -718,6 +754,7 @@ impl UnifiedOms {
                 action: "on_exchange_open",
             });
         }
+        Self::check_order_id_free(&self.order_id_to_client_id, order.venue_id, &cid, order_id)?;
         Self::bind_order_id(order, &mut self.order_id_to_client_id, order_id);
         order.exchange_open_seen = true;
 
@@ -1444,6 +1481,14 @@ impl UnifiedOms {
                 order_side: order.side,
             });
         }
+        // A fill naming this order's client id but another order's venue id is ambiguous:
+        // applying it would shrink one of the two slots on a guess. Refuse it unrecorded.
+        Self::check_order_id_free(
+            &self.order_id_to_client_id,
+            order.venue_id,
+            &cid,
+            fill.order_id.as_deref(),
+        )?;
         self.seen_trades.insert(key);
         Self::bind_order_id(
             order,
@@ -2837,5 +2882,76 @@ mod tests {
             .unwrap();
         assert_eq!(oms.retained_order_count(), 0);
         assert_eq!(oms.total_reserved_qty(None, None), Decimal::ZERO);
+    }
+
+    /// An unmatched or cross-matched fill never shrinks another order's slot: a venue order id
+    /// already bound to order B is never rebound to order A, and a fill naming A's client id
+    /// with B's order id is refused without being applied or recorded as seen.
+    #[test]
+    fn order_id_bound_to_another_order_is_never_rebound_and_cross_fill_is_refused() {
+        let a = "a-0001-00000000000a";
+        let b = "a-0001-00000000000b";
+        let mut oms = test_oms_with_open(a, "oid-a", dec(100, 2));
+        oms.submit_create(
+            b,
+            VenueId::ARCUS,
+            VenueMarketId(15),
+            OmsSide::Buy,
+            OmsTimeInForce::Alo,
+            false,
+            dec(10000, 2),
+            dec(100, 2),
+            LatencyTrace::new(),
+        )
+        .unwrap();
+        oms.on_gateway_accepted_202(b, Some("oid-b")).unwrap();
+        let reserved_before = oms.total_reserved_qty(None, None);
+
+        // 202 / OPEN naming A's order id for B: refused, index unchanged.
+        assert!(matches!(
+            oms.on_gateway_accepted_202(b, Some("oid-a")),
+            Err(OmsError::OrderIdConflict { .. })
+        ));
+        assert!(matches!(
+            oms.on_exchange_open(
+                OmsOrderIdRef::ClientId(b),
+                Some("oid-a"),
+                dec(10000, 2),
+                dec(100, 2)
+            ),
+            Err(OmsError::OrderIdConflict { .. })
+        ));
+        assert_eq!(
+            oms.get_by_order_id(VenueId::ARCUS, "oid-a")
+                .unwrap()
+                .client_id,
+            a
+        );
+
+        // Cross fill: A's client id with B's order id. Refused, nothing applied or recorded.
+        let cross = fill("t-x", Some(a), Some("oid-b"), dec(40, 2));
+        assert!(matches!(
+            oms.on_fill(cross.clone()),
+            Err(OmsError::OrderIdConflict { .. })
+        ));
+        assert_eq!(oms.seen_trade_count(), 0);
+        assert_eq!(oms.total_reserved_qty(None, None), reserved_before);
+        assert_eq!(oms.get_by_client_id(a).unwrap().filled_qty, Decimal::ZERO);
+        assert_eq!(oms.get_by_client_id(b).unwrap().filled_qty, Decimal::ZERO);
+        assert_eq!(
+            oms.get_by_order_id(VenueId::ARCUS, "oid-b")
+                .unwrap()
+                .client_id,
+            b
+        );
+
+        // B's own fill still lands on B, and a consistent fill on A still lands on A.
+        oms.on_fill(fill("t-b", None, Some("oid-b"), dec(40, 2)))
+            .unwrap();
+        assert_eq!(oms.get_by_client_id(b).unwrap().filled_qty, dec(40, 2));
+        assert_eq!(oms.get_by_client_id(a).unwrap().filled_qty, Decimal::ZERO);
+        oms.on_fill(fill("t-a", Some(a), Some("oid-a"), dec(30, 2)))
+            .unwrap();
+        assert_eq!(oms.get_by_client_id(a).unwrap().filled_qty, dec(30, 2));
     }
 }

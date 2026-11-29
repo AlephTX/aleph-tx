@@ -2058,9 +2058,11 @@ fn apply_arcus_fill(
             fill.price
         );
     }
-    if !seen_trade_ids.insert(fill_dedup_key(fill)) {
+    let trade_key = fill_dedup_key(fill);
+    if seen_trade_ids.contains(&trade_key) {
         return Ok(());
     }
+    seen_trade_ids.insert(trade_key.clone());
     let matched_seq = oms.find_seq(fill.client_id.as_deref(), Some(fill.order_id.as_str()));
     engine.on_passive_fill_with_actual_fee(
         unix_ms()?,
@@ -2070,7 +2072,10 @@ fn apply_arcus_fill(
         fill.price,
         fill.fee_usd,
     )?;
-    if let Some(released) = oms.on_fill_observed(
+    // The tracker dedups the same key again in its `UnifiedOms`; this set stays the gate
+    // for the engine, which has no dedup of its own.
+    if let Some(released) = oms.on_trade_fill_observed(
+        &trade_key,
         fill.client_id.as_deref(),
         Some(fill.order_id.as_str()),
         fill.qty,
