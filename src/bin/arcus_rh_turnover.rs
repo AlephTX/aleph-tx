@@ -3503,7 +3503,11 @@ async fn run_canary_live_inner(
     let mut rh_unverified_zero_fill_pending = false;
     let mut rh_zero_fill_recheck_at_ms: Option<u64> = None;
     let mut tick_count = 0_u64;
-    let mut stale_halt_started_ms: Option<u64> = None;
+    // Set when a halt that permits a bounded hedge drain first latches (see
+    // `ArcusRhTurnoverEngine::halt_permits_hedge_drain`).
+    let mut drain_started_ms: Option<u64> = None;
+    // Outer daily-loss breach, re-raised once the hedge drain ends.
+    let mut outer_daily_loss_err: Option<anyhow::Error> = None;
 
     let loop_result: Result<()> = async {
         loop {
@@ -3767,9 +3771,7 @@ async fn run_canary_live_inner(
             // Deferrals never advance `last_cost_breaker_eval_ms`, so a hedge backlog or a
             // starved IP budget latches `CostBreakerStale` cleanly; pending RH hedges and
             // Arcus slot cancellations execute below via `on_book` before exiting the loop.
-            if engine.enforce_cost_breaker_freshness(loop_now_ms, last_cost_breaker_eval_ms) {
-                stale_halt_started_ms.get_or_insert(loop_now_ms);
-            }
+            engine.enforce_cost_breaker_freshness(loop_now_ms, last_cost_breaker_eval_ms);
 
             // Mandatory dual-leg SHM BBO (zero REST BBO fallback).
             let now_ms = unix_ms()?;
@@ -3879,9 +3881,17 @@ async fn run_canary_live_inner(
                 rh_zero_fill_recheck_at_ms = None;
             }
 
-            let unified_eq =
-                observed_dual_eq + (engine.total_equity_pnl_usd() - pnl_at_last_refresh);
-            daily_loss.check(unified_eq, utc_day_now())?;
+            // A breach is persisted by the guard before it errors. Latch it into the engine so
+            // `on_book` cancels the slots and dispatches due RH hedges, and re-raise the error
+            // once the bounded drain below ends.
+            if outer_daily_loss_err.is_none() {
+                let unified_eq =
+                    observed_dual_eq + (engine.total_equity_pnl_usd() - pnl_at_last_refresh);
+                if let Err(err) = daily_loss.check(unified_eq, utc_day_now()) {
+                    engine.latch_halt(aleph_tx::strategy::arcus_rh_turnover::HaltReason::DailyLossLimit);
+                    outer_daily_loss_err = Some(err);
+                }
+            }
 
             let step = engine.on_book(now_ms, arc_book, rh_book)?;
 
@@ -4083,13 +4093,21 @@ async fn run_canary_live_inner(
                 }
             }
 
-            let draining_stale_hedge = stale_halt_started_ms.is_some_and(|since| {
-                engine.halt_reason()
-                    == Some(aleph_tx::strategy::arcus_rh_turnover::HaltReason::CostBreakerStale)
+            // Bounded hedge drain: a budget or exposure halt keeps the loop alive for at most
+            // `hedge_delay_ms + 1000` ms while RH hedges are still queued, so a hedge that was
+            // not yet due is dispatched instead of stranded. The halted engine quotes nothing.
+            if engine.halt_permits_hedge_drain() {
+                drain_started_ms.get_or_insert(now_ms);
+            }
+            let draining_hedge = drain_started_ms.is_some_and(|since| {
+                engine.halt_permits_hedge_drain()
                     && engine.pending_hedge_net_qty().abs() > 1e-12
                     && now_ms.saturating_sub(since) <= cfg.hedge_delay_ms.saturating_add(1_000)
             });
-            if engine.is_halted() && !draining_stale_hedge {
+            if engine.is_halted() && !draining_hedge {
+                if let Some(err) = outer_daily_loss_err.take() {
+                    return Err(err);
+                }
                 bail!("halted live canary: {:?}", engine.halt_reason());
             }
 
@@ -9283,6 +9301,168 @@ mod tests {
         assert_eq!(
             send_tx_count, 1,
             "CostBreakerStale must dispatch the pending RH hedge instead of stranding it: {:?}",
+            st.seen_paths
+        );
+        assert!(
+            (st.rh_pos + 0.25).abs() < 1e-9,
+            "Lighter-RH must hedge -0.25 before halt, got {}",
+            st.rh_pos
+        );
+        drop(st);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn outer_daily_loss_breach_hedges_pending_fill_before_halting() {
+        use futures::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        let dir = test_dir("outer_daily_loss_hedges_pending");
+        let shm_path = dir.join("bbo.shm");
+        let now_ns = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap();
+        let now_us = now_ns / 1_000;
+        write_test_shm_file(
+            &shm_path,
+            1005,
+            7,
+            8,
+            Some((99.98, 100.02, 5.0, 5.0, now_ns)),
+            Some((99.99, 100.01, 5.0, 5.0, now_ns)),
+        );
+
+        let mut cfg = base_live_test_cfg(&dir, &shm_path);
+        cfg.poll_interval_ms = 500;
+        cfg.hedge_delay_ms = 300;
+        cfg.validate_live_canary(true).unwrap();
+
+        let server = spawn_fake_venue(FakeVenueState {
+            arcus_equity: 250.0,
+            rh_equity: 250.0,
+            rh_tx_time: 100,
+            rh_fill_qty_on_send: 0.25,
+            advance_rh_tx_on_send: true,
+            ..Default::default()
+        })
+        .await;
+        let st_for_ws = server.state.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+
+        let ws_task = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut ws = accept_async(stream).await.unwrap();
+            let _ = ws
+                .send(Message::Text(
+                    json!({ "type": "connected", "connection_id": "conn-dl" })
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            for _ in 0..4 {
+                if let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    let v: serde_json::Value = serde_json::from_str(&txt).unwrap_or_default();
+                    let ack = match v["channel"].as_str().unwrap_or("") {
+                        "orders" => json!({
+                            "type": "subscribed", "channel": "orders",
+                            "contents": { "isSnapshot": true, "lastSequenceId": 100, "openOrders": [], "recentClosedOrders": [] }
+                        }),
+                        "userFills" => json!({
+                            "type": "subscribed", "channel": "userFills",
+                            "contents": { "isSnapshot": true, "fills": [] }
+                        }),
+                        "positions" => json!({
+                            "type": "subscribed", "channel": "positions",
+                            "contents": { "isSnapshot": true, "lastSequenceId": 100, "positions": {} }
+                        }),
+                        _ => json!({
+                            "type": "subscribed", "channel": "account",
+                            "contents": {
+                                "isSnapshot": true, "accountIndex": 0, "accountEquity": "250.0",
+                                "freeCollateral": "250.0", "netQuoteBalance": "250.0", "lastSequenceId": 100
+                            }
+                        }),
+                    };
+                    let _ = ws.send(Message::Text(ack.to_string().into())).await;
+                }
+            }
+            // Drop unified equity 500 -> 450 (-10% against the 5% limit) together with a
+            // passive maker fill, so the outer DailyLossGuard trips while the hedge is queued.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            {
+                let mut s = st_for_ws.lock().await;
+                s.arcus_pos = 0.25;
+                s.rh_equity = 200.0;
+            }
+            let _ = ws
+                .send(Message::Text(
+                    json!({
+                        "type": "channel_data",
+                        "channel": "userFills",
+                        "isSnapshot": false,
+                        "contents": [{
+                            "tradeId": "tr-dl-pending",
+                            "orderId": "oid-dl-1",
+                            "clientId": "a-0001-000000000001",
+                            "marketId": 1,
+                            "side": "BUY",
+                            "size": "0.25",
+                            "price": "99.99",
+                            "fee": "0",
+                            "role": "MAKER",
+                            "createdAt": now_us + 120_000,
+                            "sequenceNumber": 101
+                        }]
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+
+        let api = HttpFakeVenueApi::new(server.base_url.clone());
+        let err = run_canary_live_with_api(
+            &cfg,
+            true,
+            &api,
+            std::future::pending::<&'static str>(),
+            CanaryLoopOptions {
+                fills_min_interval_ms: 5_000,
+                hedge_verify_initial_delay_ms: Some(0),
+                hedge_verify_max_attempts: 2,
+                hedge_verify_retry_ms: 5,
+                private_ws_enabled: true,
+                private_ws_url_override: Some(ws_url),
+                valuation_refresh_interval_ms: 20,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("daily loss breach must halt after dispatching the pending RH hedge");
+        let _ = ws_task.await;
+        assert!(err.to_string().contains("daily loss limit"), "{err}");
+        let dl_raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cfg.daily_loss_state_path).unwrap()).unwrap();
+        assert_eq!(dl_raw["breached"], true);
+
+        let st = server.state.lock().await;
+        let send_tx_count = st
+            .seen_paths
+            .iter()
+            .filter(|p| p.starts_with("POST /api/v1/sendTx"))
+            .count();
+        assert_eq!(
+            send_tx_count, 1,
+            "a daily loss breach must dispatch the pending RH hedge instead of stranding it: {:?}",
             st.seen_paths
         );
         assert!(

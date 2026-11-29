@@ -780,6 +780,22 @@ pub enum HaltReason {
     NetUnhedgedLimit,
 }
 
+impl HaltReason {
+    /// Budget and exposure breakers, after which dispatching queued hedges only reduces risk.
+    #[inline]
+    pub fn permits_hedge_drain(self) -> bool {
+        matches!(
+            self,
+            Self::CostBreakerStale
+                | Self::DailyLossLimit
+                | Self::CostPerMillionBreached
+                | Self::NetUnhedgedLimit
+                | Self::ExcessOrphanNotional
+                | Self::UsdgUsdcDivergence
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VenueBook {
     pub bid_px: f64,
@@ -1224,7 +1240,7 @@ impl ArcusRhTurnoverEngine {
             let cost_per_m = (-realized_cash / reconciled_arcus_volume_usd) * 1_000_000.0;
             self.last_cost_per_m_reconciled_usd = Some(cost_per_m);
             if cost_per_m > self.cfg.max_cost_per_million_usd {
-                self.halt_reason = Some(HaltReason::CostPerMillionBreached);
+                self.latch_halt(HaltReason::CostPerMillionBreached);
             }
             Ok(Some(cost_per_m))
         } else {
@@ -1264,9 +1280,30 @@ impl ArcusRhTurnoverEngine {
 
     #[inline]
     pub fn latch_external_halt(&mut self) {
-        if self.halt_reason.is_none() {
-            self.halt_reason = Some(HaltReason::ExternalHalt);
+        self.latch_halt(HaltReason::ExternalHalt);
+    }
+
+    /// Latch `reason`. A halt that permits a hedge drain is replaced by any later reason (the
+    /// latest budget or exposure breaker is reported, as before), but never replaces a halt
+    /// that forbids a drain (hedge failure, clock regression, external). So once the loop must
+    /// exit without draining, no later breaker can re-enable the drain.
+    #[inline]
+    pub fn latch_halt(&mut self, reason: HaltReason) {
+        match self.halt_reason {
+            Some(current) if !current.permits_hedge_drain() => {}
+            _ => self.halt_reason = Some(reason),
         }
+    }
+
+    /// Whether the live loop may keep running briefly after this halt to dispatch queued
+    /// Lighter-RH hedges. Budget and exposure breakers qualify: a halted engine quotes nothing
+    /// and cancels its slots, so the drain only reduces exposure. Hedge-failure halts, clock
+    /// regression and external (I/O or venue) halts exit at once, because retrying a failing
+    /// hedge or acting on an untrusted clock or venue state is not safe.
+    #[inline]
+    pub fn halt_permits_hedge_drain(&self) -> bool {
+        self.halt_reason
+            .is_some_and(HaltReason::permits_hedge_drain)
     }
 
     /// Halt with `CostBreakerStale` once `max_cost_breaker_stale_ms` has passed since the last
@@ -1285,9 +1322,7 @@ impl ArcusRhTurnoverEngine {
     #[inline]
     fn check_monotonic_clock(&mut self, now_ms: u64) -> Result<()> {
         if now_ms == 0 || now_ms < self.last_callback_ms {
-            if self.halt_reason.is_none() {
-                self.halt_reason = Some(HaltReason::ClockRegression);
-            }
+            self.latch_halt(HaltReason::ClockRegression);
             bail!(
                 "monotonic clock regression: now_ms={now_ms} < last_callback_ms={}",
                 self.last_callback_ms
@@ -1313,7 +1348,7 @@ impl ArcusRhTurnoverEngine {
     pub fn on_usdg_usdc_peg(&mut self, now_ms: u64, peg_mid: f64) -> Result<()> {
         self.check_monotonic_clock(now_ms)?;
         if !peg_mid.is_finite() || peg_mid <= 0.0 {
-            self.halt_reason = Some(HaltReason::UsdgUsdcDivergence);
+            self.latch_halt(HaltReason::UsdgUsdcDivergence);
             bail!("invalid USDG/USDC peg price {peg_mid}");
         }
         self.last_peg_mid = peg_mid;
@@ -1321,7 +1356,7 @@ impl ArcusRhTurnoverEngine {
         self.has_peg = true;
         let div_bps = (peg_mid - 1.0).abs() * 10_000.0;
         if div_bps > self.cfg.max_usdg_usdc_divergence_bps {
-            self.halt_reason = Some(HaltReason::UsdgUsdcDivergence);
+            self.latch_halt(HaltReason::UsdgUsdcDivergence);
         }
         Ok(())
     }
@@ -1333,10 +1368,10 @@ impl ArcusRhTurnoverEngine {
             if div_bps > self.cfg.max_usdg_usdc_divergence_bps
                 || now_ms.saturating_sub(self.last_peg_ms) > self.cfg.max_peg_age_ms
             {
-                self.halt_reason = Some(HaltReason::UsdgUsdcDivergence);
+                self.latch_halt(HaltReason::UsdgUsdcDivergence);
             }
         } else if self.cfg.require_fresh_usdg_usdc_peg {
-            self.halt_reason = Some(HaltReason::UsdgUsdcDivergence);
+            self.latch_halt(HaltReason::UsdgUsdcDivergence);
         }
     }
 
@@ -1462,7 +1497,7 @@ impl ArcusRhTurnoverEngine {
     fn check_risk_breakers(&mut self) {
         let (_, _, _, orphan_notional) = self.pending_hedge_exposure();
         if orphan_notional > self.cfg.max_orphan_notional_usd + 1e-9 {
-            self.halt_reason = Some(HaltReason::ExcessOrphanNotional);
+            self.latch_halt(HaltReason::ExcessOrphanNotional);
             return;
         }
         let ref_px = if self.last_arc_mid > 0.0 {
@@ -1474,11 +1509,11 @@ impl ArcusRhTurnoverEngine {
         if ref_px > 0.0
             && net_unhedged.abs() * ref_px > self.cfg.effective_max_net_unhedged_usd() + 1e-9
         {
-            self.halt_reason = Some(HaltReason::NetUnhedgedLimit);
+            self.latch_halt(HaltReason::NetUnhedgedLimit);
             return;
         }
         if self.total_equity_pnl_usd() < -self.cfg.max_daily_loss_usd {
-            self.halt_reason = Some(HaltReason::DailyLossLimit);
+            self.latch_halt(HaltReason::DailyLossLimit);
             return;
         }
         if !self.cfg.use_reconciled_cost_breaker
@@ -1487,7 +1522,7 @@ impl ArcusRhTurnoverEngine {
         {
             let cost_per_m = (-self.realized_cash_pnl_usd() / self.arcus_volume_usd) * 1_000_000.0;
             if cost_per_m > self.cfg.max_cost_per_million_usd {
-                self.halt_reason = Some(HaltReason::CostPerMillionBreached);
+                self.latch_halt(HaltReason::CostPerMillionBreached);
             }
         }
     }
@@ -1530,7 +1565,7 @@ impl ArcusRhTurnoverEngine {
                 return Ok(());
             }
         }
-        self.halt_reason = Some(HaltReason::ExcessOrphanNotional);
+        self.latch_halt(HaltReason::ExcessOrphanNotional);
         bail!("pending hedge queue full (max {MAX_PENDING_HEDGES})");
     }
 
@@ -2193,7 +2228,7 @@ impl ArcusRhTurnoverEngine {
         } else if failed {
             self.consecutive_hedge_failures = self.consecutive_hedge_failures.saturating_add(1);
             if self.consecutive_hedge_failures >= self.cfg.max_consecutive_hedge_failures {
-                self.halt_reason = Some(HaltReason::ConsecutiveHedgeFailures);
+                self.latch_halt(HaltReason::ConsecutiveHedgeFailures);
             }
         }
 
@@ -2209,7 +2244,7 @@ impl ArcusRhTurnoverEngine {
                 && dispatchable + 1e-12 >= self.cfg.min_order_size
                 && next_retry > self.cfg.max_orphan_retries
             {
-                self.halt_reason = Some(HaltReason::OrphanRetriesExhausted);
+                self.latch_halt(HaltReason::OrphanRetriesExhausted);
                 self.hedge_residual_qty = signed_total;
                 self.hedge_residual_ref_px = h.ref_maker_px;
             } else {
