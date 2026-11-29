@@ -4945,6 +4945,15 @@ fn run_manual_unlock(config_path: &Path, reason: &str) -> Result<()> {
     let halt_path = effective_halt_state_path(&cfg);
     let mut gate = PersistentHaltGate::open(Some(halt_path.clone()))?;
     let prior_reason = gate.sticky_reason().map(str::to_owned);
+    if prior_reason.is_none() {
+        // Nothing to unlock: keep the existing halt record and MTM state untouched.
+        let record = json!({
+            "status": "no_active_sticky_halt",
+            "halt_state_path": halt_path.display().to_string(),
+        });
+        println!("{}", serde_json::to_string_pretty(&record)?);
+        return Ok(());
+    }
     let now_ms = unix_ms()? as i64;
     gate.manual_unlock(now_ms, reason)?;
     let archived_mtm = MtmStopStore::archive_on_unlock(&cfg, now_ms)?;
@@ -6677,6 +6686,11 @@ mod tests {
         assert_eq!(rec["halted_at_ms"], 123_456);
         assert_eq!(rec["unlock_reason"], "verified flat");
         assert!(rec["unlocked_at_ms"].as_i64().unwrap() > 0);
+        // A repeated unlock has nothing to unlock and must keep the first audit record intact.
+        run_manual_unlock(&cfg_path, "second unlock").unwrap();
+        let rec_again: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&halt_path).unwrap()).unwrap();
+        assert_eq!(rec_again, rec);
         // Unlock archives the MTM stop, so the next session re-anchors at its own equity.
         assert!(!MtmStopStore::path_for(&cfg).exists());
         assert!(MtmStopStore::open(&cfg).load().unwrap().is_none());

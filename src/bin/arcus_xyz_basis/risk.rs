@@ -404,15 +404,19 @@ impl PersistentHaltGate {
 
     /// Explicit operator unlock (never called automatically by runtime). Keeps the original
     /// halt time and reason and records when and why the operator unlocked it.
+    /// Without an active sticky halt it changes nothing, so a repeated unlock cannot overwrite
+    /// the audit record of the halt that was already unlocked.
     pub(super) fn manual_unlock(&mut self, now_ms: i64, operator_reason: &str) -> Result<()> {
-        let prior_reason = self.sticky_reason.take();
+        let Some(prior_reason) = self.sticky_reason.take() else {
+            return Ok(());
+        };
         let prior_halted_at_ms = self.sticky_halted_at_ms.take();
         if let Some(ref path) = self.state_path
             && path.exists()
         {
             let rec = StickyHaltRecord {
                 halted_at_ms: prior_halted_at_ms.unwrap_or(0),
-                reason: prior_reason.unwrap_or_else(|| "no_active_sticky_halt".to_string()),
+                reason: prior_reason,
                 unlocked: true,
                 unlocked_at_ms: Some(now_ms),
                 unlock_reason: Some(operator_reason.to_string()),

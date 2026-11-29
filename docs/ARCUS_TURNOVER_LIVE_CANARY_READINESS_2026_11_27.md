@@ -71,7 +71,9 @@ Arcus-primary zero-points turnover methods (`OPT-01` verified fee tiers: Arcus R
      - `CostBreakerStale` (no completed reconciled `$/M` evaluation within
        `max_cost_breaker_stale_ms`, default `180_000`). The `60 s` evaluation defers without
        sleeping while a hedge is pending or the Arcus IP budget is short; deferrals do not reset
-       this window. RH fees in the evaluation use `rh_taker_fee_bps`, so live startup and
+       this window. On this halt the loop stops quoting, cancels Arcus slots, and keeps running
+       for at most `hedge_delay_ms + 1000` ms to dispatch any pending Lighter-RH hedge before
+       exiting. RH fees in the evaluation use `rh_taker_fee_bps`, so live startup and
        `--canary-preflight` refuse a Lighter-RH account whose `account_type` is not Standard (`0`).
 6. **Fail-Closed Live Canary Gates (`--canary`):**
    - Refuses unless `dry_run = false`, `live_enabled = true`, `require_arcus_cancel_lease = true`,
