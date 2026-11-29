@@ -29,7 +29,10 @@ use aleph_tx::exchanges::arcus::{
     },
 };
 use aleph_tx::exchanges::lighter::trading::{LighterCredentials, LighterDomain, LighterTrading};
-use aleph_tx::execution::{ExecutionJournal, JournalNs};
+use aleph_tx::execution::{
+    DefensiveMode, ExecutionIntentKind, ExecutionJournal, JournalNs, MonotonicNs,
+    PreTradeRiskPipeline, RiskCheckInput,
+};
 use aleph_tx::order_budget::{
     ARCUS_IP_WEIGHT_ACCOUNT, ARCUS_IP_WEIGHT_FILLS_BASE, ARCUS_IP_WEIGHT_OPEN_ORDERS_BASE,
     ARCUS_IP_WEIGHT_OPEN_ORDERS_MAX, ARCUS_IP_WEIGHT_ORDER, ARCUS_IP_WEIGHT_ORDERS_BASE,
@@ -2222,6 +2225,51 @@ async fn apply_ws_order_update(
     Ok(())
 }
 
+/// Build the shared pre-trade admission input for one Arcus maker placement.
+///
+/// The projected exposure is the Arcus worst case after this order fills: confirmed position
+/// plus every reserved slot on the order's side (the engine has already reserved this order's
+/// slot), valued at the order price, so it is checked against `max_inventory_usd`. A private
+/// WS recovery barrier puts the pipeline in reduce-only mode until it clears; a reducing order
+/// is an exempt intent and is always admitted here (the caller's lease and IP-budget gates
+/// still apply to it).
+#[allow(clippy::too_many_arguments)]
+fn pretrade_risk_input(
+    is_reducing: bool,
+    engine: &ArcusRhTurnoverEngine,
+    side: OrderSide,
+    price: f64,
+    since_start: Duration,
+    daily_loss_breached: bool,
+    dms_valid: bool,
+    rate_budget_allowed: bool,
+    ws_recovery_active: bool,
+    pipeline: &mut PreTradeRiskPipeline,
+) -> RiskCheckInput {
+    if ws_recovery_active {
+        pipeline.set_defensive_mode(DefensiveMode::ReduceOnly);
+    } else if pipeline.defensive_mode() == DefensiveMode::ReduceOnly {
+        pipeline.reset_defensive_mode_if_unfaulted(DefensiveMode::Normal);
+    }
+    let (worst_long, worst_short) = engine.arc_worst_case_bounds();
+    let worst_base = match side {
+        OrderSide::Buy => worst_long.abs(),
+        OrderSide::Sell => worst_short.abs(),
+    };
+    RiskCheckInput {
+        intent: if is_reducing {
+            ExecutionIntentKind::ReduceOnlyExit
+        } else {
+            ExecutionIntentKind::RiskIncreasingEntry
+        },
+        monotonic_ns: MonotonicNs(u64::try_from(since_start.as_nanos()).unwrap_or(u64::MAX)),
+        projected_exposure_usd: worst_base * price,
+        daily_loss_breached,
+        dms_valid,
+        rate_budget_allowed,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_private_ws_event(
     event: PrivateWsEvent,
@@ -3511,6 +3559,10 @@ async fn run_canary_live_inner(
     let mut drain_started_ms: Option<u64> = None;
     // Outer daily-loss breach, re-raised once the hedge drain ends.
     let mut outer_daily_loss_err: Option<anyhow::Error> = None;
+    // Shared pre-trade admission gate. It is checked in addition to the venue budgets, lease
+    // and WS-recovery gates below, so it can only block more entries, never fewer.
+    let mut pretrade = PreTradeRiskPipeline::new(cfg.max_inventory_usd)?;
+    let pretrade_clock = Instant::now();
 
     let loop_result: Result<()> = async {
         loop {
@@ -3992,10 +4044,24 @@ async fn run_canary_live_inner(
                             .admit_order_write(now_ms, intent_class)
                             .is_allowed();
                         let rh_entry_ok = rh_budget.admit(now_ms, intent_class, 3).is_allowed();
+                        let pretrade_input = pretrade_risk_input(
+                            is_reducing,
+                            &engine,
+                            side,
+                            price,
+                            pretrade_clock.elapsed(),
+                            outer_daily_loss_err.is_some() || daily_loss.brake_tier() >= 4,
+                            lease_ok,
+                            arc_order_ok && rh_entry_ok,
+                            ws_blocks_entry,
+                            &mut pretrade,
+                        );
+                        let pretrade_ok = pretrade.evaluate(&pretrade_input).is_allowed();
                         if !lease_ok
                             || ws_blocks_entry
                             || !arc_order_ok
                             || !rh_entry_ok
+                            || !pretrade_ok
                             || arcus_budget.ip_read.is_halted()
                         {
                             // Never transmitted to venue: release engine's unsubmitted Active slot.
@@ -9504,6 +9570,85 @@ mod tests {
             st.rh_pos
         );
         drop(st);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pretrade_pipeline_blocks_entries_and_always_admits_reducing_orders() {
+        use aleph_tx::execution::{RiskBlockReason, RiskVerdict};
+        let dir = test_dir("pretrade_pipeline");
+        let shm_path = dir.join("bbo.shm");
+        let cfg = base_live_test_cfg(&dir, &shm_path);
+        let max_inv = cfg.max_inventory_usd;
+        let mut engine = ArcusRhTurnoverEngine::new(cfg).unwrap();
+        let mut pipe = PreTradeRiskPipeline::new(max_inv).unwrap();
+        let px = 100.0;
+        let eval = |pipe: &mut PreTradeRiskPipeline,
+                    engine: &ArcusRhTurnoverEngine,
+                    reducing: bool,
+                    t_ms: u64,
+                    dl: bool,
+                    dms: bool,
+                    budget: bool,
+                    ws: bool| {
+            let input = pretrade_risk_input(
+                reducing,
+                engine,
+                OrderSide::Buy,
+                px,
+                Duration::from_millis(t_ms),
+                dl,
+                dms,
+                budget,
+                ws,
+                pipe,
+            );
+            pipe.evaluate(&input)
+        };
+
+        // Flat engine: an entry within every limit is admitted.
+        assert!(eval(&mut pipe, &engine, false, 1, false, true, true, false).is_allowed());
+        // Each shared gate blocks a risk-increasing entry.
+        assert_eq!(
+            eval(&mut pipe, &engine, false, 2, true, true, true, false),
+            RiskVerdict::Blocked(RiskBlockReason::DailyLossBreached)
+        );
+        assert_eq!(
+            eval(&mut pipe, &engine, false, 3, false, false, true, false),
+            RiskVerdict::Blocked(RiskBlockReason::DmsInvalid)
+        );
+        assert_eq!(
+            eval(&mut pipe, &engine, false, 4, false, true, false, false),
+            RiskVerdict::Blocked(RiskBlockReason::RateBudgetBlocked)
+        );
+        // WS recovery puts the pipeline in reduce-only until the barrier clears.
+        assert_eq!(
+            eval(&mut pipe, &engine, false, 5, false, true, true, true),
+            RiskVerdict::Blocked(RiskBlockReason::DefensiveModeActive(
+                DefensiveMode::ReduceOnly
+            ))
+        );
+        assert!(eval(&mut pipe, &engine, false, 6, false, true, true, false).is_allowed());
+
+        // Worst-case position above max_inventory_usd blocks the entry.
+        let over_qty = (max_inv / px) + 1.0;
+        engine
+            .reconcile_positions(1_000, over_qty, -over_qty)
+            .unwrap();
+        assert_eq!(
+            eval(&mut pipe, &engine, false, 7, false, true, true, false),
+            RiskVerdict::Blocked(RiskBlockReason::ExposureCapExceeded)
+        );
+
+        // A reducing order passes every pipeline gate, even all at once.
+        assert!(eval(&mut pipe, &engine, true, 8, true, false, false, true).is_allowed());
+
+        // A clock regression latches: entries stay blocked, reducing orders still pass.
+        assert_eq!(
+            eval(&mut pipe, &engine, false, 1, false, true, true, false),
+            RiskVerdict::Blocked(RiskBlockReason::ClockRegression)
+        );
+        assert!(eval(&mut pipe, &engine, true, 9, false, true, true, false).is_allowed());
         let _ = fs::remove_dir_all(&dir);
     }
 }
