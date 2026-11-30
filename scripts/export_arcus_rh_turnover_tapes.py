@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""Export frozen Tokyo RWA windows as `arcus_rh_turnover --replay` JSONL tapes.
+
+Each tape covers one window and one Arcus x Lighter-RH symbol. It contains the
+same causal event stream the Method 2 research benchmark replays: Arcus BBO
+changes, Lighter-RH BBO changes (both with a <= 1 s heartbeat) and Arcus public
+trades, keyed on `available_at_ms` and clipped to the overlap of both books.
+Next to each tape the exporter writes a replay profile derived from the canary
+example with the symbol, inferred tick, warm-up, terminal drain and
+`declared_end_ms` (window start + 10 h) set, and a manifest with SHA-256 hashes
+so two binaries can be compared on byte-identical inputs.
+
+The exporter only reads the lakehouse. `-w28` campaigns are never discovered
+or read. `duckdb` is imported lazily, so the module stays stdlib-only at import
+time.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any, Iterable, Sequence
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import research_arcus_rh_maker_hedge_turnover as m2  # noqa: E402
+
+REPO_DIR = SCRIPT_DIR.parent
+DEFAULT_BASE_PROFILE = REPO_DIR / "examples" / "arcus_rh_turnover_canary.toml"
+
+_KIND_ARCUS_BOOK = 0
+_KIND_HEDGE_BOOK = 1
+_KIND_ARCUS_TRADE = 2
+
+
+def _fmt_float(x: float) -> str:
+    """Shortest round-trip repr so the Rust parser sees the exact lakehouse double."""
+    if not math.isfinite(x):
+        raise ValueError(f"non-finite value in tape: {x!r}")
+    return repr(float(x))
+
+
+def tape_line(row: tuple[int, int, Any, float, float, float]) -> str:
+    """Render one merged-stream row as a `TurnoverReplayEvent` JSON line."""
+    ts, kind, c2, c3, c4, c5 = row
+    if kind == _KIND_ARCUS_BOOK or kind == _KIND_HEDGE_BOOK:
+        tag = "arcus_book" if kind == _KIND_ARCUS_BOOK else "hedge_book"
+        # Merged-stream book rows are (bid, bid_sz, ask, ask_sz).
+        return (
+            f'{{"kind":"{tag}","now_ms":{int(ts)},"bid":{_fmt_float(c2)},'
+            f'"ask":{_fmt_float(c4)},"bid_sz":{_fmt_float(c3)},"ask_sz":{_fmt_float(c5)}}}'
+        )
+    if kind == _KIND_ARCUS_TRADE:
+        side = str(c2).upper()
+        if side not in ("BUY", "SELL"):
+            raise ValueError(f"arcus trade without aggressor side at {ts}")
+        is_buy = "true" if side == "BUY" else "false"
+        return (
+            f'{{"kind":"arcus_trade","now_ms":{int(ts)},"price":{_fmt_float(c3)},'
+            f'"size":{_fmt_float(c4)},"is_buy_aggressor":{is_buy}}}'
+        )
+    raise ValueError(f"unknown merged-stream kind {kind!r}")
+
+
+def _toml_value(v: Any) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        if not math.isfinite(v):
+            raise ValueError(f"non-finite TOML value {v!r}")
+        return repr(v)
+    if isinstance(v, str):
+        return json.dumps(v)
+    raise TypeError(f"unsupported TOML value {type(v).__name__}")
+
+
+def load_base_profile(path: Path) -> dict[str, Any]:
+    import tomllib
+
+    with path.open("rb") as fh:
+        base = tomllib.load(fh)
+    nested = [k for k, v in base.items() if isinstance(v, (dict, list))]
+    if nested:
+        raise ValueError(f"base profile has nested keys the exporter cannot copy: {nested}")
+    return base
+
+
+def render_profile(base: dict[str, Any], overrides: dict[str, Any]) -> str:
+    """Flat TOML: base keys in their original order, then any new override keys."""
+    merged = dict(base)
+    merged.update(overrides)
+    if merged.get("dry_run") is not True or merged.get("live_enabled") is not False:
+        raise ValueError("replay profiles must keep dry_run = true and live_enabled = false")
+    return "".join(f"{k} = {_toml_value(v)}\n" for k, v in merged.items())
+
+
+def replay_overrides(
+    *,
+    symbol: str,
+    tick_size: float,
+    declared_end_ms: int,
+    state_dir: str,
+) -> dict[str, Any]:
+    return {
+        "symbol": symbol,
+        "arcus_symbol": m2.VENUE_SYMBOL_MAP["arcus"][symbol],
+        "lighter_rh_market_id": int(m2.VENUE_SYMBOL_MAP["lighter_robinhood"][symbol]),
+        "tick_size": float(tick_size),
+        "declared_end_ms": int(declared_end_ms),
+        "terminal_drain_ms": int(m2.DEFAULT_TERMINAL_DRAIN_MS),
+        "warmup_ms": int(m2.DEFAULT_WARMUP_MS),
+        "shm_enabled": False,
+        "private_ws_enabled": False,
+        "journal_path": f"{state_dir}/replay_journal.ndjson",
+        "daily_loss_state_path": f"{state_dir}/replay_daily_loss.json",
+    }
+
+
+def write_tape(path: Path, stream: Iterable[tuple[int, int, Any, float, float, float]]) -> tuple[int, str]:
+    """Write a tape and return (event count, SHA-256 of the file bytes)."""
+    h = hashlib.sha256()
+    n = 0
+    with path.open("w", encoding="ascii", newline="\n") as fh:
+        for row in stream:
+            line = tape_line(row) + "\n"
+            fh.write(line)
+            h.update(line.encode("ascii"))
+            n += 1
+    return n, h.hexdigest()
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def export_window(
+    con: Any,
+    lakehouse: Path,
+    camp: dict[str, Any],
+    symbols: Sequence[str],
+    out_dir: Path,
+    base: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Export every requested symbol of one campaign. Returns manifest rows."""
+    cid = str(camp["campaign_id"])
+    if cid.endswith("-w28"):
+        raise ValueError("W28 is excluded and must never be exported")
+    udate = str(camp["utc_date"])
+    arcus_mkts = sorted(m2.VENUE_SYMBOL_MAP["arcus"][s] for s in symbols)
+    rh_mkts = sorted(m2.VENUE_SYMBOL_MAP["lighter_robinhood"][s] for s in symbols)
+    bbo_arcus = m2._load_venue_bbo_events(
+        con, m2.campaign_parquet_files(lakehouse, "bbo_quotes", "arcus", udate, cid), arcus_mkts
+    )
+    tr_arcus = m2._load_venue_trades_events(
+        con, m2.campaign_parquet_files(lakehouse, "public_trades", "arcus", udate, cid), arcus_mkts
+    )
+    bbo_rh = m2._load_venue_bbo_events(
+        con, m2.campaign_parquet_files(lakehouse, "bbo_quotes", "lighter_robinhood", udate, cid), rh_mkts
+    )
+    rows: list[dict[str, Any]] = []
+    for sym in symbols:
+        am = m2.VENUE_SYMBOL_MAP["arcus"][sym]
+        hm = m2.VENUE_SYMBOL_MAP["lighter_robinhood"][sym]
+        row: dict[str, Any] = {
+            "window": camp["window"],
+            "window_num": camp["window_num"],
+            "split": camp["split"],
+            "campaign_id": cid,
+            "symbol": sym,
+        }
+        if am not in bbo_arcus or hm not in bbo_rh or am not in tr_arcus:
+            row["status"] = "skipped_missing_leg"
+            rows.append(row)
+            continue
+        stream, t0, t1, tick = m2._build_merged_stream(bbo_arcus[am][0], bbo_rh[hm][0], tr_arcus[am])
+        if t1 - t0 < m2.DEFAULT_WARMUP_MS + 120_000 or not stream:
+            row["status"] = "skipped_short_overlap"
+            row["overlap_ms"] = t1 - t0
+            rows.append(row)
+            continue
+        declared_end_ms = min(t1, t0 + m2.TEN_HOURS_MS)
+        stem = f"{camp['window']}_{sym}"
+        tape_path = out_dir / f"{stem}.jsonl"
+        profile_path = out_dir / f"{stem}.toml"
+        n_events, tape_sha = write_tape(tape_path, stream)
+        profile = render_profile(
+            base,
+            replay_overrides(
+                symbol=sym,
+                tick_size=tick,
+                declared_end_ms=declared_end_ms,
+                state_dir=str(out_dir / "state"),
+            ),
+        )
+        profile_path.write_text(profile, encoding="utf-8")
+        row.update(
+            {
+                "status": "exported",
+                "tape": tape_path.name,
+                "profile": profile_path.name,
+                "events": n_events,
+                "start_ms": t0,
+                "declared_end_ms": declared_end_ms,
+                "overlap_end_ms": t1,
+                "covers_full_10h": t1 - t0 >= m2.TEN_HOURS_MS,
+                "tick_size": tick,
+                "tape_sha256": tape_sha,
+                "profile_sha256": _sha256_text(profile),
+            }
+        )
+        rows.append(row)
+    return rows
+
+
+def select_campaigns(
+    lakehouse: Path, *, min_window: int, max_window: int, windows: Sequence[int] | None
+) -> list[dict[str, Any]]:
+    camps = m2.discover_w01_w27_campaigns(lakehouse, "rwa", min_window=min_window, max_window=max_window)
+    if windows:
+        wanted = set(windows)
+        camps = [c for c in camps if int(c["window_num"]) in wanted]
+    return [c for c in camps if not str(c["campaign_id"]).endswith("-w28")]
+
+
+def run_export(args: argparse.Namespace) -> int:
+    symbols = list(args.symbols or m2.RWA_ARCUS_RH_SYMBOLS)
+    unknown = [s for s in symbols if s not in m2.RWA_ARCUS_RH_SYMBOLS]
+    if unknown:
+        raise SystemExit(f"symbols without an Arcus x Lighter-RH pair: {unknown}")
+    if 28 in (args.windows or []):
+        raise SystemExit("W28 is excluded and must never be exported")
+    out_dir: Path = args.out_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "state").mkdir(exist_ok=True)
+    base = load_base_profile(args.base_profile)
+    camps = select_campaigns(
+        args.lakehouse, min_window=args.min_window, max_window=args.max_window, windows=args.windows
+    )
+    import duckdb  # lazy: keep the module importable without it
+
+    con = duckdb.connect(":memory:")
+    con.execute(f"SET preserve_insertion_order=false; SET threads={int(args.threads)};")
+    rows: list[dict[str, Any]] = []
+    for camp in camps:
+        rows.extend(export_window(con, args.lakehouse, camp, symbols, out_dir, base))
+        print(json.dumps({"window": camp["window"], "exported": sum(r["window"] == camp["window"] and r["status"] == "exported" for r in rows)}), flush=True)
+    manifest = {
+        "schema": 1,
+        "base_profile": str(args.base_profile),
+        "base_profile_sha256": hashlib.sha256(args.base_profile.read_bytes()).hexdigest(),
+        "excluded_windows": ["w28"],
+        "rows": rows,
+    }
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    n_ok = sum(r["status"] == "exported" for r in rows)
+    print(json.dumps({"status": "ok", "tapes": n_ok, "skipped": len(rows) - n_ok, "manifest": str(out_dir / "manifest.json")}))
+    return 0
+
+
+def replay_report(binary: Path, profile: Path, tape: Path, strict_through_prob: float) -> dict[str, Any]:
+    proc = subprocess.run(
+        [str(binary), "--replay", str(profile), "--tape", str(tape), "--strict-through-prob", repr(strict_through_prob)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return {"_error": proc.stderr.strip()[-2000:], "_returncode": proc.returncode}
+    return json.loads(proc.stdout)
+
+
+def diff_reports(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
+    """Fields whose values differ. Floats compare exactly; the abs delta is recorded."""
+    out: dict[str, Any] = {}
+    for key in sorted(set(a) | set(b)):
+        va, vb = a.get(key), b.get(key)
+        if va == vb:
+            continue
+        entry: dict[str, Any] = {"baseline": va, "candidate": vb}
+        if isinstance(va, (int, float)) and isinstance(vb, (int, float)) and not isinstance(va, bool):
+            entry["abs_delta"] = abs(float(vb) - float(va))
+        out[key] = entry
+    return out
+
+
+def run_compare(args: argparse.Namespace) -> int:
+    tape_dir: Path = args.tape_dir
+    manifest = json.loads((tape_dir / "manifest.json").read_text(encoding="utf-8"))
+    results: list[dict[str, Any]] = []
+    for row in manifest["rows"]:
+        if row["status"] != "exported":
+            continue
+        tape, profile = tape_dir / row["tape"], tape_dir / row["profile"]
+        if hashlib.sha256(tape.read_bytes()).hexdigest() != row["tape_sha256"]:
+            raise SystemExit(f"tape hash mismatch: {tape.name}")
+        for prob in args.strict_through_prob:
+            base = replay_report(args.baseline, profile, tape, prob)
+            cand = replay_report(args.candidate, profile, tape, prob)
+            diff = diff_reports(base, cand)
+            results.append(
+                {
+                    "window": row["window"],
+                    "symbol": row["symbol"],
+                    "strict_through_prob": prob,
+                    "identical": not diff,
+                    "diff": diff,
+                    "baseline": base,
+                    "candidate": cand,
+                }
+            )
+            print(json.dumps({"window": row["window"], "symbol": row["symbol"], "p": prob, "identical": not diff}), flush=True)
+    n_same = sum(r["identical"] for r in results)
+    summary = {
+        "schema": 1,
+        "baseline": str(args.baseline),
+        "candidate": str(args.candidate),
+        "runs": len(results),
+        "identical": n_same,
+        "different": len(results) - n_same,
+        "errors": sum("_error" in r["baseline"] or "_error" in r["candidate"] for r in results),
+        "results": results,
+    }
+    args.output.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(json.dumps({k: summary[k] for k in ("runs", "identical", "different", "errors")} | {"output": str(args.output)}))
+    return 0 if summary["different"] == 0 and summary["errors"] == 0 else 1
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    ex = sub.add_parser("export", help="write tapes, replay profiles and manifest.json")
+    ex.add_argument("--lakehouse", type=Path, default=Path.home() / "aleph-tx-lakehouse")
+    ex.add_argument("--out-dir", type=Path, required=True)
+    ex.add_argument("--base-profile", type=Path, default=DEFAULT_BASE_PROFILE)
+    ex.add_argument("--symbols", nargs="*", default=None)
+    ex.add_argument("--windows", nargs="*", type=int, default=None)
+    ex.add_argument("--min-window", type=int, default=1)
+    ex.add_argument("--max-window", type=int, default=27)
+    ex.add_argument("--threads", type=int, default=4)
+
+    cmp_ = sub.add_parser("compare", help="replay every tape through two binaries and diff the reports")
+    cmp_.add_argument("--tape-dir", type=Path, required=True)
+    cmp_.add_argument("--baseline", type=Path, required=True)
+    cmp_.add_argument("--candidate", type=Path, required=True)
+    cmp_.add_argument("--strict-through-prob", nargs="+", type=float, default=[0.0])
+    cmp_.add_argument("--output", type=Path, required=True)
+
+    args = ap.parse_args(argv)
+    if args.cmd == "export":
+        return run_export(args)
+    return run_compare(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
