@@ -36,6 +36,7 @@ class TestArcusSingleVenueTurnover(unittest.TestCase):
         builtins.__import__ = _guarded_import
         try:
             mod = __import__("research_arcus_single_venue_turnover")
+            self.assertEqual(mod.TARGET_SETTLEMENT, "USDG")
             self.assertEqual(mod.run_self_test()["self_test"], "ok")
         finally:
             builtins.__import__ = real_import

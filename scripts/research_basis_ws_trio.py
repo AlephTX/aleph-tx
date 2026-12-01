@@ -44,7 +44,7 @@ HALF_LIVES_S = (300.0, 1_800.0, 7_200.0)
 KS = (1.0, 2.0, 3.0)
 VENUES = ("lighter", "lighter_robinhood", "arcus")
 TAKER = {"lighter": 0.0, "lighter_robinhood": 0.0, "arcus": 1.15}
-SETTLE = {"lighter": "USDC", "lighter_robinhood": "USDG", "arcus": "USDC"}
+SETTLE = {"lighter": "USDC", "lighter_robinhood": "USDG", "arcus": "USDG"}
 SELECTION = range(9, 19)
 HOLDOUT = range(20, 25)
 

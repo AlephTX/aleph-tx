@@ -101,7 +101,7 @@ class ResearchTrack03MultivenueTurnoverTests(unittest.TestCase):
         self.assertIn(("lighter", "USDC", "public_tier0_unverified", True), by_venue)
         self.assertIn(("lighter_robinhood", "USDG", "public_tier0_unverified", True), by_venue)
         self.assertIn(("extended", "USDC", "account_evidence_required", True), by_venue)
-        self.assertIn(("arcus", "USDC", "public_tier0_schedule_only", True), by_venue)
+        self.assertIn(("arcus", "USDG", "public_tier0_schedule_only", True), by_venue)
         self.assertIn(("bulk", "USDC", "account_evidence_required", False), by_venue)
 
         t_asia = int(datetime(2026, 11, 24, 10, 59, 0, tzinfo=timezone.utc).timestamp() * 1000)

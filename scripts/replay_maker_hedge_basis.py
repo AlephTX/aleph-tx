@@ -74,7 +74,7 @@ TAKER_FEE_BPS = {
     ("lighter_robinhood", "rwa"): 0.0,
     ("lighter_robinhood", "crypto"): 0.0,
 }
-SETTLEMENT = {"arcus": "USDC", "lighter": "USDC", "lighter_robinhood": "USDG"}
+SETTLEMENT = {"arcus": "USDG", "lighter": "USDC", "lighter_robinhood": "USDG"}
 
 
 def _tick_from(prices) -> float:

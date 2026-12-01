@@ -59,7 +59,7 @@ TAKER_FEE_BPS = {
     ("arcus", "rwa"): 1.15,
     ("extended", "crypto"): 2.50,
 }
-SETTLEMENT = {"lighter": "USDC", "lighter_robinhood": "USDG", "arcus": "USDC", "extended": "USDC"}
+SETTLEMENT = {"lighter": "USDC", "lighter_robinhood": "USDG", "arcus": "USDG", "extended": "USDC"}
 
 # Grid over W19 (18 variants per pair).
 E0_GRID = (2.0, 4.0, 6.0)

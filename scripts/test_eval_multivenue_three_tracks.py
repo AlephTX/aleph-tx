@@ -101,6 +101,7 @@ class MultiVenueThreeTracksTests(unittest.TestCase):
         self.assertEqual(ev.VENUE_CAPABILITY_SNAPSHOT_VERSION, m.group(1))
 
         # Default profiles must stay conservative (no unverified Level 4 or audited_standard_zero).
+        self.assertEqual(ev.VENUE_PROFILES["arcus"]["settlement"], "USDG")
         self.assertEqual(ev.VENUE_PROFILES["arcus"]["fee_audit_status"], "public_tier0_schedule_only")
         self.assertEqual(ev.VENUE_PROFILES["arcus"]["maker_fee_bps_crypto"], 1.50)
         self.assertEqual(ev.VENUE_PROFILES["arcus"]["taker_fee_bps_crypto"], 4.50)

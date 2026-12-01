@@ -104,7 +104,7 @@ VENUE_SYMBOL_MAP: dict[str, dict[str, str]] = {
 VENUE_SETTLEMENT: dict[str, str] = {
     "lighter": "USDC",
     "lighter_robinhood": "USDG",
-    "arcus": "USDC",
+    "arcus": "USDG",
     "extended": "USDC",
     "binance": "USDT",
     "coinbase": "USD",

@@ -8,7 +8,7 @@ across all continuous WS venues in the Aleph lakehouse:
   - lighter            (USDC, public_tier0_unverified, 0.0 / 0.0 bps)
   - lighter_robinhood  (USDG, public_tier0_unverified, 0.0 / 0.0 bps)
   - extended           (USDC, account_evidence_required, 0.0 / 2.50 bps, Crypto)
-  - arcus              (USDC, public_tier0_schedule_only, RWA 0.0 / 2.25 bps, Crypto 1.50 / 4.50 bps)
+  - arcus              (USDG, public_tier0_schedule_only, RWA 0.0 / 2.25 bps, Crypto 1.50 / 4.50 bps)
   - bulk               (USDC, account_evidence_required, 0.0 / 2.00 bps, tagged `book_diff_diagnostic`)
 
 Supports dynamic Hive campaign discovery across full Aleph W01-W25 history:
@@ -217,7 +217,7 @@ VENUE_METADATA: dict[str, dict[str, Any]] = {
         "rwa_fees": (0.0, 2.50),
     },
     "arcus": {
-        "settlement": "USDC",
+        "settlement": "USDG",
         "account_fee_status": "public_tier0_schedule_only",
         "has_public_trades": True,
         "crypto_fees": (1.50, 4.50),
@@ -2067,7 +2067,7 @@ def run_self_test() -> dict[str, Any]:
     settlements = {(t.venue, t.settlement, t.account_fee_status) for t in targets}
     assert ("lighter", "USDC", "public_tier0_unverified") in settlements
     assert ("lighter_robinhood", "USDG", "public_tier0_unverified") in settlements
-    assert ("arcus", "USDC", "public_tier0_schedule_only") in settlements
+    assert ("arcus", "USDG", "public_tier0_schedule_only") in settlements
 
     return {
         "self_test": "ok",

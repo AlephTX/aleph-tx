@@ -29,21 +29,20 @@ use aleph_tx::strategy::arcus_xyz_basis::{
     ArcusBookSnapshot, ArcusLegIntent, ArcusLegPnlTracker, ArcusSubmitOutcome, ArcusXyzBasisConfig,
     ArcusXyzBasisEngine, BasisAction, BasisJournal, BasisJournalEvent, HL_MIN_ORDER_NOTIONAL_USD,
     HlLegIntent, HlSubmitOutcome, ShutdownDisposition, VenueOrderConstraints, VerifiedLegTerminal,
-    classify_arcus_submit, classify_hl_submit, classify_shutdown, evaluate_hl_basis_tail_risk,
-    evaluate_oracle_divergence_bps, liquidation_distance_bps, parse_hl_market_liquidation_px,
-    parse_hl_market_position, quantize_arcus_limit_price, quantize_hl_base_qty,
-    quantize_shared_base_qty, validate_hl_market_preflight, verify_arcus_leg_terminal,
-    verify_hl_leg_terminal,
+    classify_arcus_submit, classify_hl_submit, classify_shutdown,
+    evaluate_arcus_xyz_topology_check, evaluate_hl_basis_tail_risk, evaluate_oracle_divergence_bps,
+    liquidation_distance_bps, parse_hl_market_liquidation_px, parse_hl_market_position,
+    quantize_arcus_limit_price, quantize_hl_base_qty, quantize_shared_base_qty,
+    validate_hl_market_preflight, verify_arcus_leg_terminal, verify_hl_leg_terminal,
 };
 use aleph_tx::strategy::oneleg::{
     BasisVenue, OneLegRecoveryDecision, OneLegRecoveryInput, OrphanImplementationShortfall,
     OrphanOutcome, evaluate_oneleg_recovery,
 };
+use aleph_tx::strategy::slow_band::CorporateActionGuard;
 use aleph_tx::strategy::tail_risk::{AdlDeltaAction, TailRiskAction};
 use aleph_tx::telemetry_sink::{HedgeFillRecord, SessionInfo, StrategySnapshot, TelemetrySink};
-use aleph_tx::venues::{
-    CapabilityAssetScope, audited_execution_capabilities, select_execution_topology,
-};
+use aleph_tx::venues::{CapabilityAssetScope, audited_execution_capabilities};
 use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::SigningKey;
 use futures::FutureExt;
@@ -329,7 +328,10 @@ fn run_check(config_path: &Path) -> Result<()> {
         .iter()
         .find(|c| c.venue_id == "hyperliquid" && c.tier == "base")
         .context("missing audited Hyperliquid base capability")?;
-    let topology = select_execution_topology(arc_cap, hl_cap, true)?;
+    let check_now_ms = unix_ms()?;
+    let topology_eval =
+        evaluate_arcus_xyz_topology_check(arc_cap, hl_cap, true, check_now_ms, &cfg.tail_risk)?;
+    let corporate_action_guard = cfg.corporate_actions.build_static_guard(&cfg.arcus_symbol);
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
@@ -354,16 +356,310 @@ fn run_check(config_path: &Path) -> Result<()> {
             "adl_delta_breaker": cfg.adl_delta_breaker,
             "kalman_basis": cfg.kalman_basis,
             "shm_book_feed": cfg.shm_book_feed,
+            "corporate_actions": cfg.corporate_actions,
+            "corporate_action_guard": corporate_action_guard,
             "arcus_entry_fee_bps": cfg.arcus_entry_fee_bps,
             "arcus_exit_fee_bps": cfg.arcus_exit_fee_bps,
             "hl_entry_fee_bps": cfg.hl_entry_fee_bps,
             "hl_exit_fee_bps": cfg.hl_exit_fee_bps,
             "total_roundtrip_fee_bps": cfg.total_roundtrip_fee_bps(),
             "fee_rebate_bps": cfg.fee_rebate_bps,
-            "topology": topology,
+            "cross_stablecoin_pair": "USDG/USDC",
+            "topology": topology_eval.topology,
         }))?
     );
     Ok(())
+}
+
+fn corporate_action_http_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("AlephTX/Arcus")
+        .build()?)
+}
+
+fn parse_corp_action_ts_ms(value: &serde_json::Value) -> Option<i64> {
+    if let Some(ms) = value.as_i64() {
+        return Some(ms);
+    }
+    if let Some(ms) = value.as_u64().and_then(|v| i64::try_from(v).ok()) {
+        return Some(ms);
+    }
+    let s = value.as_str()?.trim();
+    if let Ok(ms) = s.parse::<i64>() {
+        return Some(ms);
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.timestamp_millis());
+    }
+    if let Some(prefix) = s.get(..10)
+        && let Ok(d) = chrono::NaiveDate::parse_from_str(prefix, "%Y-%m-%d")
+        && let Some(ndt) = d.and_hms_opt(0, 0, 0)
+    {
+        return Some(
+            chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(ndt, chrono::Utc)
+                .timestamp_millis(),
+        );
+    }
+    None
+}
+
+fn parse_corp_action_ex_date(value: &serde_json::Value) -> Option<chrono::NaiveDate> {
+    let s = value.as_str()?.trim();
+    let prefix = s.get(..10).unwrap_or(s);
+    chrono::NaiveDate::parse_from_str(prefix, "%Y-%m-%d").ok()
+}
+
+fn symbol_matches_arcus(candidate: &str, arcus_symbol: &str) -> bool {
+    let cand = candidate.trim();
+    let target = arcus_symbol.trim();
+    if cand.is_empty() || target.is_empty() {
+        return false;
+    }
+    if cand.eq_ignore_ascii_case(target) {
+        return true;
+    }
+    let cand_base = cand.split(['-', '/']).next().unwrap_or(cand);
+    let target_base = target.split(['-', '/']).next().unwrap_or(target);
+    cand_base.eq_ignore_ascii_case(target_base)
+}
+
+fn parse_arcus_corporate_actions(
+    body: &str,
+    arcus_symbol: &str,
+    close_hour_utc: u32,
+    close_minute_utc: u32,
+    fallback_announced_ms: i64,
+) -> Result<Option<CorporateActionGuard>> {
+    let root: serde_json::Value =
+        serde_json::from_str(body).context("parse Arcus /v1/corporateActions JSON")?;
+    let items = if let Some(arr) = root.as_array() {
+        arr
+    } else if let Some(arr) = root.get("corporateActions").and_then(|v| v.as_array()) {
+        arr
+    } else if let Some(arr) = root.get("actions").and_then(|v| v.as_array()) {
+        arr
+    } else if let Some(arr) = root.get("data").and_then(|v| v.as_array()) {
+        arr
+    } else {
+        bail!("Arcus /v1/corporateActions response missing array payload");
+    };
+
+    let mut earliest: Option<CorporateActionGuard> = None;
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if let Some(status) = obj.get("status").and_then(|v| v.as_str())
+            && matches!(
+                status.trim().to_ascii_uppercase().as_str(),
+                "CANCELLED" | "CANCELED" | "COMPLETED" | "SETTLED" | "EXPIRED"
+            )
+        {
+            continue;
+        }
+        let matched_sym = [
+            "symbol",
+            "market",
+            "marketDisplayName",
+            "ticker",
+            "baseAsset",
+        ]
+        .into_iter()
+        .filter_map(|k| obj.get(k).and_then(|v| v.as_str()))
+        .any(|s| symbol_matches_arcus(s, arcus_symbol));
+        if !matched_sym {
+            continue;
+        }
+        let announced_at_ms = [
+            "announcedAtMs",
+            "announced_at_ms",
+            "announcedAt",
+            "announced_at",
+            "announcementDate",
+        ]
+        .into_iter()
+        .filter_map(|k| obj.get(k).and_then(parse_corp_action_ts_ms))
+        .next()
+        .unwrap_or(fallback_announced_ms);
+        let action_kind = ["kind", "type", "actionType", "corporateActionType"]
+            .into_iter()
+            .filter_map(|k| obj.get(k).and_then(|v| v.as_str()))
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or("split")
+            .to_ascii_lowercase();
+
+        let guard = if let Some(force_flat_at_ms) =
+            ["forceFlatAtMs", "cutoffAtMs", "force_flat_at_ms"]
+                .into_iter()
+                .filter_map(|k| obj.get(k).and_then(parse_corp_action_ts_ms))
+                .next()
+        {
+            Some(CorporateActionGuard {
+                symbol: arcus_symbol.to_string(),
+                action_kind,
+                announced_at_ms,
+                force_flat_at_ms,
+            })
+        } else {
+            let ex_date = [
+                "exDate",
+                "ex_date",
+                "effectiveDate",
+                "effective_date",
+                "cutoffDate",
+            ]
+            .into_iter()
+            .filter_map(|k| obj.get(k).and_then(parse_corp_action_ex_date))
+            .next();
+            ex_date.and_then(|d| {
+                CorporateActionGuard::split_for_ex_date(
+                    arcus_symbol,
+                    announced_at_ms,
+                    d,
+                    close_hour_utc,
+                    close_minute_utc,
+                )
+                .map(|mut g| {
+                    g.action_kind = action_kind;
+                    g
+                })
+            })
+        };
+
+        if let Some(g) = guard {
+            let replace = earliest
+                .as_ref()
+                .is_none_or(|cur| g.force_flat_at_ms < cur.force_flat_at_ms);
+            if replace {
+                earliest = Some(g);
+            }
+        }
+    }
+    Ok(earliest)
+}
+
+fn select_earlier_corporate_action(
+    a: Option<CorporateActionGuard>,
+    b: Option<CorporateActionGuard>,
+) -> Option<CorporateActionGuard> {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            if x.force_flat_at_ms <= y.force_flat_at_ms {
+                Some(x)
+            } else {
+                Some(y)
+            }
+        }
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+struct CorporateActionTracker {
+    client: reqwest::Client,
+    base_url: String,
+    last_poll_ms: Option<i64>,
+    cached_guard: Option<CorporateActionGuard>,
+}
+
+impl CorporateActionTracker {
+    fn new(
+        client: reqwest::Client,
+        base_url: impl Into<String>,
+        cfg: &ArcusXyzBasisConfig,
+    ) -> Self {
+        let static_guard = cfg.corporate_actions.build_static_guard(&cfg.arcus_symbol);
+        Self {
+            client,
+            base_url: base_url.into(),
+            last_poll_ms: None,
+            cached_guard: static_guard,
+        }
+    }
+
+    async fn poll_once(
+        &mut self,
+        cfg: &ArcusXyzBasisConfig,
+        engine: &mut ArcusXyzBasisEngine,
+        now_ms: i64,
+    ) -> Result<Option<CorporateActionGuard>> {
+        self.last_poll_ms = Some(now_ms);
+        let static_guard = cfg.corporate_actions.build_static_guard(&cfg.arcus_symbol);
+        if !cfg.corporate_actions.enabled {
+            self.cached_guard = static_guard.clone();
+            engine.set_corporate_action(static_guard.clone());
+            return Ok(static_guard);
+        }
+        let url = format!(
+            "{}/v1/corporateActions",
+            self.base_url.trim_end_matches('/')
+        );
+        let res = self.client.get(&url).send().await;
+        match res {
+            Ok(resp) => {
+                let status = resp.status();
+                if !status.is_success() {
+                    let err = anyhow::anyhow!(
+                        "Arcus GET /v1/corporateActions returned HTTP {}",
+                        status.as_u16()
+                    );
+                    if cfg.corporate_actions.fail_closed_on_fetch_error {
+                        return Err(err);
+                    }
+                    let merged =
+                        select_earlier_corporate_action(self.cached_guard.clone(), static_guard);
+                    engine.set_corporate_action(merged.clone());
+                    return Err(err);
+                }
+                let body = resp
+                    .text()
+                    .await
+                    .context("read Arcus /v1/corporateActions body")?;
+                let remote_guard = parse_arcus_corporate_actions(
+                    &body,
+                    &cfg.arcus_symbol,
+                    cfg.corporate_actions.close_hour_utc,
+                    cfg.corporate_actions.close_minute_utc,
+                    now_ms,
+                )?;
+                let merged = select_earlier_corporate_action(remote_guard, static_guard);
+                self.cached_guard = merged.clone();
+                engine.set_corporate_action(merged.clone());
+                Ok(merged)
+            }
+            Err(e) => {
+                let err = anyhow::Error::new(e).context("request Arcus /v1/corporateActions");
+                if cfg.corporate_actions.fail_closed_on_fetch_error {
+                    return Err(err);
+                }
+                let merged =
+                    select_earlier_corporate_action(self.cached_guard.clone(), static_guard);
+                engine.set_corporate_action(merged.clone());
+                Err(err)
+            }
+        }
+    }
+
+    async fn refresh_if_due(
+        &mut self,
+        cfg: &ArcusXyzBasisConfig,
+        engine: &mut ArcusXyzBasisEngine,
+        now_ms: i64,
+    ) -> Result<Option<CorporateActionGuard>> {
+        let due = self.last_poll_ms.is_none_or(|prev| {
+            now_ms.saturating_sub(prev)
+                >= i64::try_from(cfg.corporate_actions.poll_interval_ms).unwrap_or(i64::MAX)
+        });
+        if !due {
+            return Ok(self.cached_guard.clone());
+        }
+        self.poll_once(cfg, engine, now_ms).await
+    }
 }
 
 async fn run_probe_public(
@@ -1167,6 +1463,41 @@ async fn run_shadow(config_path: &Path, duration_secs: u64, env_path: Option<&Pa
     validate_hl_market_preflight(hl_market, &cfg)?;
 
     let mut shadow = ShadowRunnerState::open(cfg.clone(), arc_market, &hl_market.asset)?;
+    let mut corp_tracker =
+        CorporateActionTracker::new(corporate_action_http_client()?, arc_net.base_url(), &cfg);
+    let startup_ms = unix_ms()? as i64;
+    match corp_tracker
+        .poll_once(&cfg, &mut shadow.engine, startup_ms)
+        .await
+    {
+        Ok(Some(guard)) => {
+            println!(
+                "{}",
+                json!({
+                    "mode": "shadow",
+                    "event": "corporate_action_guard_active",
+                    "symbol": guard.symbol,
+                    "action_kind": guard.action_kind,
+                    "announced_at_ms": guard.announced_at_ms,
+                    "force_flat_at_ms": guard.force_flat_at_ms,
+                })
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!(
+                "{}",
+                json!({
+                    "mode": "shadow_warn",
+                    "event": "corporate_actions_poll_error",
+                    "error": err.to_string(),
+                })
+            );
+            if cfg.corporate_actions.fail_closed_on_fetch_error {
+                return Err(err);
+            }
+        }
+    }
     let mut shm_feed = ShmBookFeed::try_open(&cfg);
     // Cancel lease is never hardcoded `true`: require verified lease whenever configured.
     let shadow_lease_verified = !cfg.require_arcus_cancel_lease;
@@ -1211,6 +1542,23 @@ async fn run_shadow(config_path: &Path, duration_secs: u64, env_path: Option<&Pa
                 )
             };
         let eval_now_ms = unix_ms()?;
+        if let Err(err) = corp_tracker
+            .refresh_if_due(&cfg, &mut shadow.engine, eval_now_ms as i64)
+            .await
+        {
+            eprintln!(
+                "{}",
+                json!({
+                    "mode": "shadow_warn",
+                    "event": "corporate_actions_poll_error",
+                    "ms": eval_now_ms,
+                    "error": err.to_string(),
+                })
+            );
+            if cfg.corporate_actions.fail_closed_on_fetch_error {
+                return Err(err);
+            }
+        }
         polls += 1;
         match (arc_snap_res, hl_book_res) {
             (Ok(arc_snap), Ok(hl_book)) => {
@@ -3012,6 +3360,52 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
     }
     persist_mtm_stop(&engine, &mut mtm_store)?;
     engine.reconcile_positions(handles.inv_arc, handles.inv_xyz, init_ms, init_ms, init_ms);
+    let (arc_net, _) = parse_networks(&cfg.network)?;
+    let mut corp_tracker =
+        CorporateActionTracker::new(corporate_action_http_client()?, arc_net.base_url(), &cfg);
+    if let Err(err) = corp_tracker
+        .poll_once(&cfg, &mut engine, init_ms as i64)
+        .await
+    {
+        eprintln!(
+            "{}",
+            json!({
+                "mode": "canary_warn",
+                "event": "corporate_actions_poll_error",
+                "ms": init_ms,
+                "error": err.to_string(),
+            })
+        );
+        if cfg.corporate_actions.fail_closed_on_fetch_error {
+            let _ = halt_gate.record_sticky_breach(
+                init_ms as i64,
+                format!("corporate_actions_fetch_failed: {err:#}"),
+            );
+            let _ = handle_canary_shutdown(
+                "corporate_actions_fetch_failed",
+                &handles,
+                &cfg,
+                &journal,
+                telemetry.as_ref(),
+            )
+            .await;
+            return Err(err);
+        }
+    }
+    if let Some(guard) = engine.corporate_action() {
+        eprintln!(
+            "{}",
+            json!({
+                "mode": "canary_warn",
+                "event": "corporate_action_guard_active",
+                "ms": init_ms,
+                "symbol": guard.symbol,
+                "action_kind": guard.action_kind,
+                "announced_at_ms": guard.announced_at_ms,
+                "force_flat_at_ms": guard.force_flat_at_ms,
+            })
+        );
+    }
 
     let mut consecutive_poll_errors: u32 = 0;
     let mut consecutive_lease_errors: u32 = 0;
@@ -3316,6 +3710,40 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
             );
         }
         last_arc_snap = Some(v.arc.clone());
+        if let Err(err) = corp_tracker
+            .refresh_if_due(&cfg, &mut engine, eval_now_ms as i64)
+            .await
+        {
+            eprintln!(
+                "{}",
+                json!({
+                    "mode": "canary_warn",
+                    "event": "corporate_actions_poll_error",
+                    "ms": eval_now_ms,
+                    "error": err.to_string(),
+                })
+            );
+            if cfg.corporate_actions.fail_closed_on_fetch_error {
+                let _ = halt_gate.record_sticky_breach(
+                    eval_now_ms as i64,
+                    format!("corporate_actions_fetch_failed: {err:#}"),
+                );
+                return Err(halt_canary_on_budget(
+                    "corporate_actions_fetch_failed",
+                    &handles,
+                    &cfg,
+                    &journal,
+                    telemetry.as_ref(),
+                    Some(&v.arc),
+                    session_eq,
+                    session_start_equity,
+                    &daily_loss,
+                    &engine,
+                    lease_ok,
+                )
+                .await);
+            }
+        }
 
         let action = engine.on_books(eval_now_ms, &v.arc, &v.hl, v.hl_rx, &daily_loss, lease_ok);
         if let Some(reason) = engine.residual_blocked() {
@@ -4120,21 +4548,26 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
             match action {
                 BasisAction::Hold { .. } => {}
                 BasisAction::HaltAndFlatten { reason, .. } => {
+                    let halt_reason: &'static str = if reason == "corporate_action_force_flat" {
+                        "corporate_action_force_flat"
+                    } else {
+                        "engine_halt_and_flatten"
+                    };
                     let _ = halt_gate.record_sticky_breach(
                         eval_now_ms as i64,
-                        format!("engine_halt_and_flatten: {reason}"),
+                        format!("{halt_reason}: {reason}"),
                     );
                     eprintln!(
                         "{}",
                         json!({
                             "mode": "canary_error",
-                            "event": "engine_halt_and_flatten",
+                            "event": halt_reason,
                             "ms": eval_now_ms,
                             "reason": reason,
                         })
                     );
                     return Err(halt_canary_on_budget(
-                        "engine_halt_and_flatten",
+                        halt_reason,
                         &handles,
                         &cfg,
                         &journal,
@@ -6695,6 +7128,197 @@ mod tests {
         assert!(!MtmStopStore::path_for(&cfg).exists());
         assert!(MtmStopStore::open(&cfg).load().unwrap().is_none());
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn run_check_passes_with_usdg_arcus_and_usdc_hyperliquid_policy() {
+        run_check(Path::new("config.arcus_xyz_basis.example.toml")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn corporate_action_tracker_polls_arcus_endpoint_blocks_entries_and_triggers_flatten() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        // First poll returns empty list; second poll returns an upcoming split on ANT-USD;
+        // third poll returns HTTP 500 to verify cached/static fallback vs fail_closed.
+        let responses: Vec<(u16, String)> = vec![
+            (200, r#"{"corporateActions":[]}"#.to_string()),
+            (
+                200,
+                r#"{"corporateActions":[{"symbol":"ANT-USD","kind":"split","announcedAtMs":1796169600000,"exDate":"2026-12-03","status":"UPCOMING"}]}"#.to_string(),
+            ),
+            (500, r#"{"error":"upstream_down"}"#.to_string()),
+        ];
+        let server = tokio::spawn(async move {
+            let mut paths = Vec::new();
+            for (code, body) in responses {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let first_line = req.lines().next().unwrap_or_default().to_string();
+                    paths.push(first_line);
+                    let status_text = if code == 200 {
+                        "OK"
+                    } else {
+                        "Internal Server Error"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {code} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+            paths
+        });
+
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&root).unwrap();
+        let mut cfg: ArcusXyzBasisConfig =
+            toml::from_str(include_str!("../../config.arcus_xyz_basis.example.toml")).unwrap();
+        cfg.daily_loss_state_path = root.join("corp-action-shadow-dl.json");
+        cfg.persist_ms = 0;
+        cfg.entry_bp = 8.0;
+        cfg.exit_bp = 0.0;
+        cfg.require_arcus_cancel_lease = false;
+        cfg.arcus_entry_fee_bps = 0.0;
+        cfg.arcus_exit_fee_bps = 0.0;
+        cfg.hl_entry_fee_bps = 0.0;
+        cfg.hl_exit_fee_bps = 0.0;
+        cfg.corporate_actions.poll_interval_ms = 1_000;
+
+        let mut shadow =
+            ShadowRunnerState::open_with_constraints(cfg.clone(), VenueOrderConstraints::default())
+                .unwrap();
+        let mut tracker =
+            CorporateActionTracker::new(corporate_action_http_client().unwrap(), base_url, &cfg);
+
+        let t_before_announce = 1_796_169_500_000_i64; // 2026-12-01T23:58:20Z
+        let initial = tracker
+            .poll_once(&cfg, &mut shadow.engine, t_before_announce)
+            .await
+            .unwrap();
+        assert!(initial.is_none());
+
+        // Enter a valid position before any corporate action is active.
+        let mk_arc = |ts: u64, bid: &str, ask: &str| ArcusBookSnapshot {
+            source_ms: ts,
+            receipt_ms: ts,
+            bid_px: bid.parse().unwrap(),
+            bid_sz: Decimal::from(5),
+            ask_px: ask.parse().unwrap(),
+            ask_sz: Decimal::from(5),
+        };
+        let mk_hl = |ts: u64, bid: &str, ask: &str| hyperliquid::ValidatedBook {
+            bbo: hyperliquid::BestBidAsk {
+                coin: "xyz:ANT".into(),
+                timestamp_ms: ts,
+                bid: bid.parse().unwrap(),
+                bid_size: Decimal::from(5),
+                ask: ask.parse().unwrap(),
+                ask_size: Decimal::from(5),
+            },
+            bids: vec![(bid.parse().unwrap(), Decimal::from(5))],
+            asks: vec![(ask.parse().unwrap(), Decimal::from(5))],
+        };
+        let t_enter = t_before_announce as u64;
+        let enter = shadow
+            .step(
+                t_enter,
+                t_enter,
+                t_enter,
+                &mk_arc(t_enter, "99.89", "99.90"),
+                &mk_hl(t_enter, "100.10", "100.11"),
+                true,
+            )
+            .unwrap();
+        assert!(
+            matches!(enter, BasisAction::EnterPairIoc { .. }),
+            "{enter:?}"
+        );
+        assert!(shadow.sim_inv_arc > Decimal::ZERO);
+
+        // Second poll (past poll_interval_ms) picks up the ANT-USD split from GET /v1/corporateActions.
+        let t_after_announce = 1_796_169_605_000_i64; // 2026-12-02T00:00:05Z
+        let active = tracker
+            .refresh_if_due(&cfg, &mut shadow.engine, t_after_announce)
+            .await
+            .unwrap()
+            .expect("active corporate action guard");
+        assert_eq!(active.symbol, "ANT-USD");
+        assert_eq!(active.action_kind, "split");
+        let cutoff_ms = active.force_flat_at_ms as u64;
+
+        // While flat or holding, new entries after announcement are blocked (reduce-only),
+        // while open positions can still flatten at cutoff!
+        let mut flat_cfg = cfg.clone();
+        flat_cfg.daily_loss_state_path = root.join("corp-action-flat-shadow-dl.json");
+        let mut flat_shadow =
+            ShadowRunnerState::open_with_constraints(flat_cfg, VenueOrderConstraints::default())
+                .unwrap();
+        flat_shadow
+            .engine
+            .set_corporate_action(Some(active.clone()));
+        let blocked_entry = flat_shadow
+            .step(
+                t_after_announce as u64,
+                t_after_announce as u64,
+                t_after_announce as u64,
+                &mk_arc(t_after_announce as u64, "99.89", "99.90"),
+                &mk_hl(t_after_announce as u64, "100.10", "100.11"),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            blocked_entry,
+            BasisAction::Hold {
+                reason: "corporate_action_open_halted"
+            }
+        );
+
+        // At pre-cutoff force-flat timestamp, open position in `shadow` triggers HaltAndFlatten and flattens!
+        let flatten = shadow
+            .step(
+                cutoff_ms,
+                cutoff_ms,
+                cutoff_ms,
+                &mk_arc(cutoff_ms, "99.99", "100.00"),
+                &mk_hl(cutoff_ms, "99.99", "100.00"),
+                true,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                flatten,
+                BasisAction::HaltAndFlatten { ref reason, .. } if reason == "corporate_action_force_flat"
+            ),
+            "{flatten:?}"
+        );
+        assert_eq!(shadow.sim_inv_arc, Decimal::ZERO);
+        assert_eq!(shadow.sim_inv_xyz, Decimal::ZERO);
+
+        // Third poll fails with HTTP 500 -> returns Err, but preserves cached guard when fail_closed=false.
+        let err = tracker
+            .refresh_if_due(&cfg, &mut shadow.engine, t_after_announce + 5_000)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("500"));
+        assert_eq!(shadow.engine.corporate_action(), Some(&active));
+
+        let paths = server.await.unwrap();
+        assert_eq!(paths.len(), 3);
+        assert!(
+            paths
+                .iter()
+                .all(|p| p.starts_with("GET /v1/corporateActions "))
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

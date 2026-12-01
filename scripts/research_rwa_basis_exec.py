@@ -51,7 +51,7 @@ VENUES = ("entropy", "trade_xyz", "lighter", "lighter_robinhood", "arcus")
 TAKER_BPS = {"entropy": 0.9, "trade_xyz": 0.9, "lighter": 0.0, "lighter_robinhood": 0.0, "arcus": 1.15}
 NO_GROWTH_TAKER_BPS = {**TAKER_BPS, "entropy": 9.0, "trade_xyz": 9.0}
 AUDITED = {"entropy": False, "trade_xyz": False, "lighter": True, "lighter_robinhood": True, "arcus": True}
-SETTLEMENT = {"entropy": "USDC", "trade_xyz": "USDC", "lighter": "USDC", "lighter_robinhood": "USDG", "arcus": "USDC"}
+SETTLEMENT = {"entropy": "USDC", "trade_xyz": "USDC", "lighter": "USDC", "lighter_robinhood": "USDG", "arcus": "USDG"}
 
 
 def load_minutes(lakehouse: Path) -> dict[tuple[str, str], dict[int, tuple[float, float, float, float]]]:

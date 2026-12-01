@@ -79,7 +79,7 @@ from track_fee_evidence import (  # noqa: E402
 )
 
 TARGET_VENUE = "arcus"
-TARGET_SETTLEMENT = "USDC"
+TARGET_SETTLEMENT = "USDG"
 REF_VENUES: tuple[str, ...] = ("lighter_robinhood", "trade_xyz")
 
 # All 18 continuous Arcus RWA markets in W01-W27 (confirmed on Aleph).

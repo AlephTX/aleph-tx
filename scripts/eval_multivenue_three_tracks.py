@@ -176,7 +176,7 @@ VENUE_PROFILES: dict[str, dict[str, Any]] = {
         "maker_fee_bps_equity": 0.0,
         "taker_fee_bps_crypto": 4.50,
         "taker_fee_bps_equity": 2.25,
-        "settlement": "USDC",
+        "settlement": "USDG",
         "fee_audit_status": "public_tier0_schedule_only",
         "bbo_cadence": "ws_event",
         "has_trades": True,

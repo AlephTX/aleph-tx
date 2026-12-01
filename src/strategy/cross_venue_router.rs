@@ -1664,8 +1664,44 @@ mod tests {
             "5000",
         );
 
+        let policy = CrossStablecoinHedgePolicy {
+            allowed_pairs: vec![("USDG".into(), "USDC".into())],
+            tail_risk: TailRiskConfig::default(),
+            min_fresh_peg_sources_per_asset: 2,
+        };
+        let venues = [
+            VenueMarginSnapshot {
+                venue: "arcus".into(),
+                collateral_asset: "USDG".into(),
+                equity_usd: 1_000.0,
+                margin_used_usd: 200.0,
+                liquidation_distance_bps: Some(1_000.0),
+                adl_level: AdlRiskLevel::Low,
+            },
+            VenueMarginSnapshot {
+                venue: "hyperliquid".into(),
+                collateral_asset: "USDC".into(),
+                equity_usd: 1_000.0,
+                margin_used_usd: 200.0,
+                liquidation_distance_bps: Some(1_000.0),
+                adl_level: AdlRiskLevel::Low,
+            },
+        ];
+        let peg = |asset: &str, price_usd: f64| StablecoinPegSample {
+            asset: asset.into(),
+            price_usd,
+            available_at_ms: NOW_MS - 500,
+        };
+        let healthy = [
+            peg("USDC", 1.0),
+            peg("USDC", 1.0),
+            peg("USDG", 1.0),
+            peg("USDG", 1.0),
+        ];
+
         let mut router = CrossVenueExecutionRouter::new(CrossVenueRouterConfig {
             dual_taker_required: true,
+            cross_stablecoin_policy: Some(policy),
             ..default_cfg()
         })
         .unwrap();
@@ -1680,7 +1716,7 @@ mod tests {
                 base_per_contract: [Decimal::ONE, Decimal::ONE],
                 price_ticks: [dec("0.01"), dec("0.01")],
                 portfolio_leg_cap_usd: None,
-                tail_risk: RouterTailRiskInput::default(),
+                tail_risk: RouterTailRiskInput::from_snapshots(&venues, &healthy),
             },
             [&mut b0, &mut b1],
         );
@@ -2059,12 +2095,21 @@ mod tests {
         let rh = registry
             .resolve_execution_capability("lighter_robinhood", "standard", "equity")
             .unwrap();
+        let core = registry
+            .resolve_execution_capability("lighter", "standard", "equity")
+            .unwrap();
         let arcus = registry
             .resolve_execution_capability("arcus", "level_0", "equity")
             .unwrap();
 
         let rh_book = book_with_levels(
             "NVDA-RH",
+            vec![("100.00", "10")],
+            vec![("100.02", "10")],
+            "5000",
+        );
+        let core_book = book_with_levels(
+            "NVDA-CORE",
             vec![("100.00", "10")],
             vec![("100.02", "10")],
             "5000",
@@ -2076,15 +2121,34 @@ mod tests {
             "5000",
         );
 
-        // Without policy, USDC vs USDG fails closed.
+        // Arcus (USDG) x Lighter RH (USDG) is same-currency and succeeds without cross_stablecoin_policy.
+        let mut same_ccy_router = CrossVenueExecutionRouter::new(default_cfg()).unwrap();
+        let [mut sb0, mut sb1] = default_budgets();
+        let same_ccy_plan = same_ccy_router.plan_entry(
+            RouteEntryParams {
+                now_ms: NOW_MS,
+                direction: RouteDirection::BuyLeg0SellLeg1,
+                legs: [&rh, &arcus],
+                books: [&rh_book, &arc_book],
+                base_step: dec("0.1"),
+                base_per_contract: [Decimal::ONE, Decimal::ONE],
+                price_ticks: [dec("0.01"), dec("0.01")],
+                portfolio_leg_cap_usd: None,
+                tail_risk: RouterTailRiskInput::default(),
+            },
+            [&mut sb0, &mut sb1],
+        );
+        assert!(matches!(same_ccy_plan, RouterEntryPlan::MakerFirst { .. }));
+
+        // Without policy, Lighter Core (USDC) vs Arcus (USDG) fails closed.
         let mut no_policy_router = CrossVenueExecutionRouter::new(default_cfg()).unwrap();
         let [mut b0, mut b1] = default_budgets();
         let no_policy_plan = no_policy_router.plan_entry(
             RouteEntryParams {
                 now_ms: NOW_MS,
                 direction: RouteDirection::BuyLeg0SellLeg1,
-                legs: [&rh, &arcus],
-                books: [&rh_book, &arc_book],
+                legs: [&core, &arcus],
+                books: [&core_book, &arc_book],
                 base_step: dec("0.1"),
                 base_per_contract: [Decimal::ONE, Decimal::ONE],
                 price_ticks: [dec("0.01"), dec("0.01")],
@@ -2101,7 +2165,7 @@ mod tests {
         ));
 
         let policy = CrossStablecoinHedgePolicy {
-            allowed_pairs: vec![("USDC".into(), "USDG".into())],
+            allowed_pairs: vec![("USDG".into(), "USDC".into())],
             tail_risk: TailRiskConfig::default(),
             min_fresh_peg_sources_per_asset: 2,
         };
@@ -2113,8 +2177,8 @@ mod tests {
 
         let venues = [
             VenueMarginSnapshot {
-                venue: "lighter_robinhood".into(),
-                collateral_asset: "USDG".into(),
+                venue: "lighter".into(),
+                collateral_asset: "USDC".into(),
                 equity_usd: 1_000.0,
                 margin_used_usd: 200.0,
                 liquidation_distance_bps: Some(1_000.0),
@@ -2122,7 +2186,7 @@ mod tests {
             },
             VenueMarginSnapshot {
                 venue: "arcus".into(),
-                collateral_asset: "USDC".into(),
+                collateral_asset: "USDG".into(),
                 equity_usd: 1_000.0,
                 margin_used_usd: 200.0,
                 liquidation_distance_bps: Some(1_000.0),
@@ -2146,8 +2210,8 @@ mod tests {
             RouteEntryParams {
                 now_ms: NOW_MS,
                 direction: RouteDirection::BuyLeg0SellLeg1,
-                legs: [&rh, &arcus],
-                books: [&rh_book, &arc_book],
+                legs: [&core, &arcus],
+                books: [&core_book, &arc_book],
                 base_step: dec("0.1"),
                 base_per_contract: [Decimal::ONE, Decimal::ONE],
                 price_ticks: [dec("0.01"), dec("0.01")],
@@ -2174,8 +2238,8 @@ mod tests {
             RouteEntryParams {
                 now_ms: NOW_MS,
                 direction: RouteDirection::BuyLeg0SellLeg1,
-                legs: [&rh, &arcus],
-                books: [&rh_book, &arc_book],
+                legs: [&core, &arcus],
+                books: [&core_book, &arc_book],
                 base_step: dec("0.1"),
                 base_per_contract: [Decimal::ONE, Decimal::ONE],
                 price_ticks: [dec("0.01"), dec("0.01")],
@@ -2194,13 +2258,13 @@ mod tests {
             }
         );
 
-        // Healthy dual-source quorum routes MakerFirst on Lighter Robinhood.
+        // Healthy dual-source quorum routes MakerFirst on Lighter Core.
         let ok_plan = policy_router.plan_entry(
             RouteEntryParams {
                 now_ms: NOW_MS,
                 direction: RouteDirection::BuyLeg0SellLeg1,
-                legs: [&rh, &arcus],
-                books: [&rh_book, &arc_book],
+                legs: [&core, &arcus],
+                books: [&core_book, &arc_book],
                 base_step: dec("0.1"),
                 base_per_contract: [Decimal::ONE, Decimal::ONE],
                 price_ticks: [dec("0.01"), dec("0.01")],
@@ -2435,8 +2499,44 @@ mod tests {
             "5000",
         );
 
+        let policy = CrossStablecoinHedgePolicy {
+            allowed_pairs: vec![("USDG".into(), "USDC".into())],
+            tail_risk: TailRiskConfig::default(),
+            min_fresh_peg_sources_per_asset: 2,
+        };
+        let venues = [
+            VenueMarginSnapshot {
+                venue: "arcus".into(),
+                collateral_asset: "USDG".into(),
+                equity_usd: 1_000.0,
+                margin_used_usd: 200.0,
+                liquidation_distance_bps: Some(1_000.0),
+                adl_level: AdlRiskLevel::Low,
+            },
+            VenueMarginSnapshot {
+                venue: "hyperliquid".into(),
+                collateral_asset: "USDC".into(),
+                equity_usd: 1_000.0,
+                margin_used_usd: 200.0,
+                liquidation_distance_bps: Some(1_000.0),
+                adl_level: AdlRiskLevel::Low,
+            },
+        ];
+        let peg = |asset: &str, price_usd: f64| StablecoinPegSample {
+            asset: asset.into(),
+            price_usd,
+            available_at_ms: NOW_MS - 500,
+        };
+        let healthy = [
+            peg("USDC", 1.0),
+            peg("USDC", 1.0),
+            peg("USDG", 1.0),
+            peg("USDG", 1.0),
+        ];
+
         let mut router = CrossVenueExecutionRouter::new(CrossVenueRouterConfig {
             dual_taker_required: true,
+            cross_stablecoin_policy: Some(policy),
             ..default_cfg()
         })
         .unwrap();
@@ -2451,7 +2551,7 @@ mod tests {
                 base_per_contract: [Decimal::ONE, Decimal::ONE],
                 price_ticks: [dec("0.01"), dec("0.01")],
                 portfolio_leg_cap_usd: None,
-                tail_risk: RouterTailRiskInput::default(),
+                tail_risk: RouterTailRiskInput::from_snapshots(&venues, &healthy),
             },
             [&mut b0, &mut b1],
         ) else {
@@ -3221,7 +3321,7 @@ mod tests {
             .resolve_execution_capability("lighter_robinhood", "standard", "equity")
             .unwrap();
 
-        // Arcus maker (0.0) + HL base taker (4.5) + 1.0 bp slippage = 5.5 bp hurdle.
+        // Arcus (USDG) maker (0.0) + HL base (USDC) taker (4.5) + 1.0 bp slippage = 5.5 bp hurdle, cross-stablecoin flagged.
         let blocked = evaluate_maker_first_net_edge_bps(
             &arcus_eq,
             &hl_base,
@@ -3233,9 +3333,9 @@ mod tests {
         assert_eq!(blocked.roundtrip_fee_bps, dec("4.50"));
         assert_eq!(blocked.net_edge_bps, dec("-0.50"));
         assert!(!blocked.admitted);
-        assert!(!blocked.requires_cross_stablecoin_policy);
+        assert!(blocked.requires_cross_stablecoin_policy);
 
-        // Lighter RH (USDG, 200ms) maker (0.0) + Arcus (USDC, 0ms) taker (2.25) -> 2.25 bp fee, cross-stablecoin flagged.
+        // Lighter RH (USDG, 200ms) maker (0.0) + Arcus (USDG, 0ms) taker (2.25) -> 2.25 bp fee, same-currency (USDG/USDG).
         let rh_arc = evaluate_maker_first_net_edge_bps(
             &rh_std,
             &arcus_eq,
@@ -3247,7 +3347,7 @@ mod tests {
         assert_eq!(rh_arc.roundtrip_fee_bps, dec("2.25"));
         assert_eq!(rh_arc.net_edge_bps, dec("1.75"));
         assert!(rh_arc.admitted);
-        assert!(rh_arc.requires_cross_stablecoin_policy);
+        assert!(!rh_arc.requires_cross_stablecoin_policy);
 
         // Negative slippage or threshold fails closed.
         assert!(

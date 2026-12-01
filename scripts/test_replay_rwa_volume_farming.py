@@ -58,7 +58,7 @@ class ReplayRwaVolumeFarmingTests(unittest.TestCase):
         self.assertEqual(rwa.build_arms("lighter_robinhood")[0].exit_delay_ms, 330)
 
         by_venue_settlement = {(t.venue, t.settlement, t.account_fee_status) for t in rwa.DEFAULT_TARGETS}
-        self.assertIn(("arcus", "USDC", "public_tier0_schedule_only"), by_venue_settlement)
+        self.assertIn(("arcus", "USDG", "public_tier0_schedule_only"), by_venue_settlement)
         self.assertIn(("lighter", "USDC", "public_tier0_unverified"), by_venue_settlement)
         self.assertIn(("lighter_robinhood", "USDG", "public_tier0_unverified"), by_venue_settlement)
 
@@ -292,7 +292,7 @@ class ReplayRwaVolumeFarmingTests(unittest.TestCase):
             targets = rwa.build_default_targets(profiles)
             filtered = rwa.filter_targets_by_whitelist(targets, rwa.load_whitelist_filter(wl_path))
             self.assertEqual([(t.venue, t.symbol) for t in filtered], [("arcus", "DRAM"), ("lighter_robinhood", "NVDA")])
-            self.assertEqual(filtered[0].settlement, "USDC")
+            self.assertEqual(filtered[0].settlement, "USDG")
             self.assertEqual(filtered[0].taker_fee_bps, 2.25)
             self.assertEqual(filtered[1].settlement, "USDG")
             self.assertEqual(filtered[1].account_fee_status, "public_schedule_only")
@@ -304,7 +304,7 @@ class ReplayRwaVolumeFarmingTests(unittest.TestCase):
                 "arm": "S0_baseline_touch",
                 "venue": "arcus",
                 "symbol": "NVDA",
-                "settlement": "USDC",
+                "settlement": "USDG",
                 "account_fee_status": "public_tier0_schedule_only",
                 "cont": True,
                 "cyc": 2,
@@ -361,7 +361,7 @@ class ReplayRwaVolumeFarmingTests(unittest.TestCase):
         summary = rwa.aggregate_arm_summary(fake_rows)
         self.assertIn("S0_baseline_touch|arcus", summary["by_arm_venue"])
         self.assertIn("S0_baseline_touch|lighter_robinhood", summary["by_arm_venue"])
-        self.assertEqual(summary["by_arm_venue"]["S0_baseline_touch|arcus"]["settlement"], "USDC")
+        self.assertEqual(summary["by_arm_venue"]["S0_baseline_touch|arcus"]["settlement"], "USDG")
         self.assertEqual(summary["by_arm_venue"]["S0_baseline_touch|lighter_robinhood"]["settlement"], "USDG")
         self.assertAlmostEqual(summary["by_arm_venue"]["S0_baseline_touch|arcus"]["gross_ex_fee_bps"], 4.5, places=4)
 

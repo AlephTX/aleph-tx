@@ -3,7 +3,7 @@
 
 Replays captured L1/L2 BBO + unbucketed public_trades streams for RWA markets on Arcus,
 Lighter, and Lighter-Robinhood across canonical selection_dev (w18-w21) and holdout (w23-w25)
-10h windows. Keeps USDC (arcus, lighter) and USDG (lighter_robinhood) settlement domains and
+10h windows. Keeps USDC (lighter) and USDG (arcus, lighter_robinhood) settlement domains and
 account_fee_status explicit, never fabricates fills on trade-less feeds, and enforces exact
 additive cycle accounting:
 
@@ -113,7 +113,7 @@ VENUE_LATENCY_MS: dict[str, tuple[int, int, int]] = {
 
 VENUE_SETTLEMENT_DEFAULTS: dict[str, dict[str, Any]] = {
     "arcus": {
-        "settlement": "USDC",
+        "settlement": "USDG",
         "maker_fee_bps": 0.0,
         "taker_fee_bps": 2.25,
         "account_fee_status": "public_tier0_schedule_only",
@@ -2293,7 +2293,7 @@ def run_self_test() -> dict[str, Any]:
 
     # 3. Settlement separation check
     settlements = {(t.venue, t.settlement) for t in DEFAULT_TARGETS}
-    assert ("arcus", "USDC") in settlements
+    assert ("arcus", "USDG") in settlements
     assert ("lighter", "USDC") in settlements
     assert ("lighter_robinhood", "USDG") in settlements
 

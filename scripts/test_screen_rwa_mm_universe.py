@@ -46,7 +46,7 @@ class ScreenRwaMmUniverseTests(unittest.TestCase):
             self.assertIn(win, scr.CANONICAL_CAMPAIGNS)
             self.assertIn("rwa", scr.CANONICAL_CAMPAIGNS[win])
             self.assertIn("crypto", scr.CANONICAL_CAMPAIGNS[win])
-        self.assertEqual(scr.VENUE_PROFILES["arcus"]["settlement"], "USDC")
+        self.assertEqual(scr.VENUE_PROFILES["arcus"]["settlement"], "USDG")
         self.assertEqual(scr.VENUE_PROFILES["lighter_robinhood"]["settlement"], "USDG")
 
     def test_classify_utc_session_boundaries(self) -> None:
@@ -150,7 +150,7 @@ class ScreenRwaMmUniverseTests(unittest.TestCase):
         self.assertTrue(out["session_breakdown_available"])
         self.assertEqual([(r["venue"], r["symbol"]) for r in out["whitelist"]], [("arcus", "DRAM")])
         dram = out["whitelist"][0]
-        self.assertEqual(dram["settlement"], "USDC")
+        self.assertEqual(dram["settlement"], "USDG")
         self.assertEqual(dram["preferred_sessions"][0], "overnight_asia")
         self.assertGreater(dram["whitelist_score"], 0.0)
 

@@ -27,12 +27,17 @@ use crate::strategy::basis_core::{
 };
 use crate::strategy::kalman_basis::{KalmanBasisConfig, KalmanBasisSnapshot, SessionRegime};
 use crate::strategy::tail_risk::{
-    AdlDeltaAction, AdlDeltaBreakerConfig, AdlRiskLevel, TailRiskAction, TailRiskAssessment,
-    TailRiskConfig, VenueMarginSnapshot, evaluate_tail_risk,
+    AdlDeltaAction, AdlDeltaBreakerConfig, AdlRiskLevel, StablecoinPegSample, TailRiskAction,
+    TailRiskAssessment, TailRiskConfig, VenueMarginSnapshot, evaluate_tail_risk,
 };
 use crate::strategy::venue_guards::{
     VenueMarketMetadata, VenuePreflightPolicy, evaluate_reference_oracle_divergence_bps,
     validate_venue_market_preflight,
+};
+use crate::venues::{
+    CrossStablecoinHedgePolicy, CrossStablecoinTopologyEvaluation,
+    MIN_CROSS_STABLECOIN_PEG_SOURCES, VenueExecutionCapability,
+    select_execution_topology_with_policy,
 };
 use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::prelude::ToPrimitive;
@@ -194,6 +199,83 @@ impl ShmBookFeedConfig {
     }
 }
 
+fn default_corp_action_poll_interval_ms() -> u64 {
+    300_000
+}
+
+fn default_corp_action_close_hour_utc() -> u32 {
+    20
+}
+
+fn default_corp_action_close_minute_utc() -> u32 {
+    55
+}
+
+/// Configuration for Arcus `GET /v1/corporateActions` monitoring and optional manual split schedule.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CorporateActionMonitorConfig {
+    pub enabled: bool,
+    pub poll_interval_ms: u64,
+    pub close_hour_utc: u32,
+    pub close_minute_utc: u32,
+    pub scheduled_ex_date: Option<String>,
+    pub scheduled_announced_at_ms: Option<i64>,
+    pub fail_closed_on_fetch_error: bool,
+}
+
+impl Default for CorporateActionMonitorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            poll_interval_ms: default_corp_action_poll_interval_ms(),
+            close_hour_utc: default_corp_action_close_hour_utc(),
+            close_minute_utc: default_corp_action_close_minute_utc(),
+            scheduled_ex_date: None,
+            scheduled_announced_at_ms: None,
+            fail_closed_on_fetch_error: false,
+        }
+    }
+}
+
+impl CorporateActionMonitorConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.poll_interval_ms >= 1_000,
+            "corporate_actions.poll_interval_ms must be >= 1000"
+        );
+        ensure!(
+            self.close_hour_utc < 24 && self.close_minute_utc < 60,
+            "corporate_actions close UTC time {:02}:{:02} is invalid",
+            self.close_hour_utc,
+            self.close_minute_utc
+        );
+        if let Some(ref ex_date) = self.scheduled_ex_date {
+            chrono::NaiveDate::parse_from_str(ex_date.trim(), "%Y-%m-%d").with_context(|| {
+                format!("corporate_actions.scheduled_ex_date {ex_date:?} must be YYYY-MM-DD")
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Build a static [`CorporateActionGuard`] when `scheduled_ex_date` is configured.
+    pub fn build_static_guard(
+        &self,
+        symbol: &str,
+    ) -> Option<crate::strategy::slow_band::CorporateActionGuard> {
+        let raw_date = self.scheduled_ex_date.as_deref()?.trim();
+        let ex_date = chrono::NaiveDate::parse_from_str(raw_date, "%Y-%m-%d").ok()?;
+        let announced_at_ms = self.scheduled_announced_at_ms.unwrap_or(0);
+        crate::strategy::slow_band::CorporateActionGuard::split_for_ex_date(
+            symbol,
+            announced_at_ms,
+            ex_date,
+            self.close_hour_utc,
+            self.close_minute_utc,
+        )
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArcusXyzBasisConfig {
@@ -330,6 +412,9 @@ pub struct ArcusXyzBasisConfig {
     /// Dynamic leverage multiplier for `MaxNotional = weight * min(Eq_A - Buf_A, Eq_B - Buf_B) * leverage`.
     #[serde(default = "default_leverage")]
     pub leverage: f64,
+    /// Arcus `GET /v1/corporateActions` polling and split/ex-date pre-cutoff guard config.
+    #[serde(default)]
+    pub corporate_actions: CorporateActionMonitorConfig,
     pub journal_path: PathBuf,
     pub daily_loss_state_path: PathBuf,
 }
@@ -552,6 +637,7 @@ impl ArcusXyzBasisConfig {
             kalman.validate()?;
         }
         self.shm_book_feed.validate()?;
+        self.corporate_actions.validate()?;
         ensure!(
             self.arcus_entry_fee_bps.is_finite()
                 && self.arcus_exit_fee_bps.is_finite()
@@ -1133,6 +1219,10 @@ impl ArcusXyzBasisEngine {
         self.corp_action = guard;
     }
 
+    pub fn corporate_action(&self) -> Option<&crate::strategy::slow_band::CorporateActionGuard> {
+        self.corp_action.as_ref()
+    }
+
     pub fn update_mtm_equity(&mut self, total_mtm_equity_usd: f64) -> bool {
         if !(self.config.max_mtm_equity_drawdown_pct.is_finite()
             && self.config.max_mtm_equity_drawdown_pct > 0.0)
@@ -1384,6 +1474,13 @@ impl ArcusXyzBasisEngine {
                     _ => "scan_gate_blocked",
                 });
             }
+        }
+        if sb_decision
+            .reason
+            .starts_with("corporate_action_open_halted")
+            && wp3_open_block.is_none()
+        {
+            wp3_open_block = Some("corporate_action_open_halted");
         }
         if self.config.slow_band_enabled && !sb_decision.allows_open && wp3_open_block.is_none() {
             wp3_open_block = Some(match sb_decision.reason.as_str() {
@@ -1679,15 +1776,129 @@ pub fn evaluate_hl_basis_tail_risk(
     hl_liq_distance_bps: Option<f64>,
     cfg: &TailRiskConfig,
 ) -> Result<TailRiskAssessment> {
-    let snapshot = VenueMarginSnapshot {
+    let snapshot = hl_margin_snapshot(hl_equity_usd, hl_margin_used_usd, hl_liq_distance_bps);
+    evaluate_tail_risk(now_ms, &[snapshot], &[], cfg)
+}
+
+/// Constructs the [`VenueMarginSnapshot`] for Hyperliquid (`USDC` collateral).
+pub fn hl_margin_snapshot(
+    hl_equity_usd: f64,
+    hl_margin_used_usd: f64,
+    hl_liq_distance_bps: Option<f64>,
+) -> VenueMarginSnapshot {
+    VenueMarginSnapshot {
         venue: "hyperliquid".into(),
         collateral_asset: "USDC".into(),
         equity_usd: hl_equity_usd,
         margin_used_usd: hl_margin_used_usd,
         liquidation_distance_bps: hl_liq_distance_bps,
         adl_level: AdlRiskLevel::Low,
-    };
-    evaluate_tail_risk(now_ms, &[snapshot], &[], cfg)
+    }
+}
+
+/// Constructs the [`VenueMarginSnapshot`] for Arcus (`USDG` settlement collateral).
+pub fn arcus_margin_snapshot(
+    arc_equity_usd: f64,
+    arc_margin_used_usd: f64,
+    arc_liq_distance_bps: Option<f64>,
+) -> VenueMarginSnapshot {
+    VenueMarginSnapshot {
+        venue: "arcus".into(),
+        collateral_asset: "USDG".into(),
+        equity_usd: arc_equity_usd,
+        margin_used_usd: arc_margin_used_usd,
+        liquidation_distance_bps: arc_liq_distance_bps,
+        adl_level: AdlRiskLevel::Low,
+    }
+}
+
+/// Authorizes the cross-stablecoin `("USDG", "USDC")` hedge pair for Arcus (`USDG`)
+/// <-> Hyperliquid (`USDC`) while keeping depeg tail-risk controls active.
+pub fn arcus_xyz_cross_stablecoin_policy(tail_risk: TailRiskConfig) -> CrossStablecoinHedgePolicy {
+    CrossStablecoinHedgePolicy {
+        allowed_pairs: vec![("USDG".into(), "USDC".into())],
+        tail_risk,
+        min_fresh_peg_sources_per_asset: MIN_CROSS_STABLECOIN_PEG_SOURCES,
+    }
+}
+
+/// Validates Arcus (`USDG`) <-> Hyperliquid (`USDC`) execution topology under
+/// [`CrossStablecoinHedgePolicy`] for offline config checks and preflight gating.
+pub fn evaluate_arcus_xyz_topology_check(
+    arc_cap: &VenueExecutionCapability,
+    hl_cap: &VenueExecutionCapability,
+    dual_taker_required: bool,
+    now_ms: u64,
+    tail_risk: &TailRiskConfig,
+) -> Result<CrossStablecoinTopologyEvaluation> {
+    let venues = [
+        arcus_margin_snapshot(1_000.0, 0.0, None),
+        hl_margin_snapshot(1_000.0, 0.0, None),
+    ];
+    let pegs = [
+        StablecoinPegSample {
+            asset: "USDG".into(),
+            price_usd: 1.0,
+            available_at_ms: now_ms,
+        },
+        StablecoinPegSample {
+            asset: "USDG".into(),
+            price_usd: 1.0,
+            available_at_ms: now_ms,
+        },
+        StablecoinPegSample {
+            asset: "USDC".into(),
+            price_usd: 1.0,
+            available_at_ms: now_ms,
+        },
+        StablecoinPegSample {
+            asset: "USDC".into(),
+            price_usd: 1.0,
+            available_at_ms: now_ms,
+        },
+    ];
+    let policy = arcus_xyz_cross_stablecoin_policy(tail_risk.clone());
+    select_execution_topology_with_policy(
+        arc_cap,
+        hl_cap,
+        dual_taker_required,
+        now_ms,
+        &venues,
+        &pegs,
+        &policy,
+    )
+}
+
+/// Evaluates Arcus (`USDG`) <-> Hyperliquid (`USDC`) topology and cross-stablecoin
+/// depeg tail risk from live venue snapshots and multi-source peg observations.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_arcus_xyz_cross_stablecoin_tail_risk(
+    arc_cap: &VenueExecutionCapability,
+    hl_cap: &VenueExecutionCapability,
+    dual_taker_required: bool,
+    now_ms: u64,
+    arc_equity_usd: f64,
+    arc_margin_used_usd: f64,
+    hl_equity_usd: f64,
+    hl_margin_used_usd: f64,
+    hl_liq_distance_bps: Option<f64>,
+    pegs: &[StablecoinPegSample],
+    tail_risk: &TailRiskConfig,
+) -> Result<CrossStablecoinTopologyEvaluation> {
+    let venues = [
+        arcus_margin_snapshot(arc_equity_usd, arc_margin_used_usd, None),
+        hl_margin_snapshot(hl_equity_usd, hl_margin_used_usd, hl_liq_distance_bps),
+    ];
+    let policy = arcus_xyz_cross_stablecoin_policy(tail_risk.clone());
+    select_execution_topology_with_policy(
+        arc_cap,
+        hl_cap,
+        dual_taker_required,
+        now_ms,
+        &venues,
+        pegs,
+        &policy,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2692,6 +2903,7 @@ mod tests {
             equity_buffer_arcus_usd: 0.0,
             equity_buffer_hl_usd: 0.0,
             leverage: default_leverage(),
+            corporate_actions: CorporateActionMonitorConfig::default(),
             journal_path: PathBuf::from("state/test-journal.ndjson"),
             daily_loss_state_path: PathBuf::from("state/test-daily-loss.json"),
         }
@@ -5046,5 +5258,162 @@ daily_loss_state_path = "state/d.json"
         assert!(!opted_eng.update_mtm_equity(480.0));
         assert!(!opted_eng.update_mtm_equity(470.0));
         assert!(opted_eng.update_mtm_equity(464.0));
+    }
+
+    #[test]
+    fn arcus_xyz_cross_stablecoin_policy_uses_usdg_for_arcus_usdc_for_hl_and_enforces_depeg_guard()
+    {
+        use crate::venues::{
+            CapabilityAssetScope, ExecutionTopology, audited_execution_capabilities,
+        };
+
+        let caps = audited_execution_capabilities();
+        let arc_cap = caps
+            .iter()
+            .find(|c| {
+                c.venue_id == "arcus"
+                    && c.tier == "level_0"
+                    && c.asset_scope == CapabilityAssetScope::Equity
+            })
+            .unwrap();
+        let hl_cap = caps
+            .iter()
+            .find(|c| c.venue_id == "hyperliquid" && c.tier == "base")
+            .unwrap();
+        assert_eq!(arc_cap.settlement_currency, "USDG");
+        assert_eq!(hl_cap.settlement_currency, "USDC");
+
+        let arc_snap = arcus_margin_snapshot(1_000.0, 200.0, None);
+        let hl_snap = hl_margin_snapshot(1_000.0, 200.0, None);
+        assert_eq!(arc_snap.venue, "arcus");
+        assert_eq!(arc_snap.collateral_asset, "USDG");
+        assert_eq!(hl_snap.venue, "hyperliquid");
+        assert_eq!(hl_snap.collateral_asset, "USDC");
+
+        let now_ms = 1_795_200_000_000_u64;
+        let cfg = TailRiskConfig::default();
+        let check_eval =
+            evaluate_arcus_xyz_topology_check(arc_cap, hl_cap, true, now_ms, &cfg).unwrap();
+        assert_eq!(
+            check_eval.topology,
+            ExecutionTopology::ConcurrentProtectedIoc
+        );
+        assert_eq!(check_eval.action, TailRiskAction::Normal);
+
+        // 35bp USDG depeg escalates to ReduceOnly.
+        let depeg_pegs = [
+            StablecoinPegSample {
+                asset: "USDG".into(),
+                price_usd: 0.9965,
+                available_at_ms: now_ms - 500,
+            },
+            StablecoinPegSample {
+                asset: "USDG".into(),
+                price_usd: 1.0,
+                available_at_ms: now_ms - 100,
+            },
+            StablecoinPegSample {
+                asset: "USDC".into(),
+                price_usd: 1.0,
+                available_at_ms: now_ms - 500,
+            },
+            StablecoinPegSample {
+                asset: "USDC".into(),
+                price_usd: 1.0,
+                available_at_ms: now_ms - 100,
+            },
+        ];
+        let depeg_eval = evaluate_arcus_xyz_cross_stablecoin_tail_risk(
+            arc_cap,
+            hl_cap,
+            true,
+            now_ms,
+            1_000.0,
+            100.0,
+            1_000.0,
+            100.0,
+            None,
+            &depeg_pegs,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(depeg_eval.action, TailRiskAction::ReduceOnly);
+        assert!(!depeg_eval.allows_new_entry());
+        assert!(
+            depeg_eval
+                .reasons
+                .contains(&"stablecoin_depeg_reduce_only:USDG".to_string())
+        );
+    }
+
+    #[test]
+    fn corporate_action_guard_blocks_entries_when_slow_band_disabled_and_triggers_flatten() {
+        let mut cfg = zero_fee_test_config();
+        cfg.persist_ms = 0;
+        cfg.slow_band_enabled = false;
+        cfg.scan_gates_enabled = false;
+        cfg.corporate_actions.scheduled_ex_date = Some("2026-12-03".into());
+        cfg.corporate_actions.scheduled_announced_at_ms = Some(1_796_169_600_000); // 2026-12-02T00:00:00Z
+        let mut engine = ArcusXyzBasisEngine::new(cfg.clone()).unwrap();
+        let guard_cfg = cfg
+            .corporate_actions
+            .build_static_guard(&cfg.arcus_symbol)
+            .expect("scheduled corporate action guard");
+        let announced_ms = guard_cfg.announced_at_ms as u64;
+        let force_flat_ms = guard_cfg.force_flat_at_ms as u64;
+        engine.set_corporate_action(Some(guard_cfg));
+        let dl = DailyLossGuard::open(None, 0.05, 1_000.0, 1).unwrap();
+
+        // After announcement (and before force-flat cutoff), new entries are blocked (reduce-only),
+        // even when slow_band_enabled == false.
+        let blocked = engine.on_books(
+            announced_ms,
+            &arc_book(announced_ms, "99.89", "99.90", "5"),
+            &xyz_book(announced_ms, &[("100.10", "5")], &[("100.11", "5")]),
+            announced_ms,
+            &dl,
+            true,
+        );
+        assert_eq!(
+            blocked,
+            BasisAction::Hold {
+                reason: "corporate_action_open_halted"
+            }
+        );
+
+        // Existing open position can still exit during the reduce-only window.
+        engine.reconcile_positions(
+            d("1.0"),
+            d("-1.0"),
+            announced_ms + 10,
+            announced_ms + 10,
+            announced_ms + 10,
+        );
+        let exit_act = engine.on_books(
+            announced_ms + 20,
+            &arc_book(announced_ms + 20, "100.06", "100.07", "5"),
+            &xyz_book(announced_ms + 20, &[("99.99", "5")], &[("100.00", "5")]),
+            announced_ms + 20,
+            &dl,
+            true,
+        );
+        assert!(
+            matches!(exit_act, BasisAction::ExitPairIoc { .. }),
+            "{exit_act:?}"
+        );
+
+        // At force_flat_at_ms, remaining open position triggers HaltAndFlatten.
+        let flatten_act = engine.on_books(
+            force_flat_ms,
+            &arc_book(force_flat_ms, "99.99", "100.00", "5"),
+            &xyz_book(force_flat_ms, &[("99.99", "5")], &[("100.00", "5")]),
+            force_flat_ms,
+            &dl,
+            true,
+        );
+        assert!(matches!(
+            flatten_act,
+            BasisAction::HaltAndFlatten { ref reason, .. } if reason == "corporate_action_force_flat"
+        ));
     }
 }

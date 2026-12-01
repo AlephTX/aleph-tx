@@ -217,7 +217,7 @@ pub fn audited_execution_capabilities() -> Vec<VenueExecutionCapability> {
             snapshot_version: VENUE_CAPABILITY_SNAPSHOT_VERSION,
             venue_id: "arcus",
             liquidity_domain: "arcus",
-            settlement_currency: "USDC",
+            settlement_currency: "USDG",
             tier: "level_0",
             asset_scope: Crypto,
             maker_post_only_delay_ms: 0,
@@ -238,7 +238,7 @@ pub fn audited_execution_capabilities() -> Vec<VenueExecutionCapability> {
             snapshot_version: VENUE_CAPABILITY_SNAPSHOT_VERSION,
             venue_id: "arcus",
             liquidity_domain: "arcus",
-            settlement_currency: "USDC",
+            settlement_currency: "USDG",
             tier: "level_0",
             asset_scope: Equity,
             maker_post_only_delay_ms: 0,
@@ -257,7 +257,7 @@ pub fn audited_execution_capabilities() -> Vec<VenueExecutionCapability> {
             snapshot_version: VENUE_CAPABILITY_SNAPSHOT_VERSION,
             venue_id: "arcus",
             liquidity_domain: "arcus",
-            settlement_currency: "USDC",
+            settlement_currency: "USDG",
             tier: "level_4",
             asset_scope: Crypto,
             maker_post_only_delay_ms: 0,
@@ -276,7 +276,7 @@ pub fn audited_execution_capabilities() -> Vec<VenueExecutionCapability> {
             snapshot_version: VENUE_CAPABILITY_SNAPSHOT_VERSION,
             venue_id: "arcus",
             liquidity_domain: "arcus",
-            settlement_currency: "USDC",
+            settlement_currency: "USDG",
             tier: "level_4",
             asset_scope: Equity,
             maker_post_only_delay_ms: 0,
@@ -353,7 +353,7 @@ pub fn audited_onboarding_profiles() -> Vec<VenueOnboardingProfile> {
         VenueOnboardingProfile {
             venue_id: "arcus",
             liquidity_domain: "arcus",
-            settlement_currency: "USDC",
+            settlement_currency: "USDG",
             audit_status: Audited,
             missing_evidence: "",
         },
@@ -1409,6 +1409,8 @@ mod tests {
         let arcus_rwa = registry
             .resolve_execution_capability("arcus", "level_0", "equity")
             .unwrap();
+        assert_eq!(arcus_crypto.settlement_currency, "USDG");
+        assert_eq!(arcus_rwa.settlement_currency, "USDG");
         assert_eq!(arcus_crypto.maker_fee_bps, dec("1.50"));
         assert_eq!(arcus_crypto.taker_fee_bps, dec("4.50"));
         assert_eq!(arcus_rwa.maker_fee_bps, dec("0.00"));
@@ -1422,6 +1424,8 @@ mod tests {
         let arcus_rwa_l4 = registry
             .resolve_execution_capability("arcus", "level_4", "equity")
             .unwrap();
+        assert_eq!(arcus_crypto_l4.settlement_currency, "USDG");
+        assert_eq!(arcus_rwa_l4.settlement_currency, "USDG");
         assert_eq!(arcus_crypto_l4.maker_fee_bps, dec("0.00"));
         assert_eq!(arcus_crypto_l4.taker_fee_bps, dec("2.30"));
         assert_eq!(arcus_rwa_l4.maker_fee_bps, dec("0.00"));
@@ -1505,36 +1509,59 @@ mod tests {
             .resolve_execution_capability("hyperliquid", "base", "crypto")
             .unwrap();
 
-        // Core Standard (300ms taker, 0ms PostOnly) <-> Arcus Equity (0ms)
+        // Lighter RH (USDG, 300ms taker, 200ms post-only) <-> Arcus Equity (USDG, 0ms) is same-currency.
         assert_eq!(
-            select_execution_topology(&core_std, &arcus_eq, false).unwrap(),
+            select_execution_topology(&rh_std, &arcus_eq, false).unwrap(),
             ExecutionTopology::MakerFirst {
                 maker_leg: 0,
                 hedge_leg: 1
             }
         );
-        // Dual taker across Core Standard (300ms) vs Arcus Equity (0ms) enforces SlowLegFirst
+        // Dual taker across Lighter RH (300ms) vs Arcus Equity (0ms) enforces SlowLegFirst.
         assert_eq!(
-            select_execution_topology(&core_std, &arcus_eq, true).unwrap(),
+            select_execution_topology(&rh_std, &arcus_eq, true).unwrap(),
             ExecutionTopology::SlowLegFirst {
                 first_leg: 0,
                 second_leg: 1
             }
         );
-        // Fast <-> Fast routes MakerFirst onto lower maker fee leg (Arcus 0bp vs HL 1.50bp)
+        // Core Standard (USDC, 300ms taker, 0ms PostOnly) <-> HL Base (USDC, 0ms) is same-currency.
         assert_eq!(
-            select_execution_topology(&arcus_eq, &hl_base, false).unwrap(),
+            select_execution_topology(&core_std, &hl_base, false).unwrap(),
             ExecutionTopology::MakerFirst {
                 maker_leg: 0,
                 hedge_leg: 1
             }
         );
         assert_eq!(
-            select_execution_topology(&arcus_eq, &hl_base, true).unwrap(),
+            select_execution_topology(&core_std, &hl_base, true).unwrap(),
+            ExecutionTopology::SlowLegFirst {
+                first_leg: 0,
+                second_leg: 1
+            }
+        );
+        // Fast <-> Fast same-currency routes MakerFirst onto lower maker fee leg (Arcus USDG 0bp vs same-currency peer).
+        let fast_usdg_peer = VenueExecutionCapability {
+            venue_id: "fast_usdg_peer",
+            liquidity_domain: "fast_usdg_peer",
+            settlement_currency: "USDG",
+            ..hl_base
+        };
+        assert_eq!(
+            select_execution_topology(&arcus_eq, &fast_usdg_peer, false).unwrap(),
+            ExecutionTopology::MakerFirst {
+                maker_leg: 0,
+                hedge_leg: 1
+            }
+        );
+        assert_eq!(
+            select_execution_topology(&arcus_eq, &fast_usdg_peer, true).unwrap(),
             ExecutionTopology::ConcurrentProtectedIoc
         );
-        // Cross-settlement (USDC vs USDG) fails closed
+        // Cross-settlement (USDC vs USDG) fails closed without explicit CrossStablecoinHedgePolicy
         assert!(select_execution_topology(&core_std, &rh_std, false).is_err());
+        assert!(select_execution_topology(&core_std, &arcus_eq, false).is_err());
+        assert!(select_execution_topology(&arcus_eq, &hl_base, false).is_err());
         // Dual-slow fails closed without a fast hedge leg
         let core_slow = VenueExecutionCapability {
             venue_id: "lighter_b",
@@ -1561,7 +1588,7 @@ mod tests {
                 "USDG",
                 CapabilityAuditStatus::Audited,
             ),
-            ("arcus", "arcus", "USDC", CapabilityAuditStatus::Audited),
+            ("arcus", "arcus", "USDG", CapabilityAuditStatus::Audited),
             (
                 "hyperliquid",
                 "hyperliquid:core",
@@ -1702,8 +1729,8 @@ mod tests {
         let now_ms = 1_795_200_000_000_u64;
         let venues = [
             VenueMarginSnapshot {
-                venue: "lighter_robinhood".into(),
-                collateral_asset: "USDG".into(),
+                venue: "lighter".into(),
+                collateral_asset: "USDC".into(),
                 equity_usd: 1_000.0,
                 margin_used_usd: 200.0,
                 liquidation_distance_bps: Some(1_000.0),
@@ -1711,7 +1738,7 @@ mod tests {
             },
             VenueMarginSnapshot {
                 venue: "arcus".into(),
-                collateral_asset: "USDC".into(),
+                collateral_asset: "USDG".into(),
                 equity_usd: 1_000.0,
                 margin_used_usd: 200.0,
                 liquidation_distance_bps: Some(1_000.0),
@@ -1730,7 +1757,7 @@ mod tests {
             peg("USDG", 0.9998, now_ms - 500),
         ];
         let policy = CrossStablecoinHedgePolicy {
-            allowed_pairs: vec![("USDC".into(), "USDG".into())],
+            allowed_pairs: vec![("USDG".into(), "USDC".into())],
             tail_risk: TailRiskConfig::default(),
             min_fresh_peg_sources_per_asset: 2,
         };
@@ -1756,7 +1783,7 @@ mod tests {
         loose_ro.tail_risk.depeg_reduce_only_bps = 35.0;
         assert!(
             select_execution_topology_with_policy(
-                &rh_std,
+                &core_std,
                 &arcus_eq,
                 false,
                 now_ms,
@@ -1770,7 +1797,7 @@ mod tests {
         loose_halt.tail_risk.depeg_halt_bps = 80.0;
         assert!(
             select_execution_topology_with_policy(
-                &rh_std,
+                &core_std,
                 &arcus_eq,
                 false,
                 now_ms,
@@ -1784,7 +1811,7 @@ mod tests {
         single_source.min_fresh_peg_sources_per_asset = 1;
         assert!(
             select_execution_topology_with_policy(
-                &rh_std,
+                &core_std,
                 &arcus_eq,
                 false,
                 now_ms,
@@ -1809,14 +1836,14 @@ mod tests {
             .is_err()
         );
 
-        // 4. RH (USDG, 300ms) <-> Arcus (USDC, 0ms) resolves MakerFirst and checks quorum + depeg.
+        // 4. Core (USDC, 300ms taker, 0ms PostOnly) <-> Arcus (USDG, 0ms) resolves MakerFirst and checks quorum + depeg.
         let one_usdg_source = [
             peg("USDC", 1.0, now_ms - 500),
             peg("USDC", 1.0, now_ms - 100),
             peg("USDG", 1.0, now_ms - 500),
         ];
         let quorum_eval = select_execution_topology_with_policy(
-            &rh_std,
+            &core_std,
             &arcus_eq,
             false,
             now_ms,
@@ -1842,7 +1869,7 @@ mod tests {
 
         // Healthy dual-source quorum opens entries.
         let ok_eval = select_execution_topology_with_policy(
-            &rh_std,
+            &core_std,
             &arcus_eq,
             false,
             now_ms,
@@ -1862,7 +1889,7 @@ mod tests {
             peg("USDG", 1.0, now_ms - 100),
         ];
         let ro_eval = select_execution_topology_with_policy(
-            &rh_std,
+            &core_std,
             &arcus_eq,
             false,
             now_ms,
@@ -1887,7 +1914,7 @@ mod tests {
             peg("USDG", 0.9999, now_ms - 100),
         ];
         let halt_eval = select_execution_topology_with_policy(
-            &rh_std,
+            &core_std,
             &arcus_eq,
             false,
             now_ms,
@@ -1902,6 +1929,42 @@ mod tests {
                 .reasons
                 .contains(&"stablecoin_depeg_halt:USDG".to_string())
         );
+
+        // 5. RH (USDG) <-> Arcus (USDG) is same-currency and succeeds without cross-stablecoin pair authorization.
+        let same_ccy_venues = [
+            VenueMarginSnapshot {
+                venue: "lighter_robinhood".into(),
+                collateral_asset: "USDG".into(),
+                equity_usd: 1_000.0,
+                margin_used_usd: 200.0,
+                liquidation_distance_bps: Some(1_000.0),
+                adl_level: AdlRiskLevel::Low,
+            },
+            VenueMarginSnapshot {
+                venue: "arcus".into(),
+                collateral_asset: "USDG".into(),
+                equity_usd: 1_000.0,
+                margin_used_usd: 200.0,
+                liquidation_distance_bps: Some(1_000.0),
+                adl_level: AdlRiskLevel::Low,
+            },
+        ];
+        let same_ccy_pegs = [
+            peg("USDG", 1.0, now_ms - 500),
+            peg("USDG", 1.0, now_ms - 100),
+        ];
+        let same_ccy_eval = select_execution_topology_with_policy(
+            &rh_std,
+            &arcus_eq,
+            false,
+            now_ms,
+            &same_ccy_venues,
+            &same_ccy_pegs,
+            &CrossStablecoinHedgePolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(same_ccy_eval.action, TailRiskAction::Normal);
+        assert!(same_ccy_eval.allows_new_entry());
     }
 
     #[test]
