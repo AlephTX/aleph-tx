@@ -685,6 +685,8 @@ pub struct EntropyLighterConfig {
     pub journal_path: PathBuf,
     pub daily_loss_state_path: PathBuf,
     pub is_telemetry_path: Option<PathBuf>,
+    #[serde(default)]
+    pub kill_switch_path: Option<PathBuf>,
 
     pub session_bands: SessionBandsConfig,
     pub orphan_unwind: SequentialOrphanUnwindConfig,
@@ -757,6 +759,7 @@ impl Default for EntropyLighterConfig {
             journal_path: PathBuf::from("state/entropy_lighter_basis_journal.ndjson"),
             daily_loss_state_path: PathBuf::from("state/entropy_lighter_basis_daily_loss.json"),
             is_telemetry_path: Some(PathBuf::from("state/entropy_lighter_basis_is.ndjson")),
+            kill_switch_path: None,
             session_bands: SessionBandsConfig::default(),
             orphan_unwind: SequentialOrphanUnwindConfig::default(),
             lighter_budget: LighterBudgetConfig::default(),
@@ -948,6 +951,12 @@ impl EntropyLighterConfig {
                 && !self.daily_loss_state_path.as_os_str().is_empty(),
             "journal_path and daily_loss_state_path must be non-empty"
         );
+        if let Some(ref p) = self.kill_switch_path {
+            ensure!(
+                !p.as_os_str().is_empty(),
+                "kill_switch_path must be non-empty when set"
+            );
+        }
 
         self.session_bands.validate()?;
         self.orphan_unwind.validate()?;

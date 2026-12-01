@@ -69,6 +69,7 @@ live_enabled = false
 journal_path = "state/entropy_lighter_basis_journal.ndjson"
 daily_loss_state_path = "state/entropy_lighter_basis_daily_loss.json"
 is_telemetry_path = "state/entropy_lighter_basis_is.ndjson"
+# kill_switch_path = "state/KILL_SWITCH"
 
 # Session-aware entry/exit band hurdles covering US_RTH and Non-RTH
 [session_bands]

@@ -571,6 +571,64 @@ fn registered_shutdown() -> Result<impl Future<Output = &'static str>> {
     }
 }
 
+fn check_kill_switch(path: Option<&Path>) -> Option<PathBuf> {
+    path.filter(|p| p.exists()).map(Path::to_path_buf)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cancel_and_flatten_live(
+    handles: &LiveHandles,
+    lighter_trading: &LighterTrading,
+    journal: &mut ExecutionJournal,
+    engine: &mut SequentialBasisEngine,
+    cfg: &EntropyLighterConfig,
+    e_book: &NormalizedLegBook,
+    l_book: &NormalizedLegBook,
+    now_ms: u64,
+) {
+    let _ = handles.hl_trading.schedule_cancel(None).await;
+    let _ = lighter_trading.cancel_all().await;
+    for (leg, inv, book) in [
+        (SequentialLeg::Entropy, engine.inv_entropy(), e_book),
+        (SequentialLeg::Lighter, engine.inv_lighter(), l_book),
+    ] {
+        if inv.abs() > Decimal::new(1, 4) {
+            let flatten_buy = inv < Decimal::ZERO;
+            let touch = if flatten_buy {
+                book.ask_px
+            } else {
+                book.bid_px
+            };
+            let slip = Decimal::from_f64_retain(cfg.orphan_unwind.flatten_slippage_bps / 10_000.0)
+                .unwrap_or(Decimal::ZERO);
+            let px = if flatten_buy {
+                touch * (Decimal::ONE + slip)
+            } else {
+                touch * (Decimal::ONE - slip)
+            };
+            if let Ok(q) = handles.constraints.quantize_leg_qty(leg, inv.abs())
+                && q > Decimal::ZERO
+            {
+                let cid = engine.allocate_client_id(leg);
+                let _ = execute_live_leg(
+                    handles,
+                    lighter_trading,
+                    journal,
+                    engine,
+                    leg,
+                    &cid,
+                    flatten_buy,
+                    q,
+                    px,
+                    true,
+                    unix_ms().unwrap_or(now_ms),
+                )
+                .await;
+            }
+        }
+    }
+}
+
 fn run_check(config_path: &Path) -> Result<()> {
     let cfg = load_config(config_path)?;
     let (lighter_cap, hl_cap) = verified_venue_capabilities()?;
@@ -609,6 +667,7 @@ fn run_check(config_path: &Path) -> Result<()> {
             "require_hl_growth_mode": cfg.require_hl_growth_mode,
             "max_hl_deployer_fee_scale": cfg.max_hl_deployer_fee_scale,
             "require_isolated_lighter_address": cfg.require_isolated_lighter_address,
+            "kill_switch_path": cfg.kill_switch_path,
             "corporate_action_guard": corp_guard,
         }))?
     );
@@ -915,8 +974,21 @@ async fn run_shadow(
     let mut combined_spread_bps: Vec<f64> = Vec::new();
     let mut max_abs_basis_bps = 0.0_f64;
     let mut hold_reasons: HashMap<String, u64> = HashMap::new();
+    let mut kill_switch_triggered = false;
 
     loop {
+        if let Some(ks_path) = check_kill_switch(cfg.kill_switch_path.as_deref()) {
+            kill_switch_triggered = true;
+            println!(
+                "{}",
+                json!({
+                    "mode": "shadow",
+                    "event": "kill_switch_triggered",
+                    "path": ks_path.display().to_string(),
+                })
+            );
+            break;
+        }
         let fetch_t0 = Instant::now();
         let poll_now_ms = unix_ms()?;
         let poll_mono_ns = started.elapsed().as_nanos() as u64;
@@ -1030,6 +1102,7 @@ async fn run_shadow(
         "combined_spread_bps": {"p50": sp_p50, "p95": sp_p95, "max": sp_max},
         "max_abs_basis_bps": max_abs_basis_bps,
         "hold_reasons": hold_reasons,
+        "kill_switch_triggered": kill_switch_triggered,
     });
     if let Some(out_path) = telemetry_out {
         if let Some(parent) = out_path.parent()
@@ -1410,6 +1483,41 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
 
             let now_ms = unix_ms()?;
 
+            if let Some(ks_path) = check_kill_switch(cfg.kill_switch_path.as_deref()) {
+                let _ = handles.hl_trading.schedule_cancel(None).await;
+                let _ = lighter_trading.cancel_all().await;
+                if (engine.inv_entropy().abs() > Decimal::new(1, 4)
+                    || engine.inv_lighter().abs() > Decimal::new(1, 4))
+                    && let Ok((eb, lb)) =
+                        fetch_live_books(&mut shm_feed, &handles, &cfg, now_ms).await
+                {
+                    cancel_and_flatten_live(
+                        &handles,
+                        lighter_trading,
+                        &mut journal,
+                        &mut engine,
+                        &cfg,
+                        &eb,
+                        &lb,
+                        now_ms,
+                    )
+                    .await;
+                }
+                journal.append(&ExecutionJournalRecord::CleanShutdown {
+                    session_epoch,
+                    journal_ns: JournalNs(unix_ns()?),
+                })?;
+                eprintln!(
+                    "{}",
+                    json!({
+                        "mode": "canary",
+                        "event": "kill_switch_triggered",
+                        "path": ks_path.display().to_string(),
+                    })
+                );
+                bail!("kill switch file detected: {}", ks_path.display());
+            }
+
             if last_refresh.elapsed() >= Duration::from_millis(cfg.account_refresh_interval_ms) {
                 let (hl_mkts, core_st, dex_st, lt_pos) = tokio::try_join!(
                     handles.hl_info.perpetual_markets(Some(&cfg.hl_dex)),
@@ -1477,49 +1585,17 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
             match action {
                 SequentialAction::Hold { .. } => {}
                 SequentialAction::HaltAndFlatten { reason, .. } => {
-                    let _ = handles.hl_trading.schedule_cancel(None).await;
-                    let _ = lighter_trading.cancel_all().await;
-                    for (leg, inv, book) in [
-                        (SequentialLeg::Entropy, engine.inv_entropy(), &e_book),
-                        (SequentialLeg::Lighter, engine.inv_lighter(), &l_book),
-                    ] {
-                        if inv.abs() > Decimal::new(1, 4) {
-                            let flatten_buy = inv < Decimal::ZERO;
-                            let touch = if flatten_buy {
-                                book.ask_px
-                            } else {
-                                book.bid_px
-                            };
-                            let slip = Decimal::from_f64_retain(
-                                cfg.orphan_unwind.flatten_slippage_bps / 10_000.0,
-                            )
-                            .unwrap_or(Decimal::ZERO);
-                            let px = if flatten_buy {
-                                touch * (Decimal::ONE + slip)
-                            } else {
-                                touch * (Decimal::ONE - slip)
-                            };
-                            if let Ok(q) = handles.constraints.quantize_leg_qty(leg, inv.abs())
-                                && q > Decimal::ZERO
-                            {
-                                let cid = engine.allocate_client_id(leg);
-                                let _ = execute_live_leg(
-                                    &handles,
-                                    lighter_trading,
-                                    &mut journal,
-                                    &mut engine,
-                                    leg,
-                                    &cid,
-                                    flatten_buy,
-                                    q,
-                                    px,
-                                    true,
-                                    unix_ms().unwrap_or(now_ms),
-                                )
-                                .await;
-                            }
-                        }
-                    }
+                    cancel_and_flatten_live(
+                        &handles,
+                        lighter_trading,
+                        &mut journal,
+                        &mut engine,
+                        &cfg,
+                        &e_book,
+                        &l_book,
+                        now_ms,
+                    )
+                    .await;
                     bail!("HaltAndFlatten triggered: {reason}");
                 }
                 SequentialAction::EmergencyReduceLeg {
@@ -2323,5 +2399,27 @@ mod tests {
         assert!(!cfg.dynamic_leg_switching);
         assert!(run_check(&path).is_ok());
         assert!(cfg.validate_canary_live().is_err());
+    }
+
+    #[test]
+    fn kill_switch_path_detection_and_validation() {
+        assert!(check_kill_switch(None).is_none());
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("aleph_ks_test_{uniq}"));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let ks_file = tmp_dir.join("KILL_SWITCH");
+        assert!(check_kill_switch(Some(&ks_file)).is_none());
+        fs::write(&ks_file, b"halt\n").unwrap();
+        assert_eq!(check_kill_switch(Some(&ks_file)), Some(ks_file.clone()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let mut cfg = EntropyLighterConfig::default();
+        cfg.kill_switch_path = Some(PathBuf::from(""));
+        assert!(cfg.validate().is_err());
+        cfg.kill_switch_path = Some(PathBuf::from("state/KILL_SWITCH"));
+        assert!(cfg.validate().is_ok());
     }
 }

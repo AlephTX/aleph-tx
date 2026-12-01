@@ -2850,6 +2850,45 @@ impl<'a> ReplaySession<'a> {
             + self.runner.inv_hedge.abs().to_f64().unwrap_or(0.0) * self.last_hm
     }
 
+    /// Filled gross notional plus worst-case in-flight entry and un-acked cancel-entry notional.
+    #[inline]
+    fn current_reserved_gross_notional_usd(&self) -> f64 {
+        let mut total = self.current_gross_notional_usd();
+        for pend in &self.runner.pending_legs {
+            if !pend.is_entry {
+                continue;
+            }
+            let q = pend.qty.to_f64().unwrap_or(0.0);
+            let px = pend.limit_price.to_f64().unwrap_or(match pend.leg {
+                PairedLeg::Primary => self.last_pm,
+                PairedLeg::Hedge => self.last_hm,
+            });
+            total += q * px;
+            if !pend.is_sequential_leg2
+                && let Some(tpl2) = self.runner.seq_pending_leg2
+                && tpl2.is_entry
+            {
+                let px2 = tpl2.limit_price.to_f64().unwrap_or(match tpl2.leg {
+                    PairedLeg::Primary => self.last_pm,
+                    PairedLeg::Hedge => self.last_hm,
+                });
+                total += q * px2;
+            }
+        }
+        for pc in &self.runner.pending_cancels {
+            if !pc.was_entry {
+                continue;
+            }
+            let q = pc.qty.to_f64().unwrap_or(0.0);
+            let px = pc.limit_price.to_f64().unwrap_or(match pc.leg {
+                PairedLeg::Primary => self.last_pm,
+                PairedLeg::Hedge => self.last_hm,
+            });
+            total += q * px;
+        }
+        total
+    }
+
     #[inline]
     fn current_mid_equity_delta_usd(&self) -> f64 {
         self.last_mid_eq_delta_usd
@@ -3651,6 +3690,7 @@ pub struct PortfolioBasisReplayReport {
     pub portfolio_traded_notional_usd: f64,
     pub portfolio_breakeven_extra_bps: Option<f64>,
     pub peak_portfolio_gross_notional_usd: f64,
+    pub peak_portfolio_reserved_gross_notional_usd: f64,
     pub max_portfolio_drawdown_usd: f64,
     pub symbols: Vec<PortfolioSymbolResult>,
 }
@@ -3855,9 +3895,12 @@ fn run_portfolio_with_streams(
     }
 
     let mut sym_gross = vec![0.0_f64; n];
+    let mut sym_reserved_gross = vec![0.0_f64; n];
     let mut sym_eq_delta = vec![0.0_f64; n];
     let mut portfolio_gross = 0.0_f64;
+    let mut portfolio_reserved_gross = 0.0_f64;
     let mut peak_portfolio_gross_notional_usd = 0.0_f64;
+    let mut peak_portfolio_reserved_gross_notional_usd = 0.0_f64;
     let mut portfolio_equity_delta = 0.0_f64;
     let mut peak_portfolio_equity_delta = 0.0_f64;
     let mut max_portfolio_drawdown_usd = 0.0_f64;
@@ -3866,12 +3909,12 @@ fn run_portfolio_with_streams(
         let frame = current_frames[sym_idx]
             .take()
             .expect("heap entry implies frame present");
-        let gross_before = portfolio_gross;
+        let reserved_before = portfolio_reserved_gross;
         let gross_cap = manifest.portfolio_max_gross_notional_usd;
         sessions[sym_idx].step_frame(
             &frame,
             Some(&|candidate_usd| {
-                gross_cap.is_none_or(|cap| gross_before + 2.0 * candidate_usd <= cap)
+                gross_cap.is_none_or(|cap| reserved_before + 2.0 * candidate_usd <= cap)
             }),
         )?;
 
@@ -3879,6 +3922,13 @@ fn run_portfolio_with_streams(
         portfolio_gross = (portfolio_gross - sym_gross[sym_idx] + new_gross).max(0.0);
         sym_gross[sym_idx] = new_gross;
         peak_portfolio_gross_notional_usd = peak_portfolio_gross_notional_usd.max(portfolio_gross);
+
+        let new_reserved = sessions[sym_idx].current_reserved_gross_notional_usd();
+        portfolio_reserved_gross =
+            (portfolio_reserved_gross - sym_reserved_gross[sym_idx] + new_reserved).max(0.0);
+        sym_reserved_gross[sym_idx] = new_reserved;
+        peak_portfolio_reserved_gross_notional_usd =
+            peak_portfolio_reserved_gross_notional_usd.max(portfolio_reserved_gross);
 
         let new_eq = sessions[sym_idx].current_mid_equity_delta_usd();
         portfolio_equity_delta += new_eq - sym_eq_delta[sym_idx];
@@ -3967,6 +4017,7 @@ fn run_portfolio_with_streams(
         portfolio_traded_notional_usd,
         portfolio_breakeven_extra_bps,
         peak_portfolio_gross_notional_usd,
+        peak_portfolio_reserved_gross_notional_usd,
         max_portfolio_drawdown_usd,
         symbols: symbol_results,
     })
@@ -5774,6 +5825,80 @@ mod tests {
         assert_eq!(rep.symbols[0].report.exits_filled, 1);
         assert_eq!(rep.symbols[1].report.entries_filled, 1);
         assert!(rep.peak_portfolio_gross_notional_usd <= 150.0);
+    }
+
+    #[test]
+    fn portfolio_replay_in_flight_reservation_strictly_bounds_gross_cap() {
+        for (p_delay, h_delay) in [(10, 310), (310, 310)] {
+            let mut cfg = latency_test_base_config();
+            cfg.core.persist_ms = 0;
+            cfg.core.entry_bp = 5.0;
+            cfg.core.exit_bp = 0.0;
+            cfg.core.clip_usd = 50.0;
+            cfg.core.max_notional_usd = 200.0;
+            cfg.core.max_order_usd = 50.0;
+            cfg.core.max_total_notional_usd = 200.0;
+            cfg.execution_latency.execution_mode = ReplayExecutionMode::SequentialBounded;
+            cfg.execution_latency.sequential_first_leg = PairedLeg::Primary;
+            cfg.execution_latency.primary_order_delay_ms = p_delay;
+            cfg.execution_latency.hedge_order_delay_ms = h_delay;
+            cfg.execution_latency.cancel_delay_ms = 0;
+            cfg.execution_latency.max_worst_case_residual_notional_usd = None;
+            cfg.window = ReplayWindowSpec {
+                warmup_start_ms: 1_000,
+                eval_start_ms: 1_000,
+                eval_end_ms: 10_000,
+                drain_end_ms: 10_000,
+            };
+
+            let manifest = PortfolioReplayManifest {
+                shared_hedge_budget: None,
+                portfolio_max_gross_notional_usd: Some(200.0),
+                entries: ["SYM_A", "SYM_B", "SYM_C", "SYM_D"]
+                    .into_iter()
+                    .map(|sym| PortfolioSymbolSpec {
+                        symbol: sym.to_owned(),
+                        venue_pair: "trade_xyz_x_lighter".to_owned(),
+                        config_path: PathBuf::from(format!("{sym}.json")),
+                        tape_path: PathBuf::from(format!("{sym}.ndjson")),
+                    })
+                    .collect(),
+            };
+
+            let streams = [0_u64, 5, 10, 15]
+                .into_iter()
+                .map(|off| {
+                    vec![
+                        mk_frame(2_000 + off, "99.98", "100.00", "100.12", "100.14", None),
+                        mk_frame(2_500 + off, "99.98", "100.00", "100.12", "100.14", None),
+                        mk_frame(3_000 + off, "99.98", "100.00", "100.12", "100.14", None),
+                    ]
+                })
+                .collect();
+
+            let rep = run_portfolio_basis_replay(
+                &manifest,
+                &[cfg.clone(), cfg.clone(), cfg.clone(), cfg],
+                streams,
+            )
+            .unwrap();
+
+            assert!(
+                rep.peak_portfolio_reserved_gross_notional_usd <= 200.01,
+                "delay=({p_delay},{h_delay}) reserved peak {} exceeded 200",
+                rep.peak_portfolio_reserved_gross_notional_usd
+            );
+            assert!(
+                rep.peak_portfolio_gross_notional_usd <= 200.01,
+                "delay=({p_delay},{h_delay}) filled gross peak {} exceeded 200",
+                rep.peak_portfolio_gross_notional_usd
+            );
+            assert!(
+                rep.total_portfolio_notional_blocked_entries > 0,
+                "delay=({p_delay},{h_delay}) expected portfolio gross cap to block 3rd/4th concurrent entries"
+            );
+            assert_eq!(rep.total_entries_filled, 2);
+        }
     }
 
     #[test]
