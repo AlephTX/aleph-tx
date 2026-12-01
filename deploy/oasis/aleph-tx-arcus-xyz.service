@@ -7,6 +7,10 @@ ConditionPathExists=/etc/aleph-tx/arcus_xyz_basis.toml
 ConditionPathExists=/etc/aleph-tx/arcus_xyz_basis.env
 
 [Service]
+# MiFID II RTS 6 Art. 15(3): Automated trading systems must remain disabled after
+# triggering kill-switch / daily-loss / throttle / reconciliation halts until a
+# human operator investigates and manually clears the lock. Keep auto-restart
+# disabled (manual start only) so a halted session never loops back into live quoting.
 User=aleph-tx-trader
 Group=aleph-tx-trader
 StateDirectory=aleph-tx-arcus-xyz

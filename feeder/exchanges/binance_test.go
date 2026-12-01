@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -341,4 +342,159 @@ func itoa64(v int64) string {
 		v /= 10
 	}
 	return string(buf[i:])
+}
+
+func TestBinanceStampsSocketReceiptNsBeforeDispatch(t *testing.T) {
+	t.Setenv("ALEPH_SHM_DIR", t.TempDir())
+	matrix, err := shm.NewMatrix("binance-receipt-ns")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer matrix.Close()
+
+	withTestSymbolRegistry(t, map[string]uint16{"ETH": SymbolETHPERP, "BTC": SymbolBTCPERP})
+	bn := NewBinance(config.ExchangeConfig{
+		Enabled: true,
+		WSURL:   "wss://fstream.binance.com",
+		Symbols: map[string]string{"ETH": "ETHUSDT", "BTC": "BTCUSDT"},
+	}, matrix)
+
+	// 1. Direct unit check: processMessageAt preserves sub-ms receipt nanoseconds monotonically.
+	lastUpdateID := make(map[uint16]uint64)
+	recv1 := time.Unix(1_794_712_726, 123_456_789)
+	frame1 := []byte(`{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","u":100,"s":"ETHUSDT","b":"1825.44","B":"21.5","a":"1825.45","A":"18.0","T":1794712726700,"E":1794712726701,"st":1}}`)
+	if err := bn.processMessageAt(frame1, recv1, lastUpdateID); err != nil {
+		t.Fatal(err)
+	}
+	snap1, ok := matrix.ReadBBO(ExchangeBinance, SymbolETHPERP)
+	if !ok || snap1.FeederReceiptNs != uint64(recv1.UnixNano()) {
+		t.Fatalf("frame 1 FeederReceiptNs=%d want=%d (ok=%v)", snap1.FeederReceiptNs, recv1.UnixNano(), ok)
+	}
+
+	recv2 := time.Unix(1_794_712_726, 987_654_321)
+	frame2 := []byte(`{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","u":101,"s":"ETHUSDT","b":"1825.54","B":"20.0","a":"1825.55","A":"19.0","T":1794712726900,"E":1794712726901,"st":1}}`)
+	if err := bn.processMessageAt(frame2, recv2, lastUpdateID); err != nil {
+		t.Fatal(err)
+	}
+	snap2, ok := matrix.ReadBBO(ExchangeBinance, SymbolETHPERP)
+	if !ok || snap2.FeederReceiptNs != uint64(recv2.UnixNano()) {
+		t.Fatalf("frame 2 FeederReceiptNs=%d want=%d (ok=%v)", snap2.FeederReceiptNs, recv2.UnixNano(), ok)
+	}
+	if snap2.FeederReceiptNs <= snap1.FeederReceiptNs {
+		t.Fatalf("expected strictly monotonic FeederReceiptNs: snap2=%d <= snap1=%d", snap2.FeederReceiptNs, snap1.FeederReceiptNs)
+	}
+
+	// 2. End-to-end WS check: dispatch stall after socket read must not delay FeederReceiptNs.
+	matrixWS, err := shm.NewMatrix("binance-receipt-ws")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer matrixWS.Close()
+
+	var mu sync.Mutex
+	var sentNs []int64
+	var beforeDispatchNs []int64
+	sendSecond := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+
+		now1 := time.Now().UnixMilli()
+		msg1 := `{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","u":501,"s":"ETHUSDT","b":"2000.10","B":"3.0","a":"2000.20","A":"4.0","T":` +
+			itoa64(now1) + `,"E":` + itoa64(now1) + `,"st":1}}`
+		mu.Lock()
+		sentNs = append(sentNs, time.Now().UnixNano())
+		mu.Unlock()
+		_ = c.Write(r.Context(), websocket.MessageText, []byte(msg1))
+
+		select {
+		case <-r.Context().Done():
+			return
+		case <-sendSecond:
+		}
+
+		now2 := time.Now().UnixMilli()
+		msg2 := `{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","u":502,"s":"ETHUSDT","b":"2001.10","B":"3.0","a":"2001.20","A":"4.0","T":` +
+			itoa64(now2) + `,"E":` + itoa64(now2) + `,"st":1}}`
+		mu.Lock()
+		sentNs = append(sentNs, time.Now().UnixNano())
+		mu.Unlock()
+		_ = c.Write(r.Context(), websocket.MessageText, []byte(msg2))
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	bnWS := NewBinance(config.ExchangeConfig{
+		Enabled: true,
+		WSURL:   "ws" + strings.TrimPrefix(srv.URL, "http"),
+		Symbols: map[string]string{"ETH": "ETHUSDT"},
+	}, matrixWS)
+	bnWS.onFrameRead = func(ctx context.Context) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(40 * time.Millisecond):
+		}
+		mu.Lock()
+		beforeDispatchNs = append(beforeDispatchNs, time.Now().UnixNano())
+		mu.Unlock()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- bnWS.connect(ctx)
+	}()
+
+	var wsSnap1 shm.ShmBboMessage
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if snap, ok := matrixWS.ReadBBO(ExchangeBinance, SymbolETHPERP); ok && snap.BidPrice == 2000.10 {
+			wsSnap1 = snap
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if wsSnap1.FeederReceiptNs == 0 {
+		t.Fatal("timed out waiting for first Binance WS BBO with non-zero FeederReceiptNs")
+	}
+
+	mu.Lock()
+	sent1, dispatch1 := uint64(sentNs[0]), uint64(beforeDispatchNs[0])
+	mu.Unlock()
+	if wsSnap1.FeederReceiptNs < sent1 || wsSnap1.FeederReceiptNs >= dispatch1 {
+		t.Fatalf("frame 1 FeederReceiptNs=%d outside socket-read window [%d, %d)", wsSnap1.FeederReceiptNs, sent1, dispatch1)
+	}
+
+	close(sendSecond)
+	var wsSnap2 shm.ShmBboMessage
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if snap, ok := matrixWS.ReadBBO(ExchangeBinance, SymbolETHPERP); ok && snap.BidPrice == 2001.10 {
+			wsSnap2 = snap
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if wsSnap2.FeederReceiptNs == 0 {
+		t.Fatal("timed out waiting for second Binance WS BBO with non-zero FeederReceiptNs")
+	}
+
+	mu.Lock()
+	sent2, dispatch2 := uint64(sentNs[1]), uint64(beforeDispatchNs[1])
+	mu.Unlock()
+	if wsSnap2.FeederReceiptNs < sent2 || wsSnap2.FeederReceiptNs >= dispatch2 {
+		t.Fatalf("frame 2 FeederReceiptNs=%d outside socket-read window [%d, %d)", wsSnap2.FeederReceiptNs, sent2, dispatch2)
+	}
+	if wsSnap2.FeederReceiptNs <= wsSnap1.FeederReceiptNs {
+		t.Fatalf("expected strictly monotonic WS FeederReceiptNs: frame2=%d <= frame1=%d", wsSnap2.FeederReceiptNs, wsSnap1.FeederReceiptNs)
+	}
+
+	cancel()
+	<-done
 }

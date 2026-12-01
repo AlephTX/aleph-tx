@@ -3489,6 +3489,24 @@ impl ArcusMakerOms {
         })
     }
 
+    /// Whether a non-empty `order_id` conflicts with another live tracked order or with a live
+    /// or retired order bound in `UnifiedOms` to a different `client_id`.
+    fn has_order_id_conflict(
+        &self,
+        order_seq: u64,
+        client_id: &str,
+        order_id: Option<&str>,
+    ) -> bool {
+        let Some(oid) = order_id.filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        self.bindable_order_id(client_id, Some(oid)).is_none()
+            || self
+                .orders
+                .iter()
+                .any(|(&s, o)| s != order_seq && o.order_id.as_deref() == Some(oid))
+    }
+
     /// Whether `order_seq` has venue terminal evidence but no venue-reported fill total, so it
     /// is held for reconciliation (see the type docs).
     pub fn fill_total_unknown(&self, order_seq: u64) -> bool {
@@ -3660,13 +3678,21 @@ impl ArcusMakerOms {
         order_id: Option<String>,
         status: &str,
     ) {
+        let Some(cid) = self.orders.get(&order_seq).map(|o| o.client_id.clone()) else {
+            return;
+        };
+        let requested_oid = order_id.as_deref().filter(|oid| !oid.is_empty());
+        let oid_conflict = self.has_order_id_conflict(order_seq, &cid, requested_oid);
+        let bindable_oid = (!oid_conflict)
+            .then_some(requested_oid)
+            .flatten()
+            .map(str::to_owned);
+
         let Some(ord) = self.orders.get_mut(&order_seq) else {
             return;
         };
-        let cid = ord.client_id.clone();
-        let oms_order_id = order_id.clone();
-        if let Some(oid) = order_id {
-            ord.order_id = Some(oid);
+        if let Some(ref oid) = bindable_oid {
+            ord.order_id = Some(oid.clone());
         }
         let is_open_200 = http_status == 200
             && matches!(
@@ -3681,10 +3707,13 @@ impl ArcusMakerOms {
         } else if ord.state == MakerOrderState::PendingCreate {
             ord.state = MakerOrderState::GatewayAccepted202;
         }
+        if oid_conflict {
+            self.mark_reconcile_conflict(order_seq);
+        }
         if !self.unsynced.contains(&order_seq) {
-            // A receipt overwrites the order id, as the tracker does above.
-            let oid = self.bindable_order_id(&cid, oms_order_id.as_deref());
-            let _ = self.oms.on_gateway_accepted_202(&cid, oid);
+            let _ = self
+                .oms
+                .on_gateway_accepted_202(&cid, bindable_oid.as_deref());
             if is_open_200 {
                 let _ = self.oms_exchange_open(order_seq, None);
             }
@@ -3749,6 +3778,10 @@ impl ArcusMakerOms {
             self.record_terminal(order_seq, status, None, now_ms);
         }
         if matches!(outcome, CancelRpcOutcome::OrderNotFound)
+            && self
+                .orders
+                .get(&order_seq)
+                .is_some_and(|ord| ord.state == MakerOrderState::PendingCancel)
             && let Some(cid) = self.synced_client_id(order_seq)
         {
             let _ = self
@@ -3937,22 +3970,50 @@ impl ArcusMakerOms {
         direct: DirectLookup<'_>,
         in_open_orders: bool,
     ) -> ReconcileOrderAction {
-        let Some(ord) = self.orders.get_mut(&order_seq) else {
+        let Some(cid) = self.orders.get(&order_seq).map(|o| o.client_id.clone()) else {
             return ReconcileOrderAction::NoChange;
         };
         if let DirectLookup::Found(v) = direct {
-            if ord.order_id.is_none() {
+            let cid_consistent = v.client_id.as_deref().is_none_or(|vcid| vcid == cid);
+            let v_oid = (!v.order_id.is_empty()).then_some(v.order_id.as_str());
+            let oid_conflict = self.has_order_id_conflict(order_seq, &cid, v_oid);
+            if !cid_consistent || oid_conflict {
+                self.mark_reconcile_conflict(order_seq);
+                return ReconcileOrderAction::Unresolved {
+                    reason: if !cid_consistent {
+                        format!(
+                            "reconcile client_id mismatch: expected {cid}, got {:?}",
+                            v.client_id
+                        )
+                    } else {
+                        format!(
+                            "reconcile order_id {:?} conflicts with another order",
+                            v.order_id
+                        )
+                    },
+                };
+            }
+            if let Some(ord) = self.orders.get_mut(&order_seq)
+                && ord.order_id.is_none()
+            {
                 ord.order_id = Some(v.order_id.clone());
             }
-            let cid_consistent = v
-                .client_id
-                .as_deref()
-                .is_none_or(|cid| cid == ord.client_id);
-            if v.is_open() || is_known_intermediate_order_status(&v.status) {
+            if v.is_open() {
+                let oms_open_ok = self.oms_exchange_open(order_seq, v_oid);
+                if !oms_open_ok {
+                    self.mark_reconcile_conflict(order_seq);
+                    return ReconcileOrderAction::Unresolved {
+                        reason: format!(
+                            "UnifiedOms rejected open reconciliation for conflicting order_id {:?}",
+                            v.order_id
+                        ),
+                    };
+                }
+                let Some(ord) = self.orders.get_mut(&order_seq) else {
+                    return ReconcileOrderAction::NoChange;
+                };
                 // The venue has a documented record of the order: the evidence gap is closed.
                 ord.unresolved_evidence_rounds = 0;
-            }
-            if v.is_open() {
                 ord.was_ever_open = true;
                 if matches!(
                     ord.state,
@@ -3961,19 +4022,14 @@ impl ArcusMakerOms {
                     ord.state = MakerOrderState::Open;
                 }
                 let pending_cancel = ord.state == MakerOrderState::PendingCancel;
-                let _ = self.oms_exchange_open(order_seq, None);
-                if cid_consistent {
-                    self.reconcile_conflicts.remove(&order_seq);
-                }
+                self.reconcile_conflicts.remove(&order_seq);
                 if pending_cancel {
                     return ReconcileOrderAction::NeedsCancelRetry;
                 }
                 return ReconcileOrderAction::NoChange;
             }
             if v.is_terminal() {
-                if cid_consistent {
-                    self.reconcile_conflicts.remove(&order_seq);
-                }
+                self.reconcile_conflicts.remove(&order_seq);
                 return ReconcileOrderAction::Terminal {
                     status: v.status.to_ascii_lowercase(),
                     venue_filled_qty: v.filled_qty,
@@ -3983,9 +4039,10 @@ impl ArcusMakerOms {
                 // The venue has the order in a documented intermediate state (`ACK`,
                 // `CANCEL_PENDING`, ...): it exists, so it is neither open for a cancel retry
                 // nor proven gone.
-                if cid_consistent {
-                    self.reconcile_conflicts.remove(&order_seq);
+                if let Some(ord) = self.orders.get_mut(&order_seq) {
+                    ord.unresolved_evidence_rounds = 0;
                 }
+                self.reconcile_conflicts.remove(&order_seq);
                 return ReconcileOrderAction::NoChange;
             }
             return ReconcileOrderAction::Unresolved {
@@ -3993,6 +4050,22 @@ impl ArcusMakerOms {
             };
         }
         if in_open_orders {
+            let ord_oid = self.orders.get(&order_seq).and_then(|o| o.order_id.clone());
+            let oid_conflict = self.has_order_id_conflict(order_seq, &cid, ord_oid.as_deref());
+            let oms_open_ok =
+                !oid_conflict && self.oms_exchange_open(order_seq, ord_oid.as_deref());
+            if !oms_open_ok {
+                self.mark_reconcile_conflict(order_seq);
+                return ReconcileOrderAction::Unresolved {
+                    reason: format!(
+                        "conflicting order_id {:?} during open-orders reconciliation",
+                        ord_oid
+                    ),
+                };
+            }
+            let Some(ord) = self.orders.get_mut(&order_seq) else {
+                return ReconcileOrderAction::NoChange;
+            };
             ord.unresolved_evidence_rounds = 0;
             ord.was_ever_open = true;
             if matches!(
@@ -4002,13 +4075,15 @@ impl ArcusMakerOms {
                 ord.state = MakerOrderState::Open;
             }
             let pending_cancel = ord.state == MakerOrderState::PendingCancel;
-            let _ = self.oms_exchange_open(order_seq, None);
             self.reconcile_conflicts.remove(&order_seq);
             if pending_cancel {
                 return ReconcileOrderAction::NeedsCancelRetry;
             }
             return ReconcileOrderAction::NoChange;
         }
+        let Some(ord) = self.orders.get(&order_seq) else {
+            return ReconcileOrderAction::NoChange;
+        };
         if let Some(status) = ord.terminal_status.clone() {
             // The venue already reported this order terminal (WS or a `200` cancel body), so a
             // `/v1/order/{id}` 404 adds nothing. Keep the earlier status and the fill quantity it

@@ -171,6 +171,7 @@ struct Stats {
     stricter_unknown_total: u64,
     stricter_place_reject: u64,
     stricter_identity_conflict: u64,
+    order_not_found_non_pending_cancel: u64,
 }
 
 impl Stats {
@@ -186,6 +187,7 @@ impl Stats {
         self.stricter_unknown_total += other.stricter_unknown_total;
         self.stricter_place_reject += other.stricter_place_reject;
         self.stricter_identity_conflict += other.stricter_identity_conflict;
+        self.order_not_found_non_pending_cancel += other.order_not_found_non_pending_cancel;
     }
 }
 
@@ -577,6 +579,70 @@ impl Harness {
         }
     }
 
+    fn snapshot_conflicts_with_new(&self, seq: u64, snap: &VenueOrderSnapshot) -> bool {
+        self.new.get(seq).is_some_and(|ord| {
+            let cid_mismatch = snap
+                .client_id
+                .as_deref()
+                .is_some_and(|vc| vc != ord.client_id);
+            let oid_mismatch = !snap.order_id.is_empty()
+                && !matches!(
+                    self.new
+                        .lookup_order_identity(Some(&ord.client_id), Some(&snap.order_id)),
+                    OrderIdentityLookup::Matched(s) if s == seq
+                );
+            cid_mismatch || oid_mismatch
+        })
+    }
+
+    fn reconcile_conflicts_with_new(
+        &self,
+        seq: u64,
+        direct: &DirectLookup<'_>,
+        in_open: bool,
+    ) -> bool {
+        match direct {
+            DirectLookup::Found(v) => self.snapshot_conflicts_with_new(seq, v),
+            DirectLookup::Skipped | DirectLookup::NotFound if in_open => {
+                self.new.get(seq).is_some_and(|ord| {
+                    ord.order_id.as_deref().is_some_and(|oid| {
+                        !oid.is_empty()
+                            && !matches!(
+                                self.new
+                                    .lookup_order_identity(Some(&ord.client_id), Some(oid)),
+                                OrderIdentityLookup::Matched(s) if s == seq
+                            )
+                    })
+                })
+            }
+            DirectLookup::Skipped | DirectLookup::NotFound => false,
+        }
+    }
+
+    fn verify_conflicting_reconcile_snapshot(
+        &mut self,
+        seq: u64,
+        label: &str,
+        action: ReconcileOrderAction,
+        before: Option<(Option<String>, MakerOrderState, bool)>,
+    ) {
+        if !matches!(action, ReconcileOrderAction::Unresolved { .. }) {
+            self.fail(format!(
+                "conflicting {label} returned {action:?} instead of Unresolved"
+            ));
+        }
+        let after = self
+            .new
+            .get(seq)
+            .map(|o| (o.order_id.clone(), o.state, o.was_ever_open));
+        if before != after {
+            self.fail(format!("conflicting {label} mutated order snapshot"));
+        }
+        if !self.new.needs_reconciliation(seq) {
+            self.fail(format!("conflicting {label} cleared/missed conflict flag"));
+        }
+    }
+
     fn quarantined(&self, seq: u64) -> bool {
         self.quarantined.contains(&seq)
     }
@@ -915,13 +981,38 @@ impl Harness {
                     _ => self.gen_order(seq).map(|o| o.oid.clone()),
                 };
                 self.count("receipt", format!("seq={seq} {http} {oid:?} {status}"));
-                let o2 = oid.clone();
-                self.both(
-                    seq,
-                    "on_place_receipt",
-                    |l| l.on_place_receipt(seq, http, oid, status),
-                    |n| n.on_place_receipt(seq, http, o2, status),
-                );
+                let conflicts = self.new.get(seq).is_some_and(|ord| {
+                    oid.as_deref().is_some_and(|id| {
+                        !id.is_empty()
+                            && !matches!(
+                                self.new
+                                    .lookup_order_identity(Some(&ord.client_id), Some(id)),
+                                OrderIdentityLookup::Matched(s) if s == seq
+                            )
+                    })
+                });
+                if conflicts {
+                    self.stats.stricter_identity_conflict += 1;
+                    let prev_oid = self.new.get(seq).and_then(|o| o.order_id.clone());
+                    self.new.on_place_receipt(seq, http, oid, status);
+                    if self.new.get(seq).and_then(|o| o.order_id.clone()) != prev_oid {
+                        self.fail("conflicting on_place_receipt overwrote order_id");
+                    }
+                    if !self.new.needs_reconciliation(seq) {
+                        self.fail("conflicting on_place_receipt did not flag reconciliation");
+                    }
+                    if !self.quarantined(seq) {
+                        self.legacy.on_place_receipt(seq, http, None, status);
+                    }
+                } else {
+                    let o2 = oid.clone();
+                    self.both(
+                        seq,
+                        "on_place_receipt",
+                        |l| l.on_place_receipt(seq, http, oid, status),
+                        |n| n.on_place_receipt(seq, http, o2, status),
+                    );
+                }
             }
             20..=22 => {
                 self.count("place_rejected", format!("seq={seq}"));
@@ -1007,6 +1098,14 @@ impl Harness {
                     },
                 };
                 self.count("cancel_response", format!("seq={seq} {outcome:?}"));
+                if matches!(outcome, CancelRpcOutcome::OrderNotFound)
+                    && self
+                        .new
+                        .get(seq)
+                        .is_some_and(|o| o.state != MakerOrderState::PendingCancel)
+                {
+                    self.stats.order_not_found_non_pending_cancel += 1;
+                }
                 let o2 = outcome.clone();
                 self.both(
                     seq,
@@ -1042,9 +1141,18 @@ impl Harness {
                 );
             }
             74..=80 => {
-                let snap = self.snapshot(rng, seq);
+                let mut snap = self.snapshot(rng, seq);
                 let kind = rng.below(3);
                 let in_open = rng.chance(30);
+                if kind == 2 && self.orders.len() > 1 && rng.chance(25) {
+                    let other = &self.orders[rng.below(self.orders.len() as u64) as usize];
+                    snap.order_id = other.oid.clone();
+                    if rng.chance(30) {
+                        snap.client_id = Some(other.cid.clone());
+                    } else if rng.chance(20) {
+                        snap.client_id = None;
+                    }
+                }
                 self.count(
                     "evaluate_reconciliation",
                     format!("seq={seq} kind={kind} in_open={in_open} {snap:?}"),
@@ -1054,12 +1162,28 @@ impl Harness {
                     1 => DirectLookup::NotFound,
                     _ => DirectLookup::Found(&snap),
                 };
-                self.both(
-                    seq,
-                    "evaluate_reconciliation",
-                    |l| l.evaluate_reconciliation(seq, direct, in_open),
-                    |n| n.evaluate_reconciliation(seq, direct, in_open),
-                );
+                let direct_conflict = self.reconcile_conflicts_with_new(seq, &direct, in_open);
+                if direct_conflict {
+                    self.stats.stricter_identity_conflict += 1;
+                    let before = self
+                        .new
+                        .get(seq)
+                        .map(|o| (o.order_id.clone(), o.state, o.was_ever_open));
+                    let action = self.new.evaluate_reconciliation(seq, direct, in_open);
+                    let label = if matches!(direct, DirectLookup::Found(_)) {
+                        "DirectLookup::Found"
+                    } else {
+                        "in_open_orders"
+                    };
+                    self.verify_conflicting_reconcile_snapshot(seq, label, action, before);
+                } else {
+                    self.both(
+                        seq,
+                        "evaluate_reconciliation",
+                        |l| l.evaluate_reconciliation(seq, direct, in_open),
+                        |n| n.evaluate_reconciliation(seq, direct, in_open),
+                    );
+                }
             }
             81..=83 => {
                 let snap = self.snapshot(rng, seq);
@@ -1073,12 +1197,27 @@ impl Harness {
                 } else {
                     HistoryLookup::NotFound
                 };
-                self.both(
-                    seq,
-                    "evaluate_history",
-                    |l| l.evaluate_history(seq, lookup),
-                    |n| n.evaluate_history(seq, lookup),
-                );
+                if found && self.snapshot_conflicts_with_new(seq, &snap) {
+                    self.stats.stricter_identity_conflict += 1;
+                    let before = self
+                        .new
+                        .get(seq)
+                        .map(|o| (o.order_id.clone(), o.state, o.was_ever_open));
+                    let action = self.new.evaluate_history(seq, lookup);
+                    self.verify_conflicting_reconcile_snapshot(
+                        seq,
+                        "HistoryLookup::Found",
+                        action,
+                        before,
+                    );
+                } else {
+                    self.both(
+                        seq,
+                        "evaluate_history",
+                        |l| l.evaluate_history(seq, lookup),
+                        |n| n.evaluate_history(seq, lookup),
+                    );
+                }
             }
             84..=85 => {
                 self.count("reconcile_no_change", format!("seq={seq}"));
@@ -1253,6 +1392,8 @@ fn arcus_maker_oms_matches_legacy_tracker_on_random_sequences() {
     assert!(total.duplicate_fills > 1_000, "{total:?}");
     assert!(total.unmatched_fills > 1_000, "{total:?}");
     assert!(total.stricter_unknown_total > 0, "{total:?}");
+    assert!(total.stricter_identity_conflict > 0, "{total:?}");
+    assert!(total.order_not_found_non_pending_cancel > 0, "{total:?}");
 }
 
 #[test]
@@ -1403,4 +1544,209 @@ fn terminal_without_fill_total_is_held_until_a_lookup_reports_it() {
     );
     assert!(new.is_empty());
     assert_eq!(new.total_reserved_qty(), Decimal::ZERO);
+}
+
+#[test]
+fn on_place_receipt_conflicting_order_id_preserves_local_id_and_flags_reconciliation() {
+    let mut oms = ArcusMakerOms::new();
+    let cid_a = format_arcus_client_id(1, 10).unwrap();
+    let cid_b = format_arcus_client_id(1, 11).unwrap();
+    let cid_c = format_arcus_client_id(1, 12).unwrap();
+
+    oms.on_place_submit(
+        10,
+        OrderSide::Buy,
+        cid_a.clone(),
+        cid_a.clone(),
+        100.0,
+        1.0,
+        1_000,
+    );
+    oms.on_place_receipt(10, 200, Some("ord-A".to_owned()), "OPEN");
+    oms.on_place_submit(
+        11,
+        OrderSide::Sell,
+        cid_b.clone(),
+        cid_b.clone(),
+        100.1,
+        2.0,
+        1_010,
+    );
+
+    // Live conflict on 202 receipt: ord-A belongs to order 10.
+    oms.on_place_receipt(11, 202, Some("ord-A".to_owned()), "ACK");
+    let ord_b = oms.get(11).unwrap();
+    assert_eq!(ord_b.order_id, None);
+    assert_eq!(ord_b.state, MakerOrderState::GatewayAccepted202);
+    assert!(oms.needs_reconciliation(11));
+    assert_eq!(oms.due_reconcile_seqs(1_020, true), vec![11]);
+    assert_eq!(oms.find_seq(Some(&cid_a), Some("ord-A")), Some(10));
+
+    // Live conflict on 200 OPEN receipt when order 12 already has its own order_id keeps ord-C.
+    oms.on_place_submit(
+        12,
+        OrderSide::Buy,
+        cid_c.clone(),
+        cid_c.clone(),
+        99.9,
+        1.0,
+        1_020,
+    );
+    oms.on_place_receipt(12, 202, Some("ord-C".to_owned()), "ACK");
+    oms.on_place_receipt(12, 200, Some("ord-A".to_owned()), "OPEN");
+    let ord_c = oms.get(12).unwrap();
+    assert_eq!(ord_c.order_id.as_deref(), Some("ord-C"));
+    assert_eq!(ord_c.state, MakerOrderState::Open);
+    assert!(oms.needs_reconciliation(12));
+
+    // Retire order 10 cleanly, then send ord-A in a receipt for order 11 (retired conflict).
+    assert!(
+        oms.on_trade_fill_observed("15:ord-A:t1", Some(&cid_a), Some("ord-A"), 1.0)
+            .is_some()
+    );
+    oms.on_place_receipt(11, 200, Some("ord-A".to_owned()), "OPEN");
+    let ord_b = oms.get(11).unwrap();
+    assert_eq!(ord_b.order_id, None);
+    assert_eq!(ord_b.state, MakerOrderState::Open);
+    assert!(oms.needs_reconciliation(11));
+}
+
+#[test]
+fn evaluate_reconciliation_conflicting_order_id_refuses_mutation_and_keeps_conflict_flag() {
+    let mut oms = ArcusMakerOms::new();
+    let cid_a = format_arcus_client_id(1, 20).unwrap();
+    let cid_b = format_arcus_client_id(1, 21).unwrap();
+
+    oms.on_place_submit(
+        20,
+        OrderSide::Buy,
+        cid_a.clone(),
+        cid_a.clone(),
+        100.0,
+        1.0,
+        1_000,
+    );
+    oms.on_place_receipt(20, 200, Some("ord-A".to_owned()), "OPEN");
+
+    oms.on_place_submit(
+        21,
+        OrderSide::Sell,
+        cid_b.clone(),
+        cid_b.clone(),
+        100.1,
+        2.0,
+        1_010,
+    );
+    oms.on_place_receipt(21, 202, None, "ACK");
+
+    // cid_consistent is true (client_id matches B), but order_id belongs to A (live).
+    for status in ["OPEN", "CANCELED", "ACK"] {
+        let snap = VenueOrderSnapshot {
+            order_id: "ord-A".to_owned(),
+            client_id: Some(cid_b.clone()),
+            status: status.to_owned(),
+            remaining_qty: 2.0,
+            filled_qty: Some(0.0),
+        };
+        assert!(matches!(
+            oms.evaluate_reconciliation(21, DirectLookup::Found(&snap), status == "OPEN"),
+            ReconcileOrderAction::Unresolved { .. }
+        ));
+        let ord_b = oms.get(21).unwrap();
+        assert_eq!(ord_b.order_id, None);
+        assert_eq!(ord_b.state, MakerOrderState::GatewayAccepted202);
+        assert!(oms.needs_reconciliation(21));
+    }
+
+    // Retire order 20 and verify DirectLookup::Found with retired ord-A still keeps conflict flag.
+    assert!(
+        oms.on_trade_fill_observed("15:ord-A:t1", Some(&cid_a), Some("ord-A"), 1.0)
+            .is_some()
+    );
+    let retired_snap = VenueOrderSnapshot {
+        order_id: "ord-A".to_owned(),
+        client_id: Some(cid_b.clone()),
+        status: "OPEN".to_owned(),
+        remaining_qty: 2.0,
+        filled_qty: Some(0.0),
+    };
+    assert!(matches!(
+        oms.evaluate_reconciliation(21, DirectLookup::Found(&retired_snap), true),
+        ReconcileOrderAction::Unresolved { .. }
+    ));
+    assert_eq!(oms.get(21).unwrap().order_id, None);
+    assert_eq!(
+        oms.get(21).unwrap().state,
+        MakerOrderState::GatewayAccepted202
+    );
+    assert!(oms.needs_reconciliation(21));
+
+    // Also verify DirectLookup::Skipped + in_open_orders = true catches a conflicting order_id set via set_order_id.
+    oms.set_order_id(21, "ord-A");
+    assert!(matches!(
+        oms.evaluate_reconciliation(21, DirectLookup::Skipped, true),
+        ReconcileOrderAction::Unresolved { .. }
+    ));
+    assert_eq!(
+        oms.get(21).unwrap().state,
+        MakerOrderState::GatewayAccepted202
+    );
+    assert!(oms.needs_reconciliation(21));
+
+    // Genuine non-conflicting snapshot for B resolves normally and clears reconcile_conflicts.
+    let valid_snap = VenueOrderSnapshot {
+        order_id: "ord-B".to_owned(),
+        client_id: Some(cid_b),
+        status: "OPEN".to_owned(),
+        remaining_qty: 2.0,
+        filled_qty: Some(0.0),
+    };
+    assert_eq!(
+        oms.evaluate_reconciliation(21, DirectLookup::Found(&valid_snap), true),
+        ReconcileOrderAction::NoChange
+    );
+    assert_eq!(oms.get(21).unwrap().state, MakerOrderState::Open);
+    assert!(!oms.needs_reconciliation(21));
+}
+
+#[test]
+fn on_cancel_response_order_not_found_from_open_and_202_aligns_with_oms() {
+    let mut oms = ArcusMakerOms::new();
+
+    // 1. From PendingCreate
+    let cid_1 = format_arcus_client_id(1, 30).unwrap();
+    oms.on_place_submit(30, OrderSide::Buy, cid_1.clone(), cid_1, 100.0, 1.0, 1_000);
+    oms.on_cancel_response(30, &CancelRpcOutcome::OrderNotFound, 1_010);
+    assert_eq!(oms.get(30).unwrap().state, MakerOrderState::PendingCreate);
+    assert_eq!(oms.reserved_qty(30), Some(Decimal::ONE));
+
+    // 2. From GatewayAccepted202
+    let cid_2 = format_arcus_client_id(1, 31).unwrap();
+    oms.on_place_submit(31, OrderSide::Buy, cid_2.clone(), cid_2, 100.0, 1.5, 1_020);
+    oms.on_place_receipt(31, 202, Some("ord-31".to_owned()), "ACK");
+    assert_eq!(
+        oms.get(31).unwrap().state,
+        MakerOrderState::GatewayAccepted202
+    );
+    oms.on_cancel_response(31, &CancelRpcOutcome::OrderNotFound, 1_030);
+    assert_eq!(
+        oms.get(31).unwrap().state,
+        MakerOrderState::GatewayAccepted202
+    );
+    assert_eq!(oms.reserved_qty(31), Some(Decimal::new(15, 1)));
+
+    // 3. From Open
+    let cid_3 = format_arcus_client_id(1, 32).unwrap();
+    oms.on_place_submit(32, OrderSide::Sell, cid_3.clone(), cid_3, 100.2, 2.0, 1_040);
+    oms.on_place_receipt(32, 200, Some("ord-32".to_owned()), "OPEN");
+    assert_eq!(oms.get(32).unwrap().state, MakerOrderState::Open);
+    oms.on_cancel_response(32, &CancelRpcOutcome::OrderNotFound, 1_050);
+    assert_eq!(oms.get(32).unwrap().state, MakerOrderState::Open);
+    assert_eq!(oms.reserved_qty(32), Some(Decimal::TWO));
+
+    // 4. From PendingCancel -> accepted cleanly by UnifiedOms, stays PendingCancel.
+    oms.request_cancel(32, 1_060);
+    oms.on_cancel_response(32, &CancelRpcOutcome::OrderNotFound, 1_070);
+    assert_eq!(oms.get(32).unwrap().state, MakerOrderState::PendingCancel);
+    assert_eq!(oms.reserved_qty(32), Some(Decimal::TWO));
 }

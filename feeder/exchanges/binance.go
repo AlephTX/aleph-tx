@@ -23,6 +23,8 @@ type Binance struct {
 	cfg    config.ExchangeConfig
 	matrix *shm.Matrix
 	symMap map[string]uint16 // "ETHUSDT" → 1002, "BTCUSDT" → 1001
+	// Optional hook invoked after reading a socket frame and stamping receivedAt (tests only).
+	onFrameRead func(context.Context)
 }
 
 func NewBinance(cfg config.ExchangeConfig, matrix *shm.Matrix) *Binance {
@@ -559,13 +561,25 @@ func (b *Binance) connect(ctx context.Context) error {
 		if _, err := frameBuf.ReadFrom(r); err != nil {
 			return err
 		}
-		if err := b.processMessage(frameBuf.Bytes(), time.Now().UnixMilli(), lastUpdateID); err != nil {
+		// Stamp FeederReceiptNs immediately upon reading the socket frame,
+		// before optional test hooks or JSON parse/dispatch.
+		receivedAt := time.Now()
+		if b.onFrameRead != nil {
+			b.onFrameRead(ctx)
+		}
+		if err := b.processMessageAt(frameBuf.Bytes(), receivedAt, lastUpdateID); err != nil {
 			return err
 		}
 	}
 }
 
 func (b *Binance) processMessage(data []byte, nowMs int64, lastUpdateID map[uint16]uint64) error {
+	return b.processMessageAt(data, time.UnixMilli(nowMs), lastUpdateID)
+}
+
+func (b *Binance) processMessageAt(data []byte, receivedAt time.Time, lastUpdateID map[uint16]uint64) error {
+	nowMs := receivedAt.UnixMilli()
+	receiptNs := receiptNsFromTime(receivedAt)
 	ticker, matched, err := parseBinanceBookTicker(data)
 	if err != nil {
 		log.Printf("binance: failed to parse bookTicker: %v", err)
@@ -629,7 +643,7 @@ func (b *Binance) processMessage(data []byte, nowMs int64, lastUpdateID map[uint
 
 	tsNs := uint64(ticker.TradeTime) * 1_000_000
 	if b.matrix != nil {
-		b.matrix.WriteBBO(ExchangeBinance, symID, tsNs, bidPx, bidSz, askPx, askSz)
+		b.matrix.WriteBBOWithReceipt(ExchangeBinance, symID, tsNs, receiptNs, bidPx, bidSz, askPx, askSz)
 	}
 	lastUpdateID[symID] = ticker.UpdateID
 	return nil

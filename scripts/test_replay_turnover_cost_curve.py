@@ -386,7 +386,7 @@ class CostCurveTests(unittest.TestCase):
         self.assertEqual(Decimal(d["all_in_cost_per_million_target_50m_30d_pace"]), Decimal("301.44"))
 
     def test_capability_snapshot_version_matches_rust_source(self):
-        self.assertEqual(VENUE_CAPABILITY_SNAPSHOT_VERSION, "2026-11-22.v2")
+        self.assertEqual(VENUE_CAPABILITY_SNAPSHOT_VERSION, "2026-12-01.v1")
 
 
 if __name__ == "__main__":

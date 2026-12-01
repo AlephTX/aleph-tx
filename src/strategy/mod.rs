@@ -7,7 +7,9 @@ pub mod cross_sectional;
 pub mod cross_venue;
 pub mod cross_venue_router;
 pub mod defense_fsm;
+#[cfg(feature = "experimental-strategies")]
 pub mod directional_alpha;
+#[cfg(feature = "experimental-strategies")]
 pub mod funding_basis_carry;
 pub mod glft;
 pub mod hybrid_exit;
@@ -29,8 +31,10 @@ mod replay_queue_depth;
 pub mod scan_gates;
 pub mod slow_band;
 pub mod slow_cascade;
+#[cfg(feature = "experimental-strategies")]
 pub mod stat_arb;
 pub mod tail_risk;
+#[cfg(feature = "experimental-strategies")]
 pub mod track_coordinator;
 pub mod track_shadow;
 pub mod venue_guards;

@@ -766,7 +766,7 @@ fn lighter_domains_do_not_share_market_ids_or_disconnects() {
     );
     assert!(matches!(
         registry.get("lighter_robinhood").unwrap().order_support,
-        crate::venues::OrderSupport::ReadOnly
+        crate::venues::OrderSupport::ExistingGateway
     ));
 }
 

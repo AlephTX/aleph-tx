@@ -187,10 +187,13 @@ def export_window(
             row["overlap_ms"] = t1 - t0
             rows.append(row)
             continue
-        declared_end_ms = min(t1, t0 + m2.TEN_HOURS_MS)
         warmup_ms = int(m2.DEFAULT_WARMUP_MS)
         drain_ms = int(m2.DEFAULT_TERMINAL_DRAIN_MS)
+        target_span_ms = warmup_ms + m2.TEN_HOURS_MS + drain_ms
+        declared_end_ms = min(t1, t0 + target_span_ms)
         active_quoting_ms = max(0, declared_end_ms - t0 - warmup_ms - drain_ms)
+        covers_full_10h_active = active_quoting_ms >= m2.TEN_HOURS_MS
+        status = "exported" if covers_full_10h_active else "exported_diagnostic_short"
         stem = f"{camp['window']}_{sym}"
         tape_path = out_dir / f"{stem}.jsonl"
         profile_path = out_dir / f"{stem}.toml"
@@ -207,7 +210,7 @@ def export_window(
         profile_path.write_text(profile, encoding="utf-8")
         row.update(
             {
-                "status": "exported",
+                "status": status,
                 "tape": tape_path.name,
                 "profile": profile_path.name,
                 "events": n_events,
@@ -215,6 +218,7 @@ def export_window(
                 "declared_end_ms": declared_end_ms,
                 "overlap_end_ms": t1,
                 "input_covers_10h": t1 - t0 >= m2.TEN_HOURS_MS,
+                "covers_full_10h_active": covers_full_10h_active,
                 "warmup_secs": warmup_ms / 1000.0,
                 "drain_secs": drain_ms / 1000.0,
                 "active_quoting_secs": active_quoting_ms / 1000.0,
@@ -258,7 +262,18 @@ def run_export(args: argparse.Namespace) -> int:
     rows: list[dict[str, Any]] = []
     for camp in camps:
         rows.extend(export_window(con, args.lakehouse, camp, symbols, out_dir, base))
-        print(json.dumps({"window": camp["window"], "exported": sum(r["window"] == camp["window"] and r["status"] == "exported" for r in rows)}), flush=True)
+        print(
+            json.dumps(
+                {
+                    "window": camp["window"],
+                    "exported": sum(r["window"] == camp["window"] and r["status"] == "exported" for r in rows),
+                    "diagnostic_short": sum(
+                        r["window"] == camp["window"] and r["status"] == "exported_diagnostic_short" for r in rows
+                    ),
+                }
+            ),
+            flush=True,
+        )
     manifest = {
         "schema": 1,
         "base_profile": str(args.base_profile),
@@ -268,7 +283,18 @@ def run_export(args: argparse.Namespace) -> int:
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     n_ok = sum(r["status"] == "exported" for r in rows)
-    print(json.dumps({"status": "ok", "tapes": n_ok, "skipped": len(rows) - n_ok, "manifest": str(out_dir / "manifest.json")}))
+    n_short = sum(r["status"] == "exported_diagnostic_short" for r in rows)
+    print(
+        json.dumps(
+            {
+                "status": "ok",
+                "tapes": n_ok,
+                "diagnostic_short": n_short,
+                "skipped": len(rows) - n_ok - n_short,
+                "manifest": str(out_dir / "manifest.json"),
+            }
+        )
+    )
     return 0
 
 
@@ -292,19 +318,37 @@ def replay_report(binary: Path, profile: Path, tape: Path, strict_through_prob: 
     return report
 
 
-def _strict_equal(a: Any, b: Any) -> bool:
+def _validate_float_atol(float_atol: float) -> float:
+    atol = float(float_atol)
+    if not math.isfinite(atol) or atol < 0.0:
+        raise ValueError(f"float_atol must be finite and >= 0, got {float_atol!r}")
+    return atol
+
+
+def _strict_equal(a: Any, b: Any, *, float_atol: float = 0.0) -> bool:
     """Strict structural equality treating `bool` as distinct from `int`/`float`."""
     if isinstance(a, bool) or isinstance(b, bool):
         return isinstance(a, bool) and isinstance(b, bool) and a is b
     if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(_strict_equal(a[k], b[k]) for k in a)
+        return a.keys() == b.keys() and all(_strict_equal(a[k], b[k], float_atol=float_atol) for k in a)
     if isinstance(a, list) and isinstance(b, list):
-        return len(a) == len(b) and all(_strict_equal(x, y) for x, y in zip(a, b))
-    return a == b
+        return len(a) == len(b) and all(_strict_equal(x, y, float_atol=float_atol) for x, y in zip(a, b))
+    if a == b:
+        return True
+    if (
+        float_atol > 0.0
+        and isinstance(a, (int, float))
+        and isinstance(b, (int, float))
+        and (isinstance(a, float) or isinstance(b, float))
+    ):
+        fa, fb = float(a), float(b)
+        return math.isfinite(fa) and math.isfinite(fb) and abs(fa - fb) <= float_atol
+    return False
 
 
-def diff_reports(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
+def diff_reports(a: dict[str, Any], b: dict[str, Any], *, float_atol: float = 0.0) -> dict[str, Any]:
     """Fields whose values differ, distinguishing missing keys from None and bool from int/float."""
+    atol = _validate_float_atol(float_atol)
     out: dict[str, Any] = {}
     for key in sorted(set(a) | set(b)):
         in_a = key in a
@@ -318,7 +362,7 @@ def diff_reports(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
             out[key] = entry
             continue
         va, vb = a[key], b[key]
-        if _strict_equal(va, vb):
+        if _strict_equal(va, vb, float_atol=atol):
             continue
         entry = {"baseline": va, "candidate": vb}
         if (
@@ -334,13 +378,41 @@ def diff_reports(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _should_compare_row(row: dict[str, Any], *, include_short_diagnostics: bool) -> tuple[bool, bool]:
+    """Return (should_run, skipped_as_short_diagnostic) for a manifest row."""
+    status = row.get("status")
+    if status == "exported":
+        is_short = (
+            row.get("covers_full_10h_active") is False
+            or row.get("input_covers_10h") is False
+            or ("active_quoting_secs" in row and float(row["active_quoting_secs"]) < m2.TEN_HOURS_MS / 1000.0)
+        )
+        if is_short and not include_short_diagnostics:
+            return False, True
+        return True, False
+    if status == "exported_diagnostic_short":
+        return (True, False) if include_short_diagnostics else (False, True)
+    return False, False
+
+
 def run_compare(args: argparse.Namespace) -> int:
     tape_dir: Path = args.tape_dir
     manifest = json.loads((tape_dir / "manifest.json").read_text(encoding="utf-8"))
     allow_profile_override = bool(getattr(args, "allow_profile_override", False))
+    include_short_diagnostics = bool(getattr(args, "include_short_diagnostics", False))
+    try:
+        float_atol = _validate_float_atol(getattr(args, "float_atol", 0.0))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     results: list[dict[str, Any]] = []
+    skipped_short_diagnostics = 0
     for row in manifest["rows"]:
-        if row["status"] != "exported":
+        should_run, skipped_short = _should_compare_row(
+            row, include_short_diagnostics=include_short_diagnostics
+        )
+        if not should_run:
+            if skipped_short:
+                skipped_short_diagnostics += 1
             continue
         tape, profile = tape_dir / row["tape"], tape_dir / row["profile"]
         if hashlib.sha256(tape.read_bytes()).hexdigest() != row["tape_sha256"]:
@@ -356,7 +428,7 @@ def run_compare(args: argparse.Namespace) -> int:
         for prob in args.strict_through_prob:
             base, base_stdout_sha = replay_report_with_stdout(args.baseline, profile, tape, prob)
             cand, cand_stdout_sha = replay_report_with_stdout(args.candidate, profile, tape, prob)
-            diff = diff_reports(base, cand)
+            diff = diff_reports(base, cand, float_atol=float_atol)
             stdout_byte_identical = base_stdout_sha == cand_stdout_sha
             res_row: dict[str, Any] = {
                 "window": row["window"],
@@ -382,6 +454,9 @@ def run_compare(args: argparse.Namespace) -> int:
         "baseline": str(args.baseline),
         "candidate": str(args.candidate),
         "allow_profile_override": allow_profile_override,
+        "include_short_diagnostics": include_short_diagnostics,
+        "float_atol": float_atol,
+        "skipped_short_diagnostics": skipped_short_diagnostics,
         "runs": len(results),
         "identical": n_same,
         "different": len(results) - n_same,
@@ -418,6 +493,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--allow-profile-override",
         action="store_true",
         help="Allow profile SHA-256 mismatch against manifest.json and record expected vs actual hashes.",
+    )
+    cmp_.add_argument(
+        "--include-short-diagnostics",
+        action="store_true",
+        help="Include exported_diagnostic_short / sub-10h-active windows instead of filtering to full 10h windows.",
+    )
+    cmp_.add_argument(
+        "--float-atol",
+        type=float,
+        default=0.0,
+        help="Absolute tolerance for float comparisons in diff_reports (default: 0.0 exact equality).",
     )
 
     args = ap.parse_args(argv)

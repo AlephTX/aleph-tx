@@ -556,3 +556,178 @@ func TestHyperliquidHardenedValidationTableDriven(t *testing.T) {
 		})
 	}
 }
+
+func TestHyperliquidStampsSocketReceiptNsBeforeDispatch(t *testing.T) {
+	if got := receiptNsFromTime(time.Time{}); got != 0 {
+		t.Fatalf("receiptNsFromTime(zero) = %d, want 0", got)
+	}
+	if got := receiptNsFromTime(time.Unix(0, 0)); got != 0 {
+		t.Fatalf("receiptNsFromTime(epoch) = %d, want 0", got)
+	}
+
+	tmp := t.TempDir()
+	t.Setenv("ALEPH_SHM_DIR", tmp)
+	matrix, err := shm.NewMatrix("hl-receipt-ns")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer matrix.Close()
+
+	withTestSymbolRegistry(t, map[string]uint16{"NVDA": 1003})
+	hl := NewHyperliquidWithDepth(config.ExchangeConfig{
+		Enabled:    true,
+		WSURL:      "wss://api.hyperliquid.xyz/ws",
+		Symbols:    map[string]string{"NVDA": "xyz:NVDA"},
+		FastBook:   true,
+		BBOChannel: true,
+	}, matrix, nil)
+
+	// 1. Direct unit check: both l2Book and bbo paths preserve sub-ms receipt nanoseconds.
+	lastBbo := make(map[hlTarget]int64)
+	lastDepth := make(map[hlTarget]int64)
+	l2Recv := time.Unix(1_794_712_726, 123_456_789)
+	l2Frame := buildHyperliquidL2BenchmarkPayload(5, l2Recv.UnixMilli()-500)
+	if err := hl.handleMessageWithDepth(l2Frame, l2Recv, lastBbo, lastDepth); err != nil {
+		t.Fatal(err)
+	}
+	snap1, ok := matrix.ReadBBO(ExchangeTradeXYZ, 1003)
+	if !ok || snap1.FeederReceiptNs != uint64(l2Recv.UnixNano()) {
+		t.Fatalf("l2Book FeederReceiptNs=%d want=%d (ok=%v)", snap1.FeederReceiptNs, l2Recv.UnixNano(), ok)
+	}
+
+	bboRecv := time.Unix(1_794_712_726, 987_654_321)
+	bboFrame := []byte(fmt.Sprintf(
+		`{"channel":"bbo","data":{"coin":"xyz:NVDA","time":%d,"bbo":[{"px":"145.03","sz":"3.1","n":1},{"px":"145.08","sz":"2.7","n":1}]}}`,
+		l2Recv.UnixMilli()-400,
+	))
+	if err := hl.handleMessageWithDepth(bboFrame, bboRecv, lastBbo, lastDepth); err != nil {
+		t.Fatal(err)
+	}
+	snap2, ok := matrix.ReadBBO(ExchangeTradeXYZ, 1003)
+	if !ok || snap2.FeederReceiptNs != uint64(bboRecv.UnixNano()) {
+		t.Fatalf("bbo FeederReceiptNs=%d want=%d (ok=%v)", snap2.FeederReceiptNs, bboRecv.UnixNano(), ok)
+	}
+	if snap2.FeederReceiptNs <= snap1.FeederReceiptNs {
+		t.Fatalf("expected monotonic FeederReceiptNs: snap2=%d <= snap1=%d", snap2.FeederReceiptNs, snap1.FeederReceiptNs)
+	}
+
+	// 2. End-to-end WS check: dispatch stall after socket read must not delay FeederReceiptNs.
+	matrixWS, err := shm.NewMatrix("hl-receipt-ws")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer matrixWS.Close()
+
+	var mu sync.Mutex
+	var sentNs []int64
+	var beforeDispatchNs []int64
+	sendSecond := make(chan struct{})
+
+	tsMs := time.Now().UnixMilli()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		for range 2 {
+			var sub map[string]any
+			if wsjson.Read(r.Context(), c, &sub) != nil {
+				return
+			}
+		}
+
+		mu.Lock()
+		sentNs = append(sentNs, time.Now().UnixNano())
+		mu.Unlock()
+		_ = c.Write(r.Context(), websocket.MessageText, buildHyperliquidL2BenchmarkPayload(5, tsMs))
+
+		select {
+		case <-r.Context().Done():
+			return
+		case <-sendSecond:
+		}
+
+		mu.Lock()
+		sentNs = append(sentNs, time.Now().UnixNano())
+		mu.Unlock()
+		_ = c.Write(r.Context(), websocket.MessageText, []byte(fmt.Sprintf(
+			`{"channel":"bbo","data":{"coin":"xyz:NVDA","time":%d,"bbo":[{"px":"145.03","sz":"3.1","n":1},{"px":"145.08","sz":"2.7","n":1}]}}`,
+			tsMs+50,
+		)))
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	hlWS := NewHyperliquidWithDepth(config.ExchangeConfig{
+		Enabled:    true,
+		WSURL:      "ws" + strings.TrimPrefix(srv.URL, "http"),
+		Symbols:    map[string]string{"NVDA": "xyz:NVDA"},
+		FastBook:   true,
+		BBOChannel: true,
+	}, matrixWS, nil)
+	hlWS.onFrameRead = func(ctx context.Context) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(40 * time.Millisecond):
+		}
+		mu.Lock()
+		beforeDispatchNs = append(beforeDispatchNs, time.Now().UnixNano())
+		mu.Unlock()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- hlWS.connect(ctx, make(map[hlTarget]int64), make(map[hlTarget]int64))
+	}()
+
+	var wsSnap1 shm.ShmBboMessage
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if snap, ok := matrixWS.ReadBBO(ExchangeTradeXYZ, 1003); ok && snap.BidPrice == 145.00 {
+			wsSnap1 = snap
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if wsSnap1.FeederReceiptNs == 0 {
+		t.Fatal("timed out waiting for first HL WS BBO with non-zero FeederReceiptNs")
+	}
+
+	mu.Lock()
+	sent1, dispatch1 := uint64(sentNs[0]), uint64(beforeDispatchNs[0])
+	mu.Unlock()
+	if wsSnap1.FeederReceiptNs < sent1 || wsSnap1.FeederReceiptNs >= dispatch1 {
+		t.Fatalf("frame 1 FeederReceiptNs=%d outside socket-read window [%d, %d)", wsSnap1.FeederReceiptNs, sent1, dispatch1)
+	}
+
+	close(sendSecond)
+	var wsSnap2 shm.ShmBboMessage
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if snap, ok := matrixWS.ReadBBO(ExchangeTradeXYZ, 1003); ok && snap.BidPrice == 145.03 {
+			wsSnap2 = snap
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if wsSnap2.FeederReceiptNs == 0 {
+		t.Fatal("timed out waiting for second HL WS BBO with non-zero FeederReceiptNs")
+	}
+
+	mu.Lock()
+	sent2, dispatch2 := uint64(sentNs[1]), uint64(beforeDispatchNs[1])
+	mu.Unlock()
+	if wsSnap2.FeederReceiptNs < sent2 || wsSnap2.FeederReceiptNs >= dispatch2 {
+		t.Fatalf("frame 2 FeederReceiptNs=%d outside socket-read window [%d, %d)", wsSnap2.FeederReceiptNs, sent2, dispatch2)
+	}
+	if wsSnap2.FeederReceiptNs <= wsSnap1.FeederReceiptNs {
+		t.Fatalf("expected strictly monotonic WS FeederReceiptNs: frame2=%d <= frame1=%d", wsSnap2.FeederReceiptNs, wsSnap1.FeederReceiptNs)
+	}
+
+	cancel()
+	<-done
+}

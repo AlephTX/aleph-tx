@@ -3,9 +3,16 @@
 //! Risk-reducing exits, emergency hedges, and cancels are strictly exempt from all caps,
 //! cooldowns, and halts so open exposure can always be flattened.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Classification of an order intent for per-venue budget admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +143,509 @@ impl BudgetDecision {
     pub fn is_halted(self) -> bool {
         matches!(self, Self::BlockedHalted { .. })
     }
+
+    const fn severity_rank(self) -> u8 {
+        match self {
+            Self::Allowed => 0,
+            Self::BlockedSoftCap { .. } => 1,
+            Self::BlockedHardCap { .. } => 2,
+            Self::BlockedCooldown { .. } => 3,
+            Self::BlockedHalted { .. } => 4,
+        }
+    }
+}
+
+#[inline]
+const fn more_severe_block(a: BudgetDecision, b: BudgetDecision) -> BudgetDecision {
+    if b.severity_rank() > a.severity_rank() {
+        b
+    } else {
+        a
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EntryGateState {
+    halted: bool,
+    consecutive_rate_limits: u32,
+    cooldown_until_ms: u64,
+    now: u64,
+    baseline_weight: u32,
+    add_weight: u32,
+    soft_limit: u32,
+    hard_limit: u32,
+}
+
+fn check_window_entry(state: EntryGateState) -> BudgetDecision {
+    if state.halted {
+        return BudgetDecision::BlockedHalted {
+            consecutive_rate_limits: state.consecutive_rate_limits,
+        };
+    }
+    if state.now < state.cooldown_until_ms {
+        return BudgetDecision::BlockedCooldown {
+            remaining_ms: state.cooldown_until_ms - state.now,
+        };
+    }
+    let projected = state.baseline_weight.saturating_add(state.add_weight);
+    if projected > state.hard_limit {
+        return BudgetDecision::BlockedHardCap {
+            used_weight: state.baseline_weight,
+            max_weight: state.hard_limit,
+        };
+    }
+    if projected > state.soft_limit {
+        return BudgetDecision::BlockedSoftCap {
+            used_weight: state.baseline_weight,
+            soft_limit: state.soft_limit,
+        };
+    }
+    BudgetDecision::Allowed
+}
+
+#[derive(Debug, Clone, Default)]
+struct SlidingWindowCounter {
+    events: VecDeque<(u64, u32)>,
+    weight: u32,
+}
+
+impl SlidingWindowCounter {
+    fn prune(&mut self, now: u64, window_ms: u64) {
+        while let Some(&(ts, w)) = self.events.front() {
+            if ts.saturating_add(window_ms) <= now {
+                self.events.pop_front();
+                self.weight = self.weight.saturating_sub(w);
+            } else {
+                break;
+            }
+        }
+        if self.events.is_empty() {
+            self.weight = 0;
+        }
+    }
+
+    fn record(&mut self, now: u64, weight: u32) {
+        if weight > 0 {
+            self.events.push_back((now, weight));
+            self.weight = self.weight.saturating_add(weight);
+        }
+    }
+}
+
+/// Default ring capacity for [`SharedQuotaBacking`].
+pub const DEFAULT_SHARED_QUOTA_CAPACITY: u32 = 1024;
+const SHARED_QUOTA_MAGIC: [u8; 8] = *b"ALPHQTA1";
+const SHARED_QUOTA_VERSION: u32 = 1;
+const SHARED_QUOTA_HEADER_BYTES: usize = 48;
+const SHARED_QUOTA_ENTRY_BYTES: usize = 16;
+
+/// One dispatch slot persisted in [`SharedQuotaBacking`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedQuotaEntry {
+    pub ts_ms: u64,
+    pub weight: u32,
+    pub pid: u32,
+}
+
+/// Cross-process snapshot of a [`SharedQuotaBacking`] ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedQuotaSnapshot {
+    pub window_weight: u32,
+    pub last_now_ms: u64,
+    pub cooldown_until_ms: u64,
+    pub consecutive_rate_limits: u32,
+    pub halted: bool,
+    pub active_entries: usize,
+    pub total_dispatches: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SharedQuotaHeader {
+    capacity: u32,
+    write_cursor: u64,
+    last_now_ms: u64,
+    cooldown_until_ms: u64,
+    consecutive_rate_limits: u32,
+    halted: bool,
+}
+
+impl SharedQuotaHeader {
+    fn encode(self) -> [u8; SHARED_QUOTA_HEADER_BYTES] {
+        let mut buf = [0u8; SHARED_QUOTA_HEADER_BYTES];
+        buf[0..8].copy_from_slice(&SHARED_QUOTA_MAGIC);
+        buf[8..12].copy_from_slice(&SHARED_QUOTA_VERSION.to_le_bytes());
+        buf[12..16].copy_from_slice(&self.capacity.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.write_cursor.to_le_bytes());
+        buf[24..32].copy_from_slice(&self.last_now_ms.to_le_bytes());
+        buf[32..40].copy_from_slice(&self.cooldown_until_ms.to_le_bytes());
+        buf[40..44].copy_from_slice(&self.consecutive_rate_limits.to_le_bytes());
+        buf[44] = u8::from(self.halted);
+        buf
+    }
+
+    fn decode(buf: &[u8; SHARED_QUOTA_HEADER_BYTES]) -> Result<Self> {
+        ensure!(
+            buf[0..8] == SHARED_QUOTA_MAGIC,
+            "shared quota ledger magic mismatch"
+        );
+        let version = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+        ensure!(
+            version == SHARED_QUOTA_VERSION,
+            "unsupported shared quota ledger version: {version}"
+        );
+        let capacity = u32::from_le_bytes(buf[12..16].try_into().unwrap());
+        ensure!(capacity > 0, "shared quota ledger capacity must be > 0");
+        ensure!(
+            buf[44] <= 1,
+            "shared quota ledger halted byte must be 0 or 1"
+        );
+        Ok(Self {
+            capacity,
+            write_cursor: u64::from_le_bytes(buf[16..24].try_into().unwrap()),
+            last_now_ms: u64::from_le_bytes(buf[24..32].try_into().unwrap()),
+            cooldown_until_ms: u64::from_le_bytes(buf[32..40].try_into().unwrap()),
+            consecutive_rate_limits: u32::from_le_bytes(buf[40..44].try_into().unwrap()),
+            halted: buf[44] != 0,
+        })
+    }
+}
+
+struct SharedLedgerGuard<'a> {
+    _in_proc: parking_lot::MutexGuard<'a, ()>,
+    file: &'a File,
+}
+
+impl<'a> SharedLedgerGuard<'a> {
+    fn acquire(in_proc_lock: &'a Mutex<()>, file: &'a File) -> Result<Self> {
+        let _in_proc = in_proc_lock.lock();
+        file.lock()
+            .context("failed to acquire flock on shared quota ledger")?;
+        Ok(Self { _in_proc, file })
+    }
+}
+
+impl Drop for SharedLedgerGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Optional POSIX `flock`-backed cross-process circular quota ledger.
+///
+/// Stores a fixed circular buffer of `(ts_ms, weight, pid)` entries plus shared
+/// `cooldown_until_ms`, `consecutive_rate_limits`, and `halted` state so multiple processes
+/// sharing the same exchange L1 address / IP enforce a single ceiling without 429 storms.
+#[derive(Debug, Clone)]
+pub struct SharedQuotaBacking {
+    path: PathBuf,
+    file: Arc<File>,
+    in_proc_lock: Arc<Mutex<()>>,
+    capacity: u32,
+}
+
+impl SharedQuotaBacking {
+    /// Open or initialize a shared quota ledger with [`DEFAULT_SHARED_QUOTA_CAPACITY`].
+    pub fn open_default(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open(path, DEFAULT_SHARED_QUOTA_CAPACITY)
+    }
+
+    /// Open or initialize a shared quota ledger with an explicit circular buffer `capacity`.
+    pub fn open(path: impl AsRef<Path>, capacity: u32) -> Result<Self> {
+        ensure!(capacity > 0, "shared_quota.capacity must be > 0");
+        let path_ref = path.as_ref();
+        if let Some(parent) = path_ref.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating shared quota dir {}", parent.display()))?;
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let file = opts
+            .open(path_ref)
+            .with_context(|| format!("opening shared quota ledger {}", path_ref.display()))?;
+
+        let in_proc_lock = Arc::new(Mutex::new(()));
+        {
+            let _guard = SharedLedgerGuard::acquire(&in_proc_lock, &file)?;
+            let expected_len = Self::file_len_for_capacity(capacity)?;
+            let len = file.metadata()?.len();
+            let mut file_ref = &file;
+            if len == 0 {
+                let header = SharedQuotaHeader {
+                    capacity,
+                    write_cursor: 0,
+                    last_now_ms: 0,
+                    cooldown_until_ms: 0,
+                    consecutive_rate_limits: 0,
+                    halted: false,
+                };
+                file_ref.seek(SeekFrom::Start(0))?;
+                file_ref.write_all(&header.encode())?;
+                let zeros = vec![0u8; (capacity as usize) * SHARED_QUOTA_ENTRY_BYTES];
+                file_ref.write_all(&zeros)?;
+                file_ref.sync_data()?;
+            } else {
+                ensure!(
+                    len == expected_len,
+                    "shared quota ledger size mismatch: expected {expected_len} bytes, got {len}"
+                );
+                let header = Self::read_header_locked(&file)?;
+                ensure!(
+                    header.capacity == capacity,
+                    "shared quota ledger capacity mismatch: expected {capacity}, got {}",
+                    header.capacity
+                );
+            }
+        }
+
+        Ok(Self {
+            path: path_ref.to_path_buf(),
+            file: Arc::new(file),
+            in_proc_lock,
+            capacity,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub const fn capacity(&self) -> u32 {
+        self.capacity
+    }
+
+    fn file_len_for_capacity(capacity: u32) -> Result<u64> {
+        let entries_bytes = u64::from(capacity)
+            .checked_mul(SHARED_QUOTA_ENTRY_BYTES as u64)
+            .context("shared quota capacity overflow")?;
+        Ok((SHARED_QUOTA_HEADER_BYTES as u64) + entries_bytes)
+    }
+
+    fn read_header_locked(mut file: &File) -> Result<SharedQuotaHeader> {
+        let mut hbuf = [0u8; SHARED_QUOTA_HEADER_BYTES];
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut hbuf)?;
+        SharedQuotaHeader::decode(&hbuf)
+    }
+
+    fn write_header_locked(mut file: &File, header: SharedQuotaHeader) -> Result<()> {
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&header.encode())?;
+        Ok(())
+    }
+
+    fn read_all_entries_locked(&self, mut file: &File) -> Result<Vec<SharedQuotaEntry>> {
+        let mut raw = vec![0u8; (self.capacity as usize) * SHARED_QUOTA_ENTRY_BYTES];
+        file.seek(SeekFrom::Start(SHARED_QUOTA_HEADER_BYTES as u64))?;
+        file.read_exact(&mut raw)?;
+        let mut out = Vec::with_capacity(self.capacity as usize);
+        for chunk in raw.as_chunks::<SHARED_QUOTA_ENTRY_BYTES>().0 {
+            out.push(SharedQuotaEntry {
+                ts_ms: u64::from_le_bytes(chunk[0..8].try_into().unwrap()),
+                weight: u32::from_le_bytes(chunk[8..12].try_into().unwrap()),
+                pid: u32::from_le_bytes(chunk[12..16].try_into().unwrap()),
+            });
+        }
+        Ok(out)
+    }
+
+    fn write_slot_locked(
+        &self,
+        mut file: &File,
+        slot_idx: u64,
+        entry: SharedQuotaEntry,
+    ) -> Result<()> {
+        let offset = (SHARED_QUOTA_HEADER_BYTES as u64)
+            + (slot_idx % u64::from(self.capacity)) * (SHARED_QUOTA_ENTRY_BYTES as u64);
+        let mut ebuf = [0u8; SHARED_QUOTA_ENTRY_BYTES];
+        ebuf[0..8].copy_from_slice(&entry.ts_ms.to_le_bytes());
+        ebuf[8..12].copy_from_slice(&entry.weight.to_le_bytes());
+        ebuf[12..16].copy_from_slice(&entry.pid.to_le_bytes());
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(&ebuf)?;
+        Ok(())
+    }
+
+    fn compute_snapshot(
+        header: SharedQuotaHeader,
+        entries: &[SharedQuotaEntry],
+        now: u64,
+        window_ms: u64,
+    ) -> SharedQuotaSnapshot {
+        let mut window_weight = 0u32;
+        let mut active_entries = 0usize;
+        for entry in entries {
+            if entry.weight > 0 && entry.ts_ms.saturating_add(window_ms) > now {
+                window_weight = window_weight.saturating_add(entry.weight);
+                active_entries += 1;
+            }
+        }
+        SharedQuotaSnapshot {
+            window_weight,
+            last_now_ms: now,
+            cooldown_until_ms: header.cooldown_until_ms,
+            consecutive_rate_limits: header.consecutive_rate_limits,
+            halted: header.halted,
+            active_entries,
+            total_dispatches: header.write_cursor,
+        }
+    }
+
+    /// Read a consistent cross-process snapshot at `now_ms` for `window_ms`.
+    pub fn snapshot(&self, now_ms: u64, window_ms: u64) -> Result<SharedQuotaSnapshot> {
+        let _guard = SharedLedgerGuard::acquire(&self.in_proc_lock, &self.file)?;
+        let mut header = Self::read_header_locked(&self.file)?;
+        let now = header.last_now_ms.max(now_ms);
+        if now != header.last_now_ms {
+            header.last_now_ms = now;
+            Self::write_header_locked(&self.file, header)?;
+        }
+        let entries = self.read_all_entries_locked(&self.file)?;
+        Ok(Self::compute_snapshot(header, &entries, now, window_ms))
+    }
+
+    /// Read shared `halted` header flag under `flock`.
+    pub fn is_halted(&self) -> Result<bool> {
+        let _guard = SharedLedgerGuard::acquire(&self.in_proc_lock, &self.file)?;
+        Ok(Self::read_header_locked(&self.file)?.halted)
+    }
+
+    /// Return all active non-zero circular buffer entries (ordered by slot).
+    pub fn entries(&self) -> Result<Vec<SharedQuotaEntry>> {
+        let _guard = SharedLedgerGuard::acquire(&self.in_proc_lock, &self.file)?;
+        let entries = self.read_all_entries_locked(&self.file)?;
+        Ok(entries.into_iter().filter(|e| e.weight > 0).collect())
+    }
+
+    /// Record a dispatched `weight` under `flock` with explicit `pid`.
+    pub fn record_dispatch(&self, now_ms: u64, weight: u32, pid: u32) -> Result<()> {
+        let _guard = SharedLedgerGuard::acquire(&self.in_proc_lock, &self.file)?;
+        let mut header = Self::read_header_locked(&self.file)?;
+        let now = header.last_now_ms.max(now_ms);
+        header.last_now_ms = now;
+        if weight > 0 {
+            let slot = header.write_cursor;
+            header.write_cursor = header.write_cursor.saturating_add(1);
+            self.write_slot_locked(
+                &self.file,
+                slot,
+                SharedQuotaEntry {
+                    ts_ms: now,
+                    weight,
+                    pid,
+                },
+            )?;
+        }
+        Self::write_header_locked(&self.file, header)
+    }
+
+    /// Atomically admit and record a dispatch under a single `flock` critical section.
+    ///
+    /// Exempt intents (`ReduceOnlyExit`, `EmergencyHedge`, `Cancel`) are ALWAYS admitted and
+    /// still recorded into the shared ledger so other processes observe reduced headroom.
+    pub fn try_admit_and_record(
+        &self,
+        now_ms: u64,
+        window_ms: u64,
+        class: OrderIntentClass,
+        weight: u32,
+        soft_limit: u32,
+        hard_limit: u32,
+    ) -> Result<BudgetDecision> {
+        self.admit_and_record_with_pid(
+            now_ms,
+            window_ms,
+            class,
+            weight,
+            (soft_limit, hard_limit),
+            std::process::id(),
+        )
+    }
+
+    fn admit_and_record_with_pid(
+        &self,
+        now_ms: u64,
+        window_ms: u64,
+        class: OrderIntentClass,
+        weight: u32,
+        limits: (u32, u32),
+        pid: u32,
+    ) -> Result<BudgetDecision> {
+        let (soft_limit, hard_limit) = limits;
+        let _guard = SharedLedgerGuard::acquire(&self.in_proc_lock, &self.file)?;
+        let mut header = Self::read_header_locked(&self.file)?;
+        let now = header.last_now_ms.max(now_ms);
+        header.last_now_ms = now;
+        let entries = self.read_all_entries_locked(&self.file)?;
+        let snap = Self::compute_snapshot(header, &entries, now, window_ms);
+
+        let decision = if class.is_exempt() {
+            BudgetDecision::Allowed
+        } else {
+            check_window_entry(EntryGateState {
+                halted: snap.halted,
+                consecutive_rate_limits: snap.consecutive_rate_limits,
+                cooldown_until_ms: snap.cooldown_until_ms,
+                now,
+                baseline_weight: snap.window_weight,
+                add_weight: weight,
+                soft_limit,
+                hard_limit,
+            })
+        };
+
+        if decision.is_allowed() && weight > 0 {
+            let slot = header.write_cursor;
+            header.write_cursor = header.write_cursor.saturating_add(1);
+            self.write_slot_locked(
+                &self.file,
+                slot,
+                SharedQuotaEntry {
+                    ts_ms: now,
+                    weight,
+                    pid,
+                },
+            )?;
+        }
+        Self::write_header_locked(&self.file, header)?;
+        Ok(decision)
+    }
+
+    /// Record a rate-limit cooldown and sticky halt escalation across processes.
+    pub fn record_rate_limit(
+        &self,
+        now_ms: u64,
+        cooldown_ms: u64,
+        max_consecutive_before_halt: u32,
+    ) -> Result<bool> {
+        let _guard = SharedLedgerGuard::acquire(&self.in_proc_lock, &self.file)?;
+        let mut header = Self::read_header_locked(&self.file)?;
+        let now = header.last_now_ms.max(now_ms);
+        header.last_now_ms = now;
+        header.consecutive_rate_limits = header.consecutive_rate_limits.saturating_add(1);
+        header.cooldown_until_ms = header
+            .cooldown_until_ms
+            .max(now.saturating_add(cooldown_ms));
+        if header.consecutive_rate_limits >= max_consecutive_before_halt {
+            header.halted = true;
+        }
+        Self::write_header_locked(&self.file, header)?;
+        Ok(header.halted)
+    }
+
+    /// Reset consecutive rate-limit streak unless `halted` is latched.
+    pub fn record_success(&self) -> Result<()> {
+        let _guard = SharedLedgerGuard::acquire(&self.in_proc_lock, &self.file)?;
+        let mut header = Self::read_header_locked(&self.file)?;
+        if !header.halted && header.consecutive_rate_limits != 0 {
+            header.consecutive_rate_limits = 0;
+            Self::write_header_locked(&self.file, header)?;
+        }
+        Ok(())
+    }
 }
 
 /// Sliding-window order budget and 429 rate-limit circuit breaker for one venue.
@@ -143,12 +653,12 @@ impl BudgetDecision {
 pub struct VenueOrderBudget {
     config: OrderBudgetConfig,
     batch_mode: BatchQuotaMode,
-    events: VecDeque<(u64, u32)>,
-    window_weight: u32,
+    window: SlidingWindowCounter,
     last_now_ms: u64,
     cooldown_until_ms: u64,
     consecutive_rate_limits: u32,
     halted: bool,
+    shared: Option<SharedQuotaBacking>,
 }
 
 impl VenueOrderBudget {
@@ -163,13 +673,29 @@ impl VenueOrderBudget {
         Ok(Self {
             config,
             batch_mode,
-            events: VecDeque::new(),
-            window_weight: 0,
+            window: SlidingWindowCounter::default(),
             last_now_ms: 0,
             cooldown_until_ms: 0,
             consecutive_rate_limits: 0,
             halted: false,
+            shared: None,
         })
+    }
+
+    /// Attach an optional cross-process [`SharedQuotaBacking`] ledger.
+    pub fn with_shared_backing(mut self, backing: SharedQuotaBacking) -> Self {
+        self.shared = Some(backing);
+        self
+    }
+
+    /// Set or clear the optional cross-process [`SharedQuotaBacking`] ledger.
+    pub fn set_shared_backing(&mut self, backing: Option<SharedQuotaBacking>) {
+        self.shared = backing;
+    }
+
+    /// Inspect the attached [`SharedQuotaBacking`], if any.
+    pub fn shared_backing(&self) -> Option<&SharedQuotaBacking> {
+        self.shared.as_ref()
     }
 
     pub fn batch_mode(&self) -> BatchQuotaMode {
@@ -180,49 +706,44 @@ impl VenueOrderBudget {
         self.batch_mode = batch_mode;
     }
 
+    fn apply_shared_snapshot(&mut self, snap: SharedQuotaSnapshot) {
+        self.window.weight = snap.window_weight;
+        self.last_now_ms = self.last_now_ms.max(snap.last_now_ms);
+        self.cooldown_until_ms = self.cooldown_until_ms.max(snap.cooldown_until_ms);
+        self.consecutive_rate_limits = snap.consecutive_rate_limits;
+        self.halted = self.halted || snap.halted;
+    }
+
     fn clamp_and_prune(&mut self, now_ms: u64) -> u64 {
-        let now = self.last_now_ms.max(now_ms);
-        self.last_now_ms = now;
-        while let Some(&(ts, w)) = self.events.front() {
-            if ts.saturating_add(self.config.window_ms) <= now {
-                self.events.pop_front();
-                self.window_weight = self.window_weight.saturating_sub(w);
-            } else {
-                break;
+        if let Some(shared) = &self.shared {
+            match shared.snapshot(now_ms, self.config.window_ms) {
+                Ok(snap) => {
+                    self.apply_shared_snapshot(snap);
+                    return self.last_now_ms;
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "shared quota snapshot failed; failing closed for entries");
+                    self.halted = true;
+                }
             }
         }
-        if self.events.is_empty() {
-            self.window_weight = 0;
-        }
+        let now = self.last_now_ms.max(now_ms);
+        self.last_now_ms = now;
+        self.window.prune(now, self.config.window_ms);
         now
     }
 
     fn check_entry_at(&self, now: u64, baseline_weight: u32, add_weight: u32) -> BudgetDecision {
-        if self.halted {
-            return BudgetDecision::BlockedHalted {
-                consecutive_rate_limits: self.consecutive_rate_limits,
-            };
-        }
-        if now < self.cooldown_until_ms {
-            return BudgetDecision::BlockedCooldown {
-                remaining_ms: self.cooldown_until_ms - now,
-            };
-        }
-        let projected = baseline_weight.saturating_add(add_weight);
-        if projected > self.config.max_weight_per_window {
-            return BudgetDecision::BlockedHardCap {
-                used_weight: baseline_weight,
-                max_weight: self.config.max_weight_per_window,
-            };
-        }
-        let soft_limit = self.config.entry_soft_limit();
-        if projected > soft_limit {
-            return BudgetDecision::BlockedSoftCap {
-                used_weight: baseline_weight,
-                soft_limit,
-            };
-        }
-        BudgetDecision::Allowed
+        check_window_entry(EntryGateState {
+            halted: self.halted,
+            consecutive_rate_limits: self.consecutive_rate_limits,
+            cooldown_until_ms: self.cooldown_until_ms,
+            now,
+            baseline_weight,
+            add_weight,
+            soft_limit: self.config.entry_soft_limit(),
+            hard_limit: self.config.max_weight_per_window,
+        })
     }
 
     /// Admit or block an intent at `now_ms`.
@@ -234,7 +755,34 @@ impl VenueOrderBudget {
         if class.is_exempt() {
             return BudgetDecision::Allowed;
         }
-        self.check_entry_at(now, self.window_weight, weight)
+        self.check_entry_at(now, self.window.weight, weight)
+    }
+
+    /// Atomically admit and record a single intent (under `flock` when [`SharedQuotaBacking`] is attached).
+    pub fn try_admit_and_record(
+        &mut self,
+        now_ms: u64,
+        class: OrderIntentClass,
+        weight: u32,
+    ) -> Result<BudgetDecision> {
+        if let Some(shared) = self.shared.clone() {
+            let decision = shared.try_admit_and_record(
+                now_ms,
+                self.config.window_ms,
+                class,
+                weight,
+                self.config.entry_soft_limit(),
+                self.config.max_weight_per_window,
+            )?;
+            let snap = shared.snapshot(now_ms, self.config.window_ms)?;
+            self.apply_shared_snapshot(snap);
+            return Ok(decision);
+        }
+        let decision = self.admit(now_ms, class, weight);
+        if decision.is_allowed() {
+            self.record_dispatch(now_ms, weight);
+        }
+        Ok(decision)
     }
 
     /// Admit or partially filter a batch of intents using the budget's configured [`BatchQuotaMode`].
@@ -279,7 +827,7 @@ impl VenueOrderBudget {
 
         match mode {
             BatchQuotaMode::SingleUnit => {
-                let entry_decision = self.check_entry_at(now, self.window_weight, 1);
+                let entry_decision = self.check_entry_at(now, self.window.weight, 1);
                 for (idx, class) in intents.iter().enumerate() {
                     if class.is_exempt() {
                         item_decisions[idx] = BudgetDecision::Allowed;
@@ -306,7 +854,7 @@ impl VenueOrderBudget {
                 // Reserve 1 weight unit per exempt item first so entries cannot push total
                 // batch dispatch over soft/hard caps and entries can never starve exits/cancels.
                 let exempt_weight = u32::try_from(exempt_count).unwrap_or(u32::MAX);
-                let mut running_weight = self.window_weight.saturating_add(exempt_weight);
+                let mut running_weight = self.window.weight.saturating_add(exempt_weight);
 
                 for (idx, class) in intents.iter().enumerate() {
                     if class.is_exempt() {
@@ -340,11 +888,17 @@ impl VenueOrderBudget {
 
     /// Record a dispatched order weight in the sliding window.
     pub fn record_dispatch(&mut self, now_ms: u64, weight: u32) {
-        let now = self.clamp_and_prune(now_ms);
-        if weight > 0 {
-            self.events.push_back((now, weight));
-            self.window_weight = self.window_weight.saturating_add(weight);
+        if let Some(shared) = self.shared.clone() {
+            if let Err(err) = shared.record_dispatch(now_ms, weight, std::process::id()) {
+                tracing::warn!(error = %err, "shared quota record_dispatch failed");
+            }
+            if let Ok(snap) = shared.snapshot(now_ms, self.config.window_ms) {
+                self.apply_shared_snapshot(snap);
+            }
+            return;
         }
+        let now = self.clamp_and_prune(now_ms);
+        self.window.record(now, weight);
     }
 
     /// Convenience helper to record `decision.admitted_weight` from [`Self::admit_batch`].
@@ -360,18 +914,38 @@ impl VenueOrderBudget {
         }
         self.config
             .entry_soft_limit()
-            .saturating_sub(self.window_weight)
+            .saturating_sub(self.window.weight)
     }
 
     /// Current sliding-window weight utilization as a percentage of `max_weight_per_window`.
     pub fn utilization_pct(&mut self, now_ms: u64) -> f64 {
         self.clamp_and_prune(now_ms);
-        (f64::from(self.window_weight) / f64::from(self.config.max_weight_per_window)) * 100.0
+        (f64::from(self.window.weight) / f64::from(self.config.max_weight_per_window)) * 100.0
     }
 
     /// Record a rate-limit (HTTP 429 / throttle) response, arming cooldown and escalating
     /// to sticky `halted` after `max_consecutive_rate_limits_before_halt`. Returns `true` if halted.
     pub fn record_rate_limit(&mut self, now_ms: u64) -> bool {
+        if let Some(shared) = self.shared.clone() {
+            match shared.record_rate_limit(
+                now_ms,
+                self.config.cooldown_ms_on_rate_limit,
+                self.config.max_consecutive_rate_limits_before_halt,
+            ) {
+                Ok(halted) => {
+                    if let Ok(snap) = shared.snapshot(now_ms, self.config.window_ms) {
+                        self.apply_shared_snapshot(snap);
+                    }
+                    self.halted = self.halted || halted;
+                    return self.halted;
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "shared quota record_rate_limit failed; failing closed");
+                    self.halted = true;
+                    return true;
+                }
+            }
+        }
         let now = self.clamp_and_prune(now_ms);
         self.consecutive_rate_limits = self.consecutive_rate_limits.saturating_add(1);
         self.cooldown_until_ms = self
@@ -388,18 +962,35 @@ impl VenueOrderBudget {
     /// Once `halted` is triggered by sustained rate limits, both the sticky halt flag and its
     /// breach streak are preserved fail-closed.
     pub fn record_success(&mut self) {
+        if let Some(shared) = &self.shared {
+            if let Err(err) = shared.record_success() {
+                tracing::warn!(error = %err, "shared quota record_success failed");
+            } else if let Ok(halted) = shared.is_halted() {
+                self.halted = self.halted || halted;
+                if !self.halted {
+                    self.consecutive_rate_limits = 0;
+                }
+            }
+            return;
+        }
         if !self.halted {
             self.consecutive_rate_limits = 0;
         }
     }
 
     pub fn is_halted(&self) -> bool {
-        self.halted
+        if self.halted {
+            return true;
+        }
+        if let Some(shared) = &self.shared {
+            return shared.is_halted().unwrap_or(true);
+        }
+        false
     }
 
     pub fn used_weight(&mut self, now_ms: u64) -> u32 {
         self.clamp_and_prune(now_ms);
-        self.window_weight
+        self.window.weight
     }
 
     pub fn cooldown_remaining_ms(&mut self, now_ms: u64) -> u64 {
@@ -569,8 +1160,8 @@ impl IpReadBucketGuard {
         (self.tokens_milli.max(0) / 1_000).min(i64::from(self.capacity)) as u32
     }
 
-    /// Check whether a read of `weight` is admitted at `now_ms` and consume its tokens if allowed.
-    pub fn try_acquire(&mut self, now_ms: u64, weight: u32) -> BudgetDecision {
+    /// Non-consuming check whether `weight` is admitted at `now_ms`.
+    pub fn check_acquire(&mut self, now_ms: u64, weight: u32) -> BudgetDecision {
         let now = self.refill_at(now_ms);
         if self.halted {
             return BudgetDecision::BlockedHalted {
@@ -590,8 +1181,27 @@ impl IpReadBucketGuard {
                 max_weight: self.capacity,
             };
         }
-        self.tokens_milli = self.tokens_milli.saturating_sub(cost_milli);
         BudgetDecision::Allowed
+    }
+
+    /// Admit or block an intent at `now_ms` without consuming tokens (`ReduceOnlyExit`,
+    /// `EmergencyHedge`, and `Cancel` are ALWAYS allowed).
+    pub fn admit(&mut self, now_ms: u64, class: OrderIntentClass, weight: u32) -> BudgetDecision {
+        if class.is_exempt() {
+            self.refill_at(now_ms);
+            return BudgetDecision::Allowed;
+        }
+        self.check_acquire(now_ms, weight)
+    }
+
+    /// Check whether a read of `weight` is admitted at `now_ms` and consume its tokens if allowed.
+    pub fn try_acquire(&mut self, now_ms: u64, weight: u32) -> BudgetDecision {
+        let decision = self.check_acquire(now_ms, weight);
+        if decision.is_allowed() {
+            let cost_milli = i64::from(weight) * 1_000;
+            self.tokens_milli = self.tokens_milli.saturating_sub(cost_milli);
+        }
+        decision
     }
 
     /// Deduct post-flight per-item response weight (e.g., `floor(rows / 20)` or `floor(rows / 50)`),
@@ -634,24 +1244,52 @@ impl IpReadBucketGuard {
     }
 }
 
-/// Lighter Standard / Lighter-RH strict `60 req/min` sliding-window budget.
+/// Lighter L2 transaction type for mainnet-verified independent `40/40/40/60s` quotas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LighterTxType {
+    CreateOrder,
+    CancelOrder,
+    ModifyOrder,
+}
+
+impl LighterTxType {
+    #[inline]
+    const fn index(self) -> usize {
+        match self {
+            Self::CreateOrder => 0,
+            Self::CancelOrder => 1,
+            Self::ModifyOrder => 2,
+        }
+    }
+}
+
+/// Lighter Standard / Lighter-RH strict `60 REST/60s` + independent `40/40/40/60s` L2 TxType budget.
 ///
-/// Enforces a `60 req/min` hard cap, a configurable soft entry cap (default `45/min`),
-/// mandatory `>= 60s` cooldown on HTTP `429` or `405`, and sticky halt escalation while
-/// strictly exempting `ReduceOnlyExit`, `EmergencyHedge`, and `Cancel`.
+/// Enforces:
+/// - `60 REST/60s` hard HTTP request cap (`sendTxBatch(K)` consumes `1` REST unit),
+/// - configurable soft entry cap (default `45/60s`),
+/// - independent `40 L2CreateOrder/60s`, `40 L2CancelOrder/60s`, and `40 L2ModifyOrder/60s`
+///   (`PerTransaction`: `sendTxBatch(K)` consumes `K` TxType units),
+/// - mandatory `>= 60s` cooldown on HTTP `429` or `405` and sticky halt escalation,
+///
+/// while strictly exempting `ReduceOnlyExit`, `EmergencyHedge`, and `Cancel`.
 #[derive(Debug, Clone)]
 pub struct LighterStandardBudget {
     window_ms: u64,
     hard_cap_per_min: u32,
     soft_entry_cap: u32,
+    tx_type_hard_cap: u32,
+    tx_type_soft_entry_cap: u32,
     cooldown_ms_on_rate_limit: u64,
     max_consecutive_rate_limits_before_halt: u32,
-    events: VecDeque<(u64, u32)>,
-    window_weight: u32,
+    rest_window: SlidingWindowCounter,
+    tx_windows: [SlidingWindowCounter; 3],
     last_now_ms: u64,
     cooldown_until_ms: u64,
     consecutive_rate_limits: u32,
     halted: bool,
+    shared: Option<SharedQuotaBacking>,
+    shared_tx: [Option<SharedQuotaBacking>; 3],
 }
 
 impl Default for LighterStandardBudget {
@@ -662,6 +1300,8 @@ impl Default for LighterStandardBudget {
 
 impl LighterStandardBudget {
     pub const HARD_CAP_PER_MIN: u32 = 60;
+    pub const REST_HARD_CAP_PER_MIN: u32 = 60;
+    pub const TX_TYPE_HARD_CAP_PER_MIN: u32 = 40;
     pub const MIN_COOLDOWN_MS: u64 = 60_000;
     pub const WINDOW_MS: u64 = 60_000;
 
@@ -688,32 +1328,133 @@ impl LighterStandardBudget {
             window_ms: Self::WINDOW_MS,
             hard_cap_per_min: Self::HARD_CAP_PER_MIN,
             soft_entry_cap,
+            tx_type_hard_cap: Self::TX_TYPE_HARD_CAP_PER_MIN,
+            tx_type_soft_entry_cap: Self::TX_TYPE_HARD_CAP_PER_MIN,
             cooldown_ms_on_rate_limit,
             max_consecutive_rate_limits_before_halt,
-            events: VecDeque::new(),
-            window_weight: 0,
+            rest_window: SlidingWindowCounter::default(),
+            tx_windows: [
+                SlidingWindowCounter::default(),
+                SlidingWindowCounter::default(),
+                SlidingWindowCounter::default(),
+            ],
             last_now_ms: 0,
             cooldown_until_ms: 0,
             consecutive_rate_limits: 0,
             halted: false,
+            shared: None,
+            shared_tx: [None, None, None],
         })
     }
 
+    /// Configure an optional soft entry cap for each `LighterTxType` (`1..=40`, default `40`).
+    pub fn with_tx_type_soft_cap(mut self, soft_cap: u32) -> Result<Self> {
+        ensure!(
+            (1..=Self::TX_TYPE_HARD_CAP_PER_MIN).contains(&soft_cap),
+            "lighter_standard.tx_type_soft_entry_cap must be in 1..={}",
+            Self::TX_TYPE_HARD_CAP_PER_MIN
+        );
+        self.tx_type_soft_entry_cap = soft_cap;
+        Ok(self)
+    }
+
+    /// Attach an optional cross-process [`SharedQuotaBacking`] ledger for the REST `60/60s` window
+    /// and rate-limit circuit breaker.
+    pub fn with_shared_backing(mut self, backing: SharedQuotaBacking) -> Self {
+        self.shared = Some(backing);
+        self
+    }
+
+    /// Set or clear the optional cross-process [`SharedQuotaBacking`] ledger.
+    pub fn set_shared_backing(&mut self, backing: Option<SharedQuotaBacking>) {
+        self.shared = backing;
+    }
+
+    /// Attach an optional cross-process [`SharedQuotaBacking`] ledger for a specific [`LighterTxType`].
+    pub fn with_shared_tx_backing(
+        mut self,
+        tx_type: LighterTxType,
+        backing: SharedQuotaBacking,
+    ) -> Self {
+        self.shared_tx[tx_type.index()] = Some(backing);
+        self
+    }
+
+    /// Inspect the attached REST [`SharedQuotaBacking`], if any.
+    pub fn shared_backing(&self) -> Option<&SharedQuotaBacking> {
+        self.shared.as_ref()
+    }
+
+    fn apply_shared_snapshot(&mut self, snap: SharedQuotaSnapshot) {
+        self.rest_window.weight = snap.window_weight;
+        self.last_now_ms = self.last_now_ms.max(snap.last_now_ms);
+        self.cooldown_until_ms = self.cooldown_until_ms.max(snap.cooldown_until_ms);
+        self.consecutive_rate_limits = snap.consecutive_rate_limits;
+        self.halted = self.halted || snap.halted;
+    }
+
     fn clamp_and_prune(&mut self, now_ms: u64) -> u64 {
-        let now = self.last_now_ms.max(now_ms);
-        self.last_now_ms = now;
-        while let Some(&(ts, w)) = self.events.front() {
-            if ts.saturating_add(self.window_ms) <= now {
-                self.events.pop_front();
-                self.window_weight = self.window_weight.saturating_sub(w);
+        let mut now = self.last_now_ms.max(now_ms);
+        if let Some(shared) = &self.shared {
+            match shared.snapshot(now, self.window_ms) {
+                Ok(snap) => {
+                    self.apply_shared_snapshot(snap);
+                    now = self.last_now_ms;
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "lighter shared REST snapshot failed; failing closed");
+                    self.halted = true;
+                }
+            }
+        } else {
+            self.last_now_ms = now;
+            self.rest_window.prune(now, self.window_ms);
+        }
+
+        for idx in 0..3 {
+            if let Some(shared_tx) = &self.shared_tx[idx] {
+                match shared_tx.snapshot(now, self.window_ms) {
+                    Ok(snap) => {
+                        self.tx_windows[idx].weight = snap.window_weight;
+                        now = now.max(snap.last_now_ms);
+                        self.last_now_ms = self.last_now_ms.max(now);
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "lighter shared TxType snapshot failed; failing closed");
+                        self.halted = true;
+                    }
+                }
             } else {
-                break;
+                self.tx_windows[idx].prune(now, self.window_ms);
             }
         }
-        if self.events.is_empty() {
-            self.window_weight = 0;
-        }
         now
+    }
+
+    fn check_rest_entry(&self, now: u64, baseline_weight: u32, add_weight: u32) -> BudgetDecision {
+        check_window_entry(EntryGateState {
+            halted: self.halted,
+            consecutive_rate_limits: self.consecutive_rate_limits,
+            cooldown_until_ms: self.cooldown_until_ms,
+            now,
+            baseline_weight,
+            add_weight,
+            soft_limit: self.soft_entry_cap,
+            hard_limit: self.hard_cap_per_min,
+        })
+    }
+
+    fn check_tx_entry(&self, now: u64, baseline_weight: u32, add_weight: u32) -> BudgetDecision {
+        check_window_entry(EntryGateState {
+            halted: self.halted,
+            consecutive_rate_limits: self.consecutive_rate_limits,
+            cooldown_until_ms: self.cooldown_until_ms,
+            now,
+            baseline_weight,
+            add_weight,
+            soft_limit: self.tx_type_soft_entry_cap,
+            hard_limit: self.tx_type_hard_cap,
+        })
     }
 
     /// Admit or block an intent (`ReduceOnlyExit`, `EmergencyHedge`, and `Cancel` are ALWAYS allowed).
@@ -722,30 +1463,103 @@ impl LighterStandardBudget {
         if class.is_exempt() {
             return BudgetDecision::Allowed;
         }
-        if self.halted {
-            return BudgetDecision::BlockedHalted {
-                consecutive_rate_limits: self.consecutive_rate_limits,
+        self.check_rest_entry(now, self.rest_window.weight, weight)
+    }
+
+    /// Admit or block a `sendTx` / `sendTxBatch(K)` request enforcing BOTH the `60 REST/60s`
+    /// HTTP request cap (`1` REST unit when `tx_count > 0`) AND the independent `40/60s`
+    /// per-[`LighterTxType`] cap (`tx_count` units).
+    ///
+    /// Critical safety invariant: `ReduceOnlyExit`, `EmergencyHedge`, and `Cancel` are ALWAYS allowed.
+    pub fn admit_tx(
+        &mut self,
+        now_ms: u64,
+        class: OrderIntentClass,
+        tx_type: LighterTxType,
+        tx_count: u32,
+    ) -> BudgetDecision {
+        let now = self.clamp_and_prune(now_ms);
+        if class.is_exempt() {
+            return BudgetDecision::Allowed;
+        }
+        let rest_cost = u32::from(tx_count > 0);
+        let rest_decision = self.check_rest_entry(now, self.rest_window.weight, rest_cost);
+        let tx_decision =
+            self.check_tx_entry(now, self.tx_windows[tx_type.index()].weight, tx_count);
+        more_severe_block(rest_decision, tx_decision)
+    }
+
+    /// Admit or partially filter a mixed `sendTxBatch` (`1` REST unit total + `PerTransaction`
+    /// accounting against each item's independent `40/60s` [`LighterTxType`] window).
+    ///
+    /// Critical safety invariant: `ReduceOnlyExit`, `EmergencyHedge`, and `Cancel` items are ALWAYS
+    /// admitted first and reserve their TxType headroom so entries can never starve exits/cancels.
+    pub fn admit_tx_batch(
+        &mut self,
+        now_ms: u64,
+        items: &[(OrderIntentClass, LighterTxType)],
+    ) -> BatchBudgetDecision {
+        let now = self.clamp_and_prune(now_ms);
+        if items.is_empty() {
+            return BatchBudgetDecision {
+                mode: BatchQuotaMode::PerTransaction,
+                item_decisions: Vec::new(),
+                admitted_count: 0,
+                exempt_admitted: 0,
+                entry_admitted: 0,
+                entry_blocked: 0,
+                admitted_weight: 0,
             };
         }
-        if now < self.cooldown_until_ms {
-            return BudgetDecision::BlockedCooldown {
-                remaining_ms: self.cooldown_until_ms - now,
-            };
+
+        let mut running_tx = [
+            self.tx_windows[0].weight,
+            self.tx_windows[1].weight,
+            self.tx_windows[2].weight,
+        ];
+        let mut exempt_count = 0usize;
+        for &(class, tx_type) in items {
+            if class.is_exempt() {
+                exempt_count += 1;
+                let idx = tx_type.index();
+                running_tx[idx] = running_tx[idx].saturating_add(1);
+            }
         }
-        let projected = self.window_weight.saturating_add(weight);
-        if projected > self.hard_cap_per_min {
-            return BudgetDecision::BlockedHardCap {
-                used_weight: self.window_weight,
-                max_weight: self.hard_cap_per_min,
-            };
+
+        // One `sendTxBatch` HTTP request consumes 1 REST unit total regardless of K.
+        let rest_entry_gate = self.check_rest_entry(now, self.rest_window.weight, 1);
+        let mut item_decisions = vec![BudgetDecision::Allowed; items.len()];
+        let mut entry_admitted = 0usize;
+        let mut entry_blocked = 0usize;
+
+        for (i, &(class, tx_type)) in items.iter().enumerate() {
+            if class.is_exempt() {
+                item_decisions[i] = BudgetDecision::Allowed;
+                continue;
+            }
+            let tx_idx = tx_type.index();
+            let tx_gate = self.check_tx_entry(now, running_tx[tx_idx], 1);
+            let combined = more_severe_block(rest_entry_gate, tx_gate);
+            if combined.is_allowed() {
+                item_decisions[i] = BudgetDecision::Allowed;
+                running_tx[tx_idx] = running_tx[tx_idx].saturating_add(1);
+                entry_admitted += 1;
+            } else {
+                item_decisions[i] = combined;
+                entry_blocked += 1;
+            }
         }
-        if projected > self.soft_entry_cap {
-            return BudgetDecision::BlockedSoftCap {
-                used_weight: self.window_weight,
-                soft_limit: self.soft_entry_cap,
-            };
+
+        let admitted_count = exempt_count + entry_admitted;
+        BatchBudgetDecision {
+            mode: BatchQuotaMode::PerTransaction,
+            item_decisions,
+            admitted_count,
+            exempt_admitted: exempt_count,
+            entry_admitted,
+            entry_blocked,
+            admitted_weight: u32::try_from(admitted_count).unwrap_or(u32::MAX),
         }
-        BudgetDecision::Allowed
     }
 
     /// Check whether an urgent hedge verification or recovery read of `weight` stays within
@@ -763,10 +1577,10 @@ impl LighterStandardBudget {
                 remaining_ms: self.cooldown_until_ms - now,
             };
         }
-        let projected = self.window_weight.saturating_add(weight);
+        let projected = self.rest_window.weight.saturating_add(weight);
         if projected > self.hard_cap_per_min {
             return BudgetDecision::BlockedHardCap {
-                used_weight: self.window_weight,
+                used_weight: self.rest_window.weight,
                 max_weight: self.hard_cap_per_min,
             };
         }
@@ -775,20 +1589,100 @@ impl LighterStandardBudget {
 
     /// Record any Lighter REST/write request weight (orders, cancels, activeOrders, account/positions).
     pub fn record_dispatch(&mut self, now_ms: u64, weight: u32) {
-        let now = self.clamp_and_prune(now_ms);
-        if weight > 0 {
-            self.events.push_back((now, weight));
-            self.window_weight = self.window_weight.saturating_add(weight);
+        if let Some(shared) = self.shared.clone() {
+            if let Err(err) = shared.record_dispatch(now_ms, weight, std::process::id()) {
+                tracing::warn!(error = %err, "lighter shared REST record_dispatch failed");
+            }
+            let _ = self.clamp_and_prune(now_ms);
+            return;
         }
+        let now = self.clamp_and_prune(now_ms);
+        self.rest_window.record(now, weight);
+    }
+
+    fn record_tx_only(&mut self, now: u64, tx_type: LighterTxType, tx_count: u32) {
+        if tx_count == 0 {
+            return;
+        }
+        let idx = tx_type.index();
+        if let Some(shared_tx) = self.shared_tx[idx].clone() {
+            if let Err(err) = shared_tx.record_dispatch(now, tx_count, std::process::id()) {
+                tracing::warn!(error = %err, "lighter shared TxType record_dispatch failed");
+            }
+            if let Ok(snap) = shared_tx.snapshot(now, self.window_ms) {
+                self.tx_windows[idx].weight = snap.window_weight;
+            }
+        } else {
+            self.tx_windows[idx].record(now, tx_count);
+        }
+    }
+
+    /// Record a `sendTx` / `sendTxBatch(K)` dispatch: consumes `1` REST HTTP unit plus
+    /// `tx_count` units in the corresponding [`LighterTxType`] window (no-op if `tx_count == 0`).
+    pub fn record_tx_dispatch(&mut self, now_ms: u64, tx_type: LighterTxType, tx_count: u32) {
+        if tx_count == 0 {
+            return;
+        }
+        self.record_dispatch(now_ms, 1);
+        let now = self.last_now_ms.max(now_ms);
+        self.record_tx_only(now, tx_type, tx_count);
+    }
+
+    /// Record the admitted items from [`Self::admit_tx_batch`]: consumes `1` REST HTTP unit
+    /// (if `decision.admitted_count > 0`) plus `1` unit per admitted item in its [`LighterTxType`].
+    pub fn record_tx_batch_dispatch(
+        &mut self,
+        now_ms: u64,
+        items: &[(OrderIntentClass, LighterTxType)],
+        decision: &BatchBudgetDecision,
+    ) {
+        if decision.admitted_count == 0 {
+            return;
+        }
+        let mut counts = [0u32; 3];
+        for (idx, &(_, tx_type)) in items.iter().enumerate() {
+            if decision.is_allowed(idx) {
+                counts[tx_type.index()] = counts[tx_type.index()].saturating_add(1);
+            }
+        }
+        let total = counts[0]
+            .saturating_add(counts[1])
+            .saturating_add(counts[2]);
+        if total == 0 {
+            return;
+        }
+        self.record_dispatch(now_ms, 1);
+        let now = self.last_now_ms.max(now_ms);
+        self.record_tx_only(now, LighterTxType::CreateOrder, counts[0]);
+        self.record_tx_only(now, LighterTxType::CancelOrder, counts[1]);
+        self.record_tx_only(now, LighterTxType::ModifyOrder, counts[2]);
     }
 
     /// Record an HTTP `429` or `405` rate limit (`>= 60s` cooldown enforced). Returns `true` if halted.
     pub fn record_rate_limit(&mut self, now_ms: u64, retry_after_ms: Option<u64>) -> bool {
-        let now = self.clamp_and_prune(now_ms);
-        self.consecutive_rate_limits = self.consecutive_rate_limits.saturating_add(1);
         let cooldown = retry_after_ms
             .unwrap_or(self.cooldown_ms_on_rate_limit)
             .max(self.cooldown_ms_on_rate_limit);
+        if let Some(shared) = self.shared.clone() {
+            match shared.record_rate_limit(
+                now_ms,
+                cooldown,
+                self.max_consecutive_rate_limits_before_halt,
+            ) {
+                Ok(halted) => {
+                    let _ = self.clamp_and_prune(now_ms);
+                    self.halted = self.halted || halted;
+                    return self.halted;
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "lighter shared record_rate_limit failed; failing closed");
+                    self.halted = true;
+                    return true;
+                }
+            }
+        }
+        let now = self.clamp_and_prune(now_ms);
+        self.consecutive_rate_limits = self.consecutive_rate_limits.saturating_add(1);
         self.cooldown_until_ms = self.cooldown_until_ms.max(now.saturating_add(cooldown));
         if self.consecutive_rate_limits >= self.max_consecutive_rate_limits_before_halt {
             self.halted = true;
@@ -813,6 +1707,17 @@ impl LighterStandardBudget {
     }
 
     pub fn record_success(&mut self) {
+        if let Some(shared) = &self.shared {
+            if let Err(err) = shared.record_success() {
+                tracing::warn!(error = %err, "lighter shared record_success failed");
+            } else if let Ok(halted) = shared.is_halted() {
+                self.halted = self.halted || halted;
+                if !self.halted {
+                    self.consecutive_rate_limits = 0;
+                }
+            }
+            return;
+        }
         if !self.halted {
             self.consecutive_rate_limits = 0;
         }
@@ -820,7 +1725,13 @@ impl LighterStandardBudget {
 
     pub fn used_weight(&mut self, now_ms: u64) -> u32 {
         self.clamp_and_prune(now_ms);
-        self.window_weight
+        self.rest_window.weight
+    }
+
+    /// Current sliding-window usage for a specific [`LighterTxType`] (`0..=40` under normal pacing).
+    pub fn used_tx_weight(&mut self, now_ms: u64, tx_type: LighterTxType) -> u32 {
+        self.clamp_and_prune(now_ms);
+        self.tx_windows[tx_type.index()].weight
     }
 
     pub fn remaining_entry_headroom(&mut self, now_ms: u64) -> u32 {
@@ -828,7 +1739,17 @@ impl LighterStandardBudget {
         if self.halted || now < self.cooldown_until_ms {
             return 0;
         }
-        self.soft_entry_cap.saturating_sub(self.window_weight)
+        self.soft_entry_cap.saturating_sub(self.rest_window.weight)
+    }
+
+    /// Remaining entry headroom for a specific [`LighterTxType`] (`0` if halted or in cooldown).
+    pub fn remaining_tx_entry_headroom(&mut self, now_ms: u64, tx_type: LighterTxType) -> u32 {
+        let now = self.clamp_and_prune(now_ms);
+        if self.halted || now < self.cooldown_until_ms {
+            return 0;
+        }
+        self.tx_type_soft_entry_cap
+            .saturating_sub(self.tx_windows[tx_type.index()].weight)
     }
 
     pub fn cooldown_remaining_ms(&mut self, now_ms: u64) -> u64 {
@@ -837,7 +1758,13 @@ impl LighterStandardBudget {
     }
 
     pub fn is_halted(&self) -> bool {
-        self.halted
+        if self.halted {
+            return true;
+        }
+        if let Some(shared) = &self.shared {
+            return shared.is_halted().unwrap_or(true);
+        }
+        false
     }
 }
 
@@ -1138,6 +2065,243 @@ impl ArcusThreePoolBudget {
 
     pub fn is_halted(&self) -> bool {
         self.halted
+    }
+}
+
+/// Hummingbot-style `(limit_id, weight)` pair linking an intent to a named pool in [`MultiBucketOrderBudget`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LinkedLimitWeightPair {
+    pub limit_id: String,
+    pub weight: u32,
+}
+
+impl LinkedLimitWeightPair {
+    /// Construct a [`LinkedLimitWeightPair`] with explicit weight.
+    pub fn new(limit_id: impl Into<String>, weight: u32) -> Self {
+        Self {
+            limit_id: limit_id.into(),
+            weight,
+        }
+    }
+
+    /// Construct a weight-1 [`LinkedLimitWeightPair`].
+    pub fn unit(limit_id: impl Into<String>) -> Self {
+        Self::new(limit_id, 1)
+    }
+}
+
+/// Polymorphic quota pool stored inside [`MultiBucketOrderBudget`].
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum BudgetPool {
+    SlidingWindow(VenueOrderBudget),
+    TokenBucket(IpReadBucketGuard),
+    LighterStandard(LighterStandardBudget),
+}
+
+impl BudgetPool {
+    /// Non-consuming admission check against this pool (`ReduceOnlyExit`, `EmergencyHedge`,
+    /// and `Cancel` always return `Allowed`).
+    pub fn admit(&mut self, now_ms: u64, class: OrderIntentClass, weight: u32) -> BudgetDecision {
+        match self {
+            Self::SlidingWindow(budget) => budget.admit(now_ms, class, weight),
+            Self::TokenBucket(bucket) => bucket.admit(now_ms, class, weight),
+            Self::LighterStandard(lighter) => lighter.admit(now_ms, class, weight),
+        }
+    }
+
+    /// Debit `weight` from this pool after dispatch (including for exempt intents).
+    pub fn record_dispatch(&mut self, now_ms: u64, weight: u32) {
+        match self {
+            Self::SlidingWindow(budget) => budget.record_dispatch(now_ms, weight),
+            Self::TokenBucket(bucket) => bucket.consume_post_flight(now_ms, weight),
+            Self::LighterStandard(lighter) => lighter.record_dispatch(now_ms, weight),
+        }
+    }
+
+    /// Record a rate-limit response against this pool. Returns `true` if halted.
+    pub fn record_rate_limit(&mut self, now_ms: u64, retry_after_ms: Option<u64>) -> bool {
+        match self {
+            Self::SlidingWindow(budget) => budget.record_rate_limit(now_ms),
+            Self::TokenBucket(bucket) => bucket.record_rate_limit(now_ms, retry_after_ms),
+            Self::LighterStandard(lighter) => lighter.record_rate_limit(now_ms, retry_after_ms),
+        }
+    }
+
+    /// Reset consecutive rate-limit streak on clean success (unless sticky halted).
+    pub fn record_success(&mut self) {
+        match self {
+            Self::SlidingWindow(budget) => budget.record_success(),
+            Self::TokenBucket(bucket) => bucket.record_success(),
+            Self::LighterStandard(lighter) => lighter.record_success(),
+        }
+    }
+
+    pub fn is_halted(&self) -> bool {
+        match self {
+            Self::SlidingWindow(budget) => budget.is_halted(),
+            Self::TokenBucket(bucket) => bucket.is_halted(),
+            Self::LighterStandard(lighter) => lighter.is_halted(),
+        }
+    }
+}
+
+/// Multi-pool Hummingbot-style rate-limit governor supporting atomic linked admission
+/// across heterogeneous [`BudgetPool`] instances.
+#[derive(Debug, Clone, Default)]
+pub struct MultiBucketOrderBudget {
+    pools: BTreeMap<String, BudgetPool>,
+}
+
+impl MultiBucketOrderBudget {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert_pool(
+        &mut self,
+        limit_id: impl Into<String>,
+        pool: BudgetPool,
+    ) -> Option<BudgetPool> {
+        self.pools.insert(limit_id.into(), pool)
+    }
+
+    pub fn with_pool(mut self, limit_id: impl Into<String>, pool: BudgetPool) -> Self {
+        self.insert_pool(limit_id, pool);
+        self
+    }
+
+    pub fn pool(&self, limit_id: &str) -> Option<&BudgetPool> {
+        self.pools.get(limit_id)
+    }
+
+    pub fn pool_mut(&mut self, limit_id: &str) -> Option<&mut BudgetPool> {
+        self.pools.get_mut(limit_id)
+    }
+
+    pub fn is_any_halted(&self) -> bool {
+        self.pools.values().any(BudgetPool::is_halted)
+    }
+
+    fn aggregate_pairs(pairs: &[LinkedLimitWeightPair]) -> BTreeMap<&str, u32> {
+        let mut weights = BTreeMap::new();
+        for pair in pairs {
+            let entry = weights.entry(pair.limit_id.as_str()).or_insert(0u32);
+            *entry = entry.saturating_add(pair.weight);
+        }
+        weights
+    }
+
+    /// Atomically evaluate `class` across all linked `(limit_id, weight)` pairs without debiting.
+    ///
+    /// Hard Safety Invariant: `OrderIntentClass::ReduceOnlyExit | EmergencyHedge | Cancel`
+    /// ALWAYS returns `BudgetDecision::Allowed`.
+    pub fn admit_linked(
+        &mut self,
+        now_ms: u64,
+        class: OrderIntentClass,
+        pairs: &[LinkedLimitWeightPair],
+    ) -> BudgetDecision {
+        let aggregated = Self::aggregate_pairs(pairs);
+        if class.is_exempt() {
+            for (limit_id, weight) in aggregated {
+                if let Some(pool) = self.pools.get_mut(limit_id) {
+                    let _ = pool.admit(now_ms, class, weight);
+                }
+            }
+            return BudgetDecision::Allowed;
+        }
+
+        let mut worst = BudgetDecision::Allowed;
+        for (limit_id, weight) in aggregated {
+            let decision = match self.pools.get_mut(limit_id) {
+                Some(pool) => pool.admit(now_ms, class, weight),
+                None => {
+                    tracing::warn!(
+                        limit_id,
+                        "unknown limit_id in MultiBucketOrderBudget::admit_linked"
+                    );
+                    BudgetDecision::BlockedHalted {
+                        consecutive_rate_limits: 0,
+                    }
+                }
+            };
+            worst = more_severe_block(worst, decision);
+        }
+        worst
+    }
+
+    /// Fallible variant of [`Self::admit_linked`] that validates every referenced `limit_id` exists.
+    pub fn try_admit_linked(
+        &mut self,
+        now_ms: u64,
+        class: OrderIntentClass,
+        pairs: &[LinkedLimitWeightPair],
+    ) -> Result<BudgetDecision> {
+        for pair in pairs {
+            ensure!(
+                self.pools.contains_key(&pair.limit_id),
+                "unknown limit_id in MultiBucketOrderBudget: {}",
+                pair.limit_id
+            );
+        }
+        Ok(self.admit_linked(now_ms, class, pairs))
+    }
+
+    /// Debit every linked pool in `pairs` after dispatch (including exempt exits/hedges/cancels)
+    /// so subsequent `RiskIncreasingEntry` checks observe accurate reduced headroom.
+    pub fn record_linked_dispatch(&mut self, now_ms: u64, pairs: &[LinkedLimitWeightPair]) {
+        let aggregated = Self::aggregate_pairs(pairs);
+        for (limit_id, weight) in aggregated {
+            if let Some(pool) = self.pools.get_mut(limit_id) {
+                pool.record_dispatch(now_ms, weight);
+            } else {
+                tracing::warn!(
+                    limit_id,
+                    "unknown limit_id in MultiBucketOrderBudget::record_linked_dispatch"
+                );
+            }
+        }
+    }
+
+    /// Fallible variant of [`Self::record_linked_dispatch`] that validates every `limit_id` exists
+    /// before debiting any pool.
+    pub fn try_record_linked_dispatch(
+        &mut self,
+        now_ms: u64,
+        pairs: &[LinkedLimitWeightPair],
+    ) -> Result<()> {
+        for pair in pairs {
+            ensure!(
+                self.pools.contains_key(&pair.limit_id),
+                "unknown limit_id in MultiBucketOrderBudget: {}",
+                pair.limit_id
+            );
+        }
+        self.record_linked_dispatch(now_ms, pairs);
+        Ok(())
+    }
+
+    pub fn record_rate_limit(
+        &mut self,
+        now_ms: u64,
+        limit_id: &str,
+        retry_after_ms: Option<u64>,
+    ) -> Result<bool> {
+        let pool = self
+            .pools
+            .get_mut(limit_id)
+            .with_context(|| format!("unknown limit_id in MultiBucketOrderBudget: {limit_id}"))?;
+        Ok(pool.record_rate_limit(now_ms, retry_after_ms))
+    }
+
+    pub fn record_success(&mut self, limit_id: &str) -> Result<()> {
+        let pool = self
+            .pools
+            .get_mut(limit_id)
+            .with_context(|| format!("unknown limit_id in MultiBucketOrderBudget: {limit_id}"))?;
+        pool.record_success();
+        Ok(())
     }
 }
 
@@ -1793,5 +2957,517 @@ mod tests {
             rh.admit_within_hard_cap(200_000, 1),
             BudgetDecision::BlockedHalted { .. }
         ));
+    }
+
+    #[test]
+    fn lighter_tx_type_40_40_40_60s_and_send_tx_batch_k5_allows_80_combined_under_60_rest() {
+        let mut rh = LighterStandardBudget::default();
+
+        // 8 batches of sendTxBatch(K=5) CreateOrder = 40 Creates (8 REST units).
+        for batch_idx in 0..8 {
+            let t = 1_000 + batch_idx * 100;
+            assert_eq!(
+                rh.admit_tx(
+                    t,
+                    OrderIntentClass::RiskIncreasingEntry,
+                    LighterTxType::CreateOrder,
+                    5
+                ),
+                BudgetDecision::Allowed
+            );
+            rh.record_tx_dispatch(t, LighterTxType::CreateOrder, 5);
+        }
+        assert_eq!(rh.used_weight(2_000), 8);
+        assert_eq!(rh.used_tx_weight(2_000, LighterTxType::CreateOrder), 40);
+        assert_eq!(
+            rh.remaining_tx_entry_headroom(2_000, LighterTxType::CreateOrder),
+            0
+        );
+
+        // 9th batch (Create #41..45) hits the 40/60s CreateOrder hard cap even though REST is only 8/60.
+        assert_eq!(
+            rh.admit_tx(
+                2_000,
+                OrderIntentClass::RiskIncreasingEntry,
+                LighterTxType::CreateOrder,
+                5
+            ),
+            BudgetDecision::BlockedHardCap {
+                used_weight: 40,
+                max_weight: 40,
+            }
+        );
+        let batch_41_45 = [(
+            OrderIntentClass::RiskIncreasingEntry,
+            LighterTxType::CreateOrder,
+        ); 5];
+        let dec_41_45 = rh.admit_tx_batch(2_000, &batch_41_45);
+        assert_eq!(dec_41_45.entry_admitted, 0);
+        assert_eq!(dec_41_45.entry_blocked, 5);
+        assert!(matches!(
+            dec_41_45.item_decisions[0],
+            BudgetDecision::BlockedHardCap {
+                used_weight: 40,
+                max_weight: 40,
+            }
+        ));
+
+        // Independent 40/60s ModifyOrder window allows 8 batches of K=5 = 40 Modifies -> 80 combined txs
+        // while REST usage is only 16 <= 60 REST/60s!
+        for batch_idx in 0..8 {
+            let t = 2_100 + batch_idx * 100;
+            assert_eq!(
+                rh.admit_tx(
+                    t,
+                    OrderIntentClass::RiskIncreasingEntry,
+                    LighterTxType::ModifyOrder,
+                    5
+                ),
+                BudgetDecision::Allowed
+            );
+            rh.record_tx_dispatch(t, LighterTxType::ModifyOrder, 5);
+        }
+        assert_eq!(rh.used_tx_weight(3_000, LighterTxType::ModifyOrder), 40);
+        assert_eq!(
+            rh.used_tx_weight(3_000, LighterTxType::CreateOrder)
+                + rh.used_tx_weight(3_000, LighterTxType::ModifyOrder),
+            80
+        );
+        assert_eq!(rh.used_weight(3_000), 16);
+
+        // 9th Modify batch (#41..45) also hits 40/60s, while CancelOrder still has full 40/60s headroom.
+        assert_eq!(
+            rh.admit_tx(
+                3_000,
+                OrderIntentClass::RiskIncreasingEntry,
+                LighterTxType::ModifyOrder,
+                5
+            ),
+            BudgetDecision::BlockedHardCap {
+                used_weight: 40,
+                max_weight: 40,
+            }
+        );
+        assert_eq!(
+            rh.remaining_tx_entry_headroom(3_000, LighterTxType::CancelOrder),
+            40
+        );
+        assert_eq!(
+            rh.admit_tx(
+                3_000,
+                OrderIntentClass::RiskIncreasingEntry,
+                LighterTxType::CancelOrder,
+                5
+            ),
+            BudgetDecision::Allowed
+        );
+
+        // Exempt intents (ReduceOnlyExit / EmergencyHedge / Cancel) remain strictly allowed even at 40/40.
+        for class in [
+            OrderIntentClass::ReduceOnlyExit,
+            OrderIntentClass::EmergencyHedge,
+            OrderIntentClass::Cancel,
+        ] {
+            assert_eq!(
+                rh.admit_tx(3_000, class, LighterTxType::CreateOrder, 5),
+                BudgetDecision::Allowed
+            );
+        }
+
+        // After 60s window expires from first Create batch (1_000 + 60_000 = 61_000), 5 Create slots recover.
+        assert_eq!(rh.used_tx_weight(61_000, LighterTxType::CreateOrder), 35);
+        assert_eq!(
+            rh.admit_tx(
+                61_000,
+                OrderIntentClass::RiskIncreasingEntry,
+                LighterTxType::CreateOrder,
+                5
+            ),
+            BudgetDecision::Allowed
+        );
+    }
+
+    #[test]
+    fn lighter_tx_batch_partial_filter_exempt_reservation_and_60_rest_ceiling() {
+        let mut rh = LighterStandardBudget::new(60, 60_000, 3).unwrap();
+        // Seed 38 CreateOrder in 1 REST batch.
+        rh.record_tx_dispatch(1_000, LighterTxType::CreateOrder, 38);
+        assert_eq!(rh.used_weight(1_000), 1);
+        assert_eq!(rh.used_tx_weight(1_000, LighterTxType::CreateOrder), 38);
+
+        // Mixed batch with 1 exempt ReduceOnlyExit CreateOrder + 3 RiskIncreasingEntry CreateOrders:
+        // Exempt item reserves 1 CreateOrder slot first (38 + 1 = 39), leaving 1 slot for entries!
+        let mixed = [
+            (
+                OrderIntentClass::RiskIncreasingEntry,
+                LighterTxType::CreateOrder,
+            ),
+            (
+                OrderIntentClass::RiskIncreasingEntry,
+                LighterTxType::CreateOrder,
+            ),
+            (OrderIntentClass::ReduceOnlyExit, LighterTxType::CreateOrder),
+            (
+                OrderIntentClass::RiskIncreasingEntry,
+                LighterTxType::ModifyOrder,
+            ),
+        ];
+        let dec = rh.admit_tx_batch(1_100, &mixed);
+        assert!(dec.is_allowed(0)); // Create #40 allowed
+        assert!(!dec.is_allowed(1)); // Create #41 blocked
+        assert!(dec.is_allowed(2)); // Exempt ReduceOnlyExit ALWAYS allowed
+        assert!(dec.is_allowed(3)); // Independent ModifyOrder #1 allowed
+        assert_eq!(dec.admitted_count, 3);
+        assert_eq!(dec.exempt_admitted, 1);
+        assert_eq!(dec.entry_admitted, 2);
+        assert_eq!(dec.entry_blocked, 1);
+        assert_eq!(dec.admitted_weight, 3);
+
+        rh.record_tx_batch_dispatch(1_100, &mixed, &dec);
+        assert_eq!(rh.used_weight(1_100), 2); // 1 REST unit for the entire sendTxBatch
+        assert_eq!(rh.used_tx_weight(1_100, LighterTxType::CreateOrder), 40);
+        assert_eq!(rh.used_tx_weight(1_100, LighterTxType::ModifyOrder), 1);
+
+        // Now drive REST to 60/60 while CancelOrder still has TxType headroom -> 61st REST is blocked!
+        for i in 0..58 {
+            let tx_type = if i % 2 == 0 {
+                LighterTxType::CancelOrder
+            } else {
+                LighterTxType::ModifyOrder
+            };
+            rh.record_tx_dispatch(1_200 + i, tx_type, 1);
+        }
+        assert_eq!(rh.used_weight(1_300), 60);
+        assert_eq!(
+            rh.admit_tx(
+                1_300,
+                OrderIntentClass::RiskIncreasingEntry,
+                LighterTxType::CancelOrder,
+                1
+            ),
+            BudgetDecision::BlockedHardCap {
+                used_weight: 60,
+                max_weight: 60,
+            }
+        );
+    }
+
+    #[test]
+    fn multi_bucket_order_budget_enforces_atomic_linked_admit_and_exempt_debit_invariant() {
+        let create_cfg = OrderBudgetConfig {
+            window_ms: 60_000,
+            max_weight_per_window: 40,
+            entry_soft_cap_pct: 100,
+            cooldown_ms_on_rate_limit: 60_000,
+            max_consecutive_rate_limits_before_halt: 3,
+        };
+        let mut multi = MultiBucketOrderBudget::new()
+            .with_pool(
+                "lighter_create",
+                BudgetPool::SlidingWindow(
+                    VenueOrderBudget::with_batch_mode(create_cfg, BatchQuotaMode::PerTransaction)
+                        .unwrap(),
+                ),
+            )
+            .with_pool(
+                "lighter_rest",
+                BudgetPool::LighterStandard(LighterStandardBudget::new(45, 60_000, 3).unwrap()),
+            )
+            .with_pool(
+                "ip_read",
+                BudgetPool::TokenBucket(IpReadBucketGuard::new(100, 10, 10_000, 3).unwrap()),
+            );
+
+        let entry_pairs = [
+            LinkedLimitWeightPair::new("lighter_create", 35),
+            LinkedLimitWeightPair::unit("lighter_rest"),
+            LinkedLimitWeightPair::new("ip_read", 90),
+        ];
+        assert_eq!(
+            multi
+                .try_admit_linked(1_000, OrderIntentClass::RiskIncreasingEntry, &entry_pairs)
+                .unwrap(),
+            BudgetDecision::Allowed
+        );
+        multi
+            .try_record_linked_dispatch(1_000, &entry_pairs)
+            .unwrap();
+
+        // Atomic rejection check: if `ip_read` lacks 20 tokens (only 10 left), NEITHER `lighter_create`
+        // nor `lighter_rest` may be debited by `admit_linked`, and repeated `limit_id` weights sum!
+        let blocked_pairs = [
+            LinkedLimitWeightPair::new("lighter_create", 2),
+            LinkedLimitWeightPair::unit("lighter_rest"),
+            LinkedLimitWeightPair::new("ip_read", 15),
+            LinkedLimitWeightPair::new("ip_read", 5),
+        ];
+        assert_eq!(
+            multi.admit_linked(1_000, OrderIntentClass::RiskIncreasingEntry, &blocked_pairs),
+            BudgetDecision::BlockedHardCap {
+                used_weight: 90,
+                max_weight: 100,
+            }
+        );
+
+        // Exempt ReduceOnlyExit / EmergencyHedge / Cancel MUST ALWAYS return Allowed even when
+        // pools are over cap / negative / halted, AND record_linked_dispatch MUST debit all pools!
+        let exit_pairs = [
+            LinkedLimitWeightPair::new("lighter_create", 10),
+            LinkedLimitWeightPair::unit("lighter_rest"),
+            LinkedLimitWeightPair::new("ip_read", 25),
+        ];
+        for class in [
+            OrderIntentClass::ReduceOnlyExit,
+            OrderIntentClass::EmergencyHedge,
+            OrderIntentClass::Cancel,
+        ] {
+            assert_eq!(
+                multi.admit_linked(1_000, class, &exit_pairs),
+                BudgetDecision::Allowed
+            );
+        }
+        multi.record_linked_dispatch(1_000, &exit_pairs);
+
+        // Subsequent RiskIncreasingEntry sees accurate reduced headroom across ALL linked pools:
+        // lighter_create is now 35 + 10 = 45 > 40, and ip_read is 10 - 25 = -15 (0 available)!
+        let probe_create = [LinkedLimitWeightPair::new("lighter_create", 1)];
+        assert_eq!(
+            multi.admit_linked(1_000, OrderIntentClass::RiskIncreasingEntry, &probe_create),
+            BudgetDecision::BlockedHardCap {
+                used_weight: 45,
+                max_weight: 40,
+            }
+        );
+        let probe_ip = [LinkedLimitWeightPair::new("ip_read", 1)];
+        assert_eq!(
+            multi.admit_linked(1_000, OrderIntentClass::RiskIncreasingEntry, &probe_ip),
+            BudgetDecision::BlockedHardCap {
+                used_weight: 100,
+                max_weight: 100,
+            }
+        );
+
+        // Rate-limit on one pool propagates BlockedCooldown / BlockedHalted to entries while exits stay Allowed.
+        assert!(
+            !multi
+                .record_rate_limit(1_000, "lighter_rest", None)
+                .unwrap()
+        );
+        let probe_rest = [LinkedLimitWeightPair::unit("lighter_rest")];
+        assert!(matches!(
+            multi.admit_linked(2_000, OrderIntentClass::RiskIncreasingEntry, &probe_rest),
+            BudgetDecision::BlockedCooldown { .. }
+        ));
+        assert_eq!(
+            multi.admit_linked(2_000, OrderIntentClass::EmergencyHedge, &probe_rest),
+            BudgetDecision::Allowed
+        );
+        assert!(
+            multi
+                .try_admit_linked(
+                    2_000,
+                    OrderIntentClass::RiskIncreasingEntry,
+                    &[LinkedLimitWeightPair::unit("missing_pool")]
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn shared_quota_backing_persists_state_across_reopen_and_syncs_budgets() {
+        let dir = std::env::temp_dir().join(format!("aleph-shared-quota-{}", uuid::Uuid::new_v4()));
+        let ledger_path = dir.join("lighter_rest.ledger");
+
+        let cfg = OrderBudgetConfig {
+            window_ms: 60_000,
+            max_weight_per_window: 10,
+            entry_soft_cap_pct: 80, // soft = 8
+            cooldown_ms_on_rate_limit: 15_000,
+            max_consecutive_rate_limits_before_halt: 2,
+        };
+
+        {
+            let backing_a = SharedQuotaBacking::open(&ledger_path, 16).unwrap();
+            let backing_b = SharedQuotaBacking::open(&ledger_path, 16).unwrap();
+            let mut budget_a = VenueOrderBudget::new(cfg)
+                .unwrap()
+                .with_shared_backing(backing_a);
+            let mut budget_b = VenueOrderBudget::new(cfg)
+                .unwrap()
+                .with_shared_backing(backing_b);
+
+            for i in 0..5 {
+                assert_eq!(
+                    budget_a
+                        .try_admit_and_record(
+                            1_000 + i * 10,
+                            OrderIntentClass::RiskIncreasingEntry,
+                            1
+                        )
+                        .unwrap(),
+                    BudgetDecision::Allowed
+                );
+            }
+            for i in 0..3 {
+                assert_eq!(
+                    budget_b
+                        .try_admit_and_record(
+                            1_100 + i * 10,
+                            OrderIntentClass::RiskIncreasingEntry,
+                            1
+                        )
+                        .unwrap(),
+                    BudgetDecision::Allowed
+                );
+            }
+            // Combined weight = 8 -> budget_a sees soft cap block immediately.
+            assert_eq!(
+                budget_a
+                    .try_admit_and_record(1_200, OrderIntentClass::RiskIncreasingEntry, 1)
+                    .unwrap(),
+                BudgetDecision::BlockedSoftCap {
+                    used_weight: 8,
+                    soft_limit: 8,
+                }
+            );
+            // Exempt exit still allowed AND debited into shared ledger (8 -> 11 > hard cap 10).
+            assert_eq!(
+                budget_b
+                    .try_admit_and_record(1_250, OrderIntentClass::ReduceOnlyExit, 3)
+                    .unwrap(),
+                BudgetDecision::Allowed
+            );
+            assert_eq!(budget_a.used_weight(1_250), 11);
+
+            // Trigger 1st rate limit -> cooldown visible across both handles; 2nd -> sticky halt.
+            assert!(!budget_a.record_rate_limit(1_300));
+            assert_eq!(budget_b.cooldown_remaining_ms(2_000), 14_300);
+            assert!(budget_b.record_rate_limit(2_100));
+            assert!(budget_a.is_halted());
+        }
+
+        // Re-open in a fresh instance: entries & halted header persist on disk.
+        let reopened = SharedQuotaBacking::open(&ledger_path, 16).unwrap();
+        let snap = reopened.snapshot(2_500, 60_000).unwrap();
+        assert!(snap.halted);
+        assert_eq!(snap.consecutive_rate_limits, 2);
+        assert_eq!(snap.window_weight, 11);
+        assert_eq!(snap.total_dispatches, 9);
+        assert_eq!(reopened.entries().unwrap().len(), 9);
+
+        // Verify fixed circular buffer wrap-around with small capacity = 4 and LighterStandardBudget.
+        let ring_path = dir.join("ring_wrap.ledger");
+        let ring = SharedQuotaBacking::open(&ring_path, 4).unwrap();
+        let mut rh_a = LighterStandardBudget::new(45, 60_000, 3)
+            .unwrap()
+            .with_shared_backing(ring.clone());
+        let mut rh_b = LighterStandardBudget::new(45, 60_000, 3)
+            .unwrap()
+            .with_shared_backing(SharedQuotaBacking::open(&ring_path, 4).unwrap());
+        for i in 0..4 {
+            rh_a.record_dispatch(1_000 + i, 1);
+        }
+        rh_b.record_dispatch(1_010, 3); // overwrites slot 0 (weight 1) -> 3*1 + 3 = 6
+        assert_eq!(rh_a.used_weight(1_010), 6);
+        assert_eq!(ring.entries().unwrap().len(), 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_quota_backing_multiprocess_helper() {
+        let Some(path) = std::env::var_os("ALEPH_SHARED_QUOTA_CHILD_PATH") else {
+            return;
+        };
+        let backing = SharedQuotaBacking::open(path, 256).unwrap();
+        let start_ms: u64 = std::env::var("ALEPH_SHARED_QUOTA_START_MS")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let hard_limit: u32 = std::env::var("ALEPH_SHARED_QUOTA_HARD_LIMIT")
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        let mut allowed_count = 0u32;
+        for i in 0..40u64 {
+            let dec = backing
+                .try_admit_and_record(
+                    start_ms + i,
+                    60_000,
+                    OrderIntentClass::RiskIncreasingEntry,
+                    1,
+                    hard_limit,
+                    hard_limit,
+                )
+                .unwrap();
+            if dec.is_allowed() {
+                allowed_count += 1;
+            }
+        }
+        assert!(allowed_count <= hard_limit);
+    }
+
+    #[test]
+    fn shared_quota_backing_multi_process_contention_enforces_single_ceiling() {
+        let dir = std::env::temp_dir().join(format!("aleph-shared-mp-{}", uuid::Uuid::new_v4()));
+        let ledger_path = dir.join("shared_mp.ledger");
+        let backing = SharedQuotaBacking::open(&ledger_path, 256).unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let hard_limit = 30u32;
+        let child_a = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "order_budget::tests::shared_quota_backing_multiprocess_helper",
+                "--nocapture",
+            ])
+            .env("ALEPH_SHARED_QUOTA_CHILD_PATH", &ledger_path)
+            .env("ALEPH_SHARED_QUOTA_START_MS", "10000")
+            .env("ALEPH_SHARED_QUOTA_HARD_LIMIT", hard_limit.to_string())
+            .spawn()
+            .unwrap();
+        let child_b = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "order_budget::tests::shared_quota_backing_multiprocess_helper",
+                "--nocapture",
+            ])
+            .env("ALEPH_SHARED_QUOTA_CHILD_PATH", &ledger_path)
+            .env("ALEPH_SHARED_QUOTA_START_MS", "10000")
+            .env("ALEPH_SHARED_QUOTA_HARD_LIMIT", hard_limit.to_string())
+            .spawn()
+            .unwrap();
+
+        // Parent also contends concurrently on the same flock-backed ledger.
+        for i in 0..40u64 {
+            let _ = backing
+                .try_admit_and_record(
+                    10_000 + i,
+                    60_000,
+                    OrderIntentClass::RiskIncreasingEntry,
+                    1,
+                    hard_limit,
+                    hard_limit,
+                )
+                .unwrap();
+        }
+
+        let status_a = child_a.wait_with_output().unwrap();
+        let status_b = child_b.wait_with_output().unwrap();
+        assert!(status_a.status.success(), "child_a failed: {status_a:?}");
+        assert!(status_b.status.success(), "child_b failed: {status_b:?}");
+
+        let snap = backing.snapshot(10_500, 60_000).unwrap();
+        assert_eq!(snap.window_weight, hard_limit);
+        let pids: std::collections::BTreeSet<u32> = backing
+            .entries()
+            .unwrap()
+            .into_iter()
+            .map(|e| e.pid)
+            .collect();
+        assert!(!pids.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

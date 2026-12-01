@@ -338,6 +338,134 @@ def stop_live():
         raise PermissionError(proc.stderr.strip()[:300] or "systemctl stop failed")
 
 
+_CHRONY_SECONDS_RE = re.compile(r"([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s+seconds?\b", re.IGNORECASE)
+
+
+def _parse_chrony_seconds(raw):
+    match = _CHRONY_SECONDS_RE.search(raw)
+    if not match:
+        raise ValueError(f"invalid chrony seconds field: {raw!r}")
+    value = float(match.group(1))
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite chrony seconds field: {raw!r}")
+    return value
+
+
+def parse_chronyc_tracking(text):
+    """Parse read-only `chronyc tracking` output into offset, delay, dispersion, leap, and UTC bound."""
+    fields = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        fields[key.strip().lower()] = val.strip()
+
+    for required in ("system time", "root delay", "root dispersion", "leap status"):
+        if required not in fields:
+            raise ValueError(f"missing chronyc tracking field: {required}")
+
+    sys_raw = fields["system time"]
+    sys_mag = _parse_chrony_seconds(sys_raw)
+    sys_lower = sys_raw.lower()
+    if "slow" in sys_lower:
+        offset_s = -abs(sys_mag)
+    elif "fast" in sys_lower:
+        offset_s = abs(sys_mag)
+    else:
+        offset_s = sys_mag
+
+    last_offset_s = _parse_chrony_seconds(fields["last offset"]) if "last offset" in fields else None
+    root_delay_s = _parse_chrony_seconds(fields["root delay"])
+    root_dispersion_s = _parse_chrony_seconds(fields["root dispersion"])
+    leap_status = fields["leap status"]
+    synchronized = leap_status.lower() not in ("not synchronised", "not synchronized", "")
+    worst_case_utc_bound_s = abs(offset_s) + abs(root_delay_s) / 2.0 + abs(root_dispersion_s)
+    return {
+        "offset_s": offset_s,
+        "last_offset_s": last_offset_s,
+        "root_delay_s": root_delay_s,
+        "root_dispersion_s": root_dispersion_s,
+        "leap_status": leap_status,
+        "synchronized": synchronized,
+        "worst_case_utc_bound_s": worst_case_utc_bound_s,
+        "worst_case_utc_bound_ms": worst_case_utc_bound_s * 1000.0,
+    }
+
+
+def chrony_status(timeout=2):
+    """Read-only `chronyc tracking` probe; returns unavailable on missing/error without raising."""
+    try:
+        proc = subprocess.run(["chronyc", "tracking"], capture_output=True, text=True,
+                              timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"state": "unavailable", "error": type(exc).__name__}
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()[:200] or f"exit {proc.returncode}"
+        return {"state": "unavailable", "error": detail}
+    try:
+        parsed = parse_chronyc_tracking(proc.stdout)
+    except ValueError as exc:
+        return {"state": "unavailable", "error": str(exc)}
+    return {"state": "ok", **parsed}
+
+
+def parse_cgroup_cpu_stat(text):
+    """Parse Linux cgroup v2 `cpu.stat` text into throttling and usage counters."""
+    raw = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.split()
+        if len(parts) != 2:
+            raise ValueError(f"invalid cpu.stat line: {line!r}")
+        key, val_str = parts
+        try:
+            val = int(val_str)
+        except ValueError as exc:
+            raise ValueError(f"non-integer cpu.stat value for {key}: {val_str!r}") from exc
+        if val < 0:
+            raise ValueError(f"negative cpu.stat value for {key}: {val}")
+        raw[key] = val
+    if not raw:
+        raise ValueError("empty cpu.stat payload")
+    nr_throttled = raw.get("nr_throttled", 0)
+    throttled_usec = raw.get("throttled_usec", 0)
+    return {
+        "nr_throttled": nr_throttled,
+        "throttled_usec": throttled_usec,
+        "throttled_ms": throttled_usec / 1000.0,
+        "nr_periods": raw.get("nr_periods"),
+        "usage_usec": raw.get("usage_usec"),
+    }
+
+
+def cgroup_v2_stat_path(cgroup_root="/sys/fs/cgroup", proc_cgroup_path="/proc/self/cgroup"):
+    """Resolve the cgroup v2 `cpu.stat` path from `/proc/self/cgroup`, falling back to root."""
+    root = Path(cgroup_root)
+    try:
+        proc_text = Path(proc_cgroup_path).read_text(encoding="utf-8")
+    except OSError:
+        return root / "cpu.stat"
+    for line in proc_text.splitlines():
+        parts = line.strip().split(":", 2)
+        if len(parts) == 3 and parts[0] == "0":
+            rel = parts[2].lstrip("/")
+            return (root / rel / "cpu.stat") if rel else (root / "cpu.stat")
+    return root / "cpu.stat"
+
+
+def cgroup_cpu_status(path=None):
+    """Read-only cgroup v2 `cpu.stat` probe; returns unavailable on missing/error without raising."""
+    target = Path(path) if path is not None else cgroup_v2_stat_path()
+    try:
+        text = target.read_text(encoding="utf-8")
+        parsed = parse_cgroup_cpu_stat(text)
+    except (OSError, ValueError) as exc:
+        return {"state": "unavailable", "path": str(target), "error": str(exc)}
+    return {"state": "ok", "path": str(target), **parsed}
+
+
 def disk_status(paths=(TELEMETRY_DIR, DB_PATH, "/")):
     for candidate in paths:
         target = Path(candidate)
@@ -413,6 +541,8 @@ class Handler(BaseHTTPRequestHandler):
                     "release": self.server.release, "services": services(),
                     "markets": markets(), "accounts": self.server.accounts.snapshots.copy(),
                     "disk": disk_status(),
+                    "clock": chrony_status(),
+                    "cpu_stat": cgroup_cpu_status(),
                     "control_enabled": bool(CONTROL_TOKEN),
                     "alerts": self.server.alerter.snapshot()}
         if route == "/api/alerts":

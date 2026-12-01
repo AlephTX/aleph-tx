@@ -12,7 +12,7 @@ use std::{
 };
 
 /// Versioned snapshot identifier for audited venue latency, fee, and quota semantics.
-pub const VENUE_CAPABILITY_SNAPSHOT_VERSION: &str = "2026-11-22.v2";
+pub const VENUE_CAPABILITY_SNAPSHOT_VERSION: &str = "2026-12-01.v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -80,6 +80,20 @@ pub struct VenueExecutionCapability {
     pub batch_quota_semantics: BatchQuotaSemantics,
     pub grouped_orders_semantics: GroupedOrdersSemantics,
     pub scheduled_cancel_support: ScheduledCancelSupport,
+    /// Audited per-minute create-order limit (`None` when governed by lifetime/volume pools).
+    pub max_creates_per_min: Option<u32>,
+    /// Audited per-minute cancel-order limit (`None` when governed by lifetime/volume pools).
+    pub max_cancels_per_min: Option<u32>,
+    /// Audited per-minute REST request (or weighted REST) ceiling (`None` when token-bucketed).
+    pub max_rest_requests_per_min: Option<u32>,
+    /// Conservative per-minute entry order soft ceiling leaving exit/hedge headroom.
+    pub soft_entry_cap_per_min: Option<u32>,
+    /// Static cooldown (`ms`) enforced after an HTTP `429` / `405` rate-limit response.
+    pub rate_limit_cooldown_ms: Option<u64>,
+    /// Per-IP token-bucket capacity for read/REST weight (`None` when not token-bucketed).
+    pub ip_bucket_capacity: Option<u32>,
+    /// Per-IP token-bucket refill rate in weight units per second.
+    pub ip_bucket_refill_per_sec: Option<u32>,
     pub primary_source: &'static str,
 }
 
@@ -114,6 +128,15 @@ pub fn audited_execution_capabilities() -> Vec<VenueExecutionCapability> {
             batch_quota_semantics: PerTransaction,
             grouped_orders_semantics: ConditionalAttachedOnly,
             scheduled_cancel_support: SdkDocumentedProbeRequired,
+            // Mainnet-audited Lighter Standard limits: 40 L2Create/60s, 40 L2Cancel/60s
+            // (PerTransaction), 60 REST/60s; 30/min soft entry cap reserves 25% headroom.
+            max_creates_per_min: Some(40),
+            max_cancels_per_min: Some(40),
+            max_rest_requests_per_min: Some(60),
+            soft_entry_cap_per_min: Some(30),
+            rate_limit_cooldown_ms: Some(60_000),
+            ip_bucket_capacity: None,
+            ip_bucket_refill_per_sec: None,
             primary_source: "https://docs.lighter.xyz/developers/reference/account-types",
         },
         VenueExecutionCapability {
@@ -133,6 +156,14 @@ pub fn audited_execution_capabilities() -> Vec<VenueExecutionCapability> {
             batch_quota_semantics: PerTransaction,
             grouped_orders_semantics: ConditionalAttachedOnly,
             scheduled_cancel_support: SdkDocumentedProbeRequired,
+            // 0-stake sendTx baseline (4,000/min); weighted REST bucket (24,000/min).
+            max_creates_per_min: Some(4_000),
+            max_cancels_per_min: Some(4_000),
+            max_rest_requests_per_min: Some(24_000),
+            soft_entry_cap_per_min: None,
+            rate_limit_cooldown_ms: Some(60_000),
+            ip_bucket_capacity: None,
+            ip_bucket_refill_per_sec: None,
             primary_source: "https://docs.lighter.xyz/developers/reference/account-types",
         },
         VenueExecutionCapability {
@@ -152,6 +183,14 @@ pub fn audited_execution_capabilities() -> Vec<VenueExecutionCapability> {
             batch_quota_semantics: PerTransaction,
             grouped_orders_semantics: ConditionalAttachedOnly,
             scheduled_cancel_support: SdkDocumentedProbeRequired,
+            // 0-stake sendTx baseline (4,000/min); weighted REST bucket (24,000/min).
+            max_creates_per_min: Some(4_000),
+            max_cancels_per_min: Some(4_000),
+            max_rest_requests_per_min: Some(24_000),
+            soft_entry_cap_per_min: None,
+            rate_limit_cooldown_ms: Some(60_000),
+            ip_bucket_capacity: None,
+            ip_bucket_refill_per_sec: None,
             primary_source: "https://docs.lighter.xyz/developers/reference/account-types",
         },
         VenueExecutionCapability {
@@ -171,6 +210,15 @@ pub fn audited_execution_capabilities() -> Vec<VenueExecutionCapability> {
             batch_quota_semantics: PerTransaction,
             grouped_orders_semantics: ConditionalAttachedOnly,
             scheduled_cancel_support: SdkDocumentedProbeRequired,
+            // Mainnet-audited Lighter-RH Standard limits: 40 L2Create/60s, 40 L2Cancel/60s
+            // (PerTransaction), 60 REST/60s; 30/min soft entry cap reserves 25% headroom.
+            max_creates_per_min: Some(40),
+            max_cancels_per_min: Some(40),
+            max_rest_requests_per_min: Some(60),
+            soft_entry_cap_per_min: Some(30),
+            rate_limit_cooldown_ms: Some(60_000),
+            ip_bucket_capacity: None,
+            ip_bucket_refill_per_sec: None,
             primary_source: "https://docs.lighter.xyz/developers/robinhood-chain/overview",
         },
         VenueExecutionCapability {
@@ -190,6 +238,14 @@ pub fn audited_execution_capabilities() -> Vec<VenueExecutionCapability> {
             batch_quota_semantics: PerTransaction,
             grouped_orders_semantics: ConditionalAttachedOnly,
             scheduled_cancel_support: SdkDocumentedProbeRequired,
+            // 0-stake sendTx baseline (4,000/min); weighted REST bucket (24,000/min).
+            max_creates_per_min: Some(4_000),
+            max_cancels_per_min: Some(4_000),
+            max_rest_requests_per_min: Some(24_000),
+            soft_entry_cap_per_min: None,
+            rate_limit_cooldown_ms: Some(60_000),
+            ip_bucket_capacity: None,
+            ip_bucket_refill_per_sec: None,
             primary_source: "https://docs.lighter.xyz/developers/robinhood-chain/overview",
         },
         VenueExecutionCapability {
@@ -211,6 +267,14 @@ pub fn audited_execution_capabilities() -> Vec<VenueExecutionCapability> {
             batch_quota_semantics: PerTransaction,
             grouped_orders_semantics: ConditionalAttachedOnly,
             scheduled_cancel_support: SdkDocumentedProbeRequired,
+            // 0-stake sendTx baseline (4,000/min); weighted REST bucket (24,000/min).
+            max_creates_per_min: Some(4_000),
+            max_cancels_per_min: Some(4_000),
+            max_rest_requests_per_min: Some(24_000),
+            soft_entry_cap_per_min: None,
+            rate_limit_cooldown_ms: Some(60_000),
+            ip_bucket_capacity: None,
+            ip_bucket_refill_per_sec: None,
             primary_source: "https://docs.lighter.xyz/developers/robinhood-chain/overview",
         },
         VenueExecutionCapability {
@@ -229,7 +293,14 @@ pub fn audited_execution_capabilities() -> Vec<VenueExecutionCapability> {
             taker_fee_bps: dec("4.50"),
             batch_quota_semantics: RateLimitedApi,
             grouped_orders_semantics: GroupedOrdersSemantics::Unsupported,
-            scheduled_cancel_support: ScheduledCancelSupport::Unsupported,
+            scheduled_cancel_support: Supported,
+            max_creates_per_min: None,
+            max_cancels_per_min: None,
+            max_rest_requests_per_min: None,
+            soft_entry_cap_per_min: None,
+            rate_limit_cooldown_ms: None,
+            ip_bucket_capacity: Some(1_500),
+            ip_bucket_refill_per_sec: Some(25),
             primary_source: "arcus_v1_feetiers_20261117.json#sha256=0d608aa1",
         },
         // Default Arcus RWA schedule (0.00 / 2.25 bps); markets with hasCustomFeeSchedule=true
@@ -250,7 +321,14 @@ pub fn audited_execution_capabilities() -> Vec<VenueExecutionCapability> {
             taker_fee_bps: dec("2.25"),
             batch_quota_semantics: RateLimitedApi,
             grouped_orders_semantics: GroupedOrdersSemantics::Unsupported,
-            scheduled_cancel_support: ScheduledCancelSupport::Unsupported,
+            scheduled_cancel_support: Supported,
+            max_creates_per_min: None,
+            max_cancels_per_min: None,
+            max_rest_requests_per_min: None,
+            soft_entry_cap_per_min: None,
+            rate_limit_cooldown_ms: None,
+            ip_bucket_capacity: Some(1_500),
+            ip_bucket_refill_per_sec: Some(25),
             primary_source: "arcus_v1_feetiers_20261117.json#sha256=0d608aa1",
         },
         VenueExecutionCapability {
@@ -269,7 +347,14 @@ pub fn audited_execution_capabilities() -> Vec<VenueExecutionCapability> {
             taker_fee_bps: dec("2.30"),
             batch_quota_semantics: RateLimitedApi,
             grouped_orders_semantics: GroupedOrdersSemantics::Unsupported,
-            scheduled_cancel_support: ScheduledCancelSupport::Unsupported,
+            scheduled_cancel_support: Supported,
+            max_creates_per_min: None,
+            max_cancels_per_min: None,
+            max_rest_requests_per_min: None,
+            soft_entry_cap_per_min: None,
+            rate_limit_cooldown_ms: None,
+            ip_bucket_capacity: Some(1_500),
+            ip_bucket_refill_per_sec: Some(25),
             primary_source: "arcus_v1_feetiers_20261117.json#sha256=0d608aa1",
         },
         VenueExecutionCapability {
@@ -288,7 +373,14 @@ pub fn audited_execution_capabilities() -> Vec<VenueExecutionCapability> {
             taker_fee_bps: dec("1.15"),
             batch_quota_semantics: RateLimitedApi,
             grouped_orders_semantics: GroupedOrdersSemantics::Unsupported,
-            scheduled_cancel_support: ScheduledCancelSupport::Unsupported,
+            scheduled_cancel_support: Supported,
+            max_creates_per_min: None,
+            max_cancels_per_min: None,
+            max_rest_requests_per_min: None,
+            soft_entry_cap_per_min: None,
+            rate_limit_cooldown_ms: None,
+            ip_bucket_capacity: Some(1_500),
+            ip_bucket_refill_per_sec: Some(25),
             primary_source: "arcus_v1_feetiers_20261117.json#sha256=0d608aa1",
         },
         VenueExecutionCapability {
@@ -308,6 +400,13 @@ pub fn audited_execution_capabilities() -> Vec<VenueExecutionCapability> {
             batch_quota_semantics: RateLimitedApi,
             grouped_orders_semantics: ConditionalAttachedOnly,
             scheduled_cancel_support: Supported,
+            max_creates_per_min: None,
+            max_cancels_per_min: None,
+            max_rest_requests_per_min: Some(1_200),
+            soft_entry_cap_per_min: None,
+            rate_limit_cooldown_ms: None,
+            ip_bucket_capacity: None,
+            ip_bucket_refill_per_sec: None,
             primary_source: "https://hyperliquid.gitbook.io/hyperliquid-docs/trading/fees",
         },
     ]
@@ -676,7 +775,7 @@ pub fn select_execution_topology_with_policy(
     })
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OrderSupport {
     ExistingGateway,
@@ -730,7 +829,7 @@ impl Default for VenueRegistry {
                     "lighter:robinhood",
                     "lighter",
                     None,
-                    ReadOnly,
+                    ExistingGateway,
                     LimitOrderBook,
                 ),
                 (
@@ -2128,38 +2227,91 @@ mod tests {
         }
     }
 
-    /// The capability table is a pinned snapshot (`VENUE_CAPABILITY_SNAPSHOT_VERSION`) that
-    /// research scripts cite, so its rows change only with a version bump. Arcus documents
-    /// `scheduleCancel` (dead man's switch) after that snapshot was taken; the transport
-    /// profile records it as `Supported`. Every other venue must agree.
-    ///
-    /// The Arcus exemption is valid only for snapshot `2026-11-22.v2`. The next version bump
-    /// must update the Arcus `scheduled_cancel_support` rows to match the transport profile
-    /// and delete `KNOWN_SNAPSHOT_LAG`; the version assertion below fails until it does.
+    /// The capability table and transport registry agree on `scheduled_cancel_support`
+    /// across all audited venues.
     #[test]
     fn scheduled_cancel_agrees_between_capability_and_transport_registries() {
-        const KNOWN_SNAPSHOT_LAG: &[&str] = &["arcus"];
         for cap in audited_execution_capabilities() {
             let profile = lookup_venue_transport_profile(cap.venue_id)
                 .unwrap_or_else(|| panic!("no transport profile for {}", cap.venue_id));
-            if KNOWN_SNAPSHOT_LAG.contains(&cap.venue_id) {
-                assert_eq!(
-                    VENUE_CAPABILITY_SNAPSHOT_VERSION, "2026-11-22.v2",
-                    "the snapshot version changed: reconcile the Arcus scheduled-cancel \
-                     capability rows with the transport profile and delete KNOWN_SNAPSHOT_LAG"
-                );
-                assert_eq!(
-                    cap.scheduled_cancel_support,
-                    ScheduledCancelSupport::Unsupported
-                );
-                assert_eq!(profile.scheduled_cancel, ScheduledCancelSupport::Supported);
-                continue;
-            }
             assert_eq!(
                 cap.scheduled_cancel_support, profile.scheduled_cancel,
                 "scheduled cancel disagreement for {} tier {}",
                 cap.venue_id, cap.tier
             );
         }
+    }
+
+    #[test]
+    fn capability_snapshot_exposes_audited_rate_limits_and_rh_gateway_support() {
+        assert_eq!(VENUE_CAPABILITY_SNAPSHOT_VERSION, "2026-12-01.v1");
+        let registry = VenueRegistry::default();
+        for cap in audited_execution_capabilities() {
+            assert_eq!(cap.snapshot_version, VENUE_CAPABILITY_SNAPSHOT_VERSION);
+        }
+
+        // Lighter Standard (Core & RH): 40 creates/min, 40 cancels/min, 60 REST/min,
+        // 30/min soft entry cap, 60s cooldown, PerTransaction batch semantics.
+        for venue in ["lighter", "lighter_robinhood"] {
+            let std_cap = registry
+                .resolve_execution_capability(venue, "standard", "equity")
+                .unwrap();
+            assert_eq!(std_cap.max_creates_per_min, Some(40));
+            assert_eq!(std_cap.max_cancels_per_min, Some(40));
+            assert_eq!(std_cap.max_rest_requests_per_min, Some(60));
+            assert_eq!(std_cap.soft_entry_cap_per_min, Some(30));
+            assert_eq!(std_cap.rate_limit_cooldown_ms, Some(60_000));
+            assert_eq!(std_cap.ip_bucket_capacity, None);
+            assert_eq!(std_cap.ip_bucket_refill_per_sec, None);
+            assert_eq!(
+                std_cap.batch_quota_semantics,
+                BatchQuotaSemantics::PerTransaction
+            );
+
+            for tier in ["plus", "premium"] {
+                let tier_cap = registry
+                    .resolve_execution_capability(venue, tier, "crypto")
+                    .unwrap();
+                assert_eq!(tier_cap.max_creates_per_min, Some(4_000));
+                assert_eq!(tier_cap.max_cancels_per_min, Some(4_000));
+                assert_eq!(tier_cap.max_rest_requests_per_min, Some(24_000));
+                assert_eq!(tier_cap.soft_entry_cap_per_min, None);
+                assert_eq!(tier_cap.rate_limit_cooldown_ms, Some(60_000));
+                assert_eq!(
+                    tier_cap.batch_quota_semantics,
+                    BatchQuotaSemantics::PerTransaction
+                );
+            }
+        }
+
+        // Arcus: USDG settlement, IP read bucket 1500 @ 25/s, ScheduledCancel Supported.
+        for asset_class in ["crypto", "equity"] {
+            for tier in ["level_0", "level_4"] {
+                let arcus_cap = registry
+                    .resolve_execution_capability("arcus", tier, asset_class)
+                    .unwrap();
+                assert_eq!(arcus_cap.settlement_currency, "USDG");
+                assert_eq!(arcus_cap.ip_bucket_capacity, Some(1_500));
+                assert_eq!(arcus_cap.ip_bucket_refill_per_sec, Some(25));
+                assert_eq!(
+                    arcus_cap.scheduled_cancel_support,
+                    ScheduledCancelSupport::Supported
+                );
+                assert_eq!(arcus_cap.max_creates_per_min, None);
+                assert_eq!(arcus_cap.max_cancels_per_min, None);
+            }
+        }
+
+        // Hyperliquid Core: USDC settlement, 1200 REST weight/min.
+        let hl_cap = registry
+            .resolve_execution_capability("hyperliquid", "base", "crypto")
+            .unwrap();
+        assert_eq!(hl_cap.settlement_currency, "USDC");
+        assert_eq!(hl_cap.max_rest_requests_per_min, Some(1_200));
+
+        // Lighter Robinhood supports live IOC execution via the Lighter gateway.
+        let rh = registry.get("lighter_robinhood").unwrap();
+        assert_eq!(rh.order_support, OrderSupport::ExistingGateway);
+        assert!(rh.has_order_book());
     }
 }

@@ -6,6 +6,7 @@ description = "Institutional-grade quantitative trading system"
 
 [features]
 research-replay = ["tokio/test-util"]
+experimental-strategies = []
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }

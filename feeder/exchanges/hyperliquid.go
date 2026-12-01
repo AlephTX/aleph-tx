@@ -40,6 +40,15 @@ type Hyperliquid struct {
 	symMap      map[string]hlTarget
 	subOpts     map[string]hlSubOptions
 	errorFrames atomic.Uint64
+	// Optional hook invoked after reading a socket frame and stamping receivedAt (tests only).
+	onFrameRead func(context.Context)
+}
+
+func receiptNsFromTime(receivedAt time.Time) uint64 {
+	if ns := receivedAt.UnixNano(); ns > 0 {
+		return uint64(ns)
+	}
+	return 0
 }
 
 func classifyHyperliquidExchange(rawCoin string) (uint8, bool) {
@@ -556,19 +565,25 @@ func (h *Hyperliquid) connect(ctx context.Context, lastBboPub, lastDepthPub map[
 		if _, err := frameBuf.ReadFrom(r); err != nil {
 			return err
 		}
-		if err := h.handleMessageWithDepth(frameBuf.Bytes(), time.Now(), lastBboPub, lastDepthPub); err != nil {
+		// Stamp FeederReceiptNs immediately upon reading the socket frame,
+		// before optional test hooks or JSON decode/dispatch.
+		receivedAt := time.Now()
+		if h.onFrameRead != nil {
+			h.onFrameRead(ctx)
+		}
+		if err := h.handleMessageWithDepth(frameBuf.Bytes(), receivedAt, lastBboPub, lastDepthPub); err != nil {
 			return err
 		}
 	}
 }
 
-func (h *Hyperliquid) handleMessage(raw []byte, now time.Time, lastPublication map[hlTarget]int64) error {
-	return h.handleMessageWithDepth(raw, now, lastPublication, lastPublication)
+func (h *Hyperliquid) handleMessage(raw []byte, receivedAt time.Time, lastPublication map[hlTarget]int64) error {
+	return h.handleMessageWithDepth(raw, receivedAt, lastPublication, lastPublication)
 }
 
 func (h *Hyperliquid) handleMessageWithDepth(
 	raw []byte,
-	now time.Time,
+	receivedAt time.Time,
 	lastBboPub, lastDepthPub map[hlTarget]int64,
 ) error {
 	env := hlEnvPool.Get().(*hlEnvelopeBorrowed)
@@ -583,9 +598,9 @@ func (h *Hyperliquid) handleMessageWithDepth(
 	}
 	switch {
 	case bytes.Equal(env.Channel, hlChannelL2Book):
-		return h.handleL2Book(env.Data, now, lastBboPub, lastDepthPub)
+		return h.handleL2Book(env.Data, receivedAt, lastBboPub, lastDepthPub)
 	case bytes.Equal(env.Channel, hlChannelBBO):
-		return h.handleBBO(env.Data, now, lastBboPub)
+		return h.handleBBO(env.Data, receivedAt, lastBboPub)
 	case bytes.Equal(env.Channel, hlChannelError):
 		count := h.errorFrames.Add(1)
 		log.Printf("hyperliquid: server error frame (count=%d): %s", count, sanitizeHyperliquidErrorData(env.Data))
@@ -614,7 +629,7 @@ func sanitizeHyperliquidErrorData(raw []byte) string {
 
 func (h *Hyperliquid) handleL2Book(
 	data []byte,
-	now time.Time,
+	receivedAt time.Time,
 	lastBboPub, lastDepthPub map[hlTarget]int64,
 ) error {
 	book := hlL2Pool.Get().(*hlL2BookPooled)
@@ -632,7 +647,7 @@ func (h *Hyperliquid) handleL2Book(
 	if !ok || book.Time < minHyperliquidUnixMilli {
 		return nil
 	}
-	if book.Time > now.Add(time.Second).UnixMilli() {
+	if book.Time > receivedAt.Add(time.Second).UnixMilli() {
 		return fmt.Errorf("market %s: future book timestamp", string(book.Coin))
 	}
 	// Evaluate both streams before updating so aliased test maps work consistently.
@@ -681,7 +696,7 @@ func (h *Hyperliquid) handleL2Book(
 
 	tsNs := uint64(book.Time) * 1_000_000 // ms -> ns
 	if bboFresh && h.matrix != nil {
-		h.matrix.WriteBBOWithReceipt(target.exchangeID, target.symbolID, tsNs, uint64(now.UnixNano()), bids[0].Price, bids[0].Size, asks[0].Price, asks[0].Size)
+		h.matrix.WriteBBOWithReceipt(target.exchangeID, target.symbolID, tsNs, receiptNsFromTime(receivedAt), bids[0].Price, bids[0].Size, asks[0].Price, asks[0].Size)
 		lastBboPub[target] = book.Time
 	}
 	if depthFresh && h.depthWriter != nil {
@@ -693,7 +708,7 @@ func (h *Hyperliquid) handleL2Book(
 
 func (h *Hyperliquid) handleBBO(
 	data []byte,
-	now time.Time,
+	receivedAt time.Time,
 	lastBboPub map[hlTarget]int64,
 ) error {
 	ev := hlBBOPool.Get().(*hlBBOPooled)
@@ -710,7 +725,7 @@ func (h *Hyperliquid) handleBBO(
 	if !ok || ev.Time < minHyperliquidUnixMilli || ev.Time < lastBboPub[target] {
 		return nil
 	}
-	if ev.Time > now.Add(time.Second).UnixMilli() {
+	if ev.Time > receivedAt.Add(time.Second).UnixMilli() {
 		return fmt.Errorf("market %s: future bbo timestamp", string(ev.Coin))
 	}
 	if ev.BBO.len != 2 || !ev.BBO.present[0] || !ev.BBO.present[1] {
@@ -732,7 +747,7 @@ func (h *Hyperliquid) handleBBO(
 	}
 	if h.matrix != nil {
 		tsNs := uint64(ev.Time) * 1_000_000 // ms -> ns
-		h.matrix.WriteBBOWithReceipt(target.exchangeID, target.symbolID, tsNs, uint64(now.UnixNano()), bidPx, bidSz, askPx, askSz)
+		h.matrix.WriteBBOWithReceipt(target.exchangeID, target.symbolID, tsNs, receiptNsFromTime(receivedAt), bidPx, bidSz, askPx, askSz)
 	}
 	lastBboPub[target] = ev.Time
 	return nil

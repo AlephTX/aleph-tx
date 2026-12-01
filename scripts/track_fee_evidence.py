@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Shared pure-stdlib fee-evidence loader and OPT-01 capability resolver for Track 01-03 scripts.
 
-Synchronized with `VENUE_CAPABILITY_SNAPSHOT_VERSION = "2026-11-22.v2"` in `src/venues.rs`.
+Synchronized with `VENUE_CAPABILITY_SNAPSHOT_VERSION = "2026-12-01.v1"` in `src/venues.rs`.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ import math
 from pathlib import Path
 from typing import Any, Sequence
 
-VENUE_CAPABILITY_SNAPSHOT_VERSION = "2026-11-22.v2"
+VENUE_CAPABILITY_SNAPSHOT_VERSION = "2026-12-01.v1"
 
 ARCUS_FEE_TIERS: dict[str, dict[str, Any]] = {
     "level_0": {

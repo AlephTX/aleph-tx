@@ -131,12 +131,56 @@ class TestWindowSelection(unittest.TestCase):
                 rows = ex.export_window(None, Path("/lakehouse"), camp, ["AMZN"], out_dir, base)
         self.assertEqual(len(rows), 1)
         row = rows[0]
-        self.assertEqual(row["status"], "exported")
+        self.assertEqual(row["status"], "exported_diagnostic_short")
         self.assertNotIn("covers_full_10h", row)
         self.assertIs(row["input_covers_10h"], True)
+        self.assertIs(row["covers_full_10h_active"], False)
+        self.assertEqual(row["declared_end_ms"], t1)
         self.assertEqual(row["warmup_secs"], 1800.0)
         self.assertEqual(row["drain_secs"], 60.0)
-        self.assertEqual(row["active_quoting_secs"], 34140.0)  # 9h29m = 36000 - 1800 - 60
+        self.assertEqual(row["active_quoting_secs"], 34440.0)  # 10h05m - 30m - 1m = 9h34m
+
+    def test_export_window_full_10h_active_quoting_boundary(self) -> None:
+        t0 = 1_700_000_000_000
+        warmup_ms = int(m2.DEFAULT_WARMUP_MS)
+        drain_ms = int(m2.DEFAULT_TERMINAL_DRAIN_MS)
+        full_span_ms = warmup_ms + m2.TEN_HOURS_MS + drain_ms
+        base = ex.load_base_profile(ex.DEFAULT_BASE_PROFILE)
+        camp = {
+            "window": "w02",
+            "window_num": 2,
+            "split": "selection_dev",
+            "campaign_id": "tokyo-rwa-20261102T000000Z-w02",
+            "utc_date": "2026-11-02",
+        }
+        for extra_ms, expect_status, expect_full, expect_active in (
+            (300_000, "exported", True, 36_000.0),
+            (0, "exported", True, 36_000.0),
+            (-1_000, "exported_diagnostic_short", False, 35_999.0),
+        ):
+            t1 = t0 + full_span_ms + extra_ms
+            arcus_books = [(t0, 99.9, 10.0, 100.1, 10.0), (t1, 99.9, 10.0, 100.1, 10.0)]
+            rh_books = [(t0, 99.9, 10.0, 100.1, 10.0), (t1, 99.9, 10.0, 100.1, 10.0)]
+            arcus_trades = [(t0 + 1000, "BUY", 100.1, 1.0)]
+            with tempfile.TemporaryDirectory() as td:
+                out_dir = Path(td)
+                (out_dir / "state").mkdir()
+                with (
+                    mock.patch.object(ex.m2, "campaign_parquet_files", return_value=["f.parquet"]),
+                    mock.patch.object(ex.m2, "_load_venue_bbo_events", side_effect=[
+                        {"AMZN-USD": (arcus_books, 0.01)},
+                        {"11": (rh_books, 0.01)},
+                    ]),
+                    mock.patch.object(ex.m2, "_load_venue_trades_events", return_value={"AMZN-USD": arcus_trades}),
+                ):
+                    rows = ex.export_window(None, Path("/lakehouse"), camp, ["AMZN"], out_dir, base)
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            self.assertEqual(row["status"], expect_status)
+            self.assertIs(row["covers_full_10h_active"], expect_full)
+            self.assertIs(row["input_covers_10h"], True)
+            self.assertEqual(row["active_quoting_secs"], expect_active)
+            self.assertEqual(row["declared_end_ms"], min(t1, t0 + full_span_ms))
 
 
 class TestCompare(unittest.TestCase):
@@ -254,6 +298,79 @@ class TestCompare(unittest.TestCase):
         self.assertTrue(ovr["results"][0]["profile_overridden"])
         self.assertEqual(ovr["results"][0]["expected_profile_sha256"], profile_sha)
         self.assertEqual(ovr["results"][0]["actual_profile_sha256"], edited_sha)
+
+    def test_diff_reports_float_atol_behavior(self) -> None:
+        a = {"orders_placed": 2, "pnl": 1.0, "nested": [0.0, {"v": 2.5}], "flag": False}
+        b = {"orders_placed": 2, "pnl": 1.0 + 1e-12, "nested": [5e-13, {"v": 2.5 - 5e-13}], "flag": False}
+        self.assertEqual(set(ex.diff_reports(a, b)), {"pnl", "nested"})
+        self.assertEqual(ex.diff_reports(a, b, float_atol=1e-9), {})
+
+        # Integer counts and bool-vs-number must never be masked by float_atol
+        c = {"orders_placed": 3, "pnl": 1.0, "nested": [0.0, {"v": 2.5}], "flag": 0.0}
+        d = ex.diff_reports(a, c, float_atol=2.0)
+        self.assertEqual(set(d), {"orders_placed", "flag"})
+
+        with self.assertRaises(ValueError):
+            ex.diff_reports(a, b, float_atol=-1e-9)
+
+    def test_compare_filters_short_diagnostics_and_supports_float_atol(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rows = []
+            for win, status, extra in (
+                ("w01", "exported", {"covers_full_10h_active": True, "input_covers_10h": True, "active_quoting_secs": 36000.0}),
+                ("w02", "exported_diagnostic_short", {"covers_full_10h_active": False, "input_covers_10h": True, "active_quoting_secs": 34440.0}),
+                ("w03", "exported", {"input_covers_10h": True, "active_quoting_secs": 34140.0}),
+            ):
+                tape = root / f"{win}_AMZN.jsonl"
+                _n, tape_sha = ex.write_tape(tape, [(1, 0, 99.0, 1.0, 100.0, 1.0)])
+                profile = root / f"{win}_AMZN.toml"
+                profile.write_text("dry_run = true\n", encoding="utf-8")
+                profile_sha = hashlib.sha256(profile.read_bytes()).hexdigest()
+                rows.append(
+                    {
+                        "status": status,
+                        "window": win,
+                        "symbol": "AMZN",
+                        "tape": tape.name,
+                        "profile": profile.name,
+                        "tape_sha256": tape_sha,
+                        "profile_sha256": profile_sha,
+                        **extra,
+                    }
+                )
+            (root / "manifest.json").write_text(json.dumps({"rows": rows}), encoding="utf-8")
+
+            base_bin = root / "base_bin"
+            cand_bin = root / "cand_bin"
+            base_bin.write_text(f"#!{sys.executable}\nprint('{{\"pnl\": 1.0, \"orders\": 2}}')\n", encoding="utf-8")
+            cand_bin.write_text(f"#!{sys.executable}\nprint('{{\"pnl\": 1.000000000001, \"orders\": 2}}')\n", encoding="utf-8")
+            os.chmod(base_bin, 0o755)
+            os.chmod(cand_bin, 0o755)
+
+            out = root / "cmp.json"
+            rc_strict = ex.main(["compare", "--tape-dir", td, "--baseline", str(base_bin), "--candidate", str(cand_bin), "--output", str(out)])
+            strict_rep = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(rc_strict, 1)
+            self.assertEqual(strict_rep["runs"], 1)
+            self.assertEqual(strict_rep["skipped_short_diagnostics"], 2)
+            self.assertEqual([r["window"] for r in strict_rep["results"]], ["w01"])
+            self.assertEqual(strict_rep["different"], 1)
+
+            rc_tol = ex.main(["compare", "--tape-dir", td, "--baseline", str(base_bin), "--candidate", str(cand_bin), "--float-atol", "1e-9", "--output", str(out)])
+            tol_rep = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(rc_tol, 0)
+            self.assertEqual(tol_rep["runs"], 1)
+            self.assertEqual(tol_rep["identical"], 1)
+            self.assertFalse(tol_rep["results"][0]["stdout_byte_identical"])
+            self.assertEqual(tol_rep["float_atol"], 1e-9)
+
+            rc_all = ex.main(["compare", "--tape-dir", td, "--baseline", str(base_bin), "--candidate", str(cand_bin), "--include-short-diagnostics", "--float-atol", "1e-9", "--output", str(out)])
+            all_rep = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(rc_all, 0)
+            self.assertEqual(all_rep["runs"], 3)
+            self.assertEqual(all_rep["skipped_short_diagnostics"], 0)
+            self.assertEqual([r["window"] for r in all_rep["results"]], ["w01", "w02", "w03"])
 
     def test_module_imports_without_duckdb(self) -> None:
         code = "import sys\nfor m in ('duckdb','numpy','pyarrow','pandas'):\n    sys.modules[m] = None\nimport export_arcus_rh_turnover_tapes\nprint('ok')\n"
