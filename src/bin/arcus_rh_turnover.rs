@@ -45,12 +45,12 @@ use aleph_tx::shm_reader::{NUM_SYMBOLS, ShmReader};
 use aleph_tx::strategy::arcus_rh_turnover::{
     ARCUS_JOURNAL_VENUE, ArcusMakerOms, ArcusRhTurnoverConfig, ArcusRhTurnoverEngine,
     CancelRpcOutcome, DirectLookup, HistoryLookup, LIGHTER_RH_JOURNAL_VENUE,
-    MAX_UNRESOLVED_EVIDENCE_ROUNDS, OrderSide, QuoteActionKind, ReconcileOrderAction,
-    TrackedMakerOrder, TurnoverReplayEvent, VenueBook, VenueOrderSnapshot, format_arcus_client_id,
-    is_terminal_order_status, journal_ns_from_ms, lock_state_file, round_price_to_tick,
-    round_qty_down_to_lot, run_deterministic_replay, turnover_intent_accepted_record,
-    turnover_intent_not_sent_record, turnover_intent_open_record, turnover_intent_terminal_record,
-    turnover_session_start_record, turnover_shutdown_audit,
+    MAX_UNRESOLVED_EVIDENCE_ROUNDS, OrderIdentityLookup, OrderSide, QuoteActionKind,
+    ReconcileOrderAction, TrackedMakerOrder, TurnoverReplayEvent, VenueBook, VenueOrderSnapshot,
+    format_arcus_client_id, is_terminal_order_status, journal_ns_from_ms, lock_state_file,
+    round_price_to_tick, round_qty_down_to_lot, run_deterministic_replay,
+    turnover_intent_accepted_record, turnover_intent_not_sent_record, turnover_intent_open_record,
+    turnover_intent_terminal_record, turnover_session_start_record, turnover_shutdown_audit,
 };
 use aleph_tx::venues::{
     CapabilityAssetScope, CrossStablecoinHedgePolicy, audited_execution_capabilities,
@@ -482,8 +482,19 @@ fn run_check(config_path: &Path) -> Result<serde_json::Value> {
         .find(|c| c.venue_id == "lighter_robinhood" && c.tier == "standard")
         .context("missing audited lighter_robinhood standard capability")?;
 
+    let allowed_pairs = if arc_cap
+        .settlement_currency
+        .eq_ignore_ascii_case(rh_cap.settlement_currency)
+    {
+        Vec::new()
+    } else {
+        vec![(
+            arc_cap.settlement_currency.to_owned(),
+            rh_cap.settlement_currency.to_owned(),
+        )]
+    };
     let mut policy = CrossStablecoinHedgePolicy {
-        allowed_pairs: vec![("USDC".to_owned(), "USDG".to_owned())],
+        allowed_pairs,
         ..Default::default()
     };
     policy.tail_risk.depeg_reduce_only_bps = cfg.max_usdg_usdc_divergence_bps;
@@ -491,11 +502,14 @@ fn run_check(config_path: &Path) -> Result<serde_json::Value> {
     policy.tail_risk.max_peg_age_ms = cfg.max_peg_age_ms;
 
     // Validate topology compatibility offline using synthetic healthy snapshots.
+    // Arcus × Lighter-RH is same-currency USDG/USDG collateral; keep both USDG and USDC
+    // peg samples so policy validation works seamlessly before and after `venues.rs` aligns
+    // Arcus's settlement currency to USDG.
     let now_ms = 1_800_000_000_000_u64;
     let venues = [
         aleph_tx::strategy::tail_risk::VenueMarginSnapshot {
             venue: "arcus".to_owned(),
-            collateral_asset: "USDC".to_owned(),
+            collateral_asset: "USDG".to_owned(),
             equity_usd: cfg.allocated_capital_usd * 0.5,
             margin_used_usd: 0.0,
             liquidation_distance_bps: None,
@@ -553,6 +567,8 @@ fn run_check(config_path: &Path) -> Result<serde_json::Value> {
         "cancel_lease_refresh_after_secs": cfg.cancel_lease_refresh_after_secs,
         "cancel_lease_stop_before_expiry_secs": cfg.cancel_lease_stop_before_expiry_secs,
         "hedge_delay_ms": cfg.hedge_delay_ms,
+        "live_hedge_dispatch_delay_ms": cfg.live_hedge_dispatch_delay_ms,
+        "replay_hedge_delay_ms": cfg.effective_replay_hedge_delay_ms(),
         "clip_usd": cfg.clip_usd,
         "max_inventory_usd": cfg.max_inventory_usd,
         "allocated_capital_usd": cfg.allocated_capital_usd,
@@ -2063,9 +2079,25 @@ fn apply_arcus_fill(
         return Ok(());
     }
     seen_trade_ids.insert(trade_key.clone());
-    let matched_seq = oms.find_seq(fill.client_id.as_deref(), Some(fill.order_id.as_str()));
+    let now_ms = unix_ms()?;
+    let matched_seq =
+        match oms.lookup_order_identity(fill.client_id.as_deref(), Some(fill.order_id.as_str())) {
+            OrderIdentityLookup::Matched(seq) => Some(seq),
+            OrderIdentityLookup::NotFound => None,
+            OrderIdentityLookup::Conflict {
+                by_client_id,
+                by_order_id,
+            } => {
+                oms.mark_identity_conflict(by_client_id, by_order_id);
+                None
+            }
+            OrderIdentityLookup::RetiredConflict { by_client_id } => {
+                oms.mark_reconcile_conflict(by_client_id);
+                None
+            }
+        };
     engine.on_passive_fill_with_actual_fee(
-        unix_ms()?,
+        now_ms,
         fill.side,
         matched_seq,
         fill.qty,
@@ -2210,8 +2242,21 @@ async fn apply_ws_order_update(
     if ord.cancel_reason.as_deref() == Some("MODIFY_CANCELED") || !is_terminal_order_status(&up) {
         return Ok(());
     }
-    let Some(seq) = oms.find_seq(ord.client_id.as_deref(), Some(ord.order_id.as_str())) else {
-        return Ok(());
+    let seq = match oms.lookup_order_identity(ord.client_id.as_deref(), Some(ord.order_id.as_str()))
+    {
+        OrderIdentityLookup::Matched(seq) => seq,
+        OrderIdentityLookup::NotFound => return Ok(()),
+        OrderIdentityLookup::Conflict {
+            by_client_id,
+            by_order_id,
+        } => {
+            oms.mark_identity_conflict(by_client_id, by_order_id);
+            return Ok(());
+        }
+        OrderIdentityLookup::RetiredConflict { by_client_id } => {
+            oms.mark_reconcile_conflict(by_client_id);
+            return Ok(());
+        }
     };
     oms.set_order_id(seq, &ord.order_id);
     // `recentClosedOrders` replays history whose fills may predate the session watermark, so
@@ -2317,31 +2362,45 @@ async fn handle_private_ws_event(
             for ord in recent_closed_orders {
                 let up = ord.status.to_ascii_uppercase();
                 if up == "FILLED" {
-                    if oms
-                        .find_seq(ord.client_id.as_deref(), Some(ord.order_id.as_str()))
-                        .is_some()
-                    {
-                        apply_ws_order_update(
-                            api,
-                            arcus_budget,
-                            engine,
-                            oms,
-                            journal,
-                            &ord,
-                            now_ms,
-                            true,
-                        )
-                        .await?;
-                        ws_state.needs_fill_backfill = true;
-                        let closed_floor = ord
-                            .created_at
-                            .or(ord.updated_at)
-                            .map_or(*last_fill_ts_us, |ts| ts.saturating_sub(max_skew_us));
-                        ws_state.disconnect_watermark_us = Some(
-                            ws_state
-                                .disconnect_watermark_us
-                                .map_or(closed_floor, |prev| prev.min(closed_floor)),
-                        );
+                    match oms.lookup_order_identity(
+                        ord.client_id.as_deref(),
+                        Some(ord.order_id.as_str()),
+                    ) {
+                        OrderIdentityLookup::Matched(_) => {
+                            apply_ws_order_update(
+                                api,
+                                arcus_budget,
+                                engine,
+                                oms,
+                                journal,
+                                &ord,
+                                now_ms,
+                                true,
+                            )
+                            .await?;
+                            ws_state.needs_fill_backfill = true;
+                            let closed_floor = ord
+                                .created_at
+                                .or(ord.updated_at)
+                                .map_or(*last_fill_ts_us, |ts| ts.saturating_sub(max_skew_us));
+                            ws_state.disconnect_watermark_us = Some(
+                                ws_state
+                                    .disconnect_watermark_us
+                                    .map_or(closed_floor, |prev| prev.min(closed_floor)),
+                            );
+                        }
+                        OrderIdentityLookup::Conflict {
+                            by_client_id,
+                            by_order_id,
+                        } => {
+                            oms.mark_identity_conflict(by_client_id, by_order_id);
+                            ws_state.needs_fill_backfill = true;
+                        }
+                        OrderIdentityLookup::RetiredConflict { by_client_id } => {
+                            oms.mark_reconcile_conflict(by_client_id);
+                            ws_state.needs_fill_backfill = true;
+                        }
+                        OrderIdentityLookup::NotFound => {}
                     }
                 } else if is_terminal_order_status(&up) {
                     apply_ws_order_update(
@@ -2606,7 +2665,10 @@ async fn reconcile_pending_maker_orders(
         let order_id = oms.get(seq).and_then(|o| o.order_id.clone());
         let open_match = open_orders.iter().find(|o| {
             o.client_id.as_deref() == Some(client_id.as_str())
-                || order_id.as_deref() == Some(o.order_id.as_str())
+                || (order_id.as_deref() == Some(o.order_id.as_str())
+                    && o.client_id
+                        .as_deref()
+                        .is_none_or(|cid| cid == client_id.as_str()))
         });
         if let Some(m) = open_match {
             oms.set_order_id(seq, &m.order_id);
@@ -2706,7 +2768,10 @@ async fn reconcile_pending_maker_orders(
             };
             let row = history.iter().find(|h| {
                 h.client_id.as_deref() == Some(client_id.as_str())
-                    || order_id.as_deref() == Some(h.order_id.as_str())
+                    || (order_id.as_deref() == Some(h.order_id.as_str())
+                        && h.client_id
+                            .as_deref()
+                            .is_none_or(|cid| cid == client_id.as_str()))
             });
             if let Some(r) = row {
                 oms.set_order_id(seq, &r.order_id);
@@ -3224,12 +3289,12 @@ async fn verify_rh_hedge_fill(
         )?;
     }
 
-    // Wait past Lighter-RH taker speed bump (`cfg.hedge_delay_ms`, default 330 ms) before
-    // issuing the first post-hedge verification REST poll so valid IOC hedges clear cleanly
+    // Wait past Lighter-RH taker speed bump (`effective_replay_hedge_delay_ms()`, default 330 ms)
+    // before issuing the first post-hedge verification REST poll so valid IOC hedges clear cleanly
     // in a single verification round.
     let initial_delay_ms = opts
         .hedge_verify_initial_delay_ms
-        .unwrap_or(cfg.hedge_delay_ms);
+        .unwrap_or_else(|| cfg.effective_replay_hedge_delay_ms());
     if initial_delay_ms > 0 {
         tokio::time::sleep(Duration::from_millis(initial_delay_ms)).await;
     }
@@ -4172,15 +4237,16 @@ async fn run_canary_live_inner(
             }
 
             // Bounded hedge drain: a budget or exposure halt keeps the loop alive for at most
-            // `hedge_delay_ms + 1000` ms while RH hedges are still queued, so a hedge that was
-            // not yet due is dispatched instead of stranded. The halted engine quotes nothing.
+            // `live_hedge_dispatch_delay_ms + 1000` ms while RH hedges are still queued, so a hedge
+            // that was not yet due is dispatched instead of stranded. The halted engine quotes nothing.
             if engine.halt_permits_hedge_drain() {
                 drain_started_ms.get_or_insert(now_ms);
             }
             let draining_hedge = drain_started_ms.is_some_and(|since| {
                 engine.halt_permits_hedge_drain()
                     && engine.pending_hedge_net_qty().abs() > 1e-12
-                    && now_ms.saturating_sub(since) <= cfg.hedge_delay_ms.saturating_add(1_000)
+                    && now_ms.saturating_sub(since)
+                        <= cfg.live_hedge_dispatch_delay_ms.saturating_add(1_000)
             });
             if engine.is_halted() && !draining_hedge {
                 if let Some(err) = outer_daily_loss_err.take() {
@@ -9655,5 +9721,336 @@ mod tests {
         );
         assert!(eval(&mut pipe, &engine, true, 9, false, true, true, false).is_allowed());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn apply_arcus_fill_and_ws_terminal_refuse_cross_order_identity_conflict() {
+        use aleph_tx::exchanges::arcus::private_ws::ArcusWsOrder;
+
+        let dir = test_dir("oms_p1_conflict");
+        let jpath = dir.join("j.ndjson");
+        let mut journal = ExecutionJournal::open_and_check_restart(&jpath).unwrap();
+        let mut cfg = ArcusRhTurnoverConfig::default();
+        cfg.entry_edge_bps = -1.0;
+        cfg.fx_drag_bps = 0.0;
+        let mut engine = ArcusRhTurnoverEngine::new_live(cfg).unwrap();
+        let mut oms = ArcusMakerOms::new();
+        let mut budget =
+            ArcusThreePoolBudget::new(0, 0.0, ArcusColdStartPacerConfig::default()).unwrap();
+        let srv = spawn_fake_venue(FakeVenueState::default()).await;
+        let api = HttpFakeVenueApi::new(srv.base_url.clone());
+
+        let step = engine
+            .on_book(
+                1_000,
+                VenueBook {
+                    bid_px: 99.98,
+                    ask_px: 100.02,
+                    bid_sz: 5.0,
+                    ask_sz: 5.0,
+                    source_ms: 1_000,
+                    receipt_ms: 1_000,
+                },
+                VenueBook {
+                    bid_px: 99.99,
+                    ask_px: 100.01,
+                    bid_sz: 5.0,
+                    ask_sz: 5.0,
+                    source_ms: 1_000,
+                    receipt_ms: 1_000,
+                },
+            )
+            .unwrap();
+        let mut buy_seq = None;
+        let mut sell_seq = None;
+        for act in step.quote_slice().iter().flatten() {
+            if let QuoteActionKind::PlacePostOnly {
+                side,
+                price,
+                qty,
+                order_seq,
+            } = *act
+            {
+                let cid = format_arcus_client_id(1, order_seq).unwrap();
+                journal
+                    .append(
+                        &turnover_intent_open_record(
+                            &cid,
+                            ARCUS_JOURNAL_VENUE,
+                            1,
+                            "arcus_alo_maker",
+                            side,
+                            qty,
+                            price,
+                            1_000,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                oms.on_place_submit(order_seq, side, cid.clone(), cid, price, qty, 1_000);
+                match side {
+                    OrderSide::Buy => {
+                        oms.on_place_receipt(order_seq, 200, Some("ord-A".to_owned()), "OPEN");
+                        buy_seq = Some((order_seq, qty, price));
+                    }
+                    OrderSide::Sell => {
+                        oms.on_place_receipt(order_seq, 202, None, "ACK");
+                        sell_seq = Some((order_seq, qty, price));
+                    }
+                }
+            }
+        }
+        let (seq_a, qty_a, px_a) = buy_seq.expect("buy slot A");
+        let (seq_b, qty_b, _px_b) = sell_seq.expect("sell slot B");
+        let cid_a = oms.get(seq_a).unwrap().client_id.clone();
+        let cid_b = oms.get(seq_b).unwrap().client_id.clone();
+
+        // Snapshot engine slot worst-case reservations before conflict.
+        let (worst_long_before, worst_short_before) = engine.arc_worst_case_bounds();
+        assert!((worst_long_before - qty_a).abs() < 1e-9);
+        assert!((worst_short_before + qty_b).abs() < 1e-9);
+
+        // Codex P1 fixture: fill names order B's client_id and order A's order_id.
+        let mut seen = HashSet::new();
+        apply_arcus_fill(
+            1,
+            &ArcusFillSnap {
+                trade_id: "tr-conflict-1".to_owned(),
+                order_id: "ord-A".to_owned(),
+                client_id: Some(cid_b.clone()),
+                market_id: 1,
+                side: OrderSide::Buy,
+                qty: qty_a,
+                price: px_a,
+                fee_usd: Some(0.0),
+                created_at_us: 1_700_000_000_000_000,
+            },
+            &mut engine,
+            &mut oms,
+            &mut journal,
+            &mut seen,
+        )
+        .unwrap();
+
+        // Neither A nor B may be released or shrunk in ArcusMakerOms; both flagged for reconciliation.
+        assert_eq!(oms.len(), 2);
+        assert!(oms.reserved_qty(seq_a).is_some_and(|r| r > Decimal::ZERO));
+        assert!(oms.reserved_qty(seq_b).is_some_and(|r| r > Decimal::ZERO));
+        assert!(oms.needs_reconciliation(seq_a));
+        assert!(oms.needs_reconciliation(seq_b));
+        assert_eq!(oms.due_reconcile_seqs(2_000, true), vec![seq_a, seq_b]);
+
+        // No terminal journal record written for either order!
+        let jraw = fs::read_to_string(&jpath).unwrap();
+        assert!(
+            !jraw.contains("intent_terminal"),
+            "conflict must not write any terminal journal record: {jraw}"
+        );
+
+        // Confirmed fill exposure STILL updates & queues RH hedge, while matched_seq=None preserves
+        // slot A's worst-case reservation (confirmed_pos + slot_a = 2 * qty_a).
+        assert!((engine.metrics().arc_confirmed_pos - qty_a).abs() < 1e-9);
+        assert_eq!(engine.metrics().pending_hedge_count, 1);
+        let (worst_long_after, worst_short_after) = engine.arc_worst_case_bounds();
+        assert!((worst_long_after - 2.0 * qty_a).abs() < 1e-9);
+        assert!((worst_short_after - (qty_a - qty_b)).abs() < 1e-9);
+
+        // Conflicting WS terminal update (client_id -> B, order_id -> A) also refuses release & journal.
+        let ws_conflict: ArcusWsOrder = serde_json::from_value(json!({
+            "orderId": "ord-A", "clientId": cid_b, "marketId": 1, "side": "BUY",
+            "status": "CANCELED", "price": "100.0",
+            "originalSize": "1.0", "remainingSize": "1.0",
+        }))
+        .unwrap();
+        apply_ws_order_update(
+            &api,
+            &mut budget,
+            &mut engine,
+            &mut oms,
+            &mut journal,
+            &ws_conflict,
+            3_000,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(oms.len(), 2);
+        let jraw2 = fs::read_to_string(&jpath).unwrap();
+        assert!(!jraw2.contains("intent_terminal"));
+
+        // Regression: consistent-ID fill on A and single-ID WS terminal on B release both & journal.
+        apply_arcus_fill(
+            1,
+            &ArcusFillSnap {
+                trade_id: "tr-clean-a".to_owned(),
+                order_id: "ord-A".to_owned(),
+                client_id: Some(cid_a),
+                market_id: 1,
+                side: OrderSide::Buy,
+                qty: qty_a,
+                price: px_a,
+                fee_usd: Some(0.0),
+                created_at_us: 1_700_000_000_001_000,
+            },
+            &mut engine,
+            &mut oms,
+            &mut journal,
+            &mut seen,
+        )
+        .unwrap();
+        assert!(oms.get(seq_a).is_none());
+
+        let ws_clean_b: ArcusWsOrder = serde_json::from_value(json!({
+            "orderId": "ord-B", "clientId": cid_b, "marketId": 1, "side": "SELL",
+            "status": "CANCELED", "price": "100.01",
+            "originalSize": format!("{qty_b}"), "remainingSize": format!("{qty_b}"),
+        }))
+        .unwrap();
+        apply_ws_order_update(
+            &api,
+            &mut budget,
+            &mut engine,
+            &mut oms,
+            &mut journal,
+            &ws_clean_b,
+            4_000,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(oms.is_empty());
+        let jraw3 = fs::read_to_string(&jpath).unwrap();
+        assert_eq!(
+            jraw3.matches("\"intent_terminal\"").count(),
+            2,
+            "expected two terminal journal records after clean release: {jraw3}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_reports_separated_live_0ms_and_replay_330ms_delays_and_usdg_depeg_guard() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let cfg_path = manifest_dir.join("examples/arcus_rh_turnover_canary.toml");
+        let check = run_check(&cfg_path).unwrap();
+        assert_eq!(check["live_hedge_dispatch_delay_ms"], 0);
+        assert_eq!(check["replay_hedge_delay_ms"], 330);
+
+        let caps = audited_execution_capabilities();
+        let arc_cap = caps
+            .iter()
+            .find(|c| {
+                c.venue_id == "arcus"
+                    && c.tier == "level_0"
+                    && c.asset_scope == CapabilityAssetScope::Equity
+            })
+            .unwrap();
+        let rh_cap = caps
+            .iter()
+            .find(|c| c.venue_id == "lighter_robinhood" && c.tier == "standard")
+            .unwrap();
+
+        let allowed_pairs = if arc_cap
+            .settlement_currency
+            .eq_ignore_ascii_case(rh_cap.settlement_currency)
+        {
+            Vec::new()
+        } else {
+            vec![(
+                arc_cap.settlement_currency.to_owned(),
+                rh_cap.settlement_currency.to_owned(),
+            )]
+        };
+        let mut policy = CrossStablecoinHedgePolicy {
+            allowed_pairs,
+            ..Default::default()
+        };
+        policy.tail_risk.depeg_reduce_only_bps = 30.0;
+        policy.tail_risk.depeg_halt_bps = 60.0;
+        let now_ms = 1_800_000_000_000_u64;
+        let venues = [
+            aleph_tx::strategy::tail_risk::VenueMarginSnapshot {
+                venue: "arcus".to_owned(),
+                collateral_asset: "USDG".to_owned(),
+                equity_usd: 250.0,
+                margin_used_usd: 0.0,
+                liquidation_distance_bps: None,
+                adl_level: aleph_tx::strategy::tail_risk::AdlRiskLevel::Low,
+            },
+            aleph_tx::strategy::tail_risk::VenueMarginSnapshot {
+                venue: "lighter_robinhood".to_owned(),
+                collateral_asset: "USDG".to_owned(),
+                equity_usd: 250.0,
+                margin_used_usd: 0.0,
+                liquidation_distance_bps: None,
+                adl_level: aleph_tx::strategy::tail_risk::AdlRiskLevel::Low,
+            },
+        ];
+        // Healthy USDG + USDC pegs -> Allow.
+        let healthy_pegs = [
+            aleph_tx::strategy::tail_risk::StablecoinPegSample {
+                asset: "USDG".to_owned(),
+                price_usd: 1.0,
+                available_at_ms: now_ms,
+            },
+            aleph_tx::strategy::tail_risk::StablecoinPegSample {
+                asset: "USDG".to_owned(),
+                price_usd: 1.0,
+                available_at_ms: now_ms,
+            },
+            aleph_tx::strategy::tail_risk::StablecoinPegSample {
+                asset: "USDC".to_owned(),
+                price_usd: 1.0,
+                available_at_ms: now_ms,
+            },
+            aleph_tx::strategy::tail_risk::StablecoinPegSample {
+                asset: "USDC".to_owned(),
+                price_usd: 1.0,
+                available_at_ms: now_ms,
+            },
+        ];
+        let ok_eval = select_execution_topology_with_policy(
+            arc_cap,
+            rh_cap,
+            false,
+            now_ms,
+            &venues,
+            &healthy_pegs,
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(
+            ok_eval.action,
+            aleph_tx::strategy::tail_risk::TailRiskAction::Normal
+        );
+
+        // 40 bp USDG depeg -> ReduceOnly; 70 bp USDG depeg -> HaltAndFlatten.
+        let mut depeg_ro = healthy_pegs.clone();
+        depeg_ro[0].price_usd = 0.9960;
+        let ro_eval = select_execution_topology_with_policy(
+            arc_cap, rh_cap, false, now_ms, &venues, &depeg_ro, &policy,
+        )
+        .unwrap();
+        assert_eq!(
+            ro_eval.action,
+            aleph_tx::strategy::tail_risk::TailRiskAction::ReduceOnly
+        );
+
+        let mut depeg_halt = healthy_pegs;
+        depeg_halt[0].price_usd = 0.9930;
+        let halt_eval = select_execution_topology_with_policy(
+            arc_cap,
+            rh_cap,
+            false,
+            now_ms,
+            &venues,
+            &depeg_halt,
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(
+            halt_eval.action,
+            aleph_tx::strategy::tail_risk::TailRiskAction::HaltAndFlatten
+        );
     }
 }

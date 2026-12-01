@@ -170,6 +170,7 @@ struct Stats {
     unmatched_fills: u64,
     stricter_unknown_total: u64,
     stricter_place_reject: u64,
+    stricter_identity_conflict: u64,
 }
 
 impl Stats {
@@ -184,6 +185,7 @@ impl Stats {
         self.unmatched_fills += other.unmatched_fills;
         self.stricter_unknown_total += other.stricter_unknown_total;
         self.stricter_place_reject += other.stricter_place_reject;
+        self.stricter_identity_conflict += other.stricter_identity_conflict;
     }
 }
 
@@ -344,6 +346,7 @@ impl Harness {
             .filter(|o| {
                 legacy.contains(&o.order_seq)
                     || (self.new.fill_total_unknown(o.order_seq) && at_ms >= o.next_reconcile_at_ms)
+                    || self.new.is_conflict_reconcile_due(o.order_seq, at_ms)
             })
             .map(|o| o.order_seq)
             .collect();
@@ -617,7 +620,59 @@ impl Harness {
                 fill.key, fill.cid, fill.oid, fill.qty
             ),
         );
-        let target = self.new.find_seq(fill.cid.as_deref(), fill.oid.as_deref());
+        let lookup = self
+            .new
+            .lookup_order_identity(fill.cid.as_deref(), fill.oid.as_deref());
+        let conflict_seqs: Vec<u64> = match lookup {
+            OrderIdentityLookup::Conflict {
+                by_client_id,
+                by_order_id,
+            } => vec![by_client_id, by_order_id],
+            OrderIdentityLookup::RetiredConflict { by_client_id } => vec![by_client_id],
+            OrderIdentityLookup::Matched(_) | OrderIdentityLookup::NotFound => Vec::new(),
+        };
+        if !conflict_seqs.is_empty() {
+            if !duplicate {
+                self.stats.stricter_identity_conflict += 1;
+            }
+            let before: Vec<(u64, f64, Option<Decimal>)> = conflict_seqs
+                .iter()
+                .map(|&s| {
+                    (
+                        s,
+                        self.new.get(s).map_or(-1.0, |o| o.remaining_qty),
+                        self.new.reserved_qty(s),
+                    )
+                })
+                .collect();
+            let new = self.new.on_trade_fill_observed(
+                &fill.key,
+                fill.cid.as_deref(),
+                fill.oid.as_deref(),
+                fill.qty,
+            );
+            if new.is_some() {
+                self.fail("identity-conflicting fill released an order");
+            }
+            for (s, rem, res) in before {
+                if !self.new.needs_reconciliation(s) {
+                    self.fail(format!(
+                        "conflicted order {s} not flagged for reconciliation"
+                    ));
+                }
+                if self.new.get(s).map_or(-1.0, |o| o.remaining_qty) != rem
+                    || self.new.reserved_qty(s) != res
+                {
+                    self.fail(format!("identity-conflicting fill mutated order {s}"));
+                }
+            }
+            return;
+        }
+        let target = match lookup {
+            OrderIdentityLookup::Matched(seq) => Some(seq),
+            OrderIdentityLookup::NotFound => None,
+            _ => unreachable!(),
+        };
         let first = self.seen_keys.insert(fill.key.clone());
         if !duplicate {
             self.delivered.push(fill.clone());
@@ -662,7 +717,40 @@ impl Harness {
         let qty_lots = self.gen_order(seq).map_or(1, |o| o.qty_lots);
         let qty = self.lots(1 + rng.below(qty_lots + 1));
         self.count("keyless_fill", format!("cid={cid:?} oid={oid:?} qty={qty}"));
-        let target = self.new.find_seq(cid.as_deref(), oid.as_deref());
+        let lookup = self
+            .new
+            .lookup_order_identity(cid.as_deref(), oid.as_deref());
+        let conflict_seqs: Vec<u64> = match lookup {
+            OrderIdentityLookup::Conflict {
+                by_client_id,
+                by_order_id,
+            } => vec![by_client_id, by_order_id],
+            OrderIdentityLookup::RetiredConflict { by_client_id } => vec![by_client_id],
+            OrderIdentityLookup::Matched(_) | OrderIdentityLookup::NotFound => Vec::new(),
+        };
+        if !conflict_seqs.is_empty() {
+            self.stats.stricter_identity_conflict += 1;
+            if self
+                .new
+                .on_fill_observed(cid.as_deref(), oid.as_deref(), qty)
+                .is_some()
+            {
+                self.fail("identity-conflicting keyless fill released an order");
+            }
+            for s in conflict_seqs {
+                if !self.new.needs_reconciliation(s) {
+                    self.fail(format!(
+                        "conflicted order {s} not flagged for reconciliation"
+                    ));
+                }
+            }
+            return;
+        }
+        let target = match lookup {
+            OrderIdentityLookup::Matched(seq) => Some(seq),
+            OrderIdentityLookup::NotFound => None,
+            _ => unreachable!(),
+        };
         if let Some(t) = target
             && self.quarantined(t)
         {
@@ -844,13 +932,50 @@ impl Harness {
             23..=28 => {
                 let (cid, oid) = self.ids_for(rng, seq);
                 self.count("mark_open", format!("cid={cid:?} oid={oid:?}"));
-                let target = self.new.find_seq(cid.as_deref(), oid.as_deref());
-                self.both(
-                    target.unwrap_or(UNKNOWN_SEQ),
-                    "mark_open",
-                    |l| l.mark_open(cid.as_deref(), oid.as_deref()),
-                    |n| n.mark_open(cid.as_deref(), oid.as_deref()),
-                );
+                let lookup = self
+                    .new
+                    .lookup_order_identity(cid.as_deref(), oid.as_deref());
+                match lookup {
+                    OrderIdentityLookup::Conflict {
+                        by_client_id,
+                        by_order_id,
+                    } => {
+                        self.stats.stricter_identity_conflict += 1;
+                        if self.new.mark_open(cid.as_deref(), oid.as_deref()).is_some() {
+                            self.fail("conflicting mark_open returned Some");
+                        }
+                        if !self.new.needs_reconciliation(by_client_id)
+                            || !self.new.needs_reconciliation(by_order_id)
+                        {
+                            self.fail("conflicting mark_open did not flag both orders");
+                        }
+                    }
+                    OrderIdentityLookup::RetiredConflict { by_client_id } => {
+                        self.stats.stricter_identity_conflict += 1;
+                        if self.new.mark_open(cid.as_deref(), oid.as_deref()).is_some() {
+                            self.fail("retired-conflicting mark_open returned Some");
+                        }
+                        if !self.new.needs_reconciliation(by_client_id) {
+                            self.fail("retired-conflicting mark_open did not flag order");
+                        }
+                    }
+                    OrderIdentityLookup::Matched(target) => {
+                        self.both(
+                            target,
+                            "mark_open",
+                            |l| l.mark_open(cid.as_deref(), oid.as_deref()),
+                            |n| n.mark_open(cid.as_deref(), oid.as_deref()),
+                        );
+                    }
+                    OrderIdentityLookup::NotFound => {
+                        self.both(
+                            UNKNOWN_SEQ,
+                            "mark_open",
+                            |l| l.mark_open(cid.as_deref(), oid.as_deref()),
+                            |n| n.mark_open(cid.as_deref(), oid.as_deref()),
+                        );
+                    }
+                }
             }
             29..=46 => self.deliver_fill(rng),
             47..=49 => self.deliver_keyless_fill(rng),
@@ -1022,11 +1147,25 @@ impl Harness {
             95 => {
                 let (cid, oid) = self.ids_for(rng, seq);
                 self.count("find_seq", format!("cid={cid:?} oid={oid:?}"));
+                let lookup = self
+                    .new
+                    .lookup_order_identity(cid.as_deref(), oid.as_deref());
                 let l = self.legacy.find_seq(cid.as_deref(), oid.as_deref());
                 let n = self.new.find_seq(cid.as_deref(), oid.as_deref());
-                // A quarantined order is only in the new tracker.
-                if !n.is_some_and(|s| self.quarantined(s)) {
-                    self.compare_value("find_seq", l, n);
+                match lookup {
+                    OrderIdentityLookup::Conflict { .. }
+                    | OrderIdentityLookup::RetiredConflict { .. } => {
+                        self.stats.stricter_identity_conflict += 1;
+                        if n.is_some() {
+                            self.fail("find_seq returned Some on identity conflict");
+                        }
+                    }
+                    _ => {
+                        // A quarantined order is only in the new tracker.
+                        if !n.is_some_and(|s| self.quarantined(s)) {
+                            self.compare_value("find_seq", l, n);
+                        }
+                    }
                 }
             }
             96 => {

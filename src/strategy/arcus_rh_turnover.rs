@@ -9,7 +9,7 @@
 //! canary share one verified state machine.
 
 use crate::execution::{
-    ExecutionJournalRecord, JournalNs, LatencyTrace, OmsFill, OmsOrder, OmsOrderIdRef,
+    ExecutionJournalRecord, JournalNs, LatencyTrace, OmsError, OmsFill, OmsOrder, OmsOrderIdRef,
     OmsOrderState, OmsRejectedRequest, OmsSide, OmsTimeInForce, TurnoverPositionAudit,
     TurnoverSessionContext, UnifiedOms, VenueId, VenueMarketId,
 };
@@ -23,7 +23,11 @@ use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+/// Replay-only pre-send hedge latency default (modeling Lighter-RH `300 ms` speed bump + RTT).
+/// Live/canary execution uses [`DEFAULT_LIVE_HEDGE_DISPATCH_DELAY_MS`] (`0 ms`) by default.
 pub const DEFAULT_HEDGE_DELAY_MS: u64 = 330;
+pub const DEFAULT_REPLAY_HEDGE_DELAY_MS: u64 = DEFAULT_HEDGE_DELAY_MS;
+pub const DEFAULT_LIVE_HEDGE_DISPATCH_DELAY_MS: u64 = 0;
 pub const MAX_PENDING_HEDGES: usize = 32;
 pub const MAX_LOTS_FIFO: usize = 64;
 
@@ -330,10 +334,18 @@ pub struct ArcusRhTurnoverConfig {
     #[serde(default = "default_requote_threshold_ticks")]
     pub requote_threshold_ticks: u32,
     /// Mandatory non-zero Lighter-RH taker hedge latency (330 ms default; 0 rejected by `--check`).
+    /// Used for offline deterministic replay when `replay_hedge_delay_ms` is unset.
     #[serde(default = "default_hedge_delay_ms")]
     pub hedge_delay_ms: u64,
-    /// Lighter-RH venue taker speed-bump already enforced by the exchange (`300 ms` default),
-    /// subtracted in live mode so the engine never double-delays to `630 ms + RTT`.
+    /// Pre-send Lighter-RH IOC hedge dispatch delay in live/canary execution (`0 ms` default,
+    /// avoiding stacking a local `330 ms` wait on top of Lighter-RH's `300 ms` taker speed bump).
+    #[serde(default)]
+    pub live_hedge_dispatch_delay_ms: u64,
+    /// Optional explicit replay hedge latency (`ms`); when `None`, falls back to
+    /// `hedge_delay_ms` (`330 ms` default) so existing replay tapes keep 100% parity.
+    #[serde(default)]
+    pub replay_hedge_delay_ms: Option<u64>,
+    /// Lighter-RH venue taker speed-bump already enforced by the exchange (`300 ms` default).
     #[serde(default = "default_rh_speedbump_ms")]
     pub rh_speedbump_ms: u64,
     #[serde(default = "default_submit_rtt_ms")]
@@ -447,6 +459,8 @@ impl Default for ArcusRhTurnoverConfig {
             max_improve_ticks: default_max_improve_ticks(),
             requote_threshold_ticks: default_requote_threshold_ticks(),
             hedge_delay_ms: default_hedge_delay_ms(),
+            live_hedge_dispatch_delay_ms: DEFAULT_LIVE_HEDGE_DISPATCH_DELAY_MS,
+            replay_hedge_delay_ms: None,
             rh_speedbump_ms: default_rh_speedbump_ms(),
             submit_rtt_ms: default_submit_rtt_ms(),
             cancel_rtt_ms: default_cancel_rtt_ms(),
@@ -482,6 +496,13 @@ impl Default for ArcusRhTurnoverConfig {
 }
 
 impl ArcusRhTurnoverConfig {
+    /// Effective offline replay hedge latency (`ms`), using `replay_hedge_delay_ms` if set or
+    /// `hedge_delay_ms` (`330 ms` default) otherwise.
+    #[inline]
+    pub fn effective_replay_hedge_delay_ms(&self) -> u64 {
+        self.replay_hedge_delay_ms.unwrap_or(self.hedge_delay_ms)
+    }
+
     /// Validate offline config invariants (rejects `hedge_delay_ms == 0`, bad tick/lot, missing budgets).
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -508,8 +529,8 @@ impl ArcusRhTurnoverConfig {
             "arcus_exchange_id and lighter_rh_exchange_id must differ"
         );
         ensure!(
-            self.hedge_delay_ms > 0,
-            "hedge_delay_ms must be > 0 (0 ms instantaneous hedge is forbidden; default 330 ms)"
+            self.hedge_delay_ms > 0 && self.effective_replay_hedge_delay_ms() > 0,
+            "hedge_delay_ms and replay_hedge_delay_ms must be > 0 (0 ms instantaneous replay hedge is forbidden; default 330 ms)"
         );
         ensure!(
             self.tick_size.is_finite() && self.tick_size > 0.0,
@@ -1165,20 +1186,17 @@ impl ArcusRhTurnoverEngine {
 
     /// Pre-send delay added locally after an Arcus passive fill before dispatching the RH IOC.
     ///
-    /// Offline deterministic replay (`live_execution_mode = false`) uses the full
-    /// `hedge_delay_ms` (`330 ms`, modeling RH's `300 ms` speed-bump + RTT). Live execution
-    /// (`live_execution_mode = true`) subtracts `rh_speedbump_ms` + `submit_rtt_ms` (0 ms for
-    /// `330 ms` vs `300 ms + 50 ms`) so we never double-delay to `630 ms + RTT`.
+    /// Offline deterministic replay (`live_execution_mode = false`) uses
+    /// [`ArcusRhTurnoverConfig::effective_replay_hedge_delay_ms`] (`330 ms` default, modeling RH's
+    /// `300 ms` speed-bump + RTT). Live execution (`live_execution_mode = true`) uses
+    /// `live_hedge_dispatch_delay_ms` (`0 ms` default) so RH IOC hedges dispatch immediately
+    /// without stacking `330 ms` on top of RH's `300 ms` venue speed-bump.
     #[inline]
     pub fn effective_pre_send_hedge_delay_ms(&self) -> u64 {
         if self.live_execution_mode {
-            self.cfg.hedge_delay_ms.saturating_sub(
-                self.cfg
-                    .rh_speedbump_ms
-                    .saturating_add(self.cfg.submit_rtt_ms),
-            )
+            self.cfg.live_hedge_dispatch_delay_ms
         } else {
-            self.cfg.hedge_delay_ms
+            self.cfg.effective_replay_hedge_delay_ms()
         }
     }
 
@@ -1688,9 +1706,10 @@ impl ArcusRhTurnoverEngine {
         self.check_peg_guard(now_ms);
         self.check_risk_breakers();
         if !rh_fresh {
+            let stale_backoff_ms = self.cfg.effective_replay_hedge_delay_ms();
             for h in &mut self.pending_hedges {
                 if h.occupied && h.exec_at_ms <= now_ms {
-                    h.exec_at_ms = now_ms.saturating_add(self.cfg.hedge_delay_ms);
+                    h.exec_at_ms = now_ms.saturating_add(stale_backoff_ms);
                     h.retry_attempt = h.retry_attempt.saturating_add(1);
                     self.orphan_retries += 1;
                     actions.stale_hedge_blocks += 1;
@@ -1782,9 +1801,10 @@ impl ArcusRhTurnoverEngine {
         // Dispatch due hedge whenever RH book is fresh, even if Arcus book is stale or halted.
         // If RH book is stale when a hedge is due, block & re-queue with `+hedge_delay_ms` (never 0 ms).
         if !rh_fresh {
+            let stale_backoff_ms = self.cfg.effective_replay_hedge_delay_ms();
             for h in &mut self.pending_hedges {
                 if h.occupied && h.exec_at_ms <= now_ms {
-                    h.exec_at_ms = now_ms.saturating_add(self.cfg.hedge_delay_ms);
+                    h.exec_at_ms = now_ms.saturating_add(stale_backoff_ms);
                     h.retry_attempt = h.retry_attempt.saturating_add(1);
                     self.orphan_retries += 1;
                     actions.stale_hedge_blocks += 1;
@@ -2254,7 +2274,7 @@ impl ArcusRhTurnoverEngine {
                 self.hedge_residual_qty = signed_total;
                 self.hedge_residual_ref_px = h.ref_maker_px;
             } else {
-                let retry_at = now_ms.saturating_add(self.cfg.hedge_delay_ms);
+                let retry_at = now_ms.saturating_add(self.effective_pre_send_hedge_delay_ms());
                 if self.enqueue_hedge_with_residual(
                     h.side,
                     rem_qty,
@@ -2913,13 +2933,14 @@ pub fn run_deterministic_replay(
     let gross_matched_notional_usd =
         m.arc_confirmed_pos.abs().min(m.rh_confirmed_pos.abs()) * a_mid_end;
     let combined_volume_usd = m.arcus_volume_usd + m.rh_volume_usd;
+    let hedge_delay_ms = ctx.cfg.effective_replay_hedge_delay_ms();
 
     Ok(TurnoverReplayReport {
         symbol: ctx.cfg.symbol,
         arcus_symbol: ctx.cfg.arcus_symbol,
         events_processed,
         ignored_post_cutoff_events,
-        hedge_delay_ms: ctx.cfg.hedge_delay_ms,
+        hedge_delay_ms,
         strict_through_prob,
         halted: m.halted,
         halt_reason: m.halt_reason,
@@ -3280,6 +3301,24 @@ fn oms_order_released(order: &OmsOrder) -> bool {
 /// order's reservation to its uncovered fill quantity on terminal evidence; the tracker keeps
 /// the full slot until the venue-reported fills are applied, so the terminal is pushed into
 /// `UnifiedOms` only at release.
+/// Result of resolving an Arcus `(client_id, order_id)` pair independently across tracked orders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderIdentityLookup {
+    /// Both present identifiers (or the single provided identifier) resolve unambiguously to one
+    /// tracked order sequence, and `order_id` is not bound in `UnifiedOms` to a different order.
+    Matched(u64),
+    /// Neither `client_id` nor `order_id` matched a tracked order.
+    NotFound,
+    /// `client_id` and `order_id` resolved to different tracked orders (or two tracked orders
+    /// share `order_id`). Callers must refuse to mutate/release either slot and flag both for
+    /// explicit reconciliation.
+    Conflict { by_client_id: u64, by_order_id: u64 },
+    /// One identifier resolved to a live tracked order while the other names a different (e.g.
+    /// retired or unknown) order. Callers must refuse to mutate/release `by_client_id` and flag
+    /// it for explicit reconciliation.
+    RetiredConflict { by_client_id: u64 },
+}
+
 #[derive(Debug, Default)]
 pub struct ArcusMakerOms {
     orders: BTreeMap<u64, TrackedMakerOrder>,
@@ -3291,6 +3330,11 @@ pub struct ArcusMakerOms {
     /// reported, or the status was `FILLED`. A terminal order outside this set has no fill
     /// total, so it is never released as terminal-and-accounted (see `release_if_oms_covered`).
     fill_total_known: BTreeSet<u64>,
+    /// Tracked orders flagged for explicit REST reconciliation due to a cross-order
+    /// `(client_id, order_id)` conflict. The value is the earliest `now_ms` when reconciliation
+    /// is due (`0` immediately upon conflict; updated on backoff/budget deferral without mutating
+    /// `TrackedMakerOrder::next_reconcile_at_ms`).
+    reconcile_conflicts: BTreeMap<u64, u64>,
     /// Counter for trade keys of fills reported without a trade id (`on_fill_observed`).
     local_fill_keys: u64,
 }
@@ -3457,7 +3501,34 @@ impl ArcusMakerOms {
     fn take_order(&mut self, order_seq: u64) -> Option<TrackedMakerOrder> {
         self.unsynced.remove(&order_seq);
         self.fill_total_known.remove(&order_seq);
+        self.reconcile_conflicts.remove(&order_seq);
         self.orders.remove(&order_seq)
+    }
+
+    /// Flag `order_seq` for immediate explicit REST reconciliation after an identity conflict.
+    pub fn mark_reconcile_conflict(&mut self, order_seq: u64) {
+        if self.orders.contains_key(&order_seq) {
+            self.reconcile_conflicts.insert(order_seq, 0);
+        }
+    }
+
+    /// Flag both orders involved in a cross-order `(client_id, order_id)` conflict for explicit
+    /// REST reconciliation.
+    pub fn mark_identity_conflict(&mut self, by_client_id: u64, by_order_id: u64) {
+        self.mark_reconcile_conflict(by_client_id);
+        self.mark_reconcile_conflict(by_order_id);
+    }
+
+    /// Whether `order_seq` is flagged for explicit REST reconciliation due to an identity conflict.
+    pub fn needs_reconciliation(&self, order_seq: u64) -> bool {
+        self.reconcile_conflicts.contains_key(&order_seq)
+    }
+
+    /// Whether `order_seq` is flagged for conflict reconciliation and due at `now_ms`.
+    pub fn is_conflict_reconcile_due(&self, order_seq: u64, now_ms: u64) -> bool {
+        self.reconcile_conflicts
+            .get(&order_seq)
+            .is_some_and(|&due_at| now_ms >= due_at)
     }
 
     /// Record venue terminal evidence on the tracked order and note whether it carries a fill
@@ -3481,20 +3552,23 @@ impl ArcusMakerOms {
 
     /// Venue evidence that `order_seq` rests (`OPEN` receipt, WS, `/v1/openOrders`,
     /// `/v1/order/{id}`). `UnifiedOms` keeps `PendingCancel` and refuses a terminal order.
-    fn oms_exchange_open(&mut self, order_seq: u64) {
+    /// Returns `false` if `UnifiedOms` refuses with `OrderIdConflict`.
+    fn oms_exchange_open(&mut self, order_seq: u64, order_id: Option<&str>) -> bool {
         let Some(cid) = self.synced_client_id(order_seq) else {
-            return;
+            return true;
         };
         let Some((price, qty)) = self
             .oms
             .get_by_client_id(&cid)
             .map(|o| (o.price, o.original_qty))
         else {
-            return;
+            return true;
         };
-        let _ = self
-            .oms
-            .on_exchange_open(OmsOrderIdRef::ClientId(&cid), None, price, qty);
+        !matches!(
+            self.oms
+                .on_exchange_open(OmsOrderIdRef::ClientId(&cid), order_id, price, qty),
+            Err(OmsError::OrderIdConflict { .. })
+        )
     }
 
     /// Set the tracker state of `order_seq` from `UnifiedOms` after the tracker applied its own
@@ -3612,7 +3686,7 @@ impl ArcusMakerOms {
             let oid = self.bindable_order_id(&cid, oms_order_id.as_deref());
             let _ = self.oms.on_gateway_accepted_202(&cid, oid);
             if is_open_200 {
-                self.oms_exchange_open(order_seq);
+                let _ = self.oms_exchange_open(order_seq, None);
             }
         }
         self.sync_state(order_seq);
@@ -3721,28 +3795,42 @@ impl ArcusMakerOms {
         order_id: Option<&str>,
         fill_qty: f64,
     ) -> Option<TrackedMakerOrder> {
-        let Some(seq) = self.find_seq(client_id, order_id) else {
-            // An unmatched fill never shrinks another order's slot. Its trade key is still
-            // recorded (as an orphan fill naming no order), like the live loop's own dedup, so a
-            // replay after the order id becomes known is not applied twice.
-            if let Some(key) = trade_key
-                && let Some(qty) =
-                    maker_oms_decimal_from_f64(fill_qty).filter(|q| *q > Decimal::ZERO)
-            {
-                let _ = self.oms.on_fill(OmsFill {
-                    trade_id: key.to_owned(),
-                    order_id: None,
-                    client_id: None,
-                    venue_id: MAKER_OMS_VENUE,
-                    market_id: MAKER_OMS_MARKET,
-                    side: OmsSide::Buy,
-                    fill_qty: qty,
-                    fill_price: Decimal::ONE,
-                    fee: Decimal::ZERO,
-                    timestamp_ns: 0,
-                });
+        let seq = match self.lookup_order_identity(client_id, order_id) {
+            OrderIdentityLookup::Matched(seq) => seq,
+            OrderIdentityLookup::NotFound => {
+                // An unmatched fill never shrinks another order's slot. Its trade key is still
+                // recorded (as an orphan fill naming no order), like the live loop's own dedup, so
+                // a replay after the order id becomes known is not applied twice.
+                if let Some(key) = trade_key
+                    && let Some(qty) =
+                        maker_oms_decimal_from_f64(fill_qty).filter(|q| *q > Decimal::ZERO)
+                {
+                    let _ = self.oms.on_fill(OmsFill {
+                        trade_id: key.to_owned(),
+                        order_id: None,
+                        client_id: None,
+                        venue_id: MAKER_OMS_VENUE,
+                        market_id: MAKER_OMS_MARKET,
+                        side: OmsSide::Buy,
+                        fill_qty: qty,
+                        fill_price: Decimal::ONE,
+                        fee: Decimal::ZERO,
+                        timestamp_ns: 0,
+                    });
+                }
+                return None;
             }
-            return None;
+            OrderIdentityLookup::Conflict {
+                by_client_id,
+                by_order_id,
+            } => {
+                self.mark_identity_conflict(by_client_id, by_order_id);
+                return None;
+            }
+            OrderIdentityLookup::RetiredConflict { by_client_id } => {
+                self.mark_reconcile_conflict(by_client_id);
+                return None;
+            }
         };
         if let Some(cid) = self.synced_client_id(seq)
             && let Some(qty) = maker_oms_decimal_from_f64(fill_qty).filter(|q| *q > Decimal::ZERO)
@@ -3755,11 +3843,12 @@ impl ArcusMakerOms {
                 },
                 str::to_owned,
             );
-            // The tracker resolved the order, so `UnifiedOms` matches it by client id alone and
-            // never re-resolves the fill's order id to another order.
-            let outcome = self.oms.on_fill(OmsFill {
+            // Forward both `client_id` and `order_id` faithfully so `UnifiedOms::OrderIdConflict`
+            // remains enforceable even if `order_id` is bound to a retired order.
+            let oms_order_id = order_id.filter(|s| !s.is_empty()).map(str::to_owned);
+            match self.oms.on_fill(OmsFill {
                 trade_id,
-                order_id: None,
+                order_id: oms_order_id,
                 client_id: Some(cid),
                 venue_id: MAKER_OMS_VENUE,
                 market_id: MAKER_OMS_MARKET,
@@ -3768,9 +3857,13 @@ impl ArcusMakerOms {
                 fill_price: price,
                 fee: Decimal::ZERO,
                 timestamp_ns: 0,
-            });
-            if outcome.is_ok_and(|o| o.duplicate_fill) {
-                return None;
+            }) {
+                Ok(outcome) if outcome.duplicate_fill => return None,
+                Ok(_) => {}
+                Err(_) => {
+                    self.mark_reconcile_conflict(seq);
+                    return None;
+                }
             }
         }
         // A fill `UnifiedOms` could not apply (non-positive or non-finite size, or an order it
@@ -3851,6 +3944,10 @@ impl ArcusMakerOms {
             if ord.order_id.is_none() {
                 ord.order_id = Some(v.order_id.clone());
             }
+            let cid_consistent = v
+                .client_id
+                .as_deref()
+                .is_none_or(|cid| cid == ord.client_id);
             if v.is_open() || is_known_intermediate_order_status(&v.status) {
                 // The venue has a documented record of the order: the evidence gap is closed.
                 ord.unresolved_evidence_rounds = 0;
@@ -3864,13 +3961,19 @@ impl ArcusMakerOms {
                     ord.state = MakerOrderState::Open;
                 }
                 let pending_cancel = ord.state == MakerOrderState::PendingCancel;
-                self.oms_exchange_open(order_seq);
+                let _ = self.oms_exchange_open(order_seq, None);
+                if cid_consistent {
+                    self.reconcile_conflicts.remove(&order_seq);
+                }
                 if pending_cancel {
                     return ReconcileOrderAction::NeedsCancelRetry;
                 }
                 return ReconcileOrderAction::NoChange;
             }
             if v.is_terminal() {
+                if cid_consistent {
+                    self.reconcile_conflicts.remove(&order_seq);
+                }
                 return ReconcileOrderAction::Terminal {
                     status: v.status.to_ascii_lowercase(),
                     venue_filled_qty: v.filled_qty,
@@ -3880,6 +3983,9 @@ impl ArcusMakerOms {
                 // The venue has the order in a documented intermediate state (`ACK`,
                 // `CANCEL_PENDING`, ...): it exists, so it is neither open for a cancel retry
                 // nor proven gone.
+                if cid_consistent {
+                    self.reconcile_conflicts.remove(&order_seq);
+                }
                 return ReconcileOrderAction::NoChange;
             }
             return ReconcileOrderAction::Unresolved {
@@ -3896,7 +4002,8 @@ impl ArcusMakerOms {
                 ord.state = MakerOrderState::Open;
             }
             let pending_cancel = ord.state == MakerOrderState::PendingCancel;
-            self.oms_exchange_open(order_seq);
+            let _ = self.oms_exchange_open(order_seq, None);
+            self.reconcile_conflicts.remove(&order_seq);
             if pending_cancel {
                 return ReconcileOrderAction::NeedsCancelRetry;
             }
@@ -3977,12 +4084,100 @@ impl ArcusMakerOms {
         self.forget(order_seq)
     }
 
+    /// Resolve `(client_id, order_id)` independently across all tracked orders and `UnifiedOms`.
+    ///
+    /// Never collapses a cross-order `(client_id -> B, order_id -> A)` conflict into a single
+    /// match: callers receive [`OrderIdentityLookup::Conflict`] or
+    /// [`OrderIdentityLookup::RetiredConflict`] and must refuse mutation/release and flag the
+    /// affected order(s) for explicit reconciliation.
+    pub fn lookup_order_identity(
+        &self,
+        client_id: Option<&str>,
+        order_id: Option<&str>,
+    ) -> OrderIdentityLookup {
+        let cid_opt = client_id.filter(|s| !s.is_empty());
+        let oid_opt = order_id.filter(|s| !s.is_empty());
+
+        let by_cid = cid_opt.and_then(|cid| {
+            self.orders
+                .iter()
+                .find_map(|(&seq, ord)| (ord.client_id == cid).then_some(seq))
+        });
+
+        let oid_matches: Vec<u64> = oid_opt
+            .map(|oid| {
+                self.orders
+                    .iter()
+                    .filter_map(|(&seq, ord)| (ord.order_id.as_deref() == Some(oid)).then_some(seq))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        match by_cid {
+            Some(cid_seq) => {
+                if let Some(&other_oid_seq) = oid_matches.iter().find(|&&s| s != cid_seq) {
+                    return OrderIdentityLookup::Conflict {
+                        by_client_id: cid_seq,
+                        by_order_id: other_oid_seq,
+                    };
+                }
+                if let Some(oid) = oid_opt
+                    && let Some(ord) = self.orders.get(&cid_seq)
+                    && self
+                        .oms
+                        .get_by_order_id(MAKER_OMS_VENUE, oid)
+                        .is_some_and(|o| o.client_id != ord.client_id)
+                {
+                    return OrderIdentityLookup::RetiredConflict {
+                        by_client_id: cid_seq,
+                    };
+                }
+                OrderIdentityLookup::Matched(cid_seq)
+            }
+            None => {
+                if oid_matches.is_empty() {
+                    return OrderIdentityLookup::NotFound;
+                }
+                if oid_matches.len() > 1 {
+                    return OrderIdentityLookup::Conflict {
+                        by_client_id: oid_matches[0],
+                        by_order_id: oid_matches[1],
+                    };
+                }
+                let oid_seq = oid_matches[0];
+                if let Some(cid) = cid_opt
+                    && self
+                        .orders
+                        .get(&oid_seq)
+                        .is_some_and(|ord| ord.client_id != cid)
+                {
+                    return OrderIdentityLookup::RetiredConflict {
+                        by_client_id: oid_seq,
+                    };
+                }
+                if let Some(oid) = oid_opt
+                    && let Some(ord) = self.orders.get(&oid_seq)
+                    && self
+                        .oms
+                        .get_by_order_id(MAKER_OMS_VENUE, oid)
+                        .is_some_and(|o| o.client_id != ord.client_id)
+                {
+                    return OrderIdentityLookup::RetiredConflict {
+                        by_client_id: oid_seq,
+                    };
+                }
+                OrderIdentityLookup::Matched(oid_seq)
+            }
+        }
+    }
+
     pub fn find_seq(&self, client_id: Option<&str>, order_id: Option<&str>) -> Option<u64> {
-        self.orders.iter().find_map(|(&seq, ord)| {
-            let cid_match = client_id.is_some_and(|cid| cid == ord.client_id);
-            let oid_match = order_id.is_some_and(|oid| ord.order_id.as_deref() == Some(oid));
-            (cid_match || oid_match).then_some(seq)
-        })
+        match self.lookup_order_identity(client_id, order_id) {
+            OrderIdentityLookup::Matched(seq) => Some(seq),
+            OrderIdentityLookup::NotFound
+            | OrderIdentityLookup::Conflict { .. }
+            | OrderIdentityLookup::RetiredConflict { .. } => None,
+        }
     }
 
     /// Backfill missing `order_id` when `/v1/openOrders` confirms a `PendingCreate`/`GatewayAccepted202`
@@ -3996,15 +4191,36 @@ impl ArcusMakerOms {
     }
 
     /// Promote a tracked order to confirmed `Open` when observed resting via private WS.
-    /// Returns `(order_seq, needs_cancel_retry)` if matched.
+    /// Returns `(order_seq, needs_cancel_retry)` if matched unambiguously. On identity conflict,
+    /// refuses to mutate either order, flags affected order(s) for explicit reconciliation, and
+    /// returns `None`.
     pub fn mark_open(
         &mut self,
         client_id: Option<&str>,
         order_id: Option<&str>,
     ) -> Option<(u64, bool)> {
-        let seq = self.find_seq(client_id, order_id)?;
+        let seq = match self.lookup_order_identity(client_id, order_id) {
+            OrderIdentityLookup::Matched(seq) => seq,
+            OrderIdentityLookup::NotFound => return None,
+            OrderIdentityLookup::Conflict {
+                by_client_id,
+                by_order_id,
+            } => {
+                self.mark_identity_conflict(by_client_id, by_order_id);
+                return None;
+            }
+            OrderIdentityLookup::RetiredConflict { by_client_id } => {
+                self.mark_reconcile_conflict(by_client_id);
+                return None;
+            }
+        };
+        let oid_opt = order_id.filter(|s| !s.is_empty());
+        if !self.oms_exchange_open(seq, oid_opt) {
+            self.mark_reconcile_conflict(seq);
+            return None;
+        }
         let ord = self.orders.get_mut(&seq)?;
-        if let Some(oid) = order_id
+        if let Some(oid) = oid_opt
             && ord.order_id.is_none()
         {
             ord.order_id = Some(oid.to_owned());
@@ -4016,7 +4232,6 @@ impl ArcusMakerOms {
         ) {
             ord.state = MakerOrderState::Open;
         }
-        self.oms_exchange_open(seq);
         self.sync_state(seq);
         let pending_cancel = self
             .orders
@@ -4030,6 +4245,9 @@ impl ArcusMakerOms {
         self.orders
             .values()
             .filter(|ord| {
+                if self.is_conflict_reconcile_due(ord.order_seq, now_ms) {
+                    return true;
+                }
                 if now_ms < ord.next_reconcile_at_ms {
                     return false;
                 }
@@ -4058,6 +4276,9 @@ impl ArcusMakerOms {
             let shift = ord.reconcile_attempts.saturating_sub(1).min(5);
             let backoff_ms = (2_000_u64 << shift).min(60_000);
             ord.next_reconcile_at_ms = now_ms.saturating_add(backoff_ms);
+            if let Some(due_at) = self.reconcile_conflicts.get_mut(&order_seq) {
+                *due_at = ord.next_reconcile_at_ms;
+            }
         }
     }
 
@@ -4071,6 +4292,9 @@ impl ArcusMakerOms {
         ord.venue_filled_at_ms.get_or_insert(now_ms);
         ord.unapplied_fill_attempts = ord.unapplied_fill_attempts.saturating_add(1);
         ord.next_reconcile_at_ms = now_ms.saturating_add(1_000);
+        if let Some(due_at) = self.reconcile_conflicts.get_mut(&order_seq) {
+            *due_at = ord.next_reconcile_at_ms;
+        }
         ord.unapplied_fill_attempts
     }
 
@@ -4083,6 +4307,9 @@ impl ArcusMakerOms {
             return 0;
         };
         ord.next_reconcile_at_ms = now_ms.saturating_add(1_000);
+        if let Some(due_at) = self.reconcile_conflicts.get_mut(&order_seq) {
+            *due_at = ord.next_reconcile_at_ms;
+        }
         let since = *ord.budget_deferred_since_ms.get_or_insert(now_ms);
         now_ms.saturating_sub(since)
     }
@@ -5738,5 +5965,177 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn cross_order_identity_conflict_refuses_release_and_flags_both_orders_for_reconciliation() {
+        let mut oms = ArcusMakerOms::new();
+        let cid_a = format_arcus_client_id(1, 1).unwrap();
+        let cid_b = format_arcus_client_id(1, 2).unwrap();
+
+        // Order A (seq 1) is confirmed open with ord-A; Order B (seq 2) is submitted/202 without ord-B yet.
+        oms.on_place_submit(
+            1,
+            OrderSide::Buy,
+            cid_a.clone(),
+            cid_a.clone(),
+            100.0,
+            1.0,
+            1_000,
+        );
+        oms.on_place_receipt(1, 200, Some("ord-A".to_owned()), "OPEN");
+        oms.on_place_submit(
+            2,
+            OrderSide::Sell,
+            cid_b.clone(),
+            cid_b.clone(),
+            100.1,
+            2.0,
+            1_010,
+        );
+        oms.on_place_receipt(2, 202, None, "ACK");
+
+        // Codex P1 conflict fixture: event names order B's client_id AND order A's order_id.
+        assert_eq!(
+            oms.lookup_order_identity(Some(&cid_b), Some("ord-A")),
+            OrderIdentityLookup::Conflict {
+                by_client_id: 2,
+                by_order_id: 1,
+            }
+        );
+        assert_eq!(oms.find_seq(Some(&cid_b), Some("ord-A")), None);
+
+        // Neither mark_open nor fill may mutate or release A or B; both are flagged for reconciliation.
+        assert!(oms.mark_open(Some(&cid_b), Some("ord-A")).is_none());
+        assert_eq!(oms.get(1).unwrap().state, MakerOrderState::Open);
+        assert_eq!(
+            oms.get(2).unwrap().state,
+            MakerOrderState::GatewayAccepted202
+        );
+        assert_eq!(oms.get(2).unwrap().order_id, None);
+        assert!(oms.needs_reconciliation(1));
+        assert!(oms.needs_reconciliation(2));
+        assert_eq!(oms.due_reconcile_seqs(1_050, true), vec![1, 2]);
+
+        assert!(
+            oms.on_trade_fill_observed("15:ord-A:t1", Some(&cid_b), Some("ord-A"), 1.0)
+                .is_none()
+        );
+        assert!(
+            oms.on_fill_observed(Some(&cid_b), Some("ord-A"), 1.0)
+                .is_none()
+        );
+        assert_eq!(oms.reserved_qty(1), Some(Decimal::ONE));
+        assert_eq!(oms.reserved_qty(2), Some(Decimal::TWO));
+        assert!((oms.get(1).unwrap().remaining_qty - 1.0).abs() < 1e-12);
+        assert!((oms.get(2).unwrap().remaining_qty - 2.0).abs() < 1e-12);
+        assert_eq!(oms.len(), 2);
+
+        // Regression: consistent-ID fill releases A normally; single-ID fill releases B normally.
+        let rel_a = oms
+            .on_trade_fill_observed("15:ord-A:t2", Some(&cid_a), Some("ord-A"), 1.0)
+            .expect("consistent-ID fill must release order A");
+        assert_eq!(rel_a.order_seq, 1);
+        assert!(!oms.needs_reconciliation(1));
+
+        // Even after A is removed from live tracking, UnifiedOms still remembers ord-A -> cid_a,
+        // so naming B's client_id with A's retired order_id is still refused as RetiredConflict!
+        assert_eq!(
+            oms.lookup_order_identity(Some(&cid_b), Some("ord-A")),
+            OrderIdentityLookup::RetiredConflict { by_client_id: 2 }
+        );
+        assert!(
+            oms.on_trade_fill_observed("15:ord-A:t3", Some(&cid_b), Some("ord-A"), 2.0)
+                .is_none()
+        );
+        assert_eq!(oms.reserved_qty(2), Some(Decimal::TWO));
+
+        // Single-ID fill (client_id only) for B releases B cleanly.
+        let rel_b = oms
+            .on_trade_fill_observed("15:ord-B:t1", Some(&cid_b), None, 2.0)
+            .expect("single-ID fill must release order B");
+        assert_eq!(rel_b.order_seq, 2);
+        assert!(oms.is_empty());
+        assert_eq!(oms.total_reserved_qty(), Decimal::ZERO);
+    }
+
+    #[test]
+    fn live_0ms_and_replay_330ms_hedge_dispatch_delays_are_separated() {
+        let mut cfg = test_cfg();
+        assert_eq!(cfg.live_hedge_dispatch_delay_ms, 0);
+        assert_eq!(cfg.effective_replay_hedge_delay_ms(), 330);
+
+        // Even if rh_speedbump_ms / submit_rtt_ms are 0 and replay_hedge_delay_ms is 330,
+        // live mode dispatches immediately at 0 ms (including orphan retries).
+        cfg.rh_speedbump_ms = 0;
+        cfg.submit_rtt_ms = 0;
+        cfg.replay_hedge_delay_ms = Some(330);
+        assert!(cfg.validate().is_ok());
+
+        let mut live_eng = ArcusRhTurnoverEngine::new_live(cfg.clone()).unwrap();
+        assert_eq!(live_eng.effective_pre_send_hedge_delay_ms(), 0);
+        live_eng
+            .on_passive_fill(1_000, OrderSide::Buy, None, 1.0, 100.0)
+            .unwrap();
+        let d_live = live_eng
+            .on_book(
+                1_000,
+                book(99.98, 100.02, 5.0, 1_000),
+                book(99.99, 100.01, 5.0, 1_000),
+            )
+            .unwrap()
+            .hedge_dispatch
+            .expect("live mode must dispatch at 0 ms");
+        // Failed IOC retry also re-queues at 0 ms in live mode.
+        live_eng
+            .on_hedge_complete(1_010, d_live.hedge_id, 0.0, 0.0, true)
+            .unwrap();
+        assert!(
+            live_eng
+                .on_book(
+                    1_010,
+                    book(99.98, 100.02, 5.0, 1_010),
+                    book(99.99, 100.01, 5.0, 1_010),
+                )
+                .unwrap()
+                .hedge_dispatch
+                .is_some(),
+            "live orphan retry must not sleep 330 ms"
+        );
+
+        // Offline replay mode preserves exact 330 ms pre-send hedge delay.
+        let mut replay_eng = ArcusRhTurnoverEngine::new(cfg.clone()).unwrap();
+        assert_eq!(replay_eng.effective_pre_send_hedge_delay_ms(), 330);
+        replay_eng
+            .on_passive_fill(1_000, OrderSide::Buy, None, 1.0, 100.0)
+            .unwrap();
+        assert!(
+            replay_eng
+                .on_book(
+                    1_329,
+                    book(99.98, 100.02, 5.0, 1_329),
+                    book(99.99, 100.01, 5.0, 1_329),
+                )
+                .unwrap()
+                .hedge_dispatch
+                .is_none(),
+            "replay must hold hedge before +330 ms"
+        );
+        assert!(
+            replay_eng
+                .on_book(
+                    1_330,
+                    book(99.98, 100.02, 5.0, 1_330),
+                    book(99.99, 100.01, 5.0, 1_330),
+                )
+                .unwrap()
+                .hedge_dispatch
+                .is_some(),
+            "replay must dispatch hedge at +330 ms"
+        );
+
+        // Replay 0 ms override is still rejected by config validation.
+        cfg.replay_hedge_delay_ms = Some(0);
+        assert!(cfg.validate().is_err());
     }
 }
