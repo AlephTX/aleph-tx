@@ -64,6 +64,68 @@ fn replay(config: &CaptureConfig, rows: &[Value]) -> (Coverage, Vec<Value>) {
 }
 
 #[test]
+fn arcus_rest_context_accepts_request_clock_only_for_matching_public_context() {
+    let mut market_ctx = row(
+        "arcus",
+        T + 10,
+        json!({
+            "channel":"funding_and_ctx","type":"message","id":"ETH-USD",
+            "contents":{"ctxKind":"market_ctx","marketDisplayName":"ETH-USD","markPrice":"2000"}
+        }),
+    );
+    market_ctx["market"] = json!("ETH-USD");
+    market_ctx["request_sent_at_ms"] = json!(T + 8);
+    let mut history = market_ctx.clone();
+    history["payload"]["contents"] = json!({
+        "ctxKind":"hourly_funding_history","market":"ETH-USD","fundingRates":[]
+    });
+    let rows_with = |context| {
+        [
+            lighter(T, T - 1, 10, 0, true),
+            hl("hyperliquid", T),
+            context,
+            footer(T + 50),
+        ]
+    };
+    for valid in [market_ctx.clone(), history.clone()] {
+        let (coverage, _) = replay(&config(), &rows_with(valid));
+        assert_eq!(coverage.source_messages.get("arcus"), Some(&1));
+        assert_eq!(coverage.leg_book_updates, [1, 1]);
+    }
+
+    let mut wrong_channel = market_ctx.clone();
+    wrong_channel["payload"]["channel"] = json!("l2Orderbook");
+    let mut wrong_market = market_ctx.clone();
+    wrong_market["market"] = json!("BTC-USD");
+    let mut wrong_context_market = history.clone();
+    wrong_context_market["payload"]["contents"]["market"] = json!("BTC-USD");
+    let mut unknown_context = market_ctx.clone();
+    unknown_context["payload"]["contents"]["ctxKind"] = json!("unknown");
+    let mut zero_request = market_ctx.clone();
+    zero_request["request_sent_at_ms"] = json!(0);
+    let mut late_request = market_ctx;
+    late_request["request_sent_at_ms"] = json!(T + 11);
+    for invalid in [
+        wrong_channel,
+        wrong_market,
+        wrong_context_market,
+        unknown_context,
+        zero_request,
+        late_request,
+    ] {
+        let input = text(&rows_with(invalid));
+        let error = compile(
+            &config(),
+            input.as_bytes(),
+            Vec::new(),
+            &VenueRegistry::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "invalid capture arrival order");
+    }
+}
+
+#[test]
 fn nonce_gaps_require_snapshot_but_clock_rejections_preserve_continuity() {
     let rows = [
         lighter(T, T - 1, 10, 0, true),

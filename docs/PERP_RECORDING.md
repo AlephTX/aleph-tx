@@ -212,6 +212,11 @@ availability times. The compiler converts Arcus epoch microseconds and
 BULK epoch nanoseconds or milliseconds to milliseconds. It rejects future
 or mismatched publications. A disconnect invalidates the active book from
 that transport, and the next book must advance the publication time.
+Arcus REST market context and hourly funding history can carry
+`request_sent_at_ms`. The compiler validates the request and receipt order
+and checks that the context identifies the same market as the capture
+record. The request clock does not change when the publication becomes
+available to the strategy.
 [Arcus L2](https://docs.arcus.xyz/api-reference/public/get-l2-orderbook-snapshot) ·
 [BULK WebSocket L2](https://docs.bulk.trade/api-reference/ws-market-data)
 
