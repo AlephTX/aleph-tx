@@ -7,7 +7,11 @@ use crate::strategy::kalman_basis::{
     StationarityStatus,
 };
 use crate::strategy::relative_value::*;
-use crate::strategy::replay_queue_depth::ReplayQueueDepth;
+use crate::strategy::replay_queue_depth::{
+    ConstantLatency, IntpOrderLatency, OrderLatencyModel, OrderLatencyModelKind,
+    OrderLatencySample, QueueModel, ReplayQueueDepth, advance_cancel_decimal,
+    advance_trade_decimal, initial_ahead_decimal,
+};
 use crate::strategy::slow_cascade::{
     CascadeSide, SlowCascadeConfig, SlowCascadeDecision, SlowCascadeGuard,
 };
@@ -209,6 +213,11 @@ pub struct MakerFirstConfig {
     /// Optional post-fill book refresh barrier before next opening quote (`ARB-IMP-03`).
     #[serde(default)]
     pub post_fill_book_refresh: Option<PostFillRefreshMode>,
+    /// Optional opt-in latency model (`ConstantLatency` or `IntpOrderLatency`) separating
+    /// feed arrival delay, order-entry `req->exch` delay, and ack/response `exch->resp` delay.
+    /// `None` preserves `transport_ms` and `fill_notice_ms` byte-identically.
+    #[serde(default)]
+    pub order_latency: Option<ReplayOrderLatency>,
 }
 
 fn default_entry_markout_quantile_p() -> f64 {
@@ -545,6 +554,25 @@ fn default_cancel_progress_power() -> f64 {
     1.0
 }
 
+/// Unified `hftbacktest`-aligned queue sensitivity model selector.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum QueueSensitivityModel {
+    RiskAverse,
+    LogProb,
+    PowerProb { exponent: f64 },
+}
+
+impl From<QueueSensitivityModel> for QueueModel {
+    fn from(model: QueueSensitivityModel) -> Self {
+        match model {
+            QueueSensitivityModel::RiskAverse => Self::RiskAverse,
+            QueueSensitivityModel::LogProb => Self::LogProb,
+            QueueSensitivityModel::PowerProb { exponent } => Self::PowerProb { exponent },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProbabilisticQueueConfig {
@@ -558,9 +586,32 @@ pub struct ProbabilisticQueueConfig {
     /// `1.0` = uniform cancellation along the queue; `> 1.0` shifts cancellations toward tail orders.
     #[serde(default = "default_cancel_progress_power")]
     pub cancel_progress_power: f64,
+    /// Optional explicit queue sensitivity model (`RiskAverse`, `LogProb`, `PowerProb`).
+    /// `None` preserves `PowerProb { exponent: cancel_progress_power }`.
+    #[serde(default)]
+    pub model: Option<QueueSensitivityModel>,
+}
+
+impl Default for ProbabilisticQueueConfig {
+    fn default() -> Self {
+        Self {
+            initial_ahead_fraction: Decimal::ONE,
+            cancel_progress_power: 1.0,
+            model: None,
+        }
+    }
 }
 
 impl ProbabilisticQueueConfig {
+    fn effective_model(self) -> QueueModel {
+        self.model.map_or(
+            QueueModel::PowerProb {
+                exponent: self.cancel_progress_power,
+            },
+            Into::into,
+        )
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             (Decimal::ZERO..=Decimal::ONE).contains(&self.initial_ahead_fraction)
@@ -569,18 +620,102 @@ impl ProbabilisticQueueConfig {
                 && self.cancel_progress_power <= 10.0,
             "invalid probabilistic queue model parameters"
         );
-        Ok(())
+        self.effective_model().validate()
     }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 pub struct QueueModelReport {
+    pub model: &'static str,
     #[serde(with = "rust_decimal::serde::str")]
     pub initial_ahead_fraction: Decimal,
     pub cancel_progress_power: f64,
     pub cancel_depletion_events: usize,
     #[serde(with = "rust_decimal::serde::str")]
     pub cancel_depleted_ahead_base: Decimal,
+}
+
+/// Empirical latency telemetry point for [`ReplayOrderLatency::Intp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmpiricalLatencySample {
+    pub ts_ms: u64,
+    pub entry_ns: u64,
+    pub resp_ns: u64,
+    #[serde(default)]
+    pub feed_ns: u64,
+}
+
+impl EmpiricalLatencySample {
+    pub const fn from_ns(ts_ms: u64, entry_ns: u64, resp_ns: u64) -> Self {
+        Self {
+            ts_ms,
+            entry_ns,
+            resp_ns,
+            feed_ns: 0,
+        }
+    }
+
+    pub fn from_triplet_ms(req_ms: u64, exch_ms: u64, resp_ms: u64) -> Result<Self> {
+        let s = OrderLatencySample::from_triplet_ms(req_ms, exch_ms, resp_ms)?;
+        Ok(Self {
+            ts_ms: s.ts_ms,
+            entry_ns: s.entry_ns,
+            resp_ns: s.resp_ns,
+            feed_ns: s.feed_ns,
+        })
+    }
+}
+
+/// Opt-in latency model hook (`ConstantLatency` or `IntpOrderLatency`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReplayOrderLatency {
+    Constant {
+        #[serde(default)]
+        feed_ms: u64,
+        entry_ms: u64,
+        resp_ms: u64,
+    },
+    Intp {
+        #[serde(default)]
+        base_feed_ms: u64,
+        samples: Vec<EmpiricalLatencySample>,
+    },
+}
+
+impl ReplayOrderLatency {
+    fn to_model(&self) -> Result<OrderLatencyModelKind> {
+        let model = match self {
+            Self::Constant {
+                feed_ms,
+                entry_ms,
+                resp_ms,
+            } => OrderLatencyModelKind::Constant(ConstantLatency::from_ms(
+                *feed_ms, *entry_ms, *resp_ms,
+            )),
+            Self::Intp {
+                base_feed_ms,
+                samples,
+            } => {
+                let converted = samples
+                    .iter()
+                    .map(|s| {
+                        OrderLatencySample::with_feed_ns(s.ts_ms, s.feed_ns, s.entry_ns, s.resp_ns)
+                    })
+                    .collect();
+                let intp = IntpOrderLatency::new(converted)?.with_base_feed_ms(*base_feed_ms);
+                OrderLatencyModelKind::Intp(intp)
+            }
+        };
+        model.validate(2_000)?;
+        Ok(model)
+    }
+
+    fn validate(&self) -> Result<()> {
+        let _ = self.to_model()?;
+        Ok(())
+    }
 }
 
 fn default_closing_max_levels() -> usize {
@@ -1279,8 +1414,19 @@ impl KalmanBasisState {
     }
 }
 
+struct PendingDelayedBook {
+    deliver_at: u64,
+    books: [Book; 2],
+    reference: Option<Oracle>,
+    equity_session: Option<EquitySession>,
+    leg_oracles: Option<[Oracle; 2]>,
+}
+
 struct Replay<'a> {
     config: &'a MakerFirstConfig,
+    order_latency: Option<OrderLatencyModelKind>,
+    pending_books: VecDeque<PendingDelayedBook>,
+    last_book_deliver_ms: u64,
     rules: Rules,
     common_step: Decimal,
     ledger: Ledger,
@@ -1529,38 +1675,6 @@ fn signed_cost(side: HedgeSide, actual: Decimal, reference: Decimal) -> Decimal 
     }
 }
 
-/// Power-law fraction `[0, 1]` of net level cancellations removed from `ahead`
-/// (ahead probability complementary to hftbacktest's `PowerProbQueueFunc`).
-fn power_queue_cancel_share(ahead: Decimal, prev_depth: Decimal, power: f64) -> Decimal {
-    if ahead <= Decimal::ZERO || prev_depth <= Decimal::ZERO {
-        return Decimal::ZERO;
-    }
-    if ahead >= prev_depth {
-        return Decimal::ONE;
-    }
-    let Some(ratio) = (ahead / prev_depth).to_f64() else {
-        return Decimal::ONE;
-    };
-    let x = ratio.clamp(0.0, 1.0);
-    if x <= 0.0 {
-        return Decimal::ZERO;
-    }
-    if x >= 1.0 {
-        return Decimal::ONE;
-    }
-    let xa = x.powf(power);
-    let one_minus_xa = (1.0 - x).powf(power);
-    let denom = xa + one_minus_xa;
-    let share = if denom > 0.0 && denom.is_finite() {
-        (xa / denom).clamp(0.0, 1.0)
-    } else {
-        x
-    };
-    Decimal::try_from(share)
-        .unwrap_or(Decimal::ONE)
-        .clamp(Decimal::ZERO, Decimal::ONE)
-}
-
 fn cash(side: HedgeSide, notional: Decimal, fee_bps: Decimal) -> Decimal {
     signed_cost(side, Decimal::ZERO, notional) - notional * fee_bps / BPS
 }
@@ -1628,6 +1742,9 @@ impl MakerFirstConfig {
         }
         if let Some(qm) = self.queue_model {
             qm.validate()?;
+        }
+        if let Some(lat) = &self.order_latency {
+            lat.validate()?;
         }
         if let Some(gate) = self.entry_markout_gate {
             gate.validate()?;
@@ -1876,6 +1993,45 @@ impl MakerFirstConfig {
 }
 
 impl Replay<'_> {
+    #[inline]
+    fn entry_delay_ms_at(&self, now: u64) -> u64 {
+        self.order_latency
+            .as_ref()
+            .map_or(self.config.transport_ms, |m| m.delay_ms(now).entry_ms)
+    }
+
+    #[inline]
+    fn resp_delay_ms_at(&self, now: u64) -> u64 {
+        self.order_latency
+            .as_ref()
+            .map_or(self.config.fill_notice_ms, |m| m.delay_ms(now).resp_ms)
+    }
+
+    #[inline]
+    fn feed_delay_ms_at(&self, now: u64) -> u64 {
+        self.order_latency
+            .as_ref()
+            .map_or(0, |m| m.delay_ms(now).feed_ms)
+    }
+
+    #[inline]
+    fn maker_arrival_delay_ms_at(&self, now: u64) -> u64 {
+        self.entry_delay_ms_at(now)
+            .saturating_add(self.config.maker_create_delay_ms)
+    }
+
+    #[inline]
+    fn maker_cancel_delay_ms_at(&self, now: u64) -> u64 {
+        self.entry_delay_ms_at(now)
+            .saturating_add(self.config.maker_cancel_delay_ms)
+    }
+
+    #[inline]
+    fn taker_arrival_delay_ms_at(&self, now: u64, leg: usize) -> u64 {
+        self.entry_delay_ms_at(now)
+            .saturating_add(self.config.taker_delay_ms[leg])
+    }
+
     fn funding_paused(&self, now: u64) -> bool {
         self.funding.as_ref().is_some_and(|state| state.paused(now))
     }
@@ -1902,7 +2058,7 @@ impl Replay<'_> {
 
     fn funding_lifecycle_blocks_quote(&self, now: u64) -> bool {
         self.funding_lifecycle.as_ref().is_some_and(|s| {
-            s.guard_active(now) || s.guard_active(now + self.config.maker_arrival_delay_ms())
+            s.guard_active(now) || s.guard_active(now + self.maker_arrival_delay_ms_at(now))
         })
     }
 
@@ -2195,8 +2351,7 @@ impl Replay<'_> {
             policy.max_wait_ms
         };
         let cancelled_by = cycle.started_ms + wait_ms;
-        let cancel_window = self.config.transport_ms
-            + self.config.maker_cancel_delay_ms
+        let cancel_window = self.maker_cancel_delay_ms_at(now)
             + self.config.trade_delivery_grace_ms
             + self.config.trade_clock_guard_ms;
         cancelled_by
@@ -2327,11 +2482,11 @@ impl Replay<'_> {
     }
 
     fn cancel(&mut self, now: u64, reason: &'static str) {
+        let cancel_delay = self.maker_cancel_delay_ms_at(now);
         if let Some(quote) = self.quote.as_mut()
             && quote.cancelled_ms.is_none()
         {
-            quote.cancelled_ms =
-                Some(now + self.config.transport_ms + self.config.maker_cancel_delay_ms);
+            quote.cancelled_ms = Some(now + cancel_delay);
             self.report.quote_cancels += 1;
             if quote.closing {
                 *self
@@ -2420,10 +2575,9 @@ impl Replay<'_> {
                 }
                 let level_base = level.map_or(Decimal::ZERO, |level| level.contracts)
                     * self.config.pair.legs[self.maker()].base_per_contract;
-                quote.ahead = self
-                    .config
-                    .queue_model
-                    .map_or(level_base, |qm| level_base * qm.initial_ahead_fraction);
+                quote.ahead = self.config.queue_model.map_or(level_base, |qm| {
+                    initial_ahead_decimal(level_base, qm.initial_ahead_fraction)
+                });
                 quote.queue_depth = self
                     .config
                     .queue_model
@@ -2452,6 +2606,7 @@ impl Replay<'_> {
                 Some((book.timestamp_ms, base))
             });
             if let Some((source, depth)) = visible.filter(|_| self.feed_online) {
+                let model = qm.effective_model();
                 history.book(
                     source,
                     depth,
@@ -2462,14 +2617,9 @@ impl Replay<'_> {
                         self.config.pair.planner.max_quote_age_ms,
                     ),
                     |before, after| {
-                        let drop = before - after;
-                        let share =
-                            power_queue_cancel_share(quote.ahead, before, qm.cancel_progress_power);
-                        let depleted = (share * drop)
-                            .max(quote.ahead - after)
-                            .min(drop)
-                            .min(quote.ahead);
-                        quote.ahead -= depleted;
+                        let (new_ahead, depleted) =
+                            advance_cancel_decimal(model, quote.ahead, before, after);
+                        quote.ahead = new_ahead;
                         if depleted > Decimal::ZERO
                             && let Some(rep) = self.report.queue_model.as_mut()
                         {
@@ -2681,15 +2831,12 @@ impl Replay<'_> {
             self.report.cycle_attribution.closing_quotes.touched += 1;
         }
         let terms = &self.config.pair.legs[i];
-        let mut volume = contracts * terms.base_per_contract;
-        if price == quote.price {
-            let used = volume.min(quote.ahead);
-            quote.ahead -= used;
-            volume -= used;
-        } else {
-            // A through print has passed every better displayed price.
-            quote.ahead = Decimal::ZERO;
-        }
+        let (new_ahead, volume) = advance_trade_decimal(
+            quote.ahead,
+            contracts * terms.base_per_contract,
+            price == quote.price,
+        );
+        quote.ahead = new_ahead;
         let base = floor_step(volume.min(quote.left), terms.base_step())?;
         if base.is_zero() {
             return Ok(());
@@ -2831,8 +2978,8 @@ impl Replay<'_> {
                 );
             }
         }
-        self.notices
-            .push_back((now + self.config.fill_notice_ms, signed_base));
+        let resp_delay_ms = self.resp_delay_ms_at(now);
+        self.notices.push_back((now + resp_delay_ms, signed_base));
         if self.config.post_fill_book_refresh.is_some() {
             self.post_fill_refresh.arm(self.last_source_ms);
         }
@@ -3287,12 +3434,12 @@ impl Replay<'_> {
                 .sub_min_top_up_attempts += 1;
             self.report.cycle_attribution.sub_min_top_up_attempts += 1;
 
-            let leg1_arrival_ms = now + self.config.transport_ms + self.config.taker_delay_ms[i];
+            let leg1_arrival_ms = now + self.taker_arrival_delay_ms_at(now, i);
             let leg1_expires_ms =
                 (leg1_arrival_ms + self.config.pair.execution_window_ms).min(self.config.end_ms);
             let leg2_submit_ms = leg1_arrival_ms.max(now + self.hedge_retry_ms(false));
             let leg2_arrival_ms =
-                leg2_submit_ms + self.config.transport_ms + self.config.taker_delay_ms[i];
+                leg2_submit_ms + self.taker_arrival_delay_ms_at(leg2_submit_ms, i);
             let flat_deadline_ms = self
                 .funding
                 .as_ref()
@@ -3340,7 +3487,7 @@ impl Replay<'_> {
             self.report.cycle_attribution.reduce_ioc_dust_avoided += usize::from(dust_avoided);
             return Ok(());
         }
-        let arrival_ms = now + self.config.transport_ms + self.config.taker_delay_ms[i];
+        let arrival_ms = now + self.taker_arrival_delay_ms_at(now, i);
         let expires_ms =
             (arrival_ms + self.config.pair.execution_window_ms).min(self.config.end_ms);
         if arrival_ms >= expires_ms {
@@ -4389,13 +4536,12 @@ impl Replay<'_> {
                 .paired_deadline(cycle, policy)
                 .expect("paired close has a stable opening hedge");
             stop.saturating_sub(
-                self.config.transport_ms
-                    + self.config.maker_cancel_delay_ms
+                self.maker_cancel_delay_ms_at(now)
                     + self.config.trade_delivery_grace_ms
                     + self.config.trade_clock_guard_ms,
             )
         });
-        if now + self.config.maker_arrival_delay_ms() < cancel_by {
+        if now + self.maker_arrival_delay_ms_at(now) < cancel_by {
             if best_scaled && let Some(sc) = &mut self.slow_cascade {
                 sc.scaled_opening_entries += 1;
             }
@@ -4409,7 +4555,7 @@ impl Replay<'_> {
     }
 
     fn post(&mut self, now: u64, candidate: Candidate, cancel_by: u64) {
-        let arrival_ms = now + self.config.maker_arrival_delay_ms();
+        let arrival_ms = now + self.maker_arrival_delay_ms_at(now);
         let closing = self.cycle.is_some() && !self.sub_min_opening_active(now);
         let lifetime_ms = self.quote_lifetime_ms(closing);
         self.quote = Some(Quote {
@@ -4438,7 +4584,7 @@ impl Replay<'_> {
             || self.ioc.is_some()
             || !self.notices.is_empty()
             || now < self.next_quote_ms
-            || now + self.config.maker_arrival_delay_ms() >= cancel_by
+            || now + self.maker_arrival_delay_ms_at(now) >= cancel_by
             || self.report.incomplete.is_some()
         {
             return;
@@ -5117,7 +5263,7 @@ impl Replay<'_> {
             .as_ref()
             .and_then(|f| f.next_flat_deadline(now))
             .map_or(self.config.end_ms, |d| d.min(self.config.end_ms));
-        let needed_ms = 3 * self.config.transport_ms
+        let needed_ms = 3 * self.entry_delay_ms_at(now)
             + self.config.taker_delay_ms[1 - leg]
             + 2 * self.config.taker_delay_ms[leg]
             + 2 * self.config.reprice_ms;
@@ -5269,7 +5415,7 @@ impl Replay<'_> {
                 .and_then(|d| d.active.as_ref())
                 .filter(|ep| {
                     ep.first_notice_ms.is_none()
-                        && now - ep.opening_fill_ms >= self.config.fill_notice_ms
+                        && now - ep.opening_fill_ms >= self.resp_delay_ms_at(ep.opening_fill_ms)
                 })
                 .map(|ep| (ep.hedge_leg, ep.hedge_side))
         {
@@ -5627,6 +5773,57 @@ impl Replay<'_> {
         Ok(Some((value, turnover)))
     }
 
+    fn apply_book_frame(
+        &mut self,
+        now: u64,
+        books: [Book; 2],
+        reference: Option<Oracle>,
+        equity_session: Option<EquitySession>,
+        leg_oracles: Option<[Oracle; 2]>,
+    ) -> Result<BookEvidence> {
+        self.set_books(books, now)?;
+        // Compiled frames use an exact placeholder for unavailable Oracle fields.
+        // Keep observed evidence from either leg when the other is unavailable.
+        let reference = reference.filter(|oracle| !oracle.is_missing_capture());
+        let leg_oracles =
+            leg_oracles.filter(|oracles| oracles.iter().any(|oracle| !oracle.is_missing_capture()));
+        let admitted_session = self.observe_rwa_frame(now, reference, equity_session, leg_oracles);
+        self.observe_kalman_basis(now, reference, admitted_session, leg_oracles);
+        Ok(self.classify_persistence_book(now))
+    }
+
+    fn deliver_pending_books_until(&mut self, until: u64, prev_event: &mut u64) -> Result<()> {
+        while self
+            .pending_books
+            .front()
+            .is_some_and(|frame| frame.deliver_at <= until)
+        {
+            let frame = self
+                .pending_books
+                .pop_front()
+                .expect("checked delayed book");
+            let at = frame.deliver_at;
+            self.advance_timers(at, *prev_event)?;
+            *prev_event = at;
+            if self.posture.expire(at) {
+                self.report.turnover_posture.controls_expired += 1;
+                self.posture_changed(at);
+            }
+            let evidence = self.apply_book_frame(
+                at,
+                frame.books,
+                frame.reference,
+                frame.equity_session,
+                frame.leg_oracles,
+            )?;
+            self.risk(at);
+            self.advance_quote(at, true);
+            self.advance_with_frame(at, evidence)?;
+            self.risk(at);
+        }
+        Ok(())
+    }
+
     fn run(
         mut self,
         events: impl IntoIterator<Item = Result<MakerFirstEvent>>,
@@ -5640,8 +5837,9 @@ impl Replay<'_> {
                 !ended && (previous..=self.config.end_ms).contains(&now),
                 "unordered maker-first tape"
             );
-            let prev_event = previous;
+            let mut prev_event = previous;
             previous = now;
+            self.deliver_pending_books_until(now, &mut prev_event)?;
             self.advance_timers(now, prev_event)?;
             if self.posture.expire(now) {
                 self.report.turnover_posture.controls_expired += 1;
@@ -5657,18 +5855,29 @@ impl Replay<'_> {
                     leg_oracles,
                     ..
                 } => {
-                    self.set_books(books, now)?;
-                    // Compiled frames use an exact placeholder for unavailable Oracle fields.
-                    // Keep observed evidence from either leg when the other is unavailable.
-                    let reference = reference.filter(|oracle| !oracle.is_missing_capture());
-                    let leg_oracles = leg_oracles.filter(|oracles| {
-                        oracles.iter().any(|oracle| !oracle.is_missing_capture())
-                    });
-                    let admitted_session =
-                        self.observe_rwa_frame(now, reference, equity_session, leg_oracles);
-                    self.observe_kalman_basis(now, reference, admitted_session, leg_oracles);
-                    book_evidence = self.classify_persistence_book(now);
-                    book_frame = true;
+                    let feed_delay = self.feed_delay_ms_at(now);
+                    if feed_delay == 0 && self.pending_books.is_empty() {
+                        book_evidence = self.apply_book_frame(
+                            now,
+                            books,
+                            reference,
+                            equity_session,
+                            leg_oracles,
+                        )?;
+                        book_frame = true;
+                    } else {
+                        let deliver_at = now
+                            .saturating_add(feed_delay)
+                            .max(self.last_book_deliver_ms);
+                        self.last_book_deliver_ms = deliver_at;
+                        self.pending_books.push_back(PendingDelayedBook {
+                            deliver_at,
+                            books,
+                            reference,
+                            equity_session,
+                            leg_oracles,
+                        });
+                    }
                 }
                 MakerFirstEvent::Trade {
                     source_ms,
@@ -6053,8 +6262,16 @@ pub fn run_maker_first(
 
 fn new_replay(config: &MakerFirstConfig) -> Result<Replay<'_>> {
     let [a, b] = &config.pair.legs;
+    let order_latency = config
+        .order_latency
+        .as_ref()
+        .map(ReplayOrderLatency::to_model)
+        .transpose()?;
     Ok(Replay {
         config,
+        order_latency,
+        pending_books: VecDeque::new(),
+        last_book_deliver_ms: 0,
         rules: Rules::new(&config.pair)?,
         common_step: common_quantity_step(a.base_step(), b.base_step())?,
         ledger: Ledger::default(),
@@ -6109,6 +6326,7 @@ fn new_replay(config: &MakerFirstConfig) -> Result<Replay<'_>> {
                 .paired_cash_exit
                 .map(|_| PairedCashExitReport::default()),
             queue_model: config.queue_model.map(|qm| QueueModelReport {
+                model: qm.effective_model().name(),
                 initial_ahead_fraction: qm.initial_ahead_fraction,
                 cancel_progress_power: qm.cancel_progress_power,
                 ..Default::default()
@@ -6200,6 +6418,7 @@ mod tests {
             inventory_ladder: None,
             entry_edge_persistence: None,
             post_fill_book_refresh: None,
+            order_latency: None,
         }
     }
 
@@ -9744,6 +9963,7 @@ mod tests {
         let prob_cfg = build_cfg(Some(ProbabilisticQueueConfig {
             initial_ahead_fraction: Decimal::ONE,
             cancel_progress_power: 1.0,
+            model: None,
         }));
         let prob = run_maker_first(
             &prob_cfg,
@@ -9769,6 +9989,7 @@ mod tests {
         let trade_only_cfg = build_cfg(Some(ProbabilisticQueueConfig {
             initial_ahead_fraction: Decimal::ONE,
             cancel_progress_power: 2.0,
+            model: None,
         }));
         for book_first in [false, true] {
             let mut trade_only_events = vec![
@@ -10777,5 +10998,177 @@ mod tests {
         assert_eq!(entry_ep.outcome, "hedged");
         assert!(entry_ep.reprice_throttle_waits >= 2);
         assert_eq!(entry_ep.fully_hedged_ms, Some(t0 + 2_610));
+    }
+
+    #[test]
+    fn queue_sensitivity_models_and_intp_order_latency_parity() {
+        let lvl = |price: &str, contracts: &str| Level {
+            price: d(price),
+            contracts: d(contracts),
+        };
+        let mk_books = |cfg: &MakerFirstConfig, at: u64, bid_sz: &str| MakerFirstEvent::Book {
+            at_ms: at,
+            books: [0, 1].map(|i| Book {
+                market: cfg.pair.legs[i].market.clone(),
+                timestamp_ms: at,
+                tradable: true,
+                bids: vec![lvl("999.8", if i == 0 { bid_sz } else { "1.0" })],
+                asks: vec![lvl("1000.2", "1.0")],
+                bounds: None,
+                available_notional: Decimal::from(500),
+            }),
+            reference: None,
+            equity_session: None,
+            leg_oracles: None,
+        };
+        let run_queue = |model: QueueSensitivityModel| {
+            let mut cfg = passive_config(HedgeSide::Buy);
+            cfg.pair.strategy = Strategy::BasisReversion;
+            cfg.pair.legs[0].venue = "arcus".into();
+            cfg.pair.legs[0].taker_fee_bps = Decimal::ZERO;
+            cfg.pair.legs[1].taker_fee_bps = Decimal::ZERO;
+            cfg.pair.limit_buffer_bps = 0.0;
+            cfg.latency_reserve_bps = Decimal::ZERO;
+            cfg.quote_lifetime_ms = 2_000;
+            cfg.trade_delivery_grace_ms = 80;
+            cfg.end_ms = cfg.start_ms + 30_000;
+            cfg.queue_model = Some(ProbabilisticQueueConfig {
+                initial_ahead_fraction: d("0.2"),
+                cancel_progress_power: 1.0,
+                model: Some(model),
+            });
+            let t = cfg.start_ms;
+            let events = vec![
+                MakerFirstEvent::TradeFeed {
+                    at_ms: t,
+                    leg: 0,
+                    online: true,
+                },
+                mk_books(&cfg, t, "1.00"),
+                mk_books(&cfg, t + 100, "1.00"),
+                mk_books(&cfg, t + 110, "1.00"),
+                mk_books(&cfg, t + 200, "0.60"),
+                mk_books(&cfg, t + 300, "0.60"),
+                MakerFirstEvent::TradeFeed {
+                    at_ms: t + 400,
+                    leg: 0,
+                    online: false,
+                },
+                MakerFirstEvent::End { at_ms: cfg.end_ms },
+            ];
+            let rep = run_maker_first(&cfg, events.into_iter().map(Ok), &VenueRegistry::default())
+                .unwrap();
+            rep.queue_model.unwrap()
+        };
+
+        let ra = run_queue(QueueSensitivityModel::RiskAverse);
+        let p3 = run_queue(QueueSensitivityModel::PowerProb { exponent: 3.0 });
+        let p1 = run_queue(QueueSensitivityModel::PowerProb { exponent: 1.0 });
+        let lp = run_queue(QueueSensitivityModel::LogProb);
+        assert_eq!(ra.model, "risk_averse");
+        assert_eq!(p3.model, "power_prob");
+        assert_eq!(lp.model, "log_prob");
+        assert_eq!(ra.cancel_depleted_ahead_base, Decimal::ZERO);
+        assert!(p3.cancel_depleted_ahead_base > Decimal::ZERO);
+        assert!(p3.cancel_depleted_ahead_base < p1.cancel_depleted_ahead_base);
+        assert!(ra.cancel_depleted_ahead_base <= p3.cancel_depleted_ahead_base);
+        assert!(p3.cancel_depleted_ahead_base <= p1.cancel_depleted_ahead_base);
+        assert!(
+            lp.cancel_depleted_ahead_base > Decimal::ZERO
+                && lp.cancel_depleted_ahead_base <= d("0.40")
+        );
+
+        // ConstantLatency opt-in hook must match baseline transport_ms / fill_notice_ms byte-for-byte.
+        let mk_latency_cfg = |order_latency: Option<ReplayOrderLatency>| {
+            let mut cfg = config();
+            cfg.entry_side = Some(HedgeSide::Buy);
+            cfg.transport_ms = 25;
+            cfg.fill_notice_ms = 50;
+            cfg.taker_delay_ms = [30, 30];
+            cfg.end_ms = cfg.start_ms + 15_000;
+            cfg.diagnose_entry_hedge = true;
+            cfg.order_latency = order_latency;
+            cfg
+        };
+        let base = mk_latency_cfg(None);
+        let t0 = base.start_ms;
+        let latency_events = |cfg: &MakerFirstConfig| {
+            vec![
+                MakerFirstEvent::TradeFeed {
+                    at_ms: t0,
+                    leg: 0,
+                    online: true,
+                },
+                mk_books(cfg, t0, "1.00"),
+                mk_books(cfg, t0 + 25, "1.00"),
+                mk_books(cfg, t0 + 60, "1.00"),
+                MakerFirstEvent::Trade {
+                    at_ms: t0 + 100,
+                    source_ms: t0 + 100,
+                    leg: 0,
+                    aggressor: HedgeSide::Sell,
+                    price: d("999.8"),
+                    contracts: d("1.1"),
+                },
+                mk_books(cfg, t0 + 150, "1.00"),
+                mk_books(cfg, t0 + 180, "1.00"),
+                mk_books(cfg, t0 + 250, "1.00"),
+                mk_books(cfg, t0 + 300, "1.00"),
+                MakerFirstEvent::End { at_ms: cfg.end_ms },
+            ]
+        };
+        let base_rep = run_maker_first(
+            &base,
+            latency_events(&base).into_iter().map(Ok),
+            &VenueRegistry::default(),
+        )
+        .unwrap();
+
+        let const_cfg = mk_latency_cfg(Some(ReplayOrderLatency::Constant {
+            feed_ms: 0,
+            entry_ms: 25,
+            resp_ms: 50,
+        }));
+        let const_rep = run_maker_first(
+            &const_cfg,
+            latency_events(&const_cfg).into_iter().map(Ok),
+            &VenueRegistry::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&base_rep).unwrap(),
+            serde_json::to_value(&const_rep).unwrap()
+        );
+
+        // IntpOrderLatency separates feed arrival delay, entry delay, and response delay.
+        let intp_cfg = mk_latency_cfg(Some(ReplayOrderLatency::Intp {
+            base_feed_ms: 10,
+            samples: vec![
+                EmpiricalLatencySample::from_triplet_ms(t0, t0 + 40, t0 + 100).unwrap(),
+                EmpiricalLatencySample::from_triplet_ms(t0 + 1_000, t0 + 1_080, t0 + 1_200)
+                    .unwrap(),
+            ],
+        }));
+        let r1 = run_maker_first(
+            &intp_cfg,
+            latency_events(&intp_cfg).into_iter().map(Ok),
+            &VenueRegistry::default(),
+        )
+        .unwrap();
+        let r2 = run_maker_first(
+            &intp_cfg,
+            latency_events(&intp_cfg).into_iter().map(Ok),
+            &VenueRegistry::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&r1).unwrap(),
+            serde_json::to_value(&r2).unwrap()
+        );
+        // Feed delay shifted initial book delivery from t0 to t0+10, so order activates at t0+10+40=t0+50.
+        assert_eq!(r1.book_frames, base_rep.book_frames);
+        let ep = &r1.entry_hedge_diagnostics.as_ref().unwrap().episodes[0];
+        // Fill at t0+100 with interpolated resp delay (~64ms at t0+100) triggers notice later than 50ms.
+        assert!(ep.notice_wait_ms.unwrap() > 50);
     }
 }

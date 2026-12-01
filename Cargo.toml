@@ -77,6 +77,10 @@ path = "src/bin/track01_track02_shadow.rs"
 name = "arcus_rh_turnover"
 path = "src/bin/arcus_rh_turnover.rs"
 
+[[bin]]
+name = "entropy_lighter_basis"
+path = "src/bin/entropy_lighter_basis.rs"
+
 [profile.release]
 lto = true
 codegen-units = 1

@@ -29,6 +29,7 @@ pub mod quote_pipeline;
 pub mod relative_value;
 mod replay_queue_depth;
 pub mod scan_gates;
+pub mod sequential_basis;
 pub mod slow_band;
 pub mod slow_cascade;
 #[cfg(feature = "experimental-strategies")]

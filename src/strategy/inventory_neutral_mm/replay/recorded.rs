@@ -2,7 +2,11 @@
 use super::components::CancelReason;
 use super::*;
 use crate::config::EXCH_HYPERLIQUID;
-use crate::strategy::replay_queue_depth::ReplayQueueDepth;
+use crate::strategy::replay_queue_depth::{
+    ConstantLatency, IntpOrderLatency, OrderLatencyModel, OrderLatencyModelKind,
+    OrderLatencySample, QueueModel, ReplayQueueDepth, advance_cancel_f64, advance_trade_f64,
+    initial_ahead_f64,
+};
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Datelike};
 use serde::{Deserialize, Serialize};
@@ -305,6 +309,24 @@ fn default_cancel_progress_power() -> f64 {
     1.0
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum QueueSensitivityModel {
+    RiskAverse,
+    LogProb,
+    PowerProb { exponent: f64 },
+}
+
+impl From<QueueSensitivityModel> for QueueModel {
+    fn from(model: QueueSensitivityModel) -> Self {
+        match model {
+            QueueSensitivityModel::RiskAverse => Self::RiskAverse,
+            QueueSensitivityModel::LogProb => Self::LogProb,
+            QueueSensitivityModel::PowerProb { exponent } => Self::PowerProb { exponent },
+        }
+    }
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProbabilisticQueueConfig {
@@ -314,9 +336,32 @@ pub struct ProbabilisticQueueConfig {
     /// Power-law queue depletion exponent `alpha` in `(0, 10]` (`x^a / (x^a + (1-x)^a)`).
     #[serde(default = "default_cancel_progress_power")]
     cancel_progress_power: f64,
+    /// Optional explicit `hftbacktest` queue sensitivity model (`RiskAverse`, `LogProb`, `PowerProb`).
+    /// `None` preserves `PowerProb { exponent: cancel_progress_power }`.
+    #[serde(default)]
+    model: Option<QueueSensitivityModel>,
+}
+
+impl Default for ProbabilisticQueueConfig {
+    fn default() -> Self {
+        Self {
+            initial_ahead_fraction: 1.0,
+            cancel_progress_power: 1.0,
+            model: None,
+        }
+    }
 }
 
 impl ProbabilisticQueueConfig {
+    fn effective_model(self) -> QueueModel {
+        self.model.map_or(
+            QueueModel::PowerProb {
+                exponent: self.cancel_progress_power,
+            },
+            Into::into,
+        )
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             self.initial_ahead_fraction.is_finite()
@@ -326,32 +371,89 @@ impl ProbabilisticQueueConfig {
                 && self.cancel_progress_power <= 10.0,
             "invalid probabilistic queue model parameters"
         );
-        Ok(())
+        self.effective_model().validate()
     }
 }
 
 #[derive(Clone, Copy, Default, Serialize)]
 struct QueueModelReport {
+    model: &'static str,
     initial_ahead_fraction: f64,
     cancel_progress_power: f64,
     cancel_depletion_events: u64,
     cancel_depleted_ahead_base: f64,
 }
 
-fn power_queue_cancel_share_f64(ahead: f64, prev_depth: f64, power: f64) -> f64 {
-    if ahead <= 0.0 || !ahead.is_finite() || !prev_depth.is_finite() || prev_depth <= 0.0 {
-        return 0.0;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmpiricalLatencySample {
+    pub ts_ms: u64,
+    pub entry_ns: u64,
+    pub resp_ns: u64,
+    #[serde(default)]
+    pub feed_ns: u64,
+}
+
+impl EmpiricalLatencySample {
+    #[cfg(test)]
+    pub fn from_triplet_ms(req_ms: u64, exch_ms: u64, resp_ms: u64) -> Result<Self> {
+        let s = OrderLatencySample::from_triplet_ms(req_ms, exch_ms, resp_ms)?;
+        Ok(Self {
+            ts_ms: s.ts_ms,
+            entry_ns: s.entry_ns,
+            resp_ns: s.resp_ns,
+            feed_ns: s.feed_ns,
+        })
     }
-    if ahead >= prev_depth {
-        return 1.0;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RecordedOrderLatency {
+    Constant {
+        #[serde(default)]
+        feed_ms: u64,
+        entry_ms: u64,
+        resp_ms: u64,
+    },
+    Intp {
+        #[serde(default)]
+        base_feed_ms: u64,
+        samples: Vec<EmpiricalLatencySample>,
+    },
+}
+
+impl RecordedOrderLatency {
+    fn to_model(&self) -> Result<OrderLatencyModelKind> {
+        let model = match self {
+            Self::Constant {
+                feed_ms,
+                entry_ms,
+                resp_ms,
+            } => OrderLatencyModelKind::Constant(ConstantLatency::from_ms(
+                *feed_ms, *entry_ms, *resp_ms,
+            )),
+            Self::Intp {
+                base_feed_ms,
+                samples,
+            } => {
+                let converted = samples
+                    .iter()
+                    .map(|s| {
+                        OrderLatencySample::with_feed_ns(s.ts_ms, s.feed_ns, s.entry_ns, s.resp_ns)
+                    })
+                    .collect();
+                let intp = IntpOrderLatency::new(converted)?.with_base_feed_ms(*base_feed_ms);
+                OrderLatencyModelKind::Intp(intp)
+            }
+        };
+        model.validate(2_000)?;
+        Ok(model)
     }
-    let x = (ahead / prev_depth).clamp(0.0, 1.0);
-    let xa = x.powf(power);
-    let denom = xa + (1.0 - x).powf(power);
-    if denom > 0.0 && denom.is_finite() {
-        (xa / denom).clamp(0.0, 1.0)
-    } else {
-        x
+
+    fn validate(&self) -> Result<()> {
+        let _ = self.to_model()?;
+        Ok(())
     }
 }
 
@@ -427,6 +529,9 @@ pub struct RecordedMakerConfig {
     /// Optional opt-in probabilistic queue-position sensitivity model (`S8-3`).
     #[serde(default)]
     queue_model: Option<ProbabilisticQueueConfig>,
+    /// Optional opt-in empirical latency model (`ConstantLatency` or `IntpOrderLatency`).
+    #[serde(default)]
+    order_latency: Option<RecordedOrderLatency>,
 }
 
 fn default_trade_delivery_grace_ms() -> u64 {
@@ -617,6 +722,9 @@ impl RecordedMakerConfig {
         }
         if let Some(qm) = self.queue_model {
             qm.validate()?;
+        }
+        if let Some(lat) = &self.order_latency {
+            lat.validate()?;
         }
         ensure!(
             !self.diagnose_inventory_cycles || self.diagnose_quote_fill_linkage,
@@ -1129,11 +1237,15 @@ impl Market {
 pub(super) struct Matching {
     market: PlMutex<Market>,
     entry: Duration,
+    venue_maker_delay: Duration,
     cancel_transport: Duration,
     taker_transport: Duration,
+    cancel_transport_override: bool,
+    taker_transport_override: bool,
     cancel_delay: Duration,
     taker_delay: Duration,
     response: Duration,
+    order_latency: Option<OrderLatencyModelKind>,
     clock_guard_ms: u64,
     start_ms: u64,
     trade_delivery_grace_ms: u64,
@@ -1175,6 +1287,7 @@ impl Matching {
                     )
                 }),
                 queue_model_report: config.queue_model.map(|qm| QueueModelReport {
+                    model: qm.effective_model().name(),
                     initial_ahead_fraction: qm.initial_ahead_fraction,
                     cancel_progress_power: qm.cancel_progress_power,
                     ..Default::default()
@@ -1186,15 +1299,22 @@ impl Matching {
                     .order_entry_ms
                     .saturating_add(config.venue_maker_delay_ms),
             ),
+            venue_maker_delay: Duration::from_millis(config.venue_maker_delay_ms),
             cancel_transport: Duration::from_millis(
                 config.cancel_transport_ms.unwrap_or(config.order_entry_ms),
             ),
             taker_transport: Duration::from_millis(
                 config.taker_transport_ms.unwrap_or(config.order_entry_ms),
             ),
+            cancel_transport_override: config.cancel_transport_ms.is_some(),
+            taker_transport_override: config.taker_transport_ms.is_some(),
             cancel_delay: Duration::from_millis(config.venue_cancel_delay_ms),
             taker_delay: Duration::from_millis(config.venue_taker_delay_ms),
             response: Duration::from_millis(config.order_response_ms),
+            order_latency: config
+                .order_latency
+                .as_ref()
+                .map(|lat| lat.to_model().expect("validated recorded order latency")),
             clock_guard_ms: config.trade_clock_guard_ms,
             start_ms: config.start_ms,
             trade_delivery_grace_ms: config.trade_delivery_grace_ms,
@@ -1307,6 +1427,7 @@ impl Matching {
                     .iter()
                     .find(|v| (v[0] - q.price).abs() < self.tick * 0.1)
                     .map_or(0.0, |v| v[1]);
+                let model = qm.effective_model();
                 history.book(
                     book.timestamp_ms,
                     depth,
@@ -1317,11 +1438,9 @@ impl Matching {
                         self.max_age_ms,
                     ),
                     |before, after| {
-                        let drop = before - after;
-                        let share =
-                            power_queue_cancel_share_f64(q.ahead, before, qm.cancel_progress_power);
-                        let depleted = (share * drop).max(q.ahead - after).min(drop).min(q.ahead);
-                        q.ahead -= depleted;
+                        let (new_ahead, depleted) =
+                            advance_cancel_f64(model, q.ahead, before, after);
+                        q.ahead = new_ahead;
                         if depleted > 0.0
                             && let Some(rep) = market.queue_model_report.as_mut()
                         {
@@ -1338,12 +1457,54 @@ impl Matching {
         }
     }
 
+    fn entry_delay_at(&self, at_ms: u64) -> Duration {
+        self.order_latency.as_ref().map_or(self.entry, |m| {
+            m.delay_ns(at_ms).entry_duration() + self.venue_maker_delay
+        })
+    }
+
+    fn cancel_delay_at(&self, at_ms: u64) -> Duration {
+        if let Some(m) = &self.order_latency
+            && !self.cancel_transport_override
+        {
+            m.delay_ns(at_ms).entry_duration() + self.cancel_delay
+        } else {
+            self.cancel_transport + self.cancel_delay
+        }
+    }
+
+    fn taker_delay_at(&self, at_ms: u64) -> Duration {
+        if let Some(m) = &self.order_latency
+            && !self.taker_transport_override
+        {
+            m.delay_ns(at_ms).entry_duration() + self.taker_delay
+        } else {
+            self.taker_transport + self.taker_delay
+        }
+    }
+
+    fn response_delay_at(&self, at_ms: u64) -> Duration {
+        self.order_latency
+            .as_ref()
+            .map_or(self.response, |m| m.delay_ns(at_ms).resp_duration())
+    }
+
     pub(super) async fn wait_cancel(&self) {
-        tokio::time::sleep(self.cancel_transport + self.cancel_delay).await;
+        let delay = if self.order_latency.is_some() {
+            self.cancel_delay_at(now_ms())
+        } else {
+            self.cancel_transport + self.cancel_delay
+        };
+        tokio::time::sleep(delay).await;
     }
 
     pub(super) fn record_cancel_request(&self, order_index: Option<i64>) {
-        self.record_cancel_with_delay(order_index, self.cancel_transport + self.cancel_delay);
+        let delay = if self.order_latency.is_some() {
+            self.cancel_delay_at(now_ms())
+        } else {
+            self.cancel_transport + self.cancel_delay
+        };
+        self.record_cancel_with_delay(order_index, delay);
     }
 
     fn record_cancel_with_delay(&self, order_index: Option<i64>, delay: Duration) {
@@ -1403,19 +1564,28 @@ impl Matching {
     }
 
     fn batch_delay(&self, actions: &[BatchAction]) -> Duration {
+        if self.order_latency.is_some() {
+            self.batch_delay_at(actions, now_ms())
+        } else {
+            self.batch_delay_at(actions, 0)
+        }
+    }
+
+    fn batch_delay_at(&self, actions: &[BatchAction], at_ms: u64) -> Duration {
         // Keep the recorded model's batch ordering and hold a mixed batch
         // until its slowest action is eligible to match.
+        let default_entry = self.entry_delay_at(at_ms);
         actions
             .iter()
             .map(|action| match action {
-                BatchAction::Cancel(_) => self.cancel_transport + self.cancel_delay,
+                BatchAction::Cancel(_) => self.cancel_delay_at(at_ms),
                 BatchAction::Place(params) if params.order_type == OrderType::Ioc => {
-                    self.taker_transport + self.taker_delay
+                    self.taker_delay_at(at_ms)
                 }
-                BatchAction::Place(_) => self.entry,
+                BatchAction::Place(_) => default_entry,
             })
             .max()
-            .unwrap_or(self.entry)
+            .unwrap_or(default_entry)
     }
 
     pub(super) fn forget(&self, order_index: i64) {
@@ -1562,11 +1732,7 @@ impl Matching {
                     |level| level[1],
                 );
             let ahead = self.queue_model.map_or(level_depth, |qm| {
-                if level_depth.is_finite() {
-                    level_depth * qm.initial_ahead_fraction
-                } else {
-                    f64::INFINITY
-                }
+                initial_ahead_f64(level_depth, qm.initial_ahead_fraction)
             });
             state.queue.insert(
                 order.exchange_order_id as i64,
@@ -1722,13 +1888,11 @@ impl Matching {
                 }
                 // A through trade is evidence of execution priority; a touch
                 // trade must first consume the displayed queue ahead.
-                if (price - order.price).abs() < self.tick * 0.1 {
-                    let ahead = queue.ahead.min(remaining);
-                    queue.ahead -= ahead;
-                    remaining -= ahead;
-                } else {
-                    queue.ahead = 0.0;
-                }
+                let at_level = (price - order.price).abs() < self.tick * 0.1;
+                let (new_ahead, new_remaining) =
+                    advance_trade_f64(queue.ahead, remaining, at_level);
+                queue.ahead = new_ahead;
+                remaining = new_remaining;
                 (
                     queue.activated_ms,
                     queue.changed_side,
@@ -1928,7 +2092,11 @@ impl Matching {
         actions: Vec<BatchAction>,
     ) -> Result<BatchResult> {
         let changed_sides = CHANGED_QUOTES.get();
-        let batch_delay = self.batch_delay(&actions);
+        let submit_ms = self.order_latency.as_ref().map(|_| now_ms());
+        let batch_delay = submit_ms.map_or_else(
+            || self.batch_delay(&actions),
+            |at| self.batch_delay_at(&actions, at),
+        );
         let submit_mid = {
             let state = self.market.lock();
             state
@@ -2031,7 +2199,8 @@ impl Matching {
                 }
             }
         }
-        tokio::time::sleep(self.response).await;
+        let resp_delay = submit_ms.map_or(self.response, |at| self.response_delay_at(at));
+        tokio::time::sleep(resp_delay).await;
         Ok(BatchResult {
             tx_hashes: vec![],
             place_results: places,
@@ -2303,10 +2472,15 @@ async fn drive(
     let mut frames = 0;
     let mut trades = 0;
     let mut last = config.start_ms;
+    let feed_latency = config
+        .order_latency
+        .as_ref()
+        .map(|lat| lat.to_model().expect("validated recorded order latency"));
     let feed = async {
         let result: Result<()> = async {
             let mut line = String::new();
             let mut delayed_books = VecDeque::<(u64, Book, Book)>::new();
+            let mut last_publish_ms = 0u64;
             let publish = |lighter: &Book, hyperliquid: &Book| {
                 if let Some(signal) = &local_fair_value {
                     signal.lock().book(now_ms(), lighter);
@@ -2412,8 +2586,12 @@ async fn drive(
                         if !config.core_only {
                             hyperliquid.validate(at)?;
                         }
-                        let at_publish = at + config.market_data_delay_ms;
-                        if config.market_data_delay_ms == 0 {
+                        let feed_delay_ms = feed_latency
+                            .as_ref()
+                            .map_or(config.market_data_delay_ms, |m| m.delay_ms(at).feed_ms);
+                        let at_publish = at.saturating_add(feed_delay_ms).max(last_publish_ms);
+                        last_publish_ms = at_publish;
+                        if feed_delay_ms == 0 && delayed_books.is_empty() {
                             publish(&lighter, &hyperliquid);
                         } else if at_publish < config.drain_until_ms {
                             delayed_books.push_back((at_publish, lighter.clone(), hyperliquid));
@@ -2726,6 +2904,7 @@ mod tests {
             min_notional: 1.0,
             depth_participation: 0.25,
             queue_model: None,
+            order_latency: None,
         }
     }
 
@@ -4653,6 +4832,7 @@ mod tests {
             Some(ProbabilisticQueueConfig {
                 initial_ahead_fraction: 1.0,
                 cancel_progress_power: 1.0,
+                model: None,
             }),
             false,
         )
@@ -4672,6 +4852,7 @@ mod tests {
             Some(ProbabilisticQueueConfig {
                 initial_ahead_fraction: 1.0,
                 cancel_progress_power: 1.0,
+                model: None,
             }),
             true,
         )
@@ -4688,6 +4869,7 @@ mod tests {
             Some(ProbabilisticQueueConfig {
                 initial_ahead_fraction: 0.5,
                 cancel_progress_power: 3.0,
+                model: None,
             }),
             false,
         )
@@ -4712,6 +4894,7 @@ mod tests {
         cfg.queue_model = Some(ProbabilisticQueueConfig {
             initial_ahead_fraction: 1.0,
             cancel_progress_power: 1.0,
+            model: None,
         });
         let tracker = Arc::new(OrderTracker::new());
         let mut sim = SimVenue::for_symbol(Arc::clone(&tracker), crate::config::SYM_BTC, 0.0, 4.0);
@@ -4829,6 +5012,206 @@ mod tests {
             cal["sigma_observed_secs"].as_f64().unwrap() > 10.0
                 && cal["sum_sq_log_return"].as_f64().unwrap() > expected_sq * 10.0,
             "legacy sigma includes warmup and drain jumps excluded from decision_phase_sigma"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recorded_queue_models_and_intp_order_latency_behave_deterministically() {
+        let run_queue = |model: QueueSensitivityModel| async move {
+            let _clock = ReplayClock::open(START, false);
+            let mut cfg = config();
+            cfg.end_ms = START + 5_000;
+            cfg.drain_until_ms = cfg.end_ms + 2_000;
+            cfg.order_entry_ms = 50;
+            cfg.venue_maker_delay_ms = 0;
+            cfg.venue_cancel_delay_ms = 50;
+            cfg.order_response_ms = 0;
+            cfg.trade_clock_guard_ms = 5;
+            cfg.trade_delivery_grace_ms = 80;
+            cfg.queue_model = Some(ProbabilisticQueueConfig {
+                initial_ahead_fraction: 0.25,
+                cancel_progress_power: 1.0,
+                model: Some(model),
+            });
+            let tracker = Arc::new(OrderTracker::new());
+            let mut sim =
+                SimVenue::for_symbol(Arc::clone(&tracker), crate::config::SYM_BTC, 0.0, 4.0);
+            sim.recorded = Some(Matching::new(&cfg));
+            let sim = Arc::new(sim);
+            let matching = sim.recorded.as_ref().unwrap();
+            matching.on_book(Book {
+                timestamp_ms: START,
+                bids: vec![[99.0, 1.0]],
+                asks: vec![[101.0, 1.0]],
+            });
+            matching
+                .execute(
+                    &sim,
+                    vec![BatchAction::Place(OrderParams {
+                        side: Side::Buy,
+                        price: 99.0,
+                        size: 0.1,
+                        order_type: OrderType::PostOnly,
+                        reduce_only: false,
+                    })],
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            matching.on_book(Book {
+                timestamp_ms: now_ms(),
+                bids: vec![[99.0, 1.0]],
+                asks: vec![[101.0, 1.0]],
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            matching.on_book(Book {
+                timestamp_ms: now_ms(),
+                bids: vec![[99.0, 0.6]],
+                asks: vec![[101.0, 1.0]],
+            });
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            matching.on_book(Book {
+                timestamp_ms: now_ms(),
+                bids: vec![[99.0, 0.6]],
+                asks: vec![[101.0, 1.0]],
+            });
+            let report = matching.market.lock().queue_model_report.unwrap();
+            let ahead = matching.market.lock().queue.values().next().unwrap().ahead;
+            (report, ahead)
+        };
+
+        let (ra_rep, ra_ahead) = run_queue(QueueSensitivityModel::RiskAverse).await;
+        let (p3_rep, p3_ahead) =
+            run_queue(QueueSensitivityModel::PowerProb { exponent: 3.0 }).await;
+        let (p1_rep, p1_ahead) =
+            run_queue(QueueSensitivityModel::PowerProb { exponent: 1.0 }).await;
+        let (lp_rep, lp_ahead) = run_queue(QueueSensitivityModel::LogProb).await;
+        assert_eq!(ra_rep.model, "risk_averse");
+        assert_eq!(p3_rep.model, "power_prob");
+        assert_eq!(lp_rep.model, "log_prob");
+        assert_eq!(ra_rep.cancel_depleted_ahead_base, 0.0);
+        assert!(ra_rep.cancel_depleted_ahead_base <= p3_rep.cancel_depleted_ahead_base);
+        assert!(p3_rep.cancel_depleted_ahead_base <= p1_rep.cancel_depleted_ahead_base);
+        assert!(p1_ahead <= p3_ahead && p3_ahead <= ra_ahead);
+        assert!(
+            lp_rep.cancel_depleted_ahead_base > 0.0
+                && lp_rep.cancel_depleted_ahead_base <= 0.4
+                && lp_ahead < ra_ahead
+        );
+
+        // Verify IntpOrderLatency entry + response separation and clamping in Matching::execute.
+        {
+            let _clock = ReplayClock::open(START, false);
+            let mut cfg = config();
+            cfg.end_ms = START + 5_000;
+            cfg.drain_until_ms = cfg.end_ms + 2_000;
+            cfg.venue_maker_delay_ms = 0;
+            cfg.order_latency = Some(RecordedOrderLatency::Intp {
+                base_feed_ms: 5,
+                samples: vec![
+                    EmpiricalLatencySample::from_triplet_ms(START, START + 20, START + 50).unwrap(),
+                    EmpiricalLatencySample::from_triplet_ms(
+                        START + 1_000,
+                        START + 1_060,
+                        START + 1_130,
+                    )
+                    .unwrap(),
+                ],
+            });
+            let tracker = Arc::new(OrderTracker::new());
+            let mut sim =
+                SimVenue::for_symbol(Arc::clone(&tracker), crate::config::SYM_BTC, 0.0, 4.0);
+            sim.recorded = Some(Matching::new(&cfg));
+            let sim = Arc::new(sim);
+            let matching = sim.recorded.as_ref().unwrap();
+            matching.on_book(Book {
+                timestamp_ms: START,
+                bids: vec![[99.0, 1.0]],
+                asks: vec![[101.0, 1.0]],
+            });
+            // Advance 500 ms -> midpoint between START (entry=20ms, resp=30ms) and START+1000 (entry=60ms, resp=70ms)
+            // Interpolated delays: entry=40ms, resp=50ms => total execute duration = 90ms.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let before = now_ms();
+            matching
+                .execute(
+                    &sim,
+                    vec![BatchAction::Place(OrderParams {
+                        side: Side::Buy,
+                        price: 99.0,
+                        size: 0.1,
+                        order_type: OrderType::PostOnly,
+                        reduce_only: false,
+                    })],
+                )
+                .await
+                .unwrap();
+            assert_eq!(now_ms() - before, 90);
+            let activated = matching
+                .market
+                .lock()
+                .queue
+                .values()
+                .next()
+                .unwrap()
+                .activated_ms;
+            assert_eq!(activated - before, 40);
+        }
+    }
+
+    #[test]
+    fn recorded_constant_and_intp_order_latency_replay_parity() {
+        // Verify ConstantLatency parity on full run_recorded_maker tape.
+        let make_const_cfg = |order_latency: Option<RecordedOrderLatency>| {
+            let mut cfg = continuous_config(15);
+            cfg.core_only = true;
+            cfg.order_entry_ms = 25;
+            cfg.venue_maker_delay_ms = 0;
+            cfg.venue_cancel_delay_ms = 0;
+            cfg.venue_taker_delay_ms = 0;
+            cfg.order_response_ms = 15;
+            cfg.market_data_delay_ms = 5;
+            cfg.order_latency = order_latency;
+            cfg
+        };
+        let base_cfg = make_const_cfg(None);
+        let data = tape(&base_cfg, true);
+        let base_rep = run_recorded_maker(base_cfg, data.as_bytes()).unwrap();
+        let const_rep = run_recorded_maker(
+            make_const_cfg(Some(RecordedOrderLatency::Constant {
+                feed_ms: 5,
+                entry_ms: 25,
+                resp_ms: 15,
+            })),
+            data.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&base_rep).unwrap(),
+            serde_json::to_value(&const_rep).unwrap()
+        );
+
+        let intp_cfg = make_const_cfg(Some(RecordedOrderLatency::Intp {
+            base_feed_ms: 5,
+            samples: vec![
+                EmpiricalLatencySample::from_triplet_ms(START, START + 25, START + 40).unwrap(),
+                EmpiricalLatencySample::from_triplet_ms(
+                    START + 10_000,
+                    START + 10_045,
+                    START + 10_070,
+                )
+                .unwrap(),
+            ],
+        }));
+        let intp_a = run_recorded_maker(
+            make_const_cfg(intp_cfg.order_latency.clone()),
+            data.as_bytes(),
+        )
+        .unwrap();
+        let intp_b = run_recorded_maker(intp_cfg, data.as_bytes()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&intp_a).unwrap(),
+            serde_json::to_value(&intp_b).unwrap()
         );
     }
 }

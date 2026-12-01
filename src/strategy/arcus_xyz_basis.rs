@@ -7,14 +7,23 @@
 
 use crate::daily_loss::DailyLossGuard;
 use crate::exchanges::arcus::{
-    ExecutionError as ArcusExecutionError, Fill as ArcusFill, Market as ArcusMarket,
-    Order as ArcusOrder, OrderReceipt as ArcusOrderReceipt, Side as ArcusSide,
+    CancelLeasePolicy, ExecutionError as ArcusExecutionError, Fill as ArcusFill,
+    Market as ArcusMarket, Order as ArcusOrder, OrderReceipt as ArcusOrderReceipt,
+    Side as ArcusSide,
 };
 use crate::exchanges::hyperliquid::{
     AccountState as HlAccountState, ExecutionStatus as HlExecutionStatus, OpenOrder as HlOpenOrder,
     OrderLookup as HlOrderLookup, PerpAsset as HlPerpAsset, PerpMarket as HlPerpMarket,
     SubmissionError as HlSubmissionError, ValidatedBook,
 };
+use crate::execution::dms::{
+    ARCUS_MAX_DAILY_DMS_FIRES_HARD, CancelLeasePreset, DEFAULT_MAX_DAILY_DMS_FIRES,
+};
+use crate::execution::journal::{
+    ExecutionJournal, ExecutionJournalRecord, JournalRestartSummary, ReconciledRecovery,
+    TornJournalTail, TurnoverPositionAudit, TurnoverSessionContext,
+};
+use crate::execution::types::{ArcusClientOrderId, JournalNs};
 use crate::live_hedge::{
     IocIdentity, LOOKUP_SKEW_MS, LookupOutcome, account_confirmed_fill, classify_lookup,
 };
@@ -26,6 +35,9 @@ use crate::strategy::basis_core::{
     quantize_shared_step_qty, quantize_step_qty, session_regime_at,
 };
 use crate::strategy::kalman_basis::{KalmanBasisConfig, KalmanBasisSnapshot, SessionRegime};
+use crate::strategy::oneleg::{
+    BasisVenue, LegOrderPlan, OneLegRecoveryDecision, OneLegRecoveryInput, evaluate_oneleg_recovery,
+};
 use crate::strategy::tail_risk::{
     AdlDeltaAction, AdlDeltaBreakerConfig, AdlRiskLevel, StablecoinPegSample, TailRiskAction,
     TailRiskAssessment, TailRiskConfig, VenueMarginSnapshot, evaluate_tail_risk,
@@ -40,12 +52,12 @@ use crate::venues::{
     select_execution_topology_with_policy,
 };
 use anyhow::{Context, Result, bail, ensure};
+use parking_lot::Mutex;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -276,6 +288,77 @@ impl CorporateActionMonitorConfig {
     }
 }
 
+fn default_dms_max_daily_fires() -> u32 {
+    DEFAULT_MAX_DAILY_DMS_FIRES
+}
+
+/// Pair dispatch topology for `arcus_xyz_basis`.
+///
+/// `Concurrent` preserves simultaneous Arcus + Hyperliquid IOC submission (default for
+/// backward compatibility). `SequentialBounded` dispatches the static thin/lagging leg first,
+/// verifies its confirmed fill quantity, and dispatches a P&L-bounded hedge on the second leg
+/// (or flattens leg 1 if the move exceeds `oneleg_recovery` bounds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BasisExecutionMode {
+    #[default]
+    Concurrent,
+    SequentialBounded,
+}
+
+/// Serializable DMS (`CancelLeaseSupervisor`) preset selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BasisDmsPreset {
+    #[default]
+    HighSafety,
+    BudgetSaver,
+}
+
+impl BasisDmsPreset {
+    pub const fn to_supervisor_preset(self) -> CancelLeasePreset {
+        match self {
+            Self::HighSafety => CancelLeasePreset::HighSafety,
+            Self::BudgetSaver => CancelLeasePreset::BudgetSaver,
+        }
+    }
+
+    pub const fn policy(self) -> CancelLeasePolicy {
+        self.to_supervisor_preset().policy()
+    }
+}
+
+/// Optional cross-process [`crate::order_budget::SharedQuotaBacking`] ledger paths for
+/// `MultiBucketOrderBudget` pools.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BasisSharedQuotaConfig {
+    pub arcus_ledger_path: Option<PathBuf>,
+    pub hl_ledger_path: Option<PathBuf>,
+    pub capacity: Option<u32>,
+}
+
+impl BasisSharedQuotaConfig {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(cap) = self.capacity {
+            ensure!(cap > 0, "shared_quota.capacity must be > 0");
+        }
+        if let Some(ref p) = self.arcus_ledger_path {
+            ensure!(
+                !p.as_os_str().is_empty(),
+                "shared_quota.arcus_ledger_path must be non-empty when set"
+            );
+        }
+        if let Some(ref p) = self.hl_ledger_path {
+            ensure!(
+                !p.as_os_str().is_empty(),
+                "shared_quota.hl_ledger_path must be non-empty when set"
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArcusXyzBasisConfig {
@@ -415,6 +498,18 @@ pub struct ArcusXyzBasisConfig {
     /// Arcus `GET /v1/corporateActions` polling and split/ex-date pre-cutoff guard config.
     #[serde(default)]
     pub corporate_actions: CorporateActionMonitorConfig,
+    /// Opt-in execution topology (`Concurrent` default, `SequentialBounded` thin-leg-first).
+    #[serde(default)]
+    pub execution_mode: BasisExecutionMode,
+    /// Optional cross-process `SharedQuotaBacking` paths for `MultiBucketOrderBudget`.
+    #[serde(default)]
+    pub shared_quota: BasisSharedQuotaConfig,
+    /// Wave 2 `CancelLeaseSupervisor` policy preset (`HighSafety` = 30/10/8 default).
+    #[serde(default)]
+    pub dms_preset: BasisDmsPreset,
+    /// Maximum DMS automatic triggers per UTC day before locking out new entries (`1..=10`).
+    #[serde(default = "default_dms_max_daily_fires")]
+    pub dms_max_daily_fires: u32,
     pub journal_path: PathBuf,
     pub daily_loss_state_path: PathBuf,
 }
@@ -656,6 +751,11 @@ impl ArcusXyzBasisConfig {
         ensure!(
             self.take_fraction.is_finite() && self.take_fraction > 0.0 && self.take_fraction <= 1.0,
             "take_fraction must be finite and in (0.0, 1.0]"
+        );
+        self.shared_quota.validate()?;
+        ensure!(
+            (1..=ARCUS_MAX_DAILY_DMS_FIRES_HARD).contains(&self.dms_max_daily_fires),
+            "dms_max_daily_fires must be in 1..={ARCUS_MAX_DAILY_DMS_FIRES_HARD}"
         );
         self.to_basis_core_config().validate()?;
         Ok(())
@@ -2739,10 +2839,383 @@ pub enum BasisJournalEvent {
     },
 }
 
-/// Fail-closed intent durability log: every dispatch writes & fsyncs `IntentOpen` first.
+/// Decision for the second leg of a `SequentialBounded` pair execution cycle.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SequentialLeg2Decision {
+    /// First leg filled zero quantity: skip Leg 2 entirely to save hedge fees and rate budget.
+    SkipHedgeZeroFirstFill,
+    /// First leg filled `qty > 0` within recovery bounds: dispatch bounded IOC on Leg 2.
+    DispatchBoundedHedge {
+        hedge_venue: BasisVenue,
+        hedge_is_buy: bool,
+        qty: Decimal,
+        hedge_limit_px: Decimal,
+        projected_net_bps: f64,
+    },
+    /// First leg moved adversely or hedge crossed outside P&L bound: abort Leg 2 and flatten Leg 1.
+    AbortAndFlattenLeg1 {
+        flatten_venue: BasisVenue,
+        flatten_is_buy: bool,
+        qty: Decimal,
+        flatten_limit_px: Decimal,
+        adverse_move_bps: f64,
+        projected_hedge_net_bps: f64,
+        reason: String,
+    },
+}
+
+/// Evaluate Leg 2 dispatch vs abort/flatten after Leg 1's authoritative fill in `SequentialBounded` mode.
+pub fn plan_sequential_leg2(
+    cfg: &ArcusXyzBasisConfig,
+    leg_plan: &LegOrderPlan,
+    leg1_filled_qty: Decimal,
+    leg1_fill_px: Decimal,
+    arc_snap: &ArcusBookSnapshot,
+    hl_book: &ValidatedBook,
+    elapsed_ms: i64,
+) -> SequentialLeg2Decision {
+    if leg1_filled_qty <= Decimal::ZERO {
+        return SequentialLeg2Decision::SkipHedgeZeroFirstFill;
+    }
+    let (first_bid, first_ask, hedge_touch) = match leg_plan.first_leg {
+        BasisVenue::Arcus => (
+            arc_snap.bid_px,
+            arc_snap.ask_px,
+            if leg_plan.hedge_leg_is_buy {
+                hl_book.bbo.ask
+            } else {
+                hl_book.bbo.bid
+            },
+        ),
+        BasisVenue::Hyperliquid => (
+            hl_book.bbo.bid,
+            hl_book.bbo.ask,
+            if leg_plan.hedge_leg_is_buy {
+                arc_snap.ask_px
+            } else {
+                arc_snap.bid_px
+            },
+        ),
+    };
+    let decision = evaluate_oneleg_recovery(
+        &cfg.oneleg_recovery,
+        &OneLegRecoveryInput {
+            first_leg_venue: leg_plan.first_leg,
+            first_leg_is_buy: leg_plan.first_leg_is_buy,
+            first_leg_fill_px: leg1_fill_px,
+            first_leg_current_bid: first_bid,
+            first_leg_current_ask: first_ask,
+            hedge_venue_touch_px: hedge_touch,
+            roundtrip_fee_bps: cfg.total_roundtrip_fee_bps(),
+            elapsed_ms,
+        },
+    );
+    match decision {
+        OneLegRecoveryDecision::PlaceBoundedHedge {
+            hedge_venue,
+            hedge_is_buy,
+            hedge_limit_px,
+            projected_net_bps,
+        } => SequentialLeg2Decision::DispatchBoundedHedge {
+            hedge_venue,
+            hedge_is_buy,
+            qty: leg1_filled_qty,
+            hedge_limit_px,
+            projected_net_bps,
+        },
+        OneLegRecoveryDecision::AbortAndFlattenFirstLeg {
+            first_leg_venue,
+            flatten_is_buy,
+            flatten_limit_px,
+            adverse_move_bps,
+            projected_hedge_net_bps,
+            reason,
+        } => SequentialLeg2Decision::AbortAndFlattenLeg1 {
+            flatten_venue: first_leg_venue,
+            flatten_is_buy,
+            qty: leg1_filled_qty,
+            flatten_limit_px,
+            adverse_move_bps,
+            projected_hedge_net_bps,
+            reason,
+        },
+    }
+}
+
+/// Perold (1988) / Kissell multi-leg Implementation Shortfall (IS) attribution components.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IsComponentKind {
+    SignalToArrival,
+    Leg1Slip,
+    Leg2HedgeSlip,
+    OrphanUnwindCost,
+    ExplicitFees,
+    FundingNet,
+}
+
+/// Single named IS cost/drag component (positive = cost, negative = price improvement).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct IsComponentAttribution {
+    pub kind: IsComponentKind,
+    pub bps: f64,
+    pub usd: f64,
+}
+
+/// Inputs required to construct a per-intent Perold/Kissell IS attribution record.
+#[derive(Debug, Clone)]
+pub struct ImplementationShortfallInput {
+    pub intent_id: String,
+    pub execution_mode: BasisExecutionMode,
+    pub direction_arcus_buy: bool,
+    pub leg1_venue: BasisVenue,
+    pub leg2_venue: BasisVenue,
+    pub leg1_is_buy: bool,
+    pub target_qty: Decimal,
+    pub leg1_signal_px: Decimal,
+    pub leg2_signal_px: Decimal,
+    pub leg1_arrival_px: Decimal,
+    pub leg2_arrival_px: Decimal,
+    pub leg1_filled_qty: Decimal,
+    pub leg1_fill_px: Option<Decimal>,
+    pub leg2_filled_qty: Decimal,
+    pub leg2_fill_px: Option<Decimal>,
+    pub orphan_unwind_qty: Decimal,
+    pub orphan_unwind_px: Option<Decimal>,
+    pub leg1_fee_rate: f64,
+    pub leg2_fee_rate: f64,
+    pub orphan_unwind_fee_rate: f64,
+    pub funding_net_usd: f64,
+    pub signal_ts_ms: u64,
+    pub arrival_ts_ms: u64,
+    pub recorded_ms: u64,
+}
+
+/// Structured Perold/Kissell per-intent Implementation Shortfall (IS) and markout record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImplementationShortfallRecord {
+    pub intent_id: String,
+    pub execution_mode: BasisExecutionMode,
+    pub direction_arcus_buy: bool,
+    pub leg1_venue: BasisVenue,
+    pub leg2_venue: BasisVenue,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub target_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub leg1_filled_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub leg2_filled_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub orphan_unwind_qty: Decimal,
+    pub signal_ts_ms: u64,
+    pub arrival_ts_ms: u64,
+    pub signal_edge_bps: f64,
+    pub signal_to_arrival_bps: f64,
+    pub leg1_slip_bps: f64,
+    pub leg2_hedge_slip_bps: f64,
+    pub orphan_unwind_cost_bps: f64,
+    pub explicit_fees_bps: f64,
+    pub funding_net_bps: f64,
+    pub total_shortfall_bps: f64,
+    pub total_shortfall_usd: f64,
+    pub markout_100ms_bps: Option<f64>,
+    pub markout_500ms_bps: Option<f64>,
+    pub markout_5000ms_bps: Option<f64>,
+    pub components: [IsComponentAttribution; 6],
+    pub recorded_ms: u64,
+}
+
+impl ImplementationShortfallRecord {
+    /// Compute Perold/Kissell 6-component Implementation Shortfall attribution.
+    ///
+    /// Positive shortfall indicates execution drag/cost relative to the signal paper trade.
+    pub fn compute(input: &ImplementationShortfallInput) -> Self {
+        let s1 = if input.leg1_is_buy { 1.0 } else { -1.0 };
+        let s2 = -s1;
+        let q_target = input.target_qty.to_f64().unwrap_or(0.0).max(0.0);
+        let q1 = input.leg1_filled_qty.to_f64().unwrap_or(0.0).max(0.0);
+        let q2 = input.leg2_filled_qty.to_f64().unwrap_or(0.0).max(0.0);
+        let q_unwind = input.orphan_unwind_qty.to_f64().unwrap_or(0.0).max(0.0);
+
+        let p1_sig = input.leg1_signal_px.to_f64().unwrap_or(0.0);
+        let p2_sig = input.leg2_signal_px.to_f64().unwrap_or(0.0);
+        let p1_arr = input.leg1_arrival_px.to_f64().unwrap_or(p1_sig);
+        let p2_arr = input.leg2_arrival_px.to_f64().unwrap_or(p2_sig);
+        let p1_fill = input
+            .leg1_fill_px
+            .and_then(|d| d.to_f64())
+            .unwrap_or(p1_arr);
+        let p2_fill = input
+            .leg2_fill_px
+            .and_then(|d| d.to_f64())
+            .unwrap_or(p2_arr);
+        let p_unwind = input
+            .orphan_unwind_px
+            .and_then(|d| d.to_f64())
+            .unwrap_or(p1_fill);
+
+        let ref_notional_usd = if q_target > 0.0 && p1_sig > 0.0 {
+            q_target * p1_sig
+        } else if q1 > 0.0 && p1_fill > 0.0 {
+            q1 * p1_fill
+        } else {
+            0.0
+        };
+        let to_bps = |usd: f64| -> f64 {
+            if ref_notional_usd > 0.0 && usd.is_finite() {
+                (usd / ref_notional_usd) * 10_000.0
+            } else {
+                0.0
+            }
+        };
+
+        let signal_edge_bps = if p1_sig > 0.0 && p2_sig > 0.0 {
+            if input.leg1_is_buy {
+                ((p2_sig - p1_sig) / p1_sig) * 10_000.0
+            } else {
+                ((p1_sig - p2_sig) / p2_sig) * 10_000.0
+            }
+        } else {
+            0.0
+        };
+
+        let signal_to_arrival_usd = q_target * (s1 * (p1_arr - p1_sig) + s2 * (p2_arr - p2_sig));
+        let leg1_slip_usd = q1 * s1 * (p1_fill - p1_arr);
+        let leg2_hedge_slip_usd = q2 * s2 * (p2_fill - p2_arr);
+        let orphan_unwind_cost_usd = q_unwind * s1 * (p1_fill - p_unwind);
+        let explicit_fees_usd = q1 * p1_fill * input.leg1_fee_rate.max(0.0)
+            + q2 * p2_fill * input.leg2_fee_rate.max(0.0)
+            + q_unwind * p_unwind * input.orphan_unwind_fee_rate.max(0.0);
+        let funding_net_usd = if input.funding_net_usd.is_finite() {
+            input.funding_net_usd
+        } else {
+            0.0
+        };
+
+        let signal_to_arrival_bps = to_bps(signal_to_arrival_usd);
+        let leg1_slip_bps = to_bps(leg1_slip_usd);
+        let leg2_hedge_slip_bps = to_bps(leg2_hedge_slip_usd);
+        let orphan_unwind_cost_bps = to_bps(orphan_unwind_cost_usd);
+        let explicit_fees_bps = to_bps(explicit_fees_usd);
+        let funding_net_bps = to_bps(funding_net_usd);
+
+        let total_shortfall_usd = signal_to_arrival_usd
+            + leg1_slip_usd
+            + leg2_hedge_slip_usd
+            + orphan_unwind_cost_usd
+            + explicit_fees_usd
+            + funding_net_usd;
+        let total_shortfall_bps = to_bps(total_shortfall_usd);
+
+        let components = [
+            IsComponentAttribution {
+                kind: IsComponentKind::SignalToArrival,
+                bps: signal_to_arrival_bps,
+                usd: signal_to_arrival_usd,
+            },
+            IsComponentAttribution {
+                kind: IsComponentKind::Leg1Slip,
+                bps: leg1_slip_bps,
+                usd: leg1_slip_usd,
+            },
+            IsComponentAttribution {
+                kind: IsComponentKind::Leg2HedgeSlip,
+                bps: leg2_hedge_slip_bps,
+                usd: leg2_hedge_slip_usd,
+            },
+            IsComponentAttribution {
+                kind: IsComponentKind::OrphanUnwindCost,
+                bps: orphan_unwind_cost_bps,
+                usd: orphan_unwind_cost_usd,
+            },
+            IsComponentAttribution {
+                kind: IsComponentKind::ExplicitFees,
+                bps: explicit_fees_bps,
+                usd: explicit_fees_usd,
+            },
+            IsComponentAttribution {
+                kind: IsComponentKind::FundingNet,
+                bps: funding_net_bps,
+                usd: funding_net_usd,
+            },
+        ];
+
+        Self {
+            intent_id: input.intent_id.clone(),
+            execution_mode: input.execution_mode,
+            direction_arcus_buy: input.direction_arcus_buy,
+            leg1_venue: input.leg1_venue,
+            leg2_venue: input.leg2_venue,
+            target_qty: input.target_qty,
+            leg1_filled_qty: input.leg1_filled_qty,
+            leg2_filled_qty: input.leg2_filled_qty,
+            orphan_unwind_qty: input.orphan_unwind_qty,
+            signal_ts_ms: input.signal_ts_ms,
+            arrival_ts_ms: input.arrival_ts_ms,
+            signal_edge_bps,
+            signal_to_arrival_bps,
+            leg1_slip_bps,
+            leg2_hedge_slip_bps,
+            orphan_unwind_cost_bps,
+            explicit_fees_bps,
+            funding_net_bps,
+            total_shortfall_bps,
+            total_shortfall_usd,
+            markout_100ms_bps: None,
+            markout_500ms_bps: None,
+            markout_5000ms_bps: None,
+            components,
+            recorded_ms: input.recorded_ms,
+        }
+    }
+
+    /// Record realized post-trade markout (bps, positive = favorable mid drift after fill)
+    /// at the given elapsed horizon (`100`, `500`, or `5000` ms buckets).
+    pub fn record_markout(
+        &mut self,
+        horizon_ms: u64,
+        leg1_is_buy: bool,
+        leg1_fill_px: Option<Decimal>,
+        leg2_fill_px: Option<Decimal>,
+        leg1_post_mid: Decimal,
+        leg2_post_mid: Decimal,
+    ) -> Option<f64> {
+        let s1 = if leg1_is_buy { 1.0 } else { -1.0 };
+        let s2 = -s1;
+        let m1 = match leg1_fill_px.and_then(|p| p.to_f64()) {
+            Some(p1) if p1 > 0.0 && self.leg1_filled_qty > Decimal::ZERO => {
+                let post1 = leg1_post_mid.to_f64().unwrap_or(p1);
+                s1 * ((post1 - p1) / p1) * 10_000.0
+            }
+            _ => return None,
+        };
+        let m2 = match leg2_fill_px.and_then(|p| p.to_f64()) {
+            Some(p2) if p2 > 0.0 && self.leg2_filled_qty > Decimal::ZERO => {
+                let post2 = leg2_post_mid.to_f64().unwrap_or(p2);
+                s2 * ((post2 - p2) / p2) * 10_000.0
+            }
+            _ => 0.0,
+        };
+        let markout_bps = m1 + m2;
+        if horizon_ms >= 5_000 && self.markout_5000ms_bps.is_none() {
+            self.markout_5000ms_bps = Some(markout_bps);
+        } else if horizon_ms >= 500 && self.markout_500ms_bps.is_none() {
+            self.markout_500ms_bps = Some(markout_bps);
+        } else if horizon_ms >= 100 && self.markout_100ms_bps.is_none() {
+            self.markout_100ms_bps = Some(markout_bps);
+        }
+        Some(markout_bps)
+    }
+}
+
+/// Fail-closed intent durability log bridged to Wave 2 [`ExecutionJournal`].
+///
+/// Preserves the legacy [`BasisJournalEvent`] API while delegating persistence,
+/// monotonic `session_epoch` allocation (`.epoch` sidecar), torn-tail checks,
+/// unpaired `SessionStart` blocking, and `ShutdownUnverified` restart barriers
+/// directly to [`ExecutionJournal`].
 #[derive(Debug)]
 pub struct BasisJournal {
-    file: File,
+    inner: Mutex<ExecutionJournal>,
 }
 
 /// Keep the returned descriptor alive for the entire writer session.
@@ -2765,73 +3238,159 @@ pub fn lock_state_file(path: &Path) -> Result<File> {
 
 impl BasisJournal {
     pub fn open_and_check_restart(path: PathBuf) -> Result<Self> {
-        let file = lock_state_file(&path)?;
-        Self::check_clean_restart(&path)?;
-        Ok(Self { file })
+        let inner = ExecutionJournal::open_and_check_restart(&path)?;
+        Ok(Self {
+            inner: Mutex::new(inner),
+        })
     }
 
     pub fn check_clean_restart(path: &Path) -> Result<()> {
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => {
-                return Err(err).with_context(|| format!("open journal {}", path.display()));
-            }
-        };
-        let reader = BufReader::new(file);
-        let mut pending = HashSet::new();
-        let mut blocking_shutdown: Option<String> = None;
-        for (line_no, line) in reader.lines().enumerate() {
-            let line = line.with_context(|| {
-                format!("read journal line {} in {}", line_no + 1, path.display())
-            })?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let event: BasisJournalEvent = serde_json::from_str(&line).with_context(|| {
-                format!("corrupt journal line {} in {}", line_no + 1, path.display())
-            })?;
-            match event {
-                BasisJournalEvent::IntentOpen { intent_id, .. } => {
-                    pending.insert(intent_id);
-                }
-                BasisJournalEvent::IntentNotSent { intent_id, .. }
-                | BasisJournalEvent::IntentTerminal { intent_id, .. } => {
-                    pending.remove(&intent_id);
-                }
-                BasisJournalEvent::CleanShutdown { .. } => {
-                    blocking_shutdown = None;
-                }
-                BasisJournalEvent::ShutdownUnverified { reason, .. } => {
-                    if reason != "residual_position" {
-                        blocking_shutdown = Some(reason);
-                    }
-                }
-                BasisJournalEvent::SessionStart { .. } => {}
-            }
-        }
-        ensure!(
-            pending.is_empty(),
-            "unresolved intents in {} ({:?}); reconcile both venues and clear journal before restart",
-            path.display(),
-            pending
-        );
-        if let Some(reason) = blocking_shutdown {
-            bail!(
-                "prior shutdown in {} was unverified ({reason}); verify and clear open orders/cancels before restart",
-                path.display()
-            );
-        }
-        Ok(())
+        ExecutionJournal::check_clean_restart(path).map(|_| ())
+    }
+
+    pub fn check_clean_restart_summary(path: &Path) -> Result<JournalRestartSummary> {
+        ExecutionJournal::check_clean_restart(path)
+    }
+
+    pub fn record_reconciled_recovery(
+        path: &Path,
+        proof: &ReconciledRecovery,
+        journal_ns: JournalNs,
+    ) -> Result<JournalRestartSummary> {
+        ExecutionJournal::record_reconciled_recovery(path, proof, journal_ns)
+    }
+
+    pub fn truncate_torn_tail(path: &Path, torn: &TornJournalTail) -> Result<()> {
+        ExecutionJournal::truncate_torn_tail(path, torn)
+    }
+
+    pub fn session_epoch(&self) -> u16 {
+        self.inner.lock().session_epoch()
+    }
+
+    pub fn unresolved_count(&self) -> usize {
+        self.inner.lock().unresolved_count()
+    }
+
+    pub fn is_unresolved(&self, client_id: &str) -> bool {
+        self.inner.lock().is_unresolved(client_id)
+    }
+
+    pub fn next_arcus_client_order_id(&self) -> Result<ArcusClientOrderId> {
+        self.inner.lock().next_arcus_client_order_id()
+    }
+
+    pub fn append_execution_record(&self, record: &ExecutionJournalRecord) -> Result<()> {
+        self.inner.lock().append(record)
     }
 
     pub fn append(&self, event: &BasisJournalEvent) -> Result<()> {
-        let mut file = &self.file;
-        let mut encoded = serde_json::to_vec(event)?;
-        encoded.push(b'\n');
-        file.write_all(&encoded)?;
-        file.sync_all()?;
-        Ok(())
+        let mut guard = self.inner.lock();
+        match event {
+            BasisJournalEvent::SessionStart {
+                network,
+                arcus_symbol,
+                hl_coin,
+                dry_run,
+                journal_ms,
+            } => {
+                let epoch = guard.session_epoch();
+                guard.append(&ExecutionJournalRecord::SessionStart {
+                    session_epoch: epoch,
+                    venue: "arcus+hyperliquid".into(),
+                    track: "arcus_xyz_basis".into(),
+                    symbol: format!("{arcus_symbol}/{hl_coin}"),
+                    journal_ns: JournalNs(journal_ms.saturating_mul(1_000_000)),
+                    context: Some(TurnoverSessionContext {
+                        network: network.clone(),
+                        arcus_symbol: arcus_symbol.clone(),
+                        lighter_rh_market_id: 0,
+                        dry_run: *dry_run,
+                        live_enabled: !dry_run,
+                    }),
+                })
+            }
+            BasisJournalEvent::IntentOpen {
+                intent_id,
+                kind,
+                arcus_client_id,
+                hl_cloid,
+                qty,
+                journal_ms,
+            } => {
+                let venue = match (arcus_client_id, hl_cloid) {
+                    (Some(_), Some(_)) => "arcus+hyperliquid",
+                    (Some(_), None) => "arcus",
+                    (None, Some(_)) => "hyperliquid",
+                    (None, None) => "basis",
+                };
+                guard.append(&ExecutionJournalRecord::IntentPendingCreate {
+                    client_id: intent_id.clone(),
+                    venue: venue.into(),
+                    market_id: 0,
+                    side: kind.clone(),
+                    qty: qty.to_string(),
+                    price: "0".into(),
+                    journal_ns: JournalNs(journal_ms.saturating_mul(1_000_000)),
+                    kind: Some(kind.clone()),
+                })
+            }
+            BasisJournalEvent::IntentNotSent {
+                intent_id,
+                journal_ms,
+            } => guard.append(&ExecutionJournalRecord::IntentCancelledLocally {
+                client_id: intent_id.clone(),
+                reason: "not_sent".into(),
+                journal_ns: JournalNs(journal_ms.saturating_mul(1_000_000)),
+            }),
+            BasisJournalEvent::IntentTerminal {
+                intent_id,
+                status,
+                inv_arc,
+                inv_xyz,
+                journal_ms,
+                arcus_filled_qty,
+                hl_filled_qty,
+                ..
+            } => {
+                let filled_qty = arcus_filled_qty.or(*hl_filled_qty).unwrap_or(Decimal::ZERO);
+                guard.append(&ExecutionJournalRecord::IntentTerminal {
+                    client_id: intent_id.clone(),
+                    order_id: None,
+                    status: status.clone(),
+                    filled_qty: filled_qty.to_string(),
+                    avg_price: None,
+                    journal_ns: JournalNs(journal_ms.saturating_mul(1_000_000)),
+                    positions: Some(TurnoverPositionAudit {
+                        arc_pos: Some(inv_arc.to_string()),
+                        rh_pos: Some(inv_xyz.to_string()),
+                        open_orders_arcus: None,
+                        open_orders_rh: None,
+                    }),
+                })
+            }
+            BasisJournalEvent::CleanShutdown { journal_ms } => {
+                guard.write_clean_shutdown(JournalNs(journal_ms.saturating_mul(1_000_000)))
+            }
+            BasisJournalEvent::ShutdownUnverified {
+                reason,
+                open_orders_arcus,
+                open_orders_hl,
+                inv_arc,
+                inv_xyz,
+                journal_ms,
+                ..
+            } => guard.write_shutdown_unverified_with_positions(
+                reason.clone(),
+                Some(TurnoverPositionAudit {
+                    arc_pos: inv_arc.map(|d| d.to_string()),
+                    rh_pos: inv_xyz.map(|d| d.to_string()),
+                    open_orders_arcus: *open_orders_arcus,
+                    open_orders_rh: *open_orders_hl,
+                }),
+                JournalNs(journal_ms.saturating_mul(1_000_000)),
+            ),
+        }
     }
 }
 
@@ -2904,6 +3463,10 @@ mod tests {
             equity_buffer_hl_usd: 0.0,
             leverage: default_leverage(),
             corporate_actions: CorporateActionMonitorConfig::default(),
+            execution_mode: BasisExecutionMode::default(),
+            shared_quota: BasisSharedQuotaConfig::default(),
+            dms_preset: BasisDmsPreset::default(),
+            dms_max_daily_fires: default_dms_max_daily_fires(),
             journal_path: PathBuf::from("state/test-journal.ndjson"),
             daily_loss_state_path: PathBuf::from("state/test-daily-loss.json"),
         }
@@ -3199,7 +3762,21 @@ mod tests {
             .join(format!("aleph-basis-journal-{}", uuid::Uuid::new_v4()))
             .join("basis.ndjson");
         let journal = BasisJournal::open_and_check_restart(path.clone()).unwrap();
+        assert_eq!(journal.session_epoch(), 1);
         assert!(BasisJournal::open_and_check_restart(path.clone()).is_err());
+
+        journal
+            .append(&BasisJournalEvent::SessionStart {
+                network: "mainnet".into(),
+                arcus_symbol: "ANT-USD".into(),
+                hl_coin: "xyz:ANT".into(),
+                dry_run: true,
+                journal_ms: 900,
+            })
+            .unwrap();
+        // Unpaired SessionStart blocks restart even before any intent is opened.
+        assert!(BasisJournal::check_clean_restart(&path).is_err());
+
         journal
             .append(&BasisJournalEvent::IntentOpen {
                 intent_id: "i-1".into(),
@@ -3210,6 +3787,7 @@ mod tests {
                 journal_ms: 1_000,
             })
             .unwrap();
+        assert_eq!(journal.unresolved_count(), 1);
 
         // Unresolved intent blocks restart!
         assert!(BasisJournal::check_clean_restart(&path).is_err());
@@ -3229,10 +3807,31 @@ mod tests {
                 hl_account_time_ms: None,
             })
             .unwrap();
-        assert!(BasisJournal::check_clean_restart(&path).is_ok());
+        assert_eq!(journal.unresolved_count(), 0);
+        // Unpaired SessionStart still blocks restart until CleanShutdown!
+        assert!(BasisJournal::check_clean_restart(&path).is_err());
 
-        // ShutdownUnverified(cancel_unknown / open_orders_remaining) keeps restart blocked even across subsequent residual_position until CleanShutdown.
         journal
+            .append(&BasisJournalEvent::CleanShutdown { journal_ms: 1_250 })
+            .unwrap();
+        assert!(BasisJournal::check_clean_restart(&path).is_ok());
+        drop(journal);
+
+        // Next session allocates strictly monotonic epoch 2.
+        let journal2 = BasisJournal::open_and_check_restart(path.clone()).unwrap();
+        assert_eq!(journal2.session_epoch(), 2);
+        journal2
+            .append(&BasisJournalEvent::SessionStart {
+                network: "mainnet".into(),
+                arcus_symbol: "ANT-USD".into(),
+                hl_coin: "xyz:ANT".into(),
+                dry_run: true,
+                journal_ms: 1_280,
+            })
+            .unwrap();
+
+        // Any ShutdownUnverified (including residual_position) blocks restart until RecoveryReconciled.
+        journal2
             .append(&BasisJournalEvent::ShutdownUnverified {
                 reason: "cancel_unknown".into(),
                 cancel_ok: false,
@@ -3245,7 +3844,7 @@ mod tests {
             .unwrap();
         assert!(BasisJournal::check_clean_restart(&path).is_err());
 
-        journal
+        journal2
             .append(&BasisJournalEvent::ShutdownUnverified {
                 reason: "open_orders_remaining".into(),
                 cancel_ok: true,
@@ -3258,7 +3857,7 @@ mod tests {
             .unwrap();
         assert!(BasisJournal::check_clean_restart(&path).is_err());
 
-        journal
+        journal2
             .append(&BasisJournalEvent::ShutdownUnverified {
                 reason: "residual_position".into(),
                 cancel_ok: true,
@@ -3270,27 +3869,25 @@ mod tests {
             })
             .unwrap();
         assert!(BasisJournal::check_clean_restart(&path).is_err());
+        drop(journal2);
 
-        journal
-            .append(&BasisJournalEvent::CleanShutdown { journal_ms: 1_420 })
-            .unwrap();
-        assert!(BasisJournal::check_clean_restart(&path).is_ok());
-
-        journal
-            .append(&BasisJournalEvent::ShutdownUnverified {
-                reason: "residual_position".into(),
-                cancel_ok: true,
-                open_orders_arcus: Some(0),
-                open_orders_hl: Some(0),
-                inv_arc: Some(d("0.5")),
-                inv_xyz: Some(d("-0.5")),
-                journal_ms: 1_450,
-            })
-            .unwrap();
+        BasisJournal::record_reconciled_recovery(
+            &path,
+            &ReconciledRecovery {
+                recovered_epoch: 2,
+                resolved_client_ids: vec![],
+                venues: vec!["arcus".into(), "hyperliquid".into()],
+                evidence: "verified flat and empty open orders".into(),
+            },
+            JournalNs(1_420_000_000),
+        )
+        .unwrap();
         assert!(BasisJournal::check_clean_restart(&path).is_ok());
 
         // ShutdownUnverified must never clear an unresolved IntentOpen.
-        journal
+        let journal3 = BasisJournal::open_and_check_restart(path.clone()).unwrap();
+        assert_eq!(journal3.session_epoch(), 3);
+        journal3
             .append(&BasisJournalEvent::IntentOpen {
                 intent_id: "i-2".into(),
                 kind: "entry".into(),
@@ -3300,7 +3897,7 @@ mod tests {
                 journal_ms: 1_500,
             })
             .unwrap();
-        journal
+        journal3
             .append(&BasisJournalEvent::ShutdownUnverified {
                 reason: "residual_position".into(),
                 cancel_ok: true,
@@ -4134,6 +4731,15 @@ mod tests {
         let path = dir.join("journal.ndjson");
         let journal = BasisJournal::open_and_check_restart(path.clone()).unwrap();
         journal
+            .append(&BasisJournalEvent::SessionStart {
+                network: "mainnet".into(),
+                arcus_symbol: "ANT-USD".into(),
+                hl_coin: "xyz:ANT".into(),
+                dry_run: true,
+                journal_ms: 900,
+            })
+            .unwrap();
+        journal
             .append(&BasisJournalEvent::ShutdownUnverified {
                 reason: "cancel_unknown".into(),
                 cancel_ok: false,
@@ -4157,7 +4763,7 @@ mod tests {
             .unwrap();
 
         let err = BasisJournal::check_clean_restart(&path).unwrap_err();
-        assert!(err.to_string().contains("cancel_unknown"));
+        assert!(err.to_string().contains("prior shutdown unverified"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5415,5 +6021,215 @@ daily_loss_state_path = "state/d.json"
             flatten_act,
             BasisAction::HaltAndFlatten { ref reason, .. } if reason == "corporate_action_force_flat"
         ));
+    }
+
+    #[test]
+    fn execution_mode_defaults_to_concurrent_and_accepts_sequential_bounded_and_shared_quota() {
+        let base_toml = include_str!("../../config.arcus_xyz_basis.example.toml");
+        let parsed: ArcusXyzBasisConfig = toml::from_str(base_toml).unwrap();
+        assert_eq!(parsed.execution_mode, BasisExecutionMode::Concurrent);
+        assert_eq!(parsed.dms_preset, BasisDmsPreset::HighSafety);
+        assert_eq!(parsed.dms_max_daily_fires, DEFAULT_MAX_DAILY_DMS_FIRES);
+        assert!(parsed.shared_quota.arcus_ledger_path.is_none());
+        assert!(parsed.shared_quota.hl_ledger_path.is_none());
+
+        let seq_toml = format!(
+            "execution_mode = \"sequential_bounded\"\ndms_preset = \"budget_saver\"\ndms_max_daily_fires = 5\n{base_toml}\n\n[shared_quota]\narcus_ledger_path = \"state/arcus_quota.bin\"\nhl_ledger_path = \"state/hl_quota.bin\"\ncapacity = 512\n"
+        );
+        let seq_cfg: ArcusXyzBasisConfig = toml::from_str(&seq_toml).unwrap();
+        seq_cfg.validate().unwrap();
+        assert_eq!(
+            seq_cfg.execution_mode,
+            BasisExecutionMode::SequentialBounded
+        );
+        assert_eq!(seq_cfg.dms_preset, BasisDmsPreset::BudgetSaver);
+        assert_eq!(seq_cfg.dms_max_daily_fires, 5);
+        assert_eq!(seq_cfg.shared_quota.capacity, Some(512));
+
+        let mut bad_fires = seq_cfg.clone();
+        bad_fires.dms_max_daily_fires = 11;
+        assert!(bad_fires.validate().is_err());
+
+        let mut bad_cap = seq_cfg;
+        bad_cap.shared_quota.capacity = Some(0);
+        assert!(bad_cap.validate().is_err());
+    }
+
+    #[test]
+    fn plan_sequential_leg2_skips_zero_fill_bounds_hedge_and_aborts_on_adverse_move() {
+        let mut cfg = test_config();
+        cfg.execution_mode = BasisExecutionMode::SequentialBounded;
+        cfg.arcus_entry_fee_bps = 1.12;
+        cfg.arcus_exit_fee_bps = 1.12;
+        cfg.hl_entry_fee_bps = 0.90;
+        cfg.hl_exit_fee_bps = 0.90;
+        let engine = ArcusXyzBasisEngine::new(cfg.clone()).unwrap();
+        let leg_plan = engine.select_leg_plan(true);
+        assert_eq!(leg_plan.first_leg, BasisVenue::Arcus);
+        assert_eq!(leg_plan.hedge_leg, BasisVenue::Hyperliquid);
+
+        let arc = arc_book(10_000, "99.98", "100.00", "5");
+        let xyz = xyz_book(10_000, &[("100.20", "5")], &[("100.22", "5")]);
+
+        // 1. Zero Leg 1 fill skips Leg 2 completely.
+        assert_eq!(
+            plan_sequential_leg2(&cfg, &leg_plan, Decimal::ZERO, d("100.00"), &arc, &xyz, 10),
+            SequentialLeg2Decision::SkipHedgeZeroFirstFill
+        );
+
+        // 2. Partial/full Leg 1 fill within recovery window & P&L bound dispatches bounded HL hedge.
+        match plan_sequential_leg2(&cfg, &leg_plan, d("0.75"), d("100.00"), &arc, &xyz, 15) {
+            SequentialLeg2Decision::DispatchBoundedHedge {
+                hedge_venue,
+                hedge_is_buy,
+                qty,
+                hedge_limit_px,
+                projected_net_bps,
+            } => {
+                assert_eq!(hedge_venue, BasisVenue::Hyperliquid);
+                assert!(!hedge_is_buy);
+                assert_eq!(qty, d("0.75"));
+                assert!(hedge_limit_px > d("100.00"));
+                assert!(projected_net_bps > 10.0);
+            }
+            other => panic!("expected DispatchBoundedHedge, got {other:?}"),
+        }
+
+        // 3. Adverse move on Arcus (100.00 -> 99.85 = -15 bp >= 8 bp abort threshold) flattens Leg 1.
+        let arc_adverse = arc_book(10_050, "99.85", "99.86", "5");
+        match plan_sequential_leg2(
+            &cfg,
+            &leg_plan,
+            d("0.75"),
+            d("100.00"),
+            &arc_adverse,
+            &xyz,
+            50,
+        ) {
+            SequentialLeg2Decision::AbortAndFlattenLeg1 {
+                flatten_venue,
+                flatten_is_buy,
+                qty,
+                flatten_limit_px,
+                adverse_move_bps,
+                reason,
+                ..
+            } => {
+                assert_eq!(flatten_venue, BasisVenue::Arcus);
+                assert!(!flatten_is_buy);
+                assert_eq!(qty, d("0.75"));
+                assert!(flatten_limit_px < d("99.85"));
+                assert!(adverse_move_bps >= 8.0);
+                assert_eq!(reason, "first_leg_adverse_move_exceeded");
+            }
+            other => panic!("expected AbortAndFlattenLeg1, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn implementation_shortfall_computes_all_six_perold_kissell_components_and_markouts() {
+        let input = ImplementationShortfallInput {
+            intent_id: "pair-123".into(),
+            execution_mode: BasisExecutionMode::SequentialBounded,
+            direction_arcus_buy: true,
+            leg1_venue: BasisVenue::Arcus,
+            leg2_venue: BasisVenue::Hyperliquid,
+            leg1_is_buy: true,
+            target_qty: d("2.0"),
+            leg1_signal_px: d("100.00"),
+            leg2_signal_px: d("100.20"),
+            leg1_arrival_px: d("100.02"), // +2 bp arrival cost on leg1
+            leg2_arrival_px: d("100.19"), // +1 bp arrival cost on leg2
+            leg1_filled_qty: d("2.0"),
+            leg1_fill_px: Some(d("100.03")), // +1 bp leg1 slip
+            leg2_filled_qty: d("1.5"),
+            leg2_fill_px: Some(d("100.17")), // +2 bp * 0.75 = +1.5 bp leg2 slip
+            orphan_unwind_qty: d("0.5"),
+            orphan_unwind_px: Some(d("99.93")), // 0.5 * (100.03 - 99.93) = $0.05 on $200 = +2.5 bp
+            leg1_fee_rate: 0.000112,
+            leg2_fee_rate: 0.000090,
+            orphan_unwind_fee_rate: 0.000112,
+            funding_net_usd: -0.02, // -1 bp funding credit
+            signal_ts_ms: 1_000,
+            arrival_ts_ms: 1_005,
+            recorded_ms: 1_020,
+        };
+        let mut rec = ImplementationShortfallRecord::compute(&input);
+        assert_eq!(rec.components.len(), 6);
+        assert_eq!(rec.components[0].kind, IsComponentKind::SignalToArrival);
+        assert_eq!(rec.components[1].kind, IsComponentKind::Leg1Slip);
+        assert_eq!(rec.components[2].kind, IsComponentKind::Leg2HedgeSlip);
+        assert_eq!(rec.components[3].kind, IsComponentKind::OrphanUnwindCost);
+        assert_eq!(rec.components[4].kind, IsComponentKind::ExplicitFees);
+        assert_eq!(rec.components[5].kind, IsComponentKind::FundingNet);
+
+        assert!((rec.signal_to_arrival_bps - 3.0).abs() < 1e-6);
+        assert!((rec.leg1_slip_bps - 1.0).abs() < 1e-6);
+        assert!((rec.leg2_hedge_slip_bps - 1.5).abs() < 1e-6);
+        assert!((rec.orphan_unwind_cost_bps - 2.5).abs() < 1e-6);
+        assert!(rec.explicit_fees_bps > 2.0);
+        assert!((rec.funding_net_bps - (-1.0)).abs() < 1e-6);
+
+        let sum_bps: f64 = rec.components.iter().map(|c| c.bps).sum();
+        let sum_usd: f64 = rec.components.iter().map(|c| c.usd).sum();
+        assert!((rec.total_shortfall_bps - sum_bps).abs() < 1e-9);
+        assert!((rec.total_shortfall_usd - sum_usd).abs() < 1e-9);
+
+        let m100 = rec
+            .record_markout(
+                100,
+                true,
+                input.leg1_fill_px,
+                input.leg2_fill_px,
+                d("100.08"),
+                d("100.12"),
+            )
+            .unwrap();
+        assert!(m100 > 9.0);
+        assert_eq!(rec.markout_100ms_bps, Some(m100));
+        assert!(rec.markout_500ms_bps.is_none());
+    }
+
+    #[test]
+    fn basis_journal_unpaired_session_start_blocks_restart_and_allocates_unique_arcus_cids() {
+        let dir = std::env::temp_dir().join(format!("aleph-basis-w2j-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("journal.ndjson");
+        let j1 = BasisJournal::open_and_check_restart(path.clone()).unwrap();
+        assert_eq!(j1.session_epoch(), 1);
+        assert!(j1.next_arcus_client_order_id().is_err());
+
+        j1.append(&BasisJournalEvent::SessionStart {
+            network: "testnet".into(),
+            arcus_symbol: "ANT-USD".into(),
+            hl_coin: "xyz:ANT".into(),
+            dry_run: true,
+            journal_ms: 1_000,
+        })
+        .unwrap();
+        let cid1 = j1.next_arcus_client_order_id().unwrap();
+        let cid2 = j1.next_arcus_client_order_id().unwrap();
+        assert_ne!(cid1.as_str(), cid2.as_str());
+        assert!(cid1.as_str().starts_with("a-0001-"));
+        assert_eq!(cid1.as_str().len(), 19);
+
+        // Unpaired SessionStart blocks restart even with zero intents.
+        assert!(BasisJournal::check_clean_restart(&path).is_err());
+        drop(j1);
+        assert!(BasisJournal::open_and_check_restart(path.clone()).is_err());
+
+        BasisJournal::record_reconciled_recovery(
+            &path,
+            &ReconciledRecovery {
+                recovered_epoch: 1,
+                resolved_client_ids: vec![],
+                venues: vec!["arcus".into(), "hyperliquid".into()],
+                evidence: "flat and no open orders".into(),
+            },
+            JournalNs(2_000_000_000),
+        )
+        .unwrap();
+        let j2 = BasisJournal::open_and_check_restart(path.clone()).unwrap();
+        assert_eq!(j2.session_epoch(), 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,3929 @@
+//! Dedicated `Entropy (io: HIP-3 0.30/0.90 bps) <-> Lighter Core (Standard 0/0 bps)`
+//! sequential basis arbitrage engine (`SequentialBounded`).
+//!
+//! Safety & architectural invariants:
+//! 1. **Static `SequentialBounded` execution**: dispatches the static lagging/thin leg
+//!    (`Entropy` `io:` by default, or statically configured `first_leg`) FIRST, waits for
+//!    authoritative confirmed fill quantity, and ONLY then quantizes and dispatches the fast
+//!    hedge leg (`Lighter` Core `0/0`). Dynamic leg switching is explicitly forbidden in config
+//!    validation.
+//! 2. **Mandatory 4-leg `roundtrip_fee` gate**: pricing and threshold checks delegate to
+//!    [`BasisCoreEngine`] with zero-rebate explicit 4-leg fee accounting (`enforce_roundtrip_fee_gate = true`).
+//! 3. **`100 ms` bounded protective unwind + `$500` residual reserve gate**: single-leg orphans
+//!    invoke [`crate::strategy::oneleg::evaluate_oneleg_recovery`] within a `100 ms` recovery bound;
+//!    new entries are blocked whenever `oms_reserved + unclosed_residual + candidate > $500` (exits,
+//!    emergency hedges, and cancels are strictly exempt).
+//! 4. **Wave A `MultiBucketOrderBudget` + Wave 2 risk/OMS/journal**: integrates
+//!    [`MultiBucketOrderBudget`] (`LighterTxType::CreateOrder` `40/60s`, `CancelOrder` `40/60s`,
+//!    `ModifyOrder` `40/60s`, `REST` `60/60s`, optional [`SharedQuotaBacking`]), [`UnifiedOms`],
+//!    [`PreTradeRiskPipeline`], [`ExecutionJournalRecord`], session-aware `US_RTH` + Non-RTH bands,
+//!    [`CorporateActionGuard`], runtime `growthMode`/`deployerFeeScale` fail-closed policy,
+//!    [`DailyLossGuard`], and Perold/Kissell Implementation Shortfall (IS) attribution records.
+
+use crate::daily_loss::DailyLossGuard;
+use crate::exchanges::hyperliquid::{PerpAsset as HlPerpAsset, PerpMarket as HlPerpMarket};
+use crate::execution::journal::{
+    ExecutionJournalRecord, TurnoverPositionAudit, TurnoverSessionContext,
+};
+use crate::execution::oms::{OmsFill, OmsOrderIdRef, OmsSide, OmsTimeInForce, UnifiedOms};
+use crate::execution::risk_pipeline::{
+    DefensiveMode, ExecutionIntentKind, PreTradeRiskPipeline, RiskCheckInput, RiskVerdict,
+};
+use crate::execution::types::{
+    JournalNs, LatencyTrace, MonotonicNs, SourceNs, VenueId, VenueMarketId,
+};
+use crate::order_budget::{
+    BudgetDecision, BudgetPool, DEFAULT_SHARED_QUOTA_CAPACITY, IpReadBucketGuard,
+    LighterStandardBudget, LighterTxType, LinkedLimitWeightPair, MultiBucketOrderBudget,
+    OrderBudgetConfig, OrderIntentClass, SharedQuotaBacking, VenueOrderBudget,
+};
+use crate::shm_reader::{NUM_EXCHANGES, NUM_SYMBOLS};
+use crate::strategy::basis_core::{
+    BasisCoreAction, BasisCoreConfig, BasisCoreEngine, BasisLegConstraints, BasisMarketContext,
+    FundingSettlementConfig, LatencyBudgetConfig, NormalizedLegBook, ResidualRecoveryPolicy,
+    quantize_shared_step_qty, quantize_step_qty, session_regime_at,
+};
+use crate::strategy::kalman_basis::{KalmanBasisConfig, SessionRegime};
+use crate::strategy::oneleg::{
+    BasisVenue, OneLegRecoveryConfig, OneLegRecoveryDecision, OneLegRecoveryInput,
+    evaluate_oneleg_recovery,
+};
+use crate::strategy::slow_band::{CorporateActionGuard, SlowBandConfig, SlowBandTracker};
+use crate::strategy::tail_risk::{AdlDeltaBreakerConfig, TailRiskConfig};
+use crate::strategy::venue_guards::{
+    MultiOraclePolicy, VenueMarketMetadata, VenuePreflightPolicy, validate_venue_market_preflight,
+};
+use crate::venues::{VenueExecutionCapability, audited_execution_capabilities};
+use anyhow::{Context, Result, bail, ensure};
+use chrono::NaiveDate;
+use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::{Decimal, RoundingStrategy};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Venue IDs inside [`UnifiedOms`] matching `src/shm_reader.rs` slot conventions.
+pub const VENUE_ID_LIGHTER: VenueId = VenueId(2);
+pub const VENUE_ID_ENTROPY: VenueId = VenueId(9);
+
+pub const DEFAULT_MAX_WORST_CASE_RESIDUAL_NOTIONAL_USD: f64 = 500.0;
+pub const DEFAULT_ORPHAN_UNWIND_MS: u64 = 100;
+pub const DEFAULT_HL_MIN_ORDER_NOTIONAL_USD: f64 = 10.0;
+pub const DEFAULT_LIGHTER_MIN_ORDER_NOTIONAL_USD: f64 = 5.0;
+
+fn default_true() -> bool {
+    true
+}
+fn default_hl_dex() -> String {
+    "io".to_owned()
+}
+fn default_entropy_entry_fee_bps() -> f64 {
+    0.90
+}
+fn default_entropy_exit_fee_bps() -> f64 {
+    0.90
+}
+fn default_entry_bp() -> f64 {
+    5.0
+}
+fn default_max_entry_bp() -> f64 {
+    35.0
+}
+fn default_persist_ms() -> u64 {
+    100
+}
+fn default_ladder_floor_frac() -> f64 {
+    0.25
+}
+fn default_ladder_scale_bps() -> f64 {
+    2.0
+}
+fn default_ladder_convex_power() -> f64 {
+    1.0
+}
+fn default_max_hold_ms() -> u64 {
+    7_200_000
+}
+fn default_max_book_age_ms() -> u64 {
+    1_000
+}
+fn default_max_venue_clock_skew_ms() -> u64 {
+    2_000
+}
+fn default_slippage_bps() -> f64 {
+    8.0
+}
+fn default_take_fraction() -> f64 {
+    0.5
+}
+fn default_max_deployer_fee_scale() -> f64 {
+    1.0
+}
+fn default_max_oracle_divergence_bps() -> f64 {
+    25.0
+}
+fn default_max_oracle_age_ms() -> u64 {
+    2_000
+}
+fn default_poll_interval_ms() -> u64 {
+    50
+}
+fn default_account_refresh_interval_ms() -> u64 {
+    1_000
+}
+fn default_max_worst_case_residual_usd() -> f64 {
+    DEFAULT_MAX_WORST_CASE_RESIDUAL_NOTIONAL_USD
+}
+fn default_bbo_shm_path() -> String {
+    "/dev/shm/aleph-matrix".to_owned()
+}
+fn default_depth_shm_path() -> String {
+    "/dev/shm/aleph-depth".to_owned()
+}
+fn default_entropy_shm_exchange_id() -> u8 {
+    9
+}
+fn default_lighter_shm_exchange_id() -> u8 {
+    2
+}
+fn default_corp_action_poll_interval_ms() -> u64 {
+    300_000
+}
+fn default_corp_action_close_hour_utc() -> u32 {
+    20
+}
+fn default_corp_action_close_minute_utc() -> u32 {
+    55
+}
+
+/// Static leg selector for `SequentialBounded` execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SequentialLeg {
+    #[default]
+    Entropy,
+    Lighter,
+}
+
+impl SequentialLeg {
+    #[inline]
+    pub const fn other(self) -> Self {
+        match self {
+            Self::Entropy => Self::Lighter,
+            Self::Lighter => Self::Entropy,
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Entropy => "entropy",
+            Self::Lighter => "lighter",
+        }
+    }
+
+    #[inline]
+    pub const fn venue_id(self) -> VenueId {
+        match self {
+            Self::Entropy => VENUE_ID_ENTROPY,
+            Self::Lighter => VENUE_ID_LIGHTER,
+        }
+    }
+
+    #[inline]
+    const fn to_oneleg_venue(self) -> BasisVenue {
+        match self {
+            Self::Entropy => BasisVenue::Hyperliquid,
+            Self::Lighter => BasisVenue::Arcus,
+        }
+    }
+
+    #[inline]
+    const fn from_oneleg_venue(v: BasisVenue) -> Self {
+        match v {
+            BasisVenue::Hyperliquid => Self::Entropy,
+            BasisVenue::Arcus => Self::Lighter,
+        }
+    }
+}
+
+/// Execution sequencing mode. Only `SequentialBounded` is valid; `DynamicLegSwitching` is
+/// parsed only so config validation rejects it explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SequentialExecutionMode {
+    #[default]
+    SequentialBounded,
+    DynamicLegSwitching,
+}
+
+/// Per-session threshold parameters (`US_RTH` vs `Non-RTH`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionBandParams {
+    pub entry_bp: f64,
+    pub exit_bp: f64,
+    pub max_entry_bp: f64,
+    pub slippage_bps: f64,
+}
+
+impl Default for SessionBandParams {
+    fn default() -> Self {
+        Self {
+            entry_bp: 5.0,
+            exit_bp: 0.0,
+            max_entry_bp: 35.0,
+            slippage_bps: 8.0,
+        }
+    }
+}
+
+impl SessionBandParams {
+    pub fn validate(&self, label: &str) -> Result<()> {
+        ensure!(
+            self.entry_bp.is_finite()
+                && self.exit_bp.is_finite()
+                && self.max_entry_bp.is_finite()
+                && self.entry_bp > 0.0
+                && self.max_entry_bp > self.entry_bp,
+            "session_bands.{label} requires finite 0 < entry_bp < max_entry_bp"
+        );
+        ensure!(
+            self.slippage_bps.is_finite() && self.slippage_bps > 0.0 && self.slippage_bps <= 100.0,
+            "session_bands.{label}.slippage_bps must be in (0, 100]"
+        );
+        Ok(())
+    }
+}
+
+/// Session-aware entry/exit band hurdles covering `US_RTH` and Non-RTH.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionBandsConfig {
+    pub enabled: bool,
+    pub us_rth: SessionBandParams,
+    pub non_rth: SessionBandParams,
+}
+
+impl Default for SessionBandsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            us_rth: SessionBandParams {
+                entry_bp: 5.0,
+                exit_bp: 0.0,
+                max_entry_bp: 30.0,
+                slippage_bps: 8.0,
+            },
+            non_rth: SessionBandParams {
+                entry_bp: 8.0,
+                exit_bp: 0.5,
+                max_entry_bp: 40.0,
+                slippage_bps: 10.0,
+            },
+        }
+    }
+}
+
+impl SessionBandsConfig {
+    pub fn validate(&self) -> Result<()> {
+        self.us_rth.validate("us_rth")?;
+        self.non_rth.validate("non_rth")?;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn active_band(&self, regime: SessionRegime) -> SessionBandParams {
+        match regime {
+            SessionRegime::UsRth => self.us_rth,
+            SessionRegime::PreMarket | SessionRegime::PostMarket | SessionRegime::OffHours => {
+                self.non_rth
+            }
+        }
+    }
+}
+
+/// `100 ms` bounded protective orphan unwind configuration delegating to [`evaluate_oneleg_recovery`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SequentialOrphanUnwindConfig {
+    pub enabled: bool,
+    /// Reaction delay before initiating protective unwind (`ms`, default `100`).
+    pub unwind_delay_ms: u64,
+    /// Maximum recovery window before forcing flatten (`ms`, default `100`).
+    pub max_recovery_window_ms: i64,
+    /// Max net recovery loss in bps when completing a bounded hedge.
+    pub max_recovery_loss_bps: f64,
+    /// Adverse move on the filled leg's venue (bps) triggering immediate flatten/abort.
+    pub first_leg_adverse_abort_bps: f64,
+    /// Extra slippage cushion (bps) for protective reduce-only flatten IOC.
+    pub flatten_slippage_bps: f64,
+    /// Maximum protective unwind retry count before escalating to HaltAndFlatten.
+    pub max_retries: u32,
+}
+
+impl Default for SequentialOrphanUnwindConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            unwind_delay_ms: DEFAULT_ORPHAN_UNWIND_MS,
+            max_recovery_window_ms: DEFAULT_ORPHAN_UNWIND_MS as i64,
+            max_recovery_loss_bps: 3.0,
+            first_leg_adverse_abort_bps: 8.0,
+            flatten_slippage_bps: 15.0,
+            max_retries: 3,
+        }
+    }
+}
+
+impl SequentialOrphanUnwindConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.enabled,
+            "orphan_unwind.enabled must be true for bounded single-leg protection"
+        );
+        ensure!(
+            (1..=5_000).contains(&self.unwind_delay_ms),
+            "orphan_unwind.unwind_delay_ms must be in 1..=5000"
+        );
+        ensure!(
+            (1..=5_000).contains(&self.max_recovery_window_ms),
+            "orphan_unwind.max_recovery_window_ms must be in 1..=5000"
+        );
+        ensure!(
+            self.max_recovery_loss_bps.is_finite()
+                && self.max_recovery_loss_bps >= 0.0
+                && self.max_recovery_loss_bps <= 100.0,
+            "orphan_unwind.max_recovery_loss_bps must be in [0, 100]"
+        );
+        ensure!(
+            self.first_leg_adverse_abort_bps.is_finite()
+                && self.first_leg_adverse_abort_bps > 0.0
+                && self.first_leg_adverse_abort_bps <= 200.0,
+            "orphan_unwind.first_leg_adverse_abort_bps must be in (0, 200]"
+        );
+        ensure!(
+            self.flatten_slippage_bps.is_finite()
+                && self.flatten_slippage_bps > 0.0
+                && self.flatten_slippage_bps <= 200.0,
+            "orphan_unwind.flatten_slippage_bps must be in (0, 200]"
+        );
+        ensure!(
+            self.max_retries > 0,
+            "orphan_unwind.max_retries must be > 0"
+        );
+        Ok(())
+    }
+
+    pub fn to_oneleg_config(&self) -> OneLegRecoveryConfig {
+        OneLegRecoveryConfig {
+            max_recovery_loss_bps: self.max_recovery_loss_bps,
+            first_leg_adverse_abort_bps: self.first_leg_adverse_abort_bps,
+            flatten_slippage_bps: self.flatten_slippage_bps,
+            max_recovery_window_ms: self.max_recovery_window_ms,
+            prefer_avoid_arcus_taker_on_hedge: true,
+        }
+    }
+}
+
+/// Lighter Core Standard (`40 Create/Cancel/Modify per 60s` + `60 REST/60s`) budget config.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LighterBudgetConfig {
+    pub soft_entry_cap_rest: u32,
+    pub tx_type_soft_entry_cap: u32,
+    pub cooldown_ms_on_rate_limit: u64,
+    pub max_consecutive_rate_limits_before_halt: u32,
+    /// Optional directory for cross-process [`SharedQuotaBacking`] ledgers (`rest`, `create`, `cancel`, `modify`).
+    pub shared_quota_dir: Option<PathBuf>,
+}
+
+impl Default for LighterBudgetConfig {
+    fn default() -> Self {
+        Self {
+            soft_entry_cap_rest: 45,
+            tx_type_soft_entry_cap: 30,
+            cooldown_ms_on_rate_limit: LighterStandardBudget::MIN_COOLDOWN_MS,
+            max_consecutive_rate_limits_before_halt: 3,
+            shared_quota_dir: None,
+        }
+    }
+}
+
+impl LighterBudgetConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=LighterStandardBudget::REST_HARD_CAP_PER_MIN).contains(&self.soft_entry_cap_rest),
+            "lighter_budget.soft_entry_cap_rest must be in 1..={}",
+            LighterStandardBudget::REST_HARD_CAP_PER_MIN
+        );
+        ensure!(
+            (1..=LighterStandardBudget::TX_TYPE_HARD_CAP_PER_MIN)
+                .contains(&self.tx_type_soft_entry_cap),
+            "lighter_budget.tx_type_soft_entry_cap must be in 1..={}",
+            LighterStandardBudget::TX_TYPE_HARD_CAP_PER_MIN
+        );
+        ensure!(
+            self.cooldown_ms_on_rate_limit >= LighterStandardBudget::MIN_COOLDOWN_MS,
+            "lighter_budget.cooldown_ms_on_rate_limit must be >= {}ms",
+            LighterStandardBudget::MIN_COOLDOWN_MS
+        );
+        ensure!(
+            self.max_consecutive_rate_limits_before_halt > 0,
+            "lighter_budget.max_consecutive_rate_limits_before_halt must be > 0"
+        );
+        Ok(())
+    }
+}
+
+/// Entropy (`io:` Hyperliquid HIP-3) sliding order budget + IP token bucket config.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EntropyBudgetConfig {
+    pub order_budget: OrderBudgetConfig,
+    pub ip_bucket_capacity: u32,
+    pub ip_bucket_refill_per_sec: u32,
+    pub ip_cooldown_ms: u64,
+    pub ip_max_consecutive_rate_limits: u32,
+    pub shared_quota_path: Option<PathBuf>,
+}
+
+impl Default for EntropyBudgetConfig {
+    fn default() -> Self {
+        Self {
+            order_budget: OrderBudgetConfig::default(),
+            ip_bucket_capacity: 1_200,
+            ip_bucket_refill_per_sec: 20,
+            ip_cooldown_ms: 10_000,
+            ip_max_consecutive_rate_limits: 5,
+            shared_quota_path: None,
+        }
+    }
+}
+
+impl EntropyBudgetConfig {
+    pub fn validate(&self) -> Result<()> {
+        self.order_budget.validate()?;
+        ensure!(
+            self.ip_bucket_capacity > 0 && self.ip_bucket_refill_per_sec > 0,
+            "entropy_budget IP bucket capacity and refill_per_sec must be > 0"
+        );
+        ensure!(
+            self.ip_cooldown_ms > 0 && self.ip_max_consecutive_rate_limits > 0,
+            "entropy_budget IP cooldown and halt threshold must be > 0"
+        );
+        Ok(())
+    }
+}
+
+/// Optional SHM BBO/Depth feed settings (default `enabled = false`, slots 9 = Entropy, 2 = Lighter).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ShmBookFeedConfig {
+    pub enabled: bool,
+    #[serde(default = "default_bbo_shm_path")]
+    pub bbo_shm_path: String,
+    #[serde(default = "default_depth_shm_path")]
+    pub depth_shm_path: String,
+    pub symbol_id: usize,
+    #[serde(default = "default_entropy_shm_exchange_id")]
+    pub entropy_exchange_id: u8,
+    #[serde(default = "default_lighter_shm_exchange_id")]
+    pub lighter_exchange_id: u8,
+}
+
+impl Default for ShmBookFeedConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bbo_shm_path: default_bbo_shm_path(),
+            depth_shm_path: default_depth_shm_path(),
+            symbol_id: 0,
+            entropy_exchange_id: default_entropy_shm_exchange_id(),
+            lighter_exchange_id: default_lighter_shm_exchange_id(),
+        }
+    }
+}
+
+impl ShmBookFeedConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.symbol_id < NUM_SYMBOLS,
+            "shm_book_feed.symbol_id ({}) must be < {NUM_SYMBOLS}",
+            self.symbol_id
+        );
+        ensure!(
+            usize::from(self.entropy_exchange_id) < NUM_EXCHANGES
+                && usize::from(self.lighter_exchange_id) < NUM_EXCHANGES
+                && self.entropy_exchange_id != self.lighter_exchange_id,
+            "shm_book_feed exchange IDs must be distinct and < {NUM_EXCHANGES}"
+        );
+        if self.enabled {
+            ensure!(
+                !self.bbo_shm_path.trim().is_empty() && !self.depth_shm_path.trim().is_empty(),
+                "shm_book_feed paths must be non-empty when enabled"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Corporate action / split schedule guard configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CorporateActionMonitorConfig {
+    pub enabled: bool,
+    #[serde(default = "default_corp_action_poll_interval_ms")]
+    pub poll_interval_ms: u64,
+    #[serde(default = "default_corp_action_close_hour_utc")]
+    pub close_hour_utc: u32,
+    #[serde(default = "default_corp_action_close_minute_utc")]
+    pub close_minute_utc: u32,
+    pub scheduled_ex_date: Option<String>,
+    pub scheduled_announced_at_ms: Option<i64>,
+    pub fail_closed_on_fetch_error: bool,
+}
+
+impl Default for CorporateActionMonitorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            poll_interval_ms: default_corp_action_poll_interval_ms(),
+            close_hour_utc: default_corp_action_close_hour_utc(),
+            close_minute_utc: default_corp_action_close_minute_utc(),
+            scheduled_ex_date: None,
+            scheduled_announced_at_ms: None,
+            fail_closed_on_fetch_error: false,
+        }
+    }
+}
+
+impl CorporateActionMonitorConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.poll_interval_ms >= 1_000,
+            "corporate_actions.poll_interval_ms must be >= 1000"
+        );
+        ensure!(
+            self.close_hour_utc < 24 && self.close_minute_utc < 60,
+            "corporate_actions close UTC time {:02}:{:02} is invalid",
+            self.close_hour_utc,
+            self.close_minute_utc
+        );
+        if let Some(ref ex_date) = self.scheduled_ex_date {
+            NaiveDate::parse_from_str(ex_date.trim(), "%Y-%m-%d").with_context(|| {
+                format!("corporate_actions.scheduled_ex_date {ex_date:?} must be YYYY-MM-DD")
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn build_static_guard(&self, symbol: &str) -> Option<CorporateActionGuard> {
+        if !self.enabled {
+            return None;
+        }
+        let raw_date = self.scheduled_ex_date.as_deref()?.trim();
+        let ex_date = NaiveDate::parse_from_str(raw_date, "%Y-%m-%d").ok()?;
+        let announced_at_ms = self.scheduled_announced_at_ms.unwrap_or(0);
+        CorporateActionGuard::split_for_ex_date(
+            symbol,
+            announced_at_ms,
+            ex_date,
+            self.close_hour_utc,
+            self.close_minute_utc,
+        )
+    }
+}
+
+/// Complete validated configuration for the `entropy_x_lighter` `SequentialBounded` basis engine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EntropyLighterConfig {
+    pub network: String,
+    #[serde(default = "default_hl_dex")]
+    pub hl_dex: String,
+    pub hl_coin: String,
+    pub lighter_market_id: i64,
+    pub lighter_symbol: String,
+
+    pub execution_mode: SequentialExecutionMode,
+    pub first_leg: SequentialLeg,
+    pub dynamic_leg_switching: bool,
+
+    #[serde(default = "default_true")]
+    pub enforce_roundtrip_fee_gate: bool,
+    #[serde(default = "default_entropy_entry_fee_bps")]
+    pub entropy_entry_fee_bps: f64,
+    #[serde(default = "default_entropy_exit_fee_bps")]
+    pub entropy_exit_fee_bps: f64,
+    pub lighter_entry_fee_bps: f64,
+    pub lighter_exit_fee_bps: f64,
+    pub fee_rebate_bps: f64,
+
+    #[serde(default = "default_entry_bp")]
+    pub entry_bp: f64,
+    pub exit_bp: f64,
+    #[serde(default = "default_max_entry_bp")]
+    pub max_entry_bp: f64,
+    #[serde(default = "default_persist_ms")]
+    pub persist_ms: u64,
+    #[serde(default = "default_true")]
+    pub post_trade_refresh_lock: bool,
+
+    pub clip_usd: f64,
+    pub max_notional_usd: f64,
+    pub canary_max_order_usd: f64,
+    pub canary_max_total_notional_usd: f64,
+    #[serde(default = "default_max_worst_case_residual_usd")]
+    pub max_worst_case_residual_notional_usd: f64,
+
+    pub allocated_capital_usd: f64,
+    pub daily_loss_limit_pct: f64,
+
+    #[serde(default = "default_ladder_floor_frac")]
+    pub ladder_floor_frac: f64,
+    #[serde(default = "default_ladder_scale_bps")]
+    pub ladder_scale_bps: f64,
+    #[serde(default = "default_ladder_convex_power")]
+    pub ladder_convex_power: f64,
+
+    #[serde(default = "default_max_hold_ms")]
+    pub max_hold_ms: u64,
+    #[serde(default = "default_max_book_age_ms")]
+    pub max_entropy_book_age_ms: u64,
+    #[serde(default = "default_max_book_age_ms")]
+    pub max_lighter_book_age_ms: u64,
+    #[serde(default = "default_max_venue_clock_skew_ms")]
+    pub max_venue_clock_skew_ms: u64,
+    #[serde(default = "default_slippage_bps")]
+    pub slippage_bps: f64,
+    #[serde(default = "default_take_fraction")]
+    pub take_fraction: f64,
+
+    #[serde(default = "default_true")]
+    pub require_hl_growth_mode: bool,
+    #[serde(default = "default_max_deployer_fee_scale")]
+    pub max_hl_deployer_fee_scale: f64,
+    #[serde(default = "default_true")]
+    pub require_isolated_lighter_address: bool,
+    #[serde(default = "default_max_oracle_divergence_bps")]
+    pub max_oracle_divergence_bps: f64,
+    #[serde(default = "default_max_oracle_age_ms")]
+    pub max_oracle_age_ms: u64,
+    #[serde(default = "default_true")]
+    pub require_reference_oracle_for_entry: bool,
+
+    #[serde(default = "default_poll_interval_ms")]
+    pub poll_interval_ms: u64,
+    #[serde(default = "default_account_refresh_interval_ms")]
+    pub account_refresh_interval_ms: u64,
+
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    pub live_enabled: bool,
+
+    pub journal_path: PathBuf,
+    pub daily_loss_state_path: PathBuf,
+    pub is_telemetry_path: Option<PathBuf>,
+
+    pub session_bands: SessionBandsConfig,
+    pub orphan_unwind: SequentialOrphanUnwindConfig,
+    pub lighter_budget: LighterBudgetConfig,
+    pub entropy_budget: EntropyBudgetConfig,
+    pub tail_risk: TailRiskConfig,
+    pub adl_delta_breaker: AdlDeltaBreakerConfig,
+    pub residual_policy: ResidualRecoveryPolicy,
+    pub kalman_basis: Option<KalmanBasisConfig>,
+    pub funding_settlement: FundingSettlementConfig,
+    pub multi_oracle: Option<MultiOraclePolicy>,
+    pub latency_budget: LatencyBudgetConfig,
+    pub spread_cost_entry_coeff: f64,
+    pub slow_band_enabled: bool,
+    pub slow_band: SlowBandConfig,
+    pub shm_book_feed: ShmBookFeedConfig,
+    pub corporate_actions: CorporateActionMonitorConfig,
+}
+
+impl Default for EntropyLighterConfig {
+    fn default() -> Self {
+        Self {
+            network: "mainnet".to_owned(),
+            hl_dex: default_hl_dex(),
+            hl_coin: "io:NVDA".to_owned(),
+            lighter_market_id: 0,
+            lighter_symbol: "NVDA".to_owned(),
+            execution_mode: SequentialExecutionMode::SequentialBounded,
+            first_leg: SequentialLeg::Entropy,
+            dynamic_leg_switching: false,
+            enforce_roundtrip_fee_gate: true,
+            entropy_entry_fee_bps: default_entropy_entry_fee_bps(),
+            entropy_exit_fee_bps: default_entropy_exit_fee_bps(),
+            lighter_entry_fee_bps: 0.0,
+            lighter_exit_fee_bps: 0.0,
+            fee_rebate_bps: 0.0,
+            entry_bp: default_entry_bp(),
+            exit_bp: 0.0,
+            max_entry_bp: default_max_entry_bp(),
+            persist_ms: default_persist_ms(),
+            post_trade_refresh_lock: true,
+            clip_usd: 50.0,
+            max_notional_usd: 100.0,
+            canary_max_order_usd: 50.0,
+            canary_max_total_notional_usd: 100.0,
+            max_worst_case_residual_notional_usd: default_max_worst_case_residual_usd(),
+            allocated_capital_usd: 500.0,
+            daily_loss_limit_pct: 0.05,
+            ladder_floor_frac: default_ladder_floor_frac(),
+            ladder_scale_bps: default_ladder_scale_bps(),
+            ladder_convex_power: default_ladder_convex_power(),
+            max_hold_ms: default_max_hold_ms(),
+            max_entropy_book_age_ms: default_max_book_age_ms(),
+            max_lighter_book_age_ms: default_max_book_age_ms(),
+            max_venue_clock_skew_ms: default_max_venue_clock_skew_ms(),
+            slippage_bps: default_slippage_bps(),
+            take_fraction: default_take_fraction(),
+            require_hl_growth_mode: true,
+            max_hl_deployer_fee_scale: default_max_deployer_fee_scale(),
+            require_isolated_lighter_address: true,
+            max_oracle_divergence_bps: default_max_oracle_divergence_bps(),
+            max_oracle_age_ms: default_max_oracle_age_ms(),
+            require_reference_oracle_for_entry: true,
+            poll_interval_ms: default_poll_interval_ms(),
+            account_refresh_interval_ms: default_account_refresh_interval_ms(),
+            dry_run: true,
+            live_enabled: false,
+            journal_path: PathBuf::from("state/entropy_lighter_basis_journal.ndjson"),
+            daily_loss_state_path: PathBuf::from("state/entropy_lighter_basis_daily_loss.json"),
+            is_telemetry_path: Some(PathBuf::from("state/entropy_lighter_basis_is.ndjson")),
+            session_bands: SessionBandsConfig::default(),
+            orphan_unwind: SequentialOrphanUnwindConfig::default(),
+            lighter_budget: LighterBudgetConfig::default(),
+            entropy_budget: EntropyBudgetConfig::default(),
+            tail_risk: TailRiskConfig::default(),
+            adl_delta_breaker: AdlDeltaBreakerConfig::default(),
+            residual_policy: ResidualRecoveryPolicy::PreferReduceOnlySurvivingLeg,
+            kalman_basis: None,
+            funding_settlement: FundingSettlementConfig::default(),
+            multi_oracle: None,
+            latency_budget: LatencyBudgetConfig::default(),
+            spread_cost_entry_coeff: 0.0,
+            slow_band_enabled: false,
+            slow_band: SlowBandConfig::default(),
+            shm_book_feed: ShmBookFeedConfig::default(),
+            corporate_actions: CorporateActionMonitorConfig::default(),
+        }
+    }
+}
+
+impl EntropyLighterConfig {
+    #[inline]
+    pub fn total_roundtrip_fee_bps(&self) -> f64 {
+        self.entropy_entry_fee_bps
+            + self.entropy_exit_fee_bps
+            + self.lighter_entry_fee_bps
+            + self.lighter_exit_fee_bps
+    }
+
+    pub fn to_basis_core_config(&self) -> BasisCoreConfig {
+        let base_entry_bp = if self.session_bands.enabled {
+            self.entry_bp
+                .min(self.session_bands.us_rth.entry_bp)
+                .min(self.session_bands.non_rth.entry_bp)
+        } else {
+            self.entry_bp
+        };
+        let base_max_entry_bp = if self.session_bands.enabled {
+            self.max_entry_bp
+                .max(self.session_bands.us_rth.max_entry_bp)
+                .max(self.session_bands.non_rth.max_entry_bp)
+        } else {
+            self.max_entry_bp
+        };
+        BasisCoreConfig {
+            primary_venue_id: "entropy".to_owned(),
+            hedge_venue_id: "lighter".to_owned(),
+            entry_bp: base_entry_bp,
+            exit_bp: self.exit_bp,
+            max_entry_bp: base_max_entry_bp,
+            persist_ms: self.persist_ms,
+            post_trade_refresh_lock: self.post_trade_refresh_lock,
+            clip_usd: self.clip_usd,
+            max_notional_usd: self.max_notional_usd,
+            max_order_usd: self.canary_max_order_usd,
+            max_total_notional_usd: self.canary_max_total_notional_usd,
+            ladder_floor_frac: self.ladder_floor_frac,
+            ladder_scale_bps: self.ladder_scale_bps,
+            ladder_convex_power: self.ladder_convex_power,
+            max_hold_ms: self.max_hold_ms,
+            max_primary_book_age_ms: self.max_entropy_book_age_ms,
+            max_hedge_book_age_ms: self.max_lighter_book_age_ms,
+            max_venue_clock_skew_ms: self.max_venue_clock_skew_ms,
+            slippage_bps: self.slippage_bps,
+            max_oracle_divergence_bps: self.max_oracle_divergence_bps,
+            require_reference_oracle_for_entry: self.require_reference_oracle_for_entry,
+            residual_policy: self.residual_policy,
+            adl_delta_breaker: self.adl_delta_breaker,
+            kalman_basis: self.kalman_basis,
+            funding_settlement: self.funding_settlement,
+            multi_oracle: self.multi_oracle,
+            latency_budget: self.latency_budget,
+            spread_cost_entry_coeff: self.spread_cost_entry_coeff,
+            primary_entry_fee_bps: self.entropy_entry_fee_bps,
+            primary_exit_fee_bps: self.entropy_exit_fee_bps,
+            hedge_entry_fee_bps: self.lighter_entry_fee_bps,
+            hedge_exit_fee_bps: self.lighter_exit_fee_bps,
+            fee_rebate_bps: self.fee_rebate_bps,
+            take_fraction: self.take_fraction,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            matches!(self.network.as_str(), "mainnet" | "testnet"),
+            "network must be mainnet or testnet"
+        );
+        ensure!(
+            self.hl_dex == "io",
+            "hl_dex must be 'io' (Entropy HIP-3); got '{}'",
+            self.hl_dex
+        );
+        let expected_prefix = format!("{}:", self.hl_dex);
+        ensure!(
+            self.hl_coin.starts_with(&expected_prefix)
+                && self.hl_coin.len() > expected_prefix.len(),
+            "hl_coin '{}' must start with '{}'",
+            self.hl_coin,
+            expected_prefix
+        );
+        ensure!(
+            crate::exchanges::lighter::valid_market_id(self.lighter_market_id),
+            "invalid lighter_market_id {}",
+            self.lighter_market_id
+        );
+        ensure!(
+            !self.lighter_symbol.trim().is_empty(),
+            "lighter_symbol must be non-empty"
+        );
+
+        // Explicit rejection of dynamic leg switching.
+        ensure!(
+            self.execution_mode == SequentialExecutionMode::SequentialBounded
+                && !self.dynamic_leg_switching,
+            "dynamic leg switching is forbidden; execution_mode must be sequential_bounded with dynamic_leg_switching = false"
+        );
+
+        // Mandatory 4-leg roundtrip_fee gate.
+        ensure!(
+            self.enforce_roundtrip_fee_gate,
+            "enforce_roundtrip_fee_gate is mandatory and cannot be disabled"
+        );
+        ensure!(
+            self.entropy_entry_fee_bps.is_finite()
+                && self.entropy_exit_fee_bps.is_finite()
+                && self.lighter_entry_fee_bps.is_finite()
+                && self.lighter_exit_fee_bps.is_finite()
+                && self.entropy_entry_fee_bps >= 0.0
+                && self.entropy_exit_fee_bps >= 0.0
+                && self.lighter_entry_fee_bps >= 0.0
+                && self.lighter_exit_fee_bps >= 0.0,
+            "4-leg fee rates must be finite and >= 0"
+        );
+        ensure!(
+            self.fee_rebate_bps.is_finite() && self.fee_rebate_bps == 0.0,
+            "fee_rebate_bps must be 0.0 under zero-rebate accounting"
+        );
+
+        ensure!(
+            self.clip_usd.is_finite()
+                && self.max_notional_usd.is_finite()
+                && self.clip_usd >= DEFAULT_HL_MIN_ORDER_NOTIONAL_USD
+                && self.max_notional_usd >= self.clip_usd,
+            "require {DEFAULT_HL_MIN_ORDER_NOTIONAL_USD:.1} <= clip_usd <= max_notional_usd"
+        );
+        ensure!(
+            self.canary_max_order_usd.is_finite()
+                && self.canary_max_total_notional_usd.is_finite()
+                && self.canary_max_order_usd >= DEFAULT_HL_MIN_ORDER_NOTIONAL_USD
+                && self.canary_max_total_notional_usd >= self.canary_max_order_usd,
+            "invalid canary order/notional caps"
+        );
+        ensure!(
+            self.max_worst_case_residual_notional_usd.is_finite()
+                && self.max_worst_case_residual_notional_usd > 0.0
+                && self.max_worst_case_residual_notional_usd <= 5_000.0,
+            "max_worst_case_residual_notional_usd must be finite and in (0, 5000]"
+        );
+        ensure!(
+            self.allocated_capital_usd.is_finite()
+                && self.allocated_capital_usd > 0.0
+                && self.daily_loss_limit_pct.is_finite()
+                && self.daily_loss_limit_pct > 0.0
+                && self.daily_loss_limit_pct < 1.0,
+            "invalid allocated_capital_usd or daily_loss_limit_pct"
+        );
+        ensure!(
+            self.poll_interval_ms >= 20
+                && self.account_refresh_interval_ms >= self.poll_interval_ms
+                && self.max_oracle_age_ms >= self.poll_interval_ms,
+            "invalid polling or oracle age intervals"
+        );
+        ensure!(
+            self.max_hl_deployer_fee_scale.is_finite() && self.max_hl_deployer_fee_scale >= 0.0,
+            "max_hl_deployer_fee_scale must be finite and >= 0"
+        );
+        ensure!(
+            !self.journal_path.as_os_str().is_empty()
+                && !self.daily_loss_state_path.as_os_str().is_empty(),
+            "journal_path and daily_loss_state_path must be non-empty"
+        );
+
+        self.session_bands.validate()?;
+        self.orphan_unwind.validate()?;
+        self.lighter_budget.validate()?;
+        self.entropy_budget.validate()?;
+        self.tail_risk.validate()?;
+        self.adl_delta_breaker.validate()?;
+        self.shm_book_feed.validate()?;
+        self.corporate_actions.validate()?;
+        self.to_basis_core_config().validate()?;
+        Ok(())
+    }
+
+    /// Strict fail-closed live canary gate (`HOLD` unless all caps and flags pass).
+    pub fn validate_canary_live(&self) -> Result<()> {
+        self.validate()?;
+        ensure!(
+            !self.dry_run && self.live_enabled,
+            "refusing live canary: requires dry_run = false AND live_enabled = true"
+        );
+        ensure!(
+            self.clip_usd <= self.canary_max_order_usd,
+            "clip_usd (${:.2}) exceeds canary_max_order_usd (${:.2})",
+            self.clip_usd,
+            self.canary_max_order_usd
+        );
+        ensure!(
+            self.max_notional_usd <= self.canary_max_total_notional_usd,
+            "max_notional_usd (${:.2}) exceeds canary_max_total_notional_usd (${:.2})",
+            self.max_notional_usd,
+            self.canary_max_total_notional_usd
+        );
+        Ok(())
+    }
+}
+
+/// Lot, tick, and notional constraints for `Entropy` (`io:`) + `Lighter` Core.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SequentialLegConstraints {
+    pub entropy_sz_decimals: u32,
+    pub entropy_min_order_notional_usd: f64,
+    pub lighter_size_decimals: u8,
+    pub lighter_price_decimals: u8,
+    pub lighter_min_order_notional_usd: f64,
+}
+
+impl Default for SequentialLegConstraints {
+    fn default() -> Self {
+        Self {
+            entropy_sz_decimals: 2,
+            entropy_min_order_notional_usd: DEFAULT_HL_MIN_ORDER_NOTIONAL_USD,
+            lighter_size_decimals: 2,
+            lighter_price_decimals: 2,
+            lighter_min_order_notional_usd: DEFAULT_LIGHTER_MIN_ORDER_NOTIONAL_USD,
+        }
+    }
+}
+
+impl SequentialLegConstraints {
+    pub fn from_markets(
+        hl_asset: &HlPerpAsset,
+        lighter_size_decimals: u8,
+        lighter_price_decimals: u8,
+    ) -> Result<Self> {
+        ensure!(
+            hl_asset.sz_decimals <= 6,
+            "unsupported HL sz_decimals {}",
+            hl_asset.sz_decimals
+        );
+        ensure!(
+            lighter_size_decimals <= 12 && lighter_price_decimals <= 12,
+            "unsupported Lighter decimals ({lighter_size_decimals}, {lighter_price_decimals})"
+        );
+        Ok(Self {
+            entropy_sz_decimals: hl_asset.sz_decimals,
+            entropy_min_order_notional_usd: DEFAULT_HL_MIN_ORDER_NOTIONAL_USD,
+            lighter_size_decimals,
+            lighter_price_decimals,
+            lighter_min_order_notional_usd: DEFAULT_LIGHTER_MIN_ORDER_NOTIONAL_USD,
+        })
+    }
+
+    #[inline]
+    pub fn entropy_step_size(&self) -> Decimal {
+        Decimal::new(1, self.entropy_sz_decimals).normalize()
+    }
+
+    #[inline]
+    pub fn lighter_step_size(&self) -> Decimal {
+        Decimal::new(1, u32::from(self.lighter_size_decimals)).normalize()
+    }
+
+    #[inline]
+    pub fn lighter_tick_size(&self) -> Decimal {
+        Decimal::new(1, u32::from(self.lighter_price_decimals)).normalize()
+    }
+
+    pub fn step_for(&self, leg: SequentialLeg) -> Decimal {
+        match leg {
+            SequentialLeg::Entropy => self.entropy_step_size(),
+            SequentialLeg::Lighter => self.lighter_step_size(),
+        }
+    }
+
+    pub fn min_notional_for(&self, leg: SequentialLeg) -> f64 {
+        match leg {
+            SequentialLeg::Entropy => self.entropy_min_order_notional_usd,
+            SequentialLeg::Lighter => self.lighter_min_order_notional_usd,
+        }
+    }
+
+    pub fn to_basis_leg_constraints(&self) -> BasisLegConstraints {
+        let e_step = self.entropy_step_size();
+        let l_step = self.lighter_step_size();
+        BasisLegConstraints {
+            primary_step_size: e_step,
+            primary_min_order_size: e_step,
+            primary_min_order_notional_usd: self.entropy_min_order_notional_usd,
+            hedge_step_size: l_step,
+            hedge_min_order_size: l_step,
+            hedge_min_order_notional_usd: self.lighter_min_order_notional_usd,
+        }
+    }
+
+    pub fn quantize_shared(&self, raw_qty: Decimal) -> Result<Decimal> {
+        quantize_shared_step_qty(raw_qty, self.entropy_step_size(), self.lighter_step_size())
+    }
+
+    pub fn quantize_leg_qty(&self, leg: SequentialLeg, raw_qty: Decimal) -> Result<Decimal> {
+        quantize_step_qty(raw_qty, self.step_for(leg))
+    }
+
+    pub fn quantize_lighter_price(&self, raw_price: Decimal, is_buy: bool) -> Result<Decimal> {
+        ensure!(raw_price > Decimal::ZERO, "Lighter price must be > 0");
+        let tick = self.lighter_tick_size();
+        let strategy = if is_buy {
+            RoundingStrategy::ToNegativeInfinity
+        } else {
+            RoundingStrategy::ToPositiveInfinity
+        };
+        let ticks = (raw_price / tick).round_dp_with_strategy(0, strategy);
+        ensure!(
+            ticks > Decimal::ZERO,
+            "quantized Lighter price non-positive"
+        );
+        Ok((ticks * tick).normalize())
+    }
+}
+
+/// Runtime `growthMode` / `deployerFeeScale` policy evaluation result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeEntropyMarketStatus {
+    Normal,
+    ReduceOnly { reason: String },
+    HaltAndFlatten { reason: String },
+}
+
+/// Preflight validation for Entropy (`io:`) HIP-3 market metadata (`growthMode == "enabled"` and
+/// `deployerFeeScale <= max_hl_deployer_fee_scale`).
+pub fn validate_entropy_market_preflight(
+    market: &HlPerpMarket,
+    cfg: &EntropyLighterConfig,
+) -> Result<()> {
+    let fee_scale = market
+        .asset
+        .deployer_fee_scale
+        .as_deref()
+        .map(|raw| {
+            raw.trim().parse::<f64>().with_context(|| {
+                format!(
+                    "invalid deployer_fee_scale '{raw}' for '{}'",
+                    market.asset.name
+                )
+            })
+        })
+        .transpose()?;
+    let meta = VenueMarketMetadata {
+        venue_id: "entropy".to_owned(),
+        symbol: market.asset.name.clone(),
+        is_delisted: market.asset.is_delisted,
+        fee_discount_mode: market.asset.growth_mode.clone(),
+        fee_scale,
+        oracle_price: Some(market.oracle_price),
+    };
+    let policy = VenuePreflightPolicy {
+        require_fee_discount_mode: cfg.require_hl_growth_mode.then(|| "enabled".to_owned()),
+        max_fee_scale: cfg.max_hl_deployer_fee_scale,
+    };
+    validate_venue_market_preflight(&meta, &policy)
+}
+
+/// Evaluate runtime `growthMode` / `deployerFeeScale` / delisting state fail-closed.
+pub fn evaluate_runtime_entropy_market_policy(
+    market: Option<&HlPerpMarket>,
+    cfg: &EntropyLighterConfig,
+) -> RuntimeEntropyMarketStatus {
+    let Some(m) = market else {
+        return RuntimeEntropyMarketStatus::ReduceOnly {
+            reason: format!(
+                "missing runtime Entropy market metadata for {}",
+                cfg.hl_coin
+            ),
+        };
+    };
+    if m.asset.is_delisted {
+        return RuntimeEntropyMarketStatus::HaltAndFlatten {
+            reason: format!("Entropy market {} is delisted at runtime", cfg.hl_coin),
+        };
+    }
+    match validate_entropy_market_preflight(m, cfg) {
+        Ok(()) => RuntimeEntropyMarketStatus::Normal,
+        Err(err) => RuntimeEntropyMarketStatus::ReduceOnly {
+            reason: format!("{err:#}"),
+        },
+    }
+}
+
+/// Verify audited Lighter Core Standard (`0/0 bps`, `40/40/60`) & Hyperliquid base capability presence.
+pub fn verified_venue_capabilities() -> Result<(VenueExecutionCapability, VenueExecutionCapability)>
+{
+    let caps = audited_execution_capabilities();
+    let lighter = caps
+        .iter()
+        .find(|c| c.venue_id == "lighter" && c.tier == "standard")
+        .cloned()
+        .context("missing audited Lighter Core standard capability")?;
+    let hl = caps
+        .iter()
+        .find(|c| c.venue_id == "hyperliquid" && c.tier == "base")
+        .cloned()
+        .context("missing audited Hyperliquid base capability")?;
+    Ok((lighter, hl))
+}
+
+/// Wave A [`MultiBucketOrderBudget`] governor wiring Entropy (`SlidingWindow` + `IpReadBucketGuard`)
+/// and Lighter Core Standard (`LighterStandardBudget` with `40/60s` per-[`LighterTxType`] + `60 REST/60s`
+/// + optional L1-wide [`SharedQuotaBacking`]).
+#[derive(Debug, Clone)]
+pub struct SequentialOrderBudget {
+    multi: MultiBucketOrderBudget,
+}
+
+impl SequentialOrderBudget {
+    pub const ENTROPY_ORDERS_POOL: &'static str = "entropy_orders";
+    pub const ENTROPY_IP_POOL: &'static str = "entropy_ip";
+    pub const LIGHTER_STANDARD_POOL: &'static str = "lighter_standard";
+
+    pub fn new(cfg: &EntropyLighterConfig) -> Result<Self> {
+        cfg.entropy_budget.validate()?;
+        cfg.lighter_budget.validate()?;
+
+        let mut entropy_orders = VenueOrderBudget::new(cfg.entropy_budget.order_budget)?;
+        if let Some(path) = &cfg.entropy_budget.shared_quota_path {
+            let backing = SharedQuotaBacking::open(path, DEFAULT_SHARED_QUOTA_CAPACITY)?;
+            entropy_orders = entropy_orders.with_shared_backing(backing);
+        }
+
+        let entropy_ip = IpReadBucketGuard::new(
+            cfg.entropy_budget.ip_bucket_capacity,
+            cfg.entropy_budget.ip_bucket_refill_per_sec,
+            cfg.entropy_budget.ip_cooldown_ms,
+            cfg.entropy_budget.ip_max_consecutive_rate_limits,
+        )?;
+
+        let mut lighter = LighterStandardBudget::new(
+            cfg.lighter_budget.soft_entry_cap_rest,
+            cfg.lighter_budget.cooldown_ms_on_rate_limit,
+            cfg.lighter_budget.max_consecutive_rate_limits_before_halt,
+        )?
+        .with_tx_type_soft_cap(cfg.lighter_budget.tx_type_soft_entry_cap)?;
+
+        if let Some(dir) = &cfg.lighter_budget.shared_quota_dir {
+            let rest_backing = SharedQuotaBacking::open(
+                dir.join("lighter_rest.qta"),
+                DEFAULT_SHARED_QUOTA_CAPACITY,
+            )?;
+            let create_backing = SharedQuotaBacking::open(
+                dir.join("lighter_create.qta"),
+                DEFAULT_SHARED_QUOTA_CAPACITY,
+            )?;
+            let cancel_backing = SharedQuotaBacking::open(
+                dir.join("lighter_cancel.qta"),
+                DEFAULT_SHARED_QUOTA_CAPACITY,
+            )?;
+            let modify_backing = SharedQuotaBacking::open(
+                dir.join("lighter_modify.qta"),
+                DEFAULT_SHARED_QUOTA_CAPACITY,
+            )?;
+            lighter = lighter
+                .with_shared_backing(rest_backing)
+                .with_shared_tx_backing(LighterTxType::CreateOrder, create_backing)
+                .with_shared_tx_backing(LighterTxType::CancelOrder, cancel_backing)
+                .with_shared_tx_backing(LighterTxType::ModifyOrder, modify_backing);
+        }
+
+        let multi = MultiBucketOrderBudget::new()
+            .with_pool(
+                Self::ENTROPY_ORDERS_POOL,
+                BudgetPool::SlidingWindow(entropy_orders),
+            )
+            .with_pool(Self::ENTROPY_IP_POOL, BudgetPool::TokenBucket(entropy_ip))
+            .with_pool(
+                Self::LIGHTER_STANDARD_POOL,
+                BudgetPool::LighterStandard(lighter),
+            );
+
+        Ok(Self { multi })
+    }
+
+    pub fn multi(&self) -> &MultiBucketOrderBudget {
+        &self.multi
+    }
+
+    pub fn is_any_halted(&self) -> bool {
+        self.multi.is_any_halted()
+    }
+
+    pub fn admit_entropy(
+        &mut self,
+        now_ms: u64,
+        class: OrderIntentClass,
+        order_weight: u32,
+    ) -> BudgetDecision {
+        let pairs = [
+            LinkedLimitWeightPair::new(Self::ENTROPY_ORDERS_POOL, order_weight),
+            LinkedLimitWeightPair::unit(Self::ENTROPY_IP_POOL),
+        ];
+        self.multi.admit_linked(now_ms, class, &pairs)
+    }
+
+    pub fn record_entropy_dispatch(&mut self, now_ms: u64, order_weight: u32) {
+        let pairs = [
+            LinkedLimitWeightPair::new(Self::ENTROPY_ORDERS_POOL, order_weight),
+            LinkedLimitWeightPair::unit(Self::ENTROPY_IP_POOL),
+        ];
+        self.multi.record_linked_dispatch(now_ms, &pairs);
+    }
+
+    pub fn admit_lighter_tx(
+        &mut self,
+        now_ms: u64,
+        class: OrderIntentClass,
+        tx_type: LighterTxType,
+        tx_count: u32,
+    ) -> BudgetDecision {
+        match self.multi.pool_mut(Self::LIGHTER_STANDARD_POOL) {
+            Some(BudgetPool::LighterStandard(l)) => l.admit_tx(now_ms, class, tx_type, tx_count),
+            _ => BudgetDecision::BlockedHalted {
+                consecutive_rate_limits: 0,
+            },
+        }
+    }
+
+    pub fn record_lighter_tx_dispatch(
+        &mut self,
+        now_ms: u64,
+        tx_type: LighterTxType,
+        tx_count: u32,
+    ) {
+        if let Some(BudgetPool::LighterStandard(l)) =
+            self.multi.pool_mut(Self::LIGHTER_STANDARD_POOL)
+        {
+            l.record_tx_dispatch(now_ms, tx_type, tx_count);
+        }
+    }
+
+    pub fn admit_lighter_rest(
+        &mut self,
+        now_ms: u64,
+        class: OrderIntentClass,
+        weight: u32,
+    ) -> BudgetDecision {
+        let pairs = [LinkedLimitWeightPair::new(
+            Self::LIGHTER_STANDARD_POOL,
+            weight,
+        )];
+        self.multi.admit_linked(now_ms, class, &pairs)
+    }
+
+    pub fn record_lighter_rest_dispatch(&mut self, now_ms: u64, weight: u32) {
+        let pairs = [LinkedLimitWeightPair::new(
+            Self::LIGHTER_STANDARD_POOL,
+            weight,
+        )];
+        self.multi.record_linked_dispatch(now_ms, &pairs);
+    }
+
+    pub fn record_rate_limit(
+        &mut self,
+        leg: SequentialLeg,
+        now_ms: u64,
+        retry_after_ms: Option<u64>,
+    ) -> bool {
+        let pool_id = match leg {
+            SequentialLeg::Entropy => Self::ENTROPY_ORDERS_POOL,
+            SequentialLeg::Lighter => Self::LIGHTER_STANDARD_POOL,
+        };
+        self.multi
+            .record_rate_limit(now_ms, pool_id, retry_after_ms)
+            .unwrap_or(true)
+    }
+
+    pub fn record_success(&mut self, leg: SequentialLeg) {
+        let pool_id = match leg {
+            SequentialLeg::Entropy => Self::ENTROPY_ORDERS_POOL,
+            SequentialLeg::Lighter => Self::LIGHTER_STANDARD_POOL,
+        };
+        let _ = self.multi.record_success(pool_id);
+    }
+
+    pub fn lighter_used_tx_weight(&mut self, now_ms: u64, tx_type: LighterTxType) -> u32 {
+        match self.multi.pool_mut(Self::LIGHTER_STANDARD_POOL) {
+            Some(BudgetPool::LighterStandard(l)) => l.used_tx_weight(now_ms, tx_type),
+            _ => 0,
+        }
+    }
+}
+
+/// Terminal outcome for Perold/Kissell Implementation Shortfall (IS) attribution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShortfallOutcome {
+    PairedFilled,
+    RecoveredWithinBound,
+    OrphanUnwound,
+    Leg1Unfilled,
+}
+
+/// Perold/Kissell Implementation Shortfall (IS) structured attribution record per intent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImplementationShortfallRecord {
+    pub intent_id: String,
+    pub ts_ms: u64,
+    pub first_leg: SequentialLeg,
+    pub hedge_leg: SequentialLeg,
+    pub direction_entropy_buy: bool,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub target_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub filled_leg1_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub filled_leg2_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub unwind_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub decision_leg1_px: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub arrival_leg1_px: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub fill_leg1_px: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub decision_leg2_px: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub fill_leg2_px: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub unwind_px: Decimal,
+    pub expected_edge_bps: f64,
+    pub signal_to_arrival_bps: f64,
+    pub leg1_slip_bps: f64,
+    pub leg2_hedge_slip_bps: f64,
+    pub orphan_unwind_cost_bps: f64,
+    pub explicit_fees_bps: f64,
+    pub funding_net_bps: f64,
+    pub total_shortfall_bps: f64,
+    pub total_shortfall_usd: f64,
+    pub outcome: ShortfallOutcome,
+}
+
+impl ImplementationShortfallRecord {
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute(
+        intent_id: impl Into<String>,
+        ts_ms: u64,
+        first_leg: SequentialLeg,
+        direction_entropy_buy: bool,
+        first_leg_is_buy: bool,
+        target_qty: Decimal,
+        filled_leg1_qty: Decimal,
+        filled_leg2_qty: Decimal,
+        unwind_qty: Decimal,
+        decision_leg1_px: Decimal,
+        arrival_leg1_px: Decimal,
+        fill_leg1_px: Decimal,
+        decision_leg2_px: Decimal,
+        fill_leg2_px: Decimal,
+        unwind_px: Decimal,
+        expected_edge_bps: f64,
+        explicit_fees_usd: f64,
+        funding_net_bps: f64,
+        outcome: ShortfallOutcome,
+    ) -> Self {
+        let sign1 = if first_leg_is_buy { 1.0 } else { -1.0 };
+        let sign2 = -sign1;
+        let d1 = decision_leg1_px.to_f64().unwrap_or(0.0);
+        let a1 = arrival_leg1_px.to_f64().unwrap_or(d1);
+        let f1 = fill_leg1_px.to_f64().unwrap_or(a1);
+        let d2 = decision_leg2_px.to_f64().unwrap_or(0.0);
+        let f2 = fill_leg2_px.to_f64().unwrap_or(d2);
+        let uw = unwind_px.to_f64().unwrap_or(f1);
+
+        let signal_to_arrival_bps = if d1 > 0.0 && a1 > 0.0 {
+            sign1 * ((a1 - d1) / d1) * 10_000.0
+        } else {
+            0.0
+        };
+        let leg1_slip_bps = if a1 > 0.0 && f1 > 0.0 && filled_leg1_qty > Decimal::ZERO {
+            sign1 * ((f1 - a1) / a1) * 10_000.0
+        } else {
+            0.0
+        };
+        let leg2_hedge_slip_bps = if d2 > 0.0 && f2 > 0.0 && filled_leg2_qty > Decimal::ZERO {
+            sign2 * ((f2 - d2) / d2) * 10_000.0
+        } else {
+            0.0
+        };
+        let orphan_unwind_cost_bps = if f1 > 0.0 && uw > 0.0 && unwind_qty > Decimal::ZERO {
+            // Unwinding first leg against fill_leg1_px: adverse move + spread is positive shortfall.
+            sign1 * ((f1 - uw) / f1) * 10_000.0
+        } else {
+            0.0
+        };
+
+        let ref_notional_usd = {
+            let q = filled_leg1_qty.max(target_qty).to_f64().unwrap_or(0.0);
+            let px = f1.max(d1);
+            q * px
+        };
+        let explicit_fees_bps = if ref_notional_usd > 0.0 && explicit_fees_usd.is_finite() {
+            (explicit_fees_usd / ref_notional_usd) * 10_000.0
+        } else {
+            0.0
+        };
+
+        let total_shortfall_bps = signal_to_arrival_bps
+            + leg1_slip_bps
+            + leg2_hedge_slip_bps
+            + orphan_unwind_cost_bps
+            + explicit_fees_bps
+            - funding_net_bps;
+        let total_shortfall_usd = ref_notional_usd * (total_shortfall_bps / 10_000.0);
+
+        Self {
+            intent_id: intent_id.into(),
+            ts_ms,
+            first_leg,
+            hedge_leg: first_leg.other(),
+            direction_entropy_buy,
+            target_qty,
+            filled_leg1_qty,
+            filled_leg2_qty,
+            unwind_qty,
+            decision_leg1_px,
+            arrival_leg1_px,
+            fill_leg1_px,
+            decision_leg2_px,
+            fill_leg2_px,
+            unwind_px,
+            expected_edge_bps,
+            signal_to_arrival_bps,
+            leg1_slip_bps,
+            leg2_hedge_slip_bps,
+            orphan_unwind_cost_bps,
+            explicit_fees_bps,
+            funding_net_bps,
+            total_shortfall_bps,
+            total_shortfall_usd,
+            outcome,
+        }
+    }
+
+    pub fn to_log_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| {
+            format!(
+                "{{\"intent_id\":\"{}\",\"total_shortfall_bps\":{:.4}}}",
+                self.intent_id, self.total_shortfall_bps
+            )
+        })
+    }
+}
+
+/// Active Leg 1 awaiting authoritative fill confirmation prior to Leg 2 dispatch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Leg1Pending {
+    pub intent_id: String,
+    pub leg: SequentialLeg,
+    pub client_id: String,
+    pub is_entry: bool,
+    pub is_exit: bool,
+    pub direction_entropy_buy: bool,
+    pub first_leg_is_buy: bool,
+    pub requested_qty: Decimal,
+    pub limit_price: Decimal,
+    pub paired_leg2_limit_px: Decimal,
+    pub decision_leg1_px: Decimal,
+    pub decision_leg2_px: Decimal,
+    pub expected_edge_bps: f64,
+    pub dispatched_at_ms: u64,
+}
+
+/// Active Leg 2 hedge dispatched strictly AFTER Leg 1 confirmed fill quantity.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Leg2Pending {
+    pub intent_id: String,
+    pub leg1: SequentialLeg,
+    pub leg2: SequentialLeg,
+    pub leg2_client_id: String,
+    pub is_entry: bool,
+    pub is_exit: bool,
+    pub direction_entropy_buy: bool,
+    pub leg1_is_buy: bool,
+    pub leg1_filled_qty: Decimal,
+    pub leg1_avg_px: Decimal,
+    pub leg1_fee_usd: f64,
+    pub leg2_target_qty: Decimal,
+    pub leg2_is_buy: bool,
+    pub leg2_limit_px: Decimal,
+    pub decision_leg1_px: Decimal,
+    pub decision_leg2_px: Decimal,
+    pub expected_edge_bps: f64,
+    pub leg1_filled_at_ms: u64,
+    pub leg2_dispatched_at_ms: u64,
+}
+
+/// Active single-leg orphan awaiting bounded protective unwind within `100 ms`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrphanPending {
+    pub intent_id: String,
+    pub orphan_leg: SequentialLeg,
+    pub orphan_is_buy: bool,
+    pub direction_entropy_buy: bool,
+    pub orphan_qty: Decimal,
+    pub leg1_avg_px: Decimal,
+    pub leg1_fee_usd: f64,
+    pub decision_leg1_px: Decimal,
+    pub decision_leg2_px: Decimal,
+    pub expected_edge_bps: f64,
+    pub orphan_since_ms: u64,
+    pub last_attempt_ms: Option<u64>,
+    pub retries: u32,
+    pub active_unwind_client_id: Option<String>,
+    pub active_unwind_leg: Option<SequentialLeg>,
+}
+
+/// Deterministic `SequentialBounded` state machine phase.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum SequentialState {
+    #[default]
+    Idle,
+    Leg1InFlight(Leg1Pending),
+    Leg2HedgeInFlight(Leg2Pending),
+    OrphanUnwindActive(OrphanPending),
+}
+
+/// Action emitted by [`SequentialBasisEngine`] to the live/shadow execution harness.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SequentialAction {
+    Hold {
+        reason: &'static str,
+    },
+    DispatchLeg1 {
+        intent_id: String,
+        leg: SequentialLeg,
+        client_id: String,
+        is_buy: bool,
+        qty: Decimal,
+        limit_price: Decimal,
+        is_entry: bool,
+        is_exit: bool,
+        reduce_only: bool,
+    },
+    DispatchLeg2 {
+        intent_id: String,
+        leg: SequentialLeg,
+        client_id: String,
+        is_buy: bool,
+        qty: Decimal,
+        limit_price: Decimal,
+        is_entry: bool,
+        is_exit: bool,
+        reduce_only: bool,
+    },
+    DispatchOrphanUnwind {
+        intent_id: String,
+        leg: SequentialLeg,
+        client_id: String,
+        is_buy: bool,
+        qty: Decimal,
+        limit_price: Decimal,
+        reduce_only: bool,
+        is_abort_flatten: bool,
+        reason: String,
+    },
+    EmergencyReduceLeg {
+        leg: SequentialLeg,
+        is_buy: bool,
+        qty: Decimal,
+        limit_price: Decimal,
+        reduce_only: bool,
+    },
+    HaltAndFlatten {
+        net_delta_base: f64,
+        elapsed_ms: u64,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SequentialBasisCounters {
+    pub entries_emitted: u64,
+    pub exits_emitted: u64,
+    pub leg1_dispatched: u64,
+    pub leg1_fills: u64,
+    pub leg1_unfilled: u64,
+    pub leg2_dispatched: u64,
+    pub leg2_fills: u64,
+    pub orphan_events: u64,
+    pub orphan_unwinds_dispatched: u64,
+    pub orphan_bounded_hedges: u64,
+    pub orphan_abort_flattens: u64,
+    pub residual_reserve_blocked_entries: u64,
+    pub rate_limit_blocked_entries: u64,
+    pub pretrade_risk_blocked_entries: u64,
+    pub session_band_blocked_entries: u64,
+    pub growth_mode_blocked_entries: u64,
+    pub corp_action_blocked_entries: u64,
+    pub leung_li_blocked: u64,
+    pub persist_reset_count: u64,
+}
+
+/// Core `entropy_x_lighter` `SequentialBounded` basis engine unifying [`BasisCoreEngine`],
+/// [`UnifiedOms`], [`PreTradeRiskPipeline`], [`SequentialOrderBudget`], [`SlowBandTracker`],
+/// [`CorporateActionGuard`], runtime `growthMode`/`deployerFeeScale` policy, `$500` residual
+/// reserve gate, `100 ms` bounded orphan unwind, and Perold/Kissell IS attribution.
+#[derive(Debug)]
+pub struct SequentialBasisEngine {
+    config: EntropyLighterConfig,
+    constraints: SequentialLegConstraints,
+    core: BasisCoreEngine,
+    oms: UnifiedOms,
+    risk_pipeline: PreTradeRiskPipeline,
+    budget: SequentialOrderBudget,
+    slow_band: SlowBandTracker,
+    corp_action: Option<CorporateActionGuard>,
+    entropy_policy: RuntimeEntropyMarketStatus,
+    state: SequentialState,
+    inv_entropy: Decimal,
+    inv_lighter: Decimal,
+    entropy_market_id: VenueMarketId,
+    lighter_market_id: VenueMarketId,
+    intent_seq: u64,
+    session_epoch: u16,
+    last_monotonic_ns: u64,
+    dms_valid: bool,
+    pub counters: SequentialBasisCounters,
+    is_records: Vec<ImplementationShortfallRecord>,
+}
+
+impl SequentialBasisEngine {
+    pub fn new(
+        config: EntropyLighterConfig,
+        constraints: SequentialLegConstraints,
+        entropy_asset_id: u32,
+        session_epoch: u16,
+    ) -> Result<Self> {
+        config.validate()?;
+        let core = BasisCoreEngine::new(
+            config.to_basis_core_config(),
+            constraints.to_basis_leg_constraints(),
+        )?;
+        let budget = SequentialOrderBudget::new(&config)?;
+        let risk_pipeline = PreTradeRiskPipeline::new(config.max_notional_usd)?;
+        let slow_band = SlowBandTracker::new(config.slow_band.clone());
+        let corp_action = config.corporate_actions.build_static_guard(&config.hl_coin);
+        let lighter_mkt = u32::try_from(config.lighter_market_id)
+            .context("lighter_market_id does not fit VenueMarketId(u32)")?;
+
+        Ok(Self {
+            config,
+            constraints,
+            core,
+            oms: UnifiedOms::new(),
+            risk_pipeline,
+            budget,
+            slow_band,
+            corp_action,
+            entropy_policy: RuntimeEntropyMarketStatus::Normal,
+            state: SequentialState::Idle,
+            inv_entropy: Decimal::ZERO,
+            inv_lighter: Decimal::ZERO,
+            entropy_market_id: VenueMarketId(entropy_asset_id),
+            lighter_market_id: VenueMarketId(lighter_mkt),
+            intent_seq: 0,
+            session_epoch,
+            last_monotonic_ns: 0,
+            dms_valid: true,
+            counters: SequentialBasisCounters::default(),
+            is_records: Vec::new(),
+        })
+    }
+
+    pub fn config(&self) -> &EntropyLighterConfig {
+        &self.config
+    }
+
+    pub fn constraints(&self) -> SequentialLegConstraints {
+        self.constraints
+    }
+
+    pub fn set_constraints(&mut self, constraints: SequentialLegConstraints) {
+        self.constraints = constraints;
+        self.core
+            .set_constraints(constraints.to_basis_leg_constraints());
+    }
+
+    pub fn state(&self) -> &SequentialState {
+        &self.state
+    }
+
+    pub fn oms(&self) -> &UnifiedOms {
+        &self.oms
+    }
+
+    pub fn oms_mut(&mut self) -> &mut UnifiedOms {
+        &mut self.oms
+    }
+
+    pub fn risk_pipeline(&self) -> &PreTradeRiskPipeline {
+        &self.risk_pipeline
+    }
+
+    pub fn risk_pipeline_mut(&mut self) -> &mut PreTradeRiskPipeline {
+        &mut self.risk_pipeline
+    }
+
+    pub fn budget(&self) -> &SequentialOrderBudget {
+        &self.budget
+    }
+
+    pub fn budget_mut(&mut self) -> &mut SequentialOrderBudget {
+        &mut self.budget
+    }
+
+    pub fn core(&self) -> &BasisCoreEngine {
+        &self.core
+    }
+
+    pub fn inv_entropy(&self) -> Decimal {
+        self.inv_entropy
+    }
+
+    pub fn inv_lighter(&self) -> Decimal {
+        self.inv_lighter
+    }
+
+    pub fn set_dms_valid(&mut self, valid: bool) {
+        self.dms_valid = valid;
+    }
+
+    pub fn set_corporate_action(&mut self, guard: Option<CorporateActionGuard>) {
+        self.corp_action = guard;
+    }
+
+    pub fn corporate_action(&self) -> Option<&CorporateActionGuard> {
+        self.corp_action.as_ref()
+    }
+
+    pub fn update_entropy_market_policy(&mut self, market: Option<&HlPerpMarket>) {
+        self.entropy_policy = evaluate_runtime_entropy_market_policy(market, &self.config);
+        match &self.entropy_policy {
+            RuntimeEntropyMarketStatus::Normal => {
+                let _ = self
+                    .risk_pipeline
+                    .reset_defensive_mode_if_unfaulted(DefensiveMode::Normal);
+            }
+            RuntimeEntropyMarketStatus::ReduceOnly { .. } => {
+                self.risk_pipeline
+                    .set_defensive_mode(DefensiveMode::ReduceOnly);
+            }
+            RuntimeEntropyMarketStatus::HaltAndFlatten { .. } => {
+                self.risk_pipeline.set_defensive_mode(DefensiveMode::Halted);
+            }
+        }
+    }
+
+    pub fn entropy_market_policy(&self) -> &RuntimeEntropyMarketStatus {
+        &self.entropy_policy
+    }
+
+    pub fn drain_is_records(&mut self) -> Vec<ImplementationShortfallRecord> {
+        std::mem::take(&mut self.is_records)
+    }
+
+    pub fn is_records(&self) -> &[ImplementationShortfallRecord] {
+        &self.is_records
+    }
+
+    pub fn reconcile_positions(
+        &mut self,
+        inv_entropy: Decimal,
+        inv_lighter: Decimal,
+        entropy_rx_ms: u64,
+        lighter_rx_ms: u64,
+        now_ms: u64,
+    ) {
+        self.inv_entropy = inv_entropy;
+        self.inv_lighter = inv_lighter;
+        self.core.reconcile_positions(
+            inv_entropy,
+            inv_lighter,
+            entropy_rx_ms,
+            lighter_rx_ms,
+            now_ms,
+        );
+    }
+
+    fn next_intent_and_client_id(&mut self, leg: SequentialLeg) -> (String, String) {
+        self.intent_seq = self.intent_seq.saturating_add(1);
+        let seq = self.intent_seq;
+        let intent_id = format!("el-{:04x}-{seq:08x}", self.session_epoch);
+        let client_id = match leg {
+            SequentialLeg::Entropy => crate::execution::types::HyperliquidCloid::format(
+                u64::from(self.session_epoch),
+                seq,
+            )
+            .to_string(),
+            SequentialLeg::Lighter => format!("l-{:04x}-{seq:012x}", self.session_epoch),
+        };
+        (intent_id, client_id)
+    }
+
+    fn next_mono(&mut self, mono_ns: u64) -> MonotonicNs {
+        let clamped = mono_ns.max(self.last_monotonic_ns);
+        self.last_monotonic_ns = clamped;
+        MonotonicNs(clamped)
+    }
+
+    fn market_id_for(&self, leg: SequentialLeg) -> VenueMarketId {
+        match leg {
+            SequentialLeg::Entropy => self.entropy_market_id,
+            SequentialLeg::Lighter => self.lighter_market_id,
+        }
+    }
+
+    /// Compute current worst-case reserved (in-flight / unconfirmed) + unclosed residual USD notional.
+    pub fn current_worst_case_residual_usd(
+        &self,
+        entropy_mid: Decimal,
+        lighter_mid: Decimal,
+    ) -> f64 {
+        let ref_px = entropy_mid.max(lighter_mid).to_f64().unwrap_or(0.0);
+        if !ref_px.is_finite() || ref_px <= 0.0 {
+            return f64::INFINITY;
+        }
+        let reserved_qty = self.oms.total_reserved_qty(None, None);
+        let unclosed_qty = (self.inv_entropy + self.inv_lighter).abs();
+        let reserved_usd = reserved_qty.to_f64().unwrap_or(f64::MAX) * ref_px;
+        let unclosed_usd = unclosed_qty.to_f64().unwrap_or(f64::MAX) * ref_px;
+        reserved_usd + unclosed_usd
+    }
+
+    fn check_residual_reserve_gate(
+        &self,
+        candidate_qty: Decimal,
+        candidate_limit_px: Decimal,
+        entropy_book: &NormalizedLegBook,
+        lighter_book: &NormalizedLegBook,
+    ) -> bool {
+        let e_mid = (entropy_book.bid_px + entropy_book.ask_px) * Decimal::new(5, 1);
+        let l_mid = (lighter_book.bid_px + lighter_book.ask_px) * Decimal::new(5, 1);
+        let current = self.current_worst_case_residual_usd(e_mid, l_mid);
+        let cand_px = candidate_limit_px
+            .max(e_mid)
+            .max(l_mid)
+            .to_f64()
+            .unwrap_or(f64::INFINITY);
+        let candidate_usd = candidate_qty.to_f64().unwrap_or(f64::MAX) * cand_px;
+        (current + candidate_usd) <= self.config.max_worst_case_residual_notional_usd + 1e-9
+    }
+
+    fn admit_budget_for(
+        &mut self,
+        leg: SequentialLeg,
+        now_ms: u64,
+        class: OrderIntentClass,
+        tx_type: LighterTxType,
+    ) -> BudgetDecision {
+        match leg {
+            SequentialLeg::Entropy => self.budget.admit_entropy(now_ms, class, 1),
+            SequentialLeg::Lighter => self.budget.admit_lighter_tx(now_ms, class, tx_type, 1),
+        }
+    }
+
+    fn record_budget_dispatch_for(
+        &mut self,
+        leg: SequentialLeg,
+        now_ms: u64,
+        tx_type: LighterTxType,
+    ) {
+        match leg {
+            SequentialLeg::Entropy => self.budget.record_entropy_dispatch(now_ms, 1),
+            SequentialLeg::Lighter => self.budget.record_lighter_tx_dispatch(now_ms, tx_type, 1),
+        }
+    }
+
+    fn evaluate_risk_gate(
+        &mut self,
+        intent: ExecutionIntentKind,
+        mono_ns: MonotonicNs,
+        projected_exposure_usd: f64,
+        daily_loss: &DailyLossGuard,
+        rate_budget_allowed: bool,
+    ) -> RiskVerdict {
+        self.risk_pipeline.evaluate(&RiskCheckInput {
+            intent,
+            monotonic_ns: mono_ns,
+            projected_exposure_usd,
+            daily_loss_breached: daily_loss.risk_scale() <= 0.0,
+            dms_valid: self.dms_valid,
+            rate_budget_allowed,
+        })
+    }
+
+    fn book_for<'a>(
+        leg: SequentialLeg,
+        entropy: &'a NormalizedLegBook,
+        lighter: &'a NormalizedLegBook,
+    ) -> &'a NormalizedLegBook {
+        match leg {
+            SequentialLeg::Entropy => entropy,
+            SequentialLeg::Lighter => lighter,
+        }
+    }
+
+    fn quantize_leg_limit_price(
+        &self,
+        leg: SequentialLeg,
+        raw_px: Decimal,
+        is_buy: bool,
+    ) -> Result<Decimal> {
+        match leg {
+            SequentialLeg::Entropy => Ok(raw_px),
+            SequentialLeg::Lighter => self.constraints.quantize_lighter_price(raw_px, is_buy),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_oms_order_terminal(
+        &mut self,
+        leg: SequentialLeg,
+        client_id: &str,
+        trade_id: String,
+        venue_order_id: Option<&str>,
+        is_buy: bool,
+        filled_qty: Decimal,
+        fill_px: Decimal,
+        fee_usd: f64,
+        mono_ns: u64,
+    ) {
+        let _ = self.oms.on_gateway_accepted_202(client_id, venue_order_id);
+        let id_ref = OmsOrderIdRef::ClientId(client_id);
+        if filled_qty > Decimal::ZERO {
+            let _ = self.oms.on_fill(OmsFill {
+                trade_id,
+                order_id: venue_order_id.map(str::to_owned),
+                client_id: Some(client_id.to_owned()),
+                venue_id: leg.venue_id(),
+                market_id: self.market_id_for(leg),
+                side: if is_buy { OmsSide::Buy } else { OmsSide::Sell },
+                fill_qty: filled_qty,
+                fill_price: fill_px,
+                fee: Decimal::from_f64_retain(fee_usd.max(0.0)).unwrap_or(Decimal::ZERO),
+                timestamp_ns: mono_ns,
+            });
+        }
+        let _ = self.oms.on_reconciled_absent(id_ref, filled_qty);
+        let _ = self.oms.confirm_fill_coverage(id_ref, filled_qty);
+    }
+
+    /// Evaluate books and state machine on every tick.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_books_with_context(
+        &mut self,
+        now_ms: u64,
+        mono_ns: u64,
+        entropy_book: &NormalizedLegBook,
+        lighter_book: &NormalizedLegBook,
+        daily_loss: &DailyLossGuard,
+        reference_oracle_px: Option<Decimal>,
+        ctx: BasisMarketContext<'_>,
+    ) -> SequentialAction {
+        let regime = session_regime_at(now_ms);
+        let mono = MonotonicNs(mono_ns);
+        self.last_monotonic_ns = self.last_monotonic_ns.max(mono_ns);
+
+        // 1. Runtime growthMode / deployerFeeScale / delisting fail-closed check.
+        if let RuntimeEntropyMarketStatus::HaltAndFlatten { reason } = &self.entropy_policy {
+            let net = (self.inv_entropy + self.inv_lighter)
+                .to_f64()
+                .unwrap_or(0.0);
+            return SequentialAction::HaltAndFlatten {
+                net_delta_base: net,
+                elapsed_ms: 0,
+                reason: reason.clone(),
+            };
+        }
+
+        // 2. CorporateActionGuard check (blocks opens after announcement; forces flat before ex-date).
+        if let Some(guard) = self.corp_action.as_ref()
+            && guard.force_flat(now_ms as i64)
+        {
+            if self.inv_entropy.abs() > Decimal::ZERO || self.inv_lighter.abs() > Decimal::ZERO {
+                return SequentialAction::HaltAndFlatten {
+                    net_delta_base: (self.inv_entropy + self.inv_lighter)
+                        .to_f64()
+                        .unwrap_or(0.0),
+                    elapsed_ms: 0,
+                    reason: format!("corporate_action_force_flat:{}", guard.symbol),
+                };
+            }
+            return SequentialAction::Hold {
+                reason: "corporate_action_force_flat",
+            };
+        }
+
+        // 3. SequentialBounded in-flight locks: NEVER stack overlapping Leg 1 or Leg 2 orders.
+        match &self.state {
+            SequentialState::Leg1InFlight(_) => {
+                return SequentialAction::Hold {
+                    reason: "awaiting_leg1_fill",
+                };
+            }
+            SequentialState::Leg2HedgeInFlight(_) => {
+                return SequentialAction::Hold {
+                    reason: "awaiting_leg2_hedge",
+                };
+            }
+            SequentialState::OrphanUnwindActive(_) => {
+                return self.evaluate_active_orphan_unwind(
+                    now_ms,
+                    mono,
+                    entropy_book,
+                    lighter_book,
+                    daily_loss,
+                );
+            }
+            SequentialState::Idle => {}
+        }
+
+        // 4. Observe SlowBandTracker if enabled.
+        let e_mid = (entropy_book.bid_px + entropy_book.ask_px) * Decimal::new(5, 1);
+        let l_mid = (lighter_book.bid_px + lighter_book.ask_px) * Decimal::new(5, 1);
+        let raw_mid_basis_bps = if e_mid > Decimal::ZERO && l_mid > Decimal::ZERO {
+            ((l_mid - e_mid) / e_mid).to_f64().unwrap_or(0.0) * 10_000.0
+        } else {
+            0.0
+        };
+        self.slow_band
+            .observe(now_ms as i64, raw_mid_basis_bps, regime);
+        let sb_decision = self.slow_band.evaluate(
+            now_ms as i64,
+            raw_mid_basis_bps,
+            regime,
+            self.corp_action.as_ref(),
+            None,
+        );
+
+        let mut open_block_reason: Option<&'static str> = None;
+        if let RuntimeEntropyMarketStatus::ReduceOnly { .. } = &self.entropy_policy {
+            self.counters.growth_mode_blocked_entries += 1;
+            open_block_reason = Some("entropy_growth_mode_or_fee_scale_blocked");
+        } else if let Some(guard) = self.corp_action.as_ref()
+            && !guard.allows_open(now_ms as i64)
+        {
+            self.counters.corp_action_blocked_entries += 1;
+            open_block_reason = Some("corporate_action_open_halted");
+        } else if self.config.slow_band_enabled && !sb_decision.allows_open {
+            open_block_reason = Some("slow_band_open_blocked");
+        }
+
+        // 5. Session-aware band pre-check when flat so we never mutate BasisCoreEngine state on
+        //    an entry that fails the active US_RTH / Non-RTH band hurdle.
+        let is_flat = self.inv_entropy.is_zero() && self.inv_lighter.is_zero();
+        if self.config.session_bands.enabled && is_flat {
+            let band = self.config.session_bands.active_band(regime);
+            let roundtrip_fee = self.config.total_roundtrip_fee_bps();
+            let req = band.entry_bp + roundtrip_fee;
+            let ep_ok = entropy_book.ask_px > Decimal::ZERO
+                && lighter_book.bid_px > Decimal::ZERO
+                && ((lighter_book.bid_px / entropy_book.ask_px - Decimal::ONE)
+                    .to_f64()
+                    .unwrap_or(0.0)
+                    * 10_000.0)
+                    >= req;
+            let en_ok = lighter_book.ask_px > Decimal::ZERO
+                && entropy_book.bid_px > Decimal::ZERO
+                && ((entropy_book.bid_px / lighter_book.ask_px - Decimal::ONE)
+                    .to_f64()
+                    .unwrap_or(0.0)
+                    * 10_000.0)
+                    >= req;
+            if !ep_ok && !en_ok {
+                self.counters.session_band_blocked_entries += 1;
+                return SequentialAction::Hold {
+                    reason: "session_band_below_entry_threshold",
+                };
+            }
+        }
+
+        // 6. Delegate core basis pricing, 4-leg roundtrip_fee check, freshness, oracle, ADL,
+        //    persistence, Leung-Li cap, and shared LCM sizing to BasisCoreEngine.
+        let primary_lease_ok = open_block_reason.is_none();
+        let action = self.core.on_books_with_context(
+            now_ms,
+            entropy_book,
+            lighter_book,
+            daily_loss,
+            primary_lease_ok,
+            reference_oracle_px,
+            regime,
+            ctx,
+        );
+        self.counters.leung_li_blocked = self.core.counters.leung_li_blocked;
+        self.counters.persist_reset_count = self.core.counters.persist_reset_count;
+
+        match action {
+            BasisCoreAction::Hold { reason } => {
+                if reason == "primary_lease_required"
+                    && let Some(blk) = open_block_reason
+                {
+                    return SequentialAction::Hold { reason: blk };
+                }
+                SequentialAction::Hold { reason }
+            }
+            BasisCoreAction::HaltAndFlatten {
+                net_delta_base,
+                elapsed_ms,
+                reason,
+            } => SequentialAction::HaltAndFlatten {
+                net_delta_base,
+                elapsed_ms,
+                reason,
+            },
+            BasisCoreAction::EmergencyReducePrimary {
+                is_buy,
+                qty,
+                limit_price,
+                reduce_only,
+            } => {
+                let q = self
+                    .constraints
+                    .quantize_leg_qty(SequentialLeg::Entropy, qty)
+                    .unwrap_or(Decimal::ZERO);
+                if q <= Decimal::ZERO {
+                    return SequentialAction::Hold {
+                        reason: "emergency_reduce_below_step",
+                    };
+                }
+                self.reconcile_core_idle_after_skip();
+                SequentialAction::EmergencyReduceLeg {
+                    leg: SequentialLeg::Entropy,
+                    is_buy,
+                    qty: q,
+                    limit_price,
+                    reduce_only,
+                }
+            }
+            BasisCoreAction::EmergencyReduceHedge {
+                is_buy,
+                qty,
+                limit_price,
+                reduce_only,
+            } => {
+                let q = self
+                    .constraints
+                    .quantize_leg_qty(SequentialLeg::Lighter, qty)
+                    .unwrap_or(Decimal::ZERO);
+                let l_px = self
+                    .quantize_leg_limit_price(SequentialLeg::Lighter, limit_price, is_buy)
+                    .unwrap_or(limit_price);
+                if q <= Decimal::ZERO {
+                    return SequentialAction::Hold {
+                        reason: "emergency_reduce_below_step",
+                    };
+                }
+                self.reconcile_core_idle_after_skip();
+                SequentialAction::EmergencyReduceLeg {
+                    leg: SequentialLeg::Lighter,
+                    is_buy,
+                    qty: q,
+                    limit_price: l_px,
+                    reduce_only,
+                }
+            }
+            BasisCoreAction::ExitPairIoc {
+                direction_primary_buy,
+                qty,
+                primary_limit_px,
+                hedge_limit_px,
+                ..
+            } => self.prepare_sequential_leg1(
+                now_ms,
+                mono,
+                entropy_book,
+                lighter_book,
+                daily_loss,
+                false,
+                true,
+                direction_primary_buy,
+                qty,
+                primary_limit_px,
+                hedge_limit_px,
+                0.0,
+            ),
+            BasisCoreAction::EnterPairIoc {
+                direction_primary_buy,
+                qty,
+                primary_limit_px,
+                hedge_limit_px,
+                raw_edge_bp,
+                req_edge_bp,
+                ..
+            } => {
+                // Enforce active session-band entry/max_entry hurdle against raw_edge_bp.
+                if self.config.session_bands.enabled {
+                    let band = self.config.session_bands.active_band(regime);
+                    let extra_hurdles = (req_edge_bp - self.core.config().entry_bp).max(0.0);
+                    let session_req = band.entry_bp + extra_hurdles;
+                    if raw_edge_bp < session_req || raw_edge_bp > band.max_entry_bp {
+                        self.counters.session_band_blocked_entries += 1;
+                        self.reconcile_core_idle_after_skip();
+                        return SequentialAction::Hold {
+                            reason: if raw_edge_bp > band.max_entry_bp {
+                                "session_band_above_max_entry"
+                            } else {
+                                "session_band_below_entry_threshold"
+                            },
+                        };
+                    }
+                }
+                self.prepare_sequential_leg1(
+                    now_ms,
+                    mono,
+                    entropy_book,
+                    lighter_book,
+                    daily_loss,
+                    true,
+                    false,
+                    direction_primary_buy,
+                    qty,
+                    primary_limit_px,
+                    hedge_limit_px,
+                    raw_edge_bp - req_edge_bp + self.config.entry_bp,
+                )
+            }
+        }
+    }
+
+    fn reconcile_core_idle_after_skip(&mut self) {
+        // Clear `core.in_flight` without advancing `last_trade_*_rx_ms` if no order actually left.
+        // Calling `reconcile_positions` with `0, 0` rx_ms preserves `last_trade_*_rx_ms` via `.max()`.
+        self.core
+            .reconcile_positions(self.inv_entropy, self.inv_lighter, 0, 0, 0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_sequential_leg1(
+        &mut self,
+        now_ms: u64,
+        mono_ns: MonotonicNs,
+        entropy_book: &NormalizedLegBook,
+        lighter_book: &NormalizedLegBook,
+        daily_loss: &DailyLossGuard,
+        is_entry: bool,
+        is_exit: bool,
+        direction_entropy_buy: bool,
+        qty: Decimal,
+        entropy_limit_px: Decimal,
+        lighter_limit_px: Decimal,
+        expected_edge_bps: f64,
+    ) -> SequentialAction {
+        let first_leg = self.config.first_leg;
+        let first_leg_is_buy = match first_leg {
+            SequentialLeg::Entropy => direction_entropy_buy,
+            SequentialLeg::Lighter => !direction_entropy_buy,
+        };
+        let (raw_leg1_px, raw_leg2_px) = match first_leg {
+            SequentialLeg::Entropy => (entropy_limit_px, lighter_limit_px),
+            SequentialLeg::Lighter => (lighter_limit_px, entropy_limit_px),
+        };
+        let leg1_px = match self.quantize_leg_limit_price(first_leg, raw_leg1_px, first_leg_is_buy)
+        {
+            Ok(p) => p,
+            Err(_) => {
+                self.reconcile_core_idle_after_skip();
+                return SequentialAction::Hold {
+                    reason: "invalid_leg1_limit_px",
+                };
+            }
+        };
+        let leg2_px = match self.quantize_leg_limit_price(
+            first_leg.other(),
+            raw_leg2_px,
+            !first_leg_is_buy,
+        ) {
+            Ok(p) => p,
+            Err(_) => {
+                self.reconcile_core_idle_after_skip();
+                return SequentialAction::Hold {
+                    reason: "invalid_leg2_limit_px",
+                };
+            }
+        };
+
+        let q = match self.constraints.quantize_shared(qty) {
+            Ok(q) if q > Decimal::ZERO => q,
+            _ => {
+                self.reconcile_core_idle_after_skip();
+                return SequentialAction::Hold {
+                    reason: "qty_below_shared_step",
+                };
+            }
+        };
+
+        if is_entry {
+            // $500 worst-case in-flight & unclosed residual reserve gate.
+            if !self.check_residual_reserve_gate(
+                q,
+                leg1_px.max(leg2_px),
+                entropy_book,
+                lighter_book,
+            ) {
+                self.counters.residual_reserve_blocked_entries += 1;
+                self.reconcile_core_idle_after_skip();
+                return SequentialAction::Hold {
+                    reason: "residual_reserve_cap_exceeded",
+                };
+            }
+
+            // Wave A MultiBucketOrderBudget check (both Leg 1 and Leg 2 headroom for entries).
+            let b1 = self.admit_budget_for(
+                first_leg,
+                now_ms,
+                OrderIntentClass::RiskIncreasingEntry,
+                LighterTxType::CreateOrder,
+            );
+            let b2 = self.admit_budget_for(
+                first_leg.other(),
+                now_ms,
+                OrderIntentClass::RiskIncreasingEntry,
+                LighterTxType::CreateOrder,
+            );
+            let budget_ok = b1.is_allowed() && b2.is_allowed();
+
+            let e_mid = (entropy_book.bid_px + entropy_book.ask_px) * Decimal::new(5, 1);
+            let l_mid = (lighter_book.bid_px + lighter_book.ask_px) * Decimal::new(5, 1);
+            let cur_exp = self
+                .inv_entropy
+                .abs()
+                .max(self.inv_lighter.abs())
+                .to_f64()
+                .unwrap_or(f64::MAX)
+                * e_mid.max(l_mid).to_f64().unwrap_or(0.0);
+            let add_exp =
+                q.to_f64().unwrap_or(f64::MAX) * leg1_px.max(leg2_px).to_f64().unwrap_or(0.0);
+            let verdict = self.evaluate_risk_gate(
+                ExecutionIntentKind::RiskIncreasingEntry,
+                mono_ns,
+                cur_exp + add_exp,
+                daily_loss,
+                budget_ok,
+            );
+            if !verdict.is_allowed() {
+                if !budget_ok {
+                    self.counters.rate_limit_blocked_entries += 1;
+                } else {
+                    self.counters.pretrade_risk_blocked_entries += 1;
+                }
+                self.reconcile_core_idle_after_skip();
+                return SequentialAction::Hold {
+                    reason: match verdict {
+                        RiskVerdict::Blocked(
+                            crate::execution::risk_pipeline::RiskBlockReason::RateBudgetBlocked,
+                        ) => "rate_budget_blocked",
+                        _ => "pretrade_risk_blocked",
+                    },
+                };
+            }
+        } else {
+            // Exits are ALWAYS exempt in PreTradeRiskPipeline and MultiBucketOrderBudget.
+            let _ = self.evaluate_risk_gate(
+                ExecutionIntentKind::ReduceOnlyExit,
+                mono_ns,
+                0.0,
+                daily_loss,
+                true,
+            );
+        }
+
+        let (intent_id, client_id) = self.next_intent_and_client_id(first_leg);
+        let oms_side = if first_leg_is_buy {
+            OmsSide::Buy
+        } else {
+            OmsSide::Sell
+        };
+        let mut trace = LatencyTrace::new();
+        trace.set_source(SourceNs(
+            Self::book_for(first_leg, entropy_book, lighter_book)
+                .source_ms
+                .saturating_mul(1_000_000),
+        ));
+        trace.set_strategy_decision(mono_ns);
+
+        if self
+            .oms
+            .submit_create(
+                client_id.clone(),
+                first_leg.venue_id(),
+                self.market_id_for(first_leg),
+                oms_side,
+                OmsTimeInForce::Ioc,
+                is_exit,
+                leg1_px,
+                q,
+                trace,
+            )
+            .is_err()
+        {
+            self.reconcile_core_idle_after_skip();
+            return SequentialAction::Hold {
+                reason: "oms_submit_create_failed",
+            };
+        }
+
+        self.record_budget_dispatch_for(first_leg, now_ms, LighterTxType::CreateOrder);
+
+        let book1 = Self::book_for(first_leg, entropy_book, lighter_book);
+        let book2 = Self::book_for(first_leg.other(), entropy_book, lighter_book);
+        let decision_leg1_px = if first_leg_is_buy {
+            book1.ask_px
+        } else {
+            book1.bid_px
+        };
+        let decision_leg2_px = if !first_leg_is_buy {
+            book2.ask_px
+        } else {
+            book2.bid_px
+        };
+
+        self.state = SequentialState::Leg1InFlight(Leg1Pending {
+            intent_id: intent_id.clone(),
+            leg: first_leg,
+            client_id: client_id.clone(),
+            is_entry,
+            is_exit,
+            direction_entropy_buy,
+            first_leg_is_buy,
+            requested_qty: q,
+            limit_price: leg1_px,
+            paired_leg2_limit_px: leg2_px,
+            decision_leg1_px,
+            decision_leg2_px,
+            expected_edge_bps,
+            dispatched_at_ms: now_ms,
+        });
+
+        self.counters.leg1_dispatched += 1;
+        if is_entry {
+            self.counters.entries_emitted += 1;
+        } else {
+            self.counters.exits_emitted += 1;
+        }
+
+        SequentialAction::DispatchLeg1 {
+            intent_id,
+            leg: first_leg,
+            client_id,
+            is_buy: first_leg_is_buy,
+            qty: q,
+            limit_price: leg1_px,
+            is_entry,
+            is_exit,
+            reduce_only: is_exit,
+        }
+    }
+
+    /// Confirm Leg 1 fill or terminal outcome. ONLY when `filled_qty > 0` does `SequentialBounded`
+    /// quantize and dispatch Leg 2 (`Lighter` Core `0/0` by default).
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_leg1_terminal(
+        &mut self,
+        now_ms: u64,
+        mono_ns: u64,
+        client_id: &str,
+        venue_order_id: Option<&str>,
+        filled_qty: Decimal,
+        avg_fill_px: Decimal,
+        fee_usd: f64,
+        status_label: &str,
+        entropy_book: &NormalizedLegBook,
+        lighter_book: &NormalizedLegBook,
+        daily_loss: &DailyLossGuard,
+    ) -> Result<SequentialAction> {
+        let pending = match &self.state {
+            SequentialState::Leg1InFlight(p) => {
+                ensure!(
+                    p.client_id == client_id,
+                    "Leg1 terminal client_id mismatch: got {client_id}, expected {}",
+                    p.client_id
+                );
+                p.clone()
+            }
+            other => bail!("on_leg1_terminal called in unexpected state {other:?}"),
+        };
+
+        let _mono = self.next_mono(mono_ns);
+        let fill_px = if avg_fill_px > Decimal::ZERO {
+            avg_fill_px
+        } else {
+            pending.limit_price
+        };
+        let _ = status_label;
+        self.settle_oms_order_terminal(
+            pending.leg,
+            client_id,
+            format!("l1-{}-{}", pending.intent_id, client_id),
+            venue_order_id,
+            pending.first_leg_is_buy,
+            filled_qty,
+            fill_px,
+            fee_usd,
+            self.last_monotonic_ns,
+        );
+        if filled_qty > Decimal::ZERO {
+            let sign = if pending.first_leg_is_buy {
+                Decimal::ONE
+            } else {
+                -Decimal::ONE
+            };
+            match pending.leg {
+                SequentialLeg::Entropy => self.inv_entropy += sign * filled_qty,
+                SequentialLeg::Lighter => self.inv_lighter += sign * filled_qty,
+            }
+        }
+
+        if filled_qty <= Decimal::ZERO {
+            self.counters.leg1_unfilled += 1;
+            self.is_records.push(ImplementationShortfallRecord::compute(
+                pending.intent_id,
+                now_ms,
+                pending.leg,
+                pending.direction_entropy_buy,
+                pending.first_leg_is_buy,
+                pending.requested_qty,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                pending.decision_leg1_px,
+                pending.limit_price,
+                Decimal::ZERO,
+                pending.decision_leg2_px,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                pending.expected_edge_bps,
+                fee_usd.max(0.0),
+                0.0,
+                ShortfallOutcome::Leg1Unfilled,
+            ));
+            self.state = SequentialState::Idle;
+            self.reconcile_positions(
+                self.inv_entropy,
+                self.inv_lighter,
+                entropy_book.receipt_ms,
+                lighter_book.receipt_ms,
+                now_ms,
+            );
+            return Ok(SequentialAction::Hold {
+                reason: "leg1_unfilled",
+            });
+        }
+
+        // Leg 1 filled > 0: quantize confirmed fill qty onto Leg 2 and dispatch Leg 2.
+        self.counters.leg1_fills += 1;
+        let leg2 = pending.leg.other();
+        let leg2_is_buy = !pending.first_leg_is_buy;
+        let q2 = self
+            .constraints
+            .quantize_leg_qty(leg2, filled_qty)
+            .unwrap_or(Decimal::ZERO);
+
+        if q2 <= Decimal::ZERO {
+            // Confirmed Leg 1 fill is below Leg 2 minimum step: route directly to orphan unwind.
+            return self.enter_orphan_state(
+                now_ms,
+                mono_ns,
+                pending.intent_id,
+                pending.leg,
+                pending.first_leg_is_buy,
+                pending.direction_entropy_buy,
+                filled_qty,
+                avg_fill_px,
+                fee_usd,
+                pending.decision_leg1_px,
+                pending.decision_leg2_px,
+                pending.expected_edge_bps,
+                entropy_book,
+                lighter_book,
+                daily_loss,
+            );
+        }
+
+        let leg2_touch = {
+            let b2 = Self::book_for(leg2, entropy_book, lighter_book);
+            if leg2_is_buy { b2.ask_px } else { b2.bid_px }
+        };
+        let slip = self.config.slippage_bps / 10_000.0;
+        let slip_dec = Decimal::from_f64_retain(slip).unwrap_or(Decimal::ZERO);
+        let raw_leg2_px = if leg2_is_buy {
+            (leg2_touch * (Decimal::ONE + slip_dec)).max(pending.paired_leg2_limit_px)
+        } else {
+            (leg2_touch * (Decimal::ONE - slip_dec)).min(pending.paired_leg2_limit_px)
+        };
+        let leg2_limit_px = self.quantize_leg_limit_price(leg2, raw_leg2_px, leg2_is_buy)?;
+
+        // Leg 2 hedges an already-committed Leg 1 fill -> EmergencyHedge (or ReduceOnlyExit on exit)
+        // so it is NEVER trapped behind entry caps and leaves an unhedged leg!
+        let intent_kind = if pending.is_exit {
+            ExecutionIntentKind::ReduceOnlyExit
+        } else {
+            ExecutionIntentKind::EmergencyHedge
+        };
+        let budget_class = if pending.is_exit {
+            OrderIntentClass::ReduceOnlyExit
+        } else {
+            OrderIntentClass::EmergencyHedge
+        };
+        let _ = self.admit_budget_for(leg2, now_ms, budget_class, LighterTxType::CreateOrder);
+        let _ = self.evaluate_risk_gate(
+            intent_kind,
+            MonotonicNs(self.last_monotonic_ns),
+            0.0,
+            daily_loss,
+            true,
+        );
+
+        let (_, leg2_client_id) = self.next_intent_and_client_id(leg2);
+        let oms_side2 = if leg2_is_buy {
+            OmsSide::Buy
+        } else {
+            OmsSide::Sell
+        };
+        let mut trace2 = LatencyTrace::new();
+        trace2.set_strategy_decision(MonotonicNs(self.last_monotonic_ns));
+        self.oms.submit_create(
+            leg2_client_id.clone(),
+            leg2.venue_id(),
+            self.market_id_for(leg2),
+            oms_side2,
+            OmsTimeInForce::Ioc,
+            pending.is_exit,
+            leg2_limit_px,
+            q2,
+            trace2,
+        )?;
+        self.record_budget_dispatch_for(leg2, now_ms, LighterTxType::CreateOrder);
+
+        self.state = SequentialState::Leg2HedgeInFlight(Leg2Pending {
+            intent_id: pending.intent_id.clone(),
+            leg1: pending.leg,
+            leg2,
+            leg2_client_id: leg2_client_id.clone(),
+            is_entry: pending.is_entry,
+            is_exit: pending.is_exit,
+            direction_entropy_buy: pending.direction_entropy_buy,
+            leg1_is_buy: pending.first_leg_is_buy,
+            leg1_filled_qty: filled_qty,
+            leg1_avg_px: if avg_fill_px > Decimal::ZERO {
+                avg_fill_px
+            } else {
+                pending.limit_price
+            },
+            leg1_fee_usd: fee_usd.max(0.0),
+            leg2_target_qty: q2,
+            leg2_is_buy,
+            leg2_limit_px,
+            decision_leg1_px: pending.decision_leg1_px,
+            decision_leg2_px: pending.decision_leg2_px,
+            expected_edge_bps: pending.expected_edge_bps,
+            leg1_filled_at_ms: now_ms,
+            leg2_dispatched_at_ms: now_ms,
+        });
+        self.counters.leg2_dispatched += 1;
+
+        Ok(SequentialAction::DispatchLeg2 {
+            intent_id: pending.intent_id,
+            leg: leg2,
+            client_id: leg2_client_id,
+            is_buy: leg2_is_buy,
+            qty: q2,
+            limit_price: leg2_limit_px,
+            is_entry: pending.is_entry,
+            is_exit: pending.is_exit,
+            reduce_only: pending.is_exit,
+        })
+    }
+
+    /// Confirm Leg 2 fill or terminal outcome. If unhedged Leg 1 residual remains, transitions to
+    /// `OrphanUnwindActive` for `100 ms` bounded protective unwind.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_leg2_terminal(
+        &mut self,
+        now_ms: u64,
+        mono_ns: u64,
+        client_id: &str,
+        venue_order_id: Option<&str>,
+        filled_qty: Decimal,
+        avg_fill_px: Decimal,
+        fee_usd: f64,
+        status_label: &str,
+        entropy_book: &NormalizedLegBook,
+        lighter_book: &NormalizedLegBook,
+        daily_loss: &DailyLossGuard,
+    ) -> Result<SequentialAction> {
+        let pending = match &self.state {
+            SequentialState::Leg2HedgeInFlight(p) => {
+                ensure!(
+                    p.leg2_client_id == client_id,
+                    "Leg2 terminal client_id mismatch: got {client_id}, expected {}",
+                    p.leg2_client_id
+                );
+                p.clone()
+            }
+            other => bail!("on_leg2_terminal called in unexpected state {other:?}"),
+        };
+
+        let _mono = self.next_mono(mono_ns);
+        let effective_fill_px = if avg_fill_px > Decimal::ZERO {
+            avg_fill_px
+        } else {
+            pending.leg2_limit_px
+        };
+        let _ = status_label;
+        self.settle_oms_order_terminal(
+            pending.leg2,
+            client_id,
+            format!("l2-{}-{}", pending.intent_id, client_id),
+            venue_order_id,
+            pending.leg2_is_buy,
+            filled_qty,
+            effective_fill_px,
+            fee_usd,
+            self.last_monotonic_ns,
+        );
+        if filled_qty > Decimal::ZERO {
+            let sign = if pending.leg2_is_buy {
+                Decimal::ONE
+            } else {
+                -Decimal::ONE
+            };
+            match pending.leg2 {
+                SequentialLeg::Entropy => self.inv_entropy += sign * filled_qty,
+                SequentialLeg::Lighter => self.inv_lighter += sign * filled_qty,
+            }
+            self.counters.leg2_fills += 1;
+        }
+
+        let residual_qty = (pending.leg1_filled_qty - filled_qty).max(Decimal::ZERO);
+        let step_tol = self
+            .constraints
+            .entropy_step_size()
+            .min(self.constraints.lighter_step_size())
+            * Decimal::new(5, 1);
+
+        if residual_qty <= step_tol {
+            // Paired fill complete!
+            self.is_records.push(ImplementationShortfallRecord::compute(
+                pending.intent_id,
+                now_ms,
+                pending.leg1,
+                pending.direction_entropy_buy,
+                pending.leg1_is_buy,
+                pending.leg1_filled_qty,
+                pending.leg1_filled_qty,
+                filled_qty,
+                Decimal::ZERO,
+                pending.decision_leg1_px,
+                pending.leg1_avg_px,
+                pending.leg1_avg_px,
+                pending.decision_leg2_px,
+                effective_fill_px,
+                Decimal::ZERO,
+                pending.expected_edge_bps,
+                pending.leg1_fee_usd + fee_usd.max(0.0),
+                0.0,
+                ShortfallOutcome::PairedFilled,
+            ));
+            self.state = SequentialState::Idle;
+            self.reconcile_positions(
+                self.inv_entropy,
+                self.inv_lighter,
+                entropy_book.receipt_ms,
+                lighter_book.receipt_ms,
+                now_ms,
+            );
+            return Ok(SequentialAction::Hold {
+                reason: "paired_complete",
+            });
+        }
+
+        self.enter_orphan_state(
+            pending.leg1_filled_at_ms,
+            mono_ns,
+            pending.intent_id,
+            pending.leg1,
+            pending.leg1_is_buy,
+            pending.direction_entropy_buy,
+            residual_qty,
+            pending.leg1_avg_px,
+            pending.leg1_fee_usd + fee_usd.max(0.0),
+            pending.decision_leg1_px,
+            pending.decision_leg2_px,
+            pending.expected_edge_bps,
+            entropy_book,
+            lighter_book,
+            daily_loss,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enter_orphan_state(
+        &mut self,
+        orphan_since_ms: u64,
+        mono_ns: u64,
+        intent_id: String,
+        orphan_leg: SequentialLeg,
+        orphan_is_buy: bool,
+        direction_entropy_buy: bool,
+        orphan_qty: Decimal,
+        leg1_avg_px: Decimal,
+        accumulated_fee_usd: f64,
+        decision_leg1_px: Decimal,
+        decision_leg2_px: Decimal,
+        expected_edge_bps: f64,
+        entropy_book: &NormalizedLegBook,
+        lighter_book: &NormalizedLegBook,
+        daily_loss: &DailyLossGuard,
+    ) -> Result<SequentialAction> {
+        self.counters.orphan_events += 1;
+        let now_ms = orphan_since_ms;
+        self.state = SequentialState::OrphanUnwindActive(OrphanPending {
+            intent_id,
+            orphan_leg,
+            orphan_is_buy,
+            direction_entropy_buy,
+            orphan_qty,
+            leg1_avg_px,
+            leg1_fee_usd: accumulated_fee_usd,
+            decision_leg1_px,
+            decision_leg2_px,
+            expected_edge_bps,
+            orphan_since_ms,
+            last_attempt_ms: None,
+            retries: 0,
+            active_unwind_client_id: None,
+            active_unwind_leg: None,
+        });
+        let mono = self.next_mono(mono_ns);
+        Ok(
+            self.evaluate_active_orphan_unwind(
+                now_ms,
+                mono,
+                entropy_book,
+                lighter_book,
+                daily_loss,
+            ),
+        )
+    }
+
+    fn evaluate_active_orphan_unwind(
+        &mut self,
+        now_ms: u64,
+        mono_ns: MonotonicNs,
+        entropy_book: &NormalizedLegBook,
+        lighter_book: &NormalizedLegBook,
+        daily_loss: &DailyLossGuard,
+    ) -> SequentialAction {
+        let mut pending = match &self.state {
+            SequentialState::OrphanUnwindActive(p) => p.clone(),
+            _ => {
+                return SequentialAction::Hold {
+                    reason: "not_orphan",
+                };
+            }
+        };
+        if pending.active_unwind_client_id.is_some() {
+            return SequentialAction::Hold {
+                reason: "awaiting_orphan_unwind_fill",
+            };
+        }
+        if pending.retries >= self.config.orphan_unwind.max_retries {
+            return SequentialAction::HaltAndFlatten {
+                net_delta_base: (self.inv_entropy + self.inv_lighter)
+                    .to_f64()
+                    .unwrap_or(0.0),
+                elapsed_ms: now_ms.saturating_sub(pending.orphan_since_ms),
+                reason: "orphan_unwind_max_retries_exceeded".to_owned(),
+            };
+        }
+
+        let elapsed_ms = now_ms.saturating_sub(pending.orphan_since_ms);
+        let first_book = Self::book_for(pending.orphan_leg, entropy_book, lighter_book);
+        let hedge_leg = pending.orphan_leg.other();
+        let hedge_book = Self::book_for(hedge_leg, entropy_book, lighter_book);
+        let hedge_touch_px = if pending.orphan_is_buy {
+            hedge_book.bid_px
+        } else {
+            hedge_book.ask_px
+        };
+
+        let oneleg_cfg = self.config.orphan_unwind.to_oneleg_config();
+        let decision = evaluate_oneleg_recovery(
+            &oneleg_cfg,
+            &OneLegRecoveryInput {
+                first_leg_venue: pending.orphan_leg.to_oneleg_venue(),
+                first_leg_is_buy: pending.orphan_is_buy,
+                first_leg_fill_px: pending.leg1_avg_px,
+                first_leg_current_bid: first_book.bid_px,
+                first_leg_current_ask: first_book.ask_px,
+                hedge_venue_touch_px: hedge_touch_px,
+                roundtrip_fee_bps: self.config.total_roundtrip_fee_bps(),
+                elapsed_ms: i64::try_from(elapsed_ms).unwrap_or(i64::MAX),
+            },
+        );
+
+        // Wait up to `unwind_delay_ms` ONLY when the bounded hedge decision hasn't already aborted
+        // on adverse move / expired window, and hasn't crossed `unwind_delay_ms` yet.
+        let abort_immediate = matches!(
+            decision,
+            OneLegRecoveryDecision::AbortAndFlattenFirstLeg { .. }
+        );
+        if !abort_immediate && elapsed_ms < self.config.orphan_unwind.unwind_delay_ms {
+            return SequentialAction::Hold {
+                reason: "orphan_unwind_delay_waiting",
+            };
+        }
+
+        let (target_leg, is_buy, raw_limit_px, reduce_only, is_abort_flatten, reason) =
+            match decision {
+                OneLegRecoveryDecision::PlaceBoundedHedge {
+                    hedge_venue,
+                    hedge_is_buy,
+                    hedge_limit_px,
+                    ..
+                } => {
+                    let leg = SequentialLeg::from_oneleg_venue(hedge_venue);
+                    (
+                        leg,
+                        hedge_is_buy,
+                        hedge_limit_px,
+                        false,
+                        false,
+                        "bounded_orphan_hedge".to_owned(),
+                    )
+                }
+                OneLegRecoveryDecision::AbortAndFlattenFirstLeg {
+                    first_leg_venue,
+                    flatten_is_buy,
+                    flatten_limit_px,
+                    reason,
+                    ..
+                } => {
+                    let leg = SequentialLeg::from_oneleg_venue(first_leg_venue);
+                    (leg, flatten_is_buy, flatten_limit_px, true, true, reason)
+                }
+            };
+
+        let qty = match self
+            .constraints
+            .quantize_leg_qty(target_leg, pending.orphan_qty)
+        {
+            Ok(q) if q > Decimal::ZERO => q,
+            _ => {
+                return SequentialAction::HaltAndFlatten {
+                    net_delta_base: (self.inv_entropy + self.inv_lighter)
+                        .to_f64()
+                        .unwrap_or(0.0),
+                    elapsed_ms,
+                    reason: "orphan_qty_below_min_step".to_owned(),
+                };
+            }
+        };
+        let limit_px = match self.quantize_leg_limit_price(target_leg, raw_limit_px, is_buy) {
+            Ok(px) => px,
+            Err(_) => {
+                return SequentialAction::HaltAndFlatten {
+                    net_delta_base: (self.inv_entropy + self.inv_lighter)
+                        .to_f64()
+                        .unwrap_or(0.0),
+                    elapsed_ms,
+                    reason: "invalid_orphan_unwind_px".to_owned(),
+                };
+            }
+        };
+
+        let intent_kind = if reduce_only {
+            ExecutionIntentKind::ReduceOnlyExit
+        } else {
+            ExecutionIntentKind::EmergencyHedge
+        };
+        let budget_class = if reduce_only {
+            OrderIntentClass::ReduceOnlyExit
+        } else {
+            OrderIntentClass::EmergencyHedge
+        };
+        let _ = self.admit_budget_for(target_leg, now_ms, budget_class, LighterTxType::CreateOrder);
+        let _ = self.evaluate_risk_gate(intent_kind, mono_ns, 0.0, daily_loss, true);
+
+        let (_, client_id) = self.next_intent_and_client_id(target_leg);
+        let oms_side = if is_buy { OmsSide::Buy } else { OmsSide::Sell };
+        let mut trace = LatencyTrace::new();
+        trace.set_strategy_decision(mono_ns);
+        if self
+            .oms
+            .submit_create(
+                client_id.clone(),
+                target_leg.venue_id(),
+                self.market_id_for(target_leg),
+                oms_side,
+                OmsTimeInForce::Ioc,
+                reduce_only,
+                limit_px,
+                qty,
+                trace,
+            )
+            .is_err()
+        {
+            return SequentialAction::HaltAndFlatten {
+                net_delta_base: (self.inv_entropy + self.inv_lighter)
+                    .to_f64()
+                    .unwrap_or(0.0),
+                elapsed_ms,
+                reason: "orphan_oms_submit_failed".to_owned(),
+            };
+        }
+        self.record_budget_dispatch_for(target_leg, now_ms, LighterTxType::CreateOrder);
+
+        pending.last_attempt_ms = Some(now_ms);
+        pending.retries = pending.retries.saturating_add(1);
+        pending.active_unwind_client_id = Some(client_id.clone());
+        pending.active_unwind_leg = Some(target_leg);
+        let intent_id = pending.intent_id.clone();
+        self.state = SequentialState::OrphanUnwindActive(pending);
+
+        self.counters.orphan_unwinds_dispatched += 1;
+        if is_abort_flatten {
+            self.counters.orphan_abort_flattens += 1;
+        } else {
+            self.counters.orphan_bounded_hedges += 1;
+        }
+
+        SequentialAction::DispatchOrphanUnwind {
+            intent_id,
+            leg: target_leg,
+            client_id,
+            is_buy,
+            qty,
+            limit_price: limit_px,
+            reduce_only,
+            is_abort_flatten,
+            reason,
+        }
+    }
+
+    /// Confirm an orphan protective unwind / bounded hedge fill or terminal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_orphan_unwind_terminal(
+        &mut self,
+        now_ms: u64,
+        mono_ns: u64,
+        client_id: &str,
+        venue_order_id: Option<&str>,
+        filled_qty: Decimal,
+        avg_fill_px: Decimal,
+        fee_usd: f64,
+        status_label: &str,
+        entropy_book: &NormalizedLegBook,
+        lighter_book: &NormalizedLegBook,
+        daily_loss: &DailyLossGuard,
+    ) -> Result<SequentialAction> {
+        let mut pending = match &self.state {
+            SequentialState::OrphanUnwindActive(p) => p.clone(),
+            other => bail!("on_orphan_unwind_terminal called in unexpected state {other:?}"),
+        };
+        ensure!(
+            pending.active_unwind_client_id.as_deref() == Some(client_id),
+            "Orphan unwind client_id mismatch: got {client_id}, expected {:?}",
+            pending.active_unwind_client_id
+        );
+        let leg = pending
+            .active_unwind_leg
+            .context("missing active_unwind_leg")?;
+        let is_flatten_first_leg = leg == pending.orphan_leg;
+        let unwind_is_buy = !pending.orphan_is_buy;
+
+        let _mono = self.next_mono(mono_ns);
+        let px = if avg_fill_px > Decimal::ZERO {
+            avg_fill_px
+        } else {
+            pending.leg1_avg_px
+        };
+        let _ = status_label;
+        self.settle_oms_order_terminal(
+            leg,
+            client_id,
+            format!("uw-{}-{}", pending.intent_id, client_id),
+            venue_order_id,
+            unwind_is_buy,
+            filled_qty,
+            px,
+            fee_usd,
+            self.last_monotonic_ns,
+        );
+        if filled_qty > Decimal::ZERO {
+            let sign = if unwind_is_buy {
+                Decimal::ONE
+            } else {
+                -Decimal::ONE
+            };
+            match leg {
+                SequentialLeg::Entropy => self.inv_entropy += sign * filled_qty,
+                SequentialLeg::Lighter => self.inv_lighter += sign * filled_qty,
+            }
+        }
+
+        pending.orphan_qty = (pending.orphan_qty - filled_qty).max(Decimal::ZERO);
+        pending.leg1_fee_usd += fee_usd.max(0.0);
+        pending.active_unwind_client_id = None;
+        pending.active_unwind_leg = None;
+
+        let step_tol = self
+            .constraints
+            .entropy_step_size()
+            .min(self.constraints.lighter_step_size())
+            * Decimal::new(5, 1);
+
+        if pending.orphan_qty <= step_tol {
+            let outcome = if is_flatten_first_leg {
+                ShortfallOutcome::OrphanUnwound
+            } else {
+                ShortfallOutcome::RecoveredWithinBound
+            };
+            let (f2_qty, f2_px, uw_qty, uw_px) = if is_flatten_first_leg {
+                (Decimal::ZERO, Decimal::ZERO, filled_qty, avg_fill_px)
+            } else {
+                (filled_qty, avg_fill_px, Decimal::ZERO, Decimal::ZERO)
+            };
+            self.is_records.push(ImplementationShortfallRecord::compute(
+                pending.intent_id,
+                now_ms,
+                pending.orphan_leg,
+                pending.direction_entropy_buy,
+                pending.orphan_is_buy,
+                filled_qty,
+                filled_qty,
+                f2_qty,
+                uw_qty,
+                pending.decision_leg1_px,
+                pending.leg1_avg_px,
+                pending.leg1_avg_px,
+                pending.decision_leg2_px,
+                f2_px,
+                uw_px,
+                pending.expected_edge_bps,
+                pending.leg1_fee_usd,
+                0.0,
+                outcome,
+            ));
+            self.state = SequentialState::Idle;
+            self.reconcile_positions(
+                self.inv_entropy,
+                self.inv_lighter,
+                entropy_book.receipt_ms,
+                lighter_book.receipt_ms,
+                now_ms,
+            );
+            return Ok(SequentialAction::Hold {
+                reason: "orphan_resolved",
+            });
+        }
+
+        self.state = SequentialState::OrphanUnwindActive(pending);
+        Ok(self.evaluate_active_orphan_unwind(
+            now_ms,
+            MonotonicNs(self.last_monotonic_ns),
+            entropy_book,
+            lighter_book,
+            daily_loss,
+        ))
+    }
+
+    /// Construct a Wave 2 [`ExecutionJournalRecord::SessionStart`] record for this engine.
+    pub fn session_start_journal_record(
+        &self,
+        session_epoch: u16,
+        journal_ns: u64,
+    ) -> ExecutionJournalRecord {
+        ExecutionJournalRecord::SessionStart {
+            session_epoch,
+            venue: "entropy_x_lighter".to_owned(),
+            track: "sequential_basis".to_owned(),
+            symbol: format!("{}/{}", self.config.hl_coin, self.config.lighter_symbol),
+            journal_ns: JournalNs(journal_ns),
+            context: Some(TurnoverSessionContext {
+                network: self.config.network.clone(),
+                arcus_symbol: self.config.hl_coin.clone(),
+                lighter_rh_market_id: self.config.lighter_market_id,
+                dry_run: self.config.dry_run,
+                live_enabled: self.config.live_enabled,
+            }),
+        }
+    }
+
+    pub fn position_audit(&self) -> TurnoverPositionAudit {
+        TurnoverPositionAudit {
+            arc_pos: Some(self.inv_entropy.to_string()),
+            rh_pos: Some(self.inv_lighter.to_string()),
+            open_orders_arcus: Some(self.oms.active_order_count()),
+            open_orders_rh: Some(self.oms.fill_coverage_pending_count()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daily_loss::DailyLossGuard;
+    use crate::execution::journal::ExecutionJournal;
+    use std::fs;
+
+    fn d(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    fn base_cfg() -> EntropyLighterConfig {
+        EntropyLighterConfig {
+            persist_ms: 0,
+            require_reference_oracle_for_entry: false,
+            session_bands: SessionBandsConfig {
+                enabled: false,
+                ..SessionBandsConfig::default()
+            },
+            ..EntropyLighterConfig::default()
+        }
+    }
+
+    fn healthy_guard() -> DailyLossGuard {
+        DailyLossGuard::open(None, 0.05, 1_000.0, 100).unwrap()
+    }
+
+    fn book(
+        source_ms: u64,
+        receipt_ms: u64,
+        bid: &str,
+        bid_sz: &str,
+        ask: &str,
+        ask_sz: &str,
+    ) -> NormalizedLegBook {
+        NormalizedLegBook::from_l1(source_ms, receipt_ms, d(bid), d(bid_sz), d(ask), d(ask_sz))
+            .unwrap()
+    }
+
+    #[test]
+    fn config_rejects_dynamic_leg_switching_and_missing_roundtrip_fee_gate() {
+        let valid = base_cfg();
+        assert!(valid.validate().is_ok());
+
+        let mut dyn_flag = valid.clone();
+        dyn_flag.dynamic_leg_switching = true;
+        let err = dyn_flag.validate().unwrap_err();
+        assert!(err.to_string().contains("dynamic leg switching"));
+
+        let mut dyn_mode = valid.clone();
+        dyn_mode.execution_mode = SequentialExecutionMode::DynamicLegSwitching;
+        assert!(dyn_mode.validate().is_err());
+
+        let mut no_fee_gate = valid.clone();
+        no_fee_gate.enforce_roundtrip_fee_gate = false;
+        let err_fee = no_fee_gate.validate().unwrap_err();
+        assert!(err_fee.to_string().contains("roundtrip_fee"));
+    }
+
+    #[test]
+    fn roundtrip_fee_gate_blocks_sub_hurdle_edge_and_sequential_bounded_leg1_before_leg2() {
+        let mut cfg = base_cfg();
+        // 4-leg fee = 0.90 + 0.90 + 0 + 0 = 1.80 bps; entry_bp = 5.0 -> req = 6.80 bps.
+        cfg.entry_bp = 5.0;
+        let mut engine =
+            SequentialBasisEngine::new(cfg, SequentialLegConstraints::default(), 120_001, 1)
+                .unwrap();
+        let guard = healthy_guard();
+
+        // Spread = (100.06 / 100.00 - 1)*10000 = 6.0 bps < 6.80 bps -> blocked by 4-leg roundtrip_fee!
+        let e_low = book(1_000, 1_000, "99.99", "5.0", "100.00", "5.0");
+        let l_low = book(1_000, 1_000, "100.06", "5.0", "100.07", "5.0");
+        let act_low = engine.on_books_with_context(
+            1_000,
+            1_000_000,
+            &e_low,
+            &l_low,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        );
+        assert_eq!(
+            act_low,
+            SequentialAction::Hold {
+                reason: "below_entry_threshold"
+            }
+        );
+
+        // Spread = 15 bps >= 6.80 bps -> SequentialBounded dispatches Leg 1 (Entropy) ONLY first!
+        let e_good = book(1_010, 1_010, "99.99", "5.0", "100.00", "5.0");
+        let l_good = book(1_010, 1_010, "100.15", "5.0", "100.16", "5.0");
+        let act1 = engine.on_books_with_context(
+            1_010,
+            2_000_000,
+            &e_good,
+            &l_good,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        );
+        let (intent_id, cid1, qty1) = match act1 {
+            SequentialAction::DispatchLeg1 {
+                intent_id,
+                leg,
+                client_id,
+                is_buy,
+                qty,
+                is_entry,
+                ..
+            } => {
+                assert_eq!(leg, SequentialLeg::Entropy);
+                assert!(is_buy);
+                assert!(is_entry);
+                assert!(qty > Decimal::ZERO);
+                (intent_id, client_id, qty)
+            }
+            other => panic!("expected DispatchLeg1, got {other:?}"),
+        };
+
+        // While Leg 1 is in flight, new ticks CANNOT overlap or dispatch Leg 2 early.
+        let while_inflight = engine.on_books_with_context(
+            1_015,
+            3_000_000,
+            &e_good,
+            &l_good,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        );
+        assert_eq!(
+            while_inflight,
+            SequentialAction::Hold {
+                reason: "awaiting_leg1_fill"
+            }
+        );
+        assert_eq!(engine.counters.leg2_dispatched, 0);
+
+        // Leg 1 confirms partial fill (half of requested) -> ONLY now Leg 2 (Lighter) is dispatched
+        // for the exact confirmed filled quantity!
+        let partial_q = (qty1 * d("0.5")).round_dp_with_strategy(2, RoundingStrategy::ToZero);
+        let act2 = engine
+            .on_leg1_terminal(
+                1_020,
+                4_000_000,
+                &cid1,
+                Some("hl-oid-1"),
+                partial_q,
+                d("100.00"),
+                0.02,
+                "filled",
+                &e_good,
+                &l_good,
+                &guard,
+            )
+            .unwrap();
+        let cid2 = match act2 {
+            SequentialAction::DispatchLeg2 {
+                intent_id: id2,
+                leg,
+                client_id,
+                is_buy,
+                qty,
+                ..
+            } => {
+                assert_eq!(id2, intent_id);
+                assert_eq!(leg, SequentialLeg::Lighter);
+                assert!(!is_buy);
+                assert_eq!(qty, partial_q);
+                client_id
+            }
+            other => panic!("expected DispatchLeg2, got {other:?}"),
+        };
+
+        // Confirm Leg 2 fill -> returns to Idle, balanced positions, IS record emitted.
+        let done = engine
+            .on_leg2_terminal(
+                1_025,
+                5_000_000,
+                &cid2,
+                Some("lt-oid-1"),
+                partial_q,
+                d("100.15"),
+                0.0,
+                "filled",
+                &e_good,
+                &l_good,
+                &guard,
+            )
+            .unwrap();
+        assert_eq!(
+            done,
+            SequentialAction::Hold {
+                reason: "paired_complete"
+            }
+        );
+        assert_eq!(engine.inv_entropy(), partial_q);
+        assert_eq!(engine.inv_lighter(), -partial_q);
+        assert_eq!(engine.oms().total_reserved_qty(None, None), Decimal::ZERO);
+        let records = engine.drain_is_records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].outcome, ShortfallOutcome::PairedFilled);
+        assert_eq!(records[0].filled_leg1_qty, partial_q);
+        assert_eq!(records[0].filled_leg2_qty, partial_q);
+    }
+
+    #[test]
+    fn orphan_100ms_bounded_protective_unwind_flattens_on_miss_and_logs_is() {
+        let mut cfg = base_cfg();
+        cfg.orphan_unwind.unwind_delay_ms = 100;
+        cfg.orphan_unwind.max_recovery_window_ms = 100;
+        let mut engine =
+            SequentialBasisEngine::new(cfg, SequentialLegConstraints::default(), 120_001, 1)
+                .unwrap();
+        let guard = healthy_guard();
+
+        let e_good = book(1_000, 1_000, "99.99", "5.0", "100.00", "5.0");
+        let l_good = book(1_000, 1_000, "100.20", "5.0", "100.21", "5.0");
+        let act1 = engine.on_books_with_context(
+            1_000,
+            1_000_000,
+            &e_good,
+            &l_good,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        );
+        let (cid1, qty1) = match act1 {
+            SequentialAction::DispatchLeg1 { client_id, qty, .. } => (client_id, qty),
+            other => panic!("expected DispatchLeg1, got {other:?}"),
+        };
+
+        // Leg 1 fills at 100.00; Leg 2 dispatches and misses (0 filled)!
+        let act2 = engine
+            .on_leg1_terminal(
+                1_010,
+                2_000_000,
+                &cid1,
+                Some("hl-1"),
+                qty1,
+                d("100.00"),
+                0.01,
+                "filled",
+                &e_good,
+                &l_good,
+                &guard,
+            )
+            .unwrap();
+        let cid2 = match act2 {
+            SequentialAction::DispatchLeg2 { client_id, .. } => client_id,
+            other => panic!("expected DispatchLeg2, got {other:?}"),
+        };
+
+        // Leg 2 misses; hedge touch is still favorable at t=1015ms (<100ms delay), so waits.
+        let uw_wait = engine
+            .on_leg2_terminal(
+                1_015,
+                3_000_000,
+                &cid2,
+                Some("lt-1"),
+                Decimal::ZERO,
+                Decimal::ZERO,
+                0.0,
+                "canceled",
+                &e_good,
+                &l_good,
+                &guard,
+            )
+            .unwrap();
+        assert_eq!(
+            uw_wait,
+            SequentialAction::Hold {
+                reason: "orphan_unwind_delay_waiting"
+            }
+        );
+
+        // At t=1120ms (>100ms recovery window), 100ms bound expired -> AbortAndFlattenFirstLeg reduce_only!
+        let e_later = book(1_120, 1_120, "99.96", "5.0", "99.98", "5.0");
+        let l_later = book(1_120, 1_120, "100.00", "5.0", "100.02", "5.0");
+        let uw_act = engine.on_books_with_context(
+            1_120,
+            4_000_000,
+            &e_later,
+            &l_later,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        );
+        let uw_cid = match uw_act {
+            SequentialAction::DispatchOrphanUnwind {
+                leg,
+                client_id,
+                is_buy,
+                qty,
+                reduce_only,
+                is_abort_flatten,
+                ..
+            } => {
+                assert_eq!(leg, SequentialLeg::Entropy);
+                assert!(!is_buy);
+                assert_eq!(qty, qty1);
+                assert!(reduce_only);
+                assert!(is_abort_flatten);
+                client_id
+            }
+            other => panic!("expected DispatchOrphanUnwind, got {other:?}"),
+        };
+
+        let resolved = engine
+            .on_orphan_unwind_terminal(
+                1_130,
+                5_000_000,
+                &uw_cid,
+                Some("hl-uw"),
+                qty1,
+                d("99.96"),
+                0.01,
+                "filled",
+                &e_later,
+                &l_later,
+                &guard,
+            )
+            .unwrap();
+        assert_eq!(
+            resolved,
+            SequentialAction::Hold {
+                reason: "orphan_resolved"
+            }
+        );
+        assert_eq!(engine.inv_entropy(), Decimal::ZERO);
+        assert_eq!(engine.inv_lighter(), Decimal::ZERO);
+        assert_eq!(engine.counters.orphan_abort_flattens, 1);
+        let is_recs = engine.drain_is_records();
+        assert_eq!(is_recs.len(), 1);
+        assert_eq!(is_recs[0].outcome, ShortfallOutcome::OrphanUnwound);
+        assert!(is_recs[0].orphan_unwind_cost_bps > 0.0);
+    }
+
+    #[test]
+    fn worst_case_residual_reserve_500_cap_blocks_entries_but_exempts_exits() {
+        let mut cfg = base_cfg();
+        cfg.clip_usd = 100.0;
+        cfg.max_notional_usd = 1_000.0;
+        cfg.canary_max_order_usd = 100.0;
+        cfg.canary_max_total_notional_usd = 1_000.0;
+        cfg.max_worst_case_residual_notional_usd = 500.0;
+        let mut engine =
+            SequentialBasisEngine::new(cfg, SequentialLegConstraints::default(), 120_001, 1)
+                .unwrap();
+        let guard = healthy_guard();
+
+        // Simulate existing $460 unclosed residual on Entropy (+4.60 @ $100) -> adding $50 clip > $500!
+        engine.reconcile_positions(d("4.60"), Decimal::ZERO, 1_000, 1_000, 1_000);
+        // Also ensure basis core allows an entry check by testing check_residual_reserve_gate directly
+        // and through an existing OMS reservation when flat.
+        let e_book = book(1_050, 1_050, "99.99", "5.0", "100.00", "5.0");
+        let l_book = book(1_050, 1_050, "100.20", "5.0", "100.21", "5.0");
+        assert!(!engine.check_residual_reserve_gate(d("0.50"), d("100.00"), &e_book, &l_book));
+
+        // Now test live engine blocking on entry when OMS already holds a $480 reserved order.
+        engine.reconcile_positions(Decimal::ZERO, Decimal::ZERO, 1_060, 1_060, 1_060);
+        engine
+            .oms_mut()
+            .submit_create(
+                "external-open-order",
+                VENUE_ID_ENTROPY,
+                VenueMarketId(120_001),
+                OmsSide::Buy,
+                OmsTimeInForce::Ioc,
+                false,
+                d("100.00"),
+                d("4.80"),
+                LatencyTrace::new(),
+            )
+            .unwrap();
+        let e_fresh = book(1_100, 1_100, "99.99", "5.0", "100.00", "5.0");
+        let l_fresh = book(1_100, 1_100, "100.20", "5.0", "100.21", "5.0");
+        let act = engine.on_books_with_context(
+            1_100,
+            2_000_000,
+            &e_fresh,
+            &l_fresh,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        );
+        assert_eq!(
+            act,
+            SequentialAction::Hold {
+                reason: "residual_reserve_cap_exceeded"
+            }
+        );
+        assert_eq!(engine.counters.residual_reserve_blocked_entries, 1);
+
+        // Risk-reducing exits MUST NOT be blocked even if OMS reserved notional exceeds $500!
+        engine.reconcile_positions(d("1.00"), d("-1.00"), 1_150, 1_150, 1_150);
+        let e_exit = book(1_200, 1_200, "100.10", "5.0", "100.11", "5.0");
+        let l_exit = book(1_200, 1_200, "100.00", "5.0", "100.01", "5.0");
+        let exit_act = engine.on_books_with_context(
+            1_200,
+            3_000_000,
+            &e_exit,
+            &l_exit,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        );
+        assert!(matches!(
+            exit_act,
+            SequentialAction::DispatchLeg1 { is_exit: true, .. }
+        ));
+    }
+
+    #[test]
+    fn lighter_40_per_60s_budget_and_shared_quota_backing_throttle_entries() {
+        let dir = std::env::temp_dir().join(format!("seq_quota_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = base_cfg();
+        cfg.lighter_budget.tx_type_soft_entry_cap = 40;
+        cfg.lighter_budget.shared_quota_dir = Some(dir.clone());
+
+        let mut budget_a = SequentialOrderBudget::new(&cfg).unwrap();
+        let mut budget_b = SequentialOrderBudget::new(&cfg).unwrap();
+
+        // Process A consumes 39 CreateOrder units on Lighter.
+        for i in 0..39 {
+            let d = budget_a.admit_lighter_tx(
+                10_000 + i,
+                OrderIntentClass::RiskIncreasingEntry,
+                LighterTxType::CreateOrder,
+                1,
+            );
+            assert!(d.is_allowed(), "expected allowed at {i}, got {d:?}");
+            budget_a.record_lighter_tx_dispatch(10_000 + i, LighterTxType::CreateOrder, 1);
+        }
+
+        // Process B sees shared ledger at 39/40: allows 1 more, then blocks at 40/60s!
+        assert!(
+            budget_b
+                .admit_lighter_tx(
+                    10_100,
+                    OrderIntentClass::RiskIncreasingEntry,
+                    LighterTxType::CreateOrder,
+                    1
+                )
+                .is_allowed()
+        );
+        budget_b.record_lighter_tx_dispatch(10_100, LighterTxType::CreateOrder, 1);
+
+        let blocked = budget_b.admit_lighter_tx(
+            10_101,
+            OrderIntentClass::RiskIncreasingEntry,
+            LighterTxType::CreateOrder,
+            1,
+        );
+        assert!(!blocked.is_allowed(), "41st CreateOrder must be blocked");
+
+        // Independent CancelOrder bucket and exempt ReduceOnlyExit/EmergencyHedge remain allowed!
+        assert!(
+            budget_b
+                .admit_lighter_tx(
+                    10_102,
+                    OrderIntentClass::Cancel,
+                    LighterTxType::CancelOrder,
+                    1
+                )
+                .is_allowed()
+        );
+        assert!(
+            budget_b
+                .admit_lighter_tx(
+                    10_102,
+                    OrderIntentClass::EmergencyHedge,
+                    LighterTxType::CreateOrder,
+                    1
+                )
+                .is_allowed()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn growth_mode_disabled_and_corporate_action_guard_halt_entries_and_flatten() {
+        let cfg = base_cfg();
+        let mut engine =
+            SequentialBasisEngine::new(cfg, SequentialLegConstraints::default(), 120_001, 1)
+                .unwrap();
+        let guard = healthy_guard();
+        let e_book = book(1_000, 1_000, "99.99", "5.0", "100.00", "5.0");
+        let l_book = book(1_000, 1_000, "100.20", "5.0", "100.21", "5.0");
+
+        // Disabled growthMode -> blocks new entries!
+        let disabled_mkt = HlPerpMarket {
+            asset_id: 120_001,
+            asset: HlPerpAsset {
+                name: "io:NVDA".to_owned(),
+                sz_decimals: 2,
+                max_leverage: 10,
+                is_delisted: false,
+                growth_mode: Some("disabled".to_owned()),
+                deployer_fee_scale: Some("1.0".to_owned()),
+            },
+            collateral_token: Some(0),
+            mark_price: d("100.0"),
+            oracle_price: d("100.0"),
+            hourly_funding: Decimal::ZERO,
+            open_interest: d("1000"),
+        };
+        engine.update_entropy_market_policy(Some(&disabled_mkt));
+        let act_gm = engine.on_books_with_context(
+            1_000,
+            1_000_000,
+            &e_book,
+            &l_book,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        );
+        assert_eq!(
+            act_gm,
+            SequentialAction::Hold {
+                reason: "entropy_growth_mode_or_fee_scale_blocked"
+            }
+        );
+
+        // Restore growthMode=enabled, then trigger CorporateActionGuard announcement -> blocks opens,
+        // and after force_flat_at_ms with inventory -> HaltAndFlatten!
+        let enabled_mkt = HlPerpMarket {
+            asset: HlPerpAsset {
+                growth_mode: Some("enabled".to_owned()),
+                ..disabled_mkt.asset.clone()
+            },
+            ..disabled_mkt
+        };
+        engine.update_entropy_market_policy(Some(&enabled_mkt));
+        engine.set_corporate_action(Some(CorporateActionGuard {
+            symbol: "io:NVDA".to_owned(),
+            action_kind: "split".to_owned(),
+            announced_at_ms: 900,
+            force_flat_at_ms: 2_000,
+        }));
+
+        let act_ca_open = engine.on_books_with_context(
+            1_500,
+            2_000_000,
+            &e_book,
+            &l_book,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        );
+        assert_eq!(
+            act_ca_open,
+            SequentialAction::Hold {
+                reason: "corporate_action_open_halted"
+            }
+        );
+
+        engine.reconcile_positions(d("1.0"), d("-1.0"), 1_900, 1_900, 1_900);
+        let act_ca_flat = engine.on_books_with_context(
+            2_100,
+            3_000_000,
+            &e_book,
+            &l_book,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        );
+        assert!(matches!(
+            act_ca_flat,
+            SequentialAction::HaltAndFlatten { .. }
+        ));
+    }
+
+    #[test]
+    fn session_bands_cover_us_rth_and_non_rth_and_journal_epoch_records() {
+        let mut cfg = base_cfg();
+        cfg.session_bands = SessionBandsConfig {
+            enabled: true,
+            us_rth: SessionBandParams {
+                entry_bp: 5.0,
+                exit_bp: 0.0,
+                max_entry_bp: 30.0,
+                slippage_bps: 8.0,
+            },
+            non_rth: SessionBandParams {
+                entry_bp: 12.0,
+                exit_bp: 0.5,
+                max_entry_bp: 40.0,
+                slippage_bps: 10.0,
+            },
+        };
+        let mut engine = SequentialBasisEngine::new(
+            cfg.clone(),
+            SequentialLegConstraints::default(),
+            120_001,
+            7,
+        )
+        .unwrap();
+        let guard = healthy_guard();
+
+        // 2026-01-05T15:00:00Z = Monday 10:00 EST (US_RTH) -> 5.0 + 1.80 = 6.80 bp hurdle.
+        let rth_ms: u64 = chrono::DateTime::parse_from_rfc3339("2026-01-05T15:00:00Z")
+            .unwrap()
+            .timestamp_millis() as u64;
+        // 2026-01-05T08:00:00Z = Monday 03:00 EST (OffHours / Non-RTH) -> 12.0 + 1.80 = 13.80 bp hurdle.
+        let non_rth_ms: u64 = chrono::DateTime::parse_from_rfc3339("2026-01-05T08:00:00Z")
+            .unwrap()
+            .timestamp_millis() as u64;
+
+        let e_non_rth = book(non_rth_ms, non_rth_ms, "99.99", "5.0", "100.00", "5.0");
+        let l_10bp = book(non_rth_ms, non_rth_ms, "100.10", "5.0", "100.11", "5.0");
+        let act_non_rth = engine.on_books_with_context(
+            non_rth_ms,
+            1_000_000,
+            &e_non_rth,
+            &l_10bp,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        );
+        assert_eq!(
+            act_non_rth,
+            SequentialAction::Hold {
+                reason: "session_band_below_entry_threshold"
+            }
+        );
+
+        let e_rth = book(rth_ms, rth_ms, "99.99", "5.0", "100.00", "5.0");
+        let l_rth = book(rth_ms, rth_ms, "100.10", "5.0", "100.11", "5.0");
+        let act_rth = engine.on_books_with_context(
+            rth_ms,
+            2_000_000,
+            &e_rth,
+            &l_rth,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        );
+        assert!(matches!(act_rth, SequentialAction::DispatchLeg1 { .. }));
+
+        // Verify Wave 2 ExecutionJournal integration round-trips SessionStart + CleanShutdown.
+        let dir = std::env::temp_dir().join(format!("seq_jrn_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let jpath = dir.join("journal.ndjson");
+        let mut journal = ExecutionJournal::open_and_check_restart(&jpath).unwrap();
+        let rec = engine.session_start_journal_record(journal.session_epoch(), 1_000_000);
+        journal.append(&rec).unwrap();
+        journal
+            .append(&ExecutionJournalRecord::CleanShutdown {
+                session_epoch: journal.session_epoch(),
+                journal_ns: JournalNs(2_000_000),
+            })
+            .unwrap();
+        drop(journal);
+        let summary = ExecutionJournal::check_clean_restart(&jpath).unwrap();
+        assert_eq!(summary.next_session_epoch, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
