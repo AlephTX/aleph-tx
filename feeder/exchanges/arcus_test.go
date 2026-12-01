@@ -991,3 +991,95 @@ func TestArcusFeederRingIsolatesSlowDownstreamAndValidatesThrottleMs(t *testing.
 		}
 	})
 }
+
+func TestArcusStampsSocketReceiptNsBeforeRingQueueAndConsumerDelay(t *testing.T) {
+	arc, matrix, _ := newArcusBBOTestFeed(t, "arcus-receipt-ns")
+	states := make(map[uint16]arcusSymbolState)
+
+	// 1. Direct unit check: both BBO and L2 paths propagate exact nanosecond receipt timestamps.
+	bboRecv := time.Unix(1_795_691_151, 123_456_789)
+	if err := arc.handleMessage(arcusBBOFrame("channel_data", bboRecv.UnixMicro()-500, 100, "60415.1", "60415.2"), bboRecv, states); err != nil {
+		t.Fatal(err)
+	}
+	bbo, ok := matrix.ReadBBO(ExchangeArcus, 1)
+	if !ok || bbo.FeederReceiptNs != uint64(bboRecv.UnixNano()) {
+		t.Fatalf("BBO FeederReceiptNs=%d want=%d (ok=%v)", bbo.FeederReceiptNs, bboRecv.UnixNano(), ok)
+	}
+
+	l2Recv := time.Unix(1_795_691_151, 987_654_321)
+	if err := arc.handleMessage(arcusL2Frame(l2Recv.UnixMicro()-500, 101, "60415.0", "60415.3"), l2Recv, states); err != nil {
+		t.Fatal(err)
+	}
+	bbo, ok = matrix.ReadBBO(ExchangeArcus, 1)
+	if !ok || bbo.FeederReceiptNs != uint64(l2Recv.UnixNano()) {
+		t.Fatalf("L2 FeederReceiptNs=%d want=%d (ok=%v)", bbo.FeederReceiptNs, l2Recv.UnixNano(), ok)
+	}
+
+	// 2. End-to-end WS check: a consumer stall must not delay FeederReceiptNs past socket read.
+	arcWS, matrixWS, _ := newArcusBBOTestFeed(t, "arcus-receipt-ws")
+	var afterStallNs sync.Mutex
+	var consumerResumeNs int64
+	arcWS.onFrameConsume = func(ctx context.Context) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(60 * time.Millisecond):
+		}
+		afterStallNs.Lock()
+		if consumerResumeNs == 0 {
+			consumerResumeNs = time.Now().UnixNano()
+		}
+		afterStallNs.Unlock()
+	}
+
+	tsUs := time.Now().UnixMicro()
+	var sentAtNs int64
+	var sentMu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		for range 2 {
+			var sub map[string]any
+			if wsjson.Read(r.Context(), c, &sub) != nil {
+				return
+			}
+		}
+		sentMu.Lock()
+		sentAtNs = time.Now().UnixNano()
+		sentMu.Unlock()
+		_ = c.Write(r.Context(), websocket.MessageText, arcusBBOFrame("channel_data", tsUs, 200, "60500.1", "60500.2"))
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	arcWS.cfg.WSURL = "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- arcWS.connect(ctx, make(map[uint16]arcusSymbolState))
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if snap, ok := matrixWS.ReadBBO(ExchangeArcus, 1); ok && snap.BidPrice == 60500.1 {
+			sentMu.Lock()
+			lo := uint64(sentAtNs)
+			sentMu.Unlock()
+			afterStallNs.Lock()
+			hi := uint64(consumerResumeNs)
+			afterStallNs.Unlock()
+			if snap.FeederReceiptNs < lo || snap.FeederReceiptNs >= hi {
+				t.Fatalf("expected socket-read FeederReceiptNs in [%d, %d), got %d", lo, hi, snap.FeederReceiptNs)
+			}
+			cancel()
+			<-done
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for Arcus WS BBO receipt timestamp")
+}

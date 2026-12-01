@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
 )
 
 const lighterClockProbeTimeout = 10 * time.Second
@@ -76,7 +75,11 @@ func validClockBracket(sent, received time.Time) bool {
 }
 
 func runLighterClockProbeLoop(ctx context.Context, source subscription, emit func(record) error) {
+	if source.clockRefresh > 0 && source.firstClockRefresh.IsZero() {
+		source.firstClockRefresh = time.Now().Add(source.clockRefresh)
+	}
 	var epoch uint64
+	retryBackoff := time.Second
 	for ctx.Err() == nil {
 		deadline := source.nextClockRefresh(time.Now())
 		if deadline.IsZero() {
@@ -89,12 +92,34 @@ func runLighterClockProbeLoop(ctx context.Context, source subscription, emit fun
 			return
 		case <-timer.C:
 		}
-		epoch++
-		if err := probeLighterClockOnce(ctx, source, epoch, emit); err != nil {
-			if ctx.Err() != nil {
-				return
+		for ctx.Err() == nil {
+			epoch++
+			if err := probeLighterClockOnce(ctx, source, epoch, emit); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				log.Printf("%s clock_probe: %v", source.source, err)
+				nextDeadline := source.nextClockRefresh(time.Now())
+				waitFor := retryBackoff
+				if !nextDeadline.IsZero() {
+					waitFor = min(waitFor, max(0, time.Until(nextDeadline)))
+				}
+				retryTimer := time.NewTimer(waitFor)
+				select {
+				case <-ctx.Done():
+					retryTimer.Stop()
+					return
+				case <-retryTimer.C:
+				}
+				retryBackoff = min(maxReconnectBackoff, 2*retryBackoff)
+				// If we waited all the way to the scheduled slot, let outer loop align next deadline.
+				if !nextDeadline.IsZero() && !time.Now().Before(nextDeadline) {
+					break
+				}
+				continue
 			}
-			log.Printf("%s clock_probe: %v", source.source, err)
+			retryBackoff = time.Second
+			break
 		}
 	}
 }
@@ -121,7 +146,7 @@ func probeLighterClockOnce(ctx context.Context, source subscription, epoch uint6
 	conn.SetReadLimit(1 << 20)
 
 	sent := consistentNow()
-	if err := wsjson.Write(probeCtx, conn, sub); err != nil {
+	if err := writeJSONWithTimeout(probeCtx, conn, sub); err != nil {
 		return fmt.Errorf("subscribe: %w", err)
 	}
 
@@ -139,7 +164,7 @@ func probeLighterClockOnce(ctx context.Context, source subscription, epoch uint6
 			return fmt.Errorf("decode: %w", err)
 		}
 		if header.Type == "ping" {
-			if err := wsjson.Write(probeCtx, conn, map[string]string{"type": "pong"}); err != nil {
+			if err := writeJSONWithTimeout(probeCtx, conn, map[string]string{"type": "pong"}); err != nil {
 				return fmt.Errorf("pong: %w", err)
 			}
 			continue
@@ -165,7 +190,8 @@ func probeLighterClockOnce(ctx context.Context, source subscription, epoch uint6
 		if err := emit(row); err != nil {
 			return err
 		}
-		_ = conn.Close(websocket.StatusNormalClosure, "")
+		// Close immediately after emitting so an unresponsive peer cannot stall close up to probeTimeout.
+		_ = conn.CloseNow()
 		return nil
 	}
 }

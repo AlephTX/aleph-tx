@@ -673,7 +673,12 @@ func (a *Arcus) connect(ctx context.Context, states map[uint16]arcusSymbolState)
 	stopKeepalive := wsutil.StartKeepalive(connCtx, "arcus", c, 15*time.Second, nil)
 	defer stopKeepalive()
 
-	frameCh := make(chan *bytes.Buffer, arcusFrameRingCapacity)
+	type arcusQueuedFrame struct {
+		buf        *bytes.Buffer
+		receivedAt time.Time
+	}
+
+	frameCh := make(chan arcusQueuedFrame, arcusFrameRingCapacity)
 	var errMu sync.Mutex
 	var firstErr error
 	setErr := func(err error) {
@@ -710,8 +715,11 @@ func (a *Arcus) connect(ctx context.Context, states map[uint16]arcusSymbolState)
 				setErr(err)
 				return
 			}
+			// Stamp FeederReceiptNs immediately upon reading the socket frame,
+			// before ring queuing or JSON decode.
+			receivedAt := time.Now()
 			select {
-			case frameCh <- frame:
+			case frameCh <- arcusQueuedFrame{buf: frame, receivedAt: receivedAt}:
 				a.framesEnqueued.Add(1)
 			default:
 				putArcusFrameBuf(frame)
@@ -745,11 +753,11 @@ func (a *Arcus) connect(ctx context.Context, states map[uint16]arcusSymbolState)
 					a.onFrameConsume(connCtx)
 				}
 				if connCtx.Err() != nil {
-					putArcusFrameBuf(frame)
+					putArcusFrameBuf(frame.buf)
 					return
 				}
-				err := a.handleMessage(frame.Bytes(), time.Now(), states)
-				putArcusFrameBuf(frame)
+				err := a.handleMessage(frame.buf.Bytes(), frame.receivedAt, states)
+				putArcusFrameBuf(frame.buf)
 				if err != nil {
 					setErr(err)
 					connCancel()
@@ -761,7 +769,7 @@ func (a *Arcus) connect(ctx context.Context, states map[uint16]arcusSymbolState)
 
 	wg.Wait()
 	for frame := range frameCh {
-		putArcusFrameBuf(frame)
+		putArcusFrameBuf(frame.buf)
 	}
 	if firstErr != nil {
 		return firstErr
@@ -812,13 +820,17 @@ func (a *Arcus) handleMessage(raw []byte, now time.Time, states map[uint16]arcus
 	if tsUs > now.Add(time.Second).UnixMicro() {
 		return fmt.Errorf("market %s: future book timestamp %d", string(env.ID), tsUs)
 	}
-	if isL2 {
-		return a.handleL2(env, symID, &st, states, seq, tsUs, bboFresh, depthFresh)
+	var receiptNs uint64
+	if ns := now.UnixNano(); ns > 0 {
+		receiptNs = uint64(ns)
 	}
-	return a.handleBBO(env, symID, &st, states, seq, tsUs)
+	if isL2 {
+		return a.handleL2(env, symID, &st, states, seq, tsUs, receiptNs, bboFresh, depthFresh)
+	}
+	return a.handleBBO(env, symID, &st, states, seq, tsUs, receiptNs)
 }
 
-func (a *Arcus) handleBBO(env *arcusEnvelope, symID uint16, st *arcusSymbolState, states map[uint16]arcusSymbolState, seq uint64, tsUs int64) error {
+func (a *Arcus) handleBBO(env *arcusEnvelope, symID uint16, st *arcusSymbolState, states map[uint16]arcusSymbolState, seq uint64, tsUs int64, receiptNs uint64) error {
 	bid := &env.Contents.BestBid
 	ask := &env.Contents.BestAsk
 	if !bid.present || !ask.present {
@@ -842,14 +854,14 @@ func (a *Arcus) handleBBO(env *arcusEnvelope, symID uint16, st *arcusSymbolState
 		return fmt.Errorf("market %s: crossed or empty top-of-book", string(env.ID))
 	}
 	if a.matrix != nil {
-		a.matrix.WriteBBO(ExchangeArcus, symID, uint64(tsUs)*1_000, bid.price, bid.size, ask.price, ask.size)
+		a.matrix.WriteBBOWithReceipt(ExchangeArcus, symID, uint64(tsUs)*1_000, receiptNs, bid.price, bid.size, ask.price, ask.size)
 	}
 	st.markBBO(seq, tsUs)
 	states[symID] = *st
 	return nil
 }
 
-func (a *Arcus) handleL2(env *arcusEnvelope, symID uint16, st *arcusSymbolState, states map[uint16]arcusSymbolState, seq uint64, tsUs int64, bboFresh, depthFresh bool) error {
+func (a *Arcus) handleL2(env *arcusEnvelope, symID uint16, st *arcusSymbolState, states map[uint16]arcusSymbolState, seq uint64, tsUs int64, receiptNs uint64, bboFresh, depthFresh bool) error {
 	if env.Contents.Bids.rawLen == 0 || env.Contents.Asks.rawLen == 0 {
 		// Only invalidate the views this snapshot is fresh for: a stale
 		// snapshot must not clear a newer bbo.
@@ -886,7 +898,7 @@ func (a *Arcus) handleL2(env *arcusEnvelope, symID uint16, st *arcusSymbolState,
 	tsNs := uint64(tsUs) * 1_000 // us -> ns
 	if bboFresh {
 		if a.matrix != nil {
-			a.matrix.WriteBBO(ExchangeArcus, symID, tsNs, bids[0].Price, bids[0].Size, asks[0].Price, asks[0].Size)
+			a.matrix.WriteBBOWithReceipt(ExchangeArcus, symID, tsNs, receiptNs, bids[0].Price, bids[0].Size, asks[0].Price, asks[0].Size)
 		}
 		st.markBBO(seq, tsUs)
 	}

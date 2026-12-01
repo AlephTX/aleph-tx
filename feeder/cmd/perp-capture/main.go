@@ -56,10 +56,17 @@ type subscription struct {
 	firstClockRefresh time.Time
 	clockProbe        bool
 	readTimeout       time.Duration
+	healthyUptime     time.Duration
 	snapshotURL       string
 }
 
-const maxMarketsPerSource = 32
+const (
+	maxMarketsPerSource          = 32
+	wsWriteTimeout               = 5 * time.Second
+	defaultHealthyReconnectAfter = 30 * time.Second
+	initialReconnectBackoff      = 250 * time.Millisecond
+	maxReconnectBackoff          = 15 * time.Second
+)
 
 var errClockRefresh = errors.New("refresh Lighter subscription clock evidence")
 
@@ -319,6 +326,12 @@ func pollSnapshotCoin(ctx context.Context, source subscription, coin string, cli
 	}
 }
 
+func writeJSONWithTimeout(ctx context.Context, conn *websocket.Conn, payload any) error {
+	writeCtx, cancel := context.WithTimeout(ctx, wsWriteTimeout)
+	defer cancel()
+	return wsjson.Write(writeCtx, conn, payload)
+}
+
 func connect(ctx context.Context, source subscription, emit func(record) error) error {
 	dialCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	conn, _, err := websocket.Dial(dialCtx, source.url, &websocket.DialOptions{
@@ -328,7 +341,14 @@ func connect(ctx context.Context, source subscription, emit func(record) error) 
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
 	}
-	defer conn.CloseNow()
+	var stopKeepalive func()
+	defer func() {
+		// Close the socket before joining keepalive so any in-flight ping/write unblocks at once.
+		_ = conn.CloseNow()
+		if stopKeepalive != nil {
+			stopKeepalive()
+		}
+	}()
 	conn.SetReadLimit(1 << 20)
 	if source.isHyperliquidWS() || source.source == "binance" || source.source == "arcus_trades" {
 		now := consistentNow()
@@ -341,7 +361,7 @@ func connect(ctx context.Context, source subscription, emit func(record) error) 
 		if sub, ok := request.(lighterSubscription); ok {
 			subscriptionSends[sub.Channel] = consistentNow()
 		}
-		if err := wsjson.Write(ctx, conn, request); err != nil {
+		if err := writeJSONWithTimeout(ctx, conn, request); err != nil {
 			return fmt.Errorf("subscribe: %w", err)
 		}
 	}
@@ -354,8 +374,7 @@ func connect(ctx context.Context, source subscription, emit func(record) error) 
 	if source.isHyperliquidWS() {
 		heartbeat = []byte(`{"method":"ping"}`)
 	}
-	stopKeepalive := wsutil.StartKeepalive(ctx, source.source, conn, 15*time.Second, heartbeat)
-	defer stopKeepalive()
+	stopKeepalive = wsutil.StartKeepalive(ctx, source.source, conn, 15*time.Second, heartbeat)
 
 	nonces := make(map[string]uint64)
 	var extendedSequence, backpackSequence uint64
@@ -393,7 +412,7 @@ func connect(ctx context.Context, source subscription, emit func(record) error) 
 			return fmt.Errorf("decode: %w", err)
 		}
 		if header.Type == "ping" {
-			if err := wsjson.Write(ctx, conn, map[string]string{"type": "pong"}); err != nil {
+			if err := writeJSONWithTimeout(ctx, conn, map[string]string{"type": "pong"}); err != nil {
 				return fmt.Errorf("pong: %w", err)
 			}
 			continue
@@ -579,7 +598,15 @@ func captureWithOptions(ctx context.Context, sources []subscription, out syncWri
 			continue
 		}
 		workers.Go(func() {
-			backoff := time.Second
+			if source.clockRefresh > 0 && source.firstClockRefresh.IsZero() {
+				// Anchor refresh phase once per worker so transient disconnects never drift cadence.
+				source.firstClockRefresh = time.Now().Add(source.clockRefresh)
+			}
+			healthyThreshold := source.healthyUptime
+			if healthyThreshold <= 0 {
+				healthyThreshold = defaultHealthyReconnectAfter
+			}
+			backoff := initialReconnectBackoff
 			var epoch uint64
 			for ctx.Err() == nil {
 				start := consistentNow()
@@ -599,11 +626,13 @@ func captureWithOptions(ctx context.Context, sources []subscription, out syncWri
 					return
 				}
 				if event == "clock_refresh" {
-					backoff = time.Second
+					backoff = initialReconnectBackoff
 					continue
 				}
-				if time.Since(start) > 30*time.Second {
-					backoff = time.Second
+				if time.Since(start) > healthyThreshold {
+					// First reconnect after healthy uptime is immediate to avoid >=1s trade outages.
+					backoff = initialReconnectBackoff
+					continue
 				}
 				timer := time.NewTimer(backoff)
 				select {
@@ -611,7 +640,7 @@ func captureWithOptions(ctx context.Context, sources []subscription, out syncWri
 					timer.Stop()
 					return
 				case <-timer.C:
-					backoff = min(15*time.Second, 2*backoff)
+					backoff = min(maxReconnectBackoff, 2*backoff)
 				}
 			}
 		})

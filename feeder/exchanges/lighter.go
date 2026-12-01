@@ -222,7 +222,8 @@ func (l *Lighter) connectPublic(ctx context.Context) error {
 		if _, err := frameBuf.ReadFrom(r); err != nil {
 			return err
 		}
-		sendPong, err := l.processOrderBookFrame(frameBuf.Bytes(), time.Now().UnixMilli(), guard, books, &scratch)
+		receivedAt := time.Now()
+		sendPong, err := l.processOrderBookFrameAt(frameBuf.Bytes(), receivedAt, guard, books, &scratch)
 		if err != nil {
 			var recErr *lighterMarketRecoveryError
 			if errors.As(err, &recErr) {
@@ -252,6 +253,21 @@ func (l *Lighter) processOrderBookFrame(
 	books map[int]*lighterBook,
 	scratch *lighterFrameScratch,
 ) (sendPong bool, err error) {
+	return l.processOrderBookFrameAt(data, time.UnixMilli(nowMs), guard, books, scratch)
+}
+
+func (l *Lighter) processOrderBookFrameAt(
+	data []byte,
+	receivedAt time.Time,
+	guard *subscriptionGuard,
+	books map[int]*lighterBook,
+	scratch *lighterFrameScratch,
+) (sendPong bool, err error) {
+	nowMs := receivedAt.UnixMilli()
+	var receiptNs uint64
+	if ns := receivedAt.UnixNano(); ns > 0 {
+		receiptNs = uint64(ns)
+	}
 	if scratch == nil {
 		tmp := newLighterFrameScratch()
 		scratch = &tmp
@@ -331,7 +347,7 @@ func (l *Lighter) processOrderBookFrame(
 	}
 	tsNs := uint64(tsMs) * 1_000_000
 	if l.matrix != nil {
-		l.matrix.WriteBBO(l.exchangeID, symID, tsNs,
+		l.matrix.WriteBBOWithReceipt(l.exchangeID, symID, tsNs, receiptNs,
 			bids[0].Price, bids[0].Size, asks[0].Price, asks[0].Size)
 	}
 	if l.depthWriter != nil {

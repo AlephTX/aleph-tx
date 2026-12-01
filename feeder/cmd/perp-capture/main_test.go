@@ -512,3 +512,287 @@ func errorsJoinClose(a, b error) error {
 	}
 	return b
 }
+
+func TestTradeWSImmediateReconnectAfterHealthySessionAndBoundedBackoff(t *testing.T) {
+	const ack = `{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"trades","coin":"BTC"}}}`
+	const trade1 = `{"channel":"trades","data":[{"coin":"BTC","side":"B","px":"95000.0","sz":"0.1","time":1800000000000,"tid":101}]}`
+	const trade2 = `{"channel":"trades","data":[{"coin":"BTC","side":"A","px":"95001.0","sz":"0.2","time":1800000000200,"tid":102}]}`
+
+	var connCount atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		attempt := connCount.Add(1)
+		if _, _, err := conn.Read(r.Context()); err != nil {
+			return
+		}
+		if err := conn.Write(r.Context(), websocket.MessageText, []byte(ack)); err != nil {
+			return
+		}
+		if attempt == 1 {
+			if err := conn.Write(r.Context(), websocket.MessageText, []byte(trade1)); err != nil {
+				return
+			}
+			// Keep connection healthy past healthyUptime before dropping unexpectedly.
+			select {
+			case <-r.Context().Done():
+			case <-time.After(80 * time.Millisecond):
+			}
+			return
+		}
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte(trade2))
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	sources, err := hyperliquidExtraSources("BTC", true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sources[0].url = "ws" + strings.TrimPrefix(srv.URL, "http")
+	sources[0].healthyUptime = 50 * time.Millisecond
+
+	outPath := filepath.Join(t.TempDir(), "trade_reconnect.ndjson")
+	out, err := openCaptureOutput(outPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	if err := errorsJoinClose(captureWithTiming(ctx, sources, out, true), out.Close()); err != nil {
+		t.Fatalf("captureWithTiming failed: %v", err)
+	}
+
+	rows := decodeCaptureRows(t, outPath)
+	var disconnectAt, recoveredAt int64
+	var sawEpoch2Trade bool
+	for _, row := range rows {
+		if row.Source != "hyperliquid_trades" {
+			continue
+		}
+		if row.Event == "disconnect" {
+			disconnectAt = row.ReceivedAt
+		}
+		if row.Event == "message" && row.Timing != nil && row.Timing.ConnectionEpoch >= 2 {
+			sawEpoch2Trade = true
+			if recoveredAt == 0 {
+				recoveredAt = row.ReceivedAt
+			}
+		}
+	}
+	if disconnectAt == 0 || !sawEpoch2Trade {
+		t.Fatalf("expected disconnect and epoch>=2 trade recovery, rows=%+v", rows)
+	}
+	if gap := recoveredAt - disconnectAt; gap >= 400 {
+		t.Fatalf("expected sub-400ms immediate reconnect after healthy session, got %dms", gap)
+	}
+
+	// Verify consecutive short failures still back off instead of spinning in a tight loop.
+	var failAttempts atomic.Int64
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		failAttempts.Add(1)
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		conn.CloseNow()
+	}))
+	defer failSrv.Close()
+
+	failSources, err := hyperliquidExtraSources("BTC", true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failSources[0].url = "ws" + strings.TrimPrefix(failSrv.URL, "http")
+	failSources[0].healthyUptime = 50 * time.Millisecond
+	failOut, err := openCaptureOutput(filepath.Join(t.TempDir(), "fail_backoff.ndjson"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failCtx, failCancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	defer failCancel()
+	_ = errorsJoinClose(captureWithTiming(failCtx, failSources, failOut, false), failOut.Close())
+	if attempts := failAttempts.Load(); attempts > 3 {
+		t.Fatalf("expected bounded backoff on rapid consecutive failures, got %d attempts in 350ms", attempts)
+	}
+}
+
+func TestClockProbeNeverBlocksConcurrentTradeReads(t *testing.T) {
+	const ack = `{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"trades","coin":"BTC"}}}`
+	const trade = `{"channel":"trades","data":[{"coin":"BTC","side":"B","px":"95000.0","sz":"0.1","time":1800000000000,"tid":201}]}`
+
+	tradeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		if _, _, err := conn.Read(r.Context()); err != nil {
+			return
+		}
+		if err := conn.Write(r.Context(), websocket.MessageText, []byte(ack)); err != nil {
+			return
+		}
+		ticker := time.NewTicker(15 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-ticker.C:
+				if err := conn.Write(r.Context(), websocket.MessageText, []byte(trade)); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	defer tradeSrv.Close()
+
+	// Mock Lighter server where the auxiliary probe stalls without responding on attempt 1.
+	probeReady := make(chan struct{}, 4)
+	lighterSrv, primaryConns, probeConns := startMockLighterServer(
+		t,
+		nil,
+		func(ctx context.Context, conn *websocket.Conn, channel string, attempt int64) {
+			if attempt == 1 {
+				// Hold open silently without replying until client probe timeout/cancel.
+				select {
+				case probeReady <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				return
+			}
+			mkt := strings.TrimPrefix(channel, "market_stats/")
+			_ = wsjson.Write(ctx, conn, map[string]any{
+				"type":      "subscribed/market_stats",
+				"channel":   "market_stats:" + mkt,
+				"timestamp": time.Now().UnixMilli(),
+			})
+		},
+	)
+	defer lighterSrv.Close()
+
+	sources, err := subscriptions("0", "", "", "", "", "", "", 0, 4*time.Minute, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sources[0].url = "ws" + strings.TrimPrefix(lighterSrv.URL, "http")
+	sources, err = enableLighterClockProbes(sources, 40*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hlTrades, err := hyperliquidExtraSources("BTC", true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hlTrades[0].url = "ws" + strings.TrimPrefix(tradeSrv.URL, "http")
+	sources = append(sources, hlTrades...)
+
+	outPath := filepath.Join(t.TempDir(), "nonblocking_probe.ndjson")
+	out, err := openCaptureOutput(outPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 320*time.Millisecond)
+	defer cancel()
+	if err := errorsJoinClose(captureWithTiming(ctx, sources, out, true), out.Close()); err != nil {
+		t.Fatalf("captureWithTiming failed: %v", err)
+	}
+
+	if got := primaryConns.Load(); got != 1 {
+		t.Fatalf("expected primary Lighter connection uninterrupted (1), got %d", got)
+	}
+	if got := probeConns.Load(); got < 1 {
+		t.Fatalf("expected >=1 probe connection attempt, got %d", got)
+	}
+
+	var tradeTimes []int64
+	for _, row := range decodeCaptureRows(t, outPath) {
+		if row.Source == "hyperliquid_trades" && row.Event == "message" {
+			tradeTimes = append(tradeTimes, row.ReceivedAt)
+		}
+	}
+	if len(tradeTimes) < 5 {
+		t.Fatalf("expected steady trade stream during stalled probe, got %d messages", len(tradeTimes))
+	}
+	for i := 1; i < len(tradeTimes); i++ {
+		if gap := tradeTimes[i] - tradeTimes[i-1]; gap > 150 {
+			t.Fatalf("trade WS stalled for %dms while clock probe hung", gap)
+		}
+	}
+}
+
+func TestClockRefreshAnchoredScheduleSurvivesUnexpectedDisconnect(t *testing.T) {
+	var conns atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		attempt := conns.Add(1)
+		if _, _, err := conn.Read(r.Context()); err != nil {
+			return
+		}
+		if _, _, err := conn.Read(r.Context()); err != nil {
+			return
+		}
+		now := time.Now().UnixMilli()
+		_ = wsjson.Write(r.Context(), conn, map[string]any{
+			"type": "subscribed/order_book", "channel": "order_book:0", "timestamp": now,
+			"order_book": map[string]any{"nonce": 10, "begin_nonce": 0, "bids": []map[string]string{{"price": "100", "size": "1"}}, "asks": []map[string]string{{"price": "101", "size": "1"}}},
+		})
+		if attempt == 1 {
+			time.Sleep(35 * time.Millisecond)
+			return
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	sources, err := subscriptions("0", "", "", "", "", "", "", 0, 120*time.Millisecond, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sources[0].url = "ws" + strings.TrimPrefix(srv.URL, "http")
+	sources[0].healthyUptime = 20 * time.Millisecond
+
+	outPath := filepath.Join(t.TempDir(), "anchored_refresh.ndjson")
+	out, err := openCaptureOutput(outPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 220*time.Millisecond)
+	defer cancel()
+	if err := errorsJoinClose(captureWithTiming(ctx, sources, out, true), out.Close()); err != nil {
+		t.Fatalf("captureWithTiming failed: %v", err)
+	}
+
+	var sawDisconnect, sawRefresh bool
+	var refreshOffsetMs int64
+	for _, row := range decodeCaptureRows(t, outPath) {
+		if row.Source != "lighter" {
+			continue
+		}
+		switch row.Event {
+		case "disconnect":
+			sawDisconnect = true
+		case "clock_refresh":
+			sawRefresh = true
+			refreshOffsetMs = row.ReceivedAt - start.UnixMilli()
+		}
+	}
+	if !sawDisconnect || !sawRefresh {
+		t.Fatalf("expected both disconnect (%v) and anchored clock_refresh (%v)", sawDisconnect, sawRefresh)
+	}
+	// If schedule had drifted on disconnect at ~35ms, refresh would fire at ~155ms+ instead of ~120ms.
+	if refreshOffsetMs > 145 {
+		t.Fatalf("expected anchored clock_refresh near 120ms (no disconnect drift), fired at %dms", refreshOffsetMs)
+	}
+}

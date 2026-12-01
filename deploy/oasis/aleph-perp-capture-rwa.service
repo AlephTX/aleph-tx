@@ -2,6 +2,8 @@
 Description=AlephTX 24x7 Rolling 10h15m Public Capture (RWA Equity/Index Cross-Venue Matrix)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple

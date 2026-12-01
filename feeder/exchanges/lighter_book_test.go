@@ -741,3 +741,89 @@ func TestLighterPerMarketRecoveryPreservesHealthyMarkets(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestLighterStampsSocketReceiptNs(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("ALEPH_SHM_DIR", tmp)
+	matrix, err := shm.NewMatrix("lighter-receipt-ns")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer matrix.Close()
+
+	depth, err := shm.NewDepthWriter(filepath.Join(tmp, "aleph-depth"), shm.NumSymbols)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer depth.Close()
+
+	withTestSymbolRegistry(t, map[string]uint16{"ETH": SymbolETHPERP})
+	l := NewLighter(config.ExchangeConfig{
+		Enabled: true,
+		WSURL:   "wss://mainnet.zklighter.elliot.ai/stream",
+		Symbols: map[string]string{"ETH": "0"},
+	}, matrix, nil, depth)
+
+	// 1. Direct sub-millisecond receipt propagation check.
+	receivedAt := time.Unix(1_794_712_726, 912_345_678)
+	guard := newSubscriptionGuard(context.Background(), "order_book", []string{"order_book/0"}, time.Second)
+	defer guard.cancel()
+	books := map[int]*lighterBook{0: {}}
+	scratch := newLighterFrameScratch()
+	snap := buildLighterSnapshotFrame(2, 100, 10, (receivedAt.UnixMilli()-10)*1000, receivedAt.UnixMilli()-10)
+	if sendPong, err := l.processOrderBookFrameAt(snap, receivedAt, guard, books, &scratch); err != nil || sendPong {
+		t.Fatalf("processOrderBookFrameAt failed: sendPong=%v err=%v", sendPong, err)
+	}
+	bbo, ok := matrix.ReadBBO(ExchangeLighter, SymbolETHPERP)
+	if !ok || bbo.FeederReceiptNs != uint64(receivedAt.UnixNano()) {
+		t.Fatalf("FeederReceiptNs=%d want=%d (ok=%v)", bbo.FeederReceiptNs, receivedAt.UnixNano(), ok)
+	}
+
+	// 2. End-to-end WS socket-read check.
+	var sentAtNs atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		var sub map[string]any
+		if wsjson.Read(r.Context(), conn, &sub) != nil {
+			return
+		}
+		nowMs := time.Now().UnixMilli()
+		sentAtNs.Store(time.Now().UnixNano())
+		_ = conn.Write(r.Context(), websocket.MessageText, buildLighterSnapshotFrame(2, 200, 20, nowMs*1000, nowMs))
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	lWS := NewLighter(config.ExchangeConfig{
+		Enabled: true,
+		WSURL:   "ws" + strings.TrimPrefix(srv.URL, "http"),
+		Symbols: map[string]string{"ETH": "0"},
+	}, matrix, nil, depth)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- lWS.connectPublic(ctx)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if got, ok := matrix.ReadBBO(ExchangeLighter, SymbolETHPERP); ok && got.FeederReceiptNs != uint64(receivedAt.UnixNano()) {
+			afterReadNs := uint64(time.Now().UnixNano())
+			lo := uint64(sentAtNs.Load())
+			if got.FeederReceiptNs < lo || got.FeederReceiptNs > afterReadNs {
+				t.Fatalf("expected WS FeederReceiptNs in [%d, %d], got %d", lo, afterReadNs, got.FeederReceiptNs)
+			}
+			cancel()
+			<-done
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for Lighter WS BBO receipt timestamp")
+}
