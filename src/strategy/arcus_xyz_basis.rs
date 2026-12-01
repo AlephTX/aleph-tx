@@ -31,8 +31,8 @@ use crate::order_budget::OrderBudgetConfig;
 use crate::shm_reader::{NUM_EXCHANGES, NUM_SYMBOLS};
 use crate::strategy::basis_core::{
     BasisCoreAction, BasisCoreConfig, BasisCoreEngine, BasisLegConstraints, BasisMarketContext,
-    FundingSettlementConfig, LatencyBudgetConfig, NormalizedLegBook, ResidualRecoveryPolicy,
-    quantize_shared_step_qty, quantize_step_qty, session_regime_at,
+    BasisToxicityGuardConfig, FundingSettlementConfig, LatencyBudgetConfig, NormalizedLegBook,
+    ResidualRecoveryPolicy, quantize_shared_step_qty, quantize_step_qty, session_regime_at,
 };
 use crate::strategy::kalman_basis::{KalmanBasisConfig, KalmanBasisSnapshot, SessionRegime};
 use crate::strategy::oneleg::{
@@ -556,6 +556,8 @@ impl ArcusXyzBasisConfig {
             hedge_exit_fee_bps: self.hl_exit_fee_bps,
             fee_rebate_bps: self.fee_rebate_bps,
             take_fraction: self.take_fraction,
+            session_bands: None,
+            toxicity_guard: BasisToxicityGuardConfig::default(),
         }
     }
 

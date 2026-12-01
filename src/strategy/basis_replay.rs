@@ -319,6 +319,10 @@ pub struct BasisReplayConfig {
     pub hedge_taker_fee_bps: f64,
     #[serde(default = "default_tape_session_regime")]
     pub tape_session_regime: SessionRegime,
+    /// When true, `run_basis_tape_file` derives per-frame `SessionRegime` from `frame.now_ms`
+    /// via US-ET DST schedule instead of holding constant `tape_session_regime`.
+    #[serde(default)]
+    pub use_dynamic_session_regime: bool,
     #[serde(default)]
     pub execution_latency: ReplayExecutionLatencyConfig,
 }
@@ -413,6 +417,8 @@ pub struct BasisReplayReport {
     pub terminal_net_equity_delta_usd: f64,
     #[serde(default)]
     pub terminal_closable_l1: bool,
+    #[serde(default)]
+    pub toxicity_blocked_entries: u64,
 }
 
 struct ReplayCashLedger {
@@ -3216,6 +3222,7 @@ pub fn run_continuous_basis_replay(
         terminal_mtm_unrealized_usd,
         terminal_net_equity_delta_usd,
         terminal_closable_l1,
+        toxicity_blocked_entries: runner.engine.counters.toxicity_blocked_entries,
     })
 }
 
@@ -3391,6 +3398,11 @@ pub fn run_basis_tape_file(config_path: &Path, tape_path: &Path) -> Result<Basis
         Decimal::ONE,
         cfg.tape_session_regime,
     )?;
+    if cfg.use_dynamic_session_regime {
+        for frame in &mut basis_frames {
+            frame.regime = crate::strategy::basis_core::session_regime_at(frame.now_ms);
+        }
+    }
     basis_frames
         .retain(|f| f.now_ms >= cfg.window.warmup_start_ms && f.now_ms <= cfg.window.drain_end_ms);
     ensure!(
@@ -3514,6 +3526,8 @@ pub fn run_basis_benchmark() -> Result<BasisBenchmarkReport> {
         hedge_exit_fee_bps: 0.0,
         fee_rebate_bps: 0.0,
         take_fraction: 0.5,
+        session_bands: None,
+        toxicity_guard: Default::default(),
     };
     let constraints = BasisLegConstraints {
         primary_step_size: dec_s("0.01"),
@@ -3538,6 +3552,7 @@ pub fn run_basis_benchmark() -> Result<BasisBenchmarkReport> {
         primary_taker_fee_bps: 2.0,
         hedge_taker_fee_bps: 2.0,
         tape_session_regime: default_tape_session_regime(),
+        use_dynamic_session_regime: false,
         execution_latency: Default::default(),
     };
     let shielded_cfg = BasisReplayConfig {
@@ -3549,6 +3564,7 @@ pub fn run_basis_benchmark() -> Result<BasisBenchmarkReport> {
         primary_taker_fee_bps: 2.0,
         hedge_taker_fee_bps: 2.0,
         tape_session_regime: default_tape_session_regime(),
+        use_dynamic_session_regime: false,
         execution_latency: Default::default(),
     };
 
@@ -3614,6 +3630,8 @@ mod tests {
                 hedge_exit_fee_bps: 0.0,
                 fee_rebate_bps: 0.0,
                 take_fraction: 0.5,
+                session_bands: None,
+                toxicity_guard: Default::default(),
             },
             constraints: BasisLegConstraints::default(),
             window: ReplayWindowSpec {
@@ -3627,6 +3645,7 @@ mod tests {
             primary_taker_fee_bps: 2.0,
             hedge_taker_fee_bps: 2.0,
             tape_session_regime: SessionRegime::OffHours,
+            use_dynamic_session_regime: false,
             execution_latency: Default::default(),
         };
         let make_frame = |now_ms: u64, adl_shock: Option<AdlShockEvent>| BasisReplayFrame {
@@ -3731,6 +3750,8 @@ mod tests {
                 hedge_exit_fee_bps: 0.0,
                 fee_rebate_bps: 0.0,
                 take_fraction: 0.5,
+                session_bands: None,
+                toxicity_guard: Default::default(),
             },
             constraints: BasisLegConstraints {
                 primary_step_size: dec_s("0.01"),
@@ -3751,6 +3772,7 @@ mod tests {
             primary_taker_fee_bps: 2.0,
             hedge_taker_fee_bps: 2.0,
             tape_session_regime: SessionRegime::OffHours,
+            use_dynamic_session_regime: false,
             execution_latency: Default::default(),
         };
 
@@ -3947,6 +3969,8 @@ mod tests {
             hedge_exit_fee_bps: 0.0,
             fee_rebate_bps: 0.0,
             take_fraction: 0.5,
+            session_bands: None,
+            toxicity_guard: Default::default(),
         };
         core_cfg.require_reference_oracle_for_entry = false;
         let mut engine = BasisCoreEngine::new(core_cfg, BasisLegConstraints::default()).unwrap();
@@ -4090,6 +4114,8 @@ mod tests {
                 hedge_exit_fee_bps: 0.0,
                 fee_rebate_bps: 0.0,
                 take_fraction: 1.0,
+                session_bands: None,
+                toxicity_guard: Default::default(),
             },
             constraints: BasisLegConstraints::default(),
             window: ReplayWindowSpec {
@@ -4103,6 +4129,7 @@ mod tests {
             primary_taker_fee_bps: 0.0,
             hedge_taker_fee_bps: 0.0,
             tape_session_regime: SessionRegime::OffHours,
+            use_dynamic_session_regime: false,
             execution_latency: Default::default(),
         };
 
@@ -4232,6 +4259,8 @@ mod tests {
                 hedge_exit_fee_bps: 0.0,
                 fee_rebate_bps: 0.0,
                 take_fraction: 1.0,
+                session_bands: None,
+                toxicity_guard: Default::default(),
             },
             constraints: BasisLegConstraints::default(),
             window: ReplayWindowSpec {
@@ -4245,6 +4274,7 @@ mod tests {
             primary_taker_fee_bps: 0.0,
             hedge_taker_fee_bps: 0.0,
             tape_session_regime: SessionRegime::OffHours,
+            use_dynamic_session_regime: false,
             execution_latency: ReplayExecutionLatencyConfig::default(),
         }
     }
@@ -4959,5 +4989,50 @@ mod tests {
         assert_eq!(rep_halt.adl_halt_count, 1);
         assert!(rep_halt.terminal_inv_primary.abs() <= 1e-9);
         assert!(rep_halt.terminal_inv_hedge.abs() <= 1e-9);
+    }
+
+    #[test]
+    fn basis_replay_propagates_toxicity_counter_and_dynamic_session_bands() {
+        let mut cfg = latency_test_base_config();
+        cfg.use_dynamic_session_regime = true;
+        cfg.core.session_bands = Some(crate::strategy::basis_core::BasisSessionBandsConfig {
+            enabled: true,
+            us_rth: crate::strategy::basis_core::BasisSessionBandParams {
+                entry_bp: 5.0,
+                exit_bp: 0.0,
+                max_entry_bp: 30.0,
+                slippage_bps: 8.0,
+                persist_ms: Some(0),
+            },
+            non_rth: crate::strategy::basis_core::BasisSessionBandParams {
+                entry_bp: 15.0,
+                exit_bp: 0.0,
+                max_entry_bp: 40.0,
+                slippage_bps: 10.0,
+                persist_ms: Some(0),
+            },
+        });
+        cfg.core.toxicity_guard = crate::strategy::basis_core::BasisToxicityGuardConfig {
+            enabled: true,
+            max_entry_primary_age_ms: 500,
+            max_entry_hedge_age_ms: 500,
+            max_entry_combined_spread_bps: 8.0,
+            jump_window_ms: 2_000,
+            max_hedge_abs_move_bps: 10.0,
+        };
+        let mut f1 = mk_frame(2_000, "99.80", "100.00", "100.20", "100.22", None); // wide 22 bp spread -> blocked
+        f1.regime = SessionRegime::UsRth;
+        let mut f2 = mk_frame(3_000, "99.98", "100.00", "100.09", "100.11", None); // -11 bp hedge move in 1s -> blocked by velocity
+        f2.regime = SessionRegime::UsRth;
+        let mut f3 = mk_frame(6_000, "99.98", "100.00", "100.09", "100.11", None); // +9 bp after jump_window_ms=2_000 decays -> enters in UsRth!
+        f3.regime = SessionRegime::UsRth;
+        let rep = run_continuous_basis_replay(&cfg, &[f1, f2, f3]).unwrap();
+        assert_eq!(rep.toxicity_blocked_entries, 2);
+        assert_eq!(rep.entries_filled, 1);
+
+        // If frame is OffHours (entry_bp = 15.0), +9 bp must NOT enter even with clean books.
+        let f4 = mk_frame(6_000, "99.98", "100.00", "100.09", "100.11", None);
+        let rep_off = run_continuous_basis_replay(&cfg, &[f4]).unwrap();
+        assert_eq!(rep_off.entries_filled, 0);
     }
 }

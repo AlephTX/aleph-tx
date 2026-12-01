@@ -698,6 +698,145 @@ impl RollingRttTracker {
     }
 }
 
+/// Session-specific hurdle parameters promoted into [`BasisCoreConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BasisSessionBandParams {
+    pub entry_bp: f64,
+    pub exit_bp: f64,
+    pub max_entry_bp: f64,
+    pub slippage_bps: f64,
+    /// Optional session-specific causal persistence override (`None` inherits `BasisCoreConfig::persist_ms`).
+    pub persist_ms: Option<u64>,
+}
+
+impl Default for BasisSessionBandParams {
+    fn default() -> Self {
+        Self {
+            entry_bp: 5.0,
+            exit_bp: 0.0,
+            max_entry_bp: 35.0,
+            slippage_bps: 8.0,
+            persist_ms: None,
+        }
+    }
+}
+
+impl BasisSessionBandParams {
+    pub fn validate(&self, label: &str) -> Result<()> {
+        ensure!(
+            self.entry_bp.is_finite()
+                && self.exit_bp.is_finite()
+                && self.max_entry_bp.is_finite()
+                && self.entry_bp > 0.0
+                && self.max_entry_bp > self.entry_bp,
+            "session_bands.{label} requires finite 0 < entry_bp < max_entry_bp"
+        );
+        ensure!(
+            self.slippage_bps.is_finite() && self.slippage_bps > 0.0 && self.slippage_bps <= 100.0,
+            "session_bands.{label}.slippage_bps must be in (0, 100]"
+        );
+        Ok(())
+    }
+}
+
+/// Session-aware entry/exit band hurdles covering `US_RTH` and Non-RTH regimes.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BasisSessionBandsConfig {
+    pub enabled: bool,
+    pub us_rth: BasisSessionBandParams,
+    pub non_rth: BasisSessionBandParams,
+}
+
+impl Default for BasisSessionBandsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            us_rth: BasisSessionBandParams {
+                entry_bp: 5.0,
+                exit_bp: 0.0,
+                max_entry_bp: 30.0,
+                slippage_bps: 8.0,
+                persist_ms: None,
+            },
+            non_rth: BasisSessionBandParams {
+                entry_bp: 8.0,
+                exit_bp: 0.5,
+                max_entry_bp: 40.0,
+                slippage_bps: 10.0,
+                persist_ms: None,
+            },
+        }
+    }
+}
+
+impl BasisSessionBandsConfig {
+    pub fn validate(&self) -> Result<()> {
+        self.us_rth.validate("us_rth")?;
+        self.non_rth.validate("non_rth")?;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn active_band(&self, regime: SessionRegime) -> BasisSessionBandParams {
+        match regime {
+            SessionRegime::UsRth => self.us_rth,
+            SessionRegime::PreMarket | SessionRegime::PostMarket | SessionRegime::OffHours => {
+                self.non_rth
+            }
+        }
+    }
+}
+
+/// Causal entry-only adverse-selection, freshness, spread, and hedge jump velocity guard.
+///
+/// Strictly enforced ONLY on Priority 2 new entries — Priority 0 unplanned residuals and
+/// Priority 1 paired exits remain permanently exempt so risk reduction is never blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BasisToxicityGuardConfig {
+    pub enabled: bool,
+    /// Entry-only max receipt age for primary leg (`ms`, `0` disables).
+    pub max_entry_primary_age_ms: u64,
+    /// Entry-only max receipt age for hedge leg (`ms`, `0` disables).
+    pub max_entry_hedge_age_ms: u64,
+    /// Entry-only ceiling on combined L1 spread sum across both legs (`bps`, `0.0` disables).
+    pub max_entry_combined_spread_bps: f64,
+    /// Trailing causal window (`ms`) for hedge mid velocity check (`0` disables velocity check).
+    pub jump_window_ms: u64,
+    /// Entry-only ceiling on peak-to-trough hedge mid move inside `jump_window_ms` (`bps`, `0.0` disables).
+    pub max_hedge_abs_move_bps: f64,
+}
+
+impl Default for BasisToxicityGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_entry_primary_age_ms: 0,
+            max_entry_hedge_age_ms: 0,
+            max_entry_combined_spread_bps: 0.0,
+            jump_window_ms: 3_000,
+            max_hedge_abs_move_bps: 0.0,
+        }
+    }
+}
+
+impl BasisToxicityGuardConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.max_entry_combined_spread_bps.is_finite()
+                && self.max_entry_combined_spread_bps >= 0.0,
+            "toxicity_guard.max_entry_combined_spread_bps must be finite and >= 0"
+        );
+        ensure!(
+            self.max_hedge_abs_move_bps.is_finite() && self.max_hedge_abs_move_bps >= 0.0,
+            "toxicity_guard.max_hedge_abs_move_bps must be finite and >= 0"
+        );
+        Ok(())
+    }
+}
+
 /// Optional real-time funding, multi-source oracle, and latency context for [`BasisCoreEngine`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BasisMarketContext<'a> {
@@ -762,6 +901,12 @@ pub struct BasisCoreConfig {
     /// Fraction of fee-filtered profitable L2 depth to consume per entry (`(0.0, 1.0]`, default `0.5`).
     #[serde(default = "default_take_fraction")]
     pub take_fraction: f64,
+    /// Optional dynamic session-band hurdles (`US_RTH` vs Non-RTH). Default `None`.
+    #[serde(default)]
+    pub session_bands: Option<BasisSessionBandsConfig>,
+    /// Causal entry-only freshness, spread, and jump velocity guard. Default disabled.
+    #[serde(default)]
+    pub toxicity_guard: BasisToxicityGuardConfig,
 }
 
 impl BasisCoreConfig {
@@ -865,6 +1010,10 @@ impl BasisCoreConfig {
             self.take_fraction.is_finite() && self.take_fraction > 0.0 && self.take_fraction <= 1.0,
             "take_fraction must be finite and in (0.0, 1.0]"
         );
+        if let Some(bands) = &self.session_bands {
+            bands.validate()?;
+        }
+        self.toxicity_guard.validate()?;
         Ok(())
     }
 
@@ -1006,6 +1155,7 @@ pub struct BasisCoreCounters {
     pub leung_li_blocked: u64,
     pub persist_reset_count: u64,
     pub brake_scaled_count: u64,
+    pub toxicity_blocked_entries: u64,
 }
 
 /// Venue-agnostic paired-venue basis engine.
@@ -1027,6 +1177,7 @@ pub struct BasisCoreEngine {
     kalman: Option<KalmanBasisFilter>,
     last_kalman_snapshot: Option<KalmanBasisSnapshot>,
     rtt_tracker: RollingRttTracker,
+    hedge_mid_history: VecDeque<(u64, f64)>,
     pub counters: BasisCoreCounters,
 }
 
@@ -1059,6 +1210,7 @@ impl BasisCoreEngine {
             kalman,
             last_kalman_snapshot: None,
             rtt_tracker: RollingRttTracker::new(rtt_cap),
+            hedge_mid_history: VecDeque::with_capacity(64),
             counters: BasisCoreCounters::default(),
         })
     }
@@ -1328,6 +1480,27 @@ impl BasisCoreEngine {
             self.rtt_tracker.push(rtt_ms);
         }
 
+        let (eff_entry_bp, eff_band_exit_bp, eff_max_entry_bp, eff_slippage_bps, eff_persist_ms) =
+            match self.config.session_bands {
+                Some(bands) if bands.enabled => {
+                    let b = bands.active_band(regime);
+                    (
+                        b.entry_bp,
+                        b.exit_bp,
+                        b.max_entry_bp,
+                        b.slippage_bps,
+                        b.persist_ms.unwrap_or(self.config.persist_ms),
+                    )
+                }
+                _ => (
+                    self.config.entry_bp,
+                    self.config.exit_bp,
+                    self.config.max_entry_bp,
+                    self.config.slippage_bps,
+                    self.config.persist_ms,
+                ),
+            };
+
         // Priority 0: Handle unplanned residual / ADL imbalance on either leg.
         let net_residual = self.inv_primary + self.inv_hedge;
         if net_residual.abs() > self.dust_qty {
@@ -1441,6 +1614,34 @@ impl BasisCoreEngine {
         }
 
         let combined_spread_bps = (((pa - pb) / pm + (ha - hb) / hm) * 1e4).max(0.0);
+        if self.config.toxicity_guard.enabled
+            && self.config.toxicity_guard.jump_window_ms > 0
+            && self.config.toxicity_guard.max_hedge_abs_move_bps > 0.0
+        {
+            let cutoff = now_ms.saturating_sub(self.config.toxicity_guard.jump_window_ms);
+            while let Some(&(ts, _)) = self.hedge_mid_history.front() {
+                if ts < cutoff {
+                    self.hedge_mid_history.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if self
+                .hedge_mid_history
+                .back()
+                .is_some_and(|&(ts, _)| ts > now_ms)
+            {
+                self.hedge_mid_history.clear();
+            }
+            if self
+                .hedge_mid_history
+                .back()
+                .is_some_and(|&(ts, _)| ts == now_ms)
+            {
+                self.hedge_mid_history.pop_back();
+            }
+            self.hedge_mid_history.push_back((now_ms, hm));
+        }
         let kalman_snap = if let Some(kalman) = self.kalman.as_mut() {
             let basis_bps = (pm / hm - 1.0) * 1e4;
             let snap = kalman.observe(now_ms, basis_bps, combined_spread_bps, regime);
@@ -1489,7 +1690,7 @@ impl BasisCoreEngine {
             } else {
                 0.0
             };
-            let eff_exit_bp = self.config.exit_bp + funding_exit_adj_bp;
+            let eff_exit_bp = eff_band_exit_bp + funding_exit_adj_bp;
             if timed_out || (close_edge_bp >= eff_exit_bp && refresh_ok) {
                 let direction_primary_buy = pos_sign < 0;
                 let p_touch = if direction_primary_buy {
@@ -1503,14 +1704,14 @@ impl BasisCoreEngine {
                     hedge.ask_px
                 };
                 let Some(primary_limit_px) =
-                    protective_limit(p_touch, direction_primary_buy, self.config.slippage_bps)
+                    protective_limit(p_touch, direction_primary_buy, eff_slippage_bps)
                 else {
                     return BasisCoreAction::Hold {
                         reason: "invalid_exit_limit",
                     };
                 };
                 let Some(hedge_limit_px) =
-                    protective_limit(h_touch, !direction_primary_buy, self.config.slippage_bps)
+                    protective_limit(h_touch, !direction_primary_buy, eff_slippage_bps)
                 else {
                     return BasisCoreAction::Hold {
                         reason: "invalid_exit_limit",
@@ -1586,6 +1787,44 @@ impl BasisCoreEngine {
                 reason: "awaiting_post_trade_refresh",
             };
         }
+        if self.config.toxicity_guard.enabled {
+            let tg = &self.config.toxicity_guard;
+            let tox_reason = if tg.max_entry_primary_age_ms > 0
+                && now_ms.saturating_sub(primary.receipt_ms) > tg.max_entry_primary_age_ms
+            {
+                Some("toxicity_stale_entry_primary")
+            } else if tg.max_entry_hedge_age_ms > 0
+                && now_ms.saturating_sub(hedge.receipt_ms) > tg.max_entry_hedge_age_ms
+            {
+                Some("toxicity_stale_entry_hedge")
+            } else if tg.max_entry_combined_spread_bps > 0.0
+                && combined_spread_bps > tg.max_entry_combined_spread_bps
+            {
+                Some("toxicity_wide_spread")
+            } else if tg.jump_window_ms > 0
+                && tg.max_hedge_abs_move_bps > 0.0
+                && self.hedge_mid_history.len() >= 2
+            {
+                let (mut min_h, mut max_h) = (hm, hm);
+                for &(_, v) in &self.hedge_mid_history {
+                    min_h = min_h.min(v);
+                    max_h = max_h.max(v);
+                }
+                let move_bps = if min_h > 0.0 {
+                    (max_h / min_h).ln().abs() * 1e4
+                } else {
+                    f64::INFINITY
+                };
+                (move_bps > tg.max_hedge_abs_move_bps).then_some("toxicity_hedge_jump_velocity")
+            } else {
+                None
+            };
+            if let Some(reason) = tox_reason {
+                self.reset_persist();
+                self.counters.toxicity_blocked_entries += 1;
+                return BasisCoreAction::Hold { reason };
+            }
+        }
         let (rtt_clip_scale, eff_entry_slippage_bps) = if self.config.latency_budget.enabled {
             let lb = &self.config.latency_budget;
             if let Some(p95_ms) = self
@@ -1604,10 +1843,8 @@ impl BasisCoreEngine {
                     .filter(|v| v.is_finite() && *v > 0.0)
                     .unwrap_or(1.0);
                 let drift_bps = lb.vol_drift_k * sigma * (p95_ms / 1_000.0).sqrt();
-                let eff_slip = (self.config.slippage_bps + drift_bps).clamp(
-                    self.config.slippage_bps,
-                    lb.max_slippage_bps.max(self.config.slippage_bps),
-                );
+                let eff_slip = (eff_slippage_bps + drift_bps)
+                    .clamp(eff_slippage_bps, lb.max_slippage_bps.max(eff_slippage_bps));
                 let scale = if p95_ms > lb.target_rtt_ms {
                     let span = (lb.max_entry_rtt_ms - lb.target_rtt_ms).max(1.0);
                     let frac = ((p95_ms - lb.target_rtt_ms) / span).clamp(0.0, 1.0);
@@ -1617,10 +1854,10 @@ impl BasisCoreEngine {
                 };
                 (scale, eff_slip)
             } else {
-                (1.0, self.config.slippage_bps)
+                (1.0, eff_slippage_bps)
             }
         } else {
-            (1.0, self.config.slippage_bps)
+            (1.0, eff_slippage_bps)
         };
 
         let effective_oracle_px = if let Some(ref policy) = self.config.multi_oracle {
@@ -1707,8 +1944,7 @@ impl BasisCoreEngine {
             0.0
         };
         let roundtrip_fee_bp = self.config.total_roundtrip_fee_bps();
-        let req_edge_bp =
-            self.config.entry_bp + penalty_bp + spread_surcharge_bp + roundtrip_fee_bp;
+        let req_edge_bp = eff_entry_bp + penalty_bp + spread_surcharge_bp + roundtrip_fee_bp;
         let mut best_dir = 0_i8;
         let mut best_raw_bp = f64::NEG_INFINITY;
         let mut leung_li_hit = false;
@@ -1725,7 +1961,7 @@ impl BasisCoreEngine {
                 continue;
             }
             let raw_bp = if dir > 0 { edge_pos_bp } else { edge_neg_bp };
-            if raw_bp > self.config.max_entry_bp {
+            if raw_bp > eff_max_entry_bp {
                 leung_li_hit = true;
                 continue;
             }
@@ -1783,7 +2019,7 @@ impl BasisCoreEngine {
             };
         }
 
-        if self.config.persist_ms > 0 {
+        if eff_persist_ms > 0 {
             if self.armed_dir != Some(best_dir) {
                 if self.armed_dir.is_some() {
                     self.counters.persist_reset_count += 1;
@@ -1794,7 +2030,7 @@ impl BasisCoreEngine {
                     reason: "persistence_arming",
                 };
             }
-            if now_ms.saturating_sub(self.armed_since_ms) < self.config.persist_ms {
+            if now_ms.saturating_sub(self.armed_since_ms) < eff_persist_ms {
                 return BasisCoreAction::Hold {
                     reason: "persistence_waiting",
                 };
@@ -1998,6 +2234,8 @@ pub(crate) mod wp1_shared_fixtures {
             hedge_exit_fee_bps: 0.0,
             fee_rebate_bps: 0.0,
             take_fraction: default_take_fraction(),
+            session_bands: None,
+            toxicity_guard: BasisToxicityGuardConfig::default(),
         }
     }
 
@@ -2139,6 +2377,8 @@ mod tests {
             hedge_exit_fee_bps: 0.0,
             fee_rebate_bps: 0.0,
             take_fraction: default_take_fraction(),
+            session_bands: None,
+            toxicity_guard: BasisToxicityGuardConfig::default(),
         }
     }
 
@@ -3041,5 +3281,196 @@ mod tests {
             session_regime_at(to_ms(2026, 7, 18, 15, 0)),
             SessionRegime::OffHours
         );
+    }
+
+    #[test]
+    fn basis_core_session_bands_and_toxicity_guard_enforce_entry_only_safety() {
+        let mut cfg = base_cfg();
+        cfg.require_reference_oracle_for_entry = false;
+        cfg.session_bands = Some(BasisSessionBandsConfig {
+            enabled: true,
+            us_rth: BasisSessionBandParams {
+                entry_bp: 5.0,
+                exit_bp: 0.0,
+                max_entry_bp: 25.0,
+                slippage_bps: 8.0,
+                persist_ms: Some(250),
+            },
+            non_rth: BasisSessionBandParams {
+                entry_bp: 12.0,
+                exit_bp: 1.0,
+                max_entry_bp: 40.0,
+                slippage_bps: 10.0,
+                persist_ms: Some(0),
+            },
+        });
+        cfg.toxicity_guard = BasisToxicityGuardConfig {
+            enabled: true,
+            max_entry_primary_age_ms: 150,
+            max_entry_hedge_age_ms: 150,
+            max_entry_combined_spread_bps: 12.0,
+            jump_window_ms: 3_000,
+            max_hedge_abs_move_bps: 15.0,
+        };
+        let guard = DailyLossGuard::open(None, 0.05, 5_000.0, 100).unwrap();
+        let mut engine = BasisCoreEngine::new(cfg, BasisLegConstraints::default()).unwrap();
+
+        // 1. 9.0 bp edge clears UsRth (5.0 bp, requires 250ms persist) but NOT OffHours (12.0 bp).
+        let p_ok =
+            NormalizedLegBook::from_l1(10_000, 10_000, d("99.98"), d("10"), d("100.00"), d("10"))
+                .unwrap();
+        let h_9bp =
+            NormalizedLegBook::from_l1(10_000, 10_000, d("100.09"), d("10"), d("100.11"), d("10"))
+                .unwrap();
+        assert_eq!(
+            engine.on_books(
+                10_000,
+                &p_ok,
+                &h_9bp,
+                &guard,
+                true,
+                None,
+                SessionRegime::OffHours
+            ),
+            BasisCoreAction::Hold {
+                reason: "below_entry_threshold"
+            }
+        );
+        assert_eq!(
+            engine.on_books(
+                10_000,
+                &p_ok,
+                &h_9bp,
+                &guard,
+                true,
+                None,
+                SessionRegime::UsRth
+            ),
+            BasisCoreAction::Hold {
+                reason: "persistence_arming"
+            }
+        );
+        let p_ok_2 =
+            NormalizedLegBook::from_l1(10_250, 10_250, d("99.98"), d("10"), d("100.00"), d("10"))
+                .unwrap();
+        let h_9bp_2 =
+            NormalizedLegBook::from_l1(10_250, 10_250, d("100.09"), d("10"), d("100.11"), d("10"))
+                .unwrap();
+        assert!(matches!(
+            engine.on_books(
+                10_250,
+                &p_ok_2,
+                &h_9bp_2,
+                &guard,
+                true,
+                None,
+                SessionRegime::UsRth
+            ),
+            BasisCoreAction::EnterPairIoc { .. }
+        ));
+
+        // 2. While holding paired inventory, Priority 1 exit is NEVER blocked by entry toxicity guard!
+        // Book age 200ms > entry-only max_entry_primary_age_ms (150ms), spread 15bp > 12bp, and huge jump.
+        engine.reconcile_positions(d("1.0"), d("-1.0"), 10_250, 10_250, 10_250);
+        let p_exit_stale = NormalizedLegBook::from_l1(
+            10_300,
+            10_300,
+            d("100.20"),
+            d("10"),
+            d("100.35"), // wide spread > 12 bp & age 200ms > 150ms (still <= hard 250ms book ceiling)
+            d("10"),
+        )
+        .unwrap();
+        let h_exit_jump = NormalizedLegBook::from_l1(
+            10_300,
+            10_300,
+            d("99.80"),
+            d("10"),
+            d("99.85"),
+            d("10"), // huge jump from 100.10
+        )
+        .unwrap();
+        assert!(matches!(
+            engine.on_books(
+                10_500,
+                &p_exit_stale,
+                &h_exit_jump,
+                &guard,
+                true,
+                None,
+                SessionRegime::OffHours
+            ),
+            BasisCoreAction::ExitPairIoc { .. }
+        ));
+
+        // 3. When flat again: verify freshness, wide spread, and hedge jump toxicity blocks.
+        engine.reconcile_positions(Decimal::ZERO, Decimal::ZERO, 10_500, 10_500, 10_500);
+        let p_stale_entry =
+            NormalizedLegBook::from_l1(11_400, 11_400, d("99.98"), d("10"), d("100.00"), d("10"))
+                .unwrap();
+        let h_fresh =
+            NormalizedLegBook::from_l1(11_550, 11_550, d("100.20"), d("10"), d("100.22"), d("10"))
+                .unwrap();
+        assert_eq!(
+            engine.on_books(
+                11_600,
+                &p_stale_entry,
+                &h_fresh,
+                &guard,
+                true,
+                None,
+                SessionRegime::OffHours
+            ),
+            BasisCoreAction::Hold {
+                reason: "toxicity_stale_entry_primary"
+            }
+        );
+
+        let p_wide = NormalizedLegBook::from_l1(
+            11_600,
+            11_600,
+            d("99.80"),
+            d("10"),
+            d("100.00"),
+            d("10"), // 20 bp primary spread
+        )
+        .unwrap();
+        assert_eq!(
+            engine.on_books(
+                11_600,
+                &p_wide,
+                &h_fresh,
+                &guard,
+                true,
+                None,
+                SessionRegime::OffHours
+            ),
+            BasisCoreAction::Hold {
+                reason: "toxicity_wide_spread"
+            }
+        );
+
+        // Hedge jumped +20 bp between 11_550 and 11_600 within jump_window_ms=3000 -> blocked!
+        let p_clean =
+            NormalizedLegBook::from_l1(11_700, 11_700, d("100.18"), d("10"), d("100.20"), d("10"))
+                .unwrap();
+        let h_jumped =
+            NormalizedLegBook::from_l1(11_700, 11_700, d("100.40"), d("10"), d("100.42"), d("10"))
+                .unwrap();
+        assert_eq!(
+            engine.on_books(
+                11_700,
+                &p_clean,
+                &h_jumped,
+                &guard,
+                true,
+                None,
+                SessionRegime::OffHours
+            ),
+            BasisCoreAction::Hold {
+                reason: "toxicity_hedge_jump_velocity"
+            }
+        );
+        assert_eq!(engine.counters.toxicity_blocked_entries, 3);
     }
 }

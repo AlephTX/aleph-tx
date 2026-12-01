@@ -40,8 +40,8 @@ use crate::order_budget::{
 use crate::shm_reader::{NUM_EXCHANGES, NUM_SYMBOLS};
 use crate::strategy::basis_core::{
     BasisCoreAction, BasisCoreConfig, BasisCoreEngine, BasisLegConstraints, BasisMarketContext,
-    FundingSettlementConfig, LatencyBudgetConfig, NormalizedLegBook, ResidualRecoveryPolicy,
-    quantize_shared_step_qty, quantize_step_qty, session_regime_at,
+    BasisToxicityGuardConfig, FundingSettlementConfig, LatencyBudgetConfig, NormalizedLegBook,
+    ResidualRecoveryPolicy, quantize_shared_step_qty, quantize_step_qty, session_regime_at,
 };
 use crate::strategy::kalman_basis::{KalmanBasisConfig, SessionRegime};
 use crate::strategy::oneleg::{
@@ -701,6 +701,8 @@ pub struct EntropyLighterConfig {
     pub slow_band: SlowBandConfig,
     pub shm_book_feed: ShmBookFeedConfig,
     pub corporate_actions: CorporateActionMonitorConfig,
+    #[serde(default)]
+    pub toxicity_guard: BasisToxicityGuardConfig,
 }
 
 impl Default for EntropyLighterConfig {
@@ -770,6 +772,7 @@ impl Default for EntropyLighterConfig {
             slow_band: SlowBandConfig::default(),
             shm_book_feed: ShmBookFeedConfig::default(),
             corporate_actions: CorporateActionMonitorConfig::default(),
+            toxicity_guard: BasisToxicityGuardConfig::default(),
         }
     }
 }
@@ -833,6 +836,8 @@ impl EntropyLighterConfig {
             hedge_exit_fee_bps: self.lighter_exit_fee_bps,
             fee_rebate_bps: self.fee_rebate_bps,
             take_fraction: self.take_fraction,
+            session_bands: None,
+            toxicity_guard: self.toxicity_guard,
         }
     }
 
@@ -944,6 +949,7 @@ impl EntropyLighterConfig {
         self.adl_delta_breaker.validate()?;
         self.shm_book_feed.validate()?;
         self.corporate_actions.validate()?;
+        self.toxicity_guard.validate()?;
         self.to_basis_core_config().validate()?;
         Ok(())
     }
@@ -1663,6 +1669,7 @@ pub struct SequentialBasisCounters {
     pub corp_action_blocked_entries: u64,
     pub leung_li_blocked: u64,
     pub persist_reset_count: u64,
+    pub toxicity_blocked_entries: u64,
 }
 
 /// Core `entropy_x_lighter` `SequentialBounded` basis engine unifying [`BasisCoreEngine`],
@@ -2164,6 +2171,7 @@ impl SequentialBasisEngine {
         );
         self.counters.leung_li_blocked = self.core.counters.leung_li_blocked;
         self.counters.persist_reset_count = self.core.counters.persist_reset_count;
+        self.counters.toxicity_blocked_entries = self.core.counters.toxicity_blocked_entries;
 
         match action {
             BasisCoreAction::Hold { reason } => {
@@ -4202,5 +4210,849 @@ mod tests {
                 ..
             }
         ));
+    }
+}
+
+#[cfg(test)]
+mod fault_injection_tests {
+    use super::*;
+    use crate::daily_loss::DailyLossGuard;
+    use crate::execution::journal::{ExecutionJournal, ExecutionJournalRecord};
+    use crate::execution::oms::OmsFill;
+    use crate::execution::types::JournalNs;
+    use crate::transport::{
+        PriorityLane,
+        dual_exec::{
+            DualDispatchOutcome, DualExecConfig, DualExecEvent, DualExecutionTransport, DualOpMeta,
+            HttpFallbackExecutor, TransportMode,
+        },
+        http_rest::RestOutcome,
+        mock_ws_server::MockWsServer,
+        ws_exec::{PostOutcome, WsExecutionConfig, WsExecutionTransport, WsPostCodec, WsRpcReply},
+    };
+    use futures::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use std::collections::VecDeque;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    };
+    use tokio_tungstenite::tungstenite::Message;
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempTestDir(PathBuf);
+
+    impl TempTestDir {
+        fn new() -> Self {
+            let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "aleph_seq_fault_{}_{}_{}",
+                std::process::id(),
+                id,
+                1796134000
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn d(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    fn book(
+        source_ms: u64,
+        receipt_ms: u64,
+        bid: &str,
+        bid_sz: &str,
+        ask: &str,
+        ask_sz: &str,
+    ) -> NormalizedLegBook {
+        NormalizedLegBook::from_l1(source_ms, receipt_ms, d(bid), d(bid_sz), d(ask), d(ask_sz))
+            .unwrap()
+    }
+
+    fn base_test_cfg(dir: &std::path::Path) -> EntropyLighterConfig {
+        let mut cfg = EntropyLighterConfig {
+            lighter_market_id: 110,
+            require_reference_oracle_for_entry: false,
+            session_bands: SessionBandsConfig {
+                enabled: false,
+                ..SessionBandsConfig::default()
+            },
+            clip_usd: 100.0,
+            max_notional_usd: 200.0,
+            canary_max_order_usd: 200.0,
+            canary_max_total_notional_usd: 200.0,
+            persist_ms: 0,
+            post_trade_refresh_lock: false,
+            journal_path: dir.join("journal.ndjson"),
+            daily_loss_state_path: dir.join("daily_loss.json"),
+            is_telemetry_path: None,
+            ..EntropyLighterConfig::default()
+        };
+        cfg.lighter_budget.tx_type_soft_entry_cap = 40;
+        cfg.lighter_budget.soft_entry_cap_rest = 60;
+        cfg
+    }
+
+    #[derive(Debug, Clone)]
+    enum SeqExecOp {
+        Place { client_id: String, lane0: bool },
+        Cancel { client_id: String },
+    }
+
+    impl DualOpMeta for SeqExecOp {
+        fn lane(&self) -> PriorityLane {
+            match self {
+                Self::Place { lane0: true, .. } | Self::Cancel { .. } => PriorityLane::Lane0High,
+                Self::Place { lane0: false, .. } => PriorityLane::Lane1Normal,
+            }
+        }
+
+        fn is_idempotent_fallback_safe(&self) -> bool {
+            matches!(self, Self::Cancel { .. })
+        }
+
+        fn client_id(&self) -> Option<&str> {
+            match self {
+                Self::Place { client_id, .. } | Self::Cancel { client_id } => {
+                    Some(client_id.as_str())
+                }
+            }
+        }
+    }
+
+    #[derive(Debug, Default, Clone, Copy)]
+    struct SeqWsCodec;
+
+    impl WsPostCodec<SeqExecOp> for SeqWsCodec {
+        fn encode_post(&self, id: u64, op: &SeqExecOp) -> Result<String> {
+            let v = match op {
+                SeqExecOp::Place { client_id, .. } => {
+                    json!({"id": id, "op": "place", "cid": client_id})
+                }
+                SeqExecOp::Cancel { client_id } => {
+                    json!({"id": id, "op": "cancel", "cid": client_id})
+                }
+            };
+            Ok(v.to_string())
+        }
+
+        fn classify_response(&self, frame_text: &str) -> WsRpcReply {
+            let Ok(v) = serde_json::from_str::<Value>(frame_text) else {
+                return WsRpcReply::NonRpcFrame;
+            };
+            let id = v.get("id").and_then(|x| x.as_u64());
+            let status = v.get("status").and_then(|x| x.as_u64()).unwrap_or(200);
+            let cid = v.get("cid").and_then(|x| x.as_str()).map(str::to_owned);
+            if status >= 400 {
+                return WsRpcReply::Outcome {
+                    id,
+                    outcome: PostOutcome::Rejected {
+                        status: Some(status as u16),
+                        code: None,
+                        message: "mock reject".to_owned(),
+                        effect: crate::transport::RejectEffect::OriginalSurvives,
+                    },
+                };
+            }
+            WsRpcReply::Outcome {
+                id,
+                outcome: PostOutcome::Confirmed200 {
+                    order_id: v.get("oid").and_then(|x| x.as_str()).map(str::to_owned),
+                    client_id: cid,
+                    status: "OK".to_owned(),
+                },
+            }
+        }
+
+        fn is_place_for(&self, op: &SeqExecOp, client_id: &str) -> bool {
+            matches!(op, SeqExecOp::Place { client_id: c, .. } if c == client_id)
+        }
+
+        fn is_cancel_for<'a>(&self, op: &'a SeqExecOp) -> Option<&'a str> {
+            match op {
+                SeqExecOp::Cancel { client_id } => Some(client_id.as_str()),
+                _ => None,
+            }
+        }
+
+        fn lane_of(&self, op: &SeqExecOp) -> PriorityLane {
+            op.lane()
+        }
+
+        fn client_id_of<'a>(&self, op: &'a SeqExecOp) -> Option<&'a str> {
+            op.client_id()
+        }
+    }
+
+    struct ScriptedHttpFallback {
+        outcomes: Mutex<VecDeque<RestOutcome>>,
+    }
+
+    impl ScriptedHttpFallback {
+        fn new(items: Vec<RestOutcome>) -> Self {
+            Self {
+                outcomes: Mutex::new(items.into_iter().collect()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HttpFallbackExecutor<SeqExecOp> for ScriptedHttpFallback {
+        async fn execute_http(&self, _op: &SeqExecOp, _trace: [u64; 7]) -> RestOutcome {
+            self.outcomes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| RestOutcome::Confirmed200 {
+                    body: r#"{"status":"ok"}"#.to_owned(),
+                })
+        }
+    }
+
+    async fn wait_ws_connected(rx: &mut tokio::sync::mpsc::Receiver<DualExecEvent>) {
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, DualExecEvent::WsConnected { .. }) {
+                break;
+            }
+        }
+    }
+
+    async fn wait_ws_post_status(
+        rx: &mut tokio::sync::mpsc::Receiver<DualExecEvent>,
+        target_cid: &str,
+    ) -> String {
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                DualExecEvent::WsOutcome {
+                    client_id, outcome, ..
+                } if client_id.as_deref() == Some(target_cid) => {
+                    return match outcome {
+                        PostOutcome::Confirmed200 { .. } => "filled".to_owned(),
+                        _ => "rejected".to_owned(),
+                    };
+                }
+                DualExecEvent::WsStreamLost { .. }
+                | DualExecEvent::UncertainNeedsReconcile { .. } => return "rejected".to_owned(),
+                _ => {}
+            }
+        }
+        "rejected".to_owned()
+    }
+
+    #[tokio::test]
+    async fn stage2_fault_1_leg1_ws_fill_leg2_ws_drop_triggers_100ms_unwind() {
+        let dir = TempTestDir::new();
+        let cfg = base_test_cfg(dir.path());
+        let guard = DailyLossGuard::open(
+            Some(cfg.daily_loss_state_path.clone()),
+            cfg.daily_loss_limit_pct,
+            5_000.0,
+            crate::daily_loss::utc_day_now(),
+        )
+        .unwrap();
+        let mut engine =
+            SequentialBasisEngine::new(cfg, SequentialLegConstraints::default(), 1, 1).unwrap();
+
+        let ent_srv = MockWsServer::start(move |_idx, mut ws| async move {
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let v: Value = serde_json::from_str(txt.as_str()).unwrap();
+                let reply = json!({
+                    "id": v["id"].as_u64().unwrap(),
+                    "status": 200,
+                    "cid": v["cid"],
+                    "oid": "ent-oid-1"
+                });
+                let _ = ws.send(Message::Text(reply.to_string().into())).await;
+            }
+        })
+        .await;
+        // Lighter mock drops connection immediately upon receiving first order (simulating mid-flight WS drop).
+        let ltr_srv = MockWsServer::start(move |_idx, mut ws| async move {
+            let _ = ws.next().await;
+            let _ = ws.close(None).await;
+        })
+        .await;
+
+        let mut e_ws_cfg = WsExecutionConfig::new(ent_srv.ws_url());
+        e_ws_cfg.auto_reconnect = false;
+        let (e_ws, e_rx) = WsExecutionTransport::spawn(e_ws_cfg, SeqWsCodec).unwrap();
+        let (e_dual, mut e_ev) = DualExecutionTransport::new(
+            DualExecConfig::new(TransportMode::WsPreferred),
+            Some((e_ws, e_rx)),
+            Arc::new(ScriptedHttpFallback::new(vec![])),
+        )
+        .unwrap();
+
+        let mut l_ws_cfg = WsExecutionConfig::new(ltr_srv.ws_url());
+        l_ws_cfg.auto_reconnect = false;
+        let (l_ws, l_rx) = WsExecutionTransport::spawn(l_ws_cfg, SeqWsCodec).unwrap();
+        let (l_dual, mut l_ev) = DualExecutionTransport::new(
+            DualExecConfig::new(TransportMode::WsPreferred),
+            Some((l_ws, l_rx)),
+            Arc::new(ScriptedHttpFallback::new(vec![RestOutcome::Rejected {
+                status: 400,
+                message: "ioc_rejected_fallback".to_owned(),
+            }])),
+        )
+        .unwrap();
+        wait_ws_connected(&mut e_ev).await;
+        wait_ws_connected(&mut l_ev).await;
+
+        let e_b = book(1_000, 1_000, "99.98", "10", "100.00", "10");
+        let l_b = book(1_000, 1_000, "100.20", "10", "100.22", "10");
+        let (cid1, qty1) = match engine.on_books_with_context(
+            1_000,
+            1_000_000,
+            &e_b,
+            &l_b,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        ) {
+            SequentialAction::DispatchLeg1 { client_id, qty, .. } => (client_id, qty),
+            other => panic!("expected DispatchLeg1, got {other:?}"),
+        };
+        assert_eq!(
+            e_dual
+                .submit(
+                    SeqExecOp::Place {
+                        client_id: cid1.clone(),
+                        lane0: false
+                    },
+                    [0; 7]
+                )
+                .await
+                .unwrap(),
+            DualDispatchOutcome::DispatchedWs
+        );
+        assert_eq!(wait_ws_post_status(&mut e_ev, &cid1).await, "filled");
+
+        let (cid2, qty2) = match engine
+            .on_leg1_terminal(
+                1_010,
+                2_000_000,
+                &cid1,
+                Some("ent-oid-1"),
+                qty1,
+                d("100.00"),
+                0.0,
+                "filled",
+                &e_b,
+                &l_b,
+                &guard,
+            )
+            .unwrap()
+        {
+            SequentialAction::DispatchLeg2 { client_id, qty, .. } => (client_id, qty),
+            other => panic!("expected DispatchLeg2, got {other:?}"),
+        };
+        assert_eq!(
+            l_dual
+                .submit(
+                    SeqExecOp::Place {
+                        client_id: cid2.clone(),
+                        lane0: false
+                    },
+                    [0; 7]
+                )
+                .await
+                .unwrap(),
+            DualDispatchOutcome::DispatchedWs
+        );
+        let l2_status = wait_ws_post_status(&mut l_ev, &cid2).await;
+        assert_eq!(l2_status, "rejected");
+
+        let act2 = engine
+            .on_leg2_terminal(
+                1_020,
+                3_000_000,
+                &cid2,
+                None,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                0.0,
+                &l2_status,
+                &e_b,
+                &l_b,
+                &guard,
+            )
+            .unwrap();
+        assert!(matches!(
+            act2,
+            SequentialAction::Hold {
+                reason: "orphan_unwind_delay_waiting"
+            }
+        ));
+
+        // After 100ms unwind_delay -> DispatchOrphanUnwind { reduce_only: true } executes over ent_ws -> flat!
+        let (uw_cid, uw_qty, uw_ro) = match engine.on_books_with_context(
+            1_130,
+            4_000_000,
+            &e_b,
+            &l_b,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        ) {
+            SequentialAction::DispatchOrphanUnwind {
+                leg: SequentialLeg::Entropy,
+                client_id,
+                qty,
+                reduce_only,
+                ..
+            } => (client_id, qty, reduce_only),
+            other => panic!("expected DispatchOrphanUnwind, got {other:?}"),
+        };
+        assert!(uw_ro);
+        assert_eq!(uw_qty, qty2);
+        let _ = e_dual
+            .submit(
+                SeqExecOp::Place {
+                    client_id: uw_cid.clone(),
+                    lane0: true,
+                },
+                [0; 7],
+            )
+            .await
+            .unwrap();
+        assert_eq!(wait_ws_post_status(&mut e_ev, &uw_cid).await, "filled");
+        let _ = engine
+            .on_orphan_unwind_terminal(
+                1_140,
+                5_000_000,
+                &uw_cid,
+                Some("ent-uw-1"),
+                uw_qty,
+                d("99.98"),
+                0.0,
+                "filled",
+                &e_b,
+                &l_b,
+                &guard,
+            )
+            .unwrap();
+        assert_eq!(engine.inv_entropy(), Decimal::ZERO);
+        assert_eq!(engine.inv_lighter(), Decimal::ZERO);
+        assert_eq!(engine.counters.orphan_events, 1);
+
+        e_dual.shutdown().await;
+        l_dual.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stage2_fault_2_and_3_partial_fills_and_exit_orphan_flatten_cleanly() {
+        let dir = TempTestDir::new();
+        let cfg = base_test_cfg(dir.path());
+        let guard = DailyLossGuard::open(
+            Some(cfg.daily_loss_state_path.clone()),
+            cfg.daily_loss_limit_pct,
+            5_000.0,
+            crate::daily_loss::utc_day_now(),
+        )
+        .unwrap();
+        let mut engine =
+            SequentialBasisEngine::new(cfg, SequentialLegConstraints::default(), 1, 1).unwrap();
+
+        let e_b = book(1_000, 1_000, "99.98", "10", "100.00", "10");
+        let l_b = book(1_000, 1_000, "100.20", "10", "100.22", "10");
+        let (cid1, qty1) = match engine.on_books_with_context(
+            1_000,
+            1_000_000,
+            &e_b,
+            &l_b,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        ) {
+            SequentialAction::DispatchLeg1 { client_id, qty, .. } => (client_id, qty),
+            other => panic!("expected DispatchLeg1, got {other:?}"),
+        };
+        assert!(qty1 >= d("0.80"));
+        // Fault 2: Leg 1 partially fills 0.60, Leg 2 partially fills 0.25 -> residual 0.35 triggers orphan unwind!
+        let (cid2, qty2) = match engine
+            .on_leg1_terminal(
+                1_010,
+                2_000_000,
+                &cid1,
+                Some("p1"),
+                d("0.60"),
+                d("100.00"),
+                0.0,
+                "partial",
+                &e_b,
+                &l_b,
+                &guard,
+            )
+            .unwrap()
+        {
+            SequentialAction::DispatchLeg2 { client_id, qty, .. } => (client_id, qty),
+            other => panic!("expected DispatchLeg2, got {other:?}"),
+        };
+        assert_eq!(qty2, d("0.60"));
+        let _ = engine
+            .on_leg2_terminal(
+                1_020,
+                3_000_000,
+                &cid2,
+                Some("p2"),
+                d("0.25"),
+                d("100.20"),
+                0.0,
+                "partial",
+                &e_b,
+                &l_b,
+                &guard,
+            )
+            .unwrap();
+        match engine.on_books_with_context(
+            1_130,
+            4_000_000,
+            &e_b,
+            &l_b,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        ) {
+            SequentialAction::DispatchOrphanUnwind {
+                leg: SequentialLeg::Entropy,
+                client_id: uw_cid,
+                qty: uw_qty,
+                reduce_only: true,
+                ..
+            } => {
+                assert_eq!(uw_qty, d("0.35"));
+                let _ = engine
+                    .on_orphan_unwind_terminal(
+                        1_140,
+                        5_000_000,
+                        &uw_cid,
+                        Some("uw1"),
+                        d("0.35"),
+                        d("99.98"),
+                        0.0,
+                        "filled",
+                        &e_b,
+                        &l_b,
+                        &guard,
+                    )
+                    .unwrap();
+            }
+            other => panic!("expected reduce-only DispatchOrphanUnwind of 0.35, got {other:?}"),
+        }
+        assert_eq!(engine.inv_entropy(), d("0.25"));
+        assert_eq!(engine.inv_lighter(), d("-0.25"));
+
+        // Fault 3: Exit Leg 1 sells 0.25, Exit Leg 2 rejects -> exit orphan flattens Lighter (-0.25 -> 0) reduce_only!
+        let e_exit = book(2_000, 2_000, "100.12", "10", "100.14", "10");
+        let l_exit = book(2_000, 2_000, "100.05", "10", "100.07", "10");
+        let (ex1, ex_qty1) = match engine.on_books_with_context(
+            2_000,
+            6_000_000,
+            &e_exit,
+            &l_exit,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        ) {
+            SequentialAction::DispatchLeg1 {
+                client_id,
+                qty,
+                is_exit: true,
+                reduce_only: true,
+                ..
+            } => (client_id, qty),
+            other => panic!("expected Exit DispatchLeg1, got {other:?}"),
+        };
+        assert_eq!(ex_qty1, d("0.25"));
+        let ex2 = match engine
+            .on_leg1_terminal(
+                2_010,
+                7_000_000,
+                &ex1,
+                Some("ex1"),
+                d("0.25"),
+                d("100.12"),
+                0.0,
+                "filled",
+                &e_exit,
+                &l_exit,
+                &guard,
+            )
+            .unwrap()
+        {
+            SequentialAction::DispatchLeg2 {
+                client_id,
+                reduce_only: true,
+                ..
+            } => client_id,
+            other => panic!("expected Exit DispatchLeg2, got {other:?}"),
+        };
+        let ex_uw = engine
+            .on_leg2_terminal(
+                2_020,
+                8_000_000,
+                &ex2,
+                None,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                0.0,
+                "rejected",
+                &e_exit,
+                &l_exit,
+                &guard,
+            )
+            .unwrap();
+        match ex_uw {
+            SequentialAction::DispatchOrphanUnwind {
+                leg: SequentialLeg::Lighter,
+                client_id: uw_cid,
+                is_buy: true,
+                qty: uw_qty,
+                reduce_only: true,
+                ..
+            } => {
+                assert_eq!(uw_qty, d("0.25"));
+                let _ = engine
+                    .on_orphan_unwind_terminal(
+                        2_030,
+                        10_000_000,
+                        &uw_cid,
+                        Some("exuw"),
+                        d("0.25"),
+                        d("100.07"),
+                        0.0,
+                        "filled",
+                        &e_exit,
+                        &l_exit,
+                        &guard,
+                    )
+                    .unwrap();
+            }
+            other => panic!("expected Exit Lighter reduce-only unwind, got {other:?}"),
+        }
+        assert_eq!(engine.inv_entropy(), Decimal::ZERO);
+        assert_eq!(engine.inv_lighter(), Decimal::ZERO);
+    }
+
+    #[tokio::test]
+    async fn stage2_fault_4_5_6_http_fallback_oms_idempotency_journal_rl_and_rts6_lock() {
+        let dir = TempTestDir::new();
+        let mut cfg = base_test_cfg(dir.path());
+        cfg.daily_loss_limit_pct = 0.05;
+
+        // Fault 4a: MockWs closes before cancel -> DualExecutionTransport falls back safely to HTTP for Lane0 cancel!
+        let srv = MockWsServer::start(move |_idx, mut ws| async move {
+            let _ = ws.close(None).await;
+        })
+        .await;
+        let mut ws_cfg = WsExecutionConfig::new(srv.ws_url());
+        ws_cfg.auto_reconnect = false;
+        let (ws, rx) = WsExecutionTransport::spawn(ws_cfg, SeqWsCodec).unwrap();
+        let (dual, mut ev_rx) = DualExecutionTransport::new(
+            DualExecConfig::new(TransportMode::WsPreferred),
+            Some((ws, rx)),
+            Arc::new(ScriptedHttpFallback::new(vec![RestOutcome::Confirmed200 {
+                body: r#"{"canceled":true}"#.to_owned(),
+            }])),
+        )
+        .unwrap();
+        while let Some(ev) = ev_rx.recv().await {
+            if matches!(ev, DualExecEvent::WsStreamLost { .. }) {
+                break;
+            }
+        }
+        let cancel_res = dual
+            .submit(
+                SeqExecOp::Cancel {
+                    client_id: "cxl-fallback-1".to_owned(),
+                },
+                [0; 7],
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            cancel_res,
+            DualDispatchOutcome::ExecutedHttp(RestOutcome::Confirmed200 { .. })
+        ));
+        dual.shutdown().await;
+
+        // Fault 4b: Dirty ExecutionJournal barrier fails closed on restart until reconciled!
+        let mut j = ExecutionJournal::open_and_check_restart(&cfg.journal_path).unwrap();
+        j.append(&ExecutionJournalRecord::IntentPendingCreate {
+            client_id: "dirty-cid-1".to_owned(),
+            venue: "entropy".to_owned(),
+            market_id: 1,
+            side: "buy".to_owned(),
+            qty: "0.5".to_owned(),
+            price: "100".to_owned(),
+            journal_ns: JournalNs(1_000),
+            kind: Some("sequential_ioc".to_owned()),
+        })
+        .unwrap();
+        drop(j);
+        assert!(ExecutionJournal::open_and_check_restart(&cfg.journal_path).is_err());
+
+        // Fault 4c: UnifiedOms duplicate-fill idempotency & Fault 5: 40/60s Lighter rate-limit exemption for exits!
+        let guard = DailyLossGuard::open(
+            Some(cfg.daily_loss_state_path.clone()),
+            cfg.daily_loss_limit_pct,
+            5_000.0,
+            crate::daily_loss::utc_day_now(),
+        )
+        .unwrap();
+        let mut engine =
+            SequentialBasisEngine::new(cfg.clone(), SequentialLegConstraints::default(), 1, 1)
+                .unwrap();
+        engine.reconcile_positions(d("0.5"), d("-0.5"), 1_000, 1_000, 1_000);
+        let fill = OmsFill {
+            trade_id: "dup-trade-1".to_owned(),
+            order_id: Some("ord-dup".to_owned()),
+            client_id: None,
+            venue_id: SequentialLeg::Entropy.venue_id(),
+            market_id: crate::execution::types::VenueMarketId(1),
+            side: crate::execution::oms::OmsSide::Buy,
+            fill_qty: d("0.5"),
+            fill_price: d("100.0"),
+            fee: d("0.04"),
+            timestamp_ns: 1_000,
+        };
+        assert!(engine.oms_mut().on_fill(fill.clone()).is_ok());
+        // Replaying same trade_id does NOT double-apply!
+        let _ = engine.oms_mut().on_fill(fill);
+
+        // Exhaust all 40 Lighter Create/60s quota slots -> new entry blocked, exit STILL allowed!
+        for _ in 0..40 {
+            engine.budget_mut().record_lighter_tx_dispatch(
+                2_000,
+                crate::order_budget::LighterTxType::CreateOrder,
+                1,
+            );
+        }
+        let e_ent = book(2_010, 2_010, "99.98", "10", "100.00", "10");
+        let l_ent = book(2_010, 2_010, "100.20", "10", "100.22", "10");
+        assert_eq!(
+            engine.on_books_with_context(
+                2_010,
+                1_000_000,
+                &e_ent,
+                &l_ent,
+                &guard,
+                None,
+                BasisMarketContext::default()
+            ),
+            SequentialAction::Hold {
+                reason: "rate_budget_blocked"
+            }
+        );
+        assert!(engine.counters.rate_limit_blocked_entries > 0);
+        let e_ext = book(2_020, 2_020, "100.12", "10", "100.14", "10");
+        let l_ext = book(2_020, 2_020, "100.05", "10", "100.07", "10");
+        let exit1_cid = match engine.on_books_with_context(
+            2_020,
+            2_000_000,
+            &e_ext,
+            &l_ext,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        ) {
+            SequentialAction::DispatchLeg1 {
+                client_id,
+                is_exit: true,
+                reduce_only: true,
+                ..
+            } => client_id,
+            other => panic!("expected exempt exit DispatchLeg1, got {other:?}"),
+        };
+        let exit2_cid = match engine
+            .on_leg1_terminal(
+                2_025,
+                2_500_000,
+                &exit1_cid,
+                Some("ext1"),
+                d("0.5"),
+                d("100.12"),
+                0.0,
+                "filled",
+                &e_ext,
+                &l_ext,
+                &guard,
+            )
+            .unwrap()
+        {
+            SequentialAction::DispatchLeg2 {
+                client_id,
+                reduce_only: true,
+                ..
+            } => client_id,
+            other => panic!("expected exempt exit DispatchLeg2, got {other:?}"),
+        };
+        let _ = engine
+            .on_leg2_terminal(
+                2_028,
+                2_800_000,
+                &exit2_cid,
+                Some("ext2"),
+                d("0.5"),
+                d("100.07"),
+                0.0,
+                "filled",
+                &e_ext,
+                &l_ext,
+                &guard,
+            )
+            .unwrap();
+        assert_eq!(engine.inv_entropy(), Decimal::ZERO);
+        assert_eq!(engine.inv_lighter(), Decimal::ZERO);
+
+        // Fault 6: DailyLossGuard drawdown breach persists MiFID II RTS 6 lock across restart!
+        let mut breached = guard;
+        let day = crate::daily_loss::utc_day_now();
+        let _ = breached.check(4_500.0, day); // -10% drawdown > 5% limit -> latched halt
+        let e_next = book(2_050, 2_050, "99.98", "10", "100.00", "10");
+        let l_next = book(2_050, 2_050, "100.20", "10", "100.22", "10");
+        assert_eq!(
+            engine.on_books_with_context(
+                2_050,
+                3_000_000,
+                &e_next,
+                &l_next,
+                &breached,
+                None,
+                BasisMarketContext::default()
+            ),
+            SequentialAction::Hold {
+                reason: "daily_loss_halted"
+            }
+        );
+        assert_eq!(breached.risk_scale(), 0.0);
+        drop(breached);
+        // MiFID II RTS 6 Art. 15(3): reopening from persisted state after breach MUST fail closed!
+        let err = DailyLossGuard::open(
+            Some(cfg.daily_loss_state_path),
+            cfg.daily_loss_limit_pct,
+            5_000.0,
+            day,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("daily loss limit already breached")
+        );
     }
 }

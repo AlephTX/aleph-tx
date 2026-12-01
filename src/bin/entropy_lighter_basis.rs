@@ -70,6 +70,7 @@ enum Command {
         config: PathBuf,
         duration_secs: u64,
         env: Option<PathBuf>,
+        telemetry_out: Option<PathBuf>,
     },
     CanaryPreflight {
         config: PathBuf,
@@ -82,7 +83,7 @@ enum Command {
 }
 
 fn parse_command(args: &[String]) -> Result<Command> {
-    let usage = "Usage: entropy_lighter_basis --check <config.toml> | --shadow <config.toml> [--duration-secs N] [--env <file>] | --canary-preflight <config.toml> --env <file> | --canary <config.toml> --env <file> --confirm-live-canary";
+    let usage = "Usage: entropy_lighter_basis --check <config.toml> | --shadow <config.toml> [--duration-secs N] [--env <file>] [--telemetry-out <path>] | --canary-preflight <config.toml> --env <file> | --canary <config.toml> --env <file> --confirm-live-canary";
     let Some(first) = args.first().map(String::as_str) else {
         bail!("{usage}");
     };
@@ -98,6 +99,7 @@ fn parse_command(args: &[String]) -> Result<Command> {
             let config = PathBuf::from(&args[1]);
             let mut duration_secs = 0_u64;
             let mut env: Option<PathBuf> = None;
+            let mut telemetry_out: Option<PathBuf> = None;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
@@ -112,6 +114,12 @@ fn parse_command(args: &[String]) -> Result<Command> {
                         i += 1;
                         env = Some(PathBuf::from(args.get(i).context("missing --env path")?));
                     }
+                    "--telemetry-out" => {
+                        i += 1;
+                        telemetry_out = Some(PathBuf::from(
+                            args.get(i).context("missing --telemetry-out path")?,
+                        ));
+                    }
                     other => bail!("unknown flag {other}\n{usage}"),
                 }
                 i += 1;
@@ -120,6 +128,7 @@ fn parse_command(args: &[String]) -> Result<Command> {
                 config,
                 duration_secs,
                 env,
+                telemetry_out,
             })
         }
         "--canary-preflight" | "--canary" => {
@@ -840,7 +849,30 @@ impl ShadowRunner {
     }
 }
 
-async fn run_shadow(config_path: &Path, duration_secs: u64, _env: Option<&Path>) -> Result<()> {
+fn shadow_percentiles(samples: &[f64]) -> (Option<f64>, Option<f64>, Option<f64>) {
+    if samples.is_empty() {
+        return (None, None, None);
+    }
+    let mut sorted: Vec<f64> = samples.iter().copied().filter(|v| v.is_finite()).collect();
+    if sorted.is_empty() {
+        return (None, None, None);
+    }
+    sorted.sort_by(f64::total_cmp);
+    let idx50 = ((sorted.len() * 50).saturating_sub(1)) / 100;
+    let idx95 = ((sorted.len() * 95).saturating_sub(1)) / 100;
+    (
+        sorted.get(idx50).copied(),
+        sorted.get(idx95).copied(),
+        sorted.last().copied(),
+    )
+}
+
+async fn run_shadow(
+    config_path: &Path,
+    duration_secs: u64,
+    _env: Option<&Path>,
+    telemetry_out: Option<&Path>,
+) -> Result<()> {
     let cfg = load_config(config_path)?;
     let (hl_net, lighter_domain) = parse_networks(&cfg.network)?;
     let hl_info = HyperliquidInfo::new(hl_net)?;
@@ -876,11 +908,20 @@ async fn run_shadow(config_path: &Path, duration_secs: u64, _env: Option<&Path>)
     let shutdown = registered_shutdown()?;
     tokio::pin!(shutdown);
     let mut polls = 0_u64;
+    let mut fetch_errs = 0_u64;
+    let mut fetch_rtt_ms: Vec<f64> = Vec::new();
+    let mut primary_age_ms: Vec<f64> = Vec::new();
+    let mut hedge_age_ms: Vec<f64> = Vec::new();
+    let mut combined_spread_bps: Vec<f64> = Vec::new();
+    let mut max_abs_basis_bps = 0.0_f64;
+    let mut hold_reasons: HashMap<String, u64> = HashMap::new();
 
     loop {
+        let fetch_t0 = Instant::now();
         let now_ms = unix_ms()?;
         let mono_ns = started.elapsed().as_nanos() as u64;
         let books_opt = shm_feed.as_mut().and_then(|f| f.read_books(&cfg, now_ms));
+        let used_shm = books_opt.is_some();
         let (e_book_res, l_book_res) = if let Some((eb, lb)) = books_opt {
             (Ok(eb), Ok(lb))
         } else {
@@ -893,8 +934,28 @@ async fn run_shadow(config_path: &Path, duration_secs: u64, _env: Option<&Path>)
             );
             (hl_res, lt_res)
         };
+        let elapsed_ms = fetch_t0.elapsed().as_secs_f64() * 1_000.0;
         polls += 1;
         if let (Ok(e_book), Ok(l_book)) = (e_book_res, l_book_res) {
+            fetch_rtt_ms.push(elapsed_ms);
+            primary_age_ms.push(now_ms.saturating_sub(e_book.receipt_ms) as f64);
+            hedge_age_ms.push(now_ms.saturating_sub(l_book.receipt_ms) as f64);
+            if let (Some(eb), Some(ea), Some(lb), Some(la)) = (
+                e_book.bid_px.to_f64(),
+                e_book.ask_px.to_f64(),
+                l_book.bid_px.to_f64(),
+                l_book.ask_px.to_f64(),
+            ) && eb > 0.0
+                && lb > 0.0
+            {
+                let em = 0.5 * (eb + ea);
+                let lm = 0.5 * (lb + la);
+                let cspread = (((ea - eb) / em + (la - lb) / lm) * 1e4).max(0.0);
+                combined_spread_bps.push(cspread);
+                let raw_pos = (lb / ea - 1.0) * 1e4;
+                let raw_neg = (eb / la - 1.0) * 1e4;
+                max_abs_basis_bps = max_abs_basis_bps.max(raw_pos.max(raw_neg));
+            }
             let act = runner.step_books(
                 now_ms,
                 mono_ns,
@@ -902,6 +963,9 @@ async fn run_shadow(config_path: &Path, duration_secs: u64, _env: Option<&Path>)
                 &l_book,
                 Some(hl_market.oracle_price),
             )?;
+            if let SequentialAction::Hold { reason } = &act {
+                *hold_reasons.entry((*reason).to_owned()).or_insert(0) += 1;
+            }
             if polls == 1
                 || !matches!(
                     act,
@@ -916,11 +980,15 @@ async fn run_shadow(config_path: &Path, duration_secs: u64, _env: Option<&Path>)
                         "mode": "shadow",
                         "poll": polls,
                         "ms": now_ms,
+                        "used_shm": used_shm,
+                        "fetch_ms": (elapsed_ms * 100.0).round() / 100.0,
                         "sim_fills": runner.sim_fills,
                         "action": format!("{act:?}"),
                     })
                 );
             }
+        } else {
+            fetch_errs += 1;
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             break;
@@ -931,15 +999,34 @@ async fn run_shadow(config_path: &Path, duration_secs: u64, _env: Option<&Path>)
             _ = tokio::time::sleep(Duration::from_millis(cfg.poll_interval_ms)) => {}
         }
     }
-    println!(
-        "{}",
-        json!({
-            "mode": "shadow_summary",
-            "polls": polls,
-            "sim_fills": runner.sim_fills,
-            "counters": runner.engine.counters,
-        })
-    );
+    let (rtt_p50, rtt_p95, rtt_max) = shadow_percentiles(&fetch_rtt_ms);
+    let (p_age_p50, p_age_p95, p_age_max) = shadow_percentiles(&primary_age_ms);
+    let (h_age_p50, h_age_p95, h_age_max) = shadow_percentiles(&hedge_age_ms);
+    let (sp_p50, sp_p95, sp_max) = shadow_percentiles(&combined_spread_bps);
+    let summary = json!({
+        "mode": "shadow_summary",
+        "symbol": cfg.hl_coin,
+        "lighter_market_id": cfg.lighter_market_id,
+        "polls": polls,
+        "fetch_errors": fetch_errs,
+        "sim_fills": runner.sim_fills,
+        "counters": runner.engine.counters,
+        "fetch_rtt_ms": {"p50": rtt_p50, "p95": rtt_p95, "max": rtt_max},
+        "primary_age_ms": {"p50": p_age_p50, "p95": p_age_p95, "max": p_age_max},
+        "hedge_age_ms": {"p50": h_age_p50, "p95": h_age_p95, "max": h_age_max},
+        "combined_spread_bps": {"p50": sp_p50, "p95": sp_p95, "max": sp_max},
+        "max_abs_basis_bps": max_abs_basis_bps,
+        "hold_reasons": hold_reasons,
+    });
+    if let Some(out_path) = telemetry_out {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(out_path, serde_json::to_string_pretty(&summary)? + "\n")?;
+    }
+    println!("{summary}");
     Ok(())
 }
 
@@ -1906,7 +1993,16 @@ async fn main() -> Result<()> {
             config,
             duration_secs,
             env,
-        } => run_shadow(&config, duration_secs, env.as_deref()).await,
+            telemetry_out,
+        } => {
+            run_shadow(
+                &config,
+                duration_secs,
+                env.as_deref(),
+                telemetry_out.as_deref(),
+            )
+            .await
+        }
         Command::CanaryPreflight { config, env_path } => {
             run_canary_preflight(&config, &env_path).await
         }
@@ -1953,6 +2049,8 @@ mod tests {
             "cfg.toml".into(),
             "--duration-secs".into(),
             "10".into(),
+            "--telemetry-out".into(),
+            "state/shadow.json".into(),
         ])
         .unwrap();
         assert_eq!(
@@ -1960,7 +2058,8 @@ mod tests {
             Command::Shadow {
                 config: PathBuf::from("cfg.toml"),
                 duration_secs: 10,
-                env: None
+                env: None,
+                telemetry_out: Some(PathBuf::from("state/shadow.json")),
             }
         );
 
