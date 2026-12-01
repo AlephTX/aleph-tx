@@ -188,6 +188,9 @@ def export_window(
             rows.append(row)
             continue
         declared_end_ms = min(t1, t0 + m2.TEN_HOURS_MS)
+        warmup_ms = int(m2.DEFAULT_WARMUP_MS)
+        drain_ms = int(m2.DEFAULT_TERMINAL_DRAIN_MS)
+        active_quoting_ms = max(0, declared_end_ms - t0 - warmup_ms - drain_ms)
         stem = f"{camp['window']}_{sym}"
         tape_path = out_dir / f"{stem}.jsonl"
         profile_path = out_dir / f"{stem}.toml"
@@ -211,7 +214,10 @@ def export_window(
                 "start_ms": t0,
                 "declared_end_ms": declared_end_ms,
                 "overlap_end_ms": t1,
-                "covers_full_10h": t1 - t0 >= m2.TEN_HOURS_MS,
+                "input_covers_10h": t1 - t0 >= m2.TEN_HOURS_MS,
+                "warmup_secs": warmup_ms / 1000.0,
+                "drain_secs": drain_ms / 1000.0,
+                "active_quoting_secs": active_quoting_ms / 1000.0,
                 "tick_size": tick,
                 "tape_sha256": tape_sha,
                 "profile_sha256": _sha256_text(profile),
@@ -266,27 +272,63 @@ def run_export(args: argparse.Namespace) -> int:
     return 0
 
 
-def replay_report(binary: Path, profile: Path, tape: Path, strict_through_prob: float) -> dict[str, Any]:
+def replay_report_with_stdout(
+    binary: Path, profile: Path, tape: Path, strict_through_prob: float
+) -> tuple[dict[str, Any], str]:
     proc = subprocess.run(
         [str(binary), "--replay", str(profile), "--tape", str(tape), "--strict-through-prob", repr(strict_through_prob)],
         capture_output=True,
-        text=True,
         check=False,
     )
+    stdout_sha = hashlib.sha256(proc.stdout).hexdigest()
     if proc.returncode != 0:
-        return {"_error": proc.stderr.strip()[-2000:], "_returncode": proc.returncode}
-    return json.loads(proc.stdout)
+        err = proc.stderr.decode("utf-8", errors="replace").strip()[-2000:]
+        return {"_error": err, "_returncode": proc.returncode}, stdout_sha
+    return json.loads(proc.stdout.decode("utf-8")), stdout_sha
+
+
+def replay_report(binary: Path, profile: Path, tape: Path, strict_through_prob: float) -> dict[str, Any]:
+    report, _stdout_sha = replay_report_with_stdout(binary, profile, tape, strict_through_prob)
+    return report
+
+
+def _strict_equal(a: Any, b: Any) -> bool:
+    """Strict structural equality treating `bool` as distinct from `int`/`float`."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a is b
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_strict_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_strict_equal(x, y) for x, y in zip(a, b))
+    return a == b
 
 
 def diff_reports(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
-    """Fields whose values differ. Floats compare exactly; the abs delta is recorded."""
+    """Fields whose values differ, distinguishing missing keys from None and bool from int/float."""
     out: dict[str, Any] = {}
     for key in sorted(set(a) | set(b)):
-        va, vb = a.get(key), b.get(key)
-        if va == vb:
+        in_a = key in a
+        in_b = key in b
+        if not in_a or not in_b:
+            entry: dict[str, Any] = {"baseline_present": in_a, "candidate_present": in_b}
+            if in_a:
+                entry["baseline"] = a[key]
+            if in_b:
+                entry["candidate"] = b[key]
+            out[key] = entry
             continue
-        entry: dict[str, Any] = {"baseline": va, "candidate": vb}
-        if isinstance(va, (int, float)) and isinstance(vb, (int, float)) and not isinstance(va, bool):
+        va, vb = a[key], b[key]
+        if _strict_equal(va, vb):
+            continue
+        entry = {"baseline": va, "candidate": vb}
+        if (
+            not isinstance(va, bool)
+            and not isinstance(vb, bool)
+            and isinstance(va, (int, float))
+            and isinstance(vb, (int, float))
+            and math.isfinite(float(va))
+            and math.isfinite(float(vb))
+        ):
             entry["abs_delta"] = abs(float(vb) - float(va))
         out[key] = entry
     return out
@@ -295,6 +337,7 @@ def diff_reports(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
 def run_compare(args: argparse.Namespace) -> int:
     tape_dir: Path = args.tape_dir
     manifest = json.loads((tape_dir / "manifest.json").read_text(encoding="utf-8"))
+    allow_profile_override = bool(getattr(args, "allow_profile_override", False))
     results: list[dict[str, Any]] = []
     for row in manifest["rows"]:
         if row["status"] != "exported":
@@ -302,30 +345,47 @@ def run_compare(args: argparse.Namespace) -> int:
         tape, profile = tape_dir / row["tape"], tape_dir / row["profile"]
         if hashlib.sha256(tape.read_bytes()).hexdigest() != row["tape_sha256"]:
             raise SystemExit(f"tape hash mismatch: {tape.name}")
-        for prob in args.strict_through_prob:
-            base = replay_report(args.baseline, profile, tape, prob)
-            cand = replay_report(args.candidate, profile, tape, prob)
-            diff = diff_reports(base, cand)
-            results.append(
-                {
-                    "window": row["window"],
-                    "symbol": row["symbol"],
-                    "strict_through_prob": prob,
-                    "identical": not diff,
-                    "diff": diff,
-                    "baseline": base,
-                    "candidate": cand,
-                }
+        expected_profile_sha = row.get("profile_sha256")
+        actual_profile_sha = hashlib.sha256(profile.read_bytes()).hexdigest()
+        profile_overridden = expected_profile_sha is None or actual_profile_sha != expected_profile_sha
+        if profile_overridden and not allow_profile_override:
+            raise SystemExit(
+                f"profile hash mismatch: {profile.name} "
+                f"(expected={expected_profile_sha}, actual={actual_profile_sha})"
             )
+        for prob in args.strict_through_prob:
+            base, base_stdout_sha = replay_report_with_stdout(args.baseline, profile, tape, prob)
+            cand, cand_stdout_sha = replay_report_with_stdout(args.candidate, profile, tape, prob)
+            diff = diff_reports(base, cand)
+            stdout_byte_identical = base_stdout_sha == cand_stdout_sha
+            res_row: dict[str, Any] = {
+                "window": row["window"],
+                "symbol": row["symbol"],
+                "strict_through_prob": prob,
+                "identical": not diff,
+                "diff": diff,
+                "baseline_stdout_sha256": base_stdout_sha,
+                "candidate_stdout_sha256": cand_stdout_sha,
+                "stdout_byte_identical": stdout_byte_identical,
+                "baseline": base,
+                "candidate": cand,
+            }
+            if allow_profile_override:
+                res_row["profile_overridden"] = profile_overridden
+                res_row["expected_profile_sha256"] = expected_profile_sha
+                res_row["actual_profile_sha256"] = actual_profile_sha
+            results.append(res_row)
             print(json.dumps({"window": row["window"], "symbol": row["symbol"], "p": prob, "identical": not diff}), flush=True)
     n_same = sum(r["identical"] for r in results)
     summary = {
         "schema": 1,
         "baseline": str(args.baseline),
         "candidate": str(args.candidate),
+        "allow_profile_override": allow_profile_override,
         "runs": len(results),
         "identical": n_same,
         "different": len(results) - n_same,
+        "stdout_byte_identical_runs": sum(r["stdout_byte_identical"] for r in results),
         "errors": sum("_error" in r["baseline"] or "_error" in r["candidate"] for r in results),
         "results": results,
     }
@@ -354,6 +414,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     cmp_.add_argument("--candidate", type=Path, required=True)
     cmp_.add_argument("--strict-through-prob", nargs="+", type=float, default=[0.0])
     cmp_.add_argument("--output", type=Path, required=True)
+    cmp_.add_argument(
+        "--allow-profile-override",
+        action="store_true",
+        help="Allow profile SHA-256 mismatch against manifest.json and record expected vs actual hashes.",
+    )
 
     args = ap.parse_args(argv)
     if args.cmd == "export":
