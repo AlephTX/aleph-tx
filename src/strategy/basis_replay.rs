@@ -250,6 +250,9 @@ pub struct ReplayExecutionLatencyConfig {
     pub orphan_unwind: OrphanUnwindConfig,
     /// Optional worst-case in-flight + unclosed residual notional reserve cap in USD (e.g. `500.0`).
     pub max_worst_case_residual_notional_usd: Option<f64>,
+    /// Opt-in active reduce-only flattening during the terminal `in_drain` window (default `false`).
+    #[serde(default)]
+    pub drain_flatten_positions: bool,
 }
 
 impl Default for ReplayExecutionLatencyConfig {
@@ -270,6 +273,7 @@ impl Default for ReplayExecutionLatencyConfig {
             enable_book_depletion: true,
             orphan_unwind: OrphanUnwindConfig::default(),
             max_worst_case_residual_notional_usd: None,
+            drain_flatten_positions: false,
         }
     }
 }
@@ -397,6 +401,18 @@ pub struct BasisReplayReport {
     pub cancel_in_flight_toxic_fills: u64,
     #[serde(default)]
     pub residual_reserve_blocked_entries: u64,
+    #[serde(default)]
+    pub drain_flatten_fills: u64,
+    #[serde(default)]
+    pub terminal_avg_cost_primary: f64,
+    #[serde(default)]
+    pub terminal_avg_cost_hedge: f64,
+    #[serde(default)]
+    pub terminal_mtm_unrealized_usd: f64,
+    #[serde(default)]
+    pub terminal_net_equity_delta_usd: f64,
+    #[serde(default)]
+    pub terminal_closable_l1: bool,
 }
 
 struct ReplayCashLedger {
@@ -852,6 +868,7 @@ struct PendingLegExecution {
     is_hedge_residual: bool,
     is_orphan_unwind: bool,
     is_sequential_leg2: bool,
+    is_drain_flatten: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1221,6 +1238,7 @@ struct ReplayRunner<'a> {
     orphan_max_hold_ms: u64,
     cancel_in_flight_toxic_fills: u64,
     residual_reserve_blocked_entries: u64,
+    drain_flatten_fills: u64,
 }
 
 impl<'a> ReplayRunner<'a> {
@@ -1302,6 +1320,7 @@ impl<'a> ReplayRunner<'a> {
             orphan_max_hold_ms: 0,
             cancel_in_flight_toxic_fills: 0,
             residual_reserve_blocked_entries: 0,
+            drain_flatten_fills: 0,
         })
     }
 
@@ -1390,18 +1409,46 @@ impl<'a> ReplayRunner<'a> {
         if net_res.abs() <= self.dust {
             return;
         }
-        let (orphan_leg, open_qty, open_fee) = if self.inv_primary.abs() >= self.inv_hedge.abs() {
-            (
-                PairedLeg::Primary,
-                net_res.abs(),
-                self.entry_cycle.primary_open_fee_usd,
-            )
-        } else {
-            (
-                PairedLeg::Hedge,
-                net_res.abs(),
-                self.entry_cycle.hedge_open_fee_usd,
-            )
+        let need_reduce_long = net_res > Decimal::ZERO;
+        let p_matches = (need_reduce_long && self.inv_primary > self.dust)
+            || (!need_reduce_long && self.inv_primary < -self.dust);
+        let h_matches = (need_reduce_long && self.inv_hedge > self.dust)
+            || (!need_reduce_long && self.inv_hedge < -self.dust);
+        let orphan_leg = match (p_matches, h_matches) {
+            (true, true) => {
+                if self.inv_primary.abs() >= self.inv_hedge.abs() {
+                    PairedLeg::Primary
+                } else {
+                    PairedLeg::Hedge
+                }
+            }
+            (true, false) => PairedLeg::Primary,
+            (false, true) => PairedLeg::Hedge,
+            (false, false) => {
+                if self.inv_primary.abs() >= self.inv_hedge.abs() {
+                    PairedLeg::Primary
+                } else {
+                    PairedLeg::Hedge
+                }
+            }
+        };
+        let (open_qty, open_fee) = match orphan_leg {
+            PairedLeg::Primary => (
+                net_res.abs().min(self.inv_primary.abs()),
+                if self.entry_cycle.active {
+                    self.entry_cycle.primary_open_fee_usd
+                } else {
+                    0.0
+                },
+            ),
+            PairedLeg::Hedge => (
+                net_res.abs().min(self.inv_hedge.abs()),
+                if self.entry_cycle.active {
+                    self.entry_cycle.hedge_open_fee_usd
+                } else {
+                    0.0
+                },
+            ),
         };
         if !self.entry_cycle.orphan_flagged {
             self.single_leg_orphans += 1;
@@ -1441,11 +1488,8 @@ impl<'a> ReplayRunner<'a> {
         if !self.pending_legs.is_empty() || self.seq_pending_leg2.is_some() {
             return;
         }
-        if self.entry_cycle.counted && (self.inv_primary + self.inv_hedge).abs() <= self.dust {
-            self.entry_cycle.reset();
-        } else if self.entry_cycle.any_filled(self.dust)
-            && !self.entry_cycle.counted
-            && (self.inv_primary + self.inv_hedge).abs() > self.dust
+        if (self.inv_primary + self.inv_hedge).abs() > self.dust
+            && self.entry_cycle.any_filled(self.dust)
         {
             self.arm_orphan_unwind_if_needed(now_ms);
         } else {
@@ -1453,7 +1497,7 @@ impl<'a> ReplayRunner<'a> {
         }
     }
 
-    fn finalize_exit_cycle(&mut self) {
+    fn finalize_exit_cycle(&mut self, now_ms: u64) {
         if !self.exit_cycle.active {
             return;
         }
@@ -1461,9 +1505,81 @@ impl<'a> ReplayRunner<'a> {
             self.exits_filled += 1;
             self.exit_cycle.counted = true;
         }
-        if self.pending_legs.is_empty() && self.seq_pending_leg2.is_none() {
-            self.exit_cycle.reset();
+        if !self.pending_legs.is_empty() || self.seq_pending_leg2.is_some() {
+            return;
         }
+        if (self.inv_primary + self.inv_hedge).abs() > self.dust {
+            self.arm_orphan_unwind_if_needed(now_ms);
+        }
+        self.exit_cycle.reset();
+    }
+
+    fn dispatch_reduce_only_flatten_leg(
+        &mut self,
+        leg: PairedLeg,
+        frame: &BasisReplayFrame,
+        slippage_bps: f64,
+        now_ms: u64,
+        count_as_drain: bool,
+    ) -> Result<bool> {
+        let pos = match leg {
+            PairedLeg::Primary => self.inv_primary,
+            PairedLeg::Hedge => self.inv_hedge,
+        };
+        if pos.abs() <= self.dust {
+            return Ok(false);
+        }
+        let is_buy = pos < Decimal::ZERO;
+        let (step_size, _, leg_delay) = self.leg_params(leg);
+        let qty = quantize_step_qty(pos.abs(), step_size).unwrap_or(Decimal::ZERO);
+        if qty <= Decimal::ZERO {
+            return Ok(false);
+        }
+        let book = match leg {
+            PairedLeg::Primary => &frame.primary,
+            PairedLeg::Hedge => &frame.hedge,
+        };
+        let touch = if is_buy { book.ask_px } else { book.bid_px };
+        let Some(limit_price) = replay_protective_limit(touch, is_buy, slippage_bps) else {
+            return Ok(false);
+        };
+        let budget = leg_budget_mut(leg, &mut self.primary_budget, &mut self.hedge_budget);
+        record_replay_leg_dispatch(budget, now_ms);
+        self.last_cancel_or_order_ms = Some(now_ms);
+        if leg_delay == 0 {
+            let (filled, _, _) =
+                self.execute_leg_on_frame(leg, frame, is_buy, qty, limit_price, true)?;
+            if filled > Decimal::ZERO {
+                if count_as_drain {
+                    self.drain_flatten_fills += 1;
+                } else {
+                    match leg {
+                        PairedLeg::Primary => self.primary_adl_reduce_only_fills += 1,
+                        PairedLeg::Hedge => self.hedge_residual_fills += 1,
+                    }
+                }
+            } else {
+                self.delayed_order_misses += 1;
+            }
+            self.needs_reconcile = true;
+            return Ok(filled > Decimal::ZERO);
+        }
+        self.pending_legs.push(PendingLegExecution {
+            leg,
+            exec_at_ms: now_ms.saturating_add(leg_delay),
+            is_buy,
+            qty,
+            limit_price,
+            reduce_only: true,
+            is_entry: false,
+            is_exit: false,
+            is_primary_adl_ro: !count_as_drain && leg == PairedLeg::Primary,
+            is_hedge_residual: !count_as_drain && leg == PairedLeg::Hedge,
+            is_orphan_unwind: false,
+            is_sequential_leg2: false,
+            is_drain_flatten: count_as_drain,
+        });
+        Ok(true)
     }
 
     fn process_adl_shock(&mut self, frame: &BasisReplayFrame, idx: usize) -> Result<()> {
@@ -1604,6 +1720,9 @@ impl<'a> ReplayRunner<'a> {
             if tpl.is_entry {
                 self.finalize_entry_cycle(now_ms);
             }
+            if tpl.is_exit {
+                self.finalize_exit_cycle(now_ms);
+            }
             return Ok(());
         }
         let budget2 = leg_budget_mut(tpl.leg, &mut self.primary_budget, &mut self.hedge_budget);
@@ -1656,6 +1775,7 @@ impl<'a> ReplayRunner<'a> {
                 is_hedge_residual: false,
                 is_orphan_unwind: false,
                 is_sequential_leg2: true,
+                is_drain_flatten: false,
             });
         }
         Ok(())
@@ -1711,6 +1831,9 @@ impl<'a> ReplayRunner<'a> {
                         self.entry_cycle
                             .record_leg_fill(PairedLeg::Hedge, filled, fee_usd);
                     }
+                }
+                if pend.is_drain_flatten {
+                    self.drain_flatten_fills += 1;
                 }
                 if pend.is_orphan_unwind {
                     self.orphan_unwind_fills += 1;
@@ -1775,7 +1898,7 @@ impl<'a> ReplayRunner<'a> {
             self.last_cancel_or_order_ms = Some(now_ms);
             self.needs_reconcile = true;
             self.finalize_entry_cycle(now_ms);
-            self.finalize_exit_cycle();
+            self.finalize_exit_cycle(now_ms);
         }
         Ok(())
     }
@@ -1883,6 +2006,7 @@ impl<'a> ReplayRunner<'a> {
                 is_hedge_residual: false,
                 is_orphan_unwind: true,
                 is_sequential_leg2: false,
+                is_drain_flatten: false,
             });
         }
         Ok(())
@@ -2035,7 +2159,7 @@ impl<'a> ReplayRunner<'a> {
                     } else {
                         self.delayed_order_misses += 1;
                     }
-                    self.finalize_exit_cycle();
+                    self.finalize_exit_cycle(now_ms);
                 } else {
                     self.seq_pending_leg2 = Some(tpl2);
                     self.pending_legs.push(PendingLegExecution {
@@ -2051,6 +2175,7 @@ impl<'a> ReplayRunner<'a> {
                         is_hedge_residual: false,
                         is_orphan_unwind: false,
                         is_sequential_leg2: false,
+                        is_drain_flatten: false,
                     });
                 }
             }
@@ -2162,7 +2287,7 @@ impl<'a> ReplayRunner<'a> {
                             self.exit_cycle.record_leg_close(PairedLeg::Hedge, close_q);
                         }
                     }
-                    self.finalize_exit_cycle();
+                    self.finalize_exit_cycle(now_ms);
                 } else {
                     if p_delay == 0 {
                         let (filled_p, _, _) = self.execute_leg_on_frame(
@@ -2193,6 +2318,7 @@ impl<'a> ReplayRunner<'a> {
                             is_hedge_residual: false,
                             is_orphan_unwind: false,
                             is_sequential_leg2: false,
+                            is_drain_flatten: false,
                         });
                     }
                     if h_delay == 0 {
@@ -2223,9 +2349,10 @@ impl<'a> ReplayRunner<'a> {
                             is_hedge_residual: false,
                             is_orphan_unwind: false,
                             is_sequential_leg2: false,
+                            is_drain_flatten: false,
                         });
                     }
-                    self.finalize_exit_cycle();
+                    self.finalize_exit_cycle(now_ms);
                 }
             }
         }
@@ -2383,6 +2510,7 @@ impl<'a> ReplayRunner<'a> {
                         is_hedge_residual: false,
                         is_orphan_unwind: false,
                         is_sequential_leg2: false,
+                        is_drain_flatten: false,
                     });
                 }
             }
@@ -2573,6 +2701,7 @@ impl<'a> ReplayRunner<'a> {
                             is_hedge_residual: false,
                             is_orphan_unwind: false,
                             is_sequential_leg2: false,
+                            is_drain_flatten: false,
                         });
                     }
                     if h_delay == 0 {
@@ -2618,6 +2747,7 @@ impl<'a> ReplayRunner<'a> {
                             is_hedge_residual: false,
                             is_orphan_unwind: false,
                             is_sequential_leg2: false,
+                            is_drain_flatten: false,
                         });
                     }
                     self.finalize_entry_cycle(now_ms);
@@ -2735,6 +2865,34 @@ pub fn run_continuous_basis_replay(
         );
         let _ = runner.daily_loss.check(equity_usd, sim_utc_day(now_ms));
 
+        if in_drain
+            && cfg.execution_latency.drain_flatten_positions
+            && !runner.has_active_execution()
+            && (runner.inv_primary.abs() > runner.dust || runner.inv_hedge.abs() > runner.dust)
+        {
+            let drain_slip = cfg
+                .core
+                .slippage_bps
+                .max(cfg.execution_latency.orphan_unwind.protective_limit_bps);
+            let p_rx = frame.primary.receipt_ms;
+            let h_rx = frame.hedge.receipt_ms;
+            let _ = runner.dispatch_reduce_only_flatten_leg(
+                PairedLeg::Primary,
+                frame,
+                drain_slip,
+                now_ms,
+                true,
+            )?;
+            let _ = runner.dispatch_reduce_only_flatten_leg(
+                PairedLeg::Hedge,
+                frame,
+                drain_slip,
+                now_ms,
+                true,
+            )?;
+            runner.reconcile_if_idle(p_rx, h_rx, now_ms);
+        }
+
         if !runner.has_active_execution()
             && let (Some(raw_vp), Some(raw_vh)) = (fed_p, fed_h)
         {
@@ -2782,6 +2940,25 @@ pub fn run_continuous_basis_replay(
                 BasisCoreAction::Hold { .. } => {}
                 BasisCoreAction::HaltAndFlatten { .. } => {
                     runner.adl_halt_count += 1;
+                    let halt_slip = cfg
+                        .core
+                        .slippage_bps
+                        .max(cfg.execution_latency.orphan_unwind.protective_limit_bps);
+                    let _ = runner.dispatch_reduce_only_flatten_leg(
+                        PairedLeg::Primary,
+                        frame,
+                        halt_slip,
+                        now_ms,
+                        false,
+                    )?;
+                    let _ = runner.dispatch_reduce_only_flatten_leg(
+                        PairedLeg::Hedge,
+                        frame,
+                        halt_slip,
+                        now_ms,
+                        false,
+                    )?;
+                    runner.reconcile_if_idle(vis_p_rx, vis_h_rx, now_ms);
                 }
                 BasisCoreAction::EmergencyReducePrimary {
                     is_buy,
@@ -2822,6 +2999,7 @@ pub fn run_continuous_basis_replay(
                             is_hedge_residual: false,
                             is_orphan_unwind: false,
                             is_sequential_leg2: false,
+                            is_drain_flatten: false,
                         });
                     }
                 }
@@ -2872,6 +3050,7 @@ pub fn run_continuous_basis_replay(
                             is_hedge_residual: true,
                             is_orphan_unwind: false,
                             is_sequential_leg2: false,
+                            is_drain_flatten: false,
                         });
                     }
                 }
@@ -2948,6 +3127,53 @@ pub fn run_continuous_basis_replay(
     let net_per_notional_bps = (runner.ledger.traded_notional_usd > 0.0)
         .then(|| (net_cash_usd / runner.ledger.traded_notional_usd) * 10_000.0);
 
+    let last_frame = frames.last().expect("frames checked non-empty");
+    let mut eval_terminal_leg = |leg: PairedLeg,
+                                 inv: Decimal,
+                                 avg_cost: Decimal,
+                                 raw_book: &NormalizedLegBook,
+                                 fee_bps: f64|
+     -> (f64, bool) {
+        if inv.abs() <= runner.dust {
+            return (0.0, true);
+        }
+        let eff_book = runner
+            .depletion
+            .as_mut()
+            .map(|d| d.materialized_book(leg, raw_book, false))
+            .unwrap_or_else(|| raw_book.clone());
+        let inv_abs = inv.abs();
+        let (close_px, avail_sz, close_sign) = if inv > Decimal::ZERO {
+            (eff_book.bid_px, eff_book.bid_sz, Decimal::ONE)
+        } else {
+            (eff_book.ask_px, eff_book.ask_sz, -Decimal::ONE)
+        };
+        let closable = avail_sz + runner.dust >= inv_abs;
+        let gross = (inv_abs * (close_px - avg_cost) * close_sign)
+            .to_f64()
+            .unwrap_or(0.0);
+        let close_ntl = (inv_abs * close_px).to_f64().unwrap_or(0.0);
+        let exit_fee = close_ntl * (fee_bps / 10_000.0);
+        (gross - exit_fee, closable)
+    };
+    let (mtm_p, closable_p) = eval_terminal_leg(
+        PairedLeg::Primary,
+        runner.inv_primary,
+        runner.primary_cost,
+        &last_frame.primary,
+        cfg.primary_taker_fee_bps,
+    );
+    let (mtm_h, closable_h) = eval_terminal_leg(
+        PairedLeg::Hedge,
+        runner.inv_hedge,
+        runner.hedge_cost,
+        &last_frame.hedge,
+        cfg.hedge_taker_fee_bps,
+    );
+    let terminal_mtm_unrealized_usd = mtm_p + mtm_h;
+    let terminal_net_equity_delta_usd = net_cash_usd + terminal_mtm_unrealized_usd;
+    let terminal_closable_l1 = closable_p && closable_h;
+
     Ok(BasisReplayReport {
         eval_duration_ms: cfg.window.eval_duration_ms(),
         observed_eval_span_ms,
@@ -2984,6 +3210,12 @@ pub fn run_continuous_basis_replay(
         orphan_max_hold_ms: runner.orphan_max_hold_ms,
         cancel_in_flight_toxic_fills: runner.cancel_in_flight_toxic_fills,
         residual_reserve_blocked_entries: runner.residual_reserve_blocked_entries,
+        drain_flatten_fills: runner.drain_flatten_fills,
+        terminal_avg_cost_primary: runner.primary_cost.to_f64().unwrap_or(0.0),
+        terminal_avg_cost_hedge: runner.hedge_cost.to_f64().unwrap_or(0.0),
+        terminal_mtm_unrealized_usd,
+        terminal_net_equity_delta_usd,
+        terminal_closable_l1,
     })
 }
 
@@ -4489,5 +4721,243 @@ mod tests {
         // clip_usd=400 / h_bound=100.12 floors to 3.99 (single entry, not 2 or 4 stacked!).
         assert!((rep_ok.terminal_inv_primary - 3.99).abs() <= 1e-6);
         assert!((rep_ok.terminal_inv_hedge + 3.99).abs() <= 1e-6);
+    }
+
+    #[test]
+    fn partial_leg2_entry_and_missed_exit_leg2_both_trigger_orphan_unwind_and_halt_drain_flatten() {
+        // 1. Partial Leg 2 entry fill: at t=2000 Primary fills 0.99; Hedge arrives at t=2020 when
+        // depth dropped to 0.40 -> net_res = +0.59. OrphanUnwind at t=2150 reduces Primary by 0.59 -> 0.40/-0.40.
+        let f_entry = mk_frame(2_000, "99.88", "99.90", "100.12", "100.14", None);
+        let h_partial = NormalizedLegBook::from_l1(
+            2_020,
+            2_020,
+            dec_s("100.12"),
+            dec_s("0.40"),
+            dec_s("100.14"),
+            dec_s("5"),
+        )
+        .unwrap();
+        let f_leg2 = BasisReplayFrame {
+            now_ms: 2_020,
+            primary: NormalizedLegBook::from_l1(
+                2_020,
+                2_020,
+                dec_s("99.88"),
+                dec_s("5"),
+                dec_s("99.90"),
+                dec_s("5"),
+            )
+            .unwrap(),
+            hedge: h_partial.clone(),
+            reference_oracle_px: Some(dec_s("100.00")),
+            regime: SessionRegime::OffHours,
+            primary_lease_ok: true,
+            adl_shock: None,
+            funding_clock: None,
+            hedge_rtt_ms: None,
+            realized_vol_bps_per_sqrt_s: None,
+        };
+        let mut h_unwind = h_partial;
+        h_unwind.source_ms = 2_150;
+        h_unwind.receipt_ms = 2_150;
+        let f_unwind = BasisReplayFrame {
+            now_ms: 2_150,
+            primary: NormalizedLegBook::from_l1(
+                2_150,
+                2_150,
+                dec_s("99.89"),
+                dec_s("5"),
+                dec_s("99.91"),
+                dec_s("5"),
+            )
+            .unwrap(),
+            hedge: h_unwind,
+            reference_oracle_px: Some(dec_s("100.00")),
+            regime: SessionRegime::OffHours,
+            primary_lease_ok: true,
+            adl_shock: None,
+            funding_clock: None,
+            hedge_rtt_ms: None,
+            realized_vol_bps_per_sqrt_s: None,
+        };
+        let mut cfg_partial = latency_test_base_config();
+        cfg_partial.execution_latency.hedge_order_delay_ms = 20;
+        cfg_partial.execution_latency.execution_mode = ReplayExecutionMode::SequentialBounded;
+        cfg_partial.execution_latency.orphan_unwind = OrphanUnwindConfig {
+            enabled: true,
+            unwind_delay_ms: 100,
+            protective_limit_bps: 8.0,
+            max_retries: 3,
+            retry_interval_ms: 100,
+            max_hold_ms: 1_000,
+        };
+        let rep_partial =
+            run_continuous_basis_replay(&cfg_partial, &[f_entry, f_leg2, f_unwind]).unwrap();
+        assert_eq!(rep_partial.entries_filled, 1);
+        assert_eq!(rep_partial.single_leg_orphans, 1);
+        assert!(rep_partial.orphan_unwind_fills >= 1);
+        assert!((rep_partial.terminal_inv_primary + rep_partial.terminal_inv_hedge).abs() <= 1e-9);
+        assert!((rep_partial.terminal_inv_primary - 0.40).abs() <= 1e-6);
+        assert!((rep_partial.terminal_inv_hedge + 0.40).abs() <= 1e-6);
+
+        // 2. Exit Leg 2 miss -> OrphanUnwind targets surviving Hedge leg (`reduce_only = true`).
+        // At t=3000 exit dispatches Primary sell; at t=3020 Hedge ask jumps to 101.00 causing Leg 2 miss;
+        // at t=3150 OrphanUnwind buys back Hedge reduce-only -> 0/0!
+        let f_exit_open = mk_frame(2_000, "99.88", "99.90", "100.12", "100.14", None);
+        let f_exit_open_l2 = mk_frame(2_020, "99.88", "99.90", "100.12", "100.14", None);
+        let f_exit_start = BasisReplayFrame {
+            now_ms: 3_000,
+            primary: NormalizedLegBook::from_l1(
+                3_000,
+                3_000,
+                dec_s("100.15"),
+                dec_s("5"),
+                dec_s("100.17"),
+                dec_s("5"),
+            )
+            .unwrap(),
+            hedge: NormalizedLegBook::from_l1(
+                3_000,
+                3_000,
+                dec_s("99.98"),
+                dec_s("5"),
+                dec_s("100.00"),
+                dec_s("5"),
+            )
+            .unwrap(),
+            reference_oracle_px: Some(dec_s("100.05")),
+            regime: SessionRegime::OffHours,
+            primary_lease_ok: true,
+            adl_shock: None,
+            funding_clock: None,
+            hedge_rtt_ms: None,
+            realized_vol_bps_per_sqrt_s: None,
+        };
+        let mut f_exit_miss = f_exit_start.clone();
+        f_exit_miss.now_ms = 3_020;
+        f_exit_miss.primary.source_ms = 3_020;
+        f_exit_miss.primary.receipt_ms = 3_020;
+        f_exit_miss.hedge = NormalizedLegBook::from_l1(
+            3_020,
+            3_020,
+            dec_s("100.98"),
+            dec_s("5"),
+            dec_s("101.00"),
+            dec_s("5"),
+        )
+        .unwrap();
+        let mut f_exit_uw = mk_frame(3_150, "99.99", "100.01", "99.99", "100.01", None);
+        f_exit_uw.reference_oracle_px = Some(dec_s("100.00"));
+        let mut f_exit_uw2 = mk_frame(3_180, "99.99", "100.01", "99.99", "100.01", None);
+        f_exit_uw2.reference_oracle_px = Some(dec_s("100.00"));
+        let mut cfg_exit = cfg_partial;
+        cfg_exit.core.slippage_bps = 1.0;
+        let rep_exit = run_continuous_basis_replay(
+            &cfg_exit,
+            &[
+                f_exit_open,
+                f_exit_open_l2,
+                f_exit_start,
+                f_exit_miss,
+                f_exit_uw,
+                f_exit_uw2,
+            ],
+        )
+        .unwrap();
+        assert_eq!(rep_exit.entries_filled, 1);
+        assert!(rep_exit.single_leg_orphans >= 1);
+        assert!(rep_exit.orphan_unwind_fills >= 1);
+        assert!(rep_exit.terminal_inv_primary.abs() <= 1e-6);
+        assert!(rep_exit.terminal_inv_hedge.abs() <= 1e-6);
+
+        // 3. Native Ledger B + active terminal drain flatten:
+        // Without drain: enters at 2000 and stays open at 4000; native Ledger B computes exact MTM.
+        let f_open = mk_frame(2_000, "99.88", "99.90", "100.12", "100.14", None);
+        let f_hold = mk_frame(4_000, "99.95", "99.97", "100.05", "100.07", None);
+        let f_drain = mk_frame(11_000, "99.98", "100.00", "100.02", "100.04", None);
+        let mut cfg_nodrain = latency_test_base_config();
+        cfg_nodrain.primary_taker_fee_bps = 1.0;
+        cfg_nodrain.hedge_taker_fee_bps = 0.0;
+        cfg_nodrain.execution_latency.drain_flatten_positions = false;
+        let rep_nodrain = run_continuous_basis_replay(
+            &cfg_nodrain,
+            &[f_open.clone(), f_hold.clone(), f_drain.clone()],
+        )
+        .unwrap();
+        assert!((rep_nodrain.terminal_inv_primary - 0.99).abs() <= 1e-6);
+        assert!((rep_nodrain.terminal_inv_hedge + 0.99).abs() <= 1e-6);
+        assert!(rep_nodrain.terminal_closable_l1);
+        assert!(rep_nodrain.terminal_mtm_unrealized_usd.is_finite());
+        assert!(
+            (rep_nodrain.terminal_net_equity_delta_usd
+                - (rep_nodrain.net_cash_usd + rep_nodrain.terminal_mtm_unrealized_usd))
+                .abs()
+                <= 1e-12
+        );
+
+        let mut cfg_drain = cfg_nodrain;
+        cfg_drain.execution_latency.drain_flatten_positions = true;
+        let rep_drain =
+            run_continuous_basis_replay(&cfg_drain, &[f_open, f_hold, f_drain]).unwrap();
+        assert!(rep_drain.drain_flatten_fills >= 2);
+        assert!(rep_drain.terminal_inv_primary.abs() <= 1e-9);
+        assert!(rep_drain.terminal_inv_hedge.abs() <= 1e-9);
+        assert!(rep_drain.terminal_mtm_unrealized_usd.abs() <= 1e-9);
+        assert!((rep_drain.net_cash_usd - rep_nodrain.terminal_net_equity_delta_usd).abs() <= 1e-6);
+
+        // 4. HaltAndFlatten actively flattens instead of deadlocking forever.
+        // At t=3000, ADL wipes Hedge while Primary bid depth is momentarily 0.0001 -> EmergencyReducePrimary
+        // fails to clear delta; at t=3030 (> halt_sla_ms=20), BasisCoreEngine emits HaltAndFlatten and
+        // basis_replay flattens Primary cleanly once liquidity returns!
+        let f1 = mk_frame(2_000, "99.88", "99.90", "100.12", "100.14", None);
+        let mut f2_adl = BasisReplayFrame {
+            now_ms: 3_000,
+            primary: NormalizedLegBook::from_l1(
+                3_000,
+                3_000,
+                dec_s("99.99"),
+                dec_s("0.0001"),
+                dec_s("100.01"),
+                dec_s("10"),
+            )
+            .unwrap(),
+            hedge: NormalizedLegBook::from_l1(
+                3_000,
+                3_000,
+                dec_s("99.99"),
+                dec_s("10"),
+                dec_s("100.01"),
+                dec_s("10"),
+            )
+            .unwrap(),
+            reference_oracle_px: Some(dec_s("100.00")),
+            regime: SessionRegime::OffHours,
+            primary_lease_ok: true,
+            adl_shock: Some(AdlShockEvent {
+                leg: PairedLeg::Hedge,
+                cut_fraction: 1.0,
+            }),
+            funding_clock: None,
+            hedge_rtt_ms: None,
+            realized_vol_bps_per_sqrt_s: None,
+        };
+        f2_adl.adl_shock = Some(AdlShockEvent {
+            leg: PairedLeg::Hedge,
+            cut_fraction: 1.0,
+        });
+        let f3 = mk_frame(3_030, "99.99", "100.01", "99.99", "100.01", None);
+        let f4 = mk_frame(3_300, "99.99", "100.01", "99.99", "100.01", None);
+        let mut cfg_halt = latency_test_base_config();
+        cfg_halt.core.residual_policy = ResidualRecoveryPolicy::PreferReduceOnlySurvivingLeg;
+        cfg_halt.core.adl_delta_breaker = AdlDeltaBreakerConfig {
+            max_unplanned_delta_ratio: 0.01,
+            dust_base: 0.0001,
+            response_sla_ms: 10,
+            halt_sla_ms: 20,
+        };
+        let rep_halt = run_continuous_basis_replay(&cfg_halt, &[f1, f2_adl, f3, f4]).unwrap();
+        assert_eq!(rep_halt.adl_halt_count, 1);
+        assert!(rep_halt.terminal_inv_primary.abs() <= 1e-9);
+        assert!(rep_halt.terminal_inv_hedge.abs() <= 1e-9);
     }
 }

@@ -1576,6 +1576,7 @@ pub struct OrphanPending {
     pub retries: u32,
     pub active_unwind_client_id: Option<String>,
     pub active_unwind_leg: Option<SequentialLeg>,
+    pub is_exit_orphan: bool,
 }
 
 /// Deterministic `SequentialBounded` state machine phase.
@@ -1848,6 +1849,11 @@ impl SequentialBasisEngine {
             lighter_rx_ms,
             now_ms,
         );
+    }
+
+    /// Allocate a formatted venue client order ID (`HyperliquidCloid` or Lighter slug).
+    pub fn allocate_client_id(&mut self, leg: SequentialLeg) -> String {
+        self.next_intent_and_client_id(leg).1
     }
 
     fn next_intent_and_client_id(&mut self, leg: SequentialLeg) -> (String, String) {
@@ -2628,6 +2634,7 @@ impl SequentialBasisEngine {
             // Confirmed Leg 1 fill is below Leg 2 minimum step: route directly to orphan unwind.
             return self.enter_orphan_state(
                 now_ms,
+                now_ms,
                 mono_ns,
                 pending.intent_id,
                 pending.leg,
@@ -2639,6 +2646,7 @@ impl SequentialBasisEngine {
                 pending.decision_leg1_px,
                 pending.decision_leg2_px,
                 pending.expected_edge_bps,
+                pending.is_exit,
                 entropy_book,
                 lighter_book,
                 daily_loss,
@@ -2843,12 +2851,18 @@ impl SequentialBasisEngine {
             });
         }
 
+        let (orphan_leg, orphan_is_buy) = if pending.is_exit {
+            (pending.leg2, !pending.leg2_is_buy)
+        } else {
+            (pending.leg1, pending.leg1_is_buy)
+        };
         self.enter_orphan_state(
+            now_ms,
             pending.leg1_filled_at_ms,
             mono_ns,
             pending.intent_id,
-            pending.leg1,
-            pending.leg1_is_buy,
+            orphan_leg,
+            orphan_is_buy,
             pending.direction_entropy_buy,
             residual_qty,
             pending.leg1_avg_px,
@@ -2856,6 +2870,7 @@ impl SequentialBasisEngine {
             pending.decision_leg1_px,
             pending.decision_leg2_px,
             pending.expected_edge_bps,
+            pending.is_exit,
             entropy_book,
             lighter_book,
             daily_loss,
@@ -2865,6 +2880,7 @@ impl SequentialBasisEngine {
     #[allow(clippy::too_many_arguments)]
     fn enter_orphan_state(
         &mut self,
+        now_ms: u64,
         orphan_since_ms: u64,
         mono_ns: u64,
         intent_id: String,
@@ -2877,12 +2893,12 @@ impl SequentialBasisEngine {
         decision_leg1_px: Decimal,
         decision_leg2_px: Decimal,
         expected_edge_bps: f64,
+        is_exit_orphan: bool,
         entropy_book: &NormalizedLegBook,
         lighter_book: &NormalizedLegBook,
         daily_loss: &DailyLossGuard,
     ) -> Result<SequentialAction> {
         self.counters.orphan_events += 1;
-        let now_ms = orphan_since_ms;
         self.state = SequentialState::OrphanUnwindActive(OrphanPending {
             intent_id,
             orphan_leg,
@@ -2899,6 +2915,7 @@ impl SequentialBasisEngine {
             retries: 0,
             active_unwind_client_id: None,
             active_unwind_leg: None,
+            is_exit_orphan,
         });
         let mono = self.next_mono(mono_ns);
         Ok(
@@ -2953,60 +2970,85 @@ impl SequentialBasisEngine {
             hedge_book.ask_px
         };
 
-        let oneleg_cfg = self.config.orphan_unwind.to_oneleg_config();
-        let decision = evaluate_oneleg_recovery(
-            &oneleg_cfg,
-            &OneLegRecoveryInput {
-                first_leg_venue: pending.orphan_leg.to_oneleg_venue(),
-                first_leg_is_buy: pending.orphan_is_buy,
-                first_leg_fill_px: pending.leg1_avg_px,
-                first_leg_current_bid: first_book.bid_px,
-                first_leg_current_ask: first_book.ask_px,
-                hedge_venue_touch_px: hedge_touch_px,
-                roundtrip_fee_bps: self.config.total_roundtrip_fee_bps(),
-                elapsed_ms: i64::try_from(elapsed_ms).unwrap_or(i64::MAX),
-            },
-        );
-
-        // Wait up to `unwind_delay_ms` ONLY when the bounded hedge decision hasn't already aborted
-        // on adverse move / expired window, and hasn't crossed `unwind_delay_ms` yet.
-        let abort_immediate = matches!(
-            decision,
-            OneLegRecoveryDecision::AbortAndFlattenFirstLeg { .. }
-        );
-        if !abort_immediate && elapsed_ms < self.config.orphan_unwind.unwind_delay_ms {
-            return SequentialAction::Hold {
-                reason: "orphan_unwind_delay_waiting",
-            };
-        }
-
+        // Exit orphans MUST flatten the surviving non-closed leg with reduce_only=true (never re-open).
         let (target_leg, is_buy, raw_limit_px, reduce_only, is_abort_flatten, reason) =
-            match decision {
-                OneLegRecoveryDecision::PlaceBoundedHedge {
-                    hedge_venue,
-                    hedge_is_buy,
-                    hedge_limit_px,
-                    ..
-                } => {
-                    let leg = SequentialLeg::from_oneleg_venue(hedge_venue);
-                    (
-                        leg,
+            if pending.is_exit_orphan {
+                let flatten_is_buy = !pending.orphan_is_buy;
+                let touch = if flatten_is_buy {
+                    first_book.ask_px
+                } else {
+                    first_book.bid_px
+                };
+                let slip = self.config.orphan_unwind.flatten_slippage_bps / 10_000.0;
+                let slip_dec = Decimal::from_f64_retain(slip).unwrap_or(Decimal::ZERO);
+                let px = if flatten_is_buy {
+                    touch * (Decimal::ONE + slip_dec)
+                } else {
+                    touch * (Decimal::ONE - slip_dec)
+                };
+                (
+                    pending.orphan_leg,
+                    flatten_is_buy,
+                    px,
+                    true,
+                    true,
+                    "exit_leg2_miss_flatten_surviving_leg".to_owned(),
+                )
+            } else {
+                let oneleg_cfg = self.config.orphan_unwind.to_oneleg_config();
+                let decision = evaluate_oneleg_recovery(
+                    &oneleg_cfg,
+                    &OneLegRecoveryInput {
+                        first_leg_venue: pending.orphan_leg.to_oneleg_venue(),
+                        first_leg_is_buy: pending.orphan_is_buy,
+                        first_leg_fill_px: pending.leg1_avg_px,
+                        first_leg_current_bid: first_book.bid_px,
+                        first_leg_current_ask: first_book.ask_px,
+                        hedge_venue_touch_px: hedge_touch_px,
+                        roundtrip_fee_bps: self.config.total_roundtrip_fee_bps(),
+                        elapsed_ms: i64::try_from(elapsed_ms).unwrap_or(i64::MAX),
+                    },
+                );
+
+                // Wait up to `unwind_delay_ms` ONLY when the bounded hedge decision hasn't already aborted
+                // on adverse move / expired window, and hasn't crossed `unwind_delay_ms` yet.
+                let abort_immediate = matches!(
+                    decision,
+                    OneLegRecoveryDecision::AbortAndFlattenFirstLeg { .. }
+                );
+                if !abort_immediate && elapsed_ms < self.config.orphan_unwind.unwind_delay_ms {
+                    return SequentialAction::Hold {
+                        reason: "orphan_unwind_delay_waiting",
+                    };
+                }
+
+                match decision {
+                    OneLegRecoveryDecision::PlaceBoundedHedge {
+                        hedge_venue,
                         hedge_is_buy,
                         hedge_limit_px,
-                        false,
-                        false,
-                        "bounded_orphan_hedge".to_owned(),
-                    )
-                }
-                OneLegRecoveryDecision::AbortAndFlattenFirstLeg {
-                    first_leg_venue,
-                    flatten_is_buy,
-                    flatten_limit_px,
-                    reason,
-                    ..
-                } => {
-                    let leg = SequentialLeg::from_oneleg_venue(first_leg_venue);
-                    (leg, flatten_is_buy, flatten_limit_px, true, true, reason)
+                        ..
+                    } => {
+                        let leg = SequentialLeg::from_oneleg_venue(hedge_venue);
+                        (
+                            leg,
+                            hedge_is_buy,
+                            hedge_limit_px,
+                            false,
+                            false,
+                            "bounded_orphan_hedge".to_owned(),
+                        )
+                    }
+                    OneLegRecoveryDecision::AbortAndFlattenFirstLeg {
+                        first_leg_venue,
+                        flatten_is_buy,
+                        flatten_limit_px,
+                        reason,
+                        ..
+                    } => {
+                        let leg = SequentialLeg::from_oneleg_venue(first_leg_venue);
+                        (leg, flatten_is_buy, flatten_limit_px, true, true, reason)
+                    }
                 }
             };
 
@@ -3925,5 +3967,240 @@ mod tests {
         let summary = ExecutionJournal::check_clean_restart(&jpath).unwrap();
         assert_eq!(summary.next_session_epoch, 2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_entry_and_exit_leg2_miss_and_rate_limit_exempt_exit_guards() {
+        let mut cfg = base_cfg();
+        cfg.persist_ms = 0;
+        cfg.require_reference_oracle_for_entry = false;
+        cfg.session_bands.enabled = false;
+        cfg.orphan_unwind.unwind_delay_ms = 10;
+        let mut engine =
+            SequentialBasisEngine::new(cfg, SequentialLegConstraints::default(), 120_001, 9)
+                .unwrap();
+        let guard = healthy_guard();
+
+        // 1. Entry partial Leg 2 fill (`1.0` on Entropy, only `0.4` on Lighter) -> OrphanUnwind -> flat.
+        let e1 = book(1_000, 1_000, "99.99", "5.0", "100.00", "5.0");
+        let l1 = book(1_000, 1_000, "100.18", "5.0", "100.19", "5.0");
+        let act1 = engine.on_books_with_context(
+            1_000,
+            1_000_000,
+            &e1,
+            &l1,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        );
+        let cid1 = match act1 {
+            SequentialAction::DispatchLeg1 { client_id, .. } => client_id,
+            other => panic!("expected DispatchLeg1, got {other:?}"),
+        };
+        let act2 = engine
+            .on_leg1_terminal(
+                1_010,
+                2_000_000,
+                &cid1,
+                Some("e1"),
+                d("1.0"),
+                d("100.00"),
+                0.09,
+                "filled",
+                &e1,
+                &l1,
+                &guard,
+            )
+            .unwrap();
+        let cid2 = match act2 {
+            SequentialAction::DispatchLeg2 { client_id, .. } => client_id,
+            other => panic!("expected DispatchLeg2, got {other:?}"),
+        };
+        let uw_act = engine
+            .on_leg2_terminal(
+                1_200,
+                3_000_000,
+                &cid2,
+                Some("l2"),
+                d("0.4"),
+                d("100.18"),
+                0.0,
+                "partial",
+                &e1,
+                &l1,
+                &guard,
+            )
+            .unwrap();
+        let (uw_leg, uw_cid, uw_qty) = match uw_act {
+            SequentialAction::DispatchOrphanUnwind {
+                leg,
+                client_id,
+                qty,
+                ..
+            } => (leg, client_id, qty),
+            other => panic!("expected DispatchOrphanUnwind, got {other:?}"),
+        };
+        assert_eq!(uw_leg, SequentialLeg::Entropy);
+        assert_eq!(uw_qty, d("0.6"));
+        let res_uw = engine
+            .on_orphan_unwind_terminal(
+                1_220,
+                4_000_000,
+                &uw_cid,
+                Some("uw"),
+                d("0.6"),
+                d("99.99"),
+                0.05,
+                "filled",
+                &e1,
+                &l1,
+                &guard,
+            )
+            .unwrap();
+        assert_eq!(
+            res_uw,
+            SequentialAction::Hold {
+                reason: "orphan_resolved"
+            }
+        );
+        assert_eq!(engine.inv_entropy(), d("0.4"));
+        assert_eq!(engine.inv_lighter(), d("-0.4"));
+
+        // 2. Exit Leg 2 zero fill: closing spread triggers Exit Leg 1 on Entropy (`-0.4`), then Lighter
+        // Leg 2 misses (`0.0`). Must emit `reduce_only = true` flatten on surviving `Lighter` leg (NEVER Entropy).
+        let e_exit = book(2_000, 2_000, "100.10", "5.0", "100.12", "5.0");
+        let l_exit = book(2_000, 2_000, "100.04", "5.0", "100.06", "5.0");
+        let exit1 = engine.on_books_with_context(
+            2_000,
+            5_000_000,
+            &e_exit,
+            &l_exit,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        );
+        let ecid1 = match exit1 {
+            SequentialAction::DispatchLeg1 {
+                client_id, is_exit, ..
+            } if is_exit => client_id,
+            other => panic!("expected exit DispatchLeg1, got {other:?}"),
+        };
+        let exit2 = engine
+            .on_leg1_terminal(
+                2_010,
+                6_000_000,
+                &ecid1,
+                Some("ex1"),
+                d("0.4"),
+                d("100.10"),
+                0.04,
+                "filled",
+                &e_exit,
+                &l_exit,
+                &guard,
+            )
+            .unwrap();
+        let ecid2 = match exit2 {
+            SequentialAction::DispatchLeg2 {
+                client_id,
+                is_exit,
+                leg,
+                ..
+            } if is_exit => {
+                assert_eq!(leg, SequentialLeg::Lighter);
+                client_id
+            }
+            other => panic!("expected exit DispatchLeg2, got {other:?}"),
+        };
+        let exit_uw = engine
+            .on_leg2_terminal(
+                2_020,
+                7_000_000,
+                &ecid2,
+                None,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                0.0,
+                "canceled",
+                &e_exit,
+                &l_exit,
+                &guard,
+            )
+            .unwrap();
+        let (ex_uw_leg, ex_uw_ro, ex_uw_buy, ex_uw_cid, ex_uw_qty) = match exit_uw {
+            SequentialAction::DispatchOrphanUnwind {
+                leg,
+                reduce_only,
+                is_buy,
+                client_id,
+                qty,
+                ..
+            } => (leg, reduce_only, is_buy, client_id, qty),
+            other => panic!("expected exit DispatchOrphanUnwind, got {other:?}"),
+        };
+        assert_eq!(ex_uw_leg, SequentialLeg::Lighter);
+        assert!(ex_uw_ro);
+        assert!(ex_uw_buy);
+        assert_eq!(ex_uw_qty, d("0.4"));
+        let _ = engine
+            .on_orphan_unwind_terminal(
+                2_040,
+                8_000_000,
+                &ex_uw_cid,
+                Some("exuw"),
+                d("0.4"),
+                d("100.06"),
+                0.0,
+                "filled",
+                &e_exit,
+                &l_exit,
+                &guard,
+            )
+            .unwrap();
+        assert_eq!(engine.inv_entropy(), Decimal::ZERO);
+        assert_eq!(engine.inv_lighter(), Decimal::ZERO);
+
+        // 3. Inject 429 rate-limit cooldown on Lighter -> entry blocked, exempt exit still admitted!
+        let _ = engine
+            .budget_mut()
+            .record_rate_limit(SequentialLeg::Lighter, 3_000, None);
+        let e3 = book(3_100, 3_100, "99.99", "5.0", "100.00", "5.0");
+        let l3 = book(3_100, 3_100, "100.18", "5.0", "100.19", "5.0");
+        let blk = engine.on_books_with_context(
+            3_100,
+            9_000_000,
+            &e3,
+            &l3,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        );
+        assert_eq!(
+            blk,
+            SequentialAction::Hold {
+                reason: "rate_budget_blocked"
+            }
+        );
+        // Exempt exit still dispatches cleanly during 429 entry cooldown!
+        engine.reconcile_positions(d("0.5"), d("-0.5"), 3_100, 3_100, 3_100);
+        let e3_exit = book(3_150, 3_150, "100.10", "5.0", "100.12", "5.0");
+        let l3_exit = book(3_150, 3_150, "100.04", "5.0", "100.06", "5.0");
+        let exit_ok = engine.on_books_with_context(
+            3_150,
+            10_000_000,
+            &e3_exit,
+            &l3_exit,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        );
+        assert!(matches!(
+            exit_ok,
+            SequentialAction::DispatchLeg1 {
+                is_exit: true,
+                reduce_only: true,
+                ..
+            }
+        ));
     }
 }

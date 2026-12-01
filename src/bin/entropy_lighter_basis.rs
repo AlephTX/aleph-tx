@@ -638,6 +638,72 @@ impl ShadowRunner {
         })
     }
 
+    fn drive_orphan_unwind(
+        &mut self,
+        mut follow: SequentialAction,
+        mut step_ts: u64,
+        mut step_mono: u64,
+        entropy_book: &NormalizedLegBook,
+        lighter_book: &NormalizedLegBook,
+    ) -> Result<()> {
+        for _ in 0..=self.cfg.orphan_unwind.max_retries + 1 {
+            let SequentialAction::DispatchOrphanUnwind {
+                leg: uw_leg,
+                client_id: uw_cid,
+                is_buy: uw_buy,
+                qty: uw_qty,
+                limit_price: uw_px,
+                reduce_only: uw_ro,
+                ..
+            } = follow
+            else {
+                break;
+            };
+            let book_uw = match uw_leg {
+                SequentialLeg::Entropy => entropy_book,
+                SequentialLeg::Lighter => lighter_book,
+            };
+            let touch_uw = if uw_buy {
+                book_uw.ask_px
+            } else {
+                book_uw.bid_px
+            };
+            let fill_uw = if (uw_buy && uw_px >= touch_uw) || (!uw_buy && uw_px <= touch_uw) {
+                uw_qty.min(if uw_buy {
+                    book_uw.ask_sz
+                } else {
+                    book_uw.bid_sz
+                })
+            } else {
+                Decimal::ZERO
+            };
+            if fill_uw > Decimal::ZERO {
+                self.sim_fills += 1;
+            }
+            let fee_uw = estimate_leg_fee_usd(&self.cfg, uw_leg, uw_ro, fill_uw, touch_uw);
+            follow = self.engine.on_orphan_unwind_terminal(
+                step_ts,
+                step_mono,
+                &uw_cid,
+                Some("sim-uw"),
+                fill_uw,
+                touch_uw,
+                fee_uw,
+                if fill_uw > Decimal::ZERO {
+                    "filled"
+                } else {
+                    "canceled"
+                },
+                entropy_book,
+                lighter_book,
+                &self.daily_loss,
+            )?;
+            step_ts += self.cfg.orphan_unwind.unwind_delay_ms.max(5);
+            step_mono += 5_000_000;
+        }
+        Ok(())
+    }
+
     fn step_books(
         &mut self,
         now_ms: u64,
@@ -726,7 +792,10 @@ impl ShadowRunner {
                         SequentialLeg::Lighter => self.cfg.lighter_exit_fee_bps / 10_000.0,
                     };
                     let fee2_usd = (fill2 * touch2).to_f64().unwrap_or(0.0) * fee_rate2;
-                    let _ = self.engine.on_leg2_terminal(
+                    if fill2 > Decimal::ZERO {
+                        self.sim_fills += 1;
+                    }
+                    let uw_follow = self.engine.on_leg2_terminal(
                         now_ms + 10,
                         mono_ns + 10_000_000,
                         &cid2,
@@ -743,55 +812,22 @@ impl ShadowRunner {
                         lighter_book,
                         &self.daily_loss,
                     )?;
-                    if fill2 > Decimal::ZERO {
-                        self.sim_fills += 1;
-                    }
+                    self.drive_orphan_unwind(
+                        uw_follow,
+                        now_ms + 15,
+                        mono_ns + 15_000_000,
+                        entropy_book,
+                        lighter_book,
+                    )?;
                 }
             }
-            SequentialAction::DispatchOrphanUnwind {
-                leg,
-                client_id,
-                is_buy,
-                qty,
-                limit_price,
-                ..
-            } => {
-                let book_uw = match leg {
-                    SequentialLeg::Entropy => entropy_book,
-                    SequentialLeg::Lighter => lighter_book,
-                };
-                let touch_uw = if is_buy {
-                    book_uw.ask_px
-                } else {
-                    book_uw.bid_px
-                };
-                let fill_uw = if (is_buy && limit_price >= touch_uw)
-                    || (!is_buy && limit_price <= touch_uw)
-                {
-                    qty.min(if is_buy {
-                        book_uw.ask_sz
-                    } else {
-                        book_uw.bid_sz
-                    })
-                } else {
-                    Decimal::ZERO
-                };
-                let _ = self.engine.on_orphan_unwind_terminal(
+            act @ SequentialAction::DispatchOrphanUnwind { .. } => {
+                self.drive_orphan_unwind(
+                    act.clone(),
                     now_ms + 5,
                     mono_ns + 5_000_000,
-                    &client_id,
-                    Some("sim-uw"),
-                    fill_uw,
-                    touch_uw,
-                    0.0,
-                    if fill_uw > Decimal::ZERO {
-                        "filled"
-                    } else {
-                        "canceled"
-                    },
                     entropy_book,
                     lighter_book,
-                    &self.daily_loss,
                 )?;
             }
             _ => {}
@@ -1339,7 +1375,83 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
             match action {
                 SequentialAction::Hold { .. } => {}
                 SequentialAction::HaltAndFlatten { reason, .. } => {
+                    let _ = handles.hl_trading.schedule_cancel(None).await;
+                    let _ = lighter_trading.cancel_all().await;
+                    for (leg, inv, book) in [
+                        (SequentialLeg::Entropy, engine.inv_entropy(), &e_book),
+                        (SequentialLeg::Lighter, engine.inv_lighter(), &l_book),
+                    ] {
+                        if inv.abs() > Decimal::new(1, 4) {
+                            let flatten_buy = inv < Decimal::ZERO;
+                            let touch = if flatten_buy {
+                                book.ask_px
+                            } else {
+                                book.bid_px
+                            };
+                            let slip = Decimal::from_f64_retain(
+                                cfg.orphan_unwind.flatten_slippage_bps / 10_000.0,
+                            )
+                            .unwrap_or(Decimal::ZERO);
+                            let px = if flatten_buy {
+                                touch * (Decimal::ONE + slip)
+                            } else {
+                                touch * (Decimal::ONE - slip)
+                            };
+                            if let Ok(q) = handles.constraints.quantize_leg_qty(leg, inv.abs())
+                                && q > Decimal::ZERO
+                            {
+                                let cid = engine.allocate_client_id(leg);
+                                let _ = execute_live_leg(
+                                    &handles,
+                                    lighter_trading,
+                                    &mut journal,
+                                    &mut engine,
+                                    leg,
+                                    &cid,
+                                    flatten_buy,
+                                    q,
+                                    px,
+                                    true,
+                                    unix_ms().unwrap_or(now_ms),
+                                )
+                                .await;
+                            }
+                        }
+                    }
                     bail!("HaltAndFlatten triggered: {reason}");
+                }
+                SequentialAction::EmergencyReduceLeg {
+                    leg,
+                    is_buy,
+                    qty,
+                    limit_price,
+                    reduce_only,
+                } => {
+                    let cid = engine.allocate_client_id(leg);
+                    let (filled, _, _, _) = execute_live_leg(
+                        &handles,
+                        lighter_trading,
+                        &mut journal,
+                        &mut engine,
+                        leg,
+                        &cid,
+                        is_buy,
+                        qty,
+                        limit_price,
+                        reduce_only,
+                        now_ms,
+                    )
+                    .await?;
+                    if filled > Decimal::ZERO {
+                        let signed = if is_buy { filled } else { -filled };
+                        let (mut inv_e, mut inv_l) = (engine.inv_entropy(), engine.inv_lighter());
+                        match leg {
+                            SequentialLeg::Entropy => inv_e += signed,
+                            SequentialLeg::Lighter => inv_l += signed,
+                        }
+                        let ts = unix_ms()?;
+                        engine.reconcile_positions(inv_e, inv_l, ts, ts, ts);
+                    }
                 }
                 SequentialAction::DispatchLeg1 {
                     leg,
@@ -1444,7 +1556,7 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                                 .await
                                 .unwrap_or((post_e_book, post_l_book));
                         let leg2_fee_usd = estimate_leg_fee_usd(&cfg, leg2, ro2, f2, p2);
-                        let _ = engine.on_leg2_terminal(
+                        let mut follow_act = engine.on_leg2_terminal(
                             leg2_done_ms,
                             started.elapsed().as_nanos() as u64,
                             &cid2,
@@ -1457,10 +1569,59 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                             &post2_l_book,
                             &daily_loss,
                         )?;
+                        let mut cur_e_book = post2_e_book;
+                        let mut cur_l_book = post2_l_book;
+                        for _ in 0..=cfg.orphan_unwind.max_retries + 1 {
+                            let SequentialAction::DispatchOrphanUnwind {
+                                leg: uw_leg,
+                                client_id: uw_cid,
+                                is_buy: uw_buy,
+                                qty: uw_qty,
+                                limit_price: uw_px,
+                                reduce_only: uw_ro,
+                                ..
+                            } = follow_act
+                            else {
+                                break;
+                            };
+                            let (uw_filled, uw_avg_px, uw_oid, uw_status) = execute_live_leg(
+                                &handles,
+                                lighter_trading,
+                                &mut journal,
+                                &mut engine,
+                                uw_leg,
+                                &uw_cid,
+                                uw_buy,
+                                uw_qty,
+                                uw_px,
+                                uw_ro,
+                                unix_ms()?,
+                            )
+                            .await?;
+                            let uw_done_ms = unix_ms()?;
+                            (cur_e_book, cur_l_book) =
+                                fetch_live_books(&mut shm_feed, &handles, &cfg, uw_done_ms)
+                                    .await
+                                    .unwrap_or((cur_e_book, cur_l_book));
+                            let uw_fee =
+                                estimate_leg_fee_usd(&cfg, uw_leg, uw_ro, uw_filled, uw_avg_px);
+                            follow_act = engine.on_orphan_unwind_terminal(
+                                uw_done_ms,
+                                started.elapsed().as_nanos() as u64,
+                                &uw_cid,
+                                uw_oid.as_deref(),
+                                uw_filled,
+                                uw_avg_px,
+                                uw_fee,
+                                &uw_status,
+                                &cur_e_book,
+                                &cur_l_book,
+                                &daily_loss,
+                            )?;
+                        }
                     }
                 }
-                SequentialAction::DispatchLeg2 { .. }
-                | SequentialAction::EmergencyReduceLeg { .. } => {}
+                SequentialAction::DispatchLeg2 { .. } => {}
             }
 
             for rec in engine.drain_is_records() {
