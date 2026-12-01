@@ -918,9 +918,11 @@ async fn run_shadow(
 
     loop {
         let fetch_t0 = Instant::now();
-        let now_ms = unix_ms()?;
-        let mono_ns = started.elapsed().as_nanos() as u64;
-        let books_opt = shm_feed.as_mut().and_then(|f| f.read_books(&cfg, now_ms));
+        let poll_now_ms = unix_ms()?;
+        let poll_mono_ns = started.elapsed().as_nanos() as u64;
+        let books_opt = shm_feed
+            .as_mut()
+            .and_then(|f| f.read_books(&cfg, poll_now_ms));
         let used_shm = books_opt.is_some();
         let (e_book_res, l_book_res) = if let Some((eb, lb)) = books_opt {
             (Ok(eb), Ok(lb))
@@ -937,9 +939,20 @@ async fn run_shadow(
         let elapsed_ms = fetch_t0.elapsed().as_secs_f64() * 1_000.0;
         polls += 1;
         if let (Ok(e_book), Ok(l_book)) = (e_book_res, l_book_res) {
+            let (mut eval_now_ms, eval_mono_ns) = if used_shm {
+                (poll_now_ms, poll_mono_ns)
+            } else {
+                (unix_ms()?, started.elapsed().as_nanos() as u64)
+            };
+            if !used_shm
+                && e_book.receipt_ms.saturating_sub(eval_now_ms) <= 5
+                && l_book.receipt_ms.saturating_sub(eval_now_ms) <= 5
+            {
+                eval_now_ms = eval_now_ms.max(e_book.receipt_ms).max(l_book.receipt_ms);
+            }
             fetch_rtt_ms.push(elapsed_ms);
-            primary_age_ms.push(now_ms.saturating_sub(e_book.receipt_ms) as f64);
-            hedge_age_ms.push(now_ms.saturating_sub(l_book.receipt_ms) as f64);
+            primary_age_ms.push(eval_now_ms.saturating_sub(e_book.receipt_ms) as f64);
+            hedge_age_ms.push(eval_now_ms.saturating_sub(l_book.receipt_ms) as f64);
             if let (Some(eb), Some(ea), Some(lb), Some(la)) = (
                 e_book.bid_px.to_f64(),
                 e_book.ask_px.to_f64(),
@@ -957,8 +970,8 @@ async fn run_shadow(
                 max_abs_basis_bps = max_abs_basis_bps.max(raw_pos.max(raw_neg));
             }
             let act = runner.step_books(
-                now_ms,
-                mono_ns,
+                eval_now_ms,
+                eval_mono_ns,
                 &e_book,
                 &l_book,
                 Some(hl_market.oracle_price),
@@ -979,7 +992,7 @@ async fn run_shadow(
                     json!({
                         "mode": "shadow",
                         "poll": polls,
-                        "ms": now_ms,
+                        "ms": eval_now_ms,
                         "used_shm": used_shm,
                         "fetch_ms": (elapsed_ms * 100.0).round() / 100.0,
                         "sim_fills": runner.sim_fills,
@@ -1396,7 +1409,6 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
             }
 
             let now_ms = unix_ms()?;
-            let mono_ns = started.elapsed().as_nanos() as u64;
 
             if last_refresh.elapsed() >= Duration::from_millis(cfg.account_refresh_interval_ms) {
                 let (hl_mkts, core_st, dex_st, lt_pos) = tokio::try_join!(
@@ -1447,11 +1459,14 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                 last_refresh = Instant::now();
             }
 
-            let (e_book, l_book) = fetch_live_books(&mut shm_feed, &handles, &cfg, now_ms).await?;
+            let (e_book, l_book) =
+                fetch_live_books(&mut shm_feed, &handles, &cfg, unix_ms()?).await?;
+            let eval_now_ms = unix_ms()?;
+            let eval_mono_ns = started.elapsed().as_nanos() as u64;
 
             let action = engine.on_books_with_context(
-                now_ms,
-                mono_ns,
+                eval_now_ms,
+                eval_mono_ns,
                 &e_book,
                 &l_book,
                 &daily_loss,
@@ -1571,7 +1586,7 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                         qty,
                         limit_price,
                         reduce_only,
-                        now_ms,
+                        eval_now_ms,
                     )
                     .await?;
 
@@ -2289,5 +2304,24 @@ mod tests {
         assert!((e_exit - 0.03).abs() < 1e-12);
         assert!(l_entry.abs() < 1e-12);
         assert!((l_exit - 0.15).abs() < 1e-12);
+    }
+
+    #[test]
+    fn trade_xyz_example_config_passes_check_and_hold_live_preflight_blocks_dry_run() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("config.trade_xyz_lighter_basis.example.toml");
+        let cfg = load_config(&path).unwrap();
+        assert_eq!(cfg.hl_dex, "xyz");
+        assert_eq!(cfg.hl_coin, "xyz:TSLA");
+        assert_eq!(cfg.lighter_market_id, 112);
+        assert_eq!(cfg.lighter_symbol, "TSLA");
+        assert_eq!(cfg.shm_book_feed.entropy_exchange_id, 10);
+        assert!(cfg.require_hl_growth_mode);
+        assert!(cfg.dry_run);
+        assert!(!cfg.live_enabled);
+        assert!(cfg.enforce_roundtrip_fee_gate);
+        assert!(!cfg.dynamic_leg_switching);
+        assert!(run_check(&path).is_ok());
+        assert!(cfg.validate_canary_live().is_err());
     }
 }

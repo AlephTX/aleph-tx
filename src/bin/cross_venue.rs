@@ -6,7 +6,9 @@ use aleph_tx::{
     exchanges::{arcus, bulk, hyperliquid, variational},
     funding_evidence,
     hedging::{HedgeAction, HedgeMachine, HedgePlan, OrderUpdate},
-    strategy::basis_replay::{run_basis_benchmark, run_basis_tape_file},
+    strategy::basis_replay::{
+        run_basis_benchmark, run_basis_tape_file, run_portfolio_basis_manifest_file,
+    },
     strategy::cross_venue::{
         PlanKind, PlanRejection, PlannerConfig, TradePlan, VenueSnapshot, evaluate_pair,
     },
@@ -438,6 +440,15 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
+        [command, manifest] if command == "basis-portfolio-replay" => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&run_portfolio_basis_manifest_file(Path::new(
+                    manifest
+                ))?)?
+            );
+            Ok(())
+        }
         [command, venue, tier, asset_class] if command == "capability-check" => {
             print(&registry.resolve_execution_capability(venue, tier, asset_class)?)
         }
@@ -661,7 +672,7 @@ async fn main() -> Result<()> {
             }
         },
         _ => anyhow::bail!(
-            "Usage: cross_venue venues | capabilities | capability-check VENUE TIER ASSET_CLASS | router-fault-bench | glft-bench | pipeline-bench | basis-bench | pipeline-replay CONFIG TAPE | basis-replay CONFIG TAPE | multiday-carry FILE | multiday-carry-portfolio FILE | portfolio-risk FILE | hedge-journal-audit JOURNAL [EVIDENCE] | hedge-fee-view JOURNAL EVIDENCE TELEMETRY CLOID | hedge-fee-coverage JOURNAL EVIDENCE TELEMETRY | replay FILE | hedge-replay FILE | perp-replay FILE | matched-settlement FILE | maker-first-preflight CONFIG | maker-first-replay CONFIG TAPE | perp-compile CONFIG INPUT OUTPUT [LIGHTER_PROOF HYPERLIQUID_PROOF] | perp-funding-proof VENUE POLICY FIRST_SLOT_MS LAST_SLOT_MS | perp-funding-audit VENUE PROOF | markets VENUE | bbo VENUE MARKET | arcus <testnet|mainnet> COMMAND"
+            "Usage: cross_venue venues | capabilities | capability-check VENUE TIER ASSET_CLASS | router-fault-bench | glft-bench | pipeline-bench | basis-bench | pipeline-replay CONFIG TAPE | basis-replay CONFIG TAPE | basis-portfolio-replay MANIFEST | multiday-carry FILE | multiday-carry-portfolio FILE | portfolio-risk FILE | hedge-journal-audit JOURNAL [EVIDENCE] | hedge-fee-view JOURNAL EVIDENCE TELEMETRY CLOID | hedge-fee-coverage JOURNAL EVIDENCE TELEMETRY | replay FILE | hedge-replay FILE | perp-replay FILE | matched-settlement FILE | maker-first-preflight CONFIG | maker-first-replay CONFIG TAPE | perp-compile CONFIG INPUT OUTPUT [LIGHTER_PROOF HYPERLIQUID_PROOF] | perp-funding-proof VENUE POLICY FIRST_SLOT_MS LAST_SLOT_MS | perp-funding-audit VENUE PROOF | markets VENUE | bbo VENUE MARKET | arcus <testnet|mainnet> COMMAND"
         ),
     }
 }

@@ -25,9 +25,13 @@ use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
-use std::fs;
-use std::path::Path;
+use std::cell::RefCell;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 fn sim_utc_day(now_ms: u64) -> i32 {
     let days_since_unix = (now_ms / 86_400_000).min(i32::MAX as u64 - 719_163) as i32;
@@ -1107,16 +1111,16 @@ fn execute_leg_with_depletion(
 }
 
 fn admit_replay_leg_budget(
-    budget: Option<&mut ReplayLegBudget>,
+    budget: Option<&SharedBudgetHandle>,
     now_ms: u64,
     class: OrderIntentClass,
 ) -> bool {
-    budget.is_none_or(|b| b.admit_create(now_ms, class))
+    budget.is_none_or(|b| b.borrow_mut().admit_create(now_ms, class))
 }
 
 fn admit_replay_entry_budget(
-    primary_budget: Option<&mut ReplayLegBudget>,
-    hedge_budget: Option<&mut ReplayLegBudget>,
+    primary_budget: Option<&SharedBudgetHandle>,
+    hedge_budget: Option<&SharedBudgetHandle>,
     now_ms: u64,
 ) -> bool {
     admit_replay_leg_budget(
@@ -1126,17 +1130,19 @@ fn admit_replay_entry_budget(
     ) && admit_replay_leg_budget(hedge_budget, now_ms, OrderIntentClass::RiskIncreasingEntry)
 }
 
-fn record_replay_leg_dispatch(budget: Option<&mut ReplayLegBudget>, now_ms: u64) {
+fn record_replay_leg_dispatch(budget: Option<&SharedBudgetHandle>, now_ms: u64) {
     if let Some(b) = budget {
-        b.record_create(now_ms);
+        b.borrow_mut().record_create(now_ms);
     }
 }
 
-fn record_replay_leg_cancel(budget: Option<&mut ReplayLegBudget>, now_ms: u64) {
+fn record_replay_leg_cancel(budget: Option<&SharedBudgetHandle>, now_ms: u64) {
     if let Some(b) = budget {
-        b.record_cancel(now_ms);
+        b.borrow_mut().record_cancel(now_ms);
     }
 }
+
+type SharedBudgetHandle = Rc<RefCell<ReplayLegBudget>>;
 
 fn effective_core_with_roundtrip_fee_gate(cfg: &BasisReplayConfig) -> BasisCoreConfig {
     let mut core = cfg.core.clone();
@@ -1162,14 +1168,14 @@ fn effective_core_with_roundtrip_fee_gate(cfg: &BasisReplayConfig) -> BasisCoreC
     core
 }
 
-fn leg_budget_mut<'a>(
+fn leg_budget_ref<'a>(
     leg: PairedLeg,
-    primary: &'a mut Option<ReplayLegBudget>,
-    hedge: &'a mut Option<ReplayLegBudget>,
-) -> Option<&'a mut ReplayLegBudget> {
+    primary: &'a Option<SharedBudgetHandle>,
+    hedge: &'a Option<SharedBudgetHandle>,
+) -> Option<&'a SharedBudgetHandle> {
     match leg {
-        PairedLeg::Primary => primary.as_mut(),
-        PairedLeg::Hedge => hedge.as_mut(),
+        PairedLeg::Primary => primary.as_ref(),
+        PairedLeg::Hedge => hedge.as_ref(),
     }
 }
 
@@ -1209,8 +1215,8 @@ struct ReplayRunner<'a> {
     cfg: &'a BasisReplayConfig,
     engine: BasisCoreEngine,
     daily_loss: DailyLossGuard,
-    primary_budget: Option<ReplayLegBudget>,
-    hedge_budget: Option<ReplayLegBudget>,
+    primary_budget: Option<SharedBudgetHandle>,
+    hedge_budget: Option<SharedBudgetHandle>,
     depletion: Option<BookDepletionState>,
     primary_feed: FeedDelayBuffer,
     hedge_feed: FeedDelayBuffer,
@@ -1236,6 +1242,7 @@ struct ReplayRunner<'a> {
     adl_halt_count: u64,
     oracle_blocked_ticks: u64,
     rate_limit_blocked_entries: u64,
+    portfolio_notional_blocked_entries: u64,
     latency_blocked_entries: u64,
     delayed_order_misses: u64,
     single_leg_orphans: u64,
@@ -1248,7 +1255,11 @@ struct ReplayRunner<'a> {
 }
 
 impl<'a> ReplayRunner<'a> {
-    fn new(cfg: &'a BasisReplayConfig) -> Result<Self> {
+    fn new_with_budgets(
+        cfg: &'a BasisReplayConfig,
+        shared_primary_budget: Option<SharedBudgetHandle>,
+        shared_hedge_budget: Option<SharedBudgetHandle>,
+    ) -> Result<Self> {
         let effective_core = effective_core_with_roundtrip_fee_gate(cfg);
         let engine = BasisCoreEngine::new(effective_core, cfg.constraints)?;
         let daily_loss = DailyLossGuard::open(
@@ -1257,22 +1268,30 @@ impl<'a> ReplayRunner<'a> {
             cfg.initial_capital_usd,
             sim_utc_day(cfg.window.warmup_start_ms),
         )?;
-        let primary_budget_cfg = cfg.execution_latency.primary_order_budget.or_else(|| {
-            cfg.execution_latency
-                .order_budget
-                .map(ReplayLegBudgetConfig::SlidingWindow)
-        });
-        let hedge_budget_cfg = cfg.execution_latency.hedge_order_budget.or_else(|| {
-            cfg.execution_latency
-                .order_budget
-                .map(ReplayLegBudgetConfig::SlidingWindow)
-        });
-        let primary_budget = primary_budget_cfg
-            .map(ReplayLegBudget::from_config)
-            .transpose()?;
-        let hedge_budget = hedge_budget_cfg
-            .map(ReplayLegBudget::from_config)
-            .transpose()?;
+        let primary_budget = if let Some(shared) = shared_primary_budget {
+            Some(shared)
+        } else {
+            let primary_budget_cfg = cfg.execution_latency.primary_order_budget.or_else(|| {
+                cfg.execution_latency
+                    .order_budget
+                    .map(ReplayLegBudgetConfig::SlidingWindow)
+            });
+            primary_budget_cfg
+                .map(|c| ReplayLegBudget::from_config(c).map(|b| Rc::new(RefCell::new(b))))
+                .transpose()?
+        };
+        let hedge_budget = if let Some(shared) = shared_hedge_budget {
+            Some(shared)
+        } else {
+            let hedge_budget_cfg = cfg.execution_latency.hedge_order_budget.or_else(|| {
+                cfg.execution_latency
+                    .order_budget
+                    .map(ReplayLegBudgetConfig::SlidingWindow)
+            });
+            hedge_budget_cfg
+                .map(|c| ReplayLegBudget::from_config(c).map(|b| Rc::new(RefCell::new(b))))
+                .transpose()?
+        };
         let dust = cfg
             .constraints
             .primary_step_size
@@ -1318,6 +1337,7 @@ impl<'a> ReplayRunner<'a> {
             adl_halt_count: 0,
             oracle_blocked_ticks: 0,
             rate_limit_blocked_entries: 0,
+            portfolio_notional_blocked_entries: 0,
             latency_blocked_entries: 0,
             delayed_order_misses: 0,
             single_leg_orphans: 0,
@@ -1404,7 +1424,7 @@ impl<'a> ReplayRunner<'a> {
         if cancel_delay == 0 || pc.qty <= Decimal::ZERO {
             return;
         }
-        let budget = leg_budget_mut(pc.leg, &mut self.primary_budget, &mut self.hedge_budget);
+        let budget = leg_budget_ref(pc.leg, &self.primary_budget, &self.hedge_budget);
         record_replay_leg_cancel(budget, pc.sent_ms);
         pc.ack_ms = pc.sent_ms.saturating_add(cancel_delay);
         self.pending_cancels.push(pc);
@@ -1549,7 +1569,7 @@ impl<'a> ReplayRunner<'a> {
         let Some(limit_price) = replay_protective_limit(touch, is_buy, slippage_bps) else {
             return Ok(false);
         };
-        let budget = leg_budget_mut(leg, &mut self.primary_budget, &mut self.hedge_budget);
+        let budget = leg_budget_ref(leg, &self.primary_budget, &self.hedge_budget);
         record_replay_leg_dispatch(budget, now_ms);
         self.last_cancel_or_order_ms = Some(now_ms);
         if leg_delay == 0 {
@@ -1731,7 +1751,7 @@ impl<'a> ReplayRunner<'a> {
             }
             return Ok(());
         }
-        let budget2 = leg_budget_mut(tpl.leg, &mut self.primary_budget, &mut self.hedge_budget);
+        let budget2 = leg_budget_ref(tpl.leg, &self.primary_budget, &self.hedge_budget);
         record_replay_leg_dispatch(budget2, now_ms);
         self.last_cancel_or_order_ms = Some(now_ms);
         if delay2 == 0 {
@@ -1959,7 +1979,7 @@ impl<'a> ReplayRunner<'a> {
             return Ok(());
         };
         let (_, _, leg_delay) = self.leg_params(uw.leg);
-        let budget = leg_budget_mut(uw.leg, &mut self.primary_budget, &mut self.hedge_budget);
+        let budget = leg_budget_ref(uw.leg, &self.primary_budget, &self.hedge_budget);
         record_replay_leg_dispatch(budget, now_ms);
         self.last_cancel_or_order_ms = Some(now_ms);
 
@@ -2146,8 +2166,7 @@ impl<'a> ReplayRunner<'a> {
                     is_entry: false,
                     is_exit: true,
                 };
-                let b1 =
-                    leg_budget_mut(first_leg, &mut self.primary_budget, &mut self.hedge_budget);
+                let b1 = leg_budget_ref(first_leg, &self.primary_budget, &self.hedge_budget);
                 record_replay_leg_dispatch(b1, now_ms);
                 self.last_cancel_or_order_ms = Some(now_ms);
                 if first_delay == 0 {
@@ -2186,8 +2205,8 @@ impl<'a> ReplayRunner<'a> {
                 }
             }
             ReplayExecutionMode::Simultaneous => {
-                record_replay_leg_dispatch(self.primary_budget.as_mut(), now_ms);
-                record_replay_leg_dispatch(self.hedge_budget.as_mut(), now_ms);
+                record_replay_leg_dispatch(self.primary_budget.as_ref(), now_ms);
+                record_replay_leg_dispatch(self.hedge_budget.as_ref(), now_ms);
                 self.last_cancel_or_order_ms = Some(now_ms);
                 if p_delay == 0 && h_delay == 0 {
                     let p_book = self
@@ -2380,6 +2399,7 @@ impl<'a> ReplayRunner<'a> {
         hedge_limit_px: Decimal,
         vis_p_rx_ms: u64,
         vis_h_rx_ms: u64,
+        portfolio_entry_allow: Option<&dyn Fn(f64) -> bool>,
     ) -> Result<()> {
         let now_ms = frame.now_ms;
         if in_warmup || in_drain || qty <= Decimal::ZERO {
@@ -2397,6 +2417,12 @@ impl<'a> ReplayRunner<'a> {
             return Ok(());
         }
 
+        let candidate_usd = qty.to_f64().unwrap_or(f64::MAX)
+            * primary_limit_px
+                .max(hedge_limit_px)
+                .to_f64()
+                .unwrap_or(pm.max(hm));
+
         if let Some(cap) = self
             .cfg
             .execution_latency
@@ -2409,11 +2435,6 @@ impl<'a> ReplayRunner<'a> {
                 * pm.max(hm);
             let inflight_usd =
                 pending_cancel_notional_usd(&self.pending_cancels, &self.pending_legs, pm, hm);
-            let candidate_usd = qty.to_f64().unwrap_or(f64::MAX)
-                * primary_limit_px
-                    .max(hedge_limit_px)
-                    .to_f64()
-                    .unwrap_or(pm.max(hm));
             if unclosed_residual_usd + inflight_usd + candidate_usd > cap {
                 self.residual_reserve_blocked_entries += 1;
                 self.reconcile_if_idle(vis_p_rx_ms, vis_h_rx_ms, now_ms);
@@ -2421,9 +2442,17 @@ impl<'a> ReplayRunner<'a> {
             }
         }
 
+        if let Some(allow_fn) = portfolio_entry_allow
+            && !allow_fn(candidate_usd)
+        {
+            self.portfolio_notional_blocked_entries += 1;
+            self.reconcile_if_idle(vis_p_rx_ms, vis_h_rx_ms, now_ms);
+            return Ok(());
+        }
+
         let budget_allowed = admit_replay_entry_budget(
-            self.primary_budget.as_mut(),
-            self.hedge_budget.as_mut(),
+            self.primary_budget.as_ref(),
+            self.hedge_budget.as_ref(),
             now_ms,
         );
         if !budget_allowed {
@@ -2469,8 +2498,7 @@ impl<'a> ReplayRunner<'a> {
                     is_entry: true,
                     is_exit: false,
                 };
-                let b1 =
-                    leg_budget_mut(first_leg, &mut self.primary_budget, &mut self.hedge_budget);
+                let b1 = leg_budget_ref(first_leg, &self.primary_budget, &self.hedge_budget);
                 record_replay_leg_dispatch(b1, now_ms);
                 self.last_cancel_or_order_ms = Some(now_ms);
 
@@ -2521,8 +2549,8 @@ impl<'a> ReplayRunner<'a> {
                 }
             }
             ReplayExecutionMode::Simultaneous => {
-                record_replay_leg_dispatch(self.primary_budget.as_mut(), now_ms);
-                record_replay_leg_dispatch(self.hedge_budget.as_mut(), now_ms);
+                record_replay_leg_dispatch(self.primary_budget.as_ref(), now_ms);
+                record_replay_leg_dispatch(self.hedge_budget.as_ref(), now_ms);
                 self.last_cancel_or_order_ms = Some(now_ms);
                 if p_delay == 0 && h_delay == 0 {
                     let p_book = self
@@ -2765,60 +2793,106 @@ impl<'a> ReplayRunner<'a> {
     }
 }
 
-/// Run a continuous cross-venue basis replay across `warmup -> eval -> drain` without
-/// resetting inventory, equity, or `DailyLossGuard`.
-pub fn run_continuous_basis_replay(
-    cfg: &BasisReplayConfig,
-    frames: &[BasisReplayFrame],
-) -> Result<BasisReplayReport> {
-    cfg.validate()?;
-    ensure!(!frames.is_empty(), "basis replay frames must not be empty");
+struct ReplaySession<'a> {
+    cfg: &'a BasisReplayConfig,
+    runner: ReplayRunner<'a>,
+    prev_ms: u64,
+    first_eval_ms: Option<u64>,
+    last_eval_ms: Option<u64>,
+    prev_eval_ms: Option<u64>,
+    max_eval_gap_ms: u64,
+    warmup_ticks: u64,
+    eval_ticks: u64,
+    drain_ticks: u64,
+    residual_since_ms: Option<u64>,
+    max_unplanned_residual_ms: u64,
+    peak_gross_notional_usd: f64,
+    last_primary: Option<NormalizedLegBook>,
+    last_hedge: Option<NormalizedLegBook>,
+    last_pm: f64,
+    last_hm: f64,
+    last_mid_eq_delta_usd: f64,
+    frame_count: usize,
+}
 
-    let mut runner = ReplayRunner::new(cfg)?;
-    let mut prev_ms = 0_u64;
-    let mut first_eval_ms: Option<u64> = None;
-    let mut last_eval_ms: Option<u64> = None;
-    let mut prev_eval_ms: Option<u64> = None;
-    let mut max_eval_gap_ms = 0_u64;
+impl<'a> ReplaySession<'a> {
+    fn new(
+        cfg: &'a BasisReplayConfig,
+        shared_hedge_budget: Option<SharedBudgetHandle>,
+    ) -> Result<Self> {
+        cfg.validate()?;
+        Ok(Self {
+            cfg,
+            runner: ReplayRunner::new_with_budgets(cfg, None, shared_hedge_budget)?,
+            prev_ms: 0,
+            first_eval_ms: None,
+            last_eval_ms: None,
+            prev_eval_ms: None,
+            max_eval_gap_ms: 0,
+            warmup_ticks: 0,
+            eval_ticks: 0,
+            drain_ticks: 0,
+            residual_since_ms: None,
+            max_unplanned_residual_ms: 0,
+            peak_gross_notional_usd: 0.0,
+            last_primary: None,
+            last_hedge: None,
+            last_pm: 0.0,
+            last_hm: 0.0,
+            last_mid_eq_delta_usd: 0.0,
+            frame_count: 0,
+        })
+    }
 
-    let mut warmup_ticks = 0_u64;
-    let mut eval_ticks = 0_u64;
-    let mut drain_ticks = 0_u64;
-    let mut residual_since_ms: Option<u64> = None;
-    let mut max_unplanned_residual_ms = 0_u64;
-    let mut peak_gross_notional_usd = 0.0_f64;
+    #[inline]
+    fn current_gross_notional_usd(&self) -> f64 {
+        self.runner.inv_primary.abs().to_f64().unwrap_or(0.0) * self.last_pm
+            + self.runner.inv_hedge.abs().to_f64().unwrap_or(0.0) * self.last_hm
+    }
 
-    for (idx, frame) in frames.iter().enumerate() {
+    #[inline]
+    fn current_mid_equity_delta_usd(&self) -> f64 {
+        self.last_mid_eq_delta_usd
+    }
+
+    fn step_frame(
+        &mut self,
+        frame: &BasisReplayFrame,
+        portfolio_entry_allow: Option<&dyn Fn(f64) -> bool>,
+    ) -> Result<()> {
+        let idx = self.frame_count;
+        self.frame_count += 1;
         let now_ms = frame.now_ms;
         ensure!(now_ms > 0, "frame {idx}: now_ms must be > 0");
         ensure!(
-            now_ms >= cfg.window.warmup_start_ms && now_ms <= cfg.window.drain_end_ms,
+            now_ms >= self.cfg.window.warmup_start_ms && now_ms <= self.cfg.window.drain_end_ms,
             "frame {idx}: timestamp {now_ms} outside [warmup_start_ms, drain_end_ms]"
         );
-        if prev_ms > 0 {
+        if self.prev_ms > 0 {
             ensure!(
-                now_ms > prev_ms,
-                "frame {idx}: non-increasing timestamp {now_ms} <= {prev_ms}"
+                now_ms > self.prev_ms,
+                "frame {idx}: non-increasing timestamp {now_ms} <= {}",
+                self.prev_ms
             );
         }
-        prev_ms = now_ms;
+        self.prev_ms = now_ms;
 
-        let in_warmup = now_ms < cfg.window.eval_start_ms;
-        let in_drain = now_ms > cfg.window.eval_end_ms;
+        let in_warmup = now_ms < self.cfg.window.eval_start_ms;
+        let in_drain = now_ms > self.cfg.window.eval_end_ms;
         if in_warmup {
-            warmup_ticks += 1;
+            self.warmup_ticks += 1;
         } else if in_drain {
-            drain_ticks += 1;
+            self.drain_ticks += 1;
         } else {
-            eval_ticks += 1;
-            if first_eval_ms.is_none() {
-                first_eval_ms = Some(now_ms);
+            self.eval_ticks += 1;
+            if self.first_eval_ms.is_none() {
+                self.first_eval_ms = Some(now_ms);
             }
-            if let Some(prev_eval) = prev_eval_ms {
-                max_eval_gap_ms = max_eval_gap_ms.max(now_ms.saturating_sub(prev_eval));
+            if let Some(prev_eval) = self.prev_eval_ms {
+                self.max_eval_gap_ms = self.max_eval_gap_ms.max(now_ms.saturating_sub(prev_eval));
             }
-            prev_eval_ms = Some(now_ms);
-            last_eval_ms = Some(now_ms);
+            self.prev_eval_ms = Some(now_ms);
+            self.last_eval_ms = Some(now_ms);
         }
 
         ensure!(
@@ -2836,81 +2910,94 @@ pub fn run_continuous_basis_replay(
             .to_f64()
             .context("hedge mid overflow")?;
 
-        let fed_p = runner.primary_feed.push_and_advance(now_ms, &frame.primary);
-        let fed_h = runner.hedge_feed.push_and_advance(now_ms, &frame.hedge);
-        if let Some(dep) = runner.depletion.as_mut() {
+        let fed_p = self
+            .runner
+            .primary_feed
+            .push_and_advance(now_ms, &frame.primary);
+        let fed_h = self
+            .runner
+            .hedge_feed
+            .push_and_advance(now_ms, &frame.hedge);
+        if let Some(dep) = self.runner.depletion.as_mut() {
             dep.sync_frame(&frame.primary, &frame.hedge);
         }
 
-        runner.process_adl_shock(frame, idx)?;
-        runner.process_pending_cancels(frame)?;
-        runner.process_pending_legs(frame)?;
-        runner.process_orphan_unwind(frame)?;
+        self.runner.process_adl_shock(frame, idx)?;
+        self.runner.process_pending_cancels(frame)?;
+        self.runner.process_pending_legs(frame)?;
+        self.runner.process_orphan_unwind(frame)?;
 
         if let (Some(vp), Some(vh)) = (&fed_p, &fed_h) {
-            runner.maybe_cancel_stale_inflight_entry(now_ms, vp, vh);
+            self.runner
+                .maybe_cancel_stale_inflight_entry(now_ms, vp, vh);
         }
 
-        let gross_ntl = runner.inv_primary.abs().to_f64().unwrap_or(0.0) * pm
-            + runner.inv_hedge.abs().to_f64().unwrap_or(0.0) * hm;
-        peak_gross_notional_usd = peak_gross_notional_usd.max(gross_ntl);
+        let gross_ntl = self.runner.inv_primary.abs().to_f64().unwrap_or(0.0) * pm
+            + self.runner.inv_hedge.abs().to_f64().unwrap_or(0.0) * hm;
+        self.peak_gross_notional_usd = self.peak_gross_notional_usd.max(gross_ntl);
 
         let mtm_unrealized_p = ((frame.primary.bid_px + frame.primary.ask_px) * Decimal::new(5, 1)
-            - runner.primary_cost)
-            * runner.inv_primary;
+            - self.runner.primary_cost)
+            * self.runner.inv_primary;
         let mtm_unrealized_h = ((frame.hedge.bid_px + frame.hedge.ask_px) * Decimal::new(5, 1)
-            - runner.hedge_cost)
-            * runner.inv_hedge;
-        let eq_delta = runner.ledger.realized_pnl_usd - runner.ledger.fees_usd
+            - self.runner.hedge_cost)
+            * self.runner.inv_hedge;
+        let eq_delta = self.runner.ledger.realized_pnl_usd - self.runner.ledger.fees_usd
             + mtm_unrealized_p.to_f64().unwrap_or(0.0)
             + mtm_unrealized_h.to_f64().unwrap_or(0.0);
-        let equity_usd = cfg.initial_capital_usd + eq_delta;
+        let equity_usd = self.cfg.initial_capital_usd + eq_delta;
         ensure!(
             equity_usd.is_finite(),
             "frame {idx}: equity became non-finite"
         );
-        let _ = runner.daily_loss.check(equity_usd, sim_utc_day(now_ms));
+        let _ = self
+            .runner
+            .daily_loss
+            .check(equity_usd, sim_utc_day(now_ms));
 
         if in_drain
-            && cfg.execution_latency.drain_flatten_positions
-            && !runner.has_active_execution()
-            && (runner.inv_primary.abs() > runner.dust || runner.inv_hedge.abs() > runner.dust)
+            && self.cfg.execution_latency.drain_flatten_positions
+            && !self.runner.has_active_execution()
+            && (self.runner.inv_primary.abs() > self.runner.dust
+                || self.runner.inv_hedge.abs() > self.runner.dust)
         {
-            let drain_slip = cfg
-                .core
-                .slippage_bps
-                .max(cfg.execution_latency.orphan_unwind.protective_limit_bps);
+            let drain_slip = self.cfg.core.slippage_bps.max(
+                self.cfg
+                    .execution_latency
+                    .orphan_unwind
+                    .protective_limit_bps,
+            );
             let p_rx = frame.primary.receipt_ms;
             let h_rx = frame.hedge.receipt_ms;
-            let _ = runner.dispatch_reduce_only_flatten_leg(
+            let _ = self.runner.dispatch_reduce_only_flatten_leg(
                 PairedLeg::Primary,
                 frame,
                 drain_slip,
                 now_ms,
                 true,
             )?;
-            let _ = runner.dispatch_reduce_only_flatten_leg(
+            let _ = self.runner.dispatch_reduce_only_flatten_leg(
                 PairedLeg::Hedge,
                 frame,
                 drain_slip,
                 now_ms,
                 true,
             )?;
-            runner.reconcile_if_idle(p_rx, h_rx, now_ms);
+            self.runner.reconcile_if_idle(p_rx, h_rx, now_ms);
         }
 
-        if !runner.has_active_execution()
+        if !self.runner.has_active_execution()
             && let (Some(raw_vp), Some(raw_vh)) = (fed_p, fed_h)
         {
-            let vis_p = if cfg.execution_latency.primary_feed_delay_ms == 0
-                && let Some(dep) = runner.depletion.as_mut()
+            let vis_p = if self.cfg.execution_latency.primary_feed_delay_ms == 0
+                && let Some(dep) = self.runner.depletion.as_mut()
             {
                 dep.materialized_book(PairedLeg::Primary, &raw_vp, true)
             } else {
                 raw_vp
             };
-            let vis_h = if cfg.execution_latency.hedge_feed_delay_ms == 0
-                && let Some(dep) = runner.depletion.as_mut()
+            let vis_h = if self.cfg.execution_latency.hedge_feed_delay_ms == 0
+                && let Some(dep) = self.runner.depletion.as_mut()
             {
                 dep.materialized_book(PairedLeg::Hedge, &raw_vh, true)
             } else {
@@ -2918,16 +3005,16 @@ pub fn run_continuous_basis_replay(
             };
             let vis_p_rx = vis_p.receipt_ms;
             let vis_h_rx = vis_h.receipt_ms;
-            if runner.needs_reconcile {
-                runner.reconcile_if_idle(vis_p_rx, vis_h_rx, now_ms);
+            if self.runner.needs_reconcile {
+                self.runner.reconcile_if_idle(vis_p_rx, vis_h_rx, now_ms);
             }
 
-            let prev_oracle_blocks = runner.engine.counters.oracle_blocked_entries;
-            let action = runner.engine.on_books_with_context(
+            let prev_oracle_blocks = self.runner.engine.counters.oracle_blocked_entries;
+            let action = self.runner.engine.on_books_with_context(
                 now_ms,
                 &vis_p,
                 &vis_h,
-                &runner.daily_loss,
+                &self.runner.daily_loss,
                 frame.primary_lease_ok,
                 frame.reference_oracle_px,
                 frame.regime,
@@ -2938,33 +3025,35 @@ pub fn run_continuous_basis_replay(
                     realized_vol_bps_per_sqrt_s: frame.realized_vol_bps_per_sqrt_s,
                 },
             );
-            if runner.engine.counters.oracle_blocked_entries > prev_oracle_blocks {
-                runner.oracle_blocked_ticks += 1;
+            if self.runner.engine.counters.oracle_blocked_entries > prev_oracle_blocks {
+                self.runner.oracle_blocked_ticks += 1;
             }
 
             match action {
                 BasisCoreAction::Hold { .. } => {}
                 BasisCoreAction::HaltAndFlatten { .. } => {
-                    runner.adl_halt_count += 1;
-                    let halt_slip = cfg
-                        .core
-                        .slippage_bps
-                        .max(cfg.execution_latency.orphan_unwind.protective_limit_bps);
-                    let _ = runner.dispatch_reduce_only_flatten_leg(
+                    self.runner.adl_halt_count += 1;
+                    let halt_slip = self.cfg.core.slippage_bps.max(
+                        self.cfg
+                            .execution_latency
+                            .orphan_unwind
+                            .protective_limit_bps,
+                    );
+                    let _ = self.runner.dispatch_reduce_only_flatten_leg(
                         PairedLeg::Primary,
                         frame,
                         halt_slip,
                         now_ms,
                         false,
                     )?;
-                    let _ = runner.dispatch_reduce_only_flatten_leg(
+                    let _ = self.runner.dispatch_reduce_only_flatten_leg(
                         PairedLeg::Hedge,
                         frame,
                         halt_slip,
                         now_ms,
                         false,
                     )?;
-                    runner.reconcile_if_idle(vis_p_rx, vis_h_rx, now_ms);
+                    self.runner.reconcile_if_idle(vis_p_rx, vis_h_rx, now_ms);
                 }
                 BasisCoreAction::EmergencyReducePrimary {
                     is_buy,
@@ -2973,13 +3062,13 @@ pub fn run_continuous_basis_replay(
                     reduce_only,
                 } => {
                     if !reduce_only {
-                        runner.non_reduce_only_residual_orders += 1;
+                        self.runner.non_reduce_only_residual_orders += 1;
                     }
-                    record_replay_leg_dispatch(runner.primary_budget.as_mut(), now_ms);
-                    runner.last_cancel_or_order_ms = Some(now_ms);
-                    let delay = cfg.execution_latency.primary_order_delay_ms;
+                    record_replay_leg_dispatch(self.runner.primary_budget.as_ref(), now_ms);
+                    self.runner.last_cancel_or_order_ms = Some(now_ms);
+                    let delay = self.cfg.execution_latency.primary_order_delay_ms;
                     if delay == 0 {
-                        let (filled, _, _) = runner.execute_leg_on_frame(
+                        let (filled, _, _) = self.runner.execute_leg_on_frame(
                             PairedLeg::Primary,
                             frame,
                             is_buy,
@@ -2988,11 +3077,11 @@ pub fn run_continuous_basis_replay(
                             reduce_only,
                         )?;
                         if filled > Decimal::ZERO && reduce_only {
-                            runner.primary_adl_reduce_only_fills += 1;
+                            self.runner.primary_adl_reduce_only_fills += 1;
                         }
-                        runner.reconcile_if_idle(vis_p_rx, vis_h_rx, now_ms);
+                        self.runner.reconcile_if_idle(vis_p_rx, vis_h_rx, now_ms);
                     } else {
-                        runner.pending_legs.push(PendingLegExecution {
+                        self.runner.pending_legs.push(PendingLegExecution {
                             leg: PairedLeg::Primary,
                             exec_at_ms: now_ms.saturating_add(delay),
                             is_buy,
@@ -3016,13 +3105,13 @@ pub fn run_continuous_basis_replay(
                     reduce_only,
                 } => {
                     if !reduce_only {
-                        runner.non_reduce_only_residual_orders += 1;
+                        self.runner.non_reduce_only_residual_orders += 1;
                     }
-                    record_replay_leg_dispatch(runner.hedge_budget.as_mut(), now_ms);
-                    runner.last_cancel_or_order_ms = Some(now_ms);
-                    let delay = cfg.execution_latency.hedge_order_delay_ms;
+                    record_replay_leg_dispatch(self.runner.hedge_budget.as_ref(), now_ms);
+                    self.runner.last_cancel_or_order_ms = Some(now_ms);
+                    let delay = self.cfg.execution_latency.hedge_order_delay_ms;
                     if delay == 0 {
-                        let (filled, fee_usd, _) = runner.execute_leg_on_frame(
+                        let (filled, fee_usd, _) = self.runner.execute_leg_on_frame(
                             PairedLeg::Hedge,
                             frame,
                             is_buy,
@@ -3031,19 +3120,19 @@ pub fn run_continuous_basis_replay(
                             reduce_only,
                         )?;
                         if filled > Decimal::ZERO {
-                            runner.hedge_residual_fills += 1;
-                            if runner.entry_cycle.awaiting_hedge_recovery {
-                                runner.entry_cycle.record_leg_fill(
+                            self.runner.hedge_residual_fills += 1;
+                            if self.runner.entry_cycle.awaiting_hedge_recovery {
+                                self.runner.entry_cycle.record_leg_fill(
                                     PairedLeg::Hedge,
                                     filled,
                                     fee_usd,
                                 );
-                                runner.finalize_entry_cycle(now_ms);
+                                self.runner.finalize_entry_cycle(now_ms);
                             }
                         }
-                        runner.reconcile_if_idle(vis_p_rx, vis_h_rx, now_ms);
+                        self.runner.reconcile_if_idle(vis_p_rx, vis_h_rx, now_ms);
                     } else {
-                        runner.pending_legs.push(PendingLegExecution {
+                        self.runner.pending_legs.push(PendingLegExecution {
                             leg: PairedLeg::Hedge,
                             exec_at_ms: now_ms.saturating_add(delay),
                             is_buy,
@@ -3067,7 +3156,7 @@ pub fn run_continuous_basis_replay(
                     hedge_limit_px,
                     ..
                 } => {
-                    runner.handle_exit_action(
+                    self.runner.handle_exit_action(
                         frame,
                         direction_primary_buy,
                         qty,
@@ -3084,7 +3173,7 @@ pub fn run_continuous_basis_replay(
                     hedge_limit_px,
                     ..
                 } => {
-                    runner.handle_entry_action(
+                    self.runner.handle_entry_action(
                         frame,
                         in_warmup,
                         in_drain,
@@ -3096,134 +3185,180 @@ pub fn run_continuous_basis_replay(
                         hedge_limit_px,
                         vis_p_rx,
                         vis_h_rx,
+                        portfolio_entry_allow,
                     )?;
                 }
             }
         }
 
-        if (runner.inv_primary + runner.inv_hedge).abs() > runner.dust {
-            let start = *residual_since_ms.get_or_insert(now_ms);
-            max_unplanned_residual_ms = max_unplanned_residual_ms.max(now_ms.saturating_sub(start));
+        if (self.runner.inv_primary + self.runner.inv_hedge).abs() > self.runner.dust {
+            let start = *self.residual_since_ms.get_or_insert(now_ms);
+            self.max_unplanned_residual_ms = self
+                .max_unplanned_residual_ms
+                .max(now_ms.saturating_sub(start));
         } else {
-            residual_since_ms = None;
+            self.residual_since_ms = None;
         }
+
+        let post_gross_ntl = self.runner.inv_primary.abs().to_f64().unwrap_or(0.0) * pm
+            + self.runner.inv_hedge.abs().to_f64().unwrap_or(0.0) * hm;
+        self.peak_gross_notional_usd = self.peak_gross_notional_usd.max(post_gross_ntl);
+        let post_mtm_p = ((frame.primary.bid_px + frame.primary.ask_px) * Decimal::new(5, 1)
+            - self.runner.primary_cost)
+            * self.runner.inv_primary;
+        let post_mtm_h = ((frame.hedge.bid_px + frame.hedge.ask_px) * Decimal::new(5, 1)
+            - self.runner.hedge_cost)
+            * self.runner.inv_hedge;
+        self.last_pm = pm;
+        self.last_hm = hm;
+        self.last_mid_eq_delta_usd = self.runner.ledger.realized_pnl_usd
+            - self.runner.ledger.fees_usd
+            + post_mtm_p.to_f64().unwrap_or(0.0)
+            + post_mtm_h.to_f64().unwrap_or(0.0);
+        self.last_primary = Some(frame.primary.clone());
+        self.last_hedge = Some(frame.hedge.clone());
+        Ok(())
     }
 
-    let (observed_eval_span_ms, effective_max_eval_gap_ms) =
-        if let (Some(first), Some(last)) = (first_eval_ms, last_eval_ms) {
-            let lead_gap = first.saturating_sub(cfg.window.eval_start_ms);
-            let tail_gap = cfg.window.eval_end_ms.saturating_sub(last);
-            (
-                last.saturating_sub(first),
-                max_eval_gap_ms.max(lead_gap).max(tail_gap),
-            )
-        } else {
-            (0, cfg.window.eval_duration_ms())
+    fn finalize(mut self) -> Result<(BasisReplayReport, u64)> {
+        ensure!(
+            self.frame_count > 0,
+            "basis replay frames must not be empty"
+        );
+        let (observed_eval_span_ms, effective_max_eval_gap_ms) =
+            if let (Some(first), Some(last)) = (self.first_eval_ms, self.last_eval_ms) {
+                let lead_gap = first.saturating_sub(self.cfg.window.eval_start_ms);
+                let tail_gap = self.cfg.window.eval_end_ms.saturating_sub(last);
+                (
+                    last.saturating_sub(first),
+                    self.max_eval_gap_ms.max(lead_gap).max(tail_gap),
+                )
+            } else {
+                (0, self.cfg.window.eval_duration_ms())
+            };
+        let is_full_10h_continuous = self.cfg.window.is_full_10h_continuous()
+            && self.eval_ticks >= 2
+            && observed_eval_span_ms >= FULL_10H_CONTINUOUS_MS
+            && effective_max_eval_gap_ms <= DEFAULT_MAX_CONTINUOUS_EVAL_GAP_MS;
+
+        let net_cash_usd = self.runner.ledger.realized_pnl_usd - self.runner.ledger.fees_usd;
+        let net_per_roundtrip_usd = (self.runner.exits_filled > 0)
+            .then(|| net_cash_usd / (self.runner.exits_filled as f64));
+        let net_to_fee_ratio =
+            (self.runner.ledger.fees_usd > 0.0).then(|| net_cash_usd / self.runner.ledger.fees_usd);
+        let net_per_notional_bps = (self.runner.ledger.traded_notional_usd > 0.0)
+            .then(|| (net_cash_usd / self.runner.ledger.traded_notional_usd) * 10_000.0);
+
+        let last_primary = self.last_primary.expect("frames checked non-empty");
+        let last_hedge = self.last_hedge.expect("frames checked non-empty");
+        let mut eval_terminal_leg = |leg: PairedLeg,
+                                     inv: Decimal,
+                                     avg_cost: Decimal,
+                                     raw_book: &NormalizedLegBook,
+                                     fee_bps: f64|
+         -> (f64, bool) {
+            if inv.abs() <= self.runner.dust {
+                return (0.0, true);
+            }
+            let eff_book = self
+                .runner
+                .depletion
+                .as_mut()
+                .map(|d| d.materialized_book(leg, raw_book, false))
+                .unwrap_or_else(|| raw_book.clone());
+            let inv_abs = inv.abs();
+            let (close_px, avail_sz, close_sign) = if inv > Decimal::ZERO {
+                (eff_book.bid_px, eff_book.bid_sz, Decimal::ONE)
+            } else {
+                (eff_book.ask_px, eff_book.ask_sz, -Decimal::ONE)
+            };
+            let closable = avail_sz + self.runner.dust >= inv_abs;
+            let gross = (inv_abs * (close_px - avg_cost) * close_sign)
+                .to_f64()
+                .unwrap_or(0.0);
+            let close_ntl = (inv_abs * close_px).to_f64().unwrap_or(0.0);
+            let exit_fee = close_ntl * (fee_bps / 10_000.0);
+            (gross - exit_fee, closable)
         };
-    let is_full_10h_continuous = cfg.window.is_full_10h_continuous()
-        && eval_ticks >= 2
-        && observed_eval_span_ms >= FULL_10H_CONTINUOUS_MS
-        && effective_max_eval_gap_ms <= DEFAULT_MAX_CONTINUOUS_EVAL_GAP_MS;
+        let (mtm_p, closable_p) = eval_terminal_leg(
+            PairedLeg::Primary,
+            self.runner.inv_primary,
+            self.runner.primary_cost,
+            &last_primary,
+            self.cfg.primary_taker_fee_bps,
+        );
+        let (mtm_h, closable_h) = eval_terminal_leg(
+            PairedLeg::Hedge,
+            self.runner.inv_hedge,
+            self.runner.hedge_cost,
+            &last_hedge,
+            self.cfg.hedge_taker_fee_bps,
+        );
+        let terminal_mtm_unrealized_usd = mtm_p + mtm_h;
+        let terminal_net_equity_delta_usd = net_cash_usd + terminal_mtm_unrealized_usd;
+        let terminal_closable_l1 = closable_p && closable_h;
+        let portfolio_blocked = self.runner.portfolio_notional_blocked_entries;
 
-    let net_cash_usd = runner.ledger.realized_pnl_usd - runner.ledger.fees_usd;
-    let net_per_roundtrip_usd =
-        (runner.exits_filled > 0).then(|| net_cash_usd / (runner.exits_filled as f64));
-    let net_to_fee_ratio =
-        (runner.ledger.fees_usd > 0.0).then(|| net_cash_usd / runner.ledger.fees_usd);
-    let net_per_notional_bps = (runner.ledger.traded_notional_usd > 0.0)
-        .then(|| (net_cash_usd / runner.ledger.traded_notional_usd) * 10_000.0);
-
-    let last_frame = frames.last().expect("frames checked non-empty");
-    let mut eval_terminal_leg = |leg: PairedLeg,
-                                 inv: Decimal,
-                                 avg_cost: Decimal,
-                                 raw_book: &NormalizedLegBook,
-                                 fee_bps: f64|
-     -> (f64, bool) {
-        if inv.abs() <= runner.dust {
-            return (0.0, true);
-        }
-        let eff_book = runner
-            .depletion
-            .as_mut()
-            .map(|d| d.materialized_book(leg, raw_book, false))
-            .unwrap_or_else(|| raw_book.clone());
-        let inv_abs = inv.abs();
-        let (close_px, avail_sz, close_sign) = if inv > Decimal::ZERO {
-            (eff_book.bid_px, eff_book.bid_sz, Decimal::ONE)
-        } else {
-            (eff_book.ask_px, eff_book.ask_sz, -Decimal::ONE)
+        let report = BasisReplayReport {
+            eval_duration_ms: self.cfg.window.eval_duration_ms(),
+            observed_eval_span_ms,
+            max_eval_gap_ms: effective_max_eval_gap_ms,
+            is_full_10h_continuous,
+            warmup_ticks: self.warmup_ticks,
+            eval_ticks: self.eval_ticks,
+            drain_ticks: self.drain_ticks,
+            entries_filled: self.runner.entries_filled,
+            exits_filled: self.runner.exits_filled,
+            primary_adl_reduce_only_fills: self.runner.primary_adl_reduce_only_fills,
+            hedge_residual_fills: self.runner.hedge_residual_fills,
+            non_reduce_only_residual_orders: self.runner.non_reduce_only_residual_orders,
+            adl_halt_count: self.runner.adl_halt_count,
+            oracle_blocked_ticks: self.runner.oracle_blocked_ticks,
+            max_unplanned_residual_ms: self.max_unplanned_residual_ms,
+            realized_pnl_usd: self.runner.ledger.realized_pnl_usd,
+            fees_usd: self.runner.ledger.fees_usd,
+            net_cash_usd,
+            peak_gross_notional_usd: self.peak_gross_notional_usd,
+            terminal_inv_primary: self.runner.inv_primary.to_f64().unwrap_or(0.0),
+            terminal_inv_hedge: self.runner.inv_hedge.to_f64().unwrap_or(0.0),
+            daily_loss_risk_scale_end: self.runner.daily_loss.risk_scale(),
+            traded_notional_usd: self.runner.ledger.traded_notional_usd,
+            net_per_roundtrip_usd,
+            net_to_fee_ratio,
+            net_per_notional_bps,
+            rate_limit_blocked_entries: self.runner.rate_limit_blocked_entries,
+            latency_blocked_entries: self.runner.latency_blocked_entries,
+            delayed_order_misses: self.runner.delayed_order_misses,
+            single_leg_orphans: self.runner.single_leg_orphans,
+            orphan_unwind_fills: self.runner.orphan_unwind_fills,
+            orphan_unwind_pnl_usd: self.runner.orphan_unwind_pnl_usd,
+            orphan_max_hold_ms: self.runner.orphan_max_hold_ms,
+            cancel_in_flight_toxic_fills: self.runner.cancel_in_flight_toxic_fills,
+            residual_reserve_blocked_entries: self.runner.residual_reserve_blocked_entries,
+            drain_flatten_fills: self.runner.drain_flatten_fills,
+            terminal_avg_cost_primary: self.runner.primary_cost.to_f64().unwrap_or(0.0),
+            terminal_avg_cost_hedge: self.runner.hedge_cost.to_f64().unwrap_or(0.0),
+            terminal_mtm_unrealized_usd,
+            terminal_net_equity_delta_usd,
+            terminal_closable_l1,
+            toxicity_blocked_entries: self.runner.engine.counters.toxicity_blocked_entries,
         };
-        let closable = avail_sz + runner.dust >= inv_abs;
-        let gross = (inv_abs * (close_px - avg_cost) * close_sign)
-            .to_f64()
-            .unwrap_or(0.0);
-        let close_ntl = (inv_abs * close_px).to_f64().unwrap_or(0.0);
-        let exit_fee = close_ntl * (fee_bps / 10_000.0);
-        (gross - exit_fee, closable)
-    };
-    let (mtm_p, closable_p) = eval_terminal_leg(
-        PairedLeg::Primary,
-        runner.inv_primary,
-        runner.primary_cost,
-        &last_frame.primary,
-        cfg.primary_taker_fee_bps,
-    );
-    let (mtm_h, closable_h) = eval_terminal_leg(
-        PairedLeg::Hedge,
-        runner.inv_hedge,
-        runner.hedge_cost,
-        &last_frame.hedge,
-        cfg.hedge_taker_fee_bps,
-    );
-    let terminal_mtm_unrealized_usd = mtm_p + mtm_h;
-    let terminal_net_equity_delta_usd = net_cash_usd + terminal_mtm_unrealized_usd;
-    let terminal_closable_l1 = closable_p && closable_h;
+        Ok((report, portfolio_blocked))
+    }
+}
 
-    Ok(BasisReplayReport {
-        eval_duration_ms: cfg.window.eval_duration_ms(),
-        observed_eval_span_ms,
-        max_eval_gap_ms: effective_max_eval_gap_ms,
-        is_full_10h_continuous,
-        warmup_ticks,
-        eval_ticks,
-        drain_ticks,
-        entries_filled: runner.entries_filled,
-        exits_filled: runner.exits_filled,
-        primary_adl_reduce_only_fills: runner.primary_adl_reduce_only_fills,
-        hedge_residual_fills: runner.hedge_residual_fills,
-        non_reduce_only_residual_orders: runner.non_reduce_only_residual_orders,
-        adl_halt_count: runner.adl_halt_count,
-        oracle_blocked_ticks: runner.oracle_blocked_ticks,
-        max_unplanned_residual_ms,
-        realized_pnl_usd: runner.ledger.realized_pnl_usd,
-        fees_usd: runner.ledger.fees_usd,
-        net_cash_usd,
-        peak_gross_notional_usd,
-        terminal_inv_primary: runner.inv_primary.to_f64().unwrap_or(0.0),
-        terminal_inv_hedge: runner.inv_hedge.to_f64().unwrap_or(0.0),
-        daily_loss_risk_scale_end: runner.daily_loss.risk_scale(),
-        traded_notional_usd: runner.ledger.traded_notional_usd,
-        net_per_roundtrip_usd,
-        net_to_fee_ratio,
-        net_per_notional_bps,
-        rate_limit_blocked_entries: runner.rate_limit_blocked_entries,
-        latency_blocked_entries: runner.latency_blocked_entries,
-        delayed_order_misses: runner.delayed_order_misses,
-        single_leg_orphans: runner.single_leg_orphans,
-        orphan_unwind_fills: runner.orphan_unwind_fills,
-        orphan_unwind_pnl_usd: runner.orphan_unwind_pnl_usd,
-        orphan_max_hold_ms: runner.orphan_max_hold_ms,
-        cancel_in_flight_toxic_fills: runner.cancel_in_flight_toxic_fills,
-        residual_reserve_blocked_entries: runner.residual_reserve_blocked_entries,
-        drain_flatten_fills: runner.drain_flatten_fills,
-        terminal_avg_cost_primary: runner.primary_cost.to_f64().unwrap_or(0.0),
-        terminal_avg_cost_hedge: runner.hedge_cost.to_f64().unwrap_or(0.0),
-        terminal_mtm_unrealized_usd,
-        terminal_net_equity_delta_usd,
-        terminal_closable_l1,
-        toxicity_blocked_entries: runner.engine.counters.toxicity_blocked_entries,
-    })
+/// Run a continuous cross-venue basis replay across `warmup -> eval -> drain` without
+/// resetting inventory, equity, or `DailyLossGuard`.
+pub fn run_continuous_basis_replay(
+    cfg: &BasisReplayConfig,
+    frames: &[BasisReplayFrame],
+) -> Result<BasisReplayReport> {
+    ensure!(!frames.is_empty(), "basis replay frames must not be empty");
+    let mut session = ReplaySession::new(cfg, None)?;
+    for frame in frames {
+        session.step_frame(frame, None)?;
+    }
+    Ok(session.finalize()?.0)
 }
 
 fn perp_book_to_leg_book(
@@ -3265,6 +3400,109 @@ fn perp_book_to_leg_book(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn perp_frame_to_basis_frame(
+    frame: &PerpFrame,
+    idx: usize,
+    prev_ms: &mut u64,
+    primary_leg: usize,
+    primary_base_per_contract: Decimal,
+    hedge_base_per_contract: Decimal,
+    default_regime: SessionRegime,
+    use_dynamic_session_regime: bool,
+) -> Result<Option<BasisReplayFrame>> {
+    let hedge_leg = 1 - primary_leg;
+    ensure!(frame.now_ms > 0, "frame {idx}: now_ms must be > 0");
+    if *prev_ms > 0 {
+        ensure!(
+            frame.now_ms > *prev_ms,
+            "frame {idx}: non-increasing timestamp"
+        );
+    }
+    *prev_ms = frame.now_ms;
+    let Some(primary) = perp_book_to_leg_book(
+        frame.now_ms,
+        &frame.legs[primary_leg].book,
+        primary_base_per_contract,
+    ) else {
+        return Ok(None);
+    };
+    let Some(hedge) = perp_book_to_leg_book(
+        frame.now_ms,
+        &frame.legs[hedge_leg].book,
+        hedge_base_per_contract,
+    ) else {
+        return Ok(None);
+    };
+    let oracle_px = [
+        frame.reference,
+        frame.legs[hedge_leg].oracle,
+        frame.legs[primary_leg].oracle,
+    ]
+    .into_iter()
+    .find_map(|o| {
+        (o.timestamp_ms > 0 && o.timestamp_ms <= frame.now_ms && o.price > Decimal::ZERO)
+            .then_some(o.price)
+    });
+    let funding_clock = (|| -> Option<FundingClockSample> {
+        let p_fc = frame.legs[primary_leg].forecast.as_ref()?;
+        let h_fc = frame.legs[hedge_leg].forecast.as_ref()?;
+        if p_fc.observed_at_ms == 0
+            || p_fc.observed_at_ms > frame.now_ms
+            || h_fc.observed_at_ms == 0
+            || h_fc.observed_at_ms > frame.now_ms
+        {
+            return None;
+        }
+        let p_pt = p_fc
+            .payments
+            .iter()
+            .filter(|pt| pt.at_ms >= frame.now_ms)
+            .min_by_key(|pt| pt.at_ms)?;
+        let h_pt = h_fc
+            .payments
+            .iter()
+            .filter(|pt| pt.at_ms >= frame.now_ms)
+            .min_by_key(|pt| pt.at_ms)?;
+        let p_bps = p_pt.rate.to_f64()? * 10_000.0;
+        let h_bps = h_pt.rate.to_f64()? * 10_000.0;
+        if !p_bps.is_finite() || !h_bps.is_finite() || p_bps.abs() > 500.0 || h_bps.abs() > 500.0 {
+            return None;
+        }
+        let next_settlement_ms = p_pt.at_ms.min(h_pt.at_ms);
+        Some(FundingClockSample {
+            next_settlement_ms,
+            primary_funding_bps_per_period: if p_pt.at_ms == next_settlement_ms {
+                p_bps
+            } else {
+                0.0
+            },
+            hedge_funding_bps_per_period: if h_pt.at_ms == next_settlement_ms {
+                h_bps
+            } else {
+                0.0
+            },
+        })
+    })();
+    let regime = if use_dynamic_session_regime {
+        crate::strategy::basis_core::session_regime_at(frame.now_ms)
+    } else {
+        default_regime
+    };
+    Ok(Some(BasisReplayFrame {
+        now_ms: frame.now_ms,
+        primary,
+        hedge,
+        reference_oracle_px: oracle_px,
+        regime,
+        primary_lease_ok: true,
+        adl_shock: None,
+        funding_clock,
+        hedge_rtt_ms: None,
+        realized_vol_bps_per_sqrt_s: None,
+    }))
+}
+
 /// Convert compiled `PerpFrame` snapshots into paired `BasisReplayFrame`s for `BasisCoreEngine`.
 pub fn basis_frames_from_perp_frames(
     frames: &[PerpFrame],
@@ -3278,98 +3516,21 @@ pub fn basis_frames_from_perp_frames(
         primary_base_per_contract > Decimal::ZERO && hedge_base_per_contract > Decimal::ZERO,
         "base_per_contract multipliers must be > 0"
     );
-    let hedge_leg = 1 - primary_leg;
     let mut out = Vec::with_capacity(frames.len());
     let mut prev_ms = 0_u64;
     for (idx, frame) in frames.iter().enumerate() {
-        ensure!(frame.now_ms > 0, "frame {idx}: now_ms must be > 0");
-        if prev_ms > 0 {
-            ensure!(
-                frame.now_ms > prev_ms,
-                "frame {idx}: non-increasing timestamp"
-            );
-        }
-        prev_ms = frame.now_ms;
-        let Some(primary) = perp_book_to_leg_book(
-            frame.now_ms,
-            &frame.legs[primary_leg].book,
+        if let Some(bf) = perp_frame_to_basis_frame(
+            frame,
+            idx,
+            &mut prev_ms,
+            primary_leg,
             primary_base_per_contract,
-        ) else {
-            continue;
-        };
-        let Some(hedge) = perp_book_to_leg_book(
-            frame.now_ms,
-            &frame.legs[hedge_leg].book,
             hedge_base_per_contract,
-        ) else {
-            continue;
-        };
-        let oracle_px = [
-            frame.reference,
-            frame.legs[hedge_leg].oracle,
-            frame.legs[primary_leg].oracle,
-        ]
-        .into_iter()
-        .find_map(|o| {
-            (o.timestamp_ms > 0 && o.timestamp_ms <= frame.now_ms && o.price > Decimal::ZERO)
-                .then_some(o.price)
-        });
-        let funding_clock = (|| -> Option<FundingClockSample> {
-            let p_fc = frame.legs[primary_leg].forecast.as_ref()?;
-            let h_fc = frame.legs[hedge_leg].forecast.as_ref()?;
-            if p_fc.observed_at_ms == 0
-                || p_fc.observed_at_ms > frame.now_ms
-                || h_fc.observed_at_ms == 0
-                || h_fc.observed_at_ms > frame.now_ms
-            {
-                return None;
-            }
-            let p_pt = p_fc
-                .payments
-                .iter()
-                .filter(|pt| pt.at_ms >= frame.now_ms)
-                .min_by_key(|pt| pt.at_ms)?;
-            let h_pt = h_fc
-                .payments
-                .iter()
-                .filter(|pt| pt.at_ms >= frame.now_ms)
-                .min_by_key(|pt| pt.at_ms)?;
-            let p_bps = p_pt.rate.to_f64()? * 10_000.0;
-            let h_bps = h_pt.rate.to_f64()? * 10_000.0;
-            if !p_bps.is_finite()
-                || !h_bps.is_finite()
-                || p_bps.abs() > 500.0
-                || h_bps.abs() > 500.0
-            {
-                return None;
-            }
-            let next_settlement_ms = p_pt.at_ms.min(h_pt.at_ms);
-            Some(FundingClockSample {
-                next_settlement_ms,
-                primary_funding_bps_per_period: if p_pt.at_ms == next_settlement_ms {
-                    p_bps
-                } else {
-                    0.0
-                },
-                hedge_funding_bps_per_period: if h_pt.at_ms == next_settlement_ms {
-                    h_bps
-                } else {
-                    0.0
-                },
-            })
-        })();
-        out.push(BasisReplayFrame {
-            now_ms: frame.now_ms,
-            primary,
-            hedge,
-            reference_oracle_px: oracle_px,
-            regime: default_regime,
-            primary_lease_ok: true,
-            adl_shock: None,
-            funding_clock,
-            hedge_rtt_ms: None,
-            realized_vol_bps_per_sqrt_s: None,
-        });
+            default_regime,
+            false,
+        )? {
+            out.push(bf);
+        }
     }
     ensure!(
         !out.is_empty(),
@@ -3410,6 +3571,463 @@ pub fn run_basis_tape_file(config_path: &Path, tape_path: &Path) -> Result<Basis
         "no paired basis frames inside configured replay window"
     );
     run_continuous_basis_replay(&cfg, &basis_frames)
+}
+
+/// One symbol stream entry inside [`PortfolioReplayManifest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortfolioSymbolSpec {
+    pub symbol: String,
+    pub venue_pair: String,
+    pub config_path: PathBuf,
+    pub tape_path: PathBuf,
+}
+
+/// Manifest driving a chronological multi-symbol shared-L1-quota portfolio replay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortfolioReplayManifest {
+    #[serde(default)]
+    pub shared_hedge_budget: Option<ReplayLegBudgetConfig>,
+    /// Optional combined paired gross notional cap (`sum(|inv_primary|*pm + |inv_hedge|*hm) <= cap`).
+    #[serde(default)]
+    pub portfolio_max_gross_notional_usd: Option<f64>,
+    pub entries: Vec<PortfolioSymbolSpec>,
+}
+
+impl PortfolioReplayManifest {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.entries.is_empty(),
+            "portfolio replay manifest requires at least one symbol entry"
+        );
+        if let Some(budget) = &self.shared_hedge_budget {
+            budget.validate()?;
+        }
+        if let Some(cap) = self.portfolio_max_gross_notional_usd {
+            ensure!(
+                cap.is_finite() && cap > 0.0,
+                "portfolio_max_gross_notional_usd must be finite and > 0"
+            );
+        }
+        for entry in &self.entries {
+            ensure!(
+                !entry.symbol.trim().is_empty() && !entry.venue_pair.trim().is_empty(),
+                "portfolio manifest entry symbol and venue_pair must be non-empty"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Per-symbol breakdown inside [`PortfolioBasisReplayReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PortfolioSymbolResult {
+    pub symbol: String,
+    pub venue_pair: String,
+    pub portfolio_notional_blocked_entries: u64,
+    pub report: BasisReplayReport,
+}
+
+/// Aggregated portfolio replay report across symbols sharing Lighter L1 quota and/or gross cap.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PortfolioBasisReplayReport {
+    pub symbol_count: usize,
+    pub full_10h_symbol_count: usize,
+    pub total_entries_filled: u64,
+    pub total_exits_filled: u64,
+    pub total_delayed_order_misses: u64,
+    pub total_single_leg_orphans: u64,
+    pub total_orphan_unwind_fills: u64,
+    pub total_rate_limit_blocked_entries: u64,
+    pub total_portfolio_notional_blocked_entries: u64,
+    pub total_toxicity_blocked_entries: u64,
+    pub unhedged_terminal_residual_symbols: usize,
+    pub portfolio_realized_pnl_usd: f64,
+    pub portfolio_fees_usd: f64,
+    pub portfolio_net_cash_usd: f64,
+    pub portfolio_terminal_mtm_unrealized_usd: f64,
+    pub portfolio_terminal_net_equity_delta_usd: f64,
+    pub portfolio_traded_notional_usd: f64,
+    pub portfolio_breakeven_extra_bps: Option<f64>,
+    pub peak_portfolio_gross_notional_usd: f64,
+    pub max_portfolio_drawdown_usd: f64,
+    pub symbols: Vec<PortfolioSymbolResult>,
+}
+
+enum BasisTapeStream {
+    Ndjson {
+        path: PathBuf,
+        reader: BufReader<File>,
+        line: String,
+        line_no: usize,
+        frame_idx: usize,
+        prev_ms: u64,
+        seen_non_empty: bool,
+        warmup_start_ms: u64,
+        drain_end_ms: u64,
+        default_regime: SessionRegime,
+        use_dynamic_session_regime: bool,
+        yielded: usize,
+    },
+    VecFrames {
+        frames: std::vec::IntoIter<BasisReplayFrame>,
+    },
+}
+
+impl BasisTapeStream {
+    fn open(path: &Path, cfg: &BasisReplayConfig) -> Result<Self> {
+        ensure!(
+            path.is_file(),
+            "tape file '{}' does not exist or is not a file",
+            path.display()
+        );
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            let perp_frames = load_perp_frames_from_path(path)?;
+            let mut basis_frames = Vec::new();
+            let mut prev_ms = 0_u64;
+            for (idx, frame) in perp_frames.iter().enumerate() {
+                if let Some(bf) = perp_frame_to_basis_frame(
+                    frame,
+                    idx,
+                    &mut prev_ms,
+                    0,
+                    Decimal::ONE,
+                    Decimal::ONE,
+                    cfg.tape_session_regime,
+                    cfg.use_dynamic_session_regime,
+                )? && bf.now_ms >= cfg.window.warmup_start_ms
+                    && bf.now_ms <= cfg.window.drain_end_ms
+                {
+                    basis_frames.push(bf);
+                }
+            }
+            ensure!(
+                !basis_frames.is_empty(),
+                "no paired basis frames inside configured replay window for '{}'",
+                path.display()
+            );
+            return Ok(Self::VecFrames {
+                frames: basis_frames.into_iter(),
+            });
+        }
+        let file =
+            File::open(path).with_context(|| format!("open NDJSON tape '{}'", path.display()))?;
+        Ok(Self::Ndjson {
+            path: path.to_path_buf(),
+            reader: BufReader::new(file),
+            line: String::new(),
+            line_no: 0,
+            frame_idx: 0,
+            prev_ms: 0,
+            seen_non_empty: false,
+            warmup_start_ms: cfg.window.warmup_start_ms,
+            drain_end_ms: cfg.window.drain_end_ms,
+            default_regime: cfg.tape_session_regime,
+            use_dynamic_session_regime: cfg.use_dynamic_session_regime,
+            yielded: 0,
+        })
+    }
+
+    fn next_frame(&mut self) -> Result<Option<BasisReplayFrame>> {
+        match self {
+            Self::VecFrames { frames } => Ok(frames.next()),
+            Self::Ndjson {
+                path,
+                reader,
+                line,
+                line_no,
+                frame_idx,
+                prev_ms,
+                seen_non_empty,
+                warmup_start_ms,
+                drain_end_ms,
+                default_regime,
+                use_dynamic_session_regime,
+                yielded,
+            } => loop {
+                line.clear();
+                let bytes = reader.read_line(line).with_context(|| {
+                    format!("read line {} of '{}'", *line_no + 1, path.display())
+                })?;
+                if bytes == 0 {
+                    ensure!(
+                        *yielded > 0,
+                        "no paired basis frames inside configured replay window for '{}'",
+                        path.display()
+                    );
+                    return Ok(None);
+                }
+                *line_no += 1;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let is_first_non_empty = !*seen_non_empty;
+                *seen_non_empty = true;
+                if is_first_non_empty
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+                    && val.get("pair").is_some()
+                    && val.get("legs").is_none()
+                {
+                    continue;
+                }
+                let perp_frame: PerpFrame = serde_json::from_str(trimmed).with_context(|| {
+                    format!(
+                        "parse PerpFrame on line {} of '{}'",
+                        *line_no,
+                        path.display()
+                    )
+                })?;
+                let idx = *frame_idx;
+                *frame_idx += 1;
+                if let Some(bf) = perp_frame_to_basis_frame(
+                    &perp_frame,
+                    idx,
+                    prev_ms,
+                    0,
+                    Decimal::ONE,
+                    Decimal::ONE,
+                    *default_regime,
+                    *use_dynamic_session_regime,
+                )? && bf.now_ms >= *warmup_start_ms
+                    && bf.now_ms <= *drain_end_ms
+                {
+                    *yielded += 1;
+                    return Ok(Some(bf));
+                }
+            },
+        }
+    }
+}
+
+/// Chronological multi-symbol portfolio replay sharing one Lighter L1 quota and/or gross cap.
+pub fn run_portfolio_basis_replay(
+    manifest: &PortfolioReplayManifest,
+    configs: &[BasisReplayConfig],
+    streams: Vec<Vec<BasisReplayFrame>>,
+) -> Result<PortfolioBasisReplayReport> {
+    manifest.validate()?;
+    ensure!(
+        manifest.entries.len() == configs.len() && configs.len() == streams.len(),
+        "portfolio manifest entries, configs, and frame streams must have matching lengths"
+    );
+    let mut iters: Vec<BasisTapeStream> = streams
+        .into_iter()
+        .enumerate()
+        .map(|(i, frames)| {
+            ensure!(
+                !frames.is_empty(),
+                "portfolio symbol '{}' stream must not be empty",
+                manifest.entries[i].symbol
+            );
+            Ok(BasisTapeStream::VecFrames {
+                frames: frames.into_iter(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    run_portfolio_with_streams(manifest, configs, &mut iters)
+}
+
+fn run_portfolio_with_streams(
+    manifest: &PortfolioReplayManifest,
+    configs: &[BasisReplayConfig],
+    streams: &mut [BasisTapeStream],
+) -> Result<PortfolioBasisReplayReport> {
+    let shared_hedge_budget = manifest
+        .shared_hedge_budget
+        .map(|b| ReplayLegBudget::from_config(b).map(|rb| Rc::new(RefCell::new(rb))))
+        .transpose()?;
+    let n = manifest.entries.len();
+    let mut sessions = Vec::with_capacity(n);
+    for cfg in configs {
+        sessions.push(ReplaySession::new(cfg, shared_hedge_budget.clone())?);
+    }
+
+    let mut current_frames: Vec<Option<BasisReplayFrame>> = Vec::with_capacity(n);
+    let mut heap: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::with_capacity(n);
+    for (idx, stream) in streams.iter_mut().enumerate() {
+        let first = stream.next_frame()?;
+        if let Some(ref f) = first {
+            heap.push(Reverse((f.now_ms, idx)));
+        }
+        current_frames.push(first);
+    }
+
+    let mut sym_gross = vec![0.0_f64; n];
+    let mut sym_eq_delta = vec![0.0_f64; n];
+    let mut portfolio_gross = 0.0_f64;
+    let mut peak_portfolio_gross_notional_usd = 0.0_f64;
+    let mut portfolio_equity_delta = 0.0_f64;
+    let mut peak_portfolio_equity_delta = 0.0_f64;
+    let mut max_portfolio_drawdown_usd = 0.0_f64;
+
+    while let Some(Reverse((_, sym_idx))) = heap.pop() {
+        let frame = current_frames[sym_idx]
+            .take()
+            .expect("heap entry implies frame present");
+        let gross_before = portfolio_gross;
+        let gross_cap = manifest.portfolio_max_gross_notional_usd;
+        sessions[sym_idx].step_frame(
+            &frame,
+            Some(&|candidate_usd| {
+                gross_cap.is_none_or(|cap| gross_before + 2.0 * candidate_usd <= cap)
+            }),
+        )?;
+
+        let new_gross = sessions[sym_idx].current_gross_notional_usd();
+        portfolio_gross = (portfolio_gross - sym_gross[sym_idx] + new_gross).max(0.0);
+        sym_gross[sym_idx] = new_gross;
+        peak_portfolio_gross_notional_usd = peak_portfolio_gross_notional_usd.max(portfolio_gross);
+
+        let new_eq = sessions[sym_idx].current_mid_equity_delta_usd();
+        portfolio_equity_delta += new_eq - sym_eq_delta[sym_idx];
+        sym_eq_delta[sym_idx] = new_eq;
+        peak_portfolio_equity_delta = peak_portfolio_equity_delta.max(portfolio_equity_delta);
+        max_portfolio_drawdown_usd =
+            max_portfolio_drawdown_usd.max(peak_portfolio_equity_delta - portfolio_equity_delta);
+
+        if let Some(next_f) = streams[sym_idx].next_frame()? {
+            heap.push(Reverse((next_f.now_ms, sym_idx)));
+            current_frames[sym_idx] = Some(next_f);
+        }
+    }
+
+    let mut symbol_results = Vec::with_capacity(n);
+    let mut full_10h_symbol_count = 0_usize;
+    let mut total_entries_filled = 0_u64;
+    let mut total_exits_filled = 0_u64;
+    let mut total_delayed_order_misses = 0_u64;
+    let mut total_single_leg_orphans = 0_u64;
+    let mut total_orphan_unwind_fills = 0_u64;
+    let mut total_rate_limit_blocked_entries = 0_u64;
+    let mut total_portfolio_notional_blocked_entries = 0_u64;
+    let mut total_toxicity_blocked_entries = 0_u64;
+    let mut unhedged_terminal_residual_symbols = 0_usize;
+    let mut portfolio_realized_pnl_usd = 0.0_f64;
+    let mut portfolio_fees_usd = 0.0_f64;
+    let mut portfolio_net_cash_usd = 0.0_f64;
+    let mut portfolio_terminal_mtm_unrealized_usd = 0.0_f64;
+    let mut portfolio_terminal_net_equity_delta_usd = 0.0_f64;
+    let mut portfolio_traded_notional_usd = 0.0_f64;
+
+    for (idx, session) in sessions.into_iter().enumerate() {
+        let entry = &manifest.entries[idx];
+        let (rep, port_blocked) = session.finalize()?;
+        if rep.is_full_10h_continuous {
+            full_10h_symbol_count += 1;
+        }
+        total_entries_filled += rep.entries_filled;
+        total_exits_filled += rep.exits_filled;
+        total_delayed_order_misses += rep.delayed_order_misses;
+        total_single_leg_orphans += rep.single_leg_orphans;
+        total_orphan_unwind_fills += rep.orphan_unwind_fills;
+        total_rate_limit_blocked_entries += rep.rate_limit_blocked_entries;
+        total_portfolio_notional_blocked_entries += port_blocked;
+        total_toxicity_blocked_entries += rep.toxicity_blocked_entries;
+        if (rep.terminal_inv_primary + rep.terminal_inv_hedge).abs() > 1e-9 {
+            unhedged_terminal_residual_symbols += 1;
+        }
+        portfolio_realized_pnl_usd += rep.realized_pnl_usd;
+        portfolio_fees_usd += rep.fees_usd;
+        portfolio_net_cash_usd += rep.net_cash_usd;
+        portfolio_terminal_mtm_unrealized_usd += rep.terminal_mtm_unrealized_usd;
+        portfolio_terminal_net_equity_delta_usd += rep.terminal_net_equity_delta_usd;
+        portfolio_traded_notional_usd += rep.traded_notional_usd;
+
+        symbol_results.push(PortfolioSymbolResult {
+            symbol: entry.symbol.clone(),
+            venue_pair: entry.venue_pair.clone(),
+            portfolio_notional_blocked_entries: port_blocked,
+            report: rep,
+        });
+    }
+
+    let portfolio_breakeven_extra_bps = (portfolio_traded_notional_usd > 0.0).then(|| {
+        (portfolio_terminal_net_equity_delta_usd / portfolio_traded_notional_usd) * 10_000.0
+    });
+
+    Ok(PortfolioBasisReplayReport {
+        symbol_count: n,
+        full_10h_symbol_count,
+        total_entries_filled,
+        total_exits_filled,
+        total_delayed_order_misses,
+        total_single_leg_orphans,
+        total_orphan_unwind_fills,
+        total_rate_limit_blocked_entries,
+        total_portfolio_notional_blocked_entries,
+        total_toxicity_blocked_entries,
+        unhedged_terminal_residual_symbols,
+        portfolio_realized_pnl_usd,
+        portfolio_fees_usd,
+        portfolio_net_cash_usd,
+        portfolio_terminal_mtm_unrealized_usd,
+        portfolio_terminal_net_equity_delta_usd,
+        portfolio_traded_notional_usd,
+        portfolio_breakeven_extra_bps,
+        peak_portfolio_gross_notional_usd,
+        max_portfolio_drawdown_usd,
+        symbols: symbol_results,
+    })
+}
+
+fn resolve_manifest_path(base_dir: Option<&Path>, raw: &Path) -> PathBuf {
+    if raw.is_absolute() || raw.exists() {
+        return raw.to_path_buf();
+    }
+    if let Some(dir) = base_dir {
+        let joined = dir.join(raw);
+        if joined.exists() {
+            return joined;
+        }
+    }
+    raw.to_path_buf()
+}
+
+/// Offline CLI loader & evaluator for `cross_venue basis-portfolio-replay <MANIFEST>`.
+pub fn run_portfolio_basis_manifest_file(
+    manifest_path: &Path,
+) -> Result<PortfolioBasisReplayReport> {
+    ensure!(
+        manifest_path.is_file(),
+        "portfolio manifest '{}' does not exist or is not a file",
+        manifest_path.display()
+    );
+    let raw_manifest = fs::read_to_string(manifest_path)
+        .with_context(|| format!("read portfolio manifest '{}'", manifest_path.display()))?;
+    let manifest: PortfolioReplayManifest =
+        serde_json::from_str(&raw_manifest).with_context(|| {
+            format!(
+                "parse PortfolioReplayManifest '{}'",
+                manifest_path.display()
+            )
+        })?;
+    manifest.validate()?;
+    let base_dir = manifest_path.parent();
+
+    let mut configs = Vec::with_capacity(manifest.entries.len());
+    let mut streams = Vec::with_capacity(manifest.entries.len());
+    for entry in &manifest.entries {
+        let cfg_path = resolve_manifest_path(base_dir, &entry.config_path);
+        ensure!(
+            cfg_path.is_file(),
+            "config file '{}' for symbol '{}' does not exist",
+            cfg_path.display(),
+            entry.symbol
+        );
+        let raw_cfg = fs::read_to_string(&cfg_path)
+            .with_context(|| format!("read basis config '{}'", cfg_path.display()))?;
+        let cfg: BasisReplayConfig = serde_json::from_str(&raw_cfg)
+            .with_context(|| format!("parse BasisReplayConfig '{}'", cfg_path.display()))?;
+        cfg.validate()?;
+        let tape_path = resolve_manifest_path(base_dir, &entry.tape_path);
+        let stream = BasisTapeStream::open(&tape_path, &cfg)?;
+        configs.push(cfg);
+        streams.push(stream);
+    }
+
+    run_portfolio_with_streams(&manifest, &configs, &mut streams)
 }
 
 /// Paired synthetic diagnostic comparing classic hedge-leg fallback vs `PreferReduceOnlySurvivingLeg`
@@ -5034,5 +5652,166 @@ mod tests {
         let f4 = mk_frame(6_000, "99.98", "100.00", "100.09", "100.11", None);
         let rep_off = run_continuous_basis_replay(&cfg, &[f4]).unwrap();
         assert_eq!(rep_off.entries_filled, 0);
+    }
+
+    #[test]
+    fn portfolio_replay_shares_lighter_40_create_quota_across_symbols_and_exempts_exits() {
+        let mut cfg = latency_test_base_config();
+        cfg.core.persist_ms = 0;
+        cfg.core.entry_bp = 5.0;
+        cfg.core.exit_bp = 0.0;
+        cfg.core.clip_usd = 50.0;
+        cfg.core.max_notional_usd = 500.0;
+        cfg.core.max_order_usd = 50.0;
+        cfg.core.max_total_notional_usd = 500.0;
+        cfg.window = ReplayWindowSpec {
+            warmup_start_ms: 1_000,
+            eval_start_ms: 1_000,
+            eval_end_ms: 10_000,
+            drain_end_ms: 10_000,
+        };
+
+        let shared_budget =
+            ReplayLegBudgetConfig::LighterStandard(LighterStandardLegBudgetConfig {
+                window_ms: 60_000,
+                max_creates_per_window: 4,
+                max_cancels_per_window: 40,
+                max_rest_per_window: 60,
+                entry_soft_cap_pct: 50, // soft cap = 2 creates across ALL symbols
+                cooldown_ms_on_rate_limit: 60_000,
+                max_consecutive_rate_limits_before_halt: 3,
+            });
+        let manifest = PortfolioReplayManifest {
+            shared_hedge_budget: Some(shared_budget),
+            portfolio_max_gross_notional_usd: None,
+            entries: vec![
+                PortfolioSymbolSpec {
+                    symbol: "SYM_A".to_owned(),
+                    venue_pair: "trade_xyz_x_lighter".to_owned(),
+                    config_path: PathBuf::from("a.json"),
+                    tape_path: PathBuf::from("a.ndjson"),
+                },
+                PortfolioSymbolSpec {
+                    symbol: "SYM_B".to_owned(),
+                    venue_pair: "trade_xyz_x_lighter".to_owned(),
+                    config_path: PathBuf::from("b.json"),
+                    tape_path: PathBuf::from("b.ndjson"),
+                },
+            ],
+        };
+
+        // Both SYM_A and SYM_B want to enter 2 times within 60s; independent quota would allow 4 entries,
+        // shared quota soft_cap = 2 only permits 2 total entries across A+B, while still allowing exits!
+        let f_a1 = mk_frame(2_000, "99.98", "100.00", "100.12", "100.14", None); // enter A #1
+        let f_b1 = mk_frame(2_010, "99.98", "100.00", "100.12", "100.14", None); // enter B #1 -> shared creates = 2 (at soft cap)
+        let f_a2 = mk_frame(3_000, "99.98", "100.00", "100.15", "100.17", None); // ladder A #2 -> blocked by shared quota!
+        let f_b2 = mk_frame(3_010, "99.98", "100.00", "100.15", "100.17", None); // ladder B #2 -> blocked by shared quota!
+        let f_a_exit = mk_frame(4_000, "100.05", "100.07", "99.98", "100.00", None); // exit A #1 -> MUST be exempt!
+        let f_b_exit = mk_frame(4_010, "100.05", "100.07", "99.98", "100.00", None); // exit B #1 -> MUST be exempt!
+
+        let rep = run_portfolio_basis_replay(
+            &manifest,
+            &[cfg.clone(), cfg],
+            vec![vec![f_a1, f_a2, f_a_exit], vec![f_b1, f_b2, f_b_exit]],
+        )
+        .unwrap();
+
+        assert_eq!(rep.symbol_count, 2);
+        assert_eq!(rep.total_entries_filled, 2);
+        assert_eq!(rep.total_exits_filled, 2);
+        assert_eq!(rep.total_rate_limit_blocked_entries, 2);
+        assert_eq!(rep.unhedged_terminal_residual_symbols, 0);
+    }
+
+    #[test]
+    fn portfolio_replay_enforces_shared_gross_notional_cap_without_blocking_exits() {
+        let mut cfg = latency_test_base_config();
+        cfg.core.persist_ms = 0;
+        cfg.core.entry_bp = 5.0;
+        cfg.core.exit_bp = 0.0;
+        cfg.core.clip_usd = 50.0;
+        cfg.window = ReplayWindowSpec {
+            warmup_start_ms: 1_000,
+            eval_start_ms: 1_000,
+            eval_end_ms: 10_000,
+            drain_end_ms: 10_000,
+        };
+
+        // One paired clip = ~$50 primary + ~$50 hedge = ~$100 gross notional.
+        // Cap = $150 allows 1 pair across portfolio, blocks 2nd symbol entry, yet allows 1st symbol exit.
+        let manifest = PortfolioReplayManifest {
+            shared_hedge_budget: None,
+            portfolio_max_gross_notional_usd: Some(150.0),
+            entries: vec![
+                PortfolioSymbolSpec {
+                    symbol: "SYM_A".to_owned(),
+                    venue_pair: "trade_xyz_x_lighter".to_owned(),
+                    config_path: PathBuf::from("a.json"),
+                    tape_path: PathBuf::from("a.ndjson"),
+                },
+                PortfolioSymbolSpec {
+                    symbol: "SYM_B".to_owned(),
+                    venue_pair: "trade_xyz_x_lighter".to_owned(),
+                    config_path: PathBuf::from("b.json"),
+                    tape_path: PathBuf::from("b.ndjson"),
+                },
+            ],
+        };
+
+        let f_a1 = mk_frame(2_000, "99.98", "100.00", "100.12", "100.14", None); // enter A
+        let f_b1 = mk_frame(2_500, "99.98", "100.00", "100.12", "100.14", None); // B blocked by $150 gross cap
+        let f_a_exit = mk_frame(3_000, "100.05", "100.07", "99.98", "100.00", None); // A exits freely -> gross drops to 0
+        let f_b2 = mk_frame(3_500, "99.98", "100.00", "100.12", "100.14", None); // now B enters!
+
+        let rep = run_portfolio_basis_replay(
+            &manifest,
+            &[cfg.clone(), cfg],
+            vec![vec![f_a1, f_a_exit], vec![f_b1, f_b2]],
+        )
+        .unwrap();
+
+        assert_eq!(rep.total_portfolio_notional_blocked_entries, 1);
+        assert_eq!(rep.symbols[0].report.exits_filled, 1);
+        assert_eq!(rep.symbols[1].report.entries_filled, 1);
+        assert!(rep.peak_portfolio_gross_notional_usd <= 150.0);
+    }
+
+    #[test]
+    fn portfolio_replay_matches_single_symbol_bit_for_bit_when_unconstrained() {
+        let mut cfg = latency_test_base_config();
+        cfg.core.persist_ms = 0;
+        cfg.core.entry_bp = 5.0;
+        cfg.core.exit_bp = 0.0;
+        cfg.window = ReplayWindowSpec {
+            warmup_start_ms: 1_000,
+            eval_start_ms: 1_000,
+            eval_end_ms: 10_000,
+            drain_end_ms: 10_000,
+        };
+
+        let frames = vec![
+            mk_frame(2_000, "99.98", "100.00", "100.12", "100.14", None),
+            mk_frame(3_000, "100.04", "100.06", "99.99", "100.01", None),
+        ];
+        let single = run_continuous_basis_replay(&cfg, &frames).unwrap();
+        let manifest = PortfolioReplayManifest {
+            shared_hedge_budget: None,
+            portfolio_max_gross_notional_usd: None,
+            entries: vec![PortfolioSymbolSpec {
+                symbol: "NVDA".to_owned(),
+                venue_pair: "entropy_x_lighter".to_owned(),
+                config_path: PathBuf::from("nvda.json"),
+                tape_path: PathBuf::from("nvda.ndjson"),
+            }],
+        };
+        let port = run_portfolio_basis_replay(&manifest, &[cfg], vec![frames]).unwrap();
+        assert_eq!(port.symbols.len(), 1);
+        assert_eq!(port.symbols[0].report, single);
+        assert!((port.portfolio_net_cash_usd - single.net_cash_usd).abs() < 1e-12);
+        assert!(
+            (port.portfolio_terminal_net_equity_delta_usd - single.terminal_net_equity_delta_usd)
+                .abs()
+                < 1e-12
+        );
     }
 }

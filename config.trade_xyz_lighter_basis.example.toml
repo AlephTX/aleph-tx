@@ -1,0 +1,151 @@
+# Dedicated TradeXYZ (xyz: HIP-3 0.30/0.90 bps) <-> Lighter Core (Standard 0/0 bps)
+# SequentialBounded Basis Arbitrage Profile
+# Synthetic example only: keep `dry_run = true` and `live_enabled = false` for `--check` and `--shadow`.
+# Live canary requires `dry_run = false`, `live_enabled = true`, `--canary --confirm-live-canary`,
+# verified `growthMode = "enabled"`, `deployerFeeScale <= 1.0`, and isolated L1 Lighter address.
+
+network = "mainnet"
+hl_dex = "xyz"
+hl_coin = "xyz:TSLA"
+lighter_market_id = 112
+lighter_symbol = "TSLA"
+
+# Static SequentialBounded execution (thin/lagging TradeXYZ xyz: leg first -> confirmed fill -> Lighter Core 0/0)
+# Dynamic leg switching is explicitly forbidden.
+execution_mode = "sequential_bounded"
+first_leg = "entropy"
+dynamic_leg_switching = false
+
+# Mandatory 4-leg roundtrip_fee gate (zero-rebate accounting)
+# TradeXYZ xyz: growthMode taker = 0.90 bps (maker = 0.30 bps); Lighter Core Standard = 0/0 bps.
+enforce_roundtrip_fee_gate = true
+entropy_entry_fee_bps = 0.90
+entropy_exit_fee_bps = 0.90
+lighter_entry_fee_bps = 0.0
+lighter_exit_fee_bps = 0.0
+fee_rebate_bps = 0.0
+
+# OOS-validated V0 baseline defaults
+entry_bp = 5.0
+exit_bp = 0.0
+max_entry_bp = 35.0
+persist_ms = 0
+post_trade_refresh_lock = true
+
+# Tight Canary sizing caps + $500 worst-case in-flight & unclosed residual reserve cap
+clip_usd = 50.0
+max_notional_usd = 100.0
+canary_max_order_usd = 50.0
+canary_max_total_notional_usd = 100.0
+max_worst_case_residual_notional_usd = 500.0
+
+allocated_capital_usd = 500.0
+daily_loss_limit_pct = 0.05
+
+ladder_floor_frac = 0.25
+ladder_scale_bps = 2.0
+ladder_convex_power = 1.0
+
+max_hold_ms = 7200000
+max_entropy_book_age_ms = 1000
+max_lighter_book_age_ms = 1000
+max_venue_clock_skew_ms = 2000
+slippage_bps = 8.0
+take_fraction = 0.5
+
+# Fail-closed HIP-3 & L1 isolation preflight gates
+require_hl_growth_mode = true
+max_hl_deployer_fee_scale = 1.0
+require_isolated_lighter_address = true
+max_oracle_divergence_bps = 25.0
+max_oracle_age_ms = 2000
+require_reference_oracle_for_entry = true
+
+poll_interval_ms = 50
+account_refresh_interval_ms = 1000
+
+dry_run = true
+live_enabled = false
+
+journal_path = "state/trade_xyz_lighter_basis_journal.ndjson"
+daily_loss_state_path = "state/trade_xyz_lighter_basis_daily_loss.json"
+is_telemetry_path = "state/trade_xyz_lighter_basis_is.ndjson"
+
+# Session-aware entry/exit band hurdles disabled by default (OOS V0 baseline)
+[session_bands]
+enabled = false
+
+[session_bands.us_rth]
+entry_bp = 5.0
+exit_bp = 0.0
+max_entry_bp = 30.0
+slippage_bps = 8.0
+
+[session_bands.non_rth]
+entry_bp = 8.0
+exit_bp = 0.5
+max_entry_bp = 40.0
+slippage_bps = 10.0
+
+# 100 ms bounded protective orphan unwind policy
+[orphan_unwind]
+enabled = true
+unwind_delay_ms = 100
+max_recovery_window_ms = 100
+max_recovery_loss_bps = 3.0
+first_leg_adverse_abort_bps = 8.0
+flatten_slippage_bps = 15.0
+max_retries = 3
+
+# Lighter Core Standard independent 40/40/40 per 60s + 60 REST/60s budget
+# Set `shared_quota_dir` on live hosts to share L1-wide quota via flock.
+[lighter_budget]
+soft_entry_cap_rest = 45
+tx_type_soft_entry_cap = 30
+cooldown_ms_on_rate_limit = 60000
+max_consecutive_rate_limits_before_halt = 3
+
+[entropy_budget]
+ip_bucket_capacity = 1200
+ip_bucket_refill_per_sec = 20
+ip_cooldown_ms = 10000
+ip_max_consecutive_rate_limits = 5
+
+[entropy_budget.order_budget]
+window_ms = 60000
+max_weight_per_window = 60
+entry_soft_cap_pct = 80
+cooldown_ms_on_rate_limit = 15000
+max_consecutive_rate_limits_before_halt = 5
+
+[tail_risk]
+reduce_only_margin_util = 0.70
+halt_margin_util = 0.85
+min_liq_buffer_bps = 300.0
+halt_liq_buffer_bps = 120.0
+max_venue_equity_imbalance_ratio = 0.75
+depeg_reduce_only_bps = 30.0
+depeg_halt_bps = 75.0
+max_peg_age_ms = 60000
+max_future_skew_ms = 5000
+
+[adl_delta_breaker]
+max_unplanned_delta_ratio = 0.01
+dust_base = 0.000001
+response_sla_ms = 100
+halt_sla_ms = 200
+
+[shm_book_feed]
+enabled = false
+bbo_shm_path = "/dev/shm/aleph-matrix"
+depth_shm_path = "/dev/shm/aleph-depth"
+symbol_id = 0
+entropy_exchange_id = 10
+lighter_exchange_id = 2
+
+[corporate_actions]
+enabled = true
+poll_interval_ms = 300000
+close_hour_utc = 20
+close_minute_utc = 55
+fail_closed_on_fetch_error = false

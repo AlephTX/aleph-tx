@@ -40,8 +40,9 @@ use crate::order_budget::{
 use crate::shm_reader::{NUM_EXCHANGES, NUM_SYMBOLS};
 use crate::strategy::basis_core::{
     BasisCoreAction, BasisCoreConfig, BasisCoreEngine, BasisLegConstraints, BasisMarketContext,
-    BasisToxicityGuardConfig, FundingSettlementConfig, LatencyBudgetConfig, NormalizedLegBook,
-    ResidualRecoveryPolicy, quantize_shared_step_qty, quantize_step_qty, session_regime_at,
+    BasisSessionBandParams, BasisSessionBandsConfig, BasisToxicityGuardConfig,
+    FundingSettlementConfig, LatencyBudgetConfig, NormalizedLegBook, ResidualRecoveryPolicy,
+    quantize_shared_step_qty, quantize_step_qty, session_regime_at,
 };
 use crate::strategy::kalman_basis::{KalmanBasisConfig, SessionRegime};
 use crate::strategy::oneleg::{
@@ -787,26 +788,17 @@ impl EntropyLighterConfig {
     }
 
     pub fn to_basis_core_config(&self) -> BasisCoreConfig {
-        let base_entry_bp = if self.session_bands.enabled {
-            self.entry_bp
-                .min(self.session_bands.us_rth.entry_bp)
-                .min(self.session_bands.non_rth.entry_bp)
+        let primary_venue_id = if self.hl_dex == "xyz" {
+            "trade_xyz".to_owned()
         } else {
-            self.entry_bp
-        };
-        let base_max_entry_bp = if self.session_bands.enabled {
-            self.max_entry_bp
-                .max(self.session_bands.us_rth.max_entry_bp)
-                .max(self.session_bands.non_rth.max_entry_bp)
-        } else {
-            self.max_entry_bp
+            "entropy".to_owned()
         };
         BasisCoreConfig {
-            primary_venue_id: "entropy".to_owned(),
+            primary_venue_id,
             hedge_venue_id: "lighter".to_owned(),
-            entry_bp: base_entry_bp,
+            entry_bp: self.entry_bp,
             exit_bp: self.exit_bp,
-            max_entry_bp: base_max_entry_bp,
+            max_entry_bp: self.max_entry_bp,
             persist_ms: self.persist_ms,
             post_trade_refresh_lock: self.post_trade_refresh_lock,
             clip_usd: self.clip_usd,
@@ -836,7 +828,23 @@ impl EntropyLighterConfig {
             hedge_exit_fee_bps: self.lighter_exit_fee_bps,
             fee_rebate_bps: self.fee_rebate_bps,
             take_fraction: self.take_fraction,
-            session_bands: None,
+            session_bands: Some(BasisSessionBandsConfig {
+                enabled: self.session_bands.enabled,
+                us_rth: BasisSessionBandParams {
+                    entry_bp: self.session_bands.us_rth.entry_bp,
+                    exit_bp: self.session_bands.us_rth.exit_bp,
+                    max_entry_bp: self.session_bands.us_rth.max_entry_bp,
+                    slippage_bps: self.session_bands.us_rth.slippage_bps,
+                    persist_ms: None,
+                },
+                non_rth: BasisSessionBandParams {
+                    entry_bp: self.session_bands.non_rth.entry_bp,
+                    exit_bp: self.session_bands.non_rth.exit_bp,
+                    max_entry_bp: self.session_bands.non_rth.max_entry_bp,
+                    slippage_bps: self.session_bands.non_rth.slippage_bps,
+                    persist_ms: None,
+                },
+            }),
             toxicity_guard: self.toxicity_guard,
         }
     }
@@ -847,8 +855,8 @@ impl EntropyLighterConfig {
             "network must be mainnet or testnet"
         );
         ensure!(
-            self.hl_dex == "io",
-            "hl_dex must be 'io' (Entropy HIP-3); got '{}'",
+            matches!(self.hl_dex.as_str(), "io" | "xyz"),
+            "hl_dex must be 'io' (Entropy HIP-3) or 'xyz' (TradeXYZ HIP-3); got '{}'",
             self.hl_dex
         );
         let expected_prefix = format!("{}:", self.hl_dex);
@@ -2127,37 +2135,8 @@ impl SequentialBasisEngine {
             open_block_reason = Some("slow_band_open_blocked");
         }
 
-        // 5. Session-aware band pre-check when flat so we never mutate BasisCoreEngine state on
-        //    an entry that fails the active US_RTH / Non-RTH band hurdle.
-        let is_flat = self.inv_entropy.is_zero() && self.inv_lighter.is_zero();
-        if self.config.session_bands.enabled && is_flat {
-            let band = self.config.session_bands.active_band(regime);
-            let roundtrip_fee = self.config.total_roundtrip_fee_bps();
-            let req = band.entry_bp + roundtrip_fee;
-            let ep_ok = entropy_book.ask_px > Decimal::ZERO
-                && lighter_book.bid_px > Decimal::ZERO
-                && ((lighter_book.bid_px / entropy_book.ask_px - Decimal::ONE)
-                    .to_f64()
-                    .unwrap_or(0.0)
-                    * 10_000.0)
-                    >= req;
-            let en_ok = lighter_book.ask_px > Decimal::ZERO
-                && entropy_book.bid_px > Decimal::ZERO
-                && ((entropy_book.bid_px / lighter_book.ask_px - Decimal::ONE)
-                    .to_f64()
-                    .unwrap_or(0.0)
-                    * 10_000.0)
-                    >= req;
-            if !ep_ok && !en_ok {
-                self.counters.session_band_blocked_entries += 1;
-                return SequentialAction::Hold {
-                    reason: "session_band_below_entry_threshold",
-                };
-            }
-        }
-
-        // 6. Delegate core basis pricing, 4-leg roundtrip_fee check, freshness, oracle, ADL,
-        //    persistence, Leung-Li cap, and shared LCM sizing to BasisCoreEngine.
+        // 5. Delegate core basis pricing, session bands, 4-leg roundtrip_fee check, freshness,
+        //    oracle, ADL, persistence, Leung-Li cap, and shared LCM sizing to BasisCoreEngine.
         let primary_lease_ok = open_block_reason.is_none();
         let action = self.core.on_books_with_context(
             now_ms,
@@ -2179,6 +2158,20 @@ impl SequentialBasisEngine {
                     && let Some(blk) = open_block_reason
                 {
                     return SequentialAction::Hold { reason: blk };
+                }
+                if self.config.session_bands.enabled {
+                    if reason == "below_entry_threshold" {
+                        self.counters.session_band_blocked_entries += 1;
+                        return SequentialAction::Hold {
+                            reason: "session_band_below_entry_threshold",
+                        };
+                    }
+                    if reason == "leung_li_structural_cap" {
+                        self.counters.session_band_blocked_entries += 1;
+                        return SequentialAction::Hold {
+                            reason: "session_band_above_max_entry",
+                        };
+                    }
                 }
                 SequentialAction::Hold { reason }
             }
@@ -2271,23 +2264,11 @@ impl SequentialBasisEngine {
                 req_edge_bp,
                 ..
             } => {
-                // Enforce active session-band entry/max_entry hurdle against raw_edge_bp.
-                if self.config.session_bands.enabled {
-                    let band = self.config.session_bands.active_band(regime);
-                    let extra_hurdles = (req_edge_bp - self.core.config().entry_bp).max(0.0);
-                    let session_req = band.entry_bp + extra_hurdles;
-                    if raw_edge_bp < session_req || raw_edge_bp > band.max_entry_bp {
-                        self.counters.session_band_blocked_entries += 1;
-                        self.reconcile_core_idle_after_skip();
-                        return SequentialAction::Hold {
-                            reason: if raw_edge_bp > band.max_entry_bp {
-                                "session_band_above_max_entry"
-                            } else {
-                                "session_band_below_entry_threshold"
-                            },
-                        };
-                    }
-                }
+                let active_entry_bp = if self.config.session_bands.enabled {
+                    self.config.session_bands.active_band(regime).entry_bp
+                } else {
+                    self.config.entry_bp
+                };
                 self.prepare_sequential_leg1(
                     now_ms,
                     mono,
@@ -2300,7 +2281,7 @@ impl SequentialBasisEngine {
                     qty,
                     primary_limit_px,
                     hedge_limit_px,
-                    raw_edge_bp - req_edge_bp + self.config.entry_bp,
+                    raw_edge_bp - req_edge_bp + active_entry_bp,
                 )
             }
         }
@@ -4210,6 +4191,188 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn session_bands_forward_to_basis_core_resets_persist_and_enforces_exit_and_slippage() {
+        let mut cfg = base_cfg();
+        cfg.persist_ms = 200;
+        cfg.session_bands = SessionBandsConfig {
+            enabled: true,
+            us_rth: SessionBandParams {
+                entry_bp: 5.0,
+                exit_bp: 0.0,
+                max_entry_bp: 30.0,
+                slippage_bps: 8.0,
+            },
+            non_rth: SessionBandParams {
+                entry_bp: 12.0,
+                exit_bp: 2.5,
+                max_entry_bp: 40.0,
+                slippage_bps: 15.0,
+            },
+        };
+        let mut engine =
+            SequentialBasisEngine::new(cfg, SequentialLegConstraints::default(), 120_001, 1)
+                .unwrap();
+        let guard = healthy_guard();
+
+        // 2026-01-05T15:00:00Z = Monday 10:00 EST (US_RTH) -> 5.0 + 1.80 = 6.80 bp hurdle.
+        let rth0: u64 = chrono::DateTime::parse_from_rfc3339("2026-01-05T15:00:00Z")
+            .unwrap()
+            .timestamp_millis() as u64;
+        let e0 = book(rth0, rth0, "99.99", "5.0", "100.00", "5.0");
+        let l0 = book(rth0, rth0, "100.10", "5.0", "100.11", "5.0");
+        assert_eq!(
+            engine.on_books_with_context(
+                rth0,
+                1_000_000,
+                &e0,
+                &l0,
+                &guard,
+                None,
+                BasisMarketContext::default()
+            ),
+            SequentialAction::Hold {
+                reason: "persistence_arming"
+            }
+        );
+
+        // Next tick falls inside Non-RTH -> 10 bp edge < 12 + 1.80 -> must hold AND reset persist!
+        // 2026-01-05T08:00:00Z is earlier in day; instead jump forward to 2026-01-05T21:05:00Z (16:05 EST PostMarket)
+        let non_rth_t: u64 = chrono::DateTime::parse_from_rfc3339("2026-01-05T21:05:00Z")
+            .unwrap()
+            .timestamp_millis() as u64;
+        let e1 = book(non_rth_t, non_rth_t, "99.99", "5.0", "100.00", "5.0");
+        let l1 = book(non_rth_t, non_rth_t, "100.10", "5.0", "100.11", "5.0");
+        let hold_non_rth = engine.on_books_with_context(
+            non_rth_t,
+            2_000_000,
+            &e1,
+            &l1,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        );
+        assert_eq!(
+            hold_non_rth,
+            SequentialAction::Hold {
+                reason: "session_band_below_entry_threshold"
+            }
+        );
+        assert_eq!(engine.counters.persist_reset_count, 1);
+
+        // Jump to next day's US_RTH (2026-01-06T15:00:00Z); must re-arm from scratch (`persistence_arming`),
+        // proving stale `armed_since_ms` did NOT leak across the Non-RTH hold!
+        let rth_next: u64 = chrono::DateTime::parse_from_rfc3339("2026-01-06T15:00:00Z")
+            .unwrap()
+            .timestamp_millis() as u64;
+        let e2 = book(rth_next, rth_next, "99.99", "5.0", "100.00", "5.0");
+        let l2 = book(rth_next, rth_next, "100.10", "5.0", "100.11", "5.0");
+        assert_eq!(
+            engine.on_books_with_context(
+                rth_next,
+                3_000_000,
+                &e2,
+                &l2,
+                &guard,
+                None,
+                BasisMarketContext::default()
+            ),
+            SequentialAction::Hold {
+                reason: "persistence_arming"
+            }
+        );
+
+        // Holding a paired position opened 10 minutes before close (`15:55 EST` US_RTH -> `16:05 EST` Non-RTH)
+        // stays well under `max_hold_ms` (2h) and enforces non_rth.exit_bp=2.5 and non_rth.slippage_bps=15.0.
+        let rth_open_done: u64 = chrono::DateTime::parse_from_rfc3339("2026-01-06T20:55:00Z")
+            .unwrap()
+            .timestamp_millis() as u64;
+        engine.reconcile_positions(
+            d("0.5"),
+            d("-0.5"),
+            rth_open_done,
+            rth_open_done,
+            rth_open_done,
+        );
+        let non_rth_exit_t = non_rth_t + 86_400_000; // 2026-01-06T21:05:00Z (10 min hold)
+        // Close edge ~ 1.0 bp (< 2.5 bp non_rth.exit_bp) -> holds!
+        let e_low_exit = book(
+            non_rth_exit_t,
+            non_rth_exit_t,
+            "100.01",
+            "5.0",
+            "100.02",
+            "5.0",
+        );
+        let l_low_exit = book(
+            non_rth_exit_t,
+            non_rth_exit_t,
+            "99.99",
+            "5.0",
+            "100.00",
+            "5.0",
+        );
+        assert!(matches!(
+            engine.on_books_with_context(
+                non_rth_exit_t,
+                4_000_000,
+                &e_low_exit,
+                &l_low_exit,
+                &guard,
+                None,
+                BasisMarketContext::default()
+            ),
+            SequentialAction::Hold { .. }
+        ));
+        // Close edge ~ 3.0 bp (>= 2.5 bp non_rth.exit_bp) -> exits with 15 bps slippage!
+        let t_exit_ok = non_rth_exit_t + 10;
+        let e_exit = book(t_exit_ok, t_exit_ok, "100.03", "5.0", "100.04", "5.0");
+        let l_exit = book(t_exit_ok, t_exit_ok, "99.99", "5.0", "100.00", "5.0");
+        match engine.on_books_with_context(
+            t_exit_ok,
+            5_000_000,
+            &e_exit,
+            &l_exit,
+            &guard,
+            None,
+            BasisMarketContext::default(),
+        ) {
+            SequentialAction::DispatchLeg1 {
+                is_exit: true,
+                reduce_only: true,
+                limit_price,
+                ..
+            } => {
+                // Selling at primary bid 100.03 with 15 bps slippage => ~99.88 (8 bps would be ~99.95).
+                assert!(
+                    limit_price <= d("99.90"),
+                    "expected Non-RTH 15 bps slippage <= 99.90, got {limit_price}"
+                );
+            }
+            other => panic!("expected Non-RTH exit DispatchLeg1, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_accepts_trade_xyz_hip3_and_rejects_mismatched_prefix() {
+        let mut xyz_cfg = base_cfg();
+        xyz_cfg.hl_dex = "xyz".to_owned();
+        xyz_cfg.hl_coin = "xyz:MSTR".to_owned();
+        xyz_cfg.lighter_market_id = 122;
+        xyz_cfg.lighter_symbol = "MSTR".to_owned();
+        assert!(xyz_cfg.validate().is_ok());
+        assert_eq!(xyz_cfg.to_basis_core_config().primary_venue_id, "trade_xyz");
+
+        let mut bad_prefix = xyz_cfg.clone();
+        bad_prefix.hl_coin = "io:MSTR".to_owned();
+        assert!(bad_prefix.validate().is_err());
+
+        let mut bad_dex = xyz_cfg;
+        bad_dex.hl_dex = "other".to_owned();
+        bad_dex.hl_coin = "other:MSTR".to_owned();
+        assert!(bad_dex.validate().is_err());
     }
 }
 
