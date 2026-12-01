@@ -3047,3 +3047,47 @@ secrets or private account records in this registry).
      per-window normalization verification.
 - **W32+ (untouched forward validation boundary):** Designated post-freeze 10-hour
   forward acceptance unit following WP2 capture/Lakehouse parameter lock.
+
+## November 30 — Official venue-rule review and Arcus settlement currency
+
+This entry registers documentation sources consulted for the v9 plan
+([§9](THREE_TRACK_ROOT_CAUSE_DIAGNOSIS_AND_UPGRADE_PLAN_2026_11_28.md#9-v9-新增业界实践与官方规则对照的三赛道建议2026-11-30)).
+No market data, account data or new capture was read. Quotes passed through
+a summarizer; re-read the pages before citing them as exact text.
+
+- **Arcus settlement currency.** The user confirmed on 2026-11-30 that Arcus
+  settles in USDG. Research treats USDG and USDC at `1:1` with zero per-trade
+  conversion cost. Earlier entries and reports that label Arcus `USDC` keep
+  their original text as the historical record. On 2026-11-30 the code registry
+  still recorded `USDC` across all five Arcus entries (`src/venues.rs:220`,
+  `:241`, `:260`, `:279`, `:356`); the 2026-12-01 integration wave authorizes
+  and lands the `USDG` alignment across `src/venues.rs`, strategy/router
+  configs, and Python settlement maps (`SETTLEMENT` / `SETTLE`).
+- **Off-hours pricing rules** (from `https://docs.trade.xyz`,
+  `https://docs.arcus.xyz/llms-full.txt`, `https://docs.lighter.xyz`):
+  - xyz uses external prices 24/5 (Sunday 20:05 ET to Friday 20:00 ET for
+    NVDA). Otherwise it uses an internal EMA with `τ = 30 min`.
+  - Arcus RTH is 04:00–20:00 ET. Off-hours, Arcus prices from its own book
+    EWMA and fixes funding at SOFR + 0.5%. There is no weekend re-seal.
+  - Lighter RWA uses Pyth Pro, switching to a book-derived internal index
+    after about 1 minute without an update.
+- **Arcus batch rules.** Batch place, cancel and modify accept up to 100
+  orders. A batch modify that targets only ALO orders skips the taker speed
+  bump. The speed-bump duration is undocumented.
+- **Lighter Standard limits**
+  (`https://docs.lighter.xyz/developers/reference/rate-limits`). The limit is
+  60 requests per rolling minute, with a transaction-type `Default: 40
+  requests / minute`. "A batch counts as one request" is stated only for the
+  Plus/Premium transaction bucket. Standard batch counting is unverified.
+- **Hyperliquid HIP-3 growth mode**
+  (`https://hyperliquid.gitbook.io/hyperliquid-docs/trading/fees`). Growth
+  mode cuts all-in fees by at least 90% and also cuts L1 user rate-limit
+  contributions by 90%.
+- **Literature:** Huth & Abergel lead-lag (arXiv 1111.7103) and the deflated
+  Sharpe ratio (Bailey & López de Prado). These are methodology references,
+  not data inputs.
+- **Gaps:**
+  - Entropy pricing methodology (not found).
+  - Whether Pyth Pro publishes NVDA overnight.
+  - Lighter per-market `base_interest_rate`.
+  - Arcus per-market off-hours `max_rate`.

@@ -57,6 +57,7 @@
 - [ ] **TODO-STRAT-02 · RWA 美股永续跨场所异构规则矩阵与时段状态机**
   - **背景**：机构重仓配置多发行体系美股代币（Robinhood、Base、Ondo）以捕获传统盘口与链上池割裂基差；永续 DEX 之间同样存在预言机来源与时段资金费倍率（如时段内 `0.5` vs. 场外 `0.125`）的结构性错配。
   - **落地要求**：在 `30_external_evidence/` 维护 Arcus / Entropy / TradeXYZ / Lighter RH 同标的合约单位、结算币（USDC vs. USDG）、休市价格带、资金费公式与公司行动审计表，在回放与实盘准入前强制通过合约等价性校验。
+  - **2026-11-30 进展**：已从官方文档整理三所休市定价与资金费规则（xyz `24/5` 外部价、Arcus `04:00–20:00 ET` RTH 且周末不重新封锚、Lighter Pyth Pro 断档转内部指数），登记于 [数据源登记表](RESEARCH_DATA_SOURCES.md#november-30--official-venue-rule-review-and-arcus-settlement-currency)。Arcus 结算币为 USDG（用户确认，研究中与 USDC 按 `1:1` 计；2026-11-30 记录时代码登记仍为 `USDC`，2026-12-01 获准在集成波次对齐为 `USDG`）。Entropy 定价方法与各市场 `base_interest_rate` 仍缺。
 
 ### 3.2 成本治理与配额调度（"Kairos Principle" Cost Discipline）
 

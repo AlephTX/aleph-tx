@@ -268,6 +268,16 @@ binding before `execution_fill` conversion. Hyperliquid `fee` includes
 asset: its `NativeFill.fee_asset` stays `None`, and conversion is withheld until
 a separate evidence-backed accounting design resolves it. Do not assign USDG,
 USDC or the market's display quote currency by assumption.
+
+Arcus settles in USDG (user-confirmed 2026-11-30; code alignment
+authorized 2026-12-01). Research prices USDG and USDC at `1:1` with zero
+per-trade conversion cost. The capability registry (`src/venues.rs`, five
+Arcus entries) aligns Arcus to `USDG`, which makes Arcus × Lighter RH a
+same-currency pair (`USDG/USDG`) and requires Arcus × Lighter Core and
+Arcus × HIP-3 / Hyperliquid pairs (`USDG/USDC`) to be listed in
+`CrossStablecoinHedgePolicy.allowed_pairs`. Fill fee-asset attribution above
+still needs exact reconciled evidence; the research numeraire does not
+replace it.
 [Arcus fills schema](https://docs.arcus.xyz/api-reference/public/get-fills.md).
 
 `HistoryQuery` records inclusive native-unit bounds and the actual page limit.

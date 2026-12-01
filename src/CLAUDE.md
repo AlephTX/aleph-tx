@@ -26,7 +26,7 @@ alwaysApply: true
 
 | Directory | Description |
 |-----------|-------------|
-| `bin/` | Active binaries: `lighter_inventory_mm` (supervised live/testnet/check), `cross_venue` (capture/compile/replay/lakehouse CLI), `maker_replay` (`research-replay` feature) |
+| `bin/` | Active binaries: `lighter_inventory_mm` (supervised live/testnet/check), `cross_venue` (capture/compile/replay/lakehouse CLI), `arcus_xyz_basis` (Track 02 basis), `arcus_rh_turnover` (Track 03 turnover canary), `track01_track02_shadow`, `venue_mm_calibrator`, `shm_abi_check`, `maker_replay` (`research-replay` feature) |
 | `exchanges/` | Active venue clients (`lighter/`, `hyperliquid/`, `arcus/`, `bulk/`, `variational/`) — legacy v3 clients (`backpack`, `edgex`) archived in `../legacy/v3_archive/` |
 | `strategy/` | Active strategies (`inventory_neutral_mm`, `relative_value/`, `cross_venue`, `matched_settlement`) |
 | `live_hedge/` | Durable Hyperliquid IOC hedge executor, write-ahead recovery journal, and offline fee/recovery audit |

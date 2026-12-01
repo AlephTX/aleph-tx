@@ -80,7 +80,7 @@ Both `aleph-matrix` (`2,048` symbols × `12` exchanges × `64B` + `16 KiB` heade
 | **`1`** | **Hyperliquid Core** | `[hyperliquid]` | BBO (`l2Book`) | Native perp `l2Book`, `activeAssetCtx`, `trades`, 5m polled `fundingHistory`; IOC hedge venue for `[inventory_hedge]` |
 | **`2`** | **Lighter Core** (`chain_id=304`) | `[lighter]` | BBO + Top-5 Depth + V2 Private Events | Stateful delta `order_book`, `market_stats`, fee-retaining `trade/*` (`fee_fields_version: 1`), 4m clock refresh (`USDC`) |
 | **`6`** | **Binance USD-M** | `[binance]` | BBO (`@bookTicker`) | Real-time `@bookTicker` lead-lag reference & adverse-selection cancel shield anchor |
-| **`7`** | **Arcus** | `[arcus]` | BBO + Top-5 Depth (`l2Orderbook`) | 20-level WS `l2Orderbook` + edge-sanitized microsecond `arcus_trades`; `0.00 bps` Maker fee on RWA equity perps |
+| **`7`** | **Arcus** | `[arcus]` | BBO + Top-5 Depth (`l2Orderbook`) | 20-level WS `l2Orderbook` + edge-sanitized microsecond `arcus_trades` + `funding_and_ctx`; `0.00 bps` Maker / `2.25 bps` Taker on RWA equity perps (`USDG`, researched at `1:1` with `USDC`) |
 | **`8`** | **Lighter Robinhood** (`chain_id=466324`) | `[lighter_robinhood]` | BBO + Top-5 Depth | Independent Robinhood Chain domain (`wss://api.rh.lighter.xyz/stream`), `order_book`, `market_stats`, `trade/*` (`USDG`) |
 | **`9`** | **Entropy** (`io:*` HIP-3) | `[entropy]` | BBO (`l2Book`) | HIP-3 RWA perps (`io:NVDA`, `io:SNDK`, `io:AAPL`, `io:CRCL`, `io:DRAM`, `io:NBIS`), `activeAssetCtx`, `trades`, `fundingHistory` |
 | **`10`** | **TradeXYZ** (`xyz:*` HIP-3) | `[tradexyz]` | BBO (`l2Book`) | 18 HIP-3 RWA equity/index perps (`xyz:NVDA`, `xyz:SNDK`, `xyz:TSLA`, `xyz:SP500`, etc.), `activeAssetCtx`, `trades`, `fundingHistory` |
@@ -190,7 +190,7 @@ target/release/cross_venue perp-replay examples/equity_basis_paper.json
 
 | Area | Path | Description |
 | --- | --- | --- |
-| **Supervised & Research CLIs** | [`src/bin/`](src/bin/) | `lighter_inventory_mm` (supervised Lighter MM & session supervisor) and `cross_venue` (`perp-compile`, `perp-replay`, `hedge-replay`) |
+| **Supervised & Research CLIs** | [`src/bin/`](src/bin/) | `lighter_inventory_mm` (supervised Lighter MM & session supervisor), `cross_venue` (`perp-compile`, `perp-replay`, `hedge-replay`, `venues`), `arcus_xyz_basis` (Track 02 Arcus × HIP-3 basis, [runbook](docs/ARCUS_XYZ_BASIS_RUNBOOK.md)), `arcus_rh_turnover` (Track 03 Arcus maker × Lighter RH hedge, [canary readiness](docs/ARCUS_TURNOVER_LIVE_CANARY_READINESS_2026_11_27.md)), `track01_track02_shadow`, `venue_mm_calibrator`, `shm_abi_check`, and `maker_replay` (`research-replay` feature). |
 | **Strategy, Pricing & Venues** | [`src/strategy/`](src/strategy/) · [`src/exchanges/`](src/exchanges/) | Inventory-neutral quoting, `-4.2 bps` per-side cancel shield, causal relative-value engine, Lighter multi-lane FFI signer & `lighter_risk` math |
 | **Go Multi-Venue Feeds & Recorder** | [`feeder/`](feeder/) | 12-slot `feeder-app` (`aleph-matrix`, `aleph-depth`, 128B V2 `aleph-events`) and `perp-capture` (VDSO-guarded public recorder with `-segment-duration`) |
 | **Durable Recovery & Audit** | [`src/live_hedge/`](src/live_hedge/) | Write-ahead hedge intent journal, two-venue restart barrier, and read-only recovery/fee audit |
