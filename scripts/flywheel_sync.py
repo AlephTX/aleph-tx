@@ -22,6 +22,7 @@ Implements two strictly isolated background pipelines for cloud nodes (oasis-tok
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from datetime import datetime, timezone
 import fcntl
 import gzip
@@ -209,11 +210,10 @@ def ship_public_bronze(
         raise ValueError(f"remote_dir must be empty or an rclone remote path (e.g. gdrive:...), got {remote_dir!r}")
 
     resolved_root = reject_unsafe_path(capture_dir, allow_directory=True)
-    now_ts = time.time() if now_epoch is None else now_epoch
     sealed = []
     shipped = []
     evicted = []
-    eviction_candidates: list[tuple[float, Path, Path, Path]] = []
+    eviction_candidates: set[Path] = set()
 
     min_free_bytes = (
         int(evict_below_free_gib * (1 << 30))
@@ -222,20 +222,49 @@ def ship_public_bronze(
     )
     eager_evict = bool(remote_base) and evict_after_verify
 
+    def eviction_time() -> float:
+        return time.time() if now_epoch is None else now_epoch
+
+    def under_pressure() -> bool:
+        return min_free_bytes is not None and disk_free_bytes_fn(resolved_root) < min_free_bytes
+
+    def reclaim(cap_path: Path) -> None:
+        tombstone = evict_local_capture(
+            cap_path,
+            manifest_path=cap_path.with_name(f"{cap_path.name}.bronze_manifest.json"),
+            remote_receipt_path=cap_path.with_name(f"{cap_path.name}.upload_receipt.json"),
+        )
+        evicted.append(tombstone["evicted_filename"])
+
     with (resolved_root / ".flywheel_public.lock").open("a+", encoding="utf-8") as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-        captures = _discover_closed_public_captures(resolved_root)
-        cleanup_first: set[Path] = set()
-        if min_free_bytes is not None and disk_free_bytes_fn(resolved_root) < min_free_bytes:
-            # Closed files with existing receipts can release space even if a
-            # newly sealed archive takes hours to scan. Eviction still rehashes.
-            priority = _previously_backed_eviction_order(
-                captures, now=now_ts, min_age=min_evict_age_secs
-            )
-            cleanup_first.update(priority)
-            captures = priority + [capture for capture in captures if capture not in cleanup_first]
+        captures = deque(_discover_closed_public_captures(resolved_root))
+        while captures:
+            priority_capture = None
+            if under_pressure():
+                # A long scan can cross the disk threshold during this pass.
+                # Recheck before starting another scan and release the oldest
+                # verified archives first, including those already processed.
+                priority = _previously_backed_eviction_order(
+                    [*captures, *eviction_candidates], now=eviction_time(), min_age=min_evict_age_secs
+                )
+                for backed in priority:
+                    if not under_pressure():
+                        break
+                    if backed not in eviction_candidates:
+                        priority_capture = backed
+                        break
+                    eviction_candidates.remove(backed)
+                    try:
+                        reclaim(backed)
+                    except FileNotFoundError:
+                        continue
 
-        for cap_path in captures:
+            if priority_capture is None:
+                cap_path = captures.popleft()
+            else:
+                cap_path = priority_capture
+                captures.remove(cap_path)
             cid = campaign_id or _infer_campaign_id(cap_path.name)
             manifest_path = cap_path.with_name(f"{cap_path.name}.bronze_manifest.json")
             receipt_path = cap_path.with_name(f"{cap_path.name}.upload_receipt.json")
@@ -329,41 +358,29 @@ def ship_public_bronze(
 
             if not (eager_evict or min_free_bytes is not None) or not receipt_path.exists():
                 continue
+            # A verified capture can reach its minimum age while a later
+            # archive is being scanned under the same lock.
+            eviction_candidates.add(cap_path)
+            if not eager_evict and (priority_capture is None or not under_pressure()):
+                continue
             try:
-                mtime = cap_path.stat().st_mtime
-                age_secs = max(0.0, now_ts - mtime)
+                age_secs = max(0.0, eviction_time() - cap_path.stat().st_mtime)
                 if age_secs >= min_evict_age_secs:
-                    reclaim_now = (
-                        cap_path in cleanup_first
-                        and min_free_bytes is not None
-                        and disk_free_bytes_fn(resolved_root) < min_free_bytes
-                    )
-                    if eager_evict or reclaim_now:
-                        tombstone = evict_local_capture(
-                            cap_path,
-                            manifest_path=manifest_path,
-                            remote_receipt_path=receipt_path,
-                        )
-                        evicted.append(tombstone["evicted_filename"])
-                    else:
-                        eviction_candidates.append((mtime, cap_path, manifest_path, receipt_path))
+                    reclaim(cap_path)
+                    eviction_candidates.remove(cap_path)
             except FileNotFoundError:
                 if not cap_path.exists():
                     continue
                 raise
 
-        if min_free_bytes is not None and eviction_candidates:
-            eviction_candidates.sort(key=lambda item: (item[0], item[1].name))
-            for _mtime, cap_path, manifest_path, receipt_path in eviction_candidates:
-                if disk_free_bytes_fn(resolved_root) >= min_free_bytes:
+        if eviction_candidates and under_pressure():
+            for cap_path in _previously_backed_eviction_order(
+                list(eviction_candidates), now=eviction_time(), min_age=min_evict_age_secs
+            ):
+                if not under_pressure():
                     break
                 try:
-                    tombstone = evict_local_capture(
-                        cap_path,
-                        manifest_path=manifest_path,
-                        remote_receipt_path=receipt_path,
-                    )
-                    evicted.append(tombstone["evicted_filename"])
+                    reclaim(cap_path)
                 except FileNotFoundError:
                     continue
 

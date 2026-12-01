@@ -525,12 +525,13 @@ class FlywheelSyncTests(unittest.TestCase):
         self.assertTrue(c2.with_name(f"{c2.name}.bronze_manifest.json").exists())
 
 
-    def _blocked_scan_fixture(self) -> tuple[Path, Path, Path]:
-        cap_dir = self.root / "blocked_scan"
+    def _blocked_scan_fixture(self, *, backed_first: bool = False) -> tuple[Path, Path, Path]:
+        cap_dir = self.root / ("blocked_scan_backed_first" if backed_first else "blocked_scan")
+        backed_dir = cap_dir / ("a_crypto" if backed_first else "crypto")
         (cap_dir / "bulk").mkdir(parents=True)
-        (cap_dir / "crypto").mkdir()
+        backed_dir.mkdir()
         slow = self._write_closed_segment(cap_dir / "bulk", "tokyo-bulk-20261121T000000Z-w13.ndjson.gz")
-        backed = self._write_closed_segment(cap_dir / "crypto", "tokyo-crypto-20261120T060000Z-w12.ndjson.gz")
+        backed = self._write_closed_segment(backed_dir, "tokyo-crypto-20261120T060000Z-w12.ndjson.gz")
         manifest_path = backed.with_name(f"{backed.name}.bronze_manifest.json")
         manifest = quant_lakehouse.seal_bronze_capture(
             backed,
@@ -557,6 +558,67 @@ class FlywheelSyncTests(unittest.TestCase):
                     disk_free_bytes_fn=lambda _: (14 if backed.exists() else 17) << 30,
                 )
         self.assertEqual(scan.call_args.args[0], slow)
+        self.assertFalse(backed.exists())
+        self.assertTrue(backed.with_name(f"{backed.name}.evicted.json").is_file())
+        self.assertTrue(slow.exists())
+
+    def test_low_water_crossed_between_scans_reclaims_verified_old_bytes(self) -> None:
+        for backed_first in (False, True):
+            with self.subTest(backed_first=backed_first):
+                cap_dir, slow, backed = self._blocked_scan_fixture(backed_first=backed_first)
+                first = self._write_closed_segment(
+                    cap_dir / "bulk", "tokyo-bulk-20261120T000000Z-w11.ndjson.gz"
+                )
+                under_pressure = False
+
+                def free_bytes(_path: Path) -> int:
+                    return (14 if under_pressure and backed.exists() else 17) << 30
+
+                def scan(cap: Path, **options):
+                    nonlocal under_pressure
+                    if cap == first:
+                        manifest = quant_lakehouse.seal_bronze_capture(cap, **options)
+                        under_pressure = True
+                        return manifest
+                    self.assertEqual(cap, slow)
+                    self.assertFalse(backed.exists())
+                    raise TimeoutError("synthetic scan")
+
+                with mock.patch.object(flywheel_sync, "seal_bronze_capture", side_effect=scan):
+                    with self.assertRaisesRegex(TimeoutError, "synthetic scan"):
+                        ship_public_bronze(
+                            cap_dir, collector_region="tokyo", split_role="selection_dev",
+                            evict_below_free_gib=16, min_evict_age_secs=600,
+                            now_epoch=1_700_010_000, disk_free_bytes_fn=free_bytes,
+                        )
+                self.assertTrue(backed.with_name(f"{backed.name}.evicted.json").is_file())
+                self.assertTrue(slow.exists())
+                self.assertTrue(first.exists())
+
+    def test_low_water_reconsiders_verified_archive_that_ages_during_scan(self) -> None:
+        cap_dir, slow, backed = self._blocked_scan_fixture(backed_first=True)
+        modified = backed.stat().st_mtime
+        wall_time = modified + 39
+
+        def scan(cap: Path, **options):
+            nonlocal wall_time
+            self.assertEqual(cap, slow)
+            self.assertTrue(backed.exists())
+            manifest = quant_lakehouse.seal_bronze_capture(cap, **options)
+            wall_time = modified + 600
+            return manifest
+
+        with (
+            mock.patch.object(flywheel_sync.time, "time", side_effect=lambda: wall_time),
+            mock.patch.object(flywheel_sync, "seal_bronze_capture", side_effect=scan),
+        ):
+            result = ship_public_bronze(
+                cap_dir, collector_region="tokyo", split_role="selection_dev",
+                evict_below_free_gib=16, min_evict_age_secs=600,
+                disk_free_bytes_fn=lambda _: (14 if backed.exists() else 17) << 30,
+            )
+
+        self.assertEqual(result["evicted"], [backed.name])
         self.assertFalse(backed.exists())
         self.assertTrue(backed.with_name(f"{backed.name}.evicted.json").is_file())
         self.assertTrue(slow.exists())

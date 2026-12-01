@@ -360,10 +360,14 @@ feed post-trade attribution on `aleph` with zero impact on order/cancel latency:
      and `configured_uri_matches_receipt=false`. The original receipt stays
      available for recovery. The summary and the eviction check both require
      an integer byte count, the matching hash, and a nonempty object location.
-     When a pass starts below `--evict-below-free-gib`, it checks old closed
-     captures with an existing manifest and upload receipt first, in age order.
+     The shipper checks `--evict-below-free-gib` before starting each archive
+     and after the final archive. If free space falls below the threshold
+     during a pass, the next check prioritizes eligible closed captures with a
+     manifest and upload receipt in age order, including captures already
+     processed in that pass. The minimum age is checked when considering files
+     for eviction, so a verified capture can become eligible during a long pass.
      Each eviction recomputes the archive size and SHA-256 and verifies the
-     receipt before it writes the tombstone and removes the local copy.
+     receipt before writing the tombstone and removing the local copy.
    - **Private Telemetry (`backup-private`)**: Hard-blocks any destination path
      matching public Lakehouse folders (`10_bronze_raw`, `20_silver_normalized`,
      `public`, etc.). Uses SQLite's online `Connection.backup()` API (`0600`
