@@ -71,7 +71,7 @@ test-go:
 	cd feeder && go test -race ./...
 
 test-python:
-	cd deploy/oasis && python3 -m unittest -v test_telemetry_store test_alerts
+	cd deploy/oasis && python3 -m unittest -v test_telemetry_store test_alerts test_monitor
 
 test-research:
 	python3 -m unittest discover -s scripts -p 'test_*.py'

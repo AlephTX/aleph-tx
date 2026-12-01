@@ -7,7 +7,7 @@
 network = "mainnet"
 hl_dex = "io"
 hl_coin = "io:NVDA"
-lighter_market_id = 0
+lighter_market_id = 110
 lighter_symbol = "NVDA"
 
 # Static SequentialBounded execution (thin/lagging Entropy io: leg first -> confirmed fill -> Lighter Core 0/0)

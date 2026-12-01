@@ -1171,6 +1171,50 @@ async fn run_canary_preflight(config_path: &Path, env_path: &Path) -> Result<()>
     Ok(())
 }
 
+fn estimate_leg_fee_usd(
+    cfg: &EntropyLighterConfig,
+    leg: SequentialLeg,
+    reduce_only: bool,
+    filled_qty: Decimal,
+    avg_px: Decimal,
+) -> f64 {
+    let bps = match (leg, reduce_only) {
+        (SequentialLeg::Entropy, false) => cfg.entropy_entry_fee_bps,
+        (SequentialLeg::Entropy, true) => cfg.entropy_exit_fee_bps,
+        (SequentialLeg::Lighter, false) => cfg.lighter_entry_fee_bps,
+        (SequentialLeg::Lighter, true) => cfg.lighter_exit_fee_bps,
+    };
+    let notional = filled_qty.abs().to_f64().unwrap_or(0.0)
+        * avg_px.max(Decimal::ZERO).to_f64().unwrap_or(0.0);
+    if !notional.is_finite() || !bps.is_finite() {
+        return 0.0;
+    }
+    notional * (bps / 10_000.0)
+}
+
+async fn fetch_live_books(
+    shm_feed: &mut Option<ShmBookFeed>,
+    handles: &LiveHandles,
+    cfg: &EntropyLighterConfig,
+    now_ms: u64,
+) -> Result<(NormalizedLegBook, NormalizedLegBook)> {
+    if let Some((eb, lb)) = shm_feed.as_mut().and_then(|f| f.read_books(cfg, now_ms)) {
+        return Ok((eb, lb));
+    }
+    let (hl_b, lt_b) = tokio::try_join!(
+        async {
+            let b = handles.hl_info.l2_book(&cfg.hl_coin).await?;
+            Ok::<_, anyhow::Error>(hl_validated_to_normalized(&b, unix_ms()?))
+        },
+        fetch_lighter_book(
+            &handles.http,
+            handles.lighter_domain.rest_url(),
+            cfg.lighter_market_id
+        ),
+    )?;
+    Ok((hl_b, lt_b))
+}
+
 async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
     let cfg = load_config(config_path)?;
     let handles = run_preflight_checks(&cfg, env_path, true).await?;
@@ -1280,23 +1324,7 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                 last_refresh = Instant::now();
             }
 
-            let books_opt = shm_feed.as_mut().and_then(|f| f.read_books(&cfg, now_ms));
-            let (e_book, l_book) = if let Some((eb, lb)) = books_opt {
-                (eb, lb)
-            } else {
-                let (hl_b, lt_b) = tokio::try_join!(
-                    async {
-                        let b = handles.hl_info.l2_book(&cfg.hl_coin).await?;
-                        Ok::<_, anyhow::Error>(hl_validated_to_normalized(&b, unix_ms()?))
-                    },
-                    fetch_lighter_book(
-                        &handles.http,
-                        handles.lighter_domain.rest_url(),
-                        cfg.lighter_market_id
-                    ),
-                )?;
-                (hl_b, lt_b)
-            };
+            let (e_book, l_book) = fetch_live_books(&mut shm_feed, &handles, &cfg, now_ms).await?;
 
             let action = engine.on_books_with_context(
                 now_ms,
@@ -1348,32 +1376,40 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                     )
                     .await?;
 
+                    let leg1_done_ms = unix_ms()?;
+                    let (post_e_book, post_l_book) =
+                        fetch_live_books(&mut shm_feed, &handles, &cfg, leg1_done_ms)
+                            .await
+                            .unwrap_or((e_book, l_book));
+                    let leg1_fee_usd =
+                        estimate_leg_fee_usd(&cfg, leg, reduce_only, filled_qty, avg_px);
+
                     let next_act = if is_orphan {
                         engine.on_orphan_unwind_terminal(
-                            unix_ms()?,
+                            leg1_done_ms,
                             started.elapsed().as_nanos() as u64,
                             &client_id,
                             oid_opt.as_deref(),
                             filled_qty,
                             avg_px,
-                            0.0,
+                            leg1_fee_usd,
                             &status_lbl,
-                            &e_book,
-                            &l_book,
+                            &post_e_book,
+                            &post_l_book,
                             &daily_loss,
                         )?
                     } else {
                         engine.on_leg1_terminal(
-                            unix_ms()?,
+                            leg1_done_ms,
                             started.elapsed().as_nanos() as u64,
                             &client_id,
                             oid_opt.as_deref(),
                             filled_qty,
                             avg_px,
-                            0.0,
+                            leg1_fee_usd,
                             &status_lbl,
-                            &e_book,
-                            &l_book,
+                            &post_e_book,
+                            &post_l_book,
                             &daily_loss,
                         )?
                     };
@@ -1402,17 +1438,23 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                             unix_ms()?,
                         )
                         .await?;
+                        let leg2_done_ms = unix_ms()?;
+                        let (post2_e_book, post2_l_book) =
+                            fetch_live_books(&mut shm_feed, &handles, &cfg, leg2_done_ms)
+                                .await
+                                .unwrap_or((post_e_book, post_l_book));
+                        let leg2_fee_usd = estimate_leg_fee_usd(&cfg, leg2, ro2, f2, p2);
                         let _ = engine.on_leg2_terminal(
-                            unix_ms()?,
+                            leg2_done_ms,
                             started.elapsed().as_nanos() as u64,
                             &cid2,
                             oid2.as_deref(),
                             f2,
                             p2,
-                            0.0,
+                            leg2_fee_usd,
                             &st2,
-                            &e_book,
-                            &l_book,
+                            &post2_e_book,
+                            &post2_l_book,
                             &daily_loss,
                         )?;
                     }
@@ -1811,6 +1853,8 @@ mod tests {
         let cfg = load_config(&path).unwrap();
         assert_eq!(cfg.hl_dex, "io");
         assert_eq!(cfg.hl_coin, "io:NVDA");
+        assert_eq!(cfg.lighter_market_id, 110);
+        assert_eq!(cfg.lighter_symbol, "NVDA");
         assert!(cfg.dry_run);
         assert!(!cfg.live_enabled);
         assert!(cfg.enforce_roundtrip_fee_gate);
@@ -1966,5 +2010,24 @@ mod tests {
             }));
         let ca_flat = runner.step_books(2_300, 4_000_000, &e2, &l2, None).unwrap();
         assert!(matches!(ca_flat, SequentialAction::HaltAndFlatten { .. }));
+    }
+
+    #[test]
+    fn estimate_leg_fee_usd_matches_entry_exit_config() {
+        let mut cfg = EntropyLighterConfig::default();
+        cfg.entropy_entry_fee_bps = 0.90;
+        cfg.entropy_exit_fee_bps = 0.30;
+        cfg.lighter_entry_fee_bps = 0.0;
+        cfg.lighter_exit_fee_bps = 1.5;
+
+        let e_entry = estimate_leg_fee_usd(&cfg, SequentialLeg::Entropy, false, d("10"), d("100"));
+        let e_exit = estimate_leg_fee_usd(&cfg, SequentialLeg::Entropy, true, d("10"), d("100"));
+        let l_entry = estimate_leg_fee_usd(&cfg, SequentialLeg::Lighter, false, d("10"), d("100"));
+        let l_exit = estimate_leg_fee_usd(&cfg, SequentialLeg::Lighter, true, d("10"), d("100"));
+
+        assert!((e_entry - 0.09).abs() < 1e-12);
+        assert!((e_exit - 0.03).abs() < 1e-12);
+        assert!(l_entry.abs() < 1e-12);
+        assert!((l_exit - 0.15).abs() < 1e-12);
     }
 }
