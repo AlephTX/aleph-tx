@@ -6,16 +6,20 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from quant_breaker_suite import BreakerThresholds  # noqa: E402
-from quant_research_runner import RunnerGateBlockedError, run_research_pipeline  # noqa: E402
+from quant_research_runner import (  # noqa: E402
+    RunnerGateBlockedError,
+    run_closed_loop_research_pipeline,
+    run_research_pipeline,
+)
 
 
 def _healthy_payload() -> dict[str, object]:
@@ -165,6 +169,53 @@ class QuantResearchRunnerTest(unittest.TestCase):
             )
             self.assertEqual(proc_repeat.returncode, 2)
             self.assertFalse((root / "run_repeat").exists())
+
+    def test_closed_loop_invokes_binary_and_blocks_nested_sealed_tape_path(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inv = root / "inventory.ndjson"
+            fake_bin = root / "cross_venue"
+            payload_json = json.dumps(_healthy_payload())
+            fake_bin.write_text(
+                f"#!/usr/bin/env python3\nimport sys\nprint({payload_json!r})\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(0o755)
+
+            sealed_cfg = root / "suite_sealed.json"
+            sealed_cfg.write_text(
+                json.dumps({"entries": [{"tape_path": "/lakehouse/20_silver_normalized/w41/nvda.parquet"}]}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(RunnerGateBlockedError):
+                run_closed_loop_research_pipeline(
+                    family="closed_loop_sealed_test",
+                    replay_suite_config=sealed_cfg,
+                    out_dir=root / "blocked_out",
+                    cross_venue_bin=fake_bin,
+                    inventory_path=inv,
+                    env={},
+                )
+            self.assertFalse((root / "blocked_out").exists())
+
+            ok_cfg = root / "suite_ok.json"
+            ok_cfg.write_text(
+                json.dumps({"entries": [{"tape_path": "/lakehouse/20_silver_normalized/w39/nvda.parquet"}]}),
+                encoding="utf-8",
+            )
+            out_dir = root / "closed_ok"
+            manifest = run_closed_loop_research_pipeline(
+                family="closed_loop_candidate",
+                replay_suite_config=ok_cfg,
+                out_dir=out_dir,
+                cross_venue_bin=fake_bin,
+                inventory_path=inv,
+                thresholds=BreakerThresholds(strict=True),
+                env={},
+            )
+            self.assertEqual(manifest["breaker_verdict"], "SURVIVED")
+            self.assertEqual(manifest["closed_loop"]["replay_subcommand"], "basis-portfolio-caps")
+            self.assertTrue((out_dir / "rust_replay_raw.json").is_file())
 
 
 if __name__ == "__main__":

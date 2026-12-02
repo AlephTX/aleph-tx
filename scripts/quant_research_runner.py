@@ -13,13 +13,14 @@ Chains all standardized research controls end-to-end:
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import json
 import os
-from pathlib import Path
+import subprocess
 import sys
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -237,14 +238,175 @@ def run_research_pipeline(
     return manifest
 
 
+def _resolve_cross_venue_bin(explicit: Path | str | None = None) -> Path:
+    if explicit is not None:
+        p = Path(explicit)
+        if not p.is_file():
+            raise FileNotFoundError(f"cross_venue binary not found at {p}")
+        return p
+    target_env = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    target_root = (
+        (Path(target_env) if Path(target_env).is_absolute() else REPO_ROOT / target_env)
+        if target_env
+        else (REPO_ROOT / "target")
+    )
+    for profile in ("release", "debug"):
+        cand = target_root / profile / "cross_venue"
+        if cand.is_file():
+            return cand
+    raise FileNotFoundError(
+        f"cross_venue binary not found under {target_root}/{{release,debug}}/cross_venue"
+    )
+
+
+def _extract_referenced_paths(config_obj: Any) -> list[str]:
+    paths: list[str] = []
+    if isinstance(config_obj, dict):
+        for key, val in config_obj.items():
+            if key in ("tape_path", "config_path", "input_path", "path") and isinstance(val, str):
+                paths.append(val)
+            else:
+                paths.extend(_extract_referenced_paths(val))
+    elif isinstance(config_obj, list):
+        for item in config_obj:
+            paths.extend(_extract_referenced_paths(item))
+    return paths
+
+
+def run_closed_loop_research_pipeline(
+    *,
+    family: str,
+    replay_suite_config: Path | str,
+    out_dir: Path | str,
+    cross_venue_bin: Path | str | None = None,
+    replay_subcommand: str = "basis-portfolio-caps",
+    reopen_reason: str | None = None,
+    inventory_path: Path | str | None = None,
+    record_inventory_path: Path | str | None = None,
+    markout_path: Path | str | None = None,
+    param_grid_path: Path | str | None = None,
+    degraded_path: Path | str | None = None,
+    suite: str | None = None,
+    arm: str | None = None,
+    track: str | None = None,
+    thresholds: BreakerThresholds | None = None,
+    hac_max_lag: int | None = None,
+    bootstrap_block_len: float = 4.0,
+    bootstrap_n: int = 2000,
+    bootstrap_seed: int = 42,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Invoke compiled Rust replay binary from config/tape inputs and run full 5-stage evaluation."""
+    cfg_path = Path(replay_suite_config)
+    out_path = Path(out_dir)
+
+    # Check both outer config path and any nested tape/config references before launching Rust.
+    extra_paths: list[Path | str | None] = [cfg_path, markout_path, param_grid_path, degraded_path]
+    if cfg_path.is_file():
+        try:
+            cfg_obj = json.loads(cfg_path.read_text(encoding="utf-8"))
+            extra_paths.extend(_extract_referenced_paths(cfg_obj))
+        except json.JSONDecodeError:
+            pass
+    check_sealed_holdout_paths(extra_paths, env=env)
+
+    try:
+        assert_hypothesis_allowed(
+            family,
+            reopen_reason=reopen_reason,
+            inventory_path=inventory_path,
+        )
+    except DeadHypothesisError as exc:
+        raise RunnerGateBlockedError(str(exc)) from exc
+
+    bin_path = _resolve_cross_venue_bin(cross_venue_bin)
+    proc = subprocess.run(
+        [str(bin_path), replay_subcommand, str(cfg_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"{bin_path.name} {replay_subcommand} failed (rc={proc.returncode}): {proc.stderr.strip()}"
+        )
+
+    out_path.mkdir(parents=True, exist_ok=True)
+    raw_report_path = out_path / "rust_replay_raw.json"
+    raw_report_path.write_text(proc.stdout, encoding="utf-8")
+
+    manifest = run_research_pipeline(
+        family=family,
+        input_path=raw_report_path,
+        out_dir=out_path,
+        reopen_reason=reopen_reason,
+        inventory_path=inventory_path,
+        record_inventory_path=record_inventory_path,
+        markout_path=markout_path,
+        param_grid_path=param_grid_path,
+        degraded_path=degraded_path,
+        suite=suite,
+        arm=arm,
+        track=track,
+        thresholds=thresholds,
+        hac_max_lag=hac_max_lag,
+        bootstrap_block_len=bootstrap_block_len,
+        bootstrap_n=bootstrap_n,
+        bootstrap_seed=bootstrap_seed,
+        env=env,
+    )
+    manifest["closed_loop"] = {
+        "replay_suite_config": str(cfg_path),
+        "replay_suite_config_sha256": _sha256_file(cfg_path),
+        "replay_subcommand": replay_subcommand,
+        "binary_path": str(bin_path),
+        "binary_sha256": _sha256_file(bin_path),
+    }
+    (out_path / "run_manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    return manifest
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--family", required=True, help="Hypothesis family identifier checked against dead-hypothesis gate")
-    parser.add_argument("--input", type=Path, required=True, help="Primary strategy JSON report")
-    parser.add_argument("--out-dir", type=Path, required=True, help="Directory to write breaker/tearsheet/manifest artifacts")
-    parser.add_argument("--reopen-reason", default=None, help="Explicit structural change reason if reopening a killed family")
+    parser.add_argument(
+        "--family",
+        required=True,
+        help="Hypothesis family identifier checked against dead-hypothesis gate",
+    )
+    source_group = parser.add_mutually_exclusive_group(required=True)
+    source_group.add_argument("--input", type=Path, help="Primary strategy JSON report")
+    source_group.add_argument(
+        "--replay-suite-config",
+        type=Path,
+        help="Closed-loop mode: JSON suite config executed directly via Rust `cross_venue` binary",
+    )
+    parser.add_argument("--cross-venue-bin", type=Path, default=None, help="Explicit `cross_venue` binary path")
+    parser.add_argument(
+        "--replay-subcommand",
+        default="basis-portfolio-caps",
+        help="Rust `cross_venue` subcommand used with --replay-suite-config",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        required=True,
+        help="Directory to write breaker/tearsheet/manifest artifacts",
+    )
+    parser.add_argument(
+        "--reopen-reason",
+        default=None,
+        help="Explicit structural change reason if reopening a killed family",
+    )
     parser.add_argument("--inventory", type=Path, default=None, help="Optional inventory NDJSON override")
-    parser.add_argument("--record-inventory", type=Path, default=None, help="Optional NDJSON ledger path to append result record")
+    parser.add_argument(
+        "--record-inventory",
+        type=Path,
+        default=None,
+        help="Optional NDJSON ledger path to append result record",
+    )
     parser.add_argument("--markout", type=Path, default=None, help="Optional markout / IS attribution JSON")
     parser.add_argument("--param-grid", type=Path, default=None, help="Optional parameter neighborhood JSON")
     parser.add_argument("--degraded", type=Path, default=None, help="Optional latency / 429 degraded cohort JSON")
@@ -277,25 +439,48 @@ def main(argv: Sequence[str] | None = None) -> int:
         strict=args.strict,
     )
     try:
-        manifest = run_research_pipeline(
-            family=args.family,
-            input_path=args.input,
-            out_dir=args.out_dir,
-            reopen_reason=args.reopen_reason,
-            inventory_path=args.inventory,
-            record_inventory_path=args.record_inventory,
-            markout_path=args.markout,
-            param_grid_path=args.param_grid,
-            degraded_path=args.degraded,
-            suite=args.suite,
-            arm=args.arm,
-            track=args.track,
-            thresholds=thresholds,
-            hac_max_lag=args.hac_max_lag,
-            bootstrap_block_len=args.bootstrap_block_len,
-            bootstrap_n=args.bootstrap_n,
-            bootstrap_seed=args.bootstrap_seed,
-        )
+        if args.replay_suite_config is not None:
+            manifest = run_closed_loop_research_pipeline(
+                family=args.family,
+                replay_suite_config=args.replay_suite_config,
+                out_dir=args.out_dir,
+                cross_venue_bin=args.cross_venue_bin,
+                replay_subcommand=args.replay_subcommand,
+                reopen_reason=args.reopen_reason,
+                inventory_path=args.inventory,
+                record_inventory_path=args.record_inventory,
+                markout_path=args.markout,
+                param_grid_path=args.param_grid,
+                degraded_path=args.degraded,
+                suite=args.suite,
+                arm=args.arm,
+                track=args.track,
+                thresholds=thresholds,
+                hac_max_lag=args.hac_max_lag,
+                bootstrap_block_len=args.bootstrap_block_len,
+                bootstrap_n=args.bootstrap_n,
+                bootstrap_seed=args.bootstrap_seed,
+            )
+        else:
+            manifest = run_research_pipeline(
+                family=args.family,
+                input_path=args.input,
+                out_dir=args.out_dir,
+                reopen_reason=args.reopen_reason,
+                inventory_path=args.inventory,
+                record_inventory_path=args.record_inventory,
+                markout_path=args.markout,
+                param_grid_path=args.param_grid,
+                degraded_path=args.degraded,
+                suite=args.suite,
+                arm=args.arm,
+                track=args.track,
+                thresholds=thresholds,
+                hac_max_lag=args.hac_max_lag,
+                bootstrap_block_len=args.bootstrap_block_len,
+                bootstrap_n=args.bootstrap_n,
+                bootstrap_seed=args.bootstrap_seed,
+            )
     except RunnerGateBlockedError as exc:
         payload = {"blocked": True, "family": args.family, "error": str(exc)}
         print(json.dumps(payload, allow_nan=False))
