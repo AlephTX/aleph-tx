@@ -1336,6 +1336,18 @@ class ExpandOnlyMigrationAndDeployTest(unittest.TestCase):
             self.assertIn("aleph-tx-feeder.service aleph-tx-monitor.service", dry_proc.stdout)
             self.assertEqual((oasis_root / "current").resolve(), rel2.resolve())
 
+    def test_install_portable_rpath_prereg_and_cpu_affinity_layout(self):
+        oasis_dir = Path(__file__).resolve().parent
+        install_src = (oasis_dir / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("/etc/aleph-tx/prereg", install_src)
+        self.assertIn("${ALEPH_VERIFY_PORTABLE_RPATH:-1}", install_src)
+
+        live_unit = (oasis_dir / "aleph-tx-live.service").read_text(encoding="utf-8")
+        arcus_unit = (oasis_dir / "aleph-tx-arcus-xyz.service").read_text(encoding="utf-8")
+        self.assertIn("CPUAffinity=1", live_unit)
+        self.assertIn("CPUAffinity=2", arcus_unit)
+        self.assertNotIn("CPUAffinity=1\n", arcus_unit)
+
 
 if __name__ == "__main__":
     unittest.main()

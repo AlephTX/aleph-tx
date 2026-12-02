@@ -35,7 +35,7 @@ use crate::exchange::{
     BatchOrderParams, BatchOrderResult, BatchResult, OrderInfo, OrderResult, PlaceResult,
 };
 use crate::shm_reader::NUM_SYMBOLS;
-use crate::types::ShmPrivateEventV2;
+use crate::types::{self as ev, ShmPrivateEventV2};
 use parking_lot::Mutex as PlMutex;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -275,21 +275,22 @@ impl SimVenue {
     }
 
     fn activate(&self, order: Resting) {
-        self.apply(ShmPrivateEventV2::order_created(
-            self.next_sequence(),
-            LIGHTER,
-            self.symbol,
-            order.exchange_order_id,
-            order.client_order_id,
-            order.exchange_order_id as i64,
-            order.price,
-            order.remaining,
-            order.is_ask,
-            self.event_time(),
+        let eoid = order.exchange_order_id;
+        self.apply(ShmPrivateEventV2::order_created_with(
+            ev::OrderCreatedV2Params {
+                sequence: self.next_sequence(),
+                exchange_id: LIGHTER,
+                symbol_id: self.symbol,
+                exchange_order_id: eoid,
+                client_order_id: order.client_order_id,
+                order_index: eoid as i64,
+                price: order.price,
+                size: order.remaining,
+                is_ask: order.is_ask,
+                timestamp_ns: self.event_time(),
+            },
         ));
-        self.book
-            .lock()
-            .insert(order.exchange_order_id as i64, order);
+        self.book.lock().insert(eoid as i64, order);
     }
 
     fn cancel(&self, order_index: i64) {
@@ -323,14 +324,16 @@ impl SimVenue {
                     exchange_order_id: order.exchange_order_id,
                 });
                 self.apply(ShmPrivateEventV2::order_canceled(
-                    self.next_sequence(),
-                    LIGHTER,
-                    self.symbol,
-                    order.exchange_order_id,
-                    order.client_order_id,
-                    order_index,
-                    order.remaining,
-                    self.event_time(),
+                    ev::OrderCanceledV2Params {
+                        sequence: self.next_sequence(),
+                        exchange_id: LIGHTER,
+                        symbol_id: self.symbol,
+                        exchange_order_id: order.exchange_order_id,
+                        client_order_id: order.client_order_id,
+                        order_index,
+                        remaining_size: order.remaining,
+                        timestamp_ns: self.event_time(),
+                    },
                 ))
             }
             #[cfg(test)]
@@ -403,21 +406,21 @@ impl SimVenue {
         };
         let fee = price * size * fee_bps / 10_000.0;
         let sequence = self.next_sequence();
-        let event = ShmPrivateEventV2::order_filled(
+        let event = ShmPrivateEventV2::order_filled_with(ev::OrderFilledV2Params {
             sequence,
-            LIGHTER,
-            self.symbol,
-            order.exchange_order_id,
-            order.client_order_id,
-            order.exchange_order_id as i64,
-            price,
-            size,
-            remaining,
-            fee,
-            order.is_ask,
-            self.event_time(),
-            sequence + 1_000_000, // unique trade id per fill
-        );
+            exchange_id: LIGHTER,
+            symbol_id: self.symbol,
+            exchange_order_id: order.exchange_order_id,
+            client_order_id: order.client_order_id,
+            order_index: order.exchange_order_id as i64,
+            fill_price: price,
+            fill_size: size,
+            remaining_size: remaining,
+            fee_paid: fee,
+            is_ask: order.is_ask,
+            timestamp_ns: self.event_time(),
+            trade_id: sequence + 1_000_000, // unique trade id per fill
+        });
         self.apply(event);
         {
             let mut ledger = self.ledger.lock();
@@ -460,11 +463,11 @@ impl SimVenue {
         #[cfg(test)]
         self.fills.lock().push((order.is_ask, price, size, fee));
         let mut book = self.book.lock();
-        if remaining > 0.0 {
-            if let Some(entry) = book.get_mut(&(order.exchange_order_id as i64)) {
-                entry.remaining = remaining;
-            }
-        } else {
+        if remaining > 0.0
+            && let Some(entry) = book.get_mut(&(order.exchange_order_id as i64))
+        {
+            entry.remaining = remaining;
+        } else if remaining <= 0.0 {
             book.remove(&(order.exchange_order_id as i64));
         }
     }
@@ -502,12 +505,9 @@ impl SimVenue {
             let price = if order.side == Side::Buy { ask } else { bid };
             self.fill(booked, price, size, true);
         }
-        if self
-            .book
-            .lock()
-            .contains_key(&(booked.exchange_order_id as i64))
-        {
-            self.cancel(booked.exchange_order_id as i64);
+        let oid = booked.exchange_order_id as i64;
+        if self.book.lock().contains_key(&oid) {
+            self.cancel(oid);
         }
         result
     }

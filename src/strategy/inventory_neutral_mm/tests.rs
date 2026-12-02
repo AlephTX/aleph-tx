@@ -1892,37 +1892,37 @@ async fn resting_quotes_withdraw_while_hedge_rest_is_stalled() {
 
 /// Apply one owned fill to the tracker (client order `coid`).
 fn apply_test_fill(tracker: &OrderTracker, coid: i64, sequence: u64) {
-    use crate::types::ShmPrivateEventV2;
+    use crate::types::{OrderCreatedV2Params, OrderFilledV2Params, ShmPrivateEventV2};
     tracker.start_tracking(coid, OrderSide::Buy, 2000.0, 0.01);
     let exchange_id = 10_000 + coid as u64;
-    let created = ShmPrivateEventV2::order_created(
+    let created = ShmPrivateEventV2::order_created_with(OrderCreatedV2Params {
         sequence,
-        2,
-        0,
-        exchange_id,
-        coid,
-        coid,
-        2000.0,
-        0.01,
-        false,
-        0,
-    );
+        exchange_id: 2,
+        symbol_id: 0,
+        exchange_order_id: exchange_id,
+        client_order_id: coid,
+        order_index: coid,
+        price: 2000.0,
+        size: 0.01,
+        is_ask: false,
+        timestamp_ns: 0,
+    });
     tracker.apply_event(&created).unwrap();
-    let fill = ShmPrivateEventV2::order_filled(
-        sequence + 1,
-        2,
-        0,
-        exchange_id,
-        coid,
-        coid,
-        2000.0,
-        0.01,
-        0.0,
-        0.0,
-        false,
-        0,
-        90_000 + coid as u64,
-    );
+    let fill = ShmPrivateEventV2::order_filled_with(OrderFilledV2Params {
+        sequence: sequence + 1,
+        exchange_id: 2,
+        symbol_id: 0,
+        exchange_order_id: exchange_id,
+        client_order_id: coid,
+        order_index: coid,
+        fill_price: 2000.0,
+        fill_size: 0.01,
+        remaining_size: 0.0,
+        fee_paid: 0.0,
+        is_ask: false,
+        timestamp_ns: 0,
+        trade_id: 90_000 + coid as u64,
+    });
     tracker.apply_event(&fill).unwrap();
 }
 
@@ -3539,23 +3539,20 @@ async fn risk_budgeted_gamma_and_markout_quantile_floor_scale_quotes_by_actual_r
     // Fee(0) + loss(5.0) + half_profit(0.5) = 5.5 bps floor -> entry bid <= 999.45!
     strategy.config.as_risk_budget_bps_at_max_pos = None;
     for seq in 1..=8_u64 {
+        use crate::types::{OrderFilledV2Params as Fill, ShmPrivateEventV2};
         let oid = seq as i64;
         tracker.start_tracking(oid, crate::order_tracker::OrderSide::Buy, 1000.0, 0.01);
-        let fill = crate::types::ShmPrivateEventV2::order_filled(
-            seq * 2,
-            2,
-            0,
-            50_000 + seq,
-            oid,
-            oid,
-            1000.0,
-            0.01,
-            0.0,
-            0.0,
-            false,
-            0,
-            seq,
-        );
+        let fill = ShmPrivateEventV2::order_filled_with(Fill {
+            sequence: seq * 2,
+            exchange_id: 2,
+            exchange_order_id: 50_000 + seq,
+            client_order_id: oid,
+            order_index: oid,
+            fill_price: 1000.0,
+            fill_size: 0.01,
+            trade_id: seq,
+            ..Fill::default()
+        });
         tracker.apply_event(&fill).unwrap();
     }
     tokio::time::advance(Duration::from_secs(1)).await;

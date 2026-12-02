@@ -421,6 +421,17 @@ mod tests {
     /// terminal maker order (client id 123) filled at watermark 30, and a
     /// scripted sequence of account responses. Returns the account request
     /// count when the client gives up or succeeds.
+    async fn write_http_json(socket: &mut tokio::io::BufReader<tokio::net::TcpStream>, body: &str) {
+        use tokio::io::AsyncWriteExt;
+        let len = body.len();
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+        );
+        let stream = socket.get_mut();
+        stream.write_all(hdr.as_bytes()).await.unwrap();
+        stream.write_all(body.as_bytes()).await.unwrap();
+    }
+
     async fn recovery_venue(
         accounts: Vec<serde_json::Value>,
     ) -> (
@@ -430,7 +441,7 @@ mod tests {
     ) {
         use serde_json::json;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::{AsyncBufReadExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let served = Arc::new(AtomicUsize::new(0));
@@ -470,18 +481,7 @@ mod tests {
                     other => panic!("recovery must not sign or send: {other}"),
                 }
                 .to_string();
-                socket
-                    .get_mut()
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-                             Content-Length: {}\r\nConnection: close\r\n\r\n{response}",
-                            response.len()
-                        )
-                        .as_bytes(),
-                    )
-                    .await
-                    .unwrap();
+                write_http_json(&mut socket, &response).await;
             }
         });
         (url, served, server)
@@ -506,10 +506,19 @@ mod tests {
         assert!(
             tracker.confirm_recovered_flat(tracker.reconciliation_epoch(), &BTreeSet::from([123]))
         );
+        use crate::types::{OrderFilledV2Params as Fill, ShmPrivateEventV2};
         tracker
-            .apply_event(&crate::types::ShmPrivateEventV2::order_filled(
-                0, 2, 1002, 1, 123, 1, 2000.0, 0.02, 0.0, 0.0, false, 0, 1,
-            ))
+            .apply_event(&ShmPrivateEventV2::order_filled_with(Fill {
+                exchange_id: 2,
+                symbol_id: 1002,
+                exchange_order_id: 1,
+                client_order_id: 123,
+                order_index: 1,
+                fill_price: 2000.0,
+                fill_size: 0.02,
+                trade_id: 1,
+                ..Fill::default()
+            }))
             .unwrap();
         assert!(tracker.has_late_fills());
         trading.set_order_tracker(Arc::clone(&tracker));
@@ -524,7 +533,7 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_fill_time_refreshes_expired_auth_token_between_chunks() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::{AsyncBufReadExt, BufReader};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -594,18 +603,7 @@ mod tests {
                     })
                     .collect();
                 let body = serde_json::json!({ "code": 200, "orders": orders_json }).to_string();
-                reader
-                    .get_mut()
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-                             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                        .as_bytes(),
-                    )
-                    .await
-                    .unwrap();
+                write_http_json(&mut reader, &body).await;
             }
         });
 
@@ -788,10 +786,7 @@ mod tests {
                         "bids":[{"price":"2000","remaining_base_amount":"0.1"}],"asks":[]}),
                     other => panic!("unexpected Lighter recovery endpoint {other}"),
                 }.to_string();
-                socket.get_mut().write_all(format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
-                    response.len()
-                ).as_bytes()).await.unwrap();
+                write_http_json(&mut socket, &response).await;
             }
         });
         let credentials = LighterCredentials::from_env(|key| match key {

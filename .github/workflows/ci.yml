@@ -42,6 +42,11 @@ jobs:
       - run: make test
       - run: cargo test --locked --test zero_alloc_hotpath --test ws_codec_fuzz --test same_kernel_golden_parity --test ghost_wiring_e2e --test dst_chaos_sim
       - run: RUSTFLAGS="--cfg loom" cargo test --locked --release -p aleph-shm
+      - name: Miri UB checks on ABI, domain, and SHM
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          rustup toolchain install nightly --profile minimal --component miri --component rust-src
+          MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test --locked -p aleph-shm -p aleph-abi -p aleph-domain
       - run: make test-python
       - run: make build
       - name: Verify portable Linux release RPATH

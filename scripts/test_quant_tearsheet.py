@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import subprocess
 import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -301,6 +303,57 @@ class QuantTearsheetTest(unittest.TestCase):
         self.assertEqual(ts3["track_badge"]["track_id"], "track03")
         self.assertEqual(ts3["window_count"], 1)
         self.assertAlmostEqual(ts3["risk"]["total_pnl_usd"], -32.0)
+
+    def test_aleph_mcum_trials_env_deflates_dsr_and_emits_summary(self) -> None:
+        rng = random.Random(19)
+        t_len = 24
+        payload = {
+            "track": "track02",
+            "windows": [
+                {"window_id": f"W{i + 1:02d}", "net_cash_usd": 1.2 + rng.gauss(0.0, 1.0)}
+                for i in range(t_len)
+            ],
+            "trials": {
+                "arm_best": [1.2 + rng.gauss(0.0, 1.0) for _ in range(t_len)],
+                "arm_alt": [-0.3 + rng.gauss(0.0, 1.0) for _ in range(t_len)],
+            },
+        }
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ALEPH_MCUM_TRIALS", None)
+            ts_base = generate_tearsheet(payload)
+            self.assertIsNone(ts_base["summary"]["m_cum_env_applied"])
+            self.assertAlmostEqual(
+                ts_base["summary"]["dsr_effective_trials"],
+                ts_base["statistics"]["dsr"]["effective_independent_trials"],
+            )
+
+        with mock.patch.dict(os.environ, {"ALEPH_MCUM_TRIALS": "25"}):
+            ts_mcum = generate_tearsheet(payload)
+            self.assertEqual(ts_mcum["summary"]["m_cum_env_applied"], 25)
+            self.assertEqual(ts_mcum["summary"]["dsr_effective_trials"], 25)
+            self.assertEqual(ts_mcum["statistics"]["dsr"]["dsr_effective_trials"], 25)
+            self.assertEqual(ts_mcum["statistics"]["dsr"]["m_cum_env_applied"], 25)
+            self.assertLess(
+                ts_mcum["statistics"]["dsr"]["dsr_effective"],
+                ts_base["statistics"]["dsr"]["dsr_effective"],
+            )
+
+        for bad_val in ("0", "-4", "not_an_int", ""):
+            with mock.patch.dict(os.environ, {"ALEPH_MCUM_TRIALS": bad_val}):
+                ts_bad = generate_tearsheet(payload)
+                self.assertIsNone(ts_bad["summary"]["m_cum_env_applied"])
+
+        single_trial = {
+            "track": "track01",
+            "windows": [
+                {"window_id": f"W{i + 1:02d}", "net_cash_usd": float(v)}
+                for i, v in enumerate([3.0, 1.0, 4.0, 2.0, 5.0])
+            ],
+        }
+        with mock.patch.dict(os.environ, {"ALEPH_MCUM_TRIALS": "12"}):
+            ts_single = generate_tearsheet(single_trial)
+            self.assertEqual(ts_single["summary"]["m_cum_env_applied"], 12)
+            self.assertEqual(ts_single["summary"]["dsr_effective_trials"], 12)
 
 
 if __name__ == "__main__":

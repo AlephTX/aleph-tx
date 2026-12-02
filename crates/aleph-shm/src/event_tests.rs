@@ -3,8 +3,11 @@ use super::*;
 #[cfg(not(loom))]
 mod std_tests {
     use super::*;
+    #[cfg(not(miri))]
     use aleph_abi::FeeSource;
+    use aleph_abi::{OrderCreatedV2Params, OrderFilledV1Params, OrderFilledV2Params};
 
+    #[cfg(not(miri))]
     fn ring_v2(index: u64, generation: u64, event: ShmPrivateEventV2) -> ShmEventReaderV2 {
         let mut map = memmap2::MmapMut::map_anon(V2_TOTAL_SIZE).unwrap();
         map[0..8].copy_from_slice(&index.to_ne_bytes());
@@ -29,26 +32,62 @@ mod std_tests {
         }
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn v2_reads_zero_based_first_event_once() {
-        let event = ShmPrivateEventV2::order_created(0, 2, 1, 5, 7, 5, 100.0, 0.1, false, 0);
+        let event = ShmPrivateEventV2::order_created_with(OrderCreatedV2Params {
+            sequence: 0,
+            exchange_id: 2,
+            symbol_id: 1,
+            exchange_order_id: 5,
+            client_order_id: 7,
+            order_index: 5,
+            price: 100.0,
+            size: 0.1,
+            is_ask: false,
+            timestamp_ns: 0,
+        });
         let mut reader = ring_v2(1, 2, event);
         assert_eq!(reader.try_read().unwrap().client_order_id, 7);
         assert_eq!(reader.local_read_idx(), 1);
         assert!(reader.try_read().is_none());
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn v2_does_not_consume_while_writer_is_overwriting() {
-        let event = ShmPrivateEventV2::order_created(0, 2, 1, 5, 7, 5, 100.0, 0.1, false, 0);
+        let event = ShmPrivateEventV2::order_created_with(OrderCreatedV2Params {
+            sequence: 0,
+            exchange_id: 2,
+            symbol_id: 1,
+            exchange_order_id: 5,
+            client_order_id: 7,
+            order_index: 5,
+            price: 100.0,
+            size: 0.1,
+            is_ask: false,
+            timestamp_ns: 0,
+        });
         let mut reader = ring_v2(1, 3, event);
         assert!(reader.try_read().is_none());
         assert_eq!(reader.local_read_idx(), 0);
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn v2_overflow_reads_oldest_surviving_slot() {
-        let event = ShmPrivateEventV2::order_created(5, 2, 1, 5, 7, 5, 100.0, 0.1, false, 0);
+        let event = ShmPrivateEventV2::order_created_with(OrderCreatedV2Params {
+            sequence: 5,
+            exchange_id: 2,
+            symbol_id: 1,
+            exchange_order_id: 5,
+            client_order_id: 7,
+            order_index: 5,
+            price: 100.0,
+            size: 0.1,
+            is_ask: false,
+            timestamp_ns: 0,
+        });
         let mut reader = ring_v2(V2_RING_BUFFER_SLOTS + 5, 10, event);
         assert_eq!(reader.try_read().unwrap().sequence, 5);
         assert_eq!(reader.local_read_idx(), 6);
@@ -56,25 +95,27 @@ mod std_tests {
         assert!(!reader.take_integrity_loss());
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn v2_rejects_mismatched_slot_sequence() {
-        let event = ShmPrivateEventV2::order_created(
-            V2_RING_BUFFER_SLOTS,
-            2,
-            1,
-            5,
-            7,
-            5,
-            100.0,
-            0.1,
-            false,
-            0,
-        );
+        let event = ShmPrivateEventV2::order_created_with(OrderCreatedV2Params {
+            sequence: V2_RING_BUFFER_SLOTS,
+            exchange_id: 2,
+            symbol_id: 1,
+            exchange_order_id: 5,
+            client_order_id: 7,
+            order_index: 5,
+            price: 100.0,
+            size: 0.1,
+            is_ask: false,
+            timestamp_ns: 0,
+        });
         let mut reader = ring_v2(1, 2, event);
         assert!(reader.try_read().is_none());
         assert_eq!(reader.local_read_idx(), 0);
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn producer_index_regression_is_reported() {
         let mut reader = ring_v2(1, 2, ShmPrivateEventV2::default());
@@ -83,6 +124,7 @@ mod std_tests {
         assert!(reader.take_integrity_loss());
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn v1_uses_the_same_generation_protocol() {
         let mut map = memmap2::MmapMut::map_anon(V1_TOTAL_SIZE).unwrap();
@@ -104,13 +146,25 @@ mod std_tests {
         assert!(reader.try_read().is_none());
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn v2_producer_epoch_change_reports_integrity_loss() {
         let mut map = memmap2::MmapMut::map_anon(V2_TOTAL_SIZE).unwrap();
         map[0..8].copy_from_slice(&1u64.to_ne_bytes());
         map[8..16].copy_from_slice(&2u64.to_ne_bytes());
         map[16..24].copy_from_slice(&1u64.to_ne_bytes());
-        let event = ShmPrivateEventV2::order_created(0, 2, 1, 5, 7, 5, 100.0, 0.1, false, 0);
+        let event = ShmPrivateEventV2::order_created_with(OrderCreatedV2Params {
+            sequence: 0,
+            exchange_id: 2,
+            symbol_id: 1,
+            exchange_order_id: 5,
+            client_order_id: 7,
+            order_index: 5,
+            price: 100.0,
+            size: 0.1,
+            is_ask: false,
+            timestamp_ns: 0,
+        });
         unsafe {
             std::ptr::write(map.as_mut_ptr().add(V2_HEADER_SIZE).cast(), event);
         }
@@ -128,9 +182,20 @@ mod std_tests {
         assert!(!reader.take_integrity_loss());
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn v2_and_v1_atomic_slot_loads_preserve_all_fields() {
-        let v1_orig = ShmPrivateEvent::order_filled(9, 2, 1, 42, 123.45, 0.25, 0.75, 0.003, true);
+        let v1_orig = ShmPrivateEvent::order_filled(OrderFilledV1Params {
+            sequence: 9,
+            exchange_id: 2,
+            symbol_id: 1,
+            order_id: 42,
+            fill_price: 123.45,
+            fill_size: 0.25,
+            remaining_size: 0.75,
+            fee_paid: 0.003,
+            is_ask: true,
+        });
         let mut v1_map = memmap2::MmapMut::map_anon(V1_TOTAL_SIZE).unwrap();
         v1_map[0..8].copy_from_slice(&10u64.to_ne_bytes());
         v1_map[8..16].copy_from_slice(&2u64.to_ne_bytes());
@@ -164,21 +229,21 @@ mod std_tests {
         assert_eq!(v1_read.fee_paid, v1_orig.fee_paid);
         assert_eq!(v1_read.is_ask, v1_orig.is_ask);
 
-        let v2_orig = ShmPrivateEventV2::order_filled(
-            4,
-            2,
-            1,
-            88,
-            99,
-            555,
-            2500.5,
-            0.75,
-            0.25,
-            -0.012,
-            false,
-            1_700_000_000_123,
-            9876,
-        )
+        let v2_orig = ShmPrivateEventV2::order_filled_with(OrderFilledV2Params {
+            sequence: 4,
+            exchange_id: 2,
+            symbol_id: 1,
+            exchange_order_id: 88,
+            client_order_id: 99,
+            order_index: 555,
+            fill_price: 2500.5,
+            fill_size: 0.75,
+            remaining_size: 0.25,
+            fee_paid: -0.012,
+            is_ask: false,
+            timestamp_ns: 1_700_000_000_123,
+            trade_id: 9876,
+        })
         .with_fee_source(FeeSource::RateDerived);
         let mut v2_reader = ring_v2(5, 2, v2_orig);
         v2_reader.local_read_idx = 4;
@@ -219,7 +284,18 @@ mod std_tests {
         v2_buf[0].0[0..8].copy_from_slice(&1u64.to_ne_bytes());
         v2_buf[0].0[8..16].copy_from_slice(&2u64.to_ne_bytes());
         v2_buf[0].0[16..24].copy_from_slice(&1u64.to_ne_bytes());
-        let ev2 = ShmPrivateEventV2::order_created(0, 2, 1, 88, 777, 9, 100.0, 0.5, false, 1234);
+        let ev2 = ShmPrivateEventV2::order_created_with(OrderCreatedV2Params {
+            sequence: 0,
+            exchange_id: 2,
+            symbol_id: 1,
+            exchange_order_id: 88,
+            client_order_id: 777,
+            order_index: 9,
+            price: 100.0,
+            size: 0.5,
+            is_ask: false,
+            timestamp_ns: 1234,
+        });
         let raw2 = unsafe { std::mem::transmute::<ShmPrivateEventV2, [[u8; 64]; 2]>(ev2) };
         v2_buf[1].0.copy_from_slice(&raw2[0]);
         v2_buf[2].0.copy_from_slice(&raw2[1]);

@@ -520,35 +520,38 @@ const CANCEL_ORDER_INTENT_DOMAIN: &[u8] = b"lighter-tx-cancel-v1";
 const MAX_COMMITTED_DIGEST_HISTORY: usize = 256;
 const MAX_PENDING_NONCE_WATCHDOG: usize = 4096;
 
+/// Inputs for computing the canonical SHA-256 intent digest for Lighter `CreateOrder` signing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OrderIntentDigestParams {
+    pub api_key_index: i64,
+    pub market_id: i64,
+    pub client_order_index: i64,
+    pub base_amount: i64,
+    pub price_int: i64,
+    pub is_ask: bool,
+    pub order_type: u8,
+    pub tif: u8,
+    pub reduce_only: bool,
+    pub trigger_price: u32,
+    pub expiry: i64,
+}
+
 /// Canonical zero-heap-allocation SHA-256 intent digest for Lighter CreateOrder signing.
-#[allow(clippy::too_many_arguments)]
-pub fn create_order_intent_digest(
-    api_key_index: i64,
-    market_id: i64,
-    client_order_index: i64,
-    base_amount: i64,
-    price_int: i64,
-    is_ask: bool,
-    order_type: u8,
-    tif: u8,
-    reduce_only: bool,
-    trigger_price: u32,
-    expiry: i64,
-) -> [u8; 32] {
+pub fn create_order_intent_digest(params: OrderIntentDigestParams) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update((CREATE_ORDER_INTENT_DOMAIN.len() as u32).to_le_bytes());
     hasher.update(CREATE_ORDER_INTENT_DOMAIN);
-    hasher.update(api_key_index.to_le_bytes());
-    hasher.update(market_id.to_le_bytes());
-    hasher.update(client_order_index.to_le_bytes());
-    hasher.update(base_amount.to_le_bytes());
-    hasher.update(price_int.to_le_bytes());
-    hasher.update([u8::from(is_ask)]);
-    hasher.update([order_type]);
-    hasher.update([tif]);
-    hasher.update([u8::from(reduce_only)]);
-    hasher.update(trigger_price.to_le_bytes());
-    hasher.update(expiry.to_le_bytes());
+    hasher.update(params.api_key_index.to_le_bytes());
+    hasher.update(params.market_id.to_le_bytes());
+    hasher.update(params.client_order_index.to_le_bytes());
+    hasher.update(params.base_amount.to_le_bytes());
+    hasher.update(params.price_int.to_le_bytes());
+    hasher.update([u8::from(params.is_ask)]);
+    hasher.update([params.order_type]);
+    hasher.update([params.tif]);
+    hasher.update([u8::from(params.reduce_only)]);
+    hasher.update(params.trigger_price.to_le_bytes());
+    hasher.update(params.expiry.to_le_bytes());
     hasher.finalize().into()
 }
 
@@ -1295,6 +1298,14 @@ impl Exchange for LighterTrading {
     }
 }
 
+struct PreparedBatchSubmit<'a> {
+    txs: Vec<(u8, String)>,
+    place_results: Vec<PlaceResult>,
+    reduce_only_flags: &'a [(bool, bool)],
+    cancels: usize,
+    opens_risk: bool,
+}
+
 impl LighterTrading {
     pub fn account_index(&self) -> i64 {
         self.account_index
@@ -1795,19 +1806,19 @@ impl LighterTrading {
 
         let market_id = self.market_id;
         let is_ask = params.side == Side::Sell;
-        let digest = create_order_intent_digest(
-            lane.api_key_index,
+        let digest = create_order_intent_digest(OrderIntentDigestParams {
+            api_key_index: lane.api_key_index,
             market_id,
             client_order_index,
             base_amount,
-            i64::from(price_int),
+            price_int: i64::from(price_int),
             is_ask,
-            ot,
+            order_type: ot,
             tif,
-            params.reduce_only,
-            0u32,
+            reduce_only: params.reduce_only,
+            trigger_price: 0u32,
             expiry,
-        );
+        });
         lane.guard_before_sign(nonce, digest)?;
 
         // Phase 3: Direct FFI call (<100us, no spawn_blocking needed)
@@ -2413,11 +2424,13 @@ impl LighterTrading {
 
         let cancels = txs.len() - place_results.len();
         self.submit_prepared_with_flags(
-            txs,
-            place_results,
-            &reduce_only_flags,
-            cancels,
-            opens_risk,
+            PreparedBatchSubmit {
+                txs,
+                place_results,
+                reduce_only_flags: &reduce_only_flags,
+                cancels,
+                opens_risk,
+            },
             |_, _| std::future::ready(Ok(())),
             |txs| async move {
                 lane.send_tx_batch_with_nonce(
@@ -2450,11 +2463,13 @@ impl LighterTrading {
     {
         let flags = vec![(false, false); place_results.len()];
         self.submit_prepared_with_flags(
-            txs,
-            place_results,
-            &flags,
-            cancels,
-            opens_risk,
+            PreparedBatchSubmit {
+                txs,
+                place_results,
+                reduce_only_flags: &flags,
+                cancels,
+                opens_risk,
+            },
             record,
             send,
         )
@@ -2467,14 +2482,9 @@ impl LighterTrading {
     /// error releases the reservations because nothing left this process.
     /// Once `record` starts, a dropped future or an uncertain send keeps every
     /// create reserved and requires reconciliation, as for a lost send.
-    #[allow(clippy::too_many_arguments)]
     async fn submit_prepared_with_flags<R, RFut, S, SFut>(
         &self,
-        txs: Vec<(u8, String)>,
-        place_results: Vec<PlaceResult>,
-        reduce_only_flags: &[(bool, bool)],
-        cancels: usize,
-        opens_risk: bool,
+        batch: PreparedBatchSubmit<'_>,
         record: R,
         send: S,
     ) -> Result<BatchResult>
@@ -2484,7 +2494,7 @@ impl LighterTrading {
         S: FnOnce(Vec<(u8, String)>) -> SFut,
         SFut: std::future::Future<Output = Result<SendTxBatchResponse>>,
     {
-        if opens_risk {
+        if batch.opens_risk {
             self.ensure_open_risk_allowed()?;
         }
         // Register only after ALL actions have signed successfully. A local signing
@@ -2492,8 +2502,9 @@ impl LighterTrading {
         if let Some(tracker) = &self.order_tracker {
             let (mut ro_buy_reserved, mut ro_sell_reserved) = (0.0_f64, 0.0_f64);
             let (mut ro_buy_passive, mut ro_sell_passive) = (false, false);
-            for (idx, order) in place_results.iter().enumerate() {
-                let (reduce_only, is_passive) = reduce_only_flags
+            for (idx, order) in batch.place_results.iter().enumerate() {
+                let (reduce_only, is_passive) = batch
+                    .reduce_only_flags
                     .get(idx)
                     .copied()
                     .unwrap_or((false, false));
@@ -2521,7 +2532,8 @@ impl LighterTrading {
                     order.size,
                     reduce_only,
                 ) {
-                    for reserved in place_results
+                    for reserved in batch
+                        .place_results
                         .iter()
                         .take_while(|r| r.client_order_index != order.client_order_index)
                     {
@@ -2550,16 +2562,16 @@ impl LighterTrading {
                         ro_sell_passive,
                     )?;
                 }
-                if opens_risk {
+                if batch.opens_risk {
                     self.ensure_open_risk_allowed()?;
-                    for order in &place_results {
+                    for order in &batch.place_results {
                         self.ensure_side_exposure_within_cap(order.side)?;
                     }
                 }
                 Ok(())
             })();
             if let Err(err) = cap_check {
-                for order in &place_results {
+                for order in &batch.place_results {
                     tracker.mark_failed(order.client_order_index);
                 }
                 return Err(err);
@@ -2567,12 +2579,12 @@ impl LighterTrading {
         }
 
         let mut guard = SubmissionGuard::new(self.order_tracker.as_deref());
-        if !place_results.is_empty()
-            && let Err(error) = record(&place_results, cancels).await
+        if !batch.place_results.is_empty()
+            && let Err(error) = record(&batch.place_results, batch.cancels).await
         {
             // Nothing was sent: release the reservations and the guard.
             if let Some(tracker) = &self.order_tracker {
-                for order in &place_results {
+                for order in &batch.place_results {
                     tracker.mark_failed(order.client_order_index);
                 }
             }
@@ -2580,14 +2592,14 @@ impl LighterTrading {
             return Err(error.context("Lighter batch record failed; batch not sent"));
         }
 
-        tracing::info!("Submitting batch of {} mixed actions", txs.len());
-        match send(txs).await {
+        tracing::info!("Submitting batch of {} mixed actions", batch.txs.len());
+        match send(batch.txs).await {
             Ok(resp) => {
                 guard.disarm();
                 let hashes = resp.tx_hash.unwrap_or_default();
                 Ok(BatchResult {
                     tx_hashes: hashes,
-                    place_results,
+                    place_results: batch.place_results,
                 })
             }
             Err(e) => {
@@ -3895,10 +3907,18 @@ mod tests {
         let as_exchange: Arc<dyn Exchange> = Arc::clone(&shared) as Arc<dyn Exchange>;
         as_exchange.set_max_worst_case_position(0.10);
         // Confirming +0.10 flat and trying to buy +0.02 now breaches the tightened 0.10 cap.
+        use crate::types::{OrderCanceledV2Params as CancelV2, ShmPrivateEventV2};
         tracker
-            .apply_event(&crate::types::ShmPrivateEventV2::order_canceled(
-                0, 2, 1, 10, 502, 10, 0.05, 0,
-            ))
+            .apply_event(&ShmPrivateEventV2::order_canceled(CancelV2 {
+                sequence: 0,
+                exchange_id: 2,
+                symbol_id: 1,
+                exchange_order_id: 10,
+                client_order_id: 502,
+                order_index: 10,
+                remaining_size: 0.05,
+                timestamp_ns: 0,
+            }))
             .unwrap();
         assert!(tracker.confirm_cleanup(tracker.reconciliation_epoch(), 0.10));
         let tightened_err = shared
@@ -4601,18 +4621,27 @@ mod tests {
         (url, server)
     }
 
+    fn test_intent_digest(
+        api_key_index: i64,
+        client_order_index: i64,
+        base_amount: i64,
+        price_int: i64,
+    ) -> [u8; 32] {
+        create_order_intent_digest(OrderIntentDigestParams {
+            api_key_index,
+            client_order_index,
+            base_amount,
+            price_int,
+            tif: 2,
+            ..OrderIntentDigestParams::default()
+        })
+    }
+
     #[tokio::test]
     async fn nonce_watchdog_blocks_conflicting_payload_after_uncertain_submission() {
-        let base_digest =
-            create_order_intent_digest(7, 0, 1001, 10_000, 200_000, false, 0, 2, false, 0, 0);
-        assert_ne!(
-            base_digest,
-            create_order_intent_digest(7, 0, 1001, 10_000, 200_001, false, 0, 2, false, 0, 0)
-        );
-        assert_ne!(
-            base_digest,
-            create_order_intent_digest(8, 0, 1001, 10_000, 200_000, false, 0, 2, false, 0, 0)
-        );
+        let base_digest = test_intent_digest(7, 1001, 10_000, 200_000);
+        assert_ne!(base_digest, test_intent_digest(7, 1001, 10_000, 200_001));
+        assert_ne!(base_digest, test_intent_digest(8, 1001, 10_000, 200_000));
         assert_ne!(
             cancel_order_intent_digest(7, 0, 1001),
             cancel_order_intent_digest(7, 0, 1002)
@@ -4693,8 +4722,8 @@ mod tests {
     #[tokio::test]
     async fn nonce_watchdog_allows_exact_idempotent_retry_at_same_nonce() {
         let mut wd = NonceReuseWatchdog::new("maker", 7);
-        let d1 = create_order_intent_digest(7, 0, 42, 1_000, 200_000, false, 0, 2, false, 0, 0);
-        let d2 = create_order_intent_digest(7, 0, 43, 1_000, 200_000, false, 0, 2, false, 0, 0);
+        let d1 = test_intent_digest(7, 42, 1_000, 200_000);
+        let d2 = test_intent_digest(7, 43, 1_000, 200_000);
         wd.guard_before_sign(50, d1).unwrap();
         // Exact same payload at same nonce is permitted for idempotent resend.
         wd.guard_before_sign(50, d1).unwrap();
@@ -5190,7 +5219,7 @@ mod tests {
             .attach_high_water_path(blocked_parent.join("hw.json"))
             .unwrap();
         std::fs::write(&blocked_parent, b"blocker").unwrap();
-        let d = create_order_intent_digest(7, 0, 1, 100, 200, false, 0, 2, false, 0, 0);
+        let d = test_intent_digest(7, 1, 100, 200);
         fail_persist_wd.guard_before_sign(1, d).unwrap();
         assert!(fail_persist_wd.mark_committed(1).is_err());
 
@@ -5203,21 +5232,20 @@ mod tests {
 
         // Record several uncertain (never explicitly committed/released) nonces 10..=14.
         for n in 10..=14 {
-            let d = create_order_intent_digest(7, 0, n, 1_000, 200_000, false, 0, 2, false, 0, 0);
+            let d = test_intent_digest(7, n, 1_000, 200_000);
             wd.guard_before_sign(n, d).unwrap();
         }
         assert_eq!(wd.pending_len(), 5);
 
         // Sign and commit nonce 15 -> high-water advances to 15 and prunes all entries <= 15.
-        let d15 = create_order_intent_digest(7, 0, 15, 1_000, 200_000, false, 0, 2, false, 0, 0);
+        let d15 = test_intent_digest(7, 15, 1_000, 200_000);
         wd.guard_before_sign(15, d15).unwrap();
         wd.mark_committed(15).unwrap();
         assert_eq!(wd.highest_committed_nonce(), Some(15));
         assert_eq!(wd.pending_len(), 0);
         for n in 10..=15 {
             assert!(!wd.has_pending(n));
-            let same_digest =
-                create_order_intent_digest(7, 0, n, 1_000, 200_000, false, 0, 2, false, 0, 0);
+            let same_digest = test_intent_digest(7, n, 1_000, 200_000);
             assert!(
                 wd.guard_before_sign(n, same_digest).is_err(),
                 "pruned nonce {n} <= high-water 15 must still be rejected"
@@ -5225,9 +5253,9 @@ mod tests {
         }
 
         // Entries strictly above next_hw are preserved across commits.
-        let d20 = create_order_intent_digest(7, 0, 20, 1_000, 200_000, false, 0, 2, false, 0, 0);
-        let d22 = create_order_intent_digest(7, 0, 22, 1_000, 200_000, false, 0, 2, false, 0, 0);
-        let d25 = create_order_intent_digest(7, 0, 25, 1_000, 200_000, false, 0, 2, false, 0, 0);
+        let d20 = test_intent_digest(7, 20, 1_000, 200_000);
+        let d22 = test_intent_digest(7, 22, 1_000, 200_000);
+        let d25 = test_intent_digest(7, 25, 1_000, 200_000);
         wd.guard_before_sign(20, d20).unwrap();
         wd.guard_before_sign(22, d22).unwrap();
         wd.guard_before_sign(25, d25).unwrap();
@@ -5244,12 +5272,8 @@ mod tests {
             let uncertain = next;
             let committed = next + 1;
             next += 2;
-            let du = create_order_intent_digest(
-                7, 0, uncertain, 1_000, 200_000, false, 0, 2, false, 0, 0,
-            );
-            let dc = create_order_intent_digest(
-                7, 0, committed, 1_000, 200_000, false, 0, 2, false, 0, 0,
-            );
+            let du = test_intent_digest(7, uncertain, 1_000, 200_000);
+            let dc = test_intent_digest(7, committed, 1_000, 200_000);
             wd.guard_before_sign(uncertain, du).unwrap();
             wd.guard_before_sign(committed, dc).unwrap();
             wd.mark_committed(committed).unwrap();
@@ -5268,7 +5292,7 @@ mod tests {
         wd_mainnet
             .attach_high_water_path(chain_304_file.clone())
             .unwrap();
-        let d = create_order_intent_digest(7, 0, 1, 1_000, 200_000, false, 0, 2, false, 0, 0);
+        let d = test_intent_digest(7, 1, 1_000, 200_000);
         wd_mainnet.guard_before_sign(50, d).unwrap();
         wd_mainnet.mark_committed(50).unwrap();
 
@@ -5399,52 +5423,26 @@ mod tests {
         assert_eq!(robinhood_disk["highest_committed_nonce"], 10);
 
         // Restarting chain 304 still enforces its own high-water = 50 while chain 466324 enforces 10.
-        let mainnet_restarted =
-            LighterTrading::mock_multi_lane_test_client(&url, 10, 7, Some(8), None)
-                .with_test_chain_id(304)
+        for (chain_id, expected_hw) in [(304, 50), (466324, 10)] {
+            let restarted = LighterTrading::mock_multi_lane_test_client(&url, 10, 7, Some(8), None)
+                .with_test_chain_id(chain_id)
                 .with_nonce_high_water_dir(&temp_dir.0)
                 .unwrap();
-        assert_eq!(
-            mainnet_restarted
-                .maker_lane
-                .lock_watchdog()
-                .unwrap()
-                .highest_committed_nonce(),
-            Some(50)
-        );
-        server_maker_nonce.store(50, Ordering::Release);
-        let err_304 = mainnet_restarted
-            .place_order(order.clone())
-            .await
-            .unwrap_err();
-        assert!(
-            err_304
-                .to_string()
-                .contains("regressed or already-committed"),
-            "{err_304}"
-        );
-
-        let robinhood_restarted =
-            LighterTrading::mock_multi_lane_test_client(&url, 10, 7, Some(8), None)
-                .with_test_chain_id(466324)
-                .with_nonce_high_water_dir(&temp_dir.0)
-                .unwrap();
-        assert_eq!(
-            robinhood_restarted
-                .maker_lane
-                .lock_watchdog()
-                .unwrap()
-                .highest_committed_nonce(),
-            Some(10)
-        );
-        server_maker_nonce.store(10, Ordering::Release);
-        let err_466324 = robinhood_restarted.place_order(order).await.unwrap_err();
-        assert!(
-            err_466324
-                .to_string()
-                .contains("regressed or already-committed"),
-            "{err_466324}"
-        );
+            assert_eq!(
+                restarted
+                    .maker_lane
+                    .lock_watchdog()
+                    .unwrap()
+                    .highest_committed_nonce(),
+                Some(expected_hw)
+            );
+            server_maker_nonce.store(expected_hw, Ordering::Release);
+            let err = restarted.place_order(order.clone()).await.unwrap_err();
+            assert!(
+                err.to_string().contains("regressed or already-committed"),
+                "{err}"
+            );
+        }
 
         server.abort();
     }

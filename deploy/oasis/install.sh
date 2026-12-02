@@ -21,7 +21,7 @@ for user in aleph-tx aleph-tx-trader; do
     sudo -n useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin "$user"
   fi
 done
-sudo -n install -d -m 0755 "$root/releases" /etc/aleph-tx
+sudo -n install -d -m 0755 "$root/releases" /etc/aleph-tx /etc/aleph-tx/prereg
 sudo -n mkdir -m 0755 "$dest"
 sudo -n install -d -m 0755 "$dest/bin" "$dest/lib" "$dest/dashboard" "$dest/examples" "$dest/scripts" "$dest/systemd"
 sudo -n install -m 0755 feeder/feeder-app feeder/perp-capture \
@@ -39,7 +39,7 @@ sudo -n chmod -R u=rwX,go=rX "$dest/dashboard"
 printf '{"id":"%s","source_sha256":"%s","base_commit":"%s"}\n' "$release" "$source_sha" "$commit" |
   sudo -n tee "$dest/release.json" >/dev/null
 
-if [[ "${ALEPH_VERIFY_PORTABLE_RPATH:-0}" == "1" || "${ALEPH_PORTABLE_RELEASE:-0}" == "1" ]]; then
+if [[ "${ALEPH_VERIFY_PORTABLE_RPATH:-1}" == "1" || "${ALEPH_PORTABLE_RELEASE:-0}" == "1" ]]; then
   if command -v readelf >/dev/null 2>&1; then
     for bin_name in arcus_xyz_basis entropy_lighter_basis arcus_rh_turnover cross_venue lighter_inventory_mm; do
       rpath_dump=$(readelf -d "$dest/bin/$bin_name" 2>/dev/null || true)

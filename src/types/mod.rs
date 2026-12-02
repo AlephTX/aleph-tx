@@ -2,7 +2,10 @@
 
 pub mod events;
 
-pub use events::{EventType, ShmPrivateEvent, ShmPrivateEventV2};
+pub use events::{
+    EventType, OrderCanceledV2Params, OrderCreatedV2Params, OrderFilledV1Params,
+    OrderFilledV2Params, ShmPrivateEvent, ShmPrivateEventV2,
+};
 
 // Re-export common types from the old types.rs
 use rust_decimal::Decimal;

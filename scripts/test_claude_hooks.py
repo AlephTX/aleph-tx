@@ -24,6 +24,9 @@ if str(SCRIPT_DIR) not in sys.path:
 from aleph_sealed_eval_gateway import (  # noqa: E402
     ALLOWED_EVALUATORS,
     PRODUCTION_LEDGER_PATH,
+    PRODUCTION_LIB_DIR,
+    PRODUCTION_PREREG_DIR,
+    PRODUCTION_RELEASE_JSON,
     PRODUCTION_RUNS_ROOT,
     run_blind_eval_gateway,
 )
@@ -141,6 +144,9 @@ class SealedEvalGatewayTests(unittest.TestCase):
     def test_production_constants_and_allowlist(self) -> None:
         self.assertEqual(PRODUCTION_LEDGER_PATH, Path("/var/lib/aleph-vault/sealed_eval_ledger.jsonl"))
         self.assertEqual(PRODUCTION_RUNS_ROOT, Path("/var/lib/aleph-vault/runs"))
+        self.assertEqual(PRODUCTION_PREREG_DIR, Path("/etc/aleph-tx/prereg"))
+        self.assertEqual(PRODUCTION_RELEASE_JSON, Path("/opt/aleph-tx/current/release.json"))
+        self.assertEqual(PRODUCTION_LIB_DIR, "/opt/aleph-tx/current/lib")
         self.assertEqual(
             ALLOWED_EVALUATORS["cross_venue"],
             ("/opt/aleph-tx/current/bin/cross_venue", "basis-portfolio-replay"),
@@ -253,7 +259,7 @@ class SealedEvalGatewayTests(unittest.TestCase):
                 "'has_pythonpath': 'PYTHONPATH' in os.environ, "
                 "'has_pythonhome': 'PYTHONHOME' in os.environ, "
                 "'has_ld_preload': 'LD_PRELOAD' in os.environ, "
-                "'has_ld_library_path': 'LD_LIBRARY_PATH' in os.environ, "
+                "'ld_library_path': os.environ.get('LD_LIBRARY_PATH'), "
                 "'frames': [{'px': 100}]"
                 "}))"
             )
@@ -302,7 +308,7 @@ class SealedEvalGatewayTests(unittest.TestCase):
             self.assertFalse(verdict["has_pythonpath"])
             self.assertFalse(verdict["has_pythonhome"])
             self.assertFalse(verdict["has_ld_preload"])
-            self.assertFalse(verdict["has_ld_library_path"])
+            self.assertEqual(verdict["ld_library_path"], "/opt/aleph-tx/current/lib")
             self.assertNotIn("frames", verdict)
             self.assertEqual(stat.S_IMODE(ledger.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(runs_root.stat().st_mode), 0o700)
@@ -489,6 +495,7 @@ class SealedEvalGatewayTests(unittest.TestCase):
     def test_setup_aleph_vault_hardening_invariants(self) -> None:
         setup_path = REPO_ROOT / "deploy" / "sealed_holdout" / "setup_aleph_vault.sh"
         text = setup_path.read_text(encoding="utf-8")
+        self.assertIn("/etc/aleph-tx/prereg", text)
         self.assertIn("/usr/local/libexec/aleph-sealed-eval.py", text)
         self.assertIn("install -o root -g root -m 0755", text)
         self.assertIn("/var/lib/aleph-vault", text)
@@ -501,6 +508,150 @@ class SealedEvalGatewayTests(unittest.TestCase):
         nopasswd_idx = text.find("NOPASSWD: ${GATEWAY_WRAPPER}")
         self.assertGreater(env_reset_idx, 0)
         self.assertGreater(nopasswd_idx, env_reset_idx)
+
+    def test_production_mode_validates_release_json_and_prereg_without_git(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            opt_root = root / "opt" / "aleph-tx"
+            current_dir = opt_root / "current"
+            current_dir.mkdir(parents=True)
+            prereg_dir = root / "etc" / "aleph-tx" / "prereg"
+            prereg_dir.mkdir(parents=True)
+
+            manifest = prereg_dir / "w41_prereg.json"
+            manifest.write_text('{"arm":"prod_v1"}\n', encoding="utf-8")
+            manifest.chmod(0o644)
+            sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
+
+            release_json = current_dir / "release.json"
+            release_obj = {
+                "id": "20261203-abcdef012345",
+                "source_sha256": "c" * 64,
+                "base_commit": "deadbeef1234",
+            }
+            release_json.write_text(json.dumps(release_obj) + "\n", encoding="utf-8")
+
+            ledger = root / "vault" / "ledger.jsonl"
+            runs_root = root / "vault" / "runs"
+            probe = [
+                sys.executable,
+                "-c",
+                "import json, os; print(json.dumps({'ld': os.environ.get('LD_LIBRARY_PATH')}))",
+            ]
+
+            with (
+                mock.patch("aleph_sealed_eval_gateway._default_repo_root", return_value=opt_root),
+                mock.patch("aleph_sealed_eval_gateway.PRODUCTION_RELEASE_JSON", release_json),
+                mock.patch("aleph_sealed_eval_gateway.PRODUCTION_PREREG_DIR", prereg_dir),
+                mock.patch(
+                    "aleph_sealed_eval_gateway._verify_git_clean",
+                    side_effect=AssertionError("_verify_git_clean must not run in production mode"),
+                ),
+            ):
+                receipt = run_blind_eval_gateway(
+                    prereg_manifest=Path("w41_prereg.json"),
+                    expected_manifest_sha256=sha,
+                    ledger_path=ledger,
+                    runs_root=runs_root,
+                    eval_command=probe,
+                )
+
+            self.assertEqual(receipt["returncode"], 0)
+            self.assertEqual(receipt["release_id"], "20261203-abcdef012345")
+            self.assertEqual(receipt["release_source_sha256"], "c" * 64)
+            self.assertEqual(receipt["base_commit"], "deadbeef1234")
+            self.assertEqual(receipt["verdict"]["ld"], "/opt/aleph-tx/current/lib")
+
+    def test_production_mode_rejects_bad_release_json_writable_manifest_and_symlink_escape(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside_tmp:
+            root = Path(tmp)
+            prereg_dir = root / "prereg"
+            prereg_dir.mkdir(parents=True)
+            manifest = prereg_dir / "w42.json"
+            manifest.write_text('{"arm":"prod"}\n', encoding="utf-8")
+            manifest.chmod(0o644)
+            sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
+
+            release_json = root / "release.json"
+            ledger = root / "ledger.jsonl"
+            runs_root = root / "runs"
+            noop_eval = [sys.executable, "-c", "print('{}')"]
+
+            # 1. Missing release.json
+            with self.assertRaises(FileNotFoundError):
+                run_blind_eval_gateway(
+                    prereg_manifest=Path("w42.json"),
+                    expected_manifest_sha256=sha,
+                    ledger_path=ledger,
+                    runs_root=runs_root,
+                    eval_command=noop_eval,
+                    release_json_path=release_json,
+                    prereg_dir=prereg_dir,
+                )
+
+            # 2. Malformed or invalid release.json variants
+            bad_payloads = [
+                "{not-json",
+                "[]",
+                json.dumps({"id": "", "source_sha256": "a" * 64, "base_commit": "abcdef1"}),
+                json.dumps({"id": "rel1", "source_sha256": "A" * 64, "base_commit": "abcdef1"}),
+                json.dumps({"id": "rel1", "source_sha256": "a" * 63, "base_commit": "abcdef1"}),
+                json.dumps({"id": "rel1", "source_sha256": "a" * 64, "base_commit": "abc123"}),
+                json.dumps({"id": "rel1", "source_sha256": "a" * 64, "base_commit": "zzzzzzz"}),
+            ]
+            for raw in bad_payloads:
+                release_json.write_text(raw, encoding="utf-8")
+                with self.subTest(raw=raw):
+                    with self.assertRaises(ValueError):
+                        run_blind_eval_gateway(
+                            prereg_manifest=Path("w42.json"),
+                            expected_manifest_sha256=sha,
+                            ledger_path=ledger,
+                            runs_root=runs_root,
+                            eval_command=noop_eval,
+                            release_json_path=release_json,
+                            prereg_dir=prereg_dir,
+                        )
+
+            # Restore valid release.json
+            release_json.write_text(
+                json.dumps({"id": "20261203-0123456789ab", "source_sha256": "d" * 64, "base_commit": "1234567"}),
+                encoding="utf-8",
+            )
+
+            # 3. Group/world-writable prereg manifest rejected
+            for bad_mode in (0o664, 0o646, 0o666):
+                manifest.chmod(bad_mode)
+                with self.subTest(mode=oct(bad_mode)):
+                    with self.assertRaises(PermissionError):
+                        run_blind_eval_gateway(
+                            prereg_manifest=Path("w42.json"),
+                            expected_manifest_sha256=sha,
+                            ledger_path=ledger,
+                            runs_root=runs_root,
+                            eval_command=noop_eval,
+                            release_json_path=release_json,
+                            prereg_dir=prereg_dir,
+                        )
+            manifest.chmod(0o644)
+
+            # 4. Symlink escape outside prereg_dir rejected
+            outside = Path(outside_tmp) / "outside.json"
+            outside.write_text('{"arm":"escape"}\n', encoding="utf-8")
+            outside.chmod(0o644)
+            outside_sha = hashlib.sha256(outside.read_bytes()).hexdigest()
+            escaped = prereg_dir / "escape.json"
+            escaped.symlink_to(outside)
+            with self.assertRaises(ValueError):
+                run_blind_eval_gateway(
+                    prereg_manifest=Path("escape.json"),
+                    expected_manifest_sha256=outside_sha,
+                    ledger_path=ledger,
+                    runs_root=runs_root,
+                    eval_command=noop_eval,
+                    release_json_path=release_json,
+                    prereg_dir=prereg_dir,
+                )
 
 
 if __name__ == "__main__":

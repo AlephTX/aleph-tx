@@ -13,6 +13,7 @@ import argparse
 import html
 import json
 import math
+import os
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -25,6 +26,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from audit_multiple_testing_overfitting import (  # noqa: E402
     cscv_pbo,
     deflated_sharpe_report,
+    expected_max_sharpe,
     min_track_record_length,
     newey_west_t_stat,
     norm_ppf,
@@ -699,6 +701,21 @@ def _summarize_breaker(breaker_payload: Any) -> dict[str, Any] | None:
     }
 
 
+def _parse_positive_int_env(
+    name: str = "ALEPH_MCUM_TRIALS",
+    env: Mapping[str, str] | None = None,
+) -> int | None:
+    src = os.environ if env is None else env
+    raw = (src.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
 def generate_tearsheet(
     payload: Any,
     *,
@@ -712,6 +729,7 @@ def generate_tearsheet(
     bootstrap_block_len: float = 4.0,
     bootstrap_n: int = 2000,
     bootstrap_seed: int = 42,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Generate structured institutional tearsheet dictionary from 10h window results."""
     extracted = _extract_tearsheet_inputs(payload, arm=arm, suite=suite)
@@ -752,18 +770,34 @@ def generate_tearsheet(
             seed=bootstrap_seed,
         )
 
+    env_mcum = _parse_positive_int_env("ALEPH_MCUM_TRIALS", env=env)
+    effective_trials: int | float = max(1, env_mcum, 1) if env_mcum is not None else 1
+
     trials: dict[str, list[float]] = extracted["trials"]
     if trials and len(trials) >= 2 and len(next(iter(trials.values()))) >= 3:
         dsr_rep = deflated_sharpe_report(trials)
+        base_trials = dsr_rep["effective_independent_trials"]
+        effective_trials = (
+            max(base_trials, env_mcum, 1) if env_mcum is not None else max(base_trials, 1)
+        )
+        if float(effective_trials) > float(dsr_rep["effective_independent_trials"]):
+            sharpes = [dsr_rep["trials"][n]["sr"] for n in sorted(dsr_rep["trials"].keys())]
+            sr_thresh_eff = expected_max_sharpe(sharpes, float(effective_trials))
+            dsr_eff = probabilistic_sharpe_ratio(dsr_rep["best_trial_moments"], sr_thresh_eff)
+        else:
+            sr_thresh_eff = dsr_rep["sr_threshold_effective"]
+            dsr_eff = dsr_rep["dsr_effective"]
         dsr_section = {
             "source": "computed_from_trials",
             "best_trial": dsr_rep["best_trial"],
             "num_trials_raw": dsr_rep["num_trials_raw"],
-            "effective_independent_trials": dsr_rep["effective_independent_trials"],
+            "effective_independent_trials": float(effective_trials),
+            "dsr_effective_trials": effective_trials,
+            "m_cum_env_applied": env_mcum,
             "sr_threshold_raw": dsr_rep["sr_threshold_raw"],
-            "sr_threshold_effective": dsr_rep["sr_threshold_effective"],
+            "sr_threshold_effective": sr_thresh_eff,
             "dsr_raw": dsr_rep["dsr_raw"],
-            "dsr_effective": dsr_rep["dsr_effective"],
+            "dsr_effective": dsr_eff,
         }
         t_trials = len(next(iter(trials.values())))
         max_blocks = min(8, (t_trials // 2))
@@ -772,12 +806,21 @@ def generate_tearsheet(
         if max_blocks >= 4:
             cscv_section = cscv_pbo(trials, num_blocks=max_blocks)
     elif isinstance(extracted["precomputed_multiple_testing"], Mapping) and extracted["precomputed_multiple_testing"]:
-        dsr_section = {"source": "precomputed_input", "payload": extracted["precomputed_multiple_testing"]}
+        effective_trials = max(1, env_mcum, 1) if env_mcum is not None else 1
+        dsr_section = {
+            "source": "precomputed_input",
+            "payload": extracted["precomputed_multiple_testing"],
+            "dsr_effective_trials": effective_trials,
+            "m_cum_env_applied": env_mcum,
+        }
     elif psr_zero is not None:
+        effective_trials = max(1, env_mcum, 1) if env_mcum is not None else 1
         dsr_section = {
             "source": "single_trial_fallback",
             "num_trials_raw": 1,
-            "effective_independent_trials": 1.0,
+            "effective_independent_trials": float(effective_trials),
+            "dsr_effective_trials": effective_trials,
+            "m_cum_env_applied": env_mcum,
             "dsr_raw": psr_zero,
             "dsr_effective": psr_zero,
         }
@@ -813,6 +856,12 @@ def generate_tearsheet(
         "underwater_pct": risk["underwater_series"],
         "risk": risk,
         "moments": moments,
+        "summary": {
+            "window_count": t_len,
+            "total_pnl_usd": risk["total_pnl_usd"],
+            "dsr_effective_trials": effective_trials,
+            "m_cum_env_applied": env_mcum,
+        },
         "statistics": {
             "psr_zero": psr_zero,
             "min_trl_95": min_trl_95,

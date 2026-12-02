@@ -59,6 +59,74 @@ fn make_tracker() -> OrderTracker {
     OrderTracker::new()
 }
 
+fn ev_created(
+    seq: u64,
+    ex_id: u64,
+    coid: i64,
+    idx: i64,
+    price: f64,
+    size: f64,
+    is_ask: bool,
+) -> ShmPrivateEventV2 {
+    ShmPrivateEventV2::order_created_with(crate::types::OrderCreatedV2Params {
+        sequence: seq,
+        exchange_id: 2,
+        symbol_id: 1,
+        exchange_order_id: ex_id,
+        client_order_id: coid,
+        order_index: idx,
+        price,
+        size,
+        is_ask,
+        timestamp_ns: 0,
+    })
+}
+
+fn f_ev(
+    seq: u64,
+    ids: (u64, i64, i64),
+    px: f64,
+    sz: f64,
+    rem: f64,
+    ask: bool,
+    tid: u64,
+) -> ShmPrivateEventV2 {
+    ShmPrivateEventV2::order_filled_with(crate::types::OrderFilledV2Params {
+        sequence: seq,
+        exchange_id: 2,
+        symbol_id: 1,
+        exchange_order_id: ids.0,
+        client_order_id: ids.1,
+        order_index: ids.2,
+        fill_price: px,
+        fill_size: sz,
+        remaining_size: rem,
+        fee_paid: 0.0,
+        is_ask: ask,
+        timestamp_ns: 0,
+        trade_id: tid,
+    })
+}
+
+fn ev_canceled(
+    seq: u64,
+    ex_id: u64,
+    coid: i64,
+    idx: i64,
+    remaining_size: f64,
+) -> ShmPrivateEventV2 {
+    ShmPrivateEventV2::order_canceled(crate::types::OrderCanceledV2Params {
+        sequence: seq,
+        exchange_id: 2,
+        symbol_id: 1,
+        exchange_order_id: ex_id,
+        client_order_id: coid,
+        order_index: idx,
+        remaining_size,
+        timestamp_ns: 0,
+    })
+}
+
 #[test]
 fn test_start_tracking_and_exposure() {
     let tracker = make_tracker();
@@ -112,26 +180,11 @@ fn test_batch_order_bilateral_exposure() {
     assert!((tracker.worst_case_short() - (-0.05)).abs() < 1e-10);
 
     // Now simulate: only bid fills
-    let fill_event = ShmPrivateEventV2::order_filled(
-        1,    // sequence
-        2,    // exchange_id (Lighter)
-        1,    // symbol_id (ETH)
-        9001, // exchange_order_id
-        2001, // client_order_id
-        5001, // order_index
-        3000.0, 0.05, 0.0, // remaining = 0 (fully filled)
-        0.01, false, // is_ask = false (buy)
-        0, 7001, // trade_id
-    );
+    let mut fill = f_ev(1, (9001, 2001, 5001), 3000.0, 0.05, 0.0, false, 7001);
+    fill.fee_paid = 0.01;
 
     // First we need to simulate OrderCreated to bind IDs
-    let created_event = ShmPrivateEventV2::order_created(
-        1, // sequence (will be skipped as duplicate, but let's use different)
-        2, 1, 9001, // exchange_order_id
-        2001, // client_order_id
-        5001, // order_index
-        3000.0, 0.05, false, 0,
-    );
+    let created_event = ev_created(1, 9001, 2001, 5001, 3000.0, 0.05, false);
 
     // Reset sequence for test
     tracker.last_sequence.store(0, Ordering::Release);
@@ -139,16 +192,10 @@ fn test_batch_order_bilateral_exposure() {
     let _ = tracker.apply_event(&created_event);
 
     // Also create the ask order
-    let created_ask = ShmPrivateEventV2::order_created(
-        2, 2, 1, 9002, // exchange_order_id
-        2002, // client_order_id
-        5002, // order_index
-        3010.0, 0.05, true, 0,
-    );
+    let created_ask = ev_created(2, 9002, 2002, 5002, 3010.0, 0.05, true);
     let _ = tracker.apply_event(&created_ask);
 
     // Now apply the fill
-    let mut fill = fill_event;
     fill.sequence = 3;
     let _ = tracker.apply_event(&fill);
 
@@ -172,14 +219,13 @@ fn test_order_canceled_removes_exposure() {
     tracker.start_tracking(3001, OrderSide::Buy, 3000.0, 0.1);
 
     // Simulate OrderCreated
-    let created =
-        ShmPrivateEventV2::order_created(1, 2, 1, 8001, 3001, 4001, 3000.0, 0.1, false, 0);
+    let created = ev_created(1, 8001, 3001, 4001, 3000.0, 0.1, false);
     let _ = tracker.apply_event(&created);
 
     assert!((tracker.worst_case_long() - 0.1).abs() < 1e-10);
 
     // Simulate OrderCanceled
-    let canceled = ShmPrivateEventV2::order_canceled(2, 2, 1, 8001, 3001, 4001, 0.1, 0);
+    let canceled = ev_canceled(2, 8001, 3001, 4001, 0.1);
     let _ = tracker.apply_event(&canceled);
 
     // Exposure should be zero
@@ -194,14 +240,12 @@ fn test_partial_fill() {
     tracker.start_tracking(4001, OrderSide::Sell, 3010.0, 0.10);
 
     // OrderCreated
-    let created =
-        ShmPrivateEventV2::order_created(1, 2, 1, 7001, 4001, 6001, 3010.0, 0.10, true, 0);
+    let created = ev_created(1, 7001, 4001, 6001, 3010.0, 0.10, true);
     let _ = tracker.apply_event(&created);
 
     // Partial fill: 0.04 of 0.10
-    let fill = ShmPrivateEventV2::order_filled(
-        2, 2, 1, 7001, 4001, 6001, 3010.0, 0.04, 0.06, 0.005, true, 0, 9001,
-    );
+    let mut fill = f_ev(2, (7001, 4001, 6001), 3010.0, 0.04, 0.06, true, 9001);
+    fill.fee_paid = 0.005;
     let _ = tracker.apply_event(&fill);
 
     // Confirmed position = -0.04
@@ -250,8 +294,7 @@ fn test_mark_pending_cancel_keeps_exposure_until_confirmed() {
     let tracker = make_tracker();
 
     tracker.start_tracking(5501, OrderSide::Buy, 3000.0, 0.05);
-    let created =
-        ShmPrivateEventV2::order_created(1, 2, 1, 8501, 5501, 4501, 3000.0, 0.05, false, 0);
+    let created = ev_created(1, 8501, 5501, 4501, 3000.0, 0.05, false);
     let _ = tracker.apply_event(&created);
 
     tracker.mark_pending_cancel(5501);
@@ -272,19 +315,16 @@ fn test_revert_pending_cancel_restores_open_or_partially_filled_state() {
     let tracker = make_tracker();
 
     tracker.start_tracking(5511, OrderSide::Buy, 3000.0, 0.05);
-    let created =
-        ShmPrivateEventV2::order_created(1, 2, 1, 8511, 5511, 4511, 3000.0, 0.05, false, 0);
+    let created = ev_created(1, 8511, 5511, 4511, 3000.0, 0.05, false);
     let _ = tracker.apply_event(&created);
     tracker.mark_pending_cancel(5511);
     tracker.revert_pending_cancel(5511);
 
     tracker.start_tracking(5512, OrderSide::Sell, 3010.0, 0.10);
-    let created_2 =
-        ShmPrivateEventV2::order_created(2, 2, 1, 8512, 5512, 4512, 3010.0, 0.10, true, 0);
+    let created_2 = ev_created(2, 8512, 5512, 4512, 3010.0, 0.10, true);
     let _ = tracker.apply_event(&created_2);
-    let fill = ShmPrivateEventV2::order_filled(
-        3, 2, 1, 8512, 5512, 4512, 3010.0, 0.04, 0.06, 0.005, true, 0, 9921,
-    );
+    let mut fill = f_ev(3, (8512, 5512, 4512), 3010.0, 0.04, 0.06, true, 9921);
+    fill.fee_paid = 0.005;
     let _ = tracker.apply_event(&fill);
     tracker.mark_pending_cancel(5512);
     tracker.revert_pending_cancel(5512);
@@ -306,21 +346,19 @@ fn test_pending_cancel_partial_fill_then_canceled_preserves_position_and_clears_
     let tracker = make_tracker();
 
     tracker.start_tracking(5551, OrderSide::Sell, 3010.0, 0.10);
-    let created =
-        ShmPrivateEventV2::order_created(1, 2, 1, 8551, 5551, 4551, 3010.0, 0.10, true, 0);
+    let created = ev_created(1, 8551, 5551, 4551, 3010.0, 0.10, true);
     let _ = tracker.apply_event(&created);
 
     tracker.mark_pending_cancel(5551);
 
-    let fill = ShmPrivateEventV2::order_filled(
-        2, 2, 1, 8551, 5551, 4551, 3010.0, 0.04, 0.06, 0.005, true, 0, 9901,
-    );
+    let mut fill = f_ev(2, (8551, 5551, 4551), 3010.0, 0.04, 0.06, true, 9901);
+    fill.fee_paid = 0.005;
     let _ = tracker.apply_event(&fill);
 
     assert!((tracker.confirmed_position() - (-0.04)).abs() < 1e-10);
     assert!((tracker.worst_case_short() - (-0.10)).abs() < 1e-10);
 
-    let canceled = ShmPrivateEventV2::order_canceled(3, 2, 1, 8551, 5551, 4551, 0.06, 0);
+    let canceled = ev_canceled(3, 8551, 5551, 4551, 0.06);
     let _ = tracker.apply_event(&canceled);
 
     assert_eq!(tracker.active_order_count(), 0);
@@ -333,15 +371,13 @@ fn test_pending_cancel_final_fill_moves_order_to_completed_filled() {
     let tracker = make_tracker();
 
     tracker.start_tracking(5552, OrderSide::Buy, 3000.0, 0.05);
-    let created =
-        ShmPrivateEventV2::order_created(1, 2, 1, 8552, 5552, 4552, 3000.0, 0.05, false, 0);
+    let created = ev_created(1, 8552, 5552, 4552, 3000.0, 0.05, false);
     let _ = tracker.apply_event(&created);
 
     tracker.mark_pending_cancel(5552);
 
-    let fill = ShmPrivateEventV2::order_filled(
-        2, 2, 1, 8552, 5552, 4552, 3000.0, 0.05, 0.0, 0.005, false, 0, 9902,
-    );
+    let mut fill = f_ev(2, (8552, 5552, 4552), 3000.0, 0.05, 0.0, false, 9902);
+    fill.fee_paid = 0.005;
     let _ = tracker.apply_event(&fill);
 
     assert_eq!(tracker.active_order_count(), 0);
@@ -387,17 +423,15 @@ fn test_late_fill_after_cancel_updates_confirmed_position_only() {
     let tracker = make_tracker();
 
     tracker.start_tracking(5651, OrderSide::Buy, 3000.0, 0.05);
-    let created =
-        ShmPrivateEventV2::order_created(1, 2, 1, 8651, 5651, 4651, 3000.0, 0.05, false, 0);
+    let created = ev_created(1, 8651, 5651, 4651, 3000.0, 0.05, false);
     let _ = tracker.apply_event(&created);
 
-    let canceled = ShmPrivateEventV2::order_canceled(2, 2, 1, 8651, 5651, 4651, 0.05, 0);
+    let canceled = ev_canceled(2, 8651, 5651, 4651, 0.05);
     let _ = tracker.apply_event(&canceled);
 
-    let late_fill = ShmPrivateEventV2::order_filled(
-        3, 2, 1, 8651, 5651, 4651, 3000.0, 0.01, 0.0, 0.001, false, 0, 9911,
-    );
-    let _ = tracker.apply_event(&late_fill);
+    let mut late = f_ev(3, (8651, 5651, 4651), 3000.0, 0.01, 0.0, false, 9911);
+    late.fee_paid = 0.001;
+    let _ = tracker.apply_event(&late);
 
     assert_eq!(tracker.active_order_count(), 0);
     assert!((tracker.confirmed_position() - 0.01).abs() < 1e-10);
@@ -415,9 +449,8 @@ fn test_late_fill_after_cancel_updates_confirmed_position_only() {
 fn test_counterparty_fill_without_client_id_is_ignored() {
     let tracker = make_tracker();
 
-    let fill = ShmPrivateEventV2::order_filled(
-        1, 2, 1, 999001, 0, 0, 3000.0, 0.02, 0.0, 0.001, true, 0, 19901,
-    );
+    let mut fill = f_ev(1, (999001, 0, 0), 3000.0, 0.02, 0.0, true, 19901);
+    fill.fee_paid = 0.001;
     let _ = tracker.apply_event(&fill);
 
     assert_eq!(tracker.active_order_count(), 0);
@@ -432,15 +465,12 @@ fn test_duplicate_fill_dedup() {
 
     tracker.start_tracking(6001, OrderSide::Buy, 3000.0, 0.10);
 
-    let created =
-        ShmPrivateEventV2::order_created(1, 2, 1, 6601, 6001, 6501, 3000.0, 0.10, false, 0);
+    let created = ev_created(1, 6601, 6001, 6501, 3000.0, 0.10, false);
     let _ = tracker.apply_event(&created);
 
     // First fill
-    let fill1 = ShmPrivateEventV2::order_filled(
-        2, 2, 1, 6601, 6001, 6501, 3000.0, 0.05, 0.05, 0.005, false, 0,
-        8801, // trade_id = 8801
-    );
+    let mut fill1 = f_ev(2, (6601, 6001, 6501), 3000.0, 0.05, 0.05, false, 8801);
+    fill1.fee_paid = 0.005;
     let _ = tracker.apply_event(&fill1);
 
     assert!((tracker.confirmed_position() - 0.05).abs() < 1e-10);
@@ -460,13 +490,11 @@ fn test_duplicate_terminal_fill_without_trade_id_is_ignored() {
 
     tracker.start_tracking(6002, OrderSide::Buy, 3000.0, 0.10);
 
-    let created =
-        ShmPrivateEventV2::order_created(1, 2, 1, 6602, 6002, 6502, 3000.0, 0.10, false, 0);
+    let created = ev_created(1, 6602, 6002, 6502, 3000.0, 0.10, false);
     let _ = tracker.apply_event(&created);
 
-    let fill = ShmPrivateEventV2::order_filled(
-        2, 2, 1, 6602, 6002, 6502, 3000.0, 0.10, 0.0, 0.005, false, 0, 0,
-    );
+    let mut fill = f_ev(2, (6602, 6002, 6502), 3000.0, 0.10, 0.0, false, 0);
+    fill.fee_paid = 0.005;
     let _ = tracker.apply_event(&fill);
 
     assert!((tracker.confirmed_position() - 0.10).abs() < 1e-10);
@@ -484,14 +512,12 @@ fn test_zero_remaining_fill_does_not_complete_until_original_size_is_reached() {
 
     tracker.start_tracking(6003, OrderSide::Sell, 3005.0, 0.0156);
 
-    let created =
-        ShmPrivateEventV2::order_created(1, 2, 1, 6603, 6003, 6503, 3005.0, 0.0156, true, 0);
+    let created = ev_created(1, 6603, 6003, 6503, 3005.0, 0.0156, true);
     let _ = tracker.apply_event(&created);
 
-    let premature_terminal = ShmPrivateEventV2::order_filled(
-        2, 2, 1, 6603, 6003, 6503, 3005.0, 0.0111, 0.0, 0.001, true, 0, 8803,
-    );
-    let _ = tracker.apply_event(&premature_terminal);
+    let mut ev = f_ev(2, (6603, 6003, 6503), 3005.0, 0.0111, 0.0, true, 8803);
+    ev.fee_paid = 0.001;
+    let _ = tracker.apply_event(&ev);
 
     assert_eq!(tracker.active_order_count(), 1);
     assert!((tracker.confirmed_position() - (-0.0111)).abs() < 1e-10);
@@ -507,10 +533,9 @@ fn test_zero_remaining_fill_does_not_complete_until_original_size_is_reached() {
         assert!((active.remaining_size() - 0.0045).abs() < 1e-10);
     }
 
-    let final_fill = ShmPrivateEventV2::order_filled(
-        3, 2, 1, 6603, 6003, 6503, 3005.0, 0.0045, 0.0, 0.001, true, 0, 8804,
-    );
-    let _ = tracker.apply_event(&final_fill);
+    let mut fin = f_ev(3, (6603, 6003, 6503), 3005.0, 0.0045, 0.0, true, 8804);
+    fin.fee_paid = 0.001;
+    let _ = tracker.apply_event(&fin);
 
     assert_eq!(tracker.active_order_count(), 0);
     assert!((tracker.confirmed_position() - (-0.0156)).abs() < 1e-8);
@@ -523,15 +548,13 @@ fn test_duplicate_order_created_does_not_auto_register_or_double_exposure() {
 
     tracker.start_tracking(6101, OrderSide::Buy, 3000.0, 0.10);
 
-    let created =
-        ShmPrivateEventV2::order_created(1, 2, 1, 6701, 6101, 6601, 3000.0, 0.10, false, 0);
+    let created = ev_created(1, 6701, 6101, 6601, 3000.0, 0.10, false);
     let _ = tracker.apply_event(&created);
 
     assert_eq!(tracker.active_order_count(), 1);
     assert!((tracker.worst_case_long() - 0.10).abs() < 1e-10);
 
-    let duplicate_created =
-        ShmPrivateEventV2::order_created(2, 2, 1, 6701, 6101, 6601, 3000.0, 0.10, false, 0);
+    let duplicate_created = ev_created(2, 6701, 6101, 6601, 3000.0, 0.10, false);
     let _ = tracker.apply_event(&duplicate_created);
 
     assert_eq!(tracker.active_order_count(), 1);
@@ -555,13 +578,11 @@ fn effective_position_matches_locked_exposure_after_duplicate_open_events() {
 
     tracker.start_tracking(6102, OrderSide::Sell, 3001.0, 0.10);
 
-    let created =
-        ShmPrivateEventV2::order_created(1, 2, 1, 6702, 6102, 6602, 3001.0, 0.10, true, 0);
+    let created = ev_created(1, 6702, 6102, 6602, 3001.0, 0.10, true);
     let _ = tracker.apply_event(&created);
 
     for seq in 2..=5 {
-        let duplicate =
-            ShmPrivateEventV2::order_created(seq, 2, 1, 6702, 6102, 6602, 3001.0, 0.10, true, 0);
+        let duplicate = ev_created(seq, 6702, 6102, 6602, 3001.0, 0.10, true);
         let _ = tracker.apply_event(&duplicate);
     }
 
@@ -582,7 +603,7 @@ fn test_cancel_without_open_ack_falls_back_to_client_order_id() {
 
     tracker.start_tracking(6201, OrderSide::Buy, 3000.0, 0.10);
 
-    let canceled = ShmPrivateEventV2::order_canceled(1, 2, 1, 6801, 6201, 0, 0.10, 0);
+    let canceled = ev_canceled(1, 6801, 6201, 0, 0.10);
     let _ = tracker.apply_event(&canceled);
 
     assert_eq!(tracker.active_order_count(), 0);
@@ -604,10 +625,8 @@ async fn test_reconcile_absent_open_order_preserves_exposure_and_requests_cleanu
     tracker.start_tracking(7001, OrderSide::Buy, 3000.0, 0.05);
     tracker.start_tracking(7002, OrderSide::Sell, 3010.0, 0.04);
 
-    let created_bid =
-        ShmPrivateEventV2::order_created(1, 2, 1, 9701, 7001, 7101, 3000.0, 0.05, false, 0);
-    let created_ask =
-        ShmPrivateEventV2::order_created(2, 2, 1, 9702, 7002, 7102, 3010.0, 0.04, true, 0);
+    let created_bid = ev_created(1, 9701, 7001, 7101, 3000.0, 0.05, false);
+    let created_ask = ev_created(2, 9702, 7002, 7102, 3010.0, 0.04, true);
     let _ = tracker.apply_event(&created_bid);
     let _ = tracker.apply_event(&created_ask);
 
@@ -693,8 +712,7 @@ async fn test_reconcile_with_exchange_rebinds_pending_create_and_reverts_stuck_p
     tracker.start_tracking(8201, OrderSide::Buy, 3000.0, 0.05);
     tracker.start_tracking(8202, OrderSide::Sell, 3010.0, 0.04);
 
-    let created =
-        ShmPrivateEventV2::order_created(1, 2, 1, 9822, 8202, 7202, 3010.0, 0.04, true, 0);
+    let created = ev_created(1, 9822, 8202, 7202, 3010.0, 0.04, true);
     let _ = tracker.apply_event(&created);
     tracker.mark_pending_cancel(8202);
 
@@ -753,8 +771,7 @@ async fn test_reconcile_with_exchange_rebinds_pending_create_and_reverts_stuck_p
 fn test_startup_grace_ignores_untracked_open_events() {
     let tracker = make_tracker();
 
-    let created =
-        ShmPrivateEventV2::order_created(1, 2, 1, 990001, 880001, 770001, 3000.0, 0.05, false, 0);
+    let created = ev_created(1, 990001, 880001, 770001, 3000.0, 0.05, false);
     let _ = tracker.apply_event(&created);
 
     assert_eq!(tracker.active_order_count(), 0);
@@ -783,8 +800,7 @@ fn invalid_inputs_do_not_poison_positions_or_sequence() {
     tracker.force_sync_position(0.5);
     tracker.force_sync_position(f64::INFINITY);
     assert_eq!(tracker.confirmed_position(), 0.5);
-    let mut event =
-        ShmPrivateEventV2::order_filled(0, 2, 1, 10, 1, 10, 100.0, f64::NAN, 0.0, 0.0, false, 0, 1);
+    let mut event = f_ev(0, (10, 1, 10), 100.0, f64::NAN, 0.0, false, 1);
     assert!(tracker.apply_event(&event).is_err());
     assert_eq!(tracker.last_sequence.load(Ordering::Acquire), -1);
     event.fill_size = 0.1;
@@ -798,9 +814,7 @@ fn ws_acknowledgment_wins_over_late_http_failure() {
     let tracker = make_tracker();
     tracker.start_tracking(1, OrderSide::Buy, 100.0, 0.5);
     tracker
-        .apply_event(&ShmPrivateEventV2::order_created(
-            0, 2, 1, 10, 1, 10, 100.0, 0.5, false, 0,
-        ))
+        .apply_event(&ev_created(0, 10, 1, 10, 100.0, 0.5, false))
         .unwrap();
     tracker.mark_failed(1);
     assert_eq!(tracker.active_order_count(), 1);
@@ -812,17 +826,13 @@ fn late_fill_without_client_id_is_accounted_and_deduplicated() {
     let tracker = make_tracker();
     tracker.start_tracking(1, OrderSide::Buy, 100.0, 0.5);
     tracker
-        .apply_event(&ShmPrivateEventV2::order_created(
-            0, 2, 1, 10, 1, 10, 100.0, 0.5, false, 0,
-        ))
+        .apply_event(&ev_created(0, 10, 1, 10, 100.0, 0.5, false))
         .unwrap();
     tracker
-        .apply_event(&ShmPrivateEventV2::order_canceled(
-            1, 2, 1, 10, 1, 10, 0.5, 0,
-        ))
+        .apply_event(&ev_canceled(1, 10, 1, 10, 0.5))
         .unwrap();
-    let mut event =
-        ShmPrivateEventV2::order_filled(2, 2, 1, 10, 0, 10, 100.0, 0.1, 0.0, 0.02, false, 0, 99);
+    let mut event = f_ev(2, (10, 0, 10), 100.0, 0.1, 0.0, false, 99);
+    event.fee_paid = 0.02;
     tracker.apply_event(&event).unwrap();
     event.sequence += 1;
     tracker.apply_event(&event).unwrap();
@@ -837,8 +847,8 @@ fn late_fill_without_client_id_is_accounted_and_deduplicated() {
 #[test]
 fn untracked_owned_fill_is_deduplicated_and_keeps_remaining_risk() {
     let tracker = make_tracker();
-    let mut event =
-        ShmPrivateEventV2::order_filled(0, 2, 1, 10, 1, 10, 100.0, 0.1, 0.4, 0.02, false, 0, 99);
+    let mut event = f_ev(0, (10, 1, 10), 100.0, 0.1, 0.4, false, 99);
+    event.fee_paid = 0.02;
     tracker.apply_event(&event).unwrap();
     event.sequence += 1;
     tracker.apply_event(&event).unwrap();
@@ -853,16 +863,13 @@ fn fill_preserves_pending_cancel_and_atomic_exposure_drains_exactly() {
     let tracker = make_tracker();
     tracker.start_tracking(1, OrderSide::Buy, 100.0, 0.0156);
     tracker.mark_pending_cancel(1);
-    let first =
-        ShmPrivateEventV2::order_filled(0, 2, 1, 10, 1, 10, 100.0, 0.0111, 0.0, 0.0, false, 0, 99);
+    let first = f_ev(0, (10, 1, 10), 100.0, 0.0111, 0.0, false, 99);
     tracker.apply_event(&first).unwrap();
     assert_eq!(
         tracker.state.read().active_orders[&1].lifecycle,
         OrderLifecycle::PendingCancel
     );
-    let last = ShmPrivateEventV2::order_filled(
-        1, 2, 1, 10, 1, 10, 100.0, 0.0045, 0.001, 0.0, false, 0, 100,
-    );
+    let last = f_ev(1, (10, 1, 10), 100.0, 0.0045, 0.001, false, 100);
     tracker.apply_event(&last).unwrap();
     assert_eq!(tracker.pending_buy_exposure.load(Ordering::Acquire), 0);
     assert_eq!(tracker.active_order_count(), 0);
@@ -945,9 +952,7 @@ async fn stale_rest_response_cannot_cancel_orders_updated_during_request() {
     });
     exchange.started.notified().await;
     tracker
-        .apply_event(&ShmPrivateEventV2::order_created(
-            0, 2, 1, 10, 1, 10, 100.0, 0.5, false, 0,
-        ))
+        .apply_event(&ev_created(0, 10, 1, 10, 100.0, 0.5, false))
         .unwrap();
     exchange.release.notify_one();
     assert_eq!(worker.await.unwrap().unwrap(), 0);
@@ -959,15 +964,11 @@ async fn stale_rest_response_cannot_cancel_orders_updated_during_request() {
 fn event_gap_latches_reconciliation_until_explicit_cleanup() {
     let tracker = make_tracker();
     tracker
-        .apply_event(&ShmPrivateEventV2::order_filled(
-            0, 2, 1, 10, 1, 10, 100.0, 0.1, 0.0, 0.0, false, 0, 99,
-        ))
+        .apply_event(&f_ev(0, (10, 1, 10), 100.0, 0.1, 0.0, false, 99))
         .unwrap();
     assert!(!tracker.needs_reconciliation());
     tracker
-        .apply_event(&ShmPrivateEventV2::order_filled(
-            2, 2, 1, 11, 2, 11, 100.0, 0.2, 0.0, 0.0, false, 0, 100,
-        ))
+        .apply_event(&f_ev(2, (11, 2, 11), 100.0, 0.2, 0.0, false, 100))
         .unwrap();
     assert!(tracker.needs_reconciliation());
     tracker.clear_reconciliation_required();
@@ -980,8 +981,8 @@ fn event_gap_latches_reconciliation_until_explicit_cleanup() {
 #[test]
 fn lifetime_fill_statistics_survive_completed_order_gc() {
     let tracker = make_tracker();
-    let fill =
-        ShmPrivateEventV2::order_filled(0, 2, 1, 10, 1, 10, 100.0, 0.1, 0.0, -0.01, false, 0, 99);
+    let mut fill = f_ev(0, (10, 1, 10), 100.0, 0.1, 0.0, false, 99);
+    fill.fee_paid = -0.01;
     tracker.apply_event(&fill).unwrap();
     assert_eq!(tracker.total_fill_stats(), (1, -0.01));
     tracker.gc_completed_orders(Duration::ZERO);
@@ -1019,9 +1020,7 @@ fn cleanup_commit_is_atomic_and_preserves_risk_when_epoch_changed() {
     assert!(!tracker.confirm_cleanup(tracker.reconciliation_epoch(), 0.01));
     assert_eq!(tracker.worst_case_long(), 0.5);
     tracker
-        .apply_event(&ShmPrivateEventV2::order_canceled(
-            0, 2, 1, 10, 1, 10, 0.5, 0,
-        ))
+        .apply_event(&ev_canceled(0, 10, 1, 10, 0.5))
         .unwrap();
     assert!(tracker.confirm_cleanup(tracker.reconciliation_epoch(), 0.01));
     assert_eq!(tracker.active_order_count(), 0);
@@ -1042,8 +1041,8 @@ fn late_fills_cannot_change_the_rebased_position_even_after_order_gc() {
     let tracker = make_tracker();
     assert!(tracker.start_tracking(1, OrderSide::Buy, 100.0, 0.1));
     assert!(tracker.confirm_recovered_flat(tracker.reconciliation_epoch(), &BTreeSet::from([1])));
-    let mut late =
-        ShmPrivateEventV2::order_filled(0, 2, 1, 10, 1, 10, 100.0, 0.1, 0.0, -0.01, false, 0, 99);
+    let mut late = f_ev(0, (10, 1, 10), 100.0, 0.1, 0.0, false, 99);
+    late.fee_paid = -0.01;
     tracker.apply_event(&late).unwrap();
     assert_eq!(tracker.confirmed_position(), 0.0);
     assert_eq!(tracker.total_fill_stats(), (0, 0.0));
@@ -1066,8 +1065,8 @@ fn late_fills_cannot_change_the_rebased_position_even_after_order_gc() {
 
     // A current order still credits each fill exactly once, even before ACK.
     assert!(tracker.start_tracking(2, OrderSide::Buy, 100.0, 0.1));
-    let mut fill =
-        ShmPrivateEventV2::order_filled(2, 2, 1, 20, 2, 20, 100.0, 0.1, 0.0, -0.01, false, 0, 100);
+    let mut fill = f_ev(2, (20, 2, 20), 100.0, 0.1, 0.0, false, 100);
+    fill.fee_paid = -0.01;
     tracker.apply_event(&fill).unwrap();
     fill.sequence = 3;
     tracker.apply_event(&fill).unwrap();
@@ -1082,10 +1081,9 @@ fn recent_fill_ring_exposes_side_price_and_sequence() {
     assert!(tracker.fill_at(0).is_none());
     assert!(tracker.fill_at(1).is_none());
     tracker.start_tracking(41, OrderSide::Sell, 2500.0, 0.02);
-    let created = ShmPrivateEventV2::order_created(1, 2, 1, 777, 41, 5, 2500.0, 0.02, true, 0);
+    let created = ev_created(1, 777, 41, 5, 2500.0, 0.02, true);
     tracker.apply_event(&created).unwrap();
-    let fill =
-        ShmPrivateEventV2::order_filled(2, 2, 1, 777, 41, 5, 2500.5, 0.02, 0.0, 0.0, true, 0, 9901);
+    let fill = f_ev(2, (777, 41, 5), 2500.5, 0.02, 0.0, true, 9901);
     tracker.apply_event(&fill).unwrap();
     let print = tracker.fill_at(1).expect("first fill retained");
     assert_eq!(print.sequence, 1);
@@ -1139,8 +1137,7 @@ fn late_order_created_after_mark_failed_reserves_exposure_and_requires_reconcili
     assert!(!tracker.needs_reconciliation());
     assert!((tracker.worst_case_long() - 0.0).abs() < 1e-10);
 
-    let late_created =
-        ShmPrivateEventV2::order_created(1, 2, 1, 9841, 8401, 555, 3000.0, 0.05, false, 0);
+    let late_created = ev_created(1, 9841, 8401, 555, 3000.0, 0.05, false);
     tracker.apply_event(&late_created).unwrap();
     assert!(tracker.needs_reconciliation());
     assert_eq!(tracker.active_order_count(), 1);

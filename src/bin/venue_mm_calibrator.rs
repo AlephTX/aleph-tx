@@ -134,137 +134,52 @@ fn parse_cli(args: &[String]) -> Result<CliCommand> {
     let mut confirm = false;
     let mut overrides = StrategyOverrides::default();
 
+    let next_val = |idx: &mut usize, flag: &str| -> Result<String> {
+        *idx += 1;
+        args.get(*idx)
+            .cloned()
+            .with_context(|| format!("{flag} needs value"))
+    };
     let mut i = 1;
     while i < args.len() {
-        match args[i].as_str() {
+        let arg = args[i].as_str();
+        match arg {
             "--probe-public" => mode = Some("probe"),
             "--shadow" => mode = Some("shadow"),
             "--flatten-only" => mode = Some("flatten"),
             "--calibrate" => mode = Some("calibrate"),
             "--confirm-live-calibration" => confirm = true,
             "--no-lead-validation" => overrides.no_lead_validation = true,
-            "--venue" => {
-                i += 1;
-                venue = Some(VenueKind::parse(
-                    args.get(i).context("--venue needs value")?,
-                )?);
-            }
-            "--symbol" => {
-                i += 1;
-                symbol = Some(args.get(i).context("--symbol needs value")?.clone());
-            }
-            "--env" => {
-                i += 1;
-                env_path = Some(PathBuf::from(args.get(i).context("--env needs value")?));
-            }
-            "--duration-secs" => {
-                i += 1;
-                duration_secs = args
-                    .get(i)
-                    .context("--duration-secs needs value")?
-                    .parse()?;
-            }
-            "--samples" => {
-                i += 1;
-                samples = args.get(i).context("--samples needs value")?.parse()?;
-            }
-            "--quote-usd" => {
-                i += 1;
-                quote_usd = args.get(i).context("--quote-usd needs value")?.parse()?;
-            }
-            "--max-pos-usd" => {
-                i += 1;
-                max_pos_usd = args.get(i).context("--max-pos-usd needs value")?.parse()?;
-            }
-            "--max-loss-usd" => {
-                i += 1;
-                max_loss_usd = args.get(i).context("--max-loss-usd needs value")?.parse()?;
-            }
-            "--output" => {
-                i += 1;
-                output = Some(PathBuf::from(args.get(i).context("--output needs value")?));
-            }
-            "--profile" => {
-                i += 1;
-                overrides.profile = Some(args.get(i).context("--profile needs value")?.clone());
-            }
+            "--venue" => venue = Some(VenueKind::parse(&next_val(&mut i, arg)?)?),
+            "--symbol" => symbol = Some(next_val(&mut i, arg)?),
+            "--env" => env_path = Some(PathBuf::from(next_val(&mut i, arg)?)),
+            "--duration-secs" => duration_secs = next_val(&mut i, arg)?.parse()?,
+            "--samples" => samples = next_val(&mut i, arg)?.parse()?,
+            "--quote-usd" => quote_usd = next_val(&mut i, arg)?.parse()?,
+            "--max-pos-usd" => max_pos_usd = next_val(&mut i, arg)?.parse()?,
+            "--max-loss-usd" => max_loss_usd = next_val(&mut i, arg)?.parse()?,
+            "--output" => output = Some(PathBuf::from(next_val(&mut i, arg)?)),
+            "--profile" => overrides.profile = Some(next_val(&mut i, arg)?),
             "--keep-queue-ticks" => {
-                i += 1;
-                overrides.keep_queue_ticks = Some(
-                    args.get(i)
-                        .context("--keep-queue-ticks needs value")?
-                        .parse()?,
-                );
+                overrides.keep_queue_ticks = Some(next_val(&mut i, arg)?.parse()?)
             }
             "--penny-min-ticks" => {
-                i += 1;
-                overrides.penny_min_ticks = Some(
-                    args.get(i)
-                        .context("--penny-min-ticks needs value")?
-                        .parse()?,
-                );
+                overrides.penny_min_ticks = Some(next_val(&mut i, arg)?.parse()?)
             }
             "--lead-cancel-bps" => {
-                i += 1;
-                overrides.lead_cancel_bps = Some(
-                    args.get(i)
-                        .context("--lead-cancel-bps needs value")?
-                        .parse()?,
-                );
+                overrides.lead_cancel_bps = Some(next_val(&mut i, arg)?.parse()?)
             }
-            "--min-edge-bps" => {
-                i += 1;
-                overrides.min_edge_bps =
-                    Some(args.get(i).context("--min-edge-bps needs value")?.parse()?);
-            }
-            "--max-hold-secs" => {
-                i += 1;
-                overrides.max_hold_secs = Some(
-                    args.get(i)
-                        .context("--max-hold-secs needs value")?
-                        .parse()?,
-                );
-            }
-            "--shm-symbol-id" => {
-                i += 1;
-                overrides.shm_symbol_id = Some(
-                    args.get(i)
-                        .context("--shm-symbol-id needs value")?
-                        .parse()?,
-                );
-            }
-            "--obi-entry-veto" => {
-                i += 1;
-                overrides.obi_entry_veto = Some(
-                    args.get(i)
-                        .context("--obi-entry-veto needs value")?
-                        .parse()?,
-                );
-            }
+            "--min-edge-bps" => overrides.min_edge_bps = Some(next_val(&mut i, arg)?.parse()?),
+            "--max-hold-secs" => overrides.max_hold_secs = Some(next_val(&mut i, arg)?.parse()?),
+            "--shm-symbol-id" => overrides.shm_symbol_id = Some(next_val(&mut i, arg)?.parse()?),
+            "--obi-entry-veto" => overrides.obi_entry_veto = Some(next_val(&mut i, arg)?.parse()?),
             "--lead-min-samples" => {
-                i += 1;
-                overrides.lead_min_samples = Some(
-                    args.get(i)
-                        .context("--lead-min-samples needs value")?
-                        .parse()?,
-                );
+                overrides.lead_min_samples = Some(next_val(&mut i, arg)?.parse()?)
             }
             "--alo-flight-sigma-bps" => {
-                i += 1;
-                overrides.alo_flight_sigma_bps = Some(
-                    args.get(i)
-                        .context("--alo-flight-sigma-bps needs value")?
-                        .parse()?,
-                );
+                overrides.alo_flight_sigma_bps = Some(next_val(&mut i, arg)?.parse()?)
             }
-            "--alo-flight-obi" => {
-                i += 1;
-                overrides.alo_flight_obi = Some(
-                    args.get(i)
-                        .context("--alo-flight-obi needs value")?
-                        .parse()?,
-                );
-            }
+            "--alo-flight-obi" => overrides.alo_flight_obi = Some(next_val(&mut i, arg)?.parse()?),
             other => bail!("unknown argument '{other}'"),
         }
         i += 1;
@@ -316,8 +231,7 @@ fn parse_cli(args: &[String]) -> Result<CliCommand> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_config_with_profile(
+struct ConfigProfileParams<'a> {
     venue: VenueKind,
     tick_size: f64,
     lot_size: f64,
@@ -326,8 +240,23 @@ fn build_config_with_profile(
     quote_usd: f64,
     max_pos_usd: f64,
     max_loss_usd: f64,
-    overrides: &StrategyOverrides,
+    overrides: &'a StrategyOverrides,
+}
+
+fn build_config_with_profile(
+    params: ConfigProfileParams<'_>,
 ) -> Result<(&'static str, QueuePriorityMmConfig)> {
+    let ConfigProfileParams {
+        venue,
+        tick_size,
+        lot_size,
+        min_notional,
+        maker_fee_override,
+        quote_usd,
+        max_pos_usd,
+        max_loss_usd,
+        overrides,
+    } = params;
     let profile = match overrides
         .profile
         .as_deref()
@@ -498,6 +427,30 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+fn build_probe_sample(
+    venue: &'static str,
+    symbol: &str,
+    rtts: &mut [f64],
+    spread_bps: Option<f64>,
+    l1_bid_usd: Option<f64>,
+    l1_ask_usd: Option<f64>,
+    shm_present: bool,
+) -> ProbeSample {
+    rtts.sort_by(|a, b| a.total_cmp(b));
+    let r2 = |x: f64| (x * 100.0).round() / 100.0;
+    ProbeSample {
+        venue,
+        symbol: symbol.to_owned(),
+        rtt_ms_min: r2(rtts.first().copied().unwrap_or(0.0)),
+        rtt_ms_p50: r2(percentile(rtts, 0.50)),
+        rtt_ms_p95: r2(percentile(rtts, 0.95)),
+        spread_bps,
+        l1_bid_usd,
+        l1_ask_usd,
+        shm_present,
+    }
+}
+
 async fn run_probe_public(samples: usize) -> Result<()> {
     let arc_info = ArcusInfo::new(ArcusNetwork::Mainnet)?;
     let hl_info = HyperliquidInfo::new(HlNetwork::Mainnet)?;
@@ -505,9 +458,7 @@ async fn run_probe_public(samples: usize) -> Result<()> {
     let mut report = Vec::new();
     for sym in ["NVDA-USD", "SNDK-USD", "ANT-USD"] {
         let mut rtts = Vec::new();
-        let mut last_sp = None;
-        let mut last_b = None;
-        let mut last_a = None;
+        let (mut last_sp, mut last_b, mut last_a) = (None, None, None);
         for _ in 0..samples {
             let t0 = Instant::now();
             if let Ok(book) = arc_info.bbo(sym).await {
@@ -526,28 +477,17 @@ async fn run_probe_public(samples: usize) -> Result<()> {
                 }
             }
         }
-        rtts.sort_by(|a, b| a.total_cmp(b));
         let shm_ok = open_shm_feed(sym, None, EXCHANGE_ARCUS, EXCHANGE_ENTROPY)
             .and_then(|mut f| f.read_exchange_fast(EXCHANGE_ARCUS))
             .is_some();
-        report.push(ProbeSample {
-            venue: "arcus",
-            symbol: sym.to_owned(),
-            rtt_ms_min: (rtts.first().copied().unwrap_or(0.0) * 100.0).round() / 100.0,
-            rtt_ms_p50: (percentile(&rtts, 0.50) * 100.0).round() / 100.0,
-            rtt_ms_p95: (percentile(&rtts, 0.95) * 100.0).round() / 100.0,
-            spread_bps: last_sp,
-            l1_bid_usd: last_b,
-            l1_ask_usd: last_a,
-            shm_present: shm_ok,
-        });
+        report.push(build_probe_sample(
+            "arcus", sym, &mut rtts, last_sp, last_b, last_a, shm_ok,
+        ));
     }
 
     for coin in ["io:NVDA", "io:SNDK", "io:DRAM", "io:ANTH"] {
         let mut rtts = Vec::new();
-        let mut last_sp = None;
-        let mut last_b = None;
-        let mut last_a = None;
+        let (mut last_sp, mut last_b, mut last_a) = (None, None, None);
         for _ in 0..samples {
             let t0 = Instant::now();
             if let Ok(book) = hl_info.l2_book(coin).await {
@@ -564,45 +504,39 @@ async fn run_probe_public(samples: usize) -> Result<()> {
                 }
             }
         }
-        rtts.sort_by(|a, b| a.total_cmp(b));
         let shm_ok = open_shm_feed(coin, None, EXCHANGE_ENTROPY, EXCHANGE_ARCUS)
             .and_then(|mut f| f.read_exchange_fast(EXCHANGE_ENTROPY))
             .is_some();
-        report.push(ProbeSample {
-            venue: "entropy",
-            symbol: coin.to_owned(),
-            rtt_ms_min: (rtts.first().copied().unwrap_or(0.0) * 100.0).round() / 100.0,
-            rtt_ms_p50: (percentile(&rtts, 0.50) * 100.0).round() / 100.0,
-            rtt_ms_p95: (percentile(&rtts, 0.95) * 100.0).round() / 100.0,
-            spread_bps: last_sp,
-            l1_bid_usd: last_b,
-            l1_ask_usd: last_a,
-            shm_present: shm_ok,
-        });
+        report.push(build_probe_sample(
+            "entropy", coin, &mut rtts, last_sp, last_b, last_a, shm_ok,
+        ));
     }
 
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn fetch_book_and_refs(
+struct BookFetchCtx<'a> {
     venue: VenueKind,
-    symbol: &str,
-    shm: &mut Option<GenericShmBookFeed>,
-    arc_info: &ArcusInfo,
-    hl_info: &HyperliquidInfo,
-    last_rest_poll: &mut Instant,
-    cached_target: &mut Option<VenueBookUpdate>,
-    cached_refs: &mut Vec<ReferenceBookUpdate>,
+    symbol: &'a str,
+    shm: &'a mut Option<GenericShmBookFeed>,
+    arc_info: &'a ArcusInfo,
+    hl_info: &'a HyperliquidInfo,
+    last_rest_poll: &'a mut Instant,
+    cached_target: &'a mut Option<VenueBookUpdate>,
+    cached_refs: &'a mut Vec<ReferenceBookUpdate>,
+}
+
+async fn fetch_book_and_refs(
+    ctx: BookFetchCtx<'_>,
 ) -> (Option<VenueBookUpdate>, Vec<ReferenceBookUpdate>, bool) {
     let now_ms = unix_ms();
-    let target_ex = match venue {
+    let target_ex = match ctx.venue {
         VenueKind::Arcus => EXCHANGE_ARCUS,
         VenueKind::Entropy => EXCHANGE_ENTROPY,
     };
 
-    if let Some(feed) = shm.as_mut()
+    if let Some(feed) = ctx.shm.as_mut()
         && let Some(snap) = feed.read_exchange_fast(target_ex)
     {
         let book_ts_ms = snap.feeder_receipt_ms.unwrap_or(snap.source_ms);
@@ -647,18 +581,18 @@ async fn fetch_book_and_refs(
                     }
                 }
             }
-            *cached_target = Some(tgt.clone());
-            *cached_refs = refs.clone();
+            *ctx.cached_target = Some(tgt.clone());
+            *ctx.cached_refs = refs.clone();
             return (Some(tgt), refs, true);
         }
     }
 
     // REST fallback (rate-limited <= 1.25 Hz)
-    if last_rest_poll.elapsed() >= Duration::from_millis(800) {
-        *last_rest_poll = Instant::now();
-        match venue {
+    if ctx.last_rest_poll.elapsed() >= Duration::from_millis(800) {
+        *ctx.last_rest_poll = Instant::now();
+        match ctx.venue {
             VenueKind::Arcus => {
-                if let Ok(b) = arc_info.bbo(symbol).await
+                if let Ok(b) = ctx.arc_info.bbo(ctx.symbol).await
                     && let (Some(bb), Some(ba)) = (&b.best_bid, &b.best_ask)
                 {
                     let tgt = VenueBookUpdate {
@@ -673,15 +607,15 @@ async fn fetch_book_and_refs(
                         received_at_ms: unix_ms(),
                         source_ms: Some(b.timestamp / 1_000),
                     };
-                    *cached_target = Some(tgt);
+                    *ctx.cached_target = Some(tgt);
                 }
                 // Optional best-effort HL xyz:<TICKER> reference fallback when SHM is unavailable.
-                let ref_coin = format!("xyz:{}", canonical_ticker(symbol).to_ascii_uppercase());
-                if let Ok(rb) = hl_info.l2_book(&ref_coin).await {
+                let ref_coin = format!("xyz:{}", canonical_ticker(ctx.symbol).to_ascii_uppercase());
+                if let Ok(rb) = ctx.hl_info.l2_book(&ref_coin).await {
                     let bp = rb.bbo.bid.to_f64().unwrap_or(0.0);
                     let ap = rb.bbo.ask.to_f64().unwrap_or(0.0);
                     if bp > 0.0 && ap > bp {
-                        *cached_refs = vec![ReferenceBookUpdate {
+                        *ctx.cached_refs = vec![ReferenceBookUpdate {
                             venue_id: "tradexyz".to_owned(),
                             bid: bp,
                             ask: ap,
@@ -691,7 +625,7 @@ async fn fetch_book_and_refs(
                 }
             }
             VenueKind::Entropy => {
-                if let Ok(b) = hl_info.l2_book(symbol).await {
+                if let Ok(b) = ctx.hl_info.l2_book(ctx.symbol).await {
                     let tgt = VenueBookUpdate {
                         bids: b
                             .bids
@@ -708,13 +642,13 @@ async fn fetch_book_and_refs(
                         received_at_ms: unix_ms(),
                         source_ms: Some(b.bbo.timestamp_ms),
                     };
-                    *cached_target = Some(tgt);
+                    *ctx.cached_target = Some(tgt);
                 }
             }
         }
     }
 
-    (cached_target.clone(), cached_refs.clone(), false)
+    (ctx.cached_target.clone(), ctx.cached_refs.clone(), false)
 }
 
 async fn run_shadow(
@@ -760,17 +694,17 @@ async fn run_shadow(
         }
     };
 
-    let (profile_name, cfg) = build_config_with_profile(
+    let (profile_name, cfg) = build_config_with_profile(ConfigProfileParams {
         venue,
         tick_size,
         lot_size,
         min_notional,
-        Some(maker_fee_bps),
-        25.0,
-        45.0,
-        3.0,
-        &overrides,
-    )?;
+        maker_fee_override: Some(maker_fee_bps),
+        quote_usd: 25.0,
+        max_pos_usd: 45.0,
+        max_loss_usd: 3.0,
+        overrides: &overrides,
+    })?;
     let mut engine = QueuePriorityMmEngine::new(cfg)?;
     let mut shm = open_shm_feed(
         &symbol,
@@ -791,16 +725,16 @@ async fn run_shadow(
     let mut spreads = Vec::new();
 
     while Instant::now() < deadline {
-        let (tgt, refs, from_shm) = fetch_book_and_refs(
+        let (tgt, refs, from_shm) = fetch_book_and_refs(BookFetchCtx {
             venue,
-            &symbol,
-            &mut shm,
-            &arc_info,
-            &hl_info,
-            &mut last_rest,
-            &mut cached_t,
-            &mut cached_r,
-        )
+            symbol: &symbol,
+            shm: &mut shm,
+            arc_info: &arc_info,
+            hl_info: &hl_info,
+            last_rest_poll: &mut last_rest,
+            cached_target: &mut cached_t,
+            cached_refs: &mut cached_r,
+        })
         .await;
         ticks += 1;
         if from_shm {
@@ -883,7 +817,7 @@ struct FillMarkoutRecord {
     m30s: Option<f64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 struct RedactedCalibrationSummary {
     venue: &'static str,
     profile_name: &'static str,
@@ -1080,8 +1014,7 @@ fn weighted_markout(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_calibrate(
+struct CalibrateRunParams {
     venue: VenueKind,
     symbol: String,
     env_path: PathBuf,
@@ -1091,55 +1024,156 @@ async fn run_calibrate(
     max_loss_usd: f64,
     output: Option<PathBuf>,
     confirm: bool,
-    overrides: &StrategyOverrides,
-) -> Result<()> {
-    ensure!(
-        confirm,
-        "refusing live calibration without explicit --confirm-live-calibration"
-    );
-    let env_map = load_env_map(&env_path)?;
-
-    match venue {
-        VenueKind::Entropy => {
-            calibrate_entropy(
-                &symbol,
-                &env_map,
-                duration_secs,
-                quote_usd,
-                max_pos_usd,
-                max_loss_usd,
-                output.as_deref(),
-                overrides,
-            )
-            .await
-        }
-        VenueKind::Arcus => {
-            calibrate_arcus(
-                &symbol,
-                &env_map,
-                duration_secs,
-                quote_usd,
-                max_pos_usd,
-                max_loss_usd,
-                output.as_deref(),
-                overrides,
-            )
-            .await
-        }
-    }
+    overrides: StrategyOverrides,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn calibrate_entropy(
-    symbol: &str,
-    env_map: &HashMap<String, String>,
+struct VenueCalibrateParams<'a> {
+    symbol: &'a str,
+    env_map: &'a HashMap<String, String>,
     duration_secs: u64,
     quote_usd: f64,
     max_pos_usd: f64,
     max_loss_usd: f64,
+    output: Option<&'a Path>,
+    overrides: &'a StrategyOverrides,
+}
+
+struct SummaryMetrics<'a> {
+    submit_rtts: &'a [f64],
+    cancel_rtts: &'a [f64],
+    fills: &'a [FillMarkoutRecord],
+    mid_history: &'a [(u64, f64)],
+    init_mid: f64,
+    inv_cash: f64,
+    inv_qty: f64,
+    fees_usd: f64,
+    tel: &'a aleph_tx::strategy::queue_priority_mm::EngineTelemetrySnapshot,
+}
+
+fn populate_summary_metrics(s: &mut RedactedCalibrationSummary, m: SummaryMetrics<'_>) {
+    let maker_notl: f64 = m
+        .fills
+        .iter()
+        .filter(|f| f.is_maker)
+        .map(|f| f.notional_usd)
+        .sum();
+    let total_notl: f64 = m.fills.iter().map(|f| f.notional_usd).sum();
+    let sp_num: f64 = m
+        .fills
+        .iter()
+        .filter(|f| f.is_maker)
+        .map(|f| f.notional_usd * f.spread_capture_bps)
+        .sum();
+    let final_mid = m.mid_history.last().map(|x| x.1).unwrap_or(m.init_mid);
+    let net_pnl = m.inv_cash + m.inv_qty * final_mid;
+    let r2 = |x: f64| (x * 100.0).round() / 100.0;
+    let r5 = |x: f64| (x * 100_000.0).round() / 100_000.0;
+    s.rtt_submit_ms_p50 = r2(percentile(m.submit_rtts, 0.5));
+    s.rtt_submit_ms_p95 = r2(percentile(m.submit_rtts, 0.95));
+    s.rtt_cancel_ms_p50 = r2(percentile(m.cancel_rtts, 0.5));
+    s.fills_count = m.fills.len();
+    s.maker_fills = m.fills.iter().filter(|f| f.is_maker).count();
+    s.taker_flatten_fills = m.fills.iter().filter(|f| !f.is_maker).count();
+    s.maker_notional_usd = r2(maker_notl);
+    s.total_notional_usd = r2(total_notl);
+    s.realized_spread_capture_bps = (maker_notl > 0.0).then(|| round4(sp_num / maker_notl));
+    s.markout_1s_bps = weighted_markout(m.fills, |rec| rec.m1s);
+    s.markout_5s_bps = weighted_markout(m.fills, |rec| rec.m5s);
+    s.markout_10s_bps = weighted_markout(m.fills, |rec| rec.m10s);
+    s.markout_30s_bps = weighted_markout(m.fills, |rec| rec.m30s);
+    s.fees_usd = r5(m.fees_usd);
+    s.net_pnl_usd = r5(net_pnl);
+    s.cost_per_m_maker_usd = (maker_notl > 0.0).then(|| r2(-net_pnl / maker_notl * 1e6));
+    s.mid_samples_count = m.mid_history.len();
+    s.validated_lead_refs_end = m.tel.validated_lead_ref_count;
+    s.final_obi = round4(m.tel.obi);
+    s.final_sigma_bps = round4(m.tel.sigma_bps_per_sqrt_s);
+    s.bid_markout_ewma_bps = round4(m.tel.bid_markout_ewma_bps);
+    s.ask_markout_ewma_bps = round4(m.tel.ask_markout_ewma_bps);
+}
+
+async fn sample_tail_markouts(
+    fills: &mut [FillMarkoutRecord],
+    mid_history: &mut Vec<(u64, f64)>,
+    ctx: BookFetchCtx<'_>,
+) {
+    if !fills.is_empty() {
+        let tail_end = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < tail_end {
+            let (tgt, _, _) = fetch_book_and_refs(BookFetchCtx {
+                venue: ctx.venue,
+                symbol: ctx.symbol,
+                shm: ctx.shm,
+                arc_info: ctx.arc_info,
+                hl_info: ctx.hl_info,
+                last_rest_poll: ctx.last_rest_poll,
+                cached_target: ctx.cached_target,
+                cached_refs: ctx.cached_refs,
+            })
+            .await;
+            if let Some(m) = tgt.as_ref().and_then(VenueBookUpdate::mid) {
+                mid_history.push((unix_ms(), m));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    sample_markouts(fills, mid_history);
+}
+
+fn emit_calibration_summary(
+    summary: &RedactedCalibrationSummary,
     output: Option<&Path>,
-    overrides: &StrategyOverrides,
+    venue_label: &str,
 ) -> Result<()> {
+    let rendered = serde_json::to_string_pretty(summary)?;
+    if let Some(p) = output {
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(p, format!("{rendered}\n"))?;
+    }
+    println!("{rendered}");
+    ensure!(
+        summary.terminal_flat && summary.open_orders_zero,
+        "{venue_label} calibration ended non-flat or with open orders"
+    );
+    Ok(())
+}
+
+async fn run_calibrate(params: CalibrateRunParams) -> Result<()> {
+    ensure!(
+        params.confirm,
+        "refusing live calibration without explicit --confirm-live-calibration"
+    );
+    let env_map = load_env_map(&params.env_path)?;
+    let venue_params = VenueCalibrateParams {
+        symbol: &params.symbol,
+        env_map: &env_map,
+        duration_secs: params.duration_secs,
+        quote_usd: params.quote_usd,
+        max_pos_usd: params.max_pos_usd,
+        max_loss_usd: params.max_loss_usd,
+        output: params.output.as_deref(),
+        overrides: &params.overrides,
+    };
+
+    match params.venue {
+        VenueKind::Entropy => calibrate_entropy(venue_params).await,
+        VenueKind::Arcus => calibrate_arcus(venue_params).await,
+    }
+}
+
+async fn calibrate_entropy(params: VenueCalibrateParams<'_>) -> Result<()> {
+    let VenueCalibrateParams {
+        symbol,
+        env_map,
+        duration_secs,
+        quote_usd,
+        max_pos_usd,
+        max_loss_usd,
+        output,
+        overrides,
+    } = params;
     let addr = env_map
         .get("HYPERLIQUID_ACCOUNT_ADDRESS")
         .context("missing HYPERLIQUID_ACCOUNT_ADDRESS")?
@@ -1234,17 +1268,17 @@ async fn calibrate_entropy(
         3.00
     };
 
-    let (profile_name, cfg) = build_config_with_profile(
-        VenueKind::Entropy,
+    let (profile_name, cfg) = build_config_with_profile(ConfigProfileParams {
+        venue: VenueKind::Entropy,
         tick_size,
         lot_size,
-        10.0,
-        Some(maker_fee_bps),
+        min_notional: 10.0,
+        maker_fee_override: Some(maker_fee_bps),
         quote_usd,
         max_pos_usd,
         max_loss_usd,
         overrides,
-    )?;
+    })?;
     let mut engine = QueuePriorityMmEngine::new(cfg)?;
     let mut shm = open_shm_feed(
         symbol,
@@ -1314,16 +1348,16 @@ async fn calibrate_entropy(
             last_dms = Instant::now();
         }
 
-        let (tgt, refs, from_shm) = fetch_book_and_refs(
-            VenueKind::Entropy,
+        let (tgt, refs, from_shm) = fetch_book_and_refs(BookFetchCtx {
+            venue: VenueKind::Entropy,
             symbol,
-            &mut shm,
-            &arc_info,
-            &hl_info,
-            &mut last_rest,
-            &mut cached_t,
-            &mut cached_r,
-        )
+            shm: &mut shm,
+            arc_info: &arc_info,
+            hl_info: &hl_info,
+            last_rest_poll: &mut last_rest,
+            cached_target: &mut cached_t,
+            cached_refs: &mut cached_r,
+        })
         .await;
         if from_shm {
             shm_used = true;
@@ -1736,45 +1770,26 @@ async fn calibrate_entropy(
             });
         }
     }
-    if !fills.is_empty() {
-        let tail_end = Instant::now() + Duration::from_secs(12);
-        while Instant::now() < tail_end {
-            let (tgt, _, _) = fetch_book_and_refs(
-                VenueKind::Entropy,
-                symbol,
-                &mut shm,
-                &arc_info,
-                &hl_info,
-                &mut last_rest,
-                &mut cached_t,
-                &mut cached_r,
-            )
-            .await;
-            if let Some(m) = tgt.as_ref().and_then(VenueBookUpdate::mid) {
-                mid_history.push((unix_ms(), m));
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-    }
-    sample_markouts(&mut fills, &mid_history);
+    sample_tail_markouts(
+        &mut fills,
+        &mut mid_history,
+        BookFetchCtx {
+            venue: VenueKind::Entropy,
+            symbol,
+            shm: &mut shm,
+            arc_info: &arc_info,
+            hl_info: &hl_info,
+            last_rest_poll: &mut last_rest,
+            cached_target: &mut cached_t,
+            cached_refs: &mut cached_r,
+        },
+    )
+    .await;
 
     submit_rtts.sort_by(|a, b| a.total_cmp(b));
     cancel_rtts.sort_by(|a, b| a.total_cmp(b));
-    let maker_notl: f64 = fills
-        .iter()
-        .filter(|f| f.is_maker)
-        .map(|f| f.notional_usd)
-        .sum();
-    let total_notl: f64 = fills.iter().map(|f| f.notional_usd).sum();
-    let sp_num: f64 = fills
-        .iter()
-        .filter(|f| f.is_maker)
-        .map(|f| f.notional_usd * f.spread_capture_bps)
-        .sum();
-    let final_mid = mid_history.last().map(|x| x.1).unwrap_or(init_mid);
-    let net_pnl = inv_cash + inv_qty * final_mid;
     let tel = engine.telemetry();
-    let summary = RedactedCalibrationSummary {
+    let mut summary = RedactedCalibrationSummary {
         venue: "entropy",
         profile_name,
         symbol: symbol.to_owned(),
@@ -1784,67 +1799,40 @@ async fn calibrate_entropy(
         terminal_flat,
         open_orders_zero,
         halt_reason,
-        rtt_submit_ms_p50: (percentile(&submit_rtts, 0.5) * 100.0).round() / 100.0,
-        rtt_submit_ms_p95: (percentile(&submit_rtts, 0.95) * 100.0).round() / 100.0,
-        rtt_cancel_ms_p50: (percentile(&cancel_rtts, 0.5) * 100.0).round() / 100.0,
         orders_submitted,
         alo_accepted,
         alo_rejected,
         cancels_sent,
-        fills_count: fills.len(),
-        maker_fills: fills.iter().filter(|f| f.is_maker).count(),
-        taker_flatten_fills: fills.iter().filter(|f| !f.is_maker).count(),
-        maker_notional_usd: (maker_notl * 100.0).round() / 100.0,
-        total_notional_usd: (total_notl * 100.0).round() / 100.0,
-        realized_spread_capture_bps: if maker_notl > 0.0 {
-            Some((sp_num / maker_notl * 10_000.0).round() / 10_000.0)
-        } else {
-            None
-        },
-        markout_1s_bps: weighted_markout(&fills, |r| r.m1s),
-        markout_5s_bps: weighted_markout(&fills, |r| r.m5s),
-        markout_10s_bps: weighted_markout(&fills, |r| r.m10s),
-        markout_30s_bps: weighted_markout(&fills, |r| r.m30s),
-        fees_usd: (fees_usd * 100_000.0).round() / 100_000.0,
-        net_pnl_usd: (net_pnl * 100_000.0).round() / 100_000.0,
-        cost_per_m_maker_usd: if maker_notl > 0.0 {
-            Some((-net_pnl / maker_notl * 1e6 * 100.0).round() / 100.0)
-        } else {
-            None
-        },
-        mid_samples_count: mid_history.len(),
-        validated_lead_refs_end: tel.validated_lead_ref_count,
-        final_obi: round4(tel.obi),
-        final_sigma_bps: round4(tel.sigma_bps_per_sqrt_s),
-        bid_markout_ewma_bps: round4(tel.bid_markout_ewma_bps),
-        ask_markout_ewma_bps: round4(tel.ask_markout_ewma_bps),
+        ..Default::default()
     };
-    let rendered = serde_json::to_string_pretty(&summary)?;
-    if let Some(p) = output {
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(p, format!("{rendered}\n"))?;
-    }
-    println!("{rendered}");
-    ensure!(
-        terminal_flat && open_orders_zero,
-        "Entropy calibration ended non-flat or with open orders"
+    populate_summary_metrics(
+        &mut summary,
+        SummaryMetrics {
+            submit_rtts: &submit_rtts,
+            cancel_rtts: &cancel_rtts,
+            fills: &fills,
+            mid_history: &mid_history,
+            init_mid,
+            inv_cash,
+            inv_qty,
+            fees_usd,
+            tel: &tel,
+        },
     );
-    Ok(())
+    emit_calibration_summary(&summary, output, "Entropy")
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn calibrate_arcus(
-    symbol: &str,
-    env_map: &HashMap<String, String>,
-    duration_secs: u64,
-    quote_usd: f64,
-    max_pos_usd: f64,
-    max_loss_usd: f64,
-    output: Option<&Path>,
-    overrides: &StrategyOverrides,
-) -> Result<()> {
+async fn calibrate_arcus(params: VenueCalibrateParams<'_>) -> Result<()> {
+    let VenueCalibrateParams {
+        symbol,
+        env_map,
+        duration_secs,
+        quote_usd,
+        max_pos_usd,
+        max_loss_usd,
+        output,
+        overrides,
+    } = params;
     let addr = env_map
         .get("ARCUS_ACCOUNT_ADDRESS")
         .context("missing ARCUS_ACCOUNT_ADDRESS")?;
@@ -1930,17 +1918,17 @@ async fn calibrate_arcus(
     let tick_size = market.tick_size.to_f64().unwrap_or(0.01);
     let lot_size = market.step_size.to_f64().unwrap_or(1e-7);
     let min_notl = market.min_order_notional.to_f64().unwrap_or(5.0);
-    let (profile_name, cfg) = build_config_with_profile(
-        VenueKind::Arcus,
+    let (profile_name, cfg) = build_config_with_profile(ConfigProfileParams {
+        venue: VenueKind::Arcus,
         tick_size,
         lot_size,
-        min_notl,
-        Some(0.0),
+        min_notional: min_notl,
+        maker_fee_override: Some(0.0),
         quote_usd,
         max_pos_usd,
         max_loss_usd,
         overrides,
-    )?;
+    })?;
     let mut engine = QueuePriorityMmEngine::new(cfg)?;
     let mut shm = open_shm_feed(
         symbol,
@@ -2004,16 +1992,16 @@ async fn calibrate_arcus(
             break;
         }
 
-        let (tgt, refs, from_shm) = fetch_book_and_refs(
-            VenueKind::Arcus,
+        let (tgt, refs, from_shm) = fetch_book_and_refs(BookFetchCtx {
+            venue: VenueKind::Arcus,
             symbol,
-            &mut shm,
-            &arc_info,
-            &hl_info,
-            &mut last_rest,
-            &mut cached_t,
-            &mut cached_r,
-        )
+            shm: &mut shm,
+            arc_info: &arc_info,
+            hl_info: &hl_info,
+            last_rest_poll: &mut last_rest,
+            cached_target: &mut cached_t,
+            cached_refs: &mut cached_r,
+        })
         .await;
         if from_shm {
             shm_used = true;
@@ -2421,45 +2409,26 @@ async fn calibrate_arcus(
         }
     }
 
-    if !fills.is_empty() {
-        let tail_end = Instant::now() + Duration::from_secs(12);
-        while Instant::now() < tail_end {
-            let (tgt, _, _) = fetch_book_and_refs(
-                VenueKind::Arcus,
-                symbol,
-                &mut shm,
-                &arc_info,
-                &hl_info,
-                &mut last_rest,
-                &mut cached_t,
-                &mut cached_r,
-            )
-            .await;
-            if let Some(m) = tgt.as_ref().and_then(VenueBookUpdate::mid) {
-                mid_history.push((unix_ms(), m));
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-    }
-    sample_markouts(&mut fills, &mid_history);
+    sample_tail_markouts(
+        &mut fills,
+        &mut mid_history,
+        BookFetchCtx {
+            venue: VenueKind::Arcus,
+            symbol,
+            shm: &mut shm,
+            arc_info: &arc_info,
+            hl_info: &hl_info,
+            last_rest_poll: &mut last_rest,
+            cached_target: &mut cached_t,
+            cached_refs: &mut cached_r,
+        },
+    )
+    .await;
 
     submit_rtts.sort_by(|a, b| a.total_cmp(b));
     cancel_rtts.sort_by(|a, b| a.total_cmp(b));
-    let maker_notl: f64 = fills
-        .iter()
-        .filter(|f| f.is_maker)
-        .map(|f| f.notional_usd)
-        .sum();
-    let total_notl: f64 = fills.iter().map(|f| f.notional_usd).sum();
-    let sp_num: f64 = fills
-        .iter()
-        .filter(|f| f.is_maker)
-        .map(|f| f.notional_usd * f.spread_capture_bps)
-        .sum();
-    let final_mid = mid_history.last().map(|x| x.1).unwrap_or(init_mid);
-    let net_pnl = inv_cash + inv_qty * final_mid;
     let tel = engine.telemetry();
-    let summary = RedactedCalibrationSummary {
+    let mut summary = RedactedCalibrationSummary {
         venue: "arcus",
         profile_name,
         symbol: symbol.to_owned(),
@@ -2469,54 +2438,27 @@ async fn calibrate_arcus(
         terminal_flat,
         open_orders_zero,
         halt_reason,
-        rtt_submit_ms_p50: (percentile(&submit_rtts, 0.5) * 100.0).round() / 100.0,
-        rtt_submit_ms_p95: (percentile(&submit_rtts, 0.95) * 100.0).round() / 100.0,
-        rtt_cancel_ms_p50: (percentile(&cancel_rtts, 0.5) * 100.0).round() / 100.0,
         orders_submitted,
         alo_accepted,
         alo_rejected,
         cancels_sent,
-        fills_count: fills.len(),
-        maker_fills: fills.iter().filter(|f| f.is_maker).count(),
-        taker_flatten_fills: fills.iter().filter(|f| !f.is_maker).count(),
-        maker_notional_usd: (maker_notl * 100.0).round() / 100.0,
-        total_notional_usd: (total_notl * 100.0).round() / 100.0,
-        realized_spread_capture_bps: if maker_notl > 0.0 {
-            Some((sp_num / maker_notl * 10_000.0).round() / 10_000.0)
-        } else {
-            None
-        },
-        markout_1s_bps: weighted_markout(&fills, |r| r.m1s),
-        markout_5s_bps: weighted_markout(&fills, |r| r.m5s),
-        markout_10s_bps: weighted_markout(&fills, |r| r.m10s),
-        markout_30s_bps: weighted_markout(&fills, |r| r.m30s),
-        fees_usd: (fees_usd * 100_000.0).round() / 100_000.0,
-        net_pnl_usd: (net_pnl * 100_000.0).round() / 100_000.0,
-        cost_per_m_maker_usd: if maker_notl > 0.0 {
-            Some((-net_pnl / maker_notl * 1e6 * 100.0).round() / 100.0)
-        } else {
-            None
-        },
-        mid_samples_count: mid_history.len(),
-        validated_lead_refs_end: tel.validated_lead_ref_count,
-        final_obi: round4(tel.obi),
-        final_sigma_bps: round4(tel.sigma_bps_per_sqrt_s),
-        bid_markout_ewma_bps: round4(tel.bid_markout_ewma_bps),
-        ask_markout_ewma_bps: round4(tel.ask_markout_ewma_bps),
+        ..Default::default()
     };
-    let rendered = serde_json::to_string_pretty(&summary)?;
-    if let Some(p) = output {
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(p, format!("{rendered}\n"))?;
-    }
-    println!("{rendered}");
-    ensure!(
-        terminal_flat && open_orders_zero,
-        "Arcus calibration ended non-flat or with open orders"
+    populate_summary_metrics(
+        &mut summary,
+        SummaryMetrics {
+            submit_rtts: &submit_rtts,
+            cancel_rtts: &cancel_rtts,
+            fills: &fills,
+            mid_history: &mid_history,
+            init_mid,
+            inv_cash,
+            inv_qty,
+            fees_usd,
+            tel: &tel,
+        },
     );
-    Ok(())
+    emit_calibration_summary(&summary, output, "Arcus")
 }
 
 fn spawn_shutdown_watcher() -> Arc<AtomicBool> {
@@ -2829,7 +2771,7 @@ async fn main() -> Result<()> {
             confirm_live_calibration,
             overrides,
         } => {
-            run_calibrate(
+            run_calibrate(CalibrateRunParams {
                 venue,
                 symbol,
                 env_path,
@@ -2838,9 +2780,9 @@ async fn main() -> Result<()> {
                 max_pos_usd,
                 max_loss_usd,
                 output,
-                confirm_live_calibration,
-                &overrides,
-            )
+                confirm: confirm_live_calibration,
+                overrides,
+            })
             .await
         }
     }
@@ -2935,17 +2877,17 @@ mod tests {
 
     #[test]
     fn post_reconcile_decision_clock_cancels_expired_book_at_5001ms() {
-        let (_, cfg) = build_config_with_profile(
-            VenueKind::Arcus,
-            0.01,
-            0.01,
-            10.0,
-            Some(0.0),
-            30.0,
-            50.0,
-            3.0,
-            &StrategyOverrides::default(),
-        )
+        let (_, cfg) = build_config_with_profile(ConfigProfileParams {
+            venue: VenueKind::Arcus,
+            tick_size: 0.01,
+            lot_size: 0.01,
+            min_notional: 10.0,
+            maker_fee_override: Some(0.0),
+            quote_usd: 30.0,
+            max_pos_usd: 50.0,
+            max_loss_usd: 3.0,
+            overrides: &StrategyOverrides::default(),
+        })
         .unwrap();
         let mut engine = QueuePriorityMmEngine::new(cfg).unwrap();
         let book = VenueBookUpdate {
@@ -3013,17 +2955,17 @@ mod tests {
         let CliCommand::Calibrate { overrides, .. } = cmd else {
             panic!("expected Calibrate");
         };
-        let (pname, cfg) = build_config_with_profile(
-            VenueKind::Arcus,
-            0.01,
-            0.001,
-            5.0,
-            Some(0.0),
-            30.0,
-            50.0,
-            3.0,
-            &overrides,
-        )
+        let (pname, cfg) = build_config_with_profile(ConfigProfileParams {
+            venue: VenueKind::Arcus,
+            tick_size: 0.01,
+            lot_size: 0.001,
+            min_notional: 5.0,
+            maker_fee_override: Some(0.0),
+            quote_usd: 30.0,
+            max_pos_usd: 50.0,
+            max_loss_usd: 3.0,
+            overrides: &overrides,
+        })
         .unwrap();
         assert_eq!(pname, "fast_zero_fee_alo");
         assert_eq!(cfg.max_queue_keep_ticks, 4);
@@ -3113,17 +3055,17 @@ mod tests {
         let CliCommand::Calibrate { overrides, .. } = parse_cli(&args).unwrap() else {
             panic!("expected Calibrate");
         };
-        let (pname, cfg) = build_config_with_profile(
-            VenueKind::Arcus,
-            0.01,
-            0.001,
-            5.0,
-            None,
-            30.0,
-            50.0,
-            3.0,
-            &overrides,
-        )
+        let (pname, cfg) = build_config_with_profile(ConfigProfileParams {
+            venue: VenueKind::Arcus,
+            tick_size: 0.01,
+            lot_size: 0.001,
+            min_notional: 5.0,
+            maker_fee_override: None,
+            quote_usd: 30.0,
+            max_pos_usd: 50.0,
+            max_loss_usd: 3.0,
+            overrides: &overrides,
+        })
         .unwrap();
         assert_eq!(pname, "fast_fee_rebate_clob");
         assert_eq!(cfg.lead_validation_min_samples, 5);

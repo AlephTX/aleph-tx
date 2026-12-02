@@ -3,9 +3,12 @@ use super::*;
 #[cfg(not(loom))]
 mod std_tests {
     use super::*;
+    #[cfg(not(miri))]
     use std::sync::atomic::{AtomicBool, fence};
+    #[cfg(not(miri))]
     use std::sync::{Arc, Barrier};
 
+    #[cfg(not(miri))]
     fn reader(versions: &[u64]) -> ShmReader {
         let mut map = memmap2::MmapMut::map_anon(
             NUM_SYMBOLS * VERSION_SIZE + versions.len() * NUM_EXCHANGES * SLOT_SIZE,
@@ -19,6 +22,7 @@ mod std_tests {
         ShmReader::from_parts(ShmBacking::Mmap(mmap), data, versions.len())
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn polling_is_fair_when_first_symbol_is_continuously_updated() {
         let mut reader = reader(&[1, 1]);
@@ -29,6 +33,7 @@ mod std_tests {
         assert_eq!(reader.try_poll(), None);
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn invalid_symbols_never_read_outside_mapping() {
         let mut reader = reader(&[1]);
@@ -38,6 +43,7 @@ mod std_tests {
         assert_eq!(reader.shared_version(1), 0);
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn opening_truncated_matrix_fails() {
         let path = std::env::temp_dir().join(format!("aleph-bbo-{}", uuid::Uuid::new_v4()));
@@ -47,6 +53,7 @@ mod std_tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn rejects_mismatched_magic_and_misaddressed_slot() {
         let path = std::env::temp_dir().join(format!("aleph-bbo-magic-{}", uuid::Uuid::new_v4()));
@@ -73,6 +80,7 @@ mod std_tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn concurrent_atomic_seqlock_writer_never_yields_torn_bbo() {
         const ITERATIONS: u64 = 20_000;

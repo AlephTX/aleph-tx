@@ -19,7 +19,17 @@ fn test_v1_order_created() {
 
 #[test]
 fn test_v1_order_filled() {
-    let event = ShmPrivateEvent::order_filled(2, 2, 1, 67890, 3000.0, 0.5, 1.0, 0.15, true);
+    let event = ShmPrivateEvent::order_filled(OrderFilledV1Params {
+        sequence: 2,
+        exchange_id: 2,
+        symbol_id: 1,
+        order_id: 67890,
+        fill_price: 3000.0,
+        fill_size: 0.5,
+        remaining_size: 1.0,
+        fee_paid: 0.15,
+        is_ask: true,
+    });
     assert_eq!(event.sequence, 2);
     assert_eq!(event.event_type().unwrap(), EventType::OrderFilled);
     assert_eq!(event.fill_price, 3000.0);
@@ -43,9 +53,18 @@ fn test_v2_event_size_and_alignment() {
 
 #[test]
 fn test_v2_order_created() {
-    let event = ShmPrivateEventV2::order_created(
-        1, 2, 0, 99999, 1710000001, 45678, 3000.0, 0.05, false, 1234567890,
-    );
+    let event = ShmPrivateEventV2::order_created_with(OrderCreatedV2Params {
+        sequence: 1,
+        exchange_id: 2,
+        symbol_id: 0,
+        exchange_order_id: 99999,
+        client_order_id: 1710000001,
+        order_index: 45678,
+        price: 3000.0,
+        size: 0.05,
+        is_ask: false,
+        timestamp_ns: 1234567890,
+    });
     assert_eq!(event.sequence, 1);
     assert_eq!(event.exchange_id, 2);
     assert_eq!(event.event_type().unwrap(), EventType::OrderCreated);
@@ -60,9 +79,21 @@ fn test_v2_order_created() {
 
 #[test]
 fn test_v2_order_filled() {
-    let event = ShmPrivateEventV2::order_filled(
-        2, 2, 0, 99999, 1710000001, 45678, 3000.0, 0.03, 0.02, 0.15, false, 1234567890, 777,
-    );
+    let event = ShmPrivateEventV2::order_filled_with(OrderFilledV2Params {
+        sequence: 2,
+        exchange_id: 2,
+        symbol_id: 0,
+        exchange_order_id: 99999,
+        client_order_id: 1710000001,
+        order_index: 45678,
+        fill_price: 3000.0,
+        fill_size: 0.03,
+        remaining_size: 0.02,
+        fee_paid: 0.15,
+        is_ask: false,
+        timestamp_ns: 1234567890,
+        trade_id: 777,
+    });
     assert_eq!(event.event_type().unwrap(), EventType::OrderFilled);
     assert_eq!(event.exchange_order_id, 99999);
     assert_eq!(event.client_order_id, 1710000001);
@@ -75,8 +106,16 @@ fn test_v2_order_filled() {
 
 #[test]
 fn test_v2_order_canceled() {
-    let event =
-        ShmPrivateEventV2::order_canceled(3, 2, 0, 99999, 1710000001, 45678, 0.02, 1234567890);
+    let event = ShmPrivateEventV2::order_canceled(OrderCanceledV2Params {
+        sequence: 3,
+        exchange_id: 2,
+        symbol_id: 0,
+        exchange_order_id: 99999,
+        client_order_id: 1710000001,
+        order_index: 45678,
+        remaining_size: 0.02,
+        timestamp_ns: 1234567890,
+    });
     assert_eq!(event.event_type().unwrap(), EventType::OrderCanceled);
     assert_eq!(event.exchange_order_id, 99999);
     assert_eq!(event.client_order_id, 1710000001);
@@ -101,8 +140,18 @@ fn test_v2_default() {
 
 #[test]
 fn test_v2_id_separation() {
-    let event =
-        ShmPrivateEventV2::order_created(1, 2, 0, 99999, 1710000001, 45678, 3000.0, 0.05, true, 0);
+    let event = ShmPrivateEventV2::order_created_with(OrderCreatedV2Params {
+        sequence: 1,
+        exchange_id: 2,
+        symbol_id: 0,
+        exchange_order_id: 99999,
+        client_order_id: 1710000001,
+        order_index: 45678,
+        price: 3000.0,
+        size: 0.05,
+        is_ask: true,
+        timestamp_ns: 0,
+    });
     assert_ne!(event.exchange_order_id as i64, event.client_order_id);
     assert_ne!(event.order_index, event.client_order_id);
     assert_ne!(event.exchange_order_id, event.order_index as u64);

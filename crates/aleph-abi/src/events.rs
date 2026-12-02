@@ -56,6 +56,20 @@ pub struct ShmPrivateEvent {
     _padding: [u8; 7],
 }
 
+/// Parameters for constructing a V1 `OrderFilled` private event.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct OrderFilledV1Params {
+    pub sequence: u64,
+    pub exchange_id: u8,
+    pub symbol_id: u16,
+    pub order_id: u64,
+    pub fill_price: f64,
+    pub fill_size: f64,
+    pub remaining_size: f64,
+    pub fee_paid: f64,
+    pub is_ask: bool,
+}
+
 impl ShmPrivateEvent {
     pub fn order_created(
         sequence: u64,
@@ -81,30 +95,19 @@ impl ShmPrivateEvent {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn order_filled(
-        sequence: u64,
-        exchange_id: u8,
-        symbol_id: u16,
-        order_id: u64,
-        fill_price: f64,
-        fill_size: f64,
-        remaining_size: f64,
-        fee_paid: f64,
-        is_ask: bool,
-    ) -> Self {
+    pub fn order_filled(params: OrderFilledV1Params) -> Self {
         Self {
-            sequence,
-            exchange_id,
+            sequence: params.sequence,
+            exchange_id: params.exchange_id,
             event_type: EventType::OrderFilled as u8,
-            symbol_id,
+            symbol_id: params.symbol_id,
             _pad1: 0,
-            order_id,
-            fill_price,
-            fill_size,
-            remaining_size,
-            fee_paid,
-            is_ask: if is_ask { 1 } else { 0 },
+            order_id: params.order_id,
+            fill_price: params.fill_price,
+            fill_size: params.fill_size,
+            remaining_size: params.remaining_size,
+            fee_paid: params.fee_paid,
+            is_ask: if params.is_ask { 1 } else { 0 },
             _padding: [0; 7],
         }
     }
@@ -290,8 +293,81 @@ impl FeeSource {
     }
 }
 
+/// Parameters for constructing a V2 `OrderCreated` private event.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct OrderCreatedV2Params {
+    pub sequence: u64,
+    pub exchange_id: u8,
+    pub symbol_id: u16,
+    pub exchange_order_id: u64,
+    pub client_order_id: i64,
+    pub order_index: i64,
+    pub price: f64,
+    pub size: f64,
+    pub is_ask: bool,
+    pub timestamp_ns: u64,
+}
+
+/// Parameters for constructing a V2 `OrderFilled` private event.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct OrderFilledV2Params {
+    pub sequence: u64,
+    pub exchange_id: u8,
+    pub symbol_id: u16,
+    pub exchange_order_id: u64,
+    pub client_order_id: i64,
+    pub order_index: i64,
+    pub fill_price: f64,
+    pub fill_size: f64,
+    pub remaining_size: f64,
+    pub fee_paid: f64,
+    pub is_ask: bool,
+    pub timestamp_ns: u64,
+    pub trade_id: u64,
+}
+
+/// Parameters for constructing a V2 `OrderCanceled` private event.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct OrderCanceledV2Params {
+    pub sequence: u64,
+    pub exchange_id: u8,
+    pub symbol_id: u16,
+    pub exchange_order_id: u64,
+    pub client_order_id: i64,
+    pub order_index: i64,
+    pub remaining_size: f64,
+    pub timestamp_ns: u64,
+}
+
 impl ShmPrivateEventV2 {
-    /// Create an OrderCreated event
+    /// Create an OrderCreated event from structured parameters.
+    pub fn order_created_with(params: OrderCreatedV2Params) -> Self {
+        Self {
+            sequence: params.sequence,
+            exchange_id: params.exchange_id,
+            event_type: EventType::OrderCreated as u8,
+            symbol_id: params.symbol_id,
+            _pad1: 0,
+            exchange_order_id: params.exchange_order_id,
+            fill_price: 0.0,
+            fill_size: 0.0,
+            remaining_size: params.size,
+            fee_paid: 0.0,
+            is_ask: if params.is_ask { 1 } else { 0 },
+            _padding1: [0; 7],
+            client_order_id: params.client_order_id,
+            order_index: params.order_index,
+            original_size: params.size,
+            order_price: params.price,
+            timestamp_ns: params.timestamp_ns,
+            trade_id: 0,
+            fee_source: 0,
+            _reserved: [0; 15],
+        }
+    }
+
+    /// Frozen-compat wrapper for `order_created_with`; prefer `order_created_with` in new code.
+    #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn order_created(
         sequence: u64,
@@ -305,31 +381,48 @@ impl ShmPrivateEventV2 {
         is_ask: bool,
         timestamp_ns: u64,
     ) -> Self {
-        Self {
+        Self::order_created_with(OrderCreatedV2Params {
             sequence,
             exchange_id,
-            event_type: EventType::OrderCreated as u8,
             symbol_id,
-            _pad1: 0,
             exchange_order_id,
-            fill_price: 0.0,
-            fill_size: 0.0,
-            remaining_size: size,
-            fee_paid: 0.0,
-            is_ask: if is_ask { 1 } else { 0 },
-            _padding1: [0; 7],
             client_order_id,
             order_index,
-            original_size: size,
-            order_price: price,
+            price,
+            size,
+            is_ask,
             timestamp_ns,
-            trade_id: 0,
-            fee_source: 0,
+        })
+    }
+
+    /// Create an OrderFilled event from structured parameters.
+    pub fn order_filled_with(params: OrderFilledV2Params) -> Self {
+        Self {
+            sequence: params.sequence,
+            exchange_id: params.exchange_id,
+            event_type: EventType::OrderFilled as u8,
+            symbol_id: params.symbol_id,
+            _pad1: 0,
+            exchange_order_id: params.exchange_order_id,
+            fill_price: params.fill_price,
+            fill_size: params.fill_size,
+            remaining_size: params.remaining_size,
+            fee_paid: params.fee_paid,
+            is_ask: if params.is_ask { 1 } else { 0 },
+            _padding1: [0; 7],
+            client_order_id: params.client_order_id,
+            order_index: params.order_index,
+            original_size: 0.0,
+            order_price: 0.0,
+            timestamp_ns: params.timestamp_ns,
+            trade_id: params.trade_id,
+            fee_source: FeeSource::Unknown as u8,
             _reserved: [0; 15],
         }
     }
 
-    /// Create an OrderFilled event
+    /// Frozen-compat wrapper for `order_filled_with`; prefer `order_filled_with` in new code.
+    #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn order_filled(
         sequence: u64,
@@ -346,60 +439,43 @@ impl ShmPrivateEventV2 {
         timestamp_ns: u64,
         trade_id: u64,
     ) -> Self {
-        Self {
+        Self::order_filled_with(OrderFilledV2Params {
             sequence,
             exchange_id,
-            event_type: EventType::OrderFilled as u8,
             symbol_id,
-            _pad1: 0,
             exchange_order_id,
+            client_order_id,
+            order_index,
             fill_price,
             fill_size,
             remaining_size,
             fee_paid,
-            is_ask: if is_ask { 1 } else { 0 },
-            _padding1: [0; 7],
-            client_order_id,
-            order_index,
-            original_size: 0.0,
-            order_price: 0.0,
+            is_ask,
             timestamp_ns,
             trade_id,
-            fee_source: FeeSource::Unknown as u8,
-            _reserved: [0; 15],
-        }
+        })
     }
 
     /// Create an OrderCanceled event
-    #[allow(clippy::too_many_arguments)]
-    pub fn order_canceled(
-        sequence: u64,
-        exchange_id: u8,
-        symbol_id: u16,
-        exchange_order_id: u64,
-        client_order_id: i64,
-        order_index: i64,
-        remaining_size: f64,
-        timestamp_ns: u64,
-    ) -> Self {
+    pub fn order_canceled(params: OrderCanceledV2Params) -> Self {
         Self {
-            sequence,
-            exchange_id,
+            sequence: params.sequence,
+            exchange_id: params.exchange_id,
             event_type: EventType::OrderCanceled as u8,
-            symbol_id,
+            symbol_id: params.symbol_id,
             _pad1: 0,
-            exchange_order_id,
+            exchange_order_id: params.exchange_order_id,
             fill_price: 0.0,
             fill_size: 0.0,
-            remaining_size,
+            remaining_size: params.remaining_size,
             fee_paid: 0.0,
             is_ask: 0,
             _padding1: [0; 7],
-            client_order_id,
-            order_index,
+            client_order_id: params.client_order_id,
+            order_index: params.order_index,
             original_size: 0.0,
             order_price: 0.0,
-            timestamp_ns,
+            timestamp_ns: params.timestamp_ns,
             trade_id: 0,
             fee_source: 0,
             _reserved: [0; 15],

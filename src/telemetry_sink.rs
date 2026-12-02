@@ -357,9 +357,21 @@ mod tests {
     async fn writes_session_order_snapshot_and_stop_lines() {
         let dir = std::env::temp_dir().join(format!("aleph-telemetry-{}", uuid::Uuid::new_v4()));
         let sink = TelemetrySink::open(&dir, &session("s1")).unwrap();
-        let fill = ShmPrivateEventV2::order_filled(
-            9, 2, 1, 55, 1001, 77, 2500.5, 0.02, 0.0, -0.001, true, 123, 4242,
-        );
+        let fill = ShmPrivateEventV2::order_filled_with(crate::types::OrderFilledV2Params {
+            sequence: 9,
+            exchange_id: 2,
+            symbol_id: 1,
+            exchange_order_id: 55,
+            client_order_id: 1001,
+            order_index: 77,
+            fill_price: 2500.5,
+            fill_size: 0.02,
+            remaining_size: 0.0,
+            fee_paid: -0.001,
+            is_ask: true,
+            timestamp_ns: 123,
+            trade_id: 4242,
+        });
         sink.order_event(&fill);
         sink.snapshot(StrategySnapshot {
             equity: 1000.0,
@@ -411,21 +423,21 @@ mod tests {
         // labeled as a current feeder labels an explicit rate.
         for (seq, is_ask, price, trade) in [(1, false, 2000.0, 11), (2, true, 2010.0, 12)] {
             sink.order_event(
-                &ShmPrivateEventV2::order_filled(
-                    seq,
-                    2,
-                    1,
-                    50 + seq,
-                    100 + seq as i64,
-                    7,
-                    price,
-                    0.1,
-                    0.0,
-                    -0.002,
+                &ShmPrivateEventV2::order_filled_with(crate::types::OrderFilledV2Params {
+                    sequence: seq,
+                    exchange_id: 2,
+                    symbol_id: 1,
+                    exchange_order_id: 50 + seq,
+                    client_order_id: 100 + seq as i64,
+                    order_index: 7,
+                    fill_price: price,
+                    fill_size: 0.1,
+                    remaining_size: 0.0,
+                    fee_paid: -0.002,
                     is_ask,
-                    0,
-                    trade,
-                )
+                    timestamp_ns: 0,
+                    trade_id: trade,
+                })
                 .with_fee_source(crate::types::events::FeeSource::RateDerived),
             );
         }
@@ -465,9 +477,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("aleph-mark-{}", uuid::Uuid::new_v4()));
         let sink = TelemetrySink::open(&dir, &session("mark")).unwrap();
         sink.order_event(
-            &ShmPrivateEventV2::order_filled(
-                1, 2, 1, 51, 101, 7, 2000.0, 0.1, 0.0, -0.002, false, 0, 11,
-            )
+            &ShmPrivateEventV2::order_filled_with(crate::types::OrderFilledV2Params {
+                sequence: 1,
+                exchange_id: 2,
+                symbol_id: 1,
+                exchange_order_id: 51,
+                client_order_id: 101,
+                order_index: 7,
+                fill_price: 2000.0,
+                fill_size: 0.1,
+                remaining_size: 0.0,
+                fee_paid: -0.002,
+                is_ask: false,
+                timestamp_ns: 0,
+                trade_id: 11,
+            })
             .with_fee_source(crate::types::events::FeeSource::RateDerived),
         );
         let marked = StrategySnapshot {

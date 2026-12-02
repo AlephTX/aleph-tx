@@ -13,7 +13,10 @@ ConditionPathExists=/etc/aleph-tx/arcus_xyz_basis.env
 # disabled (manual start only) so a halted session never loops back into live quoting.
 User=aleph-tx-trader
 Group=aleph-tx-trader
-CPUAffinity=1
+# Core layout (4+ vCPU): Feeder=0, Live=1 (Track 01/03), ArcusXYZ=2 (Track 02), Track03=3.
+# Decoupled from Core 1 so Track 02 never contends with aleph-tx-live.
+# On a 2-vCPU VM, add a systemd drop-in (`systemctl edit aleph-tx-arcus-xyz`) with CPUAffinity=1.
+CPUAffinity=2
 LimitMEMLOCK=infinity
 StateDirectory=aleph-tx-arcus-xyz
 StateDirectoryMode=0700

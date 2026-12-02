@@ -638,40 +638,40 @@ mod tests {
         trade_id: u64,
         sequence: u64,
     ) {
-        use crate::types::ShmPrivateEventV2;
+        use crate::types::{OrderCreatedV2Params, OrderFilledV2Params, ShmPrivateEventV2};
         let exchange_id = 50_000 + coid as u64;
         let is_ask = side == OrderSide::Sell;
         if tracker.get_order_index(coid).is_none() {
             tracker.start_tracking(coid, side, price, size + remaining);
-            let created = ShmPrivateEventV2::order_created(
+            let created = ShmPrivateEventV2::order_created_with(OrderCreatedV2Params {
                 sequence,
-                2,
-                0,
-                exchange_id,
-                coid,
-                coid,
+                exchange_id: 2,
+                symbol_id: 0,
+                exchange_order_id: exchange_id,
+                client_order_id: coid,
+                order_index: coid,
                 price,
-                size + remaining,
+                size: size + remaining,
                 is_ask,
-                0,
-            );
+                timestamp_ns: 0,
+            });
             tracker.apply_event(&created).unwrap();
         }
-        let fill = ShmPrivateEventV2::order_filled(
-            sequence + 1,
-            2,
-            0,
-            exchange_id,
-            coid,
-            coid,
-            price,
-            size,
-            remaining,
-            0.0,
+        let fill = ShmPrivateEventV2::order_filled_with(OrderFilledV2Params {
+            sequence: sequence + 1,
+            exchange_id: 2,
+            symbol_id: 0,
+            exchange_order_id: exchange_id,
+            client_order_id: coid,
+            order_index: coid,
+            fill_price: price,
+            fill_size: size,
+            remaining_size: remaining,
+            fee_paid: 0.0,
             is_ask,
-            0,
+            timestamp_ns: 0,
             trade_id,
-        );
+        });
         tracker.apply_event(&fill).unwrap();
     }
 

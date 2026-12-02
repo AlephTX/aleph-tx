@@ -28,12 +28,33 @@ REPO_ROOT = SCRIPT_DIR.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from dead_hypothesis_gate import DeadHypothesisError, assert_hypothesis_allowed  # noqa: E402
+from dead_hypothesis_gate import (  # noqa: E402
+    DEFAULT_INVENTORY_REL,
+    DeadHypothesisError,
+    assert_hypothesis_allowed,
+)
 from quant_breaker_suite import BreakerThresholds, run_breaker_suite  # noqa: E402
 from quant_tearsheet import generate_tearsheet, write_tearsheet  # noqa: E402
 
 GATE_BLOCKED_EXIT = 2
 PORTFOLIO_REPLAY_SUBCOMMAND = "basis-portfolio-replay"
+DEFAULT_INVENTORY_PATH = REPO_ROOT / DEFAULT_INVENTORY_REL
+SPLIT_ROLES = ("selection_dev", "diagnostic", "sealed_holdout")
+
+
+def _parse_positive_int_env(
+    name: str = "ALEPH_MCUM_TRIALS",
+    env: Mapping[str, str] | None = None,
+) -> int | None:
+    src = os.environ if env is None else env
+    raw = (src.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    return val if val > 0 else None
 
 
 class RunnerGateBlockedError(RuntimeError):
@@ -109,6 +130,7 @@ def run_research_pipeline(
     suite: str | None = None,
     arm: str | None = None,
     track: str | None = None,
+    split_role: str = "selection_dev",
     thresholds: BreakerThresholds | None = None,
     hac_max_lag: int | None = None,
     bootstrap_block_len: float = 4.0,
@@ -173,6 +195,7 @@ def run_research_pipeline(
         bootstrap_block_len=bootstrap_block_len,
         bootstrap_n=bootstrap_n,
         bootstrap_seed=bootstrap_seed,
+        env=env,
     )
     tearsheet_json = out_path / "tearsheet.json"
     tearsheet_html = out_path / "tearsheet.html"
@@ -184,6 +207,9 @@ def run_research_pipeline(
     recommended_status = "DEAD" if verdict == "BREAKER_KILLED" else "CANDIDATE"
     kill_reason = _format_kill_reason(breaker_report) if recommended_status == "DEAD" else ""
     evidence_sha256 = _sha256_file(tearsheet_json)
+    m_cum_env = _parse_positive_int_env("ALEPH_MCUM_TRIALS", env=env)
+    ts_summary = tearsheet.get("summary") or {}
+    m_cum_effective = ts_summary.get("dsr_effective_trials", max(1, m_cum_env) if m_cum_env else 1)
 
     manifest: dict[str, Any] = {
         "schema": "alephtx_quant_research_run_v1",
@@ -192,6 +218,9 @@ def run_research_pipeline(
         "track": tearsheet["track_badge"]["track_id"],
         "suite": suite,
         "arm": tearsheet.get("selected_arm"),
+        "split_role": split_role,
+        "m_cum_effective": m_cum_effective,
+        "m_cum_env_applied": m_cum_env,
         "dead_gate": gate_decision,
         "breaker_verdict": verdict,
         "recommended_status": recommended_status,
@@ -204,6 +233,9 @@ def run_research_pipeline(
             "breakeven_extra_bps": tearsheet["cost_breakeven"]["breakeven_extra_bps"],
             "hac_t_stat": (tearsheet["statistics"]["hac"] or {}).get("hac_t_stat"),
             "bootstrap_mean_ci95_lower": (tearsheet["statistics"]["bootstrap"] or {}).get("mean_ci95_lower"),
+            "dsr_effective_trials": m_cum_effective,
+            "m_cum_effective": m_cum_effective,
+            "m_cum_env_applied": m_cum_env,
             "killed_attacks": breaker_report["killed_attacks"],
             "not_evaluated_attacks": breaker_report["not_evaluated_attacks"],
         },
@@ -231,6 +263,8 @@ def run_research_pipeline(
             "observed_utc": observed_utc,
             "track": manifest["track"],
             "arm": manifest["arm"],
+            "split_role": split_role,
+            "m_cum_effective": m_cum_effective,
             "reopen_reason": (reopen_reason or "").strip(),
         }
         with rec_path.open("a", encoding="utf-8") as handle:
@@ -290,6 +324,7 @@ def run_closed_loop_research_pipeline(
     suite: str | None = None,
     arm: str | None = None,
     track: str | None = None,
+    split_role: str = "selection_dev",
     thresholds: BreakerThresholds | None = None,
     hac_max_lag: int | None = None,
     bootstrap_block_len: float = 4.0,
@@ -349,6 +384,7 @@ def run_closed_loop_research_pipeline(
         suite=suite,
         arm=arm,
         track=track,
+        split_role=split_role,
         thresholds=thresholds,
         hac_max_lag=hac_max_lag,
         bootstrap_block_len=bootstrap_block_len,
@@ -408,6 +444,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Optional NDJSON ledger path to append result record",
     )
+    parser.add_argument(
+        "--split-role",
+        choices=SPLIT_ROLES,
+        default="selection_dev",
+        help="Dataset split role; selection_dev records to DEFAULT_INVENTORY_PATH unless --no-record-inventory is set",
+    )
+    parser.add_argument(
+        "--no-record-inventory",
+        action="store_true",
+        help="Disable default methodology inventory recording when --split-role=selection_dev",
+    )
     parser.add_argument("--markout", type=Path, default=None, help="Optional markout / IS attribution JSON")
     parser.add_argument("--param-grid", type=Path, default=None, help="Optional parameter neighborhood JSON")
     parser.add_argument("--degraded", type=Path, default=None, help="Optional latency / 429 degraded cohort JSON")
@@ -439,6 +486,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_latency_drop_pct=args.max_latency_drop_pct,
         strict=args.strict,
     )
+    record_inventory_path = args.record_inventory
+    if (
+        args.split_role == "selection_dev"
+        and record_inventory_path is None
+        and not args.no_record_inventory
+    ):
+        record_inventory_path = DEFAULT_INVENTORY_PATH
+
     try:
         if args.replay_suite_config is not None:
             manifest = run_closed_loop_research_pipeline(
@@ -449,13 +504,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 replay_subcommand=args.replay_subcommand,
                 reopen_reason=args.reopen_reason,
                 inventory_path=args.inventory,
-                record_inventory_path=args.record_inventory,
+                record_inventory_path=record_inventory_path,
                 markout_path=args.markout,
                 param_grid_path=args.param_grid,
                 degraded_path=args.degraded,
                 suite=args.suite,
                 arm=args.arm,
                 track=args.track,
+                split_role=args.split_role,
                 thresholds=thresholds,
                 hac_max_lag=args.hac_max_lag,
                 bootstrap_block_len=args.bootstrap_block_len,
@@ -469,13 +525,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 out_dir=args.out_dir,
                 reopen_reason=args.reopen_reason,
                 inventory_path=args.inventory,
-                record_inventory_path=args.record_inventory,
+                record_inventory_path=record_inventory_path,
                 markout_path=args.markout,
                 param_grid_path=args.param_grid,
                 degraded_path=args.degraded,
                 suite=args.suite,
                 arm=args.arm,
                 track=args.track,
+                split_role=args.split_role,
                 thresholds=thresholds,
                 hac_max_lag=args.hac_max_lag,
                 bootstrap_block_len=args.bootstrap_block_len,

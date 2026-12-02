@@ -2,7 +2,7 @@
 # AlephTX v5.0.0 - Institutional Grade Build System
 # ============================================================================
 
-.PHONY: help build build-rust build-feeder test test-rust test-go check fmt-check benchmark clean status clean-shm
+.PHONY: help build build-rust build-feeder build-release-portable test test-rust test-go check fmt-check benchmark clean status clean-shm
 .PHONY: trade
 .PHONY: dashboard-install dashboard-build dashboard-check dashboard-dev test-python test-research check-repo-hygiene
 .PHONY: lighter-up lighter-down lighter-logs
@@ -37,6 +37,7 @@ help:
 	@echo ""
 	@echo "$(YELLOW)Build Commands:$(NC)"
 	@echo "  make build          - Compile Rust binaries and Go feeder"
+	@echo "  make build-release-portable - Compile portable release binaries (ALEPH_PORTABLE_RELEASE=1) and check RPATH"
 	@echo "  make build-feeder   - Compile Go feeder only"
 	@echo "  make trade          - Check the trading profile offline"
 	@echo "  make trade MODE=shadow - Run zero-credential read-only SHM shadow observer"
@@ -130,6 +131,22 @@ build-feeder:
 	@cd feeder && go build -o feeder-app
 	@cd feeder && go build -o perp-capture ./cmd/perp-capture
 	@echo "$(GREEN)✅ Feeder binary ready$(NC)"
+
+build-release-portable: build-feeder
+	@echo "$(BLUE)🔨 Building portable AlephTX release binaries...$(NC)"
+	ALEPH_PORTABLE_RELEASE=1 cargo build --locked --release
+	@if command -v readelf >/dev/null 2>&1; then \
+		for bin in arcus_xyz_basis entropy_lighter_basis arcus_rh_turnover cross_venue lighter_inventory_mm; do \
+			dyn_info="$$(readelf -d "$(BIN_DIR)/$$bin" 2>/dev/null || true)"; \
+			if echo "$$dyn_info" | grep -qE '/Users/|/home/|/tmp/|/__w/'; then \
+				echo "Non-portable DT_RPATH/DT_RUNPATH detected in $(BIN_DIR)/$$bin" >&2; \
+				exit 1; \
+			fi; \
+		done; \
+	else \
+		echo "readelf not found; skipping Linux DT_RPATH/DT_RUNPATH check"; \
+	fi
+	@echo "$(GREEN)✅ Portable release binaries ready$(NC)"
 
 clean-shm:
 	@echo "$(YELLOW)🧹 Cleaning shared memory...$(NC)"

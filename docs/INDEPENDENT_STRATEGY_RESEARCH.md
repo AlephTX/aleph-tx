@@ -202,6 +202,9 @@ inside the runner. A $500/$1,000 capital scenario must still account for
 cash split across venues, minimum order sizes and reserve capital; changing
 the denominator alone does not create an execution advantage.
 
+In Track 03 shadow sessions, the optional turnover controller paces quotes
+using maker fill volume. Taker exits contribute to PnL and the loss budget.
+
 The baseline is Extended Maker with Lighter Core Standard hedging. Public
 reference fees are Extended 0/2.5 bps and Core Standard 0/0 bps, with the
 Core 300 ms action delay added to the 250 ms transport assumption. These

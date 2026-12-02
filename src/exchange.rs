@@ -463,18 +463,18 @@ impl ShadowExchange {
             ),
             "Shadow failed to start_tracking coid={coid}"
         );
-        let ev = ShmPrivateEventV2::order_created(
-            seq,
-            self.exchange_id,
-            self.symbol_id,
-            oid as u64,
-            coid,
-            oid,
-            params.price,
-            params.size,
-            params.side == Side::Sell,
-            Self::now_ns(),
-        );
+        let ev = ShmPrivateEventV2::order_created_with(crate::types::OrderCreatedV2Params {
+            sequence: seq,
+            exchange_id: self.exchange_id,
+            symbol_id: self.symbol_id,
+            exchange_order_id: oid as u64,
+            client_order_id: coid,
+            order_index: oid,
+            price: params.price,
+            size: params.size,
+            is_ask: params.side == Side::Sell,
+            timestamp_ns: Self::now_ns(),
+        });
         self.tracker.apply_event(&ev)?;
         self.orders_placed.fetch_add(1, AcqRel);
         Ok(PlaceResult {
@@ -486,7 +486,7 @@ impl ShadowExchange {
     }
 
     fn cancel_by_order_index(&self, order_index: i64) -> Result<bool> {
-        use crate::types::ShmPrivateEventV2;
+        use crate::types::{OrderCanceledV2Params, ShmPrivateEventV2};
         use std::sync::atomic::Ordering::AcqRel;
 
         let Some(order) = self
@@ -498,16 +498,16 @@ impl ShadowExchange {
             return Ok(false);
         };
         let seq = self.next_seq.fetch_add(1, AcqRel);
-        let ev = ShmPrivateEventV2::order_canceled(
-            seq,
-            self.exchange_id,
-            self.symbol_id,
-            order.exchange_order_id.unwrap_or(order_index as u64),
-            order.client_order_id,
+        let ev = ShmPrivateEventV2::order_canceled(OrderCanceledV2Params {
+            sequence: seq,
+            exchange_id: self.exchange_id,
+            symbol_id: self.symbol_id,
+            exchange_order_id: order.exchange_order_id.unwrap_or(order_index as u64),
+            client_order_id: order.client_order_id,
             order_index,
-            order.remaining_size(),
-            Self::now_ns(),
-        );
+            remaining_size: order.remaining_size(),
+            timestamp_ns: Self::now_ns(),
+        });
         self.tracker.apply_event(&ev)?;
         self.orders_canceled.fetch_add(1, AcqRel);
         Ok(true)

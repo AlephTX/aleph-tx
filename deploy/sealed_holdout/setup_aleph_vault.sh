@@ -16,6 +16,7 @@ fi
 VAULT_USER="${ALEPH_VAULT_USER:-aleph-vault}"
 VAULT_DIR="${ALEPH_VAULT_DIR:-/mnt/e/AlephTX-Lakehouse/tokyo_holdout_vault}"
 REPO_DIR="${ALEPH_REPO_DIR:-/opt/aleph-tx}"
+PREREG_DIR="/etc/aleph-tx/prereg"
 STATE_DIR="/var/lib/aleph-vault"
 RUNS_DIR="${STATE_DIR}/runs"
 SUDOERS_FILE="/etc/sudoers.d/aleph-sealed-eval"
@@ -34,7 +35,7 @@ install -d -o "${VAULT_USER}" -g "${VAULT_USER}" -m 0700 "${STATE_DIR}" "${RUNS_
 chown -R "${VAULT_USER}:${VAULT_USER}" "${STATE_DIR}"
 chmod 0700 "${STATE_DIR}" "${RUNS_DIR}"
 
-install -d -o root -g root -m 0755 /usr/local/libexec /usr/local/bin
+install -d -o root -g root -m 0755 /etc/aleph-tx "${PREREG_DIR}" /usr/local/libexec /usr/local/bin
 install -o root -g root -m 0755 "${REPO_DIR}/scripts/aleph_sealed_eval_gateway.py" "${GATEWAY_LIBEXEC}"
 
 cat > "${GATEWAY_WRAPPER}" <<'EOF'

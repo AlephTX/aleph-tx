@@ -3,7 +3,9 @@ use super::*;
 #[cfg(not(loom))]
 mod std_tests {
     use super::*;
+    #[cfg(not(miri))]
     use std::sync::atomic::{AtomicBool, fence};
+    #[cfg(not(miri))]
     use std::sync::{Arc, Barrier};
 
     #[test]
@@ -22,6 +24,7 @@ mod std_tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn reads_producer_layout_and_rejects_out_of_bounds() {
         let mut mmap = memmap2::MmapMut::map_anon(HEADER_SIZE + NUM_EXCHANGES * SLOT_SIZE).unwrap();
@@ -51,6 +54,7 @@ mod std_tests {
         assert!(reader.read_depth(u16::MAX, u8::MAX).is_none());
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn open_requires_v12_depth_magic() {
         let path = std::env::temp_dir().join(format!("aleph-dep-magic-{}", uuid::Uuid::new_v4()));
@@ -69,6 +73,7 @@ mod std_tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn concurrent_atomic_seqlock_writer_never_yields_torn_depth_levels() {
         const ITERATIONS: u64 = 20_000;

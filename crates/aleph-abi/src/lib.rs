@@ -9,4 +9,7 @@ pub mod events;
 
 pub use bbo::{FEEDER_RECEIPT_NS_OFFSET, NUM_EXCHANGES, NUM_SYMBOLS, SHM_MAGIC_V12, ShmBboMessage};
 pub use depth::{DEPTH_LEVELS, DEPTH_MAGIC_V12, PriceLevel, ShmDepthSnapshot};
-pub use events::{EventType, FeeSource, ShmPrivateEvent, ShmPrivateEventV2};
+pub use events::{
+    EventType, FeeSource, OrderCanceledV2Params, OrderCreatedV2Params, OrderFilledV1Params,
+    OrderFilledV2Params, ShmPrivateEvent, ShmPrivateEventV2,
+};

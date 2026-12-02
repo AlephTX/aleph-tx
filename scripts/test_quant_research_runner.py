@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -19,6 +21,9 @@ from quant_research_runner import (  # noqa: E402
     RunnerGateBlockedError,
     run_closed_loop_research_pipeline,
     run_research_pipeline,
+)
+from quant_research_runner import (  # noqa: E402
+    main as runner_main,
 )
 
 
@@ -219,6 +224,95 @@ class QuantResearchRunnerTest(unittest.TestCase):
             self.assertEqual(manifest["breaker_verdict"], "SURVIVED")
             self.assertEqual(manifest["closed_loop"]["replay_subcommand"], "basis-portfolio-replay")
             self.assertTrue((out_dir / "rust_replay_raw.json").is_file())
+
+    def test_split_role_default_inventory_recording_and_mcum_passthrough(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inp = root / "healthy.json"
+            payload = _healthy_payload()
+            payload["trials"] = {
+                "arm_a": [4.0, 5.0, 6.0, 4.0, 5.0, 6.0],
+                "arm_b": [1.0, 2.0, 0.5, 1.5, 2.0, 1.0],
+            }
+            inp.write_text(json.dumps(payload), encoding="utf-8")
+
+            mock_default_inv = root / "isolated_default_inventory.ndjson"
+            out_sel = root / "out_sel"
+            with (
+                mock.patch("quant_research_runner.DEFAULT_INVENTORY_PATH", mock_default_inv),
+                mock.patch.dict(os.environ, {"ALEPH_MCUM_TRIALS": "18"}),
+            ):
+                rc = runner_main(
+                    [
+                        "--family",
+                        "sel_dev_auto_rec",
+                        "--input",
+                        str(inp),
+                        "--out-dir",
+                        str(out_sel),
+                        "--inventory",
+                        str(mock_default_inv),
+                        "--strict",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue(mock_default_inv.is_file())
+            lines = mock_default_inv.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 1)
+            rec = json.loads(lines[0])
+            self.assertEqual(rec["strategy_family"], "sel_dev_auto_rec")
+            self.assertEqual(rec["split_role"], "selection_dev")
+            self.assertEqual(rec["m_cum_effective"], 18)
+
+            manifest = json.loads((out_sel / "run_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["split_role"], "selection_dev")
+            self.assertEqual(manifest["m_cum_effective"], 18)
+            self.assertEqual(manifest["m_cum_env_applied"], 18)
+            self.assertEqual(manifest["summary"]["dsr_effective_trials"], 18)
+            tearsheet = json.loads((out_sel / "tearsheet.json").read_text(encoding="utf-8"))
+            self.assertEqual(tearsheet["summary"]["dsr_effective_trials"], 18)
+            self.assertEqual(tearsheet["summary"]["m_cum_env_applied"], 18)
+
+            # `--no-record-inventory` suppresses auto-recording in selection_dev mode.
+            mock_no_rec_inv = root / "should_not_exist_1.ndjson"
+            with mock.patch("quant_research_runner.DEFAULT_INVENTORY_PATH", mock_no_rec_inv):
+                rc_no_rec = runner_main(
+                    [
+                        "--family",
+                        "sel_dev_no_rec",
+                        "--input",
+                        str(inp),
+                        "--out-dir",
+                        str(root / "out_no_rec"),
+                        "--inventory",
+                        str(mock_no_rec_inv),
+                        "--no-record-inventory",
+                        "--strict",
+                    ]
+                )
+            self.assertEqual(rc_no_rec, 0)
+            self.assertFalse(mock_no_rec_inv.exists())
+
+            # `--split-role diagnostic` does not auto-record to DEFAULT_INVENTORY_PATH.
+            mock_diag_inv = root / "should_not_exist_2.ndjson"
+            with mock.patch("quant_research_runner.DEFAULT_INVENTORY_PATH", mock_diag_inv):
+                rc_diag = runner_main(
+                    [
+                        "--family",
+                        "diag_run",
+                        "--input",
+                        str(inp),
+                        "--out-dir",
+                        str(root / "out_diag"),
+                        "--inventory",
+                        str(mock_diag_inv),
+                        "--split-role",
+                        "diagnostic",
+                        "--strict",
+                    ]
+                )
+            self.assertEqual(rc_diag, 0)
+            self.assertFalse(mock_diag_inv.exists())
 
 
 if __name__ == "__main__":

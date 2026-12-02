@@ -27,6 +27,9 @@ from typing import Any, Sequence
 
 PRODUCTION_LEDGER_PATH = Path("/var/lib/aleph-vault/sealed_eval_ledger.jsonl")
 PRODUCTION_RUNS_ROOT = Path("/var/lib/aleph-vault/runs")
+PRODUCTION_PREREG_DIR = Path("/etc/aleph-tx/prereg")
+PRODUCTION_RELEASE_JSON = Path("/opt/aleph-tx/current/release.json")
+PRODUCTION_LIB_DIR = "/opt/aleph-tx/current/lib"
 DEFAULT_INVENTORY_REL = Path(".agent-state/research/methodology_inventory.ndjson")
 CLEAN_CHILD_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ALLOWED_EVALUATORS: dict[str, tuple[str, ...]] = {
@@ -35,6 +38,7 @@ ALLOWED_EVALUATORS: dict[str, tuple[str, ...]] = {
 }
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_COMMIT_HEX_RE = re.compile(r"^[0-9a-fA-F]{7,}$")
 _STRIPPED_KEYS = frozenset(
     {
         "frames",
@@ -96,17 +100,65 @@ def _verify_git_clean(repo_root: Path) -> None:
         raise RuntimeError(f"git working tree is not clean ({len(dirty)} dirty paths)")
 
 
-def _resolve_manifest_in_repo(prereg_manifest: Path, repo_root: Path) -> Path:
-    resolved_repo = repo_root.resolve(strict=True)
-    candidate = prereg_manifest if prereg_manifest.is_absolute() else (resolved_repo / prereg_manifest)
-    resolved_manifest = candidate.resolve(strict=True)
-    if not resolved_manifest.is_relative_to(resolved_repo):
+def _validate_release_json(release_json_path: Path) -> dict[str, str]:
+    if not release_json_path.is_file():
+        raise FileNotFoundError(f"release.json not found: {release_json_path}")
+    try:
+        raw = json.loads(release_json_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"malformed release.json at {release_json_path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"release.json must be a JSON object: {release_json_path}")
+
+    rel_id = raw.get("id")
+    if not isinstance(rel_id, str) or not rel_id.strip():
+        raise ValueError(f"release.json missing non-empty 'id': {release_json_path}")
+
+    src_sha = raw.get("source_sha256")
+    if not isinstance(src_sha, str) or not _HEX64_RE.match(src_sha):
         raise ValueError(
-            f"prereg-manifest escapes repository root {resolved_repo}: {prereg_manifest}"
+            f"release.json invalid 'source_sha256' (expected 64 lowercase hex chars): {release_json_path}"
+        )
+
+    base_commit = raw.get("base_commit")
+    if not isinstance(base_commit, str) or not _COMMIT_HEX_RE.match(base_commit):
+        raise ValueError(
+            f"release.json invalid 'base_commit' (expected >=7 hex chars): {release_json_path}"
+        )
+
+    return {
+        "release_id": rel_id.strip(),
+        "release_source_sha256": src_sha,
+        "base_commit": base_commit,
+    }
+
+
+def _resolve_manifest_in_root(
+    prereg_manifest: Path,
+    root: Path,
+    *,
+    reject_group_world_writable: bool = False,
+) -> Path:
+    resolved_root = root.resolve(strict=True)
+    candidate = prereg_manifest if prereg_manifest.is_absolute() else (resolved_root / prereg_manifest)
+    resolved_manifest = candidate.resolve(strict=True)
+    if not resolved_manifest.is_relative_to(resolved_root):
+        raise ValueError(
+            f"prereg-manifest escapes allowed root {resolved_root}: {prereg_manifest}"
         )
     if not resolved_manifest.is_file():
         raise FileNotFoundError(f"prereg manifest not found: {prereg_manifest}")
+    if reject_group_world_writable:
+        mode = os.stat(resolved_manifest).st_mode
+        if (mode & 0o022) != 0:
+            raise PermissionError(
+                f"prereg manifest must not be group/world-writable (mode={oct(mode & 0o777)}): {resolved_manifest}"
+            )
     return resolved_manifest
+
+
+def _resolve_manifest_in_repo(prereg_manifest: Path, repo_root: Path) -> Path:
+    return _resolve_manifest_in_root(prereg_manifest, repo_root)
 
 
 def _count_methodology_trials(inventory_path: Path) -> int:
@@ -163,6 +215,8 @@ def run_blind_eval_gateway(
     repo_root: Path | None = None,
     inventory_path: Path | None = None,
     skip_git_clean_check: bool = False,
+    release_json_path: Path | None = None,
+    prereg_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Verify integrity/single-shot gates, execute blind eval, and emit sanitized verdict."""
     expected = expected_manifest_sha256.strip().lower()
@@ -170,7 +224,21 @@ def run_blind_eval_gateway(
         raise ValueError("expected-manifest-sha256 must be 64 lowercase hex chars")
 
     effective_repo = _default_repo_root() if repo_root is None else repo_root
-    resolved_manifest = _resolve_manifest_in_repo(prereg_manifest, effective_repo)
+    production_mode = (release_json_path is not None) or (
+        repo_root is None and not (effective_repo / ".git").exists()
+    )
+    if prereg_dir is not None:
+        prereg_root = prereg_dir
+    elif production_mode:
+        prereg_root = PRODUCTION_PREREG_DIR
+    else:
+        prereg_root = effective_repo
+
+    resolved_manifest = _resolve_manifest_in_root(
+        prereg_manifest,
+        prereg_root,
+        reject_group_world_writable=production_mode,
+    )
 
     if eval_command is None:
         base_cmd = ALLOWED_EVALUATORS.get(evaluator)
@@ -182,7 +250,13 @@ def run_blind_eval_gateway(
         if not cmd:
             raise ValueError("eval command must not be empty")
 
-    if not skip_git_clean_check:
+    release_meta: dict[str, str] | None = None
+    if production_mode:
+        effective_release_json = (
+            PRODUCTION_RELEASE_JSON if release_json_path is None else release_json_path
+        )
+        release_meta = _validate_release_json(effective_release_json)
+    elif not skip_git_clean_check:
         _verify_git_clean(effective_repo)
 
     actual_sha = _sha256_file(resolved_manifest)
@@ -192,7 +266,7 @@ def run_blind_eval_gateway(
         )
 
     effective_inventory = (
-        effective_repo.resolve(strict=True) / DEFAULT_INVENTORY_REL
+        effective_repo.resolve(strict=False) / DEFAULT_INVENTORY_REL
         if inventory_path is None
         else inventory_path
     )
@@ -218,6 +292,7 @@ def run_blind_eval_gateway(
         try:
             child_env = {
                 "PATH": CLEAN_CHILD_PATH,
+                "LD_LIBRARY_PATH": PRODUCTION_LIB_DIR,
                 "ALEPH_ALLOW_SEALED_EVAL": "1",
                 "TMPDIR": str(run_dir),
                 "TEMP": str(run_dir),
@@ -246,7 +321,7 @@ def run_blind_eval_gateway(
                 "raw_stdout_redacted": True,
             }
 
-        receipt = {
+        receipt: dict[str, Any] = {
             "schema": "alephtx_sealed_eval_receipt_v1",
             "executed_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "evaluator": evaluator if eval_command is None else "custom_test",
@@ -257,6 +332,8 @@ def run_blind_eval_gateway(
             "returncode": proc.returncode,
             "verdict": sanitized_verdict,
         }
+        if release_meta is not None:
+            receipt.update(release_meta)
         payload = (json.dumps(receipt, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
         os.lseek(lock_fd, 0, os.SEEK_END)
         _write_all(lock_fd, payload)

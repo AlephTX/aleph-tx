@@ -8,6 +8,8 @@ ConditionPathExists=/etc/aleph-tx/live.env
 [Service]
 User=aleph-tx-trader
 Group=aleph-tx-trader
+# Core layout (4+ vCPU): Feeder=0, Live=1 (Track 01/03), ArcusXYZ=2 (Track 02), Track03=3.
+# On a 2-vCPU VM, override via systemd drop-in (`systemctl edit aleph-tx-live`) if needed.
 CPUAffinity=1
 LimitMEMLOCK=infinity
 StateDirectory=aleph-tx-live

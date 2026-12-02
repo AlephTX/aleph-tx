@@ -2463,7 +2463,7 @@ struct Track03ArmRuntime {
     lead_shield_cancels: u64,
     lagrangian: Option<LagrangianTurnoverController>,
     lagrangian_last_window_ms: Option<u64>,
-    lagrangian_window_start_volume_usd: f64,
+    lagrangian_window_start_maker_volume_usd: f64,
     jitter_seq: u64,
     last_quote_refresh_ms: Option<u64>,
     jitter_deferred_ticks: u64,
@@ -3084,7 +3084,7 @@ impl Track03ShadowSession {
                     .lagrangian_controller
                     .map(LagrangianTurnoverController::new),
                 lagrangian_last_window_ms: None,
-                lagrangian_window_start_volume_usd: 0.0,
+                lagrangian_window_start_maker_volume_usd: 0.0,
                 jitter_seq: 0,
                 last_quote_refresh_ms: None,
                 jitter_deferred_ticks: 0,
@@ -3495,15 +3495,15 @@ impl Track03ShadowSession {
                 let elapsed_ms = now_ms.saturating_sub(prev_w);
                 let realized_loss = (-arm.realized_pnl_usd()).max(0.0);
                 let total_loss = (-arm.total_pnl_usd()).max(0.0);
-                let cur_vol = arm.maker_volume_usd + arm.taker_volume_usd;
-                let start_vol = arm.lagrangian_window_start_volume_usd;
+                let maker_volume = arm.maker_volume_usd;
+                let start_maker_volume = arm.lagrangian_window_start_maker_volume_usd;
                 if let Some(ref mut ctrl) = arm.lagrangian {
                     if elapsed_ms >= 1_000 {
-                        let rate_per_min = (cur_vol - start_vol).max(0.0)
+                        let rate_per_min = (maker_volume - start_maker_volume).max(0.0)
                             / ((elapsed_ms as f64 / 60_000.0).max(1e-6));
                         ctrl.observe_window(rate_per_min, realized_loss);
                         arm.lagrangian_last_window_ms = Some(now_ms);
-                        arm.lagrangian_window_start_volume_usd = cur_vol;
+                        arm.lagrangian_window_start_maker_volume_usd = maker_volume;
                     }
                     if ctrl.loss_budget_exhausted(total_loss) {
                         arm.halted = true;
@@ -6479,6 +6479,65 @@ mod tests {
         let r_after_reduce = s.report();
         // Full 1.0 clip ($500) executed on the reducing ask (+0.50 - 1.00 = -0.50 clips).
         assert!((r_after_reduce.pairs[0].inventory_clips - (-0.50)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn track03_lagrangian_pacing_excludes_taker_exit_turnover() {
+        let mut cfg = t3_cfg();
+        let arm = &mut cfg.arms[0];
+        arm.ioc_exit_delay_ms = 330;
+        arm.strategy.quote_notional_usd = 200.5;
+        arm.strategy.as_inventory_skew_gamma = 0.0;
+        arm.strategy.vol_spread_mult = 0.0;
+        arm.strategy.directional_markout_skew_mult = 0.0;
+        arm.strategy.quiet_regime_min_spread_to_vol = 0.0;
+        arm.strategy.quiet_regime_max_entry_vol_bps = None;
+        arm.strategy.max_inventory_hold_ms = 5_000;
+        arm.lagrangian_controller = Some(LagrangianControllerConfig {
+            target_turnover_usd_per_min: 5_000.0,
+            ..LagrangianControllerConfig::default()
+        });
+        let t0 = 1_795_564_800_000;
+        let day = utc_day_from_ms(t0);
+        let mut session = Track03ShadowSession::new(cfg, day).unwrap();
+        session
+            .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 20.0, t0), day)
+            .unwrap()
+            .unwrap();
+        let fill_at = t0 + 100;
+        assert!(
+            session
+                .on_trade_print(Track03TradePrintInput {
+                    symbol_id: 1006,
+                    now_ms: fill_at,
+                    price: 99.97,
+                    size: 5.0,
+                    is_buy_aggressor: false,
+                    recv_ms: fill_at,
+                    utc_day: day,
+                })
+                .unwrap()
+        );
+
+        let exit_at = t0 + 5_200;
+        session
+            .on_target_bbo(1006, exit_at, t3_touch(100.00, 100.04, 20.0, exit_at), day)
+            .unwrap()
+            .unwrap();
+        let before = session.report();
+        assert!(before.maker_volume_usd > 0.0);
+        assert_eq!(before.taker_volume_usd, 0.0);
+        assert_eq!(before.lagrangian_max_lambda, 0.0);
+
+        let next_at = exit_at + 1_000;
+        session
+            .on_target_bbo(1006, next_at, t3_touch(100.00, 100.04, 20.0, next_at), day)
+            .unwrap()
+            .unwrap();
+        let after = session.report();
+        assert_eq!(after.maker_volume_usd, before.maker_volume_usd);
+        assert!(after.taker_volume_usd * 60.0 > 5_000.0);
+        assert_eq!(after.lagrangian_max_lambda, 0.0);
     }
 
     #[test]
