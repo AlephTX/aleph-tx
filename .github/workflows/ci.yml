@@ -38,7 +38,7 @@ jobs:
       - run: ruff check
       - if: matrix.os == 'ubuntu-latest'
         run: pyright
-      - run: cargo deny check --offline licenses bans sources
+      - run: cargo deny --offline check licenses bans sources
       - run: make test
       - run: cargo test --locked --test zero_alloc_hotpath --test ws_codec_fuzz --test same_kernel_golden_parity --test ghost_wiring_e2e --test dst_chaos_sim
       - run: RUSTFLAGS="--cfg loom" cargo test --locked --release -p aleph-shm

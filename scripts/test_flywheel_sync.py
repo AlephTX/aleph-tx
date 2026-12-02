@@ -205,8 +205,7 @@ class FlywheelSyncTests(unittest.TestCase):
         root = self.root / "public_captures"
         root.mkdir()
         cap = self._write_closed_segment(root, "tokyo-bulk-w09.ndjson.gz")
-        args = dict(collector_region="tokyo", split_role="selection_dev")
-        ship_public_bronze(root, **args)
+        ship_public_bronze(root, collector_region="tokyo", split_role="selection_dev")
         receipt_path = root / (cap.name + ".upload_receipt.json")
         digest = sha256(cap.read_bytes()).hexdigest()
         expected = "rclone://fixture:current/" + cap.name
@@ -215,7 +214,13 @@ class FlywheelSyncTests(unittest.TestCase):
             receipt = {"sha256": digest, "bytes": cap.stat().st_size, "remote_uri": uri}
             receipt_path.write_text(json.dumps(receipt))
             runner = mock.Mock(side_effect=AssertionError("valid receipt already exists"))
-            result = ship_public_bronze(root, remote_dir="fixture:current", runner=runner, **args)
+            result = ship_public_bronze(
+                root,
+                remote_dir="fixture:current",
+                runner=runner,
+                collector_region="tokyo",
+                split_role="selection_dev",
+            )
             runner.assert_not_called()
             self.assertEqual(result["shipped_count"], 1)
             item, = result["shipped"]
@@ -230,7 +235,12 @@ class FlywheelSyncTests(unittest.TestCase):
             with self.subTest(change=change):
                 receipt_path.write_text(json.dumps({**receipt, **change}))
                 with self.assertRaisesRegex(ValueError, "receipt"):
-                    ship_public_bronze(root, remote_dir="fixture:current", **args)
+                    ship_public_bronze(
+                        root,
+                        remote_dir="fixture:current",
+                        collector_region="tokyo",
+                        split_role="selection_dev",
+                    )
                 self.assertTrue(cap.exists())
 
     def test_backup_private_telemetry_isolates_paths_online_wal_and_completed_sessions(self) -> None:
@@ -300,7 +310,9 @@ class FlywheelSyncTests(unittest.TestCase):
         self.assertEqual(os.stat(gz_db).st_mode & 0o777, 0o600)
         restored = self.root / "restored.sqlite3"
         with gzip.open(gz_db, "rb") as src, restored.open("wb") as dst:
-            dst.write(src.read())
+            raw_db = src.read()
+            assert isinstance(raw_db, bytes)
+            dst.write(raw_db)
         with sqlite3.connect(restored) as check_conn:
             self.assertEqual(check_conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             count = check_conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
