@@ -11,6 +11,7 @@ import {
 } from './components/Kpis'
 import { Logs } from './components/Logs'
 import { PnlChart } from './components/PnlChart'
+import { ResearchPanel } from './components/ResearchPanel'
 import { StatusBar } from './components/StatusBar'
 import {
   Accounts,
@@ -30,13 +31,14 @@ import {
   useSummary,
 } from './queries'
 
-type WorkspaceTab = 'overview' | 'execution' | 'sessions' | 'infra'
+type WorkspaceTab = 'overview' | 'execution' | 'sessions' | 'infra' | 'research'
 
 const TABS: readonly { id: WorkspaceTab; label: string }[] = [
   { id: 'overview', label: '总览与风控护栏' },
   { id: 'execution', label: '委托与双腿成交' },
   { id: 'sessions', label: '会话矩阵与单位成本' },
   { id: 'infra', label: '行情矩阵与系统日志' },
+  { id: 'research', label: '研究成绩单与 Breaker' },
 ]
 
 export default function App() {
@@ -267,6 +269,15 @@ export default function App() {
               </div>
               <Logs defaultOpen />
             </div>
+          </div>
+
+          {/* Tab Panel 5: Offline Quant TearSheet & 5-Attack Breaker Workbench */}
+          <div
+            role="tabpanel"
+            aria-labelledby="tab-research"
+            hidden={activeTab !== 'research'}
+          >
+            <ResearchPanel />
           </div>
         </main>
       </div>

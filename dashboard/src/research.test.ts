@@ -1,0 +1,108 @@
+import { describe, expect, it } from 'vitest'
+import sampleBundle from './fixtures/research_tearsheets_sample.json'
+import {
+  filterByTrack,
+  parseResearchJsonText,
+  parseResearchPayload,
+  summarizeTrackIsolation,
+} from './research'
+
+describe('research TearSheet & Breaker strict parser', () => {
+  it('parses the synthetic 3-track bundle without cross-track merging', () => {
+    const runs = parseResearchPayload(sampleBundle)
+    expect(runs).toHaveLength(3)
+
+    const summaries = summarizeTrackIsolation(runs)
+    expect(summaries.map((s) => s.trackId)).toEqual([
+      'track01_quant_alpha',
+      'track02_hedge_arb',
+      'track03_incentive_mm',
+    ])
+
+    // Verify zero cross-subsidy aggregation: Track 01 stays +12.05 and Track 03 stays -2.40.
+    expect(summaries[0]!.totalPnlUsd).toBeCloseTo(12.05, 6)
+    expect(summaries[1]!.totalPnlUsd).toBeCloseTo(7.8, 6)
+    expect(summaries[2]!.totalPnlUsd).toBeCloseTo(-2.4, 6)
+    expect(summaries[2]!.worstBreakerVerdict).toBe('KILL')
+  })
+
+  it('parses alephtx_quant_research_run_v1 while preserving null for unknown fields', () => {
+    const manifestJson = JSON.stringify({
+      schema: 'alephtx_quant_research_run_v1',
+      observed_utc: '2026-12-02T00:00:00Z',
+      strategy_family: 'quant_basis',
+      track: 'track01_quant_alpha',
+      suite: 'basis_10h_oos',
+      arm: 'kalman_v1',
+      breaker_verdict: 'PASS',
+      recommended_status: 'CANDIDATE',
+      kill_reason: null,
+      evidence_sha256: 'abc123',
+      summary: {
+        window_count: 3,
+        total_pnl_usd: 9.5,
+        total_traded_notional_usd: 15000,
+        breakeven_extra_bps: 1.8,
+        hac_t_stat: 2.05,
+        bootstrap_mean_ci95_lower: null,
+        killed_attacks: 0,
+        not_evaluated_attacks: 0,
+      },
+    })
+
+    const runs = parseResearchJsonText(manifestJson)
+    expect(runs).toHaveLength(1)
+    const run = runs[0]!
+    expect(run.schema).toBe('alephtx_quant_research_run_v1')
+    expect(run.selectedArm).toBe('kalman_v1')
+    expect(run.risk.totalPnlUsd).toBe(9.5)
+    // Missing/null stats must stay null rather than silent 0 coercion.
+    expect(run.risk.sortino).toBeNull()
+    expect(run.statistics.bootstrapCi95Lower).toBeNull()
+    expect(run.statistics.dsrEffective).toBeNull()
+  })
+
+  it('parses standalone alephtx_quant_breaker_report_v1 JSON', () => {
+    const breakerJson = {
+      schema: 'alephtx_quant_breaker_report_v1',
+      verdict: 'FAIL',
+      killed_attacks: ['A4_rate_limit_429_burst'],
+      not_evaluated_attacks: [],
+      counterexamples: ['A4 blocked exit order during 429 cooldown'],
+      summary: {
+        total_net_usd: -1.25,
+        total_traded_notional_usd: 4200,
+        windows: 2,
+        symbols: ['SYN_SYM'],
+      },
+      attacks: {
+        A4_rate_limit_429_burst: {
+          attack: 'A4_rate_limit_429_burst',
+          name: 'HTTP 429 Cooldown',
+          status: 'FAIL',
+          passed: false,
+          metrics: { blocked_exits: 1 },
+          counterexamples: ['Blocked exempt exit'],
+        },
+      },
+    }
+
+    const runs = parseResearchPayload(breakerJson)
+    expect(runs).toHaveLength(1)
+    expect(runs[0]!.breaker.verdict).toBe('FAIL')
+    expect(runs[0]!.breaker.attacks).toHaveLength(1)
+    expect(runs[0]!.breaker.attacks[0]!.passed).toBe(false)
+  })
+
+  it('filters by track strictly and throws explicit errors on unknown schemas', () => {
+    const runs = parseResearchPayload(sampleBundle)
+    const track02 = filterByTrack(runs, 'track02_hedge_arb')
+    expect(track02).toHaveLength(1)
+    expect(track02[0]!.trackBadge.trackId).toBe('track02_hedge_arb')
+
+    expect(() =>
+      parseResearchPayload({ schema: 'unknown_schema_v99', foo: 'bar' }),
+    ).toThrow(/Unsupported schema/)
+    expect(() => parseResearchPayload([])).toThrow(/empty/)
+  })
+})
