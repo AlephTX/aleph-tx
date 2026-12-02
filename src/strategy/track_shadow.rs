@@ -1104,7 +1104,7 @@ impl LegPosition {
     }
 
     fn unrealized_pnl(&self, mark_px: f64) -> f64 {
-        if self.qty == 0.0 {
+        if self.qty.abs() <= 1e-12 {
             0.0
         } else {
             self.qty * (mark_px - self.avg_entry_px)

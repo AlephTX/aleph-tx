@@ -579,7 +579,7 @@ fn invert_matrix(n: usize, a: &mut [f64]) -> Result<Vec<f64>> {
                 continue;
             }
             let factor = a[row * n + col];
-            if factor == 0.0 {
+            if factor.abs() <= f64::EPSILON {
                 continue;
             }
             for k in 0..n {

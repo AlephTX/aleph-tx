@@ -35,7 +35,6 @@ futures = "0.3"
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 toml = "1"
 uuid = { version = "1", features = ["v4"] }
-dotenv = "0.15"
 flume = "0.12"
 core_affinity = "0.8"
 crossbeam = "0.8"
@@ -83,3 +82,7 @@ path = "src/bin/entropy_lighter_basis.rs"
 [profile.release]
 lto = true
 codegen-units = 1
+
+[lints.clippy]
+await_holding_lock = "deny"
+dbg_macro = "deny"

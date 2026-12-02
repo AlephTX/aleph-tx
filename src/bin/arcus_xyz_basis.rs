@@ -1944,16 +1944,11 @@ async fn run_shadow(config_path: &Path, duration_secs: u64, env_path: Option<&Pa
     Ok(())
 }
 
-// Use the non-mutating dotenv parser so failed profiles or unit tests never mutate process env.
-#[allow(deprecated)]
+// Non-mutating env file parser so failed profiles or unit tests never mutate process env.
 fn read_env(path: &Path) -> Result<HashMap<String, String>> {
     let mut values = HashMap::new();
     if path != Path::new("-") {
-        let entries =
-            dotenv::from_path_iter(path).with_context(|| format!("open env {}", path.display()))?;
-        for entry in entries {
-            let (key, value) = entry
-                .map_err(|_| anyhow::anyhow!("invalid dotenv syntax in {}", path.display()))?;
+        for (key, value) in aleph_tx::env_file::read_env_entries(path)? {
             if CRED_KEYS.contains(&key.as_str()) {
                 ensure!(
                     values.insert(key, value).is_none(),
@@ -2497,7 +2492,10 @@ impl Valuation {
             self.account.core_time,
             self.account.hl_account_time_ms,
         ];
-        let spread = stamps.iter().max().unwrap() - stamps.iter().min().unwrap();
+        let (Some(&max_ts), Some(&min_ts)) = (stamps.iter().max(), stamps.iter().min()) else {
+            bail!("missing valuation timestamps");
+        };
+        let spread = max_ts.saturating_sub(min_ts);
         ensure!(
             spread
                 <= cfg

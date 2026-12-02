@@ -362,7 +362,10 @@ impl Ledger {
                 && order.exchange_id.as_deref() == Some(exchange_id)),
             "Exchange order ID already bound"
         );
-        let order = self.orders.get_mut(logical_id).unwrap();
+        let order = self
+            .orders
+            .get_mut(logical_id)
+            .ok_or_else(|| anyhow::anyhow!("missing prepared order for logical_id {logical_id}"))?;
         ensure!(
             order
                 .exchange_id
@@ -798,7 +801,11 @@ impl Ledger {
                 self.identity(&ack.logical_id, &ack.identity)?;
                 self.bind(&ack.logical_id, &ack.exchange_order_id)?;
                 // ACKs never change position, fills, terminal status or reserves.
-                self.orders.get_mut(&ack.logical_id).unwrap().uncertain = false;
+                let order = self
+                    .orders
+                    .get_mut(&ack.logical_id)
+                    .ok_or_else(|| anyhow::anyhow!("missing order for ack {}", ack.logical_id))?;
+                order.uncertain = false;
             }
             Event::Fill(fill) => {
                 let i = self.identity(&fill.logical_id, &fill.identity)?;
@@ -815,7 +822,10 @@ impl Ledger {
                     "Repeated fill in journal"
                 );
                 self.bind(&fill.logical_id, &fill.exchange_order_id)?;
-                let order = self.orders.get_mut(&fill.logical_id).unwrap();
+                let order = self
+                    .orders
+                    .get_mut(&fill.logical_id)
+                    .ok_or_else(|| anyhow::anyhow!("missing order for fill {}", fill.logical_id))?;
                 let side = order.prepared.intent.side;
                 let cumulative = add(order.filled, fill.quantity)?;
                 ensure!(
@@ -847,7 +857,9 @@ impl Ledger {
                 if let Some(id) = &terminal.exchange_order_id {
                     self.bind(&terminal.logical_id, id)?;
                 }
-                let order = self.orders.get_mut(&terminal.logical_id).unwrap();
+                let order = self.orders.get_mut(&terminal.logical_id).ok_or_else(|| {
+                    anyhow::anyhow!("missing order for terminal {}", terminal.logical_id)
+                })?;
                 ensure!(
                     terminal.exchange_order_id == order.exchange_id
                         && (terminal.exchange_order_id.is_some()

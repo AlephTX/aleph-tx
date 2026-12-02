@@ -542,7 +542,7 @@ impl CrossSectionalEngine {
                         return None;
                     }
                     if self.last_targets.iter().any(|leg| {
-                        leg.symbol_id == asset.symbol_id && leg.target_notional_usd != 0.0
+                        leg.symbol_id == asset.symbol_id && leg.target_notional_usd.abs() > 1e-12
                     }) {
                         active_targets_ready = false;
                     }

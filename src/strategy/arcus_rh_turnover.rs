@@ -1633,13 +1633,13 @@ impl ArcusRhTurnoverEngine {
             )?;
             let rest = signed - hedge_side.sign() * dispatchable;
             self.hedge_residual_qty = if rest.abs() <= 1e-12 { 0.0 } else { rest };
-            if self.hedge_residual_qty != 0.0 {
+            if self.hedge_residual_qty.abs() > 1e-12 {
                 self.hedge_residual_ref_px = ref_maker_px;
             }
             return Ok(dispatchable);
         }
         self.hedge_residual_qty = if signed.abs() <= 1e-12 { 0.0 } else { signed };
-        if self.hedge_residual_qty != 0.0 {
+        if self.hedge_residual_qty.abs() > 1e-12 {
             self.hedge_residual_ref_px = ref_maker_px;
         }
         Ok(0.0)

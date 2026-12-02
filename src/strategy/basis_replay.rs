@@ -1268,7 +1268,9 @@ fn effective_core_with_roundtrip_fee_gate(cfg: &BasisReplayConfig) -> BasisCoreC
             .unwrap_or(2.0 * (cfg.primary_taker_fee_bps + cfg.hedge_taker_fee_bps));
         let existing_4leg_bps = core.total_roundtrip_fee_bps();
         if existing_4leg_bps < mandatory_4leg_bps {
-            if cfg.execution_latency.roundtrip_fee_bps.is_none() && existing_4leg_bps == 0.0 {
+            if cfg.execution_latency.roundtrip_fee_bps.is_none()
+                && existing_4leg_bps.abs() <= f64::EPSILON
+            {
                 core.primary_entry_fee_bps = cfg.primary_taker_fee_bps;
                 core.primary_exit_fee_bps = cfg.primary_taker_fee_bps;
                 core.hedge_entry_fee_bps = cfg.hedge_taker_fee_bps;

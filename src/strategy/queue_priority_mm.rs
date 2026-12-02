@@ -1449,7 +1449,7 @@ impl QueuePriorityMmEngine {
         let skew_bps = skew_factor * self.cfg.inventory_skew_bps_per_full_limit + as_skew_bps;
         let pre_move_alpha_bps = self.cfg.microprice_alpha_weight * microprice_offset_bps
             + self.cfg.tfi_skew_bps * tfi_norm;
-        let directional_fair_px = if pre_move_alpha_bps != 0.0 {
+        let directional_fair_px = if pre_move_alpha_bps.abs() > f64::EPSILON {
             fair_value * (pre_move_alpha_bps / 10_000.0).exp()
         } else {
             fair_value

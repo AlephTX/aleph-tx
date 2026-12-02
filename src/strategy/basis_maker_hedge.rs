@@ -871,7 +871,7 @@ impl MakerHedgeQuoter {
         } else {
             c.e0_bps
         };
-        let skew_q = if c.nonlinear_skew_power > 1.0 && q != 0.0 {
+        let skew_q = if c.nonlinear_skew_power > 1.0 && q.abs() > f64::EPSILON {
             let u = (q.abs() / c.q_max_clips).min(1.0);
             q * (1.0 + (c.nonlinear_skew_power - 1.0) * u.powf(c.nonlinear_skew_power))
         } else {

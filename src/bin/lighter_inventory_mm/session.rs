@@ -370,9 +370,7 @@ struct HedgeSetup {
     signer: HyperliquidSigner,
 }
 
-// Use the non-mutating API so neither dotenv nor a failed profile can change
-// environment variables in an already multithreaded runtime.
-#[allow(deprecated)]
+// Non-mutating env file parser so failed profiles never mutate process env.
 fn read_env(path: &Path) -> Result<HashMap<String, Zeroizing<String>>> {
     let mut values = HashMap::new();
     let known = |k: &str| {
@@ -382,12 +380,7 @@ fn read_env(path: &Path) -> Result<HashMap<String, Zeroizing<String>>> {
             || k == HEDGE_KEY
     };
     if path != Path::new("-") {
-        let entries =
-            dotenv::from_path_iter(path).with_context(|| format!("Open {}", path.display()))?;
-        for entry in entries {
-            // Dotenv parse errors can contain the original secret-bearing line.
-            let (key, value) = entry
-                .map_err(|_| anyhow::anyhow!("Invalid dotenv syntax in {}", path.display()))?;
+        for (key, value) in aleph_tx::env_file::read_env_entries(path)? {
             if known(&key) {
                 ensure!(
                     values.insert(key, Zeroizing::new(value)).is_none(),

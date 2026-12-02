@@ -185,7 +185,11 @@ fn normalize_asset_symbol(raw: &str) -> String {
 }
 
 fn normalize_zero(value: f64) -> f64 {
-    if value == 0.0 { 0.0 } else { value }
+    if value.abs() <= f64::EPSILON {
+        0.0
+    } else {
+        value
+    }
 }
 
 fn compute_depeg_bps(price_usd: f64) -> f64 {
@@ -250,7 +254,7 @@ fn assess_venues(
 
         if snapshot.equity_usd <= 0.0 {
             state.all_positive_equity = false;
-            let util = if snapshot.margin_used_usd == 0.0 {
+            let util = if snapshot.margin_used_usd <= 0.0 {
                 0.0
             } else {
                 1.0

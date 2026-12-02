@@ -1003,7 +1003,7 @@ impl BasisCoreConfig {
             "explicit 4-leg fee rates must be finite and >= 0"
         );
         ensure!(
-            self.fee_rebate_bps.is_finite() && self.fee_rebate_bps == 0.0,
+            self.fee_rebate_bps.is_finite() && self.fee_rebate_bps.abs() <= f64::EPSILON,
             "fee_rebate_bps must be 0.0 under zero-rebate accounting"
         );
         ensure!(

@@ -288,12 +288,12 @@ impl SharedQuotaHeader {
             buf[0..8] == SHARED_QUOTA_MAGIC,
             "shared quota ledger magic mismatch"
         );
-        let version = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+        let version = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
         ensure!(
             version == SHARED_QUOTA_VERSION,
             "unsupported shared quota ledger version: {version}"
         );
-        let capacity = u32::from_le_bytes(buf[12..16].try_into().unwrap());
+        let capacity = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
         ensure!(capacity > 0, "shared quota ledger capacity must be > 0");
         ensure!(
             buf[44] <= 1,
@@ -301,10 +301,16 @@ impl SharedQuotaHeader {
         );
         Ok(Self {
             capacity,
-            write_cursor: u64::from_le_bytes(buf[16..24].try_into().unwrap()),
-            last_now_ms: u64::from_le_bytes(buf[24..32].try_into().unwrap()),
-            cooldown_until_ms: u64::from_le_bytes(buf[32..40].try_into().unwrap()),
-            consecutive_rate_limits: u32::from_le_bytes(buf[40..44].try_into().unwrap()),
+            write_cursor: u64::from_le_bytes([
+                buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
+            ]),
+            last_now_ms: u64::from_le_bytes([
+                buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
+            ]),
+            cooldown_until_ms: u64::from_le_bytes([
+                buf[32], buf[33], buf[34], buf[35], buf[36], buf[37], buf[38], buf[39],
+            ]),
+            consecutive_rate_limits: u32::from_le_bytes([buf[40], buf[41], buf[42], buf[43]]),
             halted: buf[44] != 0,
         })
     }
@@ -444,9 +450,11 @@ impl SharedQuotaBacking {
         let mut out = Vec::with_capacity(self.capacity as usize);
         for chunk in raw.as_chunks::<SHARED_QUOTA_ENTRY_BYTES>().0 {
             out.push(SharedQuotaEntry {
-                ts_ms: u64::from_le_bytes(chunk[0..8].try_into().unwrap()),
-                weight: u32::from_le_bytes(chunk[8..12].try_into().unwrap()),
-                pid: u32::from_le_bytes(chunk[12..16].try_into().unwrap()),
+                ts_ms: u64::from_le_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]),
+                weight: u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
+                pid: u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]),
             });
         }
         Ok(out)

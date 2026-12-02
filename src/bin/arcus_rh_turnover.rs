@@ -864,16 +864,11 @@ async fn run_shadow(config_path: &Path, duration_secs: u64) -> Result<()> {
     Ok(())
 }
 
-// Non-mutating dotenv loader (never writes credentials into process env).
-#[allow(deprecated)]
+// Non-mutating env file loader (never writes credentials into process env).
 fn read_env_map(path: &Path) -> Result<HashMap<String, String>> {
     let mut values = HashMap::new();
     if path != Path::new("-") {
-        let entries =
-            dotenv::from_path_iter(path).with_context(|| format!("open env {}", path.display()))?;
-        for entry in entries {
-            let (key, value) = entry
-                .map_err(|_| anyhow::anyhow!("invalid dotenv syntax in {}", path.display()))?;
+        for (key, value) in aleph_tx::env_file::read_env_entries(path)? {
             if CRED_KEYS.contains(&key.as_str()) {
                 ensure!(
                     values.insert(key, value).is_none(),
