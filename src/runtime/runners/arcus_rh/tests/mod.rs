@@ -14,7 +14,7 @@ use super::live_ops::CanaryLoopOptions;
 use crate::order_budget::IpReadBucketGuard;
 use crate::shm_reader::{NUM_EXCHANGES, NUM_SYMBOLS, SHM_MAGIC_V12, ShmBboMessage};
 use crate::strategy::arcus_rh_turnover::{
-    ArcusMakerOms, ArcusRhTurnoverConfig, OrderSide, VenueBook,
+    ArcusMakerOms, ArcusRhTurnoverConfig, MakerPlaceSubmit, OrderSide, VenueBook,
 };
 use std::env;
 use std::fs;
@@ -133,15 +133,15 @@ pub(super) fn due_books(at_ms: u64) -> (VenueBook, VenueBook) {
 
 pub(super) fn open_pending_cancel_oms(cid: &str, oid: &str, created_ms: u64) -> ArcusMakerOms {
     let mut oms = ArcusMakerOms::new();
-    oms.on_place_submit(
-        1,
-        OrderSide::Buy,
-        cid.to_owned(),
-        cid.to_owned(),
-        100.0,
-        1.0,
-        created_ms,
-    );
+    oms.on_place_submit(MakerPlaceSubmit {
+        order_seq: 1,
+        side: OrderSide::Buy,
+        client_id: cid.to_owned(),
+        intent_id: cid.to_owned(),
+        price: 100.0,
+        qty: 1.0,
+        now_ms: created_ms,
+    });
     oms.on_place_receipt(1, 202, Some(oid.to_owned()), "ACK");
     oms.request_cancel(1, created_ms);
     oms

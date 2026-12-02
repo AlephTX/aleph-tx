@@ -522,6 +522,55 @@ pub struct Track01BboPairInput {
     pub utc_day: i32,
 }
 
+/// Input for [`Track01ShadowSession::on_bbo_pair_with_confirm`].
+#[derive(Debug, Clone, Copy)]
+pub struct Track01BboConfirmInput {
+    pub symbol_id: u16,
+    pub now_ms: u64,
+    pub ref_touch: LeadLagTouch,
+    pub confirm_touch: Option<LeadLagTouch>,
+    pub tgt_touch: LeadLagTouch,
+    pub tgt_bid_sz: f64,
+    pub tgt_ask_sz: f64,
+    pub utc_day: i32,
+}
+
+/// Input for [`Track02ShadowSession::on_maker_trade_print`].
+#[derive(Debug, Clone, Copy)]
+pub struct Track02MakerTradePrintInput {
+    pub symbol_id: u16,
+    pub now_ms: u64,
+    pub trade_px: f64,
+    pub trade_sz: f64,
+    pub is_buy_aggressor: bool,
+    pub hedge: MakerTouch,
+    pub utc_day: i32,
+}
+
+/// Input for [`Track02ShadowSession::on_maker_bbo_cross_diagnostic`].
+#[derive(Debug, Clone, Copy)]
+pub struct Track02MakerBboCrossInput {
+    pub symbol_id: u16,
+    pub now_ms: u64,
+    pub maker: MakerTouch,
+    pub maker_bid_sz: f64,
+    pub maker_ask_sz: f64,
+    pub hedge: MakerTouch,
+    pub utc_day: i32,
+}
+
+/// Input for [`Track03ShadowSession::on_trade_print`].
+#[derive(Debug, Clone, Copy)]
+pub struct Track03TradePrintInput {
+    pub symbol_id: u16,
+    pub now_ms: u64,
+    pub price: f64,
+    pub size: f64,
+    pub is_buy_aggressor: bool,
+    pub recv_ms: u64,
+    pub utc_day: i32,
+}
+
 /// Decoupled Track 01 lead-lag taker shadow session with isolated [`DailyLossGuard`].
 pub struct Track01ShadowSession {
     cfg: Track01ShadowConfig,
@@ -657,32 +706,34 @@ impl Track01ShadowSession {
 
     /// Process one synchronized reference/target BBO pair for `symbol_id`.
     pub fn on_bbo_pair(&mut self, inp: Track01BboPairInput) -> Result<Option<LeadLagAction>> {
-        self.on_bbo_pair_with_confirm(
-            inp.symbol_id,
-            inp.now_ms,
-            inp.ref_touch,
-            None,
-            inp.tgt_touch,
-            inp.tgt_bid_sz,
-            inp.tgt_ask_sz,
-            inp.utc_day,
-        )
+        self.on_bbo_pair_with_confirm(Track01BboConfirmInput {
+            symbol_id: inp.symbol_id,
+            now_ms: inp.now_ms,
+            ref_touch: inp.ref_touch,
+            confirm_touch: None,
+            tgt_touch: inp.tgt_touch,
+            tgt_bid_sz: inp.tgt_bid_sz,
+            tgt_ask_sz: inp.tgt_ask_sz,
+            utc_day: inp.utc_day,
+        })
     }
 
     /// Process one synchronized reference/target BBO pair with an optional confirmation leader
     /// touch wired into [`LeadLagTaker::observe_with_confirm`].
-    #[allow(clippy::too_many_arguments)]
     pub fn on_bbo_pair_with_confirm(
         &mut self,
-        symbol_id: u16,
-        now_ms: u64,
-        ref_touch: LeadLagTouch,
-        confirm_touch: Option<LeadLagTouch>,
-        tgt_touch: LeadLagTouch,
-        tgt_bid_sz: f64,
-        tgt_ask_sz: f64,
-        utc_day: i32,
+        inp: Track01BboConfirmInput,
     ) -> Result<Option<LeadLagAction>> {
+        let Track01BboConfirmInput {
+            symbol_id,
+            now_ms,
+            ref_touch,
+            confirm_touch,
+            tgt_touch,
+            tgt_bid_sz,
+            tgt_ask_sz,
+            utc_day,
+        } = inp;
         let Some(&arm_idx) = self.arm_by_symbol_id.get(&symbol_id) else {
             return Ok(None);
         };
@@ -1813,17 +1864,16 @@ impl Track02ShadowSession {
     }
 
     /// Simulate passive fill on strict maker trade-through and immediate hedge against `hedge`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn on_maker_trade_print(
-        &mut self,
-        symbol_id: u16,
-        now_ms: u64,
-        trade_px: f64,
-        trade_sz: f64,
-        is_buy_aggressor: bool,
-        hedge: MakerTouch,
-        utc_day: i32,
-    ) -> Result<bool> {
+    pub fn on_maker_trade_print(&mut self, inp: Track02MakerTradePrintInput) -> Result<bool> {
+        let Track02MakerTradePrintInput {
+            symbol_id,
+            now_ms,
+            trade_px,
+            trade_sz,
+            is_buy_aggressor,
+            hedge,
+            utc_day,
+        } = inp;
         let Some(&idx) = self.pair_by_symbol_id.get(&symbol_id) else {
             return Ok(false);
         };
@@ -1987,17 +2037,19 @@ impl Track02ShadowSession {
     ///
     /// Triggers a synthetic strict trade-through only when the incoming maker BBO
     /// strictly crosses an active resting quote (`maker.ask < bid` or `maker.bid > ask`).
-    #[allow(clippy::too_many_arguments)]
     pub fn on_maker_bbo_cross_diagnostic(
         &mut self,
-        symbol_id: u16,
-        now_ms: u64,
-        maker: MakerTouch,
-        maker_bid_sz: f64,
-        maker_ask_sz: f64,
-        hedge: MakerTouch,
-        utc_day: i32,
+        inp: Track02MakerBboCrossInput,
     ) -> Result<bool> {
+        let Track02MakerBboCrossInput {
+            symbol_id,
+            now_ms,
+            maker,
+            maker_bid_sz,
+            maker_ask_sz,
+            hedge,
+            utc_day,
+        } = inp;
         let Some(&idx) = self.pair_by_symbol_id.get(&symbol_id) else {
             return Ok(false);
         };
@@ -2027,30 +2079,30 @@ impl Track02ShadowSession {
         if let Some(bid) = quotes.bid
             && maker.ask < bid
         {
-            bid_hit = self.on_maker_trade_print(
+            bid_hit = self.on_maker_trade_print(Track02MakerTradePrintInput {
                 symbol_id,
                 now_ms,
-                maker.ask,
-                maker_ask_sz.max(0.0),
-                false,
+                trade_px: maker.ask,
+                trade_sz: maker_ask_sz.max(0.0),
+                is_buy_aggressor: false,
                 hedge,
                 utc_day,
-            )?;
+            })?;
         }
 
         let mut ask_hit = false;
         if let Some(ask) = self.pairs[idx].latest_quotes.and_then(|q| q.ask)
             && maker.bid > ask
         {
-            ask_hit = self.on_maker_trade_print(
+            ask_hit = self.on_maker_trade_print(Track02MakerTradePrintInput {
                 symbol_id,
                 now_ms,
-                maker.bid,
-                maker_bid_sz.max(0.0),
-                true,
+                trade_px: maker.bid,
+                trade_sz: maker_bid_sz.max(0.0),
+                is_buy_aggressor: true,
                 hedge,
                 utc_day,
-            )?;
+            })?;
         }
 
         Ok(bid_hit || ask_hit)
@@ -3776,17 +3828,16 @@ impl Track03ShadowSession {
     }
 
     /// Process a public trade print using FIFO queue depletion and strict trade-through fill rules.
-    #[allow(clippy::too_many_arguments)]
-    pub fn on_trade_print(
-        &mut self,
-        symbol_id: u16,
-        now_ms: u64,
-        price: f64,
-        size: f64,
-        is_buy_aggressor: bool,
-        recv_ms: u64,
-        utc_day: i32,
-    ) -> Result<bool> {
+    pub fn on_trade_print(&mut self, inp: Track03TradePrintInput) -> Result<bool> {
+        let Track03TradePrintInput {
+            symbol_id,
+            now_ms,
+            price,
+            size,
+            is_buy_aggressor,
+            recv_ms,
+            utc_day,
+        } = inp;
         if self.past_declared_end(now_ms) {
             return Ok(false);
         }
@@ -3987,27 +4038,27 @@ impl Track03ShadowSession {
         let _ = prev_touch;
         let mut bid_hit = false;
         if has_cross_bid {
-            bid_hit = self.on_trade_print(
+            bid_hit = self.on_trade_print(Track03TradePrintInput {
                 symbol_id,
                 now_ms,
-                target.ask,
-                target.ask_sz,
-                false,
-                target.recv_ms,
+                price: target.ask,
+                size: target.ask_sz,
+                is_buy_aggressor: false,
+                recv_ms: target.recv_ms,
                 utc_day,
-            )?;
+            })?;
         }
         let mut ask_hit = false;
         if has_cross_ask {
-            ask_hit = self.on_trade_print(
+            ask_hit = self.on_trade_print(Track03TradePrintInput {
                 symbol_id,
                 now_ms,
-                target.bid,
-                target.bid_sz,
-                true,
-                target.recv_ms,
+                price: target.bid,
+                size: target.bid_sz,
+                is_buy_aggressor: true,
+                recv_ms: target.recv_ms,
                 utc_day,
-            )?;
+            })?;
         }
         Ok(bid_hit || ask_hit)
     }
@@ -4622,29 +4673,29 @@ mod tests {
 
         // Strict trade-through at exact bid price does NOT fill.
         assert!(
-            !s.on_maker_trade_print(
-                1002,
-                t,
-                bid,
-                10.0,
-                false,
-                mk_touch(99.99, 100.01, t),
-                utc_day_from_ms(t),
-            )
+            !s.on_maker_trade_print(Track02MakerTradePrintInput {
+                symbol_id: 1002,
+                now_ms: t,
+                trade_px: bid,
+                trade_sz: 10.0,
+                is_buy_aggressor: false,
+                hedge: mk_touch(99.99, 100.01, t),
+                utc_day: utc_day_from_ms(t),
+            })
             .unwrap()
         );
 
         // Strict trade-through below bid DOES fill and immediately hedges at hedge.bid = 99.99.
         assert!(
-            s.on_maker_trade_print(
-                1002,
-                t,
-                bid - 0.01,
-                10.0,
-                false,
-                mk_touch(99.99, 100.01, t),
-                utc_day_from_ms(t),
-            )
+            s.on_maker_trade_print(Track02MakerTradePrintInput {
+                symbol_id: 1002,
+                now_ms: t,
+                trade_px: bid - 0.01,
+                trade_sz: 10.0,
+                is_buy_aggressor: false,
+                hedge: mk_touch(99.99, 100.01, t),
+                utc_day: utc_day_from_ms(t),
+            })
             .unwrap()
         );
         let r_after_fill = s.report();
@@ -4669,15 +4720,15 @@ mod tests {
             .unwrap();
         let ask = q2.ask.expect("ask should quote");
         assert!(
-            s.on_maker_trade_print(
-                1002,
-                t,
-                ask + 0.01,
-                10.0,
-                true,
-                mk_touch(99.99, 100.01, t - 6_000),
-                utc_day_from_ms(t),
-            )
+            s.on_maker_trade_print(Track02MakerTradePrintInput {
+                symbol_id: 1002,
+                now_ms: t,
+                trade_px: ask + 0.01,
+                trade_sz: 10.0,
+                is_buy_aggressor: true,
+                hedge: mk_touch(99.99, 100.01, t - 6_000),
+                utc_day: utc_day_from_ms(t),
+            })
             .unwrap()
         );
         let r_halted = s.report();
@@ -4880,15 +4931,15 @@ mod tests {
 
         let hedge_touch = mk_touch(99.99, 100.01, t);
         assert!(
-            s.on_maker_trade_print(
-                1002,
-                t,
-                bid - 0.01,
-                10.0,
-                false,
-                hedge_touch,
-                utc_day_from_ms(t),
-            )
+            s.on_maker_trade_print(Track02MakerTradePrintInput {
+                symbol_id: 1002,
+                now_ms: t,
+                trade_px: bid - 0.01,
+                trade_sz: 10.0,
+                is_buy_aggressor: false,
+                hedge: hedge_touch,
+                utc_day: utc_day_from_ms(t),
+            })
             .unwrap()
         );
         let rep = s.report();
@@ -4921,15 +4972,15 @@ mod tests {
 
         // Maker bid hit while hedge book is stale (> max_hedge_stale_ms) -> records unhedged long maker leg and halts.
         assert!(
-            s.on_maker_trade_print(
-                1002,
-                t,
-                bid - 0.01,
-                10.0,
-                false,
-                mk_touch(99.99, 100.01, t - 6_000),
-                utc_day_from_ms(t),
-            )
+            s.on_maker_trade_print(Track02MakerTradePrintInput {
+                symbol_id: 1002,
+                now_ms: t,
+                trade_px: bid - 0.01,
+                trade_sz: 10.0,
+                is_buy_aggressor: false,
+                hedge: mk_touch(99.99, 100.01, t - 6_000),
+                utc_day: utc_day_from_ms(t),
+            })
             .unwrap()
         );
         let rep1 = s.report();
@@ -4972,15 +5023,15 @@ mod tests {
         let maker_spike = mk_touch(ask + 0.02, ask + 0.04, t);
         let hedge_now = mk_touch(ask + 0.01, ask + 0.03, t);
         assert!(
-            s.on_maker_bbo_cross_diagnostic(
-                1002,
-                t,
-                maker_spike,
-                10.0,
-                10.0,
-                hedge_now,
-                utc_day_from_ms(t),
-            )
+            s.on_maker_bbo_cross_diagnostic(Track02MakerBboCrossInput {
+                symbol_id: 1002,
+                now_ms: t,
+                maker: maker_spike,
+                maker_bid_sz: 10.0,
+                maker_ask_sz: 10.0,
+                hedge: hedge_now,
+                utc_day: utc_day_from_ms(t),
+            })
             .unwrap()
         );
         let rep = s.report();
@@ -5005,15 +5056,15 @@ mod tests {
         let stale_maker = mk_touch(ask + 0.02, ask + 0.04, t);
         let fresh_hedge = mk_touch(ask + 0.01, ask + 0.03, now_stale);
         assert!(
-            !s.on_maker_bbo_cross_diagnostic(
-                1002,
-                now_stale,
-                stale_maker,
-                10.0,
-                10.0,
-                fresh_hedge,
-                utc_day_from_ms(now_stale),
-            )
+            !s.on_maker_bbo_cross_diagnostic(Track02MakerBboCrossInput {
+                symbol_id: 1002,
+                now_ms: now_stale,
+                maker: stale_maker,
+                maker_bid_sz: 10.0,
+                maker_ask_sz: 10.0,
+                hedge: fresh_hedge,
+                utc_day: utc_day_from_ms(now_stale),
+            })
             .unwrap()
         );
         assert_eq!(s.report().fills, 0);
@@ -5021,15 +5072,15 @@ mod tests {
         // Future maker recv_ms (> now_ms) must also be dropped.
         let future_maker = mk_touch(bid - 0.04, bid - 0.02, t + 50);
         assert!(
-            !s.on_maker_bbo_cross_diagnostic(
-                1002,
-                t,
-                future_maker,
-                10.0,
-                10.0,
-                mk_touch(99.99, 100.01, t),
-                utc_day_from_ms(t),
-            )
+            !s.on_maker_bbo_cross_diagnostic(Track02MakerBboCrossInput {
+                symbol_id: 1002,
+                now_ms: t,
+                maker: future_maker,
+                maker_bid_sz: 10.0,
+                maker_ask_sz: 10.0,
+                hedge: mk_touch(99.99, 100.01, t),
+                utc_day: utc_day_from_ms(t),
+            })
             .unwrap()
         );
         assert_eq!(s.report().fills, 0);
@@ -5037,15 +5088,15 @@ mod tests {
         // Clock-regressed maker recv_ms (< previous maker recv_ms `t`) must also be dropped.
         let regressed_maker = mk_touch(ask + 0.02, ask + 0.04, t - 10);
         assert!(
-            !s.on_maker_bbo_cross_diagnostic(
-                1002,
-                t + 20,
-                regressed_maker,
-                10.0,
-                10.0,
-                mk_touch(ask + 0.01, ask + 0.03, t + 20),
-                utc_day_from_ms(t + 20),
-            )
+            !s.on_maker_bbo_cross_diagnostic(Track02MakerBboCrossInput {
+                symbol_id: 1002,
+                now_ms: t + 20,
+                maker: regressed_maker,
+                maker_bid_sz: 10.0,
+                maker_ask_sz: 10.0,
+                hedge: mk_touch(ask + 0.01, ask + 0.03, t + 20),
+                utc_day: utc_day_from_ms(t + 20),
+            })
             .unwrap()
         );
         assert_eq!(s.report().fills, 0);
@@ -5053,15 +5104,15 @@ mod tests {
         // Crossed maker book must also be dropped.
         let crossed_maker = mk_touch(ask + 0.05, ask + 0.02, t + 30);
         assert!(
-            !s.on_maker_bbo_cross_diagnostic(
-                1002,
-                t + 30,
-                crossed_maker,
-                10.0,
-                10.0,
-                mk_touch(ask + 0.01, ask + 0.03, t + 30),
-                utc_day_from_ms(t + 30),
-            )
+            !s.on_maker_bbo_cross_diagnostic(Track02MakerBboCrossInput {
+                symbol_id: 1002,
+                now_ms: t + 30,
+                maker: crossed_maker,
+                maker_bid_sz: 10.0,
+                maker_ask_sz: 10.0,
+                hedge: mk_touch(ask + 0.01, ask + 0.03, t + 30),
+                utc_day: utc_day_from_ms(t + 30),
+            })
             .unwrap()
         );
         assert_eq!(s.report().fills, 0);
@@ -5546,32 +5597,32 @@ mod tests {
         let mut t = 10_000_u64;
         for _ in 0..15 {
             let _ = s
-                .on_bbo_pair_with_confirm(
-                    1002,
-                    t,
-                    ll_touch(99.99, 100.01, t),
-                    Some(ll_touch(99.99, 100.01, t)),
-                    ll_touch(99.99, 100.01, t),
-                    10.0,
-                    10.0,
-                    utc_day_from_ms(t),
-                )
+                .on_bbo_pair_with_confirm(Track01BboConfirmInput {
+                    symbol_id: 1002,
+                    now_ms: t,
+                    ref_touch: ll_touch(99.99, 100.01, t),
+                    confirm_touch: Some(ll_touch(99.99, 100.01, t)),
+                    tgt_touch: ll_touch(99.99, 100.01, t),
+                    tgt_bid_sz: 10.0,
+                    tgt_ask_sz: 10.0,
+                    utc_day: utc_day_from_ms(t),
+                })
                 .unwrap();
             t += 100;
         }
 
         // Disagreeing confirm leader suppresses entry -> Idle.
         let disagree = s
-            .on_bbo_pair_with_confirm(
-                1002,
-                t,
-                ll_touch(100.09, 100.11, t),
-                Some(ll_touch(99.95, 99.97, t)),
-                ll_touch(99.99, 100.01, t),
-                10.0,
-                10.0,
-                utc_day_from_ms(t),
-            )
+            .on_bbo_pair_with_confirm(Track01BboConfirmInput {
+                symbol_id: 1002,
+                now_ms: t,
+                ref_touch: ll_touch(100.09, 100.11, t),
+                confirm_touch: Some(ll_touch(99.95, 99.97, t)),
+                tgt_touch: ll_touch(99.99, 100.01, t),
+                tgt_bid_sz: 10.0,
+                tgt_ask_sz: 10.0,
+                utc_day: utc_day_from_ms(t),
+            })
             .unwrap();
         assert_eq!(disagree, Some(LeadLagAction::Idle));
         assert_eq!(s.report().trades, 0);
@@ -5580,16 +5631,16 @@ mod tests {
         // suppresses entry and records stale_book_drops = 1 on confirm_ref_feed.
         let stale_now = t + 6_000;
         let stale_confirm = s
-            .on_bbo_pair_with_confirm(
-                1002,
-                stale_now,
-                ll_touch(100.09, 100.11, stale_now),
-                Some(ll_touch(100.09, 100.11, t)),
-                ll_touch(99.99, 100.01, stale_now),
-                10.0,
-                10.0,
-                utc_day_from_ms(stale_now),
-            )
+            .on_bbo_pair_with_confirm(Track01BboConfirmInput {
+                symbol_id: 1002,
+                now_ms: stale_now,
+                ref_touch: ll_touch(100.09, 100.11, stale_now),
+                confirm_touch: Some(ll_touch(100.09, 100.11, t)),
+                tgt_touch: ll_touch(99.99, 100.01, stale_now),
+                tgt_bid_sz: 10.0,
+                tgt_ask_sz: 10.0,
+                utc_day: utc_day_from_ms(stale_now),
+            })
             .unwrap();
         assert_eq!(stale_confirm, Some(LeadLagAction::Idle));
 
@@ -5597,30 +5648,30 @@ mod tests {
         t = stale_now + 100;
         for _ in 0..15 {
             let _ = s
-                .on_bbo_pair_with_confirm(
-                    1002,
-                    t,
-                    ll_touch(99.99, 100.01, t),
-                    Some(ll_touch(99.99, 100.01, t)),
-                    ll_touch(99.99, 100.01, t),
-                    10.0,
-                    10.0,
-                    utc_day_from_ms(t),
-                )
+                .on_bbo_pair_with_confirm(Track01BboConfirmInput {
+                    symbol_id: 1002,
+                    now_ms: t,
+                    ref_touch: ll_touch(99.99, 100.01, t),
+                    confirm_touch: Some(ll_touch(99.99, 100.01, t)),
+                    tgt_touch: ll_touch(99.99, 100.01, t),
+                    tgt_bid_sz: 10.0,
+                    tgt_ask_sz: 10.0,
+                    utc_day: utc_day_from_ms(t),
+                })
                 .unwrap();
             t += 100;
         }
         let agree = s
-            .on_bbo_pair_with_confirm(
-                1002,
-                t,
-                ll_touch(100.09, 100.11, t),
-                Some(ll_touch(100.03, 100.05, t)),
-                ll_touch(99.99, 100.01, t),
-                10.0,
-                10.0,
-                utc_day_from_ms(t),
-            )
+            .on_bbo_pair_with_confirm(Track01BboConfirmInput {
+                symbol_id: 1002,
+                now_ms: t,
+                ref_touch: ll_touch(100.09, 100.11, t),
+                confirm_touch: Some(ll_touch(100.03, 100.05, t)),
+                tgt_touch: ll_touch(99.99, 100.01, t),
+                tgt_bid_sz: 10.0,
+                tgt_ask_sz: 10.0,
+                utc_day: utc_day_from_ms(t),
+            })
             .unwrap();
         assert!(matches!(
             agree,
@@ -5682,15 +5733,15 @@ mod tests {
 
         // Fill maker ask to build short inventory (-1 clip).
         assert!(
-            s.on_maker_trade_print(
-                1002,
-                t,
-                ask_px + 0.01,
-                10.0,
-                true,
-                mk_touch(99.99, 100.01, t),
-                utc_day_from_ms(t),
-            )
+            s.on_maker_trade_print(Track02MakerTradePrintInput {
+                symbol_id: 1002,
+                now_ms: t,
+                trade_px: ask_px + 0.01,
+                trade_sz: 10.0,
+                is_buy_aggressor: true,
+                hedge: mk_touch(99.99, 100.01, t),
+                utc_day: utc_day_from_ms(t),
+            })
             .unwrap()
         );
         assert!(s.report().pairs[0].inventory_clips < 0.0);
@@ -5755,15 +5806,15 @@ mod tests {
 
         // Fill our resting Bid via strict trade-through to become LONG 2.0 shares ($200).
         assert!(
-            s.on_trade_print(
-                1006,
-                t_ext + 50,
-                99.97,
-                5.0,
-                false,
-                t_ext + 50,
-                utc_day_from_ms(t_ext),
-            )
+            s.on_trade_print(Track03TradePrintInput {
+                symbol_id: 1006,
+                now_ms: t_ext + 50,
+                price: 99.97,
+                size: 5.0,
+                is_buy_aggressor: false,
+                recv_ms: t_ext + 50,
+                utc_day: utc_day_from_ms(t_ext),
+            })
             .unwrap()
         );
         assert!(s.report().arms[0].position_qty > 1.5);
@@ -5819,8 +5870,16 @@ mod tests {
         // Fill Bid at touch via queue overflow (12.0 < 0.75 * 20.0 so sweep cooldown stays off).
         t += 100;
         assert!(
-            s.on_trade_print(1006, t, 99.98, 12.0, false, t, day)
-                .unwrap()
+            s.on_trade_print(Track03TradePrintInput {
+                symbol_id: 1006,
+                now_ms: t,
+                price: 99.98,
+                size: 12.0,
+                is_buy_aggressor: false,
+                recv_ms: t,
+                utc_day: day,
+            })
+            .unwrap()
         );
         // Re-evaluate at calm price -> now Bid (opening) and Ask (reducing) both rest.
         t += 100;
@@ -5866,8 +5925,16 @@ mod tests {
 
         // Fill Bid for $400 (~4 shares at 99.98).
         assert!(
-            s3.on_trade_print(1006, t0 + 50, 99.97, 20.0, false, t0 + 50, day)
-                .unwrap()
+            s3.on_trade_print(Track03TradePrintInput {
+                symbol_id: 1006,
+                now_ms: t0 + 50,
+                price: 99.97,
+                size: 20.0,
+                is_buy_aggressor: false,
+                recv_ms: t0 + 50,
+                utc_day: day,
+            })
+            .unwrap()
         );
 
         // Price plunges 7% -> MTM loss ~$28 > $20 DailyLossGuard budget -> Track 03 halts!
@@ -5898,8 +5965,16 @@ mod tests {
 
         // Exit print closes position via the preserved reduce-only Ask; subsequent ticks stay flat.
         assert!(
-            s3.on_trade_print(1006, t1 + 50, 93.05, 20.0, true, t1 + 50, day)
-                .unwrap()
+            s3.on_trade_print(Track03TradePrintInput {
+                symbol_id: 1006,
+                now_ms: t1 + 50,
+                price: 93.05,
+                size: 20.0,
+                is_buy_aggressor: true,
+                recv_ms: t1 + 50,
+                utc_day: day,
+            })
+            .unwrap()
         );
         let out_flat = s3
             .on_target_bbo(1006, t1 + 200, t3_touch(92.98, 93.02, 20.0, t1 + 200), day)
@@ -5988,15 +6063,31 @@ mod tests {
 
         // At-touch sell print of 3.0 only depletes queue_ahead (5.0 -> 2.0), zero fill!
         assert!(
-            !s.on_trade_print(1006, t0 + 100, 99.98, 3.0, false, t0 + 100, day)
-                .unwrap()
+            !s.on_trade_print(Track03TradePrintInput {
+                symbol_id: 1006,
+                now_ms: t0 + 100,
+                price: 99.98,
+                size: 3.0,
+                is_buy_aggressor: false,
+                recv_ms: t0 + 100,
+                utc_day: day,
+            })
+            .unwrap()
         );
         assert_eq!(s.report().fills, 0);
 
         // Next at-touch sell print of 4.0 overflows queue_ahead (2.0) -> fills 2.0 @ 99.98 (~$199.96)!
         assert!(
-            s.on_trade_print(1006, t0 + 200, 99.98, 4.0, false, t0 + 200, day)
-                .unwrap()
+            s.on_trade_print(Track03TradePrintInput {
+                symbol_id: 1006,
+                now_ms: t0 + 200,
+                price: 99.98,
+                size: 4.0,
+                is_buy_aggressor: false,
+                recv_ms: t0 + 200,
+                utc_day: day,
+            })
+            .unwrap()
         );
         assert_eq!(s.report().maker_fills, 1);
 
@@ -6007,8 +6098,16 @@ mod tests {
             .on_target_bbo(1006, t1, t3_touch(100.02, 100.06, 10.0, t1), day)
             .unwrap();
         assert!(
-            s.on_trade_print(1006, t1 + 50, 100.07, 5.0, true, t1 + 50, day)
-                .unwrap()
+            s.on_trade_print(Track03TradePrintInput {
+                symbol_id: 1006,
+                now_ms: t1 + 50,
+                price: 100.07,
+                size: 5.0,
+                is_buy_aggressor: true,
+                recv_ms: t1 + 50,
+                utc_day: day,
+            })
+            .unwrap()
         );
         let rep1 = s.report();
         assert_eq!(rep1.maker_fills, 2);
@@ -6028,8 +6127,16 @@ mod tests {
 
         // Cycle 2: enter Long @ 100.02, hold past max_inventory_hold_ms (5000ms) -> ReduceOnlyIoc taker exit!
         assert!(
-            s.on_trade_print(1006, t1 + 100, 100.01, 5.0, false, t1 + 100, day)
-                .unwrap()
+            s.on_trade_print(Track03TradePrintInput {
+                symbol_id: 1006,
+                now_ms: t1 + 100,
+                price: 100.01,
+                size: 5.0,
+                is_buy_aggressor: false,
+                recv_ms: t1 + 100,
+                utc_day: day,
+            })
+            .unwrap()
         );
         let t2 = t1 + 5_200;
         let out_ioc = s
@@ -6156,15 +6263,15 @@ mod tests {
 
         // Fill maker bid to carry +1.0 clip long inventory (ask is reduce-only, bid is opening).
         assert!(
-            s.on_maker_trade_print(
-                1002,
-                t,
-                bid - 0.01,
-                10.0,
-                false,
-                mk_touch(99.99, 100.01, t),
-                utc_day_from_ms(t),
-            )
+            s.on_maker_trade_print(Track02MakerTradePrintInput {
+                symbol_id: 1002,
+                now_ms: t,
+                trade_px: bid - 0.01,
+                trade_sz: 10.0,
+                is_buy_aggressor: false,
+                hedge: mk_touch(99.99, 100.01, t),
+                utc_day: utc_day_from_ms(t),
+            })
             .unwrap()
         );
         assert!(s.report().pairs[0].inventory_clips > 0.0);
@@ -6224,8 +6331,16 @@ mod tests {
 
         // Fill Bid at 99.98; then drop mid sharply to 99.84 (-14 bps) after 1.1s so bid_markout_ewma_bps <= -1.5 bps!
         assert!(
-            s.on_trade_print(1006, t0 + 50, 99.97, 20.0, false, t0 + 50, day)
-                .unwrap()
+            s.on_trade_print(Track03TradePrintInput {
+                symbol_id: 1006,
+                now_ms: t0 + 50,
+                price: 99.97,
+                size: 20.0,
+                is_buy_aggressor: false,
+                recv_ms: t0 + 50,
+                utc_day: day,
+            })
+            .unwrap()
         );
         let t1 = t0 + 1_200;
         let out1 = s
@@ -6320,15 +6435,15 @@ mod tests {
 
         // Opening fill in Caution must scale by caution_size_scale (0.50 * $500 = $250 -> +0.50 clips).
         assert!(
-            s.on_maker_trade_print(
-                1002,
-                t,
-                bid - 0.01,
-                10.0,
-                false,
-                mk_touch(99.99, 100.01, t),
-                utc_day_from_ms(t),
-            )
+            s.on_maker_trade_print(Track02MakerTradePrintInput {
+                symbol_id: 1002,
+                now_ms: t,
+                trade_px: bid - 0.01,
+                trade_sz: 10.0,
+                is_buy_aggressor: false,
+                hedge: mk_touch(99.99, 100.01, t),
+                utc_day: utc_day_from_ms(t),
+            })
             .unwrap()
         );
         let r_after_open = s.report();
@@ -6350,15 +6465,15 @@ mod tests {
             .unwrap();
         let ask = q_next.ask.expect("reducing ask allowed");
         assert!(
-            s.on_maker_trade_print(
-                1002,
-                t,
-                ask + 0.01,
-                10.0,
-                true,
-                mk_touch(99.99, 100.01, t),
-                utc_day_from_ms(t),
-            )
+            s.on_maker_trade_print(Track02MakerTradePrintInput {
+                symbol_id: 1002,
+                now_ms: t,
+                trade_px: ask + 0.01,
+                trade_sz: 10.0,
+                is_buy_aggressor: true,
+                hedge: mk_touch(99.99, 100.01, t),
+                utc_day: utc_day_from_ms(t),
+            })
             .unwrap()
         );
         let r_after_reduce = s.report();
@@ -6390,8 +6505,16 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            s.on_trade_print(1006, t0 + 100, 99.97, 5.0, false, t0 + 100, day)
-                .unwrap()
+            s.on_trade_print(Track03TradePrintInput {
+                symbol_id: 1006,
+                now_ms: t0 + 100,
+                price: 99.97,
+                size: 5.0,
+                is_buy_aggressor: false,
+                recv_ms: t0 + 100,
+                utc_day: day,
+            })
+            .unwrap()
         );
         assert!((s.report().arms[0].position_qty - 2.0).abs() < 1e-9);
 
@@ -6497,15 +6620,15 @@ mod tests {
         // Trade-through arrives against the ALREADY-RESTING bid before quotes are withdrawn.
         t += 10;
         assert!(
-            s.on_maker_trade_print(
-                1002,
-                t,
-                bid - 0.01,
-                5.0,
-                false,
-                mk_touch(99.99, 100.01, t),
-                utc_day_from_ms(t),
-            )
+            s.on_maker_trade_print(Track02MakerTradePrintInput {
+                symbol_id: 1002,
+                now_ms: t,
+                trade_px: bid - 0.01,
+                trade_sz: 5.0,
+                is_buy_aggressor: false,
+                hedge: mk_touch(99.99, 100.01, t),
+                utc_day: utc_day_from_ms(t),
+            })
             .unwrap()
         );
         let rep = s.report();

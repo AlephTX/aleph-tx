@@ -20,7 +20,7 @@ use crate::strategy::arcus_xyz_basis::{
 };
 use crate::strategy::oneleg::{
     BasisVenue, LegOrderPlan, OneLegRecoveryDecision, OneLegRecoveryInput,
-    OrphanImplementationShortfall, OrphanOutcome, evaluate_oneleg_recovery,
+    OrphanImplementationShortfall, OrphanOutcome, OrphanShortfallInput, evaluate_oneleg_recovery,
 };
 use aleph_domain::Clock;
 use anyhow::{Result, ensure};
@@ -381,24 +381,24 @@ fn log_concurrent_pair_miss(state: &mut LiveMutableState, log: &ConcurrentMissLo
                 OrphanOutcome::AbortedAndFlattened
             }
         };
-        let shortfall = OrphanImplementationShortfall::compute(
-            &log.m.intent_id,
-            if arc_ok {
+        let shortfall = OrphanImplementationShortfall::compute(OrphanShortfallInput {
+            intent_id: &log.m.intent_id,
+            first_leg_venue: if arc_ok {
                 BasisVenue::Arcus
             } else {
                 BasisVenue::Hyperliquid
             },
-            log.m.leg_plan.hedge_leg,
-            log.m.direction_arcus_buy,
-            log.m.q,
-            log.m.arc_touch,
-            log.m.arc_px,
-            log.m.hl_touch,
-            log.hl_order_limit_px,
-            state.engine.config().entry_bp,
-            state.engine.config().total_roundtrip_fee_bps() * 0.5,
+            recovery_venue: log.m.leg_plan.hedge_leg,
+            first_leg_is_buy: log.m.direction_arcus_buy,
+            qty: log.m.q,
+            decision_first_px: log.m.arc_touch,
+            actual_first_fill_px: log.m.arc_px,
+            decision_hedge_px: log.m.hl_touch,
+            actual_recovery_px: log.hl_order_limit_px,
+            expected_paired_edge_bps: state.engine.config().entry_bp,
+            fees_paid_bps: state.engine.config().total_roundtrip_fee_bps() * 0.5,
             outcome,
-        );
+        });
         eprintln!(
             "{{\"mode\":\"canary_warn\",\"event\":\"orphan_shortfall\",\"avoided_arcus_taker\":{},\"decision\":{:?},\"shortfall\":{}}}",
             log.m.leg_plan.avoided_arcus_taker_on_hedge,

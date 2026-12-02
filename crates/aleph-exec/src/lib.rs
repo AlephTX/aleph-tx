@@ -27,9 +27,10 @@ pub use journal::{
     TornJournalTail, TurnoverPositionAudit, TurnoverSessionContext, epoch_sidecar_path,
 };
 pub use oms::{
-    DEFAULT_RETIRED_ORDER_CAPACITY, DEFAULT_TRADE_DEDUP_CAPACITY, HedgeDemand, OmsError,
-    OmsEventOutcome, OmsFill, OmsOrder, OmsOrderIdRef, OmsOrderState, OmsRejectedRequest, OmsSide,
-    OmsTimeInForce, PendingCancelDetails, PendingFillCoverage, PendingModifyDetails, UnifiedOms,
+    DEFAULT_RETIRED_ORDER_CAPACITY, DEFAULT_TRADE_DEDUP_CAPACITY, HedgeDemand, OmsCreateRequest,
+    OmsError, OmsEventOutcome, OmsFill, OmsOrder, OmsOrderIdRef, OmsOrderState, OmsRejectedRequest,
+    OmsSide, OmsTimeInForce, PendingCancelDetails, PendingFillCoverage, PendingModifyDetails,
+    UnifiedOms,
 };
 pub use risk_pipeline::{
     DefensiveMode, ExecutionIntentKind, PreTradeRiskPipeline, RiskBlockReason, RiskCheckInput,

@@ -22,7 +22,7 @@ use aleph_tx::strategy::tail_risk::{AdlDeltaBreakerConfig, PairedLeg};
 use aleph_tx::strategy::track_shadow::{
     LeadLagTouch, Track01ArmShadowConfig, Track01BboPairInput, Track01ShadowConfig,
     Track01ShadowSession, Track03ArmShadowConfig, Track03ShadowConfig, Track03ShadowSession,
-    Track03Touch, utc_day_from_ms,
+    Track03Touch, Track03TradePrintInput, utc_day_from_ms,
 };
 use aleph_tx::strategy::track02_allocator::{
     EdgePerQuotaConfig, FundingCarryExitConfig, HybridHedgePlanner, L2DepthClipConfig,
@@ -727,8 +727,16 @@ fn ghost_wiring_track03_lead_shield_lagrangian_and_jitter_alter_execution() {
 
     // While bid cancel is in flight (t0 + 100 < t0 + 50 + 150), trade-through toxic fill lands and increments cancel_in_flight_toxic_fills!
     assert!(
-        s_on.on_trade_print(1006, t0 + 100, 99.95, 5.0, false, t0 + 100, day)
-            .unwrap()
+        s_on.on_trade_print(Track03TradePrintInput {
+            symbol_id: 1006,
+            now_ms: t0 + 100,
+            price: 99.95,
+            size: 5.0,
+            is_buy_aggressor: false,
+            recv_ms: t0 + 100,
+            utc_day: day,
+        })
+        .unwrap()
     );
     let rep_inflight = s_on.report();
     assert!(rep_inflight.arms[0].cancel_in_flight_toxic_fills >= 1);
@@ -744,7 +752,15 @@ fn ghost_wiring_track03_lead_shield_lagrangian_and_jitter_alter_execution() {
     };
     let _ = s_on.on_target_bbo(1006, t_exit, tgt_loss, day).unwrap();
     let _ = s_on
-        .on_trade_print(1006, t_exit + 5, 99.05, 5.0, true, t_exit + 5, day)
+        .on_trade_print(Track03TradePrintInput {
+            symbol_id: 1006,
+            now_ms: t_exit + 5,
+            price: 99.05,
+            size: 5.0,
+            is_buy_aggressor: true,
+            recv_ms: t_exit + 5,
+            utc_day: day,
+        })
         .unwrap();
     let t_next = t_exit + 62_000;
     let tgt_next = Track03Touch {

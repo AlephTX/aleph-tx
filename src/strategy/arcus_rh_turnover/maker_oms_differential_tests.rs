@@ -954,8 +954,15 @@ impl Harness {
             qty,
             now_ms: self.now_ms,
         });
-        self.new
-            .on_place_submit(seq, side, cid.clone(), cid.clone(), price, qty, self.now_ms);
+        self.new.on_place_submit(MakerPlaceSubmit {
+            order_seq: seq,
+            side,
+            client_id: cid.clone(),
+            intent_id: cid.clone(),
+            price,
+            qty,
+            now_ms: self.now_ms,
+        });
         self.orders.push(GenOrder {
             seq,
             cid,
@@ -1445,15 +1452,35 @@ fn submit_both(
         qty: 1.0,
         now_ms: 1_000,
     });
-    new.on_place_submit(
+    new.on_place_submit(MakerPlaceSubmit {
         order_seq,
         side,
-        cid.to_owned(),
-        cid.to_owned(),
-        100.0,
-        1.0,
-        1_000,
-    );
+        client_id: cid.to_owned(),
+        intent_id: cid.to_owned(),
+        price: 100.0,
+        qty: 1.0,
+        now_ms: 1_000,
+    });
+}
+
+fn submit_maker(
+    oms: &mut ArcusMakerOms,
+    order_seq: u64,
+    side: OrderSide,
+    cid: &str,
+    price: f64,
+    qty: f64,
+    now_ms: u64,
+) {
+    oms.on_place_submit(MakerPlaceSubmit {
+        order_seq,
+        side,
+        client_id: cid.to_owned(),
+        intent_id: cid.to_owned(),
+        price,
+        qty,
+        now_ms,
+    });
 }
 
 #[test]
@@ -1553,25 +1580,9 @@ fn on_place_receipt_conflicting_order_id_preserves_local_id_and_flags_reconcilia
     let cid_b = format_arcus_client_id(1, 11).unwrap();
     let cid_c = format_arcus_client_id(1, 12).unwrap();
 
-    oms.on_place_submit(
-        10,
-        OrderSide::Buy,
-        cid_a.clone(),
-        cid_a.clone(),
-        100.0,
-        1.0,
-        1_000,
-    );
+    submit_maker(&mut oms, 10, OrderSide::Buy, &cid_a, 100.0, 1.0, 1_000);
     oms.on_place_receipt(10, 200, Some("ord-A".to_owned()), "OPEN");
-    oms.on_place_submit(
-        11,
-        OrderSide::Sell,
-        cid_b.clone(),
-        cid_b.clone(),
-        100.1,
-        2.0,
-        1_010,
-    );
+    submit_maker(&mut oms, 11, OrderSide::Sell, &cid_b, 100.1, 2.0, 1_010);
 
     // Live conflict on 202 receipt: ord-A belongs to order 10.
     oms.on_place_receipt(11, 202, Some("ord-A".to_owned()), "ACK");
@@ -1583,15 +1594,7 @@ fn on_place_receipt_conflicting_order_id_preserves_local_id_and_flags_reconcilia
     assert_eq!(oms.find_seq(Some(&cid_a), Some("ord-A")), Some(10));
 
     // Live conflict on 200 OPEN receipt when order 12 already has its own order_id keeps ord-C.
-    oms.on_place_submit(
-        12,
-        OrderSide::Buy,
-        cid_c.clone(),
-        cid_c.clone(),
-        99.9,
-        1.0,
-        1_020,
-    );
+    submit_maker(&mut oms, 12, OrderSide::Buy, &cid_c, 99.9, 1.0, 1_020);
     oms.on_place_receipt(12, 202, Some("ord-C".to_owned()), "ACK");
     oms.on_place_receipt(12, 200, Some("ord-A".to_owned()), "OPEN");
     let ord_c = oms.get(12).unwrap();
@@ -1617,26 +1620,10 @@ fn evaluate_reconciliation_conflicting_order_id_refuses_mutation_and_keeps_confl
     let cid_a = format_arcus_client_id(1, 20).unwrap();
     let cid_b = format_arcus_client_id(1, 21).unwrap();
 
-    oms.on_place_submit(
-        20,
-        OrderSide::Buy,
-        cid_a.clone(),
-        cid_a.clone(),
-        100.0,
-        1.0,
-        1_000,
-    );
+    submit_maker(&mut oms, 20, OrderSide::Buy, &cid_a, 100.0, 1.0, 1_000);
     oms.on_place_receipt(20, 200, Some("ord-A".to_owned()), "OPEN");
 
-    oms.on_place_submit(
-        21,
-        OrderSide::Sell,
-        cid_b.clone(),
-        cid_b.clone(),
-        100.1,
-        2.0,
-        1_010,
-    );
+    submit_maker(&mut oms, 21, OrderSide::Sell, &cid_b, 100.1, 2.0, 1_010);
     oms.on_place_receipt(21, 202, None, "ACK");
 
     // cid_consistent is true (client_id matches B), but order_id belongs to A (live).
@@ -1715,14 +1702,14 @@ fn on_cancel_response_order_not_found_from_open_and_202_aligns_with_oms() {
 
     // 1. From PendingCreate
     let cid_1 = format_arcus_client_id(1, 30).unwrap();
-    oms.on_place_submit(30, OrderSide::Buy, cid_1.clone(), cid_1, 100.0, 1.0, 1_000);
+    submit_maker(&mut oms, 30, OrderSide::Buy, &cid_1, 100.0, 1.0, 1_000);
     oms.on_cancel_response(30, &CancelRpcOutcome::OrderNotFound, 1_010);
     assert_eq!(oms.get(30).unwrap().state, MakerOrderState::PendingCreate);
     assert_eq!(oms.reserved_qty(30), Some(Decimal::ONE));
 
     // 2. From GatewayAccepted202
     let cid_2 = format_arcus_client_id(1, 31).unwrap();
-    oms.on_place_submit(31, OrderSide::Buy, cid_2.clone(), cid_2, 100.0, 1.5, 1_020);
+    submit_maker(&mut oms, 31, OrderSide::Buy, &cid_2, 100.0, 1.5, 1_020);
     oms.on_place_receipt(31, 202, Some("ord-31".to_owned()), "ACK");
     assert_eq!(
         oms.get(31).unwrap().state,
@@ -1737,7 +1724,7 @@ fn on_cancel_response_order_not_found_from_open_and_202_aligns_with_oms() {
 
     // 3. From Open
     let cid_3 = format_arcus_client_id(1, 32).unwrap();
-    oms.on_place_submit(32, OrderSide::Sell, cid_3.clone(), cid_3, 100.2, 2.0, 1_040);
+    submit_maker(&mut oms, 32, OrderSide::Sell, &cid_3, 100.2, 2.0, 1_040);
     oms.on_place_receipt(32, 200, Some("ord-32".to_owned()), "OPEN");
     assert_eq!(oms.get(32).unwrap().state, MakerOrderState::Open);
     oms.on_cancel_response(32, &CancelRpcOutcome::OrderNotFound, 1_050);

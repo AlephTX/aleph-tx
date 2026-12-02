@@ -229,6 +229,20 @@ pub enum OmsError {
     },
 }
 
+/// Input parameters for registering a new order intent in [`super::UnifiedOms::submit_create`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OmsCreateRequest {
+    pub client_id: String,
+    pub venue_id: VenueId,
+    pub market_id: VenueMarketId,
+    pub side: OmsSide,
+    pub time_in_force: OmsTimeInForce,
+    pub reduce_only: bool,
+    pub price: Decimal,
+    pub qty: Decimal,
+    pub trace: LatencyTrace,
+}
+
 pub(super) type TradeKey = (VenueId, VenueMarketId, String);
 
 /// Bounded FIFO set of fill keys.

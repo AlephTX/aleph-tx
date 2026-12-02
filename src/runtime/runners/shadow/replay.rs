@@ -1,7 +1,8 @@
 use super::{ReplayEvent, ShadowOutput, TrackKind, load_toml};
 use crate::strategy::track_shadow::{
-    LeadLagTouch, MakerTouch, Track01ShadowConfig, Track01ShadowSession, Track02ShadowConfig,
-    Track02ShadowSession, Track03ShadowConfig, Track03ShadowSession, Track03Touch, utc_day_from_ms,
+    LeadLagTouch, MakerTouch, Track01BboConfirmInput, Track01ShadowConfig, Track01ShadowSession,
+    Track02MakerTradePrintInput, Track02ShadowConfig, Track02ShadowSession, Track03ShadowConfig,
+    Track03ShadowSession, Track03Touch, Track03TradePrintInput, utc_day_from_ms,
 };
 use aleph_domain::Clock;
 use anyhow::{Context, Result, bail};
@@ -79,24 +80,24 @@ fn replay_track01(
             (Some(bid), Some(ask), Some(recv_ms)) => Some(LeadLagTouch { bid, ask, recv_ms }),
             _ => None,
         };
-        let _ = session.on_bbo_pair_with_confirm(
+        let _ = session.on_bbo_pair_with_confirm(Track01BboConfirmInput {
             symbol_id,
             now_ms,
-            LeadLagTouch {
+            ref_touch: LeadLagTouch {
                 bid: ref_bid,
                 ask: ref_ask,
                 recv_ms: ref_recv_ms,
             },
             confirm_touch,
-            LeadLagTouch {
+            tgt_touch: LeadLagTouch {
                 bid: tgt_bid,
                 ask: tgt_ask,
                 recv_ms: tgt_recv_ms,
             },
             tgt_bid_sz,
             tgt_ask_sz,
-            day,
-        )?;
+            utc_day: day,
+        })?;
     }
     Ok(ShadowOutput::Track01(session.report()))
 }
@@ -161,19 +162,19 @@ fn replay_track02(
                 utc_day,
             } => {
                 let day = utc_day.unwrap_or_else(|| utc_day_from_ms(now_ms));
-                let _ = session.on_maker_trade_print(
+                let _ = session.on_maker_trade_print(Track02MakerTradePrintInput {
                     symbol_id,
                     now_ms,
                     trade_px,
                     trade_sz,
                     is_buy_aggressor,
-                    MakerTouch {
+                    hedge: MakerTouch {
                         bid: hedge_bid,
                         ask: hedge_ask,
                         recv_ms: hedge_recv_ms,
                     },
-                    day,
-                )?;
+                    utc_day: day,
+                })?;
             }
             _ => {
                 bail!("Track 02 replay encountered non-Track2 event");
@@ -259,15 +260,15 @@ fn replay_track03(
                 utc_day,
             } => {
                 let day = utc_day.unwrap_or_else(|| utc_day_from_ms(now_ms));
-                let _ = session.on_trade_print(
+                let _ = session.on_trade_print(Track03TradePrintInput {
                     symbol_id,
                     now_ms,
                     price,
                     size,
                     is_buy_aggressor,
-                    recv_ms.unwrap_or(now_ms),
-                    day,
-                )?;
+                    recv_ms: recv_ms.unwrap_or(now_ms),
+                    utc_day: day,
+                })?;
             }
             _ => {
                 bail!("Track 03 replay encountered non-Track3 event");

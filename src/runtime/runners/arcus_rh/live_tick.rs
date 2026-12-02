@@ -17,9 +17,9 @@ use crate::order_budget::{ARCUS_IP_WEIGHT_ACCOUNT, ARCUS_IP_WEIGHT_POSITIONS, Or
 use crate::runtime::app_harness::clock_to_monotonic_instant;
 use crate::strategy::arcus_rh_turnover::{
     ARCUS_JOURNAL_VENUE, ArcusRhTurnoverConfig, BookStepActions, HaltReason,
-    LIGHTER_RH_JOURNAL_VENUE, OrderSide, QuoteActionKind, format_arcus_client_id,
-    round_price_to_tick, round_qty_down_to_lot, turnover_intent_accepted_record,
-    turnover_intent_not_sent_record, turnover_intent_open_record,
+    LIGHTER_RH_JOURNAL_VENUE, MakerPlaceSubmit, OrderSide, QuoteActionKind,
+    TurnoverIntentOpenInput, format_arcus_client_id, round_price_to_tick, round_qty_down_to_lot,
+    turnover_intent_accepted_record, turnover_intent_not_sent_record, turnover_intent_open_record,
 };
 use aleph_domain::{Clock, LatencyTrace};
 use anyhow::{Result, bail};
@@ -403,16 +403,17 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
             tctx.cfg.tick_size,
             dispatch.side.opposite(),
         );
-        tctx.journal.append(&turnover_intent_open_record(
-            &intent_id,
-            LIGHTER_RH_JOURNAL_VENUE,
-            tctx.rh_journal_market_id,
-            "lighter_rh_ioc_hedge",
-            dispatch.side,
-            qty,
-            px,
-            tctx.clock.now_unix_ms(),
-        )?)?;
+        tctx.journal
+            .append(&turnover_intent_open_record(TurnoverIntentOpenInput {
+                intent_id: &intent_id,
+                venue: LIGHTER_RH_JOURNAL_VENUE,
+                market_id: tctx.rh_journal_market_id,
+                kind: "lighter_rh_ioc_hedge",
+                side: dispatch.side,
+                qty,
+                price: px,
+                journal_ms: tctx.clock.now_unix_ms(),
+            })?)?;
         let mut hctx = HedgeVerifyCtx {
             api: tctx.api,
             cfg: tctx.cfg,
@@ -534,25 +535,26 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                 }
                 let cid = format_arcus_client_id(tctx.session_epoch, order_seq)?;
                 let intent_id = cid.clone();
-                tctx.journal.append(&turnover_intent_open_record(
-                    &intent_id,
-                    ARCUS_JOURNAL_VENUE,
-                    u32::from(tctx.api.arcus_market_id()),
-                    "arcus_alo_maker",
-                    side,
-                    qty,
-                    price,
-                    tctx.clock.now_unix_ms(),
-                )?)?;
-                rt.oms.on_place_submit(
+                tctx.journal
+                    .append(&turnover_intent_open_record(TurnoverIntentOpenInput {
+                        intent_id: &intent_id,
+                        venue: ARCUS_JOURNAL_VENUE,
+                        market_id: u32::from(tctx.api.arcus_market_id()),
+                        kind: "arcus_alo_maker",
+                        side,
+                        qty,
+                        price,
+                        journal_ms: tctx.clock.now_unix_ms(),
+                    })?)?;
+                rt.oms.on_place_submit(MakerPlaceSubmit {
                     order_seq,
                     side,
-                    cid.clone(),
-                    intent_id.clone(),
+                    client_id: cid.clone(),
+                    intent_id: intent_id.clone(),
                     price,
                     qty,
-                    tctx.clock.now_unix_ms(),
-                );
+                    now_ms: tctx.clock.now_unix_ms(),
+                });
                 let mut trace = LatencyTrace::new();
                 let t_dec = tctx.clock.now_monotonic_ns();
                 trace.set_strategy_decision(t_dec);

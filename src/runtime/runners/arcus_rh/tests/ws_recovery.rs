@@ -14,8 +14,8 @@ use crate::execution::ExecutionJournal;
 use crate::order_budget::{ArcusColdStartPacerConfig, ArcusThreePoolBudget};
 use crate::strategy::arcus_rh_turnover::{
     ARCUS_JOURNAL_VENUE, ArcusMakerOms, ArcusRhTurnoverConfig, ArcusRhTurnoverEngine,
-    CancelRpcOutcome, OrderSide, QuoteActionKind, VenueBook, format_arcus_client_id,
-    turnover_intent_open_record,
+    CancelRpcOutcome, MakerPlaceSubmit, OrderSide, QuoteActionKind, TurnoverIntentOpenInput,
+    VenueBook, format_arcus_client_id, turnover_intent_open_record,
 };
 use aleph_domain::{Clock, SystemClock};
 use futures::{SinkExt, StreamExt};
@@ -301,15 +301,15 @@ fn rate_limited_variant_and_transmission_failed_classified_safely() {
 
     let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
     let mut oms = ArcusMakerOms::new();
-    oms.on_place_submit(
-        9,
-        OrderSide::Buy,
-        "a-0001-000000000009".to_owned(),
-        "i9".to_owned(),
-        100.0,
-        1.0,
-        1_000,
-    );
+    oms.on_place_submit(MakerPlaceSubmit {
+        order_seq: 9,
+        side: OrderSide::Buy,
+        client_id: "a-0001-000000000009".to_owned(),
+        intent_id: "i9".to_owned(),
+        price: 100.0,
+        qty: 1.0,
+        now_ms: 1_000,
+    });
     let mut budget =
         ArcusThreePoolBudget::new(0, 0.0, ArcusColdStartPacerConfig::default()).unwrap();
     let err = handle_cancel_rpc_outcome(
@@ -390,20 +390,28 @@ async fn apply_arcus_fill_and_ws_terminal_refuse_cross_order_identity_conflict()
             let cid = format_arcus_client_id(1, order_seq).unwrap();
             journal
                 .append(
-                    &turnover_intent_open_record(
-                        &cid,
-                        ARCUS_JOURNAL_VENUE,
-                        1,
-                        "arcus_alo_maker",
+                    &turnover_intent_open_record(TurnoverIntentOpenInput {
+                        intent_id: &cid,
+                        venue: ARCUS_JOURNAL_VENUE,
+                        market_id: 1,
+                        kind: "arcus_alo_maker",
                         side,
                         qty,
                         price,
-                        1_000,
-                    )
+                        journal_ms: 1_000,
+                    })
                     .unwrap(),
                 )
                 .unwrap();
-            oms.on_place_submit(order_seq, side, cid.clone(), cid, price, qty, 1_000);
+            oms.on_place_submit(MakerPlaceSubmit {
+                order_seq,
+                side,
+                client_id: cid.clone(),
+                intent_id: cid,
+                price,
+                qty,
+                now_ms: 1_000,
+            });
             match side {
                 OrderSide::Buy => {
                     oms.on_place_receipt(order_seq, 200, Some("ord-A".to_owned()), "OPEN");

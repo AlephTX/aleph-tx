@@ -9,8 +9,9 @@ use crate::exchanges::hyperliquid::{self, PerpMarket as HlPerpMarket};
 use crate::order_budget::SharedPortfolioGrossLedger;
 use crate::strategy::basis_core::{BasisMarketContext, NormalizedLegBook};
 use crate::strategy::sequential_basis::{
-    EntropyLighterConfig, SequentialAction, SequentialBasisEngine, SequentialLeg,
-    SequentialLegConstraints, SessionBandParams, SessionBandsConfig, ShortfallOutcome,
+    EntropyLighterConfig, SequentialAction, SequentialBasisEngine, SequentialBooksInput,
+    SequentialLeg, SequentialLegConstraints, SessionBandParams, SessionBandsConfig,
+    ShortfallOutcome,
 };
 use crate::strategy::slow_band::CorporateActionGuard;
 use aleph_domain::Clock;
@@ -423,12 +424,14 @@ fn sync_portfolio_ledger_avoids_double_count_and_fails_closed_on_invalid_ref_px(
     let e_book = book(1_100, 1_100, "99.99", "10.0", "100.00", "10.0");
     let l_book = book(1_100, 1_100, "100.25", "10.0", "100.26", "10.0");
     let act = engine.on_books_with_context(
-        1_100,
-        1_100_000,
-        &e_book,
-        &l_book,
-        &daily_loss,
-        None,
+        SequentialBooksInput {
+            now_ms: 1_100,
+            mono_ns: 1_100_000,
+            entropy_book: &e_book,
+            lighter_book: &l_book,
+            daily_loss: &daily_loss,
+            reference_oracle_px: None,
+        },
         BasisMarketContext::default(),
     );
     let qty = match act {

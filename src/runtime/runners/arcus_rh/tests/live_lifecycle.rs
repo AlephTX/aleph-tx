@@ -11,7 +11,8 @@ use crate::execution::ExecutionJournal;
 use crate::order_budget::{IpReadBucketGuard, LighterStandardBudget};
 use crate::runtime::app_harness::clock_to_monotonic_instant;
 use crate::strategy::arcus_rh_turnover::{
-    ArcusMakerOms, ArcusRhTurnoverConfig, ArcusRhTurnoverEngine, OrderSide, VenueBook,
+    ArcusMakerOms, ArcusRhTurnoverConfig, ArcusRhTurnoverEngine, MakerPlaceSubmit, OrderSide,
+    VenueBook,
 };
 use aleph_domain::{Clock, SystemClock};
 use serde_json::json;
@@ -231,15 +232,15 @@ async fn fake_venue_cancel_lease_recovery_requires_empty_orders_and_reconciles_s
     };
     let srv_clean = spawn_fake_venue(init_clean).await;
     let api_clean = HttpFakeVenueApi::new(srv_clean.base_url.clone());
-    oms.on_place_submit(
-        1,
-        OrderSide::Buy,
-        "a-0001-000000000001".to_owned(),
-        "a-0001-000000000001".to_owned(),
-        99.98,
-        1.0,
-        1_000,
-    );
+    oms.on_place_submit(MakerPlaceSubmit {
+        order_seq: 1,
+        side: OrderSide::Buy,
+        client_id: "a-0001-000000000001".to_owned(),
+        intent_id: "a-0001-000000000001".to_owned(),
+        price: 99.98,
+        qty: 1.0,
+        now_ms: 1_000,
+    });
     engine
         .on_book(
             10_000,

@@ -21,7 +21,7 @@ use crate::order_budget::{
 };
 use crate::strategy::arcus_rh_turnover::{
     ArcusMakerOms, ArcusRhTurnoverConfig, ArcusRhTurnoverEngine, MAX_UNRESOLVED_EVIDENCE_ROUNDS,
-    MakerOrderState, OrderSide,
+    MakerOrderState, MakerPlaceSubmit, OrderSide,
 };
 use aleph_domain::{Clock, SystemClock, VirtualClock};
 use futures::{SinkExt, StreamExt};
@@ -39,15 +39,15 @@ async fn uncertain_pending_cancel_order_respects_25_weight_per_sec_over_5_min_si
     let mut journal = ExecutionJournal::open_and_check_restart(&jpath).unwrap();
     let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
     let mut oms = ArcusMakerOms::new();
-    oms.on_place_submit(
-        1,
-        OrderSide::Buy,
-        "a-0001-000000000001".to_owned(),
-        "a-0001-000000000001".to_owned(),
-        100.0,
-        1.0,
-        1_000,
-    );
+    oms.on_place_submit(MakerPlaceSubmit {
+        order_seq: 1,
+        side: OrderSide::Buy,
+        client_id: "a-0001-000000000001".to_owned(),
+        intent_id: "a-0001-000000000001".to_owned(),
+        price: 100.0,
+        qty: 1.0,
+        now_ms: 1_000,
+    });
     oms.request_cancel(1, 1_000);
 
     let base_ts = 1_700_000_000_000_000_u64;
@@ -234,15 +234,15 @@ async fn fills_backfill_defers_on_low_budget_and_halts_on_oversized_window() {
     let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
     let mut oms = ArcusMakerOms::new();
     let cid = "a-0001-000000000001";
-    oms.on_place_submit(
-        1,
-        OrderSide::Buy,
-        cid.to_owned(),
-        cid.to_owned(),
-        100.0,
-        1.0,
-        1_000,
-    );
+    oms.on_place_submit(MakerPlaceSubmit {
+        order_seq: 1,
+        side: OrderSide::Buy,
+        client_id: cid.to_owned(),
+        intent_id: cid.to_owned(),
+        price: 100.0,
+        qty: 1.0,
+        now_ms: 1_000,
+    });
     oms.on_place_receipt(1, 200, Some("oid-td".to_owned()), "OPEN");
     oms.request_cancel(1, 1_100);
     let srv_a = spawn_fake_venue(FakeVenueState::default()).await;
@@ -565,15 +565,15 @@ async fn ws_canceled_with_unapplied_partial_fill_keeps_reservation_until_fill_ap
     let mut budget =
         ArcusThreePoolBudget::new(0, 0.0, ArcusColdStartPacerConfig::default()).unwrap();
     let cid = "a-0001-000000000001";
-    oms.on_place_submit(
-        1,
-        OrderSide::Buy,
-        cid.to_owned(),
-        cid.to_owned(),
-        100.0,
-        1.0,
-        1_000,
-    );
+    oms.on_place_submit(MakerPlaceSubmit {
+        order_seq: 1,
+        side: OrderSide::Buy,
+        client_id: cid.to_owned(),
+        intent_id: cid.to_owned(),
+        price: 100.0,
+        qty: 1.0,
+        now_ms: 1_000,
+    });
     oms.on_place_receipt(1, 200, Some("oid-cp".to_owned()), "OPEN");
     oms.request_cancel(1, 1_100);
     let srv = spawn_fake_venue(FakeVenueState::default()).await;

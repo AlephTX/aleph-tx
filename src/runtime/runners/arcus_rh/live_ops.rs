@@ -18,7 +18,7 @@ use crate::order_budget::{
 use crate::runtime::live_gateway::LiveVenueGateway;
 use crate::strategy::arcus_rh_turnover::{
     ArcusMakerOms, ArcusRhTurnoverConfig, ArcusRhTurnoverEngine, HedgeDispatch, OrderSide,
-    journal_ns_from_ms, turnover_intent_terminal_record,
+    TurnoverIntentTerminalInput, journal_ns_from_ms, turnover_intent_terminal_record,
 };
 use aleph_domain::{Clock, LatencyTrace};
 use anyhow::{Context, Result, bail, ensure};
@@ -266,14 +266,16 @@ pub(crate) async fn recover_cancel_lease<C: Clock>(
 
     for ord in ctx.oms.drain_all() {
         ctx.journal.append(&turnover_intent_terminal_record(
-            &ord.intent_id,
-            ord.order_id.clone(),
-            "canceled_lease_recovery",
-            ord.applied_fill_qty(),
-            ord.price,
-            arc_pos,
-            rh_snap.position,
-            clock.now_unix_ms(),
+            TurnoverIntentTerminalInput {
+                intent_id: &ord.intent_id,
+                order_id: ord.order_id.clone(),
+                status: "canceled_lease_recovery",
+                filled_qty: ord.applied_fill_qty(),
+                avg_px: ord.price,
+                arc_pos,
+                rh_pos: rh_snap.position,
+                journal_ms: clock.now_unix_ms(),
+            },
         )?)?;
     }
     ctx.engine.reset_maker_slots_after_cancel_all();
@@ -508,14 +510,16 @@ pub(crate) async fn verify_rh_hedge_fill<C: Clock + 'static>(
     ctx.engine
         .on_hedge_complete(done_ms, spec.dispatch.hedge_id, filled, spec.px, failed)?;
     ctx.journal.append(&turnover_intent_terminal_record(
-        &spec.intent_id,
-        None,
-        if failed { "failed" } else { "completed" },
-        filled,
-        spec.px,
-        ctx.engine.metrics().arc_confirmed_pos,
-        after_pos,
-        done_ms,
+        TurnoverIntentTerminalInput {
+            intent_id: &spec.intent_id,
+            order_id: None,
+            status: if failed { "failed" } else { "completed" },
+            filled_qty: filled,
+            avg_px: spec.px,
+            arc_pos: ctx.engine.metrics().arc_confirmed_pos,
+            rh_pos: after_pos,
+            journal_ms: done_ms,
+        },
     )?)?;
     Ok(())
 }
@@ -573,14 +577,16 @@ pub(crate) async fn perform_clean_shutdown<C: Clock>(
 
     for ord in ctx.oms.drain_all() {
         ctx.journal.append(&turnover_intent_terminal_record(
-            &ord.intent_id,
-            ord.order_id.clone(),
-            "canceled",
-            ord.applied_fill_qty(),
-            ord.price,
-            arc_pos_now,
-            rh_snap_now.position,
-            clock.now_unix_ms(),
+            TurnoverIntentTerminalInput {
+                intent_id: &ord.intent_id,
+                order_id: ord.order_id.clone(),
+                status: "canceled",
+                filled_qty: ord.applied_fill_qty(),
+                avg_px: ord.price,
+                arc_pos: arc_pos_now,
+                rh_pos: rh_snap_now.position,
+                journal_ms: clock.now_unix_ms(),
+            },
         )?)?;
     }
 

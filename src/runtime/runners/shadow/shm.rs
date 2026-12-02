@@ -2,8 +2,9 @@ use super::{ShadowOutput, ShmSlotDecode, TrackKind, decode_shm_slot, load_toml};
 use crate::runtime::app_harness::{lock_current_memory, pin_current_thread_core};
 use crate::shm_reader::ShmReader;
 use crate::strategy::track_shadow::{
-    LeadLagTouch, MakerTouch, Track01ShadowConfig, Track01ShadowSession, Track02ShadowConfig,
-    Track02ShadowSession, Track03ShadowConfig, Track03ShadowSession, Track03Touch, utc_day_from_ms,
+    LeadLagTouch, MakerTouch, Track01BboConfirmInput, Track01ShadowConfig, Track01ShadowSession,
+    Track02MakerBboCrossInput, Track02ShadowConfig, Track02ShadowSession, Track03ShadowConfig,
+    Track03ShadowSession, Track03Touch, utc_day_from_ms,
 };
 use aleph_domain::{Clock, SystemClock};
 use anyhow::Result;
@@ -133,24 +134,24 @@ fn shm_track01<C: Clock>(
                 continue;
             };
             let now_ms = clock.now_unix_ms();
-            let _ = session.on_bbo_pair_with_confirm(
+            let _ = session.on_bbo_pair_with_confirm(Track01BboConfirmInput {
                 symbol_id,
                 now_ms,
-                LeadLagTouch {
+                ref_touch: LeadLagTouch {
                     bid: ref_slot.bid,
                     ask: ref_slot.ask,
                     recv_ms: ref_slot.recv_ms,
                 },
                 confirm_touch,
-                LeadLagTouch {
+                tgt_touch: LeadLagTouch {
                     bid: tgt_slot.bid,
                     ask: tgt_slot.ask,
                     recv_ms: tgt_slot.recv_ms,
                 },
-                tgt_slot.bid_sz,
-                tgt_slot.ask_sz,
-                utc_day_from_ms(now_ms),
-            )?;
+                tgt_bid_sz: tgt_slot.bid_sz,
+                tgt_ask_sz: tgt_slot.ask_sz,
+                utc_day: utc_day_from_ms(now_ms),
+            })?;
         }
         if !progressed {
             std::thread::sleep(Duration::from_millis(1));
@@ -225,15 +226,15 @@ fn shm_track02<C: Clock>(
                 recv_ms: hedge_slot.recv_ms,
             };
             let utc_day = utc_day_from_ms(now_ms);
-            let _ = session.on_maker_bbo_cross_diagnostic(
+            let _ = session.on_maker_bbo_cross_diagnostic(Track02MakerBboCrossInput {
                 symbol_id,
                 now_ms,
-                maker_touch,
-                maker_slot.bid_sz,
-                maker_slot.ask_sz,
-                hedge_touch,
+                maker: maker_touch,
+                maker_bid_sz: maker_slot.bid_sz,
+                maker_ask_sz: maker_slot.ask_sz,
+                hedge: hedge_touch,
                 utc_day,
-            )?;
+            })?;
             let _ = session.on_pair_books_with_l1(
                 symbol_id,
                 now_ms,

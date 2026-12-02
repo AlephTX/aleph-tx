@@ -241,22 +241,39 @@ pub struct OrphanImplementationShortfall {
     pub outcome: OrphanOutcome,
 }
 
+/// Inputs for computing [`OrphanImplementationShortfall`].
+#[derive(Debug, Clone, Copy)]
+pub struct OrphanShortfallInput<'a> {
+    pub intent_id: &'a str,
+    pub first_leg_venue: BasisVenue,
+    pub recovery_venue: BasisVenue,
+    pub first_leg_is_buy: bool,
+    pub qty: Decimal,
+    pub decision_first_px: Decimal,
+    pub actual_first_fill_px: Decimal,
+    pub decision_hedge_px: Decimal,
+    pub actual_recovery_px: Decimal,
+    pub expected_paired_edge_bps: f64,
+    pub fees_paid_bps: f64,
+    pub outcome: OrphanOutcome,
+}
+
 impl OrphanImplementationShortfall {
-    #[allow(clippy::too_many_arguments)]
-    pub fn compute(
-        intent_id: impl Into<String>,
-        first_leg_venue: BasisVenue,
-        recovery_venue: BasisVenue,
-        first_leg_is_buy: bool,
-        qty: Decimal,
-        decision_first_px: Decimal,
-        actual_first_fill_px: Decimal,
-        decision_hedge_px: Decimal,
-        actual_recovery_px: Decimal,
-        expected_paired_edge_bps: f64,
-        fees_paid_bps: f64,
-        outcome: OrphanOutcome,
-    ) -> Self {
+    pub fn compute(inp: OrphanShortfallInput<'_>) -> Self {
+        let OrphanShortfallInput {
+            intent_id,
+            first_leg_venue,
+            recovery_venue,
+            first_leg_is_buy,
+            qty,
+            decision_first_px,
+            actual_first_fill_px,
+            decision_hedge_px,
+            actual_recovery_px,
+            expected_paired_edge_bps,
+            fees_paid_bps,
+            outcome,
+        } = inp;
         let df = decision_first_px.to_f64().unwrap_or(0.0);
         let af = actual_first_fill_px.to_f64().unwrap_or(df);
         let dh = decision_hedge_px.to_f64().unwrap_or(df);
@@ -302,7 +319,7 @@ impl OrphanImplementationShortfall {
         let shortfall_usd = notional_usd * (total_shortfall_bps / 10_000.0);
 
         Self {
-            intent_id: intent_id.into(),
+            intent_id: intent_id.to_owned(),
             first_leg_venue,
             recovery_venue,
             qty,
@@ -414,20 +431,20 @@ mod tests {
 
     #[test]
     fn implementation_shortfall_accounts_slippage_drift_and_fees() {
-        let report = OrphanImplementationShortfall::compute(
-            "pair-1",
-            BasisVenue::Arcus,
-            BasisVenue::Arcus,
-            true,
-            d("2.0"),
-            d("100.00"),
-            d("100.02"),
-            d("100.08"),
-            d("99.90"),
-            4.85,
-            4.50,
-            OrphanOutcome::AbortedAndFlattened,
-        );
+        let report = OrphanImplementationShortfall::compute(OrphanShortfallInput {
+            intent_id: "pair-1",
+            first_leg_venue: BasisVenue::Arcus,
+            recovery_venue: BasisVenue::Arcus,
+            first_leg_is_buy: true,
+            qty: d("2.0"),
+            decision_first_px: d("100.00"),
+            actual_first_fill_px: d("100.02"),
+            decision_hedge_px: d("100.08"),
+            actual_recovery_px: d("99.90"),
+            expected_paired_edge_bps: 4.85,
+            fees_paid_bps: 4.50,
+            outcome: OrphanOutcome::AbortedAndFlattened,
+        });
         assert!(report.first_leg_slippage_bps > 1.9);
         assert!(report.adverse_drift_bps > 11.5);
         assert!(report.total_shortfall_bps > 20.0);

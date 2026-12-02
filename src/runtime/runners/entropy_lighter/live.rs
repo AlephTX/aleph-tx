@@ -21,7 +21,8 @@ use crate::runtime::app_harness::{
 use crate::runtime::live_gateway::{LiveGatewayBackend, LiveGatewayOp, LiveVenueGateway};
 use crate::strategy::basis_core::BasisMarketContext;
 use crate::strategy::sequential_basis::{
-    SequentialAction, SequentialBasisEngine, SequentialLeg, SequentialState,
+    SequentialAction, SequentialBasisEngine, SequentialBooksInput, SequentialLeg,
+    SequentialLegTerminalInput, SequentialState,
 };
 use crate::transport::http_rest::RestOutcome;
 use aleph_domain::{Clock, SystemClock, VenueId, VenueMarketId};
@@ -309,12 +310,14 @@ pub async fn run_canary_live(
             let eval_mono_ns = clock.now_monotonic_ns().0.saturating_sub(started_mono_ns);
 
             let action = exec_ctx.engine.on_books_with_context(
-                eval_now_ms,
-                eval_mono_ns,
-                &e_book,
-                &l_book,
-                &daily_loss,
-                Some(cached_hl_market.oracle_price),
+                SequentialBooksInput {
+                    now_ms: eval_now_ms,
+                    mono_ns: eval_mono_ns,
+                    entropy_book: &e_book,
+                    lighter_book: &l_book,
+                    daily_loss: &daily_loss,
+                    reference_oracle_px: Some(cached_hl_market.oracle_price),
+                },
                 BasisMarketContext::default(),
             );
 
@@ -406,19 +409,21 @@ pub async fn run_canary_live(
                         )?
                     {
                         blocked_by_portfolio_cap = true;
-                        let _ = exec_ctx.engine.on_leg1_terminal(
-                            eval_now_ms,
-                            eval_mono_ns,
-                            &client_id,
-                            None,
-                            Decimal::ZERO,
-                            Decimal::ZERO,
-                            0.0,
-                            block_reason,
-                            &e_book,
-                            &l_book,
-                            &daily_loss,
-                        )?;
+                        let _ = exec_ctx
+                            .engine
+                            .on_leg1_terminal(SequentialLegTerminalInput {
+                                now_ms: eval_now_ms,
+                                mono_ns: eval_mono_ns,
+                                client_id: &client_id,
+                                venue_order_id: None,
+                                filled_qty: Decimal::ZERO,
+                                avg_fill_px: Decimal::ZERO,
+                                fee_usd: 0.0,
+                                status_label: block_reason,
+                                entropy_book: &e_book,
+                                lighter_book: &l_book,
+                                daily_loss: &daily_loss,
+                            })?;
                     }
                     if !blocked_by_portfolio_cap {
                         let req = LiveLegOrder {
@@ -448,34 +453,23 @@ pub async fn run_canary_live(
 
                         let leg1_mono_ns =
                             clock.now_monotonic_ns().0.saturating_sub(started_mono_ns);
+                        let leg1_term = SequentialLegTerminalInput {
+                            now_ms: leg1_done_ms,
+                            mono_ns: leg1_mono_ns,
+                            client_id: &client_id,
+                            venue_order_id: oid_opt.as_deref(),
+                            filled_qty,
+                            avg_fill_px: avg_px,
+                            fee_usd: leg1_fee_usd,
+                            status_label: &status_lbl,
+                            entropy_book: &post_e_book,
+                            lighter_book: &post_l_book,
+                            daily_loss: &daily_loss,
+                        };
                         let next_act = if is_orphan {
-                            exec_ctx.engine.on_orphan_unwind_terminal(
-                                leg1_done_ms,
-                                leg1_mono_ns,
-                                &client_id,
-                                oid_opt.as_deref(),
-                                filled_qty,
-                                avg_px,
-                                leg1_fee_usd,
-                                &status_lbl,
-                                &post_e_book,
-                                &post_l_book,
-                                &daily_loss,
-                            )?
+                            exec_ctx.engine.on_orphan_unwind_terminal(leg1_term)?
                         } else {
-                            exec_ctx.engine.on_leg1_terminal(
-                                leg1_done_ms,
-                                leg1_mono_ns,
-                                &client_id,
-                                oid_opt.as_deref(),
-                                filled_qty,
-                                avg_px,
-                                leg1_fee_usd,
-                                &status_lbl,
-                                &post_e_book,
-                                &post_l_book,
-                                &daily_loss,
-                            )?
+                            exec_ctx.engine.on_leg1_terminal(leg1_term)?
                         };
 
                         if let SequentialAction::DispatchLeg2 {
@@ -512,19 +506,22 @@ pub async fn run_canary_live(
                             let leg2_fee_usd = estimate_leg_fee_usd(&cfg, leg2, ro2, f2, p2);
                             let leg2_mono_ns =
                                 clock.now_monotonic_ns().0.saturating_sub(started_mono_ns);
-                            let mut follow_act = exec_ctx.engine.on_leg2_terminal(
-                                leg2_done_ms,
-                                leg2_mono_ns,
-                                &cid2,
-                                oid2.as_deref(),
-                                f2,
-                                p2,
-                                leg2_fee_usd,
-                                &st2,
-                                &post2_e_book,
-                                &post2_l_book,
-                                &daily_loss,
-                            )?;
+                            let mut follow_act =
+                                exec_ctx
+                                    .engine
+                                    .on_leg2_terminal(SequentialLegTerminalInput {
+                                        now_ms: leg2_done_ms,
+                                        mono_ns: leg2_mono_ns,
+                                        client_id: &cid2,
+                                        venue_order_id: oid2.as_deref(),
+                                        filled_qty: f2,
+                                        avg_fill_px: p2,
+                                        fee_usd: leg2_fee_usd,
+                                        status_label: &st2,
+                                        entropy_book: &post2_e_book,
+                                        lighter_book: &post2_l_book,
+                                        daily_loss: &daily_loss,
+                                    })?;
                             let mut cur_e_book = post2_e_book;
                             let mut cur_l_book = post2_l_book;
                             for _ in 0..=cfg.orphan_unwind.max_retries + 1 {
@@ -566,17 +563,19 @@ pub async fn run_canary_live(
                                 let uw_mono_ns =
                                     clock.now_monotonic_ns().0.saturating_sub(started_mono_ns);
                                 follow_act = exec_ctx.engine.on_orphan_unwind_terminal(
-                                    uw_done_ms,
-                                    uw_mono_ns,
-                                    &uw_cid,
-                                    uw_oid.as_deref(),
-                                    uw_filled,
-                                    uw_avg_px,
-                                    uw_fee,
-                                    &uw_status,
-                                    &cur_e_book,
-                                    &cur_l_book,
-                                    &daily_loss,
+                                    SequentialLegTerminalInput {
+                                        now_ms: uw_done_ms,
+                                        mono_ns: uw_mono_ns,
+                                        client_id: &uw_cid,
+                                        venue_order_id: uw_oid.as_deref(),
+                                        filled_qty: uw_filled,
+                                        avg_fill_px: uw_avg_px,
+                                        fee_usd: uw_fee,
+                                        status_label: &uw_status,
+                                        entropy_book: &cur_e_book,
+                                        lighter_book: &cur_l_book,
+                                        daily_loss: &daily_loss,
+                                    },
                                 )?;
                             }
                         }

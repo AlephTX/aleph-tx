@@ -9,12 +9,14 @@
 //! canary share one verified state machine.
 
 use crate::execution::{
-    ExecutionJournalRecord, JournalNs, LatencyTrace, OmsError, OmsFill, OmsOrder, OmsOrderIdRef,
-    OmsOrderState, OmsRejectedRequest, OmsSide, OmsTimeInForce, TurnoverPositionAudit,
-    TurnoverSessionContext, UnifiedOms, VenueId, VenueMarketId,
+    ExecutionJournalRecord, JournalNs, LatencyTrace, OmsCreateRequest, OmsError, OmsFill, OmsOrder,
+    OmsOrderIdRef, OmsOrderState, OmsRejectedRequest, OmsSide, OmsTimeInForce,
+    TurnoverPositionAudit, TurnoverSessionContext, UnifiedOms, VenueId, VenueMarketId,
 };
+mod inputs;
 use crate::transport::RejectEffect;
 use anyhow::{Context, Result, bail, ensure};
+pub use inputs::{MakerPlaceSubmit, TurnoverIntentOpenInput, TurnoverIntentTerminalInput};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -3401,38 +3403,29 @@ impl ArcusMakerOms {
         self.oms.total_reserved_qty(Some(MAKER_OMS_MARKET), None)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn on_place_submit(
-        &mut self,
-        order_seq: u64,
-        side: OrderSide,
-        client_id: String,
-        intent_id: String,
-        price: f64,
-        qty: f64,
-        now_ms: u64,
-    ) {
+    pub fn on_place_submit(&mut self, sub: MakerPlaceSubmit) {
         // `UnifiedOms` refuses a non-positive or non-finite price or size and a reused client
         // id. The order is tracked either way (the caller is about to send it), but such an
         // order is never released automatically. Replacing a tracked `order_seq` (the engine
         // never reuses one) leaves the earlier order reserved in `UnifiedOms`.
+        let order_seq = sub.order_seq;
         let accepted = match (
-            maker_oms_decimal_from_f64(price),
-            maker_oms_decimal_from_f64(qty),
+            maker_oms_decimal_from_f64(sub.price),
+            maker_oms_decimal_from_f64(sub.qty),
         ) {
             (Some(px), Some(sz)) => self
                 .oms
-                .submit_create(
-                    client_id.as_str(),
-                    MAKER_OMS_VENUE,
-                    MAKER_OMS_MARKET,
-                    oms_side(side),
-                    OmsTimeInForce::Alo,
-                    false,
-                    px,
-                    sz,
-                    LatencyTrace::default(),
-                )
+                .submit_create(OmsCreateRequest {
+                    client_id: sub.client_id.clone(),
+                    venue_id: MAKER_OMS_VENUE,
+                    market_id: MAKER_OMS_MARKET,
+                    side: oms_side(sub.side),
+                    time_in_force: OmsTimeInForce::Alo,
+                    reduce_only: false,
+                    price: px,
+                    qty: sz,
+                    trace: LatencyTrace::default(),
+                })
                 .is_ok(),
             _ => false,
         };
@@ -3445,16 +3438,16 @@ impl ArcusMakerOms {
             order_seq,
             TrackedMakerOrder {
                 order_seq,
-                side,
-                client_id,
-                intent_id,
+                side: sub.side,
+                client_id: sub.client_id,
+                intent_id: sub.intent_id,
                 order_id: None,
                 state: MakerOrderState::PendingCreate,
-                price,
-                original_qty: qty,
-                remaining_qty: qty,
+                price: sub.price,
+                original_qty: sub.qty,
+                remaining_qty: sub.qty,
                 was_ever_open: false,
-                created_at_ms: now_ms,
+                created_at_ms: sub.now_ms,
                 cancel_requested_at_ms: None,
                 terminal_status: None,
                 reconcile_attempts: 0,
@@ -4475,26 +4468,18 @@ pub fn turnover_session_start_record(
 
 /// Intent opened before dispatch (`IntentPendingCreate`): unresolved until a terminal or
 /// not-sent record.
-#[allow(clippy::too_many_arguments)]
 pub fn turnover_intent_open_record(
-    intent_id: &str,
-    venue: &str,
-    market_id: u32,
-    kind: &str,
-    side: OrderSide,
-    qty: f64,
-    price: f64,
-    journal_ms: u64,
+    inp: TurnoverIntentOpenInput<'_>,
 ) -> Result<ExecutionJournalRecord> {
     Ok(ExecutionJournalRecord::IntentPendingCreate {
-        client_id: intent_id.to_owned(),
-        venue: venue.to_owned(),
-        market_id,
-        side: journal_side(side).to_owned(),
-        qty: turnover_journal_decimal(qty),
-        price: turnover_journal_decimal(price),
-        journal_ns: journal_ns_from_ms(journal_ms)?,
-        kind: Some(kind.to_owned()),
+        client_id: inp.intent_id.to_owned(),
+        venue: inp.venue.to_owned(),
+        market_id: inp.market_id,
+        side: journal_side(inp.side).to_owned(),
+        qty: turnover_journal_decimal(inp.qty),
+        price: turnover_journal_decimal(inp.price),
+        journal_ns: journal_ns_from_ms(inp.journal_ms)?,
+        kind: Some(inp.kind.to_owned()),
     })
 }
 
@@ -4530,27 +4515,19 @@ pub fn turnover_intent_not_sent_record(
 }
 
 /// Terminal intent (`IntentTerminal`) with the fill and both venue positions for audit.
-#[allow(clippy::too_many_arguments)]
 pub fn turnover_intent_terminal_record(
-    intent_id: &str,
-    order_id: Option<String>,
-    status: &str,
-    filled_qty: f64,
-    avg_px: f64,
-    arc_pos: f64,
-    rh_pos: f64,
-    journal_ms: u64,
+    inp: TurnoverIntentTerminalInput<'_>,
 ) -> Result<ExecutionJournalRecord> {
     Ok(ExecutionJournalRecord::IntentTerminal {
-        client_id: intent_id.to_owned(),
-        order_id,
-        status: status.to_owned(),
-        filled_qty: turnover_journal_decimal(filled_qty),
-        avg_price: Some(turnover_journal_decimal(avg_px)),
-        journal_ns: journal_ns_from_ms(journal_ms)?,
+        client_id: inp.intent_id.to_owned(),
+        order_id: inp.order_id,
+        status: inp.status.to_owned(),
+        filled_qty: turnover_journal_decimal(inp.filled_qty),
+        avg_price: Some(turnover_journal_decimal(inp.avg_px)),
+        journal_ns: journal_ns_from_ms(inp.journal_ms)?,
         positions: Some(TurnoverPositionAudit {
-            arc_pos: Some(turnover_journal_decimal(arc_pos)),
-            rh_pos: Some(turnover_journal_decimal(rh_pos)),
+            arc_pos: Some(turnover_journal_decimal(inp.arc_pos)),
+            rh_pos: Some(turnover_journal_decimal(inp.rh_pos)),
             open_orders_arcus: None,
             open_orders_rh: None,
         }),
@@ -5209,15 +5186,15 @@ mod tests {
         assert_eq!(cid.len(), 19);
         assert_eq!(cid, "a-0001-000000000007");
 
-        oms.on_place_submit(
-            7,
-            OrderSide::Buy,
-            cid.clone(),
-            cid.clone(),
-            100.0,
-            1.0,
-            1_000,
-        );
+        oms.on_place_submit(MakerPlaceSubmit {
+            order_seq: 7,
+            side: OrderSide::Buy,
+            client_id: cid.clone(),
+            intent_id: cid.clone(),
+            price: 100.0,
+            qty: 1.0,
+            now_ms: 1_000,
+        });
         assert_eq!(oms.get(7).unwrap().state, MakerOrderState::PendingCreate);
 
         oms.on_place_receipt(7, 202, Some("ord-77".to_owned()), "ACK");
@@ -5278,15 +5255,15 @@ mod tests {
     fn venue_terminal_with_unapplied_partial_fill_keeps_reservation_until_fill_applies() {
         let mut oms = ArcusMakerOms::new();
         let cid = format_arcus_client_id(1, 8).unwrap();
-        oms.on_place_submit(
-            8,
-            OrderSide::Sell,
-            cid.clone(),
-            cid.clone(),
-            100.0,
-            1.0,
-            1_000,
-        );
+        oms.on_place_submit(MakerPlaceSubmit {
+            order_seq: 8,
+            side: OrderSide::Sell,
+            client_id: cid.clone(),
+            intent_id: cid.clone(),
+            price: 100.0,
+            qty: 1.0,
+            now_ms: 1_000,
+        });
         oms.on_place_receipt(8, 200, Some("ord-88".to_owned()), "OPEN");
         oms.request_cancel(8, 1_100);
 
@@ -5347,7 +5324,15 @@ mod tests {
     fn absence_from_open_orders_is_terminal_only_after_a_direct_lookup() {
         let mut oms = ArcusMakerOms::new();
         let cid = format_arcus_client_id(1, 11).unwrap();
-        oms.on_place_submit(11, OrderSide::Buy, cid.clone(), cid, 100.0, 1.0, 1_000);
+        oms.on_place_submit(MakerPlaceSubmit {
+            order_seq: 11,
+            side: OrderSide::Buy,
+            client_id: cid.clone(),
+            intent_id: cid,
+            price: 100.0,
+            qty: 1.0,
+            now_ms: 1_000,
+        });
         oms.on_place_receipt(11, 200, Some("ord-11".to_owned()), "OPEN");
         oms.request_cancel(11, 1_100);
 
@@ -5431,7 +5416,15 @@ mod tests {
 
         let mut oms = ArcusMakerOms::new();
         let cid = format_arcus_client_id(1, 12).unwrap();
-        oms.on_place_submit(12, OrderSide::Sell, cid.clone(), cid, 100.0, 1.0, 1_000);
+        oms.on_place_submit(MakerPlaceSubmit {
+            order_seq: 12,
+            side: OrderSide::Sell,
+            client_id: cid.clone(),
+            intent_id: cid,
+            price: 100.0,
+            qty: 1.0,
+            now_ms: 1_000,
+        });
         oms.on_place_receipt(12, 200, Some("ord-12".to_owned()), "OPEN");
         oms.request_cancel(12, 1_100);
         let err_row = VenueOrderSnapshot {
@@ -5554,15 +5547,15 @@ mod tests {
     fn venue_terminal_partial_fill_releases_once_reported_quantity_is_applied() {
         let mut oms = ArcusMakerOms::new();
         let cid = format_arcus_client_id(1, 9).unwrap();
-        oms.on_place_submit(
-            9,
-            OrderSide::Buy,
-            cid.clone(),
-            cid.clone(),
-            100.0,
-            1.0,
-            1_000,
-        );
+        oms.on_place_submit(MakerPlaceSubmit {
+            order_seq: 9,
+            side: OrderSide::Buy,
+            client_id: cid.clone(),
+            intent_id: cid.clone(),
+            price: 100.0,
+            qty: 1.0,
+            now_ms: 1_000,
+        });
         oms.on_place_receipt(9, 200, Some("ord-99".to_owned()), "OPEN");
 
         // Terminal before the fill: reserved and due immediately.
@@ -5581,15 +5574,15 @@ mod tests {
 
         // Fill before the terminal update: the terminal update releases directly.
         let cid2 = format_arcus_client_id(1, 10).unwrap();
-        oms.on_place_submit(
-            10,
-            OrderSide::Buy,
-            cid2.clone(),
-            cid2.clone(),
-            100.0,
-            1.0,
-            1_000,
-        );
+        oms.on_place_submit(MakerPlaceSubmit {
+            order_seq: 10,
+            side: OrderSide::Buy,
+            client_id: cid2.clone(),
+            intent_id: cid2.clone(),
+            price: 100.0,
+            qty: 1.0,
+            now_ms: 1_000,
+        });
         assert!(oms.on_fill_observed(Some(&cid2), None, 0.5).is_none());
         assert!(
             oms.on_venue_terminal(10, "CANCELED", Some(0.5), 2_000)
@@ -5639,16 +5632,16 @@ mod tests {
         j1.append(&turnover_session_start_record(&cfg, 1, 1_000).unwrap())
             .unwrap();
         j1.append(
-            &turnover_intent_open_record(
-                &cid1,
-                ARCUS_JOURNAL_VENUE,
-                1,
-                "arcus_alo_maker",
-                OrderSide::Buy,
-                1.0,
-                100.0,
-                1_001,
-            )
+            &turnover_intent_open_record(TurnoverIntentOpenInput {
+                intent_id: &cid1,
+                venue: ARCUS_JOURNAL_VENUE,
+                market_id: 1,
+                kind: "arcus_alo_maker",
+                side: OrderSide::Buy,
+                qty: 1.0,
+                price: 100.0,
+                journal_ms: 1_001,
+            })
             .unwrap(),
         )
         .unwrap();
@@ -5668,16 +5661,16 @@ mod tests {
         assert!(err.to_string().contains("unresolved intents"), "err={err}");
 
         j1.append(
-            &turnover_intent_terminal_record(
-                &cid1,
-                Some("oid-1".to_owned()),
-                "canceled",
-                0.0,
-                100.0,
-                0.0,
-                0.0,
-                1_010,
-            )
+            &turnover_intent_terminal_record(TurnoverIntentTerminalInput {
+                intent_id: &cid1,
+                order_id: Some("oid-1".to_owned()),
+                status: "canceled",
+                filled_qty: 0.0,
+                avg_px: 100.0,
+                arc_pos: 0.0,
+                rh_pos: 0.0,
+                journal_ms: 1_010,
+            })
             .unwrap(),
         )
         .unwrap();
@@ -5725,16 +5718,16 @@ mod tests {
             .unwrap();
         let cid = format_arcus_client_id(j.session_epoch(), 3).unwrap();
         j.append(
-            &turnover_intent_open_record(
-                &cid,
-                ARCUS_JOURNAL_VENUE,
-                1,
-                "arcus_alo_maker",
-                OrderSide::Sell,
-                0.5,
-                101.25,
-                1_001,
-            )
+            &turnover_intent_open_record(TurnoverIntentOpenInput {
+                intent_id: &cid,
+                venue: ARCUS_JOURNAL_VENUE,
+                market_id: 1,
+                kind: "arcus_alo_maker",
+                side: OrderSide::Sell,
+                qty: 0.5,
+                price: 101.25,
+                journal_ms: 1_001,
+            })
             .unwrap(),
         )
         .unwrap();
@@ -5780,16 +5773,16 @@ mod tests {
         assert_eq!(ctx.dry_run, cfg.dry_run);
         assert_eq!(ctx.live_enabled, cfg.live_enabled);
 
-        let terminal = turnover_intent_terminal_record(
-            "rh-0007-00000000000a",
-            None,
-            "completed",
-            0.3,
-            123.456_789,
-            -0.1,
-            0.30000000000000004,
-            2_000,
-        )
+        let terminal = turnover_intent_terminal_record(TurnoverIntentTerminalInput {
+            intent_id: "rh-0007-00000000000a",
+            order_id: None,
+            status: "completed",
+            filled_qty: 0.3,
+            avg_px: 123.456_789,
+            arc_pos: -0.1,
+            rh_pos: 0.30000000000000004,
+            journal_ms: 2_000,
+        })
         .unwrap();
         let unverified = ExecutionJournalRecord::ShutdownUnverified {
             session_epoch: 7,
@@ -6058,25 +6051,25 @@ mod tests {
         let cid_b = format_arcus_client_id(1, 2).unwrap();
 
         // Order A (seq 1) is confirmed open with ord-A; Order B (seq 2) is submitted/202 without ord-B yet.
-        oms.on_place_submit(
-            1,
-            OrderSide::Buy,
-            cid_a.clone(),
-            cid_a.clone(),
-            100.0,
-            1.0,
-            1_000,
-        );
+        oms.on_place_submit(MakerPlaceSubmit {
+            order_seq: 1,
+            side: OrderSide::Buy,
+            client_id: cid_a.clone(),
+            intent_id: cid_a.clone(),
+            price: 100.0,
+            qty: 1.0,
+            now_ms: 1_000,
+        });
         oms.on_place_receipt(1, 200, Some("ord-A".to_owned()), "OPEN");
-        oms.on_place_submit(
-            2,
-            OrderSide::Sell,
-            cid_b.clone(),
-            cid_b.clone(),
-            100.1,
-            2.0,
-            1_010,
-        );
+        oms.on_place_submit(MakerPlaceSubmit {
+            order_seq: 2,
+            side: OrderSide::Sell,
+            client_id: cid_b.clone(),
+            intent_id: cid_b.clone(),
+            price: 100.1,
+            qty: 2.0,
+            now_ms: 1_010,
+        });
         oms.on_place_receipt(2, 202, None, "ACK");
 
         // Codex P1 conflict fixture: event names order B's client_id AND order A's order_id.

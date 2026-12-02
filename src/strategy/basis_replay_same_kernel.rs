@@ -1,7 +1,7 @@
 use super::*;
 use crate::strategy::sequential_basis::{
-    SequentialAction, SequentialBasisEngine, SequentialLeg, SequentialLegConstraints,
-    SequentialState,
+    SequentialAction, SequentialBasisEngine, SequentialBooksInput, SequentialLeg,
+    SequentialLegConstraints, SequentialLegTerminalInput, SequentialState,
 };
 
 struct SameKernelSession<'a> {
@@ -227,20 +227,21 @@ impl<'a> SameKernelSession<'a> {
         } else {
             "canceled"
         };
+        let term_inp = SequentialLegTerminalInput {
+            now_ms,
+            mono_ns,
+            client_id: &order.client_id,
+            venue_order_id: Some(&order.gw_order_id),
+            filled_qty: filled,
+            avg_fill_px: avg_px,
+            fee_usd,
+            status_label: status,
+            entropy_book: &frame.primary,
+            lighter_book: &frame.hedge,
+            daily_loss: &self.daily_loss,
+        };
         match order.kind {
-            SameKernelOrderKind::Leg1 => Ok(Some(self.engine.on_leg1_terminal(
-                now_ms,
-                mono_ns,
-                &order.client_id,
-                Some(&order.gw_order_id),
-                filled,
-                avg_px,
-                fee_usd,
-                status,
-                &frame.primary,
-                &frame.hedge,
-                &self.daily_loss,
-            )?)),
+            SameKernelOrderKind::Leg1 => Ok(Some(self.engine.on_leg1_terminal(term_inp)?)),
             SameKernelOrderKind::Leg2 { is_entry, is_exit } => {
                 if filled > Decimal::ZERO {
                     if is_entry {
@@ -250,19 +251,7 @@ impl<'a> SameKernelSession<'a> {
                         self.st.exits_filled += 1;
                     }
                 }
-                let next = self.engine.on_leg2_terminal(
-                    now_ms,
-                    mono_ns,
-                    &order.client_id,
-                    Some(&order.gw_order_id),
-                    filled,
-                    avg_px,
-                    fee_usd,
-                    status,
-                    &frame.primary,
-                    &frame.hedge,
-                    &self.daily_loss,
-                )?;
+                let next = self.engine.on_leg2_terminal(term_inp)?;
                 if matches!(self.engine.state(), SequentialState::OrphanUnwindActive(_)) {
                     self.st.orphan_detected_ms.get_or_insert(now_ms);
                 }
@@ -277,19 +266,7 @@ impl<'a> SameKernelSession<'a> {
                     self.st.orphan_max_hold_ms =
                         self.st.orphan_max_hold_ms.max(now_ms.saturating_sub(det));
                 }
-                let next = self.engine.on_orphan_unwind_terminal(
-                    now_ms,
-                    mono_ns,
-                    &order.client_id,
-                    Some(&order.gw_order_id),
-                    filled,
-                    avg_px,
-                    fee_usd,
-                    status,
-                    &frame.primary,
-                    &frame.hedge,
-                    &self.daily_loss,
-                )?;
+                let next = self.engine.on_orphan_unwind_terminal(term_inp)?;
                 if !matches!(self.engine.state(), SequentialState::OrphanUnwindActive(_)) {
                     self.st.orphan_detected_ms = None;
                 }
@@ -670,12 +647,14 @@ impl<'a> SameKernelSession<'a> {
             let prev_oracle_blocks = self.engine.core().counters.oracle_blocked_entries;
             self.clock.advance_ns(100_000);
             let act = self.engine.on_books_with_context(
-                now_ms,
-                self.clock.now_monotonic_ns().0,
-                &vis_p,
-                &vis_h,
-                &self.daily_loss,
-                frame.reference_oracle_px,
+                SequentialBooksInput {
+                    now_ms,
+                    mono_ns: self.clock.now_monotonic_ns().0,
+                    entropy_book: &vis_p,
+                    lighter_book: &vis_h,
+                    daily_loss: &self.daily_loss,
+                    reference_oracle_px: frame.reference_oracle_px,
+                },
                 BasisMarketContext {
                     funding_clock: frame.funding_clock,
                     hedge_rtt_ms: frame.hedge_rtt_ms,

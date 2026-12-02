@@ -1,5 +1,5 @@
 use super::*;
-use aleph_domain::RejectEffect;
+use aleph_domain::{LatencyTrace, RejectEffect};
 
 pub(super) fn dec(v: i64, scale: u32) -> Decimal {
     Decimal::new(v, scale)
@@ -7,17 +7,17 @@ pub(super) fn dec(v: i64, scale: u32) -> Decimal {
 
 pub(super) fn test_oms_with_open(cid: &str, oid: &str, qty: Decimal) -> UnifiedOms {
     let mut oms = UnifiedOms::new();
-    oms.submit_create(
-        cid,
-        VenueId::ARCUS,
-        VenueMarketId(15),
-        OmsSide::Buy,
-        OmsTimeInForce::Alo,
-        false,
-        dec(10000, 2),
+    oms.submit_create(OmsCreateRequest {
+        client_id: cid.into(),
+        venue_id: VenueId::ARCUS,
+        market_id: VenueMarketId(15),
+        side: OmsSide::Buy,
+        time_in_force: OmsTimeInForce::Alo,
+        reduce_only: false,
+        price: dec(10000, 2),
         qty,
-        LatencyTrace::new(),
-    )
+        trace: LatencyTrace::new(),
+    })
     .unwrap();
     let ack = oms.on_gateway_accepted_202(cid, Some(oid)).unwrap();
     assert_eq!(ack.state, Some(OmsOrderState::GatewayAccepted202));
@@ -46,17 +46,17 @@ pub(super) fn fill(trade_id: &str, cid: Option<&str>, oid: Option<&str>, qty: De
 #[test]
 fn pending_create_local_cancel_releases_reserve_and_202_forbids_modify() {
     let mut oms = UnifiedOms::new();
-    oms.submit_create(
-        "a-0001-000000000001",
-        VenueId::ARCUS,
-        VenueMarketId(15),
-        OmsSide::Buy,
-        OmsTimeInForce::Alo,
-        false,
-        dec(10000, 2),
-        dec(100, 2),
-        LatencyTrace::new(),
-    )
+    oms.submit_create(OmsCreateRequest {
+        client_id: "a-0001-000000000001".into(),
+        venue_id: VenueId::ARCUS,
+        market_id: VenueMarketId(15),
+        side: OmsSide::Buy,
+        time_in_force: OmsTimeInForce::Alo,
+        reduce_only: false,
+        price: dec(10000, 2),
+        qty: dec(100, 2),
+        trace: LatencyTrace::new(),
+    })
     .unwrap();
     assert_eq!(oms.total_reserved_qty(None, None), dec(100, 2));
 
@@ -77,17 +77,17 @@ fn pending_create_local_cancel_releases_reserve_and_202_forbids_modify() {
     assert_eq!(evicted.state, Some(OmsOrderState::CancelledLocally));
     assert_eq!(oms.total_reserved_qty(None, None), Decimal::ZERO);
 
-    oms.submit_create(
-        "a-0001-000000000002",
-        VenueId::ARCUS,
-        VenueMarketId(15),
-        OmsSide::Buy,
-        OmsTimeInForce::Alo,
-        false,
-        dec(10000, 2),
-        dec(200, 2),
-        LatencyTrace::new(),
-    )
+    oms.submit_create(OmsCreateRequest {
+        client_id: "a-0001-000000000002".into(),
+        venue_id: VenueId::ARCUS,
+        market_id: VenueMarketId(15),
+        side: OmsSide::Buy,
+        time_in_force: OmsTimeInForce::Alo,
+        reduce_only: false,
+        price: dec(10000, 2),
+        qty: dec(200, 2),
+        trace: LatencyTrace::new(),
+    })
     .unwrap();
     oms.on_gateway_accepted_202("a-0001-000000000002", Some("oid-2"))
         .unwrap();
@@ -109,17 +109,17 @@ fn pending_create_local_cancel_releases_reserve_and_202_forbids_modify() {
 #[test]
 fn post_202_cancel_order_not_found_stays_pending_until_open_and_triggers_recancel() {
     let mut oms = UnifiedOms::new();
-    oms.submit_create(
-        "a-0001-000000000010",
-        VenueId::ARCUS,
-        VenueMarketId(15),
-        OmsSide::Buy,
-        OmsTimeInForce::Alo,
-        false,
-        dec(10000, 2),
-        dec(150, 2),
-        LatencyTrace::new(),
-    )
+    oms.submit_create(OmsCreateRequest {
+        client_id: "a-0001-000000000010".into(),
+        venue_id: VenueId::ARCUS,
+        market_id: VenueMarketId(15),
+        side: OmsSide::Buy,
+        time_in_force: OmsTimeInForce::Alo,
+        reduce_only: false,
+        price: dec(10000, 2),
+        qty: dec(150, 2),
+        trace: LatencyTrace::new(),
+    })
     .unwrap();
     oms.on_gateway_accepted_202("a-0001-000000000010", Some("oid-10"))
         .unwrap();
@@ -297,17 +297,17 @@ fn crossing_or_underfilled_modify_rejected_locally_and_fills_have_priority_and_d
 #[test]
 fn fill_during_pending_create_and_pending_modify_is_never_dropped() {
     let mut oms = UnifiedOms::new();
-    oms.submit_create(
-        "a-0001-000000000040",
-        VenueId::ARCUS,
-        VenueMarketId(15),
-        OmsSide::Sell,
-        OmsTimeInForce::Alo,
-        false,
-        dec(10010, 2),
-        dec(100, 2),
-        LatencyTrace::new(),
-    )
+    oms.submit_create(OmsCreateRequest {
+        client_id: "a-0001-000000000040".into(),
+        venue_id: VenueId::ARCUS,
+        market_id: VenueMarketId(15),
+        side: OmsSide::Sell,
+        time_in_force: OmsTimeInForce::Alo,
+        reduce_only: false,
+        price: dec(10010, 2),
+        qty: dec(100, 2),
+        trace: LatencyTrace::new(),
+    })
     .unwrap();
     let f = oms
         .on_fill(OmsFill {
@@ -341,17 +341,17 @@ fn fill_during_pending_create_and_pending_modify_is_never_dropped() {
 #[test]
 fn pending_modify_then_cancel_keeps_pending_cancel_reserve_on_modify_canceled() {
     let mut oms = UnifiedOms::new();
-    oms.submit_create(
-        "a-0001-000000000050",
-        VenueId::ARCUS,
-        VenueMarketId(15),
-        OmsSide::Buy,
-        OmsTimeInForce::Alo,
-        false,
-        dec(9990, 2),
-        dec(100, 2),
-        LatencyTrace::new(),
-    )
+    oms.submit_create(OmsCreateRequest {
+        client_id: "a-0001-000000000050".into(),
+        venue_id: VenueId::ARCUS,
+        market_id: VenueMarketId(15),
+        side: OmsSide::Buy,
+        time_in_force: OmsTimeInForce::Alo,
+        reduce_only: false,
+        price: dec(9990, 2),
+        qty: dec(100, 2),
+        trace: LatencyTrace::new(),
+    })
     .unwrap();
     oms.on_exchange_open(
         OmsOrderIdRef::ClientId("a-0001-000000000050"),
@@ -405,17 +405,17 @@ fn pending_modify_then_cancel_keeps_pending_cancel_reserve_on_modify_canceled() 
 #[test]
 fn pending_modify_ignores_stale_pre_modify_open_until_modify_confirmed() {
     let mut oms = UnifiedOms::new();
-    oms.submit_create(
-        "a-0001-000000000060",
-        VenueId::ARCUS,
-        VenueMarketId(15),
-        OmsSide::Buy,
-        OmsTimeInForce::Alo,
-        false,
-        dec(9990, 2),
-        dec(200, 2),
-        LatencyTrace::new(),
-    )
+    oms.submit_create(OmsCreateRequest {
+        client_id: "a-0001-000000000060".into(),
+        venue_id: VenueId::ARCUS,
+        market_id: VenueMarketId(15),
+        side: OmsSide::Buy,
+        time_in_force: OmsTimeInForce::Alo,
+        reduce_only: false,
+        price: dec(9990, 2),
+        qty: dec(200, 2),
+        trace: LatencyTrace::new(),
+    })
     .unwrap();
     oms.on_exchange_open(
         OmsOrderIdRef::ClientId("a-0001-000000000060"),
@@ -525,17 +525,17 @@ fn same_trade_id_on_other_venue_or_market_is_a_distinct_fill() {
         ("a-0001-000000000080", VenueId::ARCUS),
         ("h-0001-000000000080", VenueId::HYPERLIQUID),
     ] {
-        oms.submit_create(
-            cid,
-            venue,
-            VenueMarketId(15),
-            OmsSide::Buy,
-            OmsTimeInForce::Gtt,
-            false,
-            dec(10000, 2),
-            dec(100, 2),
-            LatencyTrace::new(),
-        )
+        oms.submit_create(OmsCreateRequest {
+            client_id: cid.into(),
+            venue_id: venue,
+            market_id: VenueMarketId(15),
+            side: OmsSide::Buy,
+            time_in_force: OmsTimeInForce::Gtt,
+            reduce_only: false,
+            price: dec(10000, 2),
+            qty: dec(100, 2),
+            trace: LatencyTrace::new(),
+        })
         .unwrap();
         oms.on_gateway_accepted_202(cid, Some("42")).unwrap();
     }

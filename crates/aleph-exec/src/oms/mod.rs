@@ -8,13 +8,13 @@ mod tests_core;
 #[cfg(test)]
 mod tests_p0;
 
-use aleph_domain::{LatencyTrace, VenueId, VenueMarketId};
+use aleph_domain::{VenueId, VenueMarketId};
 use rust_decimal::Decimal;
 use std::collections::{HashMap, HashSet, VecDeque};
 pub use types::{
-    DEFAULT_RETIRED_ORDER_CAPACITY, DEFAULT_TRADE_DEDUP_CAPACITY, HedgeDemand, OmsError,
-    OmsEventOutcome, OmsFill, OmsOrder, OmsOrderIdRef, OmsOrderState, OmsRejectedRequest, OmsSide,
-    OmsTimeInForce, PendingCancelDetails, PendingFillCoverage, PendingModifyDetails,
+    DEFAULT_RETIRED_ORDER_CAPACITY, DEFAULT_TRADE_DEDUP_CAPACITY, HedgeDemand, OmsCreateRequest,
+    OmsError, OmsEventOutcome, OmsFill, OmsOrder, OmsOrderIdRef, OmsOrderState, OmsRejectedRequest,
+    OmsSide, OmsTimeInForce, PendingCancelDetails, PendingFillCoverage, PendingModifyDetails,
 };
 use types::{FILL_COVERAGE_REL_TOLERANCE, TradeDedup};
 
@@ -246,20 +246,18 @@ impl UnifiedOms {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn submit_create(
-        &mut self,
-        client_id: impl Into<String>,
-        venue_id: VenueId,
-        market_id: VenueMarketId,
-        side: OmsSide,
-        time_in_force: OmsTimeInForce,
-        reduce_only: bool,
-        price: Decimal,
-        qty: Decimal,
-        trace: LatencyTrace,
-    ) -> Result<&OmsOrder, OmsError> {
-        let client_id = client_id.into();
+    pub fn submit_create(&mut self, req: OmsCreateRequest) -> Result<&OmsOrder, OmsError> {
+        let OmsCreateRequest {
+            client_id,
+            venue_id,
+            market_id,
+            side,
+            time_in_force,
+            reduce_only,
+            price,
+            qty,
+            trace,
+        } = req;
         if client_id.is_empty() {
             return Err(OmsError::InvalidOrder("client_id must be non-empty"));
         }

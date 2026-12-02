@@ -434,7 +434,8 @@ mod tests {
     use super::*;
     use crate::strategy::queue_priority_mm::QueuePriorityMmConfig;
     use crate::strategy::track_shadow::{
-        Track03ArmShadowConfig, Track03ShadowConfig, Track03ShadowSession, Track03Touch, UtcSession,
+        Track03ArmShadowConfig, Track03ShadowConfig, Track03ShadowSession, Track03Touch,
+        Track03TradePrintInput, UtcSession,
     };
 
     #[test]
@@ -608,7 +609,15 @@ mod tests {
                 .expect("step2 active");
             assert!(step2.cancelled >= 1, "expected adverse lead move cancel");
             // Toxic sell trade trades through 99.95 at t=2_020 (before 50ms cancel arrives).
-            let _ = sess.on_trade_print(1006, 2_020, 99.90, 10.0, false, 2_020, 20_500);
+            let _ = sess.on_trade_print(Track03TradePrintInput {
+                symbol_id: 1006,
+                now_ms: 2_020,
+                price: 99.90,
+                size: 10.0,
+                is_buy_aggressor: false,
+                recv_ms: 2_020,
+                utc_day: 20_500,
+            });
             sess.report()
         };
 

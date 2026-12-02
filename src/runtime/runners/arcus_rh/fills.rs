@@ -11,7 +11,7 @@ use crate::order_budget::{
 };
 use crate::strategy::arcus_rh_turnover::{
     ArcusMakerOms, ArcusRhTurnoverEngine, CancelRpcOutcome, OrderIdentityLookup, TrackedMakerOrder,
-    turnover_intent_terminal_record,
+    TurnoverIntentTerminalInput, turnover_intent_terminal_record,
 };
 use aleph_domain::Clock;
 use anyhow::{Result, bail};
@@ -452,14 +452,16 @@ pub(crate) fn release_order<C: Clock>(
     let now_ms = clock.now_unix_ms();
     let m = engine.metrics();
     journal.append(&turnover_intent_terminal_record(
-        &released.intent_id,
-        released.order_id.clone(),
-        status,
-        released.applied_fill_qty(),
-        avg_px,
-        m.arc_confirmed_pos,
-        m.rh_confirmed_pos,
-        now_ms,
+        TurnoverIntentTerminalInput {
+            intent_id: &released.intent_id,
+            order_id: released.order_id.clone(),
+            status,
+            filled_qty: released.applied_fill_qty(),
+            avg_px,
+            arc_pos: m.arc_confirmed_pos,
+            rh_pos: m.rh_confirmed_pos,
+            journal_ms: now_ms,
+        },
     )?)?;
     engine.on_cancel_ack(now_ms, released.side, Some(released.order_seq))
 }

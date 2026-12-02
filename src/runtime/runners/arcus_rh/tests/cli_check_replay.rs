@@ -10,8 +10,8 @@ use crate::execution::ExecutionJournal;
 use crate::order_budget::OrderIntentClass;
 use crate::shm_reader::{NUM_SYMBOLS, ShmReader};
 use crate::strategy::arcus_rh_turnover::{
-    ArcusRhTurnoverConfig, LIGHTER_RH_JOURNAL_VENUE, OrderSide, TurnoverReplayEvent,
-    run_deterministic_replay, turnover_intent_open_record,
+    ArcusRhTurnoverConfig, LIGHTER_RH_JOURNAL_VENUE, OrderSide, TurnoverIntentOpenInput,
+    TurnoverReplayEvent, run_deterministic_replay, turnover_intent_open_record,
 };
 use crate::strategy::tail_risk::{
     AdlRiskLevel, StablecoinPegSample, TailRiskAction, VenueMarginSnapshot,
@@ -83,16 +83,16 @@ fn journal_rejects_dirty_unresolved_intent_and_unverified_shutdown() {
     let jpath = temp_file("dirty_journal.ndjson", "");
     let mut j = ExecutionJournal::open_and_check_restart(&jpath).unwrap();
     j.append(
-        &turnover_intent_open_record(
-            "i1",
-            LIGHTER_RH_JOURNAL_VENUE,
-            15,
-            "lighter_rh_ioc_hedge",
-            OrderSide::Sell,
-            1.0,
-            100.0,
-            1_000,
-        )
+        &turnover_intent_open_record(TurnoverIntentOpenInput {
+            intent_id: "i1",
+            venue: LIGHTER_RH_JOURNAL_VENUE,
+            market_id: 15,
+            kind: "lighter_rh_ioc_hedge",
+            side: OrderSide::Sell,
+            qty: 1.0,
+            price: 100.0,
+            journal_ms: 1_000,
+        })
         .unwrap(),
     )
     .unwrap();

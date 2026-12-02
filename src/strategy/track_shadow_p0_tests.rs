@@ -1,6 +1,25 @@
 use super::tests::{t3_cfg, t3_touch};
 use super::*;
 
+fn t3_print(
+    now_ms: u64,
+    price: f64,
+    size: f64,
+    is_buy_aggressor: bool,
+    recv_ms: u64,
+    utc_day: i32,
+) -> Track03TradePrintInput {
+    Track03TradePrintInput {
+        symbol_id: 1006,
+        now_ms,
+        price,
+        size,
+        is_buy_aggressor,
+        recv_ms,
+        utc_day,
+    }
+}
+
 fn t3_p0_cfg() -> Track03ShadowConfig {
     let mut cfg = t3_cfg();
     cfg.arms[0].ioc_exit_delay_ms = 330;
@@ -30,7 +49,7 @@ fn track03_p0_stale_gap_recovery_requeues_330ms_without_zero_ms_fill() {
         .unwrap()
         .unwrap();
     assert!(
-        s.on_trade_print(1006, t0 + 100, 99.97, 5.0, false, t0 + 100, day)
+        s.on_trade_print(t3_print(t0 + 100, 99.97, 5.0, false, t0 + 100, day))
             .unwrap()
     );
 
@@ -112,7 +131,7 @@ fn track03_p0_two_iocs_on_same_touch_conserve_single_use_l1_depth() {
         .unwrap()
         .unwrap();
     assert!(
-        s.on_trade_print(1006, t0 + 100, 99.97, 5.0, false, t0 + 100, day)
+        s.on_trade_print(t3_print(t0 + 100, 99.97, 5.0, false, t0 + 100, day))
             .unwrap()
     );
     assert!((s.report().arms[0].position_qty - 2.0).abs() < 1e-9);
@@ -158,7 +177,7 @@ fn track03_p0_partial_exit_preserves_true_residual_and_mtm() {
         .unwrap()
         .unwrap();
     assert!(
-        s.on_trade_print(1006, t0 + 100, 99.97, 5.0, false, t0 + 100, day)
+        s.on_trade_print(t3_print(t0 + 100, 99.97, 5.0, false, t0 + 100, day))
             .unwrap()
     );
 
@@ -202,7 +221,7 @@ fn track03_p0_declared_end_ms_ignores_late_ref_bbo_and_print_ticks() {
             .unwrap()
             .unwrap();
         assert!(
-            sess.on_trade_print(1006, t0 + 100, 99.97, 5.0, false, t0 + 100, day)
+            sess.on_trade_print(t3_print(t0 + 100, 99.97, 5.0, false, t0 + 100, day))
                 .unwrap()
         );
         let _ = sess
@@ -231,15 +250,14 @@ fn track03_p0_declared_end_ms_ignores_late_ref_bbo_and_print_ticks() {
     );
     assert!(
         !s_late
-            .on_trade_print(
-                1006,
+            .on_trade_print(t3_print(
                 end_ms + 1_500,
                 105.10,
                 20.0,
                 true,
                 end_ms + 1_500,
                 day
-            )
+            ))
             .unwrap()
     );
 
@@ -275,7 +293,7 @@ fn track03_p0_terminal_drain_ms_cancels_openings_and_flattens_after_delay() {
         .unwrap()
         .unwrap();
     assert!(
-        s.on_trade_print(1006, t0 + 100, 99.97, 5.0, false, t0 + 100, day)
+        s.on_trade_print(t3_print(t0 + 100, 99.97, 5.0, false, t0 + 100, day))
             .unwrap()
     );
 
@@ -349,7 +367,7 @@ fn track03_p0_same_ms_dual_ordering_and_invalid_clock_regression_guards() {
         .unwrap();
     assert!(
         s_book_first
-            .on_trade_print(1006, t0 + 100, 99.97, 5.0, false, t0 + 100, day)
+            .on_trade_print(t3_print(t0 + 100, 99.97, 5.0, false, t0 + 100, day))
             .unwrap()
     );
     assert_eq!(s_book_first.report().maker_fills, 1);
@@ -359,7 +377,7 @@ fn track03_p0_same_ms_dual_ordering_and_invalid_clock_regression_guards() {
     let mut s_print_first = Track03ShadowSession::new(t3_p0_cfg(), day).unwrap();
     assert!(
         !s_print_first
-            .on_trade_print(1006, t0 + 100, 99.97, 5.0, false, t0 + 100, day)
+            .on_trade_print(t3_print(t0 + 100, 99.97, 5.0, false, t0 + 100, day))
             .unwrap()
     );
     assert_eq!(s_print_first.report().maker_fills, 0);
@@ -391,7 +409,7 @@ fn track03_p0_same_ms_dual_ordering_and_invalid_clock_regression_guards() {
     );
     assert!(
         !s_print_first
-            .on_trade_print(1006, t0 + 350, f64::NAN, 1.0, false, t0 + 350, day)
+            .on_trade_print(t3_print(t0 + 350, f64::NAN, 1.0, false, t0 + 350, day))
             .unwrap()
     );
     let rep = s_print_first.report();

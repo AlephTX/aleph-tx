@@ -9,7 +9,8 @@ use crate::runtime::app_harness::{ShutdownLatch, lock_current_memory, pin_curren
 use crate::strategy::basis_core::{BasisMarketContext, NormalizedLegBook};
 use crate::strategy::sequential_basis::{
     EntropyLighterConfig, ImplementationShortfallRecord, SequentialAction, SequentialBasisEngine,
-    SequentialLeg, SequentialLegConstraints, validate_entropy_market_preflight,
+    SequentialBooksInput, SequentialLeg, SequentialLegConstraints, SequentialLegTerminalInput,
+    validate_entropy_market_preflight,
 };
 use aleph_domain::Clock;
 use anyhow::{Context, Result};
@@ -96,23 +97,25 @@ impl ShadowRunner {
                 self.sim_fills += 1;
             }
             let fee_uw = estimate_leg_fee_usd(&self.cfg, uw_leg, uw_ro, fill_uw, touch_uw);
-            follow = self.engine.on_orphan_unwind_terminal(
-                step_ts,
-                step_mono,
-                &uw_cid,
-                Some("sim-uw"),
-                fill_uw,
-                touch_uw,
-                fee_uw,
-                if fill_uw > Decimal::ZERO {
-                    "filled"
-                } else {
-                    "canceled"
-                },
-                entropy_book,
-                lighter_book,
-                &self.daily_loss,
-            )?;
+            follow = self
+                .engine
+                .on_orphan_unwind_terminal(SequentialLegTerminalInput {
+                    now_ms: step_ts,
+                    mono_ns: step_mono,
+                    client_id: &uw_cid,
+                    venue_order_id: Some("sim-uw"),
+                    filled_qty: fill_uw,
+                    avg_fill_px: touch_uw,
+                    fee_usd: fee_uw,
+                    status_label: if fill_uw > Decimal::ZERO {
+                        "filled"
+                    } else {
+                        "canceled"
+                    },
+                    entropy_book,
+                    lighter_book,
+                    daily_loss: &self.daily_loss,
+                })?;
             step_ts += self.cfg.orphan_unwind.unwind_delay_ms.max(5);
             step_mono += 5_000_000;
         }
@@ -128,12 +131,14 @@ impl ShadowRunner {
         oracle_px: Option<Decimal>,
     ) -> Result<SequentialAction> {
         let action = self.engine.on_books_with_context(
-            now_ms,
-            mono_ns,
-            entropy_book,
-            lighter_book,
-            &self.daily_loss,
-            oracle_px,
+            SequentialBooksInput {
+                now_ms,
+                mono_ns,
+                entropy_book,
+                lighter_book,
+                daily_loss: &self.daily_loss,
+                reference_oracle_px: oracle_px,
+            },
             BasisMarketContext::default(),
         );
         match action.clone() {
@@ -162,23 +167,23 @@ impl ShadowRunner {
                     SequentialLeg::Lighter => self.cfg.lighter_entry_fee_bps / 10_000.0,
                 };
                 let fee1_usd = (fill1 * touch1).to_f64().unwrap_or(0.0) * fee_rate1;
-                let act2 = self.engine.on_leg1_terminal(
-                    now_ms + 5,
-                    mono_ns + 5_000_000,
-                    &client_id,
-                    Some("sim-l1"),
-                    fill1,
-                    touch1,
-                    fee1_usd,
-                    if fill1 > Decimal::ZERO {
+                let act2 = self.engine.on_leg1_terminal(SequentialLegTerminalInput {
+                    now_ms: now_ms + 5,
+                    mono_ns: mono_ns + 5_000_000,
+                    client_id: &client_id,
+                    venue_order_id: Some("sim-l1"),
+                    filled_qty: fill1,
+                    avg_fill_px: touch1,
+                    fee_usd: fee1_usd,
+                    status_label: if fill1 > Decimal::ZERO {
                         "filled"
                     } else {
                         "canceled"
                     },
                     entropy_book,
                     lighter_book,
-                    &self.daily_loss,
-                )?;
+                    daily_loss: &self.daily_loss,
+                })?;
                 if fill1 > Decimal::ZERO {
                     self.sim_fills += 1;
                 }
@@ -210,23 +215,23 @@ impl ShadowRunner {
                     if fill2 > Decimal::ZERO {
                         self.sim_fills += 1;
                     }
-                    let uw_follow = self.engine.on_leg2_terminal(
-                        now_ms + 10,
-                        mono_ns + 10_000_000,
-                        &cid2,
-                        Some("sim-l2"),
-                        fill2,
-                        touch2,
-                        fee2_usd,
-                        if fill2 > Decimal::ZERO {
+                    let uw_follow = self.engine.on_leg2_terminal(SequentialLegTerminalInput {
+                        now_ms: now_ms + 10,
+                        mono_ns: mono_ns + 10_000_000,
+                        client_id: &cid2,
+                        venue_order_id: Some("sim-l2"),
+                        filled_qty: fill2,
+                        avg_fill_px: touch2,
+                        fee_usd: fee2_usd,
+                        status_label: if fill2 > Decimal::ZERO {
                             "filled"
                         } else {
                             "canceled"
                         },
                         entropy_book,
                         lighter_book,
-                        &self.daily_loss,
-                    )?;
+                        daily_loss: &self.daily_loss,
+                    })?;
                     self.drive_orphan_unwind(
                         uw_follow,
                         now_ms + 15,

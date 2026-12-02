@@ -20,7 +20,7 @@ use crate::strategy::arcus_xyz_basis::{
 };
 use crate::strategy::oneleg::{
     BasisVenue, OneLegRecoveryDecision, OneLegRecoveryInput, OrphanImplementationShortfall,
-    OrphanOutcome, evaluate_oneleg_recovery,
+    OrphanOutcome, OrphanShortfallInput, evaluate_oneleg_recovery,
 };
 use rust_decimal::Decimal;
 use serde_json::json;
@@ -201,20 +201,20 @@ async fn wp3_mock_exchange_stress_single_leg_failure_and_halt_recovery() {
         .await
         .unwrap();
     assert_eq!(flat_resp.status().as_u16(), 200);
-    let shortfall = OrphanImplementationShortfall::compute(
-        "mock-orphan-1",
-        BasisVenue::Arcus,
-        BasisVenue::Arcus,
-        true,
-        Decimal::ONE,
-        Decimal::from(100),
-        Decimal::from(100),
-        Decimal::new(10008, 2),
-        Decimal::new(9990, 2),
-        cfg.entry_bp,
-        cfg.arcus_entry_fee_bps + cfg.arcus_exit_fee_bps,
-        OrphanOutcome::AbortedAndFlattened,
-    );
+    let shortfall = OrphanImplementationShortfall::compute(OrphanShortfallInput {
+        intent_id: "mock-orphan-1",
+        first_leg_venue: BasisVenue::Arcus,
+        recovery_venue: BasisVenue::Arcus,
+        first_leg_is_buy: true,
+        qty: Decimal::ONE,
+        decision_first_px: Decimal::from(100),
+        actual_first_fill_px: Decimal::from(100),
+        decision_hedge_px: Decimal::new(10008, 2),
+        actual_recovery_px: Decimal::new(9990, 2),
+        expected_paired_edge_bps: cfg.entry_bp,
+        fees_paid_bps: cfg.arcus_entry_fee_bps + cfg.arcus_exit_fee_bps,
+        outcome: OrphanOutcome::AbortedAndFlattened,
+    });
     assert!(shortfall.total_shortfall_bps > 10.0);
 
     engine.record_hedge_miss(100_000);

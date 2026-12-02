@@ -97,17 +97,17 @@ fn unified_oms_10000_step_randomized_invariants() {
             };
             let lots = (rng.gen_range(10) + 1) as i64;
             let qty = Decimal::new(lots, 1);
-            oms.submit_create(
-                cid.clone(),
-                venue,
-                market,
+            oms.submit_create(crate::execution::OmsCreateRequest {
+                client_id: cid.clone(),
+                venue_id: venue,
+                market_id: market,
                 side,
-                OmsTimeInForce::Gtt,
-                false,
-                Decimal::new(10_000, 2),
+                time_in_force: OmsTimeInForce::Gtt,
+                reduce_only: false,
+                price: Decimal::new(10_000, 2),
                 qty,
-                LatencyTrace::new(),
-            )
+                trace: LatencyTrace::new(),
+            })
             .expect("unique order creation succeeds");
             prev_filled_by_cid.insert(cid.clone(), Decimal::ZERO);
             tracked.push(SimOrderMeta {

@@ -284,17 +284,17 @@ impl JournaledIntent {
     ) -> Result<DispatchedOrder, Box<(CancelledOrRejected, OmsError)>> {
         let now_mono = clock.now_monotonic_ns();
         self.intent.trace.set_wire_sent(now_mono);
-        if let Err(err) = oms.submit_create(
-            self.intent.client_id.clone(),
-            self.intent.venue_id,
-            self.intent.market_id,
-            self.intent.side,
-            self.intent.time_in_force,
-            self.intent.reduce_only,
-            self.intent.price,
-            self.intent.qty,
-            self.intent.trace,
-        ) {
+        if let Err(err) = oms.submit_create(crate::oms::OmsCreateRequest {
+            client_id: self.intent.client_id.clone(),
+            venue_id: self.intent.venue_id,
+            market_id: self.intent.market_id,
+            side: self.intent.side,
+            time_in_force: self.intent.time_in_force,
+            reduce_only: self.intent.reduce_only,
+            price: self.intent.price,
+            qty: self.intent.qty,
+            trace: self.intent.trace,
+        }) {
             let released = self.guard.release_now();
             return Err(Box::new((
                 CancelledOrRejected {

@@ -25,7 +25,9 @@ use crate::exchanges::hyperliquid::{PerpAsset as HlPerpAsset, PerpMarket as HlPe
 use crate::execution::journal::{
     ExecutionJournalRecord, TurnoverPositionAudit, TurnoverSessionContext,
 };
-use crate::execution::oms::{OmsFill, OmsOrderIdRef, OmsSide, OmsTimeInForce, UnifiedOms};
+use crate::execution::oms::{
+    OmsCreateRequest, OmsFill, OmsOrderIdRef, OmsSide, OmsTimeInForce, UnifiedOms,
+};
 use crate::execution::risk_pipeline::{
     DefensiveMode, ExecutionIntentKind, PreTradeRiskPipeline, RiskCheckInput, RiskVerdict,
 };
@@ -1853,6 +1855,34 @@ pub struct SequentialBasisEngine {
     is_records: Vec<ImplementationShortfallRecord>,
 }
 
+/// Snapshot input for [`SequentialBasisEngine::on_books_with_context`].
+#[derive(Clone, Copy)]
+pub struct SequentialBooksInput<'a> {
+    pub now_ms: u64,
+    pub mono_ns: u64,
+    pub entropy_book: &'a NormalizedLegBook,
+    pub lighter_book: &'a NormalizedLegBook,
+    pub daily_loss: &'a DailyLossGuard,
+    pub reference_oracle_px: Option<Decimal>,
+}
+
+/// Terminal execution report input for [`SequentialBasisEngine::on_leg1_terminal`],
+/// [`SequentialBasisEngine::on_leg2_terminal`], and [`SequentialBasisEngine::on_orphan_unwind_terminal`].
+#[derive(Clone, Copy)]
+pub struct SequentialLegTerminalInput<'a> {
+    pub now_ms: u64,
+    pub mono_ns: u64,
+    pub client_id: &'a str,
+    pub venue_order_id: Option<&'a str>,
+    pub filled_qty: Decimal,
+    pub avg_fill_px: Decimal,
+    pub fee_usd: f64,
+    pub status_label: &'a str,
+    pub entropy_book: &'a NormalizedLegBook,
+    pub lighter_book: &'a NormalizedLegBook,
+    pub daily_loss: &'a DailyLossGuard,
+}
+
 struct OmsTerminalSettleInput<'a> {
     leg: SequentialLeg,
     client_id: &'a str,
@@ -2251,20 +2281,14 @@ impl SequentialBasisEngine {
     }
 
     /// Evaluate books and state machine on every tick.
-    #[allow(clippy::too_many_arguments)]
     pub fn on_books_with_context(
         &mut self,
-        now_ms: u64,
-        mono_ns: u64,
-        entropy_book: &NormalizedLegBook,
-        lighter_book: &NormalizedLegBook,
-        daily_loss: &DailyLossGuard,
-        reference_oracle_px: Option<Decimal>,
+        inp: SequentialBooksInput<'_>,
         ctx: BasisMarketContext<'_>,
     ) -> SequentialAction {
-        let regime = session_regime_at(now_ms);
-        let mono = MonotonicNs(mono_ns);
-        self.last_monotonic_ns = self.last_monotonic_ns.max(mono_ns);
+        let regime = session_regime_at(inp.now_ms);
+        let mono = MonotonicNs(inp.mono_ns);
+        self.last_monotonic_ns = self.last_monotonic_ns.max(inp.mono_ns);
 
         // 1. Runtime growthMode / deployerFeeScale / delisting fail-closed check.
         if let RuntimeEntropyMarketStatus::HaltAndFlatten { reason } = &self.entropy_policy {
@@ -2280,7 +2304,7 @@ impl SequentialBasisEngine {
 
         // 2. CorporateActionGuard check (blocks opens after announcement; forces flat before ex-date).
         if let Some(guard) = self.corp_action.as_ref()
-            && guard.force_flat(now_ms as i64)
+            && guard.force_flat(inp.now_ms as i64)
         {
             if self.inv_entropy.abs() > Decimal::ZERO || self.inv_lighter.abs() > Decimal::ZERO {
                 return SequentialAction::HaltAndFlatten {
@@ -2310,28 +2334,28 @@ impl SequentialBasisEngine {
             }
             SequentialState::OrphanUnwindActive(_) => {
                 return self.evaluate_active_orphan_unwind(
-                    now_ms,
+                    inp.now_ms,
                     mono,
-                    entropy_book,
-                    lighter_book,
-                    daily_loss,
+                    inp.entropy_book,
+                    inp.lighter_book,
+                    inp.daily_loss,
                 );
             }
             SequentialState::Idle => {}
         }
 
         // 4. Observe SlowBandTracker if enabled.
-        let e_mid = (entropy_book.bid_px + entropy_book.ask_px) * Decimal::new(5, 1);
-        let l_mid = (lighter_book.bid_px + lighter_book.ask_px) * Decimal::new(5, 1);
+        let e_mid = (inp.entropy_book.bid_px + inp.entropy_book.ask_px) * Decimal::new(5, 1);
+        let l_mid = (inp.lighter_book.bid_px + inp.lighter_book.ask_px) * Decimal::new(5, 1);
         let raw_mid_basis_bps = if e_mid > Decimal::ZERO && l_mid > Decimal::ZERO {
             ((l_mid - e_mid) / e_mid).to_f64().unwrap_or(0.0) * 10_000.0
         } else {
             0.0
         };
         self.slow_band
-            .observe(now_ms as i64, raw_mid_basis_bps, regime);
+            .observe(inp.now_ms as i64, raw_mid_basis_bps, regime);
         let sb_decision = self.slow_band.evaluate(
-            now_ms as i64,
+            inp.now_ms as i64,
             raw_mid_basis_bps,
             regime,
             self.corp_action.as_ref(),
@@ -2343,7 +2367,7 @@ impl SequentialBasisEngine {
             self.counters.growth_mode_blocked_entries += 1;
             open_block_reason = Some("entropy_growth_mode_or_fee_scale_blocked");
         } else if let Some(guard) = self.corp_action.as_ref()
-            && !guard.allows_open(now_ms as i64)
+            && !guard.allows_open(inp.now_ms as i64)
         {
             self.counters.corp_action_blocked_entries += 1;
             open_block_reason = Some("corporate_action_open_halted");
@@ -2356,15 +2380,21 @@ impl SequentialBasisEngine {
         let primary_lease_ok = open_block_reason.is_none();
         let action = self.core.on_books_with_context(
             crate::strategy::basis_core::BasisCoreBooksInput {
-                now_ms,
-                primary: entropy_book,
-                hedge: lighter_book,
-                daily_loss,
+                now_ms: inp.now_ms,
+                primary: inp.entropy_book,
+                hedge: inp.lighter_book,
+                daily_loss: inp.daily_loss,
                 primary_lease_ok,
-                reference_oracle_px,
+                reference_oracle_px: inp.reference_oracle_px,
                 regime,
             },
             ctx,
+        );
+        let (now_ms, entropy_book, lighter_book, daily_loss) = (
+            inp.now_ms,
+            inp.entropy_book,
+            inp.lighter_book,
+            inp.daily_loss,
         );
         self.counters.leung_li_blocked = self.core.counters.leung_li_blocked;
         self.counters.persist_reset_count = self.core.counters.persist_reset_count;
@@ -2754,17 +2784,17 @@ impl SequentialBasisEngine {
 
         if self
             .oms
-            .submit_create(
-                client_id.clone(),
-                first_leg.venue_id(),
-                self.market_id_for(first_leg),
-                oms_side,
-                OmsTimeInForce::Ioc,
-                is_exit,
-                leg1_px,
-                q,
+            .submit_create(OmsCreateRequest {
+                client_id: client_id.clone(),
+                venue_id: first_leg.venue_id(),
+                market_id: self.market_id_for(first_leg),
+                side: oms_side,
+                time_in_force: OmsTimeInForce::Ioc,
+                reduce_only: is_exit,
+                price: leg1_px,
+                qty: q,
                 trace,
-            )
+            })
             .is_err()
         {
             self.reconcile_core_idle_after_skip();
@@ -2846,26 +2876,16 @@ impl SequentialBasisEngine {
 
     /// Confirm Leg 1 fill or terminal outcome. ONLY when `filled_qty > 0` does `SequentialBounded`
     /// quantize and dispatch Leg 2 (`Lighter` Core `0/0` by default).
-    #[allow(clippy::too_many_arguments)]
     pub fn on_leg1_terminal(
         &mut self,
-        now_ms: u64,
-        mono_ns: u64,
-        client_id: &str,
-        venue_order_id: Option<&str>,
-        filled_qty: Decimal,
-        avg_fill_px: Decimal,
-        fee_usd: f64,
-        status_label: &str,
-        entropy_book: &NormalizedLegBook,
-        lighter_book: &NormalizedLegBook,
-        daily_loss: &DailyLossGuard,
+        inp: SequentialLegTerminalInput<'_>,
     ) -> Result<SequentialAction> {
         let pending = match &self.state {
             SequentialState::Leg1InFlight(p) => {
                 ensure!(
-                    p.client_id == client_id,
-                    "Leg1 terminal client_id mismatch: got {client_id}, expected {}",
+                    p.client_id == inp.client_id,
+                    "Leg1 terminal client_id mismatch: got {}, expected {}",
+                    inp.client_id,
                     p.client_id
                 );
                 p.clone()
@@ -2873,42 +2893,42 @@ impl SequentialBasisEngine {
             other => bail!("on_leg1_terminal called in unexpected state {other:?}"),
         };
 
-        let _mono = self.next_mono(mono_ns);
-        let fill_px = if avg_fill_px > Decimal::ZERO {
-            avg_fill_px
+        let _mono = self.next_mono(inp.mono_ns);
+        let fill_px = if inp.avg_fill_px > Decimal::ZERO {
+            inp.avg_fill_px
         } else {
             pending.limit_price
         };
-        let _ = status_label;
+        let _ = inp.status_label;
         self.settle_oms_order_terminal(OmsTerminalSettleInput {
             leg: pending.leg,
-            client_id,
-            trade_id: format!("l1-{}-{}", pending.intent_id, client_id),
-            venue_order_id,
+            client_id: inp.client_id,
+            trade_id: format!("l1-{}-{}", pending.intent_id, inp.client_id),
+            venue_order_id: inp.venue_order_id,
             is_buy: pending.first_leg_is_buy,
-            filled_qty,
+            filled_qty: inp.filled_qty,
             fill_px,
-            fee_usd,
+            fee_usd: inp.fee_usd,
             mono_ns: self.last_monotonic_ns,
         });
-        if filled_qty > Decimal::ZERO {
+        if inp.filled_qty > Decimal::ZERO {
             let sign = if pending.first_leg_is_buy {
                 Decimal::ONE
             } else {
                 -Decimal::ONE
             };
             match pending.leg {
-                SequentialLeg::Entropy => self.inv_entropy += sign * filled_qty,
-                SequentialLeg::Lighter => self.inv_lighter += sign * filled_qty,
+                SequentialLeg::Entropy => self.inv_entropy += sign * inp.filled_qty,
+                SequentialLeg::Lighter => self.inv_lighter += sign * inp.filled_qty,
             }
         }
 
-        if filled_qty <= Decimal::ZERO {
+        if inp.filled_qty <= Decimal::ZERO {
             self.counters.leg1_unfilled += 1;
             self.push_shortfall_and_idle(
                 ShortfallComputeInput {
                     intent_id: pending.intent_id,
-                    ts_ms: now_ms,
+                    ts_ms: inp.now_ms,
                     first_leg: pending.leg,
                     direction_entropy_buy: pending.direction_entropy_buy,
                     first_leg_is_buy: pending.first_leg_is_buy,
@@ -2923,13 +2943,13 @@ impl SequentialBasisEngine {
                     fill_leg2_px: Decimal::ZERO,
                     unwind_px: Decimal::ZERO,
                     expected_edge_bps: pending.expected_edge_bps,
-                    explicit_fees_usd: fee_usd.max(0.0),
+                    explicit_fees_usd: inp.fee_usd.max(0.0),
                     funding_net_bps: 0.0,
                     outcome: ShortfallOutcome::Leg1Unfilled,
                 },
-                entropy_book,
-                lighter_book,
-                now_ms,
+                inp.entropy_book,
+                inp.lighter_book,
+                inp.now_ms,
             );
             return Ok(SequentialAction::Hold {
                 reason: "leg1_unfilled",
@@ -2942,34 +2962,33 @@ impl SequentialBasisEngine {
         let leg2_is_buy = !pending.first_leg_is_buy;
         let q2 = self
             .constraints
-            .quantize_leg_qty(leg2, filled_qty)
+            .quantize_leg_qty(leg2, inp.filled_qty)
             .unwrap_or(Decimal::ZERO);
 
         if q2 <= Decimal::ZERO {
             // Confirmed Leg 1 fill is below Leg 2 minimum step: route directly to orphan unwind.
             return self.enter_orphan_state(OrphanStateEntry {
-                now_ms,
-                orphan_since_ms: now_ms,
-                mono_ns,
+                now_ms: inp.now_ms,
+                orphan_since_ms: inp.now_ms,
+                mono_ns: inp.mono_ns,
                 intent_id: pending.intent_id,
                 orphan_leg: pending.leg,
                 orphan_is_buy: pending.first_leg_is_buy,
                 direction_entropy_buy: pending.direction_entropy_buy,
-                orphan_qty: filled_qty,
-                leg1_avg_px: avg_fill_px,
-                accumulated_fee_usd: fee_usd,
+                orphan_qty: inp.filled_qty,
+                leg1_avg_px: inp.avg_fill_px,
+                accumulated_fee_usd: inp.fee_usd,
                 decision_leg1_px: pending.decision_leg1_px,
                 decision_leg2_px: pending.decision_leg2_px,
                 expected_edge_bps: pending.expected_edge_bps,
                 is_exit_orphan: pending.is_exit,
-                entropy_book,
-                lighter_book,
-                daily_loss,
+                entropy_book: inp.entropy_book,
+                lighter_book: inp.lighter_book,
+                daily_loss: inp.daily_loss,
             });
         }
-
         let leg2_touch = {
-            let b2 = Self::book_for(leg2, entropy_book, lighter_book);
+            let b2 = Self::book_for(leg2, inp.entropy_book, inp.lighter_book);
             if leg2_is_buy { b2.ask_px } else { b2.bid_px }
         };
         let slip = self.config.slippage_bps / 10_000.0;
@@ -2993,12 +3012,12 @@ impl SequentialBasisEngine {
         } else {
             OrderIntentClass::EmergencyHedge
         };
-        let _ = self.admit_budget_for(leg2, now_ms, budget_class, LighterTxType::CreateOrder);
+        let _ = self.admit_budget_for(leg2, inp.now_ms, budget_class, LighterTxType::CreateOrder);
         let _ = self.evaluate_risk_gate(
             intent_kind,
             MonotonicNs(self.last_monotonic_ns),
             0.0,
-            daily_loss,
+            inp.daily_loss,
             true,
         );
 
@@ -3010,18 +3029,18 @@ impl SequentialBasisEngine {
         };
         let mut trace2 = LatencyTrace::new();
         trace2.set_strategy_decision(MonotonicNs(self.last_monotonic_ns));
-        self.oms.submit_create(
-            leg2_client_id.clone(),
-            leg2.venue_id(),
-            self.market_id_for(leg2),
-            oms_side2,
-            OmsTimeInForce::Ioc,
-            pending.is_exit,
-            leg2_limit_px,
-            q2,
-            trace2,
-        )?;
-        self.record_budget_dispatch_for(leg2, now_ms, LighterTxType::CreateOrder);
+        self.oms.submit_create(OmsCreateRequest {
+            client_id: leg2_client_id.clone(),
+            venue_id: leg2.venue_id(),
+            market_id: self.market_id_for(leg2),
+            side: oms_side2,
+            time_in_force: OmsTimeInForce::Ioc,
+            reduce_only: pending.is_exit,
+            price: leg2_limit_px,
+            qty: q2,
+            trace: trace2,
+        })?;
+        self.record_budget_dispatch_for(leg2, inp.now_ms, LighterTxType::CreateOrder);
 
         self.state = SequentialState::Leg2HedgeInFlight(Leg2Pending {
             intent_id: pending.intent_id.clone(),
@@ -3032,21 +3051,17 @@ impl SequentialBasisEngine {
             is_exit: pending.is_exit,
             direction_entropy_buy: pending.direction_entropy_buy,
             leg1_is_buy: pending.first_leg_is_buy,
-            leg1_filled_qty: filled_qty,
-            leg1_avg_px: if avg_fill_px > Decimal::ZERO {
-                avg_fill_px
-            } else {
-                pending.limit_price
-            },
-            leg1_fee_usd: fee_usd.max(0.0),
+            leg1_filled_qty: inp.filled_qty,
+            leg1_avg_px: fill_px,
+            leg1_fee_usd: inp.fee_usd.max(0.0),
             leg2_target_qty: q2,
             leg2_is_buy,
             leg2_limit_px,
             decision_leg1_px: pending.decision_leg1_px,
             decision_leg2_px: pending.decision_leg2_px,
             expected_edge_bps: pending.expected_edge_bps,
-            leg1_filled_at_ms: now_ms,
-            leg2_dispatched_at_ms: now_ms,
+            leg1_filled_at_ms: inp.now_ms,
+            leg2_dispatched_at_ms: inp.now_ms,
         });
         self.counters.leg2_dispatched += 1;
 
@@ -3065,26 +3080,16 @@ impl SequentialBasisEngine {
 
     /// Confirm Leg 2 fill or terminal outcome. If unhedged Leg 1 residual remains, transitions to
     /// `OrphanUnwindActive` for `100 ms` bounded protective unwind.
-    #[allow(clippy::too_many_arguments)]
     pub fn on_leg2_terminal(
         &mut self,
-        now_ms: u64,
-        mono_ns: u64,
-        client_id: &str,
-        venue_order_id: Option<&str>,
-        filled_qty: Decimal,
-        avg_fill_px: Decimal,
-        fee_usd: f64,
-        status_label: &str,
-        entropy_book: &NormalizedLegBook,
-        lighter_book: &NormalizedLegBook,
-        daily_loss: &DailyLossGuard,
+        inp: SequentialLegTerminalInput<'_>,
     ) -> Result<SequentialAction> {
         let pending = match &self.state {
             SequentialState::Leg2HedgeInFlight(p) => {
                 ensure!(
-                    p.leg2_client_id == client_id,
-                    "Leg2 terminal client_id mismatch: got {client_id}, expected {}",
+                    p.leg2_client_id == inp.client_id,
+                    "Leg2 terminal client_id mismatch: got {}, expected {}",
+                    inp.client_id,
                     p.leg2_client_id
                 );
                 p.clone()
@@ -3092,38 +3097,38 @@ impl SequentialBasisEngine {
             other => bail!("on_leg2_terminal called in unexpected state {other:?}"),
         };
 
-        let _mono = self.next_mono(mono_ns);
-        let effective_fill_px = if avg_fill_px > Decimal::ZERO {
-            avg_fill_px
+        let _mono = self.next_mono(inp.mono_ns);
+        let effective_fill_px = if inp.avg_fill_px > Decimal::ZERO {
+            inp.avg_fill_px
         } else {
             pending.leg2_limit_px
         };
-        let _ = status_label;
+        let _ = inp.status_label;
         self.settle_oms_order_terminal(OmsTerminalSettleInput {
             leg: pending.leg2,
-            client_id,
-            trade_id: format!("l2-{}-{}", pending.intent_id, client_id),
-            venue_order_id,
+            client_id: inp.client_id,
+            trade_id: format!("l2-{}-{}", pending.intent_id, inp.client_id),
+            venue_order_id: inp.venue_order_id,
             is_buy: pending.leg2_is_buy,
-            filled_qty,
+            filled_qty: inp.filled_qty,
             fill_px: effective_fill_px,
-            fee_usd,
+            fee_usd: inp.fee_usd,
             mono_ns: self.last_monotonic_ns,
         });
-        if filled_qty > Decimal::ZERO {
+        if inp.filled_qty > Decimal::ZERO {
             let sign = if pending.leg2_is_buy {
                 Decimal::ONE
             } else {
                 -Decimal::ONE
             };
             match pending.leg2 {
-                SequentialLeg::Entropy => self.inv_entropy += sign * filled_qty,
-                SequentialLeg::Lighter => self.inv_lighter += sign * filled_qty,
+                SequentialLeg::Entropy => self.inv_entropy += sign * inp.filled_qty,
+                SequentialLeg::Lighter => self.inv_lighter += sign * inp.filled_qty,
             }
             self.counters.leg2_fills += 1;
         }
 
-        let residual_qty = (pending.leg1_filled_qty - filled_qty).max(Decimal::ZERO);
+        let residual_qty = (pending.leg1_filled_qty - inp.filled_qty).max(Decimal::ZERO);
         let step_tol = self
             .constraints
             .entropy_step_size()
@@ -3134,13 +3139,13 @@ impl SequentialBasisEngine {
             self.push_shortfall_and_idle(
                 ShortfallComputeInput {
                     intent_id: pending.intent_id,
-                    ts_ms: now_ms,
+                    ts_ms: inp.now_ms,
                     first_leg: pending.leg1,
                     direction_entropy_buy: pending.direction_entropy_buy,
                     first_leg_is_buy: pending.leg1_is_buy,
                     target_qty: pending.leg1_filled_qty,
                     filled_leg1_qty: pending.leg1_filled_qty,
-                    filled_leg2_qty: filled_qty,
+                    filled_leg2_qty: inp.filled_qty,
                     unwind_qty: Decimal::ZERO,
                     decision_leg1_px: pending.decision_leg1_px,
                     arrival_leg1_px: pending.leg1_avg_px,
@@ -3149,13 +3154,13 @@ impl SequentialBasisEngine {
                     fill_leg2_px: effective_fill_px,
                     unwind_px: Decimal::ZERO,
                     expected_edge_bps: pending.expected_edge_bps,
-                    explicit_fees_usd: pending.leg1_fee_usd + fee_usd.max(0.0),
+                    explicit_fees_usd: pending.leg1_fee_usd + inp.fee_usd.max(0.0),
                     funding_net_bps: 0.0,
                     outcome: ShortfallOutcome::PairedFilled,
                 },
-                entropy_book,
-                lighter_book,
-                now_ms,
+                inp.entropy_book,
+                inp.lighter_book,
+                inp.now_ms,
             );
             return Ok(SequentialAction::Hold {
                 reason: "paired_complete",
@@ -3168,23 +3173,23 @@ impl SequentialBasisEngine {
             (pending.leg1, pending.leg1_is_buy)
         };
         self.enter_orphan_state(OrphanStateEntry {
-            now_ms,
+            now_ms: inp.now_ms,
             orphan_since_ms: pending.leg1_filled_at_ms,
-            mono_ns,
+            mono_ns: inp.mono_ns,
             intent_id: pending.intent_id,
             orphan_leg,
             orphan_is_buy,
             direction_entropy_buy: pending.direction_entropy_buy,
             orphan_qty: residual_qty,
             leg1_avg_px: pending.leg1_avg_px,
-            accumulated_fee_usd: pending.leg1_fee_usd + fee_usd.max(0.0),
+            accumulated_fee_usd: pending.leg1_fee_usd + inp.fee_usd.max(0.0),
             decision_leg1_px: pending.decision_leg1_px,
             decision_leg2_px: pending.decision_leg2_px,
             expected_edge_bps: pending.expected_edge_bps,
             is_exit_orphan: pending.is_exit,
-            entropy_book,
-            lighter_book,
-            daily_loss,
+            entropy_book: inp.entropy_book,
+            lighter_book: inp.lighter_book,
+            daily_loss: inp.daily_loss,
         })
     }
 
@@ -3435,17 +3440,17 @@ impl SequentialBasisEngine {
         trace.set_strategy_decision(mono_ns);
         if self
             .oms
-            .submit_create(
-                client_id.clone(),
-                target_leg.venue_id(),
-                self.market_id_for(target_leg),
-                oms_side,
-                OmsTimeInForce::Ioc,
+            .submit_create(OmsCreateRequest {
+                client_id: client_id.clone(),
+                venue_id: target_leg.venue_id(),
+                market_id: self.market_id_for(target_leg),
+                side: oms_side,
+                time_in_force: OmsTimeInForce::Ioc,
                 reduce_only,
-                limit_px,
+                price: limit_px,
                 qty,
                 trace,
-            )
+            })
             .is_err()
         {
             return SequentialAction::HaltAndFlatten {
@@ -3486,28 +3491,18 @@ impl SequentialBasisEngine {
     }
 
     /// Confirm an orphan protective unwind / bounded hedge fill or terminal.
-    #[allow(clippy::too_many_arguments)]
     pub fn on_orphan_unwind_terminal(
         &mut self,
-        now_ms: u64,
-        mono_ns: u64,
-        client_id: &str,
-        venue_order_id: Option<&str>,
-        filled_qty: Decimal,
-        avg_fill_px: Decimal,
-        fee_usd: f64,
-        status_label: &str,
-        entropy_book: &NormalizedLegBook,
-        lighter_book: &NormalizedLegBook,
-        daily_loss: &DailyLossGuard,
+        inp: SequentialLegTerminalInput<'_>,
     ) -> Result<SequentialAction> {
         let mut pending = match &self.state {
             SequentialState::OrphanUnwindActive(p) => p.clone(),
             other => bail!("on_orphan_unwind_terminal called in unexpected state {other:?}"),
         };
         ensure!(
-            pending.active_unwind_client_id.as_deref() == Some(client_id),
-            "Orphan unwind client_id mismatch: got {client_id}, expected {:?}",
+            pending.active_unwind_client_id.as_deref() == Some(inp.client_id),
+            "Orphan unwind client_id mismatch: got {}, expected {:?}",
+            inp.client_id,
             pending.active_unwind_client_id
         );
         let leg = pending
@@ -3516,38 +3511,38 @@ impl SequentialBasisEngine {
         let is_flatten_first_leg = leg == pending.orphan_leg;
         let unwind_is_buy = !pending.orphan_is_buy;
 
-        let _mono = self.next_mono(mono_ns);
-        let px = if avg_fill_px > Decimal::ZERO {
-            avg_fill_px
+        let _mono = self.next_mono(inp.mono_ns);
+        let px = if inp.avg_fill_px > Decimal::ZERO {
+            inp.avg_fill_px
         } else {
             pending.leg1_avg_px
         };
-        let _ = status_label;
+        let _ = inp.status_label;
         self.settle_oms_order_terminal(OmsTerminalSettleInput {
             leg,
-            client_id,
-            trade_id: format!("uw-{}-{}", pending.intent_id, client_id),
-            venue_order_id,
+            client_id: inp.client_id,
+            trade_id: format!("uw-{}-{}", pending.intent_id, inp.client_id),
+            venue_order_id: inp.venue_order_id,
             is_buy: unwind_is_buy,
-            filled_qty,
+            filled_qty: inp.filled_qty,
             fill_px: px,
-            fee_usd,
+            fee_usd: inp.fee_usd,
             mono_ns: self.last_monotonic_ns,
         });
-        if filled_qty > Decimal::ZERO {
+        if inp.filled_qty > Decimal::ZERO {
             let sign = if unwind_is_buy {
                 Decimal::ONE
             } else {
                 -Decimal::ONE
             };
             match leg {
-                SequentialLeg::Entropy => self.inv_entropy += sign * filled_qty,
-                SequentialLeg::Lighter => self.inv_lighter += sign * filled_qty,
+                SequentialLeg::Entropy => self.inv_entropy += sign * inp.filled_qty,
+                SequentialLeg::Lighter => self.inv_lighter += sign * inp.filled_qty,
             }
         }
 
-        pending.orphan_qty = (pending.orphan_qty - filled_qty).max(Decimal::ZERO);
-        pending.leg1_fee_usd += fee_usd.max(0.0);
+        pending.orphan_qty = (pending.orphan_qty - inp.filled_qty).max(Decimal::ZERO);
+        pending.leg1_fee_usd += inp.fee_usd.max(0.0);
         pending.active_unwind_client_id = None;
         pending.active_unwind_leg = None;
 
@@ -3564,19 +3559,29 @@ impl SequentialBasisEngine {
                 ShortfallOutcome::RecoveredWithinBound
             };
             let (f2_qty, f2_px, uw_qty, uw_px) = if is_flatten_first_leg {
-                (Decimal::ZERO, Decimal::ZERO, filled_qty, avg_fill_px)
+                (
+                    Decimal::ZERO,
+                    Decimal::ZERO,
+                    inp.filled_qty,
+                    inp.avg_fill_px,
+                )
             } else {
-                (filled_qty, avg_fill_px, Decimal::ZERO, Decimal::ZERO)
+                (
+                    inp.filled_qty,
+                    inp.avg_fill_px,
+                    Decimal::ZERO,
+                    Decimal::ZERO,
+                )
             };
             self.push_shortfall_and_idle(
                 ShortfallComputeInput {
                     intent_id: pending.intent_id,
-                    ts_ms: now_ms,
+                    ts_ms: inp.now_ms,
                     first_leg: pending.orphan_leg,
                     direction_entropy_buy: pending.direction_entropy_buy,
                     first_leg_is_buy: pending.orphan_is_buy,
-                    target_qty: filled_qty,
-                    filled_leg1_qty: filled_qty,
+                    target_qty: inp.filled_qty,
+                    filled_leg1_qty: inp.filled_qty,
                     filled_leg2_qty: f2_qty,
                     unwind_qty: uw_qty,
                     decision_leg1_px: pending.decision_leg1_px,
@@ -3590,9 +3595,9 @@ impl SequentialBasisEngine {
                     funding_net_bps: 0.0,
                     outcome,
                 },
-                entropy_book,
-                lighter_book,
-                now_ms,
+                inp.entropy_book,
+                inp.lighter_book,
+                inp.now_ms,
             );
             return Ok(SequentialAction::Hold {
                 reason: "orphan_resolved",
@@ -3601,11 +3606,11 @@ impl SequentialBasisEngine {
 
         self.state = SequentialState::OrphanUnwindActive(pending);
         Ok(self.evaluate_active_orphan_unwind(
-            now_ms,
+            inp.now_ms,
             MonotonicNs(self.last_monotonic_ns),
-            entropy_book,
-            lighter_book,
-            daily_loss,
+            inp.entropy_book,
+            inp.lighter_book,
+            inp.daily_loss,
         ))
     }
 
@@ -3676,7 +3681,17 @@ mod tests {
         l: &NormalizedLegBook,
         g: &DailyLossGuard,
     ) -> SequentialAction {
-        eng.on_books_with_context(ms, mono, e, l, g, None, BasisMarketContext::default())
+        eng.on_books_with_context(
+            SequentialBooksInput {
+                now_ms: ms,
+                mono_ns: mono,
+                entropy_book: e,
+                lighter_book: l,
+                daily_loss: g,
+                reference_oracle_px: None,
+            },
+            BasisMarketContext::default(),
+        )
     }
 
     fn book(
@@ -3756,19 +3771,19 @@ mod tests {
 
         let partial_q = (qty1 * d("0.5")).round_dp_with_strategy(2, RoundingStrategy::ToZero);
         let act2 = engine
-            .on_leg1_terminal(
-                1_020,
-                4_000_000,
-                &cid1,
-                Some("hl-oid-1"),
-                partial_q,
-                d("100.00"),
-                0.02,
-                "filled",
-                &e_good,
-                &l_good,
-                &guard,
-            )
+            .on_leg1_terminal(SequentialLegTerminalInput {
+                now_ms: 1_020,
+                mono_ns: 4_000_000,
+                client_id: &cid1,
+                venue_order_id: Some("hl-oid-1"),
+                filled_qty: partial_q,
+                avg_fill_px: d("100.00"),
+                fee_usd: 0.02,
+                status_label: "filled",
+                entropy_book: &e_good,
+                lighter_book: &l_good,
+                daily_loss: &guard,
+            })
             .unwrap();
         let cid2 = match act2 {
             SequentialAction::DispatchLeg2 {
@@ -3782,19 +3797,19 @@ mod tests {
             other => panic!("expected DispatchLeg2, got {other:?}"),
         };
         let done = engine
-            .on_leg2_terminal(
-                1_025,
-                5_000_000,
-                &cid2,
-                Some("lt-oid-1"),
-                partial_q,
-                d("100.15"),
-                0.0,
-                "filled",
-                &e_good,
-                &l_good,
-                &guard,
-            )
+            .on_leg2_terminal(SequentialLegTerminalInput {
+                now_ms: 1_025,
+                mono_ns: 5_000_000,
+                client_id: &cid2,
+                venue_order_id: Some("lt-oid-1"),
+                filled_qty: partial_q,
+                avg_fill_px: d("100.15"),
+                fee_usd: 0.0,
+                status_label: "filled",
+                entropy_book: &e_good,
+                lighter_book: &l_good,
+                daily_loss: &guard,
+            })
             .unwrap();
         assert_eq!(
             done,
@@ -3829,12 +3844,14 @@ mod tests {
         let e_good = book(1_000, 1_000, "99.99", "5.0", "100.00", "5.0");
         let l_good = book(1_000, 1_000, "100.20", "5.0", "100.21", "5.0");
         let act1 = engine.on_books_with_context(
-            1_000,
-            1_000_000,
-            &e_good,
-            &l_good,
-            &guard,
-            None,
+            SequentialBooksInput {
+                now_ms: 1_000,
+                mono_ns: 1_000_000,
+                entropy_book: &e_good,
+                lighter_book: &l_good,
+                daily_loss: &guard,
+                reference_oracle_px: None,
+            },
             BasisMarketContext::default(),
         );
         let (cid1, qty1) = match act1 {
@@ -3844,19 +3861,19 @@ mod tests {
 
         // Leg 1 fills at 100.00; Leg 2 dispatches and misses (0 filled)!
         let act2 = engine
-            .on_leg1_terminal(
-                1_010,
-                2_000_000,
-                &cid1,
-                Some("hl-1"),
-                qty1,
-                d("100.00"),
-                0.01,
-                "filled",
-                &e_good,
-                &l_good,
-                &guard,
-            )
+            .on_leg1_terminal(SequentialLegTerminalInput {
+                now_ms: 1_010,
+                mono_ns: 2_000_000,
+                client_id: &cid1,
+                venue_order_id: Some("hl-1"),
+                filled_qty: qty1,
+                avg_fill_px: d("100.00"),
+                fee_usd: 0.01,
+                status_label: "filled",
+                entropy_book: &e_good,
+                lighter_book: &l_good,
+                daily_loss: &guard,
+            })
             .unwrap();
         let cid2 = match act2 {
             SequentialAction::DispatchLeg2 { client_id, .. } => client_id,
@@ -3865,19 +3882,19 @@ mod tests {
 
         // Leg 2 misses; hedge touch is still favorable at t=1015ms (<100ms delay), so waits.
         let uw_wait = engine
-            .on_leg2_terminal(
-                1_015,
-                3_000_000,
-                &cid2,
-                Some("lt-1"),
-                Decimal::ZERO,
-                Decimal::ZERO,
-                0.0,
-                "canceled",
-                &e_good,
-                &l_good,
-                &guard,
-            )
+            .on_leg2_terminal(SequentialLegTerminalInput {
+                now_ms: 1_015,
+                mono_ns: 3_000_000,
+                client_id: &cid2,
+                venue_order_id: Some("lt-1"),
+                filled_qty: Decimal::ZERO,
+                avg_fill_px: Decimal::ZERO,
+                fee_usd: 0.0,
+                status_label: "canceled",
+                entropy_book: &e_good,
+                lighter_book: &l_good,
+                daily_loss: &guard,
+            })
             .unwrap();
         assert_eq!(
             uw_wait,
@@ -3901,19 +3918,19 @@ mod tests {
             other => panic!("expected DispatchOrphanUnwind, got {other:?}"),
         };
         let resolved = engine
-            .on_orphan_unwind_terminal(
-                1_130,
-                5_000_000,
-                &uw_cid,
-                Some("hl-uw"),
-                qty1,
-                d("99.96"),
-                0.01,
-                "filled",
-                &e_later,
-                &l_later,
-                &guard,
-            )
+            .on_orphan_unwind_terminal(SequentialLegTerminalInput {
+                now_ms: 1_130,
+                mono_ns: 5_000_000,
+                client_id: &uw_cid,
+                venue_order_id: Some("hl-uw"),
+                filled_qty: qty1,
+                avg_fill_px: d("99.96"),
+                fee_usd: 0.01,
+                status_label: "filled",
+                entropy_book: &e_later,
+                lighter_book: &l_later,
+                daily_loss: &guard,
+            })
             .unwrap();
         assert_eq!(
             resolved,
@@ -3955,17 +3972,17 @@ mod tests {
         engine.reconcile_positions(Decimal::ZERO, Decimal::ZERO, 1_060, 1_060, 1_060);
         engine
             .oms_mut()
-            .submit_create(
-                "external-open-order",
-                VENUE_ID_ENTROPY,
-                VenueMarketId(120_001),
-                OmsSide::Buy,
-                OmsTimeInForce::Ioc,
-                false,
-                d("100.00"),
-                d("4.80"),
-                LatencyTrace::new(),
-            )
+            .submit_create(OmsCreateRequest {
+                client_id: "external-open-order".into(),
+                venue_id: VENUE_ID_ENTROPY,
+                market_id: VenueMarketId(120_001),
+                side: OmsSide::Buy,
+                time_in_force: OmsTimeInForce::Ioc,
+                reduce_only: false,
+                price: d("100.00"),
+                qty: d("4.80"),
+                trace: LatencyTrace::new(),
+            })
             .unwrap();
         let e_fresh = book(1_100, 1_100, "99.99", "5.0", "100.00", "5.0");
         let l_fresh = book(1_100, 1_100, "100.20", "5.0", "100.21", "5.0");
@@ -4205,38 +4222,38 @@ mod tests {
             other => panic!("expected DispatchLeg1, got {other:?}"),
         };
         let act2 = engine
-            .on_leg1_terminal(
-                1_010,
-                2_000_000,
-                &cid1,
-                Some("e1"),
-                d("1.0"),
-                d("100.00"),
-                0.09,
-                "filled",
-                &e1,
-                &l1,
-                &guard,
-            )
+            .on_leg1_terminal(SequentialLegTerminalInput {
+                now_ms: 1_010,
+                mono_ns: 2_000_000,
+                client_id: &cid1,
+                venue_order_id: Some("e1"),
+                filled_qty: d("1.0"),
+                avg_fill_px: d("100.00"),
+                fee_usd: 0.09,
+                status_label: "filled",
+                entropy_book: &e1,
+                lighter_book: &l1,
+                daily_loss: &guard,
+            })
             .unwrap();
         let cid2 = match act2 {
             SequentialAction::DispatchLeg2 { client_id, .. } => client_id,
             other => panic!("expected DispatchLeg2, got {other:?}"),
         };
         let uw_act = engine
-            .on_leg2_terminal(
-                1_200,
-                3_000_000,
-                &cid2,
-                Some("l2"),
-                d("0.4"),
-                d("100.18"),
-                0.0,
-                "partial",
-                &e1,
-                &l1,
-                &guard,
-            )
+            .on_leg2_terminal(SequentialLegTerminalInput {
+                now_ms: 1_200,
+                mono_ns: 3_000_000,
+                client_id: &cid2,
+                venue_order_id: Some("l2"),
+                filled_qty: d("0.4"),
+                avg_fill_px: d("100.18"),
+                fee_usd: 0.0,
+                status_label: "partial",
+                entropy_book: &e1,
+                lighter_book: &l1,
+                daily_loss: &guard,
+            })
             .unwrap();
         let (uw_leg, uw_cid, uw_qty) = match uw_act {
             SequentialAction::DispatchOrphanUnwind {
@@ -4250,19 +4267,19 @@ mod tests {
         assert_eq!(uw_leg, SequentialLeg::Entropy);
         assert_eq!(uw_qty, d("0.6"));
         let res_uw = engine
-            .on_orphan_unwind_terminal(
-                1_220,
-                4_000_000,
-                &uw_cid,
-                Some("uw"),
-                d("0.6"),
-                d("99.99"),
-                0.05,
-                "filled",
-                &e1,
-                &l1,
-                &guard,
-            )
+            .on_orphan_unwind_terminal(SequentialLegTerminalInput {
+                now_ms: 1_220,
+                mono_ns: 4_000_000,
+                client_id: &uw_cid,
+                venue_order_id: Some("uw"),
+                filled_qty: d("0.6"),
+                avg_fill_px: d("99.99"),
+                fee_usd: 0.05,
+                status_label: "filled",
+                entropy_book: &e1,
+                lighter_book: &l1,
+                daily_loss: &guard,
+            })
             .unwrap();
         assert_eq!(
             res_uw,
@@ -4278,12 +4295,14 @@ mod tests {
         let e_exit = book(2_000, 2_000, "100.10", "5.0", "100.12", "5.0");
         let l_exit = book(2_000, 2_000, "100.04", "5.0", "100.06", "5.0");
         let exit1 = engine.on_books_with_context(
-            2_000,
-            5_000_000,
-            &e_exit,
-            &l_exit,
-            &guard,
-            None,
+            SequentialBooksInput {
+                now_ms: 2_000,
+                mono_ns: 5_000_000,
+                entropy_book: &e_exit,
+                lighter_book: &l_exit,
+                daily_loss: &guard,
+                reference_oracle_px: None,
+            },
             BasisMarketContext::default(),
         );
         let ecid1 = match exit1 {
@@ -4293,19 +4312,19 @@ mod tests {
             other => panic!("expected exit DispatchLeg1, got {other:?}"),
         };
         let exit2 = engine
-            .on_leg1_terminal(
-                2_010,
-                6_000_000,
-                &ecid1,
-                Some("ex1"),
-                d("0.4"),
-                d("100.10"),
-                0.04,
-                "filled",
-                &e_exit,
-                &l_exit,
-                &guard,
-            )
+            .on_leg1_terminal(SequentialLegTerminalInput {
+                now_ms: 2_010,
+                mono_ns: 6_000_000,
+                client_id: &ecid1,
+                venue_order_id: Some("ex1"),
+                filled_qty: d("0.4"),
+                avg_fill_px: d("100.10"),
+                fee_usd: 0.04,
+                status_label: "filled",
+                entropy_book: &e_exit,
+                lighter_book: &l_exit,
+                daily_loss: &guard,
+            })
             .unwrap();
         let ecid2 = match exit2 {
             SequentialAction::DispatchLeg2 {
@@ -4320,19 +4339,19 @@ mod tests {
             other => panic!("expected exit DispatchLeg2, got {other:?}"),
         };
         let exit_uw = engine
-            .on_leg2_terminal(
-                2_020,
-                7_000_000,
-                &ecid2,
-                None,
-                Decimal::ZERO,
-                Decimal::ZERO,
-                0.0,
-                "canceled",
-                &e_exit,
-                &l_exit,
-                &guard,
-            )
+            .on_leg2_terminal(SequentialLegTerminalInput {
+                now_ms: 2_020,
+                mono_ns: 7_000_000,
+                client_id: &ecid2,
+                venue_order_id: None,
+                filled_qty: Decimal::ZERO,
+                avg_fill_px: Decimal::ZERO,
+                fee_usd: 0.0,
+                status_label: "canceled",
+                entropy_book: &e_exit,
+                lighter_book: &l_exit,
+                daily_loss: &guard,
+            })
             .unwrap();
         let (ex_uw_leg, ex_uw_ro, ex_uw_buy, ex_uw_cid, ex_uw_qty) = match exit_uw {
             SequentialAction::DispatchOrphanUnwind {
@@ -4350,19 +4369,19 @@ mod tests {
         assert!(ex_uw_buy);
         assert_eq!(ex_uw_qty, d("0.4"));
         let _ = engine
-            .on_orphan_unwind_terminal(
-                2_040,
-                8_000_000,
-                &ex_uw_cid,
-                Some("exuw"),
-                d("0.4"),
-                d("100.06"),
-                0.0,
-                "filled",
-                &e_exit,
-                &l_exit,
-                &guard,
-            )
+            .on_orphan_unwind_terminal(SequentialLegTerminalInput {
+                now_ms: 2_040,
+                mono_ns: 8_000_000,
+                client_id: &ex_uw_cid,
+                venue_order_id: Some("exuw"),
+                filled_qty: d("0.4"),
+                avg_fill_px: d("100.06"),
+                fee_usd: 0.0,
+                status_label: "filled",
+                entropy_book: &e_exit,
+                lighter_book: &l_exit,
+                daily_loss: &guard,
+            })
             .unwrap();
         assert_eq!(engine.inv_entropy(), Decimal::ZERO);
         assert_eq!(engine.inv_lighter(), Decimal::ZERO);
@@ -4591,6 +4610,34 @@ mod fault_injection_tests {
 
     fn d(s: &str) -> Decimal {
         s.parse().unwrap()
+    }
+
+    fn leg_term<'a>(
+        now_ms: u64,
+        client_id: &'a str,
+        venue_order_id: Option<&'a str>,
+        filled_qty: Decimal,
+        avg_fill_px: Decimal,
+        books: (&'a NormalizedLegBook, &'a NormalizedLegBook),
+        daily_loss: &'a DailyLossGuard,
+    ) -> SequentialLegTerminalInput<'a> {
+        SequentialLegTerminalInput {
+            now_ms,
+            mono_ns: now_ms * 1_000,
+            client_id,
+            venue_order_id,
+            filled_qty,
+            avg_fill_px,
+            fee_usd: 0.0,
+            status_label: if filled_qty > Decimal::ZERO {
+                "filled"
+            } else {
+                "canceled"
+            },
+            entropy_book: books.0,
+            lighter_book: books.1,
+            daily_loss,
+        }
     }
 
     fn book(
@@ -4855,19 +4902,15 @@ mod fault_injection_tests {
         assert_eq!(wait_ws_post_status(&mut e_ev, &cid1).await, "filled");
 
         let (cid2, qty2) = match engine
-            .on_leg1_terminal(
+            .on_leg1_terminal(leg_term(
                 1_010,
-                2_000_000,
                 &cid1,
                 Some("ent-oid-1"),
                 qty1,
                 d("100.00"),
-                0.0,
-                "filled",
-                &e_b,
-                &l_b,
+                (&e_b, &l_b),
                 &guard,
-            )
+            ))
             .unwrap()
         {
             SequentialAction::DispatchLeg2 { client_id, qty, .. } => (client_id, qty),
@@ -4881,19 +4924,15 @@ mod fault_injection_tests {
         assert_eq!(l2_status, "rejected");
 
         let act2 = engine
-            .on_leg2_terminal(
+            .on_leg2_terminal(leg_term(
                 1_020,
-                3_000_000,
                 &cid2,
                 None,
                 Decimal::ZERO,
                 Decimal::ZERO,
-                0.0,
-                &l2_status,
-                &e_b,
-                &l_b,
+                (&e_b, &l_b),
                 &guard,
-            )
+            ))
             .unwrap();
         assert!(matches!(
             act2,
@@ -4917,19 +4956,15 @@ mod fault_injection_tests {
         let _ = sub(&e_dual, uw_cid.clone(), true).await.unwrap();
         assert_eq!(wait_ws_post_status(&mut e_ev, &uw_cid).await, "filled");
         let _ = engine
-            .on_orphan_unwind_terminal(
+            .on_orphan_unwind_terminal(leg_term(
                 1_140,
-                5_000_000,
                 &uw_cid,
                 Some("ent-uw-1"),
                 uw_qty,
                 d("99.98"),
-                0.0,
-                "filled",
-                &e_b,
-                &l_b,
+                (&e_b, &l_b),
                 &guard,
-            )
+            ))
             .unwrap();
         assert!(
             engine.inv_entropy() == Decimal::ZERO
@@ -4963,19 +4998,15 @@ mod fault_injection_tests {
         };
         assert!(qty1 >= d("0.80"));
         let (cid2, qty2) = match engine
-            .on_leg1_terminal(
+            .on_leg1_terminal(leg_term(
                 1_010,
-                2_000_000,
                 &cid1,
                 Some("p1"),
                 d("0.60"),
                 d("100.00"),
-                0.0,
-                "partial",
-                &e_b,
-                &l_b,
+                (&e_b, &l_b),
                 &guard,
-            )
+            ))
             .unwrap()
         {
             SequentialAction::DispatchLeg2 { client_id, qty, .. } => (client_id, qty),
@@ -4983,19 +5014,15 @@ mod fault_injection_tests {
         };
         assert_eq!(qty2, d("0.60"));
         let _ = engine
-            .on_leg2_terminal(
+            .on_leg2_terminal(leg_term(
                 1_020,
-                3_000_000,
                 &cid2,
                 Some("p2"),
                 d("0.25"),
                 d("100.20"),
-                0.0,
-                "partial",
-                &e_b,
-                &l_b,
+                (&e_b, &l_b),
                 &guard,
-            )
+            ))
             .unwrap();
         match step_b(&mut engine, 1_130, 4_000_000, &e_b, &l_b, &guard) {
             SequentialAction::DispatchOrphanUnwind {
@@ -5007,19 +5034,15 @@ mod fault_injection_tests {
             } => {
                 assert_eq!(uw_qty, d("0.35"));
                 let _ = engine
-                    .on_orphan_unwind_terminal(
+                    .on_orphan_unwind_terminal(leg_term(
                         1_140,
-                        5_000_000,
                         &uw_cid,
                         Some("uw1"),
                         d("0.35"),
                         d("99.98"),
-                        0.0,
-                        "filled",
-                        &e_b,
-                        &l_b,
+                        (&e_b, &l_b),
                         &guard,
-                    )
+                    ))
                     .unwrap();
             }
             other => panic!("expected reduce-only DispatchOrphanUnwind of 0.35, got {other:?}"),
@@ -5040,19 +5063,15 @@ mod fault_injection_tests {
         };
         assert_eq!(ex_qty1, d("0.25"));
         let ex2 = match engine
-            .on_leg1_terminal(
+            .on_leg1_terminal(leg_term(
                 2_010,
-                7_000_000,
                 &ex1,
                 Some("ex1"),
                 d("0.25"),
                 d("100.12"),
-                0.0,
-                "filled",
-                &e_exit,
-                &l_exit,
+                (&e_exit, &l_exit),
                 &guard,
-            )
+            ))
             .unwrap()
         {
             SequentialAction::DispatchLeg2 {
@@ -5063,19 +5082,15 @@ mod fault_injection_tests {
             other => panic!("expected Exit DispatchLeg2, got {other:?}"),
         };
         let ex_uw = engine
-            .on_leg2_terminal(
+            .on_leg2_terminal(leg_term(
                 2_020,
-                8_000_000,
                 &ex2,
                 None,
                 Decimal::ZERO,
                 Decimal::ZERO,
-                0.0,
-                "rejected",
-                &e_exit,
-                &l_exit,
+                (&e_exit, &l_exit),
                 &guard,
-            )
+            ))
             .unwrap();
         match ex_uw {
             SequentialAction::DispatchOrphanUnwind {
@@ -5088,19 +5103,15 @@ mod fault_injection_tests {
             } => {
                 assert_eq!(uw_qty, d("0.25"));
                 let _ = engine
-                    .on_orphan_unwind_terminal(
+                    .on_orphan_unwind_terminal(leg_term(
                         2_030,
-                        10_000_000,
                         &uw_cid,
                         Some("exuw"),
                         d("0.25"),
                         d("100.07"),
-                        0.0,
-                        "filled",
-                        &e_exit,
-                        &l_exit,
+                        (&e_exit, &l_exit),
                         &guard,
-                    )
+                    ))
                     .unwrap();
             }
             other => panic!("expected Exit Lighter reduce-only unwind, got {other:?}"),
@@ -5224,19 +5235,15 @@ mod fault_injection_tests {
             other => panic!("expected exempt exit DispatchLeg1, got {other:?}"),
         };
         let exit2_cid = match engine
-            .on_leg1_terminal(
+            .on_leg1_terminal(leg_term(
                 2_025,
-                2_500_000,
                 &exit1_cid,
                 Some("ext1"),
                 d("0.5"),
                 d("100.12"),
-                0.0,
-                "filled",
-                &e_ext,
-                &l_ext,
+                (&e_ext, &l_ext),
                 &guard,
-            )
+            ))
             .unwrap()
         {
             SequentialAction::DispatchLeg2 {
@@ -5247,19 +5254,15 @@ mod fault_injection_tests {
             other => panic!("expected exempt exit DispatchLeg2, got {other:?}"),
         };
         let _ = engine
-            .on_leg2_terminal(
+            .on_leg2_terminal(leg_term(
                 2_028,
-                2_800_000,
                 &exit2_cid,
                 Some("ext2"),
                 d("0.5"),
                 d("100.07"),
-                0.0,
-                "filled",
-                &e_ext,
-                &l_ext,
+                (&e_ext, &l_ext),
                 &guard,
-            )
+            ))
             .unwrap();
         assert!(engine.inv_entropy() == Decimal::ZERO && engine.inv_lighter() == Decimal::ZERO);
 

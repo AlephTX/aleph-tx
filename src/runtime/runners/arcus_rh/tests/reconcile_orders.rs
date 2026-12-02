@@ -11,7 +11,7 @@ use crate::order_budget::{
 };
 use crate::strategy::arcus_rh_turnover::{
     ArcusMakerOms, ArcusRhTurnoverConfig, ArcusRhTurnoverEngine, MAX_UNRESOLVED_EVIDENCE_ROUNDS,
-    MakerOrderState, OrderSide,
+    MakerOrderState, MakerPlaceSubmit, OrderSide,
 };
 use aleph_domain::SystemClock;
 use serde_json::json;
@@ -25,15 +25,15 @@ async fn venue_filled_order_without_fill_keeps_reservation_then_halts() {
     let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
     let mut oms = ArcusMakerOms::new();
     let cid = "a-0001-000000000001";
-    oms.on_place_submit(
-        1,
-        OrderSide::Buy,
-        cid.to_owned(),
-        cid.to_owned(),
-        100.0,
-        1.0,
-        1_000,
-    );
+    oms.on_place_submit(MakerPlaceSubmit {
+        order_seq: 1,
+        side: OrderSide::Buy,
+        client_id: cid.to_owned(),
+        intent_id: cid.to_owned(),
+        price: 100.0,
+        qty: 1.0,
+        now_ms: 1_000,
+    });
     oms.on_place_receipt(1, 202, Some("oid-f1".to_owned()), "ACK");
     oms.set_order_id(1, "oid-f1");
     assert!(oms.on_venue_terminal(1, "FILLED", None, 0).is_none());
@@ -105,15 +105,15 @@ async fn venue_filled_order_releases_after_late_fill_is_applied() {
     let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
     let mut oms = ArcusMakerOms::new();
     let cid = "a-0001-000000000001";
-    oms.on_place_submit(
-        1,
-        OrderSide::Buy,
-        cid.to_owned(),
-        cid.to_owned(),
-        100.0,
-        1.0,
-        1_000,
-    );
+    oms.on_place_submit(MakerPlaceSubmit {
+        order_seq: 1,
+        side: OrderSide::Buy,
+        client_id: cid.to_owned(),
+        intent_id: cid.to_owned(),
+        price: 100.0,
+        qty: 1.0,
+        now_ms: 1_000,
+    });
     oms.on_place_receipt(1, 202, Some("oid-f2".to_owned()), "ACK");
     oms.set_order_id(1, "oid-f2");
     assert!(oms.on_venue_terminal(1, "FILLED", None, 0).is_none());
@@ -186,15 +186,15 @@ async fn underfunded_reconcile_round_keeps_pending_cancel_and_sends_nothing() {
     let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
     let mut oms = ArcusMakerOms::new();
     let cid = "a-0001-000000000001";
-    oms.on_place_submit(
-        1,
-        OrderSide::Buy,
-        cid.to_owned(),
-        cid.to_owned(),
-        100.0,
-        1.0,
-        1_000,
-    );
+    oms.on_place_submit(MakerPlaceSubmit {
+        order_seq: 1,
+        side: OrderSide::Buy,
+        client_id: cid.to_owned(),
+        intent_id: cid.to_owned(),
+        price: 100.0,
+        qty: 1.0,
+        now_ms: 1_000,
+    });
     oms.on_place_receipt(1, 200, Some("oid-pc".to_owned()), "OPEN");
     oms.request_cancel(1, 1_000);
     let srv = spawn_fake_venue(FakeVenueState::default()).await;
@@ -243,15 +243,15 @@ async fn venue_filled_order_with_404_direct_lookup_never_releases_as_canceled() 
         let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
         let mut oms = ArcusMakerOms::new();
         let cid = "a-0001-000000000001";
-        oms.on_place_submit(
-            1,
-            OrderSide::Buy,
-            cid.to_owned(),
-            cid.to_owned(),
-            100.0,
-            1.0,
-            1_000,
-        );
+        oms.on_place_submit(MakerPlaceSubmit {
+            order_seq: 1,
+            side: OrderSide::Buy,
+            client_id: cid.to_owned(),
+            intent_id: cid.to_owned(),
+            price: 100.0,
+            qty: 1.0,
+            now_ms: 1_000,
+        });
         oms.on_place_receipt(1, 200, Some("oid-404".to_owned()), "OPEN");
         if use_pending_cancel {
             oms.request_cancel(1, 1_100);
@@ -308,15 +308,15 @@ async fn pending_create_order_id_backfilled_from_open_orders_and_partial_fill_jo
     let mut oms = ArcusMakerOms::new();
 
     let cid1 = "a-0001-000000000001";
-    oms.on_place_submit(
-        1,
-        OrderSide::Buy,
-        cid1.to_owned(),
-        cid1.to_owned(),
-        100.0,
-        1.0,
-        1_000,
-    );
+    oms.on_place_submit(MakerPlaceSubmit {
+        order_seq: 1,
+        side: OrderSide::Buy,
+        client_id: cid1.to_owned(),
+        intent_id: cid1.to_owned(),
+        price: 100.0,
+        qty: 1.0,
+        now_ms: 1_000,
+    });
     oms.request_cancel(1, 1_100);
     let srv = spawn_fake_venue(FakeVenueState {
         arcus_open_orders: vec![json!({
@@ -389,15 +389,15 @@ async fn pending_create_order_id_backfilled_from_open_orders_and_partial_fill_jo
     assert!(oms.get(1).is_none());
 
     let cid2 = "a-0001-000000000002";
-    oms.on_place_submit(
-        2,
-        OrderSide::Buy,
-        cid2.to_owned(),
-        cid2.to_owned(),
-        100.0,
-        1.0,
-        2_000,
-    );
+    oms.on_place_submit(MakerPlaceSubmit {
+        order_seq: 2,
+        side: OrderSide::Buy,
+        client_id: cid2.to_owned(),
+        intent_id: cid2.to_owned(),
+        price: 100.0,
+        qty: 1.0,
+        now_ms: 2_000,
+    });
     for (idx, q) in [(1, 0.4), (2, 0.6)] {
         let f = ArcusFillSnap {
             trade_id: format!("tr-p-{idx}"),
