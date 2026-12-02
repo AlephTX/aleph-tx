@@ -23,17 +23,19 @@ use aleph_tx::execution::types::JournalNs;
 use aleph_tx::order_budget::{SharedPortfolioGrossLedger, looks_like_rate_limit_error};
 use aleph_tx::order_tracker::OrderTracker;
 use aleph_tx::shm_book::{GenericShmBookFeed, ShmPairFeedConfig};
-use aleph_tx::strategy::basis_core::{BasisMarketContext, NormalizedLegBook};
+use aleph_tx::strategy::basis_core::{BasisMarketContext, NormalizedLegBook, session_regime_at};
+use aleph_tx::strategy::kalman_basis::SessionRegime;
 use aleph_tx::strategy::sequential_basis::{
     EntropyLighterConfig, ImplementationShortfallRecord, SequentialAction, SequentialBasisEngine,
     SequentialLeg, SequentialLegConstraints, SequentialState, validate_entropy_market_preflight,
     verified_venue_capabilities,
 };
 use anyhow::{Context, Result, bail, ensure};
+use chrono::NaiveDate;
 use futures::FutureExt;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::env;
@@ -599,6 +601,55 @@ fn portfolio_slot_id(cfg: &EntropyLighterConfig) -> String {
     format!("{}:{}", cfg.hl_coin, cfg.lighter_market_id)
 }
 
+fn compute_slot_gross_components(
+    engine: &SequentialBasisEngine,
+    ref_px: f64,
+) -> Option<(f64, f64)> {
+    let filled_qty = (engine.inv_entropy().abs() + engine.inv_lighter().abs())
+        .to_f64()
+        .unwrap_or(f64::NAN);
+    let reserved_qty = engine
+        .oms()
+        .total_reserved_qty(None, None)
+        .max(Decimal::ZERO)
+        .to_f64()
+        .unwrap_or(f64::NAN);
+    if !filled_qty.is_finite() || !reserved_qty.is_finite() {
+        tracing::error!(
+            filled_qty,
+            reserved_qty,
+            "non-finite slot quantities when computing portfolio gross components; preserving prior ledger slot"
+        );
+        return None;
+    }
+    if (filled_qty > 0.0 || reserved_qty > 0.0) && (!ref_px.is_finite() || ref_px <= 0.0) {
+        tracing::error!(
+            ref_px,
+            filled_qty,
+            reserved_qty,
+            "invalid ref_px while holding filled or reserved exposure; refusing to overwrite portfolio ledger slot with zero"
+        );
+        return None;
+    }
+    if filled_qty == 0.0 && reserved_qty == 0.0 {
+        return Some((0.0, 0.0));
+    }
+    let filled_gross_usd = filled_qty * ref_px;
+    let in_flight_gross_usd = reserved_qty * ref_px;
+    if !filled_gross_usd.is_finite() || !in_flight_gross_usd.is_finite() {
+        tracing::error!(
+            ref_px,
+            filled_qty,
+            reserved_qty,
+            filled_gross_usd,
+            in_flight_gross_usd,
+            "non-finite portfolio gross notional; preserving prior ledger slot"
+        );
+        return None;
+    }
+    Some((filled_gross_usd, in_flight_gross_usd))
+}
+
 fn sync_portfolio_ledger(
     portfolio: Option<&(SharedPortfolioGrossLedger, String, f64)>,
     engine: &SequentialBasisEngine,
@@ -608,25 +659,87 @@ fn sync_portfolio_ledger(
     let Some((ledger, slot_id, _)) = portfolio else {
         return;
     };
-    let safe_px = if ref_px.is_finite() && ref_px > 0.0 {
-        ref_px
-    } else {
-        0.0
+    let Some((filled_gross_usd, in_flight_gross_usd)) =
+        compute_slot_gross_components(engine, ref_px)
+    else {
+        return;
     };
-    let filled_qty = (engine.inv_entropy().abs() + engine.inv_lighter().abs())
-        .to_f64()
-        .unwrap_or(0.0);
-    let reserved_qty = engine
-        .oms()
-        .total_reserved_qty(None, None)
-        .to_f64()
-        .unwrap_or(0.0);
-    let filled_gross_usd = filled_qty * safe_px;
-    let reserved_gross_usd = filled_gross_usd + reserved_qty * safe_px;
-    if let Err(err) = ledger.sync_slot_gross(slot_id, filled_gross_usd, reserved_gross_usd, now_ms)
+    if let Err(err) = ledger.sync_slot_gross(slot_id, filled_gross_usd, in_flight_gross_usd, now_ms)
     {
         tracing::warn!(error = %err, slot_id, "failed to sync shared portfolio gross ledger");
     }
+}
+
+fn check_and_reserve_portfolio_entry(
+    portfolio: &(SharedPortfolioGrossLedger, String, f64),
+    engine: &SequentialBasisEngine,
+    qty: Decimal,
+    limit_price: Decimal,
+    oracle_price: Decimal,
+    now_ms: u64,
+) -> Result<Option<&'static str>> {
+    let (ledger, slot_id, cap_usd) = portfolio;
+    let ref_px = limit_price
+        .to_f64()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| oracle_price.to_f64().unwrap_or(f64::NAN));
+    if !ref_px.is_finite() || ref_px <= 0.0 {
+        tracing::error!(
+            slot_id = slot_id.as_str(),
+            ref_px,
+            limit_price = %limit_price,
+            oracle_price = %oracle_price,
+            "invalid ref_px at portfolio cap reservation; blocking entry fail-closed"
+        );
+        return Ok(Some("portfolio_cap_invalid_ref_px"));
+    }
+
+    let filled_qty = (engine.inv_entropy().abs() + engine.inv_lighter().abs())
+        .to_f64()
+        .unwrap_or(f64::NAN);
+    let prior_reserved_qty = (engine.oms().total_reserved_qty(None, None) - qty)
+        .max(Decimal::ZERO)
+        .to_f64()
+        .unwrap_or(f64::NAN);
+    let candidate_qty = qty.max(Decimal::ZERO).to_f64().unwrap_or(f64::NAN);
+    if !filled_qty.is_finite() || !prior_reserved_qty.is_finite() || !candidate_qty.is_finite() {
+        tracing::error!(
+            slot_id = slot_id.as_str(),
+            filled_qty,
+            prior_reserved_qty,
+            candidate_qty,
+            "non-finite quantities at portfolio cap reservation; blocking entry fail-closed"
+        );
+        return Ok(Some("portfolio_cap_invalid_ref_px"));
+    }
+
+    let current_filled_gross_usd = filled_qty * ref_px;
+    let add_gross_usd = (prior_reserved_qty + 2.0 * candidate_qty) * ref_px;
+    if !current_filled_gross_usd.is_finite() || !add_gross_usd.is_finite() {
+        tracing::error!(
+            slot_id = slot_id.as_str(),
+            ref_px,
+            current_filled_gross_usd,
+            add_gross_usd,
+            "non-finite portfolio cap reservation notionals; blocking entry fail-closed"
+        );
+        return Ok(Some("portfolio_cap_invalid_ref_px"));
+    }
+
+    if !ledger
+        .try_reserve_entry(
+            slot_id,
+            current_filled_gross_usd,
+            add_gross_usd,
+            *cap_usd,
+            now_ms,
+        )?
+        .is_allowed()
+    {
+        return Ok(Some("portfolio_cap_blocked"));
+    }
+
+    Ok(None)
 }
 
 /// Disarm HL dead-man's switch (HL leg uses IOC only and never arms `schedule_cancel(Some)`),
@@ -787,50 +900,147 @@ async fn shutdown_flatten_if_needed(
     outcome
 }
 
-fn run_check(config_path: &Path) -> Result<()> {
-    let cfg = load_config(config_path)?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+struct QuietDefectsPreflight {
+    session_bands_wired: bool,
+    timezone_rth_boundary_verified: bool,
+    notional_within_portfolio_cap: bool,
+    roundtrip_fee_gate_active: bool,
+}
+
+fn utc_epoch_ms(year: i32, month: u32, day: u32, hour: u32, min: u32) -> Option<u64> {
+    NaiveDate::from_ymd_opt(year, month, day)?
+        .and_hms_opt(hour, min, 0)
+        .and_then(|dt| u64::try_from(dt.and_utc().timestamp_millis()).ok())
+}
+
+fn verify_timezone_rth_boundaries() -> bool {
+    let cases = [
+        // Winter EST (UTC-5): 09:29 EST = 14:29 UTC, 09:30 EST = 14:30 UTC, 16:00 EST = 21:00 UTC
+        (2026, 1, 15, 14, 29, SessionRegime::PreMarket),
+        (2026, 1, 15, 14, 30, SessionRegime::UsRth),
+        (2026, 1, 15, 20, 59, SessionRegime::UsRth),
+        (2026, 1, 15, 21, 0, SessionRegime::PostMarket),
+        // Summer EDT (UTC-4): 09:29 EDT = 13:29 UTC, 09:30 EDT = 13:30 UTC, 16:00 EDT = 20:00 UTC
+        (2026, 7, 15, 13, 29, SessionRegime::PreMarket),
+        (2026, 7, 15, 13, 30, SessionRegime::UsRth),
+        (2026, 7, 15, 19, 59, SessionRegime::UsRth),
+        (2026, 7, 15, 20, 0, SessionRegime::PostMarket),
+        // Weekend
+        (2026, 7, 18, 15, 0, SessionRegime::OffHours),
+    ];
+    cases.into_iter().all(|(y, m, d, hh, mm, expected)| {
+        utc_epoch_ms(y, m, d, hh, mm).is_some_and(|ts| session_regime_at(ts) == expected)
+    })
+}
+
+fn evaluate_quiet_defects_preflight(cfg: &EntropyLighterConfig) -> QuietDefectsPreflight {
+    let core_cfg = cfg.to_basis_core_config();
+    let session_bands_wired = core_cfg.session_bands.is_some_and(|sb| {
+        sb.enabled == cfg.session_bands.enabled
+            && (sb.us_rth.entry_bp - cfg.session_bands.us_rth.entry_bp).abs() < 1e-12
+            && (sb.us_rth.exit_bp - cfg.session_bands.us_rth.exit_bp).abs() < 1e-12
+            && (sb.us_rth.max_entry_bp - cfg.session_bands.us_rth.max_entry_bp).abs() < 1e-12
+            && (sb.us_rth.slippage_bps - cfg.session_bands.us_rth.slippage_bps).abs() < 1e-12
+            && (sb.non_rth.entry_bp - cfg.session_bands.non_rth.entry_bp).abs() < 1e-12
+            && (sb.non_rth.exit_bp - cfg.session_bands.non_rth.exit_bp).abs() < 1e-12
+            && (sb.non_rth.max_entry_bp - cfg.session_bands.non_rth.max_entry_bp).abs() < 1e-12
+            && (sb.non_rth.slippage_bps - cfg.session_bands.non_rth.slippage_bps).abs() < 1e-12
+    });
+    let timezone_rth_boundary_verified = verify_timezone_rth_boundaries();
+    let notional_within_portfolio_cap = cfg.clip_usd.is_finite()
+        && cfg.max_notional_usd.is_finite()
+        && cfg.clip_usd <= cfg.max_notional_usd + 1e-9
+        && cfg
+            .portfolio_cap
+            .max_gross_notional_usd
+            .is_none_or(|cap| cap.is_finite() && cap > 0.0 && cfg.max_notional_usd <= cap + 1e-9);
+    let roundtrip_fee_gate_active = cfg.enforce_roundtrip_fee_gate
+        && cfg.fee_rebate_bps == 0.0
+        && cfg.total_roundtrip_fee_bps().is_finite()
+        && cfg.total_roundtrip_fee_bps() >= 0.0;
+
+    QuietDefectsPreflight {
+        session_bands_wired,
+        timezone_rth_boundary_verified,
+        notional_within_portfolio_cap,
+        roundtrip_fee_gate_active,
+    }
+}
+
+fn validate_canary_live(cfg: &EntropyLighterConfig) -> Result<QuietDefectsPreflight> {
+    cfg.validate_canary_live()?;
+    let preflight = evaluate_quiet_defects_preflight(cfg);
+    ensure!(
+        preflight.session_bands_wired,
+        "quiet-defects preflight failed: session_bands not wired to BasisCoreConfig"
+    );
+    ensure!(
+        preflight.timezone_rth_boundary_verified,
+        "quiet-defects preflight failed: timezone RTH/DST boundary check failed"
+    );
+    ensure!(
+        preflight.notional_within_portfolio_cap,
+        "quiet-defects preflight failed: clip_usd <= max_notional_usd <= portfolio_cap.max_gross_notional_usd violated"
+    );
+    ensure!(
+        preflight.roundtrip_fee_gate_active,
+        "quiet-defects preflight failed: roundtrip fee gate is not active"
+    );
+    Ok(preflight)
+}
+
+fn build_check_json(cfg: &EntropyLighterConfig) -> Result<serde_json::Value> {
     let (lighter_cap, hl_cap) = verified_venue_capabilities()?;
     let corp_guard = cfg.corporate_actions.build_static_guard(&cfg.hl_coin);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "status": "Configuration OK",
-            "network": cfg.network,
-            "hl_dex": cfg.hl_dex,
-            "hl_coin": cfg.hl_coin,
-            "lighter_market_id": cfg.lighter_market_id,
-            "lighter_symbol": cfg.lighter_symbol,
-            "execution_mode": cfg.execution_mode,
-            "first_leg": cfg.first_leg,
-            "dynamic_leg_switching": cfg.dynamic_leg_switching,
-            "enforce_roundtrip_fee_gate": cfg.enforce_roundtrip_fee_gate,
-            "total_roundtrip_fee_bps": cfg.total_roundtrip_fee_bps(),
-            "fee_rebate_bps": cfg.fee_rebate_bps,
-            "dry_run": cfg.dry_run,
-            "live_enabled": cfg.live_enabled,
-            "clip_usd": cfg.clip_usd,
-            "max_notional_usd": cfg.max_notional_usd,
-            "canary_max_order_usd": cfg.canary_max_order_usd,
-            "canary_max_total_notional_usd": cfg.canary_max_total_notional_usd,
-            "max_worst_case_residual_notional_usd": cfg.max_worst_case_residual_notional_usd,
-            "orphan_unwind": cfg.orphan_unwind,
-            "session_bands": cfg.session_bands,
-            "lighter_capability_tier": format!("{}:{}", lighter_cap.venue_id, lighter_cap.tier),
-            "lighter_limits": {
-                "max_creates_per_min": lighter_cap.max_creates_per_min,
-                "max_cancels_per_min": lighter_cap.max_cancels_per_min,
-                "max_rest_requests_per_min": lighter_cap.max_rest_requests_per_min,
-            },
-            "hl_capability_tier": format!("{}:{}", hl_cap.venue_id, hl_cap.tier),
-            "require_hl_growth_mode": cfg.require_hl_growth_mode,
-            "max_hl_deployer_fee_scale": cfg.max_hl_deployer_fee_scale,
-            "require_isolated_lighter_address": cfg.require_isolated_lighter_address,
-            "kill_switch_path": cfg.kill_switch_path,
-            "shared_quota_dir": cfg.lighter_budget.shared_quota_dir,
-            "portfolio_cap": cfg.portfolio_cap,
-            "corporate_action_guard": corp_guard,
-        }))?
-    );
+    let quiet_defects = evaluate_quiet_defects_preflight(cfg);
+    Ok(json!({
+        "status": "Configuration OK",
+        "network": cfg.network,
+        "hl_dex": cfg.hl_dex,
+        "hl_coin": cfg.hl_coin,
+        "lighter_market_id": cfg.lighter_market_id,
+        "lighter_symbol": cfg.lighter_symbol,
+        "execution_mode": cfg.execution_mode,
+        "first_leg": cfg.first_leg,
+        "dynamic_leg_switching": cfg.dynamic_leg_switching,
+        "enforce_roundtrip_fee_gate": cfg.enforce_roundtrip_fee_gate,
+        "total_roundtrip_fee_bps": cfg.total_roundtrip_fee_bps(),
+        "fee_rebate_bps": cfg.fee_rebate_bps,
+        "dry_run": cfg.dry_run,
+        "live_enabled": cfg.live_enabled,
+        "clip_usd": cfg.clip_usd,
+        "max_notional_usd": cfg.max_notional_usd,
+        "canary_max_order_usd": cfg.canary_max_order_usd,
+        "canary_max_total_notional_usd": cfg.canary_max_total_notional_usd,
+        "max_worst_case_residual_notional_usd": cfg.max_worst_case_residual_notional_usd,
+        "orphan_unwind": cfg.orphan_unwind,
+        "session_bands": cfg.session_bands,
+        "lighter_capability_tier": format!("{}:{}", lighter_cap.venue_id, lighter_cap.tier),
+        "lighter_limits": {
+            "max_creates_per_min": lighter_cap.max_creates_per_min,
+            "max_cancels_per_min": lighter_cap.max_cancels_per_min,
+            "max_rest_requests_per_min": lighter_cap.max_rest_requests_per_min,
+        },
+        "hl_capability_tier": format!("{}:{}", hl_cap.venue_id, hl_cap.tier),
+        "require_hl_growth_mode": cfg.require_hl_growth_mode,
+        "max_hl_deployer_fee_scale": cfg.max_hl_deployer_fee_scale,
+        "require_isolated_lighter_address": cfg.require_isolated_lighter_address,
+        "kill_switch_path": cfg.kill_switch_path,
+        "shared_quota_dir": cfg.lighter_budget.shared_quota_dir,
+        "portfolio_cap": cfg.portfolio_cap,
+        "corporate_action_guard": corp_guard,
+        "session_bands_wired": quiet_defects.session_bands_wired,
+        "timezone_rth_boundary_verified": quiet_defects.timezone_rth_boundary_verified,
+        "notional_within_portfolio_cap": quiet_defects.notional_within_portfolio_cap,
+        "roundtrip_fee_gate_active": quiet_defects.roundtrip_fee_gate_active,
+    }))
+}
+
+fn run_check(config_path: &Path) -> Result<()> {
+    let cfg = load_config(config_path)?;
+    let payload = build_check_json(&cfg)?;
+    println!("{}", serde_json::to_string_pretty(&payload)?);
     Ok(())
 }
 
@@ -1303,7 +1513,7 @@ async fn run_preflight_checks(
     live: bool,
 ) -> Result<LiveHandles> {
     if live {
-        cfg.validate_canary_live()?;
+        let _ = validate_canary_live(cfg)?;
     } else {
         cfg.validate()?;
     }
@@ -1507,6 +1717,7 @@ async fn run_preflight_checks(
 async fn run_canary_preflight(config_path: &Path, env_path: &Path) -> Result<()> {
     let cfg = load_config(config_path)?;
     let handles = run_preflight_checks(&cfg, env_path, false).await?;
+    let quiet_defects = evaluate_quiet_defects_preflight(&cfg);
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
@@ -1515,6 +1726,10 @@ async fn run_canary_preflight(config_path: &Path, env_path: &Path) -> Result<()>
             "network": cfg.network,
             "dry_run": cfg.dry_run,
             "live_enabled": cfg.live_enabled,
+            "session_bands_wired": quiet_defects.session_bands_wired,
+            "timezone_rth_boundary_verified": quiet_defects.timezone_rth_boundary_verified,
+            "notional_within_portfolio_cap": quiet_defects.notional_within_portfolio_cap,
+            "roundtrip_fee_gate_active": quiet_defects.roundtrip_fee_gate_active,
             "entropy": {
                 "coin": handles.hl_market.asset.name,
                 "asset_id": handles.hl_market.asset_id,
@@ -1873,45 +2088,30 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                     let mut blocked_by_portfolio_cap = false;
                     if !reduce_only
                         && !is_orphan
-                        && let Some((ledger, slot_id, cap_usd)) = &portfolio_ledger
+                        && let Some(portfolio) = &portfolio_ledger
+                        && let Some(block_reason) = check_and_reserve_portfolio_entry(
+                            portfolio,
+                            &engine,
+                            qty,
+                            limit_price,
+                            cached_hl_market.oracle_price,
+                            eval_now_ms,
+                        )?
                     {
-                        let ref_px = limit_price
-                            .to_f64()
-                            .filter(|v| v.is_finite() && *v > 0.0)
-                            .unwrap_or_else(|| {
-                                cached_hl_market.oracle_price.to_f64().unwrap_or(0.0)
-                            });
-                        let filled_gross_usd = (engine.inv_entropy().abs()
-                            + engine.inv_lighter().abs())
-                        .to_f64()
-                        .unwrap_or(f64::MAX)
-                            * ref_px;
-                        let add_gross_usd = 2.0 * qty.to_f64().unwrap_or(f64::MAX) * ref_px;
-                        if !ledger
-                            .try_reserve_entry(
-                                slot_id,
-                                filled_gross_usd,
-                                add_gross_usd,
-                                *cap_usd,
-                                eval_now_ms,
-                            )?
-                            .is_allowed()
-                        {
-                            blocked_by_portfolio_cap = true;
-                            let _ = engine.on_leg1_terminal(
-                                eval_now_ms,
-                                eval_mono_ns,
-                                &client_id,
-                                None,
-                                Decimal::ZERO,
-                                Decimal::ZERO,
-                                0.0,
-                                "portfolio_cap_blocked",
-                                &e_book,
-                                &l_book,
-                                &daily_loss,
-                            )?;
-                        }
+                        blocked_by_portfolio_cap = true;
+                        let _ = engine.on_leg1_terminal(
+                            eval_now_ms,
+                            eval_mono_ns,
+                            &client_id,
+                            None,
+                            Decimal::ZERO,
+                            Decimal::ZERO,
+                            0.0,
+                            block_reason,
+                            &e_book,
+                            &l_book,
+                            &daily_loss,
+                        )?;
                     }
                     if !blocked_by_portfolio_cap {
                         let (filled_qty, avg_px, oid_opt, status_lbl) = execute_live_leg(
@@ -2788,5 +2988,165 @@ mod tests {
                 residual_non_flat: true,
             })
         ));
+    }
+
+    #[test]
+    fn sync_portfolio_ledger_avoids_double_count_and_fails_closed_on_invalid_ref_px() {
+        use aleph_tx::order_budget::PortfolioCapDecision;
+
+        let dir = std::env::temp_dir().join(format!("aleph-elb-ledger-{}", uuid::Uuid::new_v4()));
+        let ledger_path = dir.join("shared_portfolio_gross.json");
+        let ledger = SharedPortfolioGrossLedger::open(&ledger_path).unwrap();
+
+        let cfg = EntropyLighterConfig {
+            persist_ms: 0,
+            require_reference_oracle_for_entry: false,
+            clip_usd: 50.50,
+            max_notional_usd: 200.0,
+            canary_max_order_usd: 50.50,
+            canary_max_total_notional_usd: 200.0,
+            session_bands: SessionBandsConfig {
+                enabled: false,
+                us_rth: SessionBandParams::default(),
+                non_rth: SessionBandParams::default(),
+            },
+            is_telemetry_path: None,
+            ..EntropyLighterConfig::default()
+        };
+        let mut engine =
+            SequentialBasisEngine::new(cfg, SequentialLegConstraints::default(), 120_001, 1)
+                .unwrap();
+        let daily_loss = DailyLossGuard::open(None, 0.05, 500.0, utc_day_now()).unwrap();
+
+        // Held filled exposure: |inv_entropy| + |inv_lighter| = 1.0 + 1.0 = 2.0 ($200 at $100).
+        engine.reconcile_positions(d("1.0"), d("-1.0"), 1_000, 1_000, 1_000);
+
+        // Drive an in-flight Leg1 entry of qty = 0.5 ($50 at $100) into OMS.
+        let e_book = book(1_100, 1_100, "99.99", "10.0", "100.00", "10.0");
+        let l_book = book(1_100, 1_100, "100.25", "10.0", "100.26", "10.0");
+        let act = engine.on_books_with_context(
+            1_100,
+            1_100_000,
+            &e_book,
+            &l_book,
+            &daily_loss,
+            None,
+            BasisMarketContext::default(),
+        );
+        let qty = match act {
+            SequentialAction::DispatchLeg1 { qty, .. } => qty,
+            other => panic!("expected DispatchLeg1, got {other:?}"),
+        };
+        assert_eq!(qty, d("0.50"));
+        assert_eq!(engine.oms().total_reserved_qty(None, None), d("0.50"));
+
+        let components = compute_slot_gross_components(&engine, 100.0).unwrap();
+        assert!((components.0 - 200.0).abs() < 1e-9);
+        assert!((components.1 - 50.0).abs() < 1e-9);
+
+        let portfolio = (ledger.clone(), "slot_a".to_owned(), 500.0);
+        sync_portfolio_ledger(Some(&portfolio), &engine, 100.0, 1_200);
+
+        // Slot A must have filled = $200, reserved = $250 (NOT $450!).
+        let slot_a = ledger.read_slot_gross("slot_a").unwrap().unwrap();
+        assert!((slot_a.filled_gross_usd - 200.0).abs() < 1e-9);
+        assert!((slot_a.reserved_gross_usd - 250.0).abs() < 1e-9);
+
+        // Under $500 cap: Slot B ($100) Allowed (total = $350), Slot C ($200) Blocked ($550 > $500).
+        assert_eq!(
+            ledger
+                .try_reserve_entry("slot_b", 0.0, 100.0, 500.0, 1_201)
+                .unwrap(),
+            PortfolioCapDecision::Allowed {
+                total_reserved_usd: 350.0,
+                cap_usd: 500.0,
+            }
+        );
+        assert_eq!(
+            ledger
+                .try_reserve_entry("slot_c", 0.0, 200.0, 500.0, 1_202)
+                .unwrap(),
+            PortfolioCapDecision::Blocked {
+                current_total_usd: 350.0,
+                requested_add_usd: 200.0,
+                cap_usd: 500.0,
+            }
+        );
+
+        // Fail-closed: ref_px = 0.0 / NaN while holding inventory preserves prior reservation ($250).
+        assert!(compute_slot_gross_components(&engine, 0.0).is_none());
+        assert!(compute_slot_gross_components(&engine, f64::NAN).is_none());
+        sync_portfolio_ledger(Some(&portfolio), &engine, 0.0, 1_300);
+        sync_portfolio_ledger(Some(&portfolio), &engine, f64::NAN, 1_301);
+        let slot_a_after = ledger.read_slot_gross("slot_a").unwrap().unwrap();
+        assert!((slot_a_after.filled_gross_usd - 200.0).abs() < 1e-9);
+        assert!((slot_a_after.reserved_gross_usd - 250.0).abs() < 1e-9);
+
+        // Invalid ref_px blocks try_reserve_entry fail-closed and preserves slot_a.
+        let invalid_block = check_and_reserve_portfolio_entry(
+            &portfolio,
+            &engine,
+            d("0.50"),
+            Decimal::ZERO,
+            Decimal::ZERO,
+            1_400,
+        )
+        .unwrap();
+        assert_eq!(invalid_block, Some("portfolio_cap_invalid_ref_px"));
+        let slot_a_still = ledger.read_slot_gross("slot_a").unwrap().unwrap();
+        assert!((slot_a_still.reserved_gross_usd - 250.0).abs() < 1e-9);
+
+        // Prior OMS reservation ($30 = (0.50 - 0.20) * 100) is preserved on try_reserve_entry:
+        // filled ($200) + prior_reserved ($30) + 2*candidate ($40) = $270 (with slot_b $100 => $370).
+        let portfolio_360 = (ledger.clone(), "slot_a".to_owned(), 360.0);
+        let blocked_with_prior = check_and_reserve_portfolio_entry(
+            &portfolio_360,
+            &engine,
+            d("0.20"),
+            d("100.0"),
+            d("100.0"),
+            1_401,
+        )
+        .unwrap();
+        assert_eq!(blocked_with_prior, Some("portfolio_cap_blocked"));
+
+        let portfolio_370 = (ledger.clone(), "slot_a".to_owned(), 370.0);
+        let allowed_with_prior = check_and_reserve_portfolio_entry(
+            &portfolio_370,
+            &engine,
+            d("0.20"),
+            d("100.0"),
+            d("100.0"),
+            1_402,
+        )
+        .unwrap();
+        assert_eq!(allowed_with_prior, None);
+        let slot_a_reserved = ledger.read_slot_gross("slot_a").unwrap().unwrap();
+        assert!((slot_a_reserved.filled_gross_usd - 200.0).abs() < 1e-9);
+        assert!((slot_a_reserved.reserved_gross_usd - 270.0).abs() < 1e-9);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quiet_defects_preflight_fields_wired_in_check_and_validate_canary_live() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("config.entropy_lighter_basis.example.toml");
+        let cfg = load_config(&path).unwrap();
+        let check_json = build_check_json(&cfg).unwrap();
+        assert_eq!(check_json["session_bands_wired"], json!(true));
+        assert_eq!(check_json["timezone_rth_boundary_verified"], json!(true));
+        assert_eq!(check_json["notional_within_portfolio_cap"], json!(true));
+        assert_eq!(check_json["roundtrip_fee_gate_active"], json!(true));
+
+        let mut live_cfg = cfg;
+        live_cfg.dry_run = false;
+        live_cfg.live_enabled = true;
+        assert!(validate_canary_live(&live_cfg).is_ok());
+
+        live_cfg.portfolio_cap.max_gross_notional_usd = Some(75.0);
+        let check_bad = build_check_json(&live_cfg).unwrap();
+        assert_eq!(check_bad["notional_within_portfolio_cap"], json!(false));
+        assert!(validate_canary_live(&live_cfg).is_err());
     }
 }

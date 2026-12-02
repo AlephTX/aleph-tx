@@ -648,6 +648,21 @@ impl SharedQuotaBacking {
     }
 }
 
+/// Explicit two-component slot exposure for [`SharedPortfolioGrossLedger`], keeping filled
+/// inventory notional distinct from in-flight entry notional.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SlotGrossExposure {
+    pub filled_gross_usd: f64,
+    pub in_flight_entry_gross_usd: f64,
+}
+
+impl SlotGrossExposure {
+    #[inline]
+    pub fn total_reserved_gross_usd(self) -> f64 {
+        self.filled_gross_usd + self.in_flight_entry_gross_usd
+    }
+}
+
 /// Per-process slot snapshot inside [`SharedPortfolioGrossLedger`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PortfolioGrossSlot {
@@ -858,6 +873,29 @@ impl SharedPortfolioGrossLedger {
             .values()
             .map(|s| s.reserved_gross_usd.max(s.filled_gross_usd))
             .sum())
+    }
+
+    /// Reconcile `slot_id` using a typed [`SlotGrossExposure`].
+    pub fn sync_slot_exposure(
+        &self,
+        slot_id: &str,
+        exposure: SlotGrossExposure,
+        now_ms: u64,
+    ) -> Result<f64> {
+        self.sync_slot_gross(
+            slot_id,
+            exposure.filled_gross_usd,
+            exposure.in_flight_entry_gross_usd,
+            now_ms,
+        )
+    }
+
+    /// Read the current persisted snapshot for `slot_id` under `flock`, if present.
+    pub fn read_slot_gross(&self, slot_id: &str) -> Result<Option<PortfolioGrossSlot>> {
+        ensure!(!slot_id.trim().is_empty(), "slot_id must be non-empty");
+        let _guard = SharedLedgerGuard::acquire(&self.in_proc_lock, &self.file)?;
+        let state = Self::read_state_locked(&self.file)?;
+        Ok(state.slots.get(slot_id).cloned())
     }
 
     /// Read current total reserved gross exposure across all slots under `flock`.
@@ -4113,6 +4151,59 @@ mod tests {
         }
         assert_eq!(next_allowed, 2);
         assert!((ledger.total_reserved_gross_usd().unwrap() - 500.0).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_portfolio_gross_ledger_sync_slot_exposure_and_read_slot_gross_avoid_double_count() {
+        let dir = std::env::temp_dir().join(format!("aleph-slot-exp-{}", uuid::Uuid::new_v4()));
+        let ledger_path = dir.join("shared_portfolio_gross.json");
+        let ledger = SharedPortfolioGrossLedger::open(&ledger_path).unwrap();
+
+        assert!(ledger.read_slot_gross("slot_a").unwrap().is_none());
+        assert!(ledger.read_slot_gross("   ").is_err());
+
+        let exposure = SlotGrossExposure {
+            filled_gross_usd: 200.0,
+            in_flight_entry_gross_usd: 50.0,
+        };
+        assert!((exposure.total_reserved_gross_usd() - 250.0).abs() < 1e-9);
+
+        let total_after_a = ledger
+            .sync_slot_exposure("slot_a", exposure, 40_000)
+            .unwrap();
+        assert!((total_after_a - 250.0).abs() < 1e-9);
+        let slot_a = ledger
+            .read_slot_gross("slot_a")
+            .unwrap()
+            .expect("slot_a persisted");
+        assert!((slot_a.filled_gross_usd - 200.0).abs() < 1e-9);
+        assert!((slot_a.reserved_gross_usd - 250.0).abs() < 1e-9);
+        assert_eq!(slot_a.updated_at_ms, 40_000);
+
+        // Under $500 cap: Slot B ($100) is Allowed -> total $350; Slot C ($200) is Blocked ($550 > $500).
+        let dec_b = ledger
+            .try_reserve_entry("slot_b", 0.0, 100.0, 500.0, 40_001)
+            .unwrap();
+        assert_eq!(
+            dec_b,
+            PortfolioCapDecision::Allowed {
+                total_reserved_usd: 350.0,
+                cap_usd: 500.0,
+            }
+        );
+        let dec_c = ledger
+            .try_reserve_entry("slot_c", 0.0, 200.0, 500.0, 40_002)
+            .unwrap();
+        assert_eq!(
+            dec_c,
+            PortfolioCapDecision::Blocked {
+                current_total_usd: 350.0,
+                requested_add_usd: 200.0,
+                cap_usd: 500.0,
+            }
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
