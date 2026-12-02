@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 /// Candidate Track 02 relative-value / basis pair evaluated for quota allocation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -122,9 +123,9 @@ impl EdgePerQuotaAllocator {
                 } else {
                     1.0
                 };
-                let eff_imr = (c.base_imr_fraction * mult).clamp(1e-4, 1.0);
+                let eff_imr = (c.base_imr_fraction * mult).max(1e-4);
                 let efficiency = c.net_expected_edge_bps / eff_imr;
-                efficiency.is_finite().then_some((efficiency, eff_imr, c))
+                (eff_imr.is_finite() && efficiency.is_finite()).then_some((efficiency, eff_imr, c))
             })
             .collect();
 
@@ -135,18 +136,23 @@ impl EdgePerQuotaAllocator {
         });
 
         let mut remaining_margin = available_margin_usd;
+        let mut remaining_margin_by_symbol = BTreeMap::new();
         let mut out = Vec::new();
         for (efficiency, eff_imr, cand) in scored {
             if remaining_margin <= 1e-9 {
                 break;
             }
+            let symbol_margin = remaining_margin_by_symbol
+                .entry(cand.symbol.as_str())
+                .or_insert(max_symbol_margin);
             let desired_margin = cand.requested_notional_usd * eff_imr;
-            let alloc_margin = desired_margin.min(max_symbol_margin).min(remaining_margin);
+            let alloc_margin = desired_margin.min(*symbol_margin).min(remaining_margin);
             if alloc_margin <= 1e-9 {
                 continue;
             }
             let alloc_notional = alloc_margin / eff_imr;
             remaining_margin = (remaining_margin - alloc_margin).max(0.0);
+            *symbol_margin -= alloc_margin;
             out.push(QuotaAllocation {
                 symbol: cand.symbol.clone(),
                 allocated_notional_usd: alloc_notional,
@@ -447,6 +453,58 @@ mod tests {
         assert!((res[1].effective_imr_fraction - 0.30).abs() < 1e-9);
         let total_margin: f64 = res.iter().map(|r| r.margin_required_usd).sum();
         assert!((total_margin - 400.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn edge_per_quota_allocator_shares_symbol_cap_across_opportunities() {
+        let first = PairOpportunity {
+            symbol: "NVDA".into(),
+            net_expected_edge_bps: 8.0,
+            requested_notional_usd: 150.0,
+            base_imr_fraction: 0.20,
+            is_off_hours: false,
+        };
+        let second = PairOpportunity {
+            net_expected_edge_bps: 7.0,
+            requested_notional_usd: 1_000.0,
+            ..first.clone()
+        };
+        let third = PairOpportunity {
+            net_expected_edge_bps: 6.0,
+            ..second.clone()
+        };
+        let other_symbol = PairOpportunity {
+            symbol: "AAPL".into(),
+            net_expected_edge_bps: 5.0,
+            ..second.clone()
+        };
+        let result =
+            EdgePerQuotaAllocator::default().allocate(&[first, second, third, other_symbol], 100.0);
+
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[0].symbol, "NVDA");
+        assert_eq!(result[1].symbol, "NVDA");
+        assert_eq!(result[2].symbol, "AAPL");
+        assert!((result[0].margin_required_usd - 30.0).abs() < 1e-9);
+        assert!((result[1].margin_required_usd - 15.0).abs() < 1e-9);
+        assert!((result[2].margin_required_usd - 45.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn edge_per_quota_allocator_reserves_combined_imr_above_full_notional() {
+        let pair = PairOpportunity {
+            symbol: "NVDA".into(),
+            net_expected_edge_bps: 8.0,
+            requested_notional_usd: 100.0,
+            base_imr_fraction: 0.80,
+            is_off_hours: true,
+        };
+        let result = EdgePerQuotaAllocator::default().allocate(&[pair], 100.0);
+
+        assert_eq!(result.len(), 1);
+        assert!((result[0].effective_imr_fraction - 1.20).abs() < 1e-9);
+        assert!((result[0].allocated_notional_usd - 37.50).abs() < 1e-9);
+        assert!((result[0].margin_required_usd - 45.0).abs() < 1e-9);
     }
 
     #[test]
