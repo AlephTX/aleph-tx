@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Idempotent Linux host-admin provisioning for OS-level W41-W43 sealed holdout DAC isolation.
+# Intended strictly for Ubuntu/Debian Linux data-lake hosts (not dev laptops).
+
+set -euo pipefail
+
+if [[ "$(uname -s)" != "Linux" ]]; then
+  echo "setup_aleph_vault.sh is intended for Linux data-lake hosts only." >&2
+  exit 1
+fi
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "Run as root on the Linux lakehouse host." >&2
+  exit 1
+fi
+
+VAULT_USER="${ALEPH_VAULT_USER:-aleph-vault}"
+VAULT_DIR="${ALEPH_VAULT_DIR:-/mnt/e/AlephTX-Lakehouse/tokyo_holdout_vault}"
+REPO_DIR="${ALEPH_REPO_DIR:-/opt/aleph-tx}"
+SUDOERS_FILE="/etc/sudoers.d/aleph-sealed-eval"
+GATEWAY_WRAPPER="/usr/local/bin/aleph-sealed-eval"
+
+if ! id -u "${VAULT_USER}" >/dev/null 2>&1; then
+  useradd --system --no-create-home --shell /usr/sbin/nologin "${VAULT_USER}"
+fi
+
+install -d -o "${VAULT_USER}" -g "${VAULT_USER}" -m 0700 "${VAULT_DIR}"
+chown -R "${VAULT_USER}:${VAULT_USER}" "${VAULT_DIR}"
+chmod 0700 "${VAULT_DIR}"
+
+cat > "${GATEWAY_WRAPPER}" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+exec /usr/bin/python3 -S "${REPO_DIR}/scripts/aleph_sealed_eval_gateway.py" "\$@"
+EOF
+chmod 0755 "${GATEWAY_WRAPPER}"
+
+CALLER_USER="${SUDO_USER:-aleph}"
+cat > "${SUDOERS_FILE}" <<EOF
+# Allow only the single-shot blind evaluation gateway under ${VAULT_USER}; never raw shell/ls.
+${CALLER_USER} ALL=(${VAULT_USER}) NOPASSWD: ${GATEWAY_WRAPPER}
+EOF
+chmod 0440 "${SUDOERS_FILE}"
+visudo -cf "${SUDOERS_FILE}"
+
+echo "Provisioned OS-isolated holdout vault (${VAULT_DIR} -> ${VAULT_USER}:0700) and ${GATEWAY_WRAPPER}."

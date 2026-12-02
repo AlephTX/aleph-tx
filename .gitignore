@@ -49,11 +49,12 @@ feeder/config.toml
 *.bak
 *.orig
 
-# Claude Code (commit settings.json only)
+# Claude Code (commit settings and hook scripts only)
 .claude/settings.local.json
 .claude/plans/
 .claude/worktrees/
 .claude/scheduled_tasks.lock
+!.claude/hooks/guard_secrets_and_live.py
 
 # Claude Code task files (local development only)
 @CLAUDECODE/

@@ -1,7 +1,21 @@
 {
   "permissions": {
     "allow": [
-      "Bash(make:*)",
+      "Bash(make fmt-check)",
+      "Bash(make check)",
+      "Bash(make test)",
+      "Bash(make test-rust)",
+      "Bash(make test-go)",
+      "Bash(make test-python)",
+      "Bash(make test-research)",
+      "Bash(make build)",
+      "Bash(make build-rust)",
+      "Bash(make build-feeder)",
+      "Bash(make dashboard-check)",
+      "Bash(make dashboard-build)",
+      "Bash(make trade MODE=check*)",
+      "Bash(make status)",
+      "Bash(make check-repo-hygiene)",
       "Bash(cargo check:*)",
       "Bash(cargo build:*)",
       "Bash(cargo test:*)",
@@ -14,22 +28,29 @@
       "Bash(git status:*)",
       "Bash(git diff:*)",
       "Bash(git log:*)",
-      "Bash(git add:*)",
-      "Bash(git commit:*)",
-      "Bash(git push:*)",
-      "Bash(git checkout:*)",
-      "Bash(git rm:*)",
-      "Bash(git mv:*)",
       "Bash(git branch:*)",
       "Bash(git stash:*)",
       "Bash(ls:*)",
       "Bash(wc:*)",
       "Bash(mkdir:*)",
-      "Bash(rm:*)",
-      "Bash(mv:*)",
       "WebSearch"
     ],
-    "deny": []
+    "deny": [
+      "Read(.env*)",
+      "Edit(.env*)",
+      "Write(.env*)",
+      "Bash(*lighter-up*)",
+      "Bash(*MODE=live*)",
+      "Bash(*MODE=testnet*)",
+      "Bash(*--live*)",
+      "Bash(*--canary-live*)",
+      "Bash(*--confirm-live-canary*)",
+      "Bash(git add *AGENT_HANDOFF*)",
+      "Bash(git add *.agent-state*)",
+      "Bash(git add -A*)",
+      "Bash(git add .*)",
+      "Bash(rm -rf*)"
+    ]
   },
   "enabledPlugins": {
     "rust-analyzer-lsp@claude-plugins-official": true,
@@ -39,7 +60,7 @@
     "code-review@claude-plugins-official": true,
     "feature-dev@claude-plugins-official": true,
     "code-simplifier@claude-plugins-official": true,
-    "security-guidance@claude-plugins-official": false,
+    "security-guidance@claude-plugins-official": true,
     "github@claude-plugins-official": false,
     "semgrep@claude-plugins-official": false,
     "context7@claude-plugins-official": false,
@@ -51,7 +72,12 @@
     "pids/",
     ".claude/",
     "feeder/feeder-app",
-    "lib/*.so"
+    "lib/*.so",
+    "legacy/",
+    "docs/archive/",
+    "docs/history/",
+    "dashboard/dist/",
+    ".agent-state/archive/"
   ],
   "hooks": {
     "PreToolUse": [
@@ -62,29 +88,34 @@
             "type": "command",
             "command": "python3 \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/guard_sealed_holdout.py\"",
             "statusMessage": "Checking sealed W41-W43 holdout guard..."
+          },
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/guard_secrets_and_live.py\"",
+            "statusMessage": "Checking secrets, staging, and live-trading redlines..."
           }
         ]
       }
     ],
     "PostToolUse": [
       {
-        "matcher": "Edit",
+        "matcher": "Edit|Write|MultiEdit",
         "pattern": "*.rs",
         "hooks": [
           {
             "type": "command",
-            "command": "cargo check 2>&1 | head -30",
+            "command": "bash -o pipefail -c 'cargo check --locked --features research-replay --lib --bins --tests --message-format=short 2>&1 | head -n 40'",
             "statusMessage": "Running cargo check..."
           }
         ]
       },
       {
-        "matcher": "Edit",
+        "matcher": "Edit|Write|MultiEdit",
         "pattern": "*.go",
         "hooks": [
           {
             "type": "command",
-            "command": "cd feeder && go vet ./... 2>&1 | head -20",
+            "command": "bash -o pipefail -c 'cd feeder && go vet ./... 2>&1 | head -n 20'",
             "statusMessage": "Vetting Go code..."
           }
         ]
