@@ -40,7 +40,7 @@ jobs:
         run: pyright
       - run: cargo deny check --offline licenses bans sources
       - run: make test
-      - run: cargo test --locked --test ws_codec_fuzz
+      - run: cargo test --locked --test zero_alloc_hotpath --test ws_codec_fuzz
       - run: make test-python
       - run: make build
       - name: Verify portable Linux release RPATH

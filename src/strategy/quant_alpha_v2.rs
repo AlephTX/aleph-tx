@@ -47,7 +47,7 @@ impl VolNormalizedSignal {
         } else {
             0.94
         };
-        let vol_floor = if cfg.vol_floor.is_finite() && cfg.vol_floor > 0.0 {
+        let vol_floor = if cfg.vol_floor > 0.0 && (cfg.vol_floor * cfg.vol_floor).is_finite() {
             cfg.vol_floor
         } else {
             1e-4
@@ -70,12 +70,12 @@ impl VolNormalizedSignal {
     }
 
     /// Update state with an observed bar/event return and return clipped z-score.
-    /// Non-finite inputs return `0.0` without corrupting EWMA variance.
+    /// Returns with unrepresentable squared values leave EWMA variance unchanged.
     pub fn update(&mut self, ret: f64) -> f64 {
-        if !ret.is_finite() {
+        let sq = ret * ret;
+        if !sq.is_finite() {
             return 0.0;
         }
-        let sq = ret * ret;
         if self.samples == 0 {
             self.ewma_var = sq.max(self.cfg.vol_floor * self.cfg.vol_floor);
         } else {
@@ -100,7 +100,7 @@ impl VolNormalizedSignal {
         self.ewma_var.sqrt().max(self.cfg.vol_floor)
     }
 
-    /// Return number of finite samples ingested so far.
+    /// Return the number of samples incorporated into the variance estimate.
     #[must_use]
     pub fn sample_count(&self) -> usize {
         self.samples
@@ -319,28 +319,25 @@ impl MonotonicToxicityClassifier {
     }
 
     /// Evaluate monotonic toxicity probability proxy in `[0.0, 1.0]`.
-    /// Non-finite individual features fail-closed as maximum adverse reading.
+    /// Non-finite inputs or arithmetic overflow produce maximum toxicity.
     #[must_use]
     pub fn score(&self, f: ToxicityFeatures) -> f64 {
-        let spread_excess = if f.spread_expansion_ratio.is_finite() {
-            (f.spread_expansion_ratio - 1.0).max(0.0)
-        } else {
-            4.0
-        };
-        let imb_flip = if f.imbalance_flip_magnitude.is_finite() {
-            f.imbalance_flip_magnitude.max(0.0)
-        } else {
-            2.0
-        };
-        let flow = if f.flow_toxicity.is_finite() {
-            f.flow_toxicity.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
+        if !f.spread_expansion_ratio.is_finite()
+            || !f.imbalance_flip_magnitude.is_finite()
+            || !f.flow_toxicity.is_finite()
+        {
+            return 1.0;
+        }
+        let spread_excess = (f.spread_expansion_ratio - 1.0).max(0.0);
+        let imb_flip = f.imbalance_flip_magnitude.max(0.0);
+        let flow = f.flow_toxicity.clamp(0.0, 1.0);
         let weighted = self.cfg.w_spread * spread_excess
             + self.cfg.w_imbalance * imb_flip
             + self.cfg.w_flow * flow;
-        let z = (weighted / self.cfg.temperature).max(0.0);
+        let z = weighted / self.cfg.temperature;
+        if !z.is_finite() {
+            return 1.0;
+        }
         // Smooth strictly non-decreasing saturating map onto [0.0, 1.0].
         (z / (1.0 + z)).clamp(0.0, 1.0)
     }
@@ -379,6 +376,32 @@ mod tests {
         let z = sig.update(0.05);
         assert!(z.is_finite());
         assert!(z > 0.0 && z <= 3.5);
+    }
+
+    #[test]
+    fn vol_normalizer_rejects_unrepresentable_squared_returns() {
+        let mut signal = VolNormalizedSignal::new(VolNormalizerConfig {
+            min_samples: 1,
+            ..Default::default()
+        });
+        assert!(signal.update(0.01) > 0.0);
+        let previous_vol = signal.current_vol();
+        assert_eq!(signal.update(f64::MAX), 0.0);
+        assert_eq!(signal.sample_count(), 1);
+        assert_eq!(signal.current_vol(), previous_vol);
+        assert!(signal.update(0.01) > 0.0);
+    }
+
+    #[test]
+    fn vol_normalizer_rejects_an_unrepresentable_squared_floor() {
+        let signal = VolNormalizedSignal::new(VolNormalizerConfig {
+            vol_floor: f64::MAX,
+            ..Default::default()
+        });
+        assert_eq!(
+            signal.current_vol(),
+            VolNormalizerConfig::default().vol_floor
+        );
     }
 
     #[test]
@@ -464,5 +487,47 @@ mod tests {
                 ..mid
             }) >= s_mid
         );
+    }
+
+    #[test]
+    fn monotonic_toxicity_blocks_each_non_finite_feature() {
+        let clf = MonotonicToxicityClassifier::default();
+        let calm = ToxicityFeatures {
+            spread_expansion_ratio: 1.0,
+            imbalance_flip_magnitude: 0.0,
+            flow_toxicity: 0.0,
+        };
+        for features in [
+            ToxicityFeatures {
+                spread_expansion_ratio: f64::INFINITY,
+                ..calm
+            },
+            ToxicityFeatures {
+                imbalance_flip_magnitude: f64::NAN,
+                ..calm
+            },
+            ToxicityFeatures {
+                flow_toxicity: f64::NEG_INFINITY,
+                ..calm
+            },
+        ] {
+            assert_eq!(clf.score(features), 1.0);
+            assert!(clf.should_block(features));
+        }
+    }
+
+    #[test]
+    fn monotonic_toxicity_saturates_when_weighted_score_overflows() {
+        let clf = MonotonicToxicityClassifier::new(MonotonicToxicityConfig {
+            w_spread: f64::MAX,
+            ..Default::default()
+        });
+        let features = ToxicityFeatures {
+            spread_expansion_ratio: 4.0,
+            imbalance_flip_magnitude: 0.0,
+            flow_toxicity: 0.0,
+        };
+        assert_eq!(clf.score(features), 1.0);
+        assert!(clf.should_block(features));
     }
 }
