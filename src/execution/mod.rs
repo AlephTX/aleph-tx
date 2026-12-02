@@ -1,5 +1,7 @@
 //! Layer 3 venue-agnostic shared execution core.
 pub mod dms;
+#[cfg(test)]
+mod invariants;
 pub mod journal;
 pub mod oms;
 pub mod risk_pipeline;
