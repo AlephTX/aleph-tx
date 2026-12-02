@@ -195,28 +195,9 @@ fn parse_networks(network: &str) -> Result<(HlNetwork, LighterDomain)> {
     }
 }
 
-// Non-mutating env file loader (never writes credentials into process env).
+// Non-mutating env file loader (delegates to shared `aleph_tx::runtime::app_harness`).
 fn read_env_map(path: &Path) -> Result<HashMap<String, String>> {
-    let mut values = HashMap::new();
-    if path != Path::new("-") {
-        for (key, value) in aleph_tx::env_file::read_env_entries(path)? {
-            if CRED_KEYS.contains(&key.as_str()) {
-                ensure!(
-                    values.insert(key, value).is_none(),
-                    "duplicate trading credential in {}",
-                    path.display()
-                );
-            }
-        }
-    }
-    for &key in CRED_KEYS {
-        if !values.contains_key(key)
-            && let Ok(val) = env::var(key)
-        {
-            values.insert(key.to_owned(), val);
-        }
-    }
-    Ok(values)
+    aleph_tx::runtime::app_harness::load_credential_env_map(path, CRED_KEYS)
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -1944,28 +1944,9 @@ async fn run_shadow(config_path: &Path, duration_secs: u64, env_path: Option<&Pa
     Ok(())
 }
 
-// Non-mutating env file parser so failed profiles or unit tests never mutate process env.
+// Non-mutating env file parser (delegates to shared `aleph_tx::runtime::app_harness`).
 fn read_env(path: &Path) -> Result<HashMap<String, String>> {
-    let mut values = HashMap::new();
-    if path != Path::new("-") {
-        for (key, value) in aleph_tx::env_file::read_env_entries(path)? {
-            if CRED_KEYS.contains(&key.as_str()) {
-                ensure!(
-                    values.insert(key, value).is_none(),
-                    "duplicate trading credential in {}",
-                    path.display()
-                );
-            }
-        }
-    }
-    for &key in CRED_KEYS {
-        if !values.contains_key(key)
-            && let Ok(val) = env::var(key)
-        {
-            values.insert(key.to_owned(), val);
-        }
-    }
-    Ok(values)
+    aleph_tx::runtime::app_harness::load_credential_env_map(path, CRED_KEYS)
 }
 
 struct LiveHandles {
