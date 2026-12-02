@@ -301,6 +301,11 @@ fn wp3_gap1_shadow_readonly_reconciliation_handles_unconfigured_offline_and_drif
         "ARCUS_ACCOUNT_ADDRESS=0x1111111111111111111111111111111111111111\nARCUS_ACCOUNT_INDEX=2\nHYPERLIQUID_ACCOUNT_ADDRESS=0x2222222222222222222222222222222222222222\n",
     )
     .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ro_env, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let parsed = resolve_shadow_readonly_accounts(Some(&ro_env))
         .unwrap()
         .expect("should resolve readonly accounts without private keys");
