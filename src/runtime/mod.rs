@@ -1,3 +1,5 @@
-//! Shared runtime application harness utilities for live and shadow binaries.
+//! Shared runtime application harness, live venue gateway, and runner modules.
 
 pub mod app_harness;
+pub mod live_gateway;
+pub mod runners;

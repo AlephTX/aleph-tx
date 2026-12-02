@@ -1,14 +1,10 @@
 {
   "max_new_file_lines": 800,
-  "grandfathered_count": 86,
+  "grandfathered_count": 82,
   "grandfathered_ceilings": {
-    "src/bin/arcus_rh_turnover.rs": 10359,
-    "src/bin/arcus_xyz_basis.rs": 9023,
     "src/bin/cross_venue.rs": 1076,
-    "src/bin/entropy_lighter_basis.rs": 3151,
     "src/bin/lighter_inventory_mm/session.rs": 1126,
     "src/bin/shm_abi_check.rs": 862,
-    "src/bin/track01_track02_shadow.rs": 1496,
     "src/bin/venue_mm_calibrator.rs": 3133,
     "src/capture/feeds.rs": 837,
     "src/capture/tests.rs": 977,

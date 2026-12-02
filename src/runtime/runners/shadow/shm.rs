@@ -1,0 +1,323 @@
+use super::{ShadowOutput, ShmSlotDecode, TrackKind, decode_shm_slot, load_toml};
+use crate::runtime::app_harness::{lock_current_memory, pin_current_thread_core};
+use crate::shm_reader::ShmReader;
+use crate::strategy::track_shadow::{
+    LeadLagTouch, MakerTouch, Track01ShadowConfig, Track01ShadowSession, Track02ShadowConfig,
+    Track02ShadowSession, Track03ShadowConfig, Track03ShadowSession, Track03Touch, utc_day_from_ms,
+};
+use aleph_domain::{Clock, SystemClock};
+use anyhow::Result;
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Duration;
+
+/// Run the read-only SHM shadow observer with [`SystemClock`].
+pub fn run_shm(
+    track: TrackKind,
+    config_path: &Path,
+    shm_path: &str,
+    duration_secs: u64,
+    num_symbols: usize,
+) -> Result<ShadowOutput> {
+    let pin_core = std::env::var("ALEPH_PIN_CORE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok());
+    if let Err(err) = pin_current_thread_core(pin_core) {
+        tracing::warn!(error = %err, "core affinity pinning skipped in shadow runner");
+    }
+    if let Err(err) = lock_current_memory() {
+        tracing::warn!(error = %err, "mlockall(MCL_CURRENT) skipped in shadow runner");
+    }
+    run_shm_with_clock(
+        track,
+        config_path,
+        shm_path,
+        duration_secs,
+        num_symbols,
+        &SystemClock,
+    )
+}
+
+/// Run the read-only SHM shadow observer driven by `clock` (zero `Instant::now()`).
+pub fn run_shm_with_clock<C: Clock>(
+    track: TrackKind,
+    config_path: &Path,
+    shm_path: &str,
+    duration_secs: u64,
+    num_symbols: usize,
+    clock: &C,
+) -> Result<ShadowOutput> {
+    let mut reader = ShmReader::open(shm_path, num_symbols)?;
+    let start_mono_ns = clock.now_monotonic_ns().0;
+    let deadline_ns =
+        u64::try_from(Duration::from_secs(duration_secs).as_nanos()).unwrap_or(u64::MAX);
+    let init_day = utc_day_from_ms(clock.now_unix_ms());
+
+    match track {
+        TrackKind::Track01 => shm_track01(
+            &mut reader,
+            config_path,
+            init_day,
+            start_mono_ns,
+            deadline_ns,
+            clock,
+        ),
+        TrackKind::Track02 => shm_track02(
+            &mut reader,
+            config_path,
+            init_day,
+            start_mono_ns,
+            deadline_ns,
+            clock,
+        ),
+        TrackKind::Track03 => shm_track03(
+            &mut reader,
+            config_path,
+            init_day,
+            start_mono_ns,
+            deadline_ns,
+            clock,
+        ),
+    }
+}
+
+fn shm_track01<C: Clock>(
+    reader: &mut ShmReader,
+    config_path: &Path,
+    init_day: i32,
+    start_mono_ns: u64,
+    deadline_ns: u64,
+    clock: &C,
+) -> Result<ShadowOutput> {
+    let cfg: Track01ShadowConfig = load_toml(config_path)?;
+    let mut session = Track01ShadowSession::new(cfg, init_day)?;
+    let routes: HashMap<u16, (u8, Option<u8>, u8)> = session
+        .arm_ids()
+        .map(|(sym, r, t)| (sym, (r, session.arm_confirm_exchange_id(sym), t)))
+        .collect();
+    while clock.now_monotonic_ns().0.saturating_sub(start_mono_ns) < deadline_ns {
+        let mut progressed = false;
+        while let Some(symbol_id) = reader.try_poll() {
+            let Some(&(ref_exch, confirm_exch, tgt_exch)) = routes.get(&symbol_id) else {
+                continue;
+            };
+            progressed = true;
+            let slots = reader.read_all_exchanges(symbol_id);
+            let ref_decoded = decode_shm_slot(&slots, ref_exch, symbol_id);
+            let tgt_decoded = decode_shm_slot(&slots, tgt_exch, symbol_id);
+            if matches!(ref_decoded, ShmSlotDecode::InvalidOrCrossed) {
+                session.record_venue_crossed_drop(symbol_id, ref_exch);
+            }
+            if matches!(tgt_decoded, ShmSlotDecode::InvalidOrCrossed) {
+                session.record_venue_crossed_drop(symbol_id, tgt_exch);
+            }
+            let confirm_touch = if let Some(c_exch) = confirm_exch {
+                match decode_shm_slot(&slots, c_exch, symbol_id) {
+                    ShmSlotDecode::Valid(c_slot) => Some(LeadLagTouch {
+                        bid: c_slot.bid,
+                        ask: c_slot.ask,
+                        recv_ms: c_slot.recv_ms,
+                    }),
+                    ShmSlotDecode::InvalidOrCrossed => {
+                        session.record_venue_crossed_drop(symbol_id, c_exch);
+                        None
+                    }
+                    ShmSlotDecode::Empty => None,
+                }
+            } else {
+                None
+            };
+            let (ShmSlotDecode::Valid(ref_slot), ShmSlotDecode::Valid(tgt_slot)) =
+                (ref_decoded, tgt_decoded)
+            else {
+                continue;
+            };
+            let now_ms = clock.now_unix_ms();
+            let _ = session.on_bbo_pair_with_confirm(
+                symbol_id,
+                now_ms,
+                LeadLagTouch {
+                    bid: ref_slot.bid,
+                    ask: ref_slot.ask,
+                    recv_ms: ref_slot.recv_ms,
+                },
+                confirm_touch,
+                LeadLagTouch {
+                    bid: tgt_slot.bid,
+                    ask: tgt_slot.ask,
+                    recv_ms: tgt_slot.recv_ms,
+                },
+                tgt_slot.bid_sz,
+                tgt_slot.ask_sz,
+                utc_day_from_ms(now_ms),
+            )?;
+        }
+        if !progressed {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    Ok(ShadowOutput::Track01(session.report()))
+}
+
+fn shm_track02<C: Clock>(
+    reader: &mut ShmReader,
+    config_path: &Path,
+    init_day: i32,
+    start_mono_ns: u64,
+    deadline_ns: u64,
+    clock: &C,
+) -> Result<ShadowOutput> {
+    let cfg: Track02ShadowConfig = load_toml(config_path)?;
+    let mut session = Track02ShadowSession::new(cfg, init_day)?;
+    session.set_fill_evidence_mode("shm_bbo_cross_diagnostic_no_trades");
+    let routes: HashMap<u16, (u8, u8, u8)> = session
+        .pair_ids()
+        .map(|(sym, m, h, r)| (sym, (m, h, r)))
+        .collect();
+    while clock.now_monotonic_ns().0.saturating_sub(start_mono_ns) < deadline_ns {
+        let mut progressed = false;
+        while let Some(symbol_id) = reader.try_poll() {
+            let Some(&(maker_exch, hedge_exch, ref_exch)) = routes.get(&symbol_id) else {
+                continue;
+            };
+            progressed = true;
+            let slots = reader.read_all_exchanges(symbol_id);
+            let now_ms = clock.now_unix_ms();
+            match decode_shm_slot(&slots, ref_exch, symbol_id) {
+                ShmSlotDecode::Valid(ref_slot) => {
+                    let _ = session.on_reference_touch(
+                        symbol_id,
+                        now_ms,
+                        MakerTouch {
+                            bid: ref_slot.bid,
+                            ask: ref_slot.ask,
+                            recv_ms: ref_slot.recv_ms,
+                        },
+                    );
+                }
+                ShmSlotDecode::InvalidOrCrossed => {
+                    session.record_venue_crossed_drop(symbol_id, ref_exch);
+                }
+                ShmSlotDecode::Empty => {}
+            }
+            let maker_decoded = decode_shm_slot(&slots, maker_exch, symbol_id);
+            let hedge_decoded = decode_shm_slot(&slots, hedge_exch, symbol_id);
+            if matches!(maker_decoded, ShmSlotDecode::InvalidOrCrossed) {
+                session.record_venue_crossed_drop(symbol_id, maker_exch);
+            }
+            if matches!(hedge_decoded, ShmSlotDecode::InvalidOrCrossed) {
+                session.record_venue_crossed_drop(symbol_id, hedge_exch);
+            }
+            let (ShmSlotDecode::Valid(maker_slot), ShmSlotDecode::Valid(hedge_slot)) =
+                (maker_decoded, hedge_decoded)
+            else {
+                session.clear_pair_quotes(symbol_id);
+                continue;
+            };
+            let maker_touch = MakerTouch {
+                bid: maker_slot.bid,
+                ask: maker_slot.ask,
+                recv_ms: maker_slot.recv_ms,
+            };
+            let hedge_touch = MakerTouch {
+                bid: hedge_slot.bid,
+                ask: hedge_slot.ask,
+                recv_ms: hedge_slot.recv_ms,
+            };
+            let utc_day = utc_day_from_ms(now_ms);
+            let _ = session.on_maker_bbo_cross_diagnostic(
+                symbol_id,
+                now_ms,
+                maker_touch,
+                maker_slot.bid_sz,
+                maker_slot.ask_sz,
+                hedge_touch,
+                utc_day,
+            )?;
+            let _ = session.on_pair_books_with_l1(
+                symbol_id,
+                now_ms,
+                maker_touch,
+                hedge_touch,
+                Some((hedge_slot.bid_sz, hedge_slot.ask_sz)),
+                utc_day,
+            )?;
+        }
+        if !progressed {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    Ok(ShadowOutput::Track02(session.report()))
+}
+
+fn shm_track03<C: Clock>(
+    reader: &mut ShmReader,
+    config_path: &Path,
+    init_day: i32,
+    start_mono_ns: u64,
+    deadline_ns: u64,
+    clock: &C,
+) -> Result<ShadowOutput> {
+    let cfg: Track03ShadowConfig = load_toml(config_path)?;
+    let mut session = Track03ShadowSession::new(cfg, init_day)?;
+    session.set_fill_evidence_mode("shm_bbo_cross_diagnostic_no_trades");
+    let routes: HashMap<u16, (u8, Vec<u8>)> = session
+        .arm_ids()
+        .map(|(sym, tgt, refs)| (sym, (tgt, refs.to_vec())))
+        .collect();
+    while clock.now_monotonic_ns().0.saturating_sub(start_mono_ns) < deadline_ns {
+        let mut progressed = false;
+        while let Some(symbol_id) = reader.try_poll() {
+            let Some((tgt_exch, ref_exchs)) = routes.get(&symbol_id) else {
+                continue;
+            };
+            progressed = true;
+            let slots = reader.read_all_exchanges(symbol_id);
+            let now_ms = clock.now_unix_ms();
+            for &ref_exch in ref_exchs {
+                match decode_shm_slot(&slots, ref_exch, symbol_id) {
+                    ShmSlotDecode::Valid(r_slot) => {
+                        let _ = session.on_reference_touch(
+                            symbol_id,
+                            ref_exch,
+                            now_ms,
+                            Track03Touch {
+                                bid: r_slot.bid,
+                                ask: r_slot.ask,
+                                bid_sz: r_slot.bid_sz,
+                                ask_sz: r_slot.ask_sz,
+                                recv_ms: r_slot.recv_ms,
+                            },
+                        );
+                    }
+                    ShmSlotDecode::InvalidOrCrossed => {
+                        session.record_venue_crossed_drop(symbol_id, ref_exch);
+                    }
+                    ShmSlotDecode::Empty => {}
+                }
+            }
+            let tgt_decoded = decode_shm_slot(&slots, *tgt_exch, symbol_id);
+            if matches!(tgt_decoded, ShmSlotDecode::InvalidOrCrossed) {
+                session.record_venue_crossed_drop(symbol_id, *tgt_exch);
+            }
+            let ShmSlotDecode::Valid(tgt_slot) = tgt_decoded else {
+                session.clear_arm_quotes(symbol_id);
+                continue;
+            };
+            let target_touch = Track03Touch {
+                bid: tgt_slot.bid,
+                ask: tgt_slot.ask,
+                bid_sz: tgt_slot.bid_sz,
+                ask_sz: tgt_slot.ask_sz,
+                recv_ms: tgt_slot.recv_ms,
+            };
+            let utc_day = utc_day_from_ms(now_ms);
+            let _ = session.on_bbo_cross_diagnostic(symbol_id, now_ms, target_touch, utc_day)?;
+            let _ = session.on_target_bbo(symbol_id, now_ms, target_touch, utc_day)?;
+        }
+        if !progressed {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    Ok(ShadowOutput::Track03(session.report()))
+}

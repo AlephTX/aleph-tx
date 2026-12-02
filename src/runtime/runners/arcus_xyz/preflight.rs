@@ -1,0 +1,449 @@
+use super::risk::{account_locks, account_scopes};
+use super::{load_config, parse_networks, read_env, resolve_hl_trading_account};
+use crate::exchanges::arcus::{
+    self, Account as ArcusAccount, ArcusInfo, ArcusSigner, ArcusTrading, HistoryWindow,
+    Market as ArcusMarket, Network as ArcusNetwork,
+};
+use crate::exchanges::hyperliquid::{
+    self, HyperliquidInfo, HyperliquidSigner, HyperliquidTrading, Network as HlNetwork, PerpMarket,
+    SharedNoncePool, aggregate_multi_dex_equity,
+};
+use crate::runtime::app_harness::{PreflightReport, ProcessLockGuard};
+use crate::strategy::arcus_xyz_basis::{
+    ArcusBookSnapshot, ArcusXyzBasisConfig, BasisJournal, evaluate_arcus_xyz_topology_check,
+    parse_hl_market_position, validate_hl_market_preflight,
+};
+use crate::venues::{CapabilityAssetScope, audited_execution_capabilities};
+use aleph_domain::Clock;
+use anyhow::{Context, Result, ensure};
+use ed25519_dalek::SigningKey;
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use serde_json::json;
+use std::path::Path;
+
+pub(crate) fn to_arcus_snapshot(book: &arcus::Book, receipt_ms: u64) -> Result<ArcusBookSnapshot> {
+    let bid = book.best_bid.as_ref().context("Arcus missing best_bid")?;
+    let ask = book.best_ask.as_ref().context("Arcus missing best_ask")?;
+    Ok(ArcusBookSnapshot {
+        source_ms: book.timestamp / 1_000,
+        receipt_ms,
+        bid_px: bid.price,
+        bid_sz: bid.size,
+        ask_px: ask.price,
+        ask_sz: ask.size,
+    })
+}
+
+pub(crate) fn latency_stats_ms(mut samples: Vec<f64>) -> (f64, f64, f64) {
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let n = samples.len();
+    let min = samples[0];
+    let p50 = samples[n / 2];
+    let p95 = samples[((n as f64) * 0.95).ceil().min(n as f64) as usize - 1];
+    (min, p50, p95)
+}
+
+pub fn run_check<C: Clock>(config_path: &Path, clock: &C) -> Result<()> {
+    let cfg = load_config(config_path)?;
+    let caps = audited_execution_capabilities();
+    let arc_cap = caps
+        .iter()
+        .find(|c| {
+            c.venue_id == "arcus"
+                && c.tier == "level_0"
+                && c.asset_scope == CapabilityAssetScope::Equity
+        })
+        .context("missing audited Arcus Equity level_0 capability")?;
+    let hl_cap = caps
+        .iter()
+        .find(|c| c.venue_id == "hyperliquid" && c.tier == "base")
+        .context("missing audited Hyperliquid base capability")?;
+    let check_now_ms = clock.now_unix_ms();
+    let topology_eval =
+        evaluate_arcus_xyz_topology_check(arc_cap, hl_cap, true, check_now_ms, &cfg.tail_risk)?;
+    let corporate_action_guard = cfg.corporate_actions.build_static_guard(&cfg.arcus_symbol);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "status": "Configuration OK",
+            "network": cfg.network,
+            "arcus_symbol": cfg.arcus_symbol,
+            "hl_dex": cfg.hl_dex,
+            "hl_coin": cfg.hl_coin,
+            "dry_run": cfg.dry_run,
+            "entry_bp": cfg.entry_bp,
+            "max_entry_bp": cfg.max_entry_bp,
+            "persist_ms": cfg.persist_ms,
+            "clip_usd": cfg.clip_usd,
+            "max_notional_usd": cfg.max_notional_usd,
+            "canary_max_order_usd": cfg.canary_max_order_usd,
+            "canary_max_total_notional_usd": cfg.canary_max_total_notional_usd,
+            "require_hl_growth_mode": cfg.effective_require_hl_growth_mode(),
+            "max_hl_deployer_fee_scale": cfg.max_hl_deployer_fee_scale,
+            "max_oracle_divergence_bps": cfg.max_oracle_divergence_bps,
+            "order_budget": cfg.order_budget,
+            "tail_risk": cfg.tail_risk,
+            "adl_delta_breaker": cfg.adl_delta_breaker,
+            "kalman_basis": cfg.kalman_basis,
+            "shm_book_feed": cfg.shm_book_feed,
+            "corporate_actions": cfg.corporate_actions,
+            "corporate_action_guard": corporate_action_guard,
+            "arcus_entry_fee_bps": cfg.arcus_entry_fee_bps,
+            "arcus_exit_fee_bps": cfg.arcus_exit_fee_bps,
+            "hl_entry_fee_bps": cfg.hl_entry_fee_bps,
+            "hl_exit_fee_bps": cfg.hl_exit_fee_bps,
+            "total_roundtrip_fee_bps": cfg.total_roundtrip_fee_bps(),
+            "fee_rebate_bps": cfg.fee_rebate_bps,
+            "cross_stablecoin_pair": "USDG/USDC",
+            "execution_mode": cfg.execution_mode,
+            "shared_quota": cfg.shared_quota,
+            "dms_preset": cfg.dms_preset,
+            "dms_max_daily_fires": cfg.dms_max_daily_fires,
+            "wave2_primitives": {
+                "journal": "ExecutionJournal",
+                "risk_pipeline": "PreTradeRiskPipeline",
+                "dms": "CancelLeaseSupervisor",
+                "order_budget": "MultiBucketOrderBudget",
+            },
+            "topology": topology_eval.topology,
+        }))?
+    );
+    Ok(())
+}
+
+pub async fn run_probe_public<C: Clock>(
+    samples: usize,
+    arcus_symbol: &str,
+    hl_dex: &str,
+    hl_coin: &str,
+    clock: &C,
+) -> Result<()> {
+    let arc_info = ArcusInfo::new(ArcusNetwork::Mainnet)?;
+    let hl_info = HyperliquidInfo::new(HlNetwork::Mainnet)?;
+
+    let _ = hl_info.warm_http().await;
+    let arc_markets = arc_info.markets().await?;
+    let arc_market = arc_markets
+        .iter()
+        .find(|m| m.market_display_name.eq_ignore_ascii_case(arcus_symbol))
+        .with_context(|| format!("unknown Arcus market {arcus_symbol}"))?;
+    let hl_markets = hl_info
+        .perpetual_markets((!hl_dex.is_empty()).then_some(hl_dex))
+        .await?;
+    let hl_market = hl_markets
+        .iter()
+        .find(|m| m.asset.name == hl_coin)
+        .with_context(|| format!("unknown HL market {hl_coin}"))?;
+
+    let mut arc_rtts = Vec::with_capacity(samples);
+    let mut hl_rtts = Vec::with_capacity(samples);
+    let mut last_arc: Option<arcus::Book> = None;
+    let mut last_hl: Option<hyperliquid::ValidatedBook> = None;
+
+    for _ in 0..samples {
+        let t0 = clock.now_monotonic_ns().0;
+        last_arc = Some(arc_info.bbo(&arc_market.market_display_name).await?);
+        arc_rtts.push(clock.now_monotonic_ns().0.saturating_sub(t0) as f64 / 1_000_000.0);
+
+        let t1 = clock.now_monotonic_ns().0;
+        last_hl = Some(hl_info.l2_book(hl_coin).await?);
+        hl_rtts.push(clock.now_monotonic_ns().0.saturating_sub(t1) as f64 / 1_000_000.0);
+    }
+
+    let arc = last_arc.context("no Arcus sample")?;
+    let hl = last_hl.context("no HL sample")?;
+    let arc_snap = to_arcus_snapshot(&arc, clock.now_unix_ms())?;
+    let ab = arc_snap.bid_px.to_f64().unwrap_or(0.0);
+    let aa = arc_snap.ask_px.to_f64().unwrap_or(0.0);
+    let xb = hl.bbo.bid.to_f64().unwrap_or(0.0);
+    let xa = hl.bbo.ask.to_f64().unwrap_or(0.0);
+    let arc_l1_usd = 0.5
+        * (ab * arc_snap.bid_sz.to_f64().unwrap_or(0.0)
+            + aa * arc_snap.ask_sz.to_f64().unwrap_or(0.0));
+    let hl_l1_usd = 0.5
+        * (xb * hl.bbo.bid_size.to_f64().unwrap_or(0.0)
+            + xa * hl.bbo.ask_size.to_f64().unwrap_or(0.0));
+
+    let (arc_min, arc_p50, arc_p95) = latency_stats_ms(arc_rtts);
+    let (hl_min, hl_p50, hl_p95) = latency_stats_ms(hl_rtts);
+
+    let taker_buy_arc_bp = (xb / aa - 1.0) * 1e4;
+    let taker_sell_arc_bp = (ab / xa - 1.0) * 1e4;
+    let hl_l3_bid_usd: f64 = hl
+        .bids
+        .iter()
+        .take(3)
+        .filter_map(|(p, s)| Some(p.to_f64()? * s.to_f64()?))
+        .sum();
+    let hl_l3_ask_usd: f64 = hl
+        .asks
+        .iter()
+        .take(3)
+        .filter_map(|(p, s)| Some(p.to_f64()? * s.to_f64()?))
+        .sum();
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "probe": "arcus_xyz_basis_public_read_only",
+            "samples": samples,
+            "arcus": {
+                "symbol": arc_market.market_display_name,
+                "market_id": arc_market.market_id,
+                "status": arc_market.status,
+                "tick_size": arc_market.tick_size.to_string(),
+                "step_size": arc_market.step_size.to_string(),
+                "min_order_notional": arc_market.min_order_notional.to_string(),
+                "bid": arc_snap.bid_px.to_string(),
+                "ask": arc_snap.ask_px.to_string(),
+                "avg_l1_depth_usd": (arc_l1_usd * 100.0).round() / 100.0,
+                "rtt_ms": {
+                    "min": (arc_min * 10.0).round() / 10.0,
+                    "p50": (arc_p50 * 10.0).round() / 10.0,
+                    "p95": (arc_p95 * 10.0).round() / 10.0,
+                },
+            },
+            "hyperliquid": {
+                "coin": hl_market.asset.name,
+                "asset_id": hl_market.asset_id,
+                "sz_decimals": hl_market.asset.sz_decimals,
+                "growth_mode": hl_market.asset.growth_mode,
+                "deployer_fee_scale": hl_market.asset.deployer_fee_scale,
+                "hourly_funding": hl_market.hourly_funding.to_string(),
+                "bid": hl.bbo.bid.to_string(),
+                "ask": hl.bbo.ask.to_string(),
+                "avg_l1_depth_usd": (hl_l1_usd * 100.0).round() / 100.0,
+                "l3_bid_depth_usd": (hl_l3_bid_usd * 100.0).round() / 100.0,
+                "l3_ask_depth_usd": (hl_l3_ask_usd * 100.0).round() / 100.0,
+                "rtt_ms": {
+                    "min": (hl_min * 10.0).round() / 10.0,
+                    "p50": (hl_p50 * 10.0).round() / 10.0,
+                    "p95": (hl_p95 * 10.0).round() / 10.0,
+                },
+            },
+            "basis_bps": {
+                "taker_buy_arc_sell_xyz": (taker_buy_arc_bp * 100.0).round() / 100.0,
+                "taker_sell_arc_buy_xyz": (taker_sell_arc_bp * 100.0).round() / 100.0,
+            }
+        }))?
+    );
+    Ok(())
+}
+
+pub struct LiveHandles {
+    pub(crate) scopes: [String; 2],
+    pub(crate) _account_locks: Vec<ProcessLockGuard>,
+    pub(crate) arc_account: ArcusAccount,
+    pub(crate) arc_account_index: u8,
+    pub(crate) arc_info: ArcusInfo,
+    pub(crate) arc_trading: ArcusTrading,
+    pub(crate) arc_market: ArcusMarket,
+    pub(crate) hl_account: String,
+    pub(crate) hl_using_vault: bool,
+    pub(crate) hl_info: HyperliquidInfo,
+    pub(crate) hl_trading: HyperliquidTrading,
+    pub(crate) hl_market: PerpMarket,
+    pub(crate) inv_arc: Decimal,
+    pub(crate) inv_xyz: Decimal,
+    pub(crate) hl_equity: Decimal,
+    /// Arcus `/v1/account` equity, kept separate from HL equity for the dynamic notional cap.
+    pub(crate) arc_equity: Decimal,
+}
+
+pub async fn load_and_preflight<C: Clock>(
+    cfg: &ArcusXyzBasisConfig,
+    env_path: &Path,
+    live: bool,
+    clock: &C,
+) -> Result<LiveHandles> {
+    let mut report = PreflightReport::new(
+        "arcus_xyz",
+        cfg.network.clone(),
+        if live { "canary" } else { "preflight" },
+    );
+    BasisJournal::check_clean_restart(&cfg.journal_path)?;
+    report.push("journal_restart", true, "clean");
+    let env_map = read_env(env_path)?;
+
+    let arc_addr = env_map
+        .get("ARCUS_ACCOUNT_ADDRESS")
+        .context("missing ARCUS_ACCOUNT_ADDRESS")?;
+    let arc_idx: u8 = env_map
+        .get("ARCUS_ACCOUNT_INDEX")
+        .map(String::as_str)
+        .unwrap_or("0")
+        .parse()
+        .context("invalid ARCUS_ACCOUNT_INDEX")?;
+    let arc_key_hex = env_map
+        .get("ARCUS_API_PRIVATE_KEY")
+        .context("missing ARCUS_API_PRIVATE_KEY")?;
+    let mut arc_key_bytes = [0_u8; 32];
+    hex::decode_to_slice(
+        arc_key_hex.strip_prefix("0x").unwrap_or(arc_key_hex),
+        &mut arc_key_bytes,
+    )
+    .map_err(|_| anyhow::anyhow!("ARCUS_API_PRIVATE_KEY must be a 32-byte hex signing key"))?;
+
+    let hl_master = env_map
+        .get("HYPERLIQUID_ACCOUNT_ADDRESS")
+        .context("missing HYPERLIQUID_ACCOUNT_ADDRESS")?
+        .clone();
+    let (hl_vault, hl_account) = resolve_hl_trading_account(
+        &hl_master,
+        env_map.get("HYPERLIQUID_VAULT_ADDRESS").map(String::as_str),
+    );
+    let hl_using_vault = hl_vault.is_some();
+    let hl_key_hex = env_map
+        .get("HYPERLIQUID_AGENT_PRIVATE_KEY")
+        .context("missing HYPERLIQUID_AGENT_PRIVATE_KEY")?;
+    let hl_signer = HyperliquidSigner::from_private_key(hl_key_hex)
+        .map_err(|_| anyhow::anyhow!("invalid HYPERLIQUID_AGENT_PRIVATE_KEY"))?;
+    report.push("credentials", true, "arcus + hl credentials loaded");
+
+    let (arc_net, hl_net) = parse_networks(&cfg.network)?;
+    let arc_account = ArcusAccount::new(arc_addr, arc_idx)?;
+    let scopes = account_scopes(&cfg.network, arc_addr, arc_idx, &hl_account);
+    let locks = if live {
+        account_locks(&scopes)?
+    } else {
+        Vec::new()
+    };
+    report.push(
+        "account_locks",
+        true,
+        if live { "acquired" } else { "skipped_readonly" },
+    );
+    let arc_info = ArcusInfo::new(arc_net)?;
+    let arc_trading = ArcusTrading::new(
+        arc_net,
+        ArcusSigner::new(SigningKey::from_bytes(&arc_key_bytes), arc_addr, arc_idx)?,
+    )?;
+    let _ = arc_trading.warm_http().await;
+    let hl_info = HyperliquidInfo::new(hl_net)?;
+    hl_info.validate_agent(&hl_signer, &hl_master).await?;
+    let _ = hl_info.warm_http().await;
+    let hl_trading = HyperliquidTrading::with_shared_nonce(
+        hl_info.clone(),
+        hl_signer,
+        hl_vault,
+        SharedNoncePool::default(),
+    )?;
+
+    let arc_markets = arc_info.markets().await?;
+    let arc_market = arc_markets
+        .into_iter()
+        .find(|m| {
+            m.market_display_name
+                .eq_ignore_ascii_case(&cfg.arcus_symbol)
+        })
+        .with_context(|| format!("unknown Arcus market {}", cfg.arcus_symbol))?;
+    let hl_markets = hl_info
+        .perpetual_markets((!cfg.hl_dex.is_empty()).then_some(cfg.hl_dex.as_str()))
+        .await?;
+    let hl_market = hl_markets
+        .into_iter()
+        .find(|m| m.asset.name == cfg.hl_coin)
+        .with_context(|| format!("unknown HL market {}", cfg.hl_coin))?;
+    validate_hl_market_preflight(&hl_market, cfg)?;
+    report.push("markets", true, "arcus + hl market metadata verified");
+
+    let window = HistoryWindow::default();
+    let (arc_open, hl_open, arc_positions, arc_summary, core_state, dex_state) = tokio::try_join!(
+        arc_info.open_orders(&arc_account, &window),
+        hl_info.open_orders_for_dex(&hl_account, &cfg.hl_dex),
+        arc_info.positions(&arc_account),
+        arc_info.account(&arc_account),
+        hl_info.account_state(&hl_account),
+        hl_info.account_state_for_dex(&hl_account, &cfg.hl_dex),
+    )?;
+    ensure!(
+        arc_open.is_empty() && hl_open.is_empty(),
+        "refusing startup with open orders on Arcus ({}) or HL ({})",
+        arc_open.len(),
+        hl_open.len()
+    );
+    report.push("open_orders", true, "0 open orders");
+    let inv_arc = arc_positions
+        .get(&arc_market.market_id)
+        .map(|p| p.size)
+        .unwrap_or(Decimal::ZERO);
+    let inv_xyz = parse_hl_market_position(&dex_state, &cfg.hl_coin)?;
+    let hl_equity = aggregate_multi_dex_equity(&core_state, &[(&cfg.hl_dex, &dex_state)])?;
+
+    validate_flat_start(inv_arc, inv_xyz)?;
+    report.push("flat_start", true, "both venues flat");
+    ensure_account_time(cfg, clock.now_unix_ms(), core_state.time, dex_state.time)?;
+    report.push("account_time", true, "fresh");
+    tracing::info!("{}", report.summary_line());
+
+    Ok(LiveHandles {
+        scopes,
+        _account_locks: locks,
+        arc_account,
+        arc_account_index: arc_idx,
+        arc_info,
+        arc_trading,
+        arc_market,
+        hl_account,
+        hl_using_vault,
+        hl_info,
+        hl_trading,
+        hl_market,
+        inv_arc,
+        inv_xyz,
+        hl_equity,
+        arc_equity: arc_summary.equity,
+    })
+}
+
+pub(crate) async fn run_canary_preflight<C: Clock>(
+    config_path: &Path,
+    env_path: &Path,
+    clock: &C,
+) -> Result<()> {
+    let cfg = load_config(config_path)?;
+    let handles = load_and_preflight(&cfg, env_path, false, clock).await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "preflight": "OK",
+            "network": cfg.network,
+            "arcus_symbol": handles.arc_market.market_display_name,
+            "hl_coin": handles.hl_market.asset.name,
+            "hl_using_vault": handles.hl_using_vault,
+            "inv_arc": handles.inv_arc.to_string(),
+            "inv_xyz": handles.inv_xyz.to_string(),
+            "hl_equity_usd": handles.hl_equity.to_string(),
+        }))?
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_flat_start(arc: Decimal, hl: Decimal) -> Result<()> {
+    ensure!(
+        arc.is_zero() && hl.is_zero(),
+        "normal startup requires both configured markets flat; reconcile existing exposure"
+    );
+    Ok(())
+}
+
+pub(crate) fn ensure_account_time(
+    cfg: &ArcusXyzBasisConfig,
+    now: u64,
+    core: u64,
+    dex: u64,
+) -> Result<()> {
+    for ts in [core, dex] {
+        ensure!(
+            ts > 0
+                && ts <= now.saturating_add(cfg.max_venue_clock_skew_ms)
+                && now.saturating_sub(ts)
+                    <= cfg
+                        .max_hl_book_age_ms
+                        .saturating_add(cfg.max_venue_clock_skew_ms),
+            "stale or invalid HL account valuation"
+        );
+    }
+    Ok(())
+}

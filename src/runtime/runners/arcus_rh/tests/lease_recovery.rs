@@ -1,0 +1,269 @@
+use super::super::FILLS_BACKFILL_MAX_WEIGHT;
+use super::super::fills::FillsCursorState;
+use super::super::live::run_canary_live_with_api;
+use super::super::live_ops::{CanaryLoopOptions, LeaseRecoveryCtx, recover_cancel_lease};
+use super::super::venues::ensure_rh_standard_account;
+use super::fake_api::HttpFakeVenueApi;
+use super::fake_server::{FakeVenueState, spawn_fake_venue};
+use super::{base_live_test_cfg, test_dir, write_test_shm_file};
+use crate::daily_loss::{DailyLossGuard, utc_day_now};
+use crate::execution::ExecutionJournal;
+use crate::order_budget::{
+    ARCUS_IP_WEIGHT_OPEN_ORDERS_BASE, ARCUS_IP_WEIGHT_OPEN_ORDERS_MAX, IpReadBucketGuard,
+    LighterStandardBudget,
+};
+use crate::runtime::app_harness::clock_to_monotonic_instant;
+use crate::strategy::arcus_rh_turnover::{
+    ArcusMakerOms, ArcusRhTurnoverConfig, ArcusRhTurnoverEngine,
+};
+use aleph_domain::{Clock, SystemClock};
+use serde_json::json;
+use std::fs;
+use std::time::Duration;
+
+#[tokio::test]
+async fn cancel_lease_recovery_waits_for_ip_budget_then_backfills_completely() {
+    let clock = SystemClock;
+    let dir = test_dir("cl_fills_wait");
+    let shm_path = dir.join("bbo.shm");
+    let now_ns = clock.now_unix_ns();
+    write_test_shm_file(
+        &shm_path,
+        1005,
+        7,
+        8,
+        Some((99.98, 100.02, 5.0, 5.0, now_ns)),
+        Some((99.99, 100.01, 5.0, 5.0, now_ns)),
+    );
+    let cfg = base_live_test_cfg(&dir, &shm_path);
+    let srv = spawn_fake_venue(FakeVenueState {
+        arcus_equity: 250.0,
+        rh_equity: 250.0,
+        rh_tx_time: 120,
+        ..Default::default()
+    })
+    .await;
+    let api = HttpFakeVenueApi::new(srv.base_url.clone());
+    let mut journal = ExecutionJournal::open_and_check_restart(&cfg.journal_path).unwrap();
+    let mut rh_budget = LighterStandardBudget::default();
+    let mut engine = ArcusRhTurnoverEngine::new(cfg.clone()).unwrap();
+    let mut oms = ArcusMakerOms::new();
+    let mut daily_loss =
+        DailyLossGuard::open(None, cfg.daily_loss_limit_pct, 500.0, utc_day_now()).unwrap();
+    let mut cursor = FillsCursorState::default();
+    let mut prev_tx = Some(100);
+    let mut obs_eq = 500.0;
+    let mut pnl_ref = 0.0;
+
+    let mut ip_bucket = IpReadBucketGuard::default();
+    let start_ms = clock.now_unix_ms();
+    let drain = ip_bucket.capacity() - FILLS_BACKFILL_MAX_WEIGHT - ARCUS_IP_WEIGHT_OPEN_ORDERS_MAX
+        + ARCUS_IP_WEIGHT_OPEN_ORDERS_BASE
+        + 25;
+    assert!(ip_bucket.try_acquire(start_ms, drain).is_allowed());
+    let started_ns = clock.now_monotonic_ns().0;
+    let lease = {
+        let mut lctx = LeaseRecoveryCtx {
+            api: &api,
+            cfg: &cfg,
+            ip_bucket: &mut ip_bucket,
+            rh_budget: &mut rh_budget,
+            engine: &mut engine,
+            oms: &mut oms,
+            journal: &mut journal,
+            daily_loss: &mut daily_loss,
+            cursor: &mut cursor,
+            prev_rh_tx_time: &mut prev_tx,
+            observed_dual_eq: &mut obs_eq,
+            pnl_at_last_refresh: &mut pnl_ref,
+        };
+        recover_cancel_lease(&mut lctx, &clock)
+            .await
+            .expect("recovery completes once the bucket can fund a full backfill")
+    };
+    assert!(lease.allows_new_exposure(clock_to_monotonic_instant(&clock)));
+    let elapsed = Duration::from_nanos(clock.now_monotonic_ns().0.saturating_sub(started_ns));
+    assert!(
+        elapsed >= Duration::from_millis(900),
+        "must wait for budget"
+    );
+    let fills_calls = srv
+        .state
+        .lock()
+        .await
+        .seen_paths
+        .iter()
+        .filter(|p| p.starts_with("GET /v1/fills"))
+        .count();
+    assert_eq!(fills_calls, 1);
+
+    let mut slow_bucket = IpReadBucketGuard::new(1_500, 1, 10_000, 5).unwrap();
+    assert!(
+        slow_bucket
+            .try_acquire(clock.now_unix_ms(), 1_480)
+            .is_allowed()
+    );
+    let mut engine_b = ArcusRhTurnoverEngine::new(cfg.clone()).unwrap();
+    let started_b_ns = clock.now_monotonic_ns().0;
+    let mut lctx_b = LeaseRecoveryCtx {
+        api: &api,
+        cfg: &cfg,
+        ip_bucket: &mut slow_bucket,
+        rh_budget: &mut rh_budget,
+        engine: &mut engine_b,
+        oms: &mut oms,
+        journal: &mut journal,
+        daily_loss: &mut daily_loss,
+        cursor: &mut cursor,
+        prev_rh_tx_time: &mut prev_tx,
+        observed_dual_eq: &mut obs_eq,
+        pnl_at_last_refresh: &mut pnl_ref,
+    };
+    let Err(err) = recover_cancel_lease(&mut lctx_b, &clock).await else {
+        panic!("an unrecoverable IP budget must fail CancelLease recovery closed");
+    };
+    assert!(
+        err.to_string().contains("to fund a fills backfill"),
+        "err={err}"
+    );
+    assert!(engine_b.is_halted());
+    let elapsed_b = Duration::from_nanos(clock.now_monotonic_ns().0.saturating_sub(started_b_ns));
+    assert!(elapsed_b < Duration::from_millis(500));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cancel_lease_recovery_polls_async_cancels_and_halts_on_unhedged_net() {
+    let clock = SystemClock;
+    let dir = test_dir("cl_async_net");
+    let shm_path = dir.join("bbo.shm");
+    let cfg = base_live_test_cfg(&dir, &shm_path);
+    let mut journal = ExecutionJournal::open_and_check_restart(&cfg.journal_path).unwrap();
+    let mut rh_budget = LighterStandardBudget::default();
+    let mut daily_loss =
+        DailyLossGuard::open(None, cfg.daily_loss_limit_pct, 500.0, utc_day_now()).unwrap();
+    let mut cursor = FillsCursorState::default();
+    let mut prev_tx = Some(100);
+    let (mut obs_eq, mut pnl_ref) = (500.0, 0.0);
+    let resting = json!({
+        "orderId": "slow-1", "clientId": "a-0001-000000000001", "marketId": 1,
+        "side": "BUY", "status": "OPEN", "price": "99.98", "originalSize": "1.0",
+        "remainingSize": "1.0", "updatedAt": 1,
+    });
+
+    let srv = spawn_fake_venue(FakeVenueState {
+        arcus_equity: 250.0,
+        rh_equity: 250.0,
+        rh_tx_time: 120,
+        arcus_open_orders: vec![resting],
+        clear_open_orders_after_reads: Some(1),
+        ..Default::default()
+    })
+    .await;
+    let api = HttpFakeVenueApi::new(srv.base_url.clone());
+    let mut engine = ArcusRhTurnoverEngine::new(cfg.clone()).unwrap();
+    let mut oms = ArcusMakerOms::new();
+    let mut ip_bucket = IpReadBucketGuard::default();
+    let lease = {
+        let mut lctx = LeaseRecoveryCtx {
+            api: &api,
+            cfg: &cfg,
+            ip_bucket: &mut ip_bucket,
+            rh_budget: &mut rh_budget,
+            engine: &mut engine,
+            oms: &mut oms,
+            journal: &mut journal,
+            daily_loss: &mut daily_loss,
+            cursor: &mut cursor,
+            prev_rh_tx_time: &mut prev_tx,
+            observed_dual_eq: &mut obs_eq,
+            pnl_at_last_refresh: &mut pnl_ref,
+        };
+        recover_cancel_lease(&mut lctx, &clock)
+            .await
+            .expect("asynchronous cancel completes on the second read")
+    };
+    assert!(lease.allows_new_exposure(clock_to_monotonic_instant(&clock)));
+    assert_eq!(srv.state.lock().await.open_orders_reads, 2);
+
+    let srv_b = spawn_fake_venue(FakeVenueState {
+        arcus_equity: 250.0,
+        rh_equity: 250.0,
+        rh_tx_time: 130,
+        arcus_pos: 0.5,
+        rh_pos: 0.0,
+        ..Default::default()
+    })
+    .await;
+    let api_b = HttpFakeVenueApi::new(srv_b.base_url.clone());
+    let mut engine_b = ArcusRhTurnoverEngine::new(cfg.clone()).unwrap();
+    let mut ip_bucket_b = IpReadBucketGuard::default();
+    let mut lctx_b = LeaseRecoveryCtx {
+        api: &api_b,
+        cfg: &cfg,
+        ip_bucket: &mut ip_bucket_b,
+        rh_budget: &mut rh_budget,
+        engine: &mut engine_b,
+        oms: &mut oms,
+        journal: &mut journal,
+        daily_loss: &mut daily_loss,
+        cursor: &mut cursor,
+        prev_rh_tx_time: &mut prev_tx,
+        observed_dual_eq: &mut obs_eq,
+        pnl_at_last_refresh: &mut pnl_ref,
+    };
+    let Err(err) = recover_cancel_lease(&mut lctx_b, &clock).await else {
+        panic!("an unhedged venue net position must halt CancelLease recovery");
+    };
+    assert!(err.to_string().contains("unhedged"), "err={err}");
+    assert!(engine_b.is_halted());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn live_startup_refuses_non_standard_or_unknown_rh_account_type() {
+    let clock = SystemClock;
+    for (label, account_type) in [("premium", json!(1)), ("missing", serde_json::Value::Null)] {
+        let dir = test_dir(&format!("rh_account_type_{label}"));
+        let shm_path = dir.join("bbo.shm");
+        let now_ns = clock.now_unix_ns();
+        write_test_shm_file(
+            &shm_path,
+            1005,
+            7,
+            8,
+            Some((99.98, 100.02, 5.0, 5.0, now_ns)),
+            Some((99.99, 100.01, 5.0, 5.0, now_ns)),
+        );
+        let cfg = base_live_test_cfg(&dir, &shm_path);
+        let server = spawn_fake_venue(FakeVenueState {
+            rh_account_type: Some(account_type),
+            arcus_equity: 250.0,
+            rh_equity: 250.0,
+            rh_tx_time: 100,
+            ..Default::default()
+        })
+        .await;
+        let api = HttpFakeVenueApi::new(server.base_url.clone());
+        let err = run_canary_live_with_api(
+            &cfg,
+            true,
+            &api,
+            std::future::pending::<&'static str>(),
+            CanaryLoopOptions {
+                max_ticks: Some(5),
+                ..Default::default()
+            },
+            &clock,
+        )
+        .await
+        .expect_err("non-Standard RH account must refuse live startup");
+        assert!(
+            err.to_string().contains("account_type"),
+            "{label}: err={err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+    let cfg = ArcusRhTurnoverConfig::default();
+    assert!(ensure_rh_standard_account(Some(0), &cfg).is_ok());
+}

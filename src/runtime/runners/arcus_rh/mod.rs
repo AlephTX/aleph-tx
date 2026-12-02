@@ -1,0 +1,374 @@
+//! Dedicated **Method 2 (`Arcus Passive PostOnly Maker x Lighter-RH Standard Taker Hedge`)**
+//! Runner (`--check`, `--probe-public`, `--replay`, `--shadow`, `--canary-preflight`, `--canary`).
+//!
+//! Fail-closed safety separation:
+//!   - `--check <config.toml>`: offline TOML & topology validation (rejects `hedge_delay_ms == 0`,
+//!     unsafe sizing/budgets, or malformed live flags).
+//!   - `--probe-public`: zero-credential read-only Arcus + Lighter-RH BBO & REST latency probe.
+//!   - `--replay <config.toml> --tape <jsonl> [--strict-through-prob P]`: offline deterministic
+//!     P0 replay with pre-install `hedge_delay_ms`, single-use L1 depth budget, and `declared_end_ms`.
+//!   - `--shadow <config.toml> [--duration-secs N]`: zero-credential read-only public/SHM shadow loop.
+//!   - `--canary-preflight <config.toml> --env <env_file>`: read-only account, fee-tier, balance,
+//!     margin, and clean-journal check (ZERO orders).
+//!   - `--canary <config.toml> --env <env_file> --confirm-live-canary`: guarded small-notional live
+//!     canary using `ArcusTrading` + `CancelLease` + `LighterTrading` IOC hedge + `ExecutionJournal` +
+//!     `DailyLossGuard` (refuses if `dry_run = true`, `live_enabled = false`, missing
+//!     `--confirm-live-canary`, or dirty journal).
+
+mod cli;
+mod fills;
+mod live;
+mod live_ops;
+mod live_tick;
+mod preflight;
+mod reconcile;
+#[cfg(test)]
+mod tests;
+mod venues;
+
+use crate::exchange::Side as LighterSide;
+use crate::exchanges::arcus::{
+    self, CancelLeasePolicy, ExecutionError, Network as ArcusNetwork, Side as ArcusSide,
+    private_ws::ArcusWsPosition,
+};
+use crate::exchanges::lighter::trading::LighterDomain;
+use crate::order_budget::{
+    ARCUS_IP_WEIGHT_FILLS_BASE, ARCUS_LIST_PAGE_MAX_ROWS, DEFAULT_SHARED_QUOTA_CAPACITY,
+    IpReadBucketGuard, LighterStandardBudget, LighterTxType, SharedQuotaBacking,
+    arcus_fills_post_flight_weight,
+};
+use crate::shm_reader::ShmReader;
+use crate::strategy::arcus_rh_turnover::{
+    ArcusRhTurnoverConfig, ArcusRhTurnoverEngine, OrderSide, VenueBook,
+};
+use anyhow::{Context, Result, bail, ensure};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Duration;
+
+pub use cli::{Command, parse_command, run_cli};
+pub use preflight::{load_config, run_canary_preflight, run_check, validate_l1_address_isolation};
+
+pub(crate) const USAGE: &str = "Usage: arcus_rh_turnover --check <config.toml> | --probe-public [--samples N] [--arcus-symbol S] [--rh-market-id ID] | --replay <config.toml> --tape <jsonl> [--strict-through-prob P] | --shadow <config.toml> [--duration-secs N] | --canary-preflight <config.toml> --env <env_file> | --canary <config.toml> --env <env_file> --confirm-live-canary";
+
+pub(crate) const CRED_KEYS: &[&str] = &[
+    "ARCUS_ACCOUNT_ADDRESS",
+    "ARCUS_ACCOUNT_INDEX",
+    "ARCUS_API_PRIVATE_KEY",
+    "LIGHTER_ACCOUNT_INDEX",
+    "LIGHTER_PRIVATE_KEY",
+    "API_KEY_PRIVATE_KEY",
+    "LIGHTER_API_KEY_INDEX",
+    "LIGHTER_CHAIN_ID",
+    "LIGHTER_BASE_URL",
+    "LIGHTER_CANCEL_PRIVATE_KEY",
+    "LIGHTER_CANCEL_API_KEY_INDEX",
+    "LIGHTER_TAKER_PRIVATE_KEY",
+    "LIGHTER_TAKER_API_KEY_INDEX",
+    "LIGHTER_L1_ADDRESS",
+];
+
+/// Complete-backfill rounds (1 s apart) allowed for a terminal order whose venue-reported fill
+/// has not appeared on `/v1/fills` before the canary fails closed.
+pub(crate) const MAX_UNAPPLIED_TERMINAL_FILL_ROUNDS: u32 = 10;
+
+/// Maximum rows per Arcus list page (`limit` max of `/v1/fills`, `/v1/orders`, `/v1/openOrders`).
+pub(crate) const ARCUS_LIST_PAGE_LIMIT: u16 = 1_000;
+const _: () = assert!(ARCUS_LIST_PAGE_LIMIT as usize == ARCUS_LIST_PAGE_MAX_ROWS);
+
+/// Arcus rejects `from`/`to` below `1e14` microseconds with a 400.
+pub(crate) const ARCUS_MIN_HISTORY_BOUND_US: u64 = 100_000_000_000_000;
+
+/// Rows per `/v1/fills` page: the documented maximum.
+pub(crate) const FILLS_PAGE_LIMIT: u16 = ARCUS_LIST_PAGE_LIMIT;
+/// Pages read per backfill before the window counts as structurally too large (2,000 rows).
+pub(crate) const FILLS_MAX_PAGES: u32 = 2;
+/// Worst-case IP weight of one fills page: base `20` plus the `floor(rows / 20)` post-flight
+/// charge on a full page (<https://docs.arcus.xyz/api-reference/rate-limits.md>).
+pub(crate) const FILLS_PAGE_MAX_WEIGHT: u32 =
+    ARCUS_IP_WEIGHT_FILLS_BASE + arcus_fills_post_flight_weight(FILLS_PAGE_LIMIT as usize);
+/// Worst-case IP weight of one complete backfill: every page full.
+pub(crate) const FILLS_BACKFILL_MAX_WEIGHT: u32 = FILLS_MAX_PAGES * FILLS_PAGE_MAX_WEIGHT;
+const _: () = assert!(FILLS_PAGE_MAX_WEIGHT == 70);
+const _: () = assert!(FILLS_BACKFILL_MAX_WEIGHT == 140);
+/// Longest wait for the IP bucket to fund a mandatory backfill before failing closed.
+pub(crate) const MAX_FILLS_BUDGET_WAIT_MS: u64 = 30_000;
+
+pub(crate) fn latency_stats_ms(mut samples: Vec<f64>) -> (f64, f64, f64) {
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let n = samples.len();
+    let min = samples[0];
+    let p50 = samples[n / 2];
+    let p95 = samples[((n as f64) * 0.95).ceil().min(n as f64) as usize - 1];
+    (min, p50, p95)
+}
+
+pub(crate) fn arcus_network(network: &str) -> Result<ArcusNetwork> {
+    match network {
+        "mainnet" => Ok(ArcusNetwork::Mainnet),
+        "testnet" => Ok(ArcusNetwork::Testnet),
+        other => bail!("unsupported network '{other}'"),
+    }
+}
+
+pub(crate) fn lighter_rh_base_url(network: &str) -> Result<&'static str> {
+    match network {
+        "mainnet" => Ok(LighterDomain::RobinhoodMainnet.rest_url()),
+        "testnet" => Ok(LighterDomain::CoreTestnet.rest_url()),
+        other => bail!("unsupported network '{other}'"),
+    }
+}
+
+pub(crate) fn build_http_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .user_agent("AlephTX/ArcusRhTurnover")
+        .build()?)
+}
+
+pub(crate) fn to_arcus_venue_book(book: &arcus::Book, receipt_ms: u64) -> Result<VenueBook> {
+    let bid = book.best_bid.as_ref().context("Arcus missing best_bid")?;
+    let ask = book.best_ask.as_ref().context("Arcus missing best_ask")?;
+    let vb = VenueBook {
+        bid_px: bid.price.to_f64().context("Arcus bid price overflow")?,
+        ask_px: ask.price.to_f64().context("Arcus ask price overflow")?,
+        bid_sz: bid.size.to_f64().context("Arcus bid size overflow")?,
+        ask_sz: ask.size.to_f64().context("Arcus ask size overflow")?,
+        source_ms: book.timestamp / 1_000,
+        receipt_ms,
+    };
+    ensure!(vb.is_valid(), "invalid Arcus BBO");
+    Ok(vb)
+}
+
+pub(crate) fn read_shm_books_raw(
+    reader: &mut ShmReader,
+    cfg: &ArcusRhTurnoverConfig,
+    now_ms: u64,
+) -> (VenueBook, VenueBook) {
+    let slots = reader.read_all_exchanges(cfg.symbol_id);
+    let arc = &slots[usize::from(cfg.arcus_exchange_id)].1;
+    let rh = &slots[usize::from(cfg.lighter_rh_exchange_id)].1;
+    let arc_vb = VenueBook {
+        bid_px: arc.bid_price,
+        ask_px: arc.ask_price,
+        bid_sz: arc.bid_size,
+        ask_sz: arc.ask_size,
+        source_ms: arc.timestamp_ns / 1_000_000,
+        receipt_ms: now_ms,
+    };
+    let rh_vb = VenueBook {
+        bid_px: rh.bid_price,
+        ask_px: rh.ask_price,
+        bid_sz: rh.bid_size,
+        ask_sz: rh.ask_size,
+        source_ms: rh.timestamp_ns / 1_000_000,
+        receipt_ms: now_ms,
+    };
+    (arc_vb, rh_vb)
+}
+
+pub(crate) fn read_env_map(path: &Path) -> Result<HashMap<String, String>> {
+    crate::runtime::app_harness::load_credential_env_map(path, CRED_KEYS)
+}
+
+pub(crate) fn build_rh_budget(cfg: &ArcusRhTurnoverConfig) -> Result<LighterStandardBudget> {
+    let mut rh_budget = LighterStandardBudget::new(45, 60_000, 1)?;
+    if let Some(ref dir) = cfg.rh_shared_quota_dir {
+        ensure!(
+            !dir.as_os_str().is_empty() && !dir.to_string_lossy().trim().is_empty(),
+            "rh_shared_quota_dir must be non-empty when configured"
+        );
+        let rest_backing =
+            SharedQuotaBacking::open(dir.join("lighter_rest.qta"), DEFAULT_SHARED_QUOTA_CAPACITY)?;
+        let create_backing = SharedQuotaBacking::open(
+            dir.join("lighter_create.qta"),
+            DEFAULT_SHARED_QUOTA_CAPACITY,
+        )?;
+        let cancel_backing = SharedQuotaBacking::open(
+            dir.join("lighter_cancel.qta"),
+            DEFAULT_SHARED_QUOTA_CAPACITY,
+        )?;
+        let modify_backing = SharedQuotaBacking::open(
+            dir.join("lighter_modify.qta"),
+            DEFAULT_SHARED_QUOTA_CAPACITY,
+        )?;
+        rh_budget = rh_budget
+            .with_shared_backing(rest_backing)
+            .with_shared_tx_backing(LighterTxType::CreateOrder, create_backing)
+            .with_shared_tx_backing(LighterTxType::CancelOrder, cancel_backing)
+            .with_shared_tx_backing(LighterTxType::ModifyOrder, modify_backing);
+    }
+    Ok(rh_budget)
+}
+
+/// Lighter size step `10^-size_decimals` (`orderBookDetails.size_decimals`).
+pub(crate) fn rh_size_step(size_decimals: u8) -> Result<Decimal> {
+    ensure!(
+        size_decimals <= 12,
+        "Lighter-RH size_decimals {size_decimals} out of range"
+    );
+    Ok(Decimal::new(1, u32::from(size_decimals)))
+}
+
+/// Require `lot_size` to be a whole multiple of both venues' size steps.
+pub(crate) fn validate_lot_size_steps(
+    lot_size: f64,
+    arcus_step: Decimal,
+    rh_step: Decimal,
+) -> Result<()> {
+    validate_lot_multiple(lot_size, arcus_step, "Arcus stepSize")?;
+    validate_lot_multiple(lot_size, rh_step, "Lighter-RH size step")
+}
+
+pub(crate) fn validate_lot_multiple(lot_size: f64, step: Decimal, venue: &str) -> Result<()> {
+    let lot = lot_size
+        .to_string()
+        .parse::<Decimal>()
+        .with_context(|| format!("lot_size {lot_size} is not a decimal"))?;
+    ensure!(
+        lot > Decimal::ZERO && step > Decimal::ZERO && (lot % step).is_zero(),
+        "lot_size {lot} is not a multiple of the {venue} {step}"
+    );
+    Ok(())
+}
+
+pub(crate) fn decimal_from_f64_exact(val: f64) -> Result<Decimal> {
+    ensure!(val.is_finite(), "non-finite decimal conversion");
+    Decimal::from_f64_retain(val).context("Decimal conversion failed")
+}
+
+pub(crate) fn to_arcus_side(side: OrderSide) -> ArcusSide {
+    match side {
+        OrderSide::Buy => ArcusSide::Buy,
+        OrderSide::Sell => ArcusSide::Sell,
+    }
+}
+
+pub(crate) fn to_lighter_side(side: OrderSide) -> LighterSide {
+    match side {
+        OrderSide::Buy => LighterSide::Buy,
+        OrderSide::Sell => LighterSide::Sell,
+    }
+}
+
+pub(crate) fn build_cancel_lease_policy(cfg: &ArcusRhTurnoverConfig) -> CancelLeasePolicy {
+    CancelLeasePolicy {
+        lifetime: Duration::from_secs(cfg.cancel_lease_lifetime_secs),
+        refresh_after: Duration::from_secs(cfg.cancel_lease_refresh_after_secs),
+        stop_before_expiry: Duration::from_secs(cfg.cancel_lease_stop_before_expiry_secs),
+        max_clock_step: Duration::from_secs(2),
+    }
+}
+
+pub(crate) fn parse_retry_after_ms(msg: &str) -> Option<u64> {
+    if let Some(pos) = msg.find("retryAfterMs") {
+        let tail = &msg[pos + "retryAfterMs".len()..];
+        let digits: String = tail
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(ms) = digits.parse::<u64>() {
+            return Some(ms);
+        }
+    }
+    None
+}
+
+/// Returns `Some(retry_after_ms)` if the error represents HTTP 429 / HTTP 405 / rate limit.
+pub(crate) fn classify_rate_limit_error(err: &anyhow::Error) -> Option<Option<u64>> {
+    if let Some(exec_err) = err.downcast_ref::<ExecutionError>() {
+        match exec_err {
+            ExecutionError::RateLimited { retry_after_ms, .. } => {
+                return Some(*retry_after_ms);
+            }
+            ExecutionError::Rejected {
+                status, message, ..
+            } if status.as_u16() == 429 || status.as_u16() == 405 => {
+                return Some(parse_retry_after_ms(message));
+            }
+            ExecutionError::Uncertain { message, .. }
+                if message.contains("429") || message.contains("405") =>
+            {
+                return Some(parse_retry_after_ms(message));
+            }
+            _ => {}
+        }
+    }
+    if let Some(req_err) = err.downcast_ref::<reqwest::Error>()
+        && let Some(status) = req_err.status()
+        && (status.as_u16() == 429 || status.as_u16() == 405)
+    {
+        return Some(None);
+    }
+    let text = err.to_string();
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("429")
+        || lower.contains("http 405")
+        || lower.contains("status 405")
+        || lower.contains("rate limit")
+        || lower.contains("rate-limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.contains("throttl")
+    {
+        return Some(parse_retry_after_ms(&text));
+    }
+    None
+}
+
+pub(crate) fn is_order_not_found_error(err: &anyhow::Error) -> bool {
+    if let Some(ExecutionError::Rejected { message, .. }) = err.downcast_ref::<ExecutionError>() {
+        let up = message.to_ascii_uppercase();
+        return up.contains("ORDER_NOT_FOUND") || up.contains("NOT FOUND");
+    }
+    let up = err.to_string().to_ascii_uppercase();
+    up.contains("ORDER_NOT_FOUND")
+}
+
+/// Cumulative filled quantity of an Arcus order, `originalSize - remainingSize` per the order
+/// schema. An unparsable value is reported as `None` so callers fall back to the status.
+pub(crate) fn arcus_filled_qty(original_size: Decimal, remaining_size: Decimal) -> Option<f64> {
+    (original_size - remaining_size)
+        .max(Decimal::ZERO)
+        .to_f64()
+        .filter(|q| q.is_finite())
+}
+
+pub(crate) fn signed_ws_position(pos: &ArcusWsPosition) -> f64 {
+    let raw = pos.size.to_f64().unwrap_or(0.0);
+    if (pos.side.eq_ignore_ascii_case("SHORT") && raw > 0.0)
+        || (pos.side.eq_ignore_ascii_case("LONG") && raw < 0.0)
+    {
+        -raw
+    } else {
+        raw
+    }
+}
+
+pub(crate) fn bail_if_rate_limited(
+    err: &anyhow::Error,
+    ip_bucket: Option<&mut IpReadBucketGuard>,
+    rh_budget: Option<&mut LighterStandardBudget>,
+    engine: &mut ArcusRhTurnoverEngine,
+    now_ms: u64,
+    ctx_label: &str,
+) -> Result<()> {
+    if let Some(retry_after) = classify_rate_limit_error(err) {
+        if let Some(bucket) = ip_bucket {
+            let _ = bucket.record_rate_limit(now_ms, retry_after);
+        }
+        if let Some(budget) = rh_budget {
+            let _ = budget.record_rate_limit(now_ms, retry_after);
+        }
+        engine.latch_external_halt();
+        bail!("{ctx_label} rate-limited (429/405): {err}");
+    }
+    Ok(())
+}

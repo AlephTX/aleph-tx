@@ -10,12 +10,12 @@
 use crate::transport::{
     DEFAULT_MAX_IN_FLIGHT, LatencyTrace, PriorityLane,
     http_rest::{RateLimitReason, RestOutcome},
-    now_unix_ns,
     ws_exec::{
         EvictOutcome, PostOutcome, WsExecEvent, WsExecMetrics, WsExecSubmitter,
         WsExecutionTransport,
     },
 };
+use aleph_domain::{Clock, SystemClock};
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -442,8 +442,20 @@ struct DeferredOp<Op> {
     trace: [u64; 7],
 }
 
+trait DualExecClock: Send + Sync {
+    fn now_unix_ns(&self) -> u64;
+}
+
+impl<C: Clock + 'static> DualExecClock for C {
+    #[inline]
+    fn now_unix_ns(&self) -> u64 {
+        Clock::now_unix_ns(self)
+    }
+}
+
 struct SharedState<Op: Send + Sync + 'static> {
     mode: TransportMode,
+    clock: Arc<dyn DualExecClock>,
     http_executor: Arc<dyn HttpFallbackExecutor<Op>>,
     ws_submitter: Option<WsExecSubmitter<Op>>,
     ws_evict_timeout: Duration,
@@ -652,7 +664,7 @@ impl<Op: Send + Sync + 'static> SharedState<Op> {
     }
 
     fn latch_ip_cooldown(&self, retry_after_ms: u64) -> u64 {
-        let now = now_unix_ns();
+        let now = self.clock.now_unix_ns();
         let until = now.saturating_add(retry_after_ms.saturating_mul(1_000_000));
         self.cooldown_until_ns.fetch_max(until, Ordering::AcqRel);
         self.metrics
@@ -663,7 +675,7 @@ impl<Op: Send + Sync + 'static> SharedState<Op> {
 
     fn active_cooldown(&self) -> Option<(u64, u64)> {
         let until = self.cooldown_until_ns.load(Ordering::Acquire);
-        let now = now_unix_ns();
+        let now = self.clock.now_unix_ns();
         if until > now {
             Some(((until - now).div_ceil(1_000_000), until))
         } else {
@@ -678,7 +690,7 @@ impl<Op: Send + Sync + 'static> SharedState<Op> {
         mut trace: [u64; 7],
         is_fallback: bool,
     ) -> RestOutcome {
-        let now = now_unix_ns();
+        let now = self.clock.now_unix_ns();
         if trace[LatencyTrace::STAGE_SIGNAL] == 0 {
             trace[LatencyTrace::STAGE_SIGNAL] = now;
         }
@@ -691,7 +703,7 @@ impl<Op: Send + Sync + 'static> SharedState<Op> {
         if trace[LatencyTrace::STAGE_ENCODE] == 0 {
             trace[LatencyTrace::STAGE_ENCODE] = now;
         }
-        trace[LatencyTrace::STAGE_WRITE] = now_unix_ns();
+        trace[LatencyTrace::STAGE_WRITE] = self.clock.now_unix_ns();
 
         if is_fallback {
             self.metrics
@@ -704,7 +716,7 @@ impl<Op: Send + Sync + 'static> SharedState<Op> {
         }
 
         let outcome = self.http_executor.execute_http(op, trace).await;
-        trace[LatencyTrace::STAGE_ACK] = now_unix_ns();
+        trace[LatencyTrace::STAGE_ACK] = self.clock.now_unix_ns();
 
         match &outcome {
             RestOutcome::Confirmed200 { .. }
@@ -804,6 +816,17 @@ impl<Op: Send + Sync + 'static> DualExecutionTransport<Op> {
         http_executor: Arc<dyn HttpFallbackExecutor<Op>>,
         inspector: Arc<dyn DualOpInspector<Op>>,
     ) -> Result<(Self, mpsc::Receiver<DualExecEvent>)> {
+        Self::with_clock(cfg, ws, http_executor, inspector, SystemClock)
+    }
+
+    /// Construct a [`DualExecutionTransport`] with a custom [`DualOpInspector`] and [`Clock`].
+    pub fn with_clock<C: Clock + 'static>(
+        cfg: DualExecConfig,
+        ws: Option<(WsExecutionTransport<Op>, mpsc::Receiver<WsExecEvent>)>,
+        http_executor: Arc<dyn HttpFallbackExecutor<Op>>,
+        inspector: Arc<dyn DualOpInspector<Op>>,
+        clock: C,
+    ) -> Result<(Self, mpsc::Receiver<DualExecEvent>)> {
         if cfg.mode == TransportMode::WsOnly && ws.is_none() {
             bail!("WsOnly mode requires an active WsExecutionTransport");
         }
@@ -823,6 +846,7 @@ impl<Op: Send + Sync + 'static> DualExecutionTransport<Op> {
 
         let shared = Arc::new(SharedState {
             mode: cfg.mode,
+            clock: Arc::new(clock),
             http_executor,
             ws_submitter: ws_handle.as_ref().map(WsExecutionTransport::submitter),
             ws_evict_timeout: cfg.ws_evict_timeout,
@@ -988,7 +1012,7 @@ impl<Op: Send + Sync + 'static> DualExecutionTransport<Op> {
         Op: Clone,
     {
         if trace[LatencyTrace::STAGE_SIGNAL] == 0 {
-            trace[LatencyTrace::STAGE_SIGNAL] = now_unix_ns();
+            trace[LatencyTrace::STAGE_SIGNAL] = self.shared.clock.now_unix_ns();
         }
         let meta = self.inspector.inspect(&op);
         let op = match self.apply_cooldown(op, &meta, trace) {
@@ -1053,7 +1077,7 @@ impl<Op: Send + Sync + 'static> DualExecutionTransport<Op> {
         Op: Clone,
     {
         if trace[LatencyTrace::STAGE_SIGNAL] == 0 {
-            trace[LatencyTrace::STAGE_SIGNAL] = now_unix_ns();
+            trace[LatencyTrace::STAGE_SIGNAL] = self.shared.clock.now_unix_ns();
         }
         let meta = self.inspector.inspect(&op);
         let op = match self.apply_cooldown(op, &meta, trace) {
@@ -1453,21 +1477,23 @@ async fn run_ws_event_bridge<Op: Send + Sync + 'static>(
     }
     shared.ws_connected.store(false, Ordering::Release);
     // Bounded final flush; whatever cannot be delivered counts as dropped.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while let Some(ev) = outbox.queue.pop_front() {
-        match tokio::time::timeout_at(deadline, event_out.send(ev)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => return,
-            Err(_) => {
-                let lost = u64::try_from(outbox.queue.len()).unwrap_or(u64::MAX);
-                shared
-                    .metrics
-                    .events_dropped
-                    .fetch_add(lost.saturating_add(1), Ordering::Relaxed);
-                shared.metrics.event_overflow.store(true, Ordering::Release);
+    let flush_fut = async {
+        while let Some(ev) = outbox.queue.pop_front() {
+            if event_out.send(ev).await.is_err() {
                 return;
             }
         }
+    };
+    if tokio::time::timeout(Duration::from_secs(2), flush_fut)
+        .await
+        .is_err()
+    {
+        let lost = u64::try_from(outbox.queue.len()).unwrap_or(u64::MAX);
+        shared
+            .metrics
+            .events_dropped
+            .fetch_add(lost.saturating_add(1), Ordering::Relaxed);
+        shared.metrics.event_overflow.store(true, Ordering::Release);
     }
 }
 
@@ -1479,12 +1505,10 @@ mod tests {
         mock_ws_server::MockWsServer,
         ws_exec::{WsExecutionConfig, WsPostCodec, WsRpcReply},
     };
+    use aleph_domain::VirtualClock;
     use futures::{SinkExt, StreamExt};
     use serde_json::{Value, json};
-    use std::{
-        sync::atomic::AtomicUsize,
-        time::{Duration, Instant},
-    };
+    use std::{sync::atomic::AtomicUsize, time::Duration};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -1497,6 +1521,42 @@ mod tests {
         Place { cid: String },
         Cancel { cid: String },
         ScheduleCancel,
+    }
+
+    fn place(cid: &str) -> TestOp {
+        TestOp::Place {
+            cid: cid.to_owned(),
+        }
+    }
+
+    fn cancel(cid: &str) -> TestOp {
+        TestOp::Cancel {
+            cid: cid.to_owned(),
+        }
+    }
+
+    async fn spawn_ws_preferred(
+        ws_url: String,
+        http_exec: Arc<dyn HttpFallbackExecutor<TestOp>>,
+    ) -> (
+        DualExecutionTransport<TestOp>,
+        mpsc::Receiver<DualExecEvent>,
+    ) {
+        let mut ws_cfg = WsExecutionConfig::new(ws_url);
+        ws_cfg.auto_reconnect = false;
+        let (ws, ws_rx) = WsExecutionTransport::spawn(ws_cfg, TestWsCodec).unwrap();
+        let (dual, mut erx) = DualExecutionTransport::new(
+            DualExecConfig::new(TransportMode::WsPreferred),
+            Some((ws, ws_rx)),
+            http_exec,
+        )
+        .unwrap();
+        while let Some(ev) = erx.recv().await {
+            if matches!(ev, DualExecEvent::WsConnected { .. }) {
+                break;
+            }
+        }
+        (dual, erx)
     }
 
     impl DualOpMeta for TestOp {
@@ -1812,48 +1872,19 @@ mod tests {
         })
         .await;
 
-        let mut ws_cfg = WsExecutionConfig::new(server.ws_url());
-        ws_cfg.auto_reconnect = false;
-        let (ws, ws_rx) = WsExecutionTransport::spawn(ws_cfg, TestWsCodec).unwrap();
-
         let http_exec = Arc::new(MockHttpExecutor::with_default_200());
-        let (dual, mut erx) = DualExecutionTransport::new(
-            DualExecConfig::new(TransportMode::WsPreferred),
-            Some((ws, ws_rx)),
-            http_exec.clone(),
-        )
-        .unwrap();
-
-        // Wait for WS Connected before primary routing.
-        while let Some(ev) = erx.recv().await {
-            if matches!(ev, DualExecEvent::WsConnected { .. }) {
-                break;
-            }
-        }
+        let (dual, mut erx) = spawn_ws_preferred(server.ws_url(), http_exec.clone()).await;
         assert!(dual.is_ws_healthy());
 
         // 1. Healthy WS handles Place (Lane 1) and Cancel (Lane 0) over WS with 0 HTTP calls.
-        let r1 = dual
-            .submit(
-                TestOp::Place {
-                    cid: "ws-place-1".to_owned(),
-                },
-                [0; 7],
-            )
-            .await
-            .unwrap();
-        assert_eq!(r1, DualDispatchOutcome::DispatchedWs);
-
-        let r2 = dual
-            .submit(
-                TestOp::Cancel {
-                    cid: "ws-cancel-1".to_owned(),
-                },
-                [0; 7],
-            )
-            .await
-            .unwrap();
-        assert_eq!(r2, DualDispatchOutcome::DispatchedWs);
+        assert_eq!(
+            dual.submit(place("ws-place-1"), [0; 7]).await.unwrap(),
+            DualDispatchOutcome::DispatchedWs
+        );
+        assert_eq!(
+            dual.submit(cancel("ws-cancel-1"), [0; 7]).await.unwrap(),
+            DualDispatchOutcome::DispatchedWs
+        );
 
         let mut ws_outcomes = 0;
         while ws_outcomes < 2 {
@@ -1886,12 +1917,7 @@ mod tests {
         // via both `submit` and non-blocking `try_submit`.
         dual.shared.ws_connected.store(false, Ordering::Release);
         let r4 = dual
-            .submit(
-                TestOp::Place {
-                    cid: "pre-dispatch-http".to_owned(),
-                },
-                [0; 7],
-            )
+            .submit(place("pre-dispatch-http"), [0; 7])
             .await
             .unwrap();
         assert!(matches!(
@@ -1900,12 +1926,7 @@ mod tests {
         ));
 
         let ch5 = dual
-            .try_submit(
-                TestOp::Place {
-                    cid: "pre-dispatch-try-http".to_owned(),
-                },
-                [0; 7],
-            )
+            .try_submit(place("pre-dispatch-try-http"), [0; 7])
             .unwrap();
         assert_eq!(ch5, TrySubmitRoute::Dispatched(TransportChannel::Http));
         let mut saw_try_http = false;
@@ -1946,33 +1967,10 @@ mod tests {
         })
         .await;
 
-        let mut ws_cfg = WsExecutionConfig::new(server.ws_url());
-        ws_cfg.auto_reconnect = false;
-        let (ws, ws_rx) = WsExecutionTransport::spawn(ws_cfg, TestWsCodec).unwrap();
-
         let http_exec = Arc::new(MockHttpExecutor::with_default_200());
-        let (dual, mut erx) = DualExecutionTransport::new(
-            DualExecConfig::new(TransportMode::WsPreferred),
-            Some((ws, ws_rx)),
-            http_exec.clone(),
-        )
-        .unwrap();
+        let (dual, mut erx) = spawn_ws_preferred(server.ws_url(), http_exec.clone()).await;
 
-        while let Some(ev) = erx.recv().await {
-            if matches!(ev, DualExecEvent::WsConnected { .. }) {
-                break;
-            }
-        }
-
-        let res = dual
-            .submit(
-                TestOp::Place {
-                    cid: "in-flight-drop".to_owned(),
-                },
-                [0; 7],
-            )
-            .await
-            .unwrap();
+        let res = dual.submit(place("in-flight-drop"), [0; 7]).await.unwrap();
         assert_eq!(res, DualDispatchOutcome::DispatchedWs);
 
         let mut saw_uncertain = false;
@@ -2227,10 +2225,11 @@ mod tests {
             http_executor.clone(),
         )
         .unwrap();
-        let http_start = Instant::now();
+        let bench_clock = SystemClock;
+        let http_start = bench_clock.now_monotonic_ns();
         for i in 0..N {
             let mut trace = [0u64; 7];
-            trace[LatencyTrace::STAGE_SIGNAL] = now_unix_ns();
+            trace[LatencyTrace::STAGE_SIGNAL] = Clock::now_unix_ns(&bench_clock);
             let res = http_dual
                 .submit(
                     TestOp::Place {
@@ -2246,36 +2245,22 @@ mod tests {
             ));
             let _ = http_erx.recv().await;
         }
-        let http_elapsed = http_start.elapsed();
+        let http_elapsed = Duration::from_nanos(
+            bench_clock
+                .now_monotonic_ns()
+                .0
+                .saturating_sub(http_start.0),
+        );
         let http_stats = http_dual.http_latency_stats();
         assert_eq!(http_stats.count, N);
         http_dual.shutdown().await;
 
         // 2. Measure WsOnly / WsPreferred steady-state persistent WS across WARMUP + N requests.
-        let mut ws_cfg = WsExecutionConfig::new(ws_server.ws_url());
-        ws_cfg.auto_reconnect = false;
-        let (ws, ws_rx) = WsExecutionTransport::spawn(ws_cfg, TestWsCodec).unwrap();
-        let (ws_dual, mut ws_erx) = DualExecutionTransport::new(
-            DualExecConfig::new(TransportMode::WsPreferred),
-            Some((ws, ws_rx)),
-            http_executor,
-        )
-        .unwrap();
-
-        while let Some(ev) = ws_erx.recv().await {
-            if matches!(ev, DualExecEvent::WsConnected { .. }) {
-                break;
-            }
-        }
+        let (ws_dual, mut ws_erx) = spawn_ws_preferred(ws_server.ws_url(), http_executor).await;
 
         for i in 0..WARMUP {
             ws_dual
-                .submit(
-                    TestOp::Place {
-                        cid: format!("ws-warm-{i}"),
-                    },
-                    [0; 7],
-                )
+                .submit(place(&format!("ws-warm-{i}")), [0; 7])
                 .await
                 .unwrap();
             loop {
@@ -2289,10 +2274,10 @@ mod tests {
         ws_dual.shared.ws_latency.samples_us.lock().clear();
 
         // Sequential RTT measurement for direct apples-to-apples p50 comparison.
-        let ws_seq_start = Instant::now();
+        let ws_seq_start = bench_clock.now_monotonic_ns();
         for i in 0..N {
             let mut trace = [0u64; 7];
-            trace[LatencyTrace::STAGE_SIGNAL] = now_unix_ns();
+            trace[LatencyTrace::STAGE_SIGNAL] = Clock::now_unix_ns(&bench_clock);
             let res = ws_dual
                 .submit(
                     TestOp::Place {
@@ -2310,15 +2295,20 @@ mod tests {
                 }
             }
         }
-        let ws_seq_elapsed = ws_seq_start.elapsed();
+        let ws_seq_elapsed = Duration::from_nanos(
+            bench_clock
+                .now_monotonic_ns()
+                .0
+                .saturating_sub(ws_seq_start.0),
+        );
         let ws_stats = ws_dual.ws_latency_stats();
         assert_eq!(ws_stats.count, N);
 
         // Pipelined WS throughput measurement across N requests on the single persistent connection.
-        let ws_pipe_start = Instant::now();
+        let ws_pipe_start = bench_clock.now_monotonic_ns();
         for i in 0..N {
             let mut trace = [0u64; 7];
-            trace[LatencyTrace::STAGE_SIGNAL] = now_unix_ns();
+            trace[LatencyTrace::STAGE_SIGNAL] = Clock::now_unix_ns(&bench_clock);
             let res = ws_dual
                 .submit(
                     TestOp::Place {
@@ -2337,7 +2327,12 @@ mod tests {
                 pipe_done += 1;
             }
         }
-        let ws_pipe_elapsed = ws_pipe_start.elapsed();
+        let ws_pipe_elapsed = Duration::from_nanos(
+            bench_clock
+                .now_monotonic_ns()
+                .0
+                .saturating_sub(ws_pipe_start.0),
+        );
 
         let http_rps = (N as f64) / http_elapsed.as_secs_f64();
         let ws_seq_rps = (N as f64) / ws_seq_elapsed.as_secs_f64();
@@ -2425,15 +2420,7 @@ mod tests {
         dual.shared.latch_ip_cooldown(150);
 
         // Old behaviour: BlockedByIpCooldown and the cancel was dropped for good.
-        let res = dual
-            .submit(
-                TestOp::Cancel {
-                    cid: "cd-cancel".to_owned(),
-                },
-                [0; 7],
-            )
-            .await
-            .unwrap();
+        let res = dual.submit(cancel("cd-cancel"), [0; 7]).await.unwrap();
         assert!(matches!(
             res,
             DualDispatchOutcome::DeferredByIpCooldown { .. }
@@ -2444,14 +2431,7 @@ mod tests {
         ));
         // Risk-increasing op is still refused.
         assert!(matches!(
-            dual.submit(
-                TestOp::Place {
-                    cid: "cd-place".to_owned()
-                },
-                [0; 7]
-            )
-            .await
-            .unwrap(),
+            dual.submit(place("cd-place"), [0; 7]).await.unwrap(),
             DualDispatchOutcome::BlockedByIpCooldown { .. }
         ));
         assert!(
@@ -2553,15 +2533,7 @@ mod tests {
         }
 
         for cid in ["busy", "queued"] {
-            let r = dual
-                .submit(
-                    TestOp::Place {
-                        cid: cid.to_owned(),
-                    },
-                    [0; 7],
-                )
-                .await
-                .unwrap();
+            let r = dual.submit(place(cid), [0; 7]).await.unwrap();
             assert_eq!(r, DualDispatchOutcome::DispatchedWs);
         }
         for _ in 0..100 {
@@ -2581,28 +2553,12 @@ mod tests {
 
         // Congested: the cancel bypasses WS. Old behaviour: HTTP cancel raced (and lost to)
         // the still-queued WS place, which was written later and left a live order.
-        let r = dual
-            .submit(
-                TestOp::Cancel {
-                    cid: "queued".to_owned(),
-                },
-                [0; 7],
-            )
-            .await
-            .unwrap();
+        let r = dual.submit(cancel("queued"), [0; 7]).await.unwrap();
         assert_eq!(r, DualDispatchOutcome::CoalescedLocally);
         assert!(http_exec.calls.lock().is_empty());
 
         // A cancel for a place already on the wire still goes to HTTP.
-        let r = dual
-            .submit(
-                TestOp::Cancel {
-                    cid: "busy".to_owned(),
-                },
-                [0; 7],
-            )
-            .await
-            .unwrap();
+        let r = dual.submit(cancel("busy"), [0; 7]).await.unwrap();
         assert!(matches!(r, DualDispatchOutcome::ExecutedHttp(_)));
         assert_eq!(http_exec.calls.lock().len(), 1);
 
@@ -2628,12 +2584,7 @@ mod tests {
         let mut accepted = 0;
         let mut refused = 0;
         for i in 0..5 {
-            match dual.try_submit(
-                TestOp::Place {
-                    cid: format!("c-{i}"),
-                },
-                [0; 7],
-            ) {
+            match dual.try_submit(place(&format!("c-{i}")), [0; 7]) {
                 Ok(_) => accepted += 1,
                 Err(_) => refused += 1,
             }
@@ -2842,6 +2793,36 @@ mod tests {
         assert!(dual.metrics().any_event_overflow());
         assert!(dual.metrics().take_ws_event_overflow());
         assert!(!dual.metrics().ws_event_overflow());
+        dual.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn virtual_clock_controls_ip_cooldown_window_in_dual_exec() {
+        let clock = VirtualClock::new(1_800_000_000_000);
+        let exec = Arc::new(MockHttpExecutor::with_default_200());
+        exec.push_outcome(RestOutcome::RateLimited429 {
+            reason: RateLimitReason::Ip,
+            retry_after_ms: 500,
+            message: "ip-429".into(),
+        });
+        exec.push_outcome(RestOutcome::Confirmed200 { body: "ok".into() });
+        let (dual, _rx) = DualExecutionTransport::with_clock(
+            DualExecConfig::new(TransportMode::HttpOnly),
+            None,
+            exec,
+            Arc::new(TraitOpInspector),
+            clock.clone(),
+        )
+        .unwrap();
+
+        let _ = dual
+            .submit(TestOp::Place { cid: "c1".into() }, [0; 7])
+            .await
+            .unwrap();
+        assert!(dual.is_in_ip_cooldown());
+
+        clock.advance_ms(501);
+        assert!(!dual.is_in_ip_cooldown());
         dual.shutdown().await;
     }
 }

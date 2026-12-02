@@ -1,0 +1,368 @@
+//! Dedicated `Arcus <-> Hyperliquid HIP-3 (xyz)` Basis Arbitrage Runner (`Step 1` & `Step 3`).
+
+mod budget;
+mod corporate_actions;
+mod live;
+mod live_exec;
+mod live_exec_pair;
+mod live_exec_seq;
+mod live_gates;
+mod live_reconcile;
+mod live_shutdown;
+mod preflight;
+mod risk;
+mod shadow;
+mod shadow_state;
+#[cfg(test)]
+mod tests;
+mod venues;
+
+use crate::daily_loss::utc_day_now;
+use crate::exchanges::arcus::Network as ArcusNetwork;
+use crate::exchanges::hyperliquid::Network as HlNetwork;
+use crate::runtime::app_harness::load_credential_env_map;
+use crate::strategy::arcus_xyz_basis::ArcusXyzBasisConfig;
+use crate::telemetry_sink::HedgeFillRecord;
+use aleph_domain::{Clock, SystemClock};
+use anyhow::{Context, Result, bail, ensure};
+use chrono::Datelike;
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use std::collections::HashMap;
+use std::fs;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub use live::run_canary_live;
+pub use preflight::{load_and_preflight, run_check, run_probe_public};
+pub use risk::run_manual_unlock;
+pub use shadow::run_shadow;
+
+pub(crate) const CRED_KEYS: &[&str] = &[
+    "ARCUS_ACCOUNT_ADDRESS",
+    "ARCUS_ACCOUNT_INDEX",
+    "ARCUS_API_PRIVATE_KEY",
+    "HYPERLIQUID_ACCOUNT_ADDRESS",
+    "HYPERLIQUID_AGENT_PRIVATE_KEY",
+    "HYPERLIQUID_VAULT_ADDRESS",
+];
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    Check {
+        config: PathBuf,
+    },
+    ProbePublic {
+        samples: usize,
+        arcus_symbol: String,
+        hl_dex: String,
+        hl_coin: String,
+    },
+    Shadow {
+        config: PathBuf,
+        duration_secs: u64,
+        env: Option<PathBuf>,
+    },
+    CanaryPreflight {
+        config: PathBuf,
+        env_path: PathBuf,
+    },
+    CanaryLive {
+        config: PathBuf,
+        env_path: PathBuf,
+    },
+    ManualUnlock {
+        config: PathBuf,
+        reason: String,
+    },
+}
+
+pub fn parse_command(args: &[String]) -> Result<Command> {
+    let usage = "Usage: arcus_xyz_basis --check <config.toml> | --probe-public [--samples N] [--arcus-symbol S] [--hl-dex D] [--hl-coin C] | --shadow <config.toml> [--duration-secs N] [--env <file>] | --canary-preflight <config.toml> --env <file> | --canary <config.toml> --env <file> --confirm-live-canary | --manual-unlock <config.toml> --reason <text>";
+    let Some(first) = args.first().map(String::as_str) else {
+        bail!("{usage}");
+    };
+    match first {
+        "--check" => {
+            ensure!(args.len() == 2, "{usage}");
+            Ok(Command::Check {
+                config: PathBuf::from(&args[1]),
+            })
+        }
+        "--probe-public" => parse_probe_public(&args[1..], usage),
+        "--shadow" => parse_shadow(&args[1..], usage),
+        "--canary-preflight" | "--canary" => parse_canary(first == "--canary", &args[1..], usage),
+        "--manual-unlock" => parse_manual_unlock(&args[1..], usage),
+        _ => bail!("{usage}"),
+    }
+}
+
+fn parse_probe_public(args: &[String], usage: &str) -> Result<Command> {
+    let mut samples = 5_usize;
+    let mut arcus_symbol = String::from("ANT-USD");
+    let mut hl_dex = String::from("xyz");
+    let mut hl_coin = String::from("xyz:ANT");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--samples" => {
+                i += 1;
+                samples = args.get(i).context("missing --samples value")?.parse()?;
+                ensure!((1..=50).contains(&samples), "--samples must be in 1..=50");
+            }
+            "--arcus-symbol" => {
+                i += 1;
+                arcus_symbol = args.get(i).context("missing --arcus-symbol")?.clone();
+            }
+            "--hl-dex" => {
+                i += 1;
+                hl_dex = args.get(i).context("missing --hl-dex")?.clone();
+            }
+            "--hl-coin" => {
+                i += 1;
+                hl_coin = args.get(i).context("missing --hl-coin")?.clone();
+            }
+            other => bail!("unknown flag {other}\n{usage}"),
+        }
+        i += 1;
+    }
+    Ok(Command::ProbePublic {
+        samples,
+        arcus_symbol,
+        hl_dex,
+        hl_coin,
+    })
+}
+
+fn parse_shadow(args: &[String], usage: &str) -> Result<Command> {
+    let config = PathBuf::from(args.first().context(usage.to_owned())?);
+    let mut duration_secs = 0_u64;
+    let mut env: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--duration-secs" => {
+                i += 1;
+                duration_secs = args
+                    .get(i)
+                    .context("missing --duration-secs value")?
+                    .parse()?;
+            }
+            "--env" => {
+                i += 1;
+                env = Some(PathBuf::from(args.get(i).context("missing --env path")?));
+            }
+            other => bail!("unknown flag {other}\n{usage}"),
+        }
+        i += 1;
+    }
+    Ok(Command::Shadow {
+        config,
+        duration_secs,
+        env,
+    })
+}
+
+fn parse_canary(is_live: bool, args: &[String], usage: &str) -> Result<Command> {
+    let config = PathBuf::from(args.first().context(usage.to_owned())?);
+    let mut env_path: Option<PathBuf> = None;
+    let mut confirm_live = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--env" => {
+                i += 1;
+                env_path = Some(PathBuf::from(args.get(i).context("missing --env path")?));
+            }
+            "--confirm-live-canary" => confirm_live = true,
+            other => bail!("unknown flag {other}\n{usage}"),
+        }
+        i += 1;
+    }
+    let env_path = env_path.context("--env <file> is required")?;
+    if is_live {
+        ensure!(
+            confirm_live,
+            "--canary requires explicit --confirm-live-canary authorization flag"
+        );
+        Ok(Command::CanaryLive { config, env_path })
+    } else {
+        Ok(Command::CanaryPreflight { config, env_path })
+    }
+}
+
+fn parse_manual_unlock(args: &[String], usage: &str) -> Result<Command> {
+    let config = PathBuf::from(args.first().context(usage.to_owned())?);
+    let mut reason: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--reason" => {
+                i += 1;
+                reason = Some(args.get(i).context("missing --reason text")?.clone());
+            }
+            other => bail!("unknown flag {other}\n{usage}"),
+        }
+        i += 1;
+    }
+    let reason = reason
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .context("--reason <non-empty text> is required for --manual-unlock")?;
+    Ok(Command::ManualUnlock { config, reason })
+}
+
+pub fn load_config(path: &Path) -> Result<ArcusXyzBasisConfig> {
+    let raw =
+        fs::read_to_string(path).with_context(|| format!("read config {}", path.display()))?;
+    let cfg: ArcusXyzBasisConfig =
+        toml::from_str(&raw).with_context(|| format!("parse TOML {}", path.display()))?;
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+pub(crate) fn read_env(path: &Path) -> Result<HashMap<String, String>> {
+    load_credential_env_map(path, CRED_KEYS)
+}
+
+pub(crate) fn parse_networks(network: &str) -> Result<(ArcusNetwork, HlNetwork)> {
+    match network {
+        "mainnet" => Ok((ArcusNetwork::Mainnet, HlNetwork::Mainnet)),
+        "testnet" => Ok((ArcusNetwork::Testnet, HlNetwork::Testnet)),
+        other => bail!("unsupported network {other}"),
+    }
+}
+
+pub(crate) fn utc_day_from_clock<C: Clock>(clock: &C) -> i32 {
+    let ms = i64::try_from(clock.now_unix_ms()).unwrap_or(i64::MAX);
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map_or_else(utc_day_now, |dt| dt.date_naive().num_days_from_ce())
+}
+
+pub(crate) fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut out = path.as_os_str().to_owned();
+    out.push(suffix);
+    PathBuf::from(out)
+}
+
+pub(crate) fn shadow_daily_loss_state_path(live_path: &Path) -> PathBuf {
+    append_path_suffix(live_path, ".shadow")
+}
+
+pub(crate) fn effective_halt_state_path(cfg: &ArcusXyzBasisConfig) -> PathBuf {
+    cfg.halt_state_path
+        .clone()
+        .unwrap_or_else(|| append_path_suffix(&cfg.daily_loss_state_path, ".halt.json"))
+}
+
+pub(crate) fn resolve_hl_trading_account(
+    master_account: &str,
+    vault_address: Option<&str>,
+) -> (Option<String>, String) {
+    let master = master_account.trim().to_owned();
+    let vault = vault_address
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    let trading = vault.clone().unwrap_or_else(|| master.clone());
+    (vault, trading)
+}
+
+pub(crate) async fn retry_with_backoff<T, F, Fut>(
+    max_attempts: usize,
+    base_backoff_ms: u64,
+    mut op: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        match op().await {
+            Ok(val) => return Ok(val),
+            Err(_err) if attempt + 1 < attempts => {
+                let shift = u32::try_from(attempt.min(5)).unwrap_or(5);
+                let delay_ms = base_backoff_ms.saturating_mul(1_u64 << shift);
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("attempts >= 1 guarantees loop returns")
+}
+
+pub(crate) fn build_xyz_hedge_fill_record(
+    client_order_id: String,
+    xyz_delta: Decimal,
+    avg_price: Option<Decimal>,
+    limit_price: Decimal,
+    position_after: Decimal,
+    fee_rate: f64,
+) -> Option<HedgeFillRecord> {
+    if xyz_delta == Decimal::ZERO || client_order_id.is_empty() {
+        return None;
+    }
+    let side = if xyz_delta > Decimal::ZERO {
+        "buy"
+    } else {
+        "sell"
+    };
+    let size = xyz_delta
+        .abs()
+        .to_f64()
+        .filter(|v| v.is_finite() && *v > 0.0)?;
+    let (chosen_price, price_source) = match avg_price.filter(|p| *p > Decimal::ZERO) {
+        Some(fill_px) => (fill_px, "fill"),
+        None => (limit_price, "limit"),
+    };
+    let price = chosen_price
+        .to_f64()
+        .filter(|v| v.is_finite() && *v > 0.0)?;
+    let pos_after = position_after.to_f64().filter(|v| v.is_finite())?;
+    let fee = if fee_rate.is_finite() && fee_rate >= 0.0 {
+        size * price * fee_rate
+    } else {
+        0.0
+    };
+    Some(HedgeFillRecord {
+        venue: "hyperliquid_xyz",
+        client_order_id,
+        side,
+        size,
+        price,
+        price_source,
+        fee,
+        fee_source: "configured_rate",
+        position_after: pos_after,
+    })
+}
+
+/// Async CLI entrypoint for `arcus_xyz_basis`.
+pub async fn run_cli(args: &[String]) -> Result<()> {
+    let clock = SystemClock;
+    match parse_command(args)? {
+        Command::Check { config } => run_check(&config, &clock),
+        Command::ProbePublic {
+            samples,
+            arcus_symbol,
+            hl_dex,
+            hl_coin,
+        } => run_probe_public(samples, &arcus_symbol, &hl_dex, &hl_coin, &clock).await,
+        Command::Shadow {
+            config,
+            duration_secs,
+            env,
+        } => run_shadow(&config, duration_secs, env.as_deref(), &clock).await,
+        Command::CanaryPreflight { config, env_path } => {
+            preflight::run_canary_preflight(&config, &env_path, &clock).await
+        }
+        Command::CanaryLive { config, env_path } => {
+            run_canary_live(&config, &env_path, &clock).await
+        }
+        Command::ManualUnlock { config, reason } => run_manual_unlock(&config, &reason, &clock),
+    }
+}

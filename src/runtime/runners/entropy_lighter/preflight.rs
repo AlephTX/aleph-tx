@@ -1,0 +1,441 @@
+use super::venues::{
+    LighterAccountsResp, LiveHandles, fetch_lighter_book, fetch_lighter_market_detail,
+    parse_hl_market_position, parse_lighter_equity, parse_networks,
+    validate_lighter_core_env_and_l1_isolation,
+};
+use super::{ShmBookFeed, build_http_client, load_config, read_env_map};
+use crate::exchanges::hyperliquid::{
+    HyperliquidInfo, HyperliquidSigner, HyperliquidTrading, SharedNoncePool,
+    aggregate_multi_dex_equity,
+};
+use crate::exchanges::lighter::trading::{LighterCredentials, LighterTrading};
+use crate::execution::journal::ExecutionJournal;
+use crate::order_tracker::OrderTracker;
+use crate::runtime::app_harness::PreflightReport;
+use crate::strategy::basis_core::session_regime_at;
+use crate::strategy::kalman_basis::SessionRegime;
+use crate::strategy::sequential_basis::{
+    EntropyLighterConfig, SequentialLegConstraints, validate_entropy_market_preflight,
+    verified_venue_capabilities,
+};
+use aleph_domain::Clock;
+use anyhow::{Context, Result, ensure};
+use chrono::NaiveDate;
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use serde::Serialize;
+use serde_json::json;
+use std::path::Path;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct QuietDefectsPreflight {
+    pub session_bands_wired: bool,
+    pub timezone_rth_boundary_verified: bool,
+    pub notional_within_portfolio_cap: bool,
+    pub roundtrip_fee_gate_active: bool,
+}
+
+fn utc_epoch_ms(year: i32, month: u32, day: u32, hour: u32, min: u32) -> Option<u64> {
+    NaiveDate::from_ymd_opt(year, month, day)?
+        .and_hms_opt(hour, min, 0)
+        .and_then(|dt| u64::try_from(dt.and_utc().timestamp_millis()).ok())
+}
+
+pub(crate) fn verify_timezone_rth_boundaries() -> bool {
+    let cases = [
+        (2026, 1, 15, 14, 29, SessionRegime::PreMarket),
+        (2026, 1, 15, 14, 30, SessionRegime::UsRth),
+        (2026, 1, 15, 20, 59, SessionRegime::UsRth),
+        (2026, 1, 15, 21, 0, SessionRegime::PostMarket),
+        (2026, 7, 15, 13, 29, SessionRegime::PreMarket),
+        (2026, 7, 15, 13, 30, SessionRegime::UsRth),
+        (2026, 7, 15, 19, 59, SessionRegime::UsRth),
+        (2026, 7, 15, 20, 0, SessionRegime::PostMarket),
+        (2026, 7, 18, 15, 0, SessionRegime::OffHours),
+    ];
+    cases.into_iter().all(|(y, m, d, hh, mm, expected)| {
+        utc_epoch_ms(y, m, d, hh, mm).is_some_and(|ts| session_regime_at(ts) == expected)
+    })
+}
+
+pub fn evaluate_quiet_defects_preflight(cfg: &EntropyLighterConfig) -> QuietDefectsPreflight {
+    let core_cfg = cfg.to_basis_core_config();
+    let session_bands_wired = core_cfg.session_bands.is_some_and(|sb| {
+        sb.enabled == cfg.session_bands.enabled
+            && (sb.us_rth.entry_bp - cfg.session_bands.us_rth.entry_bp).abs() < 1e-12
+            && (sb.us_rth.exit_bp - cfg.session_bands.us_rth.exit_bp).abs() < 1e-12
+            && (sb.us_rth.max_entry_bp - cfg.session_bands.us_rth.max_entry_bp).abs() < 1e-12
+            && (sb.us_rth.slippage_bps - cfg.session_bands.us_rth.slippage_bps).abs() < 1e-12
+            && (sb.non_rth.entry_bp - cfg.session_bands.non_rth.entry_bp).abs() < 1e-12
+            && (sb.non_rth.exit_bp - cfg.session_bands.non_rth.exit_bp).abs() < 1e-12
+            && (sb.non_rth.max_entry_bp - cfg.session_bands.non_rth.max_entry_bp).abs() < 1e-12
+            && (sb.non_rth.slippage_bps - cfg.session_bands.non_rth.slippage_bps).abs() < 1e-12
+    });
+    let timezone_rth_boundary_verified = verify_timezone_rth_boundaries();
+    let notional_within_portfolio_cap = cfg.clip_usd.is_finite()
+        && cfg.max_notional_usd.is_finite()
+        && cfg.clip_usd <= cfg.max_notional_usd + 1e-9
+        && cfg
+            .portfolio_cap
+            .max_gross_notional_usd
+            .is_none_or(|cap| cap.is_finite() && cap > 0.0 && cfg.max_notional_usd <= cap + 1e-9);
+    let roundtrip_fee_gate_active = cfg.enforce_roundtrip_fee_gate
+        && cfg.fee_rebate_bps == 0.0
+        && cfg.total_roundtrip_fee_bps().is_finite()
+        && cfg.total_roundtrip_fee_bps() >= 0.0;
+
+    QuietDefectsPreflight {
+        session_bands_wired,
+        timezone_rth_boundary_verified,
+        notional_within_portfolio_cap,
+        roundtrip_fee_gate_active,
+    }
+}
+
+pub fn validate_canary_live(cfg: &EntropyLighterConfig) -> Result<QuietDefectsPreflight> {
+    cfg.validate_canary_live()?;
+    let preflight = evaluate_quiet_defects_preflight(cfg);
+    ensure!(
+        preflight.session_bands_wired,
+        "quiet-defects preflight failed: session_bands not wired to BasisCoreConfig"
+    );
+    ensure!(
+        preflight.timezone_rth_boundary_verified,
+        "quiet-defects preflight failed: timezone RTH/DST boundary check failed"
+    );
+    ensure!(
+        preflight.notional_within_portfolio_cap,
+        "quiet-defects preflight failed: clip_usd <= max_notional_usd <= portfolio_cap.max_gross_notional_usd violated"
+    );
+    ensure!(
+        preflight.roundtrip_fee_gate_active,
+        "quiet-defects preflight failed: roundtrip fee gate is not active"
+    );
+    Ok(preflight)
+}
+
+pub fn build_check_json(cfg: &EntropyLighterConfig) -> Result<serde_json::Value> {
+    let (lighter_cap, hl_cap) = verified_venue_capabilities()?;
+    let corp_guard = cfg.corporate_actions.build_static_guard(&cfg.hl_coin);
+    let quiet_defects = evaluate_quiet_defects_preflight(cfg);
+    Ok(json!({
+        "status": "Configuration OK",
+        "network": cfg.network,
+        "hl_dex": cfg.hl_dex,
+        "hl_coin": cfg.hl_coin,
+        "lighter_market_id": cfg.lighter_market_id,
+        "lighter_symbol": cfg.lighter_symbol,
+        "execution_mode": cfg.execution_mode,
+        "first_leg": cfg.first_leg,
+        "dynamic_leg_switching": cfg.dynamic_leg_switching,
+        "enforce_roundtrip_fee_gate": cfg.enforce_roundtrip_fee_gate,
+        "total_roundtrip_fee_bps": cfg.total_roundtrip_fee_bps(),
+        "fee_rebate_bps": cfg.fee_rebate_bps,
+        "dry_run": cfg.dry_run,
+        "live_enabled": cfg.live_enabled,
+        "clip_usd": cfg.clip_usd,
+        "max_notional_usd": cfg.max_notional_usd,
+        "canary_max_order_usd": cfg.canary_max_order_usd,
+        "canary_max_total_notional_usd": cfg.canary_max_total_notional_usd,
+        "max_worst_case_residual_notional_usd": cfg.max_worst_case_residual_notional_usd,
+        "orphan_unwind": cfg.orphan_unwind,
+        "session_bands": cfg.session_bands,
+        "lighter_capability_tier": format!("{}:{}", lighter_cap.venue_id, lighter_cap.tier),
+        "lighter_limits": {
+            "max_creates_per_min": lighter_cap.max_creates_per_min,
+            "max_cancels_per_min": lighter_cap.max_cancels_per_min,
+            "max_rest_requests_per_min": lighter_cap.max_rest_requests_per_min,
+        },
+        "hl_capability_tier": format!("{}:{}", hl_cap.venue_id, hl_cap.tier),
+        "require_hl_growth_mode": cfg.require_hl_growth_mode,
+        "max_hl_deployer_fee_scale": cfg.max_hl_deployer_fee_scale,
+        "require_isolated_lighter_address": cfg.require_isolated_lighter_address,
+        "kill_switch_path": cfg.kill_switch_path,
+        "shared_quota_dir": cfg.lighter_budget.shared_quota_dir,
+        "portfolio_cap": cfg.portfolio_cap,
+        "corporate_action_guard": corp_guard,
+        "session_bands_wired": quiet_defects.session_bands_wired,
+        "timezone_rth_boundary_verified": quiet_defects.timezone_rth_boundary_verified,
+        "notional_within_portfolio_cap": quiet_defects.notional_within_portfolio_cap,
+        "roundtrip_fee_gate_active": quiet_defects.roundtrip_fee_gate_active,
+    }))
+}
+
+pub fn run_check(config_path: &Path) -> Result<()> {
+    let cfg = load_config(config_path)?;
+    let payload = build_check_json(&cfg)?;
+    println!("{}", serde_json::to_string_pretty(&payload)?);
+    Ok(())
+}
+
+pub(crate) async fn run_preflight_checks<C: Clock>(
+    cfg: &EntropyLighterConfig,
+    env_path: &Path,
+    live: bool,
+    clock: &C,
+) -> Result<(LiveHandles, PreflightReport)> {
+    let mut report = PreflightReport::new(
+        "entropy_lighter",
+        cfg.network.clone(),
+        if live { "canary" } else { "preflight" },
+    );
+    if live {
+        let _ = validate_canary_live(cfg)?;
+    } else {
+        cfg.validate()?;
+    }
+    report.push("config", true, "validated");
+
+    ExecutionJournal::check_clean_restart(&cfg.journal_path)?;
+    report.push("journal", true, "clean restart");
+    let _ = verified_venue_capabilities()?;
+
+    let env_map = read_env_map(env_path)?;
+    let hl_master = env_map
+        .get("HYPERLIQUID_ACCOUNT_ADDRESS")
+        .filter(|s| !s.is_empty())
+        .context("missing HYPERLIQUID_ACCOUNT_ADDRESS")?
+        .clone();
+    let hl_account = env_map
+        .get("HYPERLIQUID_VAULT_ADDRESS")
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| hl_master.clone());
+    let hl_vault = env_map
+        .get("HYPERLIQUID_VAULT_ADDRESS")
+        .filter(|s| !s.trim().is_empty())
+        .cloned();
+    let hl_key_hex = env_map
+        .get("HYPERLIQUID_AGENT_PRIVATE_KEY")
+        .filter(|s| !s.is_empty())
+        .context("missing HYPERLIQUID_AGENT_PRIVATE_KEY")?;
+    let hl_signer = HyperliquidSigner::from_private_key(hl_key_hex)
+        .map_err(|_| anyhow::anyhow!("invalid HYPERLIQUID_AGENT_PRIVATE_KEY"))?;
+
+    let (lighter_creds, l1_isolation) =
+        validate_lighter_core_env_and_l1_isolation(cfg, &env_map, &hl_account)?;
+    let (hl_net, lighter_domain) = parse_networks(&cfg.network)?;
+
+    let hl_info = HyperliquidInfo::new(hl_net)?;
+    hl_info.validate_agent(&hl_signer, &hl_master).await?;
+    let _ = hl_info.warm_http().await;
+    let http = build_http_client()?;
+
+    let (hl_markets, lighter_detail, hl_open, core_state, dex_state, lt_acct_resp) = tokio::try_join!(
+        hl_info.perpetual_markets(Some(&cfg.hl_dex)),
+        fetch_lighter_market_detail(&http, lighter_domain.rest_url(), cfg.lighter_market_id),
+        hl_info.open_orders_for_dex(&hl_account, &cfg.hl_dex),
+        hl_info.account_state(&hl_account),
+        hl_info.account_state_for_dex(&hl_account, &cfg.hl_dex),
+        async {
+            let url = format!(
+                "{}/api/v1/account?by=index&value={}",
+                lighter_domain.rest_url(),
+                lighter_creds.account_index()
+            );
+            let resp: LighterAccountsResp = http
+                .get(url)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            Ok::<_, anyhow::Error>(resp)
+        }
+    )?;
+
+    let hl_market = hl_markets
+        .into_iter()
+        .find(|m| m.asset.name == cfg.hl_coin)
+        .with_context(|| format!("unknown Entropy market {}", cfg.hl_coin))?;
+    validate_entropy_market_preflight(&hl_market, cfg)?;
+
+    ensure!(
+        lighter_detail
+            .symbol
+            .eq_ignore_ascii_case(&cfg.lighter_symbol),
+        "Lighter Core market {} symbol is '{}', expected '{}'",
+        cfg.lighter_market_id,
+        lighter_detail.symbol,
+        cfg.lighter_symbol
+    );
+    ensure!(
+        hl_open.is_empty(),
+        "refusing startup with {} open orders on Entropy {}",
+        hl_open.len(),
+        cfg.hl_dex
+    );
+    let inv_entropy = parse_hl_market_position(&dex_state, &cfg.hl_coin)?;
+    ensure!(
+        inv_entropy.is_zero(),
+        "refusing startup with non-zero Entropy position {inv_entropy}"
+    );
+
+    ensure!(
+        lt_acct_resp.code == 200,
+        "Lighter Core /api/v1/account returned code {}",
+        lt_acct_resp.code
+    );
+    let lt_acct = lt_acct_resp
+        .accounts
+        .into_iter()
+        .find(|a| a.index == lighter_creds.account_index())
+        .context("Lighter Core account missing from /api/v1/account")?;
+    let inv_lighter: Decimal = lt_acct
+        .positions
+        .iter()
+        .find(|p| p.market_id == cfg.lighter_market_id)
+        .map(|p| -> Result<Decimal> {
+            ensure!(
+                p.symbol == lighter_detail.symbol,
+                "Lighter position symbol mismatch"
+            );
+            let sz: Decimal = p.position.parse()?;
+            Ok(sz * Decimal::from(p.sign))
+        })
+        .transpose()?
+        .unwrap_or(Decimal::ZERO);
+    ensure!(
+        inv_lighter.is_zero(),
+        "refusing startup with non-zero Lighter Core position {inv_lighter}"
+    );
+    report.push("flat_start", true, "zero open orders and positions");
+
+    let (e_book_res, l_book_res) = tokio::join!(
+        hl_info.l2_book(&cfg.hl_coin),
+        fetch_lighter_book(
+            &http,
+            lighter_domain.rest_url(),
+            cfg.lighter_market_id,
+            clock
+        ),
+    );
+    let _ = e_book_res.context("Entropy REST l2Book preflight failed")?;
+    let _ = l_book_res.context("Lighter Core REST orderBookOrders preflight failed")?;
+
+    let shm_verified = if cfg.shm_book_feed.enabled {
+        let mut shm = ShmBookFeed::open_required(cfg)?
+            .context("shm_book_feed.enabled = true but failed to open SHM")?;
+        let now_ms = clock.now_unix_ms();
+        ensure!(
+            shm.read_books(cfg, now_ms).is_some(),
+            "shm_book_feed enabled but SHM snapshots are missing, stale, or lack feeder_receipt_ms"
+        );
+        true
+    } else {
+        false
+    };
+    report.push("feeds", true, format!("shm_verified={shm_verified}"));
+
+    let hl_equity = aggregate_multi_dex_equity(&core_state, &[(&cfg.hl_dex, &dex_state)])?;
+    let hl_equity_usd = hl_equity
+        .to_f64()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .context("non-positive Entropy/HL equity")?;
+    let lighter_equity_usd = parse_lighter_equity(&lt_acct)?;
+    if cfg.lighter_entry_fee_bps == 0.0 && cfg.lighter_exit_fee_bps == 0.0 {
+        ensure!(
+            lt_acct.account_type == Some(0),
+            "Lighter Core account_type={:?} is not Standard (0); 0/0 bps fees and 40/40/60 limits require Standard",
+            lt_acct.account_type
+        );
+    }
+    let lighter_account_type = lt_acct.account_type;
+    let lighter_transaction_time = lt_acct.transaction_time;
+
+    let constraints = SequentialLegConstraints::from_markets(
+        &hl_market.asset,
+        lighter_detail.size_decimals,
+        lighter_detail.price_decimals,
+    )?;
+    let hl_trading = HyperliquidTrading::with_shared_nonce(
+        hl_info.clone(),
+        hl_signer,
+        hl_vault,
+        SharedNoncePool::default(),
+    )?;
+
+    let lighter_tracker = Arc::new(OrderTracker::new());
+    lighter_tracker.force_sync_position(0.0);
+
+    let lighter_trading = if live {
+        let lt_creds_live = LighterCredentials::from_env(|k| env_map.get(k).cloned())?;
+        let mut lt = LighterTrading::with_credentials(cfg.lighter_market_id, lt_creds_live).await?;
+        lt.validate_symbol(&cfg.lighter_symbol)?;
+        lt.set_order_tracker(Arc::clone(&lighter_tracker));
+        Some(lt)
+    } else {
+        None
+    };
+
+    Ok((
+        LiveHandles {
+            cfg: cfg.clone(),
+            hl_account,
+            hl_info,
+            hl_trading,
+            hl_market,
+            lighter_domain,
+            lighter_detail,
+            lighter_creds,
+            lighter_trading,
+            lighter_tracker,
+            http,
+            constraints,
+            l1_isolation,
+            hl_equity_usd,
+            lighter_equity_usd,
+            lighter_account_type,
+            lighter_transaction_time,
+            shm_verified,
+        },
+        report,
+    ))
+}
+
+pub async fn run_canary_preflight<C: Clock>(
+    config_path: &Path,
+    env_path: &Path,
+    clock: &C,
+) -> Result<()> {
+    let cfg = load_config(config_path)?;
+    let (handles, report) = run_preflight_checks(&cfg, env_path, false, clock).await?;
+    let quiet_defects = evaluate_quiet_defects_preflight(&cfg);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "preflight": "OK",
+            "report": report.summary_line(),
+            "journal_clean": true,
+            "network": cfg.network,
+            "dry_run": cfg.dry_run,
+            "live_enabled": cfg.live_enabled,
+            "session_bands_wired": quiet_defects.session_bands_wired,
+            "timezone_rth_boundary_verified": quiet_defects.timezone_rth_boundary_verified,
+            "notional_within_portfolio_cap": quiet_defects.notional_within_portfolio_cap,
+            "roundtrip_fee_gate_active": quiet_defects.roundtrip_fee_gate_active,
+            "entropy": {
+                "coin": handles.hl_market.asset.name,
+                "asset_id": handles.hl_market.asset_id,
+                "growth_mode": handles.hl_market.asset.growth_mode,
+                "deployer_fee_scale": handles.hl_market.asset.deployer_fee_scale,
+                "equity_usd": handles.hl_equity_usd,
+            },
+            "lighter_core": {
+                "domain": format!("{:?}", handles.lighter_domain),
+                "account_index": handles.lighter_creds.account_index(),
+                "account_type": handles.lighter_account_type,
+                "transaction_time": handles.lighter_transaction_time,
+                "market_id": handles.lighter_detail.market_id,
+                "symbol": handles.lighter_detail.symbol,
+                "equity_usd": handles.lighter_equity_usd,
+                "l1_address_isolated": handles.l1_isolation.isolated,
+                "l1_isolation_warning": handles.l1_isolation.warning,
+            },
+            "shm_verified": handles.shm_verified,
+            "feeds_verified": true,
+        }))?
+    );
+    Ok(())
+}
