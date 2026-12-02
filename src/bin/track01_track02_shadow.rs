@@ -1258,7 +1258,7 @@ mode = "passive_inventory_cycle"
         let t0 = 1_795_564_800_000_u64; // Wednesday 00:00 UTC (overnight_asia)
         let t1 = t0 + 1_200;
         let t_rth = t0 + 14 * 3_600_000;
-        let lines = vec![
+        let lines = [
             format!(
                 r#"{{"kind":"track3_ref","symbol_id":1006,"exchange_id":7,"now_ms":{t0},"bid":99.99,"ask":100.01}}"#
             ),
@@ -1379,7 +1379,7 @@ mode = "passive_inventory_cycle"
         assert_eq!(check["declared_end_ms"], end_ms);
         assert_eq!(check["terminal_drain_ms"], 1000);
 
-        let lines = vec![
+        let lines = [
             format!(
                 r#"{{"kind":"track3_bbo","symbol_id":1006,"now_ms":{t0},"bid":99.98,"ask":100.02,"bid_sz":10.0,"ask_sz":10.0,"recv_ms":{t0}}}"#
             ),

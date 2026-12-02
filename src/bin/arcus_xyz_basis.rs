@@ -7491,21 +7491,16 @@ mod tests {
         // (including positive venue source clock lead <= max_venue_clock_skew_ms).
         arc_norm.feeder_receipt_ms = Some(now_ms);
         hl_norm.feeder_receipt_ms = Some(now_ms);
-        let (arc, hl, rx_ms) = convert_normalized_shm_pair(
-            &cfg,
-            &cfg.hl_coin,
-            now_ms,
-            arc_norm.clone(),
-            hl_norm.clone(),
-        )
-        .expect("explicit independent feeder receipt clock should decode");
+        let (arc, hl, rx_ms) =
+            convert_normalized_shm_pair(&cfg, &cfg.hl_coin, now_ms, arc_norm, hl_norm)
+                .expect("explicit independent feeder receipt clock should decode");
         assert_eq!(rx_ms, now_ms);
         assert_eq!(arc.bid_px, Decimal::from(100));
         assert_eq!(hl.bids.len(), 2);
         assert_eq!(hl.asks.len(), 2);
 
-        let mut arc_skew = arc_norm.clone();
-        let mut hl_skew = hl_norm.clone();
+        let mut arc_skew = arc_norm;
+        let mut hl_skew = hl_norm;
         arc_skew.source_ms = now_ms + 50;
         hl_skew.source_ms = now_ms + 50;
         arc_skew.feeder_receipt_ms = Some(now_ms);

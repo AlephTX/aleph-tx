@@ -58,8 +58,7 @@ fn inventory_ladder_requires_the_net_edge_gate_on_replay_entry() {
         panic!("invalid policy must fail before reading the tape");
     });
     let error = run_maker_first(&cfg, events, &registry)
-        .err()
-        .expect("ladder without an edge gate must be rejected");
+        .expect_err("ladder without an edge gate must be rejected");
     assert_eq!(
         error.to_string(),
         "inventory_ladder requires require_net_edge = true"
@@ -96,8 +95,7 @@ fn entry_edge_persistence_requires_the_net_edge_gate_on_replay_entry() {
         panic!("invalid persistence policy must fail before reading the tape");
     });
     let error = run_maker_first(&cfg, events, &registry)
-        .err()
-        .expect("persistence without require_net_edge must be rejected");
+        .expect_err("persistence without require_net_edge must be rejected");
     assert_eq!(
         error.to_string(),
         "entry_edge_persistence requires require_net_edge = true"

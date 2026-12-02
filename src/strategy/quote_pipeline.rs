@@ -1379,7 +1379,7 @@ mod tests {
 
         // Legacy DTO missing `converged` must fail closed at both construction and swap,
         // preserving any previously loaded converged table.
-        let valid_json = serde_json::to_value(&synth_microprice()).unwrap();
+        let valid_json = serde_json::to_value(synth_microprice()).unwrap();
         let mut legacy_json = valid_json.clone();
         legacy_json.as_object_mut().unwrap().remove("converged");
         let legacy: MarkovMicropriceTable = serde_json::from_value(legacy_json).unwrap();

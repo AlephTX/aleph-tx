@@ -1131,8 +1131,10 @@ mod tests {
 
     #[test]
     fn passive_touch_before_hazard_ioc_avoids_taker_fee_until_catastrophe_or_timeout() {
-        let mut invalid = HybridExitConfig::default();
-        invalid.catastrophe_ioc_unrealized_pnl_bps = Some(-2.0); // not strictly < -2.5 early_hazard
+        let invalid = HybridExitConfig {
+            catastrophe_ioc_unrealized_pnl_bps: Some(-2.0), // not strictly < -2.5 early_hazard
+            ..Default::default()
+        };
         assert!(invalid.validate().is_err());
 
         let mild_adverse = base_input(1_002_500, 5.0, 99.96, -1.5); // -4 bp unrealized, -1.5 bp mom

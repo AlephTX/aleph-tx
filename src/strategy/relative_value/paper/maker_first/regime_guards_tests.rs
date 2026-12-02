@@ -344,7 +344,7 @@ fn kalman_basis_gates_opening_cancels_resting_on_regime_shift_and_triggers_time_
             equity_session,
             leg_oracles,
             ..
-        } = pair_book(&sell_replay.config, at, maker_mid, 1000.0)
+        } = pair_book(sell_replay.config, at, maker_mid, 1000.0)
         {
             sell_replay.set_books(books, at).unwrap();
             sell_replay.observe_kalman_basis(at, reference, equity_session, leg_oracles);
@@ -363,7 +363,7 @@ fn kalman_basis_gates_opening_cancels_resting_on_regime_shift_and_triggers_time_
         equity_session,
         leg_oracles,
         ..
-    } = pair_book(&sell_replay.config, disloc_at, neg_maker_mid, 1000.0)
+    } = pair_book(sell_replay.config, disloc_at, neg_maker_mid, 1000.0)
     {
         sell_replay.set_books(books, disloc_at).unwrap();
         sell_replay.observe_kalman_basis(disloc_at, reference, equity_session, leg_oracles);
@@ -392,7 +392,7 @@ fn kalman_basis_gates_opening_cancels_resting_on_regime_shift_and_triggers_time_
             equity_session,
             leg_oracles,
             ..
-        } = pair_book(&buy_replay.config, at, maker_mid, 1000.0)
+        } = pair_book(buy_replay.config, at, maker_mid, 1000.0)
         {
             buy_replay.set_books(books, at).unwrap();
             buy_replay.observe_kalman_basis(at, reference, equity_session, leg_oracles);
@@ -412,7 +412,7 @@ fn kalman_basis_gates_opening_cancels_resting_on_regime_shift_and_triggers_time_
         equity_session,
         leg_oracles,
         ..
-    } = pair_book(&buy_replay.config, disloc_at, neg_maker_mid, 1000.0)
+    } = pair_book(buy_replay.config, disloc_at, neg_maker_mid, 1000.0)
     {
         buy_replay.set_books(books, disloc_at).unwrap();
         buy_replay.observe_kalman_basis(disloc_at, reference, equity_session, leg_oracles);
@@ -436,7 +436,7 @@ fn kalman_basis_gates_opening_cancels_resting_on_regime_shift_and_triggers_time_
         equity_session,
         leg_oracles,
         ..
-    } = pair_book(&buy_replay.config, act_at, neg_maker_mid, 1000.0)
+    } = pair_book(buy_replay.config, act_at, neg_maker_mid, 1000.0)
     {
         buy_replay.set_books(books, act_at).unwrap();
         buy_replay.observe_kalman_basis(act_at, reference, equity_session, leg_oracles);
@@ -463,7 +463,7 @@ fn kalman_basis_gates_opening_cancels_resting_on_regime_shift_and_triggers_time_
             equity_session,
             leg_oracles,
             ..
-        } = pair_book(&buy_replay.config, trend_at, maker_mid, 1000.0)
+        } = pair_book(buy_replay.config, trend_at, maker_mid, 1000.0)
         {
             buy_replay.set_books(books, trend_at).unwrap();
             buy_replay.observe_kalman_basis(trend_at, reference, equity_session, leg_oracles);

@@ -813,7 +813,7 @@ mod tests {
             let x = step as f64 / 100.0;
             let share = model.cancel_share_ratio(x);
             let sym = model.cancel_share_ratio(1.0 - x);
-            assert!(share >= 0.0 && share <= 1.0);
+            assert!((0.0..=1.0).contains(&share));
             assert!(share > prev, "LogProb share must be strictly increasing");
             assert!((share + sym - 1.0).abs() < 1e-12);
             prev = share;

@@ -9830,9 +9830,11 @@ mod tests {
         let dir = test_dir("oms_p1_conflict");
         let jpath = dir.join("j.ndjson");
         let mut journal = ExecutionJournal::open_and_check_restart(&jpath).unwrap();
-        let mut cfg = ArcusRhTurnoverConfig::default();
-        cfg.entry_edge_bps = -1.0;
-        cfg.fx_drag_bps = 0.0;
+        let cfg = ArcusRhTurnoverConfig {
+            entry_edge_bps: -1.0,
+            fx_drag_bps: 0.0,
+            ..Default::default()
+        };
         let mut engine = ArcusRhTurnoverEngine::new_live(cfg).unwrap();
         let mut oms = ArcusMakerOms::new();
         let mut budget =

@@ -2857,11 +2857,13 @@ mod tests {
 
     #[test]
     fn estimate_leg_fee_usd_matches_entry_exit_config() {
-        let mut cfg = EntropyLighterConfig::default();
-        cfg.entropy_entry_fee_bps = 0.90;
-        cfg.entropy_exit_fee_bps = 0.30;
-        cfg.lighter_entry_fee_bps = 0.0;
-        cfg.lighter_exit_fee_bps = 1.5;
+        let cfg = EntropyLighterConfig {
+            entropy_entry_fee_bps: 0.90,
+            entropy_exit_fee_bps: 0.30,
+            lighter_entry_fee_bps: 0.0,
+            lighter_exit_fee_bps: 1.5,
+            ..Default::default()
+        };
 
         let e_entry = estimate_leg_fee_usd(&cfg, SequentialLeg::Entropy, false, d("10"), d("100"));
         let e_exit = estimate_leg_fee_usd(&cfg, SequentialLeg::Entropy, true, d("10"), d("100"));
@@ -2908,8 +2910,10 @@ mod tests {
         assert_eq!(check_kill_switch(Some(&ks_file)), Some(ks_file.clone()));
         let _ = fs::remove_dir_all(&tmp_dir);
 
-        let mut cfg = EntropyLighterConfig::default();
-        cfg.kill_switch_path = Some(PathBuf::from(""));
+        let mut cfg = EntropyLighterConfig {
+            kill_switch_path: Some(PathBuf::from("")),
+            ..Default::default()
+        };
         assert!(cfg.validate().is_err());
         cfg.kill_switch_path = Some(PathBuf::from("state/KILL_SWITCH"));
         assert!(cfg.validate().is_ok());
