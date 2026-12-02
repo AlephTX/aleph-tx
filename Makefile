@@ -4,7 +4,7 @@
 
 .PHONY: help build build-rust build-feeder test test-rust test-go check fmt-check benchmark clean status clean-shm
 .PHONY: trade
-.PHONY: dashboard-install dashboard-build dashboard-check dashboard-dev test-python test-research
+.PHONY: dashboard-install dashboard-build dashboard-check dashboard-dev test-python test-research check-repo-hygiene
 .PHONY: lighter-up lighter-down lighter-logs
 
 # Configuration
@@ -75,6 +75,9 @@ test-python:
 
 test-research:
 	python3 -m unittest discover -s scripts -p 'test_*.py'
+
+check-repo-hygiene:
+	python3 -S scripts/check_repo_hygiene.py
 
 # Dashboard SPA (Vite + React). Built locally; install.sh ships dashboard/dist.
 dashboard-install:
@@ -195,9 +198,18 @@ define exchange_down
 			rm -f $$pid_file; \
 		fi; \
 	done
-	@# Kill Feeder
+	@# Graceful feeder shutdown (SIGTERM + up to 10s drain, then SIGKILL fallback)
 	@if [ -f $(PID_DIR)/feeder-$(1).pid ]; then \
-		kill -9 $$(cat $(PID_DIR)/feeder-$(1).pid) 2>/dev/null || true; \
+		fpid=$$(cat $(PID_DIR)/feeder-$(1).pid); \
+		kill -TERM $$fpid 2>/dev/null || true; \
+		for i in $$(seq 1 50); do \
+			if ! kill -0 $$fpid 2>/dev/null; then break; fi; \
+			sleep 0.2; \
+		done; \
+		if kill -0 $$fpid 2>/dev/null; then \
+			echo "⚠️ Feeder PID $$fpid did not exit within 10s; sending SIGKILL"; \
+			kill -9 $$fpid 2>/dev/null || true; \
+		fi; \
 		rm -f $(PID_DIR)/feeder-$(1).pid; \
 	fi
 	@echo "$(GREEN)✅ $(1) clean stop complete$(NC)"

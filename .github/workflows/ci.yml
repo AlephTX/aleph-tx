@@ -11,7 +11,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
@@ -26,5 +26,22 @@ jobs:
           rustup default 1.100.0
       - run: make fmt-check
       - run: make check
+      - run: cargo clippy --locked --features research-replay --all-targets -- -D warnings
+      - run: make check-repo-hygiene
       - run: make test
+      - run: make test-python
       - run: make build
+
+  dashboard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - run: make dashboard-build

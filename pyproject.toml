@@ -1,0 +1,33 @@
+[project]
+name = "alephtx-research"
+version = "0.1.0"
+description = "AlephTX offline research, verification hooks, and oasis monitor tooling"
+requires-python = ">=3.11"
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+include = [
+  ".claude/hooks/*.py",
+  "scripts/aleph_sealed_eval_gateway.py",
+  "scripts/check_repo_hygiene.py",
+  "scripts/quant_research_runner.py",
+  "scripts/track02_same_event_parity_harness.py",
+  "scripts/test_claude_hooks.py",
+  "scripts/test_check_repo_hygiene.py",
+  "scripts/test_quant_research_runner.py",
+  "scripts/test_track02_same_event_parity_harness.py",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "I"]
+
+[tool.pyright]
+pythonVersion = "3.11"
+include = [
+  ".claude/hooks",
+  "scripts/aleph_sealed_eval_gateway.py",
+  "scripts/check_repo_hygiene.py",
+  "scripts/quant_research_runner.py",
+  "scripts/track02_same_event_parity_harness.py",
+]
