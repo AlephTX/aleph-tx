@@ -199,6 +199,45 @@ class QuantTearsheetTest(unittest.TestCase):
         self.assertIsNotNone(two_win["statistics"]["hac"])
         self.assertIsNone(two_win["statistics"]["bootstrap"])
 
+    def test_nested_v5b_suites_extraction_and_cost_scan(self) -> None:
+        nested_v5b = {
+            "suites": {
+                "canary_combined_cap1000": {
+                    "sequential_10_310": {
+                        "by_window_eq_usd": {"w35": 2.0, "w36": 2.2, "w37": 1.8, "w38": 3.0, "w39": 2.5},
+                    },
+                    "sequential_310_310_feed250": {
+                        "windows": 5,
+                        "traded_notional_usd": 100_000.0,
+                        "breakeven_extra_bps": 0.90,
+                        "by_window_eq_usd": {"w35": 1.5, "w36": 2.0, "w37": 1.5, "w38": 2.5, "w39": 1.5},
+                        "by_symbol": {
+                            "trade_xyz_x_lighter:MU": {"symbol": "MU", "net_eq_usd": 4.5},
+                            "trade_xyz_x_lighter:NVDA": {"symbol": "NVDA", "net_eq_usd": 4.5},
+                        },
+                        "cost_scan": {
+                            "+0.00bp": {"extra_bps_total_side": 0.0, "net_eq_usd": 9.0},
+                            "+0.25bp": {"extra_bps_total_side": 0.25, "net_eq_usd": 6.5},
+                        },
+                    },
+                }
+            }
+        }
+        ts = generate_tearsheet(
+            nested_v5b,
+            suite="canary_combined_cap1000",
+            arm="sequential_310_310_feed250",
+            initial_capital=1000.0,
+        )
+        self.assertEqual(ts["track_badge"]["track_id"], "track02")
+        self.assertEqual(ts["window_count"], 5)
+        self.assertAlmostEqual(ts["risk"]["total_pnl_usd"], 9.0)
+        self.assertAlmostEqual(ts["cost_breakeven"]["breakeven_extra_bps"], 0.90)
+        self.assertIsNotNone(ts["statistics"]["dsr"])
+        html_out = render_tearsheet_html(ts)
+        self.assertIn("TRACK 02", html_out)
+        self.assertNotIn("https://", html_out)
+
 
 if __name__ == "__main__":
     unittest.main()

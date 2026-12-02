@@ -33,6 +33,7 @@ from audit_multiple_testing_overfitting import (  # noqa: E402
     series_moments,
     stationary_block_bootstrap,
 )
+from quant_breaker_suite import unwrap_v5b_suite  # noqa: E402
 
 COST_SWEEP_BPS: tuple[float, ...] = (0.0, 0.25, 0.50, 1.00)
 
@@ -96,6 +97,8 @@ def resolve_track_badge(payload: Any, track_override: str | None = None) -> dict
             elif (
                 "v5b" in suite
                 or "basis" in schema
+                or "suites" in payload
+                or "by_window_eq_usd" in payload
                 or "portfolio_net_cash_usd" in payload
                 or (
                     isinstance(payload.get("windows"), list)
@@ -121,13 +124,16 @@ def _extract_tearsheet_inputs(
     payload: Any,
     *,
     arm: str | None = None,
+    suite: str | None = None,
 ) -> dict[str, Any]:
     """Normalize generic, v5b-style, and Track 03 JSON into windows, trials, regimes, and notional."""
+    unwrapped, suite_siblings, resolved_arm = unwrap_v5b_suite(payload, suite=suite, arm=arm)
+    payload = unwrapped
     windows: list[dict[str, Any]] = []
     trials: dict[str, list[float]] = {}
     symbol_nets: dict[str, float] = defaultdict(float)
     embedded_markouts: dict[str, Any] | None = None
-    selected_arm = arm
+    selected_arm = arm or resolved_arm
 
     if isinstance(payload, list):
         for idx, item in enumerate(payload):
@@ -274,6 +280,30 @@ def _extract_tearsheet_inputs(
                     if s_name and s_net is not None:
                         symbol_nets[str(s_name)] += s_net
 
+    # 2b. v5b per-arm `by_window_eq_usd` map + sibling trials
+    if not windows and isinstance(payload.get("by_window_eq_usd"), Mapping):
+        for win_id in sorted(payload["by_window_eq_usd"].keys()):
+            net = _finite_float(payload["by_window_eq_usd"][win_id])
+            if net is not None:
+                windows.append({"window_id": str(win_id), "net_cash_usd": net})
+        if not trials and isinstance(suite_siblings, Mapping):
+            sibling_arms = {
+                str(a_name): a_obj["by_window_eq_usd"]
+                for a_name, a_obj in sorted(suite_siblings.items())
+                if isinstance(a_obj, Mapping) and isinstance(a_obj.get("by_window_eq_usd"), Mapping)
+            }
+            if len(sibling_arms) >= 2:
+                first_wins = sorted(next(iter(sibling_arms.values())).keys())
+                common_wins = [w for w in first_wins if all(w in s for s in sibling_arms.values())]
+                if len(common_wins) >= 3:
+                    cand_trials: dict[str, list[float]] = {}
+                    for a_name, w_map in sibling_arms.items():
+                        vals = [_finite_float(w_map[w]) for w in common_wins]
+                        if all(v is not None for v in vals):
+                            cand_trials[a_name] = [float(v) for v in vals if v is not None]
+                    if len(cand_trials) >= 2:
+                        trials = cand_trials
+
     # 3. Single PortfolioBasisReplayReport or `score_zero_reward_maker` single-window report
     if not windows and "portfolio_net_cash_usd" in payload:
         net = _finite_float(payload["portfolio_net_cash_usd"])
@@ -311,22 +341,22 @@ def _extract_tearsheet_inputs(
             trials = cand_trials
 
     # Top-level symbol nets fallback
-    if not symbol_nets and "symbols" in payload:
-        top_syms = payload["symbols"]
-        if isinstance(top_syms, Mapping):
-            for s_name, s_val in top_syms.items():
+    raw_top_syms = payload.get("symbols") if "symbols" in payload else payload.get("by_symbol")
+    if not symbol_nets and raw_top_syms is not None:
+        if isinstance(raw_top_syms, Mapping):
+            for s_name, s_val in raw_top_syms.items():
                 s_net = _finite_float(s_val) if not isinstance(s_val, Mapping) else _first_finite(
-                    s_val, ("net_cash_usd", "net_usd", "mtm_net_usd", "net")
+                    s_val, ("net_cash_usd", "net_usd", "net_eq_usd", "mtm_net_usd", "net")
                 )
                 if s_net is not None:
                     symbol_nets[str(s_name)] += s_net
-        elif isinstance(top_syms, list):
-            for s_obj in top_syms:
+        elif isinstance(raw_top_syms, list):
+            for s_obj in raw_top_syms:
                 if not isinstance(s_obj, Mapping):
                     continue
                 s_name = s_obj.get("symbol")
                 rep = s_obj.get("report") if isinstance(s_obj.get("report"), Mapping) else s_obj
-                s_net = _first_finite(rep, ("net_cash_usd", "net_usd", "mtm_net_usd", "net"))
+                s_net = _first_finite(rep, ("net_cash_usd", "net_usd", "net_eq_usd", "mtm_net_usd", "net"))
                 if s_name and s_net is not None:
                     symbol_nets[str(s_name)] += s_net
 
@@ -345,7 +375,7 @@ def _extract_tearsheet_inputs(
         "symbol_nets": dict(symbol_nets),
         "selected_arm": selected_arm,
         "explicit_notional": explicit_notional,
-        "explicit_cost_sweep": payload.get("overhead_bps_on_gross") or payload.get("cost_sweep"),
+        "explicit_cost_sweep": payload.get("overhead_bps_on_gross") or payload.get("cost_sweep") or payload.get("cost_scan"),
         "explicit_breakeven_bps": explicit_breakeven,
         "per_regime": payload.get("per_regime") or payload.get("regime_split"),
         "embedded_markouts": embedded_markouts or payload.get("markout") or payload.get("markouts"),
@@ -436,16 +466,25 @@ def _summarize_cost_breakeven(
         }
 
     if isinstance(explicit_sweep, Mapping):
-        for k in sorted(explicit_sweep.keys(), key=lambda x: _finite_float(x, 0.0) or 0.0):
-            obj = explicit_sweep[k]
-            bps = _finite_float(k)
-            if isinstance(obj, Mapping) and bps is not None:
-                rows.append({
-                    "extra_bps": bps,
-                    "extra_cost_usd": None,
-                    "net_cash_usd": _finite_float(obj.get("net_cash")),
-                    "cost_per_million_usd": _first_finite(obj, ("cost_per_million_gross", "cost_per_million_maker")),
-                })
+        parsed_rows: list[tuple[float, dict[str, Any]]] = []
+        for k, obj in explicit_sweep.items():
+            if not isinstance(obj, Mapping):
+                continue
+            bps = _finite_float(obj.get("extra_bps_total_side"))
+            if bps is None:
+                cleaned = str(k).strip().lower().removeprefix("+").removesuffix("bps").removesuffix("bp")
+                bps = _finite_float(cleaned)
+            if bps is not None:
+                parsed_rows.append((
+                    bps,
+                    {
+                        "extra_bps": bps,
+                        "extra_cost_usd": None,
+                        "net_cash_usd": _first_finite(obj, ("net_cash", "net_eq_usd", "net_cash_usd", "net_usd")),
+                        "cost_per_million_usd": _first_finite(obj, ("cost_per_million_gross", "cost_per_million_maker")),
+                    },
+                ))
+        rows.extend(r for _, r in sorted(parsed_rows, key=lambda pair: pair[0]))
     return {
         "total_traded_notional_usd": total_notional_usd,
         "breakeven_extra_bps": explicit_breakeven,
@@ -557,6 +596,7 @@ def generate_tearsheet(
     breaker_payload: Any = None,
     track: str | None = None,
     arm: str | None = None,
+    suite: str | None = None,
     initial_capital: float = 500.0,
     hac_max_lag: int | None = None,
     bootstrap_block_len: float = 4.0,
@@ -564,7 +604,7 @@ def generate_tearsheet(
     bootstrap_seed: int = 42,
 ) -> dict[str, Any]:
     """Generate structured institutional tearsheet dictionary from 10h window results."""
-    extracted = _extract_tearsheet_inputs(payload, arm=arm)
+    extracted = _extract_tearsheet_inputs(payload, arm=arm, suite=suite)
     windows: list[dict[str, Any]] = extracted["windows"]
     if not windows:
         raise ValueError("no valid window PnL observations found in input payload")
@@ -1003,6 +1043,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--output-json", type=Path, default=None, help="Explicit tearsheet.json path")
     parser.add_argument("--output-html", type=Path, default=None, help="Explicit tearsheet.html path")
     parser.add_argument("--track", type=str, default=None, help="Explicit track badge (track01|track02|track03)")
+    parser.add_argument("--suite", type=str, default=None, help="Optional suite selector for nested v5b JSON")
     parser.add_argument("--arm", type=str, default=None, help="Optional arm name for multi-arm JSON")
     parser.add_argument("--initial-capital", type=float, default=500.0)
     parser.add_argument("--hac-max-lag", type=int, default=None)
@@ -1021,6 +1062,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         breaker_payload=breaker_payload,
         track=args.track,
         arm=args.arm,
+        suite=args.suite,
         initial_capital=args.initial_capital,
         hac_max_lag=args.hac_max_lag,
         bootstrap_block_len=args.bootstrap_block_len,

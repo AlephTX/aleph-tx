@@ -82,16 +82,66 @@ def _first_finite(mapping: Mapping[str, Any], keys: Sequence[str], default: floa
     return default
 
 
+def unwrap_v5b_suite(
+    payload: Any,
+    *,
+    suite: str | None = None,
+    arm: str | None = None,
+) -> tuple[Any, Mapping[str, Any] | None, str | None]:
+    """Unwrap v5b nested `suites -> <suite> -> <arm>` payloads if present."""
+    if not (isinstance(payload, Mapping) and isinstance(payload.get("suites"), Mapping) and payload["suites"]):
+        return payload, None, arm
+
+    suites = payload["suites"]
+    if suite is not None:
+        if suite not in suites or not isinstance(suites[suite], Mapping):
+            raise ValueError(f"unknown v5b suite {suite!r}; available={sorted(suites.keys())}")
+        suite_name = suite
+    elif arm is not None:
+        matching = [
+            s_name for s_name in sorted(suites.keys())
+            if isinstance(suites[s_name], Mapping) and arm in suites[s_name]
+        ]
+        suite_name = matching[0] if matching else sorted(suites.keys())[0]
+    else:
+        suite_name = sorted(suites.keys())[0]
+
+    suite_dict = suites[suite_name]
+    if not isinstance(suite_dict, Mapping) or not suite_dict:
+        raise ValueError(f"v5b suite {suite_name!r} has no mapping arms")
+
+    mapping_arms = [k for k in sorted(suite_dict.keys()) if isinstance(suite_dict[k], Mapping)]
+    if not mapping_arms:
+        raise ValueError(f"v5b suite {suite_name!r} contains no arm objects")
+
+    if arm is not None:
+        if arm not in suite_dict or not isinstance(suite_dict[arm], Mapping):
+            raise ValueError(f"unknown v5b arm {arm!r} in suite {suite_name!r}; available={mapping_arms}")
+        arm_name = arm
+    elif "sequential_310_310_feed250" in suite_dict and isinstance(suite_dict["sequential_310_310_feed250"], Mapping):
+        arm_name = "sequential_310_310_feed250"
+    elif "sequential_310_310" in suite_dict and isinstance(suite_dict["sequential_310_310"], Mapping):
+        arm_name = "sequential_310_310"
+    else:
+        arm_name = mapping_arms[0]
+
+    return suite_dict[arm_name], suite_dict, arm_name
+
+
 def _extract_windows_and_symbols(
     payload: Any,
     *,
     arm: str | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, float], float | None]:
-    """Normalize generic, v5b-style, and Track 03 inputs into windows, symbol nets, and notional."""
+    suite: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, float], float | None, float | None]:
+    """Normalize generic, v5b-style, and Track 03 inputs into windows, symbol nets, notional, and arm drawdown."""
+    unwrapped, _, _ = unwrap_v5b_suite(payload, suite=suite, arm=arm)
+    payload = unwrapped
     windows: list[dict[str, Any]] = []
     symbol_nets: dict[str, float] = defaultdict(float)
     has_symbol_data = False
     explicit_notional: float | None = None
+    explicit_max_drawdown: float | None = None
 
     if isinstance(payload, list):
         for idx, item in enumerate(payload):
@@ -118,7 +168,7 @@ def _extract_windows_and_symbols(
                     "max_drawdown_usd": dd,
                     "peak_margin_utilization": m_util,
                 })
-        return windows, dict(symbol_nets) if has_symbol_data else {}, explicit_notional
+        return windows, dict(symbol_nets) if has_symbol_data else {}, explicit_notional, explicit_max_drawdown
 
     if not isinstance(payload, Mapping):
         raise ValueError("input payload must be a JSON object or list")
@@ -208,6 +258,13 @@ def _extract_windows_and_symbols(
                         symbol_nets[str(s_name)] += s_net
                         has_symbol_data = True
 
+    # 2b. v5b per-arm `by_window_eq_usd` map (e.g. {"w35": ..., "w36": ...})
+    if not windows and isinstance(payload.get("by_window_eq_usd"), Mapping):
+        for win_id in sorted(payload["by_window_eq_usd"].keys()):
+            net = _finite_float(payload["by_window_eq_usd"][win_id])
+            if net is not None:
+                windows.append({"window_id": str(win_id), "net_cash_usd": net})
+
     # 3. Single PortfolioBasisReplayReport / flat window fallback
     if not windows and "portfolio_net_cash_usd" in payload:
         net = _finite_float(payload["portfolio_net_cash_usd"])
@@ -225,25 +282,25 @@ def _extract_windows_and_symbols(
                 windows.append({"window_id": f"W{idx + 1:02d}", "net_cash_usd": f})
 
     # Top-level symbols override/supplement when window-level symbols were not present
-    if not has_symbol_data and "symbols" in payload:
-        top_syms = payload["symbols"]
-        if isinstance(top_syms, Mapping):
-            for s_name, s_val in top_syms.items():
+    raw_top_syms = payload.get("symbols") if "symbols" in payload else payload.get("by_symbol")
+    if not has_symbol_data and raw_top_syms is not None:
+        if isinstance(raw_top_syms, Mapping):
+            for s_name, s_val in raw_top_syms.items():
                 if isinstance(s_val, Mapping):
                     rep = s_val.get("report") if isinstance(s_val.get("report"), Mapping) else s_val
-                    s_net = _first_finite(rep, ("net_cash_usd", "net_usd", "mtm_net_usd", "net", "pnl_usd"))
+                    s_net = _first_finite(rep, ("net_cash_usd", "net_usd", "net_eq_usd", "mtm_net_usd", "net", "pnl_usd"))
                 else:
                     s_net = _finite_float(s_val)
                 if s_net is not None:
                     symbol_nets[str(s_name)] += s_net
                     has_symbol_data = True
-        elif isinstance(top_syms, list):
-            for s_obj in top_syms:
+        elif isinstance(raw_top_syms, list):
+            for s_obj in raw_top_syms:
                 if not isinstance(s_obj, Mapping):
                     continue
                 s_name = s_obj.get("symbol")
                 rep = s_obj.get("report") if isinstance(s_obj.get("report"), Mapping) else s_obj
-                s_net = _first_finite(rep, ("net_cash_usd", "net_usd", "mtm_net_usd", "net", "pnl_usd"))
+                s_net = _first_finite(rep, ("net_cash_usd", "net_usd", "net_eq_usd", "mtm_net_usd", "net", "pnl_usd"))
                 if s_name and s_net is not None:
                     symbol_nets[str(s_name)] += s_net
                     has_symbol_data = True
@@ -252,7 +309,11 @@ def _extract_windows_and_symbols(
         payload,
         ("total_traded_notional_usd", "portfolio_traded_notional_usd", "traded_notional_usd", "gross_turnover"),
     )
-    return windows, (dict(symbol_nets) if has_symbol_data else {}), explicit_notional
+    explicit_max_drawdown = _first_finite(
+        payload,
+        ("max_window_drawdown_usd", "max_portfolio_drawdown_usd", "max_drawdown_usd"),
+    )
+    return windows, (dict(symbol_nets) if has_symbol_data else {}), explicit_notional, explicit_max_drawdown
 
 
 def attack_loso_concentration(
@@ -490,6 +551,8 @@ def attack_param_neighborhood(
 def attack_worst_window(
     windows: Sequence[Mapping[str, Any]],
     thresholds: BreakerThresholds,
+    *,
+    explicit_max_drawdown_usd: float | None = None,
 ) -> dict[str, Any]:
     """Attack 3: Worst single 10h window survival & drawdown check."""
     if not windows:
@@ -514,7 +577,7 @@ def attack_worst_window(
         if w.get("max_drawdown_usd") is not None
     ]
     max_intrawin_dd = max((dd for _, dd in reported_dds), default=0.0)
-    eff_max_dd = max(float(risk["max_drawdown_usd"]), max_intrawin_dd)
+    eff_max_dd = max(float(risk["max_drawdown_usd"]), max_intrawin_dd, explicit_max_drawdown_usd or 0.0)
 
     max_loss_limit = thresholds.resolved_max_window_loss()
     max_dd_limit = thresholds.resolved_max_drawdown()
@@ -551,11 +614,14 @@ def attack_worst_window(
                 "limit": thresholds.max_margin_utilization,
             })
 
-    if float(risk["max_drawdown_usd"]) > max_dd_limit:
+    if float(risk["max_drawdown_usd"]) > max_dd_limit or (
+        explicit_max_drawdown_usd is not None and explicit_max_drawdown_usd > max_dd_limit
+    ):
         counterexamples.append({
             "type": "curve_drawdown_breach",
             "curve_max_drawdown_usd": risk["max_drawdown_usd"],
             "curve_max_drawdown_pct": risk["max_drawdown_pct"],
+            "reported_max_window_drawdown_usd": explicit_max_drawdown_usd,
             "limit_usd": max_dd_limit,
         })
 
@@ -573,7 +639,9 @@ def attack_worst_window(
             "worst_window_net_usd": worst_net,
             "curve_max_drawdown_usd": risk["max_drawdown_usd"],
             "curve_max_drawdown_pct": risk["max_drawdown_pct"],
-            "max_intrawindow_drawdown_usd": max_intrawin_dd if reported_dds else None,
+            "max_intrawindow_drawdown_usd": (
+                max_intrawin_dd if reported_dds else explicit_max_drawdown_usd
+            ),
             "effective_max_drawdown_usd": eff_max_dd,
             "longest_underwater_windows": risk["longest_underwater_windows"],
             "max_single_window_loss_limit_usd": max_loss_limit,
@@ -643,6 +711,17 @@ def attack_cost_breakeven_sweep(
     }
 
 
+def _cohort_net_usd(cohort: Mapping[str, Any]) -> float | None:
+    net = _first_finite(
+        cohort,
+        ("net_cash_usd", "portfolio_net_cash_usd", "terminal_net_equity_delta_usd", "net_eq_usd", "net_usd", "net"),
+    )
+    if net is None and (isinstance(cohort.get("windows"), list) or isinstance(cohort.get("by_window_eq_usd"), Mapping)):
+        w, _, _, _ = _extract_windows_and_symbols(cohort)
+        net = math.fsum(x["net_cash_usd"] for x in w) if w else None
+    return net
+
+
 def _extract_latency_pair(
     raw_cohorts: Any,
     fallback_baseline_net: float | None,
@@ -658,11 +737,19 @@ def _extract_latency_pair(
             if isinstance(b, Mapping) and isinstance(d, Mapping):
                 return dict(b, label=str(b.get("label") or "10/310")), dict(d, label=str(d.get("label") or "310/310_feed250"))
         # Could be single degraded cohort passed via --degraded
-        if any(k in raw_cohorts for k in ("net_cash_usd", "portfolio_net_cash_usd", "windows", "net_usd")):
-            deg_net = _first_finite(raw_cohorts, ("net_cash_usd", "portfolio_net_cash_usd", "net_usd", "net"))
-            if deg_net is None and isinstance(raw_cohorts.get("windows"), list):
-                w, _, _ = _extract_windows_and_symbols(raw_cohorts)
-                deg_net = math.fsum(x["net_cash_usd"] for x in w) if w else None
+        if any(
+            k in raw_cohorts
+            for k in (
+                "net_cash_usd",
+                "portfolio_net_cash_usd",
+                "windows",
+                "by_window_eq_usd",
+                "net_usd",
+                "terminal_net_equity_delta_usd",
+                "net_eq_usd",
+            )
+        ):
+            deg_net = _cohort_net_usd(raw_cohorts)
             if deg_net is not None and fallback_baseline_net is not None:
                 base = {"label": "10/310", "net_cash_usd": fallback_baseline_net}
                 deg = dict(raw_cohorts)
@@ -671,10 +758,7 @@ def _extract_latency_pair(
                 return base, deg
         for k, v in raw_cohorts.items():
             if isinstance(v, Mapping):
-                net = _first_finite(v, ("net_cash_usd", "portfolio_net_cash_usd", "net_usd", "net"))
-                if net is None and isinstance(v.get("windows"), list):
-                    w, _, _ = _extract_windows_and_symbols(v)
-                    net = math.fsum(x["net_cash_usd"] for x in w) if w else None
+                net = _cohort_net_usd(v)
                 if net is not None:
                     item = dict(v)
                     item["label"] = str(v.get("label") or k)
@@ -684,7 +768,7 @@ def _extract_latency_pair(
         for idx, v in enumerate(raw_cohorts):
             if not isinstance(v, Mapping):
                 continue
-            net = _first_finite(v, ("net_cash_usd", "portfolio_net_cash_usd", "net_usd", "net"))
+            net = _cohort_net_usd(v)
             if net is not None:
                 item = dict(v)
                 item["label"] = str(v.get("label") or f"cohort_{idx + 1}")
@@ -695,8 +779,19 @@ def _extract_latency_pair(
         return None, None
 
     by_label = {e["label"].lower(): e for e in entries}
-    base = by_label.get("10/310") or by_label.get("baseline") or entries[0]
-    deg = by_label.get("310/310_feed250") or by_label.get("degraded") or by_label.get("stressed") or entries[-1]
+    base = (
+        by_label.get("10/310")
+        or by_label.get("sequential_10_310")
+        or by_label.get("baseline")
+        or entries[0]
+    )
+    deg = (
+        by_label.get("310/310_feed250")
+        or by_label.get("sequential_310_310_feed250")
+        or by_label.get("degraded")
+        or by_label.get("stressed")
+        or entries[-1]
+    )
     return base, deg
 
 
@@ -810,11 +905,17 @@ def run_breaker_suite(
     param_neighborhood: Any = None,
     latency_cohorts: Any = None,
     arm: str | None = None,
+    suite: str | None = None,
     thresholds: BreakerThresholds | None = None,
 ) -> dict[str, Any]:
     """Run all 5 adversarial Breaker attacks deterministically and return full verdict JSON."""
     cfg = thresholds or BreakerThresholds()
-    windows, symbol_nets, explicit_notional = _extract_windows_and_symbols(payload, arm=arm)
+    unwrapped, suite_siblings, _ = unwrap_v5b_suite(payload, suite=suite, arm=arm)
+    windows, symbol_nets, explicit_notional, explicit_max_drawdown = _extract_windows_and_symbols(
+        payload,
+        arm=arm,
+        suite=suite,
+    )
 
     total_net_usd = math.fsum(w["net_cash_usd"] for w in windows) if windows else (
         math.fsum(symbol_nets.values()) if symbol_nets else None
@@ -824,28 +925,35 @@ def run_breaker_suite(
 
     raw_neighbors = param_neighborhood
     raw_latency = latency_cohorts
-    if isinstance(payload, Mapping):
+    if isinstance(unwrapped, Mapping):
         if raw_neighbors is None:
-            raw_neighbors = payload.get("param_neighborhood") or payload.get("neighbors")
+            raw_neighbors = unwrapped.get("param_neighborhood") or unwrapped.get("neighbors")
         if raw_latency is None:
-            raw_latency = payload.get("latency_cohorts") or payload.get("degraded_cohort")
+            raw_latency = unwrapped.get("latency_cohorts") or unwrapped.get("degraded_cohort")
+    if raw_latency is None and suite_siblings is not None:
+        mapping_siblings = {k: v for k, v in suite_siblings.items() if isinstance(v, Mapping)}
+        if len(mapping_siblings) >= 2:
+            raw_latency = mapping_siblings
 
     a1 = attack_loso_concentration(symbol_nets, cfg)
     a2 = attack_param_neighborhood(raw_neighbors, total_net_usd, cfg)
-    a3 = attack_worst_window(windows, cfg)
+    a3 = attack_worst_window(windows, cfg, explicit_max_drawdown_usd=explicit_max_drawdown)
     a4 = attack_cost_breakeven_sweep(total_net_usd, total_notional, cfg)
     a5 = attack_latency_degradation(raw_latency, total_net_usd, cfg)
 
     attacks = [a1, a2, a3, a4, a5]
     killed_attacks = [a["attack"] for a in attacks if a["status"] == "BREAKER_KILLED"]
     not_evaluated = [a["attack"] for a in attacks if a["status"] == "NOT_EVALUATED"]
+    attacks_passed = sum(1 for a in attacks if a["status"] == "SURVIVED")
     counterexamples = [
         {"attack": a["attack"], **ce}
         for a in attacks
         for ce in a.get("counterexamples", [])
     ]
+    if attacks_passed == 0 and not killed_attacks:
+        counterexamples.append({"attack": "suite_preflight", "reason": "zero_attacks_evaluated"})
 
-    verdict = "BREAKER_KILLED" if killed_attacks else "SURVIVED"
+    verdict = "BREAKER_KILLED" if (killed_attacks or attacks_passed == 0) else "SURVIVED"
     return {
         "schema": "alephtx_quant_breaker_report_v1",
         "verdict": verdict,
@@ -858,7 +966,7 @@ def run_breaker_suite(
             "total_traded_notional_usd": total_notional,
             "windows": len(windows),
             "symbols": len(symbol_nets),
-            "attacks_passed": sum(1 for a in attacks if a["status"] == "SURVIVED"),
+            "attacks_passed": attacks_passed,
             "attacks_killed": len(killed_attacks),
             "attacks_not_evaluated": len(not_evaluated),
         },
@@ -874,7 +982,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--param-grid", type=Path, default=None, help="Optional parameter neighborhood JSON")
     parser.add_argument("--degraded", type=Path, default=None, help="Optional latency / 429 degraded cohort JSON")
     parser.add_argument("--output", type=Path, default=None, help="Output path for breaker_report.json")
-    parser.add_argument("--arm", type=str, default=None, help="Optional arm selector for multi-arm Track 03 JSON")
+    parser.add_argument("--suite", type=str, default=None, help="Optional suite selector for nested v5b JSON")
+    parser.add_argument("--arm", type=str, default=None, help="Optional arm selector for multi-arm JSON")
     parser.add_argument("--initial-capital", type=float, default=500.0)
     parser.add_argument("--max-symbol-share", type=float, default=0.50)
     parser.add_argument("--min-neighbor-survival", type=float, default=0.75)
@@ -900,6 +1009,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         param_neighborhood=param_payload,
         latency_cohorts=degraded_payload,
         arm=args.arm,
+        suite=args.suite,
         thresholds=thresholds,
     )
     text = json.dumps(report, indent=2, sort_keys=True, allow_nan=False)

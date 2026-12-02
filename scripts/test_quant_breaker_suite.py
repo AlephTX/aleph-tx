@@ -185,6 +185,57 @@ class QuantBreakerSuiteTest(unittest.TestCase):
             self.assertEqual(proc_kill.returncode, 1)
             self.assertEqual(json.loads(proc_kill.stdout)["verdict"], "BREAKER_KILLED")
 
+    def test_nested_v5b_suites_and_zero_evaluated_fail_closed(self) -> None:
+        empty_res = run_breaker_suite({}, thresholds=BreakerThresholds(strict=False))
+        self.assertEqual(empty_res["verdict"], "BREAKER_KILLED")
+        self.assertEqual(empty_res["summary"]["attacks_passed"], 0)
+        self.assertIn("zero_attacks_evaluated", {c.get("reason") for c in empty_res["counterexamples"]})
+
+        nested_v5b = {
+            "suites": {
+                "canary_combined_cap1000": {
+                    "sequential_10_310": {
+                        "windows": 5,
+                        "traded_notional_usd": 120_000.0,
+                        "max_window_drawdown_usd": 4.0,
+                        "total_entries_filled": 200,
+                        "total_single_leg_orphans": 1,
+                        "by_window_eq_usd": {"w35": 2.0, "w36": 2.5, "w37": 2.0, "w38": 3.0, "w39": 2.5},
+                        "by_symbol": {
+                            "trade_xyz_x_lighter:MU": {"symbol": "MU", "net_eq_usd": 4.0},
+                            "trade_xyz_x_lighter:NVDA": {"symbol": "NVDA", "net_eq_usd": 4.0},
+                            "trade_xyz_x_lighter:AAPL": {"symbol": "AAPL", "net_eq_usd": 4.0},
+                        },
+                    },
+                    "sequential_310_310_feed250": {
+                        "windows": 5,
+                        "traded_notional_usd": 120_000.0,
+                        "max_window_drawdown_usd": 5.0,
+                        "total_entries_filled": 200,
+                        "total_single_leg_orphans": 2,
+                        "by_window_eq_usd": {"w35": 1.5, "w36": 2.0, "w37": 1.8, "w38": 2.5, "w39": 2.2},
+                        "by_symbol": {
+                            "trade_xyz_x_lighter:MU": {"symbol": "MU", "net_eq_usd": 3.4},
+                            "trade_xyz_x_lighter:NVDA": {"symbol": "NVDA", "net_eq_usd": 3.3},
+                            "trade_xyz_x_lighter:AAPL": {"symbol": "AAPL", "net_eq_usd": 3.3},
+                        },
+                    },
+                }
+            }
+        }
+        res = run_breaker_suite(
+            nested_v5b,
+            suite="canary_combined_cap1000",
+            arm="sequential_310_310_feed250",
+            thresholds=BreakerThresholds(initial_capital_usd=1000.0, strict=False),
+        )
+        self.assertEqual(res["verdict"], "SURVIVED")
+        self.assertEqual(res["summary"]["windows"], 5)
+        self.assertEqual(res["summary"]["symbols"], 3)
+        self.assertEqual(res["summary"]["attacks_passed"], 4)
+        self.assertEqual(res["not_evaluated_attacks"], ["attack_2_param_neighborhood"])
+        self.assertAlmostEqual(res["summary"]["total_net_usd"], 10.0)
+
 
 if __name__ == "__main__":
     unittest.main()
