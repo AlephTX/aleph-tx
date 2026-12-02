@@ -2,6 +2,7 @@
 name = "aleph-domain"
 version = "0.1.0"
 edition = "2024"
+publish = false
 description = "Core domain identifiers, fixed-point newtypes, deterministic clocks, and lock-free latency histograms"
 
 [dependencies]

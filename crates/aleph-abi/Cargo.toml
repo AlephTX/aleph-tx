@@ -2,6 +2,7 @@
 name = "aleph-abi"
 version = "0.1.0"
 edition = "2024"
+publish = false
 description = "C-ABI shared memory wire schemas and compile-time layout assertions for AlephTX"
 
 [lints]

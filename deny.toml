@@ -1,5 +1,5 @@
 # cargo-deny configuration for offline license, ban, and source verification.
-# Run: cargo deny check --offline licenses bans sources
+# Run: cargo deny check licenses bans sources
 
 [graph]
 all-features = true
@@ -28,6 +28,7 @@ ignore = true
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 
 [sources]

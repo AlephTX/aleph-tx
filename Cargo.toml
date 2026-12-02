@@ -16,6 +16,7 @@ dbg_macro = "deny"
 name = "aleph-tx"
 version = "0.1.0"
 edition = "2024"
+publish = false
 description = "Institutional-grade quantitative trading system"
 
 [features]
