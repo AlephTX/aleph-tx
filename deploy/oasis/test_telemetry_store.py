@@ -1,10 +1,15 @@
 """Unit tests for telemetry_store. Run: python3 -m unittest discover deploy/oasis"""
 
+from __future__ import annotations
+
 import json
+import re
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
+import telemetry_store
 from telemetry_store import TelemetryStore, apply_fill
 
 
@@ -89,7 +94,9 @@ class StoreTest(unittest.TestCase):
         with self.file.open("a") as handle:
             handle.write('_ms":5,"kind":"stream_lost"}\n')
         self.assertEqual(self.store.ingest(), 1)
-        self.assertEqual(self.store.latest_session()["stream_lost"], 1)
+        latest = self.store.latest_session()
+        assert latest is not None
+        self.assertEqual(latest["stream_lost"], 1)
 
     def test_pnl_series_is_cumulative(self):
         self.write({"type": "session", "ts_ms": 0, "symbol": "ETH"},
@@ -131,7 +138,9 @@ class StoreTest(unittest.TestCase):
         replacement.replace(self.file)
         self.write({"type": "order", "ts_ms": 3, "kind": "stream_lost"})
         self.store.ingest()
-        self.assertEqual(self.store.latest_session()["stream_lost"], 2)
+        latest = self.store.latest_session()
+        assert latest is not None
+        self.assertEqual(latest["stream_lost"], 2)
 
     def test_integer_identifiers_are_not_rounded_through_float(self):
         first = 2**53
@@ -142,7 +151,9 @@ class StoreTest(unittest.TestCase):
         self.assertEqual({r["trade_id"] for r in self.store.fills()}, {first, first + 1})
         self.assertEqual({r["client_order_id"] for r in self.store.orders("all")},
                          {first, first + 1})
-        self.assertAlmostEqual(self.store.latest_session()["realized"], 1.0)
+        latest = self.store.latest_session()
+        assert latest is not None
+        self.assertAlmostEqual(latest["realized"], 1.0)
 
     def test_late_create_does_not_reopen_a_canceled_order(self):
         self.write({"type": "session", "ts_ms": 1},
@@ -181,10 +192,12 @@ class StoreTest(unittest.TestCase):
         self.assertIsNone(summary["windows"]["today"]["net_pnl"])
 
     def test_hedge_fills_track_a_separate_leg_and_dedupe_by_cloid(self):
-        hedge = lambda ts, side, price, size, cloid: {
-            "type": "hedge_fill", "ts_ms": ts, "venue": "hyperliquid", "client_order_id": cloid,
-            "side": side, "size": size, "price": price, "price_source": "fill",
-            "fee": price * size * 4.5e-4, "position_after": 0.0}
+        def hedge(ts, side, price, size, cloid):
+            return {
+                "type": "hedge_fill", "ts_ms": ts, "venue": "hyperliquid", "client_order_id": cloid,
+                "side": side, "size": size, "price": price, "price_source": "fill",
+                "fee": price * size * 4.5e-4, "position_after": 0.0,
+            }
         self.write({"type": "session", "ts_ms": 1000, "exchange": "lighter", "symbol": "ETH"},
                    fill(1100, "buy", 2000.0, 0.1, 0.0, 601),
                    hedge(1200, "sell", 2001.0, 0.1, "0xa"),
@@ -241,7 +254,16 @@ class StoreTest(unittest.TestCase):
         finally:
             store.db.close()
 
-    def hedge(self, ts, side, price, size, cloid, price_source="fill", fee_source="configured_rate"):
+    def hedge(
+        self,
+        ts,
+        side,
+        price,
+        size,
+        cloid,
+        price_source: str | None = "fill",
+        fee_source: str | None = "configured_rate",
+    ):
         record = {"type": "hedge_fill", "ts_ms": ts, "venue": "hyperliquid",
                   "client_order_id": cloid, "side": side, "size": size, "price": price,
                   "fee": price * size * 4.5e-4, "position_after": 0.0}
@@ -522,7 +544,8 @@ class StoreTest(unittest.TestCase):
         ]
         for (sampled, feed, stopped), expected in cases:
             with self.subTest(sampled=sampled, feed=feed, stopped=stopped):
-                self.tearDown(); self.setUp()
+                self.tearDown()
+                self.setUp()
                 records = [{"type": "session", "ts_ms": 1000, "exchange": "lighter", "symbol": "ETH"},
                            fill(1100, "buy", 2000.0, 0.1, 0.0, 811),
                            {"type": "snapshot", "ts_ms": 1200, "mid": 2005.0,
@@ -706,6 +729,7 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
 
     def test_monitor_markets_reads_binance_lighter_hyperliquid_shm_slots(self):
         import os
+
         import monitor
 
         self.assertIn(("Binance", "ETH", 6, 1002), monitor.MARKETS)
@@ -724,17 +748,21 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
                 packed = monitor.BBO.pack(4, 1, 6, 1002, now_ns - 25_000_000, 2500.0, 12.5, 2500.1, 8.0)
                 os.pwrite(fd, packed, offset)
                 quote = monitor.read_quote(fd, 6, 1002, now_ns)
+                assert quote is not None
                 self.assertEqual(quote["state"], "live")
                 self.assertEqual(quote["age_ms"], 25)
                 self.assertAlmostEqual(quote["bid"], 2500.0)
                 self.assertAlmostEqual(quote["ask"], 2500.1)
 
                 # Write valid Arcus NVDA (exchange=7, symbol=1003) and TradeXYZ NVDA (exchange=10, symbol=1003)
-                for exch_id, bid_px, ask_px in ((7, 145.10, 145.15), (8, 2501.0, 2501.2), (9, 145.00, 145.10), (10, 145.05, 145.12)):
+                samples = ((7, 145.10, 145.15), (8, 2501.0, 2501.2), (9, 145.00, 145.10), (10, 145.05, 145.12))
+                for exch_id, bid_px, ask_px in samples:
                     sym_id = 1002 if exch_id == 8 else 1003
                     slot_off = monitor.NUM_SYMBOLS * 8 + (sym_id * monitor.NUM_EXCHANGES + exch_id) * monitor.BBO.size
-                    os.pwrite(fd, monitor.BBO.pack(2, 1, exch_id, sym_id, now_ns - 10_000_000, bid_px, 5.0, ask_px, 6.0), slot_off)
+                    msg = monitor.BBO.pack(2, 1, exch_id, sym_id, now_ns - 10_000_000, bid_px, 5.0, ask_px, 6.0)
+                    os.pwrite(fd, msg, slot_off)
                     q = monitor.read_quote(fd, exch_id, sym_id, now_ns)
+                    assert q is not None
                     self.assertEqual(q["state"], "live")
                     self.assertAlmostEqual(q["bid"], bid_px)
 
@@ -766,7 +794,10 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
                     'feeder_symbols = { SOL = "SOL-USD" }\n',
                     encoding="utf-8",
                 )
-                sol_rows = {(v, s): opt for v, s, _, _, opt in monitor.configured_markets(sol_cfg)}
+                sol_rows: dict[tuple[str, str], bool] = {
+                    (str(v), str(s)): bool(opt)
+                    for v, s, _, _, opt in monitor.configured_markets(sol_cfg)
+                }
                 self.assertIs(sol_rows[("Lighter", "SOL")], False)
                 self.assertIs(sol_rows[("Binance", "SOL")], False)
                 self.assertIs(sol_rows[("Lighter", "NVDA")], True)
@@ -812,6 +843,7 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
 
     def test_prune_telemetry_dir_enforces_age_max_bytes_and_active_grace(self):
         import os
+
         from telemetry_store import prune_telemetry_dir
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -841,6 +873,7 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
 
     def test_monitor_multivenue_parsers_accounts_and_disk_status(self):
         import unittest.mock
+
         import monitor
 
         hl_addr = "0x1111111111111111111111111111111111111111"
@@ -869,10 +902,15 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
         def fake_request(url, body=None):
             if "api.rh.lighter.xyz" in url:
                 return {"code": 200, "accounts": [{"index": 43, "positions": [
-                    {"symbol": "ETH", "position": "0.5", "sign": -1, "avg_entry_price": "3000", "unrealized_pnl": "12.5"}
+                    {"symbol": "ETH", "position": "0.5", "sign": -1,
+                     "avg_entry_price": "3000", "unrealized_pnl": "12.5"}
                 ]}]}
             if "api.hyperliquid.xyz" in url:
-                return {"assetPositions": [{"position": {"coin": f"{body['dex']}:ANT", "szi": "-10", "entryPx": "88.5", "unrealizedPnl": "3.2"}}]}
+                assert body is not None
+                coin = f"{body['dex']}:ANT"
+                return {"assetPositions": [{"position": {
+                    "coin": coin, "szi": "-10", "entryPx": "88.5", "unrealizedPnl": "3.2"
+                }}]}
             if "api.arcus.xyz" in url:
                 return {"positions": {"88": {"marketId": 88, "marketDisplayName": "ANT-USD", "size": "10"}}}
             if "bulk.trade" in url:
@@ -895,11 +933,12 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
             self.assertEqual(bulk_rows[0]["symbol"], "NVDA-USD")
 
         disk = monitor.disk_status(("/",))
-        self.assertIsNotNone(disk)
+        assert disk is not None
         self.assertGreater(disk["total_gib"], 0.0)
 
     def test_sync_monitor_env_extracts_public_ids_and_preserves_operational_keys(self):
         import os
+
         import sync_monitor_env
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -948,12 +987,17 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
             self.assertIn("ALEPH_MONITOR_ARCUS_ADDRESS=0x2222222222222222222222222222222222222222", rendered)
             self.assertIn("ALEPH_MONITOR_ARCUS_INDEX=2", rendered)
             self.assertIn("ALEPH_MONITOR_BULK_PUBKEY=FuueqefENiGEW6uMqZQgmwjzgpnb85EgUcZa5Em4PQh7", rendered)
-            for forbidden in ("ab" * 8, "cd" * 8, "ef" * 8, "12" * 8, "syntheticbase58token", "nevercopy", "PRIVATE", "SECRET"):
+            forbidden_items = (
+                "ab" * 8, "cd" * 8, "ef" * 8, "12" * 8,
+                "syntheticbase58token", "nevercopy", "PRIVATE", "SECRET",
+            )
+            for forbidden in forbidden_items:
                 self.assertNotIn(forbidden, rendered)
 
     def test_sync_monitor_env_dry_run_redacts_tokens_and_webhooks(self):
         import subprocess
         import sys
+
         import sync_monitor_env
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1019,6 +1063,7 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
         import os
         import subprocess
         import sys
+
         from telemetry_store import prune_telemetry_dir
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1028,11 +1073,11 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
             old_ts = now_secs - 10 * 86_400
 
             pending = root / "pending.jsonl"
-            pending.write_text(
-                json.dumps({"type": "session", "ts_ms": 1_000, "exchange": "lighter", "symbol": "ETH", "account": 1}) + "\n"
-                + json.dumps(fill(2_000, "buy", 2000.0, 0.2, 0.0, 501, fee_source="explicit_zero")) + "\n",
-                encoding="utf-8",
+            session_line = json.dumps(
+                {"type": "session", "ts_ms": 1_000, "exchange": "lighter", "symbol": "ETH", "account": 1}
             )
+            fill_line = json.dumps(fill(2_000, "buy", 2000.0, 0.2, 0.0, 501, fee_source="explicit_zero"))
+            pending.write_text(session_line + "\n" + fill_line + "\n", encoding="utf-8")
             os.utime(pending, (old_ts, old_ts))
 
             # Direct offset guard refuses to delete an uningested expired file.
@@ -1081,6 +1126,215 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
         self.assertEqual(monitor.parse_retention_days("nan"), 14.0)
         self.assertEqual(monitor.parse_retention_days("-3"), 14.0)
         self.assertEqual(monitor.parse_retention_days(""), 14.0)
+
+
+class ExpandOnlyMigrationAndDeployTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.file = self.dir / "s1.jsonl"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, *records):
+        with self.file.open("a", encoding="utf-8") as handle:
+            for record in records:
+                handle.write(json.dumps(record) + "\n")
+
+    def test_expand_only_ddl_and_migrations_forbid_drop_or_rename(self):
+        ddl_blocks = [telemetry_store.SCHEMA]
+        migration_groups = (
+            telemetry_store.SESSION_MIGRATIONS,
+            telemetry_store.SNAPSHOT_MIGRATIONS,
+            telemetry_store.MARK_MIGRATIONS,
+            telemetry_store.DAILY_LOSS_MIGRATIONS,
+            telemetry_store.GUARD_MIGRATIONS,
+            telemetry_store.HEDGE_FILL_MIGRATIONS,
+            telemetry_store.FILL_MIGRATIONS,
+        )
+        for group in migration_groups:
+            for name, col_ddl in group:
+                ddl_blocks.append(f"{name} {col_ddl}")
+        for block in ddl_blocks:
+            self.assertIsNone(re.search(r"\b(DROP|RENAME)\b", block, re.IGNORECASE), block)
+        store_src = Path(telemetry_store.__file__).read_text(encoding="utf-8")
+        # TelemetryStore.__init__ and schema definitions must only expand tables, never drop/rename.
+        init_src = store_src.split("def __init__", 1)[1].split("def ingest", 1)[0]
+        self.assertIsNone(re.search(r"\b(DROP|RENAME)\b", init_src, re.IGNORECASE))
+
+    def test_expand_only_lossless_upgrade_from_legacy_v1_schema(self):
+        path = self.dir / "legacy_v1.sqlite3"
+        db = sqlite3.connect(path)
+        db.executescript(
+            """
+            CREATE TABLE ingest_offsets (file TEXT PRIMARY KEY, inode INTEGER NOT NULL, offset INTEGER NOT NULL);
+            CREATE TABLE ingest_records (
+                session_id TEXT NOT NULL, offset INTEGER NOT NULL, PRIMARY KEY (session_id, offset)
+            ) WITHOUT ROWID;
+            CREATE TABLE sessions (
+                session_id TEXT PRIMARY KEY, network TEXT, exchange TEXT, symbol TEXT,
+                market_id INTEGER, account INTEGER, hedge_account TEXT,
+                started_ms INTEGER, last_ms INTEGER, stopped_ms INTEGER,
+                position REAL NOT NULL DEFAULT 0, avg_cost REAL NOT NULL DEFAULT 0,
+                realized REAL NOT NULL DEFAULT 0, fees REAL NOT NULL DEFAULT 0,
+                volume REAL NOT NULL DEFAULT 0, fills INTEGER NOT NULL DEFAULT 0,
+                buy_volume REAL NOT NULL DEFAULT 0, sell_volume REAL NOT NULL DEFAULT 0,
+                stream_lost INTEGER NOT NULL DEFAULT 0, rejected INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE fills (
+                session_id TEXT NOT NULL, offset INTEGER NOT NULL, ts_ms INTEGER NOT NULL,
+                exchange_ts_ns INTEGER, client_order_id INTEGER, side TEXT NOT NULL,
+                price REAL NOT NULL, size REAL NOT NULL, notional REAL NOT NULL,
+                fee REAL NOT NULL, trade_id INTEGER NOT NULL, realized_delta REAL NOT NULL,
+                position_after REAL NOT NULL, avg_cost_after REAL NOT NULL,
+                net_pnl_after REAL NOT NULL, PRIMARY KEY (session_id, offset)
+            );
+            CREATE TABLE hedge_fills (
+                session_id TEXT NOT NULL, offset INTEGER NOT NULL, ts_ms INTEGER NOT NULL,
+                venue TEXT NOT NULL, client_order_id TEXT NOT NULL, side TEXT NOT NULL,
+                price REAL NOT NULL, price_source TEXT, size REAL NOT NULL, notional REAL NOT NULL,
+                fee REAL NOT NULL, realized_delta REAL NOT NULL, position_after REAL NOT NULL,
+                PRIMARY KEY (session_id, offset)
+            );
+            CREATE TABLE snapshots (
+                session_id TEXT NOT NULL, ts_ms INTEGER NOT NULL, equity REAL,
+                session_start_equity REAL, available_balance REAL, margin_usage REAL,
+                exchange_position REAL, quote_position REAL, confirmed_position REAL,
+                pending_exposure REAL, worst_case_long REAL, worst_case_short REAL,
+                mid REAL, spread_bps REAL, adverse_selection REAL, trade_cash_flow REAL,
+                total_fees REAL, fill_count INTEGER, orders_placed INTEGER,
+                orders_rejected INTEGER, active_orders INTEGER, dropped INTEGER,
+                PRIMARY KEY (session_id, ts_ms)
+            );
+            """
+        )
+        db.execute(
+            "INSERT INTO sessions (session_id, network, exchange, symbol, started_ms, last_ms, position, fills)"
+            " VALUES ('v1_sess', 'Mainnet', 'lighter', 'ETH', 1000, 1200, 0.1, 1)"
+        )
+        db.execute(
+            "INSERT INTO fills (session_id, offset, ts_ms, client_order_id, side, price, size, notional,"
+            " fee, trade_id, realized_delta, position_after, avg_cost_after, net_pnl_after)"
+            " VALUES ('v1_sess', 0, 1100, 1, 'buy', 2000.0, 0.1, 200.0, 0.0, 777, 0.0, 0.1, 2000.0, 0.0)"
+        )
+        db.execute(
+            "INSERT INTO snapshots (session_id, ts_ms, equity, mid) VALUES ('v1_sess', 1200, 1000.0, 2010.0)"
+        )
+        db.commit()
+        db.close()
+
+        store = TelemetryStore(str(path), self.dir)
+        try:
+            self.write(
+                {"type": "session", "ts_ms": 2000, "exchange": "lighter", "symbol": "BTC"},
+                fill(2100, "buy", 50_000.0, 0.01, 0.0, 888, fee_source="explicit_zero"),
+                {"type": "snapshot", "ts_ms": 2200, "mid": 50_100.0, "defense_regime": "normal"},
+            )
+            self.assertEqual(store.ingest(), 3)
+            v1 = store.session("v1_sess")
+            assert v1 is not None
+            self.assertEqual(v1["fills"], 1)
+            self.assertEqual(v1["hedge_fills"], 0)
+            v1_fills = store.fills(session_id="v1_sess")
+            self.assertEqual(len(v1_fills), 1)
+            self.assertEqual(v1_fills[0]["trade_id"], 777)
+            self.assertIsNone(v1_fills[0]["fee_source"])
+            latest_v2 = store.latest_snapshot("s1")
+            assert latest_v2 is not None
+            self.assertEqual(latest_v2["defense_regime"], "normal")
+        finally:
+            store.db.close()
+
+    def test_expand_only_forward_compatible_read_after_extra_columns_exist(self):
+        path = self.dir / "forward_compat.sqlite3"
+        store = TelemetryStore(str(path), self.dir)
+        self.write(
+            {"type": "session", "ts_ms": 1000, "exchange": "lighter", "symbol": "ETH"},
+            fill(1100, "buy", 2000.0, 0.1, 0.0, 991, fee_source="explicit_zero"),
+            {"type": "snapshot", "ts_ms": 1200, "equity": 1000.0, "mid": 2005.0},
+        )
+        store.ingest()
+        # Simulate a newer release expanding the schema with extra nullable/defaulted columns.
+        store.db.execute("ALTER TABLE sessions ADD COLUMN future_flag INTEGER DEFAULT 7")
+        store.db.execute("ALTER TABLE snapshots ADD COLUMN future_metric REAL")
+        store.db.execute("ALTER TABLE fills ADD COLUMN future_note TEXT")
+        store.db.execute("ALTER TABLE hedge_fills ADD COLUMN future_note TEXT")
+        store.db.execute("UPDATE snapshots SET future_metric = 42.5 WHERE session_id = 's1'")
+        store.db.close()
+
+        # Reopen with current store (simulating rollback) and continue reading & ingesting.
+        rolled_back = TelemetryStore(str(path), self.dir)
+        try:
+            self.write(
+                fill(1300, "sell", 2010.0, 0.1, 0.0, 992, coid=2, fee_source="explicit_zero"),
+                {"type": "snapshot", "ts_ms": 1400, "equity": 1001.0, "mid": 2010.0},
+            )
+            self.assertEqual(rolled_back.ingest(), 2)
+            summary = rolled_back.summary(now_ms=2000)
+            session = summary["session"]
+            assert session is not None
+            self.assertEqual(session["future_flag"], 7)
+            self.assertAlmostEqual(session["realized"], 1.0)
+            self.assertEqual(len(rolled_back.fills(session_id="s1")), 2)
+            snap = rolled_back.latest_snapshot("s1")
+            assert snap is not None
+            self.assertAlmostEqual(snap["equity"], 1001.0)
+        finally:
+            rolled_back.db.close()
+
+    def test_check_stopped_units_defaults_and_rollback_dry_run(self):
+        import os
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            calls_log = root / "systemctl_calls.log"
+            fake_systemctl = fake_bin / "systemctl"
+            fake_systemctl.write_text(
+                "#!/bin/sh\n"
+                f'printf "%s\\n" "$*" >> "{calls_log}"\n'
+                'printf "LoadState=loaded\\nActiveState=inactive\\n"\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake_systemctl.chmod(0o700)
+
+            env = {**os.environ, "PATH": str(fake_bin) + os.pathsep + os.environ["PATH"]}
+            check_script = Path(__file__).with_name("check-stopped-units.sh")
+            subprocess.run(["bash", str(check_script)], env=env, capture_output=True, text=True, check=True)
+            calls = calls_log.read_text(encoding="utf-8")
+            for unit in (
+                "aleph-tx-live.service",
+                "aleph-tx-arcus-xyz.service",
+                "aleph-tx-entropy-lighter.service",
+                "aleph-tx-arcus-rh.service",
+            ):
+                self.assertIn(unit, calls)
+
+            # Verify rollback.sh --dry-run resolves previous release and validates systemd archive.
+            oasis_root = root / "opt"
+            rel1 = oasis_root / "releases" / "20261201-aaaaaaaaaaaa"
+            rel2 = oasis_root / "releases" / "20261202-bbbbbbbbbbbb"
+            (rel1 / "systemd").mkdir(parents=True)
+            (rel2 / "systemd").mkdir(parents=True)
+            (rel1 / "systemd" / "aleph-tx-monitor.service").write_text("[Unit]\n", encoding="utf-8")
+            (rel2 / "systemd" / "aleph-tx-monitor.service").write_text("[Unit]\n", encoding="utf-8")
+            (oasis_root / "current").symlink_to(rel2)
+
+            rollback_script = Path(__file__).with_name("rollback.sh")
+            dry_proc = subprocess.run(
+                ["bash", str(rollback_script), "--dry-run"],
+                env={**env, "ALEPH_ROOT": str(oasis_root)},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("20261201-aaaaaaaaaaaa", dry_proc.stdout)
+            self.assertIn("aleph-tx-feeder.service aleph-tx-monitor.service", dry_proc.stdout)
+            self.assertEqual((oasis_root / "current").resolve(), rel2.resolve())
 
 
 if __name__ == "__main__":

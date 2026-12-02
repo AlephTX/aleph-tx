@@ -31,6 +31,7 @@ import threading
 import time
 from functools import wraps
 from pathlib import Path
+from typing import Any, overload
 
 EPS = 1e-12
 UNIT_EXCHANGE_FILTERS = {
@@ -146,7 +147,15 @@ LIGHTER_RATED = ("rate_derived", "explicit_zero")
 QUALITY_RANK = {"none": 0, "flat": 0, "reported": 0, "estimated": 1, "unknown": 2, "missing": 3}
 
 
-def finite(value, default=0.0):
+@overload
+def finite(value: Any, default: float = 0.0) -> float: ...
+
+
+@overload
+def finite(value: Any, default: None) -> float | None: ...
+
+
+def finite(value: Any, default: float | None = 0.0) -> float | None:
     try:
         value = float(value)
     except (TypeError, ValueError):
@@ -161,7 +170,15 @@ def positive_int(value):
     return value
 
 
-def integer(value, default=0):
+@overload
+def integer(value: Any, default: int = 0) -> int: ...
+
+
+@overload
+def integer(value: Any, default: None) -> int | None: ...
+
+
+def integer(value: Any, default: int | None = 0) -> int | None:
     """Keep signed 64-bit IDs exact; a float round trip aliases adjacent IDs."""
     try:
         if isinstance(value, float) and not value.is_integer():
@@ -557,7 +574,10 @@ class TelemetryStore:
             freshness = "historical"  # last mark of a stopped session
         else:
             freshness = "observed"  # times consistent; see the ages
-        age = lambda ts: None if mismatch or ts is None else now_ms - ts
+
+        def age(ts):
+            return None if mismatch or ts is None else now_ms - ts
+
         return {"price": mid, "source": snapshot.get("mark_source") or "unknown",
                 "snapshot_ms": snapshot["ts_ms"], "sampled_ms": sampled, "feed_ms": feed,
                 "sample_age_ms": age(sampled), "feed_age_ms": age(feed), "freshness": freshness,
@@ -691,9 +711,11 @@ class TelemetryStore:
     def fills(self, limit=200, before_ms=None, session_id=None):
         clauses, args = ["1=1"], []
         if before_ms:
-            clauses.append("ts_ms<?"); args.append(before_ms)
+            clauses.append("ts_ms<?")
+            args.append(before_ms)
         if session_id:
-            clauses.append("session_id=?"); args.append(session_id)
+            clauses.append("session_id=?")
+            args.append(session_id)
         return self._rows(f"SELECT * FROM fills WHERE {' AND '.join(clauses)}"
                           " ORDER BY ts_ms DESC, offset DESC LIMIT ?", (*args, limit))
 
@@ -701,9 +723,11 @@ class TelemetryStore:
     def hedge_fills(self, limit=200, before_ms=None, session_id=None):
         clauses, args = ["1=1"], []
         if before_ms:
-            clauses.append("ts_ms<?"); args.append(before_ms)
+            clauses.append("ts_ms<?")
+            args.append(before_ms)
         if session_id:
-            clauses.append("session_id=?"); args.append(session_id)
+            clauses.append("session_id=?")
+            args.append(session_id)
         return self._rows(f"SELECT * FROM hedge_fills WHERE {' AND '.join(clauses)}"
                           " ORDER BY ts_ms DESC, offset DESC LIMIT ?", (*args, limit))
 
@@ -921,7 +945,9 @@ def _main():
             )
             db_stats = None
         else:
-            raise SystemExit("refusing to prune JSONL without --db ingest verification (pass --allow-uningested to override)")
+            raise SystemExit(
+                "refusing to prune JSONL without --db ingest verification (pass --allow-uningested to override)"
+            )
         print(json.dumps({"files": file_stats, "db": db_stats}, indent=2))
 
 

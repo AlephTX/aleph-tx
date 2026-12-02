@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 set -eu
-for unit in "$@"; do
+if [[ "$#" -gt 0 ]]; then
+  units=("$@")
+else
+  units=(
+    aleph-tx-live.service
+    aleph-tx-arcus-xyz.service
+    aleph-tx-entropy-lighter.service
+    aleph-tx-arcus-rh.service
+  )
+fi
+for unit in "${units[@]}"; do
   rc=0
   properties=$(systemctl show -p LoadState -p ActiveState "$unit") || rc=$?
   load=$(sed -n 's/^LoadState=//p' <<< "$properties")

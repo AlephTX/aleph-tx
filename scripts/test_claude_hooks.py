@@ -5,17 +5,31 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
+import os
+import stat
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from aleph_sealed_eval_gateway import run_blind_eval_gateway  # noqa: E402
+from aleph_sealed_eval_gateway import (  # noqa: E402
+    ALLOWED_EVALUATORS,
+    PRODUCTION_LEDGER_PATH,
+    PRODUCTION_RUNS_ROOT,
+    run_blind_eval_gateway,
+)
+from aleph_sealed_eval_gateway import (  # noqa: E402
+    main as gateway_main,
+)
 
 
 def _load_module(name: str, path: Path):
@@ -124,43 +138,196 @@ class GuardSecretsAndLiveTests(unittest.TestCase):
 
 
 class SealedEvalGatewayTests(unittest.TestCase):
-    def test_enforces_hash_single_shot_and_strips_raw_frames(self) -> None:
+    def test_production_constants_and_allowlist(self) -> None:
+        self.assertEqual(PRODUCTION_LEDGER_PATH, Path("/var/lib/aleph-vault/sealed_eval_ledger.jsonl"))
+        self.assertEqual(PRODUCTION_RUNS_ROOT, Path("/var/lib/aleph-vault/runs"))
+        self.assertEqual(
+            ALLOWED_EVALUATORS["cross_venue"],
+            ("/opt/aleph-tx/current/bin/cross_venue", "basis-portfolio-replay"),
+        )
+        self.assertEqual(
+            ALLOWED_EVALUATORS["track01_track02_shadow"],
+            ("/opt/aleph-tx/current/bin/track01_track02_shadow",),
+        )
+        for cmd in ALLOWED_EVALUATORS.values():
+            self.assertTrue(cmd[0].startswith("/opt/aleph-tx/current/bin/"))
+
+    def test_cli_rejects_removed_flags_trailing_commands_and_unknown_evaluators(self) -> None:
+        base = ["--prereg-manifest", "prereg.json", "--expected-manifest-sha256", "a" * 64]
+        bad_argvs = [
+            [*base, "--ledger", "/tmp/evil.jsonl"],
+            [*base, "--skip-git-clean-check"],
+            [*base, "--", "python3", "-c", "print(1)"],
+            [*base, "python3"],
+            [*base, "--evaluator", "bash"],
+        ]
+        for argv in bad_argvs:
+            with self.subTest(argv=argv):
+                proc = subprocess.run(
+                    [sys.executable, "-S", str(SCRIPT_DIR / "aleph_sealed_eval_gateway.py"), *argv],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 2)
+
+        with self.assertRaises(ValueError):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                manifest = root / "prereg.json"
+                manifest.write_text('{"arm":"v5b"}\n', encoding="utf-8")
+                run_blind_eval_gateway(
+                    prereg_manifest=manifest,
+                    expected_manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
+                    evaluator="arbitrary_bin",
+                    ledger_path=root / "ledger.jsonl",
+                    runs_root=root / "runs",
+                    repo_root=root,
+                    skip_git_clean_check=True,
+                )
+
+    def test_cli_accepts_only_hardened_flags_and_calls_production_gateway(self) -> None:
+        with mock.patch("aleph_sealed_eval_gateway.run_blind_eval_gateway") as mocked:
+            mocked.return_value = {"returncode": 0, "verdict": {"verdict": "PASS"}}
+            rc = gateway_main(
+                [
+                    "--prereg-manifest",
+                    "manifests/w42.json",
+                    "--expected-manifest-sha256",
+                    "b" * 64,
+                    "--evaluator",
+                    "track01_track02_shadow",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            mocked.assert_called_once_with(
+                prereg_manifest=Path("manifests/w42.json"),
+                expected_manifest_sha256="b" * 64,
+                evaluator="track01_track02_shadow",
+            )
+
+    def test_rejects_symlink_escape_outside_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside_tmp:
+            root = Path(tmp)
+            outside = Path(outside_tmp) / "secret.json"
+            outside.write_text('{"secret": 1}\n', encoding="utf-8")
+            sha = hashlib.sha256(outside.read_bytes()).hexdigest()
+            escaped_link = root / "escaped.json"
+            escaped_link.symlink_to(outside)
+
+            with self.assertRaises(ValueError):
+                run_blind_eval_gateway(
+                    prereg_manifest=escaped_link,
+                    expected_manifest_sha256=sha,
+                    ledger_path=root / "ledger.jsonl",
+                    runs_root=root / "runs",
+                    eval_command=[sys.executable, "-c", "print('{}')"],
+                    repo_root=root,
+                    skip_git_clean_check=True,
+                )
+
+    def test_enforces_hash_single_shot_strips_env_and_cleans_sandbox(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             manifest = root / "prereg.json"
             manifest.write_text('{"arm":"v5b","seed":42}\n', encoding="utf-8")
             sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
             ledger = root / "ledger.jsonl"
+            runs_root = root / "runs"
 
-            fake_eval = [
-                sys.executable,
-                "-c",
-                (
-                    "import json, os; "
-                    'print(json.dumps({"verdict":"PASS",'
-                    '"allow":os.environ["ALEPH_ALLOW_SEALED_EVAL"],'
-                    '"frames":[{"px":100}]}))'
-                ),
-            ]
-            with self.assertRaises(RuntimeError):
-                run_blind_eval_gateway(
+            probe_script = (
+                "import json, os, pathlib, stat; "
+                "cwd = pathlib.Path.cwd(); "
+                "mode = stat.S_IMODE(cwd.stat().st_mode); "
+                "(cwd / 'scratch.txt').write_text('leaky'); "
+                "print(json.dumps({"
+                "'verdict': 'PASS', "
+                "'allow': os.environ['ALEPH_ALLOW_SEALED_EVAL'], "
+                "'run_dir': os.environ['ALEPH_SEALED_RUN_DIR'], "
+                "'cwd': str(cwd), "
+                "'cwd_mode': mode, "
+                "'tmpdir': os.environ['TMPDIR'], "
+                "'temp': os.environ['TEMP'], "
+                "'tmp': os.environ['TMP'], "
+                "'mcum': os.environ['ALEPH_MCUM_TRIALS'], "
+                "'has_pythonpath': 'PYTHONPATH' in os.environ, "
+                "'has_pythonhome': 'PYTHONHOME' in os.environ, "
+                "'has_ld_preload': 'LD_PRELOAD' in os.environ, "
+                "'has_ld_library_path': 'LD_LIBRARY_PATH' in os.environ, "
+                "'frames': [{'px': 100}]"
+                "}))"
+            )
+            fake_eval = [sys.executable, "-c", probe_script]
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "PYTHONPATH": "/tmp/attacker",
+                    "PYTHONHOME": "/tmp/attacker_home",
+                    "LD_PRELOAD": "/tmp/evil.so",
+                    "LD_LIBRARY_PATH": "/tmp/evil_lib",
+                },
+            ):
+                with self.assertRaises(RuntimeError):
+                    run_blind_eval_gateway(
+                        prereg_manifest=manifest,
+                        expected_manifest_sha256="0" * 64,
+                        ledger_path=ledger,
+                        runs_root=runs_root,
+                        eval_command=fake_eval,
+                        repo_root=root,
+                        skip_git_clean_check=True,
+                    )
+
+                receipt = run_blind_eval_gateway(
                     prereg_manifest=manifest,
-                    expected_manifest_sha256="0" * 64,
+                    expected_manifest_sha256=sha,
                     ledger_path=ledger,
+                    runs_root=runs_root,
                     eval_command=fake_eval,
+                    repo_root=root,
                     skip_git_clean_check=True,
                 )
 
-            receipt = run_blind_eval_gateway(
-                prereg_manifest=manifest,
-                expected_manifest_sha256=sha,
+            self.assertEqual(receipt["returncode"], 0)
+            verdict = receipt["verdict"]
+            self.assertEqual(verdict["verdict"], "PASS")
+            self.assertEqual(verdict["allow"], "1")
+            self.assertEqual(verdict["cwd_mode"], 0o700)
+            self.assertEqual(verdict["cwd"], verdict["run_dir"])
+            self.assertEqual(verdict["tmpdir"], verdict["run_dir"])
+            self.assertEqual(verdict["temp"], verdict["run_dir"])
+            self.assertEqual(verdict["tmp"], verdict["run_dir"])
+            self.assertEqual(verdict["mcum"], "0")
+            self.assertFalse(verdict["has_pythonpath"])
+            self.assertFalse(verdict["has_pythonhome"])
+            self.assertFalse(verdict["has_ld_preload"])
+            self.assertFalse(verdict["has_ld_library_path"])
+            self.assertNotIn("frames", verdict)
+            self.assertEqual(stat.S_IMODE(ledger.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(runs_root.stat().st_mode), 0o700)
+            self.assertEqual(list(runs_root.iterdir()), [])
+
+            # Failure run must also clean up its sandbox and record single-shot receipt.
+            manifest_fail = root / "prereg_fail.json"
+            manifest_fail.write_text('{"arm":"v5b","seed":99}\n', encoding="utf-8")
+            sha_fail = hashlib.sha256(manifest_fail.read_bytes()).hexdigest()
+            fail_eval = [
+                sys.executable,
+                "-c",
+                "import pathlib, sys; (pathlib.Path.cwd() / 'tmp.dat').write_text('x'); sys.exit(3)",
+            ]
+            fail_receipt = run_blind_eval_gateway(
+                prereg_manifest=manifest_fail,
+                expected_manifest_sha256=sha_fail,
                 ledger_path=ledger,
-                eval_command=fake_eval,
+                runs_root=runs_root,
+                eval_command=fail_eval,
+                repo_root=root,
                 skip_git_clean_check=True,
             )
-            self.assertEqual(receipt["returncode"], 0)
-            self.assertEqual(receipt["verdict"]["verdict"], "PASS")
-            self.assertNotIn("frames", receipt["verdict"])
+            self.assertEqual(fail_receipt["returncode"], 3)
+            self.assertEqual(list(runs_root.iterdir()), [])
 
             # Second attempt with same frozen manifest must fail closed.
             with self.assertRaises(RuntimeError):
@@ -168,9 +335,172 @@ class SealedEvalGatewayTests(unittest.TestCase):
                     prereg_manifest=manifest,
                     expected_manifest_sha256=sha,
                     ledger_path=ledger,
+                    runs_root=runs_root,
                     eval_command=fake_eval,
+                    repo_root=root,
                     skip_git_clean_check=True,
                 )
+
+    def test_autocounts_mcum_from_methodology_inventory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inv = root / ".agent-state" / "research" / "methodology_inventory.ndjson"
+            inv.parent.mkdir(parents=True, exist_ok=True)
+            inv.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"trial": 1, "family": "track02"}),
+                        "",
+                        "not-json-skip-me",
+                        "[1, 2, 3]",
+                        json.dumps({"trial": 2, "family": "track03"}),
+                        json.dumps({"trial": 3, "family": "track01"}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            manifest = root / "prereg.json"
+            manifest.write_text('{"arm":"v6"}\n', encoding="utf-8")
+            sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
+            ledger = root / "ledger.jsonl"
+            runs_root = root / "runs"
+
+            receipt = run_blind_eval_gateway(
+                prereg_manifest=manifest,
+                expected_manifest_sha256=sha,
+                ledger_path=ledger,
+                runs_root=runs_root,
+                eval_command=[
+                    sys.executable,
+                    "-c",
+                    "import json, os; print(json.dumps({'mcum': os.environ['ALEPH_MCUM_TRIALS']}))",
+                ],
+                repo_root=root,
+                skip_git_clean_check=True,
+            )
+            self.assertEqual(receipt["m_cum"], 3)
+            self.assertEqual(receipt["dsr_eff_trial_count"], 3)
+            self.assertEqual(receipt["verdict"]["mcum"], "3")
+
+    def test_concurrent_flock_serializes_and_blocks_duplicate_single_shot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "prereg.json"
+            manifest.write_text('{"arm":"concurrent"}\n', encoding="utf-8")
+            sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
+            ledger = root / "ledger.jsonl"
+            runs_root = root / "runs"
+            marker_log = root / "exec_events.log"
+
+            slow_cmd = [
+                sys.executable,
+                "-c",
+                (
+                    "import json, pathlib, time; "
+                    f"p = pathlib.Path({str(marker_log)!r}); "
+                    "p.open('a').write('start\\n'); "
+                    "time.sleep(0.2); "
+                    "p.open('a').write('end\\n'); "
+                    "print(json.dumps({'verdict': 'PASS'}))"
+                ),
+            ]
+
+            results: list[object] = []
+            errors: list[Exception] = []
+            barrier = threading.Barrier(2)
+
+            def worker() -> None:
+                barrier.wait()
+                try:
+                    results.append(
+                        run_blind_eval_gateway(
+                            prereg_manifest=manifest,
+                            expected_manifest_sha256=sha,
+                            ledger_path=ledger,
+                            runs_root=runs_root,
+                            eval_command=slow_cmd,
+                            repo_root=root,
+                            skip_git_clean_check=True,
+                        )
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=worker)
+            t2 = threading.Thread(target=worker)
+            t1.start()
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+
+            self.assertEqual(len(results), 1)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("single-shot violation", str(errors[0]))
+            self.assertEqual(marker_log.read_text(encoding="utf-8").splitlines(), ["start", "end"])
+            self.assertEqual(len(ledger.read_text(encoding="utf-8").splitlines()), 1)
+
+            # Two distinct manifests must execute strictly sequentially without overlap.
+            m2 = root / "m2.json"
+            m3 = root / "m3.json"
+            m2.write_text('{"arm":"m2"}\n', encoding="utf-8")
+            m3.write_text('{"arm":"m3"}\n', encoding="utf-8")
+            overlap_log = root / "overlap.log"
+            seq_cmd = [
+                sys.executable,
+                "-c",
+                (
+                    "import json, pathlib, time; "
+                    f"p = pathlib.Path({str(overlap_log)!r}); "
+                    "p.open('a').write(f'enter {time.monotonic():.6f}\\n'); "
+                    "time.sleep(0.15); "
+                    "p.open('a').write(f'exit {time.monotonic():.6f}\\n'); "
+                    "print(json.dumps({'verdict': 'PASS'}))"
+                ),
+            ]
+            barrier2 = threading.Barrier(2)
+            seq_errors: list[Exception] = []
+
+            def run_other(mpath: Path) -> None:
+                barrier2.wait()
+                try:
+                    run_blind_eval_gateway(
+                        prereg_manifest=mpath,
+                        expected_manifest_sha256=hashlib.sha256(mpath.read_bytes()).hexdigest(),
+                        ledger_path=ledger,
+                        runs_root=runs_root,
+                        eval_command=seq_cmd,
+                        repo_root=root,
+                        skip_git_clean_check=True,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    seq_errors.append(exc)
+
+            ta = threading.Thread(target=run_other, args=(m2,))
+            tb = threading.Thread(target=run_other, args=(m3,))
+            ta.start()
+            tb.start()
+            ta.join(timeout=10)
+            tb.join(timeout=10)
+            self.assertEqual(seq_errors, [])
+            events = [ln.split()[0] for ln in overlap_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(events, ["enter", "exit", "enter", "exit"])
+
+    def test_setup_aleph_vault_hardening_invariants(self) -> None:
+        setup_path = REPO_ROOT / "deploy" / "sealed_holdout" / "setup_aleph_vault.sh"
+        text = setup_path.read_text(encoding="utf-8")
+        self.assertIn("/usr/local/libexec/aleph-sealed-eval.py", text)
+        self.assertIn("install -o root -g root -m 0755", text)
+        self.assertIn("/var/lib/aleph-vault", text)
+        self.assertIn("runs", text)
+        self.assertIn("-m 0700", text)
+        self.assertIn("exec /usr/bin/python3 -I /usr/local/libexec/aleph-sealed-eval.py \"$@\"", text)
+        self.assertIn("chmod 0440", text)
+        self.assertIn("visudo -cf", text)
+        env_reset_idx = text.find("Defaults!${GATEWAY_WRAPPER} env_reset")
+        nopasswd_idx = text.find("NOPASSWD: ${GATEWAY_WRAPPER}")
+        self.assertGreater(env_reset_idx, 0)
+        self.assertGreater(nopasswd_idx, env_reset_idx)
 
 
 if __name__ == "__main__":

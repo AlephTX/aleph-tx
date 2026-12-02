@@ -82,6 +82,7 @@ fn sha256_hex(data: &[u8]) -> String {
 
 fn main() {
     println!("cargo:rerun-if-changed=src/native/lighter-signer-linux-amd64.so");
+    println!("cargo:rerun-if-env-changed=ALEPH_PORTABLE_RELEASE");
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("Cargo sets manifest directory");
     let native_dir = std::path::Path::new(&manifest_dir).join("src/native");
     let signer_so = native_dir.join("lighter-signer-linux-amd64.so");
@@ -108,5 +109,9 @@ fn main() {
     }
     println!("cargo:rustc-link-search=native={}", native_dir.display());
     println!("cargo:rustc-link-lib=dylib:+verbatim=lighter-signer-linux-amd64.so");
-    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", native_dir.display());
+    if std::env::var("ALEPH_PORTABLE_RELEASE").as_deref() == Ok("1") {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib");
+    } else {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", native_dir.display());
+    }
 }
