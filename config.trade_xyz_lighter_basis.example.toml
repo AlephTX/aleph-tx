@@ -70,7 +70,7 @@ live_enabled = false
 journal_path = "state/trade_xyz_lighter_basis_journal.ndjson"
 daily_loss_state_path = "state/trade_xyz_lighter_basis_daily_loss.json"
 is_telemetry_path = "state/trade_xyz_lighter_basis_is.ndjson"
-# kill_switch_path = "state/KILL_SWITCH"
+kill_switch_path = "state/KILL_SWITCH"
 
 # Session-aware entry/exit band hurdles disabled by default (OOS V0 baseline)
 [session_bands]
@@ -105,6 +105,12 @@ soft_entry_cap_rest = 45
 tx_type_soft_entry_cap = 30
 cooldown_ms_on_rate_limit = 60000
 max_consecutive_rate_limits_before_halt = 3
+shared_quota_dir = "state/shared_lighter_quota"
+
+# Cross-process portfolio gross notional cap ($500 default) via flock ledger
+[portfolio_cap]
+ledger_path = "state/shared_portfolio_gross.json"
+max_gross_notional_usd = 500.0
 
 [entropy_budget]
 ip_bucket_capacity = 1200

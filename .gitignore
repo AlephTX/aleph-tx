@@ -76,3 +76,9 @@ __pycache__/
 docs/*CALIBRATION*.md
 docs/*calibration*.md
 /state/
+
+# Local internal profitability & planning blueprints (kept local outside public repo)
+docs/ALEPHTX_RESEARCH_AND_EXECUTION_ROADMAP_2026_11_27.md
+docs/PROFITABILITY_BREAKTHROUGH_AND_SWARM_UPGRADE_BLUEPRINT_2026_12_01.md
+docs/THREE_TRACK_ROOT_CAUSE_DIAGNOSIS_AND_UPGRADE_PLAN_2026_11_28.md
+docs/VENUE_AGNOSTIC_EXECUTION_INFRA_DESIGN_2026_11_28.md

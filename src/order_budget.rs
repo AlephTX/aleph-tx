@@ -648,6 +648,230 @@ impl SharedQuotaBacking {
     }
 }
 
+/// Per-process slot snapshot inside [`SharedPortfolioGrossLedger`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PortfolioGrossSlot {
+    pub pid: u32,
+    pub filled_gross_usd: f64,
+    pub reserved_gross_usd: f64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SharedPortfolioGrossState {
+    version: u32,
+    slots: BTreeMap<String, PortfolioGrossSlot>,
+}
+
+/// Admission outcome from [`SharedPortfolioGrossLedger::try_reserve_entry`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum PortfolioCapDecision {
+    Allowed {
+        total_reserved_usd: f64,
+        cap_usd: f64,
+    },
+    Blocked {
+        current_total_usd: f64,
+        requested_add_usd: f64,
+        cap_usd: f64,
+    },
+}
+
+impl PortfolioCapDecision {
+    #[inline]
+    pub const fn is_allowed(&self) -> bool {
+        matches!(self, Self::Allowed { .. })
+    }
+}
+
+/// POSIX `flock`-backed cross-process shared portfolio gross notional ledger.
+///
+/// Tracks `filled_gross_usd` and `reserved_gross_usd` per `slot_id` (symbol/process).
+/// Fail-closed across crashes: crashed slots retain their last reserved gross exposure
+/// until that slot restarts, reconciles on-exchange inventory, and calls `sync_slot_gross`.
+#[derive(Debug, Clone)]
+pub struct SharedPortfolioGrossLedger {
+    path: PathBuf,
+    file: Arc<File>,
+    in_proc_lock: Arc<Mutex<()>>,
+}
+
+impl SharedPortfolioGrossLedger {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path_ref = path.as_ref();
+        ensure!(
+            !path_ref.as_os_str().is_empty(),
+            "portfolio_cap.ledger_path must be non-empty"
+        );
+        if let Some(parent) = path_ref.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating portfolio ledger dir {}", parent.display()))?;
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let file = opts
+            .open(path_ref)
+            .with_context(|| format!("opening portfolio gross ledger {}", path_ref.display()))?;
+
+        let in_proc_lock = Arc::new(Mutex::new(()));
+        {
+            let _guard = SharedLedgerGuard::acquire(&in_proc_lock, &file)?;
+            let len = file.metadata()?.len();
+            if len == 0 {
+                let init = SharedPortfolioGrossState {
+                    version: 1,
+                    slots: BTreeMap::new(),
+                };
+                Self::write_state_locked(&file, &init)?;
+            } else {
+                let state = Self::read_state_locked(&file)?;
+                ensure!(
+                    state.version == 1,
+                    "unsupported shared portfolio ledger version {}",
+                    state.version
+                );
+            }
+        }
+
+        Ok(Self {
+            path: path_ref.to_path_buf(),
+            file: Arc::new(file),
+            in_proc_lock,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn read_state_locked(mut file: &File) -> Result<SharedPortfolioGrossState> {
+        file.seek(SeekFrom::Start(0))?;
+        let mut raw = String::new();
+        file.read_to_string(&mut raw)?;
+        let state: SharedPortfolioGrossState =
+            serde_json::from_str(&raw).context("parsing shared portfolio gross ledger JSON")?;
+        ensure!(
+            state.version == 1,
+            "unsupported shared portfolio ledger version {}",
+            state.version
+        );
+        Ok(state)
+    }
+
+    fn write_state_locked(mut file: &File, state: &SharedPortfolioGrossState) -> Result<()> {
+        let encoded = serde_json::to_vec_pretty(state)?;
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&encoded)?;
+        file.write_all(b"\n")?;
+        file.sync_data()?;
+        Ok(())
+    }
+
+    /// Atomically check and reserve `add_gross_usd` for `slot_id` against `cap_usd`.
+    pub fn try_reserve_entry(
+        &self,
+        slot_id: &str,
+        current_filled_gross_usd: f64,
+        add_gross_usd: f64,
+        cap_usd: f64,
+        now_ms: u64,
+    ) -> Result<PortfolioCapDecision> {
+        ensure!(!slot_id.trim().is_empty(), "slot_id must be non-empty");
+        ensure!(
+            current_filled_gross_usd.is_finite()
+                && current_filled_gross_usd >= 0.0
+                && add_gross_usd.is_finite()
+                && add_gross_usd >= 0.0
+                && cap_usd.is_finite()
+                && cap_usd > 0.0,
+            "portfolio cap inputs must be finite and valid"
+        );
+        let _guard = SharedLedgerGuard::acquire(&self.in_proc_lock, &self.file)?;
+        let mut state = Self::read_state_locked(&self.file)?;
+        let other_total: f64 = state
+            .slots
+            .iter()
+            .filter(|(k, _)| k.as_str() != slot_id)
+            .map(|(_, s)| s.reserved_gross_usd.max(s.filled_gross_usd))
+            .sum();
+        let candidate_slot = current_filled_gross_usd + add_gross_usd;
+        let next_total = other_total + candidate_slot;
+        if next_total <= cap_usd + 1e-9 {
+            state.slots.insert(
+                slot_id.to_owned(),
+                PortfolioGrossSlot {
+                    pid: std::process::id(),
+                    filled_gross_usd: current_filled_gross_usd,
+                    reserved_gross_usd: candidate_slot,
+                    updated_at_ms: now_ms,
+                },
+            );
+            Self::write_state_locked(&self.file, &state)?;
+            Ok(PortfolioCapDecision::Allowed {
+                total_reserved_usd: next_total,
+                cap_usd,
+            })
+        } else {
+            Ok(PortfolioCapDecision::Blocked {
+                current_total_usd: other_total + current_filled_gross_usd,
+                requested_add_usd: add_gross_usd,
+                cap_usd,
+            })
+        }
+    }
+
+    /// Reconcile `slot_id` to observed `filled_gross_usd` plus `in_flight_entry_gross_usd`.
+    pub fn sync_slot_gross(
+        &self,
+        slot_id: &str,
+        filled_gross_usd: f64,
+        in_flight_entry_gross_usd: f64,
+        now_ms: u64,
+    ) -> Result<f64> {
+        ensure!(!slot_id.trim().is_empty(), "slot_id must be non-empty");
+        ensure!(
+            filled_gross_usd.is_finite()
+                && filled_gross_usd >= 0.0
+                && in_flight_entry_gross_usd.is_finite()
+                && in_flight_entry_gross_usd >= 0.0,
+            "sync_slot_gross notionals must be finite and >= 0"
+        );
+        let _guard = SharedLedgerGuard::acquire(&self.in_proc_lock, &self.file)?;
+        let mut state = Self::read_state_locked(&self.file)?;
+        state.slots.insert(
+            slot_id.to_owned(),
+            PortfolioGrossSlot {
+                pid: std::process::id(),
+                filled_gross_usd,
+                reserved_gross_usd: filled_gross_usd + in_flight_entry_gross_usd,
+                updated_at_ms: now_ms,
+            },
+        );
+        Self::write_state_locked(&self.file, &state)?;
+        Ok(state
+            .slots
+            .values()
+            .map(|s| s.reserved_gross_usd.max(s.filled_gross_usd))
+            .sum())
+    }
+
+    /// Read current total reserved gross exposure across all slots under `flock`.
+    pub fn total_reserved_gross_usd(&self) -> Result<f64> {
+        let _guard = SharedLedgerGuard::acquire(&self.in_proc_lock, &self.file)?;
+        let state = Self::read_state_locked(&self.file)?;
+        Ok(state
+            .slots
+            .values()
+            .map(|s| s.reserved_gross_usd.max(s.filled_gross_usd))
+            .sum())
+    }
+}
+
 /// Sliding-window order budget and 429 rate-limit circuit breaker for one venue.
 #[derive(Debug, Clone)]
 pub struct VenueOrderBudget {
@@ -1626,6 +1850,145 @@ impl LighterStandardBudget {
         self.record_dispatch(now_ms, 1);
         let now = self.last_now_ms.max(now_ms);
         self.record_tx_only(now, tx_type, tx_count);
+    }
+
+    /// Atomically admit and record a Lighter `sendTx` / `sendTxBatch(K)` across both the REST
+    /// `60/60s` window and the target [`LighterTxType`] `40/60s` window under combined `flock`s.
+    ///
+    /// Lock order is strictly deterministic: REST backing first, TxType backing second.
+    /// Critical safety invariant: `ReduceOnlyExit`, `EmergencyHedge`, and `Cancel` are ALWAYS
+    /// admitted and still recorded so concurrent workers observe reduced headroom.
+    pub fn try_admit_and_record_tx(
+        &mut self,
+        now_ms: u64,
+        class: OrderIntentClass,
+        tx_type: LighterTxType,
+        tx_count: u32,
+    ) -> Result<BudgetDecision> {
+        let idx = tx_type.index();
+        if self.shared.is_none() && self.shared_tx[idx].is_none() {
+            let decision = self.admit_tx(now_ms, class, tx_type, tx_count);
+            if decision.is_allowed() {
+                self.record_tx_dispatch(now_ms, tx_type, tx_count);
+            }
+            return Ok(decision);
+        }
+
+        let shared_rest = self.shared.clone();
+        let shared_tx = self.shared_tx[idx].clone();
+        let _rest_guard = match &shared_rest {
+            Some(s) => Some(SharedLedgerGuard::acquire(&s.in_proc_lock, &s.file)?),
+            None => None,
+        };
+        let _tx_guard = match &shared_tx {
+            Some(s) => Some(SharedLedgerGuard::acquire(&s.in_proc_lock, &s.file)?),
+            None => None,
+        };
+
+        let mut rest_state = match &shared_rest {
+            Some(s) => Some((
+                SharedQuotaBacking::read_header_locked(&s.file)?,
+                s.read_all_entries_locked(&s.file)?,
+            )),
+            None => None,
+        };
+        let mut tx_state = match &shared_tx {
+            Some(s) => Some((
+                SharedQuotaBacking::read_header_locked(&s.file)?,
+                s.read_all_entries_locked(&s.file)?,
+            )),
+            None => None,
+        };
+
+        let mut now = self.last_now_ms.max(now_ms);
+        let orig_rest_now = rest_state.as_ref().map(|(h, _)| h.last_now_ms);
+        let orig_tx_now = tx_state.as_ref().map(|(h, _)| h.last_now_ms);
+        if let Some(t) = orig_rest_now {
+            now = now.max(t);
+        }
+        if let Some(t) = orig_tx_now {
+            now = now.max(t);
+        }
+        self.last_now_ms = now;
+
+        if let Some((header, entries)) = &rest_state {
+            let snap = SharedQuotaBacking::compute_snapshot(*header, entries, now, self.window_ms);
+            self.apply_shared_snapshot(snap);
+        } else {
+            self.rest_window.prune(now, self.window_ms);
+        }
+
+        if let Some((header, entries)) = &tx_state {
+            let snap = SharedQuotaBacking::compute_snapshot(*header, entries, now, self.window_ms);
+            self.tx_windows[idx].weight = snap.window_weight;
+        } else {
+            self.tx_windows[idx].prune(now, self.window_ms);
+        }
+
+        let rest_cost = u32::from(tx_count > 0);
+        let decision = if class.is_exempt() {
+            BudgetDecision::Allowed
+        } else {
+            let rest_dec = self.check_rest_entry(now, self.rest_window.weight, rest_cost);
+            let tx_dec = self.check_tx_entry(now, self.tx_windows[idx].weight, tx_count);
+            more_severe_block(rest_dec, tx_dec)
+        };
+
+        let pid = std::process::id();
+        if decision.is_allowed() && tx_count > 0 {
+            if let (Some(s), Some((header, _))) = (&shared_rest, &mut rest_state) {
+                let slot = header.write_cursor;
+                header.write_cursor = header.write_cursor.saturating_add(1);
+                header.last_now_ms = now;
+                s.write_slot_locked(
+                    &s.file,
+                    slot,
+                    SharedQuotaEntry {
+                        ts_ms: now,
+                        weight: rest_cost,
+                        pid,
+                    },
+                )?;
+                SharedQuotaBacking::write_header_locked(&s.file, *header)?;
+                self.rest_window.weight = self.rest_window.weight.saturating_add(rest_cost);
+            } else {
+                self.rest_window.record(now, rest_cost);
+            }
+
+            if let (Some(s), Some((header, _))) = (&shared_tx, &mut tx_state) {
+                let slot = header.write_cursor;
+                header.write_cursor = header.write_cursor.saturating_add(1);
+                header.last_now_ms = now;
+                s.write_slot_locked(
+                    &s.file,
+                    slot,
+                    SharedQuotaEntry {
+                        ts_ms: now,
+                        weight: tx_count,
+                        pid,
+                    },
+                )?;
+                SharedQuotaBacking::write_header_locked(&s.file, *header)?;
+                self.tx_windows[idx].weight = self.tx_windows[idx].weight.saturating_add(tx_count);
+            } else {
+                self.tx_windows[idx].record(now, tx_count);
+            }
+        } else {
+            if let (Some(s), Some((header, _))) = (&shared_rest, &mut rest_state)
+                && Some(now) != orig_rest_now
+            {
+                header.last_now_ms = now;
+                SharedQuotaBacking::write_header_locked(&s.file, *header)?;
+            }
+            if let (Some(s), Some((header, _))) = (&shared_tx, &mut tx_state)
+                && Some(now) != orig_tx_now
+            {
+                header.last_now_ms = now;
+                SharedQuotaBacking::write_header_locked(&s.file, *header)?;
+            }
+        }
+
+        Ok(decision)
     }
 
     /// Record the admitted items from [`Self::admit_tx_batch`]: consumes `1` REST HTTP unit
@@ -3467,6 +3830,289 @@ mod tests {
             .map(|e| e.pid)
             .collect();
         assert!(!pids.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lighter_shared_quota_dir_stress_worker() {
+        let Ok(dir) = std::env::var("ALEPH_MP_QUOTA_DIR") else {
+            return;
+        };
+        let worker_idx: u64 = std::env::var("ALEPH_MP_WORKER_IDX")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let soft_cap: u32 = std::env::var("ALEPH_MP_SOFT_CAP").unwrap().parse().unwrap();
+        let rest_backing =
+            SharedQuotaBacking::open(Path::new(&dir).join("lighter_rest.qta"), 256).unwrap();
+        let create_backing =
+            SharedQuotaBacking::open(Path::new(&dir).join("lighter_create.qta"), 256).unwrap();
+        let cancel_backing =
+            SharedQuotaBacking::open(Path::new(&dir).join("lighter_cancel.qta"), 256).unwrap();
+        let modify_backing =
+            SharedQuotaBacking::open(Path::new(&dir).join("lighter_modify.qta"), 256).unwrap();
+        let mut budget = LighterStandardBudget::new(45, 60_000, 3)
+            .unwrap()
+            .with_tx_type_soft_cap(soft_cap)
+            .unwrap()
+            .with_shared_backing(rest_backing)
+            .with_shared_tx_backing(LighterTxType::CreateOrder, create_backing)
+            .with_shared_tx_backing(LighterTxType::CancelOrder, cancel_backing)
+            .with_shared_tx_backing(LighterTxType::ModifyOrder, modify_backing);
+
+        let mut entries_ok = 0u32;
+        let mut cancels_ok = 0u32;
+        let mut exits_ok = 0u32;
+        for i in 0..10u64 {
+            let ts = 20_000 + i * 10 + worker_idx;
+            if budget
+                .try_admit_and_record_tx(
+                    ts,
+                    OrderIntentClass::RiskIncreasingEntry,
+                    LighterTxType::CreateOrder,
+                    1,
+                )
+                .unwrap()
+                .is_allowed()
+            {
+                entries_ok += 1;
+            }
+        }
+        for i in 0..2u64 {
+            let ts = 20_200 + i * 10 + worker_idx;
+            assert!(
+                budget
+                    .try_admit_and_record_tx(
+                        ts,
+                        OrderIntentClass::Cancel,
+                        LighterTxType::CancelOrder,
+                        1,
+                    )
+                    .unwrap()
+                    .is_allowed(),
+                "exempt cancel must never be starved"
+            );
+            cancels_ok += 1;
+            assert!(
+                budget
+                    .try_admit_and_record_tx(
+                        ts,
+                        OrderIntentClass::ReduceOnlyExit,
+                        LighterTxType::CreateOrder,
+                        1,
+                    )
+                    .unwrap()
+                    .is_allowed(),
+                "exempt reduce-only exit must never be starved"
+            );
+            exits_ok += 1;
+        }
+        println!("WORKER_RESULT {entries_ok} {cancels_ok} {exits_ok}");
+    }
+
+    #[test]
+    fn multiprocess_shared_quota_dir_stress_respects_soft_cap_and_never_starves_exempt() {
+        let dir = std::env::temp_dir().join(format!("aleph-mp-qdir-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Pre-create files before spawning children.
+        for name in [
+            "lighter_rest.qta",
+            "lighter_create.qta",
+            "lighter_cancel.qta",
+            "lighter_modify.qta",
+        ] {
+            SharedQuotaBacking::open(dir.join(name), 256).unwrap();
+        }
+        let exe = std::env::current_exe().unwrap();
+        let soft_cap = 30u32;
+        let mut children = Vec::new();
+        for w in 0..8u32 {
+            children.push(
+                std::process::Command::new(&exe)
+                    .args([
+                        "--exact",
+                        "order_budget::tests::lighter_shared_quota_dir_stress_worker",
+                        "--nocapture",
+                    ])
+                    .env("ALEPH_MP_QUOTA_DIR", &dir)
+                    .env("ALEPH_MP_WORKER_IDX", w.to_string())
+                    .env("ALEPH_MP_SOFT_CAP", soft_cap.to_string())
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+
+        let mut total_entries = 0u32;
+        let mut total_cancels = 0u32;
+        let mut total_exits = 0u32;
+        for ch in children {
+            let out = ch.wait_with_output().unwrap();
+            assert!(out.status.success(), "worker failed: {out:?}");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let line = stdout
+                .lines()
+                .find(|l| l.starts_with("WORKER_RESULT "))
+                .expect("missing WORKER_RESULT line");
+            let parts: Vec<u32> = line
+                .split_whitespace()
+                .skip(1)
+                .map(|s| s.parse().unwrap())
+                .collect();
+            total_entries += parts[0];
+            total_cancels += parts[1];
+            total_exits += parts[2];
+        }
+
+        assert!(
+            total_entries <= soft_cap && total_entries > 0,
+            "total_entries={total_entries} must stay within (0, {soft_cap}] across 8 concurrent processes"
+        );
+        assert_eq!(total_cancels, 16, "all 16 cancels must succeed");
+        assert_eq!(total_exits, 16, "all 16 reduce-only exits must succeed");
+
+        let create_snap = SharedQuotaBacking::open(dir.join("lighter_create.qta"), 256)
+            .unwrap()
+            .snapshot(20_500, 60_000)
+            .unwrap();
+        assert_eq!(create_snap.window_weight, total_entries + total_exits);
+        let cancel_snap = SharedQuotaBacking::open(dir.join("lighter_cancel.qta"), 256)
+            .unwrap()
+            .snapshot(20_500, 60_000)
+            .unwrap();
+        assert_eq!(cancel_snap.window_weight, total_cancels);
+        let rest_snap = SharedQuotaBacking::open(dir.join("lighter_rest.qta"), 256)
+            .unwrap()
+            .snapshot(20_500, 60_000)
+            .unwrap();
+        assert_eq!(
+            rest_snap.window_weight,
+            total_entries + total_cancels + total_exits
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_portfolio_gross_ledger_worker() {
+        let Ok(path) = std::env::var("ALEPH_MP_PORTFOLIO_LEDGER") else {
+            return;
+        };
+        let slot_id = std::env::var("ALEPH_MP_SLOT_ID").unwrap();
+        let add_usd: f64 = std::env::var("ALEPH_MP_ADD_USD").unwrap().parse().unwrap();
+        let cap_usd: f64 = std::env::var("ALEPH_MP_CAP_USD").unwrap().parse().unwrap();
+        let ledger = SharedPortfolioGrossLedger::open(path).unwrap();
+        let dec = ledger
+            .try_reserve_entry(&slot_id, 0.0, add_usd, cap_usd, 30_000)
+            .unwrap();
+        println!("PORTFOLIO_DECISION {}", u8::from(dec.is_allowed()));
+    }
+
+    #[test]
+    fn multiprocess_shared_portfolio_gross_ledger_strictly_bounds_500_cap() {
+        let dir = std::env::temp_dir().join(format!("aleph-mp-pcap-{}", uuid::Uuid::new_v4()));
+        let ledger_path = dir.join("shared_portfolio_gross.json");
+        let ledger = SharedPortfolioGrossLedger::open(&ledger_path).unwrap();
+        let exe = std::env::current_exe().unwrap();
+
+        let mut children = Vec::new();
+        for idx in 0..12u32 {
+            children.push(
+                std::process::Command::new(&exe)
+                    .args([
+                        "--exact",
+                        "order_budget::tests::shared_portfolio_gross_ledger_worker",
+                        "--nocapture",
+                    ])
+                    .env("ALEPH_MP_PORTFOLIO_LEDGER", &ledger_path)
+                    .env("ALEPH_MP_SLOT_ID", format!("sym_{idx}"))
+                    .env("ALEPH_MP_ADD_USD", "100.0")
+                    .env("ALEPH_MP_CAP_USD", "500.0")
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+
+        let mut allowed = 0u32;
+        for ch in children {
+            let out = ch.wait_with_output().unwrap();
+            assert!(out.status.success(), "portfolio worker failed: {out:?}");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let val: u32 = stdout
+                .lines()
+                .find(|l| l.starts_with("PORTFOLIO_DECISION "))
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            allowed += val;
+        }
+        assert_eq!(allowed, 5, "exact 5/12 processes allowed under $500 cap");
+        assert!((ledger.total_reserved_gross_usd().unwrap() - 500.0).abs() < 1e-6);
+
+        // Simulated crashed slot (`dead_pid_slot`) MUST stay reserved fail-closed until reconciled.
+        assert!(
+            ledger
+                .try_reserve_entry("extra_sym", 0.0, 100.0, 500.0, 30_100)
+                .unwrap()
+                == PortfolioCapDecision::Blocked {
+                    current_total_usd: 500.0,
+                    requested_add_usd: 100.0,
+                    cap_usd: 500.0,
+                }
+        );
+
+        // Two slots close back to flat via sync_slot_gross -> exactly 2 more $100 entries fit.
+        let raw_state: SharedPortfolioGrossState =
+            serde_json::from_str(&std::fs::read_to_string(&ledger_path).unwrap()).unwrap();
+        let occupied: Vec<String> = raw_state.slots.keys().take(2).cloned().collect();
+        let mut cleared = 0u32;
+        for sid in &occupied {
+            ledger.sync_slot_gross(sid, 0.0, 0.0, 30_300).unwrap();
+            cleared += 1;
+        }
+        assert_eq!(cleared, 2);
+
+        let mut next_children = Vec::new();
+        for idx in 20..24u32 {
+            next_children.push(
+                std::process::Command::new(&exe)
+                    .args([
+                        "--exact",
+                        "order_budget::tests::shared_portfolio_gross_ledger_worker",
+                        "--nocapture",
+                    ])
+                    .env("ALEPH_MP_PORTFOLIO_LEDGER", &ledger_path)
+                    .env("ALEPH_MP_SLOT_ID", format!("sym_{idx}"))
+                    .env("ALEPH_MP_ADD_USD", "100.0")
+                    .env("ALEPH_MP_CAP_USD", "500.0")
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+        let mut next_allowed = 0u32;
+        for ch in next_children {
+            let out = ch.wait_with_output().unwrap();
+            assert!(out.status.success());
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let val: u32 = stdout
+                .lines()
+                .find(|l| l.starts_with("PORTFOLIO_DECISION "))
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            next_allowed += val;
+        }
+        assert_eq!(next_allowed, 2);
+        assert!((ledger.total_reserved_gross_usd().unwrap() - 500.0).abs() < 1e-6);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

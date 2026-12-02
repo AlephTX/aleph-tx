@@ -37,10 +37,23 @@ if str(SCRIPT_DIR) not in sys.path:
 import research_track03_full_universe_speedbump_mm as py_t3  # noqa: E402
 
 ACCOUNT_FEE_EVIDENCE_SHA256 = "4d3a9c1aeae5358bb9c55ab448db392ac3edb0a89244f74c23d89817c3359d92"
-DEFAULT_RUST_BIN_CANDIDATES = (
-    REPO_ROOT / "target" / "debug" / "track01_track02_shadow",
-    REPO_ROOT / "target" / "release" / "track01_track02_shadow",
-)
+
+
+def _default_rust_bin_candidates() -> tuple[Path, ...]:
+    target_env = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if target_env:
+        root = Path(target_env)
+        if not root.is_absolute():
+            root = REPO_ROOT / root
+    else:
+        root = REPO_ROOT / "target"
+    return (
+        root / "debug" / "track01_track02_shadow",
+        root / "release" / "track01_track02_shadow",
+    )
+
+
+DEFAULT_RUST_BIN_CANDIDATES = _default_rust_bin_candidates()
 DEFAULT_W27_SLICE = (
     REPO_ROOT.parent
     / "aleph-tx"
@@ -945,9 +958,10 @@ def _resolve_rust_binary(explicit_bin: Path | None = None) -> Path:
         if explicit_bin.is_file():
             return explicit_bin
         raise FileNotFoundError(f"Rust binary not found at {explicit_bin}")
+    candidates = _default_rust_bin_candidates()
     src_mtime = _latest_rust_shadow_source_mtime()
     fresh = [
-        cand for cand in DEFAULT_RUST_BIN_CANDIDATES
+        cand for cand in candidates
         if cand.is_file() and cand.stat().st_mtime >= src_mtime
     ]
     if fresh:
@@ -961,10 +975,8 @@ def _resolve_rust_binary(explicit_bin: Path | None = None) -> Path:
     )
     if proc.returncode != 0:
         raise RuntimeError(f"cargo build failed: {proc.stderr or proc.stdout}")
-    debug_bin = DEFAULT_RUST_BIN_CANDIDATES[0]
-    if debug_bin.is_file():
-        return debug_bin
-    for cand in DEFAULT_RUST_BIN_CANDIDATES:
+    candidates = _default_rust_bin_candidates()
+    for cand in candidates:
         if cand.is_file():
             return cand
     raise FileNotFoundError("Compiled track01_track02_shadow binary not found after cargo build")

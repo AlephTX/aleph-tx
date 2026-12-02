@@ -595,6 +595,36 @@ impl CorporateActionMonitorConfig {
     }
 }
 
+/// Cross-process portfolio gross notional cap config (`SharedPortfolioGrossLedger`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SharedPortfolioCapConfig {
+    pub ledger_path: Option<PathBuf>,
+    pub max_gross_notional_usd: Option<f64>,
+}
+
+impl SharedPortfolioCapConfig {
+    pub fn validate(&self) -> Result<()> {
+        match (&self.ledger_path, self.max_gross_notional_usd) {
+            (None, None) => Ok(()),
+            (Some(path), Some(cap)) => {
+                ensure!(
+                    !path.as_os_str().is_empty(),
+                    "portfolio_cap.ledger_path must be non-empty when set"
+                );
+                ensure!(
+                    cap.is_finite() && cap > 0.0,
+                    "portfolio_cap.max_gross_notional_usd must be finite and > 0"
+                );
+                Ok(())
+            }
+            _ => bail!(
+                "portfolio_cap.ledger_path and portfolio_cap.max_gross_notional_usd must either both be set or both be omitted"
+            ),
+        }
+    }
+}
+
 /// Complete validated configuration for the `entropy_x_lighter` `SequentialBounded` basis engine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -687,6 +717,8 @@ pub struct EntropyLighterConfig {
     pub is_telemetry_path: Option<PathBuf>,
     #[serde(default)]
     pub kill_switch_path: Option<PathBuf>,
+    #[serde(default)]
+    pub portfolio_cap: SharedPortfolioCapConfig,
 
     pub session_bands: SessionBandsConfig,
     pub orphan_unwind: SequentialOrphanUnwindConfig,
@@ -760,6 +792,7 @@ impl Default for EntropyLighterConfig {
             daily_loss_state_path: PathBuf::from("state/entropy_lighter_basis_daily_loss.json"),
             is_telemetry_path: Some(PathBuf::from("state/entropy_lighter_basis_is.ndjson")),
             kill_switch_path: None,
+            portfolio_cap: SharedPortfolioCapConfig::default(),
             session_bands: SessionBandsConfig::default(),
             orphan_unwind: SequentialOrphanUnwindConfig::default(),
             lighter_budget: LighterBudgetConfig::default(),
@@ -967,17 +1000,39 @@ impl EntropyLighterConfig {
         self.shm_book_feed.validate()?;
         self.corporate_actions.validate()?;
         self.toxicity_guard.validate()?;
+        self.portfolio_cap.validate()?;
         self.to_basis_core_config().validate()?;
         Ok(())
     }
 
-    /// Strict fail-closed live canary gate (`HOLD` unless all caps and flags pass).
+    /// Strict fail-closed live canary gate (`HOLD` unless all caps, guards, and flags pass).
     pub fn validate_canary_live(&self) -> Result<()> {
         self.validate()?;
         ensure!(
             !self.dry_run && self.live_enabled,
             "refusing live canary: requires dry_run = false AND live_enabled = true"
         );
+        ensure!(
+            self.kill_switch_path
+                .as_ref()
+                .is_some_and(|p| !p.as_os_str().is_empty()),
+            "refusing live canary: kill_switch_path must be configured"
+        );
+        ensure!(
+            self.lighter_budget
+                .shared_quota_dir
+                .as_ref()
+                .is_some_and(|p| !p.as_os_str().is_empty()),
+            "refusing live canary: lighter_budget.shared_quota_dir must be configured to enforce shared L1 40/40/60s limits"
+        );
+        if let Some(cap) = self.portfolio_cap.max_gross_notional_usd {
+            ensure!(
+                2.0 * self.max_notional_usd <= cap + 1e-6,
+                "per-symbol gross max (2 * max_notional_usd = ${:.2}) exceeds portfolio_cap.max_gross_notional_usd (${:.2})",
+                2.0 * self.max_notional_usd,
+                cap
+            );
+        }
         ensure!(
             self.clip_usd <= self.canary_max_order_usd,
             "clip_usd (${:.2}) exceeds canary_max_order_usd (${:.2})",
@@ -1321,6 +1376,23 @@ impl SequentialOrderBudget {
             self.multi.pool_mut(Self::LIGHTER_STANDARD_POOL)
         {
             l.record_tx_dispatch(now_ms, tx_type, tx_count);
+        }
+    }
+
+    pub fn try_admit_and_record_lighter_tx(
+        &mut self,
+        now_ms: u64,
+        class: OrderIntentClass,
+        tx_type: LighterTxType,
+        tx_count: u32,
+    ) -> Result<BudgetDecision> {
+        match self.multi.pool_mut(Self::LIGHTER_STANDARD_POOL) {
+            Some(BudgetPool::LighterStandard(l)) => {
+                l.try_admit_and_record_tx(now_ms, class, tx_type, tx_count)
+            }
+            _ => Ok(BudgetDecision::BlockedHalted {
+                consecutive_rate_limits: 0,
+            }),
         }
     }
 

@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -116,6 +118,18 @@ class P0SameEventParityHarnessTests(unittest.TestCase):
             rust_bin = harness._resolve_rust_binary()
             with self.assertRaises(ValueError):
                 harness.run_w27_public_slice_parity(bad_slice, rust_bin)
+
+    def test_resolve_rust_binary_honors_cargo_target_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bin_path = Path(tmpdir) / "debug" / "track01_track02_shadow"
+            bin_path.parent.mkdir(parents=True, exist_ok=True)
+            bin_path.write_bytes(b"#!/bin/sh\nexit 0\n")
+            bin_path.chmod(0o755)
+            future_mtime = max(harness._latest_rust_shadow_source_mtime(), 0.0) + 60.0
+            os.utime(bin_path, (future_mtime, future_mtime))
+            with mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": tmpdir}):
+                resolved = harness._resolve_rust_binary(None)
+                self.assertEqual(resolved, bin_path)
 
     def test_cli_self_test_isolated(self) -> None:
         proc = subprocess.run(

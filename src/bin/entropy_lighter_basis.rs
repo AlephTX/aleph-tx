@@ -20,7 +20,7 @@ use aleph_tx::exchanges::hyperliquid::{
 use aleph_tx::exchanges::lighter::trading::{LighterCredentials, LighterDomain, LighterTrading};
 use aleph_tx::execution::journal::{ExecutionJournal, ExecutionJournalRecord};
 use aleph_tx::execution::types::JournalNs;
-use aleph_tx::order_budget::looks_like_rate_limit_error;
+use aleph_tx::order_budget::{SharedPortfolioGrossLedger, looks_like_rate_limit_error};
 use aleph_tx::order_tracker::OrderTracker;
 use aleph_tx::shm_book::{GenericShmBookFeed, ShmPairFeedConfig};
 use aleph_tx::strategy::basis_core::{BasisMarketContext, NormalizedLegBook};
@@ -575,6 +575,79 @@ fn check_kill_switch(path: Option<&Path>) -> Option<PathBuf> {
     path.filter(|p| p.exists()).map(Path::to_path_buf)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct FlattenOutcome {
+    cancel_errors: usize,
+    flatten_errors: usize,
+    residual_non_flat: bool,
+}
+
+fn can_write_clean_shutdown(
+    inv_entropy: Decimal,
+    inv_lighter: Decimal,
+    unresolved_active_orders: usize,
+    flatten_outcome: Option<&FlattenOutcome>,
+) -> bool {
+    let flat_tol = Decimal::new(1, 4);
+    let is_flat = inv_entropy.abs() <= flat_tol && inv_lighter.abs() <= flat_tol;
+    let no_errors = flatten_outcome
+        .is_none_or(|o| o.cancel_errors == 0 && o.flatten_errors == 0 && !o.residual_non_flat);
+    is_flat && unresolved_active_orders == 0 && no_errors
+}
+
+fn portfolio_slot_id(cfg: &EntropyLighterConfig) -> String {
+    format!("{}:{}", cfg.hl_coin, cfg.lighter_market_id)
+}
+
+fn sync_portfolio_ledger(
+    portfolio: Option<&(SharedPortfolioGrossLedger, String, f64)>,
+    engine: &SequentialBasisEngine,
+    ref_px: f64,
+    now_ms: u64,
+) {
+    let Some((ledger, slot_id, _)) = portfolio else {
+        return;
+    };
+    let safe_px = if ref_px.is_finite() && ref_px > 0.0 {
+        ref_px
+    } else {
+        0.0
+    };
+    let filled_qty = (engine.inv_entropy().abs() + engine.inv_lighter().abs())
+        .to_f64()
+        .unwrap_or(0.0);
+    let reserved_qty = engine
+        .oms()
+        .total_reserved_qty(None, None)
+        .to_f64()
+        .unwrap_or(0.0);
+    let filled_gross_usd = filled_qty * safe_px;
+    let reserved_gross_usd = filled_gross_usd + reserved_qty * safe_px;
+    if let Err(err) = ledger.sync_slot_gross(slot_id, filled_gross_usd, reserved_gross_usd, now_ms)
+    {
+        tracing::warn!(error = %err, slot_id, "failed to sync shared portfolio gross ledger");
+    }
+}
+
+/// Disarm HL dead-man's switch (HL leg uses IOC only and never arms `schedule_cancel(Some)`),
+/// cancel resting Lighter orders, and reconcile/flatten any residual exposure.
+#[allow(clippy::too_many_arguments)]
+async fn disarm_and_cancel_venues(
+    handles: &LiveHandles,
+    lighter_trading: &LighterTrading,
+) -> usize {
+    let mut cancel_errors = 0usize;
+    if let Err(err) = handles.hl_trading.schedule_cancel(None).await {
+        tracing::error!(error = %err, "failed to disarm Hyperliquid dead-man switch");
+        cancel_errors += 1;
+    }
+    if let Err(err) = lighter_trading.cancel_all().await {
+        tracing::error!(error = %err, "failed to cancel all Lighter orders");
+        cancel_errors += 1;
+    }
+    cancel_errors
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cancel_and_flatten_live(
     handles: &LiveHandles,
@@ -585,14 +658,17 @@ async fn cancel_and_flatten_live(
     e_book: &NormalizedLegBook,
     l_book: &NormalizedLegBook,
     now_ms: u64,
-) {
-    let _ = handles.hl_trading.schedule_cancel(None).await;
-    let _ = lighter_trading.cancel_all().await;
+) -> FlattenOutcome {
+    let mut outcome = FlattenOutcome {
+        cancel_errors: disarm_and_cancel_venues(handles, lighter_trading).await,
+        ..FlattenOutcome::default()
+    };
+    let flat_tol = Decimal::new(1, 4);
     for (leg, inv, book) in [
         (SequentialLeg::Entropy, engine.inv_entropy(), e_book),
         (SequentialLeg::Lighter, engine.inv_lighter(), l_book),
     ] {
-        if inv.abs() > Decimal::new(1, 4) {
+        if inv.abs() > flat_tol {
             let flatten_buy = inv < Decimal::ZERO;
             let touch = if flatten_buy {
                 book.ask_px
@@ -606,27 +682,109 @@ async fn cancel_and_flatten_live(
             } else {
                 touch * (Decimal::ONE - slip)
             };
-            if let Ok(q) = handles.constraints.quantize_leg_qty(leg, inv.abs())
-                && q > Decimal::ZERO
-            {
-                let cid = engine.allocate_client_id(leg);
-                let _ = execute_live_leg(
+            match handles.constraints.quantize_leg_qty(leg, inv.abs()) {
+                Ok(q) if q > Decimal::ZERO => {
+                    let cid = engine.allocate_client_id(leg);
+                    match execute_live_leg(
+                        handles,
+                        lighter_trading,
+                        journal,
+                        engine,
+                        leg,
+                        &cid,
+                        flatten_buy,
+                        q,
+                        px,
+                        true,
+                        unix_ms().unwrap_or(now_ms),
+                    )
+                    .await
+                    {
+                        Ok((filled, _, _, _)) => {
+                            if filled > Decimal::ZERO {
+                                let signed = if flatten_buy { filled } else { -filled };
+                                let (mut inv_e, mut inv_l) =
+                                    (engine.inv_entropy(), engine.inv_lighter());
+                                match leg {
+                                    SequentialLeg::Entropy => inv_e += signed,
+                                    SequentialLeg::Lighter => inv_l += signed,
+                                }
+                                let ts = unix_ms().unwrap_or(now_ms);
+                                engine.reconcile_positions(inv_e, inv_l, ts, ts, ts);
+                            }
+                        }
+                        Err(err) => {
+                            tracing::error!(error = %err, leg = leg.as_str(), "flatten leg execution failed");
+                            outcome.flatten_errors += 1;
+                        }
+                    }
+                }
+                Ok(_) | Err(_) => {
+                    tracing::error!(
+                        leg = leg.as_str(),
+                        inv = %inv,
+                        "unable to quantize residual inventory for flatten"
+                    );
+                    outcome.flatten_errors += 1;
+                }
+            }
+        }
+    }
+    outcome.residual_non_flat =
+        engine.inv_entropy().abs() > flat_tol || engine.inv_lighter().abs() > flat_tol;
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn shutdown_flatten_if_needed(
+    shm_feed: &mut Option<ShmBookFeed>,
+    handles: &LiveHandles,
+    lighter_trading: &LighterTrading,
+    journal: &mut ExecutionJournal,
+    engine: &mut SequentialBasisEngine,
+    cfg: &EntropyLighterConfig,
+    portfolio: Option<&(SharedPortfolioGrossLedger, String, f64)>,
+    cached_hl_market: &HlPerpMarket,
+    now_ms: u64,
+) -> FlattenOutcome {
+    let flat_tol = Decimal::new(1, 4);
+    let non_flat = engine.inv_entropy().abs() > flat_tol || engine.inv_lighter().abs() > flat_tol;
+    let outcome = if non_flat {
+        match fetch_live_books(shm_feed, handles, cfg, now_ms).await {
+            Ok((eb, lb)) => {
+                cancel_and_flatten_live(
                     handles,
                     lighter_trading,
                     journal,
                     engine,
-                    leg,
-                    &cid,
-                    flatten_buy,
-                    q,
-                    px,
-                    true,
-                    unix_ms().unwrap_or(now_ms),
+                    cfg,
+                    &eb,
+                    &lb,
+                    now_ms,
                 )
-                .await;
+                .await
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "book fetch failed during shutdown/kill-switch flatten");
+                let cancel_errors = disarm_and_cancel_venues(handles, lighter_trading).await;
+                FlattenOutcome {
+                    cancel_errors,
+                    flatten_errors: 1,
+                    residual_non_flat: true,
+                }
             }
         }
-    }
+    } else {
+        let cancel_errors = disarm_and_cancel_venues(handles, lighter_trading).await;
+        FlattenOutcome {
+            cancel_errors,
+            flatten_errors: 0,
+            residual_non_flat: false,
+        }
+    };
+    let ref_px = cached_hl_market.oracle_price.to_f64().unwrap_or(0.0);
+    sync_portfolio_ledger(portfolio, engine, ref_px, unix_ms().unwrap_or(now_ms));
+    outcome
 }
 
 fn run_check(config_path: &Path) -> Result<()> {
@@ -668,6 +826,8 @@ fn run_check(config_path: &Path) -> Result<()> {
             "max_hl_deployer_fee_scale": cfg.max_hl_deployer_fee_scale,
             "require_isolated_lighter_address": cfg.require_isolated_lighter_address,
             "kill_switch_path": cfg.kill_switch_path,
+            "shared_quota_dir": cfg.lighter_budget.shared_quota_dir,
+            "portfolio_cap": cfg.portfolio_cap,
             "corporate_action_guard": corp_guard,
         }))?
     );
@@ -1458,6 +1618,19 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
     engine.update_entropy_market_policy(Some(&handles.hl_market));
     journal.append(&engine.session_start_journal_record(session_epoch, unix_ns()?))?;
 
+    let portfolio_ledger = match (
+        &cfg.portfolio_cap.ledger_path,
+        cfg.portfolio_cap.max_gross_notional_usd,
+    ) {
+        (Some(path), Some(cap_usd)) => {
+            let ledger = SharedPortfolioGrossLedger::open(path)?;
+            let slot_id = portfolio_slot_id(&cfg);
+            ledger.sync_slot_gross(&slot_id, 0.0, 0.0, unix_ms()?)?;
+            Some((ledger, slot_id, cap_usd))
+        }
+        _ => None,
+    };
+
     let mut shm_feed = ShmBookFeed::open_required(&cfg)?;
     let started = Instant::now();
     let mut last_refresh = Instant::now();
@@ -1468,54 +1641,79 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
     let loop_res: Result<()> = async {
         loop {
             if let Some(sig) = shutdown.as_mut().now_or_never() {
-                let _ = handles.hl_trading.schedule_cancel(None).await;
-                let _ = lighter_trading.cancel_all().await;
-                journal.append(&ExecutionJournalRecord::CleanShutdown {
-                    session_epoch,
-                    journal_ns: JournalNs(unix_ns()?),
-                })?;
-                eprintln!(
-                    "{}",
-                    json!({"mode": "canary", "event": "clean_shutdown", "signal": sig})
+                let now_ms = unix_ms()?;
+                let outcome = shutdown_flatten_if_needed(
+                    &mut shm_feed,
+                    &handles,
+                    lighter_trading,
+                    &mut journal,
+                    &mut engine,
+                    &cfg,
+                    portfolio_ledger.as_ref(),
+                    &cached_hl_market,
+                    now_ms,
+                )
+                .await;
+                if can_write_clean_shutdown(
+                    engine.inv_entropy(),
+                    engine.inv_lighter(),
+                    engine.oms().active_order_count(),
+                    Some(&outcome),
+                ) {
+                    journal.append(&ExecutionJournalRecord::CleanShutdown {
+                        session_epoch,
+                        journal_ns: JournalNs(unix_ns()?),
+                    })?;
+                    eprintln!(
+                        "{}",
+                        json!({"mode": "canary", "event": "clean_shutdown", "signal": sig})
+                    );
+                    return Ok(());
+                }
+                bail!(
+                    "SIGTERM with unverified residual inventory or incomplete flatten: {:?}",
+                    outcome
                 );
-                return Ok(());
             }
 
             let now_ms = unix_ms()?;
 
             if let Some(ks_path) = check_kill_switch(cfg.kill_switch_path.as_deref()) {
-                let _ = handles.hl_trading.schedule_cancel(None).await;
-                let _ = lighter_trading.cancel_all().await;
-                if (engine.inv_entropy().abs() > Decimal::new(1, 4)
-                    || engine.inv_lighter().abs() > Decimal::new(1, 4))
-                    && let Ok((eb, lb)) =
-                        fetch_live_books(&mut shm_feed, &handles, &cfg, now_ms).await
-                {
-                    cancel_and_flatten_live(
-                        &handles,
-                        lighter_trading,
-                        &mut journal,
-                        &mut engine,
-                        &cfg,
-                        &eb,
-                        &lb,
-                        now_ms,
-                    )
-                    .await;
-                }
-                journal.append(&ExecutionJournalRecord::CleanShutdown {
-                    session_epoch,
-                    journal_ns: JournalNs(unix_ns()?),
-                })?;
+                let outcome = shutdown_flatten_if_needed(
+                    &mut shm_feed,
+                    &handles,
+                    lighter_trading,
+                    &mut journal,
+                    &mut engine,
+                    &cfg,
+                    portfolio_ledger.as_ref(),
+                    &cached_hl_market,
+                    now_ms,
+                )
+                .await;
+                let clean_flat_verified = can_write_clean_shutdown(
+                    engine.inv_entropy(),
+                    engine.inv_lighter(),
+                    engine.oms().active_order_count(),
+                    Some(&outcome),
+                );
                 eprintln!(
                     "{}",
                     json!({
                         "mode": "canary",
                         "event": "kill_switch_triggered",
                         "path": ks_path.display().to_string(),
+                        "clean_flat_verified": clean_flat_verified,
+                        "cancel_errors": outcome.cancel_errors,
+                        "flatten_errors": outcome.flatten_errors,
+                        "residual_non_flat": outcome.residual_non_flat,
                     })
                 );
-                bail!("kill switch file detected: {}", ks_path.display());
+                // Never emit CleanShutdown on emergency kill-switch; bail! records ShutdownUnverified.
+                bail!(
+                    "kill switch file detected (clean_flat_verified={clean_flat_verified}): {}",
+                    ks_path.display()
+                );
             }
 
             if last_refresh.elapsed() >= Duration::from_millis(cfg.account_refresh_interval_ms) {
@@ -1539,6 +1737,12 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                     .lighter_tracker
                     .force_sync_position(inv_l.to_f64().unwrap_or(0.0));
                 engine.reconcile_positions(inv_e, inv_l, now_ms, now_ms, now_ms);
+                sync_portfolio_ledger(
+                    portfolio_ledger.as_ref(),
+                    &engine,
+                    cached_hl_market.oracle_price.to_f64().unwrap_or(0.0),
+                    now_ms,
+                );
 
                 let hl_eq = aggregate_multi_dex_equity(&core_st, &[(&cfg.hl_dex, &dex_st)])?
                     .to_f64()
@@ -1569,6 +1773,9 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
 
             let (e_book, l_book) =
                 fetch_live_books(&mut shm_feed, &handles, &cfg, unix_ms()?).await?;
+            let loop_ref_px = ((e_book.bid_px + e_book.ask_px) * Decimal::new(5, 1))
+                .to_f64()
+                .unwrap_or_else(|| cached_hl_market.oracle_price.to_f64().unwrap_or(0.0));
             let eval_now_ms = unix_ms()?;
             let eval_mono_ns = started.elapsed().as_nanos() as u64;
 
@@ -1585,7 +1792,7 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
             match action {
                 SequentialAction::Hold { .. } => {}
                 SequentialAction::HaltAndFlatten { reason, .. } => {
-                    cancel_and_flatten_live(
+                    let outcome = cancel_and_flatten_live(
                         &handles,
                         lighter_trading,
                         &mut journal,
@@ -1596,7 +1803,13 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                         now_ms,
                     )
                     .await;
-                    bail!("HaltAndFlatten triggered: {reason}");
+                    sync_portfolio_ledger(
+                        portfolio_ledger.as_ref(),
+                        &engine,
+                        loop_ref_px,
+                        unix_ms().unwrap_or(now_ms),
+                    );
+                    bail!("HaltAndFlatten triggered ({reason}): {:?}", outcome);
                 }
                 SequentialAction::EmergencyReduceLeg {
                     leg,
@@ -1629,6 +1842,12 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                         }
                         let ts = unix_ms()?;
                         engine.reconcile_positions(inv_e, inv_l, ts, ts, ts);
+                        sync_portfolio_ledger(
+                            portfolio_ledger.as_ref(),
+                            &engine,
+                            limit_price.to_f64().unwrap_or(0.0),
+                            ts,
+                        );
                     }
                 }
                 SequentialAction::DispatchLeg1 {
@@ -1651,152 +1870,203 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
                 } => {
                     let is_orphan =
                         matches!(engine.state(), SequentialState::OrphanUnwindActive(_));
-                    let (filled_qty, avg_px, oid_opt, status_lbl) = execute_live_leg(
-                        &handles,
-                        lighter_trading,
-                        &mut journal,
-                        &mut engine,
-                        leg,
-                        &client_id,
-                        is_buy,
-                        qty,
-                        limit_price,
-                        reduce_only,
-                        eval_now_ms,
-                    )
-                    .await?;
-
-                    let leg1_done_ms = unix_ms()?;
-                    let (post_e_book, post_l_book) =
-                        fetch_live_books(&mut shm_feed, &handles, &cfg, leg1_done_ms)
-                            .await
-                            .unwrap_or((e_book, l_book));
-                    let leg1_fee_usd =
-                        estimate_leg_fee_usd(&cfg, leg, reduce_only, filled_qty, avg_px);
-
-                    let next_act = if is_orphan {
-                        engine.on_orphan_unwind_terminal(
-                            leg1_done_ms,
-                            started.elapsed().as_nanos() as u64,
-                            &client_id,
-                            oid_opt.as_deref(),
-                            filled_qty,
-                            avg_px,
-                            leg1_fee_usd,
-                            &status_lbl,
-                            &post_e_book,
-                            &post_l_book,
-                            &daily_loss,
-                        )?
-                    } else {
-                        engine.on_leg1_terminal(
-                            leg1_done_ms,
-                            started.elapsed().as_nanos() as u64,
-                            &client_id,
-                            oid_opt.as_deref(),
-                            filled_qty,
-                            avg_px,
-                            leg1_fee_usd,
-                            &status_lbl,
-                            &post_e_book,
-                            &post_l_book,
-                            &daily_loss,
-                        )?
-                    };
-
-                    if let SequentialAction::DispatchLeg2 {
-                        leg: leg2,
-                        client_id: cid2,
-                        is_buy: buy2,
-                        qty: qty2,
-                        limit_price: px2,
-                        reduce_only: ro2,
-                        ..
-                    } = next_act
+                    let mut blocked_by_portfolio_cap = false;
+                    if !reduce_only
+                        && !is_orphan
+                        && let Some((ledger, slot_id, cap_usd)) = &portfolio_ledger
                     {
-                        let (f2, p2, oid2, st2) = execute_live_leg(
+                        let ref_px = limit_price
+                            .to_f64()
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .unwrap_or_else(|| {
+                                cached_hl_market.oracle_price.to_f64().unwrap_or(0.0)
+                            });
+                        let filled_gross_usd = (engine.inv_entropy().abs()
+                            + engine.inv_lighter().abs())
+                        .to_f64()
+                        .unwrap_or(f64::MAX)
+                            * ref_px;
+                        let add_gross_usd = 2.0 * qty.to_f64().unwrap_or(f64::MAX) * ref_px;
+                        if !ledger
+                            .try_reserve_entry(
+                                slot_id,
+                                filled_gross_usd,
+                                add_gross_usd,
+                                *cap_usd,
+                                eval_now_ms,
+                            )?
+                            .is_allowed()
+                        {
+                            blocked_by_portfolio_cap = true;
+                            let _ = engine.on_leg1_terminal(
+                                eval_now_ms,
+                                eval_mono_ns,
+                                &client_id,
+                                None,
+                                Decimal::ZERO,
+                                Decimal::ZERO,
+                                0.0,
+                                "portfolio_cap_blocked",
+                                &e_book,
+                                &l_book,
+                                &daily_loss,
+                            )?;
+                        }
+                    }
+                    if !blocked_by_portfolio_cap {
+                        let (filled_qty, avg_px, oid_opt, status_lbl) = execute_live_leg(
                             &handles,
                             lighter_trading,
                             &mut journal,
                             &mut engine,
-                            leg2,
-                            &cid2,
-                            buy2,
-                            qty2,
-                            px2,
-                            ro2,
-                            unix_ms()?,
+                            leg,
+                            &client_id,
+                            is_buy,
+                            qty,
+                            limit_price,
+                            reduce_only,
+                            eval_now_ms,
                         )
                         .await?;
-                        let leg2_done_ms = unix_ms()?;
-                        let (post2_e_book, post2_l_book) =
-                            fetch_live_books(&mut shm_feed, &handles, &cfg, leg2_done_ms)
+
+                        let leg1_done_ms = unix_ms()?;
+                        let (post_e_book, post_l_book) =
+                            fetch_live_books(&mut shm_feed, &handles, &cfg, leg1_done_ms)
                                 .await
-                                .unwrap_or((post_e_book, post_l_book));
-                        let leg2_fee_usd = estimate_leg_fee_usd(&cfg, leg2, ro2, f2, p2);
-                        let mut follow_act = engine.on_leg2_terminal(
-                            leg2_done_ms,
-                            started.elapsed().as_nanos() as u64,
-                            &cid2,
-                            oid2.as_deref(),
-                            f2,
-                            p2,
-                            leg2_fee_usd,
-                            &st2,
-                            &post2_e_book,
-                            &post2_l_book,
-                            &daily_loss,
-                        )?;
-                        let mut cur_e_book = post2_e_book;
-                        let mut cur_l_book = post2_l_book;
-                        for _ in 0..=cfg.orphan_unwind.max_retries + 1 {
-                            let SequentialAction::DispatchOrphanUnwind {
-                                leg: uw_leg,
-                                client_id: uw_cid,
-                                is_buy: uw_buy,
-                                qty: uw_qty,
-                                limit_price: uw_px,
-                                reduce_only: uw_ro,
-                                ..
-                            } = follow_act
-                            else {
-                                break;
-                            };
-                            let (uw_filled, uw_avg_px, uw_oid, uw_status) = execute_live_leg(
+                                .unwrap_or((e_book, l_book));
+                        let leg1_fee_usd =
+                            estimate_leg_fee_usd(&cfg, leg, reduce_only, filled_qty, avg_px);
+
+                        let next_act = if is_orphan {
+                            engine.on_orphan_unwind_terminal(
+                                leg1_done_ms,
+                                started.elapsed().as_nanos() as u64,
+                                &client_id,
+                                oid_opt.as_deref(),
+                                filled_qty,
+                                avg_px,
+                                leg1_fee_usd,
+                                &status_lbl,
+                                &post_e_book,
+                                &post_l_book,
+                                &daily_loss,
+                            )?
+                        } else {
+                            engine.on_leg1_terminal(
+                                leg1_done_ms,
+                                started.elapsed().as_nanos() as u64,
+                                &client_id,
+                                oid_opt.as_deref(),
+                                filled_qty,
+                                avg_px,
+                                leg1_fee_usd,
+                                &status_lbl,
+                                &post_e_book,
+                                &post_l_book,
+                                &daily_loss,
+                            )?
+                        };
+
+                        if let SequentialAction::DispatchLeg2 {
+                            leg: leg2,
+                            client_id: cid2,
+                            is_buy: buy2,
+                            qty: qty2,
+                            limit_price: px2,
+                            reduce_only: ro2,
+                            ..
+                        } = next_act
+                        {
+                            let (f2, p2, oid2, st2) = execute_live_leg(
                                 &handles,
                                 lighter_trading,
                                 &mut journal,
                                 &mut engine,
-                                uw_leg,
-                                &uw_cid,
-                                uw_buy,
-                                uw_qty,
-                                uw_px,
-                                uw_ro,
+                                leg2,
+                                &cid2,
+                                buy2,
+                                qty2,
+                                px2,
+                                ro2,
                                 unix_ms()?,
                             )
                             .await?;
-                            let uw_done_ms = unix_ms()?;
-                            (cur_e_book, cur_l_book) =
-                                fetch_live_books(&mut shm_feed, &handles, &cfg, uw_done_ms)
+                            let leg2_done_ms = unix_ms()?;
+                            let (post2_e_book, post2_l_book) =
+                                fetch_live_books(&mut shm_feed, &handles, &cfg, leg2_done_ms)
                                     .await
-                                    .unwrap_or((cur_e_book, cur_l_book));
-                            let uw_fee =
-                                estimate_leg_fee_usd(&cfg, uw_leg, uw_ro, uw_filled, uw_avg_px);
-                            follow_act = engine.on_orphan_unwind_terminal(
-                                uw_done_ms,
+                                    .unwrap_or((post_e_book, post_l_book));
+                            let leg2_fee_usd = estimate_leg_fee_usd(&cfg, leg2, ro2, f2, p2);
+                            let mut follow_act = engine.on_leg2_terminal(
+                                leg2_done_ms,
                                 started.elapsed().as_nanos() as u64,
-                                &uw_cid,
-                                uw_oid.as_deref(),
-                                uw_filled,
-                                uw_avg_px,
-                                uw_fee,
-                                &uw_status,
-                                &cur_e_book,
-                                &cur_l_book,
+                                &cid2,
+                                oid2.as_deref(),
+                                f2,
+                                p2,
+                                leg2_fee_usd,
+                                &st2,
+                                &post2_e_book,
+                                &post2_l_book,
                                 &daily_loss,
                             )?;
+                            let mut cur_e_book = post2_e_book;
+                            let mut cur_l_book = post2_l_book;
+                            for _ in 0..=cfg.orphan_unwind.max_retries + 1 {
+                                let SequentialAction::DispatchOrphanUnwind {
+                                    leg: uw_leg,
+                                    client_id: uw_cid,
+                                    is_buy: uw_buy,
+                                    qty: uw_qty,
+                                    limit_price: uw_px,
+                                    reduce_only: uw_ro,
+                                    ..
+                                } = follow_act
+                                else {
+                                    break;
+                                };
+                                let (uw_filled, uw_avg_px, uw_oid, uw_status) = execute_live_leg(
+                                    &handles,
+                                    lighter_trading,
+                                    &mut journal,
+                                    &mut engine,
+                                    uw_leg,
+                                    &uw_cid,
+                                    uw_buy,
+                                    uw_qty,
+                                    uw_px,
+                                    uw_ro,
+                                    unix_ms()?,
+                                )
+                                .await?;
+                                let uw_done_ms = unix_ms()?;
+                                (cur_e_book, cur_l_book) =
+                                    fetch_live_books(&mut shm_feed, &handles, &cfg, uw_done_ms)
+                                        .await
+                                        .unwrap_or((cur_e_book, cur_l_book));
+                                let uw_fee =
+                                    estimate_leg_fee_usd(&cfg, uw_leg, uw_ro, uw_filled, uw_avg_px);
+                                follow_act = engine.on_orphan_unwind_terminal(
+                                    uw_done_ms,
+                                    started.elapsed().as_nanos() as u64,
+                                    &uw_cid,
+                                    uw_oid.as_deref(),
+                                    uw_filled,
+                                    uw_avg_px,
+                                    uw_fee,
+                                    &uw_status,
+                                    &cur_e_book,
+                                    &cur_l_book,
+                                    &daily_loss,
+                                )?;
+                            }
                         }
+                        sync_portfolio_ledger(
+                            portfolio_ledger.as_ref(),
+                            &engine,
+                            loop_ref_px,
+                            unix_ms().unwrap_or(eval_now_ms),
+                        );
                     }
                 }
                 SequentialAction::DispatchLeg2 { .. } => {}
@@ -1809,13 +2079,35 @@ async fn run_canary_live(config_path: &Path, env_path: &Path) -> Result<()> {
             tokio::select! {
                 biased;
                 _ = &mut shutdown => {
-                    let _ = handles.hl_trading.schedule_cancel(None).await;
-                    let _ = lighter_trading.cancel_all().await;
-                    journal.append(&ExecutionJournalRecord::CleanShutdown {
-                        session_epoch,
-                        journal_ns: JournalNs(unix_ns()?),
-                    })?;
-                    return Ok(());
+                    let now_ms = unix_ms()?;
+                    let outcome = shutdown_flatten_if_needed(
+                        &mut shm_feed,
+                        &handles,
+                        lighter_trading,
+                        &mut journal,
+                        &mut engine,
+                        &cfg,
+                        portfolio_ledger.as_ref(),
+                        &cached_hl_market,
+                        now_ms,
+                    )
+                    .await;
+                    if can_write_clean_shutdown(
+                        engine.inv_entropy(),
+                        engine.inv_lighter(),
+                        engine.oms().active_order_count(),
+                        Some(&outcome),
+                    ) {
+                        journal.append(&ExecutionJournalRecord::CleanShutdown {
+                            session_epoch,
+                            journal_ns: JournalNs(unix_ns()?),
+                        })?;
+                        return Ok(());
+                    }
+                    bail!(
+                        "SIGTERM with unverified residual inventory or incomplete flatten: {:?}",
+                        outcome
+                    );
                 }
                 _ = tokio::time::sleep(Duration::from_millis(cfg.poll_interval_ms)) => {}
             }
@@ -2421,5 +2713,80 @@ mod tests {
         assert!(cfg.validate().is_err());
         cfg.kill_switch_path = Some(PathBuf::from("state/KILL_SWITCH"));
         assert!(cfg.validate().is_ok());
+
+        // Canary live gate requires BOTH non-empty kill_switch_path and lighter shared_quota_dir.
+        let mut live_ready = cfg;
+        live_ready.dry_run = false;
+        live_ready.live_enabled = true;
+        live_ready.lighter_budget.shared_quota_dir =
+            Some(PathBuf::from("state/shared_lighter_quota"));
+        assert!(live_ready.validate_canary_live().is_ok());
+
+        let mut missing_ks = live_ready.clone();
+        missing_ks.kill_switch_path = None;
+        assert!(missing_ks.validate_canary_live().is_err());
+
+        let mut missing_sqd = live_ready.clone();
+        missing_sqd.lighter_budget.shared_quota_dir = None;
+        assert!(missing_sqd.validate_canary_live().is_err());
+    }
+
+    #[test]
+    fn clean_shutdown_requires_flat_positions_zero_unresolved_and_no_flatten_errors() {
+        assert!(can_write_clean_shutdown(
+            Decimal::ZERO,
+            Decimal::ZERO,
+            0,
+            None
+        ));
+        assert!(can_write_clean_shutdown(
+            Decimal::ZERO,
+            Decimal::ZERO,
+            0,
+            Some(&FlattenOutcome::default())
+        ));
+        assert!(!can_write_clean_shutdown(d("0.01"), Decimal::ZERO, 0, None));
+        assert!(!can_write_clean_shutdown(
+            Decimal::ZERO,
+            d("-0.01"),
+            0,
+            None
+        ));
+        assert!(!can_write_clean_shutdown(
+            Decimal::ZERO,
+            Decimal::ZERO,
+            1,
+            None
+        ));
+        assert!(!can_write_clean_shutdown(
+            Decimal::ZERO,
+            Decimal::ZERO,
+            0,
+            Some(&FlattenOutcome {
+                cancel_errors: 1,
+                flatten_errors: 0,
+                residual_non_flat: false,
+            })
+        ));
+        assert!(!can_write_clean_shutdown(
+            Decimal::ZERO,
+            Decimal::ZERO,
+            0,
+            Some(&FlattenOutcome {
+                cancel_errors: 0,
+                flatten_errors: 1,
+                residual_non_flat: false,
+            })
+        ));
+        assert!(!can_write_clean_shutdown(
+            Decimal::ZERO,
+            Decimal::ZERO,
+            0,
+            Some(&FlattenOutcome {
+                cancel_errors: 0,
+                flatten_errors: 0,
+                residual_non_flat: true,
+            })
+        ));
     }
 }
