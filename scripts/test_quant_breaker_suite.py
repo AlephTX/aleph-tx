@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Unit tests for `scripts/quant_breaker_suite.py`."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from quant_breaker_suite import BreakerThresholds, run_breaker_suite  # noqa: E402
+
+
+def _healthy_payload() -> dict:
+    return {
+        "windows": [
+            {
+                "window_id": f"W{i + 1:02d}",
+                "portfolio_net_cash_usd": 12.0 if i % 4 != 3 else -4.0,
+                "portfolio_traded_notional_usd": 20_000.0,
+                "max_portfolio_drawdown_usd": 15.0,
+                "symbols": [
+                    {"symbol": "AAPL", "report": {"net_cash_usd": 3.0 if i % 4 != 3 else -1.0}},
+                    {"symbol": "MSFT", "report": {"net_cash_usd": 3.0 if i % 4 != 3 else -1.0}},
+                    {"symbol": "NVDA", "report": {"net_cash_usd": 3.0 if i % 4 != 3 else -1.0}},
+                    {"symbol": "AMZN", "report": {"net_cash_usd": 3.0 if i % 4 != 3 else -1.0}},
+                ],
+            }
+            for i in range(8)
+        ],
+        "param_neighborhood": [
+            {"param": "half_life", "perturbation_pct": -20, "net_cash_usd": 52.0},
+            {"param": "half_life", "perturbation_pct": -10, "net_cash_usd": 58.0},
+            {"param": "half_life", "perturbation_pct": 10, "net_cash_usd": 61.0},
+            {"param": "half_life", "perturbation_pct": 20, "net_cash_usd": 50.0},
+        ],
+        "latency_cohorts": {
+            "10/310": {"net_cash_usd": 64.0, "latency_ms": 10.0, "single_leg_orphans": 1, "entries_filled": 200},
+            "310/310_feed250": {"net_cash_usd": 48.0, "latency_ms": 310.0, "single_leg_orphans": 3, "entries_filled": 200},
+        },
+    }
+
+
+class QuantBreakerSuiteTest(unittest.TestCase):
+    def test_healthy_diversified_strategy_survives_all_five_attacks_deterministically(self) -> None:
+        payload = _healthy_payload()
+        r1 = run_breaker_suite(payload)
+        r2 = run_breaker_suite(payload)
+        self.assertEqual(r1, r2)
+        self.assertEqual(r1["verdict"], "SURVIVED")
+        self.assertEqual(r1["killed_attacks"], [])
+        self.assertEqual(r1["not_evaluated_attacks"], [])
+        self.assertEqual(r1["summary"]["attacks_passed"], 5)
+        self.assertEqual(r1["counterexamples"], [])
+        a4 = r1["attacks"]["attack_4_cost_sweep"]["metrics"]
+        # Total net = 6 * 12 + 2 * (-4) = 64.0 on 160,000 notional -> 4.0 bps breakeven
+        self.assertAlmostEqual(a4["breakeven_extra_bps"], 4.0, places=9)
+        self.assertEqual([s["extra_bps"] for s in a4["sweep"]], [0.0, 0.25, 0.50, 1.00])
+
+    def test_attack1_loso_kills_nvda_concentration(self) -> None:
+        payload = _healthy_payload()
+        for w in payload["windows"]:
+            w["symbols"] = [
+                {"symbol": "NVDA", "report": {"net_cash_usd": 9.8}},
+                {"symbol": "AAPL", "report": {"net_cash_usd": 0.2}},
+                {"symbol": "MSFT", "report": {"net_cash_usd": -2.0}},
+            ]
+            w["portfolio_net_cash_usd"] = 8.0
+        res = run_breaker_suite(payload)
+        self.assertEqual(res["verdict"], "BREAKER_KILLED")
+        self.assertIn("attack_1_loso", res["killed_attacks"])
+        a1 = res["attacks"]["attack_1_loso"]
+        self.assertEqual(a1["metrics"]["ex_top1_label"], "Ex-NVDA")
+        self.assertLess(a1["metrics"]["ex_top1_net_usd"], 0.0)
+        self.assertTrue(any(c.get("label") == "Ex-NVDA" for c in res["counterexamples"]))
+
+    def test_attack2_param_neighborhood_cliff_kills(self) -> None:
+        payload = _healthy_payload()
+        payload["param_neighborhood"] = [
+            {"param": "z_entry", "perturbation_pct": -20, "net_cash_usd": -12.0},
+            {"param": "z_entry", "perturbation_pct": -10, "net_cash_usd": -3.0},
+            {"param": "z_entry", "perturbation_pct": 10, "net_cash_usd": 55.0},
+            {"param": "z_entry", "perturbation_pct": 20, "net_cash_usd": 10.0},
+        ]
+        res = run_breaker_suite(payload)
+        self.assertEqual(res["verdict"], "BREAKER_KILLED")
+        self.assertIn("attack_2_param_neighborhood", res["killed_attacks"])
+        a2 = res["attacks"]["attack_2_param_neighborhood"]
+        self.assertAlmostEqual(a2["metrics"]["survival_fraction"], 0.5)
+        self.assertEqual(len(a2["counterexamples"]), 2)
+
+    def test_attack3_worst_window_and_drawdown_kills(self) -> None:
+        payload = _healthy_payload()
+        payload["windows"][4]["portfolio_net_cash_usd"] = -140.0
+        res = run_breaker_suite(payload)
+        self.assertEqual(res["verdict"], "BREAKER_KILLED")
+        self.assertIn("attack_3_worst_window", res["killed_attacks"])
+        a3 = res["attacks"]["attack_3_worst_window"]
+        self.assertEqual(a3["metrics"]["worst_window_id"], "W05")
+        self.assertAlmostEqual(a3["metrics"]["worst_window_net_usd"], -140.0)
+        self.assertTrue(any(c["type"] == "worst_window_loss_breach" for c in a3["counterexamples"]))
+
+    def test_attack4_cost_breakeven_below_floor_kills(self) -> None:
+        payload = _healthy_payload()
+        # Total net = 64.0; increase notional to 4_000_000 -> breakeven = 0.16 bp < 0.25 bp
+        for w in payload["windows"]:
+            w["portfolio_traded_notional_usd"] = 500_000.0
+        res = run_breaker_suite(payload)
+        self.assertEqual(res["verdict"], "BREAKER_KILLED")
+        self.assertIn("attack_4_cost_sweep", res["killed_attacks"])
+        a4 = res["attacks"]["attack_4_cost_sweep"]
+        self.assertAlmostEqual(a4["metrics"]["breakeven_extra_bps"], 0.16, places=6)
+        self.assertFalse(a4["metrics"]["sweep"][1]["positive"])  # +0.25 bp is negative
+
+    def test_attack5_latency_degradation_and_orphan_jump_kills(self) -> None:
+        payload = _healthy_payload()
+        payload["latency_cohorts"]["310/310_feed250"] = {
+            "net_cash_usd": 10.0,
+            "latency_ms": 310.0,
+            "single_leg_orphans": 25,
+            "entries_filled": 200,
+        }
+        res = run_breaker_suite(payload)
+        self.assertEqual(res["verdict"], "BREAKER_KILLED")
+        self.assertIn("attack_5_latency_degradation", res["killed_attacks"])
+        types = {c["type"] for c in res["attacks"]["attack_5_latency_degradation"]["counterexamples"]}
+        self.assertIn("latency_degradation_cliff", types)
+        self.assertIn("orphan_rate_jump_breach", types)
+
+    def test_track03_rows_and_strict_mode_on_missing_cohorts(self) -> None:
+        t3 = {
+            "rows": [
+                {"win": "w01", "symbol": "AAPL", "arm": "S4", "mtm_net_usd": 5.0, "target_executed_fill_notional_usd": 10000.0},
+                {"win": "w01", "symbol": "META", "arm": "S4", "mtm_net_usd": 5.0, "target_executed_fill_notional_usd": 10000.0},
+                {"win": "w01", "symbol": "MSFT", "arm": "S4", "mtm_net_usd": 5.0, "target_executed_fill_notional_usd": 10000.0},
+                {"win": "w02", "symbol": "AAPL", "arm": "S4", "mtm_net_usd": 4.0, "target_executed_fill_notional_usd": 10000.0},
+                {"win": "w02", "symbol": "META", "arm": "S4", "mtm_net_usd": 4.0, "target_executed_fill_notional_usd": 10000.0},
+                {"win": "w02", "symbol": "MSFT", "arm": "S4", "mtm_net_usd": 4.0, "target_executed_fill_notional_usd": 10000.0},
+            ]
+        }
+        non_strict = run_breaker_suite(t3, thresholds=BreakerThresholds(strict=False))
+        self.assertEqual(non_strict["verdict"], "SURVIVED")
+        self.assertEqual(
+            set(non_strict["not_evaluated_attacks"]),
+            {"attack_2_param_neighborhood", "attack_5_latency_degradation"},
+        )
+        strict_res = run_breaker_suite(t3, thresholds=BreakerThresholds(strict=True))
+        self.assertEqual(strict_res["verdict"], "BREAKER_KILLED")
+        self.assertIn("attack_2_param_neighborhood", strict_res["killed_attacks"])
+        self.assertIn("attack_5_latency_degradation", strict_res["killed_attacks"])
+
+    def test_cli_outputs_json_and_exit_codes(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inp = root / "suite.json"
+            out = root / "breaker_report.json"
+            inp.write_text(json.dumps(_healthy_payload()), encoding="utf-8")
+
+            proc_ok = subprocess.run(
+                [sys.executable, str(SCRIPT_DIR / "quant_breaker_suite.py"), "--input", str(inp), "--output", str(out), "--strict"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_ok.returncode, 0, msg=proc_ok.stderr)
+            report = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(report["verdict"], "SURVIVED")
+
+            bad = _healthy_payload()
+            bad["latency_cohorts"]["310/310_feed250"]["net_cash_usd"] = -5.0
+            bad_inp = root / "bad.json"
+            bad_inp.write_text(json.dumps(bad), encoding="utf-8")
+            proc_kill = subprocess.run(
+                [sys.executable, str(SCRIPT_DIR / "quant_breaker_suite.py"), "--input", str(bad_inp), "--strict"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_kill.returncode, 1)
+            self.assertEqual(json.loads(proc_kill.stdout)["verdict"], "BREAKER_KILLED")
+
+
+if __name__ == "__main__":
+    unittest.main()

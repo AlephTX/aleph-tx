@@ -1,8 +1,14 @@
 import json
+import math
 from pathlib import Path
 import random
+import sys
 from tempfile import TemporaryDirectory
 import unittest
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
 from audit_multiple_testing_overfitting import (
     cscv_pbo,
@@ -10,6 +16,10 @@ from audit_multiple_testing_overfitting import (
     deflated_sharpe_report,
     effective_num_trials,
     expected_max_sharpe,
+    newey_west_hac_variance,
+    newey_west_t_stat,
+    risk_adjusted_metrics,
+    stationary_block_bootstrap,
 )
 
 
@@ -85,6 +95,98 @@ class MultipleTestingOverfittingTest(unittest.TestCase):
         pbo = cscv_pbo(trials, num_blocks=8)
         self.assertEqual(pbo["pbo"], 0.0)
         self.assertEqual(pbo["prob_is_winner_oos_nonpositive"], 0.0)
+
+    def test_newey_west_hac_shrinks_inflated_naive_t_stat_on_ar1_series(self):
+        # Positive AR(1) autocorrelation (rho = 0.85) inflates naive IID t-stat.
+        rng = random.Random(123)
+        rho = 0.85
+        t = 240
+        vals = []
+        x = 0.0
+        for _ in range(t):
+            x = 0.06 + rho * x + rng.gauss(0.0, 0.35)
+            vals.append(x)
+
+        res = newey_west_t_stat(vals)
+        expected_lag = int(4.0 * ((t / 100.0) ** (2.0 / 9.0)))
+        self.assertEqual(res["max_lag"], expected_lag)
+        self.assertGreater(res["long_run_var_ratio"], 2.0)
+        self.assertGreater(res["hac_se"], res["naive_se"])
+        self.assertLess(abs(res["hac_t_stat"]), abs(res["naive_t_stat"]))
+        self.assertAlmostEqual(res["hac_var"], newey_west_hac_variance(vals), places=12)
+
+        # Explicit max_lag override = 0 reduces HAC variance to sample gamma_0.
+        res_lag0 = newey_west_t_stat(vals, max_lag=0)
+        self.assertEqual(res_lag0["max_lag"], 0)
+        self.assertAlmostEqual(res_lag0["long_run_var_ratio"], 1.0, places=12)
+        self.assertAlmostEqual(res_lag0["hac_var"], res_lag0["gamma_0"], places=12)
+
+        # Explicit larger max_lag shrinks t-stat further on strongly persistent AR(1).
+        res_lag10 = newey_west_t_stat(vals, max_lag=10)
+        self.assertEqual(res_lag10["max_lag"], 10)
+        self.assertGreater(res_lag10["long_run_var_ratio"], res["long_run_var_ratio"])
+        self.assertLess(abs(res_lag10["hac_t_stat"]), abs(res["hac_t_stat"]))
+
+        with self.assertRaises(ValueError):
+            newey_west_hac_variance([1.0])
+        with self.assertRaises(ValueError):
+            newey_west_t_stat(vals, max_lag=-1)
+
+    def test_stationary_block_bootstrap_deterministic_and_ci_bounds(self):
+        rng = random.Random(99)
+        pos_series = [1.5 + rng.gauss(0.0, 0.8) for _ in range(60)]
+        b1 = stationary_block_bootstrap(pos_series, avg_block_len=4.0, n_boot=2000, seed=42)
+        b2 = stationary_block_bootstrap(pos_series, avg_block_len=4.0, n_boot=2000, seed=42)
+        self.assertEqual(b1, b2)
+        self.assertEqual(b1["t"], 60)
+        self.assertEqual(b1["avg_block_len"], 4.0)
+        self.assertLess(b1["mean_ci95_lower"], b1["observed_mean"])
+        self.assertLess(b1["observed_mean"], b1["mean_ci95_upper"])
+        self.assertGreater(b1["mean_ci95_lower"], 0.0)
+        self.assertLess(b1["total_ci95_lower"], b1["observed_total"])
+        self.assertLess(b1["observed_total"], b1["total_ci95_upper"])
+        self.assertLess(b1["sharpe_ci95_lower"], b1["sharpe_ci95_upper"])
+        self.assertLess(b1["p_value"], 0.05)
+
+        # Zero-centered noise should not spuriously reject H0: mean == 0.
+        noise = [rng.gauss(0.0, 1.0) for _ in range(60)]
+        b_noise = stationary_block_bootstrap(noise, avg_block_len=4.0, n_boot=1000, seed=7)
+        self.assertGreater(b_noise["p_value"], 0.05)
+
+        with self.assertRaises(ValueError):
+            stationary_block_bootstrap([1.0, 2.0])
+        with self.assertRaises(ValueError):
+            stationary_block_bootstrap(pos_series, avg_block_len=0.5)
+
+    def test_risk_adjusted_metrics_per_10h_unit_no_252_annualization(self):
+        # Exact path on $500 initial capital:
+        # w0: +10 -> 510 (peak 510, dd 0)
+        # w1: -5  -> 505 (peak 510, dd 5 = 0.98039%)
+        # w2: -10 -> 495 (peak 510, dd 15 = 2.94118%)
+        # w3: +15 -> 510 (peak 510, exact recovery -> cur_uw = 0)
+        # w4: +5  -> 515 (peak 515, dd 0)
+        pnl = [10.0, -5.0, -10.0, 15.0, 5.0]
+        m = risk_adjusted_metrics(pnl, initial_capital=500.0)
+        self.assertEqual(m["unit"], "10h_independent_window")
+        self.assertEqual(m["windows"], 5)
+        self.assertAlmostEqual(m["total_pnl_usd"], 15.0)
+        self.assertAlmostEqual(m["mean_pnl_usd"], 3.0)
+        self.assertAlmostEqual(m["max_drawdown_usd"], 15.0)
+        expected_max_dd_pct = (15.0 / 510.0) * 100.0
+        self.assertAlmostEqual(m["max_drawdown_pct"], expected_max_dd_pct, places=9)
+        self.assertEqual(m["longest_underwater_windows"], 2)
+        self.assertAlmostEqual(m["win_rate"], 0.6)
+        self.assertAlmostEqual(m["profit_factor"], 30.0 / 15.0)
+        expected_dd_dev = math.sqrt((0.0 + 25.0 + 100.0 + 0.0 + 0.0) / 5.0)
+        self.assertAlmostEqual(m["sortino"], 3.0 / expected_dd_dev, places=9)
+        # Strictly per 10h unit (not multiplied by 252!)
+        expected_calmar = ((3.0 / 500.0) * 100.0) / expected_max_dd_pct
+        self.assertAlmostEqual(m["calmar"], expected_calmar, places=9)
+        expected_ulcer = math.sqrt((0.0 + (5.0 / 510.0 * 100.0) ** 2 + expected_max_dd_pct ** 2 + 0.0 + 0.0) / 5.0)
+        self.assertAlmostEqual(m["ulcer_index"], expected_ulcer, places=9)
+        self.assertEqual(len(m["underwater_series"]), 5)
+        self.assertAlmostEqual(m["underwater_series"][2], -expected_max_dd_pct, places=9)
+        self.assertEqual(m["underwater_series"][3], 0.0)
 
 
 if __name__ == "__main__":

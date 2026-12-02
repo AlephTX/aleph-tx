@@ -1,0 +1,915 @@
+#!/usr/bin/env python3
+"""Deterministic 5-attack adversarial Quant Breaker harness.
+
+Pure Python stdlib only (no external packages, zero network calls). Evaluates
+candidate strategies against five falsification attacks and emits a structured
+`SURVIVED` or `BREAKER_KILLED` verdict with exact counterexamples:
+
+1. Leave-One-Symbol-Out (LOSO) concentration decapitation (`Ex-Top1`, `Ex-Top2`)
+2. Parameter neighborhood perturbation cliff (`+/-10%`, `+/-20%` neighbors)
+3. Worst single 10h window survival & drawdown check
+4. Extra-bps cost breakeven sweep (`0 / 0.25 / 0.50 / 1.00 bp`)
+5. Latency / HTTP-429 degradation slope check (`10/310` vs `310/310_feed250`)
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from dataclasses import dataclass
+import json
+import math
+from pathlib import Path
+import sys
+from typing import Any, Mapping, Sequence
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from audit_multiple_testing_overfitting import risk_adjusted_metrics  # noqa: E402
+
+DEFAULT_COST_SWEEP_BPS: tuple[float, ...] = (0.0, 0.25, 0.50, 1.00)
+
+
+@dataclass(frozen=True)
+class BreakerThresholds:
+    """Configurable falsification thresholds for the 5-attack Breaker suite."""
+
+    initial_capital_usd: float = 500.0
+    max_single_symbol_share: float = 0.50
+    require_ex_top2_positive: bool = True
+    min_neighbor_survival_fraction: float = 0.75
+    max_cliff_drop_pct: float = 85.0
+    max_neighbor_cv: float | None = None
+    max_single_window_loss_usd: float | None = None
+    max_drawdown_usd: float | None = None
+    max_margin_utilization: float = 1.0
+    min_breakeven_extra_bps: float = 0.25
+    cost_sweep_bps: tuple[float, ...] = DEFAULT_COST_SWEEP_BPS
+    max_latency_drop_pct: float = 50.0
+    max_orphan_rate_jump: float = 0.05
+    require_degraded_positive: bool = True
+    strict: bool = False
+
+    def resolved_max_window_loss(self) -> float:
+        if self.max_single_window_loss_usd is not None:
+            return float(self.max_single_window_loss_usd)
+        return 0.15 * float(self.initial_capital_usd)
+
+    def resolved_max_drawdown(self) -> float:
+        if self.max_drawdown_usd is not None:
+            return float(self.max_drawdown_usd)
+        return 0.25 * float(self.initial_capital_usd)
+
+
+def _finite_float(val: Any, default: float | None = None) -> float | None:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return default
+    return f if math.isfinite(f) else default
+
+
+def _first_finite(mapping: Mapping[str, Any], keys: Sequence[str], default: float | None = None) -> float | None:
+    for key in keys:
+        if key in mapping:
+            f = _finite_float(mapping.get(key))
+            if f is not None:
+                return f
+    return default
+
+
+def _extract_windows_and_symbols(
+    payload: Any,
+    *,
+    arm: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, float], float | None]:
+    """Normalize generic, v5b-style, and Track 03 inputs into windows, symbol nets, and notional."""
+    windows: list[dict[str, Any]] = []
+    symbol_nets: dict[str, float] = defaultdict(float)
+    has_symbol_data = False
+    explicit_notional: float | None = None
+
+    if isinstance(payload, list):
+        for idx, item in enumerate(payload):
+            if isinstance(item, (int, float)) and not isinstance(item, bool):
+                windows.append({"window_id": f"W{idx + 1:02d}", "net_cash_usd": float(item)})
+            elif isinstance(item, Mapping):
+                net = _first_finite(
+                    item,
+                    ("net_cash_usd", "portfolio_net_cash_usd", "net_usd", "mtm_net_usd", "net", "pnl_usd", "pnl"),
+                )
+                if net is None:
+                    continue
+                win_id = str(item.get("window_id") or item.get("win") or item.get("id") or f"W{idx + 1:02d}")
+                ntl = _first_finite(
+                    item,
+                    ("traded_notional_usd", "portfolio_traded_notional_usd", "gross_turnover", "notional_usd"),
+                )
+                dd = _first_finite(item, ("max_drawdown_usd", "max_portfolio_drawdown_usd", "max_drawdown"))
+                m_util = _first_finite(item, ("peak_margin_utilization", "margin_utilization"))
+                windows.append({
+                    "window_id": win_id,
+                    "net_cash_usd": net,
+                    "traded_notional_usd": ntl,
+                    "max_drawdown_usd": dd,
+                    "peak_margin_utilization": m_util,
+                })
+        return windows, dict(symbol_nets) if has_symbol_data else {}, explicit_notional
+
+    if not isinstance(payload, Mapping):
+        raise ValueError("input payload must be a JSON object or list")
+
+    # 1. Track 03 rows format (`rows`: [{win, symbol, arm, mtm_net_usd, ...}])
+    if isinstance(payload.get("rows"), list) and payload["rows"] and isinstance(payload["rows"][0], Mapping):
+        rows = payload["rows"]
+        selected_arm = arm
+        if selected_arm is None:
+            arm_totals: dict[str, float] = defaultdict(float)
+            for row in rows:
+                r_arm = row.get("arm")
+                r_net = _first_finite(row, ("mtm_net_usd", "net_cash_usd", "net"))
+                if r_arm is not None and r_net is not None:
+                    arm_totals[str(r_arm)] += r_net
+            if arm_totals:
+                selected_arm = max(sorted(arm_totals.keys()), key=lambda k: arm_totals[k])
+
+        by_win: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            if selected_arm is not None and row.get("arm") is not None and str(row.get("arm")) != selected_arm:
+                continue
+            win_id = str(row.get("win") or row.get("window_id") or row.get("start") or "W01")
+            net = _first_finite(row, ("mtm_net_usd", "net_cash_usd", "net_usd", "net"))
+            if net is None:
+                continue
+            ntl = _first_finite(
+                row,
+                ("target_executed_fill_notional_usd", "traded_notional_usd", "gross_turnover", "ntl"),
+                0.0,
+            ) or 0.0
+            entry = by_win.setdefault(win_id, {"window_id": win_id, "net_cash_usd": 0.0, "traded_notional_usd": 0.0})
+            entry["net_cash_usd"] += net
+            entry["traded_notional_usd"] += ntl
+            sym = row.get("symbol") or row.get("sym")
+            if sym:
+                symbol_nets[str(sym)] += net
+                has_symbol_data = True
+        windows = [by_win[k] for k in by_win]
+
+    # 2. Windows list (generic or v5b portfolio suite)
+    if not windows and isinstance(payload.get("windows"), list):
+        for idx, item in enumerate(payload["windows"]):
+            if isinstance(item, (int, float)) and not isinstance(item, bool):
+                windows.append({"window_id": f"W{idx + 1:02d}", "net_cash_usd": float(item)})
+                continue
+            if not isinstance(item, Mapping):
+                continue
+            net = _first_finite(
+                item,
+                ("net_cash_usd", "portfolio_net_cash_usd", "net_usd", "mtm_net_usd", "net_liquidation_pnl", "net", "pnl_usd", "pnl"),
+            )
+            if net is None:
+                continue
+            win_id = str(item.get("window_id") or item.get("win") or item.get("id") or f"W{idx + 1:02d}")
+            ntl = _first_finite(
+                item,
+                ("traded_notional_usd", "portfolio_traded_notional_usd", "gross_turnover", "notional_usd"),
+            )
+            dd = _first_finite(item, ("max_drawdown_usd", "max_portfolio_drawdown_usd", "max_drawdown"))
+            m_util = _first_finite(item, ("peak_margin_utilization", "margin_utilization"))
+            windows.append({
+                "window_id": win_id,
+                "net_cash_usd": net,
+                "traded_notional_usd": ntl,
+                "max_drawdown_usd": dd,
+                "peak_margin_utilization": m_util,
+            })
+            # Extract per-window symbol breakdown if present
+            win_syms = item.get("symbols")
+            if isinstance(win_syms, Mapping):
+                for s_name, s_val in win_syms.items():
+                    s_net = _finite_float(s_val) if not isinstance(s_val, Mapping) else _first_finite(
+                        s_val, ("net_cash_usd", "net_usd", "net")
+                    )
+                    if s_net is not None:
+                        symbol_nets[str(s_name)] += s_net
+                        has_symbol_data = True
+            elif isinstance(win_syms, list):
+                for s_obj in win_syms:
+                    if not isinstance(s_obj, Mapping):
+                        continue
+                    s_name = s_obj.get("symbol")
+                    rep = s_obj.get("report") if isinstance(s_obj.get("report"), Mapping) else s_obj
+                    s_net = _first_finite(rep, ("net_cash_usd", "net_usd", "mtm_net_usd", "net"))
+                    if s_name and s_net is not None:
+                        symbol_nets[str(s_name)] += s_net
+                        has_symbol_data = True
+
+    # 3. Single PortfolioBasisReplayReport / flat window fallback
+    if not windows and "portfolio_net_cash_usd" in payload:
+        net = _finite_float(payload["portfolio_net_cash_usd"])
+        if net is not None:
+            windows.append({
+                "window_id": str(payload.get("window_id") or "W01"),
+                "net_cash_usd": net,
+                "traded_notional_usd": _finite_float(payload.get("portfolio_traded_notional_usd")),
+                "max_drawdown_usd": _finite_float(payload.get("max_portfolio_drawdown_usd")),
+            })
+    elif not windows and isinstance(payload.get("period_pnl"), list):
+        for idx, val in enumerate(payload["period_pnl"]):
+            f = _finite_float(val)
+            if f is not None:
+                windows.append({"window_id": f"W{idx + 1:02d}", "net_cash_usd": f})
+
+    # Top-level symbols override/supplement when window-level symbols were not present
+    if not has_symbol_data and "symbols" in payload:
+        top_syms = payload["symbols"]
+        if isinstance(top_syms, Mapping):
+            for s_name, s_val in top_syms.items():
+                if isinstance(s_val, Mapping):
+                    rep = s_val.get("report") if isinstance(s_val.get("report"), Mapping) else s_val
+                    s_net = _first_finite(rep, ("net_cash_usd", "net_usd", "mtm_net_usd", "net", "pnl_usd"))
+                else:
+                    s_net = _finite_float(s_val)
+                if s_net is not None:
+                    symbol_nets[str(s_name)] += s_net
+                    has_symbol_data = True
+        elif isinstance(top_syms, list):
+            for s_obj in top_syms:
+                if not isinstance(s_obj, Mapping):
+                    continue
+                s_name = s_obj.get("symbol")
+                rep = s_obj.get("report") if isinstance(s_obj.get("report"), Mapping) else s_obj
+                s_net = _first_finite(rep, ("net_cash_usd", "net_usd", "mtm_net_usd", "net", "pnl_usd"))
+                if s_name and s_net is not None:
+                    symbol_nets[str(s_name)] += s_net
+                    has_symbol_data = True
+
+    explicit_notional = _first_finite(
+        payload,
+        ("total_traded_notional_usd", "portfolio_traded_notional_usd", "traded_notional_usd", "gross_turnover"),
+    )
+    return windows, (dict(symbol_nets) if has_symbol_data else {}), explicit_notional
+
+
+def attack_loso_concentration(
+    symbol_nets: Mapping[str, float],
+    thresholds: BreakerThresholds,
+) -> dict[str, Any]:
+    """Attack 1: Leave-One-Symbol-Out concentration decapitation (`Ex-Top1`, `Ex-Top2`)."""
+    if not symbol_nets:
+        killed = thresholds.strict
+        return {
+            "attack": "attack_1_loso",
+            "name": "Leave-One-Symbol-Out Concentration Decapitation",
+            "status": "BREAKER_KILLED" if killed else "NOT_EVALUATED",
+            "passed": False if killed else None,
+            "counterexamples": (
+                [{"reason": "missing_symbol_breakdown"}] if killed else []
+            ),
+            "metrics": {"symbol_count": 0},
+        }
+
+    cleaned = {str(k): float(v) for k, v in symbol_nets.items()}
+    ranked = sorted(cleaned.items(), key=lambda kv: (-kv[1], kv[0]))
+    total_net = math.fsum(cleaned.values())
+    top1_sym, top1_net = ranked[0]
+    ex_top1_net = total_net - top1_net
+    top1_share = (top1_net / total_net) if total_net > 0.0 else (1.0 if top1_net > 0.0 else 0.0)
+
+    top2_sym: str | None = None
+    top2_net: float | None = None
+    ex_top2_net: float | None = None
+    if len(ranked) >= 2:
+        top2_sym, top2_net = ranked[1]
+        ex_top2_net = total_net - top1_net - top2_net
+
+    counterexamples: list[dict[str, Any]] = []
+    if total_net <= 0.0:
+        counterexamples.append({
+            "type": "nonpositive_universe_net",
+            "total_net_usd": total_net,
+        })
+    if len(ranked) == 1:
+        if 1.0 > thresholds.max_single_symbol_share:
+            counterexamples.append({
+                "type": "single_symbol_universe_concentration",
+                "symbol": top1_sym,
+                "label": f"Ex-{top1_sym}",
+                "share": 1.0,
+                "limit": thresholds.max_single_symbol_share,
+                "remaining_net_usd": 0.0,
+            })
+    else:
+        if top1_share > thresholds.max_single_symbol_share:
+            counterexamples.append({
+                "type": "single_symbol_concentration",
+                "symbol": top1_sym,
+                "label": f"Ex-{top1_sym}",
+                "symbol_net_usd": top1_net,
+                "total_net_usd": total_net,
+                "share": top1_share,
+                "limit": thresholds.max_single_symbol_share,
+                "remaining_net_usd": ex_top1_net,
+            })
+        if ex_top1_net <= 0.0:
+            counterexamples.append({
+                "type": "ex_top1_nonpositive",
+                "removed": [top1_sym],
+                "label": f"Ex-{top1_sym}",
+                "remaining_net_usd": ex_top1_net,
+            })
+        if len(ranked) >= 3 and thresholds.require_ex_top2_positive and ex_top2_net is not None and ex_top2_net <= 0.0:
+            counterexamples.append({
+                "type": "ex_top2_nonpositive",
+                "removed": [top1_sym, top2_sym],
+                "label": f"Ex-{top1_sym}+{top2_sym}",
+                "remaining_net_usd": ex_top2_net,
+            })
+
+    passed = len(counterexamples) == 0
+    return {
+        "attack": "attack_1_loso",
+        "name": "Leave-One-Symbol-Out Concentration Decapitation",
+        "status": "SURVIVED" if passed else "BREAKER_KILLED",
+        "passed": passed,
+        "counterexamples": counterexamples,
+        "metrics": {
+            "symbol_count": len(ranked),
+            "total_net_usd": total_net,
+            "top1_symbol": top1_sym,
+            "top1_net_usd": top1_net,
+            "top1_share": top1_share,
+            "ex_top1_label": f"Ex-{top1_sym}",
+            "ex_top1_net_usd": ex_top1_net,
+            "top2_symbol": top2_sym,
+            "top2_net_usd": top2_net,
+            "ex_top2_label": f"Ex-{top1_sym}+{top2_sym}" if top2_sym else None,
+            "ex_top2_net_usd": ex_top2_net,
+            "max_single_symbol_share_limit": thresholds.max_single_symbol_share,
+            "by_symbol_net_usd": dict(ranked),
+        },
+    }
+
+
+def _normalize_neighbors(raw_neighbors: Any) -> tuple[list[dict[str, Any]], float | None]:
+    if raw_neighbors is None:
+        return [], None
+    entries: list[dict[str, Any]] = []
+    baseline_net: float | None = None
+
+    items: list[tuple[str, Mapping[str, Any]]] = []
+    if isinstance(raw_neighbors, Mapping):
+        if isinstance(raw_neighbors.get("neighbors"), list):
+            return _normalize_neighbors(raw_neighbors["neighbors"])
+        for k, v in raw_neighbors.items():
+            if isinstance(v, Mapping):
+                items.append((str(k), v))
+            else:
+                f = _finite_float(v)
+                if f is not None:
+                    items.append((str(k), {"net_cash_usd": f}))
+    elif isinstance(raw_neighbors, list):
+        for idx, v in enumerate(raw_neighbors):
+            if isinstance(v, Mapping):
+                label = str(v.get("label") or v.get("param") or v.get("name") or f"neighbor_{idx + 1}")
+                items.append((label, v))
+
+    for label, obj in items:
+        net = _first_finite(obj, ("net_cash_usd", "portfolio_net_cash_usd", "net_usd", "mtm_net_usd", "net"))
+        if net is None and isinstance(obj.get("windows"), list):
+            w_vals = [_finite_float(w) for w in obj["windows"]]
+            if w_vals and all(x is not None for x in w_vals):
+                net = math.fsum(x for x in w_vals if x is not None)
+        if net is None:
+            continue
+        pct = _first_finite(obj, ("perturbation_pct", "delta_pct", "pct"))
+        if pct is not None and abs(pct) == 0.0:
+            baseline_net = net
+            continue
+        entries.append({
+            "label": label,
+            "param": str(obj.get("param") or label),
+            "perturbation_pct": pct,
+            "net_usd": net,
+        })
+    return entries, baseline_net
+
+
+def attack_param_neighborhood(
+    raw_neighbors: Any,
+    baseline_net_usd: float | None,
+    thresholds: BreakerThresholds,
+) -> dict[str, Any]:
+    """Attack 2: Parameter neighborhood perturbation cliff (`+/-10%`, `+/-20%`)."""
+    neighbors, embedded_baseline = _normalize_neighbors(raw_neighbors)
+    eff_baseline = baseline_net_usd if baseline_net_usd is not None else embedded_baseline
+
+    if not neighbors:
+        killed = thresholds.strict
+        return {
+            "attack": "attack_2_param_neighborhood",
+            "name": "Parameter Neighborhood Perturbation Cliff",
+            "status": "BREAKER_KILLED" if killed else "NOT_EVALUATED",
+            "passed": False if killed else None,
+            "counterexamples": (
+                [{"reason": "missing_param_neighborhood"}] if killed else []
+            ),
+            "metrics": {"neighbor_count": 0},
+        }
+
+    nets = [n["net_usd"] for n in neighbors]
+    n_count = len(nets)
+    survived = [n for n in neighbors if n["net_usd"] > 0.0]
+    survival_fraction = len(survived) / n_count
+    mean_net = math.fsum(nets) / n_count
+    variance = math.fsum((x - mean_net) ** 2 for x in nets) / max(n_count - 1, 1) if n_count >= 2 else 0.0
+    std_net = math.sqrt(max(0.0, variance))
+    cv = (std_net / abs(mean_net)) if abs(mean_net) > 1e-12 else None
+
+    counterexamples: list[dict[str, Any]] = []
+    max_drop_pct: float | None = None
+    for n in neighbors:
+        drop_pct = None
+        if eff_baseline is not None and eff_baseline > 0.0:
+            drop_pct = ((eff_baseline - n["net_usd"]) / eff_baseline) * 100.0
+            if max_drop_pct is None or drop_pct > max_drop_pct:
+                max_drop_pct = drop_pct
+        if n["net_usd"] <= 0.0 or (drop_pct is not None and drop_pct > thresholds.max_cliff_drop_pct):
+            counterexamples.append({
+                "type": "neighbor_failure" if n["net_usd"] <= 0.0 else "parameter_cliff",
+                "param": n["param"],
+                "label": n["label"],
+                "perturbation_pct": n["perturbation_pct"],
+                "net_usd": n["net_usd"],
+                "baseline_net_usd": eff_baseline,
+                "drop_vs_baseline_pct": drop_pct,
+            })
+
+    failed_reasons: list[str] = []
+    if survival_fraction < thresholds.min_neighbor_survival_fraction:
+        failed_reasons.append("survival_fraction_below_threshold")
+    if max_drop_pct is not None and max_drop_pct > thresholds.max_cliff_drop_pct:
+        failed_reasons.append("parameter_cliff_drop_exceeded")
+    if thresholds.max_neighbor_cv is not None and (cv is None or cv > thresholds.max_neighbor_cv):
+        failed_reasons.append("neighbor_variance_cv_exceeded")
+        counterexamples.append({
+            "type": "neighbor_cv_exceeded",
+            "cv": cv,
+            "limit": thresholds.max_neighbor_cv,
+            "variance": variance,
+        })
+
+    passed = len(failed_reasons) == 0
+    return {
+        "attack": "attack_2_param_neighborhood",
+        "name": "Parameter Neighborhood Perturbation Cliff",
+        "status": "SURVIVED" if passed else "BREAKER_KILLED",
+        "passed": passed,
+        "counterexamples": [] if passed else counterexamples,
+        "metrics": {
+            "neighbor_count": n_count,
+            "survived_count": len(survived),
+            "survival_fraction": survival_fraction,
+            "min_survival_fraction_limit": thresholds.min_neighbor_survival_fraction,
+            "baseline_net_usd": eff_baseline,
+            "neighbor_mean_net_usd": mean_net,
+            "neighbor_variance": variance,
+            "neighbor_std": std_net,
+            "neighbor_cv": cv,
+            "min_neighbor_net_usd": min(nets),
+            "max_neighbor_net_usd": max(nets),
+            "max_drop_vs_baseline_pct": max_drop_pct,
+        },
+    }
+
+
+def attack_worst_window(
+    windows: Sequence[Mapping[str, Any]],
+    thresholds: BreakerThresholds,
+) -> dict[str, Any]:
+    """Attack 3: Worst single 10h window survival & drawdown check."""
+    if not windows:
+        killed = thresholds.strict
+        return {
+            "attack": "attack_3_worst_window",
+            "name": "Worst Single 10h Window Survival & Drawdown",
+            "status": "BREAKER_KILLED" if killed else "NOT_EVALUATED",
+            "passed": False if killed else None,
+            "counterexamples": [{"reason": "missing_window_series"}] if killed else [],
+            "metrics": {"windows": 0},
+        }
+
+    nets = [float(w["net_cash_usd"]) for w in windows]
+    total_net = math.fsum(nets)
+    risk = risk_adjusted_metrics(nets, initial_capital=thresholds.initial_capital_usd)
+    worst_win = min(windows, key=lambda w: float(w["net_cash_usd"]))
+    worst_net = float(worst_win["net_cash_usd"])
+    reported_dds = [
+        (str(w["window_id"]), float(w["max_drawdown_usd"]))
+        for w in windows
+        if w.get("max_drawdown_usd") is not None
+    ]
+    max_intrawin_dd = max((dd for _, dd in reported_dds), default=0.0)
+    eff_max_dd = max(float(risk["max_drawdown_usd"]), max_intrawin_dd)
+
+    max_loss_limit = thresholds.resolved_max_window_loss()
+    max_dd_limit = thresholds.resolved_max_drawdown()
+
+    counterexamples: list[dict[str, Any]] = []
+    if total_net <= 0.0:
+        counterexamples.append({
+            "type": "nonpositive_total_net",
+            "total_net_usd": total_net,
+        })
+    for w in windows:
+        w_net = float(w["net_cash_usd"])
+        if w_net < -max_loss_limit:
+            counterexamples.append({
+                "type": "worst_window_loss_breach",
+                "window_id": w["window_id"],
+                "net_cash_usd": w_net,
+                "limit_min_net_usd": -max_loss_limit,
+            })
+        w_dd = _finite_float(w.get("max_drawdown_usd"))
+        if w_dd is not None and w_dd > max_dd_limit:
+            counterexamples.append({
+                "type": "intrawindow_drawdown_breach",
+                "window_id": w["window_id"],
+                "intrawindow_drawdown_usd": w_dd,
+                "limit_usd": max_dd_limit,
+            })
+        w_margin = _finite_float(w.get("peak_margin_utilization"))
+        if w_margin is not None and w_margin > thresholds.max_margin_utilization:
+            counterexamples.append({
+                "type": "margin_utilization_breach",
+                "window_id": w["window_id"],
+                "peak_margin_utilization": w_margin,
+                "limit": thresholds.max_margin_utilization,
+            })
+
+    if float(risk["max_drawdown_usd"]) > max_dd_limit:
+        counterexamples.append({
+            "type": "curve_drawdown_breach",
+            "curve_max_drawdown_usd": risk["max_drawdown_usd"],
+            "curve_max_drawdown_pct": risk["max_drawdown_pct"],
+            "limit_usd": max_dd_limit,
+        })
+
+    passed = len(counterexamples) == 0
+    return {
+        "attack": "attack_3_worst_window",
+        "name": "Worst Single 10h Window Survival & Drawdown",
+        "status": "SURVIVED" if passed else "BREAKER_KILLED",
+        "passed": passed,
+        "counterexamples": counterexamples,
+        "metrics": {
+            "windows": len(windows),
+            "total_net_usd": total_net,
+            "worst_window_id": worst_win["window_id"],
+            "worst_window_net_usd": worst_net,
+            "curve_max_drawdown_usd": risk["max_drawdown_usd"],
+            "curve_max_drawdown_pct": risk["max_drawdown_pct"],
+            "max_intrawindow_drawdown_usd": max_intrawin_dd if reported_dds else None,
+            "effective_max_drawdown_usd": eff_max_dd,
+            "longest_underwater_windows": risk["longest_underwater_windows"],
+            "max_single_window_loss_limit_usd": max_loss_limit,
+            "max_drawdown_limit_usd": max_dd_limit,
+        },
+    }
+
+
+def attack_cost_breakeven_sweep(
+    total_net_usd: float | None,
+    total_traded_notional_usd: float | None,
+    thresholds: BreakerThresholds,
+) -> dict[str, Any]:
+    """Attack 4: Extra-bps cost breakeven sweep (`0 / 0.25 / 0.50 / 1.00 bp`)."""
+    if total_net_usd is None or total_traded_notional_usd is None or total_traded_notional_usd <= 0.0:
+        killed = thresholds.strict
+        return {
+            "attack": "attack_4_cost_sweep",
+            "name": "Extra-bps Cost Breakeven Sweep",
+            "status": "BREAKER_KILLED" if killed else "NOT_EVALUATED",
+            "passed": False if killed else None,
+            "counterexamples": [{"reason": "missing_or_zero_traded_notional"}] if killed else [],
+            "metrics": {
+                "total_net_usd": total_net_usd,
+                "total_traded_notional_usd": total_traded_notional_usd,
+            },
+        }
+
+    breakeven_extra_bps = (total_net_usd / total_traded_notional_usd) * 10_000.0
+    sweep: list[dict[str, Any]] = []
+    for bps in thresholds.cost_sweep_bps:
+        extra_cost = total_traded_notional_usd * (bps / 10_000.0)
+        net_after = total_net_usd - extra_cost
+        cost_per_m = (-net_after / total_traded_notional_usd) * 1_000_000.0
+        sweep.append({
+            "extra_bps": bps,
+            "extra_cost_usd": extra_cost,
+            "net_cash_usd": net_after,
+            "cost_per_million_usd": cost_per_m,
+            "positive": net_after > 0.0,
+        })
+
+    counterexamples: list[dict[str, Any]] = []
+    if breakeven_extra_bps < thresholds.min_breakeven_extra_bps:
+        net_at_req = total_net_usd - total_traded_notional_usd * (thresholds.min_breakeven_extra_bps / 10_000.0)
+        counterexamples.append({
+            "type": "breakeven_bps_below_floor",
+            "breakeven_extra_bps": breakeven_extra_bps,
+            "required_min_extra_bps": thresholds.min_breakeven_extra_bps,
+            "net_at_required_bps_usd": net_at_req,
+        })
+
+    passed = len(counterexamples) == 0
+    return {
+        "attack": "attack_4_cost_sweep",
+        "name": "Extra-bps Cost Breakeven Sweep",
+        "status": "SURVIVED" if passed else "BREAKER_KILLED",
+        "passed": passed,
+        "counterexamples": counterexamples,
+        "metrics": {
+            "total_net_usd": total_net_usd,
+            "total_traded_notional_usd": total_traded_notional_usd,
+            "breakeven_extra_bps": breakeven_extra_bps,
+            "required_min_extra_bps": thresholds.min_breakeven_extra_bps,
+            "sweep": sweep,
+        },
+    }
+
+
+def _extract_latency_pair(
+    raw_cohorts: Any,
+    fallback_baseline_net: float | None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    if raw_cohorts is None:
+        return None, None
+
+    entries: list[dict[str, Any]] = []
+    if isinstance(raw_cohorts, Mapping):
+        if "baseline" in raw_cohorts and ("degraded" in raw_cohorts or "stressed" in raw_cohorts):
+            b = raw_cohorts["baseline"]
+            d = raw_cohorts.get("degraded") or raw_cohorts.get("stressed")
+            if isinstance(b, Mapping) and isinstance(d, Mapping):
+                return dict(b, label=str(b.get("label") or "10/310")), dict(d, label=str(d.get("label") or "310/310_feed250"))
+        # Could be single degraded cohort passed via --degraded
+        if any(k in raw_cohorts for k in ("net_cash_usd", "portfolio_net_cash_usd", "windows", "net_usd")):
+            deg_net = _first_finite(raw_cohorts, ("net_cash_usd", "portfolio_net_cash_usd", "net_usd", "net"))
+            if deg_net is None and isinstance(raw_cohorts.get("windows"), list):
+                w, _, _ = _extract_windows_and_symbols(raw_cohorts)
+                deg_net = math.fsum(x["net_cash_usd"] for x in w) if w else None
+            if deg_net is not None and fallback_baseline_net is not None:
+                base = {"label": "10/310", "net_cash_usd": fallback_baseline_net}
+                deg = dict(raw_cohorts)
+                deg.setdefault("label", "310/310_feed250")
+                deg["net_cash_usd"] = deg_net
+                return base, deg
+        for k, v in raw_cohorts.items():
+            if isinstance(v, Mapping):
+                net = _first_finite(v, ("net_cash_usd", "portfolio_net_cash_usd", "net_usd", "net"))
+                if net is None and isinstance(v.get("windows"), list):
+                    w, _, _ = _extract_windows_and_symbols(v)
+                    net = math.fsum(x["net_cash_usd"] for x in w) if w else None
+                if net is not None:
+                    item = dict(v)
+                    item["label"] = str(v.get("label") or k)
+                    item["net_cash_usd"] = net
+                    entries.append(item)
+    elif isinstance(raw_cohorts, list):
+        for idx, v in enumerate(raw_cohorts):
+            if not isinstance(v, Mapping):
+                continue
+            net = _first_finite(v, ("net_cash_usd", "portfolio_net_cash_usd", "net_usd", "net"))
+            if net is not None:
+                item = dict(v)
+                item["label"] = str(v.get("label") or f"cohort_{idx + 1}")
+                item["net_cash_usd"] = net
+                entries.append(item)
+
+    if len(entries) < 2:
+        return None, None
+
+    by_label = {e["label"].lower(): e for e in entries}
+    base = by_label.get("10/310") or by_label.get("baseline") or entries[0]
+    deg = by_label.get("310/310_feed250") or by_label.get("degraded") or by_label.get("stressed") or entries[-1]
+    return base, deg
+
+
+def _orphan_rate(cohort: Mapping[str, Any]) -> float | None:
+    rate = _finite_float(cohort.get("orphan_rate"))
+    if rate is not None:
+        return rate
+    orphans = _first_finite(cohort, ("single_leg_orphans", "total_single_leg_orphans", "orphans"))
+    fills = _first_finite(cohort, ("entries_filled", "total_entries_filled", "fills", "trades"))
+    if orphans is not None and fills is not None and fills > 0.0:
+        return orphans / fills
+    return None
+
+
+def attack_latency_degradation(
+    raw_cohorts: Any,
+    fallback_baseline_net: float | None,
+    thresholds: BreakerThresholds,
+) -> dict[str, Any]:
+    """Attack 5: Latency / 429 degradation slope check (`10/310` vs `310/310_feed250`)."""
+    base, deg = _extract_latency_pair(raw_cohorts, fallback_baseline_net)
+    if base is None or deg is None:
+        killed = thresholds.strict
+        return {
+            "attack": "attack_5_latency_degradation",
+            "name": "Latency / 429 Degradation Slope",
+            "status": "BREAKER_KILLED" if killed else "NOT_EVALUATED",
+            "passed": False if killed else None,
+            "counterexamples": [{"reason": "missing_latency_or_degraded_cohort"}] if killed else [],
+            "metrics": {},
+        }
+
+    base_net = float(base["net_cash_usd"])
+    deg_net = float(deg["net_cash_usd"])
+    net_drop_pct = ((base_net - deg_net) / abs(base_net)) * 100.0 if abs(base_net) > 1e-12 else 0.0
+    retention = (deg_net / base_net) if base_net > 0.0 else None
+
+    base_lat = _finite_float(base.get("latency_ms"))
+    deg_lat = _finite_float(deg.get("latency_ms"))
+    slope_per_100ms = None
+    if base_lat is not None and deg_lat is not None and deg_lat > base_lat:
+        slope_per_100ms = (deg_net - base_net) / ((deg_lat - base_lat) / 100.0)
+
+    base_orphan_rate = _orphan_rate(base)
+    deg_orphan_rate = _orphan_rate(deg)
+    orphan_rate_jump = (
+        (deg_orphan_rate - base_orphan_rate)
+        if (base_orphan_rate is not None and deg_orphan_rate is not None)
+        else None
+    )
+
+    counterexamples: list[dict[str, Any]] = []
+    if thresholds.require_degraded_positive and deg_net <= 0.0:
+        counterexamples.append({
+            "type": "degraded_cohort_nonpositive",
+            "baseline_label": base["label"],
+            "degraded_label": deg["label"],
+            "baseline_net_usd": base_net,
+            "degraded_net_usd": deg_net,
+            "net_drop_pct": net_drop_pct,
+        })
+    if net_drop_pct > thresholds.max_latency_drop_pct:
+        counterexamples.append({
+            "type": "latency_degradation_cliff",
+            "baseline_label": base["label"],
+            "degraded_label": deg["label"],
+            "baseline_net_usd": base_net,
+            "degraded_net_usd": deg_net,
+            "net_drop_pct": net_drop_pct,
+            "limit_drop_pct": thresholds.max_latency_drop_pct,
+        })
+    if orphan_rate_jump is not None and orphan_rate_jump > thresholds.max_orphan_rate_jump:
+        counterexamples.append({
+            "type": "orphan_rate_jump_breach",
+            "baseline_orphan_rate": base_orphan_rate,
+            "degraded_orphan_rate": deg_orphan_rate,
+            "orphan_rate_jump": orphan_rate_jump,
+            "limit": thresholds.max_orphan_rate_jump,
+        })
+
+    passed = len(counterexamples) == 0
+    return {
+        "attack": "attack_5_latency_degradation",
+        "name": "Latency / 429 Degradation Slope",
+        "status": "SURVIVED" if passed else "BREAKER_KILLED",
+        "passed": passed,
+        "counterexamples": counterexamples,
+        "metrics": {
+            "baseline_label": base["label"],
+            "degraded_label": deg["label"],
+            "baseline_net_usd": base_net,
+            "degraded_net_usd": deg_net,
+            "net_retention_ratio": retention,
+            "net_drop_pct": net_drop_pct,
+            "max_latency_drop_pct_limit": thresholds.max_latency_drop_pct,
+            "slope_usd_per_100ms": slope_per_100ms,
+            "baseline_orphan_rate": base_orphan_rate,
+            "degraded_orphan_rate": deg_orphan_rate,
+            "orphan_rate_jump": orphan_rate_jump,
+            "max_orphan_rate_jump_limit": thresholds.max_orphan_rate_jump,
+            "rate_limit_blocked_entries": _first_finite(
+                deg, ("rate_limit_blocked_entries", "total_rate_limit_blocked_entries")
+            ),
+        },
+    }
+
+
+def run_breaker_suite(
+    payload: Any,
+    *,
+    param_neighborhood: Any = None,
+    latency_cohorts: Any = None,
+    arm: str | None = None,
+    thresholds: BreakerThresholds | None = None,
+) -> dict[str, Any]:
+    """Run all 5 adversarial Breaker attacks deterministically and return full verdict JSON."""
+    cfg = thresholds or BreakerThresholds()
+    windows, symbol_nets, explicit_notional = _extract_windows_and_symbols(payload, arm=arm)
+
+    total_net_usd = math.fsum(w["net_cash_usd"] for w in windows) if windows else (
+        math.fsum(symbol_nets.values()) if symbol_nets else None
+    )
+    win_notionals = [float(w["traded_notional_usd"]) for w in windows if w.get("traded_notional_usd") is not None]
+    total_notional = math.fsum(win_notionals) if win_notionals else explicit_notional
+
+    raw_neighbors = param_neighborhood
+    raw_latency = latency_cohorts
+    if isinstance(payload, Mapping):
+        if raw_neighbors is None:
+            raw_neighbors = payload.get("param_neighborhood") or payload.get("neighbors")
+        if raw_latency is None:
+            raw_latency = payload.get("latency_cohorts") or payload.get("degraded_cohort")
+
+    a1 = attack_loso_concentration(symbol_nets, cfg)
+    a2 = attack_param_neighborhood(raw_neighbors, total_net_usd, cfg)
+    a3 = attack_worst_window(windows, cfg)
+    a4 = attack_cost_breakeven_sweep(total_net_usd, total_notional, cfg)
+    a5 = attack_latency_degradation(raw_latency, total_net_usd, cfg)
+
+    attacks = [a1, a2, a3, a4, a5]
+    killed_attacks = [a["attack"] for a in attacks if a["status"] == "BREAKER_KILLED"]
+    not_evaluated = [a["attack"] for a in attacks if a["status"] == "NOT_EVALUATED"]
+    counterexamples = [
+        {"attack": a["attack"], **ce}
+        for a in attacks
+        for ce in a.get("counterexamples", [])
+    ]
+
+    verdict = "BREAKER_KILLED" if killed_attacks else "SURVIVED"
+    return {
+        "schema": "alephtx_quant_breaker_report_v1",
+        "verdict": verdict,
+        "strict": cfg.strict,
+        "killed_attacks": killed_attacks,
+        "not_evaluated_attacks": not_evaluated,
+        "counterexamples": counterexamples,
+        "summary": {
+            "total_net_usd": total_net_usd,
+            "total_traded_notional_usd": total_notional,
+            "windows": len(windows),
+            "symbols": len(symbol_nets),
+            "attacks_passed": sum(1 for a in attacks if a["status"] == "SURVIVED"),
+            "attacks_killed": len(killed_attacks),
+            "attacks_not_evaluated": len(not_evaluated),
+        },
+        "attacks": {
+            a["attack"]: a for a in attacks
+        },
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", type=Path, required=True, help="Primary strategy JSON report")
+    parser.add_argument("--param-grid", type=Path, default=None, help="Optional parameter neighborhood JSON")
+    parser.add_argument("--degraded", type=Path, default=None, help="Optional latency / 429 degraded cohort JSON")
+    parser.add_argument("--output", type=Path, default=None, help="Output path for breaker_report.json")
+    parser.add_argument("--arm", type=str, default=None, help="Optional arm selector for multi-arm Track 03 JSON")
+    parser.add_argument("--initial-capital", type=float, default=500.0)
+    parser.add_argument("--max-symbol-share", type=float, default=0.50)
+    parser.add_argument("--min-neighbor-survival", type=float, default=0.75)
+    parser.add_argument("--min-breakeven-bps", type=float, default=0.25)
+    parser.add_argument("--max-latency-drop-pct", type=float, default=50.0)
+    parser.add_argument("--strict", action="store_true", help="Fail closed if any of the 5 attacks lacks data")
+    args = parser.parse_args(argv)
+
+    payload = json.loads(args.input.read_text(encoding="utf-8"))
+    param_payload = json.loads(args.param_grid.read_text(encoding="utf-8")) if args.param_grid else None
+    degraded_payload = json.loads(args.degraded.read_text(encoding="utf-8")) if args.degraded else None
+
+    thresholds = BreakerThresholds(
+        initial_capital_usd=args.initial_capital,
+        max_single_symbol_share=args.max_symbol_share,
+        min_neighbor_survival_fraction=args.min_neighbor_survival,
+        min_breakeven_extra_bps=args.min_breakeven_bps,
+        max_latency_drop_pct=args.max_latency_drop_pct,
+        strict=args.strict,
+    )
+    report = run_breaker_suite(
+        payload,
+        param_neighborhood=param_payload,
+        latency_cohorts=degraded_payload,
+        arm=args.arm,
+        thresholds=thresholds,
+    )
+    text = json.dumps(report, indent=2, sort_keys=True, allow_nan=False)
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(text + "\n", encoding="utf-8")
+    else:
+        print(text)
+    return 0 if report["verdict"] == "SURVIVED" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

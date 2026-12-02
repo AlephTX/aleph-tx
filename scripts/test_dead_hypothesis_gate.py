@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/dead_hypothesis_gate.py."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from dead_hypothesis_gate import (
+    CANONICAL_KILLED_FAMILIES,
+    DeadHypothesisError,
+    assert_hypothesis_allowed,
+    build_family_registry,
+    load_inventory_records,
+)
+
+
+class DeadHypothesisGateTests(unittest.TestCase):
+    def test_builtin_canonical_killed_families_fail_closed(self) -> None:
+        expected = {
+            "B0_simultaneous_taker",
+            "t50_iso0",
+            "paired_breakeven_exit",
+            "four_coin_cross_sectional",
+            "track01_lead_lag_defense_exp_c",
+            "track02_arcus_x_lighter",
+            "track03_g4_high_freq_250rpm",
+            "unconditional_vvv_static_hedge",
+        }
+        self.assertEqual(len(CANONICAL_KILLED_FAMILIES), 8)
+        missing = Path("/tmp/definitely_missing_methodology_inventory_99999.ndjson")
+        for fam in expected:
+            with self.subTest(family=fam):
+                with self.assertRaises(DeadHypothesisError):
+                    assert_hypothesis_allowed(fam, inventory_path=missing)
+                with self.assertRaises(DeadHypothesisError):
+                    assert_hypothesis_allowed(fam, reopen_reason="   ", inventory_path=missing)
+                res = assert_hypothesis_allowed(
+                    fam,
+                    reopen_reason="New structural maker queue model on v6 feed",
+                    inventory_path=missing,
+                )
+                self.assertTrue(res["allowed"])
+                self.assertTrue(res["reopened"])
+
+    def test_missing_inventory_graceful_and_novel_family_allowed(self) -> None:
+        missing = Path("/tmp/nonexistent_inventory_for_gate_test.ndjson")
+        self.assertEqual(load_inventory_records(missing), [])
+        res = assert_hypothesis_allowed("track02_fresh_causal_basis_v7", inventory_path=missing)
+        self.assertTrue(res["allowed"])
+        self.assertEqual(res["status"], "UNREGISTERED")
+        self.assertFalse(res["reopened"])
+
+    def test_parses_legacy_18_key_and_newer_4_key_envelopes(self) -> None:
+        legacy_18 = {
+            "schema_version": 1,
+            "record_id": "rec-001",
+            "recorded_at_utc": "2026-11-17T08:00:00Z",
+            "track": "02_hedge_arbitrage",
+            "source_id": "vertox-review",
+            "family": "legacy_static_spread_scalper",
+            "verdict": "KILLED",
+            "reason": "Failed W19 continuous 10h net cash after taker fees",
+            "manifest_sha256": "abc123",
+            "window_ids": ["w19"],
+            "market": "NVDA",
+            "venue": "lighter",
+            "author": "researcher",
+            "tags": ["legacy"],
+            "metrics": {"net_usd": -12.4},
+            "notes": "legacy envelope",
+            "reopen_reason": "",
+            "extra_legacy_flag": True,
+        }
+        self.assertEqual(len(legacy_18), 18)
+
+        compact_4 = {
+            "strategy_family": "compact_toxic_taker_v2",
+            "status": "DEAD",
+            "kill_reason": "Breaker attack D collapsed at +0.25 bps",
+            "evidence_sha256": "def456",
+        }
+        self.assertEqual(len(compact_4), 4)
+
+        active_4 = {
+            "strategy_family": "candidate_clean_basis_v3",
+            "status": "CANDIDATE",
+            "kill_reason": "",
+            "evidence_sha256": "999aaa",
+        }
+        literature_only = {
+            "schema_version": 1,
+            "source_id": "rwa-audit",
+            "sha256": "fedcba",
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            inv = Path(tmp) / "methodology_inventory.ndjson"
+            inv.write_text(
+                "\n".join(
+                    [
+                        json.dumps(literature_only),
+                        json.dumps(legacy_18),
+                        "not-valid-json-line",
+                        json.dumps(compact_4),
+                        json.dumps(active_4),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            reg = build_family_registry(inv)
+            self.assertIn("legacy_static_spread_scalper", reg)
+            self.assertIn("compact_toxic_taker_v2", reg)
+            self.assertIn("candidate_clean_basis_v3", reg)
+
+            with self.assertRaises(DeadHypothesisError):
+                assert_hypothesis_allowed("legacy_static_spread_scalper", inventory_path=inv)
+            with self.assertRaises(DeadHypothesisError):
+                assert_hypothesis_allowed("compact_toxic_taker_v2", inventory_path=inv)
+
+            reopened = assert_hypothesis_allowed(
+                "compact_toxic_taker_v2",
+                reopen_reason="Switched from taker to post-only maker quote",
+                inventory_path=inv,
+            )
+            self.assertTrue(reopened["allowed"])
+            self.assertTrue(reopened["reopened"])
+            self.assertEqual(reopened["evidence_sha256"], "def456")
+
+            cand = assert_hypothesis_allowed("candidate_clean_basis_v3", inventory_path=inv)
+            self.assertTrue(cand["allowed"])
+            self.assertEqual(cand["status"], "CANDIDATE")
+
+    def test_append_only_status_transition_and_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            inv = Path(tmp) / "methodology_inventory.ndjson"
+            inv.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "strategy_family": "dynamic_hyp_x",
+                                "status": "CANDIDATE",
+                                "kill_reason": "",
+                                "evidence_sha256": "111",
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "strategy_family": "dynamic_hyp_x",
+                                "status": "FROZEN",
+                                "kill_reason": "PBO=0.72 > 0.50",
+                                "evidence_sha256": "222",
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            script = Path(__file__).resolve().parent / "dead_hypothesis_gate.py"
+            blocked = subprocess.run(
+                [sys.executable, str(script), "--family", "dynamic_hyp_x", "--inventory", str(inv)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn("PBO=0.72", blocked.stderr)
+
+            allowed = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "--family",
+                    "dynamic_hyp_x",
+                    "--reopen-reason",
+                    "Purged CV with HAC correction applied",
+                    "--inventory",
+                    str(inv),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(allowed.returncode, 0)
+            payload = json.loads(allowed.stdout)
+            self.assertTrue(payload["allowed"])
+            self.assertTrue(payload["reopened"])
+
+    def test_benign_notes_without_status_not_falsely_killed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            inv = Path(tmp) / "methodology_inventory.ndjson"
+            inv.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "family": "benign_note_only",
+                                "notes": "passed W39 regression cleanly",
+                                "summary": "diagnostic note only",
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "family": "explicit_kill_only",
+                                "kill_reason": "collapsed at +0.25bps cost stress",
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            script = Path(__file__).resolve().parent / "dead_hypothesis_gate.py"
+            benign = subprocess.run(
+                [sys.executable, str(script), "--family", "benign_note_only", "--inventory", str(inv)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(benign.returncode, 0, benign.stderr)
+            self.assertTrue(json.loads(benign.stdout)["allowed"])
+
+            killed = subprocess.run(
+                [sys.executable, str(script), "--family", "explicit_kill_only", "--inventory", str(inv)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(killed.returncode, 0)
+            self.assertIn("collapsed at +0.25bps", killed.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

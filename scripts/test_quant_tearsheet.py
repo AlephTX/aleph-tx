@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Unit tests for `scripts/quant_tearsheet.py`."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import random
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from quant_breaker_suite import run_breaker_suite  # noqa: E402
+from quant_tearsheet import generate_tearsheet, render_tearsheet_html  # noqa: E402
+
+
+class QuantTearsheetTest(unittest.TestCase):
+    def test_v5b_suite_with_markout_breaker_and_rth_split_generates_zero_cdn_html(self) -> None:
+        rng = random.Random(17)
+        windows = [
+            {
+                "window_id": f"W{i + 1:02d}",
+                "portfolio_net_cash_usd": 8.0 + rng.gauss(0.0, 4.0),
+                "portfolio_traded_notional_usd": 40_000.0,
+                "max_portfolio_drawdown_usd": 9.0,
+                "per_regime": {
+                    "US_RTH": {"net_cash_usd": 6.5, "hours": 6.5, "trades": 12},
+                    "Arcus_EXT": {"net_cash_usd": 1.5, "hours": 3.5, "trades": 4},
+                },
+                "symbols": [
+                    {"symbol": "NVDA", "report": {"net_cash_usd": 2.5}},
+                    {"symbol": "AAPL", "report": {"net_cash_usd": 2.0}},
+                    {"symbol": "MSFT", "report": {"net_cash_usd": 2.0}},
+                    {"symbol": "AMZN", "report": {"net_cash_usd": 1.5}},
+                ],
+            }
+            for i in range(16)
+        ]
+        payload = {
+            "suite": "v5b",
+            "windows": windows,
+            "param_neighborhood": [
+                {"param": "half_life", "perturbation_pct": -10, "net_cash_usd": 95.0},
+                {"param": "half_life", "perturbation_pct": 10, "net_cash_usd": 102.0},
+            ],
+            "latency_cohorts": {
+                "10/310": {"net_cash_usd": 120.0, "latency_ms": 10.0, "single_leg_orphans": 1, "entries_filled": 200},
+                "310/310_feed250": {"net_cash_usd": 90.0, "latency_ms": 310.0, "single_leg_orphans": 2, "entries_filled": 200},
+            },
+        }
+        markout = {
+            "session_id": "v5b_session_<escape>",
+            "fill_count": 50,
+            "fast_sniped_fills_lt_250ms": 3,
+            "toxic_fills_500ms_lt_minus_2bps": 5,
+            "net_primary_markout_statistics": {
+                "100ms": {"equal_weight_bps": 0.4, "quantity_weighted_bps": 0.5, "notional_weighted_bps": 0.55, "valid_label_count": 50, "fill_count": 50},
+                "500ms": {"equal_weight_bps": 0.2, "quantity_weighted_bps": 0.25, "notional_weighted_bps": 0.3, "valid_label_count": 50, "fill_count": 50},
+                "5000ms": {"equal_weight_bps": -0.1, "quantity_weighted_bps": -0.05, "notional_weighted_bps": 0.05, "valid_label_count": 48, "fill_count": 50},
+            },
+            "implementation_shortfall": {
+                "primary_leg_is_bps": -0.45,
+                "hedge_leg_is_bps": 0.72,
+                "total_is_bps": 0.27,
+            },
+        }
+        breaker = run_breaker_suite(payload)
+        ts = generate_tearsheet(payload, markout_payload=markout, breaker_payload=breaker)
+
+        self.assertEqual(ts["track_badge"]["track_id"], "track02")
+        self.assertIn("NO CROSS-SUBSIDY", ts["track_badge"]["policy"])
+        self.assertIsNone(ts["annualization_factor"])
+        self.assertEqual(ts["decision_unit"], "10h_independent_window")
+        self.assertEqual(ts["window_count"], 16)
+        self.assertIsNotNone(ts["statistics"]["psr_zero"])
+        self.assertIsNotNone(ts["statistics"]["hac"]["hac_t_stat"])
+        self.assertIsNotNone(ts["statistics"]["bootstrap"]["mean_ci95_lower"])
+        self.assertIsNotNone(ts["risk"]["ulcer_index"])
+        self.assertAlmostEqual(ts["regime_split"]["us_rth"]["net_usd"], 16 * 6.5)
+        self.assertAlmostEqual(ts["regime_split"]["non_rth"]["net_usd"], 16 * 1.5)
+        self.assertGreater(ts["cost_breakeven"]["breakeven_extra_bps"], 0.0)
+        self.assertEqual(ts["breaker"]["verdict"], "SURVIVED")
+        self.assertIn("500ms", ts["markout_and_is"]["horizons"])
+
+        html_out = render_tearsheet_html(ts)
+        self.assertIn("<svg", html_out)
+        self.assertEqual(html_out.count("<svg"), 2)
+        self.assertNotIn("http://", html_out)
+        self.assertNotIn("https://", html_out)
+        self.assertNotIn("<script", html_out.lower())
+        self.assertIn("TRACK 02 · HEDGE ARBITRAGE", html_out)
+        self.assertIn("NO CROSS-SUBSIDY", html_out)
+        self.assertIn("US_RTH", html_out)
+        self.assertIn("Non-RTH", html_out)
+        self.assertIn("SURVIVED", html_out)
+        self.assertIn("primary_leg_is_bps", html_out)
+
+    def test_track03_result_json_computes_dsr_pbo_markouts_and_cost_per_million(self) -> None:
+        rng = random.Random(55)
+        rows = []
+        for w_idx in range(1, 17):
+            win = f"w{w_idx:02d}"
+            for sym in ("AAPL", "META"):
+                rows.append({
+                    "win": win,
+                    "symbol": sym,
+                    "arm": "S4_hold600s_only",
+                    "mtm_net_usd": 3.0 + rng.gauss(0.0, 0.5),
+                    "target_executed_fill_notional_usd": 50_000.0,
+                    "markout_1s_bps": 0.4,
+                    "markout_1s_den": 50_000.0,
+                    "markout_5s_bps": 0.1,
+                    "markout_5s_den": 50_000.0,
+                })
+                rows.append({
+                    "win": win,
+                    "symbol": sym,
+                    "arm": "S1_baseline",
+                    "mtm_net_usd": -1.5 + rng.gauss(0.0, 0.8),
+                    "target_executed_fill_notional_usd": 50_000.0,
+                    "markout_1s_bps": -0.6,
+                    "markout_1s_den": 50_000.0,
+                })
+        t3_payload = {
+            "schema": "track03_core4_single_factor_hold_ablation_v1",
+            "rows": rows,
+        }
+        ts = generate_tearsheet(t3_payload)
+        self.assertEqual(ts["track_badge"]["track_id"], "track03")
+        self.assertEqual(ts["selected_arm"], "S4_hold600s_only")
+        self.assertEqual(ts["statistics"]["dsr"]["source"], "computed_from_trials")
+        self.assertEqual(ts["statistics"]["dsr"]["num_trials_raw"], 2)
+        self.assertIsNotNone(ts["statistics"]["cscv_pbo"])
+        self.assertIn("1s_bps", ts["markout_and_is"]["horizons"])
+        self.assertAlmostEqual(ts["cost_breakeven"]["rows"][0]["cost_per_million_usd"] < 0.0, True)
+
+    def test_generic_windows_and_cli_write_json_and_html(self) -> None:
+        generic = {
+            "track": "track01",
+            "windows": [
+                {"window_id": f"W{i + 1:02d}", "net_cash_usd": float(v), "traded_notional_usd": 10_000.0}
+                for i, v in enumerate([4.0, -1.0, 5.0, 2.0, -2.0, 6.0, 3.0, 4.5])
+            ],
+        }
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inp = root / "generic.json"
+            out_dir = root / "out"
+            inp.write_text(json.dumps(generic), encoding="utf-8")
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_DIR / "quant_tearsheet.py"),
+                    "--input",
+                    str(inp),
+                    "--out-dir",
+                    str(out_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            ts_json = json.loads((out_dir / "tearsheet.json").read_text(encoding="utf-8"))
+            ts_html = (out_dir / "tearsheet.html").read_text(encoding="utf-8")
+            self.assertEqual(ts_json["track_badge"]["track_id"], "track01")
+            self.assertEqual(ts_json["window_count"], 8)
+            self.assertIn("TRACK 01 · QUANT PROFIT", ts_html)
+            self.assertNotIn("https://", ts_html)
+
+    def test_single_window_cost_per_million_and_html_escaping(self) -> None:
+        single_t3 = {
+            "gross_turnover": 250_000.0,
+            "overhead_bps_on_gross": {
+                "0": {"net_cash": 12.5, "cost_per_million_gross": -50.0, "cost_per_million_maker": -62.5},
+                "0.25": {"net_cash": 6.25, "cost_per_million_gross": -25.0},
+                "0.5": {"net_cash": 0.0, "cost_per_million_gross": 0.0},
+                "1": {"net_cash": -12.5, "cost_per_million_gross": 50.0},
+            },
+            "break_even_overhead_bps_on_gross": 0.5,
+        }
+        ts = generate_tearsheet(single_t3, arm="<script>alert(1)</script>")
+        self.assertEqual(ts["track_badge"]["track_id"], "track03")
+        self.assertEqual(ts["window_count"], 1)
+        self.assertIsNone(ts["statistics"]["psr_zero"])
+        self.assertAlmostEqual(ts["cost_breakeven"]["breakeven_extra_bps"], 0.5)
+        html_out = render_tearsheet_html(ts)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_out)
+        self.assertNotIn("<script>alert(1)</script>", html_out)
+
+        two_win = generate_tearsheet({"windows": [5.0, -2.0]})
+        self.assertEqual(two_win["window_count"], 2)
+        self.assertIsNotNone(two_win["statistics"]["hac"])
+        self.assertIsNone(two_win["statistics"]["bootstrap"])
+
+
+if __name__ == "__main__":
+    unittest.main()

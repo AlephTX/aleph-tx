@@ -11,6 +11,7 @@ import itertools
 import json
 import math
 from pathlib import Path
+import random
 
 EULER_MASCHERONI = 0.5772156649015329
 SQRT_2 = math.sqrt(2.0)
@@ -269,6 +270,251 @@ def cscv_pbo(trial_dict, num_blocks=8):
         "prob_is_winner_oos_nonpositive": oos_nonpos / n_splits,
         "median_logit": median_logit,
         "in_sample_tied_splits": tied_splits,
+    }
+
+
+def _validate_finite_series(series, *, min_len=2, name="series"):
+    """Validate and convert an input sequence to finite floats."""
+    vals = [float(x) for x in series]
+    if not all(math.isfinite(x) for x in vals):
+        raise ValueError(f"{name} observations must be finite")
+    if len(vals) < min_len:
+        raise ValueError(f"need at least {min_len} observations for {name}")
+    return vals
+
+
+def _resolve_newey_west_lag(t_len, max_lag=None):
+    """Resolve Bartlett truncation lag L via Newey-West (1994) rule or explicit override."""
+    if max_lag is None:
+        lag = int(4.0 * ((t_len / 100.0) ** (2.0 / 9.0)))
+    else:
+        if isinstance(max_lag, bool) or not isinstance(max_lag, int):
+            raise ValueError("max_lag must be an integer or None")
+        if max_lag < 0:
+            raise ValueError("max_lag must be >= 0")
+        lag = max_lag
+    return max(0, min(lag, t_len - 1))
+
+
+def newey_west_hac_variance(series, max_lag=None):
+    """Compute Bartlett-kernel Newey-West (1994) HAC long-run variance of a scalar series.
+
+    Uses autocovariances `gamma_l = (1/T) * sum_{t=l}^{T-1} u_t u_{t-l}` and
+    Bartlett weights `w_l = 1 - l / (L + 1)` so the long-run variance estimate is
+    guaranteed positive semi-definite. Default lag is `int(4 * (T / 100) ** (2/9))`.
+    """
+    vals = _validate_finite_series(series, min_len=2, name="newey_west_hac_variance")
+    t = len(vals)
+    lag = _resolve_newey_west_lag(t, max_lag=max_lag)
+    mean = sum(vals) / t
+    centered = [x - mean for x in vals]
+    gamma_0 = math.fsum(u * u for u in centered) / t
+    lrv = gamma_0
+    for ell in range(1, lag + 1):
+        weight = 1.0 - (ell / (lag + 1.0))
+        gamma_ell = math.fsum(centered[i] * centered[i - ell] for i in range(ell, t)) / t
+        lrv += 2.0 * weight * gamma_ell
+    return max(0.0, lrv)
+
+
+def newey_west_t_stat(series, max_lag=None):
+    """Compute Newey-West HAC variance, SE, HAC t-stat, naive t-stat, and LRV ratio."""
+    vals = _validate_finite_series(series, min_len=2, name="newey_west_t_stat")
+    t = len(vals)
+    lag = _resolve_newey_west_lag(t, max_lag=max_lag)
+    mean = sum(vals) / t
+    centered = [x - mean for x in vals]
+    gamma_0 = math.fsum(u * u for u in centered) / t
+    s2 = math.fsum(u * u for u in centered) / (t - 1)
+    naive_se = math.sqrt(s2 / t) if s2 > 0.0 else 0.0
+    naive_t_stat = (mean / naive_se) if naive_se > 0.0 else 0.0
+
+    hac_var = newey_west_hac_variance(vals, max_lag=lag)
+    hac_se = math.sqrt(hac_var / t) if hac_var > 0.0 else 0.0
+    hac_t_stat = (mean / hac_se) if hac_se > 0.0 else 0.0
+    lrv_ratio = (hac_var / gamma_0) if gamma_0 > 0.0 else 1.0
+
+    return {
+        "t": t,
+        "mean": mean,
+        "sample_var": s2,
+        "gamma_0": gamma_0,
+        "hac_var": hac_var,
+        "hac_se": hac_se,
+        "hac_t_stat": hac_t_stat,
+        "naive_se": naive_se,
+        "naive_t_stat": naive_t_stat,
+        "long_run_var_ratio": lrv_ratio,
+        "max_lag": lag,
+    }
+
+
+def _linear_quantile(sorted_vals, q):
+    """Linear-interpolation quantile on a pre-sorted non-empty list."""
+    n = len(sorted_vals)
+    if n == 1:
+        return sorted_vals[0]
+    pos = q * (n - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return sorted_vals[lo]
+    frac = pos - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
+def stationary_block_bootstrap(series, *, avg_block_len=4.0, n_boot=2000, seed=42):
+    """Politis-Romano (1994) circular stationary block bootstrap with geometric block lengths.
+
+    Returns deterministic 95% confidence intervals (lower/upper) for mean, total,
+    and per-unit Sharpe ratio, plus two-sided null p-value and one-sided H0: mean <= 0
+    non-positive probability.
+    """
+    vals = _validate_finite_series(series, min_len=3, name="stationary_block_bootstrap")
+    if not math.isfinite(float(avg_block_len)) or float(avg_block_len) < 1.0:
+        raise ValueError("avg_block_len must be finite and >= 1.0")
+    if isinstance(n_boot, bool) or not isinstance(n_boot, int) or n_boot < 1:
+        raise ValueError("n_boot must be a positive integer")
+
+    t = len(vals)
+    obs_total = math.fsum(vals)
+    obs_mean = obs_total / t
+    obs_mom = series_moments(vals)
+    obs_sharpe = obs_mom["sr"]
+
+    p_restart = min(1.0, 1.0 / float(avg_block_len))
+    rng = random.Random(seed)
+    boot_means = []
+    boot_totals = []
+    boot_sharpes = []
+
+    for _ in range(n_boot):
+        idx = rng.randrange(t)
+        s1 = 0.0
+        s2_raw = 0.0
+        for step in range(t):
+            if step > 0:
+                if rng.random() < p_restart:
+                    idx = rng.randrange(t)
+                else:
+                    idx = (idx + 1) % t
+            v = vals[idx]
+            s1 += v
+            s2_raw += v * v
+        b_mean = s1 / t
+        b_var = max(0.0, (s2_raw - (s1 * s1) / t) / (t - 1))
+        b_std = math.sqrt(b_var)
+        b_sharpe = (b_mean / b_std) if b_std > 1e-15 else 0.0
+        boot_means.append(b_mean)
+        boot_totals.append(s1)
+        boot_sharpes.append(b_sharpe)
+
+    sorted_means = sorted(boot_means)
+    sorted_totals = sorted(boot_totals)
+    sorted_sharpes = sorted(boot_sharpes)
+
+    # Centered bootstrap test for H0: mean == 0 vs two-sided alternative, plus H0: mean <= 0.
+    p_two_sided = sum(1 for m in boot_means if abs(m - obs_mean) >= abs(obs_mean)) / n_boot
+    p_nonpositive = sum(1 for m in boot_means if m <= 0.0) / n_boot
+
+    return {
+        "method": "politis_romano_stationary_block_bootstrap",
+        "t": t,
+        "avg_block_len": float(avg_block_len),
+        "restart_prob_p": p_restart,
+        "n_boot": n_boot,
+        "seed": seed,
+        "observed_mean": obs_mean,
+        "observed_total": obs_total,
+        "observed_sharpe": obs_sharpe,
+        "mean_ci95_lower": _linear_quantile(sorted_means, 0.025),
+        "mean_ci95_upper": _linear_quantile(sorted_means, 0.975),
+        "total_ci95_lower": _linear_quantile(sorted_totals, 0.025),
+        "total_ci95_upper": _linear_quantile(sorted_totals, 0.975),
+        "sharpe_ci95_lower": _linear_quantile(sorted_sharpes, 0.025),
+        "sharpe_ci95_upper": _linear_quantile(sorted_sharpes, 0.975),
+        "p_value": p_two_sided,
+        "prob_mean_nonpositive": p_nonpositive,
+    }
+
+
+def risk_adjusted_metrics(period_pnl, *, initial_capital=500.0):
+    """Compute per-10h-decision-unit risk-adjusted metrics without 252-day annualization.
+
+    Drawdown percentage and Ulcer Index are expressed in percent `[0, 100]` relative to
+    running peak equity (`initial_capital + cumulative PnL`), while `underwater_series`
+    is negative percentage drawdown (`<= 0.0`) at each 10h window.
+    """
+    vals = _validate_finite_series(period_pnl, min_len=1, name="period_pnl")
+    cap = float(initial_capital)
+    if not math.isfinite(cap) or cap <= 0.0:
+        raise ValueError("initial_capital must be finite and > 0")
+
+    t = len(vals)
+    total_pnl = math.fsum(vals)
+    mean_pnl = total_pnl / t
+
+    equity = cap
+    peak = cap
+    equity_series = []
+    underwater_series = []
+    dd_usd_series = []
+    dd_pct_pos_series = []
+    longest_uw = 0
+    cur_uw = 0
+
+    for x in vals:
+        equity += x
+        if equity >= peak:
+            peak = equity
+            cur_uw = 0
+        else:
+            cur_uw += 1
+            if cur_uw > longest_uw:
+                longest_uw = cur_uw
+        dd_usd = max(0.0, peak - equity)
+        dd_pct = (dd_usd / peak) * 100.0 if peak > 0.0 else 0.0
+        equity_series.append(equity)
+        dd_usd_series.append(dd_usd)
+        dd_pct_pos_series.append(dd_pct)
+        underwater_series.append(-dd_pct if dd_pct > 0.0 else 0.0)
+
+    max_dd_usd = max(dd_usd_series)
+    max_dd_pct = max(dd_pct_pos_series)
+    ulcer_index = math.sqrt(math.fsum(d * d for d in dd_pct_pos_series) / t)
+
+    downside_sq = math.fsum((min(0.0, x)) ** 2 for x in vals) / t
+    downside_dev = math.sqrt(downside_sq)
+    sortino = (mean_pnl / downside_dev) if downside_dev > 0.0 else None
+
+    mean_return_pct = (mean_pnl / cap) * 100.0
+    total_return_pct = (total_pnl / cap) * 100.0
+    calmar = (mean_return_pct / max_dd_pct) if max_dd_pct > 0.0 else None
+
+    wins = sum(1 for x in vals if x > 0.0)
+    win_rate = wins / t
+    gross_profit = math.fsum(x for x in vals if x > 0.0)
+    gross_loss = math.fsum(-x for x in vals if x < 0.0)
+    profit_factor = (gross_profit / gross_loss) if gross_loss > 0.0 else None
+
+    return {
+        "unit": "10h_independent_window",
+        "windows": t,
+        "initial_capital": cap,
+        "total_pnl_usd": total_pnl,
+        "mean_pnl_usd": mean_pnl,
+        "total_return_pct": total_return_pct,
+        "mean_return_pct": mean_return_pct,
+        "sortino": sortino,
+        "calmar": calmar,
+        "ulcer_index": ulcer_index,
+        "max_drawdown_usd": max_dd_usd,
+        "max_drawdown_pct": max_dd_pct,
+        "longest_underwater_windows": longest_uw,
+        "win_rate": win_rate,
+        "profit_factor": profit_factor,
+        "underwater_series": underwater_series,
+        "equity_series": equity_series,
     }
 
 

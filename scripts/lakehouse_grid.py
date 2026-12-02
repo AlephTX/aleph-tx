@@ -14,6 +14,7 @@ parquet partitions with an in-memory DuckDB capped at 2 GB / 2 threads.
 from __future__ import annotations
 
 import glob
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -74,6 +75,73 @@ def campaign_files(lakehouse: Path, dataset: str, venue: str, campaign_id: str) 
         / "*.parquet"
     )
     return sorted(glob.glob(str(pattern)))
+
+
+_WINDOW_SUFFIX_RE = re.compile(r"(?:^|[-_])(w\d+)$", re.IGNORECASE)
+
+
+def _is_sealed_campaign(campaign_id: str, sealed_windows: Sequence[str]) -> bool:
+    for win in sealed_windows:
+        token = str(win).strip()
+        if not token:
+            continue
+        if re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", campaign_id, re.IGNORECASE):
+            return True
+    return False
+
+
+def discover_campaigns(
+    lakehouse: Path | str,
+    dataset: str,
+    venue: str,
+    *,
+    exclude_sealed: bool = True,
+    sealed_windows: Sequence[str] = ("w41", "w42", "w43"),
+) -> list[dict[str, Any]]:
+    """Discover Hive-partitioned campaign parquet directories for ``(dataset, venue)``.
+
+    Excludes sealed holdout windows (``w41``, ``w42``, ``w43``) by default; pass
+    ``exclude_sealed=False`` only during authorized blind evaluation.
+    """
+    pattern = (
+        Path(lakehouse)
+        / "parquet"
+        / dataset
+        / "collector_region=*"
+        / f"venue={venue}"
+        / "utc_date=*"
+        / "campaign_id=*"
+    )
+    by_cid: dict[str, dict[str, Any]] = {}
+    for dir_str in sorted(glob.glob(str(pattern))):
+        camp_dir = Path(dir_str)
+        if not camp_dir.is_dir():
+            continue
+        parquet_files = sorted(str(p) for p in camp_dir.glob("*.parquet") if p.is_file())
+        if not parquet_files:
+            continue
+        cid = camp_dir.name.split("campaign_id=", 1)[1]
+        utc_date_dir = camp_dir.parent.name
+        utc_date = utc_date_dir.split("utc_date=", 1)[1] if "utc_date=" in utc_date_dir else utc_date_dir
+        sealed = _is_sealed_campaign(cid, sealed_windows)
+        if exclude_sealed and sealed:
+            continue
+        win_match = _WINDOW_SUFFIX_RE.search(cid)
+        window = win_match.group(1).lower() if win_match else None
+        if cid not in by_cid:
+            by_cid[cid] = {
+                "campaign_id": cid,
+                "dataset": dataset,
+                "venue": venue,
+                "utc_date": utc_date,
+                "window": window,
+                "sealed": sealed,
+                "files": parquet_files,
+            }
+        else:
+            by_cid[cid]["files"] = sorted(set(by_cid[cid]["files"]) | set(parquet_files))
+
+    return sorted(by_cid.values(), key=lambda c: (c["utc_date"], c["campaign_id"]))
 
 
 def connect():
