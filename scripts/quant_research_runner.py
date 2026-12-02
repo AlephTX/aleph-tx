@@ -33,6 +33,7 @@ from quant_breaker_suite import BreakerThresholds, run_breaker_suite  # noqa: E4
 from quant_tearsheet import generate_tearsheet, write_tearsheet  # noqa: E402
 
 GATE_BLOCKED_EXIT = 2
+PORTFOLIO_REPLAY_SUBCOMMAND = "basis-portfolio-replay"
 
 
 class RunnerGateBlockedError(RuntimeError):
@@ -279,7 +280,7 @@ def run_closed_loop_research_pipeline(
     replay_suite_config: Path | str,
     out_dir: Path | str,
     cross_venue_bin: Path | str | None = None,
-    replay_subcommand: str = "basis-portfolio-caps",
+    replay_subcommand: str = PORTFOLIO_REPLAY_SUBCOMMAND,
     reopen_reason: str | None = None,
     inventory_path: Path | str | None = None,
     record_inventory_path: Path | str | None = None,
@@ -381,12 +382,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     source_group.add_argument(
         "--replay-suite-config",
         type=Path,
-        help="Closed-loop mode: JSON suite config executed directly via Rust `cross_venue` binary",
+        help="Closed-loop mode: portfolio replay manifest with per-symbol config and tape paths",
     )
     parser.add_argument("--cross-venue-bin", type=Path, default=None, help="Explicit `cross_venue` binary path")
     parser.add_argument(
         "--replay-subcommand",
-        default="basis-portfolio-caps",
+        default=PORTFOLIO_REPLAY_SUBCOMMAND,
         help="Rust `cross_venue` subcommand used with --replay-suite-config",
     )
     parser.add_argument(

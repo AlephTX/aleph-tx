@@ -348,9 +348,7 @@ fn durable_journal_randomized_persistence_and_recovery_invariants() {
             let net = pos[0] + pos[1];
             let side = if net > Decimal::new(1, 0) {
                 HedgeSide::Sell
-            } else if net < Decimal::new(-1, 0) {
-                HedgeSide::Buy
-            } else if rng.gen_range(2) == 0 {
+            } else if net < Decimal::new(-1, 0) || rng.gen_range(2) == 0 {
                 HedgeSide::Buy
             } else {
                 HedgeSide::Sell

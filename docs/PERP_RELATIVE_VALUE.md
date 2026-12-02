@@ -100,6 +100,15 @@ execution takes realized costs above the entry budget. The optional
 the loss cap after fees and booked funding. The report records
 `turnover_loss_limit`. Prospective rewards carry zero value in both modes.
 
+For closed-loop portfolio research, pass a `basis-portfolio-replay` manifest
+with each symbol's `config_path` and `tape_path` to the research runner.
+The runner feeds the Rust replay report into Breaker and TearSheet.
+
+```sh
+python3 scripts/quant_research_runner.py --family basis_portfolio \
+  --replay-suite-config portfolio-manifest.json --out-dir research-output
+```
+
 ### Incentive turnover
 
 Add `incentive` to a turnover profile with `strategy: "basis_reversion"`.

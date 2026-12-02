@@ -177,7 +177,10 @@ class QuantResearchRunnerTest(unittest.TestCase):
             fake_bin = root / "cross_venue"
             payload_json = json.dumps(_healthy_payload())
             fake_bin.write_text(
-                f"#!/usr/bin/env python3\nimport sys\nprint({payload_json!r})\n",
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "assert len(sys.argv) == 3 and sys.argv[1] == 'basis-portfolio-replay'\n"
+                f"print({payload_json!r})\n",
                 encoding="utf-8",
             )
             fake_bin.chmod(0o755)
@@ -214,7 +217,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
                 env={},
             )
             self.assertEqual(manifest["breaker_verdict"], "SURVIVED")
-            self.assertEqual(manifest["closed_loop"]["replay_subcommand"], "basis-portfolio-caps")
+            self.assertEqual(manifest["closed_loop"]["replay_subcommand"], "basis-portfolio-replay")
             self.assertTrue((out_dir / "rust_replay_raw.json").is_file())
 
 
