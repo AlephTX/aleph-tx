@@ -22,19 +22,19 @@ Implements two strictly isolated background pipelines for cloud nodes (oasis-tok
 from __future__ import annotations
 
 import argparse
-from collections import deque
-from datetime import datetime, timezone
 import fcntl
 import gzip
-from hashlib import sha256
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import sqlite3
 import subprocess
 import time
+from collections import deque
+from datetime import datetime, timezone
+from hashlib import sha256
+from pathlib import Path
 from typing import Callable
 
 from quant_lakehouse import (
@@ -48,7 +48,6 @@ from quant_lakehouse import (
     verified_bronze_receipt_uri,
     write_immutable_json,
 )
-
 
 FORBIDDEN_PRIVATE_DEST_PATTERNS = re.compile(
     r"(?:^|/|:)(?:00_catalog|10_bronze_raw|20_silver_normalized|30_external_evidence|40_gold_experiments|public_bronze|public)(?:/|$)",
@@ -561,21 +560,34 @@ def main() -> None:
 
     p_pub = sub.add_parser("ship-public", help="Seal, idle-upload, verify, and optionally evict Bronze captures")
     p_pub.add_argument("--capture-dir", type=Path, required=True)
-    p_pub.add_argument("--remote-dir", default="", help="Optional rclone remote dir, e.g. gdrive:AlephTX-Quant-Lakehouse/10_bronze_raw/tokyo_selection_dev")
+    p_pub.add_argument(
+        "--remote-dir",
+        default="",
+        help="Optional rclone remote dir, e.g. gdrive:AlephTX-Quant-Lakehouse/10_bronze_raw/tokyo_selection_dev",
+    )
     p_pub.add_argument("--collector-region", choices=VALID_REGIONS, default="tokyo")
     p_pub.add_argument("--split-role", choices=VALID_ROLES, default="selection_dev")
     p_pub.add_argument("--campaign-id", default=None)
     p_pub.add_argument("--bwlimit", default="3M")
     p_pub.add_argument("--drive-chunk-size", default="64M")
     p_pub.add_argument("--evict-after-verify", action="store_true")
-    p_pub.add_argument("--evict-below-free-gib", type=float, default=None, help="Evict oldest Drive-verified slices only when free disk drops below N GiB")
+    p_pub.add_argument(
+        "--evict-below-free-gib",
+        type=float,
+        default=None,
+        help="Evict oldest Drive-verified slices only when free disk drops below N GiB",
+    )
     p_pub.add_argument("--min-evict-age-secs", type=float, default=300.0)
 
     p_priv = sub.add_parser("backup-private", help="Hot-backup SQLite telemetry and completed session JSONLs")
     p_priv.add_argument("--db-path", type=Path, default=Path("/var/lib/aleph-tx-monitor/telemetry.sqlite3"))
     p_priv.add_argument("--telemetry-dir", type=Path, default=Path("/var/lib/aleph-tx-telemetry"))
     p_priv.add_argument("--staging-dir", type=Path, required=True)
-    p_priv.add_argument("--private-remote", default=None, help="Optional encrypted rclone remote, e.g. gdrive-crypt:private_telemetry/tokyo")
+    p_priv.add_argument(
+        "--private-remote",
+        default=None,
+        help="Optional encrypted rclone remote, e.g. gdrive-crypt:private_telemetry/tokyo",
+    )
     p_priv.add_argument("--snapshot-tag", default=None)
     p_priv.add_argument("--bwlimit", default="1M")
 

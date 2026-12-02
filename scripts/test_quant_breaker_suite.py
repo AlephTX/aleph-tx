@@ -4,11 +4,11 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -42,7 +42,12 @@ def _healthy_payload() -> dict:
         ],
         "latency_cohorts": {
             "10/310": {"net_cash_usd": 64.0, "latency_ms": 10.0, "single_leg_orphans": 1, "entries_filled": 200},
-            "310/310_feed250": {"net_cash_usd": 48.0, "latency_ms": 310.0, "single_leg_orphans": 3, "entries_filled": 200},
+            "310/310_feed250": {
+                "net_cash_usd": 48.0,
+                "latency_ms": 310.0,
+                "single_leg_orphans": 3,
+                "entries_filled": 200,
+            },
         },
     }
 
@@ -136,12 +141,48 @@ class QuantBreakerSuiteTest(unittest.TestCase):
     def test_track03_rows_and_strict_mode_on_missing_cohorts(self) -> None:
         t3 = {
             "rows": [
-                {"win": "w01", "symbol": "AAPL", "arm": "S4", "mtm_net_usd": 5.0, "target_executed_fill_notional_usd": 10000.0},
-                {"win": "w01", "symbol": "META", "arm": "S4", "mtm_net_usd": 5.0, "target_executed_fill_notional_usd": 10000.0},
-                {"win": "w01", "symbol": "MSFT", "arm": "S4", "mtm_net_usd": 5.0, "target_executed_fill_notional_usd": 10000.0},
-                {"win": "w02", "symbol": "AAPL", "arm": "S4", "mtm_net_usd": 4.0, "target_executed_fill_notional_usd": 10000.0},
-                {"win": "w02", "symbol": "META", "arm": "S4", "mtm_net_usd": 4.0, "target_executed_fill_notional_usd": 10000.0},
-                {"win": "w02", "symbol": "MSFT", "arm": "S4", "mtm_net_usd": 4.0, "target_executed_fill_notional_usd": 10000.0},
+                {
+                    "win": "w01",
+                    "symbol": "AAPL",
+                    "arm": "S4",
+                    "mtm_net_usd": 5.0,
+                    "target_executed_fill_notional_usd": 10000.0,
+                },
+                {
+                    "win": "w01",
+                    "symbol": "META",
+                    "arm": "S4",
+                    "mtm_net_usd": 5.0,
+                    "target_executed_fill_notional_usd": 10000.0,
+                },
+                {
+                    "win": "w01",
+                    "symbol": "MSFT",
+                    "arm": "S4",
+                    "mtm_net_usd": 5.0,
+                    "target_executed_fill_notional_usd": 10000.0,
+                },
+                {
+                    "win": "w02",
+                    "symbol": "AAPL",
+                    "arm": "S4",
+                    "mtm_net_usd": 4.0,
+                    "target_executed_fill_notional_usd": 10000.0,
+                },
+                {
+                    "win": "w02",
+                    "symbol": "META",
+                    "arm": "S4",
+                    "mtm_net_usd": 4.0,
+                    "target_executed_fill_notional_usd": 10000.0,
+                },
+                {
+                    "win": "w02",
+                    "symbol": "MSFT",
+                    "arm": "S4",
+                    "mtm_net_usd": 4.0,
+                    "target_executed_fill_notional_usd": 10000.0,
+                },
             ]
         }
         non_strict = run_breaker_suite(t3, thresholds=BreakerThresholds(strict=False))
@@ -163,7 +204,15 @@ class QuantBreakerSuiteTest(unittest.TestCase):
             inp.write_text(json.dumps(_healthy_payload()), encoding="utf-8")
 
             proc_ok = subprocess.run(
-                [sys.executable, str(SCRIPT_DIR / "quant_breaker_suite.py"), "--input", str(inp), "--output", str(out), "--strict"],
+                [
+                    sys.executable,
+                    str(SCRIPT_DIR / "quant_breaker_suite.py"),
+                    "--input",
+                    str(inp),
+                    "--output",
+                    str(out),
+                    "--strict",
+                ],
                 capture_output=True,
                 text=True,
                 check=False,

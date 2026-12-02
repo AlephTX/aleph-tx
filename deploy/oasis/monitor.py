@@ -13,17 +13,19 @@ import subprocess
 import sys
 import threading
 import time
-try:
-    import tomllib
-except ModuleNotFoundError:  # pragma: no cover
-    tomllib = None
 from datetime import datetime, timezone
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any, cast
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover
+    tomllib = None
 
 from alerts import Alerter, evaluate
 from telemetry_store import TelemetryStore
@@ -61,7 +63,11 @@ def parse_retention_days(raw, default=14.0):
         print(f"invalid ALEPH_MONITOR_RETENTION_DAYS={raw!r}; defaulting to {default}", file=sys.stderr, flush=True)
         return default
     if not math.isfinite(value) or value < 0:
-        print(f"out-of-range ALEPH_MONITOR_RETENTION_DAYS={raw!r}; defaulting to {default}", file=sys.stderr, flush=True)
+        print(
+            f"out-of-range ALEPH_MONITOR_RETENTION_DAYS={raw!r}; defaulting to {default}",
+            file=sys.stderr,
+            flush=True,
+        )
         return default
     return value
 
@@ -133,7 +139,7 @@ def configured_markets(config_path=None):
     return rows or [(venue, sym, exch, sym_id, False) for venue, sym, exch, sym_id in MARKETS]
 
 
-def markets(config_path=None):
+def markets(config_path: str | Path | None = None) -> list[dict[str, Any]]:
     fd = None
     try:
         fd = os.open(MATRIX, os.O_RDONLY)
@@ -141,11 +147,16 @@ def markets(config_path=None):
         pass
     try:
         clock = time.time_ns()
-        out = []
+        out: list[dict[str, Any]] = []
         for venue, symbol, exchange_id, symbol_id, is_optional in configured_markets(config_path):
-            entry = {"venue": venue, "symbol": symbol, **(
-                (read_quote(fd, exchange_id, symbol_id, clock) if fd is not None else None)
-                or {"state": "waiting"})}
+            entry: dict[str, Any] = {
+                "venue": venue,
+                "symbol": symbol,
+                **(
+                    (read_quote(fd, exchange_id, symbol_id, clock) if fd is not None else None)
+                    or {"state": "waiting"}
+                ),
+            }
             if is_optional:
                 entry["optional"] = True
             out.append(entry)
@@ -231,7 +242,8 @@ def arcus_positions(spec):
     query = urlencode({"address": address.lower(), "accountIndex": idx_str})
     data = request_json(f"https://api.arcus.xyz/v1/positions?{query}")
     if not isinstance(data, dict) or "positions" not in data:
-        raise ValueError(data.get("error", "missing Arcus positions") if isinstance(data, dict) else "invalid Arcus response")
+        msg = data.get("error", "missing Arcus positions") if isinstance(data, dict) else "invalid Arcus response"
+        raise ValueError(msg)
     raw_positions = data["positions"]
     items = raw_positions.values() if isinstance(raw_positions, dict) else raw_positions
     rows = []
@@ -258,8 +270,9 @@ def bulk_positions(pubkey):
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        account = entry.get("fullAccount") if isinstance(entry.get("fullAccount"), dict) else entry
-        for item in account.get("positions", []):
+        raw_acc = entry.get("fullAccount")
+        account = raw_acc if isinstance(raw_acc, dict) else entry
+        for item in account.get("positions") or []:
             size = Decimal(str(item["size"]))
             if size == 0:
                 continue
@@ -351,7 +364,7 @@ def _parse_chrony_seconds(raw):
     return value
 
 
-def parse_chronyc_tracking(text):
+def parse_chronyc_tracking(text: str) -> dict[str, Any]:
     """Parse read-only `chronyc tracking` output into offset, delay, dispersion, leap, and UTC bound."""
     fields = {}
     for line in text.splitlines():
@@ -392,7 +405,7 @@ def parse_chronyc_tracking(text):
     }
 
 
-def chrony_status(timeout=2):
+def chrony_status(timeout: float = 2) -> dict[str, Any]:
     """Read-only `chronyc tracking` probe; returns unavailable on missing/error without raising."""
     try:
         proc = subprocess.run(["chronyc", "tracking"], capture_output=True, text=True,
@@ -409,7 +422,7 @@ def chrony_status(timeout=2):
     return {"state": "ok", **parsed}
 
 
-def parse_cgroup_cpu_stat(text):
+def parse_cgroup_cpu_stat(text: str) -> dict[str, Any]:
     """Parse Linux cgroup v2 `cpu.stat` text into throttling and usage counters."""
     raw = {}
     for line in text.splitlines():
@@ -440,7 +453,10 @@ def parse_cgroup_cpu_stat(text):
     }
 
 
-def cgroup_v2_stat_path(cgroup_root="/sys/fs/cgroup", proc_cgroup_path="/proc/self/cgroup"):
+def cgroup_v2_stat_path(
+    cgroup_root: str | Path = "/sys/fs/cgroup",
+    proc_cgroup_path: str | Path = "/proc/self/cgroup",
+) -> Path:
     """Resolve the cgroup v2 `cpu.stat` path from `/proc/self/cgroup`, falling back to root."""
     root = Path(cgroup_root)
     try:
@@ -455,7 +471,7 @@ def cgroup_v2_stat_path(cgroup_root="/sys/fs/cgroup", proc_cgroup_path="/proc/se
     return root / "cpu.stat"
 
 
-def cgroup_cpu_status(path=None):
+def cgroup_cpu_status(path: str | Path | None = None) -> dict[str, Any]:
     """Read-only cgroup v2 `cpu.stat` probe; returns unavailable on missing/error without raising."""
     target = Path(path) if path is not None else cgroup_v2_stat_path()
     try:
@@ -511,9 +527,20 @@ def alert_loop(store, alerter):
         time.sleep(ALERT_INTERVAL)
 
 
+class MonitorHTTPServer(ThreadingHTTPServer):
+    release: Any
+    accounts: Accounts
+    store: TelemetryStore
+    alerter: Alerter
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "AlephTX"
     sys_version = ""
+
+    @property
+    def _monitor_server(self) -> MonitorHTTPServer:
+        return cast(MonitorHTTPServer, self.server)
 
     def allowed_host(self):
         # Prevent a third-party website from reading the loopback API via DNS rebinding.
@@ -529,24 +556,26 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, KeyError) as exc:
             return self.json({"error": str(exc) or "bad request"}, 400)
         if isinstance(payload, tuple):
-            return self.json(*payload)
+            body, status_code = payload
+            return self.json(body, status_code)
         if payload is not None:
             return self.json(payload)
         return self.static(url.path)
 
-    def api(self, route, q):
-        store = self.server.store
+    def api(self, route: str, q: dict[str, str]) -> dict[str, Any] | tuple[dict[str, Any], int] | None:
+        srv = self._monitor_server
+        store = srv.store
         if route == "/api/status":
             return {"host": socket.gethostname(), "checked_at": now_iso(),
-                    "release": self.server.release, "services": services(),
-                    "markets": markets(), "accounts": self.server.accounts.snapshots.copy(),
+                    "release": srv.release, "services": services(),
+                    "markets": markets(), "accounts": srv.accounts.snapshots.copy(),
                     "disk": disk_status(),
                     "clock": chrony_status(),
                     "cpu_stat": cgroup_cpu_status(),
                     "control_enabled": bool(CONTROL_TOKEN),
-                    "alerts": self.server.alerter.snapshot()}
+                    "alerts": srv.alerter.snapshot()}
         if route == "/api/alerts":
-            return {"alerts": self.server.alerter.snapshot(), "webhook": bool(ALERT_WEBHOOK)}
+            return {"alerts": srv.alerter.snapshot(), "webhook": bool(ALERT_WEBHOOK)}
         if route == "/api/summary":
             return store.summary(session_id=q.get("session"))
         if route == "/api/fills":
@@ -639,7 +668,7 @@ def bounded(value, default, maximum):
 
 if __name__ == "__main__":
     port = int(os.environ.get("ALEPH_MONITOR_PORT", "8765"))
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server = MonitorHTTPServer(("127.0.0.1", port), Handler)
     metadata = ROOT / "release.json"
     server.release = json.loads(metadata.read_text()) if metadata.exists() else None
     server.accounts = Accounts()

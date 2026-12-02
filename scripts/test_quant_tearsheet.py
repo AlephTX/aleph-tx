@@ -4,12 +4,12 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import random
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -50,7 +50,12 @@ class QuantTearsheetTest(unittest.TestCase):
             ],
             "latency_cohorts": {
                 "10/310": {"net_cash_usd": 120.0, "latency_ms": 10.0, "single_leg_orphans": 1, "entries_filled": 200},
-                "310/310_feed250": {"net_cash_usd": 90.0, "latency_ms": 310.0, "single_leg_orphans": 2, "entries_filled": 200},
+                "310/310_feed250": {
+                    "net_cash_usd": 90.0,
+                    "latency_ms": 310.0,
+                    "single_leg_orphans": 2,
+                    "entries_filled": 200,
+                },
             },
         }
         markout = {
@@ -59,9 +64,27 @@ class QuantTearsheetTest(unittest.TestCase):
             "fast_sniped_fills_lt_250ms": 3,
             "toxic_fills_500ms_lt_minus_2bps": 5,
             "net_primary_markout_statistics": {
-                "100ms": {"equal_weight_bps": 0.4, "quantity_weighted_bps": 0.5, "notional_weighted_bps": 0.55, "valid_label_count": 50, "fill_count": 50},
-                "500ms": {"equal_weight_bps": 0.2, "quantity_weighted_bps": 0.25, "notional_weighted_bps": 0.3, "valid_label_count": 50, "fill_count": 50},
-                "5000ms": {"equal_weight_bps": -0.1, "quantity_weighted_bps": -0.05, "notional_weighted_bps": 0.05, "valid_label_count": 48, "fill_count": 50},
+                "100ms": {
+                    "equal_weight_bps": 0.4,
+                    "quantity_weighted_bps": 0.5,
+                    "notional_weighted_bps": 0.55,
+                    "valid_label_count": 50,
+                    "fill_count": 50,
+                },
+                "500ms": {
+                    "equal_weight_bps": 0.2,
+                    "quantity_weighted_bps": 0.25,
+                    "notional_weighted_bps": 0.3,
+                    "valid_label_count": 50,
+                    "fill_count": 50,
+                },
+                "5000ms": {
+                    "equal_weight_bps": -0.1,
+                    "quantity_weighted_bps": -0.05,
+                    "notional_weighted_bps": 0.05,
+                    "valid_label_count": 48,
+                    "fill_count": 50,
+                },
             },
             "implementation_shortfall": {
                 "primary_leg_is_bps": -0.45,

@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import argparse
 import os
-from pathlib import Path
 import re
 import sys
+from pathlib import Path
 
 PUBLIC_MAPPING = (
     ("LIGHTER_ACCOUNT_INDEX", "ALEPH_MONITOR_LIGHTER_INDEX", r"[0-9]{1,19}"),

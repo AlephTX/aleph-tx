@@ -18,30 +18,32 @@ Runs an isolated `perp-capture` stream in an unbroken 24/7 loop of fixed
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
-from hashlib import sha256
-import json
 import os
-from pathlib import Path
 import re
-import shutil
 import signal
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
+from hashlib import sha256
+from pathlib import Path
+from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from flywheel_sync import build_idle_command
-from quant_lakehouse import VALID_REGIONS, VALID_ROLES, write_immutable_json
-
+from flywheel_sync import build_idle_command  # noqa: E402
+from quant_lakehouse import VALID_REGIONS, VALID_ROLES, write_immutable_json  # noqa: E402
 
 WINDOW_RE = re.compile(
     r"-w([0-9]{2,})(?:\.\d+)?(?:\.ndjson\.gz|\.ndjson|\.jsonl\.zst)(?:\.\d+)?"
 )
 
 
-def collect_chronyc_tracking(*, runner=subprocess.run, timeout_secs: float = 3.0) -> dict:
+def collect_chronyc_tracking(
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    timeout_secs: float = 3.0,
+) -> dict[str, Any]:
     """Capture a best-effort `chronyc tracking` snapshot for per-window clock audit."""
     captured_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
@@ -317,8 +319,8 @@ def run_rolling_loop(
     evict_below_free_gib: float = 16.0,
     max_windows: int = 0,
     failure_backoff_secs: float = 3.0,
-    chronyc_fn=collect_chronyc_tracking,
-    cpu_stat_fn=collect_cgroup_cpu_stat,
+    chronyc_fn: Callable[[], dict[str, Any]] = collect_chronyc_tracking,
+    cpu_stat_fn: Callable[[], dict[str, Any]] = collect_cgroup_cpu_stat,
 ) -> dict:
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", stream_name):
         raise ValueError(f"invalid stream_name: {stream_name!r}")
@@ -417,7 +419,8 @@ def run_rolling_loop(
                     write_immutable_json(health_path, health_payload)
                     health_snapshots.append(health_path.name)
                 print(
-                    f"[rolling:{stream_name}] sealed window w{win_idx:02d} -> {final_path.name}; spawning async Bronze shipper",
+                    f"[rolling:{stream_name}] sealed window w{win_idx:02d}"
+                    f" -> {final_path.name}; spawning async Bronze shipper",
                     flush=True,
                 )
                 ship_cmd = build_idle_command(

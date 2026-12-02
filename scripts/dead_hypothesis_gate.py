@@ -289,7 +289,10 @@ def assert_hypothesis_allowed(
         }
 
     details = [
-        f"Blocked killed/frozen hypothesis family '{entry['family']}' (status={status}, source={entry.get('source', 'unknown')})."
+        (
+            f"Blocked killed/frozen hypothesis family '{entry['family']}' "
+            f"(status={status}, source={entry.get('source', 'unknown')})."
+        )
     ]
     if entry.get("kill_reason"):
         details.append(f"kill_reason={entry['kill_reason']}")

@@ -20,6 +20,12 @@ jobs:
         with:
           go-version-file: feeder/go.mod
           cache-dependency-path: feeder/go.sum
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Python lint and type-check tools
+        run: pip install --no-cache-dir ruff pyright
+      - uses: taiki-e/install-action@cargo-deny
       - name: Rust toolchain
         run: |
           rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
@@ -28,9 +34,26 @@ jobs:
       - run: make check
       - run: cargo clippy --locked --features research-replay --all-targets -- -D warnings
       - run: make check-repo-hygiene
+      - run: python3 -S scripts/check_md_links.py
+      - run: ruff check
+      - if: matrix.os == 'ubuntu-latest'
+        run: pyright
+      - run: cargo deny check --offline licenses bans sources
       - run: make test
+      - run: cargo test --locked --test ws_codec_fuzz
       - run: make test-python
       - run: make build
+      - name: Verify portable Linux release RPATH
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          ALEPH_PORTABLE_RELEASE=1 cargo build --locked --release --bin cross_venue
+          dyn_info="$(readelf -d target/release/cross_venue)"
+          echo "$dyn_info"
+          echo "$dyn_info" | grep -q '\$ORIGIN/../lib'
+          if echo "$dyn_info" | grep -qE '/Users/|/home/|/tmp/|/__w/'; then
+            echo "Host build path leaked into dynamic RPATH/RUNPATH" >&2
+            exit 1
+          fi
 
   dashboard:
     runs-on: ubuntu-latest
@@ -39,7 +62,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: "22"
           cache: npm

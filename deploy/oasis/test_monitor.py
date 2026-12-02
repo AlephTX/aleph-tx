@@ -8,7 +8,6 @@ from unittest import mock
 
 import monitor
 
-
 SAMPLE_CHRONYC_FAST = """\
 Reference ID    : A9FEA97B (169.254.169.123)
 Stratum         : 3

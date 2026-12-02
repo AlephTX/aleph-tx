@@ -1,13 +1,13 @@
 import gzip
-from hashlib import sha256
 import json
 import os
-from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from hashlib import sha256
+from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -80,14 +80,18 @@ class FlywheelSyncTests(unittest.TestCase):
         return out
 
     def test_build_idle_command_prefixes_linux_idle_schedulers(self) -> None:
-        all_present = lambda tool: f"/usr/bin/{tool}"
+        def all_present(tool: str) -> str:
+            return f"/usr/bin/{tool}"
+
         cmd = build_idle_command(["rclone", "copyto", "a", "b"], which=all_present)
         self.assertEqual(
             cmd,
             ["chrt", "-i", "0", "nice", "-n", "19", "ionice", "-c", "3", "rclone", "copyto", "a", "b"],
         )
 
-        only_nice = lambda tool: "/usr/bin/nice" if tool == "nice" else None
+        def only_nice(tool: str) -> str | None:
+            return "/usr/bin/nice" if tool == "nice" else None
+
         self.assertEqual(
             build_idle_command(["rclone", "version"], which=only_nice),
             ["nice", "-n", "19", "rclone", "version"],
@@ -127,7 +131,9 @@ class FlywheelSyncTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
             raise AssertionError(f"unexpected command: {cmd}")
 
-        all_idle = lambda tool: f"/usr/bin/{tool}"
+        def all_idle(tool: str) -> str:
+            return f"/usr/bin/{tool}"
+
         mtime = seg0.stat().st_mtime
 
         # First pass: age < min_evict_age_secs -> seals, uploads, verifies, but retains local file.
@@ -204,6 +210,7 @@ class FlywheelSyncTests(unittest.TestCase):
         receipt_path = root / (cap.name + ".upload_receipt.json")
         digest = sha256(cap.read_bytes()).hexdigest()
         expected = "rclone://fixture:current/" + cap.name
+        receipt: dict[str, object] = {}
         for uri in ("rclone://fixture:previous/" + cap.name, "gdrive://fixture-object", expected):
             receipt = {"sha256": digest, "bytes": cap.stat().st_size, "remote_uri": uri}
             receipt_path.write_text(json.dumps(receipt))
@@ -550,7 +557,9 @@ class FlywheelSyncTests(unittest.TestCase):
 
     def test_low_water_reclaims_verified_old_bytes_before_a_slow_new_scan(self) -> None:
         cap_dir, slow, backed = self._blocked_scan_fixture()
-        with mock.patch.object(flywheel_sync, "seal_bronze_capture", side_effect=TimeoutError("synthetic scan")) as scan:
+        with mock.patch.object(
+            flywheel_sync, "seal_bronze_capture", side_effect=TimeoutError("synthetic scan")
+        ) as scan:
             with self.assertRaisesRegex(TimeoutError, "synthetic scan"):
                 ship_public_bronze(
                     cap_dir, collector_region="tokyo", split_role="selection_dev",
@@ -562,38 +571,41 @@ class FlywheelSyncTests(unittest.TestCase):
         self.assertTrue(backed.with_name(f"{backed.name}.evicted.json").is_file())
         self.assertTrue(slow.exists())
 
+    def _run_low_water_crossed_case(self, *, backed_first: bool) -> None:
+        cap_dir, slow, backed = self._blocked_scan_fixture(backed_first=backed_first)
+        first = self._write_closed_segment(
+            cap_dir / "bulk", "tokyo-bulk-20261120T000000Z-w11.ndjson.gz"
+        )
+        under_pressure = False
+
+        def free_bytes(_path: Path) -> int:
+            return (14 if under_pressure and backed.exists() else 17) << 30
+
+        def scan(cap: Path, **options):
+            nonlocal under_pressure
+            if cap == first:
+                manifest = quant_lakehouse.seal_bronze_capture(cap, **options)
+                under_pressure = True
+                return manifest
+            self.assertEqual(cap, slow)
+            self.assertFalse(backed.exists())
+            raise TimeoutError("synthetic scan")
+
+        with mock.patch.object(flywheel_sync, "seal_bronze_capture", side_effect=scan):
+            with self.assertRaisesRegex(TimeoutError, "synthetic scan"):
+                ship_public_bronze(
+                    cap_dir, collector_region="tokyo", split_role="selection_dev",
+                    evict_below_free_gib=16, min_evict_age_secs=600,
+                    now_epoch=1_700_010_000, disk_free_bytes_fn=free_bytes,
+                )
+        self.assertTrue(backed.with_name(f"{backed.name}.evicted.json").is_file())
+        self.assertTrue(slow.exists())
+        self.assertTrue(first.exists())
+
     def test_low_water_crossed_between_scans_reclaims_verified_old_bytes(self) -> None:
         for backed_first in (False, True):
             with self.subTest(backed_first=backed_first):
-                cap_dir, slow, backed = self._blocked_scan_fixture(backed_first=backed_first)
-                first = self._write_closed_segment(
-                    cap_dir / "bulk", "tokyo-bulk-20261120T000000Z-w11.ndjson.gz"
-                )
-                under_pressure = False
-
-                def free_bytes(_path: Path) -> int:
-                    return (14 if under_pressure and backed.exists() else 17) << 30
-
-                def scan(cap: Path, **options):
-                    nonlocal under_pressure
-                    if cap == first:
-                        manifest = quant_lakehouse.seal_bronze_capture(cap, **options)
-                        under_pressure = True
-                        return manifest
-                    self.assertEqual(cap, slow)
-                    self.assertFalse(backed.exists())
-                    raise TimeoutError("synthetic scan")
-
-                with mock.patch.object(flywheel_sync, "seal_bronze_capture", side_effect=scan):
-                    with self.assertRaisesRegex(TimeoutError, "synthetic scan"):
-                        ship_public_bronze(
-                            cap_dir, collector_region="tokyo", split_role="selection_dev",
-                            evict_below_free_gib=16, min_evict_age_secs=600,
-                            now_epoch=1_700_010_000, disk_free_bytes_fn=free_bytes,
-                        )
-                self.assertTrue(backed.with_name(f"{backed.name}.evicted.json").is_file())
-                self.assertTrue(slow.exists())
-                self.assertTrue(first.exists())
+                self._run_low_water_crossed_case(backed_first=backed_first)
 
     def test_low_water_reconsiders_verified_archive_that_ages_during_scan(self) -> None:
         cap_dir, slow, backed = self._blocked_scan_fixture(backed_first=True)

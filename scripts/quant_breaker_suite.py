@@ -15,12 +15,12 @@ candidate strategies against five falsification attacks and emits a structured
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
-from dataclasses import dataclass
 import json
 import math
-from pathlib import Path
 import sys
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -120,7 +120,10 @@ def unwrap_v5b_suite(
             if arm not in suite_dict or not isinstance(suite_dict[arm], Mapping):
                 raise ValueError(f"unknown v5b arm {arm!r} in suite {suite_name!r}; available={mapping_arms}")
             arm_name = arm
-        elif "sequential_310_310_feed250" in suite_dict and isinstance(suite_dict["sequential_310_310_feed250"], Mapping):
+        elif (
+            "sequential_310_310_feed250" in suite_dict
+            and isinstance(suite_dict["sequential_310_310_feed250"], Mapping)
+        ):
             arm_name = "sequential_310_310_feed250"
         elif "sequential_310_310" in suite_dict and isinstance(suite_dict["sequential_310_310"], Mapping):
             arm_name = "sequential_310_310"
@@ -144,7 +147,12 @@ def unwrap_v5b_suite(
                 def _t1_score(k: str) -> float:
                     agg = results[k].get("aggregate")
                     if isinstance(agg, Mapping):
-                        return _first_finite(agg, ("mtm_incl_residual_net_0_0_usd", "realized_only_net_0_0_usd", "net_prem_mtm_usd"), -1e18) or -1e18
+                        val = _first_finite(
+                            agg,
+                            ("mtm_incl_residual_net_0_0_usd", "realized_only_net_0_0_usd", "net_prem_mtm_usd"),
+                            -1e18,
+                        )
+                        return val if val is not None else -1e18
                     return -1e18
                 arm_name = max(mapping_arms, key=_t1_score)
             return results[arm_name], results, arm_name
@@ -183,7 +191,7 @@ def _extract_windows_and_symbols(
     arm: str | None = None,
     suite: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, float], float | None, float | None]:
-    """Normalize generic, v5b-style, Track 01, and Track 03 inputs into windows, symbol nets, notional, and arm drawdown."""
+    """Normalize generic, v5b, Track 01, and Track 03 inputs into windows, symbol nets, notional, and drawdown."""
     unwrapped, _, _ = unwrap_v5b_suite(payload, suite=suite, arm=arm)
     payload = unwrapped
     windows: list[dict[str, Any]] = []
@@ -268,7 +276,16 @@ def _extract_windows_and_symbols(
                 continue
             net = _first_finite(
                 item,
-                ("net_cash_usd", "portfolio_net_cash_usd", "net_usd", "mtm_net_usd", "net_liquidation_pnl", "net", "pnl_usd", "pnl"),
+                (
+                    "net_cash_usd",
+                    "portfolio_net_cash_usd",
+                    "net_usd",
+                    "mtm_net_usd",
+                    "net_liquidation_pnl",
+                    "net",
+                    "pnl_usd",
+                    "pnl",
+                ),
             )
             if net is None:
                 continue
@@ -301,7 +318,8 @@ def _extract_windows_and_symbols(
                     if not isinstance(s_obj, Mapping):
                         continue
                     s_name = s_obj.get("symbol")
-                    rep = s_obj.get("report") if isinstance(s_obj.get("report"), Mapping) else s_obj
+                    raw_rep = s_obj.get("report")
+                    rep = raw_rep if isinstance(raw_rep, Mapping) else s_obj
                     s_net = _first_finite(rep, ("net_cash_usd", "net_usd", "mtm_net_usd", "net"))
                     if s_name and s_net is not None:
                         symbol_nets[str(s_name)] += s_net
@@ -322,13 +340,21 @@ def _extract_windows_and_symbols(
                 continue
             net = _first_finite(
                 w_obj,
-                ("mtm_incl_residual_net_0_0_usd", "realized_only_net_0_0_usd", "net_prem_mtm_usd", "net_cash_usd", "net_usd"),
+                (
+                    "mtm_incl_residual_net_0_0_usd",
+                    "realized_only_net_0_0_usd",
+                    "net_prem_mtm_usd",
+                    "net_cash_usd",
+                    "net_usd",
+                ),
             )
             if net is not None:
                 windows.append({"window_id": str(win_id), "net_cash_usd": net})
 
     # 2d. Track 03 `holdout` / `selection_dev` aggregate block (`wp_r_g4_audit_redesign_v1`)
-    if not windows and (isinstance(payload.get("holdout"), Mapping) or isinstance(payload.get("selection_dev"), Mapping)):
+    if not windows and (
+        isinstance(payload.get("holdout"), Mapping) or isinstance(payload.get("selection_dev"), Mapping)
+    ):
         block_name = "holdout" if isinstance(payload.get("holdout"), Mapping) else "selection_dev"
         blk = payload[block_name]
         net = _first_finite(blk, ("net", "net_cash_usd", "net_usd"))
@@ -362,8 +388,11 @@ def _extract_windows_and_symbols(
         if isinstance(raw_top_syms, Mapping):
             for s_name, s_val in raw_top_syms.items():
                 if isinstance(s_val, Mapping):
-                    rep = s_val.get("report") if isinstance(s_val.get("report"), Mapping) else s_val
-                    s_net = _first_finite(rep, ("net_cash_usd", "net_usd", "net_eq_usd", "mtm_net_usd", "net", "pnl_usd"))
+                    raw_rep = s_val.get("report")
+                    rep = raw_rep if isinstance(raw_rep, Mapping) else s_val
+                    s_net = _first_finite(
+                        rep, ("net_cash_usd", "net_usd", "net_eq_usd", "mtm_net_usd", "net", "pnl_usd")
+                    )
                 else:
                     s_net = _finite_float(s_val)
                 if s_net is not None:
@@ -374,8 +403,11 @@ def _extract_windows_and_symbols(
                 if not isinstance(s_obj, Mapping):
                     continue
                 s_name = s_obj.get("symbol")
-                rep = s_obj.get("report") if isinstance(s_obj.get("report"), Mapping) else s_obj
-                s_net = _first_finite(rep, ("net_cash_usd", "net_usd", "net_eq_usd", "mtm_net_usd", "net", "pnl_usd"))
+                raw_rep = s_obj.get("report")
+                rep = raw_rep if isinstance(raw_rep, Mapping) else s_obj
+                s_net = _first_finite(
+                    rep, ("net_cash_usd", "net_usd", "net_eq_usd", "mtm_net_usd", "net", "pnl_usd")
+                )
                 if s_name and s_net is not None:
                     symbol_nets[str(s_name)] += s_net
                     has_symbol_data = True
@@ -821,7 +853,10 @@ def _extract_latency_pair(
             b = raw_cohorts["baseline"]
             d = raw_cohorts.get("degraded") or raw_cohorts.get("stressed")
             if isinstance(b, Mapping) and isinstance(d, Mapping):
-                return dict(b, label=str(b.get("label") or "10/310")), dict(d, label=str(d.get("label") or "310/310_feed250"))
+                return (
+                    dict(b, label=str(b.get("label") or "10/310")),
+                    dict(d, label=str(d.get("label") or "310/310_feed250")),
+                )
         # Could be single degraded cohort passed via --degraded
         if any(
             k in raw_cohorts

@@ -10,12 +10,12 @@ plus optional markout/IS attribution JSON and optional Breaker report JSON.
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
 import html
 import json
 import math
-from pathlib import Path
 import sys
+from collections import defaultdict
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -161,10 +161,13 @@ def _extract_tearsheet_inputs(
                 )
                 if net is not None:
                     windows.append({
-                        "window_id": str(item.get("window_id") or item.get("win") or item.get("id") or f"W{idx + 1:02d}"),
+                        "window_id": str(
+                            item.get("window_id") or item.get("win") or item.get("id") or f"W{idx + 1:02d}"
+                        ),
                         "net_cash_usd": net,
                         "traded_notional_usd": _first_finite(
-                            item, ("traded_notional_usd", "portfolio_traded_notional_usd", "gross_turnover", "notional_usd")
+                            item,
+                            ("traded_notional_usd", "portfolio_traded_notional_usd", "gross_turnover", "notional_usd"),
                         ),
                         "fees_usd": _first_finite(item, ("fees_usd", "portfolio_fees_usd", "net_cash_cost_usd")),
                         "regime": item.get("regime"),
@@ -203,7 +206,12 @@ def _extract_tearsheet_inputs(
             r_net = _first_finite(row, ("mtm_net_usd", "net_cash_usd", "net_usd", "net"))
             if r_net is not None:
                 arm_win_nets[r_arm][w_id] += r_net
-            r_ntl = _first_finite(row, ("target_executed_fill_notional_usd", "traded_notional_usd", "gross_turnover", "ntl"), 0.0) or 0.0
+            r_ntl = (
+                _first_finite(
+                    row, ("target_executed_fill_notional_usd", "traded_notional_usd", "gross_turnover", "ntl"), 0.0
+                )
+                or 0.0
+            )
             arm_win_ntl[r_arm][w_id] += r_ntl
 
         if arm_win_nets:
@@ -259,7 +267,16 @@ def _extract_tearsheet_inputs(
                 continue
             net = _first_finite(
                 item,
-                ("net_cash_usd", "portfolio_net_cash_usd", "net_usd", "mtm_net_usd", "net_liquidation_pnl", "net", "pnl_usd", "pnl"),
+                (
+                    "net_cash_usd",
+                    "portfolio_net_cash_usd",
+                    "net_usd",
+                    "mtm_net_usd",
+                    "net_liquidation_pnl",
+                    "net",
+                    "pnl_usd",
+                    "pnl",
+                ),
             )
             if net is None:
                 continue
@@ -290,7 +307,8 @@ def _extract_tearsheet_inputs(
                     if not isinstance(s_obj, Mapping):
                         continue
                     s_name = s_obj.get("symbol")
-                    rep = s_obj.get("report") if isinstance(s_obj.get("report"), Mapping) else s_obj
+                    raw_rep = s_obj.get("report")
+                    rep = raw_rep if isinstance(raw_rep, Mapping) else s_obj
                     s_net = _first_finite(rep, ("net_cash_usd", "net_usd", "mtm_net_usd", "net"))
                     if s_name and s_net is not None:
                         symbol_nets[str(s_name)] += s_net
@@ -327,7 +345,13 @@ def _extract_tearsheet_inputs(
                 continue
             net = _first_finite(
                 w_obj,
-                ("mtm_incl_residual_net_0_0_usd", "realized_only_net_0_0_usd", "net_prem_mtm_usd", "net_cash_usd", "net_usd"),
+                (
+                    "mtm_incl_residual_net_0_0_usd",
+                    "realized_only_net_0_0_usd",
+                    "net_prem_mtm_usd",
+                    "net_cash_usd",
+                    "net_usd",
+                ),
             )
             if net is not None:
                 windows.append({"window_id": str(win_id), "net_cash_usd": net})
@@ -344,7 +368,10 @@ def _extract_tearsheet_inputs(
                     cand_trials_t1: dict[str, list[float]] = {}
                     for a_name, w_map in sibling_arms.items():
                         vals = [
-                            _first_finite(w_map[w], ("mtm_incl_residual_net_0_0_usd", "realized_only_net_0_0_usd", "net_prem_mtm_usd"))
+                            _first_finite(
+                                w_map[w],
+                                ("mtm_incl_residual_net_0_0_usd", "realized_only_net_0_0_usd", "net_prem_mtm_usd"),
+                            )
                             if isinstance(w_map[w], Mapping) else None
                             for w in common_wins
                         ]
@@ -354,7 +381,9 @@ def _extract_tearsheet_inputs(
                         trials = cand_trials_t1
 
     # 2d. Track 03 `holdout` / `selection_dev` aggregate block (`wp_r_g4_audit_redesign_v1`)
-    if not windows and (isinstance(payload.get("holdout"), Mapping) or isinstance(payload.get("selection_dev"), Mapping)):
+    if not windows and (
+        isinstance(payload.get("holdout"), Mapping) or isinstance(payload.get("selection_dev"), Mapping)
+    ):
         block_name = "holdout" if isinstance(payload.get("holdout"), Mapping) else "selection_dev"
         blk = payload[block_name]
         net = _first_finite(blk, ("net", "net_cash_usd", "net_usd"))
@@ -417,7 +446,8 @@ def _extract_tearsheet_inputs(
                 if not isinstance(s_obj, Mapping):
                     continue
                 s_name = s_obj.get("symbol")
-                rep = s_obj.get("report") if isinstance(s_obj.get("report"), Mapping) else s_obj
+                raw_rep = s_obj.get("report")
+                rep = raw_rep if isinstance(raw_rep, Mapping) else s_obj
                 s_net = _first_finite(rep, ("net_cash_usd", "net_usd", "net_eq_usd", "mtm_net_usd", "net"))
                 if s_name and s_net is not None:
                     symbol_nets[str(s_name)] += s_net
@@ -446,7 +476,9 @@ def _extract_tearsheet_inputs(
         "symbol_nets": dict(symbol_nets),
         "selected_arm": selected_arm,
         "explicit_notional": explicit_notional,
-        "explicit_cost_sweep": payload.get("overhead_bps_on_gross") or payload.get("cost_sweep") or payload.get("cost_scan"),
+        "explicit_cost_sweep": (
+            payload.get("overhead_bps_on_gross") or payload.get("cost_sweep") or payload.get("cost_scan")
+        ),
         "explicit_breakeven_bps": explicit_breakeven,
         "per_regime": payload.get("per_regime") or payload.get("regime_split"),
         "embedded_markouts": embedded_markouts or payload.get("markout") or payload.get("markouts"),
@@ -466,7 +498,12 @@ def _summarize_regimes(payload_per_regime: Any, windows: Sequence[Mapping[str, A
                 if f is not None:
                     agg[str(reg_name)]["net_usd"] += f
                 continue
-            net = _first_finite(obj, ("net_cash_usd", "entry_attributed_net_usd", "net_usd", "net", "pnl_usd"), 0.0) or 0.0
+            net = (
+                _first_finite(
+                    obj, ("net_cash_usd", "entry_attributed_net_usd", "net_usd", "net", "pnl_usd"), 0.0
+                )
+                or 0.0
+            )
             hrs = _first_finite(obj, ("hours", "duration_hours"), 0.0) or 0.0
             trd = _first_finite(obj, ("entries", "trades", "fills"), 0.0) or 0.0
             agg[str(reg_name)]["net_usd"] += net
@@ -552,7 +589,9 @@ def _summarize_cost_breakeven(
                         "extra_bps": bps,
                         "extra_cost_usd": None,
                         "net_cash_usd": _first_finite(obj, ("net_cash", "net_eq_usd", "net_cash_usd", "net_usd")),
-                        "cost_per_million_usd": _first_finite(obj, ("cost_per_million_gross", "cost_per_million_maker")),
+                        "cost_per_million_usd": _first_finite(
+                            obj, ("cost_per_million_gross", "cost_per_million_maker")
+                        ),
                     },
                 ))
         rows.extend(r for _, r in sorted(parsed_rows, key=lambda pair: pair[0]))
@@ -955,7 +994,8 @@ def render_tearsheet_html(tearsheet: Mapping[str, Any]) -> str:
             f"<td class=\"num\">{_fmt_num(non_rth.get('hours'), 1)}</td>"
             f"<td class=\"num\">{_fmt_num(non_rth.get('usd_per_hour'), 2, '$')}</td></tr>"
             "</tbody></table>"
-            f"<p class=\"muted\">US_RTH Net Share: {html.escape(_fmt_pct(reg.get('us_rth_net_share'), 1, scale_100=True))}</p>"
+            f"<p class=\"muted\">US_RTH Net Share: "
+            f"{html.escape(_fmt_pct(reg.get('us_rth_net_share'), 1, scale_100=True))}</p>"
         )
     else:
         regime_html = "<p class=\"muted\">US_RTH vs Non-RTH split not provided in input.</p>"
@@ -970,12 +1010,14 @@ def render_tearsheet_html(tearsheet: Mapping[str, Any]) -> str:
         f"<td class=\"num\">{_fmt_num(r.get('cost_per_million_usd'), 2, '$')}</td></tr>"
         for r in cb_rows
     )
+    empty_cost_row = '<tr><td colspan="4" class="muted">No notional/sweep data</td></tr>'
     cost_html = (
-        f"<p><strong>Breakeven Extra Cost:</strong> {html.escape(_fmt_num(cb.get('breakeven_extra_bps'), 3, suffix=' bps'))} "
+        f"<p><strong>Breakeven Extra Cost:</strong> "
+        f"{html.escape(_fmt_num(cb.get('breakeven_extra_bps'), 3, suffix=' bps'))} "
         f"(Notional: {html.escape(_fmt_num(cb.get('total_traded_notional_usd'), 2, '$'))})</p>"
         "<table><thead><tr><th class=\"num\">Extra Cost</th><th class=\"num\">Cost Impact</th>"
         "<th class=\"num\">Net Cash</th><th class=\"num\">$/M Cost</th></tr></thead>"
-        f"<tbody>{cost_rows_html or '<tr><td colspan=\"4\" class=\"muted\">No notional/sweep data</td></tr>'}</tbody></table>"
+        f"<tbody>{cost_rows_html or empty_cost_row}</tbody></table>"
     )
 
     # Markout & IS section
@@ -991,10 +1033,11 @@ def render_tearsheet_html(tearsheet: Mapping[str, Any]) -> str:
             f"<li><code>{html.escape(str(k))}</code>: {html.escape(str(v))}</li>"
             for k, v in (mk.get("implementation_shortfall") or {}).items()
         )
+        empty_mk_row = '<tr><td colspan="3" class="muted">No horizon rows</td></tr>'
         markout_html = (
             "<table><thead><tr><th>Horizon</th><th class=\"num\">Equal (bps)</th>"
             "<th class=\"num\">Notional-Wtd (bps)</th></tr></thead>"
-            f"<tbody>{mk_rows or '<tr><td colspan=\"3\" class=\"muted\">No horizon rows</td></tr>'}</tbody></table>"
+            f"<tbody>{mk_rows or empty_mk_row}</tbody></table>"
             + (f"<ul>{is_items}</ul>" if is_items else "")
         )
     else:
@@ -1010,7 +1053,8 @@ def render_tearsheet_html(tearsheet: Mapping[str, Any]) -> str:
             for k, a in (brk.get("attacks") or {}).items()
         )
         breaker_html = (
-            f"<p><strong>Breaker Verdict:</strong> <span class=\"pill\">{html.escape(str(brk.get('verdict')))}</span></p>"
+            f"<p><strong>Breaker Verdict:</strong> "
+            f"<span class=\"pill\">{html.escape(str(brk.get('verdict')))}</span></p>"
             "<table><thead><tr><th>Attack</th><th>Status</th><th class=\"num\">Counterexamples</th></tr></thead>"
             f"<tbody>{brk_rows}</tbody></table>"
         )
@@ -1034,19 +1078,62 @@ def render_tearsheet_html(tearsheet: Mapping[str, Any]) -> str:
     --muted: #94a3b8;
     --accent: #38bdf8;
   }}
-  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace; background: var(--bg); color: var(--text); margin: 0; padding: 24px; line-height: 1.45; }}
+  body {{
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace;
+    background: var(--bg);
+    color: var(--text);
+    margin: 0;
+    padding: 24px;
+    line-height: 1.45;
+  }}
   .wrap {{ max-width: 1120px; margin: 0 auto; }}
-  .header {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 20px; }}
-  .badge {{ background: #1e293b; border: 1px solid #38bdf8; color: #e0f2fe; padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 700; letter-spacing: 0.03em; }}
-  .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; margin-bottom: 18px; }}
+  .header {{
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 16px;
+    margin-bottom: 20px;
+  }}
+  .badge {{
+    background: #1e293b;
+    border: 1px solid #38bdf8;
+    color: #e0f2fe;
+    padding: 6px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+  }}
+  .grid {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    gap: 16px;
+    margin-bottom: 18px;
+  }}
   .card {{ background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }}
   h1 {{ font-size: 20px; margin: 0; }}
-  h2 {{ font-size: 14px; margin: 0 0 10px 0; color: var(--accent); text-transform: uppercase; letter-spacing: 0.04em; }}
+  h2 {{
+    font-size: 14px;
+    margin: 0 0 10px 0;
+    color: var(--accent);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }}
   table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
   th, td {{ padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; }}
   th.num, td.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
   .muted {{ color: var(--muted); font-size: 12px; }}
-  .pill {{ display: inline-block; padding: 2px 8px; border-radius: 6px; background: #1e293b; border: 1px solid #475569; font-weight: 600; }}
+  .pill {{
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: #1e293b;
+    border: 1px solid #475569;
+    font-weight: 600;
+  }}
 </style>
 </head>
 <body>
@@ -1054,7 +1141,10 @@ def render_tearsheet_html(tearsheet: Mapping[str, Any]) -> str:
   <div class="header">
     <div>
       <h1>{html.escape(title)}</h1>
-      <div class="muted">Decision unit: 10h independent window (no 252-day annualization) · Arm: {html.escape(str(tearsheet.get('selected_arm') or 'default'))}</div>
+      <div class="muted">
+        Decision unit: 10h independent window (no 252-day annualization)
+        · Arm: {html.escape(str(tearsheet.get('selected_arm') or 'default'))}
+      </div>
     </div>
     <div class="badge">{html.escape(badge['label'])} · {html.escape(badge['policy'])}</div>
   </div>
@@ -1110,7 +1200,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--input", type=Path, required=True, help="Primary 10h PnL / v5b / Track 01/02/03 JSON")
     parser.add_argument("--markout", type=Path, default=None, help="Optional markout / IS attribution JSON")
     parser.add_argument("--breaker", type=Path, default=None, help="Optional breaker_report.json")
-    parser.add_argument("--out-dir", type=Path, default=None, help="Directory to write tearsheet.json and tearsheet.html")
+    parser.add_argument(
+        "--out-dir", type=Path, default=None, help="Directory to write tearsheet.json and tearsheet.html"
+    )
     parser.add_argument("--output-json", type=Path, default=None, help="Explicit tearsheet.json path")
     parser.add_argument("--output-html", type=Path, default=None, help="Explicit tearsheet.html path")
     parser.add_argument("--track", type=str, default=None, help="Explicit track badge (track01|track02|track03)")

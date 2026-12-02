@@ -623,6 +623,7 @@ inspected prior to sealing `frozen_v2_policy.json` (summary SHA-256:
 
 ---
 
+<a id="14-phase-3-step-1--step-2-execution-sensitivity-fee-dilution--multi-venue-audits-2026-11-15"></a>
 ## 14. Phase 3 (`Step 1 & Step 2`) — Execution Sensitivity, Fee Dilution & Multi-Venue Audits (`2026-11-15`)
 
 Phase 3 (`fifty-ms-strategy-20261115-step1-step2`) completed all remaining execution

@@ -10,14 +10,27 @@ target-version = "py311"
 include = [
   ".claude/hooks/*.py",
   "alephtx_research/*.py",
+  "deploy/oasis/*.py",
   "scripts/aleph_sealed_eval_gateway.py",
+  "scripts/check_md_links.py",
   "scripts/check_repo_hygiene.py",
+  "scripts/dead_hypothesis_gate.py",
+  "scripts/flywheel_sync.py",
+  "scripts/perp_rolling_runner.py",
+  "scripts/quant_breaker_suite.py",
   "scripts/quant_research_runner.py",
+  "scripts/quant_tearsheet.py",
   "scripts/track02_same_event_parity_harness.py",
   "scripts/test_alephtx_research_pkg.py",
-  "scripts/test_claude_hooks.py",
+  "scripts/test_check_md_links.py",
   "scripts/test_check_repo_hygiene.py",
+  "scripts/test_claude_hooks.py",
+  "scripts/test_dead_hypothesis_gate.py",
+  "scripts/test_flywheel_sync.py",
+  "scripts/test_perp_rolling_runner.py",
+  "scripts/test_quant_breaker_suite.py",
   "scripts/test_quant_research_runner.py",
+  "scripts/test_quant_tearsheet.py",
   "scripts/test_track02_same_event_parity_harness.py",
 ]
 
@@ -26,12 +39,30 @@ select = ["E", "F", "B", "I"]
 
 [tool.pyright]
 pythonVersion = "3.11"
-extraPaths = ["scripts"]
+extraPaths = ["scripts", "deploy/oasis"]
 include = [
   ".claude/hooks",
   "alephtx_research",
+  "deploy/oasis",
   "scripts/aleph_sealed_eval_gateway.py",
+  "scripts/check_md_links.py",
   "scripts/check_repo_hygiene.py",
+  "scripts/dead_hypothesis_gate.py",
+  "scripts/flywheel_sync.py",
+  "scripts/perp_rolling_runner.py",
+  "scripts/quant_breaker_suite.py",
   "scripts/quant_research_runner.py",
+  "scripts/quant_tearsheet.py",
   "scripts/track02_same_event_parity_harness.py",
+  "scripts/test_alephtx_research_pkg.py",
+  "scripts/test_check_md_links.py",
+  "scripts/test_check_repo_hygiene.py",
+  "scripts/test_claude_hooks.py",
+  "scripts/test_dead_hypothesis_gate.py",
+  "scripts/test_flywheel_sync.py",
+  "scripts/test_perp_rolling_runner.py",
+  "scripts/test_quant_breaker_suite.py",
+  "scripts/test_quant_research_runner.py",
+  "scripts/test_quant_tearsheet.py",
+  "scripts/test_track02_same_event_parity_harness.py",
 ]

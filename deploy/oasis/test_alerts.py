@@ -5,7 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from alerts import CRITICAL, WARNING, Alerter, evaluate, main as alerts_main, notify_unit_failure
+from alerts import CRITICAL, WARNING, Alerter, evaluate, notify_unit_failure
+from alerts import main as alerts_main
 from telemetry_store import TelemetryStore
 
 DAY_MS = 86_400_000
@@ -161,7 +162,14 @@ class EvaluateTest(unittest.TestCase):
             root = Path(tmp)
             # Active Lighter session (running, stale telemetry + drawdown + halt defense) started earlier.
             (root / "live_sess.jsonl").write_text("\n".join(json.dumps(r) for r in (
-                {"type": "session", "ts_ms": NOW - 300_000, "exchange": "lighter", "symbol": "ETH", "account": 1, "hedge_account": "0xhl"},
+                {
+                    "type": "session",
+                    "ts_ms": NOW - 300_000,
+                    "exchange": "lighter",
+                    "symbol": "ETH",
+                    "account": 1,
+                    "hedge_account": "0xhl",
+                },
                 {
                     "type": "snapshot",
                     "ts_ms": NOW - 120_000,
@@ -177,7 +185,14 @@ class EvaluateTest(unittest.TestCase):
             )) + "\n")
             # Newer Arcus session started later and stopped cleanly (`stopped_ms` set).
             (root / "arcus_sess.jsonl").write_text("\n".join(json.dumps(r) for r in (
-                {"type": "session", "ts_ms": NOW - 60_000, "exchange": "arcus_xyz_basis", "symbol": "ANT-USD", "account": 0, "hedge_account": "0xxyz"},
+                {
+                    "type": "session",
+                    "ts_ms": NOW - 60_000,
+                    "exchange": "arcus_xyz_basis",
+                    "symbol": "ANT-USD",
+                    "account": 0,
+                    "hedge_account": "0xxyz",
+                },
                 {
                     "type": "snapshot",
                     "ts_ms": NOW - 50_000,

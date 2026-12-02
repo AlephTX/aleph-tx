@@ -1,11 +1,10 @@
-import gzip
 import json
 import os
-from pathlib import Path
 import stat
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -108,7 +107,8 @@ with gzip.open(out_path, "wt", encoding="utf-8") as fh:
             max_windows=2,
             failure_backoff_secs=0.05,
         )
-        # 1 unmanifested quarantine backfilled (w00), 1 orphan swept (w01), 1 failed attempt quarantined (w02), then w03 completed cleanly!
+        # 1 unmanifested quarantine backfilled (w00), 1 orphan swept (w01),
+        # 1 failed attempt quarantined (w02), then w03 completed cleanly!
         self.assertEqual(
             summary["quarantine_manifests_backfilled"],
             ["tokyo-crypto-20261114T120000Z-w00.quarantine_manifest.json"],
@@ -133,7 +133,7 @@ with gzip.open(out_path, "wt", encoding="utf-8") as fh:
         repo_root = Path(__file__).resolve().parents[1]
         install_sh = (repo_root / "deploy" / "oasis" / "install.sh").read_text(encoding="utf-8")
         match = re.search(r"scripts/\{([^}]+)\}\.py", install_sh)
-        self.assertIsNotNone(match)
+        assert match is not None
         installed = [name.strip() for name in match.group(1).split(",")]
         with tempfile.TemporaryDirectory() as tmpdir:
             isolated = Path(tmpdir) / "isolated_scripts"
@@ -167,10 +167,9 @@ with gzip.open(out_path, "wt", encoding="utf-8") as fh:
     def test_backfill_quarantine_is_stream_scoped_and_ignores_concurrent_manifest(self) -> None:
         from perp_rolling_runner import WINDOW_RE, backfill_missing_quarantine_manifests
 
-        self.assertEqual(
-            WINDOW_RE.search("tokyo-rwa-20261116T000000Z-w07.01.jsonl.zst").group(1),
-            "07",
-        )
+        win_match = WINDOW_RE.search("tokyo-rwa-20261116T000000Z-w07.01.jsonl.zst")
+        assert win_match is not None
+        self.assertEqual(win_match.group(1), "07")
         quar_dir = self.root / "shared_quarantine"
         quar_dir.mkdir()
         crypto_partial = quar_dir / "tokyo-crypto-20261116T000000Z-w01.ndjson.gz.partial"
@@ -194,6 +193,7 @@ with gzip.open(out_path, "wt", encoding="utf-8") as fh:
 
     def test_chronyc_and_cgroup_cpu_stat_window_health_snapshots(self) -> None:
         import subprocess
+
         from perp_rolling_runner import (
             collect_cgroup_cpu_stat,
             collect_chronyc_tracking,
@@ -219,7 +219,8 @@ with gzip.open(out_path, "wt", encoding="utf-8") as fh:
         unit_cg.mkdir(parents=True)
         cpu_stat_file = unit_cg / "cpu.stat"
         cpu_stat_file.write_text(
-            "usage_usec 100000\nuser_usec 70000\nsystem_usec 30000\nnr_periods 50\nnr_throttled 4\nthrottled_usec 25000\n",
+            "usage_usec 100000\nuser_usec 70000\nsystem_usec 30000\n"
+            "nr_periods 50\nnr_throttled 4\nthrottled_usec 25000\n",
             encoding="utf-8",
         )
         proc_cg = self.root / "proc_cgroup"
@@ -263,7 +264,10 @@ with gzip.open(out_path, "wt", encoding="utf-8") as fh:
         health_file = out_dir / summary["window_health_snapshots"][0]
         self.assertTrue(health_file.exists())
         health_doc = json.loads(health_file.read_text(encoding="utf-8"))
-        self.assertEqual(health_doc["cpu_stat_delta"], {"nr_throttled": 3, "throttled_usec": 15000, "usage_usec": 120000})
+        self.assertEqual(
+            health_doc["cpu_stat_delta"],
+            {"nr_throttled": 3, "throttled_usec": 15000, "usage_usec": 120000},
+        )
         self.assertEqual(health_doc["post_chronyc_tracking"]["stratum"], "3")
 
     def test_systemd_capture_units_preserve_eviction_and_drop_cpu_quota(self) -> None:
