@@ -8,9 +8,11 @@ import (
 	"strconv"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/AlephTX/aleph-tx/feeder/config"
 	"github.com/AlephTX/aleph-tx/feeder/exchanges"
+	"github.com/AlephTX/aleph-tx/feeder/internal/metrics"
 	"github.com/AlephTX/aleph-tx/feeder/shm"
 )
 
@@ -88,6 +90,24 @@ func main() {
 
 	// Convert unified config to exchange map for backward compatibility
 	exchangeConfigs := cfg.ToExchangeMap()
+	enabledExchanges := 0
+	for _, exCfg := range exchangeConfigs {
+		if exCfg.Enabled {
+			enabledExchanges++
+		}
+	}
+
+	metricsSrv, err := metrics.Start(ctx, os.Getenv("ALEPH_FEEDER_METRICS_ADDR"), metrics.Config{
+		ConfiguredExchanges: len(exchangeConfigs),
+		EnabledExchanges:    enabledExchanges,
+		StartTime:           time.Now(),
+	})
+	if err != nil {
+		log.Fatalf("metrics server: %v", err)
+	}
+	if metricsSrv != nil {
+		log.Printf("📊 Metrics server listening on http://%s/metrics", metricsSrv.Addr)
+	}
 
 	log.Printf("📋 Loaded config with %d exchanges", len(exchangeConfigs))
 	for name, exCfg := range exchangeConfigs {
@@ -175,6 +195,8 @@ func main() {
 	}
 
 	wg.Wait()
+	cancel()
+	metricsSrv.Wait()
 	log.Println("👋 Feeder stopped.")
 }
 

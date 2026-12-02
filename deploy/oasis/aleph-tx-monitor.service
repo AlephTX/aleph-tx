@@ -5,6 +5,8 @@ StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]
+Type=notify
+WatchdogSec=60s
 User=aleph-tx
 Group=aleph-tx
 # journal: dashboard log viewer. Telemetry is read via group aleph-tx (see tmpfiles).

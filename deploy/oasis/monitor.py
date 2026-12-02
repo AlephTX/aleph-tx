@@ -550,6 +550,18 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed_host():
             return self.send_error(403)
         url = urlsplit(self.path)
+        if url.path == "/metrics":
+            srv = self._monitor_server
+            text = format_prometheus_metrics(
+                service_map=services(),
+                market_rows=markets(),
+                disk=disk_status(),
+                clock=chrony_status(),
+                cpu_stat=cgroup_cpu_status(),
+                alerts=srv.alerter.snapshot(),
+                summary=srv.store.summary(),
+            )
+            return self.respond(text.encode("utf-8"), "text/plain; version=0.0.4; charset=utf-8")
         query = {key: values[-1] for key, values in parse_qs(url.query).items()}
         try:
             payload = self.api(url.path, query)
@@ -666,6 +678,161 @@ def bounded(value, default, maximum):
     return max(1, min(int(value), maximum)) if value is not None else default
 
 
+def _prom_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        f = float(value)
+        if math.isfinite(f):
+            return f
+    return None
+
+
+def format_prometheus_metrics(
+    *,
+    service_map: dict[str, dict[str, Any]],
+    market_rows: list[dict[str, Any]],
+    disk: dict[str, Any] | None,
+    clock: dict[str, Any],
+    cpu_stat: dict[str, Any],
+    alerts: list[dict[str, Any]],
+    summary: dict[str, Any] | None,
+) -> str:
+    """Format monitor health, market, clock, cgroup, and session telemetry in Prometheus text format."""
+    lines = [
+        "# HELP alephtx_monitor_up Whether the AlephTX monitor HTTP endpoint is up.",
+        "# TYPE alephtx_monitor_up gauge",
+        "alephtx_monitor_up 1",
+        "# HELP alephtx_monitor_service_active Systemd unit active state (1=active, 0=inactive/unknown).",
+        "# TYPE alephtx_monitor_service_active gauge",
+    ]
+    for unit, info in service_map.items():
+        active = 1 if info.get("ActiveState") == "active" else 0
+        lines.append(f'alephtx_monitor_service_active{{unit="{_prom_escape(unit)}"}} {active}')
+
+    state_counts: dict[str, int] = {"live": 0, "stale": 0, "waiting": 0}
+    for row in market_rows:
+        state = str(row.get("state") or "unknown")
+        state_counts[state] = state_counts.get(state, 0) + 1
+    lines.extend([
+        "# HELP alephtx_monitor_markets_total Configured feeder markets grouped by quote state.",
+        "# TYPE alephtx_monitor_markets_total gauge",
+    ])
+    for state, count in state_counts.items():
+        lines.append(f'alephtx_monitor_markets_total{{state="{_prom_escape(state)}"}} {count}')
+
+    lines.extend([
+        "# HELP alephtx_monitor_disk_free_gib Free disk space in GiB on the telemetry volume.",
+        "# TYPE alephtx_monitor_disk_free_gib gauge",
+    ])
+    if disk is not None:
+        free_gib = _finite_number(disk.get("free_gib"))
+        if free_gib is not None:
+            lines.append(f"alephtx_monitor_disk_free_gib {free_gib}")
+
+    lines.extend([
+        "# HELP alephtx_monitor_clock_worst_bound_ms Chrony worst-case UTC error bound in milliseconds.",
+        "# TYPE alephtx_monitor_clock_worst_bound_ms gauge",
+    ])
+    if clock.get("state") == "ok":
+        bound_ms = _finite_number(clock.get("worst_case_utc_bound_ms"))
+        if bound_ms is not None:
+            lines.append(f"alephtx_monitor_clock_worst_bound_ms {bound_ms}")
+
+    lines.extend([
+        "# HELP alephtx_monitor_cgroup_throttled_ms Cumulative Linux cgroup CPU throttled time in milliseconds.",
+        "# TYPE alephtx_monitor_cgroup_throttled_ms gauge",
+    ])
+    if cpu_stat.get("state") == "ok":
+        throttled_ms = _finite_number(cpu_stat.get("throttled_ms"))
+        if throttled_ms is not None:
+            lines.append(f"alephtx_monitor_cgroup_throttled_ms {throttled_ms}")
+
+    lines.extend([
+        "# HELP alephtx_monitor_alerts_active Number of currently active monitor alerts.",
+        "# TYPE alephtx_monitor_alerts_active gauge",
+        f"alephtx_monitor_alerts_active {len(alerts)}",
+    ])
+
+    session = summary.get("session") if isinstance(summary, dict) else None
+    lines.extend([
+        "# HELP alephtx_monitor_session_fills Fill count for the latest strategy telemetry session.",
+        "# TYPE alephtx_monitor_session_fills gauge",
+    ])
+    if isinstance(session, dict):
+        fills = _finite_number(session.get("fills"))
+        if fills is not None:
+            lines.append(f"alephtx_monitor_session_fills {int(fills)}")
+
+    lines.extend([
+        "# HELP alephtx_monitor_session_net_pnl Realized net PnL for the latest strategy telemetry session.",
+        "# TYPE alephtx_monitor_session_net_pnl gauge",
+    ])
+    if isinstance(session, dict):
+        net_pnl = _finite_number(session.get("net_pnl"))
+        if net_pnl is not None:
+            lines.append(f"alephtx_monitor_session_net_pnl {net_pnl}")
+
+    return "\n".join(lines) + "\n"
+
+
+def sd_notify_address(socket_path: str | None = None) -> str | bytes | None:
+    """Resolve NOTIFY_SOCKET to a Unix datagram address (supporting `@` abstract sockets)."""
+    raw = os.environ.get("NOTIFY_SOCKET", "") if socket_path is None else socket_path
+    if not raw:
+        return None
+    if raw.startswith("@"):
+        return b"\x00" + raw[1:].encode("utf-8")
+    return raw
+
+
+def sd_notify(msg: bytes, socket_path: str | None = None) -> bool:
+    """Send a systemd sd_notify datagram over NOTIFY_SOCKET; no-op returning False when unset."""
+    addr = sd_notify_address(socket_path)
+    if addr is None:
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.sendto(msg, addr)
+        return True
+    except OSError:
+        return False
+
+
+def watchdog_interval_seconds(default: float = 15.0) -> float:
+    """Compute watchdog heartbeat interval from WATCHDOG_USEC/2, capped at `default`."""
+    raw = os.environ.get("WATCHDOG_USEC", "").strip()
+    if raw:
+        try:
+            usec = int(raw)
+        except ValueError:
+            usec = 0
+        if usec > 0:
+            return min(default, max(0.5, (usec / 1_000_000.0) / 2.0))
+    return default
+
+
+def start_watchdog_thread(
+    *,
+    stop_event: threading.Event | None = None,
+    interval: float | None = None,
+    notify_fn: Any = sd_notify,
+) -> tuple[threading.Event, threading.Thread]:
+    """Start a daemon thread emitting `WATCHDOG=1` until `stop_event` is set."""
+    event = stop_event if stop_event is not None else threading.Event()
+    period = watchdog_interval_seconds() if interval is None else max(0.01, interval)
+
+    def _run() -> None:
+        while not event.wait(period):
+            notify_fn(b"WATCHDOG=1")
+
+    thread = threading.Thread(target=_run, name="alephtx-sd-watchdog", daemon=True)
+    thread.start()
+    return event, thread
+
+
 if __name__ == "__main__":
     port = int(os.environ.get("ALEPH_MONITOR_PORT", "8765"))
     server = MonitorHTTPServer(("127.0.0.1", port), Handler)
@@ -679,4 +846,10 @@ if __name__ == "__main__":
     server.alerter = Alerter(ALERT_WEBHOOK)
     threading.Thread(target=alert_loop, args=(server.store, server.alerter), daemon=True).start()
     print(f"AlephTX dashboard listening on http://127.0.0.1:{port}", flush=True)
-    server.serve_forever()
+    sd_notify(b"READY=1")
+    stop_watchdog, _ = start_watchdog_thread()
+    try:
+        server.serve_forever()
+    finally:
+        sd_notify(b"STOPPING=1")
+        stop_watchdog.set()

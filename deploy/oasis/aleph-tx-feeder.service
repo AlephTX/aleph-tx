@@ -8,6 +8,8 @@ StartLimitBurst=5
 [Service]
 User=aleph-tx
 Group=aleph-tx
+CPUAffinity=0
+LimitMEMLOCK=infinity
 RuntimeDirectory=aleph-tx-market
 RuntimeDirectoryMode=0750
 Environment=ALEPH_FEEDER_CONFIG=/etc/aleph-tx/feeder.toml

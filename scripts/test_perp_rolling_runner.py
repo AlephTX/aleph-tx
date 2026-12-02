@@ -287,6 +287,115 @@ with gzip.open(out_path, "wt", encoding="utf-8") as fh:
         self.assertIn("-arcus-funding-interval 5m", crypto_txt)
         self.assertIn("-premium-log-1m", crypto_txt)
 
+    def test_sd_notify_and_rolling_loop_watchdog_heartbeat(self) -> None:
+        import socket
+        import threading
+        from unittest import mock
+
+        from perp_rolling_runner import sd_notify, sd_notify_address, watchdog_interval_seconds
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NOTIFY_SOCKET", None)
+            self.assertFalse(sd_notify(b"READY=1"))
+
+        self.assertEqual(sd_notify_address("@aleph-rolling"), b"\x00aleph-rolling")
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            sock_path = os.path.join(td, "notify.sock")
+            rx = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            rx.bind(sock_path)
+            rx.settimeout(2.0)
+
+            received: list[bytes] = []
+            stop_rx = threading.Event()
+
+            def _reader() -> None:
+                while not stop_rx.is_set():
+                    try:
+                        data = rx.recv(128)
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    received.append(data)
+
+            reader_thread = threading.Thread(target=_reader, daemon=True)
+            reader_thread.start()
+
+            fake_bin = self.root / "slow_capture.py"
+            fake_bin.write_text(
+                f"""#!{sys.executable}
+import pathlib, sys, time
+args = sys.argv[1:]
+out_path = pathlib.Path(args[args.index("-output") + 1])
+time.sleep(0.12)
+out_path.write_bytes(b"window-bytes")
+""",
+                encoding="utf-8",
+            )
+            os.chmod(fake_bin, stat.S_IRWXU)
+
+            out_dir = self.root / "bulk"
+            quar_dir = self.root / "quarantine"
+            flywheel_py = self.root / "noop_flywheel.py"
+            flywheel_py.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+
+            try:
+                with mock.patch.dict(os.environ, {"NOTIFY_SOCKET": sock_path, "WATCHDOG_USEC": "4000000"}):
+                    self.assertAlmostEqual(watchdog_interval_seconds(), 2.0, places=6)
+                    summary = run_rolling_loop(
+                        stream_name="bulk",
+                        output_dir=out_dir,
+                        quarantine_dir=quar_dir,
+                        perp_capture_bin=fake_bin,
+                        flywheel_script=flywheel_py,
+                        capture_args=["-binance", "BTCUSDT"],
+                        window_duration="5s",
+                        collector_region="tokyo",
+                        split_role="selection_dev",
+                        remote_dir="",
+                        max_windows=1,
+                        watchdog_interval_secs=0.02,
+                        chronyc_fn=lambda: {"status": "unavailable"},
+                        cpu_stat_fn=lambda: {"status": "unavailable"},
+                    )
+                    self.assertEqual(len(summary["completed_windows"]), 1)
+            finally:
+                stop_rx.set()
+                rx.close()
+                reader_thread.join(timeout=2.0)
+
+        self.assertGreaterEqual(len(received), 3, msg=f"received={received!r}")
+        self.assertEqual(received[0], b"READY=1")
+        self.assertIn(b"WATCHDOG=1", received)
+        self.assertEqual(received[-1], b"STOPPING=1")
+
+    def test_systemd_units_notify_watchdog_and_affinity_redlines(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        oasis = repo_root / "deploy" / "oasis"
+        for unit in (
+            "aleph-tx-monitor.service",
+            "aleph-perp-capture-crypto.service",
+            "aleph-perp-capture-rwa.service",
+            "aleph-perp-capture-bulk.service",
+        ):
+            txt = (oasis / unit).read_text(encoding="utf-8")
+            self.assertIn("Type=notify", txt, msg=unit)
+            self.assertIn("WatchdogSec=60s", txt, msg=unit)
+        for stream in ("crypto", "rwa", "bulk"):
+            txt = (oasis / f"aleph-perp-capture-{stream}.service").read_text(encoding="utf-8")
+            self.assertIn("Restart=always", txt)
+
+        feeder_txt = (oasis / "aleph-tx-feeder.service").read_text(encoding="utf-8")
+        self.assertIn("CPUAffinity=0", feeder_txt)
+        self.assertIn("LimitMEMLOCK=infinity", feeder_txt)
+
+        for live_unit in ("aleph-tx-live.service", "aleph-tx-arcus-xyz.service"):
+            txt = (oasis / live_unit).read_text(encoding="utf-8")
+            self.assertIn("CPUAffinity=1", txt, msg=live_unit)
+            self.assertIn("LimitMEMLOCK=infinity", txt, msg=live_unit)
+            self.assertNotIn("Restart=", txt, msg=live_unit)
+
 
 if __name__ == "__main__":
     unittest.main()

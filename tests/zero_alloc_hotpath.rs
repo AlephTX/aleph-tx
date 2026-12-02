@@ -1,7 +1,10 @@
 //! Thread-local zero-allocation hotpath gate for SHM polling, strategy signals,
 //! toxicity/cancel shields, turnover control, and latency trace recording.
 
-use aleph_tx::execution::types::{LatencyStage, LatencyTrace, MonotonicNs, ReceiptNs, SourceNs};
+use aleph_tx::execution::types::{
+    LatencyHistogram6, LatencyStage, LatencyTrace, MonotonicNs, PipelineLatencyStage, ReceiptNs,
+    SourceNs,
+};
 use aleph_tx::shm_reader::{
     Align64, FEEDER_RECEIPT_NS_OFFSET, NUM_EXCHANGES, NUM_SYMBOLS, SHM_MAGIC_V12, ShmBboMessage,
     ShmReader,
@@ -126,6 +129,7 @@ fn run_hotpath_step(
     tox_clf: &MonotonicToxicityClassifier,
     cancel_shield: &LeadVenueCancelShield,
     turnover_ctrl: &mut LagrangianTurnoverController,
+    latency_hist: &LatencyHistogram6,
 ) {
     let polled = reader.try_poll();
     let slots = reader.read_all_exchanges(1);
@@ -146,15 +150,19 @@ fn run_hotpath_step(
 
     turnover_ctrl.observe_window(11_500.0 + (iter % 10) as f64 * 100.0, 12.5);
 
+    let base_ns = 100_000_u64 + ((iter as u64 % 50) * 1_000);
     let mut trace = LatencyTrace::new();
-    trace.set_source(SourceNs(100));
-    trace.set_feed_receipt(ReceiptNs(110));
-    trace.set_strategy_decision(MonotonicNs(120));
-    trace.set_risk_admitted(MonotonicNs(130));
-    trace.set_signed(MonotonicNs(140));
-    trace.set_wire_sent(MonotonicNs(150));
-    trace.set_venue_ack(MonotonicNs(160));
-    trace.record(LatencyStage::VenueAck, 165);
+    trace.set_source(SourceNs(base_ns));
+    trace.set_feed_receipt(ReceiptNs(base_ns + 5_000));
+    trace.set_strategy_decision(MonotonicNs(base_ns + 15_000));
+    trace.set_risk_admitted(MonotonicNs(base_ns + 20_000));
+    trace.set_signed(MonotonicNs(base_ns + 55_000));
+    trace.set_wire_sent(MonotonicNs(base_ns + 65_000));
+    trace.record(
+        LatencyStage::VenueAck,
+        base_ns + 65_000 + (100 + (iter as u64 % 100)) * 1_000,
+    );
+    latency_hist.record_trace(&trace);
 
     black_box((
         z,
@@ -187,6 +195,9 @@ fn hotpath_steady_state_is_zero_alloc_on_current_thread() {
     let mut turnover_ctrl =
         LagrangianTurnoverController::new(LagrangianControllerConfig::default());
 
+    let warmup_hist = LatencyHistogram6::new();
+    let latency_hist = LatencyHistogram6::new();
+
     // 1-iteration warm-up to initialize any lazy TLS/formatter state before measurement.
     run_hotpath_step(
         0,
@@ -195,6 +206,7 @@ fn hotpath_steady_state_is_zero_alloc_on_current_thread() {
         &tox_clf,
         &cancel_shield,
         &mut turnover_ctrl,
+        &warmup_hist,
     );
 
     let counter = ScopedThreadAllocCounter::enter();
@@ -210,6 +222,7 @@ fn hotpath_steady_state_is_zero_alloc_on_current_thread() {
             &tox_clf,
             &cancel_shield,
             &mut turnover_ctrl,
+            &latency_hist,
         );
     }
     let thread_allocs = counter.allocs();
@@ -219,4 +232,41 @@ fn hotpath_steady_state_is_zero_alloc_on_current_thread() {
         thread_allocs, 0,
         "expected 0 heap allocations across 10,000 hotpath iterations, observed {thread_allocs}"
     );
+
+    let summaries = latency_hist.snapshot_all();
+    for stage in PipelineLatencyStage::ALL {
+        let s = summaries[stage as usize];
+        assert_eq!(s.count, 10_000, "unexpected count for {stage:?}");
+        assert!(s.p50_us > 0, "expected positive p50 for {stage:?}");
+        assert!(
+            s.p50_us <= s.p95_us
+                && s.p95_us <= s.p99_us
+                && s.p99_us <= s.p99_9_us
+                && s.p99_9_us <= s.max_us,
+            "non-monotonic percentiles for {stage:?}: {s:?}"
+        );
+    }
+
+    let wire = latency_hist.snapshot(PipelineLatencyStage::WireToAck);
+    assert_eq!(wire.max_us, 199);
+    assert!(
+        (140..=165).contains(&wire.p50_us),
+        "wire p50={}",
+        wire.p50_us
+    );
+    assert!(
+        (185..=199).contains(&wire.p95_us),
+        "wire p95={}",
+        wire.p95_us
+    );
+    assert!(
+        (190..=199).contains(&wire.p99_us),
+        "wire p99={}",
+        wire.p99_us
+    );
+
+    let e2e = latency_hist.snapshot(PipelineLatencyStage::DecisionToAck);
+    assert_eq!(e2e.max_us, 249);
+    assert!((190..=215).contains(&e2e.p50_us), "e2e p50={}", e2e.p50_us);
+    assert!((235..=249).contains(&e2e.p95_us), "e2e p95={}", e2e.p95_us);
 }

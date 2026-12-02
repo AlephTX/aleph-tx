@@ -13,6 +13,8 @@ ConditionPathExists=/etc/aleph-tx/arcus_xyz_basis.env
 # disabled (manual start only) so a halted session never loops back into live quoting.
 User=aleph-tx-trader
 Group=aleph-tx-trader
+CPUAffinity=1
+LimitMEMLOCK=infinity
 StateDirectory=aleph-tx-arcus-xyz
 StateDirectoryMode=0700
 WorkingDirectory=/var/lib/aleph-tx-arcus-xyz

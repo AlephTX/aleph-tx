@@ -21,8 +21,10 @@ import argparse
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -37,6 +39,61 @@ from quant_lakehouse import VALID_REGIONS, VALID_ROLES, write_immutable_json  # 
 WINDOW_RE = re.compile(
     r"-w([0-9]{2,})(?:\.\d+)?(?:\.ndjson\.gz|\.ndjson|\.jsonl\.zst)(?:\.\d+)?"
 )
+
+
+def sd_notify_address(socket_path: str | None = None) -> str | bytes | None:
+    """Resolve NOTIFY_SOCKET to a Unix datagram address (supporting `@` abstract sockets)."""
+    raw = os.environ.get("NOTIFY_SOCKET", "") if socket_path is None else socket_path
+    if not raw:
+        return None
+    if raw.startswith("@"):
+        return b"\x00" + raw[1:].encode("utf-8")
+    return raw
+
+
+def sd_notify(msg: bytes, socket_path: str | None = None) -> bool:
+    """Send a systemd sd_notify datagram over NOTIFY_SOCKET; no-op returning False when unset."""
+    addr = sd_notify_address(socket_path)
+    if addr is None:
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.sendto(msg, addr)
+        return True
+    except OSError:
+        return False
+
+
+def watchdog_interval_seconds(default: float = 15.0) -> float:
+    """Compute watchdog heartbeat interval from WATCHDOG_USEC/2, capped at `default`."""
+    raw = os.environ.get("WATCHDOG_USEC", "").strip()
+    if raw:
+        try:
+            usec = int(raw)
+        except ValueError:
+            usec = 0
+        if usec > 0:
+            return min(default, max(0.5, (usec / 1_000_000.0) / 2.0))
+    return default
+
+
+def start_sd_watchdog(
+    *,
+    stop_event: threading.Event | None = None,
+    interval_secs: float | None = None,
+    notify_fn: Callable[[bytes], bool] = sd_notify,
+) -> tuple[threading.Event, threading.Thread]:
+    """Run a daemon heartbeat thread emitting `WATCHDOG=1` while the runner is alive."""
+    event = stop_event if stop_event is not None else threading.Event()
+    period = watchdog_interval_seconds() if interval_secs is None else max(0.01, interval_secs)
+
+    def _run() -> None:
+        while not event.wait(period):
+            notify_fn(b"WATCHDOG=1")
+
+    thread = threading.Thread(target=_run, name="alephtx-rolling-watchdog", daemon=True)
+    thread.start()
+    return event, thread
 
 
 def collect_chronyc_tracking(
@@ -321,6 +378,8 @@ def run_rolling_loop(
     failure_backoff_secs: float = 3.0,
     chronyc_fn: Callable[[], dict[str, Any]] = collect_chronyc_tracking,
     cpu_stat_fn: Callable[[], dict[str, Any]] = collect_cgroup_cpu_stat,
+    watchdog_interval_secs: float | None = None,
+    notify_fn: Callable[[bytes], bool] = sd_notify,
 ) -> dict:
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", stream_name):
         raise ValueError(f"invalid stream_name: {stream_name!r}")
@@ -360,6 +419,12 @@ def run_rolling_loop(
     completed_windows: list[str] = []
     quarantined_windows: list[str] = []
     health_snapshots: list[str] = []
+
+    notify_fn(b"READY=1")
+    stop_watchdog, watchdog_thread = start_sd_watchdog(
+        interval_secs=watchdog_interval_secs,
+        notify_fn=notify_fn,
+    )
 
     try:
         while not stop_requested:
@@ -482,6 +547,9 @@ def run_rolling_loop(
             while not stop_requested and time.time() < deadline:
                 time.sleep(min(0.1, max(0.01, deadline - time.time())))
     finally:
+        notify_fn(b"STOPPING=1")
+        stop_watchdog.set()
+        watchdog_thread.join(timeout=2.0)
         signal.signal(signal.SIGTERM, prev_sigterm)
         signal.signal(signal.SIGINT, prev_sigint)
         for p in bg_shippers:

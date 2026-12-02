@@ -1,12 +1,18 @@
 """Offline unit tests for deploy/oasis/monitor.py read-only probes."""
 
+import http.client
+import os
+import socket
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import monitor
+from alerts import Alerter
+from telemetry_store import TelemetryStore
 
 SAMPLE_CHRONYC_FAST = """\
 Reference ID    : A9FEA97B (169.254.169.123)
@@ -138,6 +144,142 @@ class CgroupCpuStatTest(unittest.TestCase):
 
             missing = monitor.cgroup_cpu_status(cg_root / "missing" / "cpu.stat")
             self.assertEqual(missing["state"], "unavailable")
+
+
+class PrometheusMetricsAndWatchdogTest(unittest.TestCase):
+    def test_format_prometheus_metrics_emits_expected_series_and_omits_unknowns(self) -> None:
+        text = monitor.format_prometheus_metrics(
+            service_map={
+                "aleph-tx-feeder": {"ActiveState": "active"},
+                "aleph-tx-live": {"ActiveState": "inactive"},
+            },
+            market_rows=[
+                {"venue": "Lighter", "symbol": "BTC", "state": "live"},
+                {"venue": "Binance", "symbol": "ETH", "state": "stale"},
+            ],
+            disk={"free_gib": 42.5},
+            clock={"state": "ok", "worst_case_utc_bound_ms": 1.25},
+            cpu_stat={"state": "ok", "throttled_ms": 7.5},
+            alerts=[{"key": "quote_stale", "severity": "warning", "message": "stale"}],
+            summary={"session": {"fills": 11, "net_pnl": -3.75}},
+        )
+        self.assertIn("alephtx_monitor_up 1\n", text)
+        self.assertIn('alephtx_monitor_service_active{unit="aleph-tx-feeder"} 1\n', text)
+        self.assertIn('alephtx_monitor_service_active{unit="aleph-tx-live"} 0\n', text)
+        self.assertIn('alephtx_monitor_markets_total{state="live"} 1\n', text)
+        self.assertIn('alephtx_monitor_markets_total{state="stale"} 1\n', text)
+        self.assertIn('alephtx_monitor_markets_total{state="waiting"} 0\n', text)
+        self.assertIn("alephtx_monitor_disk_free_gib 42.5\n", text)
+        self.assertIn("alephtx_monitor_clock_worst_bound_ms 1.25\n", text)
+        self.assertIn("alephtx_monitor_cgroup_throttled_ms 7.5\n", text)
+        self.assertIn("alephtx_monitor_alerts_active 1\n", text)
+        self.assertIn("alephtx_monitor_session_fills 11\n", text)
+        self.assertIn("alephtx_monitor_session_net_pnl -3.75\n", text)
+
+        # Unavailable probes / unknown PnL stay omitted rather than emitting fake zeroes.
+        unknown_text = monitor.format_prometheus_metrics(
+            service_map={},
+            market_rows=[],
+            disk=None,
+            clock={"state": "unavailable"},
+            cpu_stat={"state": "unavailable"},
+            alerts=[],
+            summary={"session": {"fills": 0, "net_pnl": None}},
+        )
+        self.assertIn("alephtx_monitor_up 1\n", unknown_text)
+        sample_lines = [line for line in unknown_text.splitlines() if line and not line.startswith("#")]
+        self.assertFalse(any(line.startswith("alephtx_monitor_disk_free_gib ") for line in sample_lines))
+        self.assertFalse(any(line.startswith("alephtx_monitor_clock_worst_bound_ms ") for line in sample_lines))
+        self.assertFalse(any(line.startswith("alephtx_monitor_cgroup_throttled_ms ") for line in sample_lines))
+        self.assertFalse(any(line.startswith("alephtx_monitor_session_net_pnl ") for line in sample_lines))
+
+    def test_http_metrics_route_enforces_allowed_host_and_returns_prometheus(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            srv = monitor.MonitorHTTPServer(("127.0.0.1", 0), monitor.Handler)
+            srv.release = {"id": "test"}
+            srv.accounts = monitor.Accounts({})
+            srv.store = TelemetryStore(str(root / "db.sqlite3"), str(root / "telemetry"))
+            srv.alerter = Alerter("")
+            port = srv.server_address[1]
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with (
+                    mock.patch.object(
+                        monitor,
+                        "services",
+                        return_value={"aleph-tx-feeder": {"ActiveState": "active"}},
+                    ),
+                    mock.patch.object(
+                        monitor,
+                        "markets",
+                        return_value=[{"venue": "Lighter", "symbol": "ETH", "state": "live"}],
+                    ),
+                    mock.patch.object(monitor, "disk_status", return_value={"free_gib": 25.0}),
+                    mock.patch.object(
+                        monitor,
+                        "chrony_status",
+                        return_value={"state": "ok", "worst_case_utc_bound_ms": 2.0},
+                    ),
+                    mock.patch.object(
+                        monitor,
+                        "cgroup_cpu_status",
+                        return_value={"state": "ok", "throttled_ms": 0.5},
+                    ),
+                ):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("GET", "/metrics", headers={"Host": f"127.0.0.1:{port}"})
+                    resp = conn.getresponse()
+                    body = resp.read().decode("utf-8")
+                    ctype = resp.getheader("Content-Type")
+                    conn.close()
+
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(ctype, "text/plain; version=0.0.4; charset=utf-8")
+                    self.assertIn("alephtx_monitor_up 1\n", body)
+                    self.assertIn('alephtx_monitor_service_active{unit="aleph-tx-feeder"} 1\n', body)
+                    self.assertIn("alephtx_monitor_disk_free_gib 25.0\n", body)
+
+                    # DNS-rebinding guard rejects non-loopback Host headers.
+                    evil_conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    evil_conn.request("GET", "/metrics", headers={"Host": "evil.example:8765"})
+                    evil_resp = evil_conn.getresponse()
+                    evil_resp.read()
+                    evil_conn.close()
+                    self.assertEqual(evil_resp.status, 403)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thread.join(timeout=2)
+
+    def test_sd_notify_over_mock_unix_dgram_socket(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NOTIFY_SOCKET", None)
+            self.assertFalse(monitor.sd_notify(b"READY=1"))
+
+        self.assertEqual(monitor.sd_notify_address("@aleph-notify"), b"\x00aleph-notify")
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            sock_path = os.path.join(td, "notify.sock")
+            rx = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            rx.bind(sock_path)
+            rx.settimeout(2.0)
+            try:
+                with mock.patch.dict(os.environ, {"NOTIFY_SOCKET": sock_path, "WATCHDOG_USEC": "4000000"}):
+                    self.assertAlmostEqual(monitor.watchdog_interval_seconds(), 2.0, places=6)
+                    self.assertTrue(monitor.sd_notify(b"READY=1"))
+                    self.assertEqual(rx.recv(128), b"READY=1")
+
+                    stop_ev, wd_thread = monitor.start_watchdog_thread(interval=0.02)
+                    try:
+                        msg = rx.recv(128)
+                    finally:
+                        stop_ev.set()
+                        wd_thread.join(timeout=2)
+                    self.assertEqual(msg, b"WATCHDOG=1")
+            finally:
+                rx.close()
 
 
 if __name__ == "__main__":

@@ -8,6 +8,8 @@ ConditionPathExists=/etc/aleph-tx/live.env
 [Service]
 User=aleph-tx-trader
 Group=aleph-tx-trader
+CPUAffinity=1
+LimitMEMLOCK=infinity
 StateDirectory=aleph-tx-live
 StateDirectoryMode=0700
 RuntimeDirectory=aleph-tx-live
