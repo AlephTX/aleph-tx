@@ -677,7 +677,7 @@ mod tests {
     async fn signed_maker_partial_fill_can_be_canceled_and_closed_without_the_feeder() {
         use serde_json::{Value, json};
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
