@@ -281,5 +281,17 @@ func TestArcusFundingAndCtxSubscriptionsAndPolling(t *testing.T) {
 		if !strings.Contains(string(r.Payload), `"channel":"funding_and_ctx"`) {
 			t.Fatalf("missing funding_and_ctx channel in %s", string(r.Payload))
 		}
+		var envelope struct {
+			Contents struct {
+				CtxKind       string `json:"ctxKind"`
+				AvailableAtMs int64  `json:"available_at_ms"`
+			} `json:"contents"`
+		}
+		if err := json.Unmarshal(r.Payload, &envelope); err != nil {
+			t.Fatalf("unmarshal funding_and_ctx payload: %v", err)
+		}
+		if envelope.Contents.AvailableAtMs <= 0 || envelope.Contents.AvailableAtMs < r.RequestSentAt || envelope.Contents.AvailableAtMs != r.ReceivedAt {
+			t.Fatalf("invalid available_at_ms on %s: got=%d sent=%d recv=%d", envelope.Contents.CtxKind, envelope.Contents.AvailableAtMs, r.RequestSentAt, r.ReceivedAt)
+		}
 	}
 }

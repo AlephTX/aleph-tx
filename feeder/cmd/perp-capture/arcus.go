@@ -146,6 +146,7 @@ func emitArcusMarketContexts(coins []string, sent, received int64, receivedTime 
 				FundingRate       string `json:"fundingRate,omitempty"`
 				NextFundingRate   string `json:"nextFundingRate,omitempty"`
 				NextFundingAt     *int64 `json:"nextFundingAt,omitempty"`
+				AvailableAtMs     int64  `json:"available_at_ms"`
 			} `json:"contents"`
 		}{
 			Channel: "funding_and_ctx",
@@ -160,6 +161,7 @@ func emitArcusMarketContexts(coins []string, sent, received int64, receivedTime 
 				FundingRate       string `json:"fundingRate,omitempty"`
 				NextFundingRate   string `json:"nextFundingRate,omitempty"`
 				NextFundingAt     *int64 `json:"nextFundingAt,omitempty"`
+				AvailableAtMs     int64  `json:"available_at_ms"`
 			}{
 				CtxKind:           "market_ctx",
 				MarketDisplayName: coin,
@@ -169,6 +171,7 @@ func emitArcusMarketContexts(coins []string, sent, received int64, receivedTime 
 				FundingRate:       m.FundingRate,
 				NextFundingRate:   m.NextFundingRate,
 				NextFundingAt:     m.NextFundingAt,
+				AvailableAtMs:     received,
 			},
 		})
 		if err != nil {
@@ -210,22 +213,25 @@ func emitArcusFundingRates(coin string, sent, received int64, receivedTime time.
 		Type     string `json:"type"`
 		ID       string `json:"id"`
 		Contents struct {
-			CtxKind      string          `json:"ctxKind"`
-			Market       string          `json:"market"`
-			FundingRates json.RawMessage `json:"fundingRates"`
+			CtxKind       string          `json:"ctxKind"`
+			Market        string          `json:"market"`
+			FundingRates  json.RawMessage `json:"fundingRates"`
+			AvailableAtMs int64           `json:"available_at_ms"`
 		} `json:"contents"`
 	}{
 		Channel: "funding_and_ctx",
 		Type:    "message",
 		ID:      coin,
 		Contents: struct {
-			CtxKind      string          `json:"ctxKind"`
-			Market       string          `json:"market"`
-			FundingRates json.RawMessage `json:"fundingRates"`
+			CtxKind       string          `json:"ctxKind"`
+			Market        string          `json:"market"`
+			FundingRates  json.RawMessage `json:"fundingRates"`
+			AvailableAtMs int64           `json:"available_at_ms"`
 		}{
-			CtxKind:      "hourly_funding_history",
-			Market:       coin,
-			FundingRates: raw,
+			CtxKind:       "hourly_funding_history",
+			Market:        coin,
+			FundingRates:  raw,
+			AvailableAtMs: received,
 		},
 	})
 	if err != nil {
