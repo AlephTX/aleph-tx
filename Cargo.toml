@@ -46,6 +46,9 @@ signal-hook-registry = "1"
 # Paused clock for deterministic async timing tests; no new crate.
 tokio = { version = "1", features = ["full", "test-util"] }
 
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
 [lib]
 name = "aleph_tx"
 path = "src/lib.rs"

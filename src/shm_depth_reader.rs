@@ -1,5 +1,21 @@
 // src/shm_depth_reader.rs - Order Book Depth Reader for OBI+VWMicro Pricing
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+#![allow(unexpected_cfgs)]
+pub use crate::shm_reader::Align64;
+use crate::shm_reader::{ShmBacking, read_aligned_magic};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+#[allow(unused_imports)]
+mod sync_atomic {
+    #[cfg(loom)]
+    pub use loom::hint::spin_loop;
+    #[cfg(loom)]
+    pub use loom::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+
+    #[cfg(not(loom))]
+    pub use std::hint::spin_loop;
+    #[cfg(not(loom))]
+    pub use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+}
 
 const NUM_SYMBOLS: usize = 2048;
 const NUM_EXCHANGES: usize = 12;
@@ -58,87 +74,136 @@ const _: () = {
     assert!(std::mem::offset_of!(ShmDepthSnapshot, _reserved) == 184);
 };
 
-#[inline(always)]
-#[deny(unsafe_op_in_unsafe_fn)]
-unsafe fn load_depth_payload_relaxed(
-    slot_ptr: *const ShmDepthSnapshot,
-    seqlock: u32,
-) -> ShmDepthSnapshot {
-    // SAFETY: `slot_ptr` points to a 64-byte-aligned `ShmDepthSnapshot` within the validated
-    // shared mapping. Offset 4 is u32-aligned, and offsets 16..184 are u64-aligned. Per-word
-    // Relaxed atomic loads avoid Rust/LLVM data-race UB when racing with the Go writer.
-    unsafe {
-        let header = (*slot_ptr.byte_add(4).cast::<AtomicU32>())
-            .load(Ordering::Relaxed)
-            .to_le();
-        let timestamp_ns = (*slot_ptr.byte_add(16).cast::<AtomicU64>()).load(Ordering::Relaxed);
+trait DepthSlotWords {
+    fn load_seq(&self) -> u32;
+    fn load_payload(&self) -> (u32, u64, [u64; DEPTH_LEVELS * 4]);
+}
 
-        let mut bids = [PriceLevel::default(); DEPTH_LEVELS];
-        for (i, lvl) in bids.iter_mut().enumerate() {
-            let lvl_offset = 24 + i * 16;
-            let price = f64::from_bits(
-                (*slot_ptr.byte_add(lvl_offset).cast::<AtomicU64>()).load(Ordering::Relaxed),
-            );
-            let size = f64::from_bits(
-                (*slot_ptr.byte_add(lvl_offset + 8).cast::<AtomicU64>()).load(Ordering::Relaxed),
-            );
-            *lvl = PriceLevel { price, size };
-        }
+struct RawDepthSlot(*const ShmDepthSnapshot);
 
-        let mut asks = [PriceLevel::default(); DEPTH_LEVELS];
-        for (i, lvl) in asks.iter_mut().enumerate() {
-            let lvl_offset = 104 + i * 16;
-            let price = f64::from_bits(
-                (*slot_ptr.byte_add(lvl_offset).cast::<AtomicU64>()).load(Ordering::Relaxed),
-            );
-            let size = f64::from_bits(
-                (*slot_ptr.byte_add(lvl_offset + 8).cast::<AtomicU64>()).load(Ordering::Relaxed),
-            );
-            *lvl = PriceLevel { price, size };
-        }
+impl DepthSlotWords for RawDepthSlot {
+    #[inline(always)]
+    fn load_seq(&self) -> u32 {
+        // SAFETY: Seqlock is the aligned first field of a validated SHM depth slot.
+        unsafe { (*self.0.cast::<AtomicU32>()).load(Ordering::Acquire) }
+    }
 
-        ShmDepthSnapshot {
-            seqlock,
-            exchange_id: (header & 0xff) as u8,
-            symbol_id: (header >> 16) as u16,
-            _padding1: 0,
-            timestamp_ns,
-            bids,
-            asks,
-            _reserved: [0; 72],
+    #[inline(always)]
+    fn load_payload(&self) -> (u32, u64, [u64; DEPTH_LEVELS * 4]) {
+        // SAFETY: Offset 4 is u32-aligned, offset 16 is u64-aligned, and offsets 24..184
+        // (`24 + i * 8`) are u64-aligned contiguous bid/ask price-level words.
+        unsafe {
+            let header = (*self.0.byte_add(4).cast::<AtomicU32>())
+                .load(Ordering::Relaxed)
+                .to_le();
+            let timestamp_ns = (*self.0.byte_add(16).cast::<AtomicU64>()).load(Ordering::Relaxed);
+            let words = std::array::from_fn(|i| {
+                (*self.0.byte_add(24 + i * 8).cast::<AtomicU64>()).load(Ordering::Relaxed)
+            });
+            (header, timestamp_ns, words)
         }
     }
 }
 
+#[inline(always)]
+fn read_depth_slot_seqlock<S: DepthSlotWords>(
+    slot: &S,
+    symbol_id: u16,
+    exchange_id: u8,
+    max_spins: u32,
+) -> (Option<ShmDepthSnapshot>, u64, bool) {
+    let mut torn_retries: u64 = 0;
+    for _ in 0..max_spins {
+        let seq_before = slot.load_seq();
+        if seq_before & 1 != 0 {
+            sync_atomic::spin_loop();
+            continue;
+        }
+        let (header, timestamp_ns, words) = slot.load_payload();
+        sync_atomic::fence(sync_atomic::Ordering::Acquire);
+        let seq_after = slot.load_seq();
+        if seq_before == seq_after {
+            let parsed_exchange = (header & 0xff) as u8;
+            let parsed_symbol = (header >> 16) as u16;
+            if timestamp_ns == 0 || parsed_exchange != exchange_id || parsed_symbol != symbol_id {
+                return (None, torn_retries, false);
+            }
+            let bids = std::array::from_fn(|i| PriceLevel {
+                price: f64::from_bits(words[2 * i]),
+                size: f64::from_bits(words[2 * i + 1]),
+            });
+            let asks = std::array::from_fn(|i| PriceLevel {
+                price: f64::from_bits(words[DEPTH_LEVELS * 2 + 2 * i]),
+                size: f64::from_bits(words[DEPTH_LEVELS * 2 + 2 * i + 1]),
+            });
+            return (
+                Some(ShmDepthSnapshot {
+                    seqlock: seq_before,
+                    exchange_id: parsed_exchange,
+                    symbol_id: parsed_symbol,
+                    _padding1: 0,
+                    timestamp_ns,
+                    bids,
+                    asks,
+                    _reserved: [0; 72],
+                }),
+                torn_retries,
+                false,
+            );
+        }
+        torn_retries += 1;
+        sync_atomic::spin_loop();
+    }
+    (None, torn_retries, true)
+}
+
 pub struct ShmDepthReader {
-    _mmap: memmap2::Mmap,
+    _backing: ShmBacking,
     data: *const u8,
     max_symbols: usize,
     torn_retries: AtomicU64,
     exhausted_spins: AtomicU64,
 }
 
-impl ShmDepthReader {
-    pub fn open(path: &str, num_symbols: usize) -> Result<Self, std::io::Error> {
-        if !(1..=NUM_SYMBOLS).contains(&num_symbols) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "invalid symbol count",
-            ));
-        }
-        let file = std::fs::OpenOptions::new().read(true).open(path)?;
+fn validate_depth_bounds(byte_len: usize, num_symbols: usize) -> Result<(), std::io::Error> {
+    if !(1..=NUM_SYMBOLS).contains(&num_symbols) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid symbol count",
+        ));
+    }
+    let expected_size = HEADER_SIZE + num_symbols * NUM_EXCHANGES * SLOT_SIZE;
+    if byte_len < expected_size {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("SHM too small: {} < {}", byte_len, expected_size),
+        ));
+    }
+    Ok(())
+}
 
-        let expected_size = HEADER_SIZE + num_symbols * NUM_EXCHANGES * SLOT_SIZE;
+impl ShmDepthReader {
+    fn from_parts(backing: ShmBacking, data: *const u8, num_symbols: usize) -> Self {
+        Self {
+            _backing: backing,
+            data,
+            max_symbols: num_symbols,
+            torn_retries: AtomicU64::new(0),
+            exhausted_spins: AtomicU64::new(0),
+        }
+    }
+
+    pub fn open(path: &str, num_symbols: usize) -> Result<Self, std::io::Error> {
+        validate_depth_bounds(
+            HEADER_SIZE + num_symbols.min(NUM_SYMBOLS) * NUM_EXCHANGES * SLOT_SIZE,
+            num_symbols,
+        )?;
+        let file = std::fs::OpenOptions::new().read(true).open(path)?;
 
         // SAFETY: The producer must not truncate the file while readers are mapped.
         let mmap = unsafe { memmap2::MmapOptions::new().map(&file)? };
+        validate_depth_bounds(mmap.len(), num_symbols)?;
 
-        if mmap.len() < expected_size {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("SHM too small: {} < {}", mmap.len(), expected_size),
-            ));
-        }
         let magic_offset = HEADER_SIZE + std::mem::offset_of!(ShmDepthSnapshot, _reserved);
         let magic = &mmap[magic_offset..magic_offset + 16];
         if magic != DEPTH_MAGIC_V12 {
@@ -148,13 +213,49 @@ impl ShmDepthReader {
             ));
         }
 
-        Ok(Self {
-            data: mmap.as_ptr(),
-            _mmap: mmap,
-            max_symbols: num_symbols,
-            torn_retries: AtomicU64::new(0),
-            exhausted_spins: AtomicU64::new(0),
-        })
+        let data = mmap.as_ptr();
+        Ok(Self::from_parts(ShmBacking::Mmap(mmap), data, num_symbols))
+    }
+
+    /// Construct a `ShmDepthReader` backed by a caller-owned 64-byte-aligned slice.
+    ///
+    /// # Safety
+    /// The caller must guarantee that `buf` outlives the returned `ShmDepthReader` and is not
+    /// mutated non-atomically while this reader is alive.
+    pub unsafe fn from_aligned_slice(
+        buf: &[Align64],
+        num_symbols: usize,
+    ) -> Result<Self, std::io::Error> {
+        validate_depth_bounds(std::mem::size_of_val(buf), num_symbols)?;
+        let magic_offset = HEADER_SIZE + std::mem::offset_of!(ShmDepthSnapshot, _reserved);
+        if read_aligned_magic(buf, magic_offset) != DEPTH_MAGIC_V12 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Depth shared memory ABI magic mismatch",
+            ));
+        }
+        Ok(Self::from_parts(
+            ShmBacking::Borrowed,
+            buf.as_ptr().cast::<u8>(),
+            num_symbols,
+        ))
+    }
+
+    /// Construct a `ShmDepthReader` owning a boxed 64-byte-aligned buffer.
+    pub fn from_boxed_aligned(
+        buf: Box<[Align64]>,
+        num_symbols: usize,
+    ) -> Result<Self, std::io::Error> {
+        validate_depth_bounds(std::mem::size_of_val(&*buf), num_symbols)?;
+        let magic_offset = HEADER_SIZE + std::mem::offset_of!(ShmDepthSnapshot, _reserved);
+        if read_aligned_magic(&buf, magic_offset) != DEPTH_MAGIC_V12 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Depth shared memory ABI magic mismatch",
+            ));
+        }
+        let (backing, data) = ShmBacking::from_boxed(buf);
+        Ok(Self::from_parts(backing, data, num_symbols))
     }
 
     #[inline]
@@ -167,37 +268,19 @@ impl ShmDepthReader {
             return None;
         }
         let offset = Self::slot_offset(symbol_id, exchange_id);
-        // SAFETY: open() validated the mapped extent; the bounds above keep this
-        // slot inside it. mmap is page-aligned and slots are naturally aligned.
+        // SAFETY: Constructors validated the mapped extent; bounds above keep this slot inside it.
         let slot_ptr = unsafe { self.data.add(offset).cast::<ShmDepthSnapshot>() };
-        let seq_ptr = slot_ptr.cast::<AtomicU32>();
         const MAX_SPINS: u32 = 10_000;
-        for _ in 0..MAX_SPINS {
-            // SAFETY: Seqlock is the aligned first field, published atomically by Go.
-            let seq_before = unsafe { (*seq_ptr).load(Ordering::Acquire) };
-            if seq_before & 1 != 0 {
-                std::hint::spin_loop();
-                continue;
-            }
-            // SAFETY: Per-word Relaxed atomic loads copy out of shared memory without data-race UB.
-            let data = unsafe { load_depth_payload_relaxed(slot_ptr, seq_before) };
-            fence(Ordering::Acquire);
-            // SAFETY: Same valid seqlock pointer as above.
-            let seq_after = unsafe { (*seq_ptr).load(Ordering::Acquire) };
-            if seq_before == seq_after {
-                if data.timestamp_ns == 0
-                    || data.exchange_id != exchange_id
-                    || data.symbol_id != symbol_id
-                {
-                    return None;
-                }
-                return Some(data);
-            }
-            self.torn_retries.fetch_add(1, Ordering::Relaxed);
-            std::hint::spin_loop();
+        let raw_slot = RawDepthSlot(slot_ptr);
+        let (snap, retries, exhausted) =
+            read_depth_slot_seqlock(&raw_slot, symbol_id, exchange_id, MAX_SPINS);
+        if retries > 0 {
+            self.torn_retries.fetch_add(retries, Ordering::Relaxed);
         }
-        self.exhausted_spins.fetch_add(1, Ordering::Relaxed);
-        None
+        if exhausted {
+            self.exhausted_spins.fetch_add(1, Ordering::Relaxed);
+        }
+        snap
     }
 
     pub fn read_all_exchanges(&self, symbol_id: u16) -> Vec<(u8, ShmDepthSnapshot)> {
@@ -225,7 +308,7 @@ unsafe impl Sync for ShmDepthReader {}
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, fence};
     use std::sync::{Arc, Barrier};
 
     use super::*;
@@ -279,13 +362,8 @@ mod tests {
             );
         }
         let mmap = mmap.make_read_only().unwrap();
-        let reader = ShmDepthReader {
-            data: mmap.as_ptr(),
-            _mmap: mmap,
-            max_symbols: 1,
-            torn_retries: AtomicU64::new(0),
-            exhausted_spins: AtomicU64::new(0),
-        };
+        let data = mmap.as_ptr();
+        let reader = ShmDepthReader::from_parts(ShmBacking::Mmap(mmap), data, 1);
         assert_eq!(reader.read_depth(0, 2).unwrap().bids[0].price, 3000.0);
         assert!(reader.read_depth(1, 2).is_none());
         assert!(reader.read_depth(0, NUM_EXCHANGES as u8).is_none());
@@ -459,5 +537,174 @@ mod tests {
         let _ = (total_valid_reads, reader.torn_retries());
 
         std::fs::remove_file(path).unwrap();
+    }
+
+    fn build_aligned_depth_buf(num_symbols: usize) -> Box<[Align64]> {
+        let total_bytes = HEADER_SIZE + num_symbols * NUM_EXCHANGES * SLOT_SIZE;
+        let mut buf = vec![Align64::default(); total_bytes.div_ceil(64)].into_boxed_slice();
+        let magic_offset = HEADER_SIZE + std::mem::offset_of!(ShmDepthSnapshot, _reserved);
+        for (i, &b) in DEPTH_MAGIC_V12.iter().enumerate() {
+            let pos = magic_offset + i;
+            buf[pos / 64].0[pos % 64] = b;
+        }
+        buf
+    }
+
+    fn write_aligned_depth_slot(buf: &mut [Align64], sym: u16, exch: u8, snap: &ShmDepthSnapshot) {
+        let chunk = ShmDepthReader::slot_offset(sym, exch) / 64;
+        // SAFETY: `ShmDepthSnapshot` is 256 bytes (4 x 64B cache lines), 64B-aligned.
+        let raw = unsafe { std::mem::transmute::<ShmDepthSnapshot, [[u8; 64]; 4]>(*snap) };
+        for (i, line) in raw.iter().enumerate() {
+            buf[chunk + i].0.copy_from_slice(line);
+        }
+    }
+
+    #[test]
+    fn miri_aligned_slice_depth_and_offsets() {
+        let mut buf = build_aligned_depth_buf(2);
+        let mut bids = [PriceLevel::default(); DEPTH_LEVELS];
+        let mut asks = [PriceLevel::default(); DEPTH_LEVELS];
+        for i in 0..DEPTH_LEVELS {
+            bids[i] = PriceLevel {
+                price: 3000.0 - i as f64,
+                size: 1.5 + i as f64,
+            };
+            asks[i] = PriceLevel {
+                price: 3001.0 + i as f64,
+                size: 2.5 + i as f64,
+            };
+        }
+        let snap = ShmDepthSnapshot {
+            seqlock: 6,
+            exchange_id: 2,
+            symbol_id: 1,
+            _padding1: 0,
+            timestamp_ns: 999_000,
+            bids,
+            asks,
+            _reserved: [0; 72],
+        };
+        write_aligned_depth_slot(&mut buf, 1, 2, &snap);
+
+        // SAFETY: `buf` outlives `reader` and is not mutated while `reader` exists.
+        let reader = unsafe { ShmDepthReader::from_aligned_slice(&buf, 2).unwrap() };
+        let got = reader.read_depth(1, 2).unwrap();
+        assert_eq!((got.seqlock, got.exchange_id, got.symbol_id), (6, 2, 1));
+        assert_eq!(got.timestamp_ns, 999_000);
+        for i in 0..DEPTH_LEVELS {
+            assert_eq!(got.bids[i].price, bids[i].price);
+            assert_eq!(got.bids[i].size, bids[i].size);
+            assert_eq!(got.asks[i].price, asks[i].price);
+            assert_eq!(got.asks[i].size, asks[i].size);
+        }
+        assert!(reader.read_depth(2, 2).is_none());
+        assert!(reader.read_depth(0, NUM_EXCHANGES as u8).is_none());
+    }
+
+    #[test]
+    fn miri_boxed_aligned_depth_validation() {
+        let mut bad = build_aligned_depth_buf(1);
+        let magic_offset = HEADER_SIZE + std::mem::offset_of!(ShmDepthSnapshot, _reserved);
+        for i in 0..16 {
+            let pos = magic_offset + i;
+            bad[pos / 64].0[pos % 64] = 0;
+        }
+        assert!(ShmDepthReader::from_boxed_aligned(bad, 1).is_err());
+
+        let short = vec![Align64::default(); 8].into_boxed_slice();
+        assert!(ShmDepthReader::from_boxed_aligned(short, 1).is_err());
+
+        let reader = ShmDepthReader::from_boxed_aligned(build_aligned_depth_buf(1), 1).unwrap();
+        assert!(reader.read_depth(0, 0).is_none());
+    }
+
+    #[cfg(loom)]
+    mod loom_tests {
+        use super::*;
+
+        struct AtomicDepthSlot {
+            seqlock: sync_atomic::AtomicU32,
+            header: sync_atomic::AtomicU32,
+            timestamp_ns: sync_atomic::AtomicU64,
+            // Boundary payload atomics (first bid price & last ask size) to keep Loom exhaustive.
+            first_bid_px: sync_atomic::AtomicU64,
+            last_ask_sz: sync_atomic::AtomicU64,
+        }
+
+        impl AtomicDepthSlot {
+            fn new() -> Self {
+                Self {
+                    seqlock: sync_atomic::AtomicU32::new(0),
+                    header: sync_atomic::AtomicU32::new(0),
+                    timestamp_ns: sync_atomic::AtomicU64::new(0),
+                    first_bid_px: sync_atomic::AtomicU64::new(0),
+                    last_ask_sz: sync_atomic::AtomicU64::new(0),
+                }
+            }
+
+            fn write_flip(&self, step: u64, sym: u16, exch: u8) {
+                let base = 3000.0 + step as f64;
+                let header = (exch as u32) | ((sym as u32) << 16);
+                let prev = self.seqlock.fetch_add(1, sync_atomic::Ordering::AcqRel);
+                sync_atomic::fence(sync_atomic::Ordering::Release);
+                self.header
+                    .store(header.to_le(), sync_atomic::Ordering::Relaxed);
+                self.timestamp_ns
+                    .store(step * 10, sync_atomic::Ordering::Relaxed);
+                self.first_bid_px
+                    .store(base.to_bits(), sync_atomic::Ordering::Relaxed);
+                self.last_ask_sz
+                    .store((base * 3.0 + 5.0).to_bits(), sync_atomic::Ordering::Relaxed);
+                self.seqlock
+                    .store(prev.wrapping_add(2), sync_atomic::Ordering::Release);
+            }
+        }
+
+        impl DepthSlotWords for AtomicDepthSlot {
+            fn load_seq(&self) -> u32 {
+                self.seqlock.load(sync_atomic::Ordering::Acquire)
+            }
+            fn load_payload(&self) -> (u32, u64, [u64; DEPTH_LEVELS * 4]) {
+                let h = self.header.load(sync_atomic::Ordering::Relaxed).to_le();
+                let ts = self.timestamp_ns.load(sync_atomic::Ordering::Relaxed);
+                let mut words = [0u64; DEPTH_LEVELS * 4];
+                words[0] = self.first_bid_px.load(sync_atomic::Ordering::Relaxed);
+                words[DEPTH_LEVELS * 4 - 1] = self.last_ask_sz.load(sync_atomic::Ordering::Relaxed);
+                (h, ts, words)
+            }
+        }
+
+        #[test]
+        fn loom_single_slot_depth_seqlock() {
+            const SYM: u16 = 1;
+            const EXCH: u8 = 2;
+            let mut builder = loom::model::Builder::new();
+            builder.preemption_bound = Some(2);
+            builder.check(|| {
+                let slot = loom::sync::Arc::new(AtomicDepthSlot::new());
+                let w = loom::sync::Arc::clone(&slot);
+                let writer = loom::thread::spawn(move || {
+                    w.write_flip(1, SYM, EXCH);
+                    w.write_flip(2, SYM, EXCH);
+                });
+                let validate = |snap: &ShmDepthSnapshot| {
+                    assert_eq!((snap.exchange_id, snap.symbol_id), (EXCH, SYM));
+                    let step = snap.timestamp_ns / 10;
+                    assert!(step == 1 || step == 2, "unexpected step {step}");
+                    let base = 3000.0 + step as f64;
+                    assert_eq!(snap.bids[0].price, base);
+                    assert_eq!(snap.asks[DEPTH_LEVELS - 1].size, base * 3.0 + 5.0);
+                };
+                if let (Some(snap), _, _) = read_depth_slot_seqlock(&*slot, SYM, EXCH, 2) {
+                    validate(&snap);
+                }
+                writer.join().unwrap();
+                let (final_snap, _, exhausted) = read_depth_slot_seqlock(&*slot, SYM, EXCH, 2);
+                assert!(!exhausted);
+                let final_snap = final_snap.unwrap();
+                validate(&final_snap);
+                assert_eq!(final_snap.timestamp_ns, 20);
+            });
+        }
     }
 }
