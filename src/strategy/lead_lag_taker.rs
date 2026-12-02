@@ -189,8 +189,8 @@ pub struct LeadLagTakerConfig {
 impl Default for LeadLagTakerConfig {
     fn default() -> Self {
         // W19-frozen `lighter_rh ETH <- binance` arm: the only arm whose print-verified
-        // walk-forward stayed positive (17/21 windows, t = 3.4; see
-        // docs/TRACK01_TRACK02_LEAD_LAG_AND_MAKER_HEDGE_2026_11_26.md). Research
+        // walk-forward stayed positive (17/21 windows, t = 3.4; superseded by
+        // W35-W39 consumed diagnostic synthesis). Research
         // hypothesis only: live use stays behind HOLD and execution-boundary checks.
         Self {
             theta_bps: 6.0,

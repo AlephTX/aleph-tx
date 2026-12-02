@@ -168,10 +168,10 @@ func main() {
 	}
 
 	if cfg.Backpack.FeederEnabled {
-		log.Println("⚠️ [backpack] feeder_enabled=true ignored (archived under legacy/v3_archive)")
+		log.Println("⚠️ [backpack] feeder_enabled=true ignored (removed in v5)")
 	}
 	if cfg.EdgeX.FeederEnabled {
-		log.Println("⚠️ [edgex] feeder_enabled=true ignored (archived under legacy/v3_archive)")
+		log.Println("⚠️ [edgex] feeder_enabled=true ignored (removed in v5)")
 	}
 
 	wg.Wait()

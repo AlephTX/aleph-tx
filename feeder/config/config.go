@@ -90,7 +90,7 @@ func (e ExchangeConfig) AllPublicSymbols() map[string]string {
 
 // ToExchangeMap converts the unified config to the active feeder map.
 // Legacy [edgex] and [backpack] sections remain accepted in TOML for backward
-// compatibility while their adapters reside in legacy/v3_archive.
+// compatibility (adapters removed in v5; preserved in git history).
 func (c *Config) ToExchangeMap() map[string]ExchangeConfig {
 	return map[string]ExchangeConfig{
 		"lighter": {
