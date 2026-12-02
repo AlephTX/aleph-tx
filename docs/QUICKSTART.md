@@ -6,16 +6,18 @@
 
 ## 1. 环境校验与全栈编译验证
 
-请使用 **Rust 1.95.0**（含 `rustfmt` 与 `Clippy`）以及 **Go 1.25.0** 工具链。
+请使用 **Rust 1.100.0**（含 `rustfmt` 与 `Clippy`）以及 **Go 1.27.4** 工具链（参见 `rust-toolchain.toml` 与 `feeder/go.mod`）。
 [构建与 CI 说明](../README.md#validate-locally) · [Go 模块定义](../feeder/go.mod) · [配置参考手册](CONFIGURATION.md)
 
 ```sh
 # 1. 静态校验配置 Profile（解析网络、市场精度、12 槽位 SHM 绑定与风控护栏，不加载私钥）
 make trade MODE=check CONFIG=config.example.toml
 
-# 2. 代码格式、静态检查、全套单元/集成测试与 Release 编译
+# 2. 代码格式、静态检查、仓库卫生门禁、全套单元/集成测试与 Release 编译
 make fmt-check
 make check
+cargo clippy --locked --features research-replay --all-targets -- -D warnings
+make check-repo-hygiene
 make test
 make test-python
 make dashboard-build
@@ -62,7 +64,7 @@ python3 scripts/quant_lakehouse.py normalize recordings/sample.ndjson.gz \
 ```
 
 - **三赛道独立验证契约**：量化盈利（`01_quant_profit`）、对冲套利（`02_hedge_arbitrage`）与激励产出（`03_incentive_turnover`）使用各自独立的配置、资金预算与账本，以连续 **10 小时** 为最小验证单元。
-  [公开行情录制规范](PERP_RECORDING.md) · [三层量化数据湖与归因指南](QUANT_DATA_LAKEHOUSE.md) · [东京阶段路线图](TOKYO_RESEARCH_AND_EXECUTION_TODO.md)
+  [公开行情录制规范](PERP_RECORDING.md) · [三层量化数据湖与归因指南](QUANT_DATA_LAKEHOUSE.md) · [Layer 3 执行架构](VENUE_AGNOSTIC_EXECUTION_INFRA_DESIGN_2026_11_28.md)
 
 ---
 

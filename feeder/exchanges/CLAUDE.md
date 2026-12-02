@@ -5,7 +5,7 @@ alwaysApply: true
 
 # feeder/exchanges/
 
-> Real-time WebSocket adapters writing lock-free BBO, top-5 depth, 128-byte V2 private events, and account stats into `/dev/shm`. Legacy v3 adapters (`backpack.go`, `edgex.go`, `01.go`) are archived in `../../legacy/v3_archive/feeder/exchanges/`.
+> Real-time WebSocket adapters writing lock-free BBO, top-5 depth, 128-byte V2 private events, and account stats into `/dev/shm`. Legacy v3 adapters were removed in v5 (preserved in Git history).
 
 ## Key Files
 
@@ -28,9 +28,9 @@ alwaysApply: true
 |----|------|--------|
 | `1` | Hyperliquid (Core) | Active |
 | `2` | Lighter (Core) | Active |
-| `3` | EdgeX | Reserved ABI slot (`legacy/v3_archive`) |
-| `4` | 01 | Reserved ABI slot (`legacy/v3_archive`) |
-| `5` | Backpack | Reserved ABI slot (`legacy/v3_archive`) |
+| `3` | EdgeX | Reserved ABI slot (adapter removed in v5) |
+| `4` | 01 | Reserved ABI slot (adapter removed in v5) |
+| `5` | Backpack | Reserved ABI slot (adapter removed in v5) |
 | `6` | Binance USD-M | Active |
 | `7` | Arcus | Active |
 | `8` | Lighter Robinhood | Active |

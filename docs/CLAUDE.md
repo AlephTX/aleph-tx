@@ -14,11 +14,13 @@ owning runbook for operations.
 | File | Description |
 |------|-------------|
 | LIVE_TRADING.md | Supervised Lighter and Hyperliquid operation, shutdown, and recovery |
-| PERP_RECORDING.md and PERP_RELATIVE_VALUE.md | Public market capture and offline paper replay |
+| PERP_RECORDING.md and PERP_RELATIVE_VALUE.md | Public market capture and offline paper replay (`basis-portfolio-replay` & `maker-first`) |
 | QUICKSTART.md and CONFIGURATION.md | Offline quickstart and current profile contract |
-| DUAL_TRACK_IPC.md | Shared-memory data paths, event ABI and recovery |
-| QUICK_REFERENCE.md | Execution invariants and verification entry points |
+| DUAL_TRACK_IPC.md | Shared-memory data paths, 12-slot matrix ABI, and 128B V2 event recovery |
+| QUICK_REFERENCE.md | Execution invariants and full CI/hygiene verification commands |
 | RESEARCH_DATA_SOURCES.md and QUANT_DATA_LAKEHOUSE.md | Durable public archive registry and 3-tier Medallion data lakehouse pipeline |
-| INDEPENDENT_STRATEGY_RESEARCH.md and FIFTY_MS_STRATEGY_RESEARCH_2026_11_14.md | Isolated 3-scenario research contract and 10-hour validation reports |
-| TOKYO_RESEARCH_AND_EXECUTION_TODO.md | Post-Tokyo `<10 ms` prioritized action queue, counterparty defense guardrails, and engineering backlog |
-| archive/ | Historical point-in-time engineering audits and intermediate stage reviews (`archive/README.md`) |
+| INDEPENDENT_STRATEGY_RESEARCH.md and TEN_HOUR_RESEARCH.md | Isolated 3-scenario research contract and continuous 10-hour validation protocol |
+| ARCUS_XYZ_BASIS_RUNBOOK.md and ENTROPY_LIGHTER_BASIS_RUNBOOK.md | Track 02 cross-venue basis operational runbooks |
+| VENUE_AGNOSTIC_EXECUTION_INFRA_DESIGN_2026_11_28.md and OSS_QUANT_STACK_AND_AGENT_DESK_DEEP_RESEARCH_2026_12_02.md | Layer 3 execution architecture and open-source quant / AI-native engineering benchmarks |
+| W41_W43_PORTFOLIO_CAP_SEMANTICS_ADDENDUM_2026_12_02.md | Frozen `W41–W43` shared portfolio margin cap and latency semantics |
+| archive/ | Preserved early stage baseline notes referenced by the data-source registry (`archive/README.md`) |

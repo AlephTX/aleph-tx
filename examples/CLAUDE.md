@@ -5,7 +5,7 @@ alwaysApply: true
 
 # examples/
 
-> Synthetic replay fixtures (`*.json`), multi-venue book compilation profiles, and local SHM inspection utilities. Historical EdgeX StarkEx Pedersen debug examples are archived under `../legacy/v3_archive/examples/`.
+> Synthetic replay fixtures (`*.json`), multi-venue book compilation profiles, and local SHM inspection utilities. Legacy v3 EdgeX debug examples were removed in v5 (preserved in Git history).
 
 ## Key Files
 

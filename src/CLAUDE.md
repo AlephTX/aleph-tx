@@ -24,11 +24,13 @@ alwaysApply: true
 
 ## Subdirectories
 
-| Directory | Description |
-|-----------|-------------|
-| `bin/` | Active binaries: `lighter_inventory_mm` (supervised live/testnet/check), `cross_venue` (capture/compile/replay/lakehouse CLI), `arcus_xyz_basis` (Track 02 basis), `arcus_rh_turnover` (Track 03 turnover canary), `track01_track02_shadow`, `venue_mm_calibrator`, `shm_abi_check`, `maker_replay` (`research-replay` feature) |
-| `exchanges/` | Active venue clients (`lighter/`, `hyperliquid/`, `arcus/`, `bulk/`, `variational/`) — legacy v3 clients (`backpack`, `edgex`) archived in `../legacy/v3_archive/` |
-| `strategy/` | Active strategies (`inventory_neutral_mm`, `relative_value/`, `cross_venue`, `matched_settlement`) |
+| Directory / File | Description |
+|------------------|-------------|
+| `bin/` | Active binaries: `lighter_inventory_mm` (supervised live/testnet/check), `cross_venue` (capture/compile/replay/lakehouse CLI), `arcus_xyz_basis` & `entropy_lighter_basis` (Track 02 basis), `arcus_rh_turnover` (Track 03 turnover canary), `track01_track02_shadow`, `venue_mm_calibrator`, `shm_abi_check`, `maker_replay` (`research-replay` feature) |
+| `execution/` | Layer 3 venue-agnostic execution core: `UnifiedOms`, `ExecutionJournal`, `CancelLeaseSupervisor` (`dms`), `PreTradeRiskPipeline`, strong typed domain IDs, and 10k-step property/concurrency `invariants.rs` |
+| `runtime/` | Shared `app_harness.rs`: credential env loading (`env_file.rs`), `0600` permission checks, `ShutdownLatch`, and `PreflightReport` |
+| `exchanges/` | Active venue clients (`lighter/`, `hyperliquid/`, `arcus/`, `bulk/`, `variational/`) — legacy v3 clients were removed in v5 (preserved in Git history) |
+| `strategy/` | Active strategies (`inventory_neutral_mm`, `quant_alpha_v2`, `track02_allocator`, `track03_shield`, `track_shadow`, `sequential_basis`, `relative_value/`, `cross_venue`, `matched_settlement`) |
 | `live_hedge/` | Durable Hyperliquid IOC hedge executor, write-ahead recovery journal, and offline fee/recovery audit |
 | `capture/` | Multi-venue public NDJSON compiler, clock/continuity auditor, and Medallion Lakehouse manifest/catalog tools |
 | `venues/` | Static/public venue capability registry (Lighter Core/RH, Native HL, Entropy, TradeXYZ, Arcus, BULK) |

@@ -14,7 +14,7 @@ alwaysApply: true
 | `main.go` (`feeder-app`) | Supervised/public SHM feeder across Lighter Core, Lighter Robinhood, Arcus, Hyperliquid Core, Entropy (`io:*`), TradeXYZ (`xyz:*`), and Binance (plus Lighter private V2 events & account stats) |
 | `cmd/perp-capture/` (`perp-capture`) | Continuous or in-process rolling (`-segment-duration`) public NDJSON.gz recorder across Lighter Core, Lighter Robinhood, Hyperliquid Core, Entropy (`io:*`), TradeXYZ (`xyz:*`), Arcus (`-arcus-trades` + books), BULK, Extended, and Binance `bookTicker` |
 | `config/` | Shared TOML loader (`[symbols]`, `[lighter]` + `feeder_public_symbols`, `[lighter_robinhood]`, `[arcus]`, `[hyperliquid]`, `[entropy]`, `[tradexyz]`, `[binance]`) |
-| `exchanges/` | Active WebSocket adapters (`lighter*`, `arcus`, `hyperliquid`, `binance`) — legacy v3 adapters (`backpack`, `edgex`, `01`) archived under `../legacy/v3_archive/feeder/exchanges/` |
+| `exchanges/` | Active WebSocket adapters (`lighter*`, `arcus`, `hyperliquid`, `binance`) — legacy v3 adapters removed in v5 (preserved in Git history) |
 | `shm/` | Lock-free shared-memory writers (`matrix.go`, `depth.go`, `events.go`, `events_v2.go`, `account_stats.go`) |
 
 ## Architecture

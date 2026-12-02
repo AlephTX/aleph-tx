@@ -47,12 +47,14 @@ testnet work, and every branch, tag, and commit in a proposed push.
 
 | Work | Start here |
 | --- | --- |
-| Lighter session and config | [src/bin/lighter_inventory_mm.rs](src/bin/lighter_inventory_mm.rs), [session supervisor](src/bin/lighter_inventory_mm/session.rs), [example profile](config.example.toml) |
+| Lighter session and config | [src/bin/lighter_inventory_mm.rs](src/bin/lighter_inventory_mm.rs), [session supervisor](src/bin/lighter_inventory_mm/session.rs), [app harness](src/runtime/app_harness.rs), [env loader](src/env_file.rs), [example profile](config.example.toml) |
 | Quoting and order accounting | [inventory strategy](src/strategy/inventory_neutral_mm.rs), [order tracker](src/order_tracker.rs), [Lighter execution](src/exchanges/lighter/trading.rs) |
+| Layer 3 execution core & Track strategies | [execution core](src/execution/mod.rs) (`UnifiedOms`, `ExecutionJournal`, `CancelLeaseSupervisor`, `PreTradeRiskPipeline`, `invariants.rs`), [Track 01](src/strategy/quant_alpha_v2.rs), [Track 02](src/strategy/track02_allocator.rs), [Track 03](src/strategy/track03_shield.rs) / [shadow](src/strategy/track_shadow.rs) |
 | Hedge and recovery audit | [live hedge](src/live_hedge.rs), [journal](src/live_hedge/journal.rs), [audit](src/live_hedge/audit.rs) |
 | Go/Rust IPC | [Go writers](feeder/shm/), [Rust BBO reader](src/shm_reader.rs), [private events](src/types/events.rs) |
-| Telemetry and console | [Rust writer](src/telemetry_sink.rs), [Python monitor and store](deploy/oasis/), [React dashboard](dashboard/) |
-| Capture, lakehouse, and research | [cross-venue CLI](src/bin/cross_venue.rs), [recording guide](docs/PERP_RECORDING.md), [paper replay guide](docs/PERP_RELATIVE_VALUE.md), [lakehouse & WSL guide](docs/QUANT_DATA_LAKEHOUSE.md) |
+| Telemetry and console | [Rust writer](src/telemetry_sink.rs), [Python monitor and store](deploy/oasis/), [React dashboard](dashboard/) (incl. Research TearSheet view) |
+| Capture, lakehouse, and research | [cross-venue CLI](src/bin/cross_venue.rs), [research package](alephtx_research/__init__.py), [closed-loop runner](scripts/quant_research_runner.py), [breaker suite](scripts/quant_breaker_suite.py), [recording guide](docs/PERP_RECORDING.md), [paper replay guide](docs/PERP_RELATIVE_VALUE.md), [lakehouse & WSL guide](docs/QUANT_DATA_LAKEHOUSE.md) |
+| Repo hygiene & sealed holdouts | [hygiene gate](scripts/check_repo_hygiene.py), [LOC ratchet](scripts/file_size_ratchet.json), [sealed gateway](scripts/aleph_sealed_eval_gateway.py), [vault setup](deploy/sealed_holdout/setup_aleph_vault.sh), [Claude hooks](.claude/settings.json) |
 
 ## Strategy research contract
 
@@ -69,9 +71,14 @@ testnet work, and every branch, tag, and commit in a proposed push.
   transformation, including funding and fees. Preserve previous versions and
   failures; check the inventory before claiming data is unavailable or unused.
 - Freeze strategy parameters and split boundaries before validation; distinguish
-  historical regression, selection and untouched holdout periods. Report all
-  tested variants and incomplete results. A promising mechanism is a research
-  hypothesis, not evidence or a promise of profitable execution.
+  historical regression, selection (`tokyo_selection_dev`), consumed diagnostic
+  samples, and untouched sealed holdouts (`W41–W43`, guarded by
+  [`.claude/hooks/guard_sealed_holdout.py`](.claude/hooks/guard_sealed_holdout.py)
+  and [`scripts/aleph_sealed_eval_gateway.py`](scripts/aleph_sealed_eval_gateway.py)).
+  Report all tested variants and incomplete results, and clear new families via
+  [`scripts/dead_hypothesis_gate.py`](scripts/dead_hypothesis_gate.py) and
+  [`scripts/quant_breaker_suite.py`](scripts/quant_breaker_suite.py). A promising
+  mechanism is a research hypothesis, not evidence or a promise of profitable execution.
 
 ## Verification
 
@@ -80,11 +87,15 @@ boundary, including both sides when a wire format changes.
 
 | Change | Checks |
 | --- | --- |
-| Rust or Go | `make fmt-check`, `make check`, `make test`, `make build` |
+| Rust or Go | `make fmt-check`, `make check`, `cargo clippy --locked --features research-replay --all-targets -- -D warnings`, `make check-repo-hygiene`, `make test`, `make build` |
+| Python research or hooks | `make test-research`, `ruff check`, `pyright alephtx_research`, `make check-repo-hygiene` |
 | Profile or launch validation | `make trade MODE=check CONFIG=config.example.toml` and the relevant offline profile cases |
 | Telemetry or monitor | `make test-python`; also run Rust checks for writer changes and `make dashboard-build` for API contract changes |
 | Dashboard | `make dashboard-build` |
 | Documentation | Check links, command examples, and `git diff --check`. Run changed offline examples when applicable. |
+
+Keep new `.rs` files at `<= 800` lines and keep grandfathered files within
+[`scripts/file_size_ratchet.json`](scripts/file_size_ratchet.json) ceilings.
 
 Report checks that ran and any platform or environment limits. Local
 benchmarks are opt-in via `make benchmark`. Keep regressions reproducible with

@@ -33,6 +33,17 @@ short diagnostics and missing evidence without promoting them to a complete
 - Use directory-level `CLAUDE.md` files for module orientation. Verify any
   older launch command, layout detail, or version claim against the Makefile,
   source, and current runbook before relying on it.
+- Keep new `.rs` files `<= 800` lines and respect the grandfathered ceilings in
+  [scripts/file_size_ratchet.json](scripts/file_size_ratchet.json) (`make check-repo-hygiene`
+  also verifies `.claude/settings.json` guardrails and the Linux x86-64 Lighter signer SHA-256).
+- **Adversarial Quant & Sealed Holdout Harness**: Hypothesis generation
+  ([`.claude/agents/quant-builder.md`](.claude/agents/quant-builder.md)) and falsification
+  ([`.claude/agents/quant-breaker.md`](.claude/agents/quant-breaker.md)) are strictly separated
+  and drive deterministic execution through [`alephtx_research/`](alephtx_research/__init__.py) and
+  [`scripts/quant_research_runner.py`](scripts/quant_research_runner.py). Pre/post tool hooks in
+  [`.claude/settings.json`](.claude/settings.json) enforce secret/live-command blocks
+  (`guard_secrets_and_live.py`), sealed `W41–W43` isolation (`guard_sealed_holdout.py`), and
+  fail-fast `cargo check` / `go vet` verification under `bash -o pipefail`.
 - For changes to execution, recovery, or IPC, trace both ends of the contract
   before editing. Identify the failure case and the offline check that will
   demonstrate the fix.

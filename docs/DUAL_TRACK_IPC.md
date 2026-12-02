@@ -26,7 +26,7 @@ exchange slot table across Go (`feeder/exchanges/common.go`), Rust
 | --- | --- | --- | --- |
 | `1` | Hyperliquid (Core) | `[hyperliquid]` | Multiplexed with `[entropy]` and `[tradexyz]` over one WebSocket per `ws_url`; publishes BBO + top-5 `aleph-depth` |
 | `2` | Lighter (Core) | `[lighter]` | Private account stats keep single-symbol ABI; extra public BBOs use `feeder_public_symbols` |
-| `3`..`5` | Legacy reserved | — | Preserved ABI slots (`EdgeX`, `01`, `Backpack` in `legacy/v3_archive/`) |
+| `3`..`5` | Legacy reserved | — | Reserved ABI slots (`EdgeX`, `01`, `Backpack` removed in v5; preserved in git history) |
 | `6` | Binance USD-M | `[binance]` | `bookTicker` lead-lag shield & fair-value reference |
 | `7` | Arcus | `[arcus]` | `l2Orderbook` (`nLevels: 20`) BBO + top-5 `aleph-depth` |
 | `8` | Lighter Robinhood | `[lighter_robinhood]` | Independent `wss://api.rh.lighter.xyz/stream` public BBO + top-5 `aleph-depth` |

@@ -5,7 +5,7 @@ alwaysApply: true
 
 # src/exchanges/
 
-> Modular venue clients for supervised execution (`lighter`, `hyperliquid`) and public-data capture/metadata (`arcus`, `bulk`, `variational`). Legacy v3 adapters (`backpack`, `edgex`) are preserved in `../../legacy/v3_archive/src/exchanges/`.
+> Modular venue clients for supervised execution (`lighter`, `hyperliquid`) and public-data capture/metadata (`arcus`, `bulk`, `variational`). Legacy v3 adapters were removed in v5 and remain in Git history.
 
 ## Directory Layout
 

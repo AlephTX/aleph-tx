@@ -10,7 +10,7 @@
   <a href="docs/PERP_RECORDING.md"><b>24×7 Capture</b></a> ·
   <a href="docs/QUANT_DATA_LAKEHOUSE.md"><b>Medallion Lakehouse</b></a> ·
   <a href="docs/PERP_RELATIVE_VALUE.md"><b>Causal Replay</b></a> ·
-  <a href="docs/TOKYO_RESEARCH_AND_EXECUTION_TODO.md"><b>Tokyo Roadmap</b></a>
+  <a href="docs/VENUE_AGNOSTIC_EXECUTION_INFRA_DESIGN_2026_11_28.md"><b>Layer 3 Exec Arch</b></a>
 </p>
 
 <p align="center">
@@ -26,9 +26,9 @@
 
 **AlephTX** is an institutional-grade perpetual futures execution and causal relative-value research engine engineered around three strictly separated operational planes:
 
-1. **Sub-10ms Supervised Execution (`oasis-tokyo` · `Go 1.27` + `Rust 1.100`)** — A multi-venue Go feed daemon reconstructs full orderbooks and publishes lock-free BBO (`aleph-matrix`, `64B`) and Top-5 depth (`aleph-depth`, `256B`, `64B`-aligned) across **12 exchange slots**, paired with a `128`-byte V2 private execution ring (`aleph-events`). The Rust execution core (`lighter_inventory_mm`) runs zero-allocation multi-venue fair-value pricing, asymmetric adverse-selection cancel shields (`per_side_bound_cancel`), multi-lane API-key signing isolation (`Maker` / `Cancel` / `Taker`) with per-lane monotonic nonce management and failure rollback/resync, and write-ahead recovery journals with optional protected IOC hedging on native Hyperliquid.
-2. **24×7 Rolling Public Capture & Live-as-Data Flywheel** — Three physically isolated systemd capture streams (`crypto`, `rwa`, `bulk`) record orderbooks, public trade prints (with Lighter fee-signature integers and edge-redacted Arcus prints), funding histories, and dual CEX anchors (`Binance USD-M` + `Coinbase Spot`) under a `<25 µs` paired VDSO monotonic/wall-clock guard. Completed `10h15m` (`36,900s`) windows and zero-gap in-process segments (`-segment-duration`) are cryptographically sealed (`.bronze_manifest.json`) and shipped under Linux `SCHED_IDLE` / `ionice -c 3` to a **20 TB Medallion Lakehouse** with zero impact on hot-path latency.
-3. **Causal 10-Hour Backtesting & Post-Trade Attribution (`aleph` Workstation)** — A 3-tier NVMe workstation (`ext4` Hot Compute + `E:` Cold Bronze Vault + `C:` Bundle/Evidence Cache, `DuckDB 2.0` + `RTX 4070 Ti`) compiles arrival-ordered raw archives into causal replay frames (`cross_venue`) and runs millisecond `ASOF JOIN` fill markout attribution (`scripts/live_attribution.py`) across **three strictly non-subsidized strategy programs**: **Quant Profit (`01`)**, **Hedge Arbitrage (`02`)**, and **Incentive Turnover (`03`)**.
+1. **Sub-10ms Supervised Execution (`oasis-tokyo` · `Go 1.27` + `Rust 1.100`)** — A multi-venue Go feed daemon reconstructs full orderbooks and publishes lock-free BBO (`aleph-matrix`, `64B`) and Top-5 depth (`aleph-depth`, `256B`, `64B`-aligned) across **12 exchange slots**, paired with a `128`-byte V2 private execution ring (`aleph-events-v2`). The Rust execution core (`lighter_inventory_mm` + Layer 3 `src/execution/` `UnifiedOms` / `ExecutionJournal` / `CancelLeaseSupervisor` / `PreTradeRiskPipeline` & shared `src/runtime/app_harness.rs`) runs zero-allocation multi-venue fair-value pricing, asymmetric adverse-selection cancel shields (`per_side_bound_cancel`), multi-lane API-key signing isolation (`Maker` / `Cancel` / `Taker`) with per-lane monotonic nonce management and failure rollback/resync, non-mutating `.env` parsing (`src/env_file.rs`), and write-ahead recovery journals with optional protected IOC hedging on native Hyperliquid.
+2. **24×7 Rolling Public Capture & Live-as-Data Flywheel** — Three physically isolated systemd capture streams (`crypto`, `rwa`, `bulk`) record orderbooks, public trade prints (with Lighter fee-signature integers, explicit `available_at_ms` on Arcus context/funding, and edge-redacted Arcus prints), funding histories, and dual CEX anchors (`Binance USD-M` + `Coinbase Spot`) under a `<25 µs` paired VDSO monotonic/wall-clock guard. Completed `10h15m` (`36,900s`) windows and zero-gap in-process segments (`-segment-duration`) are cryptographically sealed (`.bronze_manifest.json`) and shipped under Linux `SCHED_IDLE` / `ionice -c 3` to a **20 TB Medallion Lakehouse** with zero impact on hot-path latency.
+3. **Causal 10-Hour Backtesting, Adversarial Validation & Attribution (`aleph` Workstation)** — A 3-tier NVMe workstation (`ext4` Hot Compute + `E:` Cold Bronze Vault + `C:` Bundle/Evidence Cache, `DuckDB 2.0` + `RTX 4070 Ti`) compiles arrival-ordered raw archives into causal replay frames (`cross_venue`) and runs adversarial closed-loop evaluation (`alephtx_research/`, `scripts/quant_research_runner.py`, `scripts/quant_breaker_suite.py`, `scripts/dead_hypothesis_gate.py`, `scripts/quant_tearsheet.py`) plus millisecond `ASOF JOIN` fill markout attribution (`scripts/live_attribution.py`) across **three strictly non-subsidized strategy programs**: **Quant Profit (`01`)**, **Hedge Arbitrage (`02`)**, and **Incentive Turnover (`03`)**, with `W41–W43` physically isolated behind `.claude/hooks/` and the one-shot blind gateway (`scripts/aleph_sealed_eval_gateway.py`).
 
 ---
 
@@ -87,7 +87,7 @@ Both `aleph-matrix` (`2,048` symbols × `12` exchanges × `64B` + `16 KiB` heade
 | **`11`** | **Extended** | — | Reserved SHM slot | Sequenced Starknet CLOB `orderbooks/*`, `publicTrades/*`, and `extended_index` (`prices/index/*`) |
 | — | **BULK** & **Coinbase Spot** |Capture-only | — | Physically isolated `-bulk-ws` 20-level snapshots (14 markets) + `-coinbase` USD spot `ticker` anchor (`BTC-USD`, `ETH-USD`, `SOL-USD`) |
 
-*(Slots `3..5` remain reserved in the binary header to preserve backward compatibility with archived v3/v4 fixtures under [`legacy/v3_archive/`](legacy/v3_archive/).)*
+*(Slots `3..5` remain reserved in the binary header for backward compatibility; v3 exchange/strategy modules were removed in v5 and remain in Git history.)*
 
 ---
 
@@ -105,7 +105,7 @@ Both `aleph-matrix` (`2,048` symbols × `12` exchanges × `64B` + `16 KiB` heade
 
 - **Strict Program Isolation**: Quant profit, hedge arbitrage, and incentive turnover maintain separate configurations, execution states, capital and loss budgets, cash ledgers, and Gold reports. Shared market recordings are counted once as empirical evidence and never permit cross-program PnL subsidy.
 - **Continuous 10-Hour Validation Units**: Every accepted evaluation requires an unbroken **10-hour decision interval** (`36,900s` raw window reserving `15m` for pre-window warm-up and terminal drain), with inventory and cash carried across storage shards and funding boundaries. Short flat-restarted runs are preserved strictly as diagnostics.
-- **Frozen Holdout Discipline**: Parameter selection and Binance A/B/C/D factor ablations occur exclusively on `tokyo_selection_dev`; strategy parameters and split boundaries are cryptographically frozen before evaluating `tokyo_holdout_vault`.
+- **Frozen Holdout Discipline**: Parameter selection and factor ablations occur exclusively on `tokyo_selection_dev` (with `W35–W39` treated strictly as consumed diagnostics); strategy parameters and split boundaries are cryptographically frozen before one-shot blind evaluation of sealed `W41–W43` (`tokyo_holdout_vault`) via [`scripts/aleph_sealed_eval_gateway.py`](scripts/aleph_sealed_eval_gateway.py).
 
 [Trading & recovery runbook](docs/LIVE_TRADING.md) ·
 [Venue capabilities](docs/CROSS_VENUE.md) ·
@@ -128,12 +128,11 @@ Both `aleph-matrix` (`2,048` symbols × `12` exchanges × `64B` + `16 KiB` heade
 
 [Medallion Lakehouse & WSL2 guide](docs/QUANT_DATA_LAKEHOUSE.md) ·
 [Data-source registry](docs/RESEARCH_DATA_SOURCES.md) ·
-[Tokyo research & execution backlog](docs/TOKYO_RESEARCH_AND_EXECUTION_TODO.md) ·
-[50ms empirical baseline](docs/FIFTY_MS_STRATEGY_RESEARCH_2026_11_14.md) ·
-[Priority venue design](docs/PRIORITY_VENUE_RESEARCH_DESIGN_2026_11_14.md) ·
-[Binance A/B protocol](docs/BINANCE_REFERENCE_AB.md) ·
-[Progress checkpoint](docs/RESEARCH_PROGRESS_2026_11_14.md) ·
-[Execution & clock audit](docs/archive/EXECUTION_CLOCK_REVIEW_2026_11_14.md)
+[Layer 3 execution architecture](docs/VENUE_AGNOSTIC_EXECUTION_INFRA_DESIGN_2026_11_28.md) ·
+[OSS Quant Stack & AI-Native Engineering](docs/OSS_QUANT_STACK_AND_AGENT_DESK_DEEP_RESEARCH_2026_12_02.md) ·
+[W41–W43 Portfolio Cap Semantics](docs/W41_W43_PORTFOLIO_CAP_SEMANTICS_ADDENDUM_2026_12_02.md) ·
+[Arcus × XYZ Runbook](docs/ARCUS_XYZ_BASIS_RUNBOOK.md) ·
+[Entropy × Lighter Runbook](docs/ENTROPY_LIGHTER_BASIS_RUNBOOK.md)
 
 ---
 
@@ -151,11 +150,15 @@ Use **Rust 1.100.0** (`rustfmt`, `clippy`) and **Go 1.27.4**. Offline CI covers 
 [CI workflow](.github/workflows/ci.yml) · [Go module](feeder/go.mod) · [Configuration reference](docs/CONFIGURATION.md)
 
 ```sh
-# 1. Full Rust, Go, Python monitor, research pipeline, and React 19 console checks
+# 1. Full Rust, Go, Python monitor/research, hygiene, lint, typecheck, and React 19 console checks
 make fmt-check
 make check
+cargo clippy --locked --features research-replay --all-targets -- -D warnings
+make check-repo-hygiene
 make test
 make test-python
+ruff check
+pyright alephtx_research
 make dashboard-build
 make build
 
@@ -190,13 +193,14 @@ target/release/cross_venue perp-replay examples/equity_basis_paper.json
 
 | Area | Path | Description |
 | --- | --- | --- |
-| **Supervised & Research CLIs** | [`src/bin/`](src/bin/) | `lighter_inventory_mm` (supervised Lighter MM & session supervisor), `cross_venue` (`perp-compile`, `perp-replay`, `hedge-replay`, `venues`), `arcus_xyz_basis` (Track 02 Arcus × HIP-3 basis, [runbook](docs/ARCUS_XYZ_BASIS_RUNBOOK.md)), `entropy_lighter_basis` (Track 02 `Entropy × Lighter` sequential basis, [runbook](docs/ENTROPY_LIGHTER_BASIS_RUNBOOK.md)), `arcus_rh_turnover` (Track 03 Arcus maker × Lighter RH hedge, [canary readiness](docs/ARCUS_TURNOVER_LIVE_CANARY_READINESS_2026_11_27.md)), `track01_track02_shadow`, `venue_mm_calibrator`, `shm_abi_check`, and `maker_replay` (`research-replay` feature). |
-| **Strategy, Pricing & Venues** | [`src/strategy/`](src/strategy/) · [`src/exchanges/`](src/exchanges/) | Inventory-neutral quoting, `-4.2 bps` per-side cancel shield, causal relative-value engine, Lighter multi-lane FFI signer & `lighter_risk` math |
-| **Go Multi-Venue Feeds & Recorder** | [`feeder/`](feeder/) | 12-slot `feeder-app` (`aleph-matrix`, `aleph-depth`, 128B V2 `aleph-events`) and `perp-capture` (VDSO-guarded public recorder with `-segment-duration`) |
+| **Supervised & Research CLIs** | [`src/bin/`](src/bin/) | `lighter_inventory_mm` (supervised Lighter MM & session supervisor), `cross_venue` (`perp-compile`, `perp-replay`, `basis-portfolio-replay`, `hedge-replay`, `track02-parity`, `venues`), `arcus_xyz_basis` (Track 02 Arcus × HIP-3 basis, [runbook](docs/ARCUS_XYZ_BASIS_RUNBOOK.md)), `entropy_lighter_basis` (Track 02 Entropy × Lighter basis, [runbook](docs/ENTROPY_LIGHTER_BASIS_RUNBOOK.md)), `arcus_rh_turnover` (Track 03 Arcus maker × Lighter RH hedge, [canary readiness](docs/ARCUS_TURNOVER_LIVE_CANARY_READINESS_2026_11_27.md)), `track01_track02_shadow`, `venue_mm_calibrator`, `shm_abi_check`, and `maker_replay` (`research-replay` feature). |
+| **Layer 3 Execution & Runtime** | [`src/execution/`](src/execution/) · [`src/runtime/`](src/runtime/) · [`src/env_file.rs`](src/env_file.rs) | `UnifiedOms`, `ExecutionJournal`, `CancelLeaseSupervisor`, `PreTradeRiskPipeline`, 10k-step property/concurrency [`invariants.rs`](src/execution/invariants.rs), shared [`app_harness.rs`](src/runtime/app_harness.rs) (`load_credential_env_map` / `ShutdownLatch` / `PreflightReport`), and pure-Rust `.env` parsing. |
+| **Strategy, Pricing & Venues** | [`src/strategy/`](src/strategy/) · [`src/exchanges/`](src/exchanges/) | Inventory-neutral quoting ([`inventory_neutral_mm.rs`](src/strategy/inventory_neutral_mm.rs)), Track 01 [`quant_alpha_v2.rs`](src/strategy/quant_alpha_v2.rs), Track 02 [`track02_allocator.rs`](src/strategy/track02_allocator.rs) & `sequential_basis.rs`, Track 03 [`track03_shield.rs`](src/strategy/track03_shield.rs) & `track_shadow.rs`, causal relative-value engine, Lighter multi-lane FFI signer & `lighter_risk` math |
+| **Go Multi-Venue Feeds & Recorder** | [`feeder/`](feeder/) | 12-slot `feeder-app` (`aleph-matrix`, `aleph-depth`, 128B V2 `aleph-events-v2`) and `perp-capture` (VDSO-guarded public recorder with `-segment-duration`) |
 | **Durable Recovery & Audit** | [`src/live_hedge/`](src/live_hedge/) | Write-ahead hedge intent journal, two-venue restart barrier, and read-only recovery/fee audit |
-| **Lakehouse, Flywheel & Attribution** | [`scripts/`](scripts/) | `quant_lakehouse.py`, `perp_rolling_runner.py`, `flywheel_sync.py`, `live_attribution.py`, and 10-hour readiness/fee audit suite |
-| **Cloud Deployment & Console** | [`deploy/oasis/`](deploy/oasis/) · [`dashboard/`](dashboard/) | `oasis-tokyo` systemd units (feeder, monitor, 3-stream rolling capture, flywheel timer), SQLite telemetry monitor, and React 19 / TypeScript console |
-| **Profiles, Fixtures & Archives** | [`examples/`](examples/) · [`profiles/`](profiles/) · [`docs/archive/`](docs/archive/) · [`legacy/v3_archive/`](legacy/v3_archive/) | Synthetic replay scenarios, offline validation profiles, archived audit checkpoints, and preserved v3/v4 legacy venue modules |
+| **Research Package, Harness & Gates** | [`alephtx_research/`](alephtx_research/) · [`scripts/`](scripts/) · [`.claude/`](.claude/) | Typed stdlib research package (`pyproject.toml`), closed-loop `quant_research_runner.py`, adversarial `quant_breaker_suite.py`, `quant_tearsheet.py`, `dead_hypothesis_gate.py`, `check_repo_hygiene.py` (`file_size_ratchet.json` + `.so` SHA-256), one-shot `aleph_sealed_eval_gateway.py`, and `.claude/hooks/` safety guards |
+| **Cloud Deployment & Console** | [`deploy/oasis/`](deploy/oasis/) · [`dashboard/`](dashboard/) | `oasis-tokyo` systemd units (feeder, monitor, 3-stream rolling capture, flywheel timer), SQLite telemetry monitor, and React 19 / TypeScript console (including Research TearSheet & Breaker panel) |
+| **Profiles, Fixtures & Archives** | [`examples/`](examples/) · [`profiles/`](profiles/) · [`docs/archive/`](docs/archive/) | Synthetic replay scenarios, offline validation profiles, and historical stage baseline notes referenced by [`RESEARCH_DATA_SOURCES.md`](docs/RESEARCH_DATA_SOURCES.md) |
 
 Keep credentials, private profiles, and raw account records strictly outside Git. Review staged blobs and outgoing commits before publishing.
-[Engineering rules](AGENTS.md#sensitive-data-and-git) · [Benchmark context](docs/archive/AUDIT_2026_11.md) · [MIT License](LICENSE)
+[Engineering rules](AGENTS.md#sensitive-data-and-git) · [Quick reference](docs/QUICK_REFERENCE.md) · [MIT License](LICENSE)
