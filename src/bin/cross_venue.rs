@@ -1,6 +1,8 @@
 //! Cross-venue replay, market discovery, and explicit Arcus REST operations.
 #[path = "cross_venue/arcus_cli.rs"]
 mod arcus_cli;
+#[path = "cross_venue/dst_cli.rs"]
+mod dst_cli;
 use aleph_tx::{
     capture::{CaptureConfig, compile_with_options as compile_capture},
     exchanges::{arcus, bulk, hyperliquid, variational},
@@ -400,6 +402,7 @@ async fn main() -> Result<()> {
         [venue, network, command @ ..] if venue == "arcus" => {
             arcus_cli::run(network, command).await
         }
+        [command, rest @ ..] if command == "dst-sim" => dst_cli::run(rest),
         [command] if command == "venues" => {
             println!("{}", export_venues_json(&registry)?);
             Ok(())
@@ -409,27 +412,11 @@ async fn main() -> Result<()> {
             Ok(())
         }
         [command] if command == "router-fault-bench" => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&simulate_midflight_jump_comparison()?)?
-            );
-            Ok(())
+            print(&simulate_midflight_jump_comparison()?)
         }
-        [command] if command == "glft-bench" => {
-            println!("{}", serde_json::to_string_pretty(&run_glft_benchmark()?)?);
-            Ok(())
-        }
-        [command] if command == "pipeline-bench" => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&run_pipeline_benchmark()?)?
-            );
-            Ok(())
-        }
-        [command] if command == "basis-bench" => {
-            println!("{}", serde_json::to_string_pretty(&run_basis_benchmark()?)?);
-            Ok(())
-        }
+        [command] if command == "glft-bench" => print(&run_glft_benchmark()?),
+        [command] if command == "pipeline-bench" => print(&run_pipeline_benchmark()?),
+        [command] if command == "basis-bench" => print(&run_basis_benchmark()?),
         [command, config, tape] if command == "pipeline-replay" => {
             println!(
                 "{}",
@@ -688,7 +675,7 @@ async fn main() -> Result<()> {
             }
         },
         _ => anyhow::bail!(
-            "Usage: cross_venue venues | capabilities | capability-check VENUE TIER ASSET_CLASS | router-fault-bench | glft-bench | pipeline-bench | basis-bench | track02-parity | pipeline-replay CONFIG TAPE | basis-replay CONFIG TAPE | basis-portfolio-replay MANIFEST | multiday-carry FILE | multiday-carry-portfolio FILE | portfolio-risk FILE | basis-portfolio-caps CONFIG_JSON | hedge-journal-audit JOURNAL [EVIDENCE] | hedge-fee-view JOURNAL EVIDENCE TELEMETRY CLOID | hedge-fee-coverage JOURNAL EVIDENCE TELEMETRY | replay FILE | hedge-replay FILE | perp-replay FILE | matched-settlement FILE | maker-first-preflight CONFIG | maker-first-replay CONFIG TAPE | perp-compile CONFIG INPUT OUTPUT [LIGHTER_PROOF HYPERLIQUID_PROOF] | perp-funding-proof VENUE POLICY FIRST_SLOT_MS LAST_SLOT_MS | perp-funding-audit VENUE PROOF | markets VENUE | bbo VENUE MARKET | arcus <testnet|mainnet> COMMAND"
+            "Usage: cross_venue venues | capabilities | capability-check VENUE TIER ASSET_CLASS | dst-sim --seed SEED [--steps N] | router-fault-bench | glft-bench | pipeline-bench | basis-bench | track02-parity | pipeline-replay CONFIG TAPE | basis-replay CONFIG TAPE | basis-portfolio-replay MANIFEST | multiday-carry FILE | multiday-carry-portfolio FILE | portfolio-risk FILE | basis-portfolio-caps CONFIG_JSON | hedge-journal-audit JOURNAL [EVIDENCE] | hedge-fee-view JOURNAL EVIDENCE TELEMETRY CLOID | hedge-fee-coverage JOURNAL EVIDENCE TELEMETRY | replay FILE | hedge-replay FILE | perp-replay FILE | matched-settlement FILE | maker-first-preflight CONFIG | maker-first-replay CONFIG TAPE | perp-compile CONFIG INPUT OUTPUT [LIGHTER_PROOF HYPERLIQUID_PROOF] | perp-funding-proof VENUE POLICY FIRST_SLOT_MS LAST_SLOT_MS | perp-funding-audit VENUE PROOF | markets VENUE | bbo VENUE MARKET | arcus <testnet|mainnet> COMMAND"
         ),
     }
 }

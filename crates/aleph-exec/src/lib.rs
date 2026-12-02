@@ -1,6 +1,7 @@
 //! Layer 3 venue-agnostic shared execution core.
 
 pub mod dms;
+pub mod dst;
 pub mod gateway;
 pub mod journal;
 pub mod oms;
@@ -18,6 +19,7 @@ pub use dms::{
     ARCUS_MAX_DAILY_DMS_FIRES_HARD, CancelLeasePreset, CancelLeaseSupervisor,
     DEFAULT_MAX_DAILY_DMS_FIRES, DmsTrackStatus, TrackLeaseRegistration,
 };
+pub use dst::{DstConfig, DstFaultCounts, DstReport, DstRng, run_dst_simulation};
 pub use gateway::{
     CancelAck, GatewayError, OrderSubmitAck, OrderSubmitRequest, ReconcileSnapshot, SimFaultHook,
     SimRestingOrder, SimVenueGateway, VenueGateway,

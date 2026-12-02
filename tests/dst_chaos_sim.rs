@@ -1,0 +1,169 @@
+//! Deterministic Single-Seed Chaos Simulation (DST) integration test suite.
+
+use aleph_exec::dst::{DstConfig, DstReport, run_dst_simulation};
+use std::collections::BTreeSet;
+use std::process::Command;
+
+const SEEDS: [u64; 16] = [
+    1,
+    2,
+    7,
+    13,
+    42,
+    99,
+    256,
+    1337,
+    2026,
+    4096,
+    9999,
+    31_415,
+    65_535,
+    100_007,
+    777_777,
+    0xDEAD_BEEF,
+];
+
+fn assert_report_invariants(report: &DstReport) {
+    assert!(report.passed, "DST failed for seed {}", report.seed);
+    assert_eq!(report.steps_executed, report.steps);
+    assert!(
+        report.capital_conservation_err <= 1e-9,
+        "seed {} capital err {} > 1e-9",
+        report.seed,
+        report.capital_conservation_err
+    );
+    assert!(
+        report.max_abs_orphan_after_drain <= 1e-9,
+        "seed {} orphan {} > 1e-9",
+        report.seed,
+        report.max_abs_orphan_after_drain
+    );
+    assert!(
+        report.max_reserved_gap <= 1e-9,
+        "seed {} reserved gap {} > 1e-9",
+        report.seed,
+        report.max_reserved_gap
+    );
+    assert!(report.final_equity_usd.is_finite() && report.final_equity_usd > 0.0);
+    assert!(
+        report.orders_submitted > 0,
+        "seed {} submitted no orders",
+        report.seed
+    );
+    assert!(
+        report.reconciliations > 0,
+        "seed {} had no reconciliations",
+        report.seed
+    );
+    assert_eq!(report.state_hash.len(), 16);
+}
+
+#[test]
+fn dst_multi_seed_matrix_is_byte_exact_and_invariant_safe() {
+    let mut hashes = BTreeSet::new();
+    let mut total_crashes = 0_u64;
+    let mut total_ws_drops = 0_u64;
+    let mut total_ws_reordered = 0_u64;
+    let mut total_ws_disconnects = 0_u64;
+    let mut total_429 = 0_u64;
+    let mut total_502 = 0_u64;
+    let mut total_partial_fills = 0_u64;
+    let mut total_cancel_races = 0_u64;
+
+    for &seed in &SEEDS {
+        let cfg = DstConfig::for_seed(seed, 100);
+        let first = run_dst_simulation(&cfg).expect("first DST run");
+        let second = run_dst_simulation(&cfg).expect("second DST run");
+        assert_eq!(
+            first, second,
+            "seed {seed} was not byte-exact deterministic across repeated runs"
+        );
+        assert_report_invariants(&first);
+        hashes.insert(first.state_hash.clone());
+
+        total_crashes += first.crashes_recovered;
+        total_ws_drops += first.fault_counts.ws_dropped;
+        total_ws_reordered += first.fault_counts.ws_reordered;
+        total_ws_disconnects += first.fault_counts.ws_disconnects;
+        total_429 += first.fault_counts.http_429_bursts;
+        total_502 += first.fault_counts.http_502_rejects;
+        total_partial_fills += first.fault_counts.partial_fills;
+        total_cancel_races += first.fault_counts.cancel_fill_races;
+    }
+
+    assert_eq!(
+        hashes.len(),
+        SEEDS.len(),
+        "expected unique state_hash per seed"
+    );
+    assert!(total_crashes >= SEEDS.len() as u64);
+    assert!(total_ws_drops > 0);
+    assert!(total_ws_reordered > 0);
+    assert!(total_ws_disconnects >= SEEDS.len() as u64);
+    assert!(total_429 >= SEEDS.len() as u64);
+    assert!(total_502 >= SEEDS.len() as u64);
+    assert!(total_partial_fills > 0);
+    assert!(total_cancel_races > 0);
+}
+
+#[test]
+fn dst_forced_crash_and_wal_recovery_advances_epoch_and_clears_orphans() {
+    let cfg = DstConfig {
+        seed: 20_260_401,
+        steps: 180,
+        crash_bps: 1_200,
+        ..DstConfig::for_seed(20_260_401, 180)
+    };
+    let report = run_dst_simulation(&cfg).expect("crash-heavy DST run");
+    assert_report_invariants(&report);
+    assert!(report.crashes_recovered >= 2);
+    assert!(report.final_session_epoch as u64 > report.crashes_recovered);
+    assert_eq!(report.max_abs_orphan_after_drain, 0.0);
+}
+
+#[test]
+fn dst_forced_rate_limit_429_502_and_ws_storm_recovers_cleanly() {
+    let cfg = DstConfig {
+        seed: 88_888,
+        steps: 180,
+        fault_scale_bps: 25_000,
+        crash_bps: 300,
+        ..DstConfig::for_seed(88_888, 180)
+    };
+    let r1 = run_dst_simulation(&cfg).expect("storm DST run 1");
+    let r2 = run_dst_simulation(&cfg).expect("storm DST run 2");
+    assert_eq!(r1, r2);
+    assert_report_invariants(&r1);
+    assert!(r1.fault_counts.http_429_bursts >= 5);
+    assert!(r1.fault_counts.http_502_rejects >= 5);
+    assert!(r1.fault_counts.ws_dropped >= 5);
+    assert!(r1.fault_counts.ws_disconnects >= 2);
+    assert!(r1.fault_counts.cancel_fill_races >= 3);
+    assert!(r1.latency_decision_to_ack_count > 0);
+}
+
+#[test]
+fn cross_venue_dst_sim_cli_emits_deterministic_json_report() {
+    let bin = env!("CARGO_BIN_EXE_cross_venue");
+    let run_once = || {
+        let out = Command::new(bin)
+            .args(["dst-sim", "--seed", "42", "--steps", "120"])
+            .output()
+            .expect("spawn cross_venue dst-sim");
+        assert!(
+            out.status.success(),
+            "cross_venue dst-sim failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("parse dst-sim JSON")
+    };
+
+    let j1 = run_once();
+    let j2 = run_once();
+    assert_eq!(j1, j2);
+    assert_eq!(j1["passed"], true);
+    assert_eq!(j1["seed"], 42);
+    assert_eq!(j1["steps"], 120);
+    assert!(j1["crashes_recovered"].as_u64().unwrap_or(0) >= 1);
+    assert!(j1["state_hash"].as_str().is_some_and(|s| s.len() == 16));
+}
