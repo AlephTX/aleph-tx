@@ -29,6 +29,7 @@ use crate::runtime::app_harness::{
     clock_to_monotonic_instant, lock_current_memory, pin_current_thread_core,
     renew_arcus_dms_lease,
 };
+use crate::runtime::live_dispatch::default_live_exposure_ledger;
 use crate::runtime::live_gateway::{LiveGatewayBackend, LiveGatewayOp, LiveVenueGateway};
 use crate::strategy::arcus_xyz_basis::{
     ArcusXyzBasisEngine, BasisAction, BasisJournal, BasisJournalEvent, VenueOrderConstraints,
@@ -286,6 +287,7 @@ pub async fn run_canary_live(
         dms_supervisor,
         order_budget,
         risk_pipeline,
+        exposure_ledger: default_live_exposure_ledger(),
         session_eq,
         dynamic_max_notional_usd,
         consecutive_poll_errors: 0,

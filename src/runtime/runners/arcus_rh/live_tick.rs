@@ -15,13 +15,19 @@ use crate::exchanges::arcus::{ExecutionError, private_ws::PrivateWsEvent};
 use crate::execution::ExecutionJournal;
 use crate::order_budget::{ARCUS_IP_WEIGHT_ACCOUNT, ARCUS_IP_WEIGHT_POSITIONS, OrderIntentClass};
 use crate::runtime::app_harness::clock_to_monotonic_instant;
+use crate::runtime::live_dispatch::{
+    RelativeMonotonicClock, TypestateDraftParams, build_and_reserve_intent, decimal_to_price_ticks,
+    decimal_to_size_lots, dispatch_journaled_with_transport_async, price_ticks_to_decimal,
+    size_lots_to_decimal,
+};
 use crate::strategy::arcus_rh_turnover::{
     ARCUS_JOURNAL_VENUE, ArcusRhTurnoverConfig, BookStepActions, HaltReason,
     LIGHTER_RH_JOURNAL_VENUE, MakerPlaceSubmit, OrderSide, QuoteActionKind,
     TurnoverIntentOpenInput, format_arcus_client_id, round_price_to_tick, round_qty_down_to_lot,
     turnover_intent_accepted_record, turnover_intent_not_sent_record, turnover_intent_open_record,
 };
-use aleph_domain::{Clock, LatencyTrace};
+use aleph_domain::{Bps, Clock, JournalNs, LatencyTrace, VenueId, VenueMarketId};
+use aleph_exec::{ExecutionIntentKind, OmsSide, OmsTimeInForce};
 use anyhow::{Result, bail};
 
 pub(crate) struct TickContext<'a, C: Clock + 'static> {
@@ -535,17 +541,75 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                 }
                 let cid = format_arcus_client_id(tctx.session_epoch, order_seq)?;
                 let intent_id = cid.clone();
-                tctx.journal
-                    .append(&turnover_intent_open_record(TurnoverIntentOpenInput {
-                        intent_id: &intent_id,
-                        venue: ARCUS_JOURNAL_VENUE,
-                        market_id: u32::from(tctx.api.arcus_market_id()),
-                        kind: "arcus_alo_maker",
-                        side,
-                        qty,
-                        price,
-                        journal_ms: tctx.clock.now_unix_ms(),
-                    })?)?;
+                let qty_dec = decimal_from_f64_exact(qty)?;
+                let px_dec = decimal_from_f64_exact(price)?;
+                let tick_dec = decimal_from_f64_exact(tctx.cfg.tick_size)?;
+                let lot_dec = decimal_from_f64_exact(tctx.cfg.lot_size)?;
+                let price_ticks =
+                    decimal_to_price_ticks(px_dec, tick_dec, side == OrderSide::Sell)?;
+                let lots = decimal_to_size_lots(qty_dec, lot_dec)?;
+                let exec_px_dec = price_ticks_to_decimal(price_ticks, tick_dec)?;
+                let exec_qty_dec = size_lots_to_decimal(lots, lot_dec)?;
+                let mut trace = LatencyTrace::new();
+                let t_dec = tctx.clock.now_monotonic_ns();
+                trace.set_strategy_decision(t_dec);
+                trace.set_risk_admitted(t_dec);
+                let rel_clock = RelativeMonotonicClock::new(tctx.clock, tctx.started_mono_ns);
+                let intent_kind = if is_reducing {
+                    ExecutionIntentKind::ReduceOnlyExit
+                } else {
+                    ExecutionIntentKind::RiskIncreasingEntry
+                };
+                let reserved = match build_and_reserve_intent(
+                    TypestateDraftParams {
+                        client_id: cid.clone(),
+                        venue_id: VenueId::ARCUS,
+                        market_id: VenueMarketId(u32::from(tctx.api.arcus_market_id())),
+                        side: match side {
+                            OrderSide::Buy => OmsSide::Buy,
+                            OrderSide::Sell => OmsSide::Sell,
+                        },
+                        time_in_force: OmsTimeInForce::Alo,
+                        reduce_only: is_reducing,
+                        price_ticks,
+                        lots,
+                        tick_size: tick_dec,
+                        lot_size: lot_dec,
+                        slippage_bps: Bps::ZERO,
+                        intent_kind,
+                        projected_exposure_usd: pretrade_input.projected_exposure_usd,
+                        daily_loss_breached: pretrade_input.daily_loss_breached,
+                        dms_valid: pretrade_input.dms_valid,
+                        rate_budget_allowed: pretrade_input.rate_budget_allowed,
+                        trace,
+                    },
+                    &mut rt.pretrade,
+                    &rt.exposure_ledger,
+                    &rel_clock,
+                ) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        rt.engine
+                            .on_cancel_ack(tctx.clock.now_unix_ms(), side, Some(order_seq))?;
+                        continue;
+                    }
+                };
+                let journal_ms = tctx.clock.now_unix_ms();
+                let open_rec = turnover_intent_open_record(TurnoverIntentOpenInput {
+                    intent_id: &intent_id,
+                    venue: ARCUS_JOURNAL_VENUE,
+                    market_id: u32::from(tctx.api.arcus_market_id()),
+                    kind: "arcus_alo_maker",
+                    side,
+                    qty,
+                    price,
+                    journal_ms,
+                })?;
+                let journaled = reserved
+                    .journal_with(JournalNs(tctx.clock.now_unix_ns()), |_| {
+                        tctx.journal.append(&open_rec)
+                    })
+                    .map_err(|(_cancelled, err)| err)?;
                 rt.oms.on_place_submit(MakerPlaceSubmit {
                     order_seq,
                     side,
@@ -553,31 +617,29 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                     intent_id: intent_id.clone(),
                     price,
                     qty,
-                    now_ms: tctx.clock.now_unix_ms(),
+                    now_ms: journal_ms,
                 });
                 let mut trace = LatencyTrace::new();
-                let t_dec = tctx.clock.now_monotonic_ns();
                 trace.set_strategy_decision(t_dec);
                 trace.set_risk_admitted(t_dec);
                 trace.set_signed(t_dec);
                 trace.set_wire_sent(tctx.clock.now_monotonic_ns());
                 rt.arcus_budget.record_order_write();
-                let receipt = tctx
-                    .api
-                    .arcus_place_alo(
-                        side,
-                        decimal_from_f64_exact(qty)?,
-                        decimal_from_f64_exact(price)?,
-                        &cid,
-                    )
-                    .await;
-                trace.set_venue_ack(tctx.clock.now_monotonic_ns());
-                rt.gateway.record_stage_trace(&trace);
-                match receipt {
-                    Ok(r)
+                let dispatch_res = dispatch_journaled_with_transport_async(
+                    journaled,
+                    Some(&rt.gateway),
+                    &mut trace,
+                    tctx.clock,
+                    tctx.api
+                        .arcus_place_alo(side, exec_qty_dec, exec_px_dec, &cid),
+                )
+                .await;
+                match dispatch_res {
+                    Ok((dispatched, r))
                         if (r.http_status == 202 || r.http_status == 200)
                             && r.rejection_reason.is_none() =>
                     {
+                        let _ = dispatched.release_terminal("arcus_alo_accepted");
                         rt.oms.on_place_receipt(
                             order_seq,
                             r.http_status,
@@ -592,7 +654,8 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                             tctx.clock.now_unix_ms(),
                         )?)?;
                     }
-                    Ok(r) => {
+                    Ok((dispatched, r)) => {
+                        let _ = dispatched.release_terminal("arcus_alo_rejected");
                         rt.oms.on_place_rejected(order_seq);
                         tctx.journal.append(&turnover_intent_not_sent_record(
                             &intent_id,
@@ -602,7 +665,7 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                         rt.engine
                             .on_cancel_ack(tctx.clock.now_unix_ms(), side, Some(order_seq))?;
                     }
-                    Err(err) => {
+                    Err((_cancelled, err)) => {
                         if let Some(retry_after) = classify_rate_limit_error(&err) {
                             let _ = rt
                                 .arcus_budget

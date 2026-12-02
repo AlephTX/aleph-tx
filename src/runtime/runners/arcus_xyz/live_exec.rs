@@ -14,13 +14,18 @@ use crate::exchanges::arcus::{LimitOrder, Side as ArcusSide, TimeInForce as Arcu
 use crate::exchanges::hyperliquid::{OrderAction, OrderWire, PerpOrder, TimeInForce as HlTif};
 use crate::order_budget::LinkedLimitWeightPair;
 use crate::runtime::app_harness::ShutdownLatch;
+use crate::runtime::live_dispatch::{
+    RelativeMonotonicClock, TypestateDraftParams, build_and_reserve_intent, decimal_to_price_ticks,
+    decimal_to_size_lots, dispatch_journaled_with_transport_async, sanitize_slippage_bps,
+};
 use crate::strategy::arcus_xyz_basis::{
     ArcusLegIntent, BasisAction, BasisExecutionMode, BasisJournalEvent, HL_MIN_ORDER_NOTIONAL_USD,
     HlLegIntent, HlSubmitOutcome, classify_arcus_submit, classify_hl_submit,
     quantize_arcus_limit_price, quantize_hl_base_qty, quantize_shared_base_qty,
 };
 use crate::strategy::oneleg::BasisVenue;
-use aleph_domain::Clock;
+use aleph_domain::{Clock, JournalNs, LatencyTrace, VenueId, VenueMarketId};
+use aleph_exec::{ExecutionIntentKind, JournaledIntent, OmsSide, OmsTimeInForce};
 use anyhow::{Result, bail, ensure};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -252,6 +257,76 @@ pub(crate) async fn dispatch_live_action(
     }
 }
 
+pub(crate) struct XyzTypestateOrder {
+    pub(crate) client_id: String,
+    pub(crate) venue_id: VenueId,
+    pub(crate) market_id: VenueMarketId,
+    pub(crate) is_buy: bool,
+    pub(crate) reduce_only: bool,
+    pub(crate) limit_price: Decimal,
+    pub(crate) qty: Decimal,
+    pub(crate) tick_size: Decimal,
+    pub(crate) lot_size: Decimal,
+    pub(crate) intent_kind: ExecutionIntentKind,
+    pub(crate) projected_exposure_usd: f64,
+    pub(crate) open_event: BasisJournalEvent,
+    pub(crate) sent_at_ms: u64,
+}
+
+pub(crate) fn reserve_and_journal_xyz_intent(
+    ctx: &LiveStaticCtx<'_>,
+    state: &mut LiveMutableState,
+    order: XyzTypestateOrder,
+) -> Result<JournaledIntent> {
+    let price_ticks = decimal_to_price_ticks(order.limit_price, order.tick_size, order.is_buy)?;
+    let lots = decimal_to_size_lots(order.qty, order.lot_size)?;
+    let slippage_bps = sanitize_slippage_bps(ctx.cfg.slippage_bps);
+    let mut trace = LatencyTrace::new();
+    let mono = ctx.clock.now_monotonic_ns();
+    trace.set_strategy_decision(mono);
+    trace.set_risk_admitted(mono);
+    let rel_clock = RelativeMonotonicClock::new(ctx.clock, state.process_started_mono_ns);
+    let reserved = build_and_reserve_intent(
+        TypestateDraftParams {
+            client_id: order.client_id,
+            venue_id: order.venue_id,
+            market_id: order.market_id,
+            side: if order.is_buy {
+                OmsSide::Buy
+            } else {
+                OmsSide::Sell
+            },
+            time_in_force: OmsTimeInForce::Ioc,
+            reduce_only: order.reduce_only,
+            price_ticks,
+            lots,
+            tick_size: order.tick_size,
+            lot_size: order.lot_size,
+            slippage_bps,
+            intent_kind: order.intent_kind,
+            projected_exposure_usd: order.projected_exposure_usd,
+            daily_loss_breached: false,
+            dms_valid: true,
+            rate_budget_allowed: true,
+            trace,
+        },
+        &mut state.risk_pipeline,
+        &state.exposure_ledger,
+        &rel_clock,
+    )
+    .map_err(|(cancelled, reason)| {
+        anyhow::anyhow!(
+            "xyz typestate pre-trade risk blocked {}: {reason:?}",
+            cancelled.client_id
+        )
+    })?;
+    reserved
+        .journal_with(JournalNs(order.sent_at_ms.saturating_mul(1_000)), |_| {
+            ctx.journal.append(&order.open_event)
+        })
+        .map_err(|(_cancelled, err)| err)
+}
+
 pub(crate) async fn execute_emergency_reduce_arcus(
     ctx: &LiveStaticCtx<'_>,
     state: &mut LiveMutableState,
@@ -296,17 +371,40 @@ pub(crate) async fn execute_emergency_reduce_arcus(
         sent_at_us: sent_at_ms.saturating_mul(1_000),
         prev_inv_arc: state.engine.inv_arc(),
     };
-    ctx.journal.append(&BasisJournalEvent::IntentOpen {
-        intent_id: intent_id.clone(),
-        kind: "residual_arcus_reduce".into(),
-        arcus_client_id: Some(arc_cid.clone()),
-        hl_cloid: None,
-        qty: spec.qty,
-        journal_ms: sent_at_ms,
-    })?;
+    let journaled = reserve_and_journal_xyz_intent(
+        ctx,
+        state,
+        XyzTypestateOrder {
+            client_id: arc_cid.clone(),
+            venue_id: VenueId::ARCUS,
+            market_id: VenueMarketId(u32::from(ctx.handles.arc_market.market_id)),
+            is_buy: spec.is_buy,
+            reduce_only: spec.reduce_only,
+            limit_price: arc_px,
+            qty: spec.qty,
+            tick_size: ctx.handles.arc_market.tick_size,
+            lot_size: ctx.handles.arc_market.step_size,
+            intent_kind: if spec.reduce_only {
+                ExecutionIntentKind::ReduceOnlyExit
+            } else {
+                ExecutionIntentKind::EmergencyHedge
+            },
+            projected_exposure_usd: (spec.qty * arc_px).to_f64().unwrap_or(0.0),
+            open_event: BasisJournalEvent::IntentOpen {
+                intent_id: intent_id.clone(),
+                kind: "residual_arcus_reduce".into(),
+                arcus_client_id: Some(arc_cid.clone()),
+                hl_cloid: None,
+                qty: spec.qty,
+                journal_ms: sent_at_ms,
+            },
+            sent_at_ms,
+        },
+    )?;
     if let Some(step) =
         admit_or_shutdown(ctx, state, v, &intent_id, spec.reduce_only, probe).await?
     {
+        let _ = journaled.rollback("admit_or_shutdown");
         drop(arc_prepared);
         return Ok(step);
     }
@@ -314,7 +412,28 @@ pub(crate) async fn execute_emergency_reduce_arcus(
         .order_budget
         .record_linked_dispatch(sent_at_ms, &[LinkedLimitWeightPair::unit("arcus")]);
     let exec_started_ns = ctx.clock.now_monotonic_ns().0;
-    let arc_res = ctx.handles.arc_trading.submit_limit(arc_prepared).await;
+    let mut trace = LatencyTrace::new();
+    trace.set_strategy_decision(decision_mono);
+    trace.set_risk_admitted(decision_mono);
+    trace.set_signed(signed_mono);
+    trace.set_wire_sent(signed_mono);
+    let (dispatched, arc_res) = match dispatch_journaled_with_transport_async(
+        journaled,
+        Some(ctx.gateway),
+        &mut trace,
+        ctx.clock,
+        async {
+            Ok::<_, std::convert::Infallible>(
+                ctx.handles.arc_trading.submit_limit(arc_prepared).await,
+            )
+        },
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err((_cancelled, never)) => match never {},
+    };
+    let _ = dispatched.release_terminal("residual_arcus_terminal");
     let ack_mono = ctx.clock.now_monotonic_ns();
     record_gateway_latency(ctx, decision_mono, signed_mono, ack_mono);
     let exec_ms = ack_mono.0.saturating_sub(exec_started_ns) as f64 / 1_000_000.0;
@@ -433,17 +552,40 @@ pub(crate) async fn execute_hedge_residual_xyz(
         sent_at_ms,
         prev_inv_xyz: state.engine.inv_xyz(),
     };
-    ctx.journal.append(&BasisJournalEvent::IntentOpen {
-        intent_id: intent_id.clone(),
-        kind: "residual_hedge".into(),
-        arcus_client_id: None,
-        hl_cloid: Some(cloid),
-        qty: q,
-        journal_ms: sent_at_ms,
-    })?;
+    let journaled = reserve_and_journal_xyz_intent(
+        ctx,
+        state,
+        XyzTypestateOrder {
+            client_id: cloid.clone(),
+            venue_id: VenueId::HYPERLIQUID,
+            market_id: VenueMarketId(ctx.handles.hl_market.asset_id),
+            is_buy: spec.is_buy,
+            reduce_only: spec.reduce_only,
+            limit_price: order.limit_price,
+            qty: q,
+            tick_size: Decimal::new(1, 6),
+            lot_size: Decimal::new(1, ctx.handles.hl_market.asset.sz_decimals),
+            intent_kind: if spec.reduce_only {
+                ExecutionIntentKind::ReduceOnlyExit
+            } else {
+                ExecutionIntentKind::EmergencyHedge
+            },
+            projected_exposure_usd: (q * order.limit_price).to_f64().unwrap_or(0.0),
+            open_event: BasisJournalEvent::IntentOpen {
+                intent_id: intent_id.clone(),
+                kind: "residual_hedge".into(),
+                arcus_client_id: None,
+                hl_cloid: Some(cloid),
+                qty: q,
+                journal_ms: sent_at_ms,
+            },
+            sent_at_ms,
+        },
+    )?;
     if let Some(step) =
         admit_or_shutdown(ctx, state, v, &intent_id, spec.reduce_only, probe).await?
     {
+        let _ = journaled.rollback("admit_or_shutdown");
         drop(hl_prepared);
         return Ok(step);
     }
@@ -451,7 +593,24 @@ pub(crate) async fn execute_hedge_residual_xyz(
         .order_budget
         .record_linked_dispatch(sent_at_ms, &[LinkedLimitWeightPair::unit("hl")]);
     let exec_started_ns = ctx.clock.now_monotonic_ns().0;
-    let hl_submit_res = hl_prepared.send().await;
+    let mut trace = LatencyTrace::new();
+    trace.set_strategy_decision(decision_mono);
+    trace.set_risk_admitted(decision_mono);
+    trace.set_signed(signed_mono);
+    trace.set_wire_sent(signed_mono);
+    let (dispatched, hl_submit_res) = match dispatch_journaled_with_transport_async(
+        journaled,
+        Some(ctx.gateway),
+        &mut trace,
+        ctx.clock,
+        async { Ok::<_, std::convert::Infallible>(hl_prepared.send().await) },
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err((_cancelled, never)) => match never {},
+    };
+    let _ = dispatched.release_terminal("residual_hl_terminal");
     let ack_mono = ctx.clock.now_monotonic_ns();
     record_gateway_latency(ctx, decision_mono, signed_mono, ack_mono);
     let exec_ms = ack_mono.0.saturating_sub(exec_started_ns) as f64 / 1_000_000.0;

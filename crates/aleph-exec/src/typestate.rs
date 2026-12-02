@@ -221,6 +221,17 @@ impl RiskReservedIntent {
         venue_name: &str,
         journal_ns: JournalNs,
     ) -> Result<JournaledIntent, (CancelledOrRejected, anyhow::Error)> {
+        self.journal_with_kind(journal, venue_name, journal_ns, None)
+    }
+
+    /// Durably persist `IntentPendingCreate` with an optional `kind` tag. On failure, rolls back.
+    pub fn journal_with_kind(
+        self,
+        journal: &mut ExecutionJournal,
+        venue_name: &str,
+        journal_ns: JournalNs,
+        kind: Option<&str>,
+    ) -> Result<JournaledIntent, (CancelledOrRejected, anyhow::Error)> {
         let side_str = match self.intent.side {
             OmsSide::Buy => "BUY",
             OmsSide::Sell => "SELL",
@@ -233,9 +244,37 @@ impl RiskReservedIntent {
             qty: self.intent.qty.to_string(),
             price: self.intent.price.to_string(),
             journal_ns,
-            kind: None,
+            kind: kind.map(str::to_owned),
         };
         if let Err(err) = journal.append(&record) {
+            let released = self.guard.release_now();
+            return Err((
+                CancelledOrRejected {
+                    client_id: self.intent.client_id,
+                    reason: "journal_append_failed".into(),
+                    released_lots: released,
+                },
+                err,
+            ));
+        }
+        Ok(JournaledIntent {
+            intent: self.intent,
+            guard: self.guard,
+            journal_ns,
+        })
+    }
+
+    /// Persist a durable open record via `write_fn` before transitioning to [`JournaledIntent`].
+    /// Rolls back the reservation if `write_fn` returns an error.
+    pub fn journal_with<F>(
+        self,
+        journal_ns: JournalNs,
+        write_fn: F,
+    ) -> Result<JournaledIntent, (CancelledOrRejected, anyhow::Error)>
+    where
+        F: FnOnce(&DraftIntent) -> anyhow::Result<()>,
+    {
+        if let Err(err) = write_fn(&self.intent) {
             let released = self.guard.release_now();
             return Err((
                 CancelledOrRejected {
@@ -274,6 +313,51 @@ pub struct JournaledIntent {
 impl JournaledIntent {
     pub fn journal_ns(&self) -> JournalNs {
         self.journal_ns
+    }
+
+    pub fn draft(&self) -> &DraftIntent {
+        &self.intent
+    }
+
+    /// Transition into [`DispatchedOrder`] after an external gateway/transport dispatch succeeds,
+    /// transferring ownership of the [`ReleaseGuard`] without releasing it.
+    pub fn into_dispatched(self, dispatched_at: MonotonicNs) -> DispatchedOrder {
+        DispatchedOrder {
+            client_id: self.intent.client_id,
+            venue_id: self.intent.venue_id,
+            market_id: self.intent.market_id,
+            guard: self.guard,
+            dispatched_at,
+        }
+    }
+
+    /// Roll back the [`ReleaseGuard`] after a rejected, timed-out, or failed dispatch attempt.
+    pub fn rollback(self, reason: impl Into<String>) -> CancelledOrRejected {
+        let released = self.guard.release_now();
+        CancelledOrRejected {
+            client_id: self.intent.client_id,
+            reason: reason.into(),
+            released_lots: released,
+        }
+    }
+
+    /// Cancel locally before dispatch via a custom journal callback and release the reservation.
+    pub fn cancel_before_dispatch_with<F>(
+        self,
+        cancel_fn: F,
+        reason: impl Into<String>,
+    ) -> Result<CancelledOrRejected, anyhow::Error>
+    where
+        F: FnOnce(&DraftIntent, &str) -> anyhow::Result<()>,
+    {
+        let reason_str = reason.into();
+        cancel_fn(&self.intent, &reason_str)?;
+        let released = self.guard.release_now();
+        Ok(CancelledOrRejected {
+            client_id: self.intent.client_id,
+            reason: reason_str,
+            released_lots: released,
+        })
     }
 
     /// Register in `UnifiedOms` and advance to [`DispatchedOrder`]. Rolls back reservation on error.
@@ -380,6 +464,16 @@ impl DispatchedOrder {
     /// Hand off the guard explicitly without releasing on drop (for detached lifecycle management).
     pub fn disarm_guard(&mut self) -> SizeLots {
         self.guard.disarm()
+    }
+
+    /// Release the reservation after external reconciliation confirms terminal order completion.
+    pub fn release_terminal(self, reason: impl Into<String>) -> CancelledOrRejected {
+        let released = self.guard.release_now();
+        CancelledOrRejected {
+            client_id: self.client_id,
+            reason: reason.into(),
+            released_lots: released,
+        }
     }
 }
 

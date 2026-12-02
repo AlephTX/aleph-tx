@@ -30,6 +30,7 @@ use crate::order_budget::{
     LighterStandardBudget, arcus_open_orders_post_flight_weight,
 };
 use crate::runtime::app_harness::{ProcessLockGuard, lock_current_memory, pin_current_thread_core};
+use crate::runtime::live_dispatch::default_live_exposure_ledger;
 use crate::runtime::live_gateway::LiveVenueGateway;
 use crate::shm_reader::{NUM_SYMBOLS, ShmReader};
 use crate::strategy::arcus_rh_turnover::{
@@ -37,6 +38,7 @@ use crate::strategy::arcus_rh_turnover::{
     turnover_session_start_record, turnover_shutdown_audit,
 };
 use aleph_domain::{Clock, SystemClock, VenueId};
+use aleph_exec::ExposureReservationLedger;
 use anyhow::{Context, Result, bail, ensure};
 use futures::FutureExt;
 use std::collections::HashSet;
@@ -55,6 +57,7 @@ pub(crate) struct LiveCanaryRuntime<C: Clock + 'static> {
     pub(crate) cursor: FillsCursorState,
     pub(crate) ws_state: PrivateWsRecoveryState,
     pub(crate) pretrade: PreTradeRiskPipeline,
+    pub(crate) exposure_ledger: Arc<ExposureReservationLedger>,
     pub(crate) lease: CancelLease,
     pub(crate) prev_rh_pos: f64,
     pub(crate) prev_rh_tx_time: Option<u64>,
@@ -180,6 +183,7 @@ pub(crate) async fn init_live_runtime<C: Clock + 'static>(
         },
         ws_state: PrivateWsRecoveryState::new(last_fill_ts_us),
         pretrade: PreTradeRiskPipeline::new(cfg.max_inventory_usd)?,
+        exposure_ledger: default_live_exposure_ledger(),
         lease,
         prev_rh_pos: inv_rh,
         prev_rh_tx_time: rh_start_snap.transaction_time,

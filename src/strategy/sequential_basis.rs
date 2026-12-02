@@ -68,6 +68,10 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+#[path = "sequential_basis_portfolio.rs"]
+mod portfolio_ext;
+pub(crate) use portfolio_ext::SequentialEntryGate;
+
 /// Venue IDs inside [`UnifiedOms`] matching `src/shm_reader.rs` slot conventions.
 pub const VENUE_ID_LIGHTER: VenueId = VenueId(2);
 pub const VENUE_ID_ENTROPY: VenueId = VenueId(9);
@@ -2280,17 +2284,17 @@ impl SequentialBasisEngine {
         let _ = self.oms.confirm_fill_coverage(id_ref, filled_qty);
     }
 
-    /// Evaluate books and state machine on every tick.
-    pub fn on_books_with_context(
+    /// Evaluate books and state machine on every tick with optional portfolio/budget gate.
+    pub(crate) fn on_books_with_portfolio_gate(
         &mut self,
         inp: SequentialBooksInput<'_>,
         ctx: BasisMarketContext<'_>,
+        gate: SequentialEntryGate<'_>,
     ) -> SequentialAction {
         let regime = session_regime_at(inp.now_ms);
         let mono = MonotonicNs(inp.mono_ns);
         self.last_monotonic_ns = self.last_monotonic_ns.max(inp.mono_ns);
 
-        // 1. Runtime growthMode / deployerFeeScale / delisting fail-closed check.
         if let RuntimeEntropyMarketStatus::HaltAndFlatten { reason } = &self.entropy_policy {
             let net = (self.inv_entropy + self.inv_lighter)
                 .to_f64()
@@ -2302,7 +2306,6 @@ impl SequentialBasisEngine {
             };
         }
 
-        // 2. CorporateActionGuard check (blocks opens after announcement; forces flat before ex-date).
         if let Some(guard) = self.corp_action.as_ref()
             && guard.force_flat(inp.now_ms as i64)
         {
@@ -2320,7 +2323,6 @@ impl SequentialBasisEngine {
             };
         }
 
-        // 3. SequentialBounded in-flight locks: NEVER stack overlapping Leg 1 or Leg 2 orders.
         match &self.state {
             SequentialState::Leg1InFlight(_) => {
                 return SequentialAction::Hold {
@@ -2344,7 +2346,6 @@ impl SequentialBasisEngine {
             SequentialState::Idle => {}
         }
 
-        // 4. Observe SlowBandTracker if enabled.
         let e_mid = (inp.entropy_book.bid_px + inp.entropy_book.ask_px) * Decimal::new(5, 1);
         let l_mid = (inp.lighter_book.bid_px + inp.lighter_book.ask_px) * Decimal::new(5, 1);
         let raw_mid_basis_bps = if e_mid > Decimal::ZERO && l_mid > Decimal::ZERO {
@@ -2375,8 +2376,6 @@ impl SequentialBasisEngine {
             open_block_reason = Some("slow_band_open_blocked");
         }
 
-        // 5. Delegate core basis pricing, session bands, 4-leg roundtrip_fee check, freshness,
-        //    oracle, ADL, persistence, Leung-Li cap, and shared LCM sizing to BasisCoreEngine.
         let primary_lease_ok = open_block_reason.is_none();
         let action = self.core.on_books_with_context(
             crate::strategy::basis_core::BasisCoreBooksInput {
@@ -2528,20 +2527,25 @@ impl SequentialBasisEngine {
                         Some(FundingCarryExitDecision::PassiveUnwind) | None => {}
                     }
                 }
-                self.prepare_sequential_leg1(SequentialLeg1Plan {
-                    now_ms,
-                    mono_ns: mono,
-                    entropy_book,
-                    lighter_book,
-                    daily_loss,
-                    is_entry: false,
-                    is_exit: true,
-                    direction_entropy_buy: direction_primary_buy,
-                    qty,
-                    entropy_limit_px: primary_limit_px,
-                    lighter_limit_px: hedge_limit_px,
-                    expected_edge_bps: 0.0,
-                })
+                self.prepare_sequential_leg1_with_gate(
+                    SequentialLeg1Plan {
+                        now_ms,
+                        mono_ns: mono,
+                        entropy_book,
+                        lighter_book,
+                        daily_loss,
+                        is_entry: false,
+                        is_exit: true,
+                        direction_entropy_buy: direction_primary_buy,
+                        qty,
+                        entropy_limit_px: primary_limit_px,
+                        lighter_limit_px: hedge_limit_px,
+                        expected_edge_bps: 0.0,
+                    },
+                    0.0,
+                    0.0,
+                    SequentialEntryGate::default(),
+                )
             }
             BasisCoreAction::EnterPairIoc {
                 direction_primary_buy,
@@ -2563,22 +2567,36 @@ impl SequentialBasisEngine {
                 } else {
                     self.config.entry_bp
                 };
-                self.prepare_sequential_leg1(SequentialLeg1Plan {
-                    now_ms,
-                    mono_ns: mono,
-                    entropy_book,
-                    lighter_book,
-                    daily_loss,
-                    is_entry: true,
-                    is_exit: false,
-                    direction_entropy_buy: direction_primary_buy,
-                    qty,
-                    entropy_limit_px: primary_limit_px,
-                    lighter_limit_px: hedge_limit_px,
-                    expected_edge_bps: raw_edge_bp - req_edge_bp + active_entry_bp,
-                })
+                self.prepare_sequential_leg1_with_gate(
+                    SequentialLeg1Plan {
+                        now_ms,
+                        mono_ns: mono,
+                        entropy_book,
+                        lighter_book,
+                        daily_loss,
+                        is_entry: true,
+                        is_exit: false,
+                        direction_entropy_buy: direction_primary_buy,
+                        qty,
+                        entropy_limit_px: primary_limit_px,
+                        lighter_limit_px: hedge_limit_px,
+                        expected_edge_bps: raw_edge_bp - req_edge_bp + active_entry_bp,
+                    },
+                    raw_edge_bp,
+                    req_edge_bp,
+                    gate,
+                )
             }
         }
+    }
+
+    /// Evaluate books and state machine on every tick.
+    pub fn on_books_with_context(
+        &mut self,
+        inp: SequentialBooksInput<'_>,
+        ctx: BasisMarketContext<'_>,
+    ) -> SequentialAction {
+        self.on_books_with_portfolio_gate(inp, ctx, SequentialEntryGate::default())
     }
 
     fn reconcile_core_idle_after_skip(&mut self) {
@@ -2586,273 +2604,6 @@ impl SequentialBasisEngine {
         // Calling `reconcile_positions` with `0, 0` rx_ms preserves `last_trade_*_rx_ms` via `.max()`.
         self.core
             .reconcile_positions(self.inv_entropy, self.inv_lighter, 0, 0, 0);
-    }
-
-    fn prepare_sequential_leg1(&mut self, plan: SequentialLeg1Plan<'_>) -> SequentialAction {
-        let SequentialLeg1Plan {
-            now_ms,
-            mono_ns,
-            entropy_book,
-            lighter_book,
-            daily_loss,
-            is_entry,
-            is_exit,
-            direction_entropy_buy,
-            qty,
-            entropy_limit_px,
-            lighter_limit_px,
-            expected_edge_bps,
-        } = plan;
-        let _ = is_exit;
-        let first_leg = self.config.first_leg;
-        let first_leg_is_buy = match first_leg {
-            SequentialLeg::Entropy => direction_entropy_buy,
-            SequentialLeg::Lighter => !direction_entropy_buy,
-        };
-        let (raw_leg1_px, raw_leg2_px) = match first_leg {
-            SequentialLeg::Entropy => (entropy_limit_px, lighter_limit_px),
-            SequentialLeg::Lighter => (lighter_limit_px, entropy_limit_px),
-        };
-        let leg1_px = match self.quantize_leg_limit_price(first_leg, raw_leg1_px, first_leg_is_buy)
-        {
-            Ok(p) => p,
-            Err(_) => {
-                self.reconcile_core_idle_after_skip();
-                return SequentialAction::Hold {
-                    reason: "invalid_leg1_limit_px",
-                };
-            }
-        };
-        let leg2_px = match self.quantize_leg_limit_price(
-            first_leg.other(),
-            raw_leg2_px,
-            !first_leg_is_buy,
-        ) {
-            Ok(p) => p,
-            Err(_) => {
-                self.reconcile_core_idle_after_skip();
-                return SequentialAction::Hold {
-                    reason: "invalid_leg2_limit_px",
-                };
-            }
-        };
-
-        let mut q = match self.constraints.quantize_shared(qty) {
-            Ok(q) if q > Decimal::ZERO => q,
-            _ => {
-                self.reconcile_core_idle_after_skip();
-                return SequentialAction::Hold {
-                    reason: "qty_below_shared_step",
-                };
-            }
-        };
-
-        if is_entry
-            && let Some(depth_cfg) = self.config.track02_extensions.and_then(|e| e.l2_depth_clip)
-        {
-            let to_dl = |lvls: &[(Decimal, Decimal)]| -> Vec<DepthLevel> {
-                lvls.iter()
-                    .filter_map(|(p, s)| {
-                        Some(DepthLevel {
-                            price: p.to_f64()?,
-                            base_size: s.to_f64()?,
-                        })
-                    })
-                    .collect()
-            };
-            let e_lvls = to_dl(if direction_entropy_buy {
-                &entropy_book.asks
-            } else {
-                &entropy_book.bids
-            });
-            let l_lvls = to_dl(if !direction_entropy_buy {
-                &lighter_book.asks
-            } else {
-                &lighter_book.bids
-            });
-            let ref_px = leg1_px.max(leg2_px).to_f64().unwrap_or(0.0);
-            let desired_usd = q.to_f64().unwrap_or(0.0) * ref_px;
-            let capped_usd = cap_paired_clip_notional(depth_cfg, desired_usd, &e_lvls, &l_lvls);
-            if capped_usd + 1e-9 < desired_usd && ref_px > 0.0 {
-                self.counters.track02_depth_clipped_entries += 1;
-                let capped_dec =
-                    Decimal::from_f64_retain(capped_usd / ref_px).unwrap_or(Decimal::ZERO);
-                q = if capped_dec > Decimal::ZERO {
-                    self.constraints
-                        .quantize_shared(capped_dec)
-                        .unwrap_or(Decimal::ZERO)
-                } else {
-                    Decimal::ZERO
-                };
-                if q <= Decimal::ZERO {
-                    self.reconcile_core_idle_after_skip();
-                    return SequentialAction::Hold {
-                        reason: "l2_depth_clip_capped_zero",
-                    };
-                }
-            }
-        }
-
-        if is_entry {
-            // $500 worst-case in-flight & unclosed residual reserve gate.
-            if !self.check_residual_reserve_gate(
-                q,
-                leg1_px.max(leg2_px),
-                entropy_book,
-                lighter_book,
-            ) {
-                self.counters.residual_reserve_blocked_entries += 1;
-                self.reconcile_core_idle_after_skip();
-                return SequentialAction::Hold {
-                    reason: "residual_reserve_cap_exceeded",
-                };
-            }
-
-            // Wave A MultiBucketOrderBudget check (both Leg 1 and Leg 2 headroom for entries).
-            let b1 = self.admit_budget_for(
-                first_leg,
-                now_ms,
-                OrderIntentClass::RiskIncreasingEntry,
-                LighterTxType::CreateOrder,
-            );
-            let b2 = self.admit_budget_for(
-                first_leg.other(),
-                now_ms,
-                OrderIntentClass::RiskIncreasingEntry,
-                LighterTxType::CreateOrder,
-            );
-            let budget_ok = b1.is_allowed() && b2.is_allowed();
-
-            let e_mid = (entropy_book.bid_px + entropy_book.ask_px) * Decimal::new(5, 1);
-            let l_mid = (lighter_book.bid_px + lighter_book.ask_px) * Decimal::new(5, 1);
-            let cur_exp = self
-                .inv_entropy
-                .abs()
-                .max(self.inv_lighter.abs())
-                .to_f64()
-                .unwrap_or(f64::MAX)
-                * e_mid.max(l_mid).to_f64().unwrap_or(0.0);
-            let add_exp =
-                q.to_f64().unwrap_or(f64::MAX) * leg1_px.max(leg2_px).to_f64().unwrap_or(0.0);
-            let verdict = self.evaluate_risk_gate(
-                ExecutionIntentKind::RiskIncreasingEntry,
-                mono_ns,
-                cur_exp + add_exp,
-                daily_loss,
-                budget_ok,
-            );
-            if !verdict.is_allowed() {
-                if !budget_ok {
-                    self.counters.rate_limit_blocked_entries += 1;
-                } else {
-                    self.counters.pretrade_risk_blocked_entries += 1;
-                }
-                self.reconcile_core_idle_after_skip();
-                return SequentialAction::Hold {
-                    reason: match verdict {
-                        RiskVerdict::Blocked(
-                            crate::execution::risk_pipeline::RiskBlockReason::RateBudgetBlocked,
-                        ) => "rate_budget_blocked",
-                        _ => "pretrade_risk_blocked",
-                    },
-                };
-            }
-        } else {
-            // Exits are ALWAYS exempt in PreTradeRiskPipeline and MultiBucketOrderBudget.
-            let _ = self.evaluate_risk_gate(
-                ExecutionIntentKind::ReduceOnlyExit,
-                mono_ns,
-                0.0,
-                daily_loss,
-                true,
-            );
-        }
-
-        let (intent_id, client_id) = self.next_intent_and_client_id(first_leg);
-        let oms_side = if first_leg_is_buy {
-            OmsSide::Buy
-        } else {
-            OmsSide::Sell
-        };
-        let mut trace = LatencyTrace::new();
-        trace.set_source(SourceNs(
-            Self::book_for(first_leg, entropy_book, lighter_book)
-                .source_ms
-                .saturating_mul(1_000_000),
-        ));
-        trace.set_strategy_decision(mono_ns);
-
-        if self
-            .oms
-            .submit_create(OmsCreateRequest {
-                client_id: client_id.clone(),
-                venue_id: first_leg.venue_id(),
-                market_id: self.market_id_for(first_leg),
-                side: oms_side,
-                time_in_force: OmsTimeInForce::Ioc,
-                reduce_only: is_exit,
-                price: leg1_px,
-                qty: q,
-                trace,
-            })
-            .is_err()
-        {
-            self.reconcile_core_idle_after_skip();
-            return SequentialAction::Hold {
-                reason: "oms_submit_create_failed",
-            };
-        }
-
-        self.record_budget_dispatch_for(first_leg, now_ms, LighterTxType::CreateOrder);
-
-        let book1 = Self::book_for(first_leg, entropy_book, lighter_book);
-        let book2 = Self::book_for(first_leg.other(), entropy_book, lighter_book);
-        let decision_leg1_px = if first_leg_is_buy {
-            book1.ask_px
-        } else {
-            book1.bid_px
-        };
-        let decision_leg2_px = if !first_leg_is_buy {
-            book2.ask_px
-        } else {
-            book2.bid_px
-        };
-
-        self.state = SequentialState::Leg1InFlight(Leg1Pending {
-            intent_id: intent_id.clone(),
-            leg: first_leg,
-            client_id: client_id.clone(),
-            is_entry,
-            is_exit,
-            direction_entropy_buy,
-            first_leg_is_buy,
-            requested_qty: q,
-            limit_price: leg1_px,
-            paired_leg2_limit_px: leg2_px,
-            decision_leg1_px,
-            decision_leg2_px,
-            expected_edge_bps,
-            dispatched_at_ms: now_ms,
-        });
-
-        self.counters.leg1_dispatched += 1;
-        if is_entry {
-            self.counters.entries_emitted += 1;
-        } else {
-            self.counters.exits_emitted += 1;
-        }
-
-        SequentialAction::DispatchLeg1 {
-            intent_id,
-            leg: first_leg,
-            client_id,
-            is_buy: first_leg_is_buy,
-            qty: q,
-            limit_price: leg1_px,
-            is_entry,
-            is_exit,
-            reduce_only: is_exit,
-        }
     }
 
     fn push_shortfall_and_idle(

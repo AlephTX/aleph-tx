@@ -22,11 +22,13 @@ use crate::strategy::arcus_xyz_basis::{
 };
 use crate::telemetry_sink::TelemetrySink;
 use aleph_domain::{Clock, LatencyTrace, MonotonicNs, SystemClock};
+use aleph_exec::ExposureReservationLedger;
 use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
 use serde_json::json;
 use std::collections::VecDeque;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) const MAX_CONSECUTIVE_POLL_ERRORS: u32 = 12;
@@ -52,6 +54,7 @@ pub(crate) struct LiveMutableState {
     pub(crate) dms_supervisor: CancelLeaseSupervisor,
     pub(crate) order_budget: MultiBucketOrderBudget,
     pub(crate) risk_pipeline: PreTradeRiskPipeline,
+    pub(crate) exposure_ledger: Arc<ExposureReservationLedger>,
     pub(crate) session_eq: f64,
     pub(crate) dynamic_max_notional_usd: f64,
     pub(crate) consecutive_poll_errors: u32,

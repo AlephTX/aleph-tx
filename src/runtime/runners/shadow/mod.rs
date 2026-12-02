@@ -394,6 +394,17 @@ pub fn run_check(track: TrackKind, config_path: &Path) -> Result<serde_json::Val
     }
 }
 
+/// Format a [`ShadowOutput`] report as JSON, optionally annotating `"m_cum_trials_applied"`.
+pub fn format_replay_report_json(
+    report: &ShadowOutput,
+    m_cum: Option<u64>,
+) -> Result<serde_json::Value> {
+    let val = serde_json::to_value(report)?;
+    Ok(crate::strategy::basis_replay::attach_mcum_trials_json(
+        val, m_cum,
+    ))
+}
+
 /// Entrypoint called by the thin `track01_track02_shadow` binary.
 pub fn run_cli(args: &[String]) -> Result<()> {
     let cli = parse_args(args)?;
@@ -404,7 +415,9 @@ pub fn run_cli(args: &[String]) -> Result<()> {
         }
         RunMode::Replay(replay_path) => {
             let report = run_replay(cli.track, &cli.config, &replay_path, &SystemClock)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            let m_cum = crate::strategy::basis_replay::read_mcum_trials_env();
+            let val = format_replay_report_json(&report, m_cum)?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
         }
         RunMode::Shm {
             path,

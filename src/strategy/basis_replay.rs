@@ -23,9 +23,7 @@ use crate::strategy::pipeline_driver::{
 use crate::strategy::pipeline_tape::load_perp_frames_from_path;
 use crate::strategy::relative_value::Frame as PerpFrame;
 use crate::strategy::tail_risk::{AdlDeltaBreakerConfig, PairedLeg};
-use crate::strategy::track02_allocator::{
-    EdgePerQuotaAllocator, EdgePerQuotaConfig, PairOpportunity, Track02ExtensionsConfig,
-};
+use crate::strategy::track02_allocator::{EdgePerQuotaConfig, Track02ExtensionsConfig};
 use aleph_domain::{Clock, VirtualClock};
 use aleph_exec::{OrderSubmitRequest, SimVenueGateway, VenueGateway};
 use anyhow::{Context, Result, ensure};
@@ -1366,17 +1364,20 @@ struct PortfolioEntryCandidate {
 }
 
 #[derive(Clone, Copy)]
-struct ExitActionInput {
+struct ExitActionInput<'b> {
     direction_primary_buy: bool,
     qty: Decimal,
     primary_limit_px: Decimal,
     hedge_limit_px: Decimal,
     vis_p_rx_ms: u64,
     vis_h_rx_ms: u64,
+    funding_clock: Option<FundingClockSample>,
+    vis_p: &'b NormalizedLegBook,
+    vis_h: &'b NormalizedLegBook,
 }
 
 #[derive(Clone, Copy)]
-struct EntryActionInput {
+struct EntryActionInput<'b> {
     in_warmup: bool,
     in_drain: bool,
     pm: f64,
@@ -1389,6 +1390,8 @@ struct EntryActionInput {
     req_edge_bp: f64,
     vis_p_rx_ms: u64,
     vis_h_rx_ms: u64,
+    vis_p: &'b NormalizedLegBook,
+    vis_h: &'b NormalizedLegBook,
 }
 
 struct ReplayRunner<'a> {
@@ -1435,6 +1438,11 @@ struct ReplayRunner<'a> {
     cancel_in_flight_toxic_fills: u64,
     residual_reserve_blocked_entries: u64,
     drain_flatten_fills: u64,
+    position_opened_ms: Option<u64>,
+    track02_depth_clipped_entries: u64,
+    track02_hybrid_hedge_plans: u64,
+    track02_carry_holds: u64,
+    track02_carry_urgent_flattens: u64,
 }
 
 impl<'a> ReplayRunner<'a> {
@@ -1538,6 +1546,11 @@ impl<'a> ReplayRunner<'a> {
             cancel_in_flight_toxic_fills: 0,
             residual_reserve_blocked_entries: 0,
             drain_flatten_fills: 0,
+            position_opened_ms: None,
+            track02_depth_clipped_entries: 0,
+            track02_hybrid_hedge_plans: 0,
+            track02_carry_holds: 0,
+            track02_carry_urgent_flattens: 0,
         })
     }
 
@@ -2163,10 +2176,20 @@ impl<'a> ReplayRunner<'a> {
             return Ok(());
         }
         let touch = if is_buy { book.ask_px } else { book.bid_px };
-        let Some(limit_price) = replay_protective_limit(touch, is_buy, policy.protective_limit_bps)
+        let Some(base_limit_price) =
+            replay_protective_limit(touch, is_buy, policy.protective_limit_bps)
         else {
             return Ok(());
         };
+        let limit_price = same_kernel_portfolio::apply_legacy_hybrid_hedge(
+            self.cfg.track02_extensions,
+            book,
+            is_buy,
+            qty,
+            held_ms,
+            base_limit_price,
+            &mut self.track02_hybrid_hedge_plans,
+        );
         let leg_delay = self.effective_order_delay_ms(uw.leg);
         let budget = leg_budget_ref(uw.leg, &self.primary_budget, &self.hedge_budget);
         record_replay_leg_dispatch(budget, now_ms);
@@ -2286,7 +2309,11 @@ impl<'a> ReplayRunner<'a> {
         self.pending_legs = kept;
     }
 
-    fn handle_exit_action(&mut self, frame: &BasisReplayFrame, inp: ExitActionInput) -> Result<()> {
+    fn handle_exit_action(
+        &mut self,
+        frame: &BasisReplayFrame,
+        inp: ExitActionInput<'_>,
+    ) -> Result<()> {
         let ExitActionInput {
             direction_primary_buy,
             qty,
@@ -2294,6 +2321,9 @@ impl<'a> ReplayRunner<'a> {
             hedge_limit_px,
             vis_p_rx_ms,
             vis_h_rx_ms,
+            funding_clock,
+            vis_p,
+            vis_h,
         } = inp;
         let now_ms = frame.now_ms;
         let p_delay = self.effective_order_delay_ms(PairedLeg::Primary);
@@ -2317,6 +2347,35 @@ impl<'a> ReplayRunner<'a> {
             self.reconcile_if_idle(vis_p_rx_ms, vis_h_rx_ms, now_ms);
             return Ok(());
         }
+
+        let (primary_limit_px, hedge_limit_px) = if let Some(ext) = self.cfg.track02_extensions {
+            match same_kernel_portfolio::apply_legacy_carry_exit(
+                ext,
+                self.inv_primary,
+                funding_clock,
+                vis_p,
+                vis_h,
+                now_ms,
+                self.position_opened_ms,
+                self.cfg
+                    .execution_latency
+                    .orphan_unwind
+                    .protective_limit_bps,
+                direction_primary_buy,
+                primary_limit_px,
+                hedge_limit_px,
+                &mut self.track02_carry_holds,
+                &mut self.track02_carry_urgent_flattens,
+            ) {
+                Some(pxs) => pxs,
+                None => {
+                    self.reconcile_if_idle(vis_p_rx_ms, vis_h_rx_ms, now_ms);
+                    return Ok(());
+                }
+            }
+        } else {
+            (primary_limit_px, hedge_limit_px)
+        };
 
         self.exit_cycle = ActiveExitCycle {
             active: true,
@@ -2575,7 +2634,7 @@ impl<'a> ReplayRunner<'a> {
     fn handle_entry_action(
         &mut self,
         frame: &BasisReplayFrame,
-        inp: EntryActionInput,
+        inp: EntryActionInput<'_>,
         portfolio_entry_allow: Option<&dyn Fn(PortfolioEntryCandidate) -> bool>,
     ) -> Result<bool> {
         let EntryActionInput {
@@ -2591,6 +2650,8 @@ impl<'a> ReplayRunner<'a> {
             req_edge_bp,
             vis_p_rx_ms,
             vis_h_rx_ms,
+            vis_p,
+            vis_h,
         } = inp;
         let now_ms = frame.now_ms;
         if in_warmup || in_drain || qty <= Decimal::ZERO {
@@ -2607,6 +2668,30 @@ impl<'a> ReplayRunner<'a> {
             self.reconcile_if_idle(vis_p_rx_ms, vis_h_rx_ms, now_ms);
             return Ok(false);
         }
+
+        let qty = if let Some(ext) = self.cfg.track02_extensions {
+            match same_kernel_portfolio::apply_legacy_l2_depth_clip(
+                same_kernel_portfolio::LegacyL2DepthClipInput {
+                    ext,
+                    constraints: self.cfg.constraints,
+                    direction_primary_buy,
+                    primary_book: vis_p,
+                    hedge_book: vis_h,
+                    primary_limit_px,
+                    hedge_limit_px,
+                    qty,
+                },
+                &mut self.track02_depth_clipped_entries,
+            ) {
+                Some(q) => q,
+                None => {
+                    self.reconcile_if_idle(vis_p_rx_ms, vis_h_rx_ms, now_ms);
+                    return Ok(false);
+                }
+            }
+        } else {
+            qty
+        };
 
         let candidate_usd = qty.to_f64().unwrap_or(f64::MAX)
             * primary_limit_px
@@ -3465,6 +3550,9 @@ impl<'a> ReplaySession<'a> {
                             hedge_limit_px,
                             vis_p_rx_ms: vis_p_rx,
                             vis_h_rx_ms: vis_h_rx,
+                            funding_clock: frame.funding_clock,
+                            vis_p: &vis_p,
+                            vis_h: &vis_h,
                         },
                     )?;
                 }
@@ -3492,6 +3580,8 @@ impl<'a> ReplaySession<'a> {
                             req_edge_bp,
                             vis_p_rx_ms: vis_p_rx,
                             vis_h_rx_ms: vis_h_rx,
+                            vis_p: &vis_p,
+                            vis_h: &vis_h,
                         },
                         portfolio_entry_allow,
                     )?;
@@ -3525,6 +3615,11 @@ impl<'a> ReplaySession<'a> {
             + post_mtm_h.to_f64().unwrap_or(0.0);
         self.last_primary = Some(frame.primary.clone());
         self.last_hedge = Some(frame.hedge.clone());
+        if self.runner.inv_primary.is_zero() && self.runner.inv_hedge.is_zero() {
+            self.runner.position_opened_ms = None;
+        } else if self.runner.position_opened_ms.is_none() && now_ms > 0 {
+            self.runner.position_opened_ms = Some(now_ms);
+        }
         Ok(entry_admitted)
     }
 
@@ -3569,10 +3664,10 @@ impl<'a> ReplaySession<'a> {
             residual_reserve_blocked_entries: self.runner.residual_reserve_blocked_entries,
             drain_flatten_fills: self.runner.drain_flatten_fills,
             toxicity_blocked_entries: self.runner.engine.counters.toxicity_blocked_entries,
-            track02_depth_clipped_entries: 0,
-            track02_hybrid_hedge_plans: 0,
-            track02_carry_holds: 0,
-            track02_carry_urgent_flattens: 0,
+            track02_depth_clipped_entries: self.runner.track02_depth_clipped_entries,
+            track02_hybrid_hedge_plans: self.runner.track02_hybrid_hedge_plans,
+            track02_carry_holds: self.runner.track02_carry_holds,
+            track02_carry_urgent_flattens: self.runner.track02_carry_urgent_flattens,
         })?;
         Ok((report, portfolio_blocked))
     }
@@ -3947,8 +4042,10 @@ pub fn basis_frames_from_perp_frames(
     Ok(out)
 }
 
-/// Offline CLI loader & evaluator for `cross_venue basis-replay <CONFIG> <TAPE>`.
-pub fn run_basis_tape_file(config_path: &Path, tape_path: &Path) -> Result<BasisReplayReport> {
+fn load_basis_tape_inputs(
+    config_path: &Path,
+    tape_path: &Path,
+) -> Result<(BasisReplayConfig, Vec<BasisReplayFrame>)> {
     ensure!(
         config_path.is_file(),
         "config file '{}' does not exist or is not a file",
@@ -3978,6 +4075,21 @@ pub fn run_basis_tape_file(config_path: &Path, tape_path: &Path) -> Result<Basis
         !basis_frames.is_empty(),
         "no paired basis frames inside configured replay window"
     );
+    Ok((cfg, basis_frames))
+}
+
+/// Offline CLI loader & evaluator for `cross_venue basis-replay <CONFIG> <TAPE>` (same-kernel default).
+pub fn run_basis_tape_file(config_path: &Path, tape_path: &Path) -> Result<BasisReplayReport> {
+    let (cfg, basis_frames) = load_basis_tape_inputs(config_path, tape_path)?;
+    run_same_kernel_basis_replay(&cfg, &basis_frames)
+}
+
+/// Legacy single-symbol replay loader & evaluator behind `cross_venue basis-replay --legacy-replay`.
+pub fn run_basis_tape_file_legacy(
+    config_path: &Path,
+    tape_path: &Path,
+) -> Result<BasisReplayReport> {
+    let (cfg, basis_frames) = load_basis_tape_inputs(config_path, tape_path)?;
     run_continuous_basis_replay(&cfg, &basis_frames)
 }
 
@@ -4325,11 +4437,11 @@ impl BasisTapeStream {
 }
 
 /// Chronological multi-symbol portfolio replay sharing one Lighter L1 quota and/or gross cap.
-pub fn run_portfolio_basis_replay(
+fn prepare_portfolio_streams(
     manifest: &PortfolioReplayManifest,
     configs: &[BasisReplayConfig],
     streams: Vec<Vec<BasisReplayFrame>>,
-) -> Result<PortfolioBasisReplayReport> {
+) -> Result<(Vec<BasisReplayConfig>, Vec<BasisTapeStream>)> {
     manifest.validate()?;
     ensure!(
         manifest.entries.len() == configs.len() && configs.len() == streams.len(),
@@ -4341,7 +4453,7 @@ pub fn run_portfolio_basis_replay(
         entry.apply_overrides(&mut cfg)?;
         effective_configs.push(cfg);
     }
-    let mut iters: Vec<BasisTapeStream> = streams
+    let iters: Vec<BasisTapeStream> = streams
         .into_iter()
         .enumerate()
         .map(|(i, frames)| {
@@ -4355,6 +4467,15 @@ pub fn run_portfolio_basis_replay(
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    Ok((effective_configs, iters))
+}
+
+pub fn run_portfolio_basis_replay(
+    manifest: &PortfolioReplayManifest,
+    configs: &[BasisReplayConfig],
+    streams: Vec<Vec<BasisReplayFrame>>,
+) -> Result<PortfolioBasisReplayReport> {
+    let (effective_configs, mut iters) = prepare_portfolio_streams(manifest, configs, streams)?;
     run_portfolio_with_streams(manifest, &effective_configs, &mut iters)
 }
 
@@ -4459,88 +4580,26 @@ fn run_portfolio_with_streams(
             0.0
         };
 
-        let reserved_before = portfolio_reserved_gross;
+        let gate_ctx = same_kernel_portfolio::PortfolioGateContext {
+            manifest,
+            configs,
+            sym_idx,
+            frame: &frame,
+            reserved_before: portfolio_reserved_gross,
+            has_shared_budget: shared_hedge_budget.is_some(),
+            quota_util_pct,
+            sym_reserved_gross: &sym_reserved_gross,
+            sym_edges_bps: &sym_edges_bps,
+            sym_off_hours: &sym_off_hours,
+            sym_imrs: &sym_imrs,
+            total_capital_usd,
+            allocator_state: &allocator_state,
+            allocator_blocked_entries: &allocator_blocked_entries,
+        };
         let gross_cap = manifest.portfolio_max_gross_notional_usd;
-        let quota_priority = manifest.quota_priority;
-        let has_shared_budget = shared_hedge_budget.is_some();
         sessions[sym_idx].step_frame(
             &frame,
-            Some(&|cand| {
-                if !gross_cap.is_none_or(|cap| reserved_before + 2.0 * cand.candidate_usd <= cap) {
-                    return false;
-                }
-                if let Some(qp) = quota_priority {
-                    let over_quota = has_shared_budget && quota_util_pct > qp.high_water_pct;
-                    let low_headroom = gross_cap.is_some_and(|cap| {
-                        (cap - reserved_before) / cap < qp.notional_reserve_frac
-                    });
-                    if (over_quota || low_headroom)
-                        && cand.raw_edge_bp < cand.req_edge_bp + qp.high_water_extra_edge_bps
-                    {
-                        return false;
-                    }
-                }
-                if let Some((alloc_cfg, observed_frames)) = &allocator_state {
-                    let used_margin: f64 = sym_reserved_gross
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &g)| {
-                            let mult = if sym_off_hours[i] {
-                                alloc_cfg.off_hours_imr_multiplier.max(1.0)
-                            } else {
-                                1.0
-                            };
-                            0.5 * g * sym_imrs[i] * mult
-                        })
-                        .sum();
-                    let cap_margin =
-                        gross_cap.map_or(total_capital_usd * 0.20, |cap| 0.5 * cap * 0.20);
-                    let avail_margin = (cap_margin - used_margin).max(0.0);
-                    let opps: Vec<PairOpportunity> = (0..n)
-                        .filter(|&i| {
-                            i == sym_idx
-                                || observed_frames[i].as_ref().is_some_and(|previous| {
-                                    configs[i]
-                                        .core
-                                        .book_problem(
-                                            frame.now_ms,
-                                            &previous.primary,
-                                            &previous.hedge,
-                                        )
-                                        .is_none()
-                                })
-                        })
-                        .map(|i| PairOpportunity {
-                            symbol: manifest.entries[i].symbol.clone(),
-                            net_expected_edge_bps: if i == sym_idx {
-                                (cand.raw_edge_bp - cand.req_edge_bp + configs[i].core.entry_bp)
-                                    .max(0.0)
-                            } else {
-                                sym_edges_bps[i]
-                            },
-                            requested_notional_usd: if i == sym_idx {
-                                cand.candidate_usd
-                            } else {
-                                configs[i].core.clip_usd
-                            },
-                            base_imr_fraction: sym_imrs[i],
-                            is_off_hours: sym_off_hours[i],
-                        })
-                        .collect();
-                    let allocs =
-                        EdgePerQuotaAllocator::new(*alloc_cfg).allocate(&opps, avail_margin);
-                    let target_sym = &manifest.entries[sym_idx].symbol;
-                    let ok = allocs
-                        .iter()
-                        .find(|a| &a.symbol == target_sym)
-                        .is_some_and(|a| a.allocated_notional_usd + 1e-6 >= cand.candidate_usd);
-                    if !ok {
-                        allocator_blocked_entries.set(allocator_blocked_entries.get() + 1);
-                        return false;
-                    }
-                }
-                true
-            }),
+            Some(&|cand| same_kernel_portfolio::evaluate_portfolio_entry_gate(&gate_ctx, cand)),
         )?;
 
         let new_gross = sessions[sym_idx].current_gross_notional_usd();
@@ -4587,87 +4646,20 @@ fn run_portfolio_with_streams(
         }
     }
 
-    let mut symbol_results = Vec::with_capacity(n);
-    let mut full_10h_symbol_count = 0_usize;
-    let mut total_entries_filled = 0_u64;
-    let mut total_exits_filled = 0_u64;
-    let mut total_delayed_order_misses = 0_u64;
-    let mut total_single_leg_orphans = 0_u64;
-    let mut total_orphan_unwind_fills = 0_u64;
-    let mut total_rate_limit_blocked_entries = 0_u64;
-    let mut total_portfolio_notional_blocked_entries = 0_u64;
-    let mut total_toxicity_blocked_entries = 0_u64;
-    let mut unhedged_terminal_residual_symbols = 0_usize;
-    let mut portfolio_realized_pnl_usd = 0.0_f64;
-    let mut portfolio_fees_usd = 0.0_f64;
-    let mut portfolio_net_cash_usd = 0.0_f64;
-    let mut portfolio_terminal_mtm_unrealized_usd = 0.0_f64;
-    let mut portfolio_terminal_net_equity_delta_usd = 0.0_f64;
-    let mut portfolio_traded_notional_usd = 0.0_f64;
-
-    for (idx, session) in sessions.into_iter().enumerate() {
-        let entry = &manifest.entries[idx];
-        let (rep, port_blocked) = session.finalize()?;
-        if rep.is_full_10h_continuous {
-            full_10h_symbol_count += 1;
-        }
-        total_entries_filled += rep.entries_filled;
-        total_exits_filled += rep.exits_filled;
-        total_delayed_order_misses += rep.delayed_order_misses;
-        total_single_leg_orphans += rep.single_leg_orphans;
-        total_orphan_unwind_fills += rep.orphan_unwind_fills;
-        total_rate_limit_blocked_entries += rep.rate_limit_blocked_entries;
-        total_portfolio_notional_blocked_entries += port_blocked;
-        total_toxicity_blocked_entries += rep.toxicity_blocked_entries;
-        if (rep.terminal_inv_primary + rep.terminal_inv_hedge).abs() > 1e-9 {
-            unhedged_terminal_residual_symbols += 1;
-        }
-        portfolio_realized_pnl_usd += rep.realized_pnl_usd;
-        portfolio_fees_usd += rep.fees_usd;
-        portfolio_net_cash_usd += rep.net_cash_usd;
-        portfolio_terminal_mtm_unrealized_usd += rep.terminal_mtm_unrealized_usd;
-        portfolio_terminal_net_equity_delta_usd += rep.terminal_net_equity_delta_usd;
-        portfolio_traded_notional_usd += rep.traded_notional_usd;
-
-        symbol_results.push(PortfolioSymbolResult {
-            symbol: entry.symbol.clone(),
-            venue_pair: entry.venue_pair.clone(),
-            portfolio_notional_blocked_entries: port_blocked,
-            report: rep,
-        });
+    let mut reports_and_blocked = Vec::with_capacity(n);
+    for session in sessions {
+        reports_and_blocked.push(session.finalize()?);
     }
-
-    let portfolio_breakeven_extra_bps = (portfolio_traded_notional_usd > 0.0).then(|| {
-        (portfolio_terminal_net_equity_delta_usd / portfolio_traded_notional_usd) * 10_000.0
-    });
-
-    Ok(PortfolioBasisReplayReport {
-        symbol_count: n,
-        full_10h_symbol_count,
-        total_entries_filled,
-        total_exits_filled,
-        total_delayed_order_misses,
-        total_single_leg_orphans,
-        total_orphan_unwind_fills,
-        total_rate_limit_blocked_entries,
-        total_portfolio_notional_blocked_entries,
-        total_toxicity_blocked_entries,
-        unhedged_terminal_residual_symbols,
-        portfolio_realized_pnl_usd,
-        portfolio_fees_usd,
-        portfolio_net_cash_usd,
-        portfolio_terminal_mtm_unrealized_usd,
-        portfolio_terminal_net_equity_delta_usd,
-        portfolio_traded_notional_usd,
-        portfolio_breakeven_extra_bps,
+    Ok(same_kernel_portfolio::finalize_portfolio_report(
+        manifest,
+        reports_and_blocked,
         peak_portfolio_gross_notional_usd,
         peak_portfolio_reserved_gross_notional_usd,
         peak_portfolio_entry_reserved_gross_notional_usd,
         mtm_drift_above_cap_events,
         max_portfolio_drawdown_usd,
-        track02_allocator_blocked_entries: allocator_blocked_entries.get(),
-        symbols: symbol_results,
-    })
+        allocator_blocked_entries.get(),
+    ))
 }
 
 fn resolve_manifest_path(base_dir: Option<&Path>, raw: &Path) -> PathBuf {
@@ -4683,10 +4675,13 @@ fn resolve_manifest_path(base_dir: Option<&Path>, raw: &Path) -> PathBuf {
     raw.to_path_buf()
 }
 
-/// Offline CLI loader & evaluator for `cross_venue basis-portfolio-replay <MANIFEST>`.
-pub fn run_portfolio_basis_manifest_file(
+fn load_portfolio_manifest_inputs(
     manifest_path: &Path,
-) -> Result<PortfolioBasisReplayReport> {
+) -> Result<(
+    PortfolioReplayManifest,
+    Vec<BasisReplayConfig>,
+    Vec<BasisTapeStream>,
+)> {
     ensure!(
         manifest_path.is_file(),
         "portfolio manifest '{}' does not exist or is not a file",
@@ -4725,6 +4720,24 @@ pub fn run_portfolio_basis_manifest_file(
         streams.push(stream);
     }
 
+    Ok((manifest, configs, streams))
+}
+
+/// Offline CLI loader & evaluator for `cross_venue basis-portfolio-replay <MANIFEST>`
+/// (same-kernel default).
+pub fn run_portfolio_basis_manifest_file(
+    manifest_path: &Path,
+) -> Result<PortfolioBasisReplayReport> {
+    let (manifest, configs, mut streams) = load_portfolio_manifest_inputs(manifest_path)?;
+    same_kernel_portfolio::run_same_kernel_portfolio_with_streams(&manifest, &configs, &mut streams)
+}
+
+/// Legacy portfolio replay loader & evaluator behind
+/// `cross_venue basis-portfolio-replay --legacy-replay <MANIFEST>`.
+pub fn run_portfolio_basis_manifest_file_legacy(
+    manifest_path: &Path,
+) -> Result<PortfolioBasisReplayReport> {
+    let (manifest, configs, mut streams) = load_portfolio_manifest_inputs(manifest_path)?;
     run_portfolio_with_streams(&manifest, &configs, &mut streams)
 }
 
@@ -5114,7 +5127,7 @@ fn apply_adl_shock_on_legs(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SameKernelOrderKind {
-    Leg1,
+    Leg1 { is_entry: bool },
     Leg2 { is_entry: bool, is_exit: bool },
     OrphanUnwind,
     EmergencyReduce { reduce_only: bool },
@@ -5166,6 +5179,7 @@ struct SameKernelStats {
     oracle_blocked_ticks: u64,
     rate_limit_blocked_entries: u64,
     rate_limit_already_blocked_tick: bool,
+    portfolio_notional_blocked_entries: u64,
     latency_blocked_entries: u64,
     delayed_order_misses: u64,
     orphan_unwind_fills: u64,
@@ -5178,7 +5192,74 @@ struct SameKernelStats {
 
 #[path = "basis_replay_same_kernel.rs"]
 mod same_kernel;
+#[path = "basis_replay_same_kernel_portfolio.rs"]
+mod same_kernel_portfolio;
 pub use same_kernel::run_same_kernel_basis_replay;
+pub use same_kernel_portfolio::run_same_kernel_portfolio_basis_replay;
+
+/// Read `ALEPH_MCUM_TRIALS` from the process environment when set to a valid `u64`.
+#[must_use]
+pub fn read_mcum_trials_env() -> Option<u64> {
+    std::env::var("ALEPH_MCUM_TRIALS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+}
+
+/// Attach `"m_cum_trials_applied": n` to a serialized JSON object report when `m_cum` is `Some(n)`.
+///
+/// Leaves the JSON value completely unchanged when `m_cum` is `None`.
+#[must_use]
+pub fn attach_mcum_trials_json(
+    mut value: serde_json::Value,
+    m_cum: Option<u64>,
+) -> serde_json::Value {
+    if let Some(n) = m_cum
+        && let Some(obj) = value.as_object_mut()
+    {
+        obj.insert("m_cum_trials_applied".to_owned(), serde_json::json!(n));
+    }
+    value
+}
+
+/// Execute `cross_venue basis-replay [--legacy-replay] CONFIG TAPE` and apply `ALEPH_MCUM_TRIALS`.
+pub fn run_basis_replay_cli_args(args: &[String]) -> Result<serde_json::Value> {
+    let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (legacy, cfg, tape) = match args_ref.as_slice() {
+        [c, t] => (false, *c, *t),
+        ["--legacy-replay", c, t] | [c, t, "--legacy-replay"] => (true, *c, *t),
+        _ => anyhow::bail!("Usage: cross_venue basis-replay [--legacy-replay] CONFIG TAPE"),
+    };
+    let rep = if legacy {
+        run_basis_tape_file_legacy(Path::new(cfg), Path::new(tape))?
+    } else {
+        run_basis_tape_file(Path::new(cfg), Path::new(tape))?
+    };
+    Ok(attach_mcum_trials_json(
+        serde_json::to_value(&rep)?,
+        read_mcum_trials_env(),
+    ))
+}
+
+/// Execute `cross_venue basis-portfolio-replay [--legacy-replay] MANIFEST` and apply `ALEPH_MCUM_TRIALS`.
+pub fn run_portfolio_replay_cli_args(args: &[String]) -> Result<serde_json::Value> {
+    let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (legacy, manifest) = match args_ref.as_slice() {
+        [m] => (false, *m),
+        ["--legacy-replay", m] | [m, "--legacy-replay"] => (true, *m),
+        _ => {
+            anyhow::bail!("Usage: cross_venue basis-portfolio-replay [--legacy-replay] MANIFEST")
+        }
+    };
+    let rep = if legacy {
+        run_portfolio_basis_manifest_file_legacy(Path::new(manifest))?
+    } else {
+        run_portfolio_basis_manifest_file(Path::new(manifest))?
+    };
+    Ok(attach_mcum_trials_json(
+        serde_json::to_value(&rep)?,
+        read_mcum_trials_env(),
+    ))
+}
 
 fn drive_sequential_engine_parity(
     scenario_id: &str,

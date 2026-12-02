@@ -574,3 +574,34 @@ fn check_track03_rejects_zero_ioc_exit_delay_ms() {
     );
     fs::remove_file(cfg_path).unwrap();
 }
+
+#[test]
+fn shadow_replay_mcum_trials_json_unset_and_set() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cfg = manifest_dir.join("examples/track03_lighter_rh_standard_shadow.toml");
+    let t0 = 1_700_000_000_000_u64;
+    let lines = [
+        format!(
+            r#"{{"kind":"track3_bbo","symbol_id":1006,"now_ms":{t0},"bid":99.98,"ask":100.02,"bid_sz":10.0,"ask_sz":10.0,"recv_ms":{t0}}}"#
+        ),
+        format!(
+            r#"{{"kind":"track3_bbo","symbol_id":1006,"now_ms":{},"bid":99.98,"ask":100.02,"bid_sz":10.0,"ask_sz":10.0,"recv_ms":{}}}"#,
+            t0 + 200,
+            t0 + 200
+        ),
+    ];
+    let replay_path = temp_file("shadow_mcum.jsonl", &lines.join("\n"));
+    let report = run_replay(TrackKind::Track03, &cfg, &replay_path, &SystemClock).unwrap();
+
+    let unset = super::format_replay_report_json(&report, None).unwrap();
+    assert!(
+        unset.get("m_cum_trials_applied").is_none(),
+        "unset ALEPH_MCUM_TRIALS must omit m_cum_trials_applied: {unset}"
+    );
+    assert_eq!(unset, serde_json::to_value(&report).unwrap());
+
+    let with_17 = super::format_replay_report_json(&report, Some(17)).unwrap();
+    assert_eq!(with_17["m_cum_trials_applied"], serde_json::json!(17));
+
+    fs::remove_file(replay_path).unwrap();
+}

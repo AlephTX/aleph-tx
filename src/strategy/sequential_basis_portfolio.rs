@@ -1,0 +1,300 @@
+use super::*;
+
+/// Optional portfolio-level admission and shared-budget gate evaluated before Leg 1 dispatch.
+#[derive(Clone, Copy)]
+pub(crate) struct SequentialEntryGate<'a> {
+    pub(crate) external_budget_ok: bool,
+    pub(crate) portfolio_entry_allow: Option<&'a dyn Fn(f64, f64, f64) -> bool>,
+}
+
+impl Default for SequentialEntryGate<'_> {
+    fn default() -> Self {
+        Self {
+            external_budget_ok: true,
+            portfolio_entry_allow: None,
+        }
+    }
+}
+
+impl SequentialBasisEngine {
+    pub(super) fn prepare_sequential_leg1_with_gate(
+        &mut self,
+        plan: SequentialLeg1Plan<'_>,
+        raw_edge_bp: f64,
+        req_edge_bp: f64,
+        gate: SequentialEntryGate<'_>,
+    ) -> SequentialAction {
+        let SequentialLeg1Plan {
+            now_ms,
+            mono_ns,
+            entropy_book,
+            lighter_book,
+            daily_loss,
+            is_entry,
+            is_exit,
+            direction_entropy_buy,
+            qty,
+            entropy_limit_px,
+            lighter_limit_px,
+            expected_edge_bps,
+        } = plan;
+        let _ = is_exit;
+        let first_leg = self.config.first_leg;
+        let first_leg_is_buy = match first_leg {
+            SequentialLeg::Entropy => direction_entropy_buy,
+            SequentialLeg::Lighter => !direction_entropy_buy,
+        };
+        let (raw_leg1_px, raw_leg2_px) = match first_leg {
+            SequentialLeg::Entropy => (entropy_limit_px, lighter_limit_px),
+            SequentialLeg::Lighter => (lighter_limit_px, entropy_limit_px),
+        };
+        let leg1_px = match self.quantize_leg_limit_price(first_leg, raw_leg1_px, first_leg_is_buy)
+        {
+            Ok(p) => p,
+            Err(_) => {
+                self.reconcile_core_idle_after_skip();
+                return SequentialAction::Hold {
+                    reason: "invalid_leg1_limit_px",
+                };
+            }
+        };
+        let leg2_px = match self.quantize_leg_limit_price(
+            first_leg.other(),
+            raw_leg2_px,
+            !first_leg_is_buy,
+        ) {
+            Ok(p) => p,
+            Err(_) => {
+                self.reconcile_core_idle_after_skip();
+                return SequentialAction::Hold {
+                    reason: "invalid_leg2_limit_px",
+                };
+            }
+        };
+
+        let mut q = match self.constraints.quantize_shared(qty) {
+            Ok(q) if q > Decimal::ZERO => q,
+            _ => {
+                self.reconcile_core_idle_after_skip();
+                return SequentialAction::Hold {
+                    reason: "qty_below_shared_step",
+                };
+            }
+        };
+
+        if is_entry
+            && let Some(depth_cfg) = self.config.track02_extensions.and_then(|e| e.l2_depth_clip)
+        {
+            let to_dl = |lvls: &[(Decimal, Decimal)]| -> Vec<DepthLevel> {
+                lvls.iter()
+                    .filter_map(|(p, s)| {
+                        Some(DepthLevel {
+                            price: p.to_f64()?,
+                            base_size: s.to_f64()?,
+                        })
+                    })
+                    .collect()
+            };
+            let e_lvls = to_dl(if direction_entropy_buy {
+                &entropy_book.asks
+            } else {
+                &entropy_book.bids
+            });
+            let l_lvls = to_dl(if !direction_entropy_buy {
+                &lighter_book.asks
+            } else {
+                &lighter_book.bids
+            });
+            let ref_px = leg1_px.max(leg2_px).to_f64().unwrap_or(0.0);
+            let desired_usd = q.to_f64().unwrap_or(0.0) * ref_px;
+            let capped_usd = cap_paired_clip_notional(depth_cfg, desired_usd, &e_lvls, &l_lvls);
+            if capped_usd + 1e-9 < desired_usd && ref_px > 0.0 {
+                self.counters.track02_depth_clipped_entries += 1;
+                let capped_dec =
+                    Decimal::from_f64_retain(capped_usd / ref_px).unwrap_or(Decimal::ZERO);
+                q = if capped_dec > Decimal::ZERO {
+                    self.constraints
+                        .quantize_shared(capped_dec)
+                        .unwrap_or(Decimal::ZERO)
+                } else {
+                    Decimal::ZERO
+                };
+                if q <= Decimal::ZERO {
+                    self.reconcile_core_idle_after_skip();
+                    return SequentialAction::Hold {
+                        reason: "l2_depth_clip_capped_zero",
+                    };
+                }
+            }
+        }
+
+        if is_entry {
+            if !self.check_residual_reserve_gate(
+                q,
+                leg1_px.max(leg2_px),
+                entropy_book,
+                lighter_book,
+            ) {
+                self.counters.residual_reserve_blocked_entries += 1;
+                self.reconcile_core_idle_after_skip();
+                return SequentialAction::Hold {
+                    reason: "residual_reserve_cap_exceeded",
+                };
+            }
+
+            if let Some(allow_fn) = gate.portfolio_entry_allow {
+                let cand_px = leg1_px.max(leg2_px).to_f64().unwrap_or(0.0);
+                let candidate_usd = q.to_f64().unwrap_or(f64::MAX) * cand_px;
+                if !allow_fn(candidate_usd, raw_edge_bp, req_edge_bp) {
+                    self.reconcile_core_idle_after_skip();
+                    return SequentialAction::Hold {
+                        reason: "portfolio_notional_blocked",
+                    };
+                }
+            }
+
+            let b1 = self.admit_budget_for(
+                first_leg,
+                now_ms,
+                OrderIntentClass::RiskIncreasingEntry,
+                LighterTxType::CreateOrder,
+            );
+            let b2 = self.admit_budget_for(
+                first_leg.other(),
+                now_ms,
+                OrderIntentClass::RiskIncreasingEntry,
+                LighterTxType::CreateOrder,
+            );
+            let budget_ok = gate.external_budget_ok && b1.is_allowed() && b2.is_allowed();
+
+            let e_mid = (entropy_book.bid_px + entropy_book.ask_px) * Decimal::new(5, 1);
+            let l_mid = (lighter_book.bid_px + lighter_book.ask_px) * Decimal::new(5, 1);
+            let cur_exp = self
+                .inv_entropy
+                .abs()
+                .max(self.inv_lighter.abs())
+                .to_f64()
+                .unwrap_or(f64::MAX)
+                * e_mid.max(l_mid).to_f64().unwrap_or(0.0);
+            let add_exp =
+                q.to_f64().unwrap_or(f64::MAX) * leg1_px.max(leg2_px).to_f64().unwrap_or(0.0);
+            let verdict = self.evaluate_risk_gate(
+                ExecutionIntentKind::RiskIncreasingEntry,
+                mono_ns,
+                cur_exp + add_exp,
+                daily_loss,
+                budget_ok,
+            );
+            if !verdict.is_allowed() {
+                if !budget_ok {
+                    self.counters.rate_limit_blocked_entries += 1;
+                } else {
+                    self.counters.pretrade_risk_blocked_entries += 1;
+                }
+                self.reconcile_core_idle_after_skip();
+                return SequentialAction::Hold {
+                    reason: match verdict {
+                        RiskVerdict::Blocked(
+                            crate::execution::risk_pipeline::RiskBlockReason::RateBudgetBlocked,
+                        ) => "rate_budget_blocked",
+                        _ => "pretrade_risk_blocked",
+                    },
+                };
+            }
+        } else {
+            let _ = self.evaluate_risk_gate(
+                ExecutionIntentKind::ReduceOnlyExit,
+                mono_ns,
+                0.0,
+                daily_loss,
+                true,
+            );
+        }
+
+        let (intent_id, client_id) = self.next_intent_and_client_id(first_leg);
+        let oms_side = if first_leg_is_buy {
+            OmsSide::Buy
+        } else {
+            OmsSide::Sell
+        };
+        let mut trace = LatencyTrace::new();
+        trace.set_source(SourceNs(
+            Self::book_for(first_leg, entropy_book, lighter_book)
+                .source_ms
+                .saturating_mul(1_000_000),
+        ));
+        trace.set_strategy_decision(mono_ns);
+
+        if self
+            .oms
+            .submit_create(OmsCreateRequest {
+                client_id: client_id.clone(),
+                venue_id: first_leg.venue_id(),
+                market_id: self.market_id_for(first_leg),
+                side: oms_side,
+                time_in_force: OmsTimeInForce::Ioc,
+                reduce_only: is_exit,
+                price: leg1_px,
+                qty: q,
+                trace,
+            })
+            .is_err()
+        {
+            self.reconcile_core_idle_after_skip();
+            return SequentialAction::Hold {
+                reason: "oms_submit_create_failed",
+            };
+        }
+
+        self.record_budget_dispatch_for(first_leg, now_ms, LighterTxType::CreateOrder);
+
+        let book1 = Self::book_for(first_leg, entropy_book, lighter_book);
+        let book2 = Self::book_for(first_leg.other(), entropy_book, lighter_book);
+        let decision_leg1_px = if first_leg_is_buy {
+            book1.ask_px
+        } else {
+            book1.bid_px
+        };
+        let decision_leg2_px = if !first_leg_is_buy {
+            book2.ask_px
+        } else {
+            book2.bid_px
+        };
+
+        self.state = SequentialState::Leg1InFlight(Leg1Pending {
+            intent_id: intent_id.clone(),
+            leg: first_leg,
+            client_id: client_id.clone(),
+            is_entry,
+            is_exit,
+            direction_entropy_buy,
+            first_leg_is_buy,
+            requested_qty: q,
+            limit_price: leg1_px,
+            paired_leg2_limit_px: leg2_px,
+            decision_leg1_px,
+            decision_leg2_px,
+            expected_edge_bps,
+            dispatched_at_ms: now_ms,
+        });
+
+        self.counters.leg1_dispatched += 1;
+        if is_entry {
+            self.counters.entries_emitted += 1;
+        } else {
+            self.counters.exits_emitted += 1;
+        }
+
+        SequentialAction::DispatchLeg1 {
+            intent_id,
+            leg: first_leg,
+            client_id,
+            is_buy: first_leg_is_buy,
+            qty: q,
+            limit_price: leg1_px,
+            is_entry,
+            is_exit,
+            reduce_only: is_exit,
+        }
+    }
+}

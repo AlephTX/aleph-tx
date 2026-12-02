@@ -1,38 +1,53 @@
 use super::*;
 use crate::strategy::sequential_basis::{
-    SequentialAction, SequentialBasisEngine, SequentialBooksInput, SequentialLeg,
-    SequentialLegConstraints, SequentialLegTerminalInput, SequentialState,
+    SequentialAction, SequentialBasisEngine, SequentialBooksInput, SequentialEntryGate,
+    SequentialLeg, SequentialLegConstraints, SequentialLegTerminalInput, SequentialState,
 };
 
-struct SameKernelSession<'a> {
-    cfg: &'a BasisReplayConfig,
-    clock: VirtualClock,
-    entropy_gw: SimVenueGateway<VirtualClock>,
-    lighter_gw: SimVenueGateway<VirtualClock>,
-    entropy_market_id: VenueMarketId,
-    lighter_market_id: VenueMarketId,
-    engine: SequentialBasisEngine,
-    daily_loss: DailyLossGuard,
-    depletion: Option<BookDepletionState>,
-    primary_feed: FeedDelayBuffer,
-    hedge_feed: FeedDelayBuffer,
-    pending_orders: Vec<SameKernelPendingOrder>,
-    inv_primary: Decimal,
-    inv_hedge: Decimal,
-    primary_cost: Decimal,
-    hedge_cost: Decimal,
-    ledger: ReplayCashLedger,
-    jitter_state: Option<u64>,
-    last_cancel_or_order_ms: Option<u64>,
-    fired_config_bursts: Vec<bool>,
-    dust: Decimal,
-    last_primary: Option<NormalizedLegBook>,
-    last_hedge: Option<NormalizedLegBook>,
-    st: SameKernelStats,
+pub(super) struct SameKernelSession<'a> {
+    pub(super) cfg: &'a BasisReplayConfig,
+    pub(super) clock: VirtualClock,
+    pub(super) entropy_gw: SimVenueGateway<VirtualClock>,
+    pub(super) lighter_gw: SimVenueGateway<VirtualClock>,
+    pub(super) entropy_market_id: VenueMarketId,
+    pub(super) lighter_market_id: VenueMarketId,
+    pub(super) engine: SequentialBasisEngine,
+    pub(super) daily_loss: DailyLossGuard,
+    pub(super) depletion: Option<BookDepletionState>,
+    pub(super) primary_feed: FeedDelayBuffer,
+    pub(super) hedge_feed: FeedDelayBuffer,
+    pub(super) primary_budget: Option<SharedBudgetHandle>,
+    pub(super) hedge_budget: Option<SharedBudgetHandle>,
+    pub(super) pending_orders: Vec<SameKernelPendingOrder>,
+    pub(super) pending_cancels: Vec<PendingCancel>,
+    pub(super) inv_primary: Decimal,
+    pub(super) inv_hedge: Decimal,
+    pub(super) primary_cost: Decimal,
+    pub(super) hedge_cost: Decimal,
+    pub(super) ledger: ReplayCashLedger,
+    pub(super) jitter_state: Option<u64>,
+    pub(super) last_cancel_or_order_ms: Option<u64>,
+    pub(super) fired_config_bursts: Vec<bool>,
+    pub(super) synthetic_rate_limit_until_ms: [u64; 2],
+    pub(super) dust: Decimal,
+    pub(super) last_primary: Option<NormalizedLegBook>,
+    pub(super) last_hedge: Option<NormalizedLegBook>,
+    pub(super) last_pm: f64,
+    pub(super) last_hm: f64,
+    pub(super) last_mid_eq_delta_usd: f64,
+    pub(super) st: SameKernelStats,
 }
 
 impl<'a> SameKernelSession<'a> {
     fn new(cfg: &'a BasisReplayConfig, sym_idx: usize) -> Result<Self> {
+        Self::new_with_budgets(cfg, None, sym_idx)
+    }
+
+    pub(super) fn new_with_budgets(
+        cfg: &'a BasisReplayConfig,
+        shared_hedge_budget: Option<SharedBudgetHandle>,
+        sym_idx: usize,
+    ) -> Result<Self> {
         let clock = VirtualClock::new(cfg.window.warmup_start_ms);
         let entropy_gw = SimVenueGateway::new(VenueId::HYPERLIQUID, clock.clone());
         let lighter_gw = SimVenueGateway::new(VenueId::LIGHTER_CORE, clock.clone());
@@ -65,6 +80,8 @@ impl<'a> SameKernelSession<'a> {
             .jitter_seed
             .map(|s| s ^ ((sym_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
         let burst_len = cfg.execution_latency.synthetic_rate_limit_bursts.len();
+        let (primary_budget, hedge_budget) =
+            same_kernel_portfolio::build_same_kernel_budgets(cfg, shared_hedge_budget)?;
         Ok(Self {
             cfg,
             clock,
@@ -80,7 +97,10 @@ impl<'a> SameKernelSession<'a> {
                 .then(BookDepletionState::default),
             primary_feed: FeedDelayBuffer::new(cfg.execution_latency.primary_feed_delay_ms),
             hedge_feed: FeedDelayBuffer::new(cfg.execution_latency.hedge_feed_delay_ms),
+            primary_budget,
+            hedge_budget,
             pending_orders: Vec::new(),
+            pending_cancels: Vec::new(),
             inv_primary: Decimal::ZERO,
             inv_hedge: Decimal::ZERO,
             primary_cost: Decimal::ZERO,
@@ -94,9 +114,13 @@ impl<'a> SameKernelSession<'a> {
             jitter_state,
             last_cancel_or_order_ms: None,
             fired_config_bursts: vec![false; burst_len],
+            synthetic_rate_limit_until_ms: [0, 0],
             dust,
             last_primary: None,
             last_hedge: None,
+            last_pm: 0.0,
+            last_hm: 0.0,
+            last_mid_eq_delta_usd: 0.0,
             st: SameKernelStats::default(),
         })
     }
@@ -140,6 +164,7 @@ impl<'a> SameKernelSession<'a> {
                 qty: req.qty,
             })?
             .order_id;
+        self.record_dispatch_budget(req.leg, frame.now_ms);
         self.last_cancel_or_order_ms = Some(frame.now_ms);
         let order = SameKernelPendingOrder {
             kind: req.kind,
@@ -217,6 +242,9 @@ impl<'a> SameKernelSession<'a> {
             }
             (filled, vwap, fee_usd, realized_usd)
         };
+        if filled < order.qty {
+            self.record_missed_cancel(now_ms, &order);
+        }
         if filled <= Decimal::ZERO && order.exec_at_ms > 0 {
             self.st.delayed_order_misses += 1;
         }
@@ -241,7 +269,7 @@ impl<'a> SameKernelSession<'a> {
             daily_loss: &self.daily_loss,
         };
         match order.kind {
-            SameKernelOrderKind::Leg1 => Ok(Some(self.engine.on_leg1_terminal(term_inp)?)),
+            SameKernelOrderKind::Leg1 { .. } => Ok(Some(self.engine.on_leg1_terminal(term_inp)?)),
             SameKernelOrderKind::Leg2 { is_entry, is_exit } => {
                 if filled > Decimal::ZERO {
                     if is_entry {
@@ -354,6 +382,8 @@ impl<'a> SameKernelSession<'a> {
                     if reason == "rate_budget_blocked" && !self.st.rate_limit_already_blocked_tick {
                         self.st.rate_limit_blocked_entries += 1;
                         self.st.rate_limit_already_blocked_tick = true;
+                    } else if reason == "portfolio_notional_blocked" {
+                        self.st.portfolio_notional_blocked_entries += 1;
                     }
                     break;
                 }
@@ -363,10 +393,11 @@ impl<'a> SameKernelSession<'a> {
                     is_buy,
                     qty,
                     limit_price,
+                    is_entry,
                     reduce_only,
                     ..
                 } => SameKernelSubmitReq {
-                    kind: SameKernelOrderKind::Leg1,
+                    kind: SameKernelOrderKind::Leg1 { is_entry },
                     leg,
                     client_id,
                     is_buy,
@@ -467,7 +498,11 @@ impl<'a> SameKernelSession<'a> {
         }
     }
 
-    fn step_frame(&mut self, frame: &BasisReplayFrame) -> Result<()> {
+    pub(super) fn step_frame_with_gate(
+        &mut self,
+        frame: &BasisReplayFrame,
+        portfolio_entry_allow: Option<&dyn Fn(PortfolioEntryCandidate) -> bool>,
+    ) -> Result<()> {
         let idx = self.st.frame_count;
         self.st.frame_count += 1;
         let now_ms = frame.now_ms;
@@ -486,23 +521,11 @@ impl<'a> SameKernelSession<'a> {
         self.clock.set_ms(now_ms);
         self.st.rate_limit_already_blocked_tick = false;
 
-        for (b_idx, burst) in self
-            .cfg
-            .execution_latency
-            .synthetic_rate_limit_bursts
-            .iter()
-            .enumerate()
-        {
+        for b_idx in 0..self.fired_config_bursts.len() {
+            let burst = self.cfg.execution_latency.synthetic_rate_limit_bursts[b_idx];
             if !self.fired_config_bursts[b_idx] && now_ms >= burst.trigger_at_ms {
                 self.fired_config_bursts[b_idx] = true;
-                let leg = match burst.leg {
-                    PairedLeg::Primary => SequentialLeg::Entropy,
-                    PairedLeg::Hedge => SequentialLeg::Lighter,
-                };
-                let _ =
-                    self.engine
-                        .budget_mut()
-                        .record_rate_limit(leg, now_ms, burst.retry_after_ms);
+                self.trigger_rate_limit(burst.leg, now_ms, burst.retry_after_ms);
             }
         }
         let (in_warmup, in_drain) = (
@@ -556,6 +579,7 @@ impl<'a> SameKernelSession<'a> {
             self.st.needs_reconcile = true;
         }
 
+        self.pending_cancels.retain(|pc| pc.ack_ms > now_ms);
         if !self.pending_orders.is_empty() {
             let drained = std::mem::take(&mut self.pending_orders);
             let mut still = Vec::with_capacity(drained.len());
@@ -646,7 +670,22 @@ impl<'a> SameKernelSession<'a> {
                 .set_entry_admission_enabled(!in_warmup && !in_drain && !cooldown_blocked);
             let prev_oracle_blocks = self.engine.core().counters.oracle_blocked_entries;
             self.clock.advance_ns(100_000);
-            let act = self.engine.on_books_with_context(
+            let gate_fn = portfolio_entry_allow.map(|allow_fn| {
+                move |candidate_usd: f64, raw_edge_bp: f64, req_edge_bp: f64| {
+                    allow_fn(PortfolioEntryCandidate {
+                        candidate_usd,
+                        raw_edge_bp,
+                        req_edge_bp,
+                    })
+                }
+            });
+            let gate = SequentialEntryGate {
+                external_budget_ok: self.admit_external_budget(now_ms),
+                portfolio_entry_allow: gate_fn
+                    .as_ref()
+                    .map(|f| f as &dyn Fn(f64, f64, f64) -> bool),
+            };
+            let act = self.engine.on_books_with_portfolio_gate(
                 SequentialBooksInput {
                     now_ms,
                     mono_ns: self.clock.now_monotonic_ns().0,
@@ -661,6 +700,7 @@ impl<'a> SameKernelSession<'a> {
                     realized_vol_bps_per_sqrt_s: frame.realized_vol_bps_per_sqrt_s,
                     ..BasisMarketContext::default()
                 },
+                gate,
             );
             if self.engine.core().counters.oracle_blocked_entries > prev_oracle_blocks {
                 self.st.oracle_blocked_ticks += 1;
@@ -692,62 +732,20 @@ impl<'a> SameKernelSession<'a> {
         let post_ntl = self.inv_primary.abs().to_f64().unwrap_or(0.0) * pm
             + self.inv_hedge.abs().to_f64().unwrap_or(0.0) * hm;
         self.st.peak_gross_notional_usd = self.st.peak_gross_notional_usd.max(post_ntl);
+        let p_mid_dec = (frame.primary.bid_px + frame.primary.ask_px) * Decimal::new(5, 1);
+        let h_mid_dec = (frame.hedge.bid_px + frame.hedge.ask_px) * Decimal::new(5, 1);
+        self.last_pm = pm;
+        self.last_hm = hm;
+        self.last_mid_eq_delta_usd = self.ledger.realized_pnl_usd - self.ledger.fees_usd
+            + ((p_mid_dec - self.primary_cost) * self.inv_primary)
+                .to_f64()
+                .unwrap_or(0.0)
+            + ((h_mid_dec - self.hedge_cost) * self.inv_hedge)
+                .to_f64()
+                .unwrap_or(0.0);
         self.last_primary = Some(frame.primary.clone());
         self.last_hedge = Some(frame.hedge.clone());
         Ok(())
-    }
-
-    fn finalize(mut self) -> Result<BasisReplayReport> {
-        let _ = self
-            .entropy_gw
-            .reconcile_open_orders(self.entropy_market_id)?;
-        let _ = self
-            .lighter_gw
-            .reconcile_open_orders(self.lighter_market_id)?;
-        build_basis_replay_report(FinalizeReportInput {
-            cfg: self.cfg,
-            frame_count: self.st.frame_count,
-            warmup_ticks: self.st.warmup_ticks,
-            eval_ticks: self.st.eval_ticks,
-            drain_ticks: self.st.drain_ticks,
-            first_eval_ms: self.st.first_eval_ms,
-            last_eval_ms: self.st.last_eval_ms,
-            max_eval_gap_ms: self.st.max_eval_gap_ms,
-            max_unplanned_residual_ms: self.st.max_unplanned_residual_ms,
-            peak_gross_notional_usd: self.st.peak_gross_notional_usd,
-            dust: self.dust,
-            inv_primary: self.inv_primary,
-            inv_hedge: self.inv_hedge,
-            primary_cost: self.primary_cost,
-            hedge_cost: self.hedge_cost,
-            ledger: &self.ledger,
-            daily_loss: &self.daily_loss,
-            depletion: self.depletion.as_mut(),
-            last_primary: self.last_primary.as_ref(),
-            last_hedge: self.last_hedge.as_ref(),
-            entries_filled: self.st.entries_filled,
-            exits_filled: self.st.exits_filled,
-            primary_adl_reduce_only_fills: self.st.primary_adl_reduce_only_fills,
-            hedge_residual_fills: self.st.hedge_residual_fills,
-            non_reduce_only_residual_orders: self.st.non_reduce_only_residual_orders,
-            adl_halt_count: self.st.adl_halt_count,
-            oracle_blocked_ticks: self.st.oracle_blocked_ticks,
-            rate_limit_blocked_entries: self.st.rate_limit_blocked_entries,
-            latency_blocked_entries: self.st.latency_blocked_entries,
-            delayed_order_misses: self.st.delayed_order_misses,
-            single_leg_orphans: self.engine.counters.orphan_events,
-            orphan_unwind_fills: self.st.orphan_unwind_fills,
-            orphan_unwind_pnl_usd: self.st.orphan_unwind_pnl_usd,
-            orphan_max_hold_ms: self.st.orphan_max_hold_ms,
-            cancel_in_flight_toxic_fills: 0,
-            residual_reserve_blocked_entries: self.engine.counters.residual_reserve_blocked_entries,
-            drain_flatten_fills: self.st.drain_flatten_fills,
-            toxicity_blocked_entries: self.engine.counters.toxicity_blocked_entries,
-            track02_depth_clipped_entries: self.engine.counters.track02_depth_clipped_entries,
-            track02_hybrid_hedge_plans: self.engine.counters.track02_hybrid_hedge_plans,
-            track02_carry_holds: self.engine.counters.track02_carry_holds,
-            track02_carry_urgent_flattens: self.engine.counters.track02_carry_urgent_flattens,
-        })
     }
 }
 
@@ -760,7 +758,7 @@ pub fn run_same_kernel_basis_replay(
     ensure!(!frames.is_empty(), "basis replay frames must not be empty");
     let mut session = SameKernelSession::new(cfg, 0)?;
     for frame in frames {
-        session.step_frame(frame)?;
+        session.step_frame_with_gate(frame, None)?;
     }
-    session.finalize()
+    session.finalize_with_portfolio_stats().map(|(rep, _)| rep)
 }

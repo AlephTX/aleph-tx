@@ -2,7 +2,10 @@ use super::budget::{
     HlSubmitOutcomeAdapter, SubmitBudgetUpdate, is_arcus_rate_limit, is_hl_rate_limit,
     update_multi_bucket_submit_budget,
 };
-use super::live_exec::{DispatchLoopStep, ShutdownSignalProbe, admit_or_shutdown};
+use super::live_exec::{
+    DispatchLoopStep, ShutdownSignalProbe, XyzTypestateOrder, admit_or_shutdown,
+    reserve_and_journal_xyz_intent,
+};
 use super::live_exec_pair::{PairFinishParams, PairOrderMeta, finish_pair_is_and_halt};
 use super::live_reconcile::{
     FinalizeIntentParams, LiveMutableState, LiveStaticCtx, finalize_reconciled_intent,
@@ -12,6 +15,7 @@ use super::venues::{BudgetVenue, Valuation};
 use crate::exchanges::arcus::{LimitOrder, Side as ArcusSide, TimeInForce as ArcusTif};
 use crate::exchanges::hyperliquid::{OrderAction, OrderWire, PerpOrder, TimeInForce as HlTif};
 use crate::order_budget::LinkedLimitWeightPair;
+use crate::runtime::live_dispatch::dispatch_journaled_with_transport_async;
 use crate::strategy::arcus_xyz_basis::{
     ArcusLegIntent, ArcusSubmitOutcome, BasisJournalEvent, HlLegIntent,
     ImplementationShortfallInput, ImplementationShortfallRecord, SequentialLeg2Decision,
@@ -19,7 +23,8 @@ use crate::strategy::arcus_xyz_basis::{
     quantize_hl_base_qty,
 };
 use crate::strategy::oneleg::BasisVenue;
-use aleph_domain::Clock;
+use aleph_domain::{Clock, LatencyTrace, VenueId, VenueMarketId};
+use aleph_exec::ExecutionIntentKind;
 use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -88,16 +93,48 @@ pub(crate) async fn execute_sequential_arcus_first(
         sent_at_us: sent_at_ms.saturating_mul(1_000),
         prev_inv_arc: state.engine.inv_arc(),
     };
-    ctx.journal.append(&BasisJournalEvent::IntentOpen {
-        intent_id: m.intent_id.clone(),
-        kind: m.kind.into(),
-        arcus_client_id: Some(m.arc_cid.clone()),
-        hl_cloid: None,
-        qty: m.q,
-        journal_ms: sent_at_ms,
-    })?;
+    let journaled = reserve_and_journal_xyz_intent(
+        ctx,
+        state,
+        XyzTypestateOrder {
+            client_id: m.arc_cid.clone(),
+            venue_id: VenueId::ARCUS,
+            market_id: VenueMarketId(u32::from(ctx.handles.arc_market.market_id)),
+            is_buy: m.direction_arcus_buy,
+            reduce_only: m.reduce_only,
+            limit_price: m.arc_px,
+            qty: m.q,
+            tick_size: ctx.handles.arc_market.tick_size,
+            lot_size: ctx.handles.arc_market.step_size,
+            intent_kind: if m.reduce_only {
+                ExecutionIntentKind::ReduceOnlyExit
+            } else {
+                ExecutionIntentKind::RiskIncreasingEntry
+            },
+            projected_exposure_usd: ((state
+                .engine
+                .inv_arc()
+                .abs()
+                .max(state.engine.inv_xyz().abs())
+                + m.q)
+                .to_f64()
+                .unwrap_or(0.0)
+                * m.arc_px.max(m.arc_touch).to_f64().unwrap_or(0.0))
+            .min(state.dynamic_max_notional_usd.max(0.0)),
+            open_event: BasisJournalEvent::IntentOpen {
+                intent_id: m.intent_id.clone(),
+                kind: m.kind.into(),
+                arcus_client_id: Some(m.arc_cid.clone()),
+                hl_cloid: None,
+                qty: m.q,
+                journal_ms: sent_at_ms,
+            },
+            sent_at_ms,
+        },
+    )?;
     if let Some(step) = admit_or_shutdown(ctx, state, v, &m.intent_id, m.reduce_only, probe).await?
     {
+        let _ = journaled.rollback("admit_or_shutdown");
         drop(arc_prepared);
         return Ok(step);
     }
@@ -105,7 +142,28 @@ pub(crate) async fn execute_sequential_arcus_first(
         .order_budget
         .record_linked_dispatch(sent_at_ms, &[LinkedLimitWeightPair::unit("arcus")]);
     let exec_started_ns = ctx.clock.now_monotonic_ns().0;
-    let arc_res = ctx.handles.arc_trading.submit_limit(arc_prepared).await;
+    let mut trace = LatencyTrace::new();
+    trace.set_strategy_decision(decision_mono);
+    trace.set_risk_admitted(decision_mono);
+    trace.set_signed(signed_mono);
+    trace.set_wire_sent(signed_mono);
+    let (dispatched, arc_res) = match dispatch_journaled_with_transport_async(
+        journaled,
+        Some(ctx.gateway),
+        &mut trace,
+        ctx.clock,
+        async {
+            Ok::<_, std::convert::Infallible>(
+                ctx.handles.arc_trading.submit_limit(arc_prepared).await,
+            )
+        },
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err((_cancelled, never)) => match never {},
+    };
+    let _ = dispatched.release_terminal("seq_arc_leg1_terminal");
     let ack_mono = ctx.clock.now_monotonic_ns();
     record_gateway_latency(ctx, decision_mono, signed_mono, ack_mono);
     let leg1_ms = ack_mono.0.saturating_sub(exec_started_ns) as f64 / 1_000_000.0;
@@ -396,16 +454,48 @@ pub(crate) async fn execute_sequential_hl_first(
         sent_at_ms,
         prev_inv_xyz: state.engine.inv_xyz(),
     };
-    ctx.journal.append(&BasisJournalEvent::IntentOpen {
-        intent_id: m.intent_id.clone(),
-        kind: m.kind.into(),
-        arcus_client_id: None,
-        hl_cloid: Some(m.hl_cloid.clone()),
-        qty: m.q,
-        journal_ms: sent_at_ms,
-    })?;
+    let journaled = reserve_and_journal_xyz_intent(
+        ctx,
+        state,
+        XyzTypestateOrder {
+            client_id: m.hl_cloid.clone(),
+            venue_id: VenueId::HYPERLIQUID,
+            market_id: VenueMarketId(ctx.handles.hl_market.asset_id),
+            is_buy: !m.direction_arcus_buy,
+            reduce_only: m.reduce_only,
+            limit_price: hl_order.limit_price,
+            qty: m.q,
+            tick_size: Decimal::new(1, 6),
+            lot_size: Decimal::new(1, ctx.handles.hl_market.asset.sz_decimals),
+            intent_kind: if m.reduce_only {
+                ExecutionIntentKind::ReduceOnlyExit
+            } else {
+                ExecutionIntentKind::RiskIncreasingEntry
+            },
+            projected_exposure_usd: ((state
+                .engine
+                .inv_arc()
+                .abs()
+                .max(state.engine.inv_xyz().abs())
+                + m.q)
+                .to_f64()
+                .unwrap_or(0.0)
+                * hl_order.limit_price.max(m.hl_touch).to_f64().unwrap_or(0.0))
+            .min(state.dynamic_max_notional_usd.max(0.0)),
+            open_event: BasisJournalEvent::IntentOpen {
+                intent_id: m.intent_id.clone(),
+                kind: m.kind.into(),
+                arcus_client_id: None,
+                hl_cloid: Some(m.hl_cloid.clone()),
+                qty: m.q,
+                journal_ms: sent_at_ms,
+            },
+            sent_at_ms,
+        },
+    )?;
     if let Some(step) = admit_or_shutdown(ctx, state, v, &m.intent_id, m.reduce_only, probe).await?
     {
+        let _ = journaled.rollback("admit_or_shutdown");
         drop(hl_prepared);
         return Ok(step);
     }
@@ -413,7 +503,24 @@ pub(crate) async fn execute_sequential_hl_first(
         .order_budget
         .record_linked_dispatch(sent_at_ms, &[LinkedLimitWeightPair::unit("hl")]);
     let exec_started_ns = ctx.clock.now_monotonic_ns().0;
-    let hl_res = hl_prepared.send().await;
+    let mut trace = LatencyTrace::new();
+    trace.set_strategy_decision(decision_mono);
+    trace.set_risk_admitted(decision_mono);
+    trace.set_signed(signed_mono);
+    trace.set_wire_sent(signed_mono);
+    let (dispatched, hl_res) = match dispatch_journaled_with_transport_async(
+        journaled,
+        Some(ctx.gateway),
+        &mut trace,
+        ctx.clock,
+        async { Ok::<_, std::convert::Infallible>(hl_prepared.send().await) },
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err((_cancelled, never)) => match never {},
+    };
+    let _ = dispatched.release_terminal("seq_hl_leg1_terminal");
     let ack_mono = ctx.clock.now_monotonic_ns();
     record_gateway_latency(ctx, decision_mono, signed_mono, ack_mono);
     let leg1_ms = ack_mono.0.saturating_sub(exec_started_ns) as f64 / 1_000_000.0;

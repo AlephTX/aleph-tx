@@ -12,15 +12,21 @@ use crate::exchanges::lighter::trading::LighterTrading;
 use crate::execution::journal::{ExecutionJournal, ExecutionJournalRecord};
 use crate::execution::types::JournalNs;
 use crate::order_budget::{SharedPortfolioGrossLedger, looks_like_rate_limit_error};
+use crate::runtime::live_dispatch::{
+    RelativeMonotonicClock, TypestateDraftParams, build_and_reserve_intent, decimal_to_price_ticks,
+    decimal_to_size_lots, dispatch_journaled_with_transport_async, sanitize_slippage_bps,
+};
 use crate::runtime::live_gateway::LiveVenueGateway;
 use crate::strategy::basis_core::NormalizedLegBook;
 use crate::strategy::sequential_basis::{
     EntropyLighterConfig, SequentialBasisEngine, SequentialLeg,
 };
 use aleph_domain::{Clock, LatencyStage, LatencyTrace, SystemClock};
-use anyhow::{Context, Result};
+use aleph_exec::{ExecutionIntentKind, ExposureReservationLedger, OmsSide, OmsTimeInForce};
+use anyhow::{Context, Result, bail};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+use std::sync::Arc;
 
 pub(crate) struct LiveExecCtx<'a> {
     pub(crate) handles: &'a LiveHandles,
@@ -28,6 +34,8 @@ pub(crate) struct LiveExecCtx<'a> {
     pub(crate) journal: &'a mut ExecutionJournal,
     pub(crate) engine: &'a mut SequentialBasisEngine,
     pub(crate) gateway: &'a LiveVenueGateway<SystemClock>,
+    pub(crate) exposure_ledger: &'a Arc<ExposureReservationLedger>,
+    pub(crate) started_mono_ns: u64,
     pub(crate) clock: &'a SystemClock,
 }
 
@@ -38,6 +46,7 @@ pub(crate) struct LiveLegOrder<'a> {
     pub(crate) qty: Decimal,
     pub(crate) limit_price: Decimal,
     pub(crate) reduce_only: bool,
+    pub(crate) intent_kind: ExecutionIntentKind,
     pub(crate) now_ms: u64,
 }
 
@@ -263,6 +272,7 @@ pub(crate) async fn cancel_and_flatten_live(
                         qty: q,
                         limit_price: px,
                         reduce_only: true,
+                        intent_kind: ExecutionIntentKind::ReduceOnlyExit,
                         now_ms: ctx.clock.now_unix_ms(),
                     };
                     match execute_live_leg(ctx, &leg_order).await {
@@ -344,45 +354,121 @@ pub(crate) async fn execute_live_leg(
     order_req: &LiveLegOrder<'_>,
 ) -> Result<(Decimal, Decimal, Option<String>, String)> {
     let mut trace = LatencyTrace::new();
-    trace.set_strategy_decision(ctx.clock.now_monotonic_ns());
-    trace.set_risk_admitted(ctx.clock.now_monotonic_ns());
+    let rel_clock = RelativeMonotonicClock::new(ctx.clock, ctx.started_mono_ns);
+    let now_mono = ctx.clock.now_monotonic_ns();
+    trace.set_strategy_decision(now_mono);
+    trace.set_risk_admitted(now_mono);
 
-    let market_id = match order_req.leg {
-        SequentialLeg::Entropy => ctx.handles.hl_market.asset_id,
-        SequentialLeg::Lighter => u32::try_from(ctx.handles.cfg.lighter_market_id)?,
+    let (market_id, tick_size, lot_size) = match order_req.leg {
+        SequentialLeg::Entropy => (
+            ctx.handles.hl_market.asset_id,
+            Decimal::new(1, 6),
+            ctx.handles.constraints.entropy_step_size(),
+        ),
+        SequentialLeg::Lighter => (
+            u32::try_from(ctx.handles.cfg.lighter_market_id)?,
+            ctx.handles.constraints.lighter_tick_size(),
+            ctx.handles.constraints.lighter_step_size(),
+        ),
     };
-    ctx.journal
-        .append(&ExecutionJournalRecord::IntentPendingCreate {
+    let price_ticks = decimal_to_price_ticks(order_req.limit_price, tick_size, order_req.is_buy)?;
+    let lots = decimal_to_size_lots(order_req.qty, lot_size)?;
+    let slippage_bps = sanitize_slippage_bps(ctx.engine.config().slippage_bps);
+    let cur_exp = ctx
+        .engine
+        .inv_entropy()
+        .abs()
+        .max(ctx.engine.inv_lighter().abs())
+        .to_f64()
+        .unwrap_or(0.0)
+        * order_req.limit_price.to_f64().unwrap_or(0.0);
+    let add_exp =
+        order_req.qty.to_f64().unwrap_or(0.0) * order_req.limit_price.to_f64().unwrap_or(0.0);
+    let reserved = build_and_reserve_intent(
+        TypestateDraftParams {
             client_id: order_req.client_id.to_owned(),
-            venue: order_req.leg.as_str().to_owned(),
-            market_id,
-            side: if order_req.is_buy { "buy" } else { "sell" }.to_owned(),
-            qty: order_req.qty.to_string(),
-            price: order_req.limit_price.to_string(),
-            journal_ns: JournalNs(ctx.clock.now_unix_ns()),
-            kind: Some(
-                if order_req.reduce_only {
-                    "reduce_only_ioc"
-                } else {
-                    "sequential_ioc"
-                }
-                .to_owned(),
-            ),
-        })?;
+            venue_id: order_req.leg.venue_id(),
+            market_id: aleph_domain::VenueMarketId(market_id),
+            side: if order_req.is_buy {
+                OmsSide::Buy
+            } else {
+                OmsSide::Sell
+            },
+            time_in_force: OmsTimeInForce::Ioc,
+            reduce_only: order_req.reduce_only,
+            price_ticks,
+            lots,
+            tick_size,
+            lot_size,
+            slippage_bps,
+            intent_kind: order_req.intent_kind,
+            projected_exposure_usd: cur_exp + add_exp,
+            daily_loss_breached: false,
+            dms_valid: true,
+            rate_budget_allowed: true,
+            trace,
+        },
+        ctx.engine.risk_pipeline_mut(),
+        ctx.exposure_ledger,
+        &rel_clock,
+    )
+    .map_err(|(cancelled, reason)| {
+        anyhow::anyhow!(
+            "typestate pre-trade risk blocked {}: {reason:?}",
+            cancelled.client_id
+        )
+    })?;
 
-    let result = match order_req.leg {
-        SequentialLeg::Entropy => execute_entropy_leg(ctx, order_req, &mut trace).await,
-        SequentialLeg::Lighter => execute_lighter_leg(ctx, order_req, &mut trace).await,
+    let kind_label = if order_req.reduce_only {
+        "reduce_only_ioc"
+    } else {
+        "sequential_ioc"
     };
-    trace.set_venue_ack(ctx.clock.now_monotonic_ns());
-    if trace.get(LatencyStage::Signed) == 0 {
-        trace.set_signed(ctx.clock.now_monotonic_ns());
+    let journaled = reserved
+        .journal_with_kind(
+            ctx.journal,
+            order_req.leg.as_str(),
+            JournalNs(ctx.clock.now_unix_ns()),
+            Some(kind_label),
+        )
+        .map_err(|(_cancelled, err)| err)?;
+
+    let gateway = ctx.gateway;
+    let clock = ctx.clock;
+    let mut exec_trace = trace;
+    let mut leg_trace = exec_trace;
+    let leg_fut = async {
+        let res = match order_req.leg {
+            SequentialLeg::Entropy => execute_entropy_leg(ctx, order_req, &mut leg_trace).await,
+            SequentialLeg::Lighter => execute_lighter_leg(ctx, order_req, &mut leg_trace).await,
+        };
+        if leg_trace.get(LatencyStage::Signed) == 0 {
+            leg_trace.set_signed(ctx.clock.now_monotonic_ns());
+        }
+        if leg_trace.get(LatencyStage::WireSent) == 0 {
+            leg_trace.set_wire_sent(ctx.clock.now_monotonic_ns());
+        }
+        res
+    };
+    let dispatch_res = dispatch_journaled_with_transport_async(
+        journaled,
+        Some(gateway),
+        &mut exec_trace,
+        clock,
+        leg_fut,
+    )
+    .await;
+
+    match dispatch_res {
+        Ok((dispatched, val)) => {
+            let _ = dispatched.release_terminal("live_leg_terminal");
+            Ok(val)
+        }
+        Err((cancelled, err)) => {
+            let _ = cancelled;
+            bail!(err)
+        }
     }
-    if trace.get(LatencyStage::WireSent) == 0 {
-        trace.set_wire_sent(ctx.clock.now_monotonic_ns());
-    }
-    ctx.gateway.record_stage_trace(&trace);
-    result
 }
 
 async fn execute_entropy_leg(

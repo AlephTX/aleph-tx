@@ -15,6 +15,10 @@ use crate::order_budget::{
     ARCUS_IP_WEIGHT_POSITIONS, IpReadBucketGuard, LighterStandardBudget, OrderIntentClass,
     arcus_open_orders_post_flight_weight,
 };
+use crate::runtime::live_dispatch::{
+    decimal_to_price_ticks, decimal_to_size_lots, price_ticks_to_decimal, sanitize_slippage_bps,
+    size_lots_to_decimal,
+};
 use crate::runtime::live_gateway::LiveVenueGateway;
 use crate::strategy::arcus_rh_turnover::{
     ArcusMakerOms, ArcusRhTurnoverConfig, ArcusRhTurnoverEngine, HedgeDispatch, OrderSide,
@@ -22,6 +26,8 @@ use crate::strategy::arcus_rh_turnover::{
 };
 use aleph_domain::{Clock, LatencyTrace};
 use anyhow::{Context, Result, bail, ensure};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -387,10 +393,26 @@ pub(crate) async fn verify_rh_hedge_fill<C: Clock + 'static>(
     trace.set_risk_admitted(t_decide);
     trace.set_signed(t_decide);
     trace.set_wire_sent(clock.now_monotonic_ns());
+    let tick_dec = Decimal::from_f64_retain(ctx.cfg.tick_size).unwrap_or(Decimal::new(1, 2));
+    let lot_dec = Decimal::from_f64_retain(ctx.cfg.lot_size).unwrap_or(Decimal::new(1, 3));
+    let px_dec = Decimal::from_f64_retain(spec.px).unwrap_or(Decimal::ZERO);
+    let qty_dec = Decimal::from_f64_retain(spec.qty).unwrap_or(Decimal::ZERO);
+    let _slip_bps = sanitize_slippage_bps(ctx.cfg.hedge_slippage_bps);
+    let (eff_qty, eff_px) = match (
+        decimal_to_size_lots(qty_dec, lot_dec).and_then(|l| size_lots_to_decimal(l, lot_dec)),
+        decimal_to_price_ticks(px_dec, tick_dec, spec.dispatch.side == OrderSide::Buy)
+            .and_then(|t| price_ticks_to_decimal(t, tick_dec)),
+    ) {
+        (Ok(q), Ok(p)) => (
+            q.to_f64().unwrap_or(spec.qty),
+            p.to_f64().unwrap_or(spec.px),
+        ),
+        _ => (spec.qty, spec.px),
+    };
     ctx.rh_budget.record_dispatch(clock.now_unix_ms(), 1);
     let place_res = ctx
         .api
-        .rh_place_ioc_hedge(spec.dispatch.side, spec.qty, spec.px)
+        .rh_place_ioc_hedge(spec.dispatch.side, eff_qty, eff_px)
         .await;
     trace.set_venue_ack(clock.now_monotonic_ns());
     if let Some(gw) = ctx.gateway {

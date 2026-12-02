@@ -18,6 +18,7 @@ use crate::order_budget::SharedPortfolioGrossLedger;
 use crate::runtime::app_harness::{
     ProcessLockGuard, ShutdownLatch, lock_current_memory, pin_current_thread_core,
 };
+use crate::runtime::live_dispatch::default_live_exposure_ledger;
 use crate::runtime::live_gateway::{LiveGatewayBackend, LiveGatewayOp, LiveVenueGateway};
 use crate::strategy::basis_core::BasisMarketContext;
 use crate::strategy::sequential_basis::{
@@ -26,7 +27,7 @@ use crate::strategy::sequential_basis::{
 };
 use crate::transport::http_rest::RestOutcome;
 use aleph_domain::{Clock, SystemClock, VenueId, VenueMarketId};
-use aleph_exec::{GatewayError, ReconcileSnapshot};
+use aleph_exec::{ExecutionIntentKind, GatewayError, ReconcileSnapshot};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
@@ -147,6 +148,7 @@ pub async fn run_canary_live(
 
     let latch = ShutdownLatch::new();
     let _sig_task = latch.install_signal_handlers()?;
+    let exposure_ledger = default_live_exposure_ledger();
 
     let mut exec_ctx = LiveExecCtx {
         handles: &handles,
@@ -154,6 +156,8 @@ pub async fn run_canary_live(
         journal: &mut journal,
         engine: &mut engine,
         gateway: &gateway,
+        exposure_ledger: &exposure_ledger,
+        started_mono_ns,
         clock,
     };
 
@@ -350,6 +354,11 @@ pub async fn run_canary_live(
                         qty,
                         limit_price,
                         reduce_only,
+                        intent_kind: if reduce_only {
+                            ExecutionIntentKind::ReduceOnlyExit
+                        } else {
+                            ExecutionIntentKind::EmergencyHedge
+                        },
                         now_ms,
                     };
                     let (filled, _, _, _) = execute_live_leg(&mut exec_ctx, &req).await?;
@@ -433,6 +442,13 @@ pub async fn run_canary_live(
                             qty,
                             limit_price,
                             reduce_only,
+                            intent_kind: if reduce_only {
+                                ExecutionIntentKind::ReduceOnlyExit
+                            } else if is_orphan {
+                                ExecutionIntentKind::EmergencyHedge
+                            } else {
+                                ExecutionIntentKind::RiskIncreasingEntry
+                            },
                             now_ms: eval_now_ms,
                         };
                         let (filled_qty, avg_px, oid_opt, status_lbl) =
@@ -489,6 +505,11 @@ pub async fn run_canary_live(
                                 qty: qty2,
                                 limit_price: px2,
                                 reduce_only: ro2,
+                                intent_kind: if ro2 {
+                                    ExecutionIntentKind::ReduceOnlyExit
+                                } else {
+                                    ExecutionIntentKind::EmergencyHedge
+                                },
                                 now_ms: clock.now_unix_ms(),
                             };
                             let (f2, p2, oid2, st2) =
@@ -544,6 +565,11 @@ pub async fn run_canary_live(
                                     qty: uw_qty,
                                     limit_price: uw_px,
                                     reduce_only: uw_ro,
+                                    intent_kind: if uw_ro {
+                                        ExecutionIntentKind::ReduceOnlyExit
+                                    } else {
+                                        ExecutionIntentKind::EmergencyHedge
+                                    },
                                     now_ms: clock.now_unix_ms(),
                                 };
                                 let (uw_filled, uw_avg_px, uw_oid, uw_status) =

@@ -1,18 +1,25 @@
 use aleph_tx::strategy::basis_core::{
     BasisCoreConfig, BasisLegConstraints, BasisSessionBandParams, BasisSessionBandsConfig,
-    NormalizedLegBook, ResidualRecoveryPolicy, session_regime_at,
+    FundingClockSample, NormalizedLegBook, ResidualRecoveryPolicy, session_regime_at,
 };
 use aleph_tx::strategy::basis_replay::{
     AdlShockEvent, BasisReplayConfig, BasisReplayFrame, BasisReplayReport,
-    LighterStandardLegBudgetConfig, OrphanUnwindConfig, PortfolioReplayManifest,
-    PortfolioSymbolSpec, ReplayExecutionLatencyConfig, ReplayExecutionMode, ReplayLegBudgetConfig,
-    SyntheticRateLimitBurst, run_continuous_basis_replay, run_portfolio_basis_replay,
-    run_same_kernel_basis_replay, run_track02_same_event_parity,
+    LighterStandardLegBudgetConfig, OrphanUnwindConfig, PortfolioBasisReplayReport,
+    PortfolioQuotaPriorityConfig, PortfolioReplayManifest, PortfolioSymbolSpec,
+    ReplayExecutionLatencyConfig, ReplayExecutionMode, ReplayLegBudgetConfig,
+    SyntheticRateLimitBurst, run_basis_tape_file, run_basis_tape_file_legacy,
+    run_continuous_basis_replay, run_portfolio_basis_manifest_file,
+    run_portfolio_basis_manifest_file_legacy, run_portfolio_basis_replay,
+    run_same_kernel_basis_replay, run_same_kernel_portfolio_basis_replay,
+    run_track02_same_event_parity,
 };
 use aleph_tx::strategy::kalman_basis::SessionRegime;
 use aleph_tx::strategy::pipeline_driver::ReplayWindowSpec;
 use aleph_tx::strategy::tail_risk::{AdlDeltaBreakerConfig, PairedLeg};
-use aleph_tx::strategy::track02_allocator::EdgePerQuotaConfig;
+use aleph_tx::strategy::track02_allocator::{
+    EdgePerQuotaConfig, FundingCarryExitConfig, HybridHedgePlanner, L2DepthClipConfig,
+    Track02ExtensionsConfig,
+};
 use rust_decimal::Decimal;
 
 fn dec(s: &str) -> Decimal {
@@ -619,4 +626,672 @@ fn portfolio_quota_ignores_another_symbols_stale_quote() {
     let stale = run(2_200);
     assert_eq!(stale.track02_allocator_blocked_entries, 0);
     assert_eq!(stale.symbols[1].report.entries_filled, 1);
+}
+
+fn perp_ndjson_line(
+    now_ms: u64,
+    symbol: &str,
+    p_bid: (&str, &str),
+    p_ask: (&str, &str),
+    h_bid: (&str, &str),
+    h_ask: (&str, &str),
+) -> String {
+    serde_json::json!({
+        "now_ms": now_ms,
+        "reference": { "price": "100", "timestamp_ms": now_ms, "mode": "live_external" },
+        "equity_session": null,
+        "legs": [
+            {
+                "book": {
+                    "market": format!("io:{symbol}"),
+                    "timestamp_ms": now_ms,
+                    "tradable": true,
+                    "bids": [{ "price": p_bid.0, "contracts": p_bid.1 }],
+                    "asks": [{ "price": p_ask.0, "contracts": p_ask.1 }],
+                    "available_notional": "1000"
+                },
+                "oracle": { "price": "100", "timestamp_ms": now_ms, "mode": "live_external" }
+            },
+            {
+                "book": {
+                    "market": symbol,
+                    "timestamp_ms": now_ms,
+                    "tradable": true,
+                    "bids": [{ "price": h_bid.0, "contracts": h_bid.1 }],
+                    "asks": [{ "price": h_ask.0, "contracts": h_ask.1 }],
+                    "available_notional": "1000"
+                },
+                "oracle": { "price": "100", "timestamp_ms": now_ms, "mode": "live_external" }
+            }
+        ]
+    })
+    .to_string()
+}
+
+fn assert_portfolio_parity(
+    label: &str,
+    leg_rep: &PortfolioBasisReplayReport,
+    sk_rep: &PortfolioBasisReplayReport,
+) {
+    assert_eq!(
+        leg_rep.symbol_count, sk_rep.symbol_count,
+        "{label}: symbol_count"
+    );
+    assert_eq!(
+        leg_rep.total_entries_filled, sk_rep.total_entries_filled,
+        "{label}: total_entries_filled"
+    );
+    assert_eq!(
+        leg_rep.total_exits_filled, sk_rep.total_exits_filled,
+        "{label}: total_exits_filled"
+    );
+    assert_eq!(
+        leg_rep.total_orphan_unwind_fills, sk_rep.total_orphan_unwind_fills,
+        "{label}: total_orphan_unwind_fills\nLEG={leg_rep:#?}\nSK={sk_rep:#?}"
+    );
+    assert_eq!(
+        leg_rep.total_rate_limit_blocked_entries, sk_rep.total_rate_limit_blocked_entries,
+        "{label}: total_rate_limit_blocked_entries"
+    );
+    assert_eq!(
+        leg_rep.total_portfolio_notional_blocked_entries,
+        sk_rep.total_portfolio_notional_blocked_entries,
+        "{label}: total_portfolio_notional_blocked_entries"
+    );
+    assert_eq!(
+        leg_rep.track02_allocator_blocked_entries, sk_rep.track02_allocator_blocked_entries,
+        "{label}: track02_allocator_blocked_entries"
+    );
+    assert!(
+        (leg_rep.portfolio_realized_pnl_usd - sk_rep.portfolio_realized_pnl_usd).abs() < 1e-6,
+        "{label}: realized_pnl leg={} sk={}",
+        leg_rep.portfolio_realized_pnl_usd,
+        sk_rep.portfolio_realized_pnl_usd
+    );
+    assert!(
+        (leg_rep.portfolio_fees_usd - sk_rep.portfolio_fees_usd).abs() < 1e-6,
+        "{label}: fees leg={} sk={}",
+        leg_rep.portfolio_fees_usd,
+        sk_rep.portfolio_fees_usd
+    );
+    assert!(
+        (leg_rep.portfolio_net_cash_usd - sk_rep.portfolio_net_cash_usd).abs() < 1e-6,
+        "{label}: net_cash leg={} sk={}",
+        leg_rep.portfolio_net_cash_usd,
+        sk_rep.portfolio_net_cash_usd
+    );
+    assert!(
+        (leg_rep.portfolio_terminal_net_equity_delta_usd
+            - sk_rep.portfolio_terminal_net_equity_delta_usd)
+            .abs()
+            < 1e-6,
+        "{label}: terminal_net_equity_delta leg={} sk={}",
+        leg_rep.portfolio_terminal_net_equity_delta_usd,
+        sk_rep.portfolio_terminal_net_equity_delta_usd
+    );
+    assert!(
+        (leg_rep.portfolio_traded_notional_usd - sk_rep.portfolio_traded_notional_usd).abs() < 1e-6,
+        "{label}: traded_notional leg={} sk={}",
+        leg_rep.portfolio_traded_notional_usd,
+        sk_rep.portfolio_traded_notional_usd
+    );
+    for (l, s) in leg_rep.symbols.iter().zip(sk_rep.symbols.iter()) {
+        assert_eq!(l.symbol, s.symbol);
+        assert_eq!(
+            l.portfolio_notional_blocked_entries,
+            s.portfolio_notional_blocked_entries
+        );
+        assert_eq!(
+            l.report.track02_depth_clipped_entries,
+            s.report.track02_depth_clipped_entries
+        );
+        assert_golden_parity(&format!("{label}:{}", l.symbol), &l.report, &s.report);
+    }
+}
+
+fn build_portfolio_parity_fixture(
+    dir: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let window = ReplayWindowSpec {
+        warmup_start_ms: 1_000,
+        eval_start_ms: 2_000,
+        eval_end_ms: 19_000,
+        drain_end_ms: 20_000,
+    };
+    let mut cfg_a = base_cfg(window);
+    cfg_a.core.persist_ms = 0;
+    cfg_a.core.clip_usd = 80.0;
+    cfg_a.core.max_order_usd = 80.0;
+    cfg_a.core.max_notional_usd = 80.0;
+    cfg_a.core.max_total_notional_usd = 80.0;
+    cfg_a.execution_latency.hedge_order_delay_ms = 40;
+    cfg_a.execution_latency.orphan_unwind = OrphanUnwindConfig {
+        enabled: true,
+        unwind_delay_ms: 10,
+        protective_limit_bps: 20.0,
+        max_retries: 3,
+        retry_interval_ms: 10,
+        max_hold_ms: 1_000,
+    };
+    cfg_a.track02_extensions = Some(Track02ExtensionsConfig {
+        l2_depth_clip: Some(L2DepthClipConfig {
+            max_slippage_bps: 5.0,
+            depth_utilization_fraction: 0.25,
+            hard_max_clip_usd: 200.0,
+        }),
+        hybrid_hedge: Some(HybridHedgePlanner::default()),
+        hybrid_max_passive_wait_ms: 5,
+        funding_carry_exit: Some(FundingCarryExitConfig {
+            convergence_complete_bps: 12.0,
+            ..FundingCarryExitConfig::default()
+        }),
+        funding_periods_per_day: 24.0,
+    });
+
+    let mut cfg_b = base_cfg(window);
+    cfg_b.core.persist_ms = 0;
+    cfg_b.core.clip_usd = 80.0;
+    cfg_b.core.max_order_usd = 80.0;
+    cfg_b.core.max_notional_usd = 160.0;
+    cfg_b.core.max_total_notional_usd = 160.0;
+    cfg_b.track02_extensions = cfg_a.track02_extensions;
+
+    let tape_a = [
+        // Warmup
+        perp_ndjson_line(
+            1_000,
+            "SYMA",
+            ("99.98", "2.0"),
+            ("100.00", "2.0"),
+            ("100.00", "2.0"),
+            ("100.02", "2.0"),
+        ),
+        // Eval entry 1: Leg 1 fills at 100.00, Leg 2 misses at 2040 -> orphan unwind at 2040/2050
+        perp_ndjson_line(
+            2_000,
+            "SYMA",
+            ("99.98", "2.0"),
+            ("100.00", "2.0"),
+            ("100.14", "2.0"),
+            ("100.16", "2.0"),
+        ),
+        perp_ndjson_line(
+            2_040,
+            "SYMA",
+            ("99.98", "2.0"),
+            ("100.00", "2.0"),
+            ("99.50", "2.0"),
+            ("99.52", "2.0"),
+        ),
+        perp_ndjson_line(
+            2_050,
+            "SYMA",
+            ("99.98", "2.0"),
+            ("100.00", "2.0"),
+            ("99.50", "2.0"),
+            ("99.52", "2.0"),
+        ),
+        // Eval entry 2: fills both legs cleanly (clipped by L2DepthClipSizer); settlement frame at 4040 fills Leg 2 without opening a dangling clip
+        perp_ndjson_line(
+            4_000,
+            "SYMA",
+            ("99.98", "2.0"),
+            ("100.00", "2.0"),
+            ("100.14", "2.0"),
+            ("100.16", "2.0"),
+        ),
+        perp_ndjson_line(
+            4_040,
+            "SYMA",
+            ("99.98", "2.0"),
+            ("100.00", "2.0"),
+            ("100.07", "2.0"),
+            ("100.09", "2.0"),
+        ),
+        // t=8000: rem_bps = 15 > 12 -> HoldForCarry; t=10000: rem_bps = 10 <= 12 -> ExitPairIoc fills!
+        perp_ndjson_line(
+            8_000,
+            "SYMA",
+            ("100.15", "2.0"),
+            ("100.17", "2.0"),
+            ("100.00", "2.0"),
+            ("100.02", "2.0"),
+        ),
+        perp_ndjson_line(
+            10_000,
+            "SYMA",
+            ("100.10", "2.0"),
+            ("100.12", "2.0"),
+            ("100.00", "2.0"),
+            ("100.02", "2.0"),
+        ),
+        perp_ndjson_line(
+            10_040,
+            "SYMA",
+            ("100.07", "2.0"),
+            ("100.09", "2.0"),
+            ("100.00", "2.0"),
+            ("100.02", "2.0"),
+        ),
+        // Entry attempt during shared 429 burst cooldown (trigger_at=12_000, retry=2_000) -> blocked in portfolio, settles cleanly in single-symbol
+        perp_ndjson_line(
+            12_500,
+            "SYMA",
+            ("99.98", "2.0"),
+            ("100.00", "2.0"),
+            ("100.14", "2.0"),
+            ("100.16", "2.0"),
+        ),
+        perp_ndjson_line(
+            12_540,
+            "SYMA",
+            ("99.98", "2.0"),
+            ("100.00", "2.0"),
+            ("100.07", "2.0"),
+            ("100.09", "2.0"),
+        ),
+        perp_ndjson_line(
+            19_500,
+            "SYMA",
+            ("99.98", "2.0"),
+            ("100.00", "2.0"),
+            ("99.99", "2.0"),
+            ("100.01", "2.0"),
+        ),
+        perp_ndjson_line(
+            19_540,
+            "SYMA",
+            ("99.98", "2.0"),
+            ("100.00", "2.0"),
+            ("99.99", "2.0"),
+            ("100.01", "2.0"),
+        ),
+    ]
+    .join("\n");
+
+    let tape_b = [
+        perp_ndjson_line(
+            1_100,
+            "SYMB",
+            ("99.98", "2.0"),
+            ("100.00", "2.0"),
+            ("100.00", "2.0"),
+            ("100.02", "2.0"),
+        ),
+        // Blocked while SYMA holds margin / headroom (t=5_000, t=6_000)
+        perp_ndjson_line(
+            5_000,
+            "SYMB",
+            ("99.98", "2.0"),
+            ("100.00", "2.0"),
+            ("100.16", "2.0"),
+            ("100.18", "2.0"),
+        ),
+        perp_ndjson_line(
+            6_000,
+            "SYMB",
+            ("99.98", "2.0"),
+            ("100.00", "2.0"),
+            ("100.16", "2.0"),
+            ("100.18", "2.0"),
+        ),
+        // After SYMA exits at 10_040, SYMB enters cleanly at 10_500 and exits at 11_500 before 429 burst
+        perp_ndjson_line(
+            10_500,
+            "SYMB",
+            ("99.98", "2.0"),
+            ("100.00", "2.0"),
+            ("100.16", "2.0"),
+            ("100.18", "2.0"),
+        ),
+        perp_ndjson_line(
+            11_500,
+            "SYMB",
+            ("100.10", "2.0"),
+            ("100.12", "2.0"),
+            ("100.00", "2.0"),
+            ("100.02", "2.0"),
+        ),
+        // Blocked by shared HTTP 429 cooldown (trigger_at=12_000, retry=2_000)
+        perp_ndjson_line(
+            12_800,
+            "SYMB",
+            ("99.98", "2.0"),
+            ("100.00", "2.0"),
+            ("100.16", "2.0"),
+            ("100.18", "2.0"),
+        ),
+        perp_ndjson_line(
+            19_600,
+            "SYMB",
+            ("99.98", "2.0"),
+            ("100.00", "2.0"),
+            ("99.99", "2.0"),
+            ("100.01", "2.0"),
+        ),
+    ]
+    .join("\n");
+
+    std::fs::create_dir_all(dir).expect("create fixture dir");
+    let cfg_a_path = dir.join("syma_cfg.json");
+    let cfg_b_path = dir.join("symb_cfg.json");
+    let tape_a_path = dir.join("syma.ndjson");
+    let tape_b_path = dir.join("symb.ndjson");
+    let manifest_path = dir.join("manifest.json");
+    std::fs::write(&cfg_a_path, serde_json::to_string_pretty(&cfg_a).unwrap()).unwrap();
+    std::fs::write(&cfg_b_path, serde_json::to_string_pretty(&cfg_b).unwrap()).unwrap();
+    std::fs::write(&tape_a_path, format!("{tape_a}\n")).unwrap();
+    std::fs::write(&tape_b_path, format!("{tape_b}\n")).unwrap();
+
+    let manifest = PortfolioReplayManifest {
+        shared_hedge_budget: Some(ReplayLegBudgetConfig::LighterStandard(
+            LighterStandardLegBudgetConfig {
+                window_ms: 60_000,
+                max_creates_per_window: 10,
+                max_cancels_per_window: 10,
+                max_rest_per_window: 20,
+                entry_soft_cap_pct: 75,
+                cooldown_ms_on_rate_limit: 2_000,
+                max_consecutive_rate_limits_before_halt: 5,
+            },
+        )),
+        portfolio_max_gross_notional_usd: Some(250.0),
+        synthetic_rate_limit_bursts: vec![SyntheticRateLimitBurst {
+            trigger_at_ms: 12_000,
+            leg: PairedLeg::Hedge,
+            retry_after_ms: Some(2_000),
+        }],
+        quota_priority: Some(PortfolioQuotaPriorityConfig {
+            high_water_pct: 20.0,
+            notional_reserve_frac: 0.30,
+            high_water_extra_edge_bps: 2.0,
+        }),
+        track02_allocator: Some(EdgePerQuotaConfig {
+            min_net_edge_bps: 0.5,
+            off_hours_imr_multiplier: 1.5,
+            max_single_symbol_quota_share: 0.80,
+        }),
+        entries: vec![
+            PortfolioSymbolSpec {
+                symbol: "SYMA".into(),
+                venue_pair: "entropy-lighter".into(),
+                config_path: std::path::PathBuf::from("syma_cfg.json"),
+                tape_path: std::path::PathBuf::from("syma.ndjson"),
+                base_imr_fraction: Some(0.20),
+                ..Default::default()
+            },
+            PortfolioSymbolSpec {
+                symbol: "SYMB".into(),
+                venue_pair: "entropy-lighter".into(),
+                config_path: std::path::PathBuf::from("symb_cfg.json"),
+                tape_path: std::path::PathBuf::from("symb.ndjson"),
+                base_imr_fraction: Some(0.20),
+                ..Default::default()
+            },
+        ],
+    };
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    (manifest_path, cfg_a_path, tape_a_path)
+}
+
+#[test]
+fn portfolio_manifest_same_kernel_matches_legacy_within_1e6_with_extensions_and_429() {
+    let dir = std::env::temp_dir().join(format!("aleph_sk_port_parity_{}", std::process::id()));
+    let (manifest_path, cfg_a_path, tape_a_path) = build_portfolio_parity_fixture(&dir);
+
+    let sk_port = run_portfolio_basis_manifest_file(&manifest_path).expect("same-kernel portfolio");
+    let leg_port =
+        run_portfolio_basis_manifest_file_legacy(&manifest_path).expect("legacy portfolio");
+    assert_portfolio_parity("portfolio_manifest_ext_429", &leg_port, &sk_port);
+    assert!(sk_port.total_entries_filled >= 2);
+    assert!(sk_port.total_exits_filled >= 2);
+    assert!(sk_port.total_orphan_unwind_fills >= 1);
+    assert!(sk_port.total_rate_limit_blocked_entries >= 1);
+    assert!(sk_port.symbols[0].report.track02_depth_clipped_entries >= 1);
+
+    let sk_single = run_basis_tape_file(&cfg_a_path, &tape_a_path).expect("same-kernel single");
+    let leg_single = run_basis_tape_file_legacy(&cfg_a_path, &tape_a_path).expect("legacy single");
+    assert_golden_parity("basis_tape_file_default_vs_legacy", &leg_single, &sk_single);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn same_kernel_portfolio_exercises_hybrid_hedge_l2_clip_and_carry_exit() {
+    let window = ReplayWindowSpec {
+        warmup_start_ms: 1_000,
+        eval_start_ms: 1_000,
+        eval_end_ms: 15_000,
+        drain_end_ms: 16_000,
+    };
+    let mut cfg = base_cfg(window);
+    cfg.core.persist_ms = 0;
+    cfg.core.clip_usd = 100.0;
+    cfg.core.max_order_usd = 100.0;
+    cfg.core.max_notional_usd = 200.0;
+    cfg.core.max_total_notional_usd = 200.0;
+    cfg.execution_latency.primary_order_delay_ms = 0;
+    cfg.execution_latency.hedge_order_delay_ms = 40;
+    cfg.execution_latency.orphan_unwind = OrphanUnwindConfig {
+        enabled: true,
+        unwind_delay_ms: 10,
+        protective_limit_bps: 20.0,
+        max_retries: 3,
+        retry_interval_ms: 10,
+        max_hold_ms: 1_000,
+    };
+    cfg.track02_extensions = Some(Track02ExtensionsConfig {
+        l2_depth_clip: Some(L2DepthClipConfig {
+            max_slippage_bps: 5.0,
+            depth_utilization_fraction: 0.25,
+            hard_max_clip_usd: 200.0,
+        }),
+        hybrid_hedge: Some(HybridHedgePlanner::default()),
+        hybrid_max_passive_wait_ms: 500,
+        funding_carry_exit: Some(FundingCarryExitConfig::default()),
+        funding_periods_per_day: 24.0,
+    });
+    let manifest = PortfolioReplayManifest {
+        entries: vec![PortfolioSymbolSpec {
+            symbol: "EXT".into(),
+            venue_pair: "entropy-lighter".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let f_carry_hold = frame_l1(
+        8_000,
+        "100.20",
+        "100.22",
+        "100.00",
+        "100.02",
+        Some("100.11"),
+        None,
+    );
+    let mut f_carry_hold = f_carry_hold;
+    f_carry_hold.funding_clock = Some(FundingClockSample {
+        primary_funding_bps_per_period: 0.0,
+        hedge_funding_bps_per_period: 0.5, // +12 bps/day > min_carry=2.0 -> HoldForCarry
+        next_settlement_ms: 1_808_000,
+    });
+    let mut f_carry_urgent = frame_l1(
+        10_000,
+        "100.20",
+        "100.22",
+        "100.00",
+        "100.02",
+        Some("100.11"),
+        None,
+    );
+    f_carry_urgent.funding_clock = Some(FundingClockSample {
+        primary_funding_bps_per_period: 1.0,
+        hedge_funding_bps_per_period: 0.0, // -24 bps/day <= adverse=-4 -> UrgentFlatten
+        next_settlement_ms: 1_810_000,
+    });
+    let mut f_entry = BasisReplayFrame {
+        primary: l2_book(2_000, &[("99.98", "2.0")], &[("100.00", "2.0")]),
+        hedge: l2_book(2_000, &[("100.14", "2.0")], &[("100.16", "2.0")]),
+        ..frame_l1(
+            2_000,
+            "99.98",
+            "100.00",
+            "100.14",
+            "100.16",
+            Some("100.06"),
+            None,
+        )
+    };
+    f_entry.now_ms = 2_000;
+    let frames = vec![
+        // Leg 1 fills at 100.00 (clipped by L2DepthClipSizer: 25% of $200 = $50 < $100);
+        // Leg 2 misses at 2040 because Hedge ask/bid moved slightly to 100.02/100.04
+        // while keeping positive hedge edge -> PlaceBoundedHedge triggers HybridHedgePlanner!
+        f_entry,
+        frame_l1(
+            2_040,
+            "99.98",
+            "100.00",
+            "100.02",
+            "100.04",
+            Some("100.03"),
+            None,
+        ),
+        frame_l1(
+            2_050,
+            "99.98",
+            "100.00",
+            "100.02",
+            "100.04",
+            Some("100.03"),
+            None,
+        ),
+        // Bounded hedge missed at 2_050 (passive); retry at 2_070 flattens or hedge fills at 100.03/100.05 -> Idle!
+        frame_l1(
+            2_070,
+            "99.98",
+            "100.00",
+            "99.50",
+            "99.52",
+            Some("99.80"),
+            None,
+        ),
+        // Fresh clean paired entry at 4_000 (both legs fill at 0..40ms) -> open position for carry exit check
+        frame_l1(
+            4_000,
+            "99.98",
+            "100.00",
+            "100.14",
+            "100.16",
+            Some("100.06"),
+            None,
+        ),
+        frame_l1(
+            4_040,
+            "99.98",
+            "100.00",
+            "100.14",
+            "100.16",
+            Some("100.06"),
+            None,
+        ),
+        f_carry_hold,
+        f_carry_urgent,
+    ];
+    let rep = run_same_kernel_portfolio_basis_replay(&manifest, &[cfg], vec![frames])
+        .expect("same-kernel portfolio with extensions");
+    let sym = &rep.symbols[0].report;
+    assert!(sym.track02_depth_clipped_entries >= 1);
+    assert!(sym.track02_hybrid_hedge_plans >= 1);
+    assert!(sym.track02_carry_holds >= 1);
+    assert!(sym.track02_carry_urgent_flattens >= 1);
+}
+
+#[test]
+fn cli_basis_and_shadow_mcum_trials_and_legacy_flag_roundtrip() {
+    let dir = std::env::temp_dir().join(format!("aleph_cli_mcum_{}", std::process::id()));
+    let (manifest_path, cfg_a_path, tape_a_path) = build_portfolio_parity_fixture(&dir);
+    let cross_bin = env!("CARGO_BIN_EXE_cross_venue");
+
+    let run_cross = |args: &[&str], env_val: Option<&str>| -> serde_json::Value {
+        let mut cmd = std::process::Command::new(cross_bin);
+        cmd.args(args);
+        if let Some(v) = env_val {
+            cmd.env("ALEPH_MCUM_TRIALS", v);
+        } else {
+            cmd.env_remove("ALEPH_MCUM_TRIALS");
+        }
+        let out = cmd.output().expect("spawn cross_venue");
+        assert!(
+            out.status.success(),
+            "cross_venue {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("parse cross_venue json")
+    };
+
+    let c_a = cfg_a_path.to_str().unwrap();
+    let t_a = tape_a_path.to_str().unwrap();
+    let m_p = manifest_path.to_str().unwrap();
+
+    let single_unset = run_cross(&["basis-replay", c_a, t_a], None);
+    assert!(single_unset.get("m_cum_trials_applied").is_none());
+    let single_set = run_cross(&["basis-replay", "--legacy-replay", c_a, t_a], Some("17"));
+    assert_eq!(single_set["m_cum_trials_applied"], serde_json::json!(17));
+
+    let port_unset = run_cross(&["basis-portfolio-replay", m_p], None);
+    assert!(port_unset.get("m_cum_trials_applied").is_none());
+    let port_set = run_cross(
+        &["basis-portfolio-replay", "--legacy-replay", m_p],
+        Some("17"),
+    );
+    assert_eq!(port_set["m_cum_trials_applied"], serde_json::json!(17));
+
+    let shadow_bin = env!("CARGO_BIN_EXE_track01_track02_shadow");
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let shadow_cfg = manifest_dir.join("examples/track03_lighter_rh_standard_shadow.toml");
+    let shadow_tape = dir.join("shadow.jsonl");
+    let t0 = 1_700_000_000_000_u64;
+    std::fs::write(
+        &shadow_tape,
+        format!(
+            "{{\"kind\":\"track3_bbo\",\"symbol_id\":1006,\"now_ms\":{t0},\"bid\":99.98,\"ask\":100.02,\"bid_sz\":10.0,\"ask_sz\":10.0,\"recv_ms\":{t0}}}\n"
+        ),
+    )
+    .unwrap();
+
+    let run_shadow = |env_val: Option<&str>| -> serde_json::Value {
+        let mut cmd = std::process::Command::new(shadow_bin);
+        cmd.args([
+            "--track",
+            "3",
+            "--config",
+            shadow_cfg.to_str().unwrap(),
+            "--replay",
+            shadow_tape.to_str().unwrap(),
+        ]);
+        if let Some(v) = env_val {
+            cmd.env("ALEPH_MCUM_TRIALS", v);
+        } else {
+            cmd.env_remove("ALEPH_MCUM_TRIALS");
+        }
+        let out = cmd.output().expect("spawn track01_track02_shadow");
+        assert!(
+            out.status.success(),
+            "shadow cli failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("parse shadow json")
+    };
+
+    let sh_unset = run_shadow(None);
+    assert!(sh_unset.get("m_cum_trials_applied").is_none());
+    let sh_set = run_shadow(Some("17"));
+    assert_eq!(sh_set["m_cum_trials_applied"], serde_json::json!(17));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
