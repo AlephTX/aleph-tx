@@ -88,44 +88,93 @@ def unwrap_v5b_suite(
     suite: str | None = None,
     arm: str | None = None,
 ) -> tuple[Any, Mapping[str, Any] | None, str | None]:
-    """Unwrap v5b nested `suites -> <suite> -> <arm>` payloads if present."""
-    if not (isinstance(payload, Mapping) and isinstance(payload.get("suites"), Mapping) and payload["suites"]):
+    """Unwrap nested `v5b` (`suites`), Track 01 (`results`), or Track 03 (`wp_r2_redesign`/`wp_r1_as_is`) payloads."""
+    if not isinstance(payload, Mapping):
         return payload, None, arm
 
-    suites = payload["suites"]
-    if suite is not None:
-        if suite not in suites or not isinstance(suites[suite], Mapping):
-            raise ValueError(f"unknown v5b suite {suite!r}; available={sorted(suites.keys())}")
-        suite_name = suite
-    elif arm is not None:
-        matching = [
-            s_name for s_name in sorted(suites.keys())
-            if isinstance(suites[s_name], Mapping) and arm in suites[s_name]
-        ]
-        suite_name = matching[0] if matching else sorted(suites.keys())[0]
-    else:
-        suite_name = sorted(suites.keys())[0]
+    # 1. Nested v5b `suites -> <suite> -> <arm>`
+    if isinstance(payload.get("suites"), Mapping) and payload["suites"]:
+        suites = payload["suites"]
+        if suite is not None:
+            if suite not in suites or not isinstance(suites[suite], Mapping):
+                raise ValueError(f"unknown v5b suite {suite!r}; available={sorted(suites.keys())}")
+            suite_name = suite
+        elif arm is not None:
+            matching = [
+                s_name for s_name in sorted(suites.keys())
+                if isinstance(suites[s_name], Mapping) and arm in suites[s_name]
+            ]
+            suite_name = matching[0] if matching else sorted(suites.keys())[0]
+        else:
+            suite_name = sorted(suites.keys())[0]
 
-    suite_dict = suites[suite_name]
-    if not isinstance(suite_dict, Mapping) or not suite_dict:
-        raise ValueError(f"v5b suite {suite_name!r} has no mapping arms")
+        suite_dict = suites[suite_name]
+        if not isinstance(suite_dict, Mapping) or not suite_dict:
+            raise ValueError(f"v5b suite {suite_name!r} has no mapping arms")
 
-    mapping_arms = [k for k in sorted(suite_dict.keys()) if isinstance(suite_dict[k], Mapping)]
-    if not mapping_arms:
-        raise ValueError(f"v5b suite {suite_name!r} contains no arm objects")
+        mapping_arms = [k for k in sorted(suite_dict.keys()) if isinstance(suite_dict[k], Mapping)]
+        if not mapping_arms:
+            raise ValueError(f"v5b suite {suite_name!r} contains no arm objects")
 
-    if arm is not None:
-        if arm not in suite_dict or not isinstance(suite_dict[arm], Mapping):
-            raise ValueError(f"unknown v5b arm {arm!r} in suite {suite_name!r}; available={mapping_arms}")
-        arm_name = arm
-    elif "sequential_310_310_feed250" in suite_dict and isinstance(suite_dict["sequential_310_310_feed250"], Mapping):
-        arm_name = "sequential_310_310_feed250"
-    elif "sequential_310_310" in suite_dict and isinstance(suite_dict["sequential_310_310"], Mapping):
-        arm_name = "sequential_310_310"
-    else:
-        arm_name = mapping_arms[0]
+        if arm is not None:
+            if arm not in suite_dict or not isinstance(suite_dict[arm], Mapping):
+                raise ValueError(f"unknown v5b arm {arm!r} in suite {suite_name!r}; available={mapping_arms}")
+            arm_name = arm
+        elif "sequential_310_310_feed250" in suite_dict and isinstance(suite_dict["sequential_310_310_feed250"], Mapping):
+            arm_name = "sequential_310_310_feed250"
+        elif "sequential_310_310" in suite_dict and isinstance(suite_dict["sequential_310_310"], Mapping):
+            arm_name = "sequential_310_310"
+        else:
+            arm_name = mapping_arms[0]
 
-    return suite_dict[arm_name], suite_dict, arm_name
+        return suite_dict[arm_name], suite_dict, arm_name
+
+    # 2. Track 01 (`results -> <arm> -> {aggregate, by_window}`)
+    if isinstance(payload.get("results"), Mapping) and payload["results"]:
+        results = payload["results"]
+        mapping_arms = [k for k in sorted(results.keys()) if isinstance(results[k], Mapping)]
+        if mapping_arms and any(
+            isinstance(results[k].get("by_window"), Mapping) for k in mapping_arms
+        ):
+            if arm is not None:
+                if arm not in results or not isinstance(results[arm], Mapping):
+                    raise ValueError(f"unknown Track 01 arm {arm!r}; available={mapping_arms}")
+                arm_name = arm
+            else:
+                def _t1_score(k: str) -> float:
+                    agg = results[k].get("aggregate")
+                    if isinstance(agg, Mapping):
+                        return _first_finite(agg, ("mtm_incl_residual_net_0_0_usd", "realized_only_net_0_0_usd", "net_prem_mtm_usd"), -1e18) or -1e18
+                    return -1e18
+                arm_name = max(mapping_arms, key=_t1_score)
+            return results[arm_name], results, arm_name
+
+    # 3. Track 03 (`wp_r2_redesign` / `wp_r1_as_is -> <arm> -> {holdout, selection_dev}`)
+    t3_suites = [s for s in ("wp_r2_redesign", "wp_r1_as_is") if isinstance(payload.get(s), Mapping) and payload[s]]
+    if t3_suites:
+        if suite is not None:
+            if suite not in payload or not isinstance(payload[suite], Mapping):
+                raise ValueError(f"unknown Track 03 suite {suite!r}; available={t3_suites}")
+            suite_name = suite
+        elif arm is not None:
+            matching = [s for s in t3_suites if isinstance(payload[s], Mapping) and arm in payload[s]]
+            suite_name = matching[0] if matching else t3_suites[0]
+        else:
+            suite_name = t3_suites[0]
+        suite_dict = payload[suite_name]
+        mapping_arms = [k for k in sorted(suite_dict.keys()) if isinstance(suite_dict[k], Mapping)]
+        if mapping_arms:
+            if arm is not None:
+                if arm not in suite_dict or not isinstance(suite_dict[arm], Mapping):
+                    raise ValueError(f"unknown Track 03 arm {arm!r} in {suite_name!r}; available={mapping_arms}")
+                arm_name = arm
+            elif "canary_45_60" in suite_dict and isinstance(suite_dict["canary_45_60"], Mapping):
+                arm_name = "canary_45_60"
+            else:
+                arm_name = mapping_arms[0]
+            return suite_dict[arm_name], suite_dict, arm_name
+
+    return payload, None, arm
 
 
 def _extract_windows_and_symbols(
@@ -134,7 +183,7 @@ def _extract_windows_and_symbols(
     arm: str | None = None,
     suite: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, float], float | None, float | None]:
-    """Normalize generic, v5b-style, and Track 03 inputs into windows, symbol nets, notional, and arm drawdown."""
+    """Normalize generic, v5b-style, Track 01, and Track 03 inputs into windows, symbol nets, notional, and arm drawdown."""
     unwrapped, _, _ = unwrap_v5b_suite(payload, suite=suite, arm=arm)
     payload = unwrapped
     windows: list[dict[str, Any]] = []
@@ -265,6 +314,32 @@ def _extract_windows_and_symbols(
             if net is not None:
                 windows.append({"window_id": str(win_id), "net_cash_usd": net})
 
+    # 2c. Track 01 `by_window` map + `aggregate`
+    if not windows and isinstance(payload.get("by_window"), Mapping):
+        for win_id in sorted(payload["by_window"].keys()):
+            w_obj = payload["by_window"][win_id]
+            if not isinstance(w_obj, Mapping):
+                continue
+            net = _first_finite(
+                w_obj,
+                ("mtm_incl_residual_net_0_0_usd", "realized_only_net_0_0_usd", "net_prem_mtm_usd", "net_cash_usd", "net_usd"),
+            )
+            if net is not None:
+                windows.append({"window_id": str(win_id), "net_cash_usd": net})
+
+    # 2d. Track 03 `holdout` / `selection_dev` aggregate block (`wp_r_g4_audit_redesign_v1`)
+    if not windows and (isinstance(payload.get("holdout"), Mapping) or isinstance(payload.get("selection_dev"), Mapping)):
+        block_name = "holdout" if isinstance(payload.get("holdout"), Mapping) else "selection_dev"
+        blk = payload[block_name]
+        net = _first_finite(blk, ("net", "net_cash_usd", "net_usd"))
+        ntl = _first_finite(blk, ("ntl", "traded_notional_usd", "gross_turnover"))
+        if net is not None:
+            windows.append({
+                "window_id": f"{block_name}_agg",
+                "net_cash_usd": net,
+                "traded_notional_usd": ntl,
+            })
+
     # 3. Single PortfolioBasisReplayReport / flat window fallback
     if not windows and "portfolio_net_cash_usd" in payload:
         net = _finite_float(payload["portfolio_net_cash_usd"])
@@ -305,14 +380,25 @@ def _extract_windows_and_symbols(
                     symbol_nets[str(s_name)] += s_net
                     has_symbol_data = True
 
+    agg_map = payload.get("aggregate") if isinstance(payload.get("aggregate"), Mapping) else None
+    t3_blk = payload.get("holdout") if isinstance(payload.get("holdout"), Mapping) else (
+        payload.get("selection_dev") if isinstance(payload.get("selection_dev"), Mapping) else None
+    )
     explicit_notional = _first_finite(
         payload,
         ("total_traded_notional_usd", "portfolio_traded_notional_usd", "traded_notional_usd", "gross_turnover"),
     )
+    if explicit_notional is None and agg_map is not None:
+        explicit_notional = _first_finite(agg_map, ("total_vol_usd", "taker_vol_usd", "maker_vol_usd"))
+    if explicit_notional is None and t3_blk is not None:
+        explicit_notional = _first_finite(t3_blk, ("ntl", "traded_notional_usd"))
+
     explicit_max_drawdown = _first_finite(
         payload,
         ("max_window_drawdown_usd", "max_portfolio_drawdown_usd", "max_drawdown_usd"),
     )
+    if explicit_max_drawdown is None and agg_map is not None:
+        explicit_max_drawdown = _first_finite(agg_map, ("max_dd_0_0_usd", "max_drawdown_usd"))
     return windows, (dict(symbol_nets) if has_symbol_data else {}), explicit_notional, explicit_max_drawdown
 
 
@@ -933,7 +1019,14 @@ def run_breaker_suite(
     if raw_latency is None and suite_siblings is not None:
         mapping_siblings = {k: v for k, v in suite_siblings.items() if isinstance(v, Mapping)}
         if len(mapping_siblings) >= 2:
-            raw_latency = mapping_siblings
+            # Auto-detect latency cohorts only when keys resemble latency/degradation arms (v5b or 10/310)
+            has_latency_arms = any(
+                tok in k.lower()
+                for k in mapping_siblings
+                for tok in ("10_310", "310_310", "10/310", "310/310", "feed250", "baseline", "degraded")
+            )
+            if has_latency_arms:
+                raw_latency = mapping_siblings
 
     a1 = attack_loso_concentration(symbol_nets, cfg)
     a2 = attack_param_neighborhood(raw_neighbors, total_net_usd, cfg)

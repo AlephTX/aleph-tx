@@ -236,6 +236,45 @@ class QuantBreakerSuiteTest(unittest.TestCase):
         self.assertEqual(res["not_evaluated_attacks"], ["attack_2_param_neighborhood"])
         self.assertAlmostEqual(res["summary"]["total_net_usd"], 10.0)
 
+    def test_track01_and_track03_report_adapters(self) -> None:
+        t1_payload = {
+            "schema": "track1_directional_w35_w39_oos_v1",
+            "results": {
+                "arm_loss": {
+                    "aggregate": {"total_vol_usd": 100_000.0, "max_dd_0_0_usd": 40.0},
+                    "by_window": {
+                        "w35": {"mtm_incl_residual_net_0_0_usd": -10.0},
+                        "w36": {"mtm_incl_residual_net_0_0_usd": -8.0},
+                        "w37": {"mtm_incl_residual_net_0_0_usd": -6.0},
+                    },
+                }
+            },
+        }
+        r1 = run_breaker_suite(t1_payload, arm="arm_loss", thresholds=BreakerThresholds(strict=False))
+        self.assertEqual(r1["verdict"], "BREAKER_KILLED")
+        self.assertEqual(r1["summary"]["windows"], 3)
+        self.assertAlmostEqual(r1["summary"]["total_traded_notional_usd"], 100_000.0)
+        self.assertIn("attack_3_worst_window", r1["killed_attacks"])
+        self.assertIn("attack_4_cost_sweep", r1["killed_attacks"])
+
+        t3_payload = {
+            "schema": "wp_r_g4_audit_redesign_v1",
+            "wp_r2_redesign": {
+                "canary_45_60": {
+                    "holdout": {"windows": 5, "ntl": 2_000_000.0, "net": -32.0},
+                }
+            },
+        }
+        r3 = run_breaker_suite(
+            t3_payload,
+            suite="wp_r2_redesign",
+            arm="canary_45_60",
+            thresholds=BreakerThresholds(strict=False),
+        )
+        self.assertEqual(r3["verdict"], "BREAKER_KILLED")
+        self.assertAlmostEqual(r3["summary"]["total_net_usd"], -32.0)
+        self.assertAlmostEqual(r3["summary"]["total_traded_notional_usd"], 2_000_000.0)
+
 
 if __name__ == "__main__":
     unittest.main()

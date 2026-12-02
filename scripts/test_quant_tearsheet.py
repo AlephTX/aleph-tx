@@ -238,6 +238,47 @@ class QuantTearsheetTest(unittest.TestCase):
         self.assertIn("TRACK 02", html_out)
         self.assertNotIn("https://", html_out)
 
+    def test_track01_and_track03_tearsheet_adapters(self) -> None:
+        t1_payload = {
+            "schema": "track1_directional_w35_w39_oos_v1",
+            "results": {
+                "arm_a": {
+                    "aggregate": {"total_vol_usd": 50_000.0},
+                    "by_window": {
+                        "w35": {"mtm_incl_residual_net_0_0_usd": 2.0},
+                        "w36": {"mtm_incl_residual_net_0_0_usd": -1.0},
+                        "w37": {"mtm_incl_residual_net_0_0_usd": 3.0},
+                    },
+                },
+                "arm_b": {
+                    "aggregate": {"total_vol_usd": 50_000.0},
+                    "by_window": {
+                        "w35": {"mtm_incl_residual_net_0_0_usd": 1.0},
+                        "w36": {"mtm_incl_residual_net_0_0_usd": -2.0},
+                        "w37": {"mtm_incl_residual_net_0_0_usd": 2.0},
+                    },
+                },
+            },
+        }
+        ts1 = generate_tearsheet(t1_payload, arm="arm_a")
+        self.assertEqual(ts1["track_badge"]["track_id"], "track01")
+        self.assertEqual(ts1["window_count"], 3)
+        self.assertAlmostEqual(ts1["risk"]["total_pnl_usd"], 4.0)
+        self.assertIsNotNone(ts1["statistics"]["dsr"])
+
+        t3_payload = {
+            "schema": "wp_r_g4_audit_redesign_v1",
+            "wp_r2_redesign": {
+                "canary_45_60": {
+                    "holdout": {"windows": 5, "ntl": 2_000_000.0, "net": -32.0},
+                }
+            },
+        }
+        ts3 = generate_tearsheet(t3_payload, suite="wp_r2_redesign", arm="canary_45_60")
+        self.assertEqual(ts3["track_badge"]["track_id"], "track03")
+        self.assertEqual(ts3["window_count"], 1)
+        self.assertAlmostEqual(ts3["risk"]["total_pnl_usd"], -32.0)
+
 
 if __name__ == "__main__":
     unittest.main()

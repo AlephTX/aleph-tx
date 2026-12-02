@@ -92,8 +92,25 @@ def resolve_track_badge(payload: Any, track_override: str | None = None) -> dict
         if not raw:
             schema = str(payload.get("schema") or "").lower()
             suite = str(payload.get("suite") or "").lower()
-            if "track03" in schema or "overhead_bps_on_gross" in payload or "core4_symbols" in payload:
+            if (
+                "track03" in schema
+                or "wp_r" in schema
+                or "overhead_bps_on_gross" in payload
+                or "core4_symbols" in payload
+                or "wp_r2_redesign" in payload
+                or "wp_r1_as_is" in payload
+            ):
                 raw = "track03"
+            elif (
+                "track01" in schema
+                or "track1" in schema
+                or "per_regime" in payload
+                or (isinstance(payload.get("results"), Mapping) and any(
+                    isinstance(v, Mapping) and isinstance(v.get("by_window"), Mapping)
+                    for v in payload["results"].values()
+                ))
+            ):
+                raw = "track01"
             elif (
                 "v5b" in suite
                 or "basis" in schema
@@ -108,8 +125,6 @@ def resolve_track_badge(payload: Any, track_override: str | None = None) -> dict
                 )
             ):
                 raw = "track02"
-            elif "track01" in schema or "per_regime" in payload:
-                raw = "track01"
     norm = (raw or "").strip().lower()
     if any(tok in norm for tok in ("01", "track1", "track_1", "quant")):
         return dict(TRACK_BADGE_MAP["track01"])
@@ -304,6 +319,53 @@ def _extract_tearsheet_inputs(
                     if len(cand_trials) >= 2:
                         trials = cand_trials
 
+    # 2c. Track 01 `by_window` map + sibling arms in `results` as trials
+    if not windows and isinstance(payload.get("by_window"), Mapping):
+        for win_id in sorted(payload["by_window"].keys()):
+            w_obj = payload["by_window"][win_id]
+            if not isinstance(w_obj, Mapping):
+                continue
+            net = _first_finite(
+                w_obj,
+                ("mtm_incl_residual_net_0_0_usd", "realized_only_net_0_0_usd", "net_prem_mtm_usd", "net_cash_usd", "net_usd"),
+            )
+            if net is not None:
+                windows.append({"window_id": str(win_id), "net_cash_usd": net})
+        if not trials and isinstance(suite_siblings, Mapping):
+            sibling_arms = {
+                str(a_name): a_obj["by_window"]
+                for a_name, a_obj in sorted(suite_siblings.items())
+                if isinstance(a_obj, Mapping) and isinstance(a_obj.get("by_window"), Mapping)
+            }
+            if len(sibling_arms) >= 2:
+                first_wins = sorted(next(iter(sibling_arms.values())).keys())
+                common_wins = [w for w in first_wins if all(w in s for s in sibling_arms.values())]
+                if len(common_wins) >= 3:
+                    cand_trials_t1: dict[str, list[float]] = {}
+                    for a_name, w_map in sibling_arms.items():
+                        vals = [
+                            _first_finite(w_map[w], ("mtm_incl_residual_net_0_0_usd", "realized_only_net_0_0_usd", "net_prem_mtm_usd"))
+                            if isinstance(w_map[w], Mapping) else None
+                            for w in common_wins
+                        ]
+                        if all(v is not None for v in vals):
+                            cand_trials_t1[a_name] = [float(v) for v in vals if v is not None]
+                    if len(cand_trials_t1) >= 2:
+                        trials = cand_trials_t1
+
+    # 2d. Track 03 `holdout` / `selection_dev` aggregate block (`wp_r_g4_audit_redesign_v1`)
+    if not windows and (isinstance(payload.get("holdout"), Mapping) or isinstance(payload.get("selection_dev"), Mapping)):
+        block_name = "holdout" if isinstance(payload.get("holdout"), Mapping) else "selection_dev"
+        blk = payload[block_name]
+        net = _first_finite(blk, ("net", "net_cash_usd", "net_usd"))
+        ntl = _first_finite(blk, ("ntl", "traded_notional_usd", "gross_turnover"))
+        if net is not None:
+            windows.append({
+                "window_id": f"{block_name}_agg",
+                "net_cash_usd": net,
+                "traded_notional_usd": ntl,
+            })
+
     # 3. Single PortfolioBasisReplayReport or `score_zero_reward_maker` single-window report
     if not windows and "portfolio_net_cash_usd" in payload:
         net = _finite_float(payload["portfolio_net_cash_usd"])
@@ -360,10 +422,19 @@ def _extract_tearsheet_inputs(
                 if s_name and s_net is not None:
                     symbol_nets[str(s_name)] += s_net
 
+    agg_map = payload.get("aggregate") if isinstance(payload.get("aggregate"), Mapping) else None
+    t3_blk = payload.get("holdout") if isinstance(payload.get("holdout"), Mapping) else (
+        payload.get("selection_dev") if isinstance(payload.get("selection_dev"), Mapping) else None
+    )
     explicit_notional = _first_finite(
         payload,
         ("total_traded_notional_usd", "portfolio_traded_notional_usd", "traded_notional_usd", "gross_turnover"),
     )
+    if explicit_notional is None and agg_map is not None:
+        explicit_notional = _first_finite(agg_map, ("total_vol_usd", "taker_vol_usd", "maker_vol_usd"))
+    if explicit_notional is None and t3_blk is not None:
+        explicit_notional = _first_finite(t3_blk, ("ntl", "traded_notional_usd"))
+
     explicit_breakeven = _first_finite(
         payload,
         ("breakeven_extra_bps", "portfolio_breakeven_extra_bps", "break_even_overhead_bps_on_gross"),
