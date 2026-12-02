@@ -418,6 +418,13 @@ pub struct ArcusRhTurnoverConfig {
     pub journal_path: PathBuf,
     #[serde(default = "default_daily_loss_state_path")]
     pub daily_loss_state_path: PathBuf,
+    /// Optional directory for cross-process [`crate::order_budget::SharedQuotaBacking`] ledgers
+    /// (`lighter_rest.qta`, `lighter_create.qta`, `lighter_cancel.qta`, `lighter_modify.qta`).
+    #[serde(default)]
+    pub rh_shared_quota_dir: Option<PathBuf>,
+    /// Forbidden EVM L1 addresses (e.g. Track 2's L1 address) that Track 3 must never share.
+    #[serde(default)]
+    pub forbidden_shared_l1_addresses: Vec<String>,
 }
 
 impl Default for ArcusRhTurnoverConfig {
@@ -491,6 +498,8 @@ impl Default for ArcusRhTurnoverConfig {
             bbo_shm_path: default_bbo_shm_path(),
             journal_path: default_journal_path(),
             daily_loss_state_path: default_daily_loss_state_path(),
+            rh_shared_quota_dir: None,
+            forbidden_shared_l1_addresses: Vec::new(),
         }
     }
 }

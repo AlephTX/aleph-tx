@@ -20,7 +20,10 @@ use aleph_tx::{
     },
     strategy::pipeline_driver::run_pipeline_benchmark,
     strategy::pipeline_tape::run_pipeline_tape_file,
-    strategy::portfolio_risk::{PortfolioRiskScenario, evaluate_portfolio_risk_scenario},
+    strategy::portfolio_risk::{
+        BasisPortfolioCapRequest, PortfolioRiskScenario, allocate_basis_portfolio_caps,
+        evaluate_portfolio_risk_scenario,
+    },
     strategy::relative_value::{
         Frame as PerpFrame, MakerFirstConfig, MakerFirstEvent, PairConfig, PaperReport,
         PaperScenario, PaperWindow, run_maker_first, run_paper, run_paper_frames_with_window,
@@ -229,6 +232,13 @@ fn print(value: &impl Serialize) -> Result<()> {
     serde_json::to_writer_pretty(std::io::stdout().lock(), value)?;
     println!();
     Ok(())
+}
+
+fn run_basis_portfolio_caps(
+    file: &str,
+) -> Result<aleph_tx::strategy::portfolio_risk::BasisPortfolioCapPlan> {
+    let req: BasisPortfolioCapRequest = read_replay(file)?;
+    Ok(allocate_basis_portfolio_caps(&req)?)
 }
 
 fn export_venues_json(registry: &VenueRegistry) -> Result<String> {
@@ -500,6 +510,9 @@ async fn main() -> Result<()> {
                 PortfolioRiskScenario,
             >(file)?)?)
         }
+        [command, file] if command == "basis-portfolio-caps" => {
+            print(&run_basis_portfolio_caps(file)?)
+        }
         [command, config, file] if command == "maker-first-replay" => {
             let config: MakerFirstConfig = read_replay(config)?;
             let mut reader = BufReader::new(File::open(file)?);
@@ -672,7 +685,7 @@ async fn main() -> Result<()> {
             }
         },
         _ => anyhow::bail!(
-            "Usage: cross_venue venues | capabilities | capability-check VENUE TIER ASSET_CLASS | router-fault-bench | glft-bench | pipeline-bench | basis-bench | pipeline-replay CONFIG TAPE | basis-replay CONFIG TAPE | basis-portfolio-replay MANIFEST | multiday-carry FILE | multiday-carry-portfolio FILE | portfolio-risk FILE | hedge-journal-audit JOURNAL [EVIDENCE] | hedge-fee-view JOURNAL EVIDENCE TELEMETRY CLOID | hedge-fee-coverage JOURNAL EVIDENCE TELEMETRY | replay FILE | hedge-replay FILE | perp-replay FILE | matched-settlement FILE | maker-first-preflight CONFIG | maker-first-replay CONFIG TAPE | perp-compile CONFIG INPUT OUTPUT [LIGHTER_PROOF HYPERLIQUID_PROOF] | perp-funding-proof VENUE POLICY FIRST_SLOT_MS LAST_SLOT_MS | perp-funding-audit VENUE PROOF | markets VENUE | bbo VENUE MARKET | arcus <testnet|mainnet> COMMAND"
+            "Usage: cross_venue venues | capabilities | capability-check VENUE TIER ASSET_CLASS | router-fault-bench | glft-bench | pipeline-bench | basis-bench | pipeline-replay CONFIG TAPE | basis-replay CONFIG TAPE | basis-portfolio-replay MANIFEST | multiday-carry FILE | multiday-carry-portfolio FILE | portfolio-risk FILE | basis-portfolio-caps CONFIG_JSON | hedge-journal-audit JOURNAL [EVIDENCE] | hedge-fee-view JOURNAL EVIDENCE TELEMETRY CLOID | hedge-fee-coverage JOURNAL EVIDENCE TELEMETRY | replay FILE | hedge-replay FILE | perp-replay FILE | matched-settlement FILE | maker-first-preflight CONFIG | maker-first-replay CONFIG TAPE | perp-compile CONFIG INPUT OUTPUT [LIGHTER_PROOF HYPERLIQUID_PROOF] | perp-funding-proof VENUE POLICY FIRST_SLOT_MS LAST_SLOT_MS | perp-funding-audit VENUE PROOF | markets VENUE | bbo VENUE MARKET | arcus <testnet|mainnet> COMMAND"
         ),
     }
 }
@@ -974,5 +987,87 @@ mod tests {
             .unwrap();
         assert_eq!(arcus_eq["maker_fee_bps"], "0.00");
         assert_eq!(arcus_eq["taker_fee_bps"], "2.25");
+    }
+
+    #[test]
+    fn basis_portfolio_caps_cli_json_roundtrip_and_invalid_inputs() {
+        use aleph_tx::strategy::portfolio_risk::BasisPortfolioCapPlan;
+
+        let dir = std::env::temp_dir().join(format!("cv_basis_caps_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let valid_path = dir.join("valid.json");
+        let valid_json = r#"{
+            "total_cap_usd": 500.0,
+            "min_symbol_cap_usd": 50.0,
+            "max_symbol_cap_usd": 250.0,
+            "clip_fraction": 0.5,
+            "stress_rho_floor": 0.7,
+            "symbols": [
+                { "symbol": "NVDA", "sigma_bps": 12.0 },
+                { "symbol": "AAPL", "sigma_bps": 18.0 },
+                { "symbol": "MSFT", "sigma_bps": 24.0 }
+            ],
+            "corr": [
+                [1.0, 0.2, 0.1],
+                [0.2, 1.0, 0.3],
+                [0.1, 0.3, 1.0]
+            ]
+        }"#;
+        fs::write(&valid_path, valid_json).unwrap();
+
+        let plan = run_basis_portfolio_caps(valid_path.to_str().unwrap()).unwrap();
+        let pretty = serde_json::to_string_pretty(&plan).unwrap();
+        let roundtrip: BasisPortfolioCapPlan = serde_json::from_str(&pretty).unwrap();
+        assert_eq!(roundtrip.allocations.len(), plan.allocations.len());
+        assert!((roundtrip.total_cap_usd - plan.total_cap_usd).abs() <= 1e-12);
+        assert!((roundtrip.allocated_total_usd - plan.allocated_total_usd).abs() <= 1e-12);
+        assert!((roundtrip.vol_stress_multiplier - plan.vol_stress_multiplier).abs() <= 1e-12);
+        for (a, b) in roundtrip.allocations.iter().zip(plan.allocations.iter()) {
+            assert_eq!(a.symbol, b.symbol);
+            assert!((a.max_notional_usd - b.max_notional_usd).abs() <= 1e-12);
+            assert!((a.clip_usd - b.clip_usd).abs() <= 1e-12);
+        }
+        assert!(plan.allocated_total_usd <= 500.0);
+        assert!((plan.allocated_total_usd - 500.0).abs() <= 1e-9);
+        assert_eq!(plan.allocations.len(), 3);
+        assert!(plan.vol_stress_multiplier > 1.0);
+        for alloc in &plan.allocations {
+            assert!(alloc.max_notional_usd >= 50.0 - 1e-12);
+            assert!(alloc.max_notional_usd <= 250.0 + 1e-12);
+            assert!((alloc.clip_usd - alloc.max_notional_usd * 0.5).abs() <= 1e-12);
+        }
+
+        // Unknown field fails closed.
+        let unknown_path = dir.join("unknown.json");
+        fs::write(&unknown_path, r#"{"total_cap_usd": 500.0, "extra": 1}"#).unwrap();
+        assert!(run_basis_portfolio_caps(unknown_path.to_str().unwrap()).is_err());
+
+        // Asymmetric correlation fails closed.
+        let bad_corr_path = dir.join("bad_corr.json");
+        fs::write(
+            &bad_corr_path,
+            r#"{
+                "total_cap_usd": 500.0,
+                "max_symbol_cap_usd": 300.0,
+                "symbols": [
+                    { "symbol": "NVDA", "sigma_bps": 10.0 },
+                    { "symbol": "AAPL", "sigma_bps": 20.0 }
+                ],
+                "corr": [[1.0, 0.8], [0.1, 1.0]]
+            }"#,
+        )
+        .unwrap();
+        assert!(run_basis_portfolio_caps(bad_corr_path.to_str().unwrap()).is_err());
+
+        // Empty symbols fails closed.
+        let empty_path = dir.join("empty.json");
+        fs::write(
+            &empty_path,
+            r#"{"total_cap_usd": 500.0, "max_symbol_cap_usd": 250.0, "symbols": [], "corr": []}"#,
+        )
+        .unwrap();
+        assert!(run_basis_portfolio_caps(empty_path.to_str().unwrap()).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

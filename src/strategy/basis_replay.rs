@@ -214,10 +214,44 @@ impl OrphanUnwindConfig {
     }
 }
 
+/// Synthetic exchange-originated HTTP 429 rate-limit burst event injected at `trigger_at_ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SyntheticRateLimitBurst {
+    /// Simulation timestamp (`ms`) at or after which the 429 burst fires once.
+    pub trigger_at_ms: u64,
+    /// Target leg whose budget records the 429 (`Hedge` default = shared Lighter L1).
+    pub leg: PairedLeg,
+    /// Optional `Retry-After` cooldown override (`ms`); `None` enforces at least 60s (`LighterStandardBudget::MIN_COOLDOWN_MS`).
+    pub retry_after_ms: Option<u64>,
+}
+
+impl Default for SyntheticRateLimitBurst {
+    fn default() -> Self {
+        Self {
+            trigger_at_ms: 0,
+            leg: PairedLeg::Hedge,
+            retry_after_ms: None,
+        }
+    }
+}
+
+impl SyntheticRateLimitBurst {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(ms) = self.retry_after_ms {
+            ensure!(
+                ms > 0,
+                "synthetic_rate_limit_bursts.retry_after_ms must be > 0"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Venue execution latency, feed latency, cancel-in-flight, sequencing, book depletion,
 /// and per-leg order-rate configuration for [`run_continuous_basis_replay`].
 /// Defaults preserve legacy zero-delay/unlimited replay while enabling W38 book depletion.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ReplayExecutionLatencyConfig {
     /// Execution arrival delay on primary-leg IOC/taker orders (`ms`, default `0`).
@@ -257,6 +291,15 @@ pub struct ReplayExecutionLatencyConfig {
     /// Opt-in active reduce-only flattening during the terminal `in_drain` window (default `false`).
     #[serde(default)]
     pub drain_flatten_positions: bool,
+    /// Optional deterministic SplitMix64 seed for additive order RTT delay jitter (`None` = disabled).
+    #[serde(default)]
+    pub jitter_seed: Option<u64>,
+    /// Maximum uniform additive RTT order delay jitter in `ms` (`0` = disabled, bit-identical).
+    #[serde(default)]
+    pub order_delay_jitter_ms: u64,
+    /// Optional opt-in synthetic exchange HTTP 429 burst events (default empty).
+    #[serde(default)]
+    pub synthetic_rate_limit_bursts: Vec<SyntheticRateLimitBurst>,
 }
 
 impl Default for ReplayExecutionLatencyConfig {
@@ -278,6 +321,9 @@ impl Default for ReplayExecutionLatencyConfig {
             orphan_unwind: OrphanUnwindConfig::default(),
             max_worst_case_residual_notional_usd: None,
             drain_flatten_positions: false,
+            jitter_seed: None,
+            order_delay_jitter_ms: 0,
+            synthetic_rate_limit_bursts: Vec::new(),
         }
     }
 }
@@ -305,6 +351,9 @@ impl ReplayExecutionLatencyConfig {
                 cap.is_finite() && cap > 0.0,
                 "execution_latency.max_worst_case_residual_notional_usd must be finite and > 0"
             );
+        }
+        for burst in &self.synthetic_rate_limit_bursts {
+            burst.validate()?;
         }
         Ok(())
     }
@@ -720,12 +769,31 @@ impl RestBudgetPool {
             Self::LighterStandard(b) => b.record_dispatch(now_ms, weight),
         }
     }
+
+    fn record_rate_limit(&mut self, now_ms: u64, retry_after_ms: Option<u64>) -> bool {
+        match self {
+            Self::SlidingWindow(b) => b.record_rate_limit(now_ms),
+            Self::LighterStandard(b) => b.record_rate_limit(now_ms, retry_after_ms),
+        }
+    }
+
+    fn utilization_pct(&mut self, now_ms: u64) -> f64 {
+        match self {
+            Self::SlidingWindow(b) => b.utilization_pct(now_ms),
+            Self::LighterStandard(b) => {
+                (f64::from(b.used_weight(now_ms))
+                    / f64::from(LighterStandardBudget::HARD_CAP_PER_MIN))
+                    * 100.0
+            }
+        }
+    }
 }
 
 struct ReplayLegBudget {
     create_budget: VenueOrderBudget,
     cancel_budget: Option<VenueOrderBudget>,
     rest_budget: Option<RestBudgetPool>,
+    synthetic_cooldown_until_ms: u64,
 }
 
 impl ReplayLegBudget {
@@ -735,6 +803,7 @@ impl ReplayLegBudget {
                 create_budget: VenueOrderBudget::new(c)?,
                 cancel_budget: None,
                 rest_budget: None,
+                synthetic_cooldown_until_ms: 0,
             }),
             ReplayLegBudgetConfig::LighterStandard(c) => {
                 c.validate()?;
@@ -793,12 +862,16 @@ impl ReplayLegBudget {
                         BatchQuotaMode::PerTransaction,
                     )?),
                     rest_budget: Some(rest_pool),
+                    synthetic_cooldown_until_ms: 0,
                 })
             }
         }
     }
 
     fn admit_create(&mut self, now_ms: u64, class: OrderIntentClass) -> bool {
+        if !class.is_exempt() && now_ms < self.synthetic_cooldown_until_ms {
+            return false;
+        }
         let create_ok = self.create_budget.admit(now_ms, class, 1).is_allowed();
         let rest_ok = self
             .rest_budget
@@ -823,6 +896,46 @@ impl ReplayLegBudget {
         } else {
             self.create_budget.record_dispatch(now_ms, 1);
         }
+    }
+
+    fn record_rate_limit(&mut self, now_ms: u64) -> bool {
+        self.synthetic_cooldown_until_ms = self
+            .synthetic_cooldown_until_ms
+            .max(now_ms.saturating_add(LighterStandardBudget::MIN_COOLDOWN_MS));
+        let mut halted = self.create_budget.record_rate_limit(now_ms);
+        if let Some(cancel) = self.cancel_budget.as_mut() {
+            halted |= cancel.record_rate_limit(now_ms);
+        }
+        if let Some(rest) = self.rest_budget.as_mut() {
+            halted |= rest.record_rate_limit(now_ms, None);
+        }
+        halted
+    }
+
+    fn record_rate_limit_with_retry(&mut self, now_ms: u64, retry_after_ms: Option<u64>) -> bool {
+        let Some(ra) = retry_after_ms else {
+            return self.record_rate_limit(now_ms);
+        };
+        self.synthetic_cooldown_until_ms = self
+            .synthetic_cooldown_until_ms
+            .max(now_ms.saturating_add(ra));
+        let mut halted = self.create_budget.record_rate_limit(now_ms);
+        if let Some(cancel) = self.cancel_budget.as_mut() {
+            halted |= cancel.record_rate_limit(now_ms);
+        }
+        if let Some(rest) = self.rest_budget.as_mut() {
+            halted |= rest.record_rate_limit(now_ms, Some(ra));
+        }
+        halted
+    }
+
+    fn utilization_pct(&mut self, now_ms: u64) -> f64 {
+        let create_pct = self.create_budget.utilization_pct(now_ms);
+        let rest_pct = self
+            .rest_budget
+            .as_mut()
+            .map_or(0.0, |r| r.utilization_pct(now_ms));
+        create_pct.max(rest_pct)
     }
 }
 
@@ -1211,6 +1324,22 @@ fn pending_cancel_notional_usd(
     total
 }
 
+#[inline]
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PortfolioEntryCandidate {
+    candidate_usd: f64,
+    raw_edge_bp: f64,
+    req_edge_bp: f64,
+}
+
 struct ReplayRunner<'a> {
     cfg: &'a BasisReplayConfig,
     engine: BasisCoreEngine,
@@ -1234,6 +1363,9 @@ struct ReplayRunner<'a> {
     primary_cost: Decimal,
     hedge_cost: Decimal,
     ledger: ReplayCashLedger,
+    jitter_state: Option<u64>,
+    order_delay_jitter_ms: u64,
+    synthetic_rate_limit_until_ms: [u64; 2],
     entries_filled: u64,
     exits_filled: u64,
     primary_adl_reduce_only_fills: u64,
@@ -1259,6 +1391,7 @@ impl<'a> ReplayRunner<'a> {
         cfg: &'a BasisReplayConfig,
         shared_primary_budget: Option<SharedBudgetHandle>,
         shared_hedge_budget: Option<SharedBudgetHandle>,
+        sym_idx: usize,
     ) -> Result<Self> {
         let effective_core = effective_core_with_roundtrip_fee_gate(cfg);
         let engine = BasisCoreEngine::new(effective_core, cfg.constraints)?;
@@ -1297,6 +1430,10 @@ impl<'a> ReplayRunner<'a> {
             .primary_step_size
             .min(cfg.constraints.hedge_step_size)
             * Decimal::new(5, 1);
+        let jitter_state = cfg
+            .execution_latency
+            .jitter_seed
+            .map(|seed| seed ^ ((sym_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
 
         Ok(Self {
             cfg,
@@ -1329,6 +1466,9 @@ impl<'a> ReplayRunner<'a> {
                 fees_usd: 0.0_f64,
                 traded_notional_usd: 0.0_f64,
             },
+            jitter_state,
+            order_delay_jitter_ms: cfg.execution_latency.order_delay_jitter_ms,
+            synthetic_rate_limit_until_ms: [0, 0],
             entries_filled: 0,
             exits_filled: 0,
             primary_adl_reduce_only_fills: 0,
@@ -1348,6 +1488,45 @@ impl<'a> ReplayRunner<'a> {
             residual_reserve_blocked_entries: 0,
             drain_flatten_fills: 0,
         })
+    }
+
+    #[inline]
+    fn apply_order_delay_jitter(&mut self, base_delay_ms: u64) -> u64 {
+        if self.order_delay_jitter_ms == 0 {
+            return base_delay_ms;
+        }
+        let Some(ref mut state) = self.jitter_state else {
+            return base_delay_ms;
+        };
+        let span = self.order_delay_jitter_ms.saturating_add(1);
+        let jitter = splitmix64_next(state) % span;
+        base_delay_ms.saturating_add(jitter)
+    }
+
+    #[inline]
+    fn effective_order_delay_ms(&mut self, leg: PairedLeg) -> u64 {
+        let base = match leg {
+            PairedLeg::Primary => self.cfg.execution_latency.primary_order_delay_ms,
+            PairedLeg::Hedge => self.cfg.execution_latency.hedge_order_delay_ms,
+        };
+        self.apply_order_delay_jitter(base)
+    }
+
+    fn trigger_rate_limit(&mut self, leg: PairedLeg, now_ms: u64, retry_after_ms: Option<u64>) {
+        let budget = leg_budget_ref(leg, &self.primary_budget, &self.hedge_budget);
+        if let Some(b) = budget {
+            let _ = b
+                .borrow_mut()
+                .record_rate_limit_with_retry(now_ms, retry_after_ms);
+        } else {
+            let idx = match leg {
+                PairedLeg::Primary => 0,
+                PairedLeg::Hedge => 1,
+            };
+            let cooldown = retry_after_ms.unwrap_or(LighterStandardBudget::MIN_COOLDOWN_MS);
+            self.synthetic_rate_limit_until_ms[idx] =
+                self.synthetic_rate_limit_until_ms[idx].max(now_ms.saturating_add(cooldown));
+        }
     }
 
     fn has_active_execution(&self) -> bool {
@@ -1556,7 +1735,8 @@ impl<'a> ReplayRunner<'a> {
             return Ok(false);
         }
         let is_buy = pos < Decimal::ZERO;
-        let (step_size, _, leg_delay) = self.leg_params(leg);
+        let (step_size, _, base_delay) = self.leg_params(leg);
+        let leg_delay = self.apply_order_delay_jitter(base_delay);
         let qty = quantize_step_qty(pos.abs(), step_size).unwrap_or(Decimal::ZERO);
         if qty <= Decimal::ZERO {
             return Ok(false);
@@ -1740,7 +1920,8 @@ impl<'a> ReplayRunner<'a> {
         confirmed_qty: Decimal,
     ) -> Result<()> {
         let now_ms = frame.now_ms;
-        let (step2, _, delay2) = self.leg_params(tpl.leg);
+        let (step2, _, base_delay2) = self.leg_params(tpl.leg);
+        let delay2 = self.apply_order_delay_jitter(base_delay2);
         let qty2 = quantize_step_qty(confirmed_qty, step2).unwrap_or(Decimal::ZERO);
         if qty2 <= Decimal::ZERO {
             if tpl.is_entry {
@@ -1978,7 +2159,7 @@ impl<'a> ReplayRunner<'a> {
         else {
             return Ok(());
         };
-        let (_, _, leg_delay) = self.leg_params(uw.leg);
+        let leg_delay = self.effective_order_delay_ms(uw.leg);
         let budget = leg_budget_ref(uw.leg, &self.primary_budget, &self.hedge_budget);
         record_replay_leg_dispatch(budget, now_ms);
         self.last_cancel_or_order_ms = Some(now_ms);
@@ -2109,8 +2290,8 @@ impl<'a> ReplayRunner<'a> {
         vis_h_rx_ms: u64,
     ) -> Result<()> {
         let now_ms = frame.now_ms;
-        let p_delay = self.cfg.execution_latency.primary_order_delay_ms;
-        let h_delay = self.cfg.execution_latency.hedge_order_delay_ms;
+        let p_delay = self.effective_order_delay_ms(PairedLeg::Primary);
+        let h_delay = self.effective_order_delay_ms(PairedLeg::Hedge);
 
         let close_cap = qty
             .min(reducible_qty(self.inv_primary, direction_primary_buy))
@@ -2397,14 +2578,16 @@ impl<'a> ReplayRunner<'a> {
         qty: Decimal,
         primary_limit_px: Decimal,
         hedge_limit_px: Decimal,
+        raw_edge_bp: f64,
+        req_edge_bp: f64,
         vis_p_rx_ms: u64,
         vis_h_rx_ms: u64,
-        portfolio_entry_allow: Option<&dyn Fn(f64) -> bool>,
-    ) -> Result<()> {
+        portfolio_entry_allow: Option<&dyn Fn(PortfolioEntryCandidate) -> bool>,
+    ) -> Result<bool> {
         let now_ms = frame.now_ms;
         if in_warmup || in_drain || qty <= Decimal::ZERO {
             self.reconcile_if_idle(vis_p_rx_ms, vis_h_rx_ms, now_ms);
-            return Ok(());
+            return Ok(false);
         }
 
         let cooldown_blocked = self.cfg.execution_latency.cancel_delay_ms > 0
@@ -2414,7 +2597,7 @@ impl<'a> ReplayRunner<'a> {
         if cooldown_blocked {
             self.latency_blocked_entries += 1;
             self.reconcile_if_idle(vis_p_rx_ms, vis_h_rx_ms, now_ms);
-            return Ok(());
+            return Ok(false);
         }
 
         let candidate_usd = qty.to_f64().unwrap_or(f64::MAX)
@@ -2438,31 +2621,37 @@ impl<'a> ReplayRunner<'a> {
             if unclosed_residual_usd + inflight_usd + candidate_usd > cap {
                 self.residual_reserve_blocked_entries += 1;
                 self.reconcile_if_idle(vis_p_rx_ms, vis_h_rx_ms, now_ms);
-                return Ok(());
+                return Ok(false);
             }
         }
 
         if let Some(allow_fn) = portfolio_entry_allow
-            && !allow_fn(candidate_usd)
+            && !allow_fn(PortfolioEntryCandidate {
+                candidate_usd,
+                raw_edge_bp,
+                req_edge_bp,
+            })
         {
             self.portfolio_notional_blocked_entries += 1;
             self.reconcile_if_idle(vis_p_rx_ms, vis_h_rx_ms, now_ms);
-            return Ok(());
+            return Ok(false);
         }
 
-        let budget_allowed = admit_replay_entry_budget(
-            self.primary_budget.as_ref(),
-            self.hedge_budget.as_ref(),
-            now_ms,
-        );
+        let budget_allowed = now_ms >= self.synthetic_rate_limit_until_ms[0]
+            && now_ms >= self.synthetic_rate_limit_until_ms[1]
+            && admit_replay_entry_budget(
+                self.primary_budget.as_ref(),
+                self.hedge_budget.as_ref(),
+                now_ms,
+            );
         if !budget_allowed {
             self.rate_limit_blocked_entries += 1;
             self.reconcile_if_idle(vis_p_rx_ms, vis_h_rx_ms, now_ms);
-            return Ok(());
+            return Ok(false);
         }
 
-        let p_delay = self.cfg.execution_latency.primary_order_delay_ms;
-        let h_delay = self.cfg.execution_latency.hedge_order_delay_ms;
+        let p_delay = self.effective_order_delay_ms(PairedLeg::Primary);
+        let h_delay = self.effective_order_delay_ms(PairedLeg::Hedge);
         self.entry_cycle = ActiveEntryCycle {
             active: true,
             ..ActiveEntryCycle::default()
@@ -2789,13 +2978,14 @@ impl<'a> ReplayRunner<'a> {
             }
         }
         self.reconcile_if_idle(vis_p_rx_ms, vis_h_rx_ms, now_ms);
-        Ok(())
+        Ok(true)
     }
 }
 
 struct ReplaySession<'a> {
     cfg: &'a BasisReplayConfig,
     runner: ReplayRunner<'a>,
+    fired_config_bursts: Vec<bool>,
     prev_ms: u64,
     first_eval_ms: Option<u64>,
     last_eval_ms: Option<u64>,
@@ -2819,11 +3009,14 @@ impl<'a> ReplaySession<'a> {
     fn new(
         cfg: &'a BasisReplayConfig,
         shared_hedge_budget: Option<SharedBudgetHandle>,
+        sym_idx: usize,
     ) -> Result<Self> {
         cfg.validate()?;
+        let burst_len = cfg.execution_latency.synthetic_rate_limit_bursts.len();
         Ok(Self {
             cfg,
-            runner: ReplayRunner::new_with_budgets(cfg, None, shared_hedge_budget)?,
+            runner: ReplayRunner::new_with_budgets(cfg, None, shared_hedge_budget, sym_idx)?,
+            fired_config_bursts: vec![false; burst_len],
             prev_ms: 0,
             first_eval_ms: None,
             last_eval_ms: None,
@@ -2889,6 +3082,49 @@ impl<'a> ReplaySession<'a> {
         total
     }
 
+    /// Entry-cost filled gross notional (`|inv_primary|*primary_cost + |inv_hedge|*hedge_cost`)
+    /// plus worst-case in-flight entry and un-acked cancel-entry notional (MTM-drift-invariant).
+    #[inline]
+    fn current_entry_reserved_gross_notional_usd(&self) -> f64 {
+        let mut total = self.runner.inv_primary.abs().to_f64().unwrap_or(0.0)
+            * self.runner.primary_cost.to_f64().unwrap_or(0.0)
+            + self.runner.inv_hedge.abs().to_f64().unwrap_or(0.0)
+                * self.runner.hedge_cost.to_f64().unwrap_or(0.0);
+        for pend in &self.runner.pending_legs {
+            if !pend.is_entry {
+                continue;
+            }
+            let q = pend.qty.to_f64().unwrap_or(0.0);
+            let px = pend.limit_price.to_f64().unwrap_or(match pend.leg {
+                PairedLeg::Primary => self.last_pm,
+                PairedLeg::Hedge => self.last_hm,
+            });
+            total += q * px;
+            if !pend.is_sequential_leg2
+                && let Some(tpl2) = self.runner.seq_pending_leg2
+                && tpl2.is_entry
+            {
+                let px2 = tpl2.limit_price.to_f64().unwrap_or(match tpl2.leg {
+                    PairedLeg::Primary => self.last_pm,
+                    PairedLeg::Hedge => self.last_hm,
+                });
+                total += q * px2;
+            }
+        }
+        for pc in &self.runner.pending_cancels {
+            if !pc.was_entry {
+                continue;
+            }
+            let q = pc.qty.to_f64().unwrap_or(0.0);
+            let px = pc.limit_price.to_f64().unwrap_or(match pc.leg {
+                PairedLeg::Primary => self.last_pm,
+                PairedLeg::Hedge => self.last_hm,
+            });
+            total += q * px;
+        }
+        total
+    }
+
     #[inline]
     fn current_mid_equity_delta_usd(&self) -> f64 {
         self.last_mid_eq_delta_usd
@@ -2897,8 +3133,8 @@ impl<'a> ReplaySession<'a> {
     fn step_frame(
         &mut self,
         frame: &BasisReplayFrame,
-        portfolio_entry_allow: Option<&dyn Fn(f64) -> bool>,
-    ) -> Result<()> {
+        portfolio_entry_allow: Option<&dyn Fn(PortfolioEntryCandidate) -> bool>,
+    ) -> Result<bool> {
         let idx = self.frame_count;
         self.frame_count += 1;
         let now_ms = frame.now_ms;
@@ -2915,6 +3151,20 @@ impl<'a> ReplaySession<'a> {
             );
         }
         self.prev_ms = now_ms;
+
+        for (b_idx, burst) in self
+            .cfg
+            .execution_latency
+            .synthetic_rate_limit_bursts
+            .iter()
+            .enumerate()
+        {
+            if !self.fired_config_bursts[b_idx] && now_ms >= burst.trigger_at_ms {
+                self.fired_config_bursts[b_idx] = true;
+                self.runner
+                    .trigger_rate_limit(burst.leg, now_ms, burst.retry_after_ms);
+            }
+        }
 
         let in_warmup = now_ms < self.cfg.window.eval_start_ms;
         let in_drain = now_ms > self.cfg.window.eval_end_ms;
@@ -3025,6 +3275,7 @@ impl<'a> ReplaySession<'a> {
             self.runner.reconcile_if_idle(p_rx, h_rx, now_ms);
         }
 
+        let mut entry_admitted = false;
         if !self.runner.has_active_execution()
             && let (Some(raw_vp), Some(raw_vh)) = (fed_p, fed_h)
         {
@@ -3105,7 +3356,7 @@ impl<'a> ReplaySession<'a> {
                     }
                     record_replay_leg_dispatch(self.runner.primary_budget.as_ref(), now_ms);
                     self.runner.last_cancel_or_order_ms = Some(now_ms);
-                    let delay = self.cfg.execution_latency.primary_order_delay_ms;
+                    let delay = self.runner.effective_order_delay_ms(PairedLeg::Primary);
                     if delay == 0 {
                         let (filled, _, _) = self.runner.execute_leg_on_frame(
                             PairedLeg::Primary,
@@ -3148,7 +3399,7 @@ impl<'a> ReplaySession<'a> {
                     }
                     record_replay_leg_dispatch(self.runner.hedge_budget.as_ref(), now_ms);
                     self.runner.last_cancel_or_order_ms = Some(now_ms);
-                    let delay = self.cfg.execution_latency.hedge_order_delay_ms;
+                    let delay = self.runner.effective_order_delay_ms(PairedLeg::Hedge);
                     if delay == 0 {
                         let (filled, fee_usd, _) = self.runner.execute_leg_on_frame(
                             PairedLeg::Hedge,
@@ -3210,9 +3461,11 @@ impl<'a> ReplaySession<'a> {
                     qty,
                     primary_limit_px,
                     hedge_limit_px,
+                    raw_edge_bp,
+                    req_edge_bp,
                     ..
                 } => {
-                    self.runner.handle_entry_action(
+                    entry_admitted = self.runner.handle_entry_action(
                         frame,
                         in_warmup,
                         in_drain,
@@ -3222,6 +3475,8 @@ impl<'a> ReplaySession<'a> {
                         qty,
                         primary_limit_px,
                         hedge_limit_px,
+                        raw_edge_bp,
+                        req_edge_bp,
                         vis_p_rx,
                         vis_h_rx,
                         portfolio_entry_allow,
@@ -3256,7 +3511,7 @@ impl<'a> ReplaySession<'a> {
             + post_mtm_h.to_f64().unwrap_or(0.0);
         self.last_primary = Some(frame.primary.clone());
         self.last_hedge = Some(frame.hedge.clone());
-        Ok(())
+        Ok(entry_admitted)
     }
 
     fn finalize(mut self) -> Result<(BasisReplayReport, u64)> {
@@ -3393,9 +3648,9 @@ pub fn run_continuous_basis_replay(
     frames: &[BasisReplayFrame],
 ) -> Result<BasisReplayReport> {
     ensure!(!frames.is_empty(), "basis replay frames must not be empty");
-    let mut session = ReplaySession::new(cfg, None)?;
+    let mut session = ReplaySession::new(cfg, None, 0)?;
     for frame in frames {
-        session.step_frame(frame, None)?;
+        let _ = session.step_frame(frame, None)?;
     }
     Ok(session.finalize()?.0)
 }
@@ -3613,17 +3868,105 @@ pub fn run_basis_tape_file(config_path: &Path, tape_path: &Path) -> Result<Basis
 }
 
 /// One symbol stream entry inside [`PortfolioReplayManifest`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortfolioSymbolSpec {
     pub symbol: String,
     pub venue_pair: String,
     pub config_path: PathBuf,
     pub tape_path: PathBuf,
+    #[serde(default)]
+    pub max_notional_usd_override: Option<f64>,
+    #[serde(default)]
+    pub clip_usd_override: Option<f64>,
+}
+
+impl PortfolioSymbolSpec {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.symbol.trim().is_empty() && !self.venue_pair.trim().is_empty(),
+            "portfolio manifest entry symbol and venue_pair must be non-empty"
+        );
+        if let Some(v) = self.max_notional_usd_override {
+            ensure!(
+                v.is_finite() && v > 0.0,
+                "portfolio manifest entry '{}' max_notional_usd_override must be finite and > 0",
+                self.symbol
+            );
+        }
+        if let Some(v) = self.clip_usd_override {
+            ensure!(
+                v.is_finite() && v > 0.0,
+                "portfolio manifest entry '{}' clip_usd_override must be finite and > 0",
+                self.symbol
+            );
+        }
+        Ok(())
+    }
+
+    fn apply_overrides(&self, cfg: &mut BasisReplayConfig) -> Result<()> {
+        if let Some(clip) = self.clip_usd_override {
+            cfg.core.clip_usd = clip;
+            if cfg.core.max_order_usd < clip {
+                cfg.core.max_order_usd = clip;
+            }
+        }
+        if let Some(max_n) = self.max_notional_usd_override {
+            cfg.core.max_notional_usd = max_n;
+            if cfg.core.max_total_notional_usd < max_n {
+                cfg.core.max_total_notional_usd = max_n;
+            }
+            if self.clip_usd_override.is_none() && cfg.core.clip_usd > max_n {
+                cfg.core.clip_usd = max_n;
+            }
+        }
+        cfg.validate()
+    }
+}
+
+/// High-water L1 quota & portfolio gross headroom priority admission gate.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PortfolioQuotaPriorityConfig {
+    /// Shared L1 quota utilization threshold in percent (`0.0..=100.0`, default `70.0`).
+    pub high_water_pct: f64,
+    /// Remaining portfolio gross notional headroom fraction threshold (`0.0..=1.0`, default `0.20`).
+    pub notional_reserve_frac: f64,
+    /// Extra net edge in bps required above `req_edge_bp` when in high-water or reserve zone.
+    pub high_water_extra_edge_bps: f64,
+}
+
+impl Default for PortfolioQuotaPriorityConfig {
+    fn default() -> Self {
+        Self {
+            high_water_pct: 70.0,
+            notional_reserve_frac: 0.20,
+            high_water_extra_edge_bps: 3.0,
+        }
+    }
+}
+
+impl PortfolioQuotaPriorityConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.high_water_pct.is_finite() && (0.0..=100.0).contains(&self.high_water_pct),
+            "quota_priority.high_water_pct must be finite and in [0, 100]"
+        );
+        ensure!(
+            self.notional_reserve_frac.is_finite()
+                && (0.0..=1.0).contains(&self.notional_reserve_frac),
+            "quota_priority.notional_reserve_frac must be finite and in [0, 1]"
+        );
+        ensure!(
+            self.high_water_extra_edge_bps.is_finite() && self.high_water_extra_edge_bps >= 0.0,
+            "quota_priority.high_water_extra_edge_bps must be finite and >= 0"
+        );
+        Ok(())
+    }
 }
 
 /// Manifest driving a chronological multi-symbol shared-L1-quota portfolio replay.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortfolioReplayManifest {
     #[serde(default)]
@@ -3631,6 +3974,12 @@ pub struct PortfolioReplayManifest {
     /// Optional combined paired gross notional cap (`sum(|inv_primary|*pm + |inv_hedge|*hm) <= cap`).
     #[serde(default)]
     pub portfolio_max_gross_notional_usd: Option<f64>,
+    /// Optional opt-in synthetic exchange HTTP 429 burst events (default empty).
+    #[serde(default)]
+    pub synthetic_rate_limit_bursts: Vec<SyntheticRateLimitBurst>,
+    /// Optional opt-in high-water shared quota & gross-headroom priority gate (default `None`).
+    #[serde(default)]
+    pub quota_priority: Option<PortfolioQuotaPriorityConfig>,
     pub entries: Vec<PortfolioSymbolSpec>,
 }
 
@@ -3649,11 +3998,14 @@ impl PortfolioReplayManifest {
                 "portfolio_max_gross_notional_usd must be finite and > 0"
             );
         }
+        for burst in &self.synthetic_rate_limit_bursts {
+            burst.validate()?;
+        }
+        if let Some(qp) = &self.quota_priority {
+            qp.validate()?;
+        }
         for entry in &self.entries {
-            ensure!(
-                !entry.symbol.trim().is_empty() && !entry.venue_pair.trim().is_empty(),
-                "portfolio manifest entry symbol and venue_pair must be non-empty"
-            );
+            entry.validate()?;
         }
         Ok(())
     }
@@ -3691,6 +4043,8 @@ pub struct PortfolioBasisReplayReport {
     pub portfolio_breakeven_extra_bps: Option<f64>,
     pub peak_portfolio_gross_notional_usd: f64,
     pub peak_portfolio_reserved_gross_notional_usd: f64,
+    pub peak_portfolio_entry_reserved_gross_notional_usd: f64,
+    pub mtm_drift_above_cap_events: u64,
     pub max_portfolio_drawdown_usd: f64,
     pub symbols: Vec<PortfolioSymbolResult>,
 }
@@ -3852,6 +4206,12 @@ pub fn run_portfolio_basis_replay(
         manifest.entries.len() == configs.len() && configs.len() == streams.len(),
         "portfolio manifest entries, configs, and frame streams must have matching lengths"
     );
+    let mut effective_configs = Vec::with_capacity(configs.len());
+    for (entry, base_cfg) in manifest.entries.iter().zip(configs.iter()) {
+        let mut cfg = base_cfg.clone();
+        entry.apply_overrides(&mut cfg)?;
+        effective_configs.push(cfg);
+    }
     let mut iters: Vec<BasisTapeStream> = streams
         .into_iter()
         .enumerate()
@@ -3866,7 +4226,7 @@ pub fn run_portfolio_basis_replay(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    run_portfolio_with_streams(manifest, configs, &mut iters)
+    run_portfolio_with_streams(manifest, &effective_configs, &mut iters)
 }
 
 fn run_portfolio_with_streams(
@@ -3880,8 +4240,12 @@ fn run_portfolio_with_streams(
         .transpose()?;
     let n = manifest.entries.len();
     let mut sessions = Vec::with_capacity(n);
-    for cfg in configs {
-        sessions.push(ReplaySession::new(cfg, shared_hedge_budget.clone())?);
+    for (sym_idx, cfg) in configs.iter().enumerate() {
+        sessions.push(ReplaySession::new(
+            cfg,
+            shared_hedge_budget.clone(),
+            sym_idx,
+        )?);
     }
 
     let mut current_frames: Vec<Option<BasisReplayFrame>> = Vec::with_capacity(n);
@@ -3894,13 +4258,18 @@ fn run_portfolio_with_streams(
         current_frames.push(first);
     }
 
+    let mut fired_manifest_bursts = vec![false; manifest.synthetic_rate_limit_bursts.len()];
     let mut sym_gross = vec![0.0_f64; n];
     let mut sym_reserved_gross = vec![0.0_f64; n];
+    let mut sym_entry_reserved_gross = vec![0.0_f64; n];
     let mut sym_eq_delta = vec![0.0_f64; n];
     let mut portfolio_gross = 0.0_f64;
     let mut portfolio_reserved_gross = 0.0_f64;
+    let mut portfolio_entry_reserved_gross = 0.0_f64;
     let mut peak_portfolio_gross_notional_usd = 0.0_f64;
     let mut peak_portfolio_reserved_gross_notional_usd = 0.0_f64;
+    let mut peak_portfolio_entry_reserved_gross_notional_usd = 0.0_f64;
+    let mut mtm_drift_above_cap_events = 0_u64;
     let mut portfolio_equity_delta = 0.0_f64;
     let mut peak_portfolio_equity_delta = 0.0_f64;
     let mut max_portfolio_drawdown_usd = 0.0_f64;
@@ -3909,12 +4278,58 @@ fn run_portfolio_with_streams(
         let frame = current_frames[sym_idx]
             .take()
             .expect("heap entry implies frame present");
+
+        for (b_idx, burst) in manifest.synthetic_rate_limit_bursts.iter().enumerate() {
+            if !fired_manifest_bursts[b_idx] && frame.now_ms >= burst.trigger_at_ms {
+                fired_manifest_bursts[b_idx] = true;
+                if burst.leg == PairedLeg::Hedge
+                    && let Some(ref sb) = shared_hedge_budget
+                {
+                    let _ = sb
+                        .borrow_mut()
+                        .record_rate_limit_with_retry(frame.now_ms, burst.retry_after_ms);
+                } else {
+                    for sess in &mut sessions {
+                        sess.runner.trigger_rate_limit(
+                            burst.leg,
+                            frame.now_ms,
+                            burst.retry_after_ms,
+                        );
+                    }
+                }
+            }
+        }
+
+        let quota_util_pct = if manifest.quota_priority.is_some() {
+            shared_hedge_budget
+                .as_ref()
+                .map_or(0.0, |sb| sb.borrow_mut().utilization_pct(frame.now_ms))
+        } else {
+            0.0
+        };
+
         let reserved_before = portfolio_reserved_gross;
         let gross_cap = manifest.portfolio_max_gross_notional_usd;
+        let quota_priority = manifest.quota_priority;
+        let has_shared_budget = shared_hedge_budget.is_some();
         sessions[sym_idx].step_frame(
             &frame,
-            Some(&|candidate_usd| {
-                gross_cap.is_none_or(|cap| reserved_before + 2.0 * candidate_usd <= cap)
+            Some(&|cand| {
+                if !gross_cap.is_none_or(|cap| reserved_before + 2.0 * cand.candidate_usd <= cap) {
+                    return false;
+                }
+                if let Some(qp) = quota_priority {
+                    let over_quota = has_shared_budget && quota_util_pct > qp.high_water_pct;
+                    let low_headroom = gross_cap.is_some_and(|cap| {
+                        (cap - reserved_before) / cap < qp.notional_reserve_frac
+                    });
+                    if (over_quota || low_headroom)
+                        && cand.raw_edge_bp < cand.req_edge_bp + qp.high_water_extra_edge_bps
+                    {
+                        return false;
+                    }
+                }
+                true
             }),
         )?;
 
@@ -3929,6 +4344,21 @@ fn run_portfolio_with_streams(
         sym_reserved_gross[sym_idx] = new_reserved;
         peak_portfolio_reserved_gross_notional_usd =
             peak_portfolio_reserved_gross_notional_usd.max(portfolio_reserved_gross);
+
+        let new_entry_reserved = sessions[sym_idx].current_entry_reserved_gross_notional_usd();
+        portfolio_entry_reserved_gross = (portfolio_entry_reserved_gross
+            - sym_entry_reserved_gross[sym_idx]
+            + new_entry_reserved)
+            .max(0.0);
+        sym_entry_reserved_gross[sym_idx] = new_entry_reserved;
+        peak_portfolio_entry_reserved_gross_notional_usd =
+            peak_portfolio_entry_reserved_gross_notional_usd.max(portfolio_entry_reserved_gross);
+        if let Some(cap) = gross_cap
+            && (portfolio_gross > cap + 1e-9 || portfolio_reserved_gross > cap + 1e-9)
+            && portfolio_entry_reserved_gross <= cap + 0.01
+        {
+            mtm_drift_above_cap_events += 1;
+        }
 
         let new_eq = sessions[sym_idx].current_mid_equity_delta_usd();
         portfolio_equity_delta += new_eq - sym_eq_delta[sym_idx];
@@ -4018,6 +4448,8 @@ fn run_portfolio_with_streams(
         portfolio_breakeven_extra_bps,
         peak_portfolio_gross_notional_usd,
         peak_portfolio_reserved_gross_notional_usd,
+        peak_portfolio_entry_reserved_gross_notional_usd,
+        mtm_drift_above_cap_events,
         max_portfolio_drawdown_usd,
         symbols: symbol_results,
     })
@@ -4069,9 +4501,9 @@ pub fn run_portfolio_basis_manifest_file(
         );
         let raw_cfg = fs::read_to_string(&cfg_path)
             .with_context(|| format!("read basis config '{}'", cfg_path.display()))?;
-        let cfg: BasisReplayConfig = serde_json::from_str(&raw_cfg)
+        let mut cfg: BasisReplayConfig = serde_json::from_str(&raw_cfg)
             .with_context(|| format!("parse BasisReplayConfig '{}'", cfg_path.display()))?;
-        cfg.validate()?;
+        entry.apply_overrides(&mut cfg)?;
         let tape_path = resolve_manifest_path(base_dir, &entry.tape_path);
         let stream = BasisTapeStream::open(&tape_path, &cfg)?;
         configs.push(cfg);
@@ -5741,14 +6173,17 @@ mod tests {
                     venue_pair: "trade_xyz_x_lighter".to_owned(),
                     config_path: PathBuf::from("a.json"),
                     tape_path: PathBuf::from("a.ndjson"),
+                    ..Default::default()
                 },
                 PortfolioSymbolSpec {
                     symbol: "SYM_B".to_owned(),
                     venue_pair: "trade_xyz_x_lighter".to_owned(),
                     config_path: PathBuf::from("b.json"),
                     tape_path: PathBuf::from("b.ndjson"),
+                    ..Default::default()
                 },
             ],
+            ..Default::default()
         };
 
         // Both SYM_A and SYM_B want to enter 2 times within 60s; independent quota would allow 4 entries,
@@ -5799,14 +6234,17 @@ mod tests {
                     venue_pair: "trade_xyz_x_lighter".to_owned(),
                     config_path: PathBuf::from("a.json"),
                     tape_path: PathBuf::from("a.ndjson"),
+                    ..Default::default()
                 },
                 PortfolioSymbolSpec {
                     symbol: "SYM_B".to_owned(),
                     venue_pair: "trade_xyz_x_lighter".to_owned(),
                     config_path: PathBuf::from("b.json"),
                     tape_path: PathBuf::from("b.ndjson"),
+                    ..Default::default()
                 },
             ],
+            ..Default::default()
         };
 
         let f_a1 = mk_frame(2_000, "99.98", "100.00", "100.12", "100.14", None); // enter A
@@ -5861,8 +6299,10 @@ mod tests {
                         venue_pair: "trade_xyz_x_lighter".to_owned(),
                         config_path: PathBuf::from(format!("{sym}.json")),
                         tape_path: PathBuf::from(format!("{sym}.ndjson")),
+                        ..Default::default()
                     })
                     .collect(),
+                ..Default::default()
             };
 
             let streams = [0_u64, 5, 10, 15]
@@ -5927,7 +6367,9 @@ mod tests {
                 venue_pair: "entropy_x_lighter".to_owned(),
                 config_path: PathBuf::from("nvda.json"),
                 tape_path: PathBuf::from("nvda.ndjson"),
+                ..Default::default()
             }],
+            ..Default::default()
         };
         let port = run_portfolio_basis_replay(&manifest, &[cfg], vec![frames]).unwrap();
         assert_eq!(port.symbols.len(), 1);
@@ -5937,6 +6379,370 @@ mod tests {
             (port.portfolio_terminal_net_equity_delta_usd - single.terminal_net_equity_delta_usd)
                 .abs()
                 < 1e-12
+        );
+    }
+
+    #[test]
+    fn portfolio_replay_entry_reserved_stays_within_cap_when_mtm_drifts_above_cap() {
+        let mut cfg = latency_test_base_config();
+        cfg.core.persist_ms = 0;
+        cfg.core.entry_bp = 5.0;
+        cfg.core.exit_bp = 20.0; // prevent exit during upward MTM drift
+        cfg.core.clip_usd = 50.0;
+        cfg.core.max_notional_usd = 100.0;
+        cfg.core.max_order_usd = 50.0;
+        cfg.core.max_total_notional_usd = 100.0;
+        cfg.window = ReplayWindowSpec {
+            warmup_start_ms: 1_000,
+            eval_start_ms: 1_000,
+            eval_end_ms: 10_000,
+            drain_end_ms: 10_000,
+        };
+
+        let manifest = PortfolioReplayManifest {
+            shared_hedge_budget: None,
+            portfolio_max_gross_notional_usd: Some(200.0),
+            entries: ["SYM_A", "SYM_B"]
+                .into_iter()
+                .map(|sym| PortfolioSymbolSpec {
+                    symbol: sym.to_owned(),
+                    venue_pair: "entropy_x_lighter".to_owned(),
+                    config_path: PathBuf::from(format!("{sym}.json")),
+                    tape_path: PathBuf::from(format!("{sym}.ndjson")),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+
+        // SYM_A & SYM_B enter ~$98.06 each (~$196.12 total <= $200 cap).
+        // Then both legs drift +5% to ~105.00 so MTM gross exceeds $200 while entry-cost stays <= $200.
+        let s_a = vec![
+            mk_frame(2_000, "99.98", "100.00", "100.12", "100.14", None),
+            mk_frame(3_000, "104.99", "105.01", "105.00", "105.02", None),
+        ];
+        let s_b = vec![
+            mk_frame(2_100, "99.98", "100.00", "100.12", "100.14", None),
+            mk_frame(3_100, "104.99", "105.01", "105.00", "105.02", None),
+        ];
+
+        let rep = run_portfolio_basis_replay(&manifest, &[cfg.clone(), cfg], vec![s_a, s_b])
+            .expect("portfolio replay should succeed");
+
+        assert_eq!(rep.total_entries_filled, 2);
+        assert!(
+            rep.peak_portfolio_entry_reserved_gross_notional_usd > 190.0
+                && rep.peak_portfolio_entry_reserved_gross_notional_usd <= 200.0,
+            "entry-reserved peak {} must stay <= cap 200.0",
+            rep.peak_portfolio_entry_reserved_gross_notional_usd
+        );
+        assert!(
+            rep.peak_portfolio_gross_notional_usd > 200.0,
+            "MTM gross peak {} expected > 200.0 after +5% price drift",
+            rep.peak_portfolio_gross_notional_usd
+        );
+        assert!(
+            rep.peak_portfolio_reserved_gross_notional_usd > 200.0,
+            "MTM reserved peak {} expected > 200.0 after +5% price drift",
+            rep.peak_portfolio_reserved_gross_notional_usd
+        );
+        assert!(
+            rep.mtm_drift_above_cap_events > 0,
+            "expected mtm_drift_above_cap_events > 0 when MTM exceeds cap while entry-reserved stays within cap"
+        );
+    }
+
+    #[test]
+    fn synthetic_rate_limit_burst_blocks_entries_for_60s_while_allowing_exits_and_orphan_unwind() {
+        let mut cfg = latency_test_base_config();
+        cfg.core.persist_ms = 0;
+        cfg.core.entry_bp = 5.0;
+        cfg.core.exit_bp = 0.0;
+        cfg.core.clip_usd = 50.0;
+        cfg.window = ReplayWindowSpec {
+            warmup_start_ms: 1_000,
+            eval_start_ms: 1_000,
+            eval_end_ms: 80_000,
+            drain_end_ms: 80_000,
+        };
+
+        let shared_budget =
+            ReplayLegBudgetConfig::LighterStandard(LighterStandardLegBudgetConfig {
+                window_ms: 60_000,
+                max_creates_per_window: 40,
+                max_cancels_per_window: 40,
+                max_rest_per_window: 60,
+                entry_soft_cap_pct: 100,
+                cooldown_ms_on_rate_limit: 60_000,
+                max_consecutive_rate_limits_before_halt: 3,
+            });
+        let manifest = PortfolioReplayManifest {
+            shared_hedge_budget: Some(shared_budget),
+            portfolio_max_gross_notional_usd: None,
+            synthetic_rate_limit_bursts: vec![SyntheticRateLimitBurst {
+                trigger_at_ms: 3_000,
+                leg: PairedLeg::Hedge,
+                retry_after_ms: None,
+            }],
+            entries: vec![
+                PortfolioSymbolSpec {
+                    symbol: "SYM_A".to_owned(),
+                    venue_pair: "entropy_x_lighter".to_owned(),
+                    config_path: PathBuf::from("a.json"),
+                    tape_path: PathBuf::from("a.ndjson"),
+                    ..Default::default()
+                },
+                PortfolioSymbolSpec {
+                    symbol: "SYM_B".to_owned(),
+                    venue_pair: "entropy_x_lighter".to_owned(),
+                    config_path: PathBuf::from("b.json"),
+                    tape_path: PathBuf::from("b.ndjson"),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let s_a = vec![
+            mk_frame(2_000, "99.98", "100.00", "100.12", "100.14", None), // enters before 429
+            mk_frame(5_000, "100.05", "100.07", "99.98", "100.00", None), // exits during 60s 429 cooldown
+        ];
+        let s_b = vec![
+            mk_frame(4_000, "99.98", "100.00", "100.12", "100.14", None), // blocked during 60s 429 cooldown
+            mk_frame(64_000, "99.98", "100.00", "100.12", "100.14", None), // allowed after 60s cooldown (3000 + 60000 = 63000)
+        ];
+
+        let rep = run_portfolio_basis_replay(&manifest, &[cfg.clone(), cfg], vec![s_a, s_b])
+            .expect("portfolio 429 burst replay should succeed");
+
+        assert_eq!(rep.symbols[0].report.entries_filled, 1);
+        assert_eq!(rep.symbols[0].report.exits_filled, 1);
+        assert_eq!(rep.symbols[1].report.rate_limit_blocked_entries, 1);
+        assert_eq!(rep.symbols[1].report.entries_filled, 1);
+
+        // Also verify orphan unwind remains strictly exempt during 60s 429 cooldown.
+        let mut uw_cfg = latency_test_base_config();
+        uw_cfg.core.persist_ms = 0;
+        uw_cfg.core.entry_bp = 5.0;
+        uw_cfg.core.exit_bp = 0.0;
+        uw_cfg.execution_latency.execution_mode = ReplayExecutionMode::SequentialBounded;
+        uw_cfg.execution_latency.sequential_first_leg = PairedLeg::Primary;
+        uw_cfg.execution_latency.primary_order_delay_ms = 0;
+        uw_cfg.execution_latency.hedge_order_delay_ms = 50;
+        uw_cfg.execution_latency.orphan_unwind = OrphanUnwindConfig {
+            enabled: true,
+            unwind_delay_ms: 10,
+            protective_limit_bps: 20.0,
+            max_retries: 3,
+            retry_interval_ms: 10,
+            max_hold_ms: 1_000,
+        };
+        uw_cfg.execution_latency.primary_order_budget = Some(shared_budget);
+        uw_cfg.execution_latency.hedge_order_budget = Some(shared_budget);
+        uw_cfg.execution_latency.synthetic_rate_limit_bursts = vec![SyntheticRateLimitBurst {
+            trigger_at_ms: 2_020,
+            leg: PairedLeg::Primary,
+            retry_after_ms: None,
+        }];
+        uw_cfg.window = ReplayWindowSpec {
+            warmup_start_ms: 1_000,
+            eval_start_ms: 1_000,
+            eval_end_ms: 10_000,
+            drain_end_ms: 10_000,
+        };
+
+        let uw_frames = vec![
+            mk_frame(2_000, "99.98", "100.00", "100.12", "100.14", None), // Primary fills immediately, Hedge queued for 2050
+            mk_frame(2_020, "99.98", "100.00", "100.12", "100.14", None), // 429 burst hits Primary
+            mk_frame(2_050, "99.98", "100.00", "99.50", "99.52", None), // Hedge misses -> arms Primary orphan unwind
+            mk_frame(2_060, "99.98", "100.00", "99.50", "99.52", None), // Primary orphan unwind executes despite 429 cooldown!
+            mk_frame(3_000, "99.98", "100.00", "100.12", "100.14", None), // New entry blocked by 429 cooldown
+        ];
+        let uw_rep = run_continuous_basis_replay(&uw_cfg, &uw_frames)
+            .expect("orphan unwind under 429 burst should succeed");
+        assert_eq!(uw_rep.single_leg_orphans, 1);
+        assert_eq!(uw_rep.orphan_unwind_fills, 1);
+        assert_eq!(uw_rep.rate_limit_blocked_entries, 1);
+        assert!(uw_rep.terminal_inv_primary.abs() <= 1e-12);
+    }
+
+    #[test]
+    fn deterministic_jitter_seed_reproducibility_and_default_bit_parity() {
+        let mut base_cfg = latency_test_base_config();
+        base_cfg.core.persist_ms = 0;
+        base_cfg.core.entry_bp = 5.0;
+        base_cfg.core.exit_bp = 0.0;
+        base_cfg.execution_latency.execution_mode = ReplayExecutionMode::Simultaneous;
+        base_cfg.execution_latency.primary_order_delay_ms = 0;
+        base_cfg.execution_latency.hedge_order_delay_ms = 0;
+        base_cfg.window = ReplayWindowSpec {
+            warmup_start_ms: 1_000,
+            eval_start_ms: 1_000,
+            eval_end_ms: 10_000,
+            drain_end_ms: 10_000,
+        };
+
+        let frames = vec![
+            mk_frame(2_000, "99.98", "100.00", "100.12", "100.14", None), // attractive entry
+            mk_frame(2_030, "99.98", "100.00", "99.80", "99.82", None), // hedge bid drops -> delayed arrival > 30ms misses!
+            mk_frame(2_120, "100.05", "100.07", "99.98", "100.00", None), // exit opportunity
+        ];
+
+        let baseline = run_continuous_basis_replay(&base_cfg, &frames).unwrap();
+
+        let mut zero_jitter_cfg = base_cfg.clone();
+        zero_jitter_cfg.execution_latency.jitter_seed = Some(42);
+        zero_jitter_cfg.execution_latency.order_delay_jitter_ms = 0;
+        assert_eq!(
+            run_continuous_basis_replay(&zero_jitter_cfg, &frames).unwrap(),
+            baseline
+        );
+
+        let mut jitter_cfg_a = base_cfg.clone();
+        jitter_cfg_a.execution_latency.jitter_seed = Some(12345);
+        jitter_cfg_a.execution_latency.order_delay_jitter_ms = 80;
+        let run1 = run_continuous_basis_replay(&jitter_cfg_a, &frames).unwrap();
+        let run2 = run_continuous_basis_replay(&jitter_cfg_a, &frames).unwrap();
+        assert_eq!(
+            run1, run2,
+            "same SplitMix64 jitter seed must be bit-identical"
+        );
+
+        // Verify jitter actually alters execution outcomes vs zero-delay baseline when delay > 0.
+        assert!(
+            run1.delayed_order_misses > 0 || run1 != baseline,
+            "non-zero jitter should perturb arrival timing vs zero-delay baseline"
+        );
+    }
+
+    #[test]
+    fn portfolio_quota_priority_admits_high_edge_and_blocks_low_edge_at_high_water() {
+        let mut cfg = latency_test_base_config();
+        cfg.core.persist_ms = 0;
+        cfg.core.entry_bp = 5.0;
+        cfg.core.exit_bp = 20.0;
+        cfg.core.clip_usd = 50.0;
+        cfg.core.max_notional_usd = 400.0;
+        cfg.core.max_order_usd = 50.0;
+        cfg.core.max_total_notional_usd = 400.0;
+        cfg.window = ReplayWindowSpec {
+            warmup_start_ms: 1_000,
+            eval_start_ms: 1_000,
+            eval_end_ms: 20_000,
+            drain_end_ms: 20_000,
+        };
+
+        // Shared quota max = 4 creates/60s, high_water_pct = 50% (exceeded once 3/4 = 75% used).
+        // Also cap = $500, notional_reserve_frac = 0.25 (below 25% headroom also triggers extra edge).
+        let manifest = PortfolioReplayManifest {
+            shared_hedge_budget: Some(ReplayLegBudgetConfig::SlidingWindow(OrderBudgetConfig {
+                window_ms: 60_000,
+                max_weight_per_window: 4,
+                entry_soft_cap_pct: 100,
+                cooldown_ms_on_rate_limit: 60_000,
+                max_consecutive_rate_limits_before_halt: 3,
+            })),
+            portfolio_max_gross_notional_usd: Some(500.0),
+            quota_priority: Some(PortfolioQuotaPriorityConfig {
+                high_water_pct: 50.0,
+                notional_reserve_frac: 0.25,
+                high_water_extra_edge_bps: 10.0, // requires 5 + 10 = 15 bps at high water
+            }),
+            entries: vec![
+                PortfolioSymbolSpec {
+                    symbol: "SYM_A".to_owned(),
+                    venue_pair: "entropy_x_lighter".to_owned(),
+                    config_path: PathBuf::from("a.json"),
+                    tape_path: PathBuf::from("a.ndjson"),
+                    ..Default::default()
+                },
+                PortfolioSymbolSpec {
+                    symbol: "SYM_B".to_owned(),
+                    venue_pair: "entropy_x_lighter".to_owned(),
+                    config_path: PathBuf::from("b.json"),
+                    tape_path: PathBuf::from("b.ndjson"),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 3 low-edge entries (~8 bps: 100.08/100.00 - 1 = 8 bps) push shared quota to 3/4 = 75% > 50%.
+        let s_a = vec![
+            mk_frame(2_000, "99.98", "100.00", "100.08", "100.10", None), // used=1 (25%) -> admitted
+            mk_frame(3_000, "99.98", "100.00", "100.08", "100.10", None), // used=2 (50%, not >50%) -> admitted
+            mk_frame(4_000, "99.98", "100.00", "100.08", "100.10", None), // used=3 (75% > 50%) -> admitted? Wait: checked before dispatch!
+            mk_frame(5_000, "99.98", "100.00", "100.08", "100.10", None), // used=3 (75% > 50%) & low edge 8 bps < 15 bps -> BLOCKED!
+        ];
+        // SYM_B arrives at t=6000 with high edge (~20 bps: 100.20/100.00 - 1 = 20 bps >= 15 bps) -> ADMITTED!
+        let s_b = vec![mk_frame(6_000, "99.98", "100.00", "100.20", "100.22", None)];
+
+        let rep = run_portfolio_basis_replay(&manifest, &[cfg.clone(), cfg], vec![s_a, s_b])
+            .expect("quota priority replay should succeed");
+
+        assert_eq!(rep.symbols[0].report.entries_filled, 3);
+        assert_eq!(rep.symbols[0].portfolio_notional_blocked_entries, 1);
+        assert_eq!(rep.symbols[1].report.entries_filled, 1);
+        assert_eq!(rep.symbols[1].portfolio_notional_blocked_entries, 0);
+    }
+
+    #[test]
+    fn portfolio_manifest_backward_compat_json_and_per_entry_overrides() {
+        // Legacy JSON without new optional fields must still deserialize cleanly.
+        let legacy_json = r#"{
+            "portfolio_max_gross_notional_usd": 500.0,
+            "entries": [
+                {
+                    "symbol": "NVDA",
+                    "venue_pair": "entropy_x_lighter",
+                    "config_path": "nvda.json",
+                    "tape_path": "nvda.ndjson"
+                }
+            ]
+        }"#;
+        let parsed_legacy: PortfolioReplayManifest =
+            serde_json::from_str(legacy_json).expect("legacy manifest JSON must parse");
+        parsed_legacy.validate().unwrap();
+        assert!(parsed_legacy.quota_priority.is_none());
+        assert!(parsed_legacy.synthetic_rate_limit_bursts.is_empty());
+        assert!(parsed_legacy.entries[0].max_notional_usd_override.is_none());
+        assert!(parsed_legacy.entries[0].clip_usd_override.is_none());
+
+        // Per-entry overrides should scale clip_usd and max_notional_usd cleanly.
+        let mut cfg = latency_test_base_config();
+        cfg.core.persist_ms = 0;
+        cfg.core.entry_bp = 5.0;
+        cfg.core.exit_bp = 20.0;
+        cfg.core.clip_usd = 50.0;
+        cfg.core.max_notional_usd = 100.0;
+        cfg.core.max_order_usd = 50.0;
+        cfg.core.max_total_notional_usd = 100.0;
+        cfg.window = ReplayWindowSpec {
+            warmup_start_ms: 1_000,
+            eval_start_ms: 1_000,
+            eval_end_ms: 10_000,
+            drain_end_ms: 10_000,
+        };
+
+        let override_manifest = PortfolioReplayManifest {
+            portfolio_max_gross_notional_usd: Some(500.0),
+            entries: vec![PortfolioSymbolSpec {
+                symbol: "NVDA".to_owned(),
+                venue_pair: "entropy_x_lighter".to_owned(),
+                config_path: PathBuf::from("nvda.json"),
+                tape_path: PathBuf::from("nvda.ndjson"),
+                max_notional_usd_override: Some(150.0),
+                clip_usd_override: Some(150.0),
+            }],
+            ..Default::default()
+        };
+        let frames = vec![mk_frame(2_000, "99.98", "100.00", "100.12", "100.14", None)];
+        let rep = run_portfolio_basis_replay(&override_manifest, &[cfg], vec![frames]).unwrap();
+        assert_eq!(rep.total_entries_filled, 1);
+        assert!(
+            rep.peak_portfolio_entry_reserved_gross_notional_usd > 250.0,
+            "clip_usd_override=150 should produce ~300 paired gross notional, got {}",
+            rep.peak_portfolio_entry_reserved_gross_notional_usd
         );
     }
 }

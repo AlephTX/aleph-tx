@@ -188,6 +188,69 @@ pub struct PortfolioRiskEvaluation {
     pub stress_on_allocated_notional: Option<PerpStressReport>,
 }
 
+/// Per-symbol volatility input for [`allocate_basis_portfolio_caps`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BasisSymbolInput {
+    pub symbol: String,
+    pub sigma_bps: f64,
+}
+
+/// Request parameters for [`allocate_basis_portfolio_caps`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BasisPortfolioCapRequest {
+    pub total_cap_usd: f64,
+    pub min_symbol_cap_usd: f64,
+    pub max_symbol_cap_usd: f64,
+    pub clip_fraction: f64,
+    pub stress_rho_floor: f64,
+    pub symbols: Vec<BasisSymbolInput>,
+    pub corr: Vec<Vec<f64>>,
+}
+
+impl Default for BasisPortfolioCapRequest {
+    fn default() -> Self {
+        Self {
+            total_cap_usd: 0.0,
+            min_symbol_cap_usd: 0.0,
+            max_symbol_cap_usd: 0.0,
+            clip_fraction: 0.5,
+            stress_rho_floor: 0.70,
+            symbols: Vec::new(),
+            corr: Vec::new(),
+        }
+    }
+}
+
+/// Per-symbol bounded notional cap, clip size, and Euler risk contributions produced by
+/// [`allocate_basis_portfolio_caps`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BasisSymbolCapAllocation {
+    pub symbol: String,
+    pub sigma_bps: f64,
+    pub inverse_vol_weight: f64,
+    pub weight: f64,
+    pub max_notional_usd: f64,
+    pub clip_usd: f64,
+    pub base_risk_contribution: f64,
+    pub stressed_risk_contribution: f64,
+}
+
+/// Portfolio-level bounded basis cap plan produced by [`allocate_basis_portfolio_caps`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BasisPortfolioCapPlan {
+    pub total_cap_usd: f64,
+    pub allocated_total_usd: f64,
+    pub stress_rho_floor: f64,
+    pub base_portfolio_vol_bps: f64,
+    pub stressed_portfolio_vol_bps: f64,
+    pub vol_stress_multiplier: f64,
+    pub max_stressed_risk_contribution: f64,
+    pub stressed_corr: Vec<Vec<f64>>,
+    pub allocations: Vec<BasisSymbolCapAllocation>,
+}
+
 fn check_positive_finite(val: f64, field: &'static str) -> Result<(), PortfolioRiskError> {
     if !val.is_finite() || val <= 0.0 {
         return Err(PortfolioRiskError::InvalidValue {
@@ -777,6 +840,215 @@ pub fn evaluate_portfolio_risk_scenario(
     })
 }
 
+fn bounded_inverse_vol_notionals(
+    raw_weights: &[f64],
+    target_total: f64,
+    min_cap: f64,
+    max_cap: f64,
+) -> Result<Vec<f64>, PortfolioRiskError> {
+    let n = raw_weights.len();
+    let min_total = (n as f64) * min_cap;
+    let max_total = (n as f64) * max_cap;
+    if target_total <= min_total + 1e-12 {
+        return Ok(vec![(target_total / (n as f64)).min(max_cap); n]);
+    }
+    if max_total <= target_total + 1e-12 {
+        return Ok(vec![(target_total / (n as f64)).max(min_cap); n]);
+    }
+
+    let min_w = raw_weights.iter().copied().fold(f64::INFINITY, f64::min);
+    if !min_w.is_finite() || min_w <= 0.0 {
+        return Err(PortfolioRiskError::InvalidValue {
+            field: "sigma_bps",
+            reason: "inverse-volatility weight must be positive and finite",
+        });
+    }
+
+    let mut lo = 0.0_f64;
+    let mut hi = max_cap / (min_w * target_total);
+    if !hi.is_finite() {
+        return Err(PortfolioRiskError::InvalidValue {
+            field: "sigma_bps",
+            reason: "volatility spread caused non-finite water-filling bound",
+        });
+    }
+
+    for _ in 0..120 {
+        let mid = 0.5 * (lo + hi);
+        let sum: f64 = raw_weights
+            .iter()
+            .map(|&w| (mid * w * target_total).clamp(min_cap, max_cap))
+            .sum();
+        if sum < target_total {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+
+    let mid = 0.5 * (lo + hi);
+    let mut notionals: Vec<f64> = raw_weights
+        .iter()
+        .map(|&w| (mid * w * target_total).clamp(min_cap, max_cap))
+        .collect();
+
+    let mut excess = notionals.iter().sum::<f64>() - target_total;
+    if excess > 0.0 {
+        // Trim any sub-ulp overshoot strictly below `target_total` without violating `min_cap`.
+        let mut indices: Vec<usize> = (0..n).collect();
+        indices.sort_by(|&a, &b| notionals[b].total_cmp(&notionals[a]));
+        for idx in indices {
+            if excess <= 0.0 {
+                break;
+            }
+            let headroom = (notionals[idx] - min_cap).max(0.0);
+            if headroom > 0.0 {
+                let take = excess.min(headroom);
+                notionals[idx] -= take;
+                excess -= take;
+            }
+        }
+    }
+    Ok(notionals)
+}
+
+/// Allocate bounded per-symbol `(max_notional_usd, clip_usd)` caps within `req.total_cap_usd`
+/// using inverse-volatility weights, box-constrained water-filling, `stress_rho_floor`
+/// correlation shrinkage, and Euler risk contributions.
+pub fn allocate_basis_portfolio_caps(
+    req: &BasisPortfolioCapRequest,
+) -> Result<BasisPortfolioCapPlan, PortfolioRiskError> {
+    if req.symbols.is_empty() {
+        return Err(PortfolioRiskError::EmptyInput("symbols"));
+    }
+    check_positive_finite(req.total_cap_usd, "total_cap_usd")?;
+    check_non_negative_finite(req.min_symbol_cap_usd, "min_symbol_cap_usd")?;
+    check_positive_finite(req.max_symbol_cap_usd, "max_symbol_cap_usd")?;
+    check_unit_half_open_left(req.clip_fraction, "clip_fraction")?;
+    check_unit_closed(req.stress_rho_floor, "stress_rho_floor")?;
+
+    let n = req.symbols.len();
+    if req.min_symbol_cap_usd > req.max_symbol_cap_usd {
+        return Err(PortfolioRiskError::InfeasibleWeightCap {
+            n_legs: n,
+            detail: format!(
+                "min_symbol_cap_usd ({}) > max_symbol_cap_usd ({})",
+                req.min_symbol_cap_usd, req.max_symbol_cap_usd
+            ),
+        });
+    }
+    let min_total = (n as f64) * req.min_symbol_cap_usd;
+    if min_total > req.total_cap_usd + 1e-9 {
+        return Err(PortfolioRiskError::InfeasibleWeightCap {
+            n_legs: n,
+            detail: format!(
+                "n * min_symbol_cap_usd ({min_total}) > total_cap_usd ({})",
+                req.total_cap_usd
+            ),
+        });
+    }
+
+    let mut seen_symbols = std::collections::HashSet::with_capacity(n);
+    let mut trimmed_symbols = Vec::with_capacity(n);
+    let mut vols = Vec::with_capacity(n);
+    for (index, item) in req.symbols.iter().enumerate() {
+        let trimmed = item.symbol.trim();
+        if trimmed.is_empty() {
+            return Err(PortfolioRiskError::InvalidElement {
+                field: "symbols",
+                index,
+                reason: "symbol must be non-empty",
+            });
+        }
+        if !seen_symbols.insert(trimmed.to_ascii_uppercase()) {
+            return Err(PortfolioRiskError::InvalidElement {
+                field: "symbols",
+                index,
+                reason: "duplicate symbol",
+            });
+        }
+        if !item.sigma_bps.is_finite() || item.sigma_bps <= 0.0 {
+            return Err(PortfolioRiskError::InvalidElement {
+                field: "sigma_bps",
+                index,
+                reason: "must be positive and finite",
+            });
+        }
+        trimmed_symbols.push(trimmed.to_owned());
+        vols.push(item.sigma_bps);
+    }
+
+    validate_corr_matrix(&req.corr, n)?;
+    let raw_weights = inverse_vol_weights(&vols)?;
+    let target_total = req.total_cap_usd.min((n as f64) * req.max_symbol_cap_usd);
+    let notionals = bounded_inverse_vol_notionals(
+        &raw_weights,
+        target_total,
+        req.min_symbol_cap_usd,
+        req.max_symbol_cap_usd,
+    )?;
+
+    let allocated_total_usd: f64 = notionals.iter().sum();
+    if !allocated_total_usd.is_finite() || allocated_total_usd <= 0.0 {
+        return Err(PortfolioRiskError::InvalidValue {
+            field: "allocated_total_usd",
+            reason: "allocated total notional must be positive and finite",
+        });
+    }
+
+    let weights: Vec<f64> = notionals
+        .iter()
+        .map(|&notional| notional / allocated_total_usd)
+        .collect();
+    let (base_portfolio_vol_bps, base_rcs) = portfolio_vol_and_rc(&weights, &vols, &req.corr)?;
+    let stressed_corr = stressed_corr_matrix(&req.corr, req.stress_rho_floor)?;
+    let (stressed_portfolio_vol_bps, stressed_rcs) =
+        portfolio_vol_and_rc(&weights, &vols, &stressed_corr)?;
+    let vol_stress_multiplier = stressed_portfolio_vol_bps / base_portfolio_vol_bps;
+    let max_stressed_risk_contribution = stressed_rcs
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+
+    if !vol_stress_multiplier.is_finite() || !max_stressed_risk_contribution.is_finite() {
+        return Err(PortfolioRiskError::InvalidValue {
+            field: "vol_stress_multiplier",
+            reason: "stress evaluation produced non-finite output",
+        });
+    }
+
+    let allocations = trimmed_symbols
+        .into_iter()
+        .enumerate()
+        .map(|(i, symbol)| {
+            let max_notional_usd = notionals[i];
+            let clip_usd = max_notional_usd * req.clip_fraction;
+            BasisSymbolCapAllocation {
+                symbol,
+                sigma_bps: vols[i],
+                inverse_vol_weight: raw_weights[i],
+                weight: weights[i],
+                max_notional_usd,
+                clip_usd,
+                base_risk_contribution: base_rcs[i],
+                stressed_risk_contribution: stressed_rcs[i],
+            }
+        })
+        .collect();
+
+    Ok(BasisPortfolioCapPlan {
+        total_cap_usd: req.total_cap_usd,
+        allocated_total_usd,
+        stress_rho_floor: req.stress_rho_floor,
+        base_portfolio_vol_bps,
+        stressed_portfolio_vol_bps,
+        vol_stress_multiplier,
+        max_stressed_risk_contribution,
+        stressed_corr,
+        allocations,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1287,5 +1559,223 @@ mod tests {
         // Invalid stress_params must still fail closed when brake_scale == 0.0.
         braked.stress_params.depth_drop_frac = 1.0;
         assert!(evaluate_portfolio_risk_scenario(&braked).is_err());
+    }
+
+    #[test]
+    fn allocate_basis_portfolio_caps_respects_bounds_and_stress_rho_floor() {
+        let req = BasisPortfolioCapRequest {
+            total_cap_usd: 500.0,
+            min_symbol_cap_usd: 75.0,
+            max_symbol_cap_usd: 220.0,
+            clip_fraction: 0.40,
+            stress_rho_floor: 0.70,
+            symbols: vec![
+                BasisSymbolInput {
+                    symbol: "NVDA".to_owned(),
+                    sigma_bps: 10.0,
+                },
+                BasisSymbolInput {
+                    symbol: "AAPL".to_owned(),
+                    sigma_bps: 20.0,
+                },
+                BasisSymbolInput {
+                    symbol: "TSLA".to_owned(),
+                    sigma_bps: 40.0,
+                },
+            ],
+            corr: vec![
+                vec![1.0, 0.15, -0.10],
+                vec![0.15, 1.0, 0.20],
+                vec![-0.10, 0.20, 1.0],
+            ],
+        };
+
+        let plan = allocate_basis_portfolio_caps(&req).expect("valid basis portfolio cap plan");
+        assert_close(plan.total_cap_usd, 500.0, 1e-12);
+        assert!(plan.allocated_total_usd <= req.total_cap_usd);
+        assert_close(plan.allocated_total_usd, 500.0, 1e-9);
+        let sum_notionals: f64 = plan.allocations.iter().map(|a| a.max_notional_usd).sum();
+        assert_close(sum_notionals, plan.allocated_total_usd, 1e-12);
+        assert!(sum_notionals <= req.total_cap_usd);
+
+        // NVDA (lowest vol) hits upper cap 220; remaining 280 splits 2:1 between AAPL and TSLA
+        // (both strictly above the 75 floor).
+        assert_close(plan.allocations[0].max_notional_usd, 220.0, 1e-9);
+        assert_close(
+            plan.allocations[1].max_notional_usd,
+            280.0 * (2.0 / 3.0),
+            1e-9,
+        );
+        assert_close(
+            plan.allocations[2].max_notional_usd,
+            280.0 * (1.0 / 3.0),
+            1e-9,
+        );
+
+        // Raising min_symbol_cap_usd to 100 binds BOTH upper cap (NVDA=220) and lower floor (TSLA=100).
+        let mut both_bounds = req.clone();
+        both_bounds.min_symbol_cap_usd = 100.0;
+        let both_plan = allocate_basis_portfolio_caps(&both_bounds).expect("both bounds active");
+        assert_close(both_plan.allocations[0].max_notional_usd, 220.0, 1e-9);
+        assert_close(both_plan.allocations[1].max_notional_usd, 180.0, 1e-9);
+        assert_close(both_plan.allocations[2].max_notional_usd, 100.0, 1e-9);
+
+        for alloc in &plan.allocations {
+            assert!(alloc.max_notional_usd >= req.min_symbol_cap_usd - 1e-12);
+            assert!(alloc.max_notional_usd <= req.max_symbol_cap_usd + 1e-12);
+            assert_close(alloc.clip_usd, alloc.max_notional_usd * 0.40, 1e-12);
+        }
+
+        let base_rc_sum: f64 = plan
+            .allocations
+            .iter()
+            .map(|a| a.base_risk_contribution)
+            .sum();
+        let stressed_rc_sum: f64 = plan
+            .allocations
+            .iter()
+            .map(|a| a.stressed_risk_contribution)
+            .sum();
+        assert_close(base_rc_sum, 1.0, 1e-12);
+        assert_close(stressed_rc_sum, 1.0, 1e-12);
+        assert!(plan.stressed_portfolio_vol_bps > plan.base_portfolio_vol_bps);
+        assert!(plan.vol_stress_multiplier > 1.0);
+        assert_close(plan.stressed_corr[0][2], 0.70, 1e-12);
+        assert_close(plan.stressed_corr[1][2], 0.70, 1e-12);
+
+        // Higher stress_rho_floor strictly increases stressed portfolio vol and multiplier.
+        let mut higher_stress = req.clone();
+        higher_stress.stress_rho_floor = 0.90;
+        let high_plan = allocate_basis_portfolio_caps(&higher_stress).expect("higher stress");
+        assert!(high_plan.stressed_portfolio_vol_bps > plan.stressed_portfolio_vol_bps);
+        assert!(high_plan.vol_stress_multiplier > plan.vol_stress_multiplier);
+
+        // Zero stress_rho_floor still floors negative off-diagonals up to 0.0.
+        let mut zero_floor = req.clone();
+        zero_floor.stress_rho_floor = 0.0;
+        let zero_plan = allocate_basis_portfolio_caps(&zero_floor).expect("zero floor");
+        assert_close(zero_plan.stressed_corr[0][2], 0.0, 1e-12);
+        assert!(zero_plan.vol_stress_multiplier > 1.0);
+        assert!(zero_plan.vol_stress_multiplier < plan.vol_stress_multiplier);
+
+        // When all off-diagonal correlations already exceed stress_rho_floor, multiplier == 1.0.
+        let mut nonneg_req = req.clone();
+        nonneg_req.corr = vec![
+            vec![1.0, 0.25, 0.20],
+            vec![0.25, 1.0, 0.30],
+            vec![0.20, 0.30, 1.0],
+        ];
+        nonneg_req.stress_rho_floor = 0.10;
+        let unchanged_plan =
+            allocate_basis_portfolio_caps(&nonneg_req).expect("unchanged corr plan");
+        assert_close(unchanged_plan.vol_stress_multiplier, 1.0, 1e-12);
+
+        // When n * max_symbol_cap_usd < total_cap_usd, each symbol caps cleanly within total_cap_usd.
+        let capped_req = BasisPortfolioCapRequest {
+            total_cap_usd: 500.0,
+            min_symbol_cap_usd: 50.0,
+            max_symbol_cap_usd: 140.0,
+            clip_fraction: 0.50,
+            stress_rho_floor: 0.70,
+            symbols: req.symbols[..2].to_vec(),
+            corr: vec![vec![1.0, 0.2], vec![0.2, 1.0]],
+        };
+        let capped_plan = allocate_basis_portfolio_caps(&capped_req).expect("capped within total");
+        assert_close(capped_plan.allocated_total_usd, 280.0, 1e-9);
+        assert!(capped_plan.allocated_total_usd <= capped_req.total_cap_usd);
+        for alloc in &capped_plan.allocations {
+            assert_close(alloc.max_notional_usd, 140.0, 1e-9);
+            assert_close(alloc.clip_usd, 70.0, 1e-9);
+        }
+    }
+
+    #[test]
+    fn allocate_basis_portfolio_caps_fails_closed_on_invalid_inputs() {
+        let valid = BasisPortfolioCapRequest {
+            total_cap_usd: 500.0,
+            min_symbol_cap_usd: 50.0,
+            max_symbol_cap_usd: 250.0,
+            clip_fraction: 0.50,
+            stress_rho_floor: 0.70,
+            symbols: vec![
+                BasisSymbolInput {
+                    symbol: "NVDA".to_owned(),
+                    sigma_bps: 15.0,
+                },
+                BasisSymbolInput {
+                    symbol: "MSFT".to_owned(),
+                    sigma_bps: 25.0,
+                },
+            ],
+            corr: vec![vec![1.0, 0.2], vec![0.2, 1.0]],
+        };
+        assert!(allocate_basis_portfolio_caps(&valid).is_ok());
+
+        // Empty symbols and unconfigured default fail closed.
+        assert!(allocate_basis_portfolio_caps(&BasisPortfolioCapRequest::default()).is_err());
+
+        // Blank or duplicate symbols fail closed.
+        let mut blank_sym = valid.clone();
+        blank_sym.symbols[0].symbol = "   ".to_owned();
+        assert!(allocate_basis_portfolio_caps(&blank_sym).is_err());
+
+        let mut dup_sym = valid.clone();
+        dup_sym.symbols[1].symbol = "nvda".to_owned();
+        assert!(allocate_basis_portfolio_caps(&dup_sym).is_err());
+
+        // Invalid sigma_bps fails closed.
+        for bad in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+            let mut bad_sigma = valid.clone();
+            bad_sigma.symbols[0].sigma_bps = bad;
+            assert!(allocate_basis_portfolio_caps(&bad_sigma).is_err());
+        }
+
+        // Invalid scalar caps and bounds fail closed.
+        let mut zero_total = valid.clone();
+        zero_total.total_cap_usd = 0.0;
+        assert!(allocate_basis_portfolio_caps(&zero_total).is_err());
+
+        let mut neg_min = valid.clone();
+        neg_min.min_symbol_cap_usd = -1.0;
+        assert!(allocate_basis_portfolio_caps(&neg_min).is_err());
+
+        let mut inverted_bounds = valid.clone();
+        inverted_bounds.min_symbol_cap_usd = 300.0;
+        inverted_bounds.max_symbol_cap_usd = 200.0;
+        assert!(allocate_basis_portfolio_caps(&inverted_bounds).is_err());
+
+        let mut infeasible_min = valid.clone();
+        infeasible_min.min_symbol_cap_usd = 260.0;
+        infeasible_min.max_symbol_cap_usd = 300.0;
+        let err = allocate_basis_portfolio_caps(&infeasible_min).unwrap_err();
+        assert!(matches!(
+            err,
+            PortfolioRiskError::InfeasibleWeightCap { .. }
+        ));
+
+        // Invalid clip_fraction & stress_rho_floor fail closed.
+        for bad_clip in [0.0, -0.1, 1.1, f64::NAN] {
+            let mut bad_req = valid.clone();
+            bad_req.clip_fraction = bad_clip;
+            assert!(allocate_basis_portfolio_caps(&bad_req).is_err());
+        }
+        for bad_rho in [-0.1, 1.1, f64::NAN] {
+            let mut bad_req = valid.clone();
+            bad_req.stress_rho_floor = bad_rho;
+            assert!(allocate_basis_portfolio_caps(&bad_req).is_err());
+        }
+
+        // Invalid correlation matrix (dimension mismatch / asymmetric) fails closed.
+        let mut wrong_dim = valid.clone();
+        wrong_dim.corr = vec![vec![1.0]];
+        assert!(allocate_basis_portfolio_caps(&wrong_dim).is_err());
+
+        let mut asym_corr = valid;
+        asym_corr.corr[0][1] = 0.8;
+        asym_corr.corr[1][0] = 0.1;
+        assert!(allocate_basis_portfolio_caps(&asym_corr).is_err());
+
+        // Unknown JSON field fails closed.
+        assert!(serde_json::from_str::<BasisPortfolioCapRequest>(r#"{"extra": 1}"#).is_err());
     }
 }

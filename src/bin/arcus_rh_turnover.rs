@@ -37,8 +37,9 @@ use aleph_tx::order_budget::{
     ARCUS_IP_WEIGHT_ACCOUNT, ARCUS_IP_WEIGHT_FILLS_BASE, ARCUS_IP_WEIGHT_OPEN_ORDERS_BASE,
     ARCUS_IP_WEIGHT_OPEN_ORDERS_MAX, ARCUS_IP_WEIGHT_ORDER, ARCUS_IP_WEIGHT_ORDERS_BASE,
     ARCUS_IP_WEIGHT_ORDERS_MAX, ARCUS_IP_WEIGHT_POSITIONS, ARCUS_IP_WEIGHT_RATE_LIMIT,
-    ARCUS_LIST_PAGE_MAX_ROWS, ArcusColdStartPacerConfig, ArcusThreePoolBudget, IpReadBucketGuard,
-    LighterStandardBudget, OrderIntentClass, arcus_fills_post_flight_weight,
+    ARCUS_LIST_PAGE_MAX_ROWS, ArcusColdStartPacerConfig, ArcusThreePoolBudget,
+    DEFAULT_SHARED_QUOTA_CAPACITY, IpReadBucketGuard, LighterStandardBudget, LighterTxType,
+    OrderIntentClass, SharedQuotaBacking, arcus_fills_post_flight_weight,
     arcus_open_orders_post_flight_weight, arcus_orders_post_flight_weight,
 };
 use aleph_tx::shm_reader::{NUM_SYMBOLS, ShmReader};
@@ -88,6 +89,7 @@ const CRED_KEYS: &[&str] = &[
     "LIGHTER_CANCEL_API_KEY_INDEX",
     "LIGHTER_TAKER_PRIVATE_KEY",
     "LIGHTER_TAKER_API_KEY_INDEX",
+    "LIGHTER_L1_ADDRESS",
 ];
 
 #[derive(Debug, PartialEq)]
@@ -468,6 +470,12 @@ fn to_arcus_venue_book(book: &arcus::Book, receipt_ms: u64) -> Result<VenueBook>
 fn run_check(config_path: &Path) -> Result<serde_json::Value> {
     let cfg = load_config(config_path)?;
     cfg.validate_shm_required()?;
+    if let Some(ref dir) = cfg.rh_shared_quota_dir {
+        ensure!(
+            !dir.as_os_str().is_empty() && !dir.to_string_lossy().trim().is_empty(),
+            "rh_shared_quota_dir must be non-empty when configured"
+        );
+    }
     let caps = audited_execution_capabilities();
     let arc_cap = caps
         .iter()
@@ -579,6 +587,8 @@ fn run_check(config_path: &Path) -> Result<serde_json::Value> {
         "entry_edge_bps": cfg.entry_edge_bps,
         "max_cost_per_million_usd": cfg.max_cost_per_million_usd,
         "max_usdg_usdc_divergence_bps": cfg.max_usdg_usdc_divergence_bps,
+        "rh_shared_quota_dir": cfg.rh_shared_quota_dir,
+        "forbidden_shared_l1_addresses_count": cfg.forbidden_shared_l1_addresses.len(),
         "topology": topo.topology,
     }))
 }
@@ -941,12 +951,91 @@ fn validate_lighter_rh_env(
     Ok((account_index, chain_id))
 }
 
+/// Fail-closed isolation check ensuring Track 3 never shares an L1 EVM address with forbidden
+/// addresses (e.g., Track 2's L1 wallet).
+pub fn validate_l1_address_isolation(own_l1_address: &str, forbidden: &[String]) -> Result<()> {
+    if forbidden.is_empty() {
+        return Ok(());
+    }
+    let own = own_l1_address.trim();
+    ensure!(
+        !own.is_empty(),
+        "L1 address isolation failed: own L1 address is empty while forbidden_shared_l1_addresses is non-empty"
+    );
+    for entry in forbidden {
+        let banned = entry.trim();
+        ensure!(
+            !banned.is_empty(),
+            "L1 address isolation failed: forbidden_shared_l1_addresses contains an empty entry"
+        );
+        ensure!(
+            !own.eq_ignore_ascii_case(banned),
+            "HOLD: Track 3 L1 address {own} matches forbidden shared L1 address {banned}"
+        );
+    }
+    Ok(())
+}
+
+fn validate_env_l1_isolation(
+    cfg: &ArcusRhTurnoverConfig,
+    arc_addr: &str,
+    env_map: &HashMap<String, String>,
+) -> Result<()> {
+    if cfg.forbidden_shared_l1_addresses.is_empty() {
+        return Ok(());
+    }
+    validate_l1_address_isolation(arc_addr, &cfg.forbidden_shared_l1_addresses)?;
+    let lighter_l1 = env_map
+        .get("LIGHTER_L1_ADDRESS")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "L1 address isolation failed: LIGHTER_L1_ADDRESS must be set in env when forbidden_shared_l1_addresses is non-empty"
+            )
+        })?;
+    validate_l1_address_isolation(lighter_l1, &cfg.forbidden_shared_l1_addresses)?;
+    Ok(())
+}
+
+fn build_rh_budget(cfg: &ArcusRhTurnoverConfig) -> Result<LighterStandardBudget> {
+    let mut rh_budget = LighterStandardBudget::new(45, 60_000, 1)?;
+    if let Some(ref dir) = cfg.rh_shared_quota_dir {
+        ensure!(
+            !dir.as_os_str().is_empty() && !dir.to_string_lossy().trim().is_empty(),
+            "rh_shared_quota_dir must be non-empty when configured"
+        );
+        let rest_backing =
+            SharedQuotaBacking::open(dir.join("lighter_rest.qta"), DEFAULT_SHARED_QUOTA_CAPACITY)?;
+        let create_backing = SharedQuotaBacking::open(
+            dir.join("lighter_create.qta"),
+            DEFAULT_SHARED_QUOTA_CAPACITY,
+        )?;
+        let cancel_backing = SharedQuotaBacking::open(
+            dir.join("lighter_cancel.qta"),
+            DEFAULT_SHARED_QUOTA_CAPACITY,
+        )?;
+        let modify_backing = SharedQuotaBacking::open(
+            dir.join("lighter_modify.qta"),
+            DEFAULT_SHARED_QUOTA_CAPACITY,
+        )?;
+        rh_budget = rh_budget
+            .with_shared_backing(rest_backing)
+            .with_shared_tx_backing(LighterTxType::CreateOrder, create_backing)
+            .with_shared_tx_backing(LighterTxType::CancelOrder, cancel_backing)
+            .with_shared_tx_backing(LighterTxType::ModifyOrder, modify_backing);
+    }
+    Ok(rh_budget)
+}
+
 async fn run_canary_preflight(config_path: &Path, env_path: &Path) -> Result<()> {
     let cfg = load_config(config_path)?;
     cfg.validate_shm_required()?;
     ExecutionJournal::check_clean_restart(&cfg.journal_path)?;
     let env_map = read_env_map(env_path)?;
     let (arc_account, _arc_key, arc_idx, arc_addr) = parse_arcus_creds(&env_map)?;
+    validate_env_l1_isolation(&cfg, &arc_addr, &env_map)?;
     let (rh_account_idx, rh_chain_id) = validate_lighter_rh_env(&cfg, &env_map)?;
 
     let arc_net = arcus_network(&cfg.network)?;
@@ -1078,6 +1167,8 @@ async fn run_canary_preflight(config_path: &Path, env_path: &Path) -> Result<()>
             "dry_run": cfg.dry_run,
             "live_enabled": cfg.live_enabled,
             "signer_platform_ready": signer_ready,
+            "l1_address_isolated": !cfg.forbidden_shared_l1_addresses.is_empty(),
+            "rh_shared_quota_dir": cfg.rh_shared_quota_dir,
             "arcus": {
                 "account_index": arc_idx,
                 "symbol": arc_market.market_display_name,
@@ -3500,13 +3591,17 @@ async fn run_canary_live_inner(
     shutdown: impl Future<Output = &'static str>,
     opts: CanaryLoopOptions,
 ) -> Result<()> {
+    validate_l1_address_isolation(
+        api.arcus_account().address(),
+        &cfg.forbidden_shared_l1_addresses,
+    )?;
     let mut arcus_budget = ArcusThreePoolBudget::new(
         u32::from(api.arcus_account().index()),
         0.0,
         ArcusColdStartPacerConfig::default(),
     )?;
     arcus_budget.ip_read = IpReadBucketGuard::new(1_500, 25, 10_000, 1)?;
-    let mut rh_budget = LighterStandardBudget::new(45, 60_000, 1)?;
+    let mut rh_budget = build_rh_budget(cfg)?;
     let session_epoch = journal.session_epoch();
     // `validate()` rejects negative ids; the journal stores venue market ids as u32.
     let rh_journal_market_id = u32::try_from(cfg.lighter_rh_market_id)
@@ -4307,6 +4402,10 @@ async fn run_canary_live_with_api(
     opts: CanaryLoopOptions,
 ) -> Result<()> {
     cfg.validate_live_canary(confirm_live_canary)?;
+    validate_l1_address_isolation(
+        api.arcus_account().address(),
+        &cfg.forbidden_shared_l1_addresses,
+    )?;
     let mut journal = ExecutionJournal::open_and_check_restart(&cfg.journal_path)?;
     let mut lock_path = cfg.daily_loss_state_path.as_os_str().to_owned();
     lock_path.push(".lock");
@@ -4356,6 +4455,7 @@ async fn run_canary_live(
 
     let env_map = read_env_map(env_path)?;
     let (arc_account, arc_key, arc_idx, arc_addr) = parse_arcus_creds(&env_map)?;
+    validate_env_l1_isolation(&cfg, &arc_addr, &env_map)?;
     let (rh_account_idx, _rh_chain) = validate_lighter_rh_env(&cfg, &env_map)?;
     let lighter_creds = LighterCredentials::from_env(|k| env_map.get(k).cloned())?;
     ensure!(
@@ -10052,5 +10152,211 @@ mod tests {
             halt_eval.action,
             aleph_tx::strategy::tail_risk::TailRiskAction::HaltAndFlatten
         );
+    }
+
+    #[test]
+    fn config_backward_compatibility_and_new_isolation_quota_fields() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let example_path = manifest_dir.join("examples/arcus_rh_turnover_canary.toml");
+        let base_cfg = load_config(&example_path).unwrap();
+        assert_eq!(base_cfg.rh_shared_quota_dir, None);
+        assert!(base_cfg.forbidden_shared_l1_addresses.is_empty());
+
+        let base_check = run_check(&example_path).unwrap();
+        assert!(base_check["rh_shared_quota_dir"].is_null());
+        assert_eq!(base_check["forbidden_shared_l1_addresses_count"], 0);
+
+        let dir = test_dir("cfg_compat");
+        let quota_dir = dir.join("rh_quota");
+        let raw = fs::read_to_string(&example_path).unwrap();
+        let extended = format!(
+            "{raw}\nrh_shared_quota_dir = \"{}\"\nforbidden_shared_l1_addresses = [\"0xAbCdEf0123456789aBcDeF0123456789AbCdEf01\"]\n",
+            quota_dir.display()
+        );
+        let ext_path = dir.join("extended.toml");
+        fs::write(&ext_path, extended).unwrap();
+
+        let ext_cfg = load_config(&ext_path).unwrap();
+        assert_eq!(
+            ext_cfg.rh_shared_quota_dir.as_deref(),
+            Some(quota_dir.as_path())
+        );
+        assert_eq!(
+            ext_cfg.forbidden_shared_l1_addresses,
+            vec!["0xAbCdEf0123456789aBcDeF0123456789AbCdEf01".to_owned()]
+        );
+
+        let ext_check = run_check(&ext_path).unwrap();
+        assert_eq!(
+            ext_check["rh_shared_quota_dir"].as_str().unwrap(),
+            quota_dir.to_string_lossy()
+        );
+        assert_eq!(ext_check["forbidden_shared_l1_addresses_count"], 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rh_shared_quota_dir_wires_cross_process_flock_backing() {
+        let dir = test_dir("rh_shared_quota_wiring");
+        let mut cfg = ArcusRhTurnoverConfig::default();
+
+        // Without rh_shared_quota_dir, no shared backing is attached.
+        let unshared = build_rh_budget(&cfg).unwrap();
+        assert!(unshared.shared_backing().is_none());
+
+        // Empty path fails closed.
+        cfg.rh_shared_quota_dir = Some(PathBuf::from("   "));
+        assert!(build_rh_budget(&cfg).is_err());
+
+        // Valid dir attaches lighter_{rest,create,cancel,modify}.qta and shares state across instances.
+        let quota_dir = dir.join("quota");
+        cfg.rh_shared_quota_dir = Some(quota_dir.clone());
+        let mut budget_a = build_rh_budget(&cfg).unwrap();
+        let mut budget_b = build_rh_budget(&cfg).unwrap();
+        assert!(budget_a.shared_backing().is_some());
+        assert!(quota_dir.join("lighter_rest.qta").exists());
+        assert!(quota_dir.join("lighter_create.qta").exists());
+        assert!(quota_dir.join("lighter_cancel.qta").exists());
+        assert!(quota_dir.join("lighter_modify.qta").exists());
+
+        let now_ms = 1_700_000_000_000_u64;
+        // Exhaust soft_entry_cap (45) via budget_a; budget_b must immediately observe it via flock.
+        assert!(
+            budget_a
+                .admit(now_ms, OrderIntentClass::RiskIncreasingEntry, 45)
+                .is_allowed()
+        );
+        budget_a.record_dispatch(now_ms, 45);
+        assert!(
+            !budget_b
+                .admit(now_ms + 10, OrderIntentClass::RiskIncreasingEntry, 1)
+                .is_allowed()
+        );
+        // Exempt reduce-only exit remains allowed even when soft cap is full.
+        assert!(
+            budget_b
+                .admit(now_ms + 10, OrderIntentClass::ReduceOnlyExit, 1)
+                .is_allowed()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l1_address_isolation_rejects_shared_or_empty_and_allows_distinct() {
+        // Empty forbidden list allows any address (including empty).
+        assert!(validate_l1_address_isolation("", &[]).is_ok());
+        assert!(
+            validate_l1_address_isolation("0x1111111111111111111111111111111111111111", &[])
+                .is_ok()
+        );
+
+        let forbidden = vec!["  0xAbCdEf0123456789aBcDeF0123456789AbCdEf01 ".to_owned()];
+
+        // Empty / whitespace own address fails closed when forbidden list is non-empty.
+        assert!(validate_l1_address_isolation("", &forbidden).is_err());
+        assert!(validate_l1_address_isolation("   ", &forbidden).is_err());
+
+        // Case-insensitive + trimmed match fails closed.
+        assert!(
+            validate_l1_address_isolation("0xabcdef0123456789abcdef0123456789abcdef01", &forbidden)
+                .is_err()
+        );
+        assert!(
+            validate_l1_address_isolation(
+                "  0xABCDEF0123456789ABCDEF0123456789ABCDEF01\t",
+                &forbidden
+            )
+            .is_err()
+        );
+
+        // Empty entry inside forbidden list fails closed.
+        assert!(
+            validate_l1_address_isolation(
+                "0x2222222222222222222222222222222222222222",
+                &["".to_owned()]
+            )
+            .is_err()
+        );
+
+        // Distinct L1 address is allowed.
+        assert!(
+            validate_l1_address_isolation("0x2222222222222222222222222222222222222222", &forbidden)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn env_l1_isolation_fails_closed_when_lighter_l1_missing_and_forbidden_configured() {
+        let dir = test_dir("env_l1_isolation");
+        let shm_path = dir.join("bbo.shm");
+        let mut cfg = base_live_test_cfg(&dir, &shm_path);
+        let arc_addr = "0x2222222222222222222222222222222222222222";
+        let forbidden_addr = "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01";
+
+        // Empty forbidden list allows missing LIGHTER_L1_ADDRESS for backward compatibility.
+        let mut env_map = HashMap::new();
+        assert!(validate_env_l1_isolation(&cfg, arc_addr, &env_map).is_ok());
+
+        // Non-empty forbidden list must fail closed when LIGHTER_L1_ADDRESS is missing.
+        cfg.forbidden_shared_l1_addresses = vec![forbidden_addr.to_owned()];
+        let err = validate_env_l1_isolation(&cfg, arc_addr, &env_map).unwrap_err();
+        assert!(
+            err.to_string().contains("LIGHTER_L1_ADDRESS"),
+            "expected missing LIGHTER_L1_ADDRESS error, got {err}"
+        );
+
+        // Whitespace LIGHTER_L1_ADDRESS also fails closed.
+        env_map.insert("LIGHTER_L1_ADDRESS".to_owned(), "   \t".to_owned());
+        let err = validate_env_l1_isolation(&cfg, arc_addr, &env_map).unwrap_err();
+        assert!(
+            err.to_string().contains("LIGHTER_L1_ADDRESS"),
+            "expected whitespace LIGHTER_L1_ADDRESS error, got {err}"
+        );
+
+        // Matching forbidden LIGHTER_L1_ADDRESS fails closed.
+        env_map.insert(
+            "LIGHTER_L1_ADDRESS".to_owned(),
+            forbidden_addr.to_ascii_lowercase(),
+        );
+        let err = validate_env_l1_isolation(&cfg, arc_addr, &env_map).unwrap_err();
+        assert!(
+            err.to_string().contains("forbidden shared L1 address"),
+            "expected forbidden shared L1 error, got {err}"
+        );
+
+        // Distinct non-empty arc_addr and LIGHTER_L1_ADDRESS succeed.
+        env_map.insert(
+            "LIGHTER_L1_ADDRESS".to_owned(),
+            "0x3333333333333333333333333333333333333333".to_owned(),
+        );
+        assert!(validate_env_l1_isolation(&cfg, arc_addr, &env_map).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn canary_live_startup_rejects_forbidden_shared_l1_address_fail_closed() {
+        let dir = test_dir("l1_isolation_live");
+        let shm_path = dir.join("bbo.shm");
+        write_test_shm_file(&shm_path, 1005, 7, 8, None, None);
+        let mut cfg = base_live_test_cfg(&dir, &shm_path);
+        // HttpFakeVenueApi uses 0x1111...1111; configure it (uppercase) in forbidden list.
+        cfg.forbidden_shared_l1_addresses =
+            vec!["0X1111111111111111111111111111111111111111".to_owned()];
+        let api = HttpFakeVenueApi::new("http://127.0.0.1:0".to_owned());
+        let err = run_canary_live_with_api(
+            &cfg,
+            true,
+            &api,
+            std::future::pending(),
+            CanaryLoopOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("forbidden shared L1 address"),
+            "unexpected error: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
