@@ -20,6 +20,7 @@ pub mod oneleg;
 pub mod pipeline_driver;
 pub mod pipeline_tape;
 pub mod portfolio_risk;
+pub mod quant_alpha_v2;
 pub mod queue_priority_mm;
 pub mod quote_pipeline;
 pub mod relative_value;
