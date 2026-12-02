@@ -2176,6 +2176,8 @@ pub struct Track03ArmShadowConfig {
     pub account_fee_status: String,
     #[serde(default)]
     pub ioc_exit_delay_ms: u64,
+    #[serde(default)]
+    pub cancel_delay_ms: u64,
     #[serde(default = "default_max_l1_depth_fraction")]
     pub max_l1_depth_fraction: f64,
     pub strategy: QueuePriorityMmConfig,
@@ -2195,6 +2197,7 @@ impl Default for Track03ArmShadowConfig {
             allowed_utc_sessions: None,
             account_fee_status: default_track03_account_fee_status(),
             ioc_exit_delay_ms: 0,
+            cancel_delay_ms: 0,
             max_l1_depth_fraction: default_max_l1_depth_fraction(),
             strategy: QueuePriorityMmConfig::default(),
         }
@@ -2236,107 +2239,7 @@ impl Default for Track03ShadowConfig {
 impl Track03ShadowConfig {
     /// Validate capital, loss limits, allowlist, unique symbol IDs, fee invariants, and G4 configs.
     pub fn validate(&self) -> Result<()> {
-        if let Some(ref defense_cfg) = self.defense {
-            defense_cfg.validate()?;
-        }
-        ensure!(
-            self.capital_usd.is_finite() && self.capital_usd > 0.0,
-            "capital_usd must be finite and > 0"
-        );
-        ensure!(
-            self.daily_loss_limit_pct.is_finite()
-                && self.daily_loss_limit_pct > 0.0
-                && self.daily_loss_limit_pct < 1.0,
-            "daily_loss_limit_pct must be finite and in (0, 1)"
-        );
-        ensure!(
-            !self.allowlisted_symbols.is_empty(),
-            "allowlisted_symbols must be non-empty"
-        );
-        for sym in &self.allowlisted_symbols {
-            ensure!(
-                !sym.trim().is_empty(),
-                "allowlisted_symbols must not contain blank entries"
-            );
-        }
-        ensure!(!self.arms.is_empty(), "arms must be non-empty");
-
-        let mut seen_symbol_ids = HashSet::with_capacity(self.arms.len());
-        for arm in &self.arms {
-            ensure!(
-                !arm.symbol.trim().is_empty(),
-                "arm.symbol must be non-empty"
-            );
-            ensure!(
-                self.allowlisted_symbols.iter().any(|s| s == &arm.symbol),
-                "arm symbol '{}' is not in allowlisted_symbols",
-                arm.symbol
-            );
-            ensure!(
-                seen_symbol_ids.insert(arm.symbol_id),
-                "duplicate arm symbol_id {}",
-                arm.symbol_id
-            );
-            let mut seen_refs = HashSet::with_capacity(arm.ref_exchange_ids.len());
-            for &ref_id in &arm.ref_exchange_ids {
-                ensure!(
-                    ref_id != arm.target_exchange_id,
-                    "arm '{}' ref_exchange_id {} must differ from target_exchange_id",
-                    arm.symbol,
-                    ref_id
-                );
-                ensure!(
-                    seen_refs.insert(ref_id),
-                    "arm '{}' duplicate ref_exchange_id {}",
-                    arm.symbol,
-                    ref_id
-                );
-            }
-            ensure!(
-                arm.maker_fee_bps.is_finite() && arm.maker_fee_bps >= -5.0,
-                "arm '{}' maker_fee_bps invalid",
-                arm.symbol
-            );
-            ensure!(
-                arm.taker_fee_bps.is_finite() && arm.taker_fee_bps >= 0.0,
-                "arm '{}' taker_fee_bps must be finite and >= 0",
-                arm.symbol
-            );
-            ensure!(
-                arm.rebate_bps.is_finite() && arm.rebate_bps >= 0.0,
-                "arm '{}' rebate_bps must be finite and >= 0",
-                arm.symbol
-            );
-            ensure!(
-                arm.queue_ahead_fraction.is_finite()
-                    && (0.0..=1.0).contains(&arm.queue_ahead_fraction),
-                "arm '{}' queue_ahead_fraction must be in [0, 1]",
-                arm.symbol
-            );
-            ensure!(
-                arm.max_l1_depth_fraction.is_finite()
-                    && arm.max_l1_depth_fraction > 0.0
-                    && arm.max_l1_depth_fraction <= 1.0,
-                "arm '{}' max_l1_depth_fraction must be in (0, 1]",
-                arm.symbol
-            );
-            if let Some(sessions) = &arm.allowed_utc_sessions {
-                ensure!(
-                    !sessions.is_empty(),
-                    "arm '{}' allowed_utc_sessions must be non-empty when set",
-                    arm.symbol
-                );
-            }
-            arm.strategy.validate()?;
-            ensure!(
-                (arm.maker_fee_bps - arm.strategy.maker_fee_bps).abs() <= 1e-9,
-                "arm '{}' maker_fee_bps ({}) must match strategy.maker_fee_bps ({})",
-                arm.symbol,
-                arm.maker_fee_bps,
-                arm.strategy.maker_fee_bps
-            );
-        }
-        Ok(())
+        crate::strategy::track03_shield::validate_track03_shadow_config(self)
     }
 }
 
@@ -2407,6 +2310,8 @@ struct Track03ArmRuntime {
     open_lots: VecDeque<Track03OpenLot>,
     pending_markouts: VecDeque<Track03PendingMarkout>,
     pending_ioc_exits: VecDeque<Track03PendingIocExit>,
+    pending_cancels: crate::strategy::track03_shield::PendingCancelQueue,
+    cancel_in_flight_toxic_fills: u64,
     pos_qty: f64,
     realized_gross_usd: f64,
     fees_usd: f64,
@@ -2680,31 +2585,43 @@ impl Track03ArmRuntime {
         }
     }
 
-    fn cost_decomposition(&self) -> (f64, f64, f64, f64, f64, f64, f64) {
-        let ntl = self.closed_notional_usd;
-        if ntl <= 0.0 {
-            let eff_maker_bp = self.cfg.maker_fee_bps - self.cfg.rebate_bps;
-            let double_sided_usd_per_m = eff_maker_bp * 100.0;
-            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, double_sided_usd_per_m);
+    fn drain_pending_cancels(&mut self, now_ms: u64) {
+        for cid in self.pending_cancels.drain_due(now_ms) {
+            if let Some(pos) = self.scratch_resting.iter().position(|r| r.client_id == cid) {
+                self.remove_resting_at(pos);
+            }
         }
-        let spread_capture_bps = (self.spread_capture_usd / ntl) * 1e4;
-        let holding_drift_bps = (self.holding_drift_usd / ntl) * 1e4;
-        let passive_exit_pnl_bps = (self.passive_exit_pnl_usd / ntl) * 1e4;
-        let taker_exit_slippage_bps = (self.taker_exit_slippage_usd / ntl) * 1e4;
-        let gross_ex_fee_bps = (self.realized_gross_usd / ntl) * 1e4;
-        let s = (self.taker_volume_usd / ntl).clamp(0.0, 1.0);
-        let eff_maker_bp = self.cfg.maker_fee_bps - self.cfg.rebate_bps;
-        let fee_cycle_bp = eff_maker_bp * (2.0 - s) + self.cfg.taker_fee_bps * s;
-        let net_cost_cycle_bp = fee_cycle_bp - gross_ex_fee_bps;
-        let double_sided_usd_per_m = (net_cost_cycle_bp / 2.0) * 100.0;
-        (
-            spread_capture_bps,
-            holding_drift_bps,
-            passive_exit_pnl_bps,
-            taker_exit_slippage_bps,
-            gross_ex_fee_bps,
-            s,
-            double_sided_usd_per_m,
+    }
+
+    fn apply_cancel_at(&mut self, pos: usize, now_ms: u64) -> bool {
+        let delay = self.cfg.cancel_delay_ms;
+        if delay == 0 {
+            self.remove_resting_at(pos);
+            self.cancels += 1;
+            true
+        } else {
+            let cid = self.scratch_resting[pos].client_id.clone();
+            if self.pending_cancels.schedule(cid, now_ms, delay) {
+                self.cancels += 1;
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    fn cost_decomposition(&self) -> (f64, f64, f64, f64, f64, f64, f64) {
+        crate::strategy::track03_shield::compute_track03_cost_decomposition(
+            self.closed_notional_usd,
+            self.spread_capture_usd,
+            self.holding_drift_usd,
+            self.passive_exit_pnl_usd,
+            self.taker_exit_slippage_usd,
+            self.realized_gross_usd,
+            self.taker_volume_usd,
+            self.cfg.maker_fee_bps,
+            self.cfg.rebate_bps,
+            self.cfg.taker_fee_bps,
         )
     }
 
@@ -2863,6 +2780,7 @@ pub struct Track03ArmReport {
     pub cycles: u64,
     pub orders_placed: u64,
     pub cancels: u64,
+    pub cancel_in_flight_toxic_fills: u64,
     pub queue_preserved: u64,
     pub alo_rejects: u64,
     pub session_gated_ticks: u64,
@@ -2904,6 +2822,7 @@ pub struct Track03ShadowReport {
     pub cycles: u64,
     pub orders_placed: u64,
     pub cancels: u64,
+    pub cancel_in_flight_toxic_fills: u64,
     pub queue_preserved: u64,
     pub alo_rejects: u64,
     pub session_gated_ticks: u64,
@@ -2982,6 +2901,8 @@ impl Track03ShadowSession {
                 open_lots: VecDeque::with_capacity(32),
                 pending_markouts: VecDeque::with_capacity(TRACK03_MAX_PENDING_MARKOUTS),
                 pending_ioc_exits: VecDeque::with_capacity(TRACK03_MAX_PENDING_IOC_EXITS),
+                pending_cancels: crate::strategy::track03_shield::PendingCancelQueue::new(),
+                cancel_in_flight_toxic_fills: 0,
                 pos_qty: 0.0,
                 realized_gross_usd: 0.0,
                 fees_usd: 0.0,
@@ -3412,6 +3333,7 @@ impl Track03ShadowSession {
                 || in_terminal_drain;
             let delay_ms = arm.cfg.strategy.submit_rtt_ms.max(0.0).round() as u64;
             let tol_25 = arm.cfg.strategy.tick_size * 0.25;
+            arm.drain_pending_cancels(now_ms);
 
             for act in actions {
                 match act {
@@ -3420,9 +3342,8 @@ impl Track03ShadowSession {
                             .scratch_resting
                             .iter()
                             .position(|r| r.client_id == client_id)
+                            && arm.apply_cancel_at(pos, now_ms)
                         {
-                            arm.remove_resting_at(pos);
-                            arm.cancels += 1;
                             cancelled += 1;
                         }
                     }
@@ -3449,9 +3370,9 @@ impl Track03ShadowSession {
                                     )
                                 });
                             if (suppress_openings && !is_pure_reduce) || defense_blocks_keep {
-                                arm.remove_resting_at(pos);
-                                arm.cancels += 1;
-                                cancelled += 1;
+                                if arm.apply_cancel_at(pos, now_ms) {
+                                    cancelled += 1;
+                                }
                                 if defense_blocks_keep {
                                     defense_blocked_entries += 1;
                                 }
@@ -3666,6 +3587,7 @@ impl Track03ShadowSession {
                 return Ok(false);
             };
             arm.activate_arrivals(now_ms, touch.bid, touch.bid_sz, touch.ask, touch.ask_sz);
+            arm.drain_pending_cancels(now_ms);
 
             let resting_side = if is_buy_aggressor {
                 QuoteSide::Ask
@@ -3721,6 +3643,10 @@ impl Track03ShadowSession {
                     0.0
                 };
                 if filled_qty > 1e-12 {
+                    let filled_cid = arm.scratch_resting[pos].client_id.clone();
+                    if arm.pending_cancels.is_pending(&filled_cid) {
+                        arm.cancel_in_flight_toxic_fills += 1;
+                    }
                     arm.record_fill(
                         now_ms,
                         resting_side,
@@ -3734,6 +3660,7 @@ impl Track03ShadowSession {
                     rem_print -= filled_qty;
                     let left = arm.scratch_resting[pos].qty - filled_qty;
                     if left <= 1e-12 {
+                        arm.pending_cancels.remove(&filled_cid);
                         arm.remove_resting_at(pos);
                     } else {
                         arm.scratch_resting[pos].qty = left;
@@ -3869,6 +3796,7 @@ impl Track03ShadowSession {
         let mut cycles = 0_u64;
         let mut orders_placed = 0_u64;
         let mut cancels = 0_u64;
+        let mut cancel_in_flight_toxic_fills = 0_u64;
         let mut queue_preserved = 0_u64;
         let mut alo_rejects = 0_u64;
         let mut session_gated_ticks = 0_u64;
@@ -3925,6 +3853,7 @@ impl Track03ShadowSession {
                 cycles += a.cycles;
                 orders_placed += a.orders_placed;
                 cancels += a.cancels;
+                cancel_in_flight_toxic_fills += a.cancel_in_flight_toxic_fills;
                 queue_preserved += a.queue_preserved;
                 alo_rejects += a.alo_rejects;
                 session_gated_ticks += a.session_gated_ticks;
@@ -3965,6 +3894,7 @@ impl Track03ShadowSession {
                     cycles: a.cycles,
                     orders_placed: a.orders_placed,
                     cancels: a.cancels,
+                    cancel_in_flight_toxic_fills: a.cancel_in_flight_toxic_fills,
                     queue_preserved: a.queue_preserved,
                     alo_rejects: a.alo_rejects,
                     session_gated_ticks: a.session_gated_ticks,
@@ -4049,6 +3979,7 @@ impl Track03ShadowSession {
             cycles,
             orders_placed,
             cancels,
+            cancel_in_flight_toxic_fills,
             queue_preserved,
             alo_rejects,
             session_gated_ticks,
@@ -5295,6 +5226,7 @@ mod tests {
                 ]),
                 account_fee_status: "public_tier0_unverified".to_string(),
                 ioc_exit_delay_ms: 0,
+                cancel_delay_ms: 0,
                 max_l1_depth_fraction: 0.50,
                 strategy: QueuePriorityMmConfig {
                     tick_size: 0.01,

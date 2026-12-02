@@ -31,6 +31,7 @@ pub mod slow_band;
 pub mod slow_cascade;
 pub mod tail_risk;
 pub mod track02_allocator;
+pub mod track03_shield;
 pub mod track_shadow;
 pub mod venue_guards;
 pub mod wallet_toxicity;
