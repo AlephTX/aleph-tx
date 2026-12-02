@@ -110,7 +110,7 @@
 #### 2. 执行核孤岛化与回测—实盘状态机分裂（对照 `NautilusTrader`）
 - **4 个二进制各自为政**：统计 `src/bin/` 下的 10 个可执行入口（共 12 个文件）：
   - **`0 / 10` 导入 `aleph_tx::transport`**（[`src/transport/`](../src/transport/) 仅在策略库和私流编解码内被局部引用）；
-  - **仅 `3 / 10` 部分导入 `aleph_tx::execution`**：[`entropy_lighter_basis.rs`](../src/bin/entropy_lighter_basis.rs) 仅导入 `ExecutionJournal` 并把 `UnifiedOms` 委托给 `SequentialBasisEngine`，但自己仍实例化老旧 `OrderTracker`、绕过 `CancelLeaseSupervisor`（[`dms.rs`](../src/execution/dms.rs)）且实盘直接裸调 REST；[`arcus_rh_turnover.rs`](../src/bin/arcus_rh_turnover.rs)（`10,056` 行）用自建 `ArcusMakerOms`；[`arcus_xyz_basis.rs`](../src/bin/arcus_xyz_basis.rs)（`9,030` 行）用自建 `BasisJournal`。全仓并存 **3 套 OMS 与 3 套 Journal**。
+  - **仅 `3 / 10` 部分导入 `aleph_tx::execution`**：[`entropy_lighter_basis.rs`](../src/bin/entropy_lighter_basis.rs) 仅导入 `ExecutionJournal` 并把 `UnifiedOms` 委托给 `SequentialBasisEngine`，但自己仍实例化老旧 `OrderTracker`、绕过 `CancelLeaseSupervisor`（[`dms.rs`](../crates/aleph-exec/src/dms.rs)）且实盘直接裸调 REST；[`arcus_rh_turnover.rs`](../src/bin/arcus_rh_turnover.rs)（`10,056` 行）用自建 `ArcusMakerOms`；[`arcus_xyz_basis.rs`](../src/bin/arcus_xyz_basis.rs)（`9,030` 行）用自建 `BasisJournal`。全仓并存 **3 套 OMS 与 3 套 Journal**。
 - **Track 2 回测引擎未驱动实盘核心**：[`src/strategy/basis_replay.rs`](../src/strategy/basis_replay.rs)（`5,942` 行）**并没有调用**实盘状态机 [`SequentialBasisEngine`](../src/strategy/sequential_basis.rs)（`5,302` 行），而是在 `BasisCoreEngine` 之上独立重写了 `ReplaySession`、`pending_legs` 与风控门控；且 `basis_replay.rs` **从未调用 `record_rate_limit`**（没有模拟交易所突发 `HTTP 429` 冷却，导致此前报告中 `429 = 0`），也未注入随机 RTT 延迟抖动。
 
 #### 3. 对抗式研发闭环与密封留出集的物理防线缺位（对照 `@helicerat0x` 长文与 `Quant-Arena`）

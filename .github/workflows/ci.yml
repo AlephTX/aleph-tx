@@ -32,7 +32,7 @@ jobs:
           rustup default 1.100.0
       - run: make fmt-check
       - run: make check
-      - run: cargo clippy --locked --features research-replay --all-targets -- -D warnings
+      - run: cargo clippy --workspace --locked --features research-replay --all-targets -- -D warnings
       - run: make check-repo-hygiene
       - run: python3 -S scripts/check_md_links.py
       - run: ruff check
@@ -41,6 +41,7 @@ jobs:
       - run: cargo deny check --offline licenses bans sources
       - run: make test
       - run: cargo test --locked --test zero_alloc_hotpath --test ws_codec_fuzz
+      - run: RUSTFLAGS="--cfg loom" cargo test --locked --release -p aleph-shm
       - run: make test-python
       - run: make build
       - name: Verify portable Linux release RPATH

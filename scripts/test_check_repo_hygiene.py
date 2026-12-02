@@ -15,7 +15,45 @@ REPO_ROOT = SCRIPT_DIR.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from check_repo_hygiene import EXPECTED_SIGNER_SHA256, run_hygiene_checks  # noqa: E402
+from check_repo_hygiene import (  # noqa: E402
+    EXPECTED_INVENTORY_MM_SHA256,
+    EXPECTED_SIGNER_SHA256,
+    run_hygiene_checks,
+)
+
+
+def _seed_base_repo(
+    root: Path,
+    *,
+    max_new_file_lines: int = 800,
+    extra_ceilings: dict[str, int] | None = None,
+) -> None:
+    (root / "src" / "native").mkdir(parents=True)
+    shutil.copy2(
+        REPO_ROOT / "src" / "native" / "lighter-signer-linux-amd64.so",
+        root / "src" / "native" / "lighter-signer-linux-amd64.so",
+    )
+    (root / "src" / "strategy").mkdir(parents=True)
+    mm_src = REPO_ROOT / "src" / "strategy" / "inventory_neutral_mm.rs"
+    shutil.copy2(mm_src, root / "src" / "strategy" / "inventory_neutral_mm.rs")
+    mm_lines = len(mm_src.read_bytes().splitlines())
+
+    ceilings: dict[str, int] = {}
+    if max_new_file_lines < mm_lines:
+        ceilings["src/strategy/inventory_neutral_mm.rs"] = mm_lines
+    if extra_ceilings:
+        ceilings.update(extra_ceilings)
+
+    (root / ".claude").mkdir(parents=True)
+    (root / ".claude" / "settings.json").write_text(
+        json.dumps({"permissions": {"allow": ["Bash(make test)"], "deny": ["Read(.env*)"]}}),
+        encoding="utf-8",
+    )
+    (root / "scripts").mkdir(parents=True)
+    (root / "scripts" / "file_size_ratchet.json").write_text(
+        json.dumps({"max_new_file_lines": max_new_file_lines, "grandfathered_ceilings": ceilings}),
+        encoding="utf-8",
+    )
 
 
 class RepoHygieneTests(unittest.TestCase):
@@ -23,56 +61,61 @@ class RepoHygieneTests(unittest.TestCase):
         violations = run_hygiene_checks(REPO_ROOT)
         self.assertEqual(violations, [])
 
-    def test_ratchet_blocks_file_growth_and_oversized_new_file(self) -> None:
+    def test_ratchet_blocks_file_growth_and_oversized_new_file_in_src_and_crates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "src" / "native").mkdir(parents=True)
-            shutil.copy2(
-                REPO_ROOT / "src" / "native" / "lighter-signer-linux-amd64.so",
-                root / "src" / "native" / "lighter-signer-linux-amd64.so",
-            )
-            (root / ".claude").mkdir(parents=True)
-            (root / ".claude" / "settings.json").write_text(
-                json.dumps({"permissions": {"allow": ["Bash(make test)"], "deny": ["Read(.env*)"]}}),
-                encoding="utf-8",
-            )
-            (root / "scripts").mkdir(parents=True)
-            (root / "scripts" / "file_size_ratchet.json").write_text(
-                json.dumps(
-                    {
-                        "max_new_file_lines": 5,
-                        "grandfathered_ceilings": {"src/big.rs": 10},
-                    }
-                ),
-                encoding="utf-8",
-            )
+            _seed_base_repo(root, max_new_file_lines=5, extra_ceilings={"src/big.rs": 10})
             (root / "src" / "big.rs").write_text("fn a() {}\n" * 11, encoding="utf-8")
             (root / "src" / "new_huge.rs").write_text("fn b() {}\n" * 6, encoding="utf-8")
+            (root / "crates" / "aleph-foo" / "src").mkdir(parents=True)
+            (root / "crates" / "aleph-foo" / "src" / "lib.rs").write_text("fn c() {}\n" * 6, encoding="utf-8")
+
+            violations = run_hygiene_checks(root)
+            self.assertEqual(len(violations), 3)
+            joined = "\n".join(violations)
+            self.assertIn("src/big.rs", joined)
+            self.assertIn("src/new_huge.rs", joined)
+            self.assertIn("crates/aleph-foo/src/lib.rs", joined)
+
+    def test_ratchet_enforces_deleted_and_shrunk_grandfathered_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_base_repo(
+                root,
+                max_new_file_lines=10,
+                extra_ceilings={
+                    "src/deleted.rs": 20,
+                    "src/shrunk.rs": 100,
+                    "src/stable.rs": 100,
+                },
+            )
+            # 89 < int(100 * 0.90) = 90 -> fails; 90 == int(100 * 0.90) -> passes
+            (root / "src" / "shrunk.rs").write_text("fn x() {}\n" * 89, encoding="utf-8")
+            (root / "src" / "stable.rs").write_text("fn y() {}\n" * 90, encoding="utf-8")
 
             violations = run_hygiene_checks(root)
             self.assertEqual(len(violations), 2)
-            self.assertIn("src/big.rs", violations[0])
-            self.assertIn("src/new_huge.rs", violations[1])
+            joined = "\n".join(violations)
+            self.assertIn("src/deleted.rs: grandfathered ratchet entry missing", joined)
+            self.assertIn("src/shrunk.rs: 89 LOC dropped >10%", joined)
+            self.assertNotIn("src/stable.rs", joined)
 
-    def test_blocks_forbidden_claude_allow_rules_and_signer_mismatch(self) -> None:
+    def test_blocks_forbidden_claude_allow_rules_signer_and_mm_mismatch(self) -> None:
         self.assertEqual(len(EXPECTED_SIGNER_SHA256), 64)
+        self.assertEqual(len(EXPECTED_INVENTORY_MM_SHA256), 64)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "src" / "native").mkdir(parents=True)
+            _seed_base_repo(root)
             (root / "src" / "native" / "lighter-signer-linux-amd64.so").write_bytes(b"corrupted")
-            (root / ".claude").mkdir(parents=True)
+            (root / "src" / "strategy" / "inventory_neutral_mm.rs").write_text("// tampered\n", encoding="utf-8")
             (root / ".claude" / "settings.json").write_text(
                 json.dumps({"permissions": {"allow": ["Bash(make:*)"], "deny": []}}),
                 encoding="utf-8",
             )
-            (root / "scripts").mkdir(parents=True)
-            (root / "scripts" / "file_size_ratchet.json").write_text(
-                json.dumps({"max_new_file_lines": 800, "grandfathered_ceilings": {}}),
-                encoding="utf-8",
-            )
             violations = run_hygiene_checks(root)
             joined = "\n".join(violations)
-            self.assertIn("SHA-256 mismatch", joined)
+            self.assertIn("signer SHA-256 mismatch", joined)
+            self.assertIn("inventory_neutral_mm.rs SHA-256 mismatch", joined)
             self.assertIn("permissions.deny must be non-empty", joined)
             self.assertIn("Bash(make:*)", joined)
 

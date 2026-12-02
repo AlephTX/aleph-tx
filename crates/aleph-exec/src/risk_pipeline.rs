@@ -1,10 +1,6 @@
-//! Pre-trade risk admission pipeline (§3.1C).
-//!
-//! Enforces clock monotonicity, daily loss limit, defensive FSM mode, exposure caps,
-//! DMS validity, and rate-budget admission on `RiskIncreasingEntry`, while ALWAYS
-//! exempting `Cancel`, `CancelAll`, `ScheduleCancel`, `ReduceOnlyExit`, and `EmergencyHedge`.
+//! Pre-trade risk admission pipeline.
 
-use super::types::MonotonicNs;
+use aleph_domain::MonotonicNs;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,7 +106,6 @@ impl PreTradeRiskPipeline {
     }
 
     pub fn evaluate(&mut self, input: &RiskCheckInput) -> RiskVerdict {
-        // Check clock monotonicity first; latch sticky fault on any regression.
         if input.monotonic_ns.0 < self.last_monotonic_ns {
             self.clock_faulted = true;
             self.defensive_mode = DefensiveMode::Halted;
@@ -118,8 +113,6 @@ impl PreTradeRiskPipeline {
             self.last_monotonic_ns = input.monotonic_ns.0;
         }
 
-        // Unconditional safety invariant: cancels, DMS, reduce-only exits, and emergency
-        // hedges are ALWAYS exempt from all entry caps, defensive modes, and halts.
         if input.intent.is_exempt() {
             return RiskVerdict::Allowed;
         }
@@ -172,7 +165,6 @@ mod tests {
             RiskVerdict::Allowed
         );
 
-        // Each gate blocks RiskIncreasingEntry.
         assert_eq!(
             pipe.evaluate(&RiskCheckInput {
                 daily_loss_breached: true,
@@ -202,7 +194,6 @@ mod tests {
             RiskVerdict::Blocked(RiskBlockReason::RateBudgetBlocked)
         );
 
-        // Clock regression latches sticky fault and halts defensive mode.
         assert_eq!(
             pipe.evaluate(&base_entry_input(900)),
             RiskVerdict::Blocked(RiskBlockReason::ClockRegression)
@@ -211,7 +202,6 @@ mod tests {
         assert_eq!(pipe.defensive_mode(), DefensiveMode::Halted);
         assert!(!pipe.reset_defensive_mode_if_unfaulted(DefensiveMode::Normal));
 
-        // Exempt classes MUST STILL PASS even under sticky clock fault + daily loss + no DMS!
         for intent in [
             ExecutionIntentKind::Cancel,
             ExecutionIntentKind::CancelAll,

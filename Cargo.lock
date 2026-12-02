@@ -12,9 +12,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "aleph-abi"
+version = "0.1.0"
+
+[[package]]
+name = "aleph-domain"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+]
+
+[[package]]
+name = "aleph-exec"
+version = "0.1.0"
+dependencies = [
+ "aleph-domain",
+ "anyhow",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "aleph-shm"
+version = "0.1.0"
+dependencies = [
+ "aleph-abi",
+ "loom",
+ "memmap2",
+ "thiserror",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "aleph-tx"
 version = "0.1.0"
 dependencies = [
+ "aleph-abi",
+ "aleph-domain",
+ "aleph-exec",
+ "aleph-shm",
  "anyhow",
  "async-trait",
  "base64",

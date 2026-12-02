@@ -65,7 +65,8 @@ benchmark:
 test: test-rust test-go test-research
 
 test-rust:
-	cargo test --locked --features research-replay --lib --bins
+	cargo test --workspace --locked --features research-replay --lib --bins
+	RUSTFLAGS="--cfg loom" cargo test --locked --release -p aleph-shm
 
 test-go:
 	cd feeder && go test -race ./...
@@ -94,7 +95,7 @@ dashboard-dev:
 	cd dashboard && npm run dev
 
 check:
-	cargo clippy --locked --features research-replay --lib --bins -- -D warnings
+	cargo clippy --workspace --locked --features research-replay --lib --bins -- -D warnings
 	cd feeder && go vet ./...
 
 fmt-check:

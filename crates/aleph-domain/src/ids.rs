@@ -1,5 +1,5 @@
 //! Strongly-typed execution domain identifiers, multi-clock timestamps, latency trace,
-//! and per-venue client order ID codecs (§3.2).
+//! and per-venue client order ID codecs.
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -157,9 +157,6 @@ impl LatencyTrace {
 }
 
 /// Fixed 19-byte ASCII Arcus `clientId`: `a-{epoch:04x}-{seq:012x}`.
-///
-/// Always satisfies Arcus `1..=36` ASCII `[A-Za-z0-9_-]` rules and guarantees
-/// zero cross-restart collisions when backed by a persisted monotonic `session_epoch: u16`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ArcusClientOrderId([u8; Self::LEN]);
 
@@ -342,10 +339,6 @@ impl<'de> Deserialize<'de> for HyperliquidCloid {
 }
 
 /// Validated Lighter Core & Robinhood `client_order_index` in `1..=(1<<48)-1` (`0` is null).
-///
-/// NOTE: Lighter Core & Lighter Robinhood explicitly retain their existing startup-ms
-/// `1..=(1<<48)-1` monotonic atomic counter in `src/exchanges/lighter/trading.rs#L1535`
-/// (`client_order_counter`), rather than adopting `ArcusClientOrderId` or `HyperliquidCloid`.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]

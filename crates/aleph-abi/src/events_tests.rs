@@ -1,7 +1,5 @@
 use super::*;
 
-// ─── V1 Tests ────────────────────────────────────────────────────
-
 #[test]
 fn test_v1_event_size_and_alignment() {
     assert_eq!(std::mem::size_of::<ShmPrivateEvent>(), 64);
@@ -36,8 +34,6 @@ fn test_v1_order_canceled() {
     assert_eq!(event.event_type().unwrap(), EventType::OrderCanceled);
     assert_eq!(event.order_id, 12345);
 }
-
-// ─── V2 Tests ────────────────────────────────────────────────────
 
 #[test]
 fn test_v2_event_size_and_alignment() {
@@ -105,13 +101,8 @@ fn test_v2_default() {
 
 #[test]
 fn test_v2_id_separation() {
-    // Verify all four IDs are independent
-    let event = ShmPrivateEventV2::order_created(
-        1, 2, 0, 99999,      // exchange_order_id
-        1710000001, // client_order_id
-        45678,      // order_index
-        3000.0, 0.05, true, 0,
-    );
+    let event =
+        ShmPrivateEventV2::order_created(1, 2, 0, 99999, 1710000001, 45678, 3000.0, 0.05, true, 0);
     assert_ne!(event.exchange_order_id as i64, event.client_order_id);
     assert_ne!(event.order_index, event.client_order_id);
     assert_ne!(event.exchange_order_id, event.order_index as u64);

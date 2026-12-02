@@ -62,4 +62,13 @@ impl From<anyhow::Error> for TradingError {
     }
 }
 
+impl From<aleph_shm::ShmError> for TradingError {
+    fn from(err: aleph_shm::ShmError) -> Self {
+        match err {
+            aleph_shm::ShmError::Io(io_err) => TradingError::Io(io_err),
+            other => TradingError::SharedMemory(other.to_string()),
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, TradingError>;

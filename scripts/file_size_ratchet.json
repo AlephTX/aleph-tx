@@ -1,6 +1,6 @@
 {
   "max_new_file_lines": 800,
-  "grandfathered_count": 88,
+  "grandfathered_count": 86,
   "grandfathered_ceilings": {
     "src/bin/arcus_rh_turnover.rs": 10359,
     "src/bin/arcus_xyz_basis.rs": 9023,
@@ -27,8 +27,6 @@
     "src/exchanges/lighter/trading/recovery.rs": 825,
     "src/exchanges/lighter/trading.rs": 5451,
     "src/exchanges/lighter/ws_codec.rs": 1680,
-    "src/execution/journal.rs": 1161,
-    "src/execution/oms.rs": 2957,
     "src/hedging/durable/tests.rs": 2456,
     "src/hedging/durable.rs": 1384,
     "src/hedging.rs": 1141,

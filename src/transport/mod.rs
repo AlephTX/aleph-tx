@@ -186,20 +186,7 @@ impl Default for ReconnectBackoff {
     }
 }
 
-/// What a rejected order or modify request did to the original order.
-///
-/// Venues differ: a synchronous HTTP `400` leaves the original untouched, while an
-/// asynchronous matching-engine reject of a modify removes the original (Arcus
-/// `modifyOrder`). The OMS must keep the reservation unless removal is certain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RejectEffect {
-    /// The request was refused before it could change any order; the original survives.
-    OriginalSurvives,
-    /// The venue removed the original order as part of the rejection.
-    OriginalRemoved,
-    /// The response does not say; treat as surviving and reconcile.
-    Unknown,
-}
+pub use aleph_domain::RejectEffect;
 
 /// Monotonic nanosecond helper from `SystemTime::UNIX_EPOCH` for trace stamping.
 #[inline]

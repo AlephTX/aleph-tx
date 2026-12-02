@@ -1,3 +1,17 @@
+[workspace]
+members = [
+    ".",
+    "crates/aleph-abi",
+    "crates/aleph-domain",
+    "crates/aleph-shm",
+    "crates/aleph-exec",
+]
+resolver = "2"
+
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+dbg_macro = "deny"
+
 [package]
 name = "aleph-tx"
 version = "0.1.0"
@@ -8,6 +22,10 @@ description = "Institutional-grade quantitative trading system"
 research-replay = ["tokio/test-util"]
 
 [dependencies]
+aleph-abi = { path = "crates/aleph-abi" }
+aleph-domain = { path = "crates/aleph-domain" }
+aleph-shm = { path = "crates/aleph-shm" }
+aleph-exec = { path = "crates/aleph-exec" }
 tokio = { version = "1", features = ["full"] }
 thiserror = "2"
 anyhow = "1"
@@ -86,6 +104,9 @@ path = "src/bin/entropy_lighter_basis.rs"
 lto = true
 codegen-units = 1
 
-[lints.clippy]
-await_holding_lock = "deny"
-dbg_macro = "deny"
+[profile.bench]
+lto = true
+codegen-units = 1
+
+[lints]
+workspace = true

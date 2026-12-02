@@ -1,17 +1,13 @@
-//! Subaccount-isolated DMS (`CancelLease`) supervisor (§3.4 #3, FMEA #4 & #8).
-//!
-//! Tracks per-track subaccount isolation, `high_safety` (`30/10/8`) vs `budget_saver` (`60/25/15`)
-//! policy presets, clean-shutdown disarm verification, and UTC daily DMS fire limits (`10/UTC-day`).
+//! Subaccount-isolated DMS (`CancelLease`) supervisor.
 
-use super::types::VenueId;
-use crate::exchanges::arcus::CancelLeasePolicy;
+use aleph_domain::{CancelLeasePolicy, VenueId};
 use anyhow::{Result, bail, ensure};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 /// Arcus hard platform limit of automatic DMS triggers per UTC day per subaccount.
 pub const ARCUS_MAX_DAILY_DMS_FIRES_HARD: u32 = 10;
-/// Conservative circuit-breaker default before hitting the hard venue limit (§3.4 #3).
+/// Conservative circuit-breaker default before hitting the hard venue limit.
 pub const DEFAULT_MAX_DAILY_DMS_FIRES: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,8 +89,6 @@ impl CancelLeaseSupervisor {
         })
     }
 
-    /// Register a track with an explicit policy and enforce subaccount-per-track isolation
-    /// so `scheduleCancel(marketId: null)` on one track cannot collide with another track.
     pub fn register_track(
         &mut self,
         reg: TrackLeaseRegistration,
@@ -232,7 +226,6 @@ impl CancelLeaseSupervisor {
         Ok(())
     }
 
-    /// Record clean-shutdown `scheduleCancel(time: null)` disarm receipt for `track_id`.
     pub fn confirm_disarm(
         &mut self,
         track_id: &str,
@@ -257,7 +250,6 @@ impl CancelLeaseSupervisor {
         Ok(())
     }
 
-    /// Verify every armed track confirmed clean disarm before exit (FMEA #8).
     pub fn verify_clean_shutdown(&self) -> Result<()> {
         for (track_id, entry) in &self.tracks {
             if entry.ever_armed && !entry.disarmed_confirmed {
@@ -267,7 +259,6 @@ impl CancelLeaseSupervisor {
         Ok(())
     }
 
-    /// Record a DMS trigger event against the UTC daily subaccount fire budget (`<= 10/UTC-day`).
     pub fn record_dms_fire(&mut self, track_id: &str, today_utc_day: i32) -> Result<u32> {
         let entry = self.entry_mut(track_id)?;
         Self::rollover_day(entry, today_utc_day)?;
@@ -286,7 +277,6 @@ impl CancelLeaseSupervisor {
         Ok(())
     }
 
-    /// Re-open a track after full two-venue reconciliation + open-orders empty verification.
     pub fn mark_reconciled(&mut self, track_id: &str) -> Result<()> {
         let entry = self.entry_mut(track_id)?;
         entry.faulted = false;
@@ -421,7 +411,6 @@ mod tests {
             ))
         );
 
-        // Same venue + same subaccount_index MUST fail closed!
         assert!(
             sup.register_track(
                 TrackLeaseRegistration {
@@ -436,7 +425,6 @@ mod tests {
             .is_err()
         );
 
-        // Distinct subaccount_index succeeds with 60/25/15 preset.
         sup.register_track(
             TrackLeaseRegistration {
                 track_id: "basis".into(),
@@ -477,20 +465,17 @@ mod tests {
         let t0 = Instant::now();
         sup.begin_renewal("turnover", 1_800_000_000_000_000_000, t0, today)
             .unwrap();
-        // Armed track has NOT disarmed -> verify_clean_shutdown MUST fail!
         assert!(sup.verify_clean_shutdown().is_err());
 
         sup.confirm_renewal("turnover", t0).unwrap();
         assert!(sup.allows_new_exposure("turnover", t0, today));
         assert!(sup.verify_clean_shutdown().is_err());
 
-        // Disarming cleanly satisfies clean shutdown verification.
         sup.confirm_disarm("turnover", Some(15), "disarmed")
             .unwrap();
         assert!(!sup.allows_new_exposure("turnover", t0, today));
         assert!(sup.verify_clean_shutdown().is_ok());
 
-        // 3 DMS fires on same UTC day -> blocks further exposure/renewal until UTC rollover.
         for _ in 0..3 {
             sup.record_dms_fire("turnover", today).unwrap();
             sup.mark_reconciled("turnover").unwrap();
@@ -505,7 +490,6 @@ mod tests {
                 .is_err()
         );
 
-        // Next UTC day resets daily fire quota.
         assert_eq!(sup.remaining_daily_fires("turnover", today + 1), Some(3));
         assert!(
             sup.begin_renewal("turnover", 1_800_086_400_000_000_000, t0, today + 1)
