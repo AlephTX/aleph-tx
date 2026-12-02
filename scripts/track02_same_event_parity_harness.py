@@ -9,14 +9,14 @@ and emits `track02_parity_review_bundle.json`.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
-from typing import Any, Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Sequence
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent

@@ -9,10 +9,12 @@ line-length = 120
 target-version = "py311"
 include = [
   ".claude/hooks/*.py",
+  "alephtx_research/*.py",
   "scripts/aleph_sealed_eval_gateway.py",
   "scripts/check_repo_hygiene.py",
   "scripts/quant_research_runner.py",
   "scripts/track02_same_event_parity_harness.py",
+  "scripts/test_alephtx_research_pkg.py",
   "scripts/test_claude_hooks.py",
   "scripts/test_check_repo_hygiene.py",
   "scripts/test_quant_research_runner.py",
@@ -24,8 +26,10 @@ select = ["E", "F", "B", "I"]
 
 [tool.pyright]
 pythonVersion = "3.11"
+extraPaths = ["scripts"]
 include = [
   ".claude/hooks",
+  "alephtx_research",
   "scripts/aleph_sealed_eval_gateway.py",
   "scripts/check_repo_hygiene.py",
   "scripts/quant_research_runner.py",
