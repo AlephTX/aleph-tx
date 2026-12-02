@@ -564,6 +564,32 @@ struct RefPoint {
 }
 
 /// Causal fair-basis tracker plus inventory-skewed maker quote derivation.
+/// L1 touch + size input for [`MakerHedgeQuoter::step_with_l1_microprice`].
+#[derive(Debug, Clone, Copy)]
+pub struct L1MicropriceStepInput {
+    pub now_ms: u64,
+    pub maker: Touch,
+    pub maker_bid_sz: f64,
+    pub maker_ask_sz: f64,
+    pub hedge: Touch,
+    pub hedge_bid_sz: f64,
+    pub hedge_ask_sz: f64,
+    pub inventory_clips: f64,
+}
+
+#[derive(Clone, Copy)]
+struct DeriveQuotesInput {
+    now_ms: u64,
+    maker: Touch,
+    hedge: Touch,
+    hedge_l1: Option<(f64, f64)>,
+    b: f64,
+    fair: f64,
+    prior_var_bps2: Option<f64>,
+    prior_fast_fair: Option<f64>,
+    q: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct MakerHedgeQuoter {
     cfg: MakerHedgeQuoterConfig,
@@ -709,28 +735,18 @@ impl MakerHedgeQuoter {
         )
     }
 
-    /// Quote with explicit maker and hedge L1 sizes, anchoring the basis on L1 microprice
-    /// when [`MakerHedgeQuoterConfig::use_microprice_anchor`] is `true` while also enforcing
-    /// [`MakerHedgeQuoterConfig::min_hedge_l1_notional_usd`].
-    #[allow(clippy::too_many_arguments)]
+    /// Input for [`MakerHedgeQuoter::step_with_l1_microprice`].
     pub fn step_with_l1_microprice(
         &mut self,
-        now_ms: u64,
-        maker: Touch,
-        maker_bid_sz: f64,
-        maker_ask_sz: f64,
-        hedge: Touch,
-        hedge_bid_sz: f64,
-        hedge_ask_sz: f64,
-        inventory_clips: f64,
+        inp: L1MicropriceStepInput,
     ) -> std::result::Result<MakerHedgeQuotes, QuoteBlock> {
         self.step_inner(
-            now_ms,
-            maker,
-            Some((maker_bid_sz, maker_ask_sz)),
-            hedge,
-            Some((hedge_bid_sz, hedge_ask_sz)),
-            inventory_clips,
+            inp.now_ms,
+            inp.maker,
+            Some((inp.maker_bid_sz, inp.maker_ask_sz)),
+            inp.hedge,
+            Some((inp.hedge_bid_sz, inp.hedge_ask_sz)),
+            inp.inventory_clips,
         )
     }
 
@@ -833,32 +849,31 @@ impl MakerHedgeQuoter {
         if now_ms - self.first_ms.unwrap_or(now_ms) < self.cfg.warmup_ms {
             return Err(QuoteBlock::WarmingUp);
         }
-        Ok(self.derive_quotes(
+        Ok(self.derive_quotes(DeriveQuotesInput {
             now_ms,
             maker,
             hedge,
             hedge_l1,
             b,
             fair,
-            prior_var,
-            prior_fast,
-            inventory_clips,
-        ))
+            prior_var_bps2: prior_var,
+            prior_fast_fair: prior_fast,
+            q: inventory_clips,
+        }))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn derive_quotes(
-        &self,
-        now_ms: u64,
-        maker: Touch,
-        hedge: Touch,
-        hedge_l1: Option<(f64, f64)>,
-        b: f64,
-        fair: f64,
-        prior_var_bps2: Option<f64>,
-        prior_fast_fair: Option<f64>,
-        q: f64,
-    ) -> MakerHedgeQuotes {
+    fn derive_quotes(&self, inp: DeriveQuotesInput) -> MakerHedgeQuotes {
+        let DeriveQuotesInput {
+            now_ms,
+            maker,
+            hedge,
+            hedge_l1,
+            b,
+            fair,
+            prior_var_bps2,
+            prior_fast_fair,
+            q,
+        } = inp;
         let c = &self.cfg;
         let tick = c.tick_size;
         let shift = (c.lead_beta * (b - fair)).exp();
@@ -1984,30 +1999,18 @@ mod tests {
         let now_off = warm(&mut q_off, (99.90, 100.10), (99.90, 100.10));
         let now_on = warm(&mut q_on, (99.90, 100.10), (99.90, 100.10));
 
-        let out_off = q_off
-            .step_with_l1_microprice(
-                now_off,
-                t(99.90, 100.10, now_off),
-                90.0,
-                10.0,
-                t(99.90, 100.10, now_off),
-                10.0,
-                10.0,
-                0.0,
-            )
-            .unwrap();
-        let out_on = q_on
-            .step_with_l1_microprice(
-                now_on,
-                t(99.90, 100.10, now_on),
-                90.0,
-                10.0,
-                t(99.90, 100.10, now_on),
-                10.0,
-                10.0,
-                0.0,
-            )
-            .unwrap();
+        let mk_in = |ts: u64| L1MicropriceStepInput {
+            now_ms: ts,
+            maker: t(99.90, 100.10, ts),
+            maker_bid_sz: 90.0,
+            maker_ask_sz: 10.0,
+            hedge: t(99.90, 100.10, ts),
+            hedge_bid_sz: 10.0,
+            hedge_ask_sz: 10.0,
+            inventory_clips: 0.0,
+        };
+        let out_off = q_off.step_with_l1_microprice(mk_in(now_off)).unwrap();
+        let out_on = q_on.step_with_l1_microprice(mk_in(now_on)).unwrap();
         assert!(out_off.dislocation_bps.abs() < 1e-9);
         // Microprice anchor reflects +8 bps maker bid pressure!
         assert!(out_on.dislocation_bps > 7.5 && out_on.dislocation_bps < 8.5);
@@ -2063,30 +2066,24 @@ mod tests {
     fn regressed_maker_or_hedge_recv_ms_fails_closed_without_polluting_fair() {
         let mut q = MakerHedgeQuoter::new(cfg()).unwrap();
         let now = warm(&mut q, (99.99, 100.01), (99.99, 100.01));
-
-        // Regressed maker.recv_ms (< last fresh recv_ms `now - 100`) even within max_book_age_ms
-        // must fail closed with StaleMaker and leave fair basis untouched.
         assert_eq!(
             q.step(
                 now,
                 t(109.99, 110.01, now - 200),
                 t(99.99, 100.01, now),
-                0.0,
+                0.0
             ),
             Err(QuoteBlock::StaleMaker)
         );
-
-        // Regressed hedge.recv_ms (< last fresh recv_ms `now - 100`) must fail closed with StaleHedge.
         assert_eq!(
             q.step(
                 now + 50,
                 t(99.99, 100.01, now + 50),
                 t(94.99, 95.01, now - 200),
-                0.0,
+                0.0
             ),
             Err(QuoteBlock::StaleHedge)
         );
-
         let out = q
             .step(
                 now + 100,

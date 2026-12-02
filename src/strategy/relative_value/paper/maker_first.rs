@@ -6,6 +6,7 @@ use crate::strategy::kalman_basis::{
     KalmanBasisConfig, KalmanBasisFilter, KalmanBasisSnapshot, MakerEntrySide, SessionRegime,
     StationarityStatus,
 };
+use crate::strategy::quant_alpha_v2::{QuantAlphaV2Config, QuantAlphaV2Gate, QuantAlphaV2Report};
 use crate::strategy::relative_value::*;
 use crate::strategy::replay_queue_depth::{
     ConstantLatency, IntpOrderLatency, OrderLatencyModel, OrderLatencyModelKind,
@@ -218,6 +219,10 @@ pub struct MakerFirstConfig {
     /// `None` preserves `transport_ms` and `fill_notice_ms` byte-identically.
     #[serde(default)]
     pub order_latency: Option<ReplayOrderLatency>,
+    /// Optional Track 01 pure-quant alpha v2 gating (`VolNormalizedSignal`, `SectorResidualFilter`,
+    /// `MonotonicToxicityClassifier`) on opening quotes (`None` preserves default replay bit-identically).
+    #[serde(default)]
+    pub quant_alpha_v2: Option<QuantAlphaV2Config>,
 }
 
 fn default_entry_markout_quantile_p() -> f64 {
@@ -412,18 +417,28 @@ struct EntryHedgeDiagState {
     active: Option<EntryHedgeEpisode>,
 }
 
+#[derive(Clone, Copy)]
+struct OpeningFillDiag {
+    now: u64,
+    maker_leg: usize,
+    hedge_side: HedgeSide,
+    base: Decimal,
+    notional: Decimal,
+    hedge_touch_at_fill: Option<Decimal>,
+    hedge_mid_at_fill: Option<Decimal>,
+}
+
 impl EntryHedgeDiagState {
-    #[allow(clippy::too_many_arguments)]
-    fn on_opening_fill(
-        &mut self,
-        now: u64,
-        maker_leg: usize,
-        hedge_side: HedgeSide,
-        base: Decimal,
-        notional: Decimal,
-        hedge_touch_at_fill: Option<Decimal>,
-        hedge_mid_at_fill: Option<Decimal>,
-    ) {
+    fn on_opening_fill(&mut self, fill: OpeningFillDiag) {
+        let OpeningFillDiag {
+            now,
+            maker_leg,
+            hedge_side,
+            base,
+            notional,
+            hedge_touch_at_fill,
+            hedge_mid_at_fill,
+        } = fill;
         if let Some(ep) = &mut self.active {
             ep.opening_maker_fills += 1;
             ep.opening_maker_base += base;
@@ -1028,6 +1043,8 @@ pub struct MakerFirstReport {
     pub entry_edge_persistence: Option<EntryEdgePersistReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post_fill_book_refresh: Option<PostFillRefreshReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quant_alpha_v2: Option<QuantAlphaV2Report>,
 }
 
 /// Telemetry emitted when [`MakerFirstConfig::slow_cascade`] is enabled (`CRASH-IMP-02`).
@@ -1175,6 +1192,22 @@ pub struct ClosingQuoteAttribution {
 impl MakerFirstReport {
     fn blocked(&mut self, reason: &'static str) {
         *self.entry_blocked.entry(reason).or_default() += 1;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CandidateAdj {
+    dislocation_bps: Option<Decimal>,
+    carry_adj_bps: Option<Decimal>,
+    opening_scale: Decimal,
+}
+impl Default for CandidateAdj {
+    fn default() -> Self {
+        Self {
+            dislocation_bps: None,
+            carry_adj_bps: None,
+            opening_scale: Decimal::ONE,
+        }
     }
 }
 
@@ -1469,6 +1502,7 @@ struct Replay<'a> {
     inventory_ladder: InventoryLadderState,
     entry_edge_persist: EntryEdgePersistState,
     post_fill_refresh: PostFillRefreshState,
+    quant_alpha_v2: Option<QuantAlphaV2Gate>,
     report: MakerFirstReport,
 }
 
@@ -2967,15 +3001,15 @@ impl Replay<'_> {
                 .and_then(|book| book.side(hedge_side).first())
                 .map(|level| level.price);
             if let Some(diag) = &mut self.entry_hedge_diag {
-                diag.on_opening_fill(
+                diag.on_opening_fill(OpeningFillDiag {
                     now,
-                    i,
+                    maker_leg: i,
                     hedge_side,
                     base,
                     notional,
                     hedge_touch_at_fill,
-                    reference_mids[1 - i],
-                );
+                    hedge_mid_at_fill: reference_mids[1 - i],
+                });
             }
         }
         let resp_delay_ms = self.resp_delay_ms_at(now);
@@ -3639,20 +3673,22 @@ impl Replay<'_> {
         closing: bool,
         level: &Level,
     ) -> Result<Option<Candidate>> {
-        self.candidate_with_dislocation(books, side, closing, level, None, None, Decimal::ONE)
+        self.candidate_with_dislocation(books, side, closing, level, CandidateAdj::default())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn candidate_with_dislocation(
         &self,
         books: [&Book; 2],
         side: HedgeSide,
         closing: bool,
         level: &Level,
-        dislocation_bps: Option<Decimal>,
-        carry_adj_bps: Option<Decimal>,
-        opening_scale: Decimal,
+        adj: CandidateAdj,
     ) -> Result<Option<Candidate>> {
+        let CandidateAdj {
+            dislocation_bps,
+            carry_adj_bps,
+            opening_scale,
+        } = adj;
         let i = self.maker();
         let j = 1 - i;
         let maker = &self.config.pair.legs[i];
@@ -3774,8 +3810,11 @@ impl Replay<'_> {
                 &mut candidate,
                 maker_cash,
                 hedge_cash,
-                dislocation_bps,
-                carry_adj_bps,
+                CandidateAdj {
+                    dislocation_bps,
+                    carry_adj_bps,
+                    opening_scale: Decimal::ONE,
+                },
                 sunk,
             ) else {
                 return Ok(None);
@@ -3793,17 +3832,16 @@ impl Replay<'_> {
         Ok(Some(candidate))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn opening_edge(
         &self,
         books: [&Book; 2],
         candidate: &mut Candidate,
         maker_cash: Decimal,
         hedge_cash: Decimal,
-        dislocation_bps: Option<Decimal>,
-        carry_adj_bps: Option<Decimal>,
+        adj: CandidateAdj,
         sunk: SubMinSunk,
     ) -> Option<(Decimal, Option<Decimal>)> {
+        let (dislocation_bps, carry_adj_bps) = (adj.dislocation_bps, adj.carry_adj_bps);
         let i = self.maker();
         let j = 1 - i;
         let maker = &self.config.pair.legs[i];
@@ -4017,8 +4055,7 @@ impl Replay<'_> {
                 &mut candidate,
                 maker_cash,
                 hedge_cash,
-                None,
-                None,
+                CandidateAdj::default(),
                 sunk,
             )
             .is_none()
@@ -4120,7 +4157,7 @@ impl Replay<'_> {
             }
             return Ok(());
         }
-        let Some(books) = self.pair_books(now) else {
+        if self.pair_books(now).is_none() {
             if !closing {
                 self.entry_edge_persist.reset_all();
             }
@@ -4128,7 +4165,7 @@ impl Replay<'_> {
                 self.report.blocked("book_age_or_skew");
             }
             return Ok(());
-        };
+        }
         if self.funding_lifecycle_blocks_quote(now) {
             if !closing {
                 self.entry_edge_persist.reset_all();
@@ -4152,6 +4189,17 @@ impl Replay<'_> {
             }
             return Ok(());
         }
+        if !closing
+            && let Some(gate) = &mut self.quant_alpha_v2
+            && let Some(blk) = gate.evaluate_entry(None, 0)
+        {
+            self.entry_edge_persist.reset_all();
+            if record_stats {
+                self.report.blocked(blk.as_str());
+            }
+            return Ok(());
+        }
+        let books = self.pair_books(now).expect("checked pair_books above");
         let mode = self.config.pair.mode;
         let incentive = mode.incentive();
         let feedback = self.config.turnover_feedback.filter(|_| !closing);
@@ -4227,30 +4275,21 @@ impl Replay<'_> {
                 }
             }
             if !closing && let Some(policy) = self.config.entry_book_filter {
-                let i = self.maker();
-                let j = 1 - i;
+                let (i, j) = (self.maker(), 1 - self.maker());
+                let eb_in = entry_book::EntryBookEvalInput {
+                    policy,
+                    maker_book: books[i],
+                    maker_terms: &self.config.pair.legs[i],
+                    hedge_book: books[j],
+                    hedge_terms: &self.config.pair.legs[j],
+                    side,
+                    quote_notional: self.config.quote_notional,
+                    maker_fee_bps: self.config.maker_fee_bps,
+                };
                 let book_res = if record_stats {
-                    self.entry_book.check_entry(
-                        policy,
-                        books[i],
-                        &self.config.pair.legs[i],
-                        books[j],
-                        &self.config.pair.legs[j],
-                        side,
-                        self.config.quote_notional,
-                        self.config.maker_fee_bps,
-                    )
+                    self.entry_book.check_entry(eb_in)
                 } else {
-                    self.entry_book.eval_entry(
-                        policy,
-                        books[i],
-                        &self.config.pair.legs[i],
-                        books[j],
-                        &self.config.pair.legs[j],
-                        side,
-                        self.config.quote_notional,
-                        self.config.maker_fee_bps,
-                    )
+                    self.entry_book.eval_entry(eb_in)
                 };
                 if let Err(reason) = book_res {
                     blocked = Some(reason);
@@ -4390,9 +4429,11 @@ impl Replay<'_> {
                     side,
                     closing,
                     level,
-                    mid_dislocation_bps,
-                    carry_adj_bps,
-                    entry_scale,
+                    CandidateAdj {
+                        dislocation_bps: mid_dislocation_bps,
+                        carry_adj_bps,
+                        opening_scale: entry_scale,
+                    },
                 )?
                 else {
                     continue;
@@ -5789,6 +5830,30 @@ impl Replay<'_> {
             leg_oracles.filter(|oracles| oracles.iter().any(|oracle| !oracle.is_missing_capture()));
         let admitted_session = self.observe_rwa_frame(now, reference, equity_session, leg_oracles);
         self.observe_kalman_basis(now, reference, admitted_session, leg_oracles);
+        if self.quant_alpha_v2.is_some() {
+            let i = self.maker();
+            let mb = &self.books.as_ref().expect("set_books")[i];
+            let hb = &self.books.as_ref().expect("set_books")[1 - i];
+            let (bid, ask) = (
+                mb.bids[0].price.to_f64().unwrap_or(0.0),
+                mb.asks[0].price.to_f64().unwrap_or(0.0),
+            );
+            let (bsz, asz) = (
+                mb.bids[0].contracts.to_f64().unwrap_or(0.0),
+                mb.asks[0].contracts.to_f64().unwrap_or(0.0),
+            );
+            let sec_mid = hb.mid().to_f64().filter(|v| *v > 0.0);
+            let h_b = hb.bids[0].contracts.to_f64().unwrap_or(0.0);
+            let h_a = hb.asks[0].contracts.to_f64().unwrap_or(0.0);
+            let flow_tox = if h_b + h_a > 0.0 {
+                ((h_b - h_a).abs() / (h_b + h_a)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if let Some(gate) = &mut self.quant_alpha_v2 {
+                gate.observe(bid, ask, bsz, asz, sec_mid, flow_tox);
+            }
+        }
         Ok(self.classify_persistence_book(now))
     }
 
@@ -6247,6 +6312,7 @@ impl Replay<'_> {
             .config
             .post_fill_book_refresh
             .map(|mode| self.post_fill_refresh.report(mode));
+        self.report.quant_alpha_v2 = self.quant_alpha_v2.as_ref().map(QuantAlphaV2Gate::report);
         Ok(self.report)
     }
 }
@@ -6316,6 +6382,7 @@ fn new_replay(config: &MakerFirstConfig) -> Result<Replay<'_>> {
         inventory_ladder: InventoryLadderState::default(),
         entry_edge_persist: EntryEdgePersistState::default(),
         post_fill_refresh: PostFillRefreshState::default(),
+        quant_alpha_v2: config.quant_alpha_v2.map(QuantAlphaV2Gate::new),
         report: MakerFirstReport {
             conservative_cancel_guard: config.conservative_cancel_guard,
             start_ms: config.start_ms,
@@ -6419,6 +6486,7 @@ mod tests {
             entry_edge_persistence: None,
             post_fill_book_refresh: None,
             order_latency: None,
+            quant_alpha_v2: None,
         }
     }
 
@@ -10998,177 +11066,5 @@ mod tests {
         assert_eq!(entry_ep.outcome, "hedged");
         assert!(entry_ep.reprice_throttle_waits >= 2);
         assert_eq!(entry_ep.fully_hedged_ms, Some(t0 + 2_610));
-    }
-
-    #[test]
-    fn queue_sensitivity_models_and_intp_order_latency_parity() {
-        let lvl = |price: &str, contracts: &str| Level {
-            price: d(price),
-            contracts: d(contracts),
-        };
-        let mk_books = |cfg: &MakerFirstConfig, at: u64, bid_sz: &str| MakerFirstEvent::Book {
-            at_ms: at,
-            books: [0, 1].map(|i| Book {
-                market: cfg.pair.legs[i].market.clone(),
-                timestamp_ms: at,
-                tradable: true,
-                bids: vec![lvl("999.8", if i == 0 { bid_sz } else { "1.0" })],
-                asks: vec![lvl("1000.2", "1.0")],
-                bounds: None,
-                available_notional: Decimal::from(500),
-            }),
-            reference: None,
-            equity_session: None,
-            leg_oracles: None,
-        };
-        let run_queue = |model: QueueSensitivityModel| {
-            let mut cfg = passive_config(HedgeSide::Buy);
-            cfg.pair.strategy = Strategy::BasisReversion;
-            cfg.pair.legs[0].venue = "arcus".into();
-            cfg.pair.legs[0].taker_fee_bps = Decimal::ZERO;
-            cfg.pair.legs[1].taker_fee_bps = Decimal::ZERO;
-            cfg.pair.limit_buffer_bps = 0.0;
-            cfg.latency_reserve_bps = Decimal::ZERO;
-            cfg.quote_lifetime_ms = 2_000;
-            cfg.trade_delivery_grace_ms = 80;
-            cfg.end_ms = cfg.start_ms + 30_000;
-            cfg.queue_model = Some(ProbabilisticQueueConfig {
-                initial_ahead_fraction: d("0.2"),
-                cancel_progress_power: 1.0,
-                model: Some(model),
-            });
-            let t = cfg.start_ms;
-            let events = vec![
-                MakerFirstEvent::TradeFeed {
-                    at_ms: t,
-                    leg: 0,
-                    online: true,
-                },
-                mk_books(&cfg, t, "1.00"),
-                mk_books(&cfg, t + 100, "1.00"),
-                mk_books(&cfg, t + 110, "1.00"),
-                mk_books(&cfg, t + 200, "0.60"),
-                mk_books(&cfg, t + 300, "0.60"),
-                MakerFirstEvent::TradeFeed {
-                    at_ms: t + 400,
-                    leg: 0,
-                    online: false,
-                },
-                MakerFirstEvent::End { at_ms: cfg.end_ms },
-            ];
-            let rep = run_maker_first(&cfg, events.into_iter().map(Ok), &VenueRegistry::default())
-                .unwrap();
-            rep.queue_model.unwrap()
-        };
-
-        let ra = run_queue(QueueSensitivityModel::RiskAverse);
-        let p3 = run_queue(QueueSensitivityModel::PowerProb { exponent: 3.0 });
-        let p1 = run_queue(QueueSensitivityModel::PowerProb { exponent: 1.0 });
-        let lp = run_queue(QueueSensitivityModel::LogProb);
-        assert_eq!(ra.model, "risk_averse");
-        assert_eq!(p3.model, "power_prob");
-        assert_eq!(lp.model, "log_prob");
-        assert_eq!(ra.cancel_depleted_ahead_base, Decimal::ZERO);
-        assert!(p3.cancel_depleted_ahead_base > Decimal::ZERO);
-        assert!(p3.cancel_depleted_ahead_base < p1.cancel_depleted_ahead_base);
-        assert!(ra.cancel_depleted_ahead_base <= p3.cancel_depleted_ahead_base);
-        assert!(p3.cancel_depleted_ahead_base <= p1.cancel_depleted_ahead_base);
-        assert!(
-            lp.cancel_depleted_ahead_base > Decimal::ZERO
-                && lp.cancel_depleted_ahead_base <= d("0.40")
-        );
-
-        // ConstantLatency opt-in hook must match baseline transport_ms / fill_notice_ms byte-for-byte.
-        let mk_latency_cfg = |order_latency: Option<ReplayOrderLatency>| {
-            let mut cfg = config();
-            cfg.entry_side = Some(HedgeSide::Buy);
-            cfg.transport_ms = 25;
-            cfg.fill_notice_ms = 50;
-            cfg.taker_delay_ms = [30, 30];
-            cfg.end_ms = cfg.start_ms + 15_000;
-            cfg.diagnose_entry_hedge = true;
-            cfg.order_latency = order_latency;
-            cfg
-        };
-        let base = mk_latency_cfg(None);
-        let t0 = base.start_ms;
-        let latency_events = |cfg: &MakerFirstConfig| {
-            vec![
-                MakerFirstEvent::TradeFeed {
-                    at_ms: t0,
-                    leg: 0,
-                    online: true,
-                },
-                mk_books(cfg, t0, "1.00"),
-                mk_books(cfg, t0 + 25, "1.00"),
-                mk_books(cfg, t0 + 60, "1.00"),
-                MakerFirstEvent::Trade {
-                    at_ms: t0 + 100,
-                    source_ms: t0 + 100,
-                    leg: 0,
-                    aggressor: HedgeSide::Sell,
-                    price: d("999.8"),
-                    contracts: d("1.1"),
-                },
-                mk_books(cfg, t0 + 150, "1.00"),
-                mk_books(cfg, t0 + 180, "1.00"),
-                mk_books(cfg, t0 + 250, "1.00"),
-                mk_books(cfg, t0 + 300, "1.00"),
-                MakerFirstEvent::End { at_ms: cfg.end_ms },
-            ]
-        };
-        let base_rep = run_maker_first(
-            &base,
-            latency_events(&base).into_iter().map(Ok),
-            &VenueRegistry::default(),
-        )
-        .unwrap();
-
-        let const_cfg = mk_latency_cfg(Some(ReplayOrderLatency::Constant {
-            feed_ms: 0,
-            entry_ms: 25,
-            resp_ms: 50,
-        }));
-        let const_rep = run_maker_first(
-            &const_cfg,
-            latency_events(&const_cfg).into_iter().map(Ok),
-            &VenueRegistry::default(),
-        )
-        .unwrap();
-        assert_eq!(
-            serde_json::to_value(&base_rep).unwrap(),
-            serde_json::to_value(&const_rep).unwrap()
-        );
-
-        // IntpOrderLatency separates feed arrival delay, entry delay, and response delay.
-        let intp_cfg = mk_latency_cfg(Some(ReplayOrderLatency::Intp {
-            base_feed_ms: 10,
-            samples: vec![
-                EmpiricalLatencySample::from_triplet_ms(t0, t0 + 40, t0 + 100).unwrap(),
-                EmpiricalLatencySample::from_triplet_ms(t0 + 1_000, t0 + 1_080, t0 + 1_200)
-                    .unwrap(),
-            ],
-        }));
-        let r1 = run_maker_first(
-            &intp_cfg,
-            latency_events(&intp_cfg).into_iter().map(Ok),
-            &VenueRegistry::default(),
-        )
-        .unwrap();
-        let r2 = run_maker_first(
-            &intp_cfg,
-            latency_events(&intp_cfg).into_iter().map(Ok),
-            &VenueRegistry::default(),
-        )
-        .unwrap();
-        assert_eq!(
-            serde_json::to_value(&r1).unwrap(),
-            serde_json::to_value(&r2).unwrap()
-        );
-        // Feed delay shifted initial book delivery from t0 to t0+10, so order activates at t0+10+40=t0+50.
-        assert_eq!(r1.book_frames, base_rep.book_frames);
-        let ep = &r1.entry_hedge_diagnostics.as_ref().unwrap().episodes[0];
-        // Fill at t0+100 with interpolated resp delay (~64ms at t0+100) triggers notice later than 50ms.
-        assert!(ep.notice_wait_ms.unwrap() > 50);
     }
 }

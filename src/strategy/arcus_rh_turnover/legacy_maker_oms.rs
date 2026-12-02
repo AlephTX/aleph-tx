@@ -10,6 +10,17 @@ use std::collections::BTreeMap;
 
 /// OMS tracker ensuring no maker slot or journal intent is released before authoritative
 /// terminal confirmation (`200` confirmed cancel or `/v1/order/{id}` / `/v1/openOrders` + `/v1/fills`).
+#[derive(Debug, Clone)]
+pub struct LegacyPlaceSubmit {
+    pub order_seq: u64,
+    pub side: OrderSide,
+    pub client_id: String,
+    pub intent_id: String,
+    pub price: f64,
+    pub qty: f64,
+    pub now_ms: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct LegacyArcusMakerOms {
     orders: BTreeMap<u64, TrackedMakerOrder>,
@@ -50,31 +61,21 @@ impl LegacyArcusMakerOms {
         self.orders.values()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn on_place_submit(
-        &mut self,
-        order_seq: u64,
-        side: OrderSide,
-        client_id: String,
-        intent_id: String,
-        price: f64,
-        qty: f64,
-        now_ms: u64,
-    ) {
+    pub fn on_place_submit(&mut self, sub: LegacyPlaceSubmit) {
         self.orders.insert(
-            order_seq,
+            sub.order_seq,
             TrackedMakerOrder {
-                order_seq,
-                side,
-                client_id,
-                intent_id,
+                order_seq: sub.order_seq,
+                side: sub.side,
+                client_id: sub.client_id,
+                intent_id: sub.intent_id,
                 order_id: None,
                 state: MakerOrderState::PendingCreate,
-                price,
-                original_qty: qty,
-                remaining_qty: qty,
+                price: sub.price,
+                original_qty: sub.qty,
+                remaining_qty: sub.qty,
                 was_ever_open: false,
-                created_at_ms: now_ms,
+                created_at_ms: sub.now_ms,
                 cancel_requested_at_ms: None,
                 terminal_status: None,
                 reconcile_attempts: 0,

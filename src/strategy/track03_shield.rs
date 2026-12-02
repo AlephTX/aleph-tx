@@ -278,32 +278,35 @@ pub fn deterministic_jitter_ms(seed: u64, seq: u64, max_jitter_ms: u64) -> u64 {
     x % span
 }
 
+pub(crate) struct Track03CostInputs {
+    pub closed_notional_usd: f64,
+    pub spread_capture_usd: f64,
+    pub holding_drift_usd: f64,
+    pub passive_exit_pnl_usd: f64,
+    pub taker_exit_slippage_usd: f64,
+    pub realized_gross_usd: f64,
+    pub taker_volume_usd: f64,
+    pub maker_fee_bps: f64,
+    pub rebate_bps: f64,
+    pub taker_fee_bps: f64,
+}
+
 /// Pure helper computing Track 03 per-arm cost decomposition metrics in bps and $/M.
-#[allow(clippy::too_many_arguments)]
 #[must_use]
 pub(crate) fn compute_track03_cost_decomposition(
-    closed_notional_usd: f64,
-    spread_capture_usd: f64,
-    holding_drift_usd: f64,
-    passive_exit_pnl_usd: f64,
-    taker_exit_slippage_usd: f64,
-    realized_gross_usd: f64,
-    taker_volume_usd: f64,
-    maker_fee_bps: f64,
-    rebate_bps: f64,
-    taker_fee_bps: f64,
+    inp: Track03CostInputs,
 ) -> (f64, f64, f64, f64, f64, f64, f64) {
-    let eff_maker_bp = maker_fee_bps - rebate_bps;
-    if closed_notional_usd <= 0.0 {
+    let eff_maker_bp = inp.maker_fee_bps - inp.rebate_bps;
+    if inp.closed_notional_usd <= 0.0 {
         return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, eff_maker_bp * 100.0);
     }
-    let spread_capture_bps = (spread_capture_usd / closed_notional_usd) * 1e4;
-    let holding_drift_bps = (holding_drift_usd / closed_notional_usd) * 1e4;
-    let passive_exit_pnl_bps = (passive_exit_pnl_usd / closed_notional_usd) * 1e4;
-    let taker_exit_slippage_bps = (taker_exit_slippage_usd / closed_notional_usd) * 1e4;
-    let gross_ex_fee_bps = (realized_gross_usd / closed_notional_usd) * 1e4;
-    let s = (taker_volume_usd / closed_notional_usd).clamp(0.0, 1.0);
-    let fee_cycle_bp = eff_maker_bp * (2.0 - s) + taker_fee_bps * s;
+    let spread_capture_bps = (inp.spread_capture_usd / inp.closed_notional_usd) * 1e4;
+    let holding_drift_bps = (inp.holding_drift_usd / inp.closed_notional_usd) * 1e4;
+    let passive_exit_pnl_bps = (inp.passive_exit_pnl_usd / inp.closed_notional_usd) * 1e4;
+    let taker_exit_slippage_bps = (inp.taker_exit_slippage_usd / inp.closed_notional_usd) * 1e4;
+    let gross_ex_fee_bps = (inp.realized_gross_usd / inp.closed_notional_usd) * 1e4;
+    let s = (inp.taker_volume_usd / inp.closed_notional_usd).clamp(0.0, 1.0);
+    let fee_cycle_bp = eff_maker_bp * (2.0 - s) + inp.taker_fee_bps * s;
     let net_cost_cycle_bp = fee_cycle_bp - gross_ex_fee_bps;
     let double_sided_usd_per_m = (net_cost_cycle_bp / 2.0) * 100.0;
     (
@@ -532,6 +535,7 @@ mod tests {
                     require_fresh_reference: false,
                     ..QueuePriorityMmConfig::default()
                 },
+                ..Track03ArmShadowConfig::default()
             }],
             defense: None,
             declared_end_ms: None,

@@ -87,6 +87,20 @@ pub struct ProtectiveCloseSolution {
 }
 
 /// Compute tightest protective limit price (and feasible quantized close quantity) via binary search
+/// Input for [`binary_search_protective_close_limit`].
+#[derive(Debug, Clone, Copy)]
+pub struct ProtectiveCloseSearchInput<'a> {
+    pub primary_is_buy_to_close: bool,
+    pub target_qty: Decimal,
+    pub step_size: Decimal,
+    pub tick_size: Decimal,
+    pub hedge_leg_px: Decimal,
+    pub primary_l2_levels: &'a [(Decimal, Decimal)],
+    pub roundtrip_fee_bps: f64,
+    pub min_preserved_margin_bps: f64,
+}
+
+/// Binary-search the largest executable quantity and exact protective limit price
 /// across `primary_l2_levels` (`bids` when closing by selling primary, `asks` when buying primary)
 /// preserving at least `min_preserved_margin_bps` relative to `hedge_leg_px` and `roundtrip_fee_bps`.
 ///
@@ -94,17 +108,19 @@ pub struct ProtectiveCloseSolution {
 ///   net_bps(vwap) = ((vwap - hedge_leg_px) / hedge_leg_px) * 10000 - roundtrip_fee_bps >= min_preserved_margin_bps
 /// For `primary_is_buy_to_close = true` (buying primary, selling hedge at `hedge_leg_px`):
 ///   net_bps(vwap) = ((hedge_leg_px - vwap) / hedge_leg_px) * 10000 - roundtrip_fee_bps >= min_preserved_margin_bps
-#[allow(clippy::too_many_arguments)]
 pub fn binary_search_protective_close_limit(
-    primary_is_buy_to_close: bool,
-    target_qty: Decimal,
-    step_size: Decimal,
-    tick_size: Decimal,
-    hedge_leg_px: Decimal,
-    primary_l2_levels: &[(Decimal, Decimal)],
-    roundtrip_fee_bps: f64,
-    min_preserved_margin_bps: f64,
+    inp: ProtectiveCloseSearchInput<'_>,
 ) -> Option<ProtectiveCloseSolution> {
+    let ProtectiveCloseSearchInput {
+        primary_is_buy_to_close,
+        target_qty,
+        step_size,
+        tick_size,
+        hedge_leg_px,
+        primary_l2_levels,
+        roundtrip_fee_bps,
+        min_preserved_margin_bps,
+    } = inp;
     if target_qty <= Decimal::ZERO || hedge_leg_px <= Decimal::ZERO || primary_l2_levels.is_empty()
     {
         return None;
@@ -253,16 +269,16 @@ mod tests {
             (d("100.05"), d("0.5")),
             (d("100.09"), d("1.0")),
         ];
-        let sol = binary_search_protective_close_limit(
-            true,
-            d("1.0"),
-            d("0.1"),
-            d("0.01"),
-            d("100.10"),
-            &asks,
-            3.15,
-            1.5,
-        )
+        let sol = binary_search_protective_close_limit(ProtectiveCloseSearchInput {
+            primary_is_buy_to_close: true,
+            target_qty: d("1.0"),
+            step_size: d("0.1"),
+            tick_size: d("0.01"),
+            hedge_leg_px: d("100.10"),
+            primary_l2_levels: &asks,
+            roundtrip_fee_bps: 3.15,
+            min_preserved_margin_bps: 1.5,
+        })
         .expect("should clear profitable L2 levels");
         assert_eq!(sol.executable_qty, d("0.8"));
         assert!(sol.projected_margin_bps >= 1.5 - 1e-6);

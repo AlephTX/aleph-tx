@@ -114,19 +114,33 @@ fn l1_imbalance(book: &Book, terms: &MarketTerms) -> Option<Decimal> {
     (total > Decimal::ZERO).then(|| (bid_notional - ask_notional) / total)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct EntryBookEvalInput<'a> {
+    pub(super) policy: EntryBookFilter,
+    pub(super) maker_book: &'a Book,
+    pub(super) maker_terms: &'a MarketTerms,
+    pub(super) hedge_book: &'a Book,
+    pub(super) hedge_terms: &'a MarketTerms,
+    pub(super) side: HedgeSide,
+    pub(super) quote_notional: Decimal,
+    pub(super) maker_fee_bps: Decimal,
+}
+
 impl EntryBookState {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn eval_entry(
         &self,
-        policy: EntryBookFilter,
-        maker_book: &Book,
-        maker_terms: &MarketTerms,
-        hedge_book: &Book,
-        hedge_terms: &MarketTerms,
-        side: HedgeSide,
-        quote_notional: Decimal,
-        maker_fee_bps: Decimal,
+        inp: EntryBookEvalInput<'_>,
     ) -> std::result::Result<(), &'static str> {
+        let EntryBookEvalInput {
+            policy,
+            maker_book,
+            maker_terms,
+            hedge_book,
+            hedge_terms,
+            side,
+            quote_notional,
+            maker_fee_bps,
+        } = inp;
         let Some(maker_spread_bps) = l1_spread_bps(maker_book) else {
             return Err("invalid_book_touch");
         };
@@ -201,29 +215,12 @@ impl EntryBookState {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn check_entry(
         &self,
-        policy: EntryBookFilter,
-        maker_book: &Book,
-        maker_terms: &MarketTerms,
-        hedge_book: &Book,
-        hedge_terms: &MarketTerms,
-        side: HedgeSide,
-        quote_notional: Decimal,
-        maker_fee_bps: Decimal,
+        inp: EntryBookEvalInput<'_>,
     ) -> std::result::Result<(), &'static str> {
         self.checked_sides.set(self.checked_sides.get() + 1);
-        let result = self.eval_entry(
-            policy,
-            maker_book,
-            maker_terms,
-            hedge_book,
-            hedge_terms,
-            side,
-            quote_notional,
-            maker_fee_bps,
-        );
+        let result = self.eval_entry(inp);
         match result {
             Err("maker_spread_too_tight") => self
                 .blocked_maker_spread
@@ -314,95 +311,46 @@ mod tests {
         let quote_notional = d("100");
         let good_maker = mk_book(&terms[0].market, "999.8", "1.0", "1000.2", "1.0");
         let good_hedge = mk_book(&terms[1].market, "999.9", "1.0", "1000.1", "1.0");
-        assert_eq!(
-            state.check_entry(
+        let chk = |mb: &Book, hb: &Book, side: HedgeSide| {
+            state.check_entry(EntryBookEvalInput {
                 policy,
-                &good_maker,
-                &terms[0],
-                &good_hedge,
-                &terms[1],
-                HedgeSide::Buy,
+                maker_book: mb,
+                maker_terms: &terms[0],
+                hedge_book: hb,
+                hedge_terms: &terms[1],
+                side,
                 quote_notional,
-                Decimal::ZERO,
-            ),
-            Ok(())
-        );
+                maker_fee_bps: Decimal::ZERO,
+            })
+        };
+        assert_eq!(chk(&good_maker, &good_hedge, HedgeSide::Buy), Ok(()));
 
         // 1 bps maker spread < 2 bps min.
         let tight_maker = mk_book(&terms[0].market, "999.95", "1.0", "1000.05", "1.0");
         assert_eq!(
-            state.check_entry(
-                policy,
-                &tight_maker,
-                &terms[0],
-                &good_hedge,
-                &terms[1],
-                HedgeSide::Buy,
-                quote_notional,
-                Decimal::ZERO,
-            ),
+            chk(&tight_maker, &good_hedge, HedgeSide::Buy),
             Err("maker_spread_too_tight")
         );
 
         // 5 bps hedge spread > 3 bps max.
         let wide_hedge = mk_book(&terms[1].market, "999.75", "1.0", "1000.25", "1.0");
         assert_eq!(
-            state.check_entry(
-                policy,
-                &good_maker,
-                &terms[0],
-                &wide_hedge,
-                &terms[1],
-                HedgeSide::Buy,
-                quote_notional,
-                Decimal::ZERO,
-            ),
+            chk(&good_maker, &wide_hedge, HedgeSide::Buy),
             Err("hedge_spread_too_wide")
         );
 
         // Thin hedge bid blocks Maker Buy (< 2x $100), whereas thick hedge ask permits Maker Sell.
         let thin_bid_hedge = mk_book(&terms[1].market, "999.9", "0.10", "1000.1", "0.50");
         assert_eq!(
-            state.check_entry(
-                policy,
-                &good_maker,
-                &terms[0],
-                &thin_bid_hedge,
-                &terms[1],
-                HedgeSide::Buy,
-                quote_notional,
-                Decimal::ZERO,
-            ),
+            chk(&good_maker, &thin_bid_hedge, HedgeSide::Buy),
             Err("hedge_touch_depth_thin")
         );
-        // Check Sell: Ask notional is ~$500 (>2x) and imbalance is (100-500)/600 = -0.67 (not adverse for Sell).
-        assert_eq!(
-            state.check_entry(
-                policy,
-                &good_maker,
-                &terms[0],
-                &thin_bid_hedge,
-                &terms[1],
-                HedgeSide::Sell,
-                quote_notional,
-                Decimal::ZERO,
-            ),
-            Ok(())
-        );
+        assert_eq!(chk(&good_maker, &thin_bid_hedge, HedgeSide::Sell), Ok(()));
 
         // Heavy ask skew (-0.67 imb) blocks Maker Buy under max_adverse_book_imbalance = 0.5.
         let ask_skew_hedge = mk_book(&terms[1].market, "999.9", "0.50", "1000.1", "2.50");
         assert_eq!(
-            state.check_entry(
-                policy,
-                &good_maker,
-                &terms[0],
-                &ask_skew_hedge,
-                &terms[1],
-                HedgeSide::Buy,
-                quote_notional,
-                Decimal::ZERO,
-            ),
+            chk(&good_maker, &ask_skew_hedge, HedgeSide::Buy),
             Err("adverse_book_imbalance")
         );
 
@@ -446,53 +394,33 @@ mod tests {
         let quote_notional = d("100");
         let maker_fee = d("0.5");
 
-        // Maker Buy @ 999.8 vs Hedge Bid @ 1000.0 (+2 bps gross - fees < -3? No, +2 - 0.5 - 3.5 = -2.0 >= -3.0).
-        // Maker queue = 0.25 * 1000 ~= $250 (<= 5x $100).
+        let chk = |mb: &Book, hb: &Book| {
+            state.check_entry(EntryBookEvalInput {
+                policy,
+                maker_book: mb,
+                maker_terms: &terms[0],
+                hedge_book: hb,
+                hedge_terms: &terms[1],
+                side: HedgeSide::Buy,
+                quote_notional,
+                maker_fee_bps: maker_fee,
+            })
+        };
         let maker = mk_book(&terms[0].market, "999.8", "0.25", "1000.2", "0.25");
         let favorable_hedge = mk_book(&terms[1].market, "1000.0", "1.0", "1000.1", "1.0");
-        assert_eq!(
-            state.check_entry(
-                policy,
-                &maker,
-                &terms[0],
-                &favorable_hedge,
-                &terms[1],
-                HedgeSide::Buy,
-                quote_notional,
-                maker_fee,
-            ),
-            Ok(())
-        );
+        assert_eq!(chk(&maker, &favorable_hedge), Ok(()));
 
         // Adverse hedged opening basis: Maker Buy @ 999.8 vs Hedge Bid @ 999.3 (-5 bps - fees < -3.0).
         let adverse_hedge = mk_book(&terms[1].market, "999.3", "1.0", "1000.1", "1.0");
         assert_eq!(
-            state.check_entry(
-                policy,
-                &maker,
-                &terms[0],
-                &adverse_hedge,
-                &terms[1],
-                HedgeSide::Buy,
-                quote_notional,
-                maker_fee,
-            ),
+            chk(&maker, &adverse_hedge),
             Err("adverse_hedged_opening_edge")
         );
 
         // Excessive queue ahead at Maker touch: 1.0 * 999.8 = $999.8 > 5x $100 = $500.
         let deep_queue_maker = mk_book(&terms[0].market, "999.8", "1.0", "1000.2", "0.25");
         assert_eq!(
-            state.check_entry(
-                policy,
-                &deep_queue_maker,
-                &terms[0],
-                &favorable_hedge,
-                &terms[1],
-                HedgeSide::Buy,
-                quote_notional,
-                maker_fee,
-            ),
+            chk(&deep_queue_maker, &favorable_hedge),
             Err("maker_queue_too_deep")
         );
 

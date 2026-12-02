@@ -17,9 +17,16 @@ use crate::strategy::defense_fsm::{
 use crate::strategy::lead_lag_taker::{
     LeadLagAction, LeadLagSide, LeadLagTaker, LeadLagTakerConfig,
 };
+use crate::strategy::quant_alpha_v2::{
+    QuantAlphaV2Config, QuantAlphaV2Gate, QuantAlphaV2Report, SectorPeerSample,
+};
 use crate::strategy::queue_priority_mm::{
     FastTradePrint, InventoryState, MmAction, QueuePriorityMmConfig, QueuePriorityMmEngine,
     QuoteSide, ReferenceBookUpdate, RestingQuote, VenueBookUpdate, quantize_down,
+};
+use crate::strategy::track03_shield::{
+    LagrangianControllerConfig, LagrangianTurnoverController, LeadVenueCancelShield,
+    LeadVenueCancelShieldConfig, PendingCancelQueue, deterministic_jitter_ms,
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -273,6 +280,8 @@ pub struct Track01ShadowConfig {
     pub arms: Vec<Track01ArmShadowConfig>,
     #[serde(default)]
     pub defense: Option<DefenseFsmConfig>,
+    #[serde(default)]
+    pub quant_alpha: Option<QuantAlphaV2Config>,
 }
 
 impl Default for Track01ShadowConfig {
@@ -284,6 +293,7 @@ impl Default for Track01ShadowConfig {
             allowlisted_symbols: Vec::new(),
             arms: Vec::new(),
             defense: None,
+            quant_alpha: None,
         }
     }
 }
@@ -391,6 +401,7 @@ struct Track01ArmRuntime {
     wins: u64,
     skips: u64,
     blocks: u64,
+    alpha_gate: Option<QuantAlphaV2Gate>,
 }
 
 impl Track01ArmRuntime {
@@ -466,6 +477,8 @@ pub struct Track01ArmReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirm_ref_feed: Option<VenueFeedHealthReport>,
     pub tgt_feed: VenueFeedHealthReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quant_alpha: Option<QuantAlphaV2Report>,
 }
 
 /// Aggregate shadow summary for Track 01 (`01_quant_profit`).
@@ -482,6 +495,7 @@ pub struct Track01ShadowReport {
     pub wins: u64,
     pub skips: u64,
     pub blocks: u64,
+    pub quant_alpha_blocks: u64,
     pub risk_scale: f64,
     pub halted: bool,
     pub defense_state_transitions: u64,
@@ -494,6 +508,18 @@ pub struct Track01ShadowReport {
     pub crossed_book_drops: u64,
     pub venue_feed_health: Vec<VenueFeedHealthReport>,
     pub arms: Vec<Track01ArmReport>,
+}
+
+/// Input for [`Track01ShadowSession::on_bbo_pair`].
+#[derive(Debug, Clone, Copy)]
+pub struct Track01BboPairInput {
+    pub symbol_id: u16,
+    pub now_ms: u64,
+    pub ref_touch: LeadLagTouch,
+    pub tgt_touch: LeadLagTouch,
+    pub tgt_bid_sz: f64,
+    pub tgt_ask_sz: f64,
+    pub utc_day: i32,
 }
 
 /// Decoupled Track 01 lead-lag taker shadow session with isolated [`DailyLossGuard`].
@@ -538,6 +564,7 @@ impl Track01ShadowSession {
                 wins: 0,
                 skips: 0,
                 blocks: 0,
+                alpha_gate: cfg.quant_alpha.map(QuantAlphaV2Gate::new),
             });
         }
         Ok(Self {
@@ -629,19 +656,16 @@ impl Track01ShadowSession {
     }
 
     /// Process one synchronized reference/target BBO pair for `symbol_id`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn on_bbo_pair(
-        &mut self,
-        symbol_id: u16,
-        now_ms: u64,
-        ref_touch: LeadLagTouch,
-        tgt_touch: LeadLagTouch,
-        tgt_bid_sz: f64,
-        tgt_ask_sz: f64,
-        utc_day: i32,
-    ) -> Result<Option<LeadLagAction>> {
+    pub fn on_bbo_pair(&mut self, inp: Track01BboPairInput) -> Result<Option<LeadLagAction>> {
         self.on_bbo_pair_with_confirm(
-            symbol_id, now_ms, ref_touch, None, tgt_touch, tgt_bid_sz, tgt_ask_sz, utc_day,
+            inp.symbol_id,
+            inp.now_ms,
+            inp.ref_touch,
+            None,
+            inp.tgt_touch,
+            inp.tgt_bid_sz,
+            inp.tgt_ask_sz,
+            inp.utc_day,
         )
     }
 
@@ -689,6 +713,31 @@ impl Track01ShadowSession {
             );
             if tgt_obs == FeedObservation::Fresh {
                 arm.last_tgt_touch = Some(tgt_touch);
+                if let Some(ref mut gate) = arm.alpha_gate {
+                    let sector_mid = confirm_touch
+                        .filter(|ct| {
+                            ct.valid() && confirm_obs != Some(FeedObservation::ClockRegressed)
+                        })
+                        .map(|ct| ct.mid())
+                        .or_else(|| {
+                            (ref_touch.valid() && ref_obs != FeedObservation::ClockRegressed)
+                                .then(|| ref_touch.mid())
+                        });
+                    let flow_tox = if tgt_bid_sz + tgt_ask_sz > 0.0 {
+                        ((tgt_bid_sz - tgt_ask_sz).abs() / (tgt_bid_sz + tgt_ask_sz))
+                            .clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    gate.observe(
+                        tgt_touch.bid,
+                        tgt_touch.ask,
+                        tgt_bid_sz,
+                        tgt_ask_sz,
+                        sector_mid,
+                        flow_tox,
+                    );
+                }
             }
             (ref_obs, confirm_obs, tgt_obs)
         };
@@ -759,50 +808,74 @@ impl Track01ShadowSession {
             }
         }
         let mut defense_blocked_entry = false;
+        let peers_snapshot: Option<Vec<SectorPeerSample>> = self
+            .arms
+            .iter()
+            .filter(|a| a.alpha_gate.is_some())
+            .count()
+            .ge(&2)
+            .then(|| {
+                self.arms
+                    .iter()
+                    .filter_map(|a| a.alpha_gate.as_ref().map(QuantAlphaV2Gate::peer_sample))
+                    .collect()
+            });
         let arm = &mut self.arms[arm_idx];
         let mut emitted = action;
         match action {
             LeadLagAction::Enter { side, .. } => {
-                let def_side = match side {
-                    LeadLagSide::Long => DefenseSide::Buy,
-                    LeadLagSide::Short => DefenseSide::Sell,
-                };
-                let defense_scale = self.defense.as_ref().map_or(1.0, |fsm| {
-                    if fsm.permits_intent(OrderIntentClass::RiskIncreasingEntry, Some(def_side)) {
-                        fsm.entry_size_scale(Some(def_side))
-                    } else {
-                        0.0
-                    }
-                });
-                let entry_l1_usd = match side {
-                    LeadLagSide::Long => tgt_touch.ask * tgt_ask_sz,
-                    LeadLagSide::Short => tgt_touch.bid * tgt_bid_sz,
-                };
-                let capped = arm
-                    .cfg
-                    .clip_usd
-                    .min(arm.cfg.max_l1_depth_fraction * entry_l1_usd);
-                let notional = capped * risk_scale * defense_scale;
-                if defense_scale <= 0.0 {
-                    defense_blocked_entry = true;
+                let alpha_blocked = arm
+                    .alpha_gate
+                    .as_mut()
+                    .and_then(|g| g.evaluate_entry(peers_snapshot.as_deref(), arm_idx))
+                    .is_some();
+                if alpha_blocked {
                     arm.engine.clear_position();
-                    arm.skips += 1;
-                    emitted = LeadLagAction::Idle;
-                } else if self.halted
-                    || ref_obs != FeedObservation::Fresh
-                    || tgt_obs != FeedObservation::Fresh
-                    || !tgt_touch.valid()
-                    || !entry_l1_usd.is_finite()
-                    || entry_l1_usd <= 0.0
-                    || !notional.is_finite()
-                    || notional <= 0.0
-                {
-                    // Synchronize decision state so skipped entries never trigger future phantom exits.
-                    arm.engine.clear_position();
-                    arm.skips += 1;
+                    arm.blocks += 1;
                     emitted = LeadLagAction::Idle;
                 } else {
-                    arm.enter(side, tgt_touch, notional);
+                    let def_side = match side {
+                        LeadLagSide::Long => DefenseSide::Buy,
+                        LeadLagSide::Short => DefenseSide::Sell,
+                    };
+                    let defense_scale = self.defense.as_ref().map_or(1.0, |fsm| {
+                        if fsm.permits_intent(OrderIntentClass::RiskIncreasingEntry, Some(def_side))
+                        {
+                            fsm.entry_size_scale(Some(def_side))
+                        } else {
+                            0.0
+                        }
+                    });
+                    let entry_l1_usd = match side {
+                        LeadLagSide::Long => tgt_touch.ask * tgt_ask_sz,
+                        LeadLagSide::Short => tgt_touch.bid * tgt_bid_sz,
+                    };
+                    let capped = arm
+                        .cfg
+                        .clip_usd
+                        .min(arm.cfg.max_l1_depth_fraction * entry_l1_usd);
+                    let notional = capped * risk_scale * defense_scale;
+                    if defense_scale <= 0.0 {
+                        defense_blocked_entry = true;
+                        arm.engine.clear_position();
+                        arm.skips += 1;
+                        emitted = LeadLagAction::Idle;
+                    } else if self.halted
+                        || ref_obs != FeedObservation::Fresh
+                        || tgt_obs != FeedObservation::Fresh
+                        || !tgt_touch.valid()
+                        || !entry_l1_usd.is_finite()
+                        || entry_l1_usd <= 0.0
+                        || !notional.is_finite()
+                        || notional <= 0.0
+                    {
+                        // Synchronize decision state so skipped entries never trigger future phantom exits.
+                        arm.engine.clear_position();
+                        arm.skips += 1;
+                        emitted = LeadLagAction::Idle;
+                    } else {
+                        arm.enter(side, tgt_touch, notional);
+                    }
                 }
             }
             LeadLagAction::Exit { .. } => {
@@ -841,6 +914,7 @@ impl Track01ShadowSession {
         let mut wins = 0;
         let mut skips = 0;
         let mut blocks = 0;
+        let mut quant_alpha_blocks = 0;
         let arms: Vec<Track01ArmReport> = self
             .arms
             .iter()
@@ -853,6 +927,12 @@ impl Track01ShadowSession {
                 wins += a.wins;
                 skips += a.skips;
                 blocks += a.blocks;
+                let qa_rep = a.alpha_gate.as_ref().map(QuantAlphaV2Gate::report);
+                if let Some(ref qr) = qa_rep {
+                    quant_alpha_blocks += qr.toxicity_blocked_entries
+                        + qr.vol_blocked_entries
+                        + qr.sector_blocked_entries;
+                }
                 Track01ArmReport {
                     symbol: a.cfg.symbol.clone(),
                     symbol_id: a.cfg.symbol_id,
@@ -871,6 +951,7 @@ impl Track01ShadowSession {
                     ref_feed: a.ref_feed.report(),
                     confirm_ref_feed: a.confirm_ref_feed.map(|f| f.report()),
                     tgt_feed: a.tgt_feed.report(),
+                    quant_alpha: qa_rep,
                 }
             })
             .collect();
@@ -897,6 +978,7 @@ impl Track01ShadowSession {
             wins,
             skips,
             blocks,
+            quant_alpha_blocks,
             risk_scale: if self.halted {
                 0.0
             } else {
@@ -2181,6 +2263,14 @@ pub struct Track03ArmShadowConfig {
     #[serde(default = "default_max_l1_depth_fraction")]
     pub max_l1_depth_fraction: f64,
     pub strategy: QueuePriorityMmConfig,
+    #[serde(default)]
+    pub lead_cancel_shield: Option<LeadVenueCancelShieldConfig>,
+    #[serde(default)]
+    pub lagrangian_controller: Option<LagrangianControllerConfig>,
+    #[serde(default)]
+    pub quote_refresh_jitter_seed: Option<u64>,
+    #[serde(default)]
+    pub max_quote_refresh_jitter_ms: u64,
 }
 
 impl Default for Track03ArmShadowConfig {
@@ -2200,6 +2290,10 @@ impl Default for Track03ArmShadowConfig {
             cancel_delay_ms: 0,
             max_l1_depth_fraction: default_max_l1_depth_fraction(),
             strategy: QueuePriorityMmConfig::default(),
+            lead_cancel_shield: None,
+            lagrangian_controller: None,
+            quote_refresh_jitter_seed: None,
+            max_quote_refresh_jitter_ms: 0,
         }
     }
 }
@@ -2310,8 +2404,17 @@ struct Track03ArmRuntime {
     open_lots: VecDeque<Track03OpenLot>,
     pending_markouts: VecDeque<Track03PendingMarkout>,
     pending_ioc_exits: VecDeque<Track03PendingIocExit>,
-    pending_cancels: crate::strategy::track03_shield::PendingCancelQueue,
+    pending_cancels: PendingCancelQueue,
     cancel_in_flight_toxic_fills: u64,
+    lead_shield: Option<LeadVenueCancelShield>,
+    last_shield_ref_mid: Option<f64>,
+    lead_shield_cancels: u64,
+    lagrangian: Option<LagrangianTurnoverController>,
+    lagrangian_last_window_ms: Option<u64>,
+    lagrangian_window_start_volume_usd: f64,
+    jitter_seq: u64,
+    last_quote_refresh_ms: Option<u64>,
+    jitter_deferred_ticks: u64,
     pos_qty: f64,
     realized_gross_usd: f64,
     fees_usd: f64,
@@ -2336,6 +2439,17 @@ struct Track03ArmRuntime {
     session_gated_ticks: u64,
     total_book_ticks: u64,
     halted: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Track03FillRecord {
+    ts_ms: u64,
+    side: QuoteSide,
+    fill_px: f64,
+    fill_qty: f64,
+    role: Track03FillRole,
+    mid_now: f64,
+    notify_markout_shield: bool,
 }
 
 impl Track03ArmRuntime {
@@ -2494,17 +2608,16 @@ impl Track03ArmRuntime {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn record_fill(
-        &mut self,
-        ts_ms: u64,
-        side: QuoteSide,
-        fill_px: f64,
-        fill_qty: f64,
-        role: Track03FillRole,
-        mid_now: f64,
-        notify_markout_shield: bool,
-    ) {
+    fn record_fill(&mut self, f: Track03FillRecord) {
+        let Track03FillRecord {
+            ts_ms,
+            side,
+            fill_px,
+            fill_qty,
+            role,
+            mid_now,
+            notify_markout_shield,
+        } = f;
         if !(fill_qty.is_finite() && fill_qty > 1e-12 && fill_px.is_finite() && fill_px > 0.0) {
             return;
         }
@@ -2612,16 +2725,18 @@ impl Track03ArmRuntime {
 
     fn cost_decomposition(&self) -> (f64, f64, f64, f64, f64, f64, f64) {
         crate::strategy::track03_shield::compute_track03_cost_decomposition(
-            self.closed_notional_usd,
-            self.spread_capture_usd,
-            self.holding_drift_usd,
-            self.passive_exit_pnl_usd,
-            self.taker_exit_slippage_usd,
-            self.realized_gross_usd,
-            self.taker_volume_usd,
-            self.cfg.maker_fee_bps,
-            self.cfg.rebate_bps,
-            self.cfg.taker_fee_bps,
+            crate::strategy::track03_shield::Track03CostInputs {
+                closed_notional_usd: self.closed_notional_usd,
+                spread_capture_usd: self.spread_capture_usd,
+                holding_drift_usd: self.holding_drift_usd,
+                passive_exit_pnl_usd: self.passive_exit_pnl_usd,
+                taker_exit_slippage_usd: self.taker_exit_slippage_usd,
+                realized_gross_usd: self.realized_gross_usd,
+                taker_volume_usd: self.taker_volume_usd,
+                maker_fee_bps: self.cfg.maker_fee_bps,
+                rebate_bps: self.cfg.rebate_bps,
+                taker_fee_bps: self.cfg.taker_fee_bps,
+            },
         )
     }
 
@@ -2657,15 +2772,15 @@ impl Track03ArmRuntime {
                 QuoteSide::Bid => self.rem_ask_sz = (self.rem_ask_sz - exec_qty).max(0.0),
                 QuoteSide::Ask => self.rem_bid_sz = (self.rem_bid_sz - exec_qty).max(0.0),
             }
-            self.record_fill(
-                now_ms,
+            self.record_fill(Track03FillRecord {
+                ts_ms: now_ms,
                 side,
-                exec_px,
-                exec_qty,
-                Track03FillRole::Taker,
-                touch.mid(),
-                false,
-            );
+                fill_px: exec_px,
+                fill_qty: exec_qty,
+                role: Track03FillRole::Taker,
+                mid_now: touch.mid(),
+                notify_markout_shield: false,
+            });
             true
         } else {
             false
@@ -2785,6 +2900,10 @@ pub struct Track03ArmReport {
     pub alo_rejects: u64,
     pub session_gated_ticks: u64,
     pub total_book_ticks: u64,
+    pub lead_shield_cancels: u64,
+    pub lagrangian_lambda: f64,
+    pub lagrangian_spread_adjustment_bps: f64,
+    pub jitter_deferred_ticks: u64,
     pub halted: bool,
     pub target_feed: VenueFeedHealthReport,
     pub ref_feeds: Vec<VenueFeedHealthReport>,
@@ -2826,6 +2945,9 @@ pub struct Track03ShadowReport {
     pub queue_preserved: u64,
     pub alo_rejects: u64,
     pub session_gated_ticks: u64,
+    pub lead_shield_cancels: u64,
+    pub lagrangian_max_lambda: f64,
+    pub jitter_deferred_ticks: u64,
     pub risk_scale: f64,
     pub halted: bool,
     pub defense_state_transitions: u64,
@@ -2901,8 +3023,19 @@ impl Track03ShadowSession {
                 open_lots: VecDeque::with_capacity(32),
                 pending_markouts: VecDeque::with_capacity(TRACK03_MAX_PENDING_MARKOUTS),
                 pending_ioc_exits: VecDeque::with_capacity(TRACK03_MAX_PENDING_IOC_EXITS),
-                pending_cancels: crate::strategy::track03_shield::PendingCancelQueue::new(),
+                pending_cancels: PendingCancelQueue::new(),
                 cancel_in_flight_toxic_fills: 0,
+                lead_shield: arm_cfg.lead_cancel_shield.map(LeadVenueCancelShield::new),
+                last_shield_ref_mid: None,
+                lead_shield_cancels: 0,
+                lagrangian: arm_cfg
+                    .lagrangian_controller
+                    .map(LagrangianTurnoverController::new),
+                lagrangian_last_window_ms: None,
+                lagrangian_window_start_volume_usd: 0.0,
+                jitter_seq: 0,
+                last_quote_refresh_ms: None,
+                jitter_deferred_ticks: 0,
                 pos_qty: 0.0,
                 realized_gross_usd: 0.0,
                 fees_usd: 0.0,
@@ -3096,6 +3229,30 @@ impl Track03ShadowSession {
                 received_at_ms: ref_touch.recv_ms,
             });
         }
+        if let Some(shield) = arm.lead_shield {
+            let cur_ref_mid = 0.5 * (ref_touch.bid + ref_touch.ask);
+            if let Some(prev_mid) = arm.last_shield_ref_mid {
+                let drop_bid = shield.should_cancel_bid(prev_mid, cur_ref_mid);
+                let rise_ask = shield.should_cancel_ask(prev_mid, cur_ref_mid);
+                if drop_bid || rise_ask {
+                    arm.drain_pending_cancels(now_ms);
+                    for pos in (0..arm.scratch_resting.len()).rev() {
+                        let q = &arm.scratch_resting[pos];
+                        let hit = (drop_bid && q.side == QuoteSide::Bid)
+                            || (rise_ask && q.side == QuoteSide::Ask);
+                        let meta = arm.resting_meta[pos];
+                        if hit
+                            && !arm.is_pure_reducing_order(q.side, q.qty, meta)
+                            && !arm.pending_cancels.is_pending(&q.client_id)
+                            && arm.apply_cancel_at(pos, now_ms)
+                        {
+                            arm.lead_shield_cancels += 1;
+                        }
+                    }
+                }
+            }
+            arm.last_shield_ref_mid = Some(cur_ref_mid);
+        }
         true
     }
 
@@ -3281,6 +3438,49 @@ impl Track03ShadowSession {
             if sess_blocked {
                 arm.session_gated_ticks += 1;
             }
+            if arm.lagrangian.is_some() {
+                let prev_w = *arm.lagrangian_last_window_ms.get_or_insert(now_ms);
+                let elapsed_ms = now_ms.saturating_sub(prev_w);
+                let realized_loss = (-arm.realized_pnl_usd()).max(0.0);
+                let total_loss = (-arm.total_pnl_usd()).max(0.0);
+                let cur_vol = arm.maker_volume_usd + arm.taker_volume_usd;
+                let start_vol = arm.lagrangian_window_start_volume_usd;
+                if let Some(ref mut ctrl) = arm.lagrangian {
+                    if elapsed_ms >= 1_000 {
+                        let rate_per_min = (cur_vol - start_vol).max(0.0)
+                            / ((elapsed_ms as f64 / 60_000.0).max(1e-6));
+                        ctrl.observe_window(rate_per_min, realized_loss);
+                        arm.lagrangian_last_window_ms = Some(now_ms);
+                        arm.lagrangian_window_start_volume_usd = cur_vol;
+                    }
+                    if ctrl.loss_budget_exhausted(total_loss) {
+                        arm.halted = true;
+                    }
+                }
+            }
+            let lagrangian_adj_bps = arm
+                .lagrangian
+                .as_ref()
+                .map_or(0.0, |c| c.spread_adjustment_bps().max(0.0));
+            let jitter_deferred = match (
+                arm.cfg.quote_refresh_jitter_seed,
+                arm.cfg.max_quote_refresh_jitter_ms,
+            ) {
+                (Some(seed), max_j) if max_j > 0 => {
+                    let jit = deterministic_jitter_ms(seed, arm.jitter_seq, max_j);
+                    let wait = arm
+                        .last_quote_refresh_ms
+                        .is_some_and(|prev| now_ms < prev.saturating_add(jit));
+                    if wait {
+                        arm.jitter_deferred_ticks += 1;
+                    } else {
+                        arm.last_quote_refresh_ms = Some(now_ms);
+                        arm.jitter_seq = arm.jitter_seq.wrapping_add(1);
+                    }
+                    wait
+                }
+                _ => false,
+            };
             let inv = InventoryState {
                 target_qty: arm.pos_qty,
                 external_net_qty: 0.0,
@@ -3369,7 +3569,22 @@ impl Track03ShadowSession {
                                         Some(def_side),
                                     )
                                 });
-                            if (suppress_openings && !is_pure_reduce) || defense_blocks_keep {
+                            let lag_too_tight = !is_pure_reduce
+                                && lagrangian_adj_bps > 0.0
+                                && match side {
+                                    QuoteSide::Bid => {
+                                        arm.scratch_resting[pos].price
+                                            > bb * (1.0 - lagrangian_adj_bps / 10_000.0) + tol_25
+                                    }
+                                    QuoteSide::Ask => {
+                                        arm.scratch_resting[pos].price
+                                            < ba * (1.0 + lagrangian_adj_bps / 10_000.0) - tol_25
+                                    }
+                                };
+                            if (suppress_openings && !is_pure_reduce)
+                                || defense_blocks_keep
+                                || lag_too_tight
+                            {
                                 if arm.apply_cancel_at(pos, now_ms) {
                                     cancelled += 1;
                                 }
@@ -3385,13 +3600,30 @@ impl Track03ShadowSession {
                     }
                     MmAction::PlaceAlo {
                         side,
-                        price,
+                        mut price,
                         qty,
                         level_idx,
                         reduce_only,
                     } => {
-                        if !reduce_only && suppress_openings {
+                        if !reduce_only && (suppress_openings || jitter_deferred) {
                             continue;
+                        }
+                        if !reduce_only && lagrangian_adj_bps > 0.0 {
+                            let tick = arm.cfg.strategy.tick_size.max(1e-9);
+                            price = match side {
+                                QuoteSide::Bid => quantize_down(
+                                    price * (1.0 - lagrangian_adj_bps / 10_000.0),
+                                    tick,
+                                )
+                                .min(ba - tick),
+                                QuoteSide::Ask => {
+                                    let raw = price * (1.0 + lagrangian_adj_bps / 10_000.0);
+                                    ((raw / tick).ceil() * tick).max(bb + tick)
+                                }
+                            };
+                            if !price.is_finite() || price <= 0.0 {
+                                continue;
+                            }
                         }
                         let def_side = match side {
                             QuoteSide::Bid => DefenseSide::Buy,
@@ -3647,15 +3879,15 @@ impl Track03ShadowSession {
                     if arm.pending_cancels.is_pending(&filled_cid) {
                         arm.cancel_in_flight_toxic_fills += 1;
                     }
-                    arm.record_fill(
-                        now_ms,
-                        resting_side,
-                        ord_px,
-                        filled_qty,
-                        Track03FillRole::Maker,
-                        cur_mid,
-                        !is_pure_reduce,
-                    );
+                    arm.record_fill(Track03FillRecord {
+                        ts_ms: now_ms,
+                        side: resting_side,
+                        fill_px: ord_px,
+                        fill_qty: filled_qty,
+                        role: Track03FillRole::Maker,
+                        mid_now: cur_mid,
+                        notify_markout_shield: !is_pure_reduce,
+                    });
                     filled_any = true;
                     rem_print -= filled_qty;
                     let left = arm.scratch_resting[pos].qty - filled_qty;
@@ -3690,6 +3922,12 @@ impl Track03ShadowSession {
                 };
                 let _ =
                     arm.queue_or_exec_ioc_exit(now_ms, side, limit_price, arm.pos_qty.abs(), touch);
+            }
+            if filled_any
+                && let Some(ref ctrl) = arm.lagrangian
+                && ctrl.loss_budget_exhausted((-arm.total_pnl_usd()).max(0.0))
+            {
+                arm.halted = true;
             }
             filled_any
         };
@@ -3800,6 +4038,9 @@ impl Track03ShadowSession {
         let mut queue_preserved = 0_u64;
         let mut alo_rejects = 0_u64;
         let mut session_gated_ticks = 0_u64;
+        let mut lead_shield_cancels = 0_u64;
+        let mut lagrangian_max_lambda = 0.0_f64;
+        let mut jitter_deferred_ticks = 0_u64;
 
         let arms: Vec<Track03ArmReport> = self
             .arms
@@ -3857,6 +4098,13 @@ impl Track03ShadowSession {
                 queue_preserved += a.queue_preserved;
                 alo_rejects += a.alo_rejects;
                 session_gated_ticks += a.session_gated_ticks;
+                lead_shield_cancels += a.lead_shield_cancels;
+                let (lag_lam, lag_adj) = a
+                    .lagrangian
+                    .as_ref()
+                    .map_or((0.0, 0.0), |c| (c.lambda(), c.spread_adjustment_bps()));
+                lagrangian_max_lambda = lagrangian_max_lambda.max(lag_lam);
+                jitter_deferred_ticks += a.jitter_deferred_ticks;
 
                 Track03ArmReport {
                     symbol: a.cfg.symbol.clone(),
@@ -3899,6 +4147,10 @@ impl Track03ShadowSession {
                     alo_rejects: a.alo_rejects,
                     session_gated_ticks: a.session_gated_ticks,
                     total_book_ticks: a.total_book_ticks,
+                    lead_shield_cancels: a.lead_shield_cancels,
+                    lagrangian_lambda: lag_lam,
+                    lagrangian_spread_adjustment_bps: lag_adj,
+                    jitter_deferred_ticks: a.jitter_deferred_ticks,
                     halted: self.halted || a.halted,
                     target_feed: a.target_feed.report(),
                     ref_feeds: a.ref_slots.iter().map(|s| s.feed.report()).collect(),
@@ -3983,6 +4235,9 @@ impl Track03ShadowSession {
             queue_preserved,
             alo_rejects,
             session_gated_ticks,
+            lead_shield_cancels,
+            lagrangian_max_lambda,
+            jitter_deferred_ticks,
             risk_scale: if self.halted {
                 0.0
             } else {
@@ -4033,6 +4288,7 @@ mod tests {
                 },
             }],
             defense: None,
+            quant_alpha: None,
         }
     }
 
@@ -4088,6 +4344,25 @@ mod tests {
         MakerTouch { bid, ask, recv_ms }
     }
 
+    fn step_t1(
+        s: &mut Track01ShadowSession,
+        symbol_id: u16,
+        now_ms: u64,
+        touches: (LeadLagTouch, LeadLagTouch),
+        sizes: (f64, f64),
+        utc_day: i32,
+    ) -> Result<Option<LeadLagAction>> {
+        s.on_bbo_pair(Track01BboPairInput {
+            symbol_id,
+            now_ms,
+            ref_touch: touches.0,
+            tgt_touch: touches.1,
+            tgt_bid_sz: sizes.0,
+            tgt_ask_sz: sizes.1,
+            utc_day,
+        })
+    }
+
     #[test]
     fn track01_config_validation_guards() {
         assert!(t1_cfg().validate().is_ok());
@@ -4113,31 +4388,27 @@ mod tests {
         let mut s = Track01ShadowSession::new(t1_cfg(), utc_day_from_ms(1_000)).unwrap();
         let mut t = 1_000_u64;
         for _ in 0..15 {
-            let _ = s
-                .on_bbo_pair(
-                    1002,
-                    t,
-                    ll_touch(99.99, 100.01, t),
-                    ll_touch(99.99, 100.01, t),
-                    10.0,
-                    10.0,
-                    utc_day_from_ms(t),
-                )
-                .unwrap();
-            t += 100;
-        }
-        // Ref jumps +10 bp -> Long entry; tgt_ask = 100.01, tgt_ask_sz = 4.0 -> L1 = $400.04 -> 50% cap = $200.02.
-        let act = s
-            .on_bbo_pair(
+            let _ = step_t1(
+                &mut s,
                 1002,
                 t,
-                ll_touch(100.09, 100.11, t),
-                ll_touch(99.99, 100.01, t),
-                10.0,
-                4.0,
+                (ll_touch(99.99, 100.01, t), ll_touch(99.99, 100.01, t)),
+                (10.0, 10.0),
                 utc_day_from_ms(t),
             )
             .unwrap();
+            t += 100;
+        }
+        // Ref jumps +10 bp -> Long entry; tgt_ask = 100.01, tgt_ask_sz = 4.0 -> L1 = $400.04 -> 50% cap = $200.02.
+        let act = step_t1(
+            &mut s,
+            1002,
+            t,
+            (ll_touch(100.09, 100.11, t), ll_touch(99.99, 100.01, t)),
+            (10.0, 4.0),
+            utc_day_from_ms(t),
+        )
+        .unwrap();
         assert!(matches!(
             act,
             Some(LeadLagAction::Enter {
@@ -4151,17 +4422,18 @@ mod tests {
 
         // Target catches up (+10 bp) -> Exit after delay + hold (1200 ms) yields positive net PnL.
         let exit_t = t + 1_200;
-        let act = s
-            .on_bbo_pair(
-                1002,
-                exit_t,
+        let act = step_t1(
+            &mut s,
+            1002,
+            exit_t,
+            (
                 ll_touch(100.09, 100.11, exit_t),
                 ll_touch(100.09, 100.11, exit_t),
-                10.0,
-                10.0,
-                utc_day_from_ms(exit_t),
-            )
-            .unwrap();
+            ),
+            (10.0, 10.0),
+            utc_day_from_ms(exit_t),
+        )
+        .unwrap();
         assert_eq!(
             act,
             Some(LeadLagAction::Exit {
@@ -4186,62 +4458,56 @@ mod tests {
 
         let mut t = 1_000_u64;
         for _ in 0..15 {
-            let _ = s
-                .on_bbo_pair(
-                    1002,
-                    t,
-                    ll_touch(99.99, 100.01, t),
-                    ll_touch(99.99, 100.01, t),
-                    100.0,
-                    100.0,
-                    utc_day_from_ms(t),
-                )
-                .unwrap();
-            t += 100;
-        }
-        // Enter Long at 100.01 ($500 notional).
-        let act = s
-            .on_bbo_pair(
+            let _ = step_t1(
+                &mut s,
                 1002,
                 t,
-                ll_touch(100.09, 100.11, t),
-                ll_touch(99.99, 100.01, t),
-                100.0,
-                100.0,
+                (ll_touch(99.99, 100.01, t), ll_touch(99.99, 100.01, t)),
+                (100.0, 100.0),
                 utc_day_from_ms(t),
             )
             .unwrap();
+            t += 100;
+        }
+        // Enter Long at 100.01 ($500 notional).
+        let act = step_t1(
+            &mut s,
+            1002,
+            t,
+            (ll_touch(100.09, 100.11, t), ll_touch(99.99, 100.01, t)),
+            (100.0, 100.0),
+            utc_day_from_ms(t),
+        )
+        .unwrap();
         assert!(matches!(act, Some(LeadLagAction::Enter { .. })));
 
         // Target drops 5% while position is open -> MTM loss ~$25 > $20 daily limit -> halts!
-        // Hold hasn't expired yet (t + 500).
         let mid_t = t + 500;
-        let _ = s
-            .on_bbo_pair(
-                1002,
-                mid_t,
-                ll_touch(95.0, 95.02, mid_t),
-                ll_touch(94.99, 95.01, mid_t),
-                100.0,
-                100.0,
-                utc_day_from_ms(mid_t),
-            )
-            .unwrap();
+        let _ = step_t1(
+            &mut s,
+            1002,
+            mid_t,
+            (ll_touch(95.0, 95.02, mid_t), ll_touch(94.99, 95.01, mid_t)),
+            (100.0, 100.0),
+            utc_day_from_ms(mid_t),
+        )
+        .unwrap();
         assert!(s.is_halted());
 
         // At exit_due_ms, exit MUST still execute even though halted!
         let exit_t = t + 1_200;
-        let act = s
-            .on_bbo_pair(
-                1002,
-                exit_t,
+        let act = step_t1(
+            &mut s,
+            1002,
+            exit_t,
+            (
                 ll_touch(95.0, 95.02, exit_t),
                 ll_touch(94.99, 95.01, exit_t),
-                100.0,
-                100.0,
-                utc_day_from_ms(exit_t),
-            )
-            .unwrap();
+            ),
+            (100.0, 100.0),
+            utc_day_from_ms(exit_t),
+        )
+        .unwrap();
         assert_eq!(
             act,
             Some(LeadLagAction::Exit {
@@ -4253,30 +4519,26 @@ mod tests {
         // Subsequent signal while halted must NOT open a new position.
         let mut t2 = exit_t + 50_000;
         for _ in 0..15 {
-            let _ = s
-                .on_bbo_pair(
-                    1002,
-                    t2,
-                    ll_touch(99.99, 100.01, t2),
-                    ll_touch(99.99, 100.01, t2),
-                    100.0,
-                    100.0,
-                    utc_day_from_ms(t2),
-                )
-                .unwrap();
-            t2 += 100;
-        }
-        let act = s
-            .on_bbo_pair(
+            let _ = step_t1(
+                &mut s,
                 1002,
                 t2,
-                ll_touch(100.09, 100.11, t2),
-                ll_touch(99.99, 100.01, t2),
-                100.0,
-                100.0,
+                (ll_touch(99.99, 100.01, t2), ll_touch(99.99, 100.01, t2)),
+                (100.0, 100.0),
                 utc_day_from_ms(t2),
             )
             .unwrap();
+            t2 += 100;
+        }
+        let act = step_t1(
+            &mut s,
+            1002,
+            t2,
+            (ll_touch(100.09, 100.11, t2), ll_touch(99.99, 100.01, t2)),
+            (100.0, 100.0),
+            utc_day_from_ms(t2),
+        )
+        .unwrap();
         assert_eq!(act, Some(LeadLagAction::Idle));
         assert_eq!(s.report().trades, 1);
         assert!(s.report().skips >= 1);
@@ -4450,13 +4712,12 @@ mod tests {
         // Trip Track 01 daily loss while Track 02 runs untouched.
         let mut t = 10_000_u64;
         for _ in 0..15 {
-            let _ = s1.on_bbo_pair(
+            let _ = step_t1(
+                &mut s1,
                 1002,
                 t,
-                ll_touch(99.99, 100.01, t),
-                ll_touch(99.99, 100.01, t),
-                100.0,
-                100.0,
+                (ll_touch(99.99, 100.01, t), ll_touch(99.99, 100.01, t)),
+                (100.0, 100.0),
                 utc_day_from_ms(t),
             );
             let _ = s2.on_pair_books(
@@ -4468,22 +4729,23 @@ mod tests {
             );
             t += 100;
         }
-        let _ = s1.on_bbo_pair(
+        let _ = step_t1(
+            &mut s1,
             1002,
             t,
-            ll_touch(100.09, 100.11, t),
-            ll_touch(99.99, 100.01, t),
-            100.0,
-            100.0,
+            (ll_touch(100.09, 100.11, t), ll_touch(99.99, 100.01, t)),
+            (100.0, 100.0),
             utc_day_from_ms(t),
         );
-        let _ = s1.on_bbo_pair(
+        let _ = step_t1(
+            &mut s1,
             1002,
             t + 500,
-            ll_touch(94.0, 94.02, t + 500),
-            ll_touch(94.0, 94.02, t + 500),
-            100.0,
-            100.0,
+            (
+                ll_touch(94.0, 94.02, t + 500),
+                ll_touch(94.0, 94.02, t + 500),
+            ),
+            (100.0, 100.0),
             utc_day_from_ms(t + 500),
         );
         assert!(s1.is_halted());
@@ -4502,41 +4764,41 @@ mod tests {
 
         let mut t = 1_000_u64;
         for _ in 0..15 {
-            let _ = s.on_bbo_pair(
+            let _ = step_t1(
+                &mut s,
                 1002,
                 t,
-                ll_touch(99.99, 100.01, t),
-                ll_touch(99.99, 100.01, t),
-                100.0,
-                100.0,
+                (ll_touch(99.99, 100.01, t), ll_touch(99.99, 100.01, t)),
+                (100.0, 100.0),
                 utc_day_from_ms(t),
             );
             t += 100;
         }
         // Trade 1 ($400 notional) loses ~$12 (3% drop on $400) -> 60% of $20 budget -> 0.50x tier.
         assert!(matches!(
-            s.on_bbo_pair(
+            step_t1(
+                &mut s,
                 1002,
                 t,
-                ll_touch(100.09, 100.11, t),
-                ll_touch(99.99, 100.01, t),
-                100.0,
-                100.0,
-                utc_day_from_ms(t),
+                (ll_touch(100.09, 100.11, t), ll_touch(99.99, 100.01, t)),
+                (100.0, 100.0),
+                utc_day_from_ms(t)
             )
             .unwrap(),
             Some(LeadLagAction::Enter { .. })
         ));
         let exit_t = t + 1_200;
         assert!(matches!(
-            s.on_bbo_pair(
+            step_t1(
+                &mut s,
                 1002,
                 exit_t,
-                ll_touch(96.99, 97.01, exit_t),
-                ll_touch(96.99, 97.01, exit_t),
-                100.0,
-                100.0,
-                utc_day_from_ms(exit_t),
+                (
+                    ll_touch(96.99, 97.01, exit_t),
+                    ll_touch(96.99, 97.01, exit_t)
+                ),
+                (100.0, 100.0),
+                utc_day_from_ms(exit_t)
             )
             .unwrap(),
             Some(LeadLagAction::Exit { .. })
@@ -4547,26 +4809,24 @@ mod tests {
         // Re-warm and trigger Trade 2 -> notional must scale to $400 * 0.50 = $200.
         let mut t2 = exit_t + 50_000;
         for _ in 0..15 {
-            let _ = s.on_bbo_pair(
+            let _ = step_t1(
+                &mut s,
                 1002,
                 t2,
-                ll_touch(96.99, 97.01, t2),
-                ll_touch(96.99, 97.01, t2),
-                100.0,
-                100.0,
+                (ll_touch(96.99, 97.01, t2), ll_touch(96.99, 97.01, t2)),
+                (100.0, 100.0),
                 utc_day_from_ms(t2),
             );
             t2 += 100;
         }
         assert!(matches!(
-            s.on_bbo_pair(
+            step_t1(
+                &mut s,
                 1002,
                 t2,
-                ll_touch(97.09, 97.11, t2),
-                ll_touch(96.99, 97.01, t2),
-                100.0,
-                100.0,
-                utc_day_from_ms(t2),
+                (ll_touch(97.09, 97.11, t2), ll_touch(96.99, 97.01, t2)),
+                (100.0, 100.0),
+                utc_day_from_ms(t2)
             )
             .unwrap(),
             Some(LeadLagAction::Enter { .. })
@@ -4812,31 +5072,27 @@ mod tests {
         let mut s = Track01ShadowSession::new(t1_cfg(), utc_day_from_ms(1_000)).unwrap();
         let mut t = 1_000_u64;
         for _ in 0..15 {
-            let _ = s
-                .on_bbo_pair(
-                    1002,
-                    t,
-                    ll_touch(99.99, 100.01, t),
-                    ll_touch(99.99, 100.01, t),
-                    10.0,
-                    10.0,
-                    utc_day_from_ms(t),
-                )
-                .unwrap();
-            t += 100;
-        }
-        // Zero target ask size triggers skip -> clear_position() keeps engine flat.
-        let skipped = s
-            .on_bbo_pair(
+            let _ = step_t1(
+                &mut s,
                 1002,
                 t,
-                ll_touch(100.09, 100.11, t),
-                ll_touch(99.99, 100.01, t),
-                10.0,
-                0.0,
+                (ll_touch(99.99, 100.01, t), ll_touch(99.99, 100.01, t)),
+                (10.0, 10.0),
                 utc_day_from_ms(t),
             )
             .unwrap();
+            t += 100;
+        }
+        // Zero target ask size triggers skip -> clear_position() keeps engine flat.
+        let skipped = step_t1(
+            &mut s,
+            1002,
+            t,
+            (ll_touch(100.09, 100.11, t), ll_touch(99.99, 100.01, t)),
+            (10.0, 0.0),
+            utc_day_from_ms(t),
+        )
+        .unwrap();
         assert_eq!(skipped, Some(LeadLagAction::Idle));
         assert_eq!(s.report().skips, 1);
         assert_eq!(s.report().trades, 0);
@@ -4845,28 +5101,25 @@ mod tests {
         // Re-warm and execute a full entry -> exit cycle; exit calls notify_exit_filled().
         t += 50_000;
         for _ in 0..15 {
-            let _ = s
-                .on_bbo_pair(
-                    1002,
-                    t,
-                    ll_touch(99.99, 100.01, t),
-                    ll_touch(99.99, 100.01, t),
-                    10.0,
-                    10.0,
-                    utc_day_from_ms(t),
-                )
-                .unwrap();
+            let _ = step_t1(
+                &mut s,
+                1002,
+                t,
+                (ll_touch(99.99, 100.01, t), ll_touch(99.99, 100.01, t)),
+                (10.0, 10.0),
+                utc_day_from_ms(t),
+            )
+            .unwrap();
             t += 100;
         }
         assert!(matches!(
-            s.on_bbo_pair(
+            step_t1(
+                &mut s,
                 1002,
                 t,
-                ll_touch(100.09, 100.11, t),
-                ll_touch(99.99, 100.01, t),
-                10.0,
-                10.0,
-                utc_day_from_ms(t),
+                (ll_touch(100.09, 100.11, t), ll_touch(99.99, 100.01, t)),
+                (10.0, 10.0),
+                utc_day_from_ms(t)
             )
             .unwrap(),
             Some(LeadLagAction::Enter {
@@ -4878,14 +5131,16 @@ mod tests {
 
         let exit_t = t + 1_200;
         assert_eq!(
-            s.on_bbo_pair(
+            step_t1(
+                &mut s,
                 1002,
                 exit_t,
-                ll_touch(100.09, 100.11, exit_t),
-                ll_touch(100.09, 100.11, exit_t),
-                10.0,
-                10.0,
-                utc_day_from_ms(exit_t),
+                (
+                    ll_touch(100.09, 100.11, exit_t),
+                    ll_touch(100.09, 100.11, exit_t)
+                ),
+                (10.0, 10.0),
+                utc_day_from_ms(exit_t)
             )
             .unwrap(),
             Some(LeadLagAction::Exit {
@@ -4902,67 +5157,72 @@ mod tests {
         let day = utc_day_from_ms(1_000);
 
         // Sample 1 & 2 establish baseline and 250ms gap.
-        let _ = s
-            .on_bbo_pair(
-                1002,
-                1_000,
+        let _ = step_t1(
+            &mut s,
+            1002,
+            1_000,
+            (
                 ll_touch(99.99, 100.01, 1_000),
                 ll_touch(99.99, 100.01, 1_000),
-                10.0,
-                10.0,
-                day,
-            )
-            .unwrap();
-        let _ = s
-            .on_bbo_pair(
-                1002,
-                1_250,
+            ),
+            (10.0, 10.0),
+            day,
+        )
+        .unwrap();
+        let _ = step_t1(
+            &mut s,
+            1002,
+            1_250,
+            (
                 ll_touch(99.99, 100.01, 1_250),
                 ll_touch(99.99, 100.01, 1_250),
-                10.0,
-                10.0,
-                day,
-            )
-            .unwrap();
+            ),
+            (10.0, 10.0),
+            day,
+        )
+        .unwrap();
 
         // Crossed ref book + valid tgt book.
-        let _ = s
-            .on_bbo_pair(
-                1002,
-                1_350,
+        let _ = step_t1(
+            &mut s,
+            1002,
+            1_350,
+            (
                 ll_touch(100.02, 100.01, 1_350),
                 ll_touch(99.99, 100.01, 1_350),
-                10.0,
-                10.0,
-                day,
-            )
-            .unwrap();
+            ),
+            (10.0, 10.0),
+            day,
+        )
+        .unwrap();
 
         // Clock regression on tgt (recv_ms < prev_recv_ms = 1_350) + future recv_ms on ref.
-        let _ = s
-            .on_bbo_pair(
-                1002,
-                1_400,
+        let _ = step_t1(
+            &mut s,
+            1002,
+            1_400,
+            (
                 ll_touch(99.99, 100.01, 1_500),
                 ll_touch(99.99, 100.01, 1_300),
-                10.0,
-                10.0,
-                day,
-            )
-            .unwrap();
+            ),
+            (10.0, 10.0),
+            day,
+        )
+        .unwrap();
 
         // Stale ref book (> default max_ref_age_ms=5000) while tgt updates cleanly.
-        let _ = s
-            .on_bbo_pair(
-                1002,
-                7_000,
+        let _ = step_t1(
+            &mut s,
+            1002,
+            7_000,
+            (
                 ll_touch(99.99, 100.01, 1_250),
                 ll_touch(99.99, 100.01, 7_000),
-                10.0,
-                10.0,
-                day,
-            )
-            .unwrap();
+            ),
+            (10.0, 10.0),
+            day,
+        )
+        .unwrap();
 
         let rep = s.report();
         assert_eq!(rep.crossed_book_drops, 1);
@@ -5114,28 +5374,25 @@ mod tests {
         let mut s = Track01ShadowSession::new(t1_cfg(), utc_day_from_ms(1_000)).unwrap();
         let mut t = 1_000_u64;
         for _ in 0..15 {
-            let _ = s
-                .on_bbo_pair(
-                    1002,
-                    t,
-                    ll_touch(99.99, 100.01, t),
-                    ll_touch(99.99, 100.01, t),
-                    10.0,
-                    10.0,
-                    utc_day_from_ms(t),
-                )
-                .unwrap();
+            let _ = step_t1(
+                &mut s,
+                1002,
+                t,
+                (ll_touch(99.99, 100.01, t), ll_touch(99.99, 100.01, t)),
+                (10.0, 10.0),
+                utc_day_from_ms(t),
+            )
+            .unwrap();
             t += 100;
         }
         assert!(matches!(
-            s.on_bbo_pair(
+            step_t1(
+                &mut s,
                 1002,
                 t,
-                ll_touch(100.09, 100.11, t),
-                ll_touch(99.99, 100.01, t),
-                10.0,
-                10.0,
-                utc_day_from_ms(t),
+                (ll_touch(100.09, 100.11, t), ll_touch(99.99, 100.01, t)),
+                (10.0, 10.0),
+                utc_day_from_ms(t)
             )
             .unwrap(),
             Some(LeadLagAction::Enter {
@@ -5148,14 +5405,16 @@ mod tests {
         // Stale target quote beyond exit_due_ms & max_tgt_age_ms must not overwrite MTM or fill exit.
         let stale_now = t + 6_000;
         assert!(matches!(
-            s.on_bbo_pair(
+            step_t1(
+                &mut s,
                 1002,
                 stale_now,
-                ll_touch(100.09, 100.11, stale_now),
-                ll_touch(199.99, 200.01, t),
-                10.0,
-                10.0,
-                utc_day_from_ms(stale_now),
+                (
+                    ll_touch(100.09, 100.11, stale_now),
+                    ll_touch(199.99, 200.01, t)
+                ),
+                (10.0, 10.0),
+                utc_day_from_ms(stale_now)
             )
             .unwrap(),
             Some(LeadLagAction::Blocked(_))
@@ -5167,14 +5426,16 @@ mod tests {
         // Clock-regressed target quote must also fail closed without mutating MTM or position.
         let regr_now = stale_now + 100;
         assert!(matches!(
-            s.on_bbo_pair(
+            step_t1(
+                &mut s,
                 1002,
                 regr_now,
-                ll_touch(100.09, 100.11, regr_now),
-                ll_touch(299.99, 300.01, t - 10),
-                10.0,
-                10.0,
-                utc_day_from_ms(regr_now),
+                (
+                    ll_touch(100.09, 100.11, regr_now),
+                    ll_touch(299.99, 300.01, t - 10)
+                ),
+                (10.0, 10.0),
+                utc_day_from_ms(regr_now)
             )
             .unwrap(),
             Some(LeadLagAction::Blocked(_))
@@ -5186,14 +5447,16 @@ mod tests {
         // Fresh advancing target touch completes the exit cleanly.
         let exit_now = regr_now + 100;
         assert_eq!(
-            s.on_bbo_pair(
+            step_t1(
+                &mut s,
                 1002,
                 exit_now,
-                ll_touch(100.09, 100.11, exit_now),
-                ll_touch(100.09, 100.11, exit_now),
-                10.0,
-                10.0,
-                utc_day_from_ms(exit_now),
+                (
+                    ll_touch(100.09, 100.11, exit_now),
+                    ll_touch(100.09, 100.11, exit_now)
+                ),
+                (10.0, 10.0),
+                utc_day_from_ms(exit_now)
             )
             .unwrap(),
             Some(LeadLagAction::Exit {
@@ -5204,7 +5467,7 @@ mod tests {
         assert!(s.report().arms[0].open_side.is_none());
     }
 
-    fn t3_cfg() -> Track03ShadowConfig {
+    pub(super) fn t3_cfg() -> Track03ShadowConfig {
         Track03ShadowConfig {
             capital_usd: 10_000.0,
             daily_loss_limit_pct: 0.02,
@@ -5254,6 +5517,7 @@ mod tests {
                     require_fresh_reference: false,
                     ..QueuePriorityMmConfig::default()
                 },
+                ..Track03ArmShadowConfig::default()
             }],
             defense: None,
             declared_end_ms: None,
@@ -5261,7 +5525,7 @@ mod tests {
         }
     }
 
-    fn t3_touch(bid: f64, ask: f64, sz: f64, recv_ms: u64) -> Track03Touch {
+    pub(super) fn t3_touch(bid: f64, ask: f64, sz: f64, recv_ms: u64) -> Track03Touch {
         Track03Touch {
             bid,
             ask,
@@ -5622,17 +5886,15 @@ mod tests {
         // Track 01 stays completely unhalted (non-cross-subsidy isolation).
         assert!(!s1.is_halted());
         assert!((s1.report().risk_scale - 1.0).abs() < 1e-12);
-        let _ = s1
-            .on_bbo_pair(
-                1002,
-                t1,
-                ll_touch(99.99, 100.01, t1),
-                ll_touch(99.99, 100.01, t1),
-                10.0,
-                10.0,
-                day,
-            )
-            .unwrap();
+        let _ = step_t1(
+            &mut s1,
+            1002,
+            t1,
+            (ll_touch(99.99, 100.01, t1), ll_touch(99.99, 100.01, t1)),
+            (10.0, 10.0),
+            day,
+        )
+        .unwrap();
 
         // Exit print closes position via the preserved reduce-only Ask; subsequent ticks stay flat.
         assert!(
@@ -5808,31 +6070,27 @@ mod tests {
 
         let mut t = 1_000_u64;
         for _ in 0..15 {
-            let _ = s
-                .on_bbo_pair(
-                    1002,
-                    t,
-                    ll_touch(99.99, 100.01, t),
-                    ll_touch(99.99, 100.01, t),
-                    10.0,
-                    10.0,
-                    utc_day_from_ms(t),
-                )
-                .unwrap();
-            t += 100;
-        }
-        // +10 bp divergence (>= 8.0 caution threshold) -> Caution scales clip $500 * 0.50 = $250!
-        let act = s
-            .on_bbo_pair(
+            let _ = step_t1(
+                &mut s,
                 1002,
                 t,
-                ll_touch(100.09, 100.11, t),
-                ll_touch(99.99, 100.01, t),
-                10.0,
-                10.0,
+                (ll_touch(99.99, 100.01, t), ll_touch(99.99, 100.01, t)),
+                (10.0, 10.0),
                 utc_day_from_ms(t),
             )
             .unwrap();
+            t += 100;
+        }
+        // +10 bp divergence (>= 8.0 caution threshold) -> Caution scales clip $500 * 0.50 = $250!
+        let act = step_t1(
+            &mut s,
+            1002,
+            t,
+            (ll_touch(100.09, 100.11, t), ll_touch(99.99, 100.01, t)),
+            (10.0, 10.0),
+            utc_day_from_ms(t),
+        )
+        .unwrap();
         assert!(matches!(act, Some(LeadLagAction::Enter { .. })));
         assert_eq!(s.defense_state(), Some(DefenseState::Caution));
         let r1 = s.report();
@@ -5842,17 +6100,18 @@ mod tests {
         // Divergence blows out (+40 bp >= 30.0 reduce_only threshold) while open -> escalates to ReduceOnly,
         // yet exit at exit_due_ms MUST still succeed!
         let exit_t = t + 1_200;
-        let exit_act = s
-            .on_bbo_pair(
-                1002,
-                exit_t,
+        let exit_act = step_t1(
+            &mut s,
+            1002,
+            exit_t,
+            (
                 ll_touch(100.39, 100.41, exit_t),
                 ll_touch(99.99, 100.01, exit_t),
-                10.0,
-                10.0,
-                utc_day_from_ms(exit_t),
-            )
-            .unwrap();
+            ),
+            (10.0, 10.0),
+            utc_day_from_ms(exit_t),
+        )
+        .unwrap();
         assert_eq!(
             exit_act,
             Some(LeadLagAction::Exit {
@@ -5864,17 +6123,18 @@ mod tests {
 
         // Next entry signal while still inside min_dwell_ms (ReduceOnly) is blocked!
         let block_t = exit_t + 100;
-        let blocked = s
-            .on_bbo_pair(
-                1002,
-                block_t,
+        let blocked = step_t1(
+            &mut s,
+            1002,
+            block_t,
+            (
                 ll_touch(100.09, 100.11, block_t),
                 ll_touch(99.99, 100.01, block_t),
-                10.0,
-                10.0,
-                utc_day_from_ms(block_t),
-            )
-            .unwrap();
+            ),
+            (10.0, 10.0),
+            utc_day_from_ms(block_t),
+        )
+        .unwrap();
         assert_eq!(blocked, Some(LeadLagAction::Idle));
         let r2 = s.report();
         assert!(r2.defense_blocked_entries >= 1);
@@ -6208,405 +6468,6 @@ mod tests {
         assert!(rep_flat.terminal_residual_notional_usd.abs() < 1e-9);
     }
 
-    fn t3_p0_cfg() -> Track03ShadowConfig {
-        let mut cfg = t3_cfg();
-        cfg.arms[0].ioc_exit_delay_ms = 330;
-        cfg.arms[0].max_l1_depth_fraction = 1.0;
-        cfg.arms[0].strategy.quote_notional_usd = 200.0;
-        cfg.arms[0].strategy.max_position_notional_usd = 400.0;
-        cfg.arms[0].strategy.as_inventory_skew_gamma = 0.0;
-        cfg.arms[0].strategy.vol_spread_mult = 0.0;
-        cfg.arms[0].strategy.directional_markout_skew_mult = 0.0;
-        cfg.arms[0].strategy.quiet_regime_min_spread_to_vol = 0.0;
-        cfg.arms[0].strategy.quiet_regime_max_entry_vol_bps = None;
-        cfg.arms[0].strategy.max_inventory_hold_ms = 5_000;
-        cfg.arms[0].strategy.max_book_age_ms = 5_000;
-        cfg
-    }
-
-    #[test]
-    fn track03_p0_stale_gap_recovery_requeues_330ms_without_zero_ms_fill() {
-        let cfg = t3_p0_cfg();
-        let t0 = 1_795_564_800_000_u64;
-        let day = utc_day_from_ms(t0);
-        let mut s = Track03ShadowSession::new(cfg, day).unwrap();
-
-        // Enter long 2.0 shares @ 99.98.
-        let _ = s
-            .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 20.0, t0), day)
-            .unwrap()
-            .unwrap();
-        assert!(
-            s.on_trade_print(1006, t0 + 100, 99.97, 5.0, false, t0 + 100, day)
-                .unwrap()
-        );
-
-        // Fresh touch at t0 + 4_900 stays fresh at t0 + 5_100 (age 200ms <= 5_000ms),
-        // scheduling ReduceOnlyIoc for (t0 + 5_100) + 330 = t0 + 5_430.
-        let t_book = t0 + 4_900;
-        let _ = s
-            .on_target_bbo(1006, t_book, t3_touch(100.00, 100.04, 10.0, t_book), day)
-            .unwrap()
-            .unwrap();
-        let t_sched = t0 + 5_100;
-        let out_sched = s
-            .on_target_bbo(1006, t_sched, t3_touch(100.00, 100.04, 10.0, t_sched), day)
-            .unwrap()
-            .unwrap();
-        assert!(!out_sched.taker_exited);
-
-        // Silent gap of 5_500ms (> max_book_age_ms=5_000): at t_recover = t_sched + 5_500,
-        // a brand-new fresh touch arrives, AFTER exec_at_ms = t_sched + 330 has passed.
-        // Pre-install freshness sees prev_touch was stale -> increments stale_exit_blocks = 1,
-        // re-queues for t_recover + 330, and MUST NOT fill at 0ms on t_recover!
-        let t_recover = t_sched + 5_500;
-        let out_recover = s
-            .on_target_bbo(
-                1006,
-                t_recover,
-                t3_touch(100.00, 100.04, 10.0, t_recover),
-                day,
-            )
-            .unwrap()
-            .unwrap();
-        assert!(!out_recover.taker_exited);
-        let rep_rec = s.report();
-        assert_eq!(rep_rec.stale_exit_blocks, 1);
-        assert_eq!(rep_rec.arms[0].stale_exit_blocks, 1);
-        assert_eq!(rep_rec.taker_exits, 0);
-        assert!((rep_rec.arms[0].position_qty - 2.0).abs() < 1e-9);
-
-        // At t_recover + 200 (< 330ms): still waiting.
-        let out_mid = s
-            .on_target_bbo(
-                1006,
-                t_recover + 200,
-                t3_touch(100.00, 100.04, 10.0, t_recover + 200),
-                day,
-            )
-            .unwrap()
-            .unwrap();
-        assert!(!out_mid.taker_exited);
-
-        // At t_recover + 330: fills cleanly on the prior fresh touch!
-        let out_fill = s
-            .on_target_bbo(
-                1006,
-                t_recover + 330,
-                t3_touch(100.00, 100.04, 10.0, t_recover + 330),
-                day,
-            )
-            .unwrap()
-            .unwrap();
-        assert!(out_fill.taker_exited);
-        let rep_done = s.report();
-        assert_eq!(rep_done.stale_exit_blocks, 1);
-        assert_eq!(rep_done.taker_exits, 1);
-        assert!(rep_done.arms[0].position_qty.abs() < 1e-9);
-    }
-
-    #[test]
-    fn track03_p0_two_iocs_on_same_touch_conserve_single_use_l1_depth() {
-        let mut cfg = t3_p0_cfg();
-        cfg.arms[0].max_l1_depth_fraction = 0.50;
-        let t0 = 1_795_564_800_000_u64;
-        let day = utc_day_from_ms(t0);
-        let mut s = Track03ShadowSession::new(cfg, day).unwrap();
-
-        // Enter long 2.0 shares @ 99.98.
-        let _ = s
-            .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 20.0, t0), day)
-            .unwrap()
-            .unwrap();
-        assert!(
-            s.on_trade_print(1006, t0 + 100, 99.97, 5.0, false, t0 + 100, day)
-                .unwrap()
-        );
-        assert!((s.report().arms[0].position_qty - 2.0).abs() < 1e-9);
-
-        // Install a touch with bid_sz = 3.0 -> 0.50 * 3.0 = 1.50 total L1 IOC budget for this touch.
-        let touch_shared = t3_touch(100.00, 100.04, 3.0, t0 + 200);
-        let _ = s.on_target_bbo(1006, t0 + 200, touch_shared, day).unwrap();
-        assert!((s.arms[0].rem_bid_sz - 1.5).abs() < 1e-12);
-
-        // IOC #1 asks for 1.0 share -> fills 1.0 share, leaving 0.50 share on this same touch!
-        assert!(s.arms[0].execute_ioc_exit(t0 + 250, QuoteSide::Ask, 99.90, 1.0, touch_shared));
-        assert!((s.arms[0].rem_bid_sz - 0.5).abs() < 1e-12);
-        assert!((s.arms[0].pos_qty - 1.0).abs() < 1e-9);
-
-        // IOC #2 on the SAME touch asks for 1.0 share -> MUST only fill 0.50 share (NOT 1.0!),
-        // exhausting rem_bid_sz to 0.0 and incrementing depth_clipped_exits!
-        assert!(s.arms[0].execute_ioc_exit(t0 + 260, QuoteSide::Ask, 99.90, 1.0, touch_shared));
-        assert!(s.arms[0].rem_bid_sz.abs() < 1e-12);
-        assert!((s.arms[0].pos_qty - 0.5).abs() < 1e-9);
-        assert_eq!(s.report().depth_clipped_exits, 1);
-
-        // IOC #3 on the SAME touch fills 0.0 shares and clips again.
-        assert!(!s.arms[0].execute_ioc_exit(t0 + 270, QuoteSide::Ask, 99.90, 0.5, touch_shared));
-        assert_eq!(s.report().depth_clipped_exits, 2);
-
-        // Only a subsequent fresh on_target_bbo replenishes the depth budget.
-        let _ = s
-            .on_target_bbo(1006, t0 + 300, t3_touch(100.00, 100.04, 4.0, t0 + 300), day)
-            .unwrap();
-        assert!((s.arms[0].rem_bid_sz - 2.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn track03_p0_partial_exit_preserves_true_residual_and_mtm() {
-        let mut cfg = t3_p0_cfg();
-        cfg.arms[0].max_l1_depth_fraction = 0.50;
-        let t0 = 1_795_564_800_000_u64;
-        let day = utc_day_from_ms(t0);
-        let mut s = Track03ShadowSession::new(cfg, day).unwrap();
-
-        let _ = s
-            .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 20.0, t0), day)
-            .unwrap()
-            .unwrap();
-        assert!(
-            s.on_trade_print(1006, t0 + 100, 99.97, 5.0, false, t0 + 100, day)
-                .unwrap()
-        );
-
-        // Timeout at t1 = t0 + 5_200 on thin touch (bid_sz=1.0 -> 0.50 max).
-        let t1 = t0 + 5_200;
-        let _ = s
-            .on_target_bbo(1006, t1, t3_touch(100.08, 100.12, 1.0, t1), day)
-            .unwrap()
-            .unwrap();
-        let t_exec = t1 + 350;
-        let out = s
-            .on_target_bbo(1006, t_exec, t3_touch(100.08, 100.12, 1.0, t_exec), day)
-            .unwrap()
-            .unwrap();
-        assert!(out.taker_exited);
-
-        let rep = s.report();
-        // Closed 0.5 share (99.98 -> 100.08 = +$0.05 realized), remaining 1.5 shares marked at mid 100.10.
-        assert!((rep.arms[0].position_qty - 1.5).abs() < 1e-9);
-        assert!((rep.realized_pnl_usd - 0.05).abs() < 1e-6);
-        assert!((rep.unrealized_pnl_usd - 1.5 * (100.10 - 99.98)).abs() < 1e-6);
-        assert!((rep.terminal_residual_notional_usd - 1.5 * 100.10).abs() < 1e-6);
-        assert_eq!(rep.depth_clipped_exits, 1);
-    }
-
-    #[test]
-    fn track03_p0_declared_end_ms_ignores_late_ref_bbo_and_print_ticks() {
-        let t0 = 1_795_564_800_000_u64;
-        let end_ms = t0 + 3_000;
-        let day = utc_day_from_ms(t0);
-
-        let mut cfg_base = t3_p0_cfg();
-        cfg_base.declared_end_ms = Some(end_ms);
-        let mut s_base = Track03ShadowSession::new(cfg_base.clone(), day).unwrap();
-        let mut s_late = Track03ShadowSession::new(cfg_base, day).unwrap();
-
-        for sess in [&mut s_base, &mut s_late] {
-            assert!(sess.on_reference_touch(1006, 7, t0, t3_touch(99.99, 100.01, 10.0, t0)));
-            let _ = sess
-                .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 10.0, t0), day)
-                .unwrap()
-                .unwrap();
-            assert!(
-                sess.on_trade_print(1006, t0 + 100, 99.97, 5.0, false, t0 + 100, day)
-                    .unwrap()
-            );
-            let _ = sess
-                .on_target_bbo(1006, end_ms, t3_touch(100.04, 100.08, 10.0, end_ms), day)
-                .unwrap()
-                .unwrap();
-        }
-
-        // Feed late ref, late BBO, and late trade print strictly after declared_end_ms.
-        assert!(!s_late.on_reference_touch(
-            1006,
-            7,
-            end_ms + 500,
-            t3_touch(105.00, 105.04, 10.0, end_ms + 500)
-        ));
-        assert!(
-            s_late
-                .on_target_bbo(
-                    1006,
-                    end_ms + 1_000,
-                    t3_touch(105.00, 105.04, 10.0, end_ms + 1_000),
-                    day
-                )
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            !s_late
-                .on_trade_print(
-                    1006,
-                    end_ms + 1_500,
-                    105.10,
-                    20.0,
-                    true,
-                    end_ms + 1_500,
-                    day
-                )
-                .unwrap()
-        );
-
-        let r_base = s_base.report();
-        let r_late = s_late.report();
-        assert_eq!(r_base.fills, r_late.fills);
-        assert_eq!(
-            r_base.arms[0].total_book_ticks,
-            r_late.arms[0].total_book_ticks
-        );
-        assert!((r_base.realized_pnl_usd - r_late.realized_pnl_usd).abs() < 1e-12);
-        assert!((r_base.unrealized_pnl_usd - r_late.unrealized_pnl_usd).abs() < 1e-12);
-        assert!(
-            (r_base.terminal_residual_notional_usd - r_late.terminal_residual_notional_usd).abs()
-                < 1e-12
-        );
-    }
-
-    #[test]
-    fn track03_p0_terminal_drain_ms_cancels_openings_and_flattens_after_delay() {
-        let t0 = 1_795_564_800_000_u64;
-        let end_ms = t0 + 4_000;
-        let day = utc_day_from_ms(t0);
-
-        let mut cfg = t3_p0_cfg();
-        cfg.arms[0].strategy.max_inventory_hold_ms = 60_000; // long hold so ONLY terminal drain triggers
-        cfg.declared_end_ms = Some(end_ms);
-        cfg.terminal_drain_ms = Some(1_000); // drain starts at t0 + 3_000
-        let mut s = Track03ShadowSession::new(cfg, day).unwrap();
-
-        let _ = s
-            .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 20.0, t0), day)
-            .unwrap()
-            .unwrap();
-        assert!(
-            s.on_trade_print(1006, t0 + 100, 99.97, 5.0, false, t0 + 100, day)
-                .unwrap()
-        );
-
-        // Before terminal drain (t0 + 2_000): both opening bid & reducing ask stay resting.
-        let out_pre = s
-            .on_target_bbo(
-                1006,
-                t0 + 2_000,
-                t3_touch(99.98, 100.02, 20.0, t0 + 2_000),
-                day,
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(out_pre.resting_orders, 2);
-        assert!(!out_pre.taker_exited);
-
-        // At terminal drain start (t0 + 3_000): opening bid cancelled (only reducing ask stays),
-        // and IOC flatten is scheduled for t0 + 3_330 (NOT filled at 0ms).
-        let out_drain = s
-            .on_target_bbo(
-                1006,
-                t0 + 3_000,
-                t3_touch(99.98, 100.02, 20.0, t0 + 3_000),
-                day,
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(out_drain.resting_orders, 1);
-        assert_eq!(s.arms[0].scratch_resting[0].side, QuoteSide::Ask);
-        assert!(!out_drain.taker_exited);
-
-        // Before +330ms delay: still open.
-        let out_wait = s
-            .on_target_bbo(
-                1006,
-                t0 + 3_200,
-                t3_touch(99.98, 100.02, 20.0, t0 + 3_200),
-                day,
-            )
-            .unwrap()
-            .unwrap();
-        assert!(!out_wait.taker_exited);
-
-        // At t0 + 3_350 (<= declared_end_ms): terminal drain IOC executes and flattens cleanly!
-        let out_flat = s
-            .on_target_bbo(
-                1006,
-                t0 + 3_350,
-                t3_touch(99.98, 100.02, 20.0, t0 + 3_350),
-                day,
-            )
-            .unwrap()
-            .unwrap();
-        assert!(out_flat.taker_exited);
-        let rep = s.report();
-        assert_eq!(rep.taker_exits, 1);
-        assert!(rep.arms[0].position_qty.abs() < 1e-9);
-        assert!(rep.terminal_residual_notional_usd.abs() < 1e-9);
-    }
-
-    #[test]
-    fn track03_p0_same_ms_dual_ordering_and_invalid_clock_regression_guards() {
-        let t0 = 1_795_564_800_000_u64;
-        let day = utc_day_from_ms(t0);
-
-        // Order A: book first, then trade print at identical t0 + 100 -> resting quote exists, fills 1.
-        let mut s_book_first = Track03ShadowSession::new(t3_p0_cfg(), day).unwrap();
-        let _ = s_book_first
-            .on_target_bbo(1006, t0 + 100, t3_touch(99.98, 100.02, 20.0, t0 + 100), day)
-            .unwrap()
-            .unwrap();
-        assert!(
-            s_book_first
-                .on_trade_print(1006, t0 + 100, 99.97, 5.0, false, t0 + 100, day)
-                .unwrap()
-        );
-        assert_eq!(s_book_first.report().maker_fills, 1);
-
-        // Order B: trade print before any book at t0 + 100 -> zero fills, zero state corruption;
-        // then invalid/crossed & clock-regressed ticks are rejected fail-closed.
-        let mut s_print_first = Track03ShadowSession::new(t3_p0_cfg(), day).unwrap();
-        assert!(
-            !s_print_first
-                .on_trade_print(1006, t0 + 100, 99.97, 5.0, false, t0 + 100, day)
-                .unwrap()
-        );
-        assert_eq!(s_print_first.report().maker_fills, 0);
-
-        // Invalid (crossed) BBO and invalid (NaN / negative) trade print and clock-regressed BBO.
-        assert!(
-            s_print_first
-                .on_target_bbo(
-                    1006,
-                    t0 + 200,
-                    t3_touch(100.05, 100.01, 10.0, t0 + 200),
-                    day
-                )
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            s_print_first
-                .on_target_bbo(1006, t0 + 300, t3_touch(99.98, 100.02, 10.0, t0 + 300), day)
-                .unwrap()
-                .is_some()
-        );
-        // Clock-regressed BBO (now_ms = t0 + 250 < prev t0 + 300) drops cleanly.
-        assert!(
-            s_print_first
-                .on_target_bbo(1006, t0 + 250, t3_touch(99.98, 100.02, 10.0, t0 + 250), day)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            !s_print_first
-                .on_trade_print(1006, t0 + 350, f64::NAN, 1.0, false, t0 + 350, day)
-                .unwrap()
-        );
-        let rep = s_print_first.report();
-        assert_eq!(rep.crossed_book_drops, 1);
-        assert_eq!(rep.clock_regression_drops, 1);
-        assert_eq!(rep.stale_exit_blocks, 0);
-    }
-
     #[test]
     fn track02_resting_quote_fill_not_dropped_after_risk_scale_drops_and_zero_slip_flagged() {
         // 1) Zero-slippage economics must report `"partial_or_zero_slippage_configured"` instead of
@@ -6652,3 +6513,7 @@ mod tests {
         assert!(rep.pairs[0].net_unhedged_base_qty.abs() < 1e-12);
     }
 }
+
+#[cfg(test)]
+#[path = "track_shadow_p0_tests.rs"]
+mod p0_tests;

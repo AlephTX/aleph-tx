@@ -5,6 +5,7 @@
 //! and contain no `.unwrap()`/`.expect()` calls in production code paths.
 
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 
 /// Configuration for EWMA volatility estimation and z-score normalization.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -346,6 +347,237 @@ impl MonotonicToxicityClassifier {
     #[must_use]
     pub fn should_block(&self, f: ToxicityFeatures) -> bool {
         self.score(f) >= self.cfg.block_threshold
+    }
+
+    /// Return `true` when pre-computed toxicity `score` meets or exceeds the threshold.
+    #[must_use]
+    pub fn should_block_score(&self, score: f64) -> bool {
+        !score.is_finite() || score >= self.cfg.block_threshold
+    }
+}
+
+/// Optional Track 01 quant-alpha v2 pipeline configuration (`vol`, `sector residual`, `toxicity`).
+#[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuantAlphaV2Config {
+    pub vol_normalizer: Option<VolNormalizerConfig>,
+    pub min_vol_normalized_z: Option<f64>,
+    pub sector_residual: Option<SectorResidualConfig>,
+    pub min_sector_residual_bps: Option<f64>,
+    pub toxicity: Option<MonotonicToxicityConfig>,
+}
+
+/// Reason why [`QuantAlphaV2Gate`] blocked a Track 01 opening entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuantAlphaV2Block {
+    Toxicity,
+    LowVolZ,
+    SectorResidual,
+}
+
+impl QuantAlphaV2Block {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Toxicity => "quant_alpha_toxicity",
+            Self::LowVolZ => "quant_alpha_low_vol_z",
+            Self::SectorResidual => "quant_alpha_sector_residual",
+        }
+    }
+}
+
+/// Telemetry counters surfaced by [`QuantAlphaV2Gate`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuantAlphaV2Report {
+    pub observations: u64,
+    pub toxicity_blocked_entries: u64,
+    pub vol_blocked_entries: u64,
+    pub sector_blocked_entries: u64,
+    pub last_vol_z: f64,
+    pub last_toxicity_score: f64,
+    pub last_sector_residual_bps: f64,
+    pub last_estimated_beta: f64,
+}
+
+/// Unified stateful gate wiring [`VolNormalizedSignal`], [`SectorResidualFilter`], and
+/// [`MonotonicToxicityClassifier`] for Track 01 sessions and maker-first replay.
+#[derive(Clone, Debug)]
+pub struct QuantAlphaV2Gate {
+    cfg: QuantAlphaV2Config,
+    vol_signal: VolNormalizedSignal,
+    sector_filter: SectorResidualFilter,
+    tox_classifier: MonotonicToxicityClassifier,
+    prev_mid: Option<f64>,
+    prev_sector_mid: Option<f64>,
+    trailing_spread_bps: Option<f64>,
+    prev_imbalance: Option<f64>,
+    asset_hist: VecDeque<f64>,
+    sector_hist: VecDeque<f64>,
+    last_ret_bps: f64,
+    last_sector_ret_bps: f64,
+    report: QuantAlphaV2Report,
+}
+
+impl QuantAlphaV2Gate {
+    #[must_use]
+    pub fn new(cfg: QuantAlphaV2Config) -> Self {
+        Self {
+            vol_signal: VolNormalizedSignal::new(cfg.vol_normalizer.unwrap_or_default()),
+            sector_filter: SectorResidualFilter::new(cfg.sector_residual.unwrap_or_default()),
+            tox_classifier: MonotonicToxicityClassifier::new(cfg.toxicity.unwrap_or_default()),
+            cfg,
+            prev_mid: None,
+            prev_sector_mid: None,
+            trailing_spread_bps: None,
+            prev_imbalance: None,
+            asset_hist: VecDeque::with_capacity(32),
+            sector_hist: VecDeque::with_capacity(32),
+            last_ret_bps: 0.0,
+            last_sector_ret_bps: 0.0,
+            report: QuantAlphaV2Report {
+                last_estimated_beta: 1.0,
+                ..QuantAlphaV2Report::default()
+            },
+        }
+    }
+
+    pub fn observe(
+        &mut self,
+        bid: f64,
+        ask: f64,
+        bid_sz: f64,
+        ask_sz: f64,
+        sector_mid: Option<f64>,
+        flow_toxicity: f64,
+    ) {
+        if !bid.is_finite() || !ask.is_finite() || bid <= 0.0 || ask <= bid {
+            return;
+        }
+        self.report.observations += 1;
+        let mid = 0.5 * (bid + ask);
+        let spread_bps = ((ask - bid) / mid) * 1e4;
+        let ret = self
+            .prev_mid
+            .filter(|&p| p > 0.0)
+            .map_or(0.0, |p| (mid - p) / p);
+        self.prev_mid = Some(mid);
+        self.last_ret_bps = ret * 1e4;
+
+        if self.cfg.vol_normalizer.is_some() {
+            self.report.last_vol_z = self.vol_signal.update(ret);
+        }
+
+        let base_sp = match self.trailing_spread_bps {
+            Some(prev) => {
+                let next = 0.8 * prev + 0.2 * spread_bps;
+                self.trailing_spread_bps = Some(next);
+                prev.max(1e-6)
+            }
+            None => {
+                self.trailing_spread_bps = Some(spread_bps);
+                spread_bps.max(1e-6)
+            }
+        };
+        let imb = if bid_sz.is_finite() && ask_sz.is_finite() && bid_sz + ask_sz > 0.0 {
+            (bid_sz - ask_sz) / (bid_sz + ask_sz)
+        } else {
+            0.0
+        };
+        let imb_flip = self.prev_imbalance.map_or(0.0, |p| (imb - p).abs());
+        self.prev_imbalance = Some(imb);
+        self.report.last_toxicity_score = self.tox_classifier.score(ToxicityFeatures {
+            spread_expansion_ratio: (spread_bps / base_sp).max(0.0),
+            imbalance_flip_magnitude: imb_flip,
+            flow_toxicity: flow_toxicity.clamp(0.0, 1.0),
+        });
+
+        if let Some(s_mid) = sector_mid.filter(|v| v.is_finite() && *v > 0.0) {
+            let s_ret_bps = self
+                .prev_sector_mid
+                .filter(|&p| p > 0.0)
+                .map_or(0.0, |p| ((s_mid - p) / p) * 1e4);
+            self.prev_sector_mid = Some(s_mid);
+            self.last_sector_ret_bps = s_ret_bps;
+            if self.asset_hist.len() >= 32 {
+                self.asset_hist.pop_front();
+                self.sector_hist.pop_front();
+            }
+            self.asset_hist.push_back(self.last_ret_bps);
+            self.sector_hist.push_back(s_ret_bps);
+            let beta = if self.asset_hist.len() >= 3 {
+                let a: Vec<f64> = self.asset_hist.iter().copied().collect();
+                let s: Vec<f64> = self.sector_hist.iter().copied().collect();
+                self.sector_filter.estimate_beta(&a, &s)
+            } else {
+                1.0
+            };
+            self.report.last_estimated_beta = beta;
+            let res = self.sector_filter.residualize_basket(&[
+                SectorPeerSample {
+                    asset_value: self.last_ret_bps,
+                    sector_value: s_ret_bps,
+                    beta,
+                },
+                SectorPeerSample {
+                    asset_value: s_ret_bps,
+                    sector_value: s_ret_bps,
+                    beta: 1.0,
+                },
+            ]);
+            self.report.last_sector_residual_bps = res[0];
+        }
+    }
+
+    #[must_use]
+    pub fn peer_sample(&self) -> SectorPeerSample {
+        SectorPeerSample {
+            asset_value: self.last_ret_bps,
+            sector_value: self.last_sector_ret_bps,
+            beta: self.report.last_estimated_beta,
+        }
+    }
+
+    pub fn evaluate_entry(
+        &mut self,
+        basket_peers: Option<&[SectorPeerSample]>,
+        self_idx: usize,
+    ) -> Option<QuantAlphaV2Block> {
+        if self.cfg.toxicity.is_some()
+            && self
+                .tox_classifier
+                .should_block_score(self.report.last_toxicity_score)
+        {
+            self.report.toxicity_blocked_entries += 1;
+            return Some(QuantAlphaV2Block::Toxicity);
+        }
+        if let (Some(v_cfg), Some(min_z)) = (self.cfg.vol_normalizer, self.cfg.min_vol_normalized_z)
+            && self.vol_signal.sample_count() >= v_cfg.min_samples.max(1)
+            && self.report.last_vol_z.abs() < min_z
+        {
+            self.report.vol_blocked_entries += 1;
+            return Some(QuantAlphaV2Block::LowVolZ);
+        }
+        if let Some(min_res) = self.cfg.min_sector_residual_bps
+            && self.cfg.sector_residual.is_some()
+        {
+            let res_bps = if let Some(peers) = basket_peers.filter(|p| self_idx < p.len()) {
+                let r = self.sector_filter.residualize_basket(peers)[self_idx];
+                self.report.last_sector_residual_bps = r;
+                r
+            } else {
+                self.report.last_sector_residual_bps
+            };
+            if res_bps.abs() < min_res {
+                self.report.sector_blocked_entries += 1;
+                return Some(QuantAlphaV2Block::SectorResidual);
+            }
+        }
+        None
+    }
+
+    #[must_use]
+    pub fn report(&self) -> QuantAlphaV2Report {
+        self.report.clone()
     }
 }
 

@@ -1181,6 +1181,18 @@ pub struct BasisCoreEngine {
     pub counters: BasisCoreCounters,
 }
 
+/// Snapshot input for [`BasisCoreEngine::on_books`] and [`BasisCoreEngine::on_books_with_context`].
+#[derive(Clone, Copy)]
+pub struct BasisCoreBooksInput<'a> {
+    pub now_ms: u64,
+    pub primary: &'a NormalizedLegBook,
+    pub hedge: &'a NormalizedLegBook,
+    pub daily_loss: &'a DailyLossGuard,
+    pub primary_lease_ok: bool,
+    pub reference_oracle_px: Option<Decimal>,
+    pub regime: SessionRegime,
+}
+
 impl BasisCoreEngine {
     pub fn new(config: BasisCoreConfig, constraints: BasisLegConstraints) -> Result<Self> {
         config.validate()?;
@@ -1430,18 +1442,16 @@ impl BasisCoreEngine {
         Some((is_buy, qty, limit_price, reduce_only))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn on_books(
+    pub fn on_books(&mut self, inp: BasisCoreBooksInput<'_>) -> BasisCoreAction {
+        self.on_books_with_context(inp, BasisMarketContext::default())
+    }
+
+    pub fn on_books_with_context(
         &mut self,
-        now_ms: u64,
-        primary: &NormalizedLegBook,
-        hedge: &NormalizedLegBook,
-        daily_loss: &DailyLossGuard,
-        primary_lease_ok: bool,
-        reference_oracle_px: Option<Decimal>,
-        regime: SessionRegime,
+        inp: BasisCoreBooksInput<'_>,
+        ctx: BasisMarketContext<'_>,
     ) -> BasisCoreAction {
-        self.on_books_with_context(
+        let BasisCoreBooksInput {
             now_ms,
             primary,
             hedge,
@@ -1449,22 +1459,7 @@ impl BasisCoreEngine {
             primary_lease_ok,
             reference_oracle_px,
             regime,
-            BasisMarketContext::default(),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn on_books_with_context(
-        &mut self,
-        now_ms: u64,
-        primary: &NormalizedLegBook,
-        hedge: &NormalizedLegBook,
-        daily_loss: &DailyLossGuard,
-        primary_lease_ok: bool,
-        reference_oracle_px: Option<Decimal>,
-        regime: SessionRegime,
-        ctx: BasisMarketContext<'_>,
-    ) -> BasisCoreAction {
+        } = inp;
         if self.in_flight {
             return BasisCoreAction::Hold {
                 reason: "in_flight",
@@ -2341,6 +2336,51 @@ mod tests {
         Decimal::from_str_exact(s).unwrap()
     }
 
+    #[inline]
+    fn step_books(
+        e: &mut BasisCoreEngine,
+        now_ms: u64,
+        books: (&NormalizedLegBook, &NormalizedLegBook),
+        daily_loss: &DailyLossGuard,
+        primary_lease_ok: bool,
+        reference_oracle_px: Option<Decimal>,
+        regime: SessionRegime,
+    ) -> BasisCoreAction {
+        e.on_books(BasisCoreBooksInput {
+            now_ms,
+            primary: books.0,
+            hedge: books.1,
+            daily_loss,
+            primary_lease_ok,
+            reference_oracle_px,
+            regime,
+        })
+    }
+
+    #[inline]
+    fn step_ctx(
+        e: &mut BasisCoreEngine,
+        now_ms: u64,
+        books: (&NormalizedLegBook, &NormalizedLegBook),
+        daily_loss: &DailyLossGuard,
+        oracle: Option<Decimal>,
+        regime: SessionRegime,
+        ctx: BasisMarketContext<'_>,
+    ) -> BasisCoreAction {
+        e.on_books_with_context(
+            BasisCoreBooksInput {
+                now_ms,
+                primary: books.0,
+                hedge: books.1,
+                daily_loss,
+                primary_lease_ok: true,
+                reference_oracle_px: oracle,
+                regime,
+            },
+            ctx,
+        )
+    }
+
     fn base_cfg() -> BasisCoreConfig {
         BasisCoreConfig {
             primary_venue_id: "venue_a".into(),
@@ -2433,10 +2473,10 @@ mod tests {
         // Hedge leg shrunk by ADL from -10 to -8 while Primary stays +10 -> net residual +2.
         // MUST reduce Primary (-2, reduce_only=true) instead of opening risky non-reduce short on Hedge!
         engine.reconcile_positions(d("10"), d("-8"), 1_000, 1_000, 1_000);
-        let act = engine.on_books(
+        let act = step_books(
+            &mut engine,
             1_050,
-            &p_book,
-            &h_book,
+            (&p_book, &h_book),
             &guard,
             true,
             None,
@@ -2444,12 +2484,7 @@ mod tests {
         );
         assert!(matches!(
             act,
-            BasisCoreAction::EmergencyReducePrimary {
-                is_buy: false,
-                qty,
-                reduce_only: true,
-                ..
-            } if qty == d("2")
+            BasisCoreAction::EmergencyReducePrimary { is_buy: false, qty, reduce_only: true, .. } if qty == d("2")
         ));
 
         // If Primary was ADL-shrunk (+8 primary, -10 hedge -> residual -2), reduce Hedge (+2, reduce_only=true).
@@ -2460,10 +2495,10 @@ mod tests {
         let h_book2 =
             NormalizedLegBook::from_l1(1_150, 1_150, d("100.00"), d("20"), d("100.02"), d("20"))
                 .unwrap();
-        let act2 = engine.on_books(
+        let act2 = step_books(
+            &mut engine,
             1_150,
-            &p_book2,
-            &h_book2,
+            (&p_book2, &h_book2),
             &guard,
             true,
             None,
@@ -2471,12 +2506,7 @@ mod tests {
         );
         assert!(matches!(
             act2,
-            BasisCoreAction::EmergencyReduceHedge {
-                is_buy: true,
-                qty,
-                reduce_only: true,
-                ..
-            } if qty == d("2")
+            BasisCoreAction::EmergencyReduceHedge { is_buy: true, qty, reduce_only: true, .. } if qty == d("2")
         ));
 
         // Beyond halt_sla_ms (200 ms) escalates cleanly to HaltAndFlatten!
@@ -2487,10 +2517,10 @@ mod tests {
             NormalizedLegBook::from_l1(1_350, 1_350, d("100.00"), d("20"), d("100.02"), d("20"))
                 .unwrap();
         engine.reconcile_positions(d("8"), d("-10"), 1_100, 1_100, 1_100);
-        let act3 = engine.on_books(
+        let act3 = step_books(
+            &mut engine,
             1_350,
-            &p_book3,
-            &h_book3,
+            (&p_book3, &h_book3),
             &guard,
             true,
             None,
@@ -2514,10 +2544,10 @@ mod tests {
         let h_book =
             NormalizedLegBook::from_l1(2_000, 2_000, d("100.20"), d("10"), d("100.22"), d("10"))
                 .unwrap();
-        let blocked = engine.on_books(
+        let blocked = step_books(
+            &mut engine,
             2_000,
-            &p_book,
-            &h_book,
+            (&p_book, &h_book),
             &guard,
             true,
             Some(d("99.50")),
@@ -2538,10 +2568,10 @@ mod tests {
         let h_exit =
             NormalizedLegBook::from_l1(2_100, 2_100, d("99.98"), d("10"), d("100.00"), d("10"))
                 .unwrap();
-        let exited = engine.on_books(
+        let exited = step_books(
+            &mut engine,
             2_100,
-            &p_exit,
-            &h_exit,
+            (&p_exit, &h_exit),
             &guard,
             true,
             Some(d("99.50")),
@@ -2565,10 +2595,10 @@ mod tests {
 
         // Required oracle missing (None) -> new entry MUST block fail-closed.
         let mut req_engine = BasisCoreEngine::new(base_cfg(), constraints).unwrap();
-        let blocked = req_engine.on_books(
+        let blocked = step_books(
+            &mut req_engine,
             2_000,
-            &p_entry,
-            &h_entry,
+            (&p_entry, &h_entry),
             &guard,
             true,
             None,
@@ -2591,14 +2621,14 @@ mod tests {
             NormalizedLegBook::from_l1(2_100, 2_100, d("99.98"), d("10"), d("100.00"), d("10"))
                 .unwrap();
         assert!(matches!(
-            req_engine.on_books(
+            step_books(
+                &mut req_engine,
                 2_100,
-                &p_exit,
-                &h_exit,
+                (&p_exit, &h_exit),
                 &guard,
                 true,
                 None,
-                SessionRegime::UsRth,
+                SessionRegime::UsRth
             ),
             BasisCoreAction::ExitPairIoc { .. }
         ));
@@ -2611,14 +2641,14 @@ mod tests {
             NormalizedLegBook::from_l1(2_250, 2_250, d("100.00"), d("10"), d("100.02"), d("10"))
                 .unwrap();
         assert!(matches!(
-            req_engine.on_books(
+            step_books(
+                &mut req_engine,
                 2_250,
-                &p_adl,
-                &h_adl,
+                (&p_adl, &h_adl),
                 &guard,
                 true,
                 None,
-                SessionRegime::UsRth,
+                SessionRegime::UsRth
             ),
             BasisCoreAction::EmergencyReducePrimary {
                 reduce_only: true,
@@ -2631,14 +2661,14 @@ mod tests {
         opt_cfg.require_reference_oracle_for_entry = false;
         let mut opt_engine = BasisCoreEngine::new(opt_cfg, constraints).unwrap();
         assert!(matches!(
-            opt_engine.on_books(
+            step_books(
+                &mut opt_engine,
                 2_000,
-                &p_entry,
-                &h_entry,
+                (&p_entry, &h_entry),
                 &guard,
                 true,
                 None,
-                SessionRegime::UsRth,
+                SessionRegime::UsRth
             ),
             BasisCoreAction::EnterPairIoc { .. }
         ));
@@ -2656,10 +2686,6 @@ mod tests {
         };
         let mut engine = BasisCoreEngine::new(base_cfg(), constraints).unwrap();
         let guard = DailyLossGuard::open(None, 0.05, 1_000.0, utc_day_now()).unwrap();
-
-        // Hedge leg was ADL-shrunk (-10 -> -8 while Primary is +10 -> net +2).
-        // Under PreferReduceOnlySurvivingLeg, if Primary has insufficient liquidity (< min_order_size),
-        // engine MUST Hold rather than falling through to a non-reduce_only Hedge short!
         engine.reconcile_positions(d("10"), d("-8"), 1_000, 1_000, 1_000);
         let thin_primary =
             NormalizedLegBook::from_l1(1_050, 1_050, d("100.00"), d("0.001"), d("100.02"), d("10"))
@@ -2667,10 +2693,10 @@ mod tests {
         let deep_hedge =
             NormalizedLegBook::from_l1(1_050, 1_050, d("100.00"), d("50"), d("100.02"), d("50"))
                 .unwrap();
-        let act = engine.on_books(
+        let act = step_books(
+            &mut engine,
             1_050,
-            &thin_primary,
-            &deep_hedge,
+            (&thin_primary, &deep_hedge),
             &guard,
             true,
             Some(d("100.01")),
@@ -2742,20 +2768,18 @@ mod tests {
             },
         ];
 
-        // 1. Pre-settlement adverse carry blocks entry.
-        let blk = engine.on_books_with_context(
+        let blk = step_ctx(
+            &mut engine,
             now_ms,
-            &p_book,
-            &h_book,
+            (&p_book, &h_book),
             &guard,
-            true,
             None,
             SessionRegime::UsRth,
             BasisMarketContext {
                 funding_clock: Some(FundingClockSample {
                     next_settlement_ms: now_ms + 30_000,
                     primary_funding_bps_per_period: 3.0,
-                    hedge_funding_bps_per_period: 0.0, // +1 carry = -3.0 bps < -0.5
+                    hedge_funding_bps_per_period: 0.0,
                 }),
                 reference_oracles: Some(&good_oracles),
                 hedge_rtt_ms: Some(40.0),
@@ -2771,12 +2795,11 @@ mod tests {
 
         // 2. Single oracle / missing quorum fails closed on multi_oracle check.
         let single_oracle = &good_oracles[..1];
-        let bad_quorum = engine.on_books_with_context(
+        let bad_quorum = step_ctx(
+            &mut engine,
             now_ms,
-            &p_book,
-            &h_book,
+            (&p_book, &h_book),
             &guard,
-            true,
             None,
             SessionRegime::UsRth,
             BasisMarketContext {
@@ -2794,12 +2817,11 @@ mod tests {
         );
 
         // 3. Elevated RTT within budget scales down clip and widens slippage; >max_entry_rtt_ms pauses entry.
-        let scaled = engine.on_books_with_context(
+        let scaled = step_ctx(
+            &mut engine,
             now_ms,
-            &p_book,
-            &h_book,
+            (&p_book, &h_book),
             &guard,
-            true,
             None,
             SessionRegime::UsRth,
             BasisMarketContext {
@@ -2821,12 +2843,11 @@ mod tests {
         assert!(hedge_limit_px < d("100.10") * d("0.9992")); // widened slippage beyond base 8 bp
         engine.reconcile_positions(Decimal::ZERO, Decimal::ZERO, now_ms, now_ms, now_ms);
 
-        let paused = engine.on_books_with_context(
+        let paused = step_ctx(
+            &mut engine,
             now_ms,
-            &p_book,
-            &h_book,
+            (&p_book, &h_book),
             &guard,
-            true,
             None,
             SessionRegime::UsRth,
             BasisMarketContext {
@@ -2902,12 +2923,11 @@ mod tests {
             NormalizedLegBook::from_l1(now_ms, now_ms, d("100.10"), d("10"), d("100.12"), d("10"))
                 .unwrap();
 
-        let blocked = engine.on_books_with_context(
+        let blocked = step_ctx(
+            &mut engine,
             now_ms,
-            &entry_p,
-            &entry_h,
+            (&entry_p, &entry_h),
             &guard,
-            true,
             Some(d("100.00")),
             SessionRegime::UsRth,
             nan_funding,
@@ -2933,12 +2953,11 @@ mod tests {
         let exit_h =
             NormalizedLegBook::from_l1(now_ms, now_ms, d("99.90"), d("10"), d("99.92"), d("10"))
                 .unwrap();
-        let exit_act = engine.on_books_with_context(
+        let exit_act = step_ctx(
+            &mut engine,
             now_ms,
-            &exit_p,
-            &exit_h,
+            (&exit_p, &exit_h),
             &guard,
-            true,
             Some(d("100.00")),
             SessionRegime::UsRth,
             nan_funding,
@@ -2959,20 +2978,17 @@ mod tests {
         let guard = DailyLossGuard::open(None, 0.05, 1_000.0, 1_000).unwrap();
         let mut engine = BasisCoreEngine::new(cfg, BasisLegConstraints::default()).unwrap();
 
-        // Wide 20 bps combined book spread adds 0.5 * 20 = +10 bps hurdle above entry_bp=10 => req=20 bps.
-        // Observed edge (hb/pa - 1) = (100.12 / 100.01 - 1) = +11 bps < 20 bps -> blocked!
         let p =
             NormalizedLegBook::from_l1(10_000, 10_000, d("99.91"), d("10"), d("100.01"), d("10"))
                 .unwrap();
         let h =
             NormalizedLegBook::from_l1(10_000, 10_000, d("100.12"), d("10"), d("100.22"), d("10"))
                 .unwrap();
-        let act = engine.on_books_with_context(
+        let act = step_ctx(
+            &mut engine,
             10_000,
-            &p,
-            &h,
+            (&p, &h),
             &guard,
-            true,
             Some(d("100.05")),
             SessionRegime::OffHours,
             BasisMarketContext::default(),
@@ -3047,10 +3063,10 @@ mod tests {
         let mut engine = BasisCoreEngine::new(shared_basis_core_config(), constraints).unwrap();
         let f_entry = fixture_entry_20bp();
         let (p, h) = to_normalized_books(f_entry);
-        match engine.on_books(
+        match step_books(
+            &mut engine,
             f_entry.now_ms,
-            &p,
-            &h,
+            (&p, &h),
             &guard,
             true,
             None,
@@ -3078,10 +3094,10 @@ mod tests {
         let f_ll = fixture_leung_li_45bp();
         let (p, h) = to_normalized_books(f_ll);
         assert_eq!(
-            engine.on_books(
+            step_books(
+                &mut engine,
                 f_ll.now_ms,
-                &p,
-                &h,
+                (&p, &h),
                 &guard,
                 true,
                 None,
@@ -3098,14 +3114,14 @@ mod tests {
         let f_lad = fixture_ladder_10_5bp();
         let (p, h) = to_normalized_books(f_lad);
         assert_eq!(
-            engine.on_books(
+            step_books(
+                &mut engine,
                 f_lad.now_ms,
-                &p,
-                &h,
+                (&p, &h),
                 &guard,
                 true,
                 None,
-                SessionRegime::UsRth,
+                SessionRegime::UsRth
             ),
             BasisCoreAction::Hold {
                 reason: "below_entry_threshold"
@@ -3117,59 +3133,31 @@ mod tests {
         engine.reconcile_positions(d("2"), d("-2"), 1_000, 1_000, 1_000);
         let f_exit = fixture_exit_reversal();
         let (p, h) = to_normalized_books(f_exit);
-        assert!(matches!(
-            engine.on_books(
-                f_exit.now_ms,
-                &p,
-                &h,
-                &guard,
-                true,
-                None,
-                SessionRegime::UsRth,
-            ),
-            BasisCoreAction::ExitPairIoc {
-                direction_primary_buy: false,
-                qty,
-                timed_out: false,
-                ..
-            } if qty == d("2")
-        ));
+        assert!(
+            matches!(step_books(&mut engine, f_exit.now_ms, (&p, &h), &guard, true, None, SessionRegime::UsRth), BasisCoreAction::ExitPairIoc { direction_primary_buy: false, qty, timed_out: false, .. } if qty == d("2"))
+        );
 
         // 5. Unhedged residual (+5 primary, -2 hedge -> BasisCore reduces Primary with reduce_only=true).
         let mut engine = BasisCoreEngine::new(shared_basis_core_config(), constraints).unwrap();
         engine.reconcile_positions(d("5"), d("-2"), 9_950, 9_950, 9_950);
         let (p, h) = to_normalized_books(f_entry);
-        assert!(matches!(
-            engine.on_books(
-                f_entry.now_ms,
-                &p,
-                &h,
-                &guard,
-                true,
-                None,
-                SessionRegime::UsRth,
-            ),
-            BasisCoreAction::EmergencyReducePrimary {
-                is_buy: false,
-                qty,
-                reduce_only: true,
-                ..
-            } if qty == d("3")
-        ));
+        assert!(
+            matches!(step_books(&mut engine, f_entry.now_ms, (&p, &h), &guard, true, None, SessionRegime::UsRth), BasisCoreAction::EmergencyReducePrimary { is_buy: false, qty, reduce_only: true, .. } if qty == d("3"))
+        );
 
         // 6. Stale primary book (300 ms > 250 ms).
         let mut engine = BasisCoreEngine::new(shared_basis_core_config(), constraints).unwrap();
         let f_stale = fixture_stale_primary();
         let (p, h) = to_normalized_books(f_stale);
         assert_eq!(
-            engine.on_books(
+            step_books(
+                &mut engine,
                 f_stale.now_ms,
-                &p,
-                &h,
+                (&p, &h),
                 &guard,
                 true,
                 None,
-                SessionRegime::UsRth,
+                SessionRegime::UsRth
             ),
             BasisCoreAction::Hold {
                 reason: "stale_primary_book"
@@ -3181,14 +3169,14 @@ mod tests {
         let mut engine = BasisCoreEngine::new(shared_basis_core_config(), constraints).unwrap();
         let (p, h) = to_normalized_books(f_entry);
         assert_eq!(
-            engine.on_books(
+            step_books(
+                &mut engine,
                 f_entry.now_ms,
-                &p,
-                &h,
+                (&p, &h),
                 &halted,
                 true,
                 None,
-                SessionRegime::UsRth,
+                SessionRegime::UsRth
             ),
             BasisCoreAction::Hold {
                 reason: "daily_loss_halted"
@@ -3201,8 +3189,6 @@ mod tests {
         let mut p =
             NormalizedLegBook::from_l1(10_000, 10_000, d("99.95"), d("5"), d("100.00"), d("2.0"))
                 .unwrap();
-        // L1 ask: 2.0 @ 100.00 (vs hedge bid 100.25 => +25 bp >= 16.3 bp).
-        // L2 ask: 4.0 @ 100.12 (vs hedge bid 100.25 => +12.98 bp < 16.3 bp -> MUST STOP!).
         p.asks = vec![(d("100.00"), d("2.0")), (d("100.12"), d("4.0"))];
         let mut h =
             NormalizedLegBook::from_l1(10_000, 10_000, d("100.25"), d("3.0"), d("100.30"), d("5"))
@@ -3213,7 +3199,6 @@ mod tests {
         assert_eq!(res.matched_profitable_qty, d("2.0"));
         assert_eq!(res.scaled_qty, d("1.0"));
 
-        // Verify engine sizes EnterPairIoc to scaled_qty (1.0) even when clip_usd allows 10.0.
         let mut cfg = base_cfg();
         cfg.require_reference_oracle_for_entry = false;
         cfg.clip_usd = 1_000.0;
@@ -3226,7 +3211,15 @@ mod tests {
         cfg.hedge_exit_fee_bps = 0.90;
         let guard = DailyLossGuard::open(None, 0.05, 5_000.0, 100).unwrap();
         let mut engine = BasisCoreEngine::new(cfg, BasisLegConstraints::default()).unwrap();
-        match engine.on_books(10_000, &p, &h, &guard, true, None, SessionRegime::UsRth) {
+        match step_books(
+            &mut engine,
+            10_000,
+            (&p, &h),
+            &guard,
+            true,
+            None,
+            SessionRegime::UsRth,
+        ) {
             BasisCoreAction::EnterPairIoc {
                 qty, req_edge_bp, ..
             } => {
@@ -3323,10 +3316,10 @@ mod tests {
             NormalizedLegBook::from_l1(10_000, 10_000, d("100.09"), d("10"), d("100.11"), d("10"))
                 .unwrap();
         assert_eq!(
-            engine.on_books(
+            step_books(
+                &mut engine,
                 10_000,
-                &p_ok,
-                &h_9bp,
+                (&p_ok, &h_9bp),
                 &guard,
                 true,
                 None,
@@ -3337,10 +3330,10 @@ mod tests {
             }
         );
         assert_eq!(
-            engine.on_books(
+            step_books(
+                &mut engine,
                 10_000,
-                &p_ok,
-                &h_9bp,
+                (&p_ok, &h_9bp),
                 &guard,
                 true,
                 None,
@@ -3357,10 +3350,10 @@ mod tests {
             NormalizedLegBook::from_l1(10_250, 10_250, d("100.09"), d("10"), d("100.11"), d("10"))
                 .unwrap();
         assert!(matches!(
-            engine.on_books(
+            step_books(
+                &mut engine,
                 10_250,
-                &p_ok_2,
-                &h_9bp_2,
+                (&p_ok_2, &h_9bp_2),
                 &guard,
                 true,
                 None,
@@ -3370,31 +3363,18 @@ mod tests {
         ));
 
         // 2. While holding paired inventory, Priority 1 exit is NEVER blocked by entry toxicity guard!
-        // Book age 200ms > entry-only max_entry_primary_age_ms (150ms), spread 15bp > 12bp, and huge jump.
         engine.reconcile_positions(d("1.0"), d("-1.0"), 10_250, 10_250, 10_250);
-        let p_exit_stale = NormalizedLegBook::from_l1(
-            10_300,
-            10_300,
-            d("100.20"),
-            d("10"),
-            d("100.35"), // wide spread > 12 bp & age 200ms > 150ms (still <= hard 250ms book ceiling)
-            d("10"),
-        )
-        .unwrap();
-        let h_exit_jump = NormalizedLegBook::from_l1(
-            10_300,
-            10_300,
-            d("99.80"),
-            d("10"),
-            d("99.85"),
-            d("10"), // huge jump from 100.10
-        )
-        .unwrap();
+        let p_exit_stale =
+            NormalizedLegBook::from_l1(10_300, 10_300, d("100.20"), d("10"), d("100.35"), d("10"))
+                .unwrap();
+        let h_exit_jump =
+            NormalizedLegBook::from_l1(10_300, 10_300, d("99.80"), d("10"), d("99.85"), d("10"))
+                .unwrap();
         assert!(matches!(
-            engine.on_books(
+            step_books(
+                &mut engine,
                 10_500,
-                &p_exit_stale,
-                &h_exit_jump,
+                (&p_exit_stale, &h_exit_jump),
                 &guard,
                 true,
                 None,
@@ -3412,10 +3392,10 @@ mod tests {
             NormalizedLegBook::from_l1(11_550, 11_550, d("100.20"), d("10"), d("100.22"), d("10"))
                 .unwrap();
         assert_eq!(
-            engine.on_books(
+            step_books(
+                &mut engine,
                 11_600,
-                &p_stale_entry,
-                &h_fresh,
+                (&p_stale_entry, &h_fresh),
                 &guard,
                 true,
                 None,
@@ -3426,20 +3406,14 @@ mod tests {
             }
         );
 
-        let p_wide = NormalizedLegBook::from_l1(
-            11_600,
-            11_600,
-            d("99.80"),
-            d("10"),
-            d("100.00"),
-            d("10"), // 20 bp primary spread
-        )
-        .unwrap();
+        let p_wide =
+            NormalizedLegBook::from_l1(11_600, 11_600, d("99.80"), d("10"), d("100.00"), d("10"))
+                .unwrap();
         assert_eq!(
-            engine.on_books(
+            step_books(
+                &mut engine,
                 11_600,
-                &p_wide,
-                &h_fresh,
+                (&p_wide, &h_fresh),
                 &guard,
                 true,
                 None,
@@ -3450,7 +3424,6 @@ mod tests {
             }
         );
 
-        // Hedge jumped +20 bp between 11_550 and 11_600 within jump_window_ms=3000 -> blocked!
         let p_clean =
             NormalizedLegBook::from_l1(11_700, 11_700, d("100.18"), d("10"), d("100.20"), d("10"))
                 .unwrap();
@@ -3458,10 +3431,10 @@ mod tests {
             NormalizedLegBook::from_l1(11_700, 11_700, d("100.40"), d("10"), d("100.42"), d("10"))
                 .unwrap();
         assert_eq!(
-            engine.on_books(
+            step_books(
+                &mut engine,
                 11_700,
-                &p_clean,
-                &h_jumped,
+                (&p_clean, &h_jumped),
                 &guard,
                 true,
                 None,

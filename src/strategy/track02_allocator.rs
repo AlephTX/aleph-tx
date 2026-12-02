@@ -417,6 +417,65 @@ impl FundingCarryExitDecision {
     }
 }
 
+/// Composite optional Track 02 extensions wired behind explicit opt-in configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Track02ExtensionsConfig {
+    pub l2_depth_clip: Option<L2DepthClipConfig>,
+    pub hybrid_hedge: Option<HybridHedgePlanner>,
+    pub hybrid_max_passive_wait_ms: u64,
+    pub funding_carry_exit: Option<FundingCarryExitConfig>,
+    pub funding_periods_per_day: f64,
+}
+
+impl Default for Track02ExtensionsConfig {
+    fn default() -> Self {
+        Self {
+            l2_depth_clip: None,
+            hybrid_hedge: None,
+            hybrid_max_passive_wait_ms: 500,
+            funding_carry_exit: None,
+            funding_periods_per_day: 24.0,
+        }
+    }
+}
+
+/// Conservative paired child clip notional cap across both execution legs.
+#[must_use]
+pub fn cap_paired_clip_notional(
+    cfg: L2DepthClipConfig,
+    desired_notional_usd: f64,
+    leg1_levels: &[DepthLevel],
+    leg2_levels: &[DepthLevel],
+) -> f64 {
+    let sizer = L2DepthClipSizer::new(cfg);
+    sizer
+        .cap_clip_notional(desired_notional_usd, leg1_levels)
+        .min(sizer.cap_clip_notional(desired_notional_usd, leg2_levels))
+}
+
+/// Evaluate [`FundingCarryExitDecision`] for an open Track 02 pair using period carry and holding age.
+#[must_use]
+pub fn evaluate_track02_carry_exit(
+    ext: &Track02ExtensionsConfig,
+    carry_bps_per_period: f64,
+    remaining_convergence_bps: f64,
+    held_ms: u64,
+) -> Option<FundingCarryExitDecision> {
+    let carry_cfg = ext.funding_carry_exit?;
+    let periods = if ext.funding_periods_per_day.is_finite() && ext.funding_periods_per_day > 0.0 {
+        ext.funding_periods_per_day
+    } else {
+        24.0
+    };
+    Some(FundingCarryExitDecision::evaluate(
+        carry_cfg,
+        carry_bps_per_period * periods,
+        remaining_convergence_bps,
+        held_ms as f64 / 3_600_000.0,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

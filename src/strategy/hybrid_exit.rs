@@ -390,9 +390,7 @@ impl HybridExitController {
             return Ok(self.early_hazard_hedge_lock(
                 is_buy,
                 abs_inv,
-                input.bid_touch,
-                input.ask_touch,
-                input.tick_size,
+                &input,
                 signed_unrealized_bps,
                 adverse_momentum_bps,
             ));
@@ -424,9 +422,7 @@ impl HybridExitController {
                     return Ok(self.early_hazard_hedge_lock(
                         is_buy,
                         abs_inv,
-                        input.bid_touch,
-                        input.ask_touch,
-                        input.tick_size,
+                        &input,
                         signed_unrealized_bps,
                         adverse_momentum_bps,
                     ));
@@ -512,28 +508,25 @@ impl HybridExitController {
         Ok(ExitDirective::PassiveReduce(slot))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn early_hazard_hedge_lock(
         &self,
         is_buy: bool,
         qty: f64,
-        bid_touch: f64,
-        ask_touch: f64,
-        tick_size: f64,
+        input: &ExitEvalInput,
         unrealized_pnl_bps: f64,
         momentum_3s_bps: f64,
     ) -> ExitDirective {
         let slip = self.config.hedge_ioc_slippage_bps / 10_000.0;
         let raw_limit = if is_buy {
-            ask_touch * (1.0 + slip)
+            input.ask_touch * (1.0 + slip)
         } else {
-            bid_touch * (1.0 - slip)
+            input.bid_touch * (1.0 - slip)
         };
         ExitDirective::EarlyHazardHedgeLock {
             reduce_only: true,
             hedge_is_buy: is_buy,
             qty,
-            limit_price: quantize_price(raw_limit, tick_size, is_buy),
+            limit_price: quantize_price(raw_limit, input.tick_size, is_buy),
             unrealized_pnl_bps,
             momentum_3s_bps,
         }

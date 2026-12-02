@@ -17,7 +17,7 @@
 //!
 //! Replay one failing sequence with `MAKER_OMS_DIFF_SEED=<seed> cargo test ... differential`.
 
-use super::legacy_maker_oms::LegacyArcusMakerOms;
+use super::legacy_maker_oms::{LegacyArcusMakerOms, LegacyPlaceSubmit};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -945,8 +945,15 @@ impl Harness {
             OrderSide::Sell
         };
         self.count("submit", format!("seq={seq} qty={qty} px={price} {side:?}"));
-        self.legacy
-            .on_place_submit(seq, side, cid.clone(), cid.clone(), price, qty, self.now_ms);
+        self.legacy.on_place_submit(LegacyPlaceSubmit {
+            order_seq: seq,
+            side,
+            client_id: cid.clone(),
+            intent_id: cid.clone(),
+            price,
+            qty,
+            now_ms: self.now_ms,
+        });
         self.new
             .on_place_submit(seq, side, cid.clone(), cid.clone(), price, qty, self.now_ms);
         self.orders.push(GenOrder {
@@ -1422,29 +1429,39 @@ fn f64_boundary_conversion_recovers_venue_decimals_and_rejects_non_finite() {
 /// sub-tolerance remainder that the `f64` tracker rounds to zero. The new tracker keeps the
 /// slot until venue terminal evidence covers it (a stricter difference the random sequences
 /// never produce, because their fills are lot multiples).
+fn submit_both(
+    legacy: &mut LegacyArcusMakerOms,
+    new: &mut ArcusMakerOms,
+    order_seq: u64,
+    side: OrderSide,
+    cid: &str,
+) {
+    legacy.on_place_submit(LegacyPlaceSubmit {
+        order_seq,
+        side,
+        client_id: cid.to_owned(),
+        intent_id: cid.to_owned(),
+        price: 100.0,
+        qty: 1.0,
+        now_ms: 1_000,
+    });
+    new.on_place_submit(
+        order_seq,
+        side,
+        cid.to_owned(),
+        cid.to_owned(),
+        100.0,
+        1.0,
+        1_000,
+    );
+}
+
 #[test]
 fn dust_remainder_is_held_until_venue_terminal_covers_it() {
     let mut legacy = LegacyArcusMakerOms::new();
     let mut new = ArcusMakerOms::new();
     let cid = format_arcus_client_id(1, 3).unwrap();
-    legacy.on_place_submit(
-        3,
-        OrderSide::Buy,
-        cid.clone(),
-        cid.clone(),
-        100.0,
-        1.0,
-        1_000,
-    );
-    new.on_place_submit(
-        3,
-        OrderSide::Buy,
-        cid.clone(),
-        cid.clone(),
-        100.0,
-        1.0,
-        1_000,
-    );
+    submit_both(&mut legacy, &mut new, 3, OrderSide::Buy, &cid);
     let third = 1.0 / 3.0;
     for i in 0..2 {
         let key = format!("15:ord-3:t{i}");
@@ -1478,24 +1495,7 @@ fn terminal_without_fill_total_is_held_until_a_lookup_reports_it() {
     let mut legacy = LegacyArcusMakerOms::new();
     let mut new = ArcusMakerOms::new();
     let cid = format_arcus_client_id(1, 4).unwrap();
-    legacy.on_place_submit(
-        4,
-        OrderSide::Sell,
-        cid.clone(),
-        cid.clone(),
-        100.0,
-        1.0,
-        1_000,
-    );
-    new.on_place_submit(
-        4,
-        OrderSide::Sell,
-        cid.clone(),
-        cid.clone(),
-        100.0,
-        1.0,
-        1_000,
-    );
+    submit_both(&mut legacy, &mut new, 4, OrderSide::Sell, &cid);
     legacy.on_place_receipt(4, 200, Some("ord-4".to_owned()), "OPEN");
     new.on_place_receipt(4, 200, Some("ord-4".to_owned()), "OPEN");
 

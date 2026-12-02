@@ -1454,57 +1454,40 @@ impl ArcusXyzBasisEngine {
         daily_loss: &DailyLossGuard,
         cancel_lease_ok: bool,
     ) -> BasisAction {
-        self.on_books_with_regime(
+        self.on_books_with_regime(ArcusXyzBooksInput {
             now_ms,
             arc,
             xyz,
             xyz_rx_ms,
             daily_loss,
             cancel_lease_ok,
-            session_regime_at(now_ms),
-        )
+            reference_oracle_px: None,
+            regime: session_regime_at(now_ms),
+        })
     }
 
     /// Evaluate cross-venue snapshots under an explicit market session regime
     /// via the unified [`BasisCoreEngine`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn on_books_with_regime(
+    pub fn on_books_with_regime(&mut self, inp: ArcusXyzBooksInput<'_>) -> BasisAction {
+        self.on_books_with_context(inp, BasisMarketContext::default())
+    }
+
+    /// Full context evaluation delegating directly to [`BasisCoreEngine::on_books_with_context`].
+    pub fn on_books_with_context(
         &mut self,
-        now_ms: u64,
-        arc: &ArcusBookSnapshot,
-        xyz: &ValidatedBook,
-        xyz_rx_ms: u64,
-        daily_loss: &DailyLossGuard,
-        cancel_lease_ok: bool,
-        regime: SessionRegime,
+        inp: ArcusXyzBooksInput<'_>,
+        ctx: BasisMarketContext<'_>,
     ) -> BasisAction {
-        self.on_books_with_context(
+        let ArcusXyzBooksInput {
             now_ms,
             arc,
             xyz,
             xyz_rx_ms,
             daily_loss,
             cancel_lease_ok,
-            None,
+            reference_oracle_px,
             regime,
-            BasisMarketContext::default(),
-        )
-    }
-
-    /// Full context evaluation delegating directly to [`BasisCoreEngine::on_books_with_context`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn on_books_with_context(
-        &mut self,
-        now_ms: u64,
-        arc: &ArcusBookSnapshot,
-        xyz: &ValidatedBook,
-        xyz_rx_ms: u64,
-        daily_loss: &DailyLossGuard,
-        cancel_lease_ok: bool,
-        reference_oracle_px: Option<Decimal>,
-        regime: SessionRegime,
-        ctx: BasisMarketContext<'_>,
-    ) -> BasisAction {
+        } = inp;
         let (p_book, h_book) = to_normalized_pair(arc, xyz, xyz_rx_ms);
         let p_mid = (p_book.bid_px + p_book.ask_px) / Decimal::TWO;
         let h_mid = (h_book.bid_px + h_book.ask_px) / Decimal::TWO;
@@ -1600,13 +1583,15 @@ impl ArcusXyzBasisEngine {
 
         let effective_lease_ok = cancel_lease_ok && wp3_open_block.is_none();
         let core_action = self.core.on_books_with_context(
-            now_ms,
-            &p_book,
-            &h_book,
-            daily_loss,
-            effective_lease_ok,
-            reference_oracle_px,
-            regime,
+            crate::strategy::basis_core::BasisCoreBooksInput {
+                now_ms,
+                primary: &p_book,
+                hedge: &h_book,
+                daily_loss,
+                primary_lease_ok: effective_lease_ok,
+                reference_oracle_px,
+                regime,
+            },
             ctx,
         );
         self.sync_counters();
@@ -1672,14 +1657,17 @@ impl ArcusXyzBasisEngine {
                         h_book.ask_px
                     };
                     if let Some(sol) = crate::strategy::lots::binary_search_protective_close_limit(
-                        direction_primary_buy,
-                        qty,
-                        self.constraints.arcus_step_size,
-                        Decimal::new(1, 6),
-                        hedge_touch,
-                        levels,
-                        self.config.arcus_exit_fee_bps + self.config.hl_exit_fee_bps,
-                        self.config.min_protective_close_margin_bps,
+                        crate::strategy::lots::ProtectiveCloseSearchInput {
+                            primary_is_buy_to_close: direction_primary_buy,
+                            target_qty: qty,
+                            step_size: self.constraints.arcus_step_size,
+                            tick_size: Decimal::new(1, 6),
+                            hedge_leg_px: hedge_touch,
+                            primary_l2_levels: levels,
+                            roundtrip_fee_bps: self.config.arcus_exit_fee_bps
+                                + self.config.hl_exit_fee_bps,
+                            min_preserved_margin_bps: self.config.min_protective_close_margin_bps,
+                        },
                     ) {
                         qty = qty.min(sol.executable_qty);
                         primary_limit_px = if direction_primary_buy {
@@ -1971,34 +1959,56 @@ pub fn evaluate_arcus_xyz_topology_check(
     )
 }
 
+/// Input for [`ArcusXyzBasisEngine::on_books_with_regime`] and [`ArcusXyzBasisEngine::on_books_with_context`].
+#[derive(Clone, Copy)]
+pub struct ArcusXyzBooksInput<'a> {
+    pub now_ms: u64,
+    pub arc: &'a ArcusBookSnapshot,
+    pub xyz: &'a ValidatedBook,
+    pub xyz_rx_ms: u64,
+    pub daily_loss: &'a DailyLossGuard,
+    pub cancel_lease_ok: bool,
+    pub reference_oracle_px: Option<Decimal>,
+    pub regime: SessionRegime,
+}
+
+/// Snapshot input for [`evaluate_arcus_xyz_cross_stablecoin_tail_risk`].
+#[derive(Debug, Clone, Copy)]
+pub struct CrossStablecoinTailRiskInput<'a> {
+    pub arc_cap: &'a VenueExecutionCapability,
+    pub hl_cap: &'a VenueExecutionCapability,
+    pub dual_taker_required: bool,
+    pub now_ms: u64,
+    pub arc_equity_usd: f64,
+    pub arc_margin_used_usd: f64,
+    pub hl_equity_usd: f64,
+    pub hl_margin_used_usd: f64,
+    pub hl_liq_distance_bps: Option<f64>,
+    pub pegs: &'a [StablecoinPegSample],
+    pub tail_risk: &'a TailRiskConfig,
+}
+
 /// Evaluates Arcus (`USDG`) <-> Hyperliquid (`USDC`) topology and cross-stablecoin
 /// depeg tail risk from live venue snapshots and multi-source peg observations.
-#[allow(clippy::too_many_arguments)]
 pub fn evaluate_arcus_xyz_cross_stablecoin_tail_risk(
-    arc_cap: &VenueExecutionCapability,
-    hl_cap: &VenueExecutionCapability,
-    dual_taker_required: bool,
-    now_ms: u64,
-    arc_equity_usd: f64,
-    arc_margin_used_usd: f64,
-    hl_equity_usd: f64,
-    hl_margin_used_usd: f64,
-    hl_liq_distance_bps: Option<f64>,
-    pegs: &[StablecoinPegSample],
-    tail_risk: &TailRiskConfig,
+    inp: CrossStablecoinTailRiskInput<'_>,
 ) -> Result<CrossStablecoinTopologyEvaluation> {
     let venues = [
-        arcus_margin_snapshot(arc_equity_usd, arc_margin_used_usd, None),
-        hl_margin_snapshot(hl_equity_usd, hl_margin_used_usd, hl_liq_distance_bps),
+        arcus_margin_snapshot(inp.arc_equity_usd, inp.arc_margin_used_usd, None),
+        hl_margin_snapshot(
+            inp.hl_equity_usd,
+            inp.hl_margin_used_usd,
+            inp.hl_liq_distance_bps,
+        ),
     ];
-    let policy = arcus_xyz_cross_stablecoin_policy(tail_risk.clone());
+    let policy = arcus_xyz_cross_stablecoin_policy(inp.tail_risk.clone());
     select_execution_topology_with_policy(
-        arc_cap,
-        hl_cap,
-        dual_taker_required,
-        now_ms,
+        inp.arc_cap,
+        inp.hl_cap,
+        inp.dual_taker_required,
+        inp.now_ms,
         &venues,
-        pegs,
+        inp.pegs,
         &policy,
     )
 }
@@ -5589,15 +5599,15 @@ mod tests {
         .unwrap();
 
         let arc_act = arc_eng.on_books(10_000, &a, &x, 10_000, &guard, true);
-        let core_act = core_eng.on_books(
-            10_000,
-            &p_norm,
-            &h_norm,
-            &guard,
-            true,
-            None,
-            session_regime_at(10_000),
-        );
+        let core_act = core_eng.on_books(crate::strategy::basis_core::BasisCoreBooksInput {
+            now_ms: 10_000,
+            primary: &p_norm,
+            hedge: &h_norm,
+            daily_loss: &guard,
+            primary_lease_ok: true,
+            reference_oracle_px: None,
+            regime: session_regime_at(10_000),
+        });
         match (arc_act, core_act) {
             (
                 BasisAction::EnterPairIoc {
@@ -5931,20 +5941,21 @@ daily_loss_state_path = "state/d.json"
                 available_at_ms: now_ms - 100,
             },
         ];
-        let depeg_eval = evaluate_arcus_xyz_cross_stablecoin_tail_risk(
-            arc_cap,
-            hl_cap,
-            true,
-            now_ms,
-            1_000.0,
-            100.0,
-            1_000.0,
-            100.0,
-            None,
-            &depeg_pegs,
-            &cfg,
-        )
-        .unwrap();
+        let depeg_eval =
+            evaluate_arcus_xyz_cross_stablecoin_tail_risk(CrossStablecoinTailRiskInput {
+                arc_cap,
+                hl_cap,
+                dual_taker_required: true,
+                now_ms,
+                arc_equity_usd: 1_000.0,
+                arc_margin_used_usd: 100.0,
+                hl_equity_usd: 1_000.0,
+                hl_margin_used_usd: 100.0,
+                hl_liq_distance_bps: None,
+                pegs: &depeg_pegs,
+                tail_risk: &cfg,
+            })
+            .unwrap();
         assert_eq!(depeg_eval.action, TailRiskAction::ReduceOnly);
         assert!(!depeg_eval.allows_new_entry());
         assert!(
@@ -6079,7 +6090,6 @@ daily_loss_state_path = "state/d.json"
             SequentialLeg2Decision::SkipHedgeZeroFirstFill
         );
 
-        // 2. Partial/full Leg 1 fill within recovery window & P&L bound dispatches bounded HL hedge.
         match plan_sequential_leg2(&cfg, &leg_plan, d("0.75"), d("100.00"), &arc, &xyz, 15) {
             SequentialLeg2Decision::DispatchBoundedHedge {
                 hedge_venue,
@@ -6088,26 +6098,16 @@ daily_loss_state_path = "state/d.json"
                 hedge_limit_px,
                 projected_net_bps,
             } => {
-                assert_eq!(hedge_venue, BasisVenue::Hyperliquid);
-                assert!(!hedge_is_buy);
-                assert_eq!(qty, d("0.75"));
-                assert!(hedge_limit_px > d("100.00"));
-                assert!(projected_net_bps > 10.0);
+                assert!(
+                    hedge_venue == BasisVenue::Hyperliquid && !hedge_is_buy && qty == d("0.75")
+                );
+                assert!(hedge_limit_px > d("100.00") && projected_net_bps > 10.0);
             }
             other => panic!("expected DispatchBoundedHedge, got {other:?}"),
         }
 
-        // 3. Adverse move on Arcus (100.00 -> 99.85 = -15 bp >= 8 bp abort threshold) flattens Leg 1.
-        let arc_adverse = arc_book(10_050, "99.85", "99.86", "5");
-        match plan_sequential_leg2(
-            &cfg,
-            &leg_plan,
-            d("0.75"),
-            d("100.00"),
-            &arc_adverse,
-            &xyz,
-            50,
-        ) {
+        let arc_adv = arc_book(10_050, "99.85", "99.86", "5");
+        match plan_sequential_leg2(&cfg, &leg_plan, d("0.75"), d("100.00"), &arc_adv, &xyz, 50) {
             SequentialLeg2Decision::AbortAndFlattenLeg1 {
                 flatten_venue,
                 flatten_is_buy,
@@ -6117,11 +6117,8 @@ daily_loss_state_path = "state/d.json"
                 reason,
                 ..
             } => {
-                assert_eq!(flatten_venue, BasisVenue::Arcus);
-                assert!(!flatten_is_buy);
-                assert_eq!(qty, d("0.75"));
-                assert!(flatten_limit_px < d("99.85"));
-                assert!(adverse_move_bps >= 8.0);
+                assert!(flatten_venue == BasisVenue::Arcus && !flatten_is_buy && qty == d("0.75"));
+                assert!(flatten_limit_px < d("99.85") && adverse_move_bps >= 8.0);
                 assert_eq!(reason, "first_leg_adverse_move_exceeded");
             }
             other => panic!("expected AbortAndFlattenLeg1, got {other:?}"),
@@ -6158,25 +6155,34 @@ daily_loss_state_path = "state/d.json"
         };
         let mut rec = ImplementationShortfallRecord::compute(&input);
         assert_eq!(rec.components.len(), 6);
-        assert_eq!(rec.components[0].kind, IsComponentKind::SignalToArrival);
-        assert_eq!(rec.components[1].kind, IsComponentKind::Leg1Slip);
-        assert_eq!(rec.components[2].kind, IsComponentKind::Leg2HedgeSlip);
-        assert_eq!(rec.components[3].kind, IsComponentKind::OrphanUnwindCost);
-        assert_eq!(rec.components[4].kind, IsComponentKind::ExplicitFees);
-        assert_eq!(rec.components[5].kind, IsComponentKind::FundingNet);
-
-        assert!((rec.signal_to_arrival_bps - 3.0).abs() < 1e-6);
-        assert!((rec.leg1_slip_bps - 1.0).abs() < 1e-6);
-        assert!((rec.leg2_hedge_slip_bps - 1.5).abs() < 1e-6);
-        assert!((rec.orphan_unwind_cost_bps - 2.5).abs() < 1e-6);
-        assert!(rec.explicit_fees_bps > 2.0);
-        assert!((rec.funding_net_bps - (-1.0)).abs() < 1e-6);
-
-        let sum_bps: f64 = rec.components.iter().map(|c| c.bps).sum();
-        let sum_usd: f64 = rec.components.iter().map(|c| c.usd).sum();
-        assert!((rec.total_shortfall_bps - sum_bps).abs() < 1e-9);
-        assert!((rec.total_shortfall_usd - sum_usd).abs() < 1e-9);
-
+        let kinds = [
+            IsComponentKind::SignalToArrival,
+            IsComponentKind::Leg1Slip,
+            IsComponentKind::Leg2HedgeSlip,
+            IsComponentKind::OrphanUnwindCost,
+            IsComponentKind::ExplicitFees,
+            IsComponentKind::FundingNet,
+        ];
+        for (idx, kind) in kinds.into_iter().enumerate() {
+            assert_eq!(rec.components[idx].kind, kind);
+        }
+        assert!(
+            (rec.signal_to_arrival_bps - 3.0).abs() < 1e-6
+                && (rec.leg1_slip_bps - 1.0).abs() < 1e-6
+        );
+        assert!(
+            (rec.leg2_hedge_slip_bps - 1.5).abs() < 1e-6
+                && (rec.orphan_unwind_cost_bps - 2.5).abs() < 1e-6
+        );
+        assert!(rec.explicit_fees_bps > 2.0 && (rec.funding_net_bps + 1.0).abs() < 1e-6);
+        let (sb, su) = rec
+            .components
+            .iter()
+            .fold((0.0, 0.0), |(a, b), c| (a + c.bps, b + c.usd));
+        assert!(
+            (rec.total_shortfall_bps - sb).abs() < 1e-9
+                && (rec.total_shortfall_usd - su).abs() < 1e-9
+        );
         let m100 = rec
             .record_markout(
                 100,
@@ -6187,9 +6193,9 @@ daily_loss_state_path = "state/d.json"
                 d("100.12"),
             )
             .unwrap();
-        assert!(m100 > 9.0);
-        assert_eq!(rec.markout_100ms_bps, Some(m100));
-        assert!(rec.markout_500ms_bps.is_none());
+        assert!(
+            m100 > 9.0 && rec.markout_100ms_bps == Some(m100) && rec.markout_500ms_bps.is_none()
+        );
     }
 
     #[test]
@@ -6197,41 +6203,34 @@ daily_loss_state_path = "state/d.json"
         let dir = std::env::temp_dir().join(format!("aleph-basis-w2j-{}", uuid::Uuid::new_v4()));
         let path = dir.join("journal.ndjson");
         let j1 = BasisJournal::open_and_check_restart(path.clone()).unwrap();
-        assert_eq!(j1.session_epoch(), 1);
-        assert!(j1.next_arcus_client_order_id().is_err());
-
-        j1.append(&BasisJournalEvent::SessionStart {
+        assert!(j1.session_epoch() == 1 && j1.next_arcus_client_order_id().is_err());
+        let start = BasisJournalEvent::SessionStart {
             network: "testnet".into(),
             arcus_symbol: "ANT-USD".into(),
             hl_coin: "xyz:ANT".into(),
             dry_run: true,
             journal_ms: 1_000,
-        })
-        .unwrap();
+        };
+        j1.append(&start).unwrap();
         let cid1 = j1.next_arcus_client_order_id().unwrap();
         let cid2 = j1.next_arcus_client_order_id().unwrap();
-        assert_ne!(cid1.as_str(), cid2.as_str());
-        assert!(cid1.as_str().starts_with("a-0001-"));
-        assert_eq!(cid1.as_str().len(), 19);
-
-        // Unpaired SessionStart blocks restart even with zero intents.
+        assert!(cid1 != cid2 && cid1.as_str().starts_with("a-0001-") && cid1.as_str().len() == 19);
         assert!(BasisJournal::check_clean_restart(&path).is_err());
         drop(j1);
         assert!(BasisJournal::open_and_check_restart(path.clone()).is_err());
-
-        BasisJournal::record_reconciled_recovery(
-            &path,
-            &ReconciledRecovery {
-                recovered_epoch: 1,
-                resolved_client_ids: vec![],
-                venues: vec!["arcus".into(), "hyperliquid".into()],
-                evidence: "flat and no open orders".into(),
-            },
-            JournalNs(2_000_000_000),
-        )
-        .unwrap();
-        let j2 = BasisJournal::open_and_check_restart(path.clone()).unwrap();
-        assert_eq!(j2.session_epoch(), 2);
+        let rec_ev = ReconciledRecovery {
+            recovered_epoch: 1,
+            resolved_client_ids: vec![],
+            venues: vec!["arcus".into(), "hyperliquid".into()],
+            evidence: "flat and no open orders".into(),
+        };
+        BasisJournal::record_reconciled_recovery(&path, &rec_ev, JournalNs(2_000_000_000)).unwrap();
+        assert_eq!(
+            BasisJournal::open_and_check_restart(path)
+                .unwrap()
+                .session_epoch(),
+            2
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

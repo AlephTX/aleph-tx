@@ -706,20 +706,34 @@ impl CrossSectionalEngine {
     }
 }
 
+/// Input parameters for [`plan_leg_order`].
+#[derive(Debug, Clone, Copy)]
+pub struct LegOrderPlanInput<'a> {
+    pub target_base: f64,
+    pub confirmed_position_base: f64,
+    pub bid_touch: f64,
+    pub ask_touch: f64,
+    pub tick_size: f64,
+    pub step_size: f64,
+    pub min_notional_usd: f64,
+    pub elapsed_chase_ms: u64,
+    pub config: &'a CrossSectionalConfig,
+}
+
 /// Generates one venue-agnostic `PostOnlyPeg` or bounded `ProtectedIoc` action
 /// from a target position and confirmed venue inventory (`S4-3`).
-#[allow(clippy::too_many_arguments)]
-pub fn plan_leg_order(
-    target_base: f64,
-    confirmed_position_base: f64,
-    bid_touch: f64,
-    ask_touch: f64,
-    tick_size: f64,
-    step_size: f64,
-    min_notional_usd: f64,
-    elapsed_chase_ms: u64,
-    config: &CrossSectionalConfig,
-) -> LegAction {
+pub fn plan_leg_order(inp: LegOrderPlanInput<'_>) -> LegAction {
+    let LegOrderPlanInput {
+        target_base,
+        confirmed_position_base,
+        bid_touch,
+        ask_touch,
+        tick_size,
+        step_size,
+        min_notional_usd,
+        elapsed_chase_ms,
+        config,
+    } = inp;
     if ![
         target_base,
         confirmed_position_base,
@@ -1005,52 +1019,43 @@ mod tests {
     #[test]
     fn pegged_leg_planner_emits_post_only_then_ioc_or_expiry_and_reduce_only() {
         let mut c = cfg();
-        // Opening buy during maker window uses PostOnly touch peg, reduce_only = false.
-        let open_act = plan_leg_order(0.05, 0.0, 1000.0, 1000.5, 0.1, 0.01, 10.0, 5_000, &c);
-        assert_eq!(
-            open_act,
-            LegAction::PostOnlyPeg {
-                params: OrderParams {
-                    side: Side::Buy,
-                    size: 0.05,
-                    price: 1000.0,
-                    order_type: OrderType::PostOnly,
-                    reduce_only: false,
-                }
-            }
-        );
-        // Reducing sell sets reduce_only = true automatically.
-        let close_act = plan_leg_order(0.0, 0.05, 1000.0, 1000.5, 0.1, 0.01, 10.0, 0, &c);
-        assert_eq!(
-            close_act,
-            LegAction::PostOnlyPeg {
-                params: OrderParams {
-                    side: Side::Sell,
-                    size: 0.05,
-                    price: 1000.5,
-                    order_type: OrderType::PostOnly,
-                    reduce_only: true,
-                }
-            }
-        );
-        // After chase window expires with 3 bps IOC slippage cap, emits bounded IOC.
-        let ioc_act = plan_leg_order(0.05, 0.0, 1000.0, 1000.5, 0.1, 0.01, 10.0, 30_000, &c);
-        match ioc_act {
-            LegAction::ProtectedIoc { params } => {
-                assert_eq!(params.side, Side::Buy);
-                assert!((params.size - 0.05).abs() < 1e-9);
-                assert!((params.price - 1000.8).abs() < 1e-9);
-                assert_eq!(params.order_type, OrderType::Ioc);
-                assert!(!params.reduce_only);
+        let chk = |tgt: f64, pos: f64, elapsed: u64, cfg_ref: &CrossSectionalConfig| {
+            plan_leg_order(LegOrderPlanInput {
+                target_base: tgt,
+                confirmed_position_base: pos,
+                bid_touch: 1000.0,
+                ask_touch: 1000.5,
+                tick_size: 0.1,
+                step_size: 0.01,
+                min_notional_usd: 10.0,
+                elapsed_chase_ms: elapsed,
+                config: cfg_ref,
+            })
+        };
+        let mk_op = |side, price, reduce_only| LegAction::PostOnlyPeg {
+            params: OrderParams {
+                side,
+                size: 0.05,
+                price,
+                order_type: OrderType::PostOnly,
+                reduce_only,
+            },
+        };
+        assert_eq!(chk(0.05, 0.0, 5_000, &c), mk_op(Side::Buy, 1000.0, false));
+        assert_eq!(chk(0.0, 0.05, 0, &c), mk_op(Side::Sell, 1000.5, true));
+        match chk(0.05, 0.0, 30_000, &c) {
+            LegAction::ProtectedIoc { params: p } => {
+                assert!(
+                    p.side == Side::Buy
+                        && (p.size - 0.05).abs() < 1e-9
+                        && (p.price - 1000.8).abs() < 1e-9
+                );
+                assert!(p.order_type == OrderType::Ioc && !p.reduce_only);
             }
             other => panic!("expected ProtectedIoc, got {other:?}"),
         }
-        // Without IOC fallback, cancels residual without crossing spread.
         c.ioc_fallback_max_slippage_bps = None;
-        assert_eq!(
-            plan_leg_order(0.05, 0.0, 1000.0, 1000.5, 0.1, 0.01, 10.0, 30_000, &c),
-            LegAction::ExpireUnfilled
-        );
+        assert_eq!(chk(0.05, 0.0, 30_000, &c), LegAction::ExpireUnfilled);
     }
 
     #[test]
@@ -1352,47 +1357,40 @@ mod tests {
 
         let targets = engine.compute_targets(now, &[]).unwrap().to_vec();
         assert_eq!(targets.len(), 24);
-        assert_eq!(
+        let tgt = |id: u16| {
             targets
                 .iter()
-                .find(|t| t.symbol_id == 1001)
+                .find(|t| t.symbol_id == id)
                 .unwrap()
-                .target_notional_usd,
-            50.0
-        );
+                .target_notional_usd
+        };
+        assert_eq!(tgt(1001), 50.0);
+        assert_eq!(tgt(1024), -50.0);
+        let mk_p = |elapsed: u64| LegOrderPlanInput {
+            target_base: 0.5,
+            confirmed_position_base: 0.0,
+            bid_touch: 100.0,
+            ask_touch: 100.1,
+            tick_size: 0.01,
+            step_size: 0.01,
+            min_notional_usd: 10.0,
+            elapsed_chase_ms: elapsed,
+            config: &c,
+        };
         assert_eq!(
-            targets
-                .iter()
-                .find(|t| t.symbol_id == 1024)
-                .unwrap()
-                .target_notional_usd,
-            -50.0
-        );
-        assert_eq!(
-            plan_leg_order(0.5, 0.0, 100.0, 100.1, 0.01, 0.01, 10.0, 0, &c),
+            plan_leg_order(mk_p(0)),
             LegAction::PostOnlyPeg {
                 params: OrderParams {
                     side: Side::Buy,
                     size: 0.5,
                     price: 100.0,
                     order_type: OrderType::PostOnly,
-                    reduce_only: false,
+                    reduce_only: false
                 }
             }
         );
-        // Without IOC fallback, expired maker chase never crosses the spread.
         assert_eq!(
-            plan_leg_order(
-                0.5,
-                0.0,
-                100.0,
-                100.1,
-                0.01,
-                0.01,
-                10.0,
-                c.maker_chase_window_ms,
-                &c
-            ),
+            plan_leg_order(mk_p(c.maker_chase_window_ms)),
             LegAction::ExpireUnfilled
         );
 

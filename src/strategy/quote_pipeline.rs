@@ -562,36 +562,34 @@ pub struct GenericMarketState {
     pub realized_vol_bps_per_sqrt_s: Option<f64>,
 }
 
+/// Optional context passed to [`GenericMarketState::from_fast_book`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FastBookMarketContext {
+    pub now_ms: u64,
+    pub tick_size: f64,
+    pub momentum_3s_bps: f64,
+    pub oracle_px: Option<f64>,
+    pub funding_rate_bps_per_hour: Option<f64>,
+    pub exit_queue_ahead_base: Option<f64>,
+    pub realized_vol_bps_per_sqrt_s: Option<f64>,
+}
+
 impl GenericMarketState {
     /// Build a market state directly from a zero-allocation [`FastBookSnapshot`] without
     /// intermediate `Decimal` conversion or heap allocation.
-    ///
-    /// Note: `QuotePipeline`, [`FastBookSnapshot`], and [`CausalRealizedVolEstimator`] are
-    /// ready venue-agnostic building blocks not yet wired into frozen live
-    /// `inventory_neutral_mm.rs`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_fast_book(
-        snap: &FastBookSnapshot,
-        now_ms: u64,
-        tick_size: f64,
-        momentum_3s_bps: f64,
-        oracle_px: Option<f64>,
-        funding_rate_bps_per_hour: Option<f64>,
-        exit_queue_ahead_base: Option<f64>,
-        realized_vol_bps_per_sqrt_s: Option<f64>,
-    ) -> Self {
+    pub fn from_fast_book(snap: &FastBookSnapshot, ctx: FastBookMarketContext) -> Self {
         Self {
-            now_ms,
+            now_ms: ctx.now_ms,
             bid_px: snap.bid_px,
             ask_px: snap.ask_px,
             bid_sz: snap.bid_sz,
             ask_sz: snap.ask_sz,
-            tick_size,
-            momentum_3s_bps,
-            oracle_px,
-            funding_rate_bps_per_hour,
-            exit_queue_ahead_base,
-            realized_vol_bps_per_sqrt_s,
+            tick_size: ctx.tick_size,
+            momentum_3s_bps: ctx.momentum_3s_bps,
+            oracle_px: ctx.oracle_px,
+            funding_rate_bps_per_hour: ctx.funding_rate_bps_per_hour,
+            exit_queue_ahead_base: ctx.exit_queue_ahead_base,
+            realized_vol_bps_per_sqrt_s: ctx.realized_vol_bps_per_sqrt_s,
         }
     }
 }
@@ -722,6 +720,18 @@ pub struct QuotePipeline {
     hybrid_exit: HybridExitController,
     markout_shield: MarkoutShield,
     vol_estimator: CausalRealizedVolEstimator,
+}
+
+#[derive(Clone, Copy)]
+struct OpeningQuoteParams<'a> {
+    market: &'a GenericMarketState,
+    risk_scale: f64,
+    signed_inventory_base: f64,
+    fair_mid: f64,
+    effective_realized_vol: Option<f64>,
+    side: QuoteSide,
+    base_offset_bps: f64,
+    remaining_inv_room_base: f64,
 }
 
 impl QuotePipeline {
@@ -1048,35 +1058,28 @@ impl QuotePipeline {
             || self.markout_shield.vetoes_opening_side(QuoteSide::Ask);
 
         let (bid_open, ask_open) = if let Some(glft_q) = glft_q {
+            let mk_q = |side: QuoteSide, base_offset_bps: f64, remaining_inv_room_base: f64| {
+                let q = self.build_opening_quote(OpeningQuoteParams {
+                    market,
+                    risk_scale: inv.daily_loss_risk_scale,
+                    signed_inventory_base: inv.signed_inventory_base,
+                    fair_mid,
+                    effective_realized_vol,
+                    side,
+                    base_offset_bps,
+                    remaining_inv_room_base,
+                });
+                (q.qty > inv.dust_base).then_some(q)
+            };
             let mut bid = if suppress_bid_open {
                 None
             } else {
-                let q = self.build_opening_quote(
-                    market,
-                    inv.daily_loss_risk_scale,
-                    inv.signed_inventory_base,
-                    fair_mid,
-                    effective_realized_vol,
-                    QuoteSide::Bid,
-                    glft_q.bid_offset_bps,
-                    bid_room,
-                );
-                (q.qty > inv.dust_base).then_some(q)
+                mk_q(QuoteSide::Bid, glft_q.bid_offset_bps, bid_room)
             };
             let mut ask = if suppress_ask_open {
                 None
             } else {
-                let q = self.build_opening_quote(
-                    market,
-                    inv.daily_loss_risk_scale,
-                    inv.signed_inventory_base,
-                    fair_mid,
-                    effective_realized_vol,
-                    QuoteSide::Ask,
-                    glft_q.ask_offset_bps,
-                    ask_room,
-                );
-                (q.qty > inv.dust_base).then_some(q)
+                mk_q(QuoteSide::Ask, glft_q.ask_offset_bps, ask_room)
             };
             // Ensure emitted opening bid & ask never lock or cross each other on exact-tick fair mid.
             if let (Some(b), Some(a)) = (bid.as_mut(), ask.as_mut())
@@ -1111,18 +1114,17 @@ impl QuotePipeline {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_opening_quote(
-        &self,
-        market: &GenericMarketState,
-        risk_scale: f64,
-        signed_inventory_base: f64,
-        fair_mid: f64,
-        effective_realized_vol: Option<f64>,
-        side: QuoteSide,
-        base_offset_bps: f64,
-        remaining_inv_room_base: f64,
-    ) -> OpeningQuote {
+    fn build_opening_quote(&self, p: OpeningQuoteParams<'_>) -> OpeningQuote {
+        let OpeningQuoteParams {
+            market,
+            risk_scale,
+            signed_inventory_base,
+            fair_mid,
+            effective_realized_vol,
+            side,
+            base_offset_bps,
+            remaining_inv_room_base,
+        } = p;
         let tox = self.toxicity.quote_adjustment(market.now_ms, side, false);
         // Online markout shield widens (globally or per side) and may decay size; it composes
         // multiplicatively with wallet-tier toxicity and realized-volatility defense. Disabled -> 1.0.
@@ -1677,13 +1679,15 @@ mod tests {
         };
         let state = GenericMarketState::from_fast_book(
             &fast,
-            10_000,
-            0.1,
-            1.2,
-            Some(100.05),
-            Some(-0.5),
-            Some(3.0),
-            Some(1.75),
+            FastBookMarketContext {
+                now_ms: 10_000,
+                tick_size: 0.1,
+                momentum_3s_bps: 1.2,
+                oracle_px: Some(100.05),
+                funding_rate_bps_per_hour: Some(-0.5),
+                exit_queue_ahead_base: Some(3.0),
+                realized_vol_bps_per_sqrt_s: Some(1.75),
+            },
         );
         assert_eq!(state.now_ms, 10_000);
         assert_eq!(state.bid_px, 100.0);
@@ -1952,56 +1956,49 @@ mod tests {
         for step in 0..120_u64 {
             let t = 20_000 + step * 1_000;
             let mid = 100.0 + ((step % 4) as f64 - 1.5) * 0.02;
-            let flat_state = GenericInventoryState {
-                signed_inventory_base: 0.0,
-                avg_entry_price: 0.0,
-                entry_opened_at_ms: None,
+            let mk_inv = |signed, avg, opened| GenericInventoryState {
+                signed_inventory_base: signed,
+                avg_entry_price: avg,
+                entry_opened_at_ms: opened,
                 dust_base: 1e-6,
                 daily_loss_risk_scale: 1.0,
             };
-            let m_open = GenericMarketState {
-                now_ms: t,
-                bid_px: mid - 0.02,
-                ask_px: mid + 0.02,
+            let mk_mkt = |ts, p, mom, q_ahead| GenericMarketState {
+                now_ms: ts,
+                bid_px: p - 0.02,
+                ask_px: p + 0.02,
                 bid_sz: 10.0,
                 ask_sz: 10.0,
                 tick_size: 0.01,
-                momentum_3s_bps: 0.0,
-                oracle_px: Some(mid),
+                momentum_3s_bps: mom,
+                oracle_px: Some(p),
                 funding_rate_bps_per_hour: Some(0.0),
-                exit_queue_ahead_base: None,
-                realized_vol_bps_per_sqrt_s: None, // exercises wired CausalRealizedVolEstimator fallback
-            };
-            let plan = stress_pipe.evaluate(&m_open, &flat_state).unwrap();
-            let bid_q = plan.bid_open.expect("flat bid quote");
-            // Half the cycles are toxic cross-through fills (-1.5 bp immediate adverse drift);
-            // the other half capture spread passively on Stage3Touch unwind at mid + 0.03.
-            let is_toxic = step % 2 == 0;
-            let markout_bps = if is_toxic { -1.5 } else { 1.5 };
-            stress_pipe.observe_fill_markout_for_side_bps(QuoteSide::Bid, markout_bps);
-
-            let inv_after_fill = GenericInventoryState {
-                signed_inventory_base: bid_q.qty,
-                avg_entry_price: bid_q.price,
-                entry_opened_at_ms: Some(t),
-                dust_base: 1e-6,
-                daily_loss_risk_scale: 1.0,
-            };
-            let exit_mid = if is_toxic { mid - 0.015 } else { mid + 0.03 };
-            let m_exit = GenericMarketState {
-                now_ms: t + 500,
-                bid_px: exit_mid - 0.01,
-                ask_px: exit_mid + 0.01,
-                bid_sz: 10.0,
-                ask_sz: 10.0,
-                tick_size: 0.01,
-                momentum_3s_bps: if is_toxic { -1.5 } else { 0.5 },
-                oracle_px: Some(exit_mid),
-                funding_rate_bps_per_hour: Some(0.0),
-                exit_queue_ahead_base: Some(40.0), // deep queue; rwa_safe keeps passive exit!
+                exit_queue_ahead_base: q_ahead,
                 realized_vol_bps_per_sqrt_s: None,
             };
-            let exit_plan = stress_pipe.evaluate(&m_exit, &inv_after_fill).unwrap();
+            let plan = stress_pipe
+                .evaluate(&mk_mkt(t, mid, 0.0, None), &mk_inv(0.0, 0.0, None))
+                .unwrap();
+            let bid_q = plan.bid_open.expect("flat bid quote");
+            let is_toxic = step % 2 == 0;
+            stress_pipe.observe_fill_markout_for_side_bps(
+                QuoteSide::Bid,
+                if is_toxic { -1.5 } else { 1.5 },
+            );
+            let exit_mid = if is_toxic { mid - 0.015 } else { mid + 0.03 };
+            let m_exit = GenericMarketState {
+                bid_px: exit_mid - 0.01,
+                ask_px: exit_mid + 0.01,
+                ..mk_mkt(
+                    t + 500,
+                    exit_mid,
+                    if is_toxic { -1.5 } else { 0.5 },
+                    Some(40.0),
+                )
+            };
+            let exit_plan = stress_pipe
+                .evaluate(&m_exit, &mk_inv(bid_q.qty, bid_q.price, Some(t)))
+                .unwrap();
             let (exit_px, fee_bps) = match exit_plan.exit_directive {
                 ExitDirective::PassiveReduce(slot) => (slot.price, 0.0), // 0 bp Arcus maker
                 ExitDirective::EarlyHazardHedgeLock { limit_price, .. }

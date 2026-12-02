@@ -1,0 +1,401 @@
+use super::tests::{t3_cfg, t3_touch};
+use super::*;
+
+fn t3_p0_cfg() -> Track03ShadowConfig {
+    let mut cfg = t3_cfg();
+    cfg.arms[0].ioc_exit_delay_ms = 330;
+    cfg.arms[0].max_l1_depth_fraction = 1.0;
+    cfg.arms[0].strategy.quote_notional_usd = 200.0;
+    cfg.arms[0].strategy.max_position_notional_usd = 400.0;
+    cfg.arms[0].strategy.as_inventory_skew_gamma = 0.0;
+    cfg.arms[0].strategy.vol_spread_mult = 0.0;
+    cfg.arms[0].strategy.directional_markout_skew_mult = 0.0;
+    cfg.arms[0].strategy.quiet_regime_min_spread_to_vol = 0.0;
+    cfg.arms[0].strategy.quiet_regime_max_entry_vol_bps = None;
+    cfg.arms[0].strategy.max_inventory_hold_ms = 5_000;
+    cfg.arms[0].strategy.max_book_age_ms = 5_000;
+    cfg
+}
+
+#[test]
+fn track03_p0_stale_gap_recovery_requeues_330ms_without_zero_ms_fill() {
+    let cfg = t3_p0_cfg();
+    let t0 = 1_795_564_800_000_u64;
+    let day = utc_day_from_ms(t0);
+    let mut s = Track03ShadowSession::new(cfg, day).unwrap();
+
+    // Enter long 2.0 shares @ 99.98.
+    let _ = s
+        .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 20.0, t0), day)
+        .unwrap()
+        .unwrap();
+    assert!(
+        s.on_trade_print(1006, t0 + 100, 99.97, 5.0, false, t0 + 100, day)
+            .unwrap()
+    );
+
+    // Fresh touch at t0 + 4_900 stays fresh at t0 + 5_100 (age 200ms <= 5_000ms),
+    // scheduling ReduceOnlyIoc for (t0 + 5_100) + 330 = t0 + 5_430.
+    let t_book = t0 + 4_900;
+    let _ = s
+        .on_target_bbo(1006, t_book, t3_touch(100.00, 100.04, 10.0, t_book), day)
+        .unwrap()
+        .unwrap();
+    let t_sched = t0 + 5_100;
+    let out_sched = s
+        .on_target_bbo(1006, t_sched, t3_touch(100.00, 100.04, 10.0, t_sched), day)
+        .unwrap()
+        .unwrap();
+    assert!(!out_sched.taker_exited);
+
+    // Silent gap of 5_500ms (> max_book_age_ms=5_000): at t_recover = t_sched + 5_500,
+    // a brand-new fresh touch arrives, AFTER exec_at_ms = t_sched + 330 has passed.
+    // Pre-install freshness sees prev_touch was stale -> increments stale_exit_blocks = 1,
+    // re-queues for t_recover + 330, and MUST NOT fill at 0ms on t_recover!
+    let t_recover = t_sched + 5_500;
+    let out_recover = s
+        .on_target_bbo(
+            1006,
+            t_recover,
+            t3_touch(100.00, 100.04, 10.0, t_recover),
+            day,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(!out_recover.taker_exited);
+    let rep_rec = s.report();
+    assert_eq!(rep_rec.stale_exit_blocks, 1);
+    assert_eq!(rep_rec.arms[0].stale_exit_blocks, 1);
+    assert_eq!(rep_rec.taker_exits, 0);
+    assert!((rep_rec.arms[0].position_qty - 2.0).abs() < 1e-9);
+
+    // At t_recover + 200 (< 330ms): still waiting.
+    let out_mid = s
+        .on_target_bbo(
+            1006,
+            t_recover + 200,
+            t3_touch(100.00, 100.04, 10.0, t_recover + 200),
+            day,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(!out_mid.taker_exited);
+
+    // At t_recover + 330: fills cleanly on the prior fresh touch!
+    let out_fill = s
+        .on_target_bbo(
+            1006,
+            t_recover + 330,
+            t3_touch(100.00, 100.04, 10.0, t_recover + 330),
+            day,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(out_fill.taker_exited);
+    let rep_done = s.report();
+    assert_eq!(rep_done.stale_exit_blocks, 1);
+    assert_eq!(rep_done.taker_exits, 1);
+    assert!(rep_done.arms[0].position_qty.abs() < 1e-9);
+}
+
+#[test]
+fn track03_p0_two_iocs_on_same_touch_conserve_single_use_l1_depth() {
+    let mut cfg = t3_p0_cfg();
+    cfg.arms[0].max_l1_depth_fraction = 0.50;
+    let t0 = 1_795_564_800_000_u64;
+    let day = utc_day_from_ms(t0);
+    let mut s = Track03ShadowSession::new(cfg, day).unwrap();
+
+    // Enter long 2.0 shares @ 99.98.
+    let _ = s
+        .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 20.0, t0), day)
+        .unwrap()
+        .unwrap();
+    assert!(
+        s.on_trade_print(1006, t0 + 100, 99.97, 5.0, false, t0 + 100, day)
+            .unwrap()
+    );
+    assert!((s.report().arms[0].position_qty - 2.0).abs() < 1e-9);
+
+    // Install a touch with bid_sz = 3.0 -> 0.50 * 3.0 = 1.50 total L1 IOC budget for this touch.
+    let touch_shared = t3_touch(100.00, 100.04, 3.0, t0 + 200);
+    let _ = s.on_target_bbo(1006, t0 + 200, touch_shared, day).unwrap();
+    assert!((s.arms[0].rem_bid_sz - 1.5).abs() < 1e-12);
+
+    // IOC #1 asks for 1.0 share -> fills 1.0 share, leaving 0.50 share on this same touch!
+    assert!(s.arms[0].execute_ioc_exit(t0 + 250, QuoteSide::Ask, 99.90, 1.0, touch_shared));
+    assert!((s.arms[0].rem_bid_sz - 0.5).abs() < 1e-12);
+    assert!((s.arms[0].pos_qty - 1.0).abs() < 1e-9);
+
+    // IOC #2 on the SAME touch asks for 1.0 share -> MUST only fill 0.50 share (NOT 1.0!),
+    // exhausting rem_bid_sz to 0.0 and incrementing depth_clipped_exits!
+    assert!(s.arms[0].execute_ioc_exit(t0 + 260, QuoteSide::Ask, 99.90, 1.0, touch_shared));
+    assert!(s.arms[0].rem_bid_sz.abs() < 1e-12);
+    assert!((s.arms[0].pos_qty - 0.5).abs() < 1e-9);
+    assert_eq!(s.report().depth_clipped_exits, 1);
+
+    // IOC #3 on the SAME touch fills 0.0 shares and clips again.
+    assert!(!s.arms[0].execute_ioc_exit(t0 + 270, QuoteSide::Ask, 99.90, 0.5, touch_shared));
+    assert_eq!(s.report().depth_clipped_exits, 2);
+
+    // Only a subsequent fresh on_target_bbo replenishes the depth budget.
+    let _ = s
+        .on_target_bbo(1006, t0 + 300, t3_touch(100.00, 100.04, 4.0, t0 + 300), day)
+        .unwrap();
+    assert!((s.arms[0].rem_bid_sz - 2.0).abs() < 1e-12);
+}
+
+#[test]
+fn track03_p0_partial_exit_preserves_true_residual_and_mtm() {
+    let mut cfg = t3_p0_cfg();
+    cfg.arms[0].max_l1_depth_fraction = 0.50;
+    let t0 = 1_795_564_800_000_u64;
+    let day = utc_day_from_ms(t0);
+    let mut s = Track03ShadowSession::new(cfg, day).unwrap();
+
+    let _ = s
+        .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 20.0, t0), day)
+        .unwrap()
+        .unwrap();
+    assert!(
+        s.on_trade_print(1006, t0 + 100, 99.97, 5.0, false, t0 + 100, day)
+            .unwrap()
+    );
+
+    // Timeout at t1 = t0 + 5_200 on thin touch (bid_sz=1.0 -> 0.50 max).
+    let t1 = t0 + 5_200;
+    let _ = s
+        .on_target_bbo(1006, t1, t3_touch(100.08, 100.12, 1.0, t1), day)
+        .unwrap()
+        .unwrap();
+    let t_exec = t1 + 350;
+    let out = s
+        .on_target_bbo(1006, t_exec, t3_touch(100.08, 100.12, 1.0, t_exec), day)
+        .unwrap()
+        .unwrap();
+    assert!(out.taker_exited);
+
+    let rep = s.report();
+    // Closed 0.5 share (99.98 -> 100.08 = +$0.05 realized), remaining 1.5 shares marked at mid 100.10.
+    assert!((rep.arms[0].position_qty - 1.5).abs() < 1e-9);
+    assert!((rep.realized_pnl_usd - 0.05).abs() < 1e-6);
+    assert!((rep.unrealized_pnl_usd - 1.5 * (100.10 - 99.98)).abs() < 1e-6);
+    assert!((rep.terminal_residual_notional_usd - 1.5 * 100.10).abs() < 1e-6);
+    assert_eq!(rep.depth_clipped_exits, 1);
+}
+
+#[test]
+fn track03_p0_declared_end_ms_ignores_late_ref_bbo_and_print_ticks() {
+    let t0 = 1_795_564_800_000_u64;
+    let end_ms = t0 + 3_000;
+    let day = utc_day_from_ms(t0);
+
+    let mut cfg_base = t3_p0_cfg();
+    cfg_base.declared_end_ms = Some(end_ms);
+    let mut s_base = Track03ShadowSession::new(cfg_base.clone(), day).unwrap();
+    let mut s_late = Track03ShadowSession::new(cfg_base, day).unwrap();
+
+    for sess in [&mut s_base, &mut s_late] {
+        assert!(sess.on_reference_touch(1006, 7, t0, t3_touch(99.99, 100.01, 10.0, t0)));
+        let _ = sess
+            .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 10.0, t0), day)
+            .unwrap()
+            .unwrap();
+        assert!(
+            sess.on_trade_print(1006, t0 + 100, 99.97, 5.0, false, t0 + 100, day)
+                .unwrap()
+        );
+        let _ = sess
+            .on_target_bbo(1006, end_ms, t3_touch(100.04, 100.08, 10.0, end_ms), day)
+            .unwrap()
+            .unwrap();
+    }
+
+    // Feed late ref, late BBO, and late trade print strictly after declared_end_ms.
+    assert!(!s_late.on_reference_touch(
+        1006,
+        7,
+        end_ms + 500,
+        t3_touch(105.00, 105.04, 10.0, end_ms + 500)
+    ));
+    assert!(
+        s_late
+            .on_target_bbo(
+                1006,
+                end_ms + 1_000,
+                t3_touch(105.00, 105.04, 10.0, end_ms + 1_000),
+                day
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !s_late
+            .on_trade_print(
+                1006,
+                end_ms + 1_500,
+                105.10,
+                20.0,
+                true,
+                end_ms + 1_500,
+                day
+            )
+            .unwrap()
+    );
+
+    let r_base = s_base.report();
+    let r_late = s_late.report();
+    assert_eq!(r_base.fills, r_late.fills);
+    assert_eq!(
+        r_base.arms[0].total_book_ticks,
+        r_late.arms[0].total_book_ticks
+    );
+    assert!((r_base.realized_pnl_usd - r_late.realized_pnl_usd).abs() < 1e-12);
+    assert!((r_base.unrealized_pnl_usd - r_late.unrealized_pnl_usd).abs() < 1e-12);
+    assert!(
+        (r_base.terminal_residual_notional_usd - r_late.terminal_residual_notional_usd).abs()
+            < 1e-12
+    );
+}
+
+#[test]
+fn track03_p0_terminal_drain_ms_cancels_openings_and_flattens_after_delay() {
+    let t0 = 1_795_564_800_000_u64;
+    let end_ms = t0 + 4_000;
+    let day = utc_day_from_ms(t0);
+
+    let mut cfg = t3_p0_cfg();
+    cfg.arms[0].strategy.max_inventory_hold_ms = 60_000; // long hold so ONLY terminal drain triggers
+    cfg.declared_end_ms = Some(end_ms);
+    cfg.terminal_drain_ms = Some(1_000); // drain starts at t0 + 3_000
+    let mut s = Track03ShadowSession::new(cfg, day).unwrap();
+
+    let _ = s
+        .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 20.0, t0), day)
+        .unwrap()
+        .unwrap();
+    assert!(
+        s.on_trade_print(1006, t0 + 100, 99.97, 5.0, false, t0 + 100, day)
+            .unwrap()
+    );
+
+    // Before terminal drain (t0 + 2_000): both opening bid & reducing ask stay resting.
+    let out_pre = s
+        .on_target_bbo(
+            1006,
+            t0 + 2_000,
+            t3_touch(99.98, 100.02, 20.0, t0 + 2_000),
+            day,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(out_pre.resting_orders, 2);
+    assert!(!out_pre.taker_exited);
+
+    // At terminal drain start (t0 + 3_000): opening bid cancelled (only reducing ask stays),
+    // and IOC flatten is scheduled for t0 + 3_330 (NOT filled at 0ms).
+    let out_drain = s
+        .on_target_bbo(
+            1006,
+            t0 + 3_000,
+            t3_touch(99.98, 100.02, 20.0, t0 + 3_000),
+            day,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(out_drain.resting_orders, 1);
+    assert_eq!(s.arms[0].scratch_resting[0].side, QuoteSide::Ask);
+    assert!(!out_drain.taker_exited);
+
+    // Before +330ms delay: still open.
+    let out_wait = s
+        .on_target_bbo(
+            1006,
+            t0 + 3_200,
+            t3_touch(99.98, 100.02, 20.0, t0 + 3_200),
+            day,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(!out_wait.taker_exited);
+
+    // At t0 + 3_350 (<= declared_end_ms): terminal drain IOC executes and flattens cleanly!
+    let out_flat = s
+        .on_target_bbo(
+            1006,
+            t0 + 3_350,
+            t3_touch(99.98, 100.02, 20.0, t0 + 3_350),
+            day,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(out_flat.taker_exited);
+    let rep = s.report();
+    assert_eq!(rep.taker_exits, 1);
+    assert!(rep.arms[0].position_qty.abs() < 1e-9);
+    assert!(rep.terminal_residual_notional_usd.abs() < 1e-9);
+}
+
+#[test]
+fn track03_p0_same_ms_dual_ordering_and_invalid_clock_regression_guards() {
+    let t0 = 1_795_564_800_000_u64;
+    let day = utc_day_from_ms(t0);
+
+    // Order A: book first, then trade print at identical t0 + 100 -> resting quote exists, fills 1.
+    let mut s_book_first = Track03ShadowSession::new(t3_p0_cfg(), day).unwrap();
+    let _ = s_book_first
+        .on_target_bbo(1006, t0 + 100, t3_touch(99.98, 100.02, 20.0, t0 + 100), day)
+        .unwrap()
+        .unwrap();
+    assert!(
+        s_book_first
+            .on_trade_print(1006, t0 + 100, 99.97, 5.0, false, t0 + 100, day)
+            .unwrap()
+    );
+    assert_eq!(s_book_first.report().maker_fills, 1);
+
+    // Order B: trade print before any book at t0 + 100 -> zero fills, zero state corruption;
+    // then invalid/crossed & clock-regressed ticks are rejected fail-closed.
+    let mut s_print_first = Track03ShadowSession::new(t3_p0_cfg(), day).unwrap();
+    assert!(
+        !s_print_first
+            .on_trade_print(1006, t0 + 100, 99.97, 5.0, false, t0 + 100, day)
+            .unwrap()
+    );
+    assert_eq!(s_print_first.report().maker_fills, 0);
+
+    // Invalid (crossed) BBO and invalid (NaN / negative) trade print and clock-regressed BBO.
+    assert!(
+        s_print_first
+            .on_target_bbo(
+                1006,
+                t0 + 200,
+                t3_touch(100.05, 100.01, 10.0, t0 + 200),
+                day
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        s_print_first
+            .on_target_bbo(1006, t0 + 300, t3_touch(99.98, 100.02, 10.0, t0 + 300), day)
+            .unwrap()
+            .is_some()
+    );
+    // Clock-regressed BBO (now_ms = t0 + 250 < prev t0 + 300) drops cleanly.
+    assert!(
+        s_print_first
+            .on_target_bbo(1006, t0 + 250, t3_touch(99.98, 100.02, 10.0, t0 + 250), day)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !s_print_first
+            .on_trade_print(1006, t0 + 350, f64::NAN, 1.0, false, t0 + 350, day)
+            .unwrap()
+    );
+    let rep = s_print_first.report();
+    assert_eq!(rep.crossed_book_drops, 1);
+    assert_eq!(rep.clock_regression_drops, 1);
+    assert_eq!(rep.stale_exit_blocks, 0);
+}

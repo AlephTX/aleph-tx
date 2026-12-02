@@ -84,3 +84,174 @@ fn reserve_cannot_lower_original_floor_or_enable_unrelated_strategy() {
     c.turnover_feedback = None;
     assert!(c.preflight(&VenueRegistry::default()).is_err());
 }
+
+#[test]
+fn queue_sensitivity_models_and_intp_order_latency_parity() {
+    let lvl = |price: &str, contracts: &str| Level {
+        price: d(price),
+        contracts: d(contracts),
+    };
+    let mk_books = |cfg: &MakerFirstConfig, at: u64, bid_sz: &str| MakerFirstEvent::Book {
+        at_ms: at,
+        books: [0, 1].map(|i| Book {
+            market: cfg.pair.legs[i].market.clone(),
+            timestamp_ms: at,
+            tradable: true,
+            bids: vec![lvl("999.8", if i == 0 { bid_sz } else { "1.0" })],
+            asks: vec![lvl("1000.2", "1.0")],
+            bounds: None,
+            available_notional: Decimal::from(500),
+        }),
+        reference: None,
+        equity_session: None,
+        leg_oracles: None,
+    };
+    let run_queue = |model: QueueSensitivityModel| {
+        let mut cfg = passive_config(HedgeSide::Buy);
+        cfg.pair.strategy = Strategy::BasisReversion;
+        cfg.pair.legs[0].venue = "arcus".into();
+        cfg.pair.legs[0].taker_fee_bps = Decimal::ZERO;
+        cfg.pair.legs[1].taker_fee_bps = Decimal::ZERO;
+        cfg.pair.limit_buffer_bps = 0.0;
+        cfg.latency_reserve_bps = Decimal::ZERO;
+        cfg.quote_lifetime_ms = 2_000;
+        cfg.trade_delivery_grace_ms = 80;
+        cfg.end_ms = cfg.start_ms + 30_000;
+        cfg.queue_model = Some(ProbabilisticQueueConfig {
+            initial_ahead_fraction: d("0.2"),
+            cancel_progress_power: 1.0,
+            model: Some(model),
+        });
+        let t = cfg.start_ms;
+        let events = vec![
+            MakerFirstEvent::TradeFeed {
+                at_ms: t,
+                leg: 0,
+                online: true,
+            },
+            mk_books(&cfg, t, "1.00"),
+            mk_books(&cfg, t + 100, "1.00"),
+            mk_books(&cfg, t + 110, "1.00"),
+            mk_books(&cfg, t + 200, "0.60"),
+            mk_books(&cfg, t + 300, "0.60"),
+            MakerFirstEvent::TradeFeed {
+                at_ms: t + 400,
+                leg: 0,
+                online: false,
+            },
+            MakerFirstEvent::End { at_ms: cfg.end_ms },
+        ];
+        let rep = run_maker_first(&cfg, events.into_iter().map(Ok), &VenueRegistry::default())
+            .unwrap();
+        rep.queue_model.unwrap()
+    };
+
+    let ra = run_queue(QueueSensitivityModel::RiskAverse);
+    let p3 = run_queue(QueueSensitivityModel::PowerProb { exponent: 3.0 });
+    let p1 = run_queue(QueueSensitivityModel::PowerProb { exponent: 1.0 });
+    let lp = run_queue(QueueSensitivityModel::LogProb);
+    assert_eq!(ra.model, "risk_averse");
+    assert_eq!(p3.model, "power_prob");
+    assert_eq!(lp.model, "log_prob");
+    assert_eq!(ra.cancel_depleted_ahead_base, Decimal::ZERO);
+    assert!(p3.cancel_depleted_ahead_base > Decimal::ZERO);
+    assert!(p3.cancel_depleted_ahead_base < p1.cancel_depleted_ahead_base);
+    assert!(ra.cancel_depleted_ahead_base <= p3.cancel_depleted_ahead_base);
+    assert!(p3.cancel_depleted_ahead_base <= p1.cancel_depleted_ahead_base);
+    assert!(
+        lp.cancel_depleted_ahead_base > Decimal::ZERO
+            && lp.cancel_depleted_ahead_base <= d("0.40")
+    );
+
+    // ConstantLatency opt-in hook must match baseline transport_ms / fill_notice_ms byte-for-byte.
+    let mk_latency_cfg = |order_latency: Option<ReplayOrderLatency>| {
+        let mut cfg = config();
+        cfg.entry_side = Some(HedgeSide::Buy);
+        cfg.transport_ms = 25;
+        cfg.fill_notice_ms = 50;
+        cfg.taker_delay_ms = [30, 30];
+        cfg.end_ms = cfg.start_ms + 15_000;
+        cfg.diagnose_entry_hedge = true;
+        cfg.order_latency = order_latency;
+        cfg
+    };
+    let base = mk_latency_cfg(None);
+    let t0 = base.start_ms;
+    let latency_events = |cfg: &MakerFirstConfig| {
+        vec![
+            MakerFirstEvent::TradeFeed {
+                at_ms: t0,
+                leg: 0,
+                online: true,
+            },
+            mk_books(cfg, t0, "1.00"),
+            mk_books(cfg, t0 + 25, "1.00"),
+            mk_books(cfg, t0 + 60, "1.00"),
+            MakerFirstEvent::Trade {
+                at_ms: t0 + 100,
+                source_ms: t0 + 100,
+                leg: 0,
+                aggressor: HedgeSide::Sell,
+                price: d("999.8"),
+                contracts: d("1.1"),
+            },
+            mk_books(cfg, t0 + 150, "1.00"),
+            mk_books(cfg, t0 + 180, "1.00"),
+            mk_books(cfg, t0 + 250, "1.00"),
+            mk_books(cfg, t0 + 300, "1.00"),
+            MakerFirstEvent::End { at_ms: cfg.end_ms },
+        ]
+    };
+    let base_rep = run_maker_first(
+        &base,
+        latency_events(&base).into_iter().map(Ok),
+        &VenueRegistry::default(),
+    )
+    .unwrap();
+
+    let const_cfg = mk_latency_cfg(Some(ReplayOrderLatency::Constant {
+        feed_ms: 0,
+        entry_ms: 25,
+        resp_ms: 50,
+    }));
+    let const_rep = run_maker_first(
+        &const_cfg,
+        latency_events(&const_cfg).into_iter().map(Ok),
+        &VenueRegistry::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&base_rep).unwrap(),
+        serde_json::to_value(&const_rep).unwrap()
+    );
+
+    // IntpOrderLatency separates feed arrival delay, entry delay, and response delay.
+    let intp_cfg = mk_latency_cfg(Some(ReplayOrderLatency::Intp {
+        base_feed_ms: 10,
+        samples: vec![
+            EmpiricalLatencySample::from_triplet_ms(t0, t0 + 40, t0 + 100).unwrap(),
+            EmpiricalLatencySample::from_triplet_ms(t0 + 1_000, t0 + 1_080, t0 + 1_200).unwrap(),
+        ],
+    }));
+    let r1 = run_maker_first(
+        &intp_cfg,
+        latency_events(&intp_cfg).into_iter().map(Ok),
+        &VenueRegistry::default(),
+    )
+    .unwrap();
+    let r2 = run_maker_first(
+        &intp_cfg,
+        latency_events(&intp_cfg).into_iter().map(Ok),
+        &VenueRegistry::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&r1).unwrap(),
+        serde_json::to_value(&r2).unwrap()
+    );
+    // Feed delay shifted initial book delivery from t0 to t0+10, so order activates at t0+10+40=t0+50.
+    assert_eq!(r1.book_frames, base_rep.book_frames);
+    let ep = &r1.entry_hedge_diagnostics.as_ref().unwrap().episodes[0];
+    // Fill at t0+100 with interpolated resp delay (~64ms at t0+100) triggers notice later than 50ms.
+    assert!(ep.notice_wait_ms.unwrap() > 50);
+}

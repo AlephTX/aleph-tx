@@ -1194,11 +1194,13 @@ pub fn run_continuous_pipeline_replay(
                         &mut avg_entry_price,
                         &mut entry_opened_at_ms,
                         &mut cash_usd,
-                        now_ms,
-                        order.side == Side::Buy,
-                        fqty,
-                        order.price,
-                        fee_usd,
+                        FillStateEvent {
+                            now_ms,
+                            is_buy: order.side == Side::Buy,
+                            qty: fqty,
+                            price: order.price,
+                            fee_usd,
+                        },
                     );
                     let target_ledger = if in_warmup {
                         &mut warmup_ledger
@@ -1422,11 +1424,13 @@ pub fn run_continuous_pipeline_replay(
                                 &mut avg_entry_price,
                                 &mut entry_opened_at_ms,
                                 &mut cash_usd,
-                                now_ms,
-                                params.side == Side::Buy,
-                                exec_qty,
-                                fill_px,
-                                fee_usd,
+                                FillStateEvent {
+                                    now_ms,
+                                    is_buy: params.side == Side::Buy,
+                                    qty: exec_qty,
+                                    price: fill_px,
+                                    fee_usd,
+                                },
                             );
                             if *slot == OrderSlotKind::ReduceOnlyExit {
                                 pipeline.notify_exit_partial_fill(exec_qty)?;
@@ -1583,38 +1587,38 @@ pub fn run_continuous_pipeline_replay(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_fill_state(
-    signed_inv: &mut f64,
-    avg_entry: &mut f64,
-    entry_opened_at_ms: &mut Option<u64>,
-    cash_usd: &mut f64,
+#[derive(Clone, Copy)]
+struct FillStateEvent {
     now_ms: u64,
     is_buy: bool,
     qty: f64,
     price: f64,
     fee_usd: f64,
-) {
-    let signed_delta = if is_buy { qty } else { -qty };
-    *cash_usd -= signed_delta * price + fee_usd;
+}
 
-    let prev = *signed_inv;
-    let next = prev + signed_delta;
-    if prev.abs() <= QTY_EPS || prev.signum() == signed_delta.signum() {
-        let prev_abs = prev.abs();
-        let next_abs = next.abs();
-        if next_abs > QTY_EPS {
-            *avg_entry = (prev_abs * (*avg_entry) + qty * price) / next_abs;
+fn apply_fill_state(
+    signed_inv: &mut f64,
+    avg_entry: &mut f64,
+    entry_opened_at_ms: &mut Option<u64>,
+    cash_usd: &mut f64,
+    ev: FillStateEvent,
+) {
+    let delta = if ev.is_buy { ev.qty } else { -ev.qty };
+    *cash_usd -= delta * ev.price + ev.fee_usd;
+    let (prev, next) = (*signed_inv, *signed_inv + delta);
+    if prev.abs() <= QTY_EPS || prev.signum() == delta.signum() {
+        if next.abs() > QTY_EPS {
+            *avg_entry = (prev.abs() * (*avg_entry) + ev.qty * ev.price) / next.abs();
         }
         if entry_opened_at_ms.is_none() {
-            *entry_opened_at_ms = Some(now_ms);
+            *entry_opened_at_ms = Some(ev.now_ms);
         }
     } else if next.abs() <= QTY_EPS {
         *avg_entry = 0.0;
         *entry_opened_at_ms = None;
     } else if next.signum() != prev.signum() {
-        *avg_entry = price;
-        *entry_opened_at_ms = Some(now_ms);
+        *avg_entry = ev.price;
+        *entry_opened_at_ms = Some(ev.now_ms);
     }
     *signed_inv = if next.abs() <= QTY_EPS { 0.0 } else { next };
 }
@@ -3118,38 +3122,28 @@ mod tests {
         let expected_ntl = touch_rep.eval_ledger.passive_exit_notional_usd
             + touch_rep.eval_ledger.taker_exit_notional_usd;
         assert!((touch_rep.eval_traded_notional_usd - expected_ntl).abs() < 1e-9);
-        assert!(
-            (touch_rep.eval_net_per_notional_bps.unwrap()
-                - (touch_rep.eval_ledger.paired_cycle_net_cash_usd / expected_ntl) * 10_000.0)
-                .abs()
-                < 1e-9
+        let bps = |v: f64| (v / expected_ntl) * 10_000.0;
+        let chk = |got: Option<f64>, raw: f64| assert!((got.unwrap() - bps(raw)).abs() < 1e-9);
+        chk(
+            touch_rep.eval_net_per_notional_bps,
+            touch_rep.eval_ledger.paired_cycle_net_cash_usd,
         );
-        assert!(
-            (touch_rep.eval_markout_1s_bps.unwrap()
-                - (touch_rep.eval_ledger.cumulative_1s_markout_usd / expected_ntl) * 10_000.0)
-                .abs()
-                < 1e-9
+        chk(
+            touch_rep.eval_markout_1s_bps,
+            touch_rep.eval_ledger.cumulative_1s_markout_usd,
         );
 
-        // 3. Order strictly inside `sweep_limit_px` fills immediately (`sweep_cleared_fills > 0`)
-        // even when `ask_px > order.price` (`price_through == false`).
+        let sw = Some(ReplayTakerSweep {
+            wallet_key: 0,
+            taker_is_buy: false,
+            is_twap_sub: false,
+            sweep_size_base: 2.0,
+            sweep_limit_px: Some(99.7),
+            touch_depleted_base: Some(0.0),
+        });
         let cleared_ticks = vec![
             mk_tick(1_000, 99.9, 5.0, 100.1, 5.0, None),
-            mk_tick(
-                1_100,
-                99.7,
-                5.0,
-                100.0,
-                5.0,
-                Some(ReplayTakerSweep {
-                    wallet_key: 0,
-                    taker_is_buy: false,
-                    is_twap_sub: false,
-                    sweep_size_base: 2.0,
-                    sweep_limit_px: Some(99.7),
-                    touch_depleted_base: Some(0.0),
-                }),
-            ),
+            mk_tick(1_100, 99.7, 5.0, 100.0, 5.0, sw),
         ];
         let cleared_rep = run_continuous_pipeline_replay(&touch_cfg, None, &cleared_ticks).unwrap();
         assert_eq!(cleared_rep.passive_open_fills, 1);
