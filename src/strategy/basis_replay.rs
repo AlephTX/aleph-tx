@@ -12,7 +12,7 @@ use crate::order_budget::{
 use crate::strategy::basis_core::{
     BasisCoreAction, BasisCoreConfig, BasisCoreEngine, BasisLegConstraints, BasisMarketContext,
     FundingClockSample, NormalizedLegBook, ResidualRecoveryPolicy, quantize_shared_step_qty,
-    quantize_step_qty,
+    quantize_step_qty, session_regime_at,
 };
 use crate::strategy::kalman_basis::SessionRegime;
 use crate::strategy::pipeline_driver::{
@@ -4679,6 +4679,832 @@ pub fn run_basis_benchmark() -> Result<BasisBenchmarkReport> {
     })
 }
 
+/// Side-by-side summary of one Track 02 same-event parity scenario comparing the live
+/// `SequentialBasisEngine` against [`run_continuous_basis_replay`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Track02ParityScenarioResult {
+    pub scenario_id: String,
+    pub passed: bool,
+    pub mismatch_reasons: Vec<String>,
+    pub replay_entries_filled: u64,
+    pub live_entries_filled: u64,
+    pub replay_exits_filled: u64,
+    pub live_exits_filled: u64,
+    pub replay_rate_limit_blocked_entries: u64,
+    pub live_rate_limit_blocked_entries: u64,
+    pub replay_single_leg_orphans: u64,
+    pub live_orphan_events: u64,
+    pub replay_orphan_unwind_fills: u64,
+    pub live_orphan_unwind_fills: u64,
+    pub replay_terminal_inv_primary: f64,
+    pub live_terminal_inv_entropy: f64,
+    pub replay_terminal_inv_hedge: f64,
+    pub live_terminal_inv_lighter: f64,
+}
+
+/// Aggregate deterministic Track 02 same-event parity report emitted by `cross_venue track02-parity`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Track02ParityReport {
+    pub schema: String,
+    pub all_passed: bool,
+    pub scenarios_total: usize,
+    pub scenarios_passed: usize,
+    pub scenarios: Vec<Track02ParityScenarioResult>,
+}
+
+struct LiveParityPendingLeg2 {
+    exec_at_ms: u64,
+    leg: crate::strategy::sequential_basis::SequentialLeg,
+    client_id: String,
+    is_buy: bool,
+    qty: Decimal,
+    limit_price: Decimal,
+    reduce_only: bool,
+    is_entry: bool,
+    is_exit: bool,
+}
+
+#[derive(Default)]
+struct LiveParityStats {
+    entries_filled: u64,
+    exits_filled: u64,
+    rate_limit_blocked_entries: u64,
+    orphan_unwind_fills: u64,
+    rate_limit_already_blocked_tick: bool,
+}
+
+fn build_sequential_config_for_parity(
+    cfg: &BasisReplayConfig,
+) -> crate::strategy::sequential_basis::EntropyLighterConfig {
+    use crate::strategy::sequential_basis::{
+        EntropyLighterConfig, LighterBudgetConfig, SequentialExecutionMode, SequentialLeg,
+        SequentialOrphanUnwindConfig, SessionBandParams, SessionBandsConfig,
+    };
+
+    let mut sq = EntropyLighterConfig {
+        network: "mainnet".to_owned(),
+        hl_dex: "io".to_owned(),
+        hl_coin: "io:PARITY".to_owned(),
+        lighter_market_id: 0,
+        lighter_symbol: "PARITY".to_owned(),
+        execution_mode: SequentialExecutionMode::SequentialBounded,
+        first_leg: match cfg.execution_latency.sequential_first_leg {
+            PairedLeg::Primary => SequentialLeg::Entropy,
+            PairedLeg::Hedge => SequentialLeg::Lighter,
+        },
+        dynamic_leg_switching: false,
+        enforce_roundtrip_fee_gate: true,
+        entropy_entry_fee_bps: cfg.primary_taker_fee_bps,
+        entropy_exit_fee_bps: cfg.primary_taker_fee_bps,
+        lighter_entry_fee_bps: cfg.hedge_taker_fee_bps,
+        lighter_exit_fee_bps: cfg.hedge_taker_fee_bps,
+        fee_rebate_bps: cfg.core.fee_rebate_bps,
+        entry_bp: cfg.core.entry_bp,
+        exit_bp: cfg.core.exit_bp,
+        max_entry_bp: cfg.core.max_entry_bp,
+        persist_ms: cfg.core.persist_ms,
+        post_trade_refresh_lock: cfg.core.post_trade_refresh_lock,
+        clip_usd: cfg.core.clip_usd,
+        max_notional_usd: cfg.core.max_notional_usd,
+        canary_max_order_usd: cfg.core.max_order_usd,
+        canary_max_total_notional_usd: cfg.core.max_total_notional_usd,
+        allocated_capital_usd: cfg.initial_capital_usd,
+        daily_loss_limit_pct: cfg.daily_loss_limit_pct,
+        ladder_floor_frac: cfg.core.ladder_floor_frac,
+        ladder_scale_bps: cfg.core.ladder_scale_bps,
+        ladder_convex_power: cfg.core.ladder_convex_power,
+        max_hold_ms: cfg.core.max_hold_ms,
+        max_entropy_book_age_ms: cfg.core.max_primary_book_age_ms,
+        max_lighter_book_age_ms: cfg.core.max_hedge_book_age_ms,
+        max_venue_clock_skew_ms: cfg.core.max_venue_clock_skew_ms,
+        slippage_bps: cfg.core.slippage_bps,
+        take_fraction: cfg.core.take_fraction,
+        max_oracle_divergence_bps: cfg.core.max_oracle_divergence_bps,
+        require_reference_oracle_for_entry: cfg.core.require_reference_oracle_for_entry,
+        residual_policy: ResidualRecoveryPolicy::PreferReduceOnlySurvivingLeg,
+        adl_delta_breaker: cfg.core.adl_delta_breaker,
+        kalman_basis: cfg.core.kalman_basis,
+        funding_settlement: cfg.core.funding_settlement,
+        multi_oracle: cfg.core.multi_oracle,
+        latency_budget: cfg.core.latency_budget,
+        spread_cost_entry_coeff: cfg.core.spread_cost_entry_coeff,
+        slow_band_enabled: false,
+        toxicity_guard: cfg.core.toxicity_guard,
+        orphan_unwind: SequentialOrphanUnwindConfig {
+            enabled: true,
+            unwind_delay_ms: cfg.execution_latency.orphan_unwind.unwind_delay_ms.max(1),
+            max_recovery_window_ms: cfg.execution_latency.orphan_unwind.max_hold_ms.max(1) as i64,
+            flatten_slippage_bps: cfg.execution_latency.orphan_unwind.protective_limit_bps,
+            max_retries: cfg.execution_latency.orphan_unwind.max_retries.max(1),
+            ..SequentialOrphanUnwindConfig::default()
+        },
+        ..EntropyLighterConfig::default()
+    };
+
+    if let Some(sb) = &cfg.core.session_bands {
+        sq.session_bands = SessionBandsConfig {
+            enabled: sb.enabled,
+            us_rth: SessionBandParams {
+                entry_bp: sb.us_rth.entry_bp,
+                exit_bp: sb.us_rth.exit_bp,
+                max_entry_bp: sb.us_rth.max_entry_bp,
+                slippage_bps: sb.us_rth.slippage_bps,
+            },
+            non_rth: SessionBandParams {
+                entry_bp: sb.non_rth.entry_bp,
+                exit_bp: sb.non_rth.exit_bp,
+                max_entry_bp: sb.non_rth.max_entry_bp,
+                slippage_bps: sb.non_rth.slippage_bps,
+            },
+        };
+    } else {
+        sq.session_bands.enabled = false;
+    }
+
+    if let Some(ReplayLegBudgetConfig::LighterStandard(lb)) =
+        &cfg.execution_latency.hedge_order_budget
+    {
+        let mut lb_cfg = LighterBudgetConfig {
+            soft_entry_cap_rest: ((lb.max_rest_per_window * u32::from(lb.entry_soft_cap_pct))
+                / 100)
+                .clamp(1, LighterStandardBudget::REST_HARD_CAP_PER_MIN),
+            tx_type_soft_entry_cap: ((lb.max_creates_per_window
+                * u32::from(lb.entry_soft_cap_pct))
+                / 100)
+                .clamp(1, LighterStandardBudget::TX_TYPE_HARD_CAP_PER_MIN),
+            cooldown_ms_on_rate_limit: lb
+                .cooldown_ms_on_rate_limit
+                .max(LighterStandardBudget::MIN_COOLDOWN_MS),
+            max_consecutive_rate_limits_before_halt: lb.max_consecutive_rate_limits_before_halt,
+            shared_quota_dir: None,
+        };
+        if lb_cfg.cooldown_ms_on_rate_limit < LighterStandardBudget::MIN_COOLDOWN_MS {
+            lb_cfg.cooldown_ms_on_rate_limit = LighterStandardBudget::MIN_COOLDOWN_MS;
+        }
+        sq.lighter_budget = lb_cfg;
+    }
+    sq
+}
+
+struct ParityFillReq {
+    leg: crate::strategy::sequential_basis::SequentialLeg,
+    is_buy: bool,
+    qty: Decimal,
+    limit_price: Decimal,
+    reduce_only: bool,
+}
+
+struct LiveParityDriver<'a> {
+    cfg: &'a BasisReplayConfig,
+    constraints: &'a crate::strategy::sequential_basis::SequentialLegConstraints,
+    daily_loss: &'a DailyLossGuard,
+    engine: crate::strategy::sequential_basis::SequentialBasisEngine,
+    mono_ns: u64,
+    pending_leg2: Option<LiveParityPendingLeg2>,
+    sim_pos_entropy: Decimal,
+    sim_pos_lighter: Decimal,
+    stats: LiveParityStats,
+}
+
+impl<'a> LiveParityDriver<'a> {
+    fn fee_for(&self, leg: crate::strategy::sequential_basis::SequentialLeg) -> f64 {
+        use crate::strategy::sequential_basis::SequentialLeg;
+        match leg {
+            SequentialLeg::Entropy => self.cfg.primary_taker_fee_bps,
+            SequentialLeg::Lighter => self.cfg.hedge_taker_fee_bps,
+        }
+    }
+
+    fn delay_for(&self, leg: crate::strategy::sequential_basis::SequentialLeg) -> u64 {
+        use crate::strategy::sequential_basis::SequentialLeg;
+        match leg {
+            SequentialLeg::Entropy => self.cfg.execution_latency.primary_order_delay_ms,
+            SequentialLeg::Lighter => self.cfg.execution_latency.hedge_order_delay_ms,
+        }
+    }
+
+    fn fill_leg(
+        &mut self,
+        frame: &BasisReplayFrame,
+        req: ParityFillReq,
+    ) -> (Decimal, Decimal, f64) {
+        use crate::strategy::sequential_basis::SequentialLeg;
+        let book = match req.leg {
+            SequentialLeg::Entropy => &frame.primary,
+            SequentialLeg::Lighter => &frame.hedge,
+        };
+        let fee_bps = self.fee_for(req.leg);
+        let step = self.constraints.step_for(req.leg);
+        let leg_pos = match req.leg {
+            SequentialLeg::Entropy => &mut self.sim_pos_entropy,
+            SequentialLeg::Lighter => &mut self.sim_pos_lighter,
+        };
+        let cap_qty = if req.reduce_only {
+            if req.is_buy {
+                if *leg_pos < Decimal::ZERO {
+                    req.qty.min((-*leg_pos).abs())
+                } else {
+                    Decimal::ZERO
+                }
+            } else if *leg_pos > Decimal::ZERO {
+                req.qty.min(*leg_pos)
+            } else {
+                Decimal::ZERO
+            }
+        } else {
+            req.qty
+        };
+        let vis = book.visible_size_within_limit(req.is_buy, req.limit_price);
+        let exec_qty = quantize_step_qty(cap_qty.min(vis), step).unwrap_or(Decimal::ZERO);
+        if exec_qty > Decimal::ZERO
+            && let Some(vwap) = book.vwap_within_limit(req.is_buy, req.limit_price, exec_qty)
+        {
+            let fee_usd = exec_qty.to_f64().unwrap_or(0.0)
+                * vwap.to_f64().unwrap_or(0.0)
+                * (fee_bps / 10_000.0);
+            if req.is_buy {
+                *leg_pos += exec_qty;
+            } else {
+                *leg_pos -= exec_qty;
+            }
+            return (exec_qty, vwap, fee_usd);
+        }
+        (Decimal::ZERO, Decimal::ZERO, 0.0)
+    }
+
+    fn handle_action(
+        &mut self,
+        frame: &BasisReplayFrame,
+        action: crate::strategy::sequential_basis::SequentialAction,
+    ) -> Result<()> {
+        use crate::strategy::sequential_basis::SequentialAction;
+
+        let mut cur = action;
+        loop {
+            match cur {
+                SequentialAction::Hold { reason } => {
+                    if reason == "rate_budget_blocked"
+                        && !self.stats.rate_limit_already_blocked_tick
+                    {
+                        self.stats.rate_limit_blocked_entries += 1;
+                        self.stats.rate_limit_already_blocked_tick = true;
+                    }
+                    break;
+                }
+                SequentialAction::DispatchLeg1 {
+                    leg,
+                    client_id,
+                    is_buy,
+                    qty,
+                    limit_price,
+                    reduce_only,
+                    ..
+                } => {
+                    let (filled, avg_px, fee_usd) = self.fill_leg(
+                        frame,
+                        ParityFillReq {
+                            leg,
+                            is_buy,
+                            qty,
+                            limit_price,
+                            reduce_only,
+                        },
+                    );
+                    self.mono_ns += 100_000;
+                    let status = if filled > Decimal::ZERO {
+                        "filled"
+                    } else {
+                        "canceled"
+                    };
+                    cur = self.engine.on_leg1_terminal(
+                        frame.now_ms,
+                        self.mono_ns,
+                        &client_id,
+                        Some("l1"),
+                        filled,
+                        avg_px,
+                        fee_usd,
+                        status,
+                        &frame.primary,
+                        &frame.hedge,
+                        self.daily_loss,
+                    )?;
+                }
+                SequentialAction::DispatchLeg2 {
+                    leg,
+                    client_id,
+                    is_buy,
+                    qty,
+                    limit_price,
+                    is_entry,
+                    is_exit,
+                    reduce_only,
+                    ..
+                } => {
+                    let d_ms = self.delay_for(leg);
+                    if d_ms > 0 {
+                        self.pending_leg2 = Some(LiveParityPendingLeg2 {
+                            exec_at_ms: frame.now_ms.saturating_add(d_ms),
+                            leg,
+                            client_id,
+                            is_buy,
+                            qty,
+                            limit_price,
+                            reduce_only,
+                            is_entry,
+                            is_exit,
+                        });
+                        break;
+                    }
+                    let (filled, avg_px, fee_usd) = self.fill_leg(
+                        frame,
+                        ParityFillReq {
+                            leg,
+                            is_buy,
+                            qty,
+                            limit_price,
+                            reduce_only,
+                        },
+                    );
+                    if filled > Decimal::ZERO {
+                        if is_entry {
+                            self.stats.entries_filled += 1;
+                        }
+                        if is_exit {
+                            self.stats.exits_filled += 1;
+                        }
+                    }
+                    self.mono_ns += 100_000;
+                    let status = if filled > Decimal::ZERO {
+                        "filled"
+                    } else {
+                        "canceled"
+                    };
+                    cur = self.engine.on_leg2_terminal(
+                        frame.now_ms,
+                        self.mono_ns,
+                        &client_id,
+                        Some("l2"),
+                        filled,
+                        avg_px,
+                        fee_usd,
+                        status,
+                        &frame.primary,
+                        &frame.hedge,
+                        self.daily_loss,
+                    )?;
+                }
+                SequentialAction::DispatchOrphanUnwind {
+                    leg,
+                    client_id,
+                    is_buy,
+                    qty,
+                    limit_price,
+                    reduce_only,
+                    ..
+                } => {
+                    let (filled, avg_px, fee_usd) = self.fill_leg(
+                        frame,
+                        ParityFillReq {
+                            leg,
+                            is_buy,
+                            qty,
+                            limit_price,
+                            reduce_only,
+                        },
+                    );
+                    if filled > Decimal::ZERO {
+                        self.stats.orphan_unwind_fills += 1;
+                    }
+                    self.mono_ns += 100_000;
+                    let status = if filled > Decimal::ZERO {
+                        "filled"
+                    } else {
+                        "canceled"
+                    };
+                    cur = self.engine.on_orphan_unwind_terminal(
+                        frame.now_ms,
+                        self.mono_ns,
+                        &client_id,
+                        Some("uw"),
+                        filled,
+                        avg_px,
+                        fee_usd,
+                        status,
+                        &frame.primary,
+                        &frame.hedge,
+                        self.daily_loss,
+                    )?;
+                }
+                SequentialAction::EmergencyReduceLeg { .. }
+                | SequentialAction::HaltAndFlatten { .. } => {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn drive_sequential_engine_parity(
+    scenario_id: &str,
+    cfg: &BasisReplayConfig,
+    frames: &[BasisReplayFrame],
+) -> Result<Track02ParityScenarioResult> {
+    use crate::strategy::sequential_basis::{
+        SequentialBasisEngine, SequentialLeg, SequentialLegConstraints,
+    };
+
+    let replay_rep = run_continuous_basis_replay(cfg, frames)?;
+
+    let sq_cfg = build_sequential_config_for_parity(cfg);
+    let constraints = SequentialLegConstraints::default();
+    let engine = SequentialBasisEngine::new(sq_cfg, constraints, 120_001, 1)?;
+    let start_day = sim_utc_day(frames[0].now_ms);
+    let daily_loss = DailyLossGuard::open(
+        None,
+        cfg.daily_loss_limit_pct,
+        cfg.initial_capital_usd,
+        start_day,
+    )?;
+
+    let mut fired_bursts = vec![false; cfg.execution_latency.synthetic_rate_limit_bursts.len()];
+    let mut driver = LiveParityDriver {
+        cfg,
+        constraints: &constraints,
+        daily_loss: &daily_loss,
+        engine,
+        mono_ns: 1_000_000,
+        pending_leg2: None,
+        sim_pos_entropy: Decimal::ZERO,
+        sim_pos_lighter: Decimal::ZERO,
+        stats: LiveParityStats::default(),
+    };
+
+    for frame in frames {
+        driver.stats.rate_limit_already_blocked_tick = false;
+        for (idx, burst) in cfg
+            .execution_latency
+            .synthetic_rate_limit_bursts
+            .iter()
+            .enumerate()
+        {
+            if !fired_bursts[idx] && frame.now_ms >= burst.trigger_at_ms {
+                fired_bursts[idx] = true;
+                let sq_leg = match burst.leg {
+                    PairedLeg::Primary => SequentialLeg::Entropy,
+                    PairedLeg::Hedge => SequentialLeg::Lighter,
+                };
+                let _ = driver.engine.budget_mut().record_rate_limit(
+                    sq_leg,
+                    frame.now_ms,
+                    burst.retry_after_ms,
+                );
+            }
+        }
+
+        if let Some(p2) = driver.pending_leg2.as_ref()
+            && frame.now_ms >= p2.exec_at_ms
+        {
+            let p2 = driver.pending_leg2.take().expect("checked");
+            let (filled, avg_px, fee_usd) = driver.fill_leg(
+                frame,
+                ParityFillReq {
+                    leg: p2.leg,
+                    is_buy: p2.is_buy,
+                    qty: p2.qty,
+                    limit_price: p2.limit_price,
+                    reduce_only: p2.reduce_only,
+                },
+            );
+            if filled > Decimal::ZERO {
+                if p2.is_entry {
+                    driver.stats.entries_filled += 1;
+                }
+                if p2.is_exit {
+                    driver.stats.exits_filled += 1;
+                }
+            }
+            driver.mono_ns += 100_000;
+            let status = if filled > Decimal::ZERO {
+                "filled"
+            } else {
+                "canceled"
+            };
+            let next_act = driver.engine.on_leg2_terminal(
+                frame.now_ms,
+                driver.mono_ns,
+                &p2.client_id,
+                Some("l2d"),
+                filled,
+                avg_px,
+                fee_usd,
+                status,
+                &frame.primary,
+                &frame.hedge,
+                &daily_loss,
+            )?;
+            driver.handle_action(frame, next_act)?;
+        }
+
+        driver.mono_ns += 100_000;
+        let act = driver.engine.on_books_with_context(
+            frame.now_ms,
+            driver.mono_ns,
+            &frame.primary,
+            &frame.hedge,
+            &daily_loss,
+            frame.reference_oracle_px,
+            BasisMarketContext {
+                funding_clock: frame.funding_clock,
+                hedge_rtt_ms: frame.hedge_rtt_ms,
+                realized_vol_bps_per_sqrt_s: frame.realized_vol_bps_per_sqrt_s,
+                ..BasisMarketContext::default()
+            },
+        );
+        driver.handle_action(frame, act)?;
+    }
+
+    let engine = &driver.engine;
+    let stats = &driver.stats;
+    let live_inv_e = engine.inv_entropy().to_f64().unwrap_or(0.0);
+    let live_inv_l = engine.inv_lighter().to_f64().unwrap_or(0.0);
+    let mut mismatch_reasons = Vec::new();
+    if replay_rep.entries_filled != stats.entries_filled {
+        mismatch_reasons.push(format!(
+            "entries_filled mismatch: replay={} live={}",
+            replay_rep.entries_filled, stats.entries_filled
+        ));
+    }
+    if replay_rep.exits_filled != stats.exits_filled {
+        mismatch_reasons.push(format!(
+            "exits_filled mismatch: replay={} live={}",
+            replay_rep.exits_filled, stats.exits_filled
+        ));
+    }
+    if replay_rep.rate_limit_blocked_entries != stats.rate_limit_blocked_entries {
+        mismatch_reasons.push(format!(
+            "rate_limit_blocked_entries mismatch: replay={} live={}",
+            replay_rep.rate_limit_blocked_entries, stats.rate_limit_blocked_entries
+        ));
+    }
+    if replay_rep.single_leg_orphans != engine.counters.orphan_events {
+        mismatch_reasons.push(format!(
+            "orphan_events mismatch: replay={} live={}",
+            replay_rep.single_leg_orphans, engine.counters.orphan_events
+        ));
+    }
+    if replay_rep.orphan_unwind_fills != stats.orphan_unwind_fills {
+        mismatch_reasons.push(format!(
+            "orphan_unwind_fills mismatch: replay={} live={}",
+            replay_rep.orphan_unwind_fills, stats.orphan_unwind_fills
+        ));
+    }
+    if (replay_rep.terminal_inv_primary - live_inv_e).abs() > 1e-6 {
+        mismatch_reasons.push(format!(
+            "terminal_inv_primary mismatch: replay={} live={}",
+            replay_rep.terminal_inv_primary, live_inv_e
+        ));
+    }
+    if (replay_rep.terminal_inv_hedge - live_inv_l).abs() > 1e-6 {
+        mismatch_reasons.push(format!(
+            "terminal_inv_hedge mismatch: replay={} live={}",
+            replay_rep.terminal_inv_hedge, live_inv_l
+        ));
+    }
+
+    Ok(Track02ParityScenarioResult {
+        scenario_id: scenario_id.to_owned(),
+        passed: mismatch_reasons.is_empty(),
+        mismatch_reasons,
+        replay_entries_filled: replay_rep.entries_filled,
+        live_entries_filled: stats.entries_filled,
+        replay_exits_filled: replay_rep.exits_filled,
+        live_exits_filled: stats.exits_filled,
+        replay_rate_limit_blocked_entries: replay_rep.rate_limit_blocked_entries,
+        live_rate_limit_blocked_entries: stats.rate_limit_blocked_entries,
+        replay_single_leg_orphans: replay_rep.single_leg_orphans,
+        live_orphan_events: engine.counters.orphan_events,
+        replay_orphan_unwind_fills: replay_rep.orphan_unwind_fills,
+        live_orphan_unwind_fills: stats.orphan_unwind_fills,
+        replay_terminal_inv_primary: replay_rep.terminal_inv_primary,
+        live_terminal_inv_entropy: live_inv_e,
+        replay_terminal_inv_hedge: replay_rep.terminal_inv_hedge,
+        live_terminal_inv_lighter: live_inv_l,
+    })
+}
+
+fn parity_frame(
+    now_ms: u64,
+    p_bid: &str,
+    p_ask: &str,
+    h_bid: &str,
+    h_ask: &str,
+) -> Result<BasisReplayFrame> {
+    Ok(BasisReplayFrame {
+        now_ms,
+        primary: NormalizedLegBook::from_l1(
+            now_ms,
+            now_ms,
+            p_bid.parse()?,
+            Decimal::new(10, 0),
+            p_ask.parse()?,
+            Decimal::new(10, 0),
+        )?,
+        hedge: NormalizedLegBook::from_l1(
+            now_ms,
+            now_ms,
+            h_bid.parse()?,
+            Decimal::new(10, 0),
+            h_ask.parse()?,
+            Decimal::new(10, 0),
+        )?,
+        reference_oracle_px: Some("100.00".parse()?),
+        regime: session_regime_at(now_ms),
+        primary_lease_ok: true,
+        adl_shock: None,
+        funding_clock: None,
+        hedge_rtt_ms: None,
+        realized_vol_bps_per_sqrt_s: None,
+    })
+}
+
+fn parity_base_config(start_ms: u64, end_ms: u64) -> BasisReplayConfig {
+    BasisReplayConfig {
+        core: BasisCoreConfig {
+            primary_venue_id: "entropy".into(),
+            hedge_venue_id: "lighter".into(),
+            entry_bp: 5.0,
+            exit_bp: 0.0,
+            max_entry_bp: 40.0,
+            persist_ms: 0,
+            post_trade_refresh_lock: true,
+            clip_usd: 50.0,
+            max_notional_usd: 100.0,
+            max_order_usd: 50.0,
+            max_total_notional_usd: 100.0,
+            ladder_floor_frac: 0.25,
+            ladder_scale_bps: 0.0,
+            ladder_convex_power: 1.0,
+            max_hold_ms: 86_400_000,
+            max_primary_book_age_ms: 5_000,
+            max_hedge_book_age_ms: 5_000,
+            max_venue_clock_skew_ms: 5_000,
+            slippage_bps: 8.0,
+            max_oracle_divergence_bps: 50.0,
+            require_reference_oracle_for_entry: false,
+            residual_policy: ResidualRecoveryPolicy::PreferReduceOnlySurvivingLeg,
+            adl_delta_breaker: AdlDeltaBreakerConfig::default(),
+            kalman_basis: None,
+            funding_settlement: Default::default(),
+            multi_oracle: None,
+            latency_budget: Default::default(),
+            spread_cost_entry_coeff: 0.0,
+            primary_entry_fee_bps: 0.90,
+            primary_exit_fee_bps: 0.90,
+            hedge_entry_fee_bps: 0.0,
+            hedge_exit_fee_bps: 0.0,
+            fee_rebate_bps: 0.0,
+            take_fraction: 1.0,
+            session_bands: None,
+            toxicity_guard: Default::default(),
+        },
+        constraints: BasisLegConstraints::default(),
+        window: ReplayWindowSpec {
+            warmup_start_ms: start_ms,
+            eval_start_ms: start_ms,
+            eval_end_ms: end_ms,
+            drain_end_ms: end_ms,
+        },
+        initial_capital_usd: 500.0,
+        daily_loss_limit_pct: 0.05,
+        primary_taker_fee_bps: 0.90,
+        hedge_taker_fee_bps: 0.0,
+        tape_session_regime: SessionRegime::OffHours,
+        use_dynamic_session_regime: true,
+        execution_latency: ReplayExecutionLatencyConfig {
+            execution_mode: ReplayExecutionMode::SequentialBounded,
+            sequential_first_leg: PairedLeg::Primary,
+            enforce_roundtrip_fee_gate: true,
+            ..ReplayExecutionLatencyConfig::default()
+        },
+    }
+}
+
+/// Run the 4 deterministic Track 02 same-event parity checks comparing
+/// [`SequentialBasisEngine`] and [`run_continuous_basis_replay`].
+pub fn run_track02_same_event_parity() -> Result<Track02ParityReport> {
+    use crate::strategy::basis_core::{BasisSessionBandParams, BasisSessionBandsConfig};
+
+    // Scenario 1: Persist timer + roundtrip entry/exit fill parity.
+    let mut cfg1 = parity_base_config(1_000, 5_000);
+    cfg1.core.persist_ms = 100;
+    let frames1 = vec![
+        parity_frame(1_000, "99.99", "100.00", "100.15", "100.16")?, // starts persist timer
+        parity_frame(1_100, "99.99", "100.00", "100.15", "100.16")?, // persists -> entry
+        parity_frame(2_500, "100.10", "100.12", "100.04", "100.06")?, // closes roundtrip
+    ];
+    let s1 = drive_sequential_engine_parity("persist_entry_and_exit_roundtrip", &cfg1, &frames1)?;
+
+    // Scenario 2: Session bands (US_RTH 5bp vs Non-RTH 12bp) under identical 9bp spread.
+    let mut off_hours_ts = 1_700_000_000_000u64;
+    while session_regime_at(off_hours_ts) != SessionRegime::OffHours {
+        off_hours_ts += 3_600_000;
+    }
+    let mut us_rth_ts = off_hours_ts + 3_600_000;
+    while session_regime_at(us_rth_ts) != SessionRegime::UsRth {
+        us_rth_ts += 3_600_000;
+    }
+    let mut cfg2 = parity_base_config(off_hours_ts, us_rth_ts + 10_000);
+    cfg2.core.session_bands = Some(BasisSessionBandsConfig {
+        enabled: true,
+        us_rth: BasisSessionBandParams {
+            entry_bp: 5.0,
+            exit_bp: 0.0,
+            max_entry_bp: 35.0,
+            slippage_bps: 8.0,
+            persist_ms: None,
+        },
+        non_rth: BasisSessionBandParams {
+            entry_bp: 12.0,
+            exit_bp: 0.0,
+            max_entry_bp: 40.0,
+            slippage_bps: 10.0,
+            persist_ms: None,
+        },
+    });
+    let frames2 = vec![
+        parity_frame(off_hours_ts, "99.99", "100.00", "100.09", "100.10")?, // 9bp < 13.8bp Non-RTH -> blocked
+        parity_frame(us_rth_ts, "99.99", "100.00", "100.09", "100.10")?, // 9bp >= 6.8bp US_RTH -> enters
+        parity_frame(us_rth_ts + 2_000, "100.10", "100.12", "100.04", "100.06")?, // closes
+    ];
+    let s2 = drive_sequential_engine_parity(
+        "session_bands_us_rth_vs_off_hours_gating",
+        &cfg2,
+        &frames2,
+    )?;
+
+    // Scenario 3: HTTP 429 cooldown blocks new entry while keeping reduce-only exit exempt.
+    let mut cfg3 = parity_base_config(2_000, 10_000);
+    cfg3.execution_latency.hedge_order_budget = Some(ReplayLegBudgetConfig::LighterStandard(
+        LighterStandardLegBudgetConfig {
+            window_ms: 60_000,
+            max_creates_per_window: 40,
+            max_cancels_per_window: 40,
+            max_rest_per_window: 60,
+            entry_soft_cap_pct: 100,
+            cooldown_ms_on_rate_limit: 60_000,
+            max_consecutive_rate_limits_before_halt: 3,
+        },
+    ));
+    cfg3.execution_latency.synthetic_rate_limit_bursts = vec![SyntheticRateLimitBurst {
+        trigger_at_ms: 3_000,
+        leg: PairedLeg::Hedge,
+        retry_after_ms: None,
+    }];
+    let frames3 = vec![
+        parity_frame(2_000, "99.99", "100.00", "100.15", "100.16")?, // enters $50 before 429
+        parity_frame(3_100, "99.99", "100.00", "100.15", "100.16")?, // second $50 entry blocked by 429 cooldown
+        parity_frame(5_000, "100.10", "100.12", "100.04", "100.06")?, // exempt exit allowed during 429 cooldown
+    ];
+    let s3 = drive_sequential_engine_parity(
+        "rate_limit_cooldown_entry_block_exit_allow",
+        &cfg3,
+        &frames3,
+    )?;
+
+    // Scenario 4: Bounded orphan unwind after Leg 2 miss flattens Leg 1 symmetrically.
+    let mut cfg4 = parity_base_config(1_000, 10_000);
+    cfg4.execution_latency.primary_order_delay_ms = 0;
+    cfg4.execution_latency.hedge_order_delay_ms = 50;
+    cfg4.execution_latency.orphan_unwind = OrphanUnwindConfig {
+        enabled: true,
+        unwind_delay_ms: 10,
+        protective_limit_bps: 20.0,
+        max_retries: 3,
+        retry_interval_ms: 10,
+        max_hold_ms: 1_000,
+    };
+    let frames4 = vec![
+        parity_frame(2_000, "99.98", "100.00", "100.12", "100.14")?, // Primary fills 100.00, Leg 2 queued 2050
+        parity_frame(2_050, "99.98", "100.00", "99.50", "99.52")?,   // Leg 2 misses -> arms orphan
+        parity_frame(2_060, "99.98", "100.00", "99.50", "99.52")?, // >= 10ms -> bounded unwind flattens Primary
+    ];
+    let s4 = drive_sequential_engine_parity("orphan_unwind_bounded_recovery", &cfg4, &frames4)?;
+
+    let scenarios = vec![s1, s2, s3, s4];
+    let scenarios_passed = scenarios.iter().filter(|s| s.passed).count();
+    let scenarios_total = scenarios.len();
+    let all_passed = scenarios_passed == scenarios_total;
+    Ok(Track02ParityReport {
+        schema: "alephtx_track02_same_event_parity_v1".to_owned(),
+        all_passed,
+        scenarios_total,
+        scenarios_passed,
+        scenarios,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6743,6 +7569,19 @@ mod tests {
             rep.peak_portfolio_entry_reserved_gross_notional_usd > 250.0,
             "clip_usd_override=150 should produce ~300 paired gross notional, got {}",
             rep.peak_portfolio_entry_reserved_gross_notional_usd
+        );
+    }
+
+    #[test]
+    fn track02_same_event_parity_all_scenarios_pass() {
+        let rep = run_track02_same_event_parity().expect("Track 02 parity suite should run");
+        assert_eq!(rep.schema, "alephtx_track02_same_event_parity_v1");
+        assert_eq!(rep.scenarios_total, 4);
+        assert_eq!(rep.scenarios_passed, 4);
+        assert!(
+            rep.all_passed,
+            "all Track 02 same-event parity scenarios must pass: {:#?}",
+            rep.scenarios
         );
     }
 }
