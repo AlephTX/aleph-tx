@@ -186,9 +186,10 @@ fn hotpath_steady_state_is_zero_alloc_on_current_thread() {
         );
     }
 
-    let buf = build_hotpath_shm_buffer();
-    // SAFETY: `buf` outlives `reader` and is immutable for the duration of the test.
-    let mut reader = unsafe { ShmReader::from_aligned_slice(&buf, 2).expect("valid aligned SHM") };
+    let mut buf = build_hotpath_shm_buffer();
+    // SAFETY: `buf` outlives `reader` and is not mutated non-atomically for the duration of the test.
+    let mut reader =
+        unsafe { ShmReader::from_aligned_slice(&mut buf, 2).expect("valid aligned SHM") };
     let mut vol_sig = VolNormalizedSignal::new(VolNormalizerConfig::default());
     let tox_clf = MonotonicToxicityClassifier::default();
     let cancel_shield = LeadVenueCancelShield::new(LeadVenueCancelShieldConfig::default());
@@ -208,12 +209,13 @@ fn hotpath_steady_state_is_zero_alloc_on_current_thread() {
         &mut turnover_ctrl,
         &warmup_hist,
     );
+    drop(reader);
 
     let counter = ScopedThreadAllocCounter::enter();
     // Also verify constructing `ShmReader::from_aligned_slice` itself is zero-alloc.
-    // SAFETY: `buf` outlives `warm_reader` and is immutable.
+    // SAFETY: `buf` outlives `warm_reader` and is not mutated non-atomically.
     let mut warm_reader =
-        unsafe { ShmReader::from_aligned_slice(&buf, 2).expect("valid aligned SHM") };
+        unsafe { ShmReader::from_aligned_slice(&mut buf, 2).expect("valid aligned SHM") };
     for i in 1..=10_000 {
         run_hotpath_step(
             i,

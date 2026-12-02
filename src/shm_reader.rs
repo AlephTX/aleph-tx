@@ -19,7 +19,10 @@ impl ShmReader {
     /// The caller must guarantee that `buf` outlives the returned `ShmReader` and is not
     /// mutated non-atomically while this reader is alive.
     #[inline(always)]
-    pub unsafe fn from_aligned_slice(buf: &[Align64], num_symbols: usize) -> anyhow::Result<Self> {
+    pub unsafe fn from_aligned_slice(
+        buf: &mut [Align64],
+        num_symbols: usize,
+    ) -> anyhow::Result<Self> {
         // SAFETY: Forwarded directly to `aleph_shm::ShmReader::from_aligned_slice`.
         Ok(Self(unsafe {
             aleph_shm::ShmReader::from_aligned_slice(buf, num_symbols)?

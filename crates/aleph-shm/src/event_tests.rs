@@ -3,9 +3,9 @@ use super::*;
 #[cfg(not(loom))]
 mod std_tests {
     use super::*;
+    use aleph_abi::OrderCreatedV2Params;
     #[cfg(not(miri))]
-    use aleph_abi::FeeSource;
-    use aleph_abi::{OrderCreatedV2Params, OrderFilledV1Params, OrderFilledV2Params};
+    use aleph_abi::{FeeSource, OrderFilledV1Params, OrderFilledV2Params};
 
     #[cfg(not(miri))]
     fn ring_v2(index: u64, generation: u64, event: ShmPrivateEventV2) -> ShmEventReaderV2 {
@@ -273,10 +273,11 @@ mod std_tests {
         v1_buf[0].0[0..8].copy_from_slice(&1u64.to_ne_bytes());
         v1_buf[0].0[8..16].copy_from_slice(&2u64.to_ne_bytes());
         let ev1 = ShmPrivateEvent::order_created(0, 2, 1, 55, 0.25, true);
-        v1_buf[1]
-            .0
-            .copy_from_slice(&unsafe { std::mem::transmute::<ShmPrivateEvent, [u8; 64]>(ev1) });
-        let mut r1 = unsafe { ShmEventReader::from_aligned_slice(&v1_buf).unwrap() };
+        // SAFETY: `v1_buf[1]` is 64B-aligned and zero-initialized; `ptr::write` avoids reading struct padding.
+        unsafe {
+            std::ptr::write(v1_buf[1..2].as_mut_ptr().cast::<ShmPrivateEvent>(), ev1);
+        }
+        let mut r1 = unsafe { ShmEventReader::from_aligned_slice(&mut v1_buf).unwrap() };
         assert_eq!(r1.try_read().unwrap().order_id, 55);
         assert!(r1.try_read().is_none());
 
@@ -296,9 +297,10 @@ mod std_tests {
             is_ask: false,
             timestamp_ns: 1234,
         });
-        let raw2 = unsafe { std::mem::transmute::<ShmPrivateEventV2, [[u8; 64]; 2]>(ev2) };
-        v2_buf[1].0.copy_from_slice(&raw2[0]);
-        v2_buf[2].0.copy_from_slice(&raw2[1]);
+        // SAFETY: `v2_buf[1..3]` is 128B (2 x Align64, 64B-aligned) and `ptr::write` avoids struct padding reads.
+        unsafe {
+            std::ptr::write(v2_buf[1..3].as_mut_ptr().cast::<ShmPrivateEventV2>(), ev2);
+        }
         let mut r2 = ShmEventReaderV2::from_boxed_aligned(v2_buf).unwrap();
         let got = r2.try_read().unwrap();
         assert_eq!(

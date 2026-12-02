@@ -183,7 +183,7 @@ impl ShmReader {
     /// # Safety
     /// The caller must guarantee that `buf` outlives the returned `ShmReader` and is not
     /// mutated non-atomically while this reader is alive.
-    pub unsafe fn from_aligned_slice(buf: &[Align64], num_symbols: usize) -> ShmResult<Self> {
+    pub unsafe fn from_aligned_slice(buf: &mut [Align64], num_symbols: usize) -> ShmResult<Self> {
         validate_bbo_bounds(std::mem::size_of_val(buf), num_symbols)?;
         let magic_offset = NUM_SYMBOLS * VERSION_SIZE + FEEDER_RECEIPT_NS_OFFSET;
         let magic = read_aligned_magic(buf, magic_offset);
@@ -194,7 +194,7 @@ impl ShmReader {
         }
         Ok(Self::from_parts(
             ShmBacking::Borrowed,
-            buf.as_ptr().cast::<u8>(),
+            buf.as_mut_ptr().cast::<u8>().cast_const(),
             num_symbols,
         ))
     }

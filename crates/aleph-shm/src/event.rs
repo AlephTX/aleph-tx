@@ -95,11 +95,11 @@ impl ShmEventReader {
     ///
     /// # Safety
     /// The caller must guarantee `buf` outlives `Self` and is not mutated non-atomically.
-    pub unsafe fn from_aligned_slice(buf: &[Align64]) -> ShmResult<Self> {
+    pub unsafe fn from_aligned_slice(buf: &mut [Align64]) -> ShmResult<Self> {
         validate_ring_len(std::mem::size_of_val(buf), V1_TOTAL_SIZE, "Shared memory")?;
         Ok(Self::from_parts(
             ShmBacking::Borrowed,
-            buf.as_ptr().cast::<u8>(),
+            buf.as_mut_ptr().cast::<u8>().cast_const(),
         ))
     }
 
@@ -327,7 +327,7 @@ impl ShmEventReaderV2 {
     ///
     /// # Safety
     /// The caller must guarantee `buf` outlives `Self` and is not mutated non-atomically.
-    pub unsafe fn from_aligned_slice(buf: &[Align64]) -> ShmResult<Self> {
+    pub unsafe fn from_aligned_slice(buf: &mut [Align64]) -> ShmResult<Self> {
         validate_ring_len(
             std::mem::size_of_val(buf),
             V2_TOTAL_SIZE,
@@ -335,7 +335,7 @@ impl ShmEventReaderV2 {
         )?;
         Ok(Self::from_parts(
             ShmBacking::Borrowed,
-            buf.as_ptr().cast::<u8>(),
+            buf.as_mut_ptr().cast::<u8>().cast_const(),
         ))
     }
 

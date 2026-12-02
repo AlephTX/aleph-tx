@@ -236,9 +236,23 @@ mod std_tests {
 
     fn write_aligned_depth_slot(buf: &mut [Align64], sym: u16, exch: u8, snap: &ShmDepthSnapshot) {
         let chunk = ShmDepthReader::slot_offset(sym, exch) / 64;
-        let raw = unsafe { std::mem::transmute::<ShmDepthSnapshot, [[u8; 64]; 4]>(*snap) };
-        for (i, line) in raw.iter().enumerate() {
-            buf[chunk + i].0.copy_from_slice(line);
+        // Buffer starts zero-initialized (`Align64::default()`); write each field cleanly so
+        // implicit struct padding (offsets 5..6 and 9..16) stays initialized zero for Miri.
+        let base = &mut buf[chunk..chunk + 4];
+        let mut write_bytes = |off: usize, bytes: &[u8]| {
+            for (k, &b) in bytes.iter().enumerate() {
+                let pos = off + k;
+                base[pos / 64].0[pos % 64] = b;
+            }
+        };
+        write_bytes(0, &snap.seqlock.to_ne_bytes());
+        write_bytes(4, &[snap.exchange_id]);
+        write_bytes(6, &snap.symbol_id.to_ne_bytes());
+        write_bytes(16, &snap.timestamp_ns.to_ne_bytes());
+        for (i, lvl) in snap.bids.iter().chain(snap.asks.iter()).enumerate() {
+            let off = 24 + i * 16;
+            write_bytes(off, &lvl.price.to_bits().to_ne_bytes());
+            write_bytes(off + 8, &lvl.size.to_bits().to_ne_bytes());
         }
     }
 
@@ -269,7 +283,7 @@ mod std_tests {
         };
         write_aligned_depth_slot(&mut buf, 1, 2, &snap);
 
-        let reader = unsafe { ShmDepthReader::from_aligned_slice(&buf, 2).unwrap() };
+        let reader = unsafe { ShmDepthReader::from_aligned_slice(&mut buf, 2).unwrap() };
         let got = reader.read_depth(1, 2).unwrap();
         assert_eq!((got.seqlock, got.exchange_id, got.symbol_id), (6, 2, 1));
         assert_eq!(got.timestamp_ns, 999_000);

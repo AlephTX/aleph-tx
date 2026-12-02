@@ -229,7 +229,7 @@ mod std_tests {
         msg.set_feeder_receipt_ns(1_700_000_500_000);
         write_aligned_bbo_slot(&mut buf, 1, 2, &msg);
 
-        let mut reader = unsafe { ShmReader::from_aligned_slice(&buf, 2).unwrap() };
+        let mut reader = unsafe { ShmReader::from_aligned_slice(&mut buf, 2).unwrap() };
         assert_eq!(reader.try_poll(), Some(1));
         assert_eq!(reader.try_poll(), None);
         let slots = reader.read_all_exchanges(1);
