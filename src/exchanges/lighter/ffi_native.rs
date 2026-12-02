@@ -604,8 +604,7 @@ mod tests {
                 .expect("uninitialized cancel must fail"),
             uninit
                 .create_auth_token(base_deadline)
-                .err()
-                .expect("uninitialized auth token must fail"),
+                .expect_err("uninitialized auth token must fail"),
         ] {
             assert!(!err.contains(&synthetic_key));
         }
