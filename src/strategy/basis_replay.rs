@@ -4404,6 +4404,9 @@ fn run_portfolio_with_streams(
     let mut max_portfolio_drawdown_usd = 0.0_f64;
     let mut sym_edges_bps: Vec<f64> = vec![0.0_f64; n];
     let mut sym_off_hours: Vec<bool> = vec![false; n];
+    let mut allocator_state = manifest
+        .track02_allocator
+        .map(|cfg| (cfg, vec![None::<BasisReplayFrame>; n]));
     let sym_imrs: Vec<f64> = manifest
         .entries
         .iter()
@@ -4477,7 +4480,7 @@ fn run_portfolio_with_streams(
                         return false;
                     }
                 }
-                if let Some(alloc_cfg) = manifest.track02_allocator {
+                if let Some((alloc_cfg, observed_frames)) = &allocator_state {
                     let used_margin: f64 = sym_reserved_gross
                         .iter()
                         .enumerate()
@@ -4494,6 +4497,19 @@ fn run_portfolio_with_streams(
                         gross_cap.map_or(total_capital_usd * 0.20, |cap| 0.5 * cap * 0.20);
                     let avail_margin = (cap_margin - used_margin).max(0.0);
                     let opps: Vec<PairOpportunity> = (0..n)
+                        .filter(|&i| {
+                            i == sym_idx
+                                || observed_frames[i].as_ref().is_some_and(|previous| {
+                                    configs[i]
+                                        .core
+                                        .book_problem(
+                                            frame.now_ms,
+                                            &previous.primary,
+                                            &previous.hedge,
+                                        )
+                                        .is_none()
+                                })
+                        })
                         .map(|i| PairOpportunity {
                             symbol: manifest.entries[i].symbol.clone(),
                             net_expected_edge_bps: if i == sym_idx {
@@ -4512,7 +4528,7 @@ fn run_portfolio_with_streams(
                         })
                         .collect();
                     let allocs =
-                        EdgePerQuotaAllocator::new(alloc_cfg).allocate(&opps, avail_margin);
+                        EdgePerQuotaAllocator::new(*alloc_cfg).allocate(&opps, avail_margin);
                     let target_sym = &manifest.entries[sym_idx].symbol;
                     let ok = allocs
                         .iter()
@@ -4561,6 +4577,10 @@ fn run_portfolio_with_streams(
         max_portfolio_drawdown_usd =
             max_portfolio_drawdown_usd.max(peak_portfolio_equity_delta - portfolio_equity_delta);
 
+        if let Some((_, observed_frames)) = &mut allocator_state {
+            // Competing quotes enter the allocator only after their frame was processed.
+            observed_frames[sym_idx] = Some(frame);
+        }
         if let Some(next_f) = streams[sym_idx].next_frame()? {
             heap.push(Reverse((next_f.now_ms, sym_idx)));
             current_frames[sym_idx] = Some(next_f);

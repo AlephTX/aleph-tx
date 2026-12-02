@@ -4,13 +4,15 @@ use aleph_tx::strategy::basis_core::{
 };
 use aleph_tx::strategy::basis_replay::{
     AdlShockEvent, BasisReplayConfig, BasisReplayFrame, BasisReplayReport,
-    LighterStandardLegBudgetConfig, OrphanUnwindConfig, ReplayExecutionLatencyConfig,
-    ReplayExecutionMode, ReplayLegBudgetConfig, SyntheticRateLimitBurst,
-    run_continuous_basis_replay, run_same_kernel_basis_replay, run_track02_same_event_parity,
+    LighterStandardLegBudgetConfig, OrphanUnwindConfig, PortfolioReplayManifest,
+    PortfolioSymbolSpec, ReplayExecutionLatencyConfig, ReplayExecutionMode, ReplayLegBudgetConfig,
+    SyntheticRateLimitBurst, run_continuous_basis_replay, run_portfolio_basis_replay,
+    run_same_kernel_basis_replay, run_track02_same_event_parity,
 };
 use aleph_tx::strategy::kalman_basis::SessionRegime;
 use aleph_tx::strategy::pipeline_driver::ReplayWindowSpec;
 use aleph_tx::strategy::tail_risk::{AdlDeltaBreakerConfig, PairedLeg};
+use aleph_tx::strategy::track02_allocator::EdgePerQuotaConfig;
 use rust_decimal::Decimal;
 
 fn dec(s: &str) -> Decimal {
@@ -561,4 +563,60 @@ fn built_in_track02_same_event_parity_passes() {
     let rep = run_track02_same_event_parity().expect("track02 parity suite");
     assert!(rep.all_passed, "parity failures: {:#?}", rep.scenarios);
     assert_eq!(rep.scenarios_passed, rep.scenarios_total);
+}
+
+#[test]
+fn portfolio_quota_ignores_another_symbols_stale_quote() {
+    let window = ReplayWindowSpec {
+        warmup_start_ms: 1_000,
+        eval_start_ms: 2_000,
+        eval_end_ms: 12_000,
+        drain_end_ms: 14_000,
+    };
+    let mut high = base_cfg(window);
+    high.core.clip_usd = 150.0;
+    high.core.max_order_usd = 150.0;
+    high.core.persist_ms = 20_000;
+    let mut low = base_cfg(window);
+    low.core.clip_usd = 80.0;
+    low.core.max_order_usd = 80.0;
+    low.core.persist_ms = 0;
+    let manifest = PortfolioReplayManifest {
+        portfolio_max_gross_notional_usd: Some(400.0),
+        track02_allocator: Some(EdgePerQuotaConfig {
+            max_single_symbol_quota_share: 0.90,
+            ..Default::default()
+        }),
+        entries: [("HIGH", 0.10), ("LOW", 0.20)]
+            .map(|(symbol, imr)| PortfolioSymbolSpec {
+                symbol: symbol.into(),
+                venue_pair: "entropy-lighter".into(),
+                base_imr_fraction: Some(imr),
+                ..Default::default()
+            })
+            .into(),
+        ..Default::default()
+    };
+    let run = |high_ms| {
+        run_portfolio_basis_replay(
+            &manifest,
+            &[high.clone(), low.clone()],
+            vec![
+                vec![frame_l1(
+                    high_ms, "99.98", "100.00", "100.25", "100.27", None, None,
+                )],
+                vec![frame_l1(
+                    8_500, "99.98", "100.00", "100.14", "100.16", None, None,
+                )],
+            ],
+        )
+        .expect("synthetic portfolio replays")
+    };
+    let fresh = run(8_000);
+    assert_eq!(fresh.symbols[1].report.entries_filled, 0);
+    assert!(fresh.track02_allocator_blocked_entries > 0);
+
+    let stale = run(2_200);
+    assert_eq!(stale.track02_allocator_blocked_entries, 0);
+    assert_eq!(stale.symbols[1].report.entries_filled, 1);
 }

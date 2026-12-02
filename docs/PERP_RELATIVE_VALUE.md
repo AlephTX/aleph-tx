@@ -103,6 +103,9 @@ the loss cap after fees and booked funding. The report records
 For closed-loop portfolio research, pass a `basis-portfolio-replay` manifest
 with each symbol's `config_path` and `tape_path` to the research runner.
 The runner feeds the Rust replay report into Breaker and TearSheet.
+With `track02_allocator` enabled, competing symbols enter the quota
+decision once their quotes have been observed. Their books must pass the
+configured source and receipt freshness checks at the current decision time.
 
 ```sh
 python3 scripts/quant_research_runner.py --family basis_portfolio \
