@@ -4078,10 +4078,14 @@ fn load_basis_tape_inputs(
     Ok((cfg, basis_frames))
 }
 
-/// Offline CLI loader & evaluator for `cross_venue basis-replay <CONFIG> <TAPE>` (same-kernel default).
+/// Offline CLI loader and evaluator for `cross_venue basis-replay <CONFIG> <TAPE>`.
+/// Sequential configurations use the same kernel as the live strategy.
 pub fn run_basis_tape_file(config_path: &Path, tape_path: &Path) -> Result<BasisReplayReport> {
     let (cfg, basis_frames) = load_basis_tape_inputs(config_path, tape_path)?;
-    run_same_kernel_basis_replay(&cfg, &basis_frames)
+    match cfg.execution_latency.execution_mode {
+        ReplayExecutionMode::SequentialBounded => run_same_kernel_basis_replay(&cfg, &basis_frames),
+        ReplayExecutionMode::Simultaneous => run_continuous_basis_replay(&cfg, &basis_frames),
+    }
 }
 
 /// Legacy single-symbol replay loader & evaluator behind `cross_venue basis-replay --legacy-replay`.
@@ -4723,13 +4727,24 @@ fn load_portfolio_manifest_inputs(
     Ok((manifest, configs, streams))
 }
 
-/// Offline CLI loader & evaluator for `cross_venue basis-portfolio-replay <MANIFEST>`
-/// (same-kernel default).
+/// Offline CLI loader and evaluator for `cross_venue basis-portfolio-replay <MANIFEST>`.
+/// A portfolio shares one quota scheduler, so every symbol must support the same kernel.
 pub fn run_portfolio_basis_manifest_file(
     manifest_path: &Path,
 ) -> Result<PortfolioBasisReplayReport> {
     let (manifest, configs, mut streams) = load_portfolio_manifest_inputs(manifest_path)?;
-    same_kernel_portfolio::run_same_kernel_portfolio_with_streams(&manifest, &configs, &mut streams)
+    if configs
+        .iter()
+        .all(|cfg| cfg.execution_latency.execution_mode == ReplayExecutionMode::SequentialBounded)
+    {
+        same_kernel_portfolio::run_same_kernel_portfolio_with_streams(
+            &manifest,
+            &configs,
+            &mut streams,
+        )
+    } else {
+        run_portfolio_with_streams(&manifest, &configs, &mut streams)
+    }
 }
 
 /// Legacy portfolio replay loader & evaluator behind

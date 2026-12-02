@@ -1061,6 +1061,37 @@ fn portfolio_manifest_same_kernel_matches_legacy_within_1e6_with_extensions_and_
 }
 
 #[test]
+fn replay_file_entry_points_preserve_implicit_simultaneous_mode() {
+    let dir = std::env::temp_dir().join(format!("aleph_simultaneous_{}", std::process::id()));
+    let (manifest_path, cfg_path, tape_path) = build_portfolio_parity_fixture(&dir);
+    let mut cfg: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
+    cfg["execution_latency"]
+        .as_object_mut()
+        .unwrap()
+        .remove("execution_mode")
+        .expect("fixture specifies sequential mode");
+    std::fs::write(&cfg_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+
+    let single = run_basis_tape_file(&cfg_path, &tape_path).unwrap();
+    let original_single = run_basis_tape_file_legacy(&cfg_path, &tape_path).unwrap();
+    let mixed_portfolio = run_portfolio_basis_manifest_file(&manifest_path).unwrap();
+    let original_portfolio = run_portfolio_basis_manifest_file_legacy(&manifest_path).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(original_single.entries_filled > 0);
+    assert!(original_portfolio.total_entries_filled > 0);
+    assert_eq!(
+        (
+            single == original_single,
+            mixed_portfolio == original_portfolio
+        ),
+        (true, true),
+        "simultaneous single-symbol and mixed-portfolio replay must preserve original reports"
+    );
+}
+
+#[test]
 fn same_kernel_portfolio_exercises_hybrid_hedge_l2_clip_and_carry_exit() {
     let window = ReplayWindowSpec {
         warmup_start_ms: 1_000,
