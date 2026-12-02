@@ -12,6 +12,7 @@ use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+#[cfg(not(target_os = "linux"))]
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
