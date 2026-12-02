@@ -14,9 +14,9 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import re
 import sys
+from pathlib import Path
 from typing import Any
 
 ENV_ALLOW_VAR = "ALEPH_ALLOW_SEALED_EVAL"

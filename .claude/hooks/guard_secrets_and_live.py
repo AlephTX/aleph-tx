@@ -8,9 +8,9 @@ and fails closed (exit 2) on malformed payloads or policy violations.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import re
 import sys
+from pathlib import Path
 from typing import Any
 
 BLOCK_EXIT_CODE = 2
@@ -28,9 +28,18 @@ _SECRET_PATH_TOKEN_RE = re.compile(
 _LIVE_CMD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("make lighter-up (live default)", re.compile(r"\bmake\b[^;&|\n]*\blighter-up\b", re.IGNORECASE)),
     ("MODE=live execution", re.compile(r"\bMODE\s*=\s*(?:live|testnet)\b", re.IGNORECASE)),
-    ("live CLI flag (--live/--canary-live/--confirm-live-canary)", re.compile(r"--(?:canary-live|confirm-live-canary|live)\b", re.IGNORECASE)),
-    ("destructive rm -rf command", re.compile(r"\brm\s+-[a-zA-Z]*[rR][a-zA-Z]*[fF]|\brm\s+-[a-zA-Z]*[fF][a-zA-Z]*[rR]\b")),
-    ("forbidden git staging of AGENT_HANDOFF.md or .agent-state/", re.compile(r"\bgit\s+add\b[^;&|\n]*(?:AGENT_HANDOFF|\.agent-state|\.env)")),
+    (
+        "live CLI flag (--live/--canary-live/--confirm-live-canary)",
+        re.compile(r"--(?:canary-live|confirm-live-canary|live)\b", re.IGNORECASE),
+    ),
+    (
+        "destructive rm -rf command",
+        re.compile(r"\brm\s+-[a-zA-Z]*[rR][a-zA-Z]*[fF]|\brm\s+-[a-zA-Z]*[fF][a-zA-Z]*[rR]\b"),
+    ),
+    (
+        "forbidden git staging of AGENT_HANDOFF.md or .agent-state/",
+        re.compile(r"\bgit\s+add\b[^;&|\n]*(?:AGENT_HANDOFF|\.agent-state|\.env)"),
+    ),
     ("wildcard git add (-A/--all/.)", re.compile(r"\bgit\s+add\b(?:\s+(?:-A|--all|\.(?:\s|$)|--force|-f\b))")),
 )
 

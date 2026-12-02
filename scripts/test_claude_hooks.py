@@ -5,11 +5,10 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
-import json
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
@@ -136,7 +135,12 @@ class SealedEvalGatewayTests(unittest.TestCase):
             fake_eval = [
                 sys.executable,
                 "-c",
-                'import json, os; print(json.dumps({"verdict":"PASS","allow":os.environ["ALEPH_ALLOW_SEALED_EVAL"],"frames":[{"px":100}]}))',
+                (
+                    "import json, os; "
+                    'print(json.dumps({"verdict":"PASS",'
+                    '"allow":os.environ["ALEPH_ALLOW_SEALED_EVAL"],'
+                    '"frames":[{"px":100}]}))'
+                ),
             ]
             with self.assertRaises(RuntimeError):
                 run_blind_eval_gateway(

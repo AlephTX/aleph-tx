@@ -12,14 +12,14 @@ Pure Python stdlib only (verified under `python3 -S`). Enforces:
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Sequence
 
 SCRIPT_DIR = Path(__file__).resolve().parent
