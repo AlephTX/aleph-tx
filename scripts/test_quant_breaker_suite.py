@@ -397,6 +397,103 @@ class QuantBreakerSuiteTest(unittest.TestCase):
         self.assertIsNone(b_none)
         self.assertIsNone(d_none)
 
+    def test_ten_hour_coverage_rejects_partial_windows_short_intersection_and_endpoints_only(self) -> None:
+        from quant_breaker_suite import assess_ten_hour_coverage
+
+        # 1. Six windows where only W01 reports 10h and W02..W06 omit duration -> unverified (never True).
+        partial_wins = [
+            {"window_id": "W01", "net_cash_usd": 4.0, "eval_duration_ms": 36_000_000},
+            *[
+                {"window_id": f"W{i:02d}", "net_cash_usd": 4.0}
+                for i in range(2, 7)
+            ],
+        ]
+        cov_partial = assess_ten_hour_coverage({"windows": partial_wins}, {}, partial_wins)
+        self.assertIsNone(cov_partial["coverage_sufficient_10h"])
+        self.assertEqual(cov_partial["missing_duration_windows"], ["W02", "W03", "W04", "W05", "W06"])
+
+        # 2. Each symbol independently spans 10h, but their common intersection is < 10h -> False + KILLED.
+        staggered_payload = {
+            "windows": [
+                {
+                    "window_id": f"W{i + 1:02d}",
+                    "net_cash_usd": 6.0,
+                    "traded_notional_usd": 20_000.0,
+                    "symbols": [
+                        {
+                            "symbol": "SYM_A",
+                            "report": {
+                                "net_cash_usd": 2.0,
+                                "first_frame_ms": 1_000,
+                                "last_frame_ms": 36_001_000,
+                                "max_gap_ms": 1_000,
+                            },
+                        },
+                        {
+                            "symbol": "SYM_B",
+                            "report": {
+                                "net_cash_usd": 2.0,
+                                "first_frame_ms": 1_500,
+                                "last_frame_ms": 36_001_500,
+                                "max_gap_ms": 1_000,
+                            },
+                        },
+                        {
+                            "symbol": "SYM_C",
+                            "report": {
+                                "net_cash_usd": 2.0,
+                                "first_frame_ms": 1_000,
+                                "last_frame_ms": 36_001_000,
+                                "max_gap_ms": 1_000,
+                            },
+                        },
+                    ],
+                }
+                for i in range(6)
+            ],
+        }
+        cov_stag = assess_ten_hour_coverage(staggered_payload, {}, staggered_payload["windows"])
+        self.assertFalse(cov_stag["coverage_sufficient_10h"])
+        self.assertEqual(cov_stag["common_intersection_min_ms"], 35_999_500.0)
+        res_stag = run_breaker_suite(staggered_payload, thresholds=BreakerThresholds(strict=False))
+        self.assertEqual(res_stag["verdict"], "BREAKER_KILLED")
+        self.assertIn("attack_3_worst_window", res_stag["killed_attacks"])
+
+        # 3. Endpoints-only 10h without continuity/gap proof -> None; oversized gap or unverified drain -> False;
+        # endpoints with bounded gap + verified drain -> True.
+        cov_end_only = assess_ten_hour_coverage(
+            {"first_frame_ms": 0, "last_frame_ms": 36_000_000},
+            {},
+        )
+        self.assertIsNone(cov_end_only["coverage_sufficient_10h"])
+        self.assertIn(
+            "payload:endpoints_only_span_without_continuity_proof",
+            cov_end_only["unverified_reasons"],
+        )
+
+        cov_big_gap = assess_ten_hour_coverage(
+            {"first_frame_ms": 0, "last_frame_ms": 36_000_000, "max_gap_ms": 180_000},
+            {},
+        )
+        self.assertFalse(cov_big_gap["coverage_sufficient_10h"])
+
+        cov_bad_drain = assess_ten_hour_coverage(
+            {"eval_duration_ms": 36_000_000, "terminal_drain_verified": False},
+            {},
+        )
+        self.assertFalse(cov_bad_drain["coverage_sufficient_10h"])
+
+        cov_ok = assess_ten_hour_coverage(
+            {
+                "first_frame_ms": 0,
+                "last_frame_ms": 36_000_000,
+                "max_gap_ms": 1_000,
+                "terminal_drain_verified": True,
+            },
+            {},
+        )
+        self.assertTrue(cov_ok["coverage_sufficient_10h"])
+
 
 if __name__ == "__main__":
     unittest.main()

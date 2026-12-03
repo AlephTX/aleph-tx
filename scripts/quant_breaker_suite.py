@@ -31,6 +31,7 @@ from audit_multiple_testing_overfitting import risk_adjusted_metrics  # noqa: E4
 
 DEFAULT_COST_SWEEP_BPS: tuple[float, ...] = (0.0, 0.25, 0.50, 1.00)
 TEN_HOUR_CONTINUOUS_MS: int = 36_000_000
+DEFAULT_MAX_CONTINUOUS_GAP_MS: int = 60_000
 
 
 def select_track03_split_block(
@@ -66,41 +67,60 @@ def assess_ten_hour_coverage(
     unwrapped: Any,
     raw_windows: Any = None,
 ) -> dict[str, Any]:
-    """Inspect duration and continuous-window flags so sub-10h runs cannot impersonate 10h evidence."""
+    """Inspect duration, common intersection, continuity, and drain evidence across all windows/symbols."""
     incomplete_reasons: list[str] = []
-    observed_complete = False
+    unverified_reasons: list[str] = []
+    missing_duration_windows: list[str] = []
     observed_durations_ms: list[float] = []
+    common_intersection_min_ms: float | None = None
     full_10h_symbol_count: int | None = None
     symbol_count: int | None = None
 
-    def _inspect_obj(obj: Mapping[str, Any], label: str) -> None:
-        nonlocal observed_complete, full_10h_symbol_count, symbol_count
+    def _inspect_obj(obj: Mapping[str, Any], label: str) -> tuple[bool, bool, tuple[float, float] | None]:
+        nonlocal full_10h_symbol_count, symbol_count
+        has_complete_proof = False
+        has_failure = False
+        endpoint_span_ge_10h = False
+        interval: tuple[float, float] | None = None
+
         sc = obj.get("symbol_count")
         fc = obj.get("full_10h_symbol_count")
         if isinstance(sc, int) and not isinstance(sc, bool) and sc > 0:
             symbol_count = sc if symbol_count is None else max(symbol_count, sc)
             if isinstance(fc, int) and not isinstance(fc, bool):
-                full_10h_symbol_count = fc if full_10h_symbol_count is None else min(full_10h_symbol_count, fc)
+                full_10h_symbol_count = (
+                    fc if full_10h_symbol_count is None else min(full_10h_symbol_count, fc)
+                )
                 if fc < sc:
                     incomplete_reasons.append(f"{label}:full_10h_symbol_count={fc}/{sc}")
+                    has_failure = True
                 else:
-                    observed_complete = True
+                    has_complete_proof = True
 
         cont = obj.get("is_full_10h_continuous")
         if isinstance(cont, bool):
             if not cont:
                 incomplete_reasons.append(f"{label}:is_full_10h_continuous=false")
+                has_failure = True
             else:
-                observed_complete = True
+                has_complete_proof = True
 
-        for key in ("eval_duration_ms", "observed_eval_span_ms", "duration_ms"):
+        for key in (
+            "common_decision_duration_ms",
+            "common_eval_span_ms",
+            "intersection_duration_ms",
+            "eval_duration_ms",
+            "observed_eval_span_ms",
+            "duration_ms",
+        ):
             val = _finite_float(obj.get(key))
             if val is not None:
                 observed_durations_ms.append(val)
                 if val < float(TEN_HOUR_CONTINUOUS_MS):
                     incomplete_reasons.append(f"{label}:{key}={int(val)}<{TEN_HOUR_CONTINUOUS_MS}")
+                    has_failure = True
                 else:
-                    observed_complete = True
+                    has_complete_proof = True
 
         for key in ("active_secs", "elapsed_secs", "duration_secs", "active_quoting_secs"):
             secs = _finite_float(obj.get(key))
@@ -109,74 +129,190 @@ def assess_ten_hour_coverage(
                 observed_durations_ms.append(val_ms)
                 if val_ms < float(TEN_HOUR_CONTINUOUS_MS):
                     incomplete_reasons.append(f"{label}:{key}={secs:.1f}<36000.0")
+                    has_failure = True
                 else:
-                    observed_complete = True
-
-        for start_k, end_k in (
-            ("first_frame_ms", "last_frame_ms"),
-            ("eval_start_ms", "eval_end_ms"),
-            ("start_ms", "end_ms"),
-        ):
-            t0 = _finite_float(obj.get(start_k))
-            t1 = _finite_float(obj.get(end_k))
-            if t0 is not None and t1 is not None and t1 >= t0:
-                span = t1 - t0
-                observed_durations_ms.append(span)
-                if span < float(TEN_HOUR_CONTINUOUS_MS):
-                    incomplete_reasons.append(
-                        f"{label}:{end_k}-{start_k}={int(span)}<{TEN_HOUR_CONTINUOUS_MS}"
-                    )
-                else:
-                    observed_complete = True
+                    has_complete_proof = True
 
         hrs = _finite_float(obj.get("duration_hours"))
         if hrs is not None:
             observed_durations_ms.append(hrs * 3_600_000.0)
             if hrs < 10.0 - 1e-9:
                 incomplete_reasons.append(f"{label}:duration_hours={hrs:.4f}<10.0")
+                has_failure = True
             else:
-                observed_complete = True
+                has_complete_proof = True
 
+        slots = obj.get("verified_hourly_slots")
+        if isinstance(slots, int) and not isinstance(slots, bool):
+            observed_durations_ms.append(float(slots) * 3_600_000.0)
+            if slots < 10:
+                incomplete_reasons.append(f"{label}:verified_hourly_slots={slots}<10")
+                has_failure = True
+            else:
+                has_complete_proof = True
+
+        max_allowed_raw = _finite_float(obj.get("max_allowed_gap_ms"))
+        max_allowed_gap = (
+            max_allowed_raw
+            if max_allowed_raw is not None and max_allowed_raw > 0.0
+            else float(DEFAULT_MAX_CONTINUOUS_GAP_MS)
+        )
+        gap_verified = False
+        for gkey in ("max_gap_ms", "max_data_gap_ms", "largest_gap_ms"):
+            gval = _finite_float(obj.get(gkey))
+            if gval is not None:
+                if gval < 0.0 or gval > max_allowed_gap:
+                    incomplete_reasons.append(f"{label}:{gkey}={int(gval)}>{int(max_allowed_gap)}")
+                    has_failure = True
+                else:
+                    gap_verified = True
+
+        if obj.get("has_data_gaps") is True:
+            incomplete_reasons.append(f"{label}:has_data_gaps=true")
+            has_failure = True
+        data_gaps = obj.get("data_gaps")
+        if isinstance(data_gaps, list) and len(data_gaps) > 0:
+            incomplete_reasons.append(f"{label}:data_gaps_count={len(data_gaps)}")
+            has_failure = True
+
+        if obj.get("terminal_drain_verified") is False or obj.get("drain_completed") is False:
+            incomplete_reasons.append(f"{label}:terminal_drain_unverified")
+            has_failure = True
+
+        for start_k, end_k in (
+            ("eval_start_ms", "eval_end_ms"),
+            ("first_frame_ms", "last_frame_ms"),
+            ("start_ms", "end_ms"),
+        ):
+            t0 = _finite_float(obj.get(start_k))
+            t1 = _finite_float(obj.get(end_k))
+            if t0 is not None and t1 is not None:
+                if t1 < t0:
+                    incomplete_reasons.append(f"{label}:{end_k}<{start_k}")
+                    has_failure = True
+                else:
+                    if interval is None:
+                        interval = (t0, t1)
+                    span = t1 - t0
+                    observed_durations_ms.append(span)
+                    if span < float(TEN_HOUR_CONTINUOUS_MS):
+                        incomplete_reasons.append(
+                            f"{label}:{end_k}-{start_k}={int(span)}<{TEN_HOUR_CONTINUOUS_MS}"
+                        )
+                        has_failure = True
+                    else:
+                        endpoint_span_ge_10h = True
+
+        if endpoint_span_ge_10h and not has_complete_proof:
+            if gap_verified:
+                has_complete_proof = True
+            else:
+                unverified_reasons.append(f"{label}:endpoints_only_span_without_continuity_proof")
+
+        if has_failure:
+            has_complete_proof = False
+        return has_complete_proof, has_failure, interval
+
+    def _inspect_symbol_group(syms_obj: Any, group_label: str) -> tuple[bool, bool]:
+        nonlocal common_intersection_min_ms
+        sym_entries: list[tuple[str, Mapping[str, Any]]] = []
+        if isinstance(syms_obj, list):
+            for idx, s_obj in enumerate(syms_obj):
+                if isinstance(s_obj, Mapping):
+                    s_name = str(s_obj.get("symbol") or idx)
+                    raw_rep = s_obj.get("report")
+                    rep: Mapping[str, Any] = raw_rep if isinstance(raw_rep, Mapping) else s_obj
+                    sym_entries.append((s_name, rep))
+        elif isinstance(syms_obj, Mapping):
+            for s_name, s_obj in syms_obj.items():
+                if isinstance(s_obj, Mapping):
+                    raw_rep = s_obj.get("report")
+                    rep: Mapping[str, Any] = raw_rep if isinstance(raw_rep, Mapping) else s_obj
+                    sym_entries.append((str(s_name), rep))
+
+        if not sym_entries:
+            return False, False
+
+        all_complete = True
+        any_fail = False
+        intervals: list[tuple[float, float]] = []
+        for s_name, rep in sym_entries:
+            s_complete, s_fail, s_int = _inspect_obj(rep, f"{group_label}:symbol:{s_name}")
+            all_complete = all_complete and s_complete
+            any_fail = any_fail or s_fail
+            if s_int is not None:
+                intervals.append(s_int)
+
+        if len(intervals) >= 2:
+            common_start = max(s for s, _ in intervals)
+            common_end = min(e for _, e in intervals)
+            common_span = common_end - common_start
+            observed_durations_ms.append(common_span)
+            common_intersection_min_ms = (
+                common_span
+                if common_intersection_min_ms is None
+                else min(common_intersection_min_ms, common_span)
+            )
+            if common_span < float(TEN_HOUR_CONTINUOUS_MS):
+                incomplete_reasons.append(
+                    f"{group_label}:symbol_common_intersection_ms={int(common_span)}<{TEN_HOUR_CONTINUOUS_MS}"
+                )
+                any_fail = True
+        elif len(sym_entries) >= 2 and 0 < len(intervals) < len(sym_entries):
+            unverified_reasons.append(
+                f"{group_label}:partial_symbol_intervals={len(intervals)}/{len(sym_entries)}"
+            )
+
+        if len(sym_entries) >= 2:
+            group_complete = all_complete and (not any_fail) and len(intervals) == len(sym_entries)
+        else:
+            group_complete = all_complete and (not any_fail)
+        return group_complete, any_fail
+
+    top_complete = False
     for tag, cand in (("payload", payload), ("unwrapped", unwrapped)):
         if isinstance(cand, Mapping):
-            _inspect_obj(cand, tag)
-            syms = cand.get("symbols")
-            if isinstance(syms, list):
-                for idx, s_obj in enumerate(syms):
-                    if isinstance(s_obj, Mapping):
-                        s_name = str(s_obj.get("symbol") or idx)
-                        raw_rep = s_obj.get("report")
-                        rep: Mapping[str, Any] = raw_rep if isinstance(raw_rep, Mapping) else s_obj
-                        _inspect_obj(rep, f"symbol:{s_name}")
-            elif isinstance(syms, Mapping):
-                for s_name, s_obj in syms.items():
-                    if isinstance(s_obj, Mapping):
-                        raw_rep = s_obj.get("report")
-                        rep: Mapping[str, Any] = raw_rep if isinstance(raw_rep, Mapping) else s_obj
-                        _inspect_obj(rep, f"symbol:{s_name}")
+            obj_complete, obj_fail, _ = _inspect_obj(cand, tag)
+            syms = cand.get("symbols") if cand.get("symbols") is not None else cand.get("arms")
+            sym_complete, sym_fail = _inspect_symbol_group(syms, tag)
+            if (obj_complete or sym_complete) and not (obj_fail or sym_fail):
+                top_complete = True
 
-    win_list = raw_windows if isinstance(raw_windows, list) else (
+    raw_win_list = raw_windows if isinstance(raw_windows, list) else (
         unwrapped.get("windows") if isinstance(unwrapped, Mapping) else None
     )
-    if isinstance(win_list, list):
-        for idx, item in enumerate(win_list):
-            if isinstance(item, Mapping):
-                w_id = str(item.get("window_id") or item.get("win") or item.get("id") or f"W{idx + 1}")
-                _inspect_obj(item, f"window:{w_id}")
+    win_items = [item for item in raw_win_list if isinstance(item, Mapping)] if isinstance(raw_win_list, list) else []
+    if win_items:
+        for idx, item in enumerate(win_items):
+            w_id = str(item.get("window_id") or item.get("win") or item.get("id") or f"W{idx + 1}")
+            w_complete, w_fail, _ = _inspect_obj(item, f"window:{w_id}")
+            syms = item.get("symbols") if item.get("symbols") is not None else item.get("arms")
+            s_complete, s_fail = _inspect_symbol_group(syms, f"window:{w_id}")
+            if not w_fail and not s_fail and not (w_complete or s_complete):
+                missing_duration_windows.append(w_id)
+                unverified_reasons.append(f"window:{w_id}:missing_10h_proof")
 
     dedup_reasons = list(dict.fromkeys(incomplete_reasons))
-    evidence_present = bool(dedup_reasons or observed_complete)
-    coverage_sufficient = (
-        False if dedup_reasons else (True if observed_complete else None)
-    )
+    dedup_unverified = list(dict.fromkeys(unverified_reasons))
+    evidence_present = bool(dedup_reasons or dedup_unverified or observed_durations_ms or top_complete)
+    if dedup_reasons:
+        coverage_sufficient: bool | None = False
+    elif win_items:
+        coverage_sufficient = None if (missing_duration_windows or dedup_unverified) else True
+    else:
+        coverage_sufficient = True if (top_complete and not dedup_unverified) else None
+
     return {
         "evidence_present": evidence_present,
         "coverage_sufficient_10h": coverage_sufficient,
         "observed_max_duration_ms": max(observed_durations_ms) if observed_durations_ms else None,
         "observed_min_duration_ms": min(observed_durations_ms) if observed_durations_ms else None,
+        "common_intersection_min_ms": common_intersection_min_ms,
         "full_10h_symbol_count": full_10h_symbol_count,
         "symbol_count": symbol_count,
         "incomplete_reasons": dedup_reasons,
+        "unverified_reasons": dedup_unverified,
+        "missing_duration_windows": missing_duration_windows,
     }
 
 

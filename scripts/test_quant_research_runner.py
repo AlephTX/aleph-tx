@@ -108,6 +108,8 @@ class QuantResearchRunnerTest(unittest.TestCase):
             out_dir = root / "run1"
             healthy_10h = _healthy_payload()
             healthy_10h["duration_hours"] = 10.0
+            for win in healthy_10h["windows"]:  # type: ignore[attr-defined]
+                win["eval_duration_ms"] = 36_000_000
             inp.write_text(json.dumps(healthy_10h), encoding="utf-8")
 
             manifest = run_research_pipeline(
@@ -443,6 +445,26 @@ class QuantResearchRunnerTest(unittest.TestCase):
             )
             self.assertEqual(m_ev["breaker_verdict"], "BREAKER_KILLED")
             self.assertEqual(m_ev["recommended_status"], "INCOMPLETE_EVIDENCE")
+
+            # Strict gate must reject when only W01 reports 10h and W02..W06 omit duration.
+            p_partial = root / "partial_windows.json"
+            partial = _healthy_payload()
+            partial["windows"][0]["eval_duration_ms"] = 36_000_000  # type: ignore[index]
+            p_partial.write_text(json.dumps(partial), encoding="utf-8")
+            m_partial = run_research_pipeline(
+                family="partial_cov_fam",
+                input_path=p_partial,
+                out_dir=root / "out_partial",
+                split_role="selection_dev",
+                inventory_path=inv,
+                record_inventory_path=inv,
+                thresholds=BreakerThresholds(strict=True),
+                env={},
+            )
+            self.assertEqual(m_partial["decision_unit"], "unverified_duration_window")
+            self.assertIsNone(m_partial["coverage_sufficient_10h"])
+            self.assertEqual(m_partial["recommended_status"], "REJECTED_INCOMPLETE_COVERAGE")
+            self.assertEqual(m_partial["kill_reason"], "incomplete_10h_coverage")
 
 
 if __name__ == "__main__":

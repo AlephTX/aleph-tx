@@ -30,6 +30,7 @@ class QuantTearsheetTest(unittest.TestCase):
                 "portfolio_net_cash_usd": 8.0 + rng.gauss(0.0, 4.0),
                 "portfolio_traded_notional_usd": 40_000.0,
                 "max_portfolio_drawdown_usd": 9.0,
+                "eval_duration_ms": 36_000_000,
                 "per_regime": {
                     "US_RTH": {"net_cash_usd": 6.5, "hours": 6.5, "trades": 12},
                     "Arcus_EXT": {"net_cash_usd": 1.5, "hours": 3.5, "trades": 4},
