@@ -28,6 +28,7 @@ from aleph_sealed_eval_gateway import (  # noqa: E402
     PRODUCTION_PREREG_DIR,
     PRODUCTION_RELEASE_JSON,
     PRODUCTION_RUNS_ROOT,
+    _sanitize_summary,
     run_blind_eval_gateway,
 )
 from aleph_sealed_eval_gateway import (  # noqa: E402
@@ -781,6 +782,347 @@ class SealedEvalGatewayTests(unittest.TestCase):
                     release_json_path=release_json,
                     prereg_dir=prereg_dir,
                 )
+
+    def test_sanitize_summary_preserves_scalar_fills_and_trades_only(self) -> None:
+        raw = {
+            "fills": 7277,
+            "trades": 42,
+            "nested_float": {"fills": 12.0, "trades": 3},
+            "frames": [{"px": 100.0}],
+            "raw_fills": [{"px": 100.0}],
+            "arms": [
+                {"symbol": "META", "fills": 2508, "raw_fills": [{"id": 1}], "ticks": [1, 2]},
+                {"symbol": "LEAK", "fills": [{"id": 2}], "trades": {"count": 1}},
+                {"symbol": "STR_LEAK", "fills": "2508", "trades": None},
+            ],
+        }
+        san = _sanitize_summary(raw)
+        self.assertEqual(san["fills"], 7277)
+        self.assertEqual(san["trades"], 42)
+        self.assertEqual(san["nested_float"], {"fills": 12.0, "trades": 3})
+        self.assertNotIn("frames", san)
+        self.assertNotIn("raw_fills", san)
+        self.assertEqual(san["arms"][0], {"symbol": "META", "fills": 2508})
+        self.assertEqual(san["arms"][1], {"symbol": "LEAK"})
+        self.assertEqual(san["arms"][2], {"symbol": "STR_LEAK"})
+
+    def test_shadow_multi_window_atomic_eval_breaker_and_fail_closed_paths(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            tempfile.TemporaryDirectory() as outside_tmp,
+        ):
+            root = Path(tmp)
+            prereg_dir = root / "prereg"
+            vault_dir = root / "vault_data"
+            prereg_dir.mkdir(parents=True)
+            vault_dir.mkdir(parents=True)
+
+            release_json = root / "release.json"
+            release_json.write_text(
+                json.dumps({"id": "20261203-abcdef012345", "source_sha256": "e" * 64, "base_commit": "abcdef1"}),
+                encoding="utf-8",
+            )
+            ledger = root / "ledger.jsonl"
+            runs_root = root / "runs"
+
+            win_entries = []
+            for wid in ("w41", "w42", "w43"):
+                cfg_p = prereg_dir / f"{wid}.toml"
+                cfg_p.write_text("# shadow cfg\n", encoding="utf-8")
+                cfg_p.chmod(0o644)
+                tape_p = vault_dir / f"{wid}.jsonl"
+                tape_p.write_text("{}\n", encoding="utf-8")
+                tape_p.chmod(0o444)
+                win_entries.append({"window_id": wid, "config_path": f"{wid}.toml", "tape_path": str(tape_p)})
+
+            def _mk_manifest(name: str, obj: dict) -> tuple[Path, str]:
+                p = prereg_dir / name
+                p.write_text(json.dumps(obj) + "\n", encoding="utf-8")
+                p.chmod(0o644)
+                return p, hashlib.sha256(p.read_bytes()).hexdigest()
+
+            # 1. Pre-lock fail-closed checks (must never write to ledger)
+            outside_tape = Path(outside_tmp) / "outside.jsonl"
+            outside_tape.write_text("{}\n", encoding="utf-8")
+            escaped_link = vault_dir / "escaped.jsonl"
+            escaped_link.symlink_to(outside_tape)
+            bad_specs: list[tuple[dict, type[Exception]]] = [
+                ({"track": "3", "windows": [], "min_m_cum_trials": 1109}, ValueError),
+                (
+                    {
+                        "track": "3",
+                        "windows": [win_entries[0], {**win_entries[0], "window_id": "W41"}],
+                        "min_m_cum_trials": 1109,
+                    },
+                    ValueError,
+                ),
+                (
+                    {
+                        "track": "3",
+                        "config_path": "w41.toml",
+                        "windows": [win_entries[0]],
+                        "min_m_cum_trials": 1109,
+                    },
+                    ValueError,
+                ),
+                (
+                    {
+                        "track": "3",
+                        "windows": [
+                            {"window_id": "../w41", "config_path": "w41.toml", "tape_path": win_entries[0]["tape_path"]}
+                        ],
+                        "min_m_cum_trials": 1109,
+                    },
+                    ValueError,
+                ),
+                (
+                    {
+                        "track": "3",
+                        "windows": [{"window_id": "w41", "config_path": "w41.toml", "tape_path": str(escaped_link)}],
+                        "min_m_cum_trials": 1109,
+                    },
+                    ValueError,
+                ),
+                (
+                    {
+                        "track": "3",
+                        "windows": [
+                            {
+                                "window_id": "w41",
+                                "config_path": "w41.toml",
+                                "tape_path": str(vault_dir / "missing.jsonl"),
+                            }
+                        ],
+                        "min_m_cum_trials": 1109,
+                    },
+                    FileNotFoundError,
+                ),
+            ]
+            for idx, (spec, exc_cls) in enumerate(bad_specs):
+                m_p, m_sha = _mk_manifest(f"bad_{idx}.json", spec)
+                with self.subTest(idx=idx, exc=exc_cls.__name__):
+                    with self.assertRaises(exc_cls):
+                        run_blind_eval_gateway(
+                            prereg_manifest=Path(m_p.name),
+                            expected_manifest_sha256=m_sha,
+                            evaluator="track01_track02_shadow",
+                            ledger_path=ledger,
+                            runs_root=runs_root,
+                            release_json_path=release_json,
+                            prereg_dir=prereg_dir,
+                            allowed_data_roots=[vault_dir],
+                        )
+            (prereg_dir / "w41.toml").chmod(0o664)
+            m_wr, m_wr_sha = _mk_manifest(
+                "bad_wr.json",
+                {"track": "3", "windows": [win_entries[0]], "min_m_cum_trials": 1109},
+            )
+            with self.assertRaises(PermissionError):
+                run_blind_eval_gateway(
+                    prereg_manifest=Path(m_wr.name),
+                    expected_manifest_sha256=m_wr_sha,
+                    evaluator="track01_track02_shadow",
+                    ledger_path=ledger,
+                    runs_root=runs_root,
+                    release_json_path=release_json,
+                    prereg_dir=prereg_dir,
+                    allowed_data_roots=[vault_dir],
+                )
+            (prereg_dir / "w41.toml").chmod(0o644)
+            self.assertFalse(ledger.exists())
+
+            # 2. Successful atomic 3-window SURVIVED run -> 1 ledger line, replay blocked, scalar fills kept
+            ok_manifest, ok_sha = _mk_manifest(
+                "core4_w41_w43.json",
+                {"track": "track03", "initial_capital_usd": 400.0, "windows": win_entries, "min_m_cum_trials": 1109},
+            )
+            seen_cmds: list[list[str]] = []
+
+            def _fake_shadow_ok(cmd, **_kw):
+                seen_cmds.append(list(cmd))
+                rep = {
+                    "realized_pnl_usd": 4.0,
+                    "unrealized_pnl_usd": 0.0,
+                    "maker_volume_usd": 100000.0,
+                    "taker_volume_usd": 0.0,
+                    "fills": 1000,
+                    "cancels": 20000,
+                    "cancel_in_flight_toxic_fills": 100,
+                    "lead_shield_cancels": 50,
+                    "defense_blocked_entries": 5000,
+                    "max_drawdown_usd": 0.9,
+                    "raw_fills": [{"px": 100.0}],
+                    "arms": [
+                        {
+                            "symbol": "META",
+                            "realized_pnl_usd": 1.6,
+                            "unrealized_pnl_usd": 0.0,
+                            "maker_volume_usd": 40000.0,
+                            "fills": 400,
+                            "lead_shield_cancels": 10,
+                            "cancel_in_flight_toxic_fills": 30,
+                            "defense_transitions": 100,
+                            "defense_blocked_entries": 500,
+                            "raw_fills": [{"id": 1}],
+                        },
+                        {
+                            "symbol": "MU",
+                            "realized_pnl_usd": 1.2,
+                            "unrealized_pnl_usd": 0.0,
+                            "maker_volume_usd": 20000.0,
+                            "fills": 250,
+                            "lead_shield_cancels": 25,
+                            "cancel_in_flight_toxic_fills": 25,
+                            "defense_transitions": 50,
+                            "defense_blocked_entries": 200,
+                            "ticks": [1],
+                        },
+                        {
+                            "symbol": "MSFT",
+                            "realized_pnl_usd": 1.0,
+                            "unrealized_pnl_usd": 0.0,
+                            "maker_volume_usd": 30000.0,
+                            "fills": 250,
+                            "lead_shield_cancels": 10,
+                            "cancel_in_flight_toxic_fills": 25,
+                            "defense_transitions": 80,
+                            "defense_blocked_entries": 300,
+                        },
+                        {
+                            "symbol": "AMZN",
+                            "realized_pnl_usd": 0.2,
+                            "unrealized_pnl_usd": 0.0,
+                            "maker_volume_usd": 10000.0,
+                            "fills": 100,
+                            "lead_shield_cancels": 5,
+                            "cancel_in_flight_toxic_fills": 20,
+                            "defense_transitions": 120,
+                            "defense_blocked_entries": 4000,
+                        },
+                    ],
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rep), stderr="")
+
+            with mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=_fake_shadow_ok):
+                r_ok = run_blind_eval_gateway(
+                    prereg_manifest=Path(ok_manifest.name),
+                    expected_manifest_sha256=ok_sha,
+                    evaluator="track01_track02_shadow",
+                    ledger_path=ledger,
+                    runs_root=runs_root,
+                    release_json_path=release_json,
+                    prereg_dir=prereg_dir,
+                    allowed_data_roots=[vault_dir],
+                )
+            self.assertEqual(len(seen_cmds), 3)
+            self.assertEqual(r_ok["returncode"], 0)
+            v_ok = r_ok["verdict"]
+            self.assertTrue(v_ok["multi_window"])
+            self.assertEqual(v_ok["window_count"], 3)
+            self.assertEqual(v_ok["fills"], 3000)
+            self.assertAlmostEqual(v_ok["total_eq_usd"], 12.0, places=4)
+            self.assertAlmostEqual(v_ok["breakeven_extra_bps"], 0.4, places=4)
+            self.assertEqual(v_ok["breaker"]["verdict"], "SURVIVED")
+            self.assertEqual(v_ok["by_symbol"]["META"]["fills"], 1200)
+            self.assertEqual(v_ok["windows"][0]["fills"], 1000)
+            self.assertNotIn("raw_fills", v_ok["windows"][0])
+            self.assertNotIn("raw_fills", v_ok["windows"][0]["arms"][0])
+            self.assertEqual(v_ok["windows"][0]["arms"][0]["fills"], 400)
+            self.assertEqual(len(ledger.read_text(encoding="utf-8").splitlines()), 1)
+
+            # Second execution of same manifest must fail single-shot check.
+            with mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=_fake_shadow_ok):
+                with self.assertRaises(RuntimeError):
+                    run_blind_eval_gateway(
+                        prereg_manifest=Path(ok_manifest.name),
+                        expected_manifest_sha256=ok_sha,
+                        evaluator="track01_track02_shadow",
+                        ledger_path=ledger,
+                        runs_root=runs_root,
+                        release_json_path=release_json,
+                        prereg_dir=prereg_dir,
+                        allowed_data_roots=[vault_dir],
+                    )
+
+            # 3. Breaker killed variant (< 0.25 bps BE + >50% LOSO)
+            kill_manifest, kill_sha = _mk_manifest(
+                "core4_kill.json",
+                {"track": "3", "windows": win_entries, "min_m_cum_trials": 1109},
+            )
+
+            def _fake_shadow_kill(cmd, **_kw):
+                rep = {
+                    "realized_pnl_usd": 1.0,
+                    "unrealized_pnl_usd": 0.0,
+                    "maker_volume_usd": 100000.0,
+                    "taker_volume_usd": 0.0,
+                    "fills": 500,
+                    "max_drawdown_usd": 0.5,
+                    "arms": [
+                        {
+                            "symbol": "META",
+                            "realized_pnl_usd": 0.8,
+                            "unrealized_pnl_usd": 0.0,
+                            "maker_volume_usd": 50000.0,
+                            "fills": 300,
+                        },
+                        {
+                            "symbol": "MU",
+                            "realized_pnl_usd": 0.2,
+                            "unrealized_pnl_usd": 0.0,
+                            "maker_volume_usd": 50000.0,
+                            "fills": 200,
+                        },
+                    ],
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rep), stderr="")
+
+            with mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=_fake_shadow_kill):
+                r_kill = run_blind_eval_gateway(
+                    prereg_manifest=Path(kill_manifest.name),
+                    expected_manifest_sha256=kill_sha,
+                    evaluator="track01_track02_shadow",
+                    ledger_path=ledger,
+                    runs_root=runs_root,
+                    release_json_path=release_json,
+                    prereg_dir=prereg_dir,
+                    allowed_data_roots=[vault_dir],
+                )
+            self.assertEqual(r_kill["verdict"]["breaker"]["verdict"], "BREAKER_KILLED")
+            self.assertEqual(
+                set(r_kill["verdict"]["breaker"]["killed_attacks"]),
+                {"attack_1_loso", "attack_4_cost_sweep"},
+            )
+
+            # 4. Mid-batch failure stops atomically before w43 and still consumes single-shot ledger entry once.
+            fail_manifest, fail_sha = _mk_manifest(
+                "core4_fail_mid.json",
+                {"track": "3", "initial_capital_usd": 450.0, "windows": win_entries, "min_m_cum_trials": 1109},
+            )
+            call_num = {"n": 0}
+
+            def _fake_shadow_mid_fail(cmd, **_kw):
+                call_num["n"] += 1
+                if call_num["n"] == 2:
+                    return subprocess.CompletedProcess(cmd, 3, stdout="", stderr="boom")
+                return _fake_shadow_ok(cmd)
+
+            with mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=_fake_shadow_mid_fail):
+                r_mid = run_blind_eval_gateway(
+                    prereg_manifest=Path(fail_manifest.name),
+                    expected_manifest_sha256=fail_sha,
+                    evaluator="track01_track02_shadow",
+                    ledger_path=ledger,
+                    runs_root=runs_root,
+                    release_json_path=release_json,
+                    prereg_dir=prereg_dir,
+                    allowed_data_roots=[vault_dir],
+                )
+            self.assertEqual(call_num["n"], 2)
+            self.assertEqual(r_mid["returncode"], 3)
+            self.assertEqual(r_mid["verdict"]["failed_window_id"], "w42")
+            self.assertEqual(r_mid["verdict"]["completed_windows"], 1)
+            self.assertEqual(len(ledger.read_text(encoding="utf-8").splitlines()), 3)
 
 
 if __name__ == "__main__":
