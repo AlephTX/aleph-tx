@@ -197,6 +197,16 @@ fn dispatch_track03_event(session: &mut Track03ShadowSession, ev: ReplayEvent) -
             ask_sz,
             recv_ms,
         } => {
+            let requires_depth = session.config().arms.iter().any(|a| {
+                a.symbol_id == symbol_id
+                    && a.lead_cancel_shield
+                        .is_some_and(|s| s.require_lead_book_collapse)
+            });
+            if requires_depth && (bid_sz.is_none() || ask_sz.is_none()) {
+                bail!(
+                    "Track3Ref for symbol_id={symbol_id} exchange_id={exchange_id} at now_ms={now_ms} missing bid_sz/ask_sz while require_lead_book_collapse is enabled"
+                );
+            }
             let _ = session.on_reference_touch(
                 symbol_id,
                 exchange_id,
@@ -469,5 +479,67 @@ mod tests {
         .report();
         assert!(fresh_ref.lead_shield_cancels >= 1);
         assert_eq!(fresh_ref.maker_fills, 0);
+    }
+
+    #[test]
+    fn track03_ref_missing_depth_fails_closed_when_collapse_enabled() {
+        let mk_cfg = |require_collapse: bool| Track03ShadowConfig {
+            capital_usd: 10_000.0,
+            daily_loss_limit_pct: 0.05,
+            daily_loss_state_path: None,
+            allowlisted_symbols: vec!["AAPL".to_string()],
+            defense: None,
+            declared_end_ms: None,
+            terminal_drain_ms: None,
+            arms: vec![Track03ArmShadowConfig {
+                symbol: "AAPL".to_string(),
+                symbol_id: 1006,
+                target_exchange_id: 1,
+                ref_exchange_ids: vec![7],
+                maker_fee_bps: 0.0,
+                taker_fee_bps: 4.5,
+                rebate_bps: 0.0,
+                queue_ahead_fraction: 0.0,
+                max_l1_depth_fraction: 1.0,
+                ioc_exit_delay_ms: 0,
+                cancel_delay_ms: 0,
+                allowed_utc_sessions: Some(vec![UtcSession::UsRth]),
+                account_fee_status: "public_tier0_unverified".to_string(),
+                lead_cancel_shield: Some(LeadVenueCancelShieldConfig {
+                    adverse_move_bps: 1.5,
+                    require_lead_book_collapse: require_collapse,
+                    require_sweep_surge: !require_collapse,
+                    ..LeadVenueCancelShieldConfig::default()
+                }),
+                strategy: QueuePriorityMmConfig {
+                    quote_notional_usd: 200.0,
+                    max_position_notional_usd: 400.0,
+                    lot_size: 0.01,
+                    tick_size: 0.01,
+                    min_notional_usd: 10.0,
+                    lead_cancel_threshold_bps: 50.0,
+                    max_book_age_ms: 500,
+                    require_fresh_reference: false,
+                    ..QueuePriorityMmConfig::default()
+                },
+                ..Track03ArmShadowConfig::default()
+            }],
+        };
+
+        let missing_depth = ReplayEvent::Track3Ref {
+            symbol_id: 1006,
+            exchange_id: 7,
+            now_ms: 1_000,
+            bid: 99.99,
+            ask: 100.01,
+            bid_sz: None,
+            ask_sz: None,
+            recv_ms: Some(1_000),
+        };
+        let mut s_strict = Track03ShadowSession::new(mk_cfg(true), 20_500).unwrap();
+        assert!(dispatch_track03_event(&mut s_strict, missing_depth.clone()).is_err());
+
+        let mut s_relaxed = Track03ShadowSession::new(mk_cfg(false), 20_500).unwrap();
+        assert!(dispatch_track03_event(&mut s_relaxed, missing_depth).is_ok());
     }
 }

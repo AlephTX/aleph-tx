@@ -850,6 +850,10 @@ def _to_rust_jsonl_lines(events: Sequence[dict[str, Any]], cfg: ParityConfig) ->
                 "ask": float(ev["ask"]),
                 "recv_ms": int(ev.get("recv_ms", ts)),
             }
+            if ev.get("bid_sz") is not None:
+                obj["bid_sz"] = float(ev["bid_sz"])
+            if ev.get("ask_sz") is not None:
+                obj["ask_sz"] = float(ev["ask_sz"])
         elif kind in ("trade", "track3_print"):
             if "is_buy_aggressor" in ev:
                 is_buy = bool(ev["is_buy_aggressor"])

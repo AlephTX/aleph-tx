@@ -228,6 +228,16 @@ fn hotpath_steady_state_is_zero_alloc_on_current_thread() {
     let mut vol_sig = VolNormalizedSignal::new(VolNormalizerConfig::default());
     let tox_clf = MonotonicToxicityClassifier::default();
     let cancel_shield = LeadVenueCancelShield::new(LeadVenueCancelShieldConfig::default());
+    assert!(
+        std::mem::size_of::<RefWindowAnchor>() <= 2048,
+        "RefWindowAnchor size {} exceeds L1 budget 2048",
+        std::mem::size_of::<RefWindowAnchor>()
+    );
+    assert!(
+        std::mem::size_of::<DirectionalSweepTracker>() <= 2048,
+        "DirectionalSweepTracker size {} exceeds L1 budget 2048",
+        std::mem::size_of::<DirectionalSweepTracker>()
+    );
     let mut ref_anchor = RefWindowAnchor::new();
     let mut sweep_tracker = DirectionalSweepTracker::new();
     let mut turnover_ctrl =

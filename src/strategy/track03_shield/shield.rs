@@ -3,17 +3,149 @@
 
 use serde::{Deserialize, Serialize};
 
-const TRACK03_WINDOW_CAPACITY_MS: usize = 1024;
-const TRACK03_WINDOW_MASK: usize = TRACK03_WINDOW_CAPACITY_MS - 1;
+const SWEEP_SLOTS_PER_SIDE: usize = 60;
+const ANCHOR_DEQUE_CAP: usize = 48;
 const TRACK03_MAX_WINDOW_MS: u64 = 1000;
+const SWEEP_REBASE_THRESHOLD_MS: u64 = 1_000_000_000;
 
-/// Fixed-capacity zero-allocation `1ms × 1024` rolling directional aggressive print
-/// burst tracker (`<= 1000ms` exact lookback without bucket-boundary smearing).
 #[derive(Clone, Copy, Debug)]
+struct SweepSlot {
+    dt_ms: i32,
+    count: u32,
+    notional_usd: f64,
+}
+
+impl SweepSlot {
+    const EMPTY: Self = Self {
+        dt_ms: 0,
+        count: 0,
+        notional_usd: 0.0,
+    };
+}
+
+#[derive(Clone, Debug)]
+struct DirectionalSweepSide {
+    anchor_ts_ms: u64,
+    slots: [SweepSlot; SWEEP_SLOTS_PER_SIDE],
+}
+
+impl DirectionalSweepSide {
+    const fn new() -> Self {
+        Self {
+            anchor_ts_ms: 0,
+            slots: [SweepSlot::EMPTY; SWEEP_SLOTS_PER_SIDE],
+        }
+    }
+
+    fn record(&mut self, now_ms: u64, notional_usd: f64) {
+        if self.anchor_ts_ms == 0 {
+            self.anchor_ts_ms = now_ms;
+        } else if now_ms.abs_diff(self.anchor_ts_ms) > SWEEP_REBASE_THRESHOLD_MS {
+            let old = self.anchor_ts_ms;
+            self.anchor_ts_ms = now_ms;
+            for slot in &mut self.slots {
+                if slot.count == 0 {
+                    continue;
+                }
+                let slot_ts = old.wrapping_add_signed(i64::from(slot.dt_ms));
+                if slot_ts.abs_diff(now_ms) <= TRACK03_MAX_WINDOW_MS {
+                    slot.dt_ms = (slot_ts as i128 - now_ms as i128) as i32;
+                } else {
+                    *slot = SweepSlot::EMPTY;
+                }
+            }
+        }
+
+        let dt = (now_ms as i128 - self.anchor_ts_ms as i128) as i32;
+        let mut empty_idx = None;
+        let mut max_ts = now_ms;
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if slot.count == 0 {
+                empty_idx.get_or_insert(idx);
+                continue;
+            }
+            if slot.dt_ms == dt {
+                slot.notional_usd += notional_usd;
+                slot.count = slot.count.saturating_add(1);
+                return;
+            }
+            let slot_ts = self.anchor_ts_ms.wrapping_add_signed(i64::from(slot.dt_ms));
+            max_ts = max_ts.max(slot_ts);
+        }
+
+        let new_slot = SweepSlot {
+            dt_ms: dt,
+            count: 1,
+            notional_usd,
+        };
+        if let Some(idx) = empty_idx {
+            self.slots[idx] = new_slot;
+            return;
+        }
+
+        let cutoff = max_ts.saturating_sub(TRACK03_MAX_WINDOW_MS);
+        let mut victim_idx = 0;
+        let mut victim_notional = f64::INFINITY;
+        for (idx, slot) in self.slots.iter().enumerate() {
+            let slot_ts = self.anchor_ts_ms.wrapping_add_signed(i64::from(slot.dt_ms));
+            if slot_ts < cutoff {
+                self.slots[idx] = new_slot;
+                return;
+            }
+            if slot.notional_usd < victim_notional {
+                victim_notional = slot.notional_usd;
+                victim_idx = idx;
+            }
+        }
+
+        // All 60 slots are active inside 1000ms: merge smallest into nearest neighbor,
+        // conserving all notional and count while preserving the larger slot's timestamp.
+        let victim = self.slots[victim_idx];
+        let mut partner_idx = usize::from(victim_idx == 0);
+        let mut best_dist = u32::MAX;
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if idx == victim_idx {
+                continue;
+            }
+            let dist = slot.dt_ms.abs_diff(victim.dt_ms);
+            if dist < best_dist {
+                best_dist = dist;
+                partner_idx = idx;
+            }
+        }
+        let partner = &mut self.slots[partner_idx];
+        partner.notional_usd += victim.notional_usd;
+        partner.count = partner.count.saturating_add(victim.count);
+        self.slots[victim_idx] = new_slot;
+    }
+
+    fn burst_stats(&self, now_ms: u64, window_ms: u64) -> (f64, u32) {
+        if now_ms == 0 || self.anchor_ts_ms == 0 {
+            return (0.0, 0);
+        }
+        let eff_win = window_ms.min(TRACK03_MAX_WINDOW_MS);
+        let mut notional = 0.0_f64;
+        let mut count = 0_u32;
+        for slot in &self.slots {
+            if slot.count == 0 {
+                continue;
+            }
+            let ts = self.anchor_ts_ms.wrapping_add_signed(i64::from(slot.dt_ms));
+            if ts > 0 && ts <= now_ms && now_ms - ts <= eff_win {
+                notional += slot.notional_usd;
+                count = count.saturating_add(slot.count);
+            }
+        }
+        (notional, count)
+    }
+}
+
+/// Fixed-capacity zero-allocation L1-resident (`<= 2 KiB`) directional aggressive print
+/// burst tracker supporting exact millisecond lookback up to `1000ms` without bucket aliasing.
+#[derive(Clone, Debug)]
 pub struct DirectionalSweepTracker {
-    /// `(ts_ms, notional_usd, print_count)` per exact millisecond slot.
-    buy_slots: [(u64, f64, u32); TRACK03_WINDOW_CAPACITY_MS],
-    sell_slots: [(u64, f64, u32); TRACK03_WINDOW_CAPACITY_MS],
+    buy: DirectionalSweepSide,
+    sell: DirectionalSweepSide,
 }
 
 impl Default for DirectionalSweepTracker {
@@ -23,31 +155,24 @@ impl Default for DirectionalSweepTracker {
 }
 
 impl DirectionalSweepTracker {
-    /// Construct an empty zero-allocation `1ms` ring sweep tracker.
+    /// Construct an empty zero-allocation directional sweep tracker.
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            buy_slots: [(0, 0.0, 0); TRACK03_WINDOW_CAPACITY_MS],
-            sell_slots: [(0, 0.0, 0); TRACK03_WINDOW_CAPACITY_MS],
+            buy: DirectionalSweepSide::new(),
+            sell: DirectionalSweepSide::new(),
         }
     }
 
-    /// Accumulate a public aggressive print into its exact `1ms` directional slot.
+    /// Accumulate a public aggressive print into its directional slot ring.
     pub fn record(&mut self, now_ms: u64, is_buy_aggressor: bool, notional_usd: f64) {
         if now_ms == 0 || !notional_usd.is_finite() || notional_usd <= 0.0 {
             return;
         }
-        let idx = (now_ms as usize) & TRACK03_WINDOW_MASK;
-        let slot = if is_buy_aggressor {
-            &mut self.buy_slots[idx]
+        if is_buy_aggressor {
+            self.buy.record(now_ms, notional_usd);
         } else {
-            &mut self.sell_slots[idx]
-        };
-        if slot.0 == now_ms {
-            slot.1 += notional_usd;
-            slot.2 = slot.2.saturating_add(1);
-        } else {
-            *slot = (now_ms, notional_usd, 1);
+            self.sell.record(now_ms, notional_usd);
         }
     }
 
@@ -55,26 +180,109 @@ impl DirectionalSweepTracker {
     /// threatening resting bids (`sell_aggressor`) or resting asks (`buy_aggressor`).
     #[must_use]
     pub fn burst_stats(&self, now_ms: u64, window_ms: u64, is_bid_threat: bool) -> (f64, u32) {
-        if now_ms == 0 {
-            return (0.0, 0);
+        let side = if is_bid_threat { &self.sell } else { &self.buy };
+        side.burst_stats(now_ms, window_ms)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AnchorDeque {
+    entries: [(u64, f64); ANCHOR_DEQUE_CAP],
+    head: u16,
+    len: u16,
+}
+
+impl AnchorDeque {
+    const fn new() -> Self {
+        Self {
+            entries: [(0, 0.0); ANCHOR_DEQUE_CAP],
+            head: 0,
+            len: 0,
         }
-        let slots = if is_bid_threat {
-            &self.sell_slots
-        } else {
-            &self.buy_slots
-        };
-        let eff_win = window_ms.min(TRACK03_MAX_WINDOW_MS).min(now_ms);
-        let mut notional = 0.0_f64;
-        let mut count = 0_u32;
-        for delta in 0..=eff_win {
-            let ts = now_ms - delta;
-            let slot = slots[(ts as usize) & TRACK03_WINDOW_MASK];
-            if slot.0 == ts && slot.2 > 0 {
-                notional += slot.1;
-                count = count.saturating_add(slot.2);
+    }
+
+    fn slot_idx(&self, offset: usize) -> usize {
+        (usize::from(self.head) + offset) % ANCHOR_DEQUE_CAP
+    }
+
+    fn get(&self, offset: usize) -> (u64, f64) {
+        self.entries[self.slot_idx(offset)]
+    }
+
+    fn set(&mut self, offset: usize, val: (u64, f64)) {
+        let idx = self.slot_idx(offset);
+        self.entries[idx] = val;
+    }
+
+    fn push_back(&mut self, val: (u64, f64)) {
+        let idx = self.slot_idx(usize::from(self.len));
+        self.entries[idx] = val;
+        self.len += 1;
+    }
+
+    fn evict_older_than(&mut self, cutoff_ts: u64) {
+        while self.len > 0 && self.get(0).0 < cutoff_ts {
+            self.head = ((usize::from(self.head) + 1) % ANCHOR_DEQUE_CAP) as u16;
+            self.len -= 1;
+        }
+    }
+
+    fn drop_tightest_interior(&mut self) {
+        let n = usize::from(self.len);
+        let mut best_i = 1;
+        let mut best_gap = u64::MAX;
+        for i in 1..(n - 1) {
+            let gap = self.get(i + 1).0.saturating_sub(self.get(i - 1).0);
+            if gap < best_gap {
+                best_gap = gap;
+                best_i = i;
             }
         }
-        (notional, count)
+        for j in (best_i + 1)..n {
+            let v = self.get(j);
+            self.set(j - 1, v);
+        }
+        self.len -= 1;
+    }
+
+    fn push_monotone(&mut self, now_ms: u64, val: f64, is_max: bool) {
+        self.evict_older_than(now_ms.saturating_sub(TRACK03_MAX_WINDOW_MS));
+        while self.len > 0 {
+            let (_, bval) = self.get(usize::from(self.len) - 1);
+            if (is_max && bval <= val) || (!is_max && bval >= val) {
+                self.len -= 1;
+            } else {
+                break;
+            }
+        }
+        if usize::from(self.len) == ANCHOR_DEQUE_CAP {
+            self.drop_tightest_interior();
+        }
+        self.push_back((now_ms, val));
+    }
+
+    fn extremum_within(&self, now_ms: u64, eff_win: u64) -> Option<f64> {
+        for i in 0..usize::from(self.len) {
+            let (ts, val) = self.get(i);
+            if ts <= now_ms && now_ms - ts <= eff_win {
+                return Some(val);
+            }
+        }
+        None
+    }
+
+    fn reset_clamp(&mut self, cur_mid: f64, is_max: bool) {
+        let mut compacted = Self::new();
+        for i in 0..usize::from(self.len) {
+            let (ts, val) = self.get(i);
+            let clamped = if is_max {
+                val.min(cur_mid)
+            } else {
+                val.max(cur_mid)
+            };
+            compacted.push_monotone(ts, clamped, is_max);
+        }
+        *self = compacted;
     }
 }
 
@@ -94,19 +302,22 @@ pub struct RefAnchorObservation {
     pub ask_l1_collapsed: bool,
 }
 
-/// Per-`ref_exchange_id` zero-allocation `1ms × 1024` rolling anchor and L1 collapse detector.
+/// Per-`ref_exchange_id` zero-allocation L1-resident (`<= 2 KiB`) monotonic deque anchor
+/// and L1 collapse detector.
 ///
 /// Isolates each reference venue so static basis between venues (e.g. Arcus vs TradeXYZ)
 /// never triggers cross-venue ping-pong cancellations.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct RefWindowAnchor {
-    /// `(ts_ms, min_mid, max_mid, bid_collapsed, ask_collapsed)` per exact millisecond slot.
-    slots: [(u64, f64, f64, bool, bool); TRACK03_WINDOW_CAPACITY_MS],
+    max_deque: AnchorDeque,
+    min_deque: AnchorDeque,
     prev_bid: f64,
     prev_ask: f64,
     prev_bid_sz: f64,
     prev_ask_sz: f64,
     last_ts_ms: u64,
+    last_bid_collapse_ts: u64,
+    last_ask_collapse_ts: u64,
     has_prev: bool,
 }
 
@@ -121,12 +332,15 @@ impl RefWindowAnchor {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            slots: [(0, f64::INFINITY, 0.0, false, false); TRACK03_WINDOW_CAPACITY_MS],
+            max_deque: AnchorDeque::new(),
+            min_deque: AnchorDeque::new(),
             prev_bid: 0.0,
             prev_ask: 0.0,
             prev_bid_sz: 0.0,
             prev_ask_sz: 0.0,
             last_ts_ms: 0,
+            last_bid_collapse_ts: 0,
+            last_ask_collapse_ts: 0,
             has_prev: false,
         }
     }
@@ -167,22 +381,20 @@ impl RefWindowAnchor {
             (false, false)
         };
 
-        let idx = (now_ms as usize) & TRACK03_WINDOW_MASK;
-        let slot = &mut self.slots[idx];
-        if slot.0 == now_ms {
-            slot.1 = slot.1.min(cur_mid);
-            slot.2 = slot.2.max(cur_mid);
-            slot.3 |= bid_l1_collapsed;
-            slot.4 |= ask_l1_collapsed;
-        } else {
-            *slot = (now_ms, cur_mid, cur_mid, bid_l1_collapsed, ask_l1_collapsed);
+        if bid_l1_collapsed {
+            self.last_bid_collapse_ts = self.last_bid_collapse_ts.max(now_ms);
         }
+        if ask_l1_collapsed {
+            self.last_ask_collapse_ts = self.last_ask_collapse_ts.max(now_ms);
+        }
+        self.max_deque.push_monotone(now_ms, cur_mid, true);
+        self.min_deque.push_monotone(now_ms, cur_mid, false);
 
         self.prev_bid = bid;
         self.prev_ask = ask;
         self.prev_bid_sz = bid_sz.max(0.0);
         self.prev_ask_sz = ask_sz.max(0.0);
-        self.last_ts_ms = now_ms;
+        self.last_ts_ms = self.last_ts_ms.max(now_ms);
         self.has_prev = true;
 
         self.snapshot_at(now_ms, cfg)
@@ -207,20 +419,20 @@ impl RefWindowAnchor {
             .anchor_window_ms
             .clamp(1, TRACK03_MAX_WINDOW_MS)
             .min(now_ms);
-        let mut rolling_min = cur_mid;
-        let mut rolling_max = cur_mid;
-        let mut rolling_bid_col = false;
-        let mut rolling_ask_col = false;
-        for delta in 0..=eff_win {
-            let ts = now_ms - delta;
-            let slot = self.slots[(ts as usize) & TRACK03_WINDOW_MASK];
-            if slot.0 == ts {
-                rolling_min = rolling_min.min(slot.1);
-                rolling_max = rolling_max.max(slot.2);
-                rolling_bid_col |= slot.3;
-                rolling_ask_col |= slot.4;
-            }
-        }
+        let rolling_max = self
+            .max_deque
+            .extremum_within(now_ms, eff_win)
+            .map_or(cur_mid, |m| m.max(cur_mid));
+        let rolling_min = self
+            .min_deque
+            .extremum_within(now_ms, eff_win)
+            .map_or(cur_mid, |m| m.min(cur_mid));
+        let rolling_bid_col = self.last_bid_collapse_ts > 0
+            && self.last_bid_collapse_ts <= now_ms
+            && now_ms - self.last_bid_collapse_ts <= eff_win;
+        let rolling_ask_col = self.last_ask_collapse_ts > 0
+            && self.last_ask_collapse_ts <= now_ms
+            && now_ms - self.last_ask_collapse_ts <= eff_win;
         Some(RefAnchorObservation {
             rolling_max_mid: rolling_max,
             rolling_min_mid: rolling_min,
@@ -236,17 +448,12 @@ impl RefWindowAnchor {
         if !cur_mid.is_finite() || cur_mid <= 0.0 {
             return;
         }
-        for slot in &mut self.slots {
-            if slot.0 == 0 {
-                continue;
-            }
-            if is_bid {
-                slot.2 = slot.2.min(cur_mid);
-                slot.3 = false;
-            } else {
-                slot.1 = slot.1.max(cur_mid);
-                slot.4 = false;
-            }
+        if is_bid {
+            self.last_bid_collapse_ts = 0;
+            self.max_deque.reset_clamp(cur_mid, true);
+        } else {
+            self.last_ask_collapse_ts = 0;
+            self.min_deque.reset_clamp(cur_mid, false);
         }
     }
 }

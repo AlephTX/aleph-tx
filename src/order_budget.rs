@@ -751,25 +751,21 @@ impl SharedPortfolioGrossLedger {
         let in_proc_lock = Arc::new(Mutex::new(()));
         {
             let _guard = SharedLedgerGuard::acquire(&in_proc_lock, &lock_file)?;
+            Self::cleanup_orphan_tmp_locked(path_ref);
             match std::fs::metadata(path_ref) {
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    let init = SharedPortfolioGrossState {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::write_state_locked(
+                    path_ref,
+                    &SharedPortfolioGrossState {
                         version: 1,
                         slots: BTreeMap::new(),
-                    };
-                    Self::write_state_locked(path_ref, &init)?;
-                }
+                    },
+                )?,
                 Err(err) => {
                     return Err(err).with_context(|| {
                         format!("statting portfolio ledger {}", path_ref.display())
                     });
                 }
-                Ok(meta) => {
-                    ensure!(
-                        meta.len() > 0,
-                        "corrupted empty shared portfolio ledger {}",
-                        path_ref.display()
-                    );
+                Ok(_) => {
                     let _ = Self::read_state_locked(path_ref)?;
                 }
             }
@@ -783,6 +779,29 @@ impl SharedPortfolioGrossLedger {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn cleanup_orphan_tmp_locked(path: &Path) {
+        let Some(base) = path.file_name().and_then(|s| s.to_str()) else {
+            return;
+        };
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let prefix = format!("{base}.tmp.");
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for ent in entries.flatten() {
+                if ent
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(&prefix))
+                    && ent.file_type().is_ok_and(|t| t.is_file())
+                {
+                    let _ = std::fs::remove_file(ent.path());
+                }
+            }
+        }
     }
 
     fn read_state_locked(path: &Path) -> Result<SharedPortfolioGrossState> {
@@ -4104,41 +4123,43 @@ mod tests {
         let ledger = SharedPortfolioGrossLedger::open(&ledger_path).unwrap();
         let exe = std::env::current_exe().unwrap();
 
-        let mut children = Vec::new();
-        for idx in 0..12u32 {
-            children.push(
-                std::process::Command::new(&exe)
-                    .args([
-                        "--exact",
-                        "order_budget::tests::shared_portfolio_gross_ledger_worker",
-                        "--nocapture",
-                    ])
-                    .env("ALEPH_MP_PORTFOLIO_LEDGER", &ledger_path)
-                    .env("ALEPH_MP_SLOT_ID", format!("sym_{idx}"))
-                    .env("ALEPH_MP_ADD_USD", "100.0")
-                    .env("ALEPH_MP_CAP_USD", "500.0")
-                    .stdout(std::process::Stdio::piped())
-                    .spawn()
-                    .unwrap(),
-            );
-        }
+        let spawn_batch = |range: std::ops::Range<u32>| -> u32 {
+            let children: Vec<_> = range
+                .map(|idx| {
+                    std::process::Command::new(&exe)
+                        .args([
+                            "--exact",
+                            "order_budget::tests::shared_portfolio_gross_ledger_worker",
+                            "--nocapture",
+                        ])
+                        .env("ALEPH_MP_PORTFOLIO_LEDGER", &ledger_path)
+                        .env("ALEPH_MP_SLOT_ID", format!("sym_{idx}"))
+                        .env("ALEPH_MP_ADD_USD", "100.0")
+                        .env("ALEPH_MP_CAP_USD", "500.0")
+                        .stdout(std::process::Stdio::piped())
+                        .spawn()
+                        .unwrap()
+                })
+                .collect();
+            children
+                .into_iter()
+                .map(|ch| {
+                    let out = ch.wait_with_output().unwrap();
+                    assert!(out.status.success(), "portfolio worker failed: {out:?}");
+                    String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .find(|l| l.starts_with("PORTFOLIO_DECISION "))
+                        .unwrap()
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap()
+                        .parse::<u32>()
+                        .unwrap()
+                })
+                .sum()
+        };
 
-        let mut allowed = 0u32;
-        for ch in children {
-            let out = ch.wait_with_output().unwrap();
-            assert!(out.status.success(), "portfolio worker failed: {out:?}");
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let val: u32 = stdout
-                .lines()
-                .find(|l| l.starts_with("PORTFOLIO_DECISION "))
-                .unwrap()
-                .split_whitespace()
-                .nth(1)
-                .unwrap()
-                .parse()
-                .unwrap();
-            allowed += val;
-        }
+        let allowed = spawn_batch(0..12);
         assert_eq!(allowed, 5, "exact 5/12 processes allowed under $500 cap");
         assert!((ledger.total_reserved_gross_usd().unwrap() - 500.0).abs() < 1e-6);
 
@@ -4165,40 +4186,7 @@ mod tests {
         }
         assert_eq!(cleared, 2);
 
-        let mut next_children = Vec::new();
-        for idx in 20..24u32 {
-            next_children.push(
-                std::process::Command::new(&exe)
-                    .args([
-                        "--exact",
-                        "order_budget::tests::shared_portfolio_gross_ledger_worker",
-                        "--nocapture",
-                    ])
-                    .env("ALEPH_MP_PORTFOLIO_LEDGER", &ledger_path)
-                    .env("ALEPH_MP_SLOT_ID", format!("sym_{idx}"))
-                    .env("ALEPH_MP_ADD_USD", "100.0")
-                    .env("ALEPH_MP_CAP_USD", "500.0")
-                    .stdout(std::process::Stdio::piped())
-                    .spawn()
-                    .unwrap(),
-            );
-        }
-        let mut next_allowed = 0u32;
-        for ch in next_children {
-            let out = ch.wait_with_output().unwrap();
-            assert!(out.status.success());
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let val: u32 = stdout
-                .lines()
-                .find(|l| l.starts_with("PORTFOLIO_DECISION "))
-                .unwrap()
-                .split_whitespace()
-                .nth(1)
-                .unwrap()
-                .parse()
-                .unwrap();
-            next_allowed += val;
-        }
+        let next_allowed = spawn_batch(20..24);
         assert_eq!(next_allowed, 2);
         assert!((ledger.total_reserved_gross_usd().unwrap() - 500.0).abs() < 1e-6);
 

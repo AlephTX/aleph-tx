@@ -147,10 +147,13 @@ class P0SameEventParityHarnessTests(unittest.TestCase):
         events = [
             {"kind": "track3_print", "ts_ms": 1_000, "price": 100.0, "size": 2.0, "is_buy_aggressor": False, "exchange_id": 7},
             {"kind": "trade", "ts_ms": 1_010, "price": 100.0, "size": 1.0, "side": "BUY"},
+            {"kind": "track3_ref", "ts_ms": 1_020, "bid": 99.9, "ask": 100.1, "bid_sz": 12.5, "ask_sz": 8.0},
         ]
         lines = [json.loads(line) for line in harness._to_rust_jsonl_lines(events, cfg)]
         self.assertEqual(lines[0]["exchange_id"], 7)
         self.assertNotIn("exchange_id", lines[1])
+        self.assertAlmostEqual(lines[2]["bid_sz"], 12.5)
+        self.assertAlmostEqual(lines[2]["ask_sz"], 8.0)
 
 
 if __name__ == "__main__":

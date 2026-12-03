@@ -66,7 +66,7 @@ benchmark:
 test: test-rust test-go test-research
 
 test-rust:
-	cargo test --workspace --locked --features research-replay --lib --bins
+	cargo test --workspace --locked --features research-replay --lib --bins --tests
 	RUSTFLAGS="--cfg loom" cargo test --locked --release -p aleph-shm
 
 test-go:

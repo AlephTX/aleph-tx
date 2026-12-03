@@ -383,3 +383,42 @@ fn keep_action_cancels_oversized_resting_quotes_while_preserving_reduce_only() {
         "pure reduce-only Keep closing quote must remain resting: {step_taper:?}"
     );
 }
+
+#[test]
+fn compact_sweep_tracker_and_anchor_conserve_notional_under_heavy_burst_and_rebase() {
+    // 1) >60 distinct-ms prints within 500ms after a $10k sweep conserve total notional and
+    //    never evict the $10k sweep.
+    let mut tracker = DirectionalSweepTracker::new();
+    tracker.record(1_000, false, 10_000.0);
+    for i in 1..=75_u64 {
+        tracker.record(1_000 + i * 2, false, 1.0);
+    }
+    let (usd, cnt) = tracker.burst_stats(1_150, 500, true);
+    assert!(
+        (usd - 10_075.0).abs() <= 1e-9,
+        "must conserve all notional under >60 distinct-ms dust storm: {usd}"
+    );
+    assert_eq!(cnt, 76);
+
+    // 2) Long-horizon >12 day jump rebases cleanly without i32 overflow.
+    let jump_ts = 1_000 + 1_100_000_000_u64;
+    tracker.record(jump_ts, false, 250.0);
+    tracker.record(jump_ts + 25, false, 50.0);
+    let (jump_usd, jump_cnt) = tracker.burst_stats(jump_ts + 25, 500, true);
+    assert!((jump_usd - 300.0).abs() <= 1e-9);
+    assert_eq!(jump_cnt, 2);
+
+    // 3) >48 strictly monotone dropping ticks within 500ms preserve the exact t=1000 peak.
+    let mut anchor = RefWindowAnchor::new();
+    let cfg = LeadVenueCancelShieldConfig {
+        anchor_window_ms: 500,
+        ..LeadVenueCancelShieldConfig::default()
+    };
+    for i in 0..=60_u64 {
+        let mid = 100.60 - (i as f64) * 0.01;
+        let obs = anchor
+            .observe(1_000 + i * 5, mid - 0.01, mid + 0.01, 20.0, 20.0, &cfg)
+            .unwrap();
+        assert!((obs.rolling_max_mid - 100.60).abs() <= 1e-9);
+    }
+}
