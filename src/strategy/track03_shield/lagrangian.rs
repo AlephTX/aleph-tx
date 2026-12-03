@@ -22,6 +22,10 @@ fn default_losing_arm_taper_floor() -> f64 {
     0.35
 }
 
+fn default_keep_size_hysteresis_ratio() -> f64 {
+    0.25
+}
+
 /// Configuration for Lagrangian pacing of Track 03 turnover, concentration, and Ex-Self drag.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LagrangianControllerConfig {
@@ -63,6 +67,9 @@ pub struct LagrangianControllerConfig {
     /// Minimum opening quote-size multiplier in `(0, 1]` applied to net-losing drag arms.
     #[serde(default = "default_losing_arm_taper_floor")]
     pub losing_arm_taper_floor: f64,
+    /// Relative size hysteresis ratio (`>= 0.0`) before cancelling slightly oversized Keep entries.
+    #[serde(default = "default_keep_size_hysteresis_ratio")]
+    pub keep_size_hysteresis_ratio: f64,
 }
 
 impl Default for LagrangianControllerConfig {
@@ -83,6 +90,7 @@ impl Default for LagrangianControllerConfig {
             enable_losing_arm_drag_guard: false,
             losing_arm_drag_gain: default_losing_arm_drag_gain(),
             losing_arm_taper_floor: default_losing_arm_taper_floor(),
+            keep_size_hysteresis_ratio: default_keep_size_hysteresis_ratio(),
         }
     }
 }
@@ -196,6 +204,10 @@ impl LagrangianTurnoverController {
                     default_losing_arm_drag_gain(),
                 ),
                 losing_arm_taper_floor: drag_floor,
+                keep_size_hysteresis_ratio: non_neg(
+                    cfg.keep_size_hysteresis_ratio,
+                    default_keep_size_hysteresis_ratio(),
+                ),
             },
             lambda: 0.0,
             conc_spread_bps: 0.0,
@@ -428,6 +440,18 @@ impl LagrangianTurnoverController {
         self.quote_size_scale
     }
 
+    /// Relative size hysteresis band (`>= 0.0`) for keeping existing risk-increasing quotes.
+    #[must_use]
+    pub fn keep_size_hysteresis_ratio(&self) -> f64 {
+        if self.cfg.keep_size_hysteresis_ratio.is_finite()
+            && self.cfg.keep_size_hysteresis_ratio >= 0.0
+        {
+            self.cfg.keep_size_hysteresis_ratio
+        } else {
+            0.0
+        }
+    }
+
     /// Extra half-spread widening (bps) induced by current dual shadow price.
     #[must_use]
     pub fn spread_adjustment_bps(&self) -> f64 {
@@ -452,7 +476,8 @@ pub fn scaled_entry_qty(base_qty: f64, combined_scale: f64, lot_size: f64) -> f6
     }
 }
 
-/// Return `true` when a resting risk-increasing quote exceeds its scaled target size or falls below min notional.
+/// Return `true` when a resting risk-increasing quote exceeds its hysteresis-adjusted target
+/// size or falls below min notional.
 #[must_use]
 pub fn keep_exceeds_target_scale(
     qty: f64,
@@ -461,7 +486,36 @@ pub fn keep_exceeds_target_scale(
     combined_scale: f64,
     lot_size: f64,
     min_notional_usd: f64,
+    hysteresis_ratio: f64,
 ) -> bool {
     let target_qty = scaled_entry_qty(base_qty, combined_scale, lot_size);
-    qty > target_qty + 1e-12 || target_qty <= 0.0 || target_qty * price < min_notional_usd
+    let hyst = if hysteresis_ratio.is_finite() && hysteresis_ratio >= 0.0 {
+        hysteresis_ratio
+    } else {
+        0.0
+    };
+    target_qty <= 0.0
+        || target_qty * price < min_notional_usd
+        || qty > target_qty * (1.0 + hyst) + 1e-12
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keep_exceeds_target_scale_respects_hysteresis_and_min_notional() {
+        assert!(!keep_exceeds_target_scale(
+            1.0, 1.0, 100.0, 0.85, 0.01, 10.0, 0.25
+        ));
+        assert!(keep_exceeds_target_scale(
+            1.0, 1.0, 100.0, 0.79, 0.01, 10.0, 0.25
+        ));
+        assert!(keep_exceeds_target_scale(
+            0.5, 1.0, 10.0, 0.50, 0.01, 10.0, 0.25
+        ));
+        assert!(keep_exceeds_target_scale(
+            0.5, 1.0, 100.0, 0.0, 0.01, 10.0, 0.25
+        ));
+    }
 }

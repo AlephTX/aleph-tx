@@ -495,16 +495,27 @@ function sha256HexUtf8(raw: string): string {
   return h.map((x) => (x >>> 0).toString(16).padStart(8, '0')).join('')
 }
 
-function dedupKeyForRun(r: NormalizedResearchRun): string | null {
+function dedupKeysForRun(r: NormalizedResearchRun): string[] {
+  const keys: string[] = []
   const evSha = typeof r.evidenceSha256 === 'string' ? r.evidenceSha256.trim() : ''
-  if (evSha) return `ev:${evSha}`
+  if (evSha) keys.push(`ev:${evSha}`)
   const inSha = typeof r.inputSha256 === 'string' ? r.inputSha256.trim() : ''
-  if (inSha) return `in:${inSha}::${r.selectedArm}`
-  return null
+  if (inSha) keys.push(`in:${r.trackBadge.trackId}::${r.selectedArm}::${inSha}`)
+  return keys
+}
+
+function hashesConflict(a: NormalizedResearchRun, b: NormalizedResearchRun): boolean {
+  const evA = typeof a.evidenceSha256 === 'string' ? a.evidenceSha256.trim() : ''
+  const evB = typeof b.evidenceSha256 === 'string' ? b.evidenceSha256.trim() : ''
+  if (evA && evB && evA !== evB) return true
+  const inA = typeof a.inputSha256 === 'string' ? a.inputSha256.trim() : ''
+  const inB = typeof b.inputSha256 === 'string' ? b.inputSha256.trim() : ''
+  if (inA && inB && inA !== inB) return true
+  return false
 }
 
 function sameRunFallback(a: NormalizedResearchRun, b: NormalizedResearchRun): boolean {
-  if (a.schema === b.schema) return false
+  if (a.schema === b.schema || hashesConflict(a, b)) return false
   const isPair =
     (a.schema === 'alephtx_quant_tearsheet_v1' && b.schema === 'alephtx_quant_research_run_v1') ||
     (b.schema === 'alephtx_quant_tearsheet_v1' && a.schema === 'alephtx_quant_research_run_v1')
@@ -547,23 +558,37 @@ export function summarizeTrackIsolation(
     cand.schema.toLowerCase().includes('tearsheet') &&
     !prev.schema.toLowerCase().includes('tearsheet')
 
+  const registerKeys = (run: NormalizedResearchRun, idx: number) => {
+    for (const k of dedupKeysForRun(run)) byKey.set(k, idx)
+  }
+
   for (const r of runs) {
-    const key = dedupKeyForRun(r)
-    if (key) {
-      const existingIdx = byKey.get(key)
-      if (existingIdx === undefined) {
-        byKey.set(key, deduped.length)
-        deduped.push(r)
-      } else if (preferTearsheet(deduped[existingIdx]!, r)) {
-        deduped[existingIdx] = r
+    const keys = dedupKeysForRun(r)
+    let existingIdx: number | undefined
+    for (const k of keys) {
+      const hit = byKey.get(k)
+      if (hit !== undefined) {
+        existingIdx = hit
+        break
       }
+    }
+    if (existingIdx !== undefined) {
+      const prev = deduped[existingIdx]!
+      if (preferTearsheet(prev, r)) deduped[existingIdx] = r
+      registerKeys(prev, existingIdx)
+      registerKeys(r, existingIdx)
       continue
     }
     const fallbackIdx = deduped.findIndex((prev) => sameRunFallback(prev, r))
     if (fallbackIdx < 0) {
+      const nextIdx = deduped.length
       deduped.push(r)
-    } else if (preferTearsheet(deduped[fallbackIdx]!, r)) {
-      deduped[fallbackIdx] = r
+      registerKeys(r, nextIdx)
+    } else {
+      const prev = deduped[fallbackIdx]!
+      if (preferTearsheet(prev, r)) deduped[fallbackIdx] = r
+      registerKeys(prev, fallbackIdx)
+      registerKeys(r, fallbackIdx)
     }
   }
 

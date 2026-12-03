@@ -215,4 +215,53 @@ describe('research TearSheet & Breaker strict parser', () => {
     expect(summaryFallback[0]!.runCount).toBe(1)
     expect(summaryFallback[0]!.totalPnlUsd).toBeCloseTo(17.806, 6)
   })
+
+  it('deduplicates [manifestObj, tearsheetObj] array bundles via shared input_sha256 without cross-track collision', () => {
+    const tearsheetObj = {
+      schema: 'alephtx_quant_tearsheet_v1',
+      track_badge: { track_id: 'track03', label: 'Track 03', policy: null, tone: 'ok' },
+      selected_arm: 'shared_arm_name',
+      window_count: 5,
+      input_sha256: 'shared_in_hash',
+      risk: { total_pnl_usd: 14.7945 },
+      cost_breakeven: { total_traded_notional_usd: 535116.5, breakeven_extra_bps: 0.2765 },
+      breaker: { verdict: 'BREAKER_KILLED', killed_attacks: ['attack_1_loso'], not_evaluated_attacks: [], counterexamples: [], attacks: {} },
+    }
+    const manifestObj = {
+      schema: 'alephtx_quant_research_run_v1',
+      track: 'track03',
+      arm: 'shared_arm_name',
+      breaker_verdict: 'BREAKER_KILLED',
+      evidence_sha256: 'ts_file_sha256_only_on_manifest',
+      input_sha256: 'shared_in_hash',
+      summary: {
+        window_count: 5,
+        total_pnl_usd: 14.7945,
+        total_traded_notional_usd: 535116.5,
+      },
+    }
+
+    const forwardRuns = parseResearchJsonText(JSON.stringify([manifestObj, tearsheetObj]))
+    expect(forwardRuns).toHaveLength(2)
+    const forwardSummary = summarizeTrackIsolation(forwardRuns)
+    expect(forwardSummary).toHaveLength(1)
+    expect(forwardSummary[0]!.runCount).toBe(1)
+    expect(forwardSummary[0]!.totalPnlUsd).toBeCloseTo(14.7945, 6)
+    expect(forwardSummary[0]!.totalTradedNotionalUsd).toBeCloseTo(535116.5, 2)
+
+    const reverseRuns = parseResearchJsonText(JSON.stringify([tearsheetObj, manifestObj]))
+    const reverseSummary = summarizeTrackIsolation(reverseRuns)
+    expect(reverseSummary).toHaveLength(1)
+    expect(reverseSummary[0]!.runCount).toBe(1)
+    expect(reverseSummary[0]!.totalPnlUsd).toBeCloseTo(14.7945, 6)
+
+    const track02Twin = {
+      ...tearsheetObj,
+      track_badge: { track_id: 'track02', label: 'Track 02', policy: null, tone: 'ok' },
+      risk: { total_pnl_usd: 2.1092 },
+      cost_breakeven: { total_traded_notional_usd: 58996.67, breakeven_extra_bps: 0.3575 },
+    }
+    const crossTrack = summarizeTrackIsolation([...forwardRuns, ...parseResearchPayload(track02Twin)])
+    expect(crossTrack).toHaveLength(2)
+  })
 })

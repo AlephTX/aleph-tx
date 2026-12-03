@@ -385,6 +385,83 @@ fn keep_action_cancels_oversized_resting_quotes_while_preserving_reduce_only() {
 }
 
 #[test]
+fn keep_action_respects_size_hysteresis_without_churning_queue() {
+    for (taper_floor, expect_cancel) in [(0.85_f64, false), (0.40_f64, true)] {
+        let mut cfg = base_track03_cfg(Some(LagrangianControllerConfig {
+            max_symbol_pnl_share: Some(0.10),
+            concentration_penalty_gain: 0.0,
+            concentration_min_portfolio_turnover_usd: 100.0,
+            concentration_quote_taper_floor: Some(taper_floor),
+            keep_size_hysteresis_ratio: 0.25,
+            ..LagrangianControllerConfig::default()
+        }));
+        cfg.arms[0].strategy.as_inventory_skew_gamma = 0.0;
+        cfg.arms[0].strategy.sweep_cooldown_ms = 0;
+        cfg.arms[0].strategy.max_inventory_hold_ms = 120_000;
+        let mut sess = Track03ShadowSession::new(cfg, 20_500).unwrap();
+
+        let touch_at = |ts_ms: u64| Track03Touch {
+            bid: 99.95,
+            ask: 100.05,
+            bid_sz: 50.0,
+            ask_sz: 50.0,
+            recv_ms: ts_ms,
+        };
+        let _ = sess.on_target_bbo(1006, 1_000, touch_at(1_000), 20_500);
+        for (ts_ms, px, is_buy_agg) in [(1_100_u64, 99.90, false), (1_200, 100.10, true)] {
+            assert!(
+                sess.on_trade_print(Track03TradePrintInput {
+                    symbol_id: 1006,
+                    now_ms: ts_ms,
+                    price: px,
+                    size: 2.0,
+                    is_buy_aggressor: is_buy_agg,
+                    recv_ms: ts_ms,
+                    utc_day: 20_500,
+                })
+                .unwrap()
+            );
+        }
+        let _ = sess.on_target_bbo(1006, 1_300, touch_at(1_300), 20_500);
+        assert!(
+            sess.on_trade_print(Track03TradePrintInput {
+                symbol_id: 1006,
+                now_ms: 1_400,
+                price: 99.90,
+                size: 2.0,
+                is_buy_aggressor: false,
+                recv_ms: 1_400,
+                utc_day: 20_500,
+            })
+            .unwrap()
+        );
+        let repost = sess
+            .on_target_bbo(1006, 1_500, touch_at(1_500), 20_500)
+            .unwrap()
+            .unwrap();
+        assert_eq!(repost.resting_orders, 2);
+
+        let step = sess
+            .on_target_bbo(1006, 61_500, touch_at(61_500), 20_500)
+            .unwrap()
+            .unwrap();
+        if expect_cancel {
+            assert!(
+                step.cancelled >= 1,
+                "expected cancel at floor={taper_floor}: {step:?}"
+            );
+        } else {
+            assert_eq!(
+                step.cancelled, 0,
+                "expected hysteresis keep at floor={taper_floor}: {step:?}"
+            );
+            assert_eq!(step.kept, 2);
+            assert_eq!(step.resting_orders, 2);
+        }
+    }
+}
+
+#[test]
 fn compact_sweep_tracker_and_anchor_conserve_notional_under_heavy_burst_and_rebase() {
     // 1) >60 distinct-ms prints within 500ms after a $10k sweep conserve total notional and
     //    never evict the $10k sweep.

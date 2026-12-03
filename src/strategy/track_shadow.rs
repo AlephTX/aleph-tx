@@ -3809,6 +3809,9 @@ impl Track03ShadowSession {
                                     combined_scale,
                                     arm.cfg.strategy.lot_size,
                                     arm.cfg.strategy.min_notional_usd,
+                                    arm.lagrangian
+                                        .as_ref()
+                                        .map_or(0.0, |c| c.keep_size_hysteresis_ratio()),
                                 );
                             if (suppress_openings && !is_pure_reduce)
                                 || defense_blocks_keep
