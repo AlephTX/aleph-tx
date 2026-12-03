@@ -10,7 +10,9 @@ mod shield;
 #[cfg(test)]
 mod tests;
 
-pub use lagrangian::{LagrangianControllerConfig, LagrangianTurnoverController};
+pub use lagrangian::{
+    ArmWindowObservation, LagrangianControllerConfig, LagrangianTurnoverController,
+};
 pub use shield::{
     DirectionalSweepTracker, LeadVenueCancelShield, LeadVenueCancelShieldConfig,
     RefAnchorObservation, RefWindowAnchor,

@@ -25,9 +25,9 @@ use crate::strategy::queue_priority_mm::{
     QuoteSide, ReferenceBookUpdate, RestingQuote, VenueBookUpdate, quantize_down,
 };
 use crate::strategy::track03_shield::{
-    DirectionalSweepTracker, LagrangianControllerConfig, LagrangianTurnoverController,
-    LeadVenueCancelShield, LeadVenueCancelShieldConfig, PendingCancelQueue, RefWindowAnchor,
-    deterministic_jitter_ms,
+    ArmWindowObservation, DirectionalSweepTracker, LagrangianControllerConfig,
+    LagrangianTurnoverController, LeadVenueCancelShield, LeadVenueCancelShieldConfig,
+    PendingCancelQueue, RefWindowAnchor, deterministic_jitter_ms,
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -3337,6 +3337,36 @@ impl Track03ShadowSession {
         true
     }
 
+    /// Record a lead-venue aggressive trade print directly into `slot.lead_sweep_tracker`.
+    pub fn on_reference_trade_print(
+        &mut self,
+        symbol_id: u16,
+        exchange_id: u8,
+        now_ms: u64,
+        price: f64,
+        size: f64,
+        is_buy_aggressor: bool,
+    ) -> bool {
+        if self.past_declared_end(now_ms)
+            || !(price.is_finite() && price > 0.0 && size.is_finite() && size > 0.0)
+        {
+            return false;
+        }
+        let Some(&idx) = self.arm_by_symbol_id.get(&symbol_id) else {
+            return false;
+        };
+        let Some(slot) = self.arms[idx]
+            .ref_slots
+            .iter_mut()
+            .find(|s| s.exchange_id == exchange_id)
+        else {
+            return false;
+        };
+        slot.lead_sweep_tracker
+            .record(now_ms, is_buy_aggressor, price * size);
+        true
+    }
+
     /// Process one target L1 BBO update for `symbol_id`.
     pub fn on_target_bbo(
         &mut self,
@@ -3545,17 +3575,17 @@ impl Track03ShadowSession {
                     if elapsed_ms >= 1_000 {
                         let rate_per_min = (maker_volume - start_maker_volume).max(0.0)
                             / ((elapsed_ms as f64 / 60_000.0).max(1e-6));
-                        ctrl.observe_arm_window_ewma(
-                            elapsed_ms,
-                            rate_per_min,
-                            realized_loss,
-                            maker_volume,
-                            port_turnover,
-                            arm_total_pnl,
-                            port_pos_pnl,
-                            port_total_pnl,
-                            max_arm_pnl,
-                        );
+                        ctrl.observe_arm_window_ewma(ArmWindowObservation {
+                            dt_ms: elapsed_ms,
+                            inst_rate_per_min: rate_per_min,
+                            realized_loss_usd: realized_loss,
+                            arm_turnover_usd: maker_volume,
+                            port_turnover_usd: port_turnover,
+                            arm_pnl_usd: arm_total_pnl,
+                            port_pos_pnl_usd: port_pos_pnl,
+                            port_total_pnl_usd: port_total_pnl,
+                            max_arm_pnl_usd: max_arm_pnl,
+                        });
                         arm.lagrangian_last_window_ms = Some(now_ms);
                         arm.lagrangian_window_start_maker_volume_usd = maker_volume;
                     }
@@ -6538,116 +6568,6 @@ mod tests {
         let r_after_reduce = s.report();
         // Full 1.0 clip ($500) executed on the reducing ask (+0.50 - 1.00 = -0.50 clips).
         assert!((r_after_reduce.pairs[0].inventory_clips - (-0.50)).abs() < 1e-9);
-    }
-
-    #[test]
-    fn track03_delayed_and_depth_clamped_ioc_exit_and_stale_terminal_residual() {
-        let mut cfg = t3_cfg();
-        cfg.arms[0].ioc_exit_delay_ms = 330;
-        cfg.arms[0].max_l1_depth_fraction = 0.50;
-        cfg.arms[0].strategy.quote_notional_usd = 200.5;
-        cfg.arms[0].strategy.as_inventory_skew_gamma = 0.0;
-        cfg.arms[0].strategy.vol_spread_mult = 0.0;
-        cfg.arms[0].strategy.directional_markout_skew_mult = 0.0;
-        cfg.arms[0].strategy.quiet_regime_min_spread_to_vol = 0.0;
-        cfg.arms[0].strategy.quiet_regime_max_entry_vol_bps = None;
-        cfg.arms[0].strategy.max_inventory_hold_ms = 5_000;
-        cfg.arms[0].strategy.max_book_age_ms = 5_000;
-
-        let t0 = 1_795_564_800_000_u64;
-        let day = utc_day_from_ms(t0);
-        let mut s = Track03ShadowSession::new(cfg, day).unwrap();
-
-        // Enter long 2.0 shares @ 99.98 via strict trade-through.
-        let _ = s
-            .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 20.0, t0), day)
-            .unwrap()
-            .unwrap();
-        assert!(
-            s.on_trade_print(Track03TradePrintInput {
-                symbol_id: 1006,
-                now_ms: t0 + 100,
-                price: 99.97,
-                size: 5.0,
-                is_buy_aggressor: false,
-                recv_ms: t0 + 100,
-                utc_day: day,
-            })
-            .unwrap()
-        );
-        assert!((s.report().arms[0].position_qty - 2.0).abs() < 1e-9);
-
-        // At timeout (t1 = t0 + 5_200), ReduceOnlyIoc is scheduled for +330ms, NOT filled immediately.
-        let t1 = t0 + 5_200;
-        let out_sched = s
-            .on_target_bbo(1006, t1, t3_touch(100.00, 100.04, 10.0, t1), day)
-            .unwrap()
-            .unwrap();
-        assert!(!out_sched.taker_exited);
-        assert_eq!(s.report().taker_exits, 0);
-        assert!((s.report().terminal_residual_notional_usd - 200.04).abs() < 1e-6);
-
-        // Intermediate tick before 330ms delay elapses sets thin opposite touch (bid_sz=2.0 -> 0.50 * 2.0 = 1.0 max),
-        // without executing the IOC early.
-        let out_wait = s
-            .on_target_bbo(1006, t1 + 200, t3_touch(100.00, 100.04, 2.0, t1 + 200), day)
-            .unwrap()
-            .unwrap();
-        assert!(!out_wait.taker_exited);
-        assert_eq!(s.report().taker_exits, 0);
-
-        // After 330ms delay, pre-install evaluation executes against the prior fresh touch (bid_sz=2.0 -> 1.0 max),
-        // filling only 1.0 share, incrementing depth_clipped_exits, and leaving 1.0 share open!
-        let t_exec = t1 + 350;
-        let out_clip = s
-            .on_target_bbo(1006, t_exec, t3_touch(100.00, 100.04, 2.0, t_exec), day)
-            .unwrap()
-            .unwrap();
-        assert!(out_clip.taker_exited);
-        let rep_clip = s.report();
-        assert_eq!(rep_clip.taker_exits, 1);
-        assert_eq!(rep_clip.depth_clipped_exits, 1);
-        assert_eq!(rep_clip.arms[0].depth_clipped_exits, 1);
-        assert!((rep_clip.arms[0].position_qty - 1.0).abs() < 1e-9);
-        assert!((rep_clip.terminal_residual_notional_usd - 100.02).abs() < 1e-6);
-
-        // Stale book (> max_book_age_ms = 5_000) must NEVER fill the remaining 1.0 share;
-        // instead it increments stale_exit_blocks and re-queues for t_stale + 330ms.
-        let t_stale = t_exec + 5_100;
-        assert!(
-            s.on_target_bbo(1006, t_stale, t3_touch(100.00, 100.04, 20.0, t_exec), day)
-                .unwrap()
-                .is_none()
-        );
-        let rep_stale = s.report();
-        assert_eq!(rep_stale.taker_exits, 1);
-        assert_eq!(rep_stale.stale_book_drops, 1);
-        assert_eq!(rep_stale.stale_exit_blocks, 1);
-        assert!((rep_stale.arms[0].position_qty - 1.0).abs() < 1e-9);
-        assert!((rep_stale.terminal_residual_notional_usd - 100.02).abs() < 1e-6);
-
-        // Fresh book at +100ms (< 330ms re-queued delay) must NOT fill at 0ms.
-        let t_early = t_stale + 100;
-        let out_early = s
-            .on_target_bbo(1006, t_early, t3_touch(100.00, 100.04, 4.0, t_early), day)
-            .unwrap()
-            .unwrap();
-        assert!(!out_early.taker_exited);
-        assert_eq!(s.report().taker_exits, 1);
-
-        // Fresh book after full 330ms retry delay closes the remaining 1.0 share cleanly -> residual becomes 0.0.
-        let t_close = t_stale + 350;
-        let out_close = s
-            .on_target_bbo(1006, t_close, t3_touch(100.00, 100.04, 4.0, t_close), day)
-            .unwrap()
-            .unwrap();
-        assert!(out_close.taker_exited);
-        let rep_flat = s.report();
-        assert_eq!(rep_flat.taker_exits, 2);
-        assert_eq!(rep_flat.depth_clipped_exits, 1);
-        assert_eq!(rep_flat.stale_exit_blocks, 1);
-        assert!(rep_flat.arms[0].position_qty.abs() < 1e-9);
-        assert!(rep_flat.terminal_residual_notional_usd.abs() < 1e-9);
     }
 
     #[test]

@@ -399,11 +399,26 @@ fn multi_ref_static_basis_produces_zero_ping_pong_and_sliced_drop_fires() {
         "static cross-venue basis must produce 0 ping-pong cancels"
     );
 
-    // Sliced multi-tick drop on venue 7 (-0.8bp x 3 over 150ms) triggers bid cancel via 250ms anchor!
-    for (dt, b, a) in [
-        (50_u64, 99.982, 100.002),
-        (100, 99.974, 99.994),
-        (150, 99.966, 99.986),
+    // Benign 1-tick step down where bid size thickens (10 -> 20, ask > prev_bid) does NOT mark L1 collapse.
+    let _ = sess.on_reference_touch(
+        1006,
+        7,
+        t0 + 820,
+        Track03Touch {
+            bid: 99.985,
+            ask: 100.005,
+            bid_sz: 20.0,
+            ask_sz: 10.0,
+            recv_ms: t0 + 820,
+        },
+    );
+    assert_eq!(sess.report().lead_shield_cancels, 0);
+
+    // Sliced multi-tick drop on venue 7 with thinning L1 depth triggers bid cancel via 250ms anchor!
+    for (dt, b, a, sz) in [
+        (50_u64, 99.982, 100.002, 12.0),
+        (100, 99.974, 99.994, 7.0),
+        (150, 99.966, 99.986, 4.0),
     ] {
         let _ = sess.on_reference_touch(
             1006,
@@ -412,7 +427,7 @@ fn multi_ref_static_basis_produces_zero_ping_pong_and_sliced_drop_fires() {
             Track03Touch {
                 bid: b,
                 ask: a,
-                bid_sz: 10.0,
+                bid_sz: sz,
                 ask_sz: 10.0,
                 recv_ms: t0 + 800 + dt,
             },
@@ -422,6 +437,59 @@ fn multi_ref_static_basis_produces_zero_ping_pong_and_sliced_drop_fires() {
         sess.report().lead_shield_cancels >= 1,
         "multi-tick sliced drop on lead venue must trigger rolling-anchor shield cancel"
     );
+
+    // Lead-venue trade print via on_reference_trade_print satisfies causal dual check even without L1 collapse.
+    let mut cfg2 = t3_session(0, None).config().clone();
+    cfg2.arms[0].lead_cancel_shield = Some(LeadVenueCancelShieldConfig {
+        adverse_move_bps: 1.5,
+        require_lead_book_collapse: true,
+        require_sweep_surge: true,
+        sweep_burst_window_ms: 500,
+        min_sweep_burst_notional_usd: 500.0,
+        min_sweep_burst_prints: 1,
+        ..LeadVenueCancelShieldConfig::default()
+    });
+    cfg2.arms[0].strategy.lead_cancel_threshold_bps = 50.0;
+    let mut sess2 = Track03ShadowSession::new(cfg2, 20_500).unwrap();
+    let _ = sess2.on_target_bbo(
+        1006,
+        t0,
+        Track03Touch {
+            bid: 99.95,
+            ask: 100.05,
+            bid_sz: 50.0,
+            ask_sz: 50.0,
+            recv_ms: t0,
+        },
+        20_500,
+    );
+    let _ = sess2.on_reference_touch(
+        1006,
+        7,
+        t0,
+        Track03Touch {
+            bid: 99.99,
+            ask: 100.01,
+            bid_sz: 10.0,
+            ask_sz: 10.0,
+            recv_ms: t0,
+        },
+    );
+    assert!(sess2.on_reference_trade_print(1006, 7, t0 + 10, 99.99, 10.0, false));
+    // Thickening bid size (non-collapsed L1) still triggers cancel thanks to lead_sweep_tracker burst!
+    let _ = sess2.on_reference_touch(
+        1006,
+        7,
+        t0 + 20,
+        Track03Touch {
+            bid: 99.96,
+            ask: 99.995,
+            bid_sz: 50.0,
+            ask_sz: 10.0,
+            recv_ms: t0 + 20,
+        },
+    );
+    assert!(sess2.report().lead_shield_cancels >= 1);
 }
 
 #[test]
@@ -481,7 +549,17 @@ fn decoupled_concentration_and_ex_self_drag_guard_do_not_cancel_on_profitable_sp
         ..LagrangianControllerConfig::default()
     });
     // Profitable META with zero fills in this second (inst_rate=0 -> lambda gradient=-2.0) and 60% PnL share.
-    meta.observe_arm_window_ewma(1_000, 0.0, 0.0, 6_000.0, 10_000.0, 60.0, 100.0, 50.0, 60.0);
+    meta.observe_arm_window_ewma(ArmWindowObservation {
+        dt_ms: 1_000,
+        inst_rate_per_min: 0.0,
+        realized_loss_usd: 0.0,
+        arm_turnover_usd: 6_000.0,
+        port_turnover_usd: 10_000.0,
+        arm_pnl_usd: 60.0,
+        port_pos_pnl_usd: 100.0,
+        port_total_pnl_usd: 50.0,
+        max_arm_pnl_usd: 60.0,
+    });
     assert!(meta.conc_spread_bps() > 0.0);
     assert!(meta.spread_adjustment_bps() > 0.0);
     assert!(
@@ -490,16 +568,39 @@ fn decoupled_concentration_and_ex_self_drag_guard_do_not_cancel_on_profitable_sp
         meta.quote_size_scale()
     );
 
-    // Losing AAPL arm while portfolio Ex-Top1 <= 0 triggers Ex-Self drag widening & taper.
+    // Losing AAPL arm when Ex-Top1 is HEALTHY (> 0) must NOT trigger drag_guard!
     let mut aapl = LagrangianTurnoverController::new(LagrangianControllerConfig {
         max_symbol_pnl_share: Some(0.45),
         enable_losing_arm_drag_guard: true,
         losing_arm_drag_gain: 2.0,
         ..LagrangianControllerConfig::default()
     });
-    aapl.observe_arm_window_ewma(
-        1_000, 1_000.0, 2.0, 2_000.0, 10_000.0, -2.0, 10.0, 8.0, 10.0,
-    );
+    aapl.observe_arm_window_ewma(ArmWindowObservation {
+        dt_ms: 1_000,
+        inst_rate_per_min: 1_000.0,
+        realized_loss_usd: 2.0,
+        arm_turnover_usd: 2_000.0,
+        port_turnover_usd: 10_000.0,
+        arm_pnl_usd: -2.0,
+        port_pos_pnl_usd: 17.0,
+        port_total_pnl_usd: 15.0,
+        max_arm_pnl_usd: 10.0, // ex_top1 = 15.0 - 10.0 = +5.0 > 0
+    });
+    assert_eq!(aapl.drag_spread_bps(), 0.0);
+    assert_eq!(aapl.quote_size_scale(), 1.0);
+
+    // Losing AAPL arm while Ex-Top1 <= 0 triggers drag widening & taper.
+    aapl.observe_arm_window_ewma(ArmWindowObservation {
+        dt_ms: 1_000,
+        inst_rate_per_min: 1_000.0,
+        realized_loss_usd: 2.0,
+        arm_turnover_usd: 2_000.0,
+        port_turnover_usd: 10_000.0,
+        arm_pnl_usd: -2.0,
+        port_pos_pnl_usd: 10.0,
+        port_total_pnl_usd: 8.0,
+        max_arm_pnl_usd: 10.0, // ex_top1 = 8.0 - 10.0 = -2.0 <= 0
+    });
     assert!(aapl.drag_spread_bps() > 0.0);
     assert!(aapl.quote_size_scale() < 1.0);
 }

@@ -107,6 +107,33 @@ impl LagrangianControllerConfig {
     }
 }
 
+/// Parameter struct for [`LagrangianTurnoverController::observe_arm_window_ewma`].
+#[derive(Clone, Copy, Debug)]
+pub struct ArmWindowObservation {
+    pub dt_ms: u64,
+    pub inst_rate_per_min: f64,
+    pub realized_loss_usd: f64,
+    pub arm_turnover_usd: f64,
+    pub port_turnover_usd: f64,
+    pub arm_pnl_usd: f64,
+    pub port_pos_pnl_usd: f64,
+    pub port_total_pnl_usd: f64,
+    pub max_arm_pnl_usd: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WindowUpdateInput {
+    observed_rate: f64,
+    realized_loss_usd: f64,
+    turnover_share: f64,
+    pnl_share: f64,
+    portfolio_turnover_usd: f64,
+    arm_turnover_usd: f64,
+    arm_pnl_usd: f64,
+    port_total_pnl_usd: f64,
+    max_arm_pnl_usd: f64,
+}
+
 /// Dual-variable shadow cost controller adjusting quoting width to balance turnover quotas
 /// against isolated Track 03 loss burn, decoupled concentration caps, and Ex-Self drag guards.
 #[derive(Clone, Copy, Debug)]
@@ -191,7 +218,7 @@ impl LagrangianTurnoverController {
         );
     }
 
-    /// Observe window computing `turnover_share` & `pnl_share` without EWMA or Ex-Self drag.
+    /// Observe window computing `turnover_share` & `pnl_share` without EWMA or Ex-Top1 drag.
     pub fn observe_arm_window(
         &mut self,
         rate_per_min: f64,
@@ -201,76 +228,64 @@ impl LagrangianTurnoverController {
         arm_pnl_usd: f64,
         port_pos_pnl_usd: f64,
     ) {
-        self.observe_arm_window_ewma(
-            0,
-            rate_per_min,
+        self.observe_arm_window_ewma(ArmWindowObservation {
+            dt_ms: 0,
+            inst_rate_per_min: rate_per_min,
             realized_loss_usd,
             arm_turnover_usd,
             port_turnover_usd,
             arm_pnl_usd,
             port_pos_pnl_usd,
-            port_pos_pnl_usd,
-            arm_pnl_usd.max(0.0),
-        );
+            port_total_pnl_usd: port_pos_pnl_usd,
+            max_arm_pnl_usd: arm_pnl_usd.max(0.0),
+        });
     }
 
     /// Observe window with optional `60s` EWMA turnover smoothing, decoupled concentration cap,
-    /// and `Ex-Self` / `Ex-Top1` net-losing arm drag guard.
-    #[allow(clippy::too_many_arguments)]
-    pub fn observe_arm_window_ewma(
-        &mut self,
-        dt_ms: u64,
-        inst_rate_per_min: f64,
-        realized_loss_usd: f64,
-        arm_turnover_usd: f64,
-        port_turnover_usd: f64,
-        arm_pnl_usd: f64,
-        port_pos_pnl_usd: f64,
-        port_total_pnl_usd: f64,
-        max_arm_pnl_usd: f64,
-    ) {
-        if !inst_rate_per_min.is_finite() || !realized_loss_usd.is_finite() {
+    /// and `Ex-Top1` net-losing arm drag guard.
+    pub fn observe_arm_window_ewma(&mut self, obs: ArmWindowObservation) {
+        if !obs.inst_rate_per_min.is_finite() || !obs.realized_loss_usd.is_finite() {
             self.fail_safe_saturate();
             return;
         }
-        let effective_rate = if dt_ms > 0 && self.cfg.turnover_ewma_tau_ms > 0.0 {
+        let effective_rate = if obs.dt_ms > 0 && self.cfg.turnover_ewma_tau_ms > 0.0 {
             let alpha =
-                (1.0 - (-(dt_ms as f64) / self.cfg.turnover_ewma_tau_ms).exp()).clamp(0.0, 1.0);
+                (1.0 - (-(obs.dt_ms as f64) / self.cfg.turnover_ewma_tau_ms).exp()).clamp(0.0, 1.0);
             let next = if self.ewma_initialized {
-                (1.0 - alpha) * self.ewma_turnover_rate_usd_per_min + alpha * inst_rate_per_min
+                (1.0 - alpha) * self.ewma_turnover_rate_usd_per_min + alpha * obs.inst_rate_per_min
             } else {
-                inst_rate_per_min
+                obs.inst_rate_per_min
             };
             self.ewma_turnover_rate_usd_per_min = next;
             self.ewma_initialized = true;
             next
         } else {
-            self.ewma_turnover_rate_usd_per_min = inst_rate_per_min;
+            self.ewma_turnover_rate_usd_per_min = obs.inst_rate_per_min;
             self.ewma_initialized = true;
-            inst_rate_per_min
+            obs.inst_rate_per_min
         };
 
-        let t_share = if port_turnover_usd > 0.0 {
-            arm_turnover_usd / port_turnover_usd
+        let t_share = if obs.port_turnover_usd > 0.0 {
+            obs.arm_turnover_usd / obs.port_turnover_usd
         } else {
             0.0
         };
-        let p_share = if port_pos_pnl_usd > 0.0 {
-            arm_pnl_usd.max(0.0) / port_pos_pnl_usd
+        let p_share = if obs.port_pos_pnl_usd > 0.0 {
+            obs.arm_pnl_usd.max(0.0) / obs.port_pos_pnl_usd
         } else {
             0.0
         };
-        self.apply_updates(
-            effective_rate,
-            realized_loss_usd,
-            t_share,
-            p_share,
-            port_turnover_usd,
-            arm_turnover_usd,
-            arm_pnl_usd,
-            port_total_pnl_usd,
-            max_arm_pnl_usd,
-        );
+        self.apply_updates(WindowUpdateInput {
+            observed_rate: effective_rate,
+            realized_loss_usd: obs.realized_loss_usd,
+            turnover_share: t_share,
+            pnl_share: p_share,
+            portfolio_turnover_usd: obs.port_turnover_usd,
+            arm_turnover_usd: obs.arm_turnover_usd,
+            arm_pnl_usd: obs.arm_pnl_usd,
+            port_total_pnl_usd: obs.port_total_pnl_usd,
+            max_arm_pnl_usd: obs.max_arm_pnl_usd,
+        });
     }
 
     /// Update dual shadow cost and decoupled concentration taper from turnover, loss, and share.
@@ -286,17 +301,17 @@ impl LagrangianTurnoverController {
             self.fail_safe_saturate();
             return;
         }
-        self.apply_updates(
-            observed_turnover_usd_per_min,
+        self.apply_updates(WindowUpdateInput {
+            observed_rate: observed_turnover_usd_per_min,
             realized_loss_usd,
             turnover_share,
             pnl_share,
             portfolio_turnover_usd,
-            portfolio_turnover_usd * turnover_share.max(0.0),
-            0.0,
-            0.0,
-            0.0,
-        );
+            arm_turnover_usd: portfolio_turnover_usd * turnover_share.max(0.0),
+            arm_pnl_usd: 0.0,
+            port_total_pnl_usd: 0.0,
+            max_arm_pnl_usd: 0.0,
+        });
     }
 
     fn fail_safe_saturate(&mut self) {
@@ -305,39 +320,28 @@ impl LagrangianTurnoverController {
         self.quote_size_scale = self.cfg.effective_concentration_taper_floor();
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn apply_updates(
-        &mut self,
-        observed_rate: f64,
-        realized_loss_usd: f64,
-        turnover_share: f64,
-        pnl_share: f64,
-        portfolio_turnover_usd: f64,
-        arm_turnover_usd: f64,
-        arm_pnl_usd: f64,
-        port_total_pnl_usd: f64,
-        max_arm_pnl_usd: f64,
-    ) {
-        let loss_ratio = (realized_loss_usd.max(0.0) / self.cfg.loss_budget_usd).clamp(0.0, 2.0);
-        let turnover_gap = (observed_rate - self.cfg.target_turnover_usd_per_min)
+    fn apply_updates(&mut self, upd: WindowUpdateInput) {
+        let loss_ratio =
+            (upd.realized_loss_usd.max(0.0) / self.cfg.loss_budget_usd).clamp(0.0, 2.0);
+        let turnover_gap = (upd.observed_rate - self.cfg.target_turnover_usd_per_min)
             / self.cfg.target_turnover_usd_per_min;
         let grad = self.cfg.loss_penalty_gain * (loss_ratio - 0.5) + turnover_gap;
         self.lambda = (self.lambda + self.cfg.step_size * grad).clamp(0.0, self.cfg.max_lambda);
 
         // Decoupled concentration term: never canceled by negative `(loss_ratio - 0.5) + turnover_gap`.
         let mut excess_share = 0.0_f64;
-        if portfolio_turnover_usd.is_finite()
-            && portfolio_turnover_usd >= self.cfg.concentration_min_portfolio_turnover_usd
+        if upd.portfolio_turnover_usd.is_finite()
+            && upd.portfolio_turnover_usd >= self.cfg.concentration_min_portfolio_turnover_usd
         {
             if let Some(cap) = self.cfg.max_symbol_turnover_share
-                && turnover_share.is_finite()
+                && upd.turnover_share.is_finite()
             {
-                excess_share = excess_share.max((turnover_share - cap).max(0.0));
+                excess_share = excess_share.max((upd.turnover_share - cap).max(0.0));
             }
             if let Some(cap) = self.cfg.max_symbol_pnl_share
-                && pnl_share.is_finite()
+                && upd.pnl_share.is_finite()
             {
-                excess_share = excess_share.max((pnl_share - cap).max(0.0));
+                excess_share = excess_share.max((upd.pnl_share - cap).max(0.0));
             }
         }
         if excess_share > 0.0 {
@@ -359,20 +363,19 @@ impl LagrangianTurnoverController {
             (1.0 - frac * (1.0 - floor)).clamp(floor, 1.0)
         };
 
-        // Optional Ex-Self / Ex-Top1 losing-arm drag guard.
+        // Optional Ex-Top1 losing-arm drag guard: only engages when portfolio excluding Top1 <= 0.
         let mut drag_scale = 1.0_f64;
         if self.cfg.enable_losing_arm_drag_guard
-            && portfolio_turnover_usd.is_finite()
-            && portfolio_turnover_usd >= self.cfg.concentration_min_portfolio_turnover_usd
-            && arm_pnl_usd.is_finite()
-            && port_total_pnl_usd.is_finite()
-            && max_arm_pnl_usd.is_finite()
+            && upd.portfolio_turnover_usd.is_finite()
+            && upd.portfolio_turnover_usd >= self.cfg.concentration_min_portfolio_turnover_usd
+            && upd.arm_pnl_usd.is_finite()
+            && upd.port_total_pnl_usd.is_finite()
+            && upd.max_arm_pnl_usd.is_finite()
         {
-            let ex_top1_pnl = port_total_pnl_usd - max_arm_pnl_usd.max(0.0);
-            let ex_self_pnl = port_total_pnl_usd - arm_pnl_usd;
-            if arm_pnl_usd < 0.0 && (ex_top1_pnl <= 0.0 || ex_self_pnl > port_total_pnl_usd) {
+            let ex_top1_pnl = upd.port_total_pnl_usd - upd.max_arm_pnl_usd.max(0.0);
+            if upd.arm_pnl_usd < 0.0 && ex_top1_pnl <= 0.0 {
                 let loss_drag =
-                    (-arm_pnl_usd / (arm_turnover_usd.max(100.0) * 1e-4)).clamp(0.0, 3.0);
+                    (-upd.arm_pnl_usd / (upd.arm_turnover_usd.max(100.0) * 1e-4)).clamp(0.0, 3.0);
                 self.drag_spread_bps = (self.drag_spread_bps
                     + self.cfg.step_size * self.cfg.losing_arm_drag_gain * loss_drag)
                     .clamp(0.0, self.cfg.max_lambda);

@@ -476,3 +476,113 @@ fn track03_lagrangian_pacing_excludes_taker_exit_turnover() {
     assert!(after.taker_volume_usd * 60.0 > 5_000.0);
     assert_eq!(after.lagrangian_max_lambda, 0.0);
 }
+
+#[test]
+fn track03_delayed_and_depth_clamped_ioc_exit_and_stale_terminal_residual() {
+    let mut cfg = t3_cfg();
+    cfg.arms[0].ioc_exit_delay_ms = 330;
+    cfg.arms[0].max_l1_depth_fraction = 0.50;
+    cfg.arms[0].strategy.quote_notional_usd = 200.5;
+    cfg.arms[0].strategy.as_inventory_skew_gamma = 0.0;
+    cfg.arms[0].strategy.vol_spread_mult = 0.0;
+    cfg.arms[0].strategy.directional_markout_skew_mult = 0.0;
+    cfg.arms[0].strategy.quiet_regime_min_spread_to_vol = 0.0;
+    cfg.arms[0].strategy.quiet_regime_max_entry_vol_bps = None;
+    cfg.arms[0].strategy.max_inventory_hold_ms = 5_000;
+    cfg.arms[0].strategy.max_book_age_ms = 5_000;
+
+    let t0 = 1_795_564_800_000_u64;
+    let day = utc_day_from_ms(t0);
+    let mut s = Track03ShadowSession::new(cfg, day).unwrap();
+
+    // Enter long 2.0 shares @ 99.98 via strict trade-through.
+    let _ = s
+        .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 20.0, t0), day)
+        .unwrap()
+        .unwrap();
+    assert!(
+        s.on_trade_print(Track03TradePrintInput {
+            symbol_id: 1006,
+            now_ms: t0 + 100,
+            price: 99.97,
+            size: 5.0,
+            is_buy_aggressor: false,
+            recv_ms: t0 + 100,
+            utc_day: day,
+        })
+        .unwrap()
+    );
+    assert!((s.report().arms[0].position_qty - 2.0).abs() < 1e-9);
+
+    // At timeout (t1 = t0 + 5_200), ReduceOnlyIoc is scheduled for +330ms, NOT filled immediately.
+    let t1 = t0 + 5_200;
+    let out_sched = s
+        .on_target_bbo(1006, t1, t3_touch(100.00, 100.04, 10.0, t1), day)
+        .unwrap()
+        .unwrap();
+    assert!(!out_sched.taker_exited);
+    assert_eq!(s.report().taker_exits, 0);
+    assert!((s.report().terminal_residual_notional_usd - 200.04).abs() < 1e-6);
+
+    // Intermediate tick before 330ms delay elapses sets thin opposite touch (bid_sz=2.0 -> 0.50 * 2.0 = 1.0 max),
+    // without executing the IOC early.
+    let out_wait = s
+        .on_target_bbo(1006, t1 + 200, t3_touch(100.00, 100.04, 2.0, t1 + 200), day)
+        .unwrap()
+        .unwrap();
+    assert!(!out_wait.taker_exited);
+    assert_eq!(s.report().taker_exits, 0);
+
+    // After 330ms delay, pre-install evaluation executes against the prior fresh touch (bid_sz=2.0 -> 1.0 max),
+    // filling only 1.0 share, incrementing depth_clipped_exits, and leaving 1.0 share open!
+    let t_exec = t1 + 350;
+    let out_clip = s
+        .on_target_bbo(1006, t_exec, t3_touch(100.00, 100.04, 2.0, t_exec), day)
+        .unwrap()
+        .unwrap();
+    assert!(out_clip.taker_exited);
+    let rep_clip = s.report();
+    assert_eq!(rep_clip.taker_exits, 1);
+    assert_eq!(rep_clip.depth_clipped_exits, 1);
+    assert_eq!(rep_clip.arms[0].depth_clipped_exits, 1);
+    assert!((rep_clip.arms[0].position_qty - 1.0).abs() < 1e-9);
+    assert!((rep_clip.terminal_residual_notional_usd - 100.02).abs() < 1e-6);
+
+    // Stale book (> max_book_age_ms = 5_000) must NEVER fill the remaining 1.0 share;
+    // instead it increments stale_exit_blocks and re-queues for t_stale + 330ms.
+    let t_stale = t_exec + 5_100;
+    assert!(
+        s.on_target_bbo(1006, t_stale, t3_touch(100.00, 100.04, 20.0, t_exec), day)
+            .unwrap()
+            .is_none()
+    );
+    let rep_stale = s.report();
+    assert_eq!(rep_stale.taker_exits, 1);
+    assert_eq!(rep_stale.stale_book_drops, 1);
+    assert_eq!(rep_stale.stale_exit_blocks, 1);
+    assert!((rep_stale.arms[0].position_qty - 1.0).abs() < 1e-9);
+    assert!((rep_stale.terminal_residual_notional_usd - 100.02).abs() < 1e-6);
+
+    // Fresh book at +100ms (< 330ms re-queued delay) must NOT fill at 0ms.
+    let t_early = t_stale + 100;
+    let out_early = s
+        .on_target_bbo(1006, t_early, t3_touch(100.00, 100.04, 4.0, t_early), day)
+        .unwrap()
+        .unwrap();
+    assert!(!out_early.taker_exited);
+    assert_eq!(s.report().taker_exits, 1);
+
+    // Fresh book after full 330ms retry delay closes the remaining 1.0 share cleanly -> residual becomes 0.0.
+    let t_close = t_stale + 350;
+    let out_close = s
+        .on_target_bbo(1006, t_close, t3_touch(100.00, 100.04, 4.0, t_close), day)
+        .unwrap()
+        .unwrap();
+    assert!(out_close.taker_exited);
+    let rep_flat = s.report();
+    assert_eq!(rep_flat.taker_exits, 2);
+    assert_eq!(rep_flat.depth_clipped_exits, 1);
+    assert_eq!(rep_flat.stale_exit_blocks, 1);
+    assert!(rep_flat.arms[0].position_qty.abs() < 1e-9);
+    assert!(rep_flat.terminal_residual_notional_usd.abs() < 1e-9);
+}

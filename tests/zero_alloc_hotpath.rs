@@ -13,8 +13,9 @@ use aleph_tx::strategy::quant_alpha_v2::{
     MonotonicToxicityClassifier, ToxicityFeatures, VolNormalizedSignal, VolNormalizerConfig,
 };
 use aleph_tx::strategy::track03_shield::{
-    DirectionalSweepTracker, LagrangianControllerConfig, LagrangianTurnoverController,
-    LeadVenueCancelShield, LeadVenueCancelShieldConfig, RefWindowAnchor,
+    ArmWindowObservation, DirectionalSweepTracker, LagrangianControllerConfig,
+    LagrangianTurnoverController, LeadVenueCancelShield, LeadVenueCancelShieldConfig,
+    RefWindowAnchor,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -171,17 +172,17 @@ fn run_hotpath_step(
         )
     });
 
-    turnover_ctrl.observe_arm_window_ewma(
-        1_000,
-        11_500.0 + (iter % 10) as f64 * 100.0,
-        12.5,
-        5_000.0,
-        10_000.0,
-        40.0,
-        80.0,
-        60.0,
-        40.0,
-    );
+    turnover_ctrl.observe_arm_window_ewma(ArmWindowObservation {
+        dt_ms: 1_000,
+        inst_rate_per_min: 11_500.0 + (iter % 10) as f64 * 100.0,
+        realized_loss_usd: 12.5,
+        arm_turnover_usd: 5_000.0,
+        port_turnover_usd: 10_000.0,
+        arm_pnl_usd: 40.0,
+        port_pos_pnl_usd: 80.0,
+        port_total_pnl_usd: 60.0,
+        max_arm_pnl_usd: 40.0,
+    });
 
     let base_ns = 100_000_u64 + ((iter as u64 % 50) * 1_000);
     let mut trace = LatencyTrace::new();
