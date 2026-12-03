@@ -826,12 +826,33 @@ class SealedEvalGatewayTests(unittest.TestCase):
             runs_root = root / "runs"
 
             win_entries = []
+            ts_base = {"w41": 1000, "w42": 3000, "w43": 5000}
             for wid in ("w41", "w42", "w43"):
                 cfg_p = prereg_dir / f"{wid}.toml"
-                cfg_p.write_text("# shadow cfg\n", encoding="utf-8")
+                cfg_p.write_text("capital_usd = 400.0\n", encoding="utf-8")
                 cfg_p.chmod(0o644)
                 tape_p = vault_dir / f"{wid}.jsonl"
-                tape_p.write_text("{}\n", encoding="utf-8")
+                t0 = ts_base[wid]
+                tape_p.write_text(
+                    "\n".join([
+                        json.dumps({
+                            "kind": "track3_ref",
+                            "symbol_id": 1,
+                            "exchange_id": 1,
+                            "now_ms": t0,
+                            "bid": 100.0,
+                        }),
+                        json.dumps({
+                            "kind": "track3_ref",
+                            "symbol_id": 1,
+                            "exchange_id": 1,
+                            "now_ms": t0 + 1000,
+                            "bid": 100.0,
+                        }),
+                    ])
+                    + "\n",
+                    encoding="utf-8",
+                )
                 tape_p.chmod(0o444)
                 win_entries.append({"window_id": wid, "config_path": f"{wid}.toml", "tape_path": str(tape_p)})
 
@@ -1018,6 +1039,12 @@ class SealedEvalGatewayTests(unittest.TestCase):
             self.assertEqual(r_ok["returncode"], 0)
             v_ok = r_ok["verdict"]
             self.assertTrue(v_ok["multi_window"])
+            self.assertEqual(v_ok["aggregation_kind"], "independent_window_aggregate")
+            self.assertFalse(v_ok["continuous_session"])
+            self.assertEqual(v_ok["capital_source"], "config_verified")
+            self.assertEqual(v_ok["verified_capital_usd"], 400.0)
+            self.assertEqual(v_ok["window_win_rate"], 1.0)
+            self.assertIn("independent", v_ok["boundary_note"].lower())
             self.assertEqual(v_ok["window_count"], 3)
             self.assertEqual(v_ok["fills"], 3000)
             self.assertAlmostEqual(v_ok["total_eq_usd"], 12.0, places=4)
@@ -1025,6 +1052,12 @@ class SealedEvalGatewayTests(unittest.TestCase):
             self.assertEqual(v_ok["breaker"]["verdict"], "SURVIVED")
             self.assertEqual(v_ok["by_symbol"]["META"]["fills"], 1200)
             self.assertEqual(v_ok["windows"][0]["fills"], 1000)
+            self.assertEqual(v_ok["windows"][0]["config_capital_usd"], 400.0)
+            self.assertEqual(v_ok["windows"][0]["tape_start_ms"], 1000)
+            self.assertEqual(v_ok["windows"][0]["tape_end_ms"], 2000)
+            self.assertEqual(v_ok["windows"][0]["tape_event_count"], 2)
+            self.assertEqual(len(v_ok["windows"][0]["tape_sha256"]), 64)
+            self.assertEqual(len(v_ok["windows"][0]["config_sha256"]), 64)
             self.assertNotIn("raw_fills", v_ok["windows"][0])
             self.assertNotIn("raw_fills", v_ok["windows"][0]["arms"][0])
             self.assertEqual(v_ok["windows"][0]["arms"][0]["fills"], 400)
@@ -1097,7 +1130,7 @@ class SealedEvalGatewayTests(unittest.TestCase):
             # 4. Mid-batch failure stops atomically before w43 and still consumes single-shot ledger entry once.
             fail_manifest, fail_sha = _mk_manifest(
                 "core4_fail_mid.json",
-                {"track": "3", "initial_capital_usd": 450.0, "windows": win_entries, "min_m_cum_trials": 1109},
+                {"track": "3", "initial_capital_usd": 400.0, "windows": win_entries, "min_m_cum_trials": 1110},
             )
             call_num = {"n": 0}
 
@@ -1123,6 +1156,199 @@ class SealedEvalGatewayTests(unittest.TestCase):
             self.assertEqual(r_mid["verdict"]["failed_window_id"], "w42")
             self.assertEqual(r_mid["verdict"]["completed_windows"], 1)
             self.assertEqual(len(ledger.read_text(encoding="utf-8").splitlines()), 3)
+
+    def test_shadow_multi_window_rejects_duplicate_overlapping_tapes_and_capital_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prereg_dir = root / "prereg"
+            vault_dir = root / "vault_data"
+            prereg_dir.mkdir(parents=True)
+            vault_dir.mkdir(parents=True)
+            release_json = root / "release.json"
+            release_json.write_text(
+                json.dumps({"id": "20261204-abcdef012345", "source_sha256": "e" * 64, "base_commit": "abcdef1"}),
+                encoding="utf-8",
+            )
+            ledger = root / "ledger.jsonl"
+            runs_root = root / "runs"
+
+            def _mk_cfg(name: str, cap_line: str) -> Path:
+                p = prereg_dir / name
+                p.write_text(cap_line, encoding="utf-8")
+                p.chmod(0o644)
+                return p
+
+            def _mk_tape(name: str, lines: list[str]) -> Path:
+                p = vault_dir / name
+                p.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+                p.chmod(0o444)
+                return p
+
+            def _mk_manifest(name: str, obj: dict) -> tuple[Path, str]:
+                p = prereg_dir / name
+                p.write_text(json.dumps(obj) + "\n", encoding="utf-8")
+                p.chmod(0o644)
+                return p, hashlib.sha256(p.read_bytes()).hexdigest()
+
+            _mk_cfg("c_400_a.toml", "capital_usd = 400.0\n")
+            _mk_cfg("c_400_b.toml", "capital_usd = 400.0\n")
+            _mk_cfg("c_200.toml", "capital_usd = 200.0\n")
+            _mk_cfg("c_250_a.toml", "capital_usd = 250.0\n")
+            _mk_cfg("c_250_b.toml", "capital_usd = 250.0\n")
+            _mk_cfg("c_missing.toml", "daily_loss_limit_pct = 0.05\n")
+            _mk_cfg("c_zero.toml", "capital_usd = 0.0\n")
+
+            t_w1 = _mk_tape("t_w1.jsonl", ['{"now_ms":1000}', '{"now_ms":2000}'])
+            t_w1_copy = _mk_tape("t_w1_copy.jsonl", ['{"now_ms":1000}', '{"now_ms":2000}'])
+            t_overlap = _mk_tape("t_overlap.jsonl", ['{"now_ms":1500}', '{"now_ms":3000}'])
+            t_touch = _mk_tape("t_touch.jsonl", ['{"now_ms":2000}', '{"now_ms":3000}'])
+            t_empty = _mk_tape("t_empty.jsonl", [])
+            t_no_ts = _mk_tape("t_no_ts.jsonl", ['{"px":100.0}'])
+            t_bool_ts = _mk_tape("t_bool_ts.jsonl", ['{"now_ms":true}'])
+            t_w2 = _mk_tape("t_w2.jsonl", ['{"now_ms":3000}', '{"now_ms":4000}'])
+
+            reject_cases = [
+                # 1. Same tape path reused across two window IDs
+                [
+                    {"window_id": "w1", "config_path": "c_400_a.toml", "tape_path": str(t_w1)},
+                    {"window_id": "w2", "config_path": "c_400_b.toml", "tape_path": str(t_w1)},
+                ],
+                # 2. Different filenames with identical tape bytes
+                [
+                    {"window_id": "w1", "config_path": "c_400_a.toml", "tape_path": str(t_w1)},
+                    {"window_id": "w2", "config_path": "c_400_b.toml", "tape_path": str(t_w1_copy)},
+                ],
+                # 3. Overlapping time ranges ([1000, 2000] vs [1500, 3000])
+                [
+                    {"window_id": "w1", "config_path": "c_400_a.toml", "tape_path": str(t_w1)},
+                    {"window_id": "w2", "config_path": "c_400_b.toml", "tape_path": str(t_overlap)},
+                ],
+                # 4. Boundary-touching intervals ([1000, 2000] vs [2000, 3000])
+                [
+                    {"window_id": "w1", "config_path": "c_400_a.toml", "tape_path": str(t_w1)},
+                    {"window_id": "w2", "config_path": "c_400_b.toml", "tape_path": str(t_touch)},
+                ],
+                # 5. Empty or unverifiable timestamps
+                [{"window_id": "w1", "config_path": "c_400_a.toml", "tape_path": str(t_empty)}],
+                [{"window_id": "w1", "config_path": "c_400_a.toml", "tape_path": str(t_no_ts)}],
+                [{"window_id": "w1", "config_path": "c_400_a.toml", "tape_path": str(t_bool_ts)}],
+                # 6. Cross-window config capital mismatch (400 vs 200)
+                [
+                    {"window_id": "w1", "config_path": "c_400_a.toml", "tape_path": str(t_w1)},
+                    {"window_id": "w2", "config_path": "c_200.toml", "tape_path": str(t_w2)},
+                ],
+                # 7. Config missing or zero capital_usd
+                [{"window_id": "w1", "config_path": "c_missing.toml", "tape_path": str(t_w1)}],
+                [{"window_id": "w1", "config_path": "c_zero.toml", "tape_path": str(t_w1)}],
+            ]
+            for idx, windows in enumerate(reject_cases):
+                m_p, m_sha = _mk_manifest(
+                    f"rej_{idx}.json",
+                    {"track": "3", "windows": windows, "min_m_cum_trials": 1109},
+                )
+                with self.subTest(case=idx):
+                    with self.assertRaises(ValueError):
+                        run_blind_eval_gateway(
+                            prereg_manifest=Path(m_p.name),
+                            expected_manifest_sha256=m_sha,
+                            evaluator="track01_track02_shadow",
+                            ledger_path=ledger,
+                            runs_root=runs_root,
+                            release_json_path=release_json,
+                            prereg_dir=prereg_dir,
+                            allowed_data_roots=[vault_dir],
+                        )
+
+            # Manifest initial_capital_usd mismatch vs config capital_usd (1000 vs 400)
+            m_cap, m_cap_sha = _mk_manifest(
+                "rej_manifest_cap.json",
+                {
+                    "track": "3",
+                    "initial_capital_usd": 1000.0,
+                    "windows": [
+                        {"window_id": "w1", "config_path": "c_400_a.toml", "tape_path": str(t_w1)},
+                        {"window_id": "w2", "config_path": "c_400_b.toml", "tape_path": str(t_w2)},
+                    ],
+                    "min_m_cum_trials": 1109,
+                },
+            )
+            with self.assertRaises(ValueError):
+                run_blind_eval_gateway(
+                    prereg_manifest=Path(m_cap.name),
+                    expected_manifest_sha256=m_cap_sha,
+                    evaluator="track01_track02_shadow",
+                    ledger_path=ledger,
+                    runs_root=runs_root,
+                    release_json_path=release_json,
+                    prereg_dir=prereg_dir,
+                    allowed_data_roots=[vault_dir],
+                )
+            self.assertFalse(ledger.exists())
+
+            # Omitting manifest initial_capital_usd derives threshold from config capital_usd=250.0 (not 400.0).
+            # A -40.0 loss passes a 400*0.15=60 limit, but MUST fail 250*0.15=37.5 -> attack_3 BREAKER_KILLED.
+            m_ok, m_ok_sha = _mk_manifest(
+                "derived_250.json",
+                {
+                    "track": "1",
+                    "windows": [
+                        {"window_id": "w1", "config_path": "c_250_a.toml", "tape_path": str(t_w1)},
+                        {"window_id": "w2", "config_path": "c_250_b.toml", "tape_path": str(t_w2)},
+                    ],
+                    "min_m_cum_trials": 1109,
+                },
+            )
+            win_num = {"n": 0}
+
+            def _fake_loss_40(cmd, **_kw):
+                win_num["n"] += 1
+                pnl = -40.0 if win_num["n"] == 1 else 100.0
+                rep = {
+                    "realized_pnl_usd": pnl,
+                    "unrealized_pnl_usd": 0.0,
+                    "maker_volume_usd": 100000.0,
+                    "taker_volume_usd": 0.0,
+                    "fills": 100,
+                    "max_drawdown_usd": 10.0,
+                    "arms": [
+                        {
+                            "symbol": "META",
+                            "realized_pnl_usd": pnl * 0.4,
+                            "unrealized_pnl_usd": 0.0,
+                            "maker_volume_usd": 50000.0,
+                            "fills": 50,
+                        },
+                        {
+                            "symbol": "MU",
+                            "realized_pnl_usd": pnl * 0.6,
+                            "unrealized_pnl_usd": 0.0,
+                            "maker_volume_usd": 50000.0,
+                            "fills": 50,
+                        },
+                    ],
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rep), stderr="")
+
+            with mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=_fake_loss_40):
+                r_250 = run_blind_eval_gateway(
+                    prereg_manifest=Path(m_ok.name),
+                    expected_manifest_sha256=m_ok_sha,
+                    evaluator="track01_track02_shadow",
+                    ledger_path=ledger,
+                    runs_root=runs_root,
+                    release_json_path=release_json,
+                    prereg_dir=prereg_dir,
+                    allowed_data_roots=[vault_dir],
+                )
+            v = r_250["verdict"]
+            self.assertEqual(v["verified_capital_usd"], 250.0)
+            self.assertEqual(v["window_win_rate"], 0.5)
+            self.assertEqual(
+                v["breaker"]["attacks"]["attack_3_worst_window"]["metrics"]["max_single_window_loss_limit_usd"],
+                37.5,
+            )
+            self.assertIn("attack_3_worst_window", v["breaker"]["killed_attacks"])
+            self.assertEqual(v["breaker"]["verdict"], "BREAKER_KILLED")
 
 
 if __name__ == "__main__":

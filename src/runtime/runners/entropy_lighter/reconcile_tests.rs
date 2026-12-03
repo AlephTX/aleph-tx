@@ -14,7 +14,7 @@ use aleph_exec::{ExecutionIntentKind, ExposureReservationLedger, OmsSide, OmsTim
 use std::sync::Arc;
 use std::time::Instant;
 
-fn d(s: &str) -> Decimal {
+pub(super) fn d(s: &str) -> Decimal {
     s.parse().unwrap()
 }
 
@@ -62,7 +62,7 @@ fn lt_hist(coi: i64, status: &str, filled: &str, tx_time: u64) -> HistoricalOrde
     }
 }
 
-fn lt_active(coi: i64) -> OrderDetail {
+pub(super) fn lt_active(coi: i64) -> OrderDetail {
     OrderDetail {
         order_index: coi,
         client_order_index: coi,
@@ -93,7 +93,7 @@ fn lt_active(coi: i64) -> OrderDetail {
     }
 }
 
-fn mk_disp(
+pub(super) fn mk_disp(
     cid: &str,
     leg: SequentialLeg,
     lots: u64,
@@ -137,7 +137,7 @@ fn mk_disp(
     .into_dispatched(clock.now_monotonic_ns())
 }
 
-fn mk_meta(
+pub(super) fn mk_meta(
     cid: &str,
     leg: SequentialLeg,
     qty: &str,

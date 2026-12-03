@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -181,6 +182,63 @@ def _resolve_allowed_file(
     return resolved
 
 
+def _extract_shadow_config_capital(config_path: Path, *, label: str) -> tuple[float, str]:
+    raw_bytes = config_path.read_bytes()
+    config_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        parsed = tomllib.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError(f"{label} malformed TOML config ({config_path}): {exc}") from exc
+    if not isinstance(parsed, dict) or "capital_usd" not in parsed:
+        raise ValueError(f"{label} missing required 'capital_usd' in config: {config_path}")
+    raw_cap = parsed.get("capital_usd")
+    if (
+        isinstance(raw_cap, bool)
+        or not isinstance(raw_cap, (int, float))
+        or not math.isfinite(float(raw_cap))
+        or float(raw_cap) <= 0.0
+    ):
+        raise ValueError(f"{label} invalid 'capital_usd' in config ({config_path}): {raw_cap!r}")
+    return (float(raw_cap), config_sha256)
+
+
+def _inspect_shadow_tape(tape_path: Path, *, label: str) -> dict[str, Any]:
+    h = hashlib.sha256()
+    min_ms: int | None = None
+    max_ms: int | None = None
+    event_count = 0
+    with tape_path.open("rb") as handle:
+        for line_no, raw_line in enumerate(handle, start=1):
+            h.update(raw_line)
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                ev = json.loads(stripped.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError(
+                    f"{label} malformed JSONL event at {tape_path}:{line_no}: {exc}"
+                ) from exc
+            if not isinstance(ev, dict):
+                raise ValueError(f"{label} event at {tape_path}:{line_no} must be a JSON object")
+            now_ms = ev.get("now_ms")
+            if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
+                raise ValueError(
+                    f"{label} missing non-negative integer 'now_ms' at {tape_path}:{line_no}: {now_ms!r}"
+                )
+            event_count += 1
+            min_ms = now_ms if min_ms is None else min(min_ms, now_ms)
+            max_ms = now_ms if max_ms is None else max(max_ms, now_ms)
+    if event_count == 0 or min_ms is None or max_ms is None:
+        raise ValueError(f"{label} tape contains no verifiable events: {tape_path}")
+    return {
+        "tape_sha256": h.hexdigest(),
+        "start_ms": min_ms,
+        "end_ms": max_ms,
+        "event_count": event_count,
+    }
+
+
 def _parse_shadow_manifest(
     manifest_obj: dict[str, Any],
     resolved_manifest: Path,
@@ -190,7 +248,7 @@ def _parse_shadow_manifest(
     config_roots: Sequence[Path],
     tape_roots: Sequence[Path],
     reject_writable_roots: Sequence[Path],
-) -> tuple[list[tuple[str, list[str]]], bool, float]:
+) -> tuple[list[dict[str, Any]], bool, float]:
     t_track = manifest_obj.get("track")
     if not isinstance(t_track, str) or not t_track.strip():
         raise ValueError(f"track01_track02_shadow prereg manifest missing non-empty 'track': {resolved_manifest}")
@@ -198,21 +256,19 @@ def _parse_shadow_manifest(
     if norm_track is None:
         raise ValueError(f"track01_track02_shadow prereg manifest has invalid track {t_track!r}")
 
-    default_cap = 400.0 if norm_track == "3" else 500.0
     raw_cap = manifest_obj.get("initial_capital_usd")
-    if raw_cap is None:
-        initial_capital_usd = default_cap
-    elif (
-        isinstance(raw_cap, bool)
-        or not isinstance(raw_cap, (int, float))
-        or not math.isfinite(float(raw_cap))
-        or float(raw_cap) <= 0.0
-    ):
-        raise ValueError(
-            f"track01_track02_shadow prereg manifest invalid 'initial_capital_usd': {raw_cap!r}"
-        )
-    else:
-        initial_capital_usd = float(raw_cap)
+    manifest_cap: float | None = None
+    if raw_cap is not None:
+        if (
+            isinstance(raw_cap, bool)
+            or not isinstance(raw_cap, (int, float))
+            or not math.isfinite(float(raw_cap))
+            or float(raw_cap) <= 0.0
+        ):
+            raise ValueError(
+                f"track01_track02_shadow prereg manifest invalid 'initial_capital_usd': {raw_cap!r}"
+            )
+        manifest_cap = float(raw_cap)
 
     if "windows" not in manifest_obj:
         t_cfg = manifest_obj.get("config_path")
@@ -229,7 +285,8 @@ def _parse_shadow_manifest(
             "--replay",
             str(t_tape).strip(),
         ]
-        return ([("single", cmd)], False, initial_capital_usd)
+        default_cap = 400.0 if norm_track == "3" else 500.0
+        return ([{"window_id": "single", "cmd": cmd}], False, default_cap if manifest_cap is None else manifest_cap)
 
     if "config_path" in manifest_obj or "tape_path" in manifest_obj:
         raise ValueError(
@@ -239,8 +296,13 @@ def _parse_shadow_manifest(
     if not isinstance(raw_windows, list) or not raw_windows:
         raise ValueError("track01_track02_shadow prereg manifest 'windows' must be a non-empty list")
 
-    window_cmds: list[tuple[str, list[str]]] = []
+    window_specs: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
+    seen_tape_paths: dict[Path, str] = {}
+    seen_tape_hashes: dict[str, str] = {}
+    time_intervals: list[tuple[int, int, str]] = []
+    verified_capital: tuple[str, float] | None = None
+
     for idx, entry in enumerate(raw_windows):
         if not isinstance(entry, dict):
             raise ValueError(f"windows[{idx}] must be a JSON object")
@@ -272,10 +334,38 @@ def _parse_shadow_manifest(
             base_dir=prereg_root,
             label=f"windows[{wid_clean}].tape_path",
         )
-        window_cmds.append(
-            (
-                wid_clean,
-                [
+        if tape_resolved in seen_tape_paths:
+            prior_wid = seen_tape_paths[tape_resolved]
+            raise ValueError(
+                f"duplicate tape_path across windows {prior_wid!r} and {wid_clean!r}: {tape_resolved}"
+            )
+        seen_tape_paths[tape_resolved] = wid_clean
+
+        cfg_cap, cfg_sha = _extract_shadow_config_capital(
+            cfg_resolved, label=f"windows[{wid_clean}].config_path"
+        )
+        if verified_capital is None:
+            verified_capital = (wid_clean, cfg_cap)
+        elif abs(cfg_cap - verified_capital[1]) > 1e-9:
+            raise ValueError(
+                f"inconsistent config capital_usd across windows: "
+                f"{verified_capital[0]!r}={verified_capital[1]} vs {wid_clean!r}={cfg_cap}"
+            )
+
+        tape_meta = _inspect_shadow_tape(tape_resolved, label=f"windows[{wid_clean}].tape_path")
+        tape_sha = tape_meta["tape_sha256"]
+        if tape_sha in seen_tape_hashes:
+            prior_wid = seen_tape_hashes[tape_sha]
+            raise ValueError(
+                f"duplicate tape content (sha256={tape_sha[:12]}) across windows {prior_wid!r} and {wid_clean!r}"
+            )
+        seen_tape_hashes[tape_sha] = wid_clean
+        time_intervals.append((tape_meta["start_ms"], tape_meta["end_ms"], wid_clean))
+
+        window_specs.append(
+            {
+                "window_id": wid_clean,
+                "cmd": [
                     *base_cmd,
                     "--track",
                     norm_track,
@@ -284,9 +374,32 @@ def _parse_shadow_manifest(
                     "--replay",
                     str(tape_resolved),
                 ],
-            )
+                "config_sha256": cfg_sha,
+                "config_capital_usd": cfg_cap,
+                "tape_sha256": tape_sha,
+                "tape_start_ms": tape_meta["start_ms"],
+                "tape_end_ms": tape_meta["end_ms"],
+                "tape_event_count": tape_meta["event_count"],
+            }
         )
-    return (window_cmds, True, initial_capital_usd)
+
+    time_intervals.sort()
+    for (p_start, p_end, p_wid), (c_start, c_end, c_wid) in zip(
+        time_intervals, time_intervals[1:], strict=False
+    ):
+        if c_start <= p_end:
+            raise ValueError(
+                f"overlapping tape time range between windows {p_wid!r} [{p_start}, {p_end}] "
+                f"and {c_wid!r} [{c_start}, {c_end}]"
+            )
+
+    assert verified_capital is not None
+    cfg_cap_val = verified_capital[1]
+    if manifest_cap is not None and abs(manifest_cap - cfg_cap_val) > 1e-9:
+        raise ValueError(
+            f"manifest initial_capital_usd={manifest_cap} disagrees with config capital_usd={cfg_cap_val}"
+        )
+    return (window_specs, True, cfg_cap_val)
 
 
 def _num_or_zero(val: Any) -> float:
@@ -302,11 +415,35 @@ def _int_or_zero(val: Any) -> int:
     return int(val)
 
 
+_MULTI_WINDOW_BOUNDARY_NOTE = (
+    "Independent per-window shadow sessions (inventory, equity, and budgets reset between windows); "
+    "diagnostic aggregate only, not a continuous multi-window or continuous 10-hour session."
+)
+
+
+def _window_provenance(meta: dict[str, Any] | None) -> dict[str, Any]:
+    if not meta:
+        return {}
+    return {
+        k: meta[k]
+        for k in (
+            "config_sha256",
+            "config_capital_usd",
+            "tape_sha256",
+            "tape_start_ms",
+            "tape_end_ms",
+            "tape_event_count",
+        )
+        if k in meta
+    }
+
+
 def _aggregate_shadow_windows(
     window_reports: list[tuple[str, dict[str, Any]]],
     *,
     initial_capital_usd: float,
     m_cum: int,
+    window_meta_by_id: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     tot_real = tot_unreal = tot_eq = tot_mvol = tot_tvol = max_intrawindow_dd = 0.0
     tot_fills = tot_cancels = tot_toxic = tot_shield = tot_def_blk = pos_wins = 0
@@ -379,9 +516,11 @@ def _aggregate_shadow_windows(
                 sd["defense_transitions"] += _int_or_zero(arm.get("defense_transitions"))
                 sd["defense_blocked_entries"] += _int_or_zero(arm.get("defense_blocked_entries"))
 
-        sanitized_windows.append(
-            {"window_id": wid, **rep} if isinstance(rep, dict) else {"window_id": wid, "report": rep}
-        )
+        prov = _window_provenance(window_meta_by_id.get(wid) if window_meta_by_id else None)
+        if isinstance(rep, dict):
+            sanitized_windows.append({"window_id": wid, **rep, **prov})
+        else:
+            sanitized_windows.append({"window_id": wid, "report": rep, **prov})
 
     total_double_sided = tot_mvol + tot_tvol
     eq_025 = tot_eq - total_double_sided * 0.25e-4
@@ -459,10 +598,17 @@ def _aggregate_shadow_windows(
         },
     }
     killed = [name for name, a in attacks.items() if not a["passed"]]
+    win_rate = round(pos_wins / len(window_reports), 6) if window_reports else 0.0
     return {
         "multi_window": True,
+        "aggregation_kind": "independent_window_aggregate",
+        "continuous_session": False,
+        "capital_source": "config_verified",
+        "verified_capital_usd": initial_capital_usd,
+        "boundary_note": _MULTI_WINDOW_BOUNDARY_NOTE,
         "window_count": len(window_reports),
         "positive_windows": pos_wins,
+        "window_win_rate": win_rate,
         "m_cum": m_cum,
         "initial_capital_usd": initial_capital_usd,
         "total_realized_usd": round(tot_real, 4),
@@ -645,7 +791,7 @@ def run_blind_eval_gateway(
 
     multi_window_mode = False
     initial_capital_usd = 400.0
-    window_cmds: list[tuple[str, list[str]]] = []
+    window_specs: list[dict[str, Any]] = []
     if eval_command is None:
         base_cmd = ALLOWED_EVALUATORS.get(evaluator)
         if base_cmd is None:
@@ -661,7 +807,7 @@ def run_blind_eval_gateway(
                 raise ValueError(
                     f"track01_track02_shadow prereg manifest must be a JSON object: {resolved_manifest}"
                 )
-            window_cmds, multi_window_mode, initial_capital_usd = _parse_shadow_manifest(
+            window_specs, multi_window_mode, initial_capital_usd = _parse_shadow_manifest(
                 manifest_obj,
                 resolved_manifest,
                 base_cmd,
@@ -670,7 +816,7 @@ def run_blind_eval_gateway(
                 tape_roots=tape_roots,
                 reject_writable_roots=reject_writable,
             )
-            cmd = window_cmds[0][1]
+            cmd = window_specs[0]["cmd"]
         else:
             cmd = [*base_cmd, str(resolved_manifest)]
     else:
@@ -754,9 +900,12 @@ def run_blind_eval_gateway(
                     }
             else:
                 window_reports: list[tuple[str, dict[str, Any]]] = []
+                window_meta_by_id = {spec["window_id"]: spec for spec in window_specs}
                 overall_rc = 0
                 failed_wid: str | None = None
-                for wid, w_cmd in window_cmds:
+                for spec in window_specs:
+                    wid = spec["window_id"]
+                    w_cmd = spec["cmd"]
                     proc = subprocess.run(
                         w_cmd,
                         cwd=str(run_dir),
@@ -799,11 +948,20 @@ def run_blind_eval_gateway(
                 if failed_wid is not None:
                     sanitized_verdict = {
                         "multi_window": True,
+                        "aggregation_kind": "independent_window_aggregate",
+                        "continuous_session": False,
+                        "capital_source": "config_verified",
+                        "verified_capital_usd": initial_capital_usd,
+                        "boundary_note": _MULTI_WINDOW_BOUNDARY_NOTE,
                         "failed_window_id": failed_wid,
                         "completed_windows": len(window_reports) - 1,
-                        "expected_windows": len(window_cmds),
+                        "expected_windows": len(window_specs),
                         "windows": [
-                            {"window_id": w, **(_sanitize_summary(r) if isinstance(r, dict) else {})}
+                            {
+                                "window_id": w,
+                                **(_sanitize_summary(r) if isinstance(r, dict) else {}),
+                                **_window_provenance(window_meta_by_id.get(w)),
+                            }
                             for w, r in window_reports
                         ],
                     }
@@ -812,6 +970,7 @@ def run_blind_eval_gateway(
                         window_reports,
                         initial_capital_usd=initial_capital_usd,
                         m_cum=m_cum,
+                        window_meta_by_id=window_meta_by_id,
                     )
         finally:
             shutil.rmtree(run_dir, ignore_errors=True)

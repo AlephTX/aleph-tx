@@ -785,3 +785,7 @@ pub(crate) async fn handle_entropy_statuses(
 #[cfg(test)]
 #[path = "reconcile_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "reconcile_temporal_tests.rs"]
+mod temporal_tests;

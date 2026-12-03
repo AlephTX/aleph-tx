@@ -1188,7 +1188,7 @@ pub struct LighterTrading {
     /// Test builds only: a fixed read-auth token for loopback fixtures, so
     /// REST reads run without the platform signer. Absent in production.
     #[cfg(test)]
-    test_auth_token: Option<&'static str>,
+    pub(crate) test_auth_token: Option<&'static str>,
 }
 
 #[async_trait]
