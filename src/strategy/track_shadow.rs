@@ -438,6 +438,7 @@ struct Track01ArmRuntime {
     tgt_feed: VenueFeedTracker,
     realized_pnl_usd: f64,
     total_fees_usd: f64,
+    traded_notional_usd: f64,
     trades: u64,
     wins: u64,
     skips: u64,
@@ -468,6 +469,7 @@ impl Track01ArmRuntime {
         let entry_fee = notional * self.cfg.taker_fee_bps * 1e-4;
         self.realized_pnl_usd -= entry_fee;
         self.total_fees_usd += entry_fee;
+        self.traded_notional_usd += notional;
         self.open_pos = Some(OpenShadowPos {
             side,
             qty,
@@ -491,6 +493,7 @@ impl Track01ArmRuntime {
         let net_trade_pnl = gross_pnl - pos.entry_fee_usd - exit_fee;
         self.realized_pnl_usd += gross_pnl - exit_fee;
         self.total_fees_usd += exit_fee;
+        self.traded_notional_usd += exit_notional;
         self.trades += 1;
         if net_trade_pnl > 0.0 {
             self.wins += 1;
@@ -510,6 +513,7 @@ pub struct Track01ArmReport {
     pub realized_pnl_usd: f64,
     pub unrealized_pnl_usd: f64,
     pub total_fees_usd: f64,
+    pub traded_notional_usd: f64,
     pub trades: u64,
     pub wins: u64,
     pub skips: u64,
@@ -533,6 +537,8 @@ pub struct Track01ShadowReport {
     pub realized_pnl_usd: f64,
     pub unrealized_pnl_usd: f64,
     pub total_fees_usd: f64,
+    pub traded_notional_usd: f64,
+    pub open_notional_usd: f64,
     pub max_drawdown_usd: f64,
     pub trades: u64,
     pub wins: u64,
@@ -665,6 +671,7 @@ impl Track01ShadowSession {
                 tgt_feed: VenueFeedTracker::new(arm_cfg.tgt_exchange_id),
                 realized_pnl_usd: 0.0,
                 total_fees_usd: 0.0,
+                traded_notional_usd: 0.0,
                 trades: 0,
                 wins: 0,
                 skips: 0,
@@ -1020,6 +1027,8 @@ impl Track01ShadowSession {
         let mut realized = 0.0;
         let mut unrealized = 0.0;
         let mut fees = 0.0;
+        let mut traded_notional_usd = 0.0;
+        let mut open_notional_usd = 0.0;
         let mut trades = 0;
         let mut wins = 0;
         let mut skips = 0;
@@ -1030,9 +1039,12 @@ impl Track01ShadowSession {
             .iter()
             .map(|a| {
                 let mtm = a.open_mtm_usd();
+                let arm_open = a.open_pos.map_or(0.0, |p| p.notional_usd);
                 realized += a.realized_pnl_usd;
                 unrealized += mtm;
                 fees += a.total_fees_usd;
+                traded_notional_usd += a.traded_notional_usd;
+                open_notional_usd += arm_open;
                 trades += a.trades;
                 wins += a.wins;
                 skips += a.skips;
@@ -1052,12 +1064,13 @@ impl Track01ShadowSession {
                     realized_pnl_usd: a.realized_pnl_usd,
                     unrealized_pnl_usd: mtm,
                     total_fees_usd: a.total_fees_usd,
+                    traded_notional_usd: a.traded_notional_usd,
                     trades: a.trades,
                     wins: a.wins,
                     skips: a.skips,
                     blocks: a.blocks,
                     open_side: a.open_pos.map(|p| p.side),
-                    open_notional_usd: a.open_pos.map_or(0.0, |p| p.notional_usd),
+                    open_notional_usd: arm_open,
                     ref_feed: a.ref_feed.report(),
                     confirm_ref_feed: a.confirm_ref_feed.map(|f| f.report()),
                     tgt_feed: a.tgt_feed.report(),
@@ -1083,6 +1096,8 @@ impl Track01ShadowSession {
             realized_pnl_usd: realized,
             unrealized_pnl_usd: unrealized,
             total_fees_usd: fees,
+            traded_notional_usd,
+            open_notional_usd,
             max_drawdown_usd: self.max_drawdown_usd,
             trades,
             wins,
@@ -1423,6 +1438,8 @@ struct Track02PairRuntime {
     inventory_clips: f64,
     realized_pnl_usd: f64,
     total_fees_usd: f64,
+    maker_volume_usd: f64,
+    taker_volume_usd: f64,
     total_modeled_hedge_slip_usd: f64,
     unhedged_maker_notional_usd: f64,
     fills: u64,
@@ -1447,6 +1464,16 @@ impl Track02PairRuntime {
     fn total_pnl_usd(&self) -> f64 {
         self.realized_pnl_usd + self.unrealized_pnl_usd()
     }
+
+    fn terminal_residual_notional_usd(&self) -> f64 {
+        let maker_px = self
+            .last_maker_touch
+            .map_or(self.maker_leg.avg_entry_px, |t| t.mid());
+        let hedge_px = self
+            .last_hedge_touch
+            .map_or(self.hedge_leg.avg_entry_px, |t| t.mid());
+        self.maker_leg.qty.abs() * maker_px + self.hedge_leg.qty.abs() * hedge_px
+    }
 }
 
 /// Per-pair shadow summary for Track 02.
@@ -1460,6 +1487,9 @@ pub struct Track02PairReport {
     pub realized_pnl_usd: f64,
     pub unrealized_pnl_usd: f64,
     pub total_fees_usd: f64,
+    pub maker_volume_usd: f64,
+    pub taker_volume_usd: f64,
+    pub terminal_residual_notional_usd: f64,
     pub total_modeled_hedge_slip_usd: f64,
     pub unhedged_maker_notional_usd: f64,
     pub maker_qty: f64,
@@ -1487,6 +1517,9 @@ pub struct Track02ShadowReport {
     pub realized_pnl_usd: f64,
     pub unrealized_pnl_usd: f64,
     pub total_fees_usd: f64,
+    pub maker_volume_usd: f64,
+    pub taker_volume_usd: f64,
+    pub terminal_residual_notional_usd: f64,
     pub total_modeled_hedge_slip_usd: f64,
     pub unhedged_maker_notional_usd: f64,
     pub max_drawdown_usd: f64,
@@ -1554,6 +1587,8 @@ impl Track02ShadowSession {
                 inventory_clips: 0.0,
                 realized_pnl_usd: 0.0,
                 total_fees_usd: 0.0,
+                maker_volume_usd: 0.0,
+                taker_volume_usd: 0.0,
                 total_modeled_hedge_slip_usd: 0.0,
                 unhedged_maker_notional_usd: 0.0,
                 fills: 0,
@@ -2018,6 +2053,7 @@ impl Track02ShadowSession {
                     let maker_fee = fill_notional * pair.cfg.economics.maker_fee_bps * 1e-4;
                     pair.realized_pnl_usd += maker_realized - maker_fee;
                     pair.total_fees_usd += maker_fee;
+                    pair.maker_volume_usd += fill_notional;
                     pair.inventory_clips += signed_clip_delta;
                     pair.fills += 1;
                     pair.unhedged_maker_notional_usd += fill_notional;
@@ -2081,6 +2117,8 @@ impl Track02ShadowSession {
 
             pair.realized_pnl_usd += maker_realized + hedge_realized - total_fee;
             pair.total_fees_usd += total_fee;
+            pair.maker_volume_usd += qty * maker_px;
+            pair.taker_volume_usd += qty * hedge_px;
             pair.total_modeled_hedge_slip_usd += qty * (raw_hedge_touch_px - hedge_px).abs();
             pair.inventory_clips += signed_clip_delta;
             pair.fills += 1;
@@ -2175,6 +2213,9 @@ impl Track02ShadowSession {
         let mut realized = 0.0;
         let mut unrealized = 0.0;
         let mut fees = 0.0;
+        let mut maker_volume_usd = 0.0;
+        let mut taker_volume_usd = 0.0;
+        let mut terminal_residual_notional_usd = 0.0;
         let mut total_modeled_hedge_slip_usd = 0.0;
         let mut unhedged_maker_notional_usd = 0.0;
         let mut fills = 0;
@@ -2185,9 +2226,13 @@ impl Track02ShadowSession {
             .iter()
             .map(|p| {
                 let mtm = p.unrealized_pnl_usd();
+                let pair_residual = p.terminal_residual_notional_usd();
                 realized += p.realized_pnl_usd;
                 unrealized += mtm;
                 fees += p.total_fees_usd;
+                maker_volume_usd += p.maker_volume_usd;
+                taker_volume_usd += p.taker_volume_usd;
+                terminal_residual_notional_usd += pair_residual;
                 total_modeled_hedge_slip_usd += p.total_modeled_hedge_slip_usd;
                 unhedged_maker_notional_usd += p.unhedged_maker_notional_usd;
                 fills += p.fills;
@@ -2202,6 +2247,9 @@ impl Track02ShadowSession {
                     realized_pnl_usd: p.realized_pnl_usd,
                     unrealized_pnl_usd: mtm,
                     total_fees_usd: p.total_fees_usd,
+                    maker_volume_usd: p.maker_volume_usd,
+                    taker_volume_usd: p.taker_volume_usd,
+                    terminal_residual_notional_usd: pair_residual,
                     total_modeled_hedge_slip_usd: p.total_modeled_hedge_slip_usd,
                     unhedged_maker_notional_usd: p.unhedged_maker_notional_usd,
                     maker_qty: p.maker_leg.qty,
@@ -2248,6 +2296,9 @@ impl Track02ShadowSession {
             realized_pnl_usd: realized,
             unrealized_pnl_usd: unrealized,
             total_fees_usd: fees,
+            maker_volume_usd,
+            taker_volume_usd,
+            terminal_residual_notional_usd,
             total_modeled_hedge_slip_usd,
             unhedged_maker_notional_usd,
             max_drawdown_usd: self.max_drawdown_usd,

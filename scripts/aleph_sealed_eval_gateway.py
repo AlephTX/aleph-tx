@@ -48,6 +48,11 @@ _TRACK_ALIASES: dict[str, str] = {
     "3": "3",
     "track03": "3",
 }
+_EXPECTED_REPORT_TRACK: dict[str, str] = {
+    "1": "01_quant_profit",
+    "2": "02_hedge_arbitrage",
+    "3": "03_incentive_turnover",
+}
 _COST_SWEEP_BPS: tuple[float, ...] = (0.0, 0.25, 0.50, 1.00)
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -299,6 +304,7 @@ def _parse_shadow_window_spec(
 
     spec = {
         "window_id": wid_clean,
+        "track": norm_track,
         "cmd": [
             *base_cmd,
             "--track",
@@ -500,17 +506,235 @@ def _window_provenance(meta: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def _opt_finite_num(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def _normalize_report_track(raw_track: Any, *, expected_track: str) -> str:
+    expected_full = _EXPECTED_REPORT_TRACK[expected_track]
+    if raw_track is None:
+        return expected_full
+    if not isinstance(raw_track, str) or not raw_track.strip():
+        raise ValueError(
+            f"shadow report invalid 'track' {raw_track!r}; expected {expected_full!r}"
+        )
+    cleaned = raw_track.strip()
+    lowered = cleaned.lower()
+    if lowered == expected_full or _TRACK_ALIASES.get(lowered) == expected_track:
+        return expected_full
+    raise ValueError(
+        f"shadow report track mismatch: manifest track={expected_track!r} ({expected_full}) vs report track={cleaned!r}"
+    )
+
+
+def _extract_shadow_window_metrics(raw_rep: dict[str, Any], *, track: str) -> dict[str, Any]:
+    report_track = _normalize_report_track(raw_rep.get("track"), expected_track=track)
+    real = _num_or_zero(raw_rep.get("realized_pnl_usd"))
+    unreal = _num_or_zero(raw_rep.get("unrealized_pnl_usd"))
+    eq = real + unreal
+    dd = _num_or_zero(raw_rep.get("max_drawdown_usd"))
+    funding_pnl_usd = _opt_finite_num(raw_rep.get("funding_pnl_usd"))
+    if funding_pnl_usd is None:
+        funding_pnl_usd = _opt_finite_num(raw_rep.get("total_funding_pnl_usd"))
+
+    units: list[dict[str, Any]] = []
+    modeled_hedge_slip_usd = 0.0
+    trades = 0
+    fills = 0
+
+    if track == "1":
+        fees_usd = _num_or_zero(raw_rep.get("total_fees_usd"))
+        raw_arms = raw_rep.get("arms")
+        arms = raw_arms if isinstance(raw_arms, list) else []
+        arm_dicts = [a for a in arms if isinstance(a, dict)]
+        maker_volume_usd = 0.0
+        traded_notional_usd = _num_or_zero(raw_rep.get("traded_notional_usd"))
+        if traded_notional_usd <= 0.0 and arm_dicts:
+            arm_vol = sum(_num_or_zero(a.get("traded_notional_usd")) for a in arm_dicts)
+            traded_notional_usd = arm_vol if arm_vol > 0.0 else _num_or_zero(raw_rep.get("taker_volume_usd"))
+        elif traded_notional_usd <= 0.0:
+            traded_notional_usd = _num_or_zero(raw_rep.get("taker_volume_usd"))
+        taker_volume_usd = traded_notional_usd
+        if "open_notional_usd" in raw_rep:
+            residual_notional_usd = abs(_num_or_zero(raw_rep.get("open_notional_usd")))
+        else:
+            residual_notional_usd = sum(abs(_num_or_zero(a.get("open_notional_usd"))) for a in arm_dicts)
+        trades = _int_or_zero(raw_rep.get("trades"))
+        for arm in arm_dicts:
+            sym = str(arm.get("symbol") or "").strip()
+            if not sym:
+                continue
+            a_real = _num_or_zero(arm.get("realized_pnl_usd"))
+            a_unreal = _num_or_zero(arm.get("unrealized_pnl_usd"))
+            a_tvol = _num_or_zero(arm.get("traded_notional_usd"))
+            units.append(
+                {
+                    "symbol": sym,
+                    "realized_pnl_usd": a_real,
+                    "unrealized_pnl_usd": a_unreal,
+                    "eq_usd": a_real + a_unreal,
+                    "fees_usd": _num_or_zero(arm.get("total_fees_usd")),
+                    "maker_volume_usd": 0.0,
+                    "taker_volume_usd": a_tvol,
+                    "traded_notional_usd": a_tvol,
+                    "residual_notional_usd": abs(_num_or_zero(arm.get("open_notional_usd"))),
+                    "trades": _int_or_zero(arm.get("trades")),
+                }
+            )
+    elif track == "2":
+        fees_usd = _num_or_zero(raw_rep.get("total_fees_usd"))
+        modeled_hedge_slip_usd = _num_or_zero(raw_rep.get("total_modeled_hedge_slip_usd"))
+        raw_pairs = raw_rep.get("pairs")
+        pairs = raw_pairs if isinstance(raw_pairs, list) else []
+        pair_dicts = [p for p in pairs if isinstance(p, dict)]
+        maker_volume_usd = _num_or_zero(raw_rep.get("maker_volume_usd"))
+        if maker_volume_usd <= 0.0 and pair_dicts:
+            maker_volume_usd = sum(_num_or_zero(p.get("maker_volume_usd")) for p in pair_dicts)
+        taker_volume_usd = _num_or_zero(raw_rep.get("taker_volume_usd"))
+        if taker_volume_usd <= 0.0 and pair_dicts:
+            taker_volume_usd = sum(_num_or_zero(p.get("taker_volume_usd")) for p in pair_dicts)
+        traded_notional_usd = maker_volume_usd + taker_volume_usd
+        if traded_notional_usd <= 0.0:
+            traded_notional_usd = _num_or_zero(raw_rep.get("traded_notional_usd"))
+        if "terminal_residual_notional_usd" in raw_rep:
+            residual_notional_usd = abs(_num_or_zero(raw_rep.get("terminal_residual_notional_usd")))
+        elif any("terminal_residual_notional_usd" in p for p in pair_dicts):
+            residual_notional_usd = sum(
+                abs(_num_or_zero(p.get("terminal_residual_notional_usd"))) for p in pair_dicts
+            )
+        else:
+            residual_notional_usd = abs(_num_or_zero(raw_rep.get("unhedged_maker_notional_usd")))
+        fills = _int_or_zero(raw_rep.get("fills"))
+        for pair in pair_dicts:
+            sym = str(pair.get("label") or pair.get("symbol") or pair.get("symbol_id") or "").strip()
+            if not sym:
+                continue
+            p_real = _num_or_zero(pair.get("realized_pnl_usd"))
+            p_unreal = _num_or_zero(pair.get("unrealized_pnl_usd"))
+            p_mvol = _num_or_zero(pair.get("maker_volume_usd"))
+            p_tvol = _num_or_zero(pair.get("taker_volume_usd"))
+            p_res = (
+                abs(_num_or_zero(pair.get("terminal_residual_notional_usd")))
+                if "terminal_residual_notional_usd" in pair
+                else abs(_num_or_zero(pair.get("unhedged_maker_notional_usd")))
+            )
+            units.append(
+                {
+                    "symbol": sym,
+                    "realized_pnl_usd": p_real,
+                    "unrealized_pnl_usd": p_unreal,
+                    "eq_usd": p_real + p_unreal,
+                    "fees_usd": _num_or_zero(pair.get("total_fees_usd")),
+                    "maker_volume_usd": p_mvol,
+                    "taker_volume_usd": p_tvol,
+                    "traded_notional_usd": p_mvol + p_tvol,
+                    "residual_notional_usd": p_res,
+                    "fills": _int_or_zero(pair.get("fills")),
+                }
+            )
+    else:
+        fees_usd = _num_or_zero(raw_rep.get("fees_usd"))
+        raw_arms = raw_rep.get("arms")
+        arms = raw_arms if isinstance(raw_arms, list) else []
+        arm_dicts = [a for a in arms if isinstance(a, dict)]
+        maker_volume_usd = _num_or_zero(raw_rep.get("maker_volume_usd"))
+        taker_volume_usd = _num_or_zero(raw_rep.get("taker_volume_usd"))
+        traded_notional_usd = maker_volume_usd + taker_volume_usd
+        if "terminal_residual_notional_usd" in raw_rep:
+            residual_notional_usd = abs(_num_or_zero(raw_rep.get("terminal_residual_notional_usd")))
+        else:
+            residual_notional_usd = sum(
+                abs(
+                    _num_or_zero(
+                        a.get("terminal_residual_notional_usd")
+                        if "terminal_residual_notional_usd" in a
+                        else a.get("position_notional_usd")
+                    )
+                )
+                for a in arm_dicts
+            )
+        fills = _int_or_zero(raw_rep.get("fills"))
+        for arm in arm_dicts:
+            sym = str(arm.get("symbol") or "").strip()
+            if not sym:
+                continue
+            a_real = _num_or_zero(arm.get("realized_pnl_usd"))
+            a_unreal = _num_or_zero(arm.get("unrealized_pnl_usd"))
+            a_mvol = _num_or_zero(arm.get("maker_volume_usd"))
+            a_tvol = _num_or_zero(arm.get("taker_volume_usd"))
+            a_res = abs(
+                _num_or_zero(
+                    arm.get("terminal_residual_notional_usd")
+                    if "terminal_residual_notional_usd" in arm
+                    else arm.get("position_notional_usd")
+                )
+            )
+            units.append(
+                {
+                    "symbol": sym,
+                    "realized_pnl_usd": a_real,
+                    "unrealized_pnl_usd": a_unreal,
+                    "eq_usd": a_real + a_unreal,
+                    "fees_usd": _num_or_zero(arm.get("fees_usd")),
+                    "maker_volume_usd": a_mvol,
+                    "taker_volume_usd": a_tvol,
+                    "traded_notional_usd": a_mvol + a_tvol,
+                    "residual_notional_usd": a_res,
+                    "fills": _int_or_zero(arm.get("fills")),
+                    "shield_cancels": _int_or_zero(arm.get("lead_shield_cancels")),
+                    "toxic_in_flight": _int_or_zero(arm.get("cancel_in_flight_toxic_fills")),
+                    "defense_transitions": _int_or_zero(arm.get("defense_transitions")),
+                    "defense_blocked_entries": _int_or_zero(arm.get("defense_blocked_entries")),
+                }
+            )
+
+    executable_close_cost_usd = _opt_finite_num(raw_rep.get("executable_close_cost_usd"))
+    if executable_close_cost_usd is None and residual_notional_usd <= 1e-12:
+        executable_close_cost_usd = 0.0
+
+    return {
+        "report_track": report_track,
+        "realized_pnl_usd": real,
+        "unrealized_pnl_usd": unreal,
+        "eq_usd": eq,
+        "max_drawdown_usd": dd,
+        "fees_usd": fees_usd,
+        "funding_pnl_usd": funding_pnl_usd,
+        "modeled_hedge_slip_usd": modeled_hedge_slip_usd,
+        "maker_volume_usd": maker_volume_usd,
+        "taker_volume_usd": taker_volume_usd,
+        "traded_notional_usd": traded_notional_usd,
+        "residual_notional_usd": residual_notional_usd,
+        "executable_close_cost_usd": executable_close_cost_usd,
+        "fills": fills,
+        "trades": trades,
+        "cancels": _int_or_zero(raw_rep.get("cancels")),
+        "cancel_in_flight_toxic_fills": _int_or_zero(raw_rep.get("cancel_in_flight_toxic_fills")),
+        "lead_shield_cancels": _int_or_zero(raw_rep.get("lead_shield_cancels")),
+        "defense_blocked_entries": _int_or_zero(raw_rep.get("defense_blocked_entries")),
+        "units": units,
+    }
+
+
 def _aggregate_shadow_windows(
     window_reports: list[tuple[str, dict[str, Any]]],
     *,
     initial_capital_usd: float,
     m_cum: int,
     window_meta_by_id: dict[str, dict[str, Any]] | None = None,
+    track: str = "3",
 ) -> dict[str, Any]:
-    tot_real = tot_unreal = tot_eq = tot_mvol = tot_tvol = max_intrawindow_dd = 0.0
-    tot_fills = tot_cancels = tot_toxic = tot_shield = tot_def_blk = pos_wins = 0
+    tot_real = tot_unreal = tot_eq = tot_fees = tot_mvol = tot_tvol = 0.0
+    tot_traded = tot_residual = tot_hedge_slip = max_intrawindow_dd = 0.0
+    tot_fills = tot_trades = tot_cancels = tot_toxic = tot_shield = tot_def_blk = pos_wins = 0
+    funding_values: list[float | None] = []
+    close_cost_values: list[float | None] = []
     by_sym: dict[str, dict[str, Any]] = {}
     by_window_eq: dict[str, float] = {}
+    by_window_realized: dict[str, float] = {}
     sanitized_windows: list[dict[str, Any]] = []
 
     peak_eq = cum_eq = curve_max_dd = 0.0
@@ -519,64 +743,79 @@ def _aggregate_shadow_windows(
 
     for wid, raw_rep in window_reports:
         rep = _sanitize_summary(raw_rep)
-        real = _num_or_zero(raw_rep.get("realized_pnl_usd"))
-        unreal = _num_or_zero(raw_rep.get("unrealized_pnl_usd"))
-        eq = real + unreal
-        mvol = _num_or_zero(raw_rep.get("maker_volume_usd"))
-        tvol = _num_or_zero(raw_rep.get("taker_volume_usd"))
-        dd = _num_or_zero(raw_rep.get("max_drawdown_usd"))
+        wm = _extract_shadow_window_metrics(raw_rep, track=track)
+        real = wm["realized_pnl_usd"]
+        unreal = wm["unrealized_pnl_usd"]
+        eq = wm["eq_usd"]
+        dd = wm["max_drawdown_usd"]
         tot_real += real
         tot_unreal += unreal
         tot_eq += eq
-        tot_mvol += mvol
-        tot_tvol += tvol
+        tot_fees += wm["fees_usd"]
+        tot_hedge_slip += wm["modeled_hedge_slip_usd"]
+        tot_mvol += wm["maker_volume_usd"]
+        tot_tvol += wm["taker_volume_usd"]
+        tot_traded += wm["traded_notional_usd"]
+        tot_residual += wm["residual_notional_usd"]
+        funding_values.append(wm["funding_pnl_usd"])
+        close_cost_values.append(wm["executable_close_cost_usd"])
         if eq > 0.0:
             pos_wins += 1
         by_window_eq[wid] = round(eq, 4)
+        by_window_realized[wid] = round(real, 4)
 
-        cum_eq += eq
+        win_conservative = min(real, eq)
+        cum_eq += win_conservative
         if cum_eq > peak_eq:
             peak_eq = cum_eq
         curve_max_dd = max(curve_max_dd, peak_eq - cum_eq)
         max_intrawindow_dd = max(max_intrawindow_dd, dd)
-        if eq < worst_win_net:
-            worst_win_net = eq
+        if win_conservative < worst_win_net:
+            worst_win_net = win_conservative
             worst_win_id = wid
 
-        tot_fills += _int_or_zero(raw_rep.get("fills"))
-        tot_cancels += _int_or_zero(raw_rep.get("cancels"))
-        tot_toxic += _int_or_zero(raw_rep.get("cancel_in_flight_toxic_fills"))
-        tot_shield += _int_or_zero(raw_rep.get("lead_shield_cancels"))
-        tot_def_blk += _int_or_zero(raw_rep.get("defense_blocked_entries"))
+        tot_fills += wm["fills"]
+        tot_trades += wm["trades"]
+        tot_cancels += wm["cancels"]
+        tot_toxic += wm["cancel_in_flight_toxic_fills"]
+        tot_shield += wm["lead_shield_cancels"]
+        tot_def_blk += wm["defense_blocked_entries"]
 
-        arms = raw_rep.get("arms")
-        if isinstance(arms, list):
-            for arm in arms:
-                if not isinstance(arm, dict):
-                    continue
-                sym = str(arm.get("symbol") or "").strip()
-                if not sym:
-                    continue
-                aeq = _num_or_zero(arm.get("realized_pnl_usd")) + _num_or_zero(arm.get("unrealized_pnl_usd"))
-                sd = by_sym.setdefault(
-                    sym,
-                    {
-                        "eq_usd": 0.0,
-                        "maker_volume_usd": 0.0,
-                        "fills": 0,
-                        "shield_cancels": 0,
-                        "toxic_in_flight": 0,
-                        "defense_transitions": 0,
-                        "defense_blocked_entries": 0,
-                    },
-                )
-                sd["eq_usd"] += aeq
-                sd["maker_volume_usd"] += _num_or_zero(arm.get("maker_volume_usd"))
-                sd["fills"] += _int_or_zero(arm.get("fills"))
-                sd["shield_cancels"] += _int_or_zero(arm.get("lead_shield_cancels"))
-                sd["toxic_in_flight"] += _int_or_zero(arm.get("cancel_in_flight_toxic_fills"))
-                sd["defense_transitions"] += _int_or_zero(arm.get("defense_transitions"))
-                sd["defense_blocked_entries"] += _int_or_zero(arm.get("defense_blocked_entries"))
+        for unit in wm["units"]:
+            sym = unit["symbol"]
+            sd = by_sym.setdefault(
+                sym,
+                {
+                    "realized_pnl_usd": 0.0,
+                    "unrealized_pnl_usd": 0.0,
+                    "eq_usd": 0.0,
+                    "fees_usd": 0.0,
+                    "maker_volume_usd": 0.0,
+                    "taker_volume_usd": 0.0,
+                    "traded_notional_usd": 0.0,
+                    "residual_notional_usd": 0.0,
+                    "fills": 0,
+                    "trades": 0,
+                    "shield_cancels": 0,
+                    "toxic_in_flight": 0,
+                    "defense_transitions": 0,
+                    "defense_blocked_entries": 0,
+                },
+            )
+            sd["realized_pnl_usd"] += unit["realized_pnl_usd"]
+            sd["unrealized_pnl_usd"] += unit["unrealized_pnl_usd"]
+            sd["eq_usd"] += unit["eq_usd"]
+            sd["fees_usd"] += unit["fees_usd"]
+            sd["maker_volume_usd"] += unit["maker_volume_usd"]
+            sd["taker_volume_usd"] += unit["taker_volume_usd"]
+            sd["traded_notional_usd"] += unit["traded_notional_usd"]
+            sd["residual_notional_usd"] += unit["residual_notional_usd"]
+            sd["fills"] += unit.get("fills", 0)
+            sd["trades"] += unit.get("trades", 0)
+            sd["shield_cancels"] += unit.get("shield_cancels", 0)
+            sd["toxic_in_flight"] += unit.get("toxic_in_flight", 0)
+            sd["defense_transitions"] += unit.get("defense_transitions", 0)
+            sd["defense_blocked_entries"] += unit.get("defense_blocked_entries", 0)
 
         prov = _window_provenance(window_meta_by_id.get(wid) if window_meta_by_id else None)
         if isinstance(rep, dict):
@@ -584,10 +823,23 @@ def _aggregate_shadow_windows(
         else:
             sanitized_windows.append({"window_id": wid, "report": rep, **prov})
 
-    total_double_sided = tot_mvol + tot_tvol
-    eq_025 = tot_eq - total_double_sided * 0.25e-4
-    wear_usd_per_m = (-tot_eq / (total_double_sided / 1e6)) if total_double_sided > 0.0 else 0.0
-    be_bps = (tot_eq * 1e4 / total_double_sided) if total_double_sided > 0.0 else 0.0
+    tot_funding: float | None = (
+        round(sum(v for v in funding_values if v is not None), 6)
+        if (funding_values and all(v is not None for v in funding_values))
+        else None
+    )
+    tot_close_cost: float | None = (
+        round(sum(v for v in close_cost_values if v is not None), 6)
+        if (close_cost_values and all(v is not None for v in close_cost_values))
+        else None
+    )
+
+    real_025 = tot_real - tot_traded * 0.25e-4
+    eq_025 = tot_eq - tot_traded * 0.25e-4
+    wear_usd_per_m = (-tot_real / (tot_traded / 1e6)) if tot_traded > 0.0 else 0.0
+    realized_be_bps = (tot_real * 1e4 / tot_traded) if tot_traded > 0.0 else 0.0
+    equity_be_bps = (tot_eq * 1e4 / tot_traded) if tot_traded > 0.0 else 0.0
+    be_bps = min(realized_be_bps, equity_be_bps)
     effective_max_dd = max(curve_max_dd, max_intrawindow_dd)
 
     sorted_syms = sorted(by_sym.items(), key=lambda kv: kv[1]["eq_usd"], reverse=True)
@@ -597,44 +849,80 @@ def _aggregate_shadow_windows(
     top2_eq = float(sorted_syms[1][1]["eq_usd"]) if len(sorted_syms) >= 2 else 0.0
     ex_top2_net = tot_eq - top1_eq - top2_eq
 
-    loso_passed = tot_eq > 0.0
-    if len(by_sym) >= 2:
-        loso_passed = loso_passed and (top1_share <= 0.50 + 1e-12) and (ex_top1_net > 0.0)
-    if len(by_sym) >= 3:
-        loso_passed = loso_passed and (ex_top2_net > 0.0)
+    sorted_real_syms = sorted(by_sym.items(), key=lambda kv: kv[1]["realized_pnl_usd"], reverse=True)
+    real_top1 = float(sorted_real_syms[0][1]["realized_pnl_usd"]) if sorted_real_syms else 0.0
+    real_top1_share = (
+        (real_top1 / tot_real)
+        if (tot_real > 0.0 and sorted_real_syms)
+        else (1.0 if sorted_real_syms else 0.0)
+    )
+    real_ex_top1_net = tot_real - real_top1 if sorted_real_syms else tot_real
+    real_top2 = float(sorted_real_syms[1][1]["realized_pnl_usd"]) if len(sorted_real_syms) >= 2 else 0.0
+    real_ex_top2_net = tot_real - real_top1 - real_top2
+
+    if len(by_sym) < 2:
+        loso_evaluated = False
+        loso_passed: bool | None = None
+        loso_status = "NOT_EVALUATED"
+        loso_reason: str | None = "insufficient_symbols_for_loso (need >= 2)"
+    else:
+        loso_evaluated = True
+        loso_reason = None
+        eq_ok = (tot_eq > 0.0) and (top1_share <= 0.50 + 1e-12) and (ex_top1_net > 0.0)
+        real_ok = (tot_real > 0.0) and (real_top1_share <= 0.50 + 1e-12) and (real_ex_top1_net > 0.0)
+        if len(by_sym) >= 3:
+            eq_ok = eq_ok and (ex_top2_net > 0.0)
+            real_ok = real_ok and (real_ex_top2_net > 0.0)
+        loso_passed = eq_ok and real_ok
+        loso_status = "SURVIVED" if loso_passed else "BREAKER_KILLED"
 
     max_window_loss = 0.15 * float(initial_capital_usd)
     max_drawdown = 0.25 * float(initial_capital_usd)
     worst_passed = (worst_win_net >= -max_window_loss) and (effective_max_dd <= max_drawdown)
-    cost_passed = (total_double_sided > 0.0) and (be_bps >= 0.25 - 1e-12)
+    cost_passed = (
+        (tot_traded > 0.0)
+        and (realized_be_bps >= 0.25 - 1e-12)
+        and (equity_be_bps >= 0.25 - 1e-12)
+    )
 
     sweep_rows = []
     for bps in _COST_SWEEP_BPS:
-        extra_cost = total_double_sided * (bps * 1e-4)
-        net_after = tot_eq - extra_cost
+        extra_cost = tot_traded * (bps * 1e-4)
+        real_after = tot_real - extra_cost
+        eq_after = tot_eq - extra_cost
         sweep_rows.append(
             {
                 "extra_bps": bps,
                 "extra_cost_usd": round(extra_cost, 6),
-                "net_cash_usd": round(net_after, 6),
-                "positive": net_after > 0.0,
+                "net_cash_usd": round(real_after, 6),
+                "net_terminal_equity_usd": round(eq_after, 6),
+                "positive": (real_after > 0.0) and (eq_after > 0.0),
             }
         )
 
+    loso_metrics: dict[str, Any] = {
+        "symbol_count": len(by_sym),
+        "top1_symbol": top1_sym,
+        "top1_share": round(top1_share, 6),
+        "ex_top1_net_usd": round(ex_top1_net, 6),
+        "ex_top2_net_usd": round(ex_top2_net, 6),
+        "realized_top1_share": round(real_top1_share, 6),
+        "realized_ex_top1_net_usd": round(real_ex_top1_net, 6),
+        "realized_ex_top2_net_usd": round(real_ex_top2_net, 6),
+    }
+    if loso_reason is not None:
+        loso_metrics["reason"] = loso_reason
+
     attacks = {
         "attack_1_loso": {
-            "status": "SURVIVED" if loso_passed else "BREAKER_KILLED",
+            "status": loso_status,
+            "evaluated": loso_evaluated,
             "passed": loso_passed,
-            "metrics": {
-                "symbol_count": len(by_sym),
-                "top1_symbol": top1_sym,
-                "top1_share": round(top1_share, 6),
-                "ex_top1_net_usd": round(ex_top1_net, 6),
-                "ex_top2_net_usd": round(ex_top2_net, 6),
-            },
+            "metrics": loso_metrics,
         },
         "attack_3_worst_window": {
             "status": "SURVIVED" if worst_passed else "BREAKER_KILLED",
+            "evaluated": True,
             "passed": worst_passed,
             "metrics": {
                 "windows": len(window_reports),
@@ -649,22 +937,42 @@ def _aggregate_shadow_windows(
         },
         "attack_4_cost_sweep": {
             "status": "SURVIVED" if cost_passed else "BREAKER_KILLED",
+            "evaluated": True,
             "passed": cost_passed,
             "metrics": {
+                "total_realized_usd": round(tot_real, 6),
+                "total_unrealized_usd": round(tot_unreal, 6),
                 "total_net_usd": round(tot_eq, 6),
-                "total_traded_notional_usd": round(total_double_sided, 2),
+                "total_fees_usd": round(tot_fees, 6),
+                "total_funding_pnl_usd": tot_funding,
+                "total_executable_close_cost_usd": tot_close_cost,
+                "total_residual_notional_usd": round(tot_residual, 4),
+                "total_traded_notional_usd": round(tot_traded, 2),
+                "realized_breakeven_extra_bps": round(realized_be_bps, 6),
+                "equity_breakeven_extra_bps": round(equity_be_bps, 6),
                 "breakeven_extra_bps": round(be_bps, 6),
                 "required_min_extra_bps": 0.25,
                 "sweep": sweep_rows,
             },
         },
     }
-    killed = [name for name, a in attacks.items() if not a["passed"]]
+    killed = [name for name, a in attacks.items() if a["status"] == "BREAKER_KILLED"]
+    not_evaluated = [name for name, a in attacks.items() if a["status"] == "NOT_EVALUATED"]
+    breaker_verdict = (
+        "BREAKER_KILLED"
+        if killed
+        else ("INCOMPLETE_DIAGNOSTIC" if not_evaluated else "SURVIVED")
+    )
     win_rate = round(pos_wins / len(window_reports), 6) if window_reports else 0.0
-    return {
+    out: dict[str, Any] = {
         "multi_window": True,
         "aggregation_kind": "independent_window_aggregate",
         "continuous_session": False,
+        "track": track,
+        "report_track": _EXPECTED_REPORT_TRACK[track],
+        "evaluation_scope": "gateway_3check_diagnostic",
+        "full_five_attack_breaker_run": False,
+        "research_admission_verdict": "NOT_EVALUATED_BY_GATEWAY",
         "capital_source": "config_verified",
         "verified_capital_usd": initial_capital_usd,
         "boundary_note": _MULTI_WINDOW_BOUNDARY_NOTE,
@@ -676,11 +984,19 @@ def _aggregate_shadow_windows(
         "total_realized_usd": round(tot_real, 4),
         "total_unrealized_usd": round(tot_unreal, 4),
         "total_eq_usd": round(tot_eq, 4),
+        "total_fees_usd": round(tot_fees, 4),
+        "total_funding_pnl_usd": tot_funding,
+        "total_executable_close_cost_usd": tot_close_cost,
+        "total_residual_notional_usd": round(tot_residual, 4),
         "total_maker_volume_usd": round(tot_mvol, 2),
         "total_taker_volume_usd": round(tot_tvol, 2),
-        "total_double_sided_volume_usd": round(total_double_sided, 2),
+        "total_double_sided_volume_usd": round(tot_traded, 2),
+        "total_traded_notional_usd": round(tot_traded, 2),
         "wear_usd_per_m": round(wear_usd_per_m, 4),
+        "realized_breakeven_extra_bps": round(realized_be_bps, 4),
+        "equity_breakeven_extra_bps": round(equity_be_bps, 4),
         "breakeven_extra_bps": round(be_bps, 4),
+        "realized_plus_025bp_usd": round(real_025, 4),
         "eq_plus_025bp_usd": round(eq_025, 4),
         "fills": tot_fills,
         "cancels": tot_cancels,
@@ -692,17 +1008,34 @@ def _aggregate_shadow_windows(
         "top1_symbol": top1_sym,
         "top1_pnl_share": round(top1_share, 4),
         "by_window_eq_usd": by_window_eq,
+        "by_window_realized_usd": by_window_realized,
         "by_symbol": {
             k: {sk: round(sv, 4) if isinstance(sv, float) else sv for sk, sv in sd.items()}
             for k, sd in sorted(by_sym.items())
         },
         "windows": sanitized_windows,
         "breaker": {
-            "verdict": "BREAKER_KILLED" if killed else "SURVIVED",
+            "verdict": breaker_verdict,
+            "scope": "gateway_3check_diagnostic",
+            "checks_implemented": [
+                "attack_1_loso",
+                "attack_3_worst_window",
+                "attack_4_cost_sweep",
+            ],
+            "checks_not_run_by_gateway": [
+                "attack_2_temporal_split",
+                "attack_5_dsr_pbo_and_10h_coverage",
+            ],
             "killed_attacks": killed,
+            "not_evaluated_attacks": not_evaluated,
             "attacks": attacks,
         },
     }
+    if track == "1":
+        out["trades"] = tot_trades
+    elif track == "2":
+        out["total_modeled_hedge_slip_usd"] = round(tot_hedge_slip, 4)
+    return out
 
 
 def _resolve_manifest_in_root(
@@ -1015,6 +1348,24 @@ def run_blind_eval_gateway(
                             )
                         )
                         break
+                    try:
+                        _normalize_report_track(
+                            parsed_win.get("track"), expected_track=spec["track"]
+                        )
+                    except ValueError:
+                        overall_rc = 1
+                        failed_wid = wid
+                        window_reports.append(
+                            (
+                                wid,
+                                {
+                                    "track_mismatch": True,
+                                    "expected_track": _EXPECTED_REPORT_TRACK[spec["track"]],
+                                    "actual_track": parsed_win.get("track"),
+                                },
+                            )
+                        )
+                        break
                     window_reports.append((wid, parsed_win))
                 if failed_wid is not None:
                     sanitized_verdict = {
@@ -1042,6 +1393,7 @@ def run_blind_eval_gateway(
                         initial_capital_usd=initial_capital_usd,
                         m_cum=m_cum,
                         window_meta_by_id=window_meta_by_id,
+                        track=window_specs[0]["track"] if window_specs else "3",
                     )
         finally:
             shutil.rmtree(run_dir, ignore_errors=True)

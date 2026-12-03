@@ -625,6 +625,15 @@ fn track02_resting_quote_fill_not_dropped_after_risk_scale_drops_and_zero_slip_f
     let rep = s.report();
     assert_eq!(rep.fills, 1, "resting maker fill must not be dropped");
     assert!(rep.pairs[0].net_unhedged_base_qty.abs() < 1e-12);
+    assert!(rep.maker_volume_usd > 0.0);
+    assert!(rep.taker_volume_usd > 0.0);
+    assert!(rep.terminal_residual_notional_usd > 0.0);
+    assert!((rep.maker_volume_usd - rep.pairs[0].maker_volume_usd).abs() < 1e-9);
+    assert!((rep.taker_volume_usd - rep.pairs[0].taker_volume_usd).abs() < 1e-9);
+    assert!(
+        (rep.terminal_residual_notional_usd - rep.pairs[0].terminal_residual_notional_usd).abs()
+            < 1e-9
+    );
 }
 
 #[test]
@@ -681,4 +690,62 @@ fn track01_sector_residual_rejects_stale_confirm_and_stale_peers() {
         act.is_some(),
         "stale confirm / stale BTC peer must be filtered cleanly"
     );
+}
+
+#[test]
+fn track01_report_tracks_traded_and_open_notional() {
+    let mut cfg = t1_cfg();
+    cfg.arms[0].strategy.taker_delay_ms = 0;
+    let mut s = Track01ShadowSession::new(cfg, utc_day_from_ms(1_000)).unwrap();
+    let mut t = 1_000_u64;
+    for _ in 0..15 {
+        let _ = step_t1(
+            &mut s,
+            1002,
+            t,
+            (ll_touch(99.99, 100.01, t), ll_touch(99.99, 100.01, t)),
+            (10.0, 10.0),
+            utc_day_from_ms(t),
+        )
+        .unwrap();
+        t += 100;
+    }
+    assert!(matches!(
+        step_t1(
+            &mut s,
+            1002,
+            t,
+            (ll_touch(100.09, 100.11, t), ll_touch(99.99, 100.01, t)),
+            (10.0, 10.0),
+            utc_day_from_ms(t)
+        )
+        .unwrap(),
+        Some(LeadLagAction::Enter { .. })
+    ));
+    let entered = s.report();
+    assert!(entered.traded_notional_usd > 0.0);
+    assert!(entered.open_notional_usd > 0.0);
+    assert!((entered.traded_notional_usd - entered.arms[0].traded_notional_usd).abs() < 1e-9);
+
+    let t_exit = t + 1_200;
+    assert!(matches!(
+        step_t1(
+            &mut s,
+            1002,
+            t_exit,
+            (
+                ll_touch(100.09, 100.11, t_exit),
+                ll_touch(100.05, 100.07, t_exit)
+            ),
+            (10.0, 10.0),
+            utc_day_from_ms(t_exit)
+        )
+        .unwrap(),
+        Some(LeadLagAction::Exit { .. })
+    ));
+    let exited = s.report();
+    assert_eq!(exited.trades, 1);
+    assert!(exited.traded_notional_usd > entered.traded_notional_usd);
+    assert!(exited.open_notional_usd.abs() < 1e-9);
+    assert!(exited.arms[0].open_notional_usd.abs() < 1e-9);
 }

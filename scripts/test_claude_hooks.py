@@ -1383,26 +1383,32 @@ class SealedEvalGatewayTests(unittest.TestCase):
                 win_num["n"] += 1
                 pnl = -40.0 if win_num["n"] == 1 else 100.0
                 rep = {
+                    "track": "01_quant_profit",
                     "realized_pnl_usd": pnl,
                     "unrealized_pnl_usd": 0.0,
-                    "maker_volume_usd": 100000.0,
-                    "taker_volume_usd": 0.0,
-                    "fills": 100,
+                    "total_fees_usd": 1.0,
+                    "traded_notional_usd": 100000.0,
+                    "open_notional_usd": 0.0,
+                    "trades": 100,
                     "max_drawdown_usd": 10.0,
                     "arms": [
                         {
                             "symbol": "META",
                             "realized_pnl_usd": pnl * 0.4,
                             "unrealized_pnl_usd": 0.0,
-                            "maker_volume_usd": 50000.0,
-                            "fills": 50,
+                            "total_fees_usd": 0.5,
+                            "traded_notional_usd": 50000.0,
+                            "open_notional_usd": 0.0,
+                            "trades": 50,
                         },
                         {
                             "symbol": "MU",
                             "realized_pnl_usd": pnl * 0.6,
                             "unrealized_pnl_usd": 0.0,
-                            "maker_volume_usd": 50000.0,
-                            "fills": 50,
+                            "total_fees_usd": 0.5,
+                            "traded_notional_usd": 50000.0,
+                            "open_notional_usd": 0.0,
+                            "trades": 50,
                         },
                     ],
                 }
@@ -1428,6 +1434,279 @@ class SealedEvalGatewayTests(unittest.TestCase):
             )
             self.assertIn("attack_3_worst_window", v["breaker"]["killed_attacks"])
             self.assertEqual(v["breaker"]["verdict"], "BREAKER_KILLED")
+
+    def test_shadow_multi_window_typed_track_adapters_and_honest_scoring(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prereg_dir = root / "prereg"
+            vault_dir = root / "vault_data"
+            prereg_dir.mkdir(parents=True)
+            vault_dir.mkdir(parents=True)
+            release_json = root / "release.json"
+            release_json.write_text(
+                json.dumps({"id": "20261204-abcdef012345", "source_sha256": "e" * 64, "base_commit": "abcdef1"}),
+                encoding="utf-8",
+            )
+            ledger = root / "ledger.jsonl"
+            runs_root = root / "runs"
+
+            cfg1 = prereg_dir / "cfg_w1.toml"
+            cfg2 = prereg_dir / "cfg_w2.toml"
+            for p in (cfg1, cfg2):
+                p.write_text("capital_usd = 400.0\n", encoding="utf-8")
+                p.chmod(0o644)
+
+            t1 = vault_dir / "w1.jsonl"
+            t2 = vault_dir / "w2.jsonl"
+            t1.write_text('{"now_ms":1000}\n{"now_ms":2000}\n', encoding="utf-8")
+            t2.write_text('{"now_ms":3000}\n{"now_ms":4000}\n', encoding="utf-8")
+            t1.chmod(0o444)
+            t2.chmod(0o444)
+
+            def _h(p: Path) -> str:
+                return hashlib.sha256(p.read_bytes()).hexdigest()
+
+            def _mk_win(wid: str, cfg: Path, tape: Path) -> dict:
+                return {
+                    "window_id": wid,
+                    "config_path": cfg.name,
+                    "config_sha256": _h(cfg),
+                    "tape_path": str(tape),
+                    "tape_sha256": _h(tape),
+                }
+
+            def _run(name: str, manifest_obj: dict, fake_fn) -> dict:
+                p = prereg_dir / name
+                p.write_text(json.dumps(manifest_obj) + "\n", encoding="utf-8")
+                p.chmod(0o644)
+                sha = _h(p)
+                with mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=fake_fn):
+                    return run_blind_eval_gateway(
+                        prereg_manifest=Path(p.name),
+                        expected_manifest_sha256=sha,
+                        evaluator="track01_track02_shadow",
+                        ledger_path=ledger,
+                        runs_root=runs_root,
+                        release_json_path=release_json,
+                        prereg_dir=prereg_dir,
+                        allowed_data_roots=[vault_dir],
+                    )
+
+            wins = [_mk_win("w1", cfg1, t1), _mk_win("w2", cfg2, t2)]
+
+            # 1. Track 01 authentic report schema (no maker_volume_usd/taker_volume_usd)
+            def _fake_t1(cmd, **_kw):
+                rep = {
+                    "track": "01_quant_profit",
+                    "capital_usd": 400.0,
+                    "equity_usd": 405.0,
+                    "realized_pnl_usd": 5.0,
+                    "unrealized_pnl_usd": 0.0,
+                    "total_fees_usd": 1.5,
+                    "traded_notional_usd": 100000.0,
+                    "open_notional_usd": 0.0,
+                    "max_drawdown_usd": 0.5,
+                    "trades": 40,
+                    "arms": [
+                        {
+                            "symbol": "ETH",
+                            "realized_pnl_usd": 2.4,
+                            "unrealized_pnl_usd": 0.0,
+                            "total_fees_usd": 0.8,
+                            "traded_notional_usd": 50000.0,
+                            "open_notional_usd": 0.0,
+                            "trades": 20,
+                        },
+                        {
+                            "symbol": "SOL",
+                            "realized_pnl_usd": 2.1,
+                            "unrealized_pnl_usd": 0.0,
+                            "total_fees_usd": 0.5,
+                            "traded_notional_usd": 30000.0,
+                            "open_notional_usd": 0.0,
+                            "trades": 12,
+                        },
+                        {
+                            "symbol": "AVAX",
+                            "realized_pnl_usd": 0.5,
+                            "unrealized_pnl_usd": 0.0,
+                            "total_fees_usd": 0.2,
+                            "traded_notional_usd": 20000.0,
+                            "open_notional_usd": 0.0,
+                            "trades": 8,
+                        },
+                    ],
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rep), stderr="")
+
+            r_t1 = _run("t1.json", {"track": "1", "windows": wins, "min_m_cum_trials": 1109}, _fake_t1)
+            v1 = r_t1["verdict"]
+            self.assertEqual(v1["breaker"]["verdict"], "SURVIVED")
+            self.assertEqual(v1["total_traded_notional_usd"], 200000.0)
+            self.assertAlmostEqual(v1["total_fees_usd"], 3.0, places=4)
+            self.assertIsNone(v1["total_funding_pnl_usd"])
+            self.assertEqual(v1["total_executable_close_cost_usd"], 0.0)
+            self.assertEqual(v1["trades"], 80)
+            self.assertFalse(v1["full_five_attack_breaker_run"])
+            self.assertEqual(v1["research_admission_verdict"], "NOT_EVALUATED_BY_GATEWAY")
+
+            # 2. Track 02 authentic report schema (`pairs` keyed by `label`)
+            def _fake_t2(cmd, **_kw):
+                rep = {
+                    "track": "02_hedge_arbitrage",
+                    "realized_pnl_usd": 6.0,
+                    "unrealized_pnl_usd": 0.0,
+                    "total_fees_usd": 2.2,
+                    "maker_volume_usd": 80000.0,
+                    "taker_volume_usd": 80000.0,
+                    "terminal_residual_notional_usd": 0.0,
+                    "total_modeled_hedge_slip_usd": 0.7,
+                    "max_drawdown_usd": 0.4,
+                    "fills": 60,
+                    "pairs": [
+                        {
+                            "label": "lighter>arcus ETH",
+                            "realized_pnl_usd": 2.7,
+                            "unrealized_pnl_usd": 0.0,
+                            "total_fees_usd": 1.0,
+                            "maker_volume_usd": 40000.0,
+                            "taker_volume_usd": 40000.0,
+                            "terminal_residual_notional_usd": 0.0,
+                            "fills": 30,
+                        },
+                        {
+                            "label": "lighter>arcus BTC",
+                            "realized_pnl_usd": 2.3,
+                            "unrealized_pnl_usd": 0.0,
+                            "total_fees_usd": 0.8,
+                            "maker_volume_usd": 25000.0,
+                            "taker_volume_usd": 25000.0,
+                            "terminal_residual_notional_usd": 0.0,
+                            "fills": 20,
+                        },
+                        {
+                            "label": "lighter>arcus SOL",
+                            "realized_pnl_usd": 1.0,
+                            "unrealized_pnl_usd": 0.0,
+                            "total_fees_usd": 0.4,
+                            "maker_volume_usd": 15000.0,
+                            "taker_volume_usd": 15000.0,
+                            "terminal_residual_notional_usd": 0.0,
+                            "fills": 10,
+                        },
+                    ],
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rep), stderr="")
+
+            r_t2 = _run("t2.json", {"track": "2", "windows": wins, "min_m_cum_trials": 1109}, _fake_t2)
+            v2 = r_t2["verdict"]
+            self.assertEqual(v2["breaker"]["verdict"], "SURVIVED")
+            self.assertEqual(v2["total_traded_notional_usd"], 320000.0)
+            self.assertIn("lighter>arcus ETH", v2["by_symbol"])
+            self.assertAlmostEqual(v2["total_modeled_hedge_slip_usd"], 1.4, places=4)
+
+            # 3. Codex counterexample: Track 03 single-symbol real=0, unreal=2, residual=1000, vol=1000
+            cx_iter = {"n": 0}
+
+            def _fake_t3_counterexample(cmd, **_kw):
+                cx_iter["n"] += 1
+                first = cx_iter["n"] == 1
+                rep = {
+                    "track": "03_incentive_turnover",
+                    "realized_pnl_usd": 0.0,
+                    "unrealized_pnl_usd": 2.0 if first else 0.0,
+                    "fees_usd": 0.0,
+                    "maker_volume_usd": 1000.0 if first else 0.0,
+                    "taker_volume_usd": 0.0,
+                    "terminal_residual_notional_usd": 1000.0 if first else 0.0,
+                    "max_drawdown_usd": 0.0,
+                    "fills": 1 if first else 0,
+                    "arms": [
+                        {
+                            "symbol": "META",
+                            "realized_pnl_usd": 0.0,
+                            "unrealized_pnl_usd": 2.0 if first else 0.0,
+                            "fees_usd": 0.0,
+                            "maker_volume_usd": 1000.0 if first else 0.0,
+                            "taker_volume_usd": 0.0,
+                            "terminal_residual_notional_usd": 1000.0 if first else 0.0,
+                            "fills": 1 if first else 0,
+                        }
+                    ],
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rep), stderr="")
+
+            r_cx = _run(
+                "t3_cx.json",
+                {"track": "3", "windows": wins, "min_m_cum_trials": 1109},
+                _fake_t3_counterexample,
+            )
+            vcx = r_cx["verdict"]
+            self.assertEqual(vcx["breaker"]["attacks"]["attack_1_loso"]["status"], "NOT_EVALUATED")
+            self.assertIsNone(vcx["breaker"]["attacks"]["attack_1_loso"]["passed"])
+            self.assertEqual(vcx["breaker"]["attacks"]["attack_4_cost_sweep"]["status"], "BREAKER_KILLED")
+            sweep0 = vcx["breaker"]["attacks"]["attack_4_cost_sweep"]["metrics"]["sweep"][0]
+            self.assertEqual(sweep0["net_cash_usd"], 0.0)
+            self.assertEqual(sweep0["net_terminal_equity_usd"], 2.0)
+            self.assertIsNone(vcx["total_executable_close_cost_usd"])
+            self.assertEqual(vcx["breaker"]["verdict"], "BREAKER_KILLED")
+
+            # 4. Track 03 single-symbol realized-profitable flat run -> INCOMPLETE_DIAGNOSTIC (NOT SURVIVED)
+            def _fake_t3_single_flat(cmd, **_kw):
+                rep = {
+                    "track": "03_incentive_turnover",
+                    "realized_pnl_usd": 5.0,
+                    "unrealized_pnl_usd": 0.0,
+                    "fees_usd": 0.0,
+                    "maker_volume_usd": 100000.0,
+                    "taker_volume_usd": 0.0,
+                    "terminal_residual_notional_usd": 0.0,
+                    "max_drawdown_usd": 0.0,
+                    "fills": 50,
+                    "arms": [
+                        {
+                            "symbol": "META",
+                            "realized_pnl_usd": 5.0,
+                            "unrealized_pnl_usd": 0.0,
+                            "fees_usd": 0.0,
+                            "maker_volume_usd": 100000.0,
+                            "taker_volume_usd": 0.0,
+                            "terminal_residual_notional_usd": 0.0,
+                            "fills": 50,
+                        }
+                    ],
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rep), stderr="")
+
+            r_sf = _run(
+                "t3_sf.json",
+                {"track": "3", "windows": wins, "min_m_cum_trials": 1110},
+                _fake_t3_single_flat,
+            )
+            vsf = r_sf["verdict"]
+            self.assertEqual(vsf["breaker"]["attacks"]["attack_4_cost_sweep"]["status"], "SURVIVED")
+            self.assertEqual(vsf["breaker"]["attacks"]["attack_1_loso"]["status"], "NOT_EVALUATED")
+            self.assertEqual(vsf["breaker"]["not_evaluated_attacks"], ["attack_1_loso"])
+            self.assertEqual(vsf["breaker"]["verdict"], "INCOMPLETE_DIAGNOSTIC")
+
+            # 5. Track mismatch fails closed & consumes single-shot ledger entry
+            def _fake_mismatch(cmd, **_kw):
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"track": "03_incentive_turnover", "realized_pnl_usd": 1.0}),
+                    stderr="",
+                )
+
+            r_mm = _run(
+                "t2_mismatch.json",
+                {"track": "2", "windows": wins, "min_m_cum_trials": 1111},
+                _fake_mismatch,
+            )
+            self.assertEqual(r_mm["returncode"], 1)
+            self.assertEqual(r_mm["verdict"]["failed_window_id"], "w1")
+            self.assertTrue(r_mm["verdict"]["windows"][0]["track_mismatch"])
+            self.assertEqual(len(ledger.read_text(encoding="utf-8").splitlines()), 5)
 
 
 if __name__ == "__main__":
