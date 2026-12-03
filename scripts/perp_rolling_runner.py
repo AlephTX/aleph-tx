@@ -613,9 +613,9 @@ def run_rolling_loop(
             while not stop_requested and time.time() < deadline:
                 time.sleep(min(0.1, max(0.01, deadline - time.time())))
     finally:
-        notify_fn(b"STOPPING=1")
         stop_watchdog.set()
         watchdog_thread.join(timeout=2.0)
+        notify_fn(b"STOPPING=1")
         signal.signal(signal.SIGTERM, prev_sigterm)
         signal.signal(signal.SIGINT, prev_sigint)
         for p in bg_shippers:
