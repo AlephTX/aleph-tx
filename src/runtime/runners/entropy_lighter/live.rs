@@ -173,7 +173,8 @@ pub async fn run_canary_live(
     let latch = ShutdownLatch::new();
     let _sig_task = latch.install_signal_handlers()?;
     let exposure_ledger = default_live_exposure_ledger();
-    let mut active_reservations: HashMap<String, aleph_exec::DispatchedOrder> = HashMap::new();
+    let mut active_reservations: HashMap<String, super::reconcile::TrackedReservation> =
+        HashMap::new();
 
     let mut exec_ctx = LiveExecCtx {
         handles: &handles,

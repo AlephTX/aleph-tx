@@ -229,18 +229,18 @@ impl LighterTrading {
         }
     }
 
-    // The absence of an order from either REST endpoint is insufficient. For
-    // fills, require the account snapshot to be at least as recent as the order.
-    async fn terminal_fill_time(&self, orders: &BTreeSet<i64>) -> Result<Option<u64>> {
+    pub(crate) async fn account_orders_by_client_ids(
+        &self,
+        orders: &[i64],
+    ) -> Result<Vec<HistoricalOrder>> {
         if orders.is_empty() {
-            return Ok(Some(0));
+            return Ok(Vec::new());
         }
         ensure!(
             orders.iter().all(|&id| id > 0),
             "Lighter recovery found an order without a client ID"
         );
-        let orders: Vec<_> = orders.iter().copied().collect();
-        let mut watermark = 0;
+        let mut records = Vec::new();
         for chunk in orders.chunks(20) {
             let auth = self.create_auth_token().await?;
             let ids = chunk
@@ -270,14 +270,17 @@ impl LighterTrading {
                 "Lighter order reconciliation failed with code {}",
                 response.code
             );
-            let Some(chunk_time) =
-                terminal_fill_time(&response.orders, chunk, self.account_index, self.market_id)?
-            else {
-                return Ok(None);
-            };
-            watermark = watermark.max(chunk_time);
+            records.extend(response.orders);
         }
-        Ok(Some(watermark))
+        Ok(records)
+    }
+
+    // The absence of an order from either REST endpoint is insufficient. For
+    // fills, require the account snapshot to be at least as recent as the order.
+    async fn terminal_fill_time(&self, orders: &BTreeSet<i64>) -> Result<Option<u64>> {
+        let orders: Vec<_> = orders.iter().copied().collect();
+        let records = self.account_orders_by_client_ids(&orders).await?;
+        terminal_fill_time(&records, &orders, self.account_index, self.market_id)
     }
 
     async fn recovery_touch(&self, sell: bool) -> Result<f64> {

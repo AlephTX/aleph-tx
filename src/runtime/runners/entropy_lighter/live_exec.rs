@@ -1,16 +1,17 @@
+#[cfg(test)]
 pub(crate) use super::reconcile::verify_shutdown_venue_state;
 use super::reconcile::{
-    LegDispatchError, disarm_and_cancel_venues, reconcile_hl_resting_cancel_with_watermark,
-    release_all_verified_reservations, settle_dispatched_leg_outcome,
+    LegDispatchError, TrackedReservation, disarm_and_cancel_venues, handle_entropy_statuses,
+    reconcile_lighter_order_with_watermark, settle_dispatched_leg_outcome, tracked_meta,
+    verify_and_settle_shutdown_venues,
 };
-use super::venues::{LiveHandles, fetch_live_books, parse_hl_market_position};
+use super::venues::{LiveHandles, fetch_live_books};
 use super::{FlattenOutcome, ShmBookFeed};
 use crate::exchange::{
     OrderParams as LighterOrderParams, OrderType as LighterOrderType, Side as LighterSide,
 };
 use crate::exchanges::hyperliquid::{
-    CancelByCloidAction, CancelByCloidWire, ExecutionStatus as HlExecutionStatus, OrderAction,
-    OrderWire, PerpMarket as HlPerpMarket, PerpOrder, TimeInForce as HlTif,
+    OrderAction, OrderWire, PerpMarket as HlPerpMarket, PerpOrder, TimeInForce as HlTif,
 };
 use crate::exchanges::lighter::trading::LighterTrading;
 use crate::execution::journal::{ExecutionJournal, ExecutionJournalRecord};
@@ -40,7 +41,7 @@ pub(crate) struct LiveExecCtx<'a> {
     pub(crate) engine: &'a mut SequentialBasisEngine,
     pub(crate) gateway: &'a LiveVenueGateway<SystemClock>,
     pub(crate) exposure_ledger: &'a Arc<ExposureReservationLedger>,
-    pub(crate) active_reservations: &'a mut HashMap<String, aleph_exec::DispatchedOrder>,
+    pub(crate) active_reservations: &'a mut HashMap<String, TrackedReservation>,
     pub(crate) started_mono_ns: u64,
     pub(crate) clock: &'a SystemClock,
 }
@@ -351,31 +352,12 @@ pub(crate) async fn shutdown_flatten_if_needed(
         }
     };
 
-    let (hl_open_res, lt_open_res, dex_state_res, lt_pos_res) = tokio::join!(
-        ctx.handles
-            .hl_info
-            .open_orders_for_dex(&ctx.handles.hl_account, &cfg.hl_dex),
-        ctx.lighter_trading.get_active_orders(),
-        ctx.handles
-            .hl_info
-            .account_state_for_dex(&ctx.handles.hl_account, &cfg.hl_dex),
-        ctx.lighter_trading.position_evidence(),
-    );
-    let hl_pos_res = dex_state_res.and_then(|st| parse_hl_market_position(&st, &cfg.hl_coin));
-    let verify_ms = ctx.clock.now_unix_ms().max(now_ms);
-    if let Some((inv_e, inv_l)) = verify_shutdown_venue_state(
-        hl_open_res.map(|v| v.len()),
-        lt_open_res.map(|v| v.len()),
-        hl_pos_res,
-        lt_pos_res.map(|p| p.position),
-        &mut outcome,
-    ) {
-        ctx.engine
-            .reconcile_positions(inv_e, inv_l, verify_ms, verify_ms, verify_ms);
-    }
+    let verify_ms = verify_and_settle_shutdown_venues(ctx, cfg, &mut outcome, now_ms).await;
 
-    if outcome.venue_verify_errors == 0 && outcome.unresolved_venue_open_orders == 0 {
-        release_all_verified_reservations(ctx.active_reservations, "shutdown_venues_verified");
+    if outcome.venue_verify_errors == 0
+        && outcome.unresolved_venue_open_orders == 0
+        && ctx.active_reservations.is_empty()
+    {
         let ref_px = cached_hl_market.oracle_price.to_f64().unwrap_or(0.0);
         sync_portfolio_ledger(portfolio, ctx.engine, ref_px, verify_ms);
     }
@@ -555,134 +537,23 @@ async fn execute_entropy_leg(
                     None,
                 );
             }
-            return Err(LegDispatchError::Uncertain(err));
+            return Err(LegDispatchError::Uncertain {
+                err,
+                meta: Box::new(tracked_meta(
+                    order_req,
+                    order.size,
+                    order.limit_price,
+                    before_pos,
+                    None,
+                    None,
+                )),
+            });
         }
     };
     ctx.engine
         .budget_mut()
         .record_success(SequentialLeg::Entropy);
-    handle_entropy_statuses(ctx, order_req, &order, before_pos, statuses)
-        .await
-        .map_err(LegDispatchError::Uncertain)
-}
-
-fn append_entropy_terminal(
-    ctx: &mut LiveExecCtx<'_>,
-    client_id: &str,
-    oid: Option<String>,
-    status: String,
-    filled: Decimal,
-    avg: Option<Decimal>,
-) -> Result<()> {
-    ctx.journal.append(&ExecutionJournalRecord::IntentTerminal {
-        client_id: client_id.to_owned(),
-        order_id: oid,
-        status,
-        filled_qty: filled.to_string(),
-        avg_price: avg.map(|p| p.to_string()),
-        journal_ns: JournalNs(ctx.clock.now_unix_ns()),
-        positions: Some(ctx.engine.position_audit()),
-    })
-}
-
-async fn handle_entropy_statuses(
-    ctx: &mut LiveExecCtx<'_>,
-    order_req: &LiveLegOrder<'_>,
-    order: &PerpOrder,
-    before_pos: Decimal,
-    statuses: Vec<HlExecutionStatus>,
-) -> Result<(Decimal, Decimal, Option<String>, String)> {
-    let st = statuses.into_iter().next().context("missing HL status")?;
-    match st {
-        HlExecutionStatus::Filled {
-            order_id,
-            total_size,
-            average_price,
-        } => {
-            let oid_str = order_id.to_string();
-            append_entropy_terminal(
-                ctx,
-                order_req.client_id,
-                Some(oid_str.clone()),
-                "filled".to_owned(),
-                total_size,
-                Some(average_price),
-            )?;
-            Ok((
-                total_size,
-                average_price,
-                Some(oid_str),
-                "filled".to_owned(),
-            ))
-        }
-        HlExecutionStatus::Canceled => {
-            append_entropy_terminal(
-                ctx,
-                order_req.client_id,
-                None,
-                "canceled".to_owned(),
-                Decimal::ZERO,
-                None,
-            )?;
-            Ok((Decimal::ZERO, Decimal::ZERO, None, "canceled".to_owned()))
-        }
-        HlExecutionStatus::Rejected { reason } => {
-            if looks_like_rate_limit_error(&reason) {
-                let _ = ctx.engine.budget_mut().record_rate_limit(
-                    SequentialLeg::Entropy,
-                    order_req.now_ms,
-                    None,
-                );
-            }
-            append_entropy_terminal(
-                ctx,
-                order_req.client_id,
-                None,
-                format!("rejected:{reason}"),
-                Decimal::ZERO,
-                None,
-            )?;
-            Ok((Decimal::ZERO, Decimal::ZERO, None, "rejected".to_owned()))
-        }
-        HlExecutionStatus::Resting { order_id } => {
-            let cancel = CancelByCloidAction::new(vec![CancelByCloidWire::new(
-                ctx.handles.hl_market.asset_id,
-                order_req.client_id,
-            )?])?;
-            let cancel_res = ctx.handles.hl_trading.cancel_by_cloid(&cancel).await;
-            let identity = crate::live_hedge::IocIdentity {
-                cloid: order_req.client_id,
-                coin: &ctx.handles.hl_market.asset.name,
-                is_buy: order_req.is_buy,
-                size: order.size,
-                limit_price: order.limit_price,
-                sent_at_ms: order_req.now_ms,
-            };
-            let filled = reconcile_hl_resting_cancel_with_watermark(
-                ctx.handles,
-                &identity,
-                order_id,
-                before_pos,
-                cancel_res,
-            )
-            .await?;
-            let oid_str = order_id.to_string();
-            append_entropy_terminal(
-                ctx,
-                order_req.client_id,
-                Some(oid_str.clone()),
-                "resting_canceled".to_owned(),
-                filled,
-                Some(order_req.limit_price),
-            )?;
-            Ok((
-                filled,
-                order_req.limit_price,
-                Some(oid_str),
-                "resting_canceled".to_owned(),
-            ))
-        }
-    }
+    handle_entropy_statuses(ctx, order_req, &order, before_pos, statuses).await
 }
 
 async fn execute_lighter_leg(
@@ -716,6 +587,17 @@ async fn execute_lighter_leg(
         OmsTimeInForce::Alo => LighterOrderType::PostOnly,
         OmsTimeInForce::Ioc | OmsTimeInForce::Gtt | OmsTimeInForce::Fok => LighterOrderType::Ioc,
     };
+    let lt_err = |err: anyhow::Error, lighter_coi: Option<i64>| LegDispatchError::Uncertain {
+        err,
+        meta: Box::new(tracked_meta(
+            order_req,
+            order_req.qty,
+            order_req.limit_price,
+            before_ev.position,
+            None,
+            lighter_coi,
+        )),
+    };
     let submit_res = ctx
         .lighter_trading
         .place_order(LighterOrderParams {
@@ -728,6 +610,7 @@ async fn execute_lighter_leg(
         .await;
     match submit_res {
         Ok(res) => {
+            let coi = Some(res.client_order_index);
             ctx.engine
                 .budget_mut()
                 .record_success(SequentialLeg::Lighter);
@@ -737,29 +620,19 @@ async fn execute_lighter_leg(
                     order_id: Some(res.tx_hash.clone()),
                     journal_ns: JournalNs(ctx.clock.now_unix_ns()),
                     http_status: Some(200),
-                    status: Some("submitted".to_owned()),
+                    status: Some(format!("submitted:coi={}", res.client_order_index)),
                 })
-                .map_err(LegDispatchError::Uncertain)?;
-            let after_ev = ctx
-                .lighter_trading
-                .position_evidence()
-                .await
-                .map_err(LegDispatchError::Uncertain)?;
-            let delta = after_ev.position - before_ev.position;
-            let expected_sign = if order_req.is_buy {
-                Decimal::ONE
-            } else {
-                -Decimal::ONE
-            };
-            let filled = (delta * expected_sign)
-                .max(Decimal::ZERO)
-                .min(order_req.qty);
-            let status_lbl = if filled > Decimal::ZERO {
-                "filled"
-            } else {
-                "canceled"
-            }
-            .to_owned();
+                .map_err(|e| lt_err(e, coi))?;
+            let (filled, status_lbl) = reconcile_lighter_order_with_watermark(
+                ctx.lighter_trading,
+                order_req.client_id,
+                res.client_order_index,
+                order_req.is_buy,
+                before_ev.position,
+                order_req.qty,
+            )
+            .await
+            .map_err(|e| lt_err(e, coi))?;
             ctx.journal
                 .append(&ExecutionJournalRecord::IntentTerminal {
                     client_id: order_req.client_id.to_owned(),
@@ -770,7 +643,7 @@ async fn execute_lighter_leg(
                     journal_ns: JournalNs(ctx.clock.now_unix_ns()),
                     positions: Some(ctx.engine.position_audit()),
                 })
-                .map_err(LegDispatchError::Uncertain)?;
+                .map_err(|e| lt_err(e, coi))?;
             Ok((filled, order_req.limit_price, Some(res.tx_hash), status_lbl))
         }
         Err(err) => {
@@ -782,7 +655,7 @@ async fn execute_lighter_leg(
                     Some(60_000),
                 );
             }
-            Err(LegDispatchError::Uncertain(err))
+            Err(lt_err(err, None))
         }
     }
 }
