@@ -786,6 +786,7 @@ fn build_portfolio_parity_fixture(
             ..FundingCarryExitConfig::default()
         }),
         funding_periods_per_day: 24.0,
+        funding_period_ms: None,
     });
 
     let mut cfg_b = base_cfg(window);
@@ -1125,6 +1126,7 @@ fn same_kernel_portfolio_exercises_hybrid_hedge_l2_clip_and_carry_exit() {
         hybrid_max_passive_wait_ms: 500,
         funding_carry_exit: Some(FundingCarryExitConfig::default()),
         funding_periods_per_day: 24.0,
+        funding_period_ms: None,
     });
     let manifest = PortfolioReplayManifest {
         entries: vec![PortfolioSymbolSpec {

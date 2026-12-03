@@ -515,6 +515,7 @@ fn ghost_wiring_track02_depth_clip_carry_exit_hybrid_and_portfolio_allocator() {
             ..FundingCarryExitConfig::default()
         }),
         funding_periods_per_day: 24.0,
+        funding_period_ms: None,
     });
     let rep_off = run_same_kernel_basis_replay(&off_cfg, &frames).unwrap();
     let rep_on = run_same_kernel_basis_replay(&on_cfg, &frames).unwrap();
@@ -522,6 +523,49 @@ fn ghost_wiring_track02_depth_clip_carry_exit_hybrid_and_portfolio_allocator() {
     assert!(rep_on.track02_depth_clipped_entries >= 1);
     assert!(rep_on.track02_carry_holds >= 1);
     assert!(rep_on.track02_carry_urgent_flattens >= 1);
+
+    // 1b. Hourly carry unit regression: +0.25 bps/hr = +6.0 bps/day (> 5.0 Hold) and -0.20 bps/hr = -4.8 bps/day (<= -3.0 Flatten).
+    let mut hr_cfg = on_cfg.clone();
+    hr_cfg.track02_extensions = Some(Track02ExtensionsConfig {
+        l2_depth_clip: None,
+        hybrid_hedge: None,
+        hybrid_max_passive_wait_ms: 200,
+        funding_carry_exit: Some(FundingCarryExitConfig {
+            min_carry_bps_per_day: 5.0,
+            convergence_complete_bps: 0.5,
+            adverse_carry_flatten_bps_per_day: -3.0,
+            max_hold_hours: 72.0,
+            hold_until_convergence_complete: false,
+        }),
+        funding_periods_per_day: 24.0,
+        funding_period_ms: Some(3_600_000),
+    });
+    let fc_hr_pos = Some(FundingClockSample {
+        next_settlement_ms: 10_000,
+        primary_funding_bps_per_period: 0.0,
+        hedge_funding_bps_per_period: 0.25,
+    });
+    let fc_hr_neg = Some(FundingClockSample {
+        next_settlement_ms: 10_000,
+        primary_funding_bps_per_period: 0.20,
+        hedge_funding_bps_per_period: 0.0,
+    });
+    let hr_frames = vec![
+        mk_f(
+            2_000, "99.98", "100.00", "2.0", "100.20", "100.22", "10.0", fc_hr_pos,
+        ),
+        mk_f(
+            4_000, "100.03", "100.05", "5.0", "100.01", "100.03", "5.0", fc_hr_pos,
+        ),
+        mk_f(
+            6_000, "100.03", "100.05", "5.0", "100.01", "100.03", "5.0", fc_hr_neg,
+        ),
+    ];
+    let rep_hr = run_same_kernel_basis_replay(&hr_cfg, &hr_frames).unwrap();
+    assert!(
+        rep_hr.track02_carry_holds >= 1 && rep_hr.track02_carry_urgent_flattens >= 1,
+        "hourly carry unit conversion failed: {rep_hr:?}"
+    );
 
     // 2. HybridHedgePlanner activates during bounded orphan unwind.
     let mut orphan_cfg = t2_base_cfg(win);
@@ -540,6 +584,7 @@ fn ghost_wiring_track02_depth_clip_carry_exit_hybrid_and_portfolio_allocator() {
         hybrid_max_passive_wait_ms: 200,
         funding_carry_exit: None,
         funding_periods_per_day: 24.0,
+        funding_period_ms: None,
     });
     let orphan_frames = vec![
         mk_f(
@@ -797,6 +842,7 @@ fn ghost_wiring_track03_lead_shield_lagrangian_and_jitter_alter_execution() {
             sweep_burst_window_ms: 500,
             min_sweep_burst_notional_usd: 500.0,
             min_sweep_burst_prints: 1,
+            ..LeadVenueCancelShieldConfig::default()
         }),
         strategy: strategy.clone(),
         ..Track03ArmShadowConfig::default()
@@ -879,7 +925,8 @@ fn ghost_wiring_track03_lead_shield_lagrangian_and_jitter_alter_execution() {
             max_symbol_pnl_share: None,
             concentration_penalty_gain: 10.0,
             concentration_min_portfolio_turnover_usd: 200.0,
-            concentration_quote_taper_floor: 0.40,
+            concentration_quote_taper_floor: Some(0.40),
+            ..LagrangianControllerConfig::default()
         }),
         strategy: strategy.clone(),
         ..Track03ArmShadowConfig::default()

@@ -26,7 +26,7 @@ use crate::strategy::queue_priority_mm::{
 };
 use crate::strategy::track03_shield::{
     DirectionalSweepTracker, LagrangianControllerConfig, LagrangianTurnoverController,
-    LeadVenueCancelShield, LeadVenueCancelShieldConfig, PendingCancelQueue,
+    LeadVenueCancelShield, LeadVenueCancelShieldConfig, PendingCancelQueue, RefWindowAnchor,
     deterministic_jitter_ms,
 };
 use anyhow::{Result, ensure};
@@ -2435,6 +2435,8 @@ struct Track03RefSlot {
     feed: VenueFeedTracker,
     last_sample: Option<(u64, f64, f64)>,
     scratch_idx: Option<usize>,
+    shield_anchor: RefWindowAnchor,
+    lead_sweep_tracker: DirectionalSweepTracker,
 }
 
 const TRACK03_MAX_RESTING: usize = 6;
@@ -2460,7 +2462,6 @@ struct Track03ArmRuntime {
     pending_cancels: PendingCancelQueue,
     cancel_in_flight_toxic_fills: u64,
     lead_shield: Option<LeadVenueCancelShield>,
-    last_shield_ref_mid: Option<f64>,
     lead_shield_cancels: u64,
     sweep_tracker: DirectionalSweepTracker,
     lagrangian: Option<LagrangianTurnoverController>,
@@ -3057,6 +3058,8 @@ impl Track03ShadowSession {
                     feed: VenueFeedTracker::new(exch_id),
                     last_sample: None,
                     scratch_idx: None,
+                    shield_anchor: RefWindowAnchor::new(),
+                    lead_sweep_tracker: DirectionalSweepTracker::new(),
                 })
                 .collect();
             arms.push(Track03ArmRuntime {
@@ -3083,7 +3086,6 @@ impl Track03ShadowSession {
                 pending_cancels: PendingCancelQueue::new(),
                 cancel_in_flight_toxic_fills: 0,
                 lead_shield: arm_cfg.lead_cancel_shield.map(LeadVenueCancelShield::new),
-                last_shield_ref_mid: None,
                 lead_shield_cancels: 0,
                 sweep_tracker: DirectionalSweepTracker::new(),
                 lagrangian: arm_cfg
@@ -3288,19 +3290,32 @@ impl Track03ShadowSession {
             });
         }
         if let Some(shield) = arm.lead_shield {
-            let cur_ref_mid = 0.5 * (ref_touch.bid + ref_touch.ask);
-            if let Some(prev_mid) = arm.last_shield_ref_mid {
+            let scfg = shield.cfg();
+            if let Some(anchor_obs) = slot.shield_anchor.observe(
+                now_ms,
+                ref_touch.bid,
+                ref_touch.ask,
+                ref_touch.bid_sz,
+                ref_touch.ask_sz,
+                &scfg,
+            ) {
                 let (tb, ta) = arm
                     .last_valid_target_touch
                     .map_or((0.0, 0.0), |t| (t.bid, t.ask));
-                let (drop_bid, rise_ask) = shield.check_guarded_sides(
-                    prev_mid,
-                    cur_ref_mid,
+                let (drop_bid, rise_ask) = shield.check_ref_anchor_sides(
+                    &anchor_obs,
                     tb,
                     ta,
                     now_ms,
+                    &slot.lead_sweep_tracker,
                     &arm.sweep_tracker,
                 );
+                if drop_bid {
+                    slot.shield_anchor.reset_side(true, anchor_obs.cur_mid);
+                }
+                if rise_ask {
+                    slot.shield_anchor.reset_side(false, anchor_obs.cur_mid);
+                }
                 if drop_bid || rise_ask {
                     arm.drain_pending_cancels(now_ms);
                     for pos in (0..arm.scratch_resting.len()).rev() {
@@ -3318,7 +3333,6 @@ impl Track03ShadowSession {
                     }
                 }
             }
-            arm.last_shield_ref_mid = Some(cur_ref_mid);
         }
         true
     }
@@ -3490,8 +3504,20 @@ impl Track03ShadowSession {
         let session_halted = self.halted;
         let dl_util = self.daily_loss.drawdown_budget_ratio(self.equity_usd());
 
-        let port_turnover: f64 = self.arms.iter().map(|a| a.maker_volume_usd).sum();
-        let port_pos_pnl: f64 = self.arms.iter().map(|a| a.total_pnl_usd().max(0.0)).sum();
+        let (mut port_turnover, mut port_pos_pnl, mut port_total_pnl, mut max_arm_pnl) =
+            (0.0_f64, 0.0_f64, 0.0_f64, f64::NEG_INFINITY);
+        for a in &self.arms {
+            let p = a.total_pnl_usd();
+            port_turnover += a.maker_volume_usd;
+            port_pos_pnl += p.max(0.0);
+            port_total_pnl += p;
+            max_arm_pnl = max_arm_pnl.max(p);
+        }
+        let max_arm_pnl = if max_arm_pnl.is_finite() {
+            max_arm_pnl
+        } else {
+            0.0
+        };
         let (
             placed,
             cancelled,
@@ -3519,13 +3545,16 @@ impl Track03ShadowSession {
                     if elapsed_ms >= 1_000 {
                         let rate_per_min = (maker_volume - start_maker_volume).max(0.0)
                             / ((elapsed_ms as f64 / 60_000.0).max(1e-6));
-                        ctrl.observe_arm_window(
+                        ctrl.observe_arm_window_ewma(
+                            elapsed_ms,
                             rate_per_min,
                             realized_loss,
                             maker_volume,
                             port_turnover,
                             arm_total_pnl,
                             port_pos_pnl,
+                            port_total_pnl,
+                            max_arm_pnl,
                         );
                         arm.lagrangian_last_window_ms = Some(now_ms);
                         arm.lagrangian_window_start_maker_volume_usd = maker_volume;

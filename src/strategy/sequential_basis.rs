@@ -54,8 +54,8 @@ use crate::strategy::oneleg::{
 use crate::strategy::slow_band::{CorporateActionGuard, SlowBandConfig, SlowBandTracker};
 use crate::strategy::tail_risk::{AdlDeltaBreakerConfig, TailRiskConfig};
 use crate::strategy::track02_allocator::{
-    DepthLevel, FundingCarryExitDecision, Track02ExtensionsConfig, cap_paired_clip_notional,
-    evaluate_track02_carry_exit,
+    BpsPerPeriod, DepthLevel, FundingCarryExitDecision, Track02ExtensionsConfig,
+    cap_paired_clip_notional, evaluate_track02_carry_exit,
 };
 use crate::strategy::venue_guards::{
     MultiOraclePolicy, VenueMarketMetadata, VenuePreflightPolicy, validate_venue_market_preflight,
@@ -2499,7 +2499,12 @@ impl SequentialBasisEngine {
                     });
                     let rem_bps = raw_mid_basis_bps.abs();
                     let held_ms = now_ms.saturating_sub(self.position_opened_ms.unwrap_or(now_ms));
-                    match evaluate_track02_carry_exit(&ext, carry_per_period, rem_bps, held_ms) {
+                    match evaluate_track02_carry_exit(
+                        &ext,
+                        BpsPerPeriod(carry_per_period),
+                        rem_bps,
+                        held_ms,
+                    ) {
                         Some(FundingCarryExitDecision::HoldForCarry) => {
                             self.counters.track02_carry_holds += 1;
                             self.reconcile_core_idle_after_skip();

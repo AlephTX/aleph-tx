@@ -4,7 +4,7 @@
 use super::*;
 use crate::strategy::sequential_basis::{SequentialLeg, SequentialState};
 use crate::strategy::track02_allocator::{
-    DepthLevel, EdgePerQuotaAllocator, FundingCarryExitDecision, PairOpportunity,
+    BpsPerPeriod, DepthLevel, EdgePerQuotaAllocator, FundingCarryExitDecision, PairOpportunity,
     Track02ExtensionsConfig, cap_paired_clip_notional, evaluate_track02_carry_exit,
 };
 
@@ -121,7 +121,7 @@ pub(super) fn apply_legacy_carry_exit(
         }
     });
     let held_ms = now_ms.saturating_sub(position_opened_ms.unwrap_or(now_ms));
-    match evaluate_track02_carry_exit(&ext, carry_per_period, rem_bps, held_ms) {
+    match evaluate_track02_carry_exit(&ext, BpsPerPeriod(carry_per_period), rem_bps, held_ms) {
         Some(FundingCarryExitDecision::HoldForCarry) => {
             *carry_holds += 1;
             None

@@ -48,6 +48,7 @@ fn dual_condition_shield_requires_half_spread_exceedance_and_directional_sweep()
         sweep_burst_window_ms: 500,
         min_sweep_burst_notional_usd: 1_000.0,
         min_sweep_burst_prints: 1,
+        ..LeadVenueCancelShieldConfig::default()
     });
     let mut tracker = DirectionalSweepTracker::new();
 
@@ -77,7 +78,8 @@ fn lagrangian_concentration_cap_widens_and_tapers_overweight_arm_only() {
         max_symbol_pnl_share: Some(0.40),
         concentration_penalty_gain: 8.0,
         concentration_min_portfolio_turnover_usd: 5_000.0,
-        concentration_quote_taper_floor: 0.30,
+        concentration_quote_taper_floor: Some(0.30),
+        ..LagrangianControllerConfig::default()
     });
     // Below minimum portfolio turnover: no concentration taper yet.
     ctrl.observe_window_with_concentration(1_000.0, 0.0, 0.90, 0.90, 2_000.0);
@@ -108,7 +110,13 @@ fn legacy_shield_and_lagrangian_configs_deserialize_with_defaults() {
     .unwrap();
     assert!(lag_cfg.max_symbol_turnover_share.is_none());
     assert!(lag_cfg.max_symbol_pnl_share.is_none());
-    assert_eq!(lag_cfg.concentration_quote_taper_floor, 1.0);
+    assert_eq!(lag_cfg.concentration_quote_taper_floor, None);
+    assert_eq!(lag_cfg.effective_concentration_taper_floor(), 1.0);
+    let lag_with_cap = LagrangianControllerConfig {
+        max_symbol_pnl_share: Some(0.45),
+        ..lag_cfg
+    };
+    assert_eq!(lag_with_cap.effective_concentration_taper_floor(), 0.25);
 }
 
 #[test]
@@ -230,7 +238,10 @@ fn track03_report_retains_lagrangian_peak_after_pacing_relaxes() {
         session.report()
     };
     let during_pacing = report_at(2_010);
-    let after_pacing = report_at(3_010);
+    let mut after_pacing = during_pacing.clone();
+    for step in 1_u64..=8 {
+        after_pacing = report_at(2_010 + step * 30_000);
+    }
     assert!(during_pacing.lagrangian_max_lambda > 0.0);
     assert_eq!(after_pacing.lagrangian_max_lambda, 0.0);
     let json = serde_json::to_value(after_pacing).unwrap();
@@ -325,4 +336,170 @@ fn track03_shadow_cancel_delay_models_in_flight_toxic_fill() {
         "expected at least one cancel-in-flight toxic fill when cancel_delay_ms=50, got {:?}",
         delayed_report.cancel_in_flight_toxic_fills
     );
+}
+
+#[test]
+fn multi_ref_static_basis_produces_zero_ping_pong_and_sliced_drop_fires() {
+    let mut cfg = t3_session(0, None).config().clone();
+    cfg.arms[0].ref_exchange_ids = vec![7, 10];
+    cfg.arms[0].lead_cancel_shield = Some(LeadVenueCancelShieldConfig {
+        adverse_move_bps: 1.5,
+        anchor_window_ms: 250,
+        require_lead_book_collapse: true,
+        ..LeadVenueCancelShieldConfig::default()
+    });
+    cfg.arms[0].strategy.lead_cancel_threshold_bps = 50.0;
+    let mut sess = Track03ShadowSession::new(cfg, 20_500).unwrap();
+
+    let t0 = 10_000;
+    let _ = sess.on_target_bbo(
+        1006,
+        t0,
+        Track03Touch {
+            bid: 99.95,
+            ask: 100.05,
+            bid_sz: 50.0,
+            ask_sz: 50.0,
+            recv_ms: t0,
+        },
+        20_500,
+    );
+    // Alternate between Arcus (7, mid=100.00) and TradeXYZ (10, mid=100.05 = +5bp basis).
+    for i in 0..8_u64 {
+        let ts7 = t0 + i * 100;
+        let _ = sess.on_reference_touch(
+            1006,
+            7,
+            ts7,
+            Track03Touch {
+                bid: 99.99,
+                ask: 100.01,
+                bid_sz: 10.0,
+                ask_sz: 10.0,
+                recv_ms: ts7,
+            },
+        );
+        let ts10 = ts7 + 50;
+        let _ = sess.on_reference_touch(
+            1006,
+            10,
+            ts10,
+            Track03Touch {
+                bid: 100.04,
+                ask: 100.06,
+                bid_sz: 10.0,
+                ask_sz: 10.0,
+                recv_ms: ts10,
+            },
+        );
+    }
+    assert_eq!(
+        sess.report().lead_shield_cancels,
+        0,
+        "static cross-venue basis must produce 0 ping-pong cancels"
+    );
+
+    // Sliced multi-tick drop on venue 7 (-0.8bp x 3 over 150ms) triggers bid cancel via 250ms anchor!
+    for (dt, b, a) in [
+        (50_u64, 99.982, 100.002),
+        (100, 99.974, 99.994),
+        (150, 99.966, 99.986),
+    ] {
+        let _ = sess.on_reference_touch(
+            1006,
+            7,
+            t0 + 800 + dt,
+            Track03Touch {
+                bid: b,
+                ask: a,
+                bid_sz: 10.0,
+                ask_sz: 10.0,
+                recv_ms: t0 + 800 + dt,
+            },
+        );
+    }
+    assert!(
+        sess.report().lead_shield_cancels >= 1,
+        "multi-tick sliced drop on lead venue must trigger rolling-anchor shield cancel"
+    );
+}
+
+#[test]
+fn sweep_tracker_buckets_prevent_dust_eviction_and_l1_collapse_fires_at_t0() {
+    let mut tracker = DirectionalSweepTracker::new();
+    tracker.record(1_000, false, 10_000.0);
+    for i in 1..=40_u64 {
+        tracker.record(1_000 + i * 5, false, 1.0);
+    }
+    let (usd, cnt) = tracker.burst_stats(1_250, 500, true);
+    assert!(
+        usd >= 10_040.0,
+        "dust prints must not evict $10k sweep: {usd}"
+    );
+    assert_eq!(cnt, 41);
+
+    let mut anchor = RefWindowAnchor::new();
+    let shield = LeadVenueCancelShield::new(LeadVenueCancelShieldConfig {
+        adverse_move_bps: 1.5,
+        require_exceed_target_half_spread: true,
+        require_lead_book_collapse: true,
+        lead_l1_collapse_ratio: 0.40,
+        ..LeadVenueCancelShieldConfig::default()
+    });
+    let empty = DirectionalSweepTracker::new();
+    let obs0 = anchor
+        .observe(1_000, 99.99, 100.01, 100.0, 100.0, &shield.cfg())
+        .unwrap();
+    assert_eq!(
+        shield.check_ref_anchor_sides(&obs0, 99.98, 100.02, 1_000, &empty, &empty),
+        (false, false)
+    );
+    // Lead venue sweep-through (cur_ask 99.96 <= prev_bid 99.99) triggers bid cancel at t=0 with 0 prints!
+    let obs1 = anchor
+        .observe(1_020, 99.94, 99.96, 100.0, 100.0, &shield.cfg())
+        .unwrap();
+    assert!(obs1.bid_l1_collapsed);
+    assert_eq!(
+        shield.check_ref_anchor_sides(&obs1, 99.98, 100.02, 1_020, &empty, &empty),
+        (true, false)
+    );
+}
+
+#[test]
+fn decoupled_concentration_and_ex_self_drag_guard_do_not_cancel_on_profitable_sparse_arm() {
+    let mut meta = LagrangianTurnoverController::new(LagrangianControllerConfig {
+        target_turnover_usd_per_min: 100_000.0,
+        loss_budget_usd: 1_000.0,
+        step_size: 0.5,
+        max_lambda: 6.0,
+        loss_penalty_gain: 2.0,
+        max_symbol_pnl_share: Some(0.45),
+        concentration_penalty_gain: 4.0,
+        concentration_min_portfolio_turnover_usd: 5_000.0,
+        concentration_quote_taper_floor: None, // auto-resolves to 0.25
+        enable_losing_arm_drag_guard: true,
+        ..LagrangianControllerConfig::default()
+    });
+    // Profitable META with zero fills in this second (inst_rate=0 -> lambda gradient=-2.0) and 60% PnL share.
+    meta.observe_arm_window_ewma(1_000, 0.0, 0.0, 6_000.0, 10_000.0, 60.0, 100.0, 50.0, 60.0);
+    assert!(meta.conc_spread_bps() > 0.0);
+    assert!(meta.spread_adjustment_bps() > 0.0);
+    assert!(
+        meta.quote_size_scale() < 1.0 && meta.quote_size_scale() >= 0.25,
+        "default taper floor 0.25 must engage without explicit floor config: {}",
+        meta.quote_size_scale()
+    );
+
+    // Losing AAPL arm while portfolio Ex-Top1 <= 0 triggers Ex-Self drag widening & taper.
+    let mut aapl = LagrangianTurnoverController::new(LagrangianControllerConfig {
+        max_symbol_pnl_share: Some(0.45),
+        enable_losing_arm_drag_guard: true,
+        losing_arm_drag_gain: 2.0,
+        ..LagrangianControllerConfig::default()
+    });
+    aapl.observe_arm_window_ewma(
+        1_000, 1_000.0, 2.0, 2_000.0, 10_000.0, -2.0, 10.0, 8.0, 10.0,
+    );
+    assert!(aapl.drag_spread_bps() > 0.0);
+    assert!(aapl.quote_size_scale() < 1.0);
 }

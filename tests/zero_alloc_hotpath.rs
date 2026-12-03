@@ -13,8 +13,8 @@ use aleph_tx::strategy::quant_alpha_v2::{
     MonotonicToxicityClassifier, ToxicityFeatures, VolNormalizedSignal, VolNormalizerConfig,
 };
 use aleph_tx::strategy::track03_shield::{
-    LagrangianControllerConfig, LagrangianTurnoverController, LeadVenueCancelShield,
-    LeadVenueCancelShieldConfig,
+    DirectionalSweepTracker, LagrangianControllerConfig, LagrangianTurnoverController,
+    LeadVenueCancelShield, LeadVenueCancelShieldConfig, RefWindowAnchor,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -122,12 +122,15 @@ fn build_hotpath_shm_buffer() -> Box<[Align64]> {
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn run_hotpath_step(
     iter: usize,
     reader: &mut ShmReader,
     vol_sig: &mut VolNormalizedSignal,
     tox_clf: &MonotonicToxicityClassifier,
     cancel_shield: &LeadVenueCancelShield,
+    ref_anchor: &mut RefWindowAnchor,
+    sweep_tracker: &mut DirectionalSweepTracker,
     turnover_ctrl: &mut LagrangianTurnoverController,
     latency_hist: &LatencyHistogram6,
 ) {
@@ -145,10 +148,40 @@ fn run_hotpath_step(
         flow_toxicity: 0.30,
     });
 
+    let now_ms = 1_700_000_000_000_u64 + (iter as u64) * 5;
     let cur_mid = bbo.bid_price - ((iter % 5) as f64 * 2.0);
     let cancel_bid = cancel_shield.should_cancel_bid(bbo.bid_price, cur_mid);
+    sweep_tracker.record(now_ms, iter.is_multiple_of(2), 250.0);
+    let anchor_obs = ref_anchor.observe(
+        now_ms,
+        cur_mid - 0.5,
+        cur_mid + 0.5,
+        bbo.bid_size,
+        bbo.ask_size,
+        &cancel_shield.cfg(),
+    );
+    let anchor_sides = anchor_obs.map(|obs| {
+        cancel_shield.check_ref_anchor_sides(
+            &obs,
+            bbo.bid_price,
+            bbo.ask_price,
+            now_ms,
+            sweep_tracker,
+            sweep_tracker,
+        )
+    });
 
-    turnover_ctrl.observe_window(11_500.0 + (iter % 10) as f64 * 100.0, 12.5);
+    turnover_ctrl.observe_arm_window_ewma(
+        1_000,
+        11_500.0 + (iter % 10) as f64 * 100.0,
+        12.5,
+        5_000.0,
+        10_000.0,
+        40.0,
+        80.0,
+        60.0,
+        40.0,
+    );
 
     let base_ns = 100_000_u64 + ((iter as u64 % 50) * 1_000);
     let mut trace = LatencyTrace::new();
@@ -168,6 +201,7 @@ fn run_hotpath_step(
         z,
         tox,
         cancel_bid,
+        anchor_sides,
         turnover_ctrl.spread_adjustment_bps(),
         trace.local_decision_to_ack_ns(),
     ));
@@ -193,6 +227,8 @@ fn hotpath_steady_state_is_zero_alloc_on_current_thread() {
     let mut vol_sig = VolNormalizedSignal::new(VolNormalizerConfig::default());
     let tox_clf = MonotonicToxicityClassifier::default();
     let cancel_shield = LeadVenueCancelShield::new(LeadVenueCancelShieldConfig::default());
+    let mut ref_anchor = RefWindowAnchor::new();
+    let mut sweep_tracker = DirectionalSweepTracker::new();
     let mut turnover_ctrl =
         LagrangianTurnoverController::new(LagrangianControllerConfig::default());
 
@@ -206,6 +242,8 @@ fn hotpath_steady_state_is_zero_alloc_on_current_thread() {
         &mut vol_sig,
         &tox_clf,
         &cancel_shield,
+        &mut ref_anchor,
+        &mut sweep_tracker,
         &mut turnover_ctrl,
         &warmup_hist,
     );
@@ -223,6 +261,8 @@ fn hotpath_steady_state_is_zero_alloc_on_current_thread() {
             &mut vol_sig,
             &tox_clf,
             &cancel_shield,
+            &mut ref_anchor,
+            &mut sweep_tracker,
             &mut turnover_ctrl,
             &latency_hist,
         );

@@ -350,6 +350,24 @@ impl HybridHedgePlanner {
     }
 }
 
+/// Compile-time unit newtype for funding carry expressed in **bps per settlement period**.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BpsPerPeriod(pub f64);
+
+/// Compile-time unit newtype for funding carry expressed in **bps per day**.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BpsPerDay(pub f64);
+
+impl BpsPerPeriod {
+    /// Convert per-period funding carry (`bps/period`) into daily carry (`bps/day`).
+    #[must_use]
+    pub fn to_per_day(self, periods_per_day: f64) -> BpsPerDay {
+        BpsPerDay(self.0 * periods_per_day)
+    }
+}
+
 /// Exit state returned when arbitrating funding carry vs basis convergence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FundingCarryExitDecision {
@@ -397,6 +415,23 @@ impl Default for FundingCarryExitConfig {
 
 impl FundingCarryExitDecision {
     /// Evaluate whether an open Track 02 basis position should hold for carry, unwind passively,
+    /// or flatten urgently using compile-time `BpsPerDay` carry units.
+    #[must_use]
+    pub fn evaluate_typed(
+        cfg: FundingCarryExitConfig,
+        net_funding_carry: BpsPerDay,
+        remaining_convergence_bps: f64,
+        held_hours: f64,
+    ) -> Self {
+        Self::evaluate(
+            cfg,
+            net_funding_carry.0,
+            remaining_convergence_bps,
+            held_hours,
+        )
+    }
+
+    /// Evaluate whether an open Track 02 basis position should hold for carry, unwind passively,
     /// or flatten urgently. Non-finite inputs fail conservatively to `PassiveUnwind` / `UrgentFlatten`.
     #[must_use]
     pub fn evaluate(
@@ -438,6 +473,10 @@ pub struct Track02ExtensionsConfig {
     pub hybrid_max_passive_wait_ms: u64,
     pub funding_carry_exit: Option<FundingCarryExitConfig>,
     pub funding_periods_per_day: f64,
+    /// Optional settlement cadence in milliseconds (e.g. `3_600_000` for 1h, `28_800_000` for 8h).
+    /// Overrides `funding_periods_per_day` when set and positive.
+    #[serde(default)]
+    pub funding_period_ms: Option<u64>,
 }
 
 impl Default for Track02ExtensionsConfig {
@@ -448,6 +487,24 @@ impl Default for Track02ExtensionsConfig {
             hybrid_max_passive_wait_ms: 500,
             funding_carry_exit: None,
             funding_periods_per_day: 24.0,
+            funding_period_ms: None,
+        }
+    }
+}
+
+impl Track02ExtensionsConfig {
+    /// Resolve funding cadence into settlement periods per 24h day.
+    #[must_use]
+    pub fn effective_funding_periods_per_day(&self) -> f64 {
+        if let Some(ms) = self.funding_period_ms
+            && ms > 0
+        {
+            return 86_400_000.0 / (ms as f64);
+        }
+        if self.funding_periods_per_day.is_finite() && self.funding_periods_per_day > 0.0 {
+            self.funding_periods_per_day
+        } else {
+            24.0
         }
     }
 }
@@ -466,23 +523,19 @@ pub fn cap_paired_clip_notional(
         .min(sizer.cap_clip_notional(desired_notional_usd, leg2_levels))
 }
 
-/// Evaluate [`FundingCarryExitDecision`] for an open Track 02 pair using period carry and holding age.
+/// Evaluate [`FundingCarryExitDecision`] for an open Track 02 pair using period carry (`BpsPerPeriod`) and holding age.
 #[must_use]
 pub fn evaluate_track02_carry_exit(
     ext: &Track02ExtensionsConfig,
-    carry_bps_per_period: f64,
+    carry_bps_per_period: BpsPerPeriod,
     remaining_convergence_bps: f64,
     held_ms: u64,
 ) -> Option<FundingCarryExitDecision> {
     let carry_cfg = ext.funding_carry_exit?;
-    let periods = if ext.funding_periods_per_day.is_finite() && ext.funding_periods_per_day > 0.0 {
-        ext.funding_periods_per_day
-    } else {
-        24.0
-    };
-    Some(FundingCarryExitDecision::evaluate(
+    let carry_per_day = carry_bps_per_period.to_per_day(ext.effective_funding_periods_per_day());
+    Some(FundingCarryExitDecision::evaluate_typed(
         carry_cfg,
-        carry_bps_per_period * periods,
+        carry_per_day,
         remaining_convergence_bps,
         held_ms as f64 / 3_600_000.0,
     ))
@@ -649,6 +702,45 @@ mod tests {
         assert_eq!(
             FundingCarryExitDecision::evaluate(decoupled, 3.0, 2.0, 1.0),
             FundingCarryExitDecision::HoldForCarry
+        );
+    }
+
+    #[test]
+    fn carry_exit_hourly_period_converts_to_daily_hold_and_flatten() {
+        let ext_1h = Track02ExtensionsConfig {
+            funding_carry_exit: Some(FundingCarryExitConfig {
+                min_carry_bps_per_day: 5.0,
+                convergence_complete_bps: 0.4,
+                adverse_carry_flatten_bps_per_day: -3.0,
+                max_hold_hours: 72.0,
+                hold_until_convergence_complete: false,
+            }),
+            funding_periods_per_day: 24.0,
+            ..Track02ExtensionsConfig::default()
+        };
+        // +0.25 bps/hr * 24 = +6.0 bps/day >= 5.0 -> HoldForCarry
+        assert_eq!(
+            evaluate_track02_carry_exit(&ext_1h, BpsPerPeriod(0.25), 0.1, 3_600_000),
+            Some(FundingCarryExitDecision::HoldForCarry)
+        );
+        // -0.20 bps/hr * 24 = -4.8 bps/day <= -3.0 -> UrgentFlatten
+        assert_eq!(
+            evaluate_track02_carry_exit(&ext_1h, BpsPerPeriod(-0.20), 0.1, 3_600_000),
+            Some(FundingCarryExitDecision::UrgentFlatten)
+        );
+        // 8h settlement (28_800_000 ms => 3 periods/day): +0.25 bps/8h = +0.75 bps/day -> PassiveUnwind;
+        // +2.0 bps/8h = +6.0 bps/day -> HoldForCarry.
+        let ext_8h = Track02ExtensionsConfig {
+            funding_period_ms: Some(28_800_000),
+            ..ext_1h
+        };
+        assert_eq!(
+            evaluate_track02_carry_exit(&ext_8h, BpsPerPeriod(0.25), 0.1, 3_600_000),
+            Some(FundingCarryExitDecision::PassiveUnwind)
+        );
+        assert_eq!(
+            evaluate_track02_carry_exit(&ext_8h, BpsPerPeriod(2.0), 0.1, 3_600_000),
+            Some(FundingCarryExitDecision::HoldForCarry)
         );
     }
 }
