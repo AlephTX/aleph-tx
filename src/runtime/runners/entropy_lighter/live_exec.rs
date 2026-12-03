@@ -1,18 +1,18 @@
-#[cfg(test)]
-pub(crate) use super::reconcile::verify_shutdown_venue_state;
 use super::reconcile::{
     LegDispatchError, TrackedReservation, disarm_and_cancel_venues, handle_entropy_statuses,
-    settle_dispatched_leg_outcome, tracked_meta, verify_and_settle_shutdown_venues,
+    settle_dispatched_leg_outcome, tracked_meta,
 };
-use super::reconcile_watermark::{VenuePositionWatermarkGuard, reconcile_lighter_order_detail};
+use super::reconcile_watermark::{
+    VenuePositionWatermarkGuard, reconcile_lighter_order_with_budget,
+};
+#[cfg(test)]
+pub(crate) use super::shutdown::verify_shutdown_venue_state;
 use super::venues::{LiveHandles, fetch_live_books};
 use super::{FlattenOutcome, ShmBookFeed};
 use crate::exchange::{
     OrderParams as LighterOrderParams, OrderType as LighterOrderType, Side as LighterSide,
 };
-use crate::exchanges::hyperliquid::{
-    OrderAction, OrderWire, PerpMarket as HlPerpMarket, PerpOrder, TimeInForce as HlTif,
-};
+use crate::exchanges::hyperliquid::{OrderAction, OrderWire, PerpOrder, TimeInForce as HlTif};
 use crate::exchanges::lighter::trading::LighterTrading;
 use crate::exchanges::lighter::trading::pre_send::PlaceOrderPreSendError;
 use crate::execution::journal::{ExecutionJournal, ExecutionJournalRecord};
@@ -58,6 +58,30 @@ pub(crate) struct LiveLegOrder<'a> {
     pub(crate) intent_kind: ExecutionIntentKind,
     pub(crate) time_in_force: OmsTimeInForce,
     pub(crate) now_ms: u64,
+}
+
+pub(crate) async fn fetch_live_books_for_shutdown(
+    shm_feed: &mut Option<ShmBookFeed>,
+    handles: &LiveHandles,
+    cfg: &EntropyLighterConfig,
+    now_ms: u64,
+    clock: &SystemClock,
+) -> Result<(NormalizedLegBook, NormalizedLegBook)> {
+    fetch_live_books(shm_feed, handles, cfg, now_ms, clock).await
+}
+
+pub(crate) fn passive_wait_budget_for_order(
+    ctx: &LiveExecCtx<'_>,
+    order_req: &LiveLegOrder<'_>,
+) -> Option<std::time::Duration> {
+    (order_req.time_in_force == OmsTimeInForce::Alo).then(|| {
+        let wait_ms = ctx
+            .handles
+            .cfg
+            .track02_extensions
+            .map_or(0, |ext| ext.hybrid_max_passive_wait_ms);
+        std::time::Duration::from_millis(wait_ms)
+    })
 }
 
 pub(crate) fn portfolio_slot_id(cfg: &EntropyLighterConfig) -> String {
@@ -318,52 +342,6 @@ pub(crate) fn init_verified_portfolio_slot(
     );
     ledger.sync_slot_gross(slot_id, 0.0, 0.0, now_ms)?;
     Ok(())
-}
-
-pub(crate) async fn shutdown_flatten_if_needed(
-    shm_feed: &mut Option<ShmBookFeed>,
-    ctx: &mut LiveExecCtx<'_>,
-    cfg: &EntropyLighterConfig,
-    portfolio: Option<&(SharedPortfolioGrossLedger, String, f64)>,
-    cached_hl_market: &HlPerpMarket,
-    now_ms: u64,
-) -> FlattenOutcome {
-    let flat_tol = Decimal::new(1, 4);
-    let non_flat =
-        ctx.engine.inv_entropy().abs() > flat_tol || ctx.engine.inv_lighter().abs() > flat_tol;
-    let mut outcome = if non_flat {
-        match fetch_live_books(shm_feed, ctx.handles, cfg, now_ms, ctx.clock).await {
-            Ok((eb, lb)) => cancel_and_flatten_live(ctx, cfg, &eb, &lb, now_ms).await,
-            Err(err) => {
-                tracing::error!(error = %err, "book fetch failed during shutdown/kill-switch flatten");
-                let cancel_errors =
-                    disarm_and_cancel_venues(ctx.handles, ctx.lighter_trading).await;
-                FlattenOutcome {
-                    cancel_errors,
-                    flatten_errors: 1,
-                    residual_non_flat: true,
-                    ..FlattenOutcome::default()
-                }
-            }
-        }
-    } else {
-        let cancel_errors = disarm_and_cancel_venues(ctx.handles, ctx.lighter_trading).await;
-        FlattenOutcome {
-            cancel_errors,
-            ..FlattenOutcome::default()
-        }
-    };
-
-    let verify_ms = verify_and_settle_shutdown_venues(ctx, cfg, &mut outcome, now_ms).await;
-
-    if outcome.venue_verify_errors == 0
-        && outcome.unresolved_venue_open_orders == 0
-        && ctx.active_reservations.is_empty()
-    {
-        let ref_px = cached_hl_market.oracle_price.to_f64().unwrap_or(0.0);
-        sync_portfolio_ledger(portfolio, ctx.engine, ref_px, verify_ms);
-    }
-    outcome
 }
 
 pub(crate) async fn execute_live_leg(
@@ -644,13 +622,15 @@ async fn execute_lighter_leg(
                     status: Some(format!("submitted:coi={}", res.client_order_index)),
                 })
                 .map_err(|e| lt_err(e, coi, order_req.qty, order_req.limit_price))?;
-            let confirmed = reconcile_lighter_order_detail(
+            let passive_budget = passive_wait_budget_for_order(ctx, order_req);
+            let confirmed = reconcile_lighter_order_with_budget(
                 ctx.lighter_trading,
                 order_req.client_id,
                 res.client_order_index,
                 order_req.is_buy,
                 before_ev.position,
                 order_req.qty,
+                passive_budget,
             )
             .await
             .map_err(|e| lt_err(e, coi, order_req.qty, order_req.limit_price))?;

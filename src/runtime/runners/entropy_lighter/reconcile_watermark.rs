@@ -5,6 +5,8 @@ use crate::exchanges::lighter::trading::{LighterTrading, OrderDetail, PositionEv
 use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
 
+use std::time::{Duration, Instant};
+
 const RECONCILE_MAX_ATTEMPTS: usize = 6;
 const RECONCILE_BASE_MS: u64 = 100;
 
@@ -103,6 +105,7 @@ pub(crate) fn verify_lighter_order_terminal_detail(
     }))
 }
 
+#[cfg(test)]
 pub(crate) async fn reconcile_lighter_order_detail(
     lighter_trading: &LighterTrading,
     client_id: &str,
@@ -111,60 +114,230 @@ pub(crate) async fn reconcile_lighter_order_detail(
     before_pos: Decimal,
     order_qty: Decimal,
 ) -> Result<LighterTerminalConfirmation> {
+    reconcile_lighter_order_with_budget(
+        lighter_trading,
+        client_id,
+        client_order_index,
+        is_buy,
+        before_pos,
+        order_qty,
+        None,
+    )
+    .await
+}
+
+/// Reconcile a submitted Lighter order with optional passive (`PostOnly` / `Alo`)
+/// wait budget. When a passive budget is configured and expires while the order
+/// remains live, cancels that exact order by its `order_index` (resolved via
+/// `client_order_index`) and confirms terminal state + position watermark
+/// before returning any filled/partial quantity.
+pub(crate) async fn reconcile_lighter_order_with_budget(
+    lighter_trading: &LighterTrading,
+    client_id: &str,
+    client_order_index: i64,
+    is_buy: bool,
+    before_pos: Decimal,
+    order_qty: Decimal,
+    passive_wait_budget: Option<Duration>,
+) -> Result<LighterTerminalConfirmation> {
     ensure!(
         client_order_index > 0,
         "Lighter order {client_id} has invalid client_order_index {client_order_index}"
     );
-    for attempt in 0..RECONCILE_MAX_ATTEMPTS {
-        let round: Result<Option<LighterTerminalConfirmation>> = async {
-            let active_orders = lighter_trading.get_active_orders().await?;
-            if active_orders
-                .iter()
-                .any(|o| o.client_order_index == client_order_index)
-            {
-                return Ok(None);
+    let mut pending_order_index: Option<i64> = None;
+    if let Some(budget) = passive_wait_budget {
+        let wait_started = Instant::now();
+        loop {
+            let round: Result<Option<LighterTerminalConfirmation>> = async {
+                let active_orders = lighter_trading.get_active_orders().await?;
+                if let Some(ord) = active_orders
+                    .iter()
+                    .find(|o| o.client_order_index == client_order_index)
+                {
+                    pending_order_index = Some(ord.order_index);
+                    return Ok(None);
+                }
+                pending_order_index = None;
+                let history = lighter_trading
+                    .account_orders_by_client_ids(&[client_order_index])
+                    .await?;
+                let after_ev = lighter_trading.position_evidence().await?;
+                verify_lighter_order_terminal_detail(
+                    client_order_index,
+                    is_buy,
+                    before_pos,
+                    order_qty,
+                    &active_orders,
+                    &history,
+                    &after_ev,
+                )
             }
-            let history = lighter_trading
-                .account_orders_by_client_ids(&[client_order_index])
-                .await?;
-            let after_ev = lighter_trading.position_evidence().await?;
-            verify_lighter_order_terminal_detail(
-                client_order_index,
-                is_buy,
-                before_pos,
-                order_qty,
-                &active_orders,
-                &history,
-                &after_ev,
-            )
+            .await;
+            match round {
+                Ok(Some(confirmed)) => return Ok(confirmed),
+                Ok(None) => {}
+                Err(err)
+                    if err
+                        .downcast_ref::<crate::exchanges::lighter::trading::recovery::OrderContradiction>()
+                        .is_some() =>
+                {
+                    return Err(err);
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        client_id,
+                        client_order_index,
+                        "transient Lighter error during passive wait; retrying within budget"
+                    );
+                }
+            }
+            let elapsed = wait_started.elapsed();
+            if elapsed < budget {
+                let step = (budget - elapsed).min(Duration::from_millis(RECONCILE_BASE_MS));
+                tokio::time::sleep(step).await;
+                continue;
+            }
+            break;
         }
-        .await;
-        match round {
-            Ok(Some(confirmed)) => return Ok(confirmed),
-            Ok(None) => {}
+    }
+
+    let mut cancel_attempted_for: Option<i64> = None;
+    let mut last_cancel_err: Option<anyhow::Error> = None;
+    if let Some(oid) = pending_order_index {
+        cancel_attempted_for = Some(oid);
+        if let Err(err) = lighter_trading.cancel_order(oid).await {
+            tracing::warn!(
+                error = %err,
+                client_id,
+                client_order_index,
+                order_index = oid,
+                "passive Lighter budget-expiry cancel returned error; verifying terminal + watermark evidence"
+            );
+            last_cancel_err = Some(err);
+        }
+    }
+
+    for attempt in 0..RECONCILE_MAX_ATTEMPTS {
+        let active_orders = match lighter_trading.get_active_orders().await {
+            Ok(orders) => orders,
             Err(err) if attempt + 1 >= RECONCILE_MAX_ATTEMPTS => {
                 return Err(err).context(format!(
                     "Lighter terminal + watermark reconcile failed for {client_id} (coi={client_order_index})"
                 ));
             }
-            Err(err) => {
-                if err
-                    .downcast_ref::<crate::exchanges::lighter::trading::recovery::OrderContradiction>()
-                    .is_some()
+            Err(_) => {
+                let shift = u32::try_from(attempt.min(5)).unwrap_or(5);
+                tokio::time::sleep(Duration::from_millis(
+                    RECONCILE_BASE_MS.saturating_mul(1_u64 << shift),
+                ))
+                .await;
+                continue;
+            }
+        };
+        if let Some(ord) = active_orders
+            .iter()
+            .find(|o| o.client_order_index == client_order_index)
+        {
+            if passive_wait_budget.is_some()
+                && (cancel_attempted_for != Some(ord.order_index) || last_cancel_err.is_some())
+            {
+                cancel_attempted_for = Some(ord.order_index);
+                last_cancel_err = lighter_trading.cancel_order(ord.order_index).await.err();
+            }
+        } else {
+            let round: Result<Option<LighterTerminalConfirmation>> = async {
+                let history = lighter_trading
+                    .account_orders_by_client_ids(&[client_order_index])
+                    .await?;
+                let after_ev = lighter_trading.position_evidence().await?;
+                verify_lighter_order_terminal_detail(
+                    client_order_index,
+                    is_buy,
+                    before_pos,
+                    order_qty,
+                    &active_orders,
+                    &history,
+                    &after_ev,
+                )
+            }
+            .await;
+            match round {
+                Ok(Some(confirmed)) => return Ok(confirmed),
+                Ok(None) => {}
+                Err(err)
+                    if err
+                        .downcast_ref::<crate::exchanges::lighter::trading::recovery::OrderContradiction>()
+                        .is_some() =>
                 {
                     return Err(err);
                 }
+                Err(err) if attempt + 1 >= RECONCILE_MAX_ATTEMPTS => {
+                    return Err(err).context(format!(
+                        "Lighter terminal + watermark reconcile failed for {client_id} (coi={client_order_index})"
+                    ));
+                }
+                Err(_) => {}
             }
         }
         if attempt + 1 < RECONCILE_MAX_ATTEMPTS {
             let shift = u32::try_from(attempt.min(5)).unwrap_or(5);
             let delay_ms = RECONCILE_BASE_MS.saturating_mul(1_u64 << shift);
-            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
     }
-    bail!(
-        "Lighter order {client_id} (coi={client_order_index}) remained open or lacked authoritative terminal history + position watermark confirmation"
-    )
+    match last_cancel_err {
+        Some(ce) => bail!(
+            "Lighter order {client_id} (coi={client_order_index}) remained open or unconfirmed after cancel error ({ce})"
+        ),
+        None => bail!(
+            "Lighter order {client_id} (coi={client_order_index}) remained open or lacked authoritative terminal history + position watermark confirmation"
+        ),
+    }
+}
+
+pub(crate) async fn wait_hl_resting_within_budget(
+    handles: &super::venues::LiveHandles,
+    identity: &crate::live_hedge::IocIdentity<'_>,
+    resting_oid: u64,
+    before_pos: Decimal,
+    budget: Duration,
+) -> Result<Option<Decimal>> {
+    if budget.is_zero() {
+        return Ok(None);
+    }
+    let wait_started = Instant::now();
+    loop {
+        if let Ok((lookup, open_orders, dex_state)) = tokio::try_join!(
+            handles
+                .hl_info
+                .order_by_client_id(&handles.hl_account, identity.cloid),
+            handles
+                .hl_info
+                .open_orders_for_dex(&handles.hl_account, &handles.cfg.hl_dex),
+            handles
+                .hl_info
+                .account_state_for_dex(&handles.hl_account, &handles.cfg.hl_dex),
+        ) && let Some(confirmed) =
+            super::reconcile::verify_hl_resting_cancel_terminal_with_watermark(
+                identity,
+                Some(resting_oid),
+                before_pos,
+                &lookup,
+                &open_orders,
+                &dex_state,
+                &handles.hl_market.asset.name,
+            )?
+        {
+            return Ok(Some(confirmed));
+        }
+        let elapsed = wait_started.elapsed();
+        if elapsed >= budget {
+            return Ok(None);
+        }
+        let step = (budget - elapsed).min(Duration::from_millis(RECONCILE_BASE_MS));
+        tokio::time::sleep(step).await;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -96,52 +96,6 @@ pub(crate) async fn disarm_and_cancel_venues(
     cancel_errors
 }
 
-pub(crate) fn verify_shutdown_venue_state(
-    hl_open_res: Result<usize>,
-    lt_open_res: Result<usize>,
-    hl_pos_res: Result<Decimal>,
-    lt_pos_res: Result<Decimal>,
-    outcome: &mut FlattenOutcome,
-) -> Option<(Decimal, Decimal)> {
-    let flat_tol = Decimal::new(1, 4);
-    match hl_open_res {
-        Ok(n) => outcome.unresolved_venue_open_orders += n,
-        Err(err) => {
-            tracing::error!(error = %err, "failed to verify Hyperliquid open orders on shutdown");
-            outcome.venue_verify_errors += 1;
-        }
-    }
-    match lt_open_res {
-        Ok(n) => outcome.unresolved_venue_open_orders += n,
-        Err(err) => {
-            tracing::error!(error = %err, "failed to verify Lighter active orders on shutdown");
-            outcome.venue_verify_errors += 1;
-        }
-    }
-    match (hl_pos_res, lt_pos_res) {
-        (Ok(inv_e), Ok(inv_l)) => {
-            if inv_e.abs() > flat_tol
-                || inv_l.abs() > flat_tol
-                || outcome.unresolved_venue_open_orders > 0
-            {
-                outcome.residual_non_flat = true;
-            }
-            Some((inv_e, inv_l))
-        }
-        (hl_err, lt_err) => {
-            if let Err(err) = hl_err {
-                tracing::error!(error = %err, "failed to verify Hyperliquid position on shutdown");
-            }
-            if let Err(err) = lt_err {
-                tracing::error!(error = %err, "failed to verify Lighter position on shutdown");
-            }
-            outcome.venue_verify_errors += 1;
-            outcome.residual_non_flat = true;
-            None
-        }
-    }
-}
-
 pub(crate) fn verify_hl_resting_cancel_terminal_with_watermark(
     identity: &crate::live_hedge::IocIdentity<'_>,
     resting_oid: Option<u64>,
@@ -528,7 +482,7 @@ pub(crate) async fn verify_and_settle_shutdown_venues(
         .map(|p| p.position)
         .map_err(|err| anyhow::anyhow!("{err:#}"));
     let verify_ms = ctx.clock.now_unix_ms().max(now_ms);
-    if let Some((inv_e, inv_l)) = verify_shutdown_venue_state(
+    if let Some((inv_e, inv_l)) = super::shutdown::verify_shutdown_venue_state(
         hl_open_res
             .as_ref()
             .map(|v| v.len())
@@ -713,12 +667,6 @@ pub(crate) async fn handle_entropy_statuses(
             Ok((Decimal::ZERO, Decimal::ZERO, None, "rejected".to_owned()))
         }
         HlExecutionStatus::Resting { order_id } => {
-            let cancel = CancelByCloidAction::new(vec![
-                CancelByCloidWire::new(ctx.handles.hl_market.asset_id, order_req.client_id)
-                    .map_err(|e| hl_err(e, Some(order_id)))?,
-            ])
-            .map_err(|e| hl_err(e, Some(order_id)))?;
-            let cancel_res = ctx.handles.hl_trading.cancel_by_cloid(&cancel).await;
             let identity = crate::live_hedge::IocIdentity {
                 cloid: order_req.client_id,
                 coin: &ctx.handles.hl_market.asset.name,
@@ -727,6 +675,41 @@ pub(crate) async fn handle_entropy_statuses(
                 limit_price: order.limit_price,
                 sent_at_ms: order_req.now_ms,
             };
+            let oid_str = order_id.to_string();
+            if let Some(budget) = super::live_exec::passive_wait_budget_for_order(ctx, order_req)
+                && let Some(filled) = super::reconcile_watermark::wait_hl_resting_within_budget(
+                    ctx.handles,
+                    &identity,
+                    order_id,
+                    before_pos,
+                    budget,
+                )
+                .await
+                .map_err(|e| hl_err(e, Some(order_id)))?
+            {
+                append_entropy_terminal(
+                    ctx,
+                    order_req.client_id,
+                    Some(oid_str.clone()),
+                    "resting_filled".to_owned(),
+                    filled,
+                    None,
+                )
+                .map_err(|e| hl_err(e, Some(order_id)))?;
+                ctx.watermark_guard.advance_entropy(order_req.now_ms);
+                return Ok((
+                    filled,
+                    Decimal::ZERO,
+                    Some(oid_str),
+                    "resting_filled".to_owned(),
+                ));
+            }
+            let cancel = CancelByCloidAction::new(vec![
+                CancelByCloidWire::new(ctx.handles.hl_market.asset_id, order_req.client_id)
+                    .map_err(|e| hl_err(e, Some(order_id)))?,
+            ])
+            .map_err(|e| hl_err(e, Some(order_id)))?;
+            let cancel_res = ctx.handles.hl_trading.cancel_by_cloid(&cancel).await;
             let filled = reconcile_hl_resting_cancel_with_watermark(
                 ctx.handles,
                 &identity,
@@ -736,7 +719,6 @@ pub(crate) async fn handle_entropy_statuses(
             )
             .await
             .map_err(|e| hl_err(e, Some(order_id)))?;
-            let oid_str = order_id.to_string();
             append_entropy_terminal(
                 ctx,
                 order_req.client_id,

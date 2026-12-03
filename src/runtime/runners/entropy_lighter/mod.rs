@@ -5,10 +5,13 @@
 mod batch3_tests;
 mod live;
 mod live_exec;
+#[cfg(test)]
+mod passive_shutdown_tests;
 mod preflight;
 mod reconcile;
 mod reconcile_watermark;
 mod shadow;
+mod shutdown;
 #[cfg(test)]
 mod tests;
 mod venues;

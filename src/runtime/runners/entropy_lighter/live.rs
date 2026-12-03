@@ -1,20 +1,17 @@
 use super::live_exec::{
-    LiveExecCtx, LiveLegOrder, cancel_and_flatten_live, check_and_reserve_portfolio_entry,
-    estimate_leg_fee_usd, execute_live_leg, init_verified_portfolio_slot, portfolio_slot_id,
-    shutdown_flatten_if_needed, sync_portfolio_ledger,
+    LiveExecCtx, LiveLegOrder, check_and_reserve_portfolio_entry, estimate_leg_fee_usd,
+    execute_live_leg, init_verified_portfolio_slot, portfolio_slot_id, sync_portfolio_ledger,
 };
 use super::preflight::run_preflight_checks;
+use super::shutdown::{LiveLoopExit, finalize_live_shutdown};
 use super::venues::{
     LighterAccountsResp, build_live_funding_clock, fetch_lighter_hourly_funding_bps,
     fetch_live_books, parse_hl_market_position, parse_lighter_equity,
 };
-use super::{
-    ShmBookFeed, append_is_record, can_write_clean_shutdown, check_kill_switch, load_config,
-};
+use super::{ShmBookFeed, append_is_record, check_kill_switch, load_config};
 use crate::daily_loss::{DailyLossGuard, utc_day_now};
 use crate::exchanges::hyperliquid::aggregate_multi_dex_equity;
-use crate::execution::journal::{ExecutionJournal, ExecutionJournalRecord};
-use crate::execution::types::JournalNs;
+use crate::execution::journal::ExecutionJournal;
 use crate::order_budget::SharedPortfolioGrossLedger;
 use crate::runtime::app_harness::{
     ProcessLockGuard, ShutdownLatch, lock_current_memory, pin_current_thread_core,
@@ -190,73 +187,15 @@ pub async fn run_canary_live(
         clock,
     };
 
-    let loop_res: Result<()> = async {
+    let loop_res: Result<LiveLoopExit> = async {
         loop {
             if latch.is_triggered() {
-                let now_ms = clock.now_unix_ms();
-                let outcome = shutdown_flatten_if_needed(
-                    &mut shm_feed,
-                    &mut exec_ctx,
-                    &cfg,
-                    portfolio_ledger.as_ref(),
-                    &cached_hl_market,
-                    now_ms,
-                )
-                .await;
-                if can_write_clean_shutdown(
-                    exec_ctx.engine.inv_entropy(),
-                    exec_ctx.engine.inv_lighter(),
-                    exec_ctx.engine.oms().active_order_count() + exec_ctx.active_reservations.len(),
-                    Some(&outcome),
-                ) {
-                    exec_ctx
-                        .journal
-                        .append(&ExecutionJournalRecord::CleanShutdown {
-                            session_epoch,
-                            journal_ns: JournalNs(clock.now_unix_ns()),
-                        })?;
-                    eprintln!("{}", json!({"mode": "canary", "event": "clean_shutdown"}));
-                    return Ok(());
-                }
-                bail!(
-                    "shutdown with unverified residual inventory or incomplete flatten: {:?}",
-                    outcome
-                );
+                return Ok(LiveLoopExit::SignalShutdown);
             }
 
             let now_ms = clock.now_unix_ms();
             if let Some(ks_path) = check_kill_switch(cfg.kill_switch_path.as_deref()) {
-                let outcome = shutdown_flatten_if_needed(
-                    &mut shm_feed,
-                    &mut exec_ctx,
-                    &cfg,
-                    portfolio_ledger.as_ref(),
-                    &cached_hl_market,
-                    now_ms,
-                )
-                .await;
-                let clean_flat_verified = can_write_clean_shutdown(
-                    exec_ctx.engine.inv_entropy(),
-                    exec_ctx.engine.inv_lighter(),
-                    exec_ctx.engine.oms().active_order_count() + exec_ctx.active_reservations.len(),
-                    Some(&outcome),
-                );
-                eprintln!(
-                    "{}",
-                    json!({
-                        "mode": "canary",
-                        "event": "kill_switch_triggered",
-                        "path": ks_path.display().to_string(),
-                        "clean_flat_verified": clean_flat_verified,
-                        "cancel_errors": outcome.cancel_errors,
-                        "flatten_errors": outcome.flatten_errors,
-                        "residual_non_flat": outcome.residual_non_flat,
-                    })
-                );
-                bail!(
-                    "kill switch file detected (clean_flat_verified={clean_flat_verified}): {}",
-                    ks_path.display()
-                );
+                return Ok(LiveLoopExit::KillSwitch(ks_path));
             }
 
             let now_mono_ns = clock.now_monotonic_ns().0;
@@ -410,16 +349,7 @@ pub async fn run_canary_live(
             match action {
                 SequentialAction::Hold { .. } => {}
                 SequentialAction::HaltAndFlatten { reason, .. } => {
-                    let outcome =
-                        cancel_and_flatten_live(&mut exec_ctx, &cfg, &e_book, &l_book, now_ms)
-                            .await;
-                    sync_portfolio_ledger(
-                        portfolio_ledger.as_ref(),
-                        exec_ctx.engine,
-                        loop_ref_px,
-                        clock.now_unix_ms(),
-                    );
-                    bail!("HaltAndFlatten triggered ({reason}): {:?}", outcome);
+                    bail!("HaltAndFlatten triggered ({reason})");
                 }
                 SequentialAction::EmergencyReduceLeg {
                     leg,
@@ -750,18 +680,20 @@ pub async fn run_canary_live(
     }
     .await;
 
-    if let Err(err) = &loop_res {
-        let _ = exec_ctx
-            .journal
-            .append(&ExecutionJournalRecord::ShutdownUnverified {
-                session_epoch,
-                reason: err.to_string(),
-                unresolved_count: exec_ctx.engine.oms().active_order_count()
-                    + exec_ctx.active_reservations.len(),
-                journal_ns: JournalNs(clock.now_unix_ns()),
-                positions: Some(exec_ctx.engine.position_audit()),
-            });
-    }
+    let exit_reason = match loop_res {
+        Ok(exit) => exit,
+        Err(err) => LiveLoopExit::AbnormalError(err),
+    };
+    let final_res = finalize_live_shutdown(
+        &mut shm_feed,
+        &mut exec_ctx,
+        &cfg,
+        portfolio_ledger.as_ref(),
+        &cached_hl_market,
+        session_epoch,
+        exit_reason,
+    )
+    .await;
     gateway.shutdown().await;
-    loop_res
+    final_res
 }
