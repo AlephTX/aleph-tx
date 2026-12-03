@@ -1,4 +1,5 @@
 use super::*;
+use crate::strategy::sequential_basis::SequentialLeg;
 
 pub(super) fn compute_visible_pair_edge_bps(
     cfg: &BasisReplayConfig,
@@ -178,4 +179,368 @@ impl<'a> same_kernel::SameKernelSession<'a> {
         self.pending_cancels = still;
         Ok(())
     }
+}
+
+fn infer_leg_period_ms(payments: &[crate::strategy::relative_value::FundingPoint]) -> Option<u64> {
+    let mut times: Vec<u64> = payments
+        .iter()
+        .filter(|pt| pt.at_ms > 0)
+        .map(|pt| pt.at_ms)
+        .collect();
+    times.sort_unstable();
+    times.dedup();
+    times
+        .windows(2)
+        .filter_map(|w| {
+            let dt = w[1].saturating_sub(w[0]);
+            (60_000..=86_400_000).contains(&dt).then_some(dt)
+        })
+        .next()
+}
+
+pub(super) fn build_funding_clock_sample(
+    frame: &PerpFrame,
+    primary_leg: usize,
+) -> Option<FundingClockSample> {
+    let hedge_leg = 1 - primary_leg;
+    let p_fc = frame.legs[primary_leg].forecast.as_ref()?;
+    let h_fc = frame.legs[hedge_leg].forecast.as_ref()?;
+    if p_fc.observed_at_ms == 0
+        || p_fc.observed_at_ms > frame.now_ms
+        || h_fc.observed_at_ms == 0
+        || h_fc.observed_at_ms > frame.now_ms
+    {
+        return None;
+    }
+    let p_pt = p_fc
+        .payments
+        .iter()
+        .filter(|pt| pt.at_ms >= frame.now_ms)
+        .min_by_key(|pt| pt.at_ms)?;
+    let h_pt = h_fc
+        .payments
+        .iter()
+        .filter(|pt| pt.at_ms >= frame.now_ms)
+        .min_by_key(|pt| pt.at_ms)?;
+    let p_bps = p_pt.rate.to_f64()? * 10_000.0;
+    let h_bps = h_pt.rate.to_f64()? * 10_000.0;
+    if !p_bps.is_finite() || !h_bps.is_finite() || p_bps.abs() > 500.0 || h_bps.abs() > 500.0 {
+        return None;
+    }
+    let next_settlement_ms = p_pt.at_ms.min(h_pt.at_ms);
+    let primary_daily_carry_bps =
+        infer_leg_period_ms(&p_fc.payments).map(|ms| p_bps * (86_400_000.0 / (ms as f64)));
+    let hedge_daily_carry_bps =
+        infer_leg_period_ms(&h_fc.payments).map(|ms| h_bps * (86_400_000.0 / (ms as f64)));
+    Some(FundingClockSample {
+        next_settlement_ms,
+        primary_funding_bps_per_period: if p_pt.at_ms == next_settlement_ms {
+            p_bps
+        } else {
+            0.0
+        },
+        hedge_funding_bps_per_period: if h_pt.at_ms == next_settlement_ms {
+            h_bps
+        } else {
+            0.0
+        },
+        primary_daily_carry_bps,
+        hedge_daily_carry_bps,
+        carry_rates_synchronous: p_pt.at_ms == h_pt.at_ms,
+    })
+}
+
+impl<'a> same_kernel::SameKernelSession<'a> {
+    pub(super) fn dispatch_flatten_leg(
+        &mut self,
+        leg: SequentialLeg,
+        frame: &BasisReplayFrame,
+        slip_bps: f64,
+        count_as_drain: bool,
+    ) -> Result<()> {
+        let (pos, step, book) = match leg {
+            SequentialLeg::Entropy => (
+                self.inv_primary,
+                self.cfg.constraints.primary_step_size,
+                &frame.primary,
+            ),
+            SequentialLeg::Lighter => (
+                self.inv_hedge,
+                self.cfg.constraints.hedge_step_size,
+                &frame.hedge,
+            ),
+        };
+        if pos.abs() <= self.dust {
+            return Ok(());
+        }
+        let is_buy = pos < Decimal::ZERO;
+        let qty = quantize_step_qty(pos.abs(), step).unwrap_or(Decimal::ZERO);
+        let touch = if is_buy { book.ask_px } else { book.bid_px };
+        if qty > Decimal::ZERO
+            && let Some(limit_price) = replay_protective_limit(touch, is_buy, slip_bps)
+        {
+            let client_id = self.engine.allocate_client_id(leg);
+            let _ = self.submit_and_dispatch(
+                SameKernelSubmitReq {
+                    kind: SameKernelOrderKind::Flatten { count_as_drain },
+                    leg,
+                    client_id,
+                    is_buy,
+                    qty,
+                    limit_price,
+                    time_in_force: OmsTimeInForce::Ioc,
+                    reduce_only: true,
+                },
+                frame,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn to_depth_levels(
+    levels: &[(Decimal, Decimal)],
+) -> Vec<crate::strategy::track02_allocator::DepthLevel> {
+    levels
+        .iter()
+        .filter_map(|(p, s)| {
+            Some(crate::strategy::track02_allocator::DepthLevel {
+                price: p.to_f64()?,
+                base_size: s.to_f64()?,
+            })
+        })
+        .collect()
+}
+
+pub(super) struct LegacyL2DepthClipInput<'a> {
+    pub(super) ext: crate::strategy::track02_allocator::Track02ExtensionsConfig,
+    pub(super) constraints: BasisLegConstraints,
+    pub(super) direction_primary_buy: bool,
+    pub(super) primary_book: &'a NormalizedLegBook,
+    pub(super) hedge_book: &'a NormalizedLegBook,
+    pub(super) primary_limit_px: Decimal,
+    pub(super) hedge_limit_px: Decimal,
+    pub(super) qty: Decimal,
+}
+
+pub(super) fn apply_legacy_l2_depth_clip(
+    inp: LegacyL2DepthClipInput<'_>,
+    depth_clipped_counter: &mut u64,
+) -> Option<Decimal> {
+    let LegacyL2DepthClipInput {
+        ext,
+        constraints,
+        direction_primary_buy,
+        primary_book,
+        hedge_book,
+        primary_limit_px,
+        hedge_limit_px,
+        qty,
+    } = inp;
+    let Some(depth_cfg) = ext.l2_depth_clip else {
+        return Some(qty);
+    };
+    let p_lvls = to_depth_levels(if direction_primary_buy {
+        &primary_book.asks
+    } else {
+        &primary_book.bids
+    });
+    let h_lvls = to_depth_levels(if !direction_primary_buy {
+        &hedge_book.asks
+    } else {
+        &hedge_book.bids
+    });
+    let ref_px = primary_limit_px.max(hedge_limit_px).to_f64().unwrap_or(0.0);
+    let desired_usd = qty.to_f64().unwrap_or(0.0) * ref_px;
+    let capped_usd = crate::strategy::track02_allocator::cap_paired_clip_notional(
+        depth_cfg,
+        desired_usd,
+        &p_lvls,
+        &h_lvls,
+    );
+    if capped_usd + 1e-9 < desired_usd && ref_px > 0.0 {
+        *depth_clipped_counter += 1;
+        let capped_dec = Decimal::from_f64_retain(capped_usd / ref_px).unwrap_or(Decimal::ZERO);
+        let q = if capped_dec > Decimal::ZERO {
+            quantize_shared_step_qty(
+                capped_dec,
+                constraints.primary_step_size,
+                constraints.hedge_step_size,
+            )
+            .unwrap_or(Decimal::ZERO)
+        } else {
+            Decimal::ZERO
+        };
+        if q <= Decimal::ZERO {
+            return None;
+        }
+        return Some(q);
+    }
+    Some(qty)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_legacy_carry_exit(
+    ext: crate::strategy::track02_allocator::Track02ExtensionsConfig,
+    inv_primary: Decimal,
+    funding_clock: Option<FundingClockSample>,
+    primary_book: &NormalizedLegBook,
+    hedge_book: &NormalizedLegBook,
+    now_ms: u64,
+    position_opened_ms: Option<u64>,
+    flatten_slippage_bps: f64,
+    direction_primary_buy: bool,
+    primary_limit_px: Decimal,
+    hedge_limit_px: Decimal,
+    timed_out: bool,
+    carry_holds: &mut u64,
+    carry_urgent_flattens: &mut u64,
+) -> Option<(Decimal, Decimal)> {
+    use crate::strategy::track02_allocator::{
+        FundingCarryExitDecision, evaluate_track02_carry_exit_from_clock,
+    };
+    let e_mid = (primary_book.bid_px + primary_book.ask_px) * Decimal::new(5, 1);
+    let l_mid = (hedge_book.bid_px + hedge_book.ask_px) * Decimal::new(5, 1);
+    let rem_bps = if e_mid > Decimal::ZERO && l_mid > Decimal::ZERO {
+        (((l_mid - e_mid) / e_mid).to_f64().unwrap_or(0.0) * 10_000.0).abs()
+    } else {
+        0.0
+    };
+    let held_ms = now_ms.saturating_sub(position_opened_ms.unwrap_or(now_ms));
+    match evaluate_track02_carry_exit_from_clock(
+        &ext,
+        funding_clock,
+        inv_primary >= Decimal::ZERO,
+        rem_bps,
+        held_ms,
+    ) {
+        Some(FundingCarryExitDecision::HoldForCarry) if !timed_out => {
+            *carry_holds += 1;
+            None
+        }
+        Some(FundingCarryExitDecision::UrgentFlatten) => {
+            *carry_urgent_flattens += 1;
+            let slip =
+                Decimal::from_f64_retain(flatten_slippage_bps / 10_000.0).unwrap_or(Decimal::ZERO);
+            let p_px = if direction_primary_buy {
+                primary_book.ask_px * (Decimal::ONE + slip)
+            } else {
+                primary_book.bid_px * (Decimal::ONE - slip)
+            };
+            let h_px = if !direction_primary_buy {
+                hedge_book.ask_px * (Decimal::ONE + slip)
+            } else {
+                hedge_book.bid_px * (Decimal::ONE - slip)
+            };
+            Some((p_px, h_px))
+        }
+        Some(FundingCarryExitDecision::HoldForCarry)
+        | Some(FundingCarryExitDecision::PassiveUnwind)
+        | None => Some((primary_limit_px, hedge_limit_px)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evaluate_legacy_independent_carry_urgent_exit(
+    ext: Option<crate::strategy::track02_allocator::Track02ExtensionsConfig>,
+    constraints: BasisLegConstraints,
+    inv_primary: Decimal,
+    inv_hedge: Decimal,
+    funding_clock: Option<FundingClockSample>,
+    primary_book: &NormalizedLegBook,
+    hedge_book: &NormalizedLegBook,
+    now_ms: u64,
+    position_opened_ms: Option<u64>,
+    flatten_slippage_bps: f64,
+) -> Option<(bool, Decimal, Decimal, Decimal)> {
+    use crate::strategy::track02_allocator::{
+        FundingCarryExitDecision, evaluate_track02_carry_exit_from_clock,
+    };
+    let ext = ext?;
+    let dust = constraints
+        .primary_step_size
+        .min(constraints.hedge_step_size)
+        * Decimal::new(5, 1);
+    if inv_primary.abs() <= dust || inv_hedge.abs() <= dust {
+        return None;
+    }
+    let direction_primary_buy = inv_primary < Decimal::ZERO;
+    let close_cap = inv_primary.abs().min(inv_hedge.abs());
+    let qty = quantize_shared_step_qty(
+        close_cap,
+        constraints.primary_step_size,
+        constraints.hedge_step_size,
+    )
+    .ok()
+    .filter(|q| *q > Decimal::ZERO)?;
+    let e_mid = (primary_book.bid_px + primary_book.ask_px) * Decimal::new(5, 1);
+    let l_mid = (hedge_book.bid_px + hedge_book.ask_px) * Decimal::new(5, 1);
+    let rem_bps = if e_mid > Decimal::ZERO && l_mid > Decimal::ZERO {
+        (((l_mid - e_mid) / e_mid).to_f64().unwrap_or(0.0) * 10_000.0).abs()
+    } else {
+        0.0
+    };
+    let held_ms = now_ms.saturating_sub(position_opened_ms.unwrap_or(now_ms));
+    let dec = evaluate_track02_carry_exit_from_clock(
+        &ext,
+        funding_clock,
+        inv_primary >= Decimal::ZERO,
+        rem_bps,
+        held_ms,
+    )?;
+    if dec != FundingCarryExitDecision::UrgentFlatten {
+        return None;
+    }
+    let slip = Decimal::from_f64_retain(flatten_slippage_bps / 10_000.0).unwrap_or(Decimal::ZERO);
+    let p_px = if direction_primary_buy {
+        primary_book.ask_px * (Decimal::ONE + slip)
+    } else {
+        primary_book.bid_px * (Decimal::ONE - slip)
+    };
+    let h_px = if !direction_primary_buy {
+        hedge_book.ask_px * (Decimal::ONE + slip)
+    } else {
+        hedge_book.bid_px * (Decimal::ONE - slip)
+    };
+    Some((direction_primary_buy, qty, p_px, h_px))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_legacy_hybrid_hedge(
+    ext: Option<crate::strategy::track02_allocator::Track02ExtensionsConfig>,
+    book: &NormalizedLegBook,
+    step_size: Decimal,
+    is_buy: bool,
+    qty: Decimal,
+    elapsed_ms: u64,
+    default_limit_px: Decimal,
+    hybrid_plans: &mut u64,
+) -> (Decimal, Decimal, bool) {
+    let Some(planner) = ext.and_then(|e| e.hybrid_hedge) else {
+        return (qty, default_limit_px, false);
+    };
+    let max_wait = ext.map_or(500, |e| e.hybrid_max_passive_wait_ms.max(1));
+    let sp_bps = if book.bid_px > Decimal::ZERO {
+        ((book.ask_px - book.bid_px) / book.bid_px * Decimal::new(10_000, 0))
+            .to_f64()
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let split = planner.plan(qty.to_f64().unwrap_or(0.0), sp_bps, elapsed_ms, max_wait);
+    *hybrid_plans += 1;
+    if split.passive_post_only_base <= 1e-12 {
+        return (qty, default_limit_px, false);
+    }
+    let urgent_raw = format!("{:.12}", split.urgent_ioc_base.max(0.0))
+        .parse::<Decimal>()
+        .unwrap_or(Decimal::ZERO)
+        .min(qty);
+    let urgent_q = quantize_step_qty(urgent_raw, step_size).unwrap_or(Decimal::ZERO);
+    if urgent_q > Decimal::ZERO {
+        return (urgent_q, default_limit_px, false);
+    }
+    let passive_px = if is_buy { book.bid_px } else { book.ask_px };
+    (qty, passive_px, true)
 }

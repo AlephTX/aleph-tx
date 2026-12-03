@@ -30,6 +30,125 @@ if str(SCRIPT_DIR) not in sys.path:
 from audit_multiple_testing_overfitting import risk_adjusted_metrics  # noqa: E402
 
 DEFAULT_COST_SWEEP_BPS: tuple[float, ...] = (0.0, 0.25, 0.50, 1.00)
+TEN_HOUR_CONTINUOUS_MS: int = 36_000_000
+
+
+def select_track03_split_block(
+    payload: Mapping[str, Any],
+    split_role: str | None = None,
+) -> tuple[str | None, Mapping[str, Any] | None]:
+    """Select the authorized split block (`selection_dev` vs `holdout`) for Track 03 payloads."""
+    has_sel = isinstance(payload.get("selection_dev"), Mapping)
+    has_holdout = isinstance(payload.get("holdout"), Mapping)
+    if not has_sel and not has_holdout:
+        return None, None
+
+    if split_role == "sealed_holdout":
+        if has_holdout:
+            return "holdout", payload["holdout"]
+        raise ValueError("split_role='sealed_holdout' requires a 'holdout' block in payload")
+
+    if split_role in ("selection_dev", "diagnostic"):
+        if has_sel:
+            return "selection_dev", payload["selection_dev"]
+        raise ValueError(
+            f"refusing 'holdout' block under split_role={split_role!r} when 'selection_dev' is missing"
+        )
+
+    # Default unspecified adapter prefers `selection_dev` first and never shadows it with `holdout`.
+    if has_sel:
+        return "selection_dev", payload["selection_dev"]
+    return "holdout", payload["holdout"]
+
+
+def assess_ten_hour_coverage(
+    payload: Any,
+    unwrapped: Any,
+    raw_windows: Any = None,
+) -> dict[str, Any]:
+    """Inspect duration and continuous-window flags so sub-10h runs cannot impersonate 10h evidence."""
+    incomplete_reasons: list[str] = []
+    observed_complete = False
+    observed_durations_ms: list[float] = []
+    full_10h_symbol_count: int | None = None
+    symbol_count: int | None = None
+
+    def _inspect_obj(obj: Mapping[str, Any], label: str) -> None:
+        nonlocal observed_complete, full_10h_symbol_count, symbol_count
+        sc = obj.get("symbol_count")
+        fc = obj.get("full_10h_symbol_count")
+        if isinstance(sc, int) and not isinstance(sc, bool) and sc > 0:
+            symbol_count = sc if symbol_count is None else max(symbol_count, sc)
+            if isinstance(fc, int) and not isinstance(fc, bool):
+                full_10h_symbol_count = fc if full_10h_symbol_count is None else min(full_10h_symbol_count, fc)
+                if fc < sc:
+                    incomplete_reasons.append(f"{label}:full_10h_symbol_count={fc}/{sc}")
+                else:
+                    observed_complete = True
+
+        cont = obj.get("is_full_10h_continuous")
+        if isinstance(cont, bool):
+            if not cont:
+                incomplete_reasons.append(f"{label}:is_full_10h_continuous=false")
+            else:
+                observed_complete = True
+
+        for key in ("eval_duration_ms", "observed_eval_span_ms", "duration_ms"):
+            val = _finite_float(obj.get(key))
+            if val is not None:
+                observed_durations_ms.append(val)
+                if val < float(TEN_HOUR_CONTINUOUS_MS):
+                    incomplete_reasons.append(f"{label}:{key}={int(val)}<{TEN_HOUR_CONTINUOUS_MS}")
+                else:
+                    observed_complete = True
+
+        hrs = _finite_float(obj.get("duration_hours"))
+        if hrs is not None:
+            observed_durations_ms.append(hrs * 3_600_000.0)
+            if hrs < 10.0 - 1e-9:
+                incomplete_reasons.append(f"{label}:duration_hours={hrs:.4f}<10.0")
+            else:
+                observed_complete = True
+
+    for tag, cand in (("payload", payload), ("unwrapped", unwrapped)):
+        if isinstance(cand, Mapping):
+            _inspect_obj(cand, tag)
+            syms = cand.get("symbols")
+            if isinstance(syms, list):
+                for idx, s_obj in enumerate(syms):
+                    if isinstance(s_obj, Mapping):
+                        s_name = str(s_obj.get("symbol") or idx)
+                        rep = s_obj.get("report") if isinstance(s_obj.get("report"), Mapping) else s_obj
+                        _inspect_obj(rep, f"symbol:{s_name}")
+            elif isinstance(syms, Mapping):
+                for s_name, s_obj in syms.items():
+                    if isinstance(s_obj, Mapping):
+                        rep = s_obj.get("report") if isinstance(s_obj.get("report"), Mapping) else s_obj
+                        _inspect_obj(rep, f"symbol:{s_name}")
+
+    win_list = raw_windows if isinstance(raw_windows, list) else (
+        unwrapped.get("windows") if isinstance(unwrapped, Mapping) else None
+    )
+    if isinstance(win_list, list):
+        for idx, item in enumerate(win_list):
+            if isinstance(item, Mapping):
+                w_id = str(item.get("window_id") or item.get("win") or item.get("id") or f"W{idx + 1}")
+                _inspect_obj(item, f"window:{w_id}")
+
+    dedup_reasons = list(dict.fromkeys(incomplete_reasons))
+    evidence_present = bool(dedup_reasons or observed_complete)
+    coverage_sufficient = (
+        False if dedup_reasons else (True if observed_complete else None)
+    )
+    return {
+        "evidence_present": evidence_present,
+        "coverage_sufficient_10h": coverage_sufficient,
+        "observed_max_duration_ms": max(observed_durations_ms) if observed_durations_ms else None,
+        "observed_min_duration_ms": min(observed_durations_ms) if observed_durations_ms else None,
+        "full_10h_symbol_count": full_10h_symbol_count,
+        "symbol_count": symbol_count,
+        "incomplete_reasons": dedup_reasons,
+    }
 
 
 @dataclass(frozen=True)
@@ -190,6 +309,7 @@ def _extract_windows_and_symbols(
     *,
     arm: str | None = None,
     suite: str | None = None,
+    split_role: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, float], float | None, float | None]:
     """Normalize generic, v5b, Track 01, and Track 03 inputs into windows, symbol nets, notional, and drawdown."""
     unwrapped, _, _ = unwrap_v5b_suite(payload, suite=suite, arm=arm)
@@ -352,13 +472,10 @@ def _extract_windows_and_symbols(
                 windows.append({"window_id": str(win_id), "net_cash_usd": net})
 
     # 2d. Track 03 `holdout` / `selection_dev` aggregate block (`wp_r_g4_audit_redesign_v1`)
-    if not windows and (
-        isinstance(payload.get("holdout"), Mapping) or isinstance(payload.get("selection_dev"), Mapping)
-    ):
-        block_name = "holdout" if isinstance(payload.get("holdout"), Mapping) else "selection_dev"
-        blk = payload[block_name]
-        net = _first_finite(blk, ("net", "net_cash_usd", "net_usd"))
-        ntl = _first_finite(blk, ("ntl", "traded_notional_usd", "gross_turnover"))
+    block_name, t3_selected = select_track03_split_block(payload, split_role=split_role)
+    if not windows and block_name is not None and t3_selected is not None:
+        net = _first_finite(t3_selected, ("net", "net_cash_usd", "net_usd"))
+        ntl = _first_finite(t3_selected, ("ntl", "traded_notional_usd", "gross_turnover"))
         if net is not None:
             windows.append({
                 "window_id": f"{block_name}_agg",
@@ -413,9 +530,7 @@ def _extract_windows_and_symbols(
                     has_symbol_data = True
 
     agg_map = payload.get("aggregate") if isinstance(payload.get("aggregate"), Mapping) else None
-    t3_blk = payload.get("holdout") if isinstance(payload.get("holdout"), Mapping) else (
-        payload.get("selection_dev") if isinstance(payload.get("selection_dev"), Mapping) else None
-    )
+    t3_blk = t3_selected
     explicit_notional = _first_finite(
         payload,
         ("total_traded_notional_usd", "portfolio_traded_notional_usd", "traded_notional_usd", "gross_turnover"),
@@ -671,6 +786,7 @@ def attack_worst_window(
     thresholds: BreakerThresholds,
     *,
     explicit_max_drawdown_usd: float | None = None,
+    coverage: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Attack 3: Worst single 10h window survival & drawdown check."""
     if not windows:
@@ -701,6 +817,14 @@ def attack_worst_window(
     max_dd_limit = thresholds.resolved_max_drawdown()
 
     counterexamples: list[dict[str, Any]] = []
+    if coverage and coverage.get("evidence_present") and coverage.get("coverage_sufficient_10h") is False:
+        counterexamples.append({
+            "type": "incomplete_10h_coverage",
+            "full_10h_symbol_count": coverage.get("full_10h_symbol_count"),
+            "symbol_count": coverage.get("symbol_count"),
+            "observed_max_duration_ms": coverage.get("observed_max_duration_ms"),
+            "reasons": coverage.get("incomplete_reasons", []),
+        })
     if total_net <= 0.0:
         counterexamples.append({
             "type": "nonpositive_total_net",
@@ -764,6 +888,16 @@ def attack_worst_window(
             "longest_underwater_windows": risk["longest_underwater_windows"],
             "max_single_window_loss_limit_usd": max_loss_limit,
             "max_drawdown_limit_usd": max_dd_limit,
+            "coverage_sufficient_10h": (
+                coverage.get("coverage_sufficient_10h") if coverage else None
+            ),
+            "observed_max_duration_ms": (
+                coverage.get("observed_max_duration_ms") if coverage else None
+            ),
+            "full_10h_symbol_count": (
+                coverage.get("full_10h_symbol_count") if coverage else None
+            ),
+            "symbol_count": coverage.get("symbol_count") if coverage else None,
         },
     }
 
@@ -1027,6 +1161,7 @@ def run_breaker_suite(
     latency_cohorts: Any = None,
     arm: str | None = None,
     suite: str | None = None,
+    split_role: str | None = None,
     thresholds: BreakerThresholds | None = None,
 ) -> dict[str, Any]:
     """Run all 5 adversarial Breaker attacks deterministically and return full verdict JSON."""
@@ -1036,6 +1171,12 @@ def run_breaker_suite(
         payload,
         arm=arm,
         suite=suite,
+        split_role=split_role,
+    )
+    coverage = assess_ten_hour_coverage(
+        payload,
+        unwrapped,
+        payload.get("windows") if isinstance(payload, Mapping) else None,
     )
 
     total_net_usd = math.fsum(w["net_cash_usd"] for w in windows) if windows else (
@@ -1065,7 +1206,12 @@ def run_breaker_suite(
 
     a1 = attack_loso_concentration(symbol_nets, cfg)
     a2 = attack_param_neighborhood(raw_neighbors, total_net_usd, cfg)
-    a3 = attack_worst_window(windows, cfg, explicit_max_drawdown_usd=explicit_max_drawdown)
+    a3 = attack_worst_window(
+        windows,
+        cfg,
+        explicit_max_drawdown_usd=explicit_max_drawdown,
+        coverage=coverage,
+    )
     a4 = attack_cost_breakeven_sweep(total_net_usd, total_notional, cfg)
     a5 = attack_latency_degradation(raw_latency, total_net_usd, cfg)
 
@@ -1086,6 +1232,8 @@ def run_breaker_suite(
         "schema": "alephtx_quant_breaker_report_v1",
         "verdict": verdict,
         "strict": cfg.strict,
+        "split_role": split_role,
+        "coverage_sufficient_10h": coverage["coverage_sufficient_10h"],
         "killed_attacks": killed_attacks,
         "not_evaluated_attacks": not_evaluated,
         "counterexamples": counterexamples,
@@ -1097,6 +1245,10 @@ def run_breaker_suite(
             "attacks_passed": attacks_passed,
             "attacks_killed": len(killed_attacks),
             "attacks_not_evaluated": len(not_evaluated),
+            "coverage_sufficient_10h": coverage["coverage_sufficient_10h"],
+            "observed_max_duration_ms": coverage["observed_max_duration_ms"],
+            "full_10h_symbol_count": coverage["full_10h_symbol_count"],
+            "symbol_count": coverage["symbol_count"],
         },
         "attacks": {
             a["attack"]: a for a in attacks
@@ -1112,6 +1264,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, default=None, help="Output path for breaker_report.json")
     parser.add_argument("--suite", type=str, default=None, help="Optional suite selector for nested v5b JSON")
     parser.add_argument("--arm", type=str, default=None, help="Optional arm selector for multi-arm JSON")
+    parser.add_argument(
+        "--split-role",
+        choices=("selection_dev", "diagnostic", "sealed_holdout"),
+        default="selection_dev",
+        help="Authorized split selector for Track 03 payloads",
+    )
     parser.add_argument("--initial-capital", type=float, default=500.0)
     parser.add_argument("--max-symbol-share", type=float, default=0.50)
     parser.add_argument("--min-neighbor-survival", type=float, default=0.75)
@@ -1138,6 +1296,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         latency_cohorts=degraded_payload,
         arm=args.arm,
         suite=args.suite,
+        split_role=args.split_role,
         thresholds=thresholds,
     )
     text = json.dumps(report, indent=2, sort_keys=True, allow_nan=False)

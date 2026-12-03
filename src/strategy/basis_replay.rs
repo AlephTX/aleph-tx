@@ -1373,6 +1373,7 @@ struct ExitActionInput<'b> {
     qty: Decimal,
     primary_limit_px: Decimal,
     hedge_limit_px: Decimal,
+    timed_out: bool,
     vis_p_rx_ms: u64,
     vis_h_rx_ms: u64,
     funding_clock: Option<FundingClockSample>,
@@ -2185,9 +2186,14 @@ impl<'a> ReplayRunner<'a> {
         else {
             return Ok(());
         };
-        let limit_price = same_kernel_portfolio::apply_legacy_hybrid_hedge(
+        let step_size = match uw.leg {
+            PairedLeg::Primary => self.cfg.constraints.primary_step_size,
+            PairedLeg::Hedge => self.cfg.constraints.hedge_step_size,
+        };
+        let (eff_qty, limit_price, is_post_only) = same_kernel_portfolio::apply_legacy_hybrid_hedge(
             self.cfg.track02_extensions,
             book,
+            step_size,
             is_buy,
             qty,
             held_ms,
@@ -2200,8 +2206,11 @@ impl<'a> ReplayRunner<'a> {
         self.last_cancel_or_order_ms = Some(now_ms);
 
         if leg_delay == 0 {
-            let (filled, fee_usd, realized_usd) =
-                self.execute_leg_on_frame(uw.leg, frame, is_buy, qty, limit_price, true)?;
+            let (filled, fee_usd, realized_usd) = if is_post_only {
+                (Decimal::ZERO, 0.0, 0.0)
+            } else {
+                self.execute_leg_on_frame(uw.leg, frame, is_buy, eff_qty, limit_price, true)?
+            };
             if filled > Decimal::ZERO {
                 self.orphan_unwind_fills += 1;
                 let prop_open = uw.take_open_fee_usd(filled);
@@ -2323,6 +2332,7 @@ impl<'a> ReplayRunner<'a> {
             qty,
             primary_limit_px,
             hedge_limit_px,
+            timed_out,
             vis_p_rx_ms,
             vis_h_rx_ms,
             funding_clock,
@@ -2368,6 +2378,7 @@ impl<'a> ReplayRunner<'a> {
                 direction_primary_buy,
                 primary_limit_px,
                 hedge_limit_px,
+                timed_out,
                 &mut self.track02_carry_holds,
                 &mut self.track02_carry_urgent_flattens,
             ) {
@@ -3419,6 +3430,36 @@ impl<'a> ReplaySession<'a> {
                 self.runner.oracle_blocked_ticks += 1;
             }
 
+            let action = if matches!(
+                action,
+                BasisCoreAction::Hold { .. } | BasisCoreAction::EnterPairIoc { .. }
+            ) && let Some((dir_p_buy, u_qty, p_px, h_px)) =
+                same_kernel_portfolio::evaluate_legacy_independent_carry_urgent_exit(
+                    self.cfg.track02_extensions,
+                    self.cfg.constraints,
+                    self.runner.inv_primary,
+                    self.runner.inv_hedge,
+                    frame.funding_clock,
+                    &vis_p,
+                    &vis_h,
+                    now_ms,
+                    self.runner.position_opened_ms,
+                    self.cfg
+                        .execution_latency
+                        .orphan_unwind
+                        .protective_limit_bps,
+                ) {
+                BasisCoreAction::ExitPairIoc {
+                    direction_primary_buy: dir_p_buy,
+                    qty: u_qty,
+                    primary_limit_px: p_px,
+                    hedge_limit_px: h_px,
+                    timed_out: true,
+                }
+            } else {
+                action
+            };
+
             match action {
                 BasisCoreAction::Hold { .. } => {}
                 BasisCoreAction::HaltAndFlatten { .. } => {
@@ -3544,7 +3585,7 @@ impl<'a> ReplaySession<'a> {
                     qty,
                     primary_limit_px,
                     hedge_limit_px,
-                    ..
+                    timed_out,
                 } => {
                     self.runner.handle_exit_action(
                         frame,
@@ -3553,6 +3594,7 @@ impl<'a> ReplaySession<'a> {
                             qty,
                             primary_limit_px,
                             hedge_limit_px,
+                            timed_out,
                             vis_p_rx_ms: vis_p_rx,
                             vis_h_rx_ms: vis_h_rx,
                             funding_clock: frame.funding_clock,
@@ -3954,46 +3996,7 @@ fn perp_frame_to_basis_frame(
         (o.timestamp_ms > 0 && o.timestamp_ms <= frame.now_ms && o.price > Decimal::ZERO)
             .then_some(o.price)
     });
-    let funding_clock = (|| -> Option<FundingClockSample> {
-        let p_fc = frame.legs[primary_leg].forecast.as_ref()?;
-        let h_fc = frame.legs[hedge_leg].forecast.as_ref()?;
-        if p_fc.observed_at_ms == 0
-            || p_fc.observed_at_ms > frame.now_ms
-            || h_fc.observed_at_ms == 0
-            || h_fc.observed_at_ms > frame.now_ms
-        {
-            return None;
-        }
-        let p_pt = p_fc
-            .payments
-            .iter()
-            .filter(|pt| pt.at_ms >= frame.now_ms)
-            .min_by_key(|pt| pt.at_ms)?;
-        let h_pt = h_fc
-            .payments
-            .iter()
-            .filter(|pt| pt.at_ms >= frame.now_ms)
-            .min_by_key(|pt| pt.at_ms)?;
-        let p_bps = p_pt.rate.to_f64()? * 10_000.0;
-        let h_bps = h_pt.rate.to_f64()? * 10_000.0;
-        if !p_bps.is_finite() || !h_bps.is_finite() || p_bps.abs() > 500.0 || h_bps.abs() > 500.0 {
-            return None;
-        }
-        let next_settlement_ms = p_pt.at_ms.min(h_pt.at_ms);
-        Some(FundingClockSample {
-            next_settlement_ms,
-            primary_funding_bps_per_period: if p_pt.at_ms == next_settlement_ms {
-                p_bps
-            } else {
-                0.0
-            },
-            hedge_funding_bps_per_period: if h_pt.at_ms == next_settlement_ms {
-                h_bps
-            } else {
-                0.0
-            },
-        })
-    })();
+    let funding_clock = same_kernel_helpers::build_funding_clock_sample(frame, primary_leg);
     let regime = if use_dynamic_session_regime {
         crate::strategy::basis_core::session_regime_at(frame.now_ms)
     } else {
@@ -5190,6 +5193,7 @@ struct SameKernelSubmitReq {
     is_buy: bool,
     qty: Decimal,
     limit_price: Decimal,
+    time_in_force: aleph_exec::OmsTimeInForce,
     reduce_only: bool,
 }
 
@@ -5202,6 +5206,7 @@ struct SameKernelPendingOrder {
     is_buy: bool,
     qty: Decimal,
     limit_price: Decimal,
+    time_in_force: aleph_exec::OmsTimeInForce,
     reduce_only: bool,
 }
 

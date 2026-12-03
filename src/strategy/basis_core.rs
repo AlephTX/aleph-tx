@@ -541,16 +541,35 @@ pub fn plan_arb(
     })
 }
 
-/// Cross-venue funding settlement clock snapshot passed into [`BasisCoreEngine::on_books_with_context`].
-///
-/// `primary_funding_bps_per_period` and `hedge_funding_bps_per_period` represent cashflows
-/// settling specifically at `next_settlement_ms`; any leg whose next settlement is strictly
-/// later than `next_settlement_ms` must be reported as `0.0` at this settlement point.
+fn default_carry_sync() -> bool {
+    true
+}
+
+/// Cross-venue funding settlement clock (`next_settlement_ms` cashflows + per-leg daily carry).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FundingClockSample {
     pub next_settlement_ms: u64,
     pub primary_funding_bps_per_period: f64,
     pub hedge_funding_bps_per_period: f64,
+    #[serde(default)]
+    pub primary_daily_carry_bps: Option<f64>,
+    #[serde(default)]
+    pub hedge_daily_carry_bps: Option<f64>,
+    #[serde(default = "default_carry_sync")]
+    pub carry_rates_synchronous: bool,
+}
+
+impl Default for FundingClockSample {
+    fn default() -> Self {
+        Self {
+            next_settlement_ms: 0,
+            primary_funding_bps_per_period: 0.0,
+            hedge_funding_bps_per_period: 0.0,
+            primary_daily_carry_bps: None,
+            hedge_daily_carry_bps: None,
+            carry_rates_synchronous: true,
+        }
+    }
 }
 
 /// Funding settlement blackout & exit-threshold adjustment config. Default `enabled = false`.
@@ -2781,6 +2800,7 @@ mod tests {
                     next_settlement_ms: now_ms + 30_000,
                     primary_funding_bps_per_period: 3.0,
                     hedge_funding_bps_per_period: 0.0,
+                    ..FundingClockSample::default()
                 }),
                 reference_oracles: Some(&good_oracles),
                 hedge_rtt_ms: Some(40.0),
@@ -2911,6 +2931,7 @@ mod tests {
                 next_settlement_ms: now_ms + 30_000,
                 primary_funding_bps_per_period: f64::NAN,
                 hedge_funding_bps_per_period: 0.0,
+                ..FundingClockSample::default()
             }),
             reference_oracles: Some(&[ReferenceOracleSample {
                 source_id: "s1".into(),

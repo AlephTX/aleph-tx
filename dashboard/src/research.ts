@@ -59,6 +59,9 @@ export interface NormalizedResearchRun {
   trackBadge: TrackBadge
   selectedArm: string
   recommendedStatus: string | null
+  splitRole?: string | null
+  decisionUnit?: string | null
+  coverageSufficient10h?: boolean | null
   killReason: string | null
   observedUtc: string | null
   evidenceSha256: string | null
@@ -125,9 +128,27 @@ function badgeTone(raw: unknown, trackId: string): BadgeTone {
 
 export function verdictTone(verdict: string): BadgeTone {
   const upper = verdict.trim().toUpperCase()
-  if (upper === 'PASS' || upper === 'PROMOTE' || upper === 'OK') return 'ok'
-  if (upper === 'KILL' || upper === 'FAIL' || upper === 'REJECT') return 'bad'
-  if (upper === 'WARN' || upper === 'HOLD' || upper === 'NOT_EVALUATED') return 'warn'
+  if (upper === 'PASS' || upper === 'PROMOTE' || upper === 'OK' || upper === 'SURVIVED') {
+    return 'ok'
+  }
+  if (
+    upper === 'KILL' ||
+    upper === 'FAIL' ||
+    upper === 'REJECT' ||
+    upper === 'BREAKER_KILLED' ||
+    upper === 'DEAD' ||
+    upper === 'REJECTED_INCOMPLETE_COVERAGE'
+  ) {
+    return 'bad'
+  }
+  if (
+    upper === 'WARN' ||
+    upper === 'HOLD' ||
+    upper === 'NOT_EVALUATED' ||
+    upper === 'SUB_10H_DIAGNOSTIC_WINDOW'
+  ) {
+    return 'warn'
+  }
   return 'idle'
 }
 
@@ -207,6 +228,10 @@ function parseTearsheetRun(raw: JsonObj, index: number): NormalizedResearchRun {
     trackBadge: { trackId, label, policy, tone },
     selectedArm,
     recommendedStatus: null,
+    splitRole: strOrNull(raw.split_role),
+    decisionUnit: strOrNull(raw.decision_unit),
+    coverageSufficient10h:
+      typeof raw.coverage_sufficient_10h === 'boolean' ? raw.coverage_sufficient_10h : null,
     killReason: breaker.counterexamples[0] ?? null,
     observedUtc: strOrNull(raw.observed_utc),
     evidenceSha256: strOrNull(raw.evidence_sha256),
@@ -261,6 +286,14 @@ function parseResearchManifestRun(raw: JsonObj, index: number): NormalizedResear
     },
     selectedArm,
     recommendedStatus: strOrNull(raw.recommended_status),
+    splitRole: strOrNull(raw.split_role),
+    decisionUnit: strOrNull(raw.decision_unit) ?? strOrNull(summary.decision_unit),
+    coverageSufficient10h:
+      typeof raw.coverage_sufficient_10h === 'boolean'
+        ? raw.coverage_sufficient_10h
+        : typeof summary.coverage_sufficient_10h === 'boolean'
+          ? summary.coverage_sufficient_10h
+          : null,
     killReason,
     observedUtc: strOrNull(raw.observed_utc),
     evidenceSha256: strOrNull(raw.evidence_sha256),
@@ -429,8 +462,8 @@ export function summarizeTrackIsolation(
 
     for (const r of list) {
       const v = r.breaker.verdict.toUpperCase()
-      if (v === 'PASS' || v === 'PROMOTE') passCount += 1
-      else if (v === 'KILL' || v === 'FAIL' || v === 'REJECT') {
+      if (v === 'PASS' || v === 'PROMOTE' || v === 'SURVIVED') passCount += 1
+      else if (v === 'KILL' || v === 'FAIL' || v === 'REJECT' || v === 'BREAKER_KILLED') {
         failOrKillCount += 1
         worstVerdict = v
       } else if (worstVerdict === 'PASS') {

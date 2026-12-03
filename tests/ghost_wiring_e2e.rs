@@ -478,11 +478,13 @@ fn ghost_wiring_track02_depth_clip_carry_exit_hybrid_and_portfolio_allocator() {
         next_settlement_ms: 10_000,
         primary_funding_bps_per_period: 0.0,
         hedge_funding_bps_per_period: 5.0,
+        ..FundingClockSample::default()
     });
     let fc_neg = Some(FundingClockSample {
         next_settlement_ms: 10_000,
         primary_funding_bps_per_period: 0.0,
         hedge_funding_bps_per_period: -5.0,
+        ..FundingClockSample::default()
     });
     let frames = vec![
         mk_f(
@@ -544,11 +546,13 @@ fn ghost_wiring_track02_depth_clip_carry_exit_hybrid_and_portfolio_allocator() {
         next_settlement_ms: 10_000,
         primary_funding_bps_per_period: 0.0,
         hedge_funding_bps_per_period: 0.25,
+        ..FundingClockSample::default()
     });
     let fc_hr_neg = Some(FundingClockSample {
         next_settlement_ms: 10_000,
         primary_funding_bps_per_period: 0.20,
         hedge_funding_bps_per_period: 0.0,
+        ..FundingClockSample::default()
     });
     let hr_frames = vec![
         mk_f(

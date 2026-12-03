@@ -35,7 +35,11 @@ from audit_multiple_testing_overfitting import (  # noqa: E402
     series_moments,
     stationary_block_bootstrap,
 )
-from quant_breaker_suite import unwrap_v5b_suite  # noqa: E402
+from quant_breaker_suite import (  # noqa: E402
+    assess_ten_hour_coverage,
+    select_track03_split_block,
+    unwrap_v5b_suite,
+)
 
 COST_SWEEP_BPS: tuple[float, ...] = (0.0, 0.25, 0.50, 1.00)
 
@@ -142,6 +146,7 @@ def _extract_tearsheet_inputs(
     *,
     arm: str | None = None,
     suite: str | None = None,
+    split_role: str | None = None,
 ) -> dict[str, Any]:
     """Normalize generic, v5b-style, and Track 03 JSON into windows, trials, regimes, and notional."""
     unwrapped, suite_siblings, resolved_arm = unwrap_v5b_suite(payload, suite=suite, arm=arm)
@@ -176,6 +181,7 @@ def _extract_tearsheet_inputs(
                         "per_regime": item.get("per_regime") if isinstance(item.get("per_regime"), Mapping) else None,
                     })
         return {
+            "unwrapped": unwrapped,
             "windows": windows,
             "trials": trials,
             "symbol_nets": dict(symbol_nets),
@@ -383,13 +389,10 @@ def _extract_tearsheet_inputs(
                         trials = cand_trials_t1
 
     # 2d. Track 03 `holdout` / `selection_dev` aggregate block (`wp_r_g4_audit_redesign_v1`)
-    if not windows and (
-        isinstance(payload.get("holdout"), Mapping) or isinstance(payload.get("selection_dev"), Mapping)
-    ):
-        block_name = "holdout" if isinstance(payload.get("holdout"), Mapping) else "selection_dev"
-        blk = payload[block_name]
-        net = _first_finite(blk, ("net", "net_cash_usd", "net_usd"))
-        ntl = _first_finite(blk, ("ntl", "traded_notional_usd", "gross_turnover"))
+    block_name, t3_selected = select_track03_split_block(payload, split_role=split_role)
+    if not windows and block_name is not None and t3_selected is not None:
+        net = _first_finite(t3_selected, ("net", "net_cash_usd", "net_usd"))
+        ntl = _first_finite(t3_selected, ("ntl", "traded_notional_usd", "gross_turnover"))
         if net is not None:
             windows.append({
                 "window_id": f"{block_name}_agg",
@@ -455,9 +458,7 @@ def _extract_tearsheet_inputs(
                     symbol_nets[str(s_name)] += s_net
 
     agg_map = payload.get("aggregate") if isinstance(payload.get("aggregate"), Mapping) else None
-    t3_blk = payload.get("holdout") if isinstance(payload.get("holdout"), Mapping) else (
-        payload.get("selection_dev") if isinstance(payload.get("selection_dev"), Mapping) else None
-    )
+    t3_blk = t3_selected
     explicit_notional = _first_finite(
         payload,
         ("total_traded_notional_usd", "portfolio_traded_notional_usd", "traded_notional_usd", "gross_turnover"),
@@ -473,6 +474,7 @@ def _extract_tearsheet_inputs(
     )
 
     return {
+        "unwrapped": unwrapped,
         "windows": windows,
         "trials": trials,
         "symbol_nets": dict(symbol_nets),
@@ -724,6 +726,7 @@ def generate_tearsheet(
     track: str | None = None,
     arm: str | None = None,
     suite: str | None = None,
+    split_role: str | None = None,
     initial_capital: float = 500.0,
     hac_max_lag: int | None = None,
     bootstrap_block_len: float = 4.0,
@@ -732,7 +735,17 @@ def generate_tearsheet(
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Generate structured institutional tearsheet dictionary from 10h window results."""
-    extracted = _extract_tearsheet_inputs(payload, arm=arm, suite=suite)
+    extracted = _extract_tearsheet_inputs(payload, arm=arm, suite=suite, split_role=split_role)
+    coverage = assess_ten_hour_coverage(
+        payload,
+        extracted["unwrapped"],
+        payload.get("windows") if isinstance(payload, Mapping) else None,
+    )
+    decision_unit = (
+        "sub_10h_diagnostic_window"
+        if coverage["coverage_sufficient_10h"] is False
+        else "10h_independent_window"
+    )
     windows: list[dict[str, Any]] = extracted["windows"]
     if not windows:
         raise ValueError("no valid window PnL observations found in input payload")
@@ -847,7 +860,10 @@ def generate_tearsheet(
         "schema": "alephtx_quant_tearsheet_v1",
         "track_badge": resolve_track_badge(payload, track_override=track),
         "selected_arm": extracted["selected_arm"],
-        "decision_unit": "10h_independent_window",
+        "split_role": split_role,
+        "decision_unit": decision_unit,
+        "coverage_sufficient_10h": coverage["coverage_sufficient_10h"],
+        "coverage_evidence": coverage,
         "annualization_factor": None,
         "window_count": t_len,
         "window_ids": [w["window_id"] for w in windows],
@@ -861,6 +877,8 @@ def generate_tearsheet(
             "total_pnl_usd": risk["total_pnl_usd"],
             "dsr_effective_trials": effective_trials,
             "m_cum_env_applied": env_mcum,
+            "decision_unit": decision_unit,
+            "coverage_sufficient_10h": coverage["coverage_sufficient_10h"],
         },
         "statistics": {
             "psr_zero": psr_zero,
@@ -1257,6 +1275,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--track", type=str, default=None, help="Explicit track badge (track01|track02|track03)")
     parser.add_argument("--suite", type=str, default=None, help="Optional suite selector for nested v5b JSON")
     parser.add_argument("--arm", type=str, default=None, help="Optional arm name for multi-arm JSON")
+    parser.add_argument(
+        "--split-role",
+        choices=("selection_dev", "diagnostic", "sealed_holdout"),
+        default="selection_dev",
+        help="Authorized split selector for Track 03 payloads",
+    )
     parser.add_argument("--initial-capital", type=float, default=500.0)
     parser.add_argument("--hac-max-lag", type=int, default=None)
     parser.add_argument("--bootstrap-block-len", type=float, default=4.0)
@@ -1275,6 +1299,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         track=args.track,
         arm=args.arm,
         suite=args.suite,
+        split_role=args.split_role,
         initial_capital=args.initial_capital,
         hac_max_lag=args.hac_max_lag,
         bootstrap_block_len=args.bootstrap_block_len,

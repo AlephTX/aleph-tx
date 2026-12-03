@@ -159,6 +159,18 @@ def run_research_pipeline(
         raise RunnerGateBlockedError(str(exc)) from exc
 
     payload = json.loads(in_path.read_text(encoding="utf-8"))
+    if isinstance(payload, Mapping):
+        declared_split = str(payload.get("split_role") or payload.get("split") or "").strip().lower()
+        if declared_split:
+            is_holdout_payload = declared_split in ("holdout", "sealed_holdout", "holdout_vault")
+            if is_holdout_payload and split_role != "sealed_holdout":
+                raise RunnerGateBlockedError(
+                    f"payload declares split {declared_split!r}, refusing evaluation under split_role={split_role!r}"
+                )
+            if not is_holdout_payload and split_role == "sealed_holdout":
+                raise RunnerGateBlockedError(
+                    f"payload declares split {declared_split!r}, refusing evaluation under split_role='sealed_holdout'"
+                )
     markout_payload = json.loads(mk_path.read_text(encoding="utf-8")) if mk_path is not None else None
     param_payload = json.loads(pg_path.read_text(encoding="utf-8")) if pg_path is not None else None
     degraded_payload = json.loads(dg_path.read_text(encoding="utf-8")) if dg_path is not None else None
@@ -166,14 +178,18 @@ def run_research_pipeline(
     cfg = thresholds or BreakerThresholds()
 
     # Stage 3: Adversarial 5-attack Breaker
-    breaker_report = run_breaker_suite(
-        payload,
-        param_neighborhood=param_payload,
-        latency_cohorts=degraded_payload,
-        arm=arm,
-        suite=suite,
-        thresholds=cfg,
-    )
+    try:
+        breaker_report = run_breaker_suite(
+            payload,
+            param_neighborhood=param_payload,
+            latency_cohorts=degraded_payload,
+            arm=arm,
+            suite=suite,
+            split_role=split_role,
+            thresholds=cfg,
+        )
+    except ValueError as exc:
+        raise RunnerGateBlockedError(str(exc)) from exc
 
     out_path.mkdir(parents=True, exist_ok=True)
     breaker_file = out_path / "breaker_report.json"
@@ -183,20 +199,24 @@ def run_research_pipeline(
     )
 
     # Stage 4: Institutional TearSheet (JSON + zero-CDN HTML)
-    tearsheet = generate_tearsheet(
-        payload,
-        markout_payload=markout_payload,
-        breaker_payload=breaker_report,
-        track=track,
-        arm=arm,
-        suite=suite,
-        initial_capital=cfg.initial_capital_usd,
-        hac_max_lag=hac_max_lag,
-        bootstrap_block_len=bootstrap_block_len,
-        bootstrap_n=bootstrap_n,
-        bootstrap_seed=bootstrap_seed,
-        env=env,
-    )
+    try:
+        tearsheet = generate_tearsheet(
+            payload,
+            markout_payload=markout_payload,
+            breaker_payload=breaker_report,
+            track=track,
+            arm=arm,
+            suite=suite,
+            split_role=split_role,
+            initial_capital=cfg.initial_capital_usd,
+            hac_max_lag=hac_max_lag,
+            bootstrap_block_len=bootstrap_block_len,
+            bootstrap_n=bootstrap_n,
+            bootstrap_seed=bootstrap_seed,
+            env=env,
+        )
+    except ValueError as exc:
+        raise RunnerGateBlockedError(str(exc)) from exc
     tearsheet_json = out_path / "tearsheet.json"
     tearsheet_html = out_path / "tearsheet.html"
     write_tearsheet(tearsheet, output_json=tearsheet_json, output_html=tearsheet_html)
@@ -204,8 +224,16 @@ def run_research_pipeline(
     # Stage 5: Provenance manifest + optional append-only inventory record
     observed_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     verdict = str(breaker_report["verdict"])
-    recommended_status = "DEAD" if verdict == "BREAKER_KILLED" else "CANDIDATE"
-    kill_reason = _format_kill_reason(breaker_report) if recommended_status == "DEAD" else ""
+    coverage_ok = tearsheet.get("coverage_sufficient_10h") is not False
+    if verdict == "BREAKER_KILLED":
+        recommended_status = "DEAD"
+    elif not coverage_ok:
+        recommended_status = "REJECTED_INCOMPLETE_COVERAGE"
+    else:
+        recommended_status = "CANDIDATE"
+    kill_reason = _format_kill_reason(breaker_report) if recommended_status == "DEAD" else (
+        "incomplete_10h_coverage" if not coverage_ok else ""
+    )
     evidence_sha256 = _sha256_file(tearsheet_json)
     m_cum_env = _parse_positive_int_env("ALEPH_MCUM_TRIALS", env=env)
     ts_summary = tearsheet.get("summary") or {}
@@ -219,6 +247,8 @@ def run_research_pipeline(
         "suite": suite,
         "arm": tearsheet.get("selected_arm"),
         "split_role": split_role,
+        "decision_unit": tearsheet.get("decision_unit"),
+        "coverage_sufficient_10h": tearsheet.get("coverage_sufficient_10h"),
         "m_cum_effective": m_cum_effective,
         "m_cum_env_applied": m_cum_env,
         "dead_gate": gate_decision,
@@ -236,6 +266,8 @@ def run_research_pipeline(
             "dsr_effective_trials": m_cum_effective,
             "m_cum_effective": m_cum_effective,
             "m_cum_env_applied": m_cum_env,
+            "decision_unit": tearsheet.get("decision_unit"),
+            "coverage_sufficient_10h": tearsheet.get("coverage_sufficient_10h"),
             "killed_attacks": breaker_report["killed_attacks"],
             "not_evaluated_attacks": breaker_report["not_evaluated_attacks"],
         },

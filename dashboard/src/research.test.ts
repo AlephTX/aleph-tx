@@ -5,6 +5,7 @@ import {
   parseResearchJsonText,
   parseResearchPayload,
   summarizeTrackIsolation,
+  verdictTone,
 } from './research'
 
 describe('research TearSheet & Breaker strict parser', () => {
@@ -104,5 +105,35 @@ describe('research TearSheet & Breaker strict parser', () => {
       parseResearchPayload({ schema: 'unknown_schema_v99', foo: 'bar' }),
     ).toThrow(/Unsupported schema/)
     expect(() => parseResearchPayload([])).toThrow(/empty/)
+  })
+
+  it('maps SURVIVED and BREAKER_KILLED verdict tones and parses sub-10h coverage metadata', () => {
+    expect(verdictTone('SURVIVED')).toBe('ok')
+    expect(verdictTone('BREAKER_KILLED')).toBe('bad')
+    expect(verdictTone('REJECTED_INCOMPLETE_COVERAGE')).toBe('bad')
+    expect(verdictTone('SUB_10H_DIAGNOSTIC_WINDOW')).toBe('warn')
+
+    const [run] = parseResearchPayload({
+      schema: 'alephtx_quant_research_run_v1',
+      strategy_family: 'sub10h_probe',
+      track: 'track02',
+      arm: 'canary',
+      split_role: 'diagnostic',
+      decision_unit: 'sub_10h_diagnostic_window',
+      coverage_sufficient_10h: false,
+      breaker_verdict: 'BREAKER_KILLED',
+      recommended_status: 'DEAD',
+      kill_reason: 'incomplete_10h_coverage',
+      summary: {
+        window_count: 1,
+        total_pnl_usd: 9.0,
+      },
+    })
+    expect(run?.decisionUnit).toBe('sub_10h_diagnostic_window')
+    expect(run?.coverageSufficient10h).toBe(false)
+    expect(run?.splitRole).toBe('diagnostic')
+    const summary = summarizeTrackIsolation([run!])[0]!
+    expect(summary.failOrKillCount).toBe(1)
+    expect(summary.worstBreakerVerdict).toBe('BREAKER_KILLED')
   })
 })

@@ -143,7 +143,7 @@ impl<'a> SameKernelSession<'a> {
         })
     }
 
-    fn submit_and_dispatch(
+    pub(super) fn submit_and_dispatch(
         &mut self,
         req: SameKernelSubmitReq,
         frame: &BasisReplayFrame,
@@ -162,7 +162,11 @@ impl<'a> SameKernelSession<'a> {
                 } else {
                     OmsSide::Sell
                 },
-                time_in_force: OmsTimeInForce::Gtt,
+                time_in_force: if req.time_in_force.is_post_only() {
+                    OmsTimeInForce::Alo
+                } else {
+                    OmsTimeInForce::Gtt
+                },
                 reduce_only: req.reduce_only,
                 price: req.limit_price,
                 qty: req.qty,
@@ -178,6 +182,7 @@ impl<'a> SameKernelSession<'a> {
             is_buy: req.is_buy,
             qty: req.qty,
             limit_price: req.limit_price,
+            time_in_force: req.time_in_force,
             reduce_only: req.reduce_only,
             exec_at_ms: if delay == 0 {
                 0
@@ -222,22 +227,26 @@ impl<'a> SameKernelSession<'a> {
                         self.lighter_market_id,
                     ),
                 };
-            let (filled, vwap, fee_usd, realized_usd) = execute_leg_with_depletion_vwap(
-                paired,
-                raw_book,
-                self.depletion.as_mut(),
-                BookExecParams {
-                    step_size,
-                    fee_bps,
-                    is_buy: order.is_buy,
-                    qty: order.qty,
-                    limit_price: order.limit_price,
-                    reduce_only: order.reduce_only,
-                },
-                leg_pos,
-                leg_cost,
-                &mut self.ledger,
-            )?;
+            let (filled, vwap, fee_usd, realized_usd) = if order.time_in_force.is_post_only() {
+                (Decimal::ZERO, Decimal::ZERO, 0.0, 0.0)
+            } else {
+                execute_leg_with_depletion_vwap(
+                    paired,
+                    raw_book,
+                    self.depletion.as_mut(),
+                    BookExecParams {
+                        step_size,
+                        fee_bps,
+                        is_buy: order.is_buy,
+                        qty: order.qty,
+                        limit_price: order.limit_price,
+                        reduce_only: order.reduce_only,
+                    },
+                    leg_pos,
+                    leg_cost,
+                    &mut self.ledger,
+                )?
+            };
             if filled > Decimal::ZERO {
                 gw.simulate_fill(&order.client_id, filled, vwap)?;
             }
@@ -336,51 +345,6 @@ impl<'a> SameKernelSession<'a> {
         }
     }
 
-    fn dispatch_flatten_leg(
-        &mut self,
-        leg: SequentialLeg,
-        frame: &BasisReplayFrame,
-        slip_bps: f64,
-        count_as_drain: bool,
-    ) -> Result<()> {
-        let (pos, step, book) = match leg {
-            SequentialLeg::Entropy => (
-                self.inv_primary,
-                self.cfg.constraints.primary_step_size,
-                &frame.primary,
-            ),
-            SequentialLeg::Lighter => (
-                self.inv_hedge,
-                self.cfg.constraints.hedge_step_size,
-                &frame.hedge,
-            ),
-        };
-        if pos.abs() <= self.dust {
-            return Ok(());
-        }
-        let is_buy = pos < Decimal::ZERO;
-        let qty = quantize_step_qty(pos.abs(), step).unwrap_or(Decimal::ZERO);
-        let touch = if is_buy { book.ask_px } else { book.bid_px };
-        if qty > Decimal::ZERO
-            && let Some(limit_price) = replay_protective_limit(touch, is_buy, slip_bps)
-        {
-            let client_id = self.engine.allocate_client_id(leg);
-            let _ = self.submit_and_dispatch(
-                SameKernelSubmitReq {
-                    kind: SameKernelOrderKind::Flatten { count_as_drain },
-                    leg,
-                    client_id,
-                    is_buy,
-                    qty,
-                    limit_price,
-                    reduce_only: true,
-                },
-                frame,
-            )?;
-        }
-        Ok(())
-    }
-
     fn handle_action(&mut self, frame: &BasisReplayFrame, action: SequentialAction) -> Result<()> {
         let mut cur = action;
         loop {
@@ -410,6 +374,7 @@ impl<'a> SameKernelSession<'a> {
                     is_buy,
                     qty,
                     limit_price,
+                    time_in_force: OmsTimeInForce::Gtt,
                     reduce_only,
                 },
                 SequentialAction::DispatchLeg2 {
@@ -429,6 +394,7 @@ impl<'a> SameKernelSession<'a> {
                     is_buy,
                     qty,
                     limit_price,
+                    time_in_force: OmsTimeInForce::Ioc,
                     reduce_only,
                 },
                 SequentialAction::DispatchOrphanUnwind {
@@ -437,6 +403,7 @@ impl<'a> SameKernelSession<'a> {
                     is_buy,
                     qty,
                     limit_price,
+                    time_in_force,
                     reduce_only,
                     ..
                 } => SameKernelSubmitReq {
@@ -446,6 +413,7 @@ impl<'a> SameKernelSession<'a> {
                     is_buy,
                     qty,
                     limit_price,
+                    time_in_force,
                     reduce_only,
                 },
                 SequentialAction::EmergencyReduceLeg {
@@ -466,6 +434,7 @@ impl<'a> SameKernelSession<'a> {
                         is_buy,
                         qty,
                         limit_price,
+                        time_in_force: OmsTimeInForce::Ioc,
                         reduce_only,
                     }
                 }

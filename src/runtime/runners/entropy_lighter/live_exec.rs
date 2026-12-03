@@ -47,6 +47,7 @@ pub(crate) struct LiveLegOrder<'a> {
     pub(crate) limit_price: Decimal,
     pub(crate) reduce_only: bool,
     pub(crate) intent_kind: ExecutionIntentKind,
+    pub(crate) time_in_force: OmsTimeInForce,
     pub(crate) now_ms: u64,
 }
 
@@ -273,6 +274,7 @@ pub(crate) async fn cancel_and_flatten_live(
                         limit_price: px,
                         reduce_only: true,
                         intent_kind: ExecutionIntentKind::ReduceOnlyExit,
+                        time_in_force: OmsTimeInForce::Ioc,
                         now_ms: ctx.clock.now_unix_ms(),
                     };
                     match execute_live_leg(ctx, &leg_order).await {
@@ -480,7 +482,7 @@ pub(crate) async fn execute_live_leg(
             } else {
                 OmsSide::Sell
             },
-            time_in_force: OmsTimeInForce::Ioc,
+            time_in_force: order_req.time_in_force,
             reduce_only: order_req.reduce_only,
             price_ticks,
             lots,
@@ -562,12 +564,16 @@ async fn execute_entropy_leg(
     order_req: &LiveLegOrder<'_>,
     trace: &mut LatencyTrace,
 ) -> Result<(Decimal, Decimal, Option<String>, String)> {
+    let hl_tif = match order_req.time_in_force {
+        OmsTimeInForce::Alo => HlTif::Alo,
+        OmsTimeInForce::Ioc | OmsTimeInForce::Gtt | OmsTimeInForce::Fok => HlTif::Ioc,
+    };
     let order = ctx.handles.hl_market.asset.normalize_order(PerpOrder {
         is_buy: order_req.is_buy,
         limit_price: order_req.limit_price,
         size: order_req.qty,
         reduce_only: order_req.reduce_only,
-        time_in_force: HlTif::Ioc,
+        time_in_force: hl_tif,
         client_order_id: Some(order_req.client_id.to_owned()),
     })?;
     let wire = OrderWire::new(
@@ -719,13 +725,17 @@ async fn execute_lighter_leg(
         .context("Lighter price overflow")?;
     trace.set_signed(ctx.clock.now_monotonic_ns());
     trace.set_wire_sent(ctx.clock.now_monotonic_ns());
+    let lt_type = match order_req.time_in_force {
+        OmsTimeInForce::Alo => LighterOrderType::PostOnly,
+        OmsTimeInForce::Ioc | OmsTimeInForce::Gtt | OmsTimeInForce::Fok => LighterOrderType::Ioc,
+    };
     let submit_res = ctx
         .lighter_trading
         .place_order(LighterOrderParams {
             side,
             size: qty_f,
             price: px_f,
-            order_type: LighterOrderType::Ioc,
+            order_type: lt_type,
             reduce_only: order_req.reduce_only,
         })
         .await;

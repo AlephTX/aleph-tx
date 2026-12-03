@@ -297,3 +297,220 @@ fn same_kernel_records_200ms_cancel_in_flight_toxic_fill_and_preserves_budget_wi
         "500ms budget window must recover at t=1600"
     );
 }
+
+#[test]
+fn track02_async_8h_vs_1h_funding_computes_paired_daily_carry_without_false_flatten() {
+    use crate::strategy::basis_core::FundingSettlementConfig;
+    use crate::strategy::basis_replay::PerpFrame;
+    use crate::strategy::relative_value::{
+        Book, FundingForecast, FundingPoint, Level, MarketFrame, Oracle, OracleMode,
+    };
+    use crate::strategy::track02_allocator::{
+        FundingCarryExitConfig, FundingCarryExitDecision, Track02ExtensionsConfig,
+        evaluate_track02_carry_exit_from_clock,
+    };
+
+    let mk_rv_book = |ms: u64, market: &str, bid: &str, ask: &str| Book {
+        market: market.into(),
+        timestamp_ms: ms,
+        tradable: true,
+        bids: vec![Level {
+            price: dec(bid),
+            contracts: dec("20"),
+        }],
+        asks: vec![Level {
+            price: dec(ask),
+            contracts: dec("20"),
+        }],
+        bounds: None,
+        available_notional: dec("50000"),
+    };
+    let mk_pt = |at_ms: u64, rate: &str| FundingPoint {
+        at_ms,
+        rate: dec(rate),
+        uncertainty_bps: dec("0"),
+        oracle_price: dec("100"),
+    };
+    let now = 10_000_000_u64;
+    // Primary settles every 8h (+1 bp = +3 bps/day), hedge settles every 1h (+0.4 bp = +9.6 bps/day)
+    // Net paired daily carry when long primary = +9.6 - 3.0 = +6.6 bps/day (HOLD!).
+    let f_pos = PerpFrame {
+        now_ms: now,
+        equity_session: None,
+        legs: [
+            MarketFrame {
+                book: mk_rv_book(now, "p", "99.98", "100.00"),
+                oracle: Oracle {
+                    price: dec("99.99"),
+                    timestamp_ms: now,
+                    mode: OracleMode::LiveExternal,
+                },
+                forecast: Some(FundingForecast {
+                    observed_at_ms: now,
+                    payments: vec![
+                        mk_pt(now + 1_000_000, "0.0001"),
+                        mk_pt(now + 1_000_000 + 28_800_000, "0.0001"),
+                    ],
+                }),
+                settled: Vec::new(),
+                witnessed_settlements: Vec::new(),
+            },
+            MarketFrame {
+                book: mk_rv_book(now, "h", "100.10", "100.12"),
+                oracle: Oracle {
+                    price: dec("100.11"),
+                    timestamp_ms: now,
+                    mode: OracleMode::LiveExternal,
+                },
+                forecast: Some(FundingForecast {
+                    observed_at_ms: now,
+                    payments: vec![
+                        mk_pt(now + 200_000, "0.00004"),
+                        mk_pt(now + 200_000 + 3_600_000, "0.00004"),
+                    ],
+                }),
+                settled: Vec::new(),
+                witnessed_settlements: Vec::new(),
+            },
+        ],
+        reference: Oracle::MISSING_CAPTURE,
+    };
+    let mut f_neg = f_pos.clone();
+    f_neg.legs[1].forecast.as_mut().unwrap().payments = vec![
+        mk_pt(now + 200_000, "-0.00004"),
+        mk_pt(now + 200_000 + 3_600_000, "-0.00004"),
+    ];
+    let b_frames = basis_frames_from_perp_frames(
+        &[
+            f_pos,
+            PerpFrame {
+                now_ms: now + 100,
+                ..f_neg
+            },
+        ],
+        0,
+        Decimal::ONE,
+        Decimal::ONE,
+        SessionRegime::OffHours,
+    )
+    .unwrap();
+    let ext = Track02ExtensionsConfig {
+        funding_carry_exit: Some(FundingCarryExitConfig {
+            min_carry_bps_per_day: 2.0,
+            convergence_complete_bps: 0.4,
+            adverse_carry_flatten_bps_per_day: -4.0,
+            max_hold_hours: 72.0,
+            hold_until_convergence_complete: false,
+        }),
+        ..Track02ExtensionsConfig::default()
+    };
+    // +6.6 bps/day -> HoldForCarry (NOT false UrgentFlatten!)
+    assert_eq!(
+        evaluate_track02_carry_exit_from_clock(&ext, b_frames[0].funding_clock, true, 0.2, 60_000),
+        Some(FundingCarryExitDecision::HoldForCarry)
+    );
+    // -12.6 bps/day -> UrgentFlatten
+    assert_eq!(
+        evaluate_track02_carry_exit_from_clock(&ext, b_frames[1].funding_clock, true, 0.2, 60_000),
+        Some(FundingCarryExitDecision::UrgentFlatten)
+    );
+    // Missing funding context must remain None rather than fabricating 0.0 carry.
+    assert_eq!(
+        evaluate_track02_carry_exit_from_clock(&ext, None, true, 0.2, 60_000),
+        None
+    );
+    let _ = FundingSettlementConfig::default();
+}
+
+#[test]
+fn track02_carry_timeout_independence_adverse_preconvergence_exit_and_hybrid_ioc_slice() {
+    use crate::strategy::track02_allocator::{
+        FundingCarryExitConfig, HybridHedgePlanner, Track02ExtensionsConfig,
+    };
+
+    // 1. max_hold_ms=60_000 timeout is NEVER vetoed by positive HoldForCarry;
+    //    AND adverse -24 bps/day carry urgently exits even while basis spread has NOT converged!
+    let mut cfg = base_same_kernel_cfg(1_000, 70_000);
+    cfg.core.max_hold_ms = 60_000;
+    cfg.track02_extensions = Some(Track02ExtensionsConfig {
+        funding_carry_exit: Some(FundingCarryExitConfig {
+            min_carry_bps_per_day: 2.0,
+            convergence_complete_bps: 0.4,
+            adverse_carry_flatten_bps_per_day: -4.0,
+            max_hold_hours: 72.0,
+            hold_until_convergence_complete: true,
+        }),
+        funding_periods_per_day: 24.0,
+        ..Track02ExtensionsConfig::default()
+    });
+    let fc_good = Some(FundingClockSample {
+        next_settlement_ms: 1_800_000,
+        primary_funding_bps_per_period: 0.0,
+        hedge_funding_bps_per_period: 0.5, // +12 bps/day
+        ..FundingClockSample::default()
+    });
+    let mut f_en = mk_frame(1_000, "99.98", "100.00", "100.14", "100.16");
+    f_en.funding_clock = fc_good;
+    let mut f_to = mk_frame(62_000, "99.98", "100.00", "100.14", "100.16"); // basis unconverged!
+    f_to.funding_clock = fc_good;
+    let rep_to = run_same_kernel_basis_replay(&cfg, &[f_en.clone(), f_to]).unwrap();
+    assert_eq!(
+        rep_to.exits_filled, 1,
+        "carry must not veto core max_hold_ms timeout"
+    );
+
+    let mut f_adv = mk_frame(5_000, "99.98", "100.00", "100.14", "100.16"); // basis still unconverged!
+    f_adv.funding_clock = Some(FundingClockSample {
+        next_settlement_ms: 1_800_000,
+        primary_funding_bps_per_period: 1.0,
+        hedge_funding_bps_per_period: 0.0, // -24 bps/day <= -4.0
+        ..FundingClockSample::default()
+    });
+    let rep_adv = run_same_kernel_basis_replay(&cfg, &[f_en, f_adv]).unwrap();
+    assert_eq!(
+        rep_adv.exits_filled, 1,
+        "adverse carry must exit before basis convergence"
+    );
+    assert!(rep_adv.track02_carry_urgent_flattens >= 1);
+
+    // 2. HybridHedgePlanner splits urgent IOC slice across spread (50ms immediate fill)
+    //    instead of putting full orphan qty at passive touch as IOC and timing out at 0 fills.
+    let mut hyb = base_same_kernel_cfg(1_000, 5_000);
+    hyb.core.clip_usd = 100.0;
+    hyb.core.max_order_usd = 100.0;
+    hyb.core.max_notional_usd = 500.0;
+    hyb.execution_latency.primary_order_delay_ms = 0;
+    hyb.execution_latency.hedge_order_delay_ms = 50;
+    hyb.execution_latency.orphan_unwind = OrphanUnwindConfig {
+        enabled: true,
+        unwind_delay_ms: 0,
+        protective_limit_bps: 15.0,
+        max_retries: 3,
+        retry_interval_ms: 50,
+        max_hold_ms: 1_000,
+    };
+    hyb.track02_extensions = Some(Track02ExtensionsConfig {
+        hybrid_hedge: Some(HybridHedgePlanner {
+            ioc_escalation_threshold_base: 5.0,
+            tight_spread_bps: 3.0,
+            min_passive_fraction_when_calm: 0.70,
+        }),
+        hybrid_max_passive_wait_ms: 500,
+        ..Track02ExtensionsConfig::default()
+    });
+    let rep_hyb = run_same_kernel_basis_replay(
+        &hyb,
+        &[
+            mk_frame(1_000, "99.98", "100.00", "100.20", "100.22"), // Leg1 fills
+            mk_frame(1_050, "99.98", "100.00", "100.06", "100.08"), // Leg2 misses slightly, PlaceBoundedHedge triggers!
+            mk_frame(1_100, "99.98", "100.00", "100.06", "100.08"), // urgent IOC slice executes cleanly!
+            mk_frame(1_200, "99.98", "100.00", "100.06", "100.08"),
+        ],
+    )
+    .unwrap();
+    assert!(rep_hyb.track02_hybrid_hedge_plans >= 1);
+    assert!(
+        rep_hyb.orphan_unwind_fills >= 1,
+        "hybrid hedge urgent IOC slice must fill across spread instead of 0-fill timeout: {rep_hyb:?}"
+    );
+}

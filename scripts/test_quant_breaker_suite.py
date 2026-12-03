@@ -324,6 +324,49 @@ class QuantBreakerSuiteTest(unittest.TestCase):
         self.assertAlmostEqual(r3["summary"]["total_net_usd"], -32.0)
         self.assertAlmostEqual(r3["summary"]["total_traded_notional_usd"], 2_000_000.0)
 
+    def test_selection_dev_never_shadowed_by_holdout_and_sub_10h_kills(self) -> None:
+        dual_split = {
+            "schema": "wp_r_g4_audit_redesign_v1",
+            "wp_r2_redesign": {
+                "canary_45_60": {
+                    "selection_dev": {"windows": 4, "ntl": 500_000.0, "net": -20.0},
+                    "holdout": {"windows": 4, "ntl": 500_000.0, "net": 100.0},
+                }
+            },
+        }
+        sel_res = run_breaker_suite(
+            dual_split,
+            suite="wp_r2_redesign",
+            arm="canary_45_60",
+            split_role="selection_dev",
+            thresholds=BreakerThresholds(strict=False),
+        )
+        self.assertEqual(sel_res["verdict"], "BREAKER_KILLED")
+        self.assertAlmostEqual(sel_res["summary"]["total_net_usd"], -20.0)
+
+        short_portfolio = {
+            "symbol_count": 3,
+            "full_10h_symbol_count": 0,
+            "portfolio_net_cash_usd": 12.0,
+            "portfolio_traded_notional_usd": 40_000.0,
+            "symbols": [
+                {
+                    "symbol": f"SYM{i}",
+                    "report": {
+                        "net_cash_usd": 4.0,
+                        "traded_notional_usd": 13_333.0,
+                        "eval_duration_ms": 9_000,
+                        "is_full_10h_continuous": False,
+                    },
+                }
+                for i in range(3)
+            ],
+        }
+        res_short = run_breaker_suite(short_portfolio, thresholds=BreakerThresholds(strict=False))
+        self.assertEqual(res_short["verdict"], "BREAKER_KILLED")
+        self.assertIn("attack_3_worst_window", res_short["killed_attacks"])
+        self.assertFalse(res_short["coverage_sufficient_10h"])
+
 
 if __name__ == "__main__":
     unittest.main()

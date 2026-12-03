@@ -54,8 +54,8 @@ use crate::strategy::oneleg::{
 use crate::strategy::slow_band::{CorporateActionGuard, SlowBandConfig, SlowBandTracker};
 use crate::strategy::tail_risk::{AdlDeltaBreakerConfig, TailRiskConfig};
 use crate::strategy::track02_allocator::{
-    BpsPerPeriod, DepthLevel, FundingCarryExitDecision, Track02ExtensionsConfig,
-    cap_paired_clip_notional, evaluate_track02_carry_exit,
+    FundingCarryExitDecision, Track02ExtensionsConfig, cap_paired_clip_notional,
+    evaluate_track02_carry_exit_from_clock,
 };
 use crate::strategy::venue_guards::{
     MultiOraclePolicy, VenueMarketMetadata, VenuePreflightPolicy, validate_venue_market_preflight,
@@ -1824,6 +1824,9 @@ pub enum SequentialAction {
         is_buy: bool,
         qty: Decimal,
         limit_price: Decimal,
+        time_in_force: OmsTimeInForce,
+        passive_post_only_qty: Decimal,
+        passive_limit_price: Option<Decimal>,
         reduce_only: bool,
         is_abort_flatten: bool,
         reason: String,
@@ -2472,6 +2475,21 @@ impl SequentialBasisEngine {
         self.counters.persist_reset_count = self.core.counters.persist_reset_count;
         self.counters.toxicity_blocked_entries = self.core.counters.toxicity_blocked_entries;
 
+        if matches!(
+            action,
+            BasisCoreAction::Hold { .. } | BasisCoreAction::EnterPairIoc { .. }
+        ) && let Some(act) = self.try_track02_urgent_carry_flatten(
+            now_ms,
+            mono,
+            entropy_book,
+            lighter_book,
+            daily_loss,
+            ctx.funding_clock,
+            raw_mid_basis_bps.abs(),
+        ) {
+            return act;
+        }
+
         match action {
             BasisCoreAction::Hold { reason } => {
                 if reason == "primary_lease_required"
@@ -2560,25 +2578,19 @@ impl SequentialBasisEngine {
                 qty,
                 mut primary_limit_px,
                 mut hedge_limit_px,
-                ..
+                timed_out,
             } => {
                 if let Some(ext) = self.config.track02_extensions {
-                    let carry_per_period = ctx.funding_clock.map_or(0.0, |fc| {
-                        if self.inv_entropy >= Decimal::ZERO {
-                            fc.hedge_funding_bps_per_period - fc.primary_funding_bps_per_period
-                        } else {
-                            fc.primary_funding_bps_per_period - fc.hedge_funding_bps_per_period
-                        }
-                    });
                     let rem_bps = raw_mid_basis_bps.abs();
                     let held_ms = now_ms.saturating_sub(self.position_opened_ms.unwrap_or(now_ms));
-                    match evaluate_track02_carry_exit(
+                    match evaluate_track02_carry_exit_from_clock(
                         &ext,
-                        BpsPerPeriod(carry_per_period),
+                        ctx.funding_clock,
+                        self.inv_entropy >= Decimal::ZERO,
                         rem_bps,
                         held_ms,
                     ) {
-                        Some(FundingCarryExitDecision::HoldForCarry) => {
+                        Some(FundingCarryExitDecision::HoldForCarry) if !timed_out => {
                             self.counters.track02_carry_holds += 1;
                             self.reconcile_core_idle_after_skip();
                             return SequentialAction::Hold {
@@ -2602,7 +2614,9 @@ impl SequentialBasisEngine {
                                 lighter_book.bid_px * (Decimal::ONE - slip)
                             };
                         }
-                        Some(FundingCarryExitDecision::PassiveUnwind) | None => {}
+                        Some(FundingCarryExitDecision::HoldForCarry)
+                        | Some(FundingCarryExitDecision::PassiveUnwind)
+                        | None => {}
                     }
                 }
                 self.prepare_sequential_leg1_with_gate(
@@ -3119,117 +3133,127 @@ impl SequentialBasisEngine {
         };
 
         // Exit orphans MUST flatten the surviving non-closed leg with reduce_only=true (never re-open).
-        let (target_leg, is_buy, raw_limit_px, reduce_only, is_abort_flatten, reason) =
-            if pending.is_exit_orphan {
-                let flatten_is_buy = !pending.orphan_is_buy;
-                let touch = if flatten_is_buy {
-                    first_book.ask_px
-                } else {
-                    first_book.bid_px
-                };
-                let slip = self.config.orphan_unwind.flatten_slippage_bps / 10_000.0;
-                let slip_dec = Decimal::from_f64_retain(slip).unwrap_or(Decimal::ZERO);
-                let px = if flatten_is_buy {
-                    touch * (Decimal::ONE + slip_dec)
-                } else {
-                    touch * (Decimal::ONE - slip_dec)
-                };
-                (
-                    pending.orphan_leg,
-                    flatten_is_buy,
-                    px,
-                    true,
-                    true,
-                    "exit_leg2_miss_flatten_surviving_leg".to_owned(),
-                )
+        let (
+            target_leg,
+            is_buy,
+            raw_qty,
+            raw_limit_px,
+            time_in_force,
+            passive_post_only_qty,
+            passive_limit_price,
+            reduce_only,
+            is_abort_flatten,
+            reason,
+        ) = if pending.is_exit_orphan {
+            let flatten_is_buy = !pending.orphan_is_buy;
+            let touch = if flatten_is_buy {
+                first_book.ask_px
             } else {
-                let oneleg_cfg = self.config.orphan_unwind.to_oneleg_config();
-                let decision = evaluate_oneleg_recovery(
-                    &oneleg_cfg,
-                    &OneLegRecoveryInput {
-                        first_leg_venue: pending.orphan_leg.to_oneleg_venue(),
-                        first_leg_is_buy: pending.orphan_is_buy,
-                        first_leg_fill_px: pending.leg1_avg_px,
-                        first_leg_current_bid: first_book.bid_px,
-                        first_leg_current_ask: first_book.ask_px,
-                        hedge_venue_touch_px: hedge_touch_px,
-                        roundtrip_fee_bps: self.config.total_roundtrip_fee_bps(),
-                        elapsed_ms: i64::try_from(elapsed_ms).unwrap_or(i64::MAX),
-                    },
-                );
-
-                // Wait up to `unwind_delay_ms` ONLY when the bounded hedge decision hasn't already aborted
-                // on adverse move / expired window, and hasn't crossed `unwind_delay_ms` yet.
-                let abort_immediate = matches!(
-                    decision,
-                    OneLegRecoveryDecision::AbortAndFlattenFirstLeg { .. }
-                );
-                if !abort_immediate && elapsed_ms < self.config.orphan_unwind.unwind_delay_ms {
-                    return SequentialAction::Hold {
-                        reason: "orphan_unwind_delay_waiting",
-                    };
-                }
-
-                match decision {
-                    OneLegRecoveryDecision::PlaceBoundedHedge {
-                        hedge_venue,
-                        hedge_is_buy,
-                        hedge_limit_px,
-                        ..
-                    } => {
-                        let leg = SequentialLeg::from_oneleg_venue(hedge_venue);
-                        let mut eff_px = hedge_limit_px;
-                        if let Some(ext) = self.config.track02_extensions
-                            && let Some(planner) = ext.hybrid_hedge
-                        {
-                            let h_book = Self::book_for(leg, entropy_book, lighter_book);
-                            let sp_bps = ((h_book.ask_px - h_book.bid_px) / h_book.bid_px
-                                * Decimal::new(10_000, 0))
-                            .to_f64()
-                            .unwrap_or(0.0);
-                            let split = planner.plan(
-                                pending.orphan_qty.to_f64().unwrap_or(0.0),
-                                sp_bps,
-                                elapsed_ms,
-                                ext.hybrid_max_passive_wait_ms.max(1),
-                            );
-                            self.counters.track02_hybrid_hedge_plans += 1;
-                            if split.passive_post_only_base > split.urgent_ioc_base
-                                && split.passive_post_only_base > 0.0
-                            {
-                                eff_px = if hedge_is_buy {
-                                    h_book.bid_px
-                                } else {
-                                    h_book.ask_px
-                                };
-                            }
-                        }
-                        (
-                            leg,
-                            hedge_is_buy,
-                            eff_px,
-                            false,
-                            false,
-                            "bounded_orphan_hedge".to_owned(),
-                        )
-                    }
-                    OneLegRecoveryDecision::AbortAndFlattenFirstLeg {
-                        first_leg_venue,
-                        flatten_is_buy,
-                        flatten_limit_px,
-                        reason,
-                        ..
-                    } => {
-                        let leg = SequentialLeg::from_oneleg_venue(first_leg_venue);
-                        (leg, flatten_is_buy, flatten_limit_px, true, true, reason)
-                    }
-                }
+                first_book.bid_px
             };
+            let slip = self.config.orphan_unwind.flatten_slippage_bps / 10_000.0;
+            let slip_dec = Decimal::from_f64_retain(slip).unwrap_or(Decimal::ZERO);
+            let px = if flatten_is_buy {
+                touch * (Decimal::ONE + slip_dec)
+            } else {
+                touch * (Decimal::ONE - slip_dec)
+            };
+            (
+                pending.orphan_leg,
+                flatten_is_buy,
+                pending.orphan_qty,
+                px,
+                OmsTimeInForce::Ioc,
+                Decimal::ZERO,
+                None,
+                true,
+                true,
+                "exit_leg2_miss_flatten_surviving_leg".to_owned(),
+            )
+        } else {
+            let oneleg_cfg = self.config.orphan_unwind.to_oneleg_config();
+            let decision = evaluate_oneleg_recovery(
+                &oneleg_cfg,
+                &OneLegRecoveryInput {
+                    first_leg_venue: pending.orphan_leg.to_oneleg_venue(),
+                    first_leg_is_buy: pending.orphan_is_buy,
+                    first_leg_fill_px: pending.leg1_avg_px,
+                    first_leg_current_bid: first_book.bid_px,
+                    first_leg_current_ask: first_book.ask_px,
+                    hedge_venue_touch_px: hedge_touch_px,
+                    roundtrip_fee_bps: self.config.total_roundtrip_fee_bps(),
+                    elapsed_ms: i64::try_from(elapsed_ms).unwrap_or(i64::MAX),
+                },
+            );
 
-        let qty = match self
-            .constraints
-            .quantize_leg_qty(target_leg, pending.orphan_qty)
-        {
+            // Wait up to `unwind_delay_ms` ONLY when the bounded hedge decision hasn't already aborted
+            // on adverse move / expired window, and hasn't crossed `unwind_delay_ms` yet.
+            let abort_immediate = matches!(
+                decision,
+                OneLegRecoveryDecision::AbortAndFlattenFirstLeg { .. }
+            );
+            if !abort_immediate && elapsed_ms < self.config.orphan_unwind.unwind_delay_ms {
+                return SequentialAction::Hold {
+                    reason: "orphan_unwind_delay_waiting",
+                };
+            }
+
+            match decision {
+                OneLegRecoveryDecision::PlaceBoundedHedge {
+                    hedge_venue,
+                    hedge_is_buy,
+                    hedge_limit_px,
+                    ..
+                } => {
+                    let leg = SequentialLeg::from_oneleg_venue(hedge_venue);
+                    let h_book = Self::book_for(leg, entropy_book, lighter_book);
+                    let (eff_qty, eff_px, tif, passive_q_report, passive_px_report) = self
+                        .plan_track02_hybrid_orphan_slice(
+                            leg,
+                            h_book,
+                            hedge_is_buy,
+                            pending.orphan_qty,
+                            hedge_limit_px,
+                            elapsed_ms,
+                        );
+                    (
+                        leg,
+                        hedge_is_buy,
+                        eff_qty,
+                        eff_px,
+                        tif,
+                        passive_q_report,
+                        passive_px_report,
+                        false,
+                        false,
+                        "bounded_orphan_hedge".to_owned(),
+                    )
+                }
+                OneLegRecoveryDecision::AbortAndFlattenFirstLeg {
+                    first_leg_venue,
+                    flatten_is_buy,
+                    flatten_limit_px,
+                    reason,
+                    ..
+                } => {
+                    let leg = SequentialLeg::from_oneleg_venue(first_leg_venue);
+                    (
+                        leg,
+                        flatten_is_buy,
+                        pending.orphan_qty,
+                        flatten_limit_px,
+                        OmsTimeInForce::Ioc,
+                        Decimal::ZERO,
+                        None,
+                        true,
+                        true,
+                        reason,
+                    )
+                }
+            }
+        };
+
+        let qty = match self.constraints.quantize_leg_qty(target_leg, raw_qty) {
             Ok(q) if q > Decimal::ZERO => q,
             _ => {
                 return SequentialAction::HaltAndFlatten {
@@ -3277,7 +3301,7 @@ impl SequentialBasisEngine {
                 venue_id: target_leg.venue_id(),
                 market_id: self.market_id_for(target_leg),
                 side: oms_side,
-                time_in_force: OmsTimeInForce::Ioc,
+                time_in_force,
                 reduce_only,
                 price: limit_px,
                 qty,
@@ -3301,7 +3325,9 @@ impl SequentialBasisEngine {
         );
 
         pending.last_attempt_ms = Some(now_ms);
-        pending.retries = pending.retries.saturating_add(1);
+        if !time_in_force.is_post_only() {
+            pending.retries = pending.retries.saturating_add(1);
+        }
         pending.active_unwind_client_id = Some(client_id.clone());
         pending.active_unwind_leg = Some(target_leg);
         let intent_id = pending.intent_id.clone();
@@ -3321,6 +3347,9 @@ impl SequentialBasisEngine {
             is_buy,
             qty,
             limit_price: limit_px,
+            time_in_force,
+            passive_post_only_qty,
+            passive_limit_price,
             reduce_only,
             is_abort_flatten,
             reason,

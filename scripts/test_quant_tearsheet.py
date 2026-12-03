@@ -355,6 +355,47 @@ class QuantTearsheetTest(unittest.TestCase):
             self.assertEqual(ts_single["summary"]["m_cum_env_applied"], 12)
             self.assertEqual(ts_single["summary"]["dsr_effective_trials"], 12)
 
+    def test_selection_dev_split_and_sub_10h_decision_unit_honesty(self) -> None:
+        dual_split = {
+            "schema": "wp_r_g4_audit_redesign_v1",
+            "wp_r2_redesign": {
+                "canary_45_60": {
+                    "selection_dev": {"windows": 4, "ntl": 500_000.0, "net": -20.0},
+                    "holdout": {"windows": 4, "ntl": 500_000.0, "net": 100.0},
+                }
+            },
+        }
+        ts_sel = generate_tearsheet(
+            dual_split,
+            suite="wp_r2_redesign",
+            arm="canary_45_60",
+            split_role="selection_dev",
+        )
+        self.assertAlmostEqual(ts_sel["risk"]["total_pnl_usd"], -20.0)
+        self.assertEqual(ts_sel["window_ids"], ["selection_dev_agg"])
+
+        short_portfolio = {
+            "symbol_count": 3,
+            "full_10h_symbol_count": 0,
+            "portfolio_net_cash_usd": 9.0,
+            "portfolio_traded_notional_usd": 30_000.0,
+            "symbols": [
+                {
+                    "symbol": f"SYM{i}",
+                    "report": {
+                        "net_cash_usd": 3.0,
+                        "traded_notional_usd": 10_000.0,
+                        "eval_duration_ms": 3_500,
+                        "is_full_10h_continuous": False,
+                    },
+                }
+                for i in range(3)
+            ],
+        }
+        ts_short = generate_tearsheet(short_portfolio)
+        self.assertEqual(ts_short["decision_unit"], "sub_10h_diagnostic_window")
+        self.assertFalse(ts_short["coverage_sufficient_10h"])
+
 
 if __name__ == "__main__":
     unittest.main()

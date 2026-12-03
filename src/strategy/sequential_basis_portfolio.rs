@@ -1,4 +1,5 @@
 use super::*;
+use crate::strategy::track02_allocator::DepthLevel;
 
 /// Optional portfolio-level admission and shared-budget gate evaluated before Leg 1 dispatch.
 #[derive(Clone, Copy)]
@@ -337,6 +338,177 @@ impl SequentialBasisEngine {
             is_entry,
             is_exit,
             reduce_only: is_exit,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_track02_urgent_carry_flatten(
+        &mut self,
+        now_ms: u64,
+        mono_ns: MonotonicNs,
+        entropy_book: &NormalizedLegBook,
+        lighter_book: &NormalizedLegBook,
+        daily_loss: &DailyLossGuard,
+        funding_clock: Option<crate::strategy::basis_core::FundingClockSample>,
+        rem_bps: f64,
+    ) -> Option<SequentialAction> {
+        let ext = self.config.track02_extensions?;
+        let dust = self
+            .constraints
+            .entropy_step_size()
+            .min(self.constraints.lighter_step_size())
+            * Decimal::new(5, 1);
+        if self.inv_entropy.abs() <= dust
+            || self.inv_lighter.abs() <= dust
+            || (self.inv_entropy + self.inv_lighter).abs() > dust
+        {
+            return None;
+        }
+        let held_ms = now_ms.saturating_sub(self.position_opened_ms.unwrap_or(now_ms));
+        if !matches!(
+            evaluate_track02_carry_exit_from_clock(
+                &ext,
+                funding_clock,
+                self.inv_entropy >= Decimal::ZERO,
+                rem_bps,
+                held_ms,
+            ),
+            Some(FundingCarryExitDecision::UrgentFlatten)
+        ) {
+            return None;
+        }
+        let close_qty = crate::strategy::basis_core::quantize_shared_step_qty(
+            self.inv_entropy.abs().min(self.inv_lighter.abs()),
+            self.constraints.entropy_step_size(),
+            self.constraints.lighter_step_size(),
+        )
+        .ok()
+        .filter(|q| *q > Decimal::ZERO)?;
+        self.counters.track02_carry_urgent_flattens += 1;
+        let direction_entropy_buy = self.inv_entropy < Decimal::ZERO;
+        let slip =
+            Decimal::from_f64_retain(self.config.orphan_unwind.flatten_slippage_bps / 10_000.0)
+                .unwrap_or(Decimal::ZERO);
+        let p_px = if direction_entropy_buy {
+            entropy_book.ask_px * (Decimal::ONE + slip)
+        } else {
+            entropy_book.bid_px * (Decimal::ONE - slip)
+        };
+        let l_px = if !direction_entropy_buy {
+            lighter_book.ask_px * (Decimal::ONE + slip)
+        } else {
+            lighter_book.bid_px * (Decimal::ONE - slip)
+        };
+        Some(self.prepare_sequential_leg1_with_gate(
+            SequentialLeg1Plan {
+                now_ms,
+                mono_ns,
+                entropy_book,
+                lighter_book,
+                daily_loss,
+                is_entry: false,
+                is_exit: true,
+                direction_entropy_buy,
+                qty: close_qty,
+                entropy_limit_px: p_px,
+                lighter_limit_px: l_px,
+                expected_edge_bps: 0.0,
+            },
+            0.0,
+            0.0,
+            SequentialEntryGate::default(),
+        ))
+    }
+
+    pub(super) fn plan_track02_hybrid_orphan_slice(
+        &mut self,
+        leg: SequentialLeg,
+        h_book: &NormalizedLegBook,
+        hedge_is_buy: bool,
+        orphan_qty: Decimal,
+        hedge_limit_px: Decimal,
+        elapsed_ms: u64,
+    ) -> (Decimal, Decimal, OmsTimeInForce, Decimal, Option<Decimal>) {
+        let Some(ext) = self.config.track02_extensions else {
+            return (
+                orphan_qty,
+                hedge_limit_px,
+                OmsTimeInForce::Ioc,
+                Decimal::ZERO,
+                None,
+            );
+        };
+        let Some(planner) = ext.hybrid_hedge else {
+            return (
+                orphan_qty,
+                hedge_limit_px,
+                OmsTimeInForce::Ioc,
+                Decimal::ZERO,
+                None,
+            );
+        };
+        let sp_bps = ((h_book.ask_px - h_book.bid_px) / h_book.bid_px * Decimal::new(10_000, 0))
+            .to_f64()
+            .unwrap_or(0.0);
+        let split = planner.plan(
+            orphan_qty.to_f64().unwrap_or(0.0),
+            sp_bps,
+            elapsed_ms,
+            ext.hybrid_max_passive_wait_ms.max(1),
+        );
+        self.counters.track02_hybrid_hedge_plans += 1;
+        if split.passive_post_only_base <= 1e-12 {
+            return (
+                orphan_qty,
+                hedge_limit_px,
+                OmsTimeInForce::Ioc,
+                Decimal::ZERO,
+                None,
+            );
+        }
+        let urgent_raw = format!("{:.12}", split.urgent_ioc_base.max(0.0))
+            .parse::<Decimal>()
+            .unwrap_or(Decimal::ZERO)
+            .min(orphan_qty);
+        let urgent_q = self
+            .constraints
+            .quantize_leg_qty(leg, urgent_raw)
+            .unwrap_or(Decimal::ZERO);
+        let passive_raw = (orphan_qty - urgent_q).max(Decimal::ZERO);
+        let passive_q = self
+            .constraints
+            .quantize_leg_qty(leg, passive_raw)
+            .unwrap_or(Decimal::ZERO);
+        let passive_px = if hedge_is_buy {
+            h_book.bid_px
+        } else {
+            h_book.ask_px
+        };
+        let passive_px_opt = (passive_q > Decimal::ZERO).then_some(passive_px);
+        if urgent_q > Decimal::ZERO {
+            (
+                urgent_q,
+                hedge_limit_px,
+                OmsTimeInForce::Ioc,
+                passive_q,
+                passive_px_opt,
+            )
+        } else if passive_q > Decimal::ZERO {
+            (
+                passive_q,
+                passive_px,
+                OmsTimeInForce::Alo,
+                passive_q,
+                passive_px_opt,
+            )
+        } else {
+            (
+                orphan_qty,
+                hedge_limit_px,
+                OmsTimeInForce::Ioc,
+                Decimal::ZERO,
+                None,
+            )
         }
     }
 }

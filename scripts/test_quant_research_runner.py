@@ -326,6 +326,75 @@ class QuantResearchRunnerTest(unittest.TestCase):
             self.assertEqual(rc_diag, 0)
             self.assertFalse(mock_diag_inv.exists())
 
+    def test_runner_enforces_selection_dev_over_holdout_and_rejects_sub_10h_candidate(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dual_path = root / "dual.json"
+            dual_path.write_text(
+                json.dumps({
+                    "schema": "wp_r_g4_audit_redesign_v1",
+                    "wp_r2_redesign": {
+                        "canary_45_60": {
+                            "selection_dev": {"windows": 4, "ntl": 500_000.0, "net": -20.0},
+                            "holdout": {"windows": 4, "ntl": 500_000.0, "net": 100.0},
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+            inv = root / "inv.ndjson"
+            m_dual = run_research_pipeline(
+                family="dual_split_fam",
+                input_path=dual_path,
+                out_dir=root / "out_dual",
+                suite="wp_r2_redesign",
+                arm="canary_45_60",
+                split_role="selection_dev",
+                inventory_path=inv,
+                record_inventory_path=inv,
+                env={},
+            )
+            self.assertAlmostEqual(m_dual["summary"]["total_pnl_usd"], -20.0)
+            self.assertEqual(m_dual["breaker_verdict"], "BREAKER_KILLED")
+            self.assertEqual(m_dual["recommended_status"], "DEAD")
+
+            short_path = root / "short.json"
+            short_path.write_text(
+                json.dumps({
+                    "track": "track02",
+                    "symbol_count": 3,
+                    "full_10h_symbol_count": 0,
+                    "portfolio_net_cash_usd": 18.0,
+                    "portfolio_traded_notional_usd": 45_000.0,
+                    "symbols": [
+                        {
+                            "symbol": s,
+                            "report": {
+                                "net_cash_usd": 6.0,
+                                "traded_notional_usd": 15_000.0,
+                                "eval_duration_ms": 9_000,
+                                "is_full_10h_continuous": False,
+                            },
+                        }
+                        for s in ("NVDA", "AAPL", "MSFT")
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            m_short = run_research_pipeline(
+                family="short_sub10h_fam",
+                input_path=short_path,
+                out_dir=root / "out_short",
+                split_role="diagnostic",
+                inventory_path=inv,
+                record_inventory_path=None,
+                env={},
+            )
+            self.assertEqual(m_short["decision_unit"], "sub_10h_diagnostic_window")
+            self.assertFalse(m_short["coverage_sufficient_10h"])
+            self.assertEqual(m_short["breaker_verdict"], "BREAKER_KILLED")
+            self.assertNotEqual(m_short["recommended_status"], "CANDIDATE")
+
 
 if __name__ == "__main__":
     unittest.main()

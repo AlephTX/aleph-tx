@@ -541,6 +541,57 @@ pub fn evaluate_track02_carry_exit(
     ))
 }
 
+/// Compute net daily funding carry (`bps/day`) from a [`FundingClockSample`], preserving missing data as `None`.
+#[must_use]
+pub fn compute_pair_daily_carry_bps(
+    ext: &Track02ExtensionsConfig,
+    funding_clock: Option<crate::strategy::basis_core::FundingClockSample>,
+    long_primary: bool,
+) -> Option<BpsPerDay> {
+    let fc = funding_clock?;
+    if let (Some(p_day), Some(h_day)) = (fc.primary_daily_carry_bps, fc.hedge_daily_carry_bps) {
+        if !p_day.is_finite() || !h_day.is_finite() {
+            return None;
+        }
+        return Some(BpsPerDay(if long_primary {
+            h_day - p_day
+        } else {
+            p_day - h_day
+        }));
+    }
+    if !fc.carry_rates_synchronous
+        || !fc.primary_funding_bps_per_period.is_finite()
+        || !fc.hedge_funding_bps_per_period.is_finite()
+    {
+        return None;
+    }
+    let period_carry = if long_primary {
+        fc.hedge_funding_bps_per_period - fc.primary_funding_bps_per_period
+    } else {
+        fc.primary_funding_bps_per_period - fc.hedge_funding_bps_per_period
+    };
+    Some(BpsPerPeriod(period_carry).to_per_day(ext.effective_funding_periods_per_day()))
+}
+
+/// Evaluate Track 02 carry exit from a [`FundingClockSample`], returning `None` when carry inputs are missing/asynchronous without cadence.
+#[must_use]
+pub fn evaluate_track02_carry_exit_from_clock(
+    ext: &Track02ExtensionsConfig,
+    funding_clock: Option<crate::strategy::basis_core::FundingClockSample>,
+    long_primary: bool,
+    remaining_convergence_bps: f64,
+    held_ms: u64,
+) -> Option<FundingCarryExitDecision> {
+    let carry_cfg = ext.funding_carry_exit?;
+    let carry_per_day = compute_pair_daily_carry_bps(ext, funding_clock, long_primary)?;
+    Some(FundingCarryExitDecision::evaluate_typed(
+        carry_cfg,
+        carry_per_day,
+        remaining_convergence_bps,
+        held_ms as f64 / 3_600_000.0,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

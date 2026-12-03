@@ -23,7 +23,7 @@ use crate::runtime::live_gateway::{LiveGatewayBackend, LiveGatewayOp, LiveVenueG
 use crate::strategy::basis_core::BasisMarketContext;
 use crate::strategy::sequential_basis::{
     SequentialAction, SequentialBasisEngine, SequentialBooksInput, SequentialLeg,
-    SequentialLegTerminalInput, SequentialState,
+    SequentialLegTerminalInput,
 };
 use crate::transport::http_rest::RestOutcome;
 use aleph_domain::{Clock, SystemClock, VenueId, VenueMarketId};
@@ -364,6 +364,7 @@ pub async fn run_canary_live(
                         } else {
                             ExecutionIntentKind::EmergencyHedge
                         },
+                        time_in_force: aleph_exec::OmsTimeInForce::Ioc,
                         now_ms,
                     };
                     let (filled, _, _, _) = execute_live_leg(&mut exec_ctx, &req).await?;
@@ -395,20 +396,9 @@ pub async fn run_canary_live(
                     limit_price,
                     reduce_only,
                     ..
-                }
-                | SequentialAction::DispatchOrphanUnwind {
-                    leg,
-                    client_id,
-                    is_buy,
-                    qty,
-                    limit_price,
-                    reduce_only,
-                    ..
                 } => {
-                    let is_orphan = matches!(
-                        exec_ctx.engine.state(),
-                        SequentialState::OrphanUnwindActive(_)
-                    );
+                    let tif = aleph_exec::OmsTimeInForce::Ioc;
+                    let is_orphan = false;
                     let mut blocked_by_portfolio_cap = false;
                     if !reduce_only
                         && !is_orphan
@@ -449,11 +439,10 @@ pub async fn run_canary_live(
                             reduce_only,
                             intent_kind: if reduce_only {
                                 ExecutionIntentKind::ReduceOnlyExit
-                            } else if is_orphan {
-                                ExecutionIntentKind::EmergencyHedge
                             } else {
                                 ExecutionIntentKind::RiskIncreasingEntry
                             },
+                            time_in_force: tif,
                             now_ms: eval_now_ms,
                         };
                         let (filled_qty, avg_px, oid_opt, status_lbl) =
@@ -515,6 +504,7 @@ pub async fn run_canary_live(
                                 } else {
                                     ExecutionIntentKind::EmergencyHedge
                                 },
+                                time_in_force: aleph_exec::OmsTimeInForce::Ioc,
                                 now_ms: clock.now_unix_ms(),
                             };
                             let (f2, p2, oid2, st2) =
@@ -557,6 +547,7 @@ pub async fn run_canary_live(
                                     is_buy: uw_buy,
                                     qty: uw_qty,
                                     limit_price: uw_px,
+                                    time_in_force: uw_tif,
                                     reduce_only: uw_ro,
                                     ..
                                 } = follow_act
@@ -575,6 +566,7 @@ pub async fn run_canary_live(
                                     } else {
                                         ExecutionIntentKind::EmergencyHedge
                                     },
+                                    time_in_force: uw_tif,
                                     now_ms: clock.now_unix_ms(),
                                 };
                                 let (uw_filled, uw_avg_px, uw_oid, uw_status) =
@@ -617,6 +609,57 @@ pub async fn run_canary_live(
                             clock.now_unix_ms(),
                         );
                     }
+                }
+                SequentialAction::DispatchOrphanUnwind {
+                    leg,
+                    client_id,
+                    is_buy,
+                    qty,
+                    limit_price,
+                    time_in_force,
+                    reduce_only,
+                    ..
+                } => {
+                    let uw_req = LiveLegOrder {
+                        leg,
+                        client_id: &client_id,
+                        is_buy,
+                        qty,
+                        limit_price,
+                        reduce_only,
+                        intent_kind: if reduce_only {
+                            ExecutionIntentKind::ReduceOnlyExit
+                        } else {
+                            ExecutionIntentKind::EmergencyHedge
+                        },
+                        time_in_force,
+                        now_ms: eval_now_ms,
+                    };
+                    let (uw_filled, uw_avg_px, uw_oid, uw_status) =
+                        execute_live_leg(&mut exec_ctx, &uw_req).await?;
+                    let uw_done_ms = clock.now_unix_ms();
+                    let (post_e_book, post_l_book) =
+                        fetch_live_books(&mut shm_feed, exec_ctx.handles, &cfg, uw_done_ms, clock)
+                            .await
+                            .unwrap_or((e_book, l_book));
+                    let uw_fee = estimate_leg_fee_usd(&cfg, leg, reduce_only, uw_filled, uw_avg_px);
+                    let uw_mono_ns = clock.now_monotonic_ns().0.saturating_sub(started_mono_ns);
+                    let _ =
+                        exec_ctx
+                            .engine
+                            .on_orphan_unwind_terminal(SequentialLegTerminalInput {
+                                now_ms: uw_done_ms,
+                                mono_ns: uw_mono_ns,
+                                client_id: &client_id,
+                                venue_order_id: uw_oid.as_deref(),
+                                filled_qty: uw_filled,
+                                avg_fill_px: uw_avg_px,
+                                fee_usd: uw_fee,
+                                status_label: &uw_status,
+                                entropy_book: &post_e_book,
+                                lighter_book: &post_l_book,
+                                daily_loss: &daily_loss,
+                            })?;
                 }
                 SequentialAction::DispatchLeg2 { .. } => {}
             }

@@ -1150,6 +1150,7 @@ fn same_kernel_portfolio_exercises_hybrid_hedge_l2_clip_and_carry_exit() {
         primary_funding_bps_per_period: 0.0,
         hedge_funding_bps_per_period: 0.5, // +12 bps/day > min_carry=2.0 -> HoldForCarry
         next_settlement_ms: 1_808_000,
+        ..FundingClockSample::default()
     });
     let mut f_carry_urgent = frame_l1(
         10_000,
@@ -1164,6 +1165,7 @@ fn same_kernel_portfolio_exercises_hybrid_hedge_l2_clip_and_carry_exit() {
         primary_funding_bps_per_period: 1.0,
         hedge_funding_bps_per_period: 0.0, // -24 bps/day <= adverse=-4 -> UrgentFlatten
         next_settlement_ms: 1_810_000,
+        ..FundingClockSample::default()
     });
     let mut f_entry = BasisReplayFrame {
         primary: l2_book(2_000, &[("99.98", "2.0")], &[("100.00", "2.0")]),
