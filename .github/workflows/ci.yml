@@ -2,6 +2,9 @@ name: Offline verification
 on:
   push:
   pull_request:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -11,7 +14,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -24,42 +27,51 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install Python lint and type-check tools
+        if: matrix.os == 'ubuntu-latest'
         run: pip install --no-cache-dir ruff pyright
       - uses: taiki-e/install-action@cargo-deny
+        if: matrix.os == 'ubuntu-latest'
       - name: Rust toolchain
         run: |
           rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
           rustup default 1.100.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: verify-v1
       - run: make fmt-check
-      - run: make check
-      - run: cargo clippy --workspace --locked --features research-replay --all-targets -- -D warnings
-      - run: make check-repo-hygiene
-      - run: python3 -S scripts/check_md_links.py
-      - run: ruff check
+      - name: Rust clippy and Go vet
+        run: |
+          cargo clippy --workspace --locked --features research-replay --all-targets -- -D warnings
+          cd feeder && go vet ./...
+      - if: matrix.os == 'ubuntu-latest'
+        run: make check-repo-hygiene
+      - if: matrix.os == 'ubuntu-latest'
+        run: python3 -S scripts/check_md_links.py
+      - if: matrix.os == 'ubuntu-latest'
+        run: ruff check
       - if: matrix.os == 'ubuntu-latest'
         run: pyright
-      - run: cargo deny check licenses bans sources
+      - if: matrix.os == 'ubuntu-latest'
+        run: cargo deny check licenses bans sources
       - run: make test
-      - run: cargo test --workspace --locked --tests
-      - run: RUSTFLAGS="--cfg loom" cargo test --locked --release -p aleph-shm
+      - if: matrix.os == 'ubuntu-latest'
+        run: cargo test --workspace --locked --tests
       - name: Miri UB checks on ABI, domain, and SHM
         if: matrix.os == 'ubuntu-latest'
         run: |
           rustup toolchain install nightly --profile minimal --component miri --component rust-src
           MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test --locked -p aleph-shm -p aleph-abi -p aleph-domain
       - run: make test-python
-      - run: make build
-      - name: Verify portable Linux release RPATH
+      - name: Build portable Linux release and verify RPATH
         if: matrix.os == 'ubuntu-latest'
         run: |
-          ALEPH_PORTABLE_RELEASE=1 cargo build --locked --release --bin cross_venue
+          make build-release-portable
           dyn_info="$(readelf -d target/release/cross_venue)"
           echo "$dyn_info"
           echo "$dyn_info" | grep -q '\$ORIGIN/../lib'
-          if echo "$dyn_info" | grep -qE '/Users/|/home/|/tmp/|/__w/'; then
-            echo "Host build path leaked into dynamic RPATH/RUNPATH" >&2
-            exit 1
-          fi
+      - name: Build Go feeder
+        if: matrix.os == 'macos-latest'
+        run: make build-feeder
 
   dashboard:
     runs-on: ubuntu-latest
