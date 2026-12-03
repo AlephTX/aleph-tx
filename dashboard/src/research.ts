@@ -499,8 +499,6 @@ function dedupKeysForRun(r: NormalizedResearchRun): string[] {
   const keys: string[] = []
   const evSha = typeof r.evidenceSha256 === 'string' ? r.evidenceSha256.trim() : ''
   if (evSha) keys.push(`ev:${evSha}`)
-  const inSha = typeof r.inputSha256 === 'string' ? r.inputSha256.trim() : ''
-  if (inSha) keys.push(`in:${r.trackBadge.trackId}::${r.selectedArm}::${inSha}`)
   return keys
 }
 
@@ -516,6 +514,9 @@ function hashesConflict(a: NormalizedResearchRun, b: NormalizedResearchRun): boo
 
 function sameRunFallback(a: NormalizedResearchRun, b: NormalizedResearchRun): boolean {
   if (a.schema === b.schema || hashesConflict(a, b)) return false
+  const evA = typeof a.evidenceSha256 === 'string' ? a.evidenceSha256.trim() : ''
+  const evB = typeof b.evidenceSha256 === 'string' ? b.evidenceSha256.trim() : ''
+  if (evA && evB) return false
   const isPair =
     (a.schema === 'alephtx_quant_tearsheet_v1' && b.schema === 'alephtx_quant_research_run_v1') ||
     (b.schema === 'alephtx_quant_tearsheet_v1' && a.schema === 'alephtx_quant_research_run_v1')
@@ -523,12 +524,17 @@ function sameRunFallback(a: NormalizedResearchRun, b: NormalizedResearchRun): bo
   if (a.trackBadge.trackId !== b.trackBadge.trackId || a.selectedArm !== b.selectedArm) return false
   if (a.windowCount !== b.windowCount) return false
   if (a.breaker.verdict.toUpperCase() !== b.breaker.verdict.toUpperCase()) return false
+  if (a.observedUtc && b.observedUtc && a.observedUtc !== b.observedUtc) return false
+  if (a.splitRole && b.splitRole && a.splitRole !== b.splitRole) return false
   const pnlA = a.risk.totalPnlUsd
   const pnlB = b.risk.totalPnlUsd
   const ntlA = a.totalTradedNotionalUsd
   const ntlB = b.totalTradedNotionalUsd
+  const beA = a.breakevenExtraBps
+  const beB = b.breakevenExtraBps
   const eq = (x: number | null, y: number | null) =>
     x !== null && y !== null && Math.abs(x - y) <= 1e-6
+  if (beA !== null && beB !== null && Math.abs(beA - beB) > 1e-6) return false
   return eq(pnlA, pnlB) && eq(ntlA, ntlB)
 }
 
@@ -553,6 +559,7 @@ export function summarizeTrackIsolation(
   runs: readonly NormalizedResearchRun[],
 ): TrackIsolationSummary[] {
   const deduped: NormalizedResearchRun[] = []
+  const pairedSchemas: Set<string>[] = []
   const byKey = new Map<string, number>()
   const preferTearsheet = (prev: NormalizedResearchRun, cand: NormalizedResearchRun) =>
     cand.schema.toLowerCase().includes('tearsheet') &&
@@ -567,7 +574,7 @@ export function summarizeTrackIsolation(
     let existingIdx: number | undefined
     for (const k of keys) {
       const hit = byKey.get(k)
-      if (hit !== undefined) {
+      if (hit !== undefined && !hashesConflict(deduped[hit]!, r)) {
         existingIdx = hit
         break
       }
@@ -575,18 +582,23 @@ export function summarizeTrackIsolation(
     if (existingIdx !== undefined) {
       const prev = deduped[existingIdx]!
       if (preferTearsheet(prev, r)) deduped[existingIdx] = r
+      pairedSchemas[existingIdx]!.add(r.schema)
       registerKeys(prev, existingIdx)
       registerKeys(r, existingIdx)
       continue
     }
-    const fallbackIdx = deduped.findIndex((prev) => sameRunFallback(prev, r))
+    const fallbackIdx = deduped.findIndex(
+      (prev, idx) => !pairedSchemas[idx]!.has(r.schema) && sameRunFallback(prev, r),
+    )
     if (fallbackIdx < 0) {
       const nextIdx = deduped.length
       deduped.push(r)
+      pairedSchemas.push(new Set([r.schema]))
       registerKeys(r, nextIdx)
     } else {
       const prev = deduped[fallbackIdx]!
       if (preferTearsheet(prev, r)) deduped[fallbackIdx] = r
+      pairedSchemas[fallbackIdx]!.add(r.schema)
       registerKeys(prev, fallbackIdx)
       registerKeys(r, fallbackIdx)
     }

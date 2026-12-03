@@ -34,6 +34,7 @@ use async_trait::async_trait;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -172,6 +173,7 @@ pub async fn run_canary_live(
     let latch = ShutdownLatch::new();
     let _sig_task = latch.install_signal_handlers()?;
     let exposure_ledger = default_live_exposure_ledger();
+    let mut active_reservations: HashMap<String, aleph_exec::DispatchedOrder> = HashMap::new();
 
     let mut exec_ctx = LiveExecCtx {
         handles: &handles,
@@ -180,6 +182,7 @@ pub async fn run_canary_live(
         engine: &mut engine,
         gateway: &gateway,
         exposure_ledger: &exposure_ledger,
+        active_reservations: &mut active_reservations,
         started_mono_ns,
         clock,
     };
@@ -200,7 +203,7 @@ pub async fn run_canary_live(
                 if can_write_clean_shutdown(
                     exec_ctx.engine.inv_entropy(),
                     exec_ctx.engine.inv_lighter(),
-                    exec_ctx.engine.oms().active_order_count(),
+                    exec_ctx.engine.oms().active_order_count() + exec_ctx.active_reservations.len(),
                     Some(&outcome),
                 ) {
                     exec_ctx
@@ -232,7 +235,7 @@ pub async fn run_canary_live(
                 let clean_flat_verified = can_write_clean_shutdown(
                     exec_ctx.engine.inv_entropy(),
                     exec_ctx.engine.inv_lighter(),
-                    exec_ctx.engine.oms().active_order_count(),
+                    exec_ctx.engine.oms().active_order_count() + exec_ctx.active_reservations.len(),
                     Some(&outcome),
                 );
                 eprintln!(
@@ -726,7 +729,8 @@ pub async fn run_canary_live(
             .append(&ExecutionJournalRecord::ShutdownUnverified {
                 session_epoch,
                 reason: err.to_string(),
-                unresolved_count: exec_ctx.engine.oms().active_order_count(),
+                unresolved_count: exec_ctx.engine.oms().active_order_count()
+                    + exec_ctx.active_reservations.len(),
                 journal_ns: JournalNs(clock.now_unix_ns()),
                 positions: Some(exec_ctx.engine.position_audit()),
             });

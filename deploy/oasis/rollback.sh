@@ -57,6 +57,16 @@ if [[ -L "$root/current" ]]; then
   fi
 fi
 
+is_verified_release() {
+  local name=$1
+  local cand="$root/releases/$name"
+  local verified_id=""
+  [[ -n "$name" && "$name" != */* && "$name" != "." && "$name" != ".." ]] || return 1
+  [[ -d "$cand" && ! -e "$cand/.staging" && -d "$cand/systemd" && -f "$cand/.verified" ]] || return 1
+  verified_id=$(head -n 1 "$cand/.verified" | tr -d '[:space:]')
+  [[ "$verified_id" == "$name" ]]
+}
+
 if [[ -z "$release" ]]; then
   if [[ ! -d "$root/releases" ]]; then
     printf 'Releases directory not found: %s\n' "$root/releases" >&2
@@ -64,7 +74,7 @@ if [[ -z "$release" ]]; then
   fi
   if [[ -f "$root/.previous_verified_release" ]]; then
     recorded=$(head -n 1 "$root/.previous_verified_release" | tr -d '[:space:]')
-    if [[ -n "$recorded" && "$recorded" != "$current_name" && -d "$root/releases/$recorded" && ! -e "$root/releases/$recorded/.staging" && -d "$root/releases/$recorded/systemd" ]]; then
+    if [[ "$recorded" != "$current_name" ]] && is_verified_release "$recorded"; then
       release="$recorded"
     fi
   fi
@@ -72,9 +82,8 @@ if [[ -z "$release" ]]; then
     # Pick the newest verified (non-.staging + matching .verified marker) release other than active.
     while IFS= read -r candidate; do
       name=$(basename "$candidate")
-      [[ -d "$candidate" && "$name" != "$current_name" && ! -e "$candidate/.staging" && -d "$candidate/systemd" && -f "$candidate/.verified" ]] || continue
-      verified_id=$(head -n 1 "$candidate/.verified" | tr -d '[:space:]')
-      [[ "$verified_id" == "$name" ]] || continue
+      [[ "$name" != "$current_name" ]] || continue
+      is_verified_release "$name" || continue
       release="$name"
       break
     done < <(ls -1dt "$root/releases"/* 2>/dev/null || true)
@@ -93,6 +102,10 @@ if [[ -e "$target/.staging" ]]; then
 fi
 if [[ ! -d "$target" || ! -d "$target/systemd" ]]; then
   printf 'Missing release or archived systemd directory: %s/systemd\n' "$target" >&2
+  exit 1
+fi
+if ! is_verified_release "$release"; then
+  printf 'Refusing rollback to unverified release (missing or mismatched %s/.verified).\n' "$target" >&2
   exit 1
 fi
 

@@ -227,21 +227,26 @@ fn acknowledge_all_defense_resets<'a>(
     fsms: impl Iterator<Item = &'a mut DefenseFsm>,
     snapshot: &DefenseTelemetrySnapshot,
 ) -> std::result::Result<DefenseState, ResetBlockedReason> {
-    let mut reset_any = false;
+    let mut fsms: Vec<&mut DefenseFsm> = fsms.collect();
+    let mut halted_count = 0_usize;
+    for fsm in &fsms {
+        if fsm.state() == DefenseState::Halt {
+            fsm.validate_reconciled_reset(snapshot)?;
+            halted_count += 1;
+        }
+    }
+    if halted_count == 0 {
+        return Err(ResetBlockedReason::NotHalted);
+    }
     let mut combined: Option<DefenseState> = None;
-    for fsm in fsms {
+    for fsm in &mut fsms {
         if fsm.state() == DefenseState::Halt {
             fsm.acknowledge_reconciled_reset(snapshot)?;
-            reset_any = true;
         }
         let st = fsm.state();
         combined = Some(combined.map_or(st, |acc| acc.combine(st)));
     }
-    if reset_any {
-        Ok(combined.unwrap_or(DefenseState::Normal))
-    } else {
-        Err(ResetBlockedReason::NotHalted)
-    }
+    Ok(combined.unwrap_or(DefenseState::Normal))
 }
 
 // ============================================================================

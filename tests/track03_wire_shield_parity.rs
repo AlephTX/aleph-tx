@@ -1,4 +1,6 @@
-use aleph_tx::strategy::defense_fsm::DefenseFsmConfig;
+use aleph_tx::strategy::defense_fsm::{
+    DefenseFsmConfig, DefenseState, DefenseTelemetrySnapshot, ResetBlockedReason,
+};
 use aleph_tx::strategy::queue_priority_mm::QueuePriorityMmConfig;
 use aleph_tx::strategy::track_shadow::{
     Track03ArmShadowConfig, Track03RefPrintInput, Track03ShadowConfig, Track03ShadowSession,
@@ -817,4 +819,119 @@ fn sweep_tracker_stays_ms_exact_across_boundary_above_60_distinct_ms() {
     let (out_usd, out_cnt) = tracker.burst_stats(10_251, 250, true);
     assert!((out_usd - 99.0).abs() <= 1e-9, "out_usd={out_usd}");
     assert_eq!(out_cnt, 99);
+}
+
+#[test]
+fn track03_acknowledge_defense_reset_is_atomic_across_multiple_arms() {
+    let mut cfg = base_track03_cfg(None);
+    cfg.arms[0].strategy.min_penny_spread_ticks = 4;
+    cfg.arms[0].strategy.quiet_regime_max_entry_vol_bps = None;
+    cfg.arms[0].strategy.quiet_regime_min_spread_to_vol = 0.0;
+    cfg.arms[0].strategy.max_book_age_ms = 4_000;
+    cfg.defense = Some(DefenseFsmConfig {
+        min_dwell_ms: 3_000,
+        halt_feed_staleness_ms: 5_000,
+        caution_vol_shock_ratio: 25.0,
+        reduce_only_vol_shock_ratio: 50.0,
+        halt_vol_shock_ratio: 100.0,
+        ..DefenseFsmConfig::default()
+    });
+    let arm0 = cfg.arms[0].clone();
+    let mut arm1 = arm0.clone();
+    arm1.symbol = "MSFT".to_string();
+    arm1.symbol_id = 1007;
+    cfg.allowlisted_symbols = vec!["AAPL".to_string(), "MSFT".to_string()];
+    cfg.arms = vec![arm0, arm1];
+
+    let t0 = 1_795_564_800_000_u64;
+    let day = 20_790_i32;
+    let touch = |ms: u64, recv_ms: u64| {
+        let _ = ms;
+        Track03Touch {
+            bid: 99.95,
+            ask: 100.05,
+            bid_sz: 20.0,
+            ask_sz: 20.0,
+            recv_ms,
+        }
+    };
+    let snap = |now_ms: u64| DefenseTelemetrySnapshot {
+        now_ms,
+        feed_staleness_ms: 0,
+        feed_gap_ms: 100,
+        vol_shock_ratio: 1.0,
+        trailing_bid_markout_bps: 0.0,
+        trailing_ask_markout_bps: 0.0,
+        oracle_divergence_bps: 0.0,
+        daily_loss_utilization: 0.0,
+        budget_cooldown_active: false,
+        budget_halted: false,
+        clock_regressed_externally: false,
+    };
+
+    let mut sess = Track03ShadowSession::new(cfg, day).unwrap();
+    assert!(
+        sess.on_target_bbo(1006, t0, touch(t0, t0), day)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        sess.on_target_bbo(1007, t0, touch(t0, t0), day)
+            .unwrap()
+            .is_some()
+    );
+
+    // Halt arm 1006 at t0+6_000 (recv=t0 -> 6s stale), keep arm 1007 healthy at t0+6_000.
+    assert!(
+        sess.on_target_bbo(1006, t0 + 6_000, touch(t0 + 6_000, t0), day)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        sess.on_target_bbo(1007, t0 + 6_000, touch(t0 + 6_000, t0 + 6_000), day)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(sess.defense_state(), Some(DefenseState::Halt));
+
+    // Halt arm 1007 later at t0+8_000 (recv=t0+2_000 -> 6s stale).
+    assert!(
+        sess.on_target_bbo(1007, t0 + 8_000, touch(t0 + 8_000, t0 + 2_000), day)
+            .unwrap()
+            .is_none()
+    );
+
+    // At t0+9_500: arm 1006 dwell=3_500ms (>= 3_000ms), arm 1007 dwell=1_500ms (< 3_000ms).
+    let t_mid = t0 + 9_500;
+    let trans_arm0_before = sess.report().arms[0].defense_transitions;
+    let blocked_arm0_before = sess.report().arms[0].defense_blocked_entries;
+    assert_eq!(
+        sess.acknowledge_defense_reset(&snap(t_mid)),
+        Err(ResetBlockedReason::DwellNotElapsed {
+            remaining_ms: 1_500
+        })
+    );
+    assert_eq!(sess.defense_state(), Some(DefenseState::Halt));
+    assert_eq!(sess.report().arms[0].defense_transitions, trans_arm0_before);
+
+    // Prove arm 1006 was NOT partially reset: healthy tick at t_mid+100 must STILL block entries!
+    let out_blocked = sess
+        .on_target_bbo(1006, t_mid + 100, touch(t_mid + 100, t_mid + 100), day)
+        .unwrap()
+        .unwrap();
+    assert_eq!(out_blocked.placed, 0);
+    assert!(sess.report().arms[0].defense_blocked_entries > blocked_arm0_before);
+
+    // Once all halted arms pass min_dwell_ms (t0+11_500 -> arm 1007 dwell=3_500ms), both reset atomically.
+    let t_ok = t0 + 11_500;
+    assert_eq!(
+        sess.acknowledge_defense_reset(&snap(t_ok)),
+        Ok(DefenseState::Normal)
+    );
+    assert_eq!(sess.defense_state(), Some(DefenseState::Normal));
+    let out_resumed = sess
+        .on_target_bbo(1006, t_ok + 100, touch(t_ok + 100, t_ok + 100), day)
+        .unwrap()
+        .unwrap();
+    assert_eq!(out_resumed.placed, 2);
 }

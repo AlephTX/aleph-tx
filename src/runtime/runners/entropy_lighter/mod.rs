@@ -4,6 +4,7 @@
 mod live;
 mod live_exec;
 mod preflight;
+mod reconcile;
 mod shadow;
 #[cfg(test)]
 mod tests;

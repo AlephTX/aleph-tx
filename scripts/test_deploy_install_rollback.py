@@ -323,8 +323,9 @@ else:
             self.assertIn(f"target={good_dir}", rb_fallback.stdout)
             self.assertNotIn("20261205-eeeeeeeeeeee", rb_fallback.stdout)
 
-            # And if good_dir loses .verified too, no-arg rollback must fail closed.
+            # And if good_dir loses .verified too, both .previous_verified_release and explicit arg must fail closed.
             (good_dir / ".verified").unlink()
+            prev_ptr.write_text(good_rel + "\n", encoding="utf-8")
             rb_fail = subprocess.run(
                 ["bash", str(p["repo"] / "deploy" / "oasis" / "rollback.sh"), "--dry-run"],
                 cwd=str(p["repo"]),
@@ -334,6 +335,40 @@ else:
                 check=False,
             )
             self.assertNotEqual(rb_fail.returncode, 0)
+
+            rb_explicit_unverified = subprocess.run(
+                ["bash", str(p["repo"] / "deploy" / "oasis" / "rollback.sh"), "--dry-run", good_rel],
+                cwd=str(p["repo"]),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(rb_explicit_unverified.returncode, 0)
+            self.assertIn(".verified", rb_explicit_unverified.stderr)
+
+            (good_dir / ".verified").write_text("wrong-release-id\n", encoding="utf-8")
+            rb_wrong_id = subprocess.run(
+                ["bash", str(p["repo"] / "deploy" / "oasis" / "rollback.sh"), "--dry-run", good_rel],
+                cwd=str(p["repo"]),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(rb_wrong_id.returncode, 0)
+
+            (good_dir / ".verified").write_text(good_rel + "\n", encoding="utf-8")
+            rb_explicit_ok = subprocess.run(
+                ["bash", str(p["repo"] / "deploy" / "oasis" / "rollback.sh"), "--dry-run", good_rel],
+                cwd=str(p["repo"]),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rb_explicit_ok.returncode, 0, msg=rb_explicit_ok.stderr)
+            self.assertIn(f"target={good_dir}", rb_explicit_ok.stdout)
 
 
 if __name__ == "__main__":

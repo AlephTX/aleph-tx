@@ -264,4 +264,59 @@ describe('research TearSheet & Breaker strict parser', () => {
     const crossTrack = summarizeTrackIsolation([...forwardRuns, ...parseResearchPayload(track02Twin)])
     expect(crossTrack).toHaveLength(2)
   })
+
+  it('never merges distinct runs that share input_sha256 when evidence_sha256 differs', () => {
+    const baseManifest = {
+      schema: 'alephtx_quant_research_run_v1',
+      track: 'track03',
+      arm: 'core4_mu',
+      breaker_verdict: 'SURVIVED',
+      input_sha256: 'same_input_blob_sha',
+      summary: {
+        window_count: 5,
+        total_pnl_usd: 21.6685,
+        total_traded_notional_usd: 772120.09,
+        breakeven_extra_bps: 0.2806,
+      },
+    }
+    const runA = { ...baseManifest, evidence_sha256: 'ev_run_a' }
+    const runB = {
+      ...baseManifest,
+      evidence_sha256: 'ev_run_b',
+      summary: { ...baseManifest.summary, total_pnl_usd: 14.7932 },
+    }
+    const runBSameMetrics = { ...baseManifest, evidence_sha256: 'ev_run_b_same_metrics' }
+
+    const parsedDiff = parseResearchPayload([runA, runB])
+    const sumDiff = summarizeTrackIsolation(parsedDiff)
+    expect(sumDiff).toHaveLength(1)
+    expect(sumDiff[0]!.runCount).toBe(2)
+    expect(sumDiff[0]!.totalPnlUsd).toBeCloseTo(21.6685 + 14.7932, 4)
+
+    const parsedSame = parseResearchPayload([runA, runBSameMetrics])
+    const sumSame = summarizeTrackIsolation(parsedSame)
+    expect(sumSame).toHaveLength(1)
+    expect(sumSame[0]!.runCount).toBe(2)
+    expect(sumSame[0]!.totalPnlUsd).toBeCloseTo(21.6685 * 2, 4)
+
+    const tsA = {
+      schema: 'alephtx_quant_tearsheet_v1',
+      track_badge: { track_id: 'track03', label: 'Track 03', policy: null, tone: 'ok' },
+      selected_arm: 'core4_mu',
+      window_count: 5,
+      input_sha256: 'same_input_blob_sha',
+      observed_utc: '2026-12-03T12:00:00Z',
+      risk: { total_pnl_usd: 21.6685 },
+      cost_breakeven: { total_traded_notional_usd: 772120.09, breakeven_extra_bps: 0.2806 },
+      breaker: { verdict: 'SURVIVED', killed_attacks: [], not_evaluated_attacks: [], counterexamples: [], attacks: {} },
+    }
+    const tsB = {
+      ...tsA,
+      observed_utc: '2026-12-03T13:00:00Z',
+    }
+    const mfA = { ...baseManifest, evidence_sha256: 'ev_ts_a', observed_utc: '2026-12-03T12:00:00Z' }
+    const mfB = { ...baseManifest, evidence_sha256: 'ev_ts_b', observed_utc: '2026-12-03T13:00:00Z' }
+    const pairedRuns = summarizeTrackIsolation(parseResearchPayload([mfA, tsA, mfB, tsB]))
+    expect(pairedRuns[0]!.runCount).toBe(2)
+  })
 })

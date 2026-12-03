@@ -671,20 +671,16 @@ impl DefenseFsm {
         }
     }
 
-    /// Explicitly lift [`DefenseState::Halt`] back to [`DefenseState::Normal`] only after:
-    /// 1. The FSM is currently in `Halt`,
-    /// 2. `snapshot.now_ms` obeys the monotonic clock guard,
-    /// 3. `min_dwell_ms` has elapsed since entering/refreshing `Halt`, and
-    /// 4. Recovery signals are cleanly below the hysteresis-adjusted thresholds (`Normal`).
-    pub fn acknowledge_reconciled_reset(
-        &mut self,
+    /// Read-only validation matching [`Self::acknowledge_reconciled_reset`] so multi-FSM
+    /// callers can verify all halted FSMs before mutating any of them.
+    pub fn validate_reconciled_reset(
+        &self,
         snapshot: &DefenseTelemetrySnapshot,
-    ) -> std::result::Result<DefenseState, ResetBlockedReason> {
+    ) -> std::result::Result<(), ResetBlockedReason> {
         if self.state != DefenseState::Halt {
             return Err(ResetBlockedReason::NotHalted);
         }
         if self.has_seen_timestamp && snapshot.now_ms < self.last_now_ms {
-            self.clock_regressions = self.clock_regressions.saturating_add(1);
             return Err(ResetBlockedReason::MonotonicClockViolation);
         }
         let dwell_elapsed = snapshot.now_ms.saturating_sub(self.state_entered_at_ms);
@@ -699,6 +695,20 @@ impl DefenseFsm {
             return Err(ResetBlockedReason::RecoverySignalsTooWeak {
                 desired_state: hysteresis_target,
             });
+        }
+        Ok(())
+    }
+
+    /// Explicitly lift [`DefenseState::Halt`] back to [`DefenseState::Normal`] after dwell & hysteresis.
+    pub fn acknowledge_reconciled_reset(
+        &mut self,
+        snapshot: &DefenseTelemetrySnapshot,
+    ) -> std::result::Result<DefenseState, ResetBlockedReason> {
+        if let Err(reason) = self.validate_reconciled_reset(snapshot) {
+            if reason == ResetBlockedReason::MonotonicClockViolation {
+                self.clock_regressions = self.clock_regressions.saturating_add(1);
+            }
+            return Err(reason);
         }
         self.has_seen_timestamp = true;
         self.last_now_ms = snapshot.now_ms;
@@ -945,36 +955,22 @@ mod tests {
     fn halt_never_auto_clears_and_requires_acknowledged_reconciled_recovery() {
         let mut fsm = DefenseFsm::new(DefenseFsmConfig::default()).unwrap();
 
-        // Not halted -> reset rejected with NotHalted.
-        assert_eq!(
-            fsm.acknowledge_reconciled_reset(&healthy_snapshot(1_000)),
-            Err(ResetBlockedReason::NotHalted)
-        );
-
-        // Trigger Halt via feed staleness >= 10_000ms at t=2_000.
+        let mut ack = |ms: u64| fsm.acknowledge_reconciled_reset(&healthy_snapshot(ms));
+        assert_eq!(ack(1_000), Err(ResetBlockedReason::NotHalted));
         let mut bad = healthy_snapshot(2_000);
         bad.feed_staleness_ms = 12_000;
         assert_eq!(fsm.evaluate(&bad).current_state, DefenseState::Halt);
-
-        // Even 100s later with pristine healthy telemetry, evaluate() MUST NOT auto-reset Halt.
         for dt in [3_000, 10_000, 102_000] {
             let tr = fsm.evaluate(&healthy_snapshot(dt));
-            assert!(!tr.transitioned);
-            assert_eq!(tr.current_state, DefenseState::Halt);
+            assert!(!tr.transitioned && tr.current_state == DefenseState::Halt);
         }
-
-        // Backward clock reset attempt is rejected.
         assert_eq!(
             fsm.acknowledge_reconciled_reset(&healthy_snapshot(101_999)),
             Err(ResetBlockedReason::MonotonicClockViolation)
         );
         assert_eq!(fsm.state(), DefenseState::Halt);
-
-        // Re-trigger Halt stress at t=103_000 so dwell timer resets to 103_000.
         bad.now_ms = 103_000;
         assert_eq!(fsm.evaluate(&bad).current_state, DefenseState::Halt);
-
-        // Reset attempt before min_dwell_ms (3_000ms) is rejected.
         assert_eq!(
             fsm.acknowledge_reconciled_reset(&healthy_snapshot(105_000)),
             Err(ResetBlockedReason::DwellNotElapsed {
@@ -982,8 +978,6 @@ mod tests {
             })
         );
         assert_eq!(fsm.state(), DefenseState::Halt);
-
-        // Reset attempt with weak recovery signal (below raw caution 2.0, above 1.60 hysteresis) is rejected!
         let mut weak = healthy_snapshot(107_000);
         weak.vol_shock_ratio = 1.75;
         assert_eq!(
@@ -993,8 +987,6 @@ mod tests {
             })
         );
         assert_eq!(fsm.state(), DefenseState::Halt);
-
-        // Valid reconciled reset after dwell + clean recovery lifts Halt -> Normal.
         assert_eq!(
             fsm.acknowledge_reconciled_reset(&healthy_snapshot(107_500)),
             Ok(DefenseState::Normal)
@@ -1014,19 +1006,17 @@ mod tests {
     fn side_defense_preserves_monotonic_caution_size_scale() {
         let mut fsm = DefenseFsm::new(DefenseFsmConfig::default()).unwrap();
         assert!((fsm.entry_size_scale(Some(DefenseSide::Sell)) - 1.0).abs() < 1e-12);
-
         let mut snap = healthy_snapshot(1_000);
         snap.vol_shock_ratio = 2.2;
         assert_eq!(fsm.evaluate(&snap).current_state, DefenseState::Caution);
         assert!((fsm.entry_size_scale(Some(DefenseSide::Sell)) - 0.50).abs() < 1e-12);
-
         // Escalating Caution -> SideDefense{Buy} must never expand unblocked Sell sizing back to 1.0.
         snap.now_ms = 1_200;
         snap.trailing_bid_markout_bps = -3.5;
         assert_eq!(
             fsm.evaluate(&snap).current_state,
             DefenseState::SideDefense {
-                blocked_side: BlockedSide::Buy,
+                blocked_side: BlockedSide::Buy
             }
         );
         assert!((fsm.entry_size_scale(Some(DefenseSide::Buy)) - 0.0).abs() < 1e-12);

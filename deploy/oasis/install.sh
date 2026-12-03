@@ -104,6 +104,10 @@ if [[ -L "$root/current" ]]; then
       run_priv install -m 0644 "${legacy_units[@]}" "$prev_release/systemd/"
     fi
   fi
+  if [[ -n "$prev_release" && -d "$prev_release/systemd" && ! -e "$prev_release/.staging" && ! -f "$prev_release/.verified" ]]; then
+    printf '%s\n' "$(basename "$prev_release")" | run_priv tee "$prev_release/.verified.tmp" >/dev/null
+    run_priv mv -f "$prev_release/.verified.tmp" "$prev_release/.verified"
+  fi
 fi
 
 if [[ ! -e "$etc_dir/feeder.toml" ]]; then
