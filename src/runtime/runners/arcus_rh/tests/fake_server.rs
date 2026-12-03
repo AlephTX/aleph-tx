@@ -30,6 +30,8 @@ pub(super) struct FakeVenueState {
     pub(super) cancel_all_calls: usize,
     pub(super) rh_bbo_calls: usize,
     pub(super) seen_paths: Vec<String>,
+    pub(super) seen_arcus_places: Vec<serde_json::Value>,
+    pub(super) seen_rh_send_txs: Vec<serde_json::Value>,
     pub(super) fail_disarm: bool,
     pub(super) rh_fill_qty_on_send: f64,
     pub(super) advance_rh_tx_on_send: bool,
@@ -227,6 +229,7 @@ async fn handle_fake_request(
             }),
         ),
         ("POST", "/v1/placeOrder") => {
+            s.seen_arcus_places.push(body_json.clone());
             if let Some(pair) = s.next_place_responses.pop_front() {
                 pair
             } else {
@@ -323,6 +326,7 @@ async fn handle_fake_request(
             )
         }
         ("POST", "/api/v1/sendTx") => {
+            s.seen_rh_send_txs.push(body_json.clone());
             if let Some(pair) = s.next_rh_send_tx.pop_front() {
                 pair
             } else {

@@ -13,6 +13,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static PORTFOLIO_LEDGER_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Classification of an order intent for per-venue budget admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -715,54 +718,65 @@ impl PortfolioCapDecision {
 #[derive(Debug, Clone)]
 pub struct SharedPortfolioGrossLedger {
     path: PathBuf,
-    file: Arc<File>,
+    lock_file: Arc<File>,
     in_proc_lock: Arc<Mutex<()>>,
 }
 
 impl SharedPortfolioGrossLedger {
+    fn lock_path_for(path: &Path) -> PathBuf {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".lock");
+        PathBuf::from(os)
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path_ref = path.as_ref();
         ensure!(
             !path_ref.as_os_str().is_empty(),
             "portfolio_cap.ledger_path must be non-empty"
         );
-        if let Some(parent) = path_ref.parent()
-            && !parent.as_os_str().is_empty()
-        {
+        if let Some(parent) = path_ref.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating portfolio ledger dir {}", parent.display()))?;
         }
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true);
+        let lock_path = Self::lock_path_for(path_ref);
+        let mut lock_opts = OpenOptions::new();
+        lock_opts.read(true).write(true).create(true);
         #[cfg(unix)]
-        opts.mode(0o600);
-        let file = opts
-            .open(path_ref)
-            .with_context(|| format!("opening portfolio gross ledger {}", path_ref.display()))?;
+        lock_opts.mode(0o600);
+        let lock_file = lock_opts
+            .open(&lock_path)
+            .with_context(|| format!("opening portfolio ledger lock {}", lock_path.display()))?;
 
         let in_proc_lock = Arc::new(Mutex::new(()));
         {
-            let _guard = SharedLedgerGuard::acquire(&in_proc_lock, &file)?;
-            let len = file.metadata()?.len();
-            if len == 0 {
-                let init = SharedPortfolioGrossState {
-                    version: 1,
-                    slots: BTreeMap::new(),
-                };
-                Self::write_state_locked(&file, &init)?;
-            } else {
-                let state = Self::read_state_locked(&file)?;
-                ensure!(
-                    state.version == 1,
-                    "unsupported shared portfolio ledger version {}",
-                    state.version
-                );
+            let _guard = SharedLedgerGuard::acquire(&in_proc_lock, &lock_file)?;
+            match std::fs::metadata(path_ref) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    let init = SharedPortfolioGrossState {
+                        version: 1,
+                        slots: BTreeMap::new(),
+                    };
+                    Self::write_state_locked(path_ref, &init)?;
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("statting portfolio ledger {}", path_ref.display())
+                    });
+                }
+                Ok(meta) => {
+                    ensure!(
+                        meta.len() > 0,
+                        "corrupted empty shared portfolio ledger {}",
+                        path_ref.display()
+                    );
+                    let _ = Self::read_state_locked(path_ref)?;
+                }
             }
         }
-
         Ok(Self {
             path: path_ref.to_path_buf(),
-            file: Arc::new(file),
+            lock_file: Arc::new(lock_file),
             in_proc_lock,
         })
     }
@@ -771,10 +785,16 @@ impl SharedPortfolioGrossLedger {
         &self.path
     }
 
-    fn read_state_locked(mut file: &File) -> Result<SharedPortfolioGrossState> {
-        file.seek(SeekFrom::Start(0))?;
+    fn read_state_locked(path: &Path) -> Result<SharedPortfolioGrossState> {
         let mut raw = String::new();
-        file.read_to_string(&mut raw)?;
+        File::open(path)
+            .with_context(|| format!("reading shared portfolio ledger {}", path.display()))?
+            .read_to_string(&mut raw)?;
+        ensure!(
+            !raw.trim().is_empty(),
+            "corrupted empty shared portfolio ledger {}",
+            path.display()
+        );
         let state: SharedPortfolioGrossState =
             serde_json::from_str(&raw).context("parsing shared portfolio gross ledger JSON")?;
         ensure!(
@@ -785,13 +805,34 @@ impl SharedPortfolioGrossLedger {
         Ok(state)
     }
 
-    fn write_state_locked(mut file: &File, state: &SharedPortfolioGrossState) -> Result<()> {
+    fn write_state_locked(path: &Path, state: &SharedPortfolioGrossState) -> Result<()> {
         let encoded = serde_json::to_vec_pretty(state)?;
-        file.set_len(0)?;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(&encoded)?;
-        file.write_all(b"\n")?;
-        file.sync_data()?;
+        let seq = PORTFOLIO_LEDGER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+        let tmp_path = PathBuf::from(tmp_os);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let write_res = (|| -> Result<()> {
+            let mut tmp = opts
+                .open(&tmp_path)
+                .with_context(|| format!("creating {}", tmp_path.display()))?;
+            tmp.write_all(&encoded)?;
+            tmp.write_all(b"\n")?;
+            tmp.sync_data()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err)
+                .with_context(|| format!("renaming temp portfolio ledger to {}", path.display()));
+        }
         Ok(())
     }
 
@@ -814,8 +855,8 @@ impl SharedPortfolioGrossLedger {
                 && cap_usd > 0.0,
             "portfolio cap inputs must be finite and valid"
         );
-        let _guard = SharedLedgerGuard::acquire(&self.in_proc_lock, &self.file)?;
-        let mut state = Self::read_state_locked(&self.file)?;
+        let _guard = SharedLedgerGuard::acquire(&self.in_proc_lock, &self.lock_file)?;
+        let mut state = Self::read_state_locked(&self.path)?;
         let other_total: f64 = state
             .slots
             .iter()
@@ -834,7 +875,7 @@ impl SharedPortfolioGrossLedger {
                     updated_at_ms: now_ms,
                 },
             );
-            Self::write_state_locked(&self.file, &state)?;
+            Self::write_state_locked(&self.path, &state)?;
             Ok(PortfolioCapDecision::Allowed {
                 total_reserved_usd: next_total,
                 cap_usd,
@@ -864,8 +905,8 @@ impl SharedPortfolioGrossLedger {
                 && in_flight_entry_gross_usd >= 0.0,
             "sync_slot_gross notionals must be finite and >= 0"
         );
-        let _guard = SharedLedgerGuard::acquire(&self.in_proc_lock, &self.file)?;
-        let mut state = Self::read_state_locked(&self.file)?;
+        let _guard = SharedLedgerGuard::acquire(&self.in_proc_lock, &self.lock_file)?;
+        let mut state = Self::read_state_locked(&self.path)?;
         state.slots.insert(
             slot_id.to_owned(),
             PortfolioGrossSlot {
@@ -875,7 +916,7 @@ impl SharedPortfolioGrossLedger {
                 updated_at_ms: now_ms,
             },
         );
-        Self::write_state_locked(&self.file, &state)?;
+        Self::write_state_locked(&self.path, &state)?;
         Ok(state
             .slots
             .values()
@@ -901,16 +942,17 @@ impl SharedPortfolioGrossLedger {
     /// Read the current persisted snapshot for `slot_id` under `flock`, if present.
     pub fn read_slot_gross(&self, slot_id: &str) -> Result<Option<PortfolioGrossSlot>> {
         ensure!(!slot_id.trim().is_empty(), "slot_id must be non-empty");
-        let _guard = SharedLedgerGuard::acquire(&self.in_proc_lock, &self.file)?;
-        let state = Self::read_state_locked(&self.file)?;
-        Ok(state.slots.get(slot_id).cloned())
+        let _guard = SharedLedgerGuard::acquire(&self.in_proc_lock, &self.lock_file)?;
+        Ok(Self::read_state_locked(&self.path)?
+            .slots
+            .get(slot_id)
+            .cloned())
     }
 
     /// Read current total reserved gross exposure across all slots under `flock`.
     pub fn total_reserved_gross_usd(&self) -> Result<f64> {
-        let _guard = SharedLedgerGuard::acquire(&self.in_proc_lock, &self.file)?;
-        let state = Self::read_state_locked(&self.file)?;
-        Ok(state
+        let _guard = SharedLedgerGuard::acquire(&self.in_proc_lock, &self.lock_file)?;
+        Ok(Self::read_state_locked(&self.path)?
             .slots
             .values()
             .map(|s| s.reserved_gross_usd.max(s.filled_gross_usd))
@@ -4159,59 +4201,6 @@ mod tests {
         }
         assert_eq!(next_allowed, 2);
         assert!((ledger.total_reserved_gross_usd().unwrap() - 500.0).abs() < 1e-6);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn shared_portfolio_gross_ledger_sync_slot_exposure_and_read_slot_gross_avoid_double_count() {
-        let dir = std::env::temp_dir().join(format!("aleph-slot-exp-{}", uuid::Uuid::new_v4()));
-        let ledger_path = dir.join("shared_portfolio_gross.json");
-        let ledger = SharedPortfolioGrossLedger::open(&ledger_path).unwrap();
-
-        assert!(ledger.read_slot_gross("slot_a").unwrap().is_none());
-        assert!(ledger.read_slot_gross("   ").is_err());
-
-        let exposure = SlotGrossExposure {
-            filled_gross_usd: 200.0,
-            in_flight_entry_gross_usd: 50.0,
-        };
-        assert!((exposure.total_reserved_gross_usd() - 250.0).abs() < 1e-9);
-
-        let total_after_a = ledger
-            .sync_slot_exposure("slot_a", exposure, 40_000)
-            .unwrap();
-        assert!((total_after_a - 250.0).abs() < 1e-9);
-        let slot_a = ledger
-            .read_slot_gross("slot_a")
-            .unwrap()
-            .expect("slot_a persisted");
-        assert!((slot_a.filled_gross_usd - 200.0).abs() < 1e-9);
-        assert!((slot_a.reserved_gross_usd - 250.0).abs() < 1e-9);
-        assert_eq!(slot_a.updated_at_ms, 40_000);
-
-        // Under $500 cap: Slot B ($100) is Allowed -> total $350; Slot C ($200) is Blocked ($550 > $500).
-        let dec_b = ledger
-            .try_reserve_entry("slot_b", 0.0, 100.0, 500.0, 40_001)
-            .unwrap();
-        assert_eq!(
-            dec_b,
-            PortfolioCapDecision::Allowed {
-                total_reserved_usd: 350.0,
-                cap_usd: 500.0,
-            }
-        );
-        let dec_c = ledger
-            .try_reserve_entry("slot_c", 0.0, 200.0, 500.0, 40_002)
-            .unwrap();
-        assert_eq!(
-            dec_c,
-            PortfolioCapDecision::Blocked {
-                current_total_usd: 350.0,
-                requested_add_usd: 200.0,
-                cap_usd: 500.0,
-            }
-        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

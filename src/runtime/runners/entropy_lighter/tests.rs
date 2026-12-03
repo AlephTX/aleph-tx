@@ -368,6 +368,7 @@ fn clean_shutdown_requires_flat_positions_zero_unresolved_and_no_flatten_errors(
             cancel_errors: 1,
             flatten_errors: 0,
             residual_non_flat: false,
+            ..FlattenOutcome::default()
         })
     ));
     assert!(!can_write_clean_shutdown(
@@ -378,6 +379,7 @@ fn clean_shutdown_requires_flat_positions_zero_unresolved_and_no_flatten_errors(
             cancel_errors: 0,
             flatten_errors: 1,
             residual_non_flat: false,
+            ..FlattenOutcome::default()
         })
     ));
     assert!(!can_write_clean_shutdown(
@@ -388,6 +390,7 @@ fn clean_shutdown_requires_flat_positions_zero_unresolved_and_no_flatten_errors(
             cancel_errors: 0,
             flatten_errors: 0,
             residual_non_flat: true,
+            ..FlattenOutcome::default()
         })
     ));
 }
@@ -543,4 +546,147 @@ fn quiet_defects_preflight_fields_wired_in_check_and_validate_canary_live() {
     let check_bad = build_check_json(&live_cfg).unwrap();
     assert_eq!(check_bad["notional_within_portfolio_cap"], json!(false));
     assert!(validate_canary_live(&live_cfg).is_err());
+}
+
+#[test]
+fn shared_portfolio_gross_ledger_atomic_rename_and_fail_closed_on_truncated_file() {
+    let dir = std::env::temp_dir().join(format!("aleph-elb-atomic-{}", uuid::Uuid::new_v4()));
+    let ledger_path = dir.join("shared_portfolio_gross.json");
+    let ledger_a = SharedPortfolioGrossLedger::open(&ledger_path).unwrap();
+    let ledger_b = SharedPortfolioGrossLedger::open(&ledger_path).unwrap();
+
+    ledger_a
+        .sync_slot_gross("slot_a", 120.0, 30.0, 1_000)
+        .unwrap();
+    let read_via_b = ledger_b.read_slot_gross("slot_a").unwrap().unwrap();
+    assert!((read_via_b.filled_gross_usd - 120.0).abs() < 1e-9);
+    assert!((read_via_b.reserved_gross_usd - 150.0).abs() < 1e-9);
+
+    // Simulating an interrupted write that leaves a 0-byte or truncated file MUST fail closed (never reset to $0).
+    fs::write(&ledger_path, b"").unwrap();
+    assert!(SharedPortfolioGrossLedger::open(&ledger_path).is_err());
+    fs::write(&ledger_path, b"{\"version\":1,\"slots\":{broken").unwrap();
+    assert!(SharedPortfolioGrossLedger::open(&ledger_path).is_err());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn startup_and_shutdown_require_lighter_open_order_and_venue_verification() {
+    use super::live_exec::{init_verified_portfolio_slot, verify_shutdown_venue_state};
+    use super::preflight::ensure_flat_start_venues;
+
+    assert!(
+        ensure_flat_start_venues(0, 1, Decimal::ZERO, Decimal::ZERO, "xyz", 15).is_err(),
+        "startup MUST refuse residual Lighter active orders"
+    );
+    assert!(
+        ensure_flat_start_venues(1, 0, Decimal::ZERO, Decimal::ZERO, "xyz", 15).is_err(),
+        "startup MUST refuse residual Hyperliquid open orders"
+    );
+    assert!(ensure_flat_start_venues(0, 0, Decimal::ZERO, Decimal::ZERO, "xyz", 15).is_ok());
+
+    let dir = std::env::temp_dir().join(format!("aleph-elb-shut-{}", uuid::Uuid::new_v4()));
+    let ledger_path = dir.join("shared_portfolio_gross.json");
+    let ledger = SharedPortfolioGrossLedger::open(&ledger_path).unwrap();
+    ledger.sync_slot_gross("slot_x", 150.0, 0.0, 1_000).unwrap();
+    assert!(init_verified_portfolio_slot(&ledger, "slot_x", false, 1_001).is_err());
+    assert!(
+        (ledger
+            .read_slot_gross("slot_x")
+            .unwrap()
+            .unwrap()
+            .filled_gross_usd
+            - 150.0)
+            .abs()
+            < 1e-9,
+        "unverified startup must preserve prior slot gross reservation"
+    );
+
+    let mut out_lt_open = FlattenOutcome::default();
+    let _ = verify_shutdown_venue_state(
+        Ok(0),
+        Ok(1),
+        Ok(Decimal::ZERO),
+        Ok(Decimal::ZERO),
+        &mut out_lt_open,
+    );
+    assert_eq!(out_lt_open.unresolved_venue_open_orders, 1);
+    assert!(!can_write_clean_shutdown(
+        Decimal::ZERO,
+        Decimal::ZERO,
+        0,
+        Some(&out_lt_open)
+    ));
+
+    let mut out_err = FlattenOutcome::default();
+    let _ = verify_shutdown_venue_state(
+        Ok(0),
+        Err(anyhow::anyhow!("lighter timeout")),
+        Ok(Decimal::ZERO),
+        Ok(Decimal::ZERO),
+        &mut out_err,
+    );
+    assert_eq!(out_err.venue_verify_errors, 1);
+    assert!(!can_write_clean_shutdown(
+        Decimal::ZERO,
+        Decimal::ZERO,
+        0,
+        Some(&out_err)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shared_portfolio_gross_ledger_sync_slot_exposure_and_read_slot_gross_avoid_double_count() {
+    use crate::order_budget::{PortfolioCapDecision, SlotGrossExposure};
+
+    let dir = std::env::temp_dir().join(format!("aleph-slot-exp-{}", uuid::Uuid::new_v4()));
+    let ledger_path = dir.join("shared_portfolio_gross.json");
+    let ledger = SharedPortfolioGrossLedger::open(&ledger_path).unwrap();
+
+    assert!(ledger.read_slot_gross("slot_a").unwrap().is_none());
+    assert!(ledger.read_slot_gross("   ").is_err());
+
+    let exposure = SlotGrossExposure {
+        filled_gross_usd: 200.0,
+        in_flight_entry_gross_usd: 50.0,
+    };
+    assert!((exposure.total_reserved_gross_usd() - 250.0).abs() < 1e-9);
+
+    let total_after_a = ledger
+        .sync_slot_exposure("slot_a", exposure, 40_000)
+        .unwrap();
+    assert!((total_after_a - 250.0).abs() < 1e-9);
+    let slot_a = ledger
+        .read_slot_gross("slot_a")
+        .unwrap()
+        .expect("slot_a persisted");
+    assert!((slot_a.filled_gross_usd - 200.0).abs() < 1e-9);
+    assert!((slot_a.reserved_gross_usd - 250.0).abs() < 1e-9);
+    assert_eq!(slot_a.updated_at_ms, 40_000);
+
+    // Under $500 cap: Slot B ($100) is Allowed -> total $350; Slot C ($200) is Blocked ($550 > $500).
+    let dec_b = ledger
+        .try_reserve_entry("slot_b", 0.0, 100.0, 500.0, 40_001)
+        .unwrap();
+    assert_eq!(
+        dec_b,
+        PortfolioCapDecision::Allowed {
+            total_reserved_usd: 350.0,
+            cap_usd: 500.0,
+        }
+    );
+    let dec_c = ledger
+        .try_reserve_entry("slot_c", 0.0, 200.0, 500.0, 40_002)
+        .unwrap();
+    assert_eq!(
+        dec_c,
+        PortfolioCapDecision::Blocked {
+            current_total_usd: 350.0,
+            requested_add_usd: 200.0,
+            cap_usd: 500.0,
+        }
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

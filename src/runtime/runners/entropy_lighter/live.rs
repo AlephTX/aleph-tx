@@ -1,7 +1,7 @@
 use super::live_exec::{
     LiveExecCtx, LiveLegOrder, cancel_and_flatten_live, check_and_reserve_portfolio_entry,
-    estimate_leg_fee_usd, execute_live_leg, portfolio_slot_id, shutdown_flatten_if_needed,
-    sync_portfolio_ledger,
+    estimate_leg_fee_usd, execute_live_leg, init_verified_portfolio_slot, portfolio_slot_id,
+    shutdown_flatten_if_needed, sync_portfolio_ledger,
 };
 use super::preflight::run_preflight_checks;
 use super::venues::{
@@ -123,7 +123,12 @@ pub async fn run_canary_live(
         (Some(path), Some(cap_usd)) => {
             let ledger = SharedPortfolioGrossLedger::open(path)?;
             let slot_id = portfolio_slot_id(&cfg);
-            ledger.sync_slot_gross(&slot_id, 0.0, 0.0, clock.now_unix_ms())?;
+            init_verified_portfolio_slot(
+                &ledger,
+                &slot_id,
+                handles.flat_start_verified,
+                clock.now_unix_ms(),
+            )?;
             Some((ledger, slot_id, cap_usd))
         }
         _ => None,

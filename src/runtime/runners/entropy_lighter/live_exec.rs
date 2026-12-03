@@ -1,4 +1,4 @@
-use super::venues::{LiveHandles, fetch_live_books};
+use super::venues::{LiveHandles, fetch_live_books, parse_hl_market_position};
 use super::{FlattenOutcome, ShmBookFeed};
 use crate::exchange::{
     OrderParams as LighterOrderParams, OrderType as LighterOrderType, Side as LighterSide,
@@ -311,6 +311,66 @@ pub(crate) async fn cancel_and_flatten_live(
     outcome
 }
 
+pub(crate) fn init_verified_portfolio_slot(
+    ledger: &SharedPortfolioGrossLedger,
+    slot_id: &str,
+    flat_start_verified: bool,
+    now_ms: u64,
+) -> Result<()> {
+    anyhow::ensure!(
+        flat_start_verified,
+        "refusing to reset SharedPortfolioGrossLedger slot '{slot_id}' without verified flat venues"
+    );
+    ledger.sync_slot_gross(slot_id, 0.0, 0.0, now_ms)?;
+    Ok(())
+}
+
+pub(crate) fn verify_shutdown_venue_state(
+    hl_open_res: Result<usize>,
+    lt_open_res: Result<usize>,
+    hl_pos_res: Result<Decimal>,
+    lt_pos_res: Result<Decimal>,
+    outcome: &mut FlattenOutcome,
+) -> Option<(Decimal, Decimal)> {
+    let flat_tol = Decimal::new(1, 4);
+    match hl_open_res {
+        Ok(n) => outcome.unresolved_venue_open_orders += n,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to verify Hyperliquid open orders on shutdown");
+            outcome.venue_verify_errors += 1;
+        }
+    }
+    match lt_open_res {
+        Ok(n) => outcome.unresolved_venue_open_orders += n,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to verify Lighter active orders on shutdown");
+            outcome.venue_verify_errors += 1;
+        }
+    }
+    match (hl_pos_res, lt_pos_res) {
+        (Ok(inv_e), Ok(inv_l)) => {
+            if inv_e.abs() > flat_tol
+                || inv_l.abs() > flat_tol
+                || outcome.unresolved_venue_open_orders > 0
+            {
+                outcome.residual_non_flat = true;
+            }
+            Some((inv_e, inv_l))
+        }
+        (hl_err, lt_err) => {
+            if let Err(err) = hl_err {
+                tracing::error!(error = %err, "failed to verify Hyperliquid position on shutdown");
+            }
+            if let Err(err) = lt_err {
+                tracing::error!(error = %err, "failed to verify Lighter position on shutdown");
+            }
+            outcome.venue_verify_errors += 1;
+            outcome.residual_non_flat = true;
+            None
+        }
+    }
+}
+
 pub(crate) async fn shutdown_flatten_if_needed(
     shm_feed: &mut Option<ShmBookFeed>,
     ctx: &mut LiveExecCtx<'_>,
@@ -322,7 +382,7 @@ pub(crate) async fn shutdown_flatten_if_needed(
     let flat_tol = Decimal::new(1, 4);
     let non_flat =
         ctx.engine.inv_entropy().abs() > flat_tol || ctx.engine.inv_lighter().abs() > flat_tol;
-    let outcome = if non_flat {
+    let mut outcome = if non_flat {
         match fetch_live_books(shm_feed, ctx.handles, cfg, now_ms, ctx.clock).await {
             Ok((eb, lb)) => cancel_and_flatten_live(ctx, cfg, &eb, &lb, now_ms).await,
             Err(err) => {
@@ -333,6 +393,7 @@ pub(crate) async fn shutdown_flatten_if_needed(
                     cancel_errors,
                     flatten_errors: 1,
                     residual_non_flat: true,
+                    ..FlattenOutcome::default()
                 }
             }
         }
@@ -340,12 +401,37 @@ pub(crate) async fn shutdown_flatten_if_needed(
         let cancel_errors = disarm_and_cancel_venues(ctx.handles, ctx.lighter_trading).await;
         FlattenOutcome {
             cancel_errors,
-            flatten_errors: 0,
-            residual_non_flat: false,
+            ..FlattenOutcome::default()
         }
     };
-    let ref_px = cached_hl_market.oracle_price.to_f64().unwrap_or(0.0);
-    sync_portfolio_ledger(portfolio, ctx.engine, ref_px, ctx.clock.now_unix_ms());
+
+    let (hl_open_res, lt_open_res, dex_state_res, lt_pos_res) = tokio::join!(
+        ctx.handles
+            .hl_info
+            .open_orders_for_dex(&ctx.handles.hl_account, &cfg.hl_dex),
+        ctx.lighter_trading.get_active_orders(),
+        ctx.handles
+            .hl_info
+            .account_state_for_dex(&ctx.handles.hl_account, &cfg.hl_dex),
+        ctx.lighter_trading.position_evidence(),
+    );
+    let hl_pos_res = dex_state_res.and_then(|st| parse_hl_market_position(&st, &cfg.hl_coin));
+    let verify_ms = ctx.clock.now_unix_ms().max(now_ms);
+    if let Some((inv_e, inv_l)) = verify_shutdown_venue_state(
+        hl_open_res.map(|v| v.len()),
+        lt_open_res.map(|v| v.len()),
+        hl_pos_res,
+        lt_pos_res.map(|p| p.position),
+        &mut outcome,
+    ) {
+        ctx.engine
+            .reconcile_positions(inv_e, inv_l, verify_ms, verify_ms, verify_ms);
+    }
+
+    if outcome.venue_verify_errors == 0 && outcome.unresolved_venue_open_orders == 0 {
+        let ref_px = cached_hl_market.oracle_price.to_f64().unwrap_or(0.0);
+        sync_portfolio_ledger(portfolio, ctx.engine, ref_px, verify_ms);
+    }
     outcome
 }
 

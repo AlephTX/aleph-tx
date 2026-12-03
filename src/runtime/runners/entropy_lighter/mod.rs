@@ -233,6 +233,8 @@ pub(crate) struct FlattenOutcome {
     pub(crate) cancel_errors: usize,
     pub(crate) flatten_errors: usize,
     pub(crate) residual_non_flat: bool,
+    pub(crate) unresolved_venue_open_orders: usize,
+    pub(crate) venue_verify_errors: usize,
 }
 
 pub(crate) fn can_write_clean_shutdown(
@@ -243,8 +245,13 @@ pub(crate) fn can_write_clean_shutdown(
 ) -> bool {
     let flat_tol = Decimal::new(1, 4);
     let is_flat = inv_entropy.abs() <= flat_tol && inv_lighter.abs() <= flat_tol;
-    let no_errors = flatten_outcome
-        .is_none_or(|o| o.cancel_errors == 0 && o.flatten_errors == 0 && !o.residual_non_flat);
+    let no_errors = flatten_outcome.is_none_or(|o| {
+        o.cancel_errors == 0
+            && o.flatten_errors == 0
+            && o.venue_verify_errors == 0
+            && o.unresolved_venue_open_orders == 0
+            && !o.residual_non_flat
+    });
     is_flat && unresolved_active_orders == 0 && no_errors
 }
 

@@ -2211,6 +2211,30 @@ impl SequentialBasisEngine {
         }
     }
 
+    fn try_admit_and_record_leg_tx(
+        &mut self,
+        leg: SequentialLeg,
+        now_ms: u64,
+        class: OrderIntentClass,
+        tx_type: LighterTxType,
+    ) -> BudgetDecision {
+        match leg {
+            SequentialLeg::Entropy => {
+                let d = self.budget.admit_entropy(now_ms, class, 1);
+                if d.is_allowed() {
+                    self.budget.record_entropy_dispatch(now_ms, 1);
+                }
+                d
+            }
+            SequentialLeg::Lighter => self
+                .budget
+                .try_admit_and_record_lighter_tx(now_ms, class, tx_type, 1)
+                .unwrap_or(BudgetDecision::BlockedHalted {
+                    consecutive_rate_limits: 0,
+                }),
+        }
+    }
+
     fn evaluate_risk_gate(
         &mut self,
         intent: ExecutionIntentKind,
@@ -2768,7 +2792,6 @@ impl SequentialBasisEngine {
         } else {
             OrderIntentClass::EmergencyHedge
         };
-        let _ = self.admit_budget_for(leg2, inp.now_ms, budget_class, LighterTxType::CreateOrder);
         let _ = self.evaluate_risk_gate(
             intent_kind,
             MonotonicNs(self.last_monotonic_ns),
@@ -2796,7 +2819,12 @@ impl SequentialBasisEngine {
             qty: q2,
             trace: trace2,
         })?;
-        self.record_budget_dispatch_for(leg2, inp.now_ms, LighterTxType::CreateOrder);
+        let _ = self.try_admit_and_record_leg_tx(
+            leg2,
+            inp.now_ms,
+            budget_class,
+            LighterTxType::CreateOrder,
+        );
 
         self.state = SequentialState::Leg2HedgeInFlight(Leg2Pending {
             intent_id: pending.intent_id.clone(),
@@ -3187,7 +3215,6 @@ impl SequentialBasisEngine {
         } else {
             OrderIntentClass::EmergencyHedge
         };
-        let _ = self.admit_budget_for(target_leg, now_ms, budget_class, LighterTxType::CreateOrder);
         let _ = self.evaluate_risk_gate(intent_kind, mono_ns, 0.0, daily_loss, true);
 
         let (_, client_id) = self.next_intent_and_client_id(target_leg);
@@ -3217,7 +3244,12 @@ impl SequentialBasisEngine {
                 reason: "orphan_oms_submit_failed".to_owned(),
             };
         }
-        self.record_budget_dispatch_for(target_leg, now_ms, LighterTxType::CreateOrder);
+        let _ = self.try_admit_and_record_leg_tx(
+            target_leg,
+            now_ms,
+            budget_class,
+            LighterTxType::CreateOrder,
+        );
 
         pending.last_attempt_ms = Some(now_ms);
         pending.retries = pending.retries.saturating_add(1);
@@ -5046,5 +5078,102 @@ mod fault_injection_tests {
             err.to_string()
                 .contains("daily loss limit already breached")
         );
+    }
+
+    #[test]
+    fn two_engines_sharing_lighter_quota_at_39_of_40_admit_at_most_one_concurrent_entry() {
+        let dir = std::env::temp_dir().join(format!("aleph-seq-39-40-{}", uuid::Uuid::new_v4()));
+        let quota_dir = dir.join("shared_quota");
+        std::fs::create_dir_all(&quota_dir).unwrap();
+
+        let make_cfg = |idx: u32| -> EntropyLighterConfig {
+            let sub = dir.join(format!("s_{idx}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            let mut cfg = base_test_cfg(&sub);
+            cfg.persist_ms = 0;
+            cfg.first_leg = SequentialLeg::Lighter;
+            cfg.dynamic_leg_switching = false;
+            cfg.lighter_budget.shared_quota_dir = Some(quota_dir.clone());
+            cfg
+        };
+        let cfg_a = make_cfg(1);
+        let cfg_b = make_cfg(2);
+        let guard =
+            DailyLossGuard::open(None, 0.05, 5_000.0, crate::daily_loss::utc_day_now()).unwrap();
+        let mut eng_a =
+            SequentialBasisEngine::new(cfg_a, SequentialLegConstraints::default(), 1, 1).unwrap();
+        let mut eng_b =
+            SequentialBasisEngine::new(cfg_b, SequentialLegConstraints::default(), 1, 2).unwrap();
+
+        // Fill Lighter shared CreateOrder quota to 39/40.
+        for i in 0..39u64 {
+            assert!(
+                eng_a
+                    .budget_mut()
+                    .try_admit_and_record_lighter_tx(
+                        1_000 + i,
+                        OrderIntentClass::RiskIncreasingEntry,
+                        LighterTxType::CreateOrder,
+                        1,
+                    )
+                    .unwrap()
+                    .is_allowed()
+            );
+        }
+
+        let e_b = book(2_000, 2_000, "99.98", "10", "100.00", "10");
+        let l_b = book(2_000, 2_000, "100.25", "10", "100.27", "10");
+        let barrier = std::sync::Barrier::new(2);
+        let (res_a, res_b) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                barrier.wait();
+                eng_a.on_books_with_context(
+                    SequentialBooksInput {
+                        now_ms: 2_000,
+                        mono_ns: 2_000_000,
+                        entropy_book: &e_b,
+                        lighter_book: &l_b,
+                        daily_loss: &guard,
+                        reference_oracle_px: None,
+                    },
+                    BasisMarketContext::default(),
+                )
+            });
+            let h2 = s.spawn(|| {
+                barrier.wait();
+                eng_b.on_books_with_context(
+                    SequentialBooksInput {
+                        now_ms: 2_000,
+                        mono_ns: 2_000_000,
+                        entropy_book: &e_b,
+                        lighter_book: &l_b,
+                        daily_loss: &guard,
+                        reference_oracle_px: None,
+                    },
+                    BasisMarketContext::default(),
+                )
+            });
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+
+        let results = [&res_a, &res_b];
+        let allowed_count = results
+            .iter()
+            .filter(|a| matches!(a, SequentialAction::DispatchLeg1 { .. }))
+            .count();
+        let blocked_count = results
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a,
+                    SequentialAction::Hold {
+                        reason: "rate_budget_blocked"
+                    }
+                )
+            })
+            .count();
+        assert_eq!(allowed_count, 1, "at 39/40 strictly 1 instance may pass");
+        assert_eq!(blocked_count, 1, "second instance MUST see 40/40 and block");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

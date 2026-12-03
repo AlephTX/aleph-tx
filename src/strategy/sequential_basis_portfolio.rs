@@ -153,20 +153,6 @@ impl SequentialBasisEngine {
                 }
             }
 
-            let b1 = self.admit_budget_for(
-                first_leg,
-                now_ms,
-                OrderIntentClass::RiskIncreasingEntry,
-                LighterTxType::CreateOrder,
-            );
-            let b2 = self.admit_budget_for(
-                first_leg.other(),
-                now_ms,
-                OrderIntentClass::RiskIncreasingEntry,
-                LighterTxType::CreateOrder,
-            );
-            let budget_ok = gate.external_budget_ok && b1.is_allowed() && b2.is_allowed();
-
             let e_mid = (entropy_book.bid_px + entropy_book.ask_px) * Decimal::new(5, 1);
             let l_mid = (lighter_book.bid_px + lighter_book.ask_px) * Decimal::new(5, 1);
             let cur_exp = self
@@ -178,15 +164,58 @@ impl SequentialBasisEngine {
                 * e_mid.max(l_mid).to_f64().unwrap_or(0.0);
             let add_exp =
                 q.to_f64().unwrap_or(f64::MAX) * leg1_px.max(leg2_px).to_f64().unwrap_or(0.0);
-            let verdict = self.evaluate_risk_gate(
+
+            let entropy_ok = self
+                .admit_budget_for(
+                    SequentialLeg::Entropy,
+                    now_ms,
+                    OrderIntentClass::RiskIncreasingEntry,
+                    LighterTxType::CreateOrder,
+                )
+                .is_allowed();
+            let precheck_verdict = self.evaluate_risk_gate(
                 ExecutionIntentKind::RiskIncreasingEntry,
                 mono_ns,
                 cur_exp + add_exp,
                 daily_loss,
-                budget_ok,
+                gate.external_budget_ok && entropy_ok,
             );
+            let budget_ok = if precheck_verdict.is_allowed() {
+                match first_leg {
+                    SequentialLeg::Lighter => self
+                        .try_admit_and_record_leg_tx(
+                            SequentialLeg::Lighter,
+                            now_ms,
+                            OrderIntentClass::RiskIncreasingEntry,
+                            LighterTxType::CreateOrder,
+                        )
+                        .is_allowed(),
+                    SequentialLeg::Entropy => self
+                        .admit_budget_for(
+                            SequentialLeg::Lighter,
+                            now_ms,
+                            OrderIntentClass::RiskIncreasingEntry,
+                            LighterTxType::CreateOrder,
+                        )
+                        .is_allowed(),
+                }
+            } else {
+                false
+            };
+            let verdict = if precheck_verdict.is_allowed() && !budget_ok {
+                RiskVerdict::Blocked(
+                    crate::execution::risk_pipeline::RiskBlockReason::RateBudgetBlocked,
+                )
+            } else {
+                precheck_verdict
+            };
             if !verdict.is_allowed() {
-                if !budget_ok {
+                if matches!(
+                    verdict,
+                    RiskVerdict::Blocked(
+                        crate::execution::risk_pipeline::RiskBlockReason::RateBudgetBlocked
+                    )
+                ) {
                     self.counters.rate_limit_blocked_entries += 1;
                 } else {
                     self.counters.pretrade_risk_blocked_entries += 1;
@@ -246,7 +275,20 @@ impl SequentialBasisEngine {
             };
         }
 
-        self.record_budget_dispatch_for(first_leg, now_ms, LighterTxType::CreateOrder);
+        match (is_entry, first_leg) {
+            (true, SequentialLeg::Lighter) => {}
+            (false, SequentialLeg::Lighter) => {
+                let _ = self.try_admit_and_record_leg_tx(
+                    SequentialLeg::Lighter,
+                    now_ms,
+                    OrderIntentClass::ReduceOnlyExit,
+                    LighterTxType::CreateOrder,
+                );
+            }
+            (_, SequentialLeg::Entropy) => {
+                self.record_budget_dispatch_for(first_leg, now_ms, LighterTxType::CreateOrder);
+            }
+        }
 
         let book1 = Self::book_for(first_leg, entropy_book, lighter_book);
         let book2 = Self::book_for(first_leg.other(), entropy_book, lighter_book);

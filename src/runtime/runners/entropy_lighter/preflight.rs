@@ -169,6 +169,33 @@ pub fn run_check(config_path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn ensure_flat_start_venues(
+    hl_open_count: usize,
+    lt_open_count: usize,
+    inv_entropy: Decimal,
+    inv_lighter: Decimal,
+    hl_dex: &str,
+    lighter_market_id: i64,
+) -> Result<()> {
+    ensure!(
+        hl_open_count == 0,
+        "refusing startup with {hl_open_count} open orders on Entropy {hl_dex}"
+    );
+    ensure!(
+        lt_open_count == 0,
+        "refusing startup with {lt_open_count} active orders on Lighter Core market {lighter_market_id}"
+    );
+    ensure!(
+        inv_entropy.is_zero(),
+        "refusing startup with non-zero Entropy position {inv_entropy}"
+    );
+    ensure!(
+        inv_lighter.is_zero(),
+        "refusing startup with non-zero Lighter Core position {inv_lighter}"
+    );
+    Ok(())
+}
+
 pub(crate) async fn run_preflight_checks<C: Clock>(
     cfg: &EntropyLighterConfig,
     env_path: &Path,
@@ -260,17 +287,7 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
         lighter_detail.symbol,
         cfg.lighter_symbol
     );
-    ensure!(
-        hl_open.is_empty(),
-        "refusing startup with {} open orders on Entropy {}",
-        hl_open.len(),
-        cfg.hl_dex
-    );
     let inv_entropy = parse_hl_market_position(&dex_state, &cfg.hl_coin)?;
-    ensure!(
-        inv_entropy.is_zero(),
-        "refusing startup with non-zero Entropy position {inv_entropy}"
-    );
 
     ensure!(
         lt_acct_resp.code == 200,
@@ -296,11 +313,32 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
         })
         .transpose()?
         .unwrap_or(Decimal::ZERO);
-    ensure!(
-        inv_lighter.is_zero(),
-        "refusing startup with non-zero Lighter Core position {inv_lighter}"
+
+    let lighter_tracker = Arc::new(OrderTracker::new());
+    lighter_tracker.force_sync_position(inv_lighter.to_f64().unwrap_or(0.0));
+    let lt_creds_live = LighterCredentials::from_env(|k| env_map.get(k).cloned())?;
+    let mut lt_client =
+        LighterTrading::with_credentials(cfg.lighter_market_id, lt_creds_live).await?;
+    lt_client.validate_symbol(&cfg.lighter_symbol)?;
+    lt_client.set_order_tracker(Arc::clone(&lighter_tracker));
+    let lt_open = lt_client
+        .get_active_orders()
+        .await
+        .context("Lighter Core /api/v1/accountActiveOrders preflight failed")?;
+
+    ensure_flat_start_venues(
+        hl_open.len(),
+        lt_open.len(),
+        inv_entropy,
+        inv_lighter,
+        &cfg.hl_dex,
+        cfg.lighter_market_id,
+    )?;
+    report.push(
+        "flat_start",
+        true,
+        "zero HL & Lighter open orders and zero positions",
     );
-    report.push("flat_start", true, "zero open orders and positions");
 
     let (e_book_res, l_book_res) = tokio::join!(
         hl_info.l2_book(&cfg.hl_coin),
@@ -356,18 +394,7 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
         SharedNoncePool::default(),
     )?;
 
-    let lighter_tracker = Arc::new(OrderTracker::new());
-    lighter_tracker.force_sync_position(0.0);
-
-    let lighter_trading = if live {
-        let lt_creds_live = LighterCredentials::from_env(|k| env_map.get(k).cloned())?;
-        let mut lt = LighterTrading::with_credentials(cfg.lighter_market_id, lt_creds_live).await?;
-        lt.validate_symbol(&cfg.lighter_symbol)?;
-        lt.set_order_tracker(Arc::clone(&lighter_tracker));
-        Some(lt)
-    } else {
-        None
-    };
+    let lighter_trading = if live { Some(lt_client) } else { None };
 
     Ok((
         LiveHandles {
@@ -389,6 +416,7 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
             lighter_account_type,
             lighter_transaction_time,
             shm_verified,
+            flat_start_verified: true,
         },
         report,
     ))

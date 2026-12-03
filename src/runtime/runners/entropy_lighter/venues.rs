@@ -98,6 +98,7 @@ pub(crate) struct LiveHandles {
     pub(crate) lighter_account_type: Option<i64>,
     pub(crate) lighter_transaction_time: u64,
     pub(crate) shm_verified: bool,
+    pub(crate) flat_start_verified: bool,
 }
 
 pub(crate) fn parse_networks(network: &str) -> Result<(HlNetwork, LighterDomain)> {

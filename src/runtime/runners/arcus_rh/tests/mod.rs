@@ -7,6 +7,7 @@ mod lease_recovery;
 mod live_lifecycle;
 mod reconcile_orders;
 mod rh_hedge_and_lease;
+mod wire_journal_parity;
 mod ws_reconnect;
 mod ws_recovery;
 

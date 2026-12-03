@@ -9,7 +9,10 @@ use super::live_ops::{
 };
 use super::reconcile::{handle_private_ws_event, reconcile_pending_maker_orders};
 use super::venues::CanaryVenueApi;
-use super::{bail_if_rate_limited, classify_rate_limit_error, decimal_from_f64_exact};
+use super::{
+    bail_if_rate_limited, classify_rate_limit_error, decimal_from_f64_exact,
+    quantize_rh_hedge_params,
+};
 use crate::daily_loss::utc_day_now;
 use crate::exchanges::arcus::{ExecutionError, private_ws::PrivateWsEvent};
 use crate::execution::ExecutionJournal;
@@ -23,12 +26,13 @@ use crate::runtime::live_dispatch::{
 use crate::strategy::arcus_rh_turnover::{
     ARCUS_JOURNAL_VENUE, ArcusRhTurnoverConfig, BookStepActions, HaltReason,
     LIGHTER_RH_JOURNAL_VENUE, MakerPlaceSubmit, OrderSide, QuoteActionKind,
-    TurnoverIntentOpenInput, format_arcus_client_id, round_price_to_tick, round_qty_down_to_lot,
-    turnover_intent_accepted_record, turnover_intent_not_sent_record, turnover_intent_open_record,
+    TurnoverIntentOpenInput, format_arcus_client_id, turnover_intent_accepted_record,
+    turnover_intent_not_sent_record, turnover_intent_open_record,
 };
 use aleph_domain::{Bps, Clock, JournalNs, LatencyTrace, VenueId, VenueMarketId};
 use aleph_exec::{ExecutionIntentKind, OmsSide, OmsTimeInForce};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use rust_decimal::prelude::ToPrimitive;
 
 pub(crate) struct TickContext<'a, C: Clock + 'static> {
     pub(crate) cfg: &'a ArcusRhTurnoverConfig,
@@ -394,7 +398,22 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
 ) -> Result<()> {
     if let Some(dispatch) = step.hedge_dispatch {
         let intent_id = format!("rh-{:04x}-{:012x}", tctx.session_epoch, dispatch.hedge_id);
-        let qty = round_qty_down_to_lot(dispatch.qty, tctx.cfg.lot_size);
+        let (qty, px) = match quantize_rh_hedge_params(
+            dispatch.qty,
+            dispatch.limit_price,
+            tctx.cfg.lot_size,
+            tctx.cfg.tick_size,
+            dispatch.side,
+        ) {
+            Ok((qty_dec, px_dec)) => (
+                qty_dec.to_f64().context("RH hedge qty overflow")?,
+                px_dec.to_f64().context("RH hedge price overflow")?,
+            ),
+            Err(err) => {
+                rt.engine.latch_external_halt();
+                return Err(err).context("failed to quantize Lighter-RH hedge order");
+            }
+        };
         if qty + 1e-12 < tctx.cfg.min_order_size || qty <= 0.0 {
             rt.engine.latch_external_halt();
             bail!(
@@ -404,11 +423,6 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                 tctx.cfg.min_order_size
             );
         }
-        let px = round_price_to_tick(
-            dispatch.limit_price,
-            tctx.cfg.tick_size,
-            dispatch.side.opposite(),
-        );
         tctx.journal
             .append(&turnover_intent_open_record(TurnoverIntentOpenInput {
                 intent_id: &intent_id,
@@ -550,6 +564,8 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                 let lots = decimal_to_size_lots(qty_dec, lot_dec)?;
                 let exec_px_dec = price_ticks_to_decimal(price_ticks, tick_dec)?;
                 let exec_qty_dec = size_lots_to_decimal(lots, lot_dec)?;
+                let exec_qty_f64 = exec_qty_dec.to_f64().context("Arcus ALO qty overflow")?;
+                let exec_px_f64 = exec_px_dec.to_f64().context("Arcus ALO price overflow")?;
                 let mut trace = LatencyTrace::new();
                 let t_dec = tctx.clock.now_monotonic_ns();
                 trace.set_strategy_decision(t_dec);
@@ -601,8 +617,8 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                     market_id: u32::from(tctx.api.arcus_market_id()),
                     kind: "arcus_alo_maker",
                     side,
-                    qty,
-                    price,
+                    qty: exec_qty_f64,
+                    price: exec_px_f64,
                     journal_ms,
                 })?;
                 let journaled = reserved
@@ -615,8 +631,8 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                     side,
                     client_id: cid.clone(),
                     intent_id: intent_id.clone(),
-                    price,
-                    qty,
+                    price: exec_px_f64,
+                    qty: exec_qty_f64,
                     now_ms: journal_ms,
                 });
                 let mut trace = LatencyTrace::new();

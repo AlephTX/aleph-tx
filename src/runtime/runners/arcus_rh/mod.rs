@@ -240,7 +240,48 @@ pub(crate) fn validate_lot_multiple(lot_size: f64, step: Decimal, venue: &str) -
 
 pub(crate) fn decimal_from_f64_exact(val: f64) -> Result<Decimal> {
     ensure!(val.is_finite(), "non-finite decimal conversion");
-    Decimal::from_f64_retain(val).context("Decimal conversion failed")
+    let raw = val.to_string();
+    if raw.contains(['e', 'E']) {
+        Decimal::from_scientific(&raw)
+            .with_context(|| format!("Decimal scientific conversion failed for {val}"))
+    } else {
+        raw.parse::<Decimal>()
+            .with_context(|| format!("Decimal conversion failed for {val}"))
+    }
+}
+
+pub(crate) fn quantize_rh_hedge_params(
+    raw_qty: f64,
+    raw_px: f64,
+    lot_size: f64,
+    tick_size: f64,
+    side: OrderSide,
+) -> Result<(Decimal, Decimal)> {
+    let lot_dec = decimal_from_f64_exact(lot_size)?;
+    let tick_dec = decimal_from_f64_exact(tick_size)?;
+    let snap_eps = Decimal::new(1, 9);
+    let snap_grid = |v: Decimal, step: Decimal| -> Result<Decimal> {
+        let ratio = v.checked_div(step).context("grid ratio overflow")?;
+        if (ratio - ratio.round()).abs() < snap_eps {
+            ratio
+                .round()
+                .checked_mul(step)
+                .context("grid snap overflow")
+        } else {
+            Ok(v)
+        }
+    };
+    let qty_raw_dec = snap_grid(decimal_from_f64_exact(raw_qty)?, lot_dec)?;
+    let px_raw_dec = snap_grid(decimal_from_f64_exact(raw_px)?, tick_dec)?;
+    let lots = crate::runtime::live_dispatch::decimal_to_size_lots(qty_raw_dec, lot_dec)?;
+    let ticks = crate::runtime::live_dispatch::decimal_to_price_ticks(
+        px_raw_dec,
+        tick_dec,
+        side == OrderSide::Buy,
+    )?;
+    let qty_dec = crate::runtime::live_dispatch::size_lots_to_decimal(lots, lot_dec)?;
+    let px_dec = crate::runtime::live_dispatch::price_ticks_to_decimal(ticks, tick_dec)?;
+    Ok((qty_dec, px_dec))
 }
 
 pub(crate) fn to_arcus_side(side: OrderSide) -> ArcusSide {
