@@ -572,6 +572,18 @@ pub struct Track03TradePrintInput {
     pub utc_day: i32,
 }
 
+/// Input for [`Track03ShadowSession::on_reference_trade_print_with_recv`].
+#[derive(Debug, Clone, Copy)]
+pub struct Track03RefPrintInput {
+    pub symbol_id: u16,
+    pub exchange_id: u8,
+    pub now_ms: u64,
+    pub recv_ms: u64,
+    pub price: f64,
+    pub size: f64,
+    pub is_buy_aggressor: bool,
+}
+
 /// Decoupled Track 01 lead-lag taker shadow session with isolated [`DailyLossGuard`].
 pub struct Track01ShadowSession {
     cfg: Track01ShadowConfig,
@@ -2419,6 +2431,7 @@ struct Track03OrderMeta {
     active_at_ms: u64,
     activated: bool,
     reduce_only: bool,
+    base_qty: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2433,7 +2446,7 @@ struct Track03RefSlot {
     exchange_id: u8,
     venue_id: String,
     feed: VenueFeedTracker,
-    last_sample: Option<(u64, f64, f64)>,
+    last_sample: Option<(u64, f64, f64, f64, f64)>,
     scratch_idx: Option<usize>,
     shield_anchor: RefWindowAnchor,
     lead_sweep_tracker: DirectionalSweepTracker,
@@ -3252,13 +3265,14 @@ impl Track03ShadowSession {
         };
         let arm = &mut self.arms[idx];
         let max_book_age_ms = arm.cfg.strategy.max_book_age_ms;
-        let Some(slot) = arm
+        let Some(slot_idx) = arm
             .ref_slots
-            .iter_mut()
-            .find(|s| s.exchange_id == exchange_id)
+            .iter()
+            .position(|s| s.exchange_id == exchange_id)
         else {
             return false;
         };
+        let slot = &mut arm.ref_slots[slot_idx];
         let obs = slot.feed.observe_bbo(
             now_ms,
             ref_touch.bid,
@@ -3269,7 +3283,13 @@ impl Track03ShadowSession {
         if obs != FeedObservation::Fresh {
             return false;
         }
-        let sample = (ref_touch.recv_ms, ref_touch.bid, ref_touch.ask);
+        let sample = (
+            ref_touch.recv_ms,
+            ref_touch.bid,
+            ref_touch.ask,
+            ref_touch.bid_sz,
+            ref_touch.ask_sz,
+        );
         if slot.last_sample == Some(sample) {
             return false;
         }
@@ -3291,7 +3311,7 @@ impl Track03ShadowSession {
         }
         if let Some(shield) = arm.lead_shield {
             let scfg = shield.cfg();
-            if let Some(anchor_obs) = slot.shield_anchor.observe(
+            if let Some(obs) = slot.shield_anchor.observe(
                 now_ms,
                 ref_touch.bid,
                 ref_touch.ask,
@@ -3299,45 +3319,61 @@ impl Track03ShadowSession {
                 ref_touch.ask_sz,
                 &scfg,
             ) {
-                let (tb, ta) = arm
-                    .last_valid_target_touch
-                    .map_or((0.0, 0.0), |t| (t.bid, t.ask));
-                let (drop_bid, rise_ask) = shield.check_ref_anchor_sides(
-                    &anchor_obs,
-                    tb,
-                    ta,
-                    now_ms,
-                    &slot.lead_sweep_tracker,
-                    &arm.sweep_tracker,
-                );
-                if drop_bid {
-                    slot.shield_anchor.reset_side(true, anchor_obs.cur_mid);
-                }
-                if rise_ask {
-                    slot.shield_anchor.reset_side(false, anchor_obs.cur_mid);
-                }
-                if drop_bid || rise_ask {
-                    arm.drain_pending_cancels(now_ms);
-                    for pos in (0..arm.scratch_resting.len()).rev() {
-                        let q = &arm.scratch_resting[pos];
-                        let hit = (drop_bid && q.side == QuoteSide::Bid)
-                            || (rise_ask && q.side == QuoteSide::Ask);
-                        let meta = arm.resting_meta[pos];
-                        if hit
-                            && !arm.is_pure_reducing_order(q.side, q.qty, meta)
-                            && !arm.pending_cancels.is_pending(&q.client_id)
-                            && arm.apply_cancel_at(pos, now_ms)
-                        {
-                            arm.lead_shield_cancels += 1;
-                        }
-                    }
-                }
+                Self::evaluate_lead_shield_slot(arm, slot_idx, now_ms, Some(obs));
             }
         }
         true
     }
 
-    /// Record a lead-venue aggressive trade print directly into `slot.lead_sweep_tracker`.
+    fn evaluate_lead_shield_slot(
+        arm: &mut Track03ArmRuntime,
+        slot_idx: usize,
+        now_ms: u64,
+        obs_override: Option<crate::strategy::track03_shield::RefAnchorObservation>,
+    ) {
+        let Some(shield) = arm.lead_shield else {
+            return;
+        };
+        let max_age = arm.cfg.strategy.max_book_age_ms;
+        if obs_override.is_none()
+            && !arm.ref_slots[slot_idx]
+                .last_sample
+                .is_some_and(|(r_ms, ..)| now_ms >= r_ms && now_ms - r_ms <= max_age)
+        {
+            return;
+        }
+        let tb_ta = arm
+            .last_valid_target_touch
+            .map_or((0.0, 0.0), |t| (t.bid, t.ask));
+        let (slot, target_sweeps) = (&mut arm.ref_slots[slot_idx], &arm.sweep_tracker);
+        let (drop_bid, rise_ask) = shield.evaluate_anchor_action(
+            &mut slot.shield_anchor,
+            &slot.lead_sweep_tracker,
+            target_sweeps,
+            tb_ta,
+            now_ms,
+            obs_override,
+        );
+        if !(drop_bid || rise_ask) {
+            return;
+        }
+        arm.drain_pending_cancels(now_ms);
+        for pos in (0..arm.scratch_resting.len()).rev() {
+            let q = &arm.scratch_resting[pos];
+            let hit =
+                (drop_bid && q.side == QuoteSide::Bid) || (rise_ask && q.side == QuoteSide::Ask);
+            let meta = arm.resting_meta[pos];
+            if hit
+                && !arm.is_pure_reducing_order(q.side, q.qty, meta)
+                && !arm.pending_cancels.is_pending(&q.client_id)
+                && arm.apply_cancel_at(pos, now_ms)
+            {
+                arm.lead_shield_cancels += 1;
+            }
+        }
+    }
+
+    /// Record a lead-venue aggressive trade print and evaluate immediate shield cancels.
     pub fn on_reference_trade_print(
         &mut self,
         symbol_id: u16,
@@ -3347,23 +3383,48 @@ impl Track03ShadowSession {
         size: f64,
         is_buy_aggressor: bool,
     ) -> bool {
-        if self.past_declared_end(now_ms)
-            || !(price.is_finite() && price > 0.0 && size.is_finite() && size > 0.0)
+        self.on_reference_trade_print_with_recv(Track03RefPrintInput {
+            symbol_id,
+            exchange_id,
+            now_ms,
+            recv_ms: now_ms,
+            price,
+            size,
+            is_buy_aggressor,
+        })
+    }
+
+    /// Record a lead-venue aggressive print with `recv_ms` check and immediate shield evaluation.
+    pub fn on_reference_trade_print_with_recv(&mut self, inp: Track03RefPrintInput) -> bool {
+        if self.past_declared_end(inp.now_ms)
+            || inp.recv_ms > inp.now_ms
+            || !inp.price.is_finite()
+            || inp.price <= 0.0
+            || !inp.size.is_finite()
+            || inp.size <= 0.0
         {
             return false;
         }
-        let Some(&idx) = self.arm_by_symbol_id.get(&symbol_id) else {
+        let Some(&idx) = self.arm_by_symbol_id.get(&inp.symbol_id) else {
             return false;
         };
-        let Some(slot) = self.arms[idx]
-            .ref_slots
-            .iter_mut()
-            .find(|s| s.exchange_id == exchange_id)
+        let arm = &mut self.arms[idx];
+        let Some(slot_idx) = (inp.now_ms - inp.recv_ms <= arm.cfg.strategy.max_book_age_ms)
+            .then(|| {
+                arm.ref_slots
+                    .iter()
+                    .position(|s| s.exchange_id == inp.exchange_id)
+            })
+            .flatten()
         else {
             return false;
         };
-        slot.lead_sweep_tracker
-            .record(now_ms, is_buy_aggressor, price * size);
+        arm.ref_slots[slot_idx].lead_sweep_tracker.record(
+            inp.now_ms,
+            inp.is_buy_aggressor,
+            inp.price * inp.size,
+        );
+        Self::evaluate_lead_shield_slot(arm, slot_idx, inp.now_ms, None);
         true
     }
 
@@ -3671,6 +3732,17 @@ impl Track03ShadowSession {
             let tol_25 = arm.cfg.strategy.tick_size * 0.25;
             arm.drain_pending_cancels(now_ms);
 
+            let def_side_for = |s: QuoteSide| match s {
+                QuoteSide::Bid => DefenseSide::Buy,
+                QuoteSide::Ask => DefenseSide::Sell,
+            };
+            let def_scale_for = |ro: bool, s: QuoteSide| {
+                if ro {
+                    1.0
+                } else {
+                    defense_ref.map_or(1.0, |fsm| fsm.entry_size_scale(Some(def_side_for(s))))
+                }
+            };
             for act in actions {
                 match act {
                     MmAction::Cancel { client_id, .. } => {
@@ -3694,15 +3766,11 @@ impl Track03ShadowSession {
                             let qty = arm.scratch_resting[pos].qty;
                             let meta = arm.resting_meta[pos];
                             let is_pure_reduce = arm.is_pure_reducing_order(side, qty, meta);
-                            let def_side = match side {
-                                QuoteSide::Bid => DefenseSide::Buy,
-                                QuoteSide::Ask => DefenseSide::Sell,
-                            };
                             let defense_blocks_keep = !is_pure_reduce
                                 && defense_ref.is_some_and(|fsm| {
                                     !fsm.permits_intent(
                                         OrderIntentClass::RiskIncreasingEntry,
-                                        Some(def_side),
+                                        Some(def_side_for(side)),
                                     )
                                 });
                             let lag_too_tight = !is_pure_reduce
@@ -3717,9 +3785,27 @@ impl Track03ShadowSession {
                                             < ba * (1.0 + lagrangian_adj_bps / 10_000.0) - tol_25
                                     }
                                 };
+                            let combined_scale = risk_scale
+                                * def_scale_for(is_pure_reduce, side)
+                                * lagrangian_size_scale;
+                            let base_qty = if meta.base_qty > 0.0 {
+                                meta.base_qty
+                            } else {
+                                qty
+                            };
+                            let oversized_for_scale = !is_pure_reduce
+                                && crate::strategy::track03_shield::keep_exceeds_target_scale(
+                                    qty,
+                                    base_qty,
+                                    arm.scratch_resting[pos].price,
+                                    combined_scale,
+                                    arm.cfg.strategy.lot_size,
+                                    arm.cfg.strategy.min_notional_usd,
+                                );
                             if (suppress_openings && !is_pure_reduce)
                                 || defense_blocks_keep
                                 || lag_too_tight
+                                || oversized_for_scale
                             {
                                 if arm.apply_cancel_at(pos, now_ms) {
                                     cancelled += 1;
@@ -3761,15 +3847,7 @@ impl Track03ShadowSession {
                                 continue;
                             }
                         }
-                        let def_side = match side {
-                            QuoteSide::Bid => DefenseSide::Buy,
-                            QuoteSide::Ask => DefenseSide::Sell,
-                        };
-                        let defense_scale = if reduce_only {
-                            1.0
-                        } else {
-                            defense_ref.map_or(1.0, |fsm| fsm.entry_size_scale(Some(def_side)))
-                        };
+                        let defense_scale = def_scale_for(reduce_only, side);
                         if !reduce_only && defense_scale <= 0.0 {
                             defense_blocked_entries += 1;
                             continue;
@@ -3785,10 +3863,14 @@ impl Track03ShadowSession {
                             continue;
                         }
                         let combined_scale = risk_scale * defense_scale * lagrangian_size_scale;
-                        let final_qty = if !reduce_only && combined_scale < 1.0 {
-                            quantize_down(qty * combined_scale, arm.cfg.strategy.lot_size)
-                        } else {
+                        let final_qty = if reduce_only {
                             qty
+                        } else {
+                            crate::strategy::track03_shield::scaled_entry_qty(
+                                qty,
+                                combined_scale,
+                                arm.cfg.strategy.lot_size,
+                            )
                         };
                         if final_qty <= 0.0
                             || (!reduce_only
@@ -3848,6 +3930,7 @@ impl Track03ShadowSession {
                             active_at_ms: now_ms.saturating_add(delay_ms),
                             activated,
                             reduce_only,
+                            base_qty: qty,
                         };
                         arm.orders_placed += 1;
                         placed += 1;
@@ -3913,6 +3996,14 @@ impl Track03ShadowSession {
 
     /// Process a public trade print using FIFO queue depletion and strict trade-through fill rules.
     pub fn on_trade_print(&mut self, inp: Track03TradePrintInput) -> Result<bool> {
+        self.on_trade_print_inner(inp, true)
+    }
+
+    fn on_trade_print_inner(
+        &mut self,
+        inp: Track03TradePrintInput,
+        record_in_sweep_tracker: bool,
+    ) -> Result<bool> {
         let Track03TradePrintInput {
             symbol_id,
             now_ms,
@@ -3955,8 +4046,10 @@ impl Track03ShadowSession {
             };
             arm.activate_arrivals(now_ms, touch.bid, touch.bid_sz, touch.ask, touch.ask_sz);
             arm.drain_pending_cancels(now_ms);
-            arm.sweep_tracker
-                .record(now_ms, is_buy_aggressor, price * size);
+            if record_in_sweep_tracker {
+                arm.sweep_tracker
+                    .record(now_ms, is_buy_aggressor, price * size);
+            }
 
             let resting_side = if is_buy_aggressor {
                 QuoteSide::Ask
@@ -4069,6 +4162,17 @@ impl Track03ShadowSession {
             filled_any
         };
 
+        if record_in_sweep_tracker {
+            let arm = &mut self.arms[idx];
+            if arm
+                .lead_shield
+                .is_some_and(|s| s.cfg().require_sweep_surge && !s.cfg().require_lead_book_collapse)
+            {
+                for slot_idx in 0..arm.ref_slots.len() {
+                    Self::evaluate_lead_shield_slot(arm, slot_idx, now_ms, None);
+                }
+            }
+        }
         self.check_equity_and_drawdown(utc_day);
         Ok(filled_any)
     }
@@ -4122,31 +4226,27 @@ impl Track03ShadowSession {
             (target.ask < bid_px, target.bid > ask_px)
         };
         let _ = prev_touch;
-        let mut bid_hit = false;
-        if has_cross_bid {
-            bid_hit = self.on_trade_print(Track03TradePrintInput {
-                symbol_id,
-                now_ms,
-                price: target.ask,
-                size: target.ask_sz,
-                is_buy_aggressor: false,
-                recv_ms: target.recv_ms,
-                utc_day,
-            })?;
+        let mut hit = false;
+        for (cross, price, size, is_buy_aggressor) in [
+            (has_cross_bid, target.ask, target.ask_sz, false),
+            (has_cross_ask, target.bid, target.bid_sz, true),
+        ] {
+            if cross {
+                hit |= self.on_trade_print_inner(
+                    Track03TradePrintInput {
+                        symbol_id,
+                        now_ms,
+                        price,
+                        size,
+                        is_buy_aggressor,
+                        recv_ms: target.recv_ms,
+                        utc_day,
+                    },
+                    false,
+                )?;
+            }
         }
-        let mut ask_hit = false;
-        if has_cross_ask {
-            ask_hit = self.on_trade_print(Track03TradePrintInput {
-                symbol_id,
-                now_ms,
-                price: target.bid,
-                size: target.bid_sz,
-                is_buy_aggressor: true,
-                recv_ms: target.recv_ms,
-                utc_day,
-            })?;
-        }
-        Ok(bid_hit || ask_hit)
+        Ok(hit)
     }
 
     pub fn report(&self) -> Track03ShadowReport {

@@ -355,7 +355,7 @@ impl LagrangianTurnoverController {
         let floor = self
             .cfg
             .effective_concentration_taper_floor()
-            .clamp(0.05, 1.0);
+            .clamp(0.01, 1.0);
         let conc_scale = if excess_share <= 0.0 {
             1.0
         } else {
@@ -439,4 +439,29 @@ impl LagrangianTurnoverController {
     pub fn loss_budget_exhausted(&self, realized_loss_usd: f64) -> bool {
         !realized_loss_usd.is_finite() || realized_loss_usd >= self.cfg.loss_budget_usd
     }
+}
+
+/// Compute quantized opening quote quantity under `combined_scale` in `[0, 1]`.
+#[must_use]
+pub fn scaled_entry_qty(base_qty: f64, combined_scale: f64, lot_size: f64) -> f64 {
+    let s = combined_scale.clamp(0.0, 1.0);
+    if s < 1.0 {
+        crate::strategy::queue_priority_mm::quantize_down(base_qty * s, lot_size)
+    } else {
+        base_qty
+    }
+}
+
+/// Return `true` when a resting risk-increasing quote exceeds its scaled target size or falls below min notional.
+#[must_use]
+pub fn keep_exceeds_target_scale(
+    qty: f64,
+    base_qty: f64,
+    price: f64,
+    combined_scale: f64,
+    lot_size: f64,
+    min_notional_usd: f64,
+) -> bool {
+    let target_qty = scaled_entry_qty(base_qty, combined_scale, lot_size);
+    qty > target_qty + 1e-12 || target_qty <= 0.0 || target_qty * price < min_notional_usd
 }

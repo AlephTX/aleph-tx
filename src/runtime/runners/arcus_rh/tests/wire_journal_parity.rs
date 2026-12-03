@@ -124,7 +124,6 @@ async fn fake_venue_wire_requests_match_journal_intents_and_timeout_blocks_resta
         .await
         .unwrap();
     drop(rt);
-    drop(tctx);
 
     let st = srv.state.lock().await;
     assert_eq!(st.seen_arcus_places.len(), 1);
@@ -278,7 +277,6 @@ async fn fake_venue_wire_requests_match_journal_intents_and_timeout_blocks_resta
         .is_err()
     );
     drop(rt_to);
-    drop(tctx_to);
     assert!(ExecutionJournal::check_clean_restart(&cfg_to.journal_path).is_err());
 
     let _ = fs::remove_dir_all(&dir);

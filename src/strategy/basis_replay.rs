@@ -5072,16 +5072,7 @@ fn build_sequential_config_for_parity(
         sq.session_bands.enabled = false;
     }
 
-    let primary_budget_cfg = cfg.execution_latency.primary_order_budget.or_else(|| {
-        cfg.execution_latency
-            .order_budget
-            .map(ReplayLegBudgetConfig::SlidingWindow)
-    });
-    if primary_budget_cfg.is_some() {
-        sq.entropy_budget.enforced = false;
-    } else {
-        sq.entropy_budget.enforced = false;
-    }
+    sq.entropy_budget.enforced = false;
 
     let hedge_budget_cfg = cfg.execution_latency.hedge_order_budget.or_else(|| {
         cfg.execution_latency

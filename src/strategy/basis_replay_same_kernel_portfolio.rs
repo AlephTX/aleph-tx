@@ -9,6 +9,11 @@ use super::*;
 use crate::strategy::sequential_basis::{SequentialLeg, SequentialState};
 use crate::strategy::track02_allocator::{EdgePerQuotaAllocator, PairOpportunity};
 
+pub(super) type PortfolioAllocatorState = (
+    EdgePerQuotaConfig,
+    Vec<Option<(NormalizedLegBook, NormalizedLegBook)>>,
+);
+
 pub(super) struct PortfolioGateContext<'a> {
     pub(super) manifest: &'a PortfolioReplayManifest,
     pub(super) configs: &'a [BasisReplayConfig],
@@ -22,10 +27,7 @@ pub(super) struct PortfolioGateContext<'a> {
     pub(super) sym_off_hours: &'a [bool],
     pub(super) sym_imrs: &'a [f64],
     pub(super) total_capital_usd: f64,
-    pub(super) allocator_state: &'a Option<(
-        EdgePerQuotaConfig,
-        Vec<Option<(NormalizedLegBook, NormalizedLegBook)>>,
-    )>,
+    pub(super) allocator_state: &'a Option<PortfolioAllocatorState>,
     pub(super) allocator_blocked_entries: &'a Cell<u64>,
 }
 

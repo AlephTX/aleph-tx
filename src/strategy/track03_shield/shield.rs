@@ -3,16 +3,17 @@
 
 use serde::{Deserialize, Serialize};
 
-const SWEEP_BUCKET_MS: u64 = 50;
-const SWEEP_BUCKETS: usize = 10;
+const TRACK03_WINDOW_CAPACITY_MS: usize = 1024;
+const TRACK03_WINDOW_MASK: usize = TRACK03_WINDOW_CAPACITY_MS - 1;
+const TRACK03_MAX_WINDOW_MS: u64 = 1000;
 
-/// Fixed-capacity zero-allocation `10 × 50ms` (`500ms`) time-bucketed directional
-/// aggressive print burst tracker, immune to small dust prints evicting large sweeps.
+/// Fixed-capacity zero-allocation `1ms × 1024` rolling directional aggressive print
+/// burst tracker (`<= 1000ms` exact lookback without bucket-boundary smearing).
 #[derive(Clone, Copy, Debug)]
 pub struct DirectionalSweepTracker {
-    /// `(bucket_id, latest_ts_ms, notional_usd, print_count)` per 50ms slice.
-    buy_buckets: [(u64, u64, f64, u32); SWEEP_BUCKETS],
-    sell_buckets: [(u64, u64, f64, u32); SWEEP_BUCKETS],
+    /// `(ts_ms, notional_usd, print_count)` per exact millisecond slot.
+    buy_slots: [(u64, f64, u32); TRACK03_WINDOW_CAPACITY_MS],
+    sell_slots: [(u64, f64, u32); TRACK03_WINDOW_CAPACITY_MS],
 }
 
 impl Default for DirectionalSweepTracker {
@@ -22,33 +23,31 @@ impl Default for DirectionalSweepTracker {
 }
 
 impl DirectionalSweepTracker {
-    /// Construct an empty zero-allocation time-bucketed sweep tracker.
+    /// Construct an empty zero-allocation `1ms` ring sweep tracker.
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            buy_buckets: [(0, 0, 0.0, 0); SWEEP_BUCKETS],
-            sell_buckets: [(0, 0, 0.0, 0); SWEEP_BUCKETS],
+            buy_slots: [(0, 0.0, 0); TRACK03_WINDOW_CAPACITY_MS],
+            sell_slots: [(0, 0.0, 0); TRACK03_WINDOW_CAPACITY_MS],
         }
     }
 
-    /// Accumulate a public aggressive print into its 50ms directional bucket.
+    /// Accumulate a public aggressive print into its exact `1ms` directional slot.
     pub fn record(&mut self, now_ms: u64, is_buy_aggressor: bool, notional_usd: f64) {
         if now_ms == 0 || !notional_usd.is_finite() || notional_usd <= 0.0 {
             return;
         }
-        let bucket_id = now_ms / SWEEP_BUCKET_MS;
-        let idx = (bucket_id as usize) % SWEEP_BUCKETS;
+        let idx = (now_ms as usize) & TRACK03_WINDOW_MASK;
         let slot = if is_buy_aggressor {
-            &mut self.buy_buckets[idx]
+            &mut self.buy_slots[idx]
         } else {
-            &mut self.sell_buckets[idx]
+            &mut self.sell_slots[idx]
         };
-        if slot.0 == bucket_id {
-            slot.1 = slot.1.max(now_ms);
-            slot.2 += notional_usd;
-            slot.3 = slot.3.saturating_add(1);
+        if slot.0 == now_ms {
+            slot.1 += notional_usd;
+            slot.2 = slot.2.saturating_add(1);
         } else {
-            *slot = (bucket_id, now_ms, notional_usd, 1);
+            *slot = (now_ms, notional_usd, 1);
         }
     }
 
@@ -56,28 +55,31 @@ impl DirectionalSweepTracker {
     /// threatening resting bids (`sell_aggressor`) or resting asks (`buy_aggressor`).
     #[must_use]
     pub fn burst_stats(&self, now_ms: u64, window_ms: u64, is_bid_threat: bool) -> (f64, u32) {
-        let buckets = if is_bid_threat {
-            &self.sell_buckets
+        if now_ms == 0 {
+            return (0.0, 0);
+        }
+        let slots = if is_bid_threat {
+            &self.sell_slots
         } else {
-            &self.buy_buckets
+            &self.buy_slots
         };
+        let eff_win = window_ms.min(TRACK03_MAX_WINDOW_MS).min(now_ms);
         let mut notional = 0.0_f64;
         let mut count = 0_u32;
-        for &(_bucket_id, latest_ts, val, cnt) in buckets {
-            if latest_ts > 0 && latest_ts <= now_ms && now_ms.saturating_sub(latest_ts) <= window_ms
-            {
-                notional += val;
-                count = count.saturating_add(cnt);
+        for delta in 0..=eff_win {
+            let ts = now_ms - delta;
+            let slot = slots[(ts as usize) & TRACK03_WINDOW_MASK];
+            if slot.0 == ts && slot.2 > 0 {
+                notional += slot.1;
+                count = count.saturating_add(slot.2);
             }
         }
         (notional, count)
     }
 }
 
-const ANCHOR_BUCKET_MS: u64 = 50;
-const ANCHOR_BUCKETS: usize = 8;
-
-/// Snapshot returned by [`RefWindowAnchor::observe`] for one isolated reference venue.
+/// Snapshot returned by [`RefWindowAnchor::observe`] or [`RefWindowAnchor::snapshot_at`]
+/// for one isolated reference venue.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RefAnchorObservation {
     /// Rolling high mid over `anchor_window_ms` for this specific reference venue (bid threat anchor).
@@ -92,18 +94,19 @@ pub struct RefAnchorObservation {
     pub ask_l1_collapsed: bool,
 }
 
-/// Per-`ref_exchange_id` zero-allocation `50ms`-bucketed rolling anchor and L1 collapse detector.
+/// Per-`ref_exchange_id` zero-allocation `1ms × 1024` rolling anchor and L1 collapse detector.
 ///
 /// Isolates each reference venue so static basis between venues (e.g. Arcus vs TradeXYZ)
 /// never triggers cross-venue ping-pong cancellations.
 #[derive(Clone, Copy, Debug)]
 pub struct RefWindowAnchor {
-    /// `(bucket_id, latest_ts_ms, min_mid, max_mid, bid_collapsed, ask_collapsed)`
-    buckets: [(u64, u64, f64, f64, bool, bool); ANCHOR_BUCKETS],
+    /// `(ts_ms, min_mid, max_mid, bid_collapsed, ask_collapsed)` per exact millisecond slot.
+    slots: [(u64, f64, f64, bool, bool); TRACK03_WINDOW_CAPACITY_MS],
     prev_bid: f64,
     prev_ask: f64,
     prev_bid_sz: f64,
     prev_ask_sz: f64,
+    last_ts_ms: u64,
     has_prev: bool,
 }
 
@@ -118,11 +121,12 @@ impl RefWindowAnchor {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            buckets: [(0, 0, f64::INFINITY, 0.0, false, false); ANCHOR_BUCKETS],
+            slots: [(0, f64::INFINITY, 0.0, false, false); TRACK03_WINDOW_CAPACITY_MS],
             prev_bid: 0.0,
             prev_ask: 0.0,
             prev_bid_sz: 0.0,
             prev_ask_sz: 0.0,
+            last_ts_ms: 0,
             has_prev: false,
         }
     }
@@ -149,13 +153,11 @@ impl RefWindowAnchor {
         let keep_frac = 1.0 - eff_ratio;
         let (bid_l1_collapsed, ask_l1_collapsed) = if self.has_prev {
             let bid_col = ask <= self.prev_bid
-                || (bid < self.prev_bid && bid_sz.is_finite() && bid_sz < self.prev_bid_sz)
                 || (bid <= self.prev_bid
                     && self.prev_bid_sz > 0.0
                     && bid_sz.is_finite()
                     && bid_sz <= self.prev_bid_sz * keep_frac);
             let ask_col = bid >= self.prev_ask
-                || (ask > self.prev_ask && ask_sz.is_finite() && ask_sz < self.prev_ask_sz)
                 || (ask >= self.prev_ask
                     && self.prev_ask_sz > 0.0
                     && ask_sz.is_finite()
@@ -165,46 +167,60 @@ impl RefWindowAnchor {
             (false, false)
         };
 
-        let bucket_id = now_ms / ANCHOR_BUCKET_MS;
-        let idx = (bucket_id as usize) % ANCHOR_BUCKETS;
-        let slot = &mut self.buckets[idx];
-        if slot.0 == bucket_id && slot.1 > 0 {
-            slot.1 = slot.1.max(now_ms);
-            slot.2 = slot.2.min(cur_mid);
-            slot.3 = slot.3.max(cur_mid);
-            slot.4 |= bid_l1_collapsed;
-            slot.5 |= ask_l1_collapsed;
+        let idx = (now_ms as usize) & TRACK03_WINDOW_MASK;
+        let slot = &mut self.slots[idx];
+        if slot.0 == now_ms {
+            slot.1 = slot.1.min(cur_mid);
+            slot.2 = slot.2.max(cur_mid);
+            slot.3 |= bid_l1_collapsed;
+            slot.4 |= ask_l1_collapsed;
         } else {
-            *slot = (
-                bucket_id,
-                now_ms,
-                cur_mid,
-                cur_mid,
-                bid_l1_collapsed,
-                ask_l1_collapsed,
-            );
-        }
-
-        let eff_win = cfg.anchor_window_ms.clamp(1, 400);
-        let mut rolling_min = cur_mid;
-        let mut rolling_max = cur_mid;
-        let mut rolling_bid_col = bid_l1_collapsed;
-        let mut rolling_ask_col = ask_l1_collapsed;
-        for &(_bid, ts, b_min, b_max, b_col, a_col) in &self.buckets {
-            if ts > 0 && ts <= now_ms && now_ms.saturating_sub(ts) <= eff_win {
-                rolling_min = rolling_min.min(b_min);
-                rolling_max = rolling_max.max(b_max);
-                rolling_bid_col |= b_col;
-                rolling_ask_col |= a_col;
-            }
+            *slot = (now_ms, cur_mid, cur_mid, bid_l1_collapsed, ask_l1_collapsed);
         }
 
         self.prev_bid = bid;
         self.prev_ask = ask;
         self.prev_bid_sz = bid_sz.max(0.0);
         self.prev_ask_sz = ask_sz.max(0.0);
+        self.last_ts_ms = now_ms;
         self.has_prev = true;
 
+        self.snapshot_at(now_ms, cfg)
+    }
+
+    /// Snapshot the rolling extremum over `[now_ms - eff_win, now_ms]` against the most
+    /// recent valid mid (`cur_mid`), for evaluating trade-print shield triggers without a new BBO.
+    #[must_use]
+    pub fn snapshot_at(
+        &self,
+        now_ms: u64,
+        cfg: &LeadVenueCancelShieldConfig,
+    ) -> Option<RefAnchorObservation> {
+        if !self.has_prev || now_ms == 0 || now_ms < self.last_ts_ms {
+            return None;
+        }
+        let cur_mid = 0.5 * (self.prev_bid + self.prev_ask);
+        if !cur_mid.is_finite() || cur_mid <= 0.0 {
+            return None;
+        }
+        let eff_win = cfg
+            .anchor_window_ms
+            .clamp(1, TRACK03_MAX_WINDOW_MS)
+            .min(now_ms);
+        let mut rolling_min = cur_mid;
+        let mut rolling_max = cur_mid;
+        let mut rolling_bid_col = false;
+        let mut rolling_ask_col = false;
+        for delta in 0..=eff_win {
+            let ts = now_ms - delta;
+            let slot = self.slots[(ts as usize) & TRACK03_WINDOW_MASK];
+            if slot.0 == ts {
+                rolling_min = rolling_min.min(slot.1);
+                rolling_max = rolling_max.max(slot.2);
+                rolling_bid_col |= slot.3;
+                rolling_ask_col |= slot.4;
+            }
+        }
         Some(RefAnchorObservation {
             rolling_max_mid: rolling_max,
             rolling_min_mid: rolling_min,
@@ -220,16 +236,16 @@ impl RefWindowAnchor {
         if !cur_mid.is_finite() || cur_mid <= 0.0 {
             return;
         }
-        for slot in &mut self.buckets {
-            if slot.1 == 0 {
+        for slot in &mut self.slots {
+            if slot.0 == 0 {
                 continue;
             }
             if is_bid {
-                slot.3 = slot.3.min(cur_mid);
-                slot.4 = false;
+                slot.2 = slot.2.min(cur_mid);
+                slot.3 = false;
             } else {
-                slot.2 = slot.2.max(cur_mid);
-                slot.5 = false;
+                slot.1 = slot.1.max(cur_mid);
+                slot.4 = false;
             }
         }
     }
@@ -359,10 +375,10 @@ impl LeadVenueCancelShield {
                 require_exceed_target_half_spread: cfg.require_exceed_target_half_spread,
                 half_spread_mult: hs_mult,
                 require_sweep_surge: cfg.require_sweep_surge,
-                sweep_burst_window_ms: cfg.sweep_burst_window_ms.max(1),
+                sweep_burst_window_ms: cfg.sweep_burst_window_ms.clamp(1, TRACK03_MAX_WINDOW_MS),
                 min_sweep_burst_notional_usd: sweep_notional,
-                min_sweep_burst_prints: cfg.min_sweep_burst_prints,
-                anchor_window_ms: cfg.anchor_window_ms.clamp(1, 400),
+                min_sweep_burst_prints: cfg.min_sweep_burst_prints.max(1),
+                anchor_window_ms: cfg.anchor_window_ms.clamp(1, TRACK03_MAX_WINDOW_MS),
                 require_lead_book_collapse: cfg.require_lead_book_collapse,
                 lead_l1_collapse_ratio: l1_ratio,
             },
@@ -433,7 +449,7 @@ impl LeadVenueCancelShield {
         }
         let (burst_usd, count) = sweeps.burst_stats(now_ms, self.cfg.sweep_burst_window_ms, is_bid);
         burst_usd >= self.cfg.min_sweep_burst_notional_usd
-            && count >= self.cfg.min_sweep_burst_prints
+            && count >= self.cfg.min_sweep_burst_prints.max(1)
     }
 
     /// Check both `(cancel_bid, cancel_ask)` sides using target BBO half-spread when valid.
@@ -496,10 +512,11 @@ impl LeadVenueCancelShield {
             } else {
                 obs.ask_l1_collapsed
             };
+            let req_prints = self.cfg.min_sweep_burst_prints.max(1);
             let (lead_usd, lead_cnt) =
                 lead_sweeps.burst_stats(now_ms, self.cfg.sweep_burst_window_ms, is_bid);
-            let lead_sweep_ok = lead_usd >= self.cfg.min_sweep_burst_notional_usd
-                && lead_cnt >= self.cfg.min_sweep_burst_prints;
+            let lead_sweep_ok =
+                lead_usd >= self.cfg.min_sweep_burst_notional_usd && lead_cnt >= req_prints;
             match (
                 self.cfg.require_lead_book_collapse,
                 self.cfg.require_sweep_surge,
@@ -511,13 +528,42 @@ impl LeadVenueCancelShield {
                     }
                     let (tgt_usd, tgt_cnt) =
                         target_sweeps.burst_stats(now_ms, self.cfg.sweep_burst_window_ms, is_bid);
-                    tgt_usd >= self.cfg.min_sweep_burst_notional_usd
-                        && tgt_cnt >= self.cfg.min_sweep_burst_prints
+                    tgt_usd >= self.cfg.min_sweep_burst_notional_usd && tgt_cnt >= req_prints
                 }
                 (true, true) => lead_collapsed || lead_sweep_ok,
                 (false, false) => true,
             }
         };
         (check_side(true), check_side(false))
+    }
+
+    /// Evaluate shield sides against `anchor`, resetting triggered side extremes cleanly.
+    pub fn evaluate_anchor_action(
+        &self,
+        anchor: &mut RefWindowAnchor,
+        lead_sweeps: &DirectionalSweepTracker,
+        target_sweeps: &DirectionalSweepTracker,
+        target_bbo: (f64, f64),
+        now_ms: u64,
+        obs_override: Option<RefAnchorObservation>,
+    ) -> (bool, bool) {
+        let Some(obs) = obs_override.or_else(|| anchor.snapshot_at(now_ms, &self.cfg)) else {
+            return (false, false);
+        };
+        let (drop_bid, rise_ask) = self.check_ref_anchor_sides(
+            &obs,
+            target_bbo.0,
+            target_bbo.1,
+            now_ms,
+            lead_sweeps,
+            target_sweeps,
+        );
+        if drop_bid {
+            anchor.reset_side(true, obs.cur_mid);
+        }
+        if rise_ask {
+            anchor.reset_side(false, obs.cur_mid);
+        }
+        (drop_bid, rise_ask)
     }
 }

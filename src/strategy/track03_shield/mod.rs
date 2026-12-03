@@ -12,6 +12,7 @@ mod tests;
 
 pub use lagrangian::{
     ArmWindowObservation, LagrangianControllerConfig, LagrangianTurnoverController,
+    keep_exceeds_target_scale, scaled_entry_qty,
 };
 pub use shield::{
     DirectionalSweepTracker, LeadVenueCancelShield, LeadVenueCancelShieldConfig,
@@ -281,13 +282,20 @@ pub(crate) fn validate_track03_shadow_config(
                 arm.symbol
             );
             ensure!(
-                !s.require_sweep_surge || s.sweep_burst_window_ms > 0,
-                "arm '{}' lead_cancel_shield.sweep_burst_window_ms must be > 0",
+                !s.require_sweep_surge
+                    || (s.sweep_burst_window_ms > 0 && s.sweep_burst_window_ms <= 1_000),
+                "arm '{}' lead_cancel_shield.sweep_burst_window_ms must be in 1..=1000",
                 arm.symbol
             );
             ensure!(
-                s.anchor_window_ms > 0,
-                "arm '{}' lead_cancel_shield.anchor_window_ms must be > 0",
+                !s.require_sweep_surge
+                    || (s.min_sweep_burst_prints > 0 || s.min_sweep_burst_notional_usd > 0.0),
+                "arm '{}' lead_cancel_shield with require_sweep_surge requires min_sweep_burst_prints > 0 or min_sweep_burst_notional_usd > 0",
+                arm.symbol
+            );
+            ensure!(
+                s.anchor_window_ms > 0 && s.anchor_window_ms <= 1_000,
+                "arm '{}' lead_cancel_shield.anchor_window_ms must be in 1..=1000",
                 arm.symbol
             );
             ensure!(

@@ -864,6 +864,8 @@ def _to_rust_jsonl_lines(events: Sequence[dict[str, Any]], cfg: ParityConfig) ->
                 "is_buy_aggressor": is_buy,
                 "recv_ms": int(ev.get("recv_ms", ts)),
             }
+            if ev.get("exchange_id") is not None:
+                obj["exchange_id"] = int(ev["exchange_id"])
         else:
             continue
         lines.append(json.dumps(obj, separators=(",", ":")))

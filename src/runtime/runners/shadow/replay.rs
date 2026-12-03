@@ -1,8 +1,9 @@
 use super::{ReplayEvent, ShadowOutput, TrackKind, load_toml};
 use crate::strategy::track_shadow::{
     LeadLagTouch, MakerTouch, Track01BboConfirmInput, Track01ShadowConfig, Track01ShadowSession,
-    Track02MakerTradePrintInput, Track02ShadowConfig, Track02ShadowSession, Track03ShadowConfig,
-    Track03ShadowSession, Track03Touch, Track03TradePrintInput, utc_day_from_ms,
+    Track02MakerTradePrintInput, Track02ShadowConfig, Track02ShadowSession, Track03RefPrintInput,
+    Track03ShadowConfig, Track03ShadowSession, Track03Touch, Track03TradePrintInput,
+    utc_day_from_ms,
 };
 use aleph_domain::Clock;
 use anyhow::{Context, Result, bail};
@@ -184,6 +185,116 @@ fn replay_track02(
     Ok(ShadowOutput::Track02(session.report()))
 }
 
+fn dispatch_track03_event(session: &mut Track03ShadowSession, ev: ReplayEvent) -> Result<()> {
+    match ev {
+        ReplayEvent::Track3Ref {
+            symbol_id,
+            exchange_id,
+            now_ms,
+            bid,
+            ask,
+            bid_sz,
+            ask_sz,
+            recv_ms,
+        } => {
+            let _ = session.on_reference_touch(
+                symbol_id,
+                exchange_id,
+                now_ms,
+                Track03Touch {
+                    bid,
+                    ask,
+                    bid_sz: bid_sz.unwrap_or(1.0),
+                    ask_sz: ask_sz.unwrap_or(1.0),
+                    recv_ms: recv_ms.unwrap_or(now_ms),
+                },
+            );
+        }
+        ReplayEvent::Track3Bbo {
+            symbol_id,
+            now_ms,
+            bid,
+            ask,
+            bid_sz,
+            ask_sz,
+            recv_ms,
+            bids,
+            asks,
+            utc_day,
+        } => {
+            let day = utc_day.unwrap_or_else(|| utc_day_from_ms(now_ms));
+            match (bids.as_deref(), asks.as_deref()) {
+                (Some(b_lvls), Some(a_lvls)) => {
+                    let _ = session
+                        .on_target_l2_bbo(symbol_id, now_ms, b_lvls, a_lvls, recv_ms, day)?;
+                }
+                _ => {
+                    let _ = session.on_target_bbo(
+                        symbol_id,
+                        now_ms,
+                        Track03Touch {
+                            bid,
+                            ask,
+                            bid_sz,
+                            ask_sz,
+                            recv_ms,
+                        },
+                        day,
+                    )?;
+                }
+            }
+        }
+        ReplayEvent::Track3Print {
+            symbol_id,
+            now_ms,
+            price,
+            size,
+            is_buy_aggressor,
+            recv_ms,
+            utc_day,
+            exchange_id,
+        } => {
+            let arm_cfg = session
+                .config()
+                .arms
+                .iter()
+                .find(|a| a.symbol_id == symbol_id);
+            let route_target = match exchange_id {
+                Some(exch_id) if arm_cfg.is_some_and(|a| a.ref_exchange_ids.contains(&exch_id)) => {
+                    let _ = session.on_reference_trade_print_with_recv(Track03RefPrintInput {
+                        symbol_id,
+                        exchange_id: exch_id,
+                        now_ms,
+                        recv_ms: recv_ms.unwrap_or(now_ms),
+                        price,
+                        size,
+                        is_buy_aggressor,
+                    });
+                    false
+                }
+                Some(exch_id) => arm_cfg.is_some_and(|a| a.target_exchange_id == exch_id),
+                None => true,
+            };
+            if route_target {
+                let day = utc_day.unwrap_or_else(|| utc_day_from_ms(now_ms));
+                let _ = session.on_trade_print(Track03TradePrintInput {
+                    symbol_id,
+                    now_ms,
+                    price,
+                    size,
+                    is_buy_aggressor,
+                    recv_ms: recv_ms.unwrap_or(now_ms),
+                    utc_day: day,
+                })?;
+            }
+        }
+        _ => {
+            bail!("Track 03 replay encountered non-Track3 event");
+        }
+    }
+    Ok(())
+}
+
 fn replay_track03(
     config_path: &Path,
     events: Vec<ReplayEvent>,
@@ -192,106 +303,171 @@ fn replay_track03(
     let cfg: Track03ShadowConfig = load_toml(config_path)?;
     let mut session = Track03ShadowSession::new(cfg, init_day)?;
     for ev in events {
-        match ev {
-            ReplayEvent::Track3Ref {
-                symbol_id,
-                exchange_id,
-                now_ms,
-                bid,
-                ask,
-                bid_sz,
-                ask_sz,
-                recv_ms,
-            } => {
-                let _ = session.on_reference_touch(
-                    symbol_id,
-                    exchange_id,
-                    now_ms,
-                    Track03Touch {
-                        bid,
-                        ask,
-                        bid_sz: bid_sz.unwrap_or(1.0),
-                        ask_sz: ask_sz.unwrap_or(1.0),
-                        recv_ms: recv_ms.unwrap_or(now_ms),
-                    },
-                );
-            }
-            ReplayEvent::Track3Bbo {
-                symbol_id,
-                now_ms,
-                bid,
-                ask,
-                bid_sz,
-                ask_sz,
-                recv_ms,
-                bids,
-                asks,
-                utc_day,
-            } => {
-                let day = utc_day.unwrap_or_else(|| utc_day_from_ms(now_ms));
-                match (bids.as_deref(), asks.as_deref()) {
-                    (Some(b_lvls), Some(a_lvls)) => {
-                        let _ = session
-                            .on_target_l2_bbo(symbol_id, now_ms, b_lvls, a_lvls, recv_ms, day)?;
-                    }
-                    _ => {
-                        let _ = session.on_target_bbo(
-                            symbol_id,
-                            now_ms,
-                            Track03Touch {
-                                bid,
-                                ask,
-                                bid_sz,
-                                ask_sz,
-                                recv_ms,
-                            },
-                            day,
-                        )?;
-                    }
-                }
-            }
-            ReplayEvent::Track3Print {
-                symbol_id,
-                now_ms,
-                price,
-                size,
-                is_buy_aggressor,
-                recv_ms,
-                utc_day,
-                exchange_id,
-            } => {
-                if let Some(exch_id) = exchange_id
-                    && session
-                        .config()
-                        .arms
-                        .iter()
-                        .any(|a| a.symbol_id == symbol_id && a.ref_exchange_ids.contains(&exch_id))
-                {
-                    let _ = session.on_reference_trade_print(
-                        symbol_id,
-                        exch_id,
-                        now_ms,
-                        price,
-                        size,
-                        is_buy_aggressor,
-                    );
-                } else {
-                    let day = utc_day.unwrap_or_else(|| utc_day_from_ms(now_ms));
-                    let _ = session.on_trade_print(Track03TradePrintInput {
-                        symbol_id,
-                        now_ms,
-                        price,
-                        size,
-                        is_buy_aggressor,
-                        recv_ms: recv_ms.unwrap_or(now_ms),
-                        utc_day: day,
-                    })?;
-                }
-            }
-            _ => {
-                bail!("Track 03 replay encountered non-Track3 event");
-            }
-        }
+        dispatch_track03_event(&mut session, ev)?;
     }
     Ok(ShadowOutput::Track03(session.report()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::strategy::queue_priority_mm::QueuePriorityMmConfig;
+    use crate::strategy::track_shadow::{Track03ArmShadowConfig, UtcSession};
+    use crate::strategy::track03_shield::LeadVenueCancelShieldConfig;
+
+    #[test]
+    fn track03_replay_routes_ref_target_and_drops_foreign_or_stale_prints() {
+        let cfg = Track03ShadowConfig {
+            capital_usd: 10_000.0,
+            daily_loss_limit_pct: 0.05,
+            daily_loss_state_path: None,
+            allowlisted_symbols: vec!["AAPL".to_string()],
+            defense: None,
+            declared_end_ms: None,
+            terminal_drain_ms: None,
+            arms: vec![Track03ArmShadowConfig {
+                symbol: "AAPL".to_string(),
+                symbol_id: 1006,
+                target_exchange_id: 1,
+                ref_exchange_ids: vec![7],
+                maker_fee_bps: 0.0,
+                taker_fee_bps: 4.5,
+                rebate_bps: 0.0,
+                queue_ahead_fraction: 0.0,
+                max_l1_depth_fraction: 1.0,
+                ioc_exit_delay_ms: 0,
+                cancel_delay_ms: 0,
+                allowed_utc_sessions: Some(vec![
+                    UtcSession::OvernightAsia,
+                    UtcSession::UsExtended,
+                    UtcSession::Weekend,
+                    UtcSession::UsRth,
+                ]),
+                account_fee_status: "public_tier0_unverified".to_string(),
+                lead_cancel_shield: Some(LeadVenueCancelShieldConfig {
+                    adverse_move_bps: 1.5,
+                    require_sweep_surge: true,
+                    require_lead_book_collapse: false,
+                    sweep_burst_window_ms: 500,
+                    min_sweep_burst_notional_usd: 50.0,
+                    min_sweep_burst_prints: 1,
+                    anchor_window_ms: 500,
+                    ..LeadVenueCancelShieldConfig::default()
+                }),
+                strategy: QueuePriorityMmConfig {
+                    quote_notional_usd: 200.0,
+                    max_position_notional_usd: 400.0,
+                    lot_size: 0.01,
+                    tick_size: 0.01,
+                    min_notional_usd: 10.0,
+                    lead_cancel_threshold_bps: 50.0,
+                    max_book_age_ms: 500,
+                    require_fresh_reference: false,
+                    ..QueuePriorityMmConfig::default()
+                },
+                ..Track03ArmShadowConfig::default()
+            }],
+        };
+
+        let run_seq = |extra: Vec<ReplayEvent>| -> Track03ShadowSession {
+            let mut events = vec![
+                ReplayEvent::Track3Ref {
+                    symbol_id: 1006,
+                    exchange_id: 7,
+                    now_ms: 1_000,
+                    bid: 99.99,
+                    ask: 100.01,
+                    bid_sz: Some(50.0),
+                    ask_sz: Some(50.0),
+                    recv_ms: Some(1_000),
+                },
+                ReplayEvent::Track3Bbo {
+                    symbol_id: 1006,
+                    now_ms: 1_010,
+                    bid: 99.95,
+                    ask: 100.05,
+                    bid_sz: 50.0,
+                    ask_sz: 50.0,
+                    recv_ms: 1_010,
+                    bids: None,
+                    asks: None,
+                    utc_day: Some(20_500),
+                },
+                ReplayEvent::Track3Ref {
+                    symbol_id: 1006,
+                    exchange_id: 7,
+                    now_ms: 1_020,
+                    bid: 99.95,
+                    ask: 99.97,
+                    bid_sz: Some(50.0),
+                    ask_sz: Some(50.0),
+                    recv_ms: Some(1_020),
+                },
+            ];
+            events.extend(extra);
+            let mut sess = Track03ShadowSession::new(cfg.clone(), 20_500).unwrap();
+            for ev in events {
+                dispatch_track03_event(&mut sess, ev).unwrap();
+            }
+            sess
+        };
+
+        // Foreign exchange_id=99 crossing print does NOT create target maker fill!
+        let foreign = run_seq(vec![ReplayEvent::Track3Print {
+            symbol_id: 1006,
+            now_ms: 1_120,
+            price: 99.90,
+            size: 5.0,
+            is_buy_aggressor: false,
+            recv_ms: Some(1_120),
+            utc_day: Some(20_500),
+            exchange_id: Some(99),
+        }])
+        .report();
+        assert_eq!(foreign.maker_fills, 0);
+        assert_eq!(foreign.lead_shield_cancels, 0);
+
+        // Explicit target exchange_id=1 crossing print DOES create target maker fill!
+        let target = run_seq(vec![ReplayEvent::Track3Print {
+            symbol_id: 1006,
+            now_ms: 1_120,
+            price: 99.90,
+            size: 5.0,
+            is_buy_aggressor: false,
+            recv_ms: Some(1_120),
+            utc_day: Some(20_500),
+            exchange_id: Some(1),
+        }])
+        .report();
+        assert_eq!(target.maker_fills, 1);
+
+        // Stale ref print (recv_ms 500 vs now_ms 1_120 -> age 620 > 500) is dropped.
+        let stale_ref = run_seq(vec![ReplayEvent::Track3Print {
+            symbol_id: 1006,
+            now_ms: 1_120,
+            price: 99.96,
+            size: 1.0,
+            is_buy_aggressor: false,
+            recv_ms: Some(500),
+            utc_day: Some(20_500),
+            exchange_id: Some(7),
+        }])
+        .report();
+        assert_eq!(stale_ref.lead_shield_cancels, 0);
+
+        // Fresh ref print at +100ms cancels immediately with no extra BBO tick!
+        let fresh_ref = run_seq(vec![ReplayEvent::Track3Print {
+            symbol_id: 1006,
+            now_ms: 1_120,
+            price: 99.96,
+            size: 1.0,
+            is_buy_aggressor: false,
+            recv_ms: Some(1_120),
+            utc_day: Some(20_500),
+            exchange_id: Some(7),
+        }])
+        .report();
+        assert!(fresh_ref.lead_shield_cancels >= 1);
+        assert_eq!(fresh_ref.maker_fills, 0);
+    }
 }

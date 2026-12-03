@@ -142,6 +142,16 @@ class P0SameEventParityHarnessTests(unittest.TestCase):
         self.assertEqual(payload["self_test"], "ok")
         self.assertEqual(payload["synthetic_cases_passed"], 7)
 
+    def test_to_rust_jsonl_lines_preserves_exchange_id_on_track3_print(self) -> None:
+        cfg = harness.ParityConfig(symbol_id=1006)
+        events = [
+            {"kind": "track3_print", "ts_ms": 1_000, "price": 100.0, "size": 2.0, "is_buy_aggressor": False, "exchange_id": 7},
+            {"kind": "trade", "ts_ms": 1_010, "price": 100.0, "size": 1.0, "side": "BUY"},
+        ]
+        lines = [json.loads(line) for line in harness._to_rust_jsonl_lines(events, cfg)]
+        self.assertEqual(lines[0]["exchange_id"], 7)
+        self.assertNotIn("exchange_id", lines[1])
+
 
 if __name__ == "__main__":
     unittest.main()
