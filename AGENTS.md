@@ -49,7 +49,7 @@ testnet work, and every branch, tag, and commit in a proposed push.
 | --- | --- |
 | Lighter session and config | [src/bin/lighter_inventory_mm.rs](src/bin/lighter_inventory_mm.rs), [session supervisor](src/bin/lighter_inventory_mm/session.rs), [app harness](src/runtime/app_harness.rs), [env loader](src/env_file.rs), [example profile](config.example.toml) |
 | Quoting and order accounting | [inventory strategy](src/strategy/inventory_neutral_mm.rs), [order tracker](src/order_tracker.rs), [Lighter execution](src/exchanges/lighter/trading.rs) |
-| Layer 3 execution core & Track strategies | [execution core](src/execution/mod.rs) (`UnifiedOms`, `ExecutionJournal`, `CancelLeaseSupervisor`, `PreTradeRiskPipeline`, `invariants.rs`), [Track 01](src/strategy/quant_alpha_v2.rs), [Track 02](src/strategy/track02_allocator.rs), [Track 03](src/strategy/track03_shield.rs) / [shadow](src/strategy/track_shadow.rs) |
+| Layer 3 execution core & Track strategies | [execution core](src/execution/mod.rs) (`UnifiedOms`, `ExecutionJournal`, `CancelLeaseSupervisor`, `PreTradeRiskPipeline`, `invariants.rs`), [Track 01](src/strategy/quant_alpha_v2.rs), [Track 02](src/strategy/track02_allocator.rs), [Track 03](src/strategy/track03_shield/mod.rs) / [shadow](src/strategy/track_shadow.rs) |
 | Hedge and recovery audit | [live hedge](src/live_hedge.rs), [journal](src/live_hedge/journal.rs), [audit](src/live_hedge/audit.rs) |
 | Go/Rust IPC | [Go writers](feeder/shm/), [Rust BBO reader](src/shm_reader.rs), [private events](src/types/events.rs) |
 | Telemetry and console | [Rust writer](src/telemetry_sink.rs), [Python monitor and store](deploy/oasis/), [React dashboard](dashboard/) (incl. Research TearSheet view) |

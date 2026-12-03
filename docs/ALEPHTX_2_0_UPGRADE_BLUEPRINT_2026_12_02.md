@@ -34,7 +34,7 @@
 | --- | :---: | --- | --- |
 | [quant_alpha_v2.rs](../src/strategy/quant_alpha_v2.rs) | `468 LOC` | 全仓仅 [strategy/mod.rs](../src/strategy/mod.rs) 声明 `pub mod`，`track_shadow` / `cross_venue` 调用数 **`0`** | 接入 `track_shadow` 与 `maker_replay` 的 Track 01 RWA 残差报价/毒流门控路径 |
 | [track02_allocator.rs](../src/strategy/track02_allocator.rs) | `565 LOC` | 仅在 `strategy/mod.rs` 导出，`sequential_basis` / `basis_replay` / `arcus_xyz_basis` / `entropy_lighter_basis` 调用数 **`0`** | 在通过 **Phase 2 黄金基线对拍** 后，接入 `SequentialBasisEngine` 组合预算、L2 限幅、混合对冲与资金费内生化退出链路 |
-| [track03_shield.rs](../src/strategy/track03_shield.rs) | `621 LOC` | 仅 `validate_track03_shadow_config`、`PendingCancelQueue`、`compute_track03_cost_decomposition` 接入 [track_shadow.rs](../src/strategy/track_shadow.rs)；`LeadVenueCancelShield` 与 `LagrangianTurnoverController` 调用数 **`0`** | 将 `LeadVenueCancelShield` 与 `LagrangianTurnoverController` 正式接入 `track_shadow` 回放环 |
+| [track03_shield/](../src/strategy/track03_shield/mod.rs) | `621 LOC` | 仅 `validate_track03_shadow_config`、`PendingCancelQueue`、`compute_track03_cost_decomposition` 接入 [track_shadow.rs](../src/strategy/track_shadow.rs)；`LeadVenueCancelShield` 与 `LagrangianTurnoverController` 调用数 **`0`** | 将 `LeadVenueCancelShield` 与 `LagrangianTurnoverController` 正式接入 `track_shadow` 回放环 |
 | [app_harness.rs](../src/runtime/app_harness.rs) | `277 LOC` | 仅 `load_credential_env_map` 被 `arcus_rh_turnover` / `arcus_xyz_basis` / `entropy_lighter_basis` 调用；`ShutdownLatch` 与 `PreflightReport` 调用数 **`0`** | 由完整运行时框架接管信号锁存、preflight、`flock`、DMS 租约与优雅停机，消除三大活跃实盘 bin（合计 `22,479 LOC`）重复壳代码 |
 
 ### 盲区 B：盲测网关 [aleph_sealed_eval_gateway.py](../scripts/aleph_sealed_eval_gateway.py) 与 [setup_aleph_vault.sh](../deploy/sealed_holdout/setup_aleph_vault.sh) 提权、重放与侧信道漏洞
