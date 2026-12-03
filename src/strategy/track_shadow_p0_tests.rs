@@ -417,3 +417,62 @@ fn track03_p0_same_ms_dual_ordering_and_invalid_clock_regression_guards() {
     assert_eq!(rep.clock_regression_drops, 1);
     assert_eq!(rep.stale_exit_blocks, 0);
 }
+
+#[test]
+fn track03_lagrangian_pacing_excludes_taker_exit_turnover() {
+    let mut cfg = t3_cfg();
+    let arm = &mut cfg.arms[0];
+    arm.ioc_exit_delay_ms = 330;
+    arm.strategy.quote_notional_usd = 200.5;
+    arm.strategy.as_inventory_skew_gamma = 0.0;
+    arm.strategy.vol_spread_mult = 0.0;
+    arm.strategy.directional_markout_skew_mult = 0.0;
+    arm.strategy.quiet_regime_min_spread_to_vol = 0.0;
+    arm.strategy.quiet_regime_max_entry_vol_bps = None;
+    arm.strategy.max_inventory_hold_ms = 5_000;
+    arm.lagrangian_controller = Some(LagrangianControllerConfig {
+        target_turnover_usd_per_min: 5_000.0,
+        ..LagrangianControllerConfig::default()
+    });
+    let t0 = 1_795_564_800_000;
+    let day = utc_day_from_ms(t0);
+    let mut session = Track03ShadowSession::new(cfg, day).unwrap();
+    session
+        .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 20.0, t0), day)
+        .unwrap()
+        .unwrap();
+    let fill_at = t0 + 100;
+    assert!(
+        session
+            .on_trade_print(Track03TradePrintInput {
+                symbol_id: 1006,
+                now_ms: fill_at,
+                price: 99.97,
+                size: 5.0,
+                is_buy_aggressor: false,
+                recv_ms: fill_at,
+                utc_day: day,
+            })
+            .unwrap()
+    );
+
+    let exit_at = t0 + 5_200;
+    session
+        .on_target_bbo(1006, exit_at, t3_touch(100.00, 100.04, 20.0, exit_at), day)
+        .unwrap()
+        .unwrap();
+    let before = session.report();
+    assert!(before.maker_volume_usd > 0.0);
+    assert_eq!(before.taker_volume_usd, 0.0);
+    assert_eq!(before.lagrangian_max_lambda, 0.0);
+
+    let next_at = exit_at + 1_000;
+    session
+        .on_target_bbo(1006, next_at, t3_touch(100.00, 100.04, 20.0, next_at), day)
+        .unwrap()
+        .unwrap();
+    let after = session.report();
+    assert_eq!(after.maker_volume_usd, before.maker_volume_usd);
+    assert!(after.taker_volume_usd * 60.0 > 5_000.0);
+    assert_eq!(after.lagrangian_max_lambda, 0.0);
+}

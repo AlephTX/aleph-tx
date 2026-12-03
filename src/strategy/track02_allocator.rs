@@ -361,6 +361,10 @@ pub enum FundingCarryExitDecision {
     UrgentFlatten,
 }
 
+fn default_hold_until_convergence_complete() -> bool {
+    true
+}
+
 /// Thresholds governing funding-carry vs basis-convergence exit evaluation.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FundingCarryExitConfig {
@@ -372,6 +376,11 @@ pub struct FundingCarryExitConfig {
     pub adverse_carry_flatten_bps_per_day: f64,
     /// Maximum position holding duration (hours) before passive unwind is forced.
     pub max_hold_hours: f64,
+    /// When `true` (legacy default), hold open positions whenever `remaining_convergence_bps`
+    /// exceeds `convergence_complete_bps`, even if funding carry is below `min_carry_bps_per_day`.
+    /// When `false`, zero/low funding carry never blocks a requested convergence exit.
+    #[serde(default = "default_hold_until_convergence_complete")]
+    pub hold_until_convergence_complete: bool,
 }
 
 impl Default for FundingCarryExitConfig {
@@ -381,6 +390,7 @@ impl Default for FundingCarryExitConfig {
             convergence_complete_bps: 0.4,
             adverse_carry_flatten_bps_per_day: -4.0,
             max_hold_hours: 72.0,
+            hold_until_convergence_complete: true,
         }
     }
 }
@@ -410,7 +420,9 @@ impl FundingCarryExitDecision {
         if net_funding_carry_bps_per_day >= cfg.min_carry_bps_per_day {
             return Self::HoldForCarry;
         }
-        if remaining_convergence_bps <= cfg.convergence_complete_bps {
+        if !cfg.hold_until_convergence_complete
+            || remaining_convergence_bps <= cfg.convergence_complete_bps
+        {
             return Self::PassiveUnwind;
         }
         Self::HoldForCarry
@@ -619,6 +631,24 @@ mod tests {
         assert_eq!(
             FundingCarryExitDecision::evaluate(cfg, 3.0, 1.0, 72.0),
             FundingCarryExitDecision::PassiveUnwind
+        );
+        // Legacy default holds when convergence is incomplete and carry is below min_carry.
+        assert_eq!(
+            FundingCarryExitDecision::evaluate(cfg, 0.0, 2.0, 1.0),
+            FundingCarryExitDecision::HoldForCarry
+        );
+        // Decoupled mode allows BasisCore exits to unwind when carry is below min_carry.
+        let decoupled = FundingCarryExitConfig {
+            hold_until_convergence_complete: false,
+            ..cfg
+        };
+        assert_eq!(
+            FundingCarryExitDecision::evaluate(decoupled, 0.0, 2.0, 1.0),
+            FundingCarryExitDecision::PassiveUnwind
+        );
+        assert_eq!(
+            FundingCarryExitDecision::evaluate(decoupled, 3.0, 2.0, 1.0),
+            FundingCarryExitDecision::HoldForCarry
         );
     }
 }

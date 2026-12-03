@@ -512,6 +512,7 @@ fn ghost_wiring_track02_depth_clip_carry_exit_hybrid_and_portfolio_allocator() {
             convergence_complete_bps: 0.5,
             adverse_carry_flatten_bps_per_day: -5.0,
             max_hold_hours: 72.0,
+            ..FundingCarryExitConfig::default()
         }),
         funding_periods_per_day: 24.0,
     });
@@ -646,13 +647,14 @@ fn ghost_wiring_track03_lead_shield_lagrangian_and_jitter_alter_execution() {
         target_exchange_id: 2,
         ref_exchange_ids: vec![7],
         cancel_delay_ms: 150,
-        strategy,
+        strategy: strategy.clone(),
         ..Track03ArmShadowConfig::default()
     };
     let arm_on = Track03ArmShadowConfig {
         lead_cancel_shield: Some(LeadVenueCancelShieldConfig {
             adverse_move_bps: 2.0,
             min_ref_mid: 1.0,
+            ..LeadVenueCancelShieldConfig::default()
         }),
         lagrangian_controller: Some(LagrangianControllerConfig {
             target_turnover_usd_per_min: 10.0,
@@ -660,6 +662,7 @@ fn ghost_wiring_track03_lead_shield_lagrangian_and_jitter_alter_execution() {
             step_size: 1.0,
             max_lambda: 6.0,
             loss_penalty_gain: 2.0,
+            ..LagrangianControllerConfig::default()
         }),
         quote_refresh_jitter_seed: Some(77),
         max_quote_refresh_jitter_ms: 200,
@@ -777,4 +780,166 @@ fn ghost_wiring_track03_lead_shield_lagrangian_and_jitter_alter_execution() {
         "expected positive Lagrangian lambda: {rep_final:?}"
     );
     assert!(rep_final.arms[0].lagrangian_spread_adjustment_bps > 0.0);
+
+    // Dual-condition shield holds on minor/unsurged drift and cancels only when jump >= half-spread AND sweep burst occurs.
+    let dual_arm = Track03ArmShadowConfig {
+        symbol: "ETH".into(),
+        symbol_id: 1006,
+        target_exchange_id: 2,
+        ref_exchange_ids: vec![7],
+        cancel_delay_ms: 0,
+        lead_cancel_shield: Some(LeadVenueCancelShieldConfig {
+            adverse_move_bps: 1.5,
+            min_ref_mid: 1.0,
+            require_exceed_target_half_spread: true,
+            half_spread_mult: 1.0,
+            require_sweep_surge: true,
+            sweep_burst_window_ms: 500,
+            min_sweep_burst_notional_usd: 500.0,
+            min_sweep_burst_prints: 1,
+        }),
+        strategy: strategy.clone(),
+        ..Track03ArmShadowConfig::default()
+    };
+    let mut s_dual = Track03ShadowSession::new(
+        Track03ShadowConfig {
+            capital_usd: 10_000.0,
+            daily_loss_limit_pct: 0.05,
+            allowlisted_symbols: vec!["ETH".into()],
+            arms: vec![dual_arm],
+            ..Track03ShadowConfig::default()
+        },
+        day,
+    )
+    .unwrap();
+    let _ = s_dual.on_reference_touch(1006, 7, t0, ref0);
+    // Target half-spread = 5 bps (99.95 / 100.05).
+    let tgt_wide = Track03Touch {
+        bid: 99.95,
+        ask: 100.05,
+        bid_sz: 20.0,
+        ask_sz: 20.0,
+        recv_ms: t0,
+    };
+    let _ = s_dual.on_target_bbo(1006, t0, tgt_wide, day).unwrap();
+    // Large 8 bps drop without any sell sweep surge -> suppressed!
+    let _ = s_dual.on_reference_touch(
+        1006,
+        7,
+        t0 + 20,
+        Track03Touch {
+            bid: 99.91,
+            ask: 99.93,
+            bid_sz: 20.0,
+            ask_sz: 20.0,
+            recv_ms: t0 + 20,
+        },
+    );
+    assert_eq!(s_dual.report().lead_shield_cancels, 0);
+    // Sell sweep ($599.88 >= $500) at 99.98 (inside touch above penny bid@99.96) + another 8 bps drop -> dual condition fires!
+    let _ = s_dual
+        .on_trade_print(Track03TradePrintInput {
+            symbol_id: 1006,
+            now_ms: t0 + 40,
+            price: 99.98,
+            size: 6.0,
+            is_buy_aggressor: false,
+            recv_ms: t0 + 40,
+            utc_day: day,
+        })
+        .unwrap();
+    let _ = s_dual.on_reference_touch(
+        1006,
+        7,
+        t0 + 60,
+        Track03Touch {
+            bid: 99.83,
+            ask: 99.85,
+            bid_sz: 20.0,
+            ask_sz: 20.0,
+            recv_ms: t0 + 60,
+        },
+    );
+    assert!(s_dual.report().lead_shield_cancels >= 1);
+
+    // Multi-arm concentration cap raises lambda on overweight arm while keeping underweight arm unpenalized.
+    let mk_conc_arm = |sym: &str, sid: u16| Track03ArmShadowConfig {
+        symbol: sym.into(),
+        symbol_id: sid,
+        target_exchange_id: 2,
+        ref_exchange_ids: vec![7],
+        cancel_delay_ms: 0,
+        lagrangian_controller: Some(LagrangianControllerConfig {
+            target_turnover_usd_per_min: 100_000.0,
+            loss_budget_usd: 500.0,
+            step_size: 1.0,
+            max_lambda: 6.0,
+            loss_penalty_gain: 0.5,
+            max_symbol_turnover_share: Some(0.40),
+            max_symbol_pnl_share: None,
+            concentration_penalty_gain: 10.0,
+            concentration_min_portfolio_turnover_usd: 200.0,
+            concentration_quote_taper_floor: 0.40,
+        }),
+        strategy: strategy.clone(),
+        ..Track03ArmShadowConfig::default()
+    };
+    let mut s_conc = Track03ShadowSession::new(
+        Track03ShadowConfig {
+            capital_usd: 10_000.0,
+            daily_loss_limit_pct: 0.05,
+            allowlisted_symbols: vec!["META".into(), "AAPL".into()],
+            arms: vec![mk_conc_arm("META", 1006), mk_conc_arm("AAPL", 1007)],
+            ..Track03ShadowConfig::default()
+        },
+        day,
+    )
+    .unwrap();
+    let _ = s_conc.on_reference_touch(1006, 7, t0, ref0);
+    let _ = s_conc.on_reference_touch(1007, 7, t0, ref0);
+    let _ = s_conc.on_target_bbo(1006, t0, tgt0, day).unwrap();
+    let _ = s_conc.on_target_bbo(1007, t0, tgt0, day).unwrap();
+    // Generate >$500 maker turnover on META alone (100% turnover share vs 40% cap).
+    for step in 1_u64..=6 {
+        let ts = t0 + step * 500;
+        let _ = s_conc
+            .on_trade_print(Track03TradePrintInput {
+                symbol_id: 1006,
+                now_ms: ts,
+                price: 99.98,
+                size: 1.0,
+                is_buy_aggressor: false,
+                recv_ms: ts,
+                utc_day: day,
+            })
+            .unwrap();
+        let _ = s_conc
+            .on_target_bbo(
+                1006,
+                ts,
+                Track03Touch {
+                    recv_ms: ts,
+                    ..tgt0
+                },
+                day,
+            )
+            .unwrap();
+        let _ = s_conc
+            .on_target_bbo(
+                1007,
+                ts,
+                Track03Touch {
+                    recv_ms: ts,
+                    ..tgt0
+                },
+                day,
+            )
+            .unwrap();
+    }
+    let conc_rep = s_conc.report();
+    assert!(
+        conc_rep.arms[0].lagrangian_lambda > conc_rep.arms[1].lagrangian_lambda,
+        "expected overweight META lambda > AAPL lambda: {conc_rep:?}"
+    );
+    assert_eq!(conc_rep.arms[1].lagrangian_lambda, 0.0);
 }

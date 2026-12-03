@@ -91,6 +91,82 @@ impl PendingCancelQueue {
     }
 }
 
+const SWEEP_TRACKER_CAP: usize = 32;
+
+/// Fixed-capacity zero-allocation directional aggressive print burst tracker.
+#[derive(Clone, Copy, Debug)]
+pub struct DirectionalSweepTracker {
+    buy_aggressor: [(u64, f64); SWEEP_TRACKER_CAP],
+    buy_head: usize,
+    sell_aggressor: [(u64, f64); SWEEP_TRACKER_CAP],
+    sell_head: usize,
+}
+
+impl Default for DirectionalSweepTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DirectionalSweepTracker {
+    /// Construct an empty zero-allocation sweep tracker.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            buy_aggressor: [(0, 0.0); SWEEP_TRACKER_CAP],
+            buy_head: 0,
+            sell_aggressor: [(0, 0.0); SWEEP_TRACKER_CAP],
+            sell_head: 0,
+        }
+    }
+
+    /// Record a public aggressive print into the matching directional ring buffer.
+    pub fn record(&mut self, now_ms: u64, is_buy_aggressor: bool, notional_usd: f64) {
+        if now_ms == 0 || !notional_usd.is_finite() || notional_usd <= 0.0 {
+            return;
+        }
+        if is_buy_aggressor {
+            self.buy_aggressor[self.buy_head] = (now_ms, notional_usd);
+            self.buy_head = (self.buy_head + 1) % SWEEP_TRACKER_CAP;
+        } else {
+            self.sell_aggressor[self.sell_head] = (now_ms, notional_usd);
+            self.sell_head = (self.sell_head + 1) % SWEEP_TRACKER_CAP;
+        }
+    }
+
+    /// Return `(burst_notional_usd, print_count)` over `[now_ms - window_ms, now_ms]`
+    /// threatening resting bids (`sell_aggressor`) or resting asks (`buy_aggressor`).
+    #[must_use]
+    pub fn burst_stats(&self, now_ms: u64, window_ms: u64, is_bid_threat: bool) -> (f64, u32) {
+        let buf = if is_bid_threat {
+            &self.sell_aggressor
+        } else {
+            &self.buy_aggressor
+        };
+        let mut notional = 0.0_f64;
+        let mut count = 0_u32;
+        for &(ts, val) in buf {
+            if ts > 0 && ts <= now_ms && now_ms.saturating_sub(ts) <= window_ms {
+                notional += val;
+                count = count.saturating_add(1);
+            }
+        }
+        (notional, count)
+    }
+}
+
+fn default_half_spread_mult() -> f64 {
+    1.0
+}
+
+fn default_sweep_burst_window_ms() -> u64 {
+    500
+}
+
+fn default_min_sweep_burst_prints() -> u32 {
+    1
+}
+
 /// Configuration for the Track 03 lead-venue adverse move cancel shield.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LeadVenueCancelShieldConfig {
@@ -98,6 +174,24 @@ pub struct LeadVenueCancelShieldConfig {
     pub adverse_move_bps: f64,
     /// Minimum valid reference mid price required before computing relative bps.
     pub min_ref_mid: f64,
+    /// Require the adverse lead move to also exceed `half_spread_mult * target_half_spread_bps`.
+    #[serde(default)]
+    pub require_exceed_target_half_spread: bool,
+    /// Multiplier applied to target L1 half-spread when `require_exceed_target_half_spread` is enabled.
+    #[serde(default = "default_half_spread_mult")]
+    pub half_spread_mult: f64,
+    /// Require an accompanying directional aggressive print burst on the target venue.
+    #[serde(default)]
+    pub require_sweep_surge: bool,
+    /// Lookback window (ms) for directional sweep burst detection.
+    #[serde(default = "default_sweep_burst_window_ms")]
+    pub sweep_burst_window_ms: u64,
+    /// Minimum directional sweep notional (USD) inside `sweep_burst_window_ms`.
+    #[serde(default)]
+    pub min_sweep_burst_notional_usd: f64,
+    /// Minimum directional aggressive print count inside `sweep_burst_window_ms`.
+    #[serde(default = "default_min_sweep_burst_prints")]
+    pub min_sweep_burst_prints: u32,
 }
 
 impl Default for LeadVenueCancelShieldConfig {
@@ -105,6 +199,12 @@ impl Default for LeadVenueCancelShieldConfig {
         Self {
             adverse_move_bps: 1.5,
             min_ref_mid: 1e-6,
+            require_exceed_target_half_spread: false,
+            half_spread_mult: default_half_spread_mult(),
+            require_sweep_surge: false,
+            sweep_burst_window_ms: default_sweep_burst_window_ms(),
+            min_sweep_burst_notional_usd: 0.0,
+            min_sweep_burst_prints: default_min_sweep_burst_prints(),
         }
     }
 }
@@ -135,10 +235,28 @@ impl LeadVenueCancelShield {
         } else {
             1e-6
         };
+        let hs_mult = if cfg.half_spread_mult.is_finite() && cfg.half_spread_mult > 0.0 {
+            cfg.half_spread_mult
+        } else {
+            1.0
+        };
+        let sweep_notional = if cfg.min_sweep_burst_notional_usd.is_finite()
+            && cfg.min_sweep_burst_notional_usd >= 0.0
+        {
+            cfg.min_sweep_burst_notional_usd
+        } else {
+            0.0
+        };
         Self {
             cfg: LeadVenueCancelShieldConfig {
                 adverse_move_bps: thr,
                 min_ref_mid: min_mid,
+                require_exceed_target_half_spread: cfg.require_exceed_target_half_spread,
+                half_spread_mult: hs_mult,
+                require_sweep_surge: cfg.require_sweep_surge,
+                sweep_burst_window_ms: cfg.sweep_burst_window_ms.max(1),
+                min_sweep_burst_notional_usd: sweep_notional,
+                min_sweep_burst_prints: cfg.min_sweep_burst_prints,
             },
         }
     }
@@ -172,6 +290,69 @@ impl LeadVenueCancelShield {
     pub fn should_cancel_ask(&self, prev_ref_mid: f64, cur_ref_mid: f64) -> bool {
         self.adverse_move_bps(false, prev_ref_mid, cur_ref_mid) >= self.cfg.adverse_move_bps
     }
+
+    /// Evaluate the guarded dual-condition cancel check combining reference jump vs target
+    /// half-spread and optional directional sweep surge confirmation.
+    #[must_use]
+    pub fn should_cancel_guarded(
+        &self,
+        is_bid: bool,
+        prev_ref_mid: f64,
+        cur_ref_mid: f64,
+        target_half_spread_bps: Option<f64>,
+        now_ms: u64,
+        sweeps: &DirectionalSweepTracker,
+    ) -> bool {
+        let mut eff_threshold = self.cfg.adverse_move_bps;
+        if self.cfg.require_exceed_target_half_spread
+            && let Some(hs) = target_half_spread_bps
+            && hs.is_finite()
+            && hs > 0.0
+        {
+            eff_threshold = eff_threshold.max(hs * self.cfg.half_spread_mult);
+        }
+        if self.adverse_move_bps(is_bid, prev_ref_mid, cur_ref_mid) < eff_threshold {
+            return false;
+        }
+        if !self.cfg.require_sweep_surge {
+            return true;
+        }
+        let (burst_usd, count) = sweeps.burst_stats(now_ms, self.cfg.sweep_burst_window_ms, is_bid);
+        burst_usd >= self.cfg.min_sweep_burst_notional_usd
+            && count >= self.cfg.min_sweep_burst_prints
+    }
+
+    /// Check both `(cancel_bid, cancel_ask)` sides using target BBO half-spread when valid.
+    #[must_use]
+    pub fn check_guarded_sides(
+        &self,
+        prev_ref_mid: f64,
+        cur_ref_mid: f64,
+        target_bid: f64,
+        target_ask: f64,
+        now_ms: u64,
+        sweeps: &DirectionalSweepTracker,
+    ) -> (bool, bool) {
+        let mid = 0.5 * (target_bid + target_ask);
+        let hs = (target_bid > 0.0 && target_ask > target_bid && mid > 0.0)
+            .then(|| 0.5 * (target_ask - target_bid) / mid * 1e4);
+        (
+            self.should_cancel_guarded(true, prev_ref_mid, cur_ref_mid, hs, now_ms, sweeps),
+            self.should_cancel_guarded(false, prev_ref_mid, cur_ref_mid, hs, now_ms, sweeps),
+        )
+    }
+}
+
+fn default_concentration_penalty_gain() -> f64 {
+    4.0
+}
+
+fn default_concentration_min_portfolio_turnover_usd() -> f64 {
+    5_000.0
+}
+
+fn default_concentration_quote_taper_floor() -> f64 {
+    1.0
 }
 
 /// Configuration for Lagrangian pacing of Track 03 turnover within its loss budget.
@@ -187,6 +368,21 @@ pub struct LagrangianControllerConfig {
     pub max_lambda: f64,
     /// Weight mapping loss-budget ratio into upward shadow cost pressure.
     pub loss_penalty_gain: f64,
+    /// Optional per-arm soft cap on portfolio maker turnover share in `(0, 1]`.
+    #[serde(default)]
+    pub max_symbol_turnover_share: Option<f64>,
+    /// Optional per-arm soft cap on portfolio positive PnL share in `(0, 1]`.
+    #[serde(default)]
+    pub max_symbol_pnl_share: Option<f64>,
+    /// Multiplier mapping excess concentration share into upward dual gradient.
+    #[serde(default = "default_concentration_penalty_gain")]
+    pub concentration_penalty_gain: f64,
+    /// Minimum portfolio turnover (USD) before concentration soft caps engage.
+    #[serde(default = "default_concentration_min_portfolio_turnover_usd")]
+    pub concentration_min_portfolio_turnover_usd: f64,
+    /// Minimum opening quote-size multiplier in `(0, 1]` when an arm exceeds share cap (`1.0` disables tapering).
+    #[serde(default = "default_concentration_quote_taper_floor")]
+    pub concentration_quote_taper_floor: f64,
 }
 
 impl Default for LagrangianControllerConfig {
@@ -197,16 +393,24 @@ impl Default for LagrangianControllerConfig {
             step_size: 0.25,
             max_lambda: 6.0,
             loss_penalty_gain: 2.0,
+            max_symbol_turnover_share: None,
+            max_symbol_pnl_share: None,
+            concentration_penalty_gain: default_concentration_penalty_gain(),
+            concentration_min_portfolio_turnover_usd:
+                default_concentration_min_portfolio_turnover_usd(),
+            concentration_quote_taper_floor: default_concentration_quote_taper_floor(),
         }
     }
 }
 
 /// Dual-variable shadow cost controller adjusting quoting width to balance
-/// turnover quotas against isolated Track 03 loss burn.
+/// turnover quotas against isolated Track 03 loss burn and cross-arm concentration.
 #[derive(Clone, Copy, Debug)]
 pub struct LagrangianTurnoverController {
     cfg: LagrangianControllerConfig,
     lambda: f64,
+    peak_lambda: f64,
+    quote_size_scale: f64,
 }
 
 impl Default for LagrangianTurnoverController {
@@ -219,6 +423,16 @@ impl LagrangianTurnoverController {
     #[must_use]
     pub fn new(cfg: LagrangianControllerConfig) -> Self {
         let pos = |v: f64, fb: f64| if v.is_finite() && v > 0.0 { v } else { fb };
+        let non_neg = |v: f64, fb: f64| if v.is_finite() && v >= 0.0 { v } else { fb };
+        let share_opt = |opt: Option<f64>| opt.filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0);
+        let taper_floor = if cfg.concentration_quote_taper_floor.is_finite()
+            && cfg.concentration_quote_taper_floor > 0.0
+            && cfg.concentration_quote_taper_floor <= 1.0
+        {
+            cfg.concentration_quote_taper_floor
+        } else {
+            1.0
+        };
         Self {
             cfg: LagrangianControllerConfig {
                 target_turnover_usd_per_min: pos(cfg.target_turnover_usd_per_min, 10_000.0),
@@ -226,28 +440,123 @@ impl LagrangianTurnoverController {
                 step_size: pos(cfg.step_size, 0.25),
                 max_lambda: pos(cfg.max_lambda, 6.0),
                 loss_penalty_gain: pos(cfg.loss_penalty_gain, 2.0),
+                max_symbol_turnover_share: share_opt(cfg.max_symbol_turnover_share),
+                max_symbol_pnl_share: share_opt(cfg.max_symbol_pnl_share),
+                concentration_penalty_gain: non_neg(cfg.concentration_penalty_gain, 4.0),
+                concentration_min_portfolio_turnover_usd: non_neg(
+                    cfg.concentration_min_portfolio_turnover_usd,
+                    5_000.0,
+                ),
+                concentration_quote_taper_floor: taper_floor,
             },
             lambda: 0.0,
+            peak_lambda: 0.0,
+            quote_size_scale: 1.0,
         }
     }
 
     /// Update dual shadow cost from realized turnover rate and cumulative Track 03 loss (>= 0).
     pub fn observe_window(&mut self, observed_turnover_usd_per_min: f64, realized_loss_usd: f64) {
+        self.observe_window_with_concentration(
+            observed_turnover_usd_per_min,
+            realized_loss_usd,
+            0.0,
+            0.0,
+            0.0,
+        );
+    }
+
+    /// Observe window computing `turnover_share` & `pnl_share` from arm vs portfolio totals.
+    pub fn observe_arm_window(
+        &mut self,
+        rate_per_min: f64,
+        realized_loss_usd: f64,
+        arm_turnover_usd: f64,
+        port_turnover_usd: f64,
+        arm_pnl_usd: f64,
+        port_pos_pnl_usd: f64,
+    ) {
+        let t_share = if port_turnover_usd > 0.0 {
+            arm_turnover_usd / port_turnover_usd
+        } else {
+            0.0
+        };
+        let p_share = if port_pos_pnl_usd > 0.0 {
+            arm_pnl_usd.max(0.0) / port_pos_pnl_usd
+        } else {
+            0.0
+        };
+        self.observe_window_with_concentration(
+            rate_per_min,
+            realized_loss_usd,
+            t_share,
+            p_share,
+            port_turnover_usd,
+        );
+    }
+
+    /// Update dual shadow cost and concentration taper from turnover, loss, and cross-arm share.
+    pub fn observe_window_with_concentration(
+        &mut self,
+        observed_turnover_usd_per_min: f64,
+        realized_loss_usd: f64,
+        turnover_share: f64,
+        pnl_share: f64,
+        portfolio_turnover_usd: f64,
+    ) {
         if !observed_turnover_usd_per_min.is_finite() || !realized_loss_usd.is_finite() {
             self.lambda = self.cfg.max_lambda;
+            self.peak_lambda = self.cfg.max_lambda;
+            self.quote_size_scale = self.cfg.concentration_quote_taper_floor;
             return;
         }
         let loss_ratio = (realized_loss_usd.max(0.0) / self.cfg.loss_budget_usd).clamp(0.0, 2.0);
         let turnover_gap = (observed_turnover_usd_per_min - self.cfg.target_turnover_usd_per_min)
             / self.cfg.target_turnover_usd_per_min;
-        let grad = self.cfg.loss_penalty_gain * (loss_ratio - 0.5) + turnover_gap;
+        let mut excess_share = 0.0_f64;
+        if portfolio_turnover_usd.is_finite()
+            && portfolio_turnover_usd >= self.cfg.concentration_min_portfolio_turnover_usd
+        {
+            if let Some(cap) = self.cfg.max_symbol_turnover_share
+                && turnover_share.is_finite()
+            {
+                excess_share = excess_share.max((turnover_share - cap).max(0.0));
+            }
+            if let Some(cap) = self.cfg.max_symbol_pnl_share
+                && pnl_share.is_finite()
+            {
+                excess_share = excess_share.max((pnl_share - cap).max(0.0));
+            }
+        }
+        let conc_grad = self.cfg.concentration_penalty_gain * excess_share;
+        let grad = self.cfg.loss_penalty_gain * (loss_ratio - 0.5) + turnover_gap + conc_grad;
         self.lambda = (self.lambda + self.cfg.step_size * grad).clamp(0.0, self.cfg.max_lambda);
+        self.peak_lambda = self.peak_lambda.max(self.lambda);
+        let floor = self.cfg.concentration_quote_taper_floor.clamp(0.05, 1.0);
+        self.quote_size_scale = if excess_share <= 0.0 {
+            1.0
+        } else {
+            let frac = (excess_share / 0.20).clamp(0.0, 1.0);
+            (1.0 - frac * (1.0 - floor)).clamp(floor, 1.0)
+        };
     }
 
     /// Current non-negative Lagrangian dual multiplier `lambda`.
     #[must_use]
     pub fn lambda(&self) -> f64 {
         self.lambda
+    }
+
+    /// Largest observed dual multiplier since the controller started.
+    #[must_use]
+    pub fn peak_lambda(&self) -> f64 {
+        self.peak_lambda
+    }
+
+    /// Current opening quote-size multiplier in `(0, 1]` from cross-arm concentration pacing.
+    #[must_use]
+    pub fn quote_size_scale(&self) -> f64 {
+        self.quote_size_scale
     }
 
     /// Extra half-spread widening (bps) induced by current dual shadow price.
@@ -425,210 +734,57 @@ pub(crate) fn validate_track03_shadow_config(
             arm.maker_fee_bps,
             arm.strategy.maker_fee_bps
         );
+        if let Some(s) = arm.lead_cancel_shield {
+            ensure!(
+                s.adverse_move_bps.is_finite() && s.adverse_move_bps > 0.0,
+                "arm '{}' lead_cancel_shield.adverse_move_bps must be > 0",
+                arm.symbol
+            );
+            ensure!(
+                s.half_spread_mult.is_finite() && s.half_spread_mult > 0.0,
+                "arm '{}' lead_cancel_shield.half_spread_mult must be > 0",
+                arm.symbol
+            );
+            ensure!(
+                s.min_sweep_burst_notional_usd.is_finite() && s.min_sweep_burst_notional_usd >= 0.0,
+                "arm '{}' lead_cancel_shield.min_sweep_burst_notional_usd must be >= 0",
+                arm.symbol
+            );
+            ensure!(
+                !s.require_sweep_surge || s.sweep_burst_window_ms > 0,
+                "arm '{}' lead_cancel_shield.sweep_burst_window_ms must be > 0",
+                arm.symbol
+            );
+        }
+        if let Some(c) = arm.lagrangian_controller {
+            for (label, opt) in [
+                ("max_symbol_turnover_share", c.max_symbol_turnover_share),
+                ("max_symbol_pnl_share", c.max_symbol_pnl_share),
+            ] {
+                if let Some(v) = opt {
+                    ensure!(
+                        v.is_finite() && v > 0.0 && v <= 1.0,
+                        "arm '{}' lagrangian_controller.{label} must be in (0, 1]",
+                        arm.symbol
+                    );
+                }
+            }
+            ensure!(
+                c.concentration_quote_taper_floor.is_finite()
+                    && c.concentration_quote_taper_floor > 0.0
+                    && c.concentration_quote_taper_floor <= 1.0,
+                "arm '{}' concentration_quote_taper_floor must be in (0, 1]",
+                arm.symbol
+            );
+            ensure!(
+                c.concentration_penalty_gain.is_finite() && c.concentration_penalty_gain >= 0.0,
+                "arm '{}' concentration_penalty_gain must be >= 0",
+                arm.symbol
+            );
+        }
     }
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::strategy::queue_priority_mm::QueuePriorityMmConfig;
-    use crate::strategy::track_shadow::{
-        Track03ArmShadowConfig, Track03ShadowConfig, Track03ShadowSession, Track03Touch,
-        Track03TradePrintInput, UtcSession,
-    };
-
-    #[test]
-    fn pending_cancel_queue_tracks_in_flight_and_drains_on_due_timestamp() {
-        let mut q = PendingCancelQueue::new();
-        assert!(q.is_empty());
-        assert!(q.schedule("b0_1".to_string(), 1_000, 50));
-        assert!(!q.schedule("b0_1".to_string(), 1_010, 50));
-        assert!(q.schedule("a0_2".to_string(), 1_020, 50));
-        assert!(q.is_pending("b0_1"));
-        assert_eq!(q.len(), 2);
-
-        assert!(q.drain_due(1_049).is_empty());
-        assert_eq!(q.drain_due(1_050), vec!["b0_1".to_string()]);
-        assert!(!q.is_pending("b0_1"));
-        assert_eq!(q.len(), 1);
-        assert!(q.remove("a0_2"));
-        assert!(q.is_empty());
-    }
-
-    #[test]
-    fn lead_venue_cancel_shield_detects_directional_adverse_moves() {
-        let shield = LeadVenueCancelShield::new(LeadVenueCancelShieldConfig {
-            adverse_move_bps: 2.0,
-            min_ref_mid: 1.0,
-        });
-        assert!(!shield.should_cancel_bid(100.0, 99.99)); // 1 bps down
-        assert!(shield.should_cancel_bid(100.0, 99.97)); // 3 bps down
-        assert!(!shield.should_cancel_ask(100.0, 99.97)); // favorable for ask
-        assert!(shield.should_cancel_ask(100.0, 100.03)); // 3 bps up
-        assert_eq!(shield.adverse_move_bps(true, f64::NAN, 100.0), 0.0);
-    }
-
-    #[test]
-    fn lagrangian_controller_and_deterministic_jitter_behave_bounds_safely() {
-        let mut ctrl = LagrangianTurnoverController::default();
-        assert_eq!(ctrl.lambda(), 0.0);
-        ctrl.observe_window(15_000.0, 90.0);
-        assert!(ctrl.spread_adjustment_bps() > 0.0);
-        assert!(!ctrl.loss_budget_exhausted(90.0));
-        assert!(ctrl.loss_budget_exhausted(100.0));
-
-        assert_eq!(deterministic_jitter_ms(42, 7, 0), 0);
-        let a = deterministic_jitter_ms(42, 7, 25);
-        let b = deterministic_jitter_ms(42, 7, 25);
-        assert_eq!(a, b);
-        assert!(a <= 25);
-    }
-
-    fn t3_session_with_delay(cancel_delay_ms: u64) -> Track03ShadowSession {
-        let cfg = Track03ShadowConfig {
-            capital_usd: 10_000.0,
-            daily_loss_limit_pct: 0.05,
-            daily_loss_state_path: None,
-            allowlisted_symbols: vec!["AAPL".to_string()],
-            arms: vec![Track03ArmShadowConfig {
-                symbol: "AAPL".to_string(),
-                symbol_id: 1006,
-                target_exchange_id: 2,
-                ref_exchange_ids: vec![7],
-                maker_fee_bps: 0.0,
-                taker_fee_bps: 0.0,
-                rebate_bps: 0.0,
-                queue_ahead_fraction: 0.0,
-                allowed_utc_sessions: Some(vec![
-                    UtcSession::OvernightAsia,
-                    UtcSession::UsExtended,
-                    UtcSession::Weekend,
-                    UtcSession::UsRth,
-                ]),
-                account_fee_status: "public_tier0_unverified".to_string(),
-                ioc_exit_delay_ms: 0,
-                cancel_delay_ms,
-                max_l1_depth_fraction: 0.50,
-                strategy: QueuePriorityMmConfig {
-                    tick_size: 0.01,
-                    lot_size: 0.01,
-                    min_notional_usd: 10.0,
-                    maker_fee_bps: 0.0,
-                    quote_notional_usd: 200.0,
-                    max_position_notional_usd: 400.0,
-                    ladder_levels: 1,
-                    min_penny_spread_ticks: 99,
-                    min_entry_edge_bps: 0.10,
-                    lead_cancel_threshold_bps: 1.50,
-                    max_queue_keep_ticks: 3,
-                    sweep_print_pull_ratio: 0.75,
-                    sweep_cooldown_ms: 1_200,
-                    submit_rtt_ms: 0.0,
-                    as_inventory_skew_gamma: 2.0,
-                    vol_spread_mult: 0.5,
-                    directional_markout_skew_mult: 1.0,
-                    quiet_regime_min_spread_to_vol: 0.80,
-                    quiet_regime_max_entry_vol_bps: None,
-                    max_book_age_ms: 5_000,
-                    max_session_loss_usd: 50.0,
-                    max_inventory_hold_ms: 15_000,
-                    require_fresh_reference: false,
-                    ..QueuePriorityMmConfig::default()
-                },
-                ..Track03ArmShadowConfig::default()
-            }],
-            defense: None,
-            declared_end_ms: None,
-            terminal_drain_ms: None,
-        };
-        Track03ShadowSession::new(cfg, 20_500).expect("valid Track 03 shadow session")
-    }
-
-    #[test]
-    fn track03_shadow_cancel_delay_models_in_flight_toxic_fill() {
-        let run = |delay_ms: u64| {
-            let mut sess = t3_session_with_delay(delay_ms);
-            // Reference quote establishes lead mid = 100.00.
-            let _ = sess.on_reference_touch(
-                1006,
-                7,
-                1_000,
-                Track03Touch {
-                    bid: 99.95,
-                    ask: 100.05,
-                    bid_sz: 50.0,
-                    ask_sz: 50.0,
-                    recv_ms: 1_000,
-                },
-            );
-            // Target quote places Bid@99.95 / Ask@100.05.
-            let step1 = sess
-                .on_target_bbo(
-                    1006,
-                    1_010,
-                    Track03Touch {
-                        bid: 99.95,
-                        ask: 100.05,
-                        bid_sz: 50.0,
-                        ask_sz: 50.0,
-                        recv_ms: 1_010,
-                    },
-                    20_500,
-                )
-                .expect("step1 ok")
-                .expect("step1 active");
-            assert!(step1.placed >= 1, "expected initial resting quote");
-            // Adverse reference jump down to 99.70 triggers Cancel on resting Bid at t=2_000.
-            let _ = sess.on_reference_touch(
-                1006,
-                7,
-                2_000,
-                Track03Touch {
-                    bid: 99.65,
-                    ask: 99.75,
-                    bid_sz: 50.0,
-                    ask_sz: 50.0,
-                    recv_ms: 2_000,
-                },
-            );
-            let step2 = sess
-                .on_target_bbo(
-                    1006,
-                    2_000,
-                    Track03Touch {
-                        bid: 99.95,
-                        ask: 100.05,
-                        bid_sz: 50.0,
-                        ask_sz: 50.0,
-                        recv_ms: 2_000,
-                    },
-                    20_500,
-                )
-                .expect("step2 ok")
-                .expect("step2 active");
-            assert!(step2.cancelled >= 1, "expected adverse lead move cancel");
-            // Toxic sell trade trades through 99.95 at t=2_020 (before 50ms cancel arrives).
-            let _ = sess.on_trade_print(Track03TradePrintInput {
-                symbol_id: 1006,
-                now_ms: 2_020,
-                price: 99.90,
-                size: 10.0,
-                is_buy_aggressor: false,
-                recv_ms: 2_020,
-                utc_day: 20_500,
-            });
-            sess.report()
-        };
-
-        let zero_report = run(0);
-        assert_eq!(zero_report.cancel_in_flight_toxic_fills, 0);
-
-        let delayed_report = run(50);
-        assert!(
-            delayed_report.cancel_in_flight_toxic_fills >= 1,
-            "expected at least one cancel-in-flight toxic fill when cancel_delay_ms=50, got {:?}",
-            delayed_report.cancel_in_flight_toxic_fills
-        );
-    }
-}
+mod tests;

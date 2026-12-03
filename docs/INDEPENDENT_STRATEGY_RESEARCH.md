@@ -204,6 +204,8 @@ the denominator alone does not create an execution advantage.
 
 In Track 03 shadow sessions, the optional turnover controller paces quotes
 using maker fill volume. Taker exits contribute to PnL and the loss budget.
+The report records `lagrangian_max_lambda` across arms at the report time and
+`lagrangian_peak_lambda` across arms over the entire session.
 
 The baseline is Extended Maker with Lighter Core Standard hedging. Public
 reference fees are Extended 0/2.5 bps and Core Standard 0/0 bps, with the

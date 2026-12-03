@@ -25,8 +25,9 @@ use crate::strategy::queue_priority_mm::{
     QuoteSide, ReferenceBookUpdate, RestingQuote, VenueBookUpdate, quantize_down,
 };
 use crate::strategy::track03_shield::{
-    LagrangianControllerConfig, LagrangianTurnoverController, LeadVenueCancelShield,
-    LeadVenueCancelShieldConfig, PendingCancelQueue, deterministic_jitter_ms,
+    DirectionalSweepTracker, LagrangianControllerConfig, LagrangianTurnoverController,
+    LeadVenueCancelShield, LeadVenueCancelShieldConfig, PendingCancelQueue,
+    deterministic_jitter_ms,
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -2461,6 +2462,7 @@ struct Track03ArmRuntime {
     lead_shield: Option<LeadVenueCancelShield>,
     last_shield_ref_mid: Option<f64>,
     lead_shield_cancels: u64,
+    sweep_tracker: DirectionalSweepTracker,
     lagrangian: Option<LagrangianTurnoverController>,
     lagrangian_last_window_ms: Option<u64>,
     lagrangian_window_start_maker_volume_usd: f64,
@@ -2998,7 +3000,10 @@ pub struct Track03ShadowReport {
     pub alo_rejects: u64,
     pub session_gated_ticks: u64,
     pub lead_shield_cancels: u64,
+    /// Largest current multiplier across all arms at the report time.
     pub lagrangian_max_lambda: f64,
+    /// Largest multiplier reached by any arm since this session began.
+    pub lagrangian_peak_lambda: f64,
     pub jitter_deferred_ticks: u64,
     pub risk_scale: f64,
     pub halted: bool,
@@ -3080,6 +3085,7 @@ impl Track03ShadowSession {
                 lead_shield: arm_cfg.lead_cancel_shield.map(LeadVenueCancelShield::new),
                 last_shield_ref_mid: None,
                 lead_shield_cancels: 0,
+                sweep_tracker: DirectionalSweepTracker::new(),
                 lagrangian: arm_cfg
                     .lagrangian_controller
                     .map(LagrangianTurnoverController::new),
@@ -3284,8 +3290,17 @@ impl Track03ShadowSession {
         if let Some(shield) = arm.lead_shield {
             let cur_ref_mid = 0.5 * (ref_touch.bid + ref_touch.ask);
             if let Some(prev_mid) = arm.last_shield_ref_mid {
-                let drop_bid = shield.should_cancel_bid(prev_mid, cur_ref_mid);
-                let rise_ask = shield.should_cancel_ask(prev_mid, cur_ref_mid);
+                let (tb, ta) = arm
+                    .last_valid_target_touch
+                    .map_or((0.0, 0.0), |t| (t.bid, t.ask));
+                let (drop_bid, rise_ask) = shield.check_guarded_sides(
+                    prev_mid,
+                    cur_ref_mid,
+                    tb,
+                    ta,
+                    now_ms,
+                    &arm.sweep_tracker,
+                );
                 if drop_bid || rise_ask {
                     arm.drain_pending_cancels(now_ms);
                     for pos in (0..arm.scratch_resting.len()).rev() {
@@ -3475,6 +3490,8 @@ impl Track03ShadowSession {
         let session_halted = self.halted;
         let dl_util = self.daily_loss.drawdown_budget_ratio(self.equity_usd());
 
+        let port_turnover: f64 = self.arms.iter().map(|a| a.maker_volume_usd).sum();
+        let port_pos_pnl: f64 = self.arms.iter().map(|a| a.total_pnl_usd().max(0.0)).sum();
         let (
             placed,
             cancelled,
@@ -3493,15 +3510,23 @@ impl Track03ShadowSession {
             if arm.lagrangian.is_some() {
                 let prev_w = *arm.lagrangian_last_window_ms.get_or_insert(now_ms);
                 let elapsed_ms = now_ms.saturating_sub(prev_w);
+                let arm_total_pnl = arm.total_pnl_usd();
                 let realized_loss = (-arm.realized_pnl_usd()).max(0.0);
-                let total_loss = (-arm.total_pnl_usd()).max(0.0);
+                let total_loss = (-arm_total_pnl).max(0.0);
                 let maker_volume = arm.maker_volume_usd;
                 let start_maker_volume = arm.lagrangian_window_start_maker_volume_usd;
                 if let Some(ref mut ctrl) = arm.lagrangian {
                     if elapsed_ms >= 1_000 {
                         let rate_per_min = (maker_volume - start_maker_volume).max(0.0)
                             / ((elapsed_ms as f64 / 60_000.0).max(1e-6));
-                        ctrl.observe_window(rate_per_min, realized_loss);
+                        ctrl.observe_arm_window(
+                            rate_per_min,
+                            realized_loss,
+                            maker_volume,
+                            port_turnover,
+                            arm_total_pnl,
+                            port_pos_pnl,
+                        );
                         arm.lagrangian_last_window_ms = Some(now_ms);
                         arm.lagrangian_window_start_maker_volume_usd = maker_volume;
                     }
@@ -3510,10 +3535,10 @@ impl Track03ShadowSession {
                     }
                 }
             }
-            let lagrangian_adj_bps = arm
-                .lagrangian
-                .as_ref()
-                .map_or(0.0, |c| c.spread_adjustment_bps().max(0.0));
+            let (lagrangian_adj_bps, lagrangian_size_scale) =
+                arm.lagrangian.as_ref().map_or((0.0, 1.0), |c| {
+                    (c.spread_adjustment_bps().max(0.0), c.quote_size_scale())
+                });
             let jitter_deferred = match (
                 arm.cfg.quote_refresh_jitter_seed,
                 arm.cfg.max_quote_refresh_jitter_ms,
@@ -3700,7 +3725,7 @@ impl Track03ShadowSession {
                         {
                             continue;
                         }
-                        let combined_scale = risk_scale * defense_scale;
+                        let combined_scale = risk_scale * defense_scale * lagrangian_size_scale;
                         let final_qty = if !reduce_only && combined_scale < 1.0 {
                             quantize_down(qty * combined_scale, arm.cfg.strategy.lot_size)
                         } else {
@@ -3871,6 +3896,8 @@ impl Track03ShadowSession {
             };
             arm.activate_arrivals(now_ms, touch.bid, touch.bid_sz, touch.ask, touch.ask_sz);
             arm.drain_pending_cancels(now_ms);
+            arm.sweep_tracker
+                .record(now_ms, is_buy_aggressor, price * size);
 
             let resting_side = if is_buy_aggressor {
                 QuoteSide::Ask
@@ -4091,6 +4118,7 @@ impl Track03ShadowSession {
         let mut session_gated_ticks = 0_u64;
         let mut lead_shield_cancels = 0_u64;
         let mut lagrangian_max_lambda = 0.0_f64;
+        let mut lagrangian_peak_lambda = 0.0_f64;
         let mut jitter_deferred_ticks = 0_u64;
 
         let arms: Vec<Track03ArmReport> = self
@@ -4150,11 +4178,12 @@ impl Track03ShadowSession {
                 alo_rejects += a.alo_rejects;
                 session_gated_ticks += a.session_gated_ticks;
                 lead_shield_cancels += a.lead_shield_cancels;
-                let (lag_lam, lag_adj) = a
-                    .lagrangian
-                    .as_ref()
-                    .map_or((0.0, 0.0), |c| (c.lambda(), c.spread_adjustment_bps()));
+                let (lag_lam, lag_adj, lag_peak) =
+                    a.lagrangian.as_ref().map_or((0.0, 0.0, 0.0), |c| {
+                        (c.lambda(), c.spread_adjustment_bps(), c.peak_lambda())
+                    });
                 lagrangian_max_lambda = lagrangian_max_lambda.max(lag_lam);
+                lagrangian_peak_lambda = lagrangian_peak_lambda.max(lag_peak);
                 jitter_deferred_ticks += a.jitter_deferred_ticks;
 
                 Track03ArmReport {
@@ -4288,6 +4317,7 @@ impl Track03ShadowSession {
             session_gated_ticks,
             lead_shield_cancels,
             lagrangian_max_lambda,
+            lagrangian_peak_lambda,
             jitter_deferred_ticks,
             risk_scale: if self.halted {
                 0.0
@@ -6479,65 +6509,6 @@ mod tests {
         let r_after_reduce = s.report();
         // Full 1.0 clip ($500) executed on the reducing ask (+0.50 - 1.00 = -0.50 clips).
         assert!((r_after_reduce.pairs[0].inventory_clips - (-0.50)).abs() < 1e-9);
-    }
-
-    #[test]
-    fn track03_lagrangian_pacing_excludes_taker_exit_turnover() {
-        let mut cfg = t3_cfg();
-        let arm = &mut cfg.arms[0];
-        arm.ioc_exit_delay_ms = 330;
-        arm.strategy.quote_notional_usd = 200.5;
-        arm.strategy.as_inventory_skew_gamma = 0.0;
-        arm.strategy.vol_spread_mult = 0.0;
-        arm.strategy.directional_markout_skew_mult = 0.0;
-        arm.strategy.quiet_regime_min_spread_to_vol = 0.0;
-        arm.strategy.quiet_regime_max_entry_vol_bps = None;
-        arm.strategy.max_inventory_hold_ms = 5_000;
-        arm.lagrangian_controller = Some(LagrangianControllerConfig {
-            target_turnover_usd_per_min: 5_000.0,
-            ..LagrangianControllerConfig::default()
-        });
-        let t0 = 1_795_564_800_000;
-        let day = utc_day_from_ms(t0);
-        let mut session = Track03ShadowSession::new(cfg, day).unwrap();
-        session
-            .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 20.0, t0), day)
-            .unwrap()
-            .unwrap();
-        let fill_at = t0 + 100;
-        assert!(
-            session
-                .on_trade_print(Track03TradePrintInput {
-                    symbol_id: 1006,
-                    now_ms: fill_at,
-                    price: 99.97,
-                    size: 5.0,
-                    is_buy_aggressor: false,
-                    recv_ms: fill_at,
-                    utc_day: day,
-                })
-                .unwrap()
-        );
-
-        let exit_at = t0 + 5_200;
-        session
-            .on_target_bbo(1006, exit_at, t3_touch(100.00, 100.04, 20.0, exit_at), day)
-            .unwrap()
-            .unwrap();
-        let before = session.report();
-        assert!(before.maker_volume_usd > 0.0);
-        assert_eq!(before.taker_volume_usd, 0.0);
-        assert_eq!(before.lagrangian_max_lambda, 0.0);
-
-        let next_at = exit_at + 1_000;
-        session
-            .on_target_bbo(1006, next_at, t3_touch(100.00, 100.04, 20.0, next_at), day)
-            .unwrap()
-            .unwrap();
-        let after = session.report();
-        assert_eq!(after.maker_volume_usd, before.maker_volume_usd);
-        assert!(after.taker_volume_usd * 60.0 > 5_000.0);
-        assert_eq!(after.lagrangian_max_lambda, 0.0);
     }
 
     #[test]
