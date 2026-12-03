@@ -1,12 +1,13 @@
-use super::venues::{LiveHandles, fetch_live_books, parse_hl_market_position};
+use super::venues::{
+    LiveHandles, fetch_live_books, parse_hl_market_position, verify_hl_resting_cancel_terminal,
+};
 use super::{FlattenOutcome, ShmBookFeed};
 use crate::exchange::{
     OrderParams as LighterOrderParams, OrderType as LighterOrderType, Side as LighterSide,
 };
 use crate::exchanges::hyperliquid::{
     CancelByCloidAction, CancelByCloidWire, ExecutionStatus as HlExecutionStatus, OrderAction,
-    OrderLookup as HlOrderLookup, OrderWire, PerpMarket as HlPerpMarket, PerpOrder,
-    TimeInForce as HlTif,
+    OrderWire, PerpMarket as HlPerpMarket, PerpOrder, TimeInForce as HlTif,
 };
 use crate::exchanges::lighter::trading::LighterTrading;
 use crate::execution::journal::{ExecutionJournal, ExecutionJournalRecord};
@@ -14,7 +15,7 @@ use crate::execution::types::JournalNs;
 use crate::order_budget::{SharedPortfolioGrossLedger, looks_like_rate_limit_error};
 use crate::runtime::live_dispatch::{
     RelativeMonotonicClock, TypestateDraftParams, build_and_reserve_intent, decimal_to_price_ticks,
-    decimal_to_size_lots, dispatch_journaled_with_transport_async, sanitize_slippage_bps,
+    decimal_to_size_lots, dispatch_journaled_with_transport_outcome_async, sanitize_slippage_bps,
 };
 use crate::runtime::live_gateway::LiveVenueGateway;
 use crate::strategy::basis_core::NormalizedLegBook;
@@ -23,7 +24,7 @@ use crate::strategy::sequential_basis::{
 };
 use aleph_domain::{Clock, LatencyTrace, SystemClock};
 use aleph_exec::{ExecutionIntentKind, ExposureReservationLedger, OmsSide, OmsTimeInForce};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::sync::Arc;
@@ -532,7 +533,7 @@ pub(crate) async fn execute_live_leg(
         };
         res.map(|val| (val, exec_trace))
     };
-    let dispatch_res = dispatch_journaled_with_transport_async(
+    let (mut dispatched, outcome) = dispatch_journaled_with_transport_outcome_async(
         journaled,
         None::<&LiveVenueGateway<SystemClock>>,
         &mut dummy_trace,
@@ -541,16 +542,16 @@ pub(crate) async fn execute_live_leg(
     )
     .await;
 
-    match dispatch_res {
-        Ok((dispatched, (val, mut leg_trace))) => {
+    match outcome {
+        Ok((val, mut leg_trace)) => {
             leg_trace.set_venue_ack(clock.now_monotonic_ns());
             gateway.record_stage_trace(&leg_trace);
             let _ = dispatched.release_terminal("live_leg_terminal");
             Ok(val)
         }
-        Err((cancelled, err)) => {
-            let _ = cancelled;
-            bail!(err)
+        Err(err) => {
+            let _ = dispatched.disarm_guard();
+            Err(err)
         }
     }
 }
@@ -649,26 +650,24 @@ async fn execute_entropy_leg(
                         ctx.handles.hl_market.asset_id,
                         order_req.client_id,
                     )?])?;
-                    let _ = ctx.handles.hl_trading.cancel_by_cloid(&cancel).await;
+                    let cancel_res = ctx.handles.hl_trading.cancel_by_cloid(&cancel).await;
                     let lookup = ctx
                         .handles
                         .hl_info
                         .order_by_client_id(&ctx.handles.hl_account, order_req.client_id)
                         .await?;
-                    let filled = match lookup {
-                        HlOrderLookup::Found(loc) => {
-                            let orig: Decimal = loc
-                                .order
-                                .original_size
-                                .as_deref()
-                                .unwrap_or("0")
-                                .parse()
-                                .unwrap_or(order_req.qty);
-                            let rem: Decimal = loc.order.sz.parse().unwrap_or(Decimal::ZERO);
-                            (orig - rem).max(Decimal::ZERO)
-                        }
-                        HlOrderLookup::Unknown => Decimal::ZERO,
-                    };
+                    let filled = verify_hl_resting_cancel_terminal(
+                        &crate::live_hedge::IocIdentity {
+                            cloid: order_req.client_id,
+                            coin: &ctx.handles.hl_market.asset.name,
+                            is_buy: order_req.is_buy,
+                            size: order.size,
+                            limit_price: order.limit_price,
+                            sent_at_ms: order_req.now_ms,
+                        },
+                        cancel_res,
+                        &lookup,
+                    )?;
                     let oid_str = order_id.to_string();
                     ctx.journal
                         .append(&ExecutionJournalRecord::IntentTerminal {

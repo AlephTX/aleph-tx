@@ -377,8 +377,12 @@ pub(crate) async fn run_canary_live_inner<C: Clock + 'static>(
     if let Some(ws) = ws_handle.take() {
         ws.shutdown().await;
     }
-    for (_, disp) in rt.active_reservations.drain() {
-        let _ = disp.release_terminal("arcus_rh_shutdown");
+    for (seq, mut disp) in rt.active_reservations.drain() {
+        if rt.oms.get(seq).is_some() {
+            let _ = disp.disarm_guard();
+        } else {
+            let _ = disp.release_terminal("arcus_rh_shutdown");
+        }
     }
     rt.gateway.shutdown().await;
     loop_result

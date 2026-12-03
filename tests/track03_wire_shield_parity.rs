@@ -494,3 +494,23 @@ fn anchor_deque_evicts_by_configured_window_not_1000ms() {
         obs.rolling_max_mid
     );
 }
+
+#[test]
+fn sweep_tracker_stays_ms_exact_across_boundary_above_60_distinct_ms() {
+    let mut tracker = DirectionalSweepTracker::new();
+    // Large print right at boundary t=10_000, followed by 99 distinct-ms dust prints (100 > 60 slots).
+    tracker.record(10_000, false, 10_000.0);
+    for ts in 10_001..=10_099_u64 {
+        tracker.record(ts, false, 1.0);
+    }
+
+    // At now=10_250 with 250ms window, t=10_000 IS inside [10_000, 10_250].
+    let (in_usd, in_cnt) = tracker.burst_stats(10_250, 250, true);
+    assert!((in_usd - 10_099.0).abs() <= 1e-9, "in_usd={in_usd}");
+    assert_eq!(in_cnt, 100);
+
+    // At now=10_251, t=10_000 MUST drop cleanly out of [10_001, 10_251] without coalescing into t=10_001!
+    let (out_usd, out_cnt) = tracker.burst_stats(10_251, 250, true);
+    assert!((out_usd - 99.0).abs() <= 1e-9, "out_usd={out_usd}");
+    assert_eq!(out_cnt, 99);
+}

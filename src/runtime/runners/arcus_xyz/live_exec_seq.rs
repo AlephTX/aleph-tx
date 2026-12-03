@@ -9,7 +9,7 @@ use super::live_exec::{
 use super::live_exec_pair::{PairFinishParams, PairOrderMeta, finish_pair_is_and_halt};
 use super::live_reconcile::{
     FinalizeIntentParams, LiveMutableState, LiveStaticCtx, finalize_reconciled_intent,
-    record_gateway_latency, verify_single_leg_terminal,
+    record_gateway_latency, release_on_verified_terminal, verify_single_leg_terminal,
 };
 use super::venues::{BudgetVenue, Valuation};
 use crate::exchanges::arcus::{LimitOrder, Side as ArcusSide, TimeInForce as ArcusTif};
@@ -162,7 +162,6 @@ pub(crate) async fn execute_sequential_arcus_first(
         Ok(pair) => pair,
         Err((_cancelled, never)) => match never {},
     };
-    let _ = dispatched.release_terminal("seq_arc_leg1_terminal");
     let ack_mono = ctx.clock.now_monotonic_ns();
     let leg1_ms = ack_mono.0.saturating_sub(exec_started_ns) as f64 / 1_000_000.0;
     let arc_submit = classify_arcus_submit(&arc_res, &m.arc_cid);
@@ -182,14 +181,18 @@ pub(crate) async fn execute_sequential_arcus_first(
         },
         &mut state.order_budget,
     );
-    let (arc_proof_opt, _, _) = verify_single_leg_terminal(
-        ctx.handles,
-        ctx.cfg,
-        &m.intent_id,
-        Some((&arc_intent, &arc_submit)),
-        None,
-    )
-    .await?;
+    let (arc_proof_opt, _, _) = release_on_verified_terminal(
+        dispatched,
+        verify_single_leg_terminal(
+            ctx.handles,
+            ctx.cfg,
+            &m.intent_id,
+            Some((&arc_intent, &arc_submit)),
+            None,
+        )
+        .await,
+        "seq_arc_leg1_terminal",
+    )?;
     let arc_proof = arc_proof_opt.context("missing Leg 1 Arcus terminal proof")?;
     let l1_filled = arc_proof.filled_qty;
     let l1_fill_px = arc_proof.avg_price.unwrap_or(m.arc_px);
@@ -517,7 +520,6 @@ pub(crate) async fn execute_sequential_hl_first(
         Ok(pair) => pair,
         Err((_cancelled, never)) => match never {},
     };
-    let _ = dispatched.release_terminal("seq_hl_leg1_terminal");
     let ack_mono = ctx.clock.now_monotonic_ns();
     let leg1_ms = ack_mono.0.saturating_sub(exec_started_ns) as f64 / 1_000_000.0;
     let hl_submit = classify_hl_submit(&hl_res, m.q);
@@ -537,14 +539,18 @@ pub(crate) async fn execute_sequential_hl_first(
         },
         &mut state.order_budget,
     );
-    let (_, hl_proof_opt, _) = verify_single_leg_terminal(
-        ctx.handles,
-        ctx.cfg,
-        &m.intent_id,
-        None,
-        Some((&hl_intent, &hl_submit)),
-    )
-    .await?;
+    let (_, hl_proof_opt, _) = release_on_verified_terminal(
+        dispatched,
+        verify_single_leg_terminal(
+            ctx.handles,
+            ctx.cfg,
+            &m.intent_id,
+            None,
+            Some((&hl_intent, &hl_submit)),
+        )
+        .await,
+        "seq_hl_leg1_terminal",
+    )?;
     let hl_proof = hl_proof_opt.context("missing Leg 1 HL terminal proof")?;
     let l1_filled = hl_proof.filled_qty;
     let l1_fill_px = hl_proof.avg_price.unwrap_or(hl_order.limit_price);

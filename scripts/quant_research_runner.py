@@ -246,6 +246,8 @@ def run_research_pipeline(
         raise RunnerGateBlockedError(str(exc)) from exc
     tearsheet_json = out_path / "tearsheet.json"
     tearsheet_html = out_path / "tearsheet.html"
+    input_sha256 = _sha256_file(in_path)
+    tearsheet["input_sha256"] = input_sha256
     write_tearsheet(tearsheet, output_json=tearsheet_json, output_html=tearsheet_html)
 
     # Stage 5: Provenance manifest + optional append-only inventory record
@@ -287,6 +289,7 @@ def run_research_pipeline(
         "breaker_verdict": verdict,
         "recommended_status": recommended_status,
         "kill_reason": kill_reason,
+        "input_sha256": input_sha256,
         "evidence_sha256": evidence_sha256,
         "summary": {
             "window_count": tearsheet["window_count"],

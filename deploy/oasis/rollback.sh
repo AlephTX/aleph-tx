@@ -69,10 +69,12 @@ if [[ -z "$release" ]]; then
     fi
   fi
   if [[ -z "$release" ]]; then
-    # Pick the newest verified (non-.staging) release directory other than the active release.
+    # Pick the newest verified (non-.staging + matching .verified marker) release other than active.
     while IFS= read -r candidate; do
       name=$(basename "$candidate")
-      [[ -d "$candidate" && "$name" != "$current_name" && ! -e "$candidate/.staging" && -d "$candidate/systemd" ]] || continue
+      [[ -d "$candidate" && "$name" != "$current_name" && ! -e "$candidate/.staging" && -d "$candidate/systemd" && -f "$candidate/.verified" ]] || continue
+      verified_id=$(head -n 1 "$candidate/.verified" | tr -d '[:space:]')
+      [[ "$verified_id" == "$name" ]] || continue
       release="$name"
       break
     done < <(ls -1dt "$root/releases"/* 2>/dev/null || true)

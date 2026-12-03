@@ -20,7 +20,7 @@ use crate::order_budget::{ARCUS_IP_WEIGHT_ACCOUNT, ARCUS_IP_WEIGHT_POSITIONS, Or
 use crate::runtime::app_harness::clock_to_monotonic_instant;
 use crate::runtime::live_dispatch::{
     RelativeMonotonicClock, TypestateDraftParams, build_and_reserve_intent, decimal_to_price_ticks,
-    decimal_to_size_lots, dispatch_journaled_with_transport_async, price_ticks_to_decimal,
+    decimal_to_size_lots, dispatch_journaled_with_transport_outcome_async, price_ticks_to_decimal,
     size_lots_to_decimal,
 };
 use crate::strategy::arcus_rh_turnover::{
@@ -653,7 +653,7 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                 trace.set_strategy_decision(t_dec);
                 trace.set_risk_admitted(t_dec);
                 rt.arcus_budget.record_order_write();
-                let dispatch_res = dispatch_journaled_with_transport_async(
+                let (dispatched, dispatch_res) = dispatch_journaled_with_transport_outcome_async(
                     journaled,
                     Some(&rt.gateway),
                     &mut trace,
@@ -663,7 +663,7 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                 )
                 .await;
                 match dispatch_res {
-                    Ok((dispatched, r))
+                    Ok(r)
                         if (r.http_status == 202 || r.http_status == 200)
                             && r.rejection_reason.is_none() =>
                     {
@@ -682,7 +682,7 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                             tctx.clock.now_unix_ms(),
                         )?)?;
                     }
-                    Ok((dispatched, r)) => {
+                    Ok(r) => {
                         let _ = dispatched.release_terminal("arcus_alo_rejected");
                         rt.oms.on_place_rejected(order_seq);
                         tctx.journal.append(&turnover_intent_not_sent_record(
@@ -693,7 +693,19 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                         rt.engine
                             .on_cancel_ack(tctx.clock.now_unix_ms(), side, Some(order_seq))?;
                     }
-                    Err((_cancelled, err)) => {
+                    Err(err) => {
+                        let definite_not_sent = matches!(
+                            err.downcast_ref::<ExecutionError>(),
+                            Some(
+                                ExecutionError::Rejected { .. }
+                                    | ExecutionError::TransmissionFailed { .. }
+                            )
+                        );
+                        if definite_not_sent {
+                            let _ = dispatched.release_terminal("arcus_alo_not_sent");
+                        } else {
+                            rt.active_reservations.insert(order_seq, dispatched);
+                        }
                         if let Some(retry_after) = classify_rate_limit_error(&err) {
                             let _ = rt
                                 .arcus_budget
@@ -707,13 +719,7 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                             tctx.clock.now_unix_ms(),
                             "Arcus place_limit",
                         )?;
-                        if matches!(
-                            err.downcast_ref::<ExecutionError>(),
-                            Some(
-                                ExecutionError::Rejected { .. }
-                                    | ExecutionError::TransmissionFailed { .. }
-                            )
-                        ) {
+                        if definite_not_sent {
                             rt.oms.on_place_rejected(order_seq);
                             tctx.journal.append(&turnover_intent_not_sent_record(
                                 &intent_id,

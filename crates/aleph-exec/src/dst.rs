@@ -683,6 +683,7 @@ impl<'a> World<'a> {
             + f.ws_disconnects
             + f.http_429_bursts
             + f.http_502_rejects
+            + f.uncertain_timeouts
             + f.partial_fills
             + f.cancel_fill_races
             + f.crashes_injected;

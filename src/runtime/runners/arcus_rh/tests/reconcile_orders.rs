@@ -603,3 +603,158 @@ async fn terminal_evidence_widens_the_same_rounds_backfill_window() {
     assert_eq!(engine.metrics().passive_fills, 1);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn uncertain_alo_dispatch_retains_ledger_reservation_until_terminal_reconcile() {
+    use crate::execution::types::JournalNs;
+    use crate::runtime::live_dispatch::{
+        RelativeMonotonicClock, TypestateDraftParams, build_and_reserve_intent,
+        dispatch_journaled_with_transport_outcome_async,
+    };
+    use crate::runtime::live_gateway::LiveVenueGateway;
+    use aleph_domain::{Bps, Clock, LatencyTrace, PriceTicks, SizeLots, VenueId, VenueMarketId};
+    use aleph_exec::{ExecutionIntentKind, ExposureReservationLedger, OmsSide, OmsTimeInForce};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let clock = SystemClock;
+    let dir = test_dir("uncertain_alo_res");
+    let mut journal = ExecutionJournal::open_and_check_restart(&dir.join("j.ndjson")).unwrap();
+    let cfg = ArcusRhTurnoverConfig::default();
+    let mut engine = ArcusRhTurnoverEngine::new(cfg).unwrap();
+    let mut oms = ArcusMakerOms::new();
+    let ledger = Arc::new(ExposureReservationLedger::new(SizeLots::new(1_000)));
+    let mut risk = crate::execution::PreTradeRiskPipeline::new(1_000.0).unwrap();
+    let rel_clock = RelativeMonotonicClock::new(&clock, clock.now_monotonic_ns().0);
+
+    let cid = "a-0001-000000000099";
+    let reserved = build_and_reserve_intent(
+        TypestateDraftParams {
+            client_id: cid.to_owned(),
+            venue_id: VenueId::ARCUS,
+            market_id: VenueMarketId(1),
+            side: OmsSide::Buy,
+            time_in_force: OmsTimeInForce::Alo,
+            reduce_only: false,
+            price_ticks: PriceTicks::new(10_000),
+            lots: SizeLots::new(100),
+            tick_size: rust_decimal::Decimal::new(1, 2),
+            lot_size: rust_decimal::Decimal::new(1, 2),
+            slippage_bps: Bps::ZERO,
+            intent_kind: ExecutionIntentKind::RiskIncreasingEntry,
+            projected_exposure_usd: 100.0,
+            daily_loss_breached: false,
+            dms_valid: true,
+            rate_budget_allowed: true,
+            trace: LatencyTrace::new(),
+        },
+        &mut risk,
+        &ledger,
+        &rel_clock,
+    )
+    .unwrap();
+    let journaled = reserved
+        .journal_with_kind(&mut journal, "arcus", JournalNs(1), Some("alo"))
+        .unwrap();
+    oms.on_place_submit(MakerPlaceSubmit {
+        order_seq: 99,
+        side: OrderSide::Buy,
+        client_id: cid.to_owned(),
+        intent_id: cid.to_owned(),
+        price: 100.0,
+        qty: 1.0,
+        now_ms: 1_000,
+    });
+    let mut active_reservations = HashMap::new();
+    let mut trace = LatencyTrace::new();
+    let (dispatched, outcome) = dispatch_journaled_with_transport_outcome_async(
+        journaled,
+        None::<&LiveVenueGateway<SystemClock>>,
+        &mut trace,
+        &clock,
+        async { Err::<(), anyhow::Error>(anyhow::anyhow!("http request timeout")) },
+    )
+    .await;
+    assert!(outcome.is_err());
+    active_reservations.insert(99_u64, dispatched);
+    oms.request_cancel(99, 1_100);
+    // Uncertain submit MUST retain ledger reservation until reconciliation proves terminal state.
+    assert_eq!(ledger.reserved_lots(), SizeLots::new(100));
+
+    let srv = spawn_fake_venue(FakeVenueState {
+        arcus_open_orders: vec![json!({
+            "orderId": "oid-u99",
+            "clientId": cid,
+            "marketId": 1,
+            "side": "BUY",
+            "status": "OPEN",
+            "price": "100.0",
+            "originalSize": "1.0",
+            "remainingSize": "1.0",
+            "updatedAt": 1,
+        })],
+        ..Default::default()
+    })
+    .await;
+    let api = HttpFakeVenueApi::new(srv.base_url.clone());
+    let mut ip_bucket = IpReadBucketGuard::default();
+    let mut cursor = FillsCursorState {
+        last_fill_ts_us: 1_700_000_000_000_000,
+        ..Default::default()
+    };
+    {
+        let mut fctx = FillsSyncCtx {
+            api: &api,
+            ip_bucket: &mut ip_bucket,
+            engine: &mut engine,
+            oms: &mut oms,
+            journal: &mut journal,
+            cursor: &mut cursor,
+        };
+        reconcile_pending_maker_orders(&mut fctx, false, 2_000, 2_000_000, &clock)
+            .await
+            .unwrap();
+    }
+    assert!(
+        oms.get(99).is_some(),
+        "still open/canceling -> keep reservation"
+    );
+    assert_eq!(ledger.reserved_lots(), SizeLots::new(100));
+
+    {
+        let mut s = srv.state.lock().await;
+        s.arcus_open_orders.clear();
+        s.arcus_order_lookup.insert(
+            "oid-u99".to_owned(),
+            vec![(
+                200,
+                json!({
+                    "orderId": "oid-u99", "clientId": cid, "marketId": 1,
+                    "side": "BUY", "status": "CANCELED", "price": "100.0",
+                    "originalSize": "1.0", "remainingSize": "1.0", "updatedAt": 2
+                }),
+            )],
+        );
+    }
+    {
+        let mut fctx = FillsSyncCtx {
+            api: &api,
+            ip_bucket: &mut ip_bucket,
+            engine: &mut engine,
+            oms: &mut oms,
+            journal: &mut journal,
+            cursor: &mut cursor,
+        };
+        reconcile_pending_maker_orders(&mut fctx, false, 3_000, 2_000_000, &clock)
+            .await
+            .unwrap();
+    }
+    assert!(oms.get(99).is_none());
+    if oms.get(99).is_none()
+        && let Some(disp) = active_reservations.remove(&99)
+    {
+        let _ = disp.release_terminal("arcus_alo_terminal");
+    }
+    assert_eq!(ledger.reserved_lots(), SizeLots::ZERO);
+    let _ = fs::remove_dir_all(&dir);
+}

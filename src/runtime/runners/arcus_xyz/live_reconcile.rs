@@ -241,6 +241,23 @@ pub(crate) async fn verify_single_leg_terminal(
     bail!("missing resolved authoritative Leg 1 proof for {intent_id}")
 }
 
+pub(crate) fn release_on_verified_terminal<T>(
+    mut dispatched: aleph_exec::DispatchedOrder,
+    verify_res: Result<T>,
+    reason: &str,
+) -> Result<T> {
+    match verify_res {
+        Ok(val) => {
+            let _ = dispatched.release_terminal(reason);
+            Ok(val)
+        }
+        Err(err) => {
+            let _ = dispatched.disarm_guard();
+            Err(err)
+        }
+    }
+}
+
 pub(crate) struct FinalizedIntentResult {
     pub(crate) hl_rejected: bool,
     pub(crate) arc_proof: Option<VerifiedLegTerminal>,

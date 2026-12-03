@@ -65,6 +65,7 @@ export interface NormalizedResearchRun {
   killReason: string | null
   observedUtc: string | null
   evidenceSha256: string | null
+  inputSha256?: string | null
   windowCount: number | null
   windowIds: string[]
   windowPnlsUsd: number[]
@@ -235,6 +236,7 @@ function parseTearsheetRun(raw: JsonObj, index: number): NormalizedResearchRun {
     killReason: breaker.counterexamples[0] ?? null,
     observedUtc: strOrNull(raw.observed_utc),
     evidenceSha256: strOrNull(raw.evidence_sha256),
+    inputSha256: strOrNull(raw.input_sha256),
     windowCount: numOrNull(raw.window_count),
     windowIds: strArray(raw.window_ids),
     windowPnlsUsd: numArray(raw.window_pnls_usd),
@@ -274,6 +276,8 @@ function parseResearchManifestRun(raw: JsonObj, index: number): NormalizedResear
   const summary = isObj(raw.summary) ? raw.summary : {}
   const verdict = strOrNull(raw.breaker_verdict) ?? 'UNKNOWN'
   const killReason = strOrNull(raw.kill_reason)
+  const artifactsObj = isObj(raw.artifacts) ? raw.artifacts : {}
+  const inputArtifactObj = isObj(artifactsObj.input) ? artifactsObj.input : {}
 
   return {
     id: `${trackId}::${selectedArm}::${index}`,
@@ -297,6 +301,7 @@ function parseResearchManifestRun(raw: JsonObj, index: number): NormalizedResear
     killReason,
     observedUtc: strOrNull(raw.observed_utc),
     evidenceSha256: strOrNull(raw.evidence_sha256),
+    inputSha256: strOrNull(raw.input_sha256) ?? strOrNull(inputArtifactObj.sha256),
     windowCount: numOrNull(summary.window_count),
     windowIds: [],
     windowPnlsUsd: [],
@@ -424,9 +429,105 @@ export function parseResearchPayload(payload: unknown): NormalizedResearchRun[] 
   return [parseSingleItem(payload, 0)]
 }
 
+const SHA256_K = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]
+
+function rotr32(v: number, n: number): number {
+  return (v >>> n) | (v << (32 - n))
+}
+
+function sha256HexUtf8(raw: string): string {
+  const bytes = new TextEncoder().encode(raw)
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64
+  const buf = new Uint8Array(paddedLen)
+  buf.set(bytes)
+  buf[bytes.length] = 0x80
+  const view = new DataView(buf.buffer)
+  const bitLen = bytes.length * 8
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false)
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false)
+  const h = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ]
+  const w = new Uint32Array(64)
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(off + i * 4, false)
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = rotr32(w[i - 15]!, 7) ^ rotr32(w[i - 15]!, 18) ^ (w[i - 15]! >>> 3)
+      const s1 = rotr32(w[i - 2]!, 17) ^ rotr32(w[i - 2]!, 19) ^ (w[i - 2]! >>> 10)
+      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0
+    }
+    let [a, b, c, d, e, f, g, hh] = h as [number, number, number, number, number, number, number, number]
+    for (let i = 0; i < 64; i += 1) {
+      const s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+      const ch = (e & f) ^ (~e & g)
+      const t1 = (hh + s1 + ch + SHA256_K[i]! + w[i]!) >>> 0
+      const s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+      const maj = (a & b) ^ (a & c) ^ (b & c)
+      const t2 = (s0 + maj) >>> 0
+      hh = g
+      g = f
+      f = e
+      e = (d + t1) >>> 0
+      d = c
+      c = b
+      b = a
+      a = (t1 + t2) >>> 0
+    }
+    h[0] = (h[0]! + a) >>> 0
+    h[1] = (h[1]! + b) >>> 0
+    h[2] = (h[2]! + c) >>> 0
+    h[3] = (h[3]! + d) >>> 0
+    h[4] = (h[4]! + e) >>> 0
+    h[5] = (h[5]! + f) >>> 0
+    h[6] = (h[6]! + g) >>> 0
+    h[7] = (h[7]! + hh) >>> 0
+  }
+  return h.map((x) => (x >>> 0).toString(16).padStart(8, '0')).join('')
+}
+
+function dedupKeyForRun(r: NormalizedResearchRun): string | null {
+  const evSha = typeof r.evidenceSha256 === 'string' ? r.evidenceSha256.trim() : ''
+  if (evSha) return `ev:${evSha}`
+  const inSha = typeof r.inputSha256 === 'string' ? r.inputSha256.trim() : ''
+  if (inSha) return `in:${inSha}::${r.selectedArm}`
+  return null
+}
+
+function sameRunFallback(a: NormalizedResearchRun, b: NormalizedResearchRun): boolean {
+  if (a.schema === b.schema) return false
+  const isPair =
+    (a.schema === 'alephtx_quant_tearsheet_v1' && b.schema === 'alephtx_quant_research_run_v1') ||
+    (b.schema === 'alephtx_quant_tearsheet_v1' && a.schema === 'alephtx_quant_research_run_v1')
+  if (!isPair) return false
+  if (a.trackBadge.trackId !== b.trackBadge.trackId || a.selectedArm !== b.selectedArm) return false
+  if (a.windowCount !== b.windowCount) return false
+  if (a.breaker.verdict.toUpperCase() !== b.breaker.verdict.toUpperCase()) return false
+  const pnlA = a.risk.totalPnlUsd
+  const pnlB = b.risk.totalPnlUsd
+  const ntlA = a.totalTradedNotionalUsd
+  const ntlB = b.totalTradedNotionalUsd
+  const eq = (x: number | null, y: number | null) =>
+    x !== null && y !== null && Math.abs(x - y) <= 1e-6
+  return eq(pnlA, pnlB) && eq(ntlA, ntlB)
+}
+
 export function parseResearchJsonText(rawJson: string): NormalizedResearchRun[] {
   const parsed: unknown = JSON.parse(rawJson)
-  return parseResearchPayload(parsed)
+  const runs = parseResearchPayload(parsed)
+  if (runs.length === 1 && runs[0]!.schema === 'alephtx_quant_tearsheet_v1' && !runs[0]!.evidenceSha256) {
+    runs[0]!.evidenceSha256 = sha256HexUtf8(rawJson)
+  }
+  return runs
 }
 
 export function filterByTrack(
@@ -440,36 +541,41 @@ export function filterByTrack(
 export function summarizeTrackIsolation(
   runs: readonly NormalizedResearchRun[],
 ): TrackIsolationSummary[] {
+  const deduped: NormalizedResearchRun[] = []
+  const byKey = new Map<string, number>()
+  const preferTearsheet = (prev: NormalizedResearchRun, cand: NormalizedResearchRun) =>
+    cand.schema.toLowerCase().includes('tearsheet') &&
+    !prev.schema.toLowerCase().includes('tearsheet')
+
+  for (const r of runs) {
+    const key = dedupKeyForRun(r)
+    if (key) {
+      const existingIdx = byKey.get(key)
+      if (existingIdx === undefined) {
+        byKey.set(key, deduped.length)
+        deduped.push(r)
+      } else if (preferTearsheet(deduped[existingIdx]!, r)) {
+        deduped[existingIdx] = r
+      }
+      continue
+    }
+    const fallbackIdx = deduped.findIndex((prev) => sameRunFallback(prev, r))
+    if (fallbackIdx < 0) {
+      deduped.push(r)
+    } else if (preferTearsheet(deduped[fallbackIdx]!, r)) {
+      deduped[fallbackIdx] = r
+    }
+  }
+
   const grouped = new Map<string, NormalizedResearchRun[]>()
-  for (const run of runs) {
+  for (const run of deduped) {
     const list = grouped.get(run.trackBadge.trackId)
     if (list) list.push(run)
     else grouped.set(run.trackBadge.trackId, [run])
   }
 
   const summaries: TrackIsolationSummary[] = []
-  for (const [trackId, rawList] of grouped.entries()) {
-    const bySha = new Map<string, NormalizedResearchRun>()
-    const list: NormalizedResearchRun[] = []
-    for (const r of rawList) {
-      const sha = typeof r.evidenceSha256 === 'string' ? r.evidenceSha256.trim() : ''
-      if (!sha) {
-        list.push(r)
-        continue
-      }
-      const prev = bySha.get(sha)
-      if (!prev) {
-        bySha.set(sha, r)
-        list.push(r)
-      } else if (
-        r.schema.toLowerCase().includes('tearsheet') &&
-        !prev.schema.toLowerCase().includes('tearsheet')
-      ) {
-        bySha.set(sha, r)
-        const idx = list.indexOf(prev)
-        if (idx >= 0) list[idx] = r
-      }
-    }
+  for (const [trackId, list] of grouped.entries()) {
     const first = list[0]!
     let passCount = 0
     let failOrKillCount = 0

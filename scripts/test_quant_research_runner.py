@@ -233,6 +233,9 @@ class QuantResearchRunnerTest(unittest.TestCase):
             self.assertEqual(manifest["breaker_verdict"], "SURVIVED")
             self.assertEqual(manifest["closed_loop"]["replay_subcommand"], "basis-portfolio-replay")
             self.assertTrue((out_dir / "rust_replay_raw.json").is_file())
+            ts_obj = json.loads((out_dir / "tearsheet.json").read_text(encoding="utf-8"))
+            self.assertEqual(ts_obj.get("input_sha256"), manifest.get("input_sha256"))
+            self.assertEqual(ts_obj.get("input_sha256"), manifest["artifacts"]["input"]["sha256"])
 
     def test_split_role_default_inventory_recording_and_mcum_passthrough(self) -> None:
         with TemporaryDirectory() as tmp:

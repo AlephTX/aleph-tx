@@ -3,135 +3,79 @@
 
 use serde::{Deserialize, Serialize};
 
-const SWEEP_SLOTS_PER_SIDE: usize = 60;
+const SWEEP_RING_LEN: usize = 1024;
 const ANCHOR_DEQUE_CAP: usize = 48;
 const TRACK03_MAX_WINDOW_MS: u64 = 1000;
-const SWEEP_REBASE_THRESHOLD_MS: u64 = 1_000_000_000;
 
 #[derive(Clone, Copy, Debug)]
 struct SweepSlot {
-    dt_ms: i32,
-    count: u32,
+    ts_ms: u64,
     notional_usd: f64,
+    count: u32,
 }
 
 impl SweepSlot {
     const EMPTY: Self = Self {
-        dt_ms: 0,
-        count: 0,
+        ts_ms: 0,
         notional_usd: 0.0,
+        count: 0,
     };
 }
 
 #[derive(Clone, Debug)]
 struct DirectionalSweepSide {
-    anchor_ts_ms: u64,
-    slots: [SweepSlot; SWEEP_SLOTS_PER_SIDE],
+    last_ts_ms: u64,
+    slots: Box<[SweepSlot; SWEEP_RING_LEN]>,
 }
 
 impl DirectionalSweepSide {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
-            anchor_ts_ms: 0,
-            slots: [SweepSlot::EMPTY; SWEEP_SLOTS_PER_SIDE],
+            last_ts_ms: 0,
+            slots: vec![SweepSlot::EMPTY; SWEEP_RING_LEN]
+                .into_boxed_slice()
+                .try_into()
+                .expect("SWEEP_RING_LEN matches slice length"),
         }
     }
 
     fn record(&mut self, now_ms: u64, notional_usd: f64) {
-        if self.anchor_ts_ms == 0 {
-            self.anchor_ts_ms = now_ms;
-        } else if now_ms.abs_diff(self.anchor_ts_ms) > SWEEP_REBASE_THRESHOLD_MS {
-            let old = self.anchor_ts_ms;
-            self.anchor_ts_ms = now_ms;
-            for slot in &mut self.slots {
-                if slot.count == 0 {
-                    continue;
-                }
-                let slot_ts = old.wrapping_add_signed(i64::from(slot.dt_ms));
-                if slot_ts.abs_diff(now_ms) <= TRACK03_MAX_WINDOW_MS {
-                    slot.dt_ms = (slot_ts as i128 - now_ms as i128) as i32;
-                } else {
-                    *slot = SweepSlot::EMPTY;
-                }
-            }
-        }
-
-        let dt = (now_ms as i128 - self.anchor_ts_ms as i128) as i32;
-        let mut empty_idx = None;
-        let mut max_ts = now_ms;
-        for (idx, slot) in self.slots.iter_mut().enumerate() {
-            if slot.count == 0 {
-                empty_idx.get_or_insert(idx);
-                continue;
-            }
-            if slot.dt_ms == dt {
-                slot.notional_usd += notional_usd;
-                slot.count = slot.count.saturating_add(1);
-                return;
-            }
-            let slot_ts = self.anchor_ts_ms.wrapping_add_signed(i64::from(slot.dt_ms));
-            max_ts = max_ts.max(slot_ts);
-        }
-
-        let new_slot = SweepSlot {
-            dt_ms: dt,
-            count: 1,
-            notional_usd,
-        };
-        if let Some(idx) = empty_idx {
-            self.slots[idx] = new_slot;
+        if self.last_ts_ms > TRACK03_MAX_WINDOW_MS
+            && now_ms < self.last_ts_ms - TRACK03_MAX_WINDOW_MS
+        {
             return;
         }
-
-        let cutoff = max_ts.saturating_sub(TRACK03_MAX_WINDOW_MS);
-        let mut victim_idx = 0;
-        let mut victim_notional = f64::INFINITY;
-        for (idx, slot) in self.slots.iter().enumerate() {
-            let slot_ts = self.anchor_ts_ms.wrapping_add_signed(i64::from(slot.dt_ms));
-            if slot_ts < cutoff {
-                self.slots[idx] = new_slot;
-                return;
-            }
-            if slot.notional_usd < victim_notional {
-                victim_notional = slot.notional_usd;
-                victim_idx = idx;
-            }
+        let idx = (now_ms as usize) & (SWEEP_RING_LEN - 1);
+        let slot = &mut self.slots[idx];
+        if slot.ts_ms == now_ms {
+            slot.notional_usd += notional_usd;
+            slot.count = slot.count.saturating_add(1);
+        } else {
+            *slot = SweepSlot {
+                ts_ms: now_ms,
+                notional_usd,
+                count: 1,
+            };
         }
-
-        // All 60 slots are active inside 1000ms: merge smallest into nearest neighbor,
-        // conserving all notional and count while preserving the larger slot's timestamp.
-        let victim = self.slots[victim_idx];
-        let mut partner_idx = usize::from(victim_idx == 0);
-        let mut best_dist = u32::MAX;
-        for (idx, slot) in self.slots.iter().enumerate() {
-            if idx == victim_idx {
-                continue;
-            }
-            let dist = slot.dt_ms.abs_diff(victim.dt_ms);
-            if dist < best_dist {
-                best_dist = dist;
-                partner_idx = idx;
-            }
-        }
-        let partner = &mut self.slots[partner_idx];
-        partner.notional_usd += victim.notional_usd;
-        partner.count = partner.count.saturating_add(victim.count);
-        self.slots[victim_idx] = new_slot;
+        self.last_ts_ms = self.last_ts_ms.max(now_ms);
     }
 
     fn burst_stats(&self, now_ms: u64, window_ms: u64) -> (f64, u32) {
-        if now_ms == 0 || self.anchor_ts_ms == 0 {
+        if now_ms == 0 || self.last_ts_ms == 0 {
             return (0.0, 0);
         }
         let eff_win = window_ms.min(TRACK03_MAX_WINDOW_MS);
+        let earliest = now_ms.saturating_sub(eff_win).max(1);
+        if self.last_ts_ms < earliest {
+            return (0.0, 0);
+        }
+        let start = earliest.max(self.last_ts_ms.saturating_sub(TRACK03_MAX_WINDOW_MS));
+        let end = now_ms.min(self.last_ts_ms);
         let mut notional = 0.0_f64;
         let mut count = 0_u32;
-        for slot in &self.slots {
-            if slot.count == 0 {
-                continue;
-            }
-            let ts = self.anchor_ts_ms.wrapping_add_signed(i64::from(slot.dt_ms));
-            if ts > 0 && ts <= now_ms && now_ms - ts <= eff_win {
+        for ts in start..=end {
+            let slot = self.slots[(ts as usize) & (SWEEP_RING_LEN - 1)];
+            if slot.ts_ms == ts && slot.count > 0 {
                 notional += slot.notional_usd;
                 count = count.saturating_add(slot.count);
             }
@@ -140,8 +84,8 @@ impl DirectionalSweepSide {
     }
 }
 
-/// Fixed-capacity zero-allocation L1-resident (`<= 2 KiB`) directional aggressive print
-/// burst tracker supporting exact millisecond lookback up to `1000ms` without bucket aliasing.
+/// Fixed-capacity exact 1ms lookback (`<= 1000ms`) directional aggressive print burst tracker
+/// with zero hot-path allocations and zero slot merging across millisecond boundaries.
 #[derive(Clone, Debug)]
 pub struct DirectionalSweepTracker {
     buy: DirectionalSweepSide,
@@ -155,9 +99,9 @@ impl Default for DirectionalSweepTracker {
 }
 
 impl DirectionalSweepTracker {
-    /// Construct an empty zero-allocation directional sweep tracker.
+    /// Construct an empty exact 1ms directional sweep tracker.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             buy: DirectionalSweepSide::new(),
             sell: DirectionalSweepSide::new(),

@@ -167,4 +167,52 @@ describe('research TearSheet & Breaker strict parser', () => {
     expect(summary.totalPnlUsd).toBeCloseTo(15.0, 6)
     expect(summary.totalTradedNotionalUsd).toBeCloseTo(50000, 6)
   })
+
+  it('deduplicates tearsheet.json without evidence_sha256 against manifest using text SHA-256 and input_sha256/structural fallback', async () => {
+    const tearsheetObj = {
+      schema: 'alephtx_quant_tearsheet_v1',
+      track_badge: { track_id: 'track03', label: 'Track 03', policy: null, tone: 'ok' },
+      selected_arm: 'core3_hs2',
+      window_count: 5,
+      input_sha256: 'abc_input_hash',
+      risk: { total_pnl_usd: 17.806 },
+      cost_breakeven: { total_traded_notional_usd: 799134.52, breakeven_extra_bps: 0.2228 },
+      breaker: { verdict: 'BREAKER_KILLED', killed_attacks: ['attack_4'], not_evaluated_attacks: [], counterexamples: [], attacks: {} },
+    }
+    const rawTearsheet = JSON.stringify(tearsheetObj, null, 2) + '\n'
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(rawTearsheet))
+    const realEvidenceSha = Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('')
+    const manifestObj = {
+      schema: 'alephtx_quant_research_run_v1',
+      strategy_family: 'track03_core3',
+      track: 'track03',
+      arm: 'core3_hs2',
+      breaker_verdict: 'BREAKER_KILLED',
+      evidence_sha256: realEvidenceSha,
+      input_sha256: 'abc_input_hash',
+      summary: {
+        window_count: 5,
+        total_pnl_usd: 17.806,
+        total_traded_notional_usd: 799134.52,
+      },
+    }
+
+    const [tsFromText] = parseResearchJsonText(rawTearsheet)
+    const [mfRun] = parseResearchPayload(manifestObj)
+    expect(tsFromText?.evidenceSha256).toBe(realEvidenceSha)
+    const summaryText = summarizeTrackIsolation([mfRun!, tsFromText!])
+    expect(summaryText).toHaveLength(1)
+    expect(summaryText[0]!.runCount).toBe(1)
+    expect(summaryText[0]!.totalPnlUsd).toBeCloseTo(17.806, 6)
+
+    const { input_sha256: _dropIn, ...tsNoHashes } = tearsheetObj
+    const { evidence_sha256: _dropEv, input_sha256: _dropMIn, ...mfNoHashes } = manifestObj
+    const parsedNoHashes = parseResearchPayload([mfNoHashes, tsNoHashes])
+    const summaryFallback = summarizeTrackIsolation(parsedNoHashes)
+    expect(summaryFallback).toHaveLength(1)
+    expect(summaryFallback[0]!.runCount).toBe(1)
+    expect(summaryFallback[0]!.totalPnlUsd).toBeCloseTo(17.806, 6)
+  })
 })

@@ -232,6 +232,30 @@ pub fn build_and_reserve_intent<C: Clock>(
     )
 }
 
+/// Dispatch a consuming [`JournaledIntent`] through an async venue submit future and return
+/// the armed [`DispatchedOrder`] alongside the raw transport outcome without auto-releasing the
+/// ledger guard on error, allowing callers to retain reservations across uncertain responses.
+pub async fn dispatch_journaled_with_transport_outcome_async<C, T, E, Fut>(
+    intent: JournaledIntent,
+    gateway: Option<&LiveVenueGateway<C>>,
+    trace: &mut LatencyTrace,
+    clock: &C,
+    submit_fut: Fut,
+) -> (DispatchedOrder, std::result::Result<T, E>)
+where
+    C: Clock + 'static,
+    Fut: Future<Output = std::result::Result<T, E>>,
+{
+    let res = submit_fut.await;
+    if res.is_ok() {
+        trace.set_venue_ack(clock.now_monotonic_ns());
+        if let Some(gw) = gateway {
+            gw.record_stage_trace(trace);
+        }
+    }
+    (intent.into_dispatched(clock.now_monotonic_ns()), res)
+}
+
 /// Dispatch a consuming [`JournaledIntent`] through an async venue submit future, recording stage
 /// latency on `gateway` and guaranteeing RAII [`ReleaseGuard`] rollback via [`CancelledOrRejected`]
 /// on any transport failure, rejection, or cancellation.
@@ -444,6 +468,54 @@ mod tests {
         )
         .await;
         assert!(timed_out.is_err());
+        assert_eq!(ledger.reserved_lots(), SizeLots::ZERO);
+
+        // Uncertain outcome dispatch keeps reservation armed on Err until caller explicitly releases.
+        let reserved3 = build_and_reserve_intent(
+            TypestateDraftParams {
+                client_id: "cid-uncertain".into(),
+                venue_id: VenueId::ARCUS,
+                market_id: VenueMarketId(1),
+                side: OmsSide::Buy,
+                time_in_force: OmsTimeInForce::Alo,
+                reduce_only: false,
+                price_ticks: PriceTicks::new(10_000),
+                lots: SizeLots::new(40),
+                tick_size: Decimal::new(1, 2),
+                lot_size: Decimal::new(1, 2),
+                slippage_bps: Bps::ZERO,
+                intent_kind: ExecutionIntentKind::RiskIncreasingEntry,
+                projected_exposure_usd: 40.0,
+                daily_loss_breached: false,
+                dms_valid: true,
+                rate_budget_allowed: true,
+                trace: LatencyTrace::new(),
+            },
+            &mut risk,
+            &ledger,
+            &clock,
+        )
+        .unwrap();
+        let journaled3 = reserved3
+            .journal_with_kind(
+                &mut journal,
+                "arcus",
+                aleph_domain::JournalNs(4),
+                Some("test"),
+            )
+            .unwrap();
+        let mut trace3 = LatencyTrace::new();
+        let (disp_uncertain, outcome) = dispatch_journaled_with_transport_outcome_async(
+            journaled3,
+            None::<&LiveVenueGateway<VirtualClock>>,
+            &mut trace3,
+            &clock,
+            async { Err::<(), anyhow::Error>(anyhow::anyhow!("timeout ambiguous")) },
+        )
+        .await;
+        assert!(outcome.is_err());
+        assert_eq!(ledger.reserved_lots(), SizeLots::new(40));
+        let _ = disp_uncertain.release_terminal("reconciled_terminal");
         assert_eq!(ledger.reserved_lots(), SizeLots::ZERO);
 
         drop(journal);

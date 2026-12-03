@@ -291,14 +291,26 @@ def run_blind_eval_gateway(
                     raise ValueError(
                         f"track01_track02_shadow prereg manifest missing non-empty {k_name!r}"
                     )
+            track_aliases = {
+                "1": "1",
+                "track01": "1",
+                "2": "2",
+                "track02": "2",
+                "3": "3",
+                "track03": "3",
+            }
+            norm_track = track_aliases.get(str(t_track).strip().lower())
+            if norm_track is None:
+                raise ValueError(
+                    f"track01_track02_shadow prereg manifest has invalid track {t_track!r}"
+                )
             cmd = [
                 *base_cmd,
                 "--track",
-                str(t_track).strip(),
+                norm_track,
                 "--config",
                 str(t_cfg).strip(),
                 "--replay",
-                "--tape",
                 str(t_tape).strip(),
             ]
         else:

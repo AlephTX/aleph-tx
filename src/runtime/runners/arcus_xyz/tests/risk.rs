@@ -455,3 +455,73 @@ fn manual_unlock_cli_parses_and_clears_sticky_halt_across_restart() {
 
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn release_on_verified_terminal_retains_lots_when_verification_fails() {
+    use super::super::live_reconcile::release_on_verified_terminal;
+    use crate::execution::{ExecutionJournal, PreTradeRiskPipeline};
+    use crate::runtime::live_dispatch::{TypestateDraftParams, build_and_reserve_intent};
+    use aleph_domain::{
+        Bps, JournalNs, LatencyTrace, MonotonicNs, PriceTicks, SizeLots, VenueId, VenueMarketId,
+        VirtualClock,
+    };
+    use aleph_exec::{ExecutionIntentKind, ExposureReservationLedger, OmsSide, OmsTimeInForce};
+    use std::sync::Arc;
+
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir_all(&root).unwrap();
+    let clock = VirtualClock::new(1_700_000_000_000);
+    let mut journal = ExecutionJournal::open_and_check_restart(&root.join("j.ndjson")).unwrap();
+    let ledger = Arc::new(ExposureReservationLedger::new(SizeLots::new(1_000)));
+    let mut risk = PreTradeRiskPipeline::new(1_000.0).unwrap();
+
+    let mk_dispatched =
+        |cid: &str, ns: u64, journal: &mut ExecutionJournal, risk: &mut PreTradeRiskPipeline| {
+            let res = build_and_reserve_intent(
+                TypestateDraftParams {
+                    client_id: cid.into(),
+                    venue_id: VenueId::ARCUS,
+                    market_id: VenueMarketId(1),
+                    side: OmsSide::Buy,
+                    time_in_force: OmsTimeInForce::Ioc,
+                    reduce_only: false,
+                    price_ticks: PriceTicks::new(10_000),
+                    lots: SizeLots::new(50),
+                    tick_size: Decimal::new(1, 2),
+                    lot_size: Decimal::new(1, 2),
+                    slippage_bps: Bps::ZERO,
+                    intent_kind: ExecutionIntentKind::RiskIncreasingEntry,
+                    projected_exposure_usd: 50.0,
+                    daily_loss_breached: false,
+                    dms_valid: true,
+                    rate_budget_allowed: true,
+                    trace: LatencyTrace::new(),
+                },
+                risk,
+                &ledger,
+                &clock,
+            )
+            .unwrap();
+            let j = res
+                .journal_with_kind(journal, "arcus", JournalNs(ns), Some("seq"))
+                .unwrap();
+            j.into_dispatched(MonotonicNs(ns))
+        };
+
+    let d1 = mk_dispatched("seq-fail", 1, &mut journal, &mut risk);
+    assert_eq!(ledger.reserved_lots(), SizeLots::new(50));
+    let err_res: anyhow::Result<()> = Err(anyhow::anyhow!("non-terminal lookup"));
+    assert!(release_on_verified_terminal(d1, err_res, "seq_arc_leg1_terminal").is_err());
+    assert_eq!(
+        ledger.reserved_lots(),
+        SizeLots::new(50),
+        "failed verification must retain lots fail-closed"
+    );
+
+    let d2 = mk_dispatched("seq-ok", 2, &mut journal, &mut risk);
+    assert_eq!(ledger.reserved_lots(), SizeLots::new(100));
+    release_on_verified_terminal(d2, Ok(()), "seq_arc_leg1_terminal").unwrap();
+    assert_eq!(ledger.reserved_lots(), SizeLots::new(50));
+
+    let _ = fs::remove_dir_all(root);
+}

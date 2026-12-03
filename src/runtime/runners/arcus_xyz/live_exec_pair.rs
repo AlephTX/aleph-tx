@@ -7,7 +7,8 @@ use super::live_exec::{
     reserve_and_journal_xyz_intent,
 };
 use super::live_reconcile::{
-    FinalizeIntentParams, LiveMutableState, LiveStaticCtx, finalize_reconciled_intent, prepare_pair,
+    FinalizeIntentParams, LiveMutableState, LiveStaticCtx, finalize_reconciled_intent,
+    prepare_pair, release_on_verified_terminal,
 };
 use super::live_shutdown::halt_canary_on_budget;
 use super::risk::{PersistentHaltGate, persist_mtm_stop};
@@ -221,7 +222,6 @@ pub(crate) async fn execute_concurrent_pair(
         Ok(pair) => pair,
         Err((_cancelled, never)) => match never {},
     };
-    let _ = dispatched.release_terminal("concurrent_pair_terminal");
     let ack_mono = ctx.clock.now_monotonic_ns();
     let exec_ms = ack_mono.0.saturating_sub(exec_started_ns) as f64 / 1_000_000.0;
     let arc_submit = classify_arcus_submit(&arc_res, &m.arc_cid);
@@ -269,19 +269,23 @@ pub(crate) async fn execute_concurrent_pair(
             exec_ms,
         },
     );
-    let finalized = finalize_reconciled_intent(
-        ctx,
-        state,
-        FinalizeIntentParams {
-            lease_ok: m.lease_ok,
-            kind: m.kind,
-            intent_id: m.intent_id.clone(),
-            arc_ctx: Some((&arc_intent, &arc_submit)),
-            hl_ctx: Some((&hl_intent, &hl_submit)),
-            exec_ms,
-        },
-    )
-    .await?;
+    let finalized = release_on_verified_terminal(
+        dispatched,
+        finalize_reconciled_intent(
+            ctx,
+            state,
+            FinalizeIntentParams {
+                lease_ok: m.lease_ok,
+                kind: m.kind,
+                intent_id: m.intent_id.clone(),
+                arc_ctx: Some((&arc_intent, &arc_submit)),
+                hl_ctx: Some((&hl_intent, &hl_submit)),
+                exec_ms,
+            },
+        )
+        .await,
+        "concurrent_pair_terminal",
+    )?;
     let (l1_sig, l2_sig, l1_q, l1_px, l2_q, l2_px, l1_fee, l2_fee) = match m.leg_plan.first_leg {
         BasisVenue::Arcus => (
             m.arc_touch,

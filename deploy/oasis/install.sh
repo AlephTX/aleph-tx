@@ -193,6 +193,8 @@ if [[ "$observed_id" != "$release" ]]; then
 fi
 
 run_priv rm -f "$dest/.staging"
+printf '%s\n' "$release" | run_priv tee "$dest/.verified.tmp" >/dev/null
+run_priv mv -f "$dest/.verified.tmp" "$dest/.verified"
 if [[ -n "$prev_release" && "$prev_release" != "$dest" ]]; then
   printf '%s\n' "$(basename "$prev_release")" | run_priv tee "$root/.previous_verified_release.tmp" >/dev/null
   run_priv mv -f "$root/.previous_verified_release.tmp" "$root/.previous_verified_release"

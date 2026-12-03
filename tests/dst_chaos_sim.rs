@@ -62,6 +62,20 @@ fn assert_report_invariants(report: &DstReport) {
         report.seed
     );
     assert_eq!(report.state_hash.len(), 16);
+    let fc = &report.fault_counts;
+    assert_eq!(
+        report.faults_injected,
+        fc.ws_reordered
+            + fc.ws_dropped
+            + fc.ws_disconnects
+            + fc.http_429_bursts
+            + fc.http_502_rejects
+            + fc.uncertain_timeouts
+            + fc.partial_fills
+            + fc.cancel_fill_races
+            + fc.crashes_injected,
+        "faults_injected must include all fault classes including uncertain_timeouts"
+    );
 }
 
 #[test]

@@ -1332,7 +1332,9 @@ class ExpandOnlyMigrationAndDeployTest(unittest.TestCase):
             (rel1 / "systemd").mkdir(parents=True)
             (rel2 / "systemd").mkdir(parents=True)
             (rel1 / "systemd" / "aleph-tx-monitor.service").write_text("[Unit]\n", encoding="utf-8")
+            (rel1 / ".verified").write_text("20261201-aaaaaaaaaaaa\n", encoding="utf-8")
             (rel2 / "systemd" / "aleph-tx-monitor.service").write_text("[Unit]\n", encoding="utf-8")
+            (rel2 / ".verified").write_text("20261202-bbbbbbbbbbbb\n", encoding="utf-8")
             (oasis_root / "current").symlink_to(rel2)
 
             rollback_script = Path(__file__).with_name("rollback.sh")

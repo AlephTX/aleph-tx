@@ -752,14 +752,35 @@ class SealedEvalGatewayTests(unittest.TestCase):
                 [
                     "/opt/aleph-tx/current/bin/track01_track02_shadow",
                     "--track",
-                    "track03",
+                    "3",
                     "--config",
                     "/tmp/c.toml",
                     "--replay",
-                    "--tape",
                     "/tmp/t.jsonl",
                 ],
             )
+
+            bad_shadow = prereg_dir / "shadow_bad_track.json"
+            bad_shadow.write_text(
+                json.dumps({
+                    "track": "track99",
+                    "config_path": "/tmp/c.toml",
+                    "tape_path": "/tmp/t.jsonl",
+                    "min_m_cum_trials": 42,
+                }),
+                encoding="utf-8",
+            )
+            bad_shadow.chmod(0o644)
+            with self.assertRaises(ValueError):
+                run_blind_eval_gateway(
+                    prereg_manifest=Path("shadow_bad_track.json"),
+                    expected_manifest_sha256=hashlib.sha256(bad_shadow.read_bytes()).hexdigest(),
+                    evaluator="track01_track02_shadow",
+                    ledger_path=ledger,
+                    runs_root=runs_root,
+                    release_json_path=release_json,
+                    prereg_dir=prereg_dir,
+                )
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ use super::live_exec_pair::{PairOrderMeta, execute_concurrent_pair};
 use super::live_exec_seq::{execute_sequential_arcus_first, execute_sequential_hl_first};
 use super::live_reconcile::{
     FinalizeIntentParams, LiveMutableState, LiveStaticCtx, MAX_CONSECUTIVE_RESIDUAL_REJECTS,
-    finalize_reconciled_intent,
+    finalize_reconciled_intent, release_on_verified_terminal,
 };
 use super::live_shutdown::{emit_basis_snapshot, halt_canary_on_budget, handle_canary_shutdown};
 use super::venues::{AdmitJournalCtx, BudgetVenue, Valuation};
@@ -432,7 +432,6 @@ pub(crate) async fn execute_emergency_reduce_arcus(
         Ok(pair) => pair,
         Err((_cancelled, never)) => match never {},
     };
-    let _ = dispatched.release_terminal("residual_arcus_terminal");
     let ack_mono = ctx.clock.now_monotonic_ns();
     let exec_ms = ack_mono.0.saturating_sub(exec_started_ns) as f64 / 1_000_000.0;
     let arc_submit = classify_arcus_submit(&arc_res, &arc_cid);
@@ -453,19 +452,23 @@ pub(crate) async fn execute_emergency_reduce_arcus(
         },
         &mut state.order_budget,
     );
-    let _ = finalize_reconciled_intent(
-        ctx,
-        state,
-        FinalizeIntentParams {
-            lease_ok: spec.lease_ok,
-            kind: "residual_arcus_reduce",
-            intent_id,
-            arc_ctx: Some((&arc_intent, &arc_submit)),
-            hl_ctx: None,
-            exec_ms,
-        },
-    )
-    .await?;
+    let _ = release_on_verified_terminal(
+        dispatched,
+        finalize_reconciled_intent(
+            ctx,
+            state,
+            FinalizeIntentParams {
+                lease_ok: spec.lease_ok,
+                kind: "residual_arcus_reduce",
+                intent_id,
+                arc_ctx: Some((&arc_intent, &arc_submit)),
+                hl_ctx: None,
+                exec_ms,
+            },
+        )
+        .await,
+        "residual_arcus_terminal",
+    )?;
     state.cached_account = None;
     state.last_snapshot_mono_ns = Some(ctx.clock.now_monotonic_ns().0);
     if arc_halted {
@@ -607,7 +610,6 @@ pub(crate) async fn execute_hedge_residual_xyz(
         Ok(pair) => pair,
         Err((_cancelled, never)) => match never {},
     };
-    let _ = dispatched.release_terminal("residual_hl_terminal");
     let ack_mono = ctx.clock.now_monotonic_ns();
     let exec_ms = ack_mono.0.saturating_sub(exec_started_ns) as f64 / 1_000_000.0;
     let hl_submit = classify_hl_submit(&hl_submit_res, q);
@@ -646,19 +648,23 @@ pub(crate) async fn execute_hedge_residual_xyz(
             })
         );
     }
-    let finalized = finalize_reconciled_intent(
-        ctx,
-        state,
-        FinalizeIntentParams {
-            lease_ok: spec.lease_ok,
-            kind: "residual_hedge",
-            intent_id,
-            arc_ctx: None,
-            hl_ctx: Some((&hl_intent, &hl_submit)),
-            exec_ms,
-        },
-    )
-    .await?;
+    let finalized = release_on_verified_terminal(
+        dispatched,
+        finalize_reconciled_intent(
+            ctx,
+            state,
+            FinalizeIntentParams {
+                lease_ok: spec.lease_ok,
+                kind: "residual_hedge",
+                intent_id,
+                arc_ctx: None,
+                hl_ctx: Some((&hl_intent, &hl_submit)),
+                exec_ms,
+            },
+        )
+        .await,
+        "residual_hl_terminal",
+    )?;
     state.cached_account = None;
     if hl_halted {
         return Err(halt_canary_on_budget(

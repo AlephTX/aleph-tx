@@ -240,6 +240,7 @@ else:
             good_dir = p["opt_root"] / "releases" / good_rel
             (good_dir / "systemd").mkdir(parents=True)
             (good_dir / "systemd" / "aleph-tx-monitor.service").write_text("# good\n", encoding="utf-8")
+            (good_dir / ".verified").write_text(good_rel + "\n", encoding="utf-8")
             (good_dir / "release.json").write_text(json.dumps({"id": good_rel}) + "\n", encoding="utf-8")
             (p["opt_root"] / "current").symlink_to(good_dir)
 
@@ -301,6 +302,38 @@ else:
             self.assertEqual(rb_dry.returncode, 0, msg=rb_dry.stderr)
             self.assertIn(f"target={good_dir}", rb_dry.stdout)
             self.assertNotIn("20261204-dddddddddddd", rb_dry.stdout)
+
+            # Removing .previous_verified_release and creating an unverified dir (even without .staging)
+            # must still select the .verified good_dir and ignore unverified releases.
+            prev_ptr = p["opt_root"] / ".previous_verified_release"
+            if prev_ptr.exists():
+                prev_ptr.unlink()
+            unverified = p["opt_root"] / "releases" / "20261205-eeeeeeeeeeee"
+            (unverified / "systemd").mkdir(parents=True)
+            (unverified / "systemd" / "aleph-tx-monitor.service").write_text("# unverified\n", encoding="utf-8")
+            rb_fallback = subprocess.run(
+                ["bash", str(p["repo"] / "deploy" / "oasis" / "rollback.sh"), "--dry-run"],
+                cwd=str(p["repo"]),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rb_fallback.returncode, 0, msg=rb_fallback.stderr)
+            self.assertIn(f"target={good_dir}", rb_fallback.stdout)
+            self.assertNotIn("20261205-eeeeeeeeeeee", rb_fallback.stdout)
+
+            # And if good_dir loses .verified too, no-arg rollback must fail closed.
+            (good_dir / ".verified").unlink()
+            rb_fail = subprocess.run(
+                ["bash", str(p["repo"] / "deploy" / "oasis" / "rollback.sh"), "--dry-run"],
+                cwd=str(p["repo"]),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(rb_fail.returncode, 0)
 
 
 if __name__ == "__main__":
