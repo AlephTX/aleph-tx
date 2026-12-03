@@ -191,7 +191,10 @@ pub(super) struct PortfolioGateContext<'a> {
     pub(super) sym_off_hours: &'a [bool],
     pub(super) sym_imrs: &'a [f64],
     pub(super) total_capital_usd: f64,
-    pub(super) allocator_state: &'a Option<(EdgePerQuotaConfig, Vec<Option<BasisReplayFrame>>)>,
+    pub(super) allocator_state: &'a Option<(
+        EdgePerQuotaConfig,
+        Vec<Option<(NormalizedLegBook, NormalizedLegBook)>>,
+    )>,
     pub(super) allocator_blocked_entries: &'a Cell<u64>,
 }
 
@@ -234,10 +237,10 @@ pub(super) fn evaluate_portfolio_entry_gate(
         let opps: Vec<PairOpportunity> = (0..n)
             .filter(|&i| {
                 i == ctx.sym_idx
-                    || observed_frames[i].as_ref().is_some_and(|previous| {
+                    || observed_frames[i].as_ref().is_some_and(|(vp, vh)| {
                         ctx.configs[i]
                             .core
-                            .book_problem(ctx.frame.now_ms, &previous.primary, &previous.hedge)
+                            .book_problem(ctx.frame.now_ms, vp, vh)
                             .is_none()
                     })
             })
@@ -366,36 +369,6 @@ pub(super) fn finalize_portfolio_report(
     }
 }
 
-pub(super) fn build_same_kernel_budgets(
-    cfg: &BasisReplayConfig,
-    shared_hedge_budget: Option<SharedBudgetHandle>,
-) -> Result<(Option<SharedBudgetHandle>, Option<SharedBudgetHandle>)> {
-    let primary_cfg = cfg.execution_latency.primary_order_budget.or_else(|| {
-        cfg.execution_latency
-            .order_budget
-            .map(ReplayLegBudgetConfig::SlidingWindow)
-    });
-    let primary_budget = primary_cfg
-        .map(|c| ReplayLegBudget::from_config(c).map(|b| Rc::new(RefCell::new(b))))
-        .transpose()?;
-    let hedge_budget = if let Some(shared) = shared_hedge_budget {
-        Some(shared)
-    } else {
-        let hedge_cfg = cfg.execution_latency.hedge_order_budget.or_else(|| {
-            cfg.execution_latency
-                .order_budget
-                .map(ReplayLegBudgetConfig::SlidingWindow)
-        });
-        match hedge_cfg {
-            Some(c @ ReplayLegBudgetConfig::SlidingWindow(_)) => {
-                Some(Rc::new(RefCell::new(ReplayLegBudget::from_config(c)?)))
-            }
-            Some(ReplayLegBudgetConfig::LighterStandard(_)) | None => None,
-        }
-    };
-    Ok((primary_budget, hedge_budget))
-}
-
 impl<'a> same_kernel::SameKernelSession<'a> {
     fn budget_for_leg(&self, leg: SequentialLeg) -> Option<&SharedBudgetHandle> {
         match leg {
@@ -408,9 +381,14 @@ impl<'a> same_kernel::SameKernelSession<'a> {
         record_replay_leg_dispatch(self.budget_for_leg(leg), now_ms);
     }
 
-    pub(super) fn record_missed_cancel(&mut self, now_ms: u64, order: &SameKernelPendingOrder) {
+    pub(super) fn record_missed_cancel(
+        &mut self,
+        now_ms: u64,
+        order: &SameKernelPendingOrder,
+        unfilled_qty: Decimal,
+    ) {
         let cancel_delay = self.cfg.execution_latency.cancel_delay_ms;
-        if cancel_delay == 0 || order.qty <= Decimal::ZERO {
+        if cancel_delay == 0 || unfilled_qty <= Decimal::ZERO {
             return;
         }
         record_replay_leg_cancel(self.budget_for_leg(order.leg), now_ms);
@@ -429,7 +407,7 @@ impl<'a> same_kernel::SameKernelSession<'a> {
             ack_ms: now_ms.saturating_add(cancel_delay),
             active_from_ms: order.exec_at_ms,
             is_buy: order.is_buy,
-            qty: order.qty,
+            qty: unfilled_qty,
             limit_price: order.limit_price,
             reduce_only: order.reduce_only,
             was_entry,
@@ -586,7 +564,7 @@ impl<'a> same_kernel::SameKernelSession<'a> {
             orphan_unwind_fills: self.st.orphan_unwind_fills,
             orphan_unwind_pnl_usd: self.st.orphan_unwind_pnl_usd,
             orphan_max_hold_ms: self.st.orphan_max_hold_ms,
-            cancel_in_flight_toxic_fills: 0,
+            cancel_in_flight_toxic_fills: self.st.cancel_in_flight_toxic_fills,
             residual_reserve_blocked_entries: self.engine.counters.residual_reserve_blocked_entries,
             drain_flatten_fills: self.st.drain_flatten_fills,
             toxicity_blocked_entries: self.engine.counters.toxicity_blocked_entries,
@@ -651,7 +629,7 @@ pub(super) fn run_same_kernel_portfolio_with_streams(
     let mut sym_off_hours: Vec<bool> = vec![false; n];
     let mut allocator_state = manifest
         .track02_allocator
-        .map(|cfg| (cfg, vec![None::<BasisReplayFrame>; n]));
+        .map(|cfg| (cfg, vec![None::<(NormalizedLegBook, NormalizedLegBook)>; n]));
     let sym_imrs: Vec<f64> = manifest
         .entries
         .iter()
@@ -664,16 +642,22 @@ pub(super) fn run_same_kernel_portfolio_with_streams(
         let frame = current_frames[sym_idx]
             .take()
             .expect("heap entry implies frame present");
-        let pa = frame.primary.ask_px.to_f64().unwrap_or(0.0);
-        let pb = frame.primary.bid_px.to_f64().unwrap_or(0.0);
-        let ha = frame.hedge.ask_px.to_f64().unwrap_or(0.0);
-        let hb = frame.hedge.bid_px.to_f64().unwrap_or(0.0);
-        if pa > 0.0 && ha > 0.0 {
-            let fee =
-                effective_core_with_roundtrip_fee_gate(&configs[sym_idx]).total_roundtrip_fee_bps();
-            sym_edges_bps[sym_idx] = ((hb / pa - 1.0).max(pb / ha - 1.0) * 1e4 - fee).max(0.0);
+        sym_off_hours[sym_idx] =
+            same_kernel_helpers::session_is_off_hours_at(&configs[sym_idx], frame.now_ms);
+        if let Some((_, observed_books)) = &mut allocator_state {
+            for (i, sess) in sessions.iter_mut().enumerate() {
+                if i == sym_idx {
+                    continue;
+                }
+                sym_off_hours[i] =
+                    same_kernel_helpers::session_is_off_hours_at(&configs[i], frame.now_ms);
+                if let Some((vp, vh)) = sess.delayed_books_at(frame.now_ms) {
+                    sym_edges_bps[i] =
+                        same_kernel_helpers::compute_visible_pair_edge_bps(&configs[i], &vp, &vh);
+                    observed_books[i] = Some((vp, vh));
+                }
+            }
         }
-        sym_off_hours[sym_idx] = session_regime_at(frame.now_ms) != SessionRegime::UsRth;
 
         for (b_idx, burst) in manifest.synthetic_rate_limit_bursts.iter().enumerate() {
             if !fired_manifest_bursts[b_idx] && frame.now_ms >= burst.trigger_at_ms {
@@ -755,8 +739,13 @@ pub(super) fn run_same_kernel_portfolio_with_streams(
         max_portfolio_drawdown_usd =
             max_portfolio_drawdown_usd.max(peak_portfolio_equity_delta - portfolio_equity_delta);
 
-        if let Some((_, observed_frames)) = &mut allocator_state {
-            observed_frames[sym_idx] = Some(frame);
+        if let Some((_, observed_books)) = &mut allocator_state {
+            let vis = sessions[sym_idx].delayed_books_at(frame.now_ms);
+            if let Some((ref vp, ref vh)) = vis {
+                sym_edges_bps[sym_idx] =
+                    same_kernel_helpers::compute_visible_pair_edge_bps(&configs[sym_idx], vp, vh);
+            }
+            observed_books[sym_idx] = vis;
         }
         if let Some(next_f) = streams[sym_idx].next_frame()? {
             heap.push(Reverse((next_f.now_ms, sym_idx)));

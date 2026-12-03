@@ -235,6 +235,8 @@ pub struct SessionBandParams {
     pub exit_bp: f64,
     pub max_entry_bp: f64,
     pub slippage_bps: f64,
+    #[serde(default)]
+    pub persist_ms: Option<u64>,
 }
 
 impl Default for SessionBandParams {
@@ -244,6 +246,7 @@ impl Default for SessionBandParams {
             exit_bp: 0.0,
             max_entry_bp: 35.0,
             slippage_bps: 8.0,
+            persist_ms: None,
         }
     }
 }
@@ -284,12 +287,14 @@ impl Default for SessionBandsConfig {
                 exit_bp: 0.0,
                 max_entry_bp: 30.0,
                 slippage_bps: 8.0,
+                persist_ms: None,
             },
             non_rth: SessionBandParams {
                 entry_bp: 8.0,
                 exit_bp: 0.5,
                 max_entry_bp: 40.0,
                 slippage_bps: 10.0,
+                persist_ms: None,
             },
         }
     }
@@ -406,6 +411,8 @@ pub struct LighterBudgetConfig {
     pub max_consecutive_rate_limits_before_halt: u32,
     /// Optional directory for cross-process [`SharedQuotaBacking`] ledgers (`rest`, `create`, `cancel`, `modify`).
     pub shared_quota_dir: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub enforced: bool,
 }
 
 impl Default for LighterBudgetConfig {
@@ -416,6 +423,7 @@ impl Default for LighterBudgetConfig {
             cooldown_ms_on_rate_limit: LighterStandardBudget::MIN_COOLDOWN_MS,
             max_consecutive_rate_limits_before_halt: 3,
             shared_quota_dir: None,
+            enforced: true,
         }
     }
 }
@@ -456,6 +464,8 @@ pub struct EntropyBudgetConfig {
     pub ip_cooldown_ms: u64,
     pub ip_max_consecutive_rate_limits: u32,
     pub shared_quota_path: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub enforced: bool,
 }
 
 impl Default for EntropyBudgetConfig {
@@ -467,6 +477,7 @@ impl Default for EntropyBudgetConfig {
             ip_cooldown_ms: 10_000,
             ip_max_consecutive_rate_limits: 5,
             shared_quota_path: None,
+            enforced: true,
         }
     }
 }
@@ -884,14 +895,14 @@ impl EntropyLighterConfig {
                     exit_bp: self.session_bands.us_rth.exit_bp,
                     max_entry_bp: self.session_bands.us_rth.max_entry_bp,
                     slippage_bps: self.session_bands.us_rth.slippage_bps,
-                    persist_ms: None,
+                    persist_ms: self.session_bands.us_rth.persist_ms,
                 },
                 non_rth: BasisSessionBandParams {
                     entry_bp: self.session_bands.non_rth.entry_bp,
                     exit_bp: self.session_bands.non_rth.exit_bp,
                     max_entry_bp: self.session_bands.non_rth.max_entry_bp,
                     slippage_bps: self.session_bands.non_rth.slippage_bps,
-                    persist_ms: None,
+                    persist_ms: self.session_bands.non_rth.persist_ms,
                 },
             }),
             toxicity_guard: self.toxicity_guard,
@@ -899,6 +910,13 @@ impl EntropyLighterConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_min_order_notional(DEFAULT_HL_MIN_ORDER_NOTIONAL_USD)
+    }
+
+    pub(crate) fn validate_with_min_order_notional(
+        &self,
+        min_order_notional_usd: f64,
+    ) -> Result<()> {
         ensure!(
             matches!(self.network.as_str(), "mainnet" | "testnet"),
             "network must be mainnet or testnet"
@@ -957,14 +975,14 @@ impl EntropyLighterConfig {
         ensure!(
             self.clip_usd.is_finite()
                 && self.max_notional_usd.is_finite()
-                && self.clip_usd >= DEFAULT_HL_MIN_ORDER_NOTIONAL_USD
+                && self.clip_usd >= min_order_notional_usd
                 && self.max_notional_usd >= self.clip_usd,
-            "require {DEFAULT_HL_MIN_ORDER_NOTIONAL_USD:.1} <= clip_usd <= max_notional_usd"
+            "require {min_order_notional_usd:.2} <= clip_usd <= max_notional_usd"
         );
         ensure!(
             self.canary_max_order_usd.is_finite()
                 && self.canary_max_total_notional_usd.is_finite()
-                && self.canary_max_order_usd >= DEFAULT_HL_MIN_ORDER_NOTIONAL_USD
+                && self.canary_max_order_usd >= min_order_notional_usd
                 && self.canary_max_total_notional_usd >= self.canary_max_order_usd,
             "invalid canary order/notional caps"
         );
@@ -1293,6 +1311,8 @@ pub fn verified_venue_capabilities() -> Result<(VenueExecutionCapability, VenueE
 #[derive(Debug, Clone)]
 pub struct SequentialOrderBudget {
     multi: MultiBucketOrderBudget,
+    entropy_enforced: bool,
+    lighter_enforced: bool,
 }
 
 impl SequentialOrderBudget {
@@ -1304,62 +1324,68 @@ impl SequentialOrderBudget {
         cfg.entropy_budget.validate()?;
         cfg.lighter_budget.validate()?;
 
-        let mut entropy_orders = VenueOrderBudget::new(cfg.entropy_budget.order_budget)?;
-        if let Some(path) = &cfg.entropy_budget.shared_quota_path {
-            let backing = SharedQuotaBacking::open(path, DEFAULT_SHARED_QUOTA_CAPACITY)?;
-            entropy_orders = entropy_orders.with_shared_backing(backing);
+        let mut multi = MultiBucketOrderBudget::new();
+        if cfg.entropy_budget.enforced {
+            let mut entropy_orders = VenueOrderBudget::new(cfg.entropy_budget.order_budget)?;
+            if let Some(path) = &cfg.entropy_budget.shared_quota_path {
+                let backing = SharedQuotaBacking::open(path, DEFAULT_SHARED_QUOTA_CAPACITY)?;
+                entropy_orders = entropy_orders.with_shared_backing(backing);
+            }
+            let entropy_ip = IpReadBucketGuard::new(
+                cfg.entropy_budget.ip_bucket_capacity,
+                cfg.entropy_budget.ip_bucket_refill_per_sec,
+                cfg.entropy_budget.ip_cooldown_ms,
+                cfg.entropy_budget.ip_max_consecutive_rate_limits,
+            )?;
+            multi = multi
+                .with_pool(
+                    Self::ENTROPY_ORDERS_POOL,
+                    BudgetPool::SlidingWindow(entropy_orders),
+                )
+                .with_pool(Self::ENTROPY_IP_POOL, BudgetPool::TokenBucket(entropy_ip));
         }
+        if cfg.lighter_budget.enforced {
+            let mut lighter = LighterStandardBudget::new(
+                cfg.lighter_budget.soft_entry_cap_rest,
+                cfg.lighter_budget.cooldown_ms_on_rate_limit,
+                cfg.lighter_budget.max_consecutive_rate_limits_before_halt,
+            )?
+            .with_tx_type_soft_cap(cfg.lighter_budget.tx_type_soft_entry_cap)?;
 
-        let entropy_ip = IpReadBucketGuard::new(
-            cfg.entropy_budget.ip_bucket_capacity,
-            cfg.entropy_budget.ip_bucket_refill_per_sec,
-            cfg.entropy_budget.ip_cooldown_ms,
-            cfg.entropy_budget.ip_max_consecutive_rate_limits,
-        )?;
-
-        let mut lighter = LighterStandardBudget::new(
-            cfg.lighter_budget.soft_entry_cap_rest,
-            cfg.lighter_budget.cooldown_ms_on_rate_limit,
-            cfg.lighter_budget.max_consecutive_rate_limits_before_halt,
-        )?
-        .with_tx_type_soft_cap(cfg.lighter_budget.tx_type_soft_entry_cap)?;
-
-        if let Some(dir) = &cfg.lighter_budget.shared_quota_dir {
-            let rest_backing = SharedQuotaBacking::open(
-                dir.join("lighter_rest.qta"),
-                DEFAULT_SHARED_QUOTA_CAPACITY,
-            )?;
-            let create_backing = SharedQuotaBacking::open(
-                dir.join("lighter_create.qta"),
-                DEFAULT_SHARED_QUOTA_CAPACITY,
-            )?;
-            let cancel_backing = SharedQuotaBacking::open(
-                dir.join("lighter_cancel.qta"),
-                DEFAULT_SHARED_QUOTA_CAPACITY,
-            )?;
-            let modify_backing = SharedQuotaBacking::open(
-                dir.join("lighter_modify.qta"),
-                DEFAULT_SHARED_QUOTA_CAPACITY,
-            )?;
-            lighter = lighter
-                .with_shared_backing(rest_backing)
-                .with_shared_tx_backing(LighterTxType::CreateOrder, create_backing)
-                .with_shared_tx_backing(LighterTxType::CancelOrder, cancel_backing)
-                .with_shared_tx_backing(LighterTxType::ModifyOrder, modify_backing);
-        }
-
-        let multi = MultiBucketOrderBudget::new()
-            .with_pool(
-                Self::ENTROPY_ORDERS_POOL,
-                BudgetPool::SlidingWindow(entropy_orders),
-            )
-            .with_pool(Self::ENTROPY_IP_POOL, BudgetPool::TokenBucket(entropy_ip))
-            .with_pool(
+            if let Some(dir) = &cfg.lighter_budget.shared_quota_dir {
+                let rest_backing = SharedQuotaBacking::open(
+                    dir.join("lighter_rest.qta"),
+                    DEFAULT_SHARED_QUOTA_CAPACITY,
+                )?;
+                let create_backing = SharedQuotaBacking::open(
+                    dir.join("lighter_create.qta"),
+                    DEFAULT_SHARED_QUOTA_CAPACITY,
+                )?;
+                let cancel_backing = SharedQuotaBacking::open(
+                    dir.join("lighter_cancel.qta"),
+                    DEFAULT_SHARED_QUOTA_CAPACITY,
+                )?;
+                let modify_backing = SharedQuotaBacking::open(
+                    dir.join("lighter_modify.qta"),
+                    DEFAULT_SHARED_QUOTA_CAPACITY,
+                )?;
+                lighter = lighter
+                    .with_shared_backing(rest_backing)
+                    .with_shared_tx_backing(LighterTxType::CreateOrder, create_backing)
+                    .with_shared_tx_backing(LighterTxType::CancelOrder, cancel_backing)
+                    .with_shared_tx_backing(LighterTxType::ModifyOrder, modify_backing);
+            }
+            multi = multi.with_pool(
                 Self::LIGHTER_STANDARD_POOL,
                 BudgetPool::LighterStandard(lighter),
             );
+        }
 
-        Ok(Self { multi })
+        Ok(Self {
+            multi,
+            entropy_enforced: cfg.entropy_budget.enforced,
+            lighter_enforced: cfg.lighter_budget.enforced,
+        })
     }
 
     pub fn multi(&self) -> &MultiBucketOrderBudget {
@@ -1376,6 +1402,9 @@ impl SequentialOrderBudget {
         class: OrderIntentClass,
         order_weight: u32,
     ) -> BudgetDecision {
+        if !self.entropy_enforced {
+            return BudgetDecision::Allowed;
+        }
         let pairs = [
             LinkedLimitWeightPair::new(Self::ENTROPY_ORDERS_POOL, order_weight),
             LinkedLimitWeightPair::unit(Self::ENTROPY_IP_POOL),
@@ -1384,6 +1413,9 @@ impl SequentialOrderBudget {
     }
 
     pub fn record_entropy_dispatch(&mut self, now_ms: u64, order_weight: u32) {
+        if !self.entropy_enforced {
+            return;
+        }
         let pairs = [
             LinkedLimitWeightPair::new(Self::ENTROPY_ORDERS_POOL, order_weight),
             LinkedLimitWeightPair::unit(Self::ENTROPY_IP_POOL),
@@ -1398,6 +1430,9 @@ impl SequentialOrderBudget {
         tx_type: LighterTxType,
         tx_count: u32,
     ) -> BudgetDecision {
+        if !self.lighter_enforced {
+            return BudgetDecision::Allowed;
+        }
         match self.multi.pool_mut(Self::LIGHTER_STANDARD_POOL) {
             Some(BudgetPool::LighterStandard(l)) => l.admit_tx(now_ms, class, tx_type, tx_count),
             _ => BudgetDecision::BlockedHalted {
@@ -1412,6 +1447,9 @@ impl SequentialOrderBudget {
         tx_type: LighterTxType,
         tx_count: u32,
     ) {
+        if !self.lighter_enforced {
+            return;
+        }
         if let Some(BudgetPool::LighterStandard(l)) =
             self.multi.pool_mut(Self::LIGHTER_STANDARD_POOL)
         {
@@ -1426,6 +1464,9 @@ impl SequentialOrderBudget {
         tx_type: LighterTxType,
         tx_count: u32,
     ) -> Result<BudgetDecision> {
+        if !self.lighter_enforced {
+            return Ok(BudgetDecision::Allowed);
+        }
         match self.multi.pool_mut(Self::LIGHTER_STANDARD_POOL) {
             Some(BudgetPool::LighterStandard(l)) => {
                 l.try_admit_and_record_tx(now_ms, class, tx_type, tx_count)
@@ -1958,7 +1999,13 @@ impl SequentialBasisEngine {
         entropy_asset_id: u32,
         session_epoch: u16,
     ) -> Result<Self> {
-        config.validate()?;
+        let floor = basis_constraints
+            .primary_min_order_notional_usd
+            .min(basis_constraints.hedge_min_order_notional_usd)
+            .min(config.clip_usd)
+            .min(config.canary_max_order_usd)
+            .max(1e-6);
+        config.validate_with_min_order_notional(floor)?;
         let core = BasisCoreEngine::new(config.to_basis_core_config(), basis_constraints)?;
         let budget = SequentialOrderBudget::new(&config)?;
         let risk_pipeline = PreTradeRiskPipeline::new(config.max_notional_usd)?;
@@ -2315,7 +2362,9 @@ impl SequentialBasisEngine {
         ctx: BasisMarketContext<'_>,
         gate: SequentialEntryGate<'_>,
     ) -> SequentialAction {
-        let regime = session_regime_at(inp.now_ms);
+        let regime = ctx
+            .session_regime_override
+            .unwrap_or_else(|| session_regime_at(inp.now_ms));
         let mono = MonotonicNs(inp.mono_ns);
         self.last_monotonic_ns = self.last_monotonic_ns.max(inp.mono_ns);
 
@@ -3926,12 +3975,14 @@ mod tests {
                 exit_bp: 0.0,
                 max_entry_bp: 30.0,
                 slippage_bps: 8.0,
+                persist_ms: None,
             },
             non_rth: SessionBandParams {
                 entry_bp: 12.0,
                 exit_bp: 0.5,
                 max_entry_bp: 40.0,
                 slippage_bps: 10.0,
+                persist_ms: None,
             },
         };
         let mut engine = SequentialBasisEngine::new(
@@ -4212,12 +4263,14 @@ mod tests {
                 exit_bp: 0.0,
                 max_entry_bp: 30.0,
                 slippage_bps: 8.0,
+                persist_ms: None,
             },
             non_rth: SessionBandParams {
                 entry_bp: 12.0,
                 exit_bp: 2.5,
                 max_entry_bp: 40.0,
                 slippage_bps: 15.0,
+                persist_ms: None,
             },
         };
         let mut engine =

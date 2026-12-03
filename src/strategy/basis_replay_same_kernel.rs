@@ -32,6 +32,8 @@ pub(super) struct SameKernelSession<'a> {
     pub(super) dust: Decimal,
     pub(super) last_primary: Option<NormalizedLegBook>,
     pub(super) last_hedge: Option<NormalizedLegBook>,
+    pub(super) last_visible_primary: Option<NormalizedLegBook>,
+    pub(super) last_visible_hedge: Option<NormalizedLegBook>,
     pub(super) last_pm: f64,
     pub(super) last_hm: f64,
     pub(super) last_mid_eq_delta_usd: f64,
@@ -81,7 +83,7 @@ impl<'a> SameKernelSession<'a> {
             .map(|s| s ^ ((sym_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
         let burst_len = cfg.execution_latency.synthetic_rate_limit_bursts.len();
         let (primary_budget, hedge_budget) =
-            same_kernel_portfolio::build_same_kernel_budgets(cfg, shared_hedge_budget)?;
+            same_kernel_helpers::build_same_kernel_budgets(cfg, shared_hedge_budget)?;
         Ok(Self {
             cfg,
             clock,
@@ -118,6 +120,8 @@ impl<'a> SameKernelSession<'a> {
             dust,
             last_primary: None,
             last_hedge: None,
+            last_visible_primary: None,
+            last_visible_hedge: None,
             last_pm: 0.0,
             last_hm: 0.0,
             last_mid_eq_delta_usd: 0.0,
@@ -194,7 +198,7 @@ impl<'a> SameKernelSession<'a> {
         order: SameKernelPendingOrder,
     ) -> Result<Option<SequentialAction>> {
         let now_ms = frame.now_ms;
-        let (filled, avg_px, fee_usd, realized_usd) = {
+        let (filled, avg_px, fee_usd, realized_usd, remaining_qty) = {
             let (paired, raw_book, step_size, fee_bps, leg_pos, leg_cost, gw, market_id) =
                 match order.leg {
                     SequentialLeg::Entropy => (
@@ -237,13 +241,14 @@ impl<'a> SameKernelSession<'a> {
             if filled > Decimal::ZERO {
                 gw.simulate_fill(&order.client_id, filled, vwap)?;
             }
-            if filled < order.qty {
+            let remaining_qty = (order.qty - filled).max(Decimal::ZERO);
+            if remaining_qty > Decimal::ZERO {
                 let _ = gw.cancel_order(market_id, &order.client_id, Some(&order.gw_order_id))?;
             }
-            (filled, vwap, fee_usd, realized_usd)
+            (filled, vwap, fee_usd, realized_usd, remaining_qty)
         };
-        if filled < order.qty {
-            self.record_missed_cancel(now_ms, &order);
+        if remaining_qty > Decimal::ZERO {
+            self.record_missed_cancel(now_ms, &order, remaining_qty);
         }
         if filled <= Decimal::ZERO && order.exec_at_ms > 0 {
             self.st.delayed_order_misses += 1;
@@ -255,6 +260,8 @@ impl<'a> SameKernelSession<'a> {
         } else {
             "canceled"
         };
+        let vis_primary = self.last_visible_primary.as_ref().unwrap_or(&frame.primary);
+        let vis_hedge = self.last_visible_hedge.as_ref().unwrap_or(&frame.hedge);
         let term_inp = SequentialLegTerminalInput {
             now_ms,
             mono_ns,
@@ -264,8 +271,8 @@ impl<'a> SameKernelSession<'a> {
             avg_fill_px: avg_px,
             fee_usd,
             status_label: status,
-            entropy_book: &frame.primary,
-            lighter_book: &frame.hedge,
+            entropy_book: vis_primary,
+            lighter_book: vis_hedge,
             daily_loss: &self.daily_loss,
         };
         match order.kind {
@@ -483,7 +490,7 @@ impl<'a> SameKernelSession<'a> {
         Ok(())
     }
 
-    fn vis_book(
+    pub(super) fn vis_book(
         &mut self,
         leg: PairedLeg,
         delay_ms: u64,
@@ -563,6 +570,22 @@ impl<'a> SameKernelSession<'a> {
         if let Some(dep) = self.depletion.as_mut() {
             dep.sync_frame(&frame.primary, &frame.hedge);
         }
+        if let Some(ref vp) = fed_p {
+            let v = self.vis_book(
+                PairedLeg::Primary,
+                self.cfg.execution_latency.primary_feed_delay_ms,
+                vp.clone(),
+            );
+            self.last_visible_primary = Some(v);
+        }
+        if let Some(ref vh) = fed_h {
+            let v = self.vis_book(
+                PairedLeg::Hedge,
+                self.cfg.execution_latency.hedge_feed_delay_ms,
+                vh.clone(),
+            );
+            self.last_visible_hedge = Some(v);
+        }
         if apply_adl_shock_on_legs(
             frame,
             idx,
@@ -579,7 +602,7 @@ impl<'a> SameKernelSession<'a> {
             self.st.needs_reconcile = true;
         }
 
-        self.pending_cancels.retain(|pc| pc.ack_ms > now_ms);
+        self.process_pending_cancels(frame)?;
         if !self.pending_orders.is_empty() {
             let drained = std::mem::take(&mut self.pending_orders);
             let mut still = Vec::with_capacity(drained.len());
@@ -698,6 +721,8 @@ impl<'a> SameKernelSession<'a> {
                     funding_clock: frame.funding_clock,
                     hedge_rtt_ms: frame.hedge_rtt_ms,
                     realized_vol_bps_per_sqrt_s: frame.realized_vol_bps_per_sqrt_s,
+                    session_regime_override: (!self.cfg.use_dynamic_session_regime)
+                        .then_some(frame.regime),
                     ..BasisMarketContext::default()
                 },
                 gate,

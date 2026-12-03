@@ -844,6 +844,7 @@ pub struct BasisMarketContext<'a> {
     pub reference_oracles: Option<&'a [ReferenceOracleSample]>,
     pub hedge_rtt_ms: Option<f64>,
     pub realized_vol_bps_per_sqrt_s: Option<f64>,
+    pub session_regime_override: Option<SessionRegime>,
 }
 
 /// Venue-agnostic cross-venue basis arbitrage configuration.
@@ -2784,6 +2785,7 @@ mod tests {
                 reference_oracles: Some(&good_oracles),
                 hedge_rtt_ms: Some(40.0),
                 realized_vol_bps_per_sqrt_s: Some(1.0),
+                ..BasisMarketContext::default()
             },
         );
         assert_eq!(
@@ -2807,6 +2809,7 @@ mod tests {
                 reference_oracles: Some(single_oracle),
                 hedge_rtt_ms: Some(40.0),
                 realized_vol_bps_per_sqrt_s: Some(1.0),
+                ..BasisMarketContext::default()
             },
         );
         assert_eq!(
@@ -2829,6 +2832,7 @@ mod tests {
                 reference_oracles: Some(&good_oracles),
                 hedge_rtt_ms: Some(150.0),
                 realized_vol_bps_per_sqrt_s: Some(1.0),
+                ..BasisMarketContext::default()
             },
         );
         let BasisCoreAction::EnterPairIoc {
@@ -2855,6 +2859,7 @@ mod tests {
                 reference_oracles: Some(&good_oracles),
                 hedge_rtt_ms: Some(300.0),
                 realized_vol_bps_per_sqrt_s: Some(1.0),
+                ..BasisMarketContext::default()
             },
         );
         assert_eq!(
@@ -2915,6 +2920,7 @@ mod tests {
             }]),
             hedge_rtt_ms: Some(40.0),
             realized_vol_bps_per_sqrt_s: Some(1.0),
+            ..BasisMarketContext::default()
         };
         let entry_p =
             NormalizedLegBook::from_l1(now_ms, now_ms, d("99.90"), d("10"), d("99.92"), d("10"))

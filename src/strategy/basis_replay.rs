@@ -980,6 +980,10 @@ impl FeedDelayBuffer {
         }
         self.queue
             .push_back((now_ms.saturating_add(self.delay_ms), book.clone()));
+        self.advance_to(now_ms)
+    }
+
+    fn advance_to(&mut self, now_ms: u64) -> Option<NormalizedLegBook> {
         while let Some((avail_ms, _)) = self.queue.front() {
             if *avail_ms <= now_ms {
                 let (_, b) = self.queue.pop_front().expect("checked front");
@@ -3408,6 +3412,7 @@ impl<'a> ReplaySession<'a> {
                     reference_oracles: None,
                     hedge_rtt_ms: frame.hedge_rtt_ms,
                     realized_vol_bps_per_sqrt_s: frame.realized_vol_bps_per_sqrt_s,
+                    ..BasisMarketContext::default()
                 },
             );
             if self.runner.engine.counters.oracle_blocked_entries > prev_oracle_blocks {
@@ -4531,7 +4536,7 @@ fn run_portfolio_with_streams(
     let mut sym_off_hours: Vec<bool> = vec![false; n];
     let mut allocator_state = manifest
         .track02_allocator
-        .map(|cfg| (cfg, vec![None::<BasisReplayFrame>; n]));
+        .map(|cfg| (cfg, vec![None::<(NormalizedLegBook, NormalizedLegBook)>; n]));
     let sym_imrs: Vec<f64> = manifest
         .entries
         .iter()
@@ -4544,16 +4549,22 @@ fn run_portfolio_with_streams(
         let frame = current_frames[sym_idx]
             .take()
             .expect("heap entry implies frame present");
-        let pa = frame.primary.ask_px.to_f64().unwrap_or(0.0);
-        let pb = frame.primary.bid_px.to_f64().unwrap_or(0.0);
-        let ha = frame.hedge.ask_px.to_f64().unwrap_or(0.0);
-        let hb = frame.hedge.bid_px.to_f64().unwrap_or(0.0);
-        if pa > 0.0 && ha > 0.0 {
-            let fee =
-                effective_core_with_roundtrip_fee_gate(&configs[sym_idx]).total_roundtrip_fee_bps();
-            sym_edges_bps[sym_idx] = ((hb / pa - 1.0).max(pb / ha - 1.0) * 1e4 - fee).max(0.0);
+        sym_off_hours[sym_idx] =
+            same_kernel_helpers::session_is_off_hours_at(&configs[sym_idx], frame.now_ms);
+        if let Some((_, observed_books)) = &mut allocator_state {
+            for (i, sess) in sessions.iter_mut().enumerate() {
+                if i == sym_idx {
+                    continue;
+                }
+                sym_off_hours[i] =
+                    same_kernel_helpers::session_is_off_hours_at(&configs[i], frame.now_ms);
+                if let Some((vp, vh)) = sess.delayed_books_at(frame.now_ms) {
+                    sym_edges_bps[i] =
+                        same_kernel_helpers::compute_visible_pair_edge_bps(&configs[i], &vp, &vh);
+                    observed_books[i] = Some((vp, vh));
+                }
+            }
         }
-        sym_off_hours[sym_idx] = session_regime_at(frame.now_ms) != SessionRegime::UsRth;
 
         for (b_idx, burst) in manifest.synthetic_rate_limit_bursts.iter().enumerate() {
             if !fired_manifest_bursts[b_idx] && frame.now_ms >= burst.trigger_at_ms {
@@ -4640,9 +4651,13 @@ fn run_portfolio_with_streams(
         max_portfolio_drawdown_usd =
             max_portfolio_drawdown_usd.max(peak_portfolio_equity_delta - portfolio_equity_delta);
 
-        if let Some((_, observed_frames)) = &mut allocator_state {
-            // Competing quotes enter the allocator only after their frame was processed.
-            observed_frames[sym_idx] = Some(frame);
+        if let Some((_, observed_books)) = &mut allocator_state {
+            let vis = sessions[sym_idx].delayed_books_at(frame.now_ms);
+            if let Some((ref vp, ref vh)) = vis {
+                sym_edges_bps[sym_idx] =
+                    same_kernel_helpers::compute_visible_pair_edge_bps(&configs[sym_idx], vp, vh);
+            }
+            observed_books[sym_idx] = vis;
         }
         if let Some(next_f) = streams[sym_idx].next_frame()? {
             heap.push(Reverse((next_f.now_ms, sym_idx)));
@@ -4991,11 +5006,8 @@ fn build_sequential_config_for_parity(
         post_trade_refresh_lock: cfg.core.post_trade_refresh_lock,
         clip_usd: cfg.core.clip_usd,
         max_notional_usd: cfg.core.max_notional_usd,
-        canary_max_order_usd: cfg.core.max_order_usd.max(10.0),
-        canary_max_total_notional_usd: cfg
-            .core
-            .max_total_notional_usd
-            .max(cfg.core.max_order_usd.max(10.0)),
+        canary_max_order_usd: cfg.core.max_order_usd,
+        canary_max_total_notional_usd: cfg.core.max_total_notional_usd.max(cfg.core.max_order_usd),
         max_worst_case_residual_notional_usd: cfg
             .execution_latency
             .max_worst_case_residual_notional_usd
@@ -5043,42 +5055,64 @@ fn build_sequential_config_for_parity(
                 exit_bp: sb.us_rth.exit_bp,
                 max_entry_bp: sb.us_rth.max_entry_bp,
                 slippage_bps: sb.us_rth.slippage_bps,
+                persist_ms: sb.us_rth.persist_ms,
             },
             non_rth: SessionBandParams {
                 entry_bp: sb.non_rth.entry_bp,
                 exit_bp: sb.non_rth.exit_bp,
                 max_entry_bp: sb.non_rth.max_entry_bp,
                 slippage_bps: sb.non_rth.slippage_bps,
+                persist_ms: sb.non_rth.persist_ms,
             },
         };
     } else {
         sq.session_bands.enabled = false;
     }
 
-    if let Some(ReplayLegBudgetConfig::LighterStandard(lb)) =
-        &cfg.execution_latency.hedge_order_budget
-    {
-        let mut lb_cfg = LighterBudgetConfig {
-            soft_entry_cap_rest: ((lb.max_rest_per_window * u32::from(lb.entry_soft_cap_pct))
-                / 100)
-                .clamp(1, LighterStandardBudget::REST_HARD_CAP_PER_MIN),
-            tx_type_soft_entry_cap: ((lb.max_creates_per_window
-                * u32::from(lb.entry_soft_cap_pct))
-                / 100)
-                .clamp(1, LighterStandardBudget::TX_TYPE_HARD_CAP_PER_MIN),
-            cooldown_ms_on_rate_limit: lb
-                .cooldown_ms_on_rate_limit
-                .max(LighterStandardBudget::MIN_COOLDOWN_MS),
-            max_consecutive_rate_limits_before_halt: lb.max_consecutive_rate_limits_before_halt,
-            shared_quota_dir: None,
-        };
-        if lb_cfg.cooldown_ms_on_rate_limit < LighterStandardBudget::MIN_COOLDOWN_MS {
-            lb_cfg.cooldown_ms_on_rate_limit = LighterStandardBudget::MIN_COOLDOWN_MS;
-        }
-        sq.lighter_budget = lb_cfg;
+    let primary_budget_cfg = cfg.execution_latency.primary_order_budget.or_else(|| {
+        cfg.execution_latency
+            .order_budget
+            .map(ReplayLegBudgetConfig::SlidingWindow)
+    });
+    if primary_budget_cfg.is_some() {
+        sq.entropy_budget.enforced = false;
     } else {
-        sq.lighter_budget.tx_type_soft_entry_cap = LighterStandardBudget::TX_TYPE_HARD_CAP_PER_MIN;
-        sq.lighter_budget.soft_entry_cap_rest = LighterStandardBudget::REST_HARD_CAP_PER_MIN;
+        sq.entropy_budget.enforced = false;
+    }
+
+    let hedge_budget_cfg = cfg.execution_latency.hedge_order_budget.or_else(|| {
+        cfg.execution_latency
+            .order_budget
+            .map(ReplayLegBudgetConfig::SlidingWindow)
+    });
+    match hedge_budget_cfg {
+        Some(ReplayLegBudgetConfig::LighterStandard(lb))
+            if lb.window_ms == LighterStandardBudget::WINDOW_MS
+                && lb.max_creates_per_window == LighterStandardBudget::TX_TYPE_HARD_CAP_PER_MIN
+                && lb.max_cancels_per_window == LighterStandardBudget::TX_TYPE_HARD_CAP_PER_MIN
+                && lb.max_rest_per_window == LighterStandardBudget::HARD_CAP_PER_MIN =>
+        {
+            sq.lighter_budget = LighterBudgetConfig {
+                soft_entry_cap_rest: ((lb.max_rest_per_window * u32::from(lb.entry_soft_cap_pct))
+                    / 100)
+                    .clamp(1, LighterStandardBudget::REST_HARD_CAP_PER_MIN),
+                tx_type_soft_entry_cap: ((lb.max_creates_per_window
+                    * u32::from(lb.entry_soft_cap_pct))
+                    / 100)
+                    .clamp(1, LighterStandardBudget::TX_TYPE_HARD_CAP_PER_MIN),
+                cooldown_ms_on_rate_limit: lb
+                    .cooldown_ms_on_rate_limit
+                    .max(LighterStandardBudget::MIN_COOLDOWN_MS),
+                max_consecutive_rate_limits_before_halt: lb.max_consecutive_rate_limits_before_halt,
+                shared_quota_dir: None,
+                enforced: true,
+            };
+        }
+        Some(ReplayLegBudgetConfig::LighterStandard(_))
+        | Some(ReplayLegBudgetConfig::SlidingWindow(_))
+        | None => {
+            sq.lighter_budget.enforced = false;
+        }
     }
     sq
 }
@@ -5201,12 +5235,15 @@ struct SameKernelStats {
     orphan_unwind_pnl_usd: f64,
     orphan_detected_ms: Option<u64>,
     orphan_max_hold_ms: u64,
+    cancel_in_flight_toxic_fills: u64,
     drain_flatten_fills: u64,
     needs_reconcile: bool,
 }
 
 #[path = "basis_replay_same_kernel.rs"]
 mod same_kernel;
+#[path = "basis_replay_same_kernel_helpers.rs"]
+mod same_kernel_helpers;
 #[path = "basis_replay_same_kernel_portfolio.rs"]
 mod same_kernel_portfolio;
 pub use same_kernel::run_same_kernel_basis_replay;
@@ -7535,3 +7572,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "basis_replay_causality_tests.rs"]
+mod causality_tests;
