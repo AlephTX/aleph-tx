@@ -719,13 +719,24 @@ class SealedEvalGatewayTests(unittest.TestCase):
                     prereg_dir=prereg_dir,
                 )
 
-            # 5. track01_track02_shadow evaluator unpacks manifest fields cleanly
+            # 5. track01_track02_shadow evaluator binds config/tape digests cleanly in single-window mode
+            s_cfg = prereg_dir / "single.toml"
+            s_cfg.write_text("capital_usd = 400.0\nmin_entry_edge_bps = 0.30\n", encoding="utf-8")
+            s_cfg.chmod(0o644)
+            s_cfg_sha = hashlib.sha256(s_cfg.read_bytes()).hexdigest()
+            s_tape = prereg_dir / "single.jsonl"
+            s_tape.write_text('{"now_ms":1000}\n{"now_ms":2000}\n', encoding="utf-8")
+            s_tape.chmod(0o444)
+            s_tape_sha = hashlib.sha256(s_tape.read_bytes()).hexdigest()
+
             shadow_manifest = prereg_dir / "shadow.json"
             shadow_manifest.write_text(
                 json.dumps({
                     "track": "track03",
-                    "config_path": "/tmp/c.toml",
-                    "tape_path": "/tmp/t.jsonl",
+                    "config_path": "single.toml",
+                    "config_sha256": s_cfg_sha,
+                    "tape_path": "single.jsonl",
+                    "tape_sha256": s_tape_sha,
                     "min_m_cum_trials": 42,
                 }),
                 encoding="utf-8",
@@ -739,7 +750,7 @@ class SealedEvalGatewayTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, stdout='{"ok":true}\n', stderr="")
 
             with mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=_fake_run):
-                run_blind_eval_gateway(
+                r_single = run_blind_eval_gateway(
                     prereg_manifest=Path("shadow.json"),
                     expected_manifest_sha256=s_sha,
                     evaluator="track01_track02_shadow",
@@ -755,18 +766,24 @@ class SealedEvalGatewayTests(unittest.TestCase):
                     "--track",
                     "3",
                     "--config",
-                    "/tmp/c.toml",
+                    str(s_cfg.resolve()),
                     "--replay",
-                    "/tmp/t.jsonl",
+                    str(s_tape.resolve()),
                 ],
             )
+            self.assertEqual(r_single["verdict"]["config_sha256"], s_cfg_sha)
+            self.assertEqual(r_single["verdict"]["tape_sha256"], s_tape_sha)
+            self.assertEqual(r_single["verdict"]["capital_source"], "config_verified")
+            self.assertEqual(r_single["verdict"]["verified_capital_usd"], 400.0)
 
             bad_shadow = prereg_dir / "shadow_bad_track.json"
             bad_shadow.write_text(
                 json.dumps({
                     "track": "track99",
-                    "config_path": "/tmp/c.toml",
-                    "tape_path": "/tmp/t.jsonl",
+                    "config_path": "single.toml",
+                    "config_sha256": s_cfg_sha,
+                    "tape_path": "single.jsonl",
+                    "tape_sha256": s_tape_sha,
                     "min_m_cum_trials": 42,
                 }),
                 encoding="utf-8",
@@ -854,7 +871,13 @@ class SealedEvalGatewayTests(unittest.TestCase):
                     encoding="utf-8",
                 )
                 tape_p.chmod(0o444)
-                win_entries.append({"window_id": wid, "config_path": f"{wid}.toml", "tape_path": str(tape_p)})
+                win_entries.append({
+                    "window_id": wid,
+                    "config_path": f"{wid}.toml",
+                    "config_sha256": hashlib.sha256(cfg_p.read_bytes()).hexdigest(),
+                    "tape_path": str(tape_p),
+                    "tape_sha256": hashlib.sha256(tape_p.read_bytes()).hexdigest(),
+                })
 
             def _mk_manifest(name: str, obj: dict) -> tuple[Path, str]:
                 p = prereg_dir / name
@@ -890,7 +913,10 @@ class SealedEvalGatewayTests(unittest.TestCase):
                     {
                         "track": "3",
                         "windows": [
-                            {"window_id": "../w41", "config_path": "w41.toml", "tape_path": win_entries[0]["tape_path"]}
+                            {
+                                **win_entries[0],
+                                "window_id": "../w41",
+                            }
                         ],
                         "min_m_cum_trials": 1109,
                     },
@@ -899,7 +925,13 @@ class SealedEvalGatewayTests(unittest.TestCase):
                 (
                     {
                         "track": "3",
-                        "windows": [{"window_id": "w41", "config_path": "w41.toml", "tape_path": str(escaped_link)}],
+                        "windows": [
+                            {
+                                **win_entries[0],
+                                "tape_path": str(escaped_link),
+                                "tape_sha256": hashlib.sha256(outside_tape.read_bytes()).hexdigest(),
+                            }
+                        ],
                         "min_m_cum_trials": 1109,
                     },
                     ValueError,
@@ -911,7 +943,9 @@ class SealedEvalGatewayTests(unittest.TestCase):
                             {
                                 "window_id": "w41",
                                 "config_path": "w41.toml",
+                                "config_sha256": win_entries[0]["config_sha256"],
                                 "tape_path": str(vault_dir / "missing.jsonl"),
+                                "tape_sha256": "0" * 64,
                             }
                         ],
                         "min_m_cum_trials": 1109,
@@ -1190,13 +1224,16 @@ class SealedEvalGatewayTests(unittest.TestCase):
                 p.chmod(0o644)
                 return p, hashlib.sha256(p.read_bytes()).hexdigest()
 
-            _mk_cfg("c_400_a.toml", "capital_usd = 400.0\n")
-            _mk_cfg("c_400_b.toml", "capital_usd = 400.0\n")
-            _mk_cfg("c_200.toml", "capital_usd = 200.0\n")
-            _mk_cfg("c_250_a.toml", "capital_usd = 250.0\n")
-            _mk_cfg("c_250_b.toml", "capital_usd = 250.0\n")
-            _mk_cfg("c_missing.toml", "daily_loss_limit_pct = 0.05\n")
-            _mk_cfg("c_zero.toml", "capital_usd = 0.0\n")
+            c400a = _mk_cfg("c_400_a.toml", "capital_usd = 400.0\nmin_entry_edge_bps = 0.30\n")
+            c400b = _mk_cfg("c_400_b.toml", "capital_usd = 400.0\nmin_entry_edge_bps = 0.30\n")
+            c200 = _mk_cfg("c_200.toml", "capital_usd = 200.0\n")
+            c250a = _mk_cfg("c_250_a.toml", "capital_usd = 250.0\n")
+            c250b = _mk_cfg("c_250_b.toml", "capital_usd = 250.0\n")
+            cmiss = _mk_cfg("c_missing.toml", "daily_loss_limit_pct = 0.05\n")
+            czero = _mk_cfg("c_zero.toml", "capital_usd = 0.0\n")
+
+            def _h(p: Path) -> str:
+                return hashlib.sha256(p.read_bytes()).hexdigest()
 
             t_w1 = _mk_tape("t_w1.jsonl", ['{"now_ms":1000}', '{"now_ms":2000}'])
             t_w1_copy = _mk_tape("t_w1_copy.jsonl", ['{"now_ms":1000}', '{"now_ms":2000}'])
@@ -1207,39 +1244,43 @@ class SealedEvalGatewayTests(unittest.TestCase):
             t_bool_ts = _mk_tape("t_bool_ts.jsonl", ['{"now_ms":true}'])
             t_w2 = _mk_tape("t_w2.jsonl", ['{"now_ms":3000}', '{"now_ms":4000}'])
 
+            def _ent(
+                wid: str,
+                cfg: Path,
+                tape: Path,
+                *,
+                cfg_sha: str | None = None,
+                tape_sha: str | None = None,
+            ) -> dict:
+                return {
+                    "window_id": wid,
+                    "config_path": cfg.name,
+                    "config_sha256": _h(cfg) if cfg_sha is None else cfg_sha,
+                    "tape_path": str(tape),
+                    "tape_sha256": _h(tape) if tape_sha is None else tape_sha,
+                }
+
             reject_cases = [
                 # 1. Same tape path reused across two window IDs
-                [
-                    {"window_id": "w1", "config_path": "c_400_a.toml", "tape_path": str(t_w1)},
-                    {"window_id": "w2", "config_path": "c_400_b.toml", "tape_path": str(t_w1)},
-                ],
+                [_ent("w1", c400a, t_w1), _ent("w2", c400b, t_w1)],
                 # 2. Different filenames with identical tape bytes
-                [
-                    {"window_id": "w1", "config_path": "c_400_a.toml", "tape_path": str(t_w1)},
-                    {"window_id": "w2", "config_path": "c_400_b.toml", "tape_path": str(t_w1_copy)},
-                ],
+                [_ent("w1", c400a, t_w1), _ent("w2", c400b, t_w1_copy)],
                 # 3. Overlapping time ranges ([1000, 2000] vs [1500, 3000])
-                [
-                    {"window_id": "w1", "config_path": "c_400_a.toml", "tape_path": str(t_w1)},
-                    {"window_id": "w2", "config_path": "c_400_b.toml", "tape_path": str(t_overlap)},
-                ],
+                [_ent("w1", c400a, t_w1), _ent("w2", c400b, t_overlap)],
                 # 4. Boundary-touching intervals ([1000, 2000] vs [2000, 3000])
-                [
-                    {"window_id": "w1", "config_path": "c_400_a.toml", "tape_path": str(t_w1)},
-                    {"window_id": "w2", "config_path": "c_400_b.toml", "tape_path": str(t_touch)},
-                ],
+                [_ent("w1", c400a, t_w1), _ent("w2", c400b, t_touch)],
                 # 5. Empty or unverifiable timestamps
-                [{"window_id": "w1", "config_path": "c_400_a.toml", "tape_path": str(t_empty)}],
-                [{"window_id": "w1", "config_path": "c_400_a.toml", "tape_path": str(t_no_ts)}],
-                [{"window_id": "w1", "config_path": "c_400_a.toml", "tape_path": str(t_bool_ts)}],
+                [_ent("w1", c400a, t_empty)],
+                [_ent("w1", c400a, t_no_ts)],
+                [_ent("w1", c400a, t_bool_ts)],
                 # 6. Cross-window config capital mismatch (400 vs 200)
-                [
-                    {"window_id": "w1", "config_path": "c_400_a.toml", "tape_path": str(t_w1)},
-                    {"window_id": "w2", "config_path": "c_200.toml", "tape_path": str(t_w2)},
-                ],
+                [_ent("w1", c400a, t_w1), _ent("w2", c200, t_w2)],
                 # 7. Config missing or zero capital_usd
-                [{"window_id": "w1", "config_path": "c_missing.toml", "tape_path": str(t_w1)}],
-                [{"window_id": "w1", "config_path": "c_zero.toml", "tape_path": str(t_w1)}],
+                [_ent("w1", cmiss, t_w1)],
+                [_ent("w1", czero, t_w1)],
+                # 8. Swapped config_sha256 or tape_sha256
+                [_ent("w1", c400a, t_w1, cfg_sha="f" * 64)],
+                [_ent("w1", c400a, t_w1, tape_sha="f" * 64)],
             ]
             for idx, windows in enumerate(reject_cases):
                 m_p, m_sha = _mk_manifest(
@@ -1266,8 +1307,8 @@ class SealedEvalGatewayTests(unittest.TestCase):
                     "track": "3",
                     "initial_capital_usd": 1000.0,
                     "windows": [
-                        {"window_id": "w1", "config_path": "c_400_a.toml", "tape_path": str(t_w1)},
-                        {"window_id": "w2", "config_path": "c_400_b.toml", "tape_path": str(t_w2)},
+                        _ent("w1", c400a, t_w1),
+                        _ent("w2", c400b, t_w2),
                     ],
                     "min_m_cum_trials": 1109,
                 },
@@ -1283,6 +1324,44 @@ class SealedEvalGatewayTests(unittest.TestCase):
                     prereg_dir=prereg_dir,
                     allowed_data_roots=[vault_dir],
                 )
+
+            # Swapping one strategy param (same capital_usd=400.0) must fail both modes.
+            m_single_swap, m_single_swap_sha = _mk_manifest(
+                "single_swap.json",
+                {
+                    "track": "3",
+                    "config_path": c400a.name,
+                    "config_sha256": _h(c400a),
+                    "tape_path": str(t_w1),
+                    "tape_sha256": _h(t_w1),
+                    "min_m_cum_trials": 1109,
+                },
+            )
+            m_multi_swap, m_multi_swap_sha = _mk_manifest(
+                "multi_swap.json",
+                {
+                    "track": "3",
+                    "windows": [_ent("w1", c400a, t_w1), _ent("w2", c400b, t_w2)],
+                    "min_m_cum_trials": 1109,
+                },
+            )
+            c400a.write_text("capital_usd = 400.0\nmin_entry_edge_bps = 0.25\n", encoding="utf-8")
+            for sw_name, sw_sha in (
+                (m_single_swap.name, m_single_swap_sha),
+                (m_multi_swap.name, m_multi_swap_sha),
+            ):
+                with self.subTest(swapped=sw_name):
+                    with self.assertRaises(ValueError):
+                        run_blind_eval_gateway(
+                            prereg_manifest=Path(sw_name),
+                            expected_manifest_sha256=sw_sha,
+                            evaluator="track01_track02_shadow",
+                            ledger_path=ledger,
+                            runs_root=runs_root,
+                            release_json_path=release_json,
+                            prereg_dir=prereg_dir,
+                            allowed_data_roots=[vault_dir],
+                        )
             self.assertFalse(ledger.exists())
 
             # Omitting manifest initial_capital_usd derives threshold from config capital_usd=250.0 (not 400.0).
@@ -1292,8 +1371,8 @@ class SealedEvalGatewayTests(unittest.TestCase):
                 {
                     "track": "1",
                     "windows": [
-                        {"window_id": "w1", "config_path": "c_250_a.toml", "tape_path": str(t_w1)},
-                        {"window_id": "w2", "config_path": "c_250_b.toml", "tape_path": str(t_w2)},
+                        _ent("w1", c250a, t_w1),
+                        _ent("w2", c250b, t_w2),
                     ],
                     "min_m_cum_trials": 1109,
                 },

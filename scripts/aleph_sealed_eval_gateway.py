@@ -239,6 +239,85 @@ def _inspect_shadow_tape(tape_path: Path, *, label: str) -> dict[str, Any]:
     }
 
 
+def _require_hex64_field(entry: dict[str, Any], field: str, *, label: str) -> str:
+    raw = entry.get(field)
+    if not isinstance(raw, str) or not _HEX64_RE.match(raw):
+        raise ValueError(f"{label} missing or invalid {field!r} (expected 64 lowercase hex chars)")
+    return raw
+
+
+def _parse_shadow_window_spec(
+    entry: dict[str, Any],
+    wid_clean: str,
+    norm_track: str,
+    base_cmd: Sequence[str],
+    *,
+    prereg_root: Path,
+    config_roots: Sequence[Path],
+    tape_roots: Sequence[Path],
+    reject_writable_roots: Sequence[Path],
+    label_prefix: str,
+) -> tuple[dict[str, Any], Path, dict[str, Any]]:
+    cfg_raw = entry.get("config_path")
+    tape_raw = entry.get("tape_path")
+    if not isinstance(cfg_raw, str) or not cfg_raw.strip():
+        raise ValueError(f"{label_prefix} missing non-empty 'config_path'")
+    if not isinstance(tape_raw, str) or not tape_raw.strip():
+        raise ValueError(f"{label_prefix} missing non-empty 'tape_path'")
+
+    expected_cfg_sha = _require_hex64_field(entry, "config_sha256", label=label_prefix)
+    expected_tape_sha = _require_hex64_field(entry, "tape_sha256", label=label_prefix)
+
+    cfg_resolved = _resolve_allowed_file(
+        cfg_raw,
+        config_roots,
+        base_dir=prereg_root,
+        label=f"{label_prefix}.config_path",
+        reject_writable_roots=reject_writable_roots,
+    )
+    tape_resolved = _resolve_allowed_file(
+        tape_raw,
+        tape_roots,
+        base_dir=prereg_root,
+        label=f"{label_prefix}.tape_path",
+    )
+
+    cfg_cap, cfg_sha = _extract_shadow_config_capital(
+        cfg_resolved, label=f"{label_prefix}.config_path"
+    )
+    if cfg_sha != expected_cfg_sha:
+        raise ValueError(
+            f"{label_prefix} config_sha256 mismatch: expected={expected_cfg_sha} actual={cfg_sha}"
+        )
+
+    tape_meta = _inspect_shadow_tape(tape_resolved, label=f"{label_prefix}.tape_path")
+    tape_sha = tape_meta["tape_sha256"]
+    if tape_sha != expected_tape_sha:
+        raise ValueError(
+            f"{label_prefix} tape_sha256 mismatch: expected={expected_tape_sha} actual={tape_sha}"
+        )
+
+    spec = {
+        "window_id": wid_clean,
+        "cmd": [
+            *base_cmd,
+            "--track",
+            norm_track,
+            "--config",
+            str(cfg_resolved),
+            "--replay",
+            str(tape_resolved),
+        ],
+        "config_sha256": cfg_sha,
+        "config_capital_usd": cfg_cap,
+        "tape_sha256": tape_sha,
+        "tape_start_ms": tape_meta["start_ms"],
+        "tape_end_ms": tape_meta["end_ms"],
+        "tape_event_count": tape_meta["event_count"],
+    }
+    return spec, tape_resolved, tape_meta
+
+
 def _parse_shadow_manifest(
     manifest_obj: dict[str, Any],
     resolved_manifest: Path,
@@ -256,6 +335,19 @@ def _parse_shadow_manifest(
     if norm_track is None:
         raise ValueError(f"track01_track02_shadow prereg manifest has invalid track {t_track!r}")
 
+    if "evaluator_sha256" in manifest_obj:
+        expected_eval_sha = _require_hex64_field(
+            manifest_obj, "evaluator_sha256", label="manifest"
+        )
+        eval_bin = Path(base_cmd[0])
+        if not eval_bin.is_file():
+            raise FileNotFoundError(f"evaluator binary not found for digest verification: {eval_bin}")
+        actual_eval_sha = _sha256_file(eval_bin)
+        if actual_eval_sha != expected_eval_sha:
+            raise ValueError(
+                f"manifest evaluator_sha256 mismatch: expected={expected_eval_sha} actual={actual_eval_sha}"
+            )
+
     raw_cap = manifest_obj.get("initial_capital_usd")
     manifest_cap: float | None = None
     if raw_cap is not None:
@@ -271,22 +363,23 @@ def _parse_shadow_manifest(
         manifest_cap = float(raw_cap)
 
     if "windows" not in manifest_obj:
-        t_cfg = manifest_obj.get("config_path")
-        t_tape = manifest_obj.get("tape_path")
-        for k_name, v_val in (("config_path", t_cfg), ("tape_path", t_tape)):
-            if not isinstance(v_val, str) or not v_val.strip():
-                raise ValueError(f"track01_track02_shadow prereg manifest missing non-empty {k_name!r}")
-        cmd = [
-            *base_cmd,
-            "--track",
+        spec, _, _ = _parse_shadow_window_spec(
+            manifest_obj,
+            "single",
             norm_track,
-            "--config",
-            str(t_cfg).strip(),
-            "--replay",
-            str(t_tape).strip(),
-        ]
-        default_cap = 400.0 if norm_track == "3" else 500.0
-        return ([{"window_id": "single", "cmd": cmd}], False, default_cap if manifest_cap is None else manifest_cap)
+            base_cmd,
+            prereg_root=prereg_root,
+            config_roots=config_roots,
+            tape_roots=tape_roots,
+            reject_writable_roots=reject_writable_roots,
+            label_prefix="manifest",
+        )
+        cfg_cap_val = float(spec["config_capital_usd"])
+        if manifest_cap is not None and abs(manifest_cap - cfg_cap_val) > 1e-9:
+            raise ValueError(
+                f"manifest initial_capital_usd={manifest_cap} disagrees with config capital_usd={cfg_cap_val}"
+            )
+        return ([spec], False, cfg_cap_val)
 
     if "config_path" in manifest_obj or "tape_path" in manifest_obj:
         raise ValueError(
@@ -315,24 +408,16 @@ def _parse_shadow_manifest(
             raise ValueError(f"duplicate window_id in manifest: {wid_clean!r}")
         seen_ids.add(wid_key)
 
-        cfg_raw = entry.get("config_path")
-        tape_raw = entry.get("tape_path")
-        if not isinstance(cfg_raw, str) or not cfg_raw.strip():
-            raise ValueError(f"windows[{idx}] missing non-empty 'config_path'")
-        if not isinstance(tape_raw, str) or not tape_raw.strip():
-            raise ValueError(f"windows[{idx}] missing non-empty 'tape_path'")
-        cfg_resolved = _resolve_allowed_file(
-            cfg_raw,
-            config_roots,
-            base_dir=prereg_root,
-            label=f"windows[{wid_clean}].config_path",
+        spec, tape_resolved, tape_meta = _parse_shadow_window_spec(
+            entry,
+            wid_clean,
+            norm_track,
+            base_cmd,
+            prereg_root=prereg_root,
+            config_roots=config_roots,
+            tape_roots=tape_roots,
             reject_writable_roots=reject_writable_roots,
-        )
-        tape_resolved = _resolve_allowed_file(
-            tape_raw,
-            tape_roots,
-            base_dir=prereg_root,
-            label=f"windows[{wid_clean}].tape_path",
+            label_prefix=f"windows[{wid_clean}]",
         )
         if tape_resolved in seen_tape_paths:
             prior_wid = seen_tape_paths[tape_resolved]
@@ -341,9 +426,7 @@ def _parse_shadow_manifest(
             )
         seen_tape_paths[tape_resolved] = wid_clean
 
-        cfg_cap, cfg_sha = _extract_shadow_config_capital(
-            cfg_resolved, label=f"windows[{wid_clean}].config_path"
-        )
+        cfg_cap = float(spec["config_capital_usd"])
         if verified_capital is None:
             verified_capital = (wid_clean, cfg_cap)
         elif abs(cfg_cap - verified_capital[1]) > 1e-9:
@@ -352,8 +435,7 @@ def _parse_shadow_manifest(
                 f"{verified_capital[0]!r}={verified_capital[1]} vs {wid_clean!r}={cfg_cap}"
             )
 
-        tape_meta = _inspect_shadow_tape(tape_resolved, label=f"windows[{wid_clean}].tape_path")
-        tape_sha = tape_meta["tape_sha256"]
+        tape_sha = str(spec["tape_sha256"])
         if tape_sha in seen_tape_hashes:
             prior_wid = seen_tape_hashes[tape_sha]
             raise ValueError(
@@ -361,27 +443,7 @@ def _parse_shadow_manifest(
             )
         seen_tape_hashes[tape_sha] = wid_clean
         time_intervals.append((tape_meta["start_ms"], tape_meta["end_ms"], wid_clean))
-
-        window_specs.append(
-            {
-                "window_id": wid_clean,
-                "cmd": [
-                    *base_cmd,
-                    "--track",
-                    norm_track,
-                    "--config",
-                    str(cfg_resolved),
-                    "--replay",
-                    str(tape_resolved),
-                ],
-                "config_sha256": cfg_sha,
-                "config_capital_usd": cfg_cap,
-                "tape_sha256": tape_sha,
-                "tape_start_ms": tape_meta["start_ms"],
-                "tape_end_ms": tape_meta["end_ms"],
-                "tape_event_count": tape_meta["event_count"],
-            }
-        )
+        window_specs.append(spec)
 
     time_intervals.sort()
     for (p_start, p_end, p_wid), (c_start, c_end, c_wid) in zip(
@@ -897,6 +959,15 @@ def run_blind_eval_gateway(
                     sanitized_verdict = {
                         "stdout_lines": len(proc.stdout.splitlines()),
                         "raw_stdout_redacted": True,
+                    }
+                if window_specs and isinstance(sanitized_verdict, dict):
+                    sanitized_verdict = {
+                        **sanitized_verdict,
+                        "multi_window": False,
+                        "continuous_session": False,
+                        "capital_source": "config_verified",
+                        "verified_capital_usd": initial_capital_usd,
+                        **_window_provenance(window_specs[0]),
                     }
             else:
                 window_reports: list[tuple[str, dict[str, Any]]] = []
