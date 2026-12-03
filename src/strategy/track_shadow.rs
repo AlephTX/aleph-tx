@@ -215,6 +215,35 @@ fn aggregate_venue_health(
     )
 }
 
+fn aggregate_defense_state<'a>(fsms: impl Iterator<Item = &'a DefenseFsm>) -> Option<DefenseState> {
+    fsms.map(DefenseFsm::state).reduce(DefenseState::combine)
+}
+
+fn aggregate_defense_transitions<'a>(fsms: impl Iterator<Item = &'a DefenseFsm>) -> u64 {
+    fsms.map(DefenseFsm::transitions).sum()
+}
+
+fn acknowledge_all_defense_resets<'a>(
+    fsms: impl Iterator<Item = &'a mut DefenseFsm>,
+    snapshot: &DefenseTelemetrySnapshot,
+) -> std::result::Result<DefenseState, ResetBlockedReason> {
+    let mut reset_any = false;
+    let mut combined: Option<DefenseState> = None;
+    for fsm in fsms {
+        if fsm.state() == DefenseState::Halt {
+            fsm.acknowledge_reconciled_reset(snapshot)?;
+            reset_any = true;
+        }
+        let st = fsm.state();
+        combined = Some(combined.map_or(st, |acc| acc.combine(st)));
+    }
+    if reset_any {
+        Ok(combined.unwrap_or(DefenseState::Normal))
+    } else {
+        Err(ResetBlockedReason::NotHalted)
+    }
+}
+
 // ============================================================================
 // Track 01: 01_quant_profit (Cross-Venue Lead-Lag Taker Shadow)
 // ============================================================================
@@ -404,6 +433,8 @@ struct Track01ArmRuntime {
     skips: u64,
     blocks: u64,
     alpha_gate: Option<QuantAlphaV2Gate>,
+    defense: Option<DefenseFsm>,
+    defense_blocked_entries: u64,
 }
 
 impl Track01ArmRuntime {
@@ -591,8 +622,6 @@ pub struct Track01ShadowSession {
     arms: Vec<Track01ArmRuntime>,
     arm_by_symbol_id: HashMap<u16, usize>,
     daily_loss: DailyLossGuard,
-    defense: Option<DefenseFsm>,
-    defense_blocked_entries: u64,
     halted: bool,
     peak_equity_usd: f64,
     max_drawdown_usd: f64,
@@ -601,7 +630,6 @@ pub struct Track01ShadowSession {
 impl Track01ShadowSession {
     pub fn new(cfg: Track01ShadowConfig, initial_utc_day: i32) -> Result<Self> {
         cfg.validate()?;
-        let defense = cfg.defense.map(DefenseFsm::new).transpose()?;
         let daily_loss = DailyLossGuard::open(
             cfg.daily_loss_state_path.clone(),
             cfg.daily_loss_limit_pct,
@@ -612,6 +640,7 @@ impl Track01ShadowSession {
         let mut arm_by_symbol_id = HashMap::with_capacity(cfg.arms.len());
         for (idx, arm_cfg) in cfg.arms.iter().enumerate() {
             let engine = LeadLagTaker::new(arm_cfg.strategy)?;
+            let defense = cfg.defense.map(DefenseFsm::new).transpose()?;
             arm_by_symbol_id.insert(arm_cfg.symbol_id, idx);
             arms.push(Track01ArmRuntime {
                 cfg: arm_cfg.clone(),
@@ -629,6 +658,8 @@ impl Track01ShadowSession {
                 skips: 0,
                 blocks: 0,
                 alpha_gate: cfg.quant_alpha.map(QuantAlphaV2Gate::new),
+                defense,
+                defense_blocked_entries: 0,
             });
         }
         Ok(Self {
@@ -637,8 +668,6 @@ impl Track01ShadowSession {
             arms,
             arm_by_symbol_id,
             daily_loss,
-            defense,
-            defense_blocked_entries: 0,
             halted: false,
             max_drawdown_usd: 0.0,
         })
@@ -653,17 +682,17 @@ impl Track01ShadowSession {
     }
 
     pub fn defense_state(&self) -> Option<DefenseState> {
-        self.defense.as_ref().map(DefenseFsm::state)
+        aggregate_defense_state(self.arms.iter().filter_map(|a| a.defense.as_ref()))
     }
 
     pub fn acknowledge_defense_reset(
         &mut self,
         snapshot: &DefenseTelemetrySnapshot,
     ) -> std::result::Result<DefenseState, ResetBlockedReason> {
-        match self.defense.as_mut() {
-            Some(fsm) => fsm.acknowledge_reconciled_reset(snapshot),
-            None => Err(ResetBlockedReason::NotHalted),
-        }
+        acknowledge_all_defense_resets(
+            self.arms.iter_mut().filter_map(|a| a.defense.as_mut()),
+            snapshot,
+        )
     }
 
     pub fn arm_ids(&self) -> impl Iterator<Item = (u16, u8, u8)> + '_ {
@@ -836,7 +865,7 @@ impl Track01ShadowSession {
             self.daily_loss.risk_scale()
         };
         let dl_util = self.daily_loss.drawdown_budget_ratio(self.equity_usd());
-        if self.defense.is_some() {
+        if self.arms[arm_idx].defense.is_some() {
             let arm_ref = &self.arms[arm_idx];
             let confirm_stale = confirm_touch.map_or(0, |ct| now_ms.saturating_sub(ct.recv_ms));
             let confirm_gap = arm_ref.confirm_ref_feed.map_or(0, |f| f.last_gap_ms);
@@ -868,11 +897,10 @@ impl Track01ShadowSession {
                 budget_halted: false,
                 clock_regressed_externally,
             };
-            if let Some(ref mut fsm) = self.defense {
+            if let Some(ref mut fsm) = self.arms[arm_idx].defense {
                 fsm.evaluate(&snap);
             }
         }
-        let mut defense_blocked_entry = false;
         let max_peer_age_ms = self.arms[arm_idx].cfg.strategy.max_ref_age_ms;
         let peers_snapshot: Option<Vec<SectorPeerSample>> = self
             .arms
@@ -910,7 +938,7 @@ impl Track01ShadowSession {
                         LeadLagSide::Long => DefenseSide::Buy,
                         LeadLagSide::Short => DefenseSide::Sell,
                     };
-                    let defense_scale = self.defense.as_ref().map_or(1.0, |fsm| {
+                    let defense_scale = arm.defense.as_ref().map_or(1.0, |fsm| {
                         if fsm.permits_intent(OrderIntentClass::RiskIncreasingEntry, Some(def_side))
                         {
                             fsm.entry_size_scale(Some(def_side))
@@ -928,7 +956,7 @@ impl Track01ShadowSession {
                         .min(arm.cfg.max_l1_depth_fraction * entry_l1_usd);
                     let notional = capped * risk_scale * defense_scale;
                     if defense_scale <= 0.0 {
-                        defense_blocked_entry = true;
+                        arm.defense_blocked_entries += 1;
                         arm.engine.clear_position();
                         arm.skips += 1;
                         emitted = LeadLagAction::Idle;
@@ -971,9 +999,6 @@ impl Track01ShadowSession {
             LeadLagAction::Idle | LeadLagAction::QuotePassiveExit { .. } => {}
         }
 
-        if defense_blocked_entry {
-            self.defense_blocked_entries += 1;
-        }
         self.check_equity_and_drawdown(utc_day);
         Ok(Some(emitted))
     }
@@ -1057,9 +1082,13 @@ impl Track01ShadowSession {
                 self.daily_loss.risk_scale()
             },
             halted: self.halted,
-            defense_state_transitions: self.defense.as_ref().map_or(0, DefenseFsm::transitions),
-            defense_blocked_entries: self.defense_blocked_entries,
-            defense_state: self.defense.as_ref().map(DefenseFsm::state),
+            defense_state_transitions: aggregate_defense_transitions(
+                self.arms.iter().filter_map(|a| a.defense.as_ref()),
+            ),
+            defense_blocked_entries: self.arms.iter().map(|a| a.defense_blocked_entries).sum(),
+            defense_state: aggregate_defense_state(
+                self.arms.iter().filter_map(|a| a.defense.as_ref()),
+            ),
             max_gap_ms,
             stale_book_drops,
             clock_regression_drops,
@@ -1387,6 +1416,8 @@ struct Track02PairRuntime {
     shield_blocked_ticks: u64,
     unhedged_stale_halts: u64,
     halted: bool,
+    defense: Option<DefenseFsm>,
+    defense_blocked_entries: u64,
 }
 
 impl Track02PairRuntime {
@@ -1469,8 +1500,6 @@ pub struct Track02ShadowSession {
     pairs: Vec<Track02PairRuntime>,
     pair_by_symbol_id: HashMap<u16, usize>,
     daily_loss: DailyLossGuard,
-    defense: Option<DefenseFsm>,
-    defense_blocked_entries: u64,
     fill_evidence_mode: &'static str,
     halted: bool,
     peak_equity_usd: f64,
@@ -1480,7 +1509,6 @@ pub struct Track02ShadowSession {
 impl Track02ShadowSession {
     pub fn new(cfg: Track02ShadowConfig, initial_utc_day: i32) -> Result<Self> {
         cfg.validate()?;
-        let defense = cfg.defense.map(DefenseFsm::new).transpose()?;
         let daily_loss = DailyLossGuard::open(
             cfg.daily_loss_state_path.clone(),
             cfg.daily_loss_limit_pct,
@@ -1491,6 +1519,7 @@ impl Track02ShadowSession {
         let mut pair_by_symbol_id = HashMap::with_capacity(cfg.pairs.len());
         for (idx, pair_cfg) in cfg.pairs.iter().enumerate() {
             let quoter = MakerHedgeQuoter::new(pair_cfg.strategy)?;
+            let defense = cfg.defense.map(DefenseFsm::new).transpose()?;
             pair_by_symbol_id.insert(pair_cfg.symbol_id, idx);
             pairs.push(Track02PairRuntime {
                 cfg: pair_cfg.clone(),
@@ -1518,6 +1547,8 @@ impl Track02ShadowSession {
                 shield_blocked_ticks: 0,
                 unhedged_stale_halts: 0,
                 halted: false,
+                defense,
+                defense_blocked_entries: 0,
             });
         }
         Ok(Self {
@@ -1526,8 +1557,6 @@ impl Track02ShadowSession {
             pairs,
             pair_by_symbol_id,
             daily_loss,
-            defense,
-            defense_blocked_entries: 0,
             fill_evidence_mode: "public_trade_prints",
             halted: false,
             max_drawdown_usd: 0.0,
@@ -1555,17 +1584,17 @@ impl Track02ShadowSession {
     }
 
     pub fn defense_state(&self) -> Option<DefenseState> {
-        self.defense.as_ref().map(DefenseFsm::state)
+        aggregate_defense_state(self.pairs.iter().filter_map(|p| p.defense.as_ref()))
     }
 
     pub fn acknowledge_defense_reset(
         &mut self,
         snapshot: &DefenseTelemetrySnapshot,
     ) -> std::result::Result<DefenseState, ResetBlockedReason> {
-        match self.defense.as_mut() {
-            Some(fsm) => fsm.acknowledge_reconciled_reset(snapshot),
-            None => Err(ResetBlockedReason::NotHalted),
-        }
+        acknowledge_all_defense_resets(
+            self.pairs.iter_mut().filter_map(|p| p.defense.as_mut()),
+            snapshot,
+        )
     }
 
     pub fn pair_ids(&self) -> impl Iterator<Item = (u16, u8, u8, u8)> + '_ {
@@ -1735,8 +1764,8 @@ impl Track02ShadowSession {
         {
             self.check_equity_and_drawdown(utc_day);
             let dl_util = self.daily_loss.drawdown_budget_ratio(self.equity_usd());
-            if let Some(ref mut fsm) = self.defense {
-                let p = &self.pairs[idx];
+            let p = &mut self.pairs[idx];
+            if let Some(ref mut fsm) = p.defense {
                 fsm.evaluate(&DefenseTelemetrySnapshot {
                     now_ms,
                     feed_staleness_ms: now_ms
@@ -1758,9 +1787,9 @@ impl Track02ShadowSession {
                     clock_regressed_externally: true,
                 });
             }
-            self.pairs[idx].latest_quotes = None;
-            self.pairs[idx].latest_bid_defense_scale = 1.0;
-            self.pairs[idx].latest_ask_defense_scale = 1.0;
+            p.latest_quotes = None;
+            p.latest_bid_defense_scale = 1.0;
+            p.latest_ask_defense_scale = 1.0;
             return Ok(None);
         }
 
@@ -1780,7 +1809,7 @@ impl Track02ShadowSession {
         };
         self.check_equity_and_drawdown(utc_day);
         let dl_util = self.daily_loss.drawdown_budget_ratio(self.equity_usd());
-        if self.defense.is_some() {
+        if self.pairs[idx].defense.is_some() {
             let pair_ref = &self.pairs[idx];
             let snap = DefenseTelemetrySnapshot {
                 now_ms,
@@ -1806,7 +1835,7 @@ impl Track02ShadowSession {
                 budget_halted: false,
                 clock_regressed_externally: false,
             };
-            if let Some(ref mut fsm) = self.defense {
+            if let Some(ref mut fsm) = self.pairs[idx].defense {
                 fsm.evaluate(&snap);
             }
         }
@@ -1846,7 +1875,7 @@ impl Track02ShadowSession {
         if pair.latest_ask_risk_scale <= 0.0 {
             quotes.ask = None;
         }
-        if let Some(ref fsm) = self.defense {
+        if let Some(ref fsm) = pair.defense {
             if quotes.bid.is_some() {
                 let scale = if bid_is_reduce {
                     1.0
@@ -1880,7 +1909,7 @@ impl Track02ShadowSession {
             pair.latest_ask_defense_scale = 1.0;
         }
         pair.latest_quotes = Some(quotes);
-        self.defense_blocked_entries += defense_blocked;
+        pair.defense_blocked_entries += defense_blocked;
         Ok(Some(quotes))
     }
 
@@ -2218,9 +2247,13 @@ impl Track02ShadowSession {
                 self.daily_loss.risk_scale()
             },
             halted: self.halted,
-            defense_state_transitions: self.defense.as_ref().map_or(0, DefenseFsm::transitions),
-            defense_blocked_entries: self.defense_blocked_entries,
-            defense_state: self.defense.as_ref().map(DefenseFsm::state),
+            defense_state_transitions: aggregate_defense_transitions(
+                self.pairs.iter().filter_map(|p| p.defense.as_ref()),
+            ),
+            defense_blocked_entries: self.pairs.iter().map(|p| p.defense_blocked_entries).sum(),
+            defense_state: aggregate_defense_state(
+                self.pairs.iter().filter_map(|p| p.defense.as_ref()),
+            ),
             max_gap_ms,
             stale_book_drops,
             clock_regression_drops,
@@ -2515,6 +2548,41 @@ struct Track03ArmRuntime {
     session_gated_ticks: u64,
     total_book_ticks: u64,
     halted: bool,
+    defense: Option<DefenseFsm>,
+    defense_blocked_entries: u64,
+}
+
+fn eval_track03_arm_defense(
+    arm: &mut Track03ArmRuntime,
+    now_ms: u64,
+    recv_ms: u64,
+    dl_util: f64,
+    clock_regressed_externally: bool,
+) {
+    let tel = arm.engine.telemetry();
+    let vol_base = arm
+        .cfg
+        .strategy
+        .quiet_regime_max_entry_vol_bps
+        .filter(|&v| v > 0.0)
+        .unwrap_or_else(|| arm.cfg.strategy.lead_cancel_threshold_bps.max(1.0));
+    let vol_shock_ratio = (tel.sigma_bps_per_sqrt_s / vol_base).max(0.0);
+    let snap = DefenseTelemetrySnapshot {
+        now_ms,
+        feed_staleness_ms: now_ms.saturating_sub(recv_ms),
+        feed_gap_ms: arm.target_feed.last_gap_ms,
+        vol_shock_ratio,
+        trailing_bid_markout_bps: tel.bid_markout_ewma_bps,
+        trailing_ask_markout_bps: tel.ask_markout_ewma_bps,
+        oracle_divergence_bps: tel.lead_gap_bps.abs(),
+        daily_loss_utilization: dl_util,
+        budget_cooldown_active: false,
+        budget_halted: false,
+        clock_regressed_externally,
+    };
+    if let Some(ref mut fsm) = arm.defense {
+        fsm.evaluate(&snap);
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2980,6 +3048,8 @@ pub struct Track03ArmReport {
     pub lagrangian_lambda: f64,
     pub lagrangian_spread_adjustment_bps: f64,
     pub jitter_deferred_ticks: u64,
+    pub defense_transitions: u64,
+    pub defense_blocked_entries: u64,
     pub halted: bool,
     pub target_feed: VenueFeedHealthReport,
     pub ref_feeds: Vec<VenueFeedHealthReport>,
@@ -3047,8 +3117,6 @@ pub struct Track03ShadowSession {
     arms: Vec<Track03ArmRuntime>,
     arm_by_symbol_id: HashMap<u16, usize>,
     daily_loss: DailyLossGuard,
-    defense: Option<DefenseFsm>,
-    defense_blocked_entries: u64,
     fill_evidence_mode: &'static str,
     halted: bool,
     peak_equity_usd: f64,
@@ -3058,7 +3126,6 @@ pub struct Track03ShadowSession {
 impl Track03ShadowSession {
     pub fn new(cfg: Track03ShadowConfig, initial_utc_day: i32) -> Result<Self> {
         cfg.validate()?;
-        let defense = cfg.defense.map(DefenseFsm::new).transpose()?;
         let daily_loss = DailyLossGuard::open(
             cfg.daily_loss_state_path.clone(),
             cfg.daily_loss_limit_pct,
@@ -3069,6 +3136,7 @@ impl Track03ShadowSession {
         let mut arm_by_symbol_id = HashMap::with_capacity(cfg.arms.len());
         for (idx, arm_cfg) in cfg.arms.iter().enumerate() {
             let engine = QueuePriorityMmEngine::new(arm_cfg.strategy.clone())?;
+            let defense = cfg.defense.map(DefenseFsm::new).transpose()?;
             arm_by_symbol_id.insert(arm_cfg.symbol_id, idx);
             let ref_slots = arm_cfg
                 .ref_exchange_ids
@@ -3141,6 +3209,8 @@ impl Track03ShadowSession {
                 session_gated_ticks: 0,
                 total_book_ticks: 0,
                 halted: false,
+                defense,
+                defense_blocked_entries: 0,
             });
         }
         Ok(Self {
@@ -3149,8 +3219,6 @@ impl Track03ShadowSession {
             arms,
             arm_by_symbol_id,
             daily_loss,
-            defense,
-            defense_blocked_entries: 0,
             fill_evidence_mode: "public_trade_prints",
             halted: false,
             max_drawdown_usd: 0.0,
@@ -3189,17 +3257,17 @@ impl Track03ShadowSession {
     }
 
     pub fn defense_state(&self) -> Option<DefenseState> {
-        self.defense.as_ref().map(DefenseFsm::state)
+        aggregate_defense_state(self.arms.iter().filter_map(|a| a.defense.as_ref()))
     }
 
     pub fn acknowledge_defense_reset(
         &mut self,
         snapshot: &DefenseTelemetrySnapshot,
     ) -> std::result::Result<DefenseState, ResetBlockedReason> {
-        match self.defense.as_mut() {
-            Some(fsm) => fsm.acknowledge_reconciled_reset(snapshot),
-            None => Err(ResetBlockedReason::NotHalted),
-        }
+        acknowledge_all_defense_resets(
+            self.arms.iter_mut().filter_map(|a| a.defense.as_mut()),
+            snapshot,
+        )
     }
 
     pub fn arm_ids(&self) -> impl Iterator<Item = (u16, u8, &[u8])> + '_ {
@@ -3531,30 +3599,13 @@ impl Track03ShadowSession {
             }
             self.check_equity_and_drawdown(utc_day);
             let dl_util = self.daily_loss.drawdown_budget_ratio(self.equity_usd());
-            if let Some(ref mut fsm) = self.defense {
-                let arm_ref = &self.arms[idx];
-                let tel = arm_ref.engine.telemetry();
-                let vol_base = arm_ref
-                    .cfg
-                    .strategy
-                    .quiet_regime_max_entry_vol_bps
-                    .filter(|&v| v > 0.0)
-                    .unwrap_or_else(|| arm_ref.cfg.strategy.lead_cancel_threshold_bps.max(1.0));
-                let vol_shock_ratio = (tel.sigma_bps_per_sqrt_s / vol_base).max(0.0);
-                fsm.evaluate(&DefenseTelemetrySnapshot {
-                    now_ms,
-                    feed_staleness_ms: now_ms.saturating_sub(recv_ms),
-                    feed_gap_ms: arm_ref.target_feed.last_gap_ms,
-                    vol_shock_ratio,
-                    trailing_bid_markout_bps: tel.bid_markout_ewma_bps,
-                    trailing_ask_markout_bps: tel.ask_markout_ewma_bps,
-                    oracle_divergence_bps: tel.lead_gap_bps.abs(),
-                    daily_loss_utilization: dl_util,
-                    budget_cooldown_active: false,
-                    budget_halted: false,
-                    clock_regressed_externally: obs == FeedObservation::ClockRegressed,
-                });
-            }
+            eval_track03_arm_defense(
+                &mut self.arms[idx],
+                now_ms,
+                recv_ms,
+                dl_util,
+                obs == FeedObservation::ClockRegressed,
+            );
             return Ok(None);
         }
 
@@ -3617,16 +3668,8 @@ impl Track03ShadowSession {
         } else {
             0.0
         };
-        let (
-            placed,
-            cancelled,
-            kept,
-            taker_exited,
-            sess_blocked,
-            resting_orders,
-            arm_halted,
-            defense_blocked_entries,
-        ) = {
+        let caution_scale = self.cfg.defense.map_or(1.0, |c| c.caution_size_scale);
+        let (placed, cancelled, kept, taker_exited, sess_blocked, resting_orders, arm_halted) = {
             let arm = &mut self.arms[idx];
             let sess_blocked = !arm.session_allows(session);
             if sess_blocked {
@@ -3701,30 +3744,8 @@ impl Track03ShadowSession {
                 now_ms,
             );
 
-            if let Some(ref mut fsm) = self.defense {
-                let tel = arm.engine.telemetry();
-                let vol_base = arm
-                    .cfg
-                    .strategy
-                    .quiet_regime_max_entry_vol_bps
-                    .filter(|&v| v > 0.0)
-                    .unwrap_or_else(|| arm.cfg.strategy.lead_cancel_threshold_bps.max(1.0));
-                let vol_shock_ratio = (tel.sigma_bps_per_sqrt_s / vol_base).max(0.0);
-                fsm.evaluate(&DefenseTelemetrySnapshot {
-                    now_ms,
-                    feed_staleness_ms: now_ms.saturating_sub(recv_ms),
-                    feed_gap_ms: arm.target_feed.last_gap_ms,
-                    vol_shock_ratio,
-                    trailing_bid_markout_bps: tel.bid_markout_ewma_bps,
-                    trailing_ask_markout_bps: tel.ask_markout_ewma_bps,
-                    oracle_divergence_bps: tel.lead_gap_bps.abs(),
-                    daily_loss_utilization: dl_util,
-                    budget_cooldown_active: false,
-                    budget_halted: false,
-                    clock_regressed_externally: false,
-                });
-            }
-            let defense_ref = self.defense.as_ref();
+            eval_track03_arm_defense(arm, now_ms, recv_ms, dl_util, false);
+            let arm_defense_state = arm.defense.as_ref().map(DefenseFsm::state);
             let mut defense_blocked_entries = 0_u64;
 
             let mut placed = 0_usize;
@@ -3748,7 +3769,9 @@ impl Track03ShadowSession {
                 if ro {
                     1.0
                 } else {
-                    defense_ref.map_or(1.0, |fsm| fsm.entry_size_scale(Some(def_side_for(s))))
+                    arm_defense_state.map_or(1.0, |st| {
+                        st.entry_size_scale(caution_scale, Some(def_side_for(s)))
+                    })
                 }
             };
             for act in actions {
@@ -3775,8 +3798,8 @@ impl Track03ShadowSession {
                             let meta = arm.resting_meta[pos];
                             let is_pure_reduce = arm.is_pure_reducing_order(side, qty, meta);
                             let defense_blocks_keep = !is_pure_reduce
-                                && defense_ref.is_some_and(|fsm| {
-                                    !fsm.permits_intent(
+                                && arm_defense_state.is_some_and(|st| {
+                                    !st.permits_intent(
                                         OrderIntentClass::RiskIncreasingEntry,
                                         Some(def_side_for(side)),
                                     )
@@ -3979,6 +4002,7 @@ impl Track03ShadowSession {
                     taker_exited = true;
                 }
             }
+            arm.defense_blocked_entries += defense_blocked_entries;
             (
                 placed,
                 cancelled,
@@ -3987,11 +4011,9 @@ impl Track03ShadowSession {
                 sess_blocked,
                 arm.scratch_resting.len(),
                 arm.halted || session_halted,
-                defense_blocked_entries,
             )
         };
 
-        self.defense_blocked_entries += defense_blocked_entries;
         self.check_equity_and_drawdown(utc_day);
         Ok(Some(Track03StepOutcome {
             utc_session: session,
@@ -4398,6 +4420,8 @@ impl Track03ShadowSession {
                     lagrangian_lambda: lag_lam,
                     lagrangian_spread_adjustment_bps: lag_adj,
                     jitter_deferred_ticks: a.jitter_deferred_ticks,
+                    defense_transitions: a.defense.as_ref().map_or(0, DefenseFsm::transitions),
+                    defense_blocked_entries: a.defense_blocked_entries,
                     halted: self.halted || a.halted,
                     target_feed: a.target_feed.report(),
                     ref_feeds: a.ref_slots.iter().map(|s| s.feed.report()).collect(),
@@ -4492,9 +4516,13 @@ impl Track03ShadowSession {
                 self.daily_loss.risk_scale()
             },
             halted: self.halted,
-            defense_state_transitions: self.defense.as_ref().map_or(0, DefenseFsm::transitions),
-            defense_blocked_entries: self.defense_blocked_entries,
-            defense_state: self.defense.as_ref().map(DefenseFsm::state),
+            defense_state_transitions: aggregate_defense_transitions(
+                self.arms.iter().filter_map(|a| a.defense.as_ref()),
+            ),
+            defense_blocked_entries: self.arms.iter().map(|a| a.defense_blocked_entries).sum(),
+            defense_state: aggregate_defense_state(
+                self.arms.iter().filter_map(|a| a.defense.as_ref()),
+            ),
             max_gap_ms,
             stale_book_drops,
             clock_regression_drops,

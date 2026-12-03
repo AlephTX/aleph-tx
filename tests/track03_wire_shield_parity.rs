@@ -1,3 +1,4 @@
+use aleph_tx::strategy::defense_fsm::DefenseFsmConfig;
 use aleph_tx::strategy::queue_priority_mm::QueuePriorityMmConfig;
 use aleph_tx::strategy::track_shadow::{
     Track03ArmShadowConfig, Track03RefPrintInput, Track03ShadowConfig, Track03ShadowSession,
@@ -497,6 +498,232 @@ fn compact_sweep_tracker_and_anchor_conserve_notional_under_heavy_burst_and_reba
             .observe(1_000 + i * 5, mid - 0.01, mid + 0.01, 20.0, 20.0, &cfg)
             .unwrap();
         assert!((obs.rolling_max_mid - 100.60).abs() <= 1e-9);
+    }
+}
+
+#[test]
+fn track03_multi_arm_defense_fsm_preserves_bit_identical_additivity() {
+    let mut base_cfg = base_track03_cfg(None);
+    base_cfg.arms[0].strategy.min_penny_spread_ticks = 4;
+    base_cfg.arms[0].strategy.quiet_regime_max_entry_vol_bps = None;
+    base_cfg.arms[0].strategy.quiet_regime_min_spread_to_vol = 0.0;
+    base_cfg.arms[0]
+        .strategy
+        .markout_shield_adverse_threshold_bps = 0.0;
+    base_cfg.arms[0].strategy.max_book_age_ms = 5_000;
+    base_cfg.arms[0].strategy.max_inventory_hold_ms = 120_000;
+
+    base_cfg.defense = Some(DefenseFsmConfig {
+        min_dwell_ms: 3_000,
+        side_defense_adverse_markout_bps: 1.5,
+        reduce_only_adverse_markout_bps: 15.0,
+        caution_vol_shock_ratio: 25.0,
+        reduce_only_vol_shock_ratio: 50.0,
+        halt_vol_shock_ratio: 100.0,
+        caution_feed_gap_ms: 2_500,
+        caution_feed_staleness_ms: 5_000,
+        reduce_only_feed_staleness_ms: 10_000,
+        halt_feed_staleness_ms: 20_000,
+        caution_size_scale: 0.50,
+        recovery_hysteresis_ratio: 0.80,
+        ..DefenseFsmConfig::default()
+    });
+
+    let mut clean_arm = base_cfg.arms[0].clone();
+    clean_arm.symbol = "SYM_CLEAN".to_string();
+    clean_arm.symbol_id = 1006;
+    let mut toxic_arm = base_cfg.arms[0].clone();
+    toxic_arm.symbol = "SYM_TOXIC".to_string();
+    toxic_arm.symbol_id = 1007;
+
+    let mut combined_cfg = base_cfg.clone();
+    combined_cfg.allowlisted_symbols = vec!["SYM_CLEAN".to_string(), "SYM_TOXIC".to_string()];
+    combined_cfg.arms = vec![clean_arm.clone(), toxic_arm.clone()];
+
+    let mut clean_cfg = base_cfg.clone();
+    clean_cfg.allowlisted_symbols = vec!["SYM_CLEAN".to_string()];
+    clean_cfg.arms = vec![clean_arm];
+
+    let mut toxic_cfg = base_cfg;
+    toxic_cfg.allowlisted_symbols = vec!["SYM_TOXIC".to_string()];
+    toxic_cfg.arms = vec![toxic_arm];
+
+    #[derive(Clone, Copy)]
+    enum Ev {
+        Bbo {
+            sid: u16,
+            ts: u64,
+            bid: f64,
+            ask: f64,
+        },
+        Print {
+            sid: u16,
+            ts: u64,
+            px: f64,
+            sz: f64,
+            buy_agg: bool,
+        },
+    }
+    let t0 = 1_795_564_800_000_u64;
+    let day = 20_790_i32;
+    let touch = |b: f64, a: f64, ts: u64| Track03Touch {
+        bid: b,
+        ask: a,
+        bid_sz: 20.0,
+        ask_sz: 20.0,
+        recv_ms: ts,
+    };
+
+    let mut stream = vec![
+        Ev::Bbo {
+            sid: 1006,
+            ts: t0,
+            bid: 99.95,
+            ask: 100.05,
+        },
+        Ev::Bbo {
+            sid: 1007,
+            ts: t0,
+            bid: 99.95,
+            ask: 100.05,
+        },
+        // Toxic arm fills Bid, then drops -14 bps -> enters SideDefense(Buy) at t0+1200.
+        Ev::Print {
+            sid: 1007,
+            ts: t0 + 100,
+            px: 99.94,
+            sz: 2.0,
+            buy_agg: false,
+        },
+        Ev::Bbo {
+            sid: 1007,
+            ts: t0 + 1_200,
+            bid: 99.82,
+            ask: 99.86,
+        },
+    ];
+    // Dense healthy ticks + round trip on SYM_CLEAN past min_dwell_ms = 3_000ms.
+    for k in 1..=8_u64 {
+        let ts = t0 + 1_000 + k * 500;
+        stream.push(Ev::Bbo {
+            sid: 1006,
+            ts,
+            bid: 99.95,
+            ask: 100.05,
+        });
+        if k == 1 {
+            stream.push(Ev::Print {
+                sid: 1006,
+                ts: ts + 50,
+                px: 99.94,
+                sz: 2.0,
+                buy_agg: false,
+            });
+        } else if k == 2 {
+            stream.push(Ev::Print {
+                sid: 1006,
+                ts: ts + 50,
+                px: 100.06,
+                sz: 2.0,
+                buy_agg: true,
+            });
+        }
+    }
+    // Toxic arm resumes after 3,500ms gap (>= 2,500ms caution gap) + toxic bid print after SYM_CLEAN healthy ticks.
+    stream.push(Ev::Bbo {
+        sid: 1007,
+        ts: t0 + 4_700,
+        bid: 99.82,
+        ask: 99.86,
+    });
+    stream.push(Ev::Print {
+        sid: 1007,
+        ts: t0 + 4_800,
+        px: 99.81,
+        sz: 2.0,
+        buy_agg: false,
+    });
+    stream.push(Ev::Bbo {
+        sid: 1007,
+        ts: t0 + 5_100,
+        bid: 99.82,
+        ask: 99.86,
+    });
+
+    let run = |cfg: Track03ShadowConfig| {
+        let mut sess = Track03ShadowSession::new(cfg, day).unwrap();
+        for ev in &stream {
+            match *ev {
+                Ev::Bbo { sid, ts, bid, ask } => {
+                    let _ = sess.on_target_bbo(sid, ts, touch(bid, ask, ts), day);
+                }
+                Ev::Print {
+                    sid,
+                    ts,
+                    px,
+                    sz,
+                    buy_agg,
+                } => {
+                    let _ = sess.on_trade_print(Track03TradePrintInput {
+                        symbol_id: sid,
+                        now_ms: ts,
+                        price: px,
+                        size: sz,
+                        is_buy_aggressor: buy_agg,
+                        recv_ms: ts,
+                        utc_day: day,
+                    });
+                }
+            }
+        }
+        sess.report()
+    };
+
+    let rep_both = run(combined_cfg);
+    let rep_clean = run(clean_cfg);
+    let rep_toxic = run(toxic_cfg);
+
+    let c_both = rep_both
+        .arms
+        .iter()
+        .find(|a| a.symbol == "SYM_CLEAN")
+        .unwrap();
+    let t_both = rep_both
+        .arms
+        .iter()
+        .find(|a| a.symbol == "SYM_TOXIC")
+        .unwrap();
+    let c_solo = &rep_clean.arms[0];
+    let t_solo = &rep_toxic.arms[0];
+
+    assert_eq!(c_both.defense_transitions, 0);
+    assert_eq!(c_both.defense_blocked_entries, 0);
+    assert!(t_both.defense_transitions >= 1);
+    assert!(t_both.defense_blocked_entries >= 1);
+
+    for (b, s, name) in [(c_both, c_solo, "SYM_CLEAN"), (t_both, t_solo, "SYM_TOXIC")] {
+        assert_eq!(b.fills, s.fills, "{name} fills");
+        assert_eq!(b.cancels, s.cancels, "{name} cancels");
+        assert_eq!(
+            b.defense_transitions, s.defense_transitions,
+            "{name} defense_transitions"
+        );
+        assert_eq!(
+            b.defense_blocked_entries, s.defense_blocked_entries,
+            "{name} defense_blocked_entries"
+        );
+        assert!(
+            (b.maker_volume_usd - s.maker_volume_usd).abs() <= 1e-12,
+            "{name} vol"
+        );
+        assert!(
+            (b.realized_pnl_usd - s.realized_pnl_usd).abs() <= 1e-12,
+            "{name} realized"
+        );
+        assert!(
+            (b.unrealized_pnl_usd - s.unrealized_pnl_usd).abs() <= 1e-12,
+            "{name} unrealized"
+        );
     }
 }
 
