@@ -221,7 +221,8 @@ impl<'a> same_kernel::SameKernelSession<'a> {
         unfilled_qty: Decimal,
     ) {
         let cancel_delay = self.cfg.execution_latency.cancel_delay_ms;
-        if cancel_delay == 0 || unfilled_qty <= Decimal::ZERO {
+        if cancel_delay == 0 || unfilled_qty <= Decimal::ZERO || !order.time_in_force.is_post_only()
+        {
             return;
         }
         record_replay_leg_cancel(self.budget_for_leg(order.leg), now_ms);

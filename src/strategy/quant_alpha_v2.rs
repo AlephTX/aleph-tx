@@ -537,6 +537,20 @@ impl QuantAlphaV2Gate {
         }
     }
 
+    pub fn evaluate_entry_by_symbol(
+        &mut self,
+        basket_peers: Option<&[(u16, SectorPeerSample)]>,
+        self_symbol_id: u16,
+    ) -> Option<QuantAlphaV2Block> {
+        if let Some(pairs) = basket_peers
+            && let Some(self_idx) = pairs.iter().position(|(sid, _)| *sid == self_symbol_id)
+        {
+            let samples: Vec<SectorPeerSample> = pairs.iter().map(|(_, s)| *s).collect();
+            return self.evaluate_entry(Some(&samples), self_idx);
+        }
+        self.evaluate_entry(None, 0)
+    }
+
     pub fn evaluate_entry(
         &mut self,
         basket_peers: Option<&[SectorPeerSample]>,

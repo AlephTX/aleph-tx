@@ -162,6 +162,7 @@ impl<'a> SameKernelSession<'a> {
                 } else {
                     OmsSide::Sell
                 },
+                // SimVenueGateway only holds resting handles for Alo/Gtt; finish_gw_order checks `order.time_in_force`.
                 time_in_force: if req.time_in_force.is_post_only() {
                     OmsTimeInForce::Alo
                 } else {
@@ -256,7 +257,7 @@ impl<'a> SameKernelSession<'a> {
             }
             (filled, vwap, fee_usd, realized_usd, remaining_qty)
         };
-        if remaining_qty > Decimal::ZERO {
+        if remaining_qty > Decimal::ZERO && order.time_in_force.is_post_only() {
             self.record_missed_cancel(now_ms, &order, remaining_qty);
         }
         if filled <= Decimal::ZERO && order.exec_at_ms > 0 {
@@ -374,7 +375,7 @@ impl<'a> SameKernelSession<'a> {
                     is_buy,
                     qty,
                     limit_price,
-                    time_in_force: OmsTimeInForce::Gtt,
+                    time_in_force: OmsTimeInForce::Ioc,
                     reduce_only,
                 },
                 SequentialAction::DispatchLeg2 {

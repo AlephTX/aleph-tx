@@ -239,12 +239,11 @@ fn portfolio_allocator_ranks_competitors_using_delayed_books_in_both_kernels() {
 }
 
 #[test]
-fn same_kernel_records_200ms_cancel_in_flight_toxic_fill_and_preserves_budget_windows() {
+fn same_kernel_ioc_single_shot_does_not_rematch_while_alo_keeps_cancel_in_flight_toxic_fill() {
+    // 1. IOC Leg1 misses at exec=1020 and is immediately canceled — later price improvement MUST NOT fill!
     let mut cfg = base_same_kernel_cfg(1_000, 1_500);
     cfg.execution_latency.primary_order_delay_ms = 20;
     cfg.execution_latency.cancel_delay_ms = 200;
-    // t=1000: Leg1 Buy limit=~100.08 submitted (`exec=1020`), misses ask=100.20 at t=1020 -> cancel sent (`ack=1220`).
-    // t=1100 (< 1220): ask drops to 99.90, trading through pending cancel -> toxic fill recorded!
     let frames = vec![
         mk_frame(1_000, "99.99", "100.00", "100.20", "100.21"),
         mk_frame(1_020, "100.19", "100.20", "100.35", "100.36"),
@@ -252,9 +251,63 @@ fn same_kernel_records_200ms_cancel_in_flight_toxic_fill_and_preserves_budget_wi
         mk_frame(1_300, "99.89", "99.90", "100.20", "100.21"),
     ];
     let rep = run_same_kernel_basis_replay(&cfg, &frames).unwrap();
+    assert_eq!(rep.entries_filled, 0, "IOC miss must cancel immediately");
+    assert_eq!(rep.cancel_in_flight_toxic_fills, 0);
+    assert_eq!(rep.terminal_inv_primary, 0.0);
+
+    // Same single-shot IOC invariant must hold under portfolio replay!
+    let mut port_cfg = cfg.clone();
+    port_cfg.initial_capital_usd = 250.0;
+    port_cfg.core.clip_usd = 50.0;
+    port_cfg.core.max_order_usd = 50.0;
+    let manifest = PortfolioReplayManifest {
+        portfolio_max_gross_notional_usd: Some(250.0),
+        shared_hedge_budget: None,
+        quota_priority: None,
+        synthetic_rate_limit_bursts: Vec::new(),
+        track02_allocator: None,
+        min_m_cum_trials: None,
+        entries: vec![PortfolioSymbolSpec {
+            symbol: "SYM_IOC".to_owned(),
+            venue_pair: "entropy_x_lighter".to_owned(),
+            config_path: PathBuf::from("ioc.json"),
+            tape_path: PathBuf::from("ioc.ndjson"),
+            max_notional_usd_override: None,
+            clip_usd_override: None,
+            base_imr_fraction: None,
+        }],
+    };
+    let port_rep =
+        run_same_kernel_portfolio_basis_replay(&manifest, &[port_cfg], vec![frames.clone()])
+            .unwrap();
+    assert_eq!(port_rep.symbols[0].report.entries_filled, 0);
+    assert_eq!(port_rep.symbols[0].report.cancel_in_flight_toxic_fills, 0);
+
+    // 2. Resting ALO with cancel_delay_ms=200 CAN take a cancel-in-flight toxic fill before cancel ack.
+    let mut sess = same_kernel::SameKernelSession::new_with_budgets(&cfg, None, 0).unwrap();
+    sess.step_frame_with_gate(&frames[0], None).unwrap();
+    let _ = sess
+        .submit_and_dispatch(
+            SameKernelSubmitReq {
+                kind: SameKernelOrderKind::EmergencyReduce { reduce_only: false },
+                leg: crate::strategy::sequential_basis::SequentialLeg::Entropy,
+                client_id: "alo-test-1".to_owned(),
+                is_buy: true,
+                qty: dec("0.5"),
+                limit_price: dec("100.05"),
+                time_in_force: OmsTimeInForce::Alo,
+                reduce_only: false,
+            },
+            &frames[0],
+        )
+        .unwrap();
+    for frame in &frames[1..] {
+        sess.step_frame_with_gate(frame, None).unwrap();
+    }
+    let alo_rep = sess.finalize_with_portfolio_stats().unwrap().0;
     assert!(
-        rep.cancel_in_flight_toxic_fills >= 1,
-        "200ms pending cancel must catch cross-through fill at t=1100"
+        alo_rep.cancel_in_flight_toxic_fills >= 1,
+        "resting ALO must catch cross-through fill while cancel is in flight"
     );
 
     // Explicit empty hedge_order_budget allows >40 creates in <60s without hidden LighterStandard 40/min limit;

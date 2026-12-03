@@ -5,6 +5,9 @@
 //! and strictly isolated from each other: separate configurations, runtime state,
 //! [`DailyLossGuard`] circuit breakers, and reports (`AGENTS.md` non-cross-subsidy contract).
 
+#[path = "track_shadow_t1.rs"]
+mod t1_exec;
+
 use crate::daily_loss::DailyLossGuard;
 use crate::order_budget::OrderIntentClass;
 use crate::strategy::basis_maker_hedge::{
@@ -426,6 +429,8 @@ struct Track01ArmRuntime {
     cfg: Track01ArmShadowConfig,
     engine: LeadLagTaker,
     open_pos: Option<OpenShadowPos>,
+    pending_entry: Option<t1_exec::PendingTrack01Entry>,
+    pending_exit: Option<t1_exec::PendingTrack01Exit>,
     last_tgt_touch: Option<LeadLagTouch>,
     last_alpha_obs_ms: Option<u64>,
     ref_feed: VenueFeedTracker,
@@ -651,6 +656,8 @@ impl Track01ShadowSession {
                 cfg: arm_cfg.clone(),
                 engine,
                 open_pos: None,
+                pending_entry: None,
+                pending_exit: None,
                 last_tgt_touch: None,
                 last_alpha_obs_ms: None,
                 ref_feed: VenueFeedTracker::new(arm_cfg.ref_exchange_id),
@@ -840,6 +847,14 @@ impl Track01ShadowSession {
             }
             (ref_obs, confirm_obs, tgt_obs)
         };
+        self.arms[arm_idx].settle_due_orders(
+            now_ms,
+            tgt_touch,
+            tgt_obs,
+            tgt_bid_sz,
+            tgt_ask_sz,
+            self.halted,
+        );
         // Check MTM equity & daily loss brake before sizing any new entry.
         self.check_equity_and_drawdown(utc_day);
 
@@ -907,7 +922,8 @@ impl Track01ShadowSession {
             }
         }
         let max_peer_age_ms = self.arms[arm_idx].cfg.strategy.max_ref_age_ms;
-        let peers_snapshot: Option<Vec<SectorPeerSample>> = self
+        let self_symbol_id = self.arms[arm_idx].cfg.symbol_id;
+        let peers_snapshot: Option<Vec<(u16, SectorPeerSample)>> = self
             .arms
             .iter()
             .filter(|a| a.alpha_gate.is_some())
@@ -922,7 +938,11 @@ impl Track01ShadowSession {
                             || a.last_alpha_obs_ms
                                 .is_some_and(|t| now_ms.saturating_sub(t) <= max_peer_age_ms)
                     })
-                    .filter_map(|(_, a)| a.alpha_gate.as_ref().map(QuantAlphaV2Gate::peer_sample))
+                    .filter_map(|(_, a)| {
+                        a.alpha_gate
+                            .as_ref()
+                            .map(|g| (a.cfg.symbol_id, g.peer_sample()))
+                    })
                     .collect()
             });
         let arm = &mut self.arms[arm_idx];
@@ -932,7 +952,9 @@ impl Track01ShadowSession {
                 let alpha_blocked = arm
                     .alpha_gate
                     .as_mut()
-                    .and_then(|g| g.evaluate_entry(peers_snapshot.as_deref(), arm_idx))
+                    .and_then(|g| {
+                        g.evaluate_entry_by_symbol(peers_snapshot.as_deref(), self_symbol_id)
+                    })
                     .is_some();
                 if alpha_blocked {
                     arm.engine.clear_position();
@@ -960,12 +982,8 @@ impl Track01ShadowSession {
                         .clip_usd
                         .min(arm.cfg.max_l1_depth_fraction * entry_l1_usd);
                     let notional = capped * risk_scale * defense_scale;
-                    if defense_scale <= 0.0 {
-                        arm.defense_blocked_entries += 1;
-                        arm.engine.clear_position();
-                        arm.skips += 1;
-                        emitted = LeadLagAction::Idle;
-                    } else if self.halted
+                    if defense_scale <= 0.0
+                        || self.halted
                         || ref_obs != FeedObservation::Fresh
                         || tgt_obs != FeedObservation::Fresh
                         || !tgt_touch.valid()
@@ -974,29 +992,19 @@ impl Track01ShadowSession {
                         || !notional.is_finite()
                         || notional <= 0.0
                     {
-                        // Synchronize decision state so skipped entries never trigger future phantom exits.
+                        if defense_scale <= 0.0 {
+                            arm.defense_blocked_entries += 1;
+                        }
                         arm.engine.clear_position();
                         arm.skips += 1;
                         emitted = LeadLagAction::Idle;
                     } else {
-                        arm.enter(side, tgt_touch, notional);
+                        arm.schedule_or_enter(now_ms, side, tgt_touch, notional);
                     }
                 }
             }
             LeadLagAction::Exit { .. } => {
-                if tgt_obs == FeedObservation::Fresh && tgt_touch.valid() {
-                    arm.exit(tgt_touch);
-                    // Shadow execution immediately confirms flat via authoritative exit fill hook.
-                    arm.engine.notify_exit_filled();
-                } else if arm.open_pos.is_none() {
-                    // Resynchronize cleanly if somehow out of sync with no shadow position open.
-                    arm.engine.clear_position();
-                } else {
-                    arm.blocks += 1;
-                    emitted = LeadLagAction::Blocked(
-                        crate::strategy::lead_lag_taker::LeadLagBlock::StaleTarget,
-                    );
-                }
+                emitted = arm.schedule_or_exit(now_ms, tgt_touch, tgt_obs, action);
             }
             LeadLagAction::Blocked(_) => {
                 arm.blocks += 1;
@@ -4082,8 +4090,9 @@ impl Track03ShadowSession {
             let Some(touch) = arm.last_valid_target_touch else {
                 return Ok(false);
             };
-            arm.activate_arrivals(now_ms, touch.bid, touch.bid_sz, touch.ask, touch.ask_sz);
-            arm.drain_pending_cancels(now_ms);
+            // Match each print against quote liveness at `recv_ms`, not delayed `now_ms`.
+            arm.activate_arrivals(recv_ms, touch.bid, touch.bid_sz, touch.ask, touch.ask_sz);
+            arm.drain_pending_cancels(recv_ms);
             if record_in_sweep_tracker {
                 arm.sweep_tracker
                     .record(now_ms, is_buy_aggressor, price * size);
@@ -4112,7 +4121,8 @@ impl Track03ShadowSession {
                 else {
                     continue;
                 };
-                if !arm.resting_meta[pos].activated {
+                if !arm.resting_meta[pos].activated || recv_ms < arm.resting_meta[pos].active_at_ms
+                {
                     continue;
                 }
                 let ord_px = arm.scratch_resting[pos].price;
@@ -4167,6 +4177,8 @@ impl Track03ShadowSession {
                     }
                 }
             }
+            arm.activate_arrivals(now_ms, touch.bid, touch.bid_sz, touch.ask, touch.ask_sz);
+            arm.drain_pending_cancels(now_ms);
 
             let taker_side = if is_buy_aggressor {
                 QuoteSide::Bid
@@ -4665,167 +4677,6 @@ mod tests {
     }
 
     #[test]
-    fn track01_l1_depth_cap_fee_and_drawdown_lifecycle() {
-        let mut s = Track01ShadowSession::new(t1_cfg(), utc_day_from_ms(1_000)).unwrap();
-        let mut t = 1_000_u64;
-        for _ in 0..15 {
-            let _ = step_t1(
-                &mut s,
-                1002,
-                t,
-                (ll_touch(99.99, 100.01, t), ll_touch(99.99, 100.01, t)),
-                (10.0, 10.0),
-                utc_day_from_ms(t),
-            )
-            .unwrap();
-            t += 100;
-        }
-        // Ref jumps +10 bp -> Long entry; tgt_ask = 100.01, tgt_ask_sz = 4.0 -> L1 = $400.04 -> 50% cap = $200.02.
-        let act = step_t1(
-            &mut s,
-            1002,
-            t,
-            (ll_touch(100.09, 100.11, t), ll_touch(99.99, 100.01, t)),
-            (10.0, 4.0),
-            utc_day_from_ms(t),
-        )
-        .unwrap();
-        assert!(matches!(
-            act,
-            Some(LeadLagAction::Enter {
-                side: LeadLagSide::Long,
-                ..
-            })
-        ));
-        let r1 = s.report();
-        assert!((r1.arms[0].open_notional_usd - 200.02).abs() < 1e-6);
-        assert!((r1.total_fees_usd - 200.02 * 2e-4).abs() < 1e-9);
-
-        // Target catches up (+10 bp) -> Exit after delay + hold (1200 ms) yields positive net PnL.
-        let exit_t = t + 1_200;
-        let act = step_t1(
-            &mut s,
-            1002,
-            exit_t,
-            (
-                ll_touch(100.09, 100.11, exit_t),
-                ll_touch(100.09, 100.11, exit_t),
-            ),
-            (10.0, 10.0),
-            utc_day_from_ms(exit_t),
-        )
-        .unwrap();
-        assert_eq!(
-            act,
-            Some(LeadLagAction::Exit {
-                side: LeadLagSide::Long
-            })
-        );
-        let r2 = s.report();
-        assert_eq!(r2.trades, 1);
-        assert_eq!(r2.wins, 1);
-        assert!(r2.realized_pnl_usd > 0.0);
-        assert!(r2.arms[0].open_side.is_none());
-    }
-
-    #[test]
-    fn track01_daily_loss_scales_and_halts_new_entries_while_allowing_exits() {
-        let mut cfg = t1_cfg();
-        cfg.capital_usd = 1_000.0;
-        cfg.daily_loss_limit_pct = 0.02; // $20 budget
-        cfg.arms[0].clip_usd = 500.0;
-        cfg.arms[0].taker_fee_bps = 0.0;
-        let mut s = Track01ShadowSession::new(cfg, utc_day_from_ms(1_000)).unwrap();
-
-        let mut t = 1_000_u64;
-        for _ in 0..15 {
-            let _ = step_t1(
-                &mut s,
-                1002,
-                t,
-                (ll_touch(99.99, 100.01, t), ll_touch(99.99, 100.01, t)),
-                (100.0, 100.0),
-                utc_day_from_ms(t),
-            )
-            .unwrap();
-            t += 100;
-        }
-        // Enter Long at 100.01 ($500 notional).
-        let act = step_t1(
-            &mut s,
-            1002,
-            t,
-            (ll_touch(100.09, 100.11, t), ll_touch(99.99, 100.01, t)),
-            (100.0, 100.0),
-            utc_day_from_ms(t),
-        )
-        .unwrap();
-        assert!(matches!(act, Some(LeadLagAction::Enter { .. })));
-
-        // Target drops 5% while position is open -> MTM loss ~$25 > $20 daily limit -> halts!
-        let mid_t = t + 500;
-        let _ = step_t1(
-            &mut s,
-            1002,
-            mid_t,
-            (ll_touch(95.0, 95.02, mid_t), ll_touch(94.99, 95.01, mid_t)),
-            (100.0, 100.0),
-            utc_day_from_ms(mid_t),
-        )
-        .unwrap();
-        assert!(s.is_halted());
-
-        // At exit_due_ms, exit MUST still execute even though halted!
-        let exit_t = t + 1_200;
-        let act = step_t1(
-            &mut s,
-            1002,
-            exit_t,
-            (
-                ll_touch(95.0, 95.02, exit_t),
-                ll_touch(94.99, 95.01, exit_t),
-            ),
-            (100.0, 100.0),
-            utc_day_from_ms(exit_t),
-        )
-        .unwrap();
-        assert_eq!(
-            act,
-            Some(LeadLagAction::Exit {
-                side: LeadLagSide::Long
-            })
-        );
-        assert_eq!(s.report().trades, 1);
-
-        // Subsequent signal while halted must NOT open a new position.
-        let mut t2 = exit_t + 50_000;
-        for _ in 0..15 {
-            let _ = step_t1(
-                &mut s,
-                1002,
-                t2,
-                (ll_touch(99.99, 100.01, t2), ll_touch(99.99, 100.01, t2)),
-                (100.0, 100.0),
-                utc_day_from_ms(t2),
-            )
-            .unwrap();
-            t2 += 100;
-        }
-        let act = step_t1(
-            &mut s,
-            1002,
-            t2,
-            (ll_touch(100.09, 100.11, t2), ll_touch(99.99, 100.01, t2)),
-            (100.0, 100.0),
-            utc_day_from_ms(t2),
-        )
-        .unwrap();
-        assert_eq!(act, Some(LeadLagAction::Idle));
-        assert_eq!(s.report().trades, 1);
-        assert!(s.report().skips >= 1);
-    }
-
-    #[test]
     fn track02_config_rejects_unready_fail_open_same_domain_and_fx_drag() {
         assert!(t2_cfg().validate().is_ok());
 
@@ -4987,6 +4838,7 @@ mod tests {
         cfg1.capital_usd = 1_000.0;
         cfg1.daily_loss_limit_pct = 0.02;
         cfg1.arms[0].clip_usd = 500.0;
+        cfg1.arms[0].strategy.taker_delay_ms = 0;
         let mut s1 = Track01ShadowSession::new(cfg1, utc_day_from_ms(10_000)).unwrap();
         let mut s2 = Track02ShadowSession::new(t2_cfg(), utc_day_from_ms(10_000)).unwrap();
 
@@ -5041,6 +4893,7 @@ mod tests {
         cfg.daily_loss_limit_pct = 0.02; // $20 budget; >= $10 drawdown -> tier 2 (0.50x)
         cfg.arms[0].clip_usd = 400.0;
         cfg.arms[0].taker_fee_bps = 0.0;
+        cfg.arms[0].strategy.taker_delay_ms = 0;
         let mut s = Track01ShadowSession::new(cfg, utc_day_from_ms(1_000)).unwrap();
 
         let mut t = 1_000_u64;
@@ -5350,7 +5203,9 @@ mod tests {
 
     #[test]
     fn track01_exit_confirms_flat_via_notify_exit_filled_and_handles_skip_distinctly() {
-        let mut s = Track01ShadowSession::new(t1_cfg(), utc_day_from_ms(1_000)).unwrap();
+        let mut cfg = t1_cfg();
+        cfg.arms[0].strategy.taker_delay_ms = 0;
+        let mut s = Track01ShadowSession::new(cfg, utc_day_from_ms(1_000)).unwrap();
         let mut t = 1_000_u64;
         for _ in 0..15 {
             let _ = step_t1(
@@ -5652,7 +5507,9 @@ mod tests {
 
     #[test]
     fn track01_stale_or_regressed_target_never_overwrites_mtm_or_fills_exit() {
-        let mut s = Track01ShadowSession::new(t1_cfg(), utc_day_from_ms(1_000)).unwrap();
+        let mut cfg = t1_cfg();
+        cfg.arms[0].strategy.taker_delay_ms = 0;
+        let mut s = Track01ShadowSession::new(cfg, utc_day_from_ms(1_000)).unwrap();
         let mut t = 1_000_u64;
         for _ in 0..15 {
             let _ = step_t1(
@@ -6393,6 +6250,7 @@ mod tests {
     fn track01_defense_fsm_throttles_caution_blocks_entries_and_preserves_exits() {
         let mut cfg = t1_cfg();
         cfg.arms[0].taker_fee_bps = 0.0;
+        cfg.arms[0].strategy.taker_delay_ms = 0;
         cfg.arms[0].strategy.max_dev_bps = 120.0;
         cfg.defense = Some(DefenseFsmConfig {
             caution_oracle_divergence_bps: 8.0,
@@ -6715,3 +6573,7 @@ mod tests {
 #[cfg(test)]
 #[path = "track_shadow_p0_tests.rs"]
 mod p0_tests;
+
+#[cfg(test)]
+#[path = "track_shadow_causality_tests.rs"]
+mod causality_tests;
