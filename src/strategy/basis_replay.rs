@@ -4227,6 +4227,9 @@ pub struct PortfolioReplayManifest {
     /// Optional opt-in Track 02 [`EdgePerQuotaAllocator`] cross-symbol quota gate.
     #[serde(default)]
     pub track02_allocator: Option<EdgePerQuotaConfig>,
+    /// Optional preregistered cumulative trial floor shared with `aleph-sealed-eval`.
+    #[serde(default)]
+    pub min_m_cum_trials: Option<u64>,
     pub entries: Vec<PortfolioSymbolSpec>,
 }
 
@@ -4250,6 +4253,9 @@ impl PortfolioReplayManifest {
         }
         if let Some(qp) = &self.quota_priority {
             qp.validate()?;
+        }
+        if let Some(m) = self.min_m_cum_trials {
+            ensure!(m > 0, "min_m_cum_trials must be > 0");
         }
         for entry in &self.entries {
             entry.validate()?;
@@ -4742,24 +4748,33 @@ fn load_portfolio_manifest_inputs(
     Ok((manifest, configs, streams))
 }
 
+fn run_portfolio_manifest_inner(
+    manifest_path: &Path,
+    legacy: bool,
+) -> Result<(PortfolioBasisReplayReport, Option<u64>)> {
+    let (manifest, configs, mut streams) = load_portfolio_manifest_inputs(manifest_path)?;
+    let use_same_kernel = !legacy
+        && configs.iter().all(|cfg| {
+            cfg.execution_latency.execution_mode == ReplayExecutionMode::SequentialBounded
+        });
+    let rep = if use_same_kernel {
+        same_kernel_portfolio::run_same_kernel_portfolio_with_streams(
+            &manifest,
+            &configs,
+            &mut streams,
+        )?
+    } else {
+        run_portfolio_with_streams(&manifest, &configs, &mut streams)?
+    };
+    Ok((rep, manifest.min_m_cum_trials))
+}
+
 /// Offline CLI loader and evaluator for `cross_venue basis-portfolio-replay <MANIFEST>`.
 /// A portfolio shares one quota scheduler, so every symbol must support the same kernel.
 pub fn run_portfolio_basis_manifest_file(
     manifest_path: &Path,
 ) -> Result<PortfolioBasisReplayReport> {
-    let (manifest, configs, mut streams) = load_portfolio_manifest_inputs(manifest_path)?;
-    if configs
-        .iter()
-        .all(|cfg| cfg.execution_latency.execution_mode == ReplayExecutionMode::SequentialBounded)
-    {
-        same_kernel_portfolio::run_same_kernel_portfolio_with_streams(
-            &manifest,
-            &configs,
-            &mut streams,
-        )
-    } else {
-        run_portfolio_with_streams(&manifest, &configs, &mut streams)
-    }
+    Ok(run_portfolio_manifest_inner(manifest_path, false)?.0)
 }
 
 /// Legacy portfolio replay loader & evaluator behind
@@ -4767,8 +4782,7 @@ pub fn run_portfolio_basis_manifest_file(
 pub fn run_portfolio_basis_manifest_file_legacy(
     manifest_path: &Path,
 ) -> Result<PortfolioBasisReplayReport> {
-    let (manifest, configs, mut streams) = load_portfolio_manifest_inputs(manifest_path)?;
-    run_portfolio_with_streams(&manifest, &configs, &mut streams)
+    Ok(run_portfolio_manifest_inner(manifest_path, true)?.0)
 }
 
 /// Paired synthetic diagnostic comparing classic hedge-leg fallback vs `PreferReduceOnlySurvivingLeg`
@@ -5286,6 +5300,10 @@ pub fn run_basis_replay_cli_args(args: &[String]) -> Result<serde_json::Value> {
 }
 
 /// Execute `cross_venue basis-portfolio-replay [--legacy-replay] MANIFEST` and apply `ALEPH_MCUM_TRIALS`.
+fn effective_mcum_trials(env: Option<u64>, manifest_min: Option<u64>) -> Option<u64> {
+    env.into_iter().chain(manifest_min).max()
+}
+
 pub fn run_portfolio_replay_cli_args(args: &[String]) -> Result<serde_json::Value> {
     let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
     let (legacy, manifest) = match args_ref.as_slice() {
@@ -5295,14 +5313,10 @@ pub fn run_portfolio_replay_cli_args(args: &[String]) -> Result<serde_json::Valu
             anyhow::bail!("Usage: cross_venue basis-portfolio-replay [--legacy-replay] MANIFEST")
         }
     };
-    let rep = if legacy {
-        run_portfolio_basis_manifest_file_legacy(Path::new(manifest))?
-    } else {
-        run_portfolio_basis_manifest_file(Path::new(manifest))?
-    };
+    let (rep, manifest_min_mcum) = run_portfolio_manifest_inner(Path::new(manifest), legacy)?;
     Ok(attach_mcum_trials_json(
         serde_json::to_value(&rep)?,
-        read_mcum_trials_env(),
+        effective_mcum_trials(read_mcum_trials_env(), manifest_min_mcum),
     ))
 }
 
@@ -7563,19 +7577,6 @@ mod tests {
             rep_capped.peak_portfolio_entry_reserved_gross_notional_usd <= 105.0,
             "max_order_usd=50 must cap clip_usd_override=150, got {}",
             rep_capped.peak_portfolio_entry_reserved_gross_notional_usd
-        );
-    }
-
-    #[test]
-    fn track02_same_event_parity_all_scenarios_pass() {
-        let rep = run_track02_same_event_parity().expect("Track 02 parity suite should run");
-        assert_eq!(rep.schema, "alephtx_track02_same_event_parity_v1");
-        assert_eq!(rep.scenarios_total, 4);
-        assert_eq!(rep.scenarios_passed, 4);
-        assert!(
-            rep.all_passed,
-            "all Track 02 same-event parity scenarios must pass: {:#?}",
-            rep.scenarios
         );
     }
 }

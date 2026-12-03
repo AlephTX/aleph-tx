@@ -617,6 +617,7 @@ fn ghost_wiring_track02_depth_clip_carry_exit_hybrid_and_portfolio_allocator() {
         synthetic_rate_limit_bursts: Vec::new(),
         quota_priority: None,
         track02_allocator: alloc,
+        min_m_cum_trials: None,
         entries: vec![
             PortfolioSymbolSpec {
                 symbol: "HIGH_EFF".into(),

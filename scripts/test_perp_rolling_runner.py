@@ -398,21 +398,29 @@ out_path.write_bytes(b"window-bytes")
             self.assertNotIn("Restart=", txt, msg=live_unit)
 
     def test_start_sd_watchdog_skips_notify_when_liveness_false(self) -> None:
+        import threading
         import time
 
         from perp_rolling_runner import start_sd_watchdog
 
         beats: list[bytes] = []
+        got_beat = threading.Event()
         alive = {"ok": False}
+
+        def _record_beat(msg: bytes) -> bool:
+            beats.append(msg)
+            got_beat.set()
+            return True
+
         stop_ev, th = start_sd_watchdog(
             interval_secs=0.01,
-            notify_fn=lambda msg: beats.append(msg) or True,
+            notify_fn=_record_beat,
             liveness_fn=lambda: alive["ok"],
         )
         time.sleep(0.05)
         self.assertEqual(beats, [])
         alive["ok"] = True
-        time.sleep(0.05)
+        self.assertTrue(got_beat.wait(timeout=2.0))
         stop_ev.set()
         th.join(timeout=1.0)
         self.assertGreaterEqual(len(beats), 1)

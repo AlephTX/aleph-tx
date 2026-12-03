@@ -192,6 +192,7 @@ fn portfolio_allocator_ranks_competitors_using_delayed_books_in_both_kernels() {
             off_hours_imr_multiplier: 1.0,
             max_single_symbol_quota_share: 0.45,
         }),
+        min_m_cum_trials: None,
         entries: vec![
             PortfolioSymbolSpec {
                 symbol: "SYM_A".to_owned(),
@@ -512,5 +513,107 @@ fn track02_carry_timeout_independence_adverse_preconvergence_exit_and_hybrid_ioc
     assert!(
         rep_hyb.orphan_unwind_fills >= 1,
         "hybrid hedge urgent IOC slice must fill across spread instead of 0-fill timeout: {rep_hyb:?}"
+    );
+}
+
+#[test]
+fn portfolio_manifest_accepts_min_m_cum_trials_and_enforces_cli_floor() {
+    let raw = serde_json::json!({
+        "portfolio_max_gross_notional_usd": 500.0,
+        "min_m_cum_trials": 1094,
+        "entries": [{
+            "symbol": "AAPL",
+            "venue_pair": "entropy_x_lighter",
+            "config_path": "cfg.json",
+            "tape_path": "tape.ndjson"
+        }]
+    });
+    let manifest: PortfolioReplayManifest =
+        serde_json::from_value(raw).expect("deny_unknown_fields must allow min_m_cum_trials");
+    assert_eq!(manifest.min_m_cum_trials, Some(1094));
+    manifest
+        .validate()
+        .expect("positive min_m_cum_trials valid");
+
+    let mut zero_manifest = manifest.clone();
+    zero_manifest.min_m_cum_trials = Some(0);
+    let err = zero_manifest.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("min_m_cum_trials must be > 0"),
+        "unexpected error: {err}"
+    );
+
+    let dir = std::env::temp_dir().join(format!(
+        "aleph_manifest_mcum_cli_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp manifest dir");
+
+    let mut cfg = base_same_kernel_cfg(1_000, 10_000);
+    cfg.execution_latency.primary_order_delay_ms = 0;
+    cfg.execution_latency.hedge_order_delay_ms = 0;
+    let tape_line = serde_json::json!({
+        "now_ms": 2_000,
+        "reference": { "price": "100", "timestamp_ms": 2_000, "mode": "live_external" },
+        "equity_session": null,
+        "legs": [
+            {
+                "book": {
+                    "market": "io:AAPL",
+                    "timestamp_ms": 2_000,
+                    "tradable": true,
+                    "bids": [{ "price": "99.98", "contracts": "5" }],
+                    "asks": [{ "price": "100.00", "contracts": "5" }],
+                    "available_notional": "1000"
+                },
+                "oracle": { "price": "100", "timestamp_ms": 2_000, "mode": "live_external" }
+            },
+            {
+                "book": {
+                    "market": "AAPL",
+                    "timestamp_ms": 2_000,
+                    "tradable": true,
+                    "bids": [{ "price": "100.20", "contracts": "5" }],
+                    "asks": [{ "price": "100.22", "contracts": "5" }],
+                    "available_notional": "1000"
+                },
+                "oracle": { "price": "100", "timestamp_ms": 2_000, "mode": "live_external" }
+            }
+        ]
+    });
+    std::fs::write(dir.join("cfg.json"), serde_json::to_string(&cfg).unwrap()).unwrap();
+    std::fs::write(dir.join("tape.ndjson"), format!("{tape_line}\n")).unwrap();
+    let manifest_path = dir.join("manifest.json");
+    std::fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
+
+    let report_json = run_portfolio_replay_cli_args(&[manifest_path
+        .to_string_lossy()
+        .into_owned()])
+    .expect("cross_venue basis-portfolio-replay CLI path must succeed with min_m_cum_trials");
+    let expected_floor = read_mcum_trials_env().map_or(1094, |e| e.max(1094));
+    assert_eq!(
+        report_json["m_cum_trials_applied"].as_u64(),
+        Some(expected_floor)
+    );
+    assert_eq!(effective_mcum_trials(None, None), None);
+    assert_eq!(effective_mcum_trials(Some(50), None), Some(50));
+    assert_eq!(effective_mcum_trials(None, Some(1094)), Some(1094));
+    assert_eq!(effective_mcum_trials(Some(50), Some(1094)), Some(1094));
+    assert_eq!(effective_mcum_trials(Some(2000), Some(1094)), Some(2000));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn track02_same_event_parity_all_scenarios_pass() {
+    let rep = run_track02_same_event_parity().expect("Track 02 parity suite should run");
+    assert_eq!(rep.schema, "alephtx_track02_same_event_parity_v1");
+    assert_eq!(rep.scenarios_total, 4);
+    assert_eq!(rep.scenarios_passed, 4);
+    assert!(
+        rep.all_passed,
+        "all Track 02 same-event parity scenarios must pass: {:#?}",
+        rep.scenarios
     );
 }

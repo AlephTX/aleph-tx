@@ -13,6 +13,17 @@ import telemetry_store
 from telemetry_store import TelemetryStore, apply_fill
 
 
+def _exec_safe_tempdir():
+    import sys
+
+    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from _test_tmp import exec_safe_tempdir
+
+    return exec_safe_tempdir(Path(__file__).resolve().parent)
+
+
 def fill(ts, side, price, size, fee, trade_id, coid=1, remaining=0.0, fee_source=None):
     """A Lighter fill line; without `fee_source` it is a legacy writer's."""
     record = {"type": "order", "ts_ms": ts, "kind": "filled", "client_order_id": coid,
@@ -1042,7 +1053,7 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
     def test_installer_requires_authoritative_unit_state(self):
         import os
         import subprocess
-        with tempfile.TemporaryDirectory() as tmp:
+        with _exec_safe_tempdir() as tmp:
             fake = Path(tmp) / "systemctl"
             fake.write_text('#!/bin/sh\nprintf "%s\\n" "$PROPERTY_REPLY"\nexit "$PROPERTY_RC"\n')
             fake.chmod(0o700)
@@ -1286,14 +1297,8 @@ class ExpandOnlyMigrationAndDeployTest(unittest.TestCase):
     def test_check_stopped_units_defaults_and_rollback_dry_run(self):
         import os
         import subprocess
-        import sys
 
-        scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
-        if scripts_dir not in sys.path:
-            sys.path.insert(0, scripts_dir)
-        from _test_tmp import exec_safe_tempdir
-
-        with exec_safe_tempdir(Path(__file__).resolve().parent) as tmp:
+        with _exec_safe_tempdir() as tmp:
             root = Path(tmp)
             fake_bin = root / "bin"
             fake_bin.mkdir()

@@ -1012,6 +1012,7 @@ fn build_portfolio_parity_fixture(
             off_hours_imr_multiplier: 1.5,
             max_single_symbol_quota_share: 0.80,
         }),
+        min_m_cum_trials: None,
         entries: vec![
             PortfolioSymbolSpec {
                 symbol: "SYMA".into(),
