@@ -243,6 +243,8 @@ pub enum ReplayEvent {
         recv_ms: Option<u64>,
         #[serde(default)]
         utc_day: Option<i32>,
+        #[serde(default)]
+        exchange_id: Option<u8>,
     },
 }
 

@@ -531,6 +531,35 @@ fn sweep_tracker_buckets_prevent_dust_eviction_and_l1_collapse_fires_at_t0() {
         shield.check_ref_anchor_sides(&obs1, 99.98, 100.02, 1_020, &empty, &empty),
         (true, false)
     );
+
+    // 2-step toxic sequence over shared 250ms window:
+    // Step 1 (t=2_040): -1.0bp move with 80% bid depletion (20 -> 4) sets collapse memory (< 1.5bp, no cancel yet).
+    // Step 2 (t=2_080): another -0.8bp (-1.8bp cumulative) with slightly thicker bid (5 > 4, ask > prev_bid) fires!
+    let mut anchor2 = RefWindowAnchor::new();
+    let _ = anchor2
+        .observe(2_000, 99.99, 100.01, 20.0, 20.0, &shield.cfg())
+        .unwrap();
+    let step1 = anchor2
+        .observe(2_040, 99.98, 100.00, 4.0, 20.0, &shield.cfg())
+        .unwrap();
+    assert!(step1.bid_l1_collapsed);
+    assert_eq!(
+        shield.check_ref_anchor_sides(&step1, 99.99, 100.01, 2_040, &empty, &empty),
+        (false, false)
+    );
+    let step2 = anchor2
+        .observe(2_080, 99.972, 99.992, 5.0, 20.0, &shield.cfg())
+        .unwrap();
+    assert!(step2.bid_l1_collapsed);
+    assert_eq!(
+        shield.check_ref_anchor_sides(&step2, 99.99, 100.01, 2_080, &empty, &empty),
+        (true, false)
+    );
+    anchor2.reset_side(true, step2.cur_mid);
+    let quiet = anchor2
+        .observe(2_100, 99.972, 99.992, 5.0, 20.0, &shield.cfg())
+        .unwrap();
+    assert!(!quiet.bid_l1_collapsed);
 }
 
 #[test]

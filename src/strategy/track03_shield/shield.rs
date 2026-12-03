@@ -98,8 +98,8 @@ pub struct RefAnchorObservation {
 /// never triggers cross-venue ping-pong cancellations.
 #[derive(Clone, Copy, Debug)]
 pub struct RefWindowAnchor {
-    /// `(bucket_id, latest_ts_ms, min_mid, max_mid)`
-    buckets: [(u64, u64, f64, f64); ANCHOR_BUCKETS],
+    /// `(bucket_id, latest_ts_ms, min_mid, max_mid, bid_collapsed, ask_collapsed)`
+    buckets: [(u64, u64, f64, f64, bool, bool); ANCHOR_BUCKETS],
     prev_bid: f64,
     prev_ask: f64,
     prev_bid_sz: f64,
@@ -118,7 +118,7 @@ impl RefWindowAnchor {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            buckets: [(0, 0, f64::INFINITY, 0.0); ANCHOR_BUCKETS],
+            buckets: [(0, 0, f64::INFINITY, 0.0, false, false); ANCHOR_BUCKETS],
             prev_bid: 0.0,
             prev_ask: 0.0,
             prev_bid_sz: 0.0,
@@ -172,17 +172,30 @@ impl RefWindowAnchor {
             slot.1 = slot.1.max(now_ms);
             slot.2 = slot.2.min(cur_mid);
             slot.3 = slot.3.max(cur_mid);
+            slot.4 |= bid_l1_collapsed;
+            slot.5 |= ask_l1_collapsed;
         } else {
-            *slot = (bucket_id, now_ms, cur_mid, cur_mid);
+            *slot = (
+                bucket_id,
+                now_ms,
+                cur_mid,
+                cur_mid,
+                bid_l1_collapsed,
+                ask_l1_collapsed,
+            );
         }
 
         let eff_win = cfg.anchor_window_ms.clamp(1, 400);
         let mut rolling_min = cur_mid;
         let mut rolling_max = cur_mid;
-        for &(_bid, ts, b_min, b_max) in &self.buckets {
+        let mut rolling_bid_col = bid_l1_collapsed;
+        let mut rolling_ask_col = ask_l1_collapsed;
+        for &(_bid, ts, b_min, b_max, b_col, a_col) in &self.buckets {
             if ts > 0 && ts <= now_ms && now_ms.saturating_sub(ts) <= eff_win {
                 rolling_min = rolling_min.min(b_min);
                 rolling_max = rolling_max.max(b_max);
+                rolling_bid_col |= b_col;
+                rolling_ask_col |= a_col;
             }
         }
 
@@ -196,13 +209,13 @@ impl RefWindowAnchor {
             rolling_max_mid: rolling_max,
             rolling_min_mid: rolling_min,
             cur_mid,
-            bid_l1_collapsed,
-            ask_l1_collapsed,
+            bid_l1_collapsed: rolling_bid_col,
+            ask_l1_collapsed: rolling_ask_col,
         })
     }
 
-    /// Re-anchor the triggered side's rolling extremum after a shield cancel fires so a single
-    /// jump does not trigger repeated cancels on subsequent quiet ticks.
+    /// Re-anchor the triggered side's rolling extremum and clear its collapse memory after a
+    /// shield cancel fires so a single jump does not trigger repeated cancels on subsequent ticks.
     pub fn reset_side(&mut self, is_bid: bool, cur_mid: f64) {
         if !cur_mid.is_finite() || cur_mid <= 0.0 {
             return;
@@ -213,8 +226,10 @@ impl RefWindowAnchor {
             }
             if is_bid {
                 slot.3 = slot.3.min(cur_mid);
+                slot.4 = false;
             } else {
                 slot.2 = slot.2.max(cur_mid);
+                slot.5 = false;
             }
         }
     }

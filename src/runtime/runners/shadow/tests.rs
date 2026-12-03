@@ -605,3 +605,99 @@ fn shadow_replay_mcum_trials_json_unset_and_set() {
 
     fs::remove_file(replay_path).unwrap();
 }
+
+#[test]
+fn track03_replay_routes_reference_trade_prints_to_lead_sweep_tracker() {
+    let cfg_toml = r#"
+capital_usd = 10000.0
+daily_loss_limit_pct = 0.05
+allowlisted_symbols = ["AAPL"]
+
+[[arms]]
+symbol = "AAPL"
+symbol_id = 1006
+target_exchange_id = 2
+ref_exchange_ids = [7]
+maker_fee_bps = 0.0
+taker_fee_bps = 0.0
+rebate_bps = 0.0
+queue_ahead_fraction = 0.0
+allowed_utc_sessions = ["overnight_asia", "us_extended", "weekend", "us_rth"]
+account_fee_status = "public_tier0_unverified"
+ioc_exit_delay_ms = 50
+cancel_delay_ms = 0
+max_l1_depth_fraction = 0.5
+
+[arms.lead_cancel_shield]
+adverse_move_bps = 1.5
+min_ref_mid = 1.0
+require_lead_book_collapse = true
+require_sweep_surge = true
+sweep_burst_window_ms = 500
+min_sweep_burst_notional_usd = 500.0
+min_sweep_burst_prints = 1
+
+[arms.strategy]
+tick_size = 0.01
+lot_size = 0.01
+min_notional_usd = 10.0
+maker_fee_bps = 0.0
+quote_notional_usd = 200.0
+max_position_notional_usd = 400.0
+ladder_levels = 1
+min_penny_spread_ticks = 99
+min_entry_edge_bps = 0.10
+lead_cancel_threshold_bps = 50.0
+basis_ewma_tau_ms = 120000.0
+inventory_skew_bps_per_full_limit = 2.0
+max_queue_keep_ticks = 3
+sweep_print_pull_ratio = 0.75
+sweep_cooldown_ms = 1200
+submit_rtt_ms = 0.0
+as_inventory_skew_gamma = 0.0
+vol_spread_mult = 0.0
+directional_markout_skew_mult = 0.0
+quiet_regime_min_spread_to_vol = 0.0
+max_book_age_ms = 5000
+max_session_loss_usd = 50.0
+max_inventory_hold_ms = 15000
+require_fresh_reference = false
+
+[arms.strategy.hedge_mode]
+mode = "passive_inventory_cycle"
+"#;
+    let cfg_path = temp_file("t3_ref_print.toml", cfg_toml);
+    let t0 = 1_795_564_800_000_u64;
+    let lines = [
+        format!(
+            r#"{{"kind":"track3_bbo","symbol_id":1006,"now_ms":{t0},"bid":99.95,"ask":100.05,"bid_sz":50.0,"ask_sz":50.0,"recv_ms":{t0}}}"#
+        ),
+        format!(
+            r#"{{"kind":"track3_ref","symbol_id":1006,"exchange_id":7,"now_ms":{t0},"bid":99.99,"ask":100.01,"bid_sz":10.0,"ask_sz":10.0,"recv_ms":{t0}}}"#
+        ),
+        format!(
+            r#"{{"kind":"track3_print","symbol_id":1006,"exchange_id":7,"now_ms":{},"price":99.99,"size":10.0,"is_buy_aggressor":false,"recv_ms":{}}}"#,
+            t0 + 10,
+            t0 + 10
+        ),
+        // Thickening bid_sz prevents L1 collapse, so only routed lead_sweep_tracker triggers cancel.
+        format!(
+            r#"{{"kind":"track3_ref","symbol_id":1006,"exchange_id":7,"now_ms":{},"bid":99.96,"ask":99.995,"bid_sz":50.0,"ask_sz":10.0,"recv_ms":{}}}"#,
+            t0 + 20,
+            t0 + 20
+        ),
+    ];
+    let replay_path = temp_file("t3_ref_print.jsonl", &lines.join("\n"));
+    let ShadowOutput::Track03(rep) =
+        run_replay(TrackKind::Track03, &cfg_path, &replay_path, &SystemClock).unwrap()
+    else {
+        panic!("expected Track03 report");
+    };
+    assert_eq!(rep.fills, 0, "ref trade print must not hit target fills");
+    assert!(
+        rep.lead_shield_cancels >= 1,
+        "routed Track3Print(exchange_id=7) must trigger lead_sweep_tracker cancel: {rep:?}"
+    );
+    fs::remove_file(cfg_path).unwrap();
+    fs::remove_file(replay_path).unwrap();
+}

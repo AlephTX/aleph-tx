@@ -258,17 +258,35 @@ fn replay_track03(
                 is_buy_aggressor,
                 recv_ms,
                 utc_day,
+                exchange_id,
             } => {
-                let day = utc_day.unwrap_or_else(|| utc_day_from_ms(now_ms));
-                let _ = session.on_trade_print(Track03TradePrintInput {
-                    symbol_id,
-                    now_ms,
-                    price,
-                    size,
-                    is_buy_aggressor,
-                    recv_ms: recv_ms.unwrap_or(now_ms),
-                    utc_day: day,
-                })?;
+                if let Some(exch_id) = exchange_id
+                    && session
+                        .config()
+                        .arms
+                        .iter()
+                        .any(|a| a.symbol_id == symbol_id && a.ref_exchange_ids.contains(&exch_id))
+                {
+                    let _ = session.on_reference_trade_print(
+                        symbol_id,
+                        exch_id,
+                        now_ms,
+                        price,
+                        size,
+                        is_buy_aggressor,
+                    );
+                } else {
+                    let day = utc_day.unwrap_or_else(|| utc_day_from_ms(now_ms));
+                    let _ = session.on_trade_print(Track03TradePrintInput {
+                        symbol_id,
+                        now_ms,
+                        price,
+                        size,
+                        is_buy_aggressor,
+                        recv_ms: recv_ms.unwrap_or(now_ms),
+                        utc_day: day,
+                    })?;
+                }
             }
             _ => {
                 bail!("Track 03 replay encountered non-Track3 event");
