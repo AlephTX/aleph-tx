@@ -3,6 +3,12 @@
 use aleph_exec::dst::{DstConfig, DstReport, run_dst_simulation};
 use std::collections::BTreeSet;
 use std::process::Command;
+use std::sync::RwLock;
+
+/// Prevent subprocess `fork()` during active in-process journal `flock` sessions on Linux:
+/// a child process briefly inherits `O_CLOEXEC` file descriptors between `fork()` and `execve()`,
+/// which would otherwise keep an `flock` alive across immediate WAL crash-recovery re-opens.
+static FORK_FLOCK_GUARD: RwLock<()> = RwLock::new(());
 
 const SEEDS: [u64; 16] = [
     1,
@@ -60,6 +66,7 @@ fn assert_report_invariants(report: &DstReport) {
 
 #[test]
 fn dst_multi_seed_matrix_is_byte_exact_and_invariant_safe() {
+    let _guard = FORK_FLOCK_GUARD.read().unwrap_or_else(|e| e.into_inner());
     let mut hashes = BTreeSet::new();
     let mut total_crashes = 0_u64;
     let mut total_ws_drops = 0_u64;
@@ -111,6 +118,7 @@ fn dst_multi_seed_matrix_is_byte_exact_and_invariant_safe() {
 
 #[test]
 fn dst_forced_crash_and_wal_recovery_advances_epoch_and_clears_orphans() {
+    let _guard = FORK_FLOCK_GUARD.read().unwrap_or_else(|e| e.into_inner());
     let cfg = DstConfig {
         seed: 20_260_401,
         steps: 180,
@@ -126,6 +134,7 @@ fn dst_forced_crash_and_wal_recovery_advances_epoch_and_clears_orphans() {
 
 #[test]
 fn dst_forced_rate_limit_429_502_and_ws_storm_recovers_cleanly() {
+    let _guard = FORK_FLOCK_GUARD.read().unwrap_or_else(|e| e.into_inner());
     let cfg = DstConfig {
         seed: 88_888,
         steps: 180,
@@ -148,6 +157,7 @@ fn dst_forced_rate_limit_429_502_and_ws_storm_recovers_cleanly() {
 
 #[test]
 fn cross_venue_dst_sim_cli_emits_deterministic_json_report() {
+    let _guard = FORK_FLOCK_GUARD.write().unwrap_or_else(|e| e.into_inner());
     let bin = env!("CARGO_BIN_EXE_cross_venue");
     let run_once = || {
         let out = Command::new(bin)
