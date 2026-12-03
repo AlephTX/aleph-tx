@@ -19,6 +19,8 @@ pub(crate) struct HistoricalOrder {
     pub(crate) owner_account_index: i64,
     pub(crate) status: String,
     pub(crate) filled_base_amount: Decimal,
+    #[serde(default)]
+    pub(crate) filled_quote_amount: Option<Decimal>,
     pub(crate) transaction_time: u64,
 }
 
@@ -402,20 +404,17 @@ mod tests {
             owner_account_index: 7,
             status: "open".into(),
             filled_base_amount: Decimal::new(2, 2),
+            filled_quote_amount: None,
             transaction_time: 30,
         };
         assert_eq!(terminal_fill_time(&[], &[123], 7, 4095).unwrap(), None);
-        assert_eq!(
-            terminal_fill_time(std::slice::from_ref(&order), &[123], 7, 4095).unwrap(),
-            None
-        );
+        let s = std::slice::from_ref(&order);
+        assert_eq!(terminal_fill_time(s, &[123], 7, 4095).unwrap(), None);
         order.status = "canceled-ioc".into();
-        assert_eq!(
-            terminal_fill_time(std::slice::from_ref(&order), &[123], 7, 4095).unwrap(),
-            Some(30)
-        );
-        assert!(terminal_fill_time(std::slice::from_ref(&order), &[123], 7, 4096).is_err());
-        assert!(terminal_fill_time(std::slice::from_ref(&order), &[123], 8, 4095).is_err());
+        let s = std::slice::from_ref(&order);
+        assert_eq!(terminal_fill_time(s, &[123], 7, 4095).unwrap(), Some(30));
+        assert!(terminal_fill_time(s, &[123], 7, 4096).is_err());
+        assert!(terminal_fill_time(s, &[123], 8, 4095).is_err());
         order.transaction_time = 0;
         assert!(terminal_fill_time(&[order], &[123], 7, 4095).is_err());
     }

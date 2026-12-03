@@ -2,9 +2,9 @@
 pub(crate) use super::reconcile::verify_shutdown_venue_state;
 use super::reconcile::{
     LegDispatchError, TrackedReservation, disarm_and_cancel_venues, handle_entropy_statuses,
-    reconcile_lighter_order_with_watermark, settle_dispatched_leg_outcome, tracked_meta,
-    verify_and_settle_shutdown_venues,
+    settle_dispatched_leg_outcome, tracked_meta, verify_and_settle_shutdown_venues,
 };
+use super::reconcile_watermark::{VenuePositionWatermarkGuard, reconcile_lighter_order_detail};
 use super::venues::{LiveHandles, fetch_live_books};
 use super::{FlattenOutcome, ShmBookFeed};
 use crate::exchange::{
@@ -14,6 +14,7 @@ use crate::exchanges::hyperliquid::{
     OrderAction, OrderWire, PerpMarket as HlPerpMarket, PerpOrder, TimeInForce as HlTif,
 };
 use crate::exchanges::lighter::trading::LighterTrading;
+use crate::exchanges::lighter::trading::pre_send::PlaceOrderPreSendError;
 use crate::execution::journal::{ExecutionJournal, ExecutionJournalRecord};
 use crate::execution::types::JournalNs;
 use crate::order_budget::{SharedPortfolioGrossLedger, looks_like_rate_limit_error};
@@ -42,6 +43,7 @@ pub(crate) struct LiveExecCtx<'a> {
     pub(crate) gateway: &'a LiveVenueGateway<SystemClock>,
     pub(crate) exposure_ledger: &'a Arc<ExposureReservationLedger>,
     pub(crate) active_reservations: &'a mut HashMap<String, TrackedReservation>,
+    pub(crate) watermark_guard: &'a mut VenuePositionWatermarkGuard,
     pub(crate) started_mono_ns: u64,
     pub(crate) clock: &'a SystemClock,
 }
@@ -587,26 +589,45 @@ async fn execute_lighter_leg(
         OmsTimeInForce::Alo => LighterOrderType::PostOnly,
         OmsTimeInForce::Ioc | OmsTimeInForce::Gtt | OmsTimeInForce::Fok => LighterOrderType::Ioc,
     };
-    let lt_err = |err: anyhow::Error, lighter_coi: Option<i64>| LegDispatchError::Uncertain {
+    let lt_err = |err: anyhow::Error,
+                  lighter_coi: Option<i64>,
+                  qty: Decimal,
+                  limit_price: Decimal| LegDispatchError::Uncertain {
         err,
         meta: Box::new(tracked_meta(
             order_req,
-            order_req.qty,
-            order_req.limit_price,
+            qty,
+            limit_price,
             before_ev.position,
             None,
             lighter_coi,
         )),
     };
+    let journal = &mut *ctx.journal;
+    let clock = ctx.clock;
     let submit_res = ctx
         .lighter_trading
-        .place_order(LighterOrderParams {
-            side,
-            size: qty_f,
-            price: px_f,
-            order_type: lt_type,
-            reduce_only: order_req.reduce_only,
-        })
+        .place_order_with_pre_send_hook(
+            LighterOrderParams {
+                side,
+                size: qty_f,
+                price: px_f,
+                order_type: lt_type,
+                reduce_only: order_req.reduce_only,
+            },
+            |id| {
+                journal.append(&ExecutionJournalRecord::IntentAccepted202 {
+                    client_id: order_req.client_id.to_owned(),
+                    order_id: Some(id.tx_hash.clone()),
+                    journal_ns: JournalNs(clock.now_unix_ns()),
+                    http_status: None,
+                    status: Some(format!(
+                        "signed_pre_send:coi={};qty={};price={}",
+                        id.client_order_index, id.normalized_size, id.normalized_price
+                    )),
+                })
+            },
+        )
         .await;
     match submit_res {
         Ok(res) => {
@@ -622,8 +643,8 @@ async fn execute_lighter_leg(
                     http_status: Some(200),
                     status: Some(format!("submitted:coi={}", res.client_order_index)),
                 })
-                .map_err(|e| lt_err(e, coi))?;
-            let (filled, status_lbl) = reconcile_lighter_order_with_watermark(
+                .map_err(|e| lt_err(e, coi, order_req.qty, order_req.limit_price))?;
+            let confirmed = reconcile_lighter_order_detail(
                 ctx.lighter_trading,
                 order_req.client_id,
                 res.client_order_index,
@@ -632,21 +653,32 @@ async fn execute_lighter_leg(
                 order_req.qty,
             )
             .await
-            .map_err(|e| lt_err(e, coi))?;
+            .map_err(|e| lt_err(e, coi, order_req.qty, order_req.limit_price))?;
+            ctx.watermark_guard.advance_lighter(
+                confirmed
+                    .fill_watermark
+                    .max(confirmed.position_watermark.unwrap_or(0)),
+            );
             ctx.journal
                 .append(&ExecutionJournalRecord::IntentTerminal {
                     client_id: order_req.client_id.to_owned(),
                     order_id: Some(res.tx_hash.clone()),
-                    status: status_lbl.clone(),
-                    filled_qty: filled.to_string(),
-                    avg_price: Some(order_req.limit_price.to_string()),
+                    status: confirmed.status.clone(),
+                    filled_qty: confirmed.filled_qty.to_string(),
+                    avg_price: confirmed.avg_fill_px.map(|p| p.to_string()),
                     journal_ns: JournalNs(ctx.clock.now_unix_ns()),
                     positions: Some(ctx.engine.position_audit()),
                 })
-                .map_err(|e| lt_err(e, coi))?;
-            Ok((filled, order_req.limit_price, Some(res.tx_hash), status_lbl))
+                .map_err(|e| lt_err(e, coi, order_req.qty, order_req.limit_price))?;
+            Ok((
+                confirmed.filled_qty,
+                confirmed.avg_fill_px.unwrap_or(Decimal::ZERO),
+                Some(res.tx_hash),
+                confirmed.status,
+            ))
         }
-        Err(err) => {
+        Err(PlaceOrderPreSendError::PreSubmit(err)) => Err(LegDispatchError::PreSubmit(err)),
+        Err(PlaceOrderPreSendError::PostSign { err, identity }) => {
             let msg = format!("{err:#}");
             if looks_like_rate_limit_error(&msg) {
                 let _ = ctx.engine.budget_mut().record_rate_limit(
@@ -655,7 +687,16 @@ async fn execute_lighter_leg(
                     Some(60_000),
                 );
             }
-            Err(lt_err(err, None))
+            let norm_qty =
+                Decimal::from_f64_retain(identity.normalized_size).unwrap_or(order_req.qty);
+            let norm_px = Decimal::from_f64_retain(identity.normalized_price)
+                .unwrap_or(order_req.limit_price);
+            Err(lt_err(
+                err,
+                Some(identity.client_order_index),
+                norm_qty,
+                norm_px,
+            ))
         }
     }
 }

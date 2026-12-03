@@ -1,10 +1,13 @@
 //! Dedicated `Entropy (io: HIP-3 0.30/0.90 bps) <-> Lighter Core (Standard 0/0 bps)`
 //! SequentialBounded Basis Arbitrage Runner.
 
+#[cfg(test)]
+mod batch3_tests;
 mod live;
 mod live_exec;
 mod preflight;
 mod reconcile;
+mod reconcile_watermark;
 mod shadow;
 #[cfg(test)]
 mod tests;

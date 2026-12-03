@@ -175,6 +175,7 @@ pub async fn run_canary_live(
     let exposure_ledger = default_live_exposure_ledger();
     let mut active_reservations: HashMap<String, super::reconcile::TrackedReservation> =
         HashMap::new();
+    let mut watermark_guard = super::reconcile_watermark::VenuePositionWatermarkGuard::default();
 
     let mut exec_ctx = LiveExecCtx {
         handles: &handles,
@@ -184,6 +185,7 @@ pub async fn run_canary_live(
         gateway: &gateway,
         exposure_ledger: &exposure_ledger,
         active_reservations: &mut active_reservations,
+        watermark_guard: &mut watermark_guard,
         started_mono_ns,
         clock,
     };
@@ -284,19 +286,43 @@ pub async fn run_canary_live(
 
                 let inv_e = parse_hl_market_position(&dex_st, &cfg.hl_coin)?;
                 let inv_l = lt_pos.position;
-                exec_ctx
-                    .handles
-                    .lighter_tracker
-                    .force_sync_position(inv_l.to_f64().unwrap_or(0.0));
-                exec_ctx
-                    .engine
-                    .reconcile_positions(inv_e, inv_l, now_ms, now_ms, now_ms);
-                sync_portfolio_ledger(
-                    portfolio_ledger.as_ref(),
-                    exec_ctx.engine,
-                    cached_hl_market.oracle_price.to_f64().unwrap_or(0.0),
-                    now_ms,
-                );
+                match exec_ctx.watermark_guard.accept_periodic_refresh(
+                    dex_st.time,
+                    lt_pos.transaction_time,
+                    !exec_ctx.active_reservations.is_empty(),
+                ) {
+                    super::reconcile_watermark::RefreshDecision::Accept {
+                        entropy_ms,
+                        lighter_tx_time,
+                    } => {
+                        exec_ctx
+                            .handles
+                            .lighter_tracker
+                            .force_sync_position(inv_l.to_f64().unwrap_or(0.0));
+                        exec_ctx.engine.reconcile_positions(
+                            inv_e,
+                            inv_l,
+                            entropy_ms,
+                            lighter_tx_time,
+                            now_ms,
+                        );
+                        sync_portfolio_ledger(
+                            portfolio_ledger.as_ref(),
+                            exec_ctx.engine,
+                            cached_hl_market.oracle_price.to_f64().unwrap_or(0.0),
+                            now_ms,
+                        );
+                    }
+                    rejected => {
+                        tracing::warn!(
+                            ?rejected,
+                            hl_time = dex_st.time,
+                            lt_tx_time = ?lt_pos.transaction_time,
+                            active_reservations = exec_ctx.active_reservations.len(),
+                            "skipping stale/unverified periodic position refresh to protect confirmed watermark"
+                        );
+                    }
+                }
 
                 let hl_eq = aggregate_multi_dex_equity(&core_st, &[(&cfg.hl_dex, &dex_st)])?
                     .to_f64()

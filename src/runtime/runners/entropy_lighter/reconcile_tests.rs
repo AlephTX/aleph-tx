@@ -58,6 +58,7 @@ fn lt_hist(coi: i64, status: &str, filled: &str, tx_time: u64) -> HistoricalOrde
         owner_account_index: 7,
         status: status.into(),
         filled_base_amount: d(filled),
+        filled_quote_amount: None,
         transaction_time: tx_time,
     }
 }

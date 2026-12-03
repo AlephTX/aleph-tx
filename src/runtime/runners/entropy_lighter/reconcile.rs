@@ -1,5 +1,8 @@
 use super::FlattenOutcome;
 use super::live_exec::{LiveExecCtx, LiveLegOrder};
+use super::reconcile_watermark::{
+    lighter_order_avg_fill_price, verify_lighter_order_terminal_detail,
+};
 use super::venues::{LiveHandles, parse_hl_market_position};
 use crate::exchanges::hyperliquid::{
     self, CancelByCloidAction, CancelByCloidWire, ExecutionStatus as HlExecutionStatus, PerpOrder,
@@ -11,7 +14,7 @@ use crate::execution::types::JournalNs;
 use crate::order_budget::looks_like_rate_limit_error;
 use crate::strategy::sequential_basis::{EntropyLighterConfig, SequentialLeg};
 use aleph_domain::Clock;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use rust_decimal::Decimal;
 use std::collections::{BTreeSet, HashMap};
 
@@ -236,6 +239,7 @@ pub(crate) async fn reconcile_hl_resting_cancel_with_watermark(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn verify_lighter_order_terminal_with_watermark(
     client_order_index: i64,
     is_buy: bool,
@@ -245,55 +249,19 @@ pub(crate) fn verify_lighter_order_terminal_with_watermark(
     history: &[HistoricalOrder],
     after_ev: &PositionEvidence,
 ) -> Result<Option<(Decimal, String)>> {
-    ensure!(
-        client_order_index > 0,
-        "Lighter order missing positive client_order_index"
-    );
-    if active_orders
-        .iter()
-        .any(|o| o.client_order_index == client_order_index)
-    {
-        return Ok(None);
-    }
-    let (order, fill_watermark) = match order_state(
-        history,
+    Ok(verify_lighter_order_terminal_detail(
         client_order_index,
-        after_ev.account_index,
-        after_ev.market_id,
-    )? {
-        OrderState::Missing | OrderState::Live(_) => return Ok(None),
-        OrderState::Terminal {
-            order,
-            fill_watermark,
-        } => (order, fill_watermark),
-    };
-    ensure!(
-        order.filled_base_amount <= order_qty,
-        "Lighter filled quantity {} exceeds submitted size {}",
-        order.filled_base_amount,
-        order_qty
-    );
-    if !after_ev.covers(fill_watermark) {
-        return Ok(None);
-    }
-    let delta = if is_buy {
-        after_ev.position.checked_sub(before_pos)
-    } else {
-        before_pos.checked_sub(after_ev.position)
-    }
-    .context("Invalid Lighter position delta")?;
-    ensure!(
-        delta >= Decimal::ZERO && delta <= order_qty,
-        "Lighter account position delta {} contradicts submitted size {}",
-        delta,
-        order_qty
-    );
-    if delta != order.filled_base_amount {
-        return Ok(None);
-    }
-    Ok(Some((order.filled_base_amount, order.status.clone())))
+        is_buy,
+        before_pos,
+        order_qty,
+        active_orders,
+        history,
+        after_ev,
+    )?
+    .map(|c| (c.filled_qty, c.status)))
 }
 
+#[cfg(test)]
 pub(crate) async fn reconcile_lighter_order_with_watermark(
     lighter_trading: &LighterTrading,
     client_id: &str,
@@ -302,62 +270,19 @@ pub(crate) async fn reconcile_lighter_order_with_watermark(
     before_pos: Decimal,
     order_qty: Decimal,
 ) -> Result<(Decimal, String)> {
-    ensure!(
-        client_order_index > 0,
-        "Lighter order {client_id} has invalid client_order_index {client_order_index}"
-    );
-    for attempt in 0..RECONCILE_MAX_ATTEMPTS {
-        let round: Result<Option<(Decimal, String)>> = async {
-            let active_orders = lighter_trading.get_active_orders().await?;
-            if active_orders
-                .iter()
-                .any(|o| o.client_order_index == client_order_index)
-            {
-                return Ok(None);
-            }
-            let history = lighter_trading
-                .account_orders_by_client_ids(&[client_order_index])
-                .await?;
-            let after_ev = lighter_trading.position_evidence().await?;
-            verify_lighter_order_terminal_with_watermark(
-                client_order_index,
-                is_buy,
-                before_pos,
-                order_qty,
-                &active_orders,
-                &history,
-                &after_ev,
-            )
-        }
-        .await;
-        match round {
-            Ok(Some(confirmed)) => return Ok(confirmed),
-            Ok(None) => {}
-            Err(err) if attempt + 1 >= RECONCILE_MAX_ATTEMPTS => {
-                return Err(err).context(format!(
-                    "Lighter terminal + watermark reconcile failed for {client_id} (coi={client_order_index})"
-                ));
-            }
-            Err(err) => {
-                if err
-                    .downcast_ref::<crate::exchanges::lighter::trading::recovery::OrderContradiction>()
-                    .is_some()
-                {
-                    return Err(err);
-                }
-            }
-        }
-        if attempt + 1 < RECONCILE_MAX_ATTEMPTS {
-            let shift = u32::try_from(attempt.min(5)).unwrap_or(5);
-            let delay_ms = RECONCILE_BASE_MS.saturating_mul(1_u64 << shift);
-            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-        }
-    }
-    bail!(
-        "Lighter order {client_id} (coi={client_order_index}) remained open or lacked authoritative terminal history + position watermark confirmation"
+    let confirmed = super::reconcile_watermark::reconcile_lighter_order_detail(
+        lighter_trading,
+        client_id,
+        client_order_index,
+        is_buy,
+        before_pos,
+        order_qty,
     )
+    .await?;
+    Ok((confirmed.filled_qty, confirmed.status))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn settle_shutdown_reservations_from_evidence(
     active_reservations: &mut HashMap<String, TrackedReservation>,
@@ -369,6 +294,31 @@ pub(crate) fn settle_shutdown_reservations_from_evidence(
     lt_pos_ev: Option<&PositionEvidence>,
     lt_history: Option<&[HistoricalOrder]>,
     mut on_verified: impl FnMut(&TrackedOrderMeta, Decimal, &str) -> Result<()>,
+) -> Vec<(String, Decimal, String)> {
+    settle_shutdown_reservations_from_evidence_with_px(
+        active_reservations,
+        hl_coin,
+        hl_open,
+        hl_dex_state,
+        hl_lookups,
+        lt_open,
+        lt_pos_ev,
+        lt_history,
+        |meta, filled, _avg_px, status| on_verified(meta, filled, status),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn settle_shutdown_reservations_from_evidence_with_px(
+    active_reservations: &mut HashMap<String, TrackedReservation>,
+    hl_coin: &str,
+    hl_open: Option<&[hyperliquid::OpenOrder]>,
+    hl_dex_state: Option<&hyperliquid::AccountState>,
+    hl_lookups: &HashMap<String, hyperliquid::OrderLookup>,
+    lt_open: Option<&[OrderDetail]>,
+    lt_pos_ev: Option<&PositionEvidence>,
+    lt_history: Option<&[HistoricalOrder]>,
+    mut on_verified: impl FnMut(&TrackedOrderMeta, Decimal, Option<Decimal>, &str) -> Result<()>,
 ) -> Vec<(String, Decimal, String)> {
     let hl_count = active_reservations
         .values()
@@ -384,7 +334,7 @@ pub(crate) fn settle_shutdown_reservations_from_evidence(
         let Some(meta) = active_reservations.get(&cid).map(|r| r.meta.clone()) else {
             continue;
         };
-        let verified: Option<(Decimal, String)> = match meta.leg {
+        let verified: Option<(Decimal, Option<Decimal>, String)> = match meta.leg {
             SequentialLeg::Entropy => {
                 if hl_count != 1 {
                     tracing::warn!(
@@ -413,7 +363,7 @@ pub(crate) fn settle_shutdown_reservations_from_evidence(
                         dex_state,
                         hl_coin,
                     ) {
-                        Ok(Some(filled)) => Some((filled, "terminal".to_owned())),
+                        Ok(Some(filled)) => Some((filled, None, "terminal".to_owned())),
                         Ok(None) => None,
                         Err(err) => {
                             tracing::error!(error = %err, client_id = cid, "retaining HL shutdown reservation after lookup contradiction");
@@ -435,7 +385,7 @@ pub(crate) fn settle_shutdown_reservations_from_evidence(
                 if let (Some(open), Some(pos_ev), Some(history)) = (lt_open, lt_pos_ev, lt_history)
                 {
                     let check = if lt_count == 1 {
-                        verify_lighter_order_terminal_with_watermark(
+                        verify_lighter_order_terminal_detail(
                             coi,
                             meta.is_buy,
                             meta.before_pos,
@@ -444,6 +394,7 @@ pub(crate) fn settle_shutdown_reservations_from_evidence(
                             history,
                             pos_ev,
                         )
+                        .map(|opt| opt.map(|c| (c.filled_qty, c.avg_fill_px, c.status)))
                     } else if open.iter().any(|o| o.client_order_index == coi) {
                         Ok(None)
                     } else {
@@ -459,7 +410,13 @@ pub(crate) fn settle_shutdown_reservations_from_evidence(
                                         meta.qty
                                     ))
                                 } else if pos_ev.covers(fill_watermark) {
-                                    Ok(Some((order.filled_base_amount, order.status.clone())))
+                                    lighter_order_avg_fill_price(order).map(|avg_px| {
+                                        Some((
+                                            order.filled_base_amount,
+                                            avg_px,
+                                            order.status.clone(),
+                                        ))
+                                    })
                                 } else {
                                     Ok(None)
                                 }
@@ -480,8 +437,8 @@ pub(crate) fn settle_shutdown_reservations_from_evidence(
                 }
             }
         };
-        if let Some((filled, status)) = verified {
-            if let Err(err) = on_verified(&meta, filled, &status) {
+        if let Some((filled, avg_px, status)) = verified {
+            if let Err(err) = on_verified(&meta, filled, avg_px, &status) {
                 tracing::error!(
                     error = %err,
                     client_id = cid,
@@ -584,15 +541,31 @@ pub(crate) async fn verify_and_settle_shutdown_venues(
         lt_pos_res,
         outcome,
     ) {
-        ctx.engine
-            .reconcile_positions(inv_e, inv_l, verify_ms, verify_ms, verify_ms);
+        let hl_time_ms = dex_state_res
+            .as_ref()
+            .ok()
+            .map(|s| s.time)
+            .filter(|&t| t > 0)
+            .unwrap_or(verify_ms);
+        let lt_tx_time = lt_pos_ev_res.as_ref().ok().and_then(|p| p.transaction_time);
+        ctx.watermark_guard.advance_entropy(hl_time_ms);
+        if let Some(t) = lt_tx_time {
+            ctx.watermark_guard.advance_lighter(t);
+        }
+        ctx.engine.reconcile_positions(
+            inv_e,
+            inv_l,
+            hl_time_ms,
+            lt_tx_time.unwrap_or(verify_ms),
+            verify_ms,
+        );
     }
 
     if !ctx.active_reservations.is_empty() {
         let pos_audit = ctx.engine.position_audit();
         let journal = &mut *ctx.journal;
         let clock = ctx.clock;
-        let _ = settle_shutdown_reservations_from_evidence(
+        let _ = settle_shutdown_reservations_from_evidence_with_px(
             ctx.active_reservations,
             &cfg.hl_coin,
             hl_open_res.as_deref().ok(),
@@ -601,7 +574,7 @@ pub(crate) async fn verify_and_settle_shutdown_venues(
             lt_open_res.as_deref().ok(),
             lt_pos_ev_res.as_ref().ok(),
             lt_history.as_deref(),
-            |meta, filled, status| {
+            |meta, filled, avg_px, status| {
                 let order_id = match meta.leg {
                     SequentialLeg::Entropy => meta.hl_oid.map(|id| id.to_string()),
                     SequentialLeg::Lighter => meta.lighter_coi.map(|id| id.to_string()),
@@ -611,7 +584,7 @@ pub(crate) async fn verify_and_settle_shutdown_venues(
                     order_id,
                     status: format!("shutdown_reconciled:{status}"),
                     filled_qty: filled.to_string(),
-                    avg_price: Some(meta.limit_price.to_string()),
+                    avg_price: avg_px.map(|p| p.to_string()),
                     journal_ns: JournalNs(clock.now_unix_ns()),
                     positions: Some(pos_audit.clone()),
                 })
@@ -700,6 +673,7 @@ pub(crate) async fn handle_entropy_statuses(
                 Some(average_price),
             )
             .map_err(|e| hl_err(e, Some(order_id)))?;
+            ctx.watermark_guard.advance_entropy(order_req.now_ms);
             Ok((
                 total_size,
                 average_price,
@@ -769,12 +743,13 @@ pub(crate) async fn handle_entropy_statuses(
                 Some(oid_str.clone()),
                 "resting_canceled".to_owned(),
                 filled,
-                Some(order_req.limit_price),
+                None,
             )
             .map_err(|e| hl_err(e, Some(order_id)))?;
+            ctx.watermark_guard.advance_entropy(order_req.now_ms);
             Ok((
                 filled,
-                order_req.limit_price,
+                Decimal::ZERO,
                 Some(oid_str),
                 "resting_canceled".to_owned(),
             ))
