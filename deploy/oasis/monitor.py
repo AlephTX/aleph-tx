@@ -502,12 +502,14 @@ def disk_status(paths=(TELEMETRY_DIR, DB_PATH, "/")):
     return None
 
 
-def ingest_loop(store):
+def ingest_loop(store, on_beat=None):
     last_prune = 0.0
     while True:
         try:
             store.ingest()
             now_mono = time.monotonic()
+            if on_beat is not None:
+                on_beat(now_mono)
             if RETENTION_DAYS > 0 and (last_prune == 0.0 or now_mono - last_prune >= PRUNE_INTERVAL):
                 store.prune_expired(RETENTION_DAYS)
                 last_prune = now_mono
@@ -819,6 +821,7 @@ def start_watchdog_thread(
     stop_event: threading.Event | None = None,
     interval: float | None = None,
     notify_fn: Any = sd_notify,
+    liveness_fn: Any = None,
 ) -> tuple[threading.Event, threading.Thread]:
     """Start a daemon thread emitting `WATCHDOG=1` until `stop_event` is set."""
     event = stop_event if stop_event is not None else threading.Event()
@@ -826,7 +829,8 @@ def start_watchdog_thread(
 
     def _run() -> None:
         while not event.wait(period):
-            notify_fn(b"WATCHDOG=1")
+            if liveness_fn is None or liveness_fn():
+                notify_fn(b"WATCHDOG=1")
 
     thread = threading.Thread(target=_run, name="alephtx-sd-watchdog", daemon=True)
     thread.start()
@@ -842,12 +846,21 @@ if __name__ == "__main__":
     server.accounts.start()
     Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     server.store = TelemetryStore(DB_PATH, TELEMETRY_DIR)
-    threading.Thread(target=ingest_loop, args=(server.store,), daemon=True).start()
+    last_ingest_mono = [time.monotonic()]
+    ingest_max_stall = max(30.0, watchdog_interval_seconds() * 3.0)
+    threading.Thread(
+        target=ingest_loop,
+        args=(server.store,),
+        kwargs={"on_beat": lambda ts: last_ingest_mono.__setitem__(0, ts)},
+        daemon=True,
+    ).start()
     server.alerter = Alerter(ALERT_WEBHOOK)
     threading.Thread(target=alert_loop, args=(server.store, server.alerter), daemon=True).start()
     print(f"AlephTX dashboard listening on http://127.0.0.1:{port}", flush=True)
     sd_notify(b"READY=1")
-    stop_watchdog, _ = start_watchdog_thread()
+    stop_watchdog, _ = start_watchdog_thread(
+        liveness_fn=lambda: (time.monotonic() - last_ingest_mono[0]) <= ingest_max_stall
+    )
     try:
         server.serve_forever()
     finally:

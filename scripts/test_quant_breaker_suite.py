@@ -367,6 +367,36 @@ class QuantBreakerSuiteTest(unittest.TestCase):
         self.assertIn("attack_3_worst_window", res_short["killed_attacks"])
         self.assertFalse(res_short["coverage_sufficient_10h"])
 
+    def test_timestamp_span_coverage_and_explicit_latency_cohort_validation(self) -> None:
+        from quant_breaker_suite import _extract_latency_pair, assess_ten_hour_coverage
+
+        cov = assess_ten_hour_coverage(
+            {"first_frame_ms": 1_000, "last_frame_ms": 1_001_000, "active_secs": 1_000},
+            {},
+        )
+        self.assertFalse(cov["coverage_sufficient_10h"])
+        self.assertGreaterEqual(len(cov["incomplete_reasons"]), 2)
+
+        b, d = _extract_latency_pair(
+            {
+                "baseline": {"terminal_net_equity_delta_usd": 12.0},
+                "degraded": {"terminal_net_equity_delta_usd": 9.0},
+            },
+            fallback_baseline_net=None,
+        )
+        self.assertIsNotNone(b)
+        self.assertIsNotNone(d)
+        assert b is not None and d is not None
+        self.assertAlmostEqual(b["net_cash_usd"], 12.0)
+        self.assertAlmostEqual(d["net_cash_usd"], 9.0)
+
+        b_none, d_none = _extract_latency_pair(
+            {"baseline": {}, "degraded": {"net_cash_usd": 5.0}},
+            fallback_baseline_net=None,
+        )
+        self.assertIsNone(b_none)
+        self.assertIsNone(d_none)
+
 
 if __name__ == "__main__":
     unittest.main()

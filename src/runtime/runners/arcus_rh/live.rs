@@ -41,7 +41,7 @@ use aleph_domain::{Clock, SystemClock, VenueId};
 use aleph_exec::ExposureReservationLedger;
 use anyhow::{Context, Result, bail, ensure};
 use futures::FutureExt;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
@@ -58,6 +58,7 @@ pub(crate) struct LiveCanaryRuntime<C: Clock + 'static> {
     pub(crate) ws_state: PrivateWsRecoveryState,
     pub(crate) pretrade: PreTradeRiskPipeline,
     pub(crate) exposure_ledger: Arc<ExposureReservationLedger>,
+    pub(crate) active_reservations: HashMap<u64, aleph_exec::DispatchedOrder>,
     pub(crate) lease: CancelLease,
     pub(crate) prev_rh_pos: f64,
     pub(crate) prev_rh_tx_time: Option<u64>,
@@ -184,6 +185,7 @@ pub(crate) async fn init_live_runtime<C: Clock + 'static>(
         ws_state: PrivateWsRecoveryState::new(last_fill_ts_us),
         pretrade: PreTradeRiskPipeline::new(cfg.max_inventory_usd)?,
         exposure_ledger: default_live_exposure_ledger(),
+        active_reservations: HashMap::new(),
         lease,
         prev_rh_pos: inv_rh,
         prev_rh_tx_time: rh_start_snap.transaction_time,
@@ -374,6 +376,9 @@ pub(crate) async fn run_canary_live_inner<C: Clock + 'static>(
 
     if let Some(ws) = ws_handle.take() {
         ws.shutdown().await;
+    }
+    for (_, disp) in rt.active_reservations.drain() {
+        let _ = disp.release_terminal("arcus_rh_shutdown");
     }
     rt.gateway.shutdown().await;
     loop_result

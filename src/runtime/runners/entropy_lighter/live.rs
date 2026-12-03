@@ -5,7 +5,8 @@ use super::live_exec::{
 };
 use super::preflight::run_preflight_checks;
 use super::venues::{
-    LighterAccountsResp, fetch_live_books, parse_hl_market_position, parse_lighter_equity,
+    LighterAccountsResp, build_live_funding_clock, fetch_lighter_hourly_funding_bps,
+    fetch_live_books, parse_hl_market_position, parse_lighter_equity,
 };
 use super::{
     ShmBookFeed, append_is_record, can_write_clean_shutdown, check_kill_switch, load_config,
@@ -150,6 +151,23 @@ pub async fn run_canary_live(
         u64::try_from(Duration::from_millis(cfg.account_refresh_interval_ms).as_nanos())
             .unwrap_or(u64::MAX);
     let mut cached_hl_market = handles.hl_market.clone();
+    let mut cached_lt_funding_bps: Option<f64> = fetch_lighter_hourly_funding_bps(
+        &handles.http,
+        handles.lighter_domain.rest_url(),
+        cfg.lighter_market_id,
+    )
+    .await
+    .ok()
+    .flatten();
+    let mut last_lt_funding_ok_ms: u64 = if cached_lt_funding_bps.is_some() {
+        clock.now_unix_ms()
+    } else {
+        0
+    };
+    let max_funding_stale_ms = cfg
+        .account_refresh_interval_ms
+        .saturating_mul(5)
+        .max(300_000);
 
     let latch = ShutdownLatch::new();
     let _sig_task = latch.install_signal_handlers()?;
@@ -301,6 +319,23 @@ pub async fn run_canary_live(
                     .transpose()?
                     .unwrap_or(0.0);
                 daily_loss.check(hl_eq + lt_eq, utc_day_now())?;
+                match fetch_lighter_hourly_funding_bps(
+                    &exec_ctx.handles.http,
+                    exec_ctx.handles.lighter_domain.rest_url(),
+                    cfg.lighter_market_id,
+                )
+                .await
+                {
+                    Ok(Some(rate_bps)) => {
+                        cached_lt_funding_bps = Some(rate_bps);
+                        last_lt_funding_ok_ms = now_ms;
+                    }
+                    Ok(None) | Err(_) => {
+                        if now_ms.saturating_sub(last_lt_funding_ok_ms) > max_funding_stale_ms {
+                            cached_lt_funding_bps = None;
+                        }
+                    }
+                }
                 last_refresh_mono_ns = clock.now_monotonic_ns().0;
             }
 
@@ -318,6 +353,15 @@ pub async fn run_canary_live(
             let eval_now_ms = clock.now_unix_ms();
             let eval_mono_ns = clock.now_monotonic_ns().0.saturating_sub(started_mono_ns);
 
+            let lt_bps_fresh = cached_lt_funding_bps.filter(|_| {
+                last_lt_funding_ok_ms > 0
+                    && eval_now_ms.saturating_sub(last_lt_funding_ok_ms) <= max_funding_stale_ms
+            });
+            let live_funding_clock = build_live_funding_clock(
+                eval_now_ms,
+                cached_hl_market.hourly_funding,
+                lt_bps_fresh,
+            );
             let action = exec_ctx.engine.on_books_with_context(
                 SequentialBooksInput {
                     now_ms: eval_now_ms,
@@ -327,7 +371,10 @@ pub async fn run_canary_live(
                     daily_loss: &daily_loss,
                     reference_oracle_px: Some(cached_hl_market.oracle_price),
                 },
-                BasisMarketContext::default(),
+                BasisMarketContext {
+                    funding_clock: live_funding_clock,
+                    ..BasisMarketContext::default()
+                },
             );
 
             match action {

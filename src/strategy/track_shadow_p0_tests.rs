@@ -1,4 +1,6 @@
-use super::tests::{t3_cfg, t3_touch};
+use super::tests::{
+    ll_touch, mk_touch, step_t1, t1_cfg, t2_cfg, t3_cfg, t3_touch, warm_track02_session,
+};
 use super::*;
 
 fn t3_print(
@@ -585,4 +587,98 @@ fn track03_delayed_and_depth_clamped_ioc_exit_and_stale_terminal_residual() {
     assert_eq!(rep_flat.stale_exit_blocks, 1);
     assert!(rep_flat.arms[0].position_qty.abs() < 1e-9);
     assert!(rep_flat.terminal_residual_notional_usd.abs() < 1e-9);
+}
+
+#[test]
+fn track02_resting_quote_fill_not_dropped_after_risk_scale_drops_and_zero_slip_flagged() {
+    let mut zero_slip_cfg = t2_cfg();
+    zero_slip_cfg.pairs[0].economics.expected_hedge_slip_bps = 0.0;
+    let (s_zero, _, _) = warm_track02_session(zero_slip_cfg);
+    assert_eq!(
+        s_zero.report().hedge_slip_mode,
+        "partial_or_zero_slippage_configured"
+    );
+
+    let mut cfg = t2_cfg();
+    cfg.capital_usd = 1_000.0;
+    cfg.daily_loss_limit_pct = 0.02;
+    cfg.pairs[0].clip_usd = 200.0;
+    let (mut s, mut t, q) = warm_track02_session(cfg);
+    let bid = q.bid.expect("bid resting");
+
+    assert!(s.daily_loss.check(975.0, utc_day_from_ms(t)).is_err());
+    assert_eq!(s.daily_loss.risk_scale(), 0.0);
+
+    t += 10;
+    assert!(
+        s.on_maker_trade_print(Track02MakerTradePrintInput {
+            symbol_id: 1002,
+            now_ms: t,
+            trade_px: bid - 0.01,
+            trade_sz: 5.0,
+            is_buy_aggressor: false,
+            hedge: mk_touch(99.99, 100.01, t),
+            utc_day: utc_day_from_ms(t),
+        })
+        .unwrap()
+    );
+    let rep = s.report();
+    assert_eq!(rep.fills, 1, "resting maker fill must not be dropped");
+    assert!(rep.pairs[0].net_unhedged_base_qty.abs() < 1e-12);
+}
+
+#[test]
+fn track01_sector_residual_rejects_stale_confirm_and_stale_peers() {
+    let mut cfg = t1_cfg();
+    cfg.allowlisted_symbols = vec!["ETH".into(), "BTC".into()];
+    cfg.arms[0].confirm_ref_exchange_id = Some(7);
+    cfg.arms[0].strategy.max_ref_age_ms = 5_000;
+    let mut btc_arm = cfg.arms[0].clone();
+    btc_arm.symbol = "BTC".into();
+    btc_arm.symbol_id = 1001;
+    btc_arm.confirm_ref_exchange_id = None;
+    cfg.arms.push(btc_arm);
+    cfg.quant_alpha = Some(crate::strategy::quant_alpha_v2::QuantAlphaV2Config::default());
+
+    let mut s = Track01ShadowSession::new(cfg, 20_500).unwrap();
+    let mut t = 10_000_u64;
+    for _ in 0..15 {
+        t += 200;
+        let _ = step_t1(
+            &mut s,
+            1002,
+            t,
+            (ll_touch(100.0, 100.02, t), ll_touch(100.0, 100.02, t)),
+            (10.0, 10.0),
+            20_500,
+        );
+        let _ = step_t1(
+            &mut s,
+            1001,
+            t,
+            (ll_touch(100.0, 100.02, t), ll_touch(100.0, 100.02, t)),
+            (10.0, 10.0),
+            20_500,
+        );
+    }
+
+    // ETH confirms with stale >10s confirm feed (confirm_obs != Fresh), which must NOT poison sector_mid,
+    // and BTC last observed >13.5s ago must NOT be included as a fresh sector peer.
+    let t_eval = t + 13_500;
+    let act = s
+        .on_bbo_pair_with_confirm(Track01BboConfirmInput {
+            symbol_id: 1002,
+            now_ms: t_eval,
+            ref_touch: ll_touch(100.12, 100.14, t_eval),
+            confirm_touch: Some(ll_touch(99.50, 99.52, t_eval - 12_000)),
+            tgt_touch: ll_touch(100.00, 100.02, t_eval),
+            tgt_bid_sz: 10.0,
+            tgt_ask_sz: 10.0,
+            utc_day: 20_500,
+        })
+        .unwrap();
+    assert!(
+        act.is_some(),
+        "stale confirm / stale BTC peer must be filtered cleanly"
+    );
 }

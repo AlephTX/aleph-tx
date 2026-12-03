@@ -248,6 +248,17 @@ pub(crate) async fn sync_ws_and_rest_fills<C: Clock + 'static>(
         )
         .await?;
     }
+    let finished_seqs: Vec<u64> = rt
+        .active_reservations
+        .keys()
+        .copied()
+        .filter(|seq| rt.oms.get(*seq).is_none())
+        .collect();
+    for seq in finished_seqs {
+        if let Some(disp) = rt.active_reservations.remove(&seq) {
+            let _ = disp.release_terminal("arcus_alo_terminal");
+        }
+    }
 
     if loop_now_ms.saturating_sub(rt.last_cost_breaker_eval_ms)
         >= tctx.cfg.cost_breaker_eval_interval_ms
@@ -481,16 +492,19 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                 let t_dec = tctx.clock.now_monotonic_ns();
                 trace.set_strategy_decision(t_dec);
                 trace.set_risk_admitted(t_dec);
-                trace.set_signed(t_dec);
-                trace.set_wire_sent(tctx.clock.now_monotonic_ns());
                 rt.arcus_budget.record_cancel_order();
                 let outcome = if let Some(oid) = ord.order_id.as_deref() {
                     tctx.api.arcus_cancel_by_order_id(oid).await
                 } else {
                     tctx.api.arcus_cancel_by_client_id(&ord.client_id).await
                 };
-                trace.set_venue_ack(tctx.clock.now_monotonic_ns());
-                rt.gateway.record_stage_trace(&trace);
+                if !matches!(
+                    outcome,
+                    crate::strategy::arcus_rh_turnover::CancelRpcOutcome::Uncertain { .. }
+                ) {
+                    trace.set_venue_ack(tctx.clock.now_monotonic_ns());
+                    rt.gateway.record_stage_trace(&trace);
+                }
                 handle_cancel_rpc_outcome(
                     order_seq,
                     outcome,
@@ -638,8 +652,6 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                 let mut trace = LatencyTrace::new();
                 trace.set_strategy_decision(t_dec);
                 trace.set_risk_admitted(t_dec);
-                trace.set_signed(t_dec);
-                trace.set_wire_sent(tctx.clock.now_monotonic_ns());
                 rt.arcus_budget.record_order_write();
                 let dispatch_res = dispatch_journaled_with_transport_async(
                     journaled,
@@ -647,7 +659,7 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                     &mut trace,
                     tctx.clock,
                     tctx.api
-                        .arcus_place_alo(side, exec_qty_dec, exec_px_dec, &cid),
+                        .arcus_place_alo(side, exec_qty_dec, exec_px_dec, is_reducing, &cid),
                 )
                 .await;
                 match dispatch_res {
@@ -655,7 +667,7 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                         if (r.http_status == 202 || r.http_status == 200)
                             && r.rejection_reason.is_none() =>
                     {
-                        let _ = dispatched.release_terminal("arcus_alo_accepted");
+                        rt.active_reservations.insert(order_seq, dispatched);
                         rt.oms.on_place_receipt(
                             order_seq,
                             r.http_status,

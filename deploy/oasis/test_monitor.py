@@ -278,6 +278,18 @@ class PrometheusMetricsAndWatchdogTest(unittest.TestCase):
                         stop_ev.set()
                         wd_thread.join(timeout=2)
                     self.assertEqual(msg, b"WATCHDOG=1")
+
+                    # Gated watchdog stays silent when liveness_fn returns False.
+                    stalled_ev, stalled_th = monitor.start_watchdog_thread(
+                        interval=0.01, liveness_fn=lambda: False
+                    )
+                    try:
+                        rx.settimeout(0.06)
+                        with self.assertRaises(socket.timeout):
+                            rx.recv(128)
+                    finally:
+                        stalled_ev.set()
+                        stalled_th.join(timeout=2)
             finally:
                 rx.close()
 

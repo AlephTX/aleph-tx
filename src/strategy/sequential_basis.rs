@@ -1423,6 +1423,26 @@ impl SequentialOrderBudget {
         self.multi.record_linked_dispatch(now_ms, &pairs);
     }
 
+    pub fn try_admit_and_record_entropy(
+        &mut self,
+        now_ms: u64,
+        class: OrderIntentClass,
+        order_weight: u32,
+    ) -> BudgetDecision {
+        if !self.entropy_enforced {
+            return BudgetDecision::Allowed;
+        }
+        let pairs = [
+            LinkedLimitWeightPair::new(Self::ENTROPY_ORDERS_POOL, order_weight),
+            LinkedLimitWeightPair::unit(Self::ENTROPY_IP_POOL),
+        ];
+        let decision = self.multi.admit_linked(now_ms, class, &pairs);
+        if decision.is_allowed() {
+            self.multi.record_linked_dispatch(now_ms, &pairs);
+        }
+        decision
+    }
+
     pub fn admit_lighter_tx(
         &mut self,
         now_ms: u64,
@@ -2249,18 +2269,6 @@ impl SequentialBasisEngine {
         }
     }
 
-    fn record_budget_dispatch_for(
-        &mut self,
-        leg: SequentialLeg,
-        now_ms: u64,
-        tx_type: LighterTxType,
-    ) {
-        match leg {
-            SequentialLeg::Entropy => self.budget.record_entropy_dispatch(now_ms, 1),
-            SequentialLeg::Lighter => self.budget.record_lighter_tx_dispatch(now_ms, tx_type, 1),
-        }
-    }
-
     fn try_admit_and_record_leg_tx(
         &mut self,
         leg: SequentialLeg,
@@ -2269,13 +2277,7 @@ impl SequentialBasisEngine {
         tx_type: LighterTxType,
     ) -> BudgetDecision {
         match leg {
-            SequentialLeg::Entropy => {
-                let d = self.budget.admit_entropy(now_ms, class, 1);
-                if d.is_allowed() {
-                    self.budget.record_entropy_dispatch(now_ms, 1);
-                }
-                d
-            }
+            SequentialLeg::Entropy => self.budget.try_admit_and_record_entropy(now_ms, class, 1),
             SequentialLeg::Lighter => self
                 .budget
                 .try_admit_and_record_lighter_tx(now_ms, class, tx_type, 1)

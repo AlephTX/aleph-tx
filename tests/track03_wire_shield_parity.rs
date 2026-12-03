@@ -422,3 +422,46 @@ fn compact_sweep_tracker_and_anchor_conserve_notional_under_heavy_burst_and_reba
         assert!((obs.rolling_max_mid - 100.60).abs() <= 1e-9);
     }
 }
+
+#[test]
+fn on_trade_print_triggers_shield_cancel_immediately_after_prior_lead_move() {
+    let mut cfg = base_track03_cfg(None);
+    cfg.arms[0].lead_cancel_shield = Some(LeadVenueCancelShieldConfig {
+        adverse_move_bps: 2.0,
+        anchor_window_ms: 500,
+        min_sweep_burst_notional_usd: 100.0,
+        min_sweep_burst_prints: 1,
+        require_lead_book_collapse: false,
+        ..LeadVenueCancelShieldConfig::default()
+    });
+    let mut sess = Track03ShadowSession::new(cfg, 20_500).unwrap();
+    let touch = |bid: f64, ask: f64, ms: u64| Track03Touch {
+        bid,
+        ask,
+        bid_sz: 20.0,
+        ask_sz: 20.0,
+        recv_ms: ms,
+    };
+    assert!(sess.on_reference_touch(1006, 7, 1_000, touch(99.98, 100.02, 1_000)));
+    let _ = sess
+        .on_target_bbo(1006, 1_000, touch(99.98, 100.02, 1_000), 20_500)
+        .unwrap();
+    // Lead venue drops by ~8 bps at t=1_050 (before target sweep).
+    assert!(sess.on_reference_touch(1006, 7, 1_050, touch(99.90, 99.94, 1_050)));
+    // Target aggressive sell sweep arrives at t=1_100 WITHOUT any subsequent ref BBO.
+    let _ = sess
+        .on_trade_print(Track03TradePrintInput {
+            symbol_id: 1006,
+            now_ms: 1_100,
+            price: 99.98,
+            size: 2.0,
+            is_buy_aggressor: false,
+            recv_ms: 1_100,
+            utc_day: 20_500,
+        })
+        .unwrap();
+    assert!(
+        sess.report().lead_shield_cancels >= 1,
+        "lead-first + target sweep must trigger shield cancel immediately on on_trade_print"
+    );
+}

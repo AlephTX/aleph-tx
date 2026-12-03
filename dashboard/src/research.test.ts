@@ -136,4 +136,35 @@ describe('research TearSheet & Breaker strict parser', () => {
     expect(summary.failOrKillCount).toBe(1)
     expect(summary.worstBreakerVerdict).toBe('BREAKER_KILLED')
   })
+
+  it('deduplicates runs sharing non-null evidenceSha256 when summarizing tracks', () => {
+    const base = {
+      schema: 'alephtx_quant_research_run_v1',
+      strategy_family: 'dedup_probe',
+      track: 'track02',
+      arm: 'canary',
+      breaker_verdict: 'SURVIVED',
+      evidence_sha256: 'deadbeef01',
+      summary: {
+        window_count: 4,
+        total_pnl_usd: 15.0,
+        total_traded_notional_usd: 50000,
+      },
+    }
+    const [rManifest] = parseResearchPayload(base)
+    const [rTearsheet] = parseResearchPayload({
+      ...base,
+      schema: 'alephtx_quant_tearsheet_v1',
+      track_badge: { track_id: 'track02_hedge_arb', label: 'Track 02', policy: null, tone: 'ok' },
+      selected_arm: 'canary',
+      risk: { total_pnl_usd: 15.0 },
+      cost_breakeven: { total_traded_notional_usd: 50000 },
+      breaker: { verdict: 'SURVIVED', killed_attacks: [], not_evaluated_attacks: [], counterexamples: [], attacks: {} },
+    })
+    const summary = summarizeTrackIsolation([rManifest!, rTearsheet!])[0]!
+    expect(summary.runCount).toBe(1)
+    expect(summary.passCount).toBe(1)
+    expect(summary.totalPnlUsd).toBeCloseTo(15.0, 6)
+    expect(summary.totalTradedNotionalUsd).toBeCloseTo(50000, 6)
+  })
 })

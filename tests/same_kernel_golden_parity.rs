@@ -1328,5 +1328,22 @@ fn cli_basis_and_shadow_mcum_trials_and_legacy_flag_roundtrip() {
     let sh_set = run_shadow(Some("17"));
     assert_eq!(sh_set["m_cum_trials_applied"], serde_json::json!(17));
 
+    // Preserve user `max_order_usd` below `clip_usd_override` instead of raising it.
+    let mut cfg: aleph_tx::strategy::basis_replay::BasisReplayConfig =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_a_path).unwrap()).unwrap();
+    cfg.core.max_order_usd = 5.0;
+    let spec = aleph_tx::strategy::basis_replay::PortfolioSymbolSpec {
+        symbol: "AAPL".into(),
+        venue_pair: "xyz-lighter".into(),
+        config_path: cfg_a_path.clone(),
+        tape_path: tape_a_path.clone(),
+        max_notional_usd_override: None,
+        clip_usd_override: Some(10.0),
+        base_imr_fraction: None,
+    };
+    spec.apply_overrides(&mut cfg).unwrap();
+    assert!((cfg.core.max_order_usd - 5.0).abs() < 1e-9);
+    assert!((cfg.core.clip_usd - 10.0).abs() < 1e-9);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

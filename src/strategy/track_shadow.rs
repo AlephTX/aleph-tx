@@ -393,6 +393,7 @@ struct Track01ArmRuntime {
     engine: LeadLagTaker,
     open_pos: Option<OpenShadowPos>,
     last_tgt_touch: Option<LeadLagTouch>,
+    last_alpha_obs_ms: Option<u64>,
     ref_feed: VenueFeedTracker,
     confirm_ref_feed: Option<VenueFeedTracker>,
     tgt_feed: VenueFeedTracker,
@@ -617,6 +618,7 @@ impl Track01ShadowSession {
                 engine,
                 open_pos: None,
                 last_tgt_touch: None,
+                last_alpha_obs_ms: None,
                 ref_feed: VenueFeedTracker::new(arm_cfg.ref_exchange_id),
                 confirm_ref_feed: arm_cfg.confirm_ref_exchange_id.map(VenueFeedTracker::new),
                 tgt_feed: VenueFeedTracker::new(arm_cfg.tgt_exchange_id),
@@ -779,12 +781,10 @@ impl Track01ShadowSession {
                 arm.last_tgt_touch = Some(tgt_touch);
                 if let Some(ref mut gate) = arm.alpha_gate {
                     let sector_mid = confirm_touch
-                        .filter(|ct| {
-                            ct.valid() && confirm_obs != Some(FeedObservation::ClockRegressed)
-                        })
+                        .filter(|ct| ct.valid() && confirm_obs == Some(FeedObservation::Fresh))
                         .map(|ct| ct.mid())
                         .or_else(|| {
-                            (ref_touch.valid() && ref_obs != FeedObservation::ClockRegressed)
+                            (ref_touch.valid() && ref_obs == FeedObservation::Fresh)
                                 .then(|| ref_touch.mid())
                         });
                     let flow_tox = if tgt_bid_sz + tgt_ask_sz > 0.0 {
@@ -801,6 +801,7 @@ impl Track01ShadowSession {
                         sector_mid,
                         flow_tox,
                     );
+                    arm.last_alpha_obs_ms = Some(now_ms);
                 }
             }
             (ref_obs, confirm_obs, tgt_obs)
@@ -872,6 +873,7 @@ impl Track01ShadowSession {
             }
         }
         let mut defense_blocked_entry = false;
+        let max_peer_age_ms = self.arms[arm_idx].cfg.strategy.max_ref_age_ms;
         let peers_snapshot: Option<Vec<SectorPeerSample>> = self
             .arms
             .iter()
@@ -881,7 +883,13 @@ impl Track01ShadowSession {
             .then(|| {
                 self.arms
                     .iter()
-                    .filter_map(|a| a.alpha_gate.as_ref().map(QuantAlphaV2Gate::peer_sample))
+                    .enumerate()
+                    .filter(|(i, a)| {
+                        *i == arm_idx
+                            || a.last_alpha_obs_ms
+                                .is_some_and(|t| now_ms.saturating_sub(t) <= max_peer_age_ms)
+                    })
+                    .filter_map(|(_, a)| a.alpha_gate.as_ref().map(QuantAlphaV2Gate::peer_sample))
                     .collect()
             });
         let arm = &mut self.arms[arm_idx];
@@ -4164,10 +4172,7 @@ impl Track03ShadowSession {
 
         if record_in_sweep_tracker {
             let arm = &mut self.arms[idx];
-            if arm
-                .lead_shield
-                .is_some_and(|s| s.cfg().require_sweep_surge && !s.cfg().require_lead_book_collapse)
-            {
+            if arm.lead_shield.is_some_and(|s| s.cfg().require_sweep_surge) {
                 for slot_idx in 0..arm.ref_slots.len() {
                     Self::evaluate_lead_shield_slot(arm, slot_idx, now_ms, None);
                 }
@@ -4503,7 +4508,7 @@ mod tests {
     use crate::strategy::basis_maker_hedge::RefCancelShieldConfig;
     use crate::strategy::defense_fsm::BlockedSide;
 
-    fn t1_cfg() -> Track01ShadowConfig {
+    pub(super) fn t1_cfg() -> Track01ShadowConfig {
         Track01ShadowConfig {
             capital_usd: 10_000.0,
             daily_loss_limit_pct: 0.02,
@@ -4532,7 +4537,7 @@ mod tests {
         }
     }
 
-    fn t2_cfg() -> Track02ShadowConfig {
+    pub(super) fn t2_cfg() -> Track02ShadowConfig {
         Track02ShadowConfig {
             capital_usd: 20_000.0,
             daily_loss_limit_pct: 0.02,
@@ -4576,15 +4581,15 @@ mod tests {
         }
     }
 
-    fn ll_touch(bid: f64, ask: f64, recv_ms: u64) -> LeadLagTouch {
+    pub(super) fn ll_touch(bid: f64, ask: f64, recv_ms: u64) -> LeadLagTouch {
         LeadLagTouch { bid, ask, recv_ms }
     }
 
-    fn mk_touch(bid: f64, ask: f64, recv_ms: u64) -> MakerTouch {
+    pub(super) fn mk_touch(bid: f64, ask: f64, recv_ms: u64) -> MakerTouch {
         MakerTouch { bid, ask, recv_ms }
     }
 
-    fn step_t1(
+    pub(super) fn step_t1(
         s: &mut Track01ShadowSession,
         symbol_id: u16,
         now_ms: u64,
@@ -5074,7 +5079,7 @@ mod tests {
         assert!((s.report().arms[0].open_notional_usd - 200.0).abs() < 1e-6);
     }
 
-    fn warm_track02_session(
+    pub(super) fn warm_track02_session(
         cfg: Track02ShadowConfig,
     ) -> (Track02ShadowSession, u64, MakerHedgeQuotes) {
         let mut t = 10_000_u64;
@@ -6668,51 +6673,6 @@ mod tests {
         let r_after_reduce = s.report();
         // Full 1.0 clip ($500) executed on the reducing ask (+0.50 - 1.00 = -0.50 clips).
         assert!((r_after_reduce.pairs[0].inventory_clips - (-0.50)).abs() < 1e-9);
-    }
-
-    #[test]
-    fn track02_resting_quote_fill_not_dropped_after_risk_scale_drops_and_zero_slip_flagged() {
-        // 1) Zero-slippage economics must report `"partial_or_zero_slippage_configured"` instead of
-        //    falsely claiming modeled adverse slippage was applied.
-        let mut zero_slip_cfg = t2_cfg();
-        zero_slip_cfg.pairs[0].economics.expected_hedge_slip_bps = 0.0;
-        let (s_zero, _, _) = warm_track02_session(zero_slip_cfg);
-        assert_eq!(
-            s_zero.report().hedge_slip_mode,
-            "partial_or_zero_slippage_configured"
-        );
-
-        // 2) If a resting maker quote was posted while `daily_loss.risk_scale() > 0` and daily
-        //    loss later drops `risk_scale()` to 0 before the next `on_pair_books`, an incoming
-        //    trade-through fill on that resting quote MUST NOT be silently dropped.
-        let mut cfg = t2_cfg();
-        cfg.capital_usd = 1_000.0;
-        cfg.daily_loss_limit_pct = 0.02; // $20 budget
-        cfg.pairs[0].clip_usd = 200.0;
-        let (mut s, mut t, q) = warm_track02_session(cfg);
-        let bid = q.bid.expect("bid resting");
-
-        // Force daily_loss into Halt (risk_scale == 0.0) directly at equity = 975.0 (loss $25 > $20).
-        assert!(s.daily_loss.check(975.0, utc_day_from_ms(t)).is_err());
-        assert_eq!(s.daily_loss.risk_scale(), 0.0);
-
-        // Trade-through arrives against the ALREADY-RESTING bid before quotes are withdrawn.
-        t += 10;
-        assert!(
-            s.on_maker_trade_print(Track02MakerTradePrintInput {
-                symbol_id: 1002,
-                now_ms: t,
-                trade_px: bid - 0.01,
-                trade_sz: 5.0,
-                is_buy_aggressor: false,
-                hedge: mk_touch(99.99, 100.01, t),
-                utc_day: utc_day_from_ms(t),
-            })
-            .unwrap()
-        );
-        let rep = s.report();
-        assert_eq!(rep.fills, 1, "resting maker fill must not be dropped");
-        assert!(rep.pairs[0].net_unhedged_base_qty.abs() < 1e-12);
     }
 }
 

@@ -449,9 +449,10 @@ impl<'a> World<'a> {
         }
         let cid = self.j()?.next_arcus_client_order_id()?.to_string();
         self.cids.insert(cid.clone());
-        let fa = self.cfg.force_all_fault_classes;
-        let f4 = fa && step >= self.cfg.steps / 4 && self.s.faults.http_429_bursts == 0;
-        let f5 = fa && step >= self.cfg.steps * 2 / 5 && self.s.faults.http_502_rejects == 0;
+        let (fa, step_q) = (self.cfg.force_all_fault_classes, self.cfg.steps);
+        let f4 = fa && step >= step_q / 4 && self.s.faults.http_429_bursts == 0;
+        let f5 = fa && step >= step_q * 2 / 5 && self.s.faults.http_502_rejects == 0;
+        let ft = fa && step >= step_q / 2 && self.s.faults.uncertain_timeouts == 0;
         let hook = if self.s.cnt[3] > 0 || f4 || self.rng.bps(self.sc(700)) {
             self.s.cnt[3] = self.s.cnt[3]
                 .checked_sub(1)
@@ -461,11 +462,12 @@ impl<'a> World<'a> {
             }
         } else if f5 || self.rng.bps(self.sc(700)) {
             let eff = [RejEff::Unknown, RejEff::OriginalRemoved][usize::from(!self.rng.bps(3_500))];
-            let reason = "502".into();
             Hook::RejectSubmit {
                 effect: eff,
-                reason,
+                reason: "502".into(),
             }
+        } else if ft || self.rng.bps(self.sc(450)) {
+            Hook::UncertainTimeout
         } else {
             Hook::None
         };
@@ -476,13 +478,12 @@ impl<'a> World<'a> {
                 self.s.faults.http_429_bursts += 1;
                 self.s.cnt[2] = self.clk.now_unix_ms() + retry_after_ms;
                 let _ = self.oms.cancel_locally(&cid)?;
-                let ns = self.jns();
-                let r = JRec::IntentCancelledLocally {
-                    client_id: cid,
+                let (ns, r) = (self.jns(), cid);
+                self.j()?.append(&JRec::IntentCancelledLocally {
+                    client_id: r,
                     reason: "429".into(),
                     journal_ns: ns,
-                };
-                self.j()?.append(&r)?;
+                })?;
             }
             Err(GwErr::Rejected { effect, reason }) => {
                 self.s.faults.http_502_rejects += 1;
@@ -493,6 +494,10 @@ impl<'a> World<'a> {
                     let _ = oms.on_exchange_rejected(r, RejReq::Place, effect, reason, z)?;
                     self.j_term(&cid, "REJECTED")?;
                 }
+            }
+            Err(GwErr::UncertainTimeout) => {
+                self.s.faults.uncertain_timeouts += 1;
+                self.s.reconcile = true;
             }
             Err(e) => bail!("submit err: {e}"),
         }
@@ -682,7 +687,7 @@ impl<'a> World<'a> {
             + f.cancel_fill_races
             + f.crashes_injected;
         let m = self.s.cnt;
-        let xs = [
+        [
             m[7],
             fi,
             m[4],
@@ -691,10 +696,9 @@ impl<'a> World<'a> {
             u64::from(ep),
             d2a.count,
             d2a.p99_us,
-        ];
-        for v in xs {
-            mix(&mut self.hash, v);
-        }
+        ]
+        .into_iter()
+        .for_each(|v| mix(&mut self.hash, v));
         Ok(DstReport {
             passed: true,
             seed: self.cfg.seed,
@@ -781,18 +785,9 @@ pub fn run_dst_simulation(config: &DstConfig) -> Result<DstReport> {
     fs::create_dir_all(&dir)?;
     let jpath = dir.join("dst_journal.jsonl");
     let res = run_inner(config, jpath.clone());
-    let _ = fs::remove_dir_all(&dir);
-    let _ = fs::remove_file(epoch_sidecar_path(&jpath));
+    let _ = (
+        fs::remove_dir_all(&dir),
+        fs::remove_file(epoch_sidecar_path(&jpath)),
+    );
     res
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn dst_replay_is_deterministic() {
-        let cfg = DstConfig::for_seed(42, 80);
-        let r = run_dst_simulation(&cfg).expect("r1");
-        assert!(r.passed && r == run_dst_simulation(&cfg).expect("r2"));
-    }
 }

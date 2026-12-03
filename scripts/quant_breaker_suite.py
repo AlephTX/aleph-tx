@@ -102,6 +102,33 @@ def assess_ten_hour_coverage(
                 else:
                     observed_complete = True
 
+        for key in ("active_secs", "elapsed_secs", "duration_secs", "active_quoting_secs"):
+            secs = _finite_float(obj.get(key))
+            if secs is not None:
+                val_ms = secs * 1000.0
+                observed_durations_ms.append(val_ms)
+                if val_ms < float(TEN_HOUR_CONTINUOUS_MS):
+                    incomplete_reasons.append(f"{label}:{key}={secs:.1f}<36000.0")
+                else:
+                    observed_complete = True
+
+        for start_k, end_k in (
+            ("first_frame_ms", "last_frame_ms"),
+            ("eval_start_ms", "eval_end_ms"),
+            ("start_ms", "end_ms"),
+        ):
+            t0 = _finite_float(obj.get(start_k))
+            t1 = _finite_float(obj.get(end_k))
+            if t0 is not None and t1 is not None and t1 >= t0:
+                span = t1 - t0
+                observed_durations_ms.append(span)
+                if span < float(TEN_HOUR_CONTINUOUS_MS):
+                    incomplete_reasons.append(
+                        f"{label}:{end_k}-{start_k}={int(span)}<{TEN_HOUR_CONTINUOUS_MS}"
+                    )
+                else:
+                    observed_complete = True
+
         hrs = _finite_float(obj.get("duration_hours"))
         if hrs is not None:
             observed_durations_ms.append(hrs * 3_600_000.0)
@@ -118,12 +145,14 @@ def assess_ten_hour_coverage(
                 for idx, s_obj in enumerate(syms):
                     if isinstance(s_obj, Mapping):
                         s_name = str(s_obj.get("symbol") or idx)
-                        rep = s_obj.get("report") if isinstance(s_obj.get("report"), Mapping) else s_obj
+                        raw_rep = s_obj.get("report")
+                        rep: Mapping[str, Any] = raw_rep if isinstance(raw_rep, Mapping) else s_obj
                         _inspect_obj(rep, f"symbol:{s_name}")
             elif isinstance(syms, Mapping):
                 for s_name, s_obj in syms.items():
                     if isinstance(s_obj, Mapping):
-                        rep = s_obj.get("report") if isinstance(s_obj.get("report"), Mapping) else s_obj
+                        raw_rep = s_obj.get("report")
+                        rep: Mapping[str, Any] = raw_rep if isinstance(raw_rep, Mapping) else s_obj
                         _inspect_obj(rep, f"symbol:{s_name}")
 
     win_list = raw_windows if isinstance(raw_windows, list) else (
@@ -987,10 +1016,18 @@ def _extract_latency_pair(
             b = raw_cohorts["baseline"]
             d = raw_cohorts.get("degraded") or raw_cohorts.get("stressed")
             if isinstance(b, Mapping) and isinstance(d, Mapping):
-                return (
-                    dict(b, label=str(b.get("label") or "10/310")),
-                    dict(d, label=str(d.get("label") or "310/310_feed250")),
-                )
+                b_net = _cohort_net_usd(b)
+                d_net = _cohort_net_usd(d)
+                if b_net is None or d_net is None:
+                    return None, None
+                b_norm = dict(b)
+                b_norm["label"] = str(b.get("label") or "10/310")
+                b_norm["net_cash_usd"] = b_net
+                d_norm = dict(d)
+                d_norm["label"] = str(d.get("label") or "310/310_feed250")
+                d_norm["net_cash_usd"] = d_net
+                return b_norm, d_norm
+            return None, None
         # Could be single degraded cohort passed via --degraded
         if any(
             k in raw_cohorts
@@ -1047,6 +1084,11 @@ def _extract_latency_pair(
         or by_label.get("stressed")
         or entries[-1]
     )
+    if base is deg:
+        alt = next((e for e in entries if e is not base), None)
+        if alt is None:
+            return None, None
+        deg = alt
     return base, deg
 
 

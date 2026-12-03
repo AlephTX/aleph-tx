@@ -244,7 +244,37 @@ def run_blind_eval_gateway(
         base_cmd = ALLOWED_EVALUATORS.get(evaluator)
         if base_cmd is None:
             raise ValueError(f"unsupported evaluator: {evaluator!r}")
-        cmd = [*base_cmd, str(resolved_manifest)]
+        if evaluator == "track01_track02_shadow":
+            try:
+                manifest_obj = json.loads(resolved_manifest.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"malformed track01_track02_shadow prereg manifest {resolved_manifest}: {exc}"
+                ) from exc
+            if not isinstance(manifest_obj, dict):
+                raise ValueError(
+                    f"track01_track02_shadow prereg manifest must be a JSON object: {resolved_manifest}"
+                )
+            t_track = manifest_obj.get("track")
+            t_cfg = manifest_obj.get("config_path")
+            t_tape = manifest_obj.get("tape_path")
+            for k_name, v_val in (("track", t_track), ("config_path", t_cfg), ("tape_path", t_tape)):
+                if not isinstance(v_val, str) or not v_val.strip():
+                    raise ValueError(
+                        f"track01_track02_shadow prereg manifest missing non-empty {k_name!r}"
+                    )
+            cmd = [
+                *base_cmd,
+                "--track",
+                str(t_track).strip(),
+                "--config",
+                str(t_cfg).strip(),
+                "--replay",
+                "--tape",
+                str(t_tape).strip(),
+            ]
+        else:
+            cmd = [*base_cmd, str(resolved_manifest)]
     else:
         cmd = list(eval_command)
         if not cmd:
@@ -270,7 +300,15 @@ def run_blind_eval_gateway(
         if inventory_path is None
         else inventory_path
     )
+    if production_mode and not effective_inventory.is_file():
+        raise FileNotFoundError(
+            f"methodology inventory required in production mode: {effective_inventory}"
+        )
     m_cum = _count_methodology_trials(effective_inventory)
+    if production_mode and m_cum <= 0:
+        raise RuntimeError(
+            f"methodology inventory has m_cum={m_cum} (expected > 0) at {effective_inventory}"
+        )
 
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
     lock_fd = os.open(ledger_path, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)

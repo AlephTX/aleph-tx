@@ -5,7 +5,7 @@ use crate::exchanges::hyperliquid::{
 };
 use crate::exchanges::lighter::trading::{LighterCredentials, LighterDomain, LighterTrading};
 use crate::order_tracker::OrderTracker;
-use crate::strategy::basis_core::NormalizedLegBook;
+use crate::strategy::basis_core::{FundingClockSample, NormalizedLegBook};
 use crate::strategy::sequential_basis::{EntropyLighterConfig, SequentialLegConstraints};
 use aleph_domain::Clock;
 use anyhow::{Context, Result, bail, ensure};
@@ -40,6 +40,19 @@ pub(crate) struct LighterMarketDetail {
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct LighterMarketDetailsResp {
     pub(crate) order_book_details: Vec<LighterMarketDetail>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct LighterFundingRateEntry {
+    pub(crate) exchange: String,
+    pub(crate) market_id: i64,
+    pub(crate) rate: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct LighterFundingRatesResp {
+    #[serde(default)]
+    pub(crate) funding_rates: Vec<LighterFundingRateEntry>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -313,6 +326,59 @@ pub(crate) fn validate_lighter_core_env_and_l1_isolation(
         },
     };
     Ok((creds, isolation))
+}
+
+pub(crate) async fn fetch_lighter_hourly_funding_bps(
+    client: &reqwest::Client,
+    base_url: &str,
+    market_id: i64,
+) -> Result<Option<f64>> {
+    let url = format!("{base_url}/api/v1/funding-rates");
+    let resp: LighterFundingRatesResp = client
+        .get(url)
+        .header(reqwest::header::CACHE_CONTROL, "no-cache")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    for row in resp.funding_rates {
+        if !row.exchange.eq_ignore_ascii_case("lighter") || row.market_id != market_id {
+            continue;
+        }
+        let rate_8h = match &row.rate {
+            serde_json::Value::Number(n) => n.as_f64(),
+            serde_json::Value::String(s) => s.trim().parse::<f64>().ok(),
+            _ => None,
+        };
+        if let Some(r8) = rate_8h.filter(|v| v.is_finite()) {
+            // Lighter /api/v1/funding-rates expresses 8-hour decimal fractions.
+            return Ok(Some((r8 / 8.0) * 10_000.0));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn build_live_funding_clock(
+    eval_now_ms: u64,
+    hl_hourly_funding: Decimal,
+    lighter_hourly_bps: Option<f64>,
+) -> Option<FundingClockSample> {
+    use rust_decimal::prelude::ToPrimitive;
+    let hl_bps = hl_hourly_funding.to_f64()? * 10_000.0;
+    let lt_bps = lighter_hourly_bps?;
+    if !(hl_bps.is_finite() && lt_bps.is_finite() && eval_now_ms > 0) {
+        return None;
+    }
+    let next_settlement_ms = ((eval_now_ms / 3_600_000) + 1).saturating_mul(3_600_000);
+    Some(FundingClockSample {
+        next_settlement_ms,
+        primary_funding_bps_per_period: hl_bps,
+        hedge_funding_bps_per_period: lt_bps,
+        primary_daily_carry_bps: Some(hl_bps * 24.0),
+        hedge_daily_carry_bps: Some(lt_bps * 24.0),
+        carry_rates_synchronous: true,
+    })
 }
 
 pub(crate) async fn fetch_live_books<C: Clock>(

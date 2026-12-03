@@ -244,8 +244,6 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
         let mut domain_trace = LatencyTrace::new();
         domain_trace.set_strategy_decision(mono);
         domain_trace.set_risk_admitted(mono);
-        domain_trace.set_signed(mono);
-        domain_trace.set_wire_sent(mono);
 
         let mut transport_trace = [0_u64; 7];
         transport_trace[..3].fill(unix);

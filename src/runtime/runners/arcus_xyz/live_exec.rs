@@ -6,7 +6,7 @@ use super::live_exec_pair::{PairOrderMeta, execute_concurrent_pair};
 use super::live_exec_seq::{execute_sequential_arcus_first, execute_sequential_hl_first};
 use super::live_reconcile::{
     FinalizeIntentParams, LiveMutableState, LiveStaticCtx, MAX_CONSECUTIVE_RESIDUAL_REJECTS,
-    finalize_reconciled_intent, record_gateway_latency,
+    finalize_reconciled_intent,
 };
 use super::live_shutdown::{emit_basis_snapshot, halt_canary_on_budget, handle_canary_shutdown};
 use super::venues::{AdmitJournalCtx, BudgetVenue, Valuation};
@@ -416,7 +416,6 @@ pub(crate) async fn execute_emergency_reduce_arcus(
     trace.set_strategy_decision(decision_mono);
     trace.set_risk_admitted(decision_mono);
     trace.set_signed(signed_mono);
-    trace.set_wire_sent(signed_mono);
     let (dispatched, arc_res) = match dispatch_journaled_with_transport_async(
         journaled,
         Some(ctx.gateway),
@@ -435,7 +434,6 @@ pub(crate) async fn execute_emergency_reduce_arcus(
     };
     let _ = dispatched.release_terminal("residual_arcus_terminal");
     let ack_mono = ctx.clock.now_monotonic_ns();
-    record_gateway_latency(ctx, decision_mono, signed_mono, ack_mono);
     let exec_ms = ack_mono.0.saturating_sub(exec_started_ns) as f64 / 1_000_000.0;
     let arc_submit = classify_arcus_submit(&arc_res, &arc_cid);
     let arc_rate_limited = is_arcus_rate_limit(&arc_res, &arc_submit);
@@ -597,7 +595,6 @@ pub(crate) async fn execute_hedge_residual_xyz(
     trace.set_strategy_decision(decision_mono);
     trace.set_risk_admitted(decision_mono);
     trace.set_signed(signed_mono);
-    trace.set_wire_sent(signed_mono);
     let (dispatched, hl_submit_res) = match dispatch_journaled_with_transport_async(
         journaled,
         Some(ctx.gateway),
@@ -612,7 +609,6 @@ pub(crate) async fn execute_hedge_residual_xyz(
     };
     let _ = dispatched.release_terminal("residual_hl_terminal");
     let ack_mono = ctx.clock.now_monotonic_ns();
-    record_gateway_latency(ctx, decision_mono, signed_mono, ack_mono);
     let exec_ms = ack_mono.0.saturating_sub(exec_started_ns) as f64 / 1_000_000.0;
     let hl_submit = classify_hl_submit(&hl_submit_res, q);
     let hl_rate_limited = is_hl_rate_limit(&hl_submit_res, &HlSubmitOutcomeAdapter(&hl_submit));

@@ -4151,12 +4151,9 @@ impl PortfolioSymbolSpec {
         Ok(())
     }
 
-    fn apply_overrides(&self, cfg: &mut BasisReplayConfig) -> Result<()> {
+    pub fn apply_overrides(&self, cfg: &mut BasisReplayConfig) -> Result<()> {
         if let Some(clip) = self.clip_usd_override {
             cfg.core.clip_usd = clip;
-            if cfg.core.max_order_usd < clip {
-                cfg.core.max_order_usd = clip;
-            }
         }
         if let Some(max_n) = self.max_notional_usd_override {
             cfg.core.max_notional_usd = max_n;
@@ -7516,14 +7513,14 @@ mod tests {
         assert!(parsed_legacy.entries[0].max_notional_usd_override.is_none());
         assert!(parsed_legacy.entries[0].clip_usd_override.is_none());
 
-        // Per-entry overrides should scale clip_usd and max_notional_usd cleanly.
+        // Per-entry overrides should scale clip_usd and max_notional_usd within max_order_usd.
         let mut cfg = latency_test_base_config();
         cfg.core.persist_ms = 0;
         cfg.core.entry_bp = 5.0;
         cfg.core.exit_bp = 20.0;
         cfg.core.clip_usd = 50.0;
         cfg.core.max_notional_usd = 100.0;
-        cfg.core.max_order_usd = 50.0;
+        cfg.core.max_order_usd = 150.0;
         cfg.core.max_total_notional_usd = 100.0;
         cfg.window = ReplayWindowSpec {
             warmup_start_ms: 1_000,
@@ -7546,12 +7543,26 @@ mod tests {
             ..Default::default()
         };
         let frames = vec![mk_frame(2_000, "99.98", "100.00", "100.12", "100.14", None)];
-        let rep = run_portfolio_basis_replay(&override_manifest, &[cfg], vec![frames]).unwrap();
+        let rep =
+            run_portfolio_basis_replay(&override_manifest, &[cfg.clone()], vec![frames.clone()])
+                .unwrap();
         assert_eq!(rep.total_entries_filled, 1);
         assert!(
             rep.peak_portfolio_entry_reserved_gross_notional_usd > 250.0,
-            "clip_usd_override=150 should produce ~300 paired gross notional, got {}",
+            "clip_usd_override=150 with max_order_usd=150 should produce ~300 paired gross notional, got {}",
             rep.peak_portfolio_entry_reserved_gross_notional_usd
+        );
+
+        // User-configured lower max_order_usd cap must not be silently raised by clip_usd_override.
+        let mut cfg_capped = cfg;
+        cfg_capped.core.max_order_usd = 50.0;
+        let rep_capped =
+            run_portfolio_basis_replay(&override_manifest, &[cfg_capped], vec![frames]).unwrap();
+        assert_eq!(rep_capped.total_entries_filled, 1);
+        assert!(
+            rep_capped.peak_portfolio_entry_reserved_gross_notional_usd <= 105.0,
+            "max_order_usd=50 must cap clip_usd_override=150, got {}",
+            rep_capped.peak_portfolio_entry_reserved_gross_notional_usd
         );
     }
 

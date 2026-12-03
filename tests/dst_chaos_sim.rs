@@ -67,6 +67,7 @@ fn dst_multi_seed_matrix_is_byte_exact_and_invariant_safe() {
     let mut total_ws_disconnects = 0_u64;
     let mut total_429 = 0_u64;
     let mut total_502 = 0_u64;
+    let mut total_timeouts = 0_u64;
     let mut total_partial_fills = 0_u64;
     let mut total_cancel_races = 0_u64;
 
@@ -87,6 +88,7 @@ fn dst_multi_seed_matrix_is_byte_exact_and_invariant_safe() {
         total_ws_disconnects += first.fault_counts.ws_disconnects;
         total_429 += first.fault_counts.http_429_bursts;
         total_502 += first.fault_counts.http_502_rejects;
+        total_timeouts += first.fault_counts.uncertain_timeouts;
         total_partial_fills += first.fault_counts.partial_fills;
         total_cancel_races += first.fault_counts.cancel_fill_races;
     }
@@ -102,6 +104,7 @@ fn dst_multi_seed_matrix_is_byte_exact_and_invariant_safe() {
     assert!(total_ws_disconnects >= SEEDS.len() as u64);
     assert!(total_429 >= SEEDS.len() as u64);
     assert!(total_502 >= SEEDS.len() as u64);
+    assert!(total_timeouts > 0);
     assert!(total_partial_fills > 0);
     assert!(total_cancel_races > 0);
 }
@@ -136,6 +139,7 @@ fn dst_forced_rate_limit_429_502_and_ws_storm_recovers_cleanly() {
     assert_report_invariants(&r1);
     assert!(r1.fault_counts.http_429_bursts >= 5);
     assert!(r1.fault_counts.http_502_rejects >= 5);
+    assert!(r1.fault_counts.uncertain_timeouts >= 1);
     assert!(r1.fault_counts.ws_dropped >= 5);
     assert!(r1.fault_counts.ws_disconnects >= 2);
     assert!(r1.fault_counts.cancel_fill_races >= 3);

@@ -177,6 +177,7 @@ impl<C: Clock + 'static> CanaryVenueApi for HttpFakeVenueApi<C> {
         side: OrderSide,
         qty: Decimal,
         price: Decimal,
+        reduce_only: bool,
         client_id: &str,
     ) -> Result<ArcusPlaceSnap> {
         let resp = self
@@ -186,6 +187,7 @@ impl<C: Clock + 'static> CanaryVenueApi for HttpFakeVenueApi<C> {
                 "side": match side { OrderSide::Buy => "BUY", OrderSide::Sell => "SELL" },
                 "quantity": qty.to_string(),
                 "price": price.to_string(),
+                "reduceOnly": reduce_only,
                 "clientId": client_id,
             }))
             .send()

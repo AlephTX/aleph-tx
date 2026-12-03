@@ -531,6 +531,10 @@ class SealedEvalGatewayTests(unittest.TestCase):
             }
             release_json.write_text(json.dumps(release_obj) + "\n", encoding="utf-8")
 
+            inv = opt_root / ".agent-state" / "research" / "methodology_inventory.ndjson"
+            inv.parent.mkdir(parents=True, exist_ok=True)
+            inv.write_text('{"strategy_family":"prior","status":"CANDIDATE"}\n', encoding="utf-8")
+
             ledger = root / "vault" / "ledger.jsonl"
             runs_root = root / "vault" / "runs"
             probe = [
@@ -618,6 +622,21 @@ class SealedEvalGatewayTests(unittest.TestCase):
                 json.dumps({"id": "20261203-0123456789ab", "source_sha256": "d" * 64, "base_commit": "1234567"}),
                 encoding="utf-8",
             )
+            inv = root / "inv.ndjson"
+            inv.write_text('{"strategy_family":"prior","status":"CANDIDATE"}\n', encoding="utf-8")
+
+            # 2b. Missing or empty inventory rejected in production mode
+            with self.assertRaises(FileNotFoundError):
+                run_blind_eval_gateway(
+                    prereg_manifest=Path("w42.json"),
+                    expected_manifest_sha256=sha,
+                    ledger_path=ledger,
+                    runs_root=runs_root,
+                    eval_command=noop_eval,
+                    release_json_path=release_json,
+                    prereg_dir=prereg_dir,
+                    inventory_path=root / "missing.ndjson",
+                )
 
             # 3. Group/world-writable prereg manifest rejected
             for bad_mode in (0o664, 0o646, 0o666):
@@ -632,6 +651,7 @@ class SealedEvalGatewayTests(unittest.TestCase):
                             eval_command=noop_eval,
                             release_json_path=release_json,
                             prereg_dir=prereg_dir,
+                            inventory_path=inv,
                         )
             manifest.chmod(0o644)
 
@@ -651,7 +671,47 @@ class SealedEvalGatewayTests(unittest.TestCase):
                     eval_command=noop_eval,
                     release_json_path=release_json,
                     prereg_dir=prereg_dir,
+                    inventory_path=inv,
                 )
+
+            # 5. track01_track02_shadow evaluator unpacks manifest fields cleanly
+            shadow_manifest = prereg_dir / "shadow.json"
+            shadow_manifest.write_text(
+                json.dumps({"track": "track03", "config_path": "/tmp/c.toml", "tape_path": "/tmp/t.jsonl"}),
+                encoding="utf-8",
+            )
+            shadow_manifest.chmod(0o644)
+            s_sha = hashlib.sha256(shadow_manifest.read_bytes()).hexdigest()
+            seen_cmds: list[list[str]] = []
+
+            def _fake_run(cmd, **_kw):
+                seen_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"ok":true}\n', stderr="")
+
+            with mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=_fake_run):
+                run_blind_eval_gateway(
+                    prereg_manifest=Path("shadow.json"),
+                    expected_manifest_sha256=s_sha,
+                    evaluator="track01_track02_shadow",
+                    ledger_path=ledger,
+                    runs_root=runs_root,
+                    release_json_path=release_json,
+                    prereg_dir=prereg_dir,
+                    inventory_path=inv,
+                )
+            self.assertEqual(
+                seen_cmds[0],
+                [
+                    "/opt/aleph-tx/current/bin/track01_track02_shadow",
+                    "--track",
+                    "track03",
+                    "--config",
+                    "/tmp/c.toml",
+                    "--replay",
+                    "--tape",
+                    "/tmp/t.jsonl",
+                ],
+            )
 
 
 if __name__ == "__main__":

@@ -77,11 +77,35 @@ def watchdog_interval_seconds(default: float = 15.0) -> float:
     return default
 
 
+def _parse_duration_seconds(raw: str, default: float = 36900.0) -> float:
+    text = raw.strip().lower()
+    if not text:
+        return default
+    mult = 1.0
+    if text.endswith("ms"):
+        mult = 0.001
+        text = text[:-2]
+    elif text.endswith("s"):
+        text = text[:-1]
+    elif text.endswith("m"):
+        mult = 60.0
+        text = text[:-1]
+    elif text.endswith("h"):
+        mult = 3600.0
+        text = text[:-1]
+    try:
+        val = float(text) * mult
+    except ValueError:
+        return default
+    return val if val > 0.0 else default
+
+
 def start_sd_watchdog(
     *,
     stop_event: threading.Event | None = None,
     interval_secs: float | None = None,
     notify_fn: Callable[[bytes], bool] = sd_notify,
+    liveness_fn: Callable[[], bool] | None = None,
 ) -> tuple[threading.Event, threading.Thread]:
     """Run a daemon heartbeat thread emitting `WATCHDOG=1` while the runner is alive."""
     event = stop_event if stop_event is not None else threading.Event()
@@ -89,7 +113,8 @@ def start_sd_watchdog(
 
     def _run() -> None:
         while not event.wait(period):
-            notify_fn(b"WATCHDOG=1")
+            if liveness_fn is None or liveness_fn():
+                notify_fn(b"WATCHDOG=1")
 
     thread = threading.Thread(target=_run, name="alephtx-rolling-watchdog", daemon=True)
     thread.start()
@@ -420,10 +445,43 @@ def run_rolling_loop(
     quarantined_windows: list[str] = []
     health_snapshots: list[str] = []
 
+    duration_secs = _parse_duration_seconds(window_duration)
+    wd_period = watchdog_interval_seconds() if watchdog_interval_secs is None else max(0.01, watchdog_interval_secs)
+    grace_secs = max(60.0, wd_period * 2.0)
+    liveness_lock = threading.Lock()
+    active_state: dict[str, Any] = {
+        "started_mono": None,
+        "partial_path": None,
+        "last_size": -1,
+        "last_progress_mono": time.monotonic(),
+    }
+
+    def _capture_liveness() -> bool:
+        with liveness_lock:
+            started_mono = active_state["started_mono"]
+            p_path = active_state["partial_path"]
+            if started_mono is None or p_path is None:
+                return True
+            now_mono = time.monotonic()
+            try:
+                cur_size = p_path.stat().st_size if p_path.exists() else -1
+            except OSError:
+                cur_size = -1
+            if cur_size > active_state["last_size"]:
+                active_state["last_size"] = cur_size
+                active_state["last_progress_mono"] = now_mono
+                return True
+            stalled_secs = now_mono - active_state["last_progress_mono"]
+            elapsed_secs = now_mono - started_mono
+            if elapsed_secs > (duration_secs + grace_secs) and stalled_secs >= grace_secs:
+                return False
+            return True
+
     notify_fn(b"READY=1")
     stop_watchdog, watchdog_thread = start_sd_watchdog(
         interval_secs=watchdog_interval_secs,
         notify_fn=notify_fn,
+        liveness_fn=_capture_liveness,
     )
 
     try:
@@ -457,7 +515,15 @@ def run_rolling_loop(
                 flush=True,
             )
             active_proc = subprocess.Popen(cmd)
+            with liveness_lock:
+                active_state["started_mono"] = time.monotonic()
+                active_state["partial_path"] = partial_path
+                active_state["last_size"] = -1
+                active_state["last_progress_mono"] = active_state["started_mono"]
             rc = active_proc.wait()
+            with liveness_lock:
+                active_state["started_mono"] = None
+                active_state["partial_path"] = None
             active_proc = None
             ended_epoch = time.time()
             post_chronyc = chronyc_fn()

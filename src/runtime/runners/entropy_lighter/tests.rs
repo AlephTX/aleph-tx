@@ -690,3 +690,79 @@ fn shared_portfolio_gross_ledger_sync_slot_exposure_and_read_slot_gross_avoid_do
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn live_funding_clock_converts_lighter_and_fails_closed_when_missing() {
+    use super::venues::build_live_funding_clock;
+    use rust_decimal::Decimal;
+
+    assert!(build_live_funding_clock(10_000, Decimal::new(1, 4), None).is_none());
+
+    let clk =
+        build_live_funding_clock(10_000, Decimal::new(1, 4), Some(-0.5)).expect("valid clock");
+    assert_eq!(clk.next_settlement_ms, 3_600_000);
+    assert!((clk.primary_funding_bps_per_period - 1.0).abs() < 1e-9);
+    assert!((clk.hedge_funding_bps_per_period - (-0.5)).abs() < 1e-9);
+    assert_eq!(clk.primary_daily_carry_bps, Some(24.0));
+    assert_eq!(clk.hedge_daily_carry_bps, Some(-12.0));
+    assert!(clk.carry_rates_synchronous);
+}
+
+#[test]
+fn shared_lighter_budget_blocks_concurrent_entry_at_limit() {
+    use crate::order_budget::{
+        BudgetDecision, DEFAULT_SHARED_QUOTA_CAPACITY, LighterStandardBudget, LighterTxType,
+        OrderIntentClass, SharedQuotaBacking,
+    };
+
+    let dir = std::env::temp_dir().join(format!("aleph-lt-atomic-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let q_path = dir.join("lighter_create.qta");
+
+    let mut b1 = LighterStandardBudget::new(40, 60_000, 1)
+        .unwrap()
+        .with_shared_tx_backing(
+            LighterTxType::CreateOrder,
+            SharedQuotaBacking::open(&q_path, DEFAULT_SHARED_QUOTA_CAPACITY).unwrap(),
+        );
+    let mut b2 = LighterStandardBudget::new(40, 60_000, 1)
+        .unwrap()
+        .with_shared_tx_backing(
+            LighterTxType::CreateOrder,
+            SharedQuotaBacking::open(&q_path, DEFAULT_SHARED_QUOTA_CAPACITY).unwrap(),
+        );
+
+    for i in 0..39 {
+        assert_eq!(
+            b1.try_admit_and_record_tx(
+                10_000 + i,
+                OrderIntentClass::RiskIncreasingEntry,
+                LighterTxType::CreateOrder,
+                1,
+            )
+            .unwrap(),
+            BudgetDecision::Allowed
+        );
+    }
+    assert_eq!(
+        b1.try_admit_and_record_tx(
+            10_050,
+            OrderIntentClass::RiskIncreasingEntry,
+            LighterTxType::CreateOrder,
+            1,
+        )
+        .unwrap(),
+        BudgetDecision::Allowed
+    );
+    assert!(!matches!(
+        b2.try_admit_and_record_tx(
+            10_050,
+            OrderIntentClass::RiskIncreasingEntry,
+            LighterTxType::CreateOrder,
+            1,
+        )
+        .unwrap(),
+        BudgetDecision::Allowed
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}

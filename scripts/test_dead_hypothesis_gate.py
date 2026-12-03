@@ -239,6 +239,22 @@ class DeadHypothesisGateTests(unittest.TestCase):
             self.assertNotEqual(killed.returncode, 0)
             self.assertIn("collapsed at +0.25bps", killed.stderr)
 
+    def test_prior_dead_cannot_silently_flip_to_candidate_without_reopen(self) -> None:
+        from dead_hypothesis_gate import build_family_registry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            inv = Path(tmp) / "inv.ndjson"
+            inv.write_text(
+                "\n".join([
+                    json.dumps({"strategy_family": "zombie_fam", "status": "DEAD", "kill_reason": "negative_oos"}),
+                    json.dumps({"strategy_family": "zombie_fam", "status": "CANDIDATE", "reopen_reason": ""}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            reg = build_family_registry(inv)
+            self.assertEqual(reg["zombie_fam"]["status"], "DEAD")
+            self.assertEqual(reg["zombie_fam"]["kill_reason"], "negative_oos")
+
 
 if __name__ == "__main__":
     unittest.main()

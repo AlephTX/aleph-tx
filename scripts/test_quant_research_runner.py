@@ -111,7 +111,9 @@ class QuantResearchRunnerTest(unittest.TestCase):
             inp = root / "healthy.json"
             inv = root / "inventory.ndjson"
             out_dir = root / "run1"
-            inp.write_text(json.dumps(_healthy_payload()), encoding="utf-8")
+            healthy_10h = _healthy_payload()
+            healthy_10h["duration_hours"] = 10.0
+            inp.write_text(json.dumps(healthy_10h), encoding="utf-8")
 
             manifest = run_research_pipeline(
                 family="fresh_candidate_healthy",
@@ -394,6 +396,55 @@ class QuantResearchRunnerTest(unittest.TestCase):
             self.assertFalse(m_short["coverage_sufficient_10h"])
             self.assertEqual(m_short["breaker_verdict"], "BREAKER_KILLED")
             self.assertNotEqual(m_short["recommended_status"], "CANDIDATE")
+
+    def test_strict_rejects_missing_duration_and_missing_evidence_maps_to_incomplete(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p_missing_cov = root / "no_dur.json"
+            p_missing_cov.write_text(json.dumps(_healthy_payload()), encoding="utf-8")
+            inv = root / "inv.ndjson"
+            m_cov = run_research_pipeline(
+                family="missing_cov_fam",
+                input_path=p_missing_cov,
+                out_dir=root / "out_cov",
+                split_role="selection_dev",
+                inventory_path=inv,
+                record_inventory_path=inv,
+                thresholds=BreakerThresholds(strict=True),
+                env={},
+            )
+            self.assertEqual(m_cov["recommended_status"], "REJECTED_INCOMPLETE_COVERAGE")
+            self.assertEqual(m_cov["kill_reason"], "incomplete_10h_coverage")
+
+            p_missing_ev = root / "missing_ev.json"
+            p_missing_ev.write_text(
+                json.dumps({
+                    "track": "track02",
+                    "duration_hours": 10.0,
+                    "windows": [
+                        {
+                            "window_id": f"W{i + 1:02d}",
+                            "net_cash_usd": 5.0 + i,
+                            "traded_notional_usd": 20_000.0,
+                            "symbols": {"NVDA": 2.0 + i * 0.2, "AAPL": 1.5, "MSFT": 1.5},
+                        }
+                        for i in range(6)
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            m_ev = run_research_pipeline(
+                family="missing_ev_fam",
+                input_path=p_missing_ev,
+                out_dir=root / "out_ev",
+                split_role="selection_dev",
+                inventory_path=inv,
+                record_inventory_path=inv,
+                thresholds=BreakerThresholds(strict=True),
+                env={},
+            )
+            self.assertEqual(m_ev["breaker_verdict"], "BREAKER_KILLED")
+            self.assertEqual(m_ev["recommended_status"], "INCOMPLETE_EVIDENCE")
 
 
 if __name__ == "__main__":

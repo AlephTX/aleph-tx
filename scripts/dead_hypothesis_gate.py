@@ -227,10 +227,19 @@ def build_family_registry(inventory_path: Path | str | None = None) -> dict[str,
             "source": source,
             "builtin_killed": is_builtin,
         }
-        # Built-in canonical kills remain blocked unless explicitly reopened at call time
-        # or overridden with an explicit non-empty reopen_reason in the NDJSON.
+        # Built-in canonical kills and prior DEAD records cannot be silently reset to CANDIDATE
+        # without an explicit non-empty reopen_reason.
         if is_builtin and rec["status"] not in ALLOWED_STATUSES:
             merged_entry["status"] = "DEAD"
+        elif (
+            existing is not None
+            and str(existing.get("status") or "").upper() == "DEAD"
+            and rec["status"] == "CANDIDATE"
+            and not rec["reopen_reason"]
+        ):
+            merged_entry["status"] = "DEAD"
+            if not merged_entry["kill_reason"]:
+                merged_entry["kill_reason"] = str(existing.get("kill_reason") or "")
         registry[key] = merged_entry
 
     return registry

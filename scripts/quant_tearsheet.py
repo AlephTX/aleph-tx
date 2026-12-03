@@ -24,6 +24,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from audit_multiple_testing_overfitting import (  # noqa: E402
+    EULER_MASCHERONI,
     cscv_pbo,
     deflated_sharpe_report,
     expected_max_sharpe,
@@ -98,7 +99,9 @@ def resolve_track_badge(payload: Any, track_override: str | None = None) -> dict
         if not raw:
             schema = str(payload.get("schema") or "").lower()
             suite = str(payload.get("suite") or "").lower()
-            if (
+            if "track02" in schema or "_b0_" in schema or "b0_audit" in schema:
+                raw = "track02"
+            elif (
                 "track03" in schema
                 or "wp_r" in schema
                 or "overhead_bps_on_gross" in payload
@@ -741,11 +744,12 @@ def generate_tearsheet(
         extracted["unwrapped"],
         payload.get("windows") if isinstance(payload, Mapping) else None,
     )
-    decision_unit = (
-        "sub_10h_diagnostic_window"
-        if coverage["coverage_sufficient_10h"] is False
-        else "10h_independent_window"
-    )
+    if coverage["coverage_sufficient_10h"] is False:
+        decision_unit = "sub_10h_diagnostic_window"
+    elif coverage["coverage_sufficient_10h"] is None:
+        decision_unit = "unverified_duration_window"
+    else:
+        decision_unit = "10h_independent_window"
     windows: list[dict[str, Any]] = extracted["windows"]
     if not windows:
         raise ValueError("no valid window PnL observations found in input payload")
@@ -793,23 +797,36 @@ def generate_tearsheet(
         effective_trials = (
             max(base_trials, env_mcum, 1) if env_mcum is not None else max(base_trials, 1)
         )
+        sel_arm = str(extracted.get("selected_arm") or "")
+        if sel_arm in trials and sel_arm in dsr_rep["trials"]:
+            target_moments = series_moments(trials[sel_arm])
+            dsr_raw_val = dsr_rep["trials"][sel_arm]["psr_zero"]
+            dsr_raw_val = probabilistic_sharpe_ratio(target_moments, dsr_rep["sr_threshold_raw"])
+        else:
+            target_moments = dsr_rep["best_trial_moments"]
+            dsr_raw_val = dsr_rep["dsr_raw"]
         if float(effective_trials) > float(dsr_rep["effective_independent_trials"]):
             sharpes = [dsr_rep["trials"][n]["sr"] for n in sorted(dsr_rep["trials"].keys())]
             sr_thresh_eff = expected_max_sharpe(sharpes, float(effective_trials))
-            dsr_eff = probabilistic_sharpe_ratio(dsr_rep["best_trial_moments"], sr_thresh_eff)
+            dsr_eff = probabilistic_sharpe_ratio(target_moments, sr_thresh_eff)
         else:
             sr_thresh_eff = dsr_rep["sr_threshold_effective"]
-            dsr_eff = dsr_rep["dsr_effective"]
+            dsr_eff = (
+                probabilistic_sharpe_ratio(target_moments, sr_thresh_eff)
+                if sel_arm in trials and sel_arm != dsr_rep["best_trial"]
+                else dsr_rep["dsr_effective"]
+            )
         dsr_section = {
             "source": "computed_from_trials",
             "best_trial": dsr_rep["best_trial"],
+            "selected_arm": sel_arm or dsr_rep["best_trial"],
             "num_trials_raw": dsr_rep["num_trials_raw"],
             "effective_independent_trials": float(effective_trials),
             "dsr_effective_trials": effective_trials,
             "m_cum_env_applied": env_mcum,
             "sr_threshold_raw": dsr_rep["sr_threshold_raw"],
             "sr_threshold_effective": sr_thresh_eff,
-            "dsr_raw": dsr_rep["dsr_raw"],
+            "dsr_raw": dsr_raw_val,
             "dsr_effective": dsr_eff,
         }
         t_trials = len(next(iter(trials.values())))
@@ -826,16 +843,29 @@ def generate_tearsheet(
             "dsr_effective_trials": effective_trials,
             "m_cum_env_applied": env_mcum,
         }
-    elif psr_zero is not None:
+    elif psr_zero is not None and moments is not None:
         effective_trials = max(1, env_mcum, 1) if env_mcum is not None else 1
+        eff_f = float(effective_trials)
+        if eff_f > 1.0:
+            z1 = norm_ppf(1.0 - 1.0 / eff_f)
+            z2 = norm_ppf(1.0 - 1.0 / (eff_f * math.e))
+            sr_thresh_eff = max(
+                0.0,
+                ((1.0 - EULER_MASCHERONI) * z1 + EULER_MASCHERONI * z2) / math.sqrt(max(t_len - 1, 1)),
+            )
+            dsr_eff = probabilistic_sharpe_ratio(moments, sr_thresh_eff)
+        else:
+            sr_thresh_eff = 0.0
+            dsr_eff = psr_zero
         dsr_section = {
             "source": "single_trial_fallback",
             "num_trials_raw": 1,
-            "effective_independent_trials": float(effective_trials),
+            "effective_independent_trials": eff_f,
             "dsr_effective_trials": effective_trials,
             "m_cum_env_applied": env_mcum,
+            "sr_threshold_effective": sr_thresh_eff,
             "dsr_raw": psr_zero,
-            "dsr_effective": psr_zero,
+            "dsr_effective": dsr_eff,
         }
 
     win_notionals = [float(w["traded_notional_usd"]) for w in windows if w.get("traded_notional_usd") is not None]

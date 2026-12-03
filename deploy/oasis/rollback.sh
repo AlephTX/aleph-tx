@@ -38,7 +38,16 @@ done
 root="${ALEPH_ROOT:-/opt/aleph-tx}"
 systemd_dir="${ALEPH_SYSTEMD_DIR:-/etc/systemd/system}"
 status_url="${ALEPH_STATUS_URL:-http://127.0.0.1:8765/api/status}"
+python_bin="${ALEPH_PYTHON_BIN:-/usr/bin/python3}"
 script_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
+
+run_priv() {
+  if [[ "${ALEPH_NO_SUDO:-0}" == "1" || "${EUID:-$(id -u)}" -eq 0 ]]; then
+    "$@"
+  else
+    sudo -n "$@"
+  fi
+}
 
 current_name=""
 if [[ -L "$root/current" ]]; then
@@ -53,13 +62,21 @@ if [[ -z "$release" ]]; then
     printf 'Releases directory not found: %s\n' "$root/releases" >&2
     exit 1
   fi
-  # Pick the newest release directory other than the currently active release.
-  while IFS= read -r candidate; do
-    name=$(basename "$candidate")
-    [[ -d "$candidate" && "$name" != "$current_name" ]] || continue
-    release="$name"
-    break
-  done < <(ls -1dt "$root/releases"/* 2>/dev/null || true)
+  if [[ -f "$root/.previous_verified_release" ]]; then
+    recorded=$(head -n 1 "$root/.previous_verified_release" | tr -d '[:space:]')
+    if [[ -n "$recorded" && "$recorded" != "$current_name" && -d "$root/releases/$recorded" && ! -e "$root/releases/$recorded/.staging" && -d "$root/releases/$recorded/systemd" ]]; then
+      release="$recorded"
+    fi
+  fi
+  if [[ -z "$release" ]]; then
+    # Pick the newest verified (non-.staging) release directory other than the active release.
+    while IFS= read -r candidate; do
+      name=$(basename "$candidate")
+      [[ -d "$candidate" && "$name" != "$current_name" && ! -e "$candidate/.staging" && -d "$candidate/systemd" ]] || continue
+      release="$name"
+      break
+    done < <(ls -1dt "$root/releases"/* 2>/dev/null || true)
+  fi
 fi
 
 if [[ -z "$release" || "$release" == */* || "$release" == "." || "$release" == ".." ]]; then
@@ -68,6 +85,10 @@ if [[ -z "$release" || "$release" == */* || "$release" == "." || "$release" == "
 fi
 
 target="$root/releases/$release"
+if [[ -e "$target/.staging" ]]; then
+  printf 'Refusing rollback to incomplete staging release: %s\n' "$target" >&2
+  exit 1
+fi
 if [[ ! -d "$target" || ! -d "$target/systemd" ]]; then
   printf 'Missing release or archived systemd directory: %s/systemd\n' "$target" >&2
   exit 1
@@ -117,14 +138,24 @@ if [[ "$dry_run" -eq 1 ]]; then
   exit 0
 fi
 
-sudo -n install -m 0644 "${unit_files[@]}" "$systemd_dir/"
-sudo -n ln -s "$target" "$root/.current-rollback-$release"
-sudo -n mv -Tf "$root/.current-rollback-$release" "$root/current"
-sudo -n systemctl daemon-reload
+run_priv install -m 0644 "${unit_files[@]}" "$systemd_dir/"
+run_priv ln -s "$target" "$root/.current-rollback-$release"
+run_priv mv -Tf "$root/.current-rollback-$release" "$root/current"
+run_priv systemctl daemon-reload
 # Never restart aleph-perp-capture-* or aleph-tx-flywheel.timer during rollback.
-sudo -n systemctl restart aleph-tx-feeder.service aleph-tx-monitor.service
+run_priv systemctl restart aleph-tx-feeder.service aleph-tx-monitor.service
+for unit in aleph-tx-feeder.service aleph-tx-monitor.service; do
+  run_priv systemctl is-active --quiet "$unit"
+done
 
 status_json=$(curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 --max-time 4 "$status_url")
+if [[ -f "$target/release.json" ]] && command -v "$python_bin" >/dev/null 2>&1; then
+  observed_id=$("$python_bin" -c 'import json, sys; d = json.load(sys.stdin); r = d.get("release") or {}; print(r.get("id") or "")' <<< "$status_json")
+  if [[ "$observed_id" != "$release" ]]; then
+    printf 'Rollback verification failed: stale release.id=%s expected=%s\n' "${observed_id:-empty}" "$release" >&2
+    exit 1
+  fi
+fi
 if command -v jq >/dev/null 2>&1; then
   printf '%s\n' "$status_json" | jq .
 else

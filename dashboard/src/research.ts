@@ -448,7 +448,28 @@ export function summarizeTrackIsolation(
   }
 
   const summaries: TrackIsolationSummary[] = []
-  for (const [trackId, list] of grouped.entries()) {
+  for (const [trackId, rawList] of grouped.entries()) {
+    const bySha = new Map<string, NormalizedResearchRun>()
+    const list: NormalizedResearchRun[] = []
+    for (const r of rawList) {
+      const sha = typeof r.evidenceSha256 === 'string' ? r.evidenceSha256.trim() : ''
+      if (!sha) {
+        list.push(r)
+        continue
+      }
+      const prev = bySha.get(sha)
+      if (!prev) {
+        bySha.set(sha, r)
+        list.push(r)
+      } else if (
+        r.schema.toLowerCase().includes('tearsheet') &&
+        !prev.schema.toLowerCase().includes('tearsheet')
+      ) {
+        bySha.set(sha, r)
+        const idx = list.indexOf(prev)
+        if (idx >= 0) list[idx] = r
+      }
+    }
     const first = list[0]!
     let passCount = 0
     let failOrKillCount = 0

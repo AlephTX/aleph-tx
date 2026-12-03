@@ -21,7 +21,7 @@ use crate::strategy::basis_core::NormalizedLegBook;
 use crate::strategy::sequential_basis::{
     EntropyLighterConfig, SequentialBasisEngine, SequentialLeg,
 };
-use aleph_domain::{Clock, LatencyStage, LatencyTrace, SystemClock};
+use aleph_domain::{Clock, LatencyTrace, SystemClock};
 use aleph_exec::{ExecutionIntentKind, ExposureReservationLedger, OmsSide, OmsTimeInForce};
 use anyhow::{Context, Result, bail};
 use rust_decimal::Decimal;
@@ -524,31 +524,27 @@ pub(crate) async fn execute_live_leg(
     let gateway = ctx.gateway;
     let clock = ctx.clock;
     let mut exec_trace = trace;
-    let mut leg_trace = exec_trace;
-    let leg_fut = async {
+    let mut dummy_trace = exec_trace;
+    let leg_fut = async move {
         let res = match order_req.leg {
-            SequentialLeg::Entropy => execute_entropy_leg(ctx, order_req, &mut leg_trace).await,
-            SequentialLeg::Lighter => execute_lighter_leg(ctx, order_req, &mut leg_trace).await,
+            SequentialLeg::Entropy => execute_entropy_leg(ctx, order_req, &mut exec_trace).await,
+            SequentialLeg::Lighter => execute_lighter_leg(ctx, order_req, &mut exec_trace).await,
         };
-        if leg_trace.get(LatencyStage::Signed) == 0 {
-            leg_trace.set_signed(ctx.clock.now_monotonic_ns());
-        }
-        if leg_trace.get(LatencyStage::WireSent) == 0 {
-            leg_trace.set_wire_sent(ctx.clock.now_monotonic_ns());
-        }
-        res
+        res.map(|val| (val, exec_trace))
     };
     let dispatch_res = dispatch_journaled_with_transport_async(
         journaled,
-        Some(gateway),
-        &mut exec_trace,
+        None::<&LiveVenueGateway<SystemClock>>,
+        &mut dummy_trace,
         clock,
         leg_fut,
     )
     .await;
 
     match dispatch_res {
-        Ok((dispatched, val)) => {
+        Ok((dispatched, (val, mut leg_trace))) => {
+            leg_trace.set_venue_ack(clock.now_monotonic_ns());
+            gateway.record_stage_trace(&leg_trace);
             let _ = dispatched.release_terminal("live_leg_terminal");
             Ok(val)
         }

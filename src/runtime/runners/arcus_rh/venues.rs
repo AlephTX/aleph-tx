@@ -307,6 +307,7 @@ pub(crate) trait CanaryVenueApi: Send + Sync {
         side: OrderSide,
         qty: Decimal,
         price: Decimal,
+        reduce_only: bool,
         client_id: &str,
     ) -> Result<ArcusPlaceSnap>;
     async fn arcus_cancel_by_client_id(&self, client_id: &str) -> CancelRpcOutcome;
@@ -520,6 +521,7 @@ impl CanaryVenueApi for LiveVenueApi {
         side: OrderSide,
         qty: Decimal,
         price: Decimal,
+        reduce_only: bool,
         client_id: &str,
     ) -> Result<ArcusPlaceSnap> {
         let receipt = self
@@ -531,7 +533,7 @@ impl CanaryVenueApi for LiveVenueApi {
                     quantity: qty,
                     price,
                     time_in_force: ArcusTif::Alo,
-                    reduce_only: false,
+                    reduce_only,
                     client_id,
                 },
             )

@@ -45,6 +45,7 @@ class QuantTearsheetTest(unittest.TestCase):
         ]
         payload = {
             "suite": "v5b",
+            "duration_hours": 10.0,
             "windows": windows,
             "param_neighborhood": [
                 {"param": "half_life", "perturbation_pct": -10, "net_cash_usd": 95.0},
@@ -395,6 +396,25 @@ class QuantTearsheetTest(unittest.TestCase):
         ts_short = generate_tearsheet(short_portfolio)
         self.assertEqual(ts_short["decision_unit"], "sub_10h_diagnostic_window")
         self.assertFalse(ts_short["coverage_sufficient_10h"])
+
+        # Schema ordering: wp_r_b0_audit_v1 resolves to track02, missing duration becomes unverified_duration_window.
+        b0_payload = {
+            "schema": "wp_r_b0_audit_v1",
+            "windows": [
+                {"window_id": f"W{i + 1:02d}", "net_cash_usd": v}
+                for i, v in enumerate([3.0, 1.0, 4.0, 2.0, 5.0])
+            ],
+        }
+        ts_b0 = generate_tearsheet(b0_payload)
+        self.assertEqual(ts_b0["track_badge"]["track_id"], "track02")
+        self.assertEqual(ts_b0["decision_unit"], "unverified_duration_window")
+        self.assertIsNone(ts_b0["coverage_sufficient_10h"])
+        with mock.patch.dict(os.environ, {"ALEPH_MCUM_TRIALS": "12"}):
+            ts_deflated = generate_tearsheet(b0_payload)
+        self.assertLess(
+            ts_deflated["statistics"]["dsr"]["dsr_effective"],
+            ts_b0["statistics"]["dsr"]["dsr_effective"],
+        )
 
 
 if __name__ == "__main__":

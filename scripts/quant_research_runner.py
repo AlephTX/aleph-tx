@@ -13,6 +13,7 @@ Chains all standardized research controls end-to-end:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -114,6 +115,32 @@ def _format_kill_reason(breaker_report: Mapping[str, Any]) -> str:
         ce_type = first_ce.get("type") or first_ce.get("reason") or "counterexample"
         parts.append(f"first_ce={ce_type}")
     return "; ".join(parts)
+
+
+def _is_missing_evidence_only_kill(breaker_report: Mapping[str, Any]) -> bool:
+    """Return True when every killed attack failed solely on missing/unrun evidence."""
+    killed_attacks = list(breaker_report.get("killed_attacks") or [])
+    attacks = breaker_report.get("attacks")
+    if not killed_attacks or not isinstance(attacks, Mapping):
+        return False
+    saw_reason = False
+    for atk_name in killed_attacks:
+        entry = attacks.get(atk_name)
+        if not isinstance(entry, Mapping):
+            return False
+        ces = entry.get("counterexamples")
+        if not isinstance(ces, list) or not ces:
+            return False
+        for ce in ces:
+            if not isinstance(ce, Mapping):
+                return False
+            if ce.get("type"):
+                return False
+            reason = str(ce.get("reason") or "").strip().lower()
+            if not (reason.startswith("missing_") or reason == "not_evaluated"):
+                return False
+            saw_reason = True
+    return saw_reason
 
 
 def run_research_pipeline(
@@ -224,15 +251,20 @@ def run_research_pipeline(
     # Stage 5: Provenance manifest + optional append-only inventory record
     observed_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     verdict = str(breaker_report["verdict"])
-    coverage_ok = tearsheet.get("coverage_sufficient_10h") is not False
+    cov_flag = tearsheet.get("coverage_sufficient_10h")
+    coverage_ok = (cov_flag is True) if cfg.strict else (cov_flag is not False)
     if verdict == "BREAKER_KILLED":
-        recommended_status = "DEAD"
+        recommended_status = (
+            "INCOMPLETE_EVIDENCE" if _is_missing_evidence_only_kill(breaker_report) else "DEAD"
+        )
     elif not coverage_ok:
         recommended_status = "REJECTED_INCOMPLETE_COVERAGE"
     else:
         recommended_status = "CANDIDATE"
-    kill_reason = _format_kill_reason(breaker_report) if recommended_status == "DEAD" else (
-        "incomplete_10h_coverage" if not coverage_ok else ""
+    kill_reason = (
+        _format_kill_reason(breaker_report)
+        if recommended_status in ("DEAD", "INCOMPLETE_EVIDENCE")
+        else ("incomplete_10h_coverage" if recommended_status == "REJECTED_INCOMPLETE_COVERAGE" else "")
     )
     evidence_sha256 = _sha256_file(tearsheet_json)
     m_cum_env = _parse_positive_int_env("ALEPH_MCUM_TRIALS", env=env)
@@ -299,8 +331,21 @@ def run_research_pipeline(
             "m_cum_effective": m_cum_effective,
             "reopen_reason": (reopen_reason or "").strip(),
         }
-        with rec_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, sort_keys=True, allow_nan=False) + "\n")
+        with rec_path.open("a+", encoding="utf-8") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                try:
+                    assert_hypothesis_allowed(
+                        family,
+                        reopen_reason=reopen_reason,
+                        inventory_path=rec_path,
+                    )
+                except DeadHypothesisError as exc:
+                    raise RunnerGateBlockedError(str(exc)) from exc
+                handle.write(json.dumps(record, sort_keys=True, allow_nan=False) + "\n")
+                handle.flush()
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
     return manifest
 
@@ -368,15 +413,23 @@ def run_closed_loop_research_pipeline(
     cfg_path = Path(replay_suite_config)
     out_path = Path(out_dir)
 
-    # Check both outer config path and any nested tape/config references before launching Rust.
-    extra_paths: list[Path | str | None] = [cfg_path, markout_path, param_grid_path, degraded_path]
+    # Check outer paths BEFORE reading cfg_path, then validate nested references against cwd & cfg parent.
+    outer_paths: list[Path | str | None] = [cfg_path, markout_path, param_grid_path, degraded_path]
+    check_sealed_holdout_paths(outer_paths, env=env)
     if cfg_path.is_file():
         try:
             cfg_obj = json.loads(cfg_path.read_text(encoding="utf-8"))
-            extra_paths.extend(_extract_referenced_paths(cfg_obj))
+            ref_paths: list[Path | str | None] = []
+            for raw_ref in _extract_referenced_paths(cfg_obj):
+                ref_paths.append(raw_ref)
+                ref_p = Path(raw_ref)
+                if not ref_p.is_absolute():
+                    ref_paths.append(cfg_path.parent / ref_p)
+                    ref_paths.append(Path.cwd() / ref_p)
+            if ref_paths:
+                check_sealed_holdout_paths(ref_paths, env=env)
         except json.JSONDecodeError:
             pass
-    check_sealed_holdout_paths(extra_paths, env=env)
 
     try:
         assert_hypothesis_allowed(

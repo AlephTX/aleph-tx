@@ -396,6 +396,26 @@ out_path.write_bytes(b"window-bytes")
             self.assertIn("LimitMEMLOCK=infinity", txt, msg=live_unit)
             self.assertNotIn("Restart=", txt, msg=live_unit)
 
+    def test_start_sd_watchdog_skips_notify_when_liveness_false(self) -> None:
+        import time
+
+        from perp_rolling_runner import start_sd_watchdog
+
+        beats: list[bytes] = []
+        alive = {"ok": False}
+        stop_ev, th = start_sd_watchdog(
+            interval_secs=0.01,
+            notify_fn=lambda msg: beats.append(msg) or True,
+            liveness_fn=lambda: alive["ok"],
+        )
+        time.sleep(0.05)
+        self.assertEqual(beats, [])
+        alive["ok"] = True
+        time.sleep(0.05)
+        stop_ev.set()
+        th.join(timeout=1.0)
+        self.assertGreaterEqual(len(beats), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

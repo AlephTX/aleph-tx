@@ -123,12 +123,37 @@ async fn fake_venue_wire_requests_match_journal_intents_and_timeout_blocks_resta
     dispatch_step_actions(&mut rt, &mut tctx, step_rh, clock.now_unix_ms(), false)
         .await
         .unwrap();
+
+    // Reducing maker quote against existing negative inventory must wire `reduceOnly: true`.
+    let step_arc_reduce = BookStepActions {
+        quote_actions: [
+            Some(QuoteActionKind::PlacePostOnly {
+                side: OrderSide::Buy,
+                price: 99.98,
+                qty: 0.50,
+                order_seq: 2,
+            }),
+            None,
+        ],
+        quote_action_len: 1,
+        ..Default::default()
+    };
+    dispatch_step_actions(
+        &mut rt,
+        &mut tctx,
+        step_arc_reduce,
+        clock.now_unix_ms(),
+        false,
+    )
+    .await
+    .unwrap();
     drop(rt);
 
     let st = srv.state.lock().await;
-    assert_eq!(st.seen_arcus_places.len(), 1);
+    assert_eq!(st.seen_arcus_places.len(), 2);
     assert_eq!(st.seen_rh_send_txs.len(), 1);
     let wire_arc = st.seen_arcus_places[0].clone();
+    let wire_arc_reduce = st.seen_arcus_places[1].clone();
     let wire_rh = st.seen_rh_send_txs[0].clone();
     drop(st);
 
@@ -170,6 +195,8 @@ async fn fake_venue_wire_requests_match_journal_intents_and_timeout_blocks_resta
     assert!((arc_rec.3.parse::<f64>().unwrap() - 1.0).abs() < 1e-12);
     assert!((wire_arc["price"].as_str().unwrap().parse::<f64>().unwrap() - 100.10).abs() < 1e-12);
     assert!((arc_rec.4.parse::<f64>().unwrap() - 100.10).abs() < 1e-12);
+    assert_eq!(wire_arc["reduceOnly"].as_bool(), Some(false));
+    assert_eq!(wire_arc_reduce["reduceOnly"].as_bool(), Some(true));
 
     let rh_rec = records
         .iter()

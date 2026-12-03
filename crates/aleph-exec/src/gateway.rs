@@ -224,6 +224,16 @@ impl VenueGateway<VirtualClock> for SimVenueGateway<VirtualClock> {
 
     fn submit_quote(&mut self, req: &OrderSubmitRequest) -> Result<OrderSubmitAck, GatewayError> {
         self.maybe_advance(self.ack_delay_ms);
+        let oid = format!("sim-oid-{}", self.next_order_seq);
+        let resting = SimRestingOrder {
+            client_id: req.client_id.clone(),
+            order_id: oid.clone(),
+            market_id: req.market_id,
+            side: req.side,
+            price: req.price,
+            original_qty: req.qty,
+            filled_qty: Decimal::ZERO,
+        };
         match &self.fault_hook {
             SimFaultHook::RejectSubmit { effect, reason } => {
                 return Err(GatewayError::Rejected {
@@ -236,22 +246,20 @@ impl VenueGateway<VirtualClock> for SimVenueGateway<VirtualClock> {
                     retry_after_ms: *retry_after_ms,
                 });
             }
-            SimFaultHook::UncertainTimeout => return Err(GatewayError::UncertainTimeout),
+            SimFaultHook::UncertainTimeout => {
+                // Simulate venue acceptance prior to lost client ACK so reconcile must recover it.
+                if req.time_in_force == OmsTimeInForce::Alo
+                    || req.time_in_force == OmsTimeInForce::Gtt
+                {
+                    self.next_order_seq += 1;
+                    self.open_orders.insert(req.client_id.clone(), resting);
+                }
+                return Err(GatewayError::UncertainTimeout);
+            }
             SimFaultHook::None | SimFaultHook::CancelReject { .. } => {}
         }
 
-        let oid = format!("sim-oid-{}", self.next_order_seq);
         self.next_order_seq += 1;
-
-        let resting = SimRestingOrder {
-            client_id: req.client_id.clone(),
-            order_id: oid.clone(),
-            market_id: req.market_id,
-            side: req.side,
-            price: req.price,
-            original_qty: req.qty,
-            filled_qty: Decimal::ZERO,
-        };
         let mut fills = Vec::new();
         if req.time_in_force == OmsTimeInForce::Ioc || req.time_in_force == OmsTimeInForce::Fok {
             let trade_seq = self.next_trade_seq;

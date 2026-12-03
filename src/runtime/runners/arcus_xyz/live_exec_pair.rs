@@ -7,8 +7,7 @@ use super::live_exec::{
     reserve_and_journal_xyz_intent,
 };
 use super::live_reconcile::{
-    FinalizeIntentParams, LiveMutableState, LiveStaticCtx, finalize_reconciled_intent,
-    prepare_pair, record_gateway_latency,
+    FinalizeIntentParams, LiveMutableState, LiveStaticCtx, finalize_reconciled_intent, prepare_pair,
 };
 use super::live_shutdown::halt_canary_on_budget;
 use super::risk::{PersistentHaltGate, persist_mtm_stop};
@@ -205,7 +204,6 @@ pub(crate) async fn execute_concurrent_pair(
     trace.set_strategy_decision(decision_mono);
     trace.set_risk_admitted(decision_mono);
     trace.set_signed(signed_mono);
-    trace.set_wire_sent(signed_mono);
     let (dispatched, (arc_res, hl_res)) = match dispatch_journaled_with_transport_async(
         journaled,
         Some(ctx.gateway),
@@ -225,7 +223,6 @@ pub(crate) async fn execute_concurrent_pair(
     };
     let _ = dispatched.release_terminal("concurrent_pair_terminal");
     let ack_mono = ctx.clock.now_monotonic_ns();
-    record_gateway_latency(ctx, decision_mono, signed_mono, ack_mono);
     let exec_ms = ack_mono.0.saturating_sub(exec_started_ns) as f64 / 1_000_000.0;
     let arc_submit = classify_arcus_submit(&arc_res, &m.arc_cid);
     let hl_submit = classify_hl_submit(&hl_res, m.q);

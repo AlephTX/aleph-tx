@@ -248,15 +248,11 @@ where
     Fut: Future<Output = std::result::Result<T, E>>,
 {
     let res = submit_fut.await;
-    if trace.get(aleph_domain::LatencyStage::Signed) == 0 {
-        trace.set_signed(clock.now_monotonic_ns());
-    }
-    if trace.get(aleph_domain::LatencyStage::WireSent) == 0 {
-        trace.set_wire_sent(clock.now_monotonic_ns());
-    }
-    trace.set_venue_ack(clock.now_monotonic_ns());
-    if let Some(gw) = gateway {
-        gw.record_stage_trace(trace);
+    if res.is_ok() {
+        trace.set_venue_ack(clock.now_monotonic_ns());
+        if let Some(gw) = gateway {
+            gw.record_stage_trace(trace);
+        }
     }
     match res {
         Ok(val) => Ok((intent.into_dispatched(clock.now_monotonic_ns()), val)),

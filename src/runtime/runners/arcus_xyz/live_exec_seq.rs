@@ -146,7 +146,6 @@ pub(crate) async fn execute_sequential_arcus_first(
     trace.set_strategy_decision(decision_mono);
     trace.set_risk_admitted(decision_mono);
     trace.set_signed(signed_mono);
-    trace.set_wire_sent(signed_mono);
     let (dispatched, arc_res) = match dispatch_journaled_with_transport_async(
         journaled,
         Some(ctx.gateway),
@@ -165,7 +164,6 @@ pub(crate) async fn execute_sequential_arcus_first(
     };
     let _ = dispatched.release_terminal("seq_arc_leg1_terminal");
     let ack_mono = ctx.clock.now_monotonic_ns();
-    record_gateway_latency(ctx, decision_mono, signed_mono, ack_mono);
     let leg1_ms = ack_mono.0.saturating_sub(exec_started_ns) as f64 / 1_000_000.0;
     let arc_submit = classify_arcus_submit(&arc_res, &m.arc_cid);
     let arc_rate_limited = is_arcus_rate_limit(&arc_res, &arc_submit);
@@ -507,7 +505,6 @@ pub(crate) async fn execute_sequential_hl_first(
     trace.set_strategy_decision(decision_mono);
     trace.set_risk_admitted(decision_mono);
     trace.set_signed(signed_mono);
-    trace.set_wire_sent(signed_mono);
     let (dispatched, hl_res) = match dispatch_journaled_with_transport_async(
         journaled,
         Some(ctx.gateway),
@@ -522,7 +519,6 @@ pub(crate) async fn execute_sequential_hl_first(
     };
     let _ = dispatched.release_terminal("seq_hl_leg1_terminal");
     let ack_mono = ctx.clock.now_monotonic_ns();
-    record_gateway_latency(ctx, decision_mono, signed_mono, ack_mono);
     let leg1_ms = ack_mono.0.saturating_sub(exec_started_ns) as f64 / 1_000_000.0;
     let hl_submit = classify_hl_submit(&hl_res, m.q);
     let hl_rl = is_hl_rate_limit(&hl_res, &HlSubmitOutcomeAdapter(&hl_submit));
