@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 748" role="img" aria-labelledby="title desc">
+  <title id="title">AlephTX system architecture</title>
+  <desc id="desc">Market snapshots and private order events flow from the Go feeder through shared memory into the Rust runners. The runners submit and reconcile through venue gateways and produce recovery journals and private telemetry. In a separate public data path, a recorder seals raw captures for causal replay and Parquet analytics. Attribution joins public quotes with private fills for markouts.</desc>
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#0b141e"/>
+      <stop offset="1" stop-color="#0a1018"/>
+    </linearGradient>
+    <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="1" fill="#7892a9" opacity=".17"/>
+    </pattern>
+    <style>
+      .panel { fill: #0c1722; stroke: #26394b; }
+      .node { fill: #11202e; stroke: #335067; }
+      .live-node { fill: #102728; stroke: #388477; }
+      .private-node { fill: #221e1d; stroke: #76583b; }
+      .policy { fill: #0f2429; stroke: #26464d; }
+      .section, .label, .detail { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .section { font-size: 28px; font-weight: 650; letter-spacing: -.7px; }
+      .label { fill: #f2f8fc; font-size: 23px; font-weight: 650; letter-spacing: -.45px; }
+      .detail { fill: #a7baca; font-size: 17px; }
+      .live-ink { fill: #57e5c2; }
+      .public-ink { fill: #91b9ff; }
+      .private-ink { fill: #f2bd79; }
+      .live-edge, .public-edge, .private-edge { fill: none; stroke-width: 2; stroke-linecap: round; }
+      .live-edge { stroke: #57e5c2; }
+      .public-edge { stroke: #79aaff; }
+      .private-edge { stroke: #f2bd79; stroke-dasharray: 5 6; }
+    </style>
+  </defs>
+
+  <rect width="1120" height="748" rx="24" fill="url(#background)"/>
+  <rect x="26.5" y="26.5" width="1067" height="364" rx="18" class="panel"/>
+  <rect x="26.5" y="410.5" width="1067" height="311" rx="18" class="panel"/>
+  <rect x="27" y="27" width="1066" height="363" rx="17" fill="url(#grid)"/>
+  <rect x="27" y="411" width="1066" height="310" rx="17" fill="url(#grid)"/>
+
+  <circle cx="53" cy="64" r="4" fill="#57e5c2"/>
+  <text x="69" y="73" class="section live-ink">Supervised execution</text>
+  <circle cx="53" cy="449" r="4" fill="#79aaff"/>
+  <text x="69" y="458" class="section public-ink">Public capture and research</text>
+
+  <path d="M274 156H303 M540 156H569 M806 150H835 M846 163H817" class="live-edge"/>
+  <path d="M640 205V258 M750 205V224Q750 236 762 236H947Q959 236 959 248V258" class="live-edge"/>
+  <path d="M302 152L310 156 302 160Z M568 152L576 156 568 160Z
+           M834 146L842 150 834 154Z M818 159L810 163 818 167Z
+           M636 257L640 265 644 257Z M955 257L959 265 963 257Z" class="live-ink"/>
+
+  <path d="M274 588H303 M540 588H550Q560 588 560 578V548Q560 540 569 540
+           M540 588H550Q560 588 560 598V638Q560 646 569 646 M806 646H835" class="public-edge"/>
+  <path d="M302 584L310 588 302 592Z M568 536L576 540 568 544Z
+           M568 642L576 646 568 650Z M834 642L842 646 834 650Z" fill="#79aaff"/>
+  <path d="M959 368V590" class="private-edge"/>
+  <path d="M955 589L959 597 963 589Z" class="private-ink"/>
+
+  <rect x="48" y="108" width="226" height="97" rx="10" class="node"/>
+  <text x="67" y="149" class="label">Go feeder</text>
+  <text x="67" y="178" class="detail">Market and order streams</text>
+
+  <rect x="314" y="108" width="226" height="97" rx="10" class="node"/>
+  <text x="333" y="149" class="label">Shared memory</text>
+  <text x="333" y="178" class="detail">BBO · depth · V2 events</text>
+
+  <rect x="580" y="108" width="226" height="97" rx="10" class="live-node"/>
+  <text x="599" y="149" class="label">Rust runners</text>
+  <text x="599" y="178" class="detail">Risk and order state</text>
+
+  <rect x="846" y="108" width="226" height="97" rx="10" class="node"/>
+  <text x="865" y="149" class="label">Venue gateways</text>
+  <text x="865" y="178" class="detail">Submit · cancel · reconcile</text>
+
+  <rect x="48" y="269" width="492" height="99" rx="10" class="policy"/>
+  <path d="M49 296V341" stroke="#57e5c2" stroke-width="3" stroke-linecap="round"/>
+  <text x="67" y="310" class="label">Risk stays reserved</text>
+  <text x="67" y="340" class="detail">Pending cancels and ambiguous acknowledgments</text>
+
+  <rect x="580" y="269" width="226" height="99" rx="10" class="node"/>
+  <text x="599" y="310" class="label">Recovery journal</text>
+  <text x="599" y="339" class="detail">Intents and restart state</text>
+
+  <rect x="846" y="269" width="226" height="99" rx="10" class="private-node"/>
+  <text x="865" y="310" class="label">Private telemetry</text>
+  <text x="865" y="339" class="detail">Session and fill evidence</text>
+
+  <rect x="48" y="540" width="226" height="96" rx="10" class="node"/>
+  <text x="67" y="580" class="label">Public recorder</text>
+  <text x="67" y="609" class="detail">Books · trades · funding</text>
+
+  <rect x="314" y="540" width="226" height="96" rx="10" class="node"/>
+  <text x="333" y="580" class="label">Sealed captures</text>
+  <text x="333" y="609" class="detail">Raw events and SHA-256</text>
+
+  <rect x="580" y="495" width="226" height="90" rx="10" class="node"/>
+  <text x="599" y="533" class="label">Causal replay</text>
+  <text x="599" y="561" class="detail">Frames by availability</text>
+
+  <rect x="580" y="601" width="226" height="90" rx="10" class="node"/>
+  <text x="599" y="639" class="label">Parquet + DuckDB</text>
+  <text x="599" y="667" class="detail">Normalized market data</text>
+
+  <text x="974" y="542" class="detail private-ink">Private fills</text>
+  <rect x="846" y="601" width="226" height="90" rx="10" class="private-node"/>
+  <text x="865" y="639" class="label">Attribution</text>
+  <text x="865" y="667" class="detail">Time-aligned markouts</text>
+</svg>

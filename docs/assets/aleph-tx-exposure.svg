@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="258" viewBox="0 0 1120 258" role="img" aria-labelledby="title desc">
+  <title id="title">Exposure through a pending cancel</title>
+  <desc id="desc">In this example, the runner reserves exposure, persists the intent, dispatches the order and requests cancellation. The reservation stays in place through reconciliation and is released after authoritative terminal order evidence and the applicable position or fill evidence.</desc>
+  <defs>
+    <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="1" fill="#7892a9" opacity=".17"/>
+    </pattern>
+    <pattern id="pending" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(36)">
+      <path d="M0 0V7" stroke="#f2bd79" stroke-opacity=".2" stroke-width="2"/>
+    </pattern>
+    <linearGradient id="exposure">
+      <stop stop-color="#123834"/>
+      <stop offset="1" stop-color="#182937"/>
+    </linearGradient>
+  </defs>
+  <rect x=".5" y=".5" width="1119" height="257" rx="23.5" fill="#0a1018" stroke="#26394b"/>
+  <rect x="1" y="1" width="1118" height="256" rx="23" fill="url(#grid)"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
+    <text x="48" y="58" fill="#f2f8fc" font-size="29" font-weight="650" letter-spacing="-.6">Exposure through a pending cancel</text>
+
+    <g text-anchor="middle" fill="#eef5fc" font-size="20" font-weight="600">
+      <text x="103" y="113">Reserve</text>
+      <text x="280" y="113">Persist intent</text>
+      <text x="460" y="113">Dispatch</text>
+      <text x="642" y="113" fill="#f2bd79">Cancel requested</text>
+      <text x="837" y="113">Reconcile</text>
+      <text x="1015" y="113">Release</text>
+    </g>
+
+    <path d="M103 137H1015" stroke="#466071" stroke-width="2"/>
+    <path d="M103 137H642" stroke="#57e5c2" stroke-width="2"/>
+    <path d="M642 137H1015" stroke="#f2bd79" stroke-width="2" stroke-dasharray="4 5"/>
+
+    <g fill="#0a1018" stroke="#57e5c2" stroke-width="2">
+      <circle cx="103" cy="137" r="5.5"/>
+      <circle cx="280" cy="137" r="5.5"/>
+      <circle cx="460" cy="137" r="5.5"/>
+      <circle cx="1015" cy="137" r="5.5"/>
+    </g>
+    <g fill="#0a1018" stroke="#f2bd79" stroke-width="2">
+      <circle cx="642" cy="137" r="5.5"/>
+      <circle cx="837" cy="137" r="5.5"/>
+    </g>
+
+    <path d="M103 143V165 M1015 143V165" stroke="#57e5c2" stroke-opacity=".65" stroke-width="1.5"/>
+    <path d="M642 143V165" stroke="#f2bd79" stroke-opacity=".65" stroke-width="1.5"/>
+    <rect x="103.5" y="165.5" width="911" height="47" rx="8" fill="url(#exposure)" stroke="#388477"/>
+    <path d="M642 166H1007Q1015 166 1015 174V205Q1015 213 1007 213H642Z" fill="url(#pending)"/>
+    <path d="M642 166V212" stroke="#f2bd79" stroke-opacity=".66"/>
+    <text x="125" y="196" fill="#9aefdb" font-size="19" font-weight="550">Exposure remains reserved</text>
+    <text x="665" y="196" fill="#f2bd79" font-size="19" font-weight="550">Cancel pending and reconciliation</text>
+  </g>
+</svg>

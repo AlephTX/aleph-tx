@@ -1,150 +1,92 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 336" role="img" aria-labelledby="title desc">
-  <title id="title">AlephTX · Institutional Perpetual Execution &amp; Quantitative Lakehouse Engine</title>
-  <desc id="desc">Sub-10ms Go/Rust shared-memory perpetual execution on oasis-tokyo, 24x7 rolling multi-venue capture, and 10-hour causal replay and post-trade attribution on the aleph lakehouse workstation.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="300" viewBox="0 0 1120 300" role="img" aria-labelledby="title desc">
+  <title id="title">AlephTX</title>
+  <desc id="desc">Execution and research infrastructure for perpetual markets. An abstract signal trace illustrates streams of events.</desc>
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#070b10"/>
-      <stop offset="55%" stop-color="#0a131c"/>
-      <stop offset="100%" stop-color="#0b1d22"/>
+    <linearGradient id="background" x2="1" y2="1">
+      <stop stop-color="#0A1018"/>
+      <stop offset="1" stop-color="#101E2C"/>
     </linearGradient>
-    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#3ee6a8"/>
-      <stop offset="50%" stop-color="#4dd7c0"/>
-      <stop offset="100%" stop-color="#5ccfd3"/>
-    </linearGradient>
-    <linearGradient id="cardGrad" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#112229" stop-opacity="0.92"/>
-      <stop offset="100%" stop-color="#0c181e" stop-opacity="0.92"/>
-    </linearGradient>
-    <radialGradient id="glowLeft" cx="0.2" cy="0.25" r="0.55">
-      <stop offset="0%" stop-color="#3ee6a8" stop-opacity="0.12"/>
-      <stop offset="100%" stop-color="#3ee6a8" stop-opacity="0"/>
+    <radialGradient id="traceLight">
+      <stop stop-color="#57E5C2" stop-opacity=".19"/>
+      <stop offset="1" stop-color="#57E5C2" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="glowRight" cx="0.82" cy="0.5" r="0.5">
-      <stop offset="0%" stop-color="#5ccfd3" stop-opacity="0.10"/>
-      <stop offset="100%" stop-color="#5ccfd3" stop-opacity="0"/>
-    </radialGradient>
-    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
-      <path d="M 24 0 H 0 V 24" fill="none" stroke="#6ab5ae" stroke-opacity="0.09"/>
+    <linearGradient id="mintTrace">
+      <stop stop-color="#57E5C2" stop-opacity="0"/>
+      <stop offset=".22" stop-color="#57E5C2" stop-opacity=".4"/>
+      <stop offset=".68" stop-color="#A0F6DF"/>
+      <stop offset="1" stop-color="#57E5C2" stop-opacity=".47"/>
+    </linearGradient>
+    <linearGradient id="blueTrace">
+      <stop stop-color="#79AAFF" stop-opacity="0"/>
+      <stop offset=".3" stop-color="#79AAFF" stop-opacity=".47"/>
+      <stop offset=".75" stop-color="#79AAFF" stop-opacity=".85"/>
+      <stop offset="1" stop-color="#79AAFF" stop-opacity=".23"/>
+    </linearGradient>
+    <linearGradient id="gridFade">
+      <stop stop-color="white" stop-opacity="0"/>
+      <stop offset=".48" stop-color="white" stop-opacity=".17"/>
+      <stop offset="1" stop-color="white"/>
+    </linearGradient>
+    <pattern id="points" width="21" height="21" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r=".75" fill="#7C9AB3" opacity=".44"/>
     </pattern>
-    <clipPath id="frame">
-      <rect width="1120" height="336" rx="22"/>
+    <mask id="gridMask" maskUnits="userSpaceOnUse" x="0" y="0" width="1120" height="300">
+      <rect width="1120" height="300" fill="url(#gridFade)"/>
+    </mask>
+    <clipPath id="edge">
+      <rect width="1120" height="300" rx="24"/>
     </clipPath>
-    <marker id="arrowGreen" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
-      <path d="M0 0 6 3 0 6Z" fill="#3ee6a8"/>
-    </marker>
-    <marker id="arrowCyan" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
-      <path d="M0 0 6 3 0 6Z" fill="#5ccfd3"/>
-    </marker>
-    <marker id="arrowAmber" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
-      <path d="M0 0 6 3 0 6Z" fill="#f2b866"/>
-    </marker>
+    <path id="mainWave" d="M524 214 C616 214 651 115 710 115 S775 198 830 164 C881 133 903 57 966 57 S1054 128 1134 64"/>
+    <path id="lowerWave" d="M537 255 C636 255 671 193 739 193 S824 254 876 220 C931 183 946 127 1003 127 S1089 176 1134 135"/>
   </defs>
 
-  <g clip-path="url(#frame)">
-    <rect width="1120" height="336" fill="url(#bg)"/>
-    <rect width="1120" height="336" fill="url(#grid)"/>
-    <rect width="1120" height="336" fill="url(#glowLeft)"/>
-    <rect width="1120" height="336" fill="url(#glowRight)"/>
-    <path d="M568 0V336" stroke="#1f3b42" stroke-width="1.2"/>
-    <rect x="44" y="0" width="168" height="4" fill="url(#accent)"/>
+  <g clip-path="url(#edge)">
+    <rect width="1120" height="300" fill="url(#background)"/>
+    <rect width="1120" height="300" fill="url(#points)" mask="url(#gridMask)"/>
+    <ellipse cx="940" cy="124" rx="310" ry="185" fill="url(#traceLight)"/>
+
+    <g fill="none" stroke-width="1.1" opacity=".76">
+      <g stroke="url(#blueTrace)">
+        <use href="#lowerWave" transform="translate(0 -18)" opacity=".39"/>
+        <use href="#lowerWave" transform="translate(0 -9)" opacity=".64"/>
+        <use href="#lowerWave"/>
+        <use href="#lowerWave" transform="translate(0 9)" opacity=".77"/>
+        <use href="#lowerWave" transform="translate(0 18)" opacity=".58"/>
+        <use href="#lowerWave" transform="translate(0 27)" opacity=".39"/>
+      </g>
+      <g stroke="url(#mintTrace)">
+        <use href="#mainWave" transform="translate(0 -28)" opacity=".22"/>
+        <use href="#mainWave" transform="translate(0 -21)" opacity=".37"/>
+        <use href="#mainWave" transform="translate(0 -14)" opacity=".58"/>
+        <use href="#mainWave" transform="translate(0 -7)" opacity=".79"/>
+        <use href="#mainWave" transform="translate(0 7)" opacity=".79"/>
+        <use href="#mainWave" transform="translate(0 14)" opacity=".62"/>
+        <use href="#mainWave" transform="translate(0 21)" opacity=".43"/>
+        <use href="#mainWave" transform="translate(0 28)" opacity=".25"/>
+      </g>
+    </g>
+
+    <g fill="none" stroke-width="2">
+      <use href="#lowerWave" stroke="url(#blueTrace)"/>
+      <use href="#mainWave" stroke="url(#mintTrace)"/>
+    </g>
+    <g fill="none" stroke-width="1" stroke-dasharray="2 5">
+      <path d="M710 59 V172 M966 21 V97" stroke="#57E5C2" opacity=".38"/>
+      <path d="M739 170 V232 M1003 101 V166" stroke="#79AAFF" opacity=".43"/>
+    </g>
+
+    <g fill="#0A1018" stroke-width="1.5">
+      <circle cx="710" cy="115" r="5" stroke="#57E5C2"/>
+      <circle cx="966" cy="57" r="5" stroke="#A0F6DF"/>
+      <circle cx="739" cy="193" r="4" stroke="#79AAFF"/>
+      <circle cx="1003" cy="127" r="4" stroke="#79AAFF"/>
+    </g>
   </g>
-  <rect x="0.75" y="0.75" width="1118.5" height="334.5" rx="21.5" fill="none" stroke="#284850" stroke-width="1.5"/>
+  <rect x=".5" y=".5" width="1119" height="299" rx="23.5" fill="none" stroke="#8CA6BB" stroke-opacity=".24"/>
 
-  <!-- Left Column: Brand & Core Engineering Specs -->
-  <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
-    <rect x="44" y="34" width="44" height="44" rx="11" fill="#0f2622" stroke="#2d6a56" stroke-width="1.5"/>
-    <text x="66" y="65" text-anchor="middle" font-size="29" font-weight="700" fill="#3ee6a8">α</text>
-    <rect x="102" y="39" width="388" height="34" rx="8" fill="#0d1d22" stroke="#214248"/>
-    <circle cx="118" cy="56" r="4" fill="#3ee6a8"/>
-    <text x="131" y="60" font-size="11.5" font-weight="700" letter-spacing="1.8" fill="#9ec8c2">QUANTITATIVE PERP EXECUTION &amp; LAKEHOUSE</text>
-  </g>
-
-  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
-    <text x="42" y="158" font-size="82" font-weight="800" letter-spacing="-4.2" fill="#f3fbf9">Aleph<tspan fill="url(#accent)">TX</tspan></text>
-    <text x="46" y="196" font-size="19.5" font-weight="500" fill="#c7e0dc">Sub-10ms Multi-Venue CLOB Execution · Causal Research Engine</text>
-    <text x="46" y="222" font-size="14" font-weight="400" fill="#82a8a4">Lighter Core &amp; Robinhood · Arcus · Entropy · TradeXYZ · Hyperliquid · Extended · BULK</text>
-  </g>
-
-  <!-- Telemetry Spec Pills -->
-  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" letter-spacing="0.6">
-    <rect x="44" y="246" width="236" height="28" rx="6" fill="#0e2024" stroke="#264b50"/>
-    <circle cx="58" cy="260" r="3.5" fill="#3ee6a8"/>
-    <text x="69" y="264" fill="#b7dcd6">12-SLOT SHM ABI (64B / 256B)</text>
-
-    <rect x="290" y="246" width="248" height="28" rx="6" fill="#0e2024" stroke="#264b50"/>
-    <circle cx="304" cy="260" r="3.5" fill="#3ee6a8"/>
-    <text x="315" y="264" fill="#b7dcd6">TOKYO &lt;10MS · 3-LANE SIGNER</text>
-
-    <rect x="44" y="282" width="236" height="28" rx="6" fill="#0e2024" stroke="#264b50"/>
-    <circle cx="58" cy="296" r="3.5" fill="#5ccfd3"/>
-    <text x="69" y="300" fill="#b7dcd6">24×7 ROLLING 10H15M CAPTURE</text>
-
-    <rect x="290" y="282" width="248" height="28" rx="6" fill="#0e2024" stroke="#264b50"/>
-    <circle cx="304" cy="296" r="3.5" fill="#f2b866"/>
-    <text x="315" y="300" fill="#b7dcd6">DUCKDB ASOF + CUDA LAKEHOUSE</text>
-  </g>
-
-  <!-- Right Column: Three-Plane Architecture Diagram -->
-  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
-    <!-- Plane 01 -->
-    <text x="594" y="38" font-size="11.5" font-weight="700" letter-spacing="1.6" fill="#3ee6a8">01 / SUPERVISED LOW-LATENCY EXECUTION (OASIS-TOKYO)</text>
-    <g fill="url(#cardGrad)" stroke="#2d6359" stroke-width="1.2">
-      <rect x="594" y="48" width="150" height="54" rx="8"/>
-      <rect x="766" y="48" width="150" height="54" rx="8"/>
-      <rect x="938" y="48" width="150" height="54" rx="8"/>
-    </g>
-    <g fill="none" stroke="#3ee6a8" stroke-width="1.5" marker-end="url(#arrowGreen)">
-      <path d="M746 75H761"/>
-      <path d="M918 75H933"/>
-    </g>
-    <g text-anchor="middle">
-      <text x="669" y="71" font-size="13" font-weight="700" fill="#e9f7f4">Go Feeder</text>
-      <text x="669" y="89" font-size="10.5" fill="#8ab5af">8 Venues · V2 Events</text>
-      <text x="841" y="71" font-size="13" font-weight="700" fill="#e9f7f4">Lock-Free SHM</text>
-      <text x="841" y="89" font-size="10.5" fill="#8ab5af">Matrix + Top-5 Depth</text>
-      <text x="1013" y="71" font-size="13" font-weight="700" fill="#e9f7f4">Rust Executor</text>
-      <text x="1013" y="89" font-size="10.5" fill="#8ab5af">MM · IOC · WAL Guard</text>
-    </g>
-
-    <!-- Plane 02 -->
-    <text x="594" y="138" font-size="11.5" font-weight="700" letter-spacing="1.6" fill="#5ccfd3">02 / 24×7 ISOLATED ROLLING CAPTURE &amp; DATA FLYWHEEL</text>
-    <g fill="url(#cardGrad)" stroke="#2c5b6c" stroke-width="1.2">
-      <rect x="594" y="148" width="150" height="54" rx="8"/>
-      <rect x="766" y="148" width="150" height="54" rx="8"/>
-      <rect x="938" y="148" width="150" height="54" rx="8"/>
-    </g>
-    <g fill="none" stroke="#5ccfd3" stroke-width="1.5" marker-end="url(#arrowCyan)">
-      <path d="M746 175H761"/>
-      <path d="M918 175H933"/>
-    </g>
-    <g text-anchor="middle">
-      <text x="669" y="171" font-size="13" font-weight="700" fill="#e9f7f4">3-Stream Capture</text>
-      <text x="669" y="189" font-size="10.5" fill="#8ab5af">Crypto · RWA · BULK</text>
-      <text x="841" y="171" font-size="13" font-weight="700" fill="#e9f7f4">VDSO &lt;25µs Seal</text>
-      <text x="841" y="189" font-size="10.5" fill="#8ab5af">10h15m Rolling Units</text>
-      <text x="1013" y="171" font-size="13" font-weight="700" fill="#e9f7f4">20TB Lakehouse</text>
-      <text x="1013" y="189" font-size="10.5" fill="#8ab5af">SCHED_IDLE Zero-Egress</text>
-    </g>
-
-    <!-- Plane 03 -->
-    <text x="594" y="238" font-size="11.5" font-weight="700" letter-spacing="1.6" fill="#f2b866">03 / CAUSAL BACKTEST &amp; POST-TRADE ATTRIBUTION (ALEPH)</text>
-    <g fill="url(#cardGrad)" stroke="#635133" stroke-width="1.2">
-      <rect x="594" y="248" width="150" height="54" rx="8"/>
-      <rect x="766" y="248" width="150" height="54" rx="8"/>
-      <rect x="938" y="248" width="150" height="54" rx="8"/>
-    </g>
-    <g fill="none" stroke="#f2b866" stroke-width="1.5" marker-end="url(#arrowAmber)">
-      <path d="M746 275H761"/>
-      <path d="M918 275H933"/>
-    </g>
-    <g text-anchor="middle">
-      <text x="669" y="271" font-size="13" font-weight="700" fill="#e9f7f4">Silver Parquet</text>
-      <text x="669" y="289" font-size="10.5" fill="#c7b597">3-Tier NVMe + DuckDB</text>
-      <text x="841" y="271" font-size="13" font-weight="700" fill="#e9f7f4">Causal Compiler</text>
-      <text x="841" y="289" font-size="10.5" fill="#c7b597">ASOF Join · GPU ML</text>
-      <text x="1013" y="271" font-size="13" font-weight="700" fill="#e9f7f4">3 Track Ledgers</text>
-      <text x="1013" y="289" font-size="10.5" fill="#c7b597">Quant · Arb · Turnover</text>
-    </g>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
+    <text x="55" y="156" font-size="108" font-weight="700" letter-spacing="-5" fill="#F2F8FC">AlephTX</text>
+    <text x="62" y="206" font-size="28" font-weight="500" fill="#CBDAE7">Execution and research infrastructure</text>
+    <text x="62" y="241" font-size="28" font-weight="400" fill="#A9BCCE">for perpetual markets</text>
   </g>
 </svg>

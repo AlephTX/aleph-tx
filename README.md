@@ -1,6 +1,4 @@
-# AlephTX
-
-**Execution and research infrastructure for perpetual markets.**
+<h1><img src="docs/assets/aleph-tx-hero.svg" width="1120" alt="AlephTX — execution and research infrastructure for perpetual markets"></h1>
 
 The Go feeder publishes market snapshots and private order events to Rust over shared memory.
 The execution runtime reserves exposure before sending orders and reconciles it against
@@ -12,24 +10,9 @@ became available, so replay and post-trade analysis can use the appropriate even
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    subgraph live["Live data and execution"]
-        feed["Go feeder"] --> shm["Shared memory"]
-        shm --> runtime["Rust runtime"] --> gateway["Venue gateways"]
-        runtime --> journal["Recovery journal"]
-        runtime --> telemetry["Private telemetry"]
-    end
+![AlephTX architecture. Live market and order events reach the Rust runners over shared memory. Sealed public captures feed causal replay and normalized analytics. Attribution joins public quotes with private fills.](docs/assets/aleph-tx-architecture.svg)
 
-    subgraph research["Public capture and research"]
-        capture["Public recorder"] --> bronze["Sealed raw captures"]
-        bronze --> silver["Parquet and DuckDB"]
-        bronze --> replay["Causal replay"]
-    end
-
-    telemetry --> attribution["Post-trade attribution"]
-    silver --> attribution
-```
+[Open the full-size architecture diagram](docs/assets/aleph-tx-architecture.svg)
 
 **Market data.** The feeder reconstructs venue books and publishes best bid and offer
 (BBO) through seqlocks, with top-five depth where supported. The supervised Lighter
@@ -48,6 +31,8 @@ reference lists execution, live feed, and capture support by venue.
 [Adapter reference](docs/CROSS_VENUE.md)
 
 ## Execution and recovery
+
+![A pending cancel leaves the order's exposure reserved. The runner releases it after reconciling terminal venue evidence.](docs/assets/aleph-tx-exposure.svg)
 
 **Admission before dispatch.** Routes using the shared execution core move an order
 through `DraftIntent`, `RiskReservedIntent`, and `JournaledIntent` before sending it
@@ -88,8 +73,7 @@ The recorder keeps venue source time distinct from `received_at_ms` and
 for a decision. Rolling capture seals completed raw files with SHA-256 manifests and
 quarantines interrupted windows. The lakehouse normalizes books, public trades, and
 funding observations into Parquet. `cross_venue perp-compile` converts recorded
-events to replay frames, using availability rather than venue time to decide when
-information can enter the replay.
+events to replay frames and admits observations by their recorded availability time.
 [Recorder](feeder/cmd/perp-capture/) · [Rolling runner](scripts/perp_rolling_runner.py) ·
 [Normalizer](scripts/quant_lakehouse.py) · [Replay compiler](src/capture.rs)
 
