@@ -4,7 +4,7 @@
 
 关联文档：
 [工程总纲](../AGENTS.md) ·
-[主平台研究设计](PRIORITY_VENUE_RESEARCH_DESIGN_2026_11_14.md) ·
+[主平台研究设计](archive/PRIORITY_VENUE_RESEARCH_DESIGN_2026_11_14.md) ·
 [独立策略契约](INDEPENDENT_STRATEGY_RESEARCH.md) ·
 [50ms 阶段实证总结](FIFTY_MS_STRATEGY_RESEARCH_2026_11_14.md) ·
 [量化数据湖规范](QUANT_DATA_LAKEHOUSE.md) ·
@@ -39,7 +39,7 @@
    - 利用新补齐的 `arcus_trades` 真实逐笔流推进被动队列，优先验证 **Arcus（RWA `0.00 bps` Maker / `2.25 bps` Taker）↔ TradeXYZ（`xyz:NVDA`, `xyz:SNDK`）/ Entropy（`io:NVDA`, `io:SNDK`）** 的结构性基差均值回归（前期观测中位基差 `-3.09 ~ -7.34 bps`）与多日资金费差套利。
    - 显式接入 `America/New_York` 美股正常交易时段、盘前盘后与周末休市日历门控，隔离跨时段预言机跳空风险。
 3. **P2 · 第一批 `aleph` 连续 10h 回测主线 B：`01_quant_profit` & `03_incentive_turnover` 实证成交后逆向选择（Markout）标定与预注册终验**
-   - 按 [PRIORITY_VENUE_RESEARCH_DESIGN_2026_11_14.md](PRIORITY_VENUE_RESEARCH_DESIGN_2026_11_14.md) 在东京 `tokyo_selection_dev` 连续 10h 窗口执行外部领先信号 A/B/C/D 四组受控消融，**严禁在进入 `tokyo_holdout_vault`（`K >= 10` 个未检视连续 `10h` 终验窗）前窥探终验集调参**。
+   - 按 [PRIORITY_VENUE_RESEARCH_DESIGN_2026_11_14.md](archive/PRIORITY_VENUE_RESEARCH_DESIGN_2026_11_14.md) 在东京 `tokyo_selection_dev` 连续 10h 窗口执行外部领先信号 A/B/C/D 四组受控消融，**严禁在进入 `tokyo_holdout_vault`（`K >= 10` 个未检视连续 `10h` 终验窗）前窥探终验集调参**。
    - 基于各平台真实逐笔数据测算被动成交后 `100ms / 500ms / 2s / 10s` 逆向选择（Post-Fill Adverse Markout）曲线来决定半点差下界与单边越界撤单护盾（[pricing.rs](../src/strategy/inventory_neutral_mm/pricing.rs) `per_side_bound_cancel`），同步输出三档队列位置敏感性、`conservative_cancel_guard` 悲观边界及分块自助法置信区间（Block-Bootstrap CI）。
 
 ---

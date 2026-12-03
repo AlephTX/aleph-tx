@@ -6,7 +6,7 @@ executable depth. The paper runner applies order latency, partial fills,
 hedge recovery and an independent cash and position ledger. Its order
 intents stay inside the simulation.
 
-The separate Python [ANT continuous-inventory research wallet](../scripts/research_ant_inventory.py)
+The separate Python [ANT continuous-inventory research wallet](../scripts/archive/research_ant_inventory.py)
 preserves both venues' inventory across maker quote cycles, reserves pending
 sides independently, and hedges only the net excess using decision-fixed IOC
 limits. Its public queue model is not private execution or recovery evidence.
@@ -1438,7 +1438,7 @@ An observed mark and funding transfer can value a position. Evidence of
 executable size, timing and both legs' entry and exit fills is additionally
 needed to score a trading strategy.
 [Scenario implementation](../src/strategy/multiday_carry.rs) ·
-[Offline reporting command](../scripts/run_multiday_carry_subtrack.py)
+[Offline reporting command](../scripts/archive/run_multiday_carry_subtrack.py)
 
 ### Recorded maker calibration clocks
 

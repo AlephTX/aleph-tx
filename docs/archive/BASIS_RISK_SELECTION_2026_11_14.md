@@ -13,7 +13,7 @@ Core 是本实验的对冲腿。量化盈利、对冲套利、激励产出分别
 
 这些是不同阶段的研究动作，不代表另外两个场景已经获得新收益验证。
 调研附件与上一轮内容相同；平台规则仍以已核查的
-[研究设计](../PRIORITY_VENUE_RESEARCH_DESIGN_2026_11_14.md)和
+[研究设计](PRIORITY_VENUE_RESEARCH_DESIGN_2026_11_14.md)和
 [Binance 实验说明](../BINANCE_REFERENCE_AB.md)为准。成本曲线输出中的
 `standard_to_standard_rewarded` 修为 `null`，附带来源/定义待核实状态。
 旧结果和原先使用过的规则假设保留，未替换成已确认奖励。

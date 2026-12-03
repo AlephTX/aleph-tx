@@ -177,22 +177,15 @@ pub(crate) fn ensure_flat_start_venues(
     hl_dex: &str,
     lighter_market_id: i64,
 ) -> Result<()> {
-    ensure!(
-        hl_open_count == 0,
-        "refusing startup with {hl_open_count} open orders on Entropy {hl_dex}"
-    );
-    ensure!(
-        lt_open_count == 0,
-        "refusing startup with {lt_open_count} active orders on Lighter Core market {lighter_market_id}"
-    );
-    ensure!(
-        inv_entropy.is_zero(),
-        "refusing startup with non-zero Entropy position {inv_entropy}"
-    );
-    ensure!(
-        inv_lighter.is_zero(),
-        "refusing startup with non-zero Lighter Core position {inv_lighter}"
-    );
+    use crate::runtime::runners::common_preflight::ensure_venue_flat_start;
+    ensure_venue_flat_start("Entropy", hl_dex, hl_open_count, inv_entropy, Decimal::ZERO)?;
+    ensure_venue_flat_start(
+        "Lighter Core",
+        &lighter_market_id.to_string(),
+        lt_open_count,
+        inv_lighter,
+        Decimal::ZERO,
+    )?;
     Ok(())
 }
 

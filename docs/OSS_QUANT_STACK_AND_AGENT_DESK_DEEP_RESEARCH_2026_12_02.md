@@ -121,7 +121,7 @@
   - **负结果记忆停留在散文**：`.agent-state/research/methodology_inventory.ndjson` 虽已累计 `981` 行，但前后 Schema 漂移，且全仓仅 [`scripts/audit_multiple_testing_overfitting.py#L345-L347`](../scripts/audit_multiple_testing_overfitting.py#L345-L347) 读过一次它的**行数**；已证伪路线（`B0`、`t50_iso0`、无条件 `VVV`、高频 `G4` 等）只靠人工阅读交接文档约束，没有脚本运行前的自动化拒绝门槛。
 
 #### 4. 统计自相关修正与标准化 Tear-Sheet 缺口（对照 `QuantStats` / `ML4T`）
-- [`scripts/audit_multiple_testing_overfitting.py`](../scripts/audit_multiple_testing_overfitting.py) 已实现 PSR、DSR、MinTRL、CSCV-PBO；[`scripts/live_attribution.py`](../scripts/live_attribution.py) 已实现毫秒 `ASOF JOIN` Markout；[`scripts/score_strategy_arms.py`](../scripts/score_strategy_arms.py) 与 [`dashboard/src/analytics.ts`](../dashboard/src/analytics.ts) 已覆盖核心实盘运维指标。
+- [`scripts/audit_multiple_testing_overfitting.py`](../scripts/audit_multiple_testing_overfitting.py) 已实现 PSR、DSR、MinTRL、CSCV-PBO；[`scripts/live_attribution.py`](../scripts/live_attribution.py) 已实现毫秒 `ASOF JOIN` Markout；[`scripts/score_strategy_arms.py`](../scripts/archive/score_strategy_arms.py) 与 [`dashboard/src/analytics.ts`](../dashboard/src/analytics.ts) 已覆盖核心实盘运维指标。
 - **核心短板**：全仓库 **0 处 Newey–West HAC 自相关修正**（此前小时级 `DSR ≈ 1` 受自相关与 `N_eff ≈ 1.35` 放大正是该缺口的直接后果）；Politis–Romano 平稳块自助法在 3 个 Python 脚本中各自重复实现；全仓 **0 处 Sortino、Calmar、Ulcer Index 或 Underwater 回撤持续期分布**；离线多实验回放之间缺少一份标准的单页对比 Tear-Sheet。
 
 #### 5. 组合资金与稀缺 L1 配额调度粗放（对照 `PyPortfolioOpt` / `Riskfolio-Lib`）
@@ -129,7 +129,7 @@
 - 在 Track 2 组合回放（[`src/strategy/basis_replay.rs#L3872-L3945`](../src/strategy/basis_replay.rs#L3872-L3945)）中，全部 10 个标的均使用静态均匀上限（`clip_usd = \$50`、`max_notional = \$100`），并按堆时间戳 **先到先得（FCFS）** 抢占 `\$500` 总槽位与共享 `40 creates/min` L1 配额——在 `cap500` 压测下触发了 **`42,684–49,339` 次组合上限拦截** 与 **`19–233` 次限频拦截**，让低边缘机会频繁挤占高期望收益标的的宝贵配额。
 
 #### 6. 研究脚本碎片化与死代码债务（对照 `Qlib` / `ML4T`）
-- [`scripts/`](../scripts/) 下共有 **201 个 Python 文件**（113 个业务脚本 + 88 个测试），其中包含 `26` 个 `*replay*.py` 与 `26` 个 `research_*.py` 大量重复造轮子；[`scripts/lakehouse_grid.py#L25-L41`](../scripts/lakehouse_grid.py#L25-L41) 硬编码仅支持 `w19/w23/w24`，[`scripts/causal_book_forecast.py#L268-L270`](../scripts/causal_book_forecast.py#L268-L270) 硬编码单一 `6h/4h` 切分，全仓缺乏可复用的 **Purged & Embargoed K-Fold / CPCV** 交叉验证器。
+- [`scripts/`](../scripts/) 下共有 **201 个 Python 文件**（113 个业务脚本 + 88 个测试），其中包含 `26` 个 `*replay*.py` 与 `26` 个 `research_*.py` 大量重复造轮子；[`scripts/lakehouse_grid.py#L25-L41`](../scripts/lakehouse_grid.py#L25-L41) 硬编码仅支持 `w19/w23/w24`，[`scripts/causal_book_forecast.py#L268-L270`](../scripts/archive/causal_book_forecast.py#L268-L270) 硬编码单一 `6h/4h` 切分，全仓缺乏可复用的 **Purged & Embargoed K-Fold / CPCV** 交叉验证器。
 - [`src/strategy/`](../src/strategy/) 中存在 **`7,640` 行零实盘调用的死代码**（`directional_alpha.rs` 2,015 行、`funding_basis_carry.rs` 1,654 行、`track_coordinator.rs` 666 行、`stat_arb.rs` 1,892 行、`cross_sectional.rs` 1,413 行），且核心引擎和二进制文件普遍膨胀至 `5,000–10,000+` 行单体结构，显著拉高多 Agent 协作时的理解与审查成本。
 
 ---
@@ -208,7 +208,7 @@ flowchart LR
      1. 在 [`scripts/audit_multiple_testing_overfitting.py`](../scripts/audit_multiple_testing_overfitting.py) 新增：
         - **Bartlett 核 Newey–West HAC 方差与调整后 t 统计量**（默认滞后阶数 $L = \lceil 4(T/100)^{2/9} \rceil$ 且允许按策略最大持仓周期显式传参 $L$，同时严禁对 4h–8h 持仓用小时收益直接算独立样本 DSR）；
         - **统一的 Politis–Romano 平稳块自助法库函数**（以期望块长 $\bar{b} \ge \tau_{1/2}$ 产出夏普比与 10h 窗净现金的 95% 置信下界），逐步替换分散在 `research_track03_core4_hold_ablation.py` 等 3 个脚本中的重复实现。
-     2. 结合 `QuantStats` 的可读性与 [`scripts/live_attribution.py`](../scripts/live_attribution.py) / [`scripts/score_strategy_arms.py`](../scripts/score_strategy_arms.py) 的微结构真值，构建 **`scripts/quant_tearsheet.py`**：
+     2. 结合 `QuantStats` 的可读性与 [`scripts/live_attribution.py`](../scripts/live_attribution.py) / [`scripts/score_strategy_arms.py`](../scripts/archive/score_strategy_arms.py) 的微结构真值，构建 **`scripts/quant_tearsheet.py`**：
         - **输出模块**：① 连续 10h 单元净现金与年化归因曲线；② Underwater 回撤深度与持续期分布；③ 传统风险比（Sortino / Calmar / Ulcer / 盈亏比）+ **机构级统计学指标**（PSR / DSR_raw / DSR_eff / MinTRL / CSCV-PBO / Newey-West HAC t-stat / 块自助 95% 下界）；④ 体制分拆表（`US_RTH` vs 盘前盘后 vs 休市/周末）；⑤ 两腿 IS（实施缺口）拆账与 `-500ms..+30s` 成交后 Markout 衰减表；⑥ Breaker 5 项攻击摘要。
         - 产出标准 `tearsheet.json` + 自包含离线单页 HTML（无外部 CDN 依赖），供本地与未来 `dashboard/` 多实验横向对比。
    - **验收标准（DoD）**：自研 `pytest` 对合成 AR(1) 高自相关序列验证 HAC t-stat 正确收窄、对 `QuantStats` 缺失的 DSR/Markout/Underwater 字段全部对齐，且现有 `v5b` 归因结果可一键生成标准 HTML Tear-Sheet。

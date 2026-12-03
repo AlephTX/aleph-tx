@@ -38,8 +38,10 @@ import sys
 from typing import Any, Sequence
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
+PARENT_SCRIPTS = SCRIPT_DIR.parent
+for _p in (PARENT_SCRIPTS, SCRIPT_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from audit_multiple_testing_overfitting import (  # noqa: E402
     cscv_pbo,

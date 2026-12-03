@@ -205,7 +205,7 @@ class TestResearchTrack02MultivenueArb(unittest.TestCase):
         self.assertEqual(r_l1["fills"], 0)
 
     def test_arcus_default_level0_and_fee_evidence_resolution(self) -> None:
-        venues_rs = (SCRIPT_DIR.parent / "src" / "venues.rs").read_text(encoding="utf-8")
+        venues_rs = (SCRIPT_DIR.parent.parent / "src" / "venues.rs").read_text(encoding="utf-8")
         m = re.search(r'VENUE_CAPABILITY_SNAPSHOT_VERSION[^"]*"([^"]+)"', venues_rs)
         self.assertIsNotNone(m)
         self.assertEqual(mod.VENUE_CAPABILITY_SNAPSHOT_VERSION, m.group(1))

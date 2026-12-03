@@ -27,12 +27,14 @@ import sys
 from typing import Any, Iterable, Sequence
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
+PARENT_SCRIPTS = SCRIPT_DIR.parent
+for _p in (PARENT_SCRIPTS, SCRIPT_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 import research_arcus_rh_maker_hedge_turnover as m2  # noqa: E402
 
-REPO_DIR = SCRIPT_DIR.parent
+REPO_DIR = SCRIPT_DIR.parents[1]
 DEFAULT_BASE_PROFILE = REPO_DIR / "examples" / "arcus_rh_turnover_canary.toml"
 
 _KIND_ARCUS_BOOK = 0

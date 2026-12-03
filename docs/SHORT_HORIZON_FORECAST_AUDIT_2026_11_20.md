@@ -21,10 +21,10 @@ reduce-only开关作为未测试创新。查Gold配置和原报告后确认：S1
 
 ## 新代码与因果边界
 
-[causal_book_forecast.py](../scripts/causal_book_forecast.py)仅使用Python标准库，
+[causal_book_forecast.py](../scripts/archive/causal_book_forecast.py)仅使用Python标准库，
 没有网络请求、交易客户端或服务操作。它提供流式特征/标签提取、固定岭回归、
 基准评分、不可覆盖模型产物和准入门槛。测试见
-[test_causal_book_forecast.py](../scripts/test_causal_book_forecast.py)。
+[test_causal_book_forecast.py](../scripts/archive/test_causal_book_forecast.py)。
 
 固定特征只有两个，均以bp计：
 

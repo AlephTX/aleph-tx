@@ -35,13 +35,13 @@ class TestTrack01RwaAndAlphaUpgrade(unittest.TestCase):
             (
                 "import sys; "
                 "[sys.modules.__setitem__(m, None) for m in ('numpy','duckdb','pyarrow','pandas','scipy')]; "
-                "import scripts.research_track01_rwa_and_alpha_upgrade as m; "
+                "import scripts.archive.research_track01_rwa_and_alpha_upgrade as m; "
                 "assert m.run_self_test()['self_test'] == 'ok'"
             ),
         ]
         proc = subprocess.run(
             cmd,
-            cwd=str(SCRIPT_DIR.parent),
+            cwd=str(SCRIPT_DIR.parent.parent),
             capture_output=True,
             text=True,
             check=False,

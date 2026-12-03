@@ -12,7 +12,7 @@
 
 ## 新代码和事前规则
 
-[causal_residual_signal.py](../scripts/causal_residual_signal.py)提供带发布时间假设的 ASOF 取价、缺口不跨接的共同收益、中心 OLS β、残差排名及精确 Decimal 现金成本核算。它是离线研究库，不接交易入口。
+[causal_residual_signal.py](../scripts/archive/causal_residual_signal.py)提供带发布时间假设的 ASOF 取价、缺口不跨接的共同收益、中心 OLS β、残差排名及精确 Decimal 现金成本核算。它是离线研究库，不接交易入口。
 
 每天 00:01–06:00 UTC 共 360 个一分钟价格锚点，最多 359 对相邻收益；每币至少 288 对与 BTC 同时有效才估计 β。只取截止点前至少一秒已结束、有成交的 Binance 秒线，允许最后实际成交再老十秒；缺点不补，β不截断。07:00–13:00 的 Lighter 原生对数收益减去 β 乘 BTC 同期收益，买最弱两个、卖最强两个，每腿 25 美元。拟合截距只报告，信号假设个别资产预期漂移为零。β估计期和信号期之间隔一小时。
 

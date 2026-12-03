@@ -53,7 +53,8 @@ def _load_local_module(mod_name: str, filename: str) -> Any:
     """Import a sibling pure-stdlib module from the same directory."""
     if mod_name in sys.modules:
         return sys.modules[mod_name]
-    path = Path(__file__).resolve().parent / filename
+    here = Path(__file__).resolve().parent
+    path = next((p / filename for p in (here, here.parent) if (p / filename).exists()), here / filename)
     spec = importlib.util.spec_from_file_location(mod_name, path)
     if spec is None or spec.loader is None:
         raise ImportError(f"Unable to load {path}")

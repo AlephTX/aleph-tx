@@ -96,14 +96,7 @@ const _: () = assert!(FILLS_BACKFILL_MAX_WEIGHT == 140);
 /// Longest wait for the IP bucket to fund a mandatory backfill before failing closed.
 pub(crate) const MAX_FILLS_BUDGET_WAIT_MS: u64 = 30_000;
 
-pub(crate) fn latency_stats_ms(mut samples: Vec<f64>) -> (f64, f64, f64) {
-    samples.sort_by(|a, b| a.total_cmp(b));
-    let n = samples.len();
-    let min = samples[0];
-    let p50 = samples[n / 2];
-    let p95 = samples[((n as f64) * 0.95).ceil().min(n as f64) as usize - 1];
-    (min, p50, p95)
-}
+pub(crate) use crate::runtime::runners::common_preflight::latency_stats_ms;
 
 pub(crate) fn arcus_network(network: &str) -> Result<ArcusNetwork> {
     match network {

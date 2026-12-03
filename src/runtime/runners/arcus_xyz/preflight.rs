@@ -9,6 +9,10 @@ use crate::exchanges::hyperliquid::{
     SharedNoncePool, aggregate_multi_dex_equity,
 };
 use crate::runtime::app_harness::{PreflightReport, ProcessLockGuard};
+pub(crate) use crate::runtime::runners::common_preflight::latency_stats_ms;
+use crate::runtime::runners::common_preflight::{
+    ensure_clock_skew_within_ms, ensure_venue_flat_start,
+};
 use crate::strategy::arcus_xyz_basis::{
     ArcusBookSnapshot, ArcusXyzBasisConfig, BasisJournal, evaluate_arcus_xyz_topology_check,
     parse_hl_market_position, validate_hl_market_preflight,
@@ -33,15 +37,6 @@ pub(crate) fn to_arcus_snapshot(book: &arcus::Book, receipt_ms: u64) -> Result<A
         ask_px: ask.price,
         ask_sz: ask.size,
     })
-}
-
-pub(crate) fn latency_stats_ms(mut samples: Vec<f64>) -> (f64, f64, f64) {
-    samples.sort_by(|a, b| a.total_cmp(b));
-    let n = samples.len();
-    let min = samples[0];
-    let p50 = samples[n / 2];
-    let p95 = samples[((n as f64) * 0.95).ceil().min(n as f64) as usize - 1];
-    (min, p50, p95)
 }
 
 pub fn run_check<C: Clock>(config_path: &Path, clock: &C) -> Result<()> {
@@ -421,11 +416,11 @@ pub(crate) async fn run_canary_preflight<C: Clock>(
 }
 
 pub(crate) fn validate_flat_start(arc: Decimal, hl: Decimal) -> Result<()> {
-    ensure!(
-        arc.is_zero() && hl.is_zero(),
-        "normal startup requires both configured markets flat; reconcile existing exposure"
-    );
-    Ok(())
+    ensure_venue_flat_start("Arcus", "configured", 0, arc, Decimal::ZERO)
+        .and_then(|()| ensure_venue_flat_start("Hyperliquid", "configured", 0, hl, Decimal::ZERO))
+        .context(
+            "normal startup requires both configured markets flat; reconcile existing exposure",
+        )
 }
 
 pub(crate) fn ensure_account_time(
@@ -435,15 +430,14 @@ pub(crate) fn ensure_account_time(
     dex: u64,
 ) -> Result<()> {
     for ts in [core, dex] {
-        ensure!(
-            ts > 0
-                && ts <= now.saturating_add(cfg.max_venue_clock_skew_ms)
-                && now.saturating_sub(ts)
-                    <= cfg
-                        .max_hl_book_age_ms
-                        .saturating_add(cfg.max_venue_clock_skew_ms),
-            "stale or invalid HL account valuation"
-        );
+        let max_skew_ms = if ts >= now {
+            cfg.max_venue_clock_skew_ms
+        } else {
+            cfg.max_hl_book_age_ms
+                .saturating_add(cfg.max_venue_clock_skew_ms)
+        };
+        ensure_clock_skew_within_ms("Hyperliquid", now, ts, max_skew_ms)
+            .context("stale or invalid HL account valuation")?;
     }
     Ok(())
 }

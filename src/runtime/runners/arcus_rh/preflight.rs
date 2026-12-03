@@ -9,6 +9,8 @@ use crate::exchanges::arcus::{Account as ArcusAccount, ArcusInfo, HistoryWindow}
 use crate::exchanges::lighter::trading::LighterCredentials;
 use crate::execution::ExecutionJournal;
 use crate::runtime::app_harness::PreflightReport;
+use crate::runtime::runners::common_preflight::ensure_venue_flat_start;
+pub use crate::runtime::runners::common_preflight::validate_l1_address_isolation;
 use crate::strategy::arcus_rh_turnover::ArcusRhTurnoverConfig;
 use crate::strategy::tail_risk::{AdlRiskLevel, StablecoinPegSample, VenueMarginSnapshot};
 use crate::venues::{
@@ -213,31 +215,6 @@ pub(crate) fn validate_lighter_rh_env(
     Ok((account_index, chain_id))
 }
 
-/// Fail-closed isolation check ensuring Track 3 never shares an L1 EVM address with forbidden
-/// addresses (e.g., Track 2's L1 wallet).
-pub fn validate_l1_address_isolation(own_l1_address: &str, forbidden: &[String]) -> Result<()> {
-    if forbidden.is_empty() {
-        return Ok(());
-    }
-    let own = own_l1_address.trim();
-    ensure!(
-        !own.is_empty(),
-        "L1 address isolation failed: own L1 address is empty while forbidden_shared_l1_addresses is non-empty"
-    );
-    for entry in forbidden {
-        let banned = entry.trim();
-        ensure!(
-            !banned.is_empty(),
-            "L1 address isolation failed: forbidden_shared_l1_addresses contains an empty entry"
-        );
-        ensure!(
-            !own.eq_ignore_ascii_case(banned),
-            "HOLD: Track 3 L1 address {own} matches forbidden shared L1 address {banned}"
-        );
-    }
-    Ok(())
-}
-
 pub(crate) fn validate_env_l1_isolation(
     cfg: &ArcusRhTurnoverConfig,
     arc_addr: &str,
@@ -336,20 +313,17 @@ pub async fn run_canary_preflight(config_path: &Path, env_path: &Path) -> Result
         rh_size_step(rh_market.size_decimals)?,
     )?;
     report.push("lot_steps", true, "aligned");
-    ensure!(
-        arc_open.is_empty(),
-        "Arcus has {} open order(s); preflight requires clean flat book",
-        arc_open.len()
-    );
     let arc_pos = arc_positions
         .get(&arc_market.market_id)
         .map(|p| p.size)
         .unwrap_or(Decimal::ZERO);
-    ensure!(
-        arc_pos.is_zero(),
-        "Arcus market {} has non-zero position ({arc_pos})",
-        cfg.arcus_symbol
-    );
+    ensure_venue_flat_start(
+        "Arcus",
+        &cfg.arcus_symbol,
+        arc_open.len(),
+        arc_pos,
+        Decimal::ZERO,
+    )?;
     report.push("arcus_flat", true, "flat");
 
     ensure!(
@@ -379,12 +353,15 @@ pub async fn run_canary_preflight(config_path: &Path, env_path: &Path) -> Result
         })
         .transpose()?
         .unwrap_or(0.0);
-    ensure!(
-        rh_pos.abs() <= 1e-9,
-        "Lighter-RH market {} ({}) has non-zero position ({rh_pos})",
-        cfg.lighter_rh_market_id,
-        rh_market.symbol
-    );
+    let rh_pos_dec = Decimal::try_from(rh_pos)
+        .with_context(|| format!("Lighter-RH invalid position value {rh_pos}"))?;
+    ensure_venue_flat_start(
+        "Lighter-RH",
+        &format!("market {} ({})", cfg.lighter_rh_market_id, rh_market.symbol),
+        0,
+        rh_pos_dec,
+        Decimal::new(1, 9),
+    )?;
     report.push("rh_flat", true, "standard & flat");
     tracing::info!("{}", report.summary_line());
 

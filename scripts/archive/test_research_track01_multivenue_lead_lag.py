@@ -36,13 +36,13 @@ class TestTrack01MultivenueLeadLag(unittest.TestCase):
             (
                 "import sys; "
                 "[sys.modules.__setitem__(m, None) for m in ('numpy','duckdb','pyarrow','pandas','scipy')]; "
-                "import scripts.research_track01_multivenue_lead_lag as m; "
+                "import scripts.archive.research_track01_multivenue_lead_lag as m; "
                 "assert m.run_self_test()['self_test'] == 'ok'"
             ),
         ]
         proc = subprocess.run(
             cmd,
-            cwd=str(SCRIPT_DIR.parent),
+            cwd=str(SCRIPT_DIR.parent.parent),
             capture_output=True,
             text=True,
             check=False,
@@ -319,7 +319,7 @@ class TestTrack01MultivenueLeadLag(unittest.TestCase):
         self.assertEqual(arm_cfgs["D_catchup_exit"].exit_on_catchup_frac, frozen["exit_on_catchup_frac"])
 
     def test_opt01_snapshot_parity_and_fee_evidence_overrides(self) -> None:
-        venues_rs = (SCRIPT_DIR.parent / "src" / "venues.rs").read_text(encoding="utf-8")
+        venues_rs = (SCRIPT_DIR.parent.parent / "src" / "venues.rs").read_text(encoding="utf-8")
         m = re.search(r'VENUE_CAPABILITY_SNAPSHOT_VERSION[^"]*"([^"]+)"', venues_rs)
         self.assertIsNotNone(m)
         self.assertEqual(mv.VENUE_CAPABILITY_SNAPSHOT_VERSION, m.group(1))

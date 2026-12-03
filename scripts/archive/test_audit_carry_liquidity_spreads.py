@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import patch
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-REPO_ROOT = SCRIPT_DIR.parent
+REPO_ROOT = SCRIPT_DIR.parents[1]
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -277,7 +277,7 @@ class TestAuditCarryLiquiditySpreads(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         load_verified_liquidity_archive(liq_dir)
 
-        src = (REPO_ROOT / "scripts" / "audit_carry_liquidity_spreads.py").read_text(encoding="utf-8")
+        src = (SCRIPT_DIR / "audit_carry_liquidity_spreads.py").read_text(encoding="utf-8")
         tree = ast.parse(src)
         doc_ids: set[int] = set()
         for node in ast.walk(tree):

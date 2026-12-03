@@ -291,7 +291,7 @@ class ScreenRwaMmUniverseTests(unittest.TestCase):
         self.assertTrue(math.isclose(parsed["asia_half_spread_to_1s_move"], 3.0, abs_tol=0.1))
 
     def test_opt01_defaults_and_duration_weighted_session_aggregation(self) -> None:
-        venues_rs = (SCRIPT_DIR.parent / "src" / "venues.rs").read_text(encoding="utf-8")
+        venues_rs = (SCRIPT_DIR.parent.parent / "src" / "venues.rs").read_text(encoding="utf-8")
         m = re.search(r'VENUE_CAPABILITY_SNAPSHOT_VERSION[^"]*"([^"]+)"', venues_rs)
         self.assertIsNotNone(m)
         self.assertEqual(scr.VENUE_CAPABILITY_SNAPSHOT_VERSION, m.group(1))
