@@ -85,9 +85,17 @@ warmup_ms = 1000
     lines.push(format!(
         r#"{{"kind":"bbo_pair","symbol_id":1002,"now_ms":{t},"ref_bid":100.09,"ref_ask":100.11,"ref_recv_ms":{t},"tgt_bid":99.99,"tgt_ask":100.01,"tgt_recv_ms":{t},"tgt_bid_sz":10.0,"tgt_ask_sz":10.0}}"#
     ));
-    let exit_t = t + 1_200;
+    let entry_arrive_t = t + 200;
+    lines.push(format!(
+        r#"{{"kind":"track1_bbo","symbol_id":1002,"now_ms":{entry_arrive_t},"ref_bid":100.09,"ref_ask":100.11,"ref_recv_ms":{entry_arrive_t},"tgt_bid":99.99,"tgt_ask":100.01,"tgt_recv_ms":{entry_arrive_t},"tgt_bid_sz":10.0,"tgt_ask_sz":10.0}}"#
+    ));
+    let exit_t = entry_arrive_t + 1_000;
     lines.push(format!(
         r#"{{"kind":"track1_bbo","symbol_id":1002,"now_ms":{exit_t},"ref_bid":100.09,"ref_ask":100.11,"ref_recv_ms":{exit_t},"tgt_bid":100.09,"tgt_ask":100.11,"tgt_recv_ms":{exit_t},"tgt_bid_sz":10.0,"tgt_ask_sz":10.0}}"#
+    ));
+    let exit_arrive_t = exit_t + 200;
+    lines.push(format!(
+        r#"{{"kind":"track1_bbo","symbol_id":1002,"now_ms":{exit_arrive_t},"ref_bid":100.09,"ref_ask":100.11,"ref_recv_ms":{exit_arrive_t},"tgt_bid":100.09,"tgt_ask":100.11,"tgt_recv_ms":{exit_arrive_t},"tgt_bid_sz":10.0,"tgt_ask_sz":10.0}}"#
     ));
     let replay_path = temp_file("t1.jsonl", &lines.join("\n"));
 
