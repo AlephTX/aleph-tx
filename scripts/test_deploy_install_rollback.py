@@ -9,11 +9,16 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from _test_tmp import exec_safe_tempdir  # noqa: E402
+
+REPO_ROOT = SCRIPT_DIR.parent
 INSTALL_SH = REPO_ROOT / "deploy" / "oasis" / "install.sh"
 ROLLBACK_SH = REPO_ROOT / "deploy" / "oasis" / "rollback.sh"
 
@@ -193,7 +198,7 @@ else:
         return env
 
     def test_legacy_upgrade_restart_failure_rolls_back_and_preserves_units(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with exec_safe_tempdir() as tmp:
             p = self._prepare_fixture(Path(tmp))
             legacy_rel = "20261202-aaaaaaaaaaaa"
             legacy_dir = p["opt_root"] / "releases" / legacy_rel
@@ -229,7 +234,7 @@ else:
             self.assertTrue((p["opt_root"] / "releases" / "20261203-bbbbbbbbbbbb" / ".staging").exists())
 
     def test_stale_release_id_2xx_rolls_back_and_rollback_skips_staging(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with exec_safe_tempdir() as tmp:
             p = self._prepare_fixture(Path(tmp))
             good_rel = "20261202-aaaaaaaaaaaa"
             good_dir = p["opt_root"] / "releases" / good_rel

@@ -54,15 +54,10 @@ def _healthy_payload() -> dict[str, object]:
 
 
 def _exec_safe_tempdir() -> TemporaryDirectory[str]:
-    """Return a TemporaryDirectory on an executable filesystem (handles `/tmp` `noexec`)."""
-    local_cache = SCRIPT_DIR / "__pycache__"
-    try:
-        local_cache.mkdir(parents=True, exist_ok=True)
-        if os.access(local_cache, os.W_OK | os.X_OK):
-            return TemporaryDirectory(dir=local_cache)
-    except OSError:
-        pass
-    return TemporaryDirectory()
+    """Delegate to shared executable-safe temporary directory helper."""
+    from _test_tmp import exec_safe_tempdir
+
+    return exec_safe_tempdir(SCRIPT_DIR)
 
 
 class QuantResearchRunnerTest(unittest.TestCase):

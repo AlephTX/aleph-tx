@@ -465,3 +465,32 @@ fn on_trade_print_triggers_shield_cancel_immediately_after_prior_lead_move() {
         "lead-first + target sweep must trigger shield cancel immediately on on_trade_print"
     );
 }
+
+#[test]
+fn anchor_deque_evicts_by_configured_window_not_1000ms() {
+    let mut anchor = RefWindowAnchor::new();
+    let cfg = LeadVenueCancelShieldConfig {
+        anchor_window_ms: 250,
+        ..LeadVenueCancelShieldConfig::default()
+    };
+    // 65 small downward steps at 12ms spacing span 768ms (> 250ms, < 1000ms).
+    // Stale ticks outside [t_last - 250, t_last] must be evicted at head before filling the 48-slot deque
+    // so recent ticks inside the 250ms window are NEVER dropped by interior compaction.
+    let mut last_obs = None;
+    let step = 12_u64;
+    let n = 65_u64;
+    for i in 0..n {
+        let ts = 10_000 + i * step;
+        let mid = 100.00 - (i as f64) * 0.01;
+        last_obs = anchor.observe(ts, mid - 0.01, mid + 0.01, 20.0, 20.0, &cfg);
+    }
+    let obs = last_obs.expect("valid last observation");
+    // Earliest sample within 250ms of t_last is i where (n - 1 - i) * 12 <= 250 -> i = 64 - 20 = 44.
+    let expected_first_i = (n - 1) - (250 / step);
+    let expected_max = 100.00 - (expected_first_i as f64) * 0.01;
+    assert!(
+        (obs.rolling_max_mid - expected_max).abs() <= 1e-9,
+        "rolling_max_mid={} expected={expected_max}",
+        obs.rolling_max_mid
+    );
+}

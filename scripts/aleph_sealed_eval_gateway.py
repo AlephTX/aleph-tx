@@ -161,6 +161,34 @@ def _resolve_manifest_in_repo(prereg_manifest: Path, repo_root: Path) -> Path:
     return _resolve_manifest_in_root(prereg_manifest, repo_root)
 
 
+def _extract_manifest_min_m_cum(resolved_manifest: Path, *, required: bool) -> int | None:
+    """Read signed prereg `min_m_cum_trials` floor so production eval never depends on `.agent-state`."""
+    try:
+        raw = json.loads(resolved_manifest.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        if required:
+            raise ValueError(
+                f"malformed prereg manifest JSON at {resolved_manifest}: {exc}"
+            ) from exc
+        return None
+    if not isinstance(raw, dict):
+        if required:
+            raise ValueError(f"prereg manifest must be a JSON object: {resolved_manifest}")
+        return None
+    if "min_m_cum_trials" not in raw:
+        if required:
+            raise ValueError(
+                f"prereg manifest missing positive integer 'min_m_cum_trials': {resolved_manifest}"
+            )
+        return None
+    val = raw.get("min_m_cum_trials")
+    if not isinstance(val, int) or isinstance(val, bool) or val <= 0:
+        raise ValueError(
+            f"prereg manifest 'min_m_cum_trials' must be positive int, got {val!r}"
+        )
+    return val
+
+
 def _count_methodology_trials(inventory_path: Path) -> int:
     if not inventory_path.is_file():
         return 0
@@ -295,19 +323,17 @@ def run_blind_eval_gateway(
             f"manifest SHA-256 mismatch: expected={expected} actual={actual_sha}"
         )
 
+    manifest_min_m_cum = _extract_manifest_min_m_cum(resolved_manifest, required=production_mode)
     effective_inventory = (
         effective_repo.resolve(strict=False) / DEFAULT_INVENTORY_REL
         if inventory_path is None
         else inventory_path
     )
-    if production_mode and not effective_inventory.is_file():
-        raise FileNotFoundError(
-            f"methodology inventory required in production mode: {effective_inventory}"
-        )
-    m_cum = _count_methodology_trials(effective_inventory)
+    file_m_cum = _count_methodology_trials(effective_inventory)
+    m_cum = max(manifest_min_m_cum or 0, file_m_cum)
     if production_mode and m_cum <= 0:
         raise RuntimeError(
-            f"methodology inventory has m_cum={m_cum} (expected > 0) at {effective_inventory}"
+            f"methodology trial floor has m_cum={m_cum} (expected > 0) for {resolved_manifest}"
         )
 
     ledger_path.parent.mkdir(parents=True, exist_ok=True)

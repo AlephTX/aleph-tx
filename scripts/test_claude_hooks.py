@@ -519,7 +519,7 @@ class SealedEvalGatewayTests(unittest.TestCase):
             prereg_dir.mkdir(parents=True)
 
             manifest = prereg_dir / "w41_prereg.json"
-            manifest.write_text('{"arm":"prod_v1"}\n', encoding="utf-8")
+            manifest.write_text('{"arm":"prod_v1","min_m_cum_trials":1094}\n', encoding="utf-8")
             manifest.chmod(0o644)
             sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
 
@@ -530,10 +530,6 @@ class SealedEvalGatewayTests(unittest.TestCase):
                 "base_commit": "deadbeef1234",
             }
             release_json.write_text(json.dumps(release_obj) + "\n", encoding="utf-8")
-
-            inv = opt_root / ".agent-state" / "research" / "methodology_inventory.ndjson"
-            inv.parent.mkdir(parents=True, exist_ok=True)
-            inv.write_text('{"strategy_family":"prior","status":"CANDIDATE"}\n', encoding="utf-8")
 
             ledger = root / "vault" / "ledger.jsonl"
             runs_root = root / "vault" / "runs"
@@ -564,7 +560,48 @@ class SealedEvalGatewayTests(unittest.TestCase):
             self.assertEqual(receipt["release_id"], "20261203-abcdef012345")
             self.assertEqual(receipt["release_source_sha256"], "c" * 64)
             self.assertEqual(receipt["base_commit"], "deadbeef1234")
+            self.assertEqual(receipt["m_cum"], 1094)
+            self.assertEqual(receipt["dsr_eff_trial_count"], 1094)
             self.assertEqual(receipt["verdict"]["ld"], "/opt/aleph-tx/current/lib")
+
+            # Verify max(min_m_cum_trials, file_count) floor cannot be lowered by truncated inventory.
+            m_small = prereg_dir / "w41_floor.json"
+            m_small.write_text('{"arm":"prod_v2","min_m_cum_trials":50}\n', encoding="utf-8")
+            m_small.chmod(0o644)
+            sha_small = hashlib.sha256(m_small.read_bytes()).hexdigest()
+            inv = root / "truncated_inv.ndjson"
+            inv.write_text('{"strategy_family":"one","status":"CANDIDATE"}\n', encoding="utf-8")
+            r_floor = run_blind_eval_gateway(
+                prereg_manifest=Path("w41_floor.json"),
+                expected_manifest_sha256=sha_small,
+                ledger_path=ledger,
+                runs_root=runs_root,
+                eval_command=probe,
+                release_json_path=release_json,
+                prereg_dir=prereg_dir,
+                inventory_path=inv,
+            )
+            self.assertEqual(r_floor["m_cum"], 50)
+
+            m_larger = prereg_dir / "w41_larger.json"
+            m_larger.write_text('{"arm":"prod_v3","min_m_cum_trials":50}\n', encoding="utf-8")
+            m_larger.chmod(0o644)
+            sha_larger = hashlib.sha256(m_larger.read_bytes()).hexdigest()
+            inv.write_text(
+                "".join(json.dumps({"strategy_family": f"f{i}"}) + "\n" for i in range(60)),
+                encoding="utf-8",
+            )
+            r_larger = run_blind_eval_gateway(
+                prereg_manifest=Path("w41_larger.json"),
+                expected_manifest_sha256=sha_larger,
+                ledger_path=ledger,
+                runs_root=runs_root,
+                eval_command=probe,
+                release_json_path=release_json,
+                prereg_dir=prereg_dir,
+                inventory_path=inv,
+            )
+            self.assertEqual(r_larger["m_cum"], 60)
 
     def test_production_mode_rejects_bad_release_json_writable_manifest_and_symlink_escape(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside_tmp:
@@ -572,7 +609,7 @@ class SealedEvalGatewayTests(unittest.TestCase):
             prereg_dir = root / "prereg"
             prereg_dir.mkdir(parents=True)
             manifest = prereg_dir / "w42.json"
-            manifest.write_text('{"arm":"prod"}\n', encoding="utf-8")
+            manifest.write_text('{"arm":"prod","min_m_cum_trials":42}\n', encoding="utf-8")
             manifest.chmod(0o644)
             sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
 
@@ -622,21 +659,30 @@ class SealedEvalGatewayTests(unittest.TestCase):
                 json.dumps({"id": "20261203-0123456789ab", "source_sha256": "d" * 64, "base_commit": "1234567"}),
                 encoding="utf-8",
             )
-            inv = root / "inv.ndjson"
-            inv.write_text('{"strategy_family":"prior","status":"CANDIDATE"}\n', encoding="utf-8")
 
-            # 2b. Missing or empty inventory rejected in production mode
-            with self.assertRaises(FileNotFoundError):
-                run_blind_eval_gateway(
-                    prereg_manifest=Path("w42.json"),
-                    expected_manifest_sha256=sha,
-                    ledger_path=ledger,
-                    runs_root=runs_root,
-                    eval_command=noop_eval,
-                    release_json_path=release_json,
-                    prereg_dir=prereg_dir,
-                    inventory_path=root / "missing.ndjson",
-                )
+            # 2b. Missing or non-positive min_m_cum_trials rejected in production mode
+            for bad_manifest in (
+                {"arm": "missing"},
+                {"arm": "zero", "min_m_cum_trials": 0},
+                {"arm": "neg", "min_m_cum_trials": -5},
+                {"arm": "bool", "min_m_cum_trials": True},
+                {"arm": "str", "min_m_cum_trials": "42"},
+            ):
+                bad_m = prereg_dir / "bad_mcum.json"
+                bad_m.write_text(json.dumps(bad_manifest) + "\n", encoding="utf-8")
+                bad_m.chmod(0o644)
+                bad_sha = hashlib.sha256(bad_m.read_bytes()).hexdigest()
+                with self.subTest(bad_manifest=bad_manifest):
+                    with self.assertRaises(ValueError):
+                        run_blind_eval_gateway(
+                            prereg_manifest=Path("bad_mcum.json"),
+                            expected_manifest_sha256=bad_sha,
+                            ledger_path=ledger,
+                            runs_root=runs_root,
+                            eval_command=noop_eval,
+                            release_json_path=release_json,
+                            prereg_dir=prereg_dir,
+                        )
 
             # 3. Group/world-writable prereg manifest rejected
             for bad_mode in (0o664, 0o646, 0o666):
@@ -651,13 +697,12 @@ class SealedEvalGatewayTests(unittest.TestCase):
                             eval_command=noop_eval,
                             release_json_path=release_json,
                             prereg_dir=prereg_dir,
-                            inventory_path=inv,
                         )
             manifest.chmod(0o644)
 
             # 4. Symlink escape outside prereg_dir rejected
             outside = Path(outside_tmp) / "outside.json"
-            outside.write_text('{"arm":"escape"}\n', encoding="utf-8")
+            outside.write_text('{"arm":"escape","min_m_cum_trials":42}\n', encoding="utf-8")
             outside.chmod(0o644)
             outside_sha = hashlib.sha256(outside.read_bytes()).hexdigest()
             escaped = prereg_dir / "escape.json"
@@ -671,13 +716,17 @@ class SealedEvalGatewayTests(unittest.TestCase):
                     eval_command=noop_eval,
                     release_json_path=release_json,
                     prereg_dir=prereg_dir,
-                    inventory_path=inv,
                 )
 
             # 5. track01_track02_shadow evaluator unpacks manifest fields cleanly
             shadow_manifest = prereg_dir / "shadow.json"
             shadow_manifest.write_text(
-                json.dumps({"track": "track03", "config_path": "/tmp/c.toml", "tape_path": "/tmp/t.jsonl"}),
+                json.dumps({
+                    "track": "track03",
+                    "config_path": "/tmp/c.toml",
+                    "tape_path": "/tmp/t.jsonl",
+                    "min_m_cum_trials": 42,
+                }),
                 encoding="utf-8",
             )
             shadow_manifest.chmod(0o644)
@@ -697,7 +746,6 @@ class SealedEvalGatewayTests(unittest.TestCase):
                     runs_root=runs_root,
                     release_json_path=release_json,
                     prereg_dir=prereg_dir,
-                    inventory_path=inv,
                 )
             self.assertEqual(
                 seen_cmds[0],

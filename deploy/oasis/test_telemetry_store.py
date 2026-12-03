@@ -1286,8 +1286,14 @@ class ExpandOnlyMigrationAndDeployTest(unittest.TestCase):
     def test_check_stopped_units_defaults_and_rollback_dry_run(self):
         import os
         import subprocess
+        import sys
 
-        with tempfile.TemporaryDirectory() as tmp:
+        scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from _test_tmp import exec_safe_tempdir
+
+        with exec_safe_tempdir(Path(__file__).resolve().parent) as tmp:
             root = Path(tmp)
             fake_bin = root / "bin"
             fake_bin.mkdir()

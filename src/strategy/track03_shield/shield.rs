@@ -245,8 +245,8 @@ impl AnchorDeque {
         self.len -= 1;
     }
 
-    fn push_monotone(&mut self, now_ms: u64, val: f64, is_max: bool) {
-        self.evict_older_than(now_ms.saturating_sub(TRACK03_MAX_WINDOW_MS));
+    fn push_monotone(&mut self, now_ms: u64, val: f64, is_max: bool, eff_win_ms: u64) {
+        self.evict_older_than(now_ms.saturating_sub(eff_win_ms));
         while self.len > 0 {
             let (_, bval) = self.get(usize::from(self.len) - 1);
             if (is_max && bval <= val) || (!is_max && bval >= val) {
@@ -280,7 +280,7 @@ impl AnchorDeque {
             } else {
                 val.max(cur_mid)
             };
-            compacted.push_monotone(ts, clamped, is_max);
+            compacted.push_monotone(ts, clamped, is_max, TRACK03_MAX_WINDOW_MS);
         }
         *self = compacted;
     }
@@ -387,8 +387,13 @@ impl RefWindowAnchor {
         if ask_l1_collapsed {
             self.last_ask_collapse_ts = self.last_ask_collapse_ts.max(now_ms);
         }
-        self.max_deque.push_monotone(now_ms, cur_mid, true);
-        self.min_deque.push_monotone(now_ms, cur_mid, false);
+        let eff_win = cfg
+            .anchor_window_ms
+            .clamp(1, TRACK03_MAX_WINDOW_MS)
+            .min(now_ms);
+        self.max_deque.push_monotone(now_ms, cur_mid, true, eff_win);
+        self.min_deque
+            .push_monotone(now_ms, cur_mid, false, eff_win);
 
         self.prev_bid = bid;
         self.prev_ask = ask;

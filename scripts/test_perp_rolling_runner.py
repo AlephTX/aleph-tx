@@ -8,12 +8,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _test_tmp import exec_safe_tempdir  # noqa: E402
 from perp_rolling_runner import run_rolling_loop
 
 
 class PerpRollingRunnerTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.temp = tempfile.TemporaryDirectory()
+        self.temp = exec_safe_tempdir()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
 
@@ -135,7 +136,7 @@ with gzip.open(out_path, "wt", encoding="utf-8") as fh:
         match = re.search(r"scripts/\{([^}]+)\}\.py", install_sh)
         assert match is not None
         installed = [name.strip() for name in match.group(1).split(",")]
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with exec_safe_tempdir() as tmpdir:
             isolated = Path(tmpdir) / "isolated_scripts"
             isolated.mkdir()
             for name in installed:

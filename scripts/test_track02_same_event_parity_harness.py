@@ -8,12 +8,12 @@ import stat
 import sys
 import unittest
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from _test_tmp import exec_safe_tempdir  # noqa: E402
 from track02_same_event_parity_harness import build_parity_review_bundle, main  # noqa: E402
 
 
@@ -24,7 +24,7 @@ def _write_fake_bin(path: Path, body: str) -> None:
 
 class Track02SameEventParityHarnessTest(unittest.TestCase):
     def test_deterministic_passing_binary_succeeds(self) -> None:
-        with TemporaryDirectory() as tmp:
+        with exec_safe_tempdir() as tmp:
             root = Path(tmp)
             fake_bin = root / "cross_venue"
             _write_fake_bin(
@@ -49,7 +49,7 @@ print(json.dumps({
             self.assertEqual(bundle["report_sha256_run1"], bundle["report_sha256_run2"])
 
     def test_fails_when_all_passed_is_false(self) -> None:
-        with TemporaryDirectory() as tmp:
+        with exec_safe_tempdir() as tmp:
             fake_bin = Path(tmp) / "cross_venue"
             _write_fake_bin(
                 fake_bin,
@@ -69,7 +69,7 @@ print(json.dumps({
             self.assertEqual(main(["--bin", str(fake_bin)]), 1)
 
     def test_fails_when_nondeterministic_between_runs(self) -> None:
-        with TemporaryDirectory() as tmp:
+        with exec_safe_tempdir() as tmp:
             root = Path(tmp)
             state = root / "counter"
             fake_bin = root / "cross_venue"
