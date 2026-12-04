@@ -27,6 +27,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from aleph_sealed_eval_gateway import funding_slot_evidence, track03_capacity_evidence  # noqa: E402
 from audit_multiple_testing_overfitting import risk_adjusted_metrics  # noqa: E402
 
 DEFAULT_COST_SWEEP_BPS: tuple[float, ...] = (0.0, 0.25, 0.50, 1.00)
@@ -66,8 +67,15 @@ def assess_ten_hour_coverage(
     payload: Any,
     unwrapped: Any,
     raw_windows: Any = None,
+    *,
+    split_role: str | None = None,
 ) -> dict[str, Any]:
     """Inspect duration, common intersection, continuity, and drain evidence across all windows/symbols."""
+    if isinstance(unwrapped, Mapping):
+        _, selected_split = select_track03_split_block(unwrapped, split_role)
+        if selected_split is not None:
+            payload = unwrapped = selected_split
+            raw_windows = selected_split.get("windows")
     incomplete_reasons: list[str] = []
     unverified_reasons: list[str] = []
     missing_duration_windows: list[str] = []
@@ -142,15 +150,6 @@ def assess_ten_hour_coverage(
             else:
                 has_complete_proof = True
 
-        slots = obj.get("verified_hourly_slots")
-        if isinstance(slots, int) and not isinstance(slots, bool):
-            observed_durations_ms.append(float(slots) * 3_600_000.0)
-            if slots < 10:
-                incomplete_reasons.append(f"{label}:verified_hourly_slots={slots}<10")
-                has_failure = True
-            else:
-                has_complete_proof = True
-
         max_allowed_raw = _finite_float(obj.get("max_allowed_gap_ms"))
         max_allowed_gap = (
             max_allowed_raw
@@ -175,7 +174,7 @@ def assess_ten_hour_coverage(
             incomplete_reasons.append(f"{label}:data_gaps_count={len(data_gaps)}")
             has_failure = True
 
-        if obj.get("terminal_drain_verified") is False or obj.get("drain_completed") is False:
+        if any(obj.get(k) is False for k in ("terminal_drain_verified", "drain_completed", "terminal_state_flat")):
             incomplete_reasons.append(f"{label}:terminal_drain_unverified")
             has_failure = True
 
@@ -278,7 +277,7 @@ def assess_ten_hour_coverage(
                 any_fail = True
         elif len(intervals) == 1:
             common_interval = intervals[0]
-        elif len(sym_entries) >= 2 and 0 < len(intervals) < len(sym_entries):
+        if 0 < len(intervals) < len(sym_entries):
             unverified_reasons.append(
                 f"{group_label}:partial_symbol_intervals={len(intervals)}/{len(sym_entries)}"
             )
@@ -301,7 +300,23 @@ def assess_ten_hour_coverage(
     raw_win_list = raw_windows if isinstance(raw_windows, list) else (
         unwrapped.get("windows") if isinstance(unwrapped, Mapping) else None
     )
+    if isinstance(unwrapped, list):
+        raw_win_list = unwrapped
+    elif not isinstance(raw_win_list, list) and isinstance(unwrapped, Mapping):
+        by_window = unwrapped.get("by_window")
+        if isinstance(by_window, Mapping):
+            raw_win_list = [
+                {"window_id": window_id, **details} if isinstance(details, Mapping) else details
+                for window_id, details in by_window.items()
+            ]
     raw_items = list(raw_win_list) if isinstance(raw_win_list, list) else []
+    terminal_rows = raw_items or [unwrapped]
+    terminal_confirmed = all(
+        isinstance(row, Mapping)
+        and any(row.get(k) is True for k in ("terminal_drain_verified", "drain_completed", "terminal_state_flat"))
+        and not any(row.get(k) is False for k in ("terminal_drain_verified", "drain_completed", "terminal_state_flat"))
+        for row in terminal_rows
+    )
     seen_intervals: list[tuple[float, float, str]] = []
     seen_explicit_ids: set[str] = set()
     seen_sources: set[str] = set()
@@ -377,6 +392,7 @@ def assess_ten_hour_coverage(
     return {
         "evidence_present": evidence_present,
         "coverage_sufficient_10h": coverage_sufficient,
+        "terminal_confirmed_all_windows": terminal_confirmed,
         "observed_max_duration_ms": max(observed_durations_ms) if observed_durations_ms else None,
         "observed_min_duration_ms": min(observed_durations_ms) if observed_durations_ms else None,
         "common_intersection_min_ms": common_intersection_min_ms,
@@ -507,68 +523,44 @@ def extract_funding_aware_net(
 
 
 def _inspect_funding_evidence(
-    payload: Any,
     unwrapped: Any,
-    raw_windows: Any = None,
+    *,
+    split_role: str | None = None,
+    required: bool = False,
 ) -> dict[str, Any]:
-    """Audit Track 02 funding settlement completeness (`unverified_settlement_slots`) across windows/symbols."""
-    reasons: list[str] = []
-
-    def _obj_slots(obj: Mapping[str, Any], label: str) -> int:
-        direct_val: float | None = None
-        fa = obj.get("funding_attribution")
-        if isinstance(fa, Mapping):
-            direct_val = _finite_float(fa.get("unverified_settlement_slots"))
-        if direct_val is None:
-            direct_val = _first_finite(
-                obj,
-                ("portfolio_unverified_settlement_slots", "unverified_settlement_slots"),
-            )
-        direct = int(direct_val) if (direct_val is not None and direct_val > 0.0) else 0
-
-        sym_slots = 0
-        syms = obj.get("symbols") if "symbols" in obj else obj.get("by_symbol")
-        if isinstance(syms, list):
-            for s_idx, s_obj in enumerate(syms):
-                if isinstance(s_obj, Mapping):
-                    s_name = str(s_obj.get("symbol") or s_idx)
-                    raw_rep = s_obj.get("report")
-                    rep: Mapping[str, Any] = raw_rep if isinstance(raw_rep, Mapping) else s_obj
-                    sym_slots += _obj_slots(rep, f"{label}.symbol:{s_name}")
-        elif isinstance(syms, Mapping):
-            for s_name, s_obj in syms.items():
-                if isinstance(s_obj, Mapping):
-                    raw_rep = s_obj.get("report")
-                    rep = raw_rep if isinstance(raw_rep, Mapping) else s_obj
-                    sym_slots += _obj_slots(rep, f"{label}.symbol:{s_name}")
-
-        eff = max(direct, sym_slots)
-        if eff > 0 and sym_slots == 0:
-            reasons.append(f"{label}:unverified_settlement_slots={eff}")
-        return eff
-
-    win_list = raw_windows if isinstance(raw_windows, list) else (
-        unwrapped.get("windows") if isinstance(unwrapped, Mapping) else None
-    )
-    win_slots = 0
-    if isinstance(win_list, list):
-        for w_idx, w_obj in enumerate(win_list):
-            if isinstance(w_obj, Mapping):
-                w_id = str(w_obj.get("window_id") or w_obj.get("win") or w_obj.get("id") or f"W{w_idx + 1}")
-                win_slots += _obj_slots(w_obj, f"window:{w_id}")
-
-    top_slots = 0
+    """Report missing or unmeasured settlements in the selected portfolio and its windows."""
+    selected = unwrapped
     if isinstance(unwrapped, Mapping):
-        top_slots = _obj_slots(unwrapped, "payload")
-    elif isinstance(payload, Mapping):
-        top_slots = _obj_slots(payload, "payload")
-
-    total_unverified = max(win_slots, top_slots)
-    return {
-        "unverified_settlement_slots": total_unverified,
-        "funding_evidence_complete": total_unverified == 0,
-        "reasons": list(dict.fromkeys(reasons)),
-    }
+        _, block = select_track03_split_block(unwrapped, split_role)
+        if block is not None:
+            selected = block
+    if isinstance(selected, dict):
+        top_slots, top_ok = funding_slot_evidence(selected)
+        raw_windows = selected.get("windows", selected.get("by_window", []))
+    else:
+        top_slots, top_ok = 0, None
+        raw_windows = selected
+    windows = list(raw_windows.values()) if isinstance(raw_windows, dict) else raw_windows
+    reasons: list[str] = []
+    window_slots = 0
+    incomplete = top_ok is False
+    unaudited = False
+    for index, window in enumerate(windows if isinstance(windows, list) else []):
+        slots, ok = funding_slot_evidence(window) if isinstance(window, dict) else (0, None)
+        window_slots += slots
+        incomplete |= ok is False
+        unaudited |= ok is None
+        if slots:
+            reasons.append(f"window:{index + 1}:unverified_settlement_slots={slots}")
+    total = max(top_slots, window_slots)
+    complete: bool | None = not incomplete and not total
+    if complete and (unaudited or (not windows and top_ok is not True)):
+        complete = False if required else None
+        if required:
+            reasons.append("missing_funding_slot_audit")
+    if complete is False and not reasons:
+        reasons.append("incomplete_funding_slot_audit")
+    return {"unverified_settlement_slots": total, "funding_evidence_complete": complete, "reasons": reasons}
 
 
 def unwrap_v5b_suite(
@@ -1219,12 +1211,15 @@ def attack_worst_window(
             "reasons": coverage.get("incomplete_reasons", []),
         })
     unverified_slots = int(funding_evidence.get("unverified_settlement_slots") or 0) if funding_evidence else 0
+    funding_complete = funding_evidence.get("funding_evidence_complete") if funding_evidence else None
     if thresholds.strict and unverified_slots > 0:
         counterexamples.append({
             "type": "unverified_funding_settlement_slots",
             "unverified_settlement_slots": unverified_slots,
             "reasons": funding_evidence.get("reasons", []) if funding_evidence else [],
         })
+    if thresholds.strict and not unverified_slots and funding_complete is False:
+        counterexamples.append({"reason": "missing_funding_slot_audit"})
     if total_net <= 0.0:
         counterexamples.append({
             "type": "nonpositive_total_net",
@@ -1299,7 +1294,7 @@ def attack_worst_window(
             ),
             "symbol_count": coverage.get("symbol_count") if coverage else None,
             "unverified_settlement_slots": unverified_slots,
-            "funding_evidence_complete": (unverified_slots == 0),
+            "funding_evidence_complete": funding_complete,
         },
     }
 
@@ -1624,6 +1619,7 @@ def run_breaker_suite(
     suite: str | None = None,
     split_role: str | None = None,
     thresholds: BreakerThresholds | None = None,
+    track: str | None = None,
 ) -> dict[str, Any]:
     """Run all 5 adversarial Breaker attacks deterministically and return full verdict JSON."""
     cfg = thresholds or BreakerThresholds()
@@ -1636,14 +1632,13 @@ def run_breaker_suite(
         funding_carry_mode=cfg.funding_carry_mode,
     )
     coverage = assess_ten_hour_coverage(
-        payload,
-        unwrapped,
-        payload.get("windows") if isinstance(payload, Mapping) else None,
+        payload, unwrapped, unwrapped.get("windows") if isinstance(unwrapped, Mapping) else None,
+        split_role=split_role,
     )
+    declared_track = str(track or (payload.get("track") if isinstance(payload, Mapping) else "")).lower()
     funding_ev = _inspect_funding_evidence(
-        payload,
-        unwrapped,
-        payload.get("windows") if isinstance(payload, Mapping) else None,
+        unwrapped, split_role=split_role,
+        required=declared_track in ("2", "02", "track02", "02_hedge_arbitrage"),
     )
 
     total_net_usd = math.fsum(w["net_cash_usd"] for w in windows) if windows else (
@@ -1683,6 +1678,24 @@ def run_breaker_suite(
     a4 = attack_cost_breakeven_sweep(total_net_usd, total_notional, cfg)
     a5 = attack_latency_degradation(raw_latency, total_net_usd, cfg)
 
+    capacity = None
+    if isinstance(unwrapped, dict):
+        _, selected_split = select_track03_split_block(unwrapped, split_role)
+        capacity_source = dict(selected_split) if selected_split is not None else unwrapped
+        if declared_track in ("3", "03", "track03", "03_incentive_turnover") or (
+            "capacity" in capacity_source or "capacity_summary" in capacity_source
+        ):
+            capacity = track03_capacity_evidence(capacity_source)
+            if capacity["execution_feasible"] is False:
+                a5["status"] = "BREAKER_KILLED"
+                a5["passed"] = False
+                a5["counterexamples"].append({"type": "infeasible_execution_capacity"})
+            elif capacity["execution_feasible"] is None and cfg.strict:
+                a5["status"] = "BREAKER_KILLED"
+                a5["passed"] = False
+                a5["counterexamples"].append({"reason": "missing_execution_capacity"})
+            a5["metrics"]["capacity_evidence"] = capacity
+
     attacks = [a1, a2, a3, a4, a5]
     killed_attacks = [a["attack"] for a in attacks if a["status"] == "BREAKER_KILLED"]
     not_evaluated = [a["attack"] for a in attacks if a["status"] == "NOT_EVALUATED"]
@@ -1700,6 +1713,7 @@ def run_breaker_suite(
         "schema": "alephtx_quant_breaker_report_v1",
         "verdict": verdict,
         "strict": cfg.strict,
+        "capacity_evidence": capacity,
         "split_role": split_role,
         "coverage_sufficient_10h": coverage["coverage_sufficient_10h"],
         "killed_attacks": killed_attacks,

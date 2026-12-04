@@ -249,6 +249,18 @@ pub enum ReplayEvent {
 }
 
 impl ReplayEvent {
+    fn dispatch_ms(&self) -> u64 {
+        match *self {
+            Self::Track1Bbo { now_ms, .. }
+            | Self::Track2Ref { now_ms, .. }
+            | Self::Track2Pair { now_ms, .. }
+            | Self::Track2Print { now_ms, .. }
+            | Self::Track3Bbo { now_ms, .. }
+            | Self::Track3Ref { now_ms, .. }
+            | Self::Track3Print { now_ms, .. } => now_ms,
+        }
+    }
+
     pub(crate) fn initial_utc_day(&self) -> i32 {
         match *self {
             Self::Track1Bbo {

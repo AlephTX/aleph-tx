@@ -250,9 +250,11 @@ pub(crate) async fn sync_ws_and_rest_fills<C: Clock + 'static>(
     }
     let finished_seqs: Vec<u64> = rt
         .active_reservations
-        .keys()
-        .copied()
-        .filter(|seq| rt.oms.get(*seq).is_none())
+        .iter()
+        .filter(|(seq, disp)| {
+            rt.oms.get(**seq).is_none() && !tctx.journal.is_unresolved(&disp.client_id)
+        })
+        .map(|(seq, _)| *seq)
         .collect();
     for seq in finished_seqs {
         if let Some(disp) = rt.active_reservations.remove(&seq) {

@@ -198,9 +198,9 @@ fn test_handles(hl_url: String) -> (LiveHandles, EntropyLighterConfig, HlPerpMar
     (handles, cfg, hl_market)
 }
 
-async fn run_compound_shutdown_scenario(second_disconnect: bool) {
+async fn run_compound_shutdown_scenario(second_disconnect: bool, owns_preexisting: bool) {
     let uncertain_cloid = HyperliquidCloid::format(1, 7).to_string();
-    let owned_open_cloid = HyperliquidCloid::format(1, 8).to_string();
+    let same_epoch_foreign_cloid = HyperliquidCloid::format(1, 8).to_string();
     let foreign_cloid = HyperliquidCloid::format(999, 1).to_string();
 
     let hl_pos_state = Arc::new(AtomicUsize::new(1)); // 1 => +0.50 (+0.10 pre +0.40 fill); 0 => flat
@@ -215,7 +215,7 @@ async fn run_compound_shutdown_scenario(second_disconnect: bool) {
     let act_log = Arc::clone(&actions);
     let sz_log = Arc::clone(&order_sizes);
     let uc_srv = uncertain_cloid.clone();
-    let oo_srv = owned_open_cloid.clone();
+    let oo_srv = same_epoch_foreign_cloid.clone();
     let fo_srv = foreign_cloid.clone();
     let hl_coin = EntropyLighterConfig::default().hl_coin;
 
@@ -261,7 +261,7 @@ async fn run_compound_shutdown_scenario(second_disconnect: bool) {
                     let (szi, t_ms) = if ps.load(Ordering::Acquire) > 0 {
                         (Some("0.5"), 10_200)
                     } else {
-                        (Some("0"), 10_400)
+                        (Some(if owns_preexisting { "0" } else { "0.1" }), 10_400)
                     };
                     (200, "OK", hl_state(&hl_coin, szi, t_ms))
                 }
@@ -308,7 +308,7 @@ async fn run_compound_shutdown_scenario(second_disconnect: bool) {
                     .as_str()
                     .unwrap_or("")
                     .to_owned();
-                sz_log.lock().unwrap().push(ord_sz);
+                sz_log.lock().unwrap().push(ord_sz.clone());
                 ps.store(0, Ordering::Release);
                 (
                     200,
@@ -318,7 +318,7 @@ async fn run_compound_shutdown_scenario(second_disconnect: bool) {
                         "response": {
                             "type": "order",
                             "data": {
-                                "statuses": [{"filled": {"totalSz": "0.5", "avgPx": "100.0", "oid": 9903}}]
+                                "statuses": [{"filled": {"totalSz": ord_sz, "avgPx": "100.0", "oid": 9903}}]
                             }
                         }
                     })
@@ -467,6 +467,7 @@ async fn run_compound_shutdown_scenario(second_disconnect: bool) {
         .with_entropy_lot_size(handles.constraints.entropy_step_size());
     let mut shm_feed = None;
     let mut ctx = LiveExecCtx {
+        owned: Default::default(),
         handles: &handles,
         lighter_trading: &lt_trading,
         journal: &mut journal,
@@ -478,6 +479,9 @@ async fn run_compound_shutdown_scenario(second_disconnect: bool) {
         started_mono_ns: sys_clock.now_monotonic_ns().0,
         clock: &sys_clock,
     };
+    if owns_preexisting {
+        ctx.owned.record(SequentialLeg::Entropy, true, d("0.1"));
+    }
     let exit_res = finalize_live_shutdown(
         &mut shm_feed,
         &mut ctx,
@@ -494,9 +498,13 @@ async fn run_compound_shutdown_scenario(second_disconnect: bool) {
 
     let canceled = canceled_cloids.lock().unwrap().clone();
     assert!(canceled.contains(&uncertain_cloid));
-    assert!(canceled.contains(&owned_open_cloid));
+    assert!(!canceled.contains(&same_epoch_foreign_cloid));
     assert!(!canceled.contains(&foreign_cloid));
-    assert_eq!(order_sizes.lock().unwrap().as_slice(), &["0.5".to_owned()]);
+    let expected = if owns_preexisting { "0.5" } else { "0.4" };
+    assert_eq!(
+        order_sizes.lock().unwrap().as_slice(),
+        &[expected.to_owned()]
+    );
     assert!(active_reservations.is_empty());
     assert_eq!(ledger.reserved_lots(), SizeLots::new(0));
 
@@ -510,7 +518,7 @@ async fn run_compound_shutdown_scenario(second_disconnect: bool) {
     let restart_check = ExecutionJournal::check_clean_restart(&jpath);
     let _ = std::fs::remove_file(&jpath);
 
-    if second_disconnect {
+    if second_disconnect || !owns_preexisting {
         assert!(exit_res.is_err());
         assert!(!act.iter().any(|a| a == "scheduleCancel"));
         assert!(matches!(
@@ -520,7 +528,7 @@ async fn run_compound_shutdown_scenario(second_disconnect: bool) {
         assert!(restart_check.is_err());
     } else {
         assert!(exit_res.is_ok(), "unexpected shutdown err: {exit_res:?}");
-        assert!(act.iter().any(|a| a == "scheduleCancel"));
+        assert!(!act.iter().any(|a| a == "scheduleCancel"));
         assert!(matches!(
             records.last(),
             Some(ExecutionJournalRecord::CleanShutdown { .. })
@@ -535,11 +543,16 @@ async fn run_compound_shutdown_scenario(second_disconnect: bool) {
 #[tokio::test]
 async fn compound_shutdown_lost_ack_partial_fill_preexisting_dust_foreign_order_and_second_disconnect_blocks_restart()
  {
-    run_compound_shutdown_scenario(true).await;
+    run_compound_shutdown_scenario(true, true).await;
 }
 
 #[tokio::test]
 async fn compound_shutdown_lost_ack_partial_fill_preexisting_dust_foreign_order_clean_flatten_allows_restart()
  {
-    run_compound_shutdown_scenario(false).await;
+    run_compound_shutdown_scenario(false, true).await;
+}
+
+#[tokio::test]
+async fn same_market_foreign_inventory_survives_verified_owned_partial_fill_flatten() {
+    run_compound_shutdown_scenario(false, false).await;
 }

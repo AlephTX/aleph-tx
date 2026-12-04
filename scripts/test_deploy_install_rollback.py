@@ -35,6 +35,7 @@ class DeployInstallRollbackTest(unittest.TestCase):
         for sh in (
             "install.sh",
             "rollback.sh",
+            "release-state.sh",
             "check-stopped-units.sh",
             "monitor.py",
             "telemetry_store.py",
@@ -180,6 +181,8 @@ if args[:1] == ["show"]:
     print("LoadState=loaded")
     print("ActiveState=inactive")
     sys.exit(0)
+if args[:1] == ["is-active"] and mode == "inactive_feeder" and args[-1] == "aleph-tx-feeder.service":
+    sys.exit(3)
 if args[:1] == ["restart"]:
     target_name = current.resolve().name if current.exists() else ""
     if mode == "restart_fail_42" and target_name == "20261203-bbbbbbbbbbbb":
@@ -211,7 +214,10 @@ else:
             (legacy_dir / "release.json").write_text(json.dumps({"id": legacy_rel}) + "\n", encoding="utf-8")
             (p["opt_root"] / "current").symlink_to(legacy_dir)
             legacy_unit = p["systemd_dir"] / "aleph-tx-monitor.service"
+            (p["systemd_dir"] / "aleph-tx-feeder.service").write_text("# legacy feeder\n")
             legacy_unit.write_text("# legacy unit marker\n", encoding="utf-8")
+            unrelated_unit = p["systemd_dir"] / "aleph-tx-local.service"
+            unrelated_unit.write_text("# local service\n")
 
             mode_file = Path(tmp) / "mode.txt"
             mode_file.write_text("restart_fail_42", encoding="utf-8")
@@ -236,6 +242,9 @@ else:
             self.assertEqual((p["opt_root"] / "current").resolve(), legacy_dir.resolve())
             self.assertTrue((legacy_dir / "systemd" / "aleph-tx-monitor.service").is_file())
             self.assertIn("# legacy unit marker", legacy_unit.read_text(encoding="utf-8"))
+            self.assertFalse((legacy_dir / "systemd" / unrelated_unit.name).exists())
+            self.assertTrue(unrelated_unit.is_file())
+            self.assertFalse((p["systemd_dir"] / "aleph-tx-flywheel.timer").exists())
             self.assertTrue((p["opt_root"] / "releases" / "20261203-bbbbbbbbbbbb" / ".staging").exists())
 
     def test_stale_release_id_2xx_rolls_back_and_rollback_skips_staging(self) -> None:
@@ -245,6 +254,7 @@ else:
             good_dir = p["opt_root"] / "releases" / good_rel
             (good_dir / "systemd").mkdir(parents=True)
             (good_dir / "systemd" / "aleph-tx-monitor.service").write_text("# good\n", encoding="utf-8")
+            (good_dir / "systemd" / "aleph-tx-feeder.service").write_text("# feeder\n")
             (good_dir / ".verified").write_text(good_rel + "\n", encoding="utf-8")
             (good_dir / "release.json").write_text(json.dumps({"id": good_rel}) + "\n", encoding="utf-8")
             (p["opt_root"] / "current").symlink_to(good_dir)
@@ -374,6 +384,140 @@ else:
             )
             self.assertEqual(rb_explicit_ok.returncode, 0, msg=rb_explicit_ok.stderr)
             self.assertIn(f"target={good_dir}", rb_explicit_ok.stdout)
+
+    def _install(self, p, env, release, sha="b"):
+        return subprocess.run(
+            ["bash", str(p["repo"] / "deploy/oasis/install.sh"), release, sha * 64, "c" * 12],
+            env=env, capture_output=True, text=True, check=False,
+        )
+
+    def test_markerless_current_requires_matching_healthy_services_and_archive(self) -> None:
+        current_id, new_id = "20261203-bbbbbbbbbbbb", "20261204-ffffffffffff"
+        cases = (
+            "stale_release_id", "inactive_feeder", "partial_archive", "mismatched_unit", "staging",
+            "archived_current", "healthy_archive",
+        )
+        for mode in cases:
+            with self.subTest(mode=mode), exec_safe_tempdir() as tmp:
+                p = self._prepare_fixture(Path(tmp))
+                parent = "failed-releases" if mode == "archived_current" else "releases"
+                current = p["opt_root"] / parent / current_id
+                (current / "systemd").mkdir(parents=True)
+                (current / "release.json").write_text(json.dumps({"id": current_id}))
+                (p["opt_root"] / "current").symlink_to(current)
+                for unit in ("aleph-tx-feeder.service", "aleph-tx-monitor.service"):
+                    (current / "systemd" / unit).write_text("# previous\n")
+                    (p["systemd_dir"] / unit).write_text("# previous\n")
+                if mode == "partial_archive":
+                    (current / "systemd/aleph-tx-feeder.service").unlink()
+                if mode == "mismatched_unit":
+                    (current / "systemd/aleph-tx-monitor.service").write_text("# interrupted copy\n")
+                if mode == "staging":
+                    (current / ".staging").touch()
+                mode_file = Path(tmp) / "mode"
+                mode_file.write_text(mode)
+                proc = self._install(p, self._base_env(p, mode_file), new_id)
+                if mode == "healthy_archive":
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual((current / ".verified").read_text().strip(), current_id)
+                    self.assertEqual((p["opt_root"] / ".previous_verified_release").read_text().strip(), current_id)
+                    continue
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertFalse((current / ".verified").exists())
+                self.assertFalse((p["opt_root"] / ".previous_verified_release").exists())
+                self.assertEqual((p["opt_root"] / "current").resolve(), current)
+                self.assertFalse((p["opt_root"] / "releases" / new_id).exists())
+
+    def test_prepared_first_install_retry_and_active_release_identity(self) -> None:
+        with exec_safe_tempdir() as tmp:
+            p = self._prepare_fixture(Path(tmp))
+            mode_file = Path(tmp) / "mode"
+            mode_file.write_text("restart_fail_42")
+            env = self._base_env(p, mode_file)
+            release = "20261203-bbbbbbbbbbbb"
+            dest = p["opt_root"] / "releases" / release
+            self.assertNotEqual(self._install(p, env, release).returncode, 0)
+            self.assertEqual((dest / ".staging").read_text().strip(), release)
+            self.assertFalse((dest / ".verified").exists())
+            mode_file.write_text("ok")
+            self.assertNotEqual(self._install(p, env, release, sha="a").returncode, 0)
+            self.assertFalse((dest / ".verified").exists())
+            retry = self._install(p, env, release)
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertFalse((dest / ".staging").exists())
+            self.assertEqual((dest / ".verified").read_text().strip(), release)
+            self.assertEqual(self._install(p, env, release).returncode, 0)
+            mode_file.write_text("stale_release_id")
+            self.assertNotEqual(self._install(p, env, release).returncode, 0)
+
+    def test_inactive_failed_attempt_is_archived_and_retry_is_eligible(self) -> None:
+        with exec_safe_tempdir() as tmp:
+            p = self._prepare_fixture(Path(tmp))
+            mode_file = Path(tmp) / "mode"
+            mode_file.write_text("ok")
+            env = self._base_env(p, mode_file)
+            good, new = "20261202-aaaaaaaaaaaa", "20261203-bbbbbbbbbbbb"
+            self.assertEqual(self._install(p, env, good).returncode, 0)
+            mode_file.write_text("restart_fail_42")
+            self.assertNotEqual(self._install(p, env, new).returncode, 0)
+            self.assertEqual((p["opt_root"] / "current").resolve().name, good)
+            mode_file.write_text("ok")
+            self.assertNotEqual(self._install(p, env, new, sha="f").returncode, 0)
+            self.assertFalse((p["opt_root"] / "failed-releases").exists())
+            retry = self._install(p, env, new)
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            archived = list((p["opt_root"] / "failed-releases").glob(f"*/{new}/.staging"))
+            self.assertEqual(len(archived), 1)
+            self.assertEqual((p["opt_root"] / ".previous_verified_release").read_text().strip(), good)
+            rollback = subprocess.run(
+                ["bash", str(p["opt_root"] / "current/rollback.sh"), "--dry-run"],
+                env=env, text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(rollback.returncode, 0, rollback.stderr)
+            self.assertIn(f"/releases/{good}", rollback.stdout)
+
+    def test_failed_rollback_retries_same_target_and_preserves_previous_pointer(self) -> None:
+        with exec_safe_tempdir() as tmp:
+            p = self._prepare_fixture(Path(tmp))
+            mode_file = Path(tmp) / "mode"
+            mode_file.write_text("ok")
+            env = self._base_env(p, mode_file)
+            older, latest = "20261203-bbbbbbbbbbbb", "20261204-ffffffffffff"
+            for release in (older, latest):
+                proc = self._install(p, env, release)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+            rollback = ["bash", str(p["repo"] / "deploy/oasis/rollback.sh")]
+            mode_file.write_text("restart_fail_42")
+            failure = subprocess.run(rollback, env=env, capture_output=True, text=True, check=False)
+            self.assertNotEqual(failure.returncode, 0)
+            self.assertEqual((p["opt_root"] / "current").resolve().name, older)
+            self.assertTrue((p["opt_root"] / ".pending_rollback").is_file())
+            self.assertNotEqual(self._install(p, env, latest).returncode, 0)
+            mode_file.write_text("ok")
+            retry = subprocess.run(rollback, env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertEqual((p["opt_root"] / "current").resolve().name, older)
+            self.assertFalse((p["opt_root"] / ".pending_rollback").exists())
+            self.assertEqual((p["opt_root"] / ".previous_verified_release").read_text().strip(), latest)
+
+    def test_concurrent_release_lock_precedes_mutations(self) -> None:
+        import fcntl
+
+        with exec_safe_tempdir() as tmp:
+            p = self._prepare_fixture(Path(tmp))
+            mode_file = Path(tmp) / "mode"
+            mode_file.write_text("ok")
+            env = self._base_env(p, mode_file)
+            releases = p["opt_root"] / "releases"
+            lock = os.open(releases, os.O_RDONLY)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                proc = self._install(p, env, "20261204-ffffffffffff")
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("already in progress", proc.stderr)
+                self.assertEqual(list(releases.iterdir()), [])
+            finally:
+                os.close(lock)
 
     def test_fresh_install_packages_sealed_gateway_and_passes_stdlib_smoke(self) -> None:
         with exec_safe_tempdir() as tmp:

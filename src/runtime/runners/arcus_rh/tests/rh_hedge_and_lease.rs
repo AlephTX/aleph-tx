@@ -608,3 +608,67 @@ async fn rh_zero_fill_flag_blocks_opposite_side_new_hedge_and_advances_tx_time_o
     assert_eq!(prev_tx_b, Some(115));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn fresh_flat_account_without_matching_rh_order_keeps_signed_coi_and_blocks_retry() {
+    let clock = SystemClock;
+    let dir = test_dir("rh_history_missing");
+    let mut cfg = base_live_test_cfg(&dir, &dir.join("book"));
+    cfg.hedge_delay_ms = 20;
+    let srv = spawn_fake_venue(FakeVenueState {
+        rh_tx_time: 100,
+        advance_rh_tx_on_send: true,
+        omit_rh_order_history: true,
+        ..Default::default()
+    })
+    .await;
+    let api = HttpFakeVenueApi::new(srv.base_url.clone());
+    let mut journal = ExecutionJournal::open_and_check_restart(&cfg.journal_path).unwrap();
+    let mut engine = ArcusRhTurnoverEngine::new_live(cfg.clone()).unwrap();
+    engine
+        .on_passive_fill(1_000, OrderSide::Buy, None, 1.0, 100.0)
+        .unwrap();
+    let (a, r) = due_books(1_500);
+    let dispatch = engine.on_book(1_500, a, r).unwrap().hedge_dispatch.unwrap();
+    let mut budget = LighterStandardBudget::default();
+    let opts = CanaryLoopOptions {
+        hedge_verify_initial_delay_ms: Some(0),
+        hedge_verify_max_attempts: 1,
+        ..Default::default()
+    };
+    let mut hctx = HedgeVerifyCtx {
+        api: &api,
+        cfg: &cfg,
+        rh_budget: &mut budget,
+        engine: &mut engine,
+        journal: &mut journal,
+        gateway: None::<&LiveVenueGateway<SystemClock>>,
+        opts: &opts,
+    };
+    let mut hstate = HedgeVerifyState {
+        prev_rh_pos: &mut 0.0,
+        prev_rh_tx_time: &mut Some(100),
+        rh_unverified_zero_fill_pending: &mut false,
+        rh_zero_fill_recheck_at_ms: &mut None,
+    };
+    let err = verify_rh_hedge_fill(
+        &mut hctx,
+        HedgeOrderSpec {
+            dispatch,
+            qty: 1.0,
+            px: 100.0,
+            intent_id: "missing-rh".to_owned(),
+        },
+        &mut hstate,
+        &clock,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("matching terminal order"));
+    assert!(journal.is_unresolved("missing-rh"));
+    assert_eq!(engine.metrics().orphan_retries, 0);
+    let raw = fs::read_to_string(&cfg.journal_path).unwrap();
+    assert!(raw.contains("signed_pre_send"));
+    assert!(!raw.contains("intent_terminal"));
+    let _ = fs::remove_dir_all(dir);
+}

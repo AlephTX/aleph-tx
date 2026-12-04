@@ -35,7 +35,7 @@ from dead_hypothesis_gate import (  # noqa: E402
     assert_hypothesis_allowed,
 )
 from quant_breaker_suite import BreakerThresholds, run_breaker_suite  # noqa: E402
-from quant_tearsheet import generate_tearsheet, write_tearsheet  # noqa: E402
+from quant_tearsheet import generate_tearsheet, resolve_track_badge, write_tearsheet  # noqa: E402
 
 GATE_BLOCKED_EXIT = 2
 PORTFOLIO_REPLAY_SUBCOMMAND = "basis-portfolio-replay"
@@ -242,6 +242,7 @@ def run_research_pipeline(
             suite=suite,
             split_role=split_role,
             thresholds=cfg,
+            track=resolve_track_badge(payload, track)["track_id"],
         )
     except ValueError as exc:
         raise RunnerGateBlockedError(str(exc)) from exc
@@ -276,27 +277,38 @@ def run_research_pipeline(
     tearsheet_html = out_path / "tearsheet.html"
     input_sha256 = _sha256_file(in_path)
     tearsheet["input_sha256"] = input_sha256
-    write_tearsheet(tearsheet, output_json=tearsheet_json, output_html=tearsheet_html)
 
     # Stage 5: Provenance manifest + optional append-only inventory record
     observed_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     verdict = str(breaker_report["verdict"])
     cov_flag = tearsheet.get("coverage_sufficient_10h")
-    coverage_ok = (cov_flag is True) if cfg.strict else (cov_flag is not False)
-    if verdict == "BREAKER_KILLED":
+    coverage_ok = cov_flag is True
+    terminal_ok = tearsheet["coverage_evidence"]["terminal_confirmed_all_windows"]
+    capacity = breaker_report.get("capacity_evidence")
+    if capacity and capacity["execution_feasible"] is False:
+        recommended_status = "REJECTED_EXECUTION_CAPACITY"
+    elif verdict == "BREAKER_KILLED":
         if _is_missing_evidence_only_kill(breaker_report):
             recommended_status = "INCOMPLETE_EVIDENCE"
         elif _is_coverage_only_kill(breaker_report):
             recommended_status = "REJECTED_INCOMPLETE_COVERAGE"
         else:
             recommended_status = "DEAD"
-    elif not coverage_ok:
+    elif not coverage_ok or breaker_report["summary"]["funding_evidence_complete"] is False:
         recommended_status = "REJECTED_INCOMPLETE_COVERAGE"
+    elif (not terminal_ok or breaker_report["not_evaluated_attacks"]
+          or (capacity and capacity["execution_feasible"] is None)):
+        recommended_status = "INCOMPLETE_EVIDENCE"
     else:
         recommended_status = "CANDIDATE"
     formatted_reason = _format_kill_reason(breaker_report)
-    if recommended_status in ("DEAD", "INCOMPLETE_EVIDENCE"):
-        kill_reason = formatted_reason
+    if recommended_status == "REJECTED_EXECUTION_CAPACITY":
+        kill_reason = "infeasible_execution_capacity"
+    elif recommended_status in ("DEAD", "INCOMPLETE_EVIDENCE"):
+        kill_reason = formatted_reason or (
+            "missing_terminal_evidence" if not terminal_ok
+            else "missing_breaker_or_execution_evidence"
+        )
     elif recommended_status == "REJECTED_INCOMPLETE_COVERAGE":
         if not coverage_ok:
             kill_reason = (
@@ -308,6 +320,10 @@ def run_research_pipeline(
             kill_reason = formatted_reason or "unverified_funding_settlement_slots"
     else:
         kill_reason = ""
+    tearsheet["recommended_status"] = recommended_status
+    tearsheet["kill_reason"] = kill_reason
+    tearsheet["capacity_evidence"] = capacity
+    write_tearsheet(tearsheet, output_json=tearsheet_json, output_html=tearsheet_html)
     evidence_sha256 = _sha256_file(tearsheet_json)
     m_cum_env = _parse_positive_int_env("ALEPH_MCUM_TRIALS", env=env)
     ts_summary = tearsheet.get("summary") or {}
@@ -328,6 +344,7 @@ def run_research_pipeline(
         "dead_gate": gate_decision,
         "breaker_verdict": verdict,
         "recommended_status": recommended_status,
+        "capacity_evidence": capacity,
         "kill_reason": kill_reason,
         "input_sha256": input_sha256,
         "evidence_sha256": evidence_sha256,

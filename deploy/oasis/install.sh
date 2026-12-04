@@ -27,6 +27,39 @@ run_priv() {
   fi
 }
 
+source "$script_dir/release-state.sh"
+
+rollback_on_failure() {
+  local reason=$1
+  printf 'Health verification failed after switching to %s: %s\n' "$release" "$reason" >&2
+  if [[ -n "$prev_name" ]] && is_verified_release "$prev_name"; then
+    printf 'Auto-rolling back to %s...\n' "$(basename "$prev_release")" >&2
+    bash "$script_dir/rollback.sh" "$prev_name" || printf 'Automatic rollback failed.\n' >&2
+  else
+    printf 'No rollback-capable previous release found (prev_release=%s).\n' "${prev_release:-none}" >&2
+  fi
+  exit 1
+}
+
+activate_release() {
+  if [[ -n "$prev_name" ]]; then
+    write_release_marker "$root/.previous_verified_release" "$prev_name"
+  fi
+  run_priv ln -sfn "$dest" "$root/.current-$release"
+  run_priv mv -Tf "$root/.current-$release" "$root/current"
+  restore_unit_archive "$dest" "$prev_release" || rollback_on_failure "install systemd units"
+  run_priv systemctl daemon-reload || rollback_on_failure "systemctl daemon-reload exited $?"
+  run_priv systemctl enable aleph-tx-feeder.service aleph-tx-monitor.service ||
+    rollback_on_failure "systemctl enable exited $?"
+  # Capture streams, flywheel timers and live trading units are never restarted here.
+  run_priv systemctl restart aleph-tx-feeder.service aleph-tx-monitor.service ||
+    rollback_on_failure "systemctl restart exited $?"
+  check_active_release "$release" || rollback_on_failure "active services or release identity"
+  write_release_marker "$dest/.verified" "$release"
+  run_priv rm -f "$dest/.staging"
+  printf 'Verified release %s.\n' "$release"
+}
+
 # The SPA is built off-host (make dashboard-build) so the VM needs no Node toolchain.
 if [[ ! -f dashboard/dist/index.html ]]; then
   printf 'Missing dashboard/dist; run make dashboard-build before snapshotting.\n' >&2
@@ -44,8 +77,103 @@ if [[ "${ALEPH_SKIP_USERADD:-0}" != "1" ]]; then
 fi
 
 run_priv install -d -m 0755 "$root/releases" "$etc_dir" "$prereg_dir"
-run_priv mkdir -m 0755 "$dest"
-run_priv touch "$dest/.staging"
+lock_release_tree
+if [[ -f "$root/.pending_rollback" ]]; then
+  printf 'Complete the pending rollback before installing a release.\n' >&2
+  exit 1
+fi
+prev_release=""
+prev_name=""
+if [[ -e "$root/current" || -L "$root/current" ]]; then
+  releases_dir=$(readlink -f "$root/releases")
+  prev_release=$(readlink -f "$root/current")
+  prev_name=$(basename "$prev_release")
+  if [[ ! -L "$root/current" || ! "$prev_name" =~ ^[0-9]{8}-[a-z0-9]{12}$ ||
+        ! -d "$prev_release" || "$prev_release" != "$releases_dir/$prev_name" ||
+        -L "$root/releases/$prev_name" || $(release_manifest_id "$prev_release") != "$prev_name" ]]; then
+    printf 'Invalid current release or manifest.\n' >&2
+    exit 1
+  fi
+  if [[ "$prev_name" == "$release" ]]; then
+    if ! matches_snapshot "$dest" "$release" "$source_sha" "$commit"; then
+      printf 'Release ID already in use for different source metadata.\n' >&2
+      exit 1
+    fi
+    if [[ -f "$dest/.staging" && $(cat "$dest/.staging") == "$release" ]] && has_unit_archive "$dest"; then
+      # Only a snapshot that completed its offline checks can resume an interrupted activation.
+      prev_name=""
+      prev_release=""
+      if [[ -f "$root/.previous_verified_release" ]]; then
+        recorded=$(cat "$root/.previous_verified_release")
+        if [[ "$recorded" != "$release" ]] && is_verified_release "$recorded"; then
+          prev_name=$recorded
+          prev_release="$root/releases/$recorded"
+        fi
+      fi
+      activate_release
+      exit 0
+    fi
+    if is_verified_release "$release"; then
+      check_active_release "$release"
+      printf 'Verified current release %s.\n' "$release"
+      exit 0
+    fi
+  fi
+  if [[ -e "$prev_release/.staging" ]]; then
+    printf 'Current release is still staging. Restore a verified release before retrying.\n' >&2
+    exit 1
+  fi
+  if [[ ! -e "$prev_release/.verified" ]]; then
+    # Markerless historical releases need fresh process and release-identity evidence.
+    check_active_release "$prev_name"
+    if [[ ! -e "$prev_release/systemd" ]]; then
+      archive=$(run_priv mktemp -d "$prev_release/.systemd.XXXXXXXX")
+      for unit in "${managed_units[@]}"; do
+        if [[ -f "$systemd_dir/$unit" ]]; then
+          run_priv install -m 0644 "$systemd_dir/$unit" "$archive/"
+        fi
+      done
+      run_priv chmod 0755 "$archive"
+      [[ -s "$archive/aleph-tx-feeder.service" && -s "$archive/aleph-tx-monitor.service" ]] ||
+        { printf 'Incomplete legacy unit archive.\n' >&2; exit 1; }
+      run_priv mv "$archive" "$prev_release/systemd"
+    fi
+    has_unit_archive "$prev_release" || { printf 'Incomplete legacy unit archive.\n' >&2; exit 1; }
+    for unit in "${managed_units[@]}"; do
+      if [[ -e "$systemd_dir/$unit" || -e "$prev_release/systemd/$unit" ]]; then
+        cmp -s "$systemd_dir/$unit" "$prev_release/systemd/$unit" ||
+          { printf 'Legacy unit archive differs from installed %s.\n' "$unit" >&2; exit 1; }
+      fi
+    done
+    write_release_marker "$prev_release/.verified" "$prev_name"
+  fi
+  is_verified_release "$prev_name" || { printf 'Current release is unverified.\n' >&2; exit 1; }
+  if [[ "$prev_name" == "$release" ]]; then
+    printf 'Verified current release %s.\n' "$release"
+    exit 0
+  fi
+fi
+
+if [[ -e "$dest" || -L "$dest" ]]; then
+  if [[ ! -d "$dest" || -L "$dest" || ! -e "$dest/.staging" ]]; then
+    printf 'Release ID already in use: %s\n' "$release" >&2
+    exit 1
+  fi
+  if [[ -e "$dest/release.json" ]] && ! matches_snapshot "$dest" "$release" "$source_sha" "$commit"; then
+    printf 'Failed attempt for this release ID has different source metadata.\n' >&2
+    exit 1
+  fi
+  # Preserve the inactive failed attempt outside rollback discovery.
+  run_priv install -d -m 0755 "$root/failed-releases"
+  failed=$(run_priv mktemp -d "$root/failed-releases/$release.XXXXXXXX")
+  run_priv mv "$dest" "$failed/"
+fi
+stage=$(run_priv mktemp -d "$root/releases/.stage-$release.XXXXXXXX")
+run_priv touch "$stage/.staging"
+printf '{"id":"%s","source_sha256":"%s","base_commit":"%s"}\n' "$release" "$source_sha" "$commit" |
+  run_priv tee "$stage/release.json" >/dev/null
+run_priv chmod 0755 "$stage"
+run_priv mv "$stage" "$dest"
 run_priv install -d -m 0755 "$dest/bin" "$dest/lib" "$dest/dashboard" "$dest/examples" "$dest/scripts" "$dest/systemd"
 
 release_bins=(arcus_xyz_basis entropy_lighter_basis arcus_rh_turnover cross_venue lighter_inventory_mm)
@@ -61,14 +189,15 @@ run_priv install -m 0644 src/native/lighter-signer-linux-amd64.so "$dest/lib/"
 run_priv install -m 0644 examples/{crypto_funding_paper,equity_basis_paper}.json "$dest/examples/"
 run_priv install -m 0644 deploy/oasis/{monitor,telemetry_store,alerts,sync_monitor_env}.py "$dest/"
 run_priv install -m 0755 deploy/oasis/rollback.sh "$dest/rollback.sh"
+run_priv install -m 0644 deploy/oasis/release-state.sh "$dest/"
 run_priv install -m 0755 \
   scripts/{capture_timing,archive_public_capture,inventory_public_sources,quant_lakehouse,flywheel_sync,live_attribution,perp_rolling_runner,run_oos_validation_gate,ant_rth_replay,rth_ant_prereg_tool,onboard_exchange_env,verify_venue_readiness,aleph_sealed_eval_gateway,dead_hypothesis_gate}.py \
   "$dest/scripts/"
-run_priv install -m 0644 deploy/oasis/*.service deploy/oasis/*.timer "$dest/systemd/"
+for unit in "${managed_units[@]}"; do
+  run_priv install -m 0644 "deploy/oasis/$unit" "$dest/systemd/"
+done
 run_priv cp -R --no-preserve=ownership dashboard/dist/. "$dest/dashboard/"
 run_priv chmod -R u=rwX,go=rX "$dest/dashboard"
-printf '{"id":"%s","source_sha256":"%s","base_commit":"%s"}\n' "$release" "$source_sha" "$commit" |
-  run_priv tee "$dest/release.json" >/dev/null
 
 if [[ "${ALEPH_VERIFY_PORTABLE_RPATH:-1}" == "1" || "${ALEPH_PORTABLE_RELEASE:-0}" == "1" ]]; then
   if command -v readelf >/dev/null 2>&1; then
@@ -92,36 +221,9 @@ fi
 # A dry replay checks the deployed executable and native loader before switching releases.
 LD_LIBRARY_PATH="$dest/lib" "$dest/bin/cross_venue" perp-replay "$dest/examples/crypto_funding_paper.json" >/dev/null
 
-# Preserve legacy previous-release systemd units before overwriting $systemd_dir.
-prev_release=""
-if [[ -L "$root/current" ]]; then
-  prev_release=$(readlink -f "$root/current" || true)
-  if [[ -n "$prev_release" && -d "$prev_release" && ! -d "$prev_release/systemd" ]]; then
-    shopt -s nullglob
-    legacy_units=("$systemd_dir/"aleph-tx-*.service "$systemd_dir/"aleph-tx-*.timer "$systemd_dir/"aleph-perp-capture-*.service)
-    shopt -u nullglob
-    if [[ "${#legacy_units[@]}" -gt 0 ]]; then
-      run_priv install -d -m 0755 "$prev_release/systemd"
-      run_priv install -m 0644 "${legacy_units[@]}" "$prev_release/systemd/"
-    fi
-  fi
-  if [[ -n "$prev_release" && -d "$prev_release/systemd" && ! -e "$prev_release/.staging" && ! -f "$prev_release/.verified" ]]; then
-    printf '%s\n' "$(basename "$prev_release")" | run_priv tee "$prev_release/.verified.tmp" >/dev/null
-    run_priv mv -f "$prev_release/.verified.tmp" "$prev_release/.verified"
-  fi
-fi
-
 if [[ ! -e "$etc_dir/feeder.toml" ]]; then
   run_priv install -m 0644 deploy/oasis/feeder.toml "$etc_dir/feeder.toml"
 fi
-for unit in feeder monitor live arcus-xyz flywheel; do
-  run_priv install -m 0644 "deploy/oasis/aleph-tx-$unit.service" "$systemd_dir/"
-done
-run_priv install -m 0644 deploy/oasis/aleph-tx-alert@.service "$systemd_dir/"
-run_priv install -m 0644 deploy/oasis/aleph-tx-flywheel.timer "$systemd_dir/"
-for stream in crypto rwa bulk; do
-  run_priv install -m 0644 "deploy/oasis/aleph-perp-capture-$stream.service" "$systemd_dir/"
-done
 run_priv install -d -m 0755 "$tmpfiles_dir" "$polkit_dir"
 run_priv install -m 0644 deploy/oasis/aleph-tx-telemetry.conf "$tmpfiles_dir/aleph-tx-telemetry.conf"
 run_priv systemd-tmpfiles --create "$tmpfiles_dir/aleph-tx-telemetry.conf"
@@ -138,75 +240,5 @@ if ! run_priv grep -q '^ALEPH_MONITOR_CONTROL_TOKEN=' "$etc_dir/monitor.env" 2>/
 fi
 run_priv chmod 0600 "$etc_dir/monitor.env"
 
-rollback_on_failure() {
-  local reason=$1
-  printf 'Health verification failed after switching to %s: %s\n' "$release" "$reason" >&2
-  if [[ -n "$prev_release" && -d "$prev_release/systemd" ]]; then
-    printf 'Auto-rolling back to %s...\n' "$(basename "$prev_release")" >&2
-    bash "$script_dir/rollback.sh" "$(basename "$prev_release")" || true
-  else
-    printf 'No rollback-capable previous release found (prev_release=%s).\n' "${prev_release:-none}" >&2
-  fi
-  exit 1
-}
-
-run_priv ln -s "$dest" "$root/.current-$release"
-run_priv mv -Tf "$root/.current-$release" "$root/current"
-
-set +e
-run_priv systemctl daemon-reload
-reload_rc=$?
-if [[ "$reload_rc" -ne 0 ]]; then
-  set -e
-  rollback_on_failure "systemctl daemon-reload exited $reload_rc"
-fi
-
-run_priv systemctl enable aleph-tx-feeder.service aleph-tx-monitor.service
-enable_rc=$?
-if [[ "$enable_rc" -ne 0 ]]; then
-  set -e
-  rollback_on_failure "systemctl enable exited $enable_rc"
-fi
-
-# Never restart aleph-perp-capture-* or aleph-tx-flywheel.timer during deploy.
-run_priv systemctl restart aleph-tx-feeder.service aleph-tx-monitor.service
-restart_rc=$?
-if [[ "$restart_rc" -ne 0 ]]; then
-  set -e
-  rollback_on_failure "systemctl restart exited $restart_rc"
-fi
-
-for unit in aleph-tx-feeder.service aleph-tx-monitor.service; do
-  if ! run_priv systemctl is-active --quiet "$unit"; then
-    set -e
-    rollback_on_failure "$unit is not active after restart"
-  fi
-done
-
-status_json=$(curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 --max-time 4 "$status_url")
-curl_rc=$?
-set -e
-if [[ "$curl_rc" -ne 0 ]]; then
-  rollback_on_failure "curl $status_url exited $curl_rc"
-fi
-
-if ! observed_id=$("$python_bin" -c 'import json, sys; d = json.load(sys.stdin); r = d.get("release") or {}; print(r.get("id") or "")' <<< "$status_json" 2>/dev/null); then
-  rollback_on_failure "malformed JSON from $status_url"
-fi
-if [[ "$observed_id" != "$release" ]]; then
-  rollback_on_failure "stale status release.id=${observed_id:-empty} expected=$release"
-fi
-
-run_priv rm -f "$dest/.staging"
-printf '%s\n' "$release" | run_priv tee "$dest/.verified.tmp" >/dev/null
-run_priv mv -f "$dest/.verified.tmp" "$dest/.verified"
-if [[ -n "$prev_release" && "$prev_release" != "$dest" ]]; then
-  printf '%s\n' "$(basename "$prev_release")" | run_priv tee "$root/.previous_verified_release.tmp" >/dev/null
-  run_priv mv -f "$root/.previous_verified_release.tmp" "$root/.previous_verified_release"
-fi
-
-if command -v jq >/dev/null 2>&1; then
-  printf '%s\n' "$status_json" | jq .
-else
-  printf '%s\n' "$status_json"
-fi
+write_release_marker "$dest/.staging" "$release"
+activate_release

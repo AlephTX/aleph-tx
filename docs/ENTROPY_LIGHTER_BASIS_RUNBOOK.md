@@ -34,13 +34,16 @@ When running multiple single-symbol `entropy_lighter_basis` processes on the sam
    - Every non-`reduce_only` `DispatchLeg1` calls `try_reserve_entry` for worst-case paired notional (`2 * qty * px`) before order dispatch; reduce-only exits bypass the entry gate.
    - Fails closed across process crashes until a restarting process passes clean on-exchange zero-position preflight and resets its slot via `sync_slot_gross`.
 
+Implementation shortfall reports retain the first-leg fill, the cumulative hedge and unwind quantities, and their quantity-weighted prices across retries. A missing price on any component keeps that aggregate price unknown. The reports use configured fee rates. For fills, `fee_source = "configured_rate"` identifies the estimate and `fee_unknown = true` indicates that the venue-paid amount is unknown. The runner does not reconcile funding cash flows and records `funding_reconciled = false`.
+
 ## 4. Emergency Kill Switch, Cancel Semantics & Restart Barrier
 
 - **Kill Switch (`kill_switch_path`, e.g. `state/KILL_SWITCH`)**:
-  - Creating the kill-switch file halts new entries, cancels resting Lighter orders, disarms Hyperliquid's dead-man's switch, and attempts reduce-only IOC flatten for any non-zero position on either leg.
+  - Creating the kill-switch file halts entries, cancels owned venue orders, and attempts a reduce-only IOC flatten for tradable residual inventory.
   - The kill-switch path **never** writes `CleanShutdown` and always exits non-zero so `ShutdownUnverified` is appended to `ExecutionJournal`, preventing unattended restarts until manually reconciled.
 - **SIGTERM Shutdown**:
-  - Runs the same cancel/flatten verification (`shutdown_flatten_if_needed`) and writes `CleanShutdown` **only** when both legs are confirmed flat (`|inv| <= 1e-4`), `unresolved_active_orders == 0`, and zero cancel/flatten errors occurred. Otherwise it appends `ShutdownUnverified` and fails closed.
+  - Runs the same cancel/flatten verification (`shutdown_flatten_if_needed`) and writes `CleanShutdown` **only** when both legs are confirmed flat (`|inv| <= min(lot_size / 2, 1e-4)` on each venue), `unresolved_active_orders == 0`, and zero cancel/flatten errors occurred. Otherwise it appends `ShutdownUnverified` and fails closed.
 - **Venue Cancel Semantics**:
-  - Hyperliquid legs in `entropy_lighter_basis` submit IOC orders only and never arm `schedule_cancel(Some(..))`. Calling `hl_trading.schedule_cancel(None)` disarms any prior HL dead-man's timer rather than cancelling resting orders.
-  - Lighter Core calls `lighter_trading.cancel_all()` to clear any resting orders.
+  - Hyperliquid shutdown cancels the exact CLOIDs of locally tracked orders, including uncertain ALO submissions absent from the first open-order snapshot. Resting orders discovered on the venue must match the market and an outstanding local identity. The account-wide dead-man timer remains under the control of the process that armed it.
+  - The runner starts from verified flat venues and maintains its own signed inventory from confirmed submissions and terminal reconciliation. A stale account refresh pauses new entries until freshness is restored. A fresh position that disagrees with local fills halts the runner. Shutdown uses a fresh venue snapshot, reduces at most the same-direction quantity attributable to this runner, and retains the restart barrier when unowned exposure or locally attributed residuals remain. A dedicated subaccount prevents other strategies from changing the net position during execution.
+  - Lighter shutdown cancels order indices matched by account, market and the client order index recorded for the local reservation. Other active orders in this market prevent clean shutdown. A journal intent without terminal evidence also blocks restart.

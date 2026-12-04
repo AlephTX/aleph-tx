@@ -136,6 +136,7 @@ pub struct TrackedOrder {
     pub reduce_only: bool,
     /// Submission outcome is unknown; absence from open orders cannot release risk.
     pub submission_uncertain: bool,
+    rest_terminal: bool,
     position_generation: u64,
 }
 
@@ -151,14 +152,6 @@ impl TrackedOrder {
             return 0.0;
         }
         self.side.sign() * self.remaining_size()
-    }
-
-    pub fn average_fill_price(&self) -> Option<f64> {
-        if self.filled_size < 1e-12 {
-            return None;
-        }
-        let total_value: f64 = self.fills.iter().map(|(_, sz, px)| sz * px).sum();
-        Some(total_value / self.filled_size)
     }
 }
 
@@ -320,16 +313,6 @@ impl OrderTracker {
 
     pub(crate) fn has_late_fills(&self) -> bool {
         !self.state.read().late_fill_orders.is_empty()
-    }
-
-    pub(crate) fn recovery_cois(&self) -> BTreeSet<i64> {
-        let state = self.state.read();
-        state
-            .active_orders
-            .keys()
-            .chain(state.late_fill_orders.iter())
-            .copied()
-            .collect()
     }
 
     fn commit_cleanup(
@@ -631,6 +614,7 @@ impl OrderTracker {
             fills: Vec::new(),
             reduce_only,
             submission_uncertain: false,
+            rest_terminal: false,
             position_generation: state.position_generation,
         };
 
@@ -1124,6 +1108,7 @@ impl OrderTracker {
                     fills: Vec::new(),
                     reduce_only: false,
                     submission_uncertain: false,
+                    rest_terminal: false,
                     position_generation: 0,
                 };
                 state
@@ -1199,12 +1184,24 @@ impl OrderTracker {
             self.require_reconciliation();
             return Ok(());
         }
+        let rest_covered = existing.is_some_and(|order| order.rest_terminal);
         if let Some(order) = existing {
-            anyhow::ensure!(
-                order.filled_size + event.fill_size <= order.original_size + FILL_COMPLETION_EPS,
-                "fill exceeds original order size for {}",
-                cid
-            );
+            if rest_covered {
+                if order.observed_fill_qty() + event.fill_size
+                    > order.filled_size + FILL_COMPLETION_EPS
+                {
+                    state.late_fill_orders.insert(cid);
+                    self.require_reconciliation();
+                    return Ok(());
+                }
+            } else {
+                anyhow::ensure!(
+                    order.filled_size + event.fill_size
+                        <= order.original_size + FILL_COMPLETION_EPS,
+                    "fill exceeds original order size for {}",
+                    cid
+                );
+            }
         }
         let side = existing
             .map(|order| order.side)
@@ -1217,7 +1214,8 @@ impl OrderTracker {
             (side == OrderSide::Sell) == (event.is_ask == 1),
             "fill side mismatch"
         );
-        let position_delta = side.sign() * event.fill_size * POS_SCALE;
+        let new_fill_qty = if rest_covered { 0.0 } else { event.fill_size };
+        let position_delta = side.sign() * new_fill_qty * POS_SCALE;
         let cash_delta =
             (-side.sign() * event.fill_price * event.fill_size - event.fee_paid) * POS_SCALE;
         anyhow::ensure!(
@@ -1275,7 +1273,7 @@ impl OrderTracker {
         } else if let Some(order) = state.completed_orders.get_mut(&cid) {
             // Late fills still change cash flow and fees, but cannot revive a
             // canceled order's pending exposure.
-            order.filled_size += event.fill_size;
+            order.filled_size += new_fill_qty;
             order.total_fee += event.fee_paid;
             order.last_update = now;
             order
@@ -1299,6 +1297,7 @@ impl OrderTracker {
                 fills: vec![(event.trade_id, event.fill_size, event.fill_price)],
                 reduce_only: false,
                 submission_uncertain: false,
+                rest_terminal: false,
                 position_generation: 0,
             };
             if event.remaining_size > FILL_COMPLETION_EPS {

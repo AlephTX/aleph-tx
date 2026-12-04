@@ -50,7 +50,7 @@ fn persisted_epoch_prevents_cid_collision_and_202_stays_unresolved() {
         })
         .unwrap();
 
-        j.write_clean_shutdown(JournalNs(13)).unwrap();
+        assert!(j.write_clean_shutdown(JournalNs(13)).is_err());
     }
     assert!(ExecutionJournal::check_clean_restart(&path).is_err());
 
@@ -67,6 +67,7 @@ fn persisted_epoch_prevents_cid_collision_and_202_stays_unresolved() {
             positions: None,
         })
         .unwrap();
+        j.write_clean_shutdown(JournalNs(15)).unwrap();
     }
 
     let mut j2 = ExecutionJournal::open_and_check_restart(&path).unwrap();

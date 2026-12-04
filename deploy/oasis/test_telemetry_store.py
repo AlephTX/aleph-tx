@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -889,7 +890,7 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
 
         hl_addr = "0x1111111111111111111111111111111111111111"
         arc_addr = "0x2222222222222222222222222222222222222222"
-        bulk_key = "FuueqefENiGEW6uMqZQgmwjzgpnb85EgUcZa5Em4PQh7"
+        bulk_key = "2" * 44
 
         accts = monitor.Accounts({
             "ALEPH_MONITOR_LIGHTER_INDEX": "42",
@@ -969,7 +970,7 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
                     f"LIGHTER_{priv_tag}=" + "ef" * 40,
                     "LIGHTER_RH_ACCOUNT_INDEX=88",
                     f"LIGHTER_RH_{priv_tag}=" + "12" * 40,
-                    "BULK_ACCOUNT_PUBKEY=FuueqefENiGEW6uMqZQgmwjzgpnb85EgUcZa5Em4PQh7",
+                    "BULK_ACCOUNT_PUBKEY=" + "2" * 44,
                     f"BULK_{priv_tag}=syntheticbase58token",
                     "OKX_API_SECRET=nevercopy",
                 ]) + "\n",
@@ -997,7 +998,7 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
             self.assertEqual(rendered.count("ALEPH_MONITOR_HL_XYZ_ADDRESS="), 1)
             self.assertIn("ALEPH_MONITOR_ARCUS_ADDRESS=0x2222222222222222222222222222222222222222", rendered)
             self.assertIn("ALEPH_MONITOR_ARCUS_INDEX=2", rendered)
-            self.assertIn("ALEPH_MONITOR_BULK_PUBKEY=FuueqefENiGEW6uMqZQgmwjzgpnb85EgUcZa5Em4PQh7", rendered)
+            self.assertIn("ALEPH_MONITOR_BULK_PUBKEY=" + "2" * 44, rendered)
             forbidden_items = (
                 "ab" * 8, "cd" * 8, "ef" * 8, "12" * 8,
                 "syntheticbase58token", "nevercopy", "PRIVATE", "SECRET",
@@ -1335,12 +1336,14 @@ class ExpandOnlyMigrationAndDeployTest(unittest.TestCase):
             (rel1 / ".verified").write_text("20261201-aaaaaaaaaaaa\n", encoding="utf-8")
             (rel2 / "systemd" / "aleph-tx-monitor.service").write_text("[Unit]\n", encoding="utf-8")
             (rel2 / ".verified").write_text("20261202-bbbbbbbbbbbb\n", encoding="utf-8")
+            (rel1 / "systemd" / "aleph-tx-feeder.service").write_text("[Unit]\n", encoding="utf-8")
+            (rel1 / "release.json").write_text(json.dumps({"id": rel1.name}), encoding="utf-8")
             (oasis_root / "current").symlink_to(rel2)
 
             rollback_script = Path(__file__).with_name("rollback.sh")
             dry_proc = subprocess.run(
                 ["bash", str(rollback_script), "--dry-run"],
-                env={**env, "ALEPH_ROOT": str(oasis_root)},
+                env={**env, "ALEPH_ROOT": str(oasis_root), "ALEPH_PYTHON_BIN": sys.executable},
                 capture_output=True,
                 text=True,
                 check=True,

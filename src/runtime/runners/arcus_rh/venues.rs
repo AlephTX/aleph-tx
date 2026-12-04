@@ -317,7 +317,18 @@ pub(crate) trait CanaryVenueApi: Send + Sync {
     async fn arcus_disarm_cancel_lease(&self) -> Result<()>;
     async fn rh_active_orders_count(&self) -> Result<usize>;
     async fn rh_position_and_equity(&self, include_equity: bool) -> Result<RhAccountSnap>;
-    async fn rh_place_ioc_hedge(&self, side: OrderSide, qty: f64, limit_price: f64) -> Result<()>;
+    async fn rh_place_ioc_hedge(
+        &self,
+        side: OrderSide,
+        qty: f64,
+        limit_price: f64,
+        on_signed: &mut (dyn FnMut(i64) -> Result<()> + Send),
+    ) -> Result<i64>;
+    async fn rh_terminal_order(
+        &self,
+        coi: i64,
+        market: i64,
+    ) -> Result<Option<crate::exchanges::lighter::trading::recovery::HistoricalOrder>>;
     fn rh_set_max_worst_case_position(&self, max_pos: f64);
 }
 
@@ -628,17 +639,49 @@ impl CanaryVenueApi for LiveVenueApi {
         })
     }
 
-    async fn rh_place_ioc_hedge(&self, side: OrderSide, qty: f64, limit_price: f64) -> Result<()> {
-        self.lighter_trading
-            .place_order(LighterOrderParams {
-                side: to_lighter_side(side),
-                size: qty,
-                price: limit_price,
-                order_type: LighterOrderType::Ioc,
-                reduce_only: false,
-            })
+    async fn rh_terminal_order(
+        &self,
+        coi: i64,
+        market: i64,
+    ) -> Result<Option<crate::exchanges::lighter::trading::recovery::HistoricalOrder>> {
+        use crate::exchanges::lighter::trading::recovery::{OrderState, order_state};
+        let records = self
+            .lighter_trading
+            .account_orders_by_client_ids(&[coi])
             .await?;
-        Ok(())
+        Ok(
+            match order_state(&records, coi, self.rh_account_idx, market)? {
+                OrderState::Terminal { order, .. } => Some(order.clone()),
+                _ => None,
+            },
+        )
+    }
+    async fn rh_place_ioc_hedge(
+        &self,
+        side: OrderSide,
+        qty: f64,
+        limit_price: f64,
+        on_signed: &mut (dyn FnMut(i64) -> Result<()> + Send),
+    ) -> Result<i64> {
+        use crate::exchanges::lighter::trading::pre_send::PlaceOrderPreSendError;
+        let result = self
+            .lighter_trading
+            .place_order_with_pre_send_hook(
+                LighterOrderParams {
+                    side: to_lighter_side(side),
+                    size: qty,
+                    price: limit_price,
+                    order_type: LighterOrderType::Ioc,
+                    reduce_only: false,
+                },
+                |id| on_signed(id.client_order_index),
+            )
+            .await
+            .map_err(|e| match e {
+                PlaceOrderPreSendError::PreSubmit(err)
+                | PlaceOrderPreSendError::PostSign { err, .. } => err,
+            })?;
+        Ok(result.client_order_index)
     }
 
     fn rh_set_max_worst_case_position(&self, max_pos: f64) {

@@ -49,31 +49,41 @@ run_priv() {
   fi
 }
 
+source "$script_dir/release-state.sh"
+if [[ ! -d "$root/releases" ]]; then
+  printf 'Releases directory not found: %s\n' "$root/releases" >&2
+  exit 1
+fi
+lock_release_tree
 current_name=""
+current_target=""
 if [[ -L "$root/current" ]]; then
-  current_target=$(readlink -f "$root/current" || true)
-  if [[ -n "$current_target" ]]; then
-    current_name=$(basename "$current_target")
+  resolved=$(readlink -f "$root/current" || true)
+  if [[ -n "$resolved" && -d "$resolved" && "$(dirname "$resolved")" == "$(readlink -f "$root/releases")" ]]; then
+    current_target=$resolved
+    current_name=$(basename "$resolved")
   fi
 fi
 
-is_verified_release() {
-  local name=$1
-  local cand="$root/releases/$name"
-  local verified_id=""
-  [[ -n "$name" && "$name" != */* && "$name" != "." && "$name" != ".." ]] || return 1
-  [[ -d "$cand" && ! -e "$cand/.staging" && -d "$cand/systemd" && -f "$cand/.verified" ]] || return 1
-  verified_id=$(head -n 1 "$cand/.verified" | tr -d '[:space:]')
-  [[ "$verified_id" == "$name" ]]
-}
+intent="$root/.pending_rollback"
+pending_target=""
+if [[ -f "$intent" ]]; then
+  {
+    IFS= read -r pending_target
+    IFS= read -r pending_from
+  } < "$intent"
+  if [[ -z "$release" || "$release" == "$pending_target" ]]; then
+    release=$pending_target
+    if [[ "$pending_from" =~ ^[0-9]{8}-[a-z0-9]{12}$ ]]; then
+      current_name=$pending_from
+      current_target="$root/releases/$pending_from"
+    fi
+  fi
+fi
 
 if [[ -z "$release" ]]; then
-  if [[ ! -d "$root/releases" ]]; then
-    printf 'Releases directory not found: %s\n' "$root/releases" >&2
-    exit 1
-  fi
   if [[ -f "$root/.previous_verified_release" ]]; then
-    recorded=$(head -n 1 "$root/.previous_verified_release" | tr -d '[:space:]')
+    recorded=$(cat "$root/.previous_verified_release")
     if [[ "$recorded" != "$current_name" ]] && is_verified_release "$recorded"; then
       release="$recorded"
     fi
@@ -109,13 +119,12 @@ if ! is_verified_release "$release"; then
   exit 1
 fi
 
-shopt -s nullglob
-unit_files=("$target/systemd/"*.service "$target/systemd/"*.timer)
-shopt -u nullglob
-if [[ "${#unit_files[@]}" -eq 0 ]]; then
-  printf 'No archived .service or .timer units found in %s/systemd\n' "$target" >&2
-  exit 1
-fi
+unit_count=0
+for unit in "${managed_units[@]}"; do
+  if [[ -f "$target/systemd/$unit" ]]; then
+    unit_count=$((unit_count+1))
+  fi
+done
 
 check_stopped_units() {
   if [[ -x "$script_dir/check-stopped-units.sh" || -f "$script_dir/check-stopped-units.sh" ]]; then
@@ -145,7 +154,7 @@ check_stopped_units
 
 if [[ "$dry_run" -eq 1 ]]; then
   printf '[dry-run] target=%s\n' "$target"
-  printf '[dry-run] restore %d unit file(s) from %s/systemd to %s\n' "${#unit_files[@]}" "$target" "$systemd_dir"
+  printf '[dry-run] restore %d unit file(s) from %s/systemd to %s\n' "$unit_count" "$target" "$systemd_dir"
   printf '[dry-run] switch symlink %s/current -> %s\n' "$root" "$target"
   printf '[dry-run] systemctl daemon-reload\n'
   printf '[dry-run] systemctl restart aleph-tx-feeder.service aleph-tx-monitor.service\n'
@@ -153,26 +162,19 @@ if [[ "$dry_run" -eq 1 ]]; then
   exit 0
 fi
 
-run_priv install -m 0644 "${unit_files[@]}" "$systemd_dir/"
-run_priv ln -s "$target" "$root/.current-rollback-$release"
+if [[ "$release" != "$pending_target" ]]; then
+  printf '%s\n%s\n' "$release" "$current_name" | run_priv tee "$intent.tmp" >/dev/null
+  run_priv mv -f "$intent.tmp" "$intent"
+fi
+restore_unit_archive "$target" "$current_target"
+run_priv ln -sfn "$target" "$root/.current-rollback-$release"
 run_priv mv -Tf "$root/.current-rollback-$release" "$root/current"
 run_priv systemctl daemon-reload
 # Never restart aleph-perp-capture-* or aleph-tx-flywheel.timer during rollback.
 run_priv systemctl restart aleph-tx-feeder.service aleph-tx-monitor.service
-for unit in aleph-tx-feeder.service aleph-tx-monitor.service; do
-  run_priv systemctl is-active --quiet "$unit"
-done
-
-status_json=$(curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 --max-time 4 "$status_url")
-if [[ -f "$target/release.json" ]] && command -v "$python_bin" >/dev/null 2>&1; then
-  observed_id=$("$python_bin" -c 'import json, sys; d = json.load(sys.stdin); r = d.get("release") or {}; print(r.get("id") or "")' <<< "$status_json")
-  if [[ "$observed_id" != "$release" ]]; then
-    printf 'Rollback verification failed: stale release.id=%s expected=%s\n' "${observed_id:-empty}" "$release" >&2
-    exit 1
-  fi
+check_active_release "$release"
+if [[ -n "$current_name" && "$current_name" != "$release" ]] && is_verified_release "$current_name"; then
+  write_release_marker "$root/.previous_verified_release" "$current_name"
 fi
-if command -v jq >/dev/null 2>&1; then
-  printf '%s\n' "$status_json" | jq .
-else
-  printf '%s\n' "$status_json"
-fi
+run_priv rm -f "$intent"
+printf 'Verified rollback to %s.\n' "$release"

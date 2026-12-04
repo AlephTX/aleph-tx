@@ -33,6 +33,8 @@ def _healthy_payload() -> dict[str, object]:
         "windows": [
             {
                 "window_id": f"W{i + 1:02d}",
+                "portfolio_unverified_settlement_slots": 0,
+                "terminal_drain_verified": True,
                 "net_cash_usd": 4.0 + (i % 3),
                 "traded_notional_usd": 20_000.0,
                 "max_drawdown_usd": 5.0,
@@ -61,6 +63,84 @@ def _exec_safe_tempdir() -> TemporaryDirectory[str]:
 
 
 class QuantResearchRunnerTest(unittest.TestCase):
+    def test_capacity_and_coverage_control_candidate_status(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inp = root / "fixture.json"
+            payload = _healthy_payload()
+            payload["track"] = "track03"
+            windows = payload["windows"]
+            assert isinstance(windows, list)
+            for idx, win in enumerate(windows):
+                win.update({
+                    "eval_start_ms": idx * 36_000_000, "eval_end_ms": (idx + 1) * 36_000_000, "max_gap_ms": 100,
+                    "capacity": {
+                        "quota_feasible": True, "peak_1m_budget_weight": 39, "budget_max_weight_per_window": 40,
+                        "budget_overflow_dispatches": 0,
+                        "orders_before_declared_start": 0, "fills_before_declared_start": 0,
+                        "qualified_maker_volume_usd": None, "unverified_maker_volume_usd": 15000,
+                    },
+                })
+
+            def evaluate() -> dict:
+                inp.write_text(json.dumps(payload), encoding="utf-8")
+                return run_research_pipeline(
+                    family="synthetic_capacity", input_path=inp, out_dir=root / "out",
+                    inventory_path=root / "inventory", bootstrap_n=16, env={},
+                )
+
+            qualified = evaluate()
+            self.assertEqual(qualified["recommended_status"], "CANDIDATE")
+            for win in windows:
+                win.pop("portfolio_unverified_settlement_slots")
+            self.assertEqual(evaluate()["recommended_status"], "CANDIDATE")
+            report = json.loads((root / "out" / "breaker_report.json").read_text())
+            self.assertIsNone(report["summary"]["funding_evidence_complete"])
+            self.assertIsNone(qualified["capacity_evidence"]["qualified_maker_volume_usd"])
+            self.assertEqual(qualified["capacity_evidence"]["unverified_maker_volume_usd"], 90000)
+            del windows[0]["terminal_drain_verified"]
+            self.assertEqual(evaluate()["kill_reason"], "missing_terminal_evidence")
+            windows[0]["terminal_drain_verified"] = True
+            # An aggregate summary cannot override a known infeasible window.
+            payload["capacity_summary"] = {"quota_feasible_all_windows": True}
+            cap = windows[0]["capacity"]
+            cap["peak_1m_budget_weight"] = 55
+            self.assertEqual(evaluate()["recommended_status"], "REJECTED_EXECUTION_CAPACITY")
+            sheet = json.loads((root / "out" / "tearsheet.json").read_text(encoding="utf-8"))
+            self.assertEqual(sheet["recommended_status"], "REJECTED_EXECUTION_CAPACITY")
+            cap["budget_window_ms"] = 10000
+            self.assertEqual(evaluate()["recommended_status"], "CANDIDATE")
+            windows[0]["terminal_state_flat"] = False
+            self.assertEqual(evaluate()["recommended_status"], "REJECTED_INCOMPLETE_COVERAGE")
+            windows[0]["terminal_state_flat"] = True
+            cap["peak_1m_budget_weight"] = 39
+            cap["portfolio_cap_usd"] = 400
+            self.assertEqual(evaluate()["recommended_status"], "INCOMPLETE_EVIDENCE")
+            for win in windows[1:]:
+                win["capacity"].update(portfolio_cap_usd=400, peak_admitted_entry_exposure_usd=395)
+            self.assertEqual(evaluate()["recommended_status"], "INCOMPLETE_EVIDENCE")
+            cap["peak_admitted_entry_exposure_usd"] = 401
+            self.assertEqual(evaluate()["recommended_status"], "REJECTED_EXECUTION_CAPACITY")
+            cap["peak_admitted_entry_exposure_usd"] = 400
+            cap["peak_portfolio_worst_case_exposure_usd"] = 401
+            self.assertEqual(evaluate()["recommended_status"], "CANDIDATE")
+            cap["fills_before_declared_start"] = 1
+            self.assertEqual(evaluate()["recommended_status"], "REJECTED_EXECUTION_CAPACITY")
+            cap["fills_before_declared_start"] = 0
+            cap["quota_feasible"] = None
+            self.assertEqual(evaluate()["recommended_status"], "INCOMPLETE_EVIDENCE")
+            cap["quota_feasible"] = True
+            windows[0]["funding_attribution"] = {"unverified_settlement_slots": 1}
+            unverified_slots = evaluate()
+            self.assertEqual(unverified_slots["recommended_status"], "REJECTED_INCOMPLETE_COVERAGE")
+            self.assertIn("unverified_funding_settlement_slots", unverified_slots["kill_reason"])
+            windows[0].pop("funding_attribution")
+            windows[0].pop("eval_end_ms")
+            self.assertEqual(evaluate()["recommended_status"], "REJECTED_INCOMPLETE_COVERAGE")
+            html = (root / "out" / "tearsheet.html").read_text(encoding="utf-8")
+            self.assertIn("unverified_duration_window", html)
+            self.assertIn("REJECTED_INCOMPLETE_COVERAGE", html)
+
     def test_blocks_sealed_w41_path_unless_override_set(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

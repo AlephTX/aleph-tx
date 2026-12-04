@@ -25,6 +25,7 @@ pub(super) struct HttpFakeVenueApi<C: Clock = SystemClock> {
     pub(super) arc_signer: ArcusSigner,
     pub(super) market_id: u16,
     pub(super) clock: C,
+    next_coi: std::sync::atomic::AtomicI64,
 }
 
 impl HttpFakeVenueApi<SystemClock> {
@@ -43,6 +44,7 @@ impl<C: Clock> HttpFakeVenueApi<C> {
             arc_account: ArcusAccount::new(addr, 0).unwrap(),
             arc_signer: ArcusSigner::new(key, addr, 0).unwrap(),
             market_id: 1,
+            next_coi: std::sync::atomic::AtomicI64::new(101),
             clock,
         }
     }
@@ -404,13 +406,44 @@ impl<C: Clock + 'static> CanaryVenueApi for HttpFakeVenueApi<C> {
         })
     }
 
-    async fn rh_place_ioc_hedge(&self, side: OrderSide, qty: f64, limit_price: f64) -> Result<()> {
+    async fn rh_terminal_order(
+        &self,
+        coi: i64,
+        market: i64,
+    ) -> Result<Option<crate::exchanges::lighter::trading::recovery::HistoricalOrder>> {
+        use crate::exchanges::lighter::trading::recovery::{
+            HistoricalOrder, OrderState, order_state,
+        };
+        let v: Vec<HistoricalOrder> = self
+            .http
+            .get(format!("{}/api/v1/accountOrders", self.base_url))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(match order_state(&v, coi, 1, market)? {
+            OrderState::Terminal { order, .. } => Some(order.clone()),
+            _ => None,
+        })
+    }
+    async fn rh_place_ioc_hedge(
+        &self,
+        side: OrderSide,
+        qty: f64,
+        limit_price: f64,
+        on_signed: &mut (dyn FnMut(i64) -> Result<()> + Send),
+    ) -> Result<i64> {
+        let coi = self
+            .next_coi
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        on_signed(coi)?;
         let resp = self
             .http
             .post(format!("{}/api/v1/sendTx", self.base_url))
             .json(&json!({
                 "side": match side { OrderSide::Buy => "buy", OrderSide::Sell => "sell" },
-                "qty": qty,
+                "qty": qty, "coi": coi,
                 "price": limit_price,
             }))
             .send()
@@ -420,7 +453,7 @@ impl<C: Clock + 'static> CanaryVenueApi for HttpFakeVenueApi<C> {
         if !status.is_success() {
             bail!("sendTx HTTP {}: {}", status.as_u16(), v);
         }
-        Ok(())
+        Ok(coi)
     }
 
     fn rh_set_max_worst_case_position(&self, _max_pos: f64) {}

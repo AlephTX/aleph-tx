@@ -462,6 +462,7 @@ fn track03_capacity_shared_quota_blocks_entries_but_exempts_cancels_and_exits() 
         }),
         batch_quota_mode: BatchQuotaMode::PerTransaction,
         portfolio_max_gross_notional_usd: None,
+        reserve_cancel_headroom: false,
     });
     let mut s = Track03ShadowSession::new(cfg, day).unwrap();
 
@@ -622,4 +623,162 @@ fn track03_capacity_declared_start_ms_meters_and_blocks_warmup_orders() {
         .unwrap()
         .unwrap();
     assert_eq!(o_post.placed, 2);
+}
+
+#[test]
+fn track03_reserve_cancel_headroom_keeps_churning_quotes_inside_venue_limit() {
+    use crate::order_budget::{BatchQuotaMode, OrderBudgetConfig};
+    use crate::strategy::track03_shield::Track03CapacityConfig;
+
+    let t0 = 1_795_564_800_000_u64;
+    let day = utc_day_from_ms(t0);
+    let run = |reserve: bool| {
+        let mut cfg = p1_t3_cfg();
+        cfg.arms[0].strategy.submit_rtt_ms = 0.0;
+        cfg.arms[0].cancel_delay_ms = 0;
+        cfg.allowlisted_symbols = vec!["AAPL".to_string(), "META".to_string()];
+        let mut arm2 = cfg.arms[0].clone();
+        arm2.symbol = "META".to_string();
+        arm2.symbol_id = 1007;
+        cfg.arms.push(arm2);
+        cfg.capacity = Some(Track03CapacityConfig {
+            order_budget: Some(OrderBudgetConfig {
+                window_ms: 60_000,
+                max_weight_per_window: 12,
+                entry_soft_cap_pct: 75,
+                ..OrderBudgetConfig::default()
+            }),
+            batch_quota_mode: BatchQuotaMode::PerTransaction,
+            reserve_cancel_headroom: reserve,
+            ..Track03CapacityConfig::default()
+        });
+        let mut s = Track03ShadowSession::new(cfg, day).unwrap();
+        // Oscillate both books 20 ticks every 100ms for 30s so resting quotes are repeatedly cancelled.
+        for k in 0..300_u64 {
+            let now = t0 + k * 100;
+            let shift = if k % 2 == 0 { 0.0 } else { 0.20 };
+            for sid in [1006_u16, 1007] {
+                let _ = s
+                    .on_target_bbo(
+                        sid,
+                        now,
+                        t3_touch(99.98 + shift, 100.02 + shift, 50.0, now),
+                        day,
+                    )
+                    .unwrap();
+            }
+        }
+        s.report().capacity
+    };
+    let plain = run(false);
+    let reserved = run(true);
+    assert_eq!(reserved.quota_feasible, Some(true), "{reserved:?}");
+    assert!(reserved.peak_1m_budget_weight <= 12, "{reserved:?}");
+    assert!(reserved.quota_blocked_entries >= 1);
+    assert!(plain.peak_1m_budget_weight >= reserved.peak_1m_budget_weight);
+}
+
+#[test]
+fn track03_reduce_only_print_cannot_reverse_position_across_retired_and_live_bids() {
+    let t0 = 1_795_564_800_000;
+    let day = utc_day_from_ms(t0);
+    let mut s = setup_retired_and_active_bids(t0, day, 5.0, 0.0, 5.0);
+    let arm = &mut s.arms[0];
+    arm.record_fill(Track03FillRecord {
+        ts_ms: t0,
+        side: QuoteSide::Ask,
+        fill_px: 100.0,
+        fill_qty: 3.0,
+        role: Track03FillRole::Taker,
+        mid_now: 100.0,
+        notify_markout_shield: false,
+    });
+    arm.resting_meta[0].reduce_only = true;
+    arm.retired_resting[0].meta.reduce_only = true;
+    let filled = s
+        .on_trade_print(Track03TradePrintInput {
+            symbol_id: 1006,
+            now_ms: t0 + 165,
+            recv_ms: t0 + 150,
+            price: 99.99,
+            size: 15.0,
+            is_buy_aggressor: false,
+            utc_day: day,
+        })
+        .unwrap();
+    assert!(filled);
+    assert_eq!(s.report().arms[0].position_qty, 0.0);
+    assert_eq!(s.report().maker_volume_usd, 300.0);
+}
+
+#[test]
+fn track03_late_authoritative_print_survives_halt_and_same_snapshot_preserves_ioc_capacity() {
+    let t0 = 1_795_564_800_000;
+    let day = utc_day_from_ms(t0);
+    let mut s = setup_retired_and_active_bids(t0, day, 5.0, 0.0, 5.0);
+    s.halted = true;
+    assert!(
+        s.on_trade_print(Track03TradePrintInput {
+            symbol_id: 1006,
+            now_ms: t0 + 165,
+            recv_ms: t0 + 150,
+            price: 99.99,
+            size: 2.0,
+            is_buy_aggressor: false,
+            utc_day: day,
+        })
+        .unwrap()
+    );
+    assert_eq!(s.report().arms[0].position_qty, 2.0);
+    s.arms[0].rem_bid_sz = 0.0;
+    let touch = s.arms[0].last_valid_target_touch.unwrap();
+    s.on_target_bbo(1006, t0 + 170, touch, day).unwrap();
+    assert_eq!(s.arms[0].rem_bid_sz, 0.0);
+}
+
+#[test]
+fn track03_cross_arm_loss_brake_dispatches_on_the_triggering_event() {
+    let t = 1_795_564_800_000;
+    let day = utc_day_from_ms(t);
+    let mut cfg = t3_cfg();
+    cfg.daily_loss_limit_pct = 0.001;
+    cfg.arms[0].cancel_delay_ms = 200;
+    let mut other = cfg.arms[0].clone();
+    other.symbol = "META".into();
+    other.symbol_id = 1007;
+    cfg.allowlisted_symbols.push(other.symbol.clone());
+    cfg.arms.push(other);
+    let mut s = Track03ShadowSession::new(cfg, day).unwrap();
+    for symbol_id in [1006, 1007] {
+        s.on_target_bbo(symbol_id, t, t3_touch(99.98, 100.02, 20.0, t), day)
+            .unwrap();
+    }
+    let print = |symbol_id, now_ms, recv_ms| Track03TradePrintInput {
+        symbol_id,
+        now_ms,
+        recv_ms,
+        price: 99.0,
+        size: 10.0,
+        is_buy_aggressor: false,
+        utc_day: day,
+    };
+    assert!(s.on_trade_print(print(1007, t + 50, t + 50)).unwrap());
+    s.on_target_bbo(1007, t + 1000, t3_touch(89.98, 90.02, 20.0, t + 1000), day)
+        .unwrap();
+    assert!(s.is_halted());
+    assert_eq!(s.arms[0].cancels, 2);
+    for quote in &s.arms[0].scratch_resting {
+        assert_eq!(
+            s.arms[0].pending_cancels.sent_at_ms(&quote.client_id),
+            Some(t + 1000)
+        );
+    }
+    s.clear_arm_quotes(1006, t + 1050);
+    assert_eq!(s.arms[0].cancels, 2);
+    let report = s.report();
+    assert_eq!(report.capacity.peak_1m_cancel_events, report.cancels);
+    s.clear_arm_quotes(1006, t + 1200);
+    assert!(s.on_trade_print(print(1006, t + 1220, t + 1199)).unwrap());
+    assert!(!s.on_trade_print(print(1006, t + 1221, t + 1200)).unwrap());
+    assert_eq!(s.report().cancel_in_flight_toxic_fills, 1);
 }

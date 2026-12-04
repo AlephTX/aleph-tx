@@ -221,6 +221,7 @@ pub async fn run_canary_live(
     engine.reconcile_positions(handles.inv_arc, handles.inv_xyz, init_ms, init_ms, init_ms);
 
     let ctx = LiveStaticCtx {
+        exposure_ledger: default_live_exposure_ledger(),
         handles: &handles,
         cfg: &cfg,
         journal: &journal,
@@ -251,12 +252,9 @@ pub async fn run_canary_live(
                 init_ms as i64,
                 format!("corporate_actions_fetch_failed: {err:#}"),
             );
-            let _ = handle_canary_shutdown(
-                "corporate_actions_fetch_failed",
-                &ctx,
-                Some(&mut dms_supervisor),
-            )
-            .await;
+            let _ =
+                handle_canary_shutdown("corporate_actions_fetch_failed", &ctx, &mut dms_supervisor)
+                    .await;
             return Err(err);
         }
     }
@@ -287,7 +285,6 @@ pub async fn run_canary_live(
         dms_supervisor,
         order_budget,
         risk_pipeline,
-        exposure_ledger: default_live_exposure_ledger(),
         session_eq,
         dynamic_max_notional_usd,
         consecutive_poll_errors: 0,
@@ -305,7 +302,7 @@ pub async fn run_canary_live(
 
     loop {
         if let Some(sig) = probe.active_signal() {
-            handle_canary_shutdown(sig, &ctx, Some(&mut state.dms_supervisor)).await?;
+            handle_canary_shutdown(sig, &ctx, &mut state.dms_supervisor).await?;
             break;
         }
         maintain_cancel_lease(&ctx, &mut state).await?;
@@ -450,7 +447,7 @@ pub async fn run_canary_live(
                 })
             );
             emit_basis_snapshot(&ctx, &state, &v.arc, lease_ok, true);
-            let _ = handle_canary_shutdown(reason, &ctx, Some(&mut state.dms_supervisor)).await;
+            let _ = handle_canary_shutdown(reason, &ctx, &mut state.dms_supervisor).await;
             bail!("aborting canary: unhedgeable residual ({reason})");
         }
 
@@ -534,14 +531,14 @@ async fn sleep_or_shutdown(
     shutdown_notify: &Notify,
 ) -> Result<bool> {
     if let Some(sig) = probe.active_signal() {
-        handle_canary_shutdown(sig, ctx, Some(&mut state.dms_supervisor)).await?;
+        handle_canary_shutdown(sig, ctx, &mut state.dms_supervisor).await?;
         return Ok(true);
     }
     tokio::select! {
         biased;
         _ = shutdown_notify.notified() => {
             let sig = probe.active_signal().unwrap_or("SIGINT");
-            handle_canary_shutdown(sig, ctx, Some(&mut state.dms_supervisor)).await?;
+            handle_canary_shutdown(sig, ctx, &mut state.dms_supervisor).await?;
             Ok(true)
         }
         _ = tokio::time::sleep(Duration::from_millis(ctx.cfg.poll_interval_ms)) => Ok(false),

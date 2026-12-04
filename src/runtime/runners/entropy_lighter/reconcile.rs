@@ -454,17 +454,27 @@ pub(crate) async fn handle_entropy_statuses(
             None,
         )),
     };
-    let st = statuses
-        .into_iter()
-        .next()
-        .context("missing HL status")
-        .map_err(|e| hl_err(e, None))?;
+    let [st]: [HlExecutionStatus; 1] = statuses.try_into().map_err(|_| {
+        hl_err(
+            anyhow::anyhow!("expected exactly one HL status for a single order"),
+            None,
+        )
+    })?;
     match st {
         HlExecutionStatus::Filled {
             order_id,
             total_size,
             average_price,
         } => {
+            if total_size <= Decimal::ZERO
+                || total_size > order.size
+                || average_price <= Decimal::ZERO
+            {
+                return Err(hl_err(
+                    anyhow::anyhow!("HL fill conflicts with the signed quantity or price evidence"),
+                    Some(order_id),
+                ));
+            }
             let oid_str = order_id.to_string();
             append_entropy_terminal(
                 ctx,

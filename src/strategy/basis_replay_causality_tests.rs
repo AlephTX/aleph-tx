@@ -193,6 +193,7 @@ fn portfolio_allocator_ranks_competitors_using_delayed_books_in_both_kernels() {
             off_hours_imr_multiplier: 1.0,
             max_single_symbol_quota_share: 0.45,
         }),
+        evaluator_sha256: None,
         min_m_cum_trials: None,
         entries: vec![
             PortfolioSymbolSpec {
@@ -267,6 +268,7 @@ fn same_kernel_ioc_single_shot_does_not_rematch_while_alo_keeps_cancel_in_flight
         quota_priority: None,
         synthetic_rate_limit_bursts: Vec::new(),
         track02_allocator: None,
+        evaluator_sha256: None,
         min_m_cum_trials: None,
         entries: vec![PortfolioSymbolSpec {
             symbol: "SYM_IOC".to_owned(),
@@ -575,6 +577,7 @@ fn portfolio_manifest_accepts_min_m_cum_trials_and_enforces_cli_floor() {
     let raw = serde_json::json!({
         "portfolio_max_gross_notional_usd": 500.0,
         "min_m_cum_trials": 1094,
+        "evaluator_sha256": "ab".repeat(32),
         "entries": [{
             "symbol": "AAPL",
             "venue_pair": "entropy_x_lighter",
@@ -588,6 +591,16 @@ fn portfolio_manifest_accepts_min_m_cum_trials_and_enforces_cli_floor() {
     manifest
         .validate()
         .expect("positive min_m_cum_trials valid");
+
+    let mut invalid_pin = manifest.clone();
+    invalid_pin.evaluator_sha256 = Some("AB".repeat(32));
+    assert!(
+        invalid_pin
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("evaluator_sha256")
+    );
 
     let mut zero_manifest = manifest.clone();
     zero_manifest.min_m_cum_trials = Some(0);

@@ -127,7 +127,7 @@ pub(crate) async fn maintain_cancel_lease(
                     let _ = handle_canary_shutdown(
                         "daily_loss_breached",
                         ctx,
-                        Some(&mut state.dms_supervisor),
+                        &mut state.dms_supervisor,
                     )
                     .await;
                     return Err(err);
@@ -188,7 +188,7 @@ pub(crate) async fn maintain_cancel_lease(
                     let _ = handle_canary_shutdown(
                         "cancel_lease_exhausted",
                         ctx,
-                        Some(&mut state.dms_supervisor),
+                        &mut state.dms_supervisor,
                     )
                     .await;
                     bail!(

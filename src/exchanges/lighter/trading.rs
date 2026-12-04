@@ -1544,10 +1544,7 @@ impl LighterTrading {
             "Lighter market and signing lanes initialized"
         );
 
-        let counter_start = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or(Duration::from_secs(0))
-            .as_millis() as i64;
+        let counter_start = pre_send::client_order_counter_start(uuid::Uuid::new_v4());
 
         let send_tx_url = format!("{}/api/v1/sendTx", base_url);
         let send_tx_batch_url = format!("{}/api/v1/sendTxBatch", base_url);

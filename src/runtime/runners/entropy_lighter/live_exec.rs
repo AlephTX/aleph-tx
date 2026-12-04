@@ -6,7 +6,6 @@ use super::reconcile::{
 use super::reconcile_watermark::{
     VenuePositionWatermarkGuard, reconcile_lighter_order_with_budget,
 };
-use super::shutdown::cancel_open_venue_orders_before_disarm;
 #[cfg(test)]
 pub(crate) use super::shutdown::verify_shutdown_venue_state;
 use super::venues::LiveHandles;
@@ -39,6 +38,7 @@ use std::sync::Arc;
 
 pub(crate) struct LiveExecCtx<'a> {
     pub(crate) handles: &'a LiveHandles,
+    pub(crate) owned: super::owned_positions::OwnedPositions,
     pub(crate) lighter_trading: &'a LighterTrading,
     pub(crate) journal: &'a mut ExecutionJournal,
     pub(crate) engine: &'a mut SequentialBasisEngine,
@@ -263,13 +263,15 @@ pub(crate) async fn flatten_residual_positions_live(
     for (leg, inv, tol, book) in [
         (
             SequentialLeg::Entropy,
-            ctx.engine.inv_entropy(),
+            ctx.owned
+                .reducible(SequentialLeg::Entropy, ctx.engine.inv_entropy()),
             e_tol,
             e_book,
         ),
         (
             SequentialLeg::Lighter,
-            ctx.engine.inv_lighter(),
+            ctx.owned
+                .reducible(SequentialLeg::Lighter, ctx.engine.inv_lighter()),
             l_tol,
             l_book,
         ),
@@ -335,28 +337,6 @@ pub(crate) async fn flatten_residual_positions_live(
     }
     outcome.residual_non_flat =
         ctx.engine.inv_entropy().abs() > e_tol || ctx.engine.inv_lighter().abs() > l_tol;
-}
-
-pub(crate) async fn cancel_and_flatten_live(
-    ctx: &mut LiveExecCtx<'_>,
-    cfg: &EntropyLighterConfig,
-    e_book: &NormalizedLegBook,
-    l_book: &NormalizedLegBook,
-    now_ms: u64,
-    session_epoch: u16,
-) -> FlattenOutcome {
-    let mut outcome = FlattenOutcome {
-        cancel_errors: cancel_open_venue_orders_before_disarm(
-            ctx.handles,
-            ctx.active_reservations,
-            ctx.lighter_trading,
-            session_epoch,
-        )
-        .await,
-        ..FlattenOutcome::default()
-    };
-    flatten_residual_positions_live(ctx, cfg, e_book, l_book, now_ms, &mut outcome).await;
-    outcome
 }
 
 pub(crate) fn init_verified_portfolio_slot(
@@ -452,6 +432,14 @@ pub(crate) async fn execute_live_leg(
     trace.set_risk_admitted(now_mono);
 
     let quantized = quantize_live_leg_order(ctx, order_req)?;
+    if order_req.reduce_only {
+        let net = ctx.owned.net(order_req.leg);
+        let available = if order_req.is_buy { -net } else { net };
+        anyhow::ensure!(
+            quantized.norm_qty <= available,
+            "reduce-only size exceeds locally confirmed inventory"
+        );
+    }
     let slippage_bps = sanitize_slippage_bps(ctx.engine.config().slippage_bps);
     let cur_exp = ctx
         .engine
@@ -563,6 +551,7 @@ pub(crate) async fn execute_live_leg(
 
     match settle_dispatched_leg_outcome(dispatched, outcome, ctx.active_reservations) {
         Ok((val, mut leg_trace)) => {
+            ctx.owned.record(order_req.leg, order_req.is_buy, val.0);
             leg_trace.set_venue_ack(clock.now_monotonic_ns());
             gateway.record_stage_trace(&leg_trace);
             Ok(val)
@@ -718,20 +707,13 @@ async fn execute_lighter_leg(
             )
             .await
             .map_err(|e| lt_err(e, coi, norm_qty, norm_px))?;
-            ctx.lighter_trading.confirm_tracker_order_terminal(
-                res.client_order_index,
-                confirmed.filled_qty,
-                confirmed.after_pos,
-            );
-            if let (Some(f), Some(p)) =
-                (confirmed.filled_qty.to_f64(), confirmed.after_pos.to_f64())
-            {
-                let _ = ctx.handles.lighter_tracker.confirm_rest_order_terminal(
+            ctx.lighter_trading
+                .confirm_tracker_order_terminal(
                     res.client_order_index,
-                    f,
-                    p,
-                );
-            }
+                    confirmed.filled_qty,
+                    confirmed.after_pos,
+                )
+                .map_err(|e| lt_err(e, coi, norm_qty, norm_px))?;
             ctx.watermark_guard.advance_lighter(
                 confirmed
                     .fill_watermark

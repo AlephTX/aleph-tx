@@ -425,18 +425,17 @@ fn collect_leg_settlements(
         if w.at_ms > 0
             && w.at_ms <= now_ms
             && w.exchange_time_ms <= now_ms
-            && w.rate.abs() <= Decimal::ONE
+            && w.exchange_time_ms >= w.at_ms
+            && w.valid_cash_bounds()
             && seen_at_ms.insert(w.at_ms)
         {
-            let cash_mid =
-                (w.long_cash_low_per_base + w.long_cash_high_per_base) * Decimal::new(5, 1);
             out.push(super::funding::LegSettledFunding {
                 at_ms: w.at_ms,
                 rate: w.rate,
                 oracle_price: leg.oracle.price,
                 settlement_currency: ccy.to_owned(),
                 pricing_basis: "witnessed_cash".to_owned(),
-                witnessed_long_cash_per_base: Some(cash_mid),
+                witness: Some(*w),
             });
         }
     }
@@ -453,7 +452,7 @@ fn collect_leg_settlements(
                 oracle_price: s.oracle_price,
                 settlement_currency: ccy.to_owned(),
                 pricing_basis: "settled_oracle".to_owned(),
-                witnessed_long_cash_per_base: None,
+                witness: None,
             });
         }
     }

@@ -1,16 +1,15 @@
 //! Unified shutdown/exit cleanup shared by signal, kill-switch, halt, and error paths.
 
 use super::live_exec::{
-    LiveExecCtx, cancel_and_flatten_live, flat_tol_for_step, flatten_residual_positions_live,
-    sync_portfolio_ledger,
+    LiveExecCtx, flat_tol_for_step, flatten_residual_positions_live, sync_portfolio_ledger,
 };
-use super::reconcile::{TrackedReservation, settle_shutdown_reservations_from_evidence_with_px};
-use super::venues::{LiveHandles, fetch_live_books_with_lighter_url, parse_hl_market_position};
+use super::reconcile::settle_shutdown_reservations_from_evidence_with_px;
+use super::venues::{fetch_live_books_with_lighter_url, parse_hl_market_position};
 use super::{FlattenOutcome, ShmBookFeed, can_write_clean_shutdown};
+use crate::exchange::BatchAction;
 use crate::exchanges::hyperliquid::{
-    CancelAction, CancelByCloidAction, CancelByCloidWire, CancelWire, PerpMarket as HlPerpMarket,
+    CancelByCloidAction, CancelByCloidWire, PerpMarket as HlPerpMarket,
 };
-use crate::exchanges::lighter::trading::LighterTrading;
 use crate::execution::journal::ExecutionJournalRecord;
 use crate::execution::types::JournalNs;
 use crate::order_budget::SharedPortfolioGrossLedger;
@@ -22,76 +21,42 @@ use rust_decimal::prelude::ToPrimitive;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
-fn hl_session_cloid_prefix(session_epoch: u16) -> String {
-    format!("0x{:016x}", u64::from(session_epoch))
+fn owned_hl_order(ctx: &LiveExecCtx<'_>, coin: &str, cloid: Option<&str>) -> bool {
+    coin == ctx.handles.hl_market.asset.name
+        && cloid.is_some_and(|id| {
+            ctx.journal.is_unresolved(id)
+                || ctx
+                    .active_reservations
+                    .get(id)
+                    .is_some_and(|res| res.meta.leg == SequentialLeg::Entropy)
+        })
 }
 
-fn is_owned_hl_order(
-    cloid: Option<&str>,
-    session_epoch: u16,
-    active_reservations: &HashMap<String, TrackedReservation>,
-) -> bool {
-    let Some(c) = cloid else {
-        return false;
-    };
-    if active_reservations.contains_key(c) {
-        return true;
-    }
-    c.len() == 34 && c.starts_with(&hl_session_cloid_prefix(session_epoch))
-}
-
-/// Cancel only Hyperliquid resting orders belonging to this runner (`active_reservations`
-/// or this `session_epoch`'s 34-char cloid prefix, including locally uncertain orders
-/// not yet visible in a single `openOrders` snapshot) plus all Lighter orders BEFORE
-/// disarming Hyperliquid's dead-man's switch.
-pub(crate) async fn cancel_open_venue_orders_before_disarm(
-    handles: &LiveHandles,
-    active_reservations: &HashMap<String, TrackedReservation>,
-    lighter_trading: &LighterTrading,
-    session_epoch: u16,
-) -> usize {
+/// Use exact local order identities. Both venue accounts can contain orders from other runners.
+pub(crate) async fn cancel_owned_venue_orders(ctx: &LiveExecCtx<'_>) -> usize {
+    let handles = ctx.handles;
     let mut cancel_errors = 0usize;
     let asset_id = handles.hl_market.asset_id;
-    let mut seen_cloids = BTreeSet::new();
-    let mut cloid_wires = Vec::new();
-    let mut oid_wires = Vec::new();
+    let mut cloids: BTreeSet<&str> = ctx
+        .journal
+        .unresolved_client_ids()
+        .filter(|id| crate::execution::types::HyperliquidCloid::parse(id).is_ok())
+        .collect();
+    cloids.extend(
+        ctx.active_reservations
+            .iter()
+            .filter(|(_, order)| order.meta.leg == SequentialLeg::Entropy)
+            .map(|(id, _)| id.as_str()),
+    );
 
-    for (cid, res) in active_reservations {
-        if res.meta.leg == SequentialLeg::Entropy
-            && seen_cloids.insert(cid.clone())
-            && let Ok(wire) = CancelByCloidWire::new(asset_id, cid)
-        {
-            cloid_wires.push(wire);
-        }
-    }
-
-    match handles
-        .hl_info
-        .open_orders_for_dex(&handles.hl_account, &handles.cfg.hl_dex)
-        .await
-    {
-        Ok(open_orders) => {
-            for ord in open_orders {
-                if !is_owned_hl_order(ord.cloid.as_deref(), session_epoch, active_reservations) {
-                    continue;
-                }
-                if let Some(cloid) = ord.cloid.as_deref()
-                    && seen_cloids.insert(cloid.to_owned())
-                {
-                    if let Ok(wire) = CancelByCloidWire::new(asset_id, cloid) {
-                        cloid_wires.push(wire);
-                    } else {
-                        oid_wires.push(CancelWire {
-                            a: asset_id,
-                            o: ord.oid,
-                        });
-                    }
-                }
+    let mut cloid_wires = Vec::with_capacity(cloids.len());
+    for cid in cloids {
+        match CancelByCloidWire::new(asset_id, cid) {
+            Ok(wire) => cloid_wires.push(wire),
+            Err(err) => {
+                tracing::error!(error = %err, "invalid local CLOID during shutdown");
+                cancel_errors += 1;
             }
-        }
-        Err(err) => {
-            tracing::error!(error = %err, "shutdown HL open_orders_for_dex query failed");
-            cancel_errors += 1;
         }
     }
     for chunk in cloid_wires.chunks(100) {
@@ -108,23 +73,31 @@ pub(crate) async fn cancel_open_venue_orders_before_disarm(
             }
         }
     }
-    for chunk in oid_wires.chunks(100) {
-        match CancelAction::new(chunk.to_vec()) {
-            Ok(act) => {
-                if let Err(err) = handles.hl_trading.cancel_orders(&act).await {
-                    tracing::error!(error = %err, "shutdown HL oid cancel failed");
+    let owned_cois: BTreeSet<_> = ctx
+        .active_reservations
+        .values()
+        .filter(|res| res.meta.leg == SequentialLeg::Lighter)
+        .filter_map(|res| res.meta.lighter_coi)
+        .collect();
+    match ctx.lighter_trading.get_active_orders().await {
+        Ok(orders) => {
+            let owned: Vec<_> = orders
+                .into_iter()
+                .filter(|o| o.client_order_index > 0 && owned_cois.contains(&o.client_order_index))
+                .map(|o| o.order_index)
+                .collect();
+            for chunk in owned.chunks(50) {
+                let actions = chunk.iter().copied().map(BatchAction::Cancel).collect();
+                if let Err(err) = ctx.lighter_trading.execute_batch(actions).await {
+                    tracing::error!(error = %err, "failed to cancel owned Lighter orders");
                     cancel_errors += 1;
                 }
             }
-            Err(err) => {
-                tracing::error!(error = %err, "failed to build HL CancelAction");
-                cancel_errors += 1;
-            }
         }
-    }
-    if let Err(err) = lighter_trading.cancel_all().await {
-        tracing::error!(error = %err, "failed to cancel all Lighter orders");
-        cancel_errors += 1;
+        Err(err) => {
+            tracing::error!(error = %err, "failed to enumerate Lighter orders on shutdown");
+            cancel_errors += 1;
+        }
     }
     cancel_errors
 }
@@ -196,22 +169,11 @@ pub(crate) fn verify_shutdown_venue_state_with_tol(
     }
 }
 
-#[cfg(test)]
 pub(crate) async fn verify_and_settle_shutdown_venues(
     ctx: &mut LiveExecCtx<'_>,
     cfg: &EntropyLighterConfig,
     outcome: &mut FlattenOutcome,
     now_ms: u64,
-) -> u64 {
-    verify_and_settle_shutdown_venues_with_epoch(ctx, cfg, outcome, now_ms, 1).await
-}
-
-pub(crate) async fn verify_and_settle_shutdown_venues_with_epoch(
-    ctx: &mut LiveExecCtx<'_>,
-    cfg: &EntropyLighterConfig,
-    outcome: &mut FlattenOutcome,
-    now_ms: u64,
-    session_epoch: u16,
 ) -> u64 {
     let (hl_open_res, lt_open_res) = tokio::join!(
         ctx.handles
@@ -219,6 +181,26 @@ pub(crate) async fn verify_and_settle_shutdown_venues_with_epoch(
             .open_orders_for_dex(&ctx.handles.hl_account, &cfg.hl_dex),
         ctx.lighter_trading.get_active_orders(),
     );
+
+    let owned_hl_open = hl_open_res.as_ref().map(|orders| {
+        let mut owned = 0usize;
+        let mut foreign = 0usize;
+        for ord in orders {
+            if owned_hl_order(ctx, &ord.coin, ord.cloid.as_deref()) {
+                owned += 1;
+            } else {
+                foreign += 1;
+            }
+        }
+        if foreign > 0 {
+            tracing::warn!(
+                foreign,
+                hl_coin = %cfg.hl_coin,
+                "foreign HL open orders observed on shared account during shutdown; leaving untouched"
+            );
+        }
+        owned
+    });
 
     let mut hl_lookups = HashMap::new();
     let mut lt_cois = BTreeSet::new();
@@ -272,8 +254,8 @@ pub(crate) async fn verify_and_settle_shutdown_venues_with_epoch(
     if !ctx.active_reservations.is_empty() {
         let pos_audit = ctx.engine.position_audit();
         let journal = &mut *ctx.journal;
+        let owned = &mut ctx.owned;
         let clock = ctx.clock;
-        let handles = ctx.handles;
         let lighter_trading = ctx.lighter_trading;
         let wm_guard = &mut *ctx.watermark_guard;
         let hl_state_time = dex_state_res.as_ref().ok().map(|s| s.time).unwrap_or(0);
@@ -303,13 +285,7 @@ pub(crate) async fn verify_and_settle_shutdown_venues_with_epoch(
                                 coi,
                                 filled,
                                 pos_ev.position,
-                            );
-                            if let (Some(f), Some(p)) = (filled.to_f64(), pos_ev.position.to_f64())
-                            {
-                                let _ = handles
-                                    .lighter_tracker
-                                    .confirm_rest_order_terminal(coi, f, p);
-                            }
+                            )?;
                             if let Some(t) = pos_ev.transaction_time {
                                 wm_guard.advance_lighter(t);
                             }
@@ -325,7 +301,9 @@ pub(crate) async fn verify_and_settle_shutdown_venues_with_epoch(
                     avg_price: avg_px.map(|p| p.to_string()),
                     journal_ns: JournalNs(clock.now_unix_ns()),
                     positions: Some(pos_audit.clone()),
-                })
+                })?;
+                owned.record(meta.leg, meta.is_buy, filled);
+                Ok(())
             },
         );
     }
@@ -339,25 +317,6 @@ pub(crate) async fn verify_and_settle_shutdown_venues_with_epoch(
         .map(|p| p.position)
         .map_err(|err| anyhow::anyhow!("{err:#}"));
     let verify_ms = ctx.clock.now_unix_ms().max(now_ms);
-    let owned_hl_open = hl_open_res.as_ref().map(|orders| {
-        let mut owned = 0usize;
-        let mut foreign = 0usize;
-        for ord in orders {
-            if is_owned_hl_order(ord.cloid.as_deref(), session_epoch, ctx.active_reservations) {
-                owned += 1;
-            } else {
-                foreign += 1;
-            }
-        }
-        if foreign > 0 {
-            tracing::warn!(
-                foreign,
-                hl_coin = %cfg.hl_coin,
-                "foreign HL open orders observed on shared account during shutdown; leaving untouched"
-            );
-        }
-        owned
-    });
     let e_tol = flat_tol_for_step(ctx.handles.constraints.entropy_step_size());
     let l_tol = flat_tol_for_step(ctx.handles.constraints.lighter_step_size());
     if let Some((inv_e, inv_l)) = verify_shutdown_venue_state_with_tol(
@@ -412,67 +371,31 @@ pub(crate) async fn shutdown_flatten_if_needed(
     portfolio: Option<&(SharedPortfolioGrossLedger, String, f64)>,
     cached_hl_market: &HlPerpMarket,
     now_ms: u64,
-    session_epoch: u16,
 ) -> FlattenOutcome {
     let e_tol = flat_tol_for_step(ctx.handles.constraints.entropy_step_size());
     let l_tol = flat_tol_for_step(ctx.handles.constraints.lighter_step_size());
-    let non_flat = ctx.engine.inv_entropy().abs() > e_tol || ctx.engine.inv_lighter().abs() > l_tol;
-    let mut outcome = if non_flat {
-        match fetch_live_books_with_lighter_url(
-            shm_feed,
-            ctx.handles,
-            ctx.lighter_trading.rest_base_url(),
-            cfg,
-            now_ms,
-            ctx.clock,
-        )
-        .await
-        {
-            Ok((eb, lb)) => {
-                cancel_and_flatten_live(ctx, cfg, &eb, &lb, now_ms, session_epoch).await
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "book fetch failed during shutdown/kill-switch flatten");
-                let cancel_errors = cancel_open_venue_orders_before_disarm(
-                    ctx.handles,
-                    ctx.active_reservations,
-                    ctx.lighter_trading,
-                    session_epoch,
-                )
-                .await;
-                FlattenOutcome {
-                    cancel_errors,
-                    flatten_errors: 1,
-                    residual_non_flat: true,
-                    ..FlattenOutcome::default()
-                }
-            }
-        }
-    } else {
-        let cancel_errors = cancel_open_venue_orders_before_disarm(
-            ctx.handles,
-            ctx.active_reservations,
-            ctx.lighter_trading,
-            session_epoch,
-        )
-        .await;
-        FlattenOutcome {
-            cancel_errors,
-            ..FlattenOutcome::default()
-        }
+    let mut outcome = FlattenOutcome {
+        cancel_errors: cancel_owned_venue_orders(ctx).await,
+        ..FlattenOutcome::default()
     };
-
-    let mut verify_ms =
-        verify_and_settle_shutdown_venues_with_epoch(ctx, cfg, &mut outcome, now_ms, session_epoch)
-            .await;
-
-    let post_verify_non_flat =
-        ctx.engine.inv_entropy().abs() > e_tol || ctx.engine.inv_lighter().abs() > l_tol;
-    if outcome.venue_verify_errors == 0
-        && outcome.unresolved_venue_open_orders == 0
-        && ctx.active_reservations.is_empty()
-        && post_verify_non_flat
-    {
+    let mut verify_ms = verify_and_settle_shutdown_venues(ctx, cfg, &mut outcome, now_ms).await;
+    for _ in 0..2 {
+        let reducible_e = ctx
+            .owned
+            .reducible(SequentialLeg::Entropy, ctx.engine.inv_entropy());
+        let reducible_l = ctx
+            .owned
+            .reducible(SequentialLeg::Lighter, ctx.engine.inv_lighter());
+        if outcome.venue_verify_errors != 0
+            || outcome.cancel_errors != 0
+            || outcome.flatten_errors != 0
+            || outcome.unresolved_venue_open_orders != 0
+            || !ctx.active_reservations.is_empty()
+            || ctx.journal.unresolved_count() != 0
+            || (reducible_e.abs() <= e_tol && reducible_l.abs() <= l_tol)
+        {
+            break;
+        }
         match fetch_live_books_with_lighter_url(
             shm_feed,
             ctx.handles,
@@ -485,30 +408,20 @@ pub(crate) async fn shutdown_flatten_if_needed(
         {
             Ok((eb, lb)) => {
                 flatten_residual_positions_live(ctx, cfg, &eb, &lb, verify_ms, &mut outcome).await;
-                let prev_residual = outcome.residual_non_flat;
                 outcome.residual_non_flat = false;
-                outcome.unresolved_venue_open_orders = 0;
-                verify_ms = verify_and_settle_shutdown_venues_with_epoch(
-                    ctx,
-                    cfg,
-                    &mut outcome,
-                    verify_ms,
-                    session_epoch,
-                )
-                .await;
-                if prev_residual && outcome.flatten_errors > 0 {
-                    outcome.residual_non_flat = true;
-                }
+                verify_ms =
+                    verify_and_settle_shutdown_venues(ctx, cfg, &mut outcome, verify_ms).await;
             }
             Err(err) => {
-                tracing::error!(
-                    error = %err,
-                    "book fetch failed when flattening newly settled residual exposure on shutdown"
-                );
+                tracing::error!(error = %err, "book fetch failed during verified shutdown flatten");
                 outcome.flatten_errors += 1;
-                outcome.residual_non_flat = true;
             }
         }
+    }
+    if ctx.owned.net(SequentialLeg::Entropy).abs() > e_tol
+        || ctx.owned.net(SequentialLeg::Lighter).abs() > l_tol
+    {
+        outcome.residual_non_flat = true;
     }
 
     if outcome.cancel_errors == 0
@@ -517,15 +430,10 @@ pub(crate) async fn shutdown_flatten_if_needed(
         && outcome.unresolved_venue_open_orders == 0
         && !outcome.residual_non_flat
         && ctx.active_reservations.is_empty()
+        && ctx.journal.unresolved_count() == 0
     {
-        if let Err(err) = ctx.handles.hl_trading.schedule_cancel(None).await {
-            tracing::error!(error = %err, "failed to disarm Hyperliquid dead-man switch after shutdown verification");
-            outcome.cancel_errors += 1;
-            outcome.residual_non_flat = true;
-        } else {
-            let ref_px = cached_hl_market.oracle_price.to_f64().unwrap_or(0.0);
-            sync_portfolio_ledger(portfolio, ctx.engine, ref_px, verify_ms);
-        }
+        let ref_px = cached_hl_market.oracle_price.to_f64().unwrap_or(0.0);
+        sync_portfolio_ledger(portfolio, ctx.engine, ref_px, verify_ms);
     }
     outcome
 }
@@ -549,11 +457,11 @@ pub(crate) async fn finalize_live_shutdown(
         portfolio,
         cached_hl_market,
         ctx.clock.now_unix_ms(),
-        session_epoch,
     )
     .await;
-    let remaining_unresolved =
-        ctx.engine.oms().active_order_count() + ctx.active_reservations.len();
+    let remaining_unresolved = (ctx.engine.oms().active_order_count()
+        + ctx.active_reservations.len())
+    .max(ctx.journal.unresolved_count());
     let clean_flat_verified = can_write_clean_shutdown(
         ctx.engine.inv_entropy(),
         ctx.engine.inv_lighter(),

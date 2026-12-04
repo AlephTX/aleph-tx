@@ -382,6 +382,7 @@ async fn alo_resting_fill_records_limit_price_and_fee_while_unknown_ioc_flags_un
     let mut active_res: HashMap<String, TrackedReservation> = HashMap::new();
     let mut wm_guard = VenuePositionWatermarkGuard::seeded(10_000, 10_000);
     let mut ctx = LiveExecCtx {
+        owned: Default::default(),
         handles: &handles,
         lighter_trading: &lt_trading,
         journal: &mut journal,
@@ -412,6 +413,21 @@ async fn alo_resting_fill_records_limit_price_and_fee_while_unknown_ioc_flags_un
         time_in_force: TimeInForce::Alo,
         client_order_id: Some(cloid.clone()),
     };
+    let overfill = HlExecutionStatus::Filled {
+        order_id: 9001,
+        total_size: d("0.6"),
+        average_price: d("100"),
+    };
+    for invalid in [
+        vec![overfill],
+        vec![HlExecutionStatus::Canceled, HlExecutionStatus::Canceled],
+    ] {
+        assert!(
+            handle_entropy_statuses(&mut ctx, &order_req, &perp_order, Decimal::ZERO, invalid)
+                .await
+                .is_err()
+        );
+    }
     let (alo_filled, alo_avg_px, alo_oid, alo_label) = handle_entropy_statuses(
         &mut ctx,
         &order_req,
@@ -500,6 +516,15 @@ async fn alo_resting_fill_records_limit_price_and_fee_while_unknown_ioc_flags_un
     assert_eq!(rec_alo.outcome, ShortfallOutcome::PairedFilled);
     assert!(!rec_alo.fill_price_unknown);
     assert!(rec_alo.explicit_fees_bps > 0.0);
+    let output: serde_json::Value = serde_json::from_str(&rec_alo.to_log_json()).unwrap();
+    assert_eq!(output["fee_source"], "configured_rate");
+    assert_eq!(output["fee_unknown"], true);
+    assert_eq!(output["funding_reconciled"], false);
+    let mut legacy = output;
+    legacy.as_object_mut().unwrap().remove("fee_source");
+    let legacy: crate::strategy::sequential_basis::ImplementationShortfallRecord =
+        serde_json::from_value(legacy).unwrap();
+    assert!(legacy.fee_source.is_none());
 
     // Part B: Unknown IOC VWAP (`avg_px = 0`) keeps `PairedFillUnverified` / `fill_price_unknown = true`
     // while using limit_price conservatively in `estimate_leg_fee_usd`.
@@ -575,4 +600,30 @@ async fn alo_resting_fill_records_limit_price_and_fee_while_unknown_ioc_flags_un
     assert_eq!(rec_unk.outcome, ShortfallOutcome::PairedFillUnverified);
     assert!(rec_unk.fill_price_unknown);
     assert!(rec_unk.explicit_fees_bps > 0.0);
+}
+
+#[test]
+fn live_journals_with_the_same_epoch_allocate_distinct_hyperliquid_cloids() {
+    let make = || {
+        SequentialBasisEngine::new(
+            basis_test_cfg(),
+            SequentialLegConstraints::default(),
+            120_001,
+            1,
+        )
+        .unwrap()
+    };
+    let (mut one, mut two) = (make(), make());
+    one.use_live_cloid_namespace();
+    two.use_live_cloid_namespace();
+    let id = |e: &mut SequentialBasisEngine| {
+        crate::execution::types::HyperliquidCloid::parse(
+            &e.allocate_client_id(SequentialLeg::Entropy),
+        )
+        .unwrap()
+    };
+    let (a, b) = (id(&mut one), id(&mut two));
+    assert_eq!(a.seq(), b.seq());
+    assert_ne!(a.epoch(), b.epoch());
+    assert_eq!(a.epoch(), id(&mut one).epoch());
 }

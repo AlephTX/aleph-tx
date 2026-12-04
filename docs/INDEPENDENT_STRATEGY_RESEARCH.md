@@ -28,6 +28,18 @@ their total duration does not establish uninterrupted execution.
 | Hedge arbitrage | Admit matched products when executable cash flows cover full costs | Completed legs, net cash flows, funding separately, capital occupied, residual risk |
 | Incentive turnover | Maximize real target-venue fills within an explicit cost budget | Target volume/hour, full net cost per target volume, exit quality, program eligibility |
 
+The research runner reserves `CANDIDATE` for results with verified ten-hour coverage
+and all five breaker checks evaluated. Track 03 also requires a feasible modeled
+venue quota and zero orders or fills before the declared start. When a portfolio
+cap is declared, each window must supply its peak exposure at order admission.
+Exposure revalued after submission is reported separately. An over-budget
+window or pre-start activity yields `REJECTED_EXECUTION_CAPACITY`. Missing
+capacity evidence leaves the result incomplete. Qualified maker turnover stays
+unknown until confirmed, including when the cash strategy passes these checks.
+Admission requires a positive terminal confirmation for each window. Track 02
+also needs a settlement-slot audit in every window. An omitted audit or a
+partial sum from the reported legs does not establish total funding cash.
+
 Current perpetual basis reversion is statistical relative value, not a
 locked terminal cash flow. Funding carry remains a separate, uncertain
 cash-flow component. Neither is relabeled as risk-free arbitrage.

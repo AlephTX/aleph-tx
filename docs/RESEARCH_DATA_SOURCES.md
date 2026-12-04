@@ -3091,3 +3091,33 @@ a summarizer; re-read the pages before citing them as exact text.
   - Whether Pyth Pro publishes NVDA overnight.
   - Lighter per-market `base_interest_rate`.
   - Arcus per-market off-hours `max_rate`.
+
+## 2026-12-04 Tokyo W34–W40 development replays
+
+These seven previously consumed windows each contain a continuous 36,000,000 ms
+decision interval. Each track uses its own portfolio, admission rules and ledger.
+Window IDs refer to paired Tokyo crypto/RWA campaigns between November 28 and
+December 1 UTC. Track 01 and 02 have 60 seconds of warm-up and a separate 60-second
+terminal drain. Track 03 uses 5–26 ms of available common warm-up and a separate
+60-second drain. All three have per-market gap measurements. W41–W43 stay sealed.
+
+| Evidence | Inputs and availability | Local append-only campaign record |
+| --- | --- | --- |
+| Track 01 and 02 | 80 distinct normalized Tokyo parquet files across these tracks. Binance and Lighter Robinhood ETH/SOL BBO for Track 01. Entropy, trade.xyz and Lighter Core BBO and funding context for 12 Track 02 pairs. Each frame uses data available by decision time. Signed terminal and hourly model positions are recorded separately from market observations. | `.agent-state/research/dual_track_dev_0460534_20261204/validated_results.json`, per-window `source_hashes.json` and `slot_positions_v1/` |
+| Track 03 | 60 normalized BBO and public-print parquet files from Lighter Robinhood, Arcus and trade.xyz for AMZN, META, MSFT and MU. Order events by collector availability and capture sequence, preserving within-message print order. Across seven windows 38,572 milliseconds contain events from multiple streams. The longest observed target-book gap is 17,550 ms. Read the file hashes and each tape hash before a repeat. | `.agent-state/research/codex_takeover_20261204/track03/input_sources.json`, `ordered_coverage/` and `final_results/identity.json` |
+| Retrospective Lighter Core funding | Public hourly `direction`, `rate` and `value` for ten Core market IDs, obtained December 4. Two bounded requests per market cover opposite endpoint omissions. Match duplicate records by market and slot, require identical cash and rate, then verify against native market statistics within 60 seconds on both sides. The post-slot rate and slot must match and both native indices must imply the published USD amount per base unit within 0.000000005. Of 700 market-hours, 665 meet these checks, 25 lack face-value corroboration and 10 fail slot or rate alignment. | `public_core/receipts.json`, `public_core_inclusive/receipts.json`, `core_bracket_audit.json` and `modeled_funding_attribution.json` under the Track 03 campaign directory above |
+| Retrospective Entropy / trade.xyz funding | The native hourly history has a settlement rate. The public history rows contain no settlement oracle price. A nearby active-asset mark cannot establish the settlement valuation. The retrospective joins use simulated signed quantities immediately before fills at the settlement instant. They leave each unresolved nonzero leg unknown and do not feed later observations into any decision. | `primary_rates.json` and `modeled_funding_attribution.json` in the same campaign |
+
+Track 01 uses the frozen zero-fee Robinhood Standard model. Track 02 charges
+0.90 bp on the primary and zero on the Core hedge in the two frozen arms.
+Track 03 credits zero incentive cash and leaves eligible maker volume unknown.
+The Track 01 execution-quality replay reconciles 937 round trips and 1,058
+exit slices to the same tapes and native reports. It values the signed
+midpoint change after entry and the entry and exit half-spreads separately.
+For Track 02, removing historical settled rates from forward predictions
+changed all 84 derived tapes and preserved all 14 frozen portfolio reports.
+The cost sweeps apply incremental basis points to executed notional. Neither
+public funding receipts nor any of these fee inputs are account fill records.
+For the valuation rule and the public interfaces see the
+[Hyperliquid funding specification](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding)
+and the [Lighter public funding endpoint](https://apidocs.lighter.xyz/reference/fundings).

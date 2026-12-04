@@ -435,6 +435,7 @@ async fn shutdown_flattens_newly_discovered_naked_position_after_settlement_and_
             .with_entropy_lot_size(handles.constraints.entropy_step_size());
         let mut shm_feed = None;
         let mut ctx = LiveExecCtx {
+            owned: Default::default(),
             handles: &handles,
             lighter_trading: &lt_trading,
             journal: &mut journal,
@@ -482,14 +483,7 @@ async fn shutdown_flattens_newly_discovered_naked_position_after_settlement_and_
         } else {
             assert!(exit_res.is_ok(), "unexpected error: {exit_res:?}");
             assert_eq!(order_sizes.lock().unwrap().as_slice(), &["0.4".to_owned()]);
-            assert_eq!(
-                log,
-                vec![
-                    "cancelByCloid".to_owned(),
-                    "order".to_owned(),
-                    "scheduleCancel".to_owned()
-                ]
-            );
+            assert_eq!(log, vec!["cancelByCloid".to_owned(), "order".to_owned()]);
             assert_eq!(engine.inv_entropy(), Decimal::ZERO);
             assert!(matches!(
                 records.last(),
@@ -499,12 +493,13 @@ async fn shutdown_flattens_newly_discovered_naked_position_after_settlement_and_
     }
 }
 
-#[tokio::test]
-async fn shutdown_cancels_only_owned_and_tracked_hl_cloids_ignoring_foreign_shared_orders() {
+async fn shutdown_with_same_epoch_foreign_order(wal_only: bool, foreign_position: bool) {
     let owned_late_cloid = crate::execution::types::HyperliquidCloid::format(1, 9).to_string();
-    let foreign_cloid = crate::execution::types::HyperliquidCloid::format(999, 1).to_string();
+    let foreign_cloid = crate::execution::types::HyperliquidCloid::format(1, 1).to_string();
     let canceled_cloids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let cc = Arc::clone(&canceled_cloids);
+    let flatten_attempts = Arc::new(AtomicUsize::new(0));
+    let attempts = Arc::clone(&flatten_attempts);
     let hl_coin = EntropyLighterConfig::default().hl_coin;
     let foreign_srv = foreign_cloid.clone();
     let owned_srv = owned_late_cloid.clone();
@@ -538,13 +533,20 @@ async fn shutdown_cancels_only_owned_and_tracked_hl_cloids_ignoring_foreign_shar
                     })
                     .to_string(),
                 ),
-                "clearinghouseState" => (200, "OK", hl_state(&hl_coin, None, 10_200)),
+                "clearinghouseState" => (200, "OK", hl_state(&hl_coin, foreign_position.then_some("0.1"), 10_200)),
+                "l2Book" => {
+                    attempts.fetch_add(1, Ordering::AcqRel);
+                    (503, "Service Unavailable", "{}".to_owned())
+                }
                 other => panic!("unexpected HL /info query: {other}"),
             }
         }
         "/exchange" => {
             let v: serde_json::Value = serde_json::from_str(body).unwrap();
             let at = v["action"]["type"].as_str().unwrap_or("");
+            if at == "order" {
+                attempts.fetch_add(1, Ordering::AcqRel);
+            }
             if at == "cancelByCloid" {
                 if let Some(arr) = v["action"]["cancels"].as_array() {
                     let mut guard = cc.lock().unwrap();
@@ -598,6 +600,20 @@ async fn shutdown_cancels_only_owned_and_tracked_hl_cloids_ignoring_foreign_shar
         uuid::Uuid::new_v4()
     ));
     let mut journal = ExecutionJournal::open_and_check_restart(&jpath).unwrap();
+    if wal_only {
+        journal
+            .append(&ExecutionJournalRecord::IntentPendingCreate {
+                client_id: crate::execution::types::HyperliquidCloid::format(1, 17).to_string(),
+                venue: "entropy".to_owned(),
+                market_id: 100_000,
+                side: "buy".to_owned(),
+                qty: "1.0".to_owned(),
+                price: "100".to_owned(),
+                journal_ns: JournalNs(500_000_000),
+                kind: None,
+            })
+            .unwrap();
+    }
     let ledger = Arc::new(ExposureReservationLedger::new(SizeLots::new(1_000)));
     let mut risk = PreTradeRiskPipeline::new(1_000.0).unwrap();
     let res = build_and_reserve_intent(
@@ -646,7 +662,11 @@ async fn shutdown_cancels_only_owned_and_tracked_hl_cloids_ignoring_foreign_shar
                 qty: d("1.0"),
                 limit_price: d("100.0"),
                 sent_at_ms: 10_000,
-                before_pos: Decimal::ZERO,
+                before_pos: if foreign_position {
+                    d("0.1")
+                } else {
+                    Decimal::ZERO
+                },
                 hl_oid: Some(5556),
                 lighter_coi: None,
             }),
@@ -661,6 +681,7 @@ async fn shutdown_cancels_only_owned_and_tracked_hl_cloids_ignoring_foreign_shar
     let mut wm_guard = VenuePositionWatermarkGuard::default();
     let mut shm_feed = None;
     let mut ctx = LiveExecCtx {
+        owned: Default::default(),
         handles: &handles,
         lighter_trading: &lt_trading,
         journal: &mut journal,
@@ -684,10 +705,52 @@ async fn shutdown_cancels_only_owned_and_tracked_hl_cloids_ignoring_foreign_shar
     .await;
     hl_srv.abort();
     lt_srv.abort();
+    let raw = std::fs::read_to_string(&jpath).unwrap();
+    let last: ExecutionJournalRecord = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
     let _ = std::fs::remove_file(&jpath);
-
-    assert!(exit_res.is_ok(), "unexpected error: {exit_res:?}");
+    assert_eq!(flatten_attempts.load(Ordering::Acquire), 0);
+    if foreign_position {
+        assert!(exit_res.is_err());
+        assert!(matches!(
+            last,
+            ExecutionJournalRecord::ShutdownUnverified {
+                unresolved_count: 0,
+                ..
+            }
+        ));
+    } else if wal_only {
+        assert!(exit_res.is_err());
+        assert!(matches!(
+            last,
+            ExecutionJournalRecord::ShutdownUnverified {
+                unresolved_count: 1,
+                ..
+            }
+        ));
+    } else {
+        assert!(exit_res.is_ok(), "unexpected error: {exit_res:?}");
+        assert!(matches!(last, ExecutionJournalRecord::CleanShutdown { .. }));
+    }
     let list = canceled_cloids.lock().unwrap().clone();
-    assert_eq!(list, vec![owned_late_cloid]);
+    let mut expected = vec![owned_late_cloid];
+    if wal_only {
+        expected.push(crate::execution::types::HyperliquidCloid::format(1, 17).to_string());
+    }
+    assert_eq!(list, expected);
     assert!(!list.contains(&foreign_cloid));
+}
+
+#[tokio::test]
+async fn shutdown_cancels_only_owned_and_tracked_hl_cloids_ignoring_foreign_shared_orders() {
+    shutdown_with_same_epoch_foreign_order(false, false).await;
+}
+
+#[tokio::test]
+async fn journal_only_unresolved_intent_prevents_clean_shutdown_without_open_orders() {
+    shutdown_with_same_epoch_foreign_order(true, false).await;
+}
+
+#[tokio::test]
+async fn foreign_position_without_any_owned_fill_sends_no_flatten_and_blocks_restart() {
+    shutdown_with_same_epoch_foreign_order(false, true).await;
 }

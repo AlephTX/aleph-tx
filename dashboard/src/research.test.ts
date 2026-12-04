@@ -357,6 +357,21 @@ describe('research TearSheet & Breaker strict parser', () => {
     expect(withKill.worstBreakerVerdict).toBe('BREAKER_KILLED')
   })
 
+  it('retains an execution-capacity rejection when only the tearsheet is imported', () => {
+    const runs = parseResearchPayload({
+      schema: 'alephtx_quant_tearsheet_v1',
+      track_badge: { track_id: 'track03' },
+      selected_arm: 'quota',
+      recommended_status: 'REJECTED_EXECUTION_CAPACITY',
+      kill_reason: 'infeasible_execution_capacity',
+      breaker: { verdict: 'SURVIVED' },
+    })
+    expect(runs[0]?.killReason).toBe('infeasible_execution_capacity')
+    const summary = summarizeTrackIsolation(runs)[0]
+    expect(summary?.passCount).toBe(0)
+    expect(summary?.rejectedOrIncompleteCount).toBe(1)
+  })
+
   it('respects recommended_status=REJECTED_INCOMPLETE_COVERAGE on survived manifest and paired tearsheet', () => {
     const survivedManifestRejectedCov = {
       schema: 'alephtx_quant_research_run_v1',

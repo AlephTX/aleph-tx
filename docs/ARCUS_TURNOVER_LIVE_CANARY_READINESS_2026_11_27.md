@@ -29,6 +29,7 @@ Arcus-primary zero-points turnover methods (`OPT-01` verified fee tiers: Arcus R
    - Pure strategy state machine: [arcus_rh_turnover.rs](../src/strategy/arcus_rh_turnover.rs)
      (zero `use crate::exchanges::*` imports, zero hot-path heap allocations,
      `#[serde(default, deny_unknown_fields)]`).
+   - Maker shutdown and CancelLease recovery require a complete fills backfill, matching terminal order evidence, and zero unresolved reservations before lease disarm or renewal. The RH hedge journals its client order index before submission. A terminal history row for that order and a covering account position watermark establish the fill quantity and execution VWAP before retry.
    - Standalone runner: [arcus_rh_turnover.rs (bin)](../src/bin/arcus_rh_turnover.rs).
    - Default fail-closed canary profile: [arcus_rh_turnover_canary.toml](../examples/arcus_rh_turnover_canary.toml)
      (`dry_run = true`, `live_enabled = false`, `$100` clip, `$200` max inventory,

@@ -12,7 +12,6 @@ Pure Python stdlib only (verified under `python3 -I` and `python3 -S`). Enforces
 from __future__ import annotations
 
 import argparse
-import fcntl
 import hashlib
 import json
 import math
@@ -560,6 +559,29 @@ def _normalize_report_track(raw_track: Any, *, expected_track: str) -> str:
     )
 
 
+def funding_slot_evidence(report: dict[str, Any]) -> tuple[int, bool | None]:
+    """Return a lower bound on missing settlements and whether the slot audit is complete."""
+    attribution = report.get("funding_attribution")
+    sources = [report, attribution] if isinstance(attribution, dict) else [report]
+    counts = [source[key] for source in sources
+              for key in ("portfolio_unverified_settlement_slots", "unverified_settlement_slots") if key in source]
+    valid = [n for n in counts if type(n) is int and n >= 0]
+    declared = [source["funding_evidence_complete"] for source in sources if "funding_evidence_complete" in source]
+    symbols = report.get("symbols", report.get("by_symbol", report.get("pairs")))
+    children = symbols.values() if isinstance(symbols, dict) else (symbols if isinstance(symbols, list) else [])
+    audited = []
+    for child in children:
+        leaf = child.get("report", child) if isinstance(child, dict) else None
+        audited.append(funding_slot_evidence(leaf) if isinstance(leaf, dict) else (0, None))
+    missing = max([sum(n for n, _ in audited), *valid])
+    if (missing or len(valid) != len(counts) or any(flag is not True for flag in declared)
+            or any(ok is False for _, ok in audited)):
+        return missing, False
+    if valid or True in declared or (audited and all(ok is True for _, ok in audited)):
+        return missing, True
+    return missing, None
+
+
 def _extract_shadow_window_metrics(raw_rep: dict[str, Any], *, track: str) -> dict[str, Any]:
     report_track = _normalize_report_track(raw_rep.get("track"), expected_track=track)
     real = _num_or_zero(raw_rep.get("realized_pnl_usd"))
@@ -577,29 +599,7 @@ def _extract_shadow_window_metrics(raw_rep: dict[str, Any], *, track: str) -> di
     if funding_pnl_usd is None and isinstance(fa_top, dict):
         funding_pnl_usd = _opt_finite_num(fa_top.get("realized_funding_net_usd"))
 
-    def _extract_unverified_slots(obj: dict[str, Any]) -> int:
-        fa_obj = obj.get("funding_attribution")
-        direct_val: int | None = None
-        if isinstance(fa_obj, dict) and fa_obj.get("unverified_settlement_slots") is not None:
-            direct_val = max(0, _int_or_zero(fa_obj.get("unverified_settlement_slots")))
-        elif obj.get("portfolio_unverified_settlement_slots") is not None:
-            direct_val = max(0, _int_or_zero(obj.get("portfolio_unverified_settlement_slots")))
-        elif obj.get("unverified_settlement_slots") is not None:
-            direct_val = max(0, _int_or_zero(obj.get("unverified_settlement_slots")))
-        sym_sum = 0
-        raw_syms = obj.get("symbols") if "symbols" in obj else obj.get("by_symbol")
-        sym_entries: list[dict[str, Any]] = []
-        if isinstance(raw_syms, list):
-            sym_entries = [s for s in raw_syms if isinstance(s, dict)]
-        elif isinstance(raw_syms, dict):
-            sym_entries = [s for s in raw_syms.values() if isinstance(s, dict)]
-        for s_obj in sym_entries:
-            raw_s_rep = s_obj.get("report")
-            s_rep: dict[str, Any] = raw_s_rep if isinstance(raw_s_rep, dict) else s_obj
-            sym_sum += _extract_unverified_slots(s_rep)
-        return max(direct_val or 0, sym_sum)
-
-    unverified_settlement_slots = _extract_unverified_slots(raw_rep)
+    unverified_settlement_slots, funding_complete = funding_slot_evidence(raw_rep)
     if funding_pnl_usd is None:
         raw_syms = raw_rep.get("symbols") if "symbols" in raw_rep else raw_rep.get("by_symbol")
         sym_entries = (
@@ -616,7 +616,7 @@ def _extract_shadow_window_metrics(raw_rep: dict[str, Any], *, track: str) -> di
                 s_rf = _opt_finite_num(s_fa.get("realized_funding_net_usd"))
                 if s_rf is not None:
                     sym_rf_vals.append(s_rf)
-        if sym_rf_vals:
+        if sym_rf_vals and len(sym_rf_vals) == len(sym_entries):
             funding_pnl_usd = sum(sym_rf_vals)
 
     units: list[dict[str, Any]] = []
@@ -785,11 +785,16 @@ def _extract_shadow_window_metrics(raw_rep: dict[str, Any], *, track: str) -> di
             )
 
     terminal_drain_verified = raw_rep.get("terminal_drain_verified")
+    flat = raw_rep.get("terminal_state_flat")
+    if flat is False:
+        terminal_drain_verified = False
+    elif flat is True and terminal_drain_verified is None:
+        terminal_drain_verified = True
     executable_close_cost_usd = _opt_finite_num(raw_rep.get("executable_close_cost_usd"))
     if (
         executable_close_cost_usd is None
         and residual_notional_usd <= 1e-12
-        and terminal_drain_verified is not False
+        and terminal_drain_verified is True
     ):
         executable_close_cost_usd = 0.0
 
@@ -809,6 +814,7 @@ def _extract_shadow_window_metrics(raw_rep: dict[str, Any], *, track: str) -> di
         "executable_close_cost_usd": executable_close_cost_usd,
         "terminal_drain_verified": terminal_drain_verified,
         "unverified_settlement_slots": unverified_settlement_slots,
+        "funding_evidence_complete": funding_complete,
         "fills": fills,
         "trades": trades,
         "cancels": _int_or_zero(raw_rep.get("cancels")),
@@ -816,6 +822,83 @@ def _extract_shadow_window_metrics(raw_rep: dict[str, Any], *, track: str) -> di
         "lead_shield_cancels": _int_or_zero(raw_rep.get("lead_shield_cancels")),
         "defense_blocked_entries": _int_or_zero(raw_rep.get("defense_blocked_entries")),
         "units": units,
+    }
+
+
+def track03_capacity_evidence(report: dict[str, Any]) -> dict[str, Any]:
+    """Combine portfolio-window quota evidence without crediting unqualified maker turnover."""
+    raw_windows = report.get("windows")
+    by_window = report.get("by_window")
+    if isinstance(raw_windows, list) and raw_windows:
+        rows = raw_windows
+    elif isinstance(by_window, dict) and by_window:
+        rows = list(by_window.values())
+    else:
+        rows = [report]
+    summary = report.get("capacity_summary")
+    summary = summary if isinstance(summary, dict) else {}
+    capacities = [
+        w["capacity"] if isinstance(w, dict) and isinstance(w.get("capacity"), dict) else {}
+        for w in rows
+    ]
+    # An aggregate without per-window detail can carry a verified producer summary.
+    explicit_windows = bool(raw_windows) or bool(by_window)
+    evidence = capacities if explicit_windows or any(capacities) or not summary else [summary]
+    infeasible = False
+    quota_verified = True
+    prestart_clean = True
+    prestart_verified = True
+    qualified: list[float] = []
+    unverified: list[float] = []
+    for cap in evidence:
+        flag = cap.get("quota_feasible", cap.get("quota_feasible_all_windows"))
+        limit = _opt_finite_num(cap.get("budget_max_weight_per_window"))
+        peak = _opt_finite_num(cap.get("peak_1m_budget_weight"))
+        minute_budget = cap.get("budget_window_ms", 60_000) == 60_000
+        violation = minute_budget and limit is not None and peak is not None and peak > limit
+        overflow = _opt_finite_num(cap.get("budget_overflow_dispatches"))
+        infeasible |= flag is False or violation or (overflow is not None and overflow > 0)
+        quota_verified &= flag is True
+        for key in ("orders_before_declared_start", "fills_before_declared_start"):
+            count = _opt_finite_num(cap.get(key))
+            prestart_verified &= count is not None and count >= 0
+            prestart_clean &= count is None or count == 0
+        for field, values in (("qualified_maker_volume_usd", qualified), ("unverified_maker_volume_usd", unverified)):
+            volume = _opt_finite_num(cap.get(field))
+            if volume is not None and volume >= 0:
+                values.append(volume)
+    # Per-window facts and aggregate contradictions must both survive aggregation.
+    if summary:
+        infeasible |= (summary.get("quota_feasible_all_windows") is False
+                       or bool(summary.get("quota_infeasible_windows"))
+                       or (_opt_finite_num(summary.get("budget_overflow_dispatches")) or 0) > 0)
+        prestart_clean &= all(
+            (_opt_finite_num(summary.get(k)) or 0) == 0
+            for k in ("orders_before_declared_start", "fills_before_declared_start")
+        )
+    quota = False if infeasible else (True if quota_verified else None)
+    clean = False if not prestart_clean else (True if prestart_verified else None)
+    caps = [c for c in [*evidence, summary] if c.get("portfolio_cap_usd") is not None]
+    exposure: bool | None = (
+        None if explicit_windows and caps and any(c.get("portfolio_cap_usd") is None for c in evidence)
+        else True
+    )
+    for cap in caps:
+        limit = _opt_finite_num(cap["portfolio_cap_usd"])
+        admitted = _opt_finite_num(cap.get("peak_admitted_entry_exposure_usd"))
+        if limit is None or limit <= 0 or admitted is None or admitted < 0:
+            exposure = None
+        elif admitted > limit + 1e-9:  # Same tolerance as Track03CapacityTracker::admit.
+            exposure = False
+            break
+    requirements = (quota, clean, exposure)
+    return {
+        "quota_feasible": quota,
+        "prestart_clean": clean,
+        "portfolio_cap_feasible": exposure if caps else None,
+        "execution_feasible": False if False in requirements else (None if None in requirements else True),
+        "qualified_maker_volume_usd": sum(qualified) if len(qualified) == len(evidence) else None,
+        "unverified_maker_volume_usd": sum(unverified) if len(unverified) == len(evidence) else None,
     }
 
 
@@ -831,6 +914,9 @@ def _aggregate_shadow_windows(
     tot_traded = tot_residual = tot_hedge_slip = max_intrawindow_dd = 0.0
     tot_fills = tot_trades = tot_cancels = tot_toxic = tot_shield = tot_def_blk = pos_wins = 0
     tot_unverified_settlement_slots = 0
+    unverified_terminal_windows = 0
+    unknown_funding_windows = 0
+    funding_incomplete = False
     funding_values: list[float | None] = []
     close_cost_values: list[float | None] = []
     by_sym: dict[str, dict[str, Any]] = {}
@@ -861,6 +947,11 @@ def _aggregate_shadow_windows(
         tot_unverified_settlement_slots += int(wm["unverified_settlement_slots"])
         funding_values.append(wm["funding_pnl_usd"])
         close_cost_values.append(wm["executable_close_cost_usd"])
+        funding_incomplete |= wm["funding_evidence_complete"] is False
+        if wm["funding_evidence_complete"] is not True:
+            unknown_funding_windows += 1
+        if wm["terminal_drain_verified"] is False:
+            unverified_terminal_windows += 1
         if eq > 0.0:
             pos_wins += 1
         by_window_eq[wid] = round(eq, 4)
@@ -929,9 +1020,14 @@ def _aggregate_shadow_windows(
         else:
             sanitized_windows.append({"window_id": wid, "report": rep, **prov})
 
+    funding_required_but_missing = track == "2" and unknown_funding_windows > 0
+    funding_coverage = False if funding_incomplete or funding_required_but_missing else (
+        None if unknown_funding_windows else True
+    )
     tot_funding: float | None = (
         round(sum(v for v in funding_values if v is not None), 6)
-        if (funding_values and all(v is not None for v in funding_values))
+        if (funding_values and not unknown_funding_windows and not tot_unverified_settlement_slots
+            and all(v is not None for v in funding_values))
         else None
     )
     known_close_cost_usd = round(sum(v for v in close_cost_values if v is not None), 6)
@@ -1020,7 +1116,7 @@ def _aggregate_shadow_windows(
     if cost_killed:
         cost_passed: bool | None = False
         cost_status = "BREAKER_KILLED"
-    elif unknown_close_cost_windows > 0:
+    elif unknown_close_cost_windows > 0 or funding_coverage is False:
         cost_passed = None
         cost_status = "NOT_EVALUATED"
     else:
@@ -1047,7 +1143,7 @@ def _aggregate_shadow_windows(
                 "positive": (real_after > 0.0)
                 and (eq_after > 0.0)
                 and (liq_upper_after > 0.0)
-                and (liq_after is None or liq_after > 0.0),
+                and (liq_after > 0.0 if liq_after is not None else None),
             }
         )
 
@@ -1074,13 +1170,26 @@ def _aggregate_shadow_windows(
         "max_single_window_loss_limit_usd": round(max_window_loss, 6),
         "max_drawdown_limit_usd": round(max_drawdown, 6),
         "unverified_settlement_slots": tot_unverified_settlement_slots,
-        "funding_evidence_complete": tot_unverified_settlement_slots == 0,
+        "funding_evidence_complete": funding_coverage,
     }
+    capacity = track03_capacity_evidence({"windows": [rep for _, rep in window_reports]}) if track == "3" else None
+    if capacity is not None:
+        worst_metrics["capacity_evidence"] = capacity
     if not worst_passed:
         worst_status = "BREAKER_KILLED"
         worst_evaluated = True
         worst_passed_flag: bool | None = False
-    elif tot_unverified_settlement_slots > 0:
+    elif unverified_terminal_windows:
+        worst_status = "NOT_EVALUATED"
+        worst_evaluated = False
+        worst_passed_flag = None
+        worst_metrics["unverified_terminal_windows"] = unverified_terminal_windows
+    elif capacity is not None and capacity["execution_feasible"] is not True:
+        worst_status = "NOT_EVALUATED"
+        worst_evaluated = False
+        worst_passed_flag = None
+        worst_metrics["reason"] = "execution_capacity_unverified_or_infeasible"
+    elif funding_coverage is False:
         worst_status = "NOT_EVALUATED"
         worst_evaluated = False
         worst_passed_flag = None
@@ -1166,8 +1275,10 @@ def _aggregate_shadow_windows(
         "liquidatable_equity_upper_bound_usd": round(tot_liq_upper_bound, 4),
         "total_fees_usd": round(tot_fees, 4),
         "total_funding_pnl_usd": tot_funding,
+        "known_funding_subtotal_usd": known_funding_net_usd if any(v is not None for v in funding_values) else None,
+        "unverified_funding_windows": unknown_funding_windows,
         "unverified_settlement_slots": tot_unverified_settlement_slots,
-        "funding_evidence_complete": tot_unverified_settlement_slots == 0,
+        "funding_evidence_complete": funding_coverage,
         "total_executable_close_cost_usd": tot_close_cost,
         "known_executable_close_cost_usd": round(known_close_cost_usd, 4),
         "unknown_close_cost_windows": unknown_close_cost_windows,
@@ -1214,14 +1325,16 @@ def _aggregate_shadow_windows(
                 "attack_4_cost_sweep",
             ],
             "checks_not_run_by_gateway": [
-                "attack_2_temporal_split",
-                "attack_5_dsr_pbo_and_10h_coverage",
+                "attack_2_param_neighborhood",
+                "attack_5_latency_degradation",
             ],
             "killed_attacks": killed,
             "not_evaluated_attacks": not_evaluated,
             "attacks": attacks,
         },
     }
+    if capacity is not None:
+        out["capacity_evidence"] = capacity
     if track == "1":
         out["trades"] = tot_trades
     elif track == "2":
@@ -1344,6 +1457,8 @@ def run_blind_eval_gateway(
     allowed_data_roots: Sequence[Path] | None = None,
 ) -> dict[str, Any]:
     """Verify integrity/single-shot gates, execute blind eval, and emit sanitized verdict."""
+    import fcntl
+
     expected = expected_manifest_sha256.strip().lower()
     if not _HEX64_RE.match(expected):
         raise ValueError("expected-manifest-sha256 must be 64 lowercase hex chars")
@@ -1496,17 +1611,30 @@ def run_blind_eval_gateway(
                 )
                 overall_rc = proc.returncode
                 try:
-                    parsed_out = json.loads(proc.stdout) if proc.stdout.strip() else {}
-                    sanitized_verdict = _sanitize_summary(parsed_out)
+                    parsed_out = json.loads(proc.stdout)
                 except json.JSONDecodeError:
-                    sanitized_verdict = {
-                        "stdout_lines": len(proc.stdout.splitlines()),
-                        "raw_stdout_redacted": True,
-                    }
-                if window_specs and isinstance(sanitized_verdict, dict):
+                    parsed_out = None
+                if isinstance(parsed_out, dict):
+                    sanitized_verdict = _sanitize_summary(parsed_out)
+                else:
+                    overall_rc = overall_rc or 1
+                    sanitized_verdict = {"invalid_report": True, "stdout_lines": len(proc.stdout.splitlines())}
+                if window_specs:
+                    track = window_specs[0]["track"]
+                    if overall_rc == 0:
+                        try:
+                            _normalize_report_track(sanitized_verdict.get("track"), expected_track=track)
+                        except ValueError:
+                            overall_rc = 1
+                            sanitized_verdict = {
+                                "track_mismatch": True, "expected_track": _EXPECTED_REPORT_TRACK[track],
+                            }
+                    if track == "3" and overall_rc == 0:
+                        sanitized_verdict["capacity_evidence"] = track03_capacity_evidence(sanitized_verdict)
                     sanitized_verdict = {
                         **sanitized_verdict,
                         "multi_window": False,
+                        "research_admission_verdict": "NOT_EVALUATED_BY_GATEWAY",
                         "continuous_session": False,
                         "capital_source": "config_verified",
                         "verified_capital_usd": initial_capital_usd,

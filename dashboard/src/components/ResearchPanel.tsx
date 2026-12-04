@@ -235,7 +235,7 @@ export function ResearchPanel() {
     },
     {
       key: 'windows',
-      label: '10h窗口',
+      label: '窗口数',
       align: 'right',
       sortValue: (r) => r.windowCount,
       render: (r) => (r.windowCount === null ? DASH : String(r.windowCount)),
@@ -554,7 +554,7 @@ export function ResearchPanel() {
                 <CurveSvg
                   values={activeRun.cumulativeNetCashUsd}
                   labels={activeRun.windowIds}
-                  title="连续 10h 窗口累计净现金 (USD)"
+                  title={activeRun.coverageSufficient10h === true ? "各 10 小时窗口累计净现金 (USD)" : "各观测窗口累计净现金 (USD)"}
                   unit="usd"
                 />
                 <CurveSvg

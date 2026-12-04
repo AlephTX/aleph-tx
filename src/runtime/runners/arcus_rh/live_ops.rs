@@ -1,5 +1,6 @@
 use super::fills::{FillsCursorState, FillsSyncCtx, mandatory_fills_backfill};
-use super::venues::{ArcusOrderSnap, CanaryVenueApi, RhAccountSnap};
+use super::reconcile::verify_canceled_makers;
+use super::venues::{ArcusOrderSnap, CanaryVenueApi};
 use super::{
     FILLS_BACKFILL_MAX_WEIGHT, MAX_FILLS_BUDGET_WAIT_MS, bail_if_rate_limited,
     build_cancel_lease_policy,
@@ -18,7 +19,7 @@ use crate::order_budget::{
 use crate::runtime::live_gateway::LiveVenueGateway;
 use crate::strategy::arcus_rh_turnover::{
     ArcusMakerOms, ArcusRhTurnoverConfig, ArcusRhTurnoverEngine, HedgeDispatch, OrderSide,
-    TurnoverIntentTerminalInput, journal_ns_from_ms, turnover_intent_terminal_record,
+    journal_ns_from_ms,
 };
 use aleph_domain::{Clock, LatencyTrace};
 use anyhow::{Context, Result, bail, ensure};
@@ -165,6 +166,12 @@ pub(crate) async fn recover_cancel_lease<C: Clock>(
             cursor: ctx.cursor,
         };
         mandatory_fills_backfill(&mut fills_ctx, clock, "CancelLease recovery").await?;
+        verify_canceled_makers(
+            &mut fills_ctx,
+            ctx.cfg.max_venue_clock_skew_ms.max(2_000) * 1_000,
+            clock,
+        )
+        .await?;
     }
 
     let pos_ms = clock.now_unix_ms();
@@ -264,20 +271,6 @@ pub(crate) async fn recover_cancel_lease<C: Clock>(
     ctx.engine
         .reconcile_positions(clock.now_unix_ms(), arc_pos, rh_snap.position)?;
 
-    for ord in ctx.oms.drain_all() {
-        ctx.journal.append(&turnover_intent_terminal_record(
-            TurnoverIntentTerminalInput {
-                intent_id: &ord.intent_id,
-                order_id: ord.order_id.clone(),
-                status: "canceled_lease_recovery",
-                filled_qty: ord.applied_fill_qty(),
-                avg_px: ord.price,
-                arc_pos,
-                rh_pos: rh_snap.position,
-                journal_ms: clock.now_unix_ms(),
-            },
-        )?)?;
-    }
     ctx.engine.reset_maker_slots_after_cancel_all();
 
     if let Some(rh_eq) = rh_snap.equity_usd {
@@ -339,7 +332,7 @@ pub(crate) async fn verify_rh_hedge_fill<C: Clock + 'static>(
     let now_ms = clock.now_unix_ms();
     ensure!(
         ctx.rh_budget
-            .admit(now_ms, OrderIntentClass::EmergencyHedge, 3)
+            .admit(now_ms, OrderIntentClass::EmergencyHedge, 4)
             .is_allowed()
             && !ctx.rh_budget.is_halted(),
         "Lighter-RH budget halted before hedge dispatch"
@@ -390,7 +383,17 @@ pub(crate) async fn verify_rh_hedge_fill<C: Clock + 'static>(
     ctx.rh_budget.record_dispatch(clock.now_unix_ms(), 1);
     let place_res = ctx
         .api
-        .rh_place_ioc_hedge(spec.dispatch.side, spec.qty, spec.px)
+        .rh_place_ioc_hedge(spec.dispatch.side, spec.qty, spec.px, &mut |coi| {
+            ctx.journal.append(
+                &crate::execution::ExecutionJournalRecord::IntentAccepted202 {
+                    client_id: spec.intent_id.clone(),
+                    order_id: Some(coi.to_string()),
+                    status: Some("signed_pre_send".to_owned()),
+                    http_status: None,
+                    journal_ns: journal_ns_from_ms(clock.now_unix_ms())?,
+                },
+            )
+        })
         .await;
     trace.set_venue_ack(clock.now_monotonic_ns());
     if let Some(gw) = ctx.gateway {
@@ -407,6 +410,7 @@ pub(crate) async fn verify_rh_hedge_fill<C: Clock + 'static>(
         )?;
     }
 
+    let coi = place_res.context("RH IOC submission unresolved; retaining signed intent")?;
     let initial_delay_ms = ctx
         .opts
         .hedge_verify_initial_delay_ms
@@ -415,17 +419,15 @@ pub(crate) async fn verify_rh_hedge_fill<C: Clock + 'static>(
         tokio::time::sleep(Duration::from_millis(initial_delay_ms)).await;
     }
 
-    let mut verified_snap: Option<(RhAccountSnap, bool)> = None;
-    let mut last_active_cnt: Option<usize> = None;
-    let mut last_snap: Option<RhAccountSnap> = None;
+    let mut verified = None;
     let attempts = ctx.opts.hedge_verify_max_attempts.max(1);
     for attempt in 0..attempts {
         let t_now = clock.now_unix_ms();
-        if !ctx.rh_budget.admit_within_hard_cap(t_now, 2).is_allowed() {
+        if !ctx.rh_budget.admit_within_hard_cap(t_now, 3).is_allowed() {
             ctx.engine.latch_external_halt();
             bail!("Lighter-RH hard-cap/cooldown exhausted during hedge verification");
         }
-        ctx.rh_budget.record_dispatch(t_now, 2);
+        ctx.rh_budget.record_dispatch(t_now, 3);
         let active_cnt = match ctx.api.rh_active_orders_count().await {
             Ok(n) => n,
             Err(err) => {
@@ -454,73 +456,79 @@ pub(crate) async fn verify_rh_hedge_fill<C: Clock + 'static>(
                 return Err(err);
             }
         };
-        let tx_fresh = snap
-            .transaction_time
-            .is_some_and(|ts| state.prev_rh_tx_time.is_none_or(|prev| ts > prev));
-        last_active_cnt = Some(active_cnt);
-        last_snap = Some(snap.clone());
-        if active_cnt == 0 && tx_fresh {
-            verified_snap = Some((snap, true));
-            break;
+        if active_cnt == 0
+            && let Some(order) = ctx
+                .api
+                .rh_terminal_order(coi, ctx.cfg.lighter_rh_market_id)
+                .await?
+        {
+            let filled = rust_decimal::prelude::ToPrimitive::to_f64(&order.filled_base_amount)
+                .context("RH fill size overflow")?;
+            if filled > spec.qty + 1e-12 {
+                ctx.engine.latch_external_halt();
+                bail!("RH terminal quantity outside hedge bounds");
+            }
+            let delta = (snap.position - *state.prev_rh_pos) * spec.dispatch.side.sign();
+            if snap.transaction_time.is_some_and(|ts| {
+                ts >= order.transaction_time
+                    && state
+                        .prev_rh_tx_time
+                        .is_none_or(|prev| ts > prev || (filled == 0.0 && ts == prev))
+            }) && (delta - filled).abs() <= 1e-9
+            {
+                verified = Some((snap, order, filled));
+                break;
+            }
         }
         if attempt + 1 < attempts {
             tokio::time::sleep(Duration::from_millis(ctx.opts.hedge_verify_retry_ms)).await;
         }
     }
 
-    let (snap, tx_fresh) = match verified_snap {
-        Some(pair) => pair,
-        None => {
-            if place_res.is_ok()
-                && last_active_cnt == Some(0)
-                && let Some(snap) = last_snap
-                && (snap.position - *state.prev_rh_pos).abs() <= 1e-12
-            {
-                (snap, false)
-            } else {
-                bail!(
-                    "Lighter-RH hedge fill verification failed: stale transaction_time watermark or non-empty active orders"
-                );
-            }
-        }
-    };
-    ctx.rh_budget.record_success();
-    if tx_fresh {
-        *state.prev_rh_tx_time = snap.transaction_time;
-        *state.rh_unverified_zero_fill_pending = false;
-        *state.rh_zero_fill_recheck_at_ms = None;
+    let (snap, order, filled) = verified.context(
+        "RH hedge missing matching terminal order and position transaction_time watermark; retaining reservation",
+    )?;
+    let avg_px = if order.filled_base_amount.is_zero() {
+        None
     } else {
-        *state.rh_unverified_zero_fill_pending = true;
-        *state.rh_zero_fill_recheck_at_ms = Some(clock.now_unix_ms().saturating_add(1_500));
-    }
-    let after_pos = snap.position;
-    let delta = (after_pos - *state.prev_rh_pos) * spec.dispatch.side.sign();
-    if delta < -pos_tol || delta > spec.qty + pos_tol {
-        ctx.engine.latch_external_halt();
-        bail!(
-            "Lighter-RH position change {delta} outside hedge bounds [0, {}]: prev={}, venue={after_pos}",
-            spec.qty,
-            *state.prev_rh_pos
-        );
-    }
-    let filled = delta.clamp(0.0, spec.qty);
-    *state.prev_rh_pos = after_pos;
-    let failed = place_res.is_err() && filled <= 1e-12;
+        Some(
+            order
+                .filled_quote_amount
+                .filter(|value| *value > rust_decimal::Decimal::ZERO)
+                .context("RH positive fill missing execution notional")?
+                / order.filled_base_amount,
+        )
+    };
+    let engine_px = avg_px
+        .map(|p| rust_decimal::prelude::ToPrimitive::to_f64(&p).context("RH VWAP overflow"))
+        .transpose()?
+        .unwrap_or(spec.px);
     let done_ms = clock.now_unix_ms();
+    ctx.journal
+        .append(&crate::execution::ExecutionJournalRecord::IntentTerminal {
+            client_id: spec.intent_id.clone(),
+            order_id: Some(coi.to_string()),
+            status: order.status,
+            filled_qty: order.filled_base_amount.to_string(),
+            avg_price: avg_px.map(|p| p.to_string()),
+            journal_ns: journal_ns_from_ms(done_ms)?,
+            positions: Some(crate::execution::TurnoverPositionAudit {
+                arc_pos: Some(ctx.engine.metrics().arc_confirmed_pos.to_string()),
+                rh_pos: Some(snap.position.to_string()),
+                open_orders_arcus: None,
+                open_orders_rh: Some(0),
+            }),
+        })?;
+    let zero_without_clock_advance =
+        filled == 0.0 && snap.transaction_time == *state.prev_rh_tx_time;
+    *state.prev_rh_tx_time = snap.transaction_time;
+    *state.prev_rh_pos = snap.position;
+    *state.rh_unverified_zero_fill_pending = zero_without_clock_advance;
+    *state.rh_zero_fill_recheck_at_ms =
+        zero_without_clock_advance.then(|| done_ms.saturating_add(1_500));
+    ctx.rh_budget.record_success();
     ctx.engine
-        .on_hedge_complete(done_ms, spec.dispatch.hedge_id, filled, spec.px, failed)?;
-    ctx.journal.append(&turnover_intent_terminal_record(
-        TurnoverIntentTerminalInput {
-            intent_id: &spec.intent_id,
-            order_id: None,
-            status: if failed { "failed" } else { "completed" },
-            filled_qty: filled,
-            avg_px: spec.px,
-            arc_pos: ctx.engine.metrics().arc_confirmed_pos,
-            rh_pos: after_pos,
-            journal_ms: done_ms,
-        },
-    )?)?;
+        .on_hedge_complete(done_ms, spec.dispatch.hedge_id, filled, engine_px, false)?;
     Ok(())
 }
 
@@ -534,9 +542,6 @@ pub(crate) async fn perform_clean_shutdown<C: Clock>(
         .arcus_cancel_all()
         .await
         .context("cancel all Arcus orders during clean shutdown")?;
-    if let Err(err) = mandatory_fills_backfill(ctx, clock, "clean shutdown").await {
-        tracing::warn!(error = %err, "fills backfill failed during clean shutdown");
-    }
     let arc_open_now = await_arcus_open_orders_cleared(
         ctx.api,
         ctx.ip_bucket,
@@ -545,6 +550,12 @@ pub(crate) async fn perform_clean_shutdown<C: Clock>(
         "clean shutdown",
     )
     .await?;
+    ensure!(
+        arc_open_now.is_empty(),
+        "Arcus open orders remain during clean shutdown"
+    );
+    mandatory_fills_backfill(ctx, clock, "clean shutdown").await?;
+    verify_canceled_makers(ctx, cfg.max_venue_clock_skew_ms.max(2_000) * 1_000, clock).await?;
     let rh_open_now = ctx
         .api
         .rh_active_orders_count()
@@ -574,21 +585,6 @@ pub(crate) async fn perform_clean_shutdown<C: Clock>(
         rh_open_now,
         rh_snap_now.position
     );
-
-    for ord in ctx.oms.drain_all() {
-        ctx.journal.append(&turnover_intent_terminal_record(
-            TurnoverIntentTerminalInput {
-                intent_id: &ord.intent_id,
-                order_id: ord.order_id.clone(),
-                status: "canceled",
-                filled_qty: ord.applied_fill_qty(),
-                avg_px: ord.price,
-                arc_pos: arc_pos_now,
-                rh_pos: rh_snap_now.position,
-                journal_ms: clock.now_unix_ms(),
-            },
-        )?)?;
-    }
 
     if cfg.require_arcus_cancel_lease {
         ctx.api

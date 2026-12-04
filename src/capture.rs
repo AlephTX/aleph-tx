@@ -1,5 +1,6 @@
 //! Compile public market recordings into causal paper replay frames.
 
+mod arrival;
 mod clock;
 mod feeds;
 mod timing;
@@ -188,53 +189,6 @@ pub struct Record<'a> {
     request_sent_at_ms: Option<u64>,
     #[serde(borrow)]
     payload: Option<&'a RawValue>,
-}
-
-impl Record<'_> {
-    fn supports_request_clock(&self) -> bool {
-        match (self.source.as_str(), self.event.as_str()) {
-            ("lighter" | "lighter_robinhood", "message" | "clock_probe")
-            | ("hyperliquid_funding", "message") => true,
-            ("arcus", "message") => self.is_arcus_rest_context(),
-            _ => false,
-        }
-    }
-
-    fn is_arcus_rest_context(&self) -> bool {
-        #[derive(Deserialize)]
-        struct Context<'a> {
-            channel: &'a str,
-            #[serde(rename = "type")]
-            message_type: &'a str,
-            id: &'a str,
-            #[serde(borrow)]
-            contents: Contents<'a>,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Contents<'a> {
-            ctx_kind: &'a str,
-            market_display_name: Option<&'a str>,
-            market: Option<&'a str>,
-        }
-
-        let Some(context) = self
-            .payload
-            .and_then(|raw| serde_json::from_str::<Context<'_>>(raw.get()).ok())
-        else {
-            return false;
-        };
-        let market = match context.contents.ctx_kind {
-            "market_ctx" => context.contents.market_display_name,
-            "hourly_funding_history" => context.contents.market,
-            _ => return false,
-        };
-        context.channel == "funding_and_ctx"
-            && context.message_type == "message"
-            && !context.id.is_empty()
-            && self.market.as_deref() == Some(context.id)
-            && market == Some(context.id)
-    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -965,16 +919,9 @@ pub fn compile_with_options(
                 })?;
         }
         let now = row.available_at_ms;
-        ensure!(
-            row.received_at_ms > 0
-                && now >= row.received_at_ms
-                && now >= last_available_ms
-                && now >= group
-                && row.request_sent_at_ms.is_none_or(|sent| {
-                    sent > 0 && sent <= row.received_at_ms && row.supports_request_clock()
-                }),
-            "invalid capture arrival order"
-        );
+        row.validate_arrival(last_available_ms, group)
+            .with_context(|| format!("capture record {}", compiler.coverage.records + 1))
+            .context("invalid capture arrival order")?;
         last_available_ms = now;
         compiler.coverage.records += 1;
         if row.source == "collector"

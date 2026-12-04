@@ -1,0 +1,64 @@
+//! Signed inventory attributable to this process since its verified flat start.
+use crate::strategy::sequential_basis::SequentialLeg;
+use rust_decimal::Decimal;
+
+#[derive(Default)]
+pub(crate) struct OwnedPositions {
+    entropy: Decimal,
+    lighter: Decimal,
+}
+
+impl OwnedPositions {
+    pub(crate) fn record(&mut self, leg: SequentialLeg, buy: bool, filled: Decimal) {
+        let pos = match leg {
+            SequentialLeg::Entropy => &mut self.entropy,
+            SequentialLeg::Lighter => &mut self.lighter,
+        };
+        *pos += if buy { filled } else { -filled };
+    }
+
+    pub(crate) fn net(&self, leg: SequentialLeg) -> Decimal {
+        match leg {
+            SequentialLeg::Entropy => self.entropy,
+            SequentialLeg::Lighter => self.lighter,
+        }
+    }
+
+    pub(crate) fn reducible(&self, leg: SequentialLeg, account_net: Decimal) -> Decimal {
+        let owned = self.net(leg);
+        if account_net > Decimal::ZERO {
+            owned.max(Decimal::ZERO).min(account_net)
+        } else {
+            owned.min(Decimal::ZERO).max(account_net)
+        }
+    }
+
+    pub(crate) fn matches_account(&self, entropy: Decimal, lighter: Decimal) -> bool {
+        self.entropy == entropy && self.lighter == lighter
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_snapshots_do_not_grant_ownership_or_permit_opposite_side_reductions() {
+        let mut positions = OwnedPositions::default();
+        let (e, l) = (SequentialLeg::Entropy, SequentialLeg::Lighter);
+        for qty in [Decimal::ONE, -Decimal::ONE] {
+            assert_eq!(positions.reducible(e, qty), Decimal::ZERO);
+        }
+        positions.record(e, true, Decimal::new(4, 1));
+        positions.record(l, false, Decimal::new(3, 1));
+        assert!(!positions.matches_account(Decimal::ONE, -Decimal::ONE));
+        assert_eq!(positions.reducible(e, Decimal::ONE), Decimal::new(4, 1));
+        assert_eq!(
+            positions.reducible(e, Decimal::new(2, 1)),
+            Decimal::new(2, 1)
+        );
+        assert_eq!(positions.reducible(e, -Decimal::ONE), Decimal::ZERO);
+        assert_eq!(positions.reducible(l, -Decimal::ONE), -Decimal::new(3, 1));
+        assert_eq!(positions.reducible(l, Decimal::ONE), Decimal::ZERO);
+    }
+}

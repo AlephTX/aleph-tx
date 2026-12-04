@@ -112,6 +112,7 @@ pub async fn run_canary_live(
         handles.hl_market.asset_id,
         session_epoch,
     )?;
+    engine.use_live_cloid_namespace();
     engine.update_entropy_market_policy(Some(&handles.hl_market));
     journal.append(&engine.session_start_journal_record(session_epoch, clock.now_unix_ns()))?;
 
@@ -179,6 +180,7 @@ pub async fn run_canary_live(
     .with_entropy_lot_size(handles.constraints.entropy_step_size());
 
     let mut exec_ctx = LiveExecCtx {
+        owned: Default::default(),
         handles: &handles,
         lighter_trading,
         journal: &mut journal,
@@ -236,6 +238,9 @@ pub async fn run_canary_live(
                     !exec_ctx.active_reservations.is_empty(),
                 ) {
                     super::reconcile_watermark::RefreshDecision::Accept { .. } => {
+                        anyhow::ensure!(exec_ctx.owned.matches_account(inv_e, inv_l),
+                            "venue net position differs from locally confirmed inventory; halting entries");
+                        exec_ctx.engine.set_entry_admission_enabled(true);
                         exec_ctx
                             .handles
                             .lighter_tracker
@@ -253,6 +258,7 @@ pub async fn run_canary_live(
                         );
                     }
                     rejected => {
+                        exec_ctx.engine.set_entry_admission_enabled(false);
                         tracing::warn!(
                             ?rejected,
                             hl_time = dex_st.time,

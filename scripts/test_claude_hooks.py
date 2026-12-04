@@ -28,7 +28,9 @@ from aleph_sealed_eval_gateway import (  # noqa: E402
     PRODUCTION_PREREG_DIR,
     PRODUCTION_RELEASE_JSON,
     PRODUCTION_RUNS_ROOT,
+    _aggregate_shadow_windows,
     _sanitize_summary,
+    funding_slot_evidence,
     run_blind_eval_gateway,
 )
 from aleph_sealed_eval_gateway import (  # noqa: E402
@@ -788,6 +790,25 @@ class SealedEvalGatewayTests(unittest.TestCase):
             self.assertEqual(r_single["verdict"]["capital_source"], "config_verified")
             self.assertEqual(r_single["verdict"]["verified_capital_usd"], 400.0)
 
+            self.assertIsNone(r_single["verdict"]["capacity_evidence"]["qualified_maker_volume_usd"])
+            for i, bad_stdout in enumerate(('{"track":"02_hedge_arbitrage"}', "not a report")):
+                bad_ledger = root / f"invalid-report-{i}.jsonl"
+                with (
+                    mock.patch.dict(
+                        "aleph_sealed_eval_gateway.ALLOWED_EVALUATORS",
+                        {"track01_track02_shadow": (str(fake_eval),)},
+                    ),
+                    mock.patch("aleph_sealed_eval_gateway.subprocess.run",
+                               return_value=subprocess.CompletedProcess([], 0, stdout=bad_stdout, stderr="")),
+                ):
+                    invalid = run_blind_eval_gateway(
+                        prereg_manifest=Path("shadow.json"), expected_manifest_sha256=s_sha,
+                        evaluator="track01_track02_shadow", ledger_path=bad_ledger, runs_root=runs_root,
+                        release_json_path=release_json, prereg_dir=prereg_dir,
+                    )
+                self.assertEqual(invalid["returncode"], 1)
+                self.assertEqual(json.loads(bad_ledger.read_text())["returncode"], 1)
+
             bad_shadow = prereg_dir / "shadow_bad_track.json"
             bad_shadow.write_text(
                 json.dumps({
@@ -1024,6 +1045,13 @@ class SealedEvalGatewayTests(unittest.TestCase):
             def _fake_shadow_ok(cmd, **_kw):
                 seen_cmds.append(list(cmd))
                 rep = {
+                    "terminal_drain_verified": True,
+                    "capacity": {
+                        "quota_feasible": True, "budget_max_weight_per_window": 40,
+                        "peak_1m_budget_weight": 20, "budget_overflow_dispatches": 0,
+                        "orders_before_declared_start": 0, "fills_before_declared_start": 0,
+                        "qualified_maker_volume_usd": None, "unverified_maker_volume_usd": 100000.0,
+                    },
                     "realized_pnl_usd": 4.0,
                     "unrealized_pnl_usd": 0.0,
                     "maker_volume_usd": 100000.0,
@@ -1502,6 +1530,38 @@ class SealedEvalGatewayTests(unittest.TestCase):
             self.assertIn("attack_3_worst_window", v["breaker"]["killed_attacks"])
             self.assertEqual(v["breaker"]["verdict"], "BREAKER_KILLED")
 
+    def test_pending_terminal_order_stays_unverified_with_zero_position(self) -> None:
+        report = {
+            "track": "03_incentive_turnover", "maker_volume_usd": 1000,
+            "realized_pnl_usd": 3, "terminal_residual_notional_usd": 0,
+            "arms": [{"symbol": sym, "realized_pnl_usd": 1} for sym in ("A", "B", "C")],
+            "capacity": {
+                "quota_feasible": True, "orders_before_declared_start": 0, "fills_before_declared_start": 0,
+            },
+        }
+        for flat in (True, False, None):
+            summary = _aggregate_shadow_windows(
+                [("window", {**report, "terminal_state_flat": flat})], initial_capital_usd=400, m_cum=1,
+            )
+            self.assertEqual(summary["unknown_close_cost_windows"], 0 if flat else 1)
+            self.assertEqual(summary["breaker"]["verdict"], "SURVIVED" if flat else "INCOMPLETE_DIAGNOSTIC")
+            sweep = summary["breaker"]["attacks"]["attack_4_cost_sweep"]["metrics"]["sweep"]
+            self.assertIs(sweep[0]["positive"], True if flat else None)
+
+    def test_partial_or_invalid_settlement_counters_do_not_certify_a_window(self) -> None:
+        self.assertEqual(funding_slot_evidence({}), (0, None))
+        self.assertEqual(funding_slot_evidence({"unverified_settlement_slots": -1}), (0, False))
+        leaves = [{"report": {"unverified_settlement_slots": 0}}, {"report": {}}]
+        self.assertEqual(funding_slot_evidence({"symbols": leaves}), (0, None))
+        leaves[1]["report"]["unverified_settlement_slots"] = 3
+        self.assertEqual(funding_slot_evidence({"symbols": leaves, "unverified_settlement_slots": 0}), (3, False))
+        report = {"track": "02_hedge_arbitrage", "terminal_state_flat": True,
+                  "realized_funding_net_usd": 1.25, "symbols": leaves}
+        summary = _aggregate_shadow_windows([("W01", report)], initial_capital_usd=500, m_cum=1, track="2")
+        self.assertIsNone(summary["total_funding_pnl_usd"])
+        self.assertEqual(summary["known_funding_subtotal_usd"], 1.25)
+        self.assertFalse(summary["funding_evidence_complete"])
+
     def test_shadow_multi_window_typed_track_adapters_and_honest_scoring(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1575,6 +1635,7 @@ class SealedEvalGatewayTests(unittest.TestCase):
             # 1. Track 01 authentic report schema (no maker_volume_usd/taker_volume_usd)
             def _fake_t1(cmd, **_kw):
                 rep = {
+                    "terminal_drain_verified": True,
                     "track": "01_quant_profit",
                     "capital_usd": 400.0,
                     "equity_usd": 405.0,
@@ -1631,6 +1692,8 @@ class SealedEvalGatewayTests(unittest.TestCase):
             # 2. Track 02 authentic report schema (`pairs` keyed by `label`)
             def _fake_t2(cmd, **_kw):
                 rep = {
+                    "terminal_drain_verified": True,
+                    "portfolio_unverified_settlement_slots": 0,
                     "track": "02_hedge_arbitrage",
                     "realized_pnl_usd": 6.0,
                     "unrealized_pnl_usd": 0.0,
@@ -1732,6 +1795,13 @@ class SealedEvalGatewayTests(unittest.TestCase):
             # 4. Track 03 single-symbol realized-profitable flat run -> INCOMPLETE_DIAGNOSTIC (NOT SURVIVED)
             def _fake_t3_single_flat(cmd, **_kw):
                 rep = {
+                    "terminal_drain_verified": True,
+                    "capacity": {
+                        "quota_feasible": True, "budget_max_weight_per_window": 40,
+                        "peak_1m_budget_weight": 20, "budget_overflow_dispatches": 0,
+                        "orders_before_declared_start": 0, "fills_before_declared_start": 0,
+                        "qualified_maker_volume_usd": None, "unverified_maker_volume_usd": 100000.0,
+                    },
                     "track": "03_incentive_turnover",
                     "realized_pnl_usd": 5.0,
                     "unrealized_pnl_usd": 0.0,

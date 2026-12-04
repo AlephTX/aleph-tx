@@ -749,3 +749,52 @@ fn track01_report_tracks_traded_and_open_notional() {
     assert!(exited.open_notional_usd.abs() < 1e-9);
     assert!(exited.arms[0].open_notional_usd.abs() < 1e-9);
 }
+
+#[test]
+fn track03_invalid_book_cancels_once_and_keeps_fills_until_effective() {
+    let t = 1_795_564_800_000;
+    let day = utc_day_from_ms(t);
+    for path in 0..4 {
+        let mut cfg = t3_p0_cfg();
+        cfg.arms[0].cancel_delay_ms = 200;
+        let mut s = Track03ShadowSession::new(cfg, day).unwrap();
+        let touch = t3_touch(99.98, 100.02, 20.0, t);
+        s.on_target_bbo(1006, t, touch, day).unwrap();
+        let exposure = s.portfolio_exposure();
+        assert!(exposure.1 > 0.0);
+        for dt in [100, 150, 300] {
+            let now = t + dt;
+            match path {
+                0 => {
+                    s.on_target_bbo(1006, now, t3_touch(100.02, 99.98, 20.0, t), day)
+                        .unwrap();
+                }
+                1 => {
+                    s.on_target_l2_bbo(1006, now, &[], &[], t, day).unwrap();
+                }
+                2 => {
+                    s.on_target_bbo(1006, now, t3_touch(99.98, 100.02, 20.0, t - 1), day)
+                        .unwrap();
+                }
+                _ => s.clear_arm_quotes(1006, now),
+            }
+            assert_eq!(s.report().cancels, 2);
+            assert_eq!(s.report().capacity.peak_1m_cancel_events, 2);
+            if dt < 300 {
+                assert_eq!(s.portfolio_exposure(), exposure);
+                assert!(!s.report().terminal_state_flat);
+            }
+        }
+        assert!(s.report().terminal_state_flat);
+        assert!(
+            s.on_trade_print(t3_print(t + 350, 99.0, 0.5, false, t + 299, day))
+                .unwrap()
+        );
+        assert!(
+            !s.on_trade_print(t3_print(t + 351, 99.0, 0.5, false, t + 300, day))
+                .unwrap()
+        );
+        assert_eq!(s.report().cancel_in_flight_toxic_fills, 1);
+        assert_eq!(s.report().maker_fills, 1);
+    }
+}

@@ -577,3 +577,85 @@ fn pretrade_pipeline_blocks_entries_and_always_admits_reducing_orders() {
     assert!(eval(&mut pipe, &engine, true, 9, false, true, true, false).is_allowed());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn shutdown_keeps_maker_reserved_and_lease_armed_when_fills_or_terminal_proof_is_missing() {
+    use super::super::live_ops::perform_clean_shutdown;
+    use crate::strategy::arcus_rh_turnover::{MakerPlaceSubmit, turnover_intent_open_record};
+    let clock = SystemClock;
+    for failed_fills in [true, false] {
+        let dir = test_dir("shutdown_unverified_maker");
+        let cfg = base_live_test_cfg(&dir, &dir.join("books"));
+        let srv = spawn_fake_venue(FakeVenueState {
+            next_fills_status: failed_fills.then(|| (503, json!({"error":"transient"}))),
+            rh_tx_time: 100,
+            ..Default::default()
+        })
+        .await;
+        let api = HttpFakeVenueApi::new(srv.base_url.clone());
+        let mut engine = ArcusRhTurnoverEngine::new_live(cfg.clone()).unwrap();
+        let mut oms = ArcusMakerOms::new();
+        let id = "a-0001-000000000001";
+        oms.on_place_submit(MakerPlaceSubmit {
+            order_seq: 1,
+            side: OrderSide::Buy,
+            client_id: id.into(),
+            intent_id: id.into(),
+            price: 100.0,
+            qty: 1.0,
+            now_ms: clock.now_unix_ms(),
+        });
+        let mut journal = ExecutionJournal::open_and_check_restart(&cfg.journal_path).unwrap();
+        journal
+            .write_session_start(
+                "arcus_rh",
+                "turnover",
+                "synthetic",
+                aleph_domain::JournalNs(1),
+            )
+            .unwrap();
+        journal
+            .append(
+                &turnover_intent_open_record(
+                    crate::strategy::arcus_rh_turnover::TurnoverIntentOpenInput {
+                        intent_id: id,
+                        venue: "arcus",
+                        kind: "maker",
+                        side: OrderSide::Buy,
+                        qty: 1.0,
+                        price: 100.0,
+                        market_id: 1,
+                        journal_ms: clock.now_unix_ms(),
+                    },
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut ip_bucket = IpReadBucketGuard::default();
+        let mut cursor = FillsCursorState::default();
+        let mut ctx = FillsSyncCtx {
+            api: &api,
+            ip_bucket: &mut ip_bucket,
+            engine: &mut engine,
+            oms: &mut oms,
+            journal: &mut journal,
+            cursor: &mut cursor,
+        };
+        let err = perform_clean_shutdown(&mut ctx, &cfg, &clock, "synthetic")
+            .await
+            .unwrap_err();
+        if failed_fills {
+            assert!(format!("{err:#}").contains("503"), "{err:#}");
+        } else {
+            assert!(
+                err.to_string().contains("without terminal evidence"),
+                "{err:#}"
+            );
+        }
+        assert!(journal.is_unresolved(id));
+        assert!(oms.total_reserved_qty() > rust_decimal::Decimal::ZERO);
+        assert!(ExecutionJournal::check_clean_restart(&cfg.journal_path).is_err());
+        assert_eq!(srv.state.lock().await.disarm_calls, 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+}

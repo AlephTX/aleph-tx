@@ -583,3 +583,12 @@ per program, followed by untouched periods under the same frozen policy.
 Positive net economics remains the objective. Zero trades, missing evidence
 and losing results remain visible rather than being optimized out of the
 report.
+
+Track 01 shadow replays accept the optional top-level TOML table
+`[replay_window]` with UTC millisecond fields `decision_end_ms` and
+`drain_end_ms`. Decisions include the cutoff tick. Subsequent observed books
+until the inclusive drain end can settle admitted orders and close inventory
+under the configured latency and remaining L1 depth. Record the source coverage
+of both intervals. With this window, `terminal_drain_verified` requires a
+fresh post-cutoff target book for every arm, zero exposure and zero in-flight
+orders.

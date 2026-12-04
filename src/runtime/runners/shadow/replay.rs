@@ -13,17 +13,27 @@ use std::path::Path;
 
 fn read_replay_events(path: &Path) -> Result<Vec<ReplayEvent>> {
     let file = fs::File::open(path).with_context(|| format!("open replay {}", path.display()))?;
-    let reader = BufReader::new(file);
+    parse_replay_events(BufReader::new(file))
+        .with_context(|| format!("read replay {}", path.display()))
+}
+
+fn parse_replay_events(reader: impl BufRead) -> Result<Vec<ReplayEvent>> {
     let mut events = Vec::new();
+    let mut previous_dispatch = None;
     for (line_idx, line) in reader.lines().enumerate() {
-        let line =
-            line.with_context(|| format!("read line {} of {}", line_idx + 1, path.display()))?;
+        let line_number = line_idx + 1;
+        let line = line.with_context(|| format!("read line {line_number}"))?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         let ev: ReplayEvent = serde_json::from_str(trimmed)
-            .with_context(|| format!("parse event at {}:{}", path.display(), line_idx + 1))?;
+            .with_context(|| format!("parse event at line {line_number}"))?;
+        let now_ms = ev.dispatch_ms();
+        if previous_dispatch.is_some_and(|previous| now_ms < previous) {
+            bail!("replay dispatch time regressed at line {line_number}");
+        }
+        previous_dispatch = Some(now_ms);
         events.push(ev);
     }
     Ok(events)
@@ -324,6 +334,21 @@ mod tests {
     use crate::strategy::queue_priority_mm::QueuePriorityMmConfig;
     use crate::strategy::track_shadow::{Track03ArmShadowConfig, UtcSession};
     use crate::strategy::track03_shield::LeadVenueCancelShieldConfig;
+
+    #[test]
+    fn tape_dispatch_time_is_monotonic_across_markets_but_receipts_may_arrive_late() {
+        let first = r#"{"kind":"track3_ref","symbol_id":1,"exchange_id":7,"now_ms":100,"recv_ms":99,"bid":10,"ask":11}"#;
+        let late = r#"{"kind":"track3_print","symbol_id":2,"now_ms":100,"recv_ms":90,"price":10,"size":1,"is_buy_aggressor":true}"#;
+        let regressed = late.replace(r#""now_ms":100"#, r#""now_ms":98"#);
+        assert_eq!(
+            parse_replay_events(format!("{first}\n{late}").as_bytes())
+                .unwrap()
+                .len(),
+            2
+        );
+        let err = parse_replay_events(format!("{first}\n\n{regressed}").as_bytes()).unwrap_err();
+        assert!(err.to_string().contains("regressed at line 3"));
+    }
 
     #[test]
     fn track03_replay_routes_ref_target_and_drops_foreign_or_stale_prints() {

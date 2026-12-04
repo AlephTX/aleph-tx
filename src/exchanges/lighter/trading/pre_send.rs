@@ -41,6 +41,12 @@ pub(crate) enum PlaceOrderPreSendError {
     },
 }
 
+/// Start independent client sequences far apart, with half the 48-bit wire range left to grow.
+pub(super) fn client_order_counter_start(session: uuid::Uuid) -> i64 {
+    let mask = aleph_domain::LighterClientOrderIndex::MAX >> 1;
+    ((session.as_u64_pair().1 & mask) + 1) as i64
+}
+
 impl LighterTrading {
     pub(crate) fn rest_base_url(&self) -> &str {
         &self.base_url
@@ -157,12 +163,40 @@ impl LighterTrading {
         client_order_index: i64,
         filled_qty: Decimal,
         after_pos: Decimal,
-    ) {
-        let Some(tracker) = &self.order_tracker else {
-            return;
-        };
-        if let (Some(filled_f), Some(pos_f)) = (filled_qty.to_f64(), after_pos.to_f64()) {
-            let _ = tracker.confirm_rest_order_terminal(client_order_index, filled_f, pos_f);
+    ) -> anyhow::Result<()> {
+        if let Some(tracker) = &self.order_tracker {
+            anyhow::ensure!(
+                filled_qty
+                    .to_f64()
+                    .zip(after_pos.to_f64())
+                    .is_some_and(|(qty, position)| tracker.confirm_rest_order_terminal(
+                        client_order_index,
+                        qty,
+                        position
+                    )),
+                "terminal proof contradicts tracked Lighter order"
+            );
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod counter_tests {
+    use super::client_order_counter_start;
+    use aleph_domain::LighterClientOrderIndex;
+    use uuid::Uuid;
+
+    #[test]
+    fn session_bits_choose_independent_valid_counter_starts_with_headroom() {
+        for bits in [0, 1, 1 << 46, u64::MAX] {
+            let start = client_order_counter_start(Uuid::from_u128(bits.into())) as u64;
+            assert!(LighterClientOrderIndex::new(start).is_ok());
+            assert!(LighterClientOrderIndex::MAX - start >= (1 << 47) - 1);
+        }
+        assert_ne!(
+            client_order_counter_start(Uuid::from_u128(1)),
+            client_order_counter_start(Uuid::from_u128(2))
+        );
     }
 }

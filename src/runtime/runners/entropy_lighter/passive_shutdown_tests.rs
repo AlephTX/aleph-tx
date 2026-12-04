@@ -482,9 +482,12 @@ async fn passive_budget_expiry_cancel_vs_late_fill_race_converges_from_terminal_
     assert_eq!(confirmed.status, "filled");
 }
 
-async fn run_shutdown_case(exit_reason: LiveLoopExit) -> (Vec<ExecutionJournalRecord>, bool) {
+async fn run_shutdown_case(
+    exit_reason: LiveLoopExit,
+    foreign_lighter_order: bool,
+) -> (Vec<ExecutionJournalRecord>, bool) {
     let (lt_url, lt_cancel_hits, lt_srv) = spawn_lighter_passive_mock(
-        701,
+        if foreign_lighter_order { 702 } else { 701 },
         9701,
         "canceled",
         "0",
@@ -641,6 +644,7 @@ async fn run_shutdown_case(exit_reason: LiveLoopExit) -> (Vec<ExecutionJournalRe
     let mut watermark_guard = VenuePositionWatermarkGuard::default();
     let mut shm_feed = None;
     let mut ctx = LiveExecCtx {
+        owned: Default::default(),
         handles: &handles,
         lighter_trading: &lt_trading,
         journal: &mut journal,
@@ -666,10 +670,16 @@ async fn run_shutdown_case(exit_reason: LiveLoopExit) -> (Vec<ExecutionJournalRe
     lt_srv.abort();
     hl_srv.abort();
 
-    assert!(hl_cancel_hits.load(Ordering::Acquire) >= 1);
-    assert!(lt_cancel_hits.load(Ordering::Acquire) >= 1);
-    assert!(active_reservations.is_empty());
-    assert_eq!(ledger.reserved_lots(), SizeLots::ZERO);
+    assert_eq!(hl_cancel_hits.load(Ordering::Acquire), 0);
+    if foreign_lighter_order {
+        assert_eq!(lt_cancel_hits.load(Ordering::Acquire), 0);
+        assert!(!active_reservations.is_empty());
+        assert!(ledger.reserved_lots() > SizeLots::ZERO);
+    } else {
+        assert_eq!(lt_cancel_hits.load(Ordering::Acquire), 1);
+        assert!(active_reservations.is_empty());
+        assert_eq!(ledger.reserved_lots(), SizeLots::ZERO);
+    }
 
     let raw = std::fs::read_to_string(&jpath).unwrap();
     let _ = std::fs::remove_file(&jpath);
@@ -683,16 +693,17 @@ async fn run_shutdown_case(exit_reason: LiveLoopExit) -> (Vec<ExecutionJournalRe
 
 #[tokio::test]
 async fn unified_shutdown_cancels_and_settles_across_signal_kill_switch_and_abnormal_exit() {
-    let (sig_records, sig_ok) = run_shutdown_case(LiveLoopExit::SignalShutdown).await;
+    let (sig_records, sig_ok) = run_shutdown_case(LiveLoopExit::SignalShutdown, false).await;
     assert!(sig_ok);
     assert!(matches!(
         sig_records.last(),
         Some(ExecutionJournalRecord::CleanShutdown { .. })
     ));
 
-    let (ks_records, ks_ok) = run_shutdown_case(LiveLoopExit::KillSwitch(PathBuf::from(
-        "/tmp/kill_switch_test",
-    )))
+    let (ks_records, ks_ok) = run_shutdown_case(
+        LiveLoopExit::KillSwitch(PathBuf::from("/tmp/kill_switch_test")),
+        false,
+    )
     .await;
     assert!(!ks_ok);
     assert!(matches!(
@@ -704,7 +715,7 @@ async fn unified_shutdown_cancels_and_settles_across_signal_kill_switch_and_abno
     ));
 
     let (err_records, err_ok) =
-        run_shutdown_case(LiveLoopExit::AbnormalError(anyhow::anyhow!("boom"))).await;
+        run_shutdown_case(LiveLoopExit::AbnormalError(anyhow::anyhow!("boom")), false).await;
     assert!(!err_ok);
     assert!(matches!(
         err_records.last(),
@@ -713,5 +724,15 @@ async fn unified_shutdown_cancels_and_settles_across_signal_kill_switch_and_abno
             reason,
             ..
         }) if reason.contains("boom")
+    ));
+}
+
+#[tokio::test]
+async fn foreign_lighter_open_order_is_untouched_and_missing_owned_proof_blocks_restart() {
+    let (records, clean) = run_shutdown_case(LiveLoopExit::SignalShutdown, true).await;
+    assert!(!clean);
+    assert!(matches!(
+        records.last(),
+        Some(ExecutionJournalRecord::ShutdownUnverified { .. })
     ));
 }

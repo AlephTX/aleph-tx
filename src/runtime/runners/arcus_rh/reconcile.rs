@@ -318,6 +318,33 @@ pub(crate) async fn reconcile_pending_maker_orders<C: Clock>(
     clock: &C,
 ) -> Result<()> {
     let due_seqs = ctx.oms.due_reconcile_seqs(now_ms, private_ws_healthy);
+    reconcile_maker_seqs(ctx, due_seqs, now_ms, max_skew_us, clock).await
+}
+
+/// Cancel-all admission does not prove an individual maker intent terminal.
+pub(crate) async fn verify_canceled_makers<C: Clock>(
+    ctx: &mut FillsSyncCtx<'_>,
+    max_skew_us: u64,
+    clock: &C,
+) -> Result<()> {
+    let seqs = ctx.oms.all_orders().map(|ord| ord.order_seq).collect();
+    reconcile_maker_seqs(ctx, seqs, clock.now_unix_ms(), max_skew_us, clock).await?;
+    ensure!(
+        ctx.oms.is_empty()
+            && ctx.oms.total_reserved_qty().is_zero()
+            && ctx.journal.unresolved_count() == 0,
+        "cancel-all left maker reservations or unresolved order intents without terminal evidence"
+    );
+    Ok(())
+}
+
+async fn reconcile_maker_seqs<C: Clock>(
+    ctx: &mut FillsSyncCtx<'_>,
+    due_seqs: Vec<u64>,
+    now_ms: u64,
+    max_skew_us: u64,
+    clock: &C,
+) -> Result<()> {
     if due_seqs.is_empty() {
         return Ok(());
     }

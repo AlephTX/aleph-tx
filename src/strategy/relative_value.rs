@@ -480,16 +480,16 @@ pub struct WitnessedSettlement {
 
 impl WitnessedSettlement {
     pub(crate) fn valid(&self, schedule: FundingSchedule, guard_ms: u64) -> bool {
-        let low = self.long_cash_low_per_base;
-        let high = self.long_cash_high_per_base;
         guard_ms > 0
             && self.at_ms > 0
             && schedule.matches(self.at_ms)
-            && self
-                .exchange_time_ms
-                .checked_sub(self.at_ms)
-                .is_some_and(|lag| lag <= guard_ms)
-            && self.rate.abs() <= Decimal::ONE
+            && (self.at_ms..=self.at_ms.saturating_add(guard_ms)).contains(&self.exchange_time_ms)
+            && self.valid_cash_bounds()
+    }
+
+    pub(crate) fn valid_cash_bounds(&self) -> bool {
+        let (low, high) = (self.long_cash_low_per_base, self.long_cash_high_per_base);
+        self.rate.abs() <= Decimal::ONE
             && low <= high
             && bounded(low.abs())
             && bounded(high.abs())

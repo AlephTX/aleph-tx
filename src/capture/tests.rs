@@ -105,13 +105,13 @@ fn arcus_rest_context_accepts_request_clock_only_for_matching_public_context() {
     zero_request["request_sent_at_ms"] = json!(0);
     let mut late_request = market_ctx;
     late_request["request_sent_at_ms"] = json!(T + 11);
-    for invalid in [
-        wrong_channel,
-        wrong_market,
-        wrong_context_market,
-        unknown_context,
-        zero_request,
-        late_request,
+    for (invalid, reason) in [
+        (wrong_channel, "request clock unsupported for record"),
+        (wrong_market, "request clock unsupported for record"),
+        (wrong_context_market, "request clock unsupported for record"),
+        (unknown_context, "request clock unsupported for record"),
+        (zero_request, "request time is zero"),
+        (late_request, "request time follows receipt"),
     ] {
         let input = text(&rows_with(invalid));
         let error = compile(
@@ -121,7 +121,7 @@ fn arcus_rest_context_accepts_request_clock_only_for_matching_public_context() {
             &VenueRegistry::default(),
         )
         .unwrap_err();
-        assert_eq!(error.to_string(), "invalid capture arrival order");
+        assert_eq!(error.root_cause().to_string(), reason);
     }
 }
 

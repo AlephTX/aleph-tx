@@ -62,6 +62,7 @@ fn t1_base_cfg(quant_alpha: Option<QuantAlphaV2Config>) -> Track01ShadowConfig {
         ..LeadLagTakerConfig::default()
     };
     Track01ShadowConfig {
+        replay_window: None,
         capital_usd: 10_000.0,
         daily_loss_limit_pct: 0.05,
         daily_loss_state_path: None,
@@ -618,6 +619,7 @@ fn ghost_wiring_track02_depth_clip_carry_exit_hybrid_and_portfolio_allocator() {
         synthetic_rate_limit_bursts: Vec::new(),
         quota_priority: None,
         track02_allocator: alloc,
+        evaluator_sha256: None,
         min_m_cum_trials: None,
         entries: vec![
             PortfolioSymbolSpec {

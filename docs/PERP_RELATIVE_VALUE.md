@@ -102,13 +102,17 @@ the loss cap after fees and booked funding. The report records
 
 For closed-loop portfolio research, pass a `basis-portfolio-replay` manifest
 with each symbol's `config_path` and `tape_path` to the research runner.
-The runner feeds the Rust replay report into Breaker and TearSheet.
+The sealed gateway checks the optional JSON manifest field `evaluator_sha256`
+against the evaluator binary before starting replay. Production requires this
+field to contain 64 lowercase hexadecimal characters. The runner feeds the
+Rust replay report into Breaker and TearSheet.
 File-based `basis-replay` and `basis-portfolio-replay` use the same kernel
 as the live strategy for `sequential_bounded` configurations. The original
 replay engine handles `simultaneous` configurations, including configs that
-omit `execution_mode`. A mixed portfolio uses the original engine for all
-symbols so they share one quota scheduler. `--legacy-replay` explicitly
-selects the original engine.
+omit `execution_mode`. A mixed portfolio requires `--legacy-replay` to select the original engine
+and share one quota scheduler. For witnessed funding, the same-kernel basis
+replay books the lower cash outcome for the signed position and reports the
+upper outcome in `funding_attribution.realized_funding_net_upper_usd`.
 
 With `track02_allocator` enabled, competing symbols enter the quota
 decision once their quotes have been observed. Their books must pass the

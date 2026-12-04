@@ -308,10 +308,20 @@ impl Default for Track01ArmShadowConfig {
     }
 }
 
+/// UTC boundaries for evaluation and exit-only processing, both inclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Track01ReplayWindow {
+    pub decision_end_ms: u64,
+    pub drain_end_ms: u64,
+}
+
 /// Isolated shadow session configuration for Track 01 (`01_quant_profit`).
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Track01ShadowConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay_window: Option<Track01ReplayWindow>,
     pub capital_usd: f64,
     pub daily_loss_limit_pct: f64,
     pub daily_loss_state_path: Option<PathBuf>,
@@ -326,6 +336,7 @@ pub struct Track01ShadowConfig {
 impl Default for Track01ShadowConfig {
     fn default() -> Self {
         Self {
+            replay_window: None,
             capital_usd: 10_000.0,
             daily_loss_limit_pct: 0.02,
             daily_loss_state_path: None,
@@ -334,85 +345,6 @@ impl Default for Track01ShadowConfig {
             defense: None,
             quant_alpha: None,
         }
-    }
-}
-
-impl Track01ShadowConfig {
-    /// Validate capital, loss limits, allowlist membership, unique symbol IDs, and arm strategies.
-    pub fn validate(&self) -> Result<()> {
-        if let Some(ref defense_cfg) = self.defense {
-            defense_cfg.validate()?;
-        }
-        ensure!(
-            self.capital_usd.is_finite() && self.capital_usd > 0.0,
-            "capital_usd must be finite and > 0"
-        );
-        ensure!(
-            self.daily_loss_limit_pct.is_finite()
-                && self.daily_loss_limit_pct > 0.0
-                && self.daily_loss_limit_pct < 1.0,
-            "daily_loss_limit_pct must be finite and in (0, 1)"
-        );
-        ensure!(
-            !self.allowlisted_symbols.is_empty(),
-            "allowlisted_symbols must be non-empty"
-        );
-        for sym in &self.allowlisted_symbols {
-            ensure!(
-                !sym.trim().is_empty(),
-                "allowlisted_symbols must not contain blank entries"
-            );
-        }
-        ensure!(!self.arms.is_empty(), "arms must be non-empty");
-
-        let mut seen_symbol_ids = HashSet::with_capacity(self.arms.len());
-        for arm in &self.arms {
-            ensure!(
-                !arm.symbol.trim().is_empty(),
-                "arm.symbol must be non-empty"
-            );
-            ensure!(
-                self.allowlisted_symbols.iter().any(|s| s == &arm.symbol),
-                "arm symbol '{}' is not in allowlisted_symbols",
-                arm.symbol
-            );
-            ensure!(
-                seen_symbol_ids.insert(arm.symbol_id),
-                "duplicate arm symbol_id {}",
-                arm.symbol_id
-            );
-            ensure!(
-                arm.ref_exchange_id != arm.tgt_exchange_id,
-                "arm '{}' ref_exchange_id and tgt_exchange_id must differ",
-                arm.symbol
-            );
-            if let Some(confirm_id) = arm.confirm_ref_exchange_id {
-                ensure!(
-                    confirm_id != arm.tgt_exchange_id && confirm_id != arm.ref_exchange_id,
-                    "arm '{}' confirm_ref_exchange_id must differ from ref_exchange_id and tgt_exchange_id",
-                    arm.symbol
-                );
-            }
-            ensure!(
-                arm.clip_usd.is_finite() && arm.clip_usd > 0.0,
-                "arm '{}' clip_usd must be finite and > 0",
-                arm.symbol
-            );
-            ensure!(
-                arm.max_l1_depth_fraction.is_finite()
-                    && arm.max_l1_depth_fraction > 0.0
-                    && arm.max_l1_depth_fraction <= 1.0,
-                "arm '{}' max_l1_depth_fraction must be in (0, 1]",
-                arm.symbol
-            );
-            ensure!(
-                arm.taker_fee_bps.is_finite() && arm.taker_fee_bps >= 0.0,
-                "arm '{}' taker_fee_bps must be finite and >= 0",
-                arm.symbol
-            );
-            arm.strategy.validate()?;
-        }
-        Ok(())
     }
 }
 
@@ -756,6 +688,13 @@ impl Track01ShadowSession {
         let Some(&arm_idx) = self.arm_by_symbol_id.get(&symbol_id) else {
             return Ok(None);
         };
+        if self
+            .cfg
+            .replay_window
+            .is_some_and(|w| now_ms > w.drain_end_ms)
+        {
+            return Ok(None);
+        }
         let (ref_obs, confirm_obs, tgt_obs) = {
             let arm = &mut self.arms[arm_idx];
             let max_ref_age_ms = arm.cfg.strategy.max_ref_age_ms;
@@ -828,12 +767,24 @@ impl Track01ShadowSession {
             (Some(ct), Some(FeedObservation::Fresh)) => Some((ct.mid(), ct.recv_ms)),
             _ => None,
         };
-        let action = self.arms[arm_idx].engine.observe_with_confirm(
-            now_ms,
-            (ref_mid, ref_touch.recv_ms),
-            confirm_arg,
-            (tgt_mid, tgt_touch.recv_ms),
-        );
+        let arm = &mut self.arms[arm_idx];
+        let action = if self
+            .cfg
+            .replay_window
+            .is_some_and(|w| now_ms > w.decision_end_ms)
+        {
+            arm.open_pos
+                .map_or(LeadLagAction::Idle, |pos| LeadLagAction::Exit {
+                    side: pos.side,
+                })
+        } else {
+            arm.engine.observe_with_confirm(
+                now_ms,
+                (ref_mid, ref_touch.recv_ms),
+                confirm_arg,
+                (tgt_mid, tgt_touch.recv_ms),
+            )
+        };
 
         let risk_scale = if self.halted {
             0.0
@@ -1060,7 +1011,13 @@ impl Track01ShadowSession {
             pending_entry_notional_usd,
             pending_exit_notional_usd,
             terminal_drain_verified: self.arms.iter().all(|a| {
-                a.open_pos.is_none() && a.pending_entry.is_none() && a.pending_exit.is_none()
+                a.open_pos.is_none()
+                    && a.pending_entry.is_none()
+                    && a.pending_exit.is_none()
+                    && self.cfg.replay_window.is_none_or(|w| {
+                        a.last_tgt_touch
+                            .is_some_and(|t| t.recv_ms > w.decision_end_ms)
+                    })
             }),
             max_drawdown_usd: self.max_drawdown_usd,
             trades,
@@ -2658,16 +2615,14 @@ impl Track03ArmRuntime {
     }
 
     fn is_pure_reducing_order(&self, side: QuoteSide, qty: f64, meta: Track03OrderMeta) -> bool {
-        let half_lot = self.cfg.strategy.lot_size * 0.5;
-        if meta.reduce_only {
-            return match side {
-                QuoteSide::Bid => self.pos_qty < -half_lot && qty <= -self.pos_qty + 1e-12,
-                QuoteSide::Ask => self.pos_qty > half_lot && qty <= self.pos_qty + 1e-12,
-            };
-        }
+        (meta.reduce_only || qty <= self.reducible_qty(side) + 1e-12)
+            && self.reducible_qty(side) > 1e-12
+    }
+
+    fn reducible_qty(&self, side: QuoteSide) -> f64 {
         match side {
-            QuoteSide::Bid => self.pos_qty < -half_lot && qty <= -self.pos_qty + 1e-12,
-            QuoteSide::Ask => self.pos_qty > half_lot && qty <= self.pos_qty + 1e-12,
+            QuoteSide::Bid => (-self.pos_qty).max(0.0),
+            QuoteSide::Ask => self.pos_qty.max(0.0),
         }
     }
 
@@ -2680,40 +2635,20 @@ impl Track03ArmRuntime {
         self.resting_meta[last] = Track03OrderMeta::default();
     }
 
-    fn retire_resting_at(&mut self, idx: usize, retired_at_ms: u64) {
-        let ord = self.scratch_resting[idx].clone();
-        let meta = self.resting_meta[idx];
-        let sent_at = self.pending_cancels.sent_at_ms(&ord.client_id);
-        self.pending_cancels.remove(&ord.client_id);
-        self.push_retired_order(ord, meta, sent_at, retired_at_ms);
-        self.remove_resting_at(idx);
-    }
-
-    fn clear_all_resting(&mut self, retired_at_ms: u64) -> usize {
-        let cancelled = self.scratch_resting.len();
-        while !self.scratch_resting.is_empty() {
-            self.retire_resting_at(0, retired_at_ms);
-        }
-        self.cancels += cancelled as u64;
-        cancelled
-    }
-
-    fn cancel_opening_resting(&mut self, retired_at_ms: u64) -> usize {
-        let mut cancelled = 0;
-        let mut idx = 0;
-        while idx < self.scratch_resting.len() {
-            let side = self.scratch_resting[idx].side;
-            let qty = self.scratch_resting[idx].qty;
-            let meta = self.resting_meta[idx];
-            if self.is_pure_reducing_order(side, qty, meta) {
-                idx += 1;
-            } else {
-                self.retire_resting_at(idx, retired_at_ms);
-                self.cancels += 1;
-                cancelled += 1;
+    /// Pending cancels retain their reservation and remain fillable until the venue deadline.
+    fn cancel_resting_at(&mut self, now_ms: u64, opening_only: bool) -> u32 {
+        self.drain_pending_cancels(now_ms);
+        let mut sent = 0;
+        for pos in (0..self.scratch_resting.len()).rev() {
+            let order = &self.scratch_resting[pos];
+            if opening_only
+                && self.is_pure_reducing_order(order.side, order.qty, self.resting_meta[pos])
+            {
+                continue;
             }
+            sent += u32::from(self.apply_cancel_at(pos, now_ms));
         }
-        cancelled
+        sent
     }
 
     fn mature_markouts(&mut self, mid_now: f64, now_ms: u64) {
@@ -3181,6 +3116,8 @@ pub struct Track03ShadowReport {
     pub crossed_book_drops: u64,
     pub venue_feed_health: Vec<VenueFeedHealthReport>,
     pub arms: Vec<Track03ArmReport>,
+    /// At report time every arm is flat and has no pending IOC, cancel, or resting quote.
+    pub terminal_state_flat: bool,
     pub capacity: Track03CapacityReport,
 }
 
@@ -3317,7 +3254,13 @@ impl Track03ShadowSession {
     fn portfolio_exposure(&self) -> (f64, f64) {
         self.arms.iter().fold((0.0, 0.0), |(pg, wc), a| {
             let mid = a.last_valid_target_touch.map_or(0.0, |t| t.mid());
-            let rq: f64 = a.scratch_resting.iter().map(|r| r.qty).sum::<f64>();
+            let rq: f64 = a
+                .scratch_resting
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !a.resting_meta[*i].reduce_only)
+                .map(|(_, r)| r.qty)
+                .sum::<f64>();
             (
                 pg + (a.pos_qty * mid).abs(),
                 wc + (a.pos_qty.abs() + rq) * mid,
@@ -3373,7 +3316,7 @@ impl Track03ShadowSession {
         self.cfg.capital_usd + pnl
     }
 
-    fn check_equity_and_drawdown(&mut self, utc_day: i32) {
+    fn check_equity_and_drawdown(&mut self, now_ms: u64, utc_day: i32) {
         let equity = self.equity_usd();
         if equity.is_finite() {
             self.peak_equity_usd = self.peak_equity_usd.max(equity);
@@ -3382,18 +3325,29 @@ impl Track03ShadowSession {
         if !self.halted && self.daily_loss.check(equity, utc_day).is_err() {
             self.halted = true;
             for arm in &mut self.arms {
-                let retired_ms = arm.target_feed.last_now_ms.unwrap_or(0);
-                arm.cancel_opening_resting(retired_ms);
+                let sent = arm.cancel_resting_at(now_ms, true);
+                self.capacity.record_tick_dispatches(now_ms, 0, sent, 0);
             }
         }
     }
 
-    /// Clear all resting quotes for `symbol_id` (fail-closed on SHM invalidation/disconnect).
-    pub fn clear_arm_quotes(&mut self, symbol_id: u16) {
-        if let Some(&idx) = self.arm_by_symbol_id.get(&symbol_id) {
-            let retired_ms = self.arms[idx].target_feed.last_now_ms.unwrap_or(0);
-            self.arms[idx].clear_all_resting(retired_ms);
+    /// Request cancellation of this arm's quotes at the SHM invalidation/disconnect time.
+    pub fn clear_arm_quotes(&mut self, symbol_id: u16, now_ms: u64) {
+        if !self.past_declared_end(now_ms)
+            && let Some(&idx) = self.arm_by_symbol_id.get(&symbol_id)
+        {
+            self.cancel_invalid_book_quotes(idx, now_ms);
         }
+    }
+
+    fn cancel_invalid_book_quotes(&mut self, idx: usize, now_ms: u64) {
+        let arm = &mut self.arms[idx];
+        // A regressed callback cannot backdate a cancel ahead of the last observed dispatch clock.
+        let dispatch_ms = now_ms.max(arm.target_feed.last_now_ms.unwrap_or(now_ms));
+        arm.target_feed.last_now_ms = Some(dispatch_ms);
+        let sent = arm.cancel_resting_at(dispatch_ms, false);
+        self.capacity
+            .record_tick_dispatches(dispatch_ms, 0, sent, 0);
     }
 
     /// Record a crossed or malformed SHM book drop detected before `on_target_bbo` / `on_reference_touch`.
@@ -3621,10 +3575,10 @@ impl Track03ShadowSession {
             let Some(&idx) = self.arm_by_symbol_id.get(&symbol_id) else {
                 return Ok(None);
             };
+            self.cancel_invalid_book_quotes(idx, now_ms);
             {
                 let arm = &mut self.arms[idx];
                 arm.target_feed.record_crossed_drop();
-                arm.clear_all_resting(now_ms);
                 if arm
                     .target_feed
                     .last_now_ms
@@ -3634,7 +3588,7 @@ impl Track03ShadowSession {
                     let _ = arm.process_pending_ioc_exits(now_ms, prev_touch, false);
                 }
             }
-            self.check_equity_and_drawdown(utc_day);
+            self.check_equity_and_drawdown(now_ms, utc_day);
             return Ok(None);
         }
         let bids = [(target.bid, target.bid_sz)];
@@ -3665,10 +3619,10 @@ impl Track03ShadowSession {
                     .all(|(p, s)| p.is_finite() && s.is_finite() && *p > 0.0 && *s > 0.0)
         };
         if !valid_levels(bids) || !valid_levels(asks) {
+            self.cancel_invalid_book_quotes(idx, now_ms);
             {
                 let arm = &mut self.arms[idx];
                 arm.target_feed.record_crossed_drop();
-                arm.clear_all_resting(now_ms);
                 if arm
                     .target_feed
                     .last_now_ms
@@ -3678,7 +3632,7 @@ impl Track03ShadowSession {
                     let _ = arm.process_pending_ioc_exits(now_ms, prev_touch, false);
                 }
             }
-            self.check_equity_and_drawdown(utc_day);
+            self.check_equity_and_drawdown(now_ms, utc_day);
             return Ok(None);
         }
         let (bb, bsz) = bids[0];
@@ -3691,15 +3645,15 @@ impl Track03ShadowSession {
                 .observe_bbo(now_ms, bb, ba, recv_ms, max_book_age_ms)
         };
         if obs != FeedObservation::Fresh {
+            self.cancel_invalid_book_quotes(idx, now_ms);
             {
                 let arm = &mut self.arms[idx];
-                arm.clear_all_resting(now_ms);
                 if obs != FeedObservation::ClockRegressed {
                     let prev_touch = arm.last_valid_target_touch;
                     let _ = arm.process_pending_ioc_exits(now_ms, prev_touch, false);
                 }
             }
-            self.check_equity_and_drawdown(utc_day);
+            self.check_equity_and_drawdown(now_ms, utc_day);
             let dl_util = self.daily_loss.drawdown_budget_ratio(self.equity_usd());
             eval_track03_arm_defense(
                 &mut self.arms[idx],
@@ -3719,6 +3673,8 @@ impl Track03ShadowSession {
             recv_ms,
         };
         let in_terminal_drain = self.in_terminal_drain(now_ms);
+        let cancels_before = self.arms[idx].cancels;
+        let fills_before = self.arms[idx].maker_fills + self.arms[idx].taker_exits;
         let delayed_taker_exited = {
             let arm = &mut self.arms[idx];
             // P0 Defect A: evaluate pending IOCs against the PRIOR touch & freshness
@@ -3729,9 +3685,13 @@ impl Track03ShadowSession {
             });
             let ioc_exited = arm.process_pending_ioc_exits(now_ms, prev_touch, prev_book_fresh);
 
+            if prev_touch.is_none_or(|p| (p.recv_ms, p.bid, p.bid_sz) != (recv_ms, bb, bsz)) {
+                arm.rem_bid_sz = (bsz * arm.cfg.max_l1_depth_fraction).max(0.0);
+            }
+            if prev_touch.is_none_or(|p| (p.recv_ms, p.ask, p.ask_sz) != (recv_ms, ba, asz)) {
+                arm.rem_ask_sz = (asz * arm.cfg.max_l1_depth_fraction).max(0.0);
+            }
             arm.last_valid_target_touch = Some(target_touch);
-            arm.rem_bid_sz = (bsz * arm.cfg.max_l1_depth_fraction).max(0.0);
-            arm.rem_ask_sz = (asz * arm.cfg.max_l1_depth_fraction).max(0.0);
             arm.total_book_ticks += 1;
             arm.scratch_book.bids.clear();
             arm.scratch_book.bids.extend_from_slice(bids);
@@ -3746,7 +3706,7 @@ impl Track03ShadowSession {
         };
 
         // Check MTM equity & daily loss brake before sizing any new quotes.
-        self.check_equity_and_drawdown(utc_day);
+        self.check_equity_and_drawdown(now_ms, utc_day);
         let risk_scale = if self.halted {
             0.0
         } else {
@@ -3772,8 +3732,10 @@ impl Track03ShadowSession {
         };
         let caution_scale = self.cfg.defense.map_or(1.0, |c| c.caution_size_scale);
         let mut running_wc = self.portfolio_exposure().1;
-        let fills_before = self.arms[idx].maker_fills + self.arms[idx].taker_exits;
-        let (placed, cancelled, kept, iocs, taker_exited, sess_blocked, resting_orders, arm_halted) = {
+        let owed_other: u32 = (self.arms.iter().enumerate().filter(|(i, _)| *i != idx))
+            .map(|(_, a)| a.scratch_resting.len() as u32 + u32::from(a.pos_qty.abs() > 1e-12))
+            .sum();
+        let (placed, cancelled, kept, iocs, taker_exited, sess_blocked) = {
             let arm = &mut self.arms[idx];
             let sess_blocked = !arm.session_allows(session);
             if sess_blocked {
@@ -3951,7 +3913,6 @@ impl Track03ShadowSession {
                                     defense_blocked_entries += 1;
                                 }
                             } else {
-                                arm.resting_meta[pos].reduce_only = is_pure_reduce;
                                 arm.queue_preserved += 1;
                                 kept += 1;
                             }
@@ -4024,17 +3985,27 @@ impl Track03ShadowSession {
                             arm.engine.on_alo_reject(side, now_ms);
                             continue;
                         }
-                        if !reduce_only {
-                            if self.capacity.admit_entry_order(
+                        // A discretionary passive exit competes for the same venue writes as entry
+                        // quotes. Keep the reserved slots available for cancels and urgent IOCs.
+                        if (!reduce_only || self.capacity.reserves_cancel_headroom())
+                            && self.capacity.admit_entry_order(
                                 now_ms,
-                                running_wc,
-                                final_qty * price,
+                                if reduce_only { 0.0 } else { running_wc },
+                                if reduce_only {
+                                    0.0
+                                } else {
+                                    final_qty * price.max(target_touch.mid())
+                                },
                                 placed as u32 + cancelled as u32 + iocs,
+                                owed_other
+                                    + arm.scratch_resting.len() as u32
+                                    + u32::from(arm.pos_qty.abs() > 1e-12),
                             ) != Track03EntryAdmission::Allowed
-                            {
-                                continue;
-                            }
-                            running_wc += final_qty * price;
+                        {
+                            continue;
+                        }
+                        if !reduce_only {
+                            running_wc += final_qty * price.max(target_touch.mid());
                         }
                         let (activated, queue_ahead) = if delay_ms == 0 {
                             let q_ahead = match side {
@@ -4122,16 +4093,7 @@ impl Track03ShadowSession {
                 iocs += u32::from(arm.taker_exits > t0 || arm.pending_ioc_exits.len() > p0);
             }
             arm.defense_blocked_entries += defense_blocked_entries;
-            (
-                placed,
-                cancelled,
-                kept,
-                iocs,
-                taker_exited,
-                sess_blocked,
-                arm.scratch_resting.len(),
-                arm.halted || session_halted,
-            )
+            (placed, cancelled, kept, iocs, taker_exited, sess_blocked)
         };
 
         let fills_delta =
@@ -4144,14 +4106,15 @@ impl Track03ShadowSession {
             fills_delta,
             self.portfolio_exposure(),
         );
-        self.check_equity_and_drawdown(utc_day);
+        self.check_equity_and_drawdown(now_ms, utc_day);
+        let arm = &self.arms[idx];
         Ok(Some(Track03StepOutcome {
             utc_session: session,
             session_gated: sess_blocked,
-            halted: arm_halted,
-            resting_orders,
+            halted: arm.halted || self.halted,
+            resting_orders: arm.scratch_resting.len(),
             placed,
-            cancelled,
+            cancelled: (arm.cancels - cancels_before) as usize,
             kept,
             taker_exited,
         }))
@@ -4186,7 +4149,6 @@ impl Track03ShadowSession {
         {
             return Ok(false);
         }
-        let session_halted = self.halted;
         let in_terminal_drain = self.in_terminal_drain(now_ms);
         let fills_before = self.arms[idx].maker_fills + self.arms[idx].taker_exits;
         let (filled_any, iocs) = {
@@ -4225,7 +4187,6 @@ impl Track03ShadowSession {
             let cur_mid = touch.mid();
             let mut rem_print = size;
             let mut filled_any = false;
-            let arm_halted = session_halted || arm.halted;
 
             // Process best-level resting orders on `resting_side` in level_idx order:
             // match chronologically earlier `retired_resting` covering `recv_ms` before newer `scratch_resting`.
@@ -4257,14 +4218,15 @@ impl Track03ShadowSession {
                         )
                     };
                     let r_pure_reduce = arm.is_pure_reducing_order(resting_side, r_qty, r_meta);
-                    if arm_halted && !r_pure_reduce {
-                        r_idx += 1;
-                        continue;
-                    }
+                    let executable = if r_meta.reduce_only {
+                        r_qty.min(arm.reducible_qty(resting_side))
+                    } else {
+                        r_qty
+                    };
                     let r_filled = crate::strategy::track03_shield::compute_print_fill_qty(
                         resting_side,
                         r_px,
-                        r_qty,
+                        executable,
                         tol,
                         price,
                         &mut rem_print,
@@ -4306,11 +4268,16 @@ impl Track03ShadowSession {
                     let ord_meta = arm.resting_meta[pos];
                     let is_pure_reduce =
                         arm.is_pure_reducing_order(resting_side, ord_qty, ord_meta);
-                    if !arm_halted || is_pure_reduce {
+                    let executable = if ord_meta.reduce_only {
+                        ord_qty.min(arm.reducible_qty(resting_side))
+                    } else {
+                        ord_qty
+                    };
+                    if executable > 1e-12 {
                         let filled_qty = crate::strategy::track03_shield::compute_print_fill_qty(
                             resting_side,
                             ord_px,
-                            ord_qty,
+                            executable,
                             tol,
                             price,
                             &mut rem_print,
@@ -4396,7 +4363,7 @@ impl Track03ShadowSession {
             (self.arms[idx].maker_fills + self.arms[idx].taker_exits).saturating_sub(fills_before);
         self.capacity
             .record_step(now_ms, 0, sc, iocs, fills_delta, self.portfolio_exposure());
-        self.check_equity_and_drawdown(utc_day);
+        self.check_equity_and_drawdown(now_ms, utc_day);
         Ok(filled_any)
     }
 
@@ -4667,6 +4634,12 @@ impl Track03ShadowSession {
 
         Track03ShadowReport {
             track: "03_incentive_turnover",
+            terminal_state_flat: self.arms.iter().all(|arm| {
+                arm.pos_qty.abs() <= 1e-12
+                    && arm.scratch_resting.is_empty()
+                    && arm.pending_ioc_exits.is_empty()
+                    && arm.pending_cancels.is_empty()
+            }),
             fill_evidence_mode: self.fill_evidence_mode,
             fill_evidence_note: self.fill_evidence_note(),
             capital_usd: self.cfg.capital_usd,
@@ -4736,6 +4709,7 @@ mod tests {
 
     pub(super) fn t1_cfg() -> Track01ShadowConfig {
         Track01ShadowConfig {
+            replay_window: None,
             capital_usd: 10_000.0,
             daily_loss_limit_pct: 0.02,
             daily_loss_state_path: None,
@@ -6098,7 +6072,12 @@ mod tests {
         assert!(out_rth.session_gated);
         assert_eq!(out_rth.resting_orders, 1);
         assert_eq!(s.arms[0].scratch_resting[0].side, QuoteSide::Ask);
-        assert!(s.arms[0].resting_meta[0].reduce_only);
+        // The existing ask offsets the position, but keeping it cannot amend its venue flag.
+        let quote = &s.arms[0].scratch_resting[0];
+        let meta = s.arms[0].resting_meta[0];
+        assert!(!meta.reduce_only);
+        assert!(s.arms[0].is_pure_reducing_order(quote.side, quote.qty, meta));
+        assert!(s.portfolio_exposure().1 > s.portfolio_exposure().0);
         assert_eq!(s.report().session_gated_ticks, 1);
 
         // Weekend session re-enables quoting cleanly.

@@ -295,6 +295,10 @@ impl ExecutionJournal {
         self.unresolved.len()
     }
 
+    pub fn unresolved_client_ids(&self) -> impl Iterator<Item = &str> {
+        self.unresolved.iter().map(String::as_str)
+    }
+
     pub fn is_unresolved(&self, client_id: &str) -> bool {
         self.unresolved.contains(client_id)
     }
@@ -315,6 +319,12 @@ impl ExecutionJournal {
     }
 
     pub fn append(&mut self, record: &ExecutionJournalRecord) -> Result<()> {
+        if matches!(record, ExecutionJournalRecord::CleanShutdown { .. }) {
+            ensure!(
+                self.unresolved.is_empty(),
+                "cannot record clean shutdown with unresolved intents"
+            );
+        }
         if let ExecutionJournalRecord::SessionStart { session_epoch, .. } = record {
             ensure!(
                 *session_epoch == self.session_epoch,

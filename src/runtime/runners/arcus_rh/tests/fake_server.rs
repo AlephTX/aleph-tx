@@ -28,12 +28,14 @@ pub(super) struct FakeVenueState {
     pub(super) disarm_calls: usize,
     pub(super) arm_calls: usize,
     pub(super) cancel_all_calls: usize,
+    pub(super) publish_maker_cancel_proofs: bool,
     pub(super) rh_bbo_calls: usize,
     pub(super) seen_paths: Vec<String>,
     pub(super) seen_arcus_places: Vec<serde_json::Value>,
     pub(super) seen_rh_send_txs: Vec<serde_json::Value>,
     pub(super) fail_disarm: bool,
     pub(super) rh_fill_qty_on_send: f64,
+    pub(super) omit_rh_order_history: bool,
     pub(super) advance_rh_tx_on_send: bool,
     pub(super) rh_send_tx_bump_ms: u64,
     pub(super) exclusive_fills_to: bool,
@@ -106,6 +108,7 @@ pub(super) async fn spawn_fake_venue(initial: FakeVenueState) -> FakeVenueHandle
                     404 => "404 Not Found",
                     405 => "405 Method Not Allowed",
                     429 => "429 Too Many Requests",
+                    503 => "503 Service Unavailable",
                     _ => "500 Internal Server Error",
                 };
                 let payload = resp_json.to_string();
@@ -253,6 +256,21 @@ async fn handle_fake_request(
         }
         ("POST", "/v1/cancelAllOrders") => {
             s.cancel_all_calls += 1;
+            if s.publish_maker_cancel_proofs {
+                for req in s.seen_arcus_places.clone() {
+                    let cid = req["clientId"].as_str().unwrap();
+                    let oid = format!("oid-{cid}");
+                    let now_us = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_micros() as u64;
+                    let row = json!({"orderId":oid,"clientId":cid,"marketId":1,"side":req["side"],
+                        "status":"CANCELED","price":req["price"],"originalSize":req["quantity"],
+                        "remainingSize":req["quantity"],"updatedAt":now_us});
+                    s.arcus_order_lookup.insert(oid, vec![(200, row.clone())]);
+                    s.arcus_order_history.push(row);
+                }
+            }
             (200, json!({ "status": "canceled" }))
         }
         ("POST", "/v1/scheduleCancel") => {
@@ -324,6 +342,18 @@ async fn handle_fake_request(
                     }]
                 }),
             )
+        }
+        ("GET", "/api/v1/accountOrders") => {
+            let mut rows = Vec::new();
+            if s.rh_active_orders == 0 && !s.omit_rh_order_history {
+                for req in &s.seen_rh_send_txs {
+                    let filled = s.rh_fill_qty_on_send;
+                    rows.push(json!({"client_order_index":req["coi"], "market_index":15, "owner_account_index":1,
+                        "filled_base_amount":filled.to_string(), "filled_quote_amount":(filled*req["price"].as_f64().unwrap()).to_string(),
+                        "transaction_time":s.rh_tx_time,"status":if filled>0.0 {"filled"} else {"canceled"}}));
+                }
+            }
+            (200, json!(rows))
         }
         ("POST", "/api/v1/sendTx") => {
             s.seen_rh_send_txs.push(body_json.clone());

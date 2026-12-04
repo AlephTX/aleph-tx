@@ -378,7 +378,7 @@ pub(crate) async fn run_canary_live_inner<C: Clock + 'static>(
         ws.shutdown().await;
     }
     for (seq, mut disp) in rt.active_reservations.drain() {
-        if rt.oms.get(seq).is_some() {
+        if rt.oms.get(seq).is_some() || journal.is_unresolved(&disp.client_id) {
             let _ = disp.disarm_guard();
         } else {
             let _ = disp.release_terminal("arcus_rh_shutdown");

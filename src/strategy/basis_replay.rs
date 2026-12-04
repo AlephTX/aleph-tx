@@ -4157,6 +4157,9 @@ impl PortfolioQuotaPriorityConfig {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortfolioReplayManifest {
+    /// Executable digest checked by the sealed gateway before invoking this replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluator_sha256: Option<String>,
     #[serde(default)]
     pub shared_hedge_budget: Option<ReplayLegBudgetConfig>,
     /// Optional combined paired gross notional cap (`sum(|inv_primary|*pm + |inv_hedge|*hm) <= cap`).
@@ -4183,6 +4186,15 @@ impl PortfolioReplayManifest {
             !self.entries.is_empty(),
             "portfolio replay manifest requires at least one symbol entry"
         );
+        if let Some(digest) = &self.evaluator_sha256 {
+            ensure!(
+                digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "evaluator_sha256 must be 64 lowercase hexadecimal characters"
+            );
+        }
         if let Some(budget) = &self.shared_hedge_budget {
             budget.validate()?;
         }

@@ -75,7 +75,7 @@ pub(crate) async fn admit_or_shutdown(
         return Ok(None);
     }
     if let Some(sig) = sig {
-        handle_canary_shutdown(sig, ctx, Some(&mut state.dms_supervisor)).await?;
+        handle_canary_shutdown(sig, ctx, &mut state.dms_supervisor).await?;
         return Ok(Some(DispatchLoopStep::BreakShutdown));
     }
     Ok(Some(DispatchLoopStep::Continue))
@@ -311,7 +311,7 @@ pub(crate) fn reserve_and_journal_xyz_intent(
             trace,
         },
         &mut state.risk_pipeline,
-        &state.exposure_ledger,
+        &ctx.exposure_ledger,
         &rel_clock,
     )
     .map_err(|(cancelled, reason)| {
@@ -499,12 +499,8 @@ pub(crate) async fn execute_hedge_residual_xyz(
         || (!spec.reduce_only && cons_ntl < min_ntl.min(HL_MIN_ORDER_NOTIONAL_USD))
     {
         emit_basis_snapshot(ctx, state, &v.arc, spec.lease_ok, true);
-        let _ = handle_canary_shutdown(
-            "residual_below_hl_min",
-            ctx,
-            Some(&mut state.dms_supervisor),
-        )
-        .await;
+        let _ =
+            handle_canary_shutdown("residual_below_hl_min", ctx, &mut state.dms_supervisor).await;
         bail!("aborting canary: residual quantized below Hyperliquid minimum lot/notional");
     }
     let cloid = format!("0x{}", uuid::Uuid::new_v4().simple());
@@ -682,12 +678,9 @@ pub(crate) async fn execute_hedge_residual_xyz(
         state.consecutive_residual_rejects = state.consecutive_residual_rejects.saturating_add(1);
         if state.consecutive_residual_rejects >= MAX_CONSECUTIVE_RESIDUAL_REJECTS {
             emit_basis_snapshot(ctx, state, &v.arc, spec.lease_ok, true);
-            let _ = handle_canary_shutdown(
-                "residual_hedge_rejected",
-                ctx,
-                Some(&mut state.dms_supervisor),
-            )
-            .await;
+            let _ =
+                handle_canary_shutdown("residual_hedge_rejected", ctx, &mut state.dms_supervisor)
+                    .await;
             bail!(
                 "aborting canary after {} consecutive HL residual hedge rejections",
                 state.consecutive_residual_rejects

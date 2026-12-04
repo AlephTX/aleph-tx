@@ -307,6 +307,7 @@ async fn hl_delayed_zero_snapshot_after_fill_is_rejected_on_refresh_and_shutdown
         let mut wm_guard = VenuePositionWatermarkGuard::default();
         wm_guard.record_unverified_entropy_fill(1_000, d("1.0"));
         let mut ctx = LiveExecCtx {
+            owned: Default::default(),
             handles: &handles,
             lighter_trading: &lt_trading,
             journal: &mut journal,
@@ -344,7 +345,7 @@ async fn hl_delayed_zero_snapshot_after_fill_is_rejected_on_refresh_and_shutdown
 }
 
 #[tokio::test]
-async fn hl_shutdown_cancels_open_resting_order_and_settles_fill_before_disarming_dms() {
+async fn hl_shutdown_cancels_open_resting_order_and_settles_fill_without_touching_account_dms() {
     let cloid = crate::execution::types::HyperliquidCloid::format(1, 7).to_string();
     for fail_cancel in [false, true] {
         let open_present = Arc::new(AtomicBool::new(true));
@@ -496,6 +497,7 @@ async fn hl_shutdown_cancels_open_resting_order_and_settles_fill_before_disarmin
         let mut wm_guard = VenuePositionWatermarkGuard::default();
         let mut shm_feed = None;
         let mut ctx = LiveExecCtx {
+            owned: Default::default(),
             handles: &handles,
             lighter_trading: &lt_trading,
             journal: &mut journal,
@@ -507,6 +509,7 @@ async fn hl_shutdown_cancels_open_resting_order_and_settles_fill_before_disarmin
             started_mono_ns: sys_clock.now_monotonic_ns().0,
             clock: &sys_clock,
         };
+        ctx.owned.record(SequentialLeg::Entropy, false, d("0.4"));
         let exit_res = finalize_live_shutdown(
             &mut shm_feed,
             &mut ctx,
@@ -524,17 +527,11 @@ async fn hl_shutdown_cancels_open_resting_order_and_settles_fill_before_disarmin
         let log = actions.lock().unwrap().clone();
         if fail_cancel {
             assert!(exit_res.is_err());
-            assert!(
-                !log.iter().any(|a| a == "scheduleCancel"),
-                "scheduleCancel(None) must NOT disarm dead-man switch while HL cancel failed"
-            );
+            assert!(!log.iter().any(|a| a == "scheduleCancel"));
         } else {
             assert!(exit_res.is_ok(), "unexpected error: {exit_res:?}");
             assert!(active_reservations.is_empty());
-            assert_eq!(
-                log,
-                vec!["cancelByCloid".to_owned(), "scheduleCancel".to_owned()]
-            );
+            assert_eq!(log, vec!["cancelByCloid".to_owned()]);
             assert!(raw.contains("\"filled_qty\":\"0.4\""));
             assert!(
                 raw.contains("\"clean_shutdown\""),
@@ -617,11 +614,13 @@ async fn lighter_real_tracker_two_round_open_close_clears_reduce_only_pending_af
     )
     .await
     .unwrap();
-    trading.confirm_tracker_order_terminal(
-        r1.client_order_index,
-        confirmed.filled_qty,
-        confirmed.after_pos,
-    );
+    trading
+        .confirm_tracker_order_terminal(
+            r1.client_order_index,
+            confirmed.filled_qty,
+            confirmed.after_pos,
+        )
+        .unwrap();
     assert_eq!(tracker.reduce_only_pending_exposure(TrackerSide::Sell), 0.0);
 
     tracker.force_sync_position(0.0);

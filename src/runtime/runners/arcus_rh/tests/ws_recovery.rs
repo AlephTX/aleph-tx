@@ -220,7 +220,7 @@ async fn ws_private_fills_skip_steady_state_rest_and_stream_lost_falls_back_to_r
 
     let api = HttpFakeVenueApi::new(server.base_url.clone());
 
-    run_canary_live_with_api(
+    let missing_terminal = run_canary_live_with_api(
         &cfg,
         true,
         &api,
@@ -237,7 +237,12 @@ async fn ws_private_fills_skip_steady_state_rest_and_stream_lost_falls_back_to_r
         &clock,
     )
     .await
-    .unwrap();
+    .expect_err("missing per-order terminal history must block clean shutdown");
+    assert!(
+        missing_terminal
+            .to_string()
+            .contains("without terminal evidence")
+    );
 
     let _ = ws_task.await;
     let steady_state_fills = fills_during_ws.load(Ordering::SeqCst);

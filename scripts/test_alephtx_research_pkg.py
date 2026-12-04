@@ -27,6 +27,11 @@ def _sample_metrics_payload() -> dict[str, object]:
         "windows": [
             {
                 "window_id": f"W{i + 1:02d}",
+                "portfolio_unverified_settlement_slots": 0,
+                "terminal_drain_verified": True,
+                "eval_start_ms": i * 36_000_000,
+                "eval_end_ms": (i + 1) * 36_000_000,
+                "max_gap_ms": 100,
                 "net_cash_usd": 4.0 + (i % 3),
                 "traded_notional_usd": 20_000.0,
                 "max_drawdown_usd": 5.0,

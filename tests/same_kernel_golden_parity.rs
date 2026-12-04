@@ -1016,6 +1016,7 @@ fn build_portfolio_parity_fixture(
             off_hours_imr_multiplier: 1.5,
             max_single_symbol_quota_share: 0.80,
         }),
+        evaluator_sha256: None,
         min_m_cum_trials: None,
         entries: vec![
             PortfolioSymbolSpec {
@@ -1622,6 +1623,7 @@ fn portfolio_same_kernel_wires_realized_funding_into_drawdown_and_settlement_cur
         synthetic_rate_limit_bursts: Vec::new(),
         quota_priority: None,
         track02_allocator: None,
+        evaluator_sha256: None,
         min_m_cum_trials: None,
         entries: vec![PortfolioSymbolSpec {
             symbol: "ETH".into(),

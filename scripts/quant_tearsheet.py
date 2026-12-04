@@ -136,6 +136,8 @@ def resolve_track_badge(payload: Any, track_override: str | None = None) -> dict
             ):
                 raw = "track02"
     norm = (raw or "").strip().lower()
+    if norm in ("1", "2", "3"):
+        return dict(TRACK_BADGE_MAP[f"track0{norm}"])
     if any(tok in norm for tok in ("01", "track1", "track_1", "quant")):
         return dict(TRACK_BADGE_MAP["track01"])
     if any(tok in norm for tok in ("02", "track2", "track_2", "hedge", "arb", "basis")):
@@ -752,7 +754,7 @@ def generate_tearsheet(
     coverage = assess_ten_hour_coverage(
         payload,
         extracted["unwrapped"],
-        payload.get("windows") if isinstance(payload, Mapping) else None,
+        split_role=split_role,
     )
     if coverage["coverage_sufficient_10h"] is False:
         decision_unit = "sub_10h_diagnostic_window"
@@ -1032,7 +1034,7 @@ def render_tearsheet_html(tearsheet: Mapping[str, Any]) -> str:
     cum_svg = _render_line_svg(
         tearsheet["cumulative_net_cash_usd"],
         tearsheet["window_ids"],
-        title="Cumulative Net Cash ($ USD · 10h Independent Windows)",
+        title="Cumulative Net Cash (USD)",
         stroke="#38bdf8",
         fill="#38bdf8",
         unit_prefix="$",
@@ -1055,10 +1057,10 @@ def render_tearsheet_html(tearsheet: Mapping[str, Any]) -> str:
             dsr_eff_val = first_cohort.get("dsr_effective")
 
     stat_rows = [
-        ("10h Windows", str(tearsheet["window_count"])),
+        ("Windows", str(tearsheet["window_count"])),
         ("Total Net Cash (USD)", _fmt_num(risk.get("total_pnl_usd"), 2, "$")),
-        ("Mean Net / 10h Window", _fmt_num(risk.get("mean_pnl_usd"), 2, "$")),
-        ("Per-10h Sharpe Ratio", _fmt_num(moments.get("sr"), 3)),
+        ("Mean Net / Window", _fmt_num(risk.get("mean_pnl_usd"), 2, "$")),
+        ("Per-Window Sharpe Ratio", _fmt_num(moments.get("sr"), 3)),
         ("PSR(SR*=0)", _fmt_pct(stats.get("psr_zero"), 2, scale_100=True)),
         ("DSR (Raw Trials)", _fmt_pct(dsr_raw_val, 2, scale_100=True)),
         ("DSR (Effective N_eff)", _fmt_pct(dsr_eff_val, 2, scale_100=True)),
@@ -1072,8 +1074,8 @@ def render_tearsheet_html(tearsheet: Mapping[str, Any]) -> str:
         ("Bootstrap Total 95% LB", _fmt_num(boot.get("total_ci95_lower"), 2, "$")),
         ("Bootstrap Sharpe 95% LB", _fmt_num(boot.get("sharpe_ci95_lower"), 3)),
         ("Bootstrap p-value", _fmt_num(boot.get("p_value"), 4)),
-        ("Sortino (per 10h unit)", _fmt_num(risk.get("sortino"), 3)),
-        ("Calmar (per 10h unit)", _fmt_num(risk.get("calmar"), 3)),
+        ("Sortino (per window)", _fmt_num(risk.get("sortino"), 3)),
+        ("Calmar (per window)", _fmt_num(risk.get("calmar"), 3)),
         ("Ulcer Index (%)", _fmt_num(risk.get("ulcer_index"), 3)),
         ("Max Drawdown (USD)", _fmt_num(risk.get("max_drawdown_usd"), 2, "$")),
         ("Max Drawdown (%)", _fmt_pct(risk.get("max_drawdown_pct"), 2)),
@@ -1081,6 +1083,12 @@ def render_tearsheet_html(tearsheet: Mapping[str, Any]) -> str:
         ("Win Rate", _fmt_pct(risk.get("win_rate"), 2, scale_100=True)),
         ("Profit Factor", _fmt_num(risk.get("profit_factor"), 3)),
     ]
+    capacity = tearsheet.get("capacity_evidence")
+    if isinstance(capacity, Mapping):
+        stat_rows.extend([
+            ("Venue-qualified maker volume (USD)", _fmt_num(capacity.get("qualified_maker_volume_usd"), 2, "$")),
+            ("Unverified maker volume (USD)", _fmt_num(capacity.get("unverified_maker_volume_usd"), 2, "$")),
+        ])
     stats_html = "".join(
         f"<tr><td>{html.escape(k)}</td><td class=\"num\">{html.escape(v)}</td></tr>"
         for k, v in stat_rows
@@ -1249,7 +1257,8 @@ def render_tearsheet_html(tearsheet: Mapping[str, Any]) -> str:
     <div>
       <h1>{html.escape(title)}</h1>
       <div class="muted">
-        Decision unit: 10h independent window (no 252-day annualization)
+        Decision unit: {html.escape(str(tearsheet.get('decision_unit') or 'unverified_duration_window'))}
+        · Research admission: {html.escape(str(tearsheet.get('recommended_status') or 'NOT_EVALUATED'))}
         · Arm: {html.escape(str(tearsheet.get('selected_arm') or 'default'))}
       </div>
     </div>

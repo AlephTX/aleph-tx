@@ -302,7 +302,7 @@ fn shm_track03<C: Clock>(
                 session.record_venue_crossed_drop(symbol_id, *tgt_exch);
             }
             let ShmSlotDecode::Valid(tgt_slot) = tgt_decoded else {
-                session.clear_arm_quotes(symbol_id);
+                session.clear_arm_quotes(symbol_id, now_ms);
                 continue;
             };
             let target_touch = Track03Touch {

@@ -273,7 +273,7 @@ async fn private_ws_reconnect_recovers_outage_fills_and_positions_mismatch_block
     });
 
     let api = HttpFakeVenueApi::new(server.base_url.clone());
-    run_canary_live_with_api(
+    let missing_terminal = run_canary_live_with_api(
         &cfg,
         true,
         &api,
@@ -291,7 +291,12 @@ async fn private_ws_reconnect_recovers_outage_fills_and_positions_mismatch_block
         &clock,
     )
     .await
-    .unwrap();
+    .expect_err("missing per-order terminal history must block clean shutdown");
+    assert!(
+        missing_terminal
+            .to_string()
+            .contains("without terminal evidence")
+    );
     let _ = ws_task.await;
     assert!(
         saw_nfills_500.load(Ordering::SeqCst),

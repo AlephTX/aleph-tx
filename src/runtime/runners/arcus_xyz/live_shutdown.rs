@@ -20,27 +20,13 @@ use serde_json::json;
 pub(crate) async fn handle_canary_shutdown(
     sig: &str,
     ctx: &LiveStaticCtx<'_>,
-    dms_supervisor: Option<&mut CancelLeaseSupervisor>,
+    dms_supervisor: &mut CancelLeaseSupervisor,
 ) -> Result<()> {
     let cancel_res = ctx
         .handles
         .arc_trading
         .cancel_all_confirmed(Some(ctx.handles.arc_market.market_id))
         .await;
-    let dms_disarm_err = if ctx.cfg.require_arcus_cancel_lease
-        && let Some(supervisor) = dms_supervisor
-    {
-        disarm_arcus_dms_lease(
-            &ctx.handles.arc_trading,
-            supervisor,
-            ARCUS_DMS_TRACK_ID,
-            Some(ctx.handles.arc_market.market_id),
-        )
-        .await
-        .err()
-    } else {
-        None
-    };
     let open_orders_res = retry_with_backoff(
         RECONCILE_MAX_ATTEMPTS,
         RECONCILE_BASE_BACKOFF_MS,
@@ -62,22 +48,29 @@ pub(crate) async fn handle_canary_shutdown(
         .await
         .map(|snap| (snap.inv_arc, snap.inv_xyz));
 
-    let mut disp = classify_shutdown(cancel_res.is_ok(), open_orders_res, rec_res);
-    if let Some(err) = dms_disarm_err
-        && matches!(disp, ShutdownDisposition::Clean)
-    {
-        disp = ShutdownDisposition::CancelUnknown {
-            cancel_ok: true,
-            open_orders_arcus: Some(0),
-            open_orders_hl: Some(0),
-            inv_arc: Some(Decimal::ZERO),
-            inv_xyz: Some(Decimal::ZERO),
-            detail: format!("dms_disarm_failed: {err:#}"),
-        };
-    }
+    let disp = finish_shutdown_verification(
+        classify_shutdown(cancel_res.is_ok(), open_orders_res, rec_res),
+        ctx.journal.unresolved_count(),
+        ctx.exposure_ledger.reserved_lots().0,
+        async {
+            if ctx.cfg.require_arcus_cancel_lease {
+                disarm_arcus_dms_lease(
+                    &ctx.handles.arc_trading,
+                    dms_supervisor,
+                    ARCUS_DMS_TRACK_ID,
+                    Some(ctx.handles.arc_market.market_id),
+                )
+                .await?;
+            }
+            Ok(())
+        },
+    )
+    .await;
     let now_ms = ctx.clock.now_unix_ms();
     let res = match disp {
         ShutdownDisposition::Clean => {
+            ctx.journal
+                .append(&BasisJournalEvent::CleanShutdown { journal_ms: now_ms })?;
             println!(
                 "{}",
                 json!({
@@ -92,8 +85,6 @@ pub(crate) async fn handle_canary_shutdown(
                     "terminal_flat": true,
                 })
             );
-            ctx.journal
-                .append(&BasisJournalEvent::CleanShutdown { journal_ms: now_ms })?;
             Ok(())
         }
         ShutdownDisposition::ResidualPosition { inv_arc, inv_xyz } => {
@@ -200,6 +191,32 @@ pub(crate) async fn handle_canary_shutdown(
     res
 }
 
+async fn finish_shutdown_verification(
+    disposition: ShutdownDisposition,
+    unresolved: usize,
+    reserved: u64,
+    disarm: impl std::future::Future<Output = Result<()>>,
+) -> ShutdownDisposition {
+    if !matches!(disposition, ShutdownDisposition::Clean) {
+        return disposition;
+    }
+    let detail = if unresolved != 0 || reserved != 0 {
+        format!("unresolved intents={unresolved}, reserved lots={reserved}")
+    } else if let Err(err) = disarm.await {
+        format!("dms_disarm_failed: {err:#}")
+    } else {
+        return ShutdownDisposition::Clean;
+    };
+    ShutdownDisposition::CancelUnknown {
+        cancel_ok: true,
+        open_orders_arcus: Some(0),
+        open_orders_hl: Some(0),
+        inv_arc: Some(Decimal::ZERO),
+        inv_xyz: Some(Decimal::ZERO),
+        detail,
+    }
+}
+
 pub(crate) fn emit_basis_snapshot(
     ctx: &LiveStaticCtx<'_>,
     state: &LiveMutableState,
@@ -270,7 +287,8 @@ pub(crate) async fn record_poll_error(
             now_ms as i64,
             format!("consecutive_poll_errors: {}", state.consecutive_poll_errors),
         );
-        let _ = handle_canary_shutdown("consecutive_poll_errors", ctx, None).await;
+        let _ =
+            handle_canary_shutdown("consecutive_poll_errors", ctx, &mut state.dms_supervisor).await;
         bail!(
             "aborting canary after {} consecutive book poll errors",
             state.consecutive_poll_errors
@@ -289,6 +307,33 @@ pub(crate) async fn halt_canary_on_budget(
     if let Some(snap) = arc_snap {
         emit_basis_snapshot(ctx, state, snap, lease_ok, true);
     }
-    let _ = handle_canary_shutdown(reason, ctx, Some(&mut state.dms_supervisor)).await;
+    let _ = handle_canary_shutdown(reason, ctx, &mut state.dms_supervisor).await;
     anyhow::anyhow!("aborting canary: {reason}")
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use std::cell::Cell;
+    #[tokio::test]
+    async fn flat_empty_venues_require_local_terminal_proof_before_dms_disarm() {
+        for (unresolved, reserved, expect_disarm) in [(1, 0, false), (0, 5, false), (0, 0, true)] {
+            let disarmed = Cell::new(false);
+            let disposition = finish_shutdown_verification(
+                ShutdownDisposition::Clean,
+                unresolved,
+                reserved,
+                async {
+                    disarmed.set(true);
+                    Ok(())
+                },
+            )
+            .await;
+            assert_eq!(
+                matches!(disposition, ShutdownDisposition::Clean),
+                expect_disarm
+            );
+            assert_eq!(disarmed.get(), expect_disarm);
+        }
+    }
 }

@@ -228,6 +228,11 @@ async fn fake_venue_cancel_lease_recovery_requires_empty_orders_and_reconciles_s
         arcus_pos: 0.5,
         rh_pos: -0.5,
         rh_tx_time: 120,
+        arcus_order_history: vec![json!({
+            "orderId": "synthetic-clean-order", "clientId": "a-0001-000000000001",
+            "marketId": 1, "side": "BUY", "status": "CANCELED", "price": "99.98",
+            "originalSize": "1", "remainingSize": "1", "updatedAt": clock.now_unix_ms() * 1000
+        })],
         ..Default::default()
     };
     let srv_clean = spawn_fake_venue(init_clean).await;
@@ -304,6 +309,7 @@ async fn fake_venue_202_cancel_order_not_found_stays_pending_until_open_and_disa
     let cfg = base_live_test_cfg(&dir, &shm_path);
 
     let mut init = FakeVenueState {
+        publish_maker_cancel_proofs: true,
         arcus_equity: 250.0,
         rh_equity: 250.0,
         rh_tx_time: 100,

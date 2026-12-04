@@ -217,6 +217,10 @@ Arcus REST market context and hourly funding history can carry
 and checks that the context identifies the same market as the capture
 record. The request clock does not change when the publication becomes
 available to the strategy.
+
+An invalid arrival-order error includes the capture record number and the
+failed clock or context check. The diagnostic omits the original payload.
+
 [Arcus L2](https://docs.arcus.xyz/api-reference/public/get-l2-orderbook-snapshot) ·
 [BULK WebSocket L2](https://docs.bulk.trade/api-reference/ws-market-data)
 

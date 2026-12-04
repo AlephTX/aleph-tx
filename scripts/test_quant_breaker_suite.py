@@ -423,6 +423,32 @@ class QuantBreakerSuiteTest(unittest.TestCase):
         self.assertIsNone(b_none)
         self.assertIsNone(d_none)
 
+    def test_coverage_follows_selected_split_and_by_window_observations(self) -> None:
+        from quant_breaker_suite import assess_ten_hour_coverage
+
+        payload = {
+            "duration_hours": 10, "selection_dev": {"by_window": {
+                "short": {"duration_hours": 1}, "full": {"duration_hours": 10},
+            }},
+            "holdout": {"duration_hours": 10},
+        }
+        cov = assess_ten_hour_coverage(payload, payload, split_role="selection_dev")
+        self.assertFalse(cov["coverage_sufficient_10h"])
+        self.assertTrue(any("window:short:" in reason for reason in cov["incomplete_reasons"]))
+
+    def test_partial_symbol_timestamps_do_not_certify_portfolio_window(self) -> None:
+        from quant_breaker_suite import assess_ten_hour_coverage
+
+        slots_only = [{"window_id": "one", "verified_hourly_slots": 10}]
+        self.assertIsNone(assess_ten_hour_coverage(slots_only, slots_only)["coverage_sufficient_10h"])
+        w = {"duration_hours": 10, "symbols": [
+            {"symbol": "A", "start_ms": 0, "end_ms": 36_000_000, "max_gap_ms": 100},
+            {"symbol": "B", "duration_hours": 10},
+        ]}
+        result = assess_ten_hour_coverage([w], [w])
+        self.assertIsNone(result["coverage_sufficient_10h"])
+        self.assertTrue(any("partial_symbol_intervals" in r for r in result["unverified_reasons"]))
+
     def test_ten_hour_coverage_rejects_partial_windows_short_intersection_and_endpoints_only(self) -> None:
         from quant_breaker_suite import assess_ten_hour_coverage
 

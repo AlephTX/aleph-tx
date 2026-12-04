@@ -76,7 +76,7 @@ pub struct LegSettledFunding {
     pub oracle_price: Decimal,
     pub settlement_currency: String,
     pub pricing_basis: String,
-    pub witnessed_long_cash_per_base: Option<Decimal>,
+    pub witness: Option<crate::strategy::relative_value::WitnessedSettlement>,
 }
 
 /// Separate per-leg realized funding, settlement-currency provenance, and entry-time predicted carry.
@@ -98,6 +98,9 @@ pub struct FundingTimelineAttribution {
     pub primary_leg_realized_funding_usd: f64,
     pub hedge_leg_realized_funding_usd: f64,
     pub realized_funding_net_usd: f64,
+    /// Upper end of the booked funding interval; older reports have no recorded upper bound.
+    #[serde(default)]
+    pub realized_funding_net_upper_usd: Option<f64>,
     #[serde(default)]
     pub unverified_settlement_slots: u64,
     #[serde(default)]
@@ -121,6 +124,7 @@ pub(super) struct FundingTimelineTracker {
     hedge_settlement_events: u64,
     primary_leg_realized_funding_usd: f64,
     hedge_leg_realized_funding_usd: f64,
+    funding_range_width_usd: f64,
     prev_next_settlement_ms: Option<u64>,
     last_forecast_slot_ms: Option<u64>,
     last_primary_funding_bps: Option<f64>,
@@ -150,6 +154,7 @@ impl FundingTimelineTracker {
             hedge_settlement_events: 0,
             primary_leg_realized_funding_usd: 0.0,
             hedge_leg_realized_funding_usd: 0.0,
+            funding_range_width_usd: 0.0,
             prev_next_settlement_ms: None,
             last_forecast_slot_ms: None,
             last_primary_funding_bps: None,
@@ -241,15 +246,14 @@ impl FundingTimelineTracker {
         if !seen.insert(s.at_ms) || inv_leg == Decimal::ZERO {
             return false;
         }
-        let cash = if let Some(witnessed) = s.witnessed_long_cash_per_base {
-            (inv_leg * witnessed).to_f64().unwrap_or(0.0)
+        let (low, high) = if let Some(witness) = s.witness {
+            witness.cash_bounds(inv_leg)
         } else {
-            // HL / standard perp rule: -position * oracle_price * settled_rate (positive rate = longs pay).
-            (-inv_leg * s.oracle_price * s.rate).to_f64().unwrap_or(0.0)
+            let exact = -inv_leg * s.oracle_price * s.rate;
+            (exact, exact)
         };
-        if !cash.is_finite() {
-            return false;
-        }
+        let cash = low.to_f64().expect("decimal fits in f64");
+        self.funding_range_width_usd += high.to_f64().expect("decimal fits in f64") - cash;
         let (realized_usd, leg_events, currency_out, basis_out) = if is_primary {
             (
                 &mut self.primary_leg_realized_funding_usd,
@@ -424,6 +428,7 @@ impl FundingTimelineTracker {
             primary_leg_realized_funding_usd: self.primary_leg_realized_funding_usd,
             hedge_leg_realized_funding_usd: self.hedge_leg_realized_funding_usd,
             realized_funding_net_usd: realized_net,
+            realized_funding_net_upper_usd: Some(realized_net + self.funding_range_width_usd),
             unverified_settlement_slots: unverified_slots,
             unverified_forecast_funding_estimate_usd: unverified_est,
             cash_includes_realized_funding: false,
@@ -455,7 +460,7 @@ mod tests {
             oracle_price: Decimal::from_str_exact(oracle_px).unwrap(),
             settlement_currency: "USD".to_owned(),
             pricing_basis: "settled_oracle".to_owned(),
-            witnessed_long_cash_per_base: None,
+            witness: None,
         }
     }
 
@@ -498,6 +503,40 @@ mod tests {
         assert!((attr.realized_funding_net_usd - 0.0315).abs() < 1e-9);
         assert_eq!(attr.unverified_settlement_slots, 0);
         assert!((attr.net_cash_with_realized_funding_usd - 1.2815).abs() < 1e-9);
+    }
+
+    #[test]
+    fn witnessed_funding_books_lower_cash_for_long_and_short_positions() {
+        let witness = crate::strategy::relative_value::WitnessedSettlement {
+            at_ms: 1_000,
+            exchange_time_ms: 1_001,
+            rate: Decimal::new(1, 4),
+            long_cash_low_per_base: Decimal::new(-3, 2),
+            long_cash_high_per_base: Decimal::new(-1, 2),
+        };
+        let mut payment = mk_settled(1_000, "1.0", "100.0");
+        payment.witness = Some(witness);
+        payment.pricing_basis = "witnessed_cash".to_owned();
+        for (qty, expected_low, expected_high) in
+            [(Decimal::TWO, -0.06, -0.02), (-Decimal::TWO, 0.02, 0.06)]
+        {
+            let mut trk = FundingTimelineTracker::new(None);
+            trk.on_frame_post_action(900, qty, Decimal::ZERO);
+            trk.on_frame_pre_action(
+                1_001,
+                None,
+                &[vec![payment.clone()], vec![]],
+                qty,
+                Decimal::ZERO,
+                100.0,
+                100.0,
+            );
+            let reported = trk.finalize(0.0).unwrap();
+            assert!((reported.net_cash_with_realized_funding_usd - expected_low).abs() < 1e-12);
+            assert!(
+                (reported.realized_funding_net_upper_usd.unwrap() - expected_high).abs() < 1e-12
+            );
+        }
     }
 
     #[test]

@@ -68,8 +68,11 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+#[path = "sequential_basis_orphan.rs"]
+mod orphan;
 #[path = "sequential_basis_portfolio.rs"]
 mod portfolio_ext;
+use orphan::OrphanAttribution;
 pub(crate) use portfolio_ext::SequentialEntryGate;
 
 /// Venue IDs inside [`UnifiedOms`] matching `src/shm_reader.rs` slot conventions.
@@ -1594,7 +1597,11 @@ pub struct ImplementationShortfallRecord {
     pub leg2_hedge_slip_bps: f64,
     pub orphan_unwind_cost_bps: f64,
     pub explicit_fees_bps: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_source: Option<String>,
     pub funding_net_bps: f64,
+    #[serde(default)]
+    pub funding_reconciled: bool,
     pub total_shortfall_bps: f64,
     pub total_shortfall_usd: f64,
     #[serde(default)]
@@ -1623,6 +1630,7 @@ pub struct ShortfallComputeInput {
     pub fill_leg2_px: Decimal,
     pub unwind_px: Decimal,
     pub expected_edge_bps: f64,
+    /// Estimated from configured venue rates; this runner does not ingest paid fee records.
     pub explicit_fees_usd: f64,
     pub funding_net_bps: f64,
     pub outcome: ShortfallOutcome,
@@ -1670,14 +1678,22 @@ impl ImplementationShortfallRecord {
         } else {
             0.0
         };
+        let ref_qty = filled_leg1_qty.max(target_qty).to_f64().unwrap_or(0.0);
+        let weight = |qty: Decimal| {
+            if ref_qty > 0.0 {
+                qty.to_f64().unwrap_or(0.0) / ref_qty
+            } else {
+                0.0
+            }
+        };
         let leg2_hedge_slip_bps = if d2 > 0.0 && f2 > 0.0 && filled_leg2_qty > Decimal::ZERO {
-            sign2 * ((f2 - d2) / d2) * 10_000.0
+            weight(filled_leg2_qty) * sign2 * ((f2 - d2) / d2) * 10_000.0
         } else {
             0.0
         };
         let orphan_unwind_cost_bps = if f1 > 0.0 && uw > 0.0 && unwind_qty > Decimal::ZERO {
             // Unwinding first leg against fill_leg1_px: adverse move + spread is positive shortfall.
-            sign1 * ((f1 - uw) / f1) * 10_000.0
+            weight(unwind_qty) * sign1 * ((f1 - uw) / f1) * 10_000.0
         } else {
             0.0
         };
@@ -1704,7 +1720,10 @@ impl ImplementationShortfallRecord {
         let fill_price_unknown = (filled_leg1_qty > Decimal::ZERO && fill_leg1_px <= Decimal::ZERO)
             || (filled_leg2_qty > Decimal::ZERO && fill_leg2_px <= Decimal::ZERO)
             || (unwind_qty > Decimal::ZERO && unwind_px <= Decimal::ZERO);
-        let fee_unknown = fill_price_unknown || !explicit_fees_usd.is_finite();
+        let any_fill = filled_leg1_qty > Decimal::ZERO
+            || filled_leg2_qty > Decimal::ZERO
+            || unwind_qty > Decimal::ZERO;
+        let fee_unknown = any_fill || !explicit_fees_usd.is_finite();
 
         Self {
             intent_id,
@@ -1728,7 +1747,9 @@ impl ImplementationShortfallRecord {
             leg2_hedge_slip_bps,
             orphan_unwind_cost_bps,
             explicit_fees_bps,
+            fee_source: any_fill.then(|| "configured_rate".to_owned()),
             funding_net_bps,
+            funding_reconciled: false,
             total_shortfall_bps,
             total_shortfall_usd,
             fill_price_unknown,
@@ -1739,10 +1760,7 @@ impl ImplementationShortfallRecord {
 
     pub fn to_log_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| {
-            format!(
-                "{{\"intent_id\":\"{}\",\"total_shortfall_bps\":{:.4}}}",
-                self.intent_id, self.total_shortfall_bps
-            )
+            serde_json::json!({"intent_id": self.intent_id, "fee_unknown": true}).to_string()
         })
     }
 }
@@ -1798,6 +1816,7 @@ pub struct OrphanPending {
     pub orphan_is_buy: bool,
     pub direction_entropy_buy: bool,
     pub orphan_qty: Decimal,
+    attribution: OrphanAttribution,
     pub leg1_avg_px: Decimal,
     pub leg1_fee_usd: f64,
     pub decision_leg1_px: Decimal,
@@ -1926,6 +1945,7 @@ pub struct SequentialBasisEngine {
     entropy_market_id: VenueMarketId,
     lighter_market_id: VenueMarketId,
     intent_seq: u64,
+    hl_cloid_namespace: u64,
     session_epoch: u16,
     last_monotonic_ns: u64,
     dms_valid: bool,
@@ -1999,6 +2019,7 @@ struct OrphanStateEntry<'a> {
     orphan_is_buy: bool,
     direction_entropy_buy: bool,
     orphan_qty: Decimal,
+    attribution: OrphanAttribution,
     leg1_avg_px: Decimal,
     accumulated_fee_usd: f64,
     decision_leg1_px: Decimal,
@@ -2065,6 +2086,7 @@ impl SequentialBasisEngine {
             entropy_market_id: VenueMarketId(entropy_asset_id),
             lighter_market_id: VenueMarketId(lighter_mkt),
             intent_seq: 0,
+            hl_cloid_namespace: u64::from(session_epoch),
             session_epoch,
             last_monotonic_ns: 0,
             dms_valid: true,
@@ -2199,6 +2221,11 @@ impl SequentialBasisEngine {
         );
     }
 
+    /// Journals have independent epoch counters even when their venue account is shared.
+    pub(crate) fn use_live_cloid_namespace(&mut self) {
+        self.hl_cloid_namespace = uuid::Uuid::new_v4().as_u64_pair().0;
+    }
+
     /// Allocate a formatted venue client order ID (`HyperliquidCloid` or Lighter slug).
     pub fn allocate_client_id(&mut self, leg: SequentialLeg) -> String {
         self.next_intent_and_client_id(leg).1
@@ -2209,11 +2236,10 @@ impl SequentialBasisEngine {
         let seq = self.intent_seq;
         let intent_id = format!("el-{:04x}-{seq:08x}", self.session_epoch);
         let client_id = match leg {
-            SequentialLeg::Entropy => crate::execution::types::HyperliquidCloid::format(
-                u64::from(self.session_epoch),
-                seq,
-            )
-            .to_string(),
+            SequentialLeg::Entropy => {
+                crate::execution::types::HyperliquidCloid::format(self.hl_cloid_namespace, seq)
+                    .to_string()
+            }
             SequentialLeg::Lighter => format!("l-{:04x}-{seq:012x}", self.session_epoch),
         };
         (intent_id, client_id)
@@ -2830,10 +2856,17 @@ impl SequentialBasisEngine {
                 orphan_since_ms: inp.now_ms,
                 mono_ns: inp.mono_ns,
                 intent_id: pending.intent_id,
-                orphan_leg: pending.leg,
+                orphan_leg: if pending.is_exit { leg2 } else { pending.leg },
                 orphan_is_buy: pending.first_leg_is_buy,
                 direction_entropy_buy: pending.direction_entropy_buy,
                 orphan_qty: inp.filled_qty,
+                attribution: OrphanAttribution::new(
+                    pending.leg,
+                    pending.first_leg_is_buy,
+                    inp.filled_qty,
+                    Decimal::ZERO,
+                    Decimal::ZERO,
+                ),
                 leg1_avg_px: inp.avg_fill_px,
                 accumulated_fee_usd: inp.fee_usd,
                 decision_leg1_px: pending.decision_leg1_px,
@@ -3055,6 +3088,13 @@ impl SequentialBasisEngine {
             orphan_is_buy,
             direction_entropy_buy: pending.direction_entropy_buy,
             orphan_qty: residual_qty,
+            attribution: OrphanAttribution::new(
+                pending.leg1,
+                pending.leg1_is_buy,
+                pending.leg1_filled_qty,
+                inp.filled_qty,
+                inp.avg_fill_px,
+            ),
             leg1_avg_px: pending.leg1_avg_px,
             accumulated_fee_usd: pending.leg1_fee_usd + inp.fee_usd.max(0.0),
             decision_leg1_px: pending.decision_leg1_px,
@@ -3077,6 +3117,7 @@ impl SequentialBasisEngine {
             orphan_is_buy,
             direction_entropy_buy,
             orphan_qty,
+            attribution,
             leg1_avg_px,
             accumulated_fee_usd,
             decision_leg1_px,
@@ -3094,6 +3135,7 @@ impl SequentialBasisEngine {
             orphan_is_buy,
             direction_entropy_buy,
             orphan_qty,
+            attribution,
             leg1_avg_px,
             leg1_fee_usd: accumulated_fee_usd,
             decision_leg1_px,
@@ -3381,134 +3423,6 @@ impl SequentialBasisEngine {
             is_abort_flatten,
             reason,
         }
-    }
-
-    /// Confirm an orphan protective unwind / bounded hedge fill or terminal.
-    pub fn on_orphan_unwind_terminal(
-        &mut self,
-        inp: SequentialLegTerminalInput<'_>,
-    ) -> Result<SequentialAction> {
-        let mut pending = match &self.state {
-            SequentialState::OrphanUnwindActive(p) => p.clone(),
-            other => bail!("on_orphan_unwind_terminal called in unexpected state {other:?}"),
-        };
-        ensure!(
-            pending.active_unwind_client_id.as_deref() == Some(inp.client_id),
-            "Orphan unwind client_id mismatch: got {}, expected {:?}",
-            inp.client_id,
-            pending.active_unwind_client_id
-        );
-        let leg = pending
-            .active_unwind_leg
-            .context("missing active_unwind_leg")?;
-        let is_flatten_first_leg = leg == pending.orphan_leg;
-        let unwind_is_buy = !pending.orphan_is_buy;
-
-        let _mono = self.next_mono(inp.mono_ns);
-        let px = if inp.avg_fill_px > Decimal::ZERO {
-            inp.avg_fill_px
-        } else {
-            pending.leg1_avg_px
-        };
-        let _ = inp.status_label;
-        self.settle_oms_order_terminal(OmsTerminalSettleInput {
-            leg,
-            client_id: inp.client_id,
-            trade_id: format!("uw-{}-{}", pending.intent_id, inp.client_id),
-            venue_order_id: inp.venue_order_id,
-            is_buy: unwind_is_buy,
-            filled_qty: inp.filled_qty,
-            fill_px: px,
-            fee_usd: inp.fee_usd,
-            mono_ns: self.last_monotonic_ns,
-        });
-        if inp.filled_qty > Decimal::ZERO {
-            let sign = if unwind_is_buy {
-                Decimal::ONE
-            } else {
-                -Decimal::ONE
-            };
-            match leg {
-                SequentialLeg::Entropy => self.inv_entropy += sign * inp.filled_qty,
-                SequentialLeg::Lighter => self.inv_lighter += sign * inp.filled_qty,
-            }
-        }
-
-        pending.orphan_qty = (pending.orphan_qty - inp.filled_qty).max(Decimal::ZERO);
-        pending.leg1_fee_usd += inp.fee_usd.max(0.0);
-        pending.active_unwind_client_id = None;
-        pending.active_unwind_leg = None;
-
-        let step_tol = self
-            .constraints
-            .entropy_step_size()
-            .min(self.constraints.lighter_step_size())
-            * Decimal::new(5, 1);
-
-        if pending.orphan_qty <= step_tol {
-            let outcome = if is_flatten_first_leg {
-                ShortfallOutcome::OrphanUnwound
-            } else {
-                ShortfallOutcome::RecoveredWithinBound
-            };
-            let (f2_qty, f2_px, uw_qty, uw_px) = if is_flatten_first_leg {
-                (
-                    Decimal::ZERO,
-                    Decimal::ZERO,
-                    inp.filled_qty,
-                    inp.avg_fill_px,
-                )
-            } else {
-                (
-                    inp.filled_qty,
-                    inp.avg_fill_px,
-                    Decimal::ZERO,
-                    Decimal::ZERO,
-                )
-            };
-            self.push_shortfall_and_idle(
-                ShortfallComputeInput {
-                    intent_id: pending.intent_id,
-                    ts_ms: inp.now_ms,
-                    first_leg: pending.orphan_leg,
-                    direction_entropy_buy: pending.direction_entropy_buy,
-                    first_leg_is_buy: pending.orphan_is_buy,
-                    target_qty: inp.filled_qty,
-                    filled_leg1_qty: inp.filled_qty,
-                    filled_leg2_qty: f2_qty,
-                    unwind_qty: uw_qty,
-                    decision_leg1_px: pending.decision_leg1_px,
-                    arrival_leg1_px: if pending.leg1_avg_px > Decimal::ZERO {
-                        pending.leg1_avg_px
-                    } else {
-                        pending.decision_leg1_px
-                    },
-                    fill_leg1_px: pending.leg1_avg_px,
-                    decision_leg2_px: pending.decision_leg2_px,
-                    fill_leg2_px: f2_px,
-                    unwind_px: uw_px,
-                    expected_edge_bps: pending.expected_edge_bps,
-                    explicit_fees_usd: pending.leg1_fee_usd,
-                    funding_net_bps: 0.0,
-                    outcome,
-                },
-                inp.entropy_book,
-                inp.lighter_book,
-                inp.now_ms,
-            );
-            return Ok(SequentialAction::Hold {
-                reason: "orphan_resolved",
-            });
-        }
-
-        self.state = SequentialState::OrphanUnwindActive(pending);
-        Ok(self.evaluate_active_orphan_unwind(
-            inp.now_ms,
-            MonotonicNs(self.last_monotonic_ns),
-            inp.entropy_book,
-            inp.lighter_book,
-            inp.daily_loss,
-        ))
     }
 
     /// Construct a Wave 2 [`ExecutionJournalRecord::SessionStart`] record for this engine.
@@ -4949,6 +4863,20 @@ mod fault_injection_tests {
             other => panic!("expected reduce-only DispatchOrphanUnwind of 0.35, got {other:?}"),
         }
         assert!(engine.inv_entropy() == d("0.25") && engine.inv_lighter() == d("-0.25"));
+        let entry = engine.is_records().last().unwrap();
+        assert_eq!(
+            (
+                entry.filled_leg1_qty,
+                entry.filled_leg2_qty,
+                entry.unwind_qty
+            ),
+            (d("0.60"), d("0.25"), d("0.35"))
+        );
+        assert_eq!(
+            (entry.fill_leg2_px, entry.unwind_px),
+            (d("100.20"), d("99.98"))
+        );
+        assert!((entry.orphan_unwind_cost_bps - 2.0 * 0.35 / 0.60).abs() < 1e-9);
 
         let e_exit = book(2_000, 2_000, "100.12", "10", "100.14", "10");
         let l_exit = book(2_000, 2_000, "100.05", "10", "100.07", "10");
@@ -5019,6 +4947,13 @@ mod fault_injection_tests {
         }
         assert_eq!(engine.inv_entropy(), Decimal::ZERO);
         assert_eq!(engine.inv_lighter(), Decimal::ZERO);
+        let exit = engine.is_records().last().unwrap();
+        assert_eq!(exit.first_leg, SequentialLeg::Entropy);
+        assert_eq!(
+            (exit.filled_leg1_qty, exit.filled_leg2_qty, exit.unwind_qty),
+            (d("0.25"), d("0.25"), Decimal::ZERO)
+        );
+        assert_eq!(exit.fill_leg2_px, d("100.07"));
     }
 
     #[tokio::test]

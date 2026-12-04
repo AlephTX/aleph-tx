@@ -39,6 +39,7 @@ pub(crate) struct LiveStaticCtx<'a> {
     pub(crate) handles: &'a LiveHandles,
     pub(crate) cfg: &'a ArcusXyzBasisConfig,
     pub(crate) journal: &'a BasisJournal,
+    pub(crate) exposure_ledger: Arc<ExposureReservationLedger>,
     pub(crate) telemetry: Option<&'a TelemetrySink>,
     pub(crate) session_start_equity: f64,
     pub(crate) gateway: &'a LiveVenueGateway<SystemClock>,
@@ -54,7 +55,6 @@ pub(crate) struct LiveMutableState {
     pub(crate) dms_supervisor: CancelLeaseSupervisor,
     pub(crate) order_budget: MultiBucketOrderBudget,
     pub(crate) risk_pipeline: PreTradeRiskPipeline,
-    pub(crate) exposure_ledger: Arc<ExposureReservationLedger>,
     pub(crate) session_eq: f64,
     pub(crate) dynamic_max_notional_usd: f64,
     pub(crate) consecutive_poll_errors: u32,
@@ -403,7 +403,7 @@ pub(crate) async fn finalize_reconciled_intent(
             .halt_gate
             .record_sticky_breach(now_ms as i64, format!("daily_loss_breached: {err:#}"));
         emit_basis_snapshot(ctx, state, arc_snap, params.lease_ok, true);
-        let _ = handle_canary_shutdown("daily_loss_breached", ctx, None).await;
+        let _ = handle_canary_shutdown("daily_loss_breached", ctx, &mut state.dms_supervisor).await;
         return Err(err);
     }
     ctx.journal.append(&BasisJournalEvent::IntentTerminal {
@@ -539,7 +539,7 @@ pub(crate) async fn verify_and_mark_valuation(
                 .record_sticky_breach(now_ms, format!("daily_loss_breached: {err:#}"));
         }
         emit_basis_snapshot(ctx, state, &v.arc, lease_ok, true);
-        let _ = handle_canary_shutdown(reason, ctx, None).await;
+        let _ = handle_canary_shutdown(reason, ctx, &mut state.dms_supervisor).await;
         return Err(err);
     }
     Ok(())

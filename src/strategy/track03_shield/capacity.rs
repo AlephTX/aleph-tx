@@ -17,6 +17,11 @@ pub struct Track03CapacityConfig {
     pub order_budget: Option<OrderBudgetConfig>,
     pub batch_quota_mode: BatchQuotaMode,
     pub portfolio_max_gross_notional_usd: Option<f64>,
+    /// Admit an entry only if the budget can also absorb its own future cancel plus the exempt
+    /// cancels/exits already owed by live resting orders and open positions. Cancels and exits
+    /// stay exempt from blocking; this keeps them inside the venue limit instead of overflowing it.
+    /// Exact per-transaction bound under `PerTransaction`; one future request under `SingleUnit`.
+    pub reserve_cancel_headroom: bool,
 }
 
 impl Default for Track03CapacityConfig {
@@ -27,6 +32,7 @@ impl Default for Track03CapacityConfig {
             order_budget: None,
             batch_quota_mode: BatchQuotaMode::SingleUnit,
             portfolio_max_gross_notional_usd: None,
+            reserve_cancel_headroom: false,
         }
     }
 }
@@ -71,9 +77,12 @@ pub struct Track03CapacityReport {
     pub maker_only_usd_per_m: f64,
     pub qualified_maker_volume_usd: Option<f64>,
     pub unverified_maker_volume_usd: f64,
-    /// Configured hard weight limit per 60s window (`None` when no order budget is modeled).
+    pub portfolio_cap_usd: Option<f64>,
+    pub peak_admitted_entry_exposure_usd: f64,
+    pub budget_window_ms: Option<u64>,
+    /// Configured hard weight limit per budget window (`None` when no order budget is modeled).
     pub budget_max_weight_per_window: Option<u32>,
-    /// Dispatch ticks after which the rolling 60s weight (incl. exempt cancels/exits) exceeded the hard limit.
+    /// Dispatch ticks after which the configured rolling-window weight (incl. exempt cancels/exits) exceeded the hard limit.
     pub budget_overflow_dispatches: u64,
     /// `Some(false)` when exempt cancels/exits pushed rolling weight above the venue limit, so the
     /// replay would have triggered venue 429s; `None` when no budget is configured.
@@ -95,7 +104,10 @@ pub struct Track03CapacityTracker {
     block_entries_before_declared_start: bool,
     portfolio_max_gross_notional_usd: Option<f64>,
     batch_quota_mode: BatchQuotaMode,
+    reserve_cancel_headroom: bool,
     budget: Option<VenueOrderBudget>,
+    budget_window_ms: Option<u64>,
+    peak_admitted_entry_exposure_usd: f64,
     budget_max_weight_per_window: Option<u32>,
     budget_overflow_dispatches: u64,
     window: VecDeque<DispatchWindowEntry>,
@@ -134,7 +146,10 @@ impl Track03CapacityTracker {
                 .is_some_and(|c| c.block_entries_before_declared_start),
             portfolio_max_gross_notional_usd: cfg.and_then(|c| c.portfolio_max_gross_notional_usd),
             batch_quota_mode: cfg.map_or(BatchQuotaMode::SingleUnit, |c| c.batch_quota_mode),
+            reserve_cancel_headroom: cfg.is_some_and(|c| c.reserve_cancel_headroom),
             budget,
+            budget_window_ms: cfg.and_then(|c| c.order_budget.map(|b| b.window_ms)),
+            peak_admitted_entry_exposure_usd: 0.0,
             budget_max_weight_per_window,
             budget_overflow_dispatches: 0,
             window: VecDeque::with_capacity(256),
@@ -156,13 +171,22 @@ impl Track03CapacityTracker {
         })
     }
 
+    pub(crate) fn reserves_cancel_headroom(&self) -> bool {
+        self.reserve_cancel_headroom
+    }
+
     /// Admit or reject a risk-increasing entry order; cancels and reduce-only exits never call this.
+    ///
+    /// `owed_exempt_tx` counts exempt transactions already owed across the portfolio (one cancel
+    /// per live resting order plus one exit per open position); it only matters when
+    /// `reserve_cancel_headroom` is enabled.
     pub fn admit_entry_order(
         &mut self,
         now_ms: u64,
         current_worst_case_usd: f64,
         order_notional_usd: f64,
         pending_tick_events: u32,
+        owed_exempt_tx: u32,
     ) -> Track03EntryAdmission {
         if self.block_entries_before_declared_start
             && self.declared_start_ms.is_some_and(|s| now_ms < s)
@@ -170,10 +194,16 @@ impl Track03CapacityTracker {
             return Track03EntryAdmission::BlockedPreStart;
         }
         if let Some(b) = self.budget.as_mut() {
-            let need = match self.batch_quota_mode {
+            let base = match self.batch_quota_mode {
                 BatchQuotaMode::SingleUnit => u32::from(pending_tick_events == 0),
                 BatchQuotaMode::PerTransaction => pending_tick_events.saturating_add(1),
             };
+            let reserve = match (self.reserve_cancel_headroom, self.batch_quota_mode) {
+                (false, _) => 0,
+                (true, BatchQuotaMode::SingleUnit) => 1,
+                (true, BatchQuotaMode::PerTransaction) => owed_exempt_tx.saturating_add(1),
+            };
+            let need = base.saturating_add(reserve);
             if need > 0
                 && !b
                     .admit(now_ms, OrderIntentClass::RiskIncreasingEntry, need)
@@ -190,6 +220,9 @@ impl Track03CapacityTracker {
             self.portfolio_cap_blocked_entries += 1;
             return Track03EntryAdmission::BlockedPortfolioCap;
         }
+        self.peak_admitted_entry_exposure_usd = self
+            .peak_admitted_entry_exposure_usd
+            .max(current_worst_case_usd + order_notional_usd);
         Track03EntryAdmission::Allowed
     }
 
@@ -235,9 +268,8 @@ impl Track03CapacityTracker {
         self.peak_1m_place_events = self.peak_1m_place_events.max(self.sum_places);
         self.peak_1m_batch_requests = self.peak_1m_batch_requests.max(self.window.len() as u64);
         self.peak_1m_budget_weight = self.peak_1m_budget_weight.max(self.sum_weight);
-        if self
-            .budget_max_weight_per_window
-            .is_some_and(|max_w| self.sum_weight > max_w)
+        if let (Some(budget), Some(limit)) = (&mut self.budget, self.budget_max_weight_per_window)
+            && budget.used_weight(now_ms) > limit
         {
             self.budget_overflow_dispatches += 1;
         }
@@ -304,6 +336,9 @@ impl Track03CapacityTracker {
             maker_only_usd_per_m,
             qualified_maker_volume_usd: None,
             unverified_maker_volume_usd: maker_volume_usd,
+            portfolio_cap_usd: self.portfolio_max_gross_notional_usd,
+            peak_admitted_entry_exposure_usd: self.peak_admitted_entry_exposure_usd,
+            budget_window_ms: self.budget_window_ms,
             budget_max_weight_per_window: self.budget_max_weight_per_window,
             budget_overflow_dispatches: self.budget_overflow_dispatches,
             quota_feasible: self
@@ -330,35 +365,36 @@ mod tests {
             }),
             batch_quota_mode: BatchQuotaMode::PerTransaction,
             portfolio_max_gross_notional_usd: Some(400.0),
+            reserve_cancel_headroom: false,
         };
         let mut t = Track03CapacityTracker::new(Some(&cfg)).unwrap();
         assert_eq!(
-            t.admit_entry_order(9_999, 0.0, 200.0, 0),
+            t.admit_entry_order(9_999, 0.0, 200.0, 0, 0),
             Track03EntryAdmission::BlockedPreStart
         );
         t.record_fills_at(9_999, 1);
         assert_eq!(
-            t.admit_entry_order(10_000, 250.0, 200.0, 0),
+            t.admit_entry_order(10_000, 250.0, 200.0, 0, 0),
             Track03EntryAdmission::BlockedPortfolioCap
         );
         assert_eq!(
-            t.admit_entry_order(10_000, 100.0, 200.0, 0),
+            t.admit_entry_order(10_000, 100.0, 200.0, 0, 0),
             Track03EntryAdmission::Allowed
         );
         // Same-tick 5th order exceeds soft limit (4) under PerTransaction when pending_tick_events=4.
         assert_eq!(
-            t.admit_entry_order(10_000, 100.0, 50.0, 4),
+            t.admit_entry_order(10_000, 100.0, 50.0, 4, 0),
             Track03EntryAdmission::BlockedQuota
         );
         t.record_tick_dispatches(10_000, 2, 2, 0);
         // Weight is now 4 == soft limit, so next risk-increasing entry is quota-blocked.
         assert_eq!(
-            t.admit_entry_order(10_500, 100.0, 100.0, 0),
+            t.admit_entry_order(10_500, 100.0, 100.0, 0, 0),
             Track03EntryAdmission::BlockedQuota
         );
         // Advancing past 60s window expires prior weight cleanly.
         assert_eq!(
-            t.admit_entry_order(70_000, 100.0, 100.0, 0),
+            t.admit_entry_order(70_000, 100.0, 100.0, 0, 0),
             Track03EntryAdmission::Allowed
         );
         t.observe_exposure(150.0, 350.0);
@@ -406,5 +442,65 @@ mod tests {
             .snapshot(0.0, 0.0);
         assert_eq!(unmetered.budget_max_weight_per_window, None);
         assert_eq!(unmetered.quota_feasible, None);
+    }
+
+    #[test]
+    fn overflow_uses_the_configured_window_independently_of_minute_telemetry() {
+        let cfg = Track03CapacityConfig {
+            order_budget: Some(OrderBudgetConfig {
+                window_ms: 10_000,
+                max_weight_per_window: 10,
+                ..OrderBudgetConfig::default()
+            }),
+            batch_quota_mode: BatchQuotaMode::PerTransaction,
+            ..Track03CapacityConfig::default()
+        };
+        let mut tracker = Track03CapacityTracker::new(Some(&cfg)).unwrap();
+        tracker.record_tick_dispatches(1000, 0, 8, 0);
+        tracker.record_tick_dispatches(11000, 0, 8, 0);
+        let report = tracker.snapshot(0.0, 0.0);
+        assert_eq!(report.peak_1m_budget_weight, 16);
+        assert_eq!(report.quota_feasible, Some(true));
+    }
+
+    #[test]
+    fn reserve_cancel_headroom_counts_own_cancel_and_owed_exempt_tx() {
+        let budget = OrderBudgetConfig {
+            window_ms: 60_000,
+            max_weight_per_window: 10,
+            entry_soft_cap_pct: 80, // soft limit = 8
+            ..OrderBudgetConfig::default()
+        };
+        let mk = |reserve: bool| Track03CapacityConfig {
+            order_budget: Some(budget),
+            batch_quota_mode: BatchQuotaMode::PerTransaction,
+            reserve_cancel_headroom: reserve,
+            ..Track03CapacityConfig::default()
+        };
+        let mut plain = Track03CapacityTracker::new(Some(&mk(false))).unwrap();
+        let mut reserved = Track03CapacityTracker::new(Some(&mk(true))).unwrap();
+        plain.record_tick_dispatches(1_000, 3, 0, 0);
+        reserved.record_tick_dispatches(1_000, 3, 0, 0);
+        // Window weight 3; 3 live resting orders + 1 open position owe 4 exempt tx.
+        // Plain: 3 + 1 <= 8 admits. Reserved: 3 + 1 (place) + 1 (own cancel) + 4 owed = 9 > 8 blocks.
+        assert_eq!(
+            plain.admit_entry_order(1_100, 0.0, 100.0, 0, 4),
+            Track03EntryAdmission::Allowed
+        );
+        assert_eq!(
+            reserved.admit_entry_order(1_100, 0.0, 100.0, 0, 4),
+            Track03EntryAdmission::BlockedQuota
+        );
+        // With 2 owed: 3 + 1 + 1 + 2 = 7 <= 8 admits.
+        assert_eq!(
+            reserved.admit_entry_order(1_100, 0.0, 100.0, 0, 2),
+            Track03EntryAdmission::Allowed
+        );
+        // Settling every reserved tx keeps the rolling weight at the soft limit, inside the hard limit.
+        reserved.record_tick_dispatches(1_200, 1, 0, 0);
+        reserved.record_tick_dispatches(1_300, 0, 3, 1);
+        let rep = reserved.snapshot(0.0, 0.0);
+        assert_eq!(rep.peak_1m_budget_weight, 8);
+        assert_eq!(rep.quota_feasible, Some(true));
     }
 }

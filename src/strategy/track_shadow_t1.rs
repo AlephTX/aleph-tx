@@ -1,5 +1,90 @@
 use super::*;
 
+impl Track01ShadowConfig {
+    /// Validate capital, loss limits, allowlist membership, unique symbol IDs, and arm strategies.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(window) = self.replay_window {
+            ensure!(
+                window.decision_end_ms > 0 && window.drain_end_ms > window.decision_end_ms,
+                "Track 01 replay requires 0 < decision_end_ms < drain_end_ms"
+            );
+        }
+        if let Some(ref defense_cfg) = self.defense {
+            defense_cfg.validate()?;
+        }
+        ensure!(
+            self.capital_usd.is_finite() && self.capital_usd > 0.0,
+            "capital_usd must be finite and > 0"
+        );
+        ensure!(
+            self.daily_loss_limit_pct.is_finite()
+                && self.daily_loss_limit_pct > 0.0
+                && self.daily_loss_limit_pct < 1.0,
+            "daily_loss_limit_pct must be finite and in (0, 1)"
+        );
+        ensure!(
+            !self.allowlisted_symbols.is_empty(),
+            "allowlisted_symbols must be non-empty"
+        );
+        for sym in &self.allowlisted_symbols {
+            ensure!(
+                !sym.trim().is_empty(),
+                "allowlisted_symbols must not contain blank entries"
+            );
+        }
+        ensure!(!self.arms.is_empty(), "arms must be non-empty");
+
+        let mut seen_symbol_ids = HashSet::with_capacity(self.arms.len());
+        for arm in &self.arms {
+            ensure!(
+                !arm.symbol.trim().is_empty(),
+                "arm.symbol must be non-empty"
+            );
+            ensure!(
+                self.allowlisted_symbols.iter().any(|s| s == &arm.symbol),
+                "arm symbol '{}' is not in allowlisted_symbols",
+                arm.symbol
+            );
+            ensure!(
+                seen_symbol_ids.insert(arm.symbol_id),
+                "duplicate arm symbol_id {}",
+                arm.symbol_id
+            );
+            ensure!(
+                arm.ref_exchange_id != arm.tgt_exchange_id,
+                "arm '{}' ref_exchange_id and tgt_exchange_id must differ",
+                arm.symbol
+            );
+            if let Some(confirm_id) = arm.confirm_ref_exchange_id {
+                ensure!(
+                    confirm_id != arm.tgt_exchange_id && confirm_id != arm.ref_exchange_id,
+                    "arm '{}' confirm_ref_exchange_id must differ from ref_exchange_id and tgt_exchange_id",
+                    arm.symbol
+                );
+            }
+            ensure!(
+                arm.clip_usd.is_finite() && arm.clip_usd > 0.0,
+                "arm '{}' clip_usd must be finite and > 0",
+                arm.symbol
+            );
+            ensure!(
+                arm.max_l1_depth_fraction.is_finite()
+                    && arm.max_l1_depth_fraction > 0.0
+                    && arm.max_l1_depth_fraction <= 1.0,
+                "arm '{}' max_l1_depth_fraction must be in (0, 1]",
+                arm.symbol
+            );
+            ensure!(
+                arm.taker_fee_bps.is_finite() && arm.taker_fee_bps >= 0.0,
+                "arm '{}' taker_fee_bps must be finite and >= 0",
+                arm.symbol
+            );
+            arm.strategy.validate()?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Track01BookConsumption {
     recv_ms: u64,
@@ -360,5 +445,58 @@ impl Track01ArmRuntime {
             self.blocks += 1;
             LeadLagAction::Blocked(crate::strategy::lead_lag_taker::LeadLagBlock::StaleTarget)
         }
+    }
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::super::tests::{ll_touch, step_t1, t1_cfg};
+    use super::*;
+
+    #[test]
+    fn track01_window_finishes_admitted_order_and_exits_only_on_available_depth() {
+        let mut cfg = t1_cfg();
+        cfg.replay_window = Some(Track01ReplayWindow {
+            decision_end_ms: 2_500,
+            drain_end_ms: 3_350,
+        });
+        let mut session = Track01ShadowSession::new(cfg, 0).unwrap();
+        let step = |session: &mut Track01ShadowSession, now, reference, bid_size| {
+            step_t1(
+                session,
+                1002,
+                now,
+                (
+                    ll_touch(reference - 0.01, reference + 0.01, now),
+                    ll_touch(99.99, 100.01, now),
+                ),
+                (bid_size, 10.0),
+                0,
+            )
+            .unwrap()
+        };
+        for now in (1_000..2_500).step_by(100) {
+            step(&mut session, now, 100.0, 10.0);
+        }
+        assert!(!session.report().terminal_drain_verified);
+        step(&mut session, 2_500, 100.10, 10.0);
+        assert!(session.report().pending_entry_notional_usd > 0.0);
+        step(&mut session, 2_700, 100.10, 0.0);
+        assert!(session.report().pending_exit_notional_usd > 0.0);
+        step(&mut session, 2_900, 100.10, 0.1);
+        let partial = session.report();
+        assert!(partial.open_notional_usd > 0.0);
+        assert!(!partial.terminal_drain_verified);
+        step(&mut session, 3_100, 100.10, 100.0);
+        let closed = session.report();
+        assert!(closed.terminal_drain_verified);
+        assert_eq!(closed.trades, 1);
+        step(&mut session, 3_350, 100.25, 100.0);
+        assert_eq!(
+            session.report().traded_notional_usd,
+            closed.traded_notional_usd
+        );
+        assert_eq!(session.report().pending_entry_notional_usd, 0.0);
+        assert_eq!(step(&mut session, 3_351, 99.70, 100.0), None);
     }
 }

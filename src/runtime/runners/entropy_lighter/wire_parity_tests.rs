@@ -322,6 +322,7 @@ async fn entropy_and_lighter_wire_requests_match_journal_intents_after_precision
     .unwrap();
     let mut watermark_guard = VenuePositionWatermarkGuard::default();
     let mut ctx = LiveExecCtx {
+        owned: Default::default(),
         handles: &handles,
         lighter_trading: &lt_trading,
         journal: &mut journal,
