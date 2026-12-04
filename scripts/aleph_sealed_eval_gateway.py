@@ -569,6 +569,55 @@ def _extract_shadow_window_metrics(raw_rep: dict[str, Any], *, track: str) -> di
     funding_pnl_usd = _opt_finite_num(raw_rep.get("funding_pnl_usd"))
     if funding_pnl_usd is None:
         funding_pnl_usd = _opt_finite_num(raw_rep.get("total_funding_pnl_usd"))
+    if funding_pnl_usd is None:
+        funding_pnl_usd = _opt_finite_num(raw_rep.get("portfolio_realized_funding_net_usd"))
+    if funding_pnl_usd is None:
+        funding_pnl_usd = _opt_finite_num(raw_rep.get("realized_funding_net_usd"))
+    fa_top = raw_rep.get("funding_attribution")
+    if funding_pnl_usd is None and isinstance(fa_top, dict):
+        funding_pnl_usd = _opt_finite_num(fa_top.get("realized_funding_net_usd"))
+
+    def _extract_unverified_slots(obj: dict[str, Any]) -> int:
+        fa_obj = obj.get("funding_attribution")
+        direct_val: int | None = None
+        if isinstance(fa_obj, dict) and fa_obj.get("unverified_settlement_slots") is not None:
+            direct_val = max(0, _int_or_zero(fa_obj.get("unverified_settlement_slots")))
+        elif obj.get("portfolio_unverified_settlement_slots") is not None:
+            direct_val = max(0, _int_or_zero(obj.get("portfolio_unverified_settlement_slots")))
+        elif obj.get("unverified_settlement_slots") is not None:
+            direct_val = max(0, _int_or_zero(obj.get("unverified_settlement_slots")))
+        sym_sum = 0
+        raw_syms = obj.get("symbols") if "symbols" in obj else obj.get("by_symbol")
+        sym_entries: list[dict[str, Any]] = []
+        if isinstance(raw_syms, list):
+            sym_entries = [s for s in raw_syms if isinstance(s, dict)]
+        elif isinstance(raw_syms, dict):
+            sym_entries = [s for s in raw_syms.values() if isinstance(s, dict)]
+        for s_obj in sym_entries:
+            raw_s_rep = s_obj.get("report")
+            s_rep: dict[str, Any] = raw_s_rep if isinstance(raw_s_rep, dict) else s_obj
+            sym_sum += _extract_unverified_slots(s_rep)
+        return max(direct_val or 0, sym_sum)
+
+    unverified_settlement_slots = _extract_unverified_slots(raw_rep)
+    if funding_pnl_usd is None:
+        raw_syms = raw_rep.get("symbols") if "symbols" in raw_rep else raw_rep.get("by_symbol")
+        sym_entries = (
+            [s for s in raw_syms if isinstance(s, dict)]
+            if isinstance(raw_syms, list)
+            else ([s for s in raw_syms.values() if isinstance(s, dict)] if isinstance(raw_syms, dict) else [])
+        )
+        sym_rf_vals: list[float] = []
+        for s_obj in sym_entries:
+            raw_s_rep = s_obj.get("report")
+            s_rep: dict[str, Any] = raw_s_rep if isinstance(raw_s_rep, dict) else s_obj
+            s_fa = s_rep.get("funding_attribution")
+            if isinstance(s_fa, dict):
+                s_rf = _opt_finite_num(s_fa.get("realized_funding_net_usd"))
+                if s_rf is not None:
+                    sym_rf_vals.append(s_rf)
+        if sym_rf_vals:
+            funding_pnl_usd = sum(sym_rf_vals)
 
     units: list[dict[str, Any]] = []
     modeled_hedge_slip_usd = 0.0
@@ -759,6 +808,7 @@ def _extract_shadow_window_metrics(raw_rep: dict[str, Any], *, track: str) -> di
         "residual_notional_usd": residual_notional_usd,
         "executable_close_cost_usd": executable_close_cost_usd,
         "terminal_drain_verified": terminal_drain_verified,
+        "unverified_settlement_slots": unverified_settlement_slots,
         "fills": fills,
         "trades": trades,
         "cancels": _int_or_zero(raw_rep.get("cancels")),
@@ -780,6 +830,7 @@ def _aggregate_shadow_windows(
     tot_real = tot_unreal = tot_eq = tot_fees = tot_mvol = tot_tvol = 0.0
     tot_traded = tot_residual = tot_hedge_slip = max_intrawindow_dd = 0.0
     tot_fills = tot_trades = tot_cancels = tot_toxic = tot_shield = tot_def_blk = pos_wins = 0
+    tot_unverified_settlement_slots = 0
     funding_values: list[float | None] = []
     close_cost_values: list[float | None] = []
     by_sym: dict[str, dict[str, Any]] = {}
@@ -807,6 +858,7 @@ def _aggregate_shadow_windows(
         tot_tvol += wm["taker_volume_usd"]
         tot_traded += wm["traded_notional_usd"]
         tot_residual += wm["residual_notional_usd"]
+        tot_unverified_settlement_slots += int(wm["unverified_settlement_slots"])
         funding_values.append(wm["funding_pnl_usd"])
         close_cost_values.append(wm["executable_close_cost_usd"])
         if eq > 0.0:
@@ -816,7 +868,9 @@ def _aggregate_shadow_windows(
 
         win_close_cost = wm["executable_close_cost_usd"]
         win_liq_eq = (eq - win_close_cost) if win_close_cost is not None else eq
-        win_conservative = min(real, eq, win_liq_eq)
+        win_funding = wm["funding_pnl_usd"]
+        win_funding_drag = min(0.0, win_funding) if win_funding is not None else 0.0
+        win_conservative = min(real, eq, win_liq_eq) + win_funding_drag
         cum_eq += win_conservative
         if cum_eq > peak_eq:
             peak_eq = cum_eq
@@ -895,18 +949,25 @@ def _aggregate_shadow_windows(
         (tot_liq_upper_bound * 1e4 / tot_traded) if tot_traded > 0.0 else 0.0
     )
 
-    real_025 = tot_real - tot_traded * 0.25e-4
-    eq_025 = tot_eq - tot_traded * 0.25e-4
+    known_funding_net_usd = round(sum(v for v in funding_values if v is not None), 6)
+    funding_drag_usd = min(0.0, known_funding_net_usd)
+    real_025 = tot_real + funding_drag_usd - tot_traded * 0.25e-4
+    eq_025 = tot_eq + funding_drag_usd - tot_traded * 0.25e-4
     liq_025: float | None = (
-        (tot_liq_eq - tot_traded * 0.25e-4) if tot_liq_eq is not None else None
+        (tot_liq_eq + funding_drag_usd - tot_traded * 0.25e-4) if tot_liq_eq is not None else None
     )
-    wear_usd_per_m = (-tot_real / (tot_traded / 1e6)) if tot_traded > 0.0 else 0.0
-    realized_be_bps = (tot_real * 1e4 / tot_traded) if tot_traded > 0.0 else 0.0
-    equity_be_bps = (tot_eq * 1e4 / tot_traded) if tot_traded > 0.0 else 0.0
+    wear_usd_per_m = (-(tot_real + funding_drag_usd) / (tot_traded / 1e6)) if tot_traded > 0.0 else 0.0
+    realized_be_bps = ((tot_real + funding_drag_usd) * 1e4 / tot_traded) if tot_traded > 0.0 else 0.0
+    equity_be_bps = ((tot_eq + funding_drag_usd) * 1e4 / tot_traded) if tot_traded > 0.0 else 0.0
     liquidatable_be_bps: float | None = (
-        (tot_liq_eq * 1e4 / tot_traded) if (tot_liq_eq is not None and tot_traded > 0.0) else None
+        ((tot_liq_eq + funding_drag_usd) * 1e4 / tot_traded)
+        if (tot_liq_eq is not None and tot_traded > 0.0)
+        else None
     )
-    be_candidates = [realized_be_bps, equity_be_bps, liq_upper_bound_be_bps]
+    liq_upper_bound_be_bps_after_funding = (
+        ((tot_liq_upper_bound + funding_drag_usd) * 1e4 / tot_traded) if tot_traded > 0.0 else 0.0
+    )
+    be_candidates = [realized_be_bps, equity_be_bps, liq_upper_bound_be_bps, liq_upper_bound_be_bps_after_funding]
     if liquidatable_be_bps is not None:
         be_candidates.append(liquidatable_be_bps)
     be_bps = min(be_candidates)
@@ -954,7 +1015,7 @@ def _aggregate_shadow_windows(
         or (realized_be_bps < 0.25 - 1e-12)
         or (equity_be_bps < 0.25 - 1e-12)
         or (liquidatable_be_bps is not None and liquidatable_be_bps < 0.25 - 1e-12)
-        or (unknown_close_cost_windows > 0 and liq_upper_bound_be_bps < 0.25 - 1e-12)
+        or (unknown_close_cost_windows > 0 and liq_upper_bound_be_bps_after_funding < 0.25 - 1e-12)
     )
     if cost_killed:
         cost_passed: bool | None = False
@@ -1003,6 +1064,32 @@ def _aggregate_shadow_windows(
     if loso_reason is not None:
         loso_metrics["reason"] = loso_reason
 
+    worst_metrics: dict[str, Any] = {
+        "windows": len(window_reports),
+        "worst_window_id": worst_win_id,
+        "worst_window_net_usd": round(worst_win_net, 6),
+        "curve_max_drawdown_usd": round(curve_max_dd, 6),
+        "max_intrawindow_drawdown_usd": round(max_intrawindow_dd, 6),
+        "effective_max_drawdown_usd": round(effective_max_dd, 6),
+        "max_single_window_loss_limit_usd": round(max_window_loss, 6),
+        "max_drawdown_limit_usd": round(max_drawdown, 6),
+        "unverified_settlement_slots": tot_unverified_settlement_slots,
+        "funding_evidence_complete": tot_unverified_settlement_slots == 0,
+    }
+    if not worst_passed:
+        worst_status = "BREAKER_KILLED"
+        worst_evaluated = True
+        worst_passed_flag: bool | None = False
+    elif tot_unverified_settlement_slots > 0:
+        worst_status = "NOT_EVALUATED"
+        worst_evaluated = False
+        worst_passed_flag = None
+        worst_metrics["reason"] = "unverified_funding_settlement_slots"
+    else:
+        worst_status = "SURVIVED"
+        worst_evaluated = True
+        worst_passed_flag = True
+
     attacks = {
         "attack_1_loso": {
             "status": loso_status,
@@ -1011,19 +1098,10 @@ def _aggregate_shadow_windows(
             "metrics": loso_metrics,
         },
         "attack_3_worst_window": {
-            "status": "SURVIVED" if worst_passed else "BREAKER_KILLED",
-            "evaluated": True,
-            "passed": worst_passed,
-            "metrics": {
-                "windows": len(window_reports),
-                "worst_window_id": worst_win_id,
-                "worst_window_net_usd": round(worst_win_net, 6),
-                "curve_max_drawdown_usd": round(curve_max_dd, 6),
-                "max_intrawindow_drawdown_usd": round(max_intrawindow_dd, 6),
-                "effective_max_drawdown_usd": round(effective_max_dd, 6),
-                "max_single_window_loss_limit_usd": round(max_window_loss, 6),
-                "max_drawdown_limit_usd": round(max_drawdown, 6),
-            },
+            "status": worst_status,
+            "evaluated": worst_evaluated,
+            "passed": worst_passed_flag,
+            "metrics": worst_metrics,
         },
         "attack_4_cost_sweep": {
             "status": cost_status,
@@ -1088,6 +1166,8 @@ def _aggregate_shadow_windows(
         "liquidatable_equity_upper_bound_usd": round(tot_liq_upper_bound, 4),
         "total_fees_usd": round(tot_fees, 4),
         "total_funding_pnl_usd": tot_funding,
+        "unverified_settlement_slots": tot_unverified_settlement_slots,
+        "funding_evidence_complete": tot_unverified_settlement_slots == 0,
         "total_executable_close_cost_usd": tot_close_cost,
         "known_executable_close_cost_usd": round(known_close_cost_usd, 4),
         "unknown_close_cost_windows": unknown_close_cost_windows,

@@ -298,11 +298,14 @@ def run_research_pipeline(
     if recommended_status in ("DEAD", "INCOMPLETE_EVIDENCE"):
         kill_reason = formatted_reason
     elif recommended_status == "REJECTED_INCOMPLETE_COVERAGE":
-        kill_reason = (
-            f"incomplete_10h_coverage; {formatted_reason}"
-            if (verdict == "BREAKER_KILLED" and formatted_reason)
-            else "incomplete_10h_coverage"
-        )
+        if not coverage_ok:
+            kill_reason = (
+                f"incomplete_10h_coverage; {formatted_reason}"
+                if (verdict == "BREAKER_KILLED" and formatted_reason)
+                else "incomplete_10h_coverage"
+            )
+        else:
+            kill_reason = formatted_reason or "unverified_funding_settlement_slots"
     else:
         kill_reason = ""
     evidence_sha256 = _sha256_file(tearsheet_json)

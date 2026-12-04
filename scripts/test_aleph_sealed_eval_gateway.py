@@ -8,6 +8,7 @@ import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -128,6 +129,67 @@ class SealedEvalGatewayTests(unittest.TestCase):
                 fake_bin,
                 require_evaluator_sha256=True,
             )
+
+    def test_track02_unverified_slots_and_negative_funding_degrade_and_kill_gateway(self) -> None:
+        def _t2_win(sym: str, realized: float, funding: float, unverified: int) -> dict[str, Any]:
+            return {
+                "track": "02_hedge_arbitrage",
+                "realized_pnl_usd": realized,
+                "unrealized_pnl_usd": 0.0,
+                "max_drawdown_usd": 1.0,
+                "total_fees_usd": 0.0,
+                "maker_volume_usd": 50_000.0,
+                "taker_volume_usd": 50_000.0,
+                "terminal_residual_notional_usd": 0.0,
+                "terminal_drain_verified": True,
+                "funding_attribution": {
+                    "realized_funding_net_usd": funding,
+                    "unverified_settlement_slots": unverified,
+                },
+                "pairs": [
+                    {
+                        "symbol": sym,
+                        "realized_pnl_usd": realized,
+                        "unrealized_pnl_usd": 0.0,
+                        "maker_volume_usd": 50_000.0,
+                        "taker_volume_usd": 50_000.0,
+                        "terminal_residual_notional_usd": 0.0,
+                    }
+                ],
+            }
+
+        agg_unverified = _aggregate_shadow_windows(
+            [
+                ("W01", _t2_win("AAPL", 10.0, 0.0, 2)),
+                ("W02", _t2_win("META", 10.0, 0.0, 0)),
+            ],
+            initial_capital_usd=400.0,
+            m_cum=100,
+            track="2",
+        )
+        self.assertEqual(agg_unverified["unverified_settlement_slots"], 2)
+        self.assertFalse(agg_unverified["funding_evidence_complete"])
+        self.assertEqual(
+            agg_unverified["breaker"]["attacks"]["attack_3_worst_window"]["status"],
+            "NOT_EVALUATED",
+        )
+        self.assertEqual(agg_unverified["breaker"]["verdict"], "INCOMPLETE_DIAGNOSTIC")
+
+        # Ex-funding net is +6.0 on $200k (+0.30 bps > 0.25), but -4.0 funding drags net to +2.0 (+0.10 bps < 0.25).
+        agg_funding_drag = _aggregate_shadow_windows(
+            [
+                ("W01", _t2_win("AAPL", 3.0, -2.0, 0)),
+                ("W02", _t2_win("META", 3.0, -2.0, 0)),
+            ],
+            initial_capital_usd=400.0,
+            m_cum=100,
+            track="2",
+        )
+        self.assertEqual(
+            agg_funding_drag["breaker"]["attacks"]["attack_4_cost_sweep"]["status"],
+            "BREAKER_KILLED",
+        )
+        self.assertEqual(agg_funding_drag["breaker"]["verdict"], "BREAKER_KILLED")
 
 
 if __name__ == "__main__":

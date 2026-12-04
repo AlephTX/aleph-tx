@@ -509,6 +509,35 @@ class QuantResearchRunnerTest(unittest.TestCase):
             )
             self.assertEqual(m_clean["recommended_status"], "CANDIDATE")
 
+            # Strict Track 02 payload with complete 10h coverage but unverified settlement slots
+            # must reject as REJECTED_INCOMPLETE_COVERAGE with the funding slot reason (not incomplete_10h_coverage).
+            p_unverified_funding = root / "unverified_funding.json"
+            unverified_payload = _healthy_payload()
+            unverified_payload["duration_hours"] = 10.0
+            for idx, win in enumerate(unverified_payload["windows"]):  # type: ignore[attr-defined]
+                win["first_frame_ms"] = idx * 40_000_000
+                win["last_frame_ms"] = idx * 40_000_000 + 36_000_000
+                win["max_gap_ms"] = 100
+            unverified_payload["windows"][0]["funding_attribution"] = {  # type: ignore[index]
+                "realized_funding_net_usd": 0.0,
+                "unverified_settlement_slots": 3,
+            }
+            p_unverified_funding.write_text(json.dumps(unverified_payload), encoding="utf-8")
+            m_unverified = run_research_pipeline(
+                family="unverified_funding_fam",
+                input_path=p_unverified_funding,
+                out_dir=root / "out_unverified_funding",
+                split_role="selection_dev",
+                inventory_path=inv,
+                record_inventory_path=inv,
+                thresholds=BreakerThresholds(strict=True),
+                env={},
+            )
+            self.assertEqual(m_unverified["breaker_verdict"], "BREAKER_KILLED")
+            self.assertEqual(m_unverified["recommended_status"], "REJECTED_INCOMPLETE_COVERAGE")
+            self.assertIn("unverified_funding_settlement_slots", m_unverified["kill_reason"])
+            self.assertNotIn("incomplete_10h_coverage", m_unverified["kill_reason"])
+
 
 if __name__ == "__main__":
     unittest.main()
