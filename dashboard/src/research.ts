@@ -130,7 +130,13 @@ function badgeTone(raw: unknown, trackId: string): BadgeTone {
 
 export function verdictTone(verdict: string): BadgeTone {
   const upper = verdict.trim().toUpperCase()
-  if (upper === 'PASS' || upper === 'PROMOTE' || upper === 'OK' || upper === 'SURVIVED') {
+  if (
+    upper === 'PASS' ||
+    upper === 'PROMOTE' ||
+    upper === 'OK' ||
+    upper === 'SURVIVED' ||
+    upper === 'CANDIDATE'
+  ) {
     return 'ok'
   }
   if (
@@ -150,11 +156,17 @@ export function verdictTone(verdict: string): BadgeTone {
     upper === 'NOT_EVALUATED' ||
     upper === 'NOT_EVALUATED_BY_GATEWAY' ||
     upper === 'INCOMPLETE_DIAGNOSTIC' ||
+    upper === 'INCOMPLETE_EVIDENCE' ||
     upper === 'SUB_10H_DIAGNOSTIC_WINDOW'
   ) {
     return 'warn'
   }
   return 'idle'
+}
+
+function isPassingGateStatus(status: string): boolean {
+  const v = status.trim().toUpperCase()
+  return v === 'PASS' || v === 'PROMOTE' || v === 'OK' || v === 'SURVIVED' || v === 'CANDIDATE'
 }
 
 function verdictSeverityRank(verdict: string): number {
@@ -167,6 +179,7 @@ function verdictSeverityRank(verdict: string): number {
   }
   if (
     v === 'INCOMPLETE_DIAGNOSTIC' ||
+    v === 'INCOMPLETE_EVIDENCE' ||
     v === 'SUB_10H_DIAGNOSTIC_WINDOW' ||
     v === 'NOT_EVALUATED' ||
     v === 'NOT_EVALUATED_BY_GATEWAY' ||
@@ -176,10 +189,26 @@ function verdictSeverityRank(verdict: string): number {
   ) {
     return 1
   }
-  if (v === 'PASS' || v === 'PROMOTE' || v === 'OK' || v === 'SURVIVED') {
+  if (isPassingGateStatus(v)) {
     return 0
   }
   return 1
+}
+
+export function effectiveGateVerdict(
+  run: Pick<NormalizedResearchRun, 'breaker' | 'recommendedStatus'>,
+): string {
+  const breakerVerdict = run.breaker.verdict.trim().toUpperCase() || 'UNKNOWN'
+  const recommended = run.recommendedStatus?.trim().toUpperCase() ?? ''
+  if (!recommended || isPassingGateStatus(recommended)) {
+    return breakerVerdict
+  }
+  const breakerRank = verdictSeverityRank(breakerVerdict)
+  const recRank = verdictSeverityRank(recommended)
+  if (recRank > breakerRank || breakerRank === 0) {
+    return recommended
+  }
+  return breakerVerdict
 }
 
 function parseBreaker(raw: unknown): BreakerSummary {
@@ -598,6 +627,17 @@ export function summarizeTrackIsolation(
     for (const k of dedupKeysForRun(run)) byKey.set(k, idx)
   }
 
+  const mergePairedRun = (primary: NormalizedResearchRun, secondary: NormalizedResearchRun): NormalizedResearchRun => ({
+    ...primary,
+    recommendedStatus: primary.recommendedStatus ?? secondary.recommendedStatus,
+    killReason: primary.killReason ?? secondary.killReason,
+    splitRole: primary.splitRole ?? secondary.splitRole ?? null,
+    decisionUnit: primary.decisionUnit ?? secondary.decisionUnit ?? null,
+    coverageSufficient10h: primary.coverageSufficient10h ?? secondary.coverageSufficient10h ?? null,
+    evidenceSha256: primary.evidenceSha256 ?? secondary.evidenceSha256,
+    inputSha256: primary.inputSha256 ?? secondary.inputSha256 ?? null,
+  })
+
   for (const r of runs) {
     const keys = dedupKeysForRun(r)
     let existingIdx: number | undefined
@@ -610,7 +650,9 @@ export function summarizeTrackIsolation(
     }
     if (existingIdx !== undefined) {
       const prev = deduped[existingIdx]!
-      if (preferTearsheet(prev, r)) deduped[existingIdx] = r
+      deduped[existingIdx] = preferTearsheet(prev, r)
+        ? mergePairedRun(r, prev)
+        : mergePairedRun(prev, r)
       pairedSchemas[existingIdx]!.add(r.schema)
       registerKeys(prev, existingIdx)
       registerKeys(r, existingIdx)
@@ -626,7 +668,9 @@ export function summarizeTrackIsolation(
       registerKeys(r, nextIdx)
     } else {
       const prev = deduped[fallbackIdx]!
-      if (preferTearsheet(prev, r)) deduped[fallbackIdx] = r
+      deduped[fallbackIdx] = preferTearsheet(prev, r)
+        ? mergePairedRun(r, prev)
+        : mergePairedRun(prev, r)
       pairedSchemas[fallbackIdx]!.add(r.schema)
       registerKeys(prev, fallbackIdx)
       registerKeys(r, fallbackIdx)
@@ -655,8 +699,8 @@ export function summarizeTrackIsolation(
     let worstVerdict = 'PASS'
 
     for (const r of list) {
-      const v = r.breaker.verdict.trim().toUpperCase()
-      if (v === 'PASS' || v === 'PROMOTE' || v === 'OK' || v === 'SURVIVED') passCount += 1
+      const v = effectiveGateVerdict(r)
+      if (isPassingGateStatus(v)) passCount += 1
       else if (
         v === 'KILL' ||
         v === 'FAIL' ||

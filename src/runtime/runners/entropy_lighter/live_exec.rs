@@ -1,10 +1,11 @@
 use super::reconcile::{
-    LegDispatchError, TrackedReservation, disarm_and_cancel_venues, handle_entropy_statuses,
-    settle_dispatched_leg_outcome, tracked_meta,
+    LegDispatchError, TrackedReservation, handle_entropy_statuses, settle_dispatched_leg_outcome,
+    tracked_meta,
 };
 use super::reconcile_watermark::{
     VenuePositionWatermarkGuard, reconcile_lighter_order_with_budget,
 };
+use super::shutdown::cancel_open_venue_orders_before_disarm;
 #[cfg(test)]
 pub(crate) use super::shutdown::verify_shutdown_venue_state;
 use super::venues::{LiveHandles, fetch_live_books};
@@ -259,7 +260,12 @@ pub(crate) async fn cancel_and_flatten_live(
     now_ms: u64,
 ) -> FlattenOutcome {
     let mut outcome = FlattenOutcome {
-        cancel_errors: disarm_and_cancel_venues(ctx.handles, ctx.lighter_trading).await,
+        cancel_errors: cancel_open_venue_orders_before_disarm(
+            ctx.handles,
+            ctx.active_reservations,
+            ctx.lighter_trading,
+        )
+        .await,
         ..FlattenOutcome::default()
     };
     let flat_tol = Decimal::new(1, 4);
@@ -657,7 +663,7 @@ async fn execute_lighter_leg(
                     http_status: None,
                     status: Some(format!(
                         "signed_pre_send:coi={};qty={};price={}",
-                        id.client_order_index, id.normalized_size, id.normalized_price
+                        id.client_order_index, id.normalized_size_dec, id.normalized_price_dec
                     )),
                 })
             },
@@ -690,6 +696,20 @@ async fn execute_lighter_leg(
             )
             .await
             .map_err(|e| lt_err(e, coi, norm_qty, norm_px))?;
+            ctx.lighter_trading.confirm_tracker_order_terminal(
+                res.client_order_index,
+                confirmed.filled_qty,
+                confirmed.after_pos,
+            );
+            if let (Some(f), Some(p)) =
+                (confirmed.filled_qty.to_f64(), confirmed.after_pos.to_f64())
+            {
+                let _ = ctx.handles.lighter_tracker.confirm_rest_order_terminal(
+                    res.client_order_index,
+                    f,
+                    p,
+                );
+            }
             ctx.watermark_guard.advance_lighter(
                 confirmed
                     .fill_watermark
@@ -723,13 +743,21 @@ async fn execute_lighter_leg(
                     Some(60_000),
                 );
             }
-            let norm_qty = Decimal::from_f64_retain(identity.normalized_size).unwrap_or(norm_qty);
-            let norm_px = Decimal::from_f64_retain(identity.normalized_price).unwrap_or(norm_px);
+            let post_sign_qty = if identity.normalized_size_dec > Decimal::ZERO {
+                identity.normalized_size_dec
+            } else {
+                norm_qty
+            };
+            let post_sign_px = if identity.normalized_price_dec > Decimal::ZERO {
+                identity.normalized_price_dec
+            } else {
+                norm_px
+            };
             Err(lt_err(
                 err,
                 Some(identity.client_order_index),
-                norm_qty,
-                norm_px,
+                post_sign_qty,
+                post_sign_px,
             ))
         }
     }

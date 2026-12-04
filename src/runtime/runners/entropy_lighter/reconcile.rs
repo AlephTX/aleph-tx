@@ -1,4 +1,3 @@
-use super::FlattenOutcome;
 use super::live_exec::{LiveExecCtx, LiveLegOrder};
 use super::reconcile_watermark::{
     lighter_order_avg_fill_price, verify_lighter_order_terminal_detail,
@@ -7,16 +6,18 @@ use super::venues::{LiveHandles, parse_hl_market_position};
 use crate::exchanges::hyperliquid::{
     self, CancelByCloidAction, CancelByCloidWire, ExecutionStatus as HlExecutionStatus, PerpOrder,
 };
+#[cfg(test)]
+use crate::exchanges::lighter::trading::LighterTrading;
 use crate::exchanges::lighter::trading::recovery::{HistoricalOrder, OrderState, order_state};
-use crate::exchanges::lighter::trading::{LighterTrading, OrderDetail, PositionEvidence};
+use crate::exchanges::lighter::trading::{OrderDetail, PositionEvidence};
 use crate::execution::journal::ExecutionJournalRecord;
 use crate::execution::types::JournalNs;
 use crate::order_budget::looks_like_rate_limit_error;
-use crate::strategy::sequential_basis::{EntropyLighterConfig, SequentialLeg};
+use crate::strategy::sequential_basis::SequentialLeg;
 use aleph_domain::Clock;
 use anyhow::{Context, Result, bail};
 use rust_decimal::Decimal;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 const RECONCILE_MAX_ATTEMPTS: usize = 6;
 const RECONCILE_BASE_MS: u64 = 100;
@@ -80,22 +81,6 @@ pub(crate) fn settle_dispatched_leg_outcome<T>(
     }
 }
 
-pub(crate) async fn disarm_and_cancel_venues(
-    handles: &LiveHandles,
-    lighter_trading: &LighterTrading,
-) -> usize {
-    let mut cancel_errors = 0usize;
-    if let Err(err) = handles.hl_trading.schedule_cancel(None).await {
-        tracing::error!(error = %err, "failed to disarm Hyperliquid dead-man switch");
-        cancel_errors += 1;
-    }
-    if let Err(err) = lighter_trading.cancel_all().await {
-        tracing::error!(error = %err, "failed to cancel all Lighter orders");
-        cancel_errors += 1;
-    }
-    cancel_errors
-}
-
 pub(crate) fn verify_hl_resting_cancel_terminal_with_watermark(
     identity: &crate::live_hedge::IocIdentity<'_>,
     resting_oid: Option<u64>,
@@ -136,7 +121,7 @@ pub(crate) async fn reconcile_hl_resting_cancel_with_watermark(
     resting_oid: u64,
     before_pos: Decimal,
     cancel_res: Result<Vec<hyperliquid::ExecutionStatus>>,
-) -> Result<Decimal> {
+) -> Result<(Decimal, u64)> {
     let cancel_err = cancel_res.err().map(|e| format!("{e:#}"));
     let client_id = identity.cloid;
     for attempt in 0..RECONCILE_MAX_ATTEMPTS {
@@ -162,7 +147,7 @@ pub(crate) async fn reconcile_hl_resting_cancel_with_watermark(
                     &dex_state,
                     &handles.hl_market.asset.name,
                 )? {
-                    return Ok(confirmed);
+                    return Ok((confirmed, dex_state.time));
                 }
             }
             Err(err) if attempt + 1 >= RECONCILE_MAX_ATTEMPTS => {
@@ -411,143 +396,6 @@ pub(crate) fn settle_shutdown_reservations_from_evidence_with_px(
     settled
 }
 
-pub(crate) async fn verify_and_settle_shutdown_venues(
-    ctx: &mut LiveExecCtx<'_>,
-    cfg: &EntropyLighterConfig,
-    outcome: &mut FlattenOutcome,
-    now_ms: u64,
-) -> u64 {
-    let (hl_open_res, lt_open_res) = tokio::join!(
-        ctx.handles
-            .hl_info
-            .open_orders_for_dex(&ctx.handles.hl_account, &cfg.hl_dex),
-        ctx.lighter_trading.get_active_orders(),
-    );
-
-    let mut hl_lookups = HashMap::new();
-    let mut lt_cois = BTreeSet::new();
-    for (cid, res) in ctx.active_reservations.iter() {
-        match res.meta.leg {
-            SequentialLeg::Entropy => {
-                match ctx
-                    .handles
-                    .hl_info
-                    .order_by_client_id(&ctx.handles.hl_account, cid)
-                    .await
-                {
-                    Ok(lookup) => {
-                        hl_lookups.insert(cid.clone(), lookup);
-                    }
-                    Err(err) => {
-                        tracing::error!(error = %err, client_id = cid, "shutdown HL order_by_client_id failed; retaining reservation");
-                    }
-                }
-            }
-            SequentialLeg::Lighter => {
-                if let Some(coi) = res.meta.lighter_coi.filter(|&id| id > 0) {
-                    lt_cois.insert(coi);
-                }
-            }
-        }
-    }
-    let lt_history = if lt_cois.is_empty() {
-        Some(Vec::new())
-    } else {
-        let cois: Vec<i64> = lt_cois.into_iter().collect();
-        match ctx
-            .lighter_trading
-            .account_orders_by_client_ids(&cois)
-            .await
-        {
-            Ok(records) => Some(records),
-            Err(err) => {
-                tracing::error!(error = %err, "shutdown Lighter accountOrders lookup failed; retaining Lighter reservations");
-                None
-            }
-        }
-    };
-
-    let (dex_state_res, lt_pos_ev_res) = tokio::join!(
-        ctx.handles
-            .hl_info
-            .account_state_for_dex(&ctx.handles.hl_account, &cfg.hl_dex),
-        ctx.lighter_trading.position_evidence(),
-    );
-    let hl_pos_res = dex_state_res
-        .as_ref()
-        .map_err(|err| anyhow::anyhow!("{err:#}"))
-        .and_then(|st| parse_hl_market_position(st, &cfg.hl_coin));
-    let lt_pos_res = lt_pos_ev_res
-        .as_ref()
-        .map(|p| p.position)
-        .map_err(|err| anyhow::anyhow!("{err:#}"));
-    let verify_ms = ctx.clock.now_unix_ms().max(now_ms);
-    if let Some((inv_e, inv_l)) = super::shutdown::verify_shutdown_venue_state(
-        hl_open_res
-            .as_ref()
-            .map(|v| v.len())
-            .map_err(|e| anyhow::anyhow!("{e:#}")),
-        lt_open_res
-            .as_ref()
-            .map(|v| v.len())
-            .map_err(|e| anyhow::anyhow!("{e:#}")),
-        hl_pos_res,
-        lt_pos_res,
-        outcome,
-    ) {
-        let hl_time_ms = dex_state_res
-            .as_ref()
-            .ok()
-            .map(|s| s.time)
-            .filter(|&t| t > 0)
-            .unwrap_or(verify_ms);
-        let lt_tx_time = lt_pos_ev_res.as_ref().ok().and_then(|p| p.transaction_time);
-        ctx.watermark_guard.advance_entropy(hl_time_ms);
-        if let Some(t) = lt_tx_time {
-            ctx.watermark_guard.advance_lighter(t);
-        }
-        ctx.engine.reconcile_positions(
-            inv_e,
-            inv_l,
-            hl_time_ms,
-            lt_tx_time.unwrap_or(verify_ms),
-            verify_ms,
-        );
-    }
-
-    if !ctx.active_reservations.is_empty() {
-        let pos_audit = ctx.engine.position_audit();
-        let journal = &mut *ctx.journal;
-        let clock = ctx.clock;
-        let _ = settle_shutdown_reservations_from_evidence_with_px(
-            ctx.active_reservations,
-            &cfg.hl_coin,
-            hl_open_res.as_deref().ok(),
-            dex_state_res.as_ref().ok(),
-            &hl_lookups,
-            lt_open_res.as_deref().ok(),
-            lt_pos_ev_res.as_ref().ok(),
-            lt_history.as_deref(),
-            |meta, filled, avg_px, status| {
-                let order_id = match meta.leg {
-                    SequentialLeg::Entropy => meta.hl_oid.map(|id| id.to_string()),
-                    SequentialLeg::Lighter => meta.lighter_coi.map(|id| id.to_string()),
-                };
-                journal.append(&ExecutionJournalRecord::IntentTerminal {
-                    client_id: meta.client_id.clone(),
-                    order_id,
-                    status: format!("shutdown_reconciled:{status}"),
-                    filled_qty: filled.to_string(),
-                    avg_price: avg_px.map(|p| p.to_string()),
-                    journal_ns: JournalNs(clock.now_unix_ns()),
-                    positions: Some(pos_audit.clone()),
-                })
-            },
-        );
-    }
-    verify_ms
-}
-
 pub(crate) fn tracked_meta(
     order_req: &LiveLegOrder<'_>,
     qty: Decimal,
@@ -627,7 +475,13 @@ pub(crate) async fn handle_entropy_statuses(
                 Some(average_price),
             )
             .map_err(|e| hl_err(e, Some(order_id)))?;
-            ctx.watermark_guard.advance_entropy(order_req.now_ms);
+            let expected_after_pos = if order_req.is_buy {
+                before_pos + total_size
+            } else {
+                before_pos - total_size
+            };
+            ctx.watermark_guard
+                .record_unverified_entropy_fill(order_req.now_ms, expected_after_pos);
             Ok((
                 total_size,
                 average_price,
@@ -677,15 +531,16 @@ pub(crate) async fn handle_entropy_statuses(
             };
             let oid_str = order_id.to_string();
             if let Some(budget) = super::live_exec::passive_wait_budget_for_order(ctx, order_req)
-                && let Some(filled) = super::reconcile_watermark::wait_hl_resting_within_budget(
-                    ctx.handles,
-                    &identity,
-                    order_id,
-                    before_pos,
-                    budget,
-                )
-                .await
-                .map_err(|e| hl_err(e, Some(order_id)))?
+                && let Some((filled, verified_hl_ms)) =
+                    super::reconcile_watermark::wait_hl_resting_within_budget(
+                        ctx.handles,
+                        &identity,
+                        order_id,
+                        before_pos,
+                        budget,
+                    )
+                    .await
+                    .map_err(|e| hl_err(e, Some(order_id)))?
             {
                 append_entropy_terminal(
                     ctx,
@@ -696,7 +551,17 @@ pub(crate) async fn handle_entropy_statuses(
                     None,
                 )
                 .map_err(|e| hl_err(e, Some(order_id)))?;
-                ctx.watermark_guard.advance_entropy(order_req.now_ms);
+                if verified_hl_ms > 0 {
+                    ctx.watermark_guard.advance_entropy_verified(verified_hl_ms);
+                } else {
+                    let expected_after_pos = if order_req.is_buy {
+                        before_pos + filled
+                    } else {
+                        before_pos - filled
+                    };
+                    ctx.watermark_guard
+                        .record_unverified_entropy_fill(order_req.now_ms, expected_after_pos);
+                }
                 return Ok((
                     filled,
                     Decimal::ZERO,
@@ -710,7 +575,7 @@ pub(crate) async fn handle_entropy_statuses(
             ])
             .map_err(|e| hl_err(e, Some(order_id)))?;
             let cancel_res = ctx.handles.hl_trading.cancel_by_cloid(&cancel).await;
-            let filled = reconcile_hl_resting_cancel_with_watermark(
+            let (filled, verified_hl_ms) = reconcile_hl_resting_cancel_with_watermark(
                 ctx.handles,
                 &identity,
                 order_id,
@@ -728,7 +593,17 @@ pub(crate) async fn handle_entropy_statuses(
                 None,
             )
             .map_err(|e| hl_err(e, Some(order_id)))?;
-            ctx.watermark_guard.advance_entropy(order_req.now_ms);
+            if verified_hl_ms > 0 {
+                ctx.watermark_guard.advance_entropy_verified(verified_hl_ms);
+            } else if filled > Decimal::ZERO {
+                let expected_after_pos = if order_req.is_buy {
+                    before_pos + filled
+                } else {
+                    before_pos - filled
+                };
+                ctx.watermark_guard
+                    .record_unverified_entropy_fill(order_req.now_ms, expected_after_pos);
+            }
             Ok((
                 filled,
                 Decimal::ZERO,

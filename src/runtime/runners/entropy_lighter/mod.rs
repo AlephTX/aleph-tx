@@ -3,6 +3,8 @@
 
 #[cfg(test)]
 mod batch3_tests;
+#[cfg(test)]
+mod followup_fixes_tests;
 mod live;
 mod live_exec;
 #[cfg(test)]

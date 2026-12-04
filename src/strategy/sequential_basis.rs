@@ -1554,6 +1554,7 @@ impl SequentialOrderBudget {
 #[serde(rename_all = "snake_case")]
 pub enum ShortfallOutcome {
     PairedFilled,
+    PairedFillUnverified,
     RecoveredWithinBound,
     OrphanUnwound,
     Leg1Unfilled,
@@ -1596,6 +1597,10 @@ pub struct ImplementationShortfallRecord {
     pub funding_net_bps: f64,
     pub total_shortfall_bps: f64,
     pub total_shortfall_usd: f64,
+    #[serde(default)]
+    pub fill_price_unknown: bool,
+    #[serde(default)]
+    pub fee_unknown: bool,
     pub outcome: ShortfallOutcome,
 }
 
@@ -1696,6 +1701,11 @@ impl ImplementationShortfallRecord {
             - funding_net_bps;
         let total_shortfall_usd = ref_notional_usd * (total_shortfall_bps / 10_000.0);
 
+        let fill_price_unknown = (filled_leg1_qty > Decimal::ZERO && fill_leg1_px <= Decimal::ZERO)
+            || (filled_leg2_qty > Decimal::ZERO && fill_leg2_px <= Decimal::ZERO)
+            || (unwind_qty > Decimal::ZERO && unwind_px <= Decimal::ZERO);
+        let fee_unknown = fill_price_unknown || !explicit_fees_usd.is_finite();
+
         Self {
             intent_id,
             ts_ms,
@@ -1721,6 +1731,8 @@ impl ImplementationShortfallRecord {
             funding_net_bps,
             total_shortfall_bps,
             total_shortfall_usd,
+            fill_price_unknown,
+            fee_unknown,
             outcome,
         }
     }
@@ -2739,8 +2751,9 @@ impl SequentialBasisEngine {
         };
 
         let _mono = self.next_mono(inp.mono_ns);
-        let fill_px = if inp.avg_fill_px > Decimal::ZERO {
-            inp.avg_fill_px
+        let actual_leg1_px = inp.avg_fill_px.max(Decimal::ZERO);
+        let fill_px = if actual_leg1_px > Decimal::ZERO {
+            actual_leg1_px
         } else {
             pending.limit_price
         };
@@ -2901,7 +2914,7 @@ impl SequentialBasisEngine {
             direction_entropy_buy: pending.direction_entropy_buy,
             leg1_is_buy: pending.first_leg_is_buy,
             leg1_filled_qty: inp.filled_qty,
-            leg1_avg_px: fill_px,
+            leg1_avg_px: actual_leg1_px,
             leg1_fee_usd: inp.fee_usd.max(0.0),
             leg2_target_qty: q2,
             leg2_is_buy,
@@ -2947,8 +2960,9 @@ impl SequentialBasisEngine {
         };
 
         let _mono = self.next_mono(inp.mono_ns);
-        let effective_fill_px = if inp.avg_fill_px > Decimal::ZERO {
-            inp.avg_fill_px
+        let actual_fill_px = inp.avg_fill_px.max(Decimal::ZERO);
+        let effective_fill_px = if actual_fill_px > Decimal::ZERO {
+            actual_fill_px
         } else {
             pending.leg2_limit_px
         };
@@ -2997,15 +3011,26 @@ impl SequentialBasisEngine {
                     filled_leg2_qty: inp.filled_qty,
                     unwind_qty: Decimal::ZERO,
                     decision_leg1_px: pending.decision_leg1_px,
-                    arrival_leg1_px: pending.leg1_avg_px,
+                    arrival_leg1_px: if pending.leg1_avg_px > Decimal::ZERO {
+                        pending.leg1_avg_px
+                    } else {
+                        pending.decision_leg1_px
+                    },
                     fill_leg1_px: pending.leg1_avg_px,
                     decision_leg2_px: pending.decision_leg2_px,
-                    fill_leg2_px: effective_fill_px,
+                    fill_leg2_px: actual_fill_px,
                     unwind_px: Decimal::ZERO,
                     expected_edge_bps: pending.expected_edge_bps,
                     explicit_fees_usd: pending.leg1_fee_usd + inp.fee_usd.max(0.0),
                     funding_net_bps: 0.0,
-                    outcome: ShortfallOutcome::PairedFilled,
+                    outcome: if (pending.leg1_filled_qty > Decimal::ZERO
+                        && pending.leg1_avg_px <= Decimal::ZERO)
+                        || (inp.filled_qty > Decimal::ZERO && actual_fill_px <= Decimal::ZERO)
+                    {
+                        ShortfallOutcome::PairedFillUnverified
+                    } else {
+                        ShortfallOutcome::PairedFilled
+                    },
                 },
                 inp.entropy_book,
                 inp.lighter_book,

@@ -293,6 +293,17 @@ export function ResearchPanel() {
       sortValue: (r) => r.breaker.verdict,
       render: (r) => <Badge tone={verdictTone(r.breaker.verdict)}>{r.breaker.verdict}</Badge>,
     },
+    {
+      key: 'admission',
+      label: '准入状态',
+      sortValue: (r) => r.recommendedStatus ?? '',
+      render: (r) =>
+        r.recommendedStatus ? (
+          <Badge tone={verdictTone(r.recommendedStatus)}>{r.recommendedStatus}</Badge>
+        ) : (
+          <span className="text-muted">{DASH}</span>
+        ),
+    },
   ]
 
   const costColumns: Column<CostSweepRow>[] = [

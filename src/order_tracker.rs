@@ -1429,7 +1429,7 @@ impl Default for OrderTracker {
     }
 }
 
-// ─── Tests ───────────────────────────────────────────────────────────────────
+mod rest_settle;
 
 #[cfg(test)]
 mod tests;

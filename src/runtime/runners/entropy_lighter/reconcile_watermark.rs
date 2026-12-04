@@ -302,7 +302,7 @@ pub(crate) async fn wait_hl_resting_within_budget(
     resting_oid: u64,
     before_pos: Decimal,
     budget: Duration,
-) -> Result<Option<Decimal>> {
+) -> Result<Option<(Decimal, u64)>> {
     if budget.is_zero() {
         return Ok(None);
     }
@@ -329,7 +329,7 @@ pub(crate) async fn wait_hl_resting_within_budget(
                 &handles.hl_market.asset.name,
             )?
         {
-            return Ok(Some(confirmed));
+            return Ok(Some((confirmed, dex_state.time)));
         }
         let elapsed = wait_started.elapsed();
         if elapsed >= budget {
@@ -351,18 +351,26 @@ pub(crate) enum RefreshDecision {
         snapshot_ms: u64,
         watermark_ms: u64,
     },
+    RejectUnverifiedEntropyFill {
+        expected_pos: Decimal,
+        snapshot_pos: Decimal,
+        snapshot_ms: u64,
+        since_ms: u64,
+    },
     RejectStaleLighter {
         snapshot_tx_time: Option<u64>,
         watermark_tx_time: u64,
     },
 }
 
-/// Enforces monotonic venue timestamps/watermarks on periodic position refreshes
-/// so stale or active-reservation snapshots never overwrite confirmed fills.
+/// Enforces monotonic venue timestamps/watermarks and clearinghouse fill proof
+/// on both periodic refreshes and shutdown verification so stale snapshots never
+/// overwrite confirmed fills.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct VenuePositionWatermarkGuard {
     last_entropy_ms: u64,
     last_lighter_tx_time: u64,
+    pending_entropy_fill: Option<(u64, Decimal)>,
 }
 
 impl VenuePositionWatermarkGuard {
@@ -372,15 +380,49 @@ impl VenuePositionWatermarkGuard {
         }
     }
 
+    pub(crate) fn record_unverified_entropy_fill(
+        &mut self,
+        sent_ms: u64,
+        expected_after_pos: Decimal,
+    ) {
+        let since_ms = self
+            .pending_entropy_fill
+            .map_or(sent_ms, |(prev, _)| prev.max(sent_ms));
+        self.pending_entropy_fill = Some((since_ms, expected_after_pos));
+    }
+
+    pub(crate) fn advance_entropy_verified(&mut self, clearinghouse_ms: u64) {
+        if clearinghouse_ms == 0 {
+            return;
+        }
+        if let Some((since_ms, _)) = self.pending_entropy_fill
+            && clearinghouse_ms >= since_ms
+        {
+            self.pending_entropy_fill = None;
+        }
+        self.advance_entropy(clearinghouse_ms);
+    }
+
     pub(crate) fn advance_lighter(&mut self, tx_time: u64) {
         if tx_time > self.last_lighter_tx_time {
             self.last_lighter_tx_time = tx_time;
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn accept_periodic_refresh(
         &mut self,
         hl_time_ms: u64,
+        lt_tx_time: Option<u64>,
+        has_active_reservations: bool,
+    ) -> RefreshDecision {
+        self.accept_refresh_with_positions(hl_time_ms, None, lt_tx_time, has_active_reservations)
+    }
+
+    pub(crate) fn accept_refresh_with_positions(
+        &mut self,
+        hl_time_ms: u64,
+        hl_pos: Option<Decimal>,
         lt_tx_time: Option<u64>,
         has_active_reservations: bool,
     ) -> RefreshDecision {
@@ -393,6 +435,24 @@ impl VenuePositionWatermarkGuard {
                 watermark_ms: self.last_entropy_ms,
             };
         }
+        if let Some((since_ms, expected_pos)) = self.pending_entropy_fill {
+            if hl_time_ms < since_ms {
+                return RefreshDecision::RejectStaleEntropy {
+                    snapshot_ms: hl_time_ms,
+                    watermark_ms: since_ms,
+                };
+            }
+            let flat_tol = Decimal::new(1, 4);
+            let matched = hl_pos.is_some_and(|p| (p - expected_pos).abs() <= flat_tol);
+            if !matched {
+                return RefreshDecision::RejectUnverifiedEntropyFill {
+                    expected_pos,
+                    snapshot_pos: hl_pos.unwrap_or(Decimal::ZERO),
+                    snapshot_ms: hl_time_ms,
+                    since_ms,
+                };
+            }
+        }
         if self.last_lighter_tx_time > 0
             && !lt_tx_time.is_some_and(|t| t >= self.last_lighter_tx_time)
         {
@@ -401,6 +461,7 @@ impl VenuePositionWatermarkGuard {
                 watermark_tx_time: self.last_lighter_tx_time,
             };
         }
+        self.pending_entropy_fill = None;
         self.advance_entropy(hl_time_ms);
         if let Some(t) = lt_tx_time {
             self.advance_lighter(t);

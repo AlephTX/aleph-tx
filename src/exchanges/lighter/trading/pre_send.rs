@@ -2,12 +2,34 @@
 
 use super::*;
 
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+
 #[derive(Debug, Clone)]
 pub(crate) struct SignedOrderIdentity {
     pub client_order_index: i64,
     pub tx_hash: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub normalized_size: f64,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub normalized_price: f64,
+    pub normalized_size_dec: Decimal,
+    pub normalized_price_dec: Decimal,
+}
+
+fn quantized_float_to_decimal(val: f64, scale: f64) -> Decimal {
+    if val.is_finite() && scale.is_finite() && scale > 0.0 {
+        let scale_round = scale.round();
+        if (scale - scale_round).abs() < 1e-6 && (1.0..1e15).contains(&scale_round) {
+            let units = (val * scale_round).round();
+            if units.is_finite() && units.abs() < 1e15 {
+                let num = Decimal::from(units as i128);
+                let den = Decimal::from(scale_round as i128);
+                return (num / den).normalize();
+            }
+        }
+    }
+    Decimal::from_f64_retain(val).unwrap_or(Decimal::ZERO)
 }
 
 #[derive(Debug)]
@@ -51,6 +73,8 @@ impl LighterTrading {
             tx_hash: tx_hash.clone(),
             normalized_size: params.size,
             normalized_price: params.price,
+            normalized_size_dec: quantized_float_to_decimal(params.size, self.size_multiplier),
+            normalized_price_dec: quantized_float_to_decimal(params.price, self.price_multiplier),
         };
         on_signed(&identity).map_err(PlaceOrderPreSendError::PreSubmit)?;
 
@@ -119,6 +143,22 @@ impl LighterTrading {
                 }
                 Err(PlaceOrderPreSendError::PostSign { err, identity })
             }
+        }
+    }
+
+    /// Reconcile an attached [`OrderTracker`] when a REST terminal proof +
+    /// position watermark confirms final fill quantity and post-order position.
+    pub(crate) fn confirm_tracker_order_terminal(
+        &self,
+        client_order_index: i64,
+        filled_qty: Decimal,
+        after_pos: Decimal,
+    ) {
+        let Some(tracker) = &self.order_tracker else {
+            return;
+        };
+        if let (Some(filled_f), Some(pos_f)) = (filled_qty.to_f64(), after_pos.to_f64()) {
+            let _ = tracker.confirm_rest_order_terminal(client_order_index, filled_f, pos_f);
         }
     }
 }

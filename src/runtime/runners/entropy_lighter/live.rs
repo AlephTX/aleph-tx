@@ -225,8 +225,9 @@ pub async fn run_canary_live(
 
                 let inv_e = parse_hl_market_position(&dex_st, &cfg.hl_coin)?;
                 let inv_l = lt_pos.position;
-                match exec_ctx.watermark_guard.accept_periodic_refresh(
+                match exec_ctx.watermark_guard.accept_refresh_with_positions(
                     dex_st.time,
+                    Some(inv_e),
                     lt_pos.transaction_time,
                     !exec_ctx.active_reservations.is_empty(),
                 ) {

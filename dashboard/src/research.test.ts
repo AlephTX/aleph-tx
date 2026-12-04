@@ -356,4 +356,71 @@ describe('research TearSheet & Breaker strict parser', () => {
     expect(withKill.rejectedOrIncompleteCount).toBe(1)
     expect(withKill.worstBreakerVerdict).toBe('BREAKER_KILLED')
   })
+
+  it('respects recommended_status=REJECTED_INCOMPLETE_COVERAGE on survived manifest and paired tearsheet', () => {
+    const survivedManifestRejectedCov = {
+      schema: 'alephtx_quant_research_run_v1',
+      strategy_family: 'core4_mu',
+      track: 'track03',
+      arm: 'core4_mu_sub10h',
+      split_role: 'selection_dev',
+      decision_unit: '10h_continuous',
+      coverage_sufficient_10h: false,
+      breaker_verdict: 'SURVIVED',
+      recommended_status: 'REJECTED_INCOMPLETE_COVERAGE',
+      kill_reason: 'incomplete_10h_coverage',
+      evidence_sha256: 'ev_sub10h_cov',
+      input_sha256: 'in_sub10h_cov',
+      observed_utc: '2026-12-04T09:59:00Z',
+      summary: {
+        window_count: 6,
+        total_pnl_usd: 12.5,
+        total_traded_notional_usd: 450000,
+        breakeven_extra_bps: 0.28,
+      },
+    }
+    const solo = summarizeTrackIsolation(parseResearchPayload(survivedManifestRejectedCov))[0]!
+    expect(solo.runCount).toBe(1)
+    expect(solo.passCount).toBe(0)
+    expect(solo.failOrKillCount).toBe(0)
+    expect(solo.rejectedOrIncompleteCount).toBe(1)
+    expect(solo.worstBreakerVerdict).toBe('REJECTED_INCOMPLETE_COVERAGE')
+
+    const pairedTearsheet = {
+      schema: 'alephtx_quant_tearsheet_v1',
+      track_badge: { track_id: 'track03', label: 'Track 03', policy: null, tone: 'ok' },
+      selected_arm: 'core4_mu_sub10h',
+      window_count: 6,
+      split_role: 'selection_dev',
+      decision_unit: '10h_continuous',
+      coverage_sufficient_10h: false,
+      evidence_sha256: 'ev_sub10h_cov',
+      input_sha256: 'in_sub10h_cov',
+      observed_utc: '2026-12-04T09:59:00Z',
+      risk: { total_pnl_usd: 12.5 },
+      cost_breakeven: { total_traded_notional_usd: 450000, breakeven_extra_bps: 0.28 },
+      breaker: { verdict: 'SURVIVED', killed_attacks: [], not_evaluated_attacks: [], counterexamples: [], attacks: {} },
+    }
+    const paired = summarizeTrackIsolation(
+      parseResearchPayload([survivedManifestRejectedCov, pairedTearsheet]),
+    )[0]!
+    expect(paired.runCount).toBe(1)
+    expect(paired.passCount).toBe(0)
+    expect(paired.rejectedOrIncompleteCount).toBe(1)
+    expect(paired.worstBreakerVerdict).toBe('REJECTED_INCOMPLETE_COVERAGE')
+
+    const validCandidate = {
+      ...survivedManifestRejectedCov,
+      arm: 'core4_mu_valid',
+      coverage_sufficient_10h: true,
+      recommended_status: 'CANDIDATE',
+      kill_reason: '',
+      evidence_sha256: 'ev_valid_cand',
+      input_sha256: 'in_valid_cand',
+    }
+    const candSummary = summarizeTrackIsolation(parseResearchPayload(validCandidate))[0]!
+    expect(candSummary.passCount).toBe(1)
+    expect(candSummary.rejectedOrIncompleteCount).toBe(0)
+    expect(candSummary.worstBreakerVerdict).toBe('SURVIVED')
+  })
 })
