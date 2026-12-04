@@ -71,6 +71,13 @@ pub struct Track03CapacityReport {
     pub maker_only_usd_per_m: f64,
     pub qualified_maker_volume_usd: Option<f64>,
     pub unverified_maker_volume_usd: f64,
+    /// Configured hard weight limit per 60s window (`None` when no order budget is modeled).
+    pub budget_max_weight_per_window: Option<u32>,
+    /// Dispatch ticks after which the rolling 60s weight (incl. exempt cancels/exits) exceeded the hard limit.
+    pub budget_overflow_dispatches: u64,
+    /// `Some(false)` when exempt cancels/exits pushed rolling weight above the venue limit, so the
+    /// replay would have triggered venue 429s; `None` when no budget is configured.
+    pub quota_feasible: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -89,6 +96,8 @@ pub struct Track03CapacityTracker {
     portfolio_max_gross_notional_usd: Option<f64>,
     batch_quota_mode: BatchQuotaMode,
     budget: Option<VenueOrderBudget>,
+    budget_max_weight_per_window: Option<u32>,
+    budget_overflow_dispatches: u64,
     window: VecDeque<DispatchWindowEntry>,
     sum_places: u64,
     sum_cancels: u64,
@@ -111,10 +120,12 @@ impl Track03CapacityTracker {
     /// Construct a capacity tracker from optional [`Track03CapacityConfig`].
     pub fn new(cfg: Option<&Track03CapacityConfig>) -> Result<Self> {
         let mut budget = None;
+        let mut budget_max_weight_per_window = None;
         if let Some(c) = cfg {
             validate_track03_capacity_config(c)?;
             if let Some(bcfg) = c.order_budget {
                 budget = Some(VenueOrderBudget::with_batch_mode(bcfg, c.batch_quota_mode)?);
+                budget_max_weight_per_window = Some(bcfg.max_weight_per_window);
             }
         }
         Ok(Self {
@@ -124,6 +135,8 @@ impl Track03CapacityTracker {
             portfolio_max_gross_notional_usd: cfg.and_then(|c| c.portfolio_max_gross_notional_usd),
             batch_quota_mode: cfg.map_or(BatchQuotaMode::SingleUnit, |c| c.batch_quota_mode),
             budget,
+            budget_max_weight_per_window,
+            budget_overflow_dispatches: 0,
             window: VecDeque::with_capacity(256),
             sum_places: 0,
             sum_cancels: 0,
@@ -222,6 +235,12 @@ impl Track03CapacityTracker {
         self.peak_1m_place_events = self.peak_1m_place_events.max(self.sum_places);
         self.peak_1m_batch_requests = self.peak_1m_batch_requests.max(self.window.len() as u64);
         self.peak_1m_budget_weight = self.peak_1m_budget_weight.max(self.sum_weight);
+        if self
+            .budget_max_weight_per_window
+            .is_some_and(|max_w| self.sum_weight > max_w)
+        {
+            self.budget_overflow_dispatches += 1;
+        }
 
         if self.declared_start_ms.is_some_and(|s| now_ms < s) {
             self.orders_before_declared_start += u64::from(places + iocs);
@@ -285,6 +304,11 @@ impl Track03CapacityTracker {
             maker_only_usd_per_m,
             qualified_maker_volume_usd: None,
             unverified_maker_volume_usd: maker_volume_usd,
+            budget_max_weight_per_window: self.budget_max_weight_per_window,
+            budget_overflow_dispatches: self.budget_overflow_dispatches,
+            quota_feasible: self
+                .budget_max_weight_per_window
+                .map(|_| self.budget_overflow_dispatches == 0),
         }
     }
 }
@@ -350,5 +374,37 @@ mod tests {
         assert!((rep.maker_only_usd_per_m - (-5.0)).abs() < 1e-9);
         assert!(rep.qualified_maker_volume_usd.is_none());
         assert!((rep.unverified_maker_volume_usd - 500_000.0).abs() < 1e-9);
+        assert_eq!(rep.budget_max_weight_per_window, Some(5));
+        assert_eq!(rep.budget_overflow_dispatches, 0);
+        assert_eq!(rep.quota_feasible, Some(true));
+    }
+
+    #[test]
+    fn exempt_cancel_weight_above_venue_limit_marks_quota_infeasible() {
+        let cfg = Track03CapacityConfig {
+            order_budget: Some(OrderBudgetConfig {
+                window_ms: 60_000,
+                max_weight_per_window: 5,
+                entry_soft_cap_pct: 80,
+                ..OrderBudgetConfig::default()
+            }),
+            batch_quota_mode: BatchQuotaMode::PerTransaction,
+            ..Track03CapacityConfig::default()
+        };
+        let mut t = Track03CapacityTracker::new(Some(&cfg)).unwrap();
+        // Entries stop at the soft cap, but exempt cancels keep dispatching past the hard limit.
+        t.record_tick_dispatches(1_000, 0, 4, 0);
+        t.record_tick_dispatches(2_000, 0, 3, 0);
+        t.record_tick_dispatches(3_000, 0, 1, 0);
+        let rep = t.snapshot(0.0, 0.0);
+        assert_eq!(rep.peak_1m_budget_weight, 8);
+        assert_eq!(rep.budget_overflow_dispatches, 2);
+        assert_eq!(rep.quota_feasible, Some(false));
+
+        let unmetered = Track03CapacityTracker::new(None)
+            .unwrap()
+            .snapshot(0.0, 0.0);
+        assert_eq!(unmetered.budget_max_weight_per_window, None);
+        assert_eq!(unmetered.quota_feasible, None);
     }
 }

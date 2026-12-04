@@ -4024,6 +4024,18 @@ impl Track03ShadowSession {
                             arm.engine.on_alo_reject(side, now_ms);
                             continue;
                         }
+                        if !reduce_only {
+                            if self.capacity.admit_entry_order(
+                                now_ms,
+                                running_wc,
+                                final_qty * price,
+                                placed as u32 + cancelled as u32 + iocs,
+                            ) != Track03EntryAdmission::Allowed
+                            {
+                                continue;
+                            }
+                            running_wc += final_qty * price;
+                        }
                         let (activated, queue_ahead) = if delay_ms == 0 {
                             let q_ahead = match side {
                                 QuoteSide::Bid
@@ -4043,18 +4055,6 @@ impl Track03ShadowSession {
                         } else {
                             (false, 0.0)
                         };
-                        if !reduce_only {
-                            if self.capacity.admit_entry_order(
-                                now_ms,
-                                running_wc,
-                                final_qty * price,
-                                placed as u32 + cancelled as u32 + iocs,
-                            ) != Track03EntryAdmission::Allowed
-                            {
-                                continue;
-                            }
-                            running_wc += final_qty * price;
-                        }
                         let slot_idx = arm.scratch_resting.len();
                         arm.resting_seq = arm.resting_seq.saturating_add(1);
                         let client_id = format!(
