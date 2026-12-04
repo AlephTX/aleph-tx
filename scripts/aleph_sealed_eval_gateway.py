@@ -324,6 +324,16 @@ def _parse_shadow_window_spec(
     return spec, tape_resolved, tape_meta
 
 
+def _canonical_symbol_key(entry: dict[str, Any]) -> str:
+    raw_sym = entry.get("symbol")
+    if isinstance(raw_sym, str) and raw_sym.strip():
+        return raw_sym.strip()
+    sid = entry.get("symbol_id")
+    if isinstance(sid, int) and not isinstance(sid, bool):
+        return f"sid:{sid}"
+    return str(entry.get("label") or "").strip()
+
+
 def _parse_shadow_manifest(
     manifest_obj: dict[str, Any],
     resolved_manifest: Path,
@@ -333,6 +343,7 @@ def _parse_shadow_manifest(
     config_roots: Sequence[Path],
     tape_roots: Sequence[Path],
     reject_writable_roots: Sequence[Path],
+    require_evaluator_sha256: bool = False,
 ) -> tuple[list[dict[str, Any]], bool, float]:
     t_track = manifest_obj.get("track")
     if not isinstance(t_track, str) or not t_track.strip():
@@ -341,7 +352,11 @@ def _parse_shadow_manifest(
     if norm_track is None:
         raise ValueError(f"track01_track02_shadow prereg manifest has invalid track {t_track!r}")
 
-    if "evaluator_sha256" in manifest_obj:
+    if require_evaluator_sha256 or "evaluator_sha256" in manifest_obj:
+        if "evaluator_sha256" not in manifest_obj:
+            raise ValueError(
+                f"track01_track02_shadow prereg manifest missing required 'evaluator_sha256': {resolved_manifest}"
+            )
         expected_eval_sha = _require_hex64_field(
             manifest_obj, "evaluator_sha256", label="manifest"
         )
@@ -564,7 +579,7 @@ def _extract_shadow_window_metrics(raw_rep: dict[str, Any], *, track: str) -> di
             residual_notional_usd = sum(abs(_num_or_zero(a.get("open_notional_usd"))) for a in arm_dicts)
         trades = _int_or_zero(raw_rep.get("trades"))
         for arm in arm_dicts:
-            sym = str(arm.get("symbol") or "").strip()
+            sym = _canonical_symbol_key(arm)
             if not sym:
                 continue
             a_real = _num_or_zero(arm.get("realized_pnl_usd"))
@@ -609,7 +624,7 @@ def _extract_shadow_window_metrics(raw_rep: dict[str, Any], *, track: str) -> di
             residual_notional_usd = abs(_num_or_zero(raw_rep.get("unhedged_maker_notional_usd")))
         fills = _int_or_zero(raw_rep.get("fills"))
         for pair in pair_dicts:
-            sym = str(pair.get("label") or pair.get("symbol") or pair.get("symbol_id") or "").strip()
+            sym = _canonical_symbol_key(pair)
             if not sym:
                 continue
             p_real = _num_or_zero(pair.get("realized_pnl_usd"))
@@ -658,7 +673,7 @@ def _extract_shadow_window_metrics(raw_rep: dict[str, Any], *, track: str) -> di
             )
         fills = _int_or_zero(raw_rep.get("fills"))
         for arm in arm_dicts:
-            sym = str(arm.get("symbol") or "").strip()
+            sym = _canonical_symbol_key(arm)
             if not sym:
                 continue
             a_real = _num_or_zero(arm.get("realized_pnl_usd"))
@@ -764,7 +779,9 @@ def _aggregate_shadow_windows(
         by_window_eq[wid] = round(eq, 4)
         by_window_realized[wid] = round(real, 4)
 
-        win_conservative = min(real, eq)
+        win_close_cost = wm["executable_close_cost_usd"]
+        win_liq_eq = (eq - win_close_cost) if win_close_cost is not None else eq
+        win_conservative = min(real, eq, win_liq_eq)
         cum_eq += win_conservative
         if cum_eq > peak_eq:
             peak_eq = cum_eq
@@ -833,13 +850,25 @@ def _aggregate_shadow_windows(
         if (close_cost_values and all(v is not None for v in close_cost_values))
         else None
     )
+    tot_liq_eq: float | None = (
+        round(tot_eq - tot_close_cost, 6) if tot_close_cost is not None else None
+    )
 
     real_025 = tot_real - tot_traded * 0.25e-4
     eq_025 = tot_eq - tot_traded * 0.25e-4
+    liq_025: float | None = (
+        (tot_liq_eq - tot_traded * 0.25e-4) if tot_liq_eq is not None else None
+    )
     wear_usd_per_m = (-tot_real / (tot_traded / 1e6)) if tot_traded > 0.0 else 0.0
     realized_be_bps = (tot_real * 1e4 / tot_traded) if tot_traded > 0.0 else 0.0
     equity_be_bps = (tot_eq * 1e4 / tot_traded) if tot_traded > 0.0 else 0.0
-    be_bps = min(realized_be_bps, equity_be_bps)
+    liquidatable_be_bps: float | None = (
+        (tot_liq_eq * 1e4 / tot_traded) if (tot_liq_eq is not None and tot_traded > 0.0) else None
+    )
+    be_candidates = [realized_be_bps, equity_be_bps]
+    if liquidatable_be_bps is not None:
+        be_candidates.append(liquidatable_be_bps)
+    be_bps = min(be_candidates)
     effective_max_dd = max(curve_max_dd, max_intrawindow_dd)
 
     sorted_syms = sorted(by_sym.items(), key=lambda kv: kv[1]["eq_usd"], reverse=True)
@@ -883,6 +912,7 @@ def _aggregate_shadow_windows(
         (tot_traded > 0.0)
         and (realized_be_bps >= 0.25 - 1e-12)
         and (equity_be_bps >= 0.25 - 1e-12)
+        and (liquidatable_be_bps is None or liquidatable_be_bps >= 0.25 - 1e-12)
     )
 
     sweep_rows = []
@@ -890,13 +920,19 @@ def _aggregate_shadow_windows(
         extra_cost = tot_traded * (bps * 1e-4)
         real_after = tot_real - extra_cost
         eq_after = tot_eq - extra_cost
+        liq_after = (tot_liq_eq - extra_cost) if tot_liq_eq is not None else None
         sweep_rows.append(
             {
                 "extra_bps": bps,
                 "extra_cost_usd": round(extra_cost, 6),
                 "net_cash_usd": round(real_after, 6),
                 "net_terminal_equity_usd": round(eq_after, 6),
-                "positive": (real_after > 0.0) and (eq_after > 0.0),
+                "net_liquidatable_equity_usd": (
+                    round(liq_after, 6) if liq_after is not None else None
+                ),
+                "positive": (real_after > 0.0)
+                and (eq_after > 0.0)
+                and (liq_after is None or liq_after > 0.0),
             }
         )
 
@@ -943,6 +979,7 @@ def _aggregate_shadow_windows(
                 "total_realized_usd": round(tot_real, 6),
                 "total_unrealized_usd": round(tot_unreal, 6),
                 "total_net_usd": round(tot_eq, 6),
+                "total_liquidatable_equity_usd": tot_liq_eq,
                 "total_fees_usd": round(tot_fees, 6),
                 "total_funding_pnl_usd": tot_funding,
                 "total_executable_close_cost_usd": tot_close_cost,
@@ -950,6 +987,9 @@ def _aggregate_shadow_windows(
                 "total_traded_notional_usd": round(tot_traded, 2),
                 "realized_breakeven_extra_bps": round(realized_be_bps, 6),
                 "equity_breakeven_extra_bps": round(equity_be_bps, 6),
+                "liquidatable_breakeven_extra_bps": (
+                    round(liquidatable_be_bps, 6) if liquidatable_be_bps is not None else None
+                ),
                 "breakeven_extra_bps": round(be_bps, 6),
                 "required_min_extra_bps": 0.25,
                 "sweep": sweep_rows,
@@ -984,6 +1024,9 @@ def _aggregate_shadow_windows(
         "total_realized_usd": round(tot_real, 4),
         "total_unrealized_usd": round(tot_unreal, 4),
         "total_eq_usd": round(tot_eq, 4),
+        "total_liquidatable_equity_usd": (
+            round(tot_liq_eq, 4) if tot_liq_eq is not None else None
+        ),
         "total_fees_usd": round(tot_fees, 4),
         "total_funding_pnl_usd": tot_funding,
         "total_executable_close_cost_usd": tot_close_cost,
@@ -995,9 +1038,15 @@ def _aggregate_shadow_windows(
         "wear_usd_per_m": round(wear_usd_per_m, 4),
         "realized_breakeven_extra_bps": round(realized_be_bps, 4),
         "equity_breakeven_extra_bps": round(equity_be_bps, 4),
+        "liquidatable_breakeven_extra_bps": (
+            round(liquidatable_be_bps, 4) if liquidatable_be_bps is not None else None
+        ),
         "breakeven_extra_bps": round(be_bps, 4),
         "realized_plus_025bp_usd": round(real_025, 4),
         "eq_plus_025bp_usd": round(eq_025, 4),
+        "liquidatable_plus_025bp_usd": (
+            round(liq_025, 4) if liq_025 is not None else None
+        ),
         "fills": tot_fills,
         "cancels": tot_cancels,
         "lead_shield_cancels": tot_shield,
@@ -1210,6 +1259,7 @@ def run_blind_eval_gateway(
                 config_roots=cfg_roots,
                 tape_roots=tape_roots,
                 reject_writable_roots=reject_writable,
+                require_evaluator_sha256=production_mode,
             )
             cmd = window_specs[0]["cmd"]
         else:

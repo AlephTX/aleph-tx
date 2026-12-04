@@ -670,3 +670,115 @@ fn track02_same_event_parity_all_scenarios_pass() {
         rep.scenarios
     );
 }
+
+#[test]
+fn track02_sequential_ioc_single_shot_parity_and_mixed_portfolio_rejection() {
+    // 1. Feed the same missed-IOC-then-cross tape (SequentialBounded + cancel_delay_ms=200)
+    //    to both same-kernel and legacy ReplaySession: both enforce single-shot IOC (0 fills).
+    let frames = vec![
+        mk_frame(1_950, "99.88", "99.90", "100.12", "100.14"),
+        mk_frame(2_000, "100.03", "100.05", "100.12", "100.14"),
+        mk_frame(2_100, "99.92", "99.94", "100.00", "100.02"),
+    ];
+    let mut seq_cfg = base_same_kernel_cfg(1_950, 2_200);
+    seq_cfg.execution_latency.execution_mode = ReplayExecutionMode::SequentialBounded;
+    seq_cfg.execution_latency.primary_feed_delay_ms = 50;
+    seq_cfg.execution_latency.cancel_delay_ms = 200;
+    seq_cfg.execution_latency.orphan_unwind.enabled = true;
+
+    let rep_sk = run_same_kernel_basis_replay(&seq_cfg, &frames).unwrap();
+    let rep_leg = run_continuous_basis_replay(&seq_cfg, &frames).unwrap();
+    for (label, rep) in [("same_kernel", &rep_sk), ("legacy_sequential", &rep_leg)] {
+        assert_eq!(
+            rep.entries_filled, 0,
+            "{label} SequentialBounded must enforce single-shot IOC"
+        );
+        assert_eq!(rep.cancel_in_flight_toxic_fills, 0, "{label}");
+        assert_eq!(rep.single_leg_orphans, 0, "{label}");
+    }
+
+    // 2. Mixed execution_mode portfolio manifests (SequentialBounded + Simultaneous) must be
+    //    rejected cleanly on the default CLI entry rather than silently degrading to Simultaneous.
+    let dir = std::env::temp_dir().join(format!(
+        "aleph_mixed_mode_manifest_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mut sim_cfg = seq_cfg.clone();
+    sim_cfg.execution_latency.execution_mode = ReplayExecutionMode::Simultaneous;
+    std::fs::write(
+        dir.join("seq.json"),
+        serde_json::to_string(&seq_cfg).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("sim.json"),
+        serde_json::to_string(&sim_cfg).unwrap(),
+    )
+    .unwrap();
+    let tape_line = serde_json::json!({
+        "now_ms": 2_000,
+        "reference": { "price": "100", "timestamp_ms": 2_000, "mode": "live_external" },
+        "equity_session": null,
+        "legs": [
+            {
+                "book": {
+                    "market": "io:AAPL",
+                    "timestamp_ms": 2_000,
+                    "tradable": true,
+                    "bids": [{ "price": "99.98", "contracts": "5" }],
+                    "asks": [{ "price": "100.00", "contracts": "5" }],
+                    "available_notional": "1000"
+                },
+                "oracle": { "price": "100", "timestamp_ms": 2_000, "mode": "live_external" }
+            },
+            {
+                "book": {
+                    "market": "AAPL",
+                    "timestamp_ms": 2_000,
+                    "tradable": true,
+                    "bids": [{ "price": "100.20", "contracts": "5" }],
+                    "asks": [{ "price": "100.22", "contracts": "5" }],
+                    "available_notional": "1000"
+                },
+                "oracle": { "price": "100", "timestamp_ms": 2_000, "mode": "live_external" }
+            }
+        ]
+    });
+    std::fs::write(dir.join("tape.ndjson"), format!("{tape_line}\n")).unwrap();
+    let mixed_manifest = serde_json::json!({
+        "portfolio_max_gross_notional_usd": 500.0,
+        "min_m_cum_trials": 1112,
+        "entries": [
+            {
+                "symbol": "AAPL",
+                "venue_pair": "entropy_x_lighter",
+                "config_path": "seq.json",
+                "tape_path": "tape.ndjson"
+            },
+            {
+                "symbol": "META",
+                "venue_pair": "entropy_x_lighter",
+                "config_path": "sim.json",
+                "tape_path": "tape.ndjson"
+            }
+        ]
+    });
+    let m_path = dir.join("mixed.json");
+    std::fs::write(&m_path, serde_json::to_string(&mixed_manifest).unwrap()).unwrap();
+
+    let err = run_portfolio_basis_manifest_file(&m_path)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("mixed execution_mode portfolio manifests"),
+        "default entry must reject mixed modes cleanly: {err}"
+    );
+    let leg_rep = run_portfolio_basis_manifest_file_legacy(&m_path)
+        .expect("--legacy-replay explicit opt-in must still run");
+    assert_eq!(leg_rep.symbol_count, 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}

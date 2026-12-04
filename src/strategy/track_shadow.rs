@@ -422,7 +422,7 @@ pub struct OpenShadowPos {
     pub qty: f64,
     pub entry_px: f64,
     pub notional_usd: f64,
-    entry_fee_usd: f64,
+    pub(super) entry_fee_usd: f64,
 }
 
 struct Track01ArmRuntime {
@@ -449,7 +449,7 @@ struct Track01ArmRuntime {
 }
 
 impl Track01ArmRuntime {
-    fn open_mtm_usd(&self) -> f64 {
+    pub fn open_mtm_usd(&self) -> f64 {
         let (Some(pos), Some(touch)) = (self.open_pos, self.last_tgt_touch) else {
             return 0.0;
         };
@@ -460,7 +460,7 @@ impl Track01ArmRuntime {
         pos.side.sign() * (exit_px - pos.entry_px) * pos.qty
     }
 
-    fn enter(&mut self, side: LeadLagSide, tgt_touch: LeadLagTouch, notional: f64) {
+    pub(super) fn enter(&mut self, side: LeadLagSide, tgt_touch: LeadLagTouch, notional: f64) {
         let entry_px = match side {
             LeadLagSide::Long => tgt_touch.ask,
             LeadLagSide::Short => tgt_touch.bid,
@@ -477,27 +477,6 @@ impl Track01ArmRuntime {
             notional_usd: notional,
             entry_fee_usd: entry_fee,
         });
-    }
-
-    fn exit(&mut self, tgt_touch: LeadLagTouch) {
-        let Some(pos) = self.open_pos.take() else {
-            return;
-        };
-        let exit_px = match pos.side {
-            LeadLagSide::Long => tgt_touch.bid,
-            LeadLagSide::Short => tgt_touch.ask,
-        };
-        let exit_notional = pos.qty * exit_px;
-        let exit_fee = exit_notional * self.cfg.taker_fee_bps * 1e-4;
-        let gross_pnl = pos.side.sign() * (exit_px - pos.entry_px) * pos.qty;
-        let net_trade_pnl = gross_pnl - pos.entry_fee_usd - exit_fee;
-        self.realized_pnl_usd += gross_pnl - exit_fee;
-        self.total_fees_usd += exit_fee;
-        self.traded_notional_usd += exit_notional;
-        self.trades += 1;
-        if net_trade_pnl > 0.0 {
-            self.wins += 1;
-        }
     }
 }
 
@@ -520,6 +499,8 @@ pub struct Track01ArmReport {
     pub blocks: u64,
     pub open_side: Option<LeadLagSide>,
     pub open_notional_usd: f64,
+    pub pending_entry_notional_usd: f64,
+    pub pending_exit_notional_usd: f64,
     pub ref_feed: VenueFeedHealthReport,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirm_ref_feed: Option<VenueFeedHealthReport>,
@@ -539,6 +520,8 @@ pub struct Track01ShadowReport {
     pub total_fees_usd: f64,
     pub traded_notional_usd: f64,
     pub open_notional_usd: f64,
+    pub pending_entry_notional_usd: f64,
+    pub pending_exit_notional_usd: f64,
     pub max_drawdown_usd: f64,
     pub trades: u64,
     pub wins: u64,
@@ -854,14 +837,7 @@ impl Track01ShadowSession {
             }
             (ref_obs, confirm_obs, tgt_obs)
         };
-        self.arms[arm_idx].settle_due_orders(
-            now_ms,
-            tgt_touch,
-            tgt_obs,
-            tgt_bid_sz,
-            tgt_ask_sz,
-            self.halted,
-        );
+        self.arms[arm_idx].settle_due_orders(now_ms, tgt_touch, tgt_obs, tgt_bid_sz, tgt_ask_sz);
         // Check MTM equity & daily loss brake before sizing any new entry.
         self.check_equity_and_drawdown(utc_day);
 
@@ -1011,7 +987,8 @@ impl Track01ShadowSession {
                 }
             }
             LeadLagAction::Exit { .. } => {
-                emitted = arm.schedule_or_exit(now_ms, tgt_touch, tgt_obs, action);
+                emitted = arm
+                    .schedule_or_exit(now_ms, tgt_touch, tgt_obs, tgt_bid_sz, tgt_ask_sz, action);
             }
             LeadLagAction::Blocked(_) => {
                 arm.blocks += 1;
@@ -1029,6 +1006,8 @@ impl Track01ShadowSession {
         let mut fees = 0.0;
         let mut traded_notional_usd = 0.0;
         let mut open_notional_usd = 0.0;
+        let mut pending_entry_notional_usd = 0.0;
+        let mut pending_exit_notional_usd = 0.0;
         let mut trades = 0;
         let mut wins = 0;
         let mut skips = 0;
@@ -1040,11 +1019,15 @@ impl Track01ShadowSession {
             .map(|a| {
                 let mtm = a.open_mtm_usd();
                 let arm_open = a.open_pos.map_or(0.0, |p| p.notional_usd);
+                let arm_pending_entry = a.pending_entry.map_or(0.0, |pe| pe.requested_notional_usd);
+                let arm_pending_exit = a.pending_exit.map_or(0.0, |_| arm_open);
                 realized += a.realized_pnl_usd;
                 unrealized += mtm;
                 fees += a.total_fees_usd;
                 traded_notional_usd += a.traded_notional_usd;
                 open_notional_usd += arm_open;
+                pending_entry_notional_usd += arm_pending_entry;
+                pending_exit_notional_usd += arm_pending_exit;
                 trades += a.trades;
                 wins += a.wins;
                 skips += a.skips;
@@ -1071,6 +1054,8 @@ impl Track01ShadowSession {
                     blocks: a.blocks,
                     open_side: a.open_pos.map(|p| p.side),
                     open_notional_usd: arm_open,
+                    pending_entry_notional_usd: arm_pending_entry,
+                    pending_exit_notional_usd: arm_pending_exit,
                     ref_feed: a.ref_feed.report(),
                     confirm_ref_feed: a.confirm_ref_feed.map(|f| f.report()),
                     tgt_feed: a.tgt_feed.report(),
@@ -1098,6 +1083,8 @@ impl Track01ShadowSession {
             total_fees_usd: fees,
             traded_notional_usd,
             open_notional_usd,
+            pending_entry_notional_usd,
+            pending_exit_notional_usd,
             max_drawdown_usd: self.max_drawdown_usd,
             trades,
             wins,
@@ -2560,6 +2547,7 @@ struct Track03RefSlot {
 const TRACK03_MAX_RESTING: usize = 6;
 const TRACK03_MAX_PENDING_MARKOUTS: usize = 256;
 const TRACK03_MAX_PENDING_IOC_EXITS: usize = 16;
+const TRACK03_MAX_RETIRED: usize = 64;
 
 struct Track03ArmRuntime {
     cfg: Track03ArmShadowConfig,
@@ -2578,6 +2566,8 @@ struct Track03ArmRuntime {
     pending_markouts: VecDeque<Track03PendingMarkout>,
     pending_ioc_exits: VecDeque<Track03PendingIocExit>,
     pending_cancels: PendingCancelQueue,
+    retired_resting:
+        VecDeque<crate::strategy::track03_shield::Track03RetiredOrder<Track03OrderMeta>>,
     cancel_in_flight_toxic_fills: u64,
     lead_shield: Option<LeadVenueCancelShield>,
     lead_shield_cancels: u64,
@@ -2906,9 +2896,34 @@ impl Track03ArmRuntime {
         }
     }
 
+    fn push_retired_order(
+        &mut self,
+        order: RestingQuote,
+        meta: Track03OrderMeta,
+        sent_at_ms: Option<u64>,
+        retired_at_ms: u64,
+    ) {
+        if meta.activated {
+            crate::strategy::track03_shield::push_retired_order(
+                &mut self.retired_resting,
+                TRACK03_MAX_RETIRED,
+                order,
+                meta,
+                meta.active_at_ms,
+                sent_at_ms,
+                retired_at_ms,
+            );
+        }
+    }
+
     fn drain_pending_cancels(&mut self, now_ms: u64) {
-        for cid in self.pending_cancels.drain_due(now_ms) {
+        let cancel_delay = self.cfg.cancel_delay_ms;
+        for (cid, due_ms) in self.pending_cancels.drain_due_with_ts(now_ms) {
             if let Some(pos) = self.scratch_resting.iter().position(|r| r.client_id == cid) {
+                let order = self.scratch_resting[pos].clone();
+                let meta = self.resting_meta[pos];
+                let sent_at = Some(due_ms.saturating_sub(cancel_delay));
+                self.push_retired_order(order, meta, sent_at, due_ms);
                 self.remove_resting_at(pos);
             }
         }
@@ -2917,6 +2932,9 @@ impl Track03ArmRuntime {
     fn apply_cancel_at(&mut self, pos: usize, now_ms: u64) -> bool {
         let delay = self.cfg.cancel_delay_ms;
         if delay == 0 {
+            let order = self.scratch_resting[pos].clone();
+            let meta = self.resting_meta[pos];
+            self.push_retired_order(order, meta, None, now_ms);
             self.remove_resting_at(pos);
             self.cancels += 1;
             true
@@ -3237,6 +3255,7 @@ impl Track03ShadowSession {
                 pending_markouts: VecDeque::with_capacity(TRACK03_MAX_PENDING_MARKOUTS),
                 pending_ioc_exits: VecDeque::with_capacity(TRACK03_MAX_PENDING_IOC_EXITS),
                 pending_cancels: PendingCancelQueue::new(),
+                retired_resting: VecDeque::with_capacity(TRACK03_MAX_RETIRED),
                 cancel_in_flight_toxic_fills: 0,
                 lead_shield: arm_cfg.lead_cancel_shield.map(LeadVenueCancelShield::new),
                 lead_shield_cancels: 0,
@@ -4160,72 +4179,120 @@ impl Track03ShadowSession {
             let mut filled_any = false;
             let arm_halted = session_halted || arm.halted;
 
-            // Process best-level resting orders on `resting_side` in level_idx order.
+            // Process best-level resting orders on `resting_side` in level_idx order,
+            // plus recently retired resting orders whose [active_at_ms, retired_at_ms) covers `recv_ms`.
             for lvl in 0..arm.cfg.strategy.ladder_levels {
                 if rem_print <= 1e-12 {
                     break;
                 }
-                let Some(pos) = arm
+                if let Some(pos) = arm
                     .scratch_resting
                     .iter()
                     .position(|r| r.side == resting_side && r.level_idx == lvl)
-                else {
-                    continue;
-                };
-                if !arm.resting_meta[pos].activated || recv_ms < arm.resting_meta[pos].active_at_ms
+                    && arm.resting_meta[pos].activated
+                    && recv_ms >= arm.resting_meta[pos].active_at_ms
                 {
-                    continue;
+                    let ord_px = arm.scratch_resting[pos].price;
+                    let ord_qty = arm.scratch_resting[pos].qty;
+                    let ord_meta = arm.resting_meta[pos];
+                    let is_pure_reduce =
+                        arm.is_pure_reducing_order(resting_side, ord_qty, ord_meta);
+                    if !arm_halted || is_pure_reduce {
+                        let filled_qty = crate::strategy::track03_shield::compute_print_fill_qty(
+                            resting_side,
+                            ord_px,
+                            ord_qty,
+                            tol,
+                            price,
+                            &mut rem_print,
+                            &mut arm.resting_meta[pos].queue_ahead,
+                        );
+                        if filled_qty > 1e-12 {
+                            let filled_cid = arm.scratch_resting[pos].client_id.clone();
+                            if arm.pending_cancels.is_pending(&filled_cid) {
+                                arm.cancel_in_flight_toxic_fills += 1;
+                            }
+                            arm.record_fill(Track03FillRecord {
+                                ts_ms: now_ms,
+                                side: resting_side,
+                                fill_px: ord_px,
+                                fill_qty: filled_qty,
+                                role: Track03FillRole::Maker,
+                                mid_now: cur_mid,
+                                notify_markout_shield: !is_pure_reduce,
+                            });
+                            filled_any = true;
+                            rem_print -= filled_qty;
+                            let left = arm.scratch_resting[pos].qty - filled_qty;
+                            if left <= 1e-12 {
+                                arm.pending_cancels.remove(&filled_cid);
+                                arm.remove_resting_at(pos);
+                            } else {
+                                arm.scratch_resting[pos].qty = left;
+                            }
+                        }
+                    }
                 }
-                let ord_px = arm.scratch_resting[pos].price;
-                let ord_qty = arm.scratch_resting[pos].qty;
-                let ord_meta = arm.resting_meta[pos];
-                let is_pure_reduce = arm.is_pure_reducing_order(resting_side, ord_qty, ord_meta);
-                if arm_halted && !is_pure_reduce {
-                    continue;
-                }
-                let trades_through = match resting_side {
-                    QuoteSide::Ask => price > ord_px + tol,
-                    QuoteSide::Bid => price < ord_px - tol,
-                };
-                let at_touch = (price - ord_px).abs() <= tol;
-                let filled_qty = if trades_through {
-                    ord_qty.min(rem_print)
-                } else if at_touch {
-                    if rem_print > arm.resting_meta[pos].queue_ahead {
-                        let overflow = rem_print - arm.resting_meta[pos].queue_ahead;
-                        arm.resting_meta[pos].queue_ahead = 0.0;
-                        ord_qty.min(overflow)
-                    } else {
-                        arm.resting_meta[pos].queue_ahead -= rem_print;
-                        rem_print = 0.0;
-                        0.0
+                let mut r_idx = 0;
+                while r_idx < arm.retired_resting.len() && rem_print > 1e-12 {
+                    let r_match = {
+                        let r = &arm.retired_resting[r_idx];
+                        r.order.side == resting_side
+                            && r.order.level_idx == lvl
+                            && recv_ms >= r.active_at_ms
+                            && recv_ms < r.retired_at_ms
+                    };
+                    if !r_match {
+                        r_idx += 1;
+                        continue;
                     }
-                } else {
-                    0.0
-                };
-                if filled_qty > 1e-12 {
-                    let filled_cid = arm.scratch_resting[pos].client_id.clone();
-                    if arm.pending_cancels.is_pending(&filled_cid) {
-                        arm.cancel_in_flight_toxic_fills += 1;
+                    let (r_px, r_qty, r_meta, r_sent, r_retired) = {
+                        let r = &arm.retired_resting[r_idx];
+                        (
+                            r.order.price,
+                            r.order.qty,
+                            r.meta,
+                            r.sent_at_ms,
+                            r.retired_at_ms,
+                        )
+                    };
+                    let r_pure_reduce = arm.is_pure_reducing_order(resting_side, r_qty, r_meta);
+                    if arm_halted && !r_pure_reduce {
+                        r_idx += 1;
+                        continue;
                     }
-                    arm.record_fill(Track03FillRecord {
-                        ts_ms: now_ms,
-                        side: resting_side,
-                        fill_px: ord_px,
-                        fill_qty: filled_qty,
-                        role: Track03FillRole::Maker,
-                        mid_now: cur_mid,
-                        notify_markout_shield: !is_pure_reduce,
-                    });
-                    filled_any = true;
-                    rem_print -= filled_qty;
-                    let left = arm.scratch_resting[pos].qty - filled_qty;
-                    if left <= 1e-12 {
-                        arm.pending_cancels.remove(&filled_cid);
-                        arm.remove_resting_at(pos);
-                    } else {
-                        arm.scratch_resting[pos].qty = left;
+                    let r_filled = crate::strategy::track03_shield::compute_print_fill_qty(
+                        resting_side,
+                        r_px,
+                        r_qty,
+                        tol,
+                        price,
+                        &mut rem_print,
+                        &mut arm.retired_resting[r_idx].meta.queue_ahead,
+                    );
+                    if r_filled > 1e-12 {
+                        if r_sent.is_some_and(|sent| recv_ms >= sent && recv_ms < r_retired) {
+                            arm.cancel_in_flight_toxic_fills += 1;
+                        }
+                        arm.record_fill(Track03FillRecord {
+                            ts_ms: now_ms,
+                            side: resting_side,
+                            fill_px: r_px,
+                            fill_qty: r_filled,
+                            role: Track03FillRole::Maker,
+                            mid_now: cur_mid,
+                            notify_markout_shield: !r_pure_reduce,
+                        });
+                        filled_any = true;
+                        rem_print -= r_filled;
+                        let left = arm.retired_resting[r_idx].order.qty - r_filled;
+                        if left <= 1e-12 {
+                            arm.retired_resting.remove(r_idx);
+                            continue;
+                        }
+                        arm.retired_resting[r_idx].order.qty = left;
                     }
+                    r_idx += 1;
                 }
             }
             arm.activate_arrivals(now_ms, touch.bid, touch.bid_sz, touch.ask, touch.ask_sz);

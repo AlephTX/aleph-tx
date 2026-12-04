@@ -558,3 +558,240 @@ fn track03_stale_print_before_activation_never_fills_or_consumes_queue_and_late_
     );
     assert_eq!(s_after.report().fills, 0);
 }
+
+#[test]
+fn track01_exit_l1_depth_cap_cross_arm_halt_and_pending_reporting() {
+    let warm = |sess: &mut Track01ShadowSession, sids: &[u16], start: u64| -> u64 {
+        let mut t = start;
+        for _ in 0..15 {
+            for &sid in sids {
+                let p = (ll_touch(99.99, 100.01, t), ll_touch(99.99, 100.01, t));
+                let _ = step_t1(sess, sid, t, p, (100.0, 100.0), utc_day_from_ms(t)).unwrap();
+            }
+            t += 100;
+        }
+        t
+    };
+    let step_pair = |sess: &mut Track01ShadowSession,
+                     sid: u16,
+                     ts: u64,
+                     r: (f64, f64),
+                     g: (f64, f64),
+                     sz: (f64, f64)| {
+        let pair = (ll_touch(r.0, r.1, ts), ll_touch(g.0, g.1, ts));
+        step_t1(sess, sid, ts, pair, sz, utc_day_from_ms(ts)).unwrap()
+    };
+
+    // 1. Thin exit L1 depth caps fill to `max_l1_depth_fraction * exit_l1_usd` and retains remainder.
+    let mut cfg = t1_cfg();
+    cfg.arms[0].clip_usd = 125.0;
+    cfg.arms[0].taker_fee_bps = 0.0;
+    let mut s_thin = Track01ShadowSession::new(cfg, utc_day_from_ms(1_000)).unwrap();
+    let t = warm(&mut s_thin, &[1002], 1_000);
+    let _ = step_pair(
+        &mut s_thin,
+        1002,
+        t,
+        (100.09, 100.11),
+        (99.99, 100.01),
+        (10.0, 10.0),
+    );
+    let _ = step_pair(
+        &mut s_thin,
+        1002,
+        t + 200,
+        (100.09, 100.11),
+        (99.99, 100.01),
+        (10.0, 10.0),
+    );
+    assert!((s_thin.report().arms[0].open_notional_usd - 125.0).abs() < 1e-6);
+
+    let exit_t = t + 1_200;
+    let act_exit = step_pair(
+        &mut s_thin,
+        1002,
+        exit_t,
+        (100.09, 100.11),
+        (100.09, 100.11),
+        (1e-7, 10.0),
+    );
+    assert_eq!(
+        act_exit,
+        Some(LeadLagAction::Exit {
+            side: LeadLagSide::Long
+        })
+    );
+    assert!((s_thin.report().pending_exit_notional_usd - 125.0).abs() < 1e-6);
+    let _ = step_pair(
+        &mut s_thin,
+        1002,
+        exit_t + 200,
+        (100.09, 100.11),
+        (100.09, 100.11),
+        (1e-7, 10.0),
+    );
+    let rep_thin = s_thin.report();
+    assert!(
+        rep_thin.arms[0].open_notional_usd > 124.99,
+        "thin L1 cap: {rep_thin:?}"
+    );
+    assert!(rep_thin.traded_notional_usd < 125.01);
+
+    let _ = step_pair(
+        &mut s_thin,
+        1002,
+        exit_t + 300,
+        (100.09, 100.11),
+        (100.09, 100.11),
+        (10.0, 10.0),
+    );
+    let _ = step_pair(
+        &mut s_thin,
+        1002,
+        exit_t + 500,
+        (100.09, 100.11),
+        (100.09, 100.11),
+        (10.0, 10.0),
+    );
+    assert!(s_thin.report().arms[0].open_side.is_none());
+
+    // 2. Cross-arm daily loss halt must NOT erase an already-admitted in-flight entry on another arm.
+    let mut cfg2 = t1_cfg();
+    cfg2.capital_usd = 1_000.0;
+    cfg2.daily_loss_limit_pct = 0.02;
+    cfg2.allowlisted_symbols = vec!["SOL".to_string(), "ETH".to_string()];
+    cfg2.arms = vec![
+        Track01ArmShadowConfig {
+            symbol: "SOL".into(),
+            symbol_id: 1003,
+            clip_usd: 250.0,
+            taker_fee_bps: 0.0,
+            ..cfg2.arms[0].clone()
+        },
+        Track01ArmShadowConfig {
+            symbol: "ETH".into(),
+            symbol_id: 1002,
+            clip_usd: 500.0,
+            taker_fee_bps: 0.0,
+            ..cfg2.arms[0].clone()
+        },
+    ];
+    let mut s_halt = Track01ShadowSession::new(cfg2, utc_day_from_ms(1_000)).unwrap();
+    let t2 = warm(&mut s_halt, &[1003, 1002], 1_000);
+    let _ = step_pair(
+        &mut s_halt,
+        1002,
+        t2,
+        (100.09, 100.11),
+        (99.99, 100.01),
+        (100.0, 100.0),
+    );
+    let _ = step_pair(
+        &mut s_halt,
+        1002,
+        t2 + 200,
+        (100.09, 100.11),
+        (99.99, 100.01),
+        (100.0, 100.0),
+    );
+    let sol_sig = t2 + 300;
+    let sol_act = step_pair(
+        &mut s_halt,
+        1003,
+        sol_sig,
+        (100.09, 100.11),
+        (99.99, 100.01),
+        (100.0, 100.0),
+    );
+    assert!(matches!(sol_act, Some(LeadLagAction::Enter { .. })));
+    let pending_rep = s_halt.report();
+    assert!((pending_rep.pending_entry_notional_usd - 250.0).abs() < 1e-6);
+    assert!((pending_rep.arms[0].pending_entry_notional_usd - 250.0).abs() < 1e-6);
+
+    let _ = step_pair(
+        &mut s_halt,
+        1002,
+        sol_sig + 100,
+        (95.0, 95.02),
+        (94.99, 95.01),
+        (100.0, 100.0),
+    );
+    assert!(s_halt.is_halted());
+    let _ = step_pair(
+        &mut s_halt,
+        1003,
+        sol_sig + 200,
+        (100.09, 100.11),
+        (99.99, 100.01),
+        (100.0, 100.0),
+    );
+    let after_sol = s_halt.report();
+    assert!(
+        (after_sol.arms[0].open_notional_usd - 250.0).abs() < 1e-6,
+        "in-flight entry lost: {after_sol:?}"
+    );
+    assert_eq!(after_sol.arms[0].pending_entry_notional_usd, 0.0);
+}
+
+#[test]
+fn track03_late_print_matches_retired_order_across_intervening_bbo_callbacks() {
+    let mut cfg = t3_cfg();
+    cfg.arms[0].strategy.submit_rtt_ms = 200.0;
+    cfg.arms[0].cancel_delay_ms = 200;
+    cfg.arms[0].queue_ahead_fraction = 1.0;
+    cfg.arms[0].strategy.ladder_levels = 1;
+    cfg.arms[0].strategy.quote_notional_usd = 200.0;
+    cfg.arms[0].strategy.quiet_regime_min_spread_to_vol = 0.0;
+    cfg.arms[0].strategy.quiet_regime_max_entry_vol_bps = None;
+    let t0 = 1_795_564_800_000_u64;
+    let day = utc_day_from_ms(t0);
+    let mk_print = |now_ms: u64, recv_ms: u64, price: f64, size: f64| Track03TradePrintInput {
+        symbol_id: 1006,
+        now_ms,
+        price,
+        size,
+        is_buy_aggressor: false,
+        recv_ms,
+        utc_day: day,
+    };
+
+    let mut reports = Vec::new();
+    for with_intervening_bbo in [false, true] {
+        let mut s = Track03ShadowSession::new(cfg.clone(), day).unwrap();
+        let _ = s
+            .on_target_bbo(1006, t0, t3_touch(100.00, 100.20, 5.0, t0), day)
+            .unwrap();
+        let _ = s
+            .on_target_bbo(1006, t0 + 200, t3_touch(100.00, 100.20, 5.0, t0 + 200), day)
+            .unwrap();
+        let pos_bid = s.arms[0]
+            .scratch_resting
+            .iter()
+            .position(|r| r.side == QuoteSide::Bid)
+            .unwrap();
+        let cid = s.arms[0].scratch_resting[pos_bid].client_id.clone();
+        assert!(s.arms[0].pending_cancels.schedule(cid, t0 + 300, 200));
+        if with_intervening_bbo {
+            let _ = s
+                .on_target_bbo(1006, t0 + 505, t3_touch(100.00, 100.20, 5.0, t0 + 505), day)
+                .unwrap();
+        }
+        assert!(
+            s.on_trade_print(mk_print(t0 + 510, t0 + 400, 99.95, 20.0))
+                .unwrap()
+        );
+        assert!(
+            !s.on_trade_print(mk_print(t0 + 515, t0 + 500, 99.95, 20.0))
+                .unwrap()
+        );
+        reports.push(s.report());
+    }
+    assert_eq!(reports[0].fills, 1);
+    assert_eq!(reports[1].fills, reports[0].fills);
+    assert_eq!(reports[0].cancel_in_flight_toxic_fills, 1);
+    assert_eq!(
+        reports[1].cancel_in_flight_toxic_fills,
+        reports[0].cancel_in_flight_toxic_fills
+    );
+    assert!((reports[1].realized_pnl_usd - reports[0].realized_pnl_usd).abs() < 1e-12);
+}

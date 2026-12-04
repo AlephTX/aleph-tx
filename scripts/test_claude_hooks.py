@@ -719,7 +719,12 @@ class SealedEvalGatewayTests(unittest.TestCase):
                     prereg_dir=prereg_dir,
                 )
 
-            # 5. track01_track02_shadow evaluator binds config/tape digests cleanly in single-window mode
+            # 5. track01_track02_shadow evaluator binds config/tape/evaluator digests cleanly in single-window mode
+            fake_eval = root / "track01_track02_shadow"
+            fake_eval.write_bytes(b"#!/bin/sh\nexit 0\n")
+            fake_eval.chmod(0o755)
+            fake_eval_sha = hashlib.sha256(fake_eval.read_bytes()).hexdigest()
+
             s_cfg = prereg_dir / "single.toml"
             s_cfg.write_text("capital_usd = 400.0\nmin_entry_edge_bps = 0.30\n", encoding="utf-8")
             s_cfg.chmod(0o644)
@@ -733,6 +738,7 @@ class SealedEvalGatewayTests(unittest.TestCase):
             shadow_manifest.write_text(
                 json.dumps({
                     "track": "track03",
+                    "evaluator_sha256": fake_eval_sha,
                     "config_path": "single.toml",
                     "config_sha256": s_cfg_sha,
                     "tape_path": "single.jsonl",
@@ -749,7 +755,13 @@ class SealedEvalGatewayTests(unittest.TestCase):
                 seen_cmds.append(list(cmd))
                 return subprocess.CompletedProcess(cmd, 0, stdout='{"ok":true}\n', stderr="")
 
-            with mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=_fake_run):
+            with (
+                mock.patch.dict(
+                    "aleph_sealed_eval_gateway.ALLOWED_EVALUATORS",
+                    {"track01_track02_shadow": (str(fake_eval),)},
+                ),
+                mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=_fake_run),
+            ):
                 r_single = run_blind_eval_gateway(
                     prereg_manifest=Path("shadow.json"),
                     expected_manifest_sha256=s_sha,
@@ -762,7 +774,7 @@ class SealedEvalGatewayTests(unittest.TestCase):
             self.assertEqual(
                 seen_cmds[0],
                 [
-                    "/opt/aleph-tx/current/bin/track01_track02_shadow",
+                    str(fake_eval),
                     "--track",
                     "3",
                     "--config",
@@ -780,6 +792,7 @@ class SealedEvalGatewayTests(unittest.TestCase):
             bad_shadow.write_text(
                 json.dumps({
                     "track": "track99",
+                    "evaluator_sha256": fake_eval_sha,
                     "config_path": "single.toml",
                     "config_sha256": s_cfg_sha,
                     "tape_path": "single.jsonl",
@@ -789,7 +802,13 @@ class SealedEvalGatewayTests(unittest.TestCase):
                 encoding="utf-8",
             )
             bad_shadow.chmod(0o644)
-            with self.assertRaises(ValueError):
+            with (
+                mock.patch.dict(
+                    "aleph_sealed_eval_gateway.ALLOWED_EVALUATORS",
+                    {"track01_track02_shadow": (str(fake_eval),)},
+                ),
+                self.assertRaises(ValueError),
+            ):
                 run_blind_eval_gateway(
                     prereg_manifest=Path("shadow_bad_track.json"),
                     expected_manifest_sha256=hashlib.sha256(bad_shadow.read_bytes()).hexdigest(),
@@ -841,6 +860,10 @@ class SealedEvalGatewayTests(unittest.TestCase):
             )
             ledger = root / "ledger.jsonl"
             runs_root = root / "runs"
+            fake_eval = root / "track01_track02_shadow"
+            fake_eval.write_bytes(b"#!/bin/sh\nexit 0\n")
+            fake_eval.chmod(0o755)
+            fake_eval_sha = hashlib.sha256(fake_eval.read_bytes()).hexdigest()
 
             win_entries = []
             ts_base = {"w41": 1000, "w42": 3000, "w43": 5000}
@@ -881,7 +904,8 @@ class SealedEvalGatewayTests(unittest.TestCase):
 
             def _mk_manifest(name: str, obj: dict) -> tuple[Path, str]:
                 p = prereg_dir / name
-                p.write_text(json.dumps(obj) + "\n", encoding="utf-8")
+                payload = {"evaluator_sha256": fake_eval_sha, **obj}
+                p.write_text(json.dumps(payload) + "\n", encoding="utf-8")
                 p.chmod(0o644)
                 return p, hashlib.sha256(p.read_bytes()).hexdigest()
 
@@ -953,36 +977,40 @@ class SealedEvalGatewayTests(unittest.TestCase):
                     FileNotFoundError,
                 ),
             ]
-            for idx, (spec, exc_cls) in enumerate(bad_specs):
-                m_p, m_sha = _mk_manifest(f"bad_{idx}.json", spec)
-                with self.subTest(idx=idx, exc=exc_cls.__name__):
-                    with self.assertRaises(exc_cls):
-                        run_blind_eval_gateway(
-                            prereg_manifest=Path(m_p.name),
-                            expected_manifest_sha256=m_sha,
-                            evaluator="track01_track02_shadow",
-                            ledger_path=ledger,
-                            runs_root=runs_root,
-                            release_json_path=release_json,
-                            prereg_dir=prereg_dir,
-                            allowed_data_roots=[vault_dir],
-                        )
-            (prereg_dir / "w41.toml").chmod(0o664)
-            m_wr, m_wr_sha = _mk_manifest(
-                "bad_wr.json",
-                {"track": "3", "windows": [win_entries[0]], "min_m_cum_trials": 1109},
-            )
-            with self.assertRaises(PermissionError):
-                run_blind_eval_gateway(
-                    prereg_manifest=Path(m_wr.name),
-                    expected_manifest_sha256=m_wr_sha,
-                    evaluator="track01_track02_shadow",
-                    ledger_path=ledger,
-                    runs_root=runs_root,
-                    release_json_path=release_json,
-                    prereg_dir=prereg_dir,
-                    allowed_data_roots=[vault_dir],
+            with mock.patch.dict(
+                "aleph_sealed_eval_gateway.ALLOWED_EVALUATORS",
+                {"track01_track02_shadow": (str(fake_eval),)},
+            ):
+                for idx, (spec, exc_cls) in enumerate(bad_specs):
+                    m_p, m_sha = _mk_manifest(f"bad_{idx}.json", spec)
+                    with self.subTest(idx=idx, exc=exc_cls.__name__):
+                        with self.assertRaises(exc_cls):
+                            run_blind_eval_gateway(
+                                prereg_manifest=Path(m_p.name),
+                                expected_manifest_sha256=m_sha,
+                                evaluator="track01_track02_shadow",
+                                ledger_path=ledger,
+                                runs_root=runs_root,
+                                release_json_path=release_json,
+                                prereg_dir=prereg_dir,
+                                allowed_data_roots=[vault_dir],
+                            )
+                (prereg_dir / "w41.toml").chmod(0o664)
+                m_wr, m_wr_sha = _mk_manifest(
+                    "bad_wr.json",
+                    {"track": "3", "windows": [win_entries[0]], "min_m_cum_trials": 1109},
                 )
+                with self.assertRaises(PermissionError):
+                    run_blind_eval_gateway(
+                        prereg_manifest=Path(m_wr.name),
+                        expected_manifest_sha256=m_wr_sha,
+                        evaluator="track01_track02_shadow",
+                        ledger_path=ledger,
+                        runs_root=runs_root,
+                        release_json_path=release_json,
+                        prereg_dir=prereg_dir,
+                        allowed_data_roots=[vault_dir],
+                    )
             (prereg_dir / "w41.toml").chmod(0o644)
             self.assertFalse(ledger.exists())
 
@@ -1058,7 +1086,13 @@ class SealedEvalGatewayTests(unittest.TestCase):
                 }
                 return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rep), stderr="")
 
-            with mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=_fake_shadow_ok):
+            with (
+                mock.patch.dict(
+                    "aleph_sealed_eval_gateway.ALLOWED_EVALUATORS",
+                    {"track01_track02_shadow": (str(fake_eval),)},
+                ),
+                mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=_fake_shadow_ok),
+            ):
                 r_ok = run_blind_eval_gateway(
                     prereg_manifest=Path(ok_manifest.name),
                     expected_manifest_sha256=ok_sha,
@@ -1098,7 +1132,13 @@ class SealedEvalGatewayTests(unittest.TestCase):
             self.assertEqual(len(ledger.read_text(encoding="utf-8").splitlines()), 1)
 
             # Second execution of same manifest must fail single-shot check.
-            with mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=_fake_shadow_ok):
+            with (
+                mock.patch.dict(
+                    "aleph_sealed_eval_gateway.ALLOWED_EVALUATORS",
+                    {"track01_track02_shadow": (str(fake_eval),)},
+                ),
+                mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=_fake_shadow_ok),
+            ):
                 with self.assertRaises(RuntimeError):
                     run_blind_eval_gateway(
                         prereg_manifest=Path(ok_manifest.name),
@@ -1144,7 +1184,13 @@ class SealedEvalGatewayTests(unittest.TestCase):
                 }
                 return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rep), stderr="")
 
-            with mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=_fake_shadow_kill):
+            with (
+                mock.patch.dict(
+                    "aleph_sealed_eval_gateway.ALLOWED_EVALUATORS",
+                    {"track01_track02_shadow": (str(fake_eval),)},
+                ),
+                mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=_fake_shadow_kill),
+            ):
                 r_kill = run_blind_eval_gateway(
                     prereg_manifest=Path(kill_manifest.name),
                     expected_manifest_sha256=kill_sha,
@@ -1174,7 +1220,13 @@ class SealedEvalGatewayTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 3, stdout="", stderr="boom")
                 return _fake_shadow_ok(cmd)
 
-            with mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=_fake_shadow_mid_fail):
+            with (
+                mock.patch.dict(
+                    "aleph_sealed_eval_gateway.ALLOWED_EVALUATORS",
+                    {"track01_track02_shadow": (str(fake_eval),)},
+                ),
+                mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=_fake_shadow_mid_fail),
+            ):
                 r_mid = run_blind_eval_gateway(
                     prereg_manifest=Path(fail_manifest.name),
                     expected_manifest_sha256=fail_sha,
@@ -1205,6 +1257,10 @@ class SealedEvalGatewayTests(unittest.TestCase):
             )
             ledger = root / "ledger.jsonl"
             runs_root = root / "runs"
+            fake_eval = root / "track01_track02_shadow"
+            fake_eval.write_bytes(b"#!/bin/sh\nexit 0\n")
+            fake_eval.chmod(0o755)
+            fake_eval_sha = hashlib.sha256(fake_eval.read_bytes()).hexdigest()
 
             def _mk_cfg(name: str, cap_line: str) -> Path:
                 p = prereg_dir / name
@@ -1220,7 +1276,8 @@ class SealedEvalGatewayTests(unittest.TestCase):
 
             def _mk_manifest(name: str, obj: dict) -> tuple[Path, str]:
                 p = prereg_dir / name
-                p.write_text(json.dumps(obj) + "\n", encoding="utf-8")
+                payload = {"evaluator_sha256": fake_eval_sha, **obj}
+                p.write_text(json.dumps(payload) + "\n", encoding="utf-8")
                 p.chmod(0o644)
                 return p, hashlib.sha256(p.read_bytes()).hexdigest()
 
@@ -1282,86 +1339,90 @@ class SealedEvalGatewayTests(unittest.TestCase):
                 [_ent("w1", c400a, t_w1, cfg_sha="f" * 64)],
                 [_ent("w1", c400a, t_w1, tape_sha="f" * 64)],
             ]
-            for idx, windows in enumerate(reject_cases):
-                m_p, m_sha = _mk_manifest(
-                    f"rej_{idx}.json",
-                    {"track": "3", "windows": windows, "min_m_cum_trials": 1109},
-                )
-                with self.subTest(case=idx):
-                    with self.assertRaises(ValueError):
-                        run_blind_eval_gateway(
-                            prereg_manifest=Path(m_p.name),
-                            expected_manifest_sha256=m_sha,
-                            evaluator="track01_track02_shadow",
-                            ledger_path=ledger,
-                            runs_root=runs_root,
-                            release_json_path=release_json,
-                            prereg_dir=prereg_dir,
-                            allowed_data_roots=[vault_dir],
-                        )
-
-            # Manifest initial_capital_usd mismatch vs config capital_usd (1000 vs 400)
-            m_cap, m_cap_sha = _mk_manifest(
-                "rej_manifest_cap.json",
-                {
-                    "track": "3",
-                    "initial_capital_usd": 1000.0,
-                    "windows": [
-                        _ent("w1", c400a, t_w1),
-                        _ent("w2", c400b, t_w2),
-                    ],
-                    "min_m_cum_trials": 1109,
-                },
-            )
-            with self.assertRaises(ValueError):
-                run_blind_eval_gateway(
-                    prereg_manifest=Path(m_cap.name),
-                    expected_manifest_sha256=m_cap_sha,
-                    evaluator="track01_track02_shadow",
-                    ledger_path=ledger,
-                    runs_root=runs_root,
-                    release_json_path=release_json,
-                    prereg_dir=prereg_dir,
-                    allowed_data_roots=[vault_dir],
-                )
-
-            # Swapping one strategy param (same capital_usd=400.0) must fail both modes.
-            m_single_swap, m_single_swap_sha = _mk_manifest(
-                "single_swap.json",
-                {
-                    "track": "3",
-                    "config_path": c400a.name,
-                    "config_sha256": _h(c400a),
-                    "tape_path": str(t_w1),
-                    "tape_sha256": _h(t_w1),
-                    "min_m_cum_trials": 1109,
-                },
-            )
-            m_multi_swap, m_multi_swap_sha = _mk_manifest(
-                "multi_swap.json",
-                {
-                    "track": "3",
-                    "windows": [_ent("w1", c400a, t_w1), _ent("w2", c400b, t_w2)],
-                    "min_m_cum_trials": 1109,
-                },
-            )
-            c400a.write_text("capital_usd = 400.0\nmin_entry_edge_bps = 0.25\n", encoding="utf-8")
-            for sw_name, sw_sha in (
-                (m_single_swap.name, m_single_swap_sha),
-                (m_multi_swap.name, m_multi_swap_sha),
+            with mock.patch.dict(
+                "aleph_sealed_eval_gateway.ALLOWED_EVALUATORS",
+                {"track01_track02_shadow": (str(fake_eval),)},
             ):
-                with self.subTest(swapped=sw_name):
-                    with self.assertRaises(ValueError):
-                        run_blind_eval_gateway(
-                            prereg_manifest=Path(sw_name),
-                            expected_manifest_sha256=sw_sha,
-                            evaluator="track01_track02_shadow",
-                            ledger_path=ledger,
-                            runs_root=runs_root,
-                            release_json_path=release_json,
-                            prereg_dir=prereg_dir,
-                            allowed_data_roots=[vault_dir],
-                        )
+                for idx, windows in enumerate(reject_cases):
+                    m_p, m_sha = _mk_manifest(
+                        f"rej_{idx}.json",
+                        {"track": "3", "windows": windows, "min_m_cum_trials": 1109},
+                    )
+                    with self.subTest(case=idx):
+                        with self.assertRaises(ValueError):
+                            run_blind_eval_gateway(
+                                prereg_manifest=Path(m_p.name),
+                                expected_manifest_sha256=m_sha,
+                                evaluator="track01_track02_shadow",
+                                ledger_path=ledger,
+                                runs_root=runs_root,
+                                release_json_path=release_json,
+                                prereg_dir=prereg_dir,
+                                allowed_data_roots=[vault_dir],
+                            )
+
+                # Manifest initial_capital_usd mismatch vs config capital_usd (1000 vs 400)
+                m_cap, m_cap_sha = _mk_manifest(
+                    "rej_manifest_cap.json",
+                    {
+                        "track": "3",
+                        "initial_capital_usd": 1000.0,
+                        "windows": [
+                            _ent("w1", c400a, t_w1),
+                            _ent("w2", c400b, t_w2),
+                        ],
+                        "min_m_cum_trials": 1109,
+                    },
+                )
+                with self.assertRaises(ValueError):
+                    run_blind_eval_gateway(
+                        prereg_manifest=Path(m_cap.name),
+                        expected_manifest_sha256=m_cap_sha,
+                        evaluator="track01_track02_shadow",
+                        ledger_path=ledger,
+                        runs_root=runs_root,
+                        release_json_path=release_json,
+                        prereg_dir=prereg_dir,
+                        allowed_data_roots=[vault_dir],
+                    )
+
+                # Swapping one strategy param (same capital_usd=400.0) must fail both modes.
+                m_single_swap, m_single_swap_sha = _mk_manifest(
+                    "single_swap.json",
+                    {
+                        "track": "3",
+                        "config_path": c400a.name,
+                        "config_sha256": _h(c400a),
+                        "tape_path": str(t_w1),
+                        "tape_sha256": _h(t_w1),
+                        "min_m_cum_trials": 1109,
+                    },
+                )
+                m_multi_swap, m_multi_swap_sha = _mk_manifest(
+                    "multi_swap.json",
+                    {
+                        "track": "3",
+                        "windows": [_ent("w1", c400a, t_w1), _ent("w2", c400b, t_w2)],
+                        "min_m_cum_trials": 1109,
+                    },
+                )
+                c400a.write_text("capital_usd = 400.0\nmin_entry_edge_bps = 0.25\n", encoding="utf-8")
+                for sw_name, sw_sha in (
+                    (m_single_swap.name, m_single_swap_sha),
+                    (m_multi_swap.name, m_multi_swap_sha),
+                ):
+                    with self.subTest(swapped=sw_name):
+                        with self.assertRaises(ValueError):
+                            run_blind_eval_gateway(
+                                prereg_manifest=Path(sw_name),
+                                expected_manifest_sha256=sw_sha,
+                                evaluator="track01_track02_shadow",
+                                ledger_path=ledger,
+                                runs_root=runs_root,
+                                release_json_path=release_json,
+                                prereg_dir=prereg_dir,
+                                allowed_data_roots=[vault_dir],
+                            )
             self.assertFalse(ledger.exists())
 
             # Omitting manifest initial_capital_usd derives threshold from config capital_usd=250.0 (not 400.0).
@@ -1414,7 +1475,13 @@ class SealedEvalGatewayTests(unittest.TestCase):
                 }
                 return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rep), stderr="")
 
-            with mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=_fake_loss_40):
+            with (
+                mock.patch.dict(
+                    "aleph_sealed_eval_gateway.ALLOWED_EVALUATORS",
+                    {"track01_track02_shadow": (str(fake_eval),)},
+                ),
+                mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=_fake_loss_40),
+            ):
                 r_250 = run_blind_eval_gateway(
                     prereg_manifest=Path(m_ok.name),
                     expected_manifest_sha256=m_ok_sha,
@@ -1447,8 +1514,12 @@ class SealedEvalGatewayTests(unittest.TestCase):
                 json.dumps({"id": "20261204-abcdef012345", "source_sha256": "e" * 64, "base_commit": "abcdef1"}),
                 encoding="utf-8",
             )
-            ledger = root / "ledger.jsonl"
-            runs_root = root / "runs"
+            ledger_t = root / "ledger.jsonl"
+            runs_root_t = root / "runs"
+            fake_eval_t = root / "track01_track02_shadow"
+            fake_eval_t.write_bytes(b"#!/bin/sh\nexit 0\n")
+            fake_eval_t.chmod(0o755)
+            fake_eval_t_sha = hashlib.sha256(fake_eval_t.read_bytes()).hexdigest()
 
             cfg1 = prereg_dir / "cfg_w1.toml"
             cfg2 = prereg_dir / "cfg_w2.toml"
@@ -1477,16 +1548,23 @@ class SealedEvalGatewayTests(unittest.TestCase):
 
             def _run(name: str, manifest_obj: dict, fake_fn) -> dict:
                 p = prereg_dir / name
-                p.write_text(json.dumps(manifest_obj) + "\n", encoding="utf-8")
+                payload = {"evaluator_sha256": fake_eval_t_sha, **manifest_obj}
+                p.write_text(json.dumps(payload) + "\n", encoding="utf-8")
                 p.chmod(0o644)
                 sha = _h(p)
-                with mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=fake_fn):
+                with (
+                    mock.patch.dict(
+                        "aleph_sealed_eval_gateway.ALLOWED_EVALUATORS",
+                        {"track01_track02_shadow": (str(fake_eval_t),)},
+                    ),
+                    mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=fake_fn),
+                ):
                     return run_blind_eval_gateway(
                         prereg_manifest=Path(p.name),
                         expected_manifest_sha256=sha,
                         evaluator="track01_track02_shadow",
-                        ledger_path=ledger,
-                        runs_root=runs_root,
+                        ledger_path=ledger_t,
+                        runs_root=runs_root_t,
                         release_json_path=release_json,
                         prereg_dir=prereg_dir,
                         allowed_data_roots=[vault_dir],
@@ -1706,7 +1784,203 @@ class SealedEvalGatewayTests(unittest.TestCase):
             self.assertEqual(r_mm["returncode"], 1)
             self.assertEqual(r_mm["verdict"]["failed_window_id"], "w1")
             self.assertTrue(r_mm["verdict"]["windows"][0]["track_mismatch"])
-            self.assertEqual(len(ledger.read_text(encoding="utf-8").splitlines()), 5)
+            self.assertEqual(len(ledger_t.read_text(encoding="utf-8").splitlines()), 5)
+
+    def test_shadow_gateway_enforces_evaluator_sha256_liquidatable_equity_and_canonical_loso(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prereg_dir = root / "prereg"
+            vault_dir = root / "vault_data"
+            prereg_dir.mkdir(parents=True)
+            vault_dir.mkdir(parents=True)
+            release_json = root / "release.json"
+            release_json.write_text(
+                json.dumps({"id": "20261204-abcdef012345", "source_sha256": "e" * 64, "base_commit": "abcdef1"}),
+                encoding="utf-8",
+            )
+            fake_eval = root / "track01_track02_shadow"
+            fake_eval.write_bytes(b"#!/bin/sh\nexit 0\n")
+            fake_eval.chmod(0o755)
+            fake_eval_sha = hashlib.sha256(fake_eval.read_bytes()).hexdigest()
+
+            cfg1 = prereg_dir / "cfg_w1.toml"
+            cfg2 = prereg_dir / "cfg_w2.toml"
+            for p in (cfg1, cfg2):
+                p.write_text("capital_usd = 400.0\n", encoding="utf-8")
+                p.chmod(0o644)
+            t1 = vault_dir / "w1.jsonl"
+            t2 = vault_dir / "w2.jsonl"
+            t1.write_text('{"now_ms":1000}\n{"now_ms":2000}\n', encoding="utf-8")
+            t2.write_text('{"now_ms":3000}\n{"now_ms":4000}\n', encoding="utf-8")
+            t1.chmod(0o444)
+            t2.chmod(0o444)
+
+            def _h(p: Path) -> str:
+                return hashlib.sha256(p.read_bytes()).hexdigest()
+
+            wins = [
+                {
+                    "window_id": wid,
+                    "config_path": cfg.name,
+                    "config_sha256": _h(cfg),
+                    "tape_path": str(tape),
+                    "tape_sha256": _h(tape),
+                }
+                for wid, cfg, tape in (("w1", cfg1, t1), ("w2", cfg2, t2))
+            ]
+            ledger = root / "ledger.jsonl"
+            runs_root = root / "runs"
+
+            for label, extra in (("missing", {}), ("bad", {"evaluator_sha256": "0" * 64})):
+                mp = prereg_dir / f"m_{label}.json"
+                mp.write_text(json.dumps({"track": "3", "windows": wins, "min_m_cum_trials": 1112, **extra}) + "\n")
+                mp.chmod(0o644)
+                with (
+                    mock.patch.dict(
+                        "aleph_sealed_eval_gateway.ALLOWED_EVALUATORS",
+                        {"track01_track02_shadow": (str(fake_eval),)},
+                    ),
+                    self.assertRaises(ValueError),
+                ):
+                    run_blind_eval_gateway(
+                        prereg_manifest=Path(mp.name),
+                        expected_manifest_sha256=_h(mp),
+                        evaluator="track01_track02_shadow",
+                        ledger_path=ledger,
+                        runs_root=runs_root,
+                        release_json_path=release_json,
+                        prereg_dir=prereg_dir,
+                        allowed_data_roots=[vault_dir],
+                    )
+            self.assertFalse(ledger.exists())
+
+            m_liq = prereg_dir / "m_liq.json"
+            m_liq.write_text(
+                json.dumps({
+                    "track": "3",
+                    "evaluator_sha256": fake_eval_sha,
+                    "windows": wins,
+                    "min_m_cum_trials": 1112,
+                }) + "\n",
+                encoding="utf-8",
+            )
+            m_liq.chmod(0o644)
+
+            def _fake_liq_kill(cmd, **_kw):
+                rep = {
+                    "track": "03_incentive_turnover",
+                    "realized_pnl_usd": 1.5,
+                    "unrealized_pnl_usd": 0.0,
+                    "fees_usd": 0.0,
+                    "maker_volume_usd": 50000.0,
+                    "taker_volume_usd": 0.0,
+                    "terminal_residual_notional_usd": 1000.0,
+                    "executable_close_cost_usd": 5.0,
+                    "max_drawdown_usd": 0.2,
+                    "fills": 30,
+                    "arms": [
+                        {
+                            "symbol": s,
+                            "realized_pnl_usd": 0.5,
+                            "unrealized_pnl_usd": 0.0,
+                            "fees_usd": 0.0,
+                            "maker_volume_usd": 16000.0,
+                            "taker_volume_usd": 0.0,
+                            "terminal_residual_notional_usd": 333.0,
+                            "fills": 10,
+                        }
+                        for s in ("META", "MU", "MSFT")
+                    ],
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rep), stderr="")
+
+            with (
+                mock.patch.dict(
+                    "aleph_sealed_eval_gateway.ALLOWED_EVALUATORS",
+                    {"track01_track02_shadow": (str(fake_eval),)},
+                ),
+                mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=_fake_liq_kill),
+            ):
+                r_liq = run_blind_eval_gateway(
+                    prereg_manifest=Path(m_liq.name),
+                    expected_manifest_sha256=_h(m_liq),
+                    evaluator="track01_track02_shadow",
+                    ledger_path=ledger,
+                    runs_root=runs_root,
+                    release_json_path=release_json,
+                    prereg_dir=prereg_dir,
+                    allowed_data_roots=[vault_dir],
+                )
+            v_liq = r_liq["verdict"]
+            self.assertAlmostEqual(v_liq["total_eq_usd"], 3.0, places=4)
+            self.assertAlmostEqual(v_liq["total_liquidatable_equity_usd"], -7.0, places=4)
+            self.assertEqual(v_liq["breaker"]["attacks"]["attack_4_cost_sweep"]["status"], "BREAKER_KILLED")
+            self.assertEqual(v_liq["breaker"]["verdict"], "BREAKER_KILLED")
+            sweep0 = v_liq["breaker"]["attacks"]["attack_4_cost_sweep"]["metrics"]["sweep"][0]
+            self.assertAlmostEqual(sweep0["net_liquidatable_equity_usd"], -7.0, places=4)
+            self.assertFalse(sweep0["positive"])
+
+            m_sid = prereg_dir / "m_sid.json"
+            m_sid.write_text(
+                json.dumps({
+                    "track": "2",
+                    "evaluator_sha256": fake_eval_sha,
+                    "windows": wins,
+                    "min_m_cum_trials": 1112,
+                }) + "\n",
+                encoding="utf-8",
+            )
+            m_sid.chmod(0o644)
+            call_i = {"n": 0}
+
+            def _fake_same_sid(cmd, **_kw):
+                call_i["n"] += 1
+                lbl = f"route_{call_i['n']}"
+                rep = {
+                    "track": "02_hedge_arbitrage",
+                    "realized_pnl_usd": 3.0,
+                    "unrealized_pnl_usd": 0.0,
+                    "total_fees_usd": 0.5,
+                    "maker_volume_usd": 40000.0,
+                    "taker_volume_usd": 40000.0,
+                    "terminal_residual_notional_usd": 0.0,
+                    "max_drawdown_usd": 0.1,
+                    "fills": 20,
+                    "pairs": [{
+                        "label": lbl,
+                        "symbol_id": 42,
+                        "realized_pnl_usd": 3.0,
+                        "unrealized_pnl_usd": 0.0,
+                        "total_fees_usd": 0.5,
+                        "maker_volume_usd": 40000.0,
+                        "taker_volume_usd": 40000.0,
+                        "terminal_residual_notional_usd": 0.0,
+                        "fills": 20,
+                    }],
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rep), stderr="")
+
+            with (
+                mock.patch.dict(
+                    "aleph_sealed_eval_gateway.ALLOWED_EVALUATORS",
+                    {"track01_track02_shadow": (str(fake_eval),)},
+                ),
+                mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=_fake_same_sid),
+            ):
+                r_sid = run_blind_eval_gateway(
+                    prereg_manifest=Path(m_sid.name),
+                    expected_manifest_sha256=_h(m_sid),
+                    evaluator="track01_track02_shadow",
+                    ledger_path=ledger,
+                    runs_root=runs_root,
+                    release_json_path=release_json,
+                    prereg_dir=prereg_dir,
+                    allowed_data_roots=[vault_dir],
+                )
+            v_sid = r_sid["verdict"]
+            self.assertEqual(list(v_sid["by_symbol"].keys()), ["sid:42"])
+            self.assertEqual(v_sid["breaker"]["attacks"]["attack_1_loso"]["metrics"]["symbol_count"], 1)
+            self.assertEqual(v_sid["breaker"]["attacks"]["attack_1_loso"]["status"], "NOT_EVALUATED")
 
 
 if __name__ == "__main__":

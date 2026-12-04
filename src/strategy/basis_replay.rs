@@ -1612,7 +1612,12 @@ impl<'a> ReplayRunner<'a> {
 
     fn push_pending_cancel(&mut self, mut pc: PendingCancel) {
         let cancel_delay = self.cfg.execution_latency.cancel_delay_ms;
-        if cancel_delay == 0 || pc.qty <= Decimal::ZERO {
+        // In SequentialBounded mode every order uses single-shot IOC semantics: a miss cancels
+        // immediately on venue without resting or entering cancel-in-flight rematching.
+        if cancel_delay == 0
+            || pc.qty <= Decimal::ZERO
+            || self.cfg.execution_latency.execution_mode == ReplayExecutionMode::SequentialBounded
+        {
             return;
         }
         let budget = leg_budget_ref(pc.leg, &self.primary_budget, &self.hedge_budget);
@@ -4701,6 +4706,15 @@ fn run_portfolio_manifest_inner(
         && configs.iter().all(|cfg| {
             cfg.execution_latency.execution_mode == ReplayExecutionMode::SequentialBounded
         });
+    if !legacy && !use_same_kernel {
+        let has_seq = configs.iter().any(|cfg| {
+            cfg.execution_latency.execution_mode == ReplayExecutionMode::SequentialBounded
+        });
+        ensure!(
+            !has_seq,
+            "mixed execution_mode portfolio manifests cannot fall back to legacy Simultaneous replay; align all entries to SequentialBounded or pass --legacy-replay"
+        );
+    }
     let rep = if use_same_kernel {
         same_kernel_portfolio::run_same_kernel_portfolio_with_streams(
             &manifest,
@@ -6437,7 +6451,9 @@ mod tests {
             mk_frame(2_100, "99.92", "99.94", "100.00", "100.02", None),
         ];
         let mut cfg = latency_test_base_config();
-        cfg.execution_latency.execution_mode = ReplayExecutionMode::SequentialBounded;
+        // Resting/cancel-in-flight modeling applies to Simultaneous limit orders; SequentialBounded
+        // uses single-shot IOC (tested in basis_replay_causality_tests).
+        cfg.execution_latency.execution_mode = ReplayExecutionMode::Simultaneous;
         cfg.execution_latency.primary_feed_delay_ms = 50;
         cfg.execution_latency.cancel_delay_ms = 200;
         cfg.execution_latency.orphan_unwind.enabled = true;

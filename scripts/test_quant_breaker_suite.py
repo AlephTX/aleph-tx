@@ -494,6 +494,76 @@ class QuantBreakerSuiteTest(unittest.TestCase):
         )
         self.assertTrue(cov_ok["coverage_sufficient_10h"])
 
+        # 4. Strict research admission counterexamples:
+        #    (a) 6 distinct IDs sharing the same 10h interval -> rejected for window overlap
+        base_syms = {"A": 2.0, "B": 2.0, "C": 2.0}
+        same_interval_payload = {
+            "symbol_nets": base_syms,
+            "traded_notional_usd": 120_000.0,
+            "windows": [
+                {
+                    "window_id": f"W{i + 1:02d}",
+                    "net_cash_usd": 6.0,
+                    "traded_notional_usd": 20_000.0,
+                    "first_frame_ms": 1_000,
+                    "last_frame_ms": 36_001_000,
+                    "max_gap_ms": 100,
+                }
+                for i in range(6)
+            ],
+        }
+        cov_dup = assess_ten_hour_coverage(same_interval_payload, {}, same_interval_payload["windows"])
+        self.assertFalse(cov_dup["coverage_sufficient_10h"])
+        self.assertTrue(any("window_overlap:" in r for r in cov_dup["incomplete_reasons"]))
+        res_dup = run_breaker_suite(same_interval_payload, thresholds=BreakerThresholds(strict=False))
+        self.assertEqual(res_dup["verdict"], "BREAKER_KILLED")
+
+        #    (b) 1 complete 10h dict window + 5 bare numeric PnL windows -> unverified coverage (None)
+        bare_num_payload = {
+            "symbol_nets": base_syms,
+            "traded_notional_usd": 120_000.0,
+            "windows": [
+                {
+                    "window_id": "W01",
+                    "net_cash_usd": 6.0,
+                    "traded_notional_usd": 20_000.0,
+                    "first_frame_ms": 0,
+                    "last_frame_ms": 36_000_000,
+                    "max_gap_ms": 100,
+                },
+                6.0,
+                6.0,
+                6.0,
+                6.0,
+                6.0,
+            ],
+        }
+        cov_bare = assess_ten_hour_coverage(bare_num_payload, {}, bare_num_payload["windows"])
+        self.assertIsNone(cov_bare["coverage_sufficient_10h"])
+        self.assertEqual(len(cov_bare["missing_duration_windows"]), 5)
+
+        #    (c) 6 disjoint complete 10h windows with 1h active_quoting_secs -> coverage_sufficient_10h=True
+        sparse_quote_payload = {
+            "symbol_nets": base_syms,
+            "traded_notional_usd": 120_000.0,
+            "windows": [
+                {
+                    "window_id": f"W{i + 1:02d}",
+                    "net_cash_usd": 6.0,
+                    "traded_notional_usd": 20_000.0,
+                    "first_frame_ms": i * 36_000_000,
+                    "last_frame_ms": (i + 1) * 36_000_000,
+                    "max_gap_ms": 100,
+                    "active_quoting_secs": 3600.0,
+                }
+                for i in range(6)
+            ],
+        }
+        cov_sparse = assess_ten_hour_coverage(sparse_quote_payload, {}, sparse_quote_payload["windows"])
+        self.assertTrue(cov_sparse["coverage_sufficient_10h"])
+        res_sparse = run_breaker_suite(sparse_quote_payload, thresholds=BreakerThresholds(strict=False))
+        self.assertEqual(res_sparse["verdict"], "SURVIVED")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,6 +18,76 @@ pub use shield::{
     DirectionalSweepTracker, LeadVenueCancelShield, LeadVenueCancelShieldConfig,
     RefAnchorObservation, RefWindowAnchor,
 };
+use std::collections::VecDeque;
+
+use crate::strategy::queue_priority_mm::{QuoteSide, RestingQuote};
+
+/// Snapshot of a recently cancelled resting quote preserving its live interval
+/// `[active_at_ms, retired_at_ms)` for late-arriving trade prints.
+#[derive(Debug, Clone)]
+pub struct Track03RetiredOrder<M> {
+    pub order: RestingQuote,
+    pub meta: M,
+    pub active_at_ms: u64,
+    pub sent_at_ms: Option<u64>,
+    pub retired_at_ms: u64,
+}
+
+/// Record a newly retired resting order into a bounded ring buffer.
+pub fn push_retired_order<M>(
+    buf: &mut VecDeque<Track03RetiredOrder<M>>,
+    cap: usize,
+    order: RestingQuote,
+    meta: M,
+    active_at_ms: u64,
+    sent_at_ms: Option<u64>,
+    retired_at_ms: u64,
+) {
+    if retired_at_ms <= active_at_ms || order.qty <= 1e-12 || cap == 0 {
+        return;
+    }
+    while buf.len() >= cap {
+        buf.pop_front();
+    }
+    buf.push_back(Track03RetiredOrder {
+        order,
+        meta,
+        active_at_ms,
+        sent_at_ms,
+        retired_at_ms,
+    });
+}
+
+/// Compute filled quantity and update resting queue-ahead for one order against a trade print.
+pub fn compute_print_fill_qty(
+    resting_side: QuoteSide,
+    ord_px: f64,
+    ord_qty: f64,
+    tol: f64,
+    price: f64,
+    rem_print: &mut f64,
+    queue_ahead: &mut f64,
+) -> f64 {
+    let trades_through = match resting_side {
+        QuoteSide::Ask => price > ord_px + tol,
+        QuoteSide::Bid => price < ord_px - tol,
+    };
+    if trades_through {
+        ord_qty.min(*rem_print)
+    } else if (price - ord_px).abs() <= tol {
+        if *rem_print > *queue_ahead {
+            let overflow = *rem_print - *queue_ahead;
+            *queue_ahead = 0.0;
+            ord_qty.min(overflow)
+        } else {
+            *queue_ahead -= *rem_print;
+            *rem_print = 0.0;
+            0.0
+        }
+    } else {
+        0.0
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingCancelEntry {
@@ -54,19 +124,27 @@ impl PendingCancelQueue {
         true
     }
 
-    /// Drain and return all `client_id`s whose cancel propagation has landed by `now_ms`.
-    pub fn drain_due(&mut self, now_ms: u64) -> Vec<String> {
+    /// Drain and return all `(client_id, effective_at_ms)` pairs whose cancel propagation has landed by `now_ms`.
+    pub fn drain_due_with_ts(&mut self, now_ms: u64) -> Vec<(String, u64)> {
         let mut due = Vec::new();
         let mut i = 0;
         while i < self.entries.len() {
             if self.entries[i].effective_at_ms <= now_ms {
                 let entry = self.entries.swap_remove(i);
-                due.push(entry.client_id);
+                due.push((entry.client_id, entry.effective_at_ms));
             } else {
                 i += 1;
             }
         }
         due
+    }
+
+    /// Drain and return all `client_id`s whose cancel propagation has landed by `now_ms`.
+    pub fn drain_due(&mut self, now_ms: u64) -> Vec<String> {
+        self.drain_due_with_ts(now_ms)
+            .into_iter()
+            .map(|(cid, _)| cid)
+            .collect()
     }
 
     /// Return `true` while a cancel request for `client_id` is still in flight.

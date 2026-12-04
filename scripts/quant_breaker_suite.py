@@ -122,7 +122,7 @@ def assess_ten_hour_coverage(
                 else:
                     has_complete_proof = True
 
-        for key in ("active_secs", "elapsed_secs", "duration_secs", "active_quoting_secs"):
+        for key in ("active_secs", "elapsed_secs", "duration_secs"):
             secs = _finite_float(obj.get(key))
             if secs is not None:
                 val_ms = secs * 1000.0
@@ -213,7 +213,7 @@ def assess_ten_hour_coverage(
             has_complete_proof = False
         return has_complete_proof, has_failure, interval
 
-    def _inspect_symbol_group(syms_obj: Any, group_label: str) -> tuple[bool, bool]:
+    def _inspect_symbol_group(syms_obj: Any, group_label: str) -> tuple[bool, bool, tuple[float, float] | None]:
         nonlocal common_intersection_min_ms
         sym_entries: list[tuple[str, Mapping[str, Any]]] = []
         if isinstance(syms_obj, list):
@@ -231,7 +231,7 @@ def assess_ten_hour_coverage(
                     sym_entries.append((str(s_name), rep))
 
         if not sym_entries:
-            return False, False
+            return False, False, None
 
         all_complete = True
         any_fail = False
@@ -243,9 +243,11 @@ def assess_ten_hour_coverage(
             if s_int is not None:
                 intervals.append(s_int)
 
+        common_interval: tuple[float, float] | None = None
         if len(intervals) >= 2:
             common_start = max(s for s, _ in intervals)
             common_end = min(e for _, e in intervals)
+            common_interval = (common_start, common_end)
             common_span = common_end - common_start
             observed_durations_ms.append(common_span)
             common_intersection_min_ms = (
@@ -258,6 +260,8 @@ def assess_ten_hour_coverage(
                     f"{group_label}:symbol_common_intersection_ms={int(common_span)}<{TEN_HOUR_CONTINUOUS_MS}"
                 )
                 any_fail = True
+        elif len(intervals) == 1:
+            common_interval = intervals[0]
         elif len(sym_entries) >= 2 and 0 < len(intervals) < len(sym_entries):
             unverified_reasons.append(
                 f"{group_label}:partial_symbol_intervals={len(intervals)}/{len(sym_entries)}"
@@ -267,37 +271,58 @@ def assess_ten_hour_coverage(
             group_complete = all_complete and (not any_fail) and len(intervals) == len(sym_entries)
         else:
             group_complete = all_complete and (not any_fail)
-        return group_complete, any_fail
+        return group_complete, any_fail, common_interval
 
     top_complete = False
     for tag, cand in (("payload", payload), ("unwrapped", unwrapped)):
         if isinstance(cand, Mapping):
             obj_complete, obj_fail, _ = _inspect_obj(cand, tag)
             syms = cand.get("symbols") if cand.get("symbols") is not None else cand.get("arms")
-            sym_complete, sym_fail = _inspect_symbol_group(syms, tag)
+            sym_complete, sym_fail, _ = _inspect_symbol_group(syms, tag)
             if (obj_complete or sym_complete) and not (obj_fail or sym_fail):
                 top_complete = True
 
     raw_win_list = raw_windows if isinstance(raw_windows, list) else (
         unwrapped.get("windows") if isinstance(unwrapped, Mapping) else None
     )
-    win_items = [item for item in raw_win_list if isinstance(item, Mapping)] if isinstance(raw_win_list, list) else []
-    if win_items:
-        for idx, item in enumerate(win_items):
+    raw_items = list(raw_win_list) if isinstance(raw_win_list, list) else []
+    seen_intervals: list[tuple[float, float, str]] = []
+    if raw_items:
+        for idx, item in enumerate(raw_items):
+            if not isinstance(item, Mapping):
+                w_id = f"W{idx + 1}"
+                missing_duration_windows.append(w_id)
+                if isinstance(item, (int, float)) and not isinstance(item, bool):
+                    unverified_reasons.append(f"window:{w_id}:bare_numeric_window_missing_10h_proof")
+                else:
+                    unverified_reasons.append(f"window:{w_id}:non_object_window_missing_10h_proof")
+                continue
             w_id = str(item.get("window_id") or item.get("win") or item.get("id") or f"W{idx + 1}")
-            w_complete, w_fail, _ = _inspect_obj(item, f"window:{w_id}")
+            w_complete, w_fail, w_int = _inspect_obj(item, f"window:{w_id}")
             syms = item.get("symbols") if item.get("symbols") is not None else item.get("arms")
-            s_complete, s_fail = _inspect_symbol_group(syms, f"window:{w_id}")
+            s_complete, s_fail, s_common_int = _inspect_symbol_group(syms, f"window:{w_id}")
+            eff_int = s_common_int if s_common_int is not None else w_int
+            if eff_int is not None:
+                seen_intervals.append((eff_int[0], eff_int[1], w_id))
             if not w_fail and not s_fail and not (w_complete or s_complete):
                 missing_duration_windows.append(w_id)
                 unverified_reasons.append(f"window:{w_id}:missing_10h_proof")
+
+        seen_intervals.sort(key=lambda t: (t[0], t[1], t[2]))
+        for idx in range(1, len(seen_intervals)):
+            prev_s, prev_e, prev_w = seen_intervals[idx - 1]
+            cur_s, cur_e, cur_w = seen_intervals[idx]
+            if cur_s < prev_e:
+                incomplete_reasons.append(
+                    f"window_overlap:{prev_w}[{int(prev_s)},{int(prev_e)}]:{cur_w}[{int(cur_s)},{int(cur_e)}]"
+                )
 
     dedup_reasons = list(dict.fromkeys(incomplete_reasons))
     dedup_unverified = list(dict.fromkeys(unverified_reasons))
     evidence_present = bool(dedup_reasons or dedup_unverified or observed_durations_ms or top_complete)
     if dedup_reasons:
         coverage_sufficient: bool | None = False
-    elif win_items:
+    elif raw_items:
         coverage_sufficient = None if (missing_duration_windows or dedup_unverified) else True
     else:
         coverage_sufficient = True if (top_complete and not dedup_unverified) else None
