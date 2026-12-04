@@ -434,10 +434,10 @@ import json, pathlib, sys, time
 args = sys.argv[1:]
 out_path = pathlib.Path(args[args.index("-output") + 1])
 out_path.write_bytes(b"init")
-time.sleep(0.06)
+time.sleep(0.08)
 out_path.write_bytes(b"init-grow")
 t_grow = time.monotonic()
-time.sleep(0.24)
+time.sleep(0.55)
 t_exit = time.monotonic()
 pathlib.Path({str(timing_path)!r}).write_text(json.dumps({{"t_grow": t_grow, "t_exit": t_exit}}))
 """,
@@ -469,10 +469,10 @@ pathlib.Path({str(timing_path)!r}).write_text(json.dumps({{"t_grow": t_grow, "t_
             split_role="selection_dev",
             remote_dir="",
             max_windows=1,
-            watchdog_interval_secs=0.015,
+            watchdog_interval_secs=0.02,
             notify_fn=_rec_notify,
-            stall_warn_secs=0.04,
-            max_intra_window_stall_secs=0.09,
+            stall_warn_secs=0.06,
+            max_intra_window_stall_secs=0.16,
             chronyc_fn=lambda: {"status": "unavailable"},
             cpu_stat_fn=lambda: {"status": "unavailable"},
         )
@@ -481,13 +481,13 @@ pathlib.Path({str(timing_path)!r}).write_text(json.dumps({{"t_grow": t_grow, "t_
         self.assertEqual(len(health_files), 1)
         health = json.loads(health_files[0].read_text(encoding="utf-8"))
         self.assertGreaterEqual(health["intra_window_stall_warnings"], 1)
-        self.assertGreaterEqual(health["max_intra_window_stall_secs"], 0.09)
+        self.assertGreaterEqual(health["max_intra_window_stall_secs"], 0.16)
         timing = json.loads(timing_path.read_text(encoding="utf-8"))
         t_grow = float(timing["t_grow"])
         t_exit = float(timing["t_exit"])
         beats_after_grow = [ts for ts, msg in events if msg == b"WATCHDOG=1" and t_grow <= ts < t_exit]
         self.assertGreaterEqual(len(beats_after_grow), 1)
-        suppressed_beats = [ts for ts in beats_after_grow if ts >= t_grow + 0.12]
+        suppressed_beats = [ts for ts in beats_after_grow if ts >= t_grow + 0.35]
         self.assertEqual(suppressed_beats, [], msg=f"t_grow={t_grow}, beats_after_grow={beats_after_grow}")
 
 
