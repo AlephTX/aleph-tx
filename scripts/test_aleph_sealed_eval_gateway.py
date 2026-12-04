@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Targeted regression tests for aleph_sealed_eval_gateway bounds and Track 1 extraction."""
+
+from __future__ import annotations
+
+import hashlib
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from aleph_sealed_eval_gateway import (  # noqa: E402
+    _aggregate_shadow_windows,
+    _extract_shadow_window_metrics,
+    _verify_manifest_evaluator_sha256,
+)
+
+
+class SealedEvalGatewayTests(unittest.TestCase):
+    def test_track1_pending_entry_and_unverified_drain_block_zero_close_cost_assumption(self) -> None:
+        raw_rep = {
+            "realized_pnl_usd": 1.0,
+            "unrealized_pnl_usd": 0.0,
+            "traded_notional_usd": 20_000.0,
+            "open_notional_usd": 0.0,
+            "pending_entry_notional_usd": 125.0,
+            "terminal_drain_verified": False,
+            "total_fees_usd": 0.5,
+            "arms": [
+                {
+                    "symbol": "ETH",
+                    "realized_pnl_usd": 1.0,
+                    "unrealized_pnl_usd": 0.0,
+                    "traded_notional_usd": 20_000.0,
+                    "open_notional_usd": 0.0,
+                    "pending_entry_notional_usd": 125.0,
+                    "total_fees_usd": 0.5,
+                    "trades": 1,
+                }
+            ],
+        }
+        wm = _extract_shadow_window_metrics(raw_rep, track="1")
+        self.assertEqual(wm["residual_notional_usd"], 125.0)
+        self.assertIsNone(wm["executable_close_cost_usd"])
+        self.assertFalse(wm["terminal_drain_verified"])
+
+    def test_mixed_known_and_unknown_close_costs_kill_when_upper_bound_negative_or_mark_not_evaluated(self) -> None:
+        def _win(sym: str, real: float, residual: float, close_cost: float | None) -> dict[str, object]:
+            arm = {
+                "symbol": sym,
+                "realized_pnl_usd": real,
+                "unrealized_pnl_usd": 0.0,
+                "maker_volume_usd": 10_000.0,
+                "taker_volume_usd": 10_000.0,
+                "terminal_residual_notional_usd": residual,
+                "fees_usd": 0.2,
+                "fills": 4,
+            }
+            rep: dict[str, object] = {
+                "realized_pnl_usd": real,
+                "unrealized_pnl_usd": 0.0,
+                "maker_volume_usd": 10_000.0,
+                "taker_volume_usd": 10_000.0,
+                "terminal_residual_notional_usd": residual,
+                "fees_usd": 0.2,
+                "fills": 4,
+                "arms": [arm],
+            }
+            if close_cost is not None:
+                rep["executable_close_cost_usd"] = close_cost
+            return rep
+
+        # Case 1: Known close cost = 10 on +3,+3 => upper bound = 6 - 10 = -4 < 0 -> BREAKER_KILLED!
+        agg_killed = _aggregate_shadow_windows(
+            [
+                ("W01", _win("META", 3.0, 100.0, 10.0)),
+                ("W02", _win("MSFT", 3.0, 2000.0, None)),
+            ],
+            initial_capital_usd=400.0,
+            m_cum=100,
+            track="3",
+        )
+        self.assertEqual(agg_killed["unknown_close_cost_windows"], 1)
+        self.assertIsNone(agg_killed["total_liquidatable_equity_usd"])
+        self.assertEqual(agg_killed["liquidatable_equity_upper_bound_usd"], -4.0)
+        self.assertEqual(agg_killed["breaker"]["attacks"]["attack_4_cost_sweep"]["status"], "BREAKER_KILLED")
+        self.assertEqual(agg_killed["breaker"]["verdict"], "BREAKER_KILLED")
+
+        # Case 2: Known close cost = 1 on +30,+30 (upper bound = +59 > threshold),
+        # but one window has unknown close cost -> NOT_EVALUATED!
+        agg_unknown = _aggregate_shadow_windows(
+            [
+                ("W01", _win("META", 30.0, 100.0, 1.0)),
+                ("W02", _win("MSFT", 30.0, 200.0, None)),
+            ],
+            initial_capital_usd=400.0,
+            m_cum=100,
+            track="3",
+        )
+        self.assertEqual(agg_unknown["breaker"]["attacks"]["attack_4_cost_sweep"]["status"], "NOT_EVALUATED")
+        self.assertNotEqual(agg_unknown["breaker"]["verdict"], "SURVIVED")
+
+    def test_verify_manifest_evaluator_sha256_required_in_production_mode(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "cross_venue"
+            fake_bin.write_bytes(b"binary-bytes")
+            good_sha = hashlib.sha256(b"binary-bytes").hexdigest()
+            manifest_path = root / "m.json"
+            with self.assertRaisesRegex(ValueError, "evaluator_sha256"):
+                _verify_manifest_evaluator_sha256(
+                    {"track": "2"}, manifest_path, fake_bin, require_evaluator_sha256=True
+                )
+            with self.assertRaisesRegex(ValueError, "mismatch"):
+                _verify_manifest_evaluator_sha256(
+                    {"evaluator_sha256": "0" * 64},
+                    manifest_path,
+                    fake_bin,
+                    require_evaluator_sha256=True,
+                )
+            _verify_manifest_evaluator_sha256(
+                {"evaluator_sha256": good_sha},
+                manifest_path,
+                fake_bin,
+                require_evaluator_sha256=True,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

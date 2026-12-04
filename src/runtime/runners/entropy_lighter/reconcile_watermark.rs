@@ -371,6 +371,7 @@ pub(crate) struct VenuePositionWatermarkGuard {
     last_entropy_ms: u64,
     last_lighter_tx_time: u64,
     pending_entropy_fill: Option<(u64, Decimal)>,
+    entropy_lot_size: Option<Decimal>,
 }
 
 impl VenuePositionWatermarkGuard {
@@ -380,7 +381,13 @@ impl VenuePositionWatermarkGuard {
             last_entropy_ms: hl_time_ms,
             last_lighter_tx_time: lighter_tx_time,
             pending_entropy_fill: None,
+            entropy_lot_size: None,
         }
+    }
+
+    pub(crate) fn with_entropy_lot_size(mut self, lot_size: Decimal) -> Self {
+        self.entropy_lot_size = (lot_size > Decimal::ZERO).then_some(lot_size);
+        self
     }
 
     pub(crate) fn advance_entropy(&mut self, ts_ms: u64) {
@@ -466,8 +473,12 @@ impl VenuePositionWatermarkGuard {
                     watermark_ms: since_ms,
                 };
             }
-            let flat_tol = Decimal::new(1, 4);
-            let matched = hl_pos.is_some_and(|p| (p - expected_pos).abs() <= flat_tol);
+            let match_tol = self
+                .entropy_lot_size
+                .filter(|l| *l > Decimal::ZERO)
+                .map(|l| l / Decimal::from(2))
+                .unwrap_or_else(|| Decimal::new(1, 8));
+            let matched = hl_pos.is_some_and(|p| (p - expected_pos).abs() <= match_tol);
             if !matched {
                 return RefreshDecision::RejectUnverifiedEntropyFill {
                     expected_pos,

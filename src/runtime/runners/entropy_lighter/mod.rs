@@ -17,6 +17,8 @@ mod reconcile_watermark;
 mod shadow;
 mod shutdown;
 #[cfg(test)]
+mod shutdown_recovery_tests;
+#[cfg(test)]
 mod tests;
 mod venues;
 #[cfg(test)]

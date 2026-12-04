@@ -1,3 +1,4 @@
+use super::FlattenOutcome;
 use super::reconcile::{
     LegDispatchError, TrackedReservation, handle_entropy_statuses, settle_dispatched_leg_outcome,
     tracked_meta,
@@ -8,8 +9,7 @@ use super::reconcile_watermark::{
 use super::shutdown::cancel_open_venue_orders_before_disarm;
 #[cfg(test)]
 pub(crate) use super::shutdown::verify_shutdown_venue_state;
-use super::venues::{LiveHandles, fetch_live_books};
-use super::{FlattenOutcome, ShmBookFeed};
+use super::venues::LiveHandles;
 use crate::exchange::{
     OrderParams as LighterOrderParams, OrderType as LighterOrderType, Side as LighterSide,
 };
@@ -60,16 +60,6 @@ pub(crate) struct LiveLegOrder<'a> {
     pub(crate) intent_kind: ExecutionIntentKind,
     pub(crate) time_in_force: OmsTimeInForce,
     pub(crate) now_ms: u64,
-}
-
-pub(crate) async fn fetch_live_books_for_shutdown(
-    shm_feed: &mut Option<ShmBookFeed>,
-    handles: &LiveHandles,
-    cfg: &EntropyLighterConfig,
-    now_ms: u64,
-    clock: &SystemClock,
-) -> Result<(NormalizedLegBook, NormalizedLegBook)> {
-    fetch_live_books(shm_feed, handles, cfg, now_ms, clock).await
 }
 
 pub(crate) fn passive_wait_budget_for_order(
@@ -252,28 +242,39 @@ pub(crate) fn estimate_leg_fee_usd(
     notional * (bps / 10_000.0)
 }
 
-pub(crate) async fn cancel_and_flatten_live(
+pub(crate) fn flat_tol_for_step(step_size: Decimal) -> Decimal {
+    if step_size > Decimal::ZERO {
+        (step_size / Decimal::from(2)).min(Decimal::new(1, 4))
+    } else {
+        Decimal::new(1, 8)
+    }
+}
+
+pub(crate) async fn flatten_residual_positions_live(
     ctx: &mut LiveExecCtx<'_>,
     cfg: &EntropyLighterConfig,
     e_book: &NormalizedLegBook,
     l_book: &NormalizedLegBook,
     now_ms: u64,
-) -> FlattenOutcome {
-    let mut outcome = FlattenOutcome {
-        cancel_errors: cancel_open_venue_orders_before_disarm(
-            ctx.handles,
-            ctx.active_reservations,
-            ctx.lighter_trading,
-        )
-        .await,
-        ..FlattenOutcome::default()
-    };
-    let flat_tol = Decimal::new(1, 4);
-    for (leg, inv, book) in [
-        (SequentialLeg::Entropy, ctx.engine.inv_entropy(), e_book),
-        (SequentialLeg::Lighter, ctx.engine.inv_lighter(), l_book),
+    outcome: &mut FlattenOutcome,
+) {
+    let e_tol = flat_tol_for_step(ctx.handles.constraints.entropy_step_size());
+    let l_tol = flat_tol_for_step(ctx.handles.constraints.lighter_step_size());
+    for (leg, inv, tol, book) in [
+        (
+            SequentialLeg::Entropy,
+            ctx.engine.inv_entropy(),
+            e_tol,
+            e_book,
+        ),
+        (
+            SequentialLeg::Lighter,
+            ctx.engine.inv_lighter(),
+            l_tol,
+            l_book,
+        ),
     ] {
-        if inv.abs() > flat_tol {
+        if inv.abs() > tol {
             let flatten_buy = inv < Decimal::ZERO;
             let touch = if flatten_buy {
                 book.ask_px
@@ -333,7 +334,28 @@ pub(crate) async fn cancel_and_flatten_live(
         }
     }
     outcome.residual_non_flat =
-        ctx.engine.inv_entropy().abs() > flat_tol || ctx.engine.inv_lighter().abs() > flat_tol;
+        ctx.engine.inv_entropy().abs() > e_tol || ctx.engine.inv_lighter().abs() > l_tol;
+}
+
+pub(crate) async fn cancel_and_flatten_live(
+    ctx: &mut LiveExecCtx<'_>,
+    cfg: &EntropyLighterConfig,
+    e_book: &NormalizedLegBook,
+    l_book: &NormalizedLegBook,
+    now_ms: u64,
+    session_epoch: u16,
+) -> FlattenOutcome {
+    let mut outcome = FlattenOutcome {
+        cancel_errors: cancel_open_venue_orders_before_disarm(
+            ctx.handles,
+            ctx.active_reservations,
+            ctx.lighter_trading,
+            session_epoch,
+        )
+        .await,
+        ..FlattenOutcome::default()
+    };
+    flatten_residual_positions_live(ctx, cfg, e_book, l_book, now_ms, &mut outcome).await;
     outcome
 }
 

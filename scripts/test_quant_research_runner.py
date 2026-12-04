@@ -466,6 +466,49 @@ class QuantResearchRunnerTest(unittest.TestCase):
             self.assertEqual(m_partial["recommended_status"], "REJECTED_INCOMPLETE_COVERAGE")
             self.assertEqual(m_partial["kill_reason"], "incomplete_10h_coverage")
 
+            # Coverage/overlap-only BREAKER_KILLED must record REJECTED_INCOMPLETE_COVERAGE, NOT DEAD,
+            # so subsequent clean 6-window validation for the same family is NOT blocked!
+            p_overlap = root / "overlap_cov.json"
+            overlap_payload = _healthy_payload()
+            for idx, win in enumerate(overlap_payload["windows"]):  # type: ignore[attr-defined]
+                win["first_frame_ms"] = idx * 10_000_000
+                win["last_frame_ms"] = idx * 10_000_000 + 36_000_000
+                win["max_gap_ms"] = 100
+            p_overlap.write_text(json.dumps(overlap_payload), encoding="utf-8")
+            m_overlap = run_research_pipeline(
+                family="cov_only_reusable_fam",
+                input_path=p_overlap,
+                out_dir=root / "out_overlap",
+                split_role="selection_dev",
+                inventory_path=inv,
+                record_inventory_path=inv,
+                thresholds=BreakerThresholds(strict=True),
+                env={},
+            )
+            self.assertEqual(m_overlap["breaker_verdict"], "BREAKER_KILLED")
+            self.assertEqual(m_overlap["recommended_status"], "REJECTED_INCOMPLETE_COVERAGE")
+
+            # Now run clean non-overlapping 6x10h windows for the SAME family without reopen_reason: must succeed!
+            p_clean = root / "clean_six.json"
+            clean_payload = _healthy_payload()
+            clean_payload["duration_hours"] = 10.0
+            for idx, win in enumerate(clean_payload["windows"]):  # type: ignore[attr-defined]
+                win["first_frame_ms"] = idx * 40_000_000
+                win["last_frame_ms"] = idx * 40_000_000 + 36_000_000
+                win["max_gap_ms"] = 100
+            p_clean.write_text(json.dumps(clean_payload), encoding="utf-8")
+            m_clean = run_research_pipeline(
+                family="cov_only_reusable_fam",
+                input_path=p_clean,
+                out_dir=root / "out_clean",
+                split_role="selection_dev",
+                inventory_path=inv,
+                record_inventory_path=inv,
+                thresholds=BreakerThresholds(strict=True),
+                env={},
+            )
+            self.assertEqual(m_clean["recommended_status"], "CANDIDATE")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -42,6 +42,10 @@ pub(crate) enum PlaceOrderPreSendError {
 }
 
 impl LighterTrading {
+    pub(crate) fn rest_base_url(&self) -> &str {
+        &self.base_url
+    }
+
     /// Sign a single order, invoke `on_signed` synchronously before tracker
     /// reservation or HTTP dispatch so the caller can durably journal
     /// `(client_id, client_order_index, normalized_size, normalized_price)`,

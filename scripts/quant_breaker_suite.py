@@ -179,9 +179,12 @@ def assess_ten_hour_coverage(
             incomplete_reasons.append(f"{label}:terminal_drain_unverified")
             has_failure = True
 
+        obj_intervals: list[tuple[float, float]] = []
         for start_k, end_k in (
+            ("declared_start_ms", "declared_end_ms"),
             ("eval_start_ms", "eval_end_ms"),
             ("first_frame_ms", "last_frame_ms"),
+            ("book_start_ms", "book_end_ms"),
             ("start_ms", "end_ms"),
         ):
             t0 = _finite_float(obj.get(start_k))
@@ -191,8 +194,7 @@ def assess_ten_hour_coverage(
                     incomplete_reasons.append(f"{label}:{end_k}<{start_k}")
                     has_failure = True
                 else:
-                    if interval is None:
-                        interval = (t0, t1)
+                    obj_intervals.append((t0, t1))
                     span = t1 - t0
                     observed_durations_ms.append(span)
                     if span < float(TEN_HOUR_CONTINUOUS_MS):
@@ -202,6 +204,20 @@ def assess_ten_hour_coverage(
                         has_failure = True
                     else:
                         endpoint_span_ge_10h = True
+
+        if len(obj_intervals) >= 2:
+            inter_s = max(s for s, _ in obj_intervals)
+            inter_e = min(e for _, e in obj_intervals)
+            interval = (inter_s, inter_e)
+            inter_span = inter_e - inter_s
+            observed_durations_ms.append(inter_span)
+            if inter_span < float(TEN_HOUR_CONTINUOUS_MS):
+                incomplete_reasons.append(
+                    f"{label}:interval_intersection_ms={int(inter_span)}<{TEN_HOUR_CONTINUOUS_MS}"
+                )
+                has_failure = True
+        elif len(obj_intervals) == 1:
+            interval = obj_intervals[0]
 
         if endpoint_span_ge_10h and not has_complete_proof:
             if gap_verified:
@@ -287,6 +303,9 @@ def assess_ten_hour_coverage(
     )
     raw_items = list(raw_win_list) if isinstance(raw_win_list, list) else []
     seen_intervals: list[tuple[float, float, str]] = []
+    seen_explicit_ids: set[str] = set()
+    seen_sources: set[str] = set()
+    seen_payloads: set[str] = set()
     if raw_items:
         for idx, item in enumerate(raw_items):
             if not isinstance(item, Mapping):
@@ -297,11 +316,39 @@ def assess_ten_hour_coverage(
                 else:
                     unverified_reasons.append(f"window:{w_id}:non_object_window_missing_10h_proof")
                 continue
-            w_id = str(item.get("window_id") or item.get("win") or item.get("id") or f"W{idx + 1}")
+            explicit_id_raw = item.get("window_id") or item.get("win") or item.get("id")
+            explicit_id = str(explicit_id_raw).strip() if explicit_id_raw is not None else ""
+            w_id = explicit_id or f"W{idx + 1}"
+            if explicit_id:
+                if explicit_id in seen_explicit_ids:
+                    incomplete_reasons.append(f"duplicate_window_id:{explicit_id}")
+                seen_explicit_ids.add(explicit_id)
+            for src_key in ("tape_sha256", "source_sha256", "tape_path"):
+                src_val = item.get(src_key)
+                if isinstance(src_val, str) and src_val.strip():
+                    token = f"{src_key}:{src_val.strip()}"
+                    if token in seen_sources:
+                        incomplete_reasons.append(f"duplicate_window_source:{w_id}:{src_key}")
+                    seen_sources.add(token)
+            if len(raw_items) >= 2:
+                canonical = json.dumps(item, sort_keys=True, default=str)
+                if canonical in seen_payloads:
+                    incomplete_reasons.append(f"duplicate_window_payload:{w_id}")
+                seen_payloads.add(canonical)
             w_complete, w_fail, w_int = _inspect_obj(item, f"window:{w_id}")
             syms = item.get("symbols") if item.get("symbols") is not None else item.get("arms")
             s_complete, s_fail, s_common_int = _inspect_symbol_group(syms, f"window:{w_id}")
-            eff_int = s_common_int if s_common_int is not None else w_int
+            if w_int is not None and s_common_int is not None:
+                eff_s = max(w_int[0], s_common_int[0])
+                eff_e = min(w_int[1], s_common_int[1])
+                eff_int: tuple[float, float] | None = (eff_s, eff_e)
+                if (eff_e - eff_s) < float(TEN_HOUR_CONTINUOUS_MS):
+                    incomplete_reasons.append(
+                        f"window:{w_id}:interval_intersection_ms={int(eff_e - eff_s)}<{TEN_HOUR_CONTINUOUS_MS}"
+                    )
+                    w_fail = True
+            else:
+                eff_int = s_common_int if s_common_int is not None else w_int
             if eff_int is not None:
                 seen_intervals.append((eff_int[0], eff_int[1], w_id))
             if not w_fail and not s_fail and not (w_complete or s_complete):

@@ -422,5 +422,20 @@ describe('research TearSheet & Breaker strict parser', () => {
     expect(candSummary.passCount).toBe(1)
     expect(candSummary.rejectedOrIncompleteCount).toBe(0)
     expect(candSummary.worstBreakerVerdict).toBe('SURVIVED')
+
+    const incompleteEvidenceManifest = {
+      ...survivedManifestRejectedCov,
+      arm: 'core4_mu_missing_ev',
+      breaker_verdict: 'BREAKER_KILLED',
+      recommended_status: 'INCOMPLETE_EVIDENCE',
+      kill_reason: 'missing_latency_degraded',
+      evidence_sha256: 'ev_missing_ev',
+      input_sha256: 'in_missing_ev',
+    }
+    const evSummary = summarizeTrackIsolation(parseResearchPayload(incompleteEvidenceManifest))[0]!
+    expect(evSummary.passCount).toBe(0)
+    expect(evSummary.failOrKillCount).toBe(0)
+    expect(evSummary.rejectedOrIncompleteCount).toBe(1)
+    expect(evSummary.worstBreakerVerdict).toBe('INCOMPLETE_EVIDENCE')
   })
 })

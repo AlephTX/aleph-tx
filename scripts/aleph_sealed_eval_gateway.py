@@ -334,6 +334,31 @@ def _canonical_symbol_key(entry: dict[str, Any]) -> str:
     return str(entry.get("label") or "").strip()
 
 
+def _verify_manifest_evaluator_sha256(
+    manifest_obj: dict[str, Any],
+    resolved_manifest: Path,
+    eval_bin: Path,
+    *,
+    require_evaluator_sha256: bool,
+) -> None:
+    if not require_evaluator_sha256 and "evaluator_sha256" not in manifest_obj:
+        return
+    if "evaluator_sha256" not in manifest_obj:
+        raise ValueError(
+            f"prereg manifest missing required 'evaluator_sha256': {resolved_manifest}"
+        )
+    expected_eval_sha = _require_hex64_field(
+        manifest_obj, "evaluator_sha256", label="manifest"
+    )
+    if not eval_bin.is_file():
+        raise FileNotFoundError(f"evaluator binary not found for digest verification: {eval_bin}")
+    actual_eval_sha = _sha256_file(eval_bin)
+    if actual_eval_sha != expected_eval_sha:
+        raise ValueError(
+            f"manifest evaluator_sha256 mismatch: expected={expected_eval_sha} actual={actual_eval_sha}"
+        )
+
+
 def _parse_shadow_manifest(
     manifest_obj: dict[str, Any],
     resolved_manifest: Path,
@@ -352,22 +377,12 @@ def _parse_shadow_manifest(
     if norm_track is None:
         raise ValueError(f"track01_track02_shadow prereg manifest has invalid track {t_track!r}")
 
-    if require_evaluator_sha256 or "evaluator_sha256" in manifest_obj:
-        if "evaluator_sha256" not in manifest_obj:
-            raise ValueError(
-                f"track01_track02_shadow prereg manifest missing required 'evaluator_sha256': {resolved_manifest}"
-            )
-        expected_eval_sha = _require_hex64_field(
-            manifest_obj, "evaluator_sha256", label="manifest"
-        )
-        eval_bin = Path(base_cmd[0])
-        if not eval_bin.is_file():
-            raise FileNotFoundError(f"evaluator binary not found for digest verification: {eval_bin}")
-        actual_eval_sha = _sha256_file(eval_bin)
-        if actual_eval_sha != expected_eval_sha:
-            raise ValueError(
-                f"manifest evaluator_sha256 mismatch: expected={expected_eval_sha} actual={actual_eval_sha}"
-            )
+    _verify_manifest_evaluator_sha256(
+        manifest_obj,
+        resolved_manifest,
+        Path(base_cmd[0]),
+        require_evaluator_sha256=require_evaluator_sha256,
+    )
 
     raw_cap = manifest_obj.get("initial_capital_usd")
     manifest_cap: float | None = None
@@ -573,10 +588,19 @@ def _extract_shadow_window_metrics(raw_rep: dict[str, Any], *, track: str) -> di
         elif traded_notional_usd <= 0.0:
             traded_notional_usd = _num_or_zero(raw_rep.get("taker_volume_usd"))
         taker_volume_usd = traded_notional_usd
+        top_pending = abs(_num_or_zero(raw_rep.get("pending_entry_notional_usd"))) + abs(
+            _num_or_zero(raw_rep.get("pending_exit_notional_usd"))
+        )
+        arm_pending = sum(
+            abs(_num_or_zero(a.get("pending_entry_notional_usd")))
+            + abs(_num_or_zero(a.get("pending_exit_notional_usd")))
+            for a in arm_dicts
+        )
         if "open_notional_usd" in raw_rep:
             residual_notional_usd = abs(_num_or_zero(raw_rep.get("open_notional_usd")))
         else:
             residual_notional_usd = sum(abs(_num_or_zero(a.get("open_notional_usd"))) for a in arm_dicts)
+        residual_notional_usd += top_pending if top_pending > 0.0 else arm_pending
         trades = _int_or_zero(raw_rep.get("trades"))
         for arm in arm_dicts:
             sym = _canonical_symbol_key(arm)
@@ -585,6 +609,11 @@ def _extract_shadow_window_metrics(raw_rep: dict[str, Any], *, track: str) -> di
             a_real = _num_or_zero(arm.get("realized_pnl_usd"))
             a_unreal = _num_or_zero(arm.get("unrealized_pnl_usd"))
             a_tvol = _num_or_zero(arm.get("traded_notional_usd"))
+            a_res = (
+                abs(_num_or_zero(arm.get("open_notional_usd")))
+                + abs(_num_or_zero(arm.get("pending_entry_notional_usd")))
+                + abs(_num_or_zero(arm.get("pending_exit_notional_usd")))
+            )
             units.append(
                 {
                     "symbol": sym,
@@ -595,7 +624,7 @@ def _extract_shadow_window_metrics(raw_rep: dict[str, Any], *, track: str) -> di
                     "maker_volume_usd": 0.0,
                     "taker_volume_usd": a_tvol,
                     "traded_notional_usd": a_tvol,
-                    "residual_notional_usd": abs(_num_or_zero(arm.get("open_notional_usd"))),
+                    "residual_notional_usd": a_res,
                     "trades": _int_or_zero(arm.get("trades")),
                 }
             )
@@ -706,8 +735,13 @@ def _extract_shadow_window_metrics(raw_rep: dict[str, Any], *, track: str) -> di
                 }
             )
 
+    terminal_drain_verified = raw_rep.get("terminal_drain_verified")
     executable_close_cost_usd = _opt_finite_num(raw_rep.get("executable_close_cost_usd"))
-    if executable_close_cost_usd is None and residual_notional_usd <= 1e-12:
+    if (
+        executable_close_cost_usd is None
+        and residual_notional_usd <= 1e-12
+        and terminal_drain_verified is not False
+    ):
         executable_close_cost_usd = 0.0
 
     return {
@@ -724,6 +758,7 @@ def _extract_shadow_window_metrics(raw_rep: dict[str, Any], *, track: str) -> di
         "traded_notional_usd": traded_notional_usd,
         "residual_notional_usd": residual_notional_usd,
         "executable_close_cost_usd": executable_close_cost_usd,
+        "terminal_drain_verified": terminal_drain_verified,
         "fills": fills,
         "trades": trades,
         "cancels": _int_or_zero(raw_rep.get("cancels")),
@@ -845,13 +880,19 @@ def _aggregate_shadow_windows(
         if (funding_values and all(v is not None for v in funding_values))
         else None
     )
+    known_close_cost_usd = round(sum(v for v in close_cost_values if v is not None), 6)
+    unknown_close_cost_windows = sum(1 for v in close_cost_values if v is None)
     tot_close_cost: float | None = (
-        round(sum(v for v in close_cost_values if v is not None), 6)
-        if (close_cost_values and all(v is not None for v in close_cost_values))
+        known_close_cost_usd
+        if (close_cost_values and unknown_close_cost_windows == 0)
         else None
     )
     tot_liq_eq: float | None = (
         round(tot_eq - tot_close_cost, 6) if tot_close_cost is not None else None
+    )
+    tot_liq_upper_bound = round(tot_eq - known_close_cost_usd, 6)
+    liq_upper_bound_be_bps = (
+        (tot_liq_upper_bound * 1e4 / tot_traded) if tot_traded > 0.0 else 0.0
     )
 
     real_025 = tot_real - tot_traded * 0.25e-4
@@ -865,7 +906,7 @@ def _aggregate_shadow_windows(
     liquidatable_be_bps: float | None = (
         (tot_liq_eq * 1e4 / tot_traded) if (tot_liq_eq is not None and tot_traded > 0.0) else None
     )
-    be_candidates = [realized_be_bps, equity_be_bps]
+    be_candidates = [realized_be_bps, equity_be_bps, liq_upper_bound_be_bps]
     if liquidatable_be_bps is not None:
         be_candidates.append(liquidatable_be_bps)
     be_bps = min(be_candidates)
@@ -908,12 +949,22 @@ def _aggregate_shadow_windows(
     max_window_loss = 0.15 * float(initial_capital_usd)
     max_drawdown = 0.25 * float(initial_capital_usd)
     worst_passed = (worst_win_net >= -max_window_loss) and (effective_max_dd <= max_drawdown)
-    cost_passed = (
-        (tot_traded > 0.0)
-        and (realized_be_bps >= 0.25 - 1e-12)
-        and (equity_be_bps >= 0.25 - 1e-12)
-        and (liquidatable_be_bps is None or liquidatable_be_bps >= 0.25 - 1e-12)
+    cost_killed = (
+        (tot_traded <= 0.0)
+        or (realized_be_bps < 0.25 - 1e-12)
+        or (equity_be_bps < 0.25 - 1e-12)
+        or (liquidatable_be_bps is not None and liquidatable_be_bps < 0.25 - 1e-12)
+        or (unknown_close_cost_windows > 0 and liq_upper_bound_be_bps < 0.25 - 1e-12)
     )
+    if cost_killed:
+        cost_passed: bool | None = False
+        cost_status = "BREAKER_KILLED"
+    elif unknown_close_cost_windows > 0:
+        cost_passed = None
+        cost_status = "NOT_EVALUATED"
+    else:
+        cost_passed = True
+        cost_status = "SURVIVED"
 
     sweep_rows = []
     for bps in _COST_SWEEP_BPS:
@@ -921,6 +972,7 @@ def _aggregate_shadow_windows(
         real_after = tot_real - extra_cost
         eq_after = tot_eq - extra_cost
         liq_after = (tot_liq_eq - extra_cost) if tot_liq_eq is not None else None
+        liq_upper_after = tot_liq_upper_bound - extra_cost
         sweep_rows.append(
             {
                 "extra_bps": bps,
@@ -930,8 +982,10 @@ def _aggregate_shadow_windows(
                 "net_liquidatable_equity_usd": (
                     round(liq_after, 6) if liq_after is not None else None
                 ),
+                "net_liquidatable_equity_upper_bound_usd": round(liq_upper_after, 6),
                 "positive": (real_after > 0.0)
                 and (eq_after > 0.0)
+                and (liq_upper_after > 0.0)
                 and (liq_after is None or liq_after > 0.0),
             }
         )
@@ -972,17 +1026,20 @@ def _aggregate_shadow_windows(
             },
         },
         "attack_4_cost_sweep": {
-            "status": "SURVIVED" if cost_passed else "BREAKER_KILLED",
-            "evaluated": True,
+            "status": cost_status,
+            "evaluated": cost_passed is not None,
             "passed": cost_passed,
             "metrics": {
                 "total_realized_usd": round(tot_real, 6),
                 "total_unrealized_usd": round(tot_unreal, 6),
                 "total_net_usd": round(tot_eq, 6),
                 "total_liquidatable_equity_usd": tot_liq_eq,
+                "liquidatable_equity_upper_bound_usd": tot_liq_upper_bound,
                 "total_fees_usd": round(tot_fees, 6),
                 "total_funding_pnl_usd": tot_funding,
                 "total_executable_close_cost_usd": tot_close_cost,
+                "known_executable_close_cost_usd": known_close_cost_usd,
+                "unknown_close_cost_windows": unknown_close_cost_windows,
                 "total_residual_notional_usd": round(tot_residual, 4),
                 "total_traded_notional_usd": round(tot_traded, 2),
                 "realized_breakeven_extra_bps": round(realized_be_bps, 6),
@@ -990,6 +1047,7 @@ def _aggregate_shadow_windows(
                 "liquidatable_breakeven_extra_bps": (
                     round(liquidatable_be_bps, 6) if liquidatable_be_bps is not None else None
                 ),
+                "liquidatable_upper_bound_breakeven_extra_bps": round(liq_upper_bound_be_bps, 6),
                 "breakeven_extra_bps": round(be_bps, 6),
                 "required_min_extra_bps": 0.25,
                 "sweep": sweep_rows,
@@ -1027,10 +1085,14 @@ def _aggregate_shadow_windows(
         "total_liquidatable_equity_usd": (
             round(tot_liq_eq, 4) if tot_liq_eq is not None else None
         ),
+        "liquidatable_equity_upper_bound_usd": round(tot_liq_upper_bound, 4),
         "total_fees_usd": round(tot_fees, 4),
         "total_funding_pnl_usd": tot_funding,
         "total_executable_close_cost_usd": tot_close_cost,
+        "known_executable_close_cost_usd": round(known_close_cost_usd, 4),
+        "unknown_close_cost_windows": unknown_close_cost_windows,
         "total_residual_notional_usd": round(tot_residual, 4),
+        "liquidatable_upper_bound_breakeven_extra_bps": round(liq_upper_bound_be_bps, 4),
         "total_maker_volume_usd": round(tot_mvol, 2),
         "total_taker_volume_usd": round(tot_tvol, 2),
         "total_double_sided_volume_usd": round(tot_traded, 2),
@@ -1263,6 +1325,24 @@ def run_blind_eval_gateway(
             )
             cmd = window_specs[0]["cmd"]
         else:
+            if production_mode or resolved_manifest.suffix.lower() == ".json":
+                try:
+                    manifest_obj = json.loads(resolved_manifest.read_text(encoding="utf-8"))
+                except json.JSONDecodeError as exc:
+                    if production_mode:
+                        raise ValueError(
+                            f"malformed {evaluator} prereg manifest {resolved_manifest}: {exc}"
+                        ) from exc
+                    manifest_obj = None
+                if isinstance(manifest_obj, dict):
+                    raw_bin = Path(base_cmd[0])
+                    eval_bin = raw_bin if raw_bin.is_absolute() else (effective_repo / raw_bin)
+                    _verify_manifest_evaluator_sha256(
+                        manifest_obj,
+                        resolved_manifest,
+                        eval_bin,
+                        require_evaluator_sha256=production_mode,
+                    )
             cmd = [*base_cmd, str(resolved_manifest)]
     else:
         cmd = list(eval_command)

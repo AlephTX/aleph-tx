@@ -175,7 +175,8 @@ pub async fn run_canary_live(
     let mut watermark_guard = super::reconcile_watermark::VenuePositionWatermarkGuard::seeded(
         handles.hl_initial_time_ms,
         handles.lighter_transaction_time,
-    );
+    )
+    .with_entropy_lot_size(handles.constraints.entropy_step_size());
 
     let mut exec_ctx = LiveExecCtx {
         handles: &handles,

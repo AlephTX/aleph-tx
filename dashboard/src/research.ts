@@ -203,6 +203,14 @@ export function effectiveGateVerdict(
   if (!recommended || isPassingGateStatus(recommended)) {
     return breakerVerdict
   }
+  if (
+    recommended === 'INCOMPLETE_EVIDENCE' ||
+    recommended === 'REJECTED_INCOMPLETE_COVERAGE' ||
+    recommended === 'INCOMPLETE_DIAGNOSTIC' ||
+    recommended.startsWith('REJECTED_')
+  ) {
+    return recommended
+  }
   const breakerRank = verdictSeverityRank(breakerVerdict)
   const recRank = verdictSeverityRank(recommended)
   if (recRank > breakerRank || breakerRank === 0) {

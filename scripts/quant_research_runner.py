@@ -143,6 +143,34 @@ def _is_missing_evidence_only_kill(breaker_report: Mapping[str, Any]) -> bool:
     return saw_reason
 
 
+def _is_coverage_only_kill(breaker_report: Mapping[str, Any]) -> bool:
+    """Return True when every killed attack failed solely on 10h coverage / unrun evidence."""
+    killed_attacks = list(breaker_report.get("killed_attacks") or [])
+    attacks = breaker_report.get("attacks")
+    if not killed_attacks or not isinstance(attacks, Mapping):
+        return False
+    saw_coverage = False
+    for atk_name in killed_attacks:
+        entry = attacks.get(atk_name)
+        if not isinstance(entry, Mapping):
+            return False
+        ces = entry.get("counterexamples")
+        if not isinstance(ces, list) or not ces:
+            return False
+        for ce in ces:
+            if not isinstance(ce, Mapping):
+                return False
+            ce_type = str(ce.get("type") or "").strip().lower()
+            reason = str(ce.get("reason") or "").strip().lower()
+            if ce_type == "incomplete_10h_coverage":
+                saw_coverage = True
+            elif not ce_type and (reason.startswith("missing_") or reason == "not_evaluated"):
+                continue
+            else:
+                return False
+    return saw_coverage
+
+
 def run_research_pipeline(
     *,
     family: str,
@@ -256,18 +284,27 @@ def run_research_pipeline(
     cov_flag = tearsheet.get("coverage_sufficient_10h")
     coverage_ok = (cov_flag is True) if cfg.strict else (cov_flag is not False)
     if verdict == "BREAKER_KILLED":
-        recommended_status = (
-            "INCOMPLETE_EVIDENCE" if _is_missing_evidence_only_kill(breaker_report) else "DEAD"
-        )
+        if _is_missing_evidence_only_kill(breaker_report):
+            recommended_status = "INCOMPLETE_EVIDENCE"
+        elif _is_coverage_only_kill(breaker_report):
+            recommended_status = "REJECTED_INCOMPLETE_COVERAGE"
+        else:
+            recommended_status = "DEAD"
     elif not coverage_ok:
         recommended_status = "REJECTED_INCOMPLETE_COVERAGE"
     else:
         recommended_status = "CANDIDATE"
-    kill_reason = (
-        _format_kill_reason(breaker_report)
-        if recommended_status in ("DEAD", "INCOMPLETE_EVIDENCE")
-        else ("incomplete_10h_coverage" if recommended_status == "REJECTED_INCOMPLETE_COVERAGE" else "")
-    )
+    formatted_reason = _format_kill_reason(breaker_report)
+    if recommended_status in ("DEAD", "INCOMPLETE_EVIDENCE"):
+        kill_reason = formatted_reason
+    elif recommended_status == "REJECTED_INCOMPLETE_COVERAGE":
+        kill_reason = (
+            f"incomplete_10h_coverage; {formatted_reason}"
+            if (verdict == "BREAKER_KILLED" and formatted_reason)
+            else "incomplete_10h_coverage"
+        )
+    else:
+        kill_reason = ""
     evidence_sha256 = _sha256_file(tearsheet_json)
     m_cum_env = _parse_positive_int_env("ALEPH_MCUM_TRIALS", env=env)
     ts_summary = tearsheet.get("summary") or {}

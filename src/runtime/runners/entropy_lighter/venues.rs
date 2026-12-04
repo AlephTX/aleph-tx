@@ -382,9 +382,10 @@ pub(crate) fn build_live_funding_clock(
     })
 }
 
-pub(crate) async fn fetch_live_books<C: Clock>(
+pub(crate) async fn fetch_live_books_with_lighter_url<C: Clock>(
     shm_feed: &mut Option<ShmBookFeed>,
     handles: &LiveHandles,
+    lighter_base_url: &str,
     cfg: &EntropyLighterConfig,
     now_ms: u64,
     clock: &C,
@@ -399,10 +400,28 @@ pub(crate) async fn fetch_live_books<C: Clock>(
         },
         fetch_lighter_book(
             &handles.http,
-            handles.lighter_domain.rest_url(),
+            lighter_base_url,
             cfg.lighter_market_id,
             clock,
         ),
     )?;
     Ok((hl_b, lt_b))
+}
+
+pub(crate) async fn fetch_live_books<C: Clock>(
+    shm_feed: &mut Option<ShmBookFeed>,
+    handles: &LiveHandles,
+    cfg: &EntropyLighterConfig,
+    now_ms: u64,
+    clock: &C,
+) -> Result<(NormalizedLegBook, NormalizedLegBook)> {
+    fetch_live_books_with_lighter_url(
+        shm_feed,
+        handles,
+        handles.lighter_domain.rest_url(),
+        cfg,
+        now_ms,
+        clock,
+    )
+    .await
 }

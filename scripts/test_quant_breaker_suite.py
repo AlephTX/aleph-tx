@@ -564,6 +564,50 @@ class QuantBreakerSuiteTest(unittest.TestCase):
         res_sparse = run_breaker_suite(sparse_quote_payload, thresholds=BreakerThresholds(strict=False))
         self.assertEqual(res_sparse["verdict"], "SURVIVED")
 
+        # 4. Repeating the exact same 10h window dict 6 times (duplicate payload & id) MUST fail closed.
+        repeated_win = {
+            "window_id": "W01",
+            "net_cash_usd": 6.0,
+            "traded_notional_usd": 20_000.0,
+            "duration_hours": 10.0,
+        }
+        rep_payload = {
+            "symbol_nets": base_syms,
+            "traded_notional_usd": 120_000.0,
+            "windows": [dict(repeated_win) for _ in range(6)],
+        }
+        cov_rep = assess_ten_hour_coverage(rep_payload, {}, rep_payload["windows"])
+        self.assertFalse(cov_rep["coverage_sufficient_10h"])
+        self.assertTrue(
+            any(r.startswith("duplicate_window_") for r in cov_rep["incomplete_reasons"]),
+            f"expected duplicate window rejection, got {cov_rep}",
+        )
+        res_rep = run_breaker_suite(rep_payload, thresholds=BreakerThresholds(strict=True))
+        self.assertEqual(res_rep["verdict"], "BREAKER_KILLED")
+
+        # 5. Disjoint declared decision window vs book interval (intersection < 10h) MUST fail closed.
+        disjoint_payload = {
+            "symbol_nets": base_syms,
+            "traded_notional_usd": 20_000.0,
+            "windows": [
+                {
+                    "window_id": "W01",
+                    "net_cash_usd": 6.0,
+                    "declared_start_ms": 0,
+                    "declared_end_ms": 36_000_000,
+                    "first_frame_ms": 100_000_000,
+                    "last_frame_ms": 136_000_000,
+                    "max_gap_ms": 100,
+                }
+            ],
+        }
+        cov_disjoint = assess_ten_hour_coverage(disjoint_payload, {}, disjoint_payload["windows"])
+        self.assertFalse(cov_disjoint["coverage_sufficient_10h"])
+        self.assertTrue(
+            any("interval_intersection_ms=" in r for r in cov_disjoint["incomplete_reasons"]),
+            f"expected intersection failure, got {cov_disjoint}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

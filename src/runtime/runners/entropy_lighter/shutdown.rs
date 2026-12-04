@@ -1,10 +1,11 @@
 //! Unified shutdown/exit cleanup shared by signal, kill-switch, halt, and error paths.
 
 use super::live_exec::{
-    LiveExecCtx, cancel_and_flatten_live, fetch_live_books_for_shutdown, sync_portfolio_ledger,
+    LiveExecCtx, cancel_and_flatten_live, flat_tol_for_step, flatten_residual_positions_live,
+    sync_portfolio_ledger,
 };
 use super::reconcile::{TrackedReservation, settle_shutdown_reservations_from_evidence_with_px};
-use super::venues::{LiveHandles, parse_hl_market_position};
+use super::venues::{LiveHandles, fetch_live_books_with_lighter_url, parse_hl_market_position};
 use super::{FlattenOutcome, ShmBookFeed, can_write_clean_shutdown};
 use crate::exchanges::hyperliquid::{
     CancelAction, CancelByCloidAction, CancelByCloidWire, CancelWire, PerpMarket as HlPerpMarket,
@@ -21,71 +22,69 @@ use rust_decimal::prelude::ToPrimitive;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
-/// Cancel any open Hyperliquid resting orders belonging to this runner/market
-/// (via `cancelByCloid` first, falling back to `cancel` by `oid` when an order
-/// lacks a valid 16-byte `cloid`) and cancel all Lighter orders BEFORE
+fn hl_session_cloid_prefix(session_epoch: u16) -> String {
+    format!("0x{:016x}", u64::from(session_epoch))
+}
+
+fn is_owned_hl_order(
+    cloid: Option<&str>,
+    session_epoch: u16,
+    active_reservations: &HashMap<String, TrackedReservation>,
+) -> bool {
+    let Some(c) = cloid else {
+        return false;
+    };
+    if active_reservations.contains_key(c) {
+        return true;
+    }
+    c.len() == 34 && c.starts_with(&hl_session_cloid_prefix(session_epoch))
+}
+
+/// Cancel only Hyperliquid resting orders belonging to this runner (`active_reservations`
+/// or this `session_epoch`'s 34-char cloid prefix, including locally uncertain orders
+/// not yet visible in a single `openOrders` snapshot) plus all Lighter orders BEFORE
 /// disarming Hyperliquid's dead-man's switch.
 pub(crate) async fn cancel_open_venue_orders_before_disarm(
     handles: &LiveHandles,
     active_reservations: &HashMap<String, TrackedReservation>,
     lighter_trading: &LighterTrading,
+    session_epoch: u16,
 ) -> usize {
     let mut cancel_errors = 0usize;
+    let asset_id = handles.hl_market.asset_id;
+    let mut seen_cloids = BTreeSet::new();
+    let mut cloid_wires = Vec::new();
+    let mut oid_wires = Vec::new();
+
+    for (cid, res) in active_reservations {
+        if res.meta.leg == SequentialLeg::Entropy
+            && seen_cloids.insert(cid.clone())
+            && let Ok(wire) = CancelByCloidWire::new(asset_id, cid)
+        {
+            cloid_wires.push(wire);
+        }
+    }
+
     match handles
         .hl_info
         .open_orders_for_dex(&handles.hl_account, &handles.cfg.hl_dex)
         .await
     {
         Ok(open_orders) => {
-            let asset_id = handles.hl_market.asset_id;
-            let hl_coin = handles.hl_market.asset.name.as_str();
-            let mut cloid_wires = Vec::new();
-            let mut oid_wires = Vec::new();
             for ord in open_orders {
-                let belongs = ord.coin == hl_coin
-                    || ord
-                        .cloid
-                        .as_deref()
-                        .is_some_and(|c| active_reservations.contains_key(c));
-                if !belongs {
+                if !is_owned_hl_order(ord.cloid.as_deref(), session_epoch, active_reservations) {
                     continue;
                 }
                 if let Some(cloid) = ord.cloid.as_deref()
-                    && let Ok(wire) = CancelByCloidWire::new(asset_id, cloid)
+                    && seen_cloids.insert(cloid.to_owned())
                 {
-                    cloid_wires.push(wire);
-                } else {
-                    oid_wires.push(CancelWire {
-                        a: asset_id,
-                        o: ord.oid,
-                    });
-                }
-            }
-            for chunk in cloid_wires.chunks(100) {
-                match CancelByCloidAction::new(chunk.to_vec()) {
-                    Ok(act) => {
-                        if let Err(err) = handles.hl_trading.cancel_by_cloid(&act).await {
-                            tracing::error!(error = %err, "shutdown HL cancelByCloid failed");
-                            cancel_errors += 1;
-                        }
-                    }
-                    Err(err) => {
-                        tracing::error!(error = %err, "failed to build HL CancelByCloidAction");
-                        cancel_errors += 1;
-                    }
-                }
-            }
-            for chunk in oid_wires.chunks(100) {
-                match CancelAction::new(chunk.to_vec()) {
-                    Ok(act) => {
-                        if let Err(err) = handles.hl_trading.cancel_orders(&act).await {
-                            tracing::error!(error = %err, "shutdown HL oid cancel failed");
-                            cancel_errors += 1;
-                        }
-                    }
-                    Err(err) => {
-                        tracing::error!(error = %err, "failed to build HL CancelAction");
-                        cancel_errors += 1;
+                    if let Ok(wire) = CancelByCloidWire::new(asset_id, cloid) {
+                        cloid_wires.push(wire);
+                    } else {
+                        oid_wires.push(CancelWire {
+                            a: asset_id,
+                            o: ord.oid,
+                        });
                     }
                 }
             }
@@ -95,6 +94,34 @@ pub(crate) async fn cancel_open_venue_orders_before_disarm(
             cancel_errors += 1;
         }
     }
+    for chunk in cloid_wires.chunks(100) {
+        match CancelByCloidAction::new(chunk.to_vec()) {
+            Ok(act) => {
+                if let Err(err) = handles.hl_trading.cancel_by_cloid(&act).await {
+                    tracing::error!(error = %err, "shutdown HL cancelByCloid failed");
+                    cancel_errors += 1;
+                }
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "failed to build HL CancelByCloidAction");
+                cancel_errors += 1;
+            }
+        }
+    }
+    for chunk in oid_wires.chunks(100) {
+        match CancelAction::new(chunk.to_vec()) {
+            Ok(act) => {
+                if let Err(err) = handles.hl_trading.cancel_orders(&act).await {
+                    tracing::error!(error = %err, "shutdown HL oid cancel failed");
+                    cancel_errors += 1;
+                }
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "failed to build HL CancelAction");
+                cancel_errors += 1;
+            }
+        }
+    }
     if let Err(err) = lighter_trading.cancel_all().await {
         tracing::error!(error = %err, "failed to cancel all Lighter orders");
         cancel_errors += 1;
@@ -102,6 +129,7 @@ pub(crate) async fn cancel_open_venue_orders_before_disarm(
     cancel_errors
 }
 
+#[cfg(test)]
 pub(crate) fn verify_shutdown_venue_state(
     hl_open_res: Result<usize>,
     lt_open_res: Result<usize>,
@@ -109,7 +137,27 @@ pub(crate) fn verify_shutdown_venue_state(
     lt_pos_res: Result<Decimal>,
     outcome: &mut FlattenOutcome,
 ) -> Option<(Decimal, Decimal)> {
-    let flat_tol = Decimal::new(1, 4);
+    let default_tol = Decimal::new(1, 4);
+    verify_shutdown_venue_state_with_tol(
+        hl_open_res,
+        lt_open_res,
+        hl_pos_res,
+        lt_pos_res,
+        default_tol,
+        default_tol,
+        outcome,
+    )
+}
+
+pub(crate) fn verify_shutdown_venue_state_with_tol(
+    hl_open_res: Result<usize>,
+    lt_open_res: Result<usize>,
+    hl_pos_res: Result<Decimal>,
+    lt_pos_res: Result<Decimal>,
+    hl_tol: Decimal,
+    lt_tol: Decimal,
+    outcome: &mut FlattenOutcome,
+) -> Option<(Decimal, Decimal)> {
     match hl_open_res {
         Ok(n) => outcome.unresolved_venue_open_orders += n,
         Err(err) => {
@@ -126,8 +174,8 @@ pub(crate) fn verify_shutdown_venue_state(
     }
     match (hl_pos_res, lt_pos_res) {
         (Ok(inv_e), Ok(inv_l)) => {
-            if inv_e.abs() > flat_tol
-                || inv_l.abs() > flat_tol
+            if inv_e.abs() > hl_tol
+                || inv_l.abs() > lt_tol
                 || outcome.unresolved_venue_open_orders > 0
             {
                 outcome.residual_non_flat = true;
@@ -148,11 +196,22 @@ pub(crate) fn verify_shutdown_venue_state(
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn verify_and_settle_shutdown_venues(
     ctx: &mut LiveExecCtx<'_>,
     cfg: &EntropyLighterConfig,
     outcome: &mut FlattenOutcome,
     now_ms: u64,
+) -> u64 {
+    verify_and_settle_shutdown_venues_with_epoch(ctx, cfg, outcome, now_ms, 1).await
+}
+
+pub(crate) async fn verify_and_settle_shutdown_venues_with_epoch(
+    ctx: &mut LiveExecCtx<'_>,
+    cfg: &EntropyLighterConfig,
+    outcome: &mut FlattenOutcome,
+    now_ms: u64,
+    session_epoch: u16,
 ) -> u64 {
     let (hl_open_res, lt_open_res) = tokio::join!(
         ctx.handles
@@ -280,17 +339,37 @@ pub(crate) async fn verify_and_settle_shutdown_venues(
         .map(|p| p.position)
         .map_err(|err| anyhow::anyhow!("{err:#}"));
     let verify_ms = ctx.clock.now_unix_ms().max(now_ms);
-    if let Some((inv_e, inv_l)) = verify_shutdown_venue_state(
-        hl_open_res
-            .as_ref()
-            .map(|v| v.len())
-            .map_err(|e| anyhow::anyhow!("{e:#}")),
+    let owned_hl_open = hl_open_res.as_ref().map(|orders| {
+        let mut owned = 0usize;
+        let mut foreign = 0usize;
+        for ord in orders {
+            if is_owned_hl_order(ord.cloid.as_deref(), session_epoch, ctx.active_reservations) {
+                owned += 1;
+            } else {
+                foreign += 1;
+            }
+        }
+        if foreign > 0 {
+            tracing::warn!(
+                foreign,
+                hl_coin = %cfg.hl_coin,
+                "foreign HL open orders observed on shared account during shutdown; leaving untouched"
+            );
+        }
+        owned
+    });
+    let e_tol = flat_tol_for_step(ctx.handles.constraints.entropy_step_size());
+    let l_tol = flat_tol_for_step(ctx.handles.constraints.lighter_step_size());
+    if let Some((inv_e, inv_l)) = verify_shutdown_venue_state_with_tol(
+        owned_hl_open.map_err(|e| anyhow::anyhow!("{e:#}")),
         lt_open_res
             .as_ref()
             .map(|v| v.len())
             .map_err(|e| anyhow::anyhow!("{e:#}")),
         hl_pos_res,
         lt_pos_res,
+        e_tol,
+        l_tol,
         outcome,
     ) {
         let raw_hl_time_ms = dex_state_res.as_ref().ok().map(|s| s.time).unwrap_or(0);
@@ -333,19 +412,32 @@ pub(crate) async fn shutdown_flatten_if_needed(
     portfolio: Option<&(SharedPortfolioGrossLedger, String, f64)>,
     cached_hl_market: &HlPerpMarket,
     now_ms: u64,
+    session_epoch: u16,
 ) -> FlattenOutcome {
-    let flat_tol = Decimal::new(1, 4);
-    let non_flat =
-        ctx.engine.inv_entropy().abs() > flat_tol || ctx.engine.inv_lighter().abs() > flat_tol;
+    let e_tol = flat_tol_for_step(ctx.handles.constraints.entropy_step_size());
+    let l_tol = flat_tol_for_step(ctx.handles.constraints.lighter_step_size());
+    let non_flat = ctx.engine.inv_entropy().abs() > e_tol || ctx.engine.inv_lighter().abs() > l_tol;
     let mut outcome = if non_flat {
-        match fetch_live_books_for_shutdown(shm_feed, ctx.handles, cfg, now_ms, ctx.clock).await {
-            Ok((eb, lb)) => cancel_and_flatten_live(ctx, cfg, &eb, &lb, now_ms).await,
+        match fetch_live_books_with_lighter_url(
+            shm_feed,
+            ctx.handles,
+            ctx.lighter_trading.rest_base_url(),
+            cfg,
+            now_ms,
+            ctx.clock,
+        )
+        .await
+        {
+            Ok((eb, lb)) => {
+                cancel_and_flatten_live(ctx, cfg, &eb, &lb, now_ms, session_epoch).await
+            }
             Err(err) => {
                 tracing::error!(error = %err, "book fetch failed during shutdown/kill-switch flatten");
                 let cancel_errors = cancel_open_venue_orders_before_disarm(
                     ctx.handles,
                     ctx.active_reservations,
                     ctx.lighter_trading,
+                    session_epoch,
                 )
                 .await;
                 FlattenOutcome {
@@ -361,6 +453,7 @@ pub(crate) async fn shutdown_flatten_if_needed(
             ctx.handles,
             ctx.active_reservations,
             ctx.lighter_trading,
+            session_epoch,
         )
         .await;
         FlattenOutcome {
@@ -369,12 +462,60 @@ pub(crate) async fn shutdown_flatten_if_needed(
         }
     };
 
-    let verify_ms = verify_and_settle_shutdown_venues(ctx, cfg, &mut outcome, now_ms).await;
+    let mut verify_ms =
+        verify_and_settle_shutdown_venues_with_epoch(ctx, cfg, &mut outcome, now_ms, session_epoch)
+            .await;
+
+    let post_verify_non_flat =
+        ctx.engine.inv_entropy().abs() > e_tol || ctx.engine.inv_lighter().abs() > l_tol;
+    if outcome.venue_verify_errors == 0
+        && outcome.unresolved_venue_open_orders == 0
+        && ctx.active_reservations.is_empty()
+        && post_verify_non_flat
+    {
+        match fetch_live_books_with_lighter_url(
+            shm_feed,
+            ctx.handles,
+            ctx.lighter_trading.rest_base_url(),
+            cfg,
+            verify_ms,
+            ctx.clock,
+        )
+        .await
+        {
+            Ok((eb, lb)) => {
+                flatten_residual_positions_live(ctx, cfg, &eb, &lb, verify_ms, &mut outcome).await;
+                let prev_residual = outcome.residual_non_flat;
+                outcome.residual_non_flat = false;
+                outcome.unresolved_venue_open_orders = 0;
+                verify_ms = verify_and_settle_shutdown_venues_with_epoch(
+                    ctx,
+                    cfg,
+                    &mut outcome,
+                    verify_ms,
+                    session_epoch,
+                )
+                .await;
+                if prev_residual && outcome.flatten_errors > 0 {
+                    outcome.residual_non_flat = true;
+                }
+            }
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "book fetch failed when flattening newly settled residual exposure on shutdown"
+                );
+                outcome.flatten_errors += 1;
+                outcome.residual_non_flat = true;
+            }
+        }
+    }
 
     if outcome.cancel_errors == 0
         && outcome.flatten_errors == 0
         && outcome.venue_verify_errors == 0
         && outcome.unresolved_venue_open_orders == 0
+        && !outcome.residual_non_flat
         && ctx.active_reservations.is_empty()
     {
         if let Err(err) = ctx.handles.hl_trading.schedule_cancel(None).await {
@@ -408,6 +549,7 @@ pub(crate) async fn finalize_live_shutdown(
         portfolio,
         cached_hl_market,
         ctx.clock.now_unix_ms(),
+        session_epoch,
     )
     .await;
     let remaining_unresolved =
