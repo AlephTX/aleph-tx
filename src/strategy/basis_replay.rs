@@ -487,73 +487,14 @@ pub struct BasisReplayReport {
     pub track02_carry_holds: u64,
     #[serde(default)]
     pub track02_carry_urgent_flattens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding_attribution: Option<funding::FundingTimelineAttribution>,
 }
 
-struct ReplayCashLedger {
-    cash_usd: f64,
-    realized_pnl_usd: f64,
-    fees_usd: f64,
-    traded_notional_usd: f64,
-}
-
-struct LegTouchFill {
-    is_buy: bool,
-    qty: Decimal,
-    exec_px: Decimal,
-    fee_bps: f64,
-    count_traded_notional: bool,
-}
-
-fn fill_leg_at_touch(
-    leg_pos: &mut Decimal,
-    leg_cost_basis: &mut Decimal,
-    ledger: &mut ReplayCashLedger,
-    fill: LegTouchFill,
-) -> Result<()> {
-    let q_f = fill.qty.to_f64().context("qty overflow f64")?;
-    let px_f = fill.exec_px.to_f64().context("price overflow f64")?;
-    let notional = q_f * px_f;
-    let fee = notional * (fill.fee_bps / 10_000.0);
-    ensure!(
-        fee.is_finite() && notional.is_finite(),
-        "non-finite fill math"
-    );
-    ledger.fees_usd += fee;
-    if fill.count_traded_notional {
-        ledger.traded_notional_usd += notional;
-    }
-
-    let signed_delta = if fill.is_buy { fill.qty } else { -fill.qty };
-    let prev = *leg_pos;
-    if prev.is_zero() || (prev > Decimal::ZERO) == fill.is_buy {
-        let next_abs = prev.abs() + fill.qty;
-        if next_abs > Decimal::ZERO {
-            *leg_cost_basis = (prev.abs() * (*leg_cost_basis) + fill.qty * fill.exec_px) / next_abs;
-        }
-        *leg_pos = prev + signed_delta;
-    } else {
-        let close_qty = fill.qty.min(prev.abs());
-        let close_sign = if prev > Decimal::ZERO {
-            Decimal::ONE
-        } else {
-            -Decimal::ONE
-        };
-        let realized = (close_qty * (fill.exec_px - *leg_cost_basis) * close_sign)
-            .to_f64()
-            .context("realized PnL overflow")?;
-        ledger.realized_pnl_usd += realized;
-        *leg_pos = prev + signed_delta;
-        if leg_pos.is_zero() {
-            *leg_cost_basis = Decimal::ZERO;
-        } else if (*leg_pos > Decimal::ZERO) != (prev > Decimal::ZERO) {
-            *leg_cost_basis = fill.exec_px;
-        }
-    }
-
-    let delta_cash = if fill.is_buy { -notional } else { notional };
-    ledger.cash_usd += delta_cash - fee;
-    Ok(())
-}
+#[path = "basis_replay_funding.rs"]
+mod funding;
+pub use funding::FundingTimelineAttribution;
+use funding::{FundingTimelineTracker, LegTouchFill, ReplayCashLedger, fill_leg_at_touch};
 
 fn reducible_qty(inv: Decimal, is_buy: bool) -> Decimal {
     if (is_buy && inv < Decimal::ZERO) || (!is_buy && inv > Decimal::ZERO) {
@@ -3715,6 +3656,7 @@ impl<'a> ReplaySession<'a> {
             track02_hybrid_hedge_plans: self.runner.track02_hybrid_hedge_plans,
             track02_carry_holds: self.runner.track02_carry_holds,
             track02_carry_urgent_flattens: self.runner.track02_carry_urgent_flattens,
+            funding_attribution: None,
         })?;
         Ok((report, portfolio_blocked))
     }
@@ -3763,6 +3705,7 @@ struct FinalizeReportInput<'a> {
     track02_hybrid_hedge_plans: u64,
     track02_carry_holds: u64,
     track02_carry_urgent_flattens: u64,
+    funding_attribution: Option<FundingTimelineAttribution>,
 }
 
 fn build_basis_replay_report(inp: FinalizeReportInput<'_>) -> Result<BasisReplayReport> {
@@ -3885,6 +3828,7 @@ fn build_basis_replay_report(inp: FinalizeReportInput<'_>) -> Result<BasisReplay
         track02_hybrid_hedge_plans: inp.track02_hybrid_hedge_plans,
         track02_carry_holds: inp.track02_carry_holds,
         track02_carry_urgent_flattens: inp.track02_carry_urgent_flattens,
+        funding_attribution: inp.funding_attribution,
     })
 }
 

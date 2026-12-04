@@ -405,6 +405,8 @@ def run_rolling_loop(
     cpu_stat_fn: Callable[[], dict[str, Any]] = collect_cgroup_cpu_stat,
     watchdog_interval_secs: float | None = None,
     notify_fn: Callable[[bytes], bool] = sd_notify,
+    stall_warn_secs: float | None = None,
+    max_intra_window_stall_secs: float | None = None,
 ) -> dict:
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", stream_name):
         raise ValueError(f"invalid stream_name: {stream_name!r}")
@@ -454,6 +456,9 @@ def run_rolling_loop(
         "partial_path": None,
         "last_size": -1,
         "last_progress_mono": time.monotonic(),
+        "max_observed_stall_secs": 0.0,
+        "stall_warned": False,
+        "intra_window_stall_warnings": 0,
     }
 
     def _capture_liveness() -> bool:
@@ -470,10 +475,32 @@ def run_rolling_loop(
             if cur_size > active_state["last_size"]:
                 active_state["last_size"] = cur_size
                 active_state["last_progress_mono"] = now_mono
+                active_state["stall_warned"] = False
                 return True
-            stalled_secs = now_mono - active_state["last_progress_mono"]
+            stalled_secs = max(0.0, now_mono - active_state["last_progress_mono"])
+            if stalled_secs > active_state["max_observed_stall_secs"]:
+                active_state["max_observed_stall_secs"] = stalled_secs
+            if (
+                stall_warn_secs is not None
+                and stall_warn_secs > 0
+                and stalled_secs >= stall_warn_secs
+                and not active_state["stall_warned"]
+            ):
+                active_state["stall_warned"] = True
+                active_state["intra_window_stall_warnings"] += 1
+                print(
+                    f"[rolling:{stream_name}] WARNING: intra-window capture stall {stalled_secs:.1f}s "
+                    f"(warn_threshold={stall_warn_secs:.1f}s)",
+                    flush=True,
+                )
             elapsed_secs = now_mono - started_mono
             if elapsed_secs > (duration_secs + grace_secs) and stalled_secs >= grace_secs:
+                return False
+            if (
+                max_intra_window_stall_secs is not None
+                and max_intra_window_stall_secs > 0
+                and stalled_secs >= max_intra_window_stall_secs
+            ):
                 return False
             return True
 
@@ -520,10 +547,15 @@ def run_rolling_loop(
                 active_state["partial_path"] = partial_path
                 active_state["last_size"] = -1
                 active_state["last_progress_mono"] = active_state["started_mono"]
+                active_state["max_observed_stall_secs"] = 0.0
+                active_state["stall_warned"] = False
+                active_state["intra_window_stall_warnings"] = 0
             rc = active_proc.wait()
             with liveness_lock:
                 active_state["started_mono"] = None
                 active_state["partial_path"] = None
+                max_stall_secs = float(active_state["max_observed_stall_secs"])
+                stall_warnings = int(active_state["intra_window_stall_warnings"])
             active_proc = None
             ended_epoch = time.time()
             post_chronyc = chronyc_fn()
@@ -540,6 +572,8 @@ def run_rolling_loop(
                 "pre_cpu_stat": pre_cpu,
                 "post_cpu_stat": post_cpu,
                 "cpu_stat_delta": compute_cpu_stat_delta(pre_cpu, post_cpu),
+                "max_intra_window_stall_secs": round(max_stall_secs, 3),
+                "intra_window_stall_warnings": stall_warnings,
             }
 
             if rc == 0 and not stop_requested and partial_path.exists():
@@ -662,6 +696,8 @@ def main() -> None:
     parser.add_argument("--remote-dir", default=os.environ.get("ALEPH_PUBLIC_BRONZE_REMOTE", ""))
     parser.add_argument("--evict-below-free-gib", type=float, default=16.0)
     parser.add_argument("--max-windows", type=int, default=0)
+    parser.add_argument("--stall-warn-secs", type=float, default=None)
+    parser.add_argument("--max-intra-window-stall-secs", type=float, default=None)
     args = parser.parse_args(own_argv)
 
     if not capture_args:
@@ -680,6 +716,8 @@ def main() -> None:
         remote_dir=args.remote_dir,
         evict_below_free_gib=args.evict_below_free_gib,
         max_windows=args.max_windows,
+        stall_warn_secs=args.stall_warn_secs,
+        max_intra_window_stall_secs=args.max_intra_window_stall_secs,
     )
 
 

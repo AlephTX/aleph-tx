@@ -406,6 +406,9 @@ impl<'a> same_kernel::SameKernelSession<'a> {
             track02_hybrid_hedge_plans: self.engine.counters.track02_hybrid_hedge_plans,
             track02_carry_holds: self.engine.counters.track02_carry_holds,
             track02_carry_urgent_flattens: self.engine.counters.track02_carry_urgent_flattens,
+            funding_attribution: self
+                .funding_tracker
+                .finalize(self.ledger.realized_pnl_usd - self.ledger.fees_usd),
         })?;
         Ok((rep, port_blocked))
     }

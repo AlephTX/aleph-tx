@@ -37,6 +37,7 @@ pub(super) struct SameKernelSession<'a> {
     pub(super) last_pm: f64,
     pub(super) last_hm: f64,
     pub(super) last_mid_eq_delta_usd: f64,
+    pub(super) funding_tracker: FundingTimelineTracker,
     pub(super) st: SameKernelStats,
 }
 
@@ -125,6 +126,7 @@ impl<'a> SameKernelSession<'a> {
             last_pm: 0.0,
             last_hm: 0.0,
             last_mid_eq_delta_usd: 0.0,
+            funding_tracker: FundingTimelineTracker::new(cfg.track02_extensions),
             st: SameKernelStats::default(),
         })
     }
@@ -286,7 +288,17 @@ impl<'a> SameKernelSession<'a> {
             daily_loss: &self.daily_loss,
         };
         match order.kind {
-            SameKernelOrderKind::Leg1 { .. } => Ok(Some(self.engine.on_leg1_terminal(term_inp)?)),
+            SameKernelOrderKind::Leg1 { is_entry } => {
+                if is_entry && filled > Decimal::ZERO {
+                    let is_primary_long = match order.leg {
+                        SequentialLeg::Entropy => order.is_buy,
+                        SequentialLeg::Lighter => !order.is_buy,
+                    };
+                    self.funding_tracker
+                        .observe_entry_carry(frame.funding_clock, is_primary_long);
+                }
+                Ok(Some(self.engine.on_leg1_terminal(term_inp)?))
+            }
             SameKernelOrderKind::Leg2 { is_entry, is_exit } => {
                 if filled > Decimal::ZERO {
                     if is_entry {
@@ -731,6 +743,14 @@ impl<'a> SameKernelSession<'a> {
         let h_mid_dec = (frame.hedge.bid_px + frame.hedge.ask_px) * Decimal::new(5, 1);
         self.last_pm = pm;
         self.last_hm = hm;
+        self.funding_tracker.on_frame(
+            now_ms,
+            frame.funding_clock,
+            self.inv_primary,
+            self.inv_hedge,
+            pm,
+            hm,
+        );
         self.last_mid_eq_delta_usd = self.ledger.realized_pnl_usd - self.ledger.fees_usd
             + ((p_mid_dec - self.primary_cost) * self.inv_primary)
                 .to_f64()

@@ -425,6 +425,71 @@ out_path.write_bytes(b"window-bytes")
         th.join(timeout=1.0)
         self.assertGreaterEqual(len(beats), 1)
 
+    def test_intra_window_stall_warns_suppresses_watchdog_and_resets_on_growth(self) -> None:
+        timing_path = self.root / "timing.json"
+        fake_bin = self.root / "fake_stalling_capture.py"
+        fake_bin.write_text(
+            f"""#!{sys.executable}
+import json, pathlib, sys, time
+args = sys.argv[1:]
+out_path = pathlib.Path(args[args.index("-output") + 1])
+out_path.write_bytes(b"init")
+time.sleep(0.06)
+out_path.write_bytes(b"init-grow")
+t_grow = time.monotonic()
+time.sleep(0.24)
+t_exit = time.monotonic()
+pathlib.Path({str(timing_path)!r}).write_text(json.dumps({{"t_grow": t_grow, "t_exit": t_exit}}))
+""",
+            encoding="utf-8",
+        )
+        os.chmod(fake_bin, stat.S_IRWXU)
+        out_dir = self.root / "rwa_stall"
+        quar_dir = self.root / "quar_stall"
+        flywheel_py = self.root / "noop_flywheel.py"
+        flywheel_py.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+
+        import time
+
+        events: list[tuple[float, bytes]] = []
+
+        def _rec_notify(msg: bytes) -> bool:
+            events.append((time.monotonic(), msg))
+            return True
+
+        summary = run_rolling_loop(
+            stream_name="rwa",
+            output_dir=out_dir,
+            quarantine_dir=quar_dir,
+            perp_capture_bin=fake_bin,
+            flywheel_script=flywheel_py,
+            capture_args=["-arcus", "AMZN-USD"],
+            window_duration="3600s",
+            collector_region="tokyo",
+            split_role="selection_dev",
+            remote_dir="",
+            max_windows=1,
+            watchdog_interval_secs=0.015,
+            notify_fn=_rec_notify,
+            stall_warn_secs=0.04,
+            max_intra_window_stall_secs=0.09,
+            chronyc_fn=lambda: {"status": "unavailable"},
+            cpu_stat_fn=lambda: {"status": "unavailable"},
+        )
+        self.assertEqual(len(summary["completed_windows"]), 1)
+        health_files = list(out_dir.glob("*.window_health.json"))
+        self.assertEqual(len(health_files), 1)
+        health = json.loads(health_files[0].read_text(encoding="utf-8"))
+        self.assertGreaterEqual(health["intra_window_stall_warnings"], 1)
+        self.assertGreaterEqual(health["max_intra_window_stall_secs"], 0.09)
+        timing = json.loads(timing_path.read_text(encoding="utf-8"))
+        t_grow = float(timing["t_grow"])
+        t_exit = float(timing["t_exit"])
+        beats_after_grow = [ts for ts, msg in events if msg == b"WATCHDOG=1" and t_grow <= ts < t_exit]
+        self.assertGreaterEqual(len(beats_after_grow), 1)
+        suppressed_beats = [ts for ts in beats_after_grow if ts >= t_grow + 0.12]
+        self.assertEqual(suppressed_beats, [], msg=f"t_grow={t_grow}, beats_after_grow={beats_after_grow}")
+
 
 if __name__ == "__main__":
     unittest.main()
