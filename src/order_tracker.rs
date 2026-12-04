@@ -138,20 +138,13 @@ pub struct TrackedOrder {
     pub submission_uncertain: bool,
     rest_terminal: bool,
     position_generation: u64,
+    locally_registered: bool,
 }
 
 impl TrackedOrder {
     #[inline]
     pub fn remaining_size(&self) -> f64 {
         (self.original_size - self.filled_size).max(0.0)
-    }
-
-    #[inline]
-    pub fn pending_exposure(&self) -> f64 {
-        if !self.lifecycle.has_pending_exposure() {
-            return 0.0;
-        }
-        self.side.sign() * self.remaining_size()
     }
 }
 
@@ -616,6 +609,7 @@ impl OrderTracker {
             submission_uncertain: false,
             rest_terminal: false,
             position_generation: state.position_generation,
+            locally_registered: true,
         };
 
         if state.active_orders.contains_key(&client_order_id)
@@ -1110,6 +1104,7 @@ impl OrderTracker {
                     submission_uncertain: false,
                     rest_terminal: false,
                     position_generation: 0,
+                    locally_registered: false,
                 };
                 state
                     .exchange_to_client
@@ -1299,6 +1294,7 @@ impl OrderTracker {
                 submission_uncertain: false,
                 rest_terminal: false,
                 position_generation: 0,
+                locally_registered: false,
             };
             if event.remaining_size > FILL_COMPLETION_EPS {
                 order.lifecycle = OrderLifecycle::PartiallyFilled;

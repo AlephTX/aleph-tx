@@ -10,6 +10,14 @@ use std::sync::atomic::Ordering;
 use tokio::time::Instant;
 
 impl TrackedOrder {
+    #[inline]
+    pub fn pending_exposure(&self) -> f64 {
+        if !self.lifecycle.has_pending_exposure() {
+            return 0.0;
+        }
+        self.side.sign() * self.remaining_size()
+    }
+
     pub(super) fn observed_fill_qty(&self) -> f64 {
         self.fills.iter().map(|(_, qty, _)| qty).sum()
     }
@@ -24,6 +32,24 @@ impl TrackedOrder {
 }
 
 impl OrderTracker {
+    /// Orders registered before local dispatch, including completed orders with a late fill
+    /// that still requires recovery. Private account events alone can describe foreign orders.
+    pub(crate) fn locally_tracked_recovery_cois(&self) -> BTreeSet<i64> {
+        let state = self.state.read();
+        state
+            .active_orders
+            .values()
+            .chain(
+                state
+                    .late_fill_orders
+                    .iter()
+                    .filter_map(|coi| state.completed_orders.get(coi)),
+            )
+            .filter(|order| order.locally_registered)
+            .map(|order| order.client_order_id)
+            .collect()
+    }
+
     pub(crate) fn recovery_cois(&self) -> BTreeSet<i64> {
         let state = self.state.read();
         state

@@ -32,8 +32,8 @@ fn owned_hl_order(ctx: &LiveExecCtx<'_>, coin: &str, cloid: Option<&str>) -> boo
         })
 }
 
-/// Lighter COIs this process owns: reserved legs plus tracker-recorded orders. The tracker
-/// covers an order signed and journaled before its reservation recorded the COI.
+/// Lighter COIs this process owns: reserved legs plus orders registered before local dispatch.
+/// The tracker covers an order signed and journaled before its reservation recorded the COI.
 pub(crate) fn owned_lighter_cois(
     reserved: impl IntoIterator<Item = i64>,
     tracked: BTreeSet<i64>,
@@ -90,7 +90,7 @@ pub(crate) async fn cancel_owned_venue_orders(ctx: &LiveExecCtx<'_>) -> usize {
             .values()
             .filter(|res| res.meta.leg == SequentialLeg::Lighter)
             .filter_map(|res| res.meta.lighter_coi),
-        ctx.handles.lighter_tracker.recovery_cois(),
+        ctx.handles.lighter_tracker.locally_tracked_recovery_cois(),
     );
     match ctx.lighter_trading.get_active_orders().await {
         Ok(orders) => {

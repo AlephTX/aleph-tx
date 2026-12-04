@@ -557,11 +557,31 @@ async fn same_market_foreign_inventory_survives_verified_owned_partial_fill_flat
     run_compound_shutdown_scenario(false, false).await;
 }
 
-#[test]
-fn shutdown_cancel_set_includes_tracked_cois_signed_before_reservation() {
+#[tokio::test(start_paused = true)]
+async fn shutdown_cancel_set_includes_locally_tracked_cois_signed_before_reservation() {
     use crate::order_tracker::OrderSide;
+    use crate::types::{OrderCreatedV2Params, ShmPrivateEventV2};
     let tracker = OrderTracker::new();
     assert!(tracker.start_tracking_order(7_001, OrderSide::Buy, 100.0, 0.5, false));
-    let owned = super::shutdown::owned_lighter_cois([7_002, 0], tracker.recovery_cois());
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    tracker
+        .apply_event(&ShmPrivateEventV2::order_created_with(
+            OrderCreatedV2Params {
+                sequence: 0,
+                exchange_id: 2,
+                symbol_id: 1,
+                exchange_order_id: 90_001,
+                client_order_id: 9_001,
+                order_index: 90_001,
+                price: 100.0,
+                size: 0.5,
+                is_ask: false,
+                timestamp_ns: 0,
+            },
+        ))
+        .unwrap();
+    assert!(tracker.recovery_cois().contains(&9_001));
+    let owned =
+        super::shutdown::owned_lighter_cois([7_002, 0], tracker.locally_tracked_recovery_cois());
     assert_eq!(owned.into_iter().collect::<Vec<_>>(), vec![7_001, 7_002]);
 }
