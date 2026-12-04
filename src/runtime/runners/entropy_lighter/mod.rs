@@ -15,6 +15,8 @@ mod shutdown;
 #[cfg(test)]
 mod tests;
 mod venues;
+#[cfg(test)]
+mod wire_parity_tests;
 
 use crate::shm_book::{GenericShmBookFeed, ShmPairFeedConfig};
 use crate::strategy::basis_core::NormalizedLegBook;

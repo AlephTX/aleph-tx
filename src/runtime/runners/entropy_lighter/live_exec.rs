@@ -20,7 +20,8 @@ use crate::execution::types::JournalNs;
 use crate::order_budget::{SharedPortfolioGrossLedger, looks_like_rate_limit_error};
 use crate::runtime::live_dispatch::{
     RelativeMonotonicClock, TypestateDraftParams, build_and_reserve_intent, decimal_to_price_ticks,
-    decimal_to_size_lots, dispatch_journaled_with_transport_outcome_async, sanitize_slippage_bps,
+    decimal_to_size_lots, dispatch_journaled_with_transport_outcome_async, price_ticks_to_decimal,
+    sanitize_slippage_bps, size_lots_to_decimal,
 };
 use crate::runtime::live_gateway::LiveVenueGateway;
 use crate::strategy::basis_core::NormalizedLegBook;
@@ -344,6 +345,74 @@ pub(crate) fn init_verified_portfolio_slot(
     Ok(())
 }
 
+struct QuantizedLiveLeg {
+    market_id: u32,
+    tick_size: Decimal,
+    lot_size: Decimal,
+    price_ticks: aleph_domain::PriceTicks,
+    lots: aleph_domain::SizeLots,
+    norm_px: Decimal,
+    norm_qty: Decimal,
+    hl_order: Option<PerpOrder>,
+}
+
+fn quantize_live_leg_order(
+    ctx: &LiveExecCtx<'_>,
+    order_req: &LiveLegOrder<'_>,
+) -> Result<QuantizedLiveLeg> {
+    match order_req.leg {
+        SequentialLeg::Entropy => {
+            let hl_tif = match order_req.time_in_force {
+                OmsTimeInForce::Alo => HlTif::Alo,
+                OmsTimeInForce::Ioc | OmsTimeInForce::Gtt | OmsTimeInForce::Fok => HlTif::Ioc,
+            };
+            let hl_order = ctx.handles.hl_market.asset.normalize_order(PerpOrder {
+                is_buy: order_req.is_buy,
+                limit_price: order_req.limit_price,
+                size: order_req.qty,
+                reduce_only: order_req.reduce_only,
+                time_in_force: hl_tif,
+                client_order_id: Some(order_req.client_id.to_owned()),
+            })?;
+            let tick_size = Decimal::new(1, 6);
+            let lot_size = ctx.handles.constraints.entropy_step_size();
+            let price_ticks =
+                decimal_to_price_ticks(hl_order.limit_price, tick_size, !order_req.is_buy)?;
+            let lots = decimal_to_size_lots(hl_order.size, lot_size)?;
+            Ok(QuantizedLiveLeg {
+                market_id: ctx.handles.hl_market.asset_id,
+                tick_size,
+                lot_size,
+                price_ticks,
+                lots,
+                norm_px: hl_order.limit_price,
+                norm_qty: hl_order.size,
+                hl_order: Some(hl_order),
+            })
+        }
+        SequentialLeg::Lighter => {
+            let market_id = u32::try_from(ctx.handles.cfg.lighter_market_id)?;
+            let tick_size = ctx.handles.constraints.lighter_tick_size();
+            let lot_size = ctx.handles.constraints.lighter_step_size();
+            let price_ticks =
+                decimal_to_price_ticks(order_req.limit_price, tick_size, !order_req.is_buy)?;
+            let lots = decimal_to_size_lots(order_req.qty, lot_size)?;
+            let norm_px = price_ticks_to_decimal(price_ticks, tick_size)?;
+            let norm_qty = size_lots_to_decimal(lots, lot_size)?;
+            Ok(QuantizedLiveLeg {
+                market_id,
+                tick_size,
+                lot_size,
+                price_ticks,
+                lots,
+                norm_px,
+                norm_qty,
+                hl_order: None,
+            })
+        }
+    }
+}
+
 pub(crate) async fn execute_live_leg(
     ctx: &mut LiveExecCtx<'_>,
     order_req: &LiveLegOrder<'_>,
@@ -354,20 +423,7 @@ pub(crate) async fn execute_live_leg(
     trace.set_strategy_decision(now_mono);
     trace.set_risk_admitted(now_mono);
 
-    let (market_id, tick_size, lot_size) = match order_req.leg {
-        SequentialLeg::Entropy => (
-            ctx.handles.hl_market.asset_id,
-            Decimal::new(1, 6),
-            ctx.handles.constraints.entropy_step_size(),
-        ),
-        SequentialLeg::Lighter => (
-            u32::try_from(ctx.handles.cfg.lighter_market_id)?,
-            ctx.handles.constraints.lighter_tick_size(),
-            ctx.handles.constraints.lighter_step_size(),
-        ),
-    };
-    let price_ticks = decimal_to_price_ticks(order_req.limit_price, tick_size, order_req.is_buy)?;
-    let lots = decimal_to_size_lots(order_req.qty, lot_size)?;
+    let quantized = quantize_live_leg_order(ctx, order_req)?;
     let slippage_bps = sanitize_slippage_bps(ctx.engine.config().slippage_bps);
     let cur_exp = ctx
         .engine
@@ -376,14 +432,14 @@ pub(crate) async fn execute_live_leg(
         .max(ctx.engine.inv_lighter().abs())
         .to_f64()
         .unwrap_or(0.0)
-        * order_req.limit_price.to_f64().unwrap_or(0.0);
+        * quantized.norm_px.to_f64().unwrap_or(0.0);
     let add_exp =
-        order_req.qty.to_f64().unwrap_or(0.0) * order_req.limit_price.to_f64().unwrap_or(0.0);
+        quantized.norm_qty.to_f64().unwrap_or(0.0) * quantized.norm_px.to_f64().unwrap_or(0.0);
     let reserved = build_and_reserve_intent(
         TypestateDraftParams {
             client_id: order_req.client_id.to_owned(),
             venue_id: order_req.leg.venue_id(),
-            market_id: aleph_domain::VenueMarketId(market_id),
+            market_id: aleph_domain::VenueMarketId(quantized.market_id),
             side: if order_req.is_buy {
                 OmsSide::Buy
             } else {
@@ -391,10 +447,10 @@ pub(crate) async fn execute_live_leg(
             },
             time_in_force: order_req.time_in_force,
             reduce_only: order_req.reduce_only,
-            price_ticks,
-            lots,
-            tick_size,
-            lot_size,
+            price_ticks: quantized.price_ticks,
+            lots: quantized.lots,
+            tick_size: quantized.tick_size,
+            lot_size: quantized.lot_size,
             slippage_bps,
             intent_kind: order_req.intent_kind,
             projected_exposure_usd: cur_exp + add_exp,
@@ -440,10 +496,22 @@ pub(crate) async fn execute_live_leg(
         async {
             let res = match order_req.leg {
                 SequentialLeg::Entropy => {
-                    execute_entropy_leg(ctx, order_req, &mut exec_trace).await
+                    let hl_order = quantized
+                        .hl_order
+                        .clone()
+                        .context("missing pre-normalized Hyperliquid order")
+                        .map_err(LegDispatchError::PreSubmit)?;
+                    execute_entropy_leg(ctx, order_req, hl_order, &mut exec_trace).await
                 }
                 SequentialLeg::Lighter => {
-                    execute_lighter_leg(ctx, order_req, &mut exec_trace).await
+                    execute_lighter_leg(
+                        ctx,
+                        order_req,
+                        quantized.norm_qty,
+                        quantized.norm_px,
+                        &mut exec_trace,
+                    )
+                    .await
                 }
             };
             res.map(|val| (val, exec_trace))
@@ -478,29 +546,17 @@ pub(crate) async fn execute_live_leg(
 async fn execute_entropy_leg(
     ctx: &mut LiveExecCtx<'_>,
     order_req: &LiveLegOrder<'_>,
+    order: PerpOrder,
     trace: &mut LatencyTrace,
 ) -> std::result::Result<(Decimal, Decimal, Option<String>, String), LegDispatchError> {
-    let hl_tif = match order_req.time_in_force {
-        OmsTimeInForce::Alo => HlTif::Alo,
-        OmsTimeInForce::Ioc | OmsTimeInForce::Gtt | OmsTimeInForce::Fok => HlTif::Ioc,
-    };
-    let (order, prepared) = async {
-        let order = ctx.handles.hl_market.asset.normalize_order(PerpOrder {
-            is_buy: order_req.is_buy,
-            limit_price: order_req.limit_price,
-            size: order_req.qty,
-            reduce_only: order_req.reduce_only,
-            time_in_force: hl_tif,
-            client_order_id: Some(order_req.client_id.to_owned()),
-        })?;
+    let prepared = async {
         let wire = OrderWire::new(
             ctx.handles.hl_market.asset_id,
             &ctx.handles.hl_market.asset,
             &order,
         )?;
         let action = OrderAction::new(vec![wire])?;
-        let prepared = ctx.handles.hl_trading.prepare_orders(&action, None).await?;
-        anyhow::Ok((order, prepared))
+        ctx.handles.hl_trading.prepare_orders(&action, None).await
     }
     .await
     .map_err(LegDispatchError::PreSubmit)?;
@@ -539,6 +595,8 @@ async fn execute_entropy_leg(
 async fn execute_lighter_leg(
     ctx: &mut LiveExecCtx<'_>,
     order_req: &LiveLegOrder<'_>,
+    norm_qty: Decimal,
+    norm_px: Decimal,
     trace: &mut LatencyTrace,
 ) -> std::result::Result<(Decimal, Decimal, Option<String>, String), LegDispatchError> {
     let before_ev = ctx
@@ -551,13 +609,11 @@ async fn execute_lighter_leg(
     } else {
         LighterSide::Sell
     };
-    let qty_f = order_req
-        .qty
+    let qty_f = norm_qty
         .to_f64()
         .context("Lighter qty overflow")
         .map_err(LegDispatchError::PreSubmit)?;
-    let px_f = order_req
-        .limit_price
+    let px_f = norm_px
         .to_f64()
         .context("Lighter price overflow")
         .map_err(LegDispatchError::PreSubmit)?;
@@ -629,11 +685,11 @@ async fn execute_lighter_leg(
                 res.client_order_index,
                 order_req.is_buy,
                 before_ev.position,
-                order_req.qty,
+                norm_qty,
                 passive_budget,
             )
             .await
-            .map_err(|e| lt_err(e, coi, order_req.qty, order_req.limit_price))?;
+            .map_err(|e| lt_err(e, coi, norm_qty, norm_px))?;
             ctx.watermark_guard.advance_lighter(
                 confirmed
                     .fill_watermark
@@ -649,7 +705,7 @@ async fn execute_lighter_leg(
                     journal_ns: JournalNs(ctx.clock.now_unix_ns()),
                     positions: Some(ctx.engine.position_audit()),
                 })
-                .map_err(|e| lt_err(e, coi, order_req.qty, order_req.limit_price))?;
+                .map_err(|e| lt_err(e, coi, norm_qty, norm_px))?;
             Ok((
                 confirmed.filled_qty,
                 confirmed.avg_fill_px.unwrap_or(Decimal::ZERO),
@@ -667,10 +723,8 @@ async fn execute_lighter_leg(
                     Some(60_000),
                 );
             }
-            let norm_qty =
-                Decimal::from_f64_retain(identity.normalized_size).unwrap_or(order_req.qty);
-            let norm_px = Decimal::from_f64_retain(identity.normalized_price)
-                .unwrap_or(order_req.limit_price);
+            let norm_qty = Decimal::from_f64_retain(identity.normalized_size).unwrap_or(norm_qty);
+            let norm_px = Decimal::from_f64_retain(identity.normalized_price).unwrap_or(norm_px);
             Err(lt_err(
                 err,
                 Some(identity.client_order_index),

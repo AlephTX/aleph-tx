@@ -5830,28 +5830,38 @@ impl Replay<'_> {
             leg_oracles.filter(|oracles| oracles.iter().any(|oracle| !oracle.is_missing_capture()));
         let admitted_session = self.observe_rwa_frame(now, reference, equity_session, leg_oracles);
         self.observe_kalman_basis(now, reference, admitted_session, leg_oracles);
-        if self.quant_alpha_v2.is_some() {
+        if self.quant_alpha_v2.is_some()
+            && self.feed_online
+            && let Some(books) = self.pair_books(now)
+        {
             let i = self.maker();
-            let mb = &self.books.as_ref().expect("set_books")[i];
-            let hb = &self.books.as_ref().expect("set_books")[1 - i];
-            let (bid, ask) = (
-                mb.bids[0].price.to_f64().unwrap_or(0.0),
-                mb.asks[0].price.to_f64().unwrap_or(0.0),
-            );
-            let (bsz, asz) = (
-                mb.bids[0].contracts.to_f64().unwrap_or(0.0),
-                mb.asks[0].contracts.to_f64().unwrap_or(0.0),
-            );
-            let sec_mid = hb.mid().to_f64().filter(|v| *v > 0.0);
-            let h_b = hb.bids[0].contracts.to_f64().unwrap_or(0.0);
-            let h_a = hb.asks[0].contracts.to_f64().unwrap_or(0.0);
-            let flow_tox = if h_b + h_a > 0.0 {
-                ((h_b - h_a).abs() / (h_b + h_a)).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            if let Some(gate) = &mut self.quant_alpha_v2 {
-                gate.observe(bid, ask, bsz, asz, sec_mid, flow_tox);
+            let mb = books[i];
+            let hb = books[1 - i];
+            if let (Some(mb_bid), Some(mb_ask), Some(hb_bid), Some(hb_ask)) = (
+                mb.bids.first(),
+                mb.asks.first(),
+                hb.bids.first(),
+                hb.asks.first(),
+            ) {
+                let (bid, ask) = (
+                    mb_bid.price.to_f64().unwrap_or(0.0),
+                    mb_ask.price.to_f64().unwrap_or(0.0),
+                );
+                let (bsz, asz) = (
+                    mb_bid.contracts.to_f64().unwrap_or(0.0),
+                    mb_ask.contracts.to_f64().unwrap_or(0.0),
+                );
+                let sec_mid = hb.mid().to_f64().filter(|v| *v > 0.0);
+                let h_b = hb_bid.contracts.to_f64().unwrap_or(0.0);
+                let h_a = hb_ask.contracts.to_f64().unwrap_or(0.0);
+                let flow_tox = if h_b + h_a > 0.0 {
+                    ((h_b - h_a).abs() / (h_b + h_a)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if let Some(gate) = &mut self.quant_alpha_v2 {
+                    gate.observe(bid, ask, bsz, asz, sec_mid, flow_tox);
+                }
             }
         }
         Ok(self.classify_persistence_book(now))
@@ -6425,6 +6435,10 @@ mod tests {
 
     mod entry_guards_tests {
         include!("maker_first/entry_guards_tests.rs");
+    }
+
+    mod placeholder_frame_tests {
+        include!("maker_first/placeholder_frame_tests.rs");
     }
 
     fn config() -> MakerFirstConfig {
