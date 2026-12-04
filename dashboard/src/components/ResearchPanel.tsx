@@ -503,9 +503,9 @@ export function ResearchPanel() {
               <div className="num text-right text-text">
                 {s.totalTradedNotionalUsd === null ? DASH : compactUsd(s.totalTradedNotionalUsd)}
               </div>
-              <div className="text-muted">通过 / 熔断</div>
+              <div className="text-muted">通过 / 熔断 / 拒收或未完</div>
               <div className="num text-right text-text">
-                {s.passCount} / {s.failOrKillCount}（共 {s.runCount} 条）
+                {s.passCount} / {s.failOrKillCount} / {s.rejectedOrIncompleteCount}（共 {s.runCount} 条）
               </div>
               <div className="text-muted">领先策略臂</div>
               <div className="truncate text-right font-mono text-text" title={s.bestArm ?? DASH}>

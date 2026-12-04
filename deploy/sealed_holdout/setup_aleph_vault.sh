@@ -36,7 +36,20 @@ chown -R "${VAULT_USER}:${VAULT_USER}" "${STATE_DIR}"
 chmod 0700 "${STATE_DIR}" "${RUNS_DIR}"
 
 install -d -o root -g root -m 0755 /etc/aleph-tx "${PREREG_DIR}" /usr/local/libexec /usr/local/bin
-install -o root -g root -m 0755 "${REPO_DIR}/scripts/aleph_sealed_eval_gateway.py" "${GATEWAY_LIBEXEC}"
+GATEWAY_SRC=""
+for candidate in \
+  "${REPO_DIR}/scripts/aleph_sealed_eval_gateway.py" \
+  "${REPO_DIR}/current/scripts/aleph_sealed_eval_gateway.py"; do
+  if [[ -f "${candidate}" ]]; then
+    GATEWAY_SRC="${candidate}"
+    break
+  fi
+done
+if [[ -z "${GATEWAY_SRC}" ]]; then
+  echo "Missing aleph_sealed_eval_gateway.py under ${REPO_DIR}/scripts or ${REPO_DIR}/current/scripts" >&2
+  exit 1
+fi
+install -o root -g root -m 0755 "${GATEWAY_SRC}" "${GATEWAY_LIBEXEC}"
 
 cat > "${GATEWAY_WRAPPER}" <<'EOF'
 #!/usr/bin/env bash

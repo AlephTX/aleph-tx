@@ -86,6 +86,7 @@ export interface TrackIsolationSummary {
   runCount: number
   passCount: number
   failOrKillCount: number
+  rejectedOrIncompleteCount: number
   totalPnlUsd: number | null
   totalTradedNotionalUsd: number | null
   bestArm: string | null
@@ -138,7 +139,8 @@ export function verdictTone(verdict: string): BadgeTone {
     upper === 'REJECT' ||
     upper === 'BREAKER_KILLED' ||
     upper === 'DEAD' ||
-    upper === 'REJECTED_INCOMPLETE_COVERAGE'
+    upper === 'REJECTED_INCOMPLETE_COVERAGE' ||
+    upper.startsWith('REJECTED_')
   ) {
     return 'bad'
   }
@@ -146,11 +148,38 @@ export function verdictTone(verdict: string): BadgeTone {
     upper === 'WARN' ||
     upper === 'HOLD' ||
     upper === 'NOT_EVALUATED' ||
+    upper === 'NOT_EVALUATED_BY_GATEWAY' ||
+    upper === 'INCOMPLETE_DIAGNOSTIC' ||
     upper === 'SUB_10H_DIAGNOSTIC_WINDOW'
   ) {
     return 'warn'
   }
   return 'idle'
+}
+
+function verdictSeverityRank(verdict: string): number {
+  const v = verdict.trim().toUpperCase()
+  if (v === 'KILL' || v === 'FAIL' || v === 'REJECT' || v === 'BREAKER_KILLED' || v === 'DEAD') {
+    return 3
+  }
+  if (v === 'REJECTED_INCOMPLETE_COVERAGE' || v.startsWith('REJECTED_')) {
+    return 2
+  }
+  if (
+    v === 'INCOMPLETE_DIAGNOSTIC' ||
+    v === 'SUB_10H_DIAGNOSTIC_WINDOW' ||
+    v === 'NOT_EVALUATED' ||
+    v === 'NOT_EVALUATED_BY_GATEWAY' ||
+    v === 'WARN' ||
+    v === 'HOLD' ||
+    v === 'UNKNOWN'
+  ) {
+    return 1
+  }
+  if (v === 'PASS' || v === 'PROMOTE' || v === 'OK' || v === 'SURVIVED') {
+    return 0
+  }
+  return 1
 }
 
 function parseBreaker(raw: unknown): BreakerSummary {
@@ -616,6 +645,7 @@ export function summarizeTrackIsolation(
     const first = list[0]!
     let passCount = 0
     let failOrKillCount = 0
+    let rejectedOrIncompleteCount = 0
     let pnlSum = 0
     let hasPnl = false
     let ntlSum = 0
@@ -625,12 +655,26 @@ export function summarizeTrackIsolation(
     let worstVerdict = 'PASS'
 
     for (const r of list) {
-      const v = r.breaker.verdict.toUpperCase()
-      if (v === 'PASS' || v === 'PROMOTE' || v === 'SURVIVED') passCount += 1
-      else if (v === 'KILL' || v === 'FAIL' || v === 'REJECT' || v === 'BREAKER_KILLED') {
+      const v = r.breaker.verdict.trim().toUpperCase()
+      if (v === 'PASS' || v === 'PROMOTE' || v === 'OK' || v === 'SURVIVED') passCount += 1
+      else if (
+        v === 'KILL' ||
+        v === 'FAIL' ||
+        v === 'REJECT' ||
+        v === 'BREAKER_KILLED' ||
+        v === 'DEAD'
+      ) {
         failOrKillCount += 1
+      } else {
+        rejectedOrIncompleteCount += 1
+      }
+      if (verdictSeverityRank(v) > verdictSeverityRank(worstVerdict)) {
         worstVerdict = v
-      } else if (worstVerdict === 'PASS') {
+      } else if (
+        verdictSeverityRank(v) === verdictSeverityRank(worstVerdict) &&
+        worstVerdict === 'PASS' &&
+        v !== 'PASS'
+      ) {
         worstVerdict = v
       }
 
@@ -655,6 +699,7 @@ export function summarizeTrackIsolation(
       runCount: list.length,
       passCount,
       failOrKillCount,
+      rejectedOrIncompleteCount,
       totalPnlUsd: hasPnl ? pnlSum : null,
       totalTradedNotionalUsd: hasNtl ? ntlSum : null,
       bestArm,

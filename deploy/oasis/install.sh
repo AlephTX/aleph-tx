@@ -62,7 +62,7 @@ run_priv install -m 0644 examples/{crypto_funding_paper,equity_basis_paper}.json
 run_priv install -m 0644 deploy/oasis/{monitor,telemetry_store,alerts,sync_monitor_env}.py "$dest/"
 run_priv install -m 0755 deploy/oasis/rollback.sh "$dest/rollback.sh"
 run_priv install -m 0755 \
-  scripts/{capture_timing,archive_public_capture,inventory_public_sources,quant_lakehouse,flywheel_sync,live_attribution,perp_rolling_runner,run_oos_validation_gate,ant_rth_replay,rth_ant_prereg_tool,onboard_exchange_env,verify_venue_readiness}.py \
+  scripts/{capture_timing,archive_public_capture,inventory_public_sources,quant_lakehouse,flywheel_sync,live_attribution,perp_rolling_runner,run_oos_validation_gate,ant_rth_replay,rth_ant_prereg_tool,onboard_exchange_env,verify_venue_readiness,aleph_sealed_eval_gateway,dead_hypothesis_gate}.py \
   "$dest/scripts/"
 run_priv install -m 0644 deploy/oasis/*.service deploy/oasis/*.timer "$dest/systemd/"
 run_priv cp -R --no-preserve=ownership dashboard/dist/. "$dest/dashboard/"
@@ -87,6 +87,7 @@ fi
 # Check the staged Python entry points with imports limited to the release and standard library.
 "$python_bin" -E -S -B "$dest/scripts/perp_rolling_runner.py" --help >/dev/null
 "$python_bin" -E -S -B "$dest/scripts/flywheel_sync.py" ship-public --help >/dev/null
+"$python_bin" -E -S -B "$dest/scripts/aleph_sealed_eval_gateway.py" --help >/dev/null
 
 # A dry replay checks the deployed executable and native loader before switching releases.
 LD_LIBRARY_PATH="$dest/lib" "$dest/bin/cross_venue" perp-replay "$dest/examples/crypto_funding_paper.json" >/dev/null

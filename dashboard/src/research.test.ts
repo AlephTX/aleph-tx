@@ -319,4 +319,41 @@ describe('research TearSheet & Breaker strict parser', () => {
     const pairedRuns = summarizeTrackIsolation(parseResearchPayload([mfA, tsA, mfB, tsB]))
     expect(pairedRuns[0]!.runCount).toBe(2)
   })
+
+  it('tracks rejected/incomplete coverage verdicts separately and escalates severity cleanly', () => {
+    const mk = (arm: string, verdict: string) => ({
+      schema: 'alephtx_quant_research_run_v1',
+      strategy_family: `cov_${arm}`,
+      track: 'track02',
+      arm,
+      breaker_verdict: verdict,
+      evidence_sha256: `sha_${arm}_${verdict}`,
+      summary: {
+        window_count: 1,
+        total_pnl_usd: 1.5,
+        total_traded_notional_usd: 10000,
+      },
+    })
+    const parsed = parseResearchPayload([
+      mk('a_warn', 'WARN'),
+      mk('b_incomplete', 'INCOMPLETE_DIAGNOSTIC'),
+      mk('c_rej', 'REJECTED_INCOMPLETE_COVERAGE'),
+      mk('d_ok', 'SURVIVED'),
+    ])
+    const s = summarizeTrackIsolation(parsed)[0]!
+    expect(s.runCount).toBe(4)
+    expect(s.passCount).toBe(1)
+    expect(s.failOrKillCount).toBe(0)
+    expect(s.rejectedOrIncompleteCount).toBe(3)
+    expect(s.worstBreakerVerdict).toBe('REJECTED_INCOMPLETE_COVERAGE')
+    expect(verdictTone(s.worstBreakerVerdict)).toBe('bad')
+    expect(verdictTone('INCOMPLETE_DIAGNOSTIC')).toBe('warn')
+
+    const withKill = summarizeTrackIsolation(
+      parseResearchPayload([mk('c_rej', 'REJECTED_INCOMPLETE_COVERAGE'), mk('e_kill', 'BREAKER_KILLED')]),
+    )[0]!
+    expect(withKill.failOrKillCount).toBe(1)
+    expect(withKill.rejectedOrIncompleteCount).toBe(1)
+    expect(withKill.worstBreakerVerdict).toBe('BREAKER_KILLED')
+  })
 })

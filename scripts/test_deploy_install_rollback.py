@@ -85,8 +85,13 @@ class DeployInstallRollbackTest(unittest.TestCase):
             "rth_ant_prereg_tool",
             "onboard_exchange_env",
             "verify_venue_readiness",
+            "dead_hypothesis_gate",
         ):
             _make_exe(repo / "scripts" / f"{s}.py", f"#!{sys.executable}\nprint('ok')\n")
+        shutil.copy2(
+            REPO_ROOT / "scripts" / "aleph_sealed_eval_gateway.py",
+            repo / "scripts" / "aleph_sealed_eval_gateway.py",
+        )
 
         opt_root = tmp_root / "opt" / "aleph-tx"
         etc_dir = tmp_root / "etc" / "aleph-tx"
@@ -369,6 +374,37 @@ else:
             )
             self.assertEqual(rb_explicit_ok.returncode, 0, msg=rb_explicit_ok.stderr)
             self.assertIn(f"target={good_dir}", rb_explicit_ok.stdout)
+
+    def test_fresh_install_packages_sealed_gateway_and_passes_stdlib_smoke(self) -> None:
+        with exec_safe_tempdir() as tmp:
+            p = self._prepare_fixture(Path(tmp))
+            mode_file = Path(tmp) / "mode.txt"
+            mode_file.write_text("ok", encoding="utf-8")
+            env = self._base_env(p, mode_file)
+            proc = subprocess.run(
+                [
+                    "bash",
+                    str(p["repo"] / "deploy" / "oasis" / "install.sh"),
+                    "20261204-ffffffffffff",
+                    "f" * 64,
+                    "a" * 12,
+                ],
+                cwd=str(p["repo"]),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            gw_installed = p["opt_root"] / "current" / "scripts" / "aleph_sealed_eval_gateway.py"
+            self.assertTrue(gw_installed.is_file())
+            self.assertTrue(
+                (p["opt_root"] / "current" / "scripts" / "dead_hypothesis_gate.py").is_file()
+            )
+            setup_sh = (REPO_ROOT / "deploy" / "sealed_holdout" / "setup_aleph_vault.sh").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("current/scripts/aleph_sealed_eval_gateway.py", setup_sh)
 
 
 if __name__ == "__main__":
