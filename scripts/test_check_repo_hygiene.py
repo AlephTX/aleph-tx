@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -76,6 +77,48 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertIn("src/big.rs", joined)
             self.assertIn("src/new_huge.rs", joined)
             self.assertIn("crates/aleph-foo/src/lib.rs", joined)
+
+    def test_git_ratchet_covers_new_rust_files_outside_src_and_crates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_base_repo(root, max_new_file_lines=5)
+            subprocess.run(["git", "init", "--quiet", str(root)], check=True)
+            (root / ".gitignore").write_text("target/\n.agent-state/\n", encoding="utf-8")
+            for rel in ("tests/future.rs", "examples/future.rs", "target/generated.rs", ".agent-state/local.rs"):
+                path = root / rel
+                path.parent.mkdir()
+                path.write_text("fn a() {}\n" * 6, encoding="utf-8")
+
+            violations = run_hygiene_checks(root)
+
+            self.assertEqual(len(violations), 2)
+            self.assertIn("examples/future.rs: 6 LOC exceeds", violations[0])
+            self.assertIn("tests/future.rs: 6 LOC exceeds", violations[1])
+
+    def test_git_index_rejects_local_handoff_and_agent_state_without_reading_contents(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_base_repo(root)
+            subprocess.run(["git", "init", "--quiet", str(root)], check=True)
+            (root / ".gitignore").write_text("AGENT_HANDOFF.md\n.agent-state/\n", encoding="utf-8")
+            forbidden_paths = ("AGENT_HANDOFF.md", ".agent-state/local.rs", "docs/.agent-state/archive.md")
+            for rel in forbidden_paths:
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("synthetic local-only content\n", encoding="utf-8")
+
+            self.assertEqual(run_hygiene_checks(root), [])
+
+            subprocess.run(["git", "-C", str(root), "add", "-f", "--", *forbidden_paths], check=True)
+            # The index still holds the entries when the files disappear from the worktree.
+            for rel in forbidden_paths:
+                (root / rel).unlink()
+
+            violations = run_hygiene_checks(root)
+            self.assertEqual(len(violations), len(forbidden_paths))
+            for rel in forbidden_paths:
+                self.assertIn(f"local-only path in Git index: {rel!r}", violations)
+            self.assertNotIn("synthetic local-only content", "\n".join(violations))
 
     def test_ratchet_enforces_deleted_and_shrunk_grandfathered_entries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

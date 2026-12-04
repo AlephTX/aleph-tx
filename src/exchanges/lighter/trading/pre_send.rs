@@ -64,6 +64,18 @@ impl LighterTrading {
     where
         F: FnOnce(&SignedOrderIdentity) -> Result<()>,
     {
+        self.place_order_with_trace(params, on_signed, None).await
+    }
+
+    pub(crate) async fn place_order_with_trace<F>(
+        &self,
+        params: OrderParams,
+        on_signed: F,
+        mut trace: Option<&mut LatencyTrace>,
+    ) -> std::result::Result<OrderResult, PlaceOrderPreSendError>
+    where
+        F: FnOnce(&SignedOrderIdentity) -> Result<()>,
+    {
         let params = self
             .normalize_order(params)
             .map_err(PlaceOrderPreSendError::PreSubmit)?;
@@ -75,6 +87,9 @@ impl LighterTrading {
             .sign_order_on_lane(lane, &params)
             .await
             .map_err(PlaceOrderPreSendError::PreSubmit)?;
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.set_signed(SystemClock.now_monotonic_ns());
+        }
         self.ensure_can_place(&params, None)
             .map_err(PlaceOrderPreSendError::PreSubmit)?;
 
@@ -133,7 +148,14 @@ impl LighterTrading {
 
         let mut guard = SubmissionGuard::new(self.order_tracker.as_deref());
         match lane
-            .send_tx_with_nonce(&self.client, &self.send_tx_url, nonce, tx_type, tx_info)
+            .send_tx_inner(
+                &self.client,
+                &self.send_tx_url,
+                Some(nonce),
+                tx_type,
+                tx_info,
+                trace,
+            )
             .await
         {
             Ok(_) => {

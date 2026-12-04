@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -240,11 +241,30 @@ func runStress(
 	}
 }
 
+func writeExchangeSlots() error {
+	return json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"num_exchanges": shm.NumExchanges,
+		"slots": map[string]uint8{
+			"hyperliquid":       exchanges.ExchangeHyperliquid,
+			"lighter":           exchanges.ExchangeLighter,
+			"edgex":             exchanges.ExchangeEdgeX,
+			"01":                exchanges.Exchange01,
+			"backpack":          exchanges.ExchangeBackpack,
+			"binance":           exchanges.ExchangeBinance,
+			"arcus":             exchanges.ExchangeArcus,
+			"lighter_robinhood": exchanges.ExchangeLighterRobinhood,
+			"entropy":           exchanges.ExchangeEntropy,
+			"tradexyz":          exchanges.ExchangeTradeXYZ,
+			"extended":          exchanges.ExchangeExtended,
+		},
+	})
+}
+
 func run(args []string) error {
 	fs := flag.NewFlagSet("shm-verify", flag.ContinueOnError)
 	matrixPath := fs.String("matrix", "", "path to BBO shared-memory matrix file")
 	depthPath := fs.String("depth", "", "path to top-5 depth shared-memory file")
-	mode := fs.String("mode", "write", "mode: write | invalidate-bbo | invalidate-depth | stress")
+	mode := fs.String("mode", "write", "mode: write | invalidate-bbo | invalidate-depth | stress | exchange-slots")
 	iterations := fs.Uint64("iterations", 20000, "number of stress iterations (for -mode stress)")
 	readyFile := fs.String("ready-file", "", "optional ready file atomically written once stress seed is ready")
 	stopFile := fs.String("stop-file", "", "optional stop file polled after stress iterations complete")
@@ -253,6 +273,9 @@ func run(args []string) error {
 	}
 	if fs.NArg() != 0 {
 		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	if *mode == "exchange-slots" {
+		return writeExchangeSlots()
 	}
 	if *matrixPath == "" {
 		return errors.New("-matrix is required")
@@ -263,7 +286,7 @@ func run(args []string) error {
 	switch *mode {
 	case "write", "invalidate-bbo", "invalidate-depth", "stress":
 	default:
-		return fmt.Errorf("unsupported -mode %q (expected write, invalidate-bbo, invalidate-depth, or stress)", *mode)
+		return fmt.Errorf("unsupported -mode %q (expected write, invalidate-bbo, invalidate-depth, stress, or exchange-slots)", *mode)
 	}
 	if *mode == "stress" && *iterations == 0 {
 		return errors.New("-iterations must be > 0 for -mode stress")

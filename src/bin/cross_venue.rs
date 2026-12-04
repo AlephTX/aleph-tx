@@ -314,16 +314,16 @@ fn attach_funding_proofs(
     }
     if hyperliquid != "-" {
         let archive: HyperliquidProof = read_replay(hyperliquid)?;
+        let venue_id = archive.policy.venue_id()?;
         let i = config
             .pair
             .legs
             .iter()
-            .position(|leg| leg.venue == "hyperliquid")
-            .context("capture has no Hyperliquid core leg")?;
+            .position(|leg| leg.venue == venue_id && leg.market == archive.policy.coin)
+            .context("capture has no matching Hyperliquid funding venue and coin")?;
         let leg = &config.pair.legs[i];
         ensure!(
-            leg.market == archive.policy.coin
-                && leg.funding.interval_ms == archive.policy.schedule.interval_ms
+            leg.funding.interval_ms == archive.policy.schedule.interval_ms
                 && leg.funding.offset_ms == archive.policy.schedule.offset_ms
                 && leg.base_per_contract == rust_decimal::Decimal::ONE
                 && leg.settlement == "USDC",

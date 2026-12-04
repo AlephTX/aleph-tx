@@ -57,7 +57,7 @@ immediate-or-cancel (IOC) orders. Participating canary runners use the shared
 dispatch and journal primitives with route-specific preflight and reconciliation.
 [Lighter entry point](src/bin/lighter_inventory_mm.rs) · [Live hedge](src/live_hedge.rs) ·
 [Route implementations](src/runtime/runners/) ·
-[Shared execution design](docs/VENUE_AGNOSTIC_EXECUTION_INFRA_DESIGN_2026_11_28.md)
+[Shared execution core](crates/aleph-exec/src/lib.rs)
 
 **Audit and observability.** A bounded channel moves telemetry writes off the
 execution path and counts dropped records. The monitor ingests session records

@@ -150,16 +150,18 @@ pub async fn collect(policy: &Policy, first: u64, last: u64) -> Result<Proof> {
         "Lighter market identity mismatch"
     );
     let first_s = first / 1_000;
-    // Query past the last slot so the server's end convention cannot exclude it.
     let end_s = last / 1_000 + 1;
     let count = (last - first) / HOUR_MS + 1;
+    // A one-slot request inside a single hourly bucket can return HTTP 200
+    // with no rows. Keep both adjacent buckets and audit only the requested slots.
+    let hour_s = HOUR_MS / 1_000;
     let market_history = client
         .get(format!("{BASE_URL}/fundings"))
         .query(&[
             ("market_id", u64::from(policy.market_id)),
-            ("start_timestamp", first_s),
-            ("end_timestamp", end_s),
-            ("count_back", count),
+            ("start_timestamp", first_s.saturating_sub(hour_s)),
+            ("end_timestamp", end_s + hour_s),
+            ("count_back", count + 2),
         ])
         .query(&[("resolution", "1h")])
         .send()
@@ -177,7 +179,7 @@ pub async fn collect(policy: &Policy, first: u64, last: u64) -> Result<Proof> {
                         ("account_index", account),
                         ("market_ids", u64::from(policy.market_id)),
                         ("limit", 100),
-                        ("start_timestamp", first_s),
+                        ("start_timestamp", first_s.saturating_sub(1)),
                         ("end_timestamp", end_s),
                     ])
                     .send()
@@ -218,10 +220,9 @@ pub fn reconcile(policy: &Policy, raw: &RawEvidence) -> Result<Audit> {
         raw.market_history.code == 200
             && raw.market_history.resolution == "1h"
             && raw.market_history.fundings.len() <= MAX_ROWS
-            && raw
-                .public_ledger
-                .values()
-                .all(|p| p.code == 200 && p.position_fundings.len() <= 100),
+            && raw.public_ledger.values().all(|p| p.code == 200
+                && p.position_fundings.len() <= 100
+                && p.next_cursor.as_deref().is_none_or(str::is_empty)),
         "invalid Lighter public funding response"
     );
 

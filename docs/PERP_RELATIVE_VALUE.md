@@ -114,6 +114,27 @@ and share one quota scheduler. For witnessed funding, the same-kernel basis
 replay books the lower cash outcome for the signed position and reports the
 upper outcome in `funding_attribution.realized_funding_net_upper_usd`.
 
+The replay emits `funding_evidence_complete` for each symbol and the portfolio.
+An open position needs a previously observed funding clock covering the time it
+was held and authoritative payments for each exposed boundary. An expired or
+absent clock leaves coverage incomplete even when the count of known
+unverified slots is zero. A position that stays flat accrues no funding.
+The research gateways also check constituent symbols in earlier portfolio reports.
+The strict Track 02 breaker requires a separate audit for each parameter
+neighbor and each latency cohort that contributes a net return.
+
+For IOC delay calibration, set `execution_latency.decision_interval_ms` on a
+`sequential_bounded` configuration. A value of 250 schedules strategy ticks
+every 250 ms from `warmup_start_ms`. Between them the evaluator processes
+funding, resting cancellations, pending orders, and hedges triggered by fills.
+Each simulated order requires a tape frame at its exact arrival containing a
+fresh executable book. Build those frames from previously available native
+quotes and preserve their original timestamps. Missing arrivals, decision
+ticks and terminal coverage fail evaluation. The report identifies the
+interval and counts evaluation ticks on the decision grid. Existing frame
+driven configurations can fill a delayed order on the first later frame;
+a 250 ms tape alone cannot resolve a 10 ms arrival.
+
 With `track02_allocator` enabled, competing symbols enter the quota
 decision once their quotes have been observed. Their books must pass the
 configured source and receipt freshness checks at the current decision time.

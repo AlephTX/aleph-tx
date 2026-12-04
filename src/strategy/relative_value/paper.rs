@@ -4,6 +4,7 @@ use super::*;
 use crate::hedging::{HedgeAction, HedgeMachine, Leg, OrderIntent, OrderStatus, OrderUpdate};
 use std::{borrow::Borrow, collections::BTreeMap};
 
+mod funding;
 mod maker_first;
 pub use maker_first::{
     MakerFirstConfig, MakerFirstEvent, MakerFirstPreflight, MakerFirstReport, run_maker_first,
@@ -283,6 +284,7 @@ fn serialize_positions<S: serde::Serializer>(
 #[derive(Debug)]
 struct Ledger {
     positions: [Decimal; 2],
+    funding_slots: [funding::LegSlots; 2],
     cash: Decimal,
     fees: Decimal,
     funding: Decimal,
@@ -297,6 +299,7 @@ impl Default for Ledger {
     fn default() -> Self {
         Self {
             positions: [Decimal::ZERO; 2],
+            funding_slots: Default::default(),
             cash: Decimal::ZERO,
             fees: Decimal::ZERO,
             funding: Decimal::ZERO,
@@ -326,96 +329,6 @@ impl Ledger {
 
     fn is_flat(&self) -> bool {
         self.positions == [Decimal::ZERO; 2]
-    }
-
-    fn book_funding(
-        &mut self,
-        frame: &Frame,
-        prev: u64,
-        terms: &[MarketTerms; 2],
-        guard_ms: u64,
-    ) -> Result<()> {
-        for (i, leg) in frame.legs.iter().enumerate() {
-            let schedule = terms[i].funding;
-            let count = leg.settled.len() + leg.witnessed_settlements.len();
-            ensure!(
-                count <= MAX_FUNDING_POINTS
-                    && leg.settled.windows(2).all(|w| w[0].at_ms < w[1].at_ms)
-                    && leg
-                        .witnessed_settlements
-                        .windows(2)
-                        .all(|w| w[0].at_ms < w[1].at_ms),
-                "invalid funding event count or order"
-            );
-            let mut events: Vec<_> = leg
-                .settled
-                .iter()
-                .map(FundingEvent::Price)
-                .chain(leg.witnessed_settlements.iter().map(FundingEvent::Witness))
-                .collect();
-            events.sort_unstable_by_key(FundingEvent::at_ms);
-            let mut last = prev;
-            for event in &events {
-                ensure!(
-                    event.at_ms() > last
-                        && event.at_ms() <= frame.now_ms
-                        && event.valid(schedule, guard_ms),
-                    "invalid realized funding event for {}",
-                    terms[i].venue
-                );
-                last = event.at_ms();
-            }
-            if self.positions[i] == Decimal::ZERO {
-                continue;
-            }
-            let (_, expected) = schedule
-                .window(prev, frame.now_ms)
-                .context("funding schedule overflow")?;
-            ensure!(
-                count as u64 == expected,
-                "missing realized funding on {} between {prev} and {}",
-                terms[i].venue,
-                frame.now_ms
-            );
-            for event in events {
-                // Events at frame time settle before any simulated fills at that time.
-                let (low, high) = match event {
-                    FundingEvent::Price(event) => {
-                        let cash = -self.positions[i] * event.oracle_price * event.rate;
-                        (cash, cash)
-                    }
-                    FundingEvent::Witness(event) => {
-                        self.witnessed_funding_payments += 1;
-                        event.cash_bounds(self.positions[i])
-                    }
-                };
-                self.cash += low;
-                self.funding += low;
-                self.funding_upper += high;
-            }
-        }
-        Ok(())
-    }
-}
-
-enum FundingEvent<'a> {
-    Price(&'a FundingSettlement),
-    Witness(&'a WitnessedSettlement),
-}
-
-impl FundingEvent<'_> {
-    fn at_ms(&self) -> u64 {
-        match self {
-            Self::Price(event) => event.at_ms,
-            Self::Witness(event) => event.at_ms,
-        }
-    }
-
-    fn valid(&self, schedule: FundingSchedule, guard_ms: u64) -> bool {
-        match self {
-            Self::Price(event) => event.valid(schedule),
-            Self::Witness(event) => event.valid(schedule, guard_ms),
-        }
     }
 }
 
@@ -856,6 +769,9 @@ impl Runner {
             return Ok(None);
         }
         if let Some(floor) = profit_floor {
+            if self.ledger.has_pending_funding() {
+                return Ok(None);
+            }
             let close_cash = [a, b]
                 .into_iter()
                 .enumerate()
@@ -1152,6 +1068,9 @@ impl Runner {
     }
 
     fn liquidation_mark(&self, frame: &Frame) -> Result<Option<Decimal>> {
+        if self.ledger.has_pending_funding() {
+            return Ok(None);
+        }
         if self.ledger.is_flat() {
             return Ok(Some(self.ledger.cash));
         }
@@ -1251,8 +1170,23 @@ impl Runner {
                 }
                 if frame.now_ms >= drain.drain_until_ms {
                     drain.first_frame_at_or_after_drain_until_ms = Some(frame.now_ms);
-                    // The boundary publication attests to elapsed time. Never
-                    // execute an IOC after the configured drain deadline.
+                    // Evidence published at the inclusive deadline may settle cash.
+                    // A later boundary marker cannot introduce post-window evidence.
+                    if frame.now_ms == drain.drain_until_ms {
+                        self.ledger.book_funding(
+                            frame,
+                            previous,
+                            &self.planner.config.legs,
+                            self.funding_guard_ms,
+                        )?;
+                        self.record_risk(frame)?;
+                    } else {
+                        self.ledger.check_unobserved_funding_until(
+                            previous,
+                            drain.drain_until_ms,
+                            &self.planner.config.legs,
+                        )?;
+                    }
                     break;
                 }
                 drain.last_execution_frame_ms = Some(frame.now_ms);
@@ -1329,6 +1263,8 @@ impl Runner {
             }
             self.record_risk(frame)?;
         }
+        self.ledger
+            .require_resolved_funding(&self.planner.config.legs)?;
         ensure!(
             self.report.frames > self.report.training_frames,
             "no paper evaluation frames"

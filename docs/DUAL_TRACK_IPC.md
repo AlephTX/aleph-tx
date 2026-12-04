@@ -14,39 +14,31 @@ absent. [Supervised launch and cleanup](LIVE_TRADING.md#shutdown-and-restart).
 | Market and account observations | BBO, depth and account statistics | Check source and observation age before quoting or sizing. Keep the shared-memory symbol and exchange IDs separate from the venue market ID. |
 | Lighter private events | A single-writer ring of creates, fills, cancels, rejects and private stream loss events | Apply events in sequence and reconcile authoritative state after an integrity alarm or a stream gap. |
 
-## Multi-venue exchange slot ABI (`NUM_EXCHANGES = 12`)
+## Multi-venue exchange slot ABI
 
-Both `aleph-matrix` (`2,048` symbols × `12` exchanges × `64` bytes + `16,384`-byte
-version header = `1,589,248` bytes) and `aleph-depth` (`2,048` symbols × `12`
-exchanges × `256` bytes + `16,384`-byte version header) share one canonical
-exchange slot table across Go (`feeder/exchanges/common.go`), Rust
-(`src/shm_reader.rs`, `src/config.rs`), and Python (`deploy/oasis/monitor.py`):
+The BBO and depth matrices share an exchange slot table. Print the compiled
+capacity and slot IDs, including reserved slots, from the repository root.
 
-| Slot ID | Venue / Domain | Config Section | Notes |
-| --- | --- | --- | --- |
-| `1` | Hyperliquid (Core) | `[hyperliquid]` | Multiplexed with `[entropy]` and `[tradexyz]` over one WebSocket per `ws_url`; publishes BBO + top-5 `aleph-depth` |
-| `2` | Lighter (Core) | `[lighter]` | Private account stats keep single-symbol ABI; extra public BBOs use `feeder_public_symbols` |
-| `3`..`5` | Legacy reserved | — | Reserved ABI slots (`EdgeX`, `01`, `Backpack` removed in v5; preserved in git history) |
-| `6` | Binance USD-M | `[binance]` | `bookTicker` lead-lag shield & fair-value reference |
-| `7` | Arcus | `[arcus]` | `l2Orderbook` (`nLevels: 20`) BBO + top-5 `aleph-depth` |
-| `8` | Lighter Robinhood | `[lighter_robinhood]` | Independent `wss://api.rh.lighter.xyz/stream` public BBO + top-5 `aleph-depth` |
-| `9` | Entropy (`io:*`) | `[entropy]` | HIP-3 RWA/perp coins (`io:NVDA`, `io:SNDK`, etc.) BBO + top-5 `aleph-depth`, isolated from Core & TradeXYZ |
-| `10` | TradeXYZ (`xyz:*`) | `[tradexyz]` | HIP-3 RWA/perp coins (`xyz:NVDA`, `xyz:SNDK`, etc.) BBO + top-5 `aleph-depth`, isolated from Core & Entropy |
-| `11` | Extended | — | Reserved slot |
+```sh
+cargo run --locked --bin shm_abi_check -- --exchange-slots
+```
 
-In `[strategy]`, `external_reference_exchanges = [6, 7, 8, 9, 10]` optionally
-selects which non-local slots enter the zero-allocation median fair-value and
-per-side adverse-selection cancel shield (when omitted, it defaults
-conservatively to Core USDC/USDT slots `[1, 2, 6]` so USDG and RWA feeds are
-opt-in), and `primary_reference_exchange` selects the primary toxicity/basis
-anchor (defaults to `1` = Hyperliquid Core). Both `aleph-matrix`
-(`ALEPHTX_SHM_V12\0`) and `aleph-depth` (`ALEPHTX_DEP_V12\0`) verify header
-magic on reader startup and enforce per-slot `(msg_type, exchange_id, symbol_id)`
-identity under acquire-release seqlock barriers.
+The [cross-process test](../scripts/test_shm_abi_cross_process.py) compares the
+compiled Go and Rust tables and the monitor's active slots.
+
+Hyperliquid Core, Entropy (`io:*`) and TradeXYZ (`xyz:*`) share a WebSocket
+per configured `ws_url` and publish to separate slots. Lighter Core and
+Lighter Robinhood have separate public feeds. Use `feeder_public_symbols`
+for extra Lighter Core BBOs alongside the single-symbol account statistics.
+
+In `[strategy]`, `external_reference_exchanges` selects the fair-value and
+cancel-shield inputs. USDG and RWA reference feeds are opt-in.
+`primary_reference_exchange` selects the toxicity and basis anchor.
 
 ## Depth and book continuity
 
-The Hyperliquid Core (`1`), Lighter Core (`2`), Arcus (`7`), Lighter Robinhood (`8`), Entropy (`9`), and TradeXYZ (`10`) public adapters publish top-5 levels into `aleph-depth` (`ShmDepthSnapshot`: 256 bytes, C layout with 64-byte alignment) alongside `aleph-matrix` (`ShmBboMessage`: 64 bytes).
+Hyperliquid Core, Lighter Core, Lighter Robinhood, Arcus, Entropy and TradeXYZ
+publish top-five depth alongside BBO. Binance publishes a BBO reference feed.
 
 - **Delta sequence continuity**: `lighterBook.apply` validates `nonce`,
   `begin_nonce` (`begin_nonce == previous nonce`), and monotonic
@@ -73,14 +65,8 @@ are the source for exact offsets. Legacy V1 uses 64-byte events in its
 own ring. [Rust types](../src/types/events.rs) ·
 [Go writer](../feeder/shm/events.go) · [ABI tests](../feeder/shm/shm_test.go).
 
-| Header bytes | Meaning |
-| --- | --- |
-| 0–7 | Atomic write index. This is the next sequence number after a committed slot. |
-| 8–15 | Atomic generation. Odd while the producer writes a slot. Even after publication. |
-| 16–63 | Padding to the first record. |
-
 The writer marks the generation odd, copies the event, advances the
-write index and publishes the even generation. The reader checks that
+write index to the next sequence and publishes the even generation. The reader checks that
 the generation is even before copying and unchanged afterwards. A
 concurrent write causes a retry. The reader checks the slot sequence
 against its expected position and raises an integrity alarm on overflow,

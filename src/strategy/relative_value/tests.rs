@@ -899,9 +899,8 @@ fn benchmark_relative_value_l2_plan() {
 #[test]
 fn witnessed_funding_is_booked_as_a_range_and_requires_boundary_guard() {
     let mut scenario = crypto();
-    let frame = &mut scenario.frames[7];
-    let payment = frame.legs[1].settled.pop().unwrap();
-    frame.legs[1]
+    let payment = scenario.frames[7].legs[1].settled.pop().unwrap();
+    scenario.frames[8].legs[1]
         .witnessed_settlements
         .push(WitnessedSettlement {
             at_ms: payment.at_ms,

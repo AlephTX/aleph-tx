@@ -13,8 +13,10 @@
 # OPT-01 VERIFIED FEE-TIER PROVENANCE:
 #   - `lighter_robinhood` (`USDG`, `target_exchange_id = 8`): `verified_account_tier`,
 #     `standard` (`0.00 / 0.00 bps`, `rebate_bps = 0.0`).
-#   - Latency profile: `200 ms` post-only/cancel speed bump (`submit_rtt_ms = 200.0`,
-#     `speed_bump_cancel_ms = 300.0`) + `330 ms` non-post-only IOC exit (`ioc_exit_delay_ms = 330`).
+#   - This historical template inherits 200 ms maker activation from strategy.submit_rtt_ms.
+#     Set maker_activation_delay_ms on an arm to change its simulated order arrival independently.
+#     IOC exits take 330 ms. The strategy prices 300 ms of cancellation risk; the template itself
+#     uses zero cancellation delay. Campaigns set cancel_delay_ms to model order retirement.
 #
 # Exchange indices (`src/shm_reader.rs`): 8=LighterRH, 7=Arcus, 10=TradeXYZ.
 

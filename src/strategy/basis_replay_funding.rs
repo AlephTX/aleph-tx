@@ -127,6 +127,7 @@ pub(super) struct FundingTimelineTracker {
     funding_range_width_usd: f64,
     prev_next_settlement_ms: Option<u64>,
     last_forecast_slot_ms: Option<u64>,
+    held_without_funding_clock: bool,
     last_primary_funding_bps: Option<f64>,
     last_hedge_funding_bps: Option<f64>,
     settled_primary_ms: BTreeSet<u64>,
@@ -157,6 +158,7 @@ impl FundingTimelineTracker {
             funding_range_width_usd: 0.0,
             prev_next_settlement_ms: None,
             last_forecast_slot_ms: None,
+            held_without_funding_clock: false,
             last_primary_funding_bps: None,
             last_hedge_funding_bps: None,
             settled_primary_ms: BTreeSet::new(),
@@ -316,6 +318,14 @@ impl FundingTimelineTracker {
         hm: f64,
     ) {
         self.record_pos_point(now_ms, false, inv_primary, inv_hedge);
+        // A forecast received now cannot prove which boundaries occurred while inventory was held.
+        if (!inv_primary.is_zero() || !inv_hedge.is_zero())
+            && self
+                .prev_next_settlement_ms
+                .is_none_or(|next| next < now_ms)
+        {
+            self.held_without_funding_clock = true;
+        }
 
         for s in &leg_settlements[0] {
             if s.at_ms > 0 && s.at_ms <= now_ms {
@@ -376,7 +386,11 @@ impl FundingTimelineTracker {
             if fc.hedge_funding_bps_per_period.is_finite() {
                 self.last_hedge_funding_bps = Some(fc.hedge_funding_bps_per_period);
             }
-            if fc.next_settlement_ms > now_ms {
+            if fc.next_settlement_ms > now_ms
+                && self
+                    .prev_next_settlement_ms
+                    .is_none_or(|prior| prior <= now_ms || fc.next_settlement_ms <= prior)
+            {
                 self.prev_next_settlement_ms = Some(fc.next_settlement_ms);
             }
         }
@@ -394,6 +408,10 @@ impl FundingTimelineTracker {
     #[inline]
     pub(super) fn realized_funding_net_usd(&self) -> f64 {
         self.primary_leg_realized_funding_usd + self.hedge_leg_realized_funding_usd
+    }
+
+    pub(super) fn evidence_complete(&self) -> bool {
+        !self.held_without_funding_clock && self.unverified_slot_estimates.is_empty()
     }
 
     pub(super) fn finalize(&self, net_cash_usd: f64) -> Option<FundingTimelineAttribution> {
@@ -463,6 +481,8 @@ mod tests {
             witness: None,
         }
     }
+
+    include!("basis_replay_funding_coverage_tests.rs");
 
     #[test]
     fn crossing_settlement_records_settled_oracle_cashflow_distinct_from_forecast() {

@@ -130,6 +130,16 @@ class SealedEvalGatewayTests(unittest.TestCase):
                 require_evaluator_sha256=True,
             )
 
+    def test_track02_gateway_rejects_portfolio_zero_without_child_funding_audit(self) -> None:
+        raw = {
+            "portfolio_unverified_settlement_slots": 0,
+            "portfolio_realized_funding_net_usd": 0.0,
+            "symbols": [{"report": {"traded_notional_usd": 10.0, "terminal_inv_primary": 0.0}}],
+        }
+        aggregate = _aggregate_shadow_windows([("W01", raw)], initial_capital_usd=400.0, m_cum=100, track="2")
+        self.assertFalse(aggregate["funding_evidence_complete"])
+        self.assertEqual(aggregate["breaker"]["attacks"]["attack_3_worst_window"]["status"], "NOT_EVALUATED")
+
     def test_track02_unverified_slots_and_negative_funding_degrade_and_kill_gateway(self) -> None:
         def _t2_win(sym: str, realized: float, funding: float, unverified: int) -> dict[str, Any]:
             return {

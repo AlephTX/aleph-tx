@@ -64,7 +64,7 @@ python3 scripts/quant_lakehouse.py normalize recordings/sample.ndjson.gz \
 ```
 
 - **三赛道独立验证契约**：量化盈利（`01_quant_profit`）、对冲套利（`02_hedge_arbitrage`）与激励产出（`03_incentive_turnover`）使用各自独立的配置、资金预算与账本，以连续 **10 小时** 为最小验证单元。
-  [公开行情录制规范](PERP_RECORDING.md) · [三层量化数据湖与归因指南](QUANT_DATA_LAKEHOUSE.md) · [Layer 3 执行架构](VENUE_AGNOSTIC_EXECUTION_INFRA_DESIGN_2026_11_28.md)
+  [公开行情录制规范](PERP_RECORDING.md) · [三层量化数据湖与归因指南](QUANT_DATA_LAKEHOUSE.md) · [Layer 3 执行架构](../README.md#execution-and-recovery)
 
 ---
 

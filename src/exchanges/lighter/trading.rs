@@ -13,6 +13,7 @@ use super::error::{LighterErrorCode, LighterErrorResponse};
 use crate::error::TradingError;
 use crate::order_tracker::{OrderSide as TrackerSide, OrderTracker};
 
+use aleph_domain::{Clock, LatencyTrace, SystemClock};
 use anyhow::Result;
 use k256::elliptic_curve::zeroize::Zeroizing;
 use parking_lot::Mutex as SyncMutex;
@@ -953,18 +954,6 @@ impl SigningLane {
         self.nonce.fetch_add(1, Ordering::SeqCst);
     }
 
-    #[cfg(test)]
-    async fn send_tx(
-        &self,
-        client: &Client,
-        send_tx_url: &str,
-        tx_type: u8,
-        tx_info: String,
-    ) -> Result<SendTxResponse> {
-        self.send_tx_inner(client, send_tx_url, None, tx_type, tx_info)
-            .await
-    }
-
     async fn send_tx_with_nonce(
         &self,
         client: &Client,
@@ -973,7 +962,7 @@ impl SigningLane {
         tx_type: u8,
         tx_info: String,
     ) -> Result<SendTxResponse> {
-        self.send_tx_inner(client, send_tx_url, Some(nonce), tx_type, tx_info)
+        self.send_tx_inner(client, send_tx_url, Some(nonce), tx_type, tx_info, None)
             .await
     }
 
@@ -984,6 +973,7 @@ impl SigningLane {
         nonce: Option<i64>,
         tx_type: u8,
         tx_info: String,
+        mut trace: Option<&mut LatencyTrace>,
     ) -> Result<SendTxResponse> {
         let form = reqwest::multipart::Form::new()
             .text("tx_type", tx_type.to_string())
@@ -995,9 +985,11 @@ impl SigningLane {
         // (where Lighter did not consume the nonce) can restore it without burning
         // an extra `/api/v1/nextNonce` HTTP round-trip.
         let was_initialized = std::mem::replace(&mut *self.nonce_init.lock().await, false);
-        let resp = client
-            .post(send_tx_url)
-            .multipart(form)
+        let request = client.post(send_tx_url).multipart(form);
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.set_wire_sent(SystemClock.now_monotonic_ns());
+        }
+        let resp = request
             .send()
             .await
             .map_err(|e| TradingError::SubmissionUncertain(e.to_string()))?;
@@ -1023,6 +1015,9 @@ impl SigningLane {
             return Err(
                 TradingError::SubmissionUncertain("Missing transaction hash".into()).into(),
             );
+        }
+        if let Some(trace) = trace {
+            trace.set_venue_ack(SystemClock.now_monotonic_ns());
         }
         self.quota.record_from_body(&body);
         self.increment_nonce();
@@ -1873,7 +1868,14 @@ impl LighterTrading {
     #[cfg(test)]
     async fn send_tx(&self, tx_type: u8, tx_info: String) -> Result<SendTxResponse> {
         self.maker_lane
-            .send_tx(&self.client, &self.send_tx_url, tx_type, tx_info)
+            .send_tx_inner(
+                &self.client,
+                &self.send_tx_url,
+                None,
+                tx_type,
+                tx_info,
+                None,
+            )
             .await
     }
 

@@ -5,6 +5,9 @@ use aleph_tx::shm_reader::{NUM_EXCHANGES, NUM_SYMBOLS, ShmBboMessage, ShmReader}
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
+#[path = "shm_abi_check/cli.rs"]
+mod cli;
+
 #[derive(Debug, PartialEq, Eq)]
 struct CliArgs {
     matrix: String,
@@ -467,16 +470,7 @@ fn stress_inspect_shm(args: &CliArgs, num_symbols: usize) -> Result<StressCheckO
 }
 
 fn main() -> Result<()> {
-    let args = parse_args(std::env::args().skip(1))?;
-    if args.stress_reads.is_some() {
-        let report = stress_inspect_shm(&args, NUM_SYMBOLS)?;
-        serde_json::to_writer(std::io::stdout().lock(), &report)?;
-    } else {
-        let report = inspect_shm(&args)?;
-        serde_json::to_writer(std::io::stdout().lock(), &report)?;
-    }
-    println!();
-    Ok(())
+    cli::run()
 }
 
 #[cfg(test)]

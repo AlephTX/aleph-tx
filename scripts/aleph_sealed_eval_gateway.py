@@ -577,7 +577,29 @@ def funding_slot_evidence(report: dict[str, Any]) -> tuple[int, bool | None]:
     if (missing or len(valid) != len(counts) or any(flag is not True for flag in declared)
             or any(ok is False for _, ok in audited)):
         return missing, False
+    # Native portfolio totals defaulted to zero even when a traded child had no funding clock.
+    # A shadow report may carry its audit at the top level and only economic breakdowns in pairs.
+    native_portfolio = "portfolio_unverified_settlement_slots" in report or (
+        (counts or declared) and any(isinstance(child, dict) and isinstance(child.get("report"), dict) for child in children)
+    )
+    if native_portfolio:
+        symbol_count = report.get("symbol_count")
+        if symbol_count is not None and (
+            type(symbol_count) is not int or symbol_count <= 0 or symbol_count != len(audited)
+        ):
+            return missing, False
+        if audited and any(ok is not True for _, ok in audited):
+            # Scalar symbol P&L is a legacy economic breakdown without constituent audits.
+            # Required Track 02 reports reject unknown, other tracks may omit this information.
+            return missing, False if any(isinstance(child, dict) for child in children) else None
+        if not audited and True not in declared:
+            return missing, None
     if valid or True in declared or (audited and all(ok is True for _, ok in audited)):
+        return missing, True
+    # Earlier native reports omitted the audit when flat throughout. A flat terminal alone
+    # leaves intrawindow settlement exposure unknown.
+    flat_fields = ("traded_notional_usd", "peak_gross_notional_usd", "terminal_inv_primary", "terminal_inv_hedge")
+    if all(type(report.get(key)) in (int, float) and report[key] == 0 for key in flat_fields):
         return missing, True
     return missing, None
 

@@ -230,6 +230,7 @@ impl<'a> SameKernelSession<'a> {
                         self.lighter_market_id,
                     ),
                 };
+            decision_clock::validate_arrival(self.cfg, &order, raw_book, now_ms)?;
             let (filled, vwap, fee_usd, realized_usd) = if order.time_in_force.is_post_only() {
                 (Decimal::ZERO, Decimal::ZERO, 0.0, 0.0)
             } else {
@@ -506,6 +507,7 @@ impl<'a> SameKernelSession<'a> {
                 "frame {idx}: non-increasing timestamp"
             );
         }
+        let decision_tick = decision_clock::is_decision_tick(self.cfg, self.st.prev_ms, now_ms)?;
         self.st.prev_ms = now_ms;
         self.clock.set_ms(now_ms);
         self.st.rate_limit_already_blocked_tick = false;
@@ -521,18 +523,21 @@ impl<'a> SameKernelSession<'a> {
             now_ms < self.cfg.window.eval_start_ms,
             now_ms > self.cfg.window.eval_end_ms,
         );
-        if in_warmup {
-            self.st.warmup_ticks += 1;
-        } else if in_drain {
-            self.st.drain_ticks += 1;
-        } else {
-            self.st.eval_ticks += 1;
-            self.st.first_eval_ms.get_or_insert(now_ms);
-            if let Some(prev) = self.st.prev_eval_ms {
-                self.st.max_eval_gap_ms = self.st.max_eval_gap_ms.max(now_ms.saturating_sub(prev));
+        if decision_tick {
+            if in_warmup {
+                self.st.warmup_ticks += 1;
+            } else if in_drain {
+                self.st.drain_ticks += 1;
+            } else {
+                self.st.eval_ticks += 1;
+                self.st.first_eval_ms.get_or_insert(now_ms);
+                if let Some(prev) = self.st.prev_eval_ms {
+                    self.st.max_eval_gap_ms =
+                        self.st.max_eval_gap_ms.max(now_ms.saturating_sub(prev));
+                }
+                self.st.prev_eval_ms = Some(now_ms);
+                self.st.last_eval_ms = Some(now_ms);
             }
-            self.st.prev_eval_ms = Some(now_ms);
-            self.st.last_eval_ms = Some(now_ms);
         }
         ensure!(
             frame.primary.bid_px > Decimal::ZERO
@@ -629,7 +634,8 @@ impl<'a> SameKernelSession<'a> {
         ensure!(equity_usd.is_finite(), "frame {idx}: non-finite equity");
         let _ = self.daily_loss.check(equity_usd, sim_utc_day(now_ms));
 
-        if in_drain
+        if decision_tick
+            && in_drain
             && self.cfg.execution_latency.drain_flatten_positions
             && self.pending_orders.is_empty()
             && *self.engine.state() == SequentialState::Idle
@@ -655,7 +661,8 @@ impl<'a> SameKernelSession<'a> {
             }
         }
 
-        if self.pending_orders.is_empty()
+        if decision_tick
+            && self.pending_orders.is_empty()
             && let (Some(raw_vp), Some(raw_vh)) = (fed_p, fed_h)
         {
             let vis_p = self.vis_book(

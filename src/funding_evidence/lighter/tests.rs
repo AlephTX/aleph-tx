@@ -22,6 +22,23 @@ fn evidence() -> (Policy, RawEvidence) {
 }
 
 #[test]
+fn padded_market_history_and_incomplete_pool_pages_are_distinct() {
+    let (policy, mut raw) = evidence();
+    let mut next = raw.market_history.fundings[0].clone();
+    next.timestamp += HOUR_MS / 1_000;
+    raw.market_history.fundings.push(next);
+    assert_eq!(
+        reconcile(&policy, &raw)
+            .unwrap()
+            .witnessed_settlements
+            .len(),
+        1
+    );
+    raw.public_ledger.get_mut(&LLP).unwrap().next_cursor = Some("next".into());
+    assert!(reconcile(&policy, &raw).is_err());
+}
+
+#[test]
 fn market_percentage_and_unit_value_agree_with_pool_receipt() {
     let (policy, raw) = evidence();
     let audit = reconcile(&policy, &raw).unwrap();

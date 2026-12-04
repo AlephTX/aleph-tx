@@ -9,6 +9,56 @@ use super::*;
 use crate::strategy::sequential_basis::{SequentialLeg, SequentialState};
 use crate::strategy::track02_allocator::{EdgePerQuotaAllocator, PairOpportunity};
 
+/// Per-symbol breakdown inside [`PortfolioBasisReplayReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PortfolioSymbolResult {
+    pub symbol: String,
+    pub venue_pair: String,
+    pub portfolio_notional_blocked_entries: u64,
+    pub report: BasisReplayReport,
+}
+
+/// Aggregated portfolio replay report across symbols sharing Lighter L1 quota and/or gross cap.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PortfolioBasisReplayReport {
+    pub symbol_count: usize,
+    pub full_10h_symbol_count: usize,
+    pub total_entries_filled: u64,
+    pub total_exits_filled: u64,
+    pub total_delayed_order_misses: u64,
+    pub total_single_leg_orphans: u64,
+    pub total_orphan_unwind_fills: u64,
+    pub total_rate_limit_blocked_entries: u64,
+    pub total_portfolio_notional_blocked_entries: u64,
+    pub total_toxicity_blocked_entries: u64,
+    pub unhedged_terminal_residual_symbols: usize,
+    pub portfolio_realized_pnl_usd: f64,
+    pub portfolio_fees_usd: f64,
+    pub portfolio_net_cash_usd: f64,
+    #[serde(default)]
+    pub portfolio_realized_funding_net_usd: f64,
+    #[serde(default)]
+    pub portfolio_net_cash_with_realized_funding_usd: f64,
+    #[serde(default)]
+    pub portfolio_unverified_settlement_slots: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding_evidence_complete: Option<bool>,
+    #[serde(default)]
+    pub portfolio_unverified_forecast_funding_estimate_usd: f64,
+    pub portfolio_terminal_mtm_unrealized_usd: f64,
+    pub portfolio_terminal_net_equity_delta_usd: f64,
+    pub portfolio_traded_notional_usd: f64,
+    pub portfolio_breakeven_extra_bps: Option<f64>,
+    pub peak_portfolio_gross_notional_usd: f64,
+    pub peak_portfolio_reserved_gross_notional_usd: f64,
+    pub peak_portfolio_entry_reserved_gross_notional_usd: f64,
+    pub mtm_drift_above_cap_events: u64,
+    pub max_portfolio_drawdown_usd: f64,
+    #[serde(default)]
+    pub track02_allocator_blocked_entries: u64,
+    pub symbols: Vec<PortfolioSymbolResult>,
+}
+
 pub(super) type PortfolioAllocatorState = (
     EdgePerQuotaConfig,
     Vec<Option<(NormalizedLegBook, NormalizedLegBook)>>,
@@ -201,6 +251,11 @@ pub(super) fn finalize_portfolio_report(
         portfolio_net_cash_with_realized_funding_usd: portfolio_net_cash_usd
             + portfolio_realized_funding_net_usd,
         portfolio_unverified_settlement_slots,
+        funding_evidence_complete: Some(
+            symbol_results
+                .iter()
+                .all(|s| s.report.funding_evidence_complete == Some(true)),
+        ),
         portfolio_unverified_forecast_funding_estimate_usd,
         portfolio_terminal_mtm_unrealized_usd,
         portfolio_terminal_net_equity_delta_usd,
@@ -370,6 +425,14 @@ impl<'a> same_kernel::SameKernelSession<'a> {
     }
 
     pub(super) fn finalize_with_portfolio_stats(mut self) -> Result<(BasisReplayReport, u64)> {
+        if self.cfg.execution_latency.decision_interval_ms.is_some() {
+            ensure!(
+                self.st.prev_ms == self.cfg.window.drain_end_ms
+                    && self.pending_orders.is_empty()
+                    && self.pending_cancels.is_empty(),
+                "independent decision clock needs coverage through terminal drain and all pending arrivals/cancels"
+            );
+        }
         let port_blocked = self.st.portfolio_notional_blocked_entries;
         let _ = self
             .entropy_gw
@@ -420,6 +483,7 @@ impl<'a> same_kernel::SameKernelSession<'a> {
             track02_hybrid_hedge_plans: self.engine.counters.track02_hybrid_hedge_plans,
             track02_carry_holds: self.engine.counters.track02_carry_holds,
             track02_carry_urgent_flattens: self.engine.counters.track02_carry_urgent_flattens,
+            funding_evidence_complete: Some(self.funding_tracker.evidence_complete()),
             funding_attribution: self
                 .funding_tracker
                 .finalize(self.ledger.realized_pnl_usd - self.ledger.fees_usd),

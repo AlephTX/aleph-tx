@@ -20,15 +20,14 @@ use crate::execution::types::JournalNs;
 use crate::order_budget::{SharedPortfolioGrossLedger, looks_like_rate_limit_error};
 use crate::runtime::live_dispatch::{
     RelativeMonotonicClock, TypestateDraftParams, build_and_reserve_intent, decimal_to_price_ticks,
-    decimal_to_size_lots, dispatch_journaled_with_transport_outcome_async, price_ticks_to_decimal,
-    sanitize_slippage_bps, size_lots_to_decimal,
+    decimal_to_size_lots, price_ticks_to_decimal, sanitize_slippage_bps, size_lots_to_decimal,
 };
 use crate::runtime::live_gateway::LiveVenueGateway;
 use crate::strategy::basis_core::NormalizedLegBook;
 use crate::strategy::sequential_basis::{
     EntropyLighterConfig, SequentialBasisEngine, SequentialLeg,
 };
-use aleph_domain::{Clock, LatencyTrace, SystemClock};
+use aleph_domain::{Clock, LatencyStage, LatencyTrace, SystemClock};
 use aleph_exec::{ExecutionIntentKind, ExposureReservationLedger, OmsSide, OmsTimeInForce};
 use anyhow::{Context, Result};
 use rust_decimal::Decimal;
@@ -429,7 +428,6 @@ pub(crate) async fn execute_live_leg(
     let rel_clock = RelativeMonotonicClock::new(ctx.clock, ctx.started_mono_ns);
     let now_mono = ctx.clock.now_monotonic_ns();
     trace.set_strategy_decision(now_mono);
-    trace.set_risk_admitted(now_mono);
 
     let quantized = quantize_live_leg_order(ctx, order_req)?;
     if order_req.reduce_only {
@@ -486,6 +484,7 @@ pub(crate) async fn execute_live_leg(
         )
     })?;
 
+    trace.set_risk_admitted(ctx.clock.now_monotonic_ns());
     let kind_label = if order_req.reduce_only {
         "reduce_only_ioc"
     } else {
@@ -502,38 +501,52 @@ pub(crate) async fn execute_live_leg(
 
     let gateway = ctx.gateway;
     let clock = ctx.clock;
-    let mut exec_trace = trace;
-    let mut dummy_trace = exec_trace;
-    let (dispatched, outcome) = dispatch_journaled_with_transport_outcome_async(
-        journaled,
-        None::<&LiveVenueGateway<SystemClock>>,
-        &mut dummy_trace,
-        clock,
-        async {
-            let res = match order_req.leg {
-                SequentialLeg::Entropy => {
-                    let hl_order = quantized
-                        .hl_order
-                        .clone()
-                        .context("missing pre-normalized Hyperliquid order")
-                        .map_err(LegDispatchError::PreSubmit)?;
-                    execute_entropy_leg(ctx, order_req, hl_order, &mut exec_trace).await
-                }
-                SequentialLeg::Lighter => {
-                    execute_lighter_leg(
-                        ctx,
-                        order_req,
-                        quantized.norm_qty,
-                        quantized.norm_px,
-                        &mut exec_trace,
-                    )
-                    .await
-                }
-            };
-            res.map(|val| (val, exec_trace))
-        },
-    )
+    let outcome = async {
+        match order_req.leg {
+            SequentialLeg::Entropy => {
+                let order = quantized
+                    .hl_order
+                    .context("missing pre-normalized Hyperliquid order")
+                    .map_err(LegDispatchError::PreSubmit)?;
+                execute_entropy_leg(ctx, order_req, order, &mut trace).await
+            }
+            SequentialLeg::Lighter => {
+                execute_lighter_leg(
+                    ctx,
+                    order_req,
+                    quantized.norm_qty,
+                    quantized.norm_px,
+                    &mut trace,
+                )
+                .await
+            }
+        }
+    }
     .await;
+    let completed = clock.now_monotonic_ns();
+    let dispatched = journaled.into_dispatched(completed);
+    gateway.record_stage_trace(&trace);
+    let venue = match order_req.leg {
+        SequentialLeg::Entropy => ctx.handles.cfg.hl_dex.as_str(),
+        SequentialLeg::Lighter => "lighter_core",
+    };
+    let ack = trace.get(LatencyStage::VenueAck);
+    let ack_to_terminal_ns = if outcome.is_ok() && ack != 0 {
+        completed.0.checked_sub(ack)
+    } else {
+        None
+    };
+    tracing::info!(
+        venue,
+        network = ctx.handles.cfg.network.as_str(),
+        tif = ?order_req.time_in_force,
+        risk_to_signed_ns = trace.stage_delta_ns(LatencyStage::RiskAdmitted, LatencyStage::Signed),
+        signed_to_submit_ns = trace.stage_delta_ns(LatencyStage::Signed, LatencyStage::WireSent),
+        submit_to_ack_ns = trace.stage_delta_ns(LatencyStage::WireSent, LatencyStage::VenueAck),
+        ack_to_terminal_ns,
+        terminal_proven = outcome.is_ok(),
+        "track02_order_latency"
+    );
 
     if let Err(LegDispatchError::PreSubmit(ref err)) = outcome
         && let Err(jerr) = ctx.journal.append(&ExecutionJournalRecord::IntentTerminal {
@@ -550,10 +563,8 @@ pub(crate) async fn execute_live_leg(
     }
 
     match settle_dispatched_leg_outcome(dispatched, outcome, ctx.active_reservations) {
-        Ok((val, mut leg_trace)) => {
+        Ok(val) => {
             ctx.owned.record(order_req.leg, order_req.is_buy, val.0);
-            leg_trace.set_venue_ack(clock.now_monotonic_ns());
-            gateway.record_stage_trace(&leg_trace);
             Ok(val)
         }
         Err(err) => Err(err),
@@ -581,7 +592,10 @@ async fn execute_entropy_leg(
     trace.set_signed(ctx.clock.now_monotonic_ns());
     trace.set_wire_sent(ctx.clock.now_monotonic_ns());
     let statuses = match prepared.send().await {
-        Ok(statuses) => statuses,
+        Ok(statuses) => {
+            trace.set_venue_ack(ctx.clock.now_monotonic_ns());
+            statuses
+        }
         Err(err) => {
             if looks_like_rate_limit_error(&format!("{err:#}")) {
                 let _ = ctx.engine.budget_mut().record_rate_limit(
@@ -634,8 +648,6 @@ async fn execute_lighter_leg(
         .to_f64()
         .context("Lighter price overflow")
         .map_err(LegDispatchError::PreSubmit)?;
-    trace.set_signed(ctx.clock.now_monotonic_ns());
-    trace.set_wire_sent(ctx.clock.now_monotonic_ns());
     let lt_type = match order_req.time_in_force {
         OmsTimeInForce::Alo => LighterOrderType::PostOnly,
         OmsTimeInForce::Ioc | OmsTimeInForce::Gtt | OmsTimeInForce::Fok => LighterOrderType::Ioc,
@@ -658,7 +670,7 @@ async fn execute_lighter_leg(
     let clock = ctx.clock;
     let submit_res = ctx
         .lighter_trading
-        .place_order_with_pre_send_hook(
+        .place_order_with_trace(
             LighterOrderParams {
                 side,
                 size: qty_f,
@@ -678,6 +690,7 @@ async fn execute_lighter_leg(
                     )),
                 })
             },
+            Some(trace),
         )
         .await;
     match submit_res {

@@ -16,6 +16,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from _research_test_fixtures import healthy_metrics  # noqa: E402
 from quant_breaker_suite import BreakerThresholds  # noqa: E402
 from quant_research_runner import (  # noqa: E402
     RunnerGateBlockedError,
@@ -25,34 +26,6 @@ from quant_research_runner import (  # noqa: E402
 from quant_research_runner import (  # noqa: E402
     main as runner_main,
 )
-
-
-def _healthy_payload() -> dict[str, object]:
-    return {
-        "track": "track02",
-        "windows": [
-            {
-                "window_id": f"W{i + 1:02d}",
-                "portfolio_unverified_settlement_slots": 0,
-                "terminal_drain_verified": True,
-                "net_cash_usd": 4.0 + (i % 3),
-                "traded_notional_usd": 20_000.0,
-                "max_drawdown_usd": 5.0,
-                "symbols": {"NVDA": 1.6, "AAPL": 1.4, "META": 1.0 + (i % 3)},
-            }
-            for i in range(6)
-        ],
-        "param_neighborhood": [
-            {"param": "entry_z", "label": "+10%", "net_usd": 28.0},
-            {"param": "entry_z", "label": "-10%", "net_usd": 27.0},
-            {"param": "half_life", "label": "+20%", "net_usd": 26.0},
-            {"param": "half_life", "label": "-20%", "net_usd": 25.0},
-        ],
-        "latency_cohorts": {
-            "10/310": {"net_cash_usd": 30.0, "single_leg_orphans": 1, "entries_filled": 100},
-            "310/310_feed250": {"net_cash_usd": 24.0, "single_leg_orphans": 2, "entries_filled": 100},
-        },
-    }
 
 
 def _exec_safe_tempdir() -> TemporaryDirectory[str]:
@@ -67,7 +40,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             inp = root / "fixture.json"
-            payload = _healthy_payload()
+            payload = healthy_metrics(with_funding=False)
             payload["track"] = "track03"
             windows = payload["windows"]
             assert isinstance(windows, list)
@@ -141,6 +114,38 @@ class QuantResearchRunnerTest(unittest.TestCase):
             self.assertIn("unverified_duration_window", html)
             self.assertIn("REJECTED_INCOMPLETE_COVERAGE", html)
 
+    def test_unrun_parameter_arm_and_unaudited_arm_have_distinct_inventory_status(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            inputs = path / "metrics.json"
+            inventory = path / "inventory.ndjson"
+
+            def evaluate(report):
+                inputs.write_text(json.dumps(report))
+                return run_research_pipeline(
+                    family="synthetic_separate_arm_audits", input_path=inputs, out_dir=path / "out",
+                    inventory_path=inventory, record_inventory_path=inventory,
+                    thresholds=BreakerThresholds(strict=True), bootstrap_n=16, env={},
+                )
+
+            report = healthy_metrics(with_duration=True)
+            missing_neighbors = dict(report)
+            del missing_neighbors["param_neighborhood"]
+            unrun = evaluate(missing_neighbors)
+            self.assertEqual(unrun["recommended_status"], "INCOMPLETE_EVIDENCE")
+            self.assertIn("missing_param_neighborhood", unrun["kill_reason"])
+
+            for arm in [report["param_neighborhood"][0], report["latency_cohorts"]["310/310_feed250"]]:
+                del arm["funding_evidence_complete"], arm["funding_attribution"]
+            # Negative pre-funding amounts alone cannot establish an economic loss.
+            report["param_neighborhood"][0]["net_usd"] = -1.0
+            report["latency_cohorts"]["310/310_feed250"]["net_cash_usd"] = -1.0
+            uncovered = evaluate(report)
+            self.assertEqual(uncovered["recommended_status"], "REJECTED_INCOMPLETE_COVERAGE")
+            self.assertIn("incomplete_neighbor_funding", uncovered["kill_reason"])
+            self.assertIn("incomplete_latency_cohort_funding", uncovered["kill_reason"])
+            self.assertEqual(evaluate(healthy_metrics(with_duration=True))["recommended_status"], "CANDIDATE")
+
     def test_blocks_sealed_w41_path_unless_override_set(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -161,7 +166,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             inp = root / "report.json"
-            inp.write_text(json.dumps(_healthy_payload()), encoding="utf-8")
+            inp.write_text(json.dumps(healthy_metrics()), encoding="utf-8")
             proc = subprocess.run(
                 [
                     sys.executable,
@@ -186,7 +191,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
             inp = root / "healthy.json"
             inv = root / "inventory.ndjson"
             out_dir = root / "run1"
-            healthy_10h = _healthy_payload()
+            healthy_10h = healthy_metrics()
             healthy_10h["duration_hours"] = 10.0
             for win in healthy_10h["windows"]:  # type: ignore[attr-defined]
                 win["eval_duration_ms"] = 36_000_000
@@ -216,7 +221,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
             root = Path(tmp)
             inp = root / "killed.json"
             inv = root / "inventory.ndjson"
-            bad = _healthy_payload()
+            bad = healthy_metrics()
             bad["latency_cohorts"]["310/310_feed250"]["net_cash_usd"] = -12.0  # type: ignore[index]
             inp.write_text(json.dumps(bad), encoding="utf-8")
 
@@ -271,7 +276,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
             root = Path(tmp)
             inv = root / "inventory.ndjson"
             fake_bin = root / "cross_venue"
-            payload_json = json.dumps(_healthy_payload())
+            payload_json = json.dumps(healthy_metrics())
             fake_bin.write_text(
                 "#!/usr/bin/env python3\n"
                 "import sys\n"
@@ -323,7 +328,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             inp = root / "healthy.json"
-            payload = _healthy_payload()
+            payload = healthy_metrics()
             payload["trials"] = {
                 "arm_a": [4.0, 5.0, 6.0, 4.0, 5.0, 6.0],
                 "arm_b": [1.0, 2.0, 0.5, 1.5, 2.0, 1.0],
@@ -481,7 +486,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             p_missing_cov = root / "no_dur.json"
-            p_missing_cov.write_text(json.dumps(_healthy_payload()), encoding="utf-8")
+            p_missing_cov.write_text(json.dumps(healthy_metrics()), encoding="utf-8")
             inv = root / "inv.ndjson"
             m_cov = run_research_pipeline(
                 family="missing_cov_fam",
@@ -497,22 +502,9 @@ class QuantResearchRunnerTest(unittest.TestCase):
             self.assertEqual(m_cov["kill_reason"], "incomplete_10h_coverage")
 
             p_missing_ev = root / "missing_ev.json"
-            p_missing_ev.write_text(
-                json.dumps({
-                    "track": "track02",
-                    "duration_hours": 10.0,
-                    "windows": [
-                        {
-                            "window_id": f"W{i + 1:02d}",
-                            "net_cash_usd": 5.0 + i,
-                            "traded_notional_usd": 20_000.0,
-                            "symbols": {"NVDA": 2.0 + i * 0.2, "AAPL": 1.5, "MSFT": 1.5},
-                        }
-                        for i in range(6)
-                    ],
-                }),
-                encoding="utf-8",
-            )
+            missing_arms = healthy_metrics(with_duration=True)
+            del missing_arms["param_neighborhood"], missing_arms["latency_cohorts"]
+            p_missing_ev.write_text(json.dumps(missing_arms), encoding="utf-8")
             m_ev = run_research_pipeline(
                 family="missing_ev_fam",
                 input_path=p_missing_ev,
@@ -528,7 +520,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
 
             # Strict gate must reject when only W01 reports 10h and W02..W06 omit duration.
             p_partial = root / "partial_windows.json"
-            partial = _healthy_payload()
+            partial = healthy_metrics()
             partial["windows"][0]["eval_duration_ms"] = 36_000_000  # type: ignore[index]
             p_partial.write_text(json.dumps(partial), encoding="utf-8")
             m_partial = run_research_pipeline(
@@ -549,7 +541,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
             # Coverage/overlap-only BREAKER_KILLED must record REJECTED_INCOMPLETE_COVERAGE, NOT DEAD,
             # so subsequent clean 6-window validation for the same family is NOT blocked!
             p_overlap = root / "overlap_cov.json"
-            overlap_payload = _healthy_payload()
+            overlap_payload = healthy_metrics()
             for idx, win in enumerate(overlap_payload["windows"]):  # type: ignore[attr-defined]
                 win["first_frame_ms"] = idx * 10_000_000
                 win["last_frame_ms"] = idx * 10_000_000 + 36_000_000
@@ -570,7 +562,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
 
             # Now run clean non-overlapping 6x10h windows for the SAME family without reopen_reason: must succeed!
             p_clean = root / "clean_six.json"
-            clean_payload = _healthy_payload()
+            clean_payload = healthy_metrics()
             clean_payload["duration_hours"] = 10.0
             for idx, win in enumerate(clean_payload["windows"]):  # type: ignore[attr-defined]
                 win["first_frame_ms"] = idx * 40_000_000
@@ -592,7 +584,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
             # Strict Track 02 payload with complete 10h coverage but unverified settlement slots
             # must reject as REJECTED_INCOMPLETE_COVERAGE with the funding slot reason (not incomplete_10h_coverage).
             p_unverified_funding = root / "unverified_funding.json"
-            unverified_payload = _healthy_payload()
+            unverified_payload = healthy_metrics()
             unverified_payload["duration_hours"] = 10.0
             for idx, win in enumerate(unverified_payload["windows"]):  # type: ignore[attr-defined]
                 win["first_frame_ms"] = idx * 40_000_000

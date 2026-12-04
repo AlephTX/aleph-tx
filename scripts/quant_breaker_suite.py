@@ -526,7 +526,7 @@ def _inspect_funding_evidence(
     unwrapped: Any,
     *,
     split_role: str | None = None,
-    required: bool = False,
+    required: bool | None = None,
 ) -> dict[str, Any]:
     """Report missing or unmeasured settlements in the selected portfolio and its windows."""
     selected = unwrapped
@@ -541,6 +541,16 @@ def _inspect_funding_evidence(
         top_slots, top_ok = 0, None
         raw_windows = selected
     windows = list(raw_windows.values()) if isinstance(raw_windows, dict) else raw_windows
+    if required is None:
+        candidates = [selected, *(windows if isinstance(windows, list) else [])]
+        required = any(
+            isinstance(candidate, Mapping) and (
+                "portfolio_unverified_settlement_slots" in candidate
+                or "funding_attribution" in candidate
+                or {"terminal_inv_primary", "terminal_inv_hedge", "peak_gross_notional_usd"} <= candidate.keys()
+            )
+            for candidate in candidates
+        )
     reasons: list[str] = []
     window_slots = 0
     incomplete = top_ok is False
@@ -560,7 +570,12 @@ def _inspect_funding_evidence(
             reasons.append("missing_funding_slot_audit")
     if complete is False and not reasons:
         reasons.append("incomplete_funding_slot_audit")
-    return {"unverified_settlement_slots": total, "funding_evidence_complete": complete, "reasons": reasons}
+    return {
+        "unverified_settlement_slots": total,
+        "funding_evidence_complete": complete,
+        "funding_audit_required": required,
+        "reasons": reasons,
+    }
 
 
 def unwrap_v5b_suite(
@@ -1033,7 +1048,9 @@ def attack_loso_concentration(
     }
 
 
-def _normalize_neighbors(raw_neighbors: Any) -> tuple[list[dict[str, Any]], float | None]:
+def _normalize_neighbors(
+    raw_neighbors: Any, *, require_funding: bool = False, carry_mode: bool = False
+) -> tuple[list[dict[str, Any]], float | None]:
     if raw_neighbors is None:
         return [], None
     entries: list[dict[str, Any]] = []
@@ -1042,7 +1059,7 @@ def _normalize_neighbors(raw_neighbors: Any) -> tuple[list[dict[str, Any]], floa
     items: list[tuple[str, Mapping[str, Any]]] = []
     if isinstance(raw_neighbors, Mapping):
         if isinstance(raw_neighbors.get("neighbors"), list):
-            return _normalize_neighbors(raw_neighbors["neighbors"])
+            return _normalize_neighbors(raw_neighbors["neighbors"], require_funding=require_funding, carry_mode=carry_mode)
         for k, v in raw_neighbors.items():
             if isinstance(v, Mapping):
                 items.append((str(k), v))
@@ -1057,7 +1074,11 @@ def _normalize_neighbors(raw_neighbors: Any) -> tuple[list[dict[str, Any]], floa
                 items.append((label, v))
 
     for label, obj in items:
-        net = _first_finite(obj, ("net_cash_usd", "portfolio_net_cash_usd", "net_usd", "mtm_net_usd", "net"))
+        net_keys = ("net_cash_usd", "portfolio_net_cash_usd", "net_usd", "mtm_net_usd", "net")
+        net = (extract_funding_aware_net(obj, net_keys, carry_mode=carry_mode)
+               if require_funding else _first_finite(obj, net_keys))
+        if require_funding and net is None and isinstance(obj.get("windows"), list):
+            net = _cohort_net_usd(obj, carry_mode=carry_mode)
         if net is None and isinstance(obj.get("windows"), list):
             w_vals = [_finite_float(w) for w in obj["windows"]]
             if w_vals and all(x is not None for x in w_vals):
@@ -1065,14 +1086,17 @@ def _normalize_neighbors(raw_neighbors: Any) -> tuple[list[dict[str, Any]], floa
         if net is None:
             continue
         pct = _first_finite(obj, ("perturbation_pct", "delta_pct", "pct"))
+        funded = (_inspect_funding_evidence(obj, required=True)["funding_evidence_complete"]
+                  if require_funding else None)
         if pct is not None and abs(pct) == 0.0:
-            baseline_net = net
+            baseline_net = net if not require_funding or funded else None
             continue
         entries.append({
             "label": label,
             "param": str(obj.get("param") or label),
             "perturbation_pct": pct,
             "net_usd": net,
+            **({"funding_evidence_complete": funded} if require_funding else {}),
         })
     return entries, baseline_net
 
@@ -1081,9 +1105,13 @@ def attack_param_neighborhood(
     raw_neighbors: Any,
     baseline_net_usd: float | None,
     thresholds: BreakerThresholds,
+    *,
+    require_funding: bool = False,
 ) -> dict[str, Any]:
     """Attack 2: Parameter neighborhood perturbation cliff (`+/-10%`, `+/-20%`)."""
-    neighbors, embedded_baseline = _normalize_neighbors(raw_neighbors)
+    neighbors, embedded_baseline = _normalize_neighbors(
+        raw_neighbors, require_funding=require_funding, carry_mode=thresholds.funding_carry_mode
+    )
     eff_baseline = baseline_net_usd if baseline_net_usd is not None else embedded_baseline
 
     if not neighbors:
@@ -1109,8 +1137,11 @@ def attack_param_neighborhood(
     cv = (std_net / abs(mean_net)) if abs(mean_net) > 1e-12 else None
 
     counterexamples: list[dict[str, Any]] = []
+    unaudited = {n["label"] for n in neighbors if require_funding and n.get("funding_evidence_complete") is not True}
     max_drop_pct: float | None = None
     for n in neighbors:
+        if n["label"] in unaudited:
+            continue
         drop_pct = None
         if eff_baseline is not None and eff_baseline > 0.0:
             drop_pct = ((eff_baseline - n["net_usd"]) / eff_baseline) * 100.0
@@ -1128,11 +1159,14 @@ def attack_param_neighborhood(
             })
 
     failed_reasons: list[str] = []
-    if survival_fraction < thresholds.min_neighbor_survival_fraction:
+    if unaudited:
+        failed_reasons.append("incomplete_neighbor_funding")
+        counterexamples.append({"type": "incomplete_neighbor_funding", "neighbors": sorted(unaudited)})
+    if not unaudited and survival_fraction < thresholds.min_neighbor_survival_fraction:
         failed_reasons.append("survival_fraction_below_threshold")
     if max_drop_pct is not None and max_drop_pct > thresholds.max_cliff_drop_pct:
         failed_reasons.append("parameter_cliff_drop_exceeded")
-    if thresholds.max_neighbor_cv is not None and (cv is None or cv > thresholds.max_neighbor_cv):
+    if not unaudited and thresholds.max_neighbor_cv is not None and (cv is None or cv > thresholds.max_neighbor_cv):
         failed_reasons.append("neighbor_variance_cv_exceeded")
         counterexamples.append({
             "type": "neighbor_cv_exceeded",
@@ -1377,6 +1411,7 @@ def _extract_latency_cohorts(
     fallback_baseline_net: float | None,
     *,
     carry_mode: bool = False,
+    fallback_funding_complete: bool | None = None,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     if raw_cohorts is None:
         return None, []
@@ -1426,6 +1461,8 @@ def _extract_latency_cohorts(
             deg_net = _cohort_net_usd(raw_cohorts, carry_mode=carry_mode)
             if deg_net is not None and fallback_baseline_net is not None:
                 base = {"label": "10/310", "net_cash_usd": fallback_baseline_net}
+                if fallback_funding_complete is not None:
+                    base["funding_evidence_complete"] = fallback_funding_complete
                 deg = dict(raw_cohorts)
                 deg.setdefault("label", "310/310_feed250")
                 deg["net_cash_usd"] = deg_net
@@ -1500,10 +1537,14 @@ def attack_latency_degradation(
     raw_cohorts: Any,
     fallback_baseline_net: float | None,
     thresholds: BreakerThresholds,
+    *,
+    require_funding: bool = False,
+    fallback_funding_complete: bool | None = None,
 ) -> dict[str, Any]:
     """Attack 5: Latency / 429 degradation slope check across all non-baseline cohorts."""
     base, degs = _extract_latency_cohorts(
-        raw_cohorts, fallback_baseline_net, carry_mode=thresholds.funding_carry_mode
+        raw_cohorts, fallback_baseline_net, carry_mode=thresholds.funding_carry_mode,
+        fallback_funding_complete=fallback_funding_complete,
     )
     if base is None or not degs:
         killed = thresholds.strict
@@ -1522,6 +1563,13 @@ def attack_latency_degradation(
 
     counterexamples: list[dict[str, Any]] = []
     evaluated: list[dict[str, Any]] = []
+    unaudited = set()
+    if require_funding:
+        for cohort in [base, *degs]:
+            audit = _inspect_funding_evidence(cohort, required=True)
+            if audit["funding_evidence_complete"] is not True:
+                unaudited.add(cohort["label"])
+                counterexamples.append({"type": "incomplete_latency_cohort_funding", "cohort": cohort["label"], **audit})
     for deg in degs:
         deg_net = float(deg["net_cash_usd"])
         net_drop_pct = ((base_net - deg_net) / abs(base_net)) * 100.0 if abs(base_net) > 1e-12 else 0.0
@@ -1545,7 +1593,7 @@ def attack_latency_degradation(
             "orphan_rate": deg_orphan_rate,
             "orphan_rate_jump": orphan_rate_jump,
         })
-        if thresholds.require_degraded_positive and deg_net <= 0.0:
+        if deg["label"] not in unaudited and thresholds.require_degraded_positive and deg_net <= 0.0:
             counterexamples.append({
                 "type": "degraded_cohort_nonpositive",
                 "cohort_label": deg["label"],
@@ -1555,7 +1603,7 @@ def attack_latency_degradation(
                 "degraded_net_usd": deg_net,
                 "net_drop_pct": net_drop_pct,
             })
-        if net_drop_pct > thresholds.max_latency_drop_pct:
+        if base["label"] not in unaudited and deg["label"] not in unaudited and net_drop_pct > thresholds.max_latency_drop_pct:
             counterexamples.append({
                 "type": "latency_degradation_cliff",
                 "cohort_label": deg["label"],
@@ -1635,11 +1683,12 @@ def run_breaker_suite(
         payload, unwrapped, unwrapped.get("windows") if isinstance(unwrapped, Mapping) else None,
         split_role=split_role,
     )
-    declared_track = str(track or (payload.get("track") if isinstance(payload, Mapping) else "")).lower()
+    declared_track = str(track or (payload.get("track") if isinstance(payload, Mapping) else "") or "").lower()
     funding_ev = _inspect_funding_evidence(
         unwrapped, split_role=split_role,
-        required=declared_track in ("2", "02", "track02", "02_hedge_arbitrage"),
+        required=declared_track in ("2", "02", "track02", "02_hedge_arbitrage") if declared_track else None,
     )
+    funding_required = funding_ev["funding_audit_required"]
 
     total_net_usd = math.fsum(w["net_cash_usd"] for w in windows) if windows else (
         math.fsum(symbol_nets.values()) if symbol_nets else None
@@ -1667,7 +1716,7 @@ def run_breaker_suite(
                 raw_latency = mapping_siblings
 
     a1 = attack_loso_concentration(symbol_nets, cfg)
-    a2 = attack_param_neighborhood(raw_neighbors, total_net_usd, cfg)
+    a2 = attack_param_neighborhood(raw_neighbors, total_net_usd, cfg, require_funding=funding_required and cfg.strict)
     a3 = attack_worst_window(
         windows,
         cfg,
@@ -1676,7 +1725,11 @@ def run_breaker_suite(
         funding_evidence=funding_ev,
     )
     a4 = attack_cost_breakeven_sweep(total_net_usd, total_notional, cfg)
-    a5 = attack_latency_degradation(raw_latency, total_net_usd, cfg)
+    a5 = attack_latency_degradation(
+        raw_latency, total_net_usd, cfg,
+        require_funding=funding_required and cfg.strict,
+        fallback_funding_complete=funding_ev["funding_evidence_complete"] if funding_required else None,
+    )
 
     capacity = None
     if isinstance(unwrapped, dict):

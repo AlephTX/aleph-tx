@@ -114,16 +114,32 @@ pub struct Proof {
 }
 
 impl Policy {
-    fn validate(&self) -> Result<BTreeSet<String>> {
+    /// The coin in a funding receipt includes its DEX namespace. Only attach
+    /// receipts for the USDC venues supported by the capture compiler.
+    pub fn venue_id(&self) -> Result<&'static str> {
+        let (venue, symbol) = match self.coin.split_once(':') {
+            None => ("hyperliquid", self.coin.as_str()),
+            Some(("io", symbol)) => ("entropy", symbol),
+            Some(("xyz", symbol)) => ("trade_xyz", symbol),
+            Some(_) => anyhow::bail!("unsupported funding DEX namespace"),
+        };
         ensure!(
-            !self.coin.is_empty()
+            !symbol.is_empty()
                 && self.coin.len() <= 40
-                && self.coin.bytes().all(|b| b.is_ascii_alphanumeric())
-                && (1..=DAY_MS).contains(&self.schedule.interval_ms)
+                && symbol.bytes().all(|b| b.is_ascii_alphanumeric()),
+            "invalid Hyperliquid funding coin"
+        );
+        Ok(venue)
+    }
+
+    fn validate(&self) -> Result<BTreeSet<String>> {
+        self.venue_id()?;
+        ensure!(
+            (1..=DAY_MS).contains(&self.schedule.interval_ms)
                 && self.schedule.offset_ms < self.schedule.interval_ms
                 && (1..=60_000).contains(&self.funding_guard_ms)
                 && self.funding_guard_ms <= self.schedule.interval_ms / 4,
-            "invalid Hyperliquid core funding coin, cadence or guard"
+            "invalid Hyperliquid funding cadence or guard"
         );
         ensure!(
             self.cash_tolerance_quote >= Decimal::ZERO
@@ -195,7 +211,7 @@ pub async fn collect(policy: &Policy, first: u64, last: u64) -> Result<Proof> {
             async move {
                 let rows = collect_ledger(info, policy, &address, first, last, budget)
                     .await
-                    .with_context(|| format!("read public ledger {address}"))?;
+                    .context("read public funding witness ledger")?;
                 Ok::<_, anyhow::Error>((address, rows))
             }
         })

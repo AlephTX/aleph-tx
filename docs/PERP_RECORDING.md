@@ -521,8 +521,12 @@ coverage checks only. [Pyth price endpoint](https://docs.pyth.network/api-refere
 
 ## Audited funding cashflows
 
-Public payment evidence is available for Lighter and Hyperliquid core USDC
-perpetuals. A proof archives the venue responses, contract and witness policy,
+The funding audit supports Lighter, Hyperliquid core and the USDC-settled
+Entropy and trade.xyz perpetuals. For HIP-3, use the full native coin in the
+Hyperliquid policy (for example, `io:NVDA` or `xyz:NVDA`). Both the market
+rate and witness receipts must name this exact coin. The compiler also matches
+the policy to the leg's venue before attaching it.
+A proof archives the venue responses, contract and witness policy,
 the result for each requested hourly slot, and the accepted unit cashflow
 intervals. The audit command reconstructs those intervals from the archive.
 

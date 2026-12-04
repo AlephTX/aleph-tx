@@ -36,6 +36,16 @@ When running multiple single-symbol `entropy_lighter_basis` processes on the sam
 
 Implementation shortfall reports retain the first-leg fill, the cumulative hedge and unwind quantities, and their quantity-weighted prices across retries. A missing price on any component keeps that aggregate price unknown. The reports use configured fee rates. For fills, `fee_source = "configured_rate"` identifies the estimate and `fee_unknown = true` indicates that the venue-paid amount is unknown. The runner does not reconcile funding cash flows and records `funding_reconciled = false`.
 
+The `track02_order_latency` event identifies the network, venue and time in force.
+Its monotonic durations are nanoseconds. `signed_to_submit_ns` includes local
+journaling and risk checks after signing. `submit_to_ack_ns` covers local HTTP
+dispatch through validation of the venue response, including network travel and
+venue processing. `ack_to_terminal_ns` covers subsequent terminal evidence and
+its local journal write. Missing stages are omitted, including the terminal
+duration when reconciliation fails. Count attempts and missing acknowledgements
+alongside per-venue quantiles. Matching-engine arrival and one-way latency
+require independent evidence.
+
 ## 4. Emergency Kill Switch, Cancel Semantics & Restart Barrier
 
 - **Kill Switch (`kill_switch_path`, e.g. `state/KILL_SWITCH`)**:

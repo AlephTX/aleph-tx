@@ -401,6 +401,8 @@ pub fn run_check(track: TrackKind, config_path: &Path) -> Result<serde_json::Val
                 "allowlisted_symbols": cfg.allowlisted_symbols,
                 "arms": cfg.arms.len(),
                 "arm_ioc_exit_delay_ms": arm_ioc_exit_delay_ms,
+                "arm_maker_activation_delay_ms": cfg.arms.iter().map(|arm| arm.effective_maker_activation_delay_ms()).collect::<Vec<_>>(),
+                "arm_cancel_delay_ms": cfg.arms.iter().map(|arm| arm.cancel_delay_ms).collect::<Vec<_>>(),
                 "defense_enabled": cfg.defense.is_some(),
                 "declared_end_ms": cfg.declared_end_ms,
                 "terminal_drain_ms": cfg.terminal_drain_ms,

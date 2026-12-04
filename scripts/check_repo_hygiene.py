@@ -5,14 +5,16 @@ Verifies:
   1. `src/native/lighter-signer-linux-amd64.so` matches the pinned SHA-256 digest.
   2. `src/strategy/inventory_neutral_mm.rs` matches the pinned SHA-256 digest.
   3. `.claude/settings.json` enforces non-empty deny rules and forbids wildcard make/rm/git-push allows.
-  4. Rust source files under `src/**/*.rs` and `crates/**/*.rs` obey `<= 800 LOC` or grandfathered ratchet ceilings,
-     and listed grandfathered files still exist and have not shrunk >10% below their recorded ceiling.
+  4. Tracked and non-ignored Rust files obey `<= 800 LOC` or grandfathered ratchet ceilings.
+  5. The Git index excludes the local handoff and agent state, without inspecting their contents.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -44,12 +46,44 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _git_paths(repo_root: Path, *args: str) -> set[str]:
+    result = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-files", "-z", *args], capture_output=True, check=True
+    )
+    return {os.fsdecode(path) for path in result.stdout.split(b"\0") if path}
+
+
+def _is_local_agent_path(rel: str) -> bool:
+    parts = rel.casefold().split("/")
+    return parts[-1] == "agent_handoff.md" or ".agent-state" in parts
+
+
 def run_hygiene_checks(
     repo_root: Path = REPO_ROOT,
     ratchet_path: Path | None = None,
 ) -> list[str]:
     """Return a list of hygiene violation strings (empty means all passed)."""
     errors: list[str] = []
+
+    if (repo_root / ".git").exists():
+        try:
+            indexed = _git_paths(repo_root, "--cached")
+            untracked_rs = _git_paths(repo_root, "--others", "--exclude-standard", "--", "*.rs")
+        except (OSError, subprocess.CalledProcessError):
+            errors.append("could not enumerate repository paths from Git")
+            rust_paths: set[str] = set()
+        else:
+            denied = sorted(rel for rel in indexed if _is_local_agent_path(rel))
+            errors.extend(f"local-only path in Git index: {rel!r}" for rel in denied)
+            rust_paths = {rel for rel in indexed if rel.endswith(".rs")} | untracked_rs
+    else:
+        # Source archives lack a Git index. Keep the source tree ratchet available there.
+        rust_paths = {
+            path.relative_to(repo_root).as_posix()
+            for directory in ("src", "crates", "tests", "examples", "benches")
+            for path in (repo_root / directory).rglob("*.rs")
+        }
+        rust_paths.update(path.name for path in repo_root.glob("*.rs"))
 
     signer_path = repo_root / "src" / "native" / "lighter-signer-linux-amd64.so"
     if not signer_path.is_file():
@@ -106,32 +140,23 @@ def run_hygiene_checks(
         if not src_root.is_dir():
             errors.append(f"missing Rust source root: {src_root}")
         else:
-            rs_roots = [src_root]
-            crates_root = repo_root / "crates"
-            if crates_root.is_dir():
-                rs_roots.append(crates_root)
-
-            observed_counts: dict[str, int] = {}
-            for root_dir in rs_roots:
-                for rs_file in sorted(root_dir.rglob("*.rs")):
-                    rel = rs_file.relative_to(repo_root).as_posix()
-                    line_count = len(rs_file.read_bytes().splitlines())
-                    observed_counts[rel] = line_count
-                    ceiling = ceilings.get(rel, max_new)
-                    if line_count > ceiling:
-                        kind = "ratchet ceiling" if rel in ceilings else f"new-file limit ({max_new})"
-                        errors.append(f"{rel}: {line_count} LOC exceeds {kind} ({ceiling})")
-
-            for rel, ceiling in sorted(ceilings.items()):
-                if not (repo_root / rel).is_file():
-                    errors.append(f"{rel}: grandfathered ratchet entry missing on disk")
+            resolved_root = repo_root.resolve()
+            for rel in sorted(rust_paths | ceilings.keys()):
+                if _is_local_agent_path(rel):
                     continue
-                actual = observed_counts.get(rel)
-                if actual is None:
-                    actual = len((repo_root / rel).read_bytes().splitlines())
-                if ceiling > max_new and actual < int(ceiling * 0.90):
+                rs_file = repo_root / rel
+                if rs_file.is_symlink() or not rs_file.resolve().is_relative_to(resolved_root) or not rs_file.is_file():
+                    if rel in ceilings:
+                        errors.append(f"{rel}: grandfathered ratchet entry missing on disk")
+                    continue
+                line_count = len(rs_file.read_bytes().splitlines())
+                ceiling = ceilings.get(rel, max_new)
+                if line_count > ceiling:
+                    kind = "ratchet ceiling" if rel in ceilings else f"new-file limit ({max_new})"
+                    errors.append(f"{rel}: {line_count} LOC exceeds {kind} ({ceiling})")
+                if ceiling > max_new and line_count < int(ceiling * 0.90):
                     errors.append(
-                        f"{rel}: {actual} LOC dropped >10% below ratchet ceiling ({ceiling}); "
+                        f"{rel}: {line_count} LOC dropped >10% below ratchet ceiling ({ceiling}); "
                         f"tighten or remove entry in {effective_ratchet.name}"
                     )
 

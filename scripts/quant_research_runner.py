@@ -117,58 +117,33 @@ def _format_kill_reason(breaker_report: Mapping[str, Any]) -> str:
     return "; ".join(parts)
 
 
-def _is_missing_evidence_only_kill(breaker_report: Mapping[str, Any]) -> bool:
-    """Return True when every killed attack failed solely on missing/unrun evidence."""
-    killed_attacks = list(breaker_report.get("killed_attacks") or [])
+def _evidence_rejection(breaker_report: Mapping[str, Any]) -> tuple[str, list[str]] | None:
+    """Classify missing experiments and missing coverage before recording a strategy as dead."""
     attacks = breaker_report.get("attacks")
-    if not killed_attacks or not isinstance(attacks, Mapping):
-        return False
-    saw_reason = False
-    for atk_name in killed_attacks:
-        entry = attacks.get(atk_name)
-        if not isinstance(entry, Mapping):
-            return False
-        ces = entry.get("counterexamples")
-        if not isinstance(ces, list) or not ces:
-            return False
-        for ce in ces:
-            if not isinstance(ce, Mapping):
-                return False
-            if ce.get("type"):
-                return False
-            reason = str(ce.get("reason") or "").strip().lower()
-            if not (reason.startswith("missing_") or reason == "not_evaluated"):
-                return False
-            saw_reason = True
-    return saw_reason
-
-
-def _is_coverage_only_kill(breaker_report: Mapping[str, Any]) -> bool:
-    """Return True when every killed attack failed solely on 10h coverage / unrun evidence."""
-    killed_attacks = list(breaker_report.get("killed_attacks") or [])
-    attacks = breaker_report.get("attacks")
-    if not killed_attacks or not isinstance(attacks, Mapping):
-        return False
-    saw_coverage = False
-    for atk_name in killed_attacks:
-        entry = attacks.get(atk_name)
-        if not isinstance(entry, Mapping):
-            return False
-        ces = entry.get("counterexamples")
-        if not isinstance(ces, list) or not ces:
-            return False
-        for ce in ces:
-            if not isinstance(ce, Mapping):
-                return False
-            ce_type = str(ce.get("type") or "").strip().lower()
-            reason = str(ce.get("reason") or "").strip().lower()
-            if ce_type in ("incomplete_10h_coverage", "unverified_funding_settlement_slots"):
-                saw_coverage = True
-            elif not ce_type and (reason.startswith("missing_") or reason == "not_evaluated"):
-                continue
-            else:
-                return False
-    return saw_coverage
+    killed = breaker_report.get("killed_attacks") or []
+    if not killed or not isinstance(attacks, Mapping):
+        return None
+    coverage_reasons = {
+        "incomplete_10h_coverage", "unverified_funding_settlement_slots", "missing_funding_slot_audit",
+        "incomplete_neighbor_funding", "incomplete_latency_cohort_funding",
+    }
+    missing_coverage = []
+    for name in killed:
+        attack = attacks.get(name)
+        examples = attack.get("counterexamples") if isinstance(attack, Mapping) else None
+        if not isinstance(examples, list) or not examples:
+            return None
+        for example in examples:
+            if not isinstance(example, Mapping):
+                return None
+            reason = str(example.get("type") or example.get("reason") or "")
+            if reason in coverage_reasons:
+                if reason not in missing_coverage:
+                    missing_coverage.append(reason)
+            elif not (reason.startswith("missing_") or reason == "not_evaluated"):
+                return None
+    status = "REJECTED_INCOMPLETE_COVERAGE" if missing_coverage else "INCOMPLETE_EVIDENCE"
+    return status, missing_coverage
 
 
 def run_research_pipeline(
@@ -285,15 +260,11 @@ def run_research_pipeline(
     coverage_ok = cov_flag is True
     terminal_ok = tearsheet["coverage_evidence"]["terminal_confirmed_all_windows"]
     capacity = breaker_report.get("capacity_evidence")
+    rejection = _evidence_rejection(breaker_report) if verdict == "BREAKER_KILLED" else None
     if capacity and capacity["execution_feasible"] is False:
         recommended_status = "REJECTED_EXECUTION_CAPACITY"
     elif verdict == "BREAKER_KILLED":
-        if _is_missing_evidence_only_kill(breaker_report):
-            recommended_status = "INCOMPLETE_EVIDENCE"
-        elif _is_coverage_only_kill(breaker_report):
-            recommended_status = "REJECTED_INCOMPLETE_COVERAGE"
-        else:
-            recommended_status = "DEAD"
+        recommended_status = rejection[0] if rejection else "DEAD"
     elif not coverage_ok or breaker_report["summary"]["funding_evidence_complete"] is False:
         recommended_status = "REJECTED_INCOMPLETE_COVERAGE"
     elif (not terminal_ok or breaker_report["not_evaluated_attacks"]
@@ -317,7 +288,7 @@ def run_research_pipeline(
                 else "incomplete_10h_coverage"
             )
         else:
-            kill_reason = formatted_reason or "unverified_funding_settlement_slots"
+            kill_reason = ", ".join(rejection[1]) if rejection else "unverified_funding_settlement_slots"
     else:
         kill_reason = ""
     tearsheet["recommended_status"] = recommended_status

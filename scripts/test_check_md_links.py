@@ -84,7 +84,7 @@ class TestCheckMdLinks(unittest.TestCase):
             self.assertIn("broken markdown anchor 'doc.md#also-missing'", errors[2])
             self.assertEqual(main(["--root", str(root)]), 1)
 
-    def test_gitignored_missing_target_is_skipped(self) -> None:
+    def test_local_agent_state_reference_is_skipped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             subprocess.run(["git", "init", "-q", str(root)], check=True)
@@ -99,6 +99,21 @@ class TestCheckMdLinks(unittest.TestCase):
             self.assertEqual(files_checked, 1)
             self.assertEqual(links_checked, 1)
             self.assertEqual(main(["--root", str(root)]), 0)
+
+    def test_ignored_document_cannot_satisfy_a_tracked_link(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            (root / ".gitignore").write_text("design.md\n", encoding="utf-8")
+            (root / "README.md").write_text("[Design](design.md)\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", ".gitignore", "README.md"], check=True)
+
+            expected = ["README.md:1: missing link target 'design.md'"]
+            self.assertEqual(check_md_links(repo_root=root)[0], expected)
+            (root / "design.md").write_text("# Local design\n", encoding="utf-8")
+            self.assertEqual(check_md_links(repo_root=root)[0], expected)
+            subprocess.run(["git", "-C", str(root), "add", "-f", "design.md"], check=True)
+            self.assertEqual(check_md_links(repo_root=root)[0], [])
 
 
 if __name__ == "__main__":

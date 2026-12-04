@@ -118,3 +118,33 @@ fn rate_gaps_are_explicit_and_a_witness_must_be_distinct() {
     policy.public_witness_addresses[1] = A.into();
     assert!(reconcile(&policy, &raw).is_err());
 }
+
+#[test]
+fn hip3_witnesses_match_the_full_coin_and_settlement_venue() {
+    for (coin, venue) in [("xyz:NVDA", "trade_xyz"), ("io:NVDA", "entropy")] {
+        let (mut policy, mut raw) = evidence();
+        policy.coin = coin.into();
+        raw.market_rates[0].coin = coin.into();
+        for row in raw.public_ledger.values_mut().flatten() {
+            row.delta.coin = coin.into();
+        }
+        assert_eq!(policy.venue_id().unwrap(), venue);
+        assert_eq!(
+            reconcile(&policy, &raw)
+                .unwrap()
+                .witnessed_settlements
+                .len(),
+            1
+        );
+        raw.public_ledger.get_mut(B).unwrap()[0].delta.coin = "NVDA".into();
+        assert_eq!(
+            reconcile(&policy, &raw).unwrap().slots[0].rejection,
+            Some(Rejection::TooFewWitnesses)
+        );
+    }
+    let (mut policy, _) = evidence();
+    for coin in ["xyz:", ":NVDA", "xyz:io:NVDA", "other:NVDA"] {
+        policy.coin = coin.into();
+        assert!(policy.venue_id().is_err());
+    }
+}

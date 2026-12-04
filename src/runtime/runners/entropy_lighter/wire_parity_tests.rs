@@ -390,6 +390,33 @@ async fn entropy_and_lighter_wire_requests_match_journal_intents_after_precision
     )
     .await
     .unwrap();
+    // The next IOC has a different COI. Its submit is acknowledged, but the mock
+    // history still only proves the first order. Its acknowledgement must survive
+    // the failed terminal reconciliation.
+    let err = execute_live_leg(
+        &mut ctx,
+        &LiveLegOrder {
+            leg: SequentialLeg::Lighter,
+            client_id: "missing-terminal",
+            is_buy: true,
+            qty: d("1"),
+            limit_price: d("100.12"),
+            reduce_only: false,
+            intent_kind: ExecutionIntentKind::RiskIncreasingEntry,
+            time_in_force: OmsTimeInForce::Ioc,
+            now_ms: 10_030,
+        },
+    )
+    .await;
+    assert!(err.is_err());
+    assert!(ctx.active_reservations.contains_key("missing-terminal"));
+    assert_eq!(
+        gateway
+            .latency_histogram()
+            .snapshot(aleph_domain::PipelineLatencyStage::WireToAck)
+            .count,
+        4,
+    );
     hl_srv.abort();
     lt_srv.abort();
     assert_eq!(lt_filled, d("1.0"));

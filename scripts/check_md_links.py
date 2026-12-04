@@ -4,8 +4,8 @@
 Scans tracked `.md` files (`git ls-files '*.md'`) for Markdown links `[text](target)`
 and HTML `<a href="...">` links:
   - Ignores `http://`, `https://`, `mailto:`, and other non-file URI schemes.
-  - Verifies relative file targets exist on disk (skipping missing paths matched by
-    `.gitignore` via `git check-ignore`, e.g., local-only `.agent-state/` artifacts).
+  - Verifies relative file targets are present in the Git index and on disk.
+    Local agent-state references are exempt.
   - For `.md` targets with `#anchor`, verifies the fragment matches a GitHub-style
     heading slug or an explicit `<a id="...">` / `<a name="...">` / `id="..."` anchor.
 """
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -134,34 +135,15 @@ def extract_links_from_markdown(text: str) -> list[tuple[int, str]]:
     return links
 
 
-def list_tracked_markdown_files(repo_root: Path) -> list[Path]:
-    """List tracked `.md` files via `git ls-files`, falling back to globbing if not a git repo."""
-    if (repo_root / ".git").exists():
-        proc = subprocess.run(
-            ["git", "-C", str(repo_root), "ls-files", "-z", "--", "*.md"],
-            capture_output=True,
-            check=False,
-        )
-        if proc.returncode == 0:
-            entries = [entry.decode("utf-8") for entry in proc.stdout.split(b"\0") if entry]
-            return [repo_root / rel for rel in sorted(entries)]
-    return sorted(repo_root.rglob("*.md"))
-
-
-def _git_ignored_paths(repo_root: Path, rel_paths: list[str]) -> set[str]:
-    """Return the subset of `rel_paths` matched by `.gitignore`."""
-    if not rel_paths or not (repo_root / ".git").exists():
-        return set()
-    payload = "\0".join(rel_paths).encode("utf-8") + b"\0"
+def _indexed_paths(repo_root: Path) -> set[Path] | None:
+    if not (repo_root / ".git").exists():
+        return None
     proc = subprocess.run(
-        ["git", "-C", str(repo_root), "check-ignore", "--stdin", "-z"],
-        input=payload,
+        ["git", "-C", str(repo_root), "ls-files", "-z"],
         capture_output=True,
-        check=False,
+        check=True,
     )
-    if proc.returncode not in (0, 1):
-        return set()
-    return {item.decode("utf-8") for item in proc.stdout.split(b"\0") if item}
+    return {repo_root / os.fsdecode(item) for item in proc.stdout.split(b"\0") if item}
 
 
 def check_md_links(
@@ -173,9 +155,17 @@ def check_md_links(
     Returns `(errors, files_checked, links_checked)`.
     """
     resolved_root = repo_root.resolve()
-    md_files = list(files) if files is not None else list_tracked_markdown_files(resolved_root)
+    indexed = _indexed_paths(resolved_root)
+    indexed_dirs: set[Path] = set()
+    if indexed is not None:
+        for path in indexed:
+            indexed_dirs.update(path.parents)
+    if files is not None:
+        md_files = list(files)
+    else:
+        candidates = indexed if indexed is not None else resolved_root.rglob("*.md")
+        md_files = sorted(path for path in candidates if path.suffix == ".md" and path.is_file())
     anchor_cache: dict[Path, set[str]] = {}
-    missing_candidates: list[tuple[str, int, str, str | None]] = []
     errors: list[str] = []
     links_checked = 0
 
@@ -195,18 +185,15 @@ def check_md_links(
             path_part = unquote(path_part.split("?", 1)[0])
             frag = unquote(frag_raw)
 
-            if not path_part:
-                target = abs_md
-            else:
-                target = (abs_md.parent / path_part).resolve()
-
-            if not target.exists():
-                rel_target: str | None = None
-                try:
-                    rel_target = target.relative_to(resolved_root).as_posix()
-                except ValueError:
-                    rel_target = None
-                missing_candidates.append((src_rel, lineno, raw_target, rel_target))
+            target = Path(os.path.abspath(abs_md.parent / path_part)) if path_part else abs_md
+            if target.is_relative_to(resolved_root):
+                local = target.relative_to(resolved_root)
+                if ".agent-state" in local.parts or local.name == "AGENT_HANDOFF.md":
+                    continue
+            if not target.exists() or (
+                indexed is not None and target not in indexed and target not in indexed_dirs
+            ):
+                errors.append(f"{src_rel}:{lineno}: missing link target '{raw_target}'")
                 continue
 
             if has_hash and frag and target.suffix.lower() == ".md":
@@ -216,13 +203,6 @@ def check_md_links(
                     anchor_cache[target] = known_anchors
                 if frag not in known_anchors:
                     errors.append(f"{src_rel}:{lineno}: broken markdown anchor '{raw_target}' (missing #{frag})")
-
-    check_rels = [rel for _, _, _, rel in missing_candidates if rel is not None]
-    ignored_rels = _git_ignored_paths(resolved_root, check_rels)
-    for src_rel, lineno, raw_target, rel_target in missing_candidates:
-        if rel_target is not None and rel_target in ignored_rels:
-            continue
-        errors.append(f"{src_rel}:{lineno}: missing link target '{raw_target}'")
 
     errors.sort()
     return errors, len(md_files), links_checked

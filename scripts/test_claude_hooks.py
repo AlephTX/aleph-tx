@@ -1694,6 +1694,7 @@ class SealedEvalGatewayTests(unittest.TestCase):
                 rep = {
                     "terminal_drain_verified": True,
                     "portfolio_unverified_settlement_slots": 0,
+                    "portfolio_realized_funding_net_usd": 0.0,
                     "track": "02_hedge_arbitrage",
                     "realized_pnl_usd": 6.0,
                     "unrealized_pnl_usd": 0.0,
@@ -1737,6 +1738,8 @@ class SealedEvalGatewayTests(unittest.TestCase):
                         },
                     ],
                 }
+                for pair in rep["pairs"]:
+                    pair["funding_attribution"] = {"unverified_settlement_slots": 0, "realized_funding_net_usd": 0.0}
                 return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rep), stderr="")
 
             r_t2 = _run("t2.json", {"track": "2", "windows": wins, "min_m_cum_trials": 1109}, _fake_t2)

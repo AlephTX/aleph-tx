@@ -374,39 +374,24 @@ pub(super) fn load_and_filter_basis_frames(
 ) -> Result<Vec<BasisReplayFrame>> {
     let perp_frames = load_perp_frames_from_path(tape_path)?;
     let ccy = extract_tape_currencies_with_fallback(tape_path, fallback_currencies);
-    let mut basis_frames = basis_frames_from_perp_frames(
+    convert_perp_frames(
         &perp_frames,
-        0,
-        Decimal::ONE,
-        Decimal::ONE,
-        cfg.tape_session_regime,
-    )?;
-    if cfg.use_dynamic_session_regime {
-        for frame in &mut basis_frames {
-            frame.regime = crate::strategy::basis_core::session_regime_at(frame.now_ms);
-        }
-    }
-    basis_frames
-        .retain(|f| f.now_ms >= cfg.window.warmup_start_ms && f.now_ms <= cfg.window.drain_end_ms);
-    for f in &mut basis_frames {
-        for (i, c) in ccy.iter().enumerate() {
-            if c != "UNKNOWN" {
-                for s in &mut f.leg_settlements[i] {
-                    if s.settlement_currency.is_empty()
-                        || s.settlement_currency.eq_ignore_ascii_case("UNKNOWN")
-                    {
-                        s.settlement_currency = c.clone();
-                    }
-                }
-            }
-        }
-    }
-    ensure!(
-        !basis_frames.is_empty(),
-        "no paired basis frames inside configured replay window for '{}'",
-        tape_path.display()
-    );
-    Ok(basis_frames)
+        PerpFrameConvertCfg {
+            primary_leg: 0,
+            primary_base_per_contract: Decimal::ONE,
+            hedge_base_per_contract: Decimal::ONE,
+            default_regime: cfg.tape_session_regime,
+            use_dynamic_session_regime: cfg.use_dynamic_session_regime,
+        },
+        PerpFrameCursor::new(cfg.window.warmup_start_ms, cfg.window.drain_end_ms),
+        str_pair_refs(&ccy),
+    )
+    .with_context(|| {
+        format!(
+            "converting paired basis frames for '{}'",
+            tape_path.display()
+        )
+    })
 }
 
 fn collect_leg_settlements(

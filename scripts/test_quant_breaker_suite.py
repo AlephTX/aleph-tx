@@ -164,6 +164,30 @@ class QuantBreakerSuiteTest(unittest.TestCase):
         self.assertTrue(any(cx.get("cohort_label") == "450ms" for cx in a5_bad["counterexamples"]))
         self.assertEqual(a5_bad["metrics"]["worst_cohort_label"], "450ms")
 
+    def test_attack5_list_reports_worst_net_and_attributes_orphan_breach_to_its_arm(self) -> None:
+        payload = _healthy_payload()
+        payload["latency_cohorts"] = [
+            {"label": "worst_net", "net_cash_usd": 60.0, "orphan_rate": 0.01},
+            {"label": "degraded", "net_cash_usd": 85.0, "orphan_rate": 0.02},
+            {"label": "baseline", "net_cash_usd": 100.0, "orphan_rate": 0.01},
+            {"label": "orphan_stress", "net_cash_usd": 90.0, "orphan_rate": 0.20},
+        ]
+
+        result = run_breaker_suite(payload)
+        attack = result["attacks"]["attack_5_latency_degradation"]
+        self.assertEqual(result["verdict"], "BREAKER_KILLED")
+        self.assertEqual(
+            [(item["type"], item["cohort_label"]) for item in attack["counterexamples"]],
+            [("orphan_rate_jump_breach", "orphan_stress")],
+        )
+        metrics = attack["metrics"]
+        self.assertEqual(metrics["baseline_label"], "baseline")
+        self.assertEqual(metrics["degraded_label"], "degraded")
+        self.assertEqual(metrics["degraded_net_usd"], 85.0)
+        self.assertEqual(metrics["worst_cohort_label"], "worst_net")
+        self.assertEqual(metrics["worst_net_usd"], 60.0)
+        self.assertCountEqual(metrics["evaluated_cohorts"], ["degraded", "worst_net", "orphan_stress"])
+
     def test_track03_rows_and_strict_mode_on_missing_cohorts(self) -> None:
         t3 = {
             "rows": [
@@ -741,6 +765,49 @@ class QuantBreakerSuiteTest(unittest.TestCase):
         self.assertTrue(
             any(ce.get("type") == "unverified_funding_settlement_slots" for ce in res_unv["counterexamples"])
         )
+
+    def test_required_funding_rejects_native_portfolio_zero_with_unaudited_child(self) -> None:
+        from quant_breaker_suite import _inspect_funding_evidence
+
+        flat = dict.fromkeys(
+            ("traded_notional_usd", "peak_gross_notional_usd", "terminal_inv_primary", "terminal_inv_hedge"), 0.0
+        )
+        known = {"funding_attribution": {"unverified_settlement_slots": 0}}
+        traded = {**flat, "traded_notional_usd": 10.0, "peak_gross_notional_usd": 5.0}
+        def inspect(children, **kw):
+            native = {"portfolio_unverified_settlement_slots": 0, "symbols": [{"report": c} for c in children], **kw}
+            return _inspect_funding_evidence({"windows": [native]}, required=True)["funding_evidence_complete"]
+
+        # Native CLI output has no explicit track label.
+        self.assertTrue(_inspect_funding_evidence({"portfolio_unverified_settlement_slots": 0})["funding_audit_required"])
+        self.assertFalse(_inspect_funding_evidence({"portfolio_unverified_settlement_slots": 0})["funding_evidence_complete"])
+        scalar_breakdown = {"portfolio_unverified_settlement_slots": 0, "symbols": {"NVDA": 2.0}}
+        self.assertFalse(_inspect_funding_evidence(scalar_breakdown, required=True)["funding_evidence_complete"])
+        self.assertIsNone(_inspect_funding_evidence(scalar_breakdown, required=False)["funding_evidence_complete"])
+        self.assertFalse(inspect([known, traded]))
+        self.assertFalse(inspect([known, traded], funding_evidence_complete=True))
+        self.assertFalse(inspect([known], symbol_count=2))
+        self.assertFalse(inspect([known, {**flat, "funding_evidence_complete": False}]))
+        self.assertTrue(inspect([known, flat]))
+        self.assertTrue(inspect([known, {**traded, "funding_evidence_complete": True}]))
+
+    def test_track02_positive_auxiliary_arms_require_their_own_funding_evidence(self) -> None:
+        verified = {"funding_evidence_complete": True, "net_cash_usd": 10.0}
+        missing = {"net_cash_usd": 9.5, "portfolio_unverified_settlement_slots": 0,
+                   "symbols": [{"report": {"traded_notional_usd": 50.0}}]}
+        def run(arm):
+            return run_breaker_suite(
+                {"windows": [verified], "param_neighborhood": [dict(arm, label="neighbor")],
+                 "latency_cohorts": {"baseline": verified, "degraded": arm}},
+                track="2", thresholds=BreakerThresholds(strict=True),
+            )["attacks"]
+
+        attacks = run(missing)
+        for key, kind in [("attack_2_param_neighborhood", "incomplete_neighbor_funding"),
+                          ("attack_5_latency_degradation", "incomplete_latency_cohort_funding")]:
+            self.assertEqual(attacks[key]["status"], "BREAKER_KILLED")
+            self.assertIn(kind, {x.get("type") for x in attacks[key]["counterexamples"]})
+            self.assertEqual(run(verified)[key]["status"], "SURVIVED")
 
 
 if __name__ == "__main__":

@@ -260,6 +260,9 @@ impl SyntheticRateLimitBurst {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ReplayExecutionLatencyConfig {
+    /// Fixed strategy clock anchored at warm-up start. Requires a frame at each order arrival.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_interval_ms: Option<std::num::NonZeroU64>,
     /// Execution arrival delay on primary-leg IOC/taker orders (`ms`, default `0`).
     pub primary_order_delay_ms: u64,
     /// Execution arrival delay on hedge-leg IOC/taker orders (`ms`, default `0`).
@@ -311,6 +314,7 @@ pub struct ReplayExecutionLatencyConfig {
 impl Default for ReplayExecutionLatencyConfig {
     fn default() -> Self {
         Self {
+            decision_interval_ms: None,
             primary_order_delay_ms: 0,
             hedge_order_delay_ms: 0,
             primary_feed_delay_ms: 0,
@@ -336,6 +340,12 @@ impl Default for ReplayExecutionLatencyConfig {
 
 impl ReplayExecutionLatencyConfig {
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.decision_interval_ms.is_none()
+                || self.execution_mode == ReplayExecutionMode::SequentialBounded,
+            "an independent decision clock requires sequential_bounded replay"
+        );
+
         if let Some(budget) = &self.order_budget {
             budget.validate()?;
         }
@@ -418,6 +428,8 @@ impl BasisReplayConfig {
 /// Full report emitted by [`run_continuous_basis_replay`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BasisReplayReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_interval_ms: Option<std::num::NonZeroU64>,
     pub eval_duration_ms: u64,
     pub observed_eval_span_ms: u64,
     pub max_eval_gap_ms: u64,
@@ -490,10 +502,16 @@ pub struct BasisReplayReport {
     pub track02_carry_urgent_flattens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub funding_attribution: Option<funding::FundingTimelineAttribution>,
+    /// True only if all held intervals had a known funding clock and all exposed slots reconciled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding_evidence_complete: Option<bool>,
 }
 
+#[path = "basis_replay_frame_cursor.rs"]
+mod frame_cursor;
 #[path = "basis_replay_funding.rs"]
 mod funding;
+use frame_cursor::PerpFrameCursor;
 pub use funding::{FundingTimelineAttribution, LegSettledFunding};
 use funding::{FundingTimelineTracker, LegTouchFill, ReplayCashLedger, fill_leg_at_touch};
 
@@ -3067,6 +3085,10 @@ impl<'a> ReplaySession<'a> {
         sym_idx: usize,
     ) -> Result<Self> {
         cfg.validate()?;
+        ensure!(
+            cfg.execution_latency.decision_interval_ms.is_none(),
+            "an independent decision clock requires the same-kernel evaluator"
+        );
         let burst_len = cfg.execution_latency.synthetic_rate_limit_bursts.len();
         Ok(Self {
             cfg,
@@ -3663,6 +3685,12 @@ impl<'a> ReplaySession<'a> {
             track02_carry_holds: self.runner.track02_carry_holds,
             track02_carry_urgent_flattens: self.runner.track02_carry_urgent_flattens,
             funding_attribution: None,
+            funding_evidence_complete: Some(
+                self.runner.ledger.traded_notional_usd == 0.0
+                    && self.peak_gross_notional_usd == 0.0
+                    && self.runner.inv_primary.is_zero()
+                    && self.runner.inv_hedge.is_zero(),
+            ),
         })?;
         Ok((report, portfolio_blocked))
     }
@@ -3712,6 +3740,7 @@ struct FinalizeReportInput<'a> {
     track02_carry_holds: u64,
     track02_carry_urgent_flattens: u64,
     funding_attribution: Option<FundingTimelineAttribution>,
+    funding_evidence_complete: Option<bool>,
 }
 
 fn build_basis_replay_report(inp: FinalizeReportInput<'_>) -> Result<BasisReplayReport> {
@@ -3788,6 +3817,7 @@ fn build_basis_replay_report(inp: FinalizeReportInput<'_>) -> Result<BasisReplay
     let terminal_closable_l1 = closable_p && closable_h;
 
     Ok(BasisReplayReport {
+        decision_interval_ms: inp.cfg.execution_latency.decision_interval_ms,
         eval_duration_ms: inp.cfg.window.eval_duration_ms(),
         observed_eval_span_ms,
         max_eval_gap_ms: effective_max_eval_gap_ms,
@@ -3835,6 +3865,7 @@ fn build_basis_replay_report(inp: FinalizeReportInput<'_>) -> Result<BasisReplay
         track02_carry_holds: inp.track02_carry_holds,
         track02_carry_urgent_flattens: inp.track02_carry_urgent_flattens,
         funding_attribution: inp.funding_attribution,
+        funding_evidence_complete: inp.funding_evidence_complete,
     })
 }
 
@@ -3903,7 +3934,7 @@ struct PerpFrameConvertCfg {
 fn perp_frame_to_basis_frame(
     frame: &PerpFrame,
     idx: usize,
-    prev_ms: &mut u64,
+    cursor: &mut PerpFrameCursor,
     cfg: PerpFrameConvertCfg,
     leg_currencies: [&str; 2],
 ) -> Result<Option<BasisReplayFrame>> {
@@ -3915,14 +3946,9 @@ fn perp_frame_to_basis_frame(
         use_dynamic_session_regime,
     } = cfg;
     let hedge_leg = 1 - primary_leg;
-    ensure!(frame.now_ms > 0, "frame {idx}: now_ms must be > 0");
-    if *prev_ms > 0 {
-        ensure!(
-            frame.now_ms > *prev_ms,
-            "frame {idx}: non-increasing timestamp"
-        );
+    if !cursor.observe(frame, idx, primary_leg, leg_currencies)? {
+        return Ok(None);
     }
-    *prev_ms = frame.now_ms;
     let Some(primary) = perp_book_to_leg_book(
         frame.now_ms,
         &frame.legs[primary_leg].book,
@@ -3964,11 +3990,7 @@ fn perp_frame_to_basis_frame(
         funding_clock,
         hedge_rtt_ms: None,
         realized_vol_bps_per_sqrt_s: None,
-        leg_settlements: same_kernel_helpers::build_leg_settled_funding(
-            frame,
-            primary_leg,
-            leg_currencies,
-        ),
+        leg_settlements: cursor.take_settlements(),
     }))
 }
 
@@ -3985,8 +4007,6 @@ pub fn basis_frames_from_perp_frames(
         primary_base_per_contract > Decimal::ZERO && hedge_base_per_contract > Decimal::ZERO,
         "base_per_contract multipliers must be > 0"
     );
-    let mut out = Vec::with_capacity(frames.len());
-    let mut prev_ms = 0_u64;
     let conv_cfg = PerpFrameConvertCfg {
         primary_leg,
         primary_base_per_contract,
@@ -3994,13 +4014,28 @@ pub fn basis_frames_from_perp_frames(
         default_regime,
         use_dynamic_session_regime: false,
     };
+    convert_perp_frames(
+        frames,
+        conv_cfg,
+        PerpFrameCursor::new(0, u64::MAX),
+        ["UNKNOWN"; 2],
+    )
+}
+
+fn convert_perp_frames(
+    frames: &[PerpFrame],
+    conv_cfg: PerpFrameConvertCfg,
+    mut cursor: PerpFrameCursor,
+    currencies: [&str; 2],
+) -> Result<Vec<BasisReplayFrame>> {
+    let mut out = Vec::with_capacity(frames.len());
     for (idx, frame) in frames.iter().enumerate() {
-        if let Some(bf) =
-            perp_frame_to_basis_frame(frame, idx, &mut prev_ms, conv_cfg, ["UNKNOWN", "UNKNOWN"])?
+        if let Some(bf) = perp_frame_to_basis_frame(frame, idx, &mut cursor, conv_cfg, currencies)?
         {
             out.push(bf);
         }
     }
+    cursor.require_delivered()?;
     ensure!(
         !out.is_empty(),
         "no tradable paired basis frames converted from perp frames"
@@ -4220,53 +4255,7 @@ impl PortfolioReplayManifest {
     }
 }
 
-/// Per-symbol breakdown inside [`PortfolioBasisReplayReport`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PortfolioSymbolResult {
-    pub symbol: String,
-    pub venue_pair: String,
-    pub portfolio_notional_blocked_entries: u64,
-    pub report: BasisReplayReport,
-}
-
-/// Aggregated portfolio replay report across symbols sharing Lighter L1 quota and/or gross cap.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PortfolioBasisReplayReport {
-    pub symbol_count: usize,
-    pub full_10h_symbol_count: usize,
-    pub total_entries_filled: u64,
-    pub total_exits_filled: u64,
-    pub total_delayed_order_misses: u64,
-    pub total_single_leg_orphans: u64,
-    pub total_orphan_unwind_fills: u64,
-    pub total_rate_limit_blocked_entries: u64,
-    pub total_portfolio_notional_blocked_entries: u64,
-    pub total_toxicity_blocked_entries: u64,
-    pub unhedged_terminal_residual_symbols: usize,
-    pub portfolio_realized_pnl_usd: f64,
-    pub portfolio_fees_usd: f64,
-    pub portfolio_net_cash_usd: f64,
-    #[serde(default)]
-    pub portfolio_realized_funding_net_usd: f64,
-    #[serde(default)]
-    pub portfolio_net_cash_with_realized_funding_usd: f64,
-    #[serde(default)]
-    pub portfolio_unverified_settlement_slots: u64,
-    #[serde(default)]
-    pub portfolio_unverified_forecast_funding_estimate_usd: f64,
-    pub portfolio_terminal_mtm_unrealized_usd: f64,
-    pub portfolio_terminal_net_equity_delta_usd: f64,
-    pub portfolio_traded_notional_usd: f64,
-    pub portfolio_breakeven_extra_bps: Option<f64>,
-    pub peak_portfolio_gross_notional_usd: f64,
-    pub peak_portfolio_reserved_gross_notional_usd: f64,
-    pub peak_portfolio_entry_reserved_gross_notional_usd: f64,
-    pub mtm_drift_above_cap_events: u64,
-    pub max_portfolio_drawdown_usd: f64,
-    #[serde(default)]
-    pub track02_allocator_blocked_entries: u64,
-    pub symbols: Vec<PortfolioSymbolResult>,
-}
+pub use same_kernel_portfolio::{PortfolioBasisReplayReport, PortfolioSymbolResult};
 
 enum BasisTapeStream {
     Ndjson {
@@ -4275,10 +4264,8 @@ enum BasisTapeStream {
         line: String,
         line_no: usize,
         frame_idx: usize,
-        prev_ms: u64,
+        cursor: Box<PerpFrameCursor>,
         seen_non_empty: bool,
-        warmup_start_ms: u64,
-        drain_end_ms: u64,
         default_regime: SessionRegime,
         use_dynamic_session_regime: bool,
         leg_settlement_currencies: [String; 2],
@@ -4315,10 +4302,11 @@ impl BasisTapeStream {
             line: String::new(),
             line_no: 0,
             frame_idx: 0,
-            prev_ms: 0,
+            cursor: Box::new(PerpFrameCursor::new(
+                cfg.window.warmup_start_ms,
+                cfg.window.drain_end_ms,
+            )),
             seen_non_empty: false,
-            warmup_start_ms: cfg.window.warmup_start_ms,
-            drain_end_ms: cfg.window.drain_end_ms,
             default_regime: cfg.tape_session_regime,
             use_dynamic_session_regime: cfg.use_dynamic_session_regime,
             leg_settlement_currencies: fallback_currencies,
@@ -4335,10 +4323,8 @@ impl BasisTapeStream {
                 line,
                 line_no,
                 frame_idx,
-                prev_ms,
+                cursor,
                 seen_non_empty,
-                warmup_start_ms,
-                drain_end_ms,
                 default_regime,
                 use_dynamic_session_regime,
                 leg_settlement_currencies,
@@ -4349,6 +4335,7 @@ impl BasisTapeStream {
                     format!("read line {} of '{}'", *line_no + 1, path.display())
                 })?;
                 if bytes == 0 {
+                    cursor.require_delivered()?;
                     ensure!(
                         *yielded > 0,
                         "no paired basis frames inside configured replay window for '{}'",
@@ -4386,7 +4373,7 @@ impl BasisTapeStream {
                 if let Some(bf) = perp_frame_to_basis_frame(
                     &perp_frame,
                     idx,
-                    prev_ms,
+                    cursor,
                     PerpFrameConvertCfg {
                         primary_leg: 0,
                         primary_base_per_contract: Decimal::ONE,
@@ -4395,9 +4382,7 @@ impl BasisTapeStream {
                         use_dynamic_session_regime: *use_dynamic_session_regime,
                     },
                     same_kernel_helpers::str_pair_refs(leg_settlement_currencies),
-                )? && bf.now_ms >= *warmup_start_ms
-                    && bf.now_ms <= *drain_end_ms
-                {
+                )? {
                     *yielded += 1;
                     return Ok(Some(bf));
                 }
@@ -5214,6 +5199,8 @@ struct SameKernelStats {
     needs_reconcile: bool,
 }
 
+#[path = "basis_replay_decision_clock.rs"]
+mod decision_clock;
 #[path = "basis_replay_same_kernel.rs"]
 mod same_kernel;
 #[path = "basis_replay_same_kernel_helpers.rs"]

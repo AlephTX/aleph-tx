@@ -732,9 +732,13 @@ impl<'a> Compiler<'a> {
         let start = payments.partition_point(|p| p.at_ms <= self.last_frame_ms.unwrap_or(now));
         let end = payments.partition_point(|p| p.at_ms <= now);
         let witnessed = &self.config.witnessed_settlements[i];
-        let witness_start =
-            witnessed.partition_point(|p| p.at_ms <= self.last_frame_ms.unwrap_or(now));
-        let witness_end = witnessed.partition_point(|p| p.at_ms <= now);
+        // A ledger witness becomes observable at its exchange timestamp. The guard
+        // is shorter than a funding interval, so valid witnesses retain slot order.
+        let witness_start = witnessed.partition_point(|p| match self.last_frame_ms {
+            Some(prev) => p.exchange_time_ms <= prev,
+            None => p.exchange_time_ms < now,
+        });
+        let witness_end = witnessed.partition_point(|p| p.exchange_time_ms <= now);
         let archived = &self.config.legs[i].archived_contexts;
         let visible = archived.partition_point(|ctx| ctx.available_at_ms <= now);
         let (oracle, forecast) = if let Some(ctx) = archived[..visible].last() {

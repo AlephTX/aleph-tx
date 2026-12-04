@@ -22,7 +22,9 @@ use crate::strategy::sequential_basis::{
     EntropyLighterConfig, SequentialAction, SequentialBasisEngine, SequentialBooksInput,
     SequentialLeg, SequentialLegConstraints, SequentialLegTerminalInput, SessionBandsConfig,
 };
-use aleph_domain::{Bps, Clock, LatencyTrace, PriceTicks, SizeLots, SystemClock, VenueMarketId};
+use aleph_domain::{
+    Bps, Clock, LatencyStage, LatencyTrace, PriceTicks, SizeLots, SystemClock, VenueMarketId,
+};
 use aleph_exec::{ExecutionIntentKind, ExposureReservationLedger, OmsSide, OmsTimeInForce};
 use rust_decimal::Decimal;
 use serde_json::json;
@@ -246,20 +248,60 @@ async fn pre_send_hook_failure_aborts_before_wire_send_with_zero_http_traffic() 
     let (url, nonce_hits, send_hits, srv) =
         spawn_mock_send_server(200, r#"{"code":200,"tx_hash":"0xok"}"#).await;
     let trading = LighterTrading::mock_multi_lane_test_client(&url, 0, 7, None, None);
-    let mut hook_called = false;
+    let mut trace = LatencyTrace::new();
     let err = trading
-        .place_order_with_pre_send_hook(sample_order(), |id| {
-            hook_called = true;
-            assert!(id.client_order_index > 0);
-            anyhow::bail!("journal sync failed before wire send")
-        })
+        .place_order_with_trace(
+            sample_order(),
+            |id| {
+                assert!(id.client_order_index > 0);
+                anyhow::bail!("journal sync failed before wire send")
+            },
+            Some(&mut trace),
+        )
         .await
         .unwrap_err();
     srv.abort();
-    assert!(hook_called);
+    assert_ne!(trace.get(LatencyStage::Signed), 0);
+    assert_eq!(trace.get(LatencyStage::WireSent), 0);
+    assert_eq!(trace.get(LatencyStage::VenueAck), 0);
     assert!(matches!(err, PlaceOrderPreSendError::PreSubmit(_)));
     assert_eq!(nonce_hits.load(Ordering::Acquire), 1);
     assert_eq!(send_hits.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test]
+async fn lighter_transport_stages_bracket_journal_and_verified_submit_reply() {
+    for (status, body) in [
+        (200, r#"{"code":200,"tx_hash":"0xok"}"#),
+        (500, r#"{"code":500,"message":"gateway timeout"}"#),
+    ] {
+        let (url, _, sends, server) = spawn_mock_send_server(status, body).await;
+        let trading = LighterTrading::mock_multi_lane_test_client(&url, 0, 7, None, None);
+        let mut trace = LatencyTrace::new();
+        let mut journal_at = 0;
+        let result = trading
+            .place_order_with_trace(
+                sample_order(),
+                |_| {
+                    journal_at = SystemClock.now_monotonic_ns().0;
+                    Ok(())
+                },
+                Some(&mut trace),
+            )
+            .await;
+        server.abort();
+        assert_eq!(sends.load(Ordering::Acquire), 1);
+        assert!(
+            0 < trace.get(LatencyStage::Signed) && trace.get(LatencyStage::Signed) <= journal_at
+        );
+        assert!(journal_at <= trace.get(LatencyStage::WireSent));
+        assert_eq!(result.is_ok(), status == 200);
+        if status == 200 {
+            assert!(trace.get(LatencyStage::VenueAck) >= trace.get(LatencyStage::WireSent));
+        } else {
+            assert_eq!(trace.get(LatencyStage::VenueAck), 0);
+        }
+    }
 }
 
 #[tokio::test]

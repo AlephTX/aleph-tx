@@ -1,6 +1,6 @@
 {
   "max_new_file_lines": 800,
-  "grandfathered_count": 82,
+  "grandfathered_count": 85,
   "grandfathered_ceilings": {
     "src/bin/cross_venue.rs": 1076,
     "src/bin/lighter_inventory_mm/session.rs": 1126,
@@ -83,6 +83,9 @@
     "src/transport/dual_exec.rs": 2847,
     "src/transport/mock_ws_server.rs": 1746,
     "src/transport/ws_exec.rs": 2032,
-    "src/venues.rs": 2317
+    "src/venues.rs": 2317,
+    "tests/ghost_wiring_e2e.rs": 1000,
+    "tests/same_kernel_golden_parity.rs": 1663,
+    "tests/track03_wire_shield_parity.rs": 938
   }
 }

@@ -1,6 +1,8 @@
 use super::*;
 use crate::strategy::basis_core::{BasisSessionBandParams, BasisSessionBandsConfig};
 use crate::strategy::track02_allocator::EdgePerQuotaConfig;
+#[path = "basis_replay_decision_clock_tests.rs"]
+mod decision_clock_tests;
 
 fn dec(s: &str) -> Decimal {
     s.parse().unwrap()

@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -77,9 +78,12 @@ class ShmAbiCrossProcessTests(unittest.TestCase):
         target_dir = Path(os.environ.get("CARGO_TARGET_DIR", REPO_ROOT / "target"))
         watched_sources = [
             REPO_ROOT / "src" / "bin" / "shm_abi_check.rs",
+            REPO_ROOT / "src" / "bin" / "shm_abi_check" / "cli.rs",
+            REPO_ROOT / "src" / "config.rs",
             REPO_ROOT / "src" / "shm_reader.rs",
             REPO_ROOT / "src" / "shm_depth_reader.rs",
             REPO_ROOT / "src" / "lib.rs",
+            REPO_ROOT / "crates" / "aleph-abi" / "src" / "bbo.rs",
         ]
         newest_src_mtime = max(p.stat().st_mtime for p in watched_sources if p.exists())
 
@@ -215,6 +219,31 @@ class ShmAbiCrossProcessTests(unittest.TestCase):
             self.assertLess(bids[idx]["price"], bids[idx - 1]["price"])
             self.assertGreater(asks[idx]["price"], asks[idx - 1]["price"])
         self.assertLess(bids[0]["price"], asks[0]["price"])
+
+    def test_exchange_slot_tables_agree_across_go_rust_and_monitor(self) -> None:
+        go = subprocess.check_output([str(self._go_bin), "-mode", "exchange-slots"])
+        rust = subprocess.check_output([str(self._rust_bin), "--exchange-slots"])
+        monitor = subprocess.check_output(
+            [
+                sys.executable,
+                "-c",
+                "import json, monitor; print(json.dumps((monitor.NUM_EXCHANGES, monitor.VENUE_SECTIONS)))",
+            ],
+            cwd=REPO_ROOT / "deploy" / "oasis",
+            env={},
+        )
+
+        # The Go SHM package prints its matrix size on startup before the JSON report.
+        table = json.loads(go.splitlines()[-1])
+        self.assertEqual(table, json.loads(rust))
+        self.assertEqual(sorted(table["slots"].values()), list(range(1, table["num_exchanges"])))
+        monitor_capacity, monitor_venues = json.loads(monitor)
+        self.assertEqual(monitor_capacity, table["num_exchanges"])
+        reserved = {"edgex", "01", "backpack", "extended"}
+        self.assertEqual(
+            {section: slot for section, _, slot in monitor_venues},
+            {venue: slot for venue, slot in table["slots"].items() if venue not in reserved},
+        )
 
     def test_write_mode_roundtrips_bbo_and_five_level_depth_across_go_and_rust(self) -> None:
         matrix, depth = self._shm_paths("write")

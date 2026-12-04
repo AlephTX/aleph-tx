@@ -2349,6 +2349,8 @@ pub struct Track03ArmShadowConfig {
     pub account_fee_status: String,
     #[serde(default)]
     pub ioc_exit_delay_ms: u64,
+    /// Submit-to-active delay on the target venue. Omission keeps the historical strategy clock.
+    pub maker_activation_delay_ms: Option<u64>,
     #[serde(default)]
     pub cancel_delay_ms: u64,
     #[serde(default = "default_max_l1_depth_fraction")]
@@ -2364,6 +2366,13 @@ pub struct Track03ArmShadowConfig {
     pub max_quote_refresh_jitter_ms: u64,
 }
 
+impl Track03ArmShadowConfig {
+    pub(crate) fn effective_maker_activation_delay_ms(&self) -> u64 {
+        self.maker_activation_delay_ms
+            .unwrap_or_else(|| self.strategy.submit_rtt_ms.max(0.0).round() as u64)
+    }
+}
+
 impl Default for Track03ArmShadowConfig {
     fn default() -> Self {
         Self {
@@ -2377,6 +2386,7 @@ impl Default for Track03ArmShadowConfig {
             queue_ahead_fraction: default_queue_ahead_fraction(),
             allowed_utc_sessions: None,
             account_fee_status: default_track03_account_fee_status(),
+            maker_activation_delay_ms: None,
             ioc_exit_delay_ms: 0,
             cancel_delay_ms: 0,
             max_l1_depth_fraction: default_max_l1_depth_fraction(),
@@ -3822,7 +3832,7 @@ impl Track03ShadowSession {
                 || arm.halted
                 || risk_scale <= 0.0
                 || in_terminal_drain;
-            let delay_ms = arm.cfg.strategy.submit_rtt_ms.max(0.0).round() as u64;
+            let delay_ms = arm.cfg.effective_maker_activation_delay_ms();
             let tol_25 = arm.cfg.strategy.tick_size * 0.25;
             arm.drain_pending_cancels(now_ms);
 
@@ -5755,6 +5765,38 @@ mod tests {
         );
         assert_eq!(s.report().trades, 1);
         assert!(s.report().arms[0].open_side.is_none());
+    }
+
+    #[test]
+    fn track03_maker_activation_uses_the_target_delay_independently_of_strategy_rtt() {
+        let t0 = 1_795_564_800_000_u64;
+        let day = utc_day_from_ms(t0);
+        for (delay, should_fill) in [(None, false), (Some(0), true), (Some(80), true)] {
+            let mut cfg = t3_cfg();
+            cfg.arms[0].queue_ahead_fraction = 0.0;
+            cfg.arms[0].strategy.submit_rtt_ms = 200.0;
+            cfg.arms[0].strategy.quiet_regime_min_spread_to_vol = 0.0;
+            cfg.arms[0].strategy.quiet_regime_max_entry_vol_bps = None;
+            cfg.arms[0].maker_activation_delay_ms = delay;
+            let mut session = Track03ShadowSession::new(cfg, day).unwrap();
+            for ts in [t0, t0 + 90] {
+                session
+                    .on_target_bbo(1006, ts, t3_touch(100.00, 100.20, 5.0, ts), day)
+                    .unwrap();
+            }
+            let filled = session
+                .on_trade_print(Track03TradePrintInput {
+                    symbol_id: 1006,
+                    now_ms: t0 + 91,
+                    recv_ms: t0 + 91,
+                    price: 99.95,
+                    size: 1.0,
+                    is_buy_aggressor: false,
+                    utc_day: day,
+                })
+                .unwrap();
+            assert_eq!(filled, should_fill, "maker activation override {delay:?}");
+        }
     }
 
     pub(super) fn t3_cfg() -> Track03ShadowConfig {
