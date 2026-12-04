@@ -1059,7 +1059,9 @@ def _normalize_neighbors(
     items: list[tuple[str, Mapping[str, Any]]] = []
     if isinstance(raw_neighbors, Mapping):
         if isinstance(raw_neighbors.get("neighbors"), list):
-            return _normalize_neighbors(raw_neighbors["neighbors"], require_funding=require_funding, carry_mode=carry_mode)
+            return _normalize_neighbors(
+                raw_neighbors["neighbors"], require_funding=require_funding, carry_mode=carry_mode
+            )
         for k, v in raw_neighbors.items():
             if isinstance(v, Mapping):
                 items.append((str(k), v))
@@ -1569,7 +1571,9 @@ def attack_latency_degradation(
             audit = _inspect_funding_evidence(cohort, required=True)
             if audit["funding_evidence_complete"] is not True:
                 unaudited.add(cohort["label"])
-                counterexamples.append({"type": "incomplete_latency_cohort_funding", "cohort": cohort["label"], **audit})
+                counterexamples.append(
+                    {"type": "incomplete_latency_cohort_funding", "cohort": cohort["label"], **audit}
+                )
     for deg in degs:
         deg_net = float(deg["net_cash_usd"])
         net_drop_pct = ((base_net - deg_net) / abs(base_net)) * 100.0 if abs(base_net) > 1e-12 else 0.0
@@ -1603,7 +1607,11 @@ def attack_latency_degradation(
                 "degraded_net_usd": deg_net,
                 "net_drop_pct": net_drop_pct,
             })
-        if base["label"] not in unaudited and deg["label"] not in unaudited and net_drop_pct > thresholds.max_latency_drop_pct:
+        if (
+            base["label"] not in unaudited
+            and deg["label"] not in unaudited
+            and net_drop_pct > thresholds.max_latency_drop_pct
+        ):
             counterexamples.append({
                 "type": "latency_degradation_cliff",
                 "cohort_label": deg["label"],

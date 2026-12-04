@@ -580,7 +580,8 @@ def funding_slot_evidence(report: dict[str, Any]) -> tuple[int, bool | None]:
     # Native portfolio totals defaulted to zero even when a traded child had no funding clock.
     # A shadow report may carry its audit at the top level and only economic breakdowns in pairs.
     native_portfolio = "portfolio_unverified_settlement_slots" in report or (
-        (counts or declared) and any(isinstance(child, dict) and isinstance(child.get("report"), dict) for child in children)
+        (counts or declared)
+        and any(isinstance(child, dict) and isinstance(child.get("report"), dict) for child in children)
     )
     if native_portfolio:
         symbol_count = report.get("symbol_count")

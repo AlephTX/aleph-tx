@@ -779,8 +779,9 @@ class QuantBreakerSuiteTest(unittest.TestCase):
             return _inspect_funding_evidence({"windows": [native]}, required=True)["funding_evidence_complete"]
 
         # Native CLI output has no explicit track label.
-        self.assertTrue(_inspect_funding_evidence({"portfolio_unverified_settlement_slots": 0})["funding_audit_required"])
-        self.assertFalse(_inspect_funding_evidence({"portfolio_unverified_settlement_slots": 0})["funding_evidence_complete"])
+        native_no_track = {"portfolio_unverified_settlement_slots": 0}
+        self.assertTrue(_inspect_funding_evidence(native_no_track)["funding_audit_required"])
+        self.assertFalse(_inspect_funding_evidence(native_no_track)["funding_evidence_complete"])
         scalar_breakdown = {"portfolio_unverified_settlement_slots": 0, "symbols": {"NVDA": 2.0}}
         self.assertFalse(_inspect_funding_evidence(scalar_breakdown, required=True)["funding_evidence_complete"])
         self.assertIsNone(_inspect_funding_evidence(scalar_breakdown, required=False)["funding_evidence_complete"])
