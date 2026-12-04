@@ -532,12 +532,14 @@ def _inspect_funding_evidence(
             for s_idx, s_obj in enumerate(syms):
                 if isinstance(s_obj, Mapping):
                     s_name = str(s_obj.get("symbol") or s_idx)
-                    rep = s_obj.get("report") if isinstance(s_obj.get("report"), Mapping) else s_obj
+                    raw_rep = s_obj.get("report")
+                    rep: Mapping[str, Any] = raw_rep if isinstance(raw_rep, Mapping) else s_obj
                     sym_slots += _obj_slots(rep, f"{label}.symbol:{s_name}")
         elif isinstance(syms, Mapping):
             for s_name, s_obj in syms.items():
                 if isinstance(s_obj, Mapping):
-                    rep = s_obj.get("report") if isinstance(s_obj.get("report"), Mapping) else s_obj
+                    raw_rep = s_obj.get("report")
+                    rep = raw_rep if isinstance(raw_rep, Mapping) else s_obj
                     sym_slots += _obj_slots(rep, f"{label}.symbol:{s_name}")
 
         eff = max(direct, sym_slots)

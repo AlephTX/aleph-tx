@@ -694,8 +694,12 @@ class QuantBreakerSuiteTest(unittest.TestCase):
 
         # 2. Positive funding (+$3 on top of +$2 basis): conservative mode takes min=$2, carry mode takes $5.
         pos_win = _t2_win(1, 2.0, 3.0)
-        self.assertAlmostEqual(extract_funding_aware_net(pos_win, ("net_cash_usd",), carry_mode=False), 2.0, places=6)
-        self.assertAlmostEqual(extract_funding_aware_net(pos_win, ("net_cash_usd",), carry_mode=True), 5.0, places=6)
+        val_cons = extract_funding_aware_net(pos_win, ("net_cash_usd",), carry_mode=False)
+        assert val_cons is not None
+        self.assertAlmostEqual(val_cons, 2.0, places=6)
+        val_carry = extract_funding_aware_net(pos_win, ("net_cash_usd",), carry_mode=True)
+        assert val_carry is not None
+        self.assertAlmostEqual(val_carry, 5.0, places=6)
 
         # 3. Unverified settlement slots kill strict Attack 3 & mark funding_evidence_complete=False.
         unverified_payload = {
