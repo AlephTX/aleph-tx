@@ -1,6 +1,6 @@
 use super::*;
 use crate::strategy::basis_core::FundingClockSample;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct ReplayCashLedger {
     pub(super) cash_usd: f64,
@@ -121,14 +121,15 @@ pub(super) struct FundingTimelineTracker {
     hedge_settlement_events: u64,
     primary_leg_realized_funding_usd: f64,
     hedge_leg_realized_funding_usd: f64,
-    unverified_settlement_slots: u64,
-    unverified_forecast_funding_estimate_usd: f64,
     prev_next_settlement_ms: Option<u64>,
     last_forecast_slot_ms: Option<u64>,
     last_primary_funding_bps: Option<f64>,
     last_hedge_funding_bps: Option<f64>,
     settled_primary_ms: BTreeSet<u64>,
     settled_hedge_ms: BTreeSet<u64>,
+    seen_authoritative_primary_ms: BTreeSet<u64>,
+    seen_authoritative_hedge_ms: BTreeSet<u64>,
+    unverified_slot_estimates: BTreeMap<u64, (Option<f64>, Option<f64>)>,
     /// Chronological inventory transitions `(ts_ms, is_post_action, inv_primary, inv_hedge)`.
     pos_timeline: Vec<(u64, bool, Decimal, Decimal)>,
 }
@@ -137,8 +138,8 @@ impl FundingTimelineTracker {
     pub(super) fn new(ext: Option<Track02ExtensionsConfig>) -> Self {
         let periods_per_day = ext.map_or(24.0, |e| e.effective_funding_periods_per_day());
         Self {
-            primary_settlement_currency: "USD".to_owned(),
-            hedge_settlement_currency: "USD".to_owned(),
+            primary_settlement_currency: "UNKNOWN".to_owned(),
+            hedge_settlement_currency: "UNKNOWN".to_owned(),
             primary_pricing_basis: String::new(),
             hedge_pricing_basis: String::new(),
             periods_per_day,
@@ -149,14 +150,15 @@ impl FundingTimelineTracker {
             hedge_settlement_events: 0,
             primary_leg_realized_funding_usd: 0.0,
             hedge_leg_realized_funding_usd: 0.0,
-            unverified_settlement_slots: 0,
-            unverified_forecast_funding_estimate_usd: 0.0,
             prev_next_settlement_ms: None,
             last_forecast_slot_ms: None,
             last_primary_funding_bps: None,
             last_hedge_funding_bps: None,
             settled_primary_ms: BTreeSet::new(),
             settled_hedge_ms: BTreeSet::new(),
+            seen_authoritative_primary_ms: BTreeSet::new(),
+            seen_authoritative_hedge_ms: BTreeSet::new(),
+            unverified_slot_estimates: BTreeMap::new(),
             pos_timeline: vec![(0, false, Decimal::ZERO, Decimal::ZERO)],
         }
     }
@@ -275,6 +277,24 @@ impl FundingTimelineTracker {
         true
     }
 
+    fn mark_authoritative_and_reconcile(&mut self, is_primary: bool, at_ms: u64) {
+        if is_primary {
+            self.seen_authoritative_primary_ms.insert(at_ms);
+        } else {
+            self.seen_authoritative_hedge_ms.insert(at_ms);
+        }
+        if let Some((p_est, h_est)) = self.unverified_slot_estimates.get_mut(&at_ms) {
+            if is_primary {
+                *p_est = None;
+            } else {
+                *h_est = None;
+            }
+            if p_est.is_none() && h_est.is_none() {
+                self.unverified_slot_estimates.remove(&at_ms);
+            }
+        }
+    }
+
     /// Reconcile funding using strictly pre-trade inventory for `now_ms`, using authoritative
     /// per-leg settlements at settled rate and oracle/mark price. Forecast-only boundary crossings
     /// never pollute realized funding fields.
@@ -291,22 +311,18 @@ impl FundingTimelineTracker {
     ) {
         self.record_pos_point(now_ms, false, inv_primary, inv_hedge);
 
-        let mut p_settled_now = false;
         for s in &leg_settlements[0] {
             if s.at_ms > 0 && s.at_ms <= now_ms {
+                self.mark_authoritative_and_reconcile(true, s.at_ms);
                 let (inv_p, _) = self.inv_at_settlement(s.at_ms, inv_primary, inv_hedge);
-                if self.settle_leg_for_side(true, inv_p, s) {
-                    p_settled_now = true;
-                }
+                let _ = self.settle_leg_for_side(true, inv_p, s);
             }
         }
-        let mut h_settled_now = false;
         for s in &leg_settlements[1] {
             if s.at_ms > 0 && s.at_ms <= now_ms {
+                self.mark_authoritative_and_reconcile(false, s.at_ms);
                 let (_, inv_h) = self.inv_at_settlement(s.at_ms, inv_primary, inv_hedge);
-                if self.settle_leg_for_side(false, inv_h, s) {
-                    h_settled_now = true;
-                }
+                let _ = self.settle_leg_for_side(false, inv_h, s);
             }
         }
 
@@ -317,9 +333,11 @@ impl FundingTimelineTracker {
         {
             self.last_forecast_slot_ms = Some(target_ms);
             let (inv_p, inv_h) = self.inv_at_settlement(target_ms, inv_primary, inv_hedge);
-            if (inv_p != Decimal::ZERO && !p_settled_now)
-                || (inv_h != Decimal::ZERO && !h_settled_now)
-            {
+            let p_needs =
+                inv_p != Decimal::ZERO && !self.seen_authoritative_primary_ms.contains(&target_ms);
+            let h_needs =
+                inv_h != Decimal::ZERO && !self.seen_authoritative_hedge_ms.contains(&target_ms);
+            if p_needs || h_needs {
                 let p_bps = self
                     .last_primary_funding_bps
                     .or_else(|| {
@@ -336,18 +354,12 @@ impl FundingTimelineTracker {
                             .filter(|v| v.is_finite())
                     })
                     .unwrap_or(0.0);
-                let p_est = if !p_settled_now {
-                    -inv_p.to_f64().unwrap_or(0.0) * pm * (p_bps / 10_000.0)
-                } else {
-                    0.0
-                };
-                let h_est = if !h_settled_now {
-                    -inv_h.to_f64().unwrap_or(0.0) * hm * (h_bps / 10_000.0)
-                } else {
-                    0.0
-                };
-                self.unverified_forecast_funding_estimate_usd += p_est + h_est;
-                self.unverified_settlement_slots += 1;
+                let p_est =
+                    p_needs.then(|| -inv_p.to_f64().unwrap_or(0.0) * pm * (p_bps / 10_000.0));
+                let h_est =
+                    h_needs.then(|| -inv_h.to_f64().unwrap_or(0.0) * hm * (h_bps / 10_000.0));
+                self.unverified_slot_estimates
+                    .insert(target_ms, (p_est, h_est));
             }
         }
 
@@ -374,12 +386,18 @@ impl FundingTimelineTracker {
     }
 
     pub(super) fn finalize(&self, net_cash_usd: f64) -> Option<FundingTimelineAttribution> {
+        let unverified_slots = self.unverified_slot_estimates.len() as u64;
         if self.entry_predicted_carry_observations == 0
             && self.settlement_events == 0
-            && self.unverified_settlement_slots == 0
+            && unverified_slots == 0
         {
             return None;
         }
+        let unverified_est: f64 = self
+            .unverified_slot_estimates
+            .values()
+            .map(|(p, h)| p.unwrap_or(0.0) + h.unwrap_or(0.0))
+            .sum();
         let realized_net =
             self.primary_leg_realized_funding_usd + self.hedge_leg_realized_funding_usd;
         Some(FundingTimelineAttribution {
@@ -399,8 +417,8 @@ impl FundingTimelineTracker {
             primary_leg_realized_funding_usd: self.primary_leg_realized_funding_usd,
             hedge_leg_realized_funding_usd: self.hedge_leg_realized_funding_usd,
             realized_funding_net_usd: realized_net,
-            unverified_settlement_slots: self.unverified_settlement_slots,
-            unverified_forecast_funding_estimate_usd: self.unverified_forecast_funding_estimate_usd,
+            unverified_settlement_slots: unverified_slots,
+            unverified_forecast_funding_estimate_usd: unverified_est,
             cash_includes_realized_funding: false,
             net_cash_with_realized_funding_usd: net_cash_usd + realized_net,
         })
@@ -591,5 +609,84 @@ mod tests {
         // Long +1 primary @ -10bp on $100 oracle = +$0.10; hedge was closed at 1500 so $0.
         assert!((attr.primary_leg_realized_funding_usd - 0.10).abs() < 1e-9);
         assert_eq!(attr.hedge_leg_realized_funding_usd, 0.0);
+    }
+
+    #[test]
+    fn delayed_settlement_reconciles_prior_unverified_slot_without_double_count() {
+        let mut trk = FundingTimelineTracker::new(None);
+        trk.on_frame_pre_action(
+            900,
+            Some(mk_clock(1_000, 10.0, 30.0)),
+            &[vec![], vec![]],
+            Decimal::ONE,
+            -Decimal::ONE,
+            100.0,
+            100.0,
+        );
+        // Cross slot 1_000 before authoritative evidence arrives -> initially unverified, UNKNOWN currency.
+        trk.on_frame_pre_action(
+            1_005,
+            Some(mk_clock(2_000, 0.0, 0.0)),
+            &[vec![], vec![]],
+            Decimal::ONE,
+            -Decimal::ONE,
+            100.0,
+            100.0,
+        );
+        let mid_attr = trk.finalize(0.0).expect("initial unverified slot");
+        assert_eq!(mid_attr.unverified_settlement_slots, 1);
+        assert_eq!(mid_attr.primary_settlement_currency, "UNKNOWN");
+        assert_eq!(mid_attr.hedge_settlement_currency, "UNKNOWN");
+
+        // Late authoritative evidence for slot 1_000 arrives at 1_028ms -> settles realized and clears unverified.
+        trk.on_frame_pre_action(
+            1_028,
+            None,
+            &[
+                vec![mk_settled(1_000, "2.0", "105.0")],
+                vec![mk_settled(1_000, "5.0", "105.0")],
+            ],
+            Decimal::ONE,
+            -Decimal::ONE,
+            100.0,
+            100.0,
+        );
+        let attr = trk.finalize(0.0).expect("reconciled funding");
+        assert_eq!(attr.settlement_events, 2);
+        assert_eq!(attr.unverified_settlement_slots, 0);
+        assert_eq!(attr.unverified_forecast_funding_estimate_usd, 0.0);
+        assert!((attr.realized_funding_net_usd - 0.0315).abs() < 1e-9);
+    }
+
+    #[test]
+    fn earlier_settlement_on_same_frame_does_not_suppress_new_unverified_slot() {
+        let mut trk = FundingTimelineTracker::new(None);
+        trk.on_frame_post_action(900, Decimal::ONE, -Decimal::ONE);
+        trk.on_frame_pre_action(
+            1_900,
+            Some(mk_clock(2_000, 10.0, 30.0)),
+            &[vec![], vec![]],
+            Decimal::ONE,
+            -Decimal::ONE,
+            100.0,
+            100.0,
+        );
+        // On frame 2_000, only an earlier slot (1_000) settles; slot 2_000 itself has no settled evidence.
+        trk.on_frame_pre_action(
+            2_000,
+            None,
+            &[vec![mk_settled(1_000, "-10.0", "100.0")], vec![]],
+            Decimal::ONE,
+            -Decimal::ONE,
+            100.0,
+            100.0,
+        );
+        let attr = trk
+            .finalize(0.0)
+            .expect("both realized 1000 and unverified 2000");
+        assert_eq!(attr.primary_settlement_events, 1);
+        assert_eq!(attr.unverified_settlement_slots, 1);
+        assert!((attr.realized_funding_net_usd - 0.10).abs() < 1e-9);
+        assert!(attr.unverified_forecast_funding_estimate_usd.abs() > 0.0);
     }
 }

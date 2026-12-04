@@ -1211,31 +1211,42 @@ def _cohort_net_usd(cohort: Mapping[str, Any]) -> float | None:
     return net
 
 
-def _extract_latency_pair(
+def _extract_latency_cohorts(
     raw_cohorts: Any,
     fallback_baseline_net: float | None,
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     if raw_cohorts is None:
-        return None, None
+        return None, []
 
     entries: list[dict[str, Any]] = []
     if isinstance(raw_cohorts, Mapping):
         if "baseline" in raw_cohorts and ("degraded" in raw_cohorts or "stressed" in raw_cohorts):
             b = raw_cohorts["baseline"]
-            d = raw_cohorts.get("degraded") or raw_cohorts.get("stressed")
+            deg_key = "degraded" if "degraded" in raw_cohorts else "stressed"
+            d = raw_cohorts.get(deg_key)
             if isinstance(b, Mapping) and isinstance(d, Mapping):
                 b_net = _cohort_net_usd(b)
                 d_net = _cohort_net_usd(d)
                 if b_net is None or d_net is None:
-                    return None, None
+                    return None, []
                 b_norm = dict(b)
                 b_norm["label"] = str(b.get("label") or "10/310")
                 b_norm["net_cash_usd"] = b_net
                 d_norm = dict(d)
                 d_norm["label"] = str(d.get("label") or "310/310_feed250")
                 d_norm["net_cash_usd"] = d_net
-                return b_norm, d_norm
-            return None, None
+                degraded_list = [d_norm]
+                for k, v in raw_cohorts.items():
+                    if k in ("baseline", deg_key) or not isinstance(v, Mapping):
+                        continue
+                    net = _cohort_net_usd(v)
+                    if net is not None:
+                        extra = dict(v)
+                        extra["label"] = str(v.get("label") or k)
+                        extra["net_cash_usd"] = net
+                        degraded_list.append(extra)
+                return b_norm, degraded_list
+            return None, []
         # Could be single degraded cohort passed via --degraded
         if any(
             k in raw_cohorts
@@ -1255,7 +1266,7 @@ def _extract_latency_pair(
                 deg = dict(raw_cohorts)
                 deg.setdefault("label", "310/310_feed250")
                 deg["net_cash_usd"] = deg_net
-                return base, deg
+                return base, [deg]
         for k, v in raw_cohorts.items():
             if isinstance(v, Mapping):
                 net = _cohort_net_usd(v)
@@ -1276,7 +1287,7 @@ def _extract_latency_pair(
                 entries.append(item)
 
     if len(entries) < 2:
-        return None, None
+        return None, []
 
     by_label = {e["label"].lower(): e for e in entries}
     base = (
@@ -1295,9 +1306,20 @@ def _extract_latency_pair(
     if base is deg:
         alt = next((e for e in entries if e is not base), None)
         if alt is None:
-            return None, None
+            return None, []
         deg = alt
-    return base, deg
+    degraded_list = [deg, *(e for e in entries if e is not base and e is not deg)]
+    return base, degraded_list
+
+
+def _extract_latency_pair(
+    raw_cohorts: Any,
+    fallback_baseline_net: float | None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    base, degraded_list = _extract_latency_cohorts(raw_cohorts, fallback_baseline_net)
+    if base is None or not degraded_list:
+        return None, None
+    return base, degraded_list[0]
 
 
 def _orphan_rate(cohort: Mapping[str, Any]) -> float | None:
@@ -1316,9 +1338,9 @@ def attack_latency_degradation(
     fallback_baseline_net: float | None,
     thresholds: BreakerThresholds,
 ) -> dict[str, Any]:
-    """Attack 5: Latency / 429 degradation slope check (`10/310` vs `310/310_feed250`)."""
-    base, deg = _extract_latency_pair(raw_cohorts, fallback_baseline_net)
-    if base is None or deg is None:
+    """Attack 5: Latency / 429 degradation slope check across all non-baseline cohorts."""
+    base, degs = _extract_latency_cohorts(raw_cohorts, fallback_baseline_net)
+    if base is None or not degs:
         killed = thresholds.strict
         return {
             "attack": "attack_5_latency_degradation",
@@ -1330,53 +1352,68 @@ def attack_latency_degradation(
         }
 
     base_net = float(base["net_cash_usd"])
-    deg_net = float(deg["net_cash_usd"])
-    net_drop_pct = ((base_net - deg_net) / abs(base_net)) * 100.0 if abs(base_net) > 1e-12 else 0.0
-    retention = (deg_net / base_net) if base_net > 0.0 else None
-
     base_lat = _finite_float(base.get("latency_ms"))
-    deg_lat = _finite_float(deg.get("latency_ms"))
-    slope_per_100ms = None
-    if base_lat is not None and deg_lat is not None and deg_lat > base_lat:
-        slope_per_100ms = (deg_net - base_net) / ((deg_lat - base_lat) / 100.0)
-
     base_orphan_rate = _orphan_rate(base)
-    deg_orphan_rate = _orphan_rate(deg)
-    orphan_rate_jump = (
-        (deg_orphan_rate - base_orphan_rate)
-        if (base_orphan_rate is not None and deg_orphan_rate is not None)
-        else None
-    )
 
     counterexamples: list[dict[str, Any]] = []
-    if thresholds.require_degraded_positive and deg_net <= 0.0:
-        counterexamples.append({
-            "type": "degraded_cohort_nonpositive",
-            "baseline_label": base["label"],
-            "degraded_label": deg["label"],
-            "baseline_net_usd": base_net,
-            "degraded_net_usd": deg_net,
+    evaluated: list[dict[str, Any]] = []
+    for deg in degs:
+        deg_net = float(deg["net_cash_usd"])
+        net_drop_pct = ((base_net - deg_net) / abs(base_net)) * 100.0 if abs(base_net) > 1e-12 else 0.0
+        retention = (deg_net / base_net) if base_net > 0.0 else None
+        deg_lat = _finite_float(deg.get("latency_ms"))
+        slope_per_100ms = None
+        if base_lat is not None and deg_lat is not None and deg_lat > base_lat:
+            slope_per_100ms = (deg_net - base_net) / ((deg_lat - base_lat) / 100.0)
+        deg_orphan_rate = _orphan_rate(deg)
+        orphan_rate_jump = (
+            (deg_orphan_rate - base_orphan_rate)
+            if (base_orphan_rate is not None and deg_orphan_rate is not None)
+            else None
+        )
+        evaluated.append({
+            "cohort": deg,
+            "net_cash_usd": deg_net,
             "net_drop_pct": net_drop_pct,
-        })
-    if net_drop_pct > thresholds.max_latency_drop_pct:
-        counterexamples.append({
-            "type": "latency_degradation_cliff",
-            "baseline_label": base["label"],
-            "degraded_label": deg["label"],
-            "baseline_net_usd": base_net,
-            "degraded_net_usd": deg_net,
-            "net_drop_pct": net_drop_pct,
-            "limit_drop_pct": thresholds.max_latency_drop_pct,
-        })
-    if orphan_rate_jump is not None and orphan_rate_jump > thresholds.max_orphan_rate_jump:
-        counterexamples.append({
-            "type": "orphan_rate_jump_breach",
-            "baseline_orphan_rate": base_orphan_rate,
-            "degraded_orphan_rate": deg_orphan_rate,
+            "retention": retention,
+            "slope_per_100ms": slope_per_100ms,
+            "orphan_rate": deg_orphan_rate,
             "orphan_rate_jump": orphan_rate_jump,
-            "limit": thresholds.max_orphan_rate_jump,
         })
+        if thresholds.require_degraded_positive and deg_net <= 0.0:
+            counterexamples.append({
+                "type": "degraded_cohort_nonpositive",
+                "cohort_label": deg["label"],
+                "baseline_label": base["label"],
+                "degraded_label": deg["label"],
+                "baseline_net_usd": base_net,
+                "degraded_net_usd": deg_net,
+                "net_drop_pct": net_drop_pct,
+            })
+        if net_drop_pct > thresholds.max_latency_drop_pct:
+            counterexamples.append({
+                "type": "latency_degradation_cliff",
+                "cohort_label": deg["label"],
+                "baseline_label": base["label"],
+                "degraded_label": deg["label"],
+                "baseline_net_usd": base_net,
+                "degraded_net_usd": deg_net,
+                "net_drop_pct": net_drop_pct,
+                "limit_drop_pct": thresholds.max_latency_drop_pct,
+            })
+        if orphan_rate_jump is not None and orphan_rate_jump > thresholds.max_orphan_rate_jump:
+            counterexamples.append({
+                "type": "orphan_rate_jump_breach",
+                "cohort_label": deg["label"],
+                "degraded_label": deg["label"],
+                "baseline_orphan_rate": base_orphan_rate,
+                "degraded_orphan_rate": deg_orphan_rate,
+                "orphan_rate_jump": orphan_rate_jump,
+                "limit": thresholds.max_orphan_rate_jump,
+            })
 
+    primary = evaluated[0]
+    worst = max(evaluated, key=lambda item: (item["net_drop_pct"], -item["net_cash_usd"]))
     passed = len(counterexamples) == 0
     return {
         "attack": "attack_5_latency_degradation",
@@ -1386,19 +1423,23 @@ def attack_latency_degradation(
         "counterexamples": counterexamples,
         "metrics": {
             "baseline_label": base["label"],
-            "degraded_label": deg["label"],
+            "degraded_label": primary["cohort"]["label"],
             "baseline_net_usd": base_net,
-            "degraded_net_usd": deg_net,
-            "net_retention_ratio": retention,
-            "net_drop_pct": net_drop_pct,
+            "degraded_net_usd": primary["net_cash_usd"],
+            "net_retention_ratio": primary["retention"],
+            "net_drop_pct": primary["net_drop_pct"],
+            "worst_cohort_label": worst["cohort"]["label"],
+            "worst_net_usd": worst["net_cash_usd"],
+            "worst_net_drop_pct": worst["net_drop_pct"],
+            "evaluated_cohorts": [item["cohort"]["label"] for item in evaluated],
             "max_latency_drop_pct_limit": thresholds.max_latency_drop_pct,
-            "slope_usd_per_100ms": slope_per_100ms,
+            "slope_usd_per_100ms": primary["slope_per_100ms"],
             "baseline_orphan_rate": base_orphan_rate,
-            "degraded_orphan_rate": deg_orphan_rate,
-            "orphan_rate_jump": orphan_rate_jump,
+            "degraded_orphan_rate": primary["orphan_rate"],
+            "orphan_rate_jump": primary["orphan_rate_jump"],
             "max_orphan_rate_jump_limit": thresholds.max_orphan_rate_jump,
             "rate_limit_blocked_entries": _first_finite(
-                deg, ("rate_limit_blocked_entries", "total_rate_limit_blocked_entries")
+                primary["cohort"], ("rate_limit_blocked_entries", "total_rate_limit_blocked_entries")
             ),
         },
     }

@@ -269,7 +269,7 @@ fn collect_leg_settlements(
                 at_ms: w.at_ms,
                 rate: w.rate,
                 oracle_price: leg.oracle.price,
-                settlement_currency: "USD".to_owned(),
+                settlement_currency: "UNKNOWN".to_owned(),
                 pricing_basis: "witnessed_cash".to_owned(),
                 witnessed_long_cash_per_base: Some(cash_mid),
             });
@@ -286,7 +286,7 @@ fn collect_leg_settlements(
                 at_ms: s.at_ms,
                 rate: s.rate,
                 oracle_price: s.oracle_price,
-                settlement_currency: "USD".to_owned(),
+                settlement_currency: "UNKNOWN".to_owned(),
                 pricing_basis: "settled_oracle".to_owned(),
                 witnessed_long_cash_per_base: None,
             });

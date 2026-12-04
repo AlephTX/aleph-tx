@@ -138,6 +138,32 @@ class QuantBreakerSuiteTest(unittest.TestCase):
         self.assertIn("latency_degradation_cliff", types)
         self.assertIn("orphan_rate_jump_breach", types)
 
+    def test_attack5_evaluates_all_stressed_cohorts_including_450ms(self) -> None:
+        payload = _healthy_payload()
+        payload["latency_cohorts"] = {
+            "baseline": {"label": "200ms", "latency_ms": 200.0, "net_cash_usd": 31.97},
+            "degraded": {"label": "300ms", "latency_ms": 300.0, "net_cash_usd": 27.64},
+            "stress_450ms": {"label": "450ms", "latency_ms": 450.0, "net_cash_usd": 20.85},
+        }
+        ok_res = run_breaker_suite(payload)
+        self.assertEqual(ok_res["verdict"], "SURVIVED")
+        a5_ok = ok_res["attacks"]["attack_5_latency_degradation"]["metrics"]
+        self.assertEqual(a5_ok["evaluated_cohorts"], ["300ms", "450ms"])
+        self.assertEqual(a5_ok["worst_cohort_label"], "450ms")
+
+        payload_bad = _healthy_payload()
+        payload_bad["latency_cohorts"] = {
+            "baseline": {"label": "200ms", "latency_ms": 200.0, "net_cash_usd": 11.41},
+            "degraded": {"label": "300ms", "latency_ms": 300.0, "net_cash_usd": 4.81},
+            "stress_450ms": {"label": "450ms", "latency_ms": 450.0, "net_cash_usd": -0.35},
+        }
+        bad_res = run_breaker_suite(payload_bad)
+        self.assertEqual(bad_res["verdict"], "BREAKER_KILLED")
+        self.assertIn("attack_5_latency_degradation", bad_res["killed_attacks"])
+        a5_bad = bad_res["attacks"]["attack_5_latency_degradation"]
+        self.assertTrue(any(cx.get("cohort_label") == "450ms" for cx in a5_bad["counterexamples"]))
+        self.assertEqual(a5_bad["metrics"]["worst_cohort_label"], "450ms")
+
     def test_track03_rows_and_strict_mode_on_missing_cohorts(self) -> None:
         t3 = {
             "rows": [
