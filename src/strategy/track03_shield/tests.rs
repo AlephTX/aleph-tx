@@ -195,6 +195,7 @@ fn t3_session(
         defense: None,
         declared_end_ms: None,
         terminal_drain_ms: None,
+        capacity: None,
     };
     Track03ShadowSession::new(cfg, 20_500).expect("valid Track 03 shadow session")
 }

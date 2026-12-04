@@ -21,6 +21,7 @@ fn base_track03_cfg(lagrangian: Option<LagrangianControllerConfig>) -> Track03Sh
         defense: None,
         declared_end_ms: None,
         terminal_drain_ms: None,
+        capacity: None,
         arms: vec![Track03ArmShadowConfig {
             symbol: "AAPL".to_string(),
             symbol_id: 1006,

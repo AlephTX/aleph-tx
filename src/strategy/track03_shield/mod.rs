@@ -5,10 +5,16 @@
 //! All state stays strictly scoped to Track 03 (`03_incentive_turnover`) with
 //! zero cross-track subsidy and zero `.unwrap()`/`.expect()` in production paths.
 
+mod capacity;
 mod lagrangian;
 mod shield;
 #[cfg(test)]
 mod tests;
+
+pub use capacity::{
+    Track03CapacityConfig, Track03CapacityReport, Track03CapacityTracker, Track03EntryAdmission,
+    validate_track03_capacity_config,
+};
 
 pub use lagrangian::{
     ArmWindowObservation, LagrangianControllerConfig, LagrangianTurnoverController,
@@ -274,6 +280,9 @@ pub(crate) fn validate_track03_shadow_config(
 
     if let Some(ref defense_cfg) = cfg.defense {
         defense_cfg.validate()?;
+    }
+    if let Some(ref cap_cfg) = cfg.capacity {
+        validate_track03_capacity_config(cap_cfg)?;
     }
     ensure!(
         cfg.capital_usd.is_finite() && cfg.capital_usd > 0.0,

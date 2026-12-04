@@ -275,6 +275,7 @@ impl ReplayEvent {
 
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
+#[allow(clippy::large_enum_variant)]
 pub enum ShadowOutput {
     Track01(Track01ShadowReport),
     Track02(Track02ShadowReport),

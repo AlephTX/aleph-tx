@@ -30,7 +30,8 @@ use crate::strategy::queue_priority_mm::{
 use crate::strategy::track03_shield::{
     ArmWindowObservation, DirectionalSweepTracker, LagrangianControllerConfig,
     LagrangianTurnoverController, LeadVenueCancelShield, LeadVenueCancelShieldConfig,
-    PendingCancelQueue, RefWindowAnchor, deterministic_jitter_ms,
+    PendingCancelQueue, RefWindowAnchor, Track03CapacityConfig, Track03CapacityReport,
+    Track03CapacityTracker, Track03EntryAdmission, deterministic_jitter_ms,
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -2446,6 +2447,8 @@ pub struct Track03ShadowConfig {
     pub declared_end_ms: Option<u64>,
     #[serde(default)]
     pub terminal_drain_ms: Option<u64>,
+    #[serde(default)]
+    pub capacity: Option<Track03CapacityConfig>,
 }
 
 impl Default for Track03ShadowConfig {
@@ -2459,6 +2462,7 @@ impl Default for Track03ShadowConfig {
             defense: None,
             declared_end_ms: None,
             terminal_drain_ms: None,
+            capacity: None,
         }
     }
 }
@@ -3177,6 +3181,7 @@ pub struct Track03ShadowReport {
     pub crossed_book_drops: u64,
     pub venue_feed_health: Vec<VenueFeedHealthReport>,
     pub arms: Vec<Track03ArmReport>,
+    pub capacity: Track03CapacityReport,
 }
 
 /// Decoupled Track 03 queue-priority G4 shadow session with isolated [`DailyLossGuard`].
@@ -3189,6 +3194,7 @@ pub struct Track03ShadowSession {
     halted: bool,
     peak_equity_usd: f64,
     max_drawdown_usd: f64,
+    capacity: Track03CapacityTracker,
 }
 
 impl Track03ShadowSession {
@@ -3282,6 +3288,7 @@ impl Track03ShadowSession {
                 defense_blocked_entries: 0,
             });
         }
+        let capacity = Track03CapacityTracker::new(cfg.capacity.as_ref())?;
         Ok(Self {
             peak_equity_usd: cfg.capital_usd,
             cfg,
@@ -3291,6 +3298,7 @@ impl Track03ShadowSession {
             fill_evidence_mode: "public_trade_prints",
             halted: false,
             max_drawdown_usd: 0.0,
+            capacity,
         })
     }
 
@@ -3304,6 +3312,17 @@ impl Track03ShadowSession {
         } else {
             "trade_print_fifo_queue_and_strict_trade_through"
         }
+    }
+
+    fn portfolio_exposure(&self) -> (f64, f64) {
+        self.arms.iter().fold((0.0, 0.0), |(pg, wc), a| {
+            let mid = a.last_valid_target_touch.map_or(0.0, |t| t.mid());
+            let rq: f64 = a.scratch_resting.iter().map(|r| r.qty).sum::<f64>();
+            (
+                pg + (a.pos_qty * mid).abs(),
+                wc + (a.pos_qty.abs() + rq) * mid,
+            )
+        })
     }
 
     pub fn config(&self) -> &Track03ShadowConfig {
@@ -3456,6 +3475,7 @@ impl Track03ShadowSession {
                 received_at_ms: ref_touch.recv_ms,
             });
         }
+        let mut shield_cancels = 0_u32;
         if let Some(shield) = arm.lead_shield {
             let scfg = shield.cfg();
             if let Some(obs) = slot.shield_anchor.observe(
@@ -3466,8 +3486,12 @@ impl Track03ShadowSession {
                 ref_touch.ask_sz,
                 &scfg,
             ) {
-                Self::evaluate_lead_shield_slot(arm, slot_idx, now_ms, Some(obs));
+                shield_cancels = Self::evaluate_lead_shield_slot(arm, slot_idx, now_ms, Some(obs));
             }
+        }
+        if shield_cancels > 0 {
+            self.capacity
+                .record_step(now_ms, 0, shield_cancels, 0, 0, self.portfolio_exposure());
         }
         true
     }
@@ -3477,9 +3501,9 @@ impl Track03ShadowSession {
         slot_idx: usize,
         now_ms: u64,
         obs_override: Option<crate::strategy::track03_shield::RefAnchorObservation>,
-    ) {
+    ) -> u32 {
         let Some(shield) = arm.lead_shield else {
-            return;
+            return 0;
         };
         let max_age = arm.cfg.strategy.max_book_age_ms;
         if obs_override.is_none()
@@ -3487,7 +3511,7 @@ impl Track03ShadowSession {
                 .last_sample
                 .is_some_and(|(r_ms, ..)| now_ms >= r_ms && now_ms - r_ms <= max_age)
         {
-            return;
+            return 0;
         }
         let tb_ta = arm
             .last_valid_target_touch
@@ -3502,9 +3526,10 @@ impl Track03ShadowSession {
             obs_override,
         );
         if !(drop_bid || rise_ask) {
-            return;
+            return 0;
         }
         arm.drain_pending_cancels(now_ms);
+        let mut fired = 0_u32;
         for pos in (0..arm.scratch_resting.len()).rev() {
             let q = &arm.scratch_resting[pos];
             let hit =
@@ -3516,8 +3541,10 @@ impl Track03ShadowSession {
                 && arm.apply_cancel_at(pos, now_ms)
             {
                 arm.lead_shield_cancels += 1;
+                fired += 1;
             }
         }
+        fired
     }
 
     /// Record a lead-venue aggressive trade print and evaluate immediate shield cancels.
@@ -3571,7 +3598,11 @@ impl Track03ShadowSession {
             inp.is_buy_aggressor,
             inp.price * inp.size,
         );
-        Self::evaluate_lead_shield_slot(arm, slot_idx, inp.now_ms, None);
+        let sc = Self::evaluate_lead_shield_slot(arm, slot_idx, inp.now_ms, None);
+        if sc > 0 {
+            self.capacity
+                .record_step(inp.now_ms, 0, sc, 0, 0, self.portfolio_exposure());
+        }
         true
     }
 
@@ -3740,7 +3771,9 @@ impl Track03ShadowSession {
             0.0
         };
         let caution_scale = self.cfg.defense.map_or(1.0, |c| c.caution_size_scale);
-        let (placed, cancelled, kept, taker_exited, sess_blocked, resting_orders, arm_halted) = {
+        let mut running_wc = self.portfolio_exposure().1;
+        let fills_before = self.arms[idx].maker_fills + self.arms[idx].taker_exits;
+        let (placed, cancelled, kept, iocs, taker_exited, sess_blocked, resting_orders, arm_halted) = {
             let arm = &mut self.arms[idx];
             let sess_blocked = !arm.session_allows(session);
             if sess_blocked {
@@ -3819,9 +3852,8 @@ impl Track03ShadowSession {
             let arm_defense_state = arm.defense.as_ref().map(DefenseFsm::state);
             let mut defense_blocked_entries = 0_u64;
 
-            let mut placed = 0_usize;
-            let mut cancelled = 0_usize;
-            let mut kept = 0_usize;
+            let (mut placed, mut cancelled, mut kept, mut iocs) =
+                (0_usize, 0_usize, 0_usize, 0_u32);
             let mut taker_exited = delayed_taker_exited;
             let suppress_openings = sess_blocked
                 || session_halted
@@ -4011,6 +4043,18 @@ impl Track03ShadowSession {
                         } else {
                             (false, 0.0)
                         };
+                        if !reduce_only {
+                            if self.capacity.admit_entry_order(
+                                now_ms,
+                                running_wc,
+                                final_qty * price,
+                                placed as u32 + cancelled as u32 + iocs,
+                            ) != Track03EntryAdmission::Allowed
+                            {
+                                continue;
+                            }
+                            running_wc += final_qty * price;
+                        }
                         let slot_idx = arm.scratch_resting.len();
                         arm.resting_seq = arm.resting_seq.saturating_add(1);
                         let client_id = format!(
@@ -4046,10 +4090,12 @@ impl Track03ShadowSession {
                         qty,
                         ..
                     } => {
+                        let (t0, p0) = (arm.taker_exits, arm.pending_ioc_exits.len());
                         if arm.queue_or_exec_ioc_exit(now_ms, side, limit_price, qty, target_touch)
                         {
                             taker_exited = true;
                         }
+                        iocs += u32::from(arm.taker_exits > t0 || arm.pending_ioc_exits.len() > p0);
                     }
                     MmAction::HedgeIoc { .. } => {}
                     MmAction::Halt { .. } => {
@@ -4063,6 +4109,7 @@ impl Track03ShadowSession {
                 } else {
                     (QuoteSide::Bid, ba * 1.001)
                 };
+                let (t0, p0) = (arm.taker_exits, arm.pending_ioc_exits.len());
                 if arm.queue_or_exec_ioc_exit(
                     now_ms,
                     side,
@@ -4072,12 +4119,14 @@ impl Track03ShadowSession {
                 ) {
                     taker_exited = true;
                 }
+                iocs += u32::from(arm.taker_exits > t0 || arm.pending_ioc_exits.len() > p0);
             }
             arm.defense_blocked_entries += defense_blocked_entries;
             (
                 placed,
                 cancelled,
                 kept,
+                iocs,
                 taker_exited,
                 sess_blocked,
                 arm.scratch_resting.len(),
@@ -4085,6 +4134,16 @@ impl Track03ShadowSession {
             )
         };
 
+        let fills_delta =
+            (self.arms[idx].maker_fills + self.arms[idx].taker_exits).saturating_sub(fills_before);
+        self.capacity.record_step(
+            now_ms,
+            placed as u32,
+            cancelled as u32,
+            iocs,
+            fills_delta,
+            self.portfolio_exposure(),
+        );
         self.check_equity_and_drawdown(utc_day);
         Ok(Some(Track03StepOutcome {
             utc_session: session,
@@ -4129,7 +4188,8 @@ impl Track03ShadowSession {
         }
         let session_halted = self.halted;
         let in_terminal_drain = self.in_terminal_drain(now_ms);
-        let filled_any = {
+        let fills_before = self.arms[idx].maker_fills + self.arms[idx].taker_exits;
+        let (filled_any, iocs) = {
             let arm = &mut self.arms[idx];
             if arm
                 .target_feed
@@ -4302,14 +4362,17 @@ impl Track03ShadowSession {
                 },
                 Some(&arm.scratch_book),
             );
+            let mut ioc_d = 0_u32;
             if in_terminal_drain && arm.pos_qty.abs() > 1e-12 {
                 let (side, limit_price) = if arm.pos_qty > 0.0 {
                     (QuoteSide::Ask, touch.bid * 0.999)
                 } else {
                     (QuoteSide::Bid, touch.ask * 1.001)
                 };
+                let (t0, p0) = (arm.taker_exits, arm.pending_ioc_exits.len());
                 let _ =
                     arm.queue_or_exec_ioc_exit(now_ms, side, limit_price, arm.pos_qty.abs(), touch);
+                ioc_d = u32::from(arm.taker_exits > t0 || arm.pending_ioc_exits.len() > p0);
             }
             if filled_any
                 && let Some(ref ctrl) = arm.lagrangian
@@ -4317,17 +4380,22 @@ impl Track03ShadowSession {
             {
                 arm.halted = true;
             }
-            filled_any
+            (filled_any, ioc_d)
         };
 
+        let mut sc = 0_u32;
         if record_in_sweep_tracker {
             let arm = &mut self.arms[idx];
             if arm.lead_shield.is_some_and(|s| s.cfg().require_sweep_surge) {
                 for slot_idx in 0..arm.ref_slots.len() {
-                    Self::evaluate_lead_shield_slot(arm, slot_idx, now_ms, None);
+                    sc += Self::evaluate_lead_shield_slot(arm, slot_idx, now_ms, None);
                 }
             }
         }
+        let fills_delta =
+            (self.arms[idx].maker_fills + self.arms[idx].taker_exits).saturating_sub(fills_before);
+        self.capacity
+            .record_step(now_ms, 0, sc, iocs, fills_delta, self.portfolio_exposure());
         self.check_equity_and_drawdown(utc_day);
         Ok(filled_any)
     }
@@ -4654,6 +4722,9 @@ impl Track03ShadowSession {
             crossed_book_drops,
             venue_feed_health,
             arms,
+            capacity: self
+                .capacity
+                .snapshot(realized + unrealized, maker_volume_usd),
         }
     }
 }
@@ -4662,7 +4733,6 @@ impl Track03ShadowSession {
 mod tests {
     use super::*;
     use crate::strategy::basis_maker_hedge::RefCancelShieldConfig;
-    use crate::strategy::defense_fsm::BlockedSide;
 
     pub(super) fn t1_cfg() -> Track01ShadowConfig {
         Track01ShadowConfig {
@@ -5765,9 +5835,7 @@ mod tests {
                 },
                 ..Track03ArmShadowConfig::default()
             }],
-            defense: None,
-            declared_end_ms: None,
-            terminal_drain_ms: None,
+            ..Track03ShadowConfig::default()
         }
     }
 
@@ -6495,106 +6563,6 @@ mod tests {
         );
         let rep = s.report();
         assert!(rep.defense_state_transitions >= 1);
-        assert!(rep.defense_blocked_entries >= 1);
-    }
-
-    #[test]
-    fn track03_defense_fsm_enforces_side_defense_halt_reset_and_preserves_exits() {
-        let mut cfg = t3_cfg();
-        cfg.arms[0].strategy.quiet_regime_max_entry_vol_bps = None;
-        cfg.arms[0].strategy.quiet_regime_min_spread_to_vol = 0.0;
-        cfg.arms[0].strategy.markout_shield_adverse_threshold_bps = 0.0;
-        cfg.defense = Some(DefenseFsmConfig {
-            side_defense_adverse_markout_bps: 1.5,
-            reduce_only_adverse_markout_bps: 8.0,
-            caution_vol_shock_ratio: 25.0,
-            reduce_only_vol_shock_ratio: 50.0,
-            halt_vol_shock_ratio: 100.0,
-            halt_feed_staleness_ms: 4_500,
-            min_dwell_ms: 2_000,
-            ..DefenseFsmConfig::default()
-        });
-        let t0 = 1_795_564_800_000_u64;
-        let day = utc_day_from_ms(t0);
-        let mut s = Track03ShadowSession::new(cfg, day).unwrap();
-
-        // Seed Bid & Ask resting at 99.98 / 100.02.
-        let out0 = s
-            .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 20.0, t0), day)
-            .unwrap()
-            .unwrap();
-        assert_eq!(out0.resting_orders, 2);
-
-        // Fill Bid at 99.98; then drop mid sharply to 99.84 (-14 bps) after 1.1s so bid_markout_ewma_bps <= -1.5 bps!
-        assert!(
-            s.on_trade_print(Track03TradePrintInput {
-                symbol_id: 1006,
-                now_ms: t0 + 50,
-                price: 99.97,
-                size: 20.0,
-                is_buy_aggressor: false,
-                recv_ms: t0 + 50,
-                utc_day: day,
-            })
-            .unwrap()
-        );
-        let t1 = t0 + 1_200;
-        let out1 = s
-            .on_target_bbo(1006, t1, t3_touch(99.82, 99.86, 20.0, t1), day)
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            s.defense_state(),
-            Some(DefenseState::SideDefense {
-                blocked_side: BlockedSide::Buy
-            })
-        ));
-        // Long inventory (>0): opening Bid blocked by SideDefense{Buy}, reducing Ask stays resting!
-        assert_eq!(out1.resting_orders, 1);
-        assert_eq!(s.arms[0].scratch_resting[0].side, QuoteSide::Ask);
-        assert!(s.arms[0].resting_meta[0].reduce_only);
-
-        // Stale target book (> 5000ms max_book_age_ms and >= 4500ms halt_feed_staleness_ms)
-        // triggers Halt in DefenseFsm while clearing resting quotes fail-closed.
-        let t_halt = t1 + 5_100;
-        assert!(
-            s.on_target_bbo(1006, t_halt, t3_touch(99.82, 99.86, 20.0, t1), day)
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(s.defense_state(), Some(DefenseState::Halt));
-
-        // Fresh tick alone does NOT auto-clear Halt!
-        let t_rec = t_halt + 3_000;
-        let out_halted = s
-            .on_target_bbo(1006, t_rec, t3_touch(99.82, 99.86, 20.0, t_rec), day)
-            .unwrap()
-            .unwrap();
-        assert_eq!(s.defense_state(), Some(DefenseState::Halt));
-        // Taker ReduceOnlyIoc exit (max_inventory_hold_ms) or reduce-only ask still allowed even in Halt!
-        assert!(out_halted.taker_exited || out_halted.resting_orders <= 1);
-
-        // Explicit reconciled reset lifts Halt -> Normal once dwell elapsed and snapshot healthy.
-        let reset_snap = DefenseTelemetrySnapshot {
-            now_ms: t_rec + 100,
-            feed_staleness_ms: 0,
-            feed_gap_ms: 100,
-            vol_shock_ratio: 1.0,
-            trailing_bid_markout_bps: 0.0,
-            trailing_ask_markout_bps: 0.0,
-            oracle_divergence_bps: 0.0,
-            daily_loss_utilization: 0.0,
-            budget_cooldown_active: false,
-            budget_halted: false,
-            clock_regressed_externally: false,
-        };
-        assert_eq!(
-            s.acknowledge_defense_reset(&reset_snap),
-            Ok(DefenseState::Normal)
-        );
-        assert_eq!(s.defense_state(), Some(DefenseState::Normal));
-        let rep = s.report();
-        assert!(rep.defense_state_transitions >= 3);
         assert!(rep.defense_blocked_entries >= 1);
     }
 

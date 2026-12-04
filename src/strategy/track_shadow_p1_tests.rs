@@ -1,5 +1,6 @@
 use super::tests::{ll_touch, step_t1, t1_cfg, t3_cfg, t3_touch};
 use super::*;
+use crate::strategy::defense_fsm::BlockedSide;
 
 #[test]
 fn track01_same_snapshot_polling_does_not_replenish_depth_or_inflate_trade_count() {
@@ -339,4 +340,286 @@ fn track03_retired_resting_matches_before_active_scratch_resting_on_same_level()
         (s.arms[0].scratch_resting[0].qty - 4.0).abs() < 1e-9,
         "newer active 5.0 should take remaining 1.0"
     );
+}
+
+#[test]
+fn track03_defense_fsm_enforces_side_defense_halt_reset_and_preserves_exits() {
+    let mut cfg = t3_cfg();
+    cfg.arms[0].strategy.quiet_regime_max_entry_vol_bps = None;
+    cfg.arms[0].strategy.quiet_regime_min_spread_to_vol = 0.0;
+    cfg.arms[0].strategy.markout_shield_adverse_threshold_bps = 0.0;
+    cfg.defense = Some(DefenseFsmConfig {
+        side_defense_adverse_markout_bps: 1.5,
+        reduce_only_adverse_markout_bps: 8.0,
+        caution_vol_shock_ratio: 25.0,
+        reduce_only_vol_shock_ratio: 50.0,
+        halt_vol_shock_ratio: 100.0,
+        halt_feed_staleness_ms: 4_500,
+        min_dwell_ms: 2_000,
+        ..DefenseFsmConfig::default()
+    });
+    let t0 = 1_795_564_800_000_u64;
+    let day = utc_day_from_ms(t0);
+    let mut s = Track03ShadowSession::new(cfg, day).unwrap();
+
+    let out0 = s
+        .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 20.0, t0), day)
+        .unwrap()
+        .unwrap();
+    assert_eq!(out0.resting_orders, 2);
+
+    assert!(
+        s.on_trade_print(Track03TradePrintInput {
+            symbol_id: 1006,
+            now_ms: t0 + 50,
+            price: 99.97,
+            size: 20.0,
+            is_buy_aggressor: false,
+            recv_ms: t0 + 50,
+            utc_day: day,
+        })
+        .unwrap()
+    );
+    let t1 = t0 + 1_200;
+    let out1 = s
+        .on_target_bbo(1006, t1, t3_touch(99.82, 99.86, 20.0, t1), day)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        s.defense_state(),
+        Some(DefenseState::SideDefense {
+            blocked_side: BlockedSide::Buy
+        })
+    ));
+    assert_eq!(out1.resting_orders, 1);
+    assert_eq!(s.arms[0].scratch_resting[0].side, QuoteSide::Ask);
+    assert!(s.arms[0].resting_meta[0].reduce_only);
+
+    let t_halt = t1 + 5_100;
+    assert!(
+        s.on_target_bbo(1006, t_halt, t3_touch(99.82, 99.86, 20.0, t1), day)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(s.defense_state(), Some(DefenseState::Halt));
+
+    let t_rec = t_halt + 3_000;
+    let out_halted = s
+        .on_target_bbo(1006, t_rec, t3_touch(99.82, 99.86, 20.0, t_rec), day)
+        .unwrap()
+        .unwrap();
+    assert_eq!(s.defense_state(), Some(DefenseState::Halt));
+    assert!(out_halted.taker_exited || out_halted.resting_orders <= 1);
+
+    let reset_snap = DefenseTelemetrySnapshot {
+        now_ms: t_rec + 100,
+        feed_staleness_ms: 0,
+        feed_gap_ms: 100,
+        vol_shock_ratio: 1.0,
+        trailing_bid_markout_bps: 0.0,
+        trailing_ask_markout_bps: 0.0,
+        oracle_divergence_bps: 0.0,
+        daily_loss_utilization: 0.0,
+        budget_cooldown_active: false,
+        budget_halted: false,
+        clock_regressed_externally: false,
+    };
+    assert_eq!(
+        s.acknowledge_defense_reset(&reset_snap),
+        Ok(DefenseState::Normal)
+    );
+    assert_eq!(s.defense_state(), Some(DefenseState::Normal));
+    let rep = s.report();
+    assert!(rep.defense_state_transitions >= 3);
+    assert!(rep.defense_blocked_entries >= 1);
+}
+
+#[test]
+fn track03_capacity_shared_quota_blocks_entries_but_exempts_cancels_and_exits() {
+    use crate::order_budget::{BatchQuotaMode, OrderBudgetConfig};
+    use crate::strategy::track03_shield::Track03CapacityConfig;
+
+    let t0 = 1_795_564_800_000_u64;
+    let day = utc_day_from_ms(t0);
+    let mut cfg = p1_t3_cfg();
+    cfg.arms[0].strategy.submit_rtt_ms = 0.0;
+    cfg.arms[0].cancel_delay_ms = 0;
+    cfg.arms[0].ioc_exit_delay_ms = 0;
+    cfg.arms[0].strategy.max_inventory_hold_ms = 500;
+    cfg.allowlisted_symbols = vec!["AAPL".to_string(), "META".to_string()];
+    let mut arm2 = cfg.arms[0].clone();
+    arm2.symbol = "META".to_string();
+    arm2.symbol_id = 1007;
+    cfg.arms.push(arm2);
+    cfg.capacity = Some(Track03CapacityConfig {
+        declared_start_ms: Some(t0),
+        block_entries_before_declared_start: true,
+        order_budget: Some(OrderBudgetConfig {
+            window_ms: 60_000,
+            max_weight_per_window: 3,
+            entry_soft_cap_pct: 67, // soft limit = 2
+            ..OrderBudgetConfig::default()
+        }),
+        batch_quota_mode: BatchQuotaMode::PerTransaction,
+        portfolio_max_gross_notional_usd: None,
+    });
+    let mut s = Track03ShadowSession::new(cfg, day).unwrap();
+
+    // Tick 1 places AAPL Bid+Ask (weight 2 == soft limit).
+    let o1 = s
+        .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 50.0, t0), day)
+        .unwrap()
+        .unwrap();
+    assert_eq!(o1.placed, 2);
+
+    // Second arm META attempts to open fresh entries under shared quota -> strictly blocked!
+    let o_meta = s
+        .on_target_bbo(1007, t0 + 20, t3_touch(99.98, 100.02, 50.0, t0 + 20), day)
+        .unwrap()
+        .unwrap();
+    assert_eq!(o_meta.placed, 0);
+    assert!(s.report().capacity.quota_blocked_entries >= 2);
+
+    // Fill AAPL bid (+long), then shift price up -> cancel & IOC exit remain exempt even past hard limit!
+    assert!(
+        s.on_trade_print(Track03TradePrintInput {
+            symbol_id: 1006,
+            now_ms: t0 + 50,
+            price: 99.97,
+            size: 10.0,
+            is_buy_aggressor: false,
+            recv_ms: t0 + 50,
+            utc_day: day,
+        })
+        .unwrap()
+    );
+    let o2 = s
+        .on_target_bbo(
+            1006,
+            t0 + 100,
+            t3_touch(100.18, 100.22, 50.0, t0 + 100),
+            day,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(o2.cancelled >= 1);
+
+    // Force IOC exit at hold timeout despite exhausted entry quota!
+    let o3 = s
+        .on_target_bbo(
+            1006,
+            t0 + 700,
+            t3_touch(100.18, 100.22, 50.0, t0 + 700),
+            day,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(o3.taker_exited);
+    assert!(s.report().capacity.peak_1m_budget_weight >= 3);
+}
+
+#[test]
+fn track03_capacity_portfolio_gross_cap_limits_simultaneous_multi_arm_exposure() {
+    use crate::strategy::track03_shield::Track03CapacityConfig;
+
+    let t0 = 1_795_564_800_000_u64;
+    let day = utc_day_from_ms(t0);
+    let mut base = p1_t3_cfg();
+    base.arms[0].strategy.submit_rtt_ms = 0.0;
+    base.allowlisted_symbols = vec!["AAPL".to_string(), "META".to_string()];
+    let mut arm2 = base.arms[0].clone();
+    arm2.symbol = "META".to_string();
+    arm2.symbol_id = 1007;
+    base.arms.push(arm2);
+
+    let mut uncapped = Track03ShadowSession::new(base.clone(), day).unwrap();
+    uncapped
+        .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 50.0, t0), day)
+        .unwrap();
+    uncapped
+        .on_target_bbo(1007, t0 + 10, t3_touch(99.98, 100.02, 50.0, t0 + 10), day)
+        .unwrap();
+    assert!(
+        uncapped
+            .report()
+            .capacity
+            .peak_portfolio_worst_case_exposure_usd
+            >= 750.0
+    );
+
+    base.capacity = Some(Track03CapacityConfig {
+        portfolio_max_gross_notional_usd: Some(400.0),
+        ..Track03CapacityConfig::default()
+    });
+    let mut capped = Track03ShadowSession::new(base, day).unwrap();
+    capped
+        .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 50.0, t0), day)
+        .unwrap();
+    let o_meta = capped
+        .on_target_bbo(1007, t0 + 10, t3_touch(99.98, 100.02, 50.0, t0 + 10), day)
+        .unwrap()
+        .unwrap();
+    assert_eq!(o_meta.placed, 0);
+    let rep = capped.report();
+    assert!(rep.capacity.peak_portfolio_worst_case_exposure_usd <= 400.0 + 1e-6);
+    assert!(rep.capacity.portfolio_cap_blocked_entries >= 2);
+}
+
+#[test]
+fn track03_capacity_declared_start_ms_meters_and_blocks_warmup_orders() {
+    use crate::strategy::track03_shield::Track03CapacityConfig;
+
+    let t0 = 1_795_564_800_000_u64;
+    let day = utc_day_from_ms(t0);
+    let mut cfg = p1_t3_cfg();
+    cfg.arms[0].strategy.submit_rtt_ms = 0.0;
+    cfg.capacity = Some(Track03CapacityConfig {
+        declared_start_ms: Some(t0 + 5_000),
+        block_entries_before_declared_start: false,
+        ..Track03CapacityConfig::default()
+    });
+    let mut metered = Track03ShadowSession::new(cfg.clone(), day).unwrap();
+    metered
+        .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 50.0, t0), day)
+        .unwrap();
+    assert!(
+        metered
+            .on_trade_print(Track03TradePrintInput {
+                symbol_id: 1006,
+                now_ms: t0 + 50,
+                price: 99.97,
+                size: 10.0,
+                is_buy_aggressor: false,
+                recv_ms: t0 + 50,
+                utc_day: day,
+            })
+            .unwrap()
+    );
+    let rep_m = metered.report();
+    assert!(rep_m.capacity.orders_before_declared_start >= 2);
+    assert!(rep_m.capacity.fills_before_declared_start >= 1);
+    assert!(rep_m.capacity.qualified_maker_volume_usd.is_none());
+    assert!((rep_m.capacity.unverified_maker_volume_usd - rep_m.maker_volume_usd).abs() < 1e-9);
+
+    cfg.capacity
+        .as_mut()
+        .unwrap()
+        .block_entries_before_declared_start = true;
+    let mut gated = Track03ShadowSession::new(cfg, day).unwrap();
+    let o_pre = gated
+        .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 50.0, t0), day)
+        .unwrap()
+        .unwrap();
+    assert_eq!(o_pre.placed, 0);
+    assert_eq!(gated.report().capacity.orders_before_declared_start, 0);
+    let o_post = gated
+        .on_target_bbo(
+            1006,
+            t0 + 5_000,
+            t3_touch(99.98, 100.02, 50.0, t0 + 5_000),
+            day,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(o_post.placed, 2);
 }

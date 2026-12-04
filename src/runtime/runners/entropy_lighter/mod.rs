@@ -6,6 +6,8 @@ mod batch3_tests;
 #[cfg(test)]
 mod clock_fee_regression_tests;
 #[cfg(test)]
+mod compound_shutdown_tests;
+#[cfg(test)]
 mod followup_fixes_tests;
 mod live;
 mod live_exec;
