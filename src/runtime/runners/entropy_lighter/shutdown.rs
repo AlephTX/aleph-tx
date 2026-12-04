@@ -32,6 +32,18 @@ fn owned_hl_order(ctx: &LiveExecCtx<'_>, coin: &str, cloid: Option<&str>) -> boo
         })
 }
 
+/// Lighter COIs this process owns: reserved legs plus tracker-recorded orders. The tracker
+/// covers an order signed and journaled before its reservation recorded the COI.
+pub(crate) fn owned_lighter_cois(
+    reserved: impl IntoIterator<Item = i64>,
+    tracked: BTreeSet<i64>,
+) -> BTreeSet<i64> {
+    let mut cois = tracked;
+    cois.extend(reserved);
+    cois.retain(|coi| *coi > 0);
+    cois
+}
+
 /// Use exact local order identities. Both venue accounts can contain orders from other runners.
 pub(crate) async fn cancel_owned_venue_orders(ctx: &LiveExecCtx<'_>) -> usize {
     let handles = ctx.handles;
@@ -73,12 +85,13 @@ pub(crate) async fn cancel_owned_venue_orders(ctx: &LiveExecCtx<'_>) -> usize {
             }
         }
     }
-    let owned_cois: BTreeSet<_> = ctx
-        .active_reservations
-        .values()
-        .filter(|res| res.meta.leg == SequentialLeg::Lighter)
-        .filter_map(|res| res.meta.lighter_coi)
-        .collect();
+    let owned_cois = owned_lighter_cois(
+        ctx.active_reservations
+            .values()
+            .filter(|res| res.meta.leg == SequentialLeg::Lighter)
+            .filter_map(|res| res.meta.lighter_coi),
+        ctx.handles.lighter_tracker.recovery_cois(),
+    );
     match ctx.lighter_trading.get_active_orders().await {
         Ok(orders) => {
             let owned: Vec<_> = orders

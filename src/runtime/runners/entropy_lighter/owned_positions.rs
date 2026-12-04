@@ -33,8 +33,17 @@ impl OwnedPositions {
         }
     }
 
-    pub(crate) fn matches_account(&self, entropy: Decimal, lighter: Decimal) -> bool {
-        self.entropy == entropy && self.lighter == lighter
+    /// Compare owned inventory with a venue snapshot within per-leg step tolerances, so
+    /// sub-step dust that the flat-start preflight accepted does not halt the first refresh.
+    pub(crate) fn matches_account(
+        &self,
+        entropy: Decimal,
+        lighter: Decimal,
+        e_tol: Decimal,
+        l_tol: Decimal,
+    ) -> bool {
+        (self.entropy - entropy).abs() <= e_tol.abs()
+            && (self.lighter - lighter).abs() <= l_tol.abs()
     }
 }
 
@@ -51,7 +60,9 @@ mod tests {
         }
         positions.record(e, true, Decimal::new(4, 1));
         positions.record(l, false, Decimal::new(3, 1));
-        assert!(!positions.matches_account(Decimal::ONE, -Decimal::ONE));
+        let zero = Decimal::ZERO;
+        assert!(!positions.matches_account(Decimal::ONE, -Decimal::ONE, zero, zero));
+        assert!(positions.matches_account(Decimal::new(4, 1), -Decimal::new(3, 1), zero, zero));
         assert_eq!(positions.reducible(e, Decimal::ONE), Decimal::new(4, 1));
         assert_eq!(
             positions.reducible(e, Decimal::new(2, 1)),
@@ -60,5 +71,14 @@ mod tests {
         assert_eq!(positions.reducible(e, -Decimal::ONE), Decimal::ZERO);
         assert_eq!(positions.reducible(l, -Decimal::ONE), -Decimal::new(3, 1));
         assert_eq!(positions.reducible(l, Decimal::ONE), Decimal::ZERO);
+    }
+
+    #[test]
+    fn sub_step_dust_matches_within_tolerance_but_a_full_step_does_not() {
+        let positions = OwnedPositions::default();
+        let tol = Decimal::new(5, 3);
+        assert!(positions.matches_account(Decimal::new(4, 3), -Decimal::new(5, 3), tol, tol));
+        assert!(!positions.matches_account(Decimal::new(1, 2), Decimal::ZERO, tol, tol));
+        assert!(!positions.matches_account(Decimal::ZERO, -Decimal::new(1, 2), tol, tol));
     }
 }

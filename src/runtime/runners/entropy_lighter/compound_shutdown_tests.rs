@@ -556,3 +556,12 @@ async fn compound_shutdown_lost_ack_partial_fill_preexisting_dust_foreign_order_
 async fn same_market_foreign_inventory_survives_verified_owned_partial_fill_flatten() {
     run_compound_shutdown_scenario(false, false).await;
 }
+
+#[test]
+fn shutdown_cancel_set_includes_tracked_cois_signed_before_reservation() {
+    use crate::order_tracker::OrderSide;
+    let tracker = OrderTracker::new();
+    assert!(tracker.start_tracking_order(7_001, OrderSide::Buy, 100.0, 0.5, false));
+    let owned = super::shutdown::owned_lighter_cois([7_002, 0], tracker.recovery_cois());
+    assert_eq!(owned.into_iter().collect::<Vec<_>>(), vec![7_001, 7_002]);
+}

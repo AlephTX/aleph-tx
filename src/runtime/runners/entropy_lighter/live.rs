@@ -1,6 +1,7 @@
 use super::live_exec::{
     LiveExecCtx, LiveLegOrder, check_and_reserve_portfolio_entry, estimate_leg_fee_usd,
-    execute_live_leg, init_verified_portfolio_slot, portfolio_slot_id, sync_portfolio_ledger,
+    execute_live_leg, flat_tol_for_step, init_verified_portfolio_slot, portfolio_slot_id,
+    sync_portfolio_ledger,
 };
 use super::preflight::run_preflight_checks;
 use super::shutdown::{LiveLoopExit, finalize_live_shutdown};
@@ -238,7 +239,9 @@ pub async fn run_canary_live(
                     !exec_ctx.active_reservations.is_empty(),
                 ) {
                     super::reconcile_watermark::RefreshDecision::Accept { .. } => {
-                        anyhow::ensure!(exec_ctx.owned.matches_account(inv_e, inv_l),
+                        let e_tol = flat_tol_for_step(exec_ctx.handles.constraints.entropy_step_size());
+                        let l_tol = flat_tol_for_step(exec_ctx.handles.constraints.lighter_step_size());
+                        anyhow::ensure!(exec_ctx.owned.matches_account(inv_e, inv_l, e_tol, l_tol),
                             "venue net position differs from locally confirmed inventory; halting entries");
                         exec_ctx.engine.set_entry_admission_enabled(true);
                         exec_ctx
