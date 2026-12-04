@@ -250,10 +250,175 @@ pub(super) fn build_funding_clock_sample(
     })
 }
 
+pub(super) fn resolve_venue_settlement_currency(venue: &str) -> &'static str {
+    let raw = venue.trim().to_ascii_lowercase();
+    let canonical = match raw.as_str() {
+        "lighter_core" | "lighter-core" | "lighter" => "lighter",
+        "lighter_rh" | "lighter-rh" | "lighter:robinhood" | "lighter_robinhood" => {
+            "lighter_robinhood"
+        }
+        "xyz" | "hyperliquid:xyz" | "trade_xyz" => "trade_xyz",
+        "io" | "hyperliquid:io" | "entropy" => "entropy",
+        "hl" | "hyperliquid:core" | "hyperliquid" => "hyperliquid",
+        other => other,
+    };
+    crate::venues::audited_onboarding_profiles()
+        .into_iter()
+        .find(|p| p.venue_id == canonical)
+        .map_or("UNKNOWN", |p| p.settlement_currency)
+}
+
+pub(super) fn settlement_currencies_from_venue_pair(venue_pair: &str) -> [String; 2] {
+    let split = venue_pair
+        .split_once("_x_")
+        .or_else(|| venue_pair.split_once('-'));
+    match split {
+        Some((p, h)) => [
+            resolve_venue_settlement_currency(p).to_owned(),
+            resolve_venue_settlement_currency(h).to_owned(),
+        ],
+        None => ["UNKNOWN".to_owned(), "UNKNOWN".to_owned()],
+    }
+}
+
+pub(super) fn extract_pair_header_settlement_currencies(
+    val: &serde_json::Value,
+) -> Option<[String; 2]> {
+    let legs = val.get("pair")?.get("legs")?.as_array()?;
+    if legs.len() != 2 {
+        return None;
+    }
+    let parse_leg = |leg: &serde_json::Value| -> String {
+        if let Some(s) = leg
+            .get("settlement")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("UNKNOWN"))
+        {
+            return s.to_owned();
+        }
+        let venue = leg.get("venue").and_then(|v| v.as_str()).unwrap_or("");
+        resolve_venue_settlement_currency(venue).to_owned()
+    };
+    Some([parse_leg(&legs[0]), parse_leg(&legs[1])])
+}
+
+pub(super) fn extract_tape_settlement_currencies(path: &Path) -> [String; 2] {
+    let mut out = ["UNKNOWN".to_owned(), "UNKNOWN".to_owned()];
+    if !path.is_file() {
+        return out;
+    }
+    if path.extension().and_then(|e| e.to_str()) == Some("json") {
+        if let Ok(raw) = std::fs::read_to_string(path)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(ccy) = extract_pair_header_settlement_currencies(&val)
+        {
+            out = ccy;
+        }
+        return out;
+    }
+    if let Ok(file) = File::open(path) {
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        while let Ok(bytes) = reader.read_line(&mut line) {
+            if bytes == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                line.clear();
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+                && let Some(ccy) = extract_pair_header_settlement_currencies(&val)
+            {
+                out = ccy;
+            }
+            break;
+        }
+    }
+    out
+}
+
+pub(super) fn str_pair_refs(pair: &[String; 2]) -> [&str; 2] {
+    [pair[0].as_str(), pair[1].as_str()]
+}
+
+pub(super) fn extract_tape_currencies_with_fallback(
+    path: &Path,
+    fallback: &[String; 2],
+) -> [String; 2] {
+    let mut ccy = extract_tape_settlement_currencies(path);
+    for (dst, fb) in ccy.iter_mut().zip(fallback.iter()) {
+        if *dst == "UNKNOWN" {
+            *dst = fb.clone();
+        }
+    }
+    ccy
+}
+
+pub(super) fn merge_pair_header_currencies(val: &serde_json::Value, cur: &mut [String; 2]) {
+    if let Some(ccy) = extract_pair_header_settlement_currencies(val) {
+        for (dst, src) in cur.iter_mut().zip(ccy) {
+            if src != "UNKNOWN" {
+                *dst = src;
+            }
+        }
+    }
+}
+
+pub(super) fn load_and_filter_basis_frames(
+    tape_path: &Path,
+    cfg: &BasisReplayConfig,
+    fallback_currencies: &[String; 2],
+) -> Result<Vec<BasisReplayFrame>> {
+    let perp_frames = load_perp_frames_from_path(tape_path)?;
+    let ccy = extract_tape_currencies_with_fallback(tape_path, fallback_currencies);
+    let mut basis_frames = basis_frames_from_perp_frames(
+        &perp_frames,
+        0,
+        Decimal::ONE,
+        Decimal::ONE,
+        cfg.tape_session_regime,
+    )?;
+    if cfg.use_dynamic_session_regime {
+        for frame in &mut basis_frames {
+            frame.regime = crate::strategy::basis_core::session_regime_at(frame.now_ms);
+        }
+    }
+    basis_frames
+        .retain(|f| f.now_ms >= cfg.window.warmup_start_ms && f.now_ms <= cfg.window.drain_end_ms);
+    for f in &mut basis_frames {
+        for (i, c) in ccy.iter().enumerate() {
+            if c != "UNKNOWN" {
+                for s in &mut f.leg_settlements[i] {
+                    if s.settlement_currency.is_empty()
+                        || s.settlement_currency.eq_ignore_ascii_case("UNKNOWN")
+                    {
+                        s.settlement_currency = c.clone();
+                    }
+                }
+            }
+        }
+    }
+    ensure!(
+        !basis_frames.is_empty(),
+        "no paired basis frames inside configured replay window for '{}'",
+        tape_path.display()
+    );
+    Ok(basis_frames)
+}
+
 fn collect_leg_settlements(
     leg: &crate::strategy::relative_value::MarketFrame,
     now_ms: u64,
+    settlement_currency: &str,
 ) -> Vec<super::funding::LegSettledFunding> {
+    let ccy = if settlement_currency.trim().is_empty() {
+        "UNKNOWN"
+    } else {
+        settlement_currency.trim()
+    };
     let mut seen_at_ms = std::collections::BTreeSet::new();
     let mut out = Vec::new();
     for w in &leg.witnessed_settlements {
@@ -269,7 +434,7 @@ fn collect_leg_settlements(
                 at_ms: w.at_ms,
                 rate: w.rate,
                 oracle_price: leg.oracle.price,
-                settlement_currency: "UNKNOWN".to_owned(),
+                settlement_currency: ccy.to_owned(),
                 pricing_basis: "witnessed_cash".to_owned(),
                 witnessed_long_cash_per_base: Some(cash_mid),
             });
@@ -286,7 +451,7 @@ fn collect_leg_settlements(
                 at_ms: s.at_ms,
                 rate: s.rate,
                 oracle_price: s.oracle_price,
-                settlement_currency: "UNKNOWN".to_owned(),
+                settlement_currency: ccy.to_owned(),
                 pricing_basis: "settled_oracle".to_owned(),
                 witnessed_long_cash_per_base: None,
             });
@@ -299,11 +464,20 @@ fn collect_leg_settlements(
 pub(super) fn build_leg_settled_funding(
     frame: &PerpFrame,
     primary_leg: usize,
+    leg_currencies: [&str; 2],
 ) -> [Vec<super::funding::LegSettledFunding>; 2] {
     let hedge_leg = 1 - primary_leg;
     [
-        collect_leg_settlements(&frame.legs[primary_leg], frame.now_ms),
-        collect_leg_settlements(&frame.legs[hedge_leg], frame.now_ms),
+        collect_leg_settlements(
+            &frame.legs[primary_leg],
+            frame.now_ms,
+            leg_currencies[primary_leg],
+        ),
+        collect_leg_settlements(
+            &frame.legs[hedge_leg],
+            frame.now_ms,
+            leg_currencies[hedge_leg],
+        ),
     ]
 }
 

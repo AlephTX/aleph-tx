@@ -1542,3 +1542,120 @@ fn same_kernel_funding_settles_at_pre_trade_inventory_and_settled_oracle_evidenc
     );
     assert!((pos_net + neg_net).abs() < 1e-9);
 }
+
+#[test]
+fn portfolio_same_kernel_wires_realized_funding_into_drawdown_and_settlement_currency() {
+    let dir = std::env::temp_dir().join("aleph_tx_t2_funding_portfolio_dd_test");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let mut cfg = base_cfg(ReplayWindowSpec {
+        warmup_start_ms: 1_900,
+        eval_start_ms: 1_900,
+        eval_end_ms: 2_300,
+        drain_end_ms: 2_300,
+    });
+    cfg.core.persist_ms = 0;
+    cfg.primary_taker_fee_bps = 0.0;
+    cfg.hedge_taker_fee_bps = 0.0;
+    cfg.execution_latency.execution_mode = ReplayExecutionMode::SequentialBounded;
+    cfg.execution_latency.drain_flatten_positions = false;
+    let cfg_path = dir.join("cfg.json");
+    let tape_path = dir.join("tape.ndjson");
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+    // Two frames: enter at t=1900, pay large positive funding (+500 bps = 5%) on long primary at t=2000,
+    // causing intraday equity drawdown without any price change, while resolving real USDC currency.
+    let f1 = serde_json::json!({
+        "now_ms": 1_900,
+        "reference": {"price": "100.05", "timestamp_ms": 1_900, "mode": "internal"},
+        "equity_session": null,
+        "legs": [
+            {
+                "book": {"market": "io:ETH", "timestamp_ms": 1_900, "tradable": true,
+                         "bids": [{"price": "99.99", "contracts": "10.0"}],
+                         "asks": [{"price": "100.00", "contracts": "10.0"}],
+                         "bounds": null, "available_notional": "50000"},
+                "oracle": {"price": "100.00", "timestamp_ms": 1_900, "mode": "internal"},
+                "forecast": {"observed_at_ms": 1_900, "payments": [{"at_ms": 2_000, "rate": "0.001", "uncertainty_bps": "0", "oracle_price": "100.00"}]},
+                "settled": []
+            },
+            {
+                "book": {"market": "110", "timestamp_ms": 1_900, "tradable": true,
+                         "bids": [{"price": "100.20", "contracts": "10.0"}],
+                         "asks": [{"price": "100.22", "contracts": "10.0"}],
+                         "bounds": null, "available_notional": "50000"},
+                "oracle": {"price": "100.00", "timestamp_ms": 1_900, "mode": "internal"},
+                "forecast": {"observed_at_ms": 1_900, "payments": [{"at_ms": 2_000, "rate": "0", "uncertainty_bps": "0", "oracle_price": "100.00"}]},
+                "settled": []
+            }
+        ]
+    });
+    let f2 = serde_json::json!({
+        "now_ms": 2_000,
+        "reference": {"price": "100.05", "timestamp_ms": 2_000, "mode": "internal"},
+        "equity_session": null,
+        "legs": [
+            {
+                "book": {"market": "io:ETH", "timestamp_ms": 2_000, "tradable": true,
+                         "bids": [{"price": "99.99", "contracts": "10.0"}],
+                         "asks": [{"price": "100.00", "contracts": "10.0"}],
+                         "bounds": null, "available_notional": "50000"},
+                "oracle": {"price": "100.00", "timestamp_ms": 2_000, "mode": "internal"},
+                "forecast": {"observed_at_ms": 2_000, "payments": [{"at_ms": 3_000, "rate": "0", "uncertainty_bps": "0", "oracle_price": "100.00"}]},
+                "settled": [{"at_ms": 2_000, "rate": "0.05", "oracle_price": "100.00"}]
+            },
+            {
+                "book": {"market": "110", "timestamp_ms": 2_000, "tradable": true,
+                         "bids": [{"price": "100.20", "contracts": "10.0"}],
+                         "asks": [{"price": "100.22", "contracts": "10.0"}],
+                         "bounds": null, "available_notional": "50000"},
+                "oracle": {"price": "100.00", "timestamp_ms": 2_000, "mode": "internal"},
+                "forecast": {"observed_at_ms": 2_000, "payments": [{"at_ms": 3_000, "rate": "0", "uncertainty_bps": "0", "oracle_price": "100.00"}]},
+                "settled": [{"at_ms": 2_000, "rate": "0", "oracle_price": "100.00"}]
+            }
+        ]
+    });
+    std::fs::write(&tape_path, format!("{f1}\n{f2}\n")).unwrap();
+    let manifest_path = dir.join("manifest.json");
+    let manifest = PortfolioReplayManifest {
+        shared_hedge_budget: None,
+        portfolio_max_gross_notional_usd: None,
+        synthetic_rate_limit_bursts: Vec::new(),
+        quota_priority: None,
+        track02_allocator: None,
+        min_m_cum_trials: None,
+        entries: vec![PortfolioSymbolSpec {
+            symbol: "ETH".into(),
+            venue_pair: "entropy-lighter".into(),
+            config_path: std::path::PathBuf::from("cfg.json"),
+            tape_path: std::path::PathBuf::from("tape.ndjson"),
+            max_notional_usd_override: None,
+            clip_usd_override: None,
+            base_imr_fraction: None,
+        }],
+    };
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let rep = run_portfolio_basis_manifest_file(&manifest_path).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(rep.portfolio_realized_funding_net_usd < -1.0);
+    assert!(
+        (rep.portfolio_net_cash_with_realized_funding_usd
+            - (rep.portfolio_net_cash_usd + rep.portfolio_realized_funding_net_usd))
+            .abs()
+            < 1e-9
+    );
+    assert_eq!(rep.portfolio_unverified_settlement_slots, 0);
+    assert!(
+        rep.max_portfolio_drawdown_usd >= rep.portfolio_realized_funding_net_usd.abs() - 1e-6,
+        "intraday drawdown ({}) must include negative realized funding ({})",
+        rep.max_portfolio_drawdown_usd,
+        rep.portfolio_realized_funding_net_usd
+    );
+    let attr = rep.symbols[0].report.funding_attribution.as_ref().unwrap();
+    assert_eq!(attr.primary_settlement_currency, "USDC");
+    assert_eq!(attr.hedge_settlement_currency, "USDC");
+}

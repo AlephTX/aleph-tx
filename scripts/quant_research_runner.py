@@ -162,7 +162,7 @@ def _is_coverage_only_kill(breaker_report: Mapping[str, Any]) -> bool:
                 return False
             ce_type = str(ce.get("type") or "").strip().lower()
             reason = str(ce.get("reason") or "").strip().lower()
-            if ce_type == "incomplete_10h_coverage":
+            if ce_type in ("incomplete_10h_coverage", "unverified_funding_settlement_slots"):
                 saw_coverage = True
             elif not ce_type and (reason.startswith("missing_") or reason == "not_evaluated"):
                 continue

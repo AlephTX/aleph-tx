@@ -623,6 +623,7 @@ impl<'a> SameKernelSession<'a> {
             * self.inv_hedge;
         let equity_usd = self.cfg.initial_capital_usd + self.ledger.realized_pnl_usd
             - self.ledger.fees_usd
+            + self.funding_tracker.realized_funding_net_usd()
             + mtm_p.to_f64().unwrap_or(0.0)
             + mtm_h.to_f64().unwrap_or(0.0);
         ensure!(equity_usd.is_finite(), "frame {idx}: non-finite equity");
@@ -756,6 +757,7 @@ impl<'a> SameKernelSession<'a> {
         self.funding_tracker
             .on_frame_post_action(now_ms, self.inv_primary, self.inv_hedge);
         self.last_mid_eq_delta_usd = self.ledger.realized_pnl_usd - self.ledger.fees_usd
+            + self.funding_tracker.realized_funding_net_usd()
             + ((p_mid_dec - self.primary_cost) * self.inv_primary)
                 .to_f64()
                 .unwrap_or(0.0)

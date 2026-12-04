@@ -38,6 +38,7 @@ from audit_multiple_testing_overfitting import (  # noqa: E402
 )
 from quant_breaker_suite import (  # noqa: E402
     assess_ten_hour_coverage,
+    extract_funding_aware_net,
     select_track03_split_block,
     unwrap_v5b_suite,
 )
@@ -165,7 +166,7 @@ def _extract_tearsheet_inputs(
             if isinstance(item, (int, float)) and not isinstance(item, bool):
                 windows.append({"window_id": f"W{idx + 1:02d}", "net_cash_usd": float(item)})
             elif isinstance(item, Mapping):
-                net = _first_finite(
+                net = extract_funding_aware_net(
                     item,
                     ("net_cash_usd", "portfolio_net_cash_usd", "net_usd", "mtm_net_usd", "net", "pnl_usd", "pnl"),
                 )
@@ -276,7 +277,7 @@ def _extract_tearsheet_inputs(
                 continue
             if not isinstance(item, Mapping):
                 continue
-            net = _first_finite(
+            net = extract_funding_aware_net(
                 item,
                 (
                     "net_cash_usd",
@@ -308,7 +309,7 @@ def _extract_tearsheet_inputs(
             win_syms = item.get("symbols")
             if isinstance(win_syms, Mapping):
                 for s_name, s_val in win_syms.items():
-                    s_net = _finite_float(s_val) if not isinstance(s_val, Mapping) else _first_finite(
+                    s_net = _finite_float(s_val) if not isinstance(s_val, Mapping) else extract_funding_aware_net(
                         s_val, ("net_cash_usd", "net_usd", "net")
                     )
                     if s_net is not None:
@@ -320,7 +321,7 @@ def _extract_tearsheet_inputs(
                     s_name = s_obj.get("symbol")
                     raw_rep = s_obj.get("report")
                     rep = raw_rep if isinstance(raw_rep, Mapping) else s_obj
-                    s_net = _first_finite(rep, ("net_cash_usd", "net_usd", "mtm_net_usd", "net"))
+                    s_net = extract_funding_aware_net(rep, ("net_cash_usd", "net_usd", "mtm_net_usd", "net"))
                     if s_name and s_net is not None:
                         symbol_nets[str(s_name)] += s_net
 
@@ -403,15 +404,24 @@ def _extract_tearsheet_inputs(
                 "traded_notional_usd": ntl,
             })
 
-    # 3. Single PortfolioBasisReplayReport or `score_zero_reward_maker` single-window report
+    # 3. Single PortfolioBasisReplayReport, BasisReplayReport, or `score_zero_reward_maker` single-window report
     if not windows and "portfolio_net_cash_usd" in payload:
-        net = _finite_float(payload["portfolio_net_cash_usd"])
+        net = extract_funding_aware_net(payload, ("portfolio_net_cash_usd",))
         if net is not None:
             windows.append({
                 "window_id": str(payload.get("window_id") or "W01"),
                 "net_cash_usd": net,
                 "traded_notional_usd": _finite_float(payload.get("portfolio_traded_notional_usd")),
                 "fees_usd": _finite_float(payload.get("portfolio_fees_usd")),
+            })
+    elif not windows and "net_cash_usd" in payload and isinstance(payload.get("funding_attribution"), Mapping):
+        net = extract_funding_aware_net(payload, ("net_cash_usd",))
+        if net is not None:
+            windows.append({
+                "window_id": str(payload.get("window_id") or "W01"),
+                "net_cash_usd": net,
+                "traded_notional_usd": _finite_float(payload.get("traded_notional_usd")),
+                "fees_usd": _finite_float(payload.get("fees_usd")),
             })
     elif not windows and isinstance(payload.get("overhead_bps_on_gross"), Mapping):
         base_cost = payload["overhead_bps_on_gross"].get("0")
@@ -444,7 +454,7 @@ def _extract_tearsheet_inputs(
     if not symbol_nets and raw_top_syms is not None:
         if isinstance(raw_top_syms, Mapping):
             for s_name, s_val in raw_top_syms.items():
-                s_net = _finite_float(s_val) if not isinstance(s_val, Mapping) else _first_finite(
+                s_net = _finite_float(s_val) if not isinstance(s_val, Mapping) else extract_funding_aware_net(
                     s_val, ("net_cash_usd", "net_usd", "net_eq_usd", "mtm_net_usd", "net")
                 )
                 if s_net is not None:
@@ -456,7 +466,7 @@ def _extract_tearsheet_inputs(
                 s_name = s_obj.get("symbol")
                 raw_rep = s_obj.get("report")
                 rep = raw_rep if isinstance(raw_rep, Mapping) else s_obj
-                s_net = _first_finite(rep, ("net_cash_usd", "net_usd", "net_eq_usd", "mtm_net_usd", "net"))
+                s_net = extract_funding_aware_net(rep, ("net_cash_usd", "net_usd", "net_eq_usd", "mtm_net_usd", "net"))
                 if s_name and s_net is not None:
                     symbol_nets[str(s_name)] += s_net
 

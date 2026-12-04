@@ -268,7 +268,9 @@ impl FundingTimelineTracker {
         *realized_usd += cash;
         *leg_events += 1;
         self.settlement_events += 1;
-        if !s.settlement_currency.is_empty() {
+        if !s.settlement_currency.is_empty()
+            && !s.settlement_currency.eq_ignore_ascii_case("UNKNOWN")
+        {
             *currency_out = s.settlement_currency.clone();
         }
         if !s.pricing_basis.is_empty() {
@@ -383,6 +385,11 @@ impl FundingTimelineTracker {
         inv_hedge: Decimal,
     ) {
         self.record_pos_point(now_ms, true, inv_primary, inv_hedge);
+    }
+
+    #[inline]
+    pub(super) fn realized_funding_net_usd(&self) -> f64 {
+        self.primary_leg_realized_funding_usd + self.hedge_leg_realized_funding_usd
     }
 
     pub(super) fn finalize(&self, net_cash_usd: f64) -> Option<FundingTimelineAttribution> {
@@ -688,5 +695,29 @@ mod tests {
         assert_eq!(attr.unverified_settlement_slots, 1);
         assert!((attr.realized_funding_net_usd - 0.10).abs() < 1e-9);
         assert!(attr.unverified_forecast_funding_estimate_usd.abs() > 0.0);
+    }
+
+    #[test]
+    fn resolves_venue_pair_and_tape_settlement_currencies() {
+        assert_eq!(
+            super::same_kernel_helpers::settlement_currencies_from_venue_pair("entropy_x_lighter"),
+            ["USDC".to_owned(), "USDC".to_owned()]
+        );
+        assert_eq!(
+            super::same_kernel_helpers::settlement_currencies_from_venue_pair("trade_xyz-lighter"),
+            ["USDC".to_owned(), "USDC".to_owned()]
+        );
+        assert_eq!(
+            super::same_kernel_helpers::settlement_currencies_from_venue_pair(
+                "arcus_x_lighter_robinhood"
+            ),
+            ["USDG".to_owned(), "USDG".to_owned()]
+        );
+        assert_eq!(
+            super::same_kernel_helpers::extract_tape_settlement_currencies(Path::new(
+                "examples/crypto_funding_paper.json"
+            )),
+            ["USDC".to_owned(), "USDC".to_owned()]
+        );
     }
 }

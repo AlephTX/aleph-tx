@@ -3478,7 +3478,11 @@ impl SequentialBasisEngine {
                     filled_leg2_qty: f2_qty,
                     unwind_qty: uw_qty,
                     decision_leg1_px: pending.decision_leg1_px,
-                    arrival_leg1_px: pending.leg1_avg_px,
+                    arrival_leg1_px: if pending.leg1_avg_px > Decimal::ZERO {
+                        pending.leg1_avg_px
+                    } else {
+                        pending.decision_leg1_px
+                    },
                     fill_leg1_px: pending.leg1_avg_px,
                     decision_leg2_px: pending.decision_leg2_px,
                     fill_leg2_px: f2_px,

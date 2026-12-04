@@ -3905,6 +3905,7 @@ fn perp_frame_to_basis_frame(
     idx: usize,
     prev_ms: &mut u64,
     cfg: PerpFrameConvertCfg,
+    leg_currencies: [&str; 2],
 ) -> Result<Option<BasisReplayFrame>> {
     let PerpFrameConvertCfg {
         primary_leg,
@@ -3963,7 +3964,11 @@ fn perp_frame_to_basis_frame(
         funding_clock,
         hedge_rtt_ms: None,
         realized_vol_bps_per_sqrt_s: None,
-        leg_settlements: same_kernel_helpers::build_leg_settled_funding(frame, primary_leg),
+        leg_settlements: same_kernel_helpers::build_leg_settled_funding(
+            frame,
+            primary_leg,
+            leg_currencies,
+        ),
     }))
 }
 
@@ -3990,7 +3995,9 @@ pub fn basis_frames_from_perp_frames(
         use_dynamic_session_regime: false,
     };
     for (idx, frame) in frames.iter().enumerate() {
-        if let Some(bf) = perp_frame_to_basis_frame(frame, idx, &mut prev_ms, conv_cfg)? {
+        if let Some(bf) =
+            perp_frame_to_basis_frame(frame, idx, &mut prev_ms, conv_cfg, ["UNKNOWN", "UNKNOWN"])?
+        {
             out.push(bf);
         }
     }
@@ -4015,25 +4022,11 @@ fn load_basis_tape_inputs(
     let cfg: BasisReplayConfig = serde_json::from_str(&raw_cfg)
         .with_context(|| format!("parse BasisReplayConfig '{}'", config_path.display()))?;
     cfg.validate()?;
-    let perp_frames = load_perp_frames_from_path(tape_path)?;
-    let mut basis_frames = basis_frames_from_perp_frames(
-        &perp_frames,
-        0,
-        Decimal::ONE,
-        Decimal::ONE,
-        cfg.tape_session_regime,
+    let basis_frames = same_kernel_helpers::load_and_filter_basis_frames(
+        tape_path,
+        &cfg,
+        &["UNKNOWN".to_owned(), "UNKNOWN".to_owned()],
     )?;
-    if cfg.use_dynamic_session_regime {
-        for frame in &mut basis_frames {
-            frame.regime = crate::strategy::basis_core::session_regime_at(frame.now_ms);
-        }
-    }
-    basis_frames
-        .retain(|f| f.now_ms >= cfg.window.warmup_start_ms && f.now_ms <= cfg.window.drain_end_ms);
-    ensure!(
-        !basis_frames.is_empty(),
-        "no paired basis frames inside configured replay window"
-    );
     Ok((cfg, basis_frames))
 }
 
@@ -4241,6 +4234,14 @@ pub struct PortfolioBasisReplayReport {
     pub portfolio_realized_pnl_usd: f64,
     pub portfolio_fees_usd: f64,
     pub portfolio_net_cash_usd: f64,
+    #[serde(default)]
+    pub portfolio_realized_funding_net_usd: f64,
+    #[serde(default)]
+    pub portfolio_net_cash_with_realized_funding_usd: f64,
+    #[serde(default)]
+    pub portfolio_unverified_settlement_slots: u64,
+    #[serde(default)]
+    pub portfolio_unverified_forecast_funding_estimate_usd: f64,
     pub portfolio_terminal_mtm_unrealized_usd: f64,
     pub portfolio_terminal_net_equity_delta_usd: f64,
     pub portfolio_traded_notional_usd: f64,
@@ -4268,6 +4269,7 @@ enum BasisTapeStream {
         drain_end_ms: u64,
         default_regime: SessionRegime,
         use_dynamic_session_regime: bool,
+        leg_settlement_currencies: [String; 2],
         yielded: usize,
     },
     VecFrames {
@@ -4276,36 +4278,19 @@ enum BasisTapeStream {
 }
 
 impl BasisTapeStream {
-    fn open(path: &Path, cfg: &BasisReplayConfig) -> Result<Self> {
+    fn open(
+        path: &Path,
+        cfg: &BasisReplayConfig,
+        fallback_currencies: [String; 2],
+    ) -> Result<Self> {
         ensure!(
             path.is_file(),
             "tape file '{}' does not exist or is not a file",
             path.display()
         );
         if path.extension().and_then(|e| e.to_str()) == Some("json") {
-            let perp_frames = load_perp_frames_from_path(path)?;
-            let mut basis_frames = Vec::new();
-            let mut prev_ms = 0_u64;
-            let conv_cfg = PerpFrameConvertCfg {
-                primary_leg: 0,
-                primary_base_per_contract: Decimal::ONE,
-                hedge_base_per_contract: Decimal::ONE,
-                default_regime: cfg.tape_session_regime,
-                use_dynamic_session_regime: cfg.use_dynamic_session_regime,
-            };
-            for (idx, frame) in perp_frames.iter().enumerate() {
-                if let Some(bf) = perp_frame_to_basis_frame(frame, idx, &mut prev_ms, conv_cfg)?
-                    && bf.now_ms >= cfg.window.warmup_start_ms
-                    && bf.now_ms <= cfg.window.drain_end_ms
-                {
-                    basis_frames.push(bf);
-                }
-            }
-            ensure!(
-                !basis_frames.is_empty(),
-                "no paired basis frames inside configured replay window for '{}'",
-                path.display()
-            );
+            let basis_frames =
+                same_kernel_helpers::load_and_filter_basis_frames(path, cfg, &fallback_currencies)?;
             return Ok(Self::VecFrames {
                 frames: basis_frames.into_iter(),
             });
@@ -4324,6 +4309,7 @@ impl BasisTapeStream {
             drain_end_ms: cfg.window.drain_end_ms,
             default_regime: cfg.tape_session_regime,
             use_dynamic_session_regime: cfg.use_dynamic_session_regime,
+            leg_settlement_currencies: fallback_currencies,
             yielded: 0,
         })
     }
@@ -4343,6 +4329,7 @@ impl BasisTapeStream {
                 drain_end_ms,
                 default_regime,
                 use_dynamic_session_regime,
+                leg_settlement_currencies,
                 yielded,
             } => loop {
                 line.clear();
@@ -4369,6 +4356,10 @@ impl BasisTapeStream {
                     && val.get("pair").is_some()
                     && val.get("legs").is_none()
                 {
+                    same_kernel_helpers::merge_pair_header_currencies(
+                        &val,
+                        leg_settlement_currencies,
+                    );
                     continue;
                 }
                 let perp_frame: PerpFrame = serde_json::from_str(trimmed).with_context(|| {
@@ -4391,6 +4382,7 @@ impl BasisTapeStream {
                         default_regime: *default_regime,
                         use_dynamic_session_regime: *use_dynamic_session_regime,
                     },
+                    same_kernel_helpers::str_pair_refs(leg_settlement_currencies),
                 )? && bf.now_ms >= *warmup_start_ms
                     && bf.now_ms <= *drain_end_ms
                 {
@@ -4691,7 +4683,9 @@ fn load_portfolio_manifest_inputs(
             .with_context(|| format!("parse BasisReplayConfig '{}'", cfg_path.display()))?;
         entry.apply_overrides(&mut cfg)?;
         let tape_path = resolve_manifest_path(base_dir, &entry.tape_path);
-        let stream = BasisTapeStream::open(&tape_path, &cfg)?;
+        let fallback_ccy =
+            same_kernel_helpers::settlement_currencies_from_venue_pair(&entry.venue_pair);
+        let stream = BasisTapeStream::open(&tape_path, &cfg, fallback_ccy)?;
         configs.push(cfg);
         streams.push(stream);
     }

@@ -406,6 +406,7 @@ class BreakerThresholds:
     max_latency_drop_pct: float = 50.0
     max_orphan_rate_jump: float = 0.05
     require_degraded_positive: bool = True
+    funding_carry_mode: bool = False
     strict: bool = False
 
     def resolved_max_window_loss(self) -> float:
@@ -436,6 +437,136 @@ def _first_finite(mapping: Mapping[str, Any], keys: Sequence[str], default: floa
             if f is not None:
                 return f
     return default
+
+
+def extract_funding_aware_net(
+    mapping: Mapping[str, Any],
+    keys: Sequence[str],
+    *,
+    carry_mode: bool = False,
+) -> float | None:
+    """Resolve cash PnL accounting for Track 02 realized funding attribution without double counting."""
+    base = _first_finite(mapping, keys)
+    with_funding: float | None = None
+
+    fa = mapping.get("funding_attribution")
+    if isinstance(fa, Mapping):
+        wf = _finite_float(fa.get("net_cash_with_realized_funding_usd"))
+        if wf is not None:
+            with_funding = wf
+        else:
+            rf = _finite_float(fa.get("realized_funding_net_usd"))
+            if rf is not None and base is not None:
+                with_funding = base + rf
+
+    if with_funding is None:
+        wf = _first_finite(
+            mapping,
+            ("portfolio_net_cash_with_realized_funding_usd", "net_cash_with_realized_funding_usd"),
+        )
+        if wf is not None:
+            with_funding = wf
+        elif base is not None:
+            pf = _first_finite(
+                mapping,
+                ("portfolio_realized_funding_net_usd", "realized_funding_net_usd"),
+            )
+            if pf is not None:
+                with_funding = base + pf
+
+    if with_funding is None and base is not None:
+        syms = mapping.get("symbols")
+        sym_rf_sum = 0.0
+        saw_sym_funding = False
+        sym_objs: list[Mapping[str, Any]] = []
+        if isinstance(syms, list):
+            for s in syms:
+                if isinstance(s, Mapping):
+                    rep = s.get("report")
+                    sym_objs.append(rep if isinstance(rep, Mapping) else s)
+        elif isinstance(syms, Mapping):
+            for s in syms.values():
+                if isinstance(s, Mapping):
+                    rep = s.get("report")
+                    sym_objs.append(rep if isinstance(rep, Mapping) else s)
+        for rep in sym_objs:
+            s_fa = rep.get("funding_attribution")
+            if isinstance(s_fa, Mapping):
+                s_rf = _finite_float(s_fa.get("realized_funding_net_usd"))
+                if s_rf is not None:
+                    sym_rf_sum += s_rf
+                    saw_sym_funding = True
+        if saw_sym_funding:
+            with_funding = base + sym_rf_sum
+
+    if with_funding is None:
+        return base
+    if base is None or carry_mode:
+        return with_funding
+    return min(base, with_funding)
+
+
+def _inspect_funding_evidence(
+    payload: Any,
+    unwrapped: Any,
+    raw_windows: Any = None,
+) -> dict[str, Any]:
+    """Audit Track 02 funding settlement completeness (`unverified_settlement_slots`) across windows/symbols."""
+    reasons: list[str] = []
+
+    def _obj_slots(obj: Mapping[str, Any], label: str) -> int:
+        direct_val: float | None = None
+        fa = obj.get("funding_attribution")
+        if isinstance(fa, Mapping):
+            direct_val = _finite_float(fa.get("unverified_settlement_slots"))
+        if direct_val is None:
+            direct_val = _first_finite(
+                obj,
+                ("portfolio_unverified_settlement_slots", "unverified_settlement_slots"),
+            )
+        direct = int(direct_val) if (direct_val is not None and direct_val > 0.0) else 0
+
+        sym_slots = 0
+        syms = obj.get("symbols") if "symbols" in obj else obj.get("by_symbol")
+        if isinstance(syms, list):
+            for s_idx, s_obj in enumerate(syms):
+                if isinstance(s_obj, Mapping):
+                    s_name = str(s_obj.get("symbol") or s_idx)
+                    rep = s_obj.get("report") if isinstance(s_obj.get("report"), Mapping) else s_obj
+                    sym_slots += _obj_slots(rep, f"{label}.symbol:{s_name}")
+        elif isinstance(syms, Mapping):
+            for s_name, s_obj in syms.items():
+                if isinstance(s_obj, Mapping):
+                    rep = s_obj.get("report") if isinstance(s_obj.get("report"), Mapping) else s_obj
+                    sym_slots += _obj_slots(rep, f"{label}.symbol:{s_name}")
+
+        eff = max(direct, sym_slots)
+        if eff > 0 and sym_slots == 0:
+            reasons.append(f"{label}:unverified_settlement_slots={eff}")
+        return eff
+
+    win_list = raw_windows if isinstance(raw_windows, list) else (
+        unwrapped.get("windows") if isinstance(unwrapped, Mapping) else None
+    )
+    win_slots = 0
+    if isinstance(win_list, list):
+        for w_idx, w_obj in enumerate(win_list):
+            if isinstance(w_obj, Mapping):
+                w_id = str(w_obj.get("window_id") or w_obj.get("win") or w_obj.get("id") or f"W{w_idx + 1}")
+                win_slots += _obj_slots(w_obj, f"window:{w_id}")
+
+    top_slots = 0
+    if isinstance(unwrapped, Mapping):
+        top_slots = _obj_slots(unwrapped, "payload")
+    elif isinstance(payload, Mapping):
+        top_slots = _obj_slots(payload, "payload")
+
+    total_unverified = max(win_slots, top_slots)
+    return {
+        "unverified_settlement_slots": total_unverified,
+        "funding_evidence_complete": total_unverified == 0,
+        "reasons": list(dict.fromkeys(reasons)),
+    }
 
 
 def unwrap_v5b_suite(
@@ -547,6 +678,7 @@ def _extract_windows_and_symbols(
     arm: str | None = None,
     suite: str | None = None,
     split_role: str | None = None,
+    funding_carry_mode: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, float], float | None, float | None]:
     """Normalize generic, v5b, Track 01, and Track 03 inputs into windows, symbol nets, notional, and drawdown."""
     unwrapped, _, _ = unwrap_v5b_suite(payload, suite=suite, arm=arm)
@@ -562,9 +694,10 @@ def _extract_windows_and_symbols(
             if isinstance(item, (int, float)) and not isinstance(item, bool):
                 windows.append({"window_id": f"W{idx + 1:02d}", "net_cash_usd": float(item)})
             elif isinstance(item, Mapping):
-                net = _first_finite(
+                net = extract_funding_aware_net(
                     item,
                     ("net_cash_usd", "portfolio_net_cash_usd", "net_usd", "mtm_net_usd", "net", "pnl_usd", "pnl"),
+                    carry_mode=funding_carry_mode,
                 )
                 if net is None:
                     continue
@@ -631,7 +764,7 @@ def _extract_windows_and_symbols(
                 continue
             if not isinstance(item, Mapping):
                 continue
-            net = _first_finite(
+            net = extract_funding_aware_net(
                 item,
                 (
                     "net_cash_usd",
@@ -643,6 +776,7 @@ def _extract_windows_and_symbols(
                     "pnl_usd",
                     "pnl",
                 ),
+                carry_mode=funding_carry_mode,
             )
             if net is None:
                 continue
@@ -664,8 +798,8 @@ def _extract_windows_and_symbols(
             win_syms = item.get("symbols")
             if isinstance(win_syms, Mapping):
                 for s_name, s_val in win_syms.items():
-                    s_net = _finite_float(s_val) if not isinstance(s_val, Mapping) else _first_finite(
-                        s_val, ("net_cash_usd", "net_usd", "net")
+                    s_net = _finite_float(s_val) if not isinstance(s_val, Mapping) else extract_funding_aware_net(
+                        s_val, ("net_cash_usd", "net_usd", "net"), carry_mode=funding_carry_mode
                     )
                     if s_net is not None:
                         symbol_nets[str(s_name)] += s_net
@@ -677,7 +811,9 @@ def _extract_windows_and_symbols(
                     s_name = s_obj.get("symbol")
                     raw_rep = s_obj.get("report")
                     rep = raw_rep if isinstance(raw_rep, Mapping) else s_obj
-                    s_net = _first_finite(rep, ("net_cash_usd", "net_usd", "mtm_net_usd", "net"))
+                    s_net = extract_funding_aware_net(
+                        rep, ("net_cash_usd", "net_usd", "mtm_net_usd", "net"), carry_mode=funding_carry_mode
+                    )
                     if s_name and s_net is not None:
                         symbol_nets[str(s_name)] += s_net
                         has_symbol_data = True
@@ -720,15 +856,28 @@ def _extract_windows_and_symbols(
                 "traded_notional_usd": ntl,
             })
 
-    # 3. Single PortfolioBasisReplayReport / flat window fallback
+    # 3. Single PortfolioBasisReplayReport / single BasisReplayReport / flat window fallback
     if not windows and "portfolio_net_cash_usd" in payload:
-        net = _finite_float(payload["portfolio_net_cash_usd"])
+        net = extract_funding_aware_net(
+            payload, ("portfolio_net_cash_usd",), carry_mode=funding_carry_mode
+        )
         if net is not None:
             windows.append({
                 "window_id": str(payload.get("window_id") or "W01"),
                 "net_cash_usd": net,
                 "traded_notional_usd": _finite_float(payload.get("portfolio_traded_notional_usd")),
                 "max_drawdown_usd": _finite_float(payload.get("max_portfolio_drawdown_usd")),
+            })
+    elif not windows and "net_cash_usd" in payload and isinstance(payload.get("funding_attribution"), Mapping):
+        net = extract_funding_aware_net(
+            payload, ("net_cash_usd",), carry_mode=funding_carry_mode
+        )
+        if net is not None:
+            windows.append({
+                "window_id": str(payload.get("window_id") or "W01"),
+                "net_cash_usd": net,
+                "traded_notional_usd": _finite_float(payload.get("traded_notional_usd")),
+                "max_drawdown_usd": _finite_float(payload.get("max_drawdown_usd")),
             })
     elif not windows and isinstance(payload.get("period_pnl"), list):
         for idx, val in enumerate(payload["period_pnl"]):
@@ -744,8 +893,10 @@ def _extract_windows_and_symbols(
                 if isinstance(s_val, Mapping):
                     raw_rep = s_val.get("report")
                     rep = raw_rep if isinstance(raw_rep, Mapping) else s_val
-                    s_net = _first_finite(
-                        rep, ("net_cash_usd", "net_usd", "net_eq_usd", "mtm_net_usd", "net", "pnl_usd")
+                    s_net = extract_funding_aware_net(
+                        rep,
+                        ("net_cash_usd", "net_usd", "net_eq_usd", "mtm_net_usd", "net", "pnl_usd"),
+                        carry_mode=funding_carry_mode,
                     )
                 else:
                     s_net = _finite_float(s_val)
@@ -759,8 +910,10 @@ def _extract_windows_and_symbols(
                 s_name = s_obj.get("symbol")
                 raw_rep = s_obj.get("report")
                 rep = raw_rep if isinstance(raw_rep, Mapping) else s_obj
-                s_net = _first_finite(
-                    rep, ("net_cash_usd", "net_usd", "net_eq_usd", "mtm_net_usd", "net", "pnl_usd")
+                s_net = extract_funding_aware_net(
+                    rep,
+                    ("net_cash_usd", "net_usd", "net_eq_usd", "mtm_net_usd", "net", "pnl_usd"),
+                    carry_mode=funding_carry_mode,
                 )
                 if s_name and s_net is not None:
                     symbol_nets[str(s_name)] += s_net
@@ -1024,6 +1177,7 @@ def attack_worst_window(
     *,
     explicit_max_drawdown_usd: float | None = None,
     coverage: Mapping[str, Any] | None = None,
+    funding_evidence: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Attack 3: Worst single 10h window survival & drawdown check."""
     if not windows:
@@ -1061,6 +1215,13 @@ def attack_worst_window(
             "symbol_count": coverage.get("symbol_count"),
             "observed_max_duration_ms": coverage.get("observed_max_duration_ms"),
             "reasons": coverage.get("incomplete_reasons", []),
+        })
+    unverified_slots = int(funding_evidence.get("unverified_settlement_slots") or 0) if funding_evidence else 0
+    if thresholds.strict and unverified_slots > 0:
+        counterexamples.append({
+            "type": "unverified_funding_settlement_slots",
+            "unverified_settlement_slots": unverified_slots,
+            "reasons": funding_evidence.get("reasons", []) if funding_evidence else [],
         })
     if total_net <= 0.0:
         counterexamples.append({
@@ -1135,6 +1296,8 @@ def attack_worst_window(
                 coverage.get("full_10h_symbol_count") if coverage else None
             ),
             "symbol_count": coverage.get("symbol_count") if coverage else None,
+            "unverified_settlement_slots": unverified_slots,
+            "funding_evidence_complete": (unverified_slots == 0),
         },
     }
 
@@ -1200,13 +1363,14 @@ def attack_cost_breakeven_sweep(
     }
 
 
-def _cohort_net_usd(cohort: Mapping[str, Any]) -> float | None:
-    net = _first_finite(
+def _cohort_net_usd(cohort: Mapping[str, Any], *, carry_mode: bool = False) -> float | None:
+    net = extract_funding_aware_net(
         cohort,
         ("net_cash_usd", "portfolio_net_cash_usd", "terminal_net_equity_delta_usd", "net_eq_usd", "net_usd", "net"),
+        carry_mode=carry_mode,
     )
     if net is None and (isinstance(cohort.get("windows"), list) or isinstance(cohort.get("by_window_eq_usd"), Mapping)):
-        w, _, _, _ = _extract_windows_and_symbols(cohort)
+        w, _, _, _ = _extract_windows_and_symbols(cohort, funding_carry_mode=carry_mode)
         net = math.fsum(x["net_cash_usd"] for x in w) if w else None
     return net
 
@@ -1214,6 +1378,8 @@ def _cohort_net_usd(cohort: Mapping[str, Any]) -> float | None:
 def _extract_latency_cohorts(
     raw_cohorts: Any,
     fallback_baseline_net: float | None,
+    *,
+    carry_mode: bool = False,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     if raw_cohorts is None:
         return None, []
@@ -1225,8 +1391,8 @@ def _extract_latency_cohorts(
             deg_key = "degraded" if "degraded" in raw_cohorts else "stressed"
             d = raw_cohorts.get(deg_key)
             if isinstance(b, Mapping) and isinstance(d, Mapping):
-                b_net = _cohort_net_usd(b)
-                d_net = _cohort_net_usd(d)
+                b_net = _cohort_net_usd(b, carry_mode=carry_mode)
+                d_net = _cohort_net_usd(d, carry_mode=carry_mode)
                 if b_net is None or d_net is None:
                     return None, []
                 b_norm = dict(b)
@@ -1239,7 +1405,7 @@ def _extract_latency_cohorts(
                 for k, v in raw_cohorts.items():
                     if k in ("baseline", deg_key) or not isinstance(v, Mapping):
                         continue
-                    net = _cohort_net_usd(v)
+                    net = _cohort_net_usd(v, carry_mode=carry_mode)
                     if net is not None:
                         extra = dict(v)
                         extra["label"] = str(v.get("label") or k)
@@ -1260,7 +1426,7 @@ def _extract_latency_cohorts(
                 "net_eq_usd",
             )
         ):
-            deg_net = _cohort_net_usd(raw_cohorts)
+            deg_net = _cohort_net_usd(raw_cohorts, carry_mode=carry_mode)
             if deg_net is not None and fallback_baseline_net is not None:
                 base = {"label": "10/310", "net_cash_usd": fallback_baseline_net}
                 deg = dict(raw_cohorts)
@@ -1269,7 +1435,7 @@ def _extract_latency_cohorts(
                 return base, [deg]
         for k, v in raw_cohorts.items():
             if isinstance(v, Mapping):
-                net = _cohort_net_usd(v)
+                net = _cohort_net_usd(v, carry_mode=carry_mode)
                 if net is not None:
                     item = dict(v)
                     item["label"] = str(v.get("label") or k)
@@ -1279,7 +1445,7 @@ def _extract_latency_cohorts(
         for idx, v in enumerate(raw_cohorts):
             if not isinstance(v, Mapping):
                 continue
-            net = _cohort_net_usd(v)
+            net = _cohort_net_usd(v, carry_mode=carry_mode)
             if net is not None:
                 item = dict(v)
                 item["label"] = str(v.get("label") or f"cohort_{idx + 1}")
@@ -1339,7 +1505,9 @@ def attack_latency_degradation(
     thresholds: BreakerThresholds,
 ) -> dict[str, Any]:
     """Attack 5: Latency / 429 degradation slope check across all non-baseline cohorts."""
-    base, degs = _extract_latency_cohorts(raw_cohorts, fallback_baseline_net)
+    base, degs = _extract_latency_cohorts(
+        raw_cohorts, fallback_baseline_net, carry_mode=thresholds.funding_carry_mode
+    )
     if base is None or not degs:
         killed = thresholds.strict
         return {
@@ -1463,8 +1631,14 @@ def run_breaker_suite(
         arm=arm,
         suite=suite,
         split_role=split_role,
+        funding_carry_mode=cfg.funding_carry_mode,
     )
     coverage = assess_ten_hour_coverage(
+        payload,
+        unwrapped,
+        payload.get("windows") if isinstance(payload, Mapping) else None,
+    )
+    funding_ev = _inspect_funding_evidence(
         payload,
         unwrapped,
         payload.get("windows") if isinstance(payload, Mapping) else None,
@@ -1502,6 +1676,7 @@ def run_breaker_suite(
         cfg,
         explicit_max_drawdown_usd=explicit_max_drawdown,
         coverage=coverage,
+        funding_evidence=funding_ev,
     )
     a4 = attack_cost_breakeven_sweep(total_net_usd, total_notional, cfg)
     a5 = attack_latency_degradation(raw_latency, total_net_usd, cfg)
@@ -1540,6 +1715,8 @@ def run_breaker_suite(
             "observed_max_duration_ms": coverage["observed_max_duration_ms"],
             "full_10h_symbol_count": coverage["full_10h_symbol_count"],
             "symbol_count": coverage["symbol_count"],
+            "unverified_settlement_slots": funding_ev["unverified_settlement_slots"],
+            "funding_evidence_complete": funding_ev["funding_evidence_complete"],
         },
         "attacks": {
             a["attack"]: a for a in attacks

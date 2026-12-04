@@ -633,3 +633,41 @@ fn decoupled_concentration_and_ex_self_drag_guard_do_not_cancel_on_profitable_sp
     assert!(aapl.drag_spread_bps() > 0.0);
     assert!(aapl.quote_size_scale() < 1.0);
 }
+
+#[test]
+fn compute_print_fill_qty_conserves_rem_print_across_queue_ahead() {
+    // At touch: q=7, ord_qty=5, print=10 -> 7 absorbed by queue ahead, 3 filled, 0 left in rem_print.
+    let mut rem = 10.0;
+    let mut qa = 7.0;
+    let fill = compute_print_fill_qty(QuoteSide::Bid, 100.0, 5.0, 1e-6, 100.0, &mut rem, &mut qa);
+    assert!((fill - 3.0).abs() < 1e-12);
+    assert!((qa - 0.0).abs() < 1e-12);
+    assert!((rem - 0.0).abs() < 1e-12);
+
+    // At touch with surplus: q=7, ord_qty=5, print=15 -> 7 queue + 5 fill = 12 consumed, 3 left.
+    let mut rem2 = 15.0;
+    let mut qa2 = 7.0;
+    let fill2 =
+        compute_print_fill_qty(QuoteSide::Bid, 100.0, 5.0, 1e-6, 100.0, &mut rem2, &mut qa2);
+    assert!((fill2 - 5.0).abs() < 1e-12);
+    assert!((qa2 - 0.0).abs() < 1e-12);
+    assert!((rem2 - 3.0).abs() < 1e-12);
+
+    // Sub-queue print: q=7, print=4 -> 0 fill, q=3, rem=0.
+    let mut rem3 = 4.0;
+    let mut qa3 = 7.0;
+    let fill3 =
+        compute_print_fill_qty(QuoteSide::Bid, 100.0, 5.0, 1e-6, 100.0, &mut rem3, &mut qa3);
+    assert_eq!(fill3, 0.0);
+    assert!((qa3 - 3.0).abs() < 1e-12);
+    assert_eq!(rem3, 0.0);
+
+    // Trade-through consumes fill from rem_print directly.
+    let mut rem4 = 6.0;
+    let mut qa4 = 10.0;
+    let fill4 =
+        compute_print_fill_qty(QuoteSide::Bid, 100.0, 4.0, 1e-6, 99.95, &mut rem4, &mut qa4);
+    assert!((fill4 - 4.0).abs() < 1e-12);
+    assert!((qa4 - 10.0).abs() < 1e-12);
+    assert!((rem4 - 2.0).abs() < 1e-12);
+}

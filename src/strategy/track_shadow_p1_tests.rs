@@ -220,3 +220,123 @@ fn track03_cancel_in_flight_toxicity_is_invariant_to_dispatch_order() {
     assert_eq!(run_toxicity_timing_case(false, true), (1, 1));
     assert_eq!(run_toxicity_timing_case(true, true), (1, 1));
 }
+
+fn setup_retired_and_active_bids(
+    t0: u64,
+    day: i32,
+    retired_qty: f64,
+    retired_queue_ahead: f64,
+    active_qty: f64,
+) -> Track03ShadowSession {
+    let mut cfg = p1_t3_cfg();
+    cfg.arms[0].maker_fee_bps = 0.0;
+    cfg.arms[0].strategy.maker_fee_bps = 0.0;
+    let mut s = Track03ShadowSession::new(cfg, day).unwrap();
+    let _ = s
+        .on_target_bbo(
+            1006,
+            t0 + 160,
+            t3_touch(100.00, 100.20, 20.0, t0 + 160),
+            day,
+        )
+        .unwrap();
+
+    s.arms[0].scratch_resting.clear();
+    s.arms[0].retired_resting.clear();
+    s.arms[0].scratch_resting.push(RestingQuote {
+        client_id: "active_bid_0".to_string(),
+        side: QuoteSide::Bid,
+        price: 100.00,
+        qty: active_qty,
+        level_idx: 0,
+        placed_at_ms: t0,
+    });
+    s.arms[0].resting_meta[0] = Track03OrderMeta {
+        queue_ahead: 0.0,
+        active_at_ms: t0 + 100,
+        activated: true,
+        reduce_only: false,
+        base_qty: active_qty,
+    };
+    crate::strategy::track03_shield::push_retired_order(
+        &mut s.arms[0].retired_resting,
+        TRACK03_MAX_RETIRED,
+        RestingQuote {
+            client_id: "retired_bid_0".to_string(),
+            side: QuoteSide::Bid,
+            price: 100.00,
+            qty: retired_qty,
+            level_idx: 0,
+            placed_at_ms: t0,
+        },
+        Track03OrderMeta {
+            queue_ahead: retired_queue_ahead,
+            active_at_ms: t0,
+            activated: true,
+            reduce_only: false,
+            base_qty: retired_qty,
+        },
+        t0,
+        None,
+        t0 + 200,
+    );
+    s
+}
+
+#[test]
+fn track03_queue_ahead_absorption_prevents_double_fill_with_retired_resting() {
+    let t0 = 1_795_564_800_000_u64;
+    let day = utc_day_from_ms(t0);
+    let mut s = setup_retired_and_active_bids(t0, day, 5.0, 7.0, 5.0);
+
+    // Earlier retired order absorbs queue_ahead=7.0 + fill=3.0 = 10.0, exhausting rem_print -> active order untouched!
+    let filled = s
+        .on_trade_print(Track03TradePrintInput {
+            symbol_id: 1006,
+            now_ms: t0 + 165,
+            price: 100.00,
+            size: 10.0,
+            is_buy_aggressor: false,
+            recv_ms: t0 + 150,
+            utc_day: day,
+        })
+        .unwrap();
+    assert!(filled);
+    let rep = s.report();
+    assert_eq!(rep.fills, 1);
+    assert!(
+        (rep.arms[0].position_qty - 3.0).abs() < 1e-9,
+        "queue_ahead=7 + ord=5 against print=10 must fill strictly 3.0 (not 8.0): {}",
+        rep.arms[0].position_qty
+    );
+    assert!((s.arms[0].retired_resting[0].order.qty - 2.0).abs() < 1e-9);
+    assert!((s.arms[0].scratch_resting[0].qty - 5.0).abs() < 1e-9);
+}
+
+#[test]
+fn track03_retired_resting_matches_before_active_scratch_resting_on_same_level() {
+    let t0 = 1_795_564_800_000_u64;
+    let day = utc_day_from_ms(t0);
+    let mut s = setup_retired_and_active_bids(t0, day, 3.0, 0.0, 5.0);
+
+    let filled = s
+        .on_trade_print(Track03TradePrintInput {
+            symbol_id: 1006,
+            now_ms: t0 + 165,
+            price: 100.00,
+            size: 4.0,
+            is_buy_aggressor: false,
+            recv_ms: t0 + 150,
+            utc_day: day,
+        })
+        .unwrap();
+    assert!(filled);
+    assert!(
+        s.arms[0].retired_resting.is_empty(),
+        "earlier retired 3.0 should fill first and pop"
+    );
+    assert!(
+        (s.arms[0].scratch_resting[0].qty - 4.0).abs() < 1e-9,
+        "newer active 5.0 should take remaining 1.0"
+    );
+}

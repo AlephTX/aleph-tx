@@ -4167,62 +4167,11 @@ impl Track03ShadowSession {
             let mut filled_any = false;
             let arm_halted = session_halted || arm.halted;
 
-            // Process best-level resting orders on `resting_side` in level_idx order,
-            // plus recently retired resting orders whose [active_at_ms, retired_at_ms) covers `recv_ms`.
+            // Process best-level resting orders on `resting_side` in level_idx order:
+            // match chronologically earlier `retired_resting` covering `recv_ms` before newer `scratch_resting`.
             for lvl in 0..arm.cfg.strategy.ladder_levels {
                 if rem_print <= 1e-12 {
                     break;
-                }
-                if let Some(pos) = arm
-                    .scratch_resting
-                    .iter()
-                    .position(|r| r.side == resting_side && r.level_idx == lvl)
-                    && arm.resting_meta[pos].activated
-                    && recv_ms >= arm.resting_meta[pos].active_at_ms
-                {
-                    let ord_px = arm.scratch_resting[pos].price;
-                    let ord_qty = arm.scratch_resting[pos].qty;
-                    let ord_meta = arm.resting_meta[pos];
-                    let is_pure_reduce =
-                        arm.is_pure_reducing_order(resting_side, ord_qty, ord_meta);
-                    if !arm_halted || is_pure_reduce {
-                        let filled_qty = crate::strategy::track03_shield::compute_print_fill_qty(
-                            resting_side,
-                            ord_px,
-                            ord_qty,
-                            tol,
-                            price,
-                            &mut rem_print,
-                            &mut arm.resting_meta[pos].queue_ahead,
-                        );
-                        if filled_qty > 1e-12 {
-                            let filled_cid = arm.scratch_resting[pos].client_id.clone();
-                            if arm
-                                .pending_cancels
-                                .is_cancel_in_flight_at(&filled_cid, recv_ms)
-                            {
-                                arm.cancel_in_flight_toxic_fills += 1;
-                            }
-                            arm.record_fill(Track03FillRecord {
-                                ts_ms: now_ms,
-                                side: resting_side,
-                                fill_px: ord_px,
-                                fill_qty: filled_qty,
-                                role: Track03FillRole::Maker,
-                                mid_now: cur_mid,
-                                notify_markout_shield: !is_pure_reduce,
-                            });
-                            filled_any = true;
-                            rem_print -= filled_qty;
-                            let left = arm.scratch_resting[pos].qty - filled_qty;
-                            if left <= 1e-12 {
-                                arm.pending_cancels.remove(&filled_cid);
-                                arm.remove_resting_at(pos);
-                            } else {
-                                arm.scratch_resting[pos].qty = left;
-                            }
-                        }
-                    }
                 }
                 let mut r_idx = 0;
                 while r_idx < arm.retired_resting.len() && rem_print > 1e-12 {
@@ -4275,7 +4224,6 @@ impl Track03ShadowSession {
                             notify_markout_shield: !r_pure_reduce,
                         });
                         filled_any = true;
-                        rem_print -= r_filled;
                         let left = arm.retired_resting[r_idx].order.qty - r_filled;
                         if left <= 1e-12 {
                             arm.retired_resting.remove(r_idx);
@@ -4284,6 +4232,57 @@ impl Track03ShadowSession {
                         arm.retired_resting[r_idx].order.qty = left;
                     }
                     r_idx += 1;
+                }
+                if rem_print > 1e-12
+                    && let Some(pos) = arm
+                        .scratch_resting
+                        .iter()
+                        .position(|r| r.side == resting_side && r.level_idx == lvl)
+                    && arm.resting_meta[pos].activated
+                    && recv_ms >= arm.resting_meta[pos].active_at_ms
+                {
+                    let ord_px = arm.scratch_resting[pos].price;
+                    let ord_qty = arm.scratch_resting[pos].qty;
+                    let ord_meta = arm.resting_meta[pos];
+                    let is_pure_reduce =
+                        arm.is_pure_reducing_order(resting_side, ord_qty, ord_meta);
+                    if !arm_halted || is_pure_reduce {
+                        let filled_qty = crate::strategy::track03_shield::compute_print_fill_qty(
+                            resting_side,
+                            ord_px,
+                            ord_qty,
+                            tol,
+                            price,
+                            &mut rem_print,
+                            &mut arm.resting_meta[pos].queue_ahead,
+                        );
+                        if filled_qty > 1e-12 {
+                            let filled_cid = arm.scratch_resting[pos].client_id.clone();
+                            if arm
+                                .pending_cancels
+                                .is_cancel_in_flight_at(&filled_cid, recv_ms)
+                            {
+                                arm.cancel_in_flight_toxic_fills += 1;
+                            }
+                            arm.record_fill(Track03FillRecord {
+                                ts_ms: now_ms,
+                                side: resting_side,
+                                fill_px: ord_px,
+                                fill_qty: filled_qty,
+                                role: Track03FillRole::Maker,
+                                mid_now: cur_mid,
+                                notify_markout_shield: !is_pure_reduce,
+                            });
+                            filled_any = true;
+                            let left = arm.scratch_resting[pos].qty - filled_qty;
+                            if left <= 1e-12 {
+                                arm.pending_cancels.remove(&filled_cid);
+                                arm.remove_resting_at(pos);
+                            } else {
+                                arm.scratch_resting[pos].qty = left;
+                            }
+                        }
+                    }
                 }
             }
             arm.activate_arrivals(now_ms, touch.bid, touch.bid_sz, touch.ask, touch.ask_sz);

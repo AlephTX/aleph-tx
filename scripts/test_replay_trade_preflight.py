@@ -1,16 +1,20 @@
-import json
 import io
+import json
 import os
-from contextlib import redirect_stdout
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
-from archive_public_capture import digest
-from replay_trade_preflight import audit
-from replay_ten_hour_scenarios import execute_turnover_grid, main, turnover_policies
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from archive_public_capture import digest  # noqa: E402
+from replay_ten_hour_scenarios import execute_turnover_grid, main, turnover_policies  # noqa: E402
+from replay_trade_preflight import audit  # noqa: E402
 
 
 class TradePreflightTests(unittest.TestCase):

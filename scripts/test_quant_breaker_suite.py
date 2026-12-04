@@ -634,6 +634,84 @@ class QuantBreakerSuiteTest(unittest.TestCase):
             f"expected intersection failure, got {cov_disjoint}",
         )
 
+    def test_track02_realized_funding_attribution_and_unverified_slots_gating(self) -> None:
+        from quant_breaker_suite import extract_funding_aware_net
+
+        # 1. Basis +$2 with -$5 realized funding -> -$3 net across LOSO, worst-window, cost sweep, & Attack 5.
+        def _t2_win(idx: int, basis_net: float, fund_net: float, unverified: int = 0) -> dict:
+            per_sym = basis_net / 3.0
+            per_fund = fund_net / 3.0
+            syms = [
+                {
+                    "symbol": sym,
+                    "report": {
+                        "net_cash_usd": per_sym,
+                        "traded_notional_usd": 10_000.0,
+                        "funding_attribution": {
+                            "realized_funding_net_usd": per_fund,
+                            "net_cash_with_realized_funding_usd": per_sym + per_fund,
+                            "unverified_settlement_slots": unverified if sym == "ETH" else 0,
+                        },
+                    },
+                }
+                for sym in ("ETH", "SOL", "BTC")
+            ]
+            return {
+                "window_id": f"W{idx:02d}",
+                "net_cash_usd": basis_net,
+                "traded_notional_usd": 30_000.0,
+                "first_frame_ms": idx * 36_000_000,
+                "last_frame_ms": (idx + 1) * 36_000_000,
+                "max_gap_ms": 1_000,
+                "terminal_drain_verified": True,
+                "portfolio_realized_funding_net_usd": fund_net,
+                "portfolio_net_cash_with_realized_funding_usd": basis_net + fund_net,
+                "portfolio_unverified_settlement_slots": unverified,
+                "symbols": syms,
+            }
+
+        neg_payload = {
+            "windows": [_t2_win(i, 2.0, -5.0) for i in range(1, 7)],
+            "latency_cohorts": {
+                "baseline": {"windows": [_t2_win(1, 2.0, -5.0)]},
+                "degraded": {"windows": [_t2_win(1, 1.8, -5.0)]},
+            },
+            "param_neighborhood": [
+                {"label": "nb1", "net_cash_usd": -18.0},
+                {"label": "nb2", "net_cash_usd": -18.0},
+            ],
+        }
+        res_neg = run_breaker_suite(neg_payload, thresholds=BreakerThresholds(strict=True))
+        self.assertEqual(res_neg["verdict"], "BREAKER_KILLED")
+        self.assertAlmostEqual(res_neg["summary"]["total_net_usd"], -18.0, places=6)
+        self.assertAlmostEqual(res_neg["attacks"]["attack_4_cost_sweep"]["metrics"]["total_net_usd"], -18.0, places=6)
+        self.assertAlmostEqual(
+            res_neg["attacks"]["attack_5_latency_degradation"]["metrics"]["baseline_net_usd"],
+            -3.0,
+            places=6,
+        )
+        self.assertTrue(res_neg["summary"]["funding_evidence_complete"])
+
+        # 2. Positive funding (+$3 on top of +$2 basis): conservative mode takes min=$2, carry mode takes $5.
+        pos_win = _t2_win(1, 2.0, 3.0)
+        self.assertAlmostEqual(extract_funding_aware_net(pos_win, ("net_cash_usd",), carry_mode=False), 2.0, places=6)
+        self.assertAlmostEqual(extract_funding_aware_net(pos_win, ("net_cash_usd",), carry_mode=True), 5.0, places=6)
+
+        # 3. Unverified settlement slots kill strict Attack 3 & mark funding_evidence_complete=False.
+        unverified_payload = {
+            "windows": [_t2_win(i, 6.0, 0.0, unverified=(1 if i == 1 else 0)) for i in range(1, 7)],
+            "param_neighborhood": [{"label": "nb1", "net_cash_usd": 36.0}, {"label": "nb2", "net_cash_usd": 36.0}],
+            "latency_cohorts": {"baseline": {"net_cash_usd": 36.0}, "degraded": {"net_cash_usd": 34.0}},
+        }
+        res_unv = run_breaker_suite(unverified_payload, thresholds=BreakerThresholds(strict=True))
+        self.assertEqual(res_unv["verdict"], "BREAKER_KILLED")
+        self.assertIn("attack_3_worst_window", res_unv["killed_attacks"])
+        self.assertFalse(res_unv["summary"]["funding_evidence_complete"])
+        self.assertEqual(res_unv["summary"]["unverified_settlement_slots"], 1)
+        self.assertTrue(
+            any(ce.get("type") == "unverified_funding_settlement_slots" for ce in res_unv["counterexamples"])
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

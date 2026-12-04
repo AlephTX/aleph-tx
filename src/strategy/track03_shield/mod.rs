@@ -68,19 +68,27 @@ pub fn compute_print_fill_qty(
     rem_print: &mut f64,
     queue_ahead: &mut f64,
 ) -> f64 {
+    if *rem_print <= 1e-12 || ord_qty <= 1e-12 {
+        return 0.0;
+    }
     let trades_through = match resting_side {
         QuoteSide::Ask => price > ord_px + tol,
         QuoteSide::Bid => price < ord_px - tol,
     };
     if trades_through {
-        ord_qty.min(*rem_print)
+        let fill = ord_qty.min(*rem_print);
+        *rem_print = (*rem_print - fill).max(0.0);
+        fill
     } else if (price - ord_px).abs() <= tol {
-        if *rem_print > *queue_ahead {
-            let overflow = *rem_print - *queue_ahead;
+        let q = queue_ahead.max(0.0);
+        if *rem_print > q {
+            let overflow = *rem_print - q;
             *queue_ahead = 0.0;
-            ord_qty.min(overflow)
+            let fill = ord_qty.min(overflow);
+            *rem_print = (*rem_print - q - fill).max(0.0);
+            fill
         } else {
-            *queue_ahead -= *rem_print;
+            *queue_ahead = (q - *rem_print).max(0.0);
             *rem_print = 0.0;
             0.0
         }

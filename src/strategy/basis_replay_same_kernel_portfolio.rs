@@ -134,6 +134,9 @@ pub(super) fn finalize_portfolio_report(
     let mut portfolio_realized_pnl_usd = 0.0_f64;
     let mut portfolio_fees_usd = 0.0_f64;
     let mut portfolio_net_cash_usd = 0.0_f64;
+    let mut portfolio_realized_funding_net_usd = 0.0_f64;
+    let mut portfolio_unverified_settlement_slots = 0_u64;
+    let mut portfolio_unverified_forecast_funding_estimate_usd = 0.0_f64;
     let mut portfolio_terminal_mtm_unrealized_usd = 0.0_f64;
     let mut portfolio_terminal_net_equity_delta_usd = 0.0_f64;
     let mut portfolio_traded_notional_usd = 0.0_f64;
@@ -157,6 +160,12 @@ pub(super) fn finalize_portfolio_report(
         portfolio_realized_pnl_usd += rep.realized_pnl_usd;
         portfolio_fees_usd += rep.fees_usd;
         portfolio_net_cash_usd += rep.net_cash_usd;
+        if let Some(ref attr) = rep.funding_attribution {
+            portfolio_realized_funding_net_usd += attr.realized_funding_net_usd;
+            portfolio_unverified_settlement_slots += attr.unverified_settlement_slots;
+            portfolio_unverified_forecast_funding_estimate_usd +=
+                attr.unverified_forecast_funding_estimate_usd;
+        }
         portfolio_terminal_mtm_unrealized_usd += rep.terminal_mtm_unrealized_usd;
         portfolio_terminal_net_equity_delta_usd += rep.terminal_net_equity_delta_usd;
         portfolio_traded_notional_usd += rep.traded_notional_usd;
@@ -188,6 +197,11 @@ pub(super) fn finalize_portfolio_report(
         portfolio_realized_pnl_usd,
         portfolio_fees_usd,
         portfolio_net_cash_usd,
+        portfolio_realized_funding_net_usd,
+        portfolio_net_cash_with_realized_funding_usd: portfolio_net_cash_usd
+            + portfolio_realized_funding_net_usd,
+        portfolio_unverified_settlement_slots,
+        portfolio_unverified_forecast_funding_estimate_usd,
         portfolio_terminal_mtm_unrealized_usd,
         portfolio_terminal_net_equity_delta_usd,
         portfolio_traded_notional_usd,
