@@ -1077,19 +1077,21 @@ fn replay_file_entry_points_preserve_implicit_simultaneous_mode() {
 
     let single = run_basis_tape_file(&cfg_path, &tape_path).unwrap();
     let original_single = run_basis_tape_file_legacy(&cfg_path, &tape_path).unwrap();
-    let mixed_portfolio = run_portfolio_basis_manifest_file(&manifest_path).unwrap();
+    let mixed_err = run_portfolio_basis_manifest_file(&manifest_path)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        mixed_err.contains("mixed execution_mode portfolio manifests"),
+        "default portfolio entry must reject mixed modes: {mixed_err}"
+    );
     let original_portfolio = run_portfolio_basis_manifest_file_legacy(&manifest_path).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 
     assert!(original_single.entries_filled > 0);
     assert!(original_portfolio.total_entries_filled > 0);
     assert_eq!(
-        (
-            single == original_single,
-            mixed_portfolio == original_portfolio
-        ),
-        (true, true),
-        "simultaneous single-symbol and mixed-portfolio replay must preserve original reports"
+        single, original_single,
+        "implicit simultaneous single-symbol replay must preserve original report"
     );
 }
 
