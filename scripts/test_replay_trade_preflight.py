@@ -1,5 +1,6 @@
 import json
 import io
+import os
 from contextlib import redirect_stdout
 from pathlib import Path
 import sys
@@ -87,7 +88,8 @@ class TradePreflightTests(unittest.TestCase):
         from replay_trade_preflight import rows
         def changing_rows(stream):
             yield from rows(stream)
-            self.tape.touch()
+            st = self.tape.stat()
+            os.utime(self.tape, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
         with patch("replay_trade_preflight.rows", side_effect=changing_rows):
             with self.assertRaisesRegex(ValueError, "changed"):
                 audit(self.tape, self.config)

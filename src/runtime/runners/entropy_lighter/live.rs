@@ -172,7 +172,10 @@ pub async fn run_canary_live(
     let exposure_ledger = default_live_exposure_ledger();
     let mut active_reservations: HashMap<String, super::reconcile::TrackedReservation> =
         HashMap::new();
-    let mut watermark_guard = super::reconcile_watermark::VenuePositionWatermarkGuard::default();
+    let mut watermark_guard = super::reconcile_watermark::VenuePositionWatermarkGuard::seeded(
+        handles.hl_initial_time_ms,
+        handles.lighter_transaction_time,
+    );
 
     let mut exec_ctx = LiveExecCtx {
         handles: &handles,
@@ -231,21 +234,16 @@ pub async fn run_canary_live(
                     lt_pos.transaction_time,
                     !exec_ctx.active_reservations.is_empty(),
                 ) {
-                    super::reconcile_watermark::RefreshDecision::Accept {
-                        entropy_ms,
-                        lighter_tx_time,
-                    } => {
+                    super::reconcile_watermark::RefreshDecision::Accept { .. } => {
                         exec_ctx
                             .handles
                             .lighter_tracker
                             .force_sync_position(inv_l.to_f64().unwrap_or(0.0));
-                        exec_ctx.engine.reconcile_positions(
-                            inv_e,
-                            inv_l,
-                            entropy_ms,
-                            lighter_tx_time,
-                            now_ms,
-                        );
+                        // Always pass local monotonic-aligned `now_ms` to BasisCore so server
+                        // clocks (e.g. microsecond Lighter transaction_time) never lock dual_refresh_ok.
+                        exec_ctx
+                            .engine
+                            .reconcile_positions(inv_e, inv_l, now_ms, now_ms, now_ms);
                         sync_portfolio_ledger(
                             portfolio_ledger.as_ref(),
                             exec_ctx.engine,
@@ -466,8 +464,13 @@ pub async fn run_canary_live(
                         )
                         .await
                         .unwrap_or((e_book, l_book));
+                        let leg1_fee_px = if avg_px > Decimal::ZERO {
+                            avg_px
+                        } else {
+                            req.limit_price
+                        };
                         let leg1_fee_usd =
-                            estimate_leg_fee_usd(&cfg, leg, reduce_only, filled_qty, avg_px);
+                            estimate_leg_fee_usd(&cfg, leg, reduce_only, filled_qty, leg1_fee_px);
 
                         let leg1_mono_ns =
                             clock.now_monotonic_ns().0.saturating_sub(started_mono_ns);
@@ -527,7 +530,13 @@ pub async fn run_canary_live(
                             )
                             .await
                             .unwrap_or((post_e_book, post_l_book));
-                            let leg2_fee_usd = estimate_leg_fee_usd(&cfg, leg2, ro2, f2, p2);
+                            let leg2_fee_px = if p2 > Decimal::ZERO {
+                                p2
+                            } else {
+                                req2.limit_price
+                            };
+                            let leg2_fee_usd =
+                                estimate_leg_fee_usd(&cfg, leg2, ro2, f2, leg2_fee_px);
                             let leg2_mono_ns =
                                 clock.now_monotonic_ns().0.saturating_sub(started_mono_ns);
                             let mut follow_act =
@@ -589,8 +598,14 @@ pub async fn run_canary_live(
                                 )
                                 .await
                                 .unwrap_or((cur_e_book, cur_l_book));
-                                let uw_fee =
-                                    estimate_leg_fee_usd(&cfg, uw_leg, uw_ro, uw_filled, uw_avg_px);
+                                let uw_fee_px = if uw_avg_px > Decimal::ZERO {
+                                    uw_avg_px
+                                } else {
+                                    uw_req.limit_price
+                                };
+                                let uw_fee = estimate_leg_fee_usd(
+                                    &cfg, uw_leg, uw_ro, uw_filled, uw_fee_px,
+                                );
                                 let uw_mono_ns =
                                     clock.now_monotonic_ns().0.saturating_sub(started_mono_ns);
                                 follow_act = exec_ctx.engine.on_orphan_unwind_terminal(
@@ -650,7 +665,12 @@ pub async fn run_canary_live(
                         fetch_live_books(&mut shm_feed, exec_ctx.handles, &cfg, uw_done_ms, clock)
                             .await
                             .unwrap_or((e_book, l_book));
-                    let uw_fee = estimate_leg_fee_usd(&cfg, leg, reduce_only, uw_filled, uw_avg_px);
+                    let uw_fee_px = if uw_avg_px > Decimal::ZERO {
+                        uw_avg_px
+                    } else {
+                        uw_req.limit_price
+                    };
+                    let uw_fee = estimate_leg_fee_usd(&cfg, leg, reduce_only, uw_filled, uw_fee_px);
                     let uw_mono_ns = clock.now_monotonic_ns().0.saturating_sub(started_mono_ns);
                     let _ =
                         exec_ctx

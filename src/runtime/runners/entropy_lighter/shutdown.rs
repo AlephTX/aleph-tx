@@ -301,17 +301,9 @@ pub(crate) async fn verify_and_settle_shutdown_venues(
             lt_tx_time,
             !ctx.active_reservations.is_empty(),
         ) {
-            super::reconcile_watermark::RefreshDecision::Accept {
-                entropy_ms,
-                lighter_tx_time,
-            } => {
-                ctx.engine.reconcile_positions(
-                    inv_e,
-                    inv_l,
-                    entropy_ms,
-                    lighter_tx_time,
-                    verify_ms,
-                );
+            super::reconcile_watermark::RefreshDecision::Accept { .. } => {
+                ctx.engine
+                    .reconcile_positions(inv_e, inv_l, verify_ms, verify_ms, verify_ms);
             }
             rejected => {
                 tracing::error!(

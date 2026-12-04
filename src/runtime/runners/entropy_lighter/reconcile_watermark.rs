@@ -374,12 +374,36 @@ pub(crate) struct VenuePositionWatermarkGuard {
 }
 
 impl VenuePositionWatermarkGuard {
+    /// Seed initial server-side HL time and Lighter transaction time from preflight.
+    pub(crate) fn seeded(hl_time_ms: u64, lighter_tx_time: u64) -> Self {
+        Self {
+            last_entropy_ms: hl_time_ms,
+            last_lighter_tx_time: lighter_tx_time,
+            pending_entropy_fill: None,
+        }
+    }
+
     pub(crate) fn advance_entropy(&mut self, ts_ms: u64) {
         if ts_ms > self.last_entropy_ms {
             self.last_entropy_ms = ts_ms;
         }
     }
 
+    /// Record an unverified HL fill anchored at the venue-clock watermark (`last_entropy_ms`)
+    /// so local NTP skew never blocks subsequent HL `clearinghouseState` refreshes.
+    pub(crate) fn record_unverified_entropy_fill_at_venue_clock(
+        &mut self,
+        expected_after_pos: Decimal,
+    ) {
+        let venue_since_ms = self
+            .pending_entropy_fill
+            .map_or(self.last_entropy_ms, |(prev, _)| {
+                prev.max(self.last_entropy_ms)
+            });
+        self.pending_entropy_fill = Some((venue_since_ms, expected_after_pos));
+    }
+
+    #[cfg(test)]
     pub(crate) fn record_unverified_entropy_fill(
         &mut self,
         sent_ms: u64,

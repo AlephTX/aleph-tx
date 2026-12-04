@@ -470,6 +470,7 @@ impl Track01ArmRuntime {
         self.realized_pnl_usd -= entry_fee;
         self.total_fees_usd += entry_fee;
         self.traded_notional_usd += notional;
+        self.engine.update_entry_tgt_mid(tgt_touch.mid());
         self.open_pos = Some(OpenShadowPos {
             side,
             qty,
@@ -522,6 +523,7 @@ pub struct Track01ShadowReport {
     pub open_notional_usd: f64,
     pub pending_entry_notional_usd: f64,
     pub pending_exit_notional_usd: f64,
+    pub terminal_drain_verified: bool,
     pub max_drawdown_usd: f64,
     pub trades: u64,
     pub wins: u64,
@@ -1085,6 +1087,9 @@ impl Track01ShadowSession {
             open_notional_usd,
             pending_entry_notional_usd,
             pending_exit_notional_usd,
+            terminal_drain_verified: self.arms.iter().all(|a| {
+                a.open_pos.is_none() && a.pending_entry.is_none() && a.pending_exit.is_none()
+            }),
             max_drawdown_usd: self.max_drawdown_usd,
             trades,
             wins,

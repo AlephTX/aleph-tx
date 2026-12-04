@@ -393,6 +393,7 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
         LiveHandles {
             cfg: cfg.clone(),
             hl_account,
+            hl_initial_time_ms: dex_state.time,
             hl_info,
             hl_trading,
             hl_market,

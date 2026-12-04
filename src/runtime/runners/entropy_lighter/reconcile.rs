@@ -481,7 +481,7 @@ pub(crate) async fn handle_entropy_statuses(
                 before_pos - total_size
             };
             ctx.watermark_guard
-                .record_unverified_entropy_fill(order_req.now_ms, expected_after_pos);
+                .record_unverified_entropy_fill_at_venue_clock(expected_after_pos);
             Ok((
                 total_size,
                 average_price,
@@ -542,13 +542,16 @@ pub(crate) async fn handle_entropy_statuses(
                     .await
                     .map_err(|e| hl_err(e, Some(order_id)))?
             {
+                let alo_fill_px = (order_req.time_in_force == aleph_exec::OmsTimeInForce::Alo
+                    && filled > Decimal::ZERO)
+                    .then_some(order.limit_price);
                 append_entropy_terminal(
                     ctx,
                     order_req.client_id,
                     Some(oid_str.clone()),
                     "resting_filled".to_owned(),
                     filled,
-                    None,
+                    alo_fill_px,
                 )
                 .map_err(|e| hl_err(e, Some(order_id)))?;
                 if verified_hl_ms > 0 {
@@ -560,11 +563,11 @@ pub(crate) async fn handle_entropy_statuses(
                         before_pos - filled
                     };
                     ctx.watermark_guard
-                        .record_unverified_entropy_fill(order_req.now_ms, expected_after_pos);
+                        .record_unverified_entropy_fill_at_venue_clock(expected_after_pos);
                 }
                 return Ok((
                     filled,
-                    Decimal::ZERO,
+                    alo_fill_px.unwrap_or(Decimal::ZERO),
                     Some(oid_str),
                     "resting_filled".to_owned(),
                 ));
@@ -584,13 +587,16 @@ pub(crate) async fn handle_entropy_statuses(
             )
             .await
             .map_err(|e| hl_err(e, Some(order_id)))?;
+            let alo_fill_px = (order_req.time_in_force == aleph_exec::OmsTimeInForce::Alo
+                && filled > Decimal::ZERO)
+                .then_some(order.limit_price);
             append_entropy_terminal(
                 ctx,
                 order_req.client_id,
                 Some(oid_str.clone()),
                 "resting_canceled".to_owned(),
                 filled,
-                None,
+                alo_fill_px,
             )
             .map_err(|e| hl_err(e, Some(order_id)))?;
             if verified_hl_ms > 0 {
@@ -602,11 +608,11 @@ pub(crate) async fn handle_entropy_statuses(
                     before_pos - filled
                 };
                 ctx.watermark_guard
-                    .record_unverified_entropy_fill(order_req.now_ms, expected_after_pos);
+                    .record_unverified_entropy_fill_at_venue_clock(expected_after_pos);
             }
             Ok((
                 filled,
-                Decimal::ZERO,
+                alo_fill_px.unwrap_or(Decimal::ZERO),
                 Some(oid_str),
                 "resting_canceled".to_owned(),
             ))

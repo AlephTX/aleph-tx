@@ -353,6 +353,16 @@ impl LeadLagTaker {
         self.position = None;
     }
 
+    /// Update the recorded entry target mid to reflect delayed arrival fill price.
+    pub fn update_entry_tgt_mid(&mut self, tgt_mid: f64) {
+        if let Some(pos) = self.position.as_mut()
+            && tgt_mid.is_finite()
+            && tgt_mid > 0.0
+        {
+            pos.entry_tgt_mid = tgt_mid;
+        }
+    }
+
     /// Return `true` when an open position has already triggered an exit (`Exit`) and is
     /// waiting for authoritative terminal fill confirmation via [`Self::notify_exit_filled`].
     pub fn is_exit_pending(&self) -> bool {
@@ -770,7 +780,7 @@ pub fn round_trip_net_bps(
 mod tests {
     use super::*;
 
-    fn cfg() -> LeadLagTakerConfig {
+    pub(super) fn cfg() -> LeadLagTakerConfig {
         LeadLagTakerConfig {
             theta_bps: 3.0,
             tau_ms: 2_000,
@@ -1425,7 +1435,7 @@ mod tests {
         }
     }
 
-    fn l1(mid: f64, half_spr: f64, bid_sz: f64, ask_sz: f64, recv_ms: u64) -> L1BookObs {
+    pub(super) fn l1(mid: f64, half_spr: f64, bid_sz: f64, ask_sz: f64, recv_ms: u64) -> L1BookObs {
         L1BookObs {
             bid_px: mid - half_spr,
             bid_sz,
@@ -1435,7 +1445,7 @@ mod tests {
         }
     }
 
-    fn warm_l1(engine: &mut LeadLagTaker, start: u64, steps: u64) -> u64 {
+    pub(super) fn warm_l1(engine: &mut LeadLagTaker, start: u64, steps: u64) -> u64 {
         let mut t = start;
         for _ in 0..steps {
             assert!(!matches!(
@@ -1724,124 +1734,8 @@ mod tests {
             None
         );
     }
-
-    #[test]
-    fn stale_and_clock_regression_fail_closed_with_l1_books() {
-        let mut e = LeadLagTaker::new(LeadLagTakerConfig {
-            use_microprice_fair: true,
-            ..cfg()
-        })
-        .unwrap();
-        let t = warm_l1(&mut e, 10_000, 20);
-        let prev_dev = e.last_dev_bps();
-
-        // Crossed book, negative size, future timestamp, and clock regression all fail closed.
-        for bad_ref in [
-            L1BookObs {
-                bid_px: 100.1,
-                bid_sz: 5.0,
-                ask_px: 100.0,
-                ask_sz: 5.0,
-                recv_ms: t,
-            },
-            L1BookObs {
-                bid_px: 100.0,
-                bid_sz: -1.0,
-                ask_px: 100.1,
-                ask_sz: 5.0,
-                recv_ms: t,
-            },
-            l1(100.0, 0.005, 5.0, 5.0, t + 1),
-        ] {
-            assert_eq!(
-                e.observe_l1_books(t, bad_ref, None, l1(100.0, 0.005, 5.0, 5.0, t)),
-                LeadLagAction::Blocked(LeadLagBlock::InvalidInput)
-            );
-        }
-        // Clock regression (`now_ms < last_obs_ms`)
-        assert_eq!(
-            e.observe_l1_books(
-                t - 200,
-                l1(105.0, 0.005, 5.0, 5.0, t - 200),
-                None,
-                l1(100.0, 0.005, 5.0, 5.0, t - 200),
-            ),
-            LeadLagAction::Blocked(LeadLagBlock::InvalidInput)
-        );
-        assert_eq!(e.last_dev_bps(), prev_dev);
-
-        // Stale confirm book fails closed when `require_dual_leader_confirm` is enabled.
-        let mut e2 = LeadLagTaker::new(LeadLagTakerConfig {
-            require_dual_leader_confirm: true,
-            use_microprice_fair: true,
-            ..cfg()
-        })
-        .unwrap();
-        let t2 = warm_l1(&mut e2, 10_000, 20);
-        assert_eq!(
-            e2.observe_l1_books(
-                t2,
-                l1(100.10, 0.005, 5.0, 5.0, t2),
-                Some(l1(100.10, 0.005, 5.0, 5.0, t2 - 6_000)),
-                l1(100.0, 0.005, 5.0, 5.0, t2),
-            ),
-            LeadLagAction::Idle
-        );
-        assert_eq!(e2.position(), None);
-    }
-
-    #[test]
-    fn exit_retains_position_without_terminal_evidence_and_clear_unfilled_refuses_post_exit() {
-        let mut e = LeadLagTaker::new(LeadLagTakerConfig {
-            ref_reversal_exit_bps: Some(3.0),
-            ..cfg()
-        })
-        .unwrap();
-        let t = warm_l1(&mut e, 10_000, 20);
-        let enter = e.observe(t, 100.06, t, 100.0, t);
-        assert!(matches!(
-            enter,
-            LeadLagAction::Enter {
-                side: LeadLagSide::Long,
-                ..
-            }
-        ));
-        assert!(!e.is_exit_pending());
-
-        // Before exit triggers, clear_unfilled_entry() succeeds cleanly (e.g. skipped entry).
-        assert!(e.clear_unfilled_entry());
-        assert_eq!(e.position(), None);
-
-        // Re-enter and trigger timeout Exit -> exit_triggered becomes true.
-        let t2 = warm_l1(&mut e, t + 500, 20);
-        assert!(matches!(
-            e.observe(t2, 100.06, t2, 100.0, t2),
-            LeadLagAction::Enter {
-                side: LeadLagSide::Long,
-                ..
-            }
-        ));
-        let ex = e.observe(t2 + 1_300, 100.06, t2 + 1_300, 100.0, t2 + 1_300);
-        assert_eq!(
-            ex,
-            LeadLagAction::Exit {
-                side: LeadLagSide::Long
-            }
-        );
-        assert!(e.is_exit_pending());
-        assert_eq!(e.position(), Some(LeadLagSide::Long));
-
-        // Subsequent stale-target ticks or clear_unfilled_entry() MUST NOT drop open exposure
-        // without authoritative notify_exit_filled().
-        assert_eq!(
-            e.observe(t2 + 1_400, 100.06, t2 + 1_400, 100.0, t2 - 6_000),
-            LeadLagAction::Blocked(LeadLagBlock::StaleTarget)
-        );
-        assert!(!e.clear_unfilled_entry());
-        assert_eq!(e.position(), Some(LeadLagSide::Long));
-
-        e.notify_exit_filled();
-        assert!(!e.is_exit_pending());
-        assert_eq!(e.position(), None);
-    }
 }
+
+#[cfg(test)]
+#[path = "lead_lag_taker_tests.rs"]
+mod extra_tests;

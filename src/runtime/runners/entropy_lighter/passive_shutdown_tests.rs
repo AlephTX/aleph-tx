@@ -534,6 +534,7 @@ async fn run_shutdown_case(exit_reason: LiveLoopExit) -> (Vec<ExecutionJournalRe
     let handles = LiveHandles {
         cfg: cfg.clone(),
         hl_account: "0x1111111111111111111111111111111111111111".to_owned(),
+        hl_initial_time_ms: 0,
         hl_info,
         hl_trading,
         hl_market: hl_market.clone(),

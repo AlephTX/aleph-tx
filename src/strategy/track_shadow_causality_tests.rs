@@ -635,6 +635,7 @@ fn track01_exit_l1_depth_cap_cross_arm_halt_and_pending_reporting() {
         rep_thin.arms[0].open_notional_usd > 124.99,
         "thin L1 cap: {rep_thin:?}"
     );
+    assert!(!rep_thin.terminal_drain_verified);
     assert!(rep_thin.traded_notional_usd < 125.01);
 
     let _ = step_pair(
@@ -653,7 +654,9 @@ fn track01_exit_l1_depth_cap_cross_arm_halt_and_pending_reporting() {
         (100.09, 100.11),
         (10.0, 10.0),
     );
-    assert!(s_thin.report().arms[0].open_side.is_none());
+    let rep_drained = s_thin.report();
+    assert!(rep_drained.arms[0].open_side.is_none());
+    assert!(rep_drained.terminal_drain_verified);
 
     // 2. Cross-arm daily loss halt must NOT erase an already-admitted in-flight entry on another arm.
     let mut cfg2 = t1_cfg();

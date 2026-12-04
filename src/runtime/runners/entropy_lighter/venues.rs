@@ -95,6 +95,7 @@ pub(crate) struct L1IsolationCheck {
 pub(crate) struct LiveHandles {
     pub(crate) cfg: EntropyLighterConfig,
     pub(crate) hl_account: String,
+    pub(crate) hl_initial_time_ms: u64,
     pub(crate) hl_info: HyperliquidInfo,
     pub(crate) hl_trading: HyperliquidTrading,
     pub(crate) hl_market: HlPerpMarket,
