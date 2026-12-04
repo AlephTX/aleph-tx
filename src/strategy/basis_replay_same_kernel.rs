@@ -547,6 +547,16 @@ impl<'a> SameKernelSession<'a> {
         let hm = ((frame.hedge.bid_px + frame.hedge.ask_px) * Decimal::new(5, 1))
             .to_f64()
             .context("hedge mid overflow")?;
+        // Settle funding strictly on pre-action inventory at each settlement timestamp before fills.
+        self.funding_tracker.on_frame_pre_action(
+            now_ms,
+            frame.funding_clock,
+            &frame.leg_settlements,
+            self.inv_primary,
+            self.inv_hedge,
+            pm,
+            hm,
+        );
         let fed_p = self.primary_feed.push_and_advance(now_ms, &frame.primary);
         let fed_h = self.hedge_feed.push_and_advance(now_ms, &frame.hedge);
         if let Some(dep) = self.depletion.as_mut() {
@@ -743,14 +753,8 @@ impl<'a> SameKernelSession<'a> {
         let h_mid_dec = (frame.hedge.bid_px + frame.hedge.ask_px) * Decimal::new(5, 1);
         self.last_pm = pm;
         self.last_hm = hm;
-        self.funding_tracker.on_frame(
-            now_ms,
-            frame.funding_clock,
-            self.inv_primary,
-            self.inv_hedge,
-            pm,
-            hm,
-        );
+        self.funding_tracker
+            .on_frame_post_action(now_ms, self.inv_primary, self.inv_hedge);
         self.last_mid_eq_delta_usd = self.ledger.realized_pnl_usd - self.ledger.fees_usd
             + ((p_mid_dec - self.primary_cost) * self.inv_primary)
                 .to_f64()

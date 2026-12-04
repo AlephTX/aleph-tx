@@ -423,6 +423,7 @@ pub struct OpenShadowPos {
     pub entry_px: f64,
     pub notional_usd: f64,
     pub(super) entry_fee_usd: f64,
+    pub(super) cumulative_net_pnl_usd: f64,
 }
 
 struct Track01ArmRuntime {
@@ -431,6 +432,7 @@ struct Track01ArmRuntime {
     open_pos: Option<OpenShadowPos>,
     pending_entry: Option<t1_exec::PendingTrack01Entry>,
     pending_exit: Option<t1_exec::PendingTrack01Exit>,
+    book_consumption: t1_exec::Track01BookConsumption,
     last_tgt_touch: Option<LeadLagTouch>,
     last_alpha_obs_ms: Option<u64>,
     ref_feed: VenueFeedTracker,
@@ -446,39 +448,6 @@ struct Track01ArmRuntime {
     alpha_gate: Option<QuantAlphaV2Gate>,
     defense: Option<DefenseFsm>,
     defense_blocked_entries: u64,
-}
-
-impl Track01ArmRuntime {
-    pub fn open_mtm_usd(&self) -> f64 {
-        let (Some(pos), Some(touch)) = (self.open_pos, self.last_tgt_touch) else {
-            return 0.0;
-        };
-        let exit_px = match pos.side {
-            LeadLagSide::Long => touch.bid,
-            LeadLagSide::Short => touch.ask,
-        };
-        pos.side.sign() * (exit_px - pos.entry_px) * pos.qty
-    }
-
-    pub(super) fn enter(&mut self, side: LeadLagSide, tgt_touch: LeadLagTouch, notional: f64) {
-        let entry_px = match side {
-            LeadLagSide::Long => tgt_touch.ask,
-            LeadLagSide::Short => tgt_touch.bid,
-        };
-        let qty = notional / entry_px;
-        let entry_fee = notional * self.cfg.taker_fee_bps * 1e-4;
-        self.realized_pnl_usd -= entry_fee;
-        self.total_fees_usd += entry_fee;
-        self.traded_notional_usd += notional;
-        self.engine.update_entry_tgt_mid(tgt_touch.mid());
-        self.open_pos = Some(OpenShadowPos {
-            side,
-            qty,
-            entry_px,
-            notional_usd: notional,
-            entry_fee_usd: entry_fee,
-        });
-    }
 }
 
 /// Per-arm shadow summary for Track 01.
@@ -649,6 +618,7 @@ impl Track01ShadowSession {
                 open_pos: None,
                 pending_entry: None,
                 pending_exit: None,
+                book_consumption: t1_exec::Track01BookConsumption::default(),
                 last_tgt_touch: None,
                 last_alpha_obs_ms: None,
                 ref_feed: VenueFeedTracker::new(arm_cfg.ref_exchange_id),
@@ -958,14 +928,13 @@ impl Track01ShadowSession {
                             0.0
                         }
                     });
-                    let entry_l1_usd = match side {
-                        LeadLagSide::Long => tgt_touch.ask * tgt_ask_sz,
-                        LeadLagSide::Short => tgt_touch.bid * tgt_bid_sz,
-                    };
-                    let capped = arm
-                        .cfg
-                        .clip_usd
-                        .min(arm.cfg.max_l1_depth_fraction * entry_l1_usd);
+                    let entry_l1_usd = arm.available_l1_usd(
+                        tgt_touch,
+                        tgt_bid_sz,
+                        tgt_ask_sz,
+                        matches!(side, LeadLagSide::Long),
+                    );
+                    let capped = arm.cfg.clip_usd.min(entry_l1_usd);
                     let notional = capped * risk_scale * defense_scale;
                     if defense_scale <= 0.0
                         || self.halted
@@ -984,7 +953,9 @@ impl Track01ShadowSession {
                         arm.skips += 1;
                         emitted = LeadLagAction::Idle;
                     } else {
-                        arm.schedule_or_enter(now_ms, side, tgt_touch, notional);
+                        arm.schedule_or_enter(
+                            now_ms, side, tgt_touch, tgt_bid_sz, tgt_ask_sz, notional,
+                        );
                     }
                 }
             }
@@ -2705,15 +2676,25 @@ impl Track03ArmRuntime {
         self.resting_meta[last] = Track03OrderMeta::default();
     }
 
-    fn clear_all_resting(&mut self) -> usize {
+    fn retire_resting_at(&mut self, idx: usize, retired_at_ms: u64) {
+        let ord = self.scratch_resting[idx].clone();
+        let meta = self.resting_meta[idx];
+        let sent_at = self.pending_cancels.sent_at_ms(&ord.client_id);
+        self.pending_cancels.remove(&ord.client_id);
+        self.push_retired_order(ord, meta, sent_at, retired_at_ms);
+        self.remove_resting_at(idx);
+    }
+
+    fn clear_all_resting(&mut self, retired_at_ms: u64) -> usize {
         let cancelled = self.scratch_resting.len();
-        self.scratch_resting.clear();
-        self.resting_meta = [Track03OrderMeta::default(); TRACK03_MAX_RESTING];
+        while !self.scratch_resting.is_empty() {
+            self.retire_resting_at(0, retired_at_ms);
+        }
         self.cancels += cancelled as u64;
         cancelled
     }
 
-    fn cancel_opening_resting(&mut self) -> usize {
+    fn cancel_opening_resting(&mut self, retired_at_ms: u64) -> usize {
         let mut cancelled = 0;
         let mut idx = 0;
         while idx < self.scratch_resting.len() {
@@ -2723,7 +2704,7 @@ impl Track03ArmRuntime {
             if self.is_pure_reducing_order(side, qty, meta) {
                 idx += 1;
             } else {
-                self.remove_resting_at(idx);
+                self.retire_resting_at(idx, retired_at_ms);
                 self.cancels += 1;
                 cancelled += 1;
             }
@@ -3382,7 +3363,8 @@ impl Track03ShadowSession {
         if !self.halted && self.daily_loss.check(equity, utc_day).is_err() {
             self.halted = true;
             for arm in &mut self.arms {
-                arm.cancel_opening_resting();
+                let retired_ms = arm.target_feed.last_now_ms.unwrap_or(0);
+                arm.cancel_opening_resting(retired_ms);
             }
         }
     }
@@ -3390,7 +3372,8 @@ impl Track03ShadowSession {
     /// Clear all resting quotes for `symbol_id` (fail-closed on SHM invalidation/disconnect).
     pub fn clear_arm_quotes(&mut self, symbol_id: u16) {
         if let Some(&idx) = self.arm_by_symbol_id.get(&symbol_id) {
-            self.arms[idx].clear_all_resting();
+            let retired_ms = self.arms[idx].target_feed.last_now_ms.unwrap_or(0);
+            self.arms[idx].clear_all_resting(retired_ms);
         }
     }
 
@@ -3610,7 +3593,7 @@ impl Track03ShadowSession {
             {
                 let arm = &mut self.arms[idx];
                 arm.target_feed.record_crossed_drop();
-                arm.clear_all_resting();
+                arm.clear_all_resting(now_ms);
                 if arm
                     .target_feed
                     .last_now_ms
@@ -3654,7 +3637,7 @@ impl Track03ShadowSession {
             {
                 let arm = &mut self.arms[idx];
                 arm.target_feed.record_crossed_drop();
-                arm.clear_all_resting();
+                arm.clear_all_resting(now_ms);
                 if arm
                     .target_feed
                     .last_now_ms
@@ -3679,7 +3662,7 @@ impl Track03ShadowSession {
         if obs != FeedObservation::Fresh {
             {
                 let arm = &mut self.arms[idx];
-                arm.clear_all_resting();
+                arm.clear_all_resting(now_ms);
                 if obs != FeedObservation::ClockRegressed {
                     let prev_touch = arm.last_valid_target_touch;
                     let _ = arm.process_pending_ioc_exits(now_ms, prev_touch, false);
@@ -4214,7 +4197,10 @@ impl Track03ShadowSession {
                         );
                         if filled_qty > 1e-12 {
                             let filled_cid = arm.scratch_resting[pos].client_id.clone();
-                            if arm.pending_cancels.is_pending(&filled_cid) {
+                            if arm
+                                .pending_cancels
+                                .is_cancel_in_flight_at(&filled_cid, recv_ms)
+                            {
                                 arm.cancel_in_flight_toxic_fills += 1;
                             }
                             arm.record_fill(Track03FillRecord {
@@ -6700,3 +6686,7 @@ mod p0_tests;
 #[cfg(test)]
 #[path = "track_shadow_causality_tests.rs"]
 mod causality_tests;
+
+#[cfg(test)]
+#[path = "track_shadow_p1_tests.rs"]
+mod p1_tests;

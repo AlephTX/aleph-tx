@@ -61,6 +61,7 @@ fn frame_l1(
         funding_clock: None,
         hedge_rtt_ms: None,
         realized_vol_bps_per_sqrt_s: None,
+        leg_settlements: Default::default(),
     }
 }
 
@@ -237,6 +238,7 @@ fn multi_window_warmup_eval_drain_and_l2_depletion_golden_parity() {
             funding_clock: None,
             hedge_rtt_ms: None,
             realized_vol_bps_per_sqrt_s: None,
+            leg_settlements: Default::default(),
         },
         // Unchanged books at 2200 (depleted top ask -> starts persist) and 2350 -> second clip enters!
         BasisReplayFrame {
@@ -258,6 +260,7 @@ fn multi_window_warmup_eval_drain_and_l2_depletion_golden_parity() {
             funding_clock: None,
             hedge_rtt_ms: None,
             realized_vol_bps_per_sqrt_s: None,
+            leg_settlements: Default::default(),
         },
         BasisReplayFrame {
             now_ms: 2_350,
@@ -278,6 +281,7 @@ fn multi_window_warmup_eval_drain_and_l2_depletion_golden_parity() {
             funding_clock: None,
             hedge_rtt_ms: None,
             realized_vol_bps_per_sqrt_s: None,
+            leg_settlements: Default::default(),
         },
         // Exit in eval window (closes Entry 1).
         frame_l1(
@@ -1349,4 +1353,192 @@ fn cli_basis_and_shadow_mcum_trials_and_legacy_flag_roundtrip() {
     assert!((cfg.core.clip_usd - 10.0).abs() < 1e-9);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn same_kernel_funding_settles_at_pre_trade_inventory_and_settled_oracle_evidence() {
+    use aleph_tx::strategy::relative_value::{
+        Book as RvBook, Frame as RvFrame, FundingForecast, FundingPoint, FundingSettlement,
+        Level as RvLevel, MarketFrame as RvMarketFrame, Oracle as RvOracle,
+        OracleMode as RvOracleMode,
+    };
+
+    let mk_rv_frame = |now_ms: u64,
+                       p_bid: &str,
+                       p_ask: &str,
+                       h_bid: &str,
+                       h_ask: &str,
+                       next_settle_ms: u64,
+                       fc_rate: &str,
+                       settled_rate: Option<(&str, &str)>|
+     -> RvFrame {
+        let fc_r = dec(fc_rate);
+        let settled = settled_rate
+            .map(|(r, px)| {
+                vec![FundingSettlement {
+                    at_ms: 2_000,
+                    rate: dec(r),
+                    oracle_price: dec(px),
+                }]
+            })
+            .unwrap_or_default();
+        let oracle = |ts: u64| RvOracle {
+            price: dec("100.00"),
+            timestamp_ms: ts,
+            mode: RvOracleMode::LiveExternal,
+        };
+        let leg = |mkt: &str, bid: &str, ask: &str, fc_r: Decimal, s: Vec<FundingSettlement>| {
+            RvMarketFrame {
+                book: RvBook {
+                    market: mkt.into(),
+                    timestamp_ms: now_ms,
+                    tradable: true,
+                    bids: vec![RvLevel {
+                        price: dec(bid),
+                        contracts: dec("10.0"),
+                    }],
+                    asks: vec![RvLevel {
+                        price: dec(ask),
+                        contracts: dec("10.0"),
+                    }],
+                    bounds: None,
+                    available_notional: dec("50000"),
+                },
+                oracle: oracle(now_ms),
+                forecast: Some(FundingForecast {
+                    observed_at_ms: now_ms,
+                    payments: vec![FundingPoint {
+                        at_ms: next_settle_ms,
+                        rate: fc_r,
+                        uncertainty_bps: Decimal::ZERO,
+                        oracle_price: dec("100.00"),
+                    }],
+                }),
+                settled: s,
+                witnessed_settlements: Vec::new(),
+            }
+        };
+        RvFrame {
+            now_ms,
+            reference: oracle(now_ms),
+            equity_session: None,
+            legs: [
+                leg("p", p_bid, p_ask, fc_r, settled),
+                leg("h", h_bid, h_ask, Decimal::ZERO, Vec::new()),
+            ],
+        }
+    };
+
+    // Case 1: Flat through t=2000 settlement, then enter at t=2100 -> realized funding MUST be 0.0
+    // across missing / +30bp / -30bp settled evidence!
+    for settled_case in [None, Some(("0.003", "100.00")), Some(("-0.003", "100.00"))] {
+        let rv_frames = vec![
+            mk_rv_frame(
+                1_900, "99.99", "100.00", "99.99", "100.00", 2_000, "0.001", None,
+            ),
+            mk_rv_frame(
+                2_000,
+                "99.99",
+                "100.00",
+                "99.99",
+                "100.00",
+                3_000,
+                "0.001",
+                settled_case,
+            ),
+            mk_rv_frame(
+                2_100, "99.99", "100.00", "100.20", "100.22", 3_000, "0.001", None,
+            ),
+        ];
+        let b_frames = aleph_tx::strategy::basis_replay::basis_frames_from_perp_frames(
+            &rv_frames,
+            0,
+            Decimal::ONE,
+            Decimal::ONE,
+            SessionRegime::OffHours,
+        )
+        .unwrap();
+        let mut cfg = base_cfg(ReplayWindowSpec {
+            warmup_start_ms: 1_900,
+            eval_start_ms: 1_900,
+            eval_end_ms: 2_200,
+            drain_end_ms: 2_200,
+        });
+        cfg.core.persist_ms = 0;
+        cfg.execution_latency.execution_mode = ReplayExecutionMode::SequentialBounded;
+        cfg.execution_latency.drain_flatten_positions = false;
+        let rep = run_same_kernel_basis_replay(&cfg, &b_frames).unwrap();
+        assert_eq!(rep.entries_filled, 1);
+        if let Some(attr) = rep.funding_attribution {
+            assert_eq!(attr.realized_funding_net_usd, 0.0);
+            assert_eq!(attr.settlement_events, 0);
+        }
+    }
+
+    // Case 2: Open BEFORE t=2000 settlement: missing vs +30bp vs -30bp produce 3 distinct outcomes.
+    let run_open_case = |settled_case: Option<(&str, &str)>| {
+        let rv_frames = vec![
+            mk_rv_frame(
+                1_900, "99.99", "100.00", "100.20", "100.22", 2_000, "0.001", None,
+            ),
+            mk_rv_frame(
+                2_000,
+                "99.99",
+                "100.00",
+                "100.20",
+                "100.22",
+                3_000,
+                "0.001",
+                settled_case,
+            ),
+            mk_rv_frame(
+                2_100, "99.99", "100.00", "100.20", "100.22", 3_000, "0.001", None,
+            ),
+        ];
+        let b_frames = aleph_tx::strategy::basis_replay::basis_frames_from_perp_frames(
+            &rv_frames,
+            0,
+            Decimal::ONE,
+            Decimal::ONE,
+            SessionRegime::OffHours,
+        )
+        .unwrap();
+        let mut cfg = base_cfg(ReplayWindowSpec {
+            warmup_start_ms: 1_900,
+            eval_start_ms: 1_900,
+            eval_end_ms: 2_200,
+            drain_end_ms: 2_200,
+        });
+        cfg.core.persist_ms = 0;
+        cfg.execution_latency.execution_mode = ReplayExecutionMode::SequentialBounded;
+        cfg.execution_latency.drain_flatten_positions = false;
+        run_same_kernel_basis_replay(&cfg, &b_frames).unwrap()
+    };
+    let r_miss = run_open_case(None);
+    let r_pos = run_open_case(Some(("0.003", "100.00")));
+    let r_neg = run_open_case(Some(("-0.003", "100.00")));
+    assert_eq!(
+        r_miss
+            .funding_attribution
+            .as_ref()
+            .unwrap()
+            .realized_funding_net_usd,
+        0.0
+    );
+    let pos_net = r_pos
+        .funding_attribution
+        .as_ref()
+        .unwrap()
+        .realized_funding_net_usd;
+    let neg_net = r_neg
+        .funding_attribution
+        .as_ref()
+        .unwrap()
+        .realized_funding_net_usd;
+    assert!(pos_net < 0.0, "+30bp long primary pays funding: {pos_net}");
+    assert!(
+        neg_net > 0.0,
+        "-30bp long primary receives funding: {neg_net}"
+    );
+    assert!((pos_net + neg_net).abs() < 1e-9);
 }

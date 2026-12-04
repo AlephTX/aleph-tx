@@ -471,6 +471,7 @@ fn ghost_wiring_track02_depth_clip_carry_exit_hybrid_and_portfolio_allocator() {
         funding_clock: fc,
         hedge_rtt_ms: None,
         realized_vol_bps_per_sqrt_s: None,
+        leg_settlements: Default::default(),
     };
 
     // 1. L2DepthClipSizer clips clip notional & FundingCarryExitDecision holds then urgently flattens.

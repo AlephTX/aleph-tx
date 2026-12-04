@@ -92,6 +92,7 @@ pub fn compute_print_fill_qty(
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingCancelEntry {
     client_id: String,
+    sent_at_ms: u64,
     effective_at_ms: u64,
 }
 
@@ -119,6 +120,7 @@ impl PendingCancelQueue {
         }
         self.entries.push(PendingCancelEntry {
             client_id,
+            sent_at_ms: now_ms,
             effective_at_ms: now_ms.saturating_add(delay_ms),
         });
         true
@@ -151,6 +153,23 @@ impl PendingCancelQueue {
     #[must_use]
     pub fn is_pending(&self, client_id: &str) -> bool {
         self.entries.iter().any(|e| e.client_id == client_id)
+    }
+
+    /// Return the timestamp when cancellation was sent for `client_id`, if pending.
+    #[must_use]
+    pub fn sent_at_ms(&self, client_id: &str) -> Option<u64> {
+        self.entries
+            .iter()
+            .find(|e| e.client_id == client_id)
+            .map(|e| e.sent_at_ms)
+    }
+
+    /// Return `true` iff `event_ms` falls inside `[sent_at_ms, effective_at_ms)` for `client_id`.
+    #[must_use]
+    pub fn is_cancel_in_flight_at(&self, client_id: &str, event_ms: u64) -> bool {
+        self.entries.iter().any(|e| {
+            e.client_id == client_id && event_ms >= e.sent_at_ms && event_ms < e.effective_at_ms
+        })
     }
 
     /// Remove `client_id` (e.g. after full fill or external wipe).

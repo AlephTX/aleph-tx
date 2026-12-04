@@ -250,6 +250,63 @@ pub(super) fn build_funding_clock_sample(
     })
 }
 
+fn collect_leg_settlements(
+    leg: &crate::strategy::relative_value::MarketFrame,
+    now_ms: u64,
+) -> Vec<super::funding::LegSettledFunding> {
+    let mut seen_at_ms = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for w in &leg.witnessed_settlements {
+        if w.at_ms > 0
+            && w.at_ms <= now_ms
+            && w.exchange_time_ms <= now_ms
+            && w.rate.abs() <= Decimal::ONE
+            && seen_at_ms.insert(w.at_ms)
+        {
+            let cash_mid =
+                (w.long_cash_low_per_base + w.long_cash_high_per_base) * Decimal::new(5, 1);
+            out.push(super::funding::LegSettledFunding {
+                at_ms: w.at_ms,
+                rate: w.rate,
+                oracle_price: leg.oracle.price,
+                settlement_currency: "USD".to_owned(),
+                pricing_basis: "witnessed_cash".to_owned(),
+                witnessed_long_cash_per_base: Some(cash_mid),
+            });
+        }
+    }
+    for s in &leg.settled {
+        if s.at_ms > 0
+            && s.at_ms <= now_ms
+            && s.rate.abs() <= Decimal::ONE
+            && s.oracle_price > Decimal::ZERO
+            && seen_at_ms.insert(s.at_ms)
+        {
+            out.push(super::funding::LegSettledFunding {
+                at_ms: s.at_ms,
+                rate: s.rate,
+                oracle_price: s.oracle_price,
+                settlement_currency: "USD".to_owned(),
+                pricing_basis: "settled_oracle".to_owned(),
+                witnessed_long_cash_per_base: None,
+            });
+        }
+    }
+    out.sort_by_key(|s| s.at_ms);
+    out
+}
+
+pub(super) fn build_leg_settled_funding(
+    frame: &PerpFrame,
+    primary_leg: usize,
+) -> [Vec<super::funding::LegSettledFunding>; 2] {
+    let hedge_leg = 1 - primary_leg;
+    [
+        collect_leg_settlements(&frame.legs[primary_leg], frame.now_ms),
+        collect_leg_settlements(&frame.legs[hedge_leg], frame.now_ms),
+    ]
+}
+
 impl<'a> same_kernel::SameKernelSession<'a> {
     pub(super) fn dispatch_flatten_leg(
         &mut self,

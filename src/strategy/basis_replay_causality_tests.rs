@@ -22,6 +22,7 @@ fn mk_frame(now_ms: u64, p_bid: &str, p_ask: &str, h_bid: &str, h_ask: &str) -> 
         funding_clock: None,
         hedge_rtt_ms: None,
         realized_vol_bps_per_sqrt_s: None,
+        leg_settlements: Default::default(),
     }
 }
 

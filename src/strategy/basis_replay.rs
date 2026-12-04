@@ -71,6 +71,7 @@ pub struct BasisReplayFrame {
     pub funding_clock: Option<FundingClockSample>,
     pub hedge_rtt_ms: Option<f64>,
     pub realized_vol_bps_per_sqrt_s: Option<f64>,
+    pub leg_settlements: [Vec<funding::LegSettledFunding>; 2],
 }
 
 fn default_tape_session_regime() -> SessionRegime {
@@ -493,7 +494,7 @@ pub struct BasisReplayReport {
 
 #[path = "basis_replay_funding.rs"]
 mod funding;
-pub use funding::FundingTimelineAttribution;
+pub use funding::{FundingTimelineAttribution, LegSettledFunding};
 use funding::{FundingTimelineTracker, LegTouchFill, ReplayCashLedger, fill_leg_at_touch};
 
 fn reducible_qty(inv: Decimal, is_buy: bool) -> Decimal {
@@ -3962,6 +3963,7 @@ fn perp_frame_to_basis_frame(
         funding_clock,
         hedge_rtt_ms: None,
         realized_vol_bps_per_sqrt_s: None,
+        leg_settlements: same_kernel_helpers::build_leg_settled_funding(frame, primary_leg),
     }))
 }
 
@@ -4819,6 +4821,7 @@ pub fn run_basis_benchmark() -> Result<BasisBenchmarkReport> {
             funding_clock: None,
             hedge_rtt_ms: None,
             realized_vol_bps_per_sqrt_s: None,
+            leg_settlements: Default::default(),
         });
     }
 
@@ -5389,6 +5392,7 @@ fn parity_frame(
         funding_clock: None,
         hedge_rtt_ms: None,
         realized_vol_bps_per_sqrt_s: None,
+        leg_settlements: Default::default(),
     })
 }
 
@@ -5675,6 +5679,7 @@ mod tests {
             funding_clock: None,
             hedge_rtt_ms: None,
             realized_vol_bps_per_sqrt_s: None,
+            leg_settlements: Default::default(),
         };
 
         // Gapped endpoints spanning 10h MUST report `is_full_10h_continuous == false`.
@@ -5768,6 +5773,7 @@ mod tests {
             funding_clock: None,
             hedge_rtt_ms: None,
             realized_vol_bps_per_sqrt_s: None,
+            leg_settlements: Default::default(),
         };
         let rep = run_continuous_basis_replay(&cfg, &[warmup_frame]).unwrap();
         assert_eq!(rep.warmup_ticks, 1);
@@ -5814,6 +5820,7 @@ mod tests {
             funding_clock: None,
             hedge_rtt_ms: None,
             realized_vol_bps_per_sqrt_s: None,
+            leg_settlements: Default::default(),
         };
         assert!(run_continuous_basis_replay(&cfg, &[crossed]).is_err());
 
@@ -6098,6 +6105,7 @@ mod tests {
                 funding_clock: None,
                 hedge_rtt_ms: None,
                 realized_vol_bps_per_sqrt_s: None,
+                leg_settlements: Default::default(),
             },
             BasisReplayFrame {
                 now_ms: 3_000,
@@ -6110,6 +6118,7 @@ mod tests {
                 funding_clock: None,
                 hedge_rtt_ms: None,
                 realized_vol_bps_per_sqrt_s: None,
+                leg_settlements: Default::default(),
             },
         ];
 
@@ -6192,6 +6201,7 @@ mod tests {
             funding_clock: None,
             hedge_rtt_ms,
             realized_vol_bps_per_sqrt_s: None,
+            leg_settlements: Default::default(),
         }
     }
 
@@ -6421,6 +6431,7 @@ mod tests {
             funding_clock: None,
             hedge_rtt_ms: None,
             realized_vol_bps_per_sqrt_s: None,
+            leg_settlements: Default::default(),
         };
         let frames = vec![
             mk_thin(2_000, "1.0"),
@@ -6666,6 +6677,7 @@ mod tests {
             funding_clock: None,
             hedge_rtt_ms: None,
             realized_vol_bps_per_sqrt_s: None,
+            leg_settlements: Default::default(),
         };
         let mut h_unwind = h_partial;
         h_unwind.source_ms = 2_150;
@@ -6689,6 +6701,7 @@ mod tests {
             funding_clock: None,
             hedge_rtt_ms: None,
             realized_vol_bps_per_sqrt_s: None,
+            leg_settlements: Default::default(),
         };
         let mut cfg_partial = latency_test_base_config();
         cfg_partial.execution_latency.hedge_order_delay_ms = 20;
@@ -6742,6 +6755,7 @@ mod tests {
             funding_clock: None,
             hedge_rtt_ms: None,
             realized_vol_bps_per_sqrt_s: None,
+            leg_settlements: Default::default(),
         };
         let mut f_exit_miss = f_exit_start.clone();
         f_exit_miss.now_ms = 3_020;
@@ -6850,6 +6864,7 @@ mod tests {
             funding_clock: None,
             hedge_rtt_ms: None,
             realized_vol_bps_per_sqrt_s: None,
+            leg_settlements: Default::default(),
         };
         f2_adl.adl_shock = Some(AdlShockEvent {
             leg: PairedLeg::Hedge,
