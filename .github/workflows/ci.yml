@@ -71,7 +71,8 @@ jobs:
           echo "$dyn_info" | grep -q '\$ORIGIN/../lib'
       - name: Validate the example trading profile offline
         if: matrix.os == 'ubuntu-latest'
-        run: target/release/lighter_inventory_mm --check config.example.toml
+        # The portable build's RPATH is $ORIGIN/../lib; in the checkout the signer lives in src/native.
+        run: LD_LIBRARY_PATH="$PWD/src/native" target/release/lighter_inventory_mm --check config.example.toml
       - name: Build Go feeder
         if: matrix.os == 'macos-latest'
         run: make build-feeder
