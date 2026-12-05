@@ -509,14 +509,71 @@ fn delayed_passive_fill_before_cancel_send_is_not_cancel_in_flight() {
 }
 
 #[test]
+fn delayed_passive_fill_books_witnessed_cash_when_both_inputs_are_visible() {
+    let cfg = lagged_cfg(500, 0, 0);
+    let slot = 1_300;
+    let observation = 1_400;
+    let witness = crate::strategy::relative_value::WitnessedSettlement {
+        at_ms: slot,
+        exchange_time_ms: slot,
+        rate: dec("0.0001"),
+        long_cash_low_per_base: dec("-0.02"),
+        long_cash_high_per_base: dec("-0.01"),
+    };
+    let settlement = LegSettledFunding {
+        at_ms: slot,
+        rate: witness.rate,
+        oracle_price: dec("100"),
+        settlement_currency: "USDC".into(),
+        pricing_basis: "public_ledger".into(),
+        witness: Some(witness),
+    };
+    for evidence_ms in [slot, observation, 1_421] {
+        let mut entry = lagged(1_000, "99.99", "100.00");
+        entry.funding_clock = Some(FundingClockSample {
+            next_settlement_ms: 1_600,
+            ..Default::default()
+        });
+        let mut session = same_kernel::SameKernelSession::new_with_budgets(&cfg, None, 0).unwrap();
+        for mut frame in [
+            entry,
+            lagged(1_120, "99.99", "100.00"),
+            lagged(slot, "99.99", "100.00"),
+            lagged(observation, "99.97", "99.98"),
+            lagged(1_421, "99.99", "100.00"),
+            lagged(1_430, "99.99", "100.00"),
+        ] {
+            if frame.now_ms == evidence_ms || frame.now_ms == 1_430 {
+                frame.leg_settlements[0].push(settlement.clone());
+            }
+            session.step_frame_with_gate(&frame, None).unwrap();
+            if frame.now_ms < evidence_ms.max(observation) {
+                assert_eq!(session.funding_tracker.realized_funding_net_usd(), 0.0);
+            } else {
+                assert!(session.funding_tracker.realized_funding_net_usd() < 0.0);
+            }
+        }
+        assert!(session.funding_tracker.evidence_complete());
+        let (rep, _) = session.finalize_with_portfolio_stats().unwrap();
+        assert_eq!(rep.entries_filled, 1);
+        let funding = rep.funding_attribution.unwrap();
+        assert_eq!(funding.primary_settlement_events, 1);
+        assert_eq!(funding.hedge_settlement_events, 0);
+        assert_eq!(funding.unverified_settlement_slots, 0);
+        assert_eq!(funding.primary_settlement_currency, "USDC");
+        assert!((funding.realized_funding_net_usd + 0.02 * rep.terminal_inv_primary).abs() < 1e-12);
+        assert!(
+            (funding.realized_funding_net_upper_usd.unwrap() + 0.01 * rep.terminal_inv_primary)
+                .abs()
+                < 1e-12
+        );
+    }
+}
+
+#[test]
 fn passive_fill_observed_after_settlement_cannot_attest_complete_funding() {
     let cfg = lagged_cfg(500, 0, 0);
-    for (next_ms, witness, expected_unverified) in [
-        (Some(1_500), Some(1_300), 1),
-        (Some(1_300), None, 1),
-        (None, None, 1),
-        (Some(1_500), None, 0),
-    ] {
+    for (next_ms, expected_unverified) in [(Some(1_300), 1), (None, 1), (Some(1_500), 0)] {
         let mut entry = lagged(1_000, "99.99", "100.00");
         entry.funding_clock = next_ms.map(|next_settlement_ms| FundingClockSample {
             primary_funding_bps_per_period: 1.0,
@@ -524,22 +581,11 @@ fn passive_fill_observed_after_settlement_cannot_attest_complete_funding() {
             next_settlement_ms,
             ..Default::default()
         });
-        let mut evidence = lagged(1_421, "99.99", "100.00");
-        if let Some(slot_ms) = witness {
-            evidence.leg_settlements[0].push(LegSettledFunding {
-                at_ms: slot_ms,
-                rate: dec("0.0001"),
-                oracle_price: dec("100"),
-                settlement_currency: "USDC".into(),
-                pricing_basis: "oracle".into(),
-                witness: None,
-            });
-        }
         let frames = [
             entry,
             lagged(1_120, "99.99", "100.00"),
             lagged(1_400, "99.97", "99.98"),
-            evidence,
+            lagged(1_421, "99.99", "100.00"),
         ];
         let mut session = same_kernel::SameKernelSession::new_with_budgets(&cfg, None, 0).unwrap();
         for frame in &frames {

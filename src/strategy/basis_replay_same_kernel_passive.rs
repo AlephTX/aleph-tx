@@ -432,8 +432,11 @@ impl same_kernel::SameKernelSession<'_> {
             },
         )?;
         rest.fees_usd += self.ledger.fees_usd - prev_fees;
-        self.funding_tracker
-            .observe_passive_fill(raw.source_ms, frame.now_ms);
+        self.funding_tracker.observe_passive_fill(
+            raw.source_ms,
+            frame.now_ms,
+            if ord.is_buy { q } else { -q },
+        );
         self.entropy_gw
             .simulate_fill(&ord.client_id, q, ord.limit_price)?;
         if let Some(dep) = self.depletion.as_mut() {

@@ -2,6 +2,8 @@ use super::*;
 use crate::strategy::basis_core::FundingClockSample;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "basis_replay_funding_cash.rs"]
+mod cash;
 #[path = "basis_replay_passive_funding.rs"]
 mod passive_funding;
 use passive_funding::PassiveFundingTiming;
@@ -236,61 +238,12 @@ impl FundingTimelineTracker {
         fallback_p: Decimal,
         fallback_h: Decimal,
     ) -> (Decimal, Decimal) {
-        self.pos_timeline
+        let (primary, hedge) = self
+            .pos_timeline
             .iter()
             .rfind(|&&(ts, is_post, _, _)| ts < at_ms || (ts == at_ms && !is_post))
-            .map_or((fallback_p, fallback_h), |&(_, _, p, h)| (p, h))
-    }
-
-    fn settle_leg_for_side(
-        &mut self,
-        is_primary: bool,
-        inv_leg: Decimal,
-        s: &LegSettledFunding,
-    ) -> bool {
-        let seen = if is_primary {
-            &mut self.settled_primary_ms
-        } else {
-            &mut self.settled_hedge_ms
-        };
-        if !seen.insert(s.at_ms) || inv_leg == Decimal::ZERO {
-            return false;
-        }
-        let (low, high) = if let Some(witness) = s.witness {
-            witness.cash_bounds(inv_leg)
-        } else {
-            let exact = -inv_leg * s.oracle_price * s.rate;
-            (exact, exact)
-        };
-        let cash = low.to_f64().expect("decimal fits in f64");
-        self.funding_range_width_usd += high.to_f64().expect("decimal fits in f64") - cash;
-        let (realized_usd, leg_events, currency_out, basis_out) = if is_primary {
-            (
-                &mut self.primary_leg_realized_funding_usd,
-                &mut self.primary_settlement_events,
-                &mut self.primary_settlement_currency,
-                &mut self.primary_pricing_basis,
-            )
-        } else {
-            (
-                &mut self.hedge_leg_realized_funding_usd,
-                &mut self.hedge_settlement_events,
-                &mut self.hedge_settlement_currency,
-                &mut self.hedge_pricing_basis,
-            )
-        };
-        *realized_usd += cash;
-        *leg_events += 1;
-        self.settlement_events += 1;
-        if !s.settlement_currency.is_empty()
-            && !s.settlement_currency.eq_ignore_ascii_case("UNKNOWN")
-        {
-            *currency_out = s.settlement_currency.clone();
-        }
-        if !s.pricing_basis.is_empty() {
-            *basis_out = s.pricing_basis.clone();
-        }
-        true
+            .map_or((fallback_p, fallback_h), |&(_, _, p, h)| (p, h));
+        (primary + self.delayed_primary_delta_at(at_ms), hedge)
     }
 
     fn mark_authoritative_and_reconcile(&mut self, is_primary: bool, at_ms: u64) {
@@ -339,14 +292,14 @@ impl FundingTimelineTracker {
             if s.at_ms > 0 && s.at_ms <= now_ms {
                 self.mark_authoritative_and_reconcile(true, s.at_ms);
                 let (inv_p, _) = self.inv_at_settlement(s.at_ms, inv_primary, inv_hedge);
-                let _ = self.settle_leg_for_side(true, inv_p, s);
+                self.settle_primary(inv_p, s);
             }
         }
         for s in &leg_settlements[1] {
             if s.at_ms > 0 && s.at_ms <= now_ms {
                 self.mark_authoritative_and_reconcile(false, s.at_ms);
                 let (_, inv_h) = self.inv_at_settlement(s.at_ms, inv_primary, inv_hedge);
-                let _ = self.settle_leg_for_side(false, inv_h, s);
+                self.settle_leg_for_side(false, inv_h, s);
             }
         }
 
@@ -361,7 +314,7 @@ impl FundingTimelineTracker {
                 inv_p != Decimal::ZERO && !self.seen_authoritative_primary_ms.contains(&target_ms);
             let h_needs =
                 inv_h != Decimal::ZERO && !self.seen_authoritative_hedge_ms.contains(&target_ms);
-            if p_needs || h_needs {
+            if p_needs || h_needs || self.passive_funding.is_some() {
                 let p_bps = self
                     .last_primary_funding_bps
                     .or_else(|| {
@@ -382,8 +335,11 @@ impl FundingTimelineTracker {
                     p_needs.then(|| -inv_p.to_f64().unwrap_or(0.0) * pm * (p_bps / 10_000.0));
                 let h_est =
                     h_needs.then(|| -inv_h.to_f64().unwrap_or(0.0) * hm * (h_bps / 10_000.0));
-                self.unverified_slot_estimates
-                    .insert(target_ms, (p_est, h_est));
+                self.remember_primary_forecast(target_ms, inv_p, -pm * (p_bps / 10_000.0));
+                if p_needs || h_needs {
+                    self.unverified_slot_estimates
+                        .insert(target_ms, (p_est, h_est));
+                }
             }
         }
 

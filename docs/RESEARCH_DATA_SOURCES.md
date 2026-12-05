@@ -3196,13 +3196,17 @@ and the [Lighter public funding endpoint](https://apidocs.lighter.xyz/reference/
   admission check. A later venue rejection discards the scheduled cancel.
   In the fixed W34 NVDA replay, 3 of 5 accepted orders request cancellation
   before admission is observable. Both runs record zero maker fills.
-  Delayed passive fills whose venue and observation times straddle a
-  funding boundary leave the funding evidence incomplete until settlement
-  exposure can be reconstructed on the venue clock.
+  For delayed passive fills, the funding ledger reconstructs the primary
+  position at settlement from venue time. It books or revises the witnessed
+  cash bounds once both the fill and the settlement evidence are visible.
+  Missing witnesses or gaps in the settlement clock block strict evaluation.
 - Track 01 can replay a passive exit with explicit arrival latency, cancel
   latency and maker fee. The model uses BBO receipts, requires a strict
   trade-through and clips fills to residual inventory. The ordinary CLI
-  reproduces five frozen synthetic TakerOnly reports byte for byte.
+  reproduces five frozen synthetic TakerOnly reports byte for byte. The
+  passive arm attempts one maker exit per position and waits for the
+  existing fallback deadline if that order is rejected. A new independent
+  comparison must register that policy and its latency and fee assumptions.
 - All 17,235 verified W34 RH prints include `transaction_time_us`. Actual
   execution follows the block-open timestamp by a median 149.549 ms and a
   p99 of 732.050 ms. Historical performance with the optional execution
