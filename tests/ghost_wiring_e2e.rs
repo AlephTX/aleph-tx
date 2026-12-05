@@ -433,6 +433,7 @@ fn t2_base_cfg(window: ReplayWindowSpec) -> BasisReplayConfig {
         daily_loss_limit_pct: 0.10,
         primary_taker_fee_bps: 0.0,
         hedge_taker_fee_bps: 0.0,
+        primary_maker_fee_bps: None,
         tape_session_regime: SessionRegime::OffHours,
         use_dynamic_session_regime: false,
         execution_latency: ReplayExecutionLatencyConfig {
@@ -519,7 +520,7 @@ fn ghost_wiring_track02_depth_clip_carry_exit_hybrid_and_portfolio_allocator() {
             ..FundingCarryExitConfig::default()
         }),
         funding_periods_per_day: 24.0,
-        funding_period_ms: None,
+        ..Track02ExtensionsConfig::default()
     });
     let rep_off = run_same_kernel_basis_replay(&off_cfg, &frames).unwrap();
     let rep_on = run_same_kernel_basis_replay(&on_cfg, &frames).unwrap();
@@ -531,8 +532,6 @@ fn ghost_wiring_track02_depth_clip_carry_exit_hybrid_and_portfolio_allocator() {
     // 1b. Hourly carry unit regression: +0.25 bps/hr = +6.0 bps/day (> 5.0 Hold) and -0.20 bps/hr = -4.8 bps/day (<= -3.0 Flatten).
     let mut hr_cfg = on_cfg.clone();
     hr_cfg.track02_extensions = Some(Track02ExtensionsConfig {
-        l2_depth_clip: None,
-        hybrid_hedge: None,
         hybrid_max_passive_wait_ms: 200,
         funding_carry_exit: Some(FundingCarryExitConfig {
             min_carry_bps_per_day: 5.0,
@@ -541,8 +540,8 @@ fn ghost_wiring_track02_depth_clip_carry_exit_hybrid_and_portfolio_allocator() {
             max_hold_hours: 72.0,
             hold_until_convergence_complete: false,
         }),
-        funding_periods_per_day: 24.0,
         funding_period_ms: Some(3_600_000),
+        ..Track02ExtensionsConfig::default()
     });
     let fc_hr_pos = Some(FundingClockSample {
         next_settlement_ms: 10_000,
@@ -590,7 +589,7 @@ fn ghost_wiring_track02_depth_clip_carry_exit_hybrid_and_portfolio_allocator() {
         hybrid_max_passive_wait_ms: 200,
         funding_carry_exit: None,
         funding_periods_per_day: 24.0,
-        funding_period_ms: None,
+        ..Track02ExtensionsConfig::default()
     });
     let orphan_frames = vec![
         mk_f(

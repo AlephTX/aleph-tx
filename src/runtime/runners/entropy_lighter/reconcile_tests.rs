@@ -251,6 +251,18 @@ fn hl_resting_cancel_requires_verified_terminal_lookup_and_account_watermark() {
         .unwrap(),
         Some(d("0.5"))
     );
+    assert!(
+        verify_hl_resting_cancel_terminal_with_watermark(
+            &ident,
+            Some(43),
+            d("0.0"),
+            &mk("canceled", "1.5", 10_005),
+            &[],
+            &acct_state(10_005, "xyz:NVDA", "0.5"),
+            "xyz:NVDA",
+        )
+        .is_err()
+    );
 }
 
 #[test]

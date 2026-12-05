@@ -1,4 +1,5 @@
 use super::FlattenOutcome;
+use super::passive_entry::{PassiveEntryMonitor, passive_wait_budget_for_order};
 use super::reconcile::{
     LegDispatchError, TrackedReservation, handle_entropy_statuses, settle_dispatched_leg_outcome,
     tracked_meta,
@@ -59,20 +60,6 @@ pub(crate) struct LiveLegOrder<'a> {
     pub(crate) intent_kind: ExecutionIntentKind,
     pub(crate) time_in_force: OmsTimeInForce,
     pub(crate) now_ms: u64,
-}
-
-pub(crate) fn passive_wait_budget_for_order(
-    ctx: &LiveExecCtx<'_>,
-    order_req: &LiveLegOrder<'_>,
-) -> Option<std::time::Duration> {
-    (order_req.time_in_force == OmsTimeInForce::Alo).then(|| {
-        let wait_ms = ctx
-            .handles
-            .cfg
-            .track02_extensions
-            .map_or(0, |ext| ext.hybrid_max_passive_wait_ms);
-        std::time::Duration::from_millis(wait_ms)
-    })
 }
 
 pub(crate) fn portfolio_slot_id(cfg: &EntropyLighterConfig) -> String {
@@ -224,10 +211,15 @@ pub(crate) fn estimate_leg_fee_usd(
     cfg: &EntropyLighterConfig,
     leg: SequentialLeg,
     reduce_only: bool,
+    time_in_force: OmsTimeInForce,
     filled_qty: Decimal,
     avg_px: Decimal,
 ) -> f64 {
+    let maker = cfg
+        .entropy_maker_fee_bps
+        .filter(|_| time_in_force.is_post_only());
     let bps = match (leg, reduce_only) {
+        (SequentialLeg::Entropy, _) if let Some(m) = maker => m,
         (SequentialLeg::Entropy, false) => cfg.entropy_entry_fee_bps,
         (SequentialLeg::Entropy, true) => cfg.entropy_exit_fee_bps,
         (SequentialLeg::Lighter, false) => cfg.lighter_entry_fee_bps,
@@ -424,6 +416,14 @@ pub(crate) async fn execute_live_leg(
     ctx: &mut LiveExecCtx<'_>,
     order_req: &LiveLegOrder<'_>,
 ) -> Result<(Decimal, Decimal, Option<String>, String)> {
+    execute_live_leg_monitored(ctx, order_req, None).await
+}
+
+pub(crate) async fn execute_live_leg_monitored(
+    ctx: &mut LiveExecCtx<'_>,
+    order_req: &LiveLegOrder<'_>,
+    monitor: Option<PassiveEntryMonitor<'_>>,
+) -> Result<(Decimal, Decimal, Option<String>, String)> {
     let mut trace = LatencyTrace::new();
     let rel_clock = RelativeMonotonicClock::new(ctx.clock, ctx.started_mono_ns);
     let now_mono = ctx.clock.now_monotonic_ns();
@@ -485,7 +485,9 @@ pub(crate) async fn execute_live_leg(
     })?;
 
     trace.set_risk_admitted(ctx.clock.now_monotonic_ns());
-    let kind_label = if order_req.reduce_only {
+    let kind_label = if order_req.time_in_force.is_post_only() {
+        "sequential_alo"
+    } else if order_req.reduce_only {
         "reduce_only_ioc"
     } else {
         "sequential_ioc"
@@ -508,7 +510,7 @@ pub(crate) async fn execute_live_leg(
                     .hl_order
                     .context("missing pre-normalized Hyperliquid order")
                     .map_err(LegDispatchError::PreSubmit)?;
-                execute_entropy_leg(ctx, order_req, order, &mut trace).await
+                execute_entropy_leg(ctx, order_req, order, &mut trace, monitor).await
             }
             SequentialLeg::Lighter => {
                 execute_lighter_leg(
@@ -576,6 +578,7 @@ async fn execute_entropy_leg(
     order_req: &LiveLegOrder<'_>,
     order: PerpOrder,
     trace: &mut LatencyTrace,
+    monitor: Option<PassiveEntryMonitor<'_>>,
 ) -> std::result::Result<(Decimal, Decimal, Option<String>, String), LegDispatchError> {
     let prepared = async {
         let wire = OrderWire::new(
@@ -620,7 +623,7 @@ async fn execute_entropy_leg(
     ctx.engine
         .budget_mut()
         .record_success(SequentialLeg::Entropy);
-    handle_entropy_statuses(ctx, order_req, &order, before_pos, statuses).await
+    handle_entropy_statuses(ctx, order_req, &order, before_pos, statuses, monitor).await
 }
 
 async fn execute_lighter_leg(

@@ -111,6 +111,7 @@ fn base_cfg(window: ReplayWindowSpec) -> BasisReplayConfig {
         daily_loss_limit_pct: 0.05,
         primary_taker_fee_bps: 0.90,
         hedge_taker_fee_bps: 0.0,
+        primary_maker_fee_bps: None,
         tape_session_regime: SessionRegime::OffHours,
         use_dynamic_session_regime: true,
         execution_latency: ReplayExecutionLatencyConfig {
@@ -790,7 +791,7 @@ fn build_portfolio_parity_fixture(
             ..FundingCarryExitConfig::default()
         }),
         funding_periods_per_day: 24.0,
-        funding_period_ms: None,
+        ..Track02ExtensionsConfig::default()
     });
 
     let mut cfg_b = base_cfg(window);
@@ -1131,10 +1132,9 @@ fn same_kernel_portfolio_exercises_hybrid_hedge_l2_clip_and_carry_exit() {
             hard_max_clip_usd: 200.0,
         }),
         hybrid_hedge: Some(HybridHedgePlanner::default()),
-        hybrid_max_passive_wait_ms: 500,
         funding_carry_exit: Some(FundingCarryExitConfig::default()),
         funding_periods_per_day: 24.0,
-        funding_period_ms: None,
+        ..Track02ExtensionsConfig::default()
     });
     let manifest = PortfolioReplayManifest {
         entries: vec![PortfolioSymbolSpec {

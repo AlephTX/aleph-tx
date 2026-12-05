@@ -12,6 +12,7 @@ mod followup_fixes_tests;
 mod live;
 mod live_exec;
 mod owned_positions;
+mod passive_entry;
 #[cfg(test)]
 mod passive_shutdown_tests;
 mod preflight;

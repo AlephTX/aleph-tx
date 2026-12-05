@@ -1,4 +1,31 @@
 use super::*;
+
+pub(super) fn validate_passive_replay_config(cfg: &BasisReplayConfig) -> Result<()> {
+    ensure!(
+        cfg.primary_maker_fee_bps
+            .is_none_or(|f| f.is_finite() && f >= 0.0),
+        "primary_maker_fee_bps must be finite and >= 0"
+    );
+    ensure!(
+        cfg.track02_extensions.is_none_or(|e| e.valid_passive_entry(
+            cfg.execution_latency.execution_mode == ReplayExecutionMode::SequentialBounded
+                && cfg.execution_latency.sequential_first_leg == PairedLeg::Primary,
+            cfg.core.max_hold_ms,
+        )),
+        "passive Leg 1 requires same-kernel sequential mode, the primary venue first, a wait within max_hold_ms, and an optional finite edge floor only when active"
+    );
+    Ok(())
+}
+
+pub(super) fn require_legacy_compatible(cfg: &BasisReplayConfig) -> Result<()> {
+    ensure!(
+        cfg.track02_extensions
+            .is_none_or(|ext| ext.leg1_passive_wait_ms == 0),
+        "passive Leg 1 requires the same-kernel evaluator"
+    );
+    Ok(())
+}
+
 use crate::strategy::sequential_basis::SequentialLeg;
 
 pub(super) fn compute_visible_pair_edge_bps(

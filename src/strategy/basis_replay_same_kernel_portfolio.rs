@@ -32,6 +32,8 @@ pub struct PortfolioBasisReplayReport {
     pub total_portfolio_notional_blocked_entries: u64,
     pub total_toxicity_blocked_entries: u64,
     pub unhedged_terminal_residual_symbols: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_drain_verified: Option<bool>,
     pub portfolio_realized_pnl_usd: f64,
     pub portfolio_fees_usd: f64,
     pub portfolio_net_cash_usd: f64,
@@ -63,6 +65,20 @@ pub(super) type PortfolioAllocatorState = (
     EdgePerQuotaConfig,
     Vec<Option<(NormalizedLegBook, NormalizedLegBook)>>,
 );
+
+fn portfolio_terminal_drain_verified(symbols: &[PortfolioSymbolResult]) -> Option<bool> {
+    symbols
+        .iter()
+        .any(|s| s.report.terminal_drain_verified.is_some())
+        .then(|| {
+            symbols.iter().all(|s| {
+                s.report.terminal_drain_verified.unwrap_or_else(|| {
+                    s.report.terminal_inv_primary.abs() <= 1e-9
+                        && s.report.terminal_inv_hedge.abs() <= 1e-9
+                })
+            })
+        })
+}
 
 pub(super) struct PortfolioGateContext<'a> {
     pub(super) manifest: &'a PortfolioReplayManifest,
@@ -244,6 +260,7 @@ pub(super) fn finalize_portfolio_report(
         total_portfolio_notional_blocked_entries,
         total_toxicity_blocked_entries,
         unhedged_terminal_residual_symbols,
+        terminal_drain_verified: portfolio_terminal_drain_verified(&symbol_results),
         portfolio_realized_pnl_usd,
         portfolio_fees_usd,
         portfolio_net_cash_usd,
@@ -272,11 +289,15 @@ pub(super) fn finalize_portfolio_report(
 }
 
 impl<'a> same_kernel::SameKernelSession<'a> {
-    fn budget_for_leg(&self, leg: SequentialLeg) -> Option<&SharedBudgetHandle> {
+    pub(super) fn budget_for_leg(&self, leg: SequentialLeg) -> Option<&SharedBudgetHandle> {
         match leg {
             SequentialLeg::Entropy => self.primary_budget.as_ref(),
             SequentialLeg::Lighter => self.hedge_budget.as_ref(),
         }
+    }
+
+    pub(super) fn no_open_orders(&self) -> bool {
+        self.pending_orders.is_empty() && self.st.resting_leg1.is_empty()
     }
 
     pub(super) fn record_dispatch_budget(&self, leg: SequentialLeg, now_ms: u64) {
@@ -391,6 +412,7 @@ impl<'a> same_kernel::SameKernelSession<'a> {
                 total += q * px2;
             }
         }
+        total += self.resting_leg1_reserved_notional_usd();
         for pc in &self.pending_cancels {
             if !pc.was_entry {
                 continue;
@@ -428,18 +450,34 @@ impl<'a> same_kernel::SameKernelSession<'a> {
         if self.cfg.execution_latency.decision_interval_ms.is_some() {
             ensure!(
                 self.st.prev_ms == self.cfg.window.drain_end_ms
-                    && self.pending_orders.is_empty()
+                    && self.no_open_orders()
                     && self.pending_cancels.is_empty(),
                 "independent decision clock needs coverage through terminal drain and all pending arrivals/cancels"
             );
         }
         let port_blocked = self.st.portfolio_notional_blocked_entries;
-        let _ = self
+        let open_primary = self
             .entropy_gw
             .reconcile_open_orders(self.entropy_market_id)?;
-        let _ = self
+        let open_hedge = self
             .lighter_gw
             .reconcile_open_orders(self.lighter_market_id)?;
+        let requires_drain_proof = self.cfg.execution_latency.decision_interval_ms.is_some()
+            || self
+                .cfg
+                .track02_extensions
+                .is_some_and(|ext| ext.leg1_passive_wait_ms > 0);
+        let terminal_drain_verified = requires_drain_proof.then(|| {
+            self.cfg.window.eval_end_ms < self.cfg.window.drain_end_ms
+                && self.st.prev_ms == self.cfg.window.drain_end_ms
+                && self.no_open_orders()
+                && self.pending_cancels.is_empty()
+                && open_primary.open_orders.is_empty()
+                && open_hedge.open_orders.is_empty()
+                && *self.engine.state() == SequentialState::Idle
+                && self.inv_primary.abs() <= self.dust
+                && self.inv_hedge.abs() <= self.dust
+        });
         let rep = build_basis_replay_report(FinalizeReportInput {
             cfg: self.cfg,
             frame_count: self.st.frame_count,
@@ -476,6 +514,8 @@ impl<'a> same_kernel::SameKernelSession<'a> {
             orphan_unwind_pnl_usd: self.st.orphan_unwind_pnl_usd,
             orphan_max_hold_ms: self.st.orphan_max_hold_ms,
             cancel_in_flight_toxic_fills: self.st.cancel_in_flight_toxic_fills,
+            passive_leg1: self.st.passive_leg1.take(),
+            terminal_drain_verified,
             residual_reserve_blocked_entries: self.engine.counters.residual_reserve_blocked_entries,
             drain_flatten_fills: self.st.drain_flatten_fills,
             toxicity_blocked_entries: self.engine.counters.toxicity_blocked_entries,

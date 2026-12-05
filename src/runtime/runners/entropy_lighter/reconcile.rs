@@ -1,4 +1,7 @@
 use super::live_exec::{LiveExecCtx, LiveLegOrder};
+use super::passive_entry::{
+    PassiveEntryMonitor, passive_wait_budget_for_order, wait_for_resting_leg,
+};
 use super::reconcile_watermark::{
     lighter_order_avg_fill_price, verify_lighter_order_terminal_detail,
 };
@@ -15,7 +18,7 @@ use crate::execution::types::JournalNs;
 use crate::order_budget::looks_like_rate_limit_error;
 use crate::strategy::sequential_basis::SequentialLeg;
 use aleph_domain::Clock;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 
@@ -99,6 +102,10 @@ pub(crate) fn verify_hl_resting_cancel_terminal_with_watermark(
         hyperliquid::OrderLookup::Found(loc) => loc,
         hyperliquid::OrderLookup::Unknown => return Ok(None),
     };
+    ensure!(
+        resting_oid.is_none_or(|oid| located.order.oid == oid),
+        "Hyperliquid terminal lookup disagrees with the acknowledged order ID"
+    );
     let (at_ms, filled) = match crate::live_hedge::classify_lookup(identity, located)? {
         crate::live_hedge::LookupOutcome::Terminal { at_ms, filled } => (at_ms, filled),
         crate::live_hedge::LookupOutcome::Open { .. } => return Ok(None),
@@ -442,6 +449,7 @@ pub(crate) async fn handle_entropy_statuses(
     order: &PerpOrder,
     before_pos: Decimal,
     statuses: Vec<HlExecutionStatus>,
+    monitor: Option<PassiveEntryMonitor<'_>>,
 ) -> std::result::Result<(Decimal, Decimal, Option<String>, String), LegDispatchError> {
     let hl_err = |err: anyhow::Error, hl_oid: Option<u64>| LegDispatchError::Uncertain {
         err,
@@ -540,28 +548,21 @@ pub(crate) async fn handle_entropy_statuses(
                 sent_at_ms: order_req.now_ms,
             };
             let oid_str = order_id.to_string();
-            if let Some(budget) = super::live_exec::passive_wait_budget_for_order(ctx, order_req)
+            if let Some(budget) = passive_wait_budget_for_order(ctx, order_req)
                 && let Some((filled, verified_hl_ms)) =
-                    super::reconcile_watermark::wait_hl_resting_within_budget(
-                        ctx.handles,
-                        &identity,
-                        order_id,
-                        before_pos,
-                        budget,
-                    )
-                    .await
-                    .map_err(|e| hl_err(e, Some(order_id)))?
+                    wait_for_resting_leg(ctx, &identity, order_id, before_pos, budget, monitor)
+                        .await
+                        .map_err(|e| hl_err(e, Some(order_id)))?
             {
-                let alo_fill_px = (order_req.time_in_force == aleph_exec::OmsTimeInForce::Alo
-                    && filled > Decimal::ZERO)
-                    .then_some(order.limit_price);
+                // Order history and position prove quantity. The execution ledger can use
+                // the limit for an estimate without recording it as a venue fill price.
                 append_entropy_terminal(
                     ctx,
                     order_req.client_id,
                     Some(oid_str.clone()),
                     "resting_filled".to_owned(),
                     filled,
-                    alo_fill_px,
+                    None,
                 )
                 .map_err(|e| hl_err(e, Some(order_id)))?;
                 if verified_hl_ms > 0 {
@@ -577,7 +578,7 @@ pub(crate) async fn handle_entropy_statuses(
                 }
                 return Ok((
                     filled,
-                    alo_fill_px.unwrap_or(Decimal::ZERO),
+                    Decimal::ZERO,
                     Some(oid_str),
                     "resting_filled".to_owned(),
                 ));
@@ -597,16 +598,13 @@ pub(crate) async fn handle_entropy_statuses(
             )
             .await
             .map_err(|e| hl_err(e, Some(order_id)))?;
-            let alo_fill_px = (order_req.time_in_force == aleph_exec::OmsTimeInForce::Alo
-                && filled > Decimal::ZERO)
-                .then_some(order.limit_price);
             append_entropy_terminal(
                 ctx,
                 order_req.client_id,
                 Some(oid_str.clone()),
                 "resting_canceled".to_owned(),
                 filled,
-                alo_fill_px,
+                None,
             )
             .map_err(|e| hl_err(e, Some(order_id)))?;
             if verified_hl_ms > 0 {
@@ -622,7 +620,7 @@ pub(crate) async fn handle_entropy_statuses(
             }
             Ok((
                 filled,
-                alo_fill_px.unwrap_or(Decimal::ZERO),
+                Decimal::ZERO,
                 Some(oid_str),
                 "resting_canceled".to_owned(),
             ))

@@ -13,7 +13,7 @@ use crate::strategy::sequential_basis::{
     validate_entropy_market_preflight,
 };
 use aleph_domain::Clock;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
@@ -31,6 +31,15 @@ pub struct ShadowRunner {
     pub(crate) emitted_is_records: Vec<ImplementationShortfallRecord>,
 }
 
+fn validate_shadow_execution(cfg: &EntropyLighterConfig) -> Result<()> {
+    ensure!(
+        !cfg.track02_extensions
+            .is_some_and(|extensions| extensions.leg1_passive_wait_ms > 0),
+        "passive Leg 1 requires basis-portfolio-replay; the shadow runner has no resting-order model"
+    );
+    Ok(())
+}
+
 impl ShadowRunner {
     pub fn new(
         cfg: EntropyLighterConfig,
@@ -38,6 +47,7 @@ impl ShadowRunner {
         entropy_asset_id: u32,
         daily_loss_path: Option<PathBuf>,
     ) -> Result<Self> {
+        validate_shadow_execution(&cfg)?;
         let engine = SequentialBasisEngine::new(cfg.clone(), constraints, entropy_asset_id, 1)?;
         let daily_loss = DailyLossGuard::open(
             daily_loss_path,
@@ -70,6 +80,7 @@ impl ShadowRunner {
                 qty: uw_qty,
                 limit_price: uw_px,
                 reduce_only: uw_ro,
+                time_in_force: uw_tif,
                 ..
             } = follow
             else {
@@ -96,7 +107,7 @@ impl ShadowRunner {
             if fill_uw > Decimal::ZERO {
                 self.sim_fills += 1;
             }
-            let fee_uw = estimate_leg_fee_usd(&self.cfg, uw_leg, uw_ro, fill_uw, touch_uw);
+            let fee_uw = estimate_leg_fee_usd(&self.cfg, uw_leg, uw_ro, uw_tif, fill_uw, touch_uw);
             follow = self
                 .engine
                 .on_orphan_unwind_terminal(SequentialLegTerminalInput {
@@ -296,6 +307,7 @@ pub async fn run_shadow<C: Clock>(
     }
 
     let cfg = load_config(config_path)?;
+    validate_shadow_execution(&cfg)?;
     let (hl_net, lighter_domain) = parse_networks(&cfg.network)?;
     let hl_info = HyperliquidInfo::new(hl_net)?;
     let http = build_http_client()?;

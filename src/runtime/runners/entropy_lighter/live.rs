@@ -1,8 +1,9 @@
 use super::live_exec::{
     LiveExecCtx, LiveLegOrder, check_and_reserve_portfolio_entry, estimate_leg_fee_usd,
-    execute_live_leg, flat_tol_for_step, init_verified_portfolio_slot, portfolio_slot_id,
-    sync_portfolio_ledger,
+    execute_live_leg, execute_live_leg_monitored, flat_tol_for_step, init_verified_portfolio_slot,
+    portfolio_slot_id, sync_portfolio_ledger,
 };
+use super::passive_entry::PassiveEntryMonitor;
 use super::preflight::run_preflight_checks;
 use super::shutdown::{LiveLoopExit, finalize_live_shutdown};
 use super::venues::{
@@ -411,9 +412,9 @@ pub async fn run_canary_live(
                     qty,
                     limit_price,
                     reduce_only,
+                    time_in_force: tif,
                     ..
                 } => {
-                    let tif = aleph_exec::OmsTimeInForce::Ioc;
                     let is_orphan = false;
                     let mut blocked_by_portfolio_cap = false;
                     if !reduce_only
@@ -461,8 +462,9 @@ pub async fn run_canary_live(
                             time_in_force: tif,
                             now_ms: eval_now_ms,
                         };
+                        let monitor = PassiveEntryMonitor { shm_feed: &mut shm_feed, latch: &latch };
                         let (filled_qty, avg_px, oid_opt, status_lbl) =
-                            execute_live_leg(&mut exec_ctx, &req).await?;
+                            execute_live_leg_monitored(&mut exec_ctx, &req, Some(monitor)).await?;
 
                         let leg1_done_ms = clock.now_unix_ms();
                         let (post_e_book, post_l_book) = fetch_live_books(
@@ -480,7 +482,7 @@ pub async fn run_canary_live(
                             req.limit_price
                         };
                         let leg1_fee_usd =
-                            estimate_leg_fee_usd(&cfg, leg, reduce_only, filled_qty, leg1_fee_px);
+                            estimate_leg_fee_usd(&cfg, leg, reduce_only, tif, filled_qty, leg1_fee_px);
 
                         let leg1_mono_ns =
                             clock.now_monotonic_ns().0.saturating_sub(started_mono_ns);
@@ -546,7 +548,7 @@ pub async fn run_canary_live(
                                 req2.limit_price
                             };
                             let leg2_fee_usd =
-                                estimate_leg_fee_usd(&cfg, leg2, ro2, f2, leg2_fee_px);
+                                estimate_leg_fee_usd(&cfg, leg2, ro2, req2.time_in_force, f2, leg2_fee_px);
                             let leg2_mono_ns =
                                 clock.now_monotonic_ns().0.saturating_sub(started_mono_ns);
                             let mut follow_act =
@@ -614,7 +616,7 @@ pub async fn run_canary_live(
                                     uw_req.limit_price
                                 };
                                 let uw_fee = estimate_leg_fee_usd(
-                                    &cfg, uw_leg, uw_ro, uw_filled, uw_fee_px,
+                                    &cfg, uw_leg, uw_ro, uw_tif, uw_filled, uw_fee_px,
                                 );
                                 let uw_mono_ns =
                                     clock.now_monotonic_ns().0.saturating_sub(started_mono_ns);
@@ -680,7 +682,7 @@ pub async fn run_canary_live(
                     } else {
                         uw_req.limit_price
                     };
-                    let uw_fee = estimate_leg_fee_usd(&cfg, leg, reduce_only, uw_filled, uw_fee_px);
+                    let uw_fee = estimate_leg_fee_usd(&cfg, leg, reduce_only, time_in_force, uw_filled, uw_fee_px);
                     let uw_mono_ns = clock.now_monotonic_ns().0.saturating_sub(started_mono_ns);
                     let _ =
                         exec_ctx

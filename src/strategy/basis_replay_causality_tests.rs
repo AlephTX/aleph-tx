@@ -28,7 +28,7 @@ fn mk_frame(now_ms: u64, p_bid: &str, p_ask: &str, h_bid: &str, h_ask: &str) -> 
     }
 }
 
-fn base_same_kernel_cfg(start_ms: u64, end_ms: u64) -> BasisReplayConfig {
+pub(super) fn base_same_kernel_cfg(start_ms: u64, end_ms: u64) -> BasisReplayConfig {
     BasisReplayConfig {
         core: BasisCoreConfig {
             primary_venue_id: "entropy".into(),
@@ -79,6 +79,7 @@ fn base_same_kernel_cfg(start_ms: u64, end_ms: u64) -> BasisReplayConfig {
         daily_loss_limit_pct: 0.05,
         primary_taker_fee_bps: 0.0,
         hedge_taker_fee_bps: 0.0,
+        primary_maker_fee_bps: None,
         tape_session_regime: SessionRegime::UsRth,
         use_dynamic_session_regime: false,
         execution_latency: ReplayExecutionLatencyConfig {
@@ -554,7 +555,6 @@ fn track02_carry_timeout_independence_adverse_preconvergence_exit_and_hybrid_ioc
             tight_spread_bps: 3.0,
             min_passive_fraction_when_calm: 0.70,
         }),
-        hybrid_max_passive_wait_ms: 500,
         ..Track02ExtensionsConfig::default()
     });
     let rep_hyb = run_same_kernel_basis_replay(

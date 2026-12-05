@@ -49,6 +49,27 @@ impl SequentialBasisEngine {
             SequentialLeg::Entropy => (entropy_limit_px, lighter_limit_px),
             SequentialLeg::Lighter => (lighter_limit_px, entropy_limit_px),
         };
+        // Track 02 passive entry: rest Leg 1 as ALO at the same-side touch instead of crossing.
+        let time_in_force = if is_entry
+            && self
+                .config
+                .track02_extensions
+                .is_some_and(|e| e.leg1_passive_wait_ms > 0)
+        {
+            OmsTimeInForce::Alo
+        } else {
+            OmsTimeInForce::Ioc
+        };
+        let raw_leg1_px = if time_in_force.is_post_only() {
+            let b1 = Self::book_for(first_leg, entropy_book, lighter_book);
+            if first_leg_is_buy {
+                b1.bid_px
+            } else {
+                b1.ask_px
+            }
+        } else {
+            raw_leg1_px
+        };
         let leg1_px = match self.quantize_leg_limit_price(first_leg, raw_leg1_px, first_leg_is_buy)
         {
             Ok(p) => p,
@@ -259,7 +280,7 @@ impl SequentialBasisEngine {
                 venue_id: first_leg.venue_id(),
                 market_id: self.market_id_for(first_leg),
                 side: oms_side,
-                time_in_force: OmsTimeInForce::Ioc,
+                time_in_force,
                 reduce_only: is_exit,
                 price: leg1_px,
                 qty: q,
@@ -310,6 +331,7 @@ impl SequentialBasisEngine {
             decision_leg2_px,
             expected_edge_bps,
             dispatched_at_ms: now_ms,
+            time_in_force,
         });
 
         self.counters.leg1_dispatched += 1;
@@ -329,6 +351,7 @@ impl SequentialBasisEngine {
             is_entry,
             is_exit,
             reduce_only: is_exit,
+            time_in_force,
         }
     }
 

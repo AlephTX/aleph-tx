@@ -40,4 +40,13 @@ fn incomplete_decision_or_drain_coverage_fails_closed() {
     let err = run_same_kernel_basis_replay(&cfg, &[frame(1000), frame(1250)]).unwrap_err();
     assert!(err.to_string().contains("coverage through terminal drain"));
     assert!(run_continuous_basis_replay(&cfg, &[frame(1000)]).is_err());
+
+    let observed = [frame(1000), frame(1250), frame(1500), frame(1750)];
+    cfg.window.drain_end_ms = 1750;
+    let report = run_same_kernel_basis_replay(&cfg, &observed).unwrap();
+    assert_eq!(report.terminal_drain_verified, Some(true));
+
+    cfg.execution_latency.decision_interval_ms = None;
+    let frozen = run_same_kernel_basis_replay(&cfg, &observed).unwrap();
+    assert_eq!(frozen.terminal_drain_verified, None);
 }

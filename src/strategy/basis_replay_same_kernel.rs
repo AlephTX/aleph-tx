@@ -51,6 +51,7 @@ impl<'a> SameKernelSession<'a> {
         shared_hedge_budget: Option<SharedBudgetHandle>,
         sym_idx: usize,
     ) -> Result<Self> {
+        same_kernel_helpers::validate_passive_replay_config(cfg)?;
         let clock = VirtualClock::new(cfg.window.warmup_start_ms);
         let entropy_gw = SimVenueGateway::new(VenueId::HYPERLIQUID, clock.clone());
         let lighter_gw = SimVenueGateway::new(VenueId::LIGHTER_CORE, clock.clone());
@@ -205,6 +206,9 @@ impl<'a> SameKernelSession<'a> {
         frame: &BasisReplayFrame,
         order: SameKernelPendingOrder,
     ) -> Result<Option<SequentialAction>> {
+        if order.is_passive_leg1() {
+            return self.arrive_passive_leg1(frame, order);
+        }
         let now_ms = frame.now_ms;
         let (filled, avg_px, fee_usd, realized_usd, remaining_qty) = {
             let (paired, raw_book, step_size, fee_bps, leg_pos, leg_cost, gw, market_id) =
@@ -380,6 +384,7 @@ impl<'a> SameKernelSession<'a> {
                     limit_price,
                     is_entry,
                     reduce_only,
+                    time_in_force,
                     ..
                 } => SameKernelSubmitReq {
                     kind: SameKernelOrderKind::Leg1 { is_entry },
@@ -388,7 +393,7 @@ impl<'a> SameKernelSession<'a> {
                     is_buy,
                     qty,
                     limit_price,
-                    time_in_force: OmsTimeInForce::Ioc,
+                    time_in_force,
                     reduce_only,
                 },
                 SequentialAction::DispatchLeg2 {
@@ -600,6 +605,9 @@ impl<'a> SameKernelSession<'a> {
         }
 
         self.process_pending_cancels(frame)?;
+        for act in self.process_resting_leg1(frame)? {
+            self.handle_action(frame, act)?;
+        }
         if !self.pending_orders.is_empty() {
             let drained = std::mem::take(&mut self.pending_orders);
             let mut still = Vec::with_capacity(drained.len());
@@ -637,7 +645,7 @@ impl<'a> SameKernelSession<'a> {
         if decision_tick
             && in_drain
             && self.cfg.execution_latency.drain_flatten_positions
-            && self.pending_orders.is_empty()
+            && self.no_open_orders()
             && *self.engine.state() == SequentialState::Idle
             && (self.inv_primary.abs() > self.dust || self.inv_hedge.abs() > self.dust)
         {
@@ -662,7 +670,7 @@ impl<'a> SameKernelSession<'a> {
         }
 
         if decision_tick
-            && self.pending_orders.is_empty()
+            && self.no_open_orders()
             && let (Some(raw_vp), Some(raw_vh)) = (fed_p, fed_h)
         {
             let vis_p = self.vis_book(

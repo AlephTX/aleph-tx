@@ -3130,3 +3130,38 @@ and the [Lighter public funding endpoint](https://apidocs.lighter.xyz/reference/
 - Track 02 held the decision cadence at 250 ms and tested exact 10 and 310 ms primary arrivals on the first frozen W34 pair, Entropy NVDA / Lighter Core 110. The hedge arrival was 310 ms in both arms. The ten-hour replay retained all quote events and used 60 seconds on either side. The Lighter context stream uses NVDA as its market identifier, while its BBO uses 110. Source receipts, the earlier incomplete sparse-clock attempt and restored-context reports are in `.agent-state/research/t02_latency_review_20261204/w34/`. The native lower-resolution seven-window portfolio remains a separate experiment.
 - For all 840 primary market-hours, match the native DEX-prefixed instrument and signed settlement rate in Hyperliquid fundingHistory with public userFunding cash, size and venue timestamp. Intersect reporting-tolerance intervals from multiple public participants with duplicate and inconsistency rejection. The per-market roster covers 834 hours and every nonflat slot. The expanded roster covers 840. Core combines the previous 665 corroborated market-hours with 12 additional market/pool payment matches. Other Core market-hours remain unresolved. Across 3,360 modeled leg slots, the frozen positions just before the nominal hour match both post-frame probes (+1 and +249 ms). The historical attribution uses only modeled quantities. Of 840 paired activeAssetCtx oracle snapshots sampled within five seconds on both sides, 376 price intervals miss the payment-implied range and 464 overlap. These snapshots have local receipt times. Keep raw public participant records in the ignored research archive. The aggregate artifacts are `.agent-state/research/parallel_evidence_20261204/{source_manifest.json,expanded_proof_hashes.json,expanded_attribution.json,context_comparison.json,slot_order/verified_summary.json}`. See the [Hyperliquid funding specification](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding) and [Lighter market funding endpoint](https://apidocs.lighter.xyz/reference/fundings).
 - A second native Track 02 portfolio replay uses all 84 previously frozen forward-context tapes, verified byte-for-byte before adding settlement observations. Both arms use the same 12 pairs and shared risk limits as the frozen study. Primary cash ranges first appear on a frame at or after venue ledger time. Core public amounts first appear after a conservative 60-second verification delay. Actual availability of the later-collected REST receipts to a historical client is unknown. Across 14 portfolios every native conservative cash total matches an independent position-times-cash calculation to less than one millionth of a dollar. All windows finish flat with complete held-slot coverage. The two positive aggregate nets are historical development diagnostics. The strict Breaker rejects the candidate on latency degradation and a missing parameter neighborhood. The local source/clock contract is `.agent-state/research/parallel_evidence_20261204/native_cash_prereg.json`. Aggregate ledgers and verdicts are in `native_funded_summary.json` and `native_funded_breaker.json` beside it.
+
+## 2026-12-05 Tokyo exact arrival and passive entry registration
+
+- The W34 diagnostic independently rebuilds the frozen 12-pair Entropy and
+  trade.xyz versus Lighter Core universe from the original twelve RWA Parquet
+  files. It retains native BBO availability events and a 10 ms grid for exact
+  arrivals. Signals still run every 250 ms. Primary IOC delays are fixed at
+  10 and 310 ms with a common 310 ms hedge delay and no additional feed lag.
+  Both legs use forward context for forecasts and the separately verified public
+  settlement receipts at their modeled release times. The decision window is
+  ten hours with one minute of warm-up and a separate one-minute drain.
+  Six pairs have all 144,001 decision timestamps. Six pairs have gaps, so
+  both complete 12-pair runs fail closed. Of the 12 completed arm-by-pair
+  runs, ten prove terminal drain. Both trade.xyz AAPL arms reach zero leg
+  positions and no open orders but remain in orphan unwind at the cutoff.
+  Their terminal lifecycle proof remains false. Isolated per-pair
+  runs do not establish a shared-quota portfolio return. Source hashes,
+  tape hashes, coverage, and the original native outputs are in
+  `.agent-state/research/track02_exact_arrivals_20261205/`.
+- The same workspace contains the W44+ preregistration and launch scripts for
+  the IOC versus 500 ms primary ALO comparison. The study freezes both
+  structures, their baseline and stress timing assumptions, the settlement
+  criteria, and the 0.25 bp gross-notional cost test before seeing a new
+  window. Prospective tapes sample the last available native quote every
+  10 ms. The tape preflight verifies every timestamp so passive fills and
+  subsequent IOC arrivals share the same execution clock. The archival search found no eligible independent Tokyo recording.
+  The legacy December 3 crypto premium CSV does not cover the Track 02
+  universe. The existing W34 inputs are a clock diagnostic. They do not
+  qualify the prospective candidate. Lighter Core timings remain hypotheses
+  until measured against Core order lifecycle evidence.
+- A separate Tokyo HTTPS probe from 2026-12-04T18:19:42.846727+00:00 to 2026-12-04T18:20:09.467542+00:00
+  UTC recorded 50 warm NVDA book responses each from Entropy, trade.xyz
+  and Lighter Core. The receipt records monotonic response times, validity
+  and payload hashes. These public reads supply no signed order latency.
+  See `.agent-state/research/track02_exact_arrivals_20261205/tokyo_public_rtt.json`.

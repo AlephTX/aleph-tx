@@ -260,10 +260,10 @@ fn ntp_skew_ahead_of_hl_uses_venue_clock_for_unverified_fill_watermark() {
 }
 
 #[tokio::test]
-async fn alo_resting_fill_records_limit_price_and_fee_while_unknown_ioc_flags_unverified() {
+async fn resting_fill_hedges_verified_quantity_with_estimated_fee_and_unverified_price() {
     let mut cfg = basis_test_cfg();
     cfg.track02_extensions = Some(Track02ExtensionsConfig {
-        hybrid_max_passive_wait_ms: 50,
+        hybrid_max_passive_wait_ms: 500,
         ..Track02ExtensionsConfig::default()
     });
     let cloid = crate::execution::types::HyperliquidCloid::format(1, 9).to_string();
@@ -423,9 +423,16 @@ async fn alo_resting_fill_records_limit_price_and_fee_while_unknown_ioc_flags_un
         vec![HlExecutionStatus::Canceled, HlExecutionStatus::Canceled],
     ] {
         assert!(
-            handle_entropy_statuses(&mut ctx, &order_req, &perp_order, Decimal::ZERO, invalid)
-                .await
-                .is_err()
+            handle_entropy_statuses(
+                &mut ctx,
+                &order_req,
+                &perp_order,
+                Decimal::ZERO,
+                invalid,
+                None
+            )
+            .await
+            .is_err()
         );
     }
     let (alo_filled, alo_avg_px, alo_oid, alo_label) = handle_entropy_statuses(
@@ -434,14 +441,18 @@ async fn alo_resting_fill_records_limit_price_and_fee_while_unknown_ioc_flags_un
         &perp_order,
         Decimal::ZERO,
         vec![HlExecutionStatus::Resting { order_id: 9001 }],
+        None,
     )
     .await
     .unwrap();
     hl_srv.abort();
+    let last = std::fs::read_to_string(&jpath).unwrap();
+    let terminal: serde_json::Value = serde_json::from_str(last.lines().last().unwrap()).unwrap();
+    assert!(terminal["avg_price"].is_null());
     let _ = std::fs::remove_file(&jpath);
 
     assert_eq!(alo_filled, d("0.5"));
-    assert_eq!(alo_avg_px, d("100.0"));
+    assert_eq!(alo_avg_px, Decimal::ZERO);
     assert_eq!(alo_oid.as_deref(), Some("9001"));
     assert_eq!(alo_label, "resting_filled");
 
@@ -450,10 +461,17 @@ async fn alo_resting_fill_records_limit_price_and_fee_while_unknown_ioc_flags_un
     } else {
         order_req.limit_price
     };
-    let alo_fee = estimate_leg_fee_usd(&cfg, SequentialLeg::Entropy, false, alo_filled, alo_fee_px);
+    let alo_fee = estimate_leg_fee_usd(
+        &cfg,
+        SequentialLeg::Entropy,
+        false,
+        OmsTimeInForce::Alo,
+        alo_filled,
+        alo_fee_px,
+    );
     assert!(alo_fee > 0.0, "expected positive Alo fee, got {alo_fee}");
 
-    // Drive a paired Alo Leg 1 + known Leg 2 round and check PairedFilled (fill_price_unknown == false).
+    // A known quantity with an unobserved fill price still hedges.
     let daily_loss = DailyLossGuard::open(None, 0.05, 500.0, utc_day_now()).unwrap();
     let e_book = book(20_000, 20_000, "99.99", "100.00");
     let l_book = book(20_000, 20_000, "100.25", "100.26");
@@ -496,7 +514,14 @@ async fn alo_resting_fill_records_limit_price_and_fee_while_unknown_ioc_flags_un
         } => (client_id, qty, limit_price),
         other => panic!("expected DispatchLeg2, got {other:?}"),
     };
-    let l2_fee = estimate_leg_fee_usd(&cfg, SequentialLeg::Lighter, false, l2_qty, d("100.25"));
+    let l2_fee = estimate_leg_fee_usd(
+        &cfg,
+        SequentialLeg::Lighter,
+        false,
+        OmsTimeInForce::Ioc,
+        l2_qty,
+        d("100.25"),
+    );
     engine
         .on_leg2_terminal(SequentialLegTerminalInput {
             now_ms: 20_020,
@@ -513,8 +538,8 @@ async fn alo_resting_fill_records_limit_price_and_fee_while_unknown_ioc_flags_un
         })
         .unwrap();
     let rec_alo = engine.is_records().last().unwrap();
-    assert_eq!(rec_alo.outcome, ShortfallOutcome::PairedFilled);
-    assert!(!rec_alo.fill_price_unknown);
+    assert_eq!(rec_alo.outcome, ShortfallOutcome::PairedFillUnverified);
+    assert!(rec_alo.fill_price_unknown);
     assert!(rec_alo.explicit_fees_bps > 0.0);
     let output: serde_json::Value = serde_json::from_str(&rec_alo.to_log_json()).unwrap();
     assert_eq!(output["fee_source"], "configured_rate");
@@ -556,7 +581,14 @@ async fn alo_resting_fill_records_limit_price_and_fee_while_unknown_ioc_flags_un
     } else {
         lp1b
     };
-    let ioc_fee = estimate_leg_fee_usd(&cfg, SequentialLeg::Entropy, false, q1b, ioc_fee_px);
+    let ioc_fee = estimate_leg_fee_usd(
+        &cfg,
+        SequentialLeg::Entropy,
+        false,
+        OmsTimeInForce::Ioc,
+        q1b,
+        ioc_fee_px,
+    );
     assert!(
         ioc_fee > 0.0,
         "conservative fee fallback must stay non-zero"
@@ -580,7 +612,14 @@ async fn alo_resting_fill_records_limit_price_and_fee_while_unknown_ioc_flags_un
         SequentialAction::DispatchLeg2 { client_id, .. } => client_id,
         other => panic!("expected DispatchLeg2 #2, got {other:?}"),
     };
-    let l2b_fee = estimate_leg_fee_usd(&cfg, SequentialLeg::Lighter, false, q1b, l2_limit);
+    let l2b_fee = estimate_leg_fee_usd(
+        &cfg,
+        SequentialLeg::Lighter,
+        false,
+        OmsTimeInForce::Ioc,
+        q1b,
+        l2_limit,
+    );
     engine
         .on_leg2_terminal(SequentialLegTerminalInput {
             now_ms: 21_020,

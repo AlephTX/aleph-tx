@@ -296,50 +296,6 @@ pub(crate) async fn reconcile_lighter_order_with_budget(
     }
 }
 
-pub(crate) async fn wait_hl_resting_within_budget(
-    handles: &super::venues::LiveHandles,
-    identity: &crate::live_hedge::IocIdentity<'_>,
-    resting_oid: u64,
-    before_pos: Decimal,
-    budget: Duration,
-) -> Result<Option<(Decimal, u64)>> {
-    if budget.is_zero() {
-        return Ok(None);
-    }
-    let wait_started = Instant::now();
-    loop {
-        if let Ok((lookup, open_orders, dex_state)) = tokio::try_join!(
-            handles
-                .hl_info
-                .order_by_client_id(&handles.hl_account, identity.cloid),
-            handles
-                .hl_info
-                .open_orders_for_dex(&handles.hl_account, &handles.cfg.hl_dex),
-            handles
-                .hl_info
-                .account_state_for_dex(&handles.hl_account, &handles.cfg.hl_dex),
-        ) && let Some(confirmed) =
-            super::reconcile::verify_hl_resting_cancel_terminal_with_watermark(
-                identity,
-                Some(resting_oid),
-                before_pos,
-                &lookup,
-                &open_orders,
-                &dex_state,
-                &handles.hl_market.asset.name,
-            )?
-        {
-            return Ok(Some((confirmed, dex_state.time)));
-        }
-        let elapsed = wait_started.elapsed();
-        if elapsed >= budget {
-            return Ok(None);
-        }
-        let step = (budget - elapsed).min(Duration::from_millis(RECONCILE_BASE_MS));
-        tokio::time::sleep(step).await;
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RefreshDecision {
     Accept {

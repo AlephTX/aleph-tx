@@ -672,6 +672,9 @@ pub struct EntropyLighterConfig {
     pub entropy_exit_fee_bps: f64,
     pub lighter_entry_fee_bps: f64,
     pub lighter_exit_fee_bps: f64,
+    /// Entropy maker fee for resting ALO Leg 1 fills; `None` keeps the entry/exit taker rates.
+    #[serde(default)]
+    pub entropy_maker_fee_bps: Option<f64>,
     pub fee_rebate_bps: f64,
 
     #[serde(default = "default_entry_bp")]
@@ -782,6 +785,7 @@ impl Default for EntropyLighterConfig {
             entropy_exit_fee_bps: default_entropy_exit_fee_bps(),
             lighter_entry_fee_bps: 0.0,
             lighter_exit_fee_bps: 0.0,
+            entropy_maker_fee_bps: None,
             fee_rebate_bps: 0.0,
             entry_bp: default_entry_bp(),
             exit_bp: 0.0,
@@ -845,6 +849,14 @@ impl EntropyLighterConfig {
     #[inline]
     pub fn total_roundtrip_fee_bps(&self) -> f64 {
         self.entropy_entry_fee_bps
+            + self.entropy_exit_fee_bps
+            + self.lighter_entry_fee_bps
+            + self.lighter_exit_fee_bps
+    }
+
+    pub(crate) fn passive_leg1_roundtrip_fee_bps(&self) -> f64 {
+        self.entropy_maker_fee_bps
+            .unwrap_or(self.entropy_entry_fee_bps)
             + self.entropy_exit_fee_bps
             + self.lighter_entry_fee_bps
             + self.lighter_exit_fee_bps
@@ -969,6 +981,16 @@ impl EntropyLighterConfig {
                 && self.lighter_entry_fee_bps >= 0.0
                 && self.lighter_exit_fee_bps >= 0.0,
             "4-leg fee rates must be finite and >= 0"
+        );
+        ensure!(
+            self.entropy_maker_fee_bps
+                .is_none_or(|f| f.is_finite() && f >= 0.0),
+            "entropy_maker_fee_bps must be finite and >= 0"
+        );
+        ensure!(
+            self.track02_extensions.is_none_or(|e| e
+                .valid_passive_entry(self.first_leg == SequentialLeg::Entropy, self.max_hold_ms)),
+            "passive Leg 1 requires the primary venue first, a wait within max_hold_ms, and an optional finite edge floor only when active"
         );
         ensure!(
             self.fee_rebate_bps.is_finite() && self.fee_rebate_bps.abs() <= f64::EPSILON,
@@ -1782,6 +1804,8 @@ pub struct Leg1Pending {
     pub decision_leg2_px: Decimal,
     pub expected_edge_bps: f64,
     pub dispatched_at_ms: u64,
+    /// `Alo` only for Track 02 time-limited passive entries; `Ioc` otherwise.
+    pub time_in_force: OmsTimeInForce,
 }
 
 /// Active Leg 2 hedge dispatched strictly AFTER Leg 1 confirmed fill quantity.
@@ -1856,6 +1880,7 @@ pub enum SequentialAction {
         is_entry: bool,
         is_exit: bool,
         reduce_only: bool,
+        time_in_force: OmsTimeInForce,
     },
     DispatchLeg2 {
         intent_id: String,

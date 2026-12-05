@@ -386,6 +386,9 @@ pub struct BasisReplayConfig {
     pub daily_loss_limit_pct: f64,
     pub primary_taker_fee_bps: f64,
     pub hedge_taker_fee_bps: f64,
+    /// Primary maker fee for resting ALO fills; `None` falls back to `primary_taker_fee_bps`.
+    #[serde(default)]
+    pub primary_maker_fee_bps: Option<f64>,
     #[serde(default = "default_tape_session_regime")]
     pub tape_session_regime: SessionRegime,
     /// When true, `run_basis_tape_file` derives per-frame `SessionRegime` from `frame.now_ms`
@@ -421,7 +424,7 @@ impl BasisReplayConfig {
                 && self.hedge_taker_fee_bps >= 0.0,
             "taker fees must be finite and >= 0"
         );
-        Ok(())
+        same_kernel_helpers::validate_passive_replay_config(self)
     }
 }
 
@@ -476,6 +479,10 @@ pub struct BasisReplayReport {
     pub orphan_max_hold_ms: u64,
     #[serde(default)]
     pub cancel_in_flight_toxic_fills: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passive_leg1: Option<same_kernel_passive::PassiveLeg1Attribution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_drain_verified: Option<bool>,
     #[serde(default)]
     pub residual_reserve_blocked_entries: u64,
     #[serde(default)]
@@ -3085,6 +3092,7 @@ impl<'a> ReplaySession<'a> {
         sym_idx: usize,
     ) -> Result<Self> {
         cfg.validate()?;
+        same_kernel_helpers::require_legacy_compatible(cfg)?;
         ensure!(
             cfg.execution_latency.decision_interval_ms.is_none(),
             "an independent decision clock requires the same-kernel evaluator"
@@ -3677,6 +3685,8 @@ impl<'a> ReplaySession<'a> {
             orphan_unwind_pnl_usd: self.runner.orphan_unwind_pnl_usd,
             orphan_max_hold_ms: self.runner.orphan_max_hold_ms,
             cancel_in_flight_toxic_fills: self.runner.cancel_in_flight_toxic_fills,
+            passive_leg1: None,
+            terminal_drain_verified: None,
             residual_reserve_blocked_entries: self.runner.residual_reserve_blocked_entries,
             drain_flatten_fills: self.runner.drain_flatten_fills,
             toxicity_blocked_entries: self.runner.engine.counters.toxicity_blocked_entries,
@@ -3732,6 +3742,8 @@ struct FinalizeReportInput<'a> {
     orphan_unwind_pnl_usd: f64,
     orphan_max_hold_ms: u64,
     cancel_in_flight_toxic_fills: u64,
+    passive_leg1: Option<same_kernel_passive::PassiveLeg1Attribution>,
+    terminal_drain_verified: Option<bool>,
     residual_reserve_blocked_entries: u64,
     drain_flatten_fills: u64,
     toxicity_blocked_entries: u64,
@@ -3852,6 +3864,8 @@ fn build_basis_replay_report(inp: FinalizeReportInput<'_>) -> Result<BasisReplay
         orphan_unwind_pnl_usd: inp.orphan_unwind_pnl_usd,
         orphan_max_hold_ms: inp.orphan_max_hold_ms,
         cancel_in_flight_toxic_fills: inp.cancel_in_flight_toxic_fills,
+        passive_leg1: inp.passive_leg1,
+        terminal_drain_verified: inp.terminal_drain_verified,
         residual_reserve_blocked_entries: inp.residual_reserve_blocked_entries,
         drain_flatten_fills: inp.drain_flatten_fills,
         terminal_avg_cost_primary: inp.primary_cost.to_f64().unwrap_or(0.0),
@@ -4876,6 +4890,7 @@ pub fn run_basis_benchmark() -> Result<BasisBenchmarkReport> {
         daily_loss_limit_pct: 0.05,
         primary_taker_fee_bps: 2.0,
         hedge_taker_fee_bps: 2.0,
+        primary_maker_fee_bps: None,
         tape_session_regime: default_tape_session_regime(),
         use_dynamic_session_regime: false,
         execution_latency: Default::default(),
@@ -4889,6 +4904,7 @@ pub fn run_basis_benchmark() -> Result<BasisBenchmarkReport> {
         daily_loss_limit_pct: 0.05,
         primary_taker_fee_bps: 2.0,
         hedge_taker_fee_bps: 2.0,
+        primary_maker_fee_bps: None,
         tape_session_regime: default_tape_session_regime(),
         use_dynamic_session_regime: false,
         execution_latency: Default::default(),
@@ -4964,6 +4980,7 @@ fn build_sequential_config_for_parity(
         entropy_exit_fee_bps: eff.primary_exit_fee_bps,
         lighter_entry_fee_bps: eff.hedge_entry_fee_bps,
         lighter_exit_fee_bps: eff.hedge_exit_fee_bps,
+        entropy_maker_fee_bps: cfg.primary_maker_fee_bps,
         fee_rebate_bps: eff.fee_rebate_bps,
         entry_bp: cfg.core.entry_bp,
         exit_bp: cfg.core.exit_bp,
@@ -5197,6 +5214,8 @@ struct SameKernelStats {
     cancel_in_flight_toxic_fills: u64,
     drain_flatten_fills: u64,
     needs_reconcile: bool,
+    resting_leg1: Vec<same_kernel_passive::RestingLeg1>,
+    passive_leg1: Option<same_kernel_passive::PassiveLeg1Attribution>,
 }
 
 #[path = "basis_replay_decision_clock.rs"]
@@ -5205,9 +5224,12 @@ mod decision_clock;
 mod same_kernel;
 #[path = "basis_replay_same_kernel_helpers.rs"]
 mod same_kernel_helpers;
+#[path = "basis_replay_same_kernel_passive.rs"]
+mod same_kernel_passive;
 #[path = "basis_replay_same_kernel_portfolio.rs"]
 mod same_kernel_portfolio;
 pub use same_kernel::run_same_kernel_basis_replay;
+pub use same_kernel_passive::PassiveLeg1Attribution;
 pub use same_kernel_portfolio::run_same_kernel_portfolio_basis_replay;
 
 /// Read `ALEPH_MCUM_TRIALS` from the process environment when set to a valid `u64`.
@@ -5440,6 +5462,7 @@ fn parity_base_config(start_ms: u64, end_ms: u64) -> BasisReplayConfig {
         daily_loss_limit_pct: 0.05,
         primary_taker_fee_bps: 0.90,
         hedge_taker_fee_bps: 0.0,
+        primary_maker_fee_bps: None,
         tape_session_regime: SessionRegime::OffHours,
         use_dynamic_session_regime: true,
         execution_latency: ReplayExecutionLatencyConfig {
@@ -5640,6 +5663,7 @@ mod tests {
             daily_loss_limit_pct: 0.05,
             primary_taker_fee_bps: 2.0,
             hedge_taker_fee_bps: 2.0,
+            primary_maker_fee_bps: None,
             tape_session_regime: SessionRegime::OffHours,
             use_dynamic_session_regime: false,
             execution_latency: Default::default(),
@@ -5732,6 +5756,7 @@ mod tests {
             daily_loss_limit_pct: 0.05,
             primary_taker_fee_bps: 2.0,
             hedge_taker_fee_bps: 2.0,
+            primary_maker_fee_bps: None,
             tape_session_regime: SessionRegime::OffHours,
             use_dynamic_session_regime: false,
             execution_latency: Default::default(),
@@ -6029,6 +6054,7 @@ mod tests {
             daily_loss_limit_pct: 0.05,
             primary_taker_fee_bps: 0.0,
             hedge_taker_fee_bps: 0.0,
+            primary_maker_fee_bps: None,
             tape_session_regime: SessionRegime::OffHours,
             use_dynamic_session_regime: false,
             execution_latency: Default::default(),
@@ -6152,6 +6178,7 @@ mod tests {
             daily_loss_limit_pct: 0.05,
             primary_taker_fee_bps: 0.0,
             hedge_taker_fee_bps: 0.0,
+            primary_maker_fee_bps: None,
             tape_session_regime: SessionRegime::OffHours,
             use_dynamic_session_regime: false,
             execution_latency: ReplayExecutionLatencyConfig::default(),

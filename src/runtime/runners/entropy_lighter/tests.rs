@@ -268,10 +268,37 @@ fn estimate_leg_fee_usd_matches_entry_exit_config() {
         ..Default::default()
     };
 
-    let e_entry = estimate_leg_fee_usd(&cfg, SequentialLeg::Entropy, false, d("10"), d("100"));
-    let e_exit = estimate_leg_fee_usd(&cfg, SequentialLeg::Entropy, true, d("10"), d("100"));
-    let l_entry = estimate_leg_fee_usd(&cfg, SequentialLeg::Lighter, false, d("10"), d("100"));
-    let l_exit = estimate_leg_fee_usd(&cfg, SequentialLeg::Lighter, true, d("10"), d("100"));
+    use aleph_exec::OmsTimeInForce::{Alo, Ioc};
+    let fee = |leg, ro, tif| estimate_leg_fee_usd(&cfg, leg, ro, tif, d("10"), d("100"));
+    let (e_entry, e_exit) = (
+        fee(SequentialLeg::Entropy, false, Ioc),
+        fee(SequentialLeg::Entropy, true, Ioc),
+    );
+    let (l_entry, l_exit) = (
+        fee(SequentialLeg::Lighter, false, Ioc),
+        fee(SequentialLeg::Lighter, true, Ioc),
+    );
+    let maker_cfg = EntropyLighterConfig {
+        entropy_maker_fee_bps: Some(0.30),
+        ..cfg.clone()
+    };
+    let alo = estimate_leg_fee_usd(
+        &maker_cfg,
+        SequentialLeg::Entropy,
+        false,
+        Alo,
+        d("10"),
+        d("100"),
+    );
+    assert!(
+        (alo - 0.03).abs() < 1e-12,
+        "ALO entry must use the maker fee, got {alo}"
+    );
+    assert_eq!(
+        fee(SequentialLeg::Entropy, false, Alo),
+        e_entry,
+        "no maker fee falls back to taker"
+    );
 
     assert!((e_entry - 0.09).abs() < 1e-12);
     assert!((e_exit - 0.03).abs() < 1e-12);
