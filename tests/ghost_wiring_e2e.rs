@@ -77,6 +77,7 @@ fn t1_base_cfg(quant_alpha: Option<QuantAlphaV2Config>) -> Track01ShadowConfig {
                 clip_usd: 400.0,
                 max_l1_depth_fraction: 0.50,
                 taker_fee_bps: 1.0,
+                passive_exit: None,
                 strategy: strat,
             },
             Track01ArmShadowConfig {
@@ -88,6 +89,7 @@ fn t1_base_cfg(quant_alpha: Option<QuantAlphaV2Config>) -> Track01ShadowConfig {
                 clip_usd: 400.0,
                 max_l1_depth_fraction: 0.50,
                 taker_fee_bps: 1.0,
+                passive_exit: None,
                 strategy: strat,
             },
         ],
@@ -100,7 +102,6 @@ fn t1_base_cfg(quant_alpha: Option<QuantAlphaV2Config>) -> Track01ShadowConfig {
 fn ghost_wiring_track01_alpha_blocks_toxicity_low_vol_z_and_sector_common_moves() {
     let t0 = 1_795_564_800_000_u64;
     let day = utc_day_from_ms(t0);
-
     // 1. Toxicity blocking in Track01ShadowSession vs OFF baseline.
     let tox_cfg = QuantAlphaV2Config {
         toxicity: Some(MonotonicToxicityConfig {

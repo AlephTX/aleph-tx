@@ -241,11 +241,36 @@ pub enum ReplayEvent {
         is_buy_aggressor: bool,
         #[serde(default)]
         recv_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        venue_clock: Option<Track03PrintVenueClock>,
         #[serde(default)]
         utc_day: Option<i32>,
         #[serde(default)]
         exchange_id: Option<u8>,
     },
+}
+
+/// Venue execution time and a separately evidenced projection onto the collector clock.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Track03PrintVenueClock {
+    source_ms: u64,
+    collector_minus_venue_ms: i64,
+}
+
+impl Track03PrintVenueClock {
+    fn aligned_ms(self, recv_ms: Option<u64>, now_ms: u64) -> Result<u64> {
+        let recv_ms = recv_ms.context("venue_clock requires an explicit print recv_ms")?;
+        let aligned_ms = self
+            .source_ms
+            .checked_add_signed(self.collector_minus_venue_ms)
+            .context("venue_clock timestamp projection overflowed")?;
+        ensure!(
+            self.source_ms > 0 && aligned_ms > 0 && aligned_ms <= recv_ms && recv_ms <= now_ms,
+            "expected positive venue source and 0 < aligned venue time <= recv_ms <= now_ms"
+        );
+        Ok(aligned_ms)
+    }
 }
 
 impl ReplayEvent {

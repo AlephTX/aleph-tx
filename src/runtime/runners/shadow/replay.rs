@@ -30,6 +30,16 @@ fn parse_replay_events(reader: impl BufRead) -> Result<Vec<ReplayEvent>> {
         let ev: ReplayEvent = serde_json::from_str(trimmed)
             .with_context(|| format!("parse event at line {line_number}"))?;
         let now_ms = ev.dispatch_ms();
+        if let ReplayEvent::Track3Print {
+            recv_ms,
+            venue_clock: Some(clock),
+            ..
+        } = &ev
+        {
+            clock
+                .aligned_ms(*recv_ms, now_ms)
+                .with_context(|| format!("invalid track3_print clock at line {line_number}"))?;
+        }
         if previous_dispatch.is_some_and(|previous| now_ms < previous) {
             bail!("replay dispatch time regressed at line {line_number}");
         }
@@ -271,6 +281,7 @@ fn dispatch_track03_event(session: &mut Track03ShadowSession, ev: ReplayEvent) -
             size,
             is_buy_aggressor,
             recv_ms,
+            venue_clock,
             utc_day,
             exchange_id,
         } => {
@@ -297,7 +308,7 @@ fn dispatch_track03_event(session: &mut Track03ShadowSession, ev: ReplayEvent) -
             };
             if route_target {
                 let day = utc_day.unwrap_or_else(|| utc_day_from_ms(now_ms));
-                let _ = session.on_trade_print(Track03TradePrintInput {
+                let input = Track03TradePrintInput {
                     symbol_id,
                     now_ms,
                     price,
@@ -305,7 +316,13 @@ fn dispatch_track03_event(session: &mut Track03ShadowSession, ev: ReplayEvent) -
                     is_buy_aggressor,
                     recv_ms: recv_ms.unwrap_or(now_ms),
                     utc_day: day,
-                })?;
+                };
+                if let Some(clock) = venue_clock {
+                    session
+                        .on_trade_print_at_venue_time(input, clock.aligned_ms(recv_ms, now_ms)?)?;
+                } else {
+                    session.on_trade_print(input)?;
+                }
             }
         }
         _ => {
@@ -327,6 +344,10 @@ fn replay_track03(
     }
     Ok(ShadowOutput::Track03(session.report()))
 }
+
+#[cfg(test)]
+#[path = "replay_track03_clock_tests.rs"]
+mod track03_clock_tests;
 
 #[cfg(test)]
 mod tests {
@@ -456,6 +477,7 @@ mod tests {
             size: 5.0,
             is_buy_aggressor: false,
             recv_ms: Some(1_120),
+            venue_clock: None,
             utc_day: Some(20_500),
             exchange_id: Some(99),
         }])
@@ -471,6 +493,7 @@ mod tests {
             size: 5.0,
             is_buy_aggressor: false,
             recv_ms: Some(1_120),
+            venue_clock: None,
             utc_day: Some(20_500),
             exchange_id: Some(1),
         }])
@@ -485,6 +508,7 @@ mod tests {
             size: 1.0,
             is_buy_aggressor: false,
             recv_ms: Some(500),
+            venue_clock: None,
             utc_day: Some(20_500),
             exchange_id: Some(7),
         }])
@@ -499,6 +523,7 @@ mod tests {
             size: 1.0,
             is_buy_aggressor: false,
             recv_ms: Some(1_120),
+            venue_clock: None,
             utc_day: Some(20_500),
             exchange_id: Some(7),
         }])

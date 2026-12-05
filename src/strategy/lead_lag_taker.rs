@@ -369,6 +369,10 @@ impl LeadLagTaker {
         self.position.is_some_and(|p| p.exit_triggered)
     }
 
+    pub(super) fn exit_due_ms(&self) -> Option<u64> {
+        self.position.map(|p| p.exit_due_ms)
+    }
+
     /// Clear `self.position` ONLY if no exit has been triggered yet (e.g. rejected/skipped entry).
     /// Returns `false` and retains `self.position` once an exit is in flight (`exit_triggered = true`),
     /// enforcing authoritative terminal confirmation via [`Self::notify_exit_filled`].
@@ -380,8 +384,7 @@ impl LeadLagTaker {
         true
     }
 
-    /// Close the open position cleanly when the execution layer confirms the `reduce_only`
-    /// passive exit order filled before `exit_due_ms`.
+    /// Clear the strategy position when its `reduce_only` passive exit fills the remainder.
     pub fn notify_passive_exit_filled(&mut self) {
         self.position = None;
     }

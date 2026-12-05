@@ -1,4 +1,36 @@
 use super::*;
+use crate::strategy::lead_lag_taker::LeadLagExitMode;
+
+/// Target-venue execution assumptions for a passive Track 01 shadow exit.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Track01PassiveExitConfig {
+    /// Time from shadow order request to modeled venue admission.
+    pub maker_delay_ms: u64,
+    /// Time from shadow cancel request to modeled venue effectiveness.
+    pub cancel_delay_ms: u64,
+    /// Fee on maker-filled notional in basis points. A negative value is a rebate.
+    pub maker_fee_bps: f64,
+}
+
+/// Passive exit execution diagnostics for one arm.
+///
+/// Receipt-clock BBO replay approximates arrival and requires a subsequent strict
+/// trade-through. A fresh quote first observed after cancel effectiveness cannot
+/// backfill an exit. Venue event ordering and queue position are unavailable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct Track01PassiveExitReport {
+    /// Model identifier for the timing and fill evidence used in this report.
+    pub fill_model: &'static str,
+    pub requests: u64,
+    pub admitted: u64,
+    pub rejected_marketable: u64,
+    pub cancels: u64,
+    pub fill_events: u64,
+    pub cancel_in_flight_fill_events: u64,
+    pub maker_filled_notional_usd: f64,
+    pub maker_fees_usd: f64,
+}
 
 impl Track01ShadowConfig {
     /// Validate capital, loss limits, allowlist membership, unique symbol IDs, and arm strategies.
@@ -79,6 +111,17 @@ impl Track01ShadowConfig {
                 "arm '{}' taker_fee_bps must be finite and >= 0",
                 arm.symbol
             );
+            if matches!(
+                arm.strategy.exit_mode,
+                LeadLagExitMode::PassiveTouchThenTaker { .. }
+            ) {
+                ensure!(
+                    arm.passive_exit
+                        .is_some_and(|passive| passive.maker_fee_bps.is_finite()),
+                    "arm '{}' passive exit requires explicit maker/cancel delays and a finite maker fee",
+                    arm.symbol
+                );
+            }
             arm.strategy.validate()?;
         }
         Ok(())
@@ -177,6 +220,28 @@ pub(super) struct PendingTrack01Exit {
     pub(super) arrive_at_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PassiveExitOrder {
+    limit_price: f64,
+    arrives_at_ms: u64,
+    last_recv_ms: Option<u64>,
+    cancel_effective_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+enum PassiveExitState {
+    #[default]
+    Unquoted,
+    Working(PassiveExitOrder),
+    Done,
+}
+
+#[derive(Default)]
+pub(super) struct Track01PassiveExit {
+    state: PassiveExitState,
+    report: Track01PassiveExitReport,
+}
+
 impl Track01ArmRuntime {
     pub fn open_mtm_usd(&self) -> f64 {
         let (Some(pos), Some(touch)) = (self.open_pos, self.last_tgt_touch) else {
@@ -200,6 +265,7 @@ impl Track01ArmRuntime {
         self.total_fees_usd += entry_fee;
         self.traded_notional_usd += notional;
         self.engine.update_entry_tgt_mid(tgt_touch.mid());
+        self.passive_exit.state = PassiveExitState::Unquoted;
         self.open_pos = Some(OpenShadowPos {
             side,
             qty,
@@ -301,13 +367,164 @@ impl Track01ArmRuntime {
         }
     }
 
+    pub(super) fn has_pending_exit(&self) -> bool {
+        self.pending_exit.is_some()
+            || matches!(self.passive_exit.state, PassiveExitState::Working(_))
+    }
+
+    pub(super) fn passive_exit_report(&self) -> Option<Track01PassiveExitReport> {
+        matches!(
+            self.cfg.strategy.exit_mode,
+            LeadLagExitMode::PassiveTouchThenTaker { .. }
+        )
+        .then_some(Track01PassiveExitReport {
+            fill_model: "receipt_clock_bbo_trade_through",
+            ..self.passive_exit.report
+        })
+    }
+
+    pub(super) fn quote_passive_exit(
+        &mut self,
+        now_ms: u64,
+        side: LeadLagSide,
+        touch: LeadLagTouch,
+        target_obs: FeedObservation,
+    ) {
+        let Some(config) = self.cfg.passive_exit else {
+            return;
+        };
+        if target_obs != FeedObservation::Fresh
+            || !matches!(self.passive_exit.state, PassiveExitState::Unquoted)
+            || self.open_pos.is_none_or(|pos| pos.side != side)
+        {
+            return;
+        }
+        // A fresh receipt at dispatch supplies the admission book for a zero-delay order.
+        let last_recv_ms =
+            (config.maker_delay_ms == 0 && touch.recv_ms == now_ms).then_some(now_ms);
+        self.passive_exit.state = PassiveExitState::Working(PassiveExitOrder {
+            limit_price: match side {
+                LeadLagSide::Long => touch.ask,
+                LeadLagSide::Short => touch.bid,
+            },
+            arrives_at_ms: now_ms.saturating_add(config.maker_delay_ms),
+            last_recv_ms,
+            cancel_effective_ms: None,
+        });
+        self.passive_exit.report.requests += 1;
+        self.passive_exit.report.admitted += u64::from(last_recv_ms.is_some());
+    }
+
+    fn cancel_passive_exit(&mut self, now_ms: u64, cancel_delay_ms: u64) {
+        let PassiveExitState::Working(order) = &mut self.passive_exit.state else {
+            return;
+        };
+        if order.cancel_effective_ms.is_none() {
+            order.cancel_effective_ms = Some(now_ms.saturating_add(cancel_delay_ms));
+            self.passive_exit.report.cancels += u64::from(order.last_recv_ms.is_some());
+        }
+        if order
+            .cancel_effective_ms
+            .is_some_and(|effective_ms| now_ms >= effective_ms)
+        {
+            self.passive_exit.state = PassiveExitState::Done;
+        }
+    }
+
+    pub(super) fn settle_passive_exit(
+        &mut self,
+        now_ms: u64,
+        touch: LeadLagTouch,
+        target_obs: FeedObservation,
+        bid_sz: f64,
+        ask_sz: f64,
+        draining: bool,
+    ) {
+        let Some(config) = self.cfg.passive_exit else {
+            return;
+        };
+        if draining
+            || self
+                .engine
+                .exit_due_ms()
+                .is_some_and(|due_ms| now_ms >= due_ms)
+        {
+            self.cancel_passive_exit(now_ms, config.cancel_delay_ms);
+        }
+        let PassiveExitState::Working(mut order) = self.passive_exit.state else {
+            return;
+        };
+        if order
+            .cancel_effective_ms
+            .is_some_and(|effective_ms| now_ms >= effective_ms)
+        {
+            self.passive_exit.state = PassiveExitState::Done;
+            return;
+        }
+        let Some(pos) = self.open_pos else {
+            self.passive_exit.state = PassiveExitState::Done;
+            return;
+        };
+        if target_obs != FeedObservation::Fresh
+            || touch.recv_ms < order.arrives_at_ms
+            || order.last_recv_ms.is_some_and(|last| touch.recv_ms <= last)
+        {
+            return;
+        }
+        let (opposite_price, buy_exit) = match pos.side {
+            LeadLagSide::Long => (touch.bid, false),
+            LeadLagSide::Short => (touch.ask, true),
+        };
+        let through_price = pos.side.sign() * (opposite_price - order.limit_price);
+        let awaiting_admission = order.last_recv_ms.is_none();
+        order.last_recv_ms = Some(touch.recv_ms);
+        self.passive_exit.state = PassiveExitState::Working(order);
+        if awaiting_admission {
+            if through_price >= 0.0 {
+                self.passive_exit.state = PassiveExitState::Done;
+                self.passive_exit.report.rejected_marketable += 1;
+            } else {
+                self.passive_exit.report.admitted += 1;
+                self.passive_exit.report.cancels += u64::from(order.cancel_effective_ms.is_some());
+            }
+            return;
+        }
+        if through_price <= 0.0 {
+            return;
+        }
+        // One fresh, strictly through BBO can consume opposing displayed depth once.
+        let available_qty = self.book_consumption.available_qty(
+            touch,
+            bid_sz,
+            ask_sz,
+            buy_exit,
+            self.cfg.max_l1_depth_fraction,
+        );
+        let fill_qty = available_qty.min(pos.qty);
+        if fill_qty <= 1e-12 {
+            return;
+        }
+        self.book_consumption
+            .consume(touch, bid_sz, ask_sz, buy_exit, fill_qty);
+        let notional = fill_qty * order.limit_price;
+        self.passive_exit.report.fill_events += 1;
+        self.passive_exit.report.cancel_in_flight_fill_events +=
+            u64::from(order.cancel_effective_ms.is_some());
+        self.passive_exit.report.maker_filled_notional_usd += notional;
+        self.passive_exit.report.maker_fees_usd += notional * config.maker_fee_bps * 1e-4;
+        if self.book_exit(fill_qty, order.limit_price, config.maker_fee_bps) {
+            self.passive_exit.state = PassiveExitState::Done;
+            self.engine.notify_passive_exit_filled();
+        }
+    }
+
     fn exit_with_l1_cap(
         &mut self,
         tgt_touch: LeadLagTouch,
         tgt_bid_sz: f64,
         tgt_ask_sz: f64,
     ) -> bool {
-        let Some(mut pos) = self.open_pos.take() else {
+        let Some(pos) = self.open_pos else {
             return true;
         };
         let (exit_px, buy_aggressor) = match pos.side {
@@ -334,7 +551,6 @@ impl Track01ArmRuntime {
             && full_exit_usd.is_finite()
             && full_exit_usd > 0.0)
         {
-            self.open_pos = Some(pos);
             self.blocks += 1;
             return false;
         }
@@ -344,15 +560,22 @@ impl Track01ArmRuntime {
             pos.qty
         };
         if exec_qty <= 1e-12 {
-            self.open_pos = Some(pos);
             self.blocks += 1;
             return false;
         }
         self.book_consumption
             .consume(tgt_touch, tgt_bid_sz, tgt_ask_sz, buy_aggressor, exec_qty);
+        self.book_exit(exec_qty, exit_px, self.cfg.taker_fee_bps)
+    }
+
+    fn book_exit(&mut self, requested_qty: f64, exit_px: f64, fee_bps: f64) -> bool {
+        let Some(mut pos) = self.open_pos.take() else {
+            return true;
+        };
+        let exec_qty = requested_qty.min(pos.qty);
         let frac = (exec_qty / pos.qty).clamp(0.0, 1.0);
         let exit_notional = exec_qty * exit_px;
-        let exit_fee = exit_notional * self.cfg.taker_fee_bps * 1e-4;
+        let exit_fee = exit_notional * fee_bps * 1e-4;
         let entry_fee_share = pos.entry_fee_usd * frac;
         let gross_pnl = pos.side.sign() * (exit_px - pos.entry_px) * exec_qty;
         let net_trade_pnl = gross_pnl - entry_fee_share - exit_fee;
@@ -422,7 +645,10 @@ impl Track01ArmRuntime {
         tgt_ask_sz: f64,
         action: LeadLagAction,
     ) -> LeadLagAction {
-        if self.pending_exit.is_some() || self.pending_entry.is_some() {
+        if let Some(config) = self.cfg.passive_exit {
+            self.cancel_passive_exit(now_ms, config.cancel_delay_ms);
+        }
+        if self.has_pending_exit() || self.pending_entry.is_some() {
             return LeadLagAction::Idle;
         }
         if self.open_pos.is_none() {
@@ -447,6 +673,10 @@ impl Track01ArmRuntime {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "track_shadow_t1_passive_tests.rs"]
+mod passive_tests;
 
 #[cfg(test)]
 mod drain_tests {

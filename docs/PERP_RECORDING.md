@@ -330,6 +330,25 @@ the publication clock directly. Older recordings without the probe field can
 still use the strict clock policy or an explicit sensitivity bound.
 [Lighter timestamp update](https://t.me/s/lighter_api_updates?before=119)
 
+### Track 03 public trade replay clocks
+
+In `track01_track02_shadow --track 3 --replay`, set `now_ms` to collector
+availability and `recv_ms` to collector receipt. Write rows in availability
+order and preserve collector sequence and within-message order for ties.
+
+When venue execution time has a calibrated projection, add `venue_clock`
+to the target `track3_print` row. The object contains `source_ms` and
+`collector_minus_venue_ms`. For Lighter, derive `source_ms` from
+`transaction_time_us` rounded down to milliseconds. The normalized Lighter
+`source_time_ms` records block open. A subscription request brackets the
+publication clock and requires separate evidence to bound the sequencer clock.
+
+The replay validates `0 < source_ms + collector_minus_venue_ms <= recv_ms <= now_ms`.
+It uses the projected time for quote activation, cancel effectiveness, and
+cancel-in-flight eligibility. Freshness uses collector receipt, and risk and
+turnover recognize the fill at `now_ms`. Tapes that omit `venue_clock` use
+`recv_ms` for matching.
+
 ## Archived equity reference and sessions
 
 For paper research, `scripts/prepare_equity_replay.py` attaches an archived

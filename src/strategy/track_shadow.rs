@@ -7,6 +7,7 @@
 
 #[path = "track_shadow_t1.rs"]
 mod t1_exec;
+pub use t1_exec::{Track01PassiveExitConfig, Track01PassiveExitReport};
 
 use crate::daily_loss::DailyLossGuard;
 use crate::order_budget::OrderIntentClass;
@@ -289,6 +290,8 @@ pub struct Track01ArmShadowConfig {
     #[serde(default = "default_max_l1_depth_fraction")]
     pub max_l1_depth_fraction: f64,
     pub taker_fee_bps: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passive_exit: Option<Track01PassiveExitConfig>,
     pub strategy: LeadLagTakerConfig,
 }
 
@@ -303,6 +306,7 @@ impl Default for Track01ArmShadowConfig {
             clip_usd: 250.0,
             max_l1_depth_fraction: default_max_l1_depth_fraction(),
             taker_fee_bps: 0.0,
+            passive_exit: None,
             strategy: LeadLagTakerConfig::default(),
         }
     }
@@ -365,6 +369,7 @@ struct Track01ArmRuntime {
     open_pos: Option<OpenShadowPos>,
     pending_entry: Option<t1_exec::PendingTrack01Entry>,
     pending_exit: Option<t1_exec::PendingTrack01Exit>,
+    passive_exit: t1_exec::Track01PassiveExit,
     book_consumption: t1_exec::Track01BookConsumption,
     last_tgt_touch: Option<LeadLagTouch>,
     last_alpha_obs_ms: Option<u64>,
@@ -404,6 +409,8 @@ pub struct Track01ArmReport {
     pub open_notional_usd: f64,
     pub pending_entry_notional_usd: f64,
     pub pending_exit_notional_usd: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passive_exit: Option<Track01PassiveExitReport>,
     pub ref_feed: VenueFeedHealthReport,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirm_ref_feed: Option<VenueFeedHealthReport>,
@@ -551,6 +558,7 @@ impl Track01ShadowSession {
                 open_pos: None,
                 pending_entry: None,
                 pending_exit: None,
+                passive_exit: t1_exec::Track01PassiveExit::default(),
                 book_consumption: t1_exec::Track01BookConsumption::default(),
                 last_tgt_touch: None,
                 last_alpha_obs_ms: None,
@@ -749,7 +757,13 @@ impl Track01ShadowSession {
             }
             (ref_obs, confirm_obs, tgt_obs)
         };
-        self.arms[arm_idx].settle_due_orders(now_ms, tgt_touch, tgt_obs, tgt_bid_sz, tgt_ask_sz);
+        let draining = self
+            .cfg
+            .replay_window
+            .is_some_and(|w| now_ms > w.decision_end_ms);
+        let arm = &mut self.arms[arm_idx];
+        arm.settle_due_orders(now_ms, tgt_touch, tgt_obs, tgt_bid_sz, tgt_ask_sz);
+        arm.settle_passive_exit(now_ms, tgt_touch, tgt_obs, tgt_bid_sz, tgt_ask_sz, draining);
         // Check MTM equity & daily loss brake before sizing any new entry.
         self.check_equity_and_drawdown(utc_day);
 
@@ -768,11 +782,7 @@ impl Track01ShadowSession {
             _ => None,
         };
         let arm = &mut self.arms[arm_idx];
-        let action = if self
-            .cfg
-            .replay_window
-            .is_some_and(|w| now_ms > w.decision_end_ms)
-        {
+        let action = if draining {
             arm.open_pos
                 .map_or(LeadLagAction::Idle, |pos| LeadLagAction::Exit {
                     side: pos.side,
@@ -918,7 +928,10 @@ impl Track01ShadowSession {
             LeadLagAction::Blocked(_) => {
                 arm.blocks += 1;
             }
-            LeadLagAction::Idle | LeadLagAction::QuotePassiveExit { .. } => {}
+            LeadLagAction::QuotePassiveExit { side } => {
+                arm.quote_passive_exit(now_ms, side, tgt_touch, tgt_obs);
+            }
+            LeadLagAction::Idle => {}
         }
 
         self.check_equity_and_drawdown(utc_day);
@@ -945,7 +958,7 @@ impl Track01ShadowSession {
                 let mtm = a.open_mtm_usd();
                 let arm_open = a.open_pos.map_or(0.0, |p| p.notional_usd);
                 let arm_pending_entry = a.pending_entry.map_or(0.0, |pe| pe.requested_notional_usd);
-                let arm_pending_exit = a.pending_exit.map_or(0.0, |_| arm_open);
+                let arm_pending_exit = if a.has_pending_exit() { arm_open } else { 0.0 };
                 realized += a.realized_pnl_usd;
                 unrealized += mtm;
                 fees += a.total_fees_usd;
@@ -981,6 +994,7 @@ impl Track01ShadowSession {
                     open_notional_usd: arm_open,
                     pending_entry_notional_usd: arm_pending_entry,
                     pending_exit_notional_usd: arm_pending_exit,
+                    passive_exit: a.passive_exit_report(),
                     ref_feed: a.ref_feed.report(),
                     confirm_ref_feed: a.confirm_ref_feed.map(|f| f.report()),
                     tgt_feed: a.tgt_feed.report(),
@@ -1013,7 +1027,7 @@ impl Track01ShadowSession {
             terminal_drain_verified: self.arms.iter().all(|a| {
                 a.open_pos.is_none()
                     && a.pending_entry.is_none()
-                    && a.pending_exit.is_none()
+                    && !a.has_pending_exit()
                     && self.cfg.replay_window.is_none_or(|w| {
                         a.last_tgt_touch
                             .is_some_and(|t| t.recv_ms > w.decision_end_ms)
@@ -4132,12 +4146,22 @@ impl Track03ShadowSession {
 
     /// Process a public trade print using FIFO queue depletion and strict trade-through fill rules.
     pub fn on_trade_print(&mut self, inp: Track03TradePrintInput) -> Result<bool> {
-        self.on_trade_print_inner(inp, true)
+        self.on_trade_print_inner(inp, inp.recv_ms, true)
+    }
+
+    /// Use a venue event timestamp already projected onto the modeled order clock.
+    pub(crate) fn on_trade_print_at_venue_time(
+        &mut self,
+        inp: Track03TradePrintInput,
+        event_ms: u64,
+    ) -> Result<bool> {
+        self.on_trade_print_inner(inp, event_ms, true)
     }
 
     fn on_trade_print_inner(
         &mut self,
         inp: Track03TradePrintInput,
+        match_ms: u64,
         record_in_sweep_tracker: bool,
     ) -> Result<bool> {
         let Track03TradePrintInput {
@@ -4180,7 +4204,8 @@ impl Track03ShadowSession {
             let Some(touch) = arm.last_valid_target_touch else {
                 return Ok(false);
             };
-            // Match each print against quote liveness at `recv_ms`, not delayed `now_ms`.
+            // Advance the lifecycle on receipt. Match against the print's own
+            // modeled venue interval and recognize any fill at dispatch time.
             arm.activate_arrivals(recv_ms, touch.bid, touch.bid_sz, touch.ask, touch.ask_sz);
             arm.drain_pending_cancels(recv_ms);
             if record_in_sweep_tracker {
@@ -4199,7 +4224,7 @@ impl Track03ShadowSession {
             let mut filled_any = false;
 
             // Process best-level resting orders on `resting_side` in level_idx order:
-            // match chronologically earlier `retired_resting` covering `recv_ms` before newer `scratch_resting`.
+            // Match earlier retired quotes covering the event before newer resting quotes.
             for lvl in 0..arm.cfg.strategy.ladder_levels {
                 if rem_print <= 1e-12 {
                     break;
@@ -4210,8 +4235,8 @@ impl Track03ShadowSession {
                         let r = &arm.retired_resting[r_idx];
                         r.order.side == resting_side
                             && r.order.level_idx == lvl
-                            && recv_ms >= r.active_at_ms
-                            && recv_ms < r.retired_at_ms
+                            && match_ms >= r.active_at_ms
+                            && match_ms < r.retired_at_ms
                     };
                     if !r_match {
                         r_idx += 1;
@@ -4243,7 +4268,7 @@ impl Track03ShadowSession {
                         &mut arm.retired_resting[r_idx].meta.queue_ahead,
                     );
                     if r_filled > 1e-12 {
-                        if r_sent.is_some_and(|sent| recv_ms >= sent && recv_ms < r_retired) {
+                        if r_sent.is_some_and(|sent| match_ms >= sent && match_ms < r_retired) {
                             arm.cancel_in_flight_toxic_fills += 1;
                         }
                         arm.record_fill(Track03FillRecord {
@@ -4271,7 +4296,7 @@ impl Track03ShadowSession {
                         .iter()
                         .position(|r| r.side == resting_side && r.level_idx == lvl)
                     && arm.resting_meta[pos].activated
-                    && recv_ms >= arm.resting_meta[pos].active_at_ms
+                    && match_ms >= arm.resting_meta[pos].active_at_ms
                 {
                     let ord_px = arm.scratch_resting[pos].price;
                     let ord_qty = arm.scratch_resting[pos].qty;
@@ -4297,7 +4322,7 @@ impl Track03ShadowSession {
                             let filled_cid = arm.scratch_resting[pos].client_id.clone();
                             if arm
                                 .pending_cancels
-                                .is_cancel_in_flight_at(&filled_cid, recv_ms)
+                                .is_cancel_in_flight_at(&filled_cid, match_ms)
                             {
                                 arm.cancel_in_flight_toxic_fills += 1;
                             }
@@ -4442,6 +4467,7 @@ impl Track03ShadowSession {
                         recv_ms: target.recv_ms,
                         utc_day,
                     },
+                    target.recv_ms,
                     false,
                 )?;
             }
@@ -4733,6 +4759,7 @@ mod tests {
                 clip_usd: 500.0,
                 max_l1_depth_fraction: 0.50,
                 taker_fee_bps: 2.0,
+                passive_exit: None,
                 strategy: LeadLagTakerConfig {
                     theta_bps: 4.0,
                     tau_ms: 2_000,

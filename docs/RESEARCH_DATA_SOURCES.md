@@ -3189,3 +3189,25 @@ and the [Lighter public funding endpoint](https://apidocs.lighter.xyz/reference/
   cancel case in a synthetic CLI fixture. Neither diagnostic runs a
   selection experiment. Local reports and receipts are in
   `.agent-state/research/track02_alo_causality_20261205/`.
+
+### Later checks on the same frozen inputs
+
+- Track 02 starts the cancel timer independently of the public BBO
+  admission check. A later venue rejection discards the scheduled cancel.
+  In the fixed W34 NVDA replay, 3 of 5 accepted orders request cancellation
+  before admission is observable. Both runs record zero maker fills.
+  Delayed passive fills whose venue and observation times straddle a
+  funding boundary leave the funding evidence incomplete until settlement
+  exposure can be reconstructed on the venue clock.
+- Track 01 can replay a passive exit with explicit arrival latency, cancel
+  latency and maker fee. The model uses BBO receipts, requires a strict
+  trade-through and clips fills to residual inventory. The ordinary CLI
+  reproduces five frozen synthetic TakerOnly reports byte for byte.
+- All 17,235 verified W34 RH prints include `transaction_time_us`. Actual
+  execution follows the block-open timestamp by a median 149.549 ms and a
+  p99 of 732.050 ms. Historical performance with the optional execution
+  clock requires an independently calibrated venue-to-collector mapping.
+  See [the tape format](PERP_RECORDING.md#track-03-public-trade-replay-clocks).
+- A fresh read-only check found no eligible independent W44+ window.
+  The clock and execution changes use only frozen development or
+  synthetic inputs. The three research goals remain active.

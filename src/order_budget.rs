@@ -233,6 +233,14 @@ impl SlidingWindowCounter {
             self.weight = self.weight.saturating_add(weight);
         }
     }
+
+    fn record_observed(&mut self, at: u64, now: u64, window_ms: u64, weight: u32) {
+        if weight > 0 && at.saturating_add(window_ms) > now {
+            let index = self.events.partition_point(|&(ts, _)| ts <= at);
+            self.events.insert(index, (at, weight));
+            self.weight = self.weight.saturating_add(weight);
+        }
+    }
 }
 
 /// Default ring capacity for [`SharedQuotaBacking`].
@@ -1232,6 +1240,14 @@ impl VenueOrderBudget {
         self.window.record(now, weight);
     }
 
+    /// Record a simulation dispatch whose existence was confirmed after its send time.
+    pub(crate) fn record_observed_replay_dispatch(&mut self, at: u64, observed: u64, weight: u32) {
+        assert!(self.shared.is_none() && at <= observed);
+        let now = self.clamp_and_prune(observed);
+        self.window
+            .record_observed(at, now, self.config.window_ms, weight);
+    }
+
     /// Convenience helper to record `decision.admitted_weight` from [`Self::admit_batch`].
     pub fn record_batch_dispatch(&mut self, now_ms: u64, decision: &BatchBudgetDecision) {
         self.record_dispatch(now_ms, decision.admitted_weight);
@@ -1929,6 +1945,13 @@ impl LighterStandardBudget {
         }
         let now = self.clamp_and_prune(now_ms);
         self.rest_window.record(now, weight);
+    }
+
+    pub(crate) fn record_observed_replay_dispatch(&mut self, at: u64, observed: u64, weight: u32) {
+        assert!(self.shared.is_none() && at <= observed);
+        let now = self.clamp_and_prune(observed);
+        self.rest_window
+            .record_observed(at, now, self.window_ms, weight);
     }
 
     fn record_tx_only(&mut self, now: u64, tx_type: LighterTxType, tx_count: u32) {

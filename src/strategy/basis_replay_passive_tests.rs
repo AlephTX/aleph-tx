@@ -304,8 +304,12 @@ const FEED_LAG_MS: u64 = 120;
 
 /// The primary exchange publishes before local receipt; the hedge stays current.
 fn lagged(now_ms: u64, p_bid: &str, p_ask: &str) -> BasisReplayFrame {
+    lagged_by(now_ms, FEED_LAG_MS, p_bid, p_ask)
+}
+
+fn lagged_by(now_ms: u64, lag_ms: u64, p_bid: &str, p_ask: &str) -> BasisReplayFrame {
     let mut f = frame(now_ms, p_bid, p_ask);
-    let src = now_ms - FEED_LAG_MS;
+    let src = now_ms - lag_ms;
     f.primary = book(src, p_bid, p_ask, "50");
     f.primary.receipt_ms = now_ms;
     f
@@ -377,16 +381,17 @@ fn passive_admission_on_the_first_post_arrival_book_still_fills_on_that_frame() 
 #[test]
 fn passive_fill_published_before_cancel_effect_counts_even_when_it_arrives_after_it() {
     // Arrival at local 1_000 (exchange 880) resolves at local 1_120. The 100 ms wait expires at
-    // 1_100. The cancel is sent on admission and takes effect at E = 1_220.
+    // 1_100. Cancel timing is independent of admission, so E = 1_200.
     let cfg = lagged_cfg(100, 100, 0);
     let frames = [
         lagged(1_000, "99.99", "100.00"),
+        lagged(1_100, "99.99", "100.00"),
         lagged(1_120, "99.99", "100.00"),
-        lagged(1_220, "99.99", "100.00"),
+        lagged(1_200, "99.99", "100.00"),
         lagged(1_320, "99.97", "99.98"),
-        lagged(1_341, "99.99", "100.00"),
+        lagged(1_321, "99.99", "100.00"),
     ];
-    let pending = run_same_kernel_basis_replay(&cfg, &frames[..3]).unwrap();
+    let pending = run_same_kernel_basis_replay(&cfg, &frames[..4]).unwrap();
     assert_eq!(pending.entries_filled, 0);
     assert_eq!(
         passive(&pending).expired_unfilled,
@@ -396,11 +401,162 @@ fn passive_fill_published_before_cancel_effect_counts_even_when_it_arrives_after
 
     let rep = run_same_kernel_basis_replay(&cfg, &frames).unwrap();
     let p = passive(&rep);
+    assert_eq!(p.cancels_requested_before_admission, 1);
     assert_eq!(p.filled_in_cancel_window, 1, "{p:?}");
     assert_eq!(p.fills_observed_after_cancel_effective, 1);
     assert!(p.toxic_fill_markout_usd < 0.0);
     assert_eq!(rep.entries_filled, 1);
     assert!((rep.terminal_inv_hedge + rep.terminal_inv_primary).abs() < 1e-9);
+}
+
+#[test]
+fn passive_600ms_feed_lag_preserves_cancel_capacity_and_excludes_post_cancel_fill() {
+    let mut cfg = lagged_cfg(500, 100, 0);
+    cfg.window.eval_end_ms = 1_550;
+    cfg.window.drain_end_ms = 2_250;
+    cfg.execution_latency.primary_order_budget = Some(ReplayLegBudgetConfig::LighterStandard(
+        LighterStandardLegBudgetConfig {
+            window_ms: 200,
+            ..Default::default()
+        },
+    ));
+    let frames = [
+        lagged_by(1_000, 600, "99.99", "100.00"),
+        lagged_by(1_500, 600, "99.99", "100.00"),
+        lagged_by(1_600, 600, "99.99", "100.00"),
+        lagged_by(2_250, 600, "99.97", "99.98"),
+    ];
+    let mut session = same_kernel::SameKernelSession::new_with_budgets(&cfg, None, 0).unwrap();
+    for frame in &frames[..3] {
+        session.step_frame_with_gate(frame, None).unwrap();
+    }
+    {
+        let mut budget = session
+            .budget_for_leg(SequentialLeg::Entropy)
+            .unwrap()
+            .borrow_mut();
+        let cancels = budget.cancel_budget.as_mut().unwrap();
+        assert_eq!(cancels.used_weight(1_600), 1);
+        assert_eq!(cancels.used_weight(1_699), 1);
+        assert_eq!(cancels.used_weight(1_700), 0);
+    }
+    session.step_frame_with_gate(&frames[3], None).unwrap();
+    let (rep, _) = session.finalize_with_portfolio_stats().unwrap();
+    let p = passive(&rep);
+    assert_eq!(
+        (p.cancels_requested_before_admission, p.expired_unfilled),
+        (1, 1)
+    );
+    assert_eq!((p.filled_resting, p.filled_in_cancel_window), (0, 0));
+    assert_eq!(rep.terminal_inv_primary, 0.0);
+    assert_eq!(rep.terminal_drain_verified, Some(true));
+}
+
+#[test]
+fn passive_pre_admission_cancels_for_drain_edge_or_unavailable_hedge() {
+    for (drain, stale_hedge) in [(true, false), (false, false), (false, true)] {
+        let mut cfg = lagged_cfg(500, 20, 0);
+        if drain {
+            cfg.window.eval_end_ms = 1_049;
+        } else {
+            cfg.core.max_hedge_book_age_ms = 20;
+            cfg.track02_extensions
+                .as_mut()
+                .unwrap()
+                .leg1_passive_cancel_edge_floor_bps = Some(0.0);
+        }
+        let mut trigger = lagged(1_050, "99.99", "100.00");
+        trigger.hedge = if stale_hedge {
+            book(1_000, "100.20", "100.21", "50")
+        } else {
+            book(1_050, "100.00", "100.01", "50")
+        };
+        let rep = run_same_kernel_basis_replay(
+            &cfg,
+            &[
+                lagged(1_000, "99.99", "100.00"),
+                trigger,
+                lagged(1_120, "99.99", "100.00"),
+                lagged(1_191, "99.97", "99.98"),
+            ],
+        )
+        .unwrap();
+        let p = passive(&rep);
+        assert_eq!(p.cancels_requested_before_admission, 1, "{p:?}");
+        assert_eq!(p.drain_cancels, u64::from(drain));
+        assert_eq!(p.edge_floor_cancels, u64::from(!drain && !stale_hedge));
+        assert_eq!(p.unavailable_hedge_cancels, u64::from(stale_hedge));
+        assert_eq!(p.filled_resting + p.filled_in_cancel_window, 0);
+    }
+}
+
+#[test]
+fn delayed_passive_fill_before_cancel_send_is_not_cancel_in_flight() {
+    let cfg = lagged_cfg(100, 100, 0);
+    let rep = run_same_kernel_basis_replay(
+        &cfg,
+        &[
+            lagged(1_000, "99.99", "100.00"),
+            lagged(1_100, "99.99", "100.00"),
+            lagged(1_120, "99.99", "100.00"),
+            lagged(1_210, "99.97", "99.98"),
+        ],
+    )
+    .unwrap();
+    let p = passive(&rep);
+    assert_eq!(p.fills_observed_after_cancel_effective, 1);
+    assert_eq!((p.filled_resting, p.filled_in_cancel_window), (1, 0));
+}
+
+#[test]
+fn passive_fill_observed_after_settlement_cannot_attest_complete_funding() {
+    let cfg = lagged_cfg(500, 0, 0);
+    for (next_ms, witness, expected_unverified) in [
+        (Some(1_500), Some(1_300), 1),
+        (Some(1_300), None, 1),
+        (None, None, 1),
+        (Some(1_500), None, 0),
+    ] {
+        let mut entry = lagged(1_000, "99.99", "100.00");
+        entry.funding_clock = next_ms.map(|next_settlement_ms| FundingClockSample {
+            primary_funding_bps_per_period: 1.0,
+            hedge_funding_bps_per_period: 0.0,
+            next_settlement_ms,
+            ..Default::default()
+        });
+        let mut evidence = lagged(1_421, "99.99", "100.00");
+        if let Some(slot_ms) = witness {
+            evidence.leg_settlements[0].push(LegSettledFunding {
+                at_ms: slot_ms,
+                rate: dec("0.0001"),
+                oracle_price: dec("100"),
+                settlement_currency: "USDC".into(),
+                pricing_basis: "oracle".into(),
+                witness: None,
+            });
+        }
+        let frames = [
+            entry,
+            lagged(1_120, "99.99", "100.00"),
+            lagged(1_400, "99.97", "99.98"),
+            evidence,
+        ];
+        let mut session = same_kernel::SameKernelSession::new_with_budgets(&cfg, None, 0).unwrap();
+        for frame in &frames {
+            session.step_frame_with_gate(frame, None).unwrap();
+        }
+        assert_eq!(
+            session.funding_tracker.evidence_complete(),
+            expected_unverified == 0
+        );
+        let (rep, _) = session.finalize_with_portfolio_stats().unwrap();
+        assert_eq!(rep.entries_filled, 1);
+        assert_eq!(
+            rep.funding_attribution
+                .map_or(0, |funding| funding.unverified_settlement_slots),
+            expected_unverified
+        );
+    }
 }
 
 #[test]

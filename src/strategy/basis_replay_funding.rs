@@ -2,6 +2,10 @@ use super::*;
 use crate::strategy::basis_core::FundingClockSample;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "basis_replay_passive_funding.rs"]
+mod passive_funding;
+use passive_funding::PassiveFundingTiming;
+
 pub(super) struct ReplayCashLedger {
     pub(super) cash_usd: f64,
     pub(super) realized_pnl_usd: f64,
@@ -135,6 +139,7 @@ pub(super) struct FundingTimelineTracker {
     seen_authoritative_primary_ms: BTreeSet<u64>,
     seen_authoritative_hedge_ms: BTreeSet<u64>,
     unverified_slot_estimates: BTreeMap<u64, (Option<f64>, Option<f64>)>,
+    passive_funding: Option<PassiveFundingTiming>,
     /// Chronological inventory transitions `(ts_ms, is_post_action, inv_primary, inv_hedge)`.
     pos_timeline: Vec<(u64, bool, Decimal, Decimal)>,
 }
@@ -166,6 +171,9 @@ impl FundingTimelineTracker {
             seen_authoritative_primary_ms: BTreeSet::new(),
             seen_authoritative_hedge_ms: BTreeSet::new(),
             unverified_slot_estimates: BTreeMap::new(),
+            passive_funding: ext
+                .filter(|e| e.leg1_passive_wait_ms > 0)
+                .map(|_| Default::default()),
             pos_timeline: vec![(0, false, Decimal::ZERO, Decimal::ZERO)],
         }
     }
@@ -392,6 +400,9 @@ impl FundingTimelineTracker {
                     .is_none_or(|prior| prior <= now_ms || fc.next_settlement_ms <= prior)
             {
                 self.prev_next_settlement_ms = Some(fc.next_settlement_ms);
+                if let Some(passive) = &mut self.passive_funding {
+                    passive.observe_schedule(now_ms, fc.next_settlement_ms);
+                }
             }
         }
     }
@@ -411,11 +422,11 @@ impl FundingTimelineTracker {
     }
 
     pub(super) fn evidence_complete(&self) -> bool {
-        !self.held_without_funding_clock && self.unverified_slot_estimates.is_empty()
+        !self.held_without_funding_clock && self.unverified_count() == 0
     }
 
     pub(super) fn finalize(&self, net_cash_usd: f64) -> Option<FundingTimelineAttribution> {
-        let unverified_slots = self.unverified_slot_estimates.len() as u64;
+        let unverified_slots = self.unverified_count();
         if self.entry_predicted_carry_observations == 0
             && self.settlement_events == 0
             && unverified_slots == 0
