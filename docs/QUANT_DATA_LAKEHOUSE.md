@@ -368,12 +368,67 @@ feed post-trade attribution on `aleph` with zero impact on order/cancel latency:
      for eviction, so a verified capture can become eligible during a long pass.
      Each eviction recomputes the archive size and SHA-256 and verifies the
      receipt before writing the tombstone and removing the local copy.
+     A failed eviction preserves the affected archive and increments
+     `eviction_failure_count`. The same pass can reclaim other verified files.
+     The public summary reports `pending_backup_count`, `pending_backup_bytes`,
+     `available_bytes` and `disk_below_eviction_threshold`, including when Tokyo
+     has no configured upload destination. Compare those fields to distinguish
+     active cleanup with no eligible archives from a stalled timer.
    - **Private Telemetry (`backup-private`)**: Hard-blocks any destination path
      matching public Lakehouse folders (`10_bronze_raw`, `20_silver_normalized`,
      `public`, etc.). Uses SQLite's online `Connection.backup()` API (`0600`
      `.sqlite3.gz`) and archives only completed `<session_id>.jsonl` files with a
      terminal `stopped` marker to `~/aleph-tx-lakehouse/private_telemetry/` (or
      an isolated `rclone crypt` remote).
+
+   **Tokyo direct Drive handoff.** With `ship-public --drive-handoff`, Tokyo
+   uploads each complete development capture from W44 onward into the configured
+   Drive archive folder. The job streams back the compressed capture and its
+   manifest and compares sizes and SHA-256 before publishing the associated
+   `.drive-ready.json`. It writes its local eviction receipt only after reading
+   back that marker. Tokyo may reclaim a verified archive under the disk
+   watermark without waiting for a workstation. The remote ready marker
+   remains available for Mac delivery after Tokyo has reclaimed its copy.
+   Give the flywheel service a private writable state directory for its own
+   OAuth configuration and refresh token. Keep that configuration outside the
+   repository. The opt-in scope excludes W41–W43 and unsealed fragments.
+
+   **Mac-managed Drive delivery.** Use the current operator account's Tokyo IAP,
+   aleph SSH, and gdrive CLI credentials. The checkout must contain
+   `.agent-state/forward_ops_20261118/standing_capture_archive.py` and the existing
+   IAP wrapper for legacy collection. In Tokyo direct mode the Mac worker
+   reads and validates Drive ready markers, downloads their archives, and
+   transfers verified bytes into aleph over the existing LAN SSH route. Select
+   this mode with `--from-drive` on the worker and the plist renderer.
+   The workers share the ordinary dispatcher lock. The legacy worker scans
+   sealed development windows starting at W44, handles each archive independently
+   of replay and the other lanes' window counters, verifies the aleph cold copy,
+   then verifies the complete Drive download. It saves the readback result before
+   publishing the Tokyo cleanup receipt so it can retry interrupted publication.
+   Incomplete archives and sealed research holdouts stay outside this worker.
+
+   Render and validate the direct reader as the existing Mac operator. The
+   read-only plan counts Drive objects with readiness receipts.
+
+   ```bash
+   ops=.agent-state/forward_ops_20261118
+   python3 -B "$ops/standing_capture_archive.py" --from-drive --plan
+   jobdir=$(mktemp -d)
+   job="$jobdir/com.alephtx.public-capture-archive.plist"
+   python3 -B scripts/render_capture_archive_launch_agent.py --from-drive > "$job"
+   plutil -lint "$job"
+   ```
+
+   After deployment is authorized, install the validated plist under the
+   operator's `~/Library/LaunchAgents/` and bootstrap it in that user's GUI
+   launchd domain. It runs on load and every quarter hour without ChatGPT open.
+   A logged-out, powered-off, or disconnected Mac cannot archive. The next run
+   enumerates the backlog. Per-run counts and the last result are available at
+   `.agent-state/forward_ops_20261118/standing_drive_receive/status.json`.
+   The launchd logs are in the same private directory. To suspend delivery,
+   boot out the LaunchAgent. Receipts and unfinished staging stay available
+   to the next run.
+
 3. **Millisecond Causal `ASOF JOIN` Attribution ([live_attribution.py](../scripts/live_attribution.py))**:
    ```bash
    ~/aleph-tx-lakehouse/.venv/bin/python scripts/live_attribution.py \

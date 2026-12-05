@@ -53,6 +53,9 @@ FORBIDDEN_PRIVATE_DEST_PATTERNS = re.compile(
     r"(?:^|/|:)(?:00_catalog|10_bronze_raw|20_silver_normalized|30_external_evidence|40_gold_experiments|public_bronze|public)(?:/|$)",
     re.IGNORECASE,
 )
+TOKYO_DRIVE_HANDOFF_CAPTURE = re.compile(
+    r"tokyo-(crypto|rwa|bulk)-[0-9]{8}T[0-9]{6}Z-w([0-9]+)\.ndjson\.gz"
+)
 
 
 def build_idle_command(
@@ -147,19 +150,23 @@ def _verify_remote_rclone_object(
     *,
     expected_sha256: str,
     expected_bytes: int,
+    download_bwlimit: str | None = None,
     which: Callable[[str], str | None] = shutil.which,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict:
-    ls_cmd = build_idle_command(["rclone", "lsjson", "--", remote_object], which=which)
+    stat_flags = ["--stat"] if download_bwlimit is not None else []
+    ls_cmd = build_idle_command(["rclone", "lsjson", *stat_flags, "--", remote_object], which=which)
     ls_proc = runner(ls_cmd, capture_output=True, text=True, check=True)
     items = json.loads(ls_proc.stdout)
-    if len(items) != 1 or int(items[0].get("Size", -1)) != expected_bytes:
-        raise ValueError(
-            f"remote size mismatch for {remote_object}: got {items}, want {expected_bytes}"
-        )
+    if isinstance(items, dict):
+        items = [items]
+    if (not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict)
+            or items[0].get("IsDir") is True or int(items[0].get("Size", -1)) != expected_bytes):
+        raise ValueError("remote object size or identity mismatch")
 
+    download_flags = ["--download", "--bwlimit", download_bwlimit] if download_bwlimit is not None else []
     hash_cmd = build_idle_command(
-        ["rclone", "hashsum", "SHA-256", "--", remote_object],
+        ["rclone", "hashsum", "SHA-256", *download_flags, "--", remote_object],
         which=which,
     )
     hash_proc = runner(hash_cmd, capture_output=True, text=True, check=True)
@@ -182,6 +189,71 @@ def _verify_remote_rclone_object(
     }
 
 
+def _ship_drive_handoff(
+    capture: Path,
+    manifest_path: Path,
+    manifest: dict,
+    receipt_path: Path,
+    remote_base: str,
+    *,
+    bwlimit: str,
+    drive_chunk_size: str,
+    which: Callable[[str], str | None],
+    runner: Callable[..., subprocess.CompletedProcess],
+) -> None:
+    """Publish a consumer-visible receipt before making the local file evictable."""
+    def copy(local: Path, remote_name: str) -> None:
+        cmd = build_idle_command(
+            ["rclone", "copyto", "--immutable", "--checksum", "--bwlimit", bwlimit,
+             "--drive-chunk-size", drive_chunk_size, "--", str(local), remote_name],
+            which=which,
+        )
+        runner(cmd, capture_output=True, text=True, check=True)
+
+    def readback(remote_name: str, digest: str, size: int) -> dict:
+        return _verify_remote_rclone_object(
+            remote_name, expected_sha256=digest, expected_bytes=size, download_bwlimit=bwlimit,
+            which=which, runner=runner,
+        )
+
+    cap_target = f"{remote_base}/{capture.name}"
+    manifest_target = f"{remote_base}/{manifest_path.name}"
+    ready_name = f"{capture.name}.drive-ready.json"
+    ready = capture.with_name(ready_name)
+    manifest_digest, manifest_size = digest_unchanged(manifest_path)
+    if not ready.exists():
+        copy(capture, cap_target)
+        copy(manifest_path, manifest_target)
+        proof = readback(cap_target, manifest["capture_sha256"], manifest["capture_bytes"])
+        readback(manifest_target, manifest_digest, manifest_size)
+        write_immutable_json(ready, {
+            **proof, "capture": capture.name, "manifest_sha256": manifest_digest, "verification": "whole_download",
+        })
+    else:
+        # The previous pass could have stopped between verification and publication.
+        readback(cap_target, manifest["capture_sha256"], manifest["capture_bytes"])
+        readback(manifest_target, manifest_digest, manifest_size)
+    proof = json.loads(reject_unsafe_path(ready).read_text(encoding="utf-8"))
+    if (verified_bronze_receipt_uri(proof, manifest["capture_sha256"], manifest["capture_bytes"])
+            != f"rclone://{cap_target}" or proof.get("manifest_sha256") != manifest_digest
+            or proof.get("capture") != capture.name or proof.get("verification") != "whole_download"):
+        raise ValueError("Drive handoff proof does not match the archive")
+    ready_target = f"{remote_base}/{ready_name}"
+    copy(ready, ready_target)
+    ready_digest, ready_size = digest_unchanged(ready)
+    readback(ready_target, ready_digest, ready_size)
+    try:
+        write_immutable_json(receipt_path, proof)
+    except FileExistsError:
+        # A concurrent legacy archive can publish a receipt for the same sealed bytes.
+        pass
+
+
+def _tokyo_drive_candidate(path: Path, root: Path) -> bool:
+    match = TOKYO_DRIVE_HANDOFF_CAPTURE.fullmatch(path.name)
+    return bool(match and int(match[2]) >= 44 and path.parent == root / match[1])
+
+
 def ship_public_bronze(
     capture_dir: Path,
     *,
@@ -191,6 +263,7 @@ def ship_public_bronze(
     campaign_id: str | None = None,
     bwlimit: str = "3M",
     drive_chunk_size: str = "64M",
+    drive_handoff: bool = False,
     evict_after_verify: bool = False,
     evict_below_free_gib: float | None = None,
     min_evict_age_secs: float = 0.0,
@@ -207,11 +280,16 @@ def ship_public_bronze(
     remote_base = (remote_dir or "").strip().rstrip("/")
     if remote_base and ":" not in remote_base:
         raise ValueError(f"remote_dir must be empty or an rclone remote path (e.g. gdrive:...), got {remote_dir!r}")
+    if drive_handoff and (not remote_base or collector_region != "tokyo" or split_role != "selection_dev"):
+        raise ValueError("Drive handoff requires a remote destination and the Tokyo development capture scope")
 
     resolved_root = reject_unsafe_path(capture_dir, allow_directory=True)
     sealed = []
     shipped = []
     evicted = []
+    pending_backups: dict[Path, int] = {}
+    upload_failures: set[Path] = set()
+    eviction_failures: set[Path] = set()
     eviction_candidates: set[Path] = set()
 
     min_free_bytes = (
@@ -228,16 +306,28 @@ def ship_public_bronze(
         return min_free_bytes is not None and disk_free_bytes_fn(resolved_root) < min_free_bytes
 
     def reclaim(cap_path: Path) -> None:
-        tombstone = evict_local_capture(
-            cap_path,
-            manifest_path=cap_path.with_name(f"{cap_path.name}.bronze_manifest.json"),
-            remote_receipt_path=cap_path.with_name(f"{cap_path.name}.upload_receipt.json"),
-        )
-        evicted.append(tombstone["evicted_filename"])
+        try:
+            tombstone = evict_local_capture(
+                cap_path,
+                manifest_path=cap_path.with_name(f"{cap_path.name}.bronze_manifest.json"),
+                remote_receipt_path=cap_path.with_name(f"{cap_path.name}.upload_receipt.json"),
+            )
+        except FileNotFoundError:
+            if cap_path.exists():
+                eviction_failures.add(cap_path)
+        except (OSError, ValueError, KeyError):
+            # A conflicting receipt or tombstone belongs to this archive.
+            # Other verified archives can still be reclaimed in this pass.
+            eviction_failures.add(cap_path)
+        else:
+            evicted.append(tombstone["evicted_filename"])
 
     with (resolved_root / ".flywheel_public.lock").open("a+", encoding="utf-8") as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-        captures = deque(_discover_closed_public_captures(resolved_root))
+        captures = deque(
+            path for path in _discover_closed_public_captures(resolved_root)
+            if not drive_handoff or _tokyo_drive_candidate(path, resolved_root)
+        )
         while captures:
             priority_capture = None
             if under_pressure():
@@ -245,7 +335,9 @@ def ship_public_bronze(
                 # Recheck before starting another scan and release the oldest
                 # verified archives first, including those already processed.
                 priority = _previously_backed_eviction_order(
-                    [*captures, *eviction_candidates], now=eviction_time(), min_age=min_evict_age_secs
+                    [path for path in (*captures, *eviction_candidates) if path not in eviction_failures],
+                    now=eviction_time(),
+                    min_age=min_evict_age_secs,
                 )
                 for backed in priority:
                     if not under_pressure():
@@ -254,10 +346,7 @@ def ship_public_bronze(
                         priority_capture = backed
                         break
                     eviction_candidates.remove(backed)
-                    try:
-                        reclaim(backed)
-                    except FileNotFoundError:
-                        continue
+                    reclaim(backed)
 
             if priority_capture is None:
                 cap_path = captures.popleft()
@@ -270,15 +359,9 @@ def ship_public_bronze(
             will_upload = bool(remote_base) and not receipt_path.exists()
 
             try:
-                if manifest_path.exists():
-                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                    stat_size = cap_path.stat().st_size
-                    if stat_size != manifest.get("capture_bytes"):
-                        raise ValueError(f"sealed capture mutated on disk: {cap_path}")
-                    if will_upload:
-                        cur_sha, cur_bytes = digest_unchanged(cap_path)
-                        if cur_sha != manifest.get("capture_sha256") or cur_bytes != manifest.get("capture_bytes"):
-                            raise ValueError(f"sealed capture mutated on disk: {cap_path}")
+                already_sealed = manifest_path.exists()
+                if already_sealed:
+                    manifest = json.loads(reject_unsafe_path(manifest_path).read_text(encoding="utf-8"))
                 else:
                     try:
                         manifest = seal_bronze_capture(
@@ -289,7 +372,23 @@ def ship_public_bronze(
                             manifest_out=manifest_path,
                         )
                     except FileExistsError:
-                        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                        already_sealed = True
+                        manifest = json.loads(reject_unsafe_path(manifest_path).read_text(encoding="utf-8"))
+                if drive_handoff and (
+                    not isinstance(manifest, dict)
+                    or manifest.get("artifact_kind") != "bronze_public_capture"
+                    or manifest.get("collector_region") != "tokyo"
+                    or manifest.get("split_role") != "selection_dev"
+                    or manifest.get("campaign_id") != cid
+                ):
+                    continue
+                if already_sealed:
+                    if cap_path.stat().st_size != manifest.get("capture_bytes"):
+                        raise ValueError(f"sealed capture mutated on disk: {cap_path}")
+                    if will_upload:
+                        cur_sha, cur_bytes = digest_unchanged(cap_path)
+                        if cur_sha != manifest.get("capture_sha256") or cur_bytes != manifest.get("capture_bytes"):
+                            raise ValueError(f"sealed capture mutated on disk: {cap_path}")
             except FileNotFoundError:
                 if not cap_path.exists():
                     continue
@@ -302,11 +401,21 @@ def ship_public_bronze(
                     if cap_path.parent != resolved_root
                     else ""
                 )
-                remote_folder = f"{remote_base}/{rel_subdir}" if rel_subdir else remote_base
+                remote_folder = f"{remote_base}/{rel_subdir}" if rel_subdir and not drive_handoff else remote_base
                 remote_cap = f"{remote_folder}/{cap_path.name}"
                 remote_manifest = f"{remote_folder}/{manifest_path.name}"
 
-                if will_upload and not receipt_path.exists():
+                if will_upload and not receipt_path.exists() and drive_handoff:
+                    try:
+                        _ship_drive_handoff(
+                            cap_path, manifest_path, manifest, receipt_path, remote_base,
+                            bwlimit=bwlimit, drive_chunk_size=drive_chunk_size, which=which, runner=runner,
+                        )
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        upload_failures.add(cap_path)
+                        pending_backups[cap_path] = manifest["capture_bytes"]
+                        continue
+                elif will_upload and not receipt_path.exists():
                     # Do not swallow uploader binary FileNotFoundError (e.g. missing rclone).
                     for local_src, remote_dst in ((cap_path, remote_cap), (manifest_path, remote_manifest)):
                         copy_cmd = build_idle_command(
@@ -355,7 +464,10 @@ def ship_public_bronze(
                     }
                 )
 
-            if not (eager_evict or min_free_bytes is not None) or not receipt_path.exists():
+            if not receipt_path.exists():
+                pending_backups[cap_path] = manifest["capture_bytes"]
+                continue
+            if not (eager_evict or min_free_bytes is not None):
                 continue
             # A verified capture can reach its minimum age while a later
             # archive is being scanned under the same lock.
@@ -374,20 +486,32 @@ def ship_public_bronze(
 
         if eviction_candidates and under_pressure():
             for cap_path in _previously_backed_eviction_order(
-                list(eviction_candidates), now=eviction_time(), min_age=min_evict_age_secs
+                [path for path in eviction_candidates if path not in eviction_failures],
+                now=eviction_time(),
+                min_age=min_evict_age_secs,
             ):
                 if not under_pressure():
                     break
-                try:
-                    reclaim(cap_path)
-                except FileNotFoundError:
-                    continue
+                reclaim(cap_path)
+
+        # Receipts can arrive from the independent archive job while this pass runs.
+        pending_bytes = [
+            size for path, size in pending_backups.items()
+            if path.exists() and not path.with_name(f"{path.name}.upload_receipt.json").exists()
+        ]
+        available_bytes = disk_free_bytes_fn(resolved_root)
 
     return {
         "schema_version": 1,
         "sealed_count": len(sealed),
         "shipped_count": len(shipped),
         "evicted_count": len(evicted),
+        "pending_backup_count": len(pending_bytes),
+        "pending_backup_bytes": sum(pending_bytes),
+        "eviction_failure_count": len(eviction_failures),
+        "upload_failure_count": len(upload_failures),
+        "available_bytes": available_bytes,
+        "disk_below_eviction_threshold": min_free_bytes is not None and available_bytes < min_free_bytes,
         "shipped": shipped,
         "evicted": evicted,
     }
@@ -570,6 +694,8 @@ def main() -> None:
     p_pub.add_argument("--campaign-id", default=None)
     p_pub.add_argument("--bwlimit", default="3M")
     p_pub.add_argument("--drive-chunk-size", default="64M")
+    p_pub.add_argument("--drive-handoff", action="store_true",
+                       help="Upload sealed Tokyo development windows from W44 and publish a Drive readiness marker")
     p_pub.add_argument("--evict-after-verify", action="store_true")
     p_pub.add_argument(
         "--evict-below-free-gib",
@@ -601,6 +727,7 @@ def main() -> None:
             campaign_id=args.campaign_id,
             bwlimit=args.bwlimit,
             drive_chunk_size=args.drive_chunk_size,
+            drive_handoff=args.drive_handoff,
             evict_after_verify=args.evict_after_verify,
             evict_below_free_gib=args.evict_below_free_gib,
             min_evict_age_secs=args.min_evict_age_secs,

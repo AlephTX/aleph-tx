@@ -13,11 +13,14 @@ Runs an isolated `perp-capture` stream in an unbroken 24/7 loop of fixed
      short-duration `.partial` file into `quarantine/` with an immutable
      `.quarantine_manifest.json` so `selection_dev` only ever contains genuine
      completed `10h15m` windows.
+
+The runner waits for free space before processing orphans or starting a window.
 """
 
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import re
 import signal
@@ -39,6 +42,7 @@ from quant_lakehouse import VALID_REGIONS, VALID_ROLES, write_immutable_json  # 
 WINDOW_RE = re.compile(
     r"-w([0-9]{2,})(?:\.\d+)?(?:\.ndjson\.gz|\.ndjson|\.jsonl\.zst)(?:\.\d+)?"
 )
+DEFAULT_MIN_START_FREE_GIB = 4.0
 
 
 def sd_notify_address(socket_path: str | None = None) -> str | bytes | None:
@@ -386,6 +390,19 @@ def sweep_orphaned_partials(
     return moved
 
 
+def _available_bytes(directory: Path) -> int:
+    """Read the capture user's available blocks, using an ancestor for a new directory."""
+    while True:
+        try:
+            stat = os.statvfs(directory)
+            return stat.f_bavail * stat.f_frsize
+        except FileNotFoundError:
+            parent = directory.parent
+            if parent == directory:
+                raise
+            directory = parent
+
+
 def run_rolling_loop(
     *,
     stream_name: str,
@@ -399,6 +416,7 @@ def run_rolling_loop(
     split_role: str = "selection_dev",
     remote_dir: str = "",
     evict_below_free_gib: float = 16.0,
+    min_start_free_gib: float = DEFAULT_MIN_START_FREE_GIB,
     max_windows: int = 0,
     failure_backoff_secs: float = 3.0,
     chronyc_fn: Callable[[], dict[str, Any]] = collect_chronyc_tracking,
@@ -414,18 +432,9 @@ def run_rolling_loop(
         raise ValueError(f"invalid collector_region: {collector_region!r}")
     if split_role not in VALID_ROLES:
         raise ValueError(f"invalid split_role: {split_role!r}")
-
-    output_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
-    quarantine_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
-
-    orphaned = sweep_orphaned_partials(
-        output_dir, quarantine_dir, collector_region=collector_region
-    )
-    backfilled = backfill_missing_quarantine_manifests(
-        quarantine_dir,
-        collector_region=collector_region,
-        stream_name=stream_name,
-    )
+    min_start_free_bytes = min_start_free_gib * (1 << 30)
+    if not math.isfinite(min_start_free_bytes) or min_start_free_bytes < 0:
+        raise ValueError("min_start_free_gib must be finite and nonnegative")
 
     stop_requested = False
     active_proc: subprocess.Popen | None = None
@@ -443,6 +452,8 @@ def run_rolling_loop(
     prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop)
     prev_sigint = signal.signal(signal.SIGINT, _handle_stop)
 
+    orphaned: list[str] = []
+    backfilled: list[str] = []
     completed_windows: list[str] = []
     quarantined_windows: list[str] = []
     health_snapshots: list[str] = []
@@ -504,6 +515,28 @@ def run_rolling_loop(
                 return False
             return True
 
+    def _wait_before_retry(delay_secs: float) -> None:
+        deadline = time.monotonic() + delay_secs
+        while not stop_requested and (remaining := deadline - time.monotonic()) > 0:
+            time.sleep(min(0.1, remaining))
+
+    def _wait_for_capture_space() -> bool:
+        reported_block = False
+        while not stop_requested:
+            bg_shippers[:] = [p for p in bg_shippers if p.poll() is None]
+            free_bytes = min(_available_bytes(output_dir), _available_bytes(quarantine_dir))
+            if free_bytes >= min_start_free_bytes:
+                if reported_block:
+                    notify_fn(b"STATUS=Capture disk space restored")
+                return not stop_requested
+            if not reported_block:
+                message = f"Waiting for capture disk space ({free_bytes} B free, {min_start_free_gib:g} GiB required)"
+                print(f"[rolling:{stream_name}] {message}", flush=True)
+                notify_fn(f"STATUS={message}".encode())
+                reported_block = True
+            _wait_before_retry(max(0.1, failure_backoff_secs))
+        return False
+
     notify_fn(b"READY=1")
     stop_watchdog, watchdog_thread = start_sd_watchdog(
         interval_secs=watchdog_interval_secs,
@@ -512,9 +545,19 @@ def run_rolling_loop(
     )
 
     try:
-        while not stop_requested:
-            # Reap finished background shippers so zero zombies accumulate.
-            bg_shippers = [p for p in bg_shippers if p.poll() is None]
+        needs_orphan_processing = True
+        while _wait_for_capture_space():
+            if needs_orphan_processing:
+                output_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+                quarantine_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+                orphaned = sweep_orphaned_partials(
+                    output_dir, quarantine_dir, collector_region=collector_region
+                )
+                backfilled = backfill_missing_quarantine_manifests(
+                    quarantine_dir, collector_region=collector_region, stream_name=stream_name
+                )
+                needs_orphan_processing = False
+                continue
 
             win_idx = next_window_index(output_dir, quarantine_dir, stream_name)
             started_epoch = time.time()
@@ -537,6 +580,8 @@ def run_rolling_loop(
                 "-output",
                 str(partial_path),
             ]
+            if stop_requested:
+                break
             print(
                 f"[rolling:{stream_name}] starting window w{win_idx:02d}: {campaign_id} ({window_duration})",
                 flush=True,
@@ -643,9 +688,7 @@ def run_rolling_loop(
             if max_windows > 0 and (len(completed_windows) + len(quarantined_windows)) >= max_windows:
                 break
 
-            deadline = time.time() + failure_backoff_secs
-            while not stop_requested and time.time() < deadline:
-                time.sleep(min(0.1, max(0.01, deadline - time.time())))
+            _wait_before_retry(failure_backoff_secs)
     finally:
         stop_watchdog.set()
         watchdog_thread.join(timeout=2.0)
@@ -695,6 +738,12 @@ def main() -> None:
     parser.add_argument("--split-role", choices=VALID_ROLES, default="selection_dev")
     parser.add_argument("--remote-dir", default=os.environ.get("ALEPH_PUBLIC_BRONZE_REMOTE", ""))
     parser.add_argument("--evict-below-free-gib", type=float, default=16.0)
+    parser.add_argument(
+        "--min-start-free-gib",
+        type=float,
+        default=DEFAULT_MIN_START_FREE_GIB,
+        help="Wait below this capture-user free-space floor before processing orphans or starting a window",
+    )
     parser.add_argument("--max-windows", type=int, default=0)
     parser.add_argument("--stall-warn-secs", type=float, default=None)
     parser.add_argument("--max-intra-window-stall-secs", type=float, default=None)
@@ -715,6 +764,7 @@ def main() -> None:
         split_role=args.split_role,
         remote_dir=args.remote_dir,
         evict_below_free_gib=args.evict_below_free_gib,
+        min_start_free_gib=args.min_start_free_gib,
         max_windows=args.max_windows,
         stall_warn_secs=args.stall_warn_secs,
         max_intra_window_stall_secs=args.max_intra_window_stall_secs,

@@ -649,20 +649,116 @@ class FlywheelSyncTests(unittest.TestCase):
 
     def test_low_water_priority_still_rehashes_old_archive_before_unlink(self) -> None:
         cap_dir, slow, backed = self._blocked_scan_fixture()
+        other = self._write_closed_segment(cap_dir / "bulk", "tokyo-bulk-20261121T100000Z-w14.ndjson.gz")
+        other_manifest = quant_lakehouse.seal_bronze_capture(
+            other, campaign_id="w14", collector_region="tokyo", split_role="selection_dev",
+            manifest_out=other.with_name(f"{other.name}.bronze_manifest.json"),
+        )
+        other.with_name(f"{other.name}.upload_receipt.json").write_text(json.dumps({
+            "schema_version": 1, "remote_uri": "gdrive://another-verified-object",
+            "sha256": other_manifest["capture_sha256"], "bytes": other_manifest["capture_bytes"],
+        }))
+        os.utime(other, (1_700_000_200, 1_700_000_200))
         original = backed.read_bytes()
         backed.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
         os.utime(backed, (1_700_000_100, 1_700_000_100))
-        with mock.patch.object(flywheel_sync, "seal_bronze_capture") as scan:
-            with self.assertRaisesRegex(ValueError, "refusing eviction"):
-                ship_public_bronze(
-                    cap_dir, collector_region="tokyo", split_role="selection_dev",
-                    evict_below_free_gib=16, min_evict_age_secs=600, now_epoch=1_700_010_000,
-                    disk_free_bytes_fn=lambda _: 14 << 30,
-                )
-        scan.assert_not_called()
+        result = ship_public_bronze(
+            cap_dir, collector_region="tokyo", split_role="selection_dev",
+            evict_below_free_gib=16, min_evict_age_secs=600, now_epoch=1_700_010_000,
+            disk_free_bytes_fn=lambda _: 14 << 30,
+        )
+        self.assertEqual(result["eviction_failure_count"], 1)
+        self.assertEqual(result["evicted"], [other.name])
+        self.assertEqual(result["pending_backup_count"], 1)
+        self.assertEqual(result["pending_backup_bytes"], slow.stat().st_size)
+        self.assertTrue(result["disk_below_eviction_threshold"])
         self.assertTrue(backed.exists())
         self.assertTrue(slow.exists())
         self.assertFalse(backed.with_name(f"{backed.name}.evicted.json").exists())
+
+    def test_drive_handoff_retains_archive_until_ready_marker_readback(self) -> None:
+        capture_dir = self.root / "captures"
+        lane = capture_dir / "crypto"
+        lane.mkdir(parents=True)
+        capture = lane / "tokyo-crypto-20261205T111554Z-w45.ndjson.gz"
+        with gzip.open(capture, "wt", encoding="utf-8") as target:
+            for offset, source, event in ((0, "binance", "message"), (36_900_000, "collector", "end")):
+                at = self.t0 + offset
+                target.write(json.dumps({
+                    "source": source, "event": event, "received_at_ms": at, "available_at_ms": at,
+                }) + "\n")
+        # A held-out source may never be opened even if it appears in the cap directory.
+        protected = lane / "tokyo-crypto-20261203T020723Z-w43.ndjson.gz"
+        protected.write_bytes(b"not a readable archive")
+        store: dict[str, bytes] = {}
+        ready_key = f"drive:/{capture.name}.drive-ready.json"
+        fail_marker = True
+
+        def runner(cmd: list[str], **_kwargs) -> subprocess.CompletedProcess:
+            action = cmd[1]
+            target = cmd[-1]
+            if action == "copyto":
+                assert "--immutable" in cmd
+                store[target] = Path(cmd[-2]).read_bytes()
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if action == "lsjson":
+                assert "--stat" in cmd
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"Size": len(store[target])}))
+            assert action == "hashsum" and "--download" in cmd
+            if target == ready_key and fail_marker:
+                raise subprocess.CalledProcessError(1, cmd)
+            digest = sha256(store[target]).hexdigest()
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{digest}  {Path(target).name}\n")
+
+        def run():
+            return ship_public_bronze(
+                capture_dir, collector_region="tokyo", split_role="selection_dev", remote_dir="drive:",
+                drive_handoff=True, evict_after_verify=True, min_evict_age_secs=0, which=lambda _: None, runner=runner,
+            )
+
+        self.assertEqual(run()["upload_failure_count"], 1)
+        self.assertTrue(capture.exists())
+        self.assertFalse(capture.with_name(f"{capture.name}.upload_receipt.json").exists())
+        fail_marker = False
+        result = run()
+        self.assertEqual(result["evicted"], [capture.name])
+        self.assertFalse(capture.exists())
+        self.assertTrue(protected.exists())
+        self.assertTrue(capture.with_name(f"{capture.name}.evicted.json").exists())
+        self.assertEqual(json.loads(store[ready_key])["verification"], "whole_download")
+
+    def test_drive_handoff_excludes_presealed_holdout_even_with_a_receipt(self) -> None:
+        capture_dir = self.root / "captures"
+        lane = capture_dir / "crypto"
+        lane.mkdir(parents=True)
+        cid = "tokyo-crypto-20261205T111554Z-w45"
+        capture = lane / f"{cid}.ndjson.gz"
+        data = gzip.compress(b'{"source":"collector","event":"end"}\n')
+        capture.write_bytes(data)
+        sealed_bytes = {"capture_sha256": sha256(data).hexdigest(), "capture_bytes": len(data)}
+        manifest = capture.with_name(f"{capture.name}.bronze_manifest.json")
+        manifest.write_text(json.dumps({
+            **sealed_bytes,
+            "artifact_kind": "bronze_public_capture",
+            "campaign_id": cid,
+            "collector_region": "tokyo",
+            "split_role": "holdout_vault",
+        }))
+        receipt = capture.with_name(f"{capture.name}.upload_receipt.json")
+        receipt.write_text(json.dumps({
+            "remote_uri": "gdrive://synthetic/archive",
+            "sha256": sealed_bytes["capture_sha256"],
+            "bytes": sealed_bytes["capture_bytes"],
+        }))
+        result = ship_public_bronze(
+            capture_dir, collector_region="tokyo", split_role="selection_dev", remote_dir="drive:",
+            drive_handoff=True, evict_after_verify=True, which=lambda _: None,
+        )
+        self.assertTrue(capture.exists())
+        self.assertEqual(result["evicted_count"], 0)
+        self.assertEqual(result["shipped_count"], 0)
+        self.assertFalse(capture.with_name(f"{capture.name}.evicted.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

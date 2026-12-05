@@ -1,10 +1,13 @@
 import json
 import os
+import signal
 import stat
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -125,6 +128,91 @@ with gzip.open(out_path, "wt", encoding="utf-8") as fh:
         self.assertTrue(w3_name.endswith("-w03.ndjson.gz"))
         self.assertTrue((out_dir / w3_name).exists())
         self.assertTrue((out_dir / f"{w3_name}.bronze_manifest.json").exists())
+
+    def test_low_free_space_leaves_orphans_in_place_and_stops_without_launch(self) -> None:
+        out_dir = self.root / "crypto"
+        out_dir.mkdir()
+        quar_dir = self.root / "quarantine"
+        orphan = out_dir / "tokyo-crypto-20261115T000000Z-w01.ndjson.gz.partial"
+        orphan.write_bytes(b"leftover-crash-bytes")
+
+        notices = []
+        # Root-reserved blocks remain free while the capture user is out of space.
+        disk = SimpleNamespace(f_bavail=0, f_bfree=2_000_000, f_frsize=4096)
+        with (
+            mock.patch("perp_rolling_runner.os.statvfs", return_value=disk),
+            mock.patch("perp_rolling_runner.time.sleep", side_effect=lambda _: signal.raise_signal(signal.SIGTERM)),
+            mock.patch(
+                "perp_rolling_runner.subprocess.Popen",
+                side_effect=AssertionError("launched under disk pressure"),
+            ),
+        ):
+            summary = run_rolling_loop(
+                stream_name="crypto",
+                output_dir=out_dir,
+                quarantine_dir=quar_dir,
+                perp_capture_bin=self.root / "unused_capture",
+                flywheel_script=self.root / "unused_shipper",
+                capture_args=["-binance", "BTCUSDT"],
+                max_windows=1,
+                chronyc_fn=dict,
+                cpu_stat_fn=dict,
+                notify_fn=lambda message: notices.append(message) or True,
+            )
+
+        self.assertTrue(orphan.is_file())
+        self.assertFalse(quar_dir.exists())
+        self.assertEqual(summary["orphaned_swept"], [])
+        self.assertEqual(summary["completed_windows"], [])
+        self.assertEqual((notices[0], notices[-1]), (b"READY=1", b"STOPPING=1"))
+
+    def test_rolling_capture_waits_for_space_at_start_and_between_windows(self) -> None:
+        gib = 1 << 30
+        available_bytes = gib - 1
+        waits = []
+        health_reads = 0
+        out_dir = self.root / "new_crypto"
+        fake_bin = self.root / "fake_perp_capture.py"
+        fake_shipper = self.root / "noop_flywheel.py"
+        self._make_fake_perp_capture(fake_bin)
+        fake_shipper.write_text("", encoding="utf-8")
+
+        def free_space(path):
+            if not path.exists():
+                raise FileNotFoundError(path)
+            return SimpleNamespace(f_bavail=available_bytes, f_frsize=1)
+
+        def allow_progress(message):
+            nonlocal available_bytes
+            if message.startswith(b"STATUS=Waiting"):
+                waits.append(len(list(out_dir.glob("*.ndjson.gz"))))
+                available_bytes = gib
+            return True
+
+        def capture_health():
+            nonlocal health_reads, available_bytes
+            health_reads += 1
+            if health_reads == 2:
+                available_bytes = gib - 1
+            return {}
+
+        with mock.patch("perp_rolling_runner.os.statvfs", side_effect=free_space):
+            summary = run_rolling_loop(
+                stream_name="crypto",
+                output_dir=out_dir,
+                quarantine_dir=self.root / "quarantine",
+                perp_capture_bin=fake_bin,
+                flywheel_script=fake_shipper,
+                capture_args=["-binance", "BTCUSDT"],
+                max_windows=2,
+                min_start_free_gib=1,
+                failure_backoff_secs=0.01,
+                chronyc_fn=capture_health,
+                cpu_stat_fn=dict,
+                notify_fn=allow_progress,
+            )
+        self.assertEqual(waits, [0, 1])
+        self.assertEqual(len(summary["completed_windows"]), 2)
 
     def test_oasis_installed_script_subset_is_self_contained(self):
         import re

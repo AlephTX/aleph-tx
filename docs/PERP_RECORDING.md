@@ -426,6 +426,12 @@ report, exact configuration and replay report together to reproduce a run.
 
 ## Oasis research archive
 
+The rolling runner checks capture-user free space before processing orphan
+files and before starting each window. `--min-start-free-gib` defaults to
+4 GiB and applies to both the output and quarantine paths. Below the
+threshold the runner waits and keeps its watchdog active. The archive
+process remains responsible for shipping and verified eviction.
+
 For a multi-venue campaign, keep public L2 updates and snapshots alongside
 the public trade tape. Preserve depth on both sides, sequence and transport
 events, and source and receipt timestamps. Count validated L2 bytes after
