@@ -1363,7 +1363,6 @@ fn same_kernel_funding_settles_at_pre_trade_inventory_and_settled_oracle_evidenc
         Level as RvLevel, MarketFrame as RvMarketFrame, Oracle as RvOracle,
         OracleMode as RvOracleMode,
     };
-
     let mk_rv_frame = |now_ms: u64,
                        p_bid: &str,
                        p_ask: &str,
@@ -1393,6 +1392,7 @@ fn same_kernel_funding_settles_at_pre_trade_inventory_and_settled_oracle_evidenc
                 book: RvBook {
                     market: mkt.into(),
                     timestamp_ms: now_ms,
+                    receipt_ms: None,
                     tradable: true,
                     bids: vec![RvLevel {
                         price: dec(bid),

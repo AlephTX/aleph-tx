@@ -1,0 +1,409 @@
+use super::*;
+use crate::strategy::sequential_basis::{SequentialAction, SequentialLeg, SequentialState};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EpisodeSide {
+    BuyPrimary,
+    SellPrimary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EpisodeOutcome {
+    Paired,
+    UnpairedRecovery,
+    Unfilled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryLiquidity {
+    Maker,
+    Taker,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrimaryEntryFill {
+    pub liquidity: EntryLiquidity,
+    pub base_qty: Decimal,
+    pub quote_usd: Decimal,
+    pub fee_usd: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelWindowFill {
+    pub cancel_requested_ms: u64,
+    pub cancel_effective_ms: u64,
+    pub venue_ms: u64,
+    pub observed_ms: u64,
+}
+
+pub(super) struct OpeningFill {
+    pub(super) qty: Decimal,
+    pub(super) price: Decimal,
+    pub(super) fee_usd: f64,
+    pub(super) venue_ms: u64,
+    pub(super) observed_ms: u64,
+    pub(super) liquidity: EntryLiquidity,
+    pub(super) primary: bool,
+    pub(super) cancel_window: Option<CancelWindowFill>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReplayEpisode {
+    pub decision_ms: u64,
+    pub dispatch_ms: u64,
+    pub side: EpisodeSide,
+    pub outcome: EpisodeOutcome,
+    pub terminal_ms: u64,
+    pub terminal_primary_qty: Decimal,
+    pub terminal_hedge_qty: Decimal,
+    pub funding_evidence_complete: bool,
+    pub realized_pnl_usd: f64,
+    pub fees_usd: f64,
+    pub realized_funding_usd: f64,
+    pub gross_turnover_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_fill_venue_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_fill_observed_ms: Option<u64>,
+    pub cancel_window_fill_events: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_cancel_window_fill: Option<CancelWindowFill>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparable_primary_entry_fill: Option<PrimaryEntryFill>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "state")]
+pub enum EpisodePath {
+    PriorEpisodeActive { blocked_by_decision_ms: u64 },
+    FlatEntryDispatched,
+    FlatHold { reason: String },
+    FlatNonEntryAction,
+    EvaluationUnavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EpisodePathSpan {
+    pub first_decision_ms: u64,
+    pub last_decision_ms: u64,
+    pub decision_count: u64,
+    #[serde(flatten)]
+    pub path: EpisodePath,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EpisodeLedgerStatus {
+    Reconciled,
+    OverlappingOpenings,
+    TerminalExposure,
+    IncompleteFunding,
+    ReconciliationFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EpisodeLedger {
+    pub status: EpisodeLedgerStatus,
+    pub episodes: Vec<ReplayEpisode>,
+    pub decision_path: Vec<EpisodePathSpan>,
+}
+
+#[derive(Clone, Copy)]
+struct AccountControl {
+    pnl: f64,
+    fees: f64,
+    turnover: f64,
+    paired: u64,
+    cancel_fills: u64,
+}
+
+struct ActiveEpisode {
+    row: ReplayEpisode,
+    before: AccountControl,
+}
+
+#[derive(Default)]
+pub(super) struct EpisodeRecorder {
+    active: Option<ActiveEpisode>,
+    closed: Vec<ReplayEpisode>,
+    decision_path: Vec<EpisodePathSpan>,
+    failure: Option<EpisodeLedgerStatus>,
+}
+
+impl EpisodeRecorder {
+    fn observe_fill(&mut self, fill: OpeningFill) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        let row = &mut active.row;
+        row.first_fill_venue_ms.get_or_insert(fill.venue_ms);
+        row.first_fill_observed_ms.get_or_insert(fill.observed_ms);
+        if let Some(cancel) = fill.cancel_window {
+            row.cancel_window_fill_events += 1;
+            row.first_cancel_window_fill.get_or_insert(cancel);
+        }
+        if fill.primary {
+            let entry = row
+                .comparable_primary_entry_fill
+                .get_or_insert(PrimaryEntryFill {
+                    liquidity: fill.liquidity,
+                    base_qty: Decimal::ZERO,
+                    quote_usd: Decimal::ZERO,
+                    fee_usd: 0.0,
+                });
+            entry.base_qty += fill.qty;
+            entry.quote_usd += fill.qty * fill.price;
+            entry.fee_usd += fill.fee_usd;
+        }
+    }
+}
+
+impl same_kernel::SameKernelSession<'_> {
+    fn episode_control(&self) -> AccountControl {
+        AccountControl {
+            pnl: self.ledger.realized_pnl_usd,
+            fees: self.ledger.fees_usd,
+            turnover: self.ledger.traded_notional_usd,
+            paired: self.st.entries_filled,
+            cancel_fills: self.st.cancel_in_flight_toxic_fills,
+        }
+    }
+
+    pub(super) fn start_episode(&mut self, at: u64, req: &SameKernelSubmitReq) {
+        if self.episodes.is_none()
+            || !matches!(req.kind, SameKernelOrderKind::Leg1 { is_entry: true })
+        {
+            return;
+        }
+        let before = self.episode_control();
+        let trace = self.episodes.as_mut().expect("recorder enabled");
+        if trace.failure.is_some() {
+            return;
+        }
+        // Average-cost accounting has no unambiguous per-intent split for an overlapping opening.
+        if trace.active.is_some() || !self.inv_primary.is_zero() || !self.inv_hedge.is_zero() {
+            trace.failure = Some(EpisodeLedgerStatus::OverlappingOpenings);
+            return;
+        }
+        trace.active = Some(ActiveEpisode {
+            before,
+            row: ReplayEpisode {
+                decision_ms: at,
+                dispatch_ms: at,
+                side: if req.is_buy == (req.leg == SequentialLeg::Entropy) {
+                    EpisodeSide::BuyPrimary
+                } else {
+                    EpisodeSide::SellPrimary
+                },
+                outcome: EpisodeOutcome::Unfilled,
+                terminal_ms: at,
+                terminal_primary_qty: Decimal::ZERO,
+                terminal_hedge_qty: Decimal::ZERO,
+                funding_evidence_complete: false,
+                realized_pnl_usd: 0.0,
+                fees_usd: 0.0,
+                realized_funding_usd: 0.0,
+                gross_turnover_usd: 0.0,
+                first_fill_venue_ms: None,
+                first_fill_observed_ms: None,
+                cancel_window_fill_events: 0,
+                first_cancel_window_fill: None,
+                comparable_primary_entry_fill: None,
+            },
+        });
+    }
+
+    pub(super) fn record_ioc_entry_fill(
+        &mut self,
+        order: &SameKernelPendingOrder,
+        at: u64,
+        qty: Decimal,
+        price: Decimal,
+        fee_usd: f64,
+    ) {
+        self.record_episode_fill(OpeningFill {
+            qty,
+            price,
+            fee_usd,
+            venue_ms: at,
+            observed_ms: at,
+            liquidity: EntryLiquidity::Taker,
+            primary: order.leg == SequentialLeg::Entropy,
+            cancel_window: None,
+        });
+    }
+
+    pub(super) fn record_episode_fill(&mut self, fill: OpeningFill) {
+        if let Some(recorder) = &mut self.episodes {
+            recorder.observe_fill(fill);
+        }
+    }
+
+    pub(super) fn record_episode_path(&mut self, at: u64, action: Option<&SequentialAction>) {
+        let Some(trace) = self.episodes.as_mut().filter(|t| t.failure.is_none()) else {
+            return;
+        };
+        let path = if let Some(active) = &trace.active {
+            EpisodePath::PriorEpisodeActive {
+                blocked_by_decision_ms: active.row.decision_ms,
+            }
+        } else {
+            match action {
+                Some(SequentialAction::DispatchLeg1 { is_entry: true, .. }) => {
+                    EpisodePath::FlatEntryDispatched
+                }
+                Some(SequentialAction::Hold { reason }) => EpisodePath::FlatHold {
+                    reason: (*reason).into(),
+                },
+                Some(_) => EpisodePath::FlatNonEntryAction,
+                None => EpisodePath::EvaluationUnavailable,
+            }
+        };
+        if let Some(previous) = trace.decision_path.last_mut()
+            && previous.path == path
+            && self
+                .cfg
+                .execution_latency
+                .decision_interval_ms
+                .is_some_and(|interval| {
+                    previous.last_decision_ms.checked_add(interval.get()) == Some(at)
+                })
+        {
+            previous.last_decision_ms = at;
+            previous.decision_count += 1;
+        } else {
+            trace.decision_path.push(EpisodePathSpan {
+                first_decision_ms: at,
+                last_decision_ms: at,
+                decision_count: 1,
+                path,
+            });
+        }
+    }
+
+    pub(super) fn close_episode_if_flat(&mut self, at: u64) {
+        if !self.inv_primary.is_zero()
+            || !self.inv_hedge.is_zero()
+            || !self.no_open_orders()
+            || !self.pending_cancels.is_empty()
+            || *self.engine.state() != SequentialState::Idle
+        {
+            return;
+        }
+        let after = self.episode_control();
+        let Some(trace) = self.episodes.as_mut() else {
+            return;
+        };
+        let Some(ActiveEpisode { mut row, before }) = trace.active.take() else {
+            return;
+        };
+        row.outcome = if after.paired > before.paired {
+            EpisodeOutcome::Paired
+        } else if row.first_fill_venue_ms.is_some() {
+            EpisodeOutcome::UnpairedRecovery
+        } else {
+            EpisodeOutcome::Unfilled
+        };
+        row.terminal_ms = at;
+        row.realized_pnl_usd = after.pnl - before.pnl;
+        row.fees_usd = after.fees - before.fees;
+        row.gross_turnover_usd = after.turnover - before.turnover;
+        trace.closed.push(row);
+    }
+
+    pub(super) fn finalize_episode_ledger(
+        &mut self,
+        terminal_drain: Option<bool>,
+    ) -> Option<EpisodeLedger> {
+        let control = self.episode_control();
+        let trace = self.episodes.take()?;
+        let funding = self.funding_tracker.realized_funding_net_usd();
+        let status = if let Some(status) = trace.failure {
+            status
+        } else if trace.active.is_some() || terminal_drain == Some(false) {
+            EpisodeLedgerStatus::TerminalExposure
+        } else if !self.funding_tracker.evidence_complete() {
+            EpisodeLedgerStatus::IncompleteFunding
+        } else {
+            let settled = self.funding_tracker.episode_cash_by_slot.as_ref()?;
+            return Some(trace.reconcile(control, settled, funding));
+        };
+        Some(EpisodeLedger {
+            status,
+            episodes: Vec::new(),
+            decision_path: trace.decision_path,
+        })
+    }
+}
+
+impl EpisodeRecorder {
+    fn reconcile(
+        mut self,
+        controls: AccountControl,
+        settled: &std::collections::BTreeMap<(u64, bool), f64>,
+        native_funding: f64,
+    ) -> EpisodeLedger {
+        let mut all_assigned = true;
+        for (&(slot, _), &cash) in settled {
+            if cash == 0.0 {
+                continue;
+            }
+            let index = self
+                .closed
+                .partition_point(|episode| episode.terminal_ms < slot);
+            match self.closed.get_mut(index) {
+                Some(episode) if episode.first_fill_venue_ms.is_some_and(|fill| fill < slot) => {
+                    episode.realized_funding_usd += cash;
+                }
+                _ => all_assigned = false,
+            }
+        }
+        let close = |sum: f64, expected: f64| {
+            (sum - expected).abs() <= 1e-9_f64.max(expected.abs() * 1e-12)
+        };
+        let passes = all_assigned
+            && close(
+                self.closed.iter().map(|e| e.realized_pnl_usd).sum(),
+                controls.pnl,
+            )
+            && close(self.closed.iter().map(|e| e.fees_usd).sum(), controls.fees)
+            && close(
+                self.closed.iter().map(|e| e.gross_turnover_usd).sum(),
+                controls.turnover,
+            )
+            && close(
+                self.closed.iter().map(|e| e.realized_funding_usd).sum(),
+                native_funding,
+            )
+            && self
+                .closed
+                .iter()
+                .filter(|e| e.outcome == EpisodeOutcome::Paired)
+                .count() as u64
+                == controls.paired
+            && self
+                .closed
+                .iter()
+                .map(|e| e.cancel_window_fill_events)
+                .sum::<u64>()
+                == controls.cancel_fills;
+        if !passes {
+            return EpisodeLedger {
+                status: EpisodeLedgerStatus::ReconciliationFailed,
+                episodes: Vec::new(),
+                decision_path: self.decision_path,
+            };
+        }
+        for episode in &mut self.closed {
+            episode.funding_evidence_complete = true;
+        }
+        EpisodeLedger {
+            status: EpisodeLedgerStatus::Reconciled,
+            episodes: self.closed,
+            decision_path: self.decision_path,
+        }
+    }
+}

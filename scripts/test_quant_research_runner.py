@@ -135,11 +135,18 @@ class QuantResearchRunnerTest(unittest.TestCase):
             self.assertEqual(unrun["recommended_status"], "INCOMPLETE_EVIDENCE")
             self.assertIn("missing_param_neighborhood", unrun["kill_reason"])
 
+            unbound = healthy_metrics(with_duration=True)
+            unbound["latency_cohorts"]["310/310_feed250"]["windows"][0]["tape_sha256"] = "0" * 64
+            rejected = evaluate(unbound)
+            self.assertEqual(rejected["recommended_status"], "INCOMPLETE_EVIDENCE")
+            self.assertIn("missing_matching_window_tape_evidence", rejected["kill_reason"])
+
             for arm in [report["param_neighborhood"][0], report["latency_cohorts"]["310/310_feed250"]]:
                 del arm["funding_evidence_complete"], arm["funding_attribution"]
-            # Negative pre-funding amounts alone cannot establish an economic loss.
-            report["param_neighborhood"][0]["net_usd"] = -1.0
-            report["latency_cohorts"]["310/310_feed250"]["net_cash_usd"] = -1.0
+                for row in arm["windows"]:
+                    del row["funding_evidence_complete"]
+                    # Negative pre-funding amounts alone cannot establish an economic loss.
+                    row["net_cash_usd"] = -1.0
             uncovered = evaluate(report)
             self.assertEqual(uncovered["recommended_status"], "REJECTED_INCOMPLETE_COVERAGE")
             self.assertIn("incomplete_neighbor_funding", uncovered["kill_reason"])
@@ -222,7 +229,8 @@ class QuantResearchRunnerTest(unittest.TestCase):
             inp = root / "killed.json"
             inv = root / "inventory.ndjson"
             bad = healthy_metrics()
-            bad["latency_cohorts"]["310/310_feed250"]["net_cash_usd"] = -12.0  # type: ignore[index]
+            for row in bad["latency_cohorts"]["310/310_feed250"]["windows"]:
+                row["net_cash_usd"] = -2.0
             inp.write_text(json.dumps(bad), encoding="utf-8")
 
             proc_kill = subprocess.run(

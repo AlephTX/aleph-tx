@@ -369,10 +369,10 @@ fn track02_async_8h_vs_1h_funding_computes_paired_daily_carry_without_false_flat
         FundingCarryExitConfig, FundingCarryExitDecision, Track02ExtensionsConfig,
         evaluate_track02_carry_exit_from_clock,
     };
-
     let mk_rv_book = |ms: u64, market: &str, bid: &str, ask: &str| Book {
         market: market.into(),
         timestamp_ms: ms,
+        receipt_ms: None,
         tradable: true,
         bids: vec![Level {
             price: dec(bid),

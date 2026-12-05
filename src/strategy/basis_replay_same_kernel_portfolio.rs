@@ -478,7 +478,7 @@ impl<'a> same_kernel::SameKernelSession<'a> {
                 && self.inv_primary.abs() <= self.dust
                 && self.inv_hedge.abs() <= self.dust
         });
-        let rep = build_basis_replay_report(FinalizeReportInput {
+        let mut rep = build_basis_replay_report(FinalizeReportInput {
             cfg: self.cfg,
             frame_count: self.st.frame_count,
             warmup_ticks: self.st.warmup_ticks,
@@ -528,6 +528,7 @@ impl<'a> same_kernel::SameKernelSession<'a> {
                 .funding_tracker
                 .finalize(self.ledger.realized_pnl_usd - self.ledger.fees_usd),
         })?;
+        rep.episode_ledger = self.finalize_episode_ledger(terminal_drain_verified);
         Ok((rep, port_blocked))
     }
 }

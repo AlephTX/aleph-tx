@@ -216,6 +216,7 @@ mod tests {
             witness: Some(WitnessedSettlement {
                 at_ms: SLOT,
                 exchange_time_ms: SLOT,
+                available_at_ms: None,
                 rate,
                 long_cash_low_per_base: Decimal::new(-3, 2),
                 long_cash_high_per_base: Decimal::new(-1, 2),

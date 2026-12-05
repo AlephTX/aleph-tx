@@ -22,6 +22,8 @@ use tokio::{
 };
 
 pub mod lighter;
+pub mod publication;
+use publication::{Endpoint, Publication, Recorder, read_json};
 
 const MAX_ROWS: usize = 500;
 const DAY_MS: u64 = 86_400_000;
@@ -111,6 +113,8 @@ pub struct Proof {
     pub policy: Policy,
     pub raw: RawEvidence,
     pub audit: Audit,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publication: Option<Publication>,
 }
 
 impl Policy {
@@ -188,6 +192,19 @@ impl Policy {
 }
 
 pub async fn collect(policy: &Policy, first: u64, last: u64) -> Result<Proof> {
+    collect_inner(policy, first, last, None).await
+}
+
+pub async fn observe(policy: &Policy, slot: u64) -> Result<Proof> {
+    collect_inner(policy, slot, slot, Some(Recorder::start(slot, slot)?)).await
+}
+
+async fn collect_inner(
+    policy: &Policy,
+    first: u64,
+    last: u64,
+    recorder: Option<Recorder>,
+) -> Result<Proof> {
     let addresses = policy.validate()?;
     policy.window(first, last)?;
     let end = last
@@ -198,18 +215,22 @@ pub async fn collect(policy: &Policy, first: u64, last: u64) -> Result<Proof> {
         "the requested funding slot has not completed its guard window"
     );
     let info = HyperliquidInfo::new(Network::Mainnet)?;
-    let market_rates = info
-        .info(json!({
+    let market_rates = read_json(
+        info.info_request(json!({
             "type": "fundingHistory", "coin": policy.coin, "startTime": first, "endTime": end
-        }))
-        .await?;
+        })),
+        Endpoint::MarketHistory,
+        recorder.as_ref(),
+    )
+    .await?;
     let budget = Mutex::new(VecDeque::new());
     let public_ledger: BTreeMap<_, Vec<LedgerEvent>> = futures::stream::iter(addresses)
         .map(|address| {
             let info = &info;
             let budget = &budget;
+            let recorder = recorder.as_ref();
             async move {
-                let rows = collect_ledger(info, policy, &address, first, last, budget)
+                let rows = collect_ledger(info, policy, &address, first, last, budget, recorder)
                     .await
                     .context("read public funding witness ledger")?;
                 Ok::<_, anyhow::Error>((address, rows))
@@ -224,10 +245,15 @@ pub async fn collect(policy: &Policy, first: u64, last: u64) -> Result<Proof> {
         market_rates,
         public_ledger,
     };
+    let publication = recorder.map(|recorder| recorder.finish(&raw)).transpose()?;
+    if let Some(receipt) = &publication {
+        receipt.availability_ms(&raw, first, last, false, raw.public_ledger.len())?;
+    }
     Ok(Proof {
         policy: policy.clone(),
         audit: reconcile(policy, &raw)?,
         raw,
+        publication,
     })
 }
 
@@ -259,6 +285,7 @@ async fn collect_ledger(
     first: u64,
     last: u64,
     budget: &Mutex<VecDeque<Instant>>,
+    recorder: Option<&Recorder>,
 ) -> Result<Vec<LedgerEvent>> {
     let mut windows = vec![(first, last)];
     let mut selected = Vec::new();
@@ -267,11 +294,14 @@ async fn collect_ledger(
         let end = last
             .checked_add(policy.funding_guard_ms)
             .context("ledger time overflow")?;
-        let page: Vec<LedgerEvent> = info
-            .info(json!({
+        let page: Vec<LedgerEvent> = read_json(
+            info.info_request(json!({
                 "type": "userFunding", "user": address, "startTime": first, "endTime": end
-            }))
-            .await?;
+            })),
+            Endpoint::PublicLedger,
+            recorder,
+        )
+        .await?;
         if page.len() >= MAX_ROWS {
             // A capped response can cut one timestamp in the middle of its
             // markets. Read disjoint slot windows so the full timestamp survives.
@@ -343,6 +373,7 @@ pub fn reconcile(policy: &Policy, raw: &RawEvidence) -> Result<Audit> {
                 Ok(witness) => audit.witnessed_settlements.push(WitnessedSettlement {
                     at_ms,
                     exchange_time_ms: rate.time,
+                    available_at_ms: None,
                     rate: rate.funding_rate,
                     long_cash_low_per_base: witness.0,
                     long_cash_high_per_base: witness.1,

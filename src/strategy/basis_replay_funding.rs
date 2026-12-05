@@ -142,6 +142,7 @@ pub(super) struct FundingTimelineTracker {
     seen_authoritative_hedge_ms: BTreeSet<u64>,
     unverified_slot_estimates: BTreeMap<u64, (Option<f64>, Option<f64>)>,
     passive_funding: Option<PassiveFundingTiming>,
+    pub(super) episode_cash_by_slot: Option<BTreeMap<(u64, bool), f64>>,
     /// Chronological inventory transitions `(ts_ms, is_post_action, inv_primary, inv_hedge)`.
     pos_timeline: Vec<(u64, bool, Decimal, Decimal)>,
 }
@@ -177,7 +178,13 @@ impl FundingTimelineTracker {
                 .filter(|e| e.leg1_passive_wait_ms > 0)
                 .map(|_| Default::default()),
             pos_timeline: vec![(0, false, Decimal::ZERO, Decimal::ZERO)],
+            episode_cash_by_slot: None,
         }
+    }
+
+    pub(super) fn with_episode_cash(mut self, enabled: bool) -> Self {
+        self.episode_cash_by_slot = enabled.then(BTreeMap::new);
+        self
     }
 
     pub(super) fn observe_entry_carry(
@@ -497,6 +504,7 @@ mod tests {
         let witness = crate::strategy::relative_value::WitnessedSettlement {
             at_ms: 1_000,
             exchange_time_ms: 1_001,
+            available_at_ms: None,
             rate: Decimal::new(1, 4),
             long_cash_low_per_base: Decimal::new(-3, 2),
             long_cash_high_per_base: Decimal::new(-1, 2),

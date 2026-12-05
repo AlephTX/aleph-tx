@@ -39,6 +39,9 @@ impl FundingTimelineTracker {
     ) {
         let (old_cash, old_width) = settlement.lower_and_width(previous);
         let (cash, width) = settlement.lower_and_width(inventory);
+        if let Some(by_slot) = &mut self.episode_cash_by_slot {
+            by_slot.insert((settlement.at_ms, is_primary), cash);
+        }
         self.funding_range_width_usd += width - old_width;
         let (realized, leg_events, currency, basis) = if is_primary {
             (

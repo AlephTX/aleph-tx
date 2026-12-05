@@ -29,6 +29,7 @@ fn quant_alpha_v2_skips_empty_placeholder_frames_without_panic_flat_and_with_ope
     let placeholder_book = |idx: usize, at: u64| Book {
         market: cfg.pair.legs[idx].market.clone(),
         timestamp_ms: at,
+        receipt_ms: None,
         tradable: false,
         bids: Vec::new(),
         asks: Vec::new(),
@@ -45,6 +46,7 @@ fn quant_alpha_v2_skips_empty_placeholder_frames_without_panic_flat_and_with_ope
     let valid_leg = |idx: usize, at: u64, bid: &str, ask: &str| Book {
         market: cfg.pair.legs[idx].market.clone(),
         timestamp_ms: at,
+        receipt_ms: None,
         tradable: true,
         bids: vec![level(bid, "0.10")],
         asks: vec![level(ask, "1")],

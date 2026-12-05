@@ -45,6 +45,149 @@ fn passive(rep: &BasisReplayReport) -> PassiveLeg1Attribution {
 }
 
 #[test]
+fn episode_ledger_attributes_inflight_fill_and_funding_visible_after_close() {
+    use super::same_kernel_episodes::{
+        EntryLiquidity, EpisodeLedgerStatus, EpisodeOutcome, EpisodePath,
+    };
+
+    let mut cfg = passive_cfg(100, 200);
+    cfg.window.eval_end_ms = 1_800;
+    cfg.execution_latency.episode_ledger = true;
+    let slot = 1_300;
+    let mut frames = vec![
+        frame(1_000, "99.99", "100.00"),
+        frame(1_100, "99.99", "100.00"),
+        frame(1_160, "99.97", "99.98"),
+        frame(slot, "99.98", "99.99"),
+        frame(1_400, "100.22", "100.23"),
+        frame(1_800, "100.22", "100.23"),
+        frame(2_000, "100.22", "100.23"),
+    ];
+    frames[2].primary.source_ms = 1_120;
+    for f in &mut frames {
+        f.funding_clock = Some(FundingClockSample {
+            next_settlement_ms: if f.now_ms < slot { slot } else { 2_200 },
+            ..Default::default()
+        });
+    }
+    for (leg, rate) in [(0, "0.0002"), (1, "0.00005")] {
+        frames[5].leg_settlements[leg].push(LegSettledFunding {
+            at_ms: slot,
+            rate: dec(rate),
+            oracle_price: dec("100"),
+            settlement_currency: "USDC".into(),
+            pricing_basis: "public_ledger".into(),
+            witness: None,
+        });
+    }
+    let rep = run_same_kernel_basis_replay(&cfg, &frames).unwrap();
+    assert_eq!(rep.terminal_drain_verified, Some(true));
+    let trace = rep.episode_ledger.as_ref().unwrap();
+    assert_eq!(trace.status, EpisodeLedgerStatus::Reconciled);
+    assert_eq!(trace.episodes.len(), 1);
+    let episode = &trace.episodes[0];
+    assert_eq!(episode.decision_ms, 1_000);
+    assert_eq!(episode.terminal_ms, 1_400);
+    assert_eq!(episode.outcome, EpisodeOutcome::Paired);
+    assert_eq!(episode.first_fill_venue_ms, Some(1_120));
+    assert_eq!(episode.first_fill_observed_ms, Some(1_160));
+    let cancel = episode.first_cancel_window_fill.unwrap();
+    assert_eq!(cancel.cancel_requested_ms, 1_100);
+    assert_eq!(cancel.cancel_effective_ms, slot);
+    assert_eq!(episode.cancel_window_fill_events, 1);
+    assert_eq!(
+        episode
+            .comparable_primary_entry_fill
+            .as_ref()
+            .unwrap()
+            .liquidity,
+        EntryLiquidity::Maker,
+    );
+    assert!(episode.realized_funding_usd < 0.0);
+    assert_eq!(
+        episode.realized_funding_usd,
+        rep.funding_attribution
+            .as_ref()
+            .unwrap()
+            .realized_funding_net_usd
+    );
+    assert_eq!(episode.realized_pnl_usd, rep.realized_pnl_usd);
+    assert_eq!(episode.fees_usd, rep.fees_usd);
+    assert_eq!(episode.gross_turnover_usd, rep.traded_notional_usd);
+    assert_eq!(
+        trace.decision_path[0].path,
+        EpisodePath::FlatEntryDispatched
+    );
+    assert!(matches!(
+        trace.decision_path[1].path,
+        EpisodePath::PriorEpisodeActive {
+            blocked_by_decision_ms: 1_000
+        }
+    ));
+
+    cfg.execution_latency.episode_ledger = false;
+    let legacy_json =
+        serde_json::to_value(run_same_kernel_basis_replay(&cfg, &frames).unwrap()).unwrap();
+    assert!(
+        !legacy_json
+            .as_object()
+            .unwrap()
+            .contains_key("episode_ledger")
+    );
+    let mut stripped = serde_json::to_value(rep).unwrap();
+    stripped.as_object_mut().unwrap().remove("episode_ledger");
+    assert_eq!(legacy_json, stripped);
+}
+
+#[test]
+fn episode_ledger_records_a_zero_cash_unfilled_entry() {
+    use super::same_kernel_episodes::{EpisodeLedgerStatus, EpisodeOutcome};
+
+    let mut cfg = passive_cfg(100, 200);
+    cfg.window.eval_end_ms = 1_100;
+    cfg.execution_latency.episode_ledger = true;
+    let frames = [
+        frame(1_000, "99.99", "100.00"),
+        frame(1_100, "99.99", "100.00"),
+        frame(1_300, "99.99", "100.00"),
+        frame(1_301, "99.99", "100.00"),
+        frame(2_000, "99.99", "100.00"),
+    ];
+    let rep = run_same_kernel_basis_replay(&cfg, &frames).unwrap();
+    let trace = rep.episode_ledger.unwrap();
+    assert_eq!(trace.status, EpisodeLedgerStatus::Reconciled);
+    let [episode] = trace.episodes.as_slice() else {
+        panic!("one opening attempt expected")
+    };
+    assert_eq!(episode.outcome, EpisodeOutcome::Unfilled);
+    assert_eq!(episode.first_fill_venue_ms, None);
+    assert_eq!(episode.terminal_ms, 1_301);
+    assert_eq!(episode.gross_turnover_usd, 0.0);
+    assert_eq!(episode.fees_usd, 0.0);
+    assert_eq!(episode.realized_funding_usd, 0.0);
+}
+
+#[test]
+fn episode_ledger_never_guesses_an_attribution_for_overlapping_openings() {
+    use super::same_kernel_episodes::EpisodeLedgerStatus;
+
+    let mut cfg = base_same_kernel_cfg(1_000, 2_000);
+    cfg.execution_latency.episode_ledger = true;
+    let rep = run_same_kernel_basis_replay(
+        &cfg,
+        &[
+            frame(1_000, "99.99", "100.00"),
+            frame(1_100, "99.99", "100.00"),
+        ],
+    )
+    .unwrap();
+    assert!(rep.entries_filled > 1);
+    let trace = rep.episode_ledger.unwrap();
+    assert_eq!(trace.status, EpisodeLedgerStatus::OverlappingOpenings);
+    assert!(trace.episodes.is_empty());
+}
+
+#[test]
 fn passive_alo_crossing_at_arrival_is_rejected_without_fill_or_fee() {
     let mut cfg = passive_cfg(500, 0);
     cfg.execution_latency.primary_order_delay_ms = 20;
@@ -516,6 +659,7 @@ fn delayed_passive_fill_books_witnessed_cash_when_both_inputs_are_visible() {
     let witness = crate::strategy::relative_value::WitnessedSettlement {
         at_ms: slot,
         exchange_time_ms: slot,
+        available_at_ms: None,
         rate: dec("0.0001"),
         long_cash_low_per_base: dec("-0.02"),
         long_cash_high_per_base: dec("-0.01"),

@@ -10,6 +10,11 @@ candidate strategies against five falsification attacks and emits a structured
 3. Worst single 10h window survival & drawdown check
 4. Extra-bps cost breakeven sweep (`0 / 0.25 / 0.50 / 1.00 bp`)
 5. Latency / HTTP-429 degradation slope check (`10/310` vs `310/310_feed250`)
+
+Strict comparative reports identify every scored row in `windows` with a unique
+`window_id` and `tape_sha256`. A portfolio uses a mapping from pair identifiers to
+SHA-256 digests. A single-tape replay uses one digest. Use lowercase hexadecimal.
+All arms must use the same window and tape identities as the primary report.
 """
 
 from __future__ import annotations
@@ -17,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from collections import defaultdict
 from dataclasses import dataclass
@@ -33,6 +39,9 @@ from audit_multiple_testing_overfitting import risk_adjusted_metrics  # noqa: E4
 DEFAULT_COST_SWEEP_BPS: tuple[float, ...] = (0.0, 0.25, 0.50, 1.00)
 TEN_HOUR_CONTINUOUS_MS: int = 36_000_000
 DEFAULT_MAX_CONTINUOUS_GAP_MS: int = 60_000
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+WINDOW_NET_KEYS = ("net_cash_usd", "portfolio_net_cash_usd", "net_usd", "mtm_net_usd", "net_liquidation_pnl",
+                   "net", "pnl_usd", "pnl")
 
 
 def select_track03_split_block(
@@ -1048,20 +1057,11 @@ def attack_loso_concentration(
     }
 
 
-def _normalize_neighbors(
-    raw_neighbors: Any, *, require_funding: bool = False, carry_mode: bool = False
-) -> tuple[list[dict[str, Any]], float | None]:
-    if raw_neighbors is None:
-        return [], None
-    entries: list[dict[str, Any]] = []
-    baseline_net: float | None = None
-
+def _neighbor_items(raw_neighbors: Any, *, preserve_invalid: bool = False) -> list[tuple[str, Mapping[str, Any]]]:
     items: list[tuple[str, Mapping[str, Any]]] = []
     if isinstance(raw_neighbors, Mapping):
         if isinstance(raw_neighbors.get("neighbors"), list):
-            return _normalize_neighbors(
-                raw_neighbors["neighbors"], require_funding=require_funding, carry_mode=carry_mode
-            )
+            return _neighbor_items(raw_neighbors["neighbors"], preserve_invalid=preserve_invalid)
         for k, v in raw_neighbors.items():
             if isinstance(v, Mapping):
                 items.append((str(k), v))
@@ -1069,16 +1069,30 @@ def _normalize_neighbors(
                 f = _finite_float(v)
                 if f is not None:
                     items.append((str(k), {"net_cash_usd": f}))
+                elif preserve_invalid:
+                    items.append((str(k), {}))
     elif isinstance(raw_neighbors, list):
         for idx, v in enumerate(raw_neighbors):
             if isinstance(v, Mapping):
                 label = str(v.get("label") or v.get("param") or v.get("name") or f"neighbor_{idx + 1}")
                 items.append((label, v))
+            elif preserve_invalid:
+                items.append((f"neighbor_{idx + 1}", {}))
+    return items
 
-    for label, obj in items:
+
+def _normalize_neighbors(
+    raw_neighbors: Any, *, require_funding: bool = False, carry_mode: bool = False, strict_window_scores: bool = False
+) -> tuple[list[dict[str, Any]], float | None]:
+    entries: list[dict[str, Any]] = []
+    baseline_net: float | None = None
+    for label, obj in _neighbor_items(raw_neighbors):
         net_keys = ("net_cash_usd", "portfolio_net_cash_usd", "net_usd", "mtm_net_usd", "net")
-        net = (extract_funding_aware_net(obj, net_keys, carry_mode=carry_mode)
-               if require_funding else _first_finite(obj, net_keys))
+        if strict_window_scores:
+            net = _cohort_net_usd(obj, carry_mode=carry_mode, strict_window_scores=True)
+        else:
+            net = (extract_funding_aware_net(obj, net_keys, carry_mode=carry_mode)
+                   if require_funding else _first_finite(obj, net_keys))
         if require_funding and net is None and isinstance(obj.get("windows"), list):
             net = _cohort_net_usd(obj, carry_mode=carry_mode)
         if net is None and isinstance(obj.get("windows"), list):
@@ -1109,10 +1123,12 @@ def attack_param_neighborhood(
     thresholds: BreakerThresholds,
     *,
     require_funding: bool = False,
+    strict_window_scores: bool = False,
 ) -> dict[str, Any]:
     """Attack 2: Parameter neighborhood perturbation cliff (`+/-10%`, `+/-20%`)."""
     neighbors, embedded_baseline = _normalize_neighbors(
-        raw_neighbors, require_funding=require_funding, carry_mode=thresholds.funding_carry_mode
+        raw_neighbors, require_funding=require_funding, carry_mode=thresholds.funding_carry_mode,
+        strict_window_scores=strict_window_scores,
     )
     eff_baseline = baseline_net_usd if baseline_net_usd is not None else embedded_baseline
 
@@ -1396,7 +1412,12 @@ def attack_cost_breakeven_sweep(
     }
 
 
-def _cohort_net_usd(cohort: Mapping[str, Any], *, carry_mode: bool = False) -> float | None:
+def _cohort_net_usd(
+    cohort: Mapping[str, Any], *, carry_mode: bool = False, strict_window_scores: bool = False
+) -> float | None:
+    if strict_window_scores:
+        rows, _ = _window_tape_binding(cohort, carry_mode=carry_mode)
+        return math.fsum(net for _, net in rows.values()) if rows else None
     net = extract_funding_aware_net(
         cohort,
         ("net_cash_usd", "portfolio_net_cash_usd", "terminal_net_equity_delta_usd", "net_eq_usd", "net_usd", "net"),
@@ -1408,15 +1429,100 @@ def _cohort_net_usd(cohort: Mapping[str, Any], *, carry_mode: bool = False) -> f
     return net
 
 
+LATENCY_REPORT_FIELDS = frozenset({"net_cash_usd", "portfolio_net_cash_usd", "windows", "by_window_eq_usd",
+                                   "net_usd", "terminal_net_equity_delta_usd", "net_eq_usd"})
+
+
+def _window_tape_binding(payload: Any, *, carry_mode: bool) -> tuple[dict[str, tuple[Any, float]], dict[str, Any]]:
+    """Read strict evidence from scored rows without accepting synthetic or inferred window IDs."""
+    rows = payload.get("windows") if isinstance(payload, Mapping) else payload
+    if not isinstance(rows, list) or not rows:
+        return {}, {"issue": "missing_windows"}
+    result = {}
+    for index, row in enumerate(rows):
+        label = row.get("window_id") if isinstance(row, Mapping) else None
+        if not isinstance(label, str) or not label or label.strip() != label:
+            return {}, {"issue": "missing_or_invalid_window_id", "row": index}
+        if label in result:
+            return {}, {"issue": "duplicate_window_id", "window_id": label}
+        hashes = row.get("tape_sha256")
+        if isinstance(hashes, str) and SHA256_RE.fullmatch(hashes):
+            canonical = hashes
+        elif isinstance(hashes, Mapping) and hashes and all(
+            isinstance(pair, str) and bool(pair) and pair.strip() == pair
+            and isinstance(digest, str) and SHA256_RE.fullmatch(digest) for pair, digest in hashes.items()
+        ):
+            canonical = tuple(sorted(hashes.items()))
+        else:
+            return {}, {"issue": "missing_or_invalid_tape_sha256", "window_id": label}
+        net = extract_funding_aware_net(row, WINDOW_NET_KEYS, carry_mode=carry_mode)
+        if net is None or not math.isfinite(net):
+            return {}, {"issue": "missing_or_invalid_window_net", "window_id": label}
+        result[label] = canonical, net
+    return result, {}
+
+
+def _strict_latency_items(raw: Any) -> list[tuple[str, Any]]:
+    if isinstance(raw, Mapping):
+        explicit_pair = "baseline" in raw and ("degraded" in raw or "stressed" in raw)
+        if not explicit_pair and LATENCY_REPORT_FIELDS.intersection(raw):
+            return [(str(raw.get("label") or "degraded"), raw)]
+        return [(str(key), report) for key, report in raw.items()]
+    if isinstance(raw, list):
+        return [(str(report.get("label") or index) if isinstance(report, Mapping) else str(index), report)
+                for index, report in enumerate(raw)]
+    return []
+
+
+def _apply_strict_window_binding(
+    attack: dict[str, Any], center: Any, center_windows: Sequence[Mapping[str, Any]],
+    variants: list[tuple[str, Any]], *, carry_mode: bool, require_center_scores: Sequence[Any] = (),
+) -> None:
+    """Bind scored reports before their metrics can decide a strict verdict."""
+    expected, error = _window_tape_binding(center, carry_mode=carry_mode)
+    scored = [(row["window_id"], row["net_cash_usd"]) for row in center_windows]
+    if not error and (len(scored) != len(expected) or dict(scored) != {k: net for k, (_, net) in expected.items()}):
+        error = {"issue": "center_scoring_rows_do_not_match_binding"}
+    errors = [{"cohort": "center", **error}] if error else []
+    for label, report in variants:
+        found, error = _window_tape_binding(report, carry_mode=carry_mode)
+        if not error and expected:
+            if found.keys() != expected.keys():
+                error = {"issue": "window_id_set_mismatch", "missing_windows": sorted(expected.keys() - found.keys()),
+                         "extra_windows": sorted(found.keys() - expected.keys())}
+            else:
+                changed = sorted(wid for wid in expected if found[wid][0] != expected[wid][0])
+                if changed:
+                    error = {"issue": "tape_sha256_mismatch", "windows": changed}
+                elif any(report is baseline for baseline in require_center_scores):
+                    changed = sorted(wid for wid in expected if not math.isclose(
+                        found[wid][1], expected[wid][1], rel_tol=1e-9, abs_tol=1e-9
+                    ))
+                    if changed:
+                        error = {"issue": "center_window_net_mismatch", "windows": changed}
+        if error:
+            errors.append({"cohort": label, **error})
+    if errors:
+        attack.update(status="BREAKER_KILLED", passed=False, metrics={}, counterexamples=[
+            {"reason": "missing_matching_window_tape_evidence", **error} for error in errors
+        ])
+    else:
+        attack["metrics"]["window_tape_binding_window_count"] = len(expected)
+
+
 def _extract_latency_cohorts(
     raw_cohorts: Any,
     fallback_baseline_net: float | None,
     *,
     carry_mode: bool = False,
     fallback_funding_complete: bool | None = None,
+    strict_window_scores: bool = False,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     if raw_cohorts is None:
         return None, []
+
+    def cohort_net(cohort: Mapping[str, Any]) -> float | None:
+        return _cohort_net_usd(cohort, carry_mode=carry_mode, strict_window_scores=strict_window_scores)
 
     entries: list[dict[str, Any]] = []
     if isinstance(raw_cohorts, Mapping):
@@ -1425,8 +1531,8 @@ def _extract_latency_cohorts(
             deg_key = "degraded" if "degraded" in raw_cohorts else "stressed"
             d = raw_cohorts.get(deg_key)
             if isinstance(b, Mapping) and isinstance(d, Mapping):
-                b_net = _cohort_net_usd(b, carry_mode=carry_mode)
-                d_net = _cohort_net_usd(d, carry_mode=carry_mode)
+                b_net = cohort_net(b)
+                d_net = cohort_net(d)
                 if b_net is None or d_net is None:
                     return None, []
                 b_norm = dict(b)
@@ -1439,7 +1545,7 @@ def _extract_latency_cohorts(
                 for k, v in raw_cohorts.items():
                     if k in ("baseline", deg_key) or not isinstance(v, Mapping):
                         continue
-                    net = _cohort_net_usd(v, carry_mode=carry_mode)
+                    net = cohort_net(v)
                     if net is not None:
                         extra = dict(v)
                         extra["label"] = str(v.get("label") or k)
@@ -1448,19 +1554,8 @@ def _extract_latency_cohorts(
                 return b_norm, degraded_list
             return None, []
         # Could be single degraded cohort passed via --degraded
-        if any(
-            k in raw_cohorts
-            for k in (
-                "net_cash_usd",
-                "portfolio_net_cash_usd",
-                "windows",
-                "by_window_eq_usd",
-                "net_usd",
-                "terminal_net_equity_delta_usd",
-                "net_eq_usd",
-            )
-        ):
-            deg_net = _cohort_net_usd(raw_cohorts, carry_mode=carry_mode)
+        if LATENCY_REPORT_FIELDS.intersection(raw_cohorts):
+            deg_net = cohort_net(raw_cohorts)
             if deg_net is not None and fallback_baseline_net is not None:
                 base = {"label": "10/310", "net_cash_usd": fallback_baseline_net}
                 if fallback_funding_complete is not None:
@@ -1471,7 +1566,7 @@ def _extract_latency_cohorts(
                 return base, [deg]
         for k, v in raw_cohorts.items():
             if isinstance(v, Mapping):
-                net = _cohort_net_usd(v, carry_mode=carry_mode)
+                net = cohort_net(v)
                 if net is not None:
                     item = dict(v)
                     item["label"] = str(v.get("label") or k)
@@ -1481,7 +1576,7 @@ def _extract_latency_cohorts(
         for idx, v in enumerate(raw_cohorts):
             if not isinstance(v, Mapping):
                 continue
-            net = _cohort_net_usd(v, carry_mode=carry_mode)
+            net = cohort_net(v)
             if net is not None:
                 item = dict(v)
                 item["label"] = str(v.get("label") or f"cohort_{idx + 1}")
@@ -1542,11 +1637,12 @@ def attack_latency_degradation(
     *,
     require_funding: bool = False,
     fallback_funding_complete: bool | None = None,
+    strict_window_scores: bool = False,
 ) -> dict[str, Any]:
     """Attack 5: Latency / 429 degradation slope check across all non-baseline cohorts."""
     base, degs = _extract_latency_cohorts(
         raw_cohorts, fallback_baseline_net, carry_mode=thresholds.funding_carry_mode,
-        fallback_funding_complete=fallback_funding_complete,
+        fallback_funding_complete=fallback_funding_complete, strict_window_scores=strict_window_scores,
     )
     if base is None or not degs:
         killed = thresholds.strict
@@ -1724,7 +1820,8 @@ def run_breaker_suite(
                 raw_latency = mapping_siblings
 
     a1 = attack_loso_concentration(symbol_nets, cfg)
-    a2 = attack_param_neighborhood(raw_neighbors, total_net_usd, cfg, require_funding=funding_required and cfg.strict)
+    a2 = attack_param_neighborhood(raw_neighbors, total_net_usd, cfg, require_funding=funding_required and cfg.strict,
+                                    strict_window_scores=cfg.strict)
     a3 = attack_worst_window(
         windows,
         cfg,
@@ -1737,7 +1834,32 @@ def run_breaker_suite(
         raw_latency, total_net_usd, cfg,
         require_funding=funding_required and cfg.strict,
         fallback_funding_complete=funding_ev["funding_evidence_complete"] if funding_required else None,
+        strict_window_scores=cfg.strict,
     )
+    if cfg.strict:
+        _, selected_split = select_track03_split_block(unwrapped, split_role) if isinstance(unwrapped, Mapping) else (
+            None, None
+        )
+        center = selected_split if selected_split is not None else unwrapped
+        neighbors = _neighbor_items(raw_neighbors, preserve_invalid=True)
+        if neighbors:
+            _apply_strict_window_binding(
+                a2, center, windows, neighbors, carry_mode=cfg.funding_carry_mode,
+                require_center_scores=[neighbor for _, neighbor in neighbors if
+                                       _first_finite(neighbor, ("perturbation_pct", "delta_pct", "pct")) == 0.0],
+            )
+        latency_variants = _strict_latency_items(raw_latency)
+        if latency_variants:
+            baseline, _ = _extract_latency_cohorts(
+                raw_latency, total_net_usd, carry_mode=cfg.funding_carry_mode, strict_window_scores=True,
+            )
+            baseline_rows = baseline.get("windows") if baseline is not None else None
+            _apply_strict_window_binding(
+                a5, center, windows, latency_variants, carry_mode=cfg.funding_carry_mode,
+                require_center_scores=[report for _, report in latency_variants
+                                       if isinstance(report, Mapping) and baseline_rows is not None
+                                       and report.get("windows") is baseline_rows],
+            )
 
     capacity = None
     if isinstance(unwrapped, dict):
@@ -1774,6 +1896,7 @@ def run_breaker_suite(
         "schema": "alephtx_quant_breaker_report_v1",
         "verdict": verdict,
         "strict": cfg.strict,
+        **({"window_tape_binding_required": True} if cfg.strict else {}),
         "capacity_evidence": capacity,
         "split_role": split_role,
         "coverage_sufficient_10h": coverage["coverage_sufficient_10h"],
@@ -1820,7 +1943,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--min-neighbor-survival", type=float, default=0.75)
     parser.add_argument("--min-breakeven-bps", type=float, default=0.25)
     parser.add_argument("--max-latency-drop-pct", type=float, default=50.0)
-    parser.add_argument("--strict", action="store_true", help="Fail closed if any of the 5 attacks lacks data")
+    parser.add_argument("--strict", action="store_true",
+                        help="Require all five attacks and matching window IDs and tape SHA-256")
     args = parser.parse_args(argv)
 
     payload = json.loads(args.input.read_text(encoding="utf-8"))

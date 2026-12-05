@@ -28,7 +28,7 @@ impl FundingEvent<'_> {
     ) -> bool {
         match self {
             Self::Price(event) => event.at_ms > prev && event.at_ms <= now && event.valid(schedule),
-            Self::Witness(event) => event.exchange_time_ms <= now && event.valid(schedule, guard),
+            Self::Witness(event) => event.observable_at_ms() <= now && event.valid(schedule, guard),
         }
     }
 }
@@ -178,6 +178,7 @@ mod tests {
             .push(WitnessedSettlement {
                 at_ms: payment.at_ms,
                 exchange_time_ms: evidence.now_ms,
+                available_at_ms: None,
                 rate: payment.rate,
                 long_cash_low_per_base: Decimal::from(-3),
                 long_cash_high_per_base: Decimal::from(-2),

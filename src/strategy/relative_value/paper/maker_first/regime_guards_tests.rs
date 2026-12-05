@@ -1,5 +1,4 @@
 use super::*;
-
 fn pair_book(cfg: &MakerFirstConfig, at: u64, maker_mid: f64, hedge_mid: f64) -> MakerFirstEvent {
     let half_spread = 0.1_f64;
     let fmt = |v: f64| -> Decimal { Decimal::from_f64_retain(v).unwrap().round_dp(4) };
@@ -17,6 +16,7 @@ fn pair_book(cfg: &MakerFirstConfig, at: u64, maker_mid: f64, hedge_mid: f64) ->
             Book {
                 market: cfg.pair.legs[0].market.clone(),
                 timestamp_ms: at,
+                receipt_ms: None,
                 tradable: true,
                 bids: vec![level(m_bid, "1")],
                 asks: vec![level(m_ask, "1")],
@@ -26,6 +26,7 @@ fn pair_book(cfg: &MakerFirstConfig, at: u64, maker_mid: f64, hedge_mid: f64) ->
             Book {
                 market: cfg.pair.legs[1].market.clone(),
                 timestamp_ms: at,
+                receipt_ms: None,
                 tradable: true,
                 bids: vec![level(h_bid, "1")],
                 asks: vec![level(h_ask, "1")],
@@ -38,7 +39,6 @@ fn pair_book(cfg: &MakerFirstConfig, at: u64, maker_mid: f64, hedge_mid: f64) ->
         leg_oracles: None,
     }
 }
-
 #[test]
 fn slow_cascade_throttles_opening_bid_halts_severe_drop_and_never_touches_closing() {
     const H: u64 = 3_600_000;

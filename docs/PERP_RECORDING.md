@@ -303,6 +303,16 @@ Raw archive SHA-256
   report percentile upper bounds from fixed buckets and the observed maximum.
   Joined inputs still pass the strategy checks for economics and risk.
   Compiling requires a complete raw footer and writes a new output file only.
+- Set `preserve_book_receipts` to `true` to retain each book's original
+  `receipt_ms` along with its venue `timestamp_ms`. Track 02 falls back to
+  `timestamp_ms` when reading an older tape without `receipt_ms`.
+- To compile raw events directly onto a causal 10 ms clock, set
+  `arrival_grid` to `{"start_ms": ..., "end_ms": ...}` and enable
+  `precise_times`. Use aligned endpoints within the audited capture span.
+  Each tick uses only events available through that tick. Grid mode retains
+  book receipts and requires `available_at_ms` on every funding witness.
+  `require_witness_availability` also enforces this requirement in sampled
+  mode. Missing funding slots remain a separate replay coverage check.
 - Supply an independent equity reference as `reference.kind = "external"`
   with observations containing `available_at_ms` and an `oracle` object
   from the replay schema. Include ordered `equity_sessions` with the
@@ -603,6 +613,37 @@ Funding forecasts still use only observations available at the signal.
 Lighter's context supplies its last settled epoch and mark price. Repeated
 context messages from a completed epoch cannot become next-slot forecasts.
 The witnessed payment archive contributes to cash accounting during replay.
+
+### Prospective publication receipts
+
+Use `cross_venue perp-funding-observe VENUE POLICY SLOT_MS` for one current
+hourly slot. The command records the full HTTP response body's SHA-256, UTC
+receipt time and monotonic request and receipt offsets for each public market
+and ledger call. The latest receipt bounds when this collector had the complete
+proof. Ledger timestamps still determine which position owed funding. A
+publication receipt is available only for an observation completed within ten
+minutes of its slot. A rate or nearby oracle quote alone does not prove the
+funding amount.
+
+Use [the independent funding observer](../scripts/capture_funding_publications.py)
+with a protected JSON list containing one `venue` and `policy` per contract.
+Choose `hyperliquid` or `lighter` and give the path to the corresponding
+public witness policy. Run it at least 60 seconds after the hour and retry within
+the same observation window for missing witnesses. It records partial attempts
+separately and preserves the first complete proof. It calls public endpoints
+and does not require exchange credentials.
+
+For continuous replay, pass one JSON array of observed proofs per leg to
+`perp-compile --precise-times`. The compiler reaudits each proof, checks the
+contract, and emits its witnessed settlement on the first frame at or after the
+receipt time. Exact 10 ms compilation requires publication receipts. Retain
+proof files outside Git, including the unverified attempts.
+
+To audit round trips in `basis-portfolio-replay`, opt in to
+`execution_latency.episode_ledger` in the replay configuration. Use the `episodes`
+and `decision_path` fields only when the ledger status is `reconciled`. The
+ledger accounts for entry, exit, recovery and verified funding cash. The existing
+native summary remains available when the ledger cannot allocate the costs.
 
 The 2026-11-06 ETH capture crossed the 20:00 UTC payment in 33 minutes of
 public data. Both clock policies emitted one audited settlement per leg in

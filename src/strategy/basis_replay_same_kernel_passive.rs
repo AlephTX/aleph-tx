@@ -431,7 +431,8 @@ impl same_kernel::SameKernelSession<'_> {
                 count_traded_notional: true,
             },
         )?;
-        rest.fees_usd += self.ledger.fees_usd - prev_fees;
+        let fee_usd = self.ledger.fees_usd - prev_fees;
+        rest.fees_usd += fee_usd;
         self.funding_tracker.observe_passive_fill(
             raw.source_ms,
             frame.now_ms,
@@ -451,6 +452,27 @@ impl same_kernel::SameKernelSession<'_> {
         let mid = ((raw.bid_px + raw.ask_px) * Decimal::new(5, 1) - ord.limit_price) * q;
         let markout = mid.to_f64().unwrap_or(0.0) * if ord.is_buy { 1.0 } else { -1.0 };
         let in_cancel_window = rest.cancel.is_some_and(|c| raw.source_ms >= c.requested_ms);
+        if self.episodes.is_some() {
+            use super::same_kernel_episodes::{CancelWindowFill, EntryLiquidity, OpeningFill};
+            self.record_episode_fill(OpeningFill {
+                qty: q,
+                price: ord.limit_price,
+                fee_usd,
+                venue_ms: raw.source_ms,
+                observed_ms: frame.now_ms,
+                liquidity: EntryLiquidity::Maker,
+                primary: true,
+                cancel_window: rest
+                    .cancel
+                    .filter(|_| in_cancel_window)
+                    .map(|c| CancelWindowFill {
+                        cancel_requested_ms: c.requested_ms,
+                        cancel_effective_ms: c.effective_ms,
+                        venue_ms: raw.source_ms,
+                        observed_ms: frame.now_ms,
+                    }),
+            });
+        }
         if in_cancel_window {
             self.st.cancel_in_flight_toxic_fills += 1;
         }

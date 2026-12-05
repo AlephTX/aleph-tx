@@ -1250,15 +1250,14 @@ pub struct FaultInjectionComparison {
 /// under a `+25 bp` mid-flight price jump at `t = 150 ms`.
 pub fn simulate_midflight_jump_comparison() -> Result<FaultInjectionComparison> {
     use crate::{order_budget::OrderBudgetConfig, venues::VenueRegistry};
-
     let registry = VenueRegistry::default();
     let hl_cap = registry.resolve_execution_capability("hyperliquid", "base", "crypto")?;
     let lighter_cap = registry.resolve_execution_capability("lighter", "standard", "crypto")?;
     let legs = [&hl_cap, &lighter_cap];
-
     let mk_book = |market: &str, ts_ms: u64, bid: Decimal, ask: Decimal| Book {
         market: market.to_string(),
         timestamp_ms: ts_ms,
+        receipt_ms: None,
         tradable: true,
         bids: vec![Level {
             price: bid,
@@ -1455,6 +1454,7 @@ mod tests {
         Book {
             market: market.to_string(),
             timestamp_ms: NOW_MS,
+            receipt_ms: None,
             tradable: true,
             bids: bids
                 .into_iter()

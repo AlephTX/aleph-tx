@@ -38,6 +38,7 @@ pub(super) struct SameKernelSession<'a> {
     pub(super) last_hm: f64,
     pub(super) last_mid_eq_delta_usd: f64,
     pub(super) funding_tracker: FundingTimelineTracker,
+    pub(super) episodes: Option<same_kernel_episodes::EpisodeRecorder>,
     pub(super) st: SameKernelStats,
 }
 
@@ -127,81 +128,14 @@ impl<'a> SameKernelSession<'a> {
             last_pm: 0.0,
             last_hm: 0.0,
             last_mid_eq_delta_usd: 0.0,
-            funding_tracker: FundingTimelineTracker::new(cfg.track02_extensions),
+            funding_tracker: FundingTimelineTracker::new(cfg.track02_extensions)
+                .with_episode_cash(cfg.execution_latency.episode_ledger),
+            episodes: cfg.execution_latency.episode_ledger.then(Default::default),
             st: SameKernelStats::default(),
         })
     }
 
-    fn effective_delay_ms(&mut self, leg: SequentialLeg) -> u64 {
-        let base = match leg {
-            SequentialLeg::Entropy => self.cfg.execution_latency.primary_order_delay_ms,
-            SequentialLeg::Lighter => self.cfg.execution_latency.hedge_order_delay_ms,
-        };
-        let span = self.cfg.execution_latency.order_delay_jitter_ms;
-        if span == 0 {
-            return base;
-        }
-        self.jitter_state.as_mut().map_or(base, |st| {
-            base.saturating_add(splitmix64_next(st) % span.saturating_add(1))
-        })
-    }
-
-    pub(super) fn submit_and_dispatch(
-        &mut self,
-        req: SameKernelSubmitReq,
-        frame: &BasisReplayFrame,
-    ) -> Result<Option<SequentialAction>> {
-        let delay = self.effective_delay_ms(req.leg);
-        let (gw, market_id) = match req.leg {
-            SequentialLeg::Entropy => (&mut self.entropy_gw, self.entropy_market_id),
-            SequentialLeg::Lighter => (&mut self.lighter_gw, self.lighter_market_id),
-        };
-        let gw_order_id = gw
-            .submit_quote(&OrderSubmitRequest {
-                client_id: req.client_id.clone(),
-                market_id,
-                side: if req.is_buy {
-                    OmsSide::Buy
-                } else {
-                    OmsSide::Sell
-                },
-                // SimVenueGateway only holds resting handles for Alo/Gtt; finish_gw_order checks `order.time_in_force`.
-                time_in_force: if req.time_in_force.is_post_only() {
-                    OmsTimeInForce::Alo
-                } else {
-                    OmsTimeInForce::Gtt
-                },
-                reduce_only: req.reduce_only,
-                price: req.limit_price,
-                qty: req.qty,
-            })?
-            .order_id;
-        self.record_dispatch_budget(req.leg, frame.now_ms);
-        self.last_cancel_or_order_ms = Some(frame.now_ms);
-        let order = SameKernelPendingOrder {
-            kind: req.kind,
-            leg: req.leg,
-            client_id: req.client_id,
-            gw_order_id,
-            is_buy: req.is_buy,
-            qty: req.qty,
-            limit_price: req.limit_price,
-            time_in_force: req.time_in_force,
-            reduce_only: req.reduce_only,
-            exec_at_ms: if delay == 0 {
-                0
-            } else {
-                frame.now_ms.saturating_add(delay)
-            },
-        };
-        if order.exec_at_ms > frame.now_ms {
-            self.pending_orders.push(order);
-            return Ok(None);
-        }
-        self.finish_gw_order(frame, order)
-    }
-
-    fn finish_gw_order(
+    pub(super) fn finish_gw_order(
         &mut self,
         frame: &BasisReplayFrame,
         order: SameKernelPendingOrder,
@@ -277,6 +211,14 @@ impl<'a> SameKernelSession<'a> {
         } else {
             "canceled"
         };
+        if self.episodes.is_some()
+            && filled > Decimal::ZERO
+            && (matches!(order.kind, SameKernelOrderKind::Leg1 { is_entry: true })
+                || order.leg == SequentialLeg::Entropy
+                    && matches!(order.kind, SameKernelOrderKind::Leg2 { is_entry: true, .. }))
+        {
+            self.record_ioc_entry_fill(&order, now_ms, filled, avg_px, fee_usd);
+        }
         let vis_primary = self.last_visible_primary.as_ref().unwrap_or(&frame.primary);
         let vis_hedge = self.last_visible_hedge.as_ref().unwrap_or(&frame.hedge);
         let term_inp = SequentialLegTerminalInput {
@@ -669,6 +611,9 @@ impl<'a> SameKernelSession<'a> {
             }
         }
 
+        if self.episodes.is_some() {
+            self.close_episode_if_flat(now_ms);
+        }
         if decision_tick
             && self.no_open_orders()
             && let (Some(raw_vp), Some(raw_vh)) = (fed_p, fed_h)
@@ -750,7 +695,12 @@ impl<'a> SameKernelSession<'a> {
             {
                 self.st.latency_blocked_entries += 1;
             }
+            if decision_tick && !in_warmup && !in_drain {
+                self.record_episode_path(now_ms, Some(&act));
+            }
             self.handle_action(frame, act)?;
+        } else if decision_tick && !in_warmup && !in_drain {
+            self.record_episode_path(now_ms, None);
         }
 
         if (self.inv_primary + self.inv_hedge).abs() > self.dust {
@@ -781,6 +731,9 @@ impl<'a> SameKernelSession<'a> {
                 .unwrap_or(0.0);
         self.last_primary = Some(frame.primary.clone());
         self.last_hedge = Some(frame.hedge.clone());
+        if self.episodes.is_some() {
+            self.close_episode_if_flat(now_ms);
+        }
         Ok(())
     }
 }

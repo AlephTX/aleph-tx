@@ -19,6 +19,10 @@ pub(super) fn validate_passive_replay_config(cfg: &BasisReplayConfig) -> Result<
 
 pub(super) fn require_legacy_compatible(cfg: &BasisReplayConfig) -> Result<()> {
     ensure!(
+        !cfg.execution_latency.episode_ledger,
+        "episode_ledger requires the same-kernel evaluator"
+    );
+    ensure!(
         cfg.track02_extensions
             .is_none_or(|ext| ext.leg1_passive_wait_ms == 0),
         "passive Leg 1 requires the same-kernel evaluator"
@@ -436,7 +440,7 @@ fn collect_leg_settlements(
     for w in &leg.witnessed_settlements {
         if w.at_ms > 0
             && w.at_ms <= now_ms
-            && w.exchange_time_ms <= now_ms
+            && (w.exchange_time_ms..=now_ms).contains(&w.observable_at_ms())
             && w.exchange_time_ms >= w.at_ms
             && w.valid_cash_bounds()
             && seen_at_ms.insert(w.at_ms)

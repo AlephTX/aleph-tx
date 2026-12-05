@@ -770,6 +770,7 @@ fn lighter_domains_do_not_share_market_ids_or_disconnects() {
     ));
 }
 
+mod dual_clocks;
 mod funding_publication;
 
 #[test]

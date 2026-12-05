@@ -281,6 +281,7 @@ mod tests {
         Book {
             market: market.to_string(),
             timestamp_ms: 1_000_000,
+            receipt_ms: None,
             tradable: true,
             bids: vec![Level {
                 price: d(bid),

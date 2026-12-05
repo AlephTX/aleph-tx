@@ -43,7 +43,6 @@ fn cycle(at: u64) -> Cycle {
         cash_exit_triggered: false,
     }
 }
-
 #[test]
 fn ten_hours_use_every_timer_with_sparse_tape_and_different_leg_schedules() {
     let mut cfg = funding_config();
@@ -59,7 +58,6 @@ fn ten_hours_use_every_timer_with_sparse_tape_and_different_leg_schedules() {
     assert_eq!(f.pause_windows, 10);
     assert_eq!(f.planned_pause_ms, 10 * 6_001);
 }
-
 #[test]
 fn configuration_requires_cancel_delivery_close_and_clock_budgets() {
     let mut cfg = funding_config();
@@ -378,11 +376,11 @@ fn settlement_config() -> MakerFirstConfig {
     });
     cfg
 }
-
 fn witnessed(at_ms: u64, rate: &str, low_per_base: &str, high_per_base: &str) -> WitnessedSettlement {
     WitnessedSettlement {
         at_ms,
         exchange_time_ms: at_ms + 50,
+        available_at_ms: None,
         rate: d(rate),
         long_cash_low_per_base: d(low_per_base),
         long_cash_high_per_base: d(high_per_base),
@@ -690,6 +688,7 @@ fn carry_drift_adjustment_penalizes_adverse_caps_favorable_and_respects_freshnes
             Book {
                 market: cfg.pair.legs[0].market.clone(),
                 timestamp_ms: at,
+                receipt_ms: None,
                 tradable: true,
                 bids: vec![Level {
                     price: d("1000.0"),
@@ -705,6 +704,7 @@ fn carry_drift_adjustment_penalizes_adverse_caps_favorable_and_respects_freshnes
             Book {
                 market: cfg.pair.legs[1].market.clone(),
                 timestamp_ms: at,
+                receipt_ms: None,
                 tradable: true,
                 bids: vec![Level {
                     price: d("1000.20"),

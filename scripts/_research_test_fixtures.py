@@ -1,5 +1,24 @@
 """Synthetic reports for research pipeline integration tests."""
 
+from hashlib import sha256
+
+
+def attach_tape_binding(report):
+    """Label every synthetic scored variant with the same synthetic cohort."""
+    for row in report["windows"]:
+        row["tape_sha256"] = sha256(row["window_id"].encode()).hexdigest()
+    reports = [*report["param_neighborhood"], *report["latency_cohorts"].values()]
+    center_net = sum(row.get("net_cash_usd", row.get("portfolio_net_cash_usd")) for row in report["windows"])
+    for variant in reports:
+        factor = variant.get("net_cash_usd", variant.get("net_usd")) / center_net
+        variant["windows"] = [
+            {"window_id": row["window_id"], "tape_sha256": row["tape_sha256"],
+             "net_cash_usd": row.get("net_cash_usd", row.get("portfolio_net_cash_usd")) * factor,
+             **({"funding_evidence_complete": True} if variant.get("funding_evidence_complete") else {})}
+            for row in report["windows"]
+        ]
+    return report
+
 
 def healthy_metrics(*, with_funding=True, with_duration=False):
     """Synthetic realized zero funding for each marked symbol, neighbor, and latency arm."""
@@ -42,7 +61,7 @@ def healthy_metrics(*, with_funding=True, with_duration=False):
             neighbor.update(_audited_funding(neighbor["net_usd"]))
         for cohort in result["latency_cohorts"].values():
             cohort.update(_audited_funding(cohort["net_cash_usd"]))
-    return result
+    return attach_tape_binding(result)
 
 
 def _audited_funding(net):

@@ -41,14 +41,18 @@ impl HyperliquidInfo {
 
     pub(crate) async fn info<T: DeserializeOwned>(&self, query: serde_json::Value) -> Result<T> {
         Ok(self
-            .client
-            .post(format!("{}/info", self.base_url))
-            .json(&query)
+            .info_request(query)
             .send()
             .await?
             .error_for_status()?
             .json()
             .await?)
+    }
+
+    pub(crate) fn info_request(&self, query: serde_json::Value) -> reqwest::RequestBuilder {
+        self.client
+            .post(format!("{}/info", self.base_url))
+            .json(&query)
     }
 
     pub async fn perpetual_dexs(&self) -> Result<Vec<Option<PerpDex>>> {

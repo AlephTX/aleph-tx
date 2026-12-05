@@ -905,6 +905,7 @@ fn witnessed_funding_is_booked_as_a_range_and_requires_boundary_guard() {
         .push(WitnessedSettlement {
             at_ms: payment.at_ms,
             exchange_time_ms: payment.at_ms + 28,
+            available_at_ms: None,
             rate: payment.rate,
             long_cash_low_per_base: d("-2.801"),
             long_cash_high_per_base: d("-2.799"),

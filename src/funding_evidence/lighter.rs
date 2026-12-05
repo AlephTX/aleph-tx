@@ -79,6 +79,8 @@ pub struct Proof {
     pub policy: Policy,
     pub raw: RawEvidence,
     pub audit: Audit,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publication: Option<Publication>,
 }
 
 impl Policy {
@@ -109,6 +111,19 @@ impl Policy {
 }
 
 pub async fn collect(policy: &Policy, first: u64, last: u64) -> Result<Proof> {
+    collect_inner(policy, first, last, None).await
+}
+
+pub async fn observe(policy: &Policy, slot: u64) -> Result<Proof> {
+    collect_inner(policy, slot, slot, Some(Recorder::start(slot, slot)?)).await
+}
+
+async fn collect_inner(
+    policy: &Policy,
+    first: u64,
+    last: u64,
+    recorder: Option<Recorder>,
+) -> Result<Proof> {
     let pools = policy.validate(first, last)?;
     let end = last
         .checked_add(policy.funding_guard_ms)
@@ -132,14 +147,14 @@ pub async fn collect(policy: &Policy, first: u64, last: u64) -> Result<Proof> {
         market_id: u16,
         market_type: String,
     }
-    let identity: MarketDetails = client
-        .get(format!("{BASE_URL}/orderBookDetails"))
-        .query(&[("market_id", policy.market_id)])
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let identity: MarketDetails = read_json(
+        client
+            .get(format!("{BASE_URL}/orderBookDetails"))
+            .query(&[("market_id", policy.market_id)]),
+        Endpoint::MarketIdentity,
+        recorder.as_ref(),
+    )
+    .await?;
     ensure!(
         identity.code == 200
             && identity.order_book_details.iter().any(|market| {
@@ -155,38 +170,37 @@ pub async fn collect(policy: &Policy, first: u64, last: u64) -> Result<Proof> {
     // A one-slot request inside a single hourly bucket can return HTTP 200
     // with no rows. Keep both adjacent buckets and audit only the requested slots.
     let hour_s = HOUR_MS / 1_000;
-    let market_history = client
-        .get(format!("{BASE_URL}/fundings"))
-        .query(&[
-            ("market_id", u64::from(policy.market_id)),
-            ("start_timestamp", first_s.saturating_sub(hour_s)),
-            ("end_timestamp", end_s + hour_s),
-            ("count_back", count + 2),
-        ])
-        .query(&[("resolution", "1h")])
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let market_history = read_json(
+        client
+            .get(format!("{BASE_URL}/fundings"))
+            .query(&[
+                ("market_id", u64::from(policy.market_id)),
+                ("start_timestamp", first_s.saturating_sub(hour_s)),
+                ("end_timestamp", end_s + hour_s),
+                ("count_back", count + 2),
+            ])
+            .query(&[("resolution", "1h")]),
+        Endpoint::MarketHistory,
+        recorder.as_ref(),
+    )
+    .await?;
     let public_ledger = futures::stream::iter(pools)
         .map(|account| {
             let client = client.clone();
+            let recorder = recorder.as_ref();
             async move {
-                let rows = client
-                    .get(format!("{BASE_URL}/positionFunding"))
-                    .query(&[
+                let rows = read_json::<PoolHistory>(
+                    client.get(format!("{BASE_URL}/positionFunding")).query(&[
                         ("account_index", account),
                         ("market_ids", u64::from(policy.market_id)),
                         ("limit", 100),
                         ("start_timestamp", first_s.saturating_sub(1)),
                         ("end_timestamp", end_s),
-                    ])
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json::<PoolHistory>()
-                    .await?;
+                    ]),
+                    Endpoint::PublicLedger,
+                    recorder,
+                )
+                .await?;
                 Ok::<_, anyhow::Error>((account, rows))
             }
         })
@@ -201,10 +215,15 @@ pub async fn collect(policy: &Policy, first: u64, last: u64) -> Result<Proof> {
         market_history,
         public_ledger,
     };
+    let publication = recorder.map(|recorder| recorder.finish(&raw)).transpose()?;
+    if let Some(receipt) = &publication {
+        receipt.availability_ms(&raw, first, last, true, raw.public_ledger.len())?;
+    }
     Ok(Proof {
         policy: policy.clone(),
         audit: reconcile(policy, &raw)?,
         raw,
+        publication,
     })
 }
 
@@ -258,6 +277,7 @@ pub fn reconcile(policy: &Policy, raw: &RawEvidence) -> Result<Audit> {
                 Ok((rate, low, high)) => audit.witnessed_settlements.push(WitnessedSettlement {
                     at_ms,
                     exchange_time_ms: at_ms,
+                    available_at_ms: None,
                     rate,
                     long_cash_low_per_base: low,
                     long_cash_high_per_base: high,

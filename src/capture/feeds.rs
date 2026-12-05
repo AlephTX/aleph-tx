@@ -379,7 +379,7 @@ impl<'a> LegFeed<'a> {
         match change {
             Change::Book => {
                 let [bids, asks] = self.depth.levels();
-                self.set_book(time, bids, asks);
+                self.set_book(time, received, bids, asks);
             }
             Change::Gap => self.book = None,
             _ => {}
@@ -442,7 +442,7 @@ impl<'a> LegFeed<'a> {
                             }
                         };
                         let [bids, asks] = self.depth.levels();
-                        self.set_book(time, bids, asks);
+                        self.set_book(time, received, bids, asks);
                     }
                     Change::Gap => self.book = None,
                     _ => {}
@@ -523,7 +523,7 @@ impl<'a> LegFeed<'a> {
                         .map(|l| parse_level(&l.px, &l.sz, false))
                         .collect::<Result<Vec<_>>>()
                 });
-                self.set_book(time, bids?, asks?);
+                self.set_book(time, received, bids?, asks?);
                 self.latest_full_book_ms = time;
                 self.book_from_snapshot = snapshot;
                 Ok(Change::Book)
@@ -629,7 +629,7 @@ impl<'a> LegFeed<'a> {
         if time <= self.latest_full_book_ms {
             return Ok(Change::Other);
         }
-        self.set_book(time, bids, asks);
+        self.set_book(time, received, bids, asks);
         self.latest_full_book_ms = time;
         self.book_from_snapshot = snapshot;
         Ok(Change::Book)
@@ -693,8 +693,7 @@ impl<'a> LegFeed<'a> {
         }
         Ok(())
     }
-
-    fn set_book(&mut self, timestamp_ms: u64, bids: Vec<Level>, asks: Vec<Level>) {
+    fn set_book(&mut self, timestamp_ms: u64, received: u64, bids: Vec<Level>, asks: Vec<Level>) {
         let tradable = bids
             .first()
             .zip(asks.first())
@@ -704,6 +703,7 @@ impl<'a> LegFeed<'a> {
         self.book = Some(Book {
             market: self.market.clone(),
             timestamp_ms,
+            receipt_ms: Some(received),
             tradable,
             bids,
             asks,

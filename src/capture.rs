@@ -1,6 +1,7 @@
 //! Compile public market recordings into causal paper replay frames.
 
 mod arrival;
+mod arrival_grid;
 mod clock;
 mod feeds;
 mod timing;
@@ -14,6 +15,7 @@ use crate::{
     venues::VenueRegistry,
 };
 use anyhow::{Context, Result, ensure};
+pub use arrival_grid::ArrivalGrid;
 pub use clock::{LighterClockAudit, LighterClockPolicy};
 use feeds::{ContextTick, LegFeed};
 use rust_decimal::Decimal;
@@ -34,6 +36,12 @@ pub struct CaptureConfig {
     /// Validate nanosecond `capture_timing` clocks and ceiling-round `available_wall_ns` to ms.
     #[serde(default)]
     pub precise_times: bool,
+    /// Retain the collector's original receipt time on each compiled book.
+    #[serde(default)]
+    pub preserve_book_receipts: bool,
+    pub arrival_grid: Option<ArrivalGrid>,
+    #[serde(default)]
+    pub require_witness_availability: bool,
     pub pair: PairConfig,
     pub one_way_latency_ms: u64,
     pub trade_from_ms: Option<u64>,
@@ -228,6 +236,8 @@ pub struct Coverage {
     pub capture_run_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub precise_records: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arrival_grid_ms: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -274,10 +284,14 @@ impl CaptureConfig {
             RelativeValue::new(self.pair.clone(), registry)?;
         }
         validate_funding_guard(self.funding_guard_ms, &self.pair.legs)?;
-        ensure!(
-            (100..=60_000).contains(&self.sample_ms),
-            "sample_ms must be 100..=60000"
-        );
+        if let Some(grid) = self.arrival_grid {
+            grid.validate()?;
+        } else {
+            ensure!(
+                (100..=60_000).contains(&self.sample_ms),
+                "sample_ms must be 100..=60000"
+            );
+        }
         ensure!(
             self.one_way_latency_ms > 0
                 && self.one_way_latency_ms.saturating_mul(2) < self.pair.execution_window_ms,
@@ -366,8 +380,15 @@ impl CaptureConfig {
                 "invalid or duplicate normalized funding settlement"
             );
             let witnessed = &self.witnessed_settlements[i];
+            if self.require_witness_availability || self.arrival_grid.is_some() {
+                ensure!(
+                    payments.is_empty() && witnessed.iter().all(|p| p.available_at_ms.is_some()),
+                    "capture requires explicit publication availability for every funding settlement"
+                );
+            }
             ensure!(
-                witnessed.windows(2).all(|w| w[0].at_ms < w[1].at_ms)
+                witnessed.windows(2).all(|w| w[0].at_ms < w[1].at_ms
+                    && w[0].observable_at_ms() <= w[1].observable_at_ms())
                     && witnessed
                         .iter()
                         .all(|p| p.valid(schedule, self.funding_guard_ms)
@@ -655,10 +676,12 @@ impl<'a> Compiler<'a> {
         {
             return Ok(());
         }
-        ensure!(
-            self.coverage.frames < MAX_FRAMES,
-            "recording exceeds paper frame limit"
-        );
+        if self.config.arrival_grid.is_none() {
+            ensure!(
+                self.coverage.frames < MAX_FRAMES,
+                "recording exceeds paper frame limit"
+            );
+        }
         let reference = match &self.config.reference {
             ReferenceFeed::Coinbase { .. } => self.coinbase,
             ReferenceFeed::External { observations } => observations
@@ -719,12 +742,16 @@ impl<'a> Compiler<'a> {
         let mut book = leg.book().cloned().unwrap_or_else(|| Book {
             market: self.config.pair.legs[i].market.clone(),
             timestamp_ms: 0,
+            receipt_ms: None,
             tradable: false,
             bids: vec![],
             asks: vec![],
             bounds: None,
             available_notional: Decimal::ZERO,
         });
+        if !self.config.preserve_book_receipts && self.config.arrival_grid.is_none() {
+            book.receipt_ms = None;
+        }
         if self.config.paper_entries {
             book.available_notional = self.config.legs[i].available_notional;
         }
@@ -732,13 +759,11 @@ impl<'a> Compiler<'a> {
         let start = payments.partition_point(|p| p.at_ms <= self.last_frame_ms.unwrap_or(now));
         let end = payments.partition_point(|p| p.at_ms <= now);
         let witnessed = &self.config.witnessed_settlements[i];
-        // A ledger witness becomes observable at its exchange timestamp. The guard
-        // is shorter than a funding interval, so valid witnesses retain slot order.
         let witness_start = witnessed.partition_point(|p| match self.last_frame_ms {
-            Some(prev) => p.exchange_time_ms <= prev,
-            None => p.exchange_time_ms < now,
+            Some(prev) => p.observable_at_ms() <= prev,
+            None => p.observable_at_ms() < now,
         });
-        let witness_end = witnessed.partition_point(|p| p.exchange_time_ms <= now);
+        let witness_end = witnessed.partition_point(|p| p.observable_at_ms() <= now);
         let archived = &self.config.legs[i].archived_contexts;
         let visible = archived.partition_point(|ctx| ctx.available_at_ms <= now);
         let (oracle, forecast) = if let Some(ctx) = archived[..visible].last() {
@@ -871,6 +896,11 @@ pub fn compile_with_options(
     registry: &VenueRegistry,
 ) -> Result<Coverage> {
     config.validate(registry)?;
+    let grid = config.arrival_grid;
+    ensure!(
+        grid.is_none() || precise_times,
+        "10 ms arrival grid requires precise capture times"
+    );
     let mut compiler = Compiler::new(config);
     let mut precise_clock = precise_times.then(PreciseClockAudit::default);
     line(
@@ -926,6 +956,9 @@ pub fn compile_with_options(
         row.validate_arrival(last_available_ms, group)
             .with_context(|| format!("capture record {}", compiler.coverage.records + 1))
             .context("invalid capture arrival order")?;
+        if let Some(grid) = grid.filter(|_| compiler.coverage.records == 0) {
+            ensure!(now <= grid.start_ms, "capture starts after arrival grid");
+        }
         last_available_ms = now;
         compiler.coverage.records += 1;
         if row.source == "collector"
@@ -938,12 +971,21 @@ pub fn compile_with_options(
             continue;
         }
         if row.source == "collector" && row.event == "end" && row.payload.is_none() {
-            compiler.emit(group, &mut output, true)?;
+            if let Some(grid) = grid {
+                ensure!(now >= grid.end_ms, "capture ends before arrival grid");
+                grid.emit_through(now, &mut compiler, &mut output)?;
+            } else {
+                compiler.emit(group, &mut output, true)?;
+            }
             ended = true;
             continue;
         }
-        if group > 0 && now > group {
-            compiler.emit(group, &mut output, false)?;
+        if now > group {
+            if let Some(grid) = grid {
+                grid.emit_through(now - 1, &mut compiler, &mut output)?;
+            } else if group > 0 {
+                compiler.emit(group, &mut output, false)?;
+            }
         }
         group = now;
         compiler.apply(row)?;
@@ -957,6 +999,7 @@ pub fn compile_with_options(
         compiler.book_availability.map(TimingHistogram::summarize);
     compiler.coverage.fresh_book_skew_ms = compiler.fresh_book_skew.summarize();
     compiler.coverage.lighter_clock = compiler.legs.each_ref().map(LegFeed::clock_audit);
+    compiler.coverage.arrival_grid_ms = grid.map(|_| arrival_grid::ARRIVAL_TICK_MS);
     if let Some(audit) = precise_clock {
         compiler.coverage.availability_rule = Some("ceil_available_wall_ns_to_ms");
         compiler.coverage.capture_run_id = audit.run_id().map(str::to_owned);

@@ -43,12 +43,23 @@ fn hyperliquid_public_evidence_compiles_without_becoming_a_funding_payment() {
 
 #[test]
 fn ledger_witness_first_appears_at_exchange_time() {
+    assert_witness_release(None, 100);
+}
+
+#[test]
+fn publication_witness_waits_until_the_captured_response_is_available() {
+    assert_witness_release(Some(T + 120), 200);
+}
+
+fn assert_witness_release(available_at_ms: Option<u64>, expected_release_lag: u64) {
     let mut cfg = config();
     cfg.funding_guard_ms = 200;
+    cfg.require_witness_availability = available_at_ms.is_some();
     let slot = T;
     cfg.witnessed_settlements[1] = vec![WitnessedSettlement {
         at_ms: slot,
         exchange_time_ms: slot + 14,
+        available_at_ms,
         rate: Decimal::ZERO,
         long_cash_low_per_base: Decimal::ZERO,
         long_cash_high_per_base: Decimal::ZERO,
@@ -58,7 +69,8 @@ fn ledger_witness_first_appears_at_exchange_time() {
         hl("hyperliquid", slot - 100),
         hl("hyperliquid", slot),
         hl("hyperliquid", slot + 100),
-        footer(slot + 200),
+        hl("hyperliquid", slot + 200),
+        footer(slot + 300),
     ];
     let (cov, frames) = replay(&cfg, &rows);
     assert_eq!(cov.witnessed_settlement_records_written, [0, 1]);
@@ -83,5 +95,5 @@ fn ledger_witness_first_appears_at_exchange_time() {
                 .map(|payment| (frame.now_ms, payment.witness.unwrap().exchange_time_ms))
         })
         .collect();
-    assert_eq!(emitted, [(slot + 100, slot + 14)]);
+    assert_eq!(emitted, [(slot + expected_release_lag, slot + 14)]);
 }

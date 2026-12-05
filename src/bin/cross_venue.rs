@@ -3,10 +3,11 @@
 mod arcus_cli;
 #[path = "cross_venue/dst_cli.rs"]
 mod dst_cli;
+#[path = "cross_venue/funding_cli.rs"]
+mod funding_cli;
 use aleph_tx::{
     capture::{CaptureConfig, compile_with_options as compile_capture},
     exchanges::{arcus, bulk, hyperliquid, variational},
-    funding_evidence,
     hedging::{HedgeAction, HedgeMachine, HedgePlan, OrderUpdate},
     strategy::basis_replay::{
         run_basis_benchmark, run_basis_replay_cli_args, run_portfolio_replay_cli_args,
@@ -267,83 +268,6 @@ fn export_capabilities_json() -> Result<String> {
     Ok(serde_json::to_string_pretty(&caps)?)
 }
 
-#[derive(Deserialize)]
-struct ArchivedProof<P, R> {
-    policy: P,
-    raw: R,
-}
-
-type HyperliquidProof = ArchivedProof<funding_evidence::Policy, funding_evidence::RawEvidence>;
-type LighterProof =
-    ArchivedProof<funding_evidence::lighter::Policy, funding_evidence::lighter::RawEvidence>;
-
-fn attach_funding_proofs(
-    config: &mut CaptureConfig,
-    lighter: &str,
-    hyperliquid: &str,
-) -> Result<()> {
-    if lighter != "-" {
-        let archive: LighterProof = read_replay(lighter)?;
-        let i = config
-            .pair
-            .legs
-            .iter()
-            .position(|leg| leg.venue == "lighter")
-            .context("capture has no Lighter leg")?;
-        let leg = &config.pair.legs[i];
-        ensure!(
-            config.legs[i].lighter_market_id == Some(archive.policy.market_id)
-                && leg.market == archive.policy.symbol
-                && leg.funding.interval_ms == 3_600_000
-                && leg.funding.offset_ms == 0
-                && leg.base_per_contract == rust_decimal::Decimal::ONE
-                && leg.settlement == "USDC",
-            "Lighter proof does not match the replay contract or schedule"
-        );
-        ensure!(
-            config.witnessed_settlements[i].is_empty(),
-            "Lighter witnesses already configured"
-        );
-        let audit = funding_evidence::lighter::reconcile(&archive.policy, &archive.raw)?;
-        ensure!(
-            !audit.witnessed_settlements.is_empty(),
-            "no audited Lighter funding settlement to attach"
-        );
-        config.witnessed_settlements[i] = audit.witnessed_settlements;
-        config.funding_guard_ms = config.funding_guard_ms.max(archive.policy.funding_guard_ms);
-    }
-    if hyperliquid != "-" {
-        let archive: HyperliquidProof = read_replay(hyperliquid)?;
-        let venue_id = archive.policy.venue_id()?;
-        let i = config
-            .pair
-            .legs
-            .iter()
-            .position(|leg| leg.venue == venue_id && leg.market == archive.policy.coin)
-            .context("capture has no matching Hyperliquid funding venue and coin")?;
-        let leg = &config.pair.legs[i];
-        ensure!(
-            leg.funding.interval_ms == archive.policy.schedule.interval_ms
-                && leg.funding.offset_ms == archive.policy.schedule.offset_ms
-                && leg.base_per_contract == rust_decimal::Decimal::ONE
-                && leg.settlement == "USDC",
-            "Hyperliquid proof does not match the replay contract or schedule"
-        );
-        ensure!(
-            config.witnessed_settlements[i].is_empty(),
-            "Hyperliquid witnesses already configured"
-        );
-        let audit = funding_evidence::reconcile(&archive.policy, &archive.raw)?;
-        ensure!(
-            !audit.witnessed_settlements.is_empty(),
-            "no audited Hyperliquid funding settlement to attach"
-        );
-        config.witnessed_settlements[i] = audit.witnessed_settlements;
-        config.funding_guard_ms = config.funding_guard_ms.max(archive.policy.funding_guard_ms);
-    }
-    Ok(())
-}
-
 fn open_capture_stream(input: &str) -> Result<Box<dyn BufRead>> {
     if input == "-" || input == "/dev/stdin" {
         return Ok(Box::new(BufReader::with_capacity(
@@ -549,42 +473,26 @@ async fn main() -> Result<()> {
         }
         [command, config, input, output, lighter, hyperliquid] if command == "perp-compile" => {
             let mut config = read_replay(config)?;
-            attach_funding_proofs(&mut config, lighter, hyperliquid)?;
+            funding_cli::attach(&mut config, lighter, hyperliquid)?;
             capture_to_replay(&config, false, input, output, &registry)
         }
         [command, flag, config, input, output, lighter, hyperliquid]
             if command == "perp-compile" && flag == "--precise-times" =>
         {
             let mut config = read_replay(config)?;
-            attach_funding_proofs(&mut config, lighter, hyperliquid)?;
+            funding_cli::attach(&mut config, lighter, hyperliquid)?;
             capture_to_replay(&config, true, input, output, &registry)
         }
         [command, venue, policy, first, last] if command == "perp-funding-proof" => {
-            let (first, last) = (first.parse()?, last.parse()?);
-            match venue.as_str() {
-                "lighter" => print(
-                    &funding_evidence::lighter::collect(&read_replay(policy)?, first, last).await?,
-                ),
-                "hyperliquid" => {
-                    print(&funding_evidence::collect(&read_replay(policy)?, first, last).await?)
-                }
-                _ => anyhow::bail!("funding proofs support lighter and hyperliquid"),
-            }
+            funding_cli::collect(venue, policy, first.parse()?, last.parse()?, false).await
         }
-        [command, venue, file] if command == "perp-funding-audit" => match venue.as_str() {
-            "lighter" => {
-                let archive: LighterProof = read_replay(file)?;
-                print(&funding_evidence::lighter::reconcile(
-                    &archive.policy,
-                    &archive.raw,
-                )?)
-            }
-            "hyperliquid" => {
-                let archive: HyperliquidProof = read_replay(file)?;
-                print(&funding_evidence::reconcile(&archive.policy, &archive.raw)?)
-            }
-            _ => anyhow::bail!("funding audits support lighter and hyperliquid"),
-        },
+        [command, venue, policy, slot] if command == "perp-funding-observe" => {
+            let slot = slot.parse()?;
+            funding_cli::collect(venue, policy, slot, slot, true).await
+        }
+        [command, venue, file] if command == "perp-funding-audit" => {
+            funding_cli::audit(venue, file)
+        }
         [command, venue, market] if command == "bbo" => match venue.as_str() {
             "arcus" => print(
                 &arcus::ArcusInfo::new(arcus::Network::Mainnet)?
@@ -662,7 +570,7 @@ async fn main() -> Result<()> {
             }
         },
         _ => anyhow::bail!(
-            "Usage: cross_venue venues | capabilities | capability-check VENUE TIER ASSET_CLASS | dst-sim --seed SEED [--steps N] | router-fault-bench | glft-bench | pipeline-bench | basis-bench | track02-parity | pipeline-replay CONFIG TAPE | basis-replay [--legacy-replay] CONFIG TAPE | basis-portfolio-replay [--legacy-replay] MANIFEST | multiday-carry FILE | multiday-carry-portfolio FILE | portfolio-risk FILE | basis-portfolio-caps CONFIG_JSON | hedge-journal-audit JOURNAL [EVIDENCE] | hedge-fee-view JOURNAL EVIDENCE TELEMETRY CLOID | hedge-fee-coverage JOURNAL EVIDENCE TELEMETRY | replay FILE | hedge-replay FILE | perp-replay FILE | matched-settlement FILE | maker-first-preflight CONFIG | maker-first-replay CONFIG TAPE | perp-compile CONFIG INPUT OUTPUT [LIGHTER_PROOF HYPERLIQUID_PROOF] | perp-funding-proof VENUE POLICY FIRST_SLOT_MS LAST_SLOT_MS | perp-funding-audit VENUE PROOF | markets VENUE | bbo VENUE MARKET | arcus <testnet|mainnet> COMMAND"
+            "Usage: cross_venue venues | capabilities | capability-check VENUE TIER ASSET_CLASS | dst-sim --seed SEED [--steps N] | router-fault-bench | glft-bench | pipeline-bench | basis-bench | track02-parity | pipeline-replay CONFIG TAPE | basis-replay [--legacy-replay] CONFIG TAPE | basis-portfolio-replay [--legacy-replay] MANIFEST | multiday-carry FILE | multiday-carry-portfolio FILE | portfolio-risk FILE | basis-portfolio-caps CONFIG_JSON | hedge-journal-audit JOURNAL [EVIDENCE] | hedge-fee-view JOURNAL EVIDENCE TELEMETRY CLOID | hedge-fee-coverage JOURNAL EVIDENCE TELEMETRY | replay FILE | hedge-replay FILE | perp-replay FILE | matched-settlement FILE | maker-first-preflight CONFIG | maker-first-replay CONFIG TAPE | perp-compile CONFIG INPUT OUTPUT [LIGHTER_PROOF HYPERLIQUID_PROOF] | perp-funding-proof VENUE POLICY FIRST_SLOT_MS LAST_SLOT_MS | perp-funding-observe VENUE POLICY SLOT_MS | perp-funding-audit VENUE PROOF | markets VENUE | bbo VENUE MARKET | arcus <testnet|mainnet> COMMAND"
         ),
     }
 }

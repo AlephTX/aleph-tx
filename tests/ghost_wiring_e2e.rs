@@ -35,7 +35,6 @@ use rust_decimal::Decimal;
 fn dec(s: &str) -> Decimal {
     s.parse().expect("valid decimal")
 }
-
 fn l2(now_ms: u64, bids: &[(&str, &str)], asks: &[(&str, &str)]) -> NormalizedLegBook {
     let b: Vec<(Decimal, Decimal)> = bids.iter().map(|(p, q)| (dec(p), dec(q))).collect();
     let a: Vec<(Decimal, Decimal)> = asks.iter().map(|(p, q)| (dec(p), dec(q))).collect();
@@ -323,6 +322,7 @@ fn ghost_wiring_track01_alpha_blocks_toxicity_low_vol_z_and_sector_common_moves(
             books: [0, 1].map(|i| Book {
                 market: c.pair.legs[i].market.clone(),
                 timestamp_ms: at,
+                receipt_ms: None,
                 tradable: true,
                 bids: vec![Level {
                     price: m0 - half,

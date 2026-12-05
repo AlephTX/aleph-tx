@@ -2,7 +2,7 @@
   "max_new_file_lines": 800,
   "grandfathered_count": 85,
   "grandfathered_ceilings": {
-    "src/bin/cross_venue.rs": 1076,
+    "src/bin/cross_venue.rs": 962,
     "src/bin/lighter_inventory_mm/session.rs": 1126,
     "src/bin/shm_abi_check.rs": 862,
     "src/bin/venue_mm_calibrator.rs": 3133,

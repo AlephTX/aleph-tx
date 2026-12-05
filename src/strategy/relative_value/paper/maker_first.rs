@@ -6529,6 +6529,7 @@ mod tests {
             books: [0, 1].map(|i| Book {
                 market: config.pair.legs[i].market.clone(),
                 timestamp_ms: at,
+                receipt_ms: None,
                 tradable: true,
                 bids: vec![level(if i == 0 { maker_bid } else { "1000.2" }, "0.10")],
                 asks: vec![level(if i == 0 { "1000.2" } else { "1000.4" }, "1")],
@@ -7711,6 +7712,7 @@ mod tests {
                     Book {
                         market: control.pair.legs[0].market.clone(),
                         timestamp_ms: at,
+                        receipt_ms: None,
                         tradable: true,
                         bids: vec![lvl(m_bid, "0.05")],
                         asks: vec![lvl(m_ask, "0.05"), lvl(m_ask2, "0.05")],
@@ -7720,6 +7722,7 @@ mod tests {
                     Book {
                         market: control.pair.legs[1].market.clone(),
                         timestamp_ms: at,
+                        receipt_ms: None,
                         tradable: true,
                         bids: vec![lvl("1000.0", "1.0")],
                         asks: vec![lvl("1000.2", "1.0")],
@@ -7872,6 +7875,7 @@ mod tests {
                     Book {
                         market: cfg.pair.legs[0].market.clone(),
                         timestamp_ms: at,
+                        receipt_ms: None,
                         tradable: true,
                         // Mid is 1000.1 (0 bps mid dislocation vs hedge 1000.1),
                         // while bid[1] at 999.4 has +7 bps quote-level dislocation!
@@ -7883,6 +7887,7 @@ mod tests {
                     Book {
                         market: cfg.pair.legs[1].market.clone(),
                         timestamp_ms: at,
+                        receipt_ms: None,
                         tradable: true,
                         bids: vec![lvl("1000.0", "1.0")],
                         asks: vec![lvl("1000.2", "1.0")],
@@ -8090,6 +8095,7 @@ mod tests {
                     Book {
                         market: cfg.pair.legs[0].market.clone(),
                         timestamp_ms: at_ms,
+                        receipt_ms: None,
                         tradable: true,
                         bids: vec![level("999.8", "10")],
                         asks: vec![level("1000.4", "10")],
@@ -8099,6 +8105,7 @@ mod tests {
                     Book {
                         market: cfg.pair.legs[1].market.clone(),
                         timestamp_ms: at_ms,
+                        receipt_ms: None,
                         tradable: true,
                         bids: vec![level(h_bid, "10")],
                         asks: vec![level(h_ask, "10")],
@@ -9075,6 +9082,7 @@ mod tests {
                 Book {
                     market: "BTC-USD".into(),
                     timestamp_ms: at_ms,
+                    receipt_ms: None,
                     tradable: true,
                     bids: vec![lvl("68000.0", "0.0001"), lvl("67999.0", "1.0")],
                     asks: vec![lvl("68002.0", "0.0001"), lvl("68003.0", "1.0")],
@@ -9084,6 +9092,7 @@ mod tests {
                 Book {
                     market: "BTC".into(),
                     timestamp_ms: at_ms,
+                    receipt_ms: None,
                     tradable: true,
                     bids: vec![lvl("68000.5", "0.10")],
                     asks: vec![lvl("68001.5", "0.10")],
@@ -9305,6 +9314,7 @@ mod tests {
                     books: [0, 1].map(|i| Book {
                         market: cfg.pair.legs[i].market.clone(),
                         timestamp_ms: at_ms,
+                        receipt_ms: None,
                         tradable: true,
                         bids: vec![lvl("999.8", "1.0")],
                         asks: vec![lvl("1000.4", "1.0")],
@@ -9468,6 +9478,7 @@ mod tests {
                     Book {
                         market: cfg.pair.legs[0].market.clone(),
                         timestamp_ms: at_ms,
+                        receipt_ms: None,
                         tradable: true,
                         bids: vec![lvl("1000.0", "2.0")],
                         asks: vec![lvl("1000.2", "2.0")],
@@ -9477,6 +9488,7 @@ mod tests {
                     Book {
                         market: cfg.pair.legs[1].market.clone(),
                         timestamp_ms: at_ms,
+                        receipt_ms: None,
                         tradable: true,
                         bids: vec![lvl("999.7", "0.10")],
                         asks: vec![lvl("1000.3", "0.10")],
@@ -9635,6 +9647,7 @@ mod tests {
                     books: [0, 1].map(|i| Book {
                         market: cfg.pair.legs[i].market.clone(),
                         timestamp_ms: at_ms,
+                        receipt_ms: None,
                         tradable: true,
                         bids: if i == 0 {
                             vec![lvl("999.9", "0.10"), lvl("999.8", "1.0")]
@@ -9794,6 +9807,7 @@ mod tests {
                     Book {
                         market: cfg.pair.legs[0].market.clone(),
                         timestamp_ms: at,
+                        receipt_ms: None,
                         tradable: true,
                         bids: vec![lvl(m_bid, "0.50")],
                         asks: vec![lvl(m_ask, "0.50")],
@@ -9803,6 +9817,7 @@ mod tests {
                     Book {
                         market: cfg.pair.legs[1].market.clone(),
                         timestamp_ms: at,
+                        receipt_ms: None,
                         tradable: true,
                         bids: vec![lvl(h_bid, h_sz)],
                         asks: vec![lvl(h_ask, h_sz)],
@@ -9947,6 +9962,7 @@ mod tests {
                 books: [0, 1].map(|i| Book {
                     market: cfg.pair.legs[i].market.clone(),
                     timestamp_ms: at,
+                    receipt_ms: None,
                     tradable: true,
                     bids: vec![lvl("999.8", if i == 0 { bid_sz } else { "1.0" })],
                     asks: vec![lvl("1000.2", if i == 0 { ask_sz } else { "1.0" })],
@@ -10563,6 +10579,7 @@ mod tests {
                 books: [0, 1].map(|i| Book {
                     market: cfg.pair.legs[i].market.clone(),
                     timestamp_ms: at,
+                    receipt_ms: None,
                     tradable: true,
                     bids: vec![level(if i == 0 { "1000.0" } else { hedge_bid }, "1")],
                     asks: vec![level(if i == 0 { "1000.2" } else { "1000.4" }, "1")],
@@ -10725,6 +10742,7 @@ mod tests {
                 books: [0, 1].map(|i| Book {
                     market: cfg.pair.legs[i].market.clone(),
                     timestamp_ms: at,
+                    receipt_ms: None,
                     tradable: true,
                     bids: vec![level(if i == 0 { "1000.0" } else { hedge_bid }, "1")],
                     asks: vec![level(if i == 0 { "1000.2" } else { "1000.4" }, "1")],
@@ -10860,6 +10878,7 @@ mod tests {
                 books: [0, 1].map(|i| Book {
                     market: cfg.pair.legs[i].market.clone(),
                     timestamp_ms: at,
+                    receipt_ms: None,
                     tradable: true,
                     bids: vec![level(if i == 0 { maker_bid } else { hedge_bid }, "1")],
                     asks: vec![level(if i == 0 { "1000.2" } else { "1000.4" }, "1")],
@@ -10963,6 +10982,7 @@ mod tests {
                 books: [0, 1].map(|i| Book {
                     market: cfg.pair.legs[i].market.clone(),
                     timestamp_ms: at,
+                    receipt_ms: None,
                     tradable: true,
                     bids: vec![level(if i == 0 { maker_bid } else { hedge_bid }, "1")],
                     asks: vec![level(if i == 0 { "1000.2" } else { "1000.4" }, "1")],

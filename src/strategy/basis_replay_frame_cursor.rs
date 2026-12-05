@@ -71,6 +71,7 @@ mod tests {
             .push(WitnessedSettlement {
                 at_ms: payment.at_ms,
                 exchange_time_ms: payment.at_ms,
+                available_at_ms: None,
                 rate: payment.rate,
                 long_cash_low_per_base: Decimal::from(-3),
                 long_cash_high_per_base: Decimal::from(-2),

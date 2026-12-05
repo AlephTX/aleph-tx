@@ -440,7 +440,7 @@ impl FundingLifecycleState {
                 && settlement.at_ms > self.start_ms
                 && settlement.at_ms <= self.end_ms
                 && settlement.at_ms <= now
-                && settlement.exchange_time_ms <= now,
+                && settlement.observable_at_ms() <= now,
             "invalid or non-causal witnessed funding settlement"
         );
         if !self.seen_witness_slots[leg].insert(settlement.at_ms) {

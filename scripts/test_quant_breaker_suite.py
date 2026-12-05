@@ -14,6 +14,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from _research_test_fixtures import attach_tape_binding  # noqa: E402
 from quant_breaker_suite import BreakerThresholds, run_breaker_suite  # noqa: E402
 
 
@@ -251,7 +252,7 @@ class QuantBreakerSuiteTest(unittest.TestCase):
             root = Path(tmp)
             inp = root / "suite.json"
             out = root / "breaker_report.json"
-            inp.write_text(json.dumps(_healthy_payload()), encoding="utf-8")
+            inp.write_text(json.dumps(attach_tape_binding(_healthy_payload())), encoding="utf-8")
 
             proc_ok = subprocess.run(
                 [
@@ -273,6 +274,7 @@ class QuantBreakerSuiteTest(unittest.TestCase):
 
             bad = _healthy_payload()
             bad["latency_cohorts"]["310/310_feed250"]["net_cash_usd"] = -5.0
+            attach_tape_binding(bad)
             bad_inp = root / "bad.json"
             bad_inp.write_text(json.dumps(bad), encoding="utf-8")
             proc_kill = subprocess.run(
@@ -283,6 +285,55 @@ class QuantBreakerSuiteTest(unittest.TestCase):
             )
             self.assertEqual(proc_kill.returncode, 1)
             self.assertEqual(json.loads(proc_kill.stdout)["verdict"], "BREAKER_KILLED")
+
+    def test_strict_cli_rejects_different_windows_and_swapped_pair_tapes(self) -> None:
+        payload = attach_tape_binding(_healthy_payload())
+        for row in payload["windows"]:
+            row["tape_sha256"] = {"pair-a": row["tape_sha256"], "pair-b": "b" * 64}
+        for report in [*payload["param_neighborhood"], *payload["latency_cohorts"].values()]:
+            for row, center in zip(report["windows"], payload["windows"], strict=True):
+                row["tape_sha256"] = dict(center["tape_sha256"])
+        neighbors = payload.pop("param_neighborhood")
+        stressed = payload.pop("latency_cohorts")["310/310_feed250"]
+        stressed["windows"].reverse()
+        with TemporaryDirectory() as tmp:
+            center, grid, stress = (Path(tmp) / f"{label}.json" for label in ("center", "grid", "stress"))
+            args = [sys.executable, str(SCRIPT_DIR / "quant_breaker_suite.py"), "--strict", "--input", str(center),
+                    "--param-grid", str(grid), "--degraded", str(stress)]
+
+            def evaluate():
+                for path, data in ((center, payload), (grid, {"neighbors": neighbors}), (stress, stressed)):
+                    path.write_text(json.dumps(data), encoding="utf-8")
+                result = subprocess.run(args, capture_output=True, text=True, check=False)
+                return result.returncode, json.loads(result.stdout)
+
+            code, report = evaluate()
+            self.assertEqual(code, 0)
+            self.assertEqual(report["attacks"]["attack_5_latency_degradation"]["metrics"]["net_drop_pct"], 25.0)
+            stressed["windows"][0]["window_id"] = "synthetic-extra-window"
+            row = neighbors[0]["windows"][0]
+            tapes = row["tape_sha256"]
+            tapes["pair-a"], tapes["pair-b"] = tapes["pair-b"], tapes["pair-a"]
+            code, report = evaluate()
+            self.assertEqual(code, 1)
+            errors = {item["attack"]: item for item in report["counterexamples"]}
+            self.assertEqual(errors["attack_2_param_neighborhood"]["issue"], "tape_sha256_mismatch")
+            self.assertEqual(errors["attack_5_latency_degradation"]["issue"], "window_id_set_mismatch")
+
+    def test_strict_rejects_missing_or_duplicate_identifiers_and_substituted_baseline(self) -> None:
+        for mutation, expected in (
+            (lambda rows: rows[0].pop("tape_sha256"), "missing_or_invalid_tape_sha256"),
+            (lambda rows: rows.append(rows[0]), "duplicate_window_id"),
+            (lambda rows: rows[0].update(net_cash_usd=99.0), "center_window_net_mismatch"),
+        ):
+            with self.subTest(expected=expected):
+                payload = attach_tape_binding(_healthy_payload())
+                mutation(payload["latency_cohorts"]["10/310"]["windows"])
+                report = run_breaker_suite(payload, thresholds=BreakerThresholds(strict=True))
+                attack = report["attacks"]["attack_5_latency_degradation"]
+                self.assertEqual(attack["status"], "BREAKER_KILLED")
+                self.assertEqual(attack["counterexamples"][0]["issue"], expected)
+                self.assertEqual(run_breaker_suite(payload)["verdict"], "SURVIVED")
 
     def test_nested_v5b_suites_and_zero_evaluated_fail_closed(self) -> None:
         empty_res = run_breaker_suite({}, thresholds=BreakerThresholds(strict=False))
@@ -708,6 +759,7 @@ class QuantBreakerSuiteTest(unittest.TestCase):
             ]
             return {
                 "window_id": f"W{idx:02d}",
+                "tape_sha256": f"{idx:064x}",
                 "net_cash_usd": basis_net,
                 "traded_notional_usd": 30_000.0,
                 "first_frame_ms": idx * 36_000_000,
@@ -723,8 +775,8 @@ class QuantBreakerSuiteTest(unittest.TestCase):
         neg_payload = {
             "windows": [_t2_win(i, 2.0, -5.0) for i in range(1, 7)],
             "latency_cohorts": {
-                "baseline": {"windows": [_t2_win(1, 2.0, -5.0)]},
-                "degraded": {"windows": [_t2_win(1, 1.8, -5.0)]},
+                "baseline": {"windows": [_t2_win(i, 2.0, -5.0) for i in range(1, 7)]},
+                "degraded": {"windows": [_t2_win(i, 1.8, -5.0) for i in range(1, 7)]},
             },
             "param_neighborhood": [
                 {"label": "nb1", "net_cash_usd": -18.0},
@@ -737,7 +789,7 @@ class QuantBreakerSuiteTest(unittest.TestCase):
         self.assertAlmostEqual(res_neg["attacks"]["attack_4_cost_sweep"]["metrics"]["total_net_usd"], -18.0, places=6)
         self.assertAlmostEqual(
             res_neg["attacks"]["attack_5_latency_degradation"]["metrics"]["baseline_net_usd"],
-            -3.0,
+            -18.0,
             places=6,
         )
         self.assertTrue(res_neg["summary"]["funding_evidence_complete"])
@@ -793,13 +845,14 @@ class QuantBreakerSuiteTest(unittest.TestCase):
         self.assertTrue(inspect([known, {**traded, "funding_evidence_complete": True}]))
 
     def test_track02_positive_auxiliary_arms_require_their_own_funding_evidence(self) -> None:
-        verified = {"funding_evidence_complete": True, "net_cash_usd": 10.0}
-        missing = {"net_cash_usd": 9.5, "portfolio_unverified_settlement_slots": 0,
+        binding = {"window_id": "W50", "tape_sha256": "0" * 64}
+        verified = {**binding, "funding_evidence_complete": True, "net_cash_usd": 10.0}
+        missing = {**binding, "net_cash_usd": 9.5, "portfolio_unverified_settlement_slots": 0,
                    "symbols": [{"report": {"traded_notional_usd": 50.0}}]}
         def run(arm):
             return run_breaker_suite(
-                {"windows": [verified], "param_neighborhood": [dict(arm, label="neighbor")],
-                 "latency_cohorts": {"baseline": verified, "degraded": arm}},
+                {"windows": [verified], "param_neighborhood": [{"windows": [arm], "label": "neighbor"}],
+                 "latency_cohorts": {"baseline": {"windows": [verified]}, "degraded": {"windows": [arm]}}},
                 track="2", thresholds=BreakerThresholds(strict=True),
             )["attacks"]
 

@@ -342,7 +342,6 @@ fn infer_book_diff_sweep(
     } else {
         (0.0, 0.0)
     };
-
     let (bid_cleared, bid_touch) = if cur_ask_px <= prev.ask_px + PX_TOL {
         if cur_bid_px < prev.bid_px - PX_TOL {
             let cleared: f64 = prev
@@ -1061,6 +1060,7 @@ mod tests {
             f.legs[0].book = Book {
                 market: "ETH".into(),
                 timestamp_ms: now_ms,
+                receipt_ms: None,
                 tradable: true,
                 bids: bids
                     .into_iter()

@@ -1,5 +1,4 @@
 use super::*;
-
 fn custom_pair_books(
     cfg: &MakerFirstConfig,
     at0: u64,
@@ -19,6 +18,7 @@ fn custom_pair_books(
             Book {
                 market: cfg.pair.legs[0].market.clone(),
                 timestamp_ms: at0,
+                receipt_ms: None,
                 tradable: true,
                 bids: vec![level(m_bid, "1")],
                 asks: vec![level(m_ask, "1")],
@@ -28,6 +28,7 @@ fn custom_pair_books(
             Book {
                 market: cfg.pair.legs[1].market.clone(),
                 timestamp_ms: at1,
+                receipt_ms: None,
                 tradable: true,
                 bids: vec![level(h_bid, "1")],
                 asks: vec![level(h_ask, "1")],
@@ -40,7 +41,6 @@ fn custom_pair_books(
         leg_oracles: None,
     }
 }
-
 #[test]
 fn inventory_ladder_requires_the_net_edge_gate_on_replay_entry() {
     let registry = VenueRegistry::default();

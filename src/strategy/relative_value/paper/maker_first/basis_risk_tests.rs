@@ -96,6 +96,7 @@ fn queue_sensitivity_models_and_intp_order_latency_parity() {
         books: [0, 1].map(|i| Book {
             market: cfg.pair.legs[i].market.clone(),
             timestamp_ms: at,
+            receipt_ms: None,
             tradable: true,
             bids: vec![lvl("999.8", if i == 0 { bid_sz } else { "1.0" })],
             asks: vec![lvl("1000.2", "1.0")],

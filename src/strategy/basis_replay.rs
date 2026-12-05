@@ -263,6 +263,9 @@ pub struct ReplayExecutionLatencyConfig {
     /// Fixed strategy clock anchored at warm-up start. Requires a frame at each order arrival.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision_interval_ms: Option<std::num::NonZeroU64>,
+    /// Retain a reconciled, per-symbol entry-episode ledger in same-kernel reports.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub episode_ledger: bool,
     /// Execution arrival delay on primary-leg IOC/taker orders (`ms`, default `0`).
     pub primary_order_delay_ms: u64,
     /// Execution arrival delay on hedge-leg IOC/taker orders (`ms`, default `0`).
@@ -315,6 +318,7 @@ impl Default for ReplayExecutionLatencyConfig {
     fn default() -> Self {
         Self {
             decision_interval_ms: None,
+            episode_ledger: false,
             primary_order_delay_ms: 0,
             hedge_order_delay_ms: 0,
             primary_feed_delay_ms: 0,
@@ -340,6 +344,10 @@ impl Default for ReplayExecutionLatencyConfig {
 
 impl ReplayExecutionLatencyConfig {
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.episode_ledger || self.execution_mode == ReplayExecutionMode::SequentialBounded,
+            "episode_ledger requires sequential_bounded replay"
+        );
         ensure!(
             self.decision_interval_ms.is_none()
                 || self.execution_mode == ReplayExecutionMode::SequentialBounded,
@@ -481,6 +489,8 @@ pub struct BasisReplayReport {
     pub cancel_in_flight_toxic_fills: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passive_leg1: Option<same_kernel_passive::PassiveLeg1Attribution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_ledger: Option<same_kernel_episodes::EpisodeLedger>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_drain_verified: Option<bool>,
     #[serde(default)]
@@ -1248,32 +1258,6 @@ fn record_replay_leg_cancel(budget: Option<&SharedBudgetHandle>, now_ms: u64) {
 }
 
 type SharedBudgetHandle = Rc<RefCell<ReplayLegBudget>>;
-
-fn effective_core_with_roundtrip_fee_gate(cfg: &BasisReplayConfig) -> BasisCoreConfig {
-    let mut core = cfg.core.clone();
-    let gate_active = cfg.execution_latency.enforce_roundtrip_fee_gate
-        || cfg.execution_latency.roundtrip_fee_bps.is_some();
-    if gate_active {
-        let mandatory_4leg_bps = cfg
-            .execution_latency
-            .roundtrip_fee_bps
-            .unwrap_or(2.0 * (cfg.primary_taker_fee_bps + cfg.hedge_taker_fee_bps));
-        let existing_4leg_bps = core.total_roundtrip_fee_bps();
-        if existing_4leg_bps < mandatory_4leg_bps {
-            if cfg.execution_latency.roundtrip_fee_bps.is_none()
-                && existing_4leg_bps.abs() <= f64::EPSILON
-            {
-                core.primary_entry_fee_bps = cfg.primary_taker_fee_bps;
-                core.primary_exit_fee_bps = cfg.primary_taker_fee_bps;
-                core.hedge_entry_fee_bps = cfg.hedge_taker_fee_bps;
-                core.hedge_exit_fee_bps = cfg.hedge_taker_fee_bps;
-            } else {
-                core.primary_entry_fee_bps += mandatory_4leg_bps - existing_4leg_bps;
-            }
-        }
-    }
-    core
-}
 
 fn leg_budget_ref<'a>(
     leg: PairedLeg,
@@ -3865,6 +3849,7 @@ fn build_basis_replay_report(inp: FinalizeReportInput<'_>) -> Result<BasisReplay
         orphan_max_hold_ms: inp.orphan_max_hold_ms,
         cancel_in_flight_toxic_fills: inp.cancel_in_flight_toxic_fills,
         passive_leg1: inp.passive_leg1,
+        episode_ledger: None,
         terminal_drain_verified: inp.terminal_drain_verified,
         residual_reserve_blocked_entries: inp.residual_reserve_blocked_entries,
         drain_flatten_fills: inp.drain_flatten_fills,
@@ -3902,7 +3887,11 @@ fn perp_book_to_leg_book(
     book: &crate::strategy::relative_value::Book,
     base_per_contract: Decimal,
 ) -> Option<NormalizedLegBook> {
-    if !book.tradable || book.timestamp_ms == 0 || book.timestamp_ms > now_ms {
+    let receipt_ms = book.receipt_ms.unwrap_or(book.timestamp_ms);
+    if !book.tradable
+        || book.timestamp_ms == 0
+        || !(book.timestamp_ms..=now_ms).contains(&receipt_ms)
+    {
         return None;
     }
     let mut bids = Vec::with_capacity(book.bids.len());
@@ -3926,7 +3915,7 @@ fn perp_book_to_leg_book(
     }
     Some(NormalizedLegBook {
         source_ms: book.timestamp_ms,
-        receipt_ms: book.timestamp_ms,
+        receipt_ms,
         bid_px,
         bid_sz,
         ask_px,
@@ -5222,6 +5211,11 @@ struct SameKernelStats {
 mod decision_clock;
 #[path = "basis_replay_same_kernel.rs"]
 mod same_kernel;
+#[path = "basis_replay_same_kernel_episodes.rs"]
+mod same_kernel_episodes;
+#[path = "basis_replay_same_kernel_orders.rs"]
+mod same_kernel_orders;
+use same_kernel_orders::effective_core_with_roundtrip_fee_gate;
 #[path = "basis_replay_same_kernel_helpers.rs"]
 mod same_kernel_helpers;
 #[path = "basis_replay_same_kernel_passive.rs"]
