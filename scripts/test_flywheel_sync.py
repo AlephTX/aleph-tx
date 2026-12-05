@@ -79,6 +79,16 @@ class FlywheelSyncTests(unittest.TestCase):
                 fh.write(json.dumps(item, separators=(",", ":")) + "\n")
         return out
 
+    def _write_complete_tokyo_capture(self, lane: Path, name: str) -> Path:
+        capture = lane / name
+        with gzip.open(capture, "wt", encoding="utf-8") as target:
+            for offset, source, event in ((0, "binance", "message"), (36_900_000, "collector", "end")):
+                at = self.t0 + offset
+                target.write(json.dumps({
+                    "source": source, "event": event, "received_at_ms": at, "available_at_ms": at,
+                }) + "\n")
+        return capture
+
     def test_build_idle_command_prefixes_linux_idle_schedulers(self) -> None:
         def all_present(tool: str) -> str:
             return f"/usr/bin/{tool}"
@@ -680,13 +690,7 @@ class FlywheelSyncTests(unittest.TestCase):
         capture_dir = self.root / "captures"
         lane = capture_dir / "crypto"
         lane.mkdir(parents=True)
-        capture = lane / "tokyo-crypto-20261205T111554Z-w45.ndjson.gz"
-        with gzip.open(capture, "wt", encoding="utf-8") as target:
-            for offset, source, event in ((0, "binance", "message"), (36_900_000, "collector", "end")):
-                at = self.t0 + offset
-                target.write(json.dumps({
-                    "source": source, "event": event, "received_at_ms": at, "available_at_ms": at,
-                }) + "\n")
+        capture = self._write_complete_tokyo_capture(lane, "tokyo-crypto-20261205T111554Z-w45.ndjson.gz")
         # A held-out source may never be opened even if it appears in the cap directory.
         protected = lane / "tokyo-crypto-20261203T020723Z-w43.ndjson.gz"
         protected.write_bytes(b"not a readable archive")
@@ -758,6 +762,97 @@ class FlywheelSyncTests(unittest.TestCase):
         self.assertEqual(result["evicted_count"], 0)
         self.assertEqual(result["shipped_count"], 0)
         self.assertFalse(capture.with_name(f"{capture.name}.evicted.json").exists())
+
+    def test_drive_handoff_cannot_reclaim_on_a_legacy_receipt(self) -> None:
+        root = self.root / "captures"
+        lane = root / "crypto"
+        lane.mkdir(parents=True)
+        capture = self._write_complete_tokyo_capture(lane, "tokyo-crypto-20261205T120000Z-w45.ndjson.gz")
+        manifest = quant_lakehouse.seal_bronze_capture(
+            capture,
+            campaign_id="tokyo-crypto-20261205T120000Z-w45",
+            collector_region="tokyo",
+            split_role="selection_dev",
+            manifest_out=capture.with_name(f"{capture.name}.bronze_manifest.json"),
+        )
+        old_receipt = capture.with_name(f"{capture.name}.upload_receipt.json")
+        legacy = {
+            "remote_uri": "gdrive://synthetic/legacy",
+            "sha256": manifest["capture_sha256"],
+            "bytes": manifest["capture_bytes"],
+        }
+        old_receipt.write_text(json.dumps(legacy))
+
+        store: dict[str, bytes] = {}
+        marker_verified = False
+
+        def runner(cmd, **_kwargs):
+            name = cmd[-1]
+            if cmd[1] == "copyto":
+                store[name] = Path(cmd[-2]).read_bytes()
+                output = ""
+            elif cmd[1] == "lsjson":
+                output = json.dumps({"Size": len(store[name])})
+            else:
+                if name.endswith(".drive-ready.json") and not marker_verified:
+                    raise subprocess.CalledProcessError(1, cmd)
+                output = sha256(store[name]).hexdigest()
+            return subprocess.CompletedProcess(cmd, 0, stdout=output, stderr="")
+
+        def run():
+            return ship_public_bronze(
+                root, collector_region="tokyo", split_role="selection_dev", remote_dir="drive:",
+                drive_handoff=True, evict_after_verify=True, which=lambda _: None, runner=runner,
+            )
+
+        result = run()
+        completion = capture.with_name(f"{capture.name}.drive-complete.json")
+        self.assertTrue(capture.exists())
+        self.assertFalse(completion.exists())
+        self.assertEqual(json.loads(old_receipt.read_text()), legacy)
+        self.assertEqual(result["evicted_count"], 0)
+        self.assertEqual(result["pending_backup_count"], 1)
+        self.assertEqual(result["upload_failure_count"], 1)
+        marker_verified = True
+        verified = run()
+        self.assertEqual(verified["pending_backup_count"], 0)
+        self.assertEqual(verified["evicted"], [capture.name])
+        self.assertEqual(json.loads(old_receipt.read_text()), legacy)
+        self.assertEqual(json.loads(completion.read_text())["verification"], "whole_download")
+
+    def test_drive_handoff_adopts_previous_direct_completion_without_copying_again(self) -> None:
+        root = self.root / "captures"
+        lane = root / "rwa"
+        lane.mkdir(parents=True)
+        campaign = "tokyo-rwa-20261205T120000Z-w45"
+        capture = self._write_complete_tokyo_capture(lane, f"{campaign}.ndjson.gz")
+        manifest_path = capture.with_name(f"{capture.name}.bronze_manifest.json")
+        manifest = quant_lakehouse.seal_bronze_capture(
+            capture, campaign_id=campaign, collector_region="tokyo", split_role="selection_dev",
+            manifest_out=manifest_path,
+        )
+        completed = {
+            "remote_uri": f"rclone://drive:/{capture.name}",
+            "sha256": manifest["capture_sha256"],
+            "bytes": manifest["capture_bytes"],
+            "capture": capture.name,
+            "manifest_sha256": sha256(manifest_path.read_bytes()).hexdigest(),
+            "verification": "whole_download",
+        }
+        old_receipt = capture.with_name(f"{capture.name}.upload_receipt.json")
+        old_receipt.write_text(json.dumps(completed))
+
+        def unexpected_remote(*_args, **_kwargs):
+            self.fail("an existing verified Drive marker should not replay the upload")
+
+        result = ship_public_bronze(
+            root, collector_region="tokyo", split_role="selection_dev", remote_dir="drive:",
+            drive_handoff=True, evict_after_verify=True, which=lambda _: None, runner=unexpected_remote,
+        )
+        self.assertEqual(result["evicted"], [capture.name])
+        self.assertEqual(json.loads(old_receipt.read_text()), completed)
+        completion = capture.with_name(f"{capture.name}.drive-complete.json")
+        self.assertEqual(json.loads(completion.read_text()), completed)
 
 
 if __name__ == "__main__":

@@ -385,8 +385,9 @@ feed post-trade attribution on `aleph` with zero impact on order/cancel latency:
    uploads each complete development capture from W44 onward into the configured
    Drive archive folder. The job streams back the compressed capture and its
    manifest and compares sizes and SHA-256 before publishing the associated
-   `.drive-ready.json`. It writes its local eviction receipt only after reading
-   back that marker. Tokyo may reclaim a verified archive under the disk
+   `.drive-ready.json`. It writes its local `.drive-complete.json` receipt only
+   after reading back that marker. A legacy upload receipt alone leaves the
+   Drive handoff pending. Tokyo may reclaim a verified archive under the disk
    watermark without waiting for a workstation. The remote ready marker
    remains available for Mac delivery after Tokyo has reclaimed its copy.
    Give the flywheel service a private writable state directory for its own

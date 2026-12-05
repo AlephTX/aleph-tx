@@ -128,12 +128,12 @@ def _discover_closed_public_captures(capture_dir: Path) -> list[Path]:
 
 
 def _previously_backed_eviction_order(
-    captures: list[Path], *, now: float, min_age: float
+    captures: list[Path], *, now: float, min_age: float, receipt_for: Callable[[Path], Path]
 ) -> list[Path]:
     candidates = []
     for capture in captures:
         manifest = capture.with_name(f"{capture.name}.bronze_manifest.json")
-        receipt = capture.with_name(f"{capture.name}.upload_receipt.json")
+        receipt = receipt_for(capture)
         if not manifest.is_file() or not receipt.is_file():
             continue
         try:
@@ -189,6 +189,43 @@ def _verify_remote_rclone_object(
     }
 
 
+def _matches_drive_handoff(
+    proof: object,
+    *,
+    capture: Path,
+    manifest: dict,
+    manifest_digest: str,
+    remote_base: str,
+) -> bool:
+    return (
+        isinstance(proof, dict)
+        and verified_bronze_receipt_uri(proof, manifest["capture_sha256"], manifest["capture_bytes"])
+        == f"rclone://{remote_base}/{capture.name}"
+        and proof.get("manifest_sha256") == manifest_digest
+        and proof.get("capture") == capture.name
+        and proof.get("verification") == "whole_download"
+    )
+
+
+def _adopt_previous_drive_receipt(
+    capture: Path, manifest_path: Path, manifest: dict, completion: Path, remote_base: str
+) -> None:
+    # Older direct uploads recorded this proof after marker readback in the
+    # generic receipt. A legacy upload receipt alone provides no marker proof.
+    previous = capture.with_name(f"{capture.name}.upload_receipt.json")
+    if completion.exists() or not previous.exists():
+        return
+    try:
+        proof = json.loads(reject_unsafe_path(previous).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    manifest_digest, _ = digest_unchanged(manifest_path)
+    if _matches_drive_handoff(
+        proof, capture=capture, manifest=manifest, manifest_digest=manifest_digest, remote_base=remote_base
+    ):
+        write_immutable_json(completion, proof)
+
+
 def _ship_drive_handoff(
     capture: Path,
     manifest_path: Path,
@@ -234,19 +271,15 @@ def _ship_drive_handoff(
         readback(cap_target, manifest["capture_sha256"], manifest["capture_bytes"])
         readback(manifest_target, manifest_digest, manifest_size)
     proof = json.loads(reject_unsafe_path(ready).read_text(encoding="utf-8"))
-    if (verified_bronze_receipt_uri(proof, manifest["capture_sha256"], manifest["capture_bytes"])
-            != f"rclone://{cap_target}" or proof.get("manifest_sha256") != manifest_digest
-            or proof.get("capture") != capture.name or proof.get("verification") != "whole_download"):
+    if not _matches_drive_handoff(
+        proof, capture=capture, manifest=manifest, manifest_digest=manifest_digest, remote_base=remote_base
+    ):
         raise ValueError("Drive handoff proof does not match the archive")
     ready_target = f"{remote_base}/{ready_name}"
     copy(ready, ready_target)
     ready_digest, ready_size = digest_unchanged(ready)
     readback(ready_target, ready_digest, ready_size)
-    try:
-        write_immutable_json(receipt_path, proof)
-    except FileExistsError:
-        # A concurrent legacy archive can publish a receipt for the same sealed bytes.
-        pass
+    write_immutable_json(receipt_path, proof)
 
 
 def _tokyo_drive_candidate(path: Path, root: Path) -> bool:
@@ -305,12 +338,16 @@ def ship_public_bronze(
     def under_pressure() -> bool:
         return min_free_bytes is not None and disk_free_bytes_fn(resolved_root) < min_free_bytes
 
+    def receipt_for(cap_path: Path) -> Path:
+        suffix = "drive-complete.json" if drive_handoff else "upload_receipt.json"
+        return cap_path.with_name(f"{cap_path.name}.{suffix}")
+
     def reclaim(cap_path: Path) -> None:
         try:
             tombstone = evict_local_capture(
                 cap_path,
                 manifest_path=cap_path.with_name(f"{cap_path.name}.bronze_manifest.json"),
-                remote_receipt_path=cap_path.with_name(f"{cap_path.name}.upload_receipt.json"),
+                remote_receipt_path=receipt_for(cap_path),
             )
         except FileNotFoundError:
             if cap_path.exists():
@@ -338,6 +375,7 @@ def ship_public_bronze(
                     [path for path in (*captures, *eviction_candidates) if path not in eviction_failures],
                     now=eviction_time(),
                     min_age=min_evict_age_secs,
+                    receipt_for=receipt_for,
                 )
                 for backed in priority:
                     if not under_pressure():
@@ -355,8 +393,7 @@ def ship_public_bronze(
                 captures.remove(cap_path)
             cid = campaign_id or _infer_campaign_id(cap_path.name)
             manifest_path = cap_path.with_name(f"{cap_path.name}.bronze_manifest.json")
-            receipt_path = cap_path.with_name(f"{cap_path.name}.upload_receipt.json")
-            will_upload = bool(remote_base) and not receipt_path.exists()
+            receipt_path = receipt_for(cap_path)
 
             try:
                 already_sealed = manifest_path.exists()
@@ -382,6 +419,9 @@ def ship_public_bronze(
                     or manifest.get("campaign_id") != cid
                 ):
                     continue
+                if drive_handoff:
+                    _adopt_previous_drive_receipt(cap_path, manifest_path, manifest, receipt_path, remote_base)
+                will_upload = bool(remote_base) and not receipt_path.exists()
                 if already_sealed:
                     if cap_path.stat().st_size != manifest.get("capture_bytes"):
                         raise ValueError(f"sealed capture mutated on disk: {cap_path}")
@@ -452,6 +492,18 @@ def ship_public_bronze(
                 uri = verified_bronze_receipt_uri(stored, manifest["capture_sha256"], manifest["capture_bytes"])
                 if uri is None:
                     raise ValueError(f"upload receipt does not verify the sealed capture: {cap_path.name}")
+                if drive_handoff:
+                    manifest_digest, _ = digest_unchanged(manifest_path)
+                    if not _matches_drive_handoff(
+                        stored, capture=cap_path, manifest=manifest, manifest_digest=manifest_digest,
+                        remote_base=remote_base,
+                    ):
+                        raise ValueError(f"Drive completion does not verify the sealed capture: {cap_path.name}")
+                    legacy = cap_path.with_name(f"{cap_path.name}.upload_receipt.json")
+                    try:
+                        write_immutable_json(legacy, stored)
+                    except FileExistsError:
+                        pass
                 matches_destination = uri == f"rclone://{remote_cap}"
                 shipped.append(
                     {
@@ -489,6 +541,7 @@ def ship_public_bronze(
                 [path for path in eviction_candidates if path not in eviction_failures],
                 now=eviction_time(),
                 min_age=min_evict_age_secs,
+                receipt_for=receipt_for,
             ):
                 if not under_pressure():
                     break
@@ -497,7 +550,7 @@ def ship_public_bronze(
         # Receipts can arrive from the independent archive job while this pass runs.
         pending_bytes = [
             size for path, size in pending_backups.items()
-            if path.exists() and not path.with_name(f"{path.name}.upload_receipt.json").exists()
+            if path.exists() and not receipt_for(path).exists()
         ]
         available_bytes = disk_free_bytes_fn(resolved_root)
 
