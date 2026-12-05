@@ -539,6 +539,15 @@ pub(crate) async fn handle_entropy_statuses(
             Ok((Decimal::ZERO, Decimal::ZERO, None, "rejected".to_owned()))
         }
         HlExecutionStatus::Resting { order_id } => {
+            // The signed ALO limit is the resting price. Use it for the confirmed
+            // quantity in attribution and keep the journal's reported VWAP unset.
+            let resting_px = |filled: Decimal| {
+                if order.time_in_force == hyperliquid::TimeInForce::Alo && filled > Decimal::ZERO {
+                    order.limit_price
+                } else {
+                    Decimal::ZERO
+                }
+            };
             let identity = crate::live_hedge::IocIdentity {
                 cloid: order_req.client_id,
                 coin: &ctx.handles.hl_market.asset.name,
@@ -554,8 +563,6 @@ pub(crate) async fn handle_entropy_statuses(
                         .await
                         .map_err(|e| hl_err(e, Some(order_id)))?
             {
-                // Order history and position prove quantity. The execution ledger can use
-                // the limit for an estimate without recording it as a venue fill price.
                 append_entropy_terminal(
                     ctx,
                     order_req.client_id,
@@ -578,7 +585,7 @@ pub(crate) async fn handle_entropy_statuses(
                 }
                 return Ok((
                     filled,
-                    Decimal::ZERO,
+                    resting_px(filled),
                     Some(oid_str),
                     "resting_filled".to_owned(),
                 ));
@@ -620,7 +627,7 @@ pub(crate) async fn handle_entropy_statuses(
             }
             Ok((
                 filled,
-                Decimal::ZERO,
+                resting_px(filled),
                 Some(oid_str),
                 "resting_canceled".to_owned(),
             ))

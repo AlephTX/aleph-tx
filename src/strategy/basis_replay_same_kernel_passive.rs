@@ -6,6 +6,13 @@
 //! phase trigger a cancel. Strict crosses inside the cancel window still fill and are counted as
 //! cancel-in-flight toxic fills. Hedge the cumulative fill once the primary order is terminal,
 //! including fills received while cancellation is in flight.
+//!
+//! Venue lifetime is judged on the exchange clock (`source_ms`). The order reaches the venue at
+//! `T_arr` and stops matching at the cancel-effective time `E`. Admission uses the last book with
+//! `source_ms <= T_arr`. Fills come from books with `T_arr < source_ms <= E`, whenever they reach
+//! the local clock. If no exchange evidence arrives by the existing primary freshness limit,
+//! admission resolves as a stale-book rejection and a requested cancel eventually closes the
+//! remaining order. Both use the local clock only for these timeouts.
 use super::*;
 use crate::strategy::sequential_basis::{
     SequentialAction, SequentialLeg, SequentialLegTerminalInput, SequentialState,
@@ -32,6 +39,23 @@ pub struct PassiveLeg1Attribution {
     pub fill_markout_usd: f64,
     /// The `fill_markout_usd` share earned by fills inside the cancel window.
     pub toxic_fill_markout_usd: f64,
+    /// Admissions decided after the arrival frame, once exchange time `T_arr` became observable.
+    #[serde(default)]
+    pub admission_resolved_late: u64,
+    /// Orders rejected by the book at `T_arr` that the arrival-frame book would have admitted.
+    #[serde(default)]
+    pub admission_flipped_to_reject: u64,
+    /// Orders admitted by the book at `T_arr` that the arrival-frame book would have rejected.
+    #[serde(default)]
+    pub admission_flipped_to_rest: u64,
+    /// Fills with `source_ms <= E` that reached the local clock at or after `E`.
+    #[serde(default)]
+    pub fills_observed_after_cancel_effective: u64,
+    /// Local ms from `E` to the terminal decision, summed and maximal. This delays the hedge.
+    #[serde(default)]
+    pub terminal_wait_after_cancel_ms_total: u64,
+    #[serde(default)]
+    pub terminal_wait_after_cancel_ms_max: u64,
 }
 
 pub(super) struct RestingLeg1 {
@@ -42,6 +66,24 @@ pub(super) struct RestingLeg1 {
     filled: Decimal,
     fees_usd: f64,
     last_fill_snapshot: Option<(u64, u64)>,
+    admitted: bool,
+    arrival_frame_cross: bool,
+    /// Whether the newest book with `source_ms <= arrived_ms` would cross the limit.
+    pre_arrival_cross: bool,
+    pre_arrival_source_ms: u64,
+    /// A book with `source_ms > cancel_effective_ms` proved the venue stopped matching.
+    cancel_observed: bool,
+}
+
+enum Admission {
+    Waiting,
+    Rejected(AdmissionRejection),
+    Admitted,
+}
+
+enum AdmissionRejection {
+    StaleBook,
+    Crossing,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -94,24 +136,12 @@ impl same_kernel::SameKernelSession<'_> {
         let raw = &frame.primary;
         decision_clock::validate_arrival(self.cfg, &order, raw, now_ms)?;
         self.passive_stats().posted += 1;
-        if !book_fresh(raw, now_ms, self.cfg.core.max_primary_book_age_ms) {
-            self.passive_stats().rejected_stale_book += 1;
-            self.gw_cancel(&order)?;
-            return self
-                .leg1_terminal(frame, &order, Decimal::ZERO, 0.0)
-                .map(Some);
-        }
-        if would_cross(raw, order.is_buy, order.limit_price) {
-            self.passive_stats().rejected_crossing += 1;
-            self.gw_cancel(&order)?;
-            return self
-                .leg1_terminal(frame, &order, Decimal::ZERO, 0.0)
-                .map(Some);
-        }
         let wait_ms = self
             .cfg
             .track02_extensions
             .map_or(0, |e| e.leg1_passive_wait_ms);
+        let fresh = book_fresh(raw, now_ms, self.cfg.core.max_primary_book_age_ms);
+        let crosses = fresh && would_cross(raw, order.is_buy, order.limit_price);
         let mut rest = RestingLeg1 {
             order,
             arrived_ms: now_ms,
@@ -120,13 +150,73 @@ impl same_kernel::SameKernelSession<'_> {
             filled: Decimal::ZERO,
             fees_usd: 0.0,
             last_fill_snapshot: None,
+            admitted: false,
+            arrival_frame_cross: crosses,
+            pre_arrival_cross: crosses,
+            pre_arrival_source_ms: if fresh { raw.source_ms } else { 0 },
+            cancel_observed: false,
         };
-        self.request_due_cancel(now_ms, &mut rest);
-        if rest.is_terminal(now_ms) {
-            return self.finish_resting(frame, rest).map(Some);
+        match self.try_admit(frame, &mut rest) {
+            Admission::Rejected(reason) => {
+                return self.reject_admission(frame, &rest.order, reason).map(Some);
+            }
+            Admission::Admitted => self.request_due_cancel(now_ms, &mut rest),
+            Admission::Waiting => {}
         }
         self.st.resting_leg1.push(rest);
         Ok(None)
+    }
+
+    fn reject_admission(
+        &mut self,
+        frame: &BasisReplayFrame,
+        order: &SameKernelPendingOrder,
+        reason: AdmissionRejection,
+    ) -> Result<SequentialAction> {
+        let stats = self.passive_stats();
+        match reason {
+            AdmissionRejection::StaleBook => stats.rejected_stale_book += 1,
+            AdmissionRejection::Crossing => stats.rejected_crossing += 1,
+        }
+        // The simulator allocated a handle on submission. Removing it does not send a
+        // venue cancel or spend cancel capacity on an order that never rested.
+        self.gw_cancel(order)?;
+        self.leg1_terminal(frame, order, Decimal::ZERO, 0.0)
+    }
+
+    fn try_admit(&mut self, frame: &BasisReplayFrame, rest: &mut RestingLeg1) -> Admission {
+        let raw = &frame.primary;
+        let now_ms = frame.now_ms;
+        let max_age = self.cfg.core.max_primary_book_age_ms;
+        if now_ms > rest.arrived_ms.saturating_add(max_age) {
+            return Admission::Rejected(AdmissionRejection::StaleBook);
+        }
+        let fresh = book_fresh(raw, now_ms, max_age);
+        if fresh && raw.source_ms <= rest.arrived_ms && raw.source_ms >= rest.pre_arrival_source_ms
+        {
+            rest.pre_arrival_cross = would_cross(raw, rest.order.is_buy, rest.order.limit_price);
+            rest.pre_arrival_source_ms = raw.source_ms;
+        }
+        if raw.source_ms < rest.arrived_ms {
+            return Admission::Waiting;
+        }
+        if !fresh || rest.pre_arrival_source_ms == 0 {
+            return Admission::Rejected(AdmissionRejection::StaleBook);
+        }
+        if now_ms > rest.arrived_ms {
+            let stats = self.passive_stats();
+            stats.admission_resolved_late += 1;
+            match (rest.arrival_frame_cross, rest.pre_arrival_cross) {
+                (false, true) => stats.admission_flipped_to_reject += 1,
+                (true, false) => stats.admission_flipped_to_rest += 1,
+                _ => {}
+            }
+        }
+        if rest.pre_arrival_cross {
+            return Admission::Rejected(AdmissionRejection::Crossing);
+        }
+        rest.admitted = true;
+        Admission::Admitted
     }
 
     /// Advance every resting passive Leg 1 against this frame's book; returns follow-up actions.
@@ -139,9 +229,24 @@ impl same_kernel::SameKernelSession<'_> {
         }
         let drained = std::mem::take(&mut self.st.resting_leg1);
         let mut followups = Vec::new();
+        let max_age = self.cfg.core.max_primary_book_age_ms;
         for mut rest in drained {
+            if !rest.admitted {
+                match self.try_admit(frame, &mut rest) {
+                    Admission::Waiting => {
+                        self.st.resting_leg1.push(rest);
+                        continue;
+                    }
+                    Admission::Rejected(reason) => {
+                        followups.push(self.reject_admission(frame, &rest.order, reason)?);
+                        continue;
+                    }
+                    // Keep going: this frame may already carry a strict cross after `T_arr`.
+                    Admission::Admitted => {}
+                }
+            }
             self.step_resting(frame, &mut rest)?;
-            if rest.is_terminal(frame.now_ms) {
+            if rest.is_terminal(frame.now_ms, max_age) {
                 followups.push(self.finish_resting(frame, rest)?);
             } else {
                 self.st.resting_leg1.push(rest);
@@ -154,11 +259,18 @@ impl same_kernel::SameKernelSession<'_> {
         let now_ms = frame.now_ms;
         self.request_due_cancel(now_ms, rest);
         let raw = &frame.primary;
+        let max_age = self.cfg.core.max_primary_book_age_ms;
+        // Even an aged frame can prove the exchange clock has passed the cancel boundary.
+        let cancel_effective = rest.cancel_effective_ms;
+        rest.observe_cancel(raw, now_ms);
         let snapshot = (raw.receipt_ms, raw.source_ms);
-        if rest.is_terminal(now_ms)
-            || rest.last_fill_snapshot == Some(snapshot)
+        if rest.cancel_observed
+            || rest.last_fill_snapshot.is_some_and(|(receipt, source)| {
+                raw.source_ms < source || (raw.source_ms == source && raw.receipt_ms <= receipt)
+            })
             || raw.source_ms <= rest.arrived_ms
-            || !book_fresh(raw, now_ms, self.cfg.core.max_primary_book_age_ms)
+            || cancel_effective.is_some_and(|e| raw.source_ms > e)
+            || !book_fresh(raw, now_ms, max_age)
         {
             return Ok(());
         }
@@ -181,7 +293,7 @@ impl same_kernel::SameKernelSession<'_> {
     }
 
     fn request_due_cancel(&mut self, now_ms: u64, rest: &mut RestingLeg1) {
-        if rest.cancel_effective_ms.is_some() {
+        if !rest.admitted || rest.cancel_effective_ms.is_some() || rest.filled >= rest.order.qty {
             return;
         }
         let drain_ms = self
@@ -195,10 +307,10 @@ impl same_kernel::SameKernelSession<'_> {
         } else {
             (rest.rest_until_ms, CancelCause::Expired)
         };
-        let (request_ms, cause) = if at <= now_ms {
-            (at, cause)
+        let cause = if at <= now_ms {
+            cause
         } else if self.edge_decayed(now_ms, &rest.order) {
-            (now_ms, CancelCause::EdgeFloor)
+            CancelCause::EdgeFloor
         } else {
             return;
         };
@@ -208,9 +320,9 @@ impl same_kernel::SameKernelSession<'_> {
             CancelCause::EdgeFloor => self.passive_stats().edge_floor_cancels += 1,
         }
         rest.cancel_effective_ms =
-            Some(request_ms.saturating_add(self.cfg.execution_latency.cancel_delay_ms));
-        record_replay_leg_cancel(self.budget_for_leg(rest.order.leg), request_ms);
-        self.last_cancel_or_order_ms = Some(request_ms);
+            Some(now_ms.saturating_add(self.cfg.execution_latency.cancel_delay_ms));
+        record_replay_leg_cancel(self.budget_for_leg(rest.order.leg), now_ms);
+        self.last_cancel_or_order_ms = Some(now_ms);
     }
 
     fn edge_decayed(&self, now_ms: u64, order: &SameKernelPendingOrder) -> bool {
@@ -274,7 +386,9 @@ impl same_kernel::SameKernelSession<'_> {
         if in_cancel_window {
             self.st.cancel_in_flight_toxic_fills += 1;
         }
+        let late = rest.cancel_effective_ms.is_some_and(|e| frame.now_ms >= e);
         let stats = self.passive_stats();
+        stats.fills_observed_after_cancel_effective += u64::from(late);
         stats.maker_filled_notional_usd += notional;
         stats.fee_saving_usd += notional * (taker_bps - maker_bps) / 10_000.0;
         stats.fill_markout_usd += markout;
@@ -292,6 +406,13 @@ impl same_kernel::SameKernelSession<'_> {
         frame: &BasisReplayFrame,
         rest: RestingLeg1,
     ) -> Result<SequentialAction> {
+        if let Some(effective) = rest.cancel_effective_ms {
+            let wait = frame.now_ms.saturating_sub(effective);
+            let stats = self.passive_stats();
+            stats.terminal_wait_after_cancel_ms_total += wait;
+            stats.terminal_wait_after_cancel_ms_max =
+                stats.terminal_wait_after_cancel_ms_max.max(wait);
+        }
         let unfilled = rest.order.qty - rest.filled;
         if unfilled > Decimal::ZERO {
             let missed = (unfilled * rest.order.limit_price).to_f64().unwrap_or(0.0);
@@ -369,11 +490,20 @@ impl same_kernel::SameKernelSession<'_> {
 }
 
 impl RestingLeg1 {
-    fn is_terminal(&self, now_ms: u64) -> bool {
+    fn observe_cancel(&mut self, book: &NormalizedLegBook, now_ms: u64) {
+        let causal = book.source_ms <= now_ms && book.receipt_ms <= now_ms;
+        if causal && self.cancel_effective_ms.is_some_and(|e| book.source_ms > e) {
+            self.cancel_observed = true;
+        }
+    }
+
+    /// Terminal once fully filled, or once the cancel is effective on the exchange clock, or once
+    /// the local clock passes `E` by the primary book age limit without such evidence.
+    fn is_terminal(&self, now_ms: u64, max_age_ms: u64) -> bool {
         self.filled == self.order.qty
-            || self
-                .cancel_effective_ms
-                .is_some_and(|effective| now_ms >= effective)
+            || self.cancel_effective_ms.is_some_and(|effective| {
+                self.cancel_observed || now_ms >= effective.saturating_add(max_age_ms)
+            })
     }
 }
 

@@ -1820,7 +1820,12 @@ pub struct Leg2Pending {
     pub direction_entropy_buy: bool,
     pub leg1_is_buy: bool,
     pub leg1_filled_qty: Decimal,
+    /// Venue-reported Leg 1 VWAP; zero when the venue did not report one.
     pub leg1_avg_px: Decimal,
+    /// Leg 1 limit, a conservative execution-price bound after venue rounding.
+    pub leg1_limit_px: Decimal,
+    /// Leg 1 was a post-only entry charged the primary maker fee.
+    pub leg1_passive: bool,
     pub leg1_fee_usd: f64,
     pub leg2_target_qty: Decimal,
     pub leg2_is_buy: bool,
@@ -1842,6 +1847,8 @@ pub struct OrphanPending {
     pub orphan_qty: Decimal,
     attribution: OrphanAttribution,
     pub leg1_avg_px: Decimal,
+    pub leg1_limit_px: Decimal,
+    pub leg1_passive: bool,
     pub leg1_fee_usd: f64,
     pub decision_leg1_px: Decimal,
     pub decision_leg2_px: Decimal,
@@ -2046,6 +2053,8 @@ struct OrphanStateEntry<'a> {
     orphan_qty: Decimal,
     attribution: OrphanAttribution,
     leg1_avg_px: Decimal,
+    leg1_limit_px: Decimal,
+    leg1_passive: bool,
     accumulated_fee_usd: f64,
     decision_leg1_px: Decimal,
     decision_leg2_px: Decimal,
@@ -2892,7 +2901,9 @@ impl SequentialBasisEngine {
                     Decimal::ZERO,
                     Decimal::ZERO,
                 ),
-                leg1_avg_px: inp.avg_fill_px,
+                leg1_avg_px: actual_leg1_px,
+                leg1_limit_px: pending.limit_price,
+                leg1_passive: pending.time_in_force.is_post_only(),
                 accumulated_fee_usd: inp.fee_usd,
                 decision_leg1_px: pending.decision_leg1_px,
                 decision_leg2_px: pending.decision_leg2_px,
@@ -2973,6 +2984,8 @@ impl SequentialBasisEngine {
             leg1_is_buy: pending.first_leg_is_buy,
             leg1_filled_qty: inp.filled_qty,
             leg1_avg_px: actual_leg1_px,
+            leg1_limit_px: pending.limit_price,
+            leg1_passive: pending.time_in_force.is_post_only(),
             leg1_fee_usd: inp.fee_usd.max(0.0),
             leg2_target_qty: q2,
             leg2_is_buy,
@@ -3121,6 +3134,8 @@ impl SequentialBasisEngine {
                 inp.avg_fill_px,
             ),
             leg1_avg_px: pending.leg1_avg_px,
+            leg1_limit_px: pending.leg1_limit_px,
+            leg1_passive: pending.leg1_passive,
             accumulated_fee_usd: pending.leg1_fee_usd + inp.fee_usd.max(0.0),
             decision_leg1_px: pending.decision_leg1_px,
             decision_leg2_px: pending.decision_leg2_px,
@@ -3144,6 +3159,8 @@ impl SequentialBasisEngine {
             orphan_qty,
             attribution,
             leg1_avg_px,
+            leg1_limit_px,
+            leg1_passive,
             accumulated_fee_usd,
             decision_leg1_px,
             decision_leg2_px,
@@ -3162,6 +3179,8 @@ impl SequentialBasisEngine {
             orphan_qty,
             attribution,
             leg1_avg_px,
+            leg1_limit_px,
+            leg1_passive,
             leg1_fee_usd: accumulated_fee_usd,
             decision_leg1_px,
             decision_leg2_px,
@@ -3266,16 +3285,28 @@ impl SequentialBasisEngine {
             )
         } else {
             let oneleg_cfg = self.config.orphan_unwind.to_oneleg_config();
+            // Use the first order's worst execution price for risk evaluation while keeping
+            // unreported VWAP unknown in shortfall telemetry.
+            let first_leg_fill_px = if pending.leg1_avg_px > Decimal::ZERO {
+                pending.leg1_avg_px
+            } else {
+                pending.leg1_limit_px
+            };
+            let roundtrip_fee_bps = if pending.leg1_passive {
+                self.config.passive_leg1_roundtrip_fee_bps()
+            } else {
+                self.config.total_roundtrip_fee_bps()
+            };
             let decision = evaluate_oneleg_recovery(
                 &oneleg_cfg,
                 &OneLegRecoveryInput {
                     first_leg_venue: pending.orphan_leg.to_oneleg_venue(),
                     first_leg_is_buy: pending.orphan_is_buy,
-                    first_leg_fill_px: pending.leg1_avg_px,
+                    first_leg_fill_px,
                     first_leg_current_bid: first_book.bid_px,
                     first_leg_current_ask: first_book.ask_px,
                     hedge_venue_touch_px: hedge_touch_px,
-                    roundtrip_fee_bps: self.config.total_roundtrip_fee_bps(),
+                    roundtrip_fee_bps,
                     elapsed_ms: i64::try_from(elapsed_ms).unwrap_or(i64::MAX),
                 },
             );

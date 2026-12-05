@@ -3165,3 +3165,27 @@ and the [Lighter public funding endpoint](https://apidocs.lighter.xyz/reference/
   and Lighter Core. The receipt records monotonic response times, validity
   and payload hashes. These public reads supply no signed order latency.
   See `.agent-state/research/track02_exact_arrivals_20261205/tokyo_public_rtt.json`.
+
+## 2026-12-05 execution clock erratum
+
+- The Track 02 W44+ registration preserves its 12 pairs, 500 ms ALO
+  candidate, signal thresholds and stress assumptions. The evaluator now
+  checks source-time evidence at order arrival and waits for an observation
+  past the cancel-effective timestamp. A fixed historical W34 Entropy NVDA
+  probe compares one ALO configuration on the same 10 ms tape with the
+  original and corrected evaluators. Both runs send five orders and record
+  no maker fills. The corrected replay waits for venue-time evidence on
+  every admission and confirms both drains. All 14 frozen IOC outputs
+  match byte for byte. No independent W44+ RWA recording was available.
+- The same diagnostic archive records the W34 hash-pinned quote delivery
+  and replay quote-age measurements. Across 816,275 primary BBO rows, the
+  per-market p50 source-to-availability difference is 228 ms and the p99
+  range is 408–409 ms. Entropy NVDA as-of age on the 10 ms replay grid has
+  a p50 of 509 ms and a p99 of 832 ms. Neither measurement defines signed
+  order latency.
+- Track 01 reproduces the dropped passive exit action on synthetic data.
+  Track 03 checks the separate event and receipt timestamps on 17,235
+  hash-verified public W34 Robinhood prints and reproduces the delayed
+  cancel case in a synthetic CLI fixture. Neither diagnostic runs a
+  selection experiment. Local reports and receipts are in
+  `.agent-state/research/track02_alo_causality_20261205/`.

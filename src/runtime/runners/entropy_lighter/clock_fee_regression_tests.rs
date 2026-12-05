@@ -10,7 +10,7 @@ use crate::exchanges::hyperliquid::{
 };
 use crate::exchanges::lighter::trading::{LighterCredentials, LighterDomain, LighterTrading};
 use crate::execution::PreTradeRiskPipeline;
-use crate::execution::journal::ExecutionJournal;
+use crate::execution::journal::{ExecutionJournal, ExecutionJournalRecord};
 use crate::order_tracker::OrderTracker;
 use crate::runtime::live_gateway::{LiveGatewayBackend, LiveGatewayOp, LiveVenueGateway};
 use crate::strategy::basis_core::{BasisMarketContext, NormalizedLegBook};
@@ -260,10 +260,11 @@ fn ntp_skew_ahead_of_hl_uses_venue_clock_for_unverified_fill_watermark() {
 }
 
 #[tokio::test]
-async fn resting_fill_hedges_verified_quantity_with_estimated_fee_and_unverified_price() {
+async fn resting_alo_fill_reports_its_limit_while_unknown_ioc_price_stays_unverified() {
     let mut cfg = basis_test_cfg();
+    cfg.entropy_maker_fee_bps = Some(0.30);
     cfg.track02_extensions = Some(Track02ExtensionsConfig {
-        hybrid_max_passive_wait_ms: 500,
+        leg1_passive_wait_ms: 500,
         ..Track02ExtensionsConfig::default()
     });
     let cloid = crate::execution::types::HyperliquidCloid::format(1, 9).to_string();
@@ -447,33 +448,39 @@ async fn resting_fill_hedges_verified_quantity_with_estimated_fee_and_unverified
     .unwrap();
     hl_srv.abort();
     let last = std::fs::read_to_string(&jpath).unwrap();
-    let terminal: serde_json::Value = serde_json::from_str(last.lines().last().unwrap()).unwrap();
-    assert!(terminal["avg_price"].is_null());
+    let terminal: ExecutionJournalRecord =
+        serde_json::from_str(last.lines().last().unwrap()).unwrap();
+    assert!(matches!(
+        terminal,
+        ExecutionJournalRecord::IntentTerminal {
+            avg_price: None,
+            ..
+        }
+    ));
     let _ = std::fs::remove_file(&jpath);
 
     assert_eq!(alo_filled, d("0.5"));
-    assert_eq!(alo_avg_px, Decimal::ZERO);
+    // Post-only fills execute at the resting limit; the journal above still records no price.
+    assert_eq!(alo_avg_px, d("100.0"));
     assert_eq!(alo_oid.as_deref(), Some("9001"));
     assert_eq!(alo_label, "resting_filled");
 
-    let alo_fee_px = if alo_avg_px > Decimal::ZERO {
-        alo_avg_px
-    } else {
-        order_req.limit_price
-    };
     let alo_fee = estimate_leg_fee_usd(
         &cfg,
         SequentialLeg::Entropy,
         false,
         OmsTimeInForce::Alo,
         alo_filled,
-        alo_fee_px,
+        alo_avg_px,
     );
-    assert!(alo_fee > 0.0, "expected positive Alo fee, got {alo_fee}");
+    assert!(
+        (alo_fee - 0.0015).abs() < 1e-9,
+        "expected 0.30 bp maker fee"
+    );
 
-    // A known quantity with an unobserved fill price still hedges.
+    // A known quantity at the post-only limit hedges as a verified pair.
     let daily_loss = DailyLossGuard::open(None, 0.05, 500.0, utc_day_now()).unwrap();
-    let e_book = book(20_000, 20_000, "99.99", "100.00");
+    let e_book = book(20_000, 20_000, "100.00", "100.01");
     let l_book = book(20_000, 20_000, "100.25", "100.26");
     let act1 = engine.on_books_with_context(
         SequentialBooksInput {
@@ -487,7 +494,15 @@ async fn resting_fill_hedges_verified_quantity_with_estimated_fee_and_unverified
         BasisMarketContext::default(),
     );
     let c1 = match act1 {
-        SequentialAction::DispatchLeg1 { client_id, .. } => client_id,
+        SequentialAction::DispatchLeg1 {
+            client_id,
+            limit_price,
+            time_in_force: OmsTimeInForce::Alo,
+            ..
+        } => {
+            assert_eq!(limit_price, perp_order.limit_price);
+            client_id
+        }
         other => panic!("expected DispatchLeg1, got {other:?}"),
     };
     let act2 = engine
@@ -505,13 +520,8 @@ async fn resting_fill_hedges_verified_quantity_with_estimated_fee_and_unverified
             daily_loss: &daily_loss,
         })
         .unwrap();
-    let (c2, l2_qty, l2_limit) = match act2 {
-        SequentialAction::DispatchLeg2 {
-            client_id,
-            qty,
-            limit_price,
-            ..
-        } => (client_id, qty, limit_price),
+    let (c2, l2_qty) = match act2 {
+        SequentialAction::DispatchLeg2 { client_id, qty, .. } => (client_id, qty),
         other => panic!("expected DispatchLeg2, got {other:?}"),
     };
     let l2_fee = estimate_leg_fee_usd(
@@ -538,8 +548,8 @@ async fn resting_fill_hedges_verified_quantity_with_estimated_fee_and_unverified
         })
         .unwrap();
     let rec_alo = engine.is_records().last().unwrap();
-    assert_eq!(rec_alo.outcome, ShortfallOutcome::PairedFillUnverified);
-    assert!(rec_alo.fill_price_unknown);
+    assert_eq!(rec_alo.outcome, ShortfallOutcome::PairedFilled);
+    assert!(!rec_alo.fill_price_unknown);
     assert!(rec_alo.explicit_fees_bps > 0.0);
     let output: serde_json::Value = serde_json::from_str(&rec_alo.to_log_json()).unwrap();
     assert_eq!(output["fee_source"], "configured_rate");
@@ -553,6 +563,14 @@ async fn resting_fill_hedges_verified_quantity_with_estimated_fee_and_unverified
 
     // Part B: Unknown IOC VWAP (`avg_px = 0`) keeps `PairedFillUnverified` / `fill_price_unknown = true`
     // while using limit_price conservatively in `estimate_leg_fee_usd`.
+    let ioc_cfg = basis_test_cfg();
+    let mut engine = SequentialBasisEngine::new(
+        ioc_cfg.clone(),
+        SequentialLegConstraints::default(),
+        120_001,
+        1,
+    )
+    .unwrap();
     let e_book2 = book(21_000, 21_000, "99.99", "100.00");
     let l_book2 = book(21_000, 21_000, "100.25", "100.26");
     let act1b = engine.on_books_with_context(
@@ -571,6 +589,7 @@ async fn resting_fill_hedges_verified_quantity_with_estimated_fee_and_unverified
             client_id,
             qty,
             limit_price,
+            time_in_force: OmsTimeInForce::Ioc,
             ..
         } => (client_id, qty, limit_price),
         other => panic!("expected DispatchLeg1 #2, got {other:?}"),
@@ -582,7 +601,7 @@ async fn resting_fill_hedges_verified_quantity_with_estimated_fee_and_unverified
         lp1b
     };
     let ioc_fee = estimate_leg_fee_usd(
-        &cfg,
+        &ioc_cfg,
         SequentialLeg::Entropy,
         false,
         OmsTimeInForce::Ioc,
@@ -612,13 +631,14 @@ async fn resting_fill_hedges_verified_quantity_with_estimated_fee_and_unverified
         SequentialAction::DispatchLeg2 { client_id, .. } => client_id,
         other => panic!("expected DispatchLeg2 #2, got {other:?}"),
     };
+    let ioc_hedge_vwap = l_book2.bid_px;
     let l2b_fee = estimate_leg_fee_usd(
-        &cfg,
+        &ioc_cfg,
         SequentialLeg::Lighter,
         false,
         OmsTimeInForce::Ioc,
         q1b,
-        l2_limit,
+        ioc_hedge_vwap,
     );
     engine
         .on_leg2_terminal(SequentialLegTerminalInput {
@@ -627,7 +647,7 @@ async fn resting_fill_hedges_verified_quantity_with_estimated_fee_and_unverified
             client_id: &c2b,
             venue_order_id: Some("lt-2"),
             filled_qty: q1b,
-            avg_fill_px: Decimal::ZERO,
+            avg_fill_px: ioc_hedge_vwap,
             fee_usd: l2b_fee,
             status_label: "filled",
             entropy_book: &e_book2,
@@ -637,6 +657,7 @@ async fn resting_fill_hedges_verified_quantity_with_estimated_fee_and_unverified
         .unwrap();
     let rec_unk = engine.is_records().last().unwrap();
     assert_eq!(rec_unk.outcome, ShortfallOutcome::PairedFillUnverified);
+    assert_eq!(rec_unk.fill_leg1_px, Decimal::ZERO);
     assert!(rec_unk.fill_price_unknown);
     assert!(rec_unk.explicit_fees_bps > 0.0);
 }

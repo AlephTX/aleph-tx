@@ -184,6 +184,212 @@ impl SequentialBasisEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daily_loss::DailyLossGuard;
+
+    fn l1(ms: u64, bid: &str, ask: &str) -> NormalizedLegBook {
+        let five = Decimal::new(5, 0);
+        NormalizedLegBook::from_l1(
+            ms,
+            ms,
+            bid.parse().unwrap(),
+            five,
+            ask.parse().unwrap(),
+            five,
+        )
+        .unwrap()
+    }
+
+    fn terminal<'a>(
+        ms: u64,
+        cid: &'a str,
+        filled: Decimal,
+        px: Decimal,
+        books: (&'a NormalizedLegBook, &'a NormalizedLegBook),
+        guard: &'a DailyLossGuard,
+    ) -> SequentialLegTerminalInput<'a> {
+        SequentialLegTerminalInput {
+            now_ms: ms,
+            mono_ns: ms * 1_000,
+            client_id: cid,
+            venue_order_id: Some("v"),
+            filled_qty: filled,
+            avg_fill_px: px,
+            fee_usd: 0.0,
+            status_label: if filled.is_zero() { "missed" } else { "filled" },
+            entropy_book: books.0,
+            lighter_book: books.1,
+            daily_loss: guard,
+        }
+    }
+
+    /// Entry Leg 1 fills, the hedge misses, and the orphan is evaluated 120 ms later.
+    fn orphan_after_leg2_miss(
+        passive: bool,
+        leg1_avg_px: Decimal,
+        recovery_books: (&NormalizedLegBook, &NormalizedLegBook),
+    ) -> (SequentialBasisEngine, DailyLossGuard, SequentialAction) {
+        let mut cfg = EntropyLighterConfig {
+            persist_ms: 0,
+            require_reference_oracle_for_entry: false,
+            session_bands: SessionBandsConfig {
+                enabled: false,
+                ..SessionBandsConfig::default()
+            },
+            entropy_maker_fee_bps: Some(0.30),
+            slippage_bps: 2.0,
+            ..EntropyLighterConfig::default()
+        };
+        cfg.orphan_unwind.max_recovery_window_ms = 500;
+        if passive {
+            cfg.track02_extensions = Some(
+                crate::strategy::track02_allocator::Track02ExtensionsConfig {
+                    leg1_passive_wait_ms: 500,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut engine =
+            SequentialBasisEngine::new(cfg, SequentialLegConstraints::default(), 120_001, 1)
+                .unwrap();
+        let guard = DailyLossGuard::open(None, 0.05, 1_000.0, 100).unwrap();
+        let (e, l) = (l1(1_000, "99.99", "100.00"), l1(1_000, "100.20", "100.21"));
+        let input = |ms, e, l| SequentialBooksInput {
+            now_ms: ms,
+            mono_ns: ms * 1_000,
+            entropy_book: e,
+            lighter_book: l,
+            daily_loss: &guard,
+            reference_oracle_px: None,
+        };
+        let (cid1, qty, tif) =
+            match engine.on_books_with_context(input(1_000, &e, &l), Default::default()) {
+                SequentialAction::DispatchLeg1 {
+                    client_id,
+                    qty,
+                    time_in_force,
+                    ..
+                } => (client_id, qty, time_in_force),
+                other => panic!("expected DispatchLeg1, got {other:?}"),
+            };
+        assert_eq!(tif.is_post_only(), passive);
+        let cid2 = match engine
+            .on_leg1_terminal(terminal(1_010, &cid1, qty, leg1_avg_px, (&e, &l), &guard))
+            .unwrap()
+        {
+            SequentialAction::DispatchLeg2 { client_id, .. } => client_id,
+            other => panic!("expected DispatchLeg2, got {other:?}"),
+        };
+        let waiting = engine
+            .on_leg2_terminal(terminal(
+                1_015,
+                &cid2,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                (&e, &l),
+                &guard,
+            ))
+            .unwrap();
+        assert_eq!(
+            waiting,
+            SequentialAction::Hold {
+                reason: "orphan_unwind_delay_waiting"
+            }
+        );
+        let followup = engine.on_books_with_context(
+            input(1_130, recovery_books.0, recovery_books.1),
+            Default::default(),
+        );
+        (engine, guard, followup)
+    }
+
+    fn is_abort(act: &SequentialAction) -> bool {
+        matches!(
+            act,
+            SequentialAction::DispatchOrphanUnwind {
+                is_abort_flatten: true,
+                ..
+            }
+        )
+    }
+
+    #[test]
+    fn passive_leg1_orphan_hedges_within_bound_even_without_a_reported_fill_price() {
+        let limit: Decimal = "99.99".parse().unwrap();
+        let recovery_books = (&l1(1_130, "99.98", "99.99"), &l1(1_130, "99.975", "99.985"));
+        for px in [limit, Decimal::ZERO] {
+            let (_, _, act) = orphan_after_leg2_miss(true, px, recovery_books);
+            assert!(
+                matches!(
+                    &act,
+                    SequentialAction::DispatchOrphanUnwind {
+                        leg: SequentialLeg::Lighter,
+                        is_abort_flatten: false,
+                        ..
+                    }
+                ),
+                "avg_px {px}: -1.5 bp gross - 1.2 bp passive fees is inside the 3 bp bound, got {act:?}"
+            );
+        }
+        // The same hedge touch exceeds the bound at the 1.8 bp taker round trip.
+        let (_, _, taker) = orphan_after_leg2_miss(false, limit, recovery_books);
+        assert!(is_abort(&taker));
+    }
+
+    #[test]
+    fn unknown_ioc_vwap_respects_the_signed_bound_without_marking_price_verified() {
+        let hedge = l1(1_130, "100.20", "100.21");
+        for (primary, expect_reduce, outcome) in [
+            (
+                l1(1_130, "99.99", "100.00"),
+                false,
+                ShortfallOutcome::RecoveredWithinBound,
+            ),
+            (
+                l1(1_130, "98.00", "98.01"),
+                true,
+                ShortfallOutcome::OrphanUnwound,
+            ),
+        ] {
+            let books = (&primary, &hedge);
+            let (mut engine, guard, action) = orphan_after_leg2_miss(false, Decimal::ZERO, books);
+            let SequentialAction::DispatchOrphanUnwind {
+                client_id,
+                qty,
+                limit_price,
+                leg,
+                reduce_only,
+                is_abort_flatten,
+                ..
+            } = action
+            else {
+                panic!("expected protective followup, got {action:?}");
+            };
+            assert_eq!(reduce_only, expect_reduce);
+            assert_eq!(is_abort_flatten, expect_reduce);
+            assert_eq!(
+                leg,
+                if expect_reduce {
+                    SequentialLeg::Entropy
+                } else {
+                    SequentialLeg::Lighter
+                }
+            );
+            engine
+                .on_orphan_unwind_terminal(terminal(
+                    1_140,
+                    &client_id,
+                    qty,
+                    limit_price,
+                    books,
+                    &guard,
+                ))
+                .unwrap();
+            let record = engine.is_records().last().unwrap();
+            assert_eq!(record.outcome, outcome);
+            assert_eq!(record.fill_leg1_px, Decimal::ZERO);
+            assert!(record.fill_price_unknown);
+        }
+    }
 
     #[test]
     fn retries_weight_every_fill_and_missing_component_keeps_vwap_unknown() {

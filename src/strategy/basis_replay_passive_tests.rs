@@ -127,6 +127,7 @@ fn passive_alo_expiry_and_drain_cancel_without_fill_record_missed_notional() {
     let frames = [
         frame(1_000, "99.99", "100.00"),
         frame(1_100, "99.99", "100.00"),
+        frame(1_101, "99.99", "100.00"),
     ];
     let rep = run_same_kernel_basis_replay(&cfg, &frames).unwrap();
     let p = passive(&rep);
@@ -158,22 +159,37 @@ fn zero_passive_wait_keeps_ioc_leg1_and_emits_no_passive_attribution() {
 }
 
 #[test]
-fn passive_timeout_is_anchored_to_arrival_and_excludes_cancel_effective_time() {
+fn passive_cancel_counts_a_cross_at_effective_ms_and_excludes_the_next_timestamp() {
     let cfg = passive_cfg(100, 100);
-    for now_ms in [1_200, 1_250] {
+    for (cross_ms, expected_fills) in [(1_200, 1), (1_201, 0)] {
         let rep = run_same_kernel_basis_replay(
             &cfg,
             &[
                 frame(1_000, "99.99", "100.00"),
-                frame(now_ms, "99.97", "99.98"),
+                frame(1_100, "99.99", "100.00"),
+                frame(cross_ms, "99.97", "99.98"),
             ],
         )
         .unwrap();
         let p = passive(&rep);
-        assert_eq!(p.expired_unfilled, 1);
-        assert_eq!(p.filled_resting + p.filled_in_cancel_window, 0);
-        assert_eq!(rep.terminal_inv_primary, 0.0);
+        assert_eq!(p.filled_in_cancel_window, expected_fills);
+        assert_eq!(p.expired_unfilled, 1 - expected_fills);
     }
+}
+
+#[test]
+fn sparse_frames_do_not_backdate_cancel_dispatch() {
+    let cfg = passive_cfg(100, 100);
+    let rep = run_same_kernel_basis_replay(
+        &cfg,
+        &[
+            frame(1_000, "99.99", "100.00"),
+            frame(1_150, "99.99", "100.00"),
+            frame(1_225, "99.97", "99.98"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(passive(&rep).filled_in_cancel_window, 1);
 }
 
 #[test]
@@ -209,11 +225,12 @@ fn passive_partial_fills_hedge_cumulative_quantity_once_the_remainder_is_termina
         frame(1_000, "99.99", "100.00"),
         first_partial,
         duplicate,
+        frame(1_100, "99.99", "100.00"),
         cancel_partial,
-        frame(1_300, "99.99", "100.00"),
-        frame(1_350, "99.99", "100.00"),
+        frame(1_301, "99.99", "100.00"),
+        frame(1_351, "99.99", "100.00"),
     ];
-    let pending = run_same_kernel_basis_replay(&cfg, &frames[..4]).unwrap();
+    let pending = run_same_kernel_basis_replay(&cfg, &frames[..5]).unwrap();
     assert_eq!(pending.entries_filled, 0);
     assert_eq!(pending.terminal_inv_primary, 0.5);
     assert_eq!(pending.terminal_inv_hedge, 0.0);
@@ -237,8 +254,14 @@ fn passive_edge_floor_is_net_of_entry_and_exit_fees() {
     let mut adverse_hedge = frame(1_100, "99.99", "100.00");
     adverse_hedge.hedge = book(1_100, "100.00", "100.01", "50");
     // Roughly +1 bp gross vs a 1.2 bp passive round-trip fee.
-    let rep = run_same_kernel_basis_replay(&cfg, &[frame(1_000, "99.99", "100.00"), adverse_hedge])
-        .unwrap();
+    let mut after = adverse_hedge.clone();
+    after.now_ms = 1_101;
+    after.primary = book(1_101, "99.99", "100.00", "50");
+    let rep = run_same_kernel_basis_replay(
+        &cfg,
+        &[frame(1_000, "99.99", "100.00"), adverse_hedge, after],
+    )
+    .unwrap();
     let p = passive(&rep);
     assert_eq!(p.edge_floor_cancels, 1);
     assert_eq!(p.expired_unfilled, 1);
@@ -249,11 +272,11 @@ fn passive_edge_floor_is_net_of_entry_and_exit_fees() {
 fn passive_drain_requires_cutoff_coverage_and_effective_cancel() {
     let mut cfg = passive_cfg(5_000, 100);
     cfg.window.eval_end_ms = 1_050;
-    cfg.window.drain_end_ms = 1_200;
+    cfg.window.drain_end_ms = 1_201;
     let frames = [
         frame(1_000, "99.99", "100.00"),
         frame(1_100, "99.99", "100.00"),
-        frame(1_200, "99.99", "100.00"),
+        frame(1_201, "99.99", "100.00"),
     ];
     let pending = run_same_kernel_basis_replay(&cfg, &frames[..2]).unwrap();
     assert_eq!(pending.terminal_drain_verified, Some(false));
@@ -275,4 +298,151 @@ fn passive_entry_cannot_silently_fall_back_to_legacy_or_use_the_hedge_first() {
     cfg.execution_latency.sequential_first_leg = PairedLeg::Hedge;
     let error = run_same_kernel_basis_replay(&cfg, &frames).unwrap_err();
     assert!(error.to_string().contains("the primary venue first"));
+}
+
+const FEED_LAG_MS: u64 = 120;
+
+/// The primary exchange publishes before local receipt; the hedge stays current.
+fn lagged(now_ms: u64, p_bid: &str, p_ask: &str) -> BasisReplayFrame {
+    let mut f = frame(now_ms, p_bid, p_ask);
+    let src = now_ms - FEED_LAG_MS;
+    f.primary = book(src, p_bid, p_ask, "50");
+    f.primary.receipt_ms = now_ms;
+    f
+}
+
+fn lagged_cfg(wait_ms: u64, cancel_delay_ms: u64, order_delay_ms: u64) -> BasisReplayConfig {
+    let mut cfg = passive_cfg(wait_ms, cancel_delay_ms);
+    cfg.execution_latency.primary_order_delay_ms = order_delay_ms;
+    cfg
+}
+
+#[test]
+fn passive_admission_uses_the_book_at_exchange_arrival_not_the_stale_arrival_frame() {
+    // T_arr = 1_050. The arrival frame shows exchange time 930; the book at 1_040 crosses 99.99.
+    // The wait deadline also elapses before we see the rejection. That must not spend a cancel.
+    let mut cfg = lagged_cfg(50, 0, 50);
+    cfg.execution_latency.primary_order_budget = Some(ReplayLegBudgetConfig::LighterStandard(
+        LighterStandardLegBudgetConfig::default(),
+    ));
+    let frames = [
+        lagged(1_000, "99.99", "100.00"),
+        lagged(1_050, "99.99", "100.00"),
+        lagged(1_160, "99.98", "99.99"),
+        lagged(1_180, "99.97", "99.98"),
+    ];
+    let mut session = same_kernel::SameKernelSession::new_with_budgets(&cfg, None, 0).unwrap();
+    for frame in &frames {
+        session.step_frame_with_gate(frame, None).unwrap();
+    }
+    assert_eq!(
+        session
+            .budget_for_leg(SequentialLeg::Entropy)
+            .unwrap()
+            .borrow_mut()
+            .cancel_budget
+            .as_mut()
+            .unwrap()
+            .used_weight(1_180),
+        0
+    );
+    let (rep, _) = session.finalize_with_portfolio_stats().unwrap();
+    let p = passive(&rep);
+    assert_eq!(p.rejected_crossing, 1, "{p:?}");
+    assert_eq!(p.admission_flipped_to_reject, 1);
+    assert_eq!(p.filled_resting + p.filled_in_cancel_window, 0);
+    assert_eq!(rep.terminal_inv_primary, 0.0);
+}
+
+#[test]
+fn passive_admission_on_the_first_post_arrival_book_still_fills_on_that_frame() {
+    let cfg = lagged_cfg(500, 0, 50);
+    let frames = [
+        lagged(1_000, "99.99", "100.00"),
+        lagged(1_050, "99.99", "100.00"),
+        lagged(1_160, "99.99", "100.00"),
+        lagged(1_180, "99.97", "99.98"),
+    ];
+    let rep = run_same_kernel_basis_replay(&cfg, &frames).unwrap();
+    let p = passive(&rep);
+    assert_eq!(
+        (p.admission_resolved_late, p.filled_resting),
+        (1, 1),
+        "{p:?}"
+    );
+    assert_eq!(rep.entries_filled, 1);
+    assert!((rep.terminal_inv_hedge + rep.terminal_inv_primary).abs() < 1e-9);
+}
+
+#[test]
+fn passive_fill_published_before_cancel_effect_counts_even_when_it_arrives_after_it() {
+    // Arrival at local 1_000 (exchange 880) resolves at local 1_120. The 100 ms wait expires at
+    // 1_100. The cancel is sent on admission and takes effect at E = 1_220.
+    let cfg = lagged_cfg(100, 100, 0);
+    let frames = [
+        lagged(1_000, "99.99", "100.00"),
+        lagged(1_120, "99.99", "100.00"),
+        lagged(1_220, "99.99", "100.00"),
+        lagged(1_320, "99.97", "99.98"),
+        lagged(1_341, "99.99", "100.00"),
+    ];
+    let pending = run_same_kernel_basis_replay(&cfg, &frames[..3]).unwrap();
+    assert_eq!(pending.entries_filled, 0);
+    assert_eq!(
+        passive(&pending).expired_unfilled,
+        0,
+        "not terminal at local E"
+    );
+
+    let rep = run_same_kernel_basis_replay(&cfg, &frames).unwrap();
+    let p = passive(&rep);
+    assert_eq!(p.filled_in_cancel_window, 1, "{p:?}");
+    assert_eq!(p.fills_observed_after_cancel_effective, 1);
+    assert!(p.toxic_fill_markout_usd < 0.0);
+    assert_eq!(rep.entries_filled, 1);
+    assert!((rep.terminal_inv_hedge + rep.terminal_inv_primary).abs() < 1e-9);
+}
+
+#[test]
+fn passive_stale_arrival_times_out_without_accepting_an_old_quote() {
+    let mut cfg = lagged_cfg(500, 100, 50);
+    cfg.core.max_primary_book_age_ms = 150;
+    let mut quiet = lagged(1_201, "99.97", "99.98");
+    quiet.primary.source_ms = 930;
+    let rep = run_same_kernel_basis_replay(
+        &cfg,
+        &[
+            lagged(1_000, "99.99", "100.00"),
+            lagged(1_050, "99.99", "100.00"),
+            quiet,
+        ],
+    )
+    .unwrap();
+    let p = passive(&rep);
+    assert_eq!(p.rejected_stale_book, 1);
+    assert_eq!(p.filled_resting + p.filled_in_cancel_window, 0);
+    assert_eq!(p.expired_unfilled, 0);
+}
+
+#[test]
+fn passive_admission_uses_exact_arrival_and_ignores_older_out_of_order_book() {
+    let cfg = lagged_cfg(500, 0, 50);
+    let mut older_quote = lagged(1_170, "99.99", "100.00");
+    older_quote.primary.source_ms = 1_035;
+    let frames = [
+        lagged(1_000, "99.99", "100.00"),
+        lagged(1_050, "99.99", "100.00"),
+        lagged(1_160, "99.98", "99.99"),
+        older_quote,
+        lagged(1_171, "99.97", "99.98"),
+    ];
+    let rep = run_same_kernel_basis_replay(&cfg, &frames).unwrap();
+    let p = passive(&rep);
+    assert_eq!(p.rejected_crossing, 1);
+    assert_eq!(p.filled_resting + p.filled_in_cancel_window, 0);
+
+    let exact = lagged(1_170, "99.98", "99.99");
+    let rep =
+        run_same_kernel_basis_replay(&cfg, &[frames[0].clone(), frames[1].clone(), exact]).unwrap();
+    assert_eq!(passive(&rep).rejected_crossing, 1);
 }
