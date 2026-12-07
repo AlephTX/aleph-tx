@@ -761,7 +761,7 @@ fn track03_invalid_book_cancels_once_and_keeps_fills_until_effective() {
         let touch = t3_touch(99.98, 100.02, 20.0, t);
         s.on_target_bbo(1006, t, touch, day).unwrap();
         let exposure = s.portfolio_exposure();
-        assert!(exposure.1 > 0.0);
+        assert!(exposure.worst_case_usd > 0.0);
         for dt in [100, 150, 300] {
             let now = t + dt;
             match path {

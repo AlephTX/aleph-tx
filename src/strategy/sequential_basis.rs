@@ -422,7 +422,7 @@ impl Default for LighterBudgetConfig {
     fn default() -> Self {
         Self {
             soft_entry_cap_rest: 45,
-            tx_type_soft_entry_cap: 30,
+            tx_type_soft_entry_cap: 28,
             cooldown_ms_on_rate_limit: LighterStandardBudget::MIN_COOLDOWN_MS,
             max_consecutive_rate_limits_before_halt: 3,
             shared_quota_dir: None,
@@ -849,14 +849,6 @@ impl EntropyLighterConfig {
     #[inline]
     pub fn total_roundtrip_fee_bps(&self) -> f64 {
         self.entropy_entry_fee_bps
-            + self.entropy_exit_fee_bps
-            + self.lighter_entry_fee_bps
-            + self.lighter_exit_fee_bps
-    }
-
-    pub(crate) fn passive_leg1_roundtrip_fee_bps(&self) -> f64 {
-        self.entropy_maker_fee_bps
-            .unwrap_or(self.entropy_entry_fee_bps)
             + self.entropy_exit_fee_bps
             + self.lighter_entry_fee_bps
             + self.lighter_exit_fee_bps
@@ -1983,6 +1975,7 @@ pub struct SequentialBasisEngine {
     dms_valid: bool,
     entry_admission_enabled: bool,
     position_opened_ms: Option<u64>,
+    pub(super) passive_exit_cooldown_until_ms: u64,
     pub counters: SequentialBasisCounters,
     is_records: Vec<ImplementationShortfallRecord>,
 }
@@ -2035,6 +2028,7 @@ struct SequentialLeg1Plan<'a> {
     daily_loss: &'a DailyLossGuard,
     is_entry: bool,
     is_exit: bool,
+    allow_passive_exit: bool,
     direction_entropy_buy: bool,
     qty: Decimal,
     entropy_limit_px: Decimal,
@@ -2126,6 +2120,7 @@ impl SequentialBasisEngine {
             dms_valid: true,
             entry_admission_enabled: true,
             position_opened_ms: None,
+            passive_exit_cooldown_until_ms: 0,
             counters: SequentialBasisCounters::default(),
             is_records: Vec::new(),
         })
@@ -2133,6 +2128,11 @@ impl SequentialBasisEngine {
 
     pub fn set_entry_admission_enabled(&mut self, enabled: bool) {
         self.entry_admission_enabled = enabled;
+    }
+
+    pub(crate) fn is_position_timed_out(&self, now_ms: u64) -> bool {
+        self.position_opened_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) >= self.config.max_hold_ms)
     }
 
     pub fn config(&self) -> &EntropyLighterConfig {
@@ -2565,28 +2565,15 @@ impl SequentialBasisEngine {
         }
 
         match action {
-            BasisCoreAction::Hold { reason } => {
-                if reason == "primary_lease_required"
-                    && let Some(blk) = open_block_reason
-                {
-                    return SequentialAction::Hold { reason: blk };
-                }
-                if self.config.session_bands.enabled {
-                    if reason == "below_entry_threshold" {
-                        self.counters.session_band_blocked_entries += 1;
-                        return SequentialAction::Hold {
-                            reason: "session_band_below_entry_threshold",
-                        };
-                    }
-                    if reason == "leung_li_structural_cap" {
-                        self.counters.session_band_blocked_entries += 1;
-                        return SequentialAction::Hold {
-                            reason: "session_band_above_max_entry",
-                        };
-                    }
-                }
-                SequentialAction::Hold { reason }
-            }
+            BasisCoreAction::Hold { reason } => self.handle_basis_hold_action(
+                now_ms,
+                mono,
+                entropy_book,
+                lighter_book,
+                daily_loss,
+                open_block_reason,
+                reason,
+            ),
             BasisCoreAction::HaltAndFlatten {
                 net_delta_base,
                 elapsed_ms,
@@ -2654,6 +2641,7 @@ impl SequentialBasisEngine {
                 mut hedge_limit_px,
                 timed_out,
             } => {
+                let mut urgent_flatten = false;
                 if let Some(ext) = self.config.track02_extensions {
                     let rem_bps = raw_mid_basis_bps.abs();
                     let held_ms = now_ms.saturating_sub(self.position_opened_ms.unwrap_or(now_ms));
@@ -2672,6 +2660,7 @@ impl SequentialBasisEngine {
                             };
                         }
                         Some(FundingCarryExitDecision::UrgentFlatten) => {
+                            urgent_flatten = true;
                             self.counters.track02_carry_urgent_flattens += 1;
                             let slip = Decimal::from_f64_retain(
                                 self.config.orphan_unwind.flatten_slippage_bps / 10_000.0,
@@ -2702,6 +2691,13 @@ impl SequentialBasisEngine {
                         daily_loss,
                         is_entry: false,
                         is_exit: true,
+                        allow_passive_exit: !timed_out
+                            && !urgent_flatten
+                            && self.entry_admission_enabled
+                            && self
+                                .config
+                                .track02_extensions
+                                .is_none_or(|e| e.leg1_early_passive_exit_bp.is_none()),
                         direction_entropy_buy: direction_primary_buy,
                         qty,
                         entropy_limit_px: primary_limit_px,
@@ -2742,6 +2738,7 @@ impl SequentialBasisEngine {
                         daily_loss,
                         is_entry: true,
                         is_exit: false,
+                        allow_passive_exit: false,
                         direction_entropy_buy: direction_primary_buy,
                         qty,
                         entropy_limit_px: primary_limit_px,
@@ -2842,6 +2839,9 @@ impl SequentialBasisEngine {
         }
 
         if inp.filled_qty <= Decimal::ZERO {
+            if pending.is_exit && pending.time_in_force.is_post_only() {
+                self.record_passive_exit_cooldown(inp.now_ms);
+            }
             self.counters.leg1_unfilled += 1;
             self.push_shortfall_and_idle(
                 ShortfallComputeInput {

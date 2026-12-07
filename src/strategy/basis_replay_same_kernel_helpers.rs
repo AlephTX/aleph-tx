@@ -1,4 +1,6 @@
 use super::*;
+#[path = "basis_replay_slow_band_validate.rs"]
+mod slow_band_validate;
 
 pub(super) fn validate_passive_replay_config(cfg: &BasisReplayConfig) -> Result<()> {
     ensure!(
@@ -6,6 +8,7 @@ pub(super) fn validate_passive_replay_config(cfg: &BasisReplayConfig) -> Result<
             .is_none_or(|f| f.is_finite() && f >= 0.0),
         "primary_maker_fee_bps must be finite and >= 0"
     );
+    slow_band_validate::validate_slow_band_opt(&cfg.slow_band)?;
     ensure!(
         cfg.track02_extensions.is_none_or(|e| e.valid_passive_entry(
             cfg.execution_latency.execution_mode == ReplayExecutionMode::SequentialBounded
@@ -79,20 +82,11 @@ pub(super) fn build_same_kernel_budgets(
                 .map(ReplayLegBudgetConfig::SlidingWindow)
         });
         match hedge_cfg {
-            Some(c @ ReplayLegBudgetConfig::SlidingWindow(_)) => {
-                Some(Rc::new(RefCell::new(ReplayLegBudget::from_config(c)?)))
-            }
-            Some(c @ ReplayLegBudgetConfig::LighterStandard(lb))
-                if lb.window_ms != LighterStandardBudget::WINDOW_MS
-                    || lb.max_creates_per_window
-                        != LighterStandardBudget::TX_TYPE_HARD_CAP_PER_MIN
-                    || lb.max_cancels_per_window
-                        != LighterStandardBudget::TX_TYPE_HARD_CAP_PER_MIN
-                    || lb.max_rest_per_window != LighterStandardBudget::HARD_CAP_PER_MIN =>
-            {
-                Some(Rc::new(RefCell::new(ReplayLegBudget::from_config(c)?)))
-            }
-            Some(ReplayLegBudgetConfig::LighterStandard(_)) | None => None,
+            Some(
+                c @ (ReplayLegBudgetConfig::SlidingWindow(_)
+                | ReplayLegBudgetConfig::LighterStandard(_)),
+            ) => Some(Rc::new(RefCell::new(ReplayLegBudget::from_config(c)?))),
+            None => None,
         }
     };
     Ok((primary_budget, hedge_budget))

@@ -171,7 +171,7 @@ pub(crate) fn read_env_map(path: &Path) -> Result<HashMap<String, String>> {
 }
 
 pub(crate) fn build_rh_budget(cfg: &ArcusRhTurnoverConfig) -> Result<LighterStandardBudget> {
-    let mut rh_budget = LighterStandardBudget::new(45, 60_000, 1)?;
+    let mut rh_budget = LighterStandardBudget::new(45, 60_000, 1)?.with_tx_type_soft_cap(28)?;
     if let Some(ref dir) = cfg.rh_shared_quota_dir {
         ensure!(
             !dir.as_os_str().is_empty() && !dir.to_string_lossy().trim().is_empty(),

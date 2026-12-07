@@ -463,6 +463,7 @@ fn track03_capacity_shared_quota_blocks_entries_but_exempts_cancels_and_exits() 
         batch_quota_mode: BatchQuotaMode::PerTransaction,
         portfolio_max_gross_notional_usd: None,
         reserve_cancel_headroom: false,
+        ..Track03CapacityConfig::default()
     });
     let mut s = Track03ShadowSession::new(cfg, day).unwrap();
 

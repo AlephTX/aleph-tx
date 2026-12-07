@@ -497,18 +497,51 @@ pub struct Track02ExtensionsConfig {
     /// Entry Leg 1 rests as a primary ALO for this many ms before cancelling; `0` keeps pure IOC.
     #[serde(default)]
     pub leg1_passive_wait_ms: u64,
+    /// Optional non-drain, non-timeout exit Leg 1 passive ALO wait (ms); `0` keeps IOC exits.
+    #[serde(default)]
+    pub leg1_passive_exit_wait_ms: u64,
+    /// Optional asymmetric early passive exit threshold (bps, net of primary maker + hedge taker fees).
+    /// When set with `leg1_passive_exit_wait_ms > 0`, rests ALO exits while `BasisCore` holds below `exit_bp`,
+    /// while leaving converged `ExitPairIoc` exits on immediate IOC.
+    #[serde(default)]
+    pub leg1_early_passive_exit_bp: Option<f64>,
     /// Cancel a resting entry ALO when the hedge touch falls below this net basis, after fees.
     #[serde(default)]
     pub leg1_passive_cancel_edge_floor_bps: Option<f64>,
+    /// Fraction in `[0.0, 1.0]` of same-side visible depth at or better than `limit_price`
+    /// placed ahead of the resting entry ALO at venue admission (`T_arr`).
+    #[serde(default)]
+    pub leg1_passive_queue_ahead_fraction: f64,
+    /// When `true`, any non-zero partial fill immediately schedules a cancel of the remaining
+    /// resting order (anchored to fill notification arrival) and transitions to terminal hedge.
+    #[serde(default)]
+    pub leg1_passive_cancel_on_partial_fill: bool,
+    /// Private fill notification lag (`ms`) between exchange match (`t_fill`) and local receipt
+    /// (`userFills`) before triggering partial-fill cancels or terminal Leg 2 hedge dispatch.
+    #[serde(default)]
+    pub leg1_passive_fill_notification_delay_ms: u64,
 }
 
 impl Track02ExtensionsConfig {
     pub(crate) fn valid_passive_entry(&self, primary_first: bool, max_hold_ms: u64) -> bool {
+        if !self.leg1_passive_queue_ahead_fraction.is_finite()
+            || !(0.0..=1.0).contains(&self.leg1_passive_queue_ahead_fraction)
+        {
+            return false;
+        }
         if self.leg1_passive_wait_ms == 0 {
-            return self.leg1_passive_cancel_edge_floor_bps.is_none();
+            return self.leg1_passive_exit_wait_ms == 0
+                && self.leg1_early_passive_exit_bp.is_none()
+                && self.leg1_passive_cancel_edge_floor_bps.is_none()
+                && self.leg1_passive_queue_ahead_fraction == 0.0
+                && !self.leg1_passive_cancel_on_partial_fill
+                && self.leg1_passive_fill_notification_delay_ms == 0;
         }
         primary_first
             && self.leg1_passive_wait_ms <= max_hold_ms
+            && self.leg1_passive_exit_wait_ms <= max_hold_ms
+            && (self.leg1_early_passive_exit_bp.is_none() || self.leg1_passive_exit_wait_ms > 0)
+            && self.leg1_early_passive_exit_bp.is_none_or(f64::is_finite)
             && self
                 .leg1_passive_cancel_edge_floor_bps
                 .is_none_or(f64::is_finite)
@@ -525,7 +558,12 @@ impl Default for Track02ExtensionsConfig {
             funding_periods_per_day: 24.0,
             funding_period_ms: None,
             leg1_passive_wait_ms: 0,
+            leg1_passive_exit_wait_ms: 0,
+            leg1_early_passive_exit_bp: None,
             leg1_passive_cancel_edge_floor_bps: None,
+            leg1_passive_queue_ahead_fraction: 0.0,
+            leg1_passive_cancel_on_partial_fill: false,
+            leg1_passive_fill_notification_delay_ms: 0,
         }
     }
 }

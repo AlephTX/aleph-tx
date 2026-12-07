@@ -672,3 +672,89 @@ fn compute_print_fill_qty_conserves_rem_print_across_queue_ahead() {
     assert!((qa4 - 10.0).abs() < 1e-12);
     assert!((rem4 - 2.0).abs() < 1e-12);
 }
+
+#[test]
+fn track03_net_beta_cap_blocks_excess_same_side_across_arms_and_cancels_on_breach() {
+    let mut cfg = t3_session(0, None).config().clone();
+    let mut arm0 = cfg.arms[0].clone();
+    arm0.symbol_id = 1;
+    arm0.symbol = "ARM0".to_string();
+    let mut arm1 = arm0.clone();
+    arm1.symbol_id = 2;
+    arm1.symbol = "ARM1".to_string();
+    cfg.allowlisted_symbols = vec!["ARM0".to_string(), "ARM1".to_string()];
+    cfg.arms = vec![arm0, arm1];
+    cfg.capacity = Some(Track03CapacityConfig {
+        portfolio_max_net_notional_usd: Some(250.0),
+        ..Track03CapacityConfig::default()
+    });
+    let mut session = Track03ShadowSession::new(cfg, 20_500).unwrap();
+    let touch = Track03Touch {
+        bid: 99.95,
+        ask: 100.05,
+        bid_sz: 50.0,
+        ask_sz: 50.0,
+        recv_ms: 1_000,
+    };
+    let o0 = session
+        .on_target_bbo(1, 1_000, touch, 20_500)
+        .unwrap()
+        .unwrap();
+    assert_eq!(o0.placed, 2); // Arm 0 places bid ($200) and ask ($200) within $250 net cap.
+    let o1 = session
+        .on_target_bbo(2, 1_000, touch, 20_500)
+        .unwrap()
+        .unwrap();
+    // Arm 1 is blocked on BOTH same-side bids and asks ($200+$200 > $250).
+    assert_eq!(o1.placed, 0);
+
+    // Fill Arm 0 bid for 2.0 contracts (+$200 long pos), leaving ask resting (-$200 -> +$200 short_net_wc if flat).
+    assert!(
+        session
+            .on_trade_print(Track03TradePrintInput {
+                symbol_id: 1,
+                recv_ms: 1_010,
+                now_ms: 1_010,
+                utc_day: 20_500,
+                price: 99.90,
+                size: 2.0,
+                is_buy_aggressor: false,
+            })
+            .unwrap()
+    );
+    // Now signed net is +$200: Arm 1 opening ASK has short_net_wc = -$200, so opening ASK is admitted,
+    // while opening BID (long_net_wc = +$200, +$200 > $250) stays blocked!
+    let t2 = Track03Touch {
+        recv_ms: 1_020,
+        ..touch
+    };
+    let o2 = session
+        .on_target_bbo(2, 1_020, t2, 20_500)
+        .unwrap()
+        .unwrap();
+    assert_eq!(o2.placed, 1);
+
+    // Arm 0 has +$200 long pos and reserve_cancel_headroom=true (default); its reduce-only ASK exit
+    // MUST bypass the net cap when repriced past max_queue_keep_ticks (100.05 -> 99.95).
+    let o0_exit = session
+        .on_target_bbo(
+            1,
+            1_030,
+            Track03Touch {
+                bid: 99.85,
+                ask: 99.95,
+                recv_ms: 1_030,
+                ..touch
+            },
+            20_500,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(o0_exit.placed >= 1);
+    assert!(o0_exit.resting_orders >= 1);
+
+    let rep = session.report();
+    assert_eq!(rep.capacity.portfolio_net_cap_usd, Some(250.0));
+    assert!(rep.capacity.portfolio_net_cap_blocked_entries >= 3);
+    assert!((rep.capacity.peak_portfolio_signed_net_abs_usd - 200.0).abs() < 1.0);
+}

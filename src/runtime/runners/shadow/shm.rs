@@ -49,6 +49,7 @@ pub fn run_shm_with_clock<C: Clock>(
     clock: &C,
 ) -> Result<ShadowOutput> {
     let mut reader = ShmReader::open(shm_path, num_symbols)?;
+    let depth_reader = super::depth::open_optional_depth_reader(shm_path, num_symbols);
     let start_mono_ns = clock.now_monotonic_ns().0;
     let deadline_ns =
         u64::try_from(Duration::from_secs(duration_secs).as_nanos()).unwrap_or(u64::MAX);
@@ -57,6 +58,7 @@ pub fn run_shm_with_clock<C: Clock>(
     match track {
         TrackKind::Track01 => shm_track01(
             &mut reader,
+            depth_reader.as_ref(),
             config_path,
             init_day,
             start_mono_ns,
@@ -65,6 +67,7 @@ pub fn run_shm_with_clock<C: Clock>(
         ),
         TrackKind::Track02 => shm_track02(
             &mut reader,
+            depth_reader.as_ref(),
             config_path,
             init_day,
             start_mono_ns,
@@ -84,6 +87,7 @@ pub fn run_shm_with_clock<C: Clock>(
 
 fn shm_track01<C: Clock>(
     reader: &mut ShmReader,
+    depth_reader: Option<&aleph_shm::ShmDepthReader>,
     config_path: &Path,
     init_day: i32,
     start_mono_ns: u64,
@@ -96,6 +100,8 @@ fn shm_track01<C: Clock>(
         .arm_ids()
         .map(|(sym, r, t)| (sym, (r, session.arm_confirm_exchange_id(sym), t)))
         .collect();
+    let mut last_depth_recv_ms: HashMap<u16, u64> =
+        routes.keys().map(|&sid| (sid, 0_u64)).collect();
     while clock.now_monotonic_ns().0.saturating_sub(start_mono_ns) < deadline_ns {
         let mut progressed = false;
         while let Some(symbol_id) = reader.try_poll() {
@@ -133,6 +139,19 @@ fn shm_track01<C: Clock>(
             else {
                 continue;
             };
+            if let (Some(dr), Some(prev_ms)) =
+                (depth_reader, last_depth_recv_ms.get_mut(&symbol_id))
+                && let Some(l2_snap) = super::depth::decode_aligned_l2_snapshot(
+                    dr,
+                    symbol_id,
+                    tgt_exch,
+                    &tgt_slot,
+                    super::depth::DEFAULT_MAX_L2_L1_SKEW_MS,
+                    prev_ms,
+                )
+            {
+                session.on_target_l2_snapshot(symbol_id, &l2_snap);
+            }
             let now_ms = clock.now_unix_ms();
             let _ = session.on_bbo_pair_with_confirm(Track01BboConfirmInput {
                 symbol_id,
@@ -162,6 +181,7 @@ fn shm_track01<C: Clock>(
 
 fn shm_track02<C: Clock>(
     reader: &mut ShmReader,
+    depth_reader: Option<&aleph_shm::ShmDepthReader>,
     config_path: &Path,
     init_day: i32,
     start_mono_ns: u64,
@@ -175,6 +195,8 @@ fn shm_track02<C: Clock>(
         .pair_ids()
         .map(|(sym, m, h, r)| (sym, (m, h, r)))
         .collect();
+    let mut last_depth_recv_ms: HashMap<u16, u64> =
+        routes.keys().map(|&sid| (sid, 0_u64)).collect();
     while clock.now_monotonic_ns().0.saturating_sub(start_mono_ns) < deadline_ns {
         let mut progressed = false;
         while let Some(symbol_id) = reader.try_poll() {
@@ -226,6 +248,19 @@ fn shm_track02<C: Clock>(
                 recv_ms: hedge_slot.recv_ms,
             };
             let utc_day = utc_day_from_ms(now_ms);
+            if let (Some(dr), Some(prev_ms)) =
+                (depth_reader, last_depth_recv_ms.get_mut(&symbol_id))
+                && let Some(l2_snap) = super::depth::decode_aligned_l2_snapshot(
+                    dr,
+                    symbol_id,
+                    maker_exch,
+                    &maker_slot,
+                    super::depth::DEFAULT_MAX_L2_L1_SKEW_MS,
+                    prev_ms,
+                )
+            {
+                session.on_maker_l2_snapshot(symbol_id, &l2_snap);
+            }
             let _ = session.on_maker_bbo_cross_diagnostic(Track02MakerBboCrossInput {
                 symbol_id,
                 now_ms,

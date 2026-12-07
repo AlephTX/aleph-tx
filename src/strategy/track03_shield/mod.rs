@@ -5,15 +5,19 @@
 //! All state stays strictly scoped to Track 03 (`03_incentive_turnover`) with
 //! zero cross-track subsidy and zero `.unwrap()`/`.expect()` in production paths.
 
+mod attribution;
 mod capacity;
 mod lagrangian;
 mod shield;
 #[cfg(test)]
 mod tests;
 
+pub use attribution::{
+    DEFAULT_SYMBOL_PNL_WARN_SHARE, Track03AttributionReport, compute_track03_attribution,
+};
 pub use capacity::{
     Track03CapacityConfig, Track03CapacityReport, Track03CapacityTracker, Track03EntryAdmission,
-    validate_track03_capacity_config,
+    Track03PortfolioExposure, validate_track03_capacity_config,
 };
 
 pub use lagrangian::{

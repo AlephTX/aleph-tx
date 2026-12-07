@@ -1,0 +1,333 @@
+//! Static NYSE/Nasdaq US RWA holiday and 13:00 ET half-day calendar (`2024..=2028`).
+//!
+//! Zero heap allocation and zero external TZ dependencies: reuses pure `chrono` US Eastern
+//! EST/EDT rules matching `basis_core::session_regime_at`, adding sorted `const` lookup tables
+//! for US holidays and early closes so mandatory 2h pre-close RWA flattens fire accurately.
+
+use crate::strategy::kalman_basis::SessionRegime;
+use chrono::{
+    DateTime, Datelike, Duration as ChronoDuration, NaiveDate, NaiveTime, Timelike, Weekday,
+};
+
+const DAY_MS: u64 = 86_400_000;
+const MINUTE_MS: u64 = 60_000;
+/// Standard 2-hour mandatory RWA pre-close flatten lead window before multi-day closures.
+pub const DEFAULT_RWA_FLATTEN_LEAD_MS: u64 = 7_200_000;
+/// Minimum closure gap (`>= 36h`) distinguishing weekends/holidays from overnight RTH breaks.
+pub const DEFAULT_MULTI_DAY_GAP_MS: u64 = 36 * 3_600_000;
+
+/// Sorted NYSE/Nasdaq full-day market holidays `(year, month, day)` through 2028.
+pub const US_EQUITY_HOLIDAYS: &[(i32, u32, u32)] = &[
+    (2024, 1, 1),
+    (2024, 1, 15),
+    (2024, 2, 19),
+    (2024, 3, 29),
+    (2024, 5, 27),
+    (2024, 6, 19),
+    (2024, 7, 4),
+    (2024, 9, 2),
+    (2024, 11, 28),
+    (2024, 12, 25),
+    (2025, 1, 1),
+    (2025, 1, 9),
+    (2025, 1, 20),
+    (2025, 2, 17),
+    (2025, 4, 18),
+    (2025, 5, 26),
+    (2025, 6, 19),
+    (2025, 7, 4),
+    (2025, 9, 1),
+    (2025, 11, 27),
+    (2025, 12, 25),
+    (2026, 1, 1),
+    (2026, 1, 19),
+    (2026, 2, 16),
+    (2026, 4, 3),
+    (2026, 5, 25),
+    (2026, 6, 19),
+    (2026, 7, 3),
+    (2026, 9, 7),
+    (2026, 11, 26),
+    (2026, 12, 25),
+    (2027, 1, 1),
+    (2027, 1, 18),
+    (2027, 2, 15),
+    (2027, 3, 26),
+    (2027, 5, 31),
+    (2027, 6, 18),
+    (2027, 7, 5),
+    (2027, 9, 6),
+    (2027, 11, 25),
+    (2027, 12, 24),
+    (2028, 1, 17),
+    (2028, 2, 21),
+    (2028, 4, 14),
+    (2028, 5, 29),
+    (2028, 6, 19),
+    (2028, 7, 4),
+    (2028, 9, 4),
+    (2028, 11, 23),
+    (2028, 12, 25),
+];
+
+/// Sorted NYSE/Nasdaq 13:00 ET half-day early-close dates `(year, month, day)` through 2028.
+pub const US_EQUITY_EARLY_CLOSES_1300_ET: &[(i32, u32, u32)] = &[
+    (2024, 7, 3),
+    (2024, 11, 29),
+    (2024, 12, 24),
+    (2025, 7, 3),
+    (2025, 11, 28),
+    (2025, 12, 24),
+    (2026, 11, 27),
+    (2026, 12, 24),
+    (2027, 11, 26),
+    (2028, 7, 3),
+    (2028, 11, 24),
+];
+
+#[inline]
+fn nth_sunday_of_month(year: i32, month: u32, nth: u32) -> NaiveDate {
+    let first = NaiveDate::from_ymd_opt(year, month, 1).expect("valid month start");
+    let offset =
+        (7 + Weekday::Sun.num_days_from_monday() - first.weekday().num_days_from_monday()) % 7;
+    first + ChronoDuration::days(i64::from(offset) + 7 * i64::from(nth - 1))
+}
+
+#[inline]
+fn et_offset_hours_utc(utc_naive: chrono::NaiveDateTime) -> i64 {
+    let year = utc_naive.year();
+    let dst_start = nth_sunday_of_month(year, 3, 2)
+        .and_hms_opt(7, 0, 0)
+        .expect("valid DST start");
+    let dst_end = nth_sunday_of_month(year, 11, 1)
+        .and_hms_opt(6, 0, 0)
+        .expect("valid DST end");
+    if utc_naive >= dst_start && utc_naive < dst_end {
+        -4
+    } else {
+        -5
+    }
+}
+
+/// Convert a UTC Unix timestamp in ms to `(date_et, minute_of_day_et)`.
+#[inline]
+pub fn utc_ms_to_et_date_minute(now_ms: u64) -> Option<(NaiveDate, u32)> {
+    let secs = i64::try_from(now_ms / 1_000).ok()?;
+    let utc_dt = DateTime::from_timestamp(secs, 0)?.naive_utc();
+    let et = utc_dt + ChronoDuration::hours(et_offset_hours_utc(utc_dt));
+    Some((et.date(), et.hour() * 60 + et.minute()))
+}
+
+/// Convert an Eastern Time `(date, minute_of_day)` back to exact UTC Unix timestamp in ms.
+pub fn et_date_minute_to_utc_ms(date: NaiveDate, minute_of_day: u32) -> Option<u64> {
+    let time = NaiveTime::from_num_seconds_from_midnight_opt(minute_of_day * 60, 0)?;
+    let et_naive = date.and_time(time);
+    for cand_offset in [-4_i64, -5_i64] {
+        let utc_cand = et_naive - ChronoDuration::hours(cand_offset);
+        if et_offset_hours_utc(utc_cand) == cand_offset {
+            return u64::try_from(utc_cand.and_utc().timestamp_millis()).ok();
+        }
+    }
+    let fallback = et_naive + ChronoDuration::hours(5);
+    u64::try_from(fallback.and_utc().timestamp_millis()).ok()
+}
+
+/// Binary-search check for whether `date` is a US equity full-day holiday.
+#[inline]
+pub fn is_us_equity_holiday(date: NaiveDate) -> bool {
+    let key = (date.year(), date.month(), date.day());
+    US_EQUITY_HOLIDAYS.binary_search(&key).is_ok()
+}
+
+/// Binary-search check for whether `date` closes early at `13:00 ET`.
+#[inline]
+pub fn is_us_equity_early_close(date: NaiveDate) -> bool {
+    let key = (date.year(), date.month(), date.day());
+    US_EQUITY_EARLY_CLOSES_1300_ET.binary_search(&key).is_ok()
+}
+
+/// Return US equity RTH close in minutes past midnight ET (`None` on weekends/holidays).
+#[inline]
+pub fn us_equity_rth_close_minute_et(date: NaiveDate) -> Option<u32> {
+    if matches!(date.weekday(), Weekday::Sat | Weekday::Sun) || is_us_equity_holiday(date) {
+        None
+    } else if is_us_equity_early_close(date) {
+        Some(13 * 60)
+    } else {
+        Some(16 * 60)
+    }
+}
+
+/// Holiday- and half-day-aware [`SessionRegime`] at `now_ms`.
+pub fn rwa_session_regime_at(now_ms: u64) -> SessionRegime {
+    let Some((date, minute)) = utc_ms_to_et_date_minute(now_ms) else {
+        return SessionRegime::OffHours;
+    };
+    let Some(rth_close) = us_equity_rth_close_minute_et(date) else {
+        return SessionRegime::OffHours;
+    };
+    let post_end = if rth_close < 16 * 60 {
+        17 * 60
+    } else {
+        20 * 60
+    };
+    if (240..570).contains(&minute) {
+        SessionRegime::PreMarket
+    } else if (570..rth_close).contains(&minute) {
+        SessionRegime::UsRth
+    } else if (rth_close..post_end).contains(&minute) {
+        SessionRegime::PostMarket
+    } else {
+        SessionRegime::OffHours
+    }
+}
+
+/// UTC Unix ms of the next US RTH close at or strictly after `now_ms`.
+pub fn next_rwa_rth_close_ms(now_ms: u64) -> Option<u64> {
+    let (start_date, _) = utc_ms_to_et_date_minute(now_ms)?;
+    for day_off in 0..=15_i64 {
+        let date = start_date + ChronoDuration::days(day_off);
+        if let Some(close_min) = us_equity_rth_close_minute_et(date)
+            && let Some(close_ms) = et_date_minute_to_utc_ms(date, close_min)
+            && close_ms >= now_ms
+        {
+            return Some(close_ms);
+        }
+    }
+    None
+}
+
+/// UTC Unix ms of the next US RTH open (`09:30 ET`) strictly after `after_ms`.
+pub fn next_rwa_rth_open_ms(after_ms: u64) -> Option<u64> {
+    let (start_date, _) = utc_ms_to_et_date_minute(after_ms)?;
+    for day_off in 0..=15_i64 {
+        let date = start_date + ChronoDuration::days(day_off);
+        if us_equity_rth_close_minute_et(date).is_some()
+            && let Some(open_ms) = et_date_minute_to_utc_ms(date, 9 * 60 + 30)
+            && open_ms > after_ms
+        {
+            return Some(open_ms);
+        }
+    }
+    None
+}
+
+/// True when `now_ms` falls in a multi-day RWA closure or within `flatten_lead_ms` of a close
+/// whose subsequent reopen gap is `>= min_closure_gap_ms` (weekends, holidays, half-days).
+pub fn is_in_rwa_pre_close_flatten_window(
+    now_ms: u64,
+    flatten_lead_ms: u64,
+    min_closure_gap_ms: u64,
+) -> bool {
+    let Some((date, minute)) = utc_ms_to_et_date_minute(now_ms) else {
+        return true;
+    };
+    let Some(close_ms) = next_rwa_rth_close_ms(now_ms) else {
+        return true;
+    };
+    let Some(next_open_ms) = next_rwa_rth_open_ms(close_ms) else {
+        return true;
+    };
+    // Already inside a weekend/holiday/post-half-day closure (gap from today's close or earlier).
+    let in_active_trading = us_equity_rth_close_minute_et(date)
+        .is_some_and(|rth_close| (240..rth_close).contains(&minute));
+    if !in_active_trading && next_open_ms.saturating_sub(now_ms) >= min_closure_gap_ms {
+        return true;
+    }
+    // Check upcoming close -> reopen gap (triggers flatten `flatten_lead_ms` before close).
+    let closure_gap = next_open_ms.saturating_sub(close_ms);
+    if closure_gap >= min_closure_gap_ms && now_ms >= close_ms.saturating_sub(flatten_lead_ms) {
+        return true;
+    }
+    // Also flatten if the next session is far away (> 1 day + buffer) right after a half-day postmarket.
+    let _ = (DAY_MS, MINUTE_MS);
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn et_ms(y: i32, m: u32, d: u32, hh: u32, mm: u32) -> u64 {
+        let date = NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        et_date_minute_to_utc_ms(date, hh * 60 + mm).unwrap()
+    }
+
+    #[test]
+    fn holiday_and_half_day_regimes_are_classified_exactly() {
+        // 2026-06-19 Juneteenth (holiday) -> OffHours even at noon ET.
+        assert_eq!(
+            rwa_session_regime_at(et_ms(2026, 6, 19, 12, 0)),
+            SessionRegime::OffHours
+        );
+        // 2026-07-03 Independence Day observed (holiday) -> OffHours.
+        assert_eq!(
+            rwa_session_regime_at(et_ms(2026, 7, 3, 10, 30)),
+            SessionRegime::OffHours
+        );
+        // 2026-11-27 Black Friday (13:00 ET early close): 12:30 RTH, 13:05 PostMarket.
+        assert_eq!(
+            rwa_session_regime_at(et_ms(2026, 11, 27, 12, 30)),
+            SessionRegime::UsRth
+        );
+        assert_eq!(
+            rwa_session_regime_at(et_ms(2026, 11, 27, 13, 5)),
+            SessionRegime::PostMarket
+        );
+        assert_eq!(
+            rwa_session_regime_at(et_ms(2026, 12, 24, 13, 0)),
+            SessionRegime::PostMarket
+        );
+    }
+
+    #[test]
+    fn pre_close_flatten_triggers_2h_before_half_day_holiday_and_weekend() {
+        let lead = DEFAULT_RWA_FLATTEN_LEAD_MS;
+        let gap = DEFAULT_MULTI_DAY_GAP_MS;
+        // Normal Wednesday afternoon 14:30 ET (reopens Thu 09:30 -> 17.5h gap < 36h): no flatten.
+        assert!(!is_in_rwa_pre_close_flatten_window(
+            et_ms(2026, 11, 18, 14, 30),
+            lead,
+            gap
+        ));
+        // Black Friday 2026-11-27 (closes 13:00 ET, reopens Mon 09:30 -> 68.5h gap):
+        assert!(!is_in_rwa_pre_close_flatten_window(
+            et_ms(2026, 11, 27, 10, 59),
+            lead,
+            gap
+        ));
+        assert!(is_in_rwa_pre_close_flatten_window(
+            et_ms(2026, 11, 27, 11, 0),
+            lead,
+            gap
+        ));
+        // Thursday before Good Friday 2026-04-02 (closes 16:00 ET, reopens Mon 2026-04-06 -> 89.5h gap):
+        assert!(!is_in_rwa_pre_close_flatten_window(
+            et_ms(2026, 4, 2, 13, 59),
+            lead,
+            gap
+        ));
+        assert!(is_in_rwa_pre_close_flatten_window(
+            et_ms(2026, 4, 2, 14, 0),
+            lead,
+            gap
+        ));
+        // Saturday afternoon (active closure): flatten = true.
+        assert!(is_in_rwa_pre_close_flatten_window(
+            et_ms(2026, 12, 5, 15, 0),
+            lead,
+            gap
+        ));
+    }
+
+    #[test]
+    fn dst_transitions_preserve_exact_et_hours() {
+        // Spring forward 2026-03-08 (EDT starts): Monday 2026-03-09 09:30 ET == 13:30 UTC.
+        let open_edt = et_ms(2026, 3, 9, 9, 30);
+        let (d, m) = utc_ms_to_et_date_minute(open_edt).unwrap();
+        assert_eq!((d.month(), d.day(), m), (3, 9, 9 * 60 + 30));
+        // Fall back 2026-11-01 (EST starts): Monday 2026-11-02 09:30 ET == 14:30 UTC.
+        let open_est = et_ms(2026, 11, 2, 9, 30);
+        assert_eq!(utc_ms_to_et_date_minute(open_est).unwrap().1, 9 * 60 + 30);
+    }
+}

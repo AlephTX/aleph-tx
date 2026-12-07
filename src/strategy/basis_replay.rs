@@ -16,7 +16,6 @@ use crate::strategy::basis_core::{
     FundingClockSample, NormalizedLegBook, ResidualRecoveryPolicy, quantize_shared_step_qty,
     quantize_step_qty, session_regime_at,
 };
-use crate::strategy::kalman_basis::SessionRegime;
 use crate::strategy::pipeline_driver::{
     DEFAULT_MAX_CONTINUOUS_EVAL_GAP_MS, FULL_10H_CONTINUOUS_MS, ReplayWindowSpec,
 };
@@ -24,6 +23,7 @@ use crate::strategy::pipeline_tape::load_perp_frames_from_path;
 use crate::strategy::relative_value::Frame as PerpFrame;
 use crate::strategy::tail_risk::{AdlDeltaBreakerConfig, PairedLeg};
 use crate::strategy::track02_allocator::{EdgePerQuotaConfig, Track02ExtensionsConfig};
+use crate::strategy::{kalman_basis::SessionRegime, slow_band::SlowBandConfig};
 use aleph_domain::{Clock, VirtualClock};
 use aleph_exec::{OrderSubmitRequest, SimVenueGateway, VenueGateway};
 use anyhow::{Context, Result, ensure};
@@ -407,6 +407,8 @@ pub struct BasisReplayConfig {
     pub execution_latency: ReplayExecutionLatencyConfig,
     #[serde(default)]
     pub track02_extensions: Option<Track02ExtensionsConfig>,
+    #[serde(default)]
+    pub slow_band: Option<SlowBandConfig>,
 }
 
 impl BasisReplayConfig {
@@ -1408,6 +1410,10 @@ impl<'a> ReplayRunner<'a> {
         shared_hedge_budget: Option<SharedBudgetHandle>,
         sym_idx: usize,
     ) -> Result<Self> {
+        ensure!(
+            cfg.slow_band.is_none(),
+            "slow_band requires same-kernel sequential replay"
+        );
         let effective_core = effective_core_with_roundtrip_fee_gate(cfg);
         let engine = BasisCoreEngine::new(effective_core, cfg.constraints)?;
         let daily_loss = DailyLossGuard::open(
@@ -4884,20 +4890,11 @@ pub fn run_basis_benchmark() -> Result<BasisBenchmarkReport> {
         use_dynamic_session_regime: false,
         execution_latency: Default::default(),
         track02_extensions: None,
+        slow_band: None,
     };
     let shielded_cfg = BasisReplayConfig {
         core: base_core,
-        constraints,
-        window,
-        initial_capital_usd: 1_000.0,
-        daily_loss_limit_pct: 0.05,
-        primary_taker_fee_bps: 2.0,
-        hedge_taker_fee_bps: 2.0,
-        primary_maker_fee_bps: None,
-        tape_session_regime: default_tape_session_regime(),
-        use_dynamic_session_regime: false,
-        execution_latency: Default::default(),
-        track02_extensions: None,
+        ..classic_cfg.clone()
     };
 
     let classic_hedge_arm = run_continuous_basis_replay(&classic_cfg, &frames)?;
@@ -5005,7 +5002,8 @@ fn build_sequential_config_for_parity(
         multi_oracle: cfg.core.multi_oracle,
         latency_budget: cfg.core.latency_budget,
         spread_cost_entry_coeff: cfg.core.spread_cost_entry_coeff,
-        slow_band_enabled: false,
+        slow_band_enabled: cfg.slow_band.is_some(),
+        slow_band: cfg.slow_band.clone().unwrap_or_default(),
         toxicity_guard: cfg.core.toxicity_guard,
         track02_extensions: cfg.track02_extensions,
         orphan_unwind: SequentialOrphanUnwindConfig {
@@ -5466,6 +5464,7 @@ fn parity_base_config(start_ms: u64, end_ms: u64) -> BasisReplayConfig {
             ..ReplayExecutionLatencyConfig::default()
         },
         track02_extensions: None,
+        slow_band: None,
     }
 }
 
@@ -5662,6 +5661,7 @@ mod tests {
             use_dynamic_session_regime: false,
             execution_latency: Default::default(),
             track02_extensions: None,
+            slow_band: None,
         };
         let make_frame = |now_ms: u64, adl_shock: Option<AdlShockEvent>| BasisReplayFrame {
             now_ms,
@@ -5755,6 +5755,7 @@ mod tests {
             use_dynamic_session_regime: false,
             execution_latency: Default::default(),
             track02_extensions: None,
+            slow_band: None,
         };
 
         // Strong >10 bp dislocation inside warmup window (now_ms < eval_start_ms) must NOT open.
@@ -6053,6 +6054,7 @@ mod tests {
             use_dynamic_session_regime: false,
             execution_latency: Default::default(),
             track02_extensions: None,
+            slow_band: None,
         };
 
         // Entry frame (t=2_000): primary L1=100.00 (0.4), L2=100.05 (0.6, +14.99 bp >= 10 bp) => 1.0 VWAP = 100.03.
@@ -6177,6 +6179,7 @@ mod tests {
             use_dynamic_session_regime: false,
             execution_latency: ReplayExecutionLatencyConfig::default(),
             track02_extensions: None,
+            slow_band: None,
         }
     }
 
@@ -7573,3 +7576,6 @@ mod tests {
 #[cfg(test)]
 #[path = "basis_replay_causality_tests.rs"]
 mod causality_tests;
+#[cfg(test)]
+#[path = "basis_replay_slow_band_tests.rs"]
+mod slow_band_tests;

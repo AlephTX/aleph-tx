@@ -9,8 +9,17 @@ use aleph_tx::shm_reader::{
     Align64, FEEDER_RECEIPT_NS_OFFSET, NUM_EXCHANGES, NUM_SYMBOLS, SHM_MAGIC_V12, ShmBboMessage,
     ShmReader,
 };
+use aleph_tx::strategy::defense_fsm::DefenseState;
+use aleph_tx::strategy::passive_internalize::{
+    AssetRegime, HftTenDofConfig, Hip3GrowthModeGuard, InternalizeTickInput, MarketPairSpec,
+    PassiveInternalizeController, ProjectedExposureTracker, SettlementDomain,
+};
+use aleph_tx::strategy::passive_internalize_sim::SimLegSpec;
 use aleph_tx::strategy::quant_alpha_v2::{
     MonotonicToxicityClassifier, ToxicityFeatures, VolNormalizedSignal, VolNormalizerConfig,
+};
+use aleph_tx::strategy::single_venue_rh_sim::{
+    SingleVenueRhConfig, SingleVenueRhController, SingleVenueTickInput,
 };
 use aleph_tx::strategy::track03_shield::{
     ArmWindowObservation, DirectionalSweepTracker, LagrangianControllerConfig,
@@ -322,4 +331,149 @@ fn hotpath_steady_state_is_zero_alloc_on_current_thread() {
     assert_eq!(e2e.max_us, 249);
     assert!((190..=215).contains(&e2e.p50_us), "e2e p50={}", e2e.p50_us);
     assert!((235..=249).contains(&e2e.p95_us), "e2e p95={}", e2e.p95_us);
+}
+
+#[test]
+fn passive_internalize_controller_zero_alloc_hotpath() {
+    let cfg = HftTenDofConfig::rwa_usdc_default();
+    let spec = MarketPairSpec {
+        regime: AssetRegime::Rwa,
+        primary_domain: SettlementDomain::Usdc,
+        hedge_domain: SettlementDomain::Usdc,
+        allow_cross_domain: false,
+        primary_tick_size: 0.01,
+        hedge_tick_size: 0.01,
+        clip_notional_usd: 200.0,
+        max_book_age_ms: 2_500,
+    };
+    let mut ctrl = PassiveInternalizeController::new(cfg, spec).unwrap();
+    let guard = Hip3GrowthModeGuard {
+        venue_is_hip3: true,
+        growth_mode_enabled: true,
+        deployer_fee_scale: 1.0,
+        is_delisted: false,
+    };
+    // Warm up controller outside allocation counting section.
+    let warm_dec = ctrl.evaluate(InternalizeTickInput {
+        now_ms: 1_000,
+        primary_source_ms: 750,
+        hedge_source_ms: 975,
+        primary_bid: 99.90,
+        primary_ask: 100.10,
+        hedge_bid: 99.98,
+        hedge_ask: 100.02,
+        fast_mid: 100.00,
+        mlofi_signed: 0.25,
+        pair_equity_usd: 5_000.0,
+        defense_state: DefenseState::Normal,
+        growth_guard: guard,
+        exposure: ProjectedExposureTracker::default(),
+        resting_primary_bid: None,
+        resting_primary_ask: None,
+        resting_hedge_bid: None,
+        resting_hedge_ask: None,
+    });
+    black_box(warm_dec);
+
+    let counter = ScopedThreadAllocCounter::enter();
+    for step in 1_u64..=1_000 {
+        let now_ms = 1_000 + step * 50;
+        let dec = ctrl.evaluate(InternalizeTickInput {
+            now_ms,
+            primary_source_ms: now_ms - 250,
+            hedge_source_ms: now_ms - 25,
+            primary_bid: 99.90 + ((step % 5) as f64) * 0.01,
+            primary_ask: 100.10 + ((step % 5) as f64) * 0.01,
+            hedge_bid: 99.98,
+            hedge_ask: 100.02,
+            fast_mid: 100.00,
+            mlofi_signed: 0.15,
+            pair_equity_usd: 5_000.0,
+            defense_state: DefenseState::Normal,
+            growth_guard: guard,
+            exposure: ProjectedExposureTracker {
+                net_primary_qty: if step % 3 == 0 { 1.0 } else { 0.0 },
+                net_hedge_qty: 0.0,
+                ..ProjectedExposureTracker::default()
+            },
+            resting_primary_bid: Some(99.90),
+            resting_primary_ask: Some(100.10),
+            resting_hedge_bid: Some(99.98),
+            resting_hedge_ask: Some(100.02),
+        });
+        black_box(dec);
+    }
+    let allocs = counter.allocs();
+    drop(counter);
+    assert_eq!(
+        allocs, 0,
+        "expected 0 heap allocations in 1,000 passive internalize ticks, got {allocs}"
+    );
+}
+
+#[test]
+fn single_venue_rh_quote_zero_alloc_hotpath() {
+    let cfg = SingleVenueRhConfig {
+        shield_theta_bps: 1.0,
+        shield_lookback_ms: 500,
+        cancel_gate_bps: 0.35,
+        skew_bps_per_clip: 0.50,
+        clip_notional_usd: 200.0,
+        q_max_usd: 400.0,
+        max_hold_ms: 60_000,
+        hazard_ioc_pnl_bps: -10.0,
+        tick_size: 0.001,
+        max_book_age_ms: 2_500,
+        leg: SimLegSpec {
+            order_delay_ms: 230,
+            cancel_delay_ms: 230,
+            maker_fee_bps: 0.0,
+            taker_fee_bps: 0.0,
+            lot_step_qty: 0.001,
+        },
+        taker_delay_ms: 330,
+        initial_capital_usd: 5_000.0,
+        enforce_lighter_budget: true,
+        lighter_soft_cap_per_min: 30,
+        drain_start_ms: 500_000,
+    };
+    let mut ctrl = SingleVenueRhController::new(cfg).unwrap();
+    black_box(ctrl.evaluate(SingleVenueTickInput {
+        now_ms: 1_000,
+        book_source_ms: 975,
+        bid: 99.98,
+        ask: 100.02,
+        fast_mid: 100.0,
+        inv_qty: 0.0,
+        avg_cost: 0.0,
+        projected_abs_qty: 0.0,
+        defense_state: DefenseState::Normal,
+        resting_bid: None,
+        resting_ask: None,
+    }));
+
+    let counter = ScopedThreadAllocCounter::enter();
+    for step in 1_u64..=1_000 {
+        let now_ms = 1_000 + step * 50;
+        let dec = ctrl.evaluate(SingleVenueTickInput {
+            now_ms,
+            book_source_ms: now_ms - 25,
+            bid: 99.98 + ((step % 5) as f64) * 0.001,
+            ask: 100.02 + ((step % 5) as f64) * 0.001,
+            fast_mid: 100.0 + ((step % 3) as f64) * 0.01,
+            inv_qty: if step % 4 == 0 { 1.0 } else { 0.0 },
+            avg_cost: 100.0,
+            projected_abs_qty: if step % 4 == 0 { 1.0 } else { 0.0 },
+            defense_state: DefenseState::Normal,
+            resting_bid: Some(99.98),
+            resting_ask: Some(100.02),
+        });
+        black_box(dec);
+    }
+    let allocs = counter.allocs();
+    drop(counter);
+    assert_eq!(
+        allocs, 0,
+        "expected 0 heap allocations in 1,000 single-venue RH ticks, got {allocs}"
+    );
 }

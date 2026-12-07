@@ -445,6 +445,7 @@ fn t2_base_cfg(window: ReplayWindowSpec) -> BasisReplayConfig {
             ..ReplayExecutionLatencyConfig::default()
         },
         track02_extensions: None,
+        slow_band: None,
     }
 }
 
@@ -968,28 +969,19 @@ fn ghost_wiring_track03_lead_shield_lagrangian_and_jitter_alter_execution() {
                 utc_day: day,
             })
             .unwrap();
-        let _ = s_conc
-            .on_target_bbo(
-                1006,
-                ts,
-                Track03Touch {
-                    recv_ms: ts,
-                    ..tgt0
-                },
-                day,
-            )
-            .unwrap();
-        let _ = s_conc
-            .on_target_bbo(
-                1007,
-                ts,
-                Track03Touch {
-                    recv_ms: ts,
-                    ..tgt0
-                },
-                day,
-            )
-            .unwrap();
+        for sid in [1006, 1007] {
+            let _ = s_conc
+                .on_target_bbo(
+                    sid,
+                    ts,
+                    Track03Touch {
+                        recv_ms: ts,
+                        ..tgt0
+                    },
+                    day,
+                )
+                .unwrap();
+        }
     }
     let conc_rep = s_conc.report();
     assert!(

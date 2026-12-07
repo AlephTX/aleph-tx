@@ -21,6 +21,7 @@ use aleph_tx::{
     strategy::multiday_carry::{
         MultiDayCarryPortfolioRequest, MultiDayCarryScenario, evaluate_multiday_carry_portfolio,
     },
+    strategy::multiday_carry_v2::MultiDayCarryV2Scenario,
     strategy::pipeline_driver::run_pipeline_benchmark,
     strategy::pipeline_tape::run_pipeline_tape_file,
     strategy::portfolio_risk::{
@@ -397,6 +398,9 @@ async fn main() -> Result<()> {
         }
         [command, file] if command == "multiday-carry" => {
             print(&read_replay::<MultiDayCarryScenario>(file)?.evaluate()?)
+        }
+        [command, file] if command == "multiday-carry-v2" => {
+            print(&read_replay::<MultiDayCarryV2Scenario>(file)?.evaluate()?)
         }
         [command, file] if command == "multiday-carry-portfolio" => {
             print(&evaluate_multiday_carry_portfolio(&read_replay::<

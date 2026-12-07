@@ -56,12 +56,18 @@ impl<'a> SameKernelSession<'a> {
         let clock = VirtualClock::new(cfg.window.warmup_start_ms);
         let entropy_gw = SimVenueGateway::new(VenueId::HYPERLIQUID, clock.clone());
         let lighter_gw = SimVenueGateway::new(VenueId::LIGHTER_CORE, clock.clone());
-        let sq_cfg = build_sequential_config_for_parity(cfg);
+        let mut sq_cfg = build_sequential_config_for_parity(cfg);
         let sq_constraints = SequentialLegConstraints::from_basis_constraints(&cfg.constraints)?;
         let lighter_mkt = VenueMarketId(
             u32::try_from(sq_cfg.lighter_market_id).context("lighter_market_id overflow")?,
         );
         let entropy_mkt = VenueMarketId(120_001);
+        let (primary_budget, hedge_budget) =
+            same_kernel_helpers::build_same_kernel_budgets(cfg, shared_hedge_budget)?;
+        // Avoid double-counting when the outer same-kernel session enforces the Lighter budget.
+        if hedge_budget.is_some() {
+            sq_cfg.lighter_budget.enforced = false;
+        }
         let engine = SequentialBasisEngine::with_basis_constraints(
             sq_cfg,
             sq_constraints,
@@ -85,8 +91,6 @@ impl<'a> SameKernelSession<'a> {
             .jitter_seed
             .map(|s| s ^ ((sym_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
         let burst_len = cfg.execution_latency.synthetic_rate_limit_bursts.len();
-        let (primary_budget, hedge_budget) =
-            same_kernel_helpers::build_same_kernel_budgets(cfg, shared_hedge_budget)?;
         Ok(Self {
             cfg,
             clock,
@@ -243,6 +247,17 @@ impl<'a> SameKernelSession<'a> {
                     };
                     self.funding_tracker
                         .observe_entry_carry(frame.funding_clock, is_primary_long);
+                } else if !is_entry
+                    && filled > Decimal::ZERO
+                    && self
+                        .cfg
+                        .track02_extensions
+                        .is_some_and(|e| e.leg1_passive_wait_ms > 0)
+                {
+                    self.st
+                        .passive_leg1
+                        .get_or_insert_with(Default::default)
+                        .exits_taker_ioc += 1;
                 }
                 Ok(Some(self.engine.on_leg1_terminal(term_inp)?))
             }

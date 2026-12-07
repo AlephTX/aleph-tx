@@ -265,6 +265,11 @@ impl Track01ArmRuntime {
         self.total_fees_usd += entry_fee;
         self.traded_notional_usd += notional;
         self.engine.update_entry_tgt_mid(tgt_touch.mid());
+        self.markouts.record_fill(
+            matches!(side, LeadLagSide::Long),
+            entry_px,
+            tgt_touch.recv_ms,
+        );
         self.passive_exit.state = PassiveExitState::Unquoted;
         self.open_pos = Some(OpenShadowPos {
             side,

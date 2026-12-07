@@ -127,7 +127,7 @@ impl FastPriceLevels {
     }
 
     #[inline]
-    fn push(&mut self, price: f64, size: f64) -> Option<()> {
+    pub fn push(&mut self, price: f64, size: f64) -> Option<()> {
         let idx = usize::from(self.len);
         if idx >= MAX_SHM_DEPTH_LEVELS {
             return None;

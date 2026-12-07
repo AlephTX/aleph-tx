@@ -3,6 +3,10 @@
 //!
 //! Zero exchange-client coupling (`crate::exchanges::*` is intentionally absent).
 
+use crate::strategy::queue_priority_mm_directional::{
+    DirectionalBiasConfig, DirectionalBiasState, PassiveTimeoutUnwindConfig, TimeoutUnwindDecision,
+    compute_skew_and_unwind, eval_timeout_unwind,
+};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -205,9 +209,12 @@ pub struct QueuePriorityMmConfig {
     pub markout_shield_cooldown_ms: u64,
     #[serde(default = "default_markout_shield_size_scale")]
     pub markout_shield_size_scale: f64,
-    /// Optional 3-level weighted OBI filter (`(0, 1]`) that blocks new opening back-of-queue orders under adverse imbalance.
+    /// Optional 3-level weighted OBI filter (`(0, 1]`) blocking opening back-of-queue quotes.
     #[serde(default)]
     pub obi_entry_veto_threshold: Option<f64>,
+    /// Causal EWMA tau (ms) for accumulated OBI filtering (`0.0` = instantaneous OBI).
+    #[serde(default)]
+    pub obi_ewma_tau_ms: f64,
     /// Expected order submission RTT (`ms >= 0`) used by the proactive ALO flight-collision guard.
     #[serde(default = "default_submit_rtt_ms")]
     pub submit_rtt_ms: f64,
@@ -287,6 +294,10 @@ pub struct QueuePriorityMmConfig {
     /// If true, refuse opening quotes unless at least one fresh external reference is available.
     pub require_fresh_reference: bool,
     pub hedge_mode: HedgeMode,
+    #[serde(default)]
+    pub passive_timeout_unwind: PassiveTimeoutUnwindConfig,
+    #[serde(default)]
+    pub directional_bias: DirectionalBiasConfig,
 }
 
 impl Default for QueuePriorityMmConfig {
@@ -322,6 +333,7 @@ impl Default for QueuePriorityMmConfig {
             markout_shield_cooldown_ms: default_markout_shield_cooldown_ms(),
             markout_shield_size_scale: default_markout_shield_size_scale(),
             obi_entry_veto_threshold: None,
+            obi_ewma_tau_ms: 0.0,
             submit_rtt_ms: default_submit_rtt_ms(),
             alo_flight_guard_sigma_bps: default_alo_flight_guard_sigma_bps(),
             alo_flight_guard_obi_threshold: None,
@@ -349,6 +361,8 @@ impl Default for QueuePriorityMmConfig {
             max_inventory_hold_ms: 90_000,
             require_fresh_reference: false,
             hedge_mode: HedgeMode::PassiveInventoryCycle,
+            passive_timeout_unwind: PassiveTimeoutUnwindConfig::default(),
+            directional_bias: DirectionalBiasConfig::default(),
         }
     }
 }
@@ -449,7 +463,7 @@ impl QueuePriorityMmConfig {
                 lead_cancel_threshold_bps: 1.50,
                 lead_cancel_spread_mult: 2.0,
                 require_validated_lead_ref: true,
-                lead_validation_horizon_ms: 2_000,
+                lead_validation_horizon_ms: 10_000,
                 lead_validation_min_move_bps: 0.50,
                 lead_validation_min_samples: 6,
                 max_ref_spread_to_target_ratio: 3.0,
@@ -459,6 +473,7 @@ impl QueuePriorityMmConfig {
                 sweep_min_notional_usd: 200.0,
                 sweep_cooldown_ms: 1_500,
                 alo_reject_cooldown_ms: 1_000,
+                markout_shield_horizon_ms: 5_000,
                 submit_rtt_ms: profile.submit_rtt_ms,
                 alo_flight_guard_sigma_bps: 0.0,
                 alo_flight_guard_obi_threshold: None,
@@ -547,6 +562,10 @@ impl QueuePriorityMmConfig {
                 "obi_entry_veto_threshold must be finite and in (0, 1]"
             );
         }
+        ensure!(
+            self.obi_ewma_tau_ms.is_finite() && self.obi_ewma_tau_ms >= 0.0,
+            "obi_ewma_tau_ms must be finite and >= 0"
+        );
         ensure!(
             self.submit_rtt_ms.is_finite() && self.submit_rtt_ms >= 0.0,
             "submit_rtt_ms must be finite and >= 0"
@@ -642,6 +661,8 @@ impl QueuePriorityMmConfig {
                 "ExternalIocHedge band_usd must be non-negative"
             );
         }
+        self.passive_timeout_unwind.validate()?;
+        self.directional_bias.validate()?;
         Ok(())
     }
 }
@@ -942,6 +963,7 @@ pub struct QueuePriorityMmEngine {
     toxicity_pause_until_ms: u64,
     last_telemetry: EngineTelemetrySnapshot,
     halted_reason: Option<&'static str>,
+    directional_state: DirectionalBiasState,
 }
 
 impl QueuePriorityMmEngine {
@@ -977,6 +999,7 @@ impl QueuePriorityMmEngine {
             toxicity_pause_until_ms: 0,
             last_telemetry: EngineTelemetrySnapshot::default(),
             halted_reason: None,
+            directional_state: DirectionalBiasState::default(),
         })
     }
 
@@ -994,6 +1017,14 @@ impl QueuePriorityMmEngine {
 
     pub fn telemetry(&self) -> EngineTelemetrySnapshot {
         self.last_telemetry
+    }
+
+    pub fn obi_veto_blocks(&self) -> u64 {
+        self.directional_state.obi_veto_blocks()
+    }
+
+    pub fn markout_cooldown_blocks(&self) -> u64 {
+        self.directional_state.markout_cooldown_blocks()
     }
 
     /// Record an ALO post-only rejection on `side` to trigger cooldown and optional safety stepback.
@@ -1258,12 +1289,18 @@ impl QueuePriorityMmEngine {
             0.0
         };
         let tfi_norm = self.current_tfi_norm(now_ms);
-        let obi = book.weighted_obi();
+        let obi = self.directional_state.update_obi_ewma(
+            book.weighted_obi(),
+            now_ms,
+            self.cfg.obi_ewma_tau_ms,
+            self.cfg.max_book_age_ms,
+        );
         self.update_realized_vol(now_ms, target_mid);
         self.mature_fill_markouts(now_ms, target_mid);
 
         // 3. Evaluate external reference anchor(s), causal lead validation, & basis EWMA.
         let mut fresh_valid_count = 0usize;
+        let (mut fresh_ref_buf, mut fresh_ref_len) = ([0.0_f64; 8], 0usize);
         let mut lead_validated_mids = Vec::new();
         let mut max_validated_lead_score_bps = 0.0_f64;
         for r in references {
@@ -1284,6 +1321,10 @@ impl QueuePriorityMmEngine {
                 continue;
             }
             fresh_valid_count += 1;
+            if fresh_ref_len < fresh_ref_buf.len() {
+                fresh_ref_buf[fresh_ref_len] = r_mid;
+                fresh_ref_len += 1;
+            }
             let state = self.ref_lead_states.entry(r.venue_id.clone()).or_default();
             state.observe_and_mature(
                 now_ms,
@@ -1394,11 +1435,34 @@ impl QueuePriorityMmEngine {
             }
         }
 
-        // 5. Inventory hold timeout reduce-only flatten.
-        if let Some(since_ms) = inventory.inventory_since_ms
-            && now_ms.saturating_sub(since_ms) >= self.cfg.max_inventory_hold_ms
-            && inventory.target_qty.abs() * target_mid >= self.cfg.min_notional_usd
-        {
+        let fresh_ref_mid =
+            (fresh_ref_len > 0).then(|| median_f64(&fresh_ref_buf[..fresh_ref_len]));
+        let mut target_inv_ratio = self.directional_state.update(
+            &self.cfg.directional_bias,
+            now_ms,
+            fresh_ref_mid,
+            sigma_bps_per_sqrt_s,
+            total_pnl,
+            self.cfg.max_session_loss_usd,
+        );
+        let pos_notional = inventory.target_qty * target_mid;
+        let inv_ratio = (pos_notional / self.cfg.max_position_notional_usd).clamp(-1.5, 1.5);
+        let hold_ms = inventory
+            .inventory_since_ms
+            .map_or(0, |s| now_ms.saturating_sub(s));
+        let timeout_dec = eval_timeout_unwind(
+            &self.cfg.passive_timeout_unwind,
+            self.cfg.max_inventory_hold_ms,
+            hold_ms,
+            pos_notional.abs(),
+            self.cfg.min_notional_usd,
+            inv_ratio,
+            target_inv_ratio,
+            self.cfg.directional_bias.max_ratio != 0.0,
+            inventory.unrealized_pnl_usd,
+        );
+        // 5. Inventory hold timeout reduce-only flatten (only on EscalateIoc).
+        if matches!(timeout_dec, TimeoutUnwindDecision::EscalateIoc) {
             let qty = quantize_down(inventory.target_qty.abs(), self.cfg.lot_size);
             if qty > 0.0 {
                 let close_side = if inventory.target_qty > 0.0 {
@@ -1436,17 +1500,21 @@ impl QueuePriorityMmEngine {
         let bid_danger = bid_lead_danger || bid_sweep_danger;
         let ask_danger = ask_lead_danger || ask_sweep_danger;
 
-        // 7. Compute skewed reservation price (with optional Avellaneda-Stoikov inventory gamma).
-        let pos_notional = inventory.target_qty * target_mid;
-        let inv_ratio = (pos_notional / self.cfg.max_position_notional_usd).clamp(-1.5, 1.5);
-        // Smooth linear + quadratic skew: gentle near zero, firm near cap.
-        let skew_factor = 0.5 * inv_ratio + 0.5 * inv_ratio * inv_ratio.abs();
-        let as_skew_bps = if self.cfg.as_inventory_skew_gamma > 0.0 {
-            inv_ratio * self.cfg.as_inventory_skew_gamma * (1.0 + self.var_bps2_per_s)
-        } else {
-            0.0
-        };
-        let skew_bps = skew_factor * self.cfg.inventory_skew_bps_per_full_limit + as_skew_bps;
+        let sk = compute_skew_and_unwind(
+            &self.cfg.directional_bias,
+            inv_ratio,
+            &mut target_inv_ratio,
+            timeout_dec,
+            self.cfg.inventory_skew_bps_per_full_limit,
+            self.cfg.as_inventory_skew_gamma,
+            self.var_bps2_per_s,
+        );
+        let (passive_unwind_active, unwind_skew_bps, unwind_penny_ticks, skew_bps) = (
+            sk.passive_unwind_active,
+            sk.unwind_skew_bps,
+            sk.unwind_penny_ticks,
+            sk.skew_bps,
+        );
         let pre_move_alpha_bps = self.cfg.microprice_alpha_weight * microprice_offset_bps
             + self.cfg.tfi_skew_bps * tfi_norm;
         let directional_fair_px = if pre_move_alpha_bps.abs() > f64::EPSILON {
@@ -1527,7 +1595,8 @@ impl QueuePriorityMmEngine {
                 - self.cfg.inventory_skew_bps_per_full_limit
                 - as_max_skew_bps
                 - self.cfg.tfi_skew_bps
-                - max_microprice_skew_bps;
+                - max_microprice_skew_bps
+                - unwind_skew_bps.abs();
             let max_pos_qty = self.cfg.max_position_notional_usd / target_mid;
             let tfi_vetoed = match side {
                 QuoteSide::Bid => tfi_bid_vetoed,
@@ -1580,7 +1649,10 @@ impl QueuePriorityMmEngine {
                 let is_reducing = remaining_to_flat > self.cfg.lot_size * 0.5;
                 let opening_penny_ticks = u32::from(can_penny_open);
                 let reducing_penny_ticks = if is_reducing && spread_ticks >= 2 {
-                    self.cfg.reduce_only_penny_ticks.max(1)
+                    self.cfg
+                        .reduce_only_penny_ticks
+                        .max(unwind_penny_ticks)
+                        .max(1)
                 } else {
                     0
                 };
@@ -1698,7 +1770,8 @@ impl QueuePriorityMmEngine {
                     let would_exceed_cap = committed_qty + r.qty > max_pos_qty + 1e-12;
                     let quiet_blocked_resting = quiet_entry_blocked && r_opens_past_flat;
                     let tfi_blocked_resting = tfi_vetoed && r_opens_past_flat;
-                    let toxicity_blocked_resting = toxicity_paused && r_opens_past_flat;
+                    let toxicity_blocked_resting =
+                        (toxicity_paused || passive_unwind_active) && r_opens_past_flat;
                     if !r_crosses
                         && r_edge_ok
                         && within_keep
@@ -1738,10 +1811,15 @@ impl QueuePriorityMmEngine {
                 // Quiet-regime gate, TFI veto, and toxicity breaker cancel resting opening orders above while
                 // preserving pure `reduce_only` exits (`!r_opens_past_flat`); none of these gates block exits.
                 if !is_reducing {
-                    if quiet_entry_blocked || tfi_vetoed || toxicity_paused {
+                    if quiet_entry_blocked || tfi_vetoed || toxicity_paused || passive_unwind_active
+                    {
                         continue;
                     }
-                    if now_ms < alo_cooldown_until || now_ms < markout_cooldown_until {
+                    if now_ms < alo_cooldown_until {
+                        continue;
+                    }
+                    if now_ms < markout_cooldown_until {
+                        self.directional_state.record_markout_cooldown_block();
                         continue;
                     }
                     let aligned_adverse_obi = match side {
@@ -1751,6 +1829,7 @@ impl QueuePriorityMmEngine {
                     if let Some(obi_thresh) = self.cfg.obi_entry_veto_threshold
                         && aligned_adverse_obi >= obi_thresh
                     {
+                        self.directional_state.record_obi_veto();
                         continue;
                     }
                     if spread_ticks <= 2 {
@@ -1821,6 +1900,22 @@ impl QueuePriorityMmEngine {
         }
 
         actions
+    }
+
+    pub fn reset_tfi(&mut self) {
+        self.tfi_signed_vol_ewma = 0.0;
+        self.tfi_total_vol_ewma = 0.0;
+        self.last_tfi_ts_ms = None;
+    }
+
+    pub fn observe_signed_flow(&mut self, signed_norm: f64, now_ms: u64) {
+        if self.cfg.tfi_ewma_tau_ms <= 0.0 || !signed_norm.is_finite() {
+            return;
+        }
+        let s = signed_norm.clamp(-1.0, 1.0);
+        self.tfi_signed_vol_ewma = s;
+        self.tfi_total_vol_ewma = 1.0;
+        self.last_tfi_ts_ms = Some(self.last_tfi_ts_ms.map_or(now_ms, |prev| prev.max(now_ms)));
     }
 
     fn decay_tfi_to(&mut self, now_ms: u64) {
@@ -1980,7 +2075,7 @@ pub fn quantize_down(qty: f64, lot: f64) -> f64 {
 mod tests {
     use super::*;
 
-    fn book(bid: f64, bsz: f64, ask: f64, asz: f64, ts: u64) -> VenueBookUpdate {
+    pub(super) fn book(bid: f64, bsz: f64, ask: f64, asz: f64, ts: u64) -> VenueBookUpdate {
         VenueBookUpdate {
             bids: vec![(bid, bsz)],
             asks: vec![(ask, asz)],
@@ -1998,7 +2093,7 @@ mod tests {
         }
     }
 
-    fn base_cfg() -> QueuePriorityMmConfig {
+    pub(super) fn base_cfg() -> QueuePriorityMmConfig {
         QueuePriorityMmConfig {
             tick_size: 0.01,
             lot_size: 0.01,
@@ -3768,215 +3863,8 @@ mod tests {
             "positive cross-venue fair shift must raise opening ask above 100.13, got {ask_px}"
         );
     }
-
-    #[test]
-    fn toxicity_circuit_breaker_suppresses_opening_quotes_while_keeping_reduce_only_exits() {
-        let mut cfg = base_cfg();
-        cfg.min_penny_spread_ticks = 99;
-        cfg.markout_shield_horizon_ms = 500;
-        cfg.markout_shield_adverse_threshold_bps = 100.0; // isolate rolling symbol toxicity breaker
-        cfg.toxicity_pause_ewma_bps = 2.0;
-        cfg.toxicity_pause_ms = 3_000;
-        cfg.toxicity_min_fills = 3;
-        let mut eng = QueuePriorityMmEngine::new(cfg).unwrap();
-
-        // 2 toxic fills (< min_fills=3): breaker must NOT arm yet.
-        eng.on_fill(QuoteSide::Bid, 100.10, 0.3, 1_000);
-        eng.on_fill(QuoteSide::Ask, 99.90, 0.3, 1_050);
-        let b_mid = book(99.98, 10.0, 100.02, 10.0, 1_600);
-        let acts_pre = eng.evaluate(Some(&b_mid), &[], &[], InventoryState::default(), 1_600);
-        assert!(!eng.telemetry().toxicity_paused);
-        assert!(acts_pre.iter().any(|a| matches!(
-            a,
-            MmAction::PlaceAlo {
-                reduce_only: false,
-                ..
-            }
-        )));
-
-        // 3rd toxic fill matures -> symbol_toxicity_ewma < -2.0 bps -> circuit breaker arms for 3_000 ms!
-        eng.on_fill(QuoteSide::Bid, 100.10, 0.3, 1_200);
-        let resting = vec![
-            RestingQuote {
-                client_id: "b_open".into(),
-                side: QuoteSide::Bid,
-                price: 99.98,
-                qty: 0.30,
-                level_idx: 0,
-                placed_at_ms: 1_600,
-            },
-            RestingQuote {
-                client_id: "a_open".into(),
-                side: QuoteSide::Ask,
-                price: 100.02,
-                qty: 0.30,
-                level_idx: 0,
-                placed_at_ms: 1_600,
-            },
-        ];
-        let b_trig = book(99.98, 10.0, 100.02, 10.0, 1_800);
-        let acts_paused = eng.evaluate(
-            Some(&b_trig),
-            &[],
-            &resting,
-            InventoryState::default(),
-            1_800,
-        );
-        assert!(eng.telemetry().toxicity_paused);
-        assert!(eng.telemetry().symbol_toxicity_ewma_bps < -2.0);
-        assert!(acts_paused.iter().any(|a| matches!(
-            a,
-            MmAction::Cancel {
-                client_id,
-                reason: "toxicity_circuit_breaker",
-                ..
-            } if client_id == "b_open"
-        )));
-        assert!(acts_paused.iter().any(|a| matches!(
-            a,
-            MmAction::Cancel {
-                client_id,
-                reason: "toxicity_circuit_breaker",
-                ..
-            } if client_id == "a_open"
-        )));
-        assert!(
-            !acts_paused
-                .iter()
-                .any(|a| matches!(a, MmAction::PlaceAlo { .. })),
-            "flat paused symbol must not place any opening orders"
-        );
-
-        // Long inventory (+0.30) while paused: pure reducing Ask keeps queue priority & places reduce_only=true,
-        // while opening Bid remains suppressed!
-        let inv_long = InventoryState {
-            target_qty: 0.30,
-            ..Default::default()
-        };
-        let acts_red = eng.evaluate(Some(&b_trig), &[], &resting, inv_long, 2_000);
-        assert!(acts_red.iter().any(|a| matches!(
-            a,
-            MmAction::Keep {
-                client_id,
-                side: QuoteSide::Ask,
-                ..
-            } if client_id == "a_open"
-        )));
-        assert!(acts_red.iter().any(|a| matches!(
-            a,
-            MmAction::Cancel {
-                client_id,
-                side: QuoteSide::Bid,
-                reason: "toxicity_circuit_breaker",
-            } if client_id == "b_open"
-        )));
-
-        let acts_red_place = eng.evaluate(Some(&b_trig), &[], &[], inv_long, 2_100);
-        assert!(acts_red_place.iter().any(|a| matches!(
-            a,
-            MmAction::PlaceAlo {
-                side: QuoteSide::Ask,
-                reduce_only: true,
-                ..
-            }
-        )));
-        assert!(!acts_red_place.iter().any(|a| matches!(
-            a,
-            MmAction::PlaceAlo {
-                side: QuoteSide::Bid,
-                ..
-            }
-        )));
-
-        // After 3_000 ms pause expires (1_800 + 3_000 = 4_800), quoting resumes cleanly.
-        let b_resumed = book(99.98, 10.0, 100.02, 10.0, 5_000);
-        let acts_resumed =
-            eng.evaluate(Some(&b_resumed), &[], &[], InventoryState::default(), 5_000);
-        assert!(!eng.telemetry().toxicity_paused);
-        assert_eq!(
-            acts_resumed
-                .iter()
-                .filter(|a| matches!(
-                    a,
-                    MmAction::PlaceAlo {
-                        reduce_only: false,
-                        ..
-                    }
-                ))
-                .count(),
-            2
-        );
-    }
-
-    #[test]
-    fn nan_or_inf_inputs_fail_closed() {
-        let mut eng = QueuePriorityMmEngine::new(base_cfg()).unwrap();
-        let resting = vec![RestingQuote {
-            client_id: "b1".into(),
-            side: QuoteSide::Bid,
-            price: 100.00,
-            qty: 0.30,
-            level_idx: 0,
-            placed_at_ms: 1_000,
-        }];
-
-        // NaN in target book -> stale_or_invalid_target_book cancel all.
-        let nan_book = VenueBookUpdate {
-            bids: vec![(f64::NAN, 10.0)],
-            asks: vec![(100.04, 10.0)],
-            received_at_ms: 1_000,
-            source_ms: Some(1_000),
-        };
-        assert_eq!(
-            eng.evaluate(
-                Some(&nan_book),
-                &[],
-                &resting,
-                InventoryState::default(),
-                1_000
-            ),
-            vec![MmAction::Cancel {
-                client_id: "b1".into(),
-                side: QuoteSide::Bid,
-                reason: "stale_or_invalid_target_book",
-            }]
-        );
-
-        // Inf in inventory -> invalid_inventory_state cancel all.
-        let good_book = book(100.00, 10.0, 100.04, 10.0, 1_000);
-        let bad_inv = InventoryState {
-            target_qty: f64::INFINITY,
-            ..Default::default()
-        };
-        assert_eq!(
-            eng.evaluate(Some(&good_book), &[], &resting, bad_inv, 1_000),
-            vec![MmAction::Cancel {
-                client_id: "b1".into(),
-                side: QuoteSide::Bid,
-                reason: "invalid_inventory_state",
-            }]
-        );
-
-        // NaN in reference book -> stale_reference_book cancel all.
-        let bad_ref = [ReferenceBookUpdate {
-            venue_id: "arcus".into(),
-            bid: f64::NAN,
-            ask: 100.02,
-            received_at_ms: 1_000,
-        }];
-        assert_eq!(
-            eng.evaluate(
-                Some(&good_book),
-                &bad_ref,
-                &resting,
-                InventoryState::default(),
-                1_000
-            ),
-            vec![MmAction::Cancel {
-                client_id: "b1".into(),
-                side: QuoteSide::Bid,
-                reason: "stale_reference_book",
-            }]
-        );
-    }
 }
+
+#[cfg(test)]
+#[path = "queue_priority_mm_safety_tests.rs"]
+mod safety_tests;

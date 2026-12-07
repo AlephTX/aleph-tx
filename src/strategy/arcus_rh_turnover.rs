@@ -14,11 +14,15 @@ use crate::execution::{
     TurnoverPositionAudit, TurnoverSessionContext, UnifiedOms, VenueId, VenueMarketId,
 };
 mod inputs;
+pub mod spread_floor;
 use crate::transport::RejectEffect;
 use anyhow::{Context, Result, bail, ensure};
 pub use inputs::{MakerPlaceSubmit, TurnoverIntentOpenInput, TurnoverIntentTerminalInput};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+pub use spread_floor::{
+    ImmediateHedgePricingConfig, carry_early_profit_exit_ready, compute_target_quotes_for_cfg,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 #[cfg(unix)]
@@ -400,6 +404,8 @@ pub struct ArcusRhTurnoverConfig {
     /// Optional `4-24h` funding-carry subsidized low-frequency rotation prototype.
     #[serde(default)]
     pub carry_rotation: CarryRotationConfig,
+    #[serde(default)]
+    pub immediate_hedge_pricing: ImmediateHedgePricingConfig,
     #[serde(default = "default_max_l1_depth_fraction")]
     pub max_l1_depth_fraction: f64,
     #[serde(default = "default_queue_ahead_fraction")]
@@ -490,6 +496,7 @@ impl Default for ArcusRhTurnoverConfig {
             max_cost_breaker_stale_ms: default_max_cost_breaker_stale_ms(),
             use_reconciled_cost_breaker: false,
             carry_rotation: CarryRotationConfig::default(),
+            immediate_hedge_pricing: ImmediateHedgePricingConfig::default(),
             max_l1_depth_fraction: default_max_l1_depth_fraction(),
             queue_ahead_fraction: default_queue_ahead_fraction(),
             declared_end_ms: None,
@@ -678,6 +685,7 @@ impl ArcusRhTurnoverConfig {
             "max_cost_breaker_stale_ms must be >= cost_breaker_eval_interval_ms"
         );
         self.carry_rotation.validate()?;
+        self.immediate_hedge_pricing.validate()?;
         ensure!(
             self.max_l1_depth_fraction.is_finite()
                 && self.max_l1_depth_fraction > 0.0
@@ -1923,48 +1931,21 @@ impl ArcusRhTurnoverEngine {
             _ => false,
         };
 
-        // Compute anchored fair value & reservation shift.
-        let rh_impulse_bps = if self.rh_slow_ewma_px > 0.0 {
-            ((rh_micro / self.rh_slow_ewma_px) - 1.0) * 10_000.0
-        } else {
-            0.0
+        // Compute anchored fair value & reservation shift (via spread_floor module).
+        let Some(tquotes) = compute_target_quotes_for_cfg(
+            &self.cfg,
+            arc_book,
+            rh_book,
+            rh_micro,
+            self.rh_slow_ewma_px,
+            self.basis_ewma_bps,
+            self.arc_confirmed_pos,
+        ) else {
+            self.cancel_active_slots(&mut actions);
+            actions.withdrew_stale = true;
+            return Ok(actions);
         };
-        let lead_shift_bps = (self.cfg.lead_beta * rh_impulse_bps)
-            .clamp(-self.cfg.max_lead_shift_bps, self.cfg.max_lead_shift_bps);
-
-        let inv_notional = self.arc_confirmed_pos * arc_book.mid();
-        let inv_ratio = (inv_notional / self.cfg.max_inventory_usd).clamp(-1.0, 1.0);
-        let skew_bps = inv_ratio * self.cfg.inventory_skew_bps;
-
-        // Total per-round-trip cost hurdle in bps: Arcus maker + RH taker + FX drag + entry_edge_bps.
-        let total_hurdle_bps = self.cfg.arcus_maker_fee_bps
-            + self.cfg.rh_taker_fee_bps
-            + self.cfg.fx_drag_bps
-            + self.cfg.entry_edge_bps;
-
-        let anchor_mult = 1.0 + (self.basis_ewma_bps + lead_shift_bps - skew_bps) / 10_000.0;
-        // Buy on Arcus -> hedge by selling on Lighter-RH (`rh_book.bid_px`).
-        let raw_bid_px = rh_book.bid_px * anchor_mult * (1.0 - total_hurdle_bps / 10_000.0);
-        // Sell on Arcus -> hedge by buying on Lighter-RH (`rh_book.ask_px`).
-        let raw_ask_px = rh_book.ask_px * anchor_mult * (1.0 + total_hurdle_bps / 10_000.0);
-
-        let improve_delta = f64::from(self.cfg.max_improve_ticks) * self.cfg.tick_size;
-        // Strict PostOnly bounds on Arcus: never cross `arc_book.ask_px` / `arc_book.bid_px`.
-        let max_post_only_bid =
-            (arc_book.ask_px - self.cfg.tick_size).min(arc_book.bid_px + improve_delta);
-        let min_post_only_ask =
-            (arc_book.bid_px + self.cfg.tick_size).max(arc_book.ask_px - improve_delta);
-
-        let target_bid_px = round_price_to_tick(
-            raw_bid_px.min(max_post_only_bid),
-            self.cfg.tick_size,
-            OrderSide::Buy,
-        );
-        let target_ask_px = round_price_to_tick(
-            raw_ask_px.max(min_post_only_ask),
-            self.cfg.tick_size,
-            OrderSide::Sell,
-        );
+        let (target_bid_px, target_ask_px) = (tquotes.target_bid_px, tquotes.target_ask_px);
 
         let (arc_worst_long, arc_worst_short) = self.arc_worst_case_bounds();
         let (rh_worst_long, rh_worst_short) = self.rh_worst_case_bounds();
@@ -2024,8 +2005,22 @@ impl ArcusRhTurnoverEngine {
                             .map_or(0, |t0| now_ms.saturating_sub(t0));
                         if hold_ms >= cr.max_hold_ms {
                             true
+                        } else if spread_ok && quiet_ok {
+                            hold_ms >= cr.min_hold_ms
+                                || carry_early_profit_exit_ready(
+                                    self.cfg.immediate_hedge_pricing.carry_profit_exit_bps,
+                                    self.arc_confirmed_pos,
+                                    self.arc_confirmed_pos + self.rh_confirmed_pos,
+                                    self.unrealized_pnl_usd(),
+                                    rh_book,
+                                    target_bid_px,
+                                    target_ask_px,
+                                    self.cfg.arcus_maker_fee_bps
+                                        + self.cfg.rh_taker_fee_bps
+                                        + self.cfg.fx_drag_bps,
+                                )
                         } else {
-                            hold_ms >= cr.min_hold_ms && spread_ok && quiet_ok
+                            false
                         }
                     }
                 } else if cr.alternate_sides && side != self.carry_next_side {
@@ -2045,7 +2040,15 @@ impl ArcusRhTurnoverEngine {
             } else {
                 true
             };
-            let desired_qty = if non_crossing_pair && room_base > 0.0 && carry_allows_side {
+            let open_depth_ok = match side {
+                OrderSide::Buy => tquotes.bid_open_allowed,
+                OrderSide::Sell => tquotes.ask_open_allowed,
+            };
+            let desired_qty = if non_crossing_pair
+                && room_base > 0.0
+                && carry_allows_side
+                && (is_reducing || open_depth_ok)
+            {
                 if is_reducing {
                     let target_usd = pos_usd.min(self.cfg.clip_usd);
                     let q = round_qty_down_to_lot(

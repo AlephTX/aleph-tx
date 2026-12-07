@@ -12,7 +12,13 @@ fn mk_book(ms: u64, bid: &str, ask: &str) -> NormalizedLegBook {
     NormalizedLegBook::from_l1(ms, ms, dec(bid), dec("50"), dec(ask), dec("50")).unwrap()
 }
 
-fn mk_frame(now_ms: u64, p_bid: &str, p_ask: &str, h_bid: &str, h_ask: &str) -> BasisReplayFrame {
+pub(super) fn mk_frame(
+    now_ms: u64,
+    p_bid: &str,
+    p_ask: &str,
+    h_bid: &str,
+    h_ask: &str,
+) -> BasisReplayFrame {
     BasisReplayFrame {
         now_ms,
         primary: mk_book(now_ms, p_bid, p_ask),
@@ -89,6 +95,7 @@ pub(super) fn base_same_kernel_cfg(start_ms: u64, end_ms: u64) -> BasisReplayCon
             ..ReplayExecutionLatencyConfig::default()
         },
         track02_extensions: None,
+        slow_band: None,
     }
 }
 
@@ -769,18 +776,8 @@ fn track02_sequential_ioc_single_shot_parity_and_mixed_portfolio_rejection() {
         "portfolio_max_gross_notional_usd": 500.0,
         "min_m_cum_trials": 1112,
         "entries": [
-            {
-                "symbol": "AAPL",
-                "venue_pair": "entropy_x_lighter",
-                "config_path": "seq.json",
-                "tape_path": "tape.ndjson"
-            },
-            {
-                "symbol": "META",
-                "venue_pair": "entropy_x_lighter",
-                "config_path": "sim.json",
-                "tape_path": "tape.ndjson"
-            }
+            {"symbol": "AAPL", "venue_pair": "entropy_x_lighter", "config_path": "seq.json", "tape_path": "tape.ndjson"},
+            {"symbol": "META", "venue_pair": "entropy_x_lighter", "config_path": "sim.json", "tape_path": "tape.ndjson"}
         ]
     });
     let m_path = dir.join("mixed.json");

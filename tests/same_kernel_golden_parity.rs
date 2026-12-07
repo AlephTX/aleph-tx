@@ -122,21 +122,19 @@ fn base_cfg(window: ReplayWindowSpec) -> BasisReplayConfig {
             ..ReplayExecutionLatencyConfig::default()
         },
         track02_extensions: None,
+        slow_band: None,
     }
 }
 
 fn assert_golden_parity(label: &str, ref_rep: &BasisReplayReport, sk_rep: &BasisReplayReport) {
     assert_eq!(
-        ref_rep.warmup_ticks, sk_rep.warmup_ticks,
-        "{label}: warmup_ticks mismatch"
-    );
-    assert_eq!(
-        ref_rep.eval_ticks, sk_rep.eval_ticks,
-        "{label}: eval_ticks mismatch"
-    );
-    assert_eq!(
-        ref_rep.drain_ticks, sk_rep.drain_ticks,
-        "{label}: drain_ticks mismatch"
+        (
+            ref_rep.warmup_ticks,
+            ref_rep.eval_ticks,
+            ref_rep.drain_ticks
+        ),
+        (sk_rep.warmup_ticks, sk_rep.eval_ticks, sk_rep.drain_ticks),
+        "{label}: warmup/eval/drain ticks mismatch"
     );
     assert_eq!(
         ref_rep.entries_filled, sk_rep.entries_filled,

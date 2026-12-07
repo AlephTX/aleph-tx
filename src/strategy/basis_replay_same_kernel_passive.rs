@@ -63,6 +63,20 @@ pub struct PassiveLeg1Attribution {
     pub terminal_wait_after_cancel_ms_total: u64,
     #[serde(default)]
     pub terminal_wait_after_cancel_ms_max: u64,
+    /// Cancels triggered immediately (after notification lag) on non-zero partial fills.
+    #[serde(default)]
+    pub partial_fill_cancels: u64,
+    /// Total distinct-snapshot `queue_ahead_remaining` depletion steps (diagnostic).
+    #[serde(default)]
+    pub total_queue_depletion_events: u64,
+    /// Subset where a distinct later `source_ms` book depleted `queue_ahead_remaining` again
+    /// while continuously crossing (cross-frame `strict_cross_depth` diagnostic).
+    #[serde(default)]
+    pub cross_frame_queue_depletion_events: u64,
+    #[serde(default)]
+    pub exits_passive_maker: u64,
+    #[serde(default)]
+    pub exits_taker_ioc: u64,
 }
 
 pub(super) struct RestingLeg1 {
@@ -72,12 +86,21 @@ pub(super) struct RestingLeg1 {
     cancel: Option<PassiveCancel>,
     filled: Decimal,
     fees_usd: f64,
-    last_fill_snapshot: Option<(u64, u64)>,
+    last_depth_consumed_snapshot: Option<(u64, u64)>,
+    last_fill_local_ms: Option<u64>,
+    queue_ahead_remaining: Decimal,
+    pending_partial_cancel_at_ms: Option<u64>,
+    terminal_notify_at_ms: Option<u64>,
+    terminal_latched: bool,
     admitted: bool,
     arrival_frame_cross: bool,
     /// Whether the newest book with `source_ms <= arrived_ms` would cross the limit.
     pre_arrival_cross: bool,
     pre_arrival_source_ms: u64,
+    /// Same-side queue depth sampled from the newest fresh book with `source_ms <= arrived_ms`.
+    pre_arrival_queue_depth: Decimal,
+    /// Whether `queue_ahead_remaining` has already been depleted on a crossing run.
+    had_prior_queue_depletion: bool,
     /// A book with `source_ms > cancel_effective_ms` proved the venue stopped matching.
     cancel_observed: bool,
 }
@@ -99,6 +122,7 @@ enum CancelCause {
     EdgeFloor,
     HedgeUnavailable,
     Drain,
+    PartialFill,
 }
 
 #[derive(Clone, Copy)]
@@ -129,8 +153,7 @@ impl ReplayLegBudget {
 
 impl SameKernelPendingOrder {
     pub(super) fn is_passive_leg1(&self) -> bool {
-        self.time_in_force.is_post_only()
-            && matches!(self.kind, SameKernelOrderKind::Leg1 { is_entry: true })
+        self.time_in_force.is_post_only() && matches!(self.kind, SameKernelOrderKind::Leg1 { .. })
     }
 }
 
@@ -139,6 +162,15 @@ fn strict_cross_depth(book: &NormalizedLegBook, is_buy: bool, limit: Decimal) ->
     effective_book_side_levels(book, is_buy)
         .into_iter()
         .filter(|&(px, _)| if is_buy { px < limit } else { px > limit })
+        .map(|(_, sz)| sz)
+        .sum()
+}
+
+/// Same-side visible size at or better than `limit` ahead of a newly resting ALO order.
+fn same_side_queue_depth(book: &NormalizedLegBook, is_buy: bool, limit: Decimal) -> Decimal {
+    effective_book_side_levels(book, !is_buy)
+        .into_iter()
+        .filter(|&(px, _)| if is_buy { px >= limit } else { px <= limit })
         .map(|(_, sz)| sz)
         .sum()
 }
@@ -170,12 +202,20 @@ impl same_kernel::SameKernelSession<'_> {
         let raw = &frame.primary;
         decision_clock::validate_arrival(self.cfg, &order, raw, now_ms)?;
         self.passive_stats().posted += 1;
-        let wait_ms = self
-            .cfg
-            .track02_extensions
-            .map_or(0, |e| e.leg1_passive_wait_ms);
+        let wait_ms = self.cfg.track02_extensions.map_or(0, |e| {
+            if matches!(order.kind, SameKernelOrderKind::Leg1 { is_entry: false }) {
+                e.leg1_passive_exit_wait_ms
+            } else {
+                e.leg1_passive_wait_ms
+            }
+        });
         let fresh = book_fresh(raw, now_ms, self.cfg.core.max_primary_book_age_ms);
         let crosses = fresh && would_cross(raw, order.is_buy, order.limit_price);
+        let init_queue_depth = if fresh {
+            same_side_queue_depth(raw, order.is_buy, order.limit_price)
+        } else {
+            Decimal::ZERO
+        };
         let mut rest = RestingLeg1 {
             order,
             arrived_ms: now_ms,
@@ -183,11 +223,18 @@ impl same_kernel::SameKernelSession<'_> {
             cancel: None,
             filled: Decimal::ZERO,
             fees_usd: 0.0,
-            last_fill_snapshot: None,
+            last_depth_consumed_snapshot: None,
+            last_fill_local_ms: None,
+            queue_ahead_remaining: Decimal::ZERO,
+            pending_partial_cancel_at_ms: None,
+            terminal_notify_at_ms: None,
+            terminal_latched: false,
             admitted: false,
             arrival_frame_cross: crosses,
             pre_arrival_cross: crosses,
             pre_arrival_source_ms: if fresh { raw.source_ms } else { 0 },
+            pre_arrival_queue_depth: init_queue_depth,
+            had_prior_queue_depletion: false,
             cancel_observed: false,
         };
         match self.try_admit(frame, &mut rest) {
@@ -229,6 +276,8 @@ impl same_kernel::SameKernelSession<'_> {
         {
             rest.pre_arrival_cross = would_cross(raw, rest.order.is_buy, rest.order.limit_price);
             rest.pre_arrival_source_ms = raw.source_ms;
+            rest.pre_arrival_queue_depth =
+                same_side_queue_depth(raw, rest.order.is_buy, rest.order.limit_price);
         }
         if raw.source_ms < rest.arrived_ms {
             return Admission::Waiting;
@@ -248,6 +297,15 @@ impl same_kernel::SameKernelSession<'_> {
         if rest.pre_arrival_cross {
             return Admission::Rejected(AdmissionRejection::Crossing);
         }
+        let queue_frac = self
+            .cfg
+            .track02_extensions
+            .map_or(0.0, |e| e.leg1_passive_queue_ahead_fraction);
+        if queue_frac > 0.0
+            && let Some(frac_dec) = Decimal::from_f64_retain(queue_frac)
+        {
+            rest.queue_ahead_remaining = rest.pre_arrival_queue_depth * frac_dec;
+        }
         rest.admitted = true;
         Admission::Admitted
     }
@@ -263,6 +321,10 @@ impl same_kernel::SameKernelSession<'_> {
         let drained = std::mem::take(&mut self.st.resting_leg1);
         let mut followups = Vec::new();
         let max_age = self.cfg.core.max_primary_book_age_ms;
+        let notif_delay_ms = self
+            .cfg
+            .track02_extensions
+            .map_or(0, |e| e.leg1_passive_fill_notification_delay_ms);
         for mut rest in drained {
             if !rest.admitted {
                 match self.try_admit(frame, &mut rest) {
@@ -285,7 +347,20 @@ impl same_kernel::SameKernelSession<'_> {
                 }
             }
             self.step_resting(frame, &mut rest)?;
-            if rest.is_terminal(frame.now_ms, max_age) {
+            if !rest.terminal_latched && rest.is_terminal(frame.now_ms, max_age) {
+                rest.terminal_latched = true;
+                if rest.filled > Decimal::ZERO && notif_delay_ms > 0 {
+                    let fill_ready_ms = rest
+                        .last_fill_local_ms
+                        .unwrap_or(frame.now_ms)
+                        .saturating_add(notif_delay_ms);
+                    rest.terminal_notify_at_ms = Some(frame.now_ms.max(fill_ready_ms));
+                }
+            }
+            let notify_ready = rest
+                .terminal_notify_at_ms
+                .is_none_or(|ready_ms| frame.now_ms >= ready_ms);
+            if rest.terminal_latched && notify_ready {
                 followups.push(self.finish_resting(frame, rest)?);
             } else {
                 self.st.resting_leg1.push(rest);
@@ -295,6 +370,9 @@ impl same_kernel::SameKernelSession<'_> {
     }
 
     fn step_resting(&mut self, frame: &BasisReplayFrame, rest: &mut RestingLeg1) -> Result<()> {
+        if rest.terminal_latched {
+            return Ok(());
+        }
         let now_ms = frame.now_ms;
         self.request_due_cancel(now_ms, rest);
         let raw = &frame.primary;
@@ -303,9 +381,11 @@ impl same_kernel::SameKernelSession<'_> {
         rest.observe_cancel(raw, now_ms);
         let snapshot = (raw.receipt_ms, raw.source_ms);
         if rest.cancel_observed
-            || rest.last_fill_snapshot.is_some_and(|(receipt, source)| {
-                raw.source_ms < source || (raw.source_ms == source && raw.receipt_ms <= receipt)
-            })
+            || rest
+                .last_depth_consumed_snapshot
+                .is_some_and(|(receipt, source)| {
+                    raw.source_ms < source || (raw.source_ms == source && raw.receipt_ms <= receipt)
+                })
             || raw.source_ms <= rest.arrived_ms
             || !book_fresh(raw, now_ms, max_age)
         {
@@ -318,13 +398,42 @@ impl same_kernel::SameKernelSession<'_> {
             .as_mut()
             .map(|d| d.materialized_book(PairedLeg::Primary, raw, false));
         let remaining = ord.qty - rest.filled;
-        let depth = strict_cross_depth(eff.as_ref().unwrap_or(raw), ord.is_buy, ord.limit_price)
-            .min(remaining);
+        let raw_cross =
+            strict_cross_depth(eff.as_ref().unwrap_or(raw), ord.is_buy, ord.limit_price);
+        let consumed_ahead = raw_cross.min(rest.queue_ahead_remaining);
+        rest.queue_ahead_remaining -= consumed_ahead;
+        if raw_cross == Decimal::ZERO {
+            rest.had_prior_queue_depletion = false;
+        } else if consumed_ahead > Decimal::ZERO {
+            let stats = self.passive_stats();
+            stats.total_queue_depletion_events += 1;
+            if rest.had_prior_queue_depletion {
+                stats.cross_frame_queue_depletion_events += 1;
+            }
+            rest.had_prior_queue_depletion = true;
+        }
+        let depth = (raw_cross - consumed_ahead).min(remaining);
         let q = quantize_step_qty(depth, self.cfg.constraints.primary_step_size)
             .unwrap_or(Decimal::ZERO);
+        if consumed_ahead > Decimal::ZERO || q > Decimal::ZERO {
+            rest.last_depth_consumed_snapshot = Some(snapshot);
+        }
         if q > Decimal::ZERO {
             self.fill_resting(frame, rest, q)?;
-            rest.last_fill_snapshot = Some(snapshot);
+            rest.last_fill_local_ms = Some(now_ms);
+            let ext = self.cfg.track02_extensions;
+            if ext.is_some_and(|e| e.leg1_passive_cancel_on_partial_fill)
+                && rest.filled < rest.order.qty
+                && rest.cancel.is_none()
+                && rest.pending_partial_cancel_at_ms.is_none()
+            {
+                let notif_delay = ext.map_or(0, |e| e.leg1_passive_fill_notification_delay_ms);
+                let trigger_ms = now_ms.saturating_add(notif_delay);
+                rest.pending_partial_cancel_at_ms = Some(trigger_ms);
+                if notif_delay == 0 {
+                    self.request_due_cancel(now_ms, rest);
+                }
+            }
         }
         Ok(())
     }
@@ -346,6 +455,11 @@ impl same_kernel::SameKernelSession<'_> {
         };
         let Some(cause) = (if at <= now_ms {
             Some(cause)
+        } else if rest
+            .pending_partial_cancel_at_ms
+            .is_some_and(|trigger_ms| now_ms >= trigger_ms)
+        {
+            Some(CancelCause::PartialFill)
         } else {
             self.edge_cancel_cause(now_ms, &rest.order)
         }) else {
@@ -368,6 +482,7 @@ impl same_kernel::SameKernelSession<'_> {
             CancelCause::Drain => self.passive_stats().drain_cancels += 1,
             CancelCause::EdgeFloor => self.passive_stats().edge_floor_cancels += 1,
             CancelCause::HedgeUnavailable => self.passive_stats().unavailable_hedge_cancels += 1,
+            CancelCause::PartialFill => self.passive_stats().partial_fill_cancels += 1,
         }
         if let Some(budget) = self.budget_for_leg(SequentialLeg::Entropy) {
             budget
@@ -386,6 +501,39 @@ impl same_kernel::SameKernelSession<'_> {
         now_ms: u64,
         order: &SameKernelPendingOrder,
     ) -> Option<CancelCause> {
+        if matches!(order.kind, SameKernelOrderKind::Leg1 { is_entry: false }) {
+            if now_ms > self.cfg.window.eval_end_ms || self.engine.is_position_timed_out(now_ms) {
+                return Some(CancelCause::Drain);
+            }
+            let floor = self
+                .cfg
+                .track02_extensions
+                .and_then(|e| e.leg1_passive_cancel_edge_floor_bps)?;
+            let Some(hedge) = self
+                .last_visible_hedge
+                .as_ref()
+                .filter(|hedge| book_fresh(hedge, now_ms, self.cfg.core.max_hedge_book_age_ms))
+            else {
+                return Some(CancelCause::HedgeUnavailable);
+            };
+            let early = self
+                .cfg
+                .track02_extensions
+                .and_then(|e| e.leg1_early_passive_exit_bp);
+            let fee_bps = if early.is_some() {
+                let ec = self.engine.config();
+                ec.entropy_maker_fee_bps.unwrap_or(ec.entropy_entry_fee_bps)
+                    + ec.lighter_exit_fee_bps
+            } else {
+                0.0
+            };
+            let exit_ref_bp = early.unwrap_or(self.cfg.core.exit_bp);
+            return match passive_leg1_net_edge_bps(order.is_buy, order.limit_price, hedge, fee_bps)
+            {
+                Some(edge) => (edge < exit_ref_bp - floor).then_some(CancelCause::EdgeFloor),
+                None => Some(CancelCause::HedgeUnavailable),
+            };
+        }
         let floor = self
             .cfg
             .track02_extensions
@@ -443,7 +591,8 @@ impl same_kernel::SameKernelSession<'_> {
         if let Some(dep) = self.depletion.as_mut() {
             dep.record_fill(PairedLeg::Primary, raw, ord.is_buy, q);
         }
-        if rest.filled.is_zero() {
+        let is_entry = matches!(ord.kind, SameKernelOrderKind::Leg1 { is_entry: true });
+        if rest.filled.is_zero() && is_entry {
             self.funding_tracker
                 .observe_entry_carry(frame.funding_clock, ord.is_buy);
         }
@@ -452,7 +601,7 @@ impl same_kernel::SameKernelSession<'_> {
         let mid = ((raw.bid_px + raw.ask_px) * Decimal::new(5, 1) - ord.limit_price) * q;
         let markout = mid.to_f64().unwrap_or(0.0) * if ord.is_buy { 1.0 } else { -1.0 };
         let in_cancel_window = rest.cancel.is_some_and(|c| raw.source_ms >= c.requested_ms);
-        if self.episodes.is_some() {
+        if self.episodes.is_some() && is_entry {
             use super::same_kernel_episodes::{CancelWindowFill, EntryLiquidity, OpeningFill};
             self.record_episode_fill(OpeningFill {
                 qty: q,
@@ -513,6 +662,14 @@ impl same_kernel::SameKernelSession<'_> {
             }
             self.gw_cancel(&rest.order)?;
         }
+        if rest.filled > Decimal::ZERO
+            && matches!(
+                rest.order.kind,
+                SameKernelOrderKind::Leg1 { is_entry: false }
+            )
+        {
+            self.passive_stats().exits_passive_maker += 1;
+        }
         self.leg1_terminal(frame, &rest.order, rest.filled, rest.fees_usd)
     }
 
@@ -564,6 +721,7 @@ impl same_kernel::SameKernelSession<'_> {
         self.st
             .resting_leg1
             .iter()
+            .filter(|r| matches!(r.order.kind, SameKernelOrderKind::Leg1 { is_entry: true }))
             .map(|r| {
                 let q = (r.order.qty - r.filled).to_f64().unwrap_or(0.0);
                 let px = r.order.limit_price.to_f64().unwrap_or(0.0);
@@ -606,3 +764,7 @@ fn book_fresh(book: &NormalizedLegBook, now_ms: u64, max_age_ms: u64) -> bool {
 #[cfg(test)]
 #[path = "basis_replay_passive_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "basis_replay_passive_e1_tests.rs"]
+mod e1_tests;

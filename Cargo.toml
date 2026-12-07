@@ -101,6 +101,10 @@ path = "src/bin/arcus_rh_turnover.rs"
 name = "entropy_lighter_basis"
 path = "src/bin/entropy_lighter_basis.rs"
 
+[[bin]]
+name = "passive_hft_replay"
+path = "src/bin/passive_hft_replay.rs"
+
 [profile.release]
 lto = true
 codegen-units = 1

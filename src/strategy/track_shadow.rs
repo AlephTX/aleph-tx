@@ -5,6 +5,8 @@
 //! and strictly isolated from each other: separate configurations, runtime state,
 //! [`DailyLossGuard`] circuit breakers, and reports (`AGENTS.md` non-cross-subsidy contract).
 
+#[path = "track_shadow_l2.rs"]
+mod l2;
 #[path = "track_shadow_t1.rs"]
 mod t1_exec;
 pub use t1_exec::{Track01PassiveExitConfig, Track01PassiveExitReport};
@@ -29,10 +31,11 @@ use crate::strategy::queue_priority_mm::{
     QuoteSide, ReferenceBookUpdate, RestingQuote, VenueBookUpdate, quantize_down,
 };
 use crate::strategy::track03_shield::{
-    ArmWindowObservation, DirectionalSweepTracker, LagrangianControllerConfig,
-    LagrangianTurnoverController, LeadVenueCancelShield, LeadVenueCancelShieldConfig,
-    PendingCancelQueue, RefWindowAnchor, Track03CapacityConfig, Track03CapacityReport,
-    Track03CapacityTracker, Track03EntryAdmission, deterministic_jitter_ms,
+    ArmWindowObservation, DEFAULT_SYMBOL_PNL_WARN_SHARE, DirectionalSweepTracker,
+    LagrangianControllerConfig, LagrangianTurnoverController, LeadVenueCancelShield,
+    LeadVenueCancelShieldConfig, PendingCancelQueue, RefWindowAnchor, Track03AttributionReport,
+    Track03CapacityConfig, Track03CapacityReport, Track03CapacityTracker, Track03EntryAdmission,
+    Track03PortfolioExposure, compute_track03_attribution, deterministic_jitter_ms,
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -386,6 +389,8 @@ struct Track01ArmRuntime {
     alpha_gate: Option<QuantAlphaV2Gate>,
     defense: Option<DefenseFsm>,
     defense_blocked_entries: u64,
+    mlofi: l2::MlofiState,
+    markouts: l2::SideMarkoutTracker,
 }
 
 /// Per-arm shadow summary for Track 01.
@@ -575,6 +580,8 @@ impl Track01ShadowSession {
                 alpha_gate: cfg.quant_alpha.map(QuantAlphaV2Gate::new),
                 defense,
                 defense_blocked_entries: 0,
+                mlofi: l2::MlofiState::default(),
+                markouts: l2::SideMarkoutTracker::default(),
             });
         }
         Ok(Self {
@@ -738,12 +745,7 @@ impl Track01ShadowSession {
                             (ref_touch.valid() && ref_obs == FeedObservation::Fresh)
                                 .then(|| ref_touch.mid())
                         });
-                    let flow_tox = if tgt_bid_sz + tgt_ask_sz > 0.0 {
-                        ((tgt_bid_sz - tgt_ask_sz).abs() / (tgt_bid_sz + tgt_ask_sz))
-                            .clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
+                    let flow_tox = arm.mlofi.latest_tox_or_l1(tgt_bid_sz, tgt_ask_sz);
                     gate.observe(
                         tgt_touch.bid,
                         tgt_touch.ask,
@@ -762,6 +764,9 @@ impl Track01ShadowSession {
             .replay_window
             .is_some_and(|w| now_ms > w.decision_end_ms);
         let arm = &mut self.arms[arm_idx];
+        if tgt_obs == FeedObservation::Fresh && tgt_touch.valid() {
+            arm.markouts.mature(tgt_touch.mid(), now_ms);
+        }
         arm.settle_due_orders(now_ms, tgt_touch, tgt_obs, tgt_bid_sz, tgt_ask_sz);
         arm.settle_passive_exit(now_ms, tgt_touch, tgt_obs, tgt_bid_sz, tgt_ask_sz, draining);
         // Check MTM equity & daily loss brake before sizing any new entry.
@@ -821,13 +826,14 @@ impl Track01ShadowSession {
             let clock_regressed_externally = ref_obs == FeedObservation::ClockRegressed
                 || tgt_obs == FeedObservation::ClockRegressed
                 || confirm_obs == Some(FeedObservation::ClockRegressed);
+            let (bid_mk, ask_mk) = arm_ref.markouts.ewmas();
             let snap = DefenseTelemetrySnapshot {
                 now_ms,
                 feed_staleness_ms,
                 feed_gap_ms,
                 vol_shock_ratio,
-                trailing_bid_markout_bps: 0.0,
-                trailing_ask_markout_bps: 0.0,
+                trailing_bid_markout_bps: bid_mk,
+                trailing_ask_markout_bps: ask_mk,
                 oracle_divergence_bps,
                 daily_loss_utilization: dl_util,
                 budget_cooldown_active: false,
@@ -1383,6 +1389,8 @@ struct Track02PairRuntime {
     halted: bool,
     defense: Option<DefenseFsm>,
     defense_blocked_entries: u64,
+    mlofi: l2::MlofiState,
+    markouts: l2::SideMarkoutTracker,
 }
 
 impl Track02PairRuntime {
@@ -1532,6 +1540,8 @@ impl Track02ShadowSession {
                 halted: false,
                 defense,
                 defense_blocked_entries: 0,
+                mlofi: l2::MlofiState::default(),
+                markouts: l2::SideMarkoutTracker::default(),
             });
         }
         Ok(Self {
@@ -1742,6 +1752,9 @@ impl Track02ShadowSession {
             (maker_obs, hedge_obs)
         };
 
+        if maker_obs == FeedObservation::Fresh && valid_bid_ask(maker.bid, maker.ask) {
+            self.pairs[idx].markouts.mature(maker.mid(), now_ms);
+        }
         if maker_obs == FeedObservation::ClockRegressed
             || hedge_obs == FeedObservation::ClockRegressed
         {
@@ -1749,6 +1762,7 @@ impl Track02ShadowSession {
             let dl_util = self.daily_loss.drawdown_budget_ratio(self.equity_usd());
             let p = &mut self.pairs[idx];
             if let Some(ref mut fsm) = p.defense {
+                let (bid_mk, ask_mk) = p.markouts.ewmas();
                 fsm.evaluate(&DefenseTelemetrySnapshot {
                     now_ms,
                     feed_staleness_ms: now_ms
@@ -1757,8 +1771,8 @@ impl Track02ShadowSession {
                     feed_gap_ms: p.maker_feed.last_gap_ms.max(p.hedge_feed.last_gap_ms),
                     vol_shock_ratio: (p.quoter.basis_sigma_bps() / p.cfg.strategy.e0_bps.max(1e-6))
                         .max(0.0),
-                    trailing_bid_markout_bps: 0.0,
-                    trailing_ask_markout_bps: 0.0,
+                    trailing_bid_markout_bps: bid_mk,
+                    trailing_ask_markout_bps: ask_mk,
                     oracle_divergence_bps: p
                         .ref_tracker
                         .return_bps(now_ms, &p.cfg.strategy)
@@ -1794,6 +1808,7 @@ impl Track02ShadowSession {
         let dl_util = self.daily_loss.drawdown_budget_ratio(self.equity_usd());
         if self.pairs[idx].defense.is_some() {
             let pair_ref = &self.pairs[idx];
+            let (bid_mk, ask_mk) = pair_ref.markouts.ewmas();
             let snap = DefenseTelemetrySnapshot {
                 now_ms,
                 feed_staleness_ms: now_ms
@@ -1806,8 +1821,8 @@ impl Track02ShadowSession {
                 vol_shock_ratio: (pair_ref.quoter.basis_sigma_bps()
                     / pair_ref.cfg.strategy.e0_bps.max(1e-6))
                 .max(0.0),
-                trailing_bid_markout_bps: 0.0,
-                trailing_ask_markout_bps: 0.0,
+                trailing_bid_markout_bps: bid_mk,
+                trailing_ask_markout_bps: ask_mk,
                 oracle_divergence_bps: pair_ref
                     .ref_tracker
                     .return_bps(now_ms, &pair_ref.cfg.strategy)
@@ -1991,6 +2006,11 @@ impl Track02ShadowSession {
                     pair.maker_volume_usd += fill_notional;
                     pair.inventory_clips += signed_clip_delta;
                     pair.fills += 1;
+                    pair.markouts.record_fill(
+                        matches!(fill_side, FillSide::MakerBought),
+                        maker_px,
+                        now_ms,
+                    );
                     pair.unhedged_maker_notional_usd += fill_notional;
                     true
                 } else {
@@ -2057,6 +2077,8 @@ impl Track02ShadowSession {
             pair.total_modeled_hedge_slip_usd += qty * (raw_hedge_touch_px - hedge_px).abs();
             pair.inventory_clips += signed_clip_delta;
             pair.fills += 1;
+            pair.markouts
+                .record_fill(matches!(fill_side, FillSide::MakerBought), maker_px, now_ms);
             if let Some(q) = pair.latest_quotes.as_mut() {
                 match fill_side {
                     FillSide::MakerBought => q.bid = None,
@@ -2565,6 +2587,8 @@ struct Track03ArmRuntime {
     halted: bool,
     defense: Option<DefenseFsm>,
     defense_blocked_entries: u64,
+    mlofi: l2::MlofiState,
+    alpha_skew: l2::AlphaSkewSignal,
 }
 
 fn eval_track03_arm_defense(
@@ -2866,11 +2890,22 @@ impl Track03ArmRuntime {
     }
 
     fn drain_pending_cancels(&mut self, now_ms: u64) {
+        let mut dummy = Track03PortfolioExposure::default();
+        self.drain_pending_cancels_with_exp(now_ms, 0.0, &mut dummy);
+    }
+
+    fn drain_pending_cancels_with_exp(
+        &mut self,
+        now_ms: u64,
+        mid: f64,
+        exp: &mut Track03PortfolioExposure,
+    ) {
         let cancel_delay = self.cfg.cancel_delay_ms;
         for (cid, due_ms) in self.pending_cancels.drain_due_with_ts(now_ms) {
             if let Some(pos) = self.scratch_resting.iter().position(|r| r.client_id == cid) {
                 let order = self.scratch_resting[pos].clone();
                 let meta = self.resting_meta[pos];
+                exp.apply_resting_delta(order.side, order.qty * mid, meta.reduce_only, -1.0);
                 let sent_at = Some(due_ms.saturating_sub(cancel_delay));
                 self.push_retired_order(order, meta, sent_at, due_ms);
                 self.remove_resting_at(pos);
@@ -3143,6 +3178,7 @@ pub struct Track03ShadowReport {
     /// At report time every arm is flat and has no pending IOC, cancel, or resting quote.
     pub terminal_state_flat: bool,
     pub capacity: Track03CapacityReport,
+    pub attribution: Track03AttributionReport,
 }
 
 /// Decoupled Track 03 queue-priority G4 shadow session with isolated [`DailyLossGuard`].
@@ -3247,6 +3283,8 @@ impl Track03ShadowSession {
                 halted: false,
                 defense,
                 defense_blocked_entries: 0,
+                mlofi: l2::MlofiState::default(),
+                alpha_skew: l2::AlphaSkewSignal::default(),
             });
         }
         let capacity = Track03CapacityTracker::new(cfg.capacity.as_ref())?;
@@ -3275,21 +3313,23 @@ impl Track03ShadowSession {
         }
     }
 
-    fn portfolio_exposure(&self) -> (f64, f64) {
-        self.arms.iter().fold((0.0, 0.0), |(pg, wc), a| {
+    fn portfolio_exposure(&self) -> Track03PortfolioExposure {
+        let mut exp = Track03PortfolioExposure::default();
+        for a in &self.arms {
             let mid = a.last_valid_target_touch.map_or(0.0, |t| t.mid());
-            let rq: f64 = a
-                .scratch_resting
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| !a.resting_meta[*i].reduce_only)
-                .map(|(_, r)| r.qty)
-                .sum::<f64>();
-            (
-                pg + (a.pos_qty * mid).abs(),
-                wc + (a.pos_qty.abs() + rq) * mid,
-            )
-        })
+            let (mut bq, mut aq, mut eq) = (0.0, 0.0, 0.0);
+            for (i, r) in a.scratch_resting.iter().enumerate() {
+                if !a.resting_meta[i].reduce_only {
+                    eq += r.qty;
+                }
+                match r.side {
+                    QuoteSide::Bid => bq += r.qty,
+                    QuoteSide::Ask => aq += r.qty,
+                }
+            }
+            exp.add_arm(a.pos_qty, mid, bq, aq, eq, !a.scratch_resting.is_empty());
+        }
+        exp
     }
 
     pub fn config(&self) -> &Track03ShadowConfig {
@@ -3464,12 +3504,24 @@ impl Track03ShadowSession {
                 ref_touch.ask_sz,
                 &scfg,
             ) {
-                shield_cancels = Self::evaluate_lead_shield_slot(arm, slot_idx, now_ms, Some(obs));
+                shield_cancels = Self::evaluate_lead_shield_slot(
+                    arm,
+                    slot_idx,
+                    now_ms,
+                    Some(obs),
+                    &mut self.capacity,
+                );
             }
         }
         if shield_cancels > 0 {
-            self.capacity
-                .record_step(now_ms, 0, shield_cancels, 0, 0, self.portfolio_exposure());
+            self.capacity.record_step_exp(
+                now_ms,
+                0,
+                shield_cancels,
+                0,
+                0,
+                self.portfolio_exposure(),
+            );
         }
         true
     }
@@ -3479,6 +3531,7 @@ impl Track03ShadowSession {
         slot_idx: usize,
         now_ms: u64,
         obs_override: Option<crate::strategy::track03_shield::RefAnchorObservation>,
+        capacity: &mut Track03CapacityTracker,
     ) -> u32 {
         let Some(shield) = arm.lead_shield else {
             return 0;
@@ -3516,6 +3569,7 @@ impl Track03ShadowSession {
             if hit
                 && !arm.is_pure_reducing_order(q.side, q.qty, meta)
                 && !arm.pending_cancels.is_pending(&q.client_id)
+                && capacity.admit_cancel_or_exit(now_ms)
                 && arm.apply_cancel_at(pos, now_ms)
             {
                 arm.lead_shield_cancels += 1;
@@ -3576,10 +3630,11 @@ impl Track03ShadowSession {
             inp.is_buy_aggressor,
             inp.price * inp.size,
         );
-        let sc = Self::evaluate_lead_shield_slot(arm, slot_idx, inp.now_ms, None);
+        let sc =
+            Self::evaluate_lead_shield_slot(arm, slot_idx, inp.now_ms, None, &mut self.capacity);
         if sc > 0 {
             self.capacity
-                .record_step(inp.now_ms, 0, sc, 0, 0, self.portfolio_exposure());
+                .record_step_exp(inp.now_ms, 0, sc, 0, 0, self.portfolio_exposure());
         }
         true
     }
@@ -3755,7 +3810,7 @@ impl Track03ShadowSession {
             0.0
         };
         let caution_scale = self.cfg.defense.map_or(1.0, |c| c.caution_size_scale);
-        let mut running_wc = self.portfolio_exposure().1;
+        let mut exp = self.portfolio_exposure();
         let owed_other: u32 = (self.arms.iter().enumerate().filter(|(i, _)| *i != idx))
             .map(|(_, a)| a.scratch_resting.len() as u32 + u32::from(a.pos_qty.abs() > 1e-12))
             .sum();
@@ -3826,6 +3881,17 @@ impl Track03ShadowSession {
                 realized_pnl_usd: arm.realized_pnl_usd(),
                 unrealized_pnl_usd: arm.unrealized_pnl_usd(),
             };
+            let pre_def = arm.defense.as_ref().map(DefenseFsm::state);
+            l2::sync_track03_alpha_skew(
+                &mut arm.mlofi,
+                &mut arm.alpha_skew,
+                &mut arm.engine,
+                bids,
+                asks,
+                now_ms,
+                pre_def,
+                arm.cfg.strategy.tfi_skew_bps > 0.0,
+            );
             let actions = arm.engine.evaluate(
                 Some(&arm.scratch_book),
                 &arm.scratch_refs,
@@ -3833,9 +3899,9 @@ impl Track03ShadowSession {
                 inv,
                 now_ms,
             );
-
             eval_track03_arm_defense(arm, now_ms, recv_ms, dl_util, false);
             let arm_defense_state = arm.defense.as_ref().map(DefenseFsm::state);
+            l2::clear_if_defense_escalated(&mut arm.alpha_skew, &mut arm.engine, arm_defense_state);
             let mut defense_blocked_entries = 0_u64;
 
             let (mut placed, mut cancelled, mut kept, mut iocs) =
@@ -3848,7 +3914,7 @@ impl Track03ShadowSession {
                 || in_terminal_drain;
             let delay_ms = arm.cfg.effective_maker_activation_delay_ms();
             let tol_25 = arm.cfg.strategy.tick_size * 0.25;
-            arm.drain_pending_cancels(now_ms);
+            arm.drain_pending_cancels_with_exp(now_ms, target_touch.mid(), &mut exp);
 
             let def_side_for = |s: QuoteSide| match s {
                 QuoteSide::Bid => DefenseSide::Buy,
@@ -3870,9 +3936,22 @@ impl Track03ShadowSession {
                             .scratch_resting
                             .iter()
                             .position(|r| r.client_id == client_id)
-                            && arm.apply_cancel_at(pos, now_ms)
                         {
-                            cancelled += 1;
+                            let (r, ro) =
+                                (&arm.scratch_resting[pos], arm.resting_meta[pos].reduce_only);
+                            let (r_side, r_qty) = (r.side, r.qty);
+                            if self.capacity.admit_cancel_or_exit(now_ms)
+                                && arm.apply_cancel_at(pos, now_ms)
+                            {
+                                cancelled += 1;
+                                exp.on_cancel(
+                                    arm.cfg.cancel_delay_ms,
+                                    r_side,
+                                    r_qty,
+                                    target_touch.mid(),
+                                    ro,
+                                );
+                            }
                         }
                     }
                     MmAction::Keep {
@@ -3925,13 +4004,25 @@ impl Track03ShadowSession {
                                         .as_ref()
                                         .map_or(0.0, |c| c.keep_size_hysteresis_ratio()),
                                 );
+                            let net_breach = !is_pure_reduce
+                                && self.capacity.net_cap_exceeded(exp.side_net(side));
                             if (suppress_openings && !is_pure_reduce)
                                 || defense_blocks_keep
                                 || lag_too_tight
                                 || oversized_for_scale
+                                || net_breach
                             {
-                                if arm.apply_cancel_at(pos, now_ms) {
+                                if self.capacity.admit_cancel_or_exit(now_ms)
+                                    && arm.apply_cancel_at(pos, now_ms)
+                                {
                                     cancelled += 1;
+                                    exp.on_cancel(
+                                        arm.cfg.cancel_delay_ms,
+                                        side,
+                                        qty,
+                                        target_touch.mid(),
+                                        is_pure_reduce,
+                                    );
                                 }
                                 if defense_blocks_keep {
                                     defense_blocked_entries += 1;
@@ -4011,26 +4102,23 @@ impl Track03ShadowSession {
                         }
                         // A discretionary passive exit competes for the same venue writes as entry
                         // quotes. Keep the reserved slots available for cancels and urgent IOCs.
+                        let ord_ntl = final_qty * price.max(target_touch.mid());
+                        let owed_all = owed_other
+                            + arm.scratch_resting.len() as u32
+                            + u32::from(arm.pos_qty.abs() > 1e-12);
                         if (!reduce_only || self.capacity.reserves_cancel_headroom())
-                            && self.capacity.admit_entry_order(
+                            && self.capacity.admit_entry_order_with_net(
                                 now_ms,
-                                if reduce_only { 0.0 } else { running_wc },
-                                if reduce_only {
-                                    0.0
-                                } else {
-                                    final_qty * price.max(target_touch.mid())
-                                },
+                                if reduce_only { 0.0 } else { exp.worst_case_usd },
+                                (!reduce_only).then(|| exp.side_net(side)),
+                                if reduce_only { 0.0 } else { ord_ntl },
                                 placed as u32 + cancelled as u32 + iocs,
-                                owed_other
-                                    + arm.scratch_resting.len() as u32
-                                    + u32::from(arm.pos_qty.abs() > 1e-12),
+                                owed_all,
                             ) != Track03EntryAdmission::Allowed
                         {
                             continue;
                         }
-                        if !reduce_only {
-                            running_wc += final_qty * price.max(target_touch.mid());
-                        }
+                        exp.apply_resting_delta(side, ord_ntl, reduce_only, 1.0);
                         let (activated, queue_ahead) = if delay_ms == 0 {
                             let q_ahead = match side {
                                 QuoteSide::Bid
@@ -4122,7 +4210,7 @@ impl Track03ShadowSession {
 
         let fills_delta =
             (self.arms[idx].maker_fills + self.arms[idx].taker_exits).saturating_sub(fills_before);
-        self.capacity.record_step(
+        self.capacity.record_step_exp(
             now_ms,
             placed as u32,
             cancelled as u32,
@@ -4390,14 +4478,20 @@ impl Track03ShadowSession {
             let arm = &mut self.arms[idx];
             if arm.lead_shield.is_some_and(|s| s.cfg().require_sweep_surge) {
                 for slot_idx in 0..arm.ref_slots.len() {
-                    sc += Self::evaluate_lead_shield_slot(arm, slot_idx, now_ms, None);
+                    sc += Self::evaluate_lead_shield_slot(
+                        arm,
+                        slot_idx,
+                        now_ms,
+                        None,
+                        &mut self.capacity,
+                    );
                 }
             }
         }
         let fills_delta =
             (self.arms[idx].maker_fills + self.arms[idx].taker_exits).saturating_sub(fills_before);
         self.capacity
-            .record_step(now_ms, 0, sc, iocs, fills_delta, self.portfolio_exposure());
+            .record_step_exp(now_ms, 0, sc, iocs, fills_delta, self.portfolio_exposure());
         self.check_equity_and_drawdown(now_ms, utc_day);
         Ok(filled_any)
     }
@@ -4505,6 +4599,9 @@ impl Track03ShadowSession {
         let mut lagrangian_max_lambda = 0.0_f64;
         let mut lagrangian_peak_lambda = 0.0_f64;
         let mut jitter_deferred_ticks = 0_u64;
+        let mut obi_veto_blocks = 0_u64;
+        let mut markout_cooldown_blocks = 0_u64;
+        let mut arm_pnls: Vec<(&str, f64)> = Vec::with_capacity(self.arms.len());
 
         let arms: Vec<Track03ArmReport> = self
             .arms
@@ -4536,6 +4633,9 @@ impl Track03ShadowSession {
 
                 realized += r_pnl;
                 unrealized += u_pnl;
+                arm_pnls.push((a.cfg.symbol.as_str(), r_pnl + u_pnl));
+                obi_veto_blocks += a.engine.obi_veto_blocks();
+                markout_cooldown_blocks += a.engine.markout_cooldown_blocks();
                 fees_usd += a.fees_usd;
                 spread_capture_usd += a.spread_capture_usd;
                 holding_drift_usd += a.holding_drift_usd;
@@ -4734,6 +4834,20 @@ impl Track03ShadowSession {
             capacity: self
                 .capacity
                 .snapshot(realized + unrealized, maker_volume_usd),
+            attribution: compute_track03_attribution(
+                &arm_pnls,
+                realized,
+                unrealized,
+                fees_usd,
+                spread_capture_usd,
+                holding_drift_usd,
+                passive_exit_pnl_usd,
+                taker_exit_slippage_usd,
+                maker_volume_usd + taker_volume_usd,
+                DEFAULT_SYMBOL_PNL_WARN_SHARE,
+                obi_veto_blocks,
+                markout_cooldown_blocks,
+            ),
         }
     }
 }
@@ -6146,7 +6260,7 @@ mod tests {
         let meta = s.arms[0].resting_meta[0];
         assert!(!meta.reduce_only);
         assert!(s.arms[0].is_pure_reducing_order(quote.side, quote.qty, meta));
-        assert!(s.portfolio_exposure().1 > s.portfolio_exposure().0);
+        assert!(s.portfolio_exposure().worst_case_usd > s.portfolio_exposure().pos_gross_usd);
         assert_eq!(s.report().session_gated_ticks, 1);
 
         // Weekend session re-enables quoting cleanly.
@@ -6560,138 +6674,6 @@ mod tests {
         assert_eq!(r2.defense_state_transitions, 2);
         assert_eq!(r2.defense_state, Some(DefenseState::ReduceOnly));
     }
-
-    #[test]
-    fn track02_defense_fsm_blocks_opening_quotes_and_preserves_reducing_leg() {
-        let mut cfg = t2_cfg();
-        cfg.defense = Some(DefenseFsmConfig {
-            reduce_only_feed_staleness_ms: 3_000,
-            halt_feed_staleness_ms: 10_000,
-            min_dwell_ms: 5_000,
-            ..DefenseFsmConfig::default()
-        });
-        let (mut s, mut t, q) = warm_track02_session(cfg);
-        let bid = q.bid.expect("bid should quote");
-
-        // Fill maker bid to carry +1.0 clip long inventory (ask is reduce-only, bid is opening).
-        assert!(
-            s.on_maker_trade_print(Track02MakerTradePrintInput {
-                symbol_id: 1002,
-                now_ms: t,
-                trade_px: bid - 0.01,
-                trade_sz: 10.0,
-                is_buy_aggressor: false,
-                hedge: mk_touch(99.99, 100.01, t),
-                utc_day: utc_day_from_ms(t),
-            })
-            .unwrap()
-        );
-        assert!(s.report().pairs[0].inventory_clips > 0.0);
-
-        // Stale hedge book (now_ms - hedge.recv_ms = 3_500 >= 3_000 reduce_only threshold, < 5_000 max_book_age_ms):
-        // DefenseFsm escalates to ReduceOnly -> opening bid MUST be blocked while reducing ask MUST remain!
-        t += 3_500;
-        s.on_reference_mid(1002, t - 20, 100.0);
-        s.on_reference_mid(1002, t, 100.0);
-        let q_def = s
-            .on_pair_books(
-                1002,
-                t,
-                mk_touch(99.99, 100.01, t),
-                mk_touch(99.99, 100.01, t - 3_500),
-                utc_day_from_ms(t),
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(s.defense_state(), Some(DefenseState::ReduceOnly));
-        assert_eq!(q_def.bid, None, "opening bid must be blocked in ReduceOnly");
-        assert!(
-            q_def.ask.is_some(),
-            "reducing ask must stay active in ReduceOnly"
-        );
-        let rep = s.report();
-        assert!(rep.defense_state_transitions >= 1);
-        assert!(rep.defense_blocked_entries >= 1);
-    }
-
-    #[test]
-    fn track02_defense_fsm_scales_caution_and_keeps_reducing_unthrottled() {
-        let mut cfg = t2_cfg();
-        cfg.pairs[0].clip_usd = 500.0;
-        cfg.defense = Some(DefenseFsmConfig {
-            caution_feed_staleness_ms: 1_000,
-            reduce_only_feed_staleness_ms: 4_000,
-            halt_feed_staleness_ms: 10_000,
-            caution_size_scale: 0.50,
-            min_dwell_ms: 5_000,
-            ..DefenseFsmConfig::default()
-        });
-        let (mut s, mut t, _) = warm_track02_session(cfg);
-
-        // Trigger Caution via hedge feed staleness = 1_500ms (>= 1_000 caution, < 4_000 reduce_only).
-        t += 1_500;
-        s.on_reference_mid(1002, t - 20, 100.0);
-        s.on_reference_mid(1002, t, 100.0);
-        let q_caution = s
-            .on_pair_books(
-                1002,
-                t,
-                mk_touch(99.99, 100.01, t),
-                mk_touch(99.99, 100.01, t - 1_500),
-                utc_day_from_ms(t),
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(s.defense_state(), Some(DefenseState::Caution));
-        let bid = q_caution.bid.expect("opening bid allowed in Caution");
-
-        // Opening fill in Caution must scale by caution_size_scale (0.50 * $500 = $250 -> +0.50 clips).
-        assert!(
-            s.on_maker_trade_print(Track02MakerTradePrintInput {
-                symbol_id: 1002,
-                now_ms: t,
-                trade_px: bid - 0.01,
-                trade_sz: 10.0,
-                is_buy_aggressor: false,
-                hedge: mk_touch(99.99, 100.01, t),
-                utc_day: utc_day_from_ms(t),
-            })
-            .unwrap()
-        );
-        let r_after_open = s.report();
-        assert!((r_after_open.pairs[0].inventory_clips - 0.50).abs() < 1e-9);
-        assert!((r_after_open.pairs[0].maker_qty * bid - 250.0).abs() < 1e-6);
-
-        // Now long (+0.50 clips): reducing ask must stay UNTHROTTLED (1.0 * $500) even in Caution!
-        t += 100;
-        s.on_reference_mid(1002, t, 100.0);
-        let q_next = s
-            .on_pair_books(
-                1002,
-                t,
-                mk_touch(99.99, 100.01, t),
-                mk_touch(99.99, 100.01, t),
-                utc_day_from_ms(t),
-            )
-            .unwrap()
-            .unwrap();
-        let ask = q_next.ask.expect("reducing ask allowed");
-        assert!(
-            s.on_maker_trade_print(Track02MakerTradePrintInput {
-                symbol_id: 1002,
-                now_ms: t,
-                trade_px: ask + 0.01,
-                trade_sz: 10.0,
-                is_buy_aggressor: true,
-                hedge: mk_touch(99.99, 100.01, t),
-                utc_day: utc_day_from_ms(t),
-            })
-            .unwrap()
-        );
-        let r_after_reduce = s.report();
-        // Full 1.0 clip ($500) executed on the reducing ask (+0.50 - 1.00 = -0.50 clips).
-        assert!((r_after_reduce.pairs[0].inventory_clips - (-0.50)).abs() < 1e-9);
-    }
 }
 
 #[cfg(test)]
@@ -6705,3 +6687,7 @@ mod causality_tests;
 #[cfg(test)]
 #[path = "track_shadow_p1_tests.rs"]
 mod p1_tests;
+
+#[cfg(test)]
+#[path = "track_shadow_caution_tests.rs"]
+mod caution_tests;

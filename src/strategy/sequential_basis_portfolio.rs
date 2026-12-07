@@ -1,5 +1,21 @@
 use super::*;
-use crate::strategy::track02_allocator::DepthLevel;
+use crate::strategy::track02_allocator::{DepthLevel, passive_leg1_net_edge_bps};
+
+impl EntropyLighterConfig {
+    pub(crate) fn passive_leg1_roundtrip_fee_bps(&self) -> f64 {
+        let p_entry = self
+            .entropy_maker_fee_bps
+            .unwrap_or(self.entropy_entry_fee_bps);
+        let p_exit = if self.track02_extensions.is_some_and(|e| {
+            e.leg1_passive_exit_wait_ms > 0 && e.leg1_early_passive_exit_bp.is_none()
+        }) {
+            p_entry
+        } else {
+            self.entropy_exit_fee_bps
+        };
+        p_entry + p_exit + self.lighter_entry_fee_bps + self.lighter_exit_fee_bps
+    }
+}
 
 /// Optional portfolio-level admission and shared-budget gate evaluated before Leg 1 dispatch.
 #[derive(Clone, Copy)]
@@ -33,6 +49,7 @@ impl SequentialBasisEngine {
             daily_loss,
             is_entry,
             is_exit,
+            allow_passive_exit,
             direction_entropy_buy,
             qty,
             entropy_limit_px,
@@ -49,12 +66,30 @@ impl SequentialBasisEngine {
             SequentialLeg::Entropy => (entropy_limit_px, lighter_limit_px),
             SequentialLeg::Lighter => (lighter_limit_px, entropy_limit_px),
         };
-        // Track 02 passive entry: rest Leg 1 as ALO at the same-side touch instead of crossing.
-        let time_in_force = if is_entry
+        let passive_exit = is_exit
+            && allow_passive_exit
             && self
                 .config
                 .track02_extensions
-                .is_some_and(|e| e.leg1_passive_wait_ms > 0)
+                .is_some_and(|e| e.leg1_passive_exit_wait_ms > 0);
+        let is_early_passive = is_exit
+            && allow_passive_exit
+            && self.config.track02_extensions.is_some_and(|e| {
+                e.leg1_early_passive_exit_bp.is_some() && e.leg1_passive_exit_wait_ms > 0
+            });
+        if passive_exit && !is_early_passive && now_ms < self.passive_exit_cooldown_until_ms {
+            self.reconcile_core_idle_after_skip();
+            return SequentialAction::Hold {
+                reason: "passive_exit_cooldown",
+            };
+        }
+        // Track 02 passive entry/exit: rest Leg 1 as ALO at the same-side touch instead of crossing.
+        let time_in_force = if passive_exit
+            || (is_entry
+                && self
+                    .config
+                    .track02_extensions
+                    .is_some_and(|e| e.leg1_passive_wait_ms > 0))
         {
             OmsTimeInForce::Alo
         } else {
@@ -422,6 +457,7 @@ impl SequentialBasisEngine {
                 daily_loss,
                 is_entry: false,
                 is_exit: true,
+                allow_passive_exit: false,
                 direction_entropy_buy,
                 qty: close_qty,
                 entropy_limit_px: p_px,
@@ -430,6 +466,204 @@ impl SequentialBasisEngine {
             },
             0.0,
             0.0,
+            SequentialEntryGate::default(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn handle_basis_hold_action(
+        &mut self,
+        now_ms: u64,
+        mono_ns: MonotonicNs,
+        entropy_book: &NormalizedLegBook,
+        lighter_book: &NormalizedLegBook,
+        daily_loss: &DailyLossGuard,
+        open_block_reason: Option<&'static str>,
+        reason: &'static str,
+    ) -> SequentialAction {
+        if reason == "primary_lease_required"
+            && let Some(blk) = open_block_reason
+        {
+            return SequentialAction::Hold { reason: blk };
+        }
+        if self.config.session_bands.enabled {
+            if reason == "below_entry_threshold" {
+                self.counters.session_band_blocked_entries += 1;
+                return SequentialAction::Hold {
+                    reason: "session_band_below_entry_threshold",
+                };
+            }
+            if reason == "leung_li_structural_cap" {
+                self.counters.session_band_blocked_entries += 1;
+                return SequentialAction::Hold {
+                    reason: "session_band_above_max_entry",
+                };
+            }
+        }
+        if let Some(act) = self.try_track02_early_passive_exit(
+            now_ms,
+            mono_ns,
+            entropy_book,
+            lighter_book,
+            daily_loss,
+            reason,
+        ) {
+            return act;
+        }
+        SequentialAction::Hold { reason }
+    }
+
+    pub(super) fn record_passive_exit_cooldown(&mut self, now_ms: u64) {
+        let cd_ms = if self
+            .config
+            .track02_extensions
+            .and_then(|e| e.leg1_early_passive_exit_bp)
+            .is_some()
+        {
+            3_000
+        } else {
+            1_000
+        };
+        self.passive_exit_cooldown_until_ms = now_ms.saturating_add(cd_ms);
+    }
+
+    pub(super) fn try_track02_early_passive_exit(
+        &mut self,
+        now_ms: u64,
+        mono_ns: MonotonicNs,
+        entropy_book: &NormalizedLegBook,
+        lighter_book: &NormalizedLegBook,
+        daily_loss: &DailyLossGuard,
+        hold_reason: &str,
+    ) -> Option<SequentialAction> {
+        if matches!(
+            hold_reason,
+            "awaiting_post_trade_refresh"
+                | "primary_stale"
+                | "hedge_stale"
+                | "primary_not_tradable"
+                | "hedge_not_tradable"
+                | "venue_clock_skew"
+                | "invalid_prices"
+                | "primary_px_overflow"
+                | "hedge_px_overflow"
+                | "residual_blocked"
+                | "thin_exit_book"
+        ) {
+            return None;
+        }
+        let ext = self.config.track02_extensions?;
+        let early_bp = ext.leg1_early_passive_exit_bp?;
+        if ext.leg1_passive_exit_wait_ms == 0
+            || self.config.first_leg != SequentialLeg::Entropy
+            || !self.entry_admission_enabled
+            || self.is_position_timed_out(now_ms)
+            || now_ms < self.passive_exit_cooldown_until_ms
+            || entropy_book.source_ms == 0
+            || entropy_book.receipt_ms == 0
+            || lighter_book.source_ms == 0
+            || lighter_book.receipt_ms == 0
+            || entropy_book.bid_px <= Decimal::ZERO
+            || entropy_book.ask_px <= entropy_book.bid_px
+            || entropy_book.bid_sz <= Decimal::ZERO
+            || entropy_book.ask_sz <= Decimal::ZERO
+            || lighter_book.bid_px <= Decimal::ZERO
+            || lighter_book.ask_px <= lighter_book.bid_px
+            || lighter_book.bid_sz <= Decimal::ZERO
+            || lighter_book.ask_sz <= Decimal::ZERO
+            || now_ms.saturating_sub(entropy_book.receipt_ms) > self.config.max_entropy_book_age_ms
+            || now_ms.saturating_sub(lighter_book.receipt_ms) > self.config.max_lighter_book_age_ms
+        {
+            return None;
+        }
+        let dust = self
+            .constraints
+            .entropy_step_size()
+            .min(self.constraints.lighter_step_size())
+            * Decimal::new(5, 1);
+        if self.inv_entropy.abs() <= dust
+            || self.inv_lighter.abs() <= dust
+            || (self.inv_entropy + self.inv_lighter).abs() > dust
+        {
+            return None;
+        }
+        let direction_entropy_buy = self.inv_entropy < Decimal::ZERO;
+        let passive_px = if direction_entropy_buy {
+            entropy_book.bid_px
+        } else {
+            entropy_book.ask_px
+        };
+        let fee_bps = self
+            .config
+            .entropy_maker_fee_bps
+            .unwrap_or(self.config.entropy_entry_fee_bps)
+            + self.config.lighter_exit_fee_bps;
+        let edge =
+            passive_leg1_net_edge_bps(direction_entropy_buy, passive_px, lighter_book, fee_bps)?;
+        if edge < early_bp {
+            return None;
+        }
+        let slip =
+            Decimal::from_f64_retain(self.config.slippage_bps / 10_000.0).unwrap_or(Decimal::ZERO);
+        let h_touch = if !direction_entropy_buy {
+            lighter_book.ask_px
+        } else {
+            lighter_book.bid_px
+        };
+        let l_px = if !direction_entropy_buy {
+            h_touch * (Decimal::ONE + slip)
+        } else {
+            h_touch * (Decimal::ONE - slip)
+        };
+        let h_vis = lighter_book.visible_size_within_limit(!direction_entropy_buy, l_px);
+        let cap_px = passive_px.max(l_px).to_f64().unwrap_or(0.0);
+        if cap_px <= 0.0 {
+            return None;
+        }
+        let max_ord_qty = if self.config.canary_max_order_usd > 0.0 {
+            Decimal::from_f64_retain(self.config.canary_max_order_usd / cap_px)
+                .unwrap_or(Decimal::ZERO)
+        } else {
+            self.inv_entropy.abs()
+        };
+        let raw_close = self
+            .inv_entropy
+            .abs()
+            .min(self.inv_lighter.abs())
+            .min(h_vis)
+            .min(max_ord_qty);
+        let close_qty = crate::strategy::basis_core::quantize_shared_step_qty(
+            raw_close,
+            self.constraints.entropy_step_size(),
+            self.constraints.lighter_step_size(),
+        )
+        .ok()
+        .filter(|q| *q > dust)?;
+        let min_ntl = self
+            .constraints
+            .entropy_min_order_notional_usd
+            .max(self.constraints.lighter_min_order_notional_usd);
+        if close_qty.to_f64().unwrap_or(0.0) * cap_px < min_ntl {
+            return None;
+        }
+        Some(self.prepare_sequential_leg1_with_gate(
+            SequentialLeg1Plan {
+                now_ms,
+                mono_ns,
+                entropy_book,
+                lighter_book,
+                daily_loss,
+                is_entry: false,
+                is_exit: true,
+                allow_passive_exit: true,
+                direction_entropy_buy,
+                qty: close_qty,
+                entropy_limit_px: passive_px,
+                lighter_limit_px: l_px,
+                expected_edge_bps: edge,
+            },
+            edge,
+            early_bp,
             SequentialEntryGate::default(),
         ))
     }
