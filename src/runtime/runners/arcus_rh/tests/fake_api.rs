@@ -1,4 +1,3 @@
-use super::super::build_http_client;
 use super::super::venues::{
     ArcusFillSnap, ArcusOrderSnap, ArcusPlaceSnap, CanaryVenueApi, RhAccountSnap, RhAccountsResp,
     parse_rh_equity,
@@ -40,7 +39,7 @@ impl<C: Clock> HttpFakeVenueApi<C> {
         let key = SigningKey::from_bytes(&[7_u8; 32]);
         Self {
             base_url,
-            http: build_http_client().unwrap(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
             arc_account: ArcusAccount::new(addr, 0).unwrap(),
             arc_signer: ArcusSigner::new(key, addr, 0).unwrap(),
             market_id: 1,

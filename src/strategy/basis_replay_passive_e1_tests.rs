@@ -528,18 +528,20 @@ fn aepe_unfilled_expiry_hands_off_to_exit_pair_ioc_bypassing_cooldown() {
 
 #[test]
 fn aepe_cancels_on_drain_and_keeps_conservative_entry_fee_gate() {
-    let mut seq_cfg = crate::strategy::sequential_basis::EntropyLighterConfig::default();
-    seq_cfg.entropy_entry_fee_bps = 0.0;
-    seq_cfg.entropy_exit_fee_bps = 2.25;
-    seq_cfg.entropy_maker_fee_bps = Some(0.0);
-    seq_cfg.lighter_entry_fee_bps = 0.0;
-    seq_cfg.lighter_exit_fee_bps = 0.0;
-    seq_cfg.track02_extensions = Some(Track02ExtensionsConfig {
-        leg1_passive_wait_ms: 500,
-        leg1_passive_exit_wait_ms: 2_500,
-        leg1_early_passive_exit_bp: Some(0.0),
-        ..Track02ExtensionsConfig::default()
-    });
+    let seq_cfg = crate::strategy::sequential_basis::EntropyLighterConfig {
+        entropy_entry_fee_bps: 0.0,
+        entropy_exit_fee_bps: 2.25,
+        entropy_maker_fee_bps: Some(0.0),
+        lighter_entry_fee_bps: 0.0,
+        lighter_exit_fee_bps: 0.0,
+        track02_extensions: Some(Track02ExtensionsConfig {
+            leg1_passive_wait_ms: 500,
+            leg1_passive_exit_wait_ms: 2_500,
+            leg1_early_passive_exit_bp: Some(0.0),
+            ..Track02ExtensionsConfig::default()
+        }),
+        ..Default::default()
+    };
     assert!((seq_cfg.passive_leg1_roundtrip_fee_bps() - 2.25).abs() < 1e-9);
 
     let mut cfg = base_same_kernel_cfg(1_000, 1_300);

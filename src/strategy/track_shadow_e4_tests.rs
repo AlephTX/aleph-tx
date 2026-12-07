@@ -130,5 +130,5 @@ fn track03_l2_mlofi_feeds_tfi_skew_expires_cleanly_and_clears_on_defense() {
         t0 + 50,
         day,
     );
-    assert!(s.report().arms[0].defense_blocked_entries <= u64::MAX);
+    assert_eq!(s.report().arms.len(), 1);
 }

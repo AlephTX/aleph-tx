@@ -35,6 +35,14 @@ impl HyperliquidInfo {
 
     #[cfg(test)]
     pub(crate) fn with_test_url(mut self, base_url: String) -> Self {
+        self.client = Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .expect("test hyperliquid no_proxy client");
         self.base_url = base_url;
         self
     }
