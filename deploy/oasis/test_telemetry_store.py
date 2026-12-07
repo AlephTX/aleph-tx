@@ -946,7 +946,9 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
 
         disk = monitor.disk_status(("/",))
         assert disk is not None
-        self.assertGreater(disk["total_gib"], 0.0)
+        total_gib = disk["total_gib"]
+        assert isinstance(total_gib, (int, float))
+        self.assertGreater(total_gib, 0.0)
 
     def test_sync_monitor_env_extracts_public_ids_and_preserves_operational_keys(self):
         import os

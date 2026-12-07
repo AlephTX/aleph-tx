@@ -435,6 +435,7 @@ class FlywheelMonitorTest(unittest.TestCase):
             with mock.patch.object(monitor.shutil, "disk_usage", side_effect=OSError("io error")) as mock_du:
                 status = monitor.disk_status((capture, fallback))
             self.assertEqual(mock_du.call_count, 1)
+            assert status is not None
             self.assertEqual(status["state"], "unavailable")
             self.assertEqual(status["path"], str(capture))
             self.assertNotIn("free_gib", status)
