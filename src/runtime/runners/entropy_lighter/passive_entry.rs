@@ -155,29 +155,39 @@ async fn poll_resting_terminal(
     resting_oid: u64,
     before_pos: Decimal,
 ) -> Result<(Decimal, u64)> {
+    tokio::time::sleep(Duration::from_millis(350)).await;
     loop {
-        if let Ok((lookup, open_orders, dex_state)) = tokio::try_join!(
-            handles
-                .hl_info
-                .order_by_client_id(&handles.hl_account, identity.cloid),
-            handles
-                .hl_info
-                .open_orders_for_dex(&handles.hl_account, &handles.cfg.hl_dex),
-            handles
-                .hl_info
-                .account_state_for_dex(&handles.hl_account, &handles.cfg.hl_dex),
-        ) && let Some(confirmed) = verify_hl_resting_cancel_terminal_with_watermark(
-            identity,
-            Some(resting_oid),
-            before_pos,
-            &lookup,
-            &open_orders,
-            &dex_state,
-            &handles.hl_market.asset.name,
-        )? {
-            return Ok((confirmed, dex_state.time));
+        if let Ok(open_orders) = handles
+            .hl_info
+            .open_orders_for_dex(&handles.hl_account, &handles.cfg.hl_dex)
+            .await
+        {
+            let still_open = open_orders
+                .iter()
+                .any(|o| o.cloid.as_deref() == Some(identity.cloid) || o.oid == resting_oid);
+            if !still_open
+                && let Ok((lookup, dex_state)) = tokio::try_join!(
+                    handles
+                        .hl_info
+                        .order_by_client_id(&handles.hl_account, identity.cloid),
+                    handles
+                        .hl_info
+                        .account_state_for_dex(&handles.hl_account, &handles.cfg.hl_dex),
+                )
+                && let Some(confirmed) = verify_hl_resting_cancel_terminal_with_watermark(
+                    identity,
+                    Some(resting_oid),
+                    before_pos,
+                    &lookup,
+                    &open_orders,
+                    &dex_state,
+                    &handles.hl_market.asset.name,
+                )?
+            {
+                return Ok((confirmed, dex_state.time));
+            }
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 

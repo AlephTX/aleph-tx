@@ -4,22 +4,40 @@ use super::live_exec::{
     LiveExecCtx, flat_tol_for_step, flatten_residual_positions_live, sync_portfolio_ledger,
 };
 use super::reconcile::settle_shutdown_reservations_from_evidence_with_px;
-use super::venues::{fetch_live_books_with_lighter_url, parse_hl_market_position};
-use super::{FlattenOutcome, ShmBookFeed, can_write_clean_shutdown};
-use crate::exchange::BatchAction;
-use crate::exchanges::hyperliquid::{
-    CancelByCloidAction, CancelByCloidWire, PerpMarket as HlPerpMarket,
+use super::venues::{
+    LighterAccountsResp, fetch_lighter_book, fetch_lighter_market_detail,
+    fetch_live_books_with_lighter_url, parse_hl_market_position, parse_networks,
+    validate_lighter_core_env_and_l1_isolation,
 };
+use super::{
+    FlattenOutcome, ShmBookFeed, build_http_client, can_write_clean_shutdown, load_config,
+    read_env_map,
+};
+use crate::exchange::{
+    BatchAction, OrderParams as LighterOrderParams, OrderType as LighterOrderType,
+    Side as LighterSide,
+};
+use crate::exchanges::hyperliquid::{
+    CancelAction, CancelByCloidAction, CancelByCloidWire, CancelWire, HyperliquidInfo,
+    HyperliquidSigner, HyperliquidTrading, OrderAction, OrderWire, PerpMarket as HlPerpMarket,
+    PerpOrder, SharedNoncePool, TimeInForce as HlTif,
+};
+use crate::exchanges::lighter::trading::{LighterCredentials, LighterTrading};
 use crate::execution::journal::ExecutionJournalRecord;
 use crate::execution::types::JournalNs;
 use crate::order_budget::SharedPortfolioGrossLedger;
-use crate::strategy::sequential_basis::{EntropyLighterConfig, SequentialLeg};
-use aleph_domain::Clock;
-use anyhow::Result;
+use crate::runtime::live_dispatch::{
+    decimal_to_price_ticks, decimal_to_size_lots, price_ticks_to_decimal, size_lots_to_decimal,
+};
+use crate::strategy::sequential_basis::{
+    EntropyLighterConfig, SequentialLeg, SequentialLegConstraints,
+};
+use aleph_domain::{Clock, SystemClock};
+use anyhow::{Context, Result};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn owned_hl_order(ctx: &LiveExecCtx<'_>, coin: &str, cloid: Option<&str>) -> bool {
     coin == ctx.handles.hl_market.asset.name
@@ -549,4 +567,218 @@ pub(crate) async fn finalize_live_shutdown(
             Err(err)
         }
     }
+}
+
+/// Cancels open orders and flattens any residual paired/unpaired position on `cfg.hl_coin` and
+/// `cfg.lighter_market_id` via reduce-only IOCs, printing a redacted JSON summary.
+pub async fn run_flatten_once(
+    config_path: &Path,
+    env_path: &Path,
+    clock: &SystemClock,
+) -> Result<()> {
+    let cfg = load_config(config_path)?;
+    let env_map = read_env_map(env_path)?;
+    let hl_master = env_map
+        .get("HYPERLIQUID_ACCOUNT_ADDRESS")
+        .filter(|s| !s.is_empty())
+        .context("missing HYPERLIQUID_ACCOUNT_ADDRESS")?
+        .clone();
+    let hl_vault = env_map
+        .get("HYPERLIQUID_VAULT_ADDRESS")
+        .filter(|s| !s.trim().is_empty())
+        .cloned();
+    let hl_account = hl_vault.clone().unwrap_or_else(|| hl_master.clone());
+    let hl_key_hex = env_map
+        .get("HYPERLIQUID_AGENT_PRIVATE_KEY")
+        .filter(|s| !s.is_empty())
+        .context("missing HYPERLIQUID_AGENT_PRIVATE_KEY")?;
+    let hl_signer = HyperliquidSigner::from_private_key(hl_key_hex)
+        .map_err(|_| anyhow::anyhow!("invalid HYPERLIQUID_AGENT_PRIVATE_KEY"))?;
+    let (lighter_creds, _) =
+        validate_lighter_core_env_and_l1_isolation(&cfg, &env_map, &hl_account)?;
+    let (hl_net, lighter_domain) = parse_networks(&cfg.network)?;
+
+    let hl_info = HyperliquidInfo::new(hl_net)?;
+    hl_info.validate_agent(&hl_signer, &hl_master).await?;
+    let http = build_http_client()?;
+    let lt_creds_live = LighterCredentials::from_env(|k| env_map.get(k).cloned())?;
+    let mut lt_client =
+        LighterTrading::with_credentials(cfg.lighter_market_id, lt_creds_live).await?;
+    lt_client.validate_symbol(&cfg.lighter_symbol)?;
+    let lighter_tracker = std::sync::Arc::new(crate::order_tracker::OrderTracker::new());
+
+    let (hl_markets, lighter_detail, hl_open, dex_state, lt_acct_resp, lt_open) = tokio::try_join!(
+        hl_info.perpetual_markets(Some(&cfg.hl_dex)),
+        fetch_lighter_market_detail(&http, lighter_domain.rest_url(), cfg.lighter_market_id),
+        hl_info.open_orders_for_dex(&hl_account, &cfg.hl_dex),
+        hl_info.account_state_for_dex(&hl_account, &cfg.hl_dex),
+        async {
+            let url = format!(
+                "{}/api/v1/account?by=index&value={}",
+                lighter_domain.rest_url(),
+                lighter_creds.account_index()
+            );
+            let resp: LighterAccountsResp = http
+                .get(url)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            Ok::<_, anyhow::Error>(resp)
+        },
+        lt_client.get_active_orders(),
+    )?;
+    anyhow::ensure!(
+        lighter_detail
+            .symbol
+            .eq_ignore_ascii_case(&cfg.lighter_symbol),
+        "Lighter Core market {} symbol mismatch",
+        cfg.lighter_market_id
+    );
+    let hl_market = hl_markets
+        .into_iter()
+        .find(|m| m.asset.name == cfg.hl_coin)
+        .with_context(|| format!("unknown Entropy market {}", cfg.hl_coin))?;
+    let constraints = SequentialLegConstraints::from_markets(
+        &hl_market.asset,
+        lighter_detail.size_decimals,
+        lighter_detail.price_decimals,
+    )?;
+
+    let before_inv_hl = parse_hl_market_position(&dex_state, &cfg.hl_coin)?;
+    let lt_acct = lt_acct_resp
+        .accounts
+        .into_iter()
+        .find(|a| a.index == lighter_creds.account_index())
+        .context("Lighter Core account missing from /api/v1/account")?;
+    let before_inv_lt: Decimal = lt_acct
+        .positions
+        .iter()
+        .find(|p| p.market_id == cfg.lighter_market_id)
+        .map(|p| -> Result<Decimal> { Ok(p.position.parse::<Decimal>()? * Decimal::from(p.sign)) })
+        .transpose()?
+        .unwrap_or(Decimal::ZERO);
+    lighter_tracker.force_sync_position(before_inv_lt.to_f64().unwrap_or(0.0));
+    lt_client.set_order_tracker(lighter_tracker);
+
+    let hl_trading = HyperliquidTrading::with_shared_nonce(
+        hl_info.clone(),
+        hl_signer,
+        hl_vault,
+        SharedNoncePool::default(),
+    )?;
+    let hl_cancels: Vec<_> = hl_open
+        .iter()
+        .filter(|o| o.coin == cfg.hl_coin)
+        .map(|o| CancelWire {
+            a: hl_market.asset_id,
+            o: o.oid,
+        })
+        .collect();
+    for chunk in hl_cancels.chunks(100) {
+        let _ = hl_trading
+            .cancel_orders(&CancelAction::new(chunk.to_vec())?)
+            .await?;
+    }
+    let lt_cancels: Vec<_> = lt_open
+        .iter()
+        .map(|o| BatchAction::Cancel(o.order_index))
+        .collect();
+    for chunk in lt_cancels.chunks(50) {
+        let _ = lt_client.execute_batch(chunk.to_vec()).await?;
+    }
+
+    let e_tol = flat_tol_for_step(constraints.entropy_step_size());
+    let l_tol = flat_tol_for_step(constraints.lighter_step_size());
+    let slip = Decimal::from_f64_retain(cfg.orphan_unwind.flatten_slippage_bps / 10_000.0)
+        .unwrap_or(Decimal::new(15, 4));
+    if before_inv_hl.abs() > e_tol {
+        let book = hl_info.l2_book(&cfg.hl_coin).await?;
+        let is_buy = before_inv_hl < Decimal::ZERO;
+        let raw_px = if is_buy {
+            book.bbo.ask * (Decimal::ONE + slip)
+        } else {
+            book.bbo.bid * (Decimal::ONE - slip)
+        };
+        let cid = crate::execution::types::HyperliquidCloid::format(9999, clock.now_unix_ms())
+            .to_string();
+        let ord = hl_market.asset.normalize_order(PerpOrder {
+            is_buy,
+            limit_price: raw_px,
+            size: before_inv_hl.abs(),
+            reduce_only: true,
+            time_in_force: HlTif::Ioc,
+            client_order_id: Some(cid),
+        })?;
+        let wire = OrderWire::new(hl_market.asset_id, &hl_market.asset, &ord)?;
+        let _ = hl_trading
+            .submit_orders(&OrderAction::new(vec![wire])?)
+            .await?;
+    }
+    if before_inv_lt.abs() > l_tol {
+        let lb = fetch_lighter_book(
+            &http,
+            lighter_domain.rest_url(),
+            cfg.lighter_market_id,
+            clock,
+        )
+        .await?;
+        let is_buy = before_inv_lt < Decimal::ZERO;
+        let raw_px = if is_buy {
+            lb.ask_px * (Decimal::ONE + slip)
+        } else {
+            lb.bid_px * (Decimal::ONE - slip)
+        };
+        let px_ticks = decimal_to_price_ticks(raw_px, constraints.lighter_tick_size(), !is_buy)?;
+        let lots = decimal_to_size_lots(before_inv_lt.abs(), constraints.lighter_step_size())?;
+        let norm_px = price_ticks_to_decimal(px_ticks, constraints.lighter_tick_size())?;
+        let norm_qty = size_lots_to_decimal(lots, constraints.lighter_step_size())?;
+        let _ = lt_client
+            .place_order(LighterOrderParams {
+                side: if is_buy {
+                    LighterSide::Buy
+                } else {
+                    LighterSide::Sell
+                },
+                size: norm_qty.to_f64().context("Lighter qty overflow")?,
+                price: norm_px.to_f64().context("Lighter price overflow")?,
+                order_type: LighterOrderType::Ioc,
+                reduce_only: true,
+            })
+            .await?;
+    }
+
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let (after_dex, after_hl_open, after_lt_pos, after_lt_open) = tokio::try_join!(
+        hl_info.account_state_for_dex(&hl_account, &cfg.hl_dex),
+        hl_info.open_orders_for_dex(&hl_account, &cfg.hl_dex),
+        lt_client.position_evidence(),
+        lt_client.get_active_orders(),
+    )?;
+    let after_inv_hl = parse_hl_market_position(&after_dex, &cfg.hl_coin)?;
+    let after_inv_lt = after_lt_pos.position;
+    let hl_open_orders = after_hl_open
+        .iter()
+        .filter(|o| o.coin == cfg.hl_coin)
+        .count();
+    let lt_open_orders = after_lt_open.len();
+    let flat_verified = after_inv_hl.abs() <= e_tol
+        && after_inv_lt.abs() <= l_tol
+        && hl_open_orders == 0
+        && lt_open_orders == 0;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "before_inv_hl": before_inv_hl.to_string(),
+            "before_inv_lt": before_inv_lt.to_string(),
+            "after_inv_hl": after_inv_hl.to_string(),
+            "after_inv_lt": after_inv_lt.to_string(),
+            "hl_open_orders": hl_open_orders,
+            "lt_open_orders": lt_open_orders,
+            "flat_verified": flat_verified,
+        }))?
+    );
+    anyhow::ensure!(flat_verified, "venues not yet flat after --flatten-once");
+    Ok(())
 }

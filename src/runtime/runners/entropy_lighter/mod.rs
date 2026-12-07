@@ -48,6 +48,7 @@ pub use preflight::{
     run_canary_preflight, run_check, validate_canary_live,
 };
 pub use shadow::{ShadowRunner, run_shadow};
+pub use shutdown::run_flatten_once;
 
 const CRED_KEYS: &[&str] = &[
     "HYPERLIQUID_ACCOUNT_ADDRESS",
@@ -85,10 +86,14 @@ pub enum Command {
         config: PathBuf,
         env_path: PathBuf,
     },
+    FlattenOnce {
+        config: PathBuf,
+        env_path: PathBuf,
+    },
 }
 
 pub fn parse_command(args: &[String]) -> Result<Command> {
-    let usage = "Usage: entropy_lighter_basis --check <config.toml> | --shadow <config.toml> [--duration-secs N] [--env <file>] [--telemetry-out <path>] | --canary-preflight <config.toml> --env <file> | --canary <config.toml> --env <file> --confirm-live-canary";
+    let usage = "Usage: entropy_lighter_basis --check <config.toml> | --shadow <config.toml> [--duration-secs N] [--env <file>] [--telemetry-out <path>] | --canary-preflight <config.toml> --env <file> | --canary <config.toml> --env <file> --confirm-live-canary | --flatten-once <config.toml> --env <file> --confirm-live-canary";
     let Some(first) = args.first().map(String::as_str) else {
         bail!("{usage}");
     };
@@ -136,8 +141,9 @@ pub fn parse_command(args: &[String]) -> Result<Command> {
                 telemetry_out,
             })
         }
-        "--canary-preflight" | "--canary" => {
+        "--canary-preflight" | "--canary" | "--flatten-once" => {
             let is_live = first == "--canary";
+            let is_flatten = first == "--flatten-once";
             ensure!(args.len() >= 2, "{usage}");
             let config = PathBuf::from(&args[1]);
             let mut env_path: Option<PathBuf> = None;
@@ -161,6 +167,12 @@ pub fn parse_command(args: &[String]) -> Result<Command> {
                     "--canary requires explicit --confirm-live-canary authorization flag"
                 );
                 Ok(Command::CanaryLive { config, env_path })
+            } else if is_flatten {
+                ensure!(
+                    confirm_live,
+                    "--flatten-once requires explicit --confirm-live-canary authorization flag"
+                );
+                Ok(Command::FlattenOnce { config, env_path })
             } else {
                 Ok(Command::CanaryPreflight { config, env_path })
             }
@@ -302,5 +314,31 @@ pub async fn run_cli(args: &[String]) -> Result<()> {
         Command::CanaryLive { config, env_path } => {
             run_canary_live(&config, &env_path, &clock).await
         }
+        Command::FlattenOnce { config, env_path } => {
+            run_flatten_once(&config, &env_path, &clock).await
+        }
+    }
+}
+
+#[cfg(test)]
+mod flatten_cli_tests {
+    use super::*;
+
+    #[test]
+    fn flatten_once_requires_confirm_live_canary() {
+        let missing = ["--flatten-once", "c.toml", "--env", ".env"].map(str::to_owned);
+        assert!(parse_command(&missing).is_err());
+        let ok = [
+            "--flatten-once",
+            "c.toml",
+            "--env",
+            ".env",
+            "--confirm-live-canary",
+        ]
+        .map(str::to_owned);
+        assert!(matches!(
+            parse_command(&ok).unwrap(),
+            Command::FlattenOnce { .. }
+        ));
     }
 }

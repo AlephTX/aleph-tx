@@ -22,8 +22,9 @@ use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 
-const RECONCILE_MAX_ATTEMPTS: usize = 6;
+const RECONCILE_MAX_ATTEMPTS: usize = 12;
 const RECONCILE_BASE_MS: u64 = 100;
+const RECONCILE_MAX_BACKOFF_MS: u64 = 1_000;
 
 #[derive(Debug, Clone)]
 pub(crate) struct TrackedOrderMeta {
@@ -122,6 +123,31 @@ pub(crate) fn verify_hl_resting_cancel_terminal_with_watermark(
     )
 }
 
+fn hl_reconcile_pending_reason(
+    identity: &crate::live_hedge::IocIdentity<'_>,
+    resting_oid: Option<u64>,
+    lookup: &hyperliquid::OrderLookup,
+    open_orders: &[hyperliquid::OpenOrder],
+    dex_state: &hyperliquid::AccountState,
+) -> (&'static str, Option<u64>) {
+    if open_orders.iter().any(|o| {
+        o.cloid.as_deref() == Some(identity.cloid) || resting_oid.is_some_and(|oid| o.oid == oid)
+    }) {
+        return ("still_in_open_orders", None);
+    }
+    let located = match lookup {
+        hyperliquid::OrderLookup::Found(loc) => loc,
+        hyperliquid::OrderLookup::Unknown => return ("lookup_unknown", None),
+    };
+    if located.status == "open" {
+        return ("lookup_open", Some(located.status_timestamp));
+    }
+    if dex_state.time < located.status_timestamp {
+        return ("account_time_behind", Some(located.status_timestamp));
+    }
+    ("fill_delta_mismatch", Some(located.status_timestamp))
+}
+
 pub(crate) async fn reconcile_hl_resting_cancel_with_watermark(
     handles: &LiveHandles,
     identity: &crate::live_hedge::IocIdentity<'_>,
@@ -131,6 +157,7 @@ pub(crate) async fn reconcile_hl_resting_cancel_with_watermark(
 ) -> Result<(Decimal, u64)> {
     let cancel_err = cancel_res.err().map(|e| format!("{e:#}"));
     let client_id = identity.cloid;
+    let mut last_pending: Option<(&'static str, u64, Option<u64>)> = None;
     for attempt in 0..RECONCILE_MAX_ATTEMPTS {
         let round = tokio::try_join!(
             handles
@@ -156,6 +183,27 @@ pub(crate) async fn reconcile_hl_resting_cancel_with_watermark(
                 )? {
                     return Ok((confirmed, dex_state.time));
                 }
+                let (pending_reason, status_ts) = hl_reconcile_pending_reason(
+                    identity,
+                    Some(resting_oid),
+                    &lookup,
+                    &open_orders,
+                    &dex_state,
+                );
+                last_pending = Some((pending_reason, dex_state.time, status_ts));
+                if attempt >= 2 {
+                    tracing::warn!(
+                        client_id,
+                        resting_oid,
+                        attempt = attempt + 1,
+                        max_attempts = RECONCILE_MAX_ATTEMPTS,
+                        pending_reason,
+                        dex_time = dex_state.time,
+                        status_timestamp = ?status_ts,
+                        open_orders_len = open_orders.len(),
+                        "HL resting cancel reconciliation still pending"
+                    );
+                }
             }
             Err(err) if attempt + 1 >= RECONCILE_MAX_ATTEMPTS => {
                 return match cancel_err {
@@ -167,14 +215,34 @@ pub(crate) async fn reconcile_hl_resting_cancel_with_watermark(
                     )),
                 };
             }
-            Err(_) => {}
+            Err(err) => {
+                if attempt >= 2 {
+                    tracing::warn!(
+                        error = %err,
+                        client_id,
+                        resting_oid,
+                        attempt = attempt + 1,
+                        max_attempts = RECONCILE_MAX_ATTEMPTS,
+                        "HL resting cancel reconciliation round errored"
+                    );
+                }
+            }
         }
         if attempt + 1 < RECONCILE_MAX_ATTEMPTS {
             let shift = u32::try_from(attempt.min(5)).unwrap_or(5);
-            let delay_ms = RECONCILE_BASE_MS.saturating_mul(1_u64 << shift);
+            let delay_ms = RECONCILE_BASE_MS
+                .saturating_mul(1_u64 << shift)
+                .min(RECONCILE_MAX_BACKOFF_MS);
             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
         }
     }
+    tracing::error!(
+        client_id,
+        resting_oid,
+        ?last_pending,
+        cancel_err = ?cancel_err,
+        "HL resting cancel reconciliation exhausted"
+    );
     match cancel_err {
         Some(err) => bail!(
             "HL resting cancel failed ({err}) and watermark reconciliation did not confirm terminal fill for {client_id} (oid={resting_oid})"

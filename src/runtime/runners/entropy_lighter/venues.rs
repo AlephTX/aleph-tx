@@ -10,6 +10,7 @@ use crate::strategy::sequential_basis::{EntropyLighterConfig, SequentialLegConst
 use aleph_domain::Clock;
 use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -95,6 +96,7 @@ pub(crate) struct L1IsolationCheck {
 pub(crate) struct LiveHandles {
     pub(crate) cfg: EntropyLighterConfig,
     pub(crate) hl_account: String,
+    pub(crate) hl_user_abstraction: Option<String>,
     pub(crate) hl_initial_time_ms: u64,
     pub(crate) hl_info: HyperliquidInfo,
     pub(crate) hl_trading: HyperliquidTrading,
@@ -424,4 +426,81 @@ pub(crate) async fn fetch_live_books<C: Clock>(
         clock,
     )
     .await
+}
+
+pub(crate) struct LiveRefreshSnapshot {
+    pub(crate) dex_state: hyperliquid::AccountState,
+    pub(crate) hl_equity_usd: f64,
+    pub(crate) lt_pos: crate::exchanges::lighter::trading::PositionEvidence,
+    pub(crate) lt_equity_usd: f64,
+}
+
+pub(crate) async fn fetch_live_refresh_snapshot(
+    handles: &LiveHandles,
+    lighter_trading: &LighterTrading,
+) -> Result<LiveRefreshSnapshot> {
+    let cfg = &handles.cfg;
+    let lt_acct_url = format!(
+        "{}/api/v1/account?by=index&value={}",
+        handles.lighter_domain.rest_url(),
+        handles.lighter_creds.account_index()
+    );
+    let is_unified = matches!(
+        handles.hl_user_abstraction.as_deref(),
+        Some("unifiedAccount" | "portfolioMargin")
+    );
+    let lt_acct_fut = async {
+        let resp: LighterAccountsResp = handles
+            .http
+            .get(&lt_acct_url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok::<_, anyhow::Error>(resp)
+    };
+    let (dex_state, hl_eq_dec, lt_pos, lt_acct) = if is_unified {
+        let (dex_st, spot_st, lt_pos, lt_acct) = tokio::try_join!(
+            handles
+                .hl_info
+                .account_state_for_dex(&handles.hl_account, &cfg.hl_dex),
+            handles
+                .hl_info
+                .spot_clearinghouse_state(&handles.hl_account),
+            lighter_trading.position_evidence(),
+            lt_acct_fut,
+        )?;
+        let eq = hyperliquid::aggregate_multi_dex_equity_with_unified_spot(
+            &dex_st,
+            &[(&cfg.hl_dex, &dex_st)],
+            Some(&spot_st),
+            handles.hl_user_abstraction.as_deref(),
+        )?;
+        (dex_st, eq, lt_pos, lt_acct)
+    } else {
+        let (core_st, dex_st, lt_pos, lt_acct) = tokio::try_join!(
+            handles.hl_info.account_state(&handles.hl_account),
+            handles
+                .hl_info
+                .account_state_for_dex(&handles.hl_account, &cfg.hl_dex),
+            lighter_trading.position_evidence(),
+            lt_acct_fut,
+        )?;
+        let eq = hyperliquid::aggregate_multi_dex_equity(&core_st, &[(&cfg.hl_dex, &dex_st)])?;
+        (dex_st, eq, lt_pos, lt_acct)
+    };
+    let lt_equity_usd = lt_acct
+        .accounts
+        .into_iter()
+        .find(|a| a.index == handles.lighter_creds.account_index())
+        .map(|a| parse_lighter_equity(&a))
+        .transpose()?
+        .unwrap_or(0.0);
+    Ok(LiveRefreshSnapshot {
+        dex_state,
+        hl_equity_usd: hl_eq_dec.to_f64().unwrap_or(0.0),
+        lt_pos,
+        lt_equity_usd,
+    })
 }

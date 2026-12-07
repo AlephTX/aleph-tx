@@ -14,7 +14,8 @@ pub mod ws_codec;
 pub use client::{
     AccountState, AssetPosition, HyperliquidInfo, HyperliquidTrading, LocatedOrder, MarginSummary,
     OpenOrder, OrderLookup, Position, SharedNoncePool, SpotBalance, SpotClearinghouseState,
-    UserFill, aggregate_multi_dex_equity, aggregate_multi_dex_margin_used,
+    UserFill, aggregate_multi_dex_equity, aggregate_multi_dex_equity_with_unified_spot,
+    aggregate_multi_dex_margin_used,
 };
 pub use model::*;
 pub use private_ws::{

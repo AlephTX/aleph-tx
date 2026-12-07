@@ -356,6 +356,29 @@ pub fn aggregate_multi_dex_equity(
     aggregate_multi_dex_summary_field(core_state, dex_states, |m| &m.account_value)
 }
 
+/// Aggregates Core + HIP-3 perp equity, or Spot stablecoin equity for unified HL accounts
+/// (`unifiedAccount` / `portfolioMargin`) where perp `accountValue` reflects margin/uPnL subsets
+/// and Spot stablecoin `total` already represents real-time mark-to-market equity.
+pub fn aggregate_multi_dex_equity_with_unified_spot(
+    core_state: &AccountState,
+    dex_states: &[(&str, &AccountState)],
+    spot_state: Option<&SpotClearinghouseState>,
+    user_abstraction: Option<&str>,
+) -> Result<Decimal> {
+    if matches!(user_abstraction, Some("unifiedAccount" | "portfolioMargin")) {
+        let spot = spot_state
+            .context("spotClearinghouseState is required for unified Hyperliquid equity")?;
+        let mut spot_total = Decimal::ZERO;
+        for bal in &spot.balances {
+            if matches!(bal.coin.as_str(), "USDC" | "USDH" | "USDT0") {
+                spot_total += bal.total.parse::<Decimal>()?;
+            }
+        }
+        return Ok(spot_total);
+    }
+    aggregate_multi_dex_equity(core_state, dex_states)
+}
+
 /// Deduplicates Core margin usage when aggregating isolated HIP-3 DEX states.
 pub fn aggregate_multi_dex_margin_used(
     core_state: &AccountState,

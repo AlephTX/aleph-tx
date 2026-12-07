@@ -6,7 +6,7 @@ use super::venues::{
 use super::{ShmBookFeed, build_http_client, load_config, read_env_map};
 use crate::exchanges::hyperliquid::{
     HyperliquidInfo, HyperliquidSigner, HyperliquidTrading, SharedNoncePool,
-    aggregate_multi_dex_equity,
+    aggregate_multi_dex_equity_with_unified_spot,
 };
 use crate::exchanges::lighter::trading::{LighterCredentials, LighterTrading};
 use crate::execution::journal::ExecutionJournal;
@@ -359,7 +359,32 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
     };
     report.push("feeds", true, format!("shm_verified={shm_verified}"));
 
-    let hl_equity = aggregate_multi_dex_equity(&core_state, &[(&cfg.hl_dex, &dex_state)])?;
+    let hl_user_abstraction = match hl_info.user_abstraction(&hl_account).await {
+        Ok(v) => Some(v),
+        Err(err) => {
+            tracing::warn!(error = %err, "userAbstraction query failed; assuming non-unified HL equity");
+            None
+        }
+    };
+    let hl_spot_state = if matches!(
+        hl_user_abstraction.as_deref(),
+        Some("unifiedAccount" | "portfolioMargin")
+    ) {
+        Some(
+            hl_info
+                .spot_clearinghouse_state(&hl_account)
+                .await
+                .context("Hyperliquid unifiedAccount spotClearinghouseState preflight failed")?,
+        )
+    } else {
+        None
+    };
+    let hl_equity = aggregate_multi_dex_equity_with_unified_spot(
+        &core_state,
+        &[(&cfg.hl_dex, &dex_state)],
+        hl_spot_state.as_ref(),
+        hl_user_abstraction.as_deref(),
+    )?;
     let hl_equity_usd = hl_equity
         .to_f64()
         .filter(|v| v.is_finite() && *v > 0.0)
@@ -393,6 +418,7 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
         LiveHandles {
             cfg: cfg.clone(),
             hl_account,
+            hl_user_abstraction,
             hl_initial_time_ms: dex_state.time,
             hl_info,
             hl_trading,
@@ -431,6 +457,7 @@ pub async fn run_canary_preflight<C: Clock>(
             "report": report.summary_line(),
             "journal_clean": true,
             "network": cfg.network,
+            "user_abstraction": handles.hl_user_abstraction,
             "dry_run": cfg.dry_run,
             "live_enabled": cfg.live_enabled,
             "session_bands_wired": quiet_defects.session_bands_wired,

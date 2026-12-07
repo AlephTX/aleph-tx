@@ -7,14 +7,13 @@ use super::passive_entry::PassiveEntryMonitor;
 use super::preflight::run_preflight_checks;
 use super::shutdown::{LiveLoopExit, finalize_live_shutdown};
 use super::venues::{
-    LighterAccountsResp, build_live_funding_clock, fetch_lighter_hourly_funding_bps,
-    fetch_live_books, parse_hl_market_position, parse_lighter_equity,
+    build_live_funding_clock, fetch_lighter_hourly_funding_bps, fetch_live_books,
+    fetch_live_refresh_snapshot, parse_hl_market_position,
 };
 use super::{ShmBookFeed, append_is_record, check_kill_switch, load_config};
 use crate::daily_loss::{DailyLossGuard, utc_day_now};
-use crate::exchanges::hyperliquid::aggregate_multi_dex_equity;
 use crate::execution::journal::ExecutionJournal;
-use crate::order_budget::SharedPortfolioGrossLedger;
+use crate::order_budget::{SharedPortfolioGrossLedger, looks_like_rate_limit_error};
 use crate::runtime::app_harness::{
     ProcessLockGuard, ShutdownLatch, lock_current_memory, pin_current_thread_core,
 };
@@ -37,6 +36,11 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+
+const MARKET_META_REFRESH_NS: u64 = 30_000_000_000;
+const FUNDING_REFRESH_NS: u64 = 60_000_000_000;
+const REFRESH_ERR_BACKOFF_NS: u64 = 5_000_000_000;
+const MAX_CONSECUTIVE_REFRESH_ERRORS: u32 = 10;
 
 struct NoopLiveGatewayBackend {
     venue_id: VenueId,
@@ -147,10 +151,16 @@ pub async fn run_canary_live(
 
     let mut shm_feed = ShmBookFeed::open_required(&cfg)?;
     let started_mono_ns = clock.now_monotonic_ns().0;
-    let mut last_refresh_mono_ns = started_mono_ns;
     let refresh_interval_ns =
         u64::try_from(Duration::from_millis(cfg.account_refresh_interval_ms).as_nanos())
             .unwrap_or(u64::MAX);
+    let mut next_refresh_mono_ns = started_mono_ns.saturating_add(refresh_interval_ns);
+    let mut last_market_meta_mono_ns = started_mono_ns;
+    let mut last_funding_fetch_mono_ns = started_mono_ns;
+    let mut consecutive_refresh_errors: u32 = 0;
+    let mut last_hl_eq = handles.hl_equity_usd;
+    let mut last_lt_eq = handles.lighter_equity_usd;
+    let mut last_heartbeat_mono_ns: Option<u64> = None;
     let mut cached_hl_market = handles.hl_market.clone();
     let mut cached_lt_funding_bps: Option<f64> = fetch_lighter_hourly_funding_bps(
         &handles.http,
@@ -207,115 +217,136 @@ pub async fn run_canary_live(
             }
 
             let now_mono_ns = clock.now_monotonic_ns().0;
-            if now_mono_ns.saturating_sub(last_refresh_mono_ns) >= refresh_interval_ns {
-                let (hl_mkts, core_st, dex_st, lt_pos) = tokio::try_join!(
-                    exec_ctx
+            if now_mono_ns >= next_refresh_mono_ns {
+                if now_mono_ns.saturating_sub(last_market_meta_mono_ns) >= MARKET_META_REFRESH_NS {
+                    last_market_meta_mono_ns = now_mono_ns;
+                    match exec_ctx
                         .handles
                         .hl_info
-                        .perpetual_markets(Some(&cfg.hl_dex)),
-                    exec_ctx
-                        .handles
-                        .hl_info
-                        .account_state(&exec_ctx.handles.hl_account),
-                    exec_ctx
-                        .handles
-                        .hl_info
-                        .account_state_for_dex(&exec_ctx.handles.hl_account, &cfg.hl_dex),
-                    exec_ctx.lighter_trading.position_evidence(),
-                )?;
-                let maybe_mkt = hl_mkts.into_iter().find(|m| m.asset.name == cfg.hl_coin);
-                if let Some(ref m) = maybe_mkt {
-                    cached_hl_market = m.clone();
-                }
-                exec_ctx
-                    .engine
-                    .update_entropy_market_policy(maybe_mkt.as_ref());
-
-                let inv_e = parse_hl_market_position(&dex_st, &cfg.hl_coin)?;
-                let inv_l = lt_pos.position;
-                match exec_ctx.watermark_guard.accept_refresh_with_positions(
-                    dex_st.time,
-                    Some(inv_e),
-                    lt_pos.transaction_time,
-                    !exec_ctx.active_reservations.is_empty(),
-                ) {
-                    super::reconcile_watermark::RefreshDecision::Accept { .. } => {
-                        let e_tol = flat_tol_for_step(exec_ctx.handles.constraints.entropy_step_size());
-                        let l_tol = flat_tol_for_step(exec_ctx.handles.constraints.lighter_step_size());
-                        anyhow::ensure!(exec_ctx.owned.matches_account(inv_e, inv_l, e_tol, l_tol),
-                            "venue net position differs from locally confirmed inventory; halting entries");
-                        exec_ctx.engine.set_entry_admission_enabled(true);
-                        exec_ctx
-                            .handles
-                            .lighter_tracker
-                            .force_sync_position(inv_l.to_f64().unwrap_or(0.0));
-                        // Always pass local monotonic-aligned `now_ms` to BasisCore so server
-                        // clocks (e.g. microsecond Lighter transaction_time) never lock dual_refresh_ok.
-                        exec_ctx
-                            .engine
-                            .reconcile_positions(inv_e, inv_l, now_ms, now_ms, now_ms);
-                        sync_portfolio_ledger(
-                            portfolio_ledger.as_ref(),
-                            exec_ctx.engine,
-                            cached_hl_market.oracle_price.to_f64().unwrap_or(0.0),
-                            now_ms,
-                        );
-                    }
-                    rejected => {
-                        exec_ctx.engine.set_entry_admission_enabled(false);
-                        tracing::warn!(
-                            ?rejected,
-                            hl_time = dex_st.time,
-                            lt_tx_time = ?lt_pos.transaction_time,
-                            active_reservations = exec_ctx.active_reservations.len(),
-                            "skipping stale/unverified periodic position refresh to protect confirmed watermark"
-                        );
-                    }
-                }
-
-                let hl_eq = aggregate_multi_dex_equity(&core_st, &[(&cfg.hl_dex, &dex_st)])?
-                    .to_f64()
-                    .unwrap_or(0.0);
-                let lt_acct_url = format!(
-                    "{}/api/v1/account?by=index&value={}",
-                    exec_ctx.handles.lighter_domain.rest_url(),
-                    exec_ctx.handles.lighter_creds.account_index()
-                );
-                let lt_acct: LighterAccountsResp = exec_ctx
-                    .handles
-                    .http
-                    .get(lt_acct_url)
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json()
-                    .await?;
-                let lt_eq = lt_acct
-                    .accounts
-                    .into_iter()
-                    .find(|a| a.index == exec_ctx.handles.lighter_creds.account_index())
-                    .map(|a| parse_lighter_equity(&a))
-                    .transpose()?
-                    .unwrap_or(0.0);
-                daily_loss.check(hl_eq + lt_eq, utc_day_now())?;
-                match fetch_lighter_hourly_funding_bps(
-                    &exec_ctx.handles.http,
-                    exec_ctx.handles.lighter_domain.rest_url(),
-                    cfg.lighter_market_id,
-                )
-                .await
-                {
-                    Ok(Some(rate_bps)) => {
-                        cached_lt_funding_bps = Some(rate_bps);
-                        last_lt_funding_ok_ms = now_ms;
-                    }
-                    Ok(None) | Err(_) => {
-                        if now_ms.saturating_sub(last_lt_funding_ok_ms) > max_funding_stale_ms {
-                            cached_lt_funding_bps = None;
+                        .perpetual_markets(Some(&cfg.hl_dex))
+                        .await
+                    {
+                        Ok(hl_mkts) => {
+                            let maybe_mkt = hl_mkts.into_iter().find(|m| m.asset.name == cfg.hl_coin);
+                            if let Some(ref m) = maybe_mkt {
+                                cached_hl_market = m.clone();
+                            }
+                            exec_ctx
+                                .engine
+                                .update_entropy_market_policy(maybe_mkt.as_ref());
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "periodic HL perpetual_markets refresh failed; keeping cached policy");
                         }
                     }
                 }
-                last_refresh_mono_ns = clock.now_monotonic_ns().0;
+                if now_mono_ns.saturating_sub(last_funding_fetch_mono_ns) >= FUNDING_REFRESH_NS {
+                    last_funding_fetch_mono_ns = now_mono_ns;
+                    match fetch_lighter_hourly_funding_bps(
+                        &exec_ctx.handles.http,
+                        exec_ctx.handles.lighter_domain.rest_url(),
+                        cfg.lighter_market_id,
+                    )
+                    .await
+                    {
+                        Ok(Some(rate_bps)) => {
+                            cached_lt_funding_bps = Some(rate_bps);
+                            last_lt_funding_ok_ms = now_ms;
+                        }
+                        Ok(None) | Err(_) => {
+                            if now_ms.saturating_sub(last_lt_funding_ok_ms) > max_funding_stale_ms {
+                                cached_lt_funding_bps = None;
+                            }
+                        }
+                    }
+                }
+                match fetch_live_refresh_snapshot(exec_ctx.handles, exec_ctx.lighter_trading).await
+                {
+                    Ok(snap) => {
+                        consecutive_refresh_errors = 0;
+                        next_refresh_mono_ns = clock
+                            .now_monotonic_ns()
+                            .0
+                            .saturating_add(refresh_interval_ns);
+                        let inv_e = parse_hl_market_position(&snap.dex_state, &cfg.hl_coin)?;
+                        let inv_l = snap.lt_pos.position;
+                        match exec_ctx.watermark_guard.accept_refresh_with_positions(
+                            snap.dex_state.time,
+                            Some(inv_e),
+                            snap.lt_pos.transaction_time,
+                            !exec_ctx.active_reservations.is_empty(),
+                        ) {
+                            super::reconcile_watermark::RefreshDecision::Accept { .. } => {
+                                let e_tol = flat_tol_for_step(
+                                    exec_ctx.handles.constraints.entropy_step_size(),
+                                );
+                                let l_tol = flat_tol_for_step(
+                                    exec_ctx.handles.constraints.lighter_step_size(),
+                                );
+                                anyhow::ensure!(
+                                    exec_ctx.owned.matches_account(inv_e, inv_l, e_tol, l_tol),
+                                    "venue net position differs from locally confirmed inventory; halting entries"
+                                );
+                                exec_ctx.engine.set_entry_admission_enabled(true);
+                                exec_ctx
+                                    .handles
+                                    .lighter_tracker
+                                    .force_sync_position(inv_l.to_f64().unwrap_or(0.0));
+                                // Always pass local monotonic-aligned `now_ms` so server clocks never lock dual_refresh_ok.
+                                exec_ctx
+                                    .engine
+                                    .reconcile_positions(inv_e, inv_l, now_ms, now_ms, now_ms);
+                                sync_portfolio_ledger(
+                                    portfolio_ledger.as_ref(),
+                                    exec_ctx.engine,
+                                    cached_hl_market.oracle_price.to_f64().unwrap_or(0.0),
+                                    now_ms,
+                                );
+                            }
+                            rejected => {
+                                exec_ctx.engine.set_entry_admission_enabled(false);
+                                tracing::warn!(
+                                    ?rejected,
+                                    hl_time = snap.dex_state.time,
+                                    lt_tx_time = ?snap.lt_pos.transaction_time,
+                                    active_reservations = exec_ctx.active_reservations.len(),
+                                    "skipping stale/unverified periodic position refresh to protect confirmed watermark"
+                                );
+                            }
+                        }
+                        daily_loss.check(
+                            snap.hl_equity_usd + snap.lt_equity_usd,
+                            utc_day_now(),
+                        )?;
+                        last_hl_eq = snap.hl_equity_usd;
+                        last_lt_eq = snap.lt_equity_usd;
+                    }
+                    Err(err) => {
+                        consecutive_refresh_errors += 1;
+                        exec_ctx.engine.set_entry_admission_enabled(false);
+                        let err_msg = format!("{err:#}");
+                        if looks_like_rate_limit_error(&err_msg) {
+                            let _ = exec_ctx.engine.budget_mut().record_rate_limit(
+                                SequentialLeg::Entropy,
+                                now_ms,
+                                None,
+                            );
+                        }
+                        next_refresh_mono_ns = clock
+                            .now_monotonic_ns()
+                            .0
+                            .saturating_add(REFRESH_ERR_BACKOFF_NS);
+                        tracing::warn!(
+                            error = %err,
+                            consecutive_refresh_errors,
+                            "periodic account refresh failed; pausing entries and backing off 5s"
+                        );
+                        anyhow::ensure!(
+                            consecutive_refresh_errors < MAX_CONSECUTIVE_REFRESH_ERRORS,
+                            "periodic account refresh failed {consecutive_refresh_errors} consecutive times: {err:#}"
+                        );
+                    }
+                }
             }
 
             let (e_book, l_book) = fetch_live_books(
@@ -329,6 +360,8 @@ pub async fn run_canary_live(
             let loop_ref_px = ((e_book.bid_px + e_book.ask_px) * Decimal::new(5, 1))
                 .to_f64()
                 .unwrap_or_else(|| cached_hl_market.oracle_price.to_f64().unwrap_or(0.0));
+            let (hb_e_bid, hb_e_ask, hb_l_bid, hb_l_ask) =
+                (e_book.bid_px, e_book.ask_px, l_book.bid_px, l_book.ask_px);
             let eval_now_ms = clock.now_unix_ms();
             let eval_mono_ns = clock.now_monotonic_ns().0.saturating_sub(started_mono_ns);
 
@@ -706,6 +739,26 @@ pub async fn run_canary_live(
 
             for rec in exec_ctx.engine.drain_is_records() {
                 append_is_record(cfg.is_telemetry_path.as_ref(), &rec);
+            }
+
+            let hb_mono_ns = clock.now_monotonic_ns().0;
+            if last_heartbeat_mono_ns
+                .is_none_or(|prev| hb_mono_ns.saturating_sub(prev) >= 60_000_000_000)
+            {
+                last_heartbeat_mono_ns = Some(hb_mono_ns);
+                tracing::info!(
+                    hl_coin = %cfg.hl_coin,
+                    hl_eq = last_hl_eq,
+                    lt_eq = last_lt_eq,
+                    inv_entropy = %exec_ctx.engine.inv_entropy(),
+                    inv_lighter = %exec_ctx.engine.inv_lighter(),
+                    e_bid = %hb_e_bid,
+                    e_ask = %hb_e_ask,
+                    l_bid = %hb_l_bid,
+                    l_ask = %hb_l_ask,
+                    shm_verified = exec_ctx.handles.shm_verified,
+                    "live canary heartbeat"
+                );
             }
 
             tokio::time::sleep(Duration::from_millis(cfg.poll_interval_ms)).await;

@@ -537,6 +537,7 @@ async fn run_shutdown_case(
     let handles = LiveHandles {
         cfg: cfg.clone(),
         hl_account: "0x1111111111111111111111111111111111111111".to_owned(),
+        hl_user_abstraction: None,
         hl_initial_time_ms: 0,
         hl_info,
         hl_trading,

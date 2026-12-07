@@ -339,6 +339,7 @@ async fn resting_alo_fill_reports_its_limit_while_unknown_ioc_price_stays_unveri
     let handles = LiveHandles {
         cfg: cfg.clone(),
         hl_account: "0x1111111111111111111111111111111111111111".to_owned(),
+        hl_user_abstraction: None,
         hl_initial_time_ms: 10_000,
         hl_info: hl_info.clone(),
         hl_trading: HyperliquidTrading::unsigned_for_test(hl_info),

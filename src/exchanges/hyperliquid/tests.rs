@@ -742,3 +742,41 @@ fn spot_state_and_user_fill_deserialize_cleanly() {
     assert!(!fill.crossed);
     assert_eq!(fill.cloid.as_deref(), Some(CLOID));
 }
+
+#[test]
+fn aggregate_multi_dex_equity_with_unified_spot_handles_unified_and_non_unified_accounts() {
+    let mk_state = |val: &str| AccountState {
+        margin_summary: MarginSummary {
+            account_value: val.into(),
+            total_ntl_pos: "0".into(),
+            total_margin_used: "0".into(),
+        },
+        asset_positions: vec![],
+        withdrawable: val.into(),
+        time: 1_795_200_000_000,
+    };
+    let bal = |coin: &str, token, total: &str| SpotBalance {
+        coin: coin.into(),
+        token,
+        total: total.into(),
+        hold: "0.0".into(),
+    };
+    let spot = SpotClearinghouseState {
+        balances: vec![bal("USDC", 0, "91.003849"), bal("PURR", 1, "100.0")],
+    };
+    let (core_zero, xyz_subset) = (mk_state("0.0"), mk_state("2.45328"));
+    let calc = |xyz: &AccountState, mode: Option<&str>| {
+        aggregate_multi_dex_equity_with_unified_spot(&core_zero, &[("xyz", xyz)], Some(&spot), mode)
+            .unwrap()
+    };
+    assert_eq!(
+        calc(&xyz_subset, Some("unifiedAccount")),
+        decimal("91.003849")
+    );
+    assert_eq!(
+        calc(&xyz_subset, Some("portfolioMargin")),
+        decimal("91.003849")
+    );
+    assert_eq!(calc(&xyz_subset, Some("default")), decimal("2.45328"));
+    assert_eq!(calc(&xyz_subset, None), decimal("2.45328"));
+}
