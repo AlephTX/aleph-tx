@@ -30,6 +30,8 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
+import tempfile
 import time
 from collections import deque
 from datetime import datetime, timezone
@@ -56,6 +58,81 @@ FORBIDDEN_PRIVATE_DEST_PATTERNS = re.compile(
 TOKYO_DRIVE_HANDOFF_CAPTURE = re.compile(
     r"tokyo-(crypto|rwa|bulk)-[0-9]{8}T[0-9]{6}Z-w([0-9]+)\.ndjson\.gz"
 )
+# Both rclone retry layers can reopen the entire file. The systemd timer owns
+# a new attempt after this invocation reports the failure.
+DRIVE_HANDOFF_RCLONE_FLAGS = (
+    "--retries", "1", "--low-level-retries", "1", "--tpslimit", "2", "--tpslimit-burst", "1",
+)
+DRIVE_RATE_LIMIT = re.compile(r"\b(?:user[ _-]?)?rate[ _-]?limit[ _-]?exceeded\b|"
+                              r"\b(?:HTTP(?: status)?|Error)\s+429\b|\b429 Too Many Requests\b", re.I)
+DRIVE_BACKOFF_BASE_SECONDS = 900
+DRIVE_BACKOFF_MAX_STEPS = 4
+
+
+class DriveHandoffError(RuntimeError):
+    """Carry a fixed error category without retaining remote stderr in diagnostics."""
+
+    def __init__(self, operation: str, artifact: str, reason: str) -> None:
+        super().__init__(reason)
+        self.operation = operation
+        self.artifact = artifact
+        self.reason = reason
+
+
+def _drive_rclone_runner(runner: Callable) -> Callable:
+    def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
+        index = cmd.index("rclone") + 1
+        operation = cmd[index]
+        limited = [*cmd[:index + 1], *DRIVE_HANDOFF_RCLONE_FLAGS, *cmd[index + 1:]]
+        try:
+            return runner(limited, **kwargs)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            if cmd[-1].endswith(".drive-ready.json"):
+                artifact = "ready_marker"
+            elif cmd[-1].endswith(".bronze_manifest.json"):
+                artifact = "manifest"
+            else:
+                artifact = "archive"
+            diagnostic = error.stderr or ""
+            if isinstance(diagnostic, bytes):
+                diagnostic = diagnostic.decode(errors="replace")
+            if DRIVE_RATE_LIMIT.search(diagnostic):
+                reason = "rate_limit"
+            elif re.search(r"\b(?:storageQuotaExceeded|dailyLimitExceeded)\b", diagnostic, re.I):
+                reason = "quota_exhausted"
+            elif re.search(r"\b(?:invalid_grant|unauthorized_client|invalidCredentials)\b", diagnostic, re.I):
+                reason = "authorization"
+            elif isinstance(error, subprocess.TimeoutExpired):
+                reason = "timeout"
+            else:
+                reason = "command_failed"
+            raise DriveHandoffError(operation, artifact, reason) from None
+
+    return run
+
+
+def _read_drive_backoff(path: Path, destination: str) -> tuple[int, int]:
+    try:
+        state = json.loads(reject_unsafe_path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return 0, 0
+    if (not isinstance(state, dict) or type(state.get("consecutive")) is not int
+            or type(state.get("until")) is not int or not 1 <= state["consecutive"] <= DRIVE_BACKOFF_MAX_STEPS
+            or state["until"] <= 0):
+        raise ValueError("invalid Drive backoff checkpoint")
+    return (state["consecutive"], state["until"]) if state.get("destination") == destination else (0, 0)
+
+
+def _write_drive_backoff(path: Path, destination: str, consecutive: int, until: int) -> None:
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            json.dump({"destination": destination, "consecutive": consecutive, "until": until}, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def build_idle_command(
@@ -239,6 +316,8 @@ def _ship_drive_handoff(
     runner: Callable[..., subprocess.CompletedProcess],
 ) -> None:
     """Publish a consumer-visible receipt before making the local file evictable."""
+    runner = _drive_rclone_runner(runner)
+
     def copy(local: Path, remote_name: str) -> None:
         cmd = build_idle_command(
             ["rclone", "copyto", "--immutable", "--checksum", "--bwlimit", bwlimit,
@@ -324,6 +403,8 @@ def ship_public_bronze(
     upload_failures: set[Path] = set()
     eviction_failures: set[Path] = set()
     eviction_candidates: set[Path] = set()
+    drive_deferred = 0
+    drive_rate_limits = 0
 
     min_free_bytes = (
         int(evict_below_free_gib * (1 << 30))
@@ -361,6 +442,9 @@ def ship_public_bronze(
 
     with (resolved_root / ".flywheel_public.lock").open("a+", encoding="utf-8") as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        backoff_path = resolved_root / ".flywheel_drive_backoff.json"
+        destination = sha256(remote_base.encode()).hexdigest()
+        consecutive, retry_until = _read_drive_backoff(backoff_path, destination) if drive_handoff else (0, 0)
         captures = deque(
             path for path in _discover_closed_public_captures(resolved_root)
             if not drive_handoff or _tokyo_drive_candidate(path, resolved_root)
@@ -422,10 +506,11 @@ def ship_public_bronze(
                 if drive_handoff:
                     _adopt_previous_drive_receipt(cap_path, manifest_path, manifest, receipt_path, remote_base)
                 will_upload = bool(remote_base) and not receipt_path.exists()
+                defer_this_upload = drive_handoff and will_upload and eviction_time() < retry_until
                 if already_sealed:
                     if cap_path.stat().st_size != manifest.get("capture_bytes"):
                         raise ValueError(f"sealed capture mutated on disk: {cap_path}")
-                    if will_upload:
+                    if will_upload and not defer_this_upload:
                         cur_sha, cur_bytes = digest_unchanged(cap_path)
                         if cur_sha != manifest.get("capture_sha256") or cur_bytes != manifest.get("capture_bytes"):
                             raise ValueError(f"sealed capture mutated on disk: {cap_path}")
@@ -446,15 +531,37 @@ def ship_public_bronze(
                 remote_manifest = f"{remote_folder}/{manifest_path.name}"
 
                 if will_upload and not receipt_path.exists() and drive_handoff:
+                    if defer_this_upload:
+                        drive_deferred += 1
+                        pending_backups[cap_path] = manifest["capture_bytes"]
+                        continue
                     try:
                         _ship_drive_handoff(
                             cap_path, manifest_path, manifest, receipt_path, remote_base,
                             bwlimit=bwlimit, drive_chunk_size=drive_chunk_size, which=which, runner=runner,
                         )
-                    except (OSError, ValueError, subprocess.SubprocessError):
+                    except DriveHandoffError as error:
+                        if error.reason == "rate_limit":
+                            drive_rate_limits += 1
+                            consecutive = min(consecutive + 1, DRIVE_BACKOFF_MAX_STEPS)
+                            retry_until = int(eviction_time()) + DRIVE_BACKOFF_BASE_SECONDS * 2 ** (consecutive - 1)
+                            _write_drive_backoff(backoff_path, destination, consecutive, retry_until)
+                        print(json.dumps({"event": "drive_handoff_failed", "capture": cap_path.name,
+                                          "operation": error.operation, "artifact": error.artifact,
+                                          "reason": error.reason,
+                                          "retry_not_before": retry_until or None}), file=sys.stderr, flush=True)
                         upload_failures.add(cap_path)
                         pending_backups[cap_path] = manifest["capture_bytes"]
                         continue
+                    except (OSError, ValueError, subprocess.SubprocessError) as error:
+                        print(json.dumps({"event": "drive_handoff_failed", "capture": cap_path.name,
+                                          "reason": type(error).__name__}), file=sys.stderr, flush=True)
+                        upload_failures.add(cap_path)
+                        pending_backups[cap_path] = manifest["capture_bytes"]
+                        continue
+                    if consecutive:
+                        backoff_path.unlink(missing_ok=True)
+                        consecutive, retry_until = 0, 0
                 elif will_upload and not receipt_path.exists():
                     # Do not swallow uploader binary FileNotFoundError (e.g. missing rclone).
                     for local_src, remote_dst in ((cap_path, remote_cap), (manifest_path, remote_manifest)):
@@ -554,7 +661,7 @@ def ship_public_bronze(
         ]
         available_bytes = disk_free_bytes_fn(resolved_root)
 
-    return {
+    result = {
         "schema_version": 1,
         "sealed_count": len(sealed),
         "shipped_count": len(shipped),
@@ -568,6 +675,10 @@ def ship_public_bronze(
         "shipped": shipped,
         "evicted": evicted,
     }
+    if drive_handoff:
+        result.update(drive_rate_limit_count=drive_rate_limits, drive_deferred_count=drive_deferred,
+                      drive_retry_not_before=retry_until or None)
+    return result
 
 
 def _session_jsonl_is_completed(jsonl_path: Path) -> bool:

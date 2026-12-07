@@ -21,12 +21,21 @@ SNAPSHOT_STALE_MS = 60_000
 LOSS_WARN_FRACTION = 0.6  # warn at 60% of the configured daily loss budget
 QUOTA_WARN_THRESHOLD = 250
 QUOTA_CRIT_THRESHOLD = 50
-DISK_WARN_FREE_GIB = 8.0
+DISK_WARN_FREE_GIB = 25.0
 DISK_CRIT_FREE_GIB = 3.0
 
 
 def _alert(key, severity, message):
     return {"key": key, "severity": severity, "message": message}
+
+
+class AlertEvaluation(list):
+    """Alert list carrying unavailable hold keys and observed target identifiers."""
+
+    def __init__(self, alerts=(), *, hold_keys=(), observed_targets=None):
+        super().__init__(alerts)
+        self.hold_keys = frozenset(hold_keys)
+        self.observed_targets = dict(observed_targets or {})
 
 
 def _evaluate_session_alerts(
@@ -155,20 +164,88 @@ def evaluate(status, summary, now_ms):
             now_ms=now_ms,
         )
 
-    disk = (status or {}).get("disk") or {}
-    free_gib = disk.get("free_gib")
-    if (isinstance(free_gib, (int, float))
-            and not isinstance(free_gib, bool)
-            and math.isfinite(free_gib)):
-        if free_gib < DISK_CRIT_FREE_GIB:
-            alerts.append(_alert("disk_space_low", CRITICAL,
-                                 f"宿主机磁盘可用空间不足 ({free_gib:.2f} GiB < {DISK_CRIT_FREE_GIB:g} GiB)"))
-        elif free_gib < DISK_WARN_FREE_GIB:
-            alerts.append(_alert("disk_space_low", WARNING,
-                                 f"宿主机磁盘可用空间偏低 ({free_gib:.2f} GiB < {DISK_WARN_FREE_GIB:g} GiB)"))
+    hold_keys = set()
+    observed_targets = {}
+    status_dict = status or {}
+
+    if "disk" in status_dict:
+        disk = status_dict.get("disk")
+        if not isinstance(disk, dict) or disk.get("state") == "unavailable":
+            hold_keys.add("disk_space_low")
+        else:
+            disk_target = disk.get("path") if isinstance(disk.get("path"), str) and disk.get("path") else None
+            free_gib = disk.get("free_gib")
+            if (isinstance(free_gib, (int, float))
+                    and not isinstance(free_gib, bool)
+                    and math.isfinite(free_gib)):
+                observed_targets["disk_space_low"] = disk_target
+                if free_gib < DISK_CRIT_FREE_GIB:
+                    alerts.append(_alert("disk_space_low", CRITICAL,
+                                         f"宿主机磁盘可用空间不足 ({free_gib:.2f} GiB < {DISK_CRIT_FREE_GIB:g} GiB)"))
+                elif free_gib < DISK_WARN_FREE_GIB:
+                    alerts.append(_alert("disk_space_low", WARNING,
+                                         f"宿主机磁盘可用空间偏低 ({free_gib:.2f} GiB < {DISK_WARN_FREE_GIB:g} GiB)"))
+            else:
+                hold_keys.add("disk_space_low")
+
+    if "flywheel" in status_dict:
+        flywheel = status_dict.get("flywheel")
+        if not isinstance(flywheel, dict):
+            hold_keys.add("flywheel_upload_failed")
+        else:
+            fw_target = flywheel.get("capture_dir") or flywheel.get("unit")
+            if not isinstance(fw_target, str) or not fw_target:
+                fw_target = None
+            upload_failures = flywheel.get("upload_failure_count")
+            has_upload_failure = (
+                isinstance(upload_failures, int)
+                and not isinstance(upload_failures, bool)
+                and upload_failures > 0
+            )
+            backoff_active = flywheel.get("backoff_active") is True
+            if has_upload_failure or backoff_active:
+                parts = []
+                if has_upload_failure:
+                    parts.append(f"上传失败 {upload_failures} 项")
+                rate_limits = flywheel.get("drive_rate_limit_count")
+                if isinstance(rate_limits, int) and not isinstance(rate_limits, bool) and rate_limits > 0:
+                    parts.append(f"Drive 限流 {rate_limits} 次")
+                retry_utc = flywheel.get("retry_not_before_utc")
+                if backoff_active and isinstance(retry_utc, str) and retry_utc:
+                    parts.append(f"退避至 {retry_utc}")
+                elif backoff_active:
+                    parts.append("Drive 退避中")
+                detail = "，".join(parts) or "上传异常"
+                observed_targets["flywheel_upload_failed"] = fw_target
+                alerts.append(_alert("flywheel_upload_failed", WARNING, f"采集归档飞轮{detail}"))
+            else:
+                journal_state = flywheel.get("journal_state")
+                backoff_state = flywheel.get("backoff_state")
+                backoff_expired = bool(flywheel.get("backoff_expired_by_deadline"))
+                upload_zero = (
+                    isinstance(upload_failures, int)
+                    and not isinstance(upload_failures, bool)
+                    and upload_failures == 0
+                )
+                journal_healthy = (
+                    journal_state not in ("unavailable", "no_summary")
+                    and (upload_zero or (journal_state == "ok" and "upload_failure_count" not in flywheel))
+                )
+                backoff_healthy = (
+                    flywheel.get("backoff_active") is False
+                    and (backoff_state != "unavailable" or backoff_expired)
+                )
+                if journal_healthy and backoff_healthy:
+                    observed_targets["flywheel_upload_failed"] = fw_target
+                else:
+                    hold_keys.add("flywheel_upload_failed")
 
     order = {CRITICAL: 0, WARNING: 1}
-    return sorted(alerts, key=lambda a: (order[a["severity"]], a["key"]))
+    return AlertEvaluation(
+        sorted(alerts, key=lambda a: (order[a["severity"]], a["key"])),
+        hold_keys=hold_keys,
+        observed_targets=observed_targets,
+    )
 
 
 class Alerter:
@@ -179,22 +256,44 @@ class Alerter:
         self.post = post or self._post
         self.clock = clock
         self.active = {}
+        self._targets = {}
         self.lock = threading.Lock()
 
     def update(self, alerts):
         now = int(self.clock() * 1000)
+        hold_keys = getattr(alerts, "hold_keys", frozenset())
+        observed_targets = getattr(alerts, "observed_targets", {})
         with self.lock:
             current = {}
+            next_targets = {}
             changed = []
             for alert in alerts:
                 key = alert["key"]
                 previous = self.active.get(key)
                 since = previous["since_ms"] if previous else now
                 current[key] = {**alert, "since_ms": since}
+                obs_target = observed_targets.get(key, self._targets.get(key))
+                next_targets[key] = obs_target
                 if previous is None or previous["severity"] != alert["severity"]:
                     changed.append(alert)
-            resolved = [a for key, a in self.active.items() if key not in current]
+            resolved = []
+            for key, previous in self.active.items():
+                if key in current:
+                    continue
+                prev_target = self._targets.get(key)
+                obs_target = observed_targets.get(key)
+                target_mismatch = (
+                    prev_target is not None
+                    and obs_target is not None
+                    and obs_target != prev_target
+                )
+                if key in hold_keys or target_mismatch:
+                    current[key] = previous
+                    next_targets[key] = prev_target
+                else:
+                    resolved.append(previous)
             self.active = current
+            self._targets = next_targets
             snapshot = sorted(self.active.values(),
                               key=lambda a: (a["severity"] != CRITICAL, a["key"]))
         if self.webhook and (changed or resolved):

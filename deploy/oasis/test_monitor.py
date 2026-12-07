@@ -1,6 +1,7 @@
 """Offline unit tests for deploy/oasis/monitor.py read-only probes."""
 
 import http.client
+import json
 import os
 import socket
 import subprocess
@@ -162,6 +163,7 @@ class PrometheusMetricsAndWatchdogTest(unittest.TestCase):
             cpu_stat={"state": "ok", "throttled_ms": 7.5},
             alerts=[{"key": "quote_stale", "severity": "warning", "message": "stale"}],
             summary={"session": {"fills": 11, "net_pnl": -3.75}},
+            flywheel={"upload_failure_count": 2, "backoff_active": True},
         )
         self.assertIn("alephtx_monitor_up 1\n", text)
         self.assertIn('alephtx_monitor_service_active{unit="aleph-tx-feeder"} 1\n', text)
@@ -175,6 +177,8 @@ class PrometheusMetricsAndWatchdogTest(unittest.TestCase):
         self.assertIn("alephtx_monitor_alerts_active 1\n", text)
         self.assertIn("alephtx_monitor_session_fills 11\n", text)
         self.assertIn("alephtx_monitor_session_net_pnl -3.75\n", text)
+        self.assertIn("alephtx_flywheel_upload_failures 2\n", text)
+        self.assertIn("alephtx_flywheel_backoff_active 1\n", text)
 
         # Unavailable probes / unknown PnL stay omitted rather than emitting fake zeroes.
         unknown_text = monitor.format_prometheus_metrics(
@@ -226,6 +230,11 @@ class PrometheusMetricsAndWatchdogTest(unittest.TestCase):
                         monitor,
                         "cgroup_cpu_status",
                         return_value={"state": "ok", "throttled_ms": 0.5},
+                    ),
+                    mock.patch.object(
+                        monitor,
+                        "flywheel_status",
+                        return_value={"upload_failure_count": 0, "backoff_active": False},
                     ),
                 ):
                     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -292,6 +301,143 @@ class PrometheusMetricsAndWatchdogTest(unittest.TestCase):
                         stalled_th.join(timeout=2)
             finally:
                 rx.close()
+
+
+class FlywheelMonitorTest(unittest.TestCase):
+    def test_parse_flywheel_journal_prefers_latest_summary_and_trailing_errors(self) -> None:
+        err_line = json.dumps({
+            "event": "drive_handoff_failed",
+            "capture": "bulk.ndjson.gz",
+            "operation": "copyto",
+            "artifact": "archive",
+            "reason": "rate_limit",
+            "retry_not_before": 1796525238,
+        })
+        log = (
+            '{\n'
+            '  "available_bytes": 44000000000,\n'
+            '  "drive_deferred_count": 0,\n'
+            '  "drive_rate_limit_count": 0,\n'
+            '  "upload_failure_count": 0\n'
+            '}\n'
+            f'{err_line}\n'
+        )
+        parsed = monitor.parse_flywheel_journal(log)
+        self.assertEqual(parsed["upload_failure_count"], 1)
+        self.assertEqual(parsed["drive_rate_limit_count"], 1)
+        self.assertEqual(parsed["last_error"]["reason"], "rate_limit")
+
+        recovered_log = log + """\
+{
+  "available_bytes": 48000000000,
+  "drive_deferred_count": 0,
+  "drive_rate_limit_count": 0,
+  "upload_failure_count": 0
+}
+"""
+        recovered = monitor.parse_flywheel_journal(recovered_log)
+        self.assertEqual(recovered["upload_failure_count"], 0)
+        self.assertEqual(recovered["drive_rate_limit_count"], 0)
+        self.assertNotIn("last_error", recovered)
+
+    def setUp(self) -> None:
+        monitor._reset_flywheel_state_cache()
+
+    def tearDown(self) -> None:
+        monitor._reset_flywheel_state_cache()
+
+    def test_flywheel_status_reads_backoff_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cap_dir = Path(td)
+            (cap_dir / ".flywheel_drive_backoff.json").write_text(
+                '{"destination":"abc","consecutive":1,"until":1796525238}',
+                encoding="utf-8",
+            )
+            ok_proc = subprocess.CompletedProcess(["journalctl"], 0, stdout='{"upload_failure_count": 1}\n', stderr="")
+            with mock.patch.object(monitor.subprocess, "run", return_value=ok_proc):
+                active = monitor.flywheel_status(cap_dir, now=1796525000.0)
+                expired = monitor.flywheel_status(cap_dir, now=1796525300.0)
+            self.assertTrue(active["backoff_active"])
+            self.assertEqual(active["backoff_consecutive"], 1)
+            self.assertEqual(active["upload_failure_count"], 1)
+            self.assertEqual(active["retry_not_before_utc"], "2026-12-06T02:47:18Z")
+            self.assertFalse(expired["backoff_active"])
+
+    def test_transient_journal_and_backoff_errors_preserve_state_and_omit_unknown_prom(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cap_dir = Path(td)
+            checkpoint = '{"until": 1796525200, "consecutive": 2}'
+            failed_proc = subprocess.CompletedProcess(
+                ["journalctl"], 0, stdout='{"upload_failure_count": 1, "drive_deferred_count": 2}\n', stderr=""
+            )
+            clean_proc = subprocess.CompletedProcess(
+                ["journalctl"], 0, stdout='{"upload_failure_count": 0, "drive_deferred_count": 0}\n', stderr=""
+            )
+
+            # Cold-start unreadable checkpoint -> backoff_active is None and omitted from Prometheus.
+            with (
+                mock.patch.object(Path, "read_text", side_effect=PermissionError("denied")),
+                mock.patch.object(monitor.subprocess, "run", return_value=clean_proc),
+            ):
+                cold_unknown = monitor.flywheel_status(cap_dir, now=1796525000.0)
+            self.assertIsNone(cold_unknown["backoff_active"])
+            self.assertEqual(cold_unknown["backoff_state"], "unavailable")
+            prom_cold = monitor.format_prometheus_metrics(
+                service_map={},
+                market_rows=[],
+                disk={"state": "unavailable", "free_gib": 10.0},
+                clock={"state": "unavailable"},
+                cpu_stat={"state": "unavailable"},
+                alerts=[],
+                summary=None,
+                flywheel=cold_unknown,
+            )
+            prom_samples = [
+                line for line in prom_cold.splitlines() if line and not line.startswith("#")
+            ]
+            self.assertFalse(any(line.startswith("alephtx_flywheel_backoff_active ") for line in prom_samples))
+            self.assertFalse(any(line.startswith("alephtx_monitor_disk_free_gib ") for line in prom_samples))
+
+            # Confirmed failure + active backoff preserved across transient TimeoutExpired & PermissionError.
+            with (
+                mock.patch.object(Path, "read_text", side_effect=[checkpoint, PermissionError("denied")]),
+                mock.patch.object(
+                    monitor.subprocess,
+                    "run",
+                    side_effect=[failed_proc, subprocess.TimeoutExpired(["journalctl"], 2)],
+                ),
+            ):
+                confirmed = monitor.flywheel_status(cap_dir, now=1796525000.0)
+                during_fault = monitor.flywheel_status(cap_dir, now=1796525100.0)
+            self.assertEqual(confirmed["upload_failure_count"], 1)
+            self.assertTrue(confirmed["backoff_active"])
+            self.assertEqual(during_fault["upload_failure_count"], 1)
+            self.assertTrue(during_fault["backoff_active"])
+            self.assertEqual(during_fault["journal_state"], "unavailable")
+            self.assertEqual(during_fault["backoff_state"], "unavailable")
+
+            # Past confirmed deadline, unreadable backoff file expires cleanly while still reporting state.
+            with (
+                mock.patch.object(Path, "read_text", side_effect=PermissionError("denied")),
+                mock.patch.object(monitor.subprocess, "run", return_value=clean_proc),
+            ):
+                past_deadline = monitor.flywheel_status(cap_dir, now=1796525300.0)
+            self.assertFalse(past_deadline["backoff_active"])
+            self.assertTrue(past_deadline["backoff_expired_by_deadline"])
+            self.assertEqual(past_deadline["upload_failure_count"], 0)
+
+    def test_disk_status_returns_unavailable_without_fallback_mount(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            capture = Path(td) / "capture"
+            fallback = Path(td) / "fallback"
+            capture.mkdir()
+            fallback.mkdir()
+            with mock.patch.object(monitor.shutil, "disk_usage", side_effect=OSError("io error")) as mock_du:
+                status = monitor.disk_status((capture, fallback))
+            self.assertEqual(mock_du.call_count, 1)
+            self.assertEqual(status["state"], "unavailable")
+            self.assertEqual(status["path"], str(capture))
+            self.assertNotIn("free_gib", status)
 
 
 if __name__ == "__main__":

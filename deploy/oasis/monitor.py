@@ -49,10 +49,28 @@ ACCOUNT_REFRESH = 20
 DEFAULT_STATIC = ROOT / "dashboard" if (ROOT / "dashboard").is_dir() else ROOT.parents[1] / "dashboard" / "dist"
 STATIC = Path(os.environ.get("ALEPH_DASHBOARD_DIR", DEFAULT_STATIC)).resolve()
 TELEMETRY_DIR = os.environ.get("ALEPH_TELEMETRY_DIR", "/var/lib/aleph-tx-telemetry")
+CAPTURE_DIR = os.environ.get("ALEPH_CAPTURE_DIR", "/var/lib/aleph-tx-captures")
 DB_PATH = os.environ.get("ALEPH_MONITOR_DB", "/var/lib/aleph-tx-monitor/telemetry.sqlite3")
 CONTROL_TOKEN = os.environ.get("ALEPH_MONITOR_CONTROL_TOKEN", "")
 ALERT_WEBHOOK = os.environ.get("ALEPH_MONITOR_ALERT_WEBHOOK", "").strip()
 ALERT_INTERVAL = 15
+_FLYWHEEL_STATE_LOCK = threading.Lock()
+_FLYWHEEL_STATE_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _reset_flywheel_state_cache() -> None:
+    """Clear cached flywheel probe observations (intended for unit tests)."""
+    with _FLYWHEEL_STATE_LOCK:
+        _FLYWHEEL_STATE_CACHE.clear()
+
+
+def _flywheel_cache_key(target_dir: Path) -> str:
+    try:
+        return str(target_dir.resolve())
+    except OSError:
+        return os.path.abspath(str(target_dir))
+
+
 def parse_retention_days(raw, default=14.0):
     """Parse ALEPH_MONITOR_RETENTION_DAYS safely without crashing dashboard startup."""
     if raw is None or (isinstance(raw, str) and not raw.strip()):
@@ -482,24 +500,207 @@ def cgroup_cpu_status(path: str | Path | None = None) -> dict[str, Any]:
     return {"state": "ok", "path": str(target), **parsed}
 
 
-def disk_status(paths=(TELEMETRY_DIR, DB_PATH, "/")):
-    for candidate in paths:
-        target = Path(candidate)
-        while not target.exists() and target != target.parent:
-            target = target.parent
+def disk_status(paths=(CAPTURE_DIR, TELEMETRY_DIR, DB_PATH, "/")):
+    candidates = [Path(candidate) for candidate in paths]
+    if not candidates:
+        return None
+    target: Path | None = None
+    for candidate in candidates:
         try:
-            usage = shutil.disk_usage(target)
-        except OSError:
+            exists = candidate.exists()
+        except OSError as exc:
+            return {"state": "unavailable", "path": str(candidate), "error": type(exc).__name__}
+        if exists:
+            target = candidate
+            break
+    if target is None:
+        target = candidates[0]
+        while target != target.parent:
+            try:
+                if target.exists():
+                    break
+            except OSError as exc:
+                return {"state": "unavailable", "path": str(target), "error": type(exc).__name__}
+            target = target.parent
+    try:
+        usage = shutil.disk_usage(target)
+    except OSError as exc:
+        return {"state": "unavailable", "path": str(target), "error": type(exc).__name__}
+    if usage.total <= 0:
+        return {"state": "unavailable", "path": str(target), "error": "non_positive_total"}
+    return {
+        "state": "ok",
+        "path": str(target),
+        "free_gib": round(usage.free / (1 << 30), 2),
+        "total_gib": round(usage.total / (1 << 30), 2),
+        "used_pct": round((usage.total - usage.free) / usage.total * 100.0, 1),
+    }
+
+
+def parse_flywheel_journal(text: str) -> dict[str, Any]:
+    """Extract the latest flywheel summary and trailing handoff errors from journal lines."""
+    summary: dict[str, Any] = {}
+    summary_end_idx = -1
+    lines = text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if stripped == "{":
+            buf = [lines[idx]]
+            end = idx + 1
+            while end < len(lines):
+                buf.append(lines[end])
+                if lines[end].strip() == "}":
+                    break
+                end += 1
+            if end < len(lines):
+                try:
+                    parsed = json.loads("\n".join(buf))
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict) and "upload_failure_count" in parsed:
+                    summary = parsed
+                    summary_end_idx = end
+                    idx = end + 1
+                    continue
+        elif stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict) and "upload_failure_count" in parsed:
+                summary = parsed
+                summary_end_idx = idx
+        idx += 1
+
+    trailing_failures: list[dict[str, Any]] = []
+    for line in lines[summary_end_idx + 1:]:
+        stripped = line.strip()
+        if not (stripped.startswith("{") and stripped.endswith("}")):
             continue
-        if usage.total <= 0:
+        try:
+            event = json.loads(stripped)
+        except ValueError:
             continue
-        return {
-            "path": str(target),
-            "free_gib": round(usage.free / (1 << 30), 2),
-            "total_gib": round(usage.total / (1 << 30), 2),
-            "used_pct": round((usage.total - usage.free) / usage.total * 100.0, 1),
+        if isinstance(event, dict) and event.get("event") == "drive_handoff_failed":
+            trailing_failures.append(event)
+
+    out: dict[str, Any] = {}
+    if summary:
+        out["upload_failure_count"] = summary.get("upload_failure_count", 0)
+        for key in ("drive_rate_limit_count", "drive_deferred_count", "available_bytes"):
+            if key in summary:
+                out[key] = summary[key]
+    if trailing_failures:
+        prev_failures = out.get("upload_failure_count")
+        base_failures = prev_failures if isinstance(prev_failures, int) and not isinstance(prev_failures, bool) else 0
+        out["upload_failure_count"] = max(base_failures, len(trailing_failures))
+        last_err = trailing_failures[-1]
+        out["last_error"] = {
+            k: last_err.get(k) for k in ("capture", "operation", "artifact", "reason")
+            if last_err.get(k) is not None
         }
-    return None
+        rate_hits = sum(1 for item in trailing_failures if item.get("reason") == "rate_limit")
+        if rate_hits:
+            prev_rl = out.get("drive_rate_limit_count")
+            base_rl = prev_rl if isinstance(prev_rl, int) and not isinstance(prev_rl, bool) else 0
+            out["drive_rate_limit_count"] = max(base_rl, rate_hits)
+    return out
+
+
+def flywheel_status(capture_dir: str | Path | None = None, *, now: float | None = None) -> dict[str, Any]:
+    """Read-only probe of flywheel upload failures and Drive backoff checkpoint."""
+    now_ts = time.time() if now is None else now
+    target_dir = Path(CAPTURE_DIR if capture_dir is None else capture_dir)
+    cache_key = _flywheel_cache_key(target_dir)
+    out: dict[str, Any] = {"capture_dir": str(target_dir), "backoff_active": None}
+    backoff_path = target_dir / ".flywheel_drive_backoff.json"
+
+    try:
+        backoff = json.loads(backoff_path.read_text(encoding="utf-8"))
+        if not isinstance(backoff, dict):
+            raise ValueError("invalid backoff checkpoint type")
+    except FileNotFoundError:
+        with _FLYWHEEL_STATE_LOCK:
+            entry = _FLYWHEEL_STATE_CACHE.get(cache_key)
+            if entry is not None:
+                entry.pop("backoff", None)
+        out["backoff_active"] = False
+        out["backoff_state"] = "ok"
+    except (OSError, ValueError) as exc:
+        out["backoff_state"] = "unavailable"
+        out["backoff_error"] = type(exc).__name__
+        with _FLYWHEEL_STATE_LOCK:
+            cached_backoff = dict((_FLYWHEEL_STATE_CACHE.get(cache_key) or {}).get("backoff") or {})
+        until = cached_backoff.get("until")
+        if isinstance(until, float) and math.isfinite(until) and until > 0:
+            active = now_ts < until
+            out["backoff_active"] = active
+            out["retry_not_before_utc"] = datetime.fromtimestamp(until, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if cached_backoff.get("consecutive") is not None:
+                out["backoff_consecutive"] = cached_backoff["consecutive"]
+            if not active:
+                out["backoff_expired_by_deadline"] = True
+    else:
+        until = backoff.get("until")
+        consecutive = backoff.get("consecutive")
+        valid_consec = consecutive if isinstance(consecutive, int) and not isinstance(consecutive, bool) else None
+        if isinstance(until, (int, float)) and not isinstance(until, bool) and math.isfinite(until) and until > 0:
+            until_f = float(until)
+            with _FLYWHEEL_STATE_LOCK:
+                entry = _FLYWHEEL_STATE_CACHE.setdefault(cache_key, {})
+                entry["backoff"] = {"until": until_f, "consecutive": valid_consec}
+            out["backoff_active"] = now_ts < until_f
+            out["backoff_state"] = "ok"
+            out["retry_not_before_utc"] = datetime.fromtimestamp(until_f, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if valid_consec is not None:
+                out["backoff_consecutive"] = valid_consec
+        else:
+            with _FLYWHEEL_STATE_LOCK:
+                entry = _FLYWHEEL_STATE_CACHE.get(cache_key)
+                if entry is not None:
+                    entry.pop("backoff", None)
+            out["backoff_active"] = False
+            out["backoff_state"] = "ok"
+
+    journal_err: str | None = None
+    parsed: dict[str, Any] | None = None
+    try:
+        proc = subprocess.run(
+            ["journalctl", "-u", "aleph-tx-flywheel.service", "-n", "60", "--no-pager", "-o", "cat"],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        journal_err = type(exc).__name__
+    else:
+        if proc.returncode == 0:
+            parsed = parse_flywheel_journal(proc.stdout or "")
+        else:
+            journal_err = f"returncode:{proc.returncode}"
+
+    if parsed is not None and "upload_failure_count" in parsed:
+        with _FLYWHEEL_STATE_LOCK:
+            entry = _FLYWHEEL_STATE_CACHE.setdefault(cache_key, {})
+            entry["journal"] = dict(parsed)
+        out["journal_state"] = "ok"
+        out.update(parsed)
+    elif parsed is not None:
+        with _FLYWHEEL_STATE_LOCK:
+            cached_journal = dict((_FLYWHEEL_STATE_CACHE.get(cache_key) or {}).get("journal") or {})
+        if cached_journal:
+            out["journal_state"] = "no_summary"
+            out.update(cached_journal)
+        else:
+            out["journal_state"] = "ok"
+    else:
+        out["journal_state"] = "unavailable"
+        out["journal_error"] = journal_err or "unavailable"
+        with _FLYWHEEL_STATE_LOCK:
+            cached_journal = dict((_FLYWHEEL_STATE_CACHE.get(cache_key) or {}).get("journal") or {})
+        if cached_journal:
+            out.update(cached_journal)
+
+    return out
 
 
 def ingest_loop(store, on_beat=None):
@@ -521,7 +722,12 @@ def ingest_loop(store, on_beat=None):
 def alert_loop(store, alerter):
     while True:
         try:
-            status = {"services": services(), "markets": markets(), "disk": disk_status()}
+            status = {
+                "services": services(),
+                "markets": markets(),
+                "disk": disk_status(),
+                "flywheel": flywheel_status(),
+            }
             now_ms = int(time.time() * 1000)
             alerter.update(evaluate(status, store.alert_summary(now_ms=now_ms), now_ms))
         except Exception as exc:  # keep serving; the next pass retries
@@ -562,6 +768,7 @@ class Handler(BaseHTTPRequestHandler):
                 cpu_stat=cgroup_cpu_status(),
                 alerts=srv.alerter.snapshot(),
                 summary=srv.store.summary(),
+                flywheel=flywheel_status(),
             )
             return self.respond(text.encode("utf-8"), "text/plain; version=0.0.4; charset=utf-8")
         query = {key: values[-1] for key, values in parse_qs(url.query).items()}
@@ -584,6 +791,7 @@ class Handler(BaseHTTPRequestHandler):
                     "release": srv.release, "services": services(),
                     "markets": markets(), "accounts": srv.accounts.snapshots.copy(),
                     "disk": disk_status(),
+                    "flywheel": flywheel_status(),
                     "clock": chrony_status(),
                     "cpu_stat": cgroup_cpu_status(),
                     "control_enabled": bool(CONTROL_TOKEN),
@@ -701,6 +909,7 @@ def format_prometheus_metrics(
     cpu_stat: dict[str, Any],
     alerts: list[dict[str, Any]],
     summary: dict[str, Any] | None,
+    flywheel: dict[str, Any] | None = None,
 ) -> str:
     """Format monitor health, market, clock, cgroup, and session telemetry in Prometheus text format."""
     lines = [
@@ -729,7 +938,7 @@ def format_prometheus_metrics(
         "# HELP alephtx_monitor_disk_free_gib Free disk space in GiB on the telemetry volume.",
         "# TYPE alephtx_monitor_disk_free_gib gauge",
     ])
-    if disk is not None:
+    if isinstance(disk, dict) and disk.get("state") != "unavailable":
         free_gib = _finite_number(disk.get("free_gib"))
         if free_gib is not None:
             lines.append(f"alephtx_monitor_disk_free_gib {free_gib}")
@@ -776,6 +985,23 @@ def format_prometheus_metrics(
         net_pnl = _finite_number(session.get("net_pnl"))
         if net_pnl is not None:
             lines.append(f"alephtx_monitor_session_net_pnl {net_pnl}")
+
+    lines.extend([
+        "# HELP alephtx_flywheel_upload_failures Latest reported flywheel upload failure count.",
+        "# TYPE alephtx_flywheel_upload_failures gauge",
+    ])
+    if isinstance(flywheel, dict):
+        upload_failures = _finite_number(flywheel.get("upload_failure_count"))
+        if upload_failures is not None:
+            lines.append(f"alephtx_flywheel_upload_failures {int(upload_failures)}")
+
+    lines.extend([
+        "# HELP alephtx_flywheel_backoff_active Whether flywheel Drive rate-limit backoff is active (1=yes, 0=no).",
+        "# TYPE alephtx_flywheel_backoff_active gauge",
+    ])
+    if isinstance(flywheel, dict) and isinstance(flywheel.get("backoff_active"), bool):
+        backoff_flag = 1 if flywheel.get("backoff_active") else 0
+        lines.append(f"alephtx_flywheel_backoff_active {backoff_flag}")
 
     return "\n".join(lines) + "\n"
 

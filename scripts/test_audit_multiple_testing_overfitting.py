@@ -18,8 +18,10 @@ from audit_multiple_testing_overfitting import (
     expected_max_sharpe,
     newey_west_hac_variance,
     newey_west_t_stat,
+    purged_embargoed_cscv_pbo,
     risk_adjusted_metrics,
     stationary_block_bootstrap,
+    trade_excursion_metrics,
 )
 
 
@@ -187,6 +189,51 @@ class MultipleTestingOverfittingTest(unittest.TestCase):
         self.assertEqual(len(m["underwater_series"]), 5)
         self.assertAlmostEqual(m["underwater_series"][2], -expected_max_dd_pct, places=9)
         self.assertEqual(m["underwater_series"][3], 0.0)
+
+    def test_m_eff_floor_and_timestamp_purged_cscv_and_trade_excursion(self):
+        rng = random.Random(11)
+        base = [0.25 + rng.gauss(0.0, 0.3) for _ in range(24)]
+        rep = deflated_sharpe_report(
+            {"a": base, "b": [x + 1e-4 for x in base]},
+            m_cum=1132,
+            hypothesis_families=3,
+        )
+        self.assertEqual(rep["m_cum"], 1132)
+        self.assertGreaterEqual(rep["effective_trials_floored"], 0.25 * 1132.0)
+
+        # 16 contiguous 10h windows -> adjacent train/test boundaries purge overlaps; multi-day gaps do not.
+        step = 36_000_000
+        t0 = 1_795_000_000_000
+        contiguous = [(t0 + i * step, t0 + (i + 1) * step) for i in range(16)]
+        gapped = [(t0 + i * 7 * 86_400_000, t0 + i * 7 * 86_400_000 + step) for i in range(16)]
+        trials = {
+            "strong": [0.5 + 0.05 * ((i % 3) - 1) for i in range(16)],
+            "weak": [-0.3 + 0.05 * ((i % 2) - 0.5) for i in range(16)],
+        }
+        pbo_adj = purged_embargoed_cscv_pbo(
+            trials, contiguous, max_holding_ms=4 * 3_600_000, embargo_ms=0, num_blocks=4
+        )
+        pbo_gap = purged_embargoed_cscv_pbo(
+            trials, gapped, max_holding_ms=4 * 3_600_000, embargo_ms=0, num_blocks=4
+        )
+        self.assertGreater(pbo_adj["avg_purged_train_windows"], 0.0)
+        self.assertEqual(pbo_gap["avg_purged_train_windows"], 0.0)
+        self.assertEqual(pbo_adj["pbo"], 0.0)
+        with self.assertRaises(ValueError):
+            purged_embargoed_cscv_pbo(
+                {"a": trials["strong"][:8], "b": trials["weak"][:8]},
+                contiguous[:8],
+                max_holding_ms=0,
+                num_blocks=4,
+            )
+
+        exc = trade_excursion_metrics([
+            {"mae_usd": -1.5, "mfe_usd": 3.0, "pnl_usd": 2.0},
+            {"mae_usd": -0.5, "mfe_usd": 1.0, "pnl_usd": -0.2},
+        ])
+        self.assertEqual(exc["trade_count"], 2)
+        self.assertAlmostEqual(exc["worst_mae_usd"], -1.5)
+        self.assertAlmostEqual(exc["max_end_trade_drawdown_usd"], 1.2)
 
 
 if __name__ == "__main__":

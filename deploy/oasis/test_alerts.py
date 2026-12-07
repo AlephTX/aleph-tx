@@ -1,10 +1,14 @@
 """Unit tests for alert rules; run with `make test-python`."""
 
 import json
+import subprocess
 import tempfile
 import unittest
+from collections import namedtuple
 from pathlib import Path
+from unittest import mock
 
+import monitor
 from alerts import CRITICAL, WARNING, Alerter, evaluate, notify_unit_failure
 from alerts import main as alerts_main
 from telemetry_store import TelemetryStore
@@ -116,12 +120,42 @@ class EvaluateTest(unittest.TestCase):
         self.assertEqual(evaluate(status(), stopped, NOW), [])
 
     def test_disk_space_low_alerts(self):
-        self.assertEqual(evaluate({**status(), "disk": {"free_gib": 8.0}}, summary(), NOW), [])
+        self.assertEqual(evaluate({**status(), "disk": {"free_gib": 25.0}}, summary(), NOW), [])
         self.assertEqual(evaluate({**status(), "disk": {"free_gib": float("nan")}}, summary(), NOW), [])
-        warn = evaluate({**status(live="inactive"), "disk": {"free_gib": 6.5}}, summary(), NOW)
+        warn = evaluate({**status(live="inactive"), "disk": {"free_gib": 24.9}}, summary(), NOW)
         self.assertEqual([(a["key"], a["severity"]) for a in warn], [("disk_space_low", WARNING)])
         crit = evaluate({**status(live="inactive"), "disk": {"free_gib": 2.1}}, summary(), NOW)
         self.assertEqual([(a["key"], a["severity"]) for a in crit], [("disk_space_low", CRITICAL)])
+
+    def test_flywheel_upload_failed_and_backoff_alerts(self):
+        self.assertEqual(
+            evaluate({**status(), "flywheel": {"upload_failure_count": 0, "backoff_active": False}}, summary(), NOW),
+            [],
+        )
+        failed = evaluate(
+            {**status(live="inactive"), "flywheel": {"upload_failure_count": 1, "backoff_active": False}},
+            summary(),
+            NOW,
+        )
+        self.assertEqual([(a["key"], a["severity"]) for a in failed], [("flywheel_upload_failed", WARNING)])
+        self.assertIn("上传失败 1 项", failed[0]["message"])
+
+        backed = evaluate(
+            {
+                **status(live="inactive"),
+                "flywheel": {
+                    "upload_failure_count": 1,
+                    "drive_rate_limit_count": 1,
+                    "backoff_active": True,
+                    "retry_not_before_utc": "2026-12-06T03:00:00Z",
+                },
+            },
+            summary(),
+            NOW,
+        )
+        self.assertEqual([(a["key"], a["severity"]) for a in backed], [("flywheel_upload_failed", WARNING)])
+        self.assertIn("Drive 限流 1 次", backed[0]["message"])
+        self.assertIn("2026-12-06T03:00:00Z", backed[0]["message"])
 
     def test_arcus_xyz_service_alerts_and_telemetry_gating(self):
         base_inactive = {
@@ -266,6 +300,135 @@ class AlerterTest(unittest.TestCase):
         noisy = Alerter("https://hooks.example/x", post=boom)
         noisy.update([{"key": "k", "severity": WARNING, "message": "m"}])
         self.assertEqual(keys(noisy.snapshot()), ["k"])
+
+    def test_unavailable_probes_and_foreign_disk_mounts_hold_active_alerts(self):
+        sent = []
+        alerter = Alerter("https://hooks.example/x", post=lambda _u, body: sent.append(body["text"]), clock=lambda: 1.0)
+        cap = "/var/lib/aleph-tx-captures"
+
+        # Raise disk + flywheel alerts against confirmed primary targets.
+        s1 = {
+            **status(live="inactive"),
+            "disk": {"state": "ok", "path": cap, "free_gib": 20.0},
+            "flywheel": {"capture_dir": cap, "upload_failure_count": 1, "backoff_active": True,
+                         "journal_state": "ok", "backoff_state": "ok"},
+        }
+        self.assertEqual(
+            keys(alerter.update(evaluate(s1, summary(), NOW))),
+            ["disk_space_low", "flywheel_upload_failed"],
+        )
+        self.assertEqual(len(sent), 1)
+
+        # Transient unavailable probes + healthy fallback "/" mount must NOT resolve active alerts.
+        s2 = {
+            **status(live="inactive"),
+            "disk": {"state": "unavailable", "path": cap, "error": "OSError"},
+            "flywheel": {"capture_dir": cap, "upload_failure_count": 0, "backoff_active": False,
+                         "journal_state": "unavailable", "backoff_state": "unavailable"},
+        }
+        self.assertEqual(
+            keys(alerter.update(evaluate(s2, summary(), NOW))),
+            ["disk_space_low", "flywheel_upload_failed"],
+        )
+        s3_foreign_mount = {
+            **status(live="inactive"),
+            "disk": {"state": "ok", "path": "/", "free_gib": 50.0},
+            "flywheel": {"capture_dir": cap, "upload_failure_count": 0, "backoff_active": None,
+                         "journal_state": "ok", "backoff_state": "unavailable"},
+        }
+        self.assertEqual(keys(alerter.update(evaluate(s3_foreign_mount, summary(), NOW))),
+                         ["disk_space_low", "flywheel_upload_failed"])
+        self.assertEqual(len(sent), 1)
+
+        # Confirmed healthy reading on SAME target (plus deadline-expired backoff) resolves cleanly once.
+        s4_recovered = {
+            **status(live="inactive"),
+            "disk": {"state": "ok", "path": cap, "free_gib": 32.0},
+            "flywheel": {"capture_dir": cap, "upload_failure_count": 0, "backoff_active": False,
+                         "journal_state": "ok", "backoff_state": "unavailable",
+                         "backoff_expired_by_deadline": True},
+        }
+        self.assertEqual(alerter.update(evaluate(s4_recovered, summary(), NOW)), [])
+        self.assertEqual(len(sent), 2)
+        self.assertIn("[resolved]", sent[1])
+
+    def test_probe_to_alerter_holds_all_three_transient_faults(self):
+        monitor._reset_flywheel_state_cache()
+        try:
+            now_sec = 1_800_000_000.0
+            failed = subprocess.CompletedProcess(["journalctl"], 0, stdout='{"upload_failure_count":1}\n', stderr="")
+            deferred = subprocess.CompletedProcess(
+                ["journalctl"], 0, stdout='{"upload_failure_count":0,"drive_deferred_count":2}\n', stderr=""
+            )
+            recovered = subprocess.CompletedProcess(
+                ["journalctl"], 0, stdout='{"upload_failure_count":0,"drive_deferred_count":0}\n', stderr=""
+            )
+            checkpoint = json.dumps({"until": now_sec + 3_600.0, "consecutive": 2})
+
+            with tempfile.TemporaryDirectory() as tmp:
+                cap = Path(tmp) / "capture"
+                fallback = Path(tmp) / "fallback"
+                cap.mkdir()
+                fallback.mkdir()
+
+                def mk_alerter(notices):
+                    return Alerter(
+                        "https://hooks.example/x",
+                        post=lambda _u, body: notices.append(body["text"]),
+                        clock=lambda: 1.0,
+                    )
+
+                # 1. Journal timeout keeps flywheel_upload_failed active without flapping.
+                notices_j = []
+                al_j = mk_alerter(notices_j)
+                with (
+                    mock.patch.object(Path, "read_text", side_effect=FileNotFoundError()),
+                    mock.patch.object(
+                        monitor.subprocess, "run",
+                        side_effect=[failed, subprocess.TimeoutExpired(["journalctl"], 2), failed, recovered],
+                    ),
+                ):
+                    for idx in range(4):
+                        obs = monitor.flywheel_status(cap, now=now_sec + idx)
+                        base = status(live="inactive")
+                        base["flywheel"] = obs
+                        al_j.update(evaluate(base, summary(), NOW))
+                # Only initial warning + final resolved after explicit recovery.
+                self.assertEqual([n.splitlines()[1].split("]", 1)[0][1:] for n in notices_j], ["warning", "resolved"])
+
+                # 2. Unreadable backoff checkpoint keeps confirmed deadline active, then expires at now >= until.
+                monitor._reset_flywheel_state_cache()
+                notices_b = []
+                al_b = mk_alerter(notices_b)
+                with (
+                    mock.patch.object(
+                        Path, "read_text",
+                        side_effect=[checkpoint, PermissionError(), checkpoint, PermissionError()],
+                    ),
+                    mock.patch.object(monitor.subprocess, "run", return_value=deferred),
+                ):
+                    for t in (now_sec, now_sec + 10.0, now_sec + 20.0, now_sec + 4_000.0):
+                        obs = monitor.flywheel_status(cap, now=t)
+                        base = status(live="inactive")
+                        base["flywheel"] = obs
+                        al_b.update(evaluate(base, summary(), NOW))
+                self.assertEqual([n.splitlines()[1].split("]", 1)[0][1:] for n in notices_b], ["warning", "resolved"])
+
+                # 3. Capture disk OSError does not fall back to "/" and holds alert until capture recovers.
+                disk_usage = namedtuple("DiskUsage", "total used free")
+                gib = 1 << 30
+                low = disk_usage(100 * gib, 80 * gib, 20 * gib)
+                large = disk_usage(100 * gib, 50 * gib, 50 * gib)
+                notices_d = []
+                al_d = mk_alerter(notices_d)
+                with mock.patch.object(monitor.shutil, "disk_usage", side_effect=[low, OSError("io"), low, large]):
+                    for _ in range(4):
+                        base = status(live="inactive")
+                        base["disk"] = monitor.disk_status((cap, fallback))
+                        al_d.update(evaluate(base, summary(), NOW))
+                self.assertEqual([n.splitlines()[1].split("]", 1)[0][1:] for n in notices_d], ["warning", "resolved"])
+        finally:
+            monitor._reset_flywheel_state_cache()
 
 
 class RestartedDrawdownTest(unittest.TestCase):

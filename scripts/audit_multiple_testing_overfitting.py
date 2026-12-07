@@ -168,8 +168,8 @@ def expected_max_sharpe(trial_sharpes, n_trials):
     return max(0.0, math.sqrt(var_sr) * ((1.0 - EULER_MASCHERONI) * z1 + EULER_MASCHERONI * z2))
 
 
-def deflated_sharpe_report(trial_dict):
-    """Evaluate best trial PSR, DSR(M_raw), DSR(N_eff), and MinTRL for t=1.645 (95%) and t=2.0."""
+def deflated_sharpe_report(trial_dict, *, m_cum=None, hypothesis_families=1):
+    """Evaluate best trial PSR, DSR(M_raw), DSR(N_eff), optional floored M_eff, and MinTRL."""
     names = sorted(trial_dict.keys())
     matrix = [list(trial_dict[k]) for k in names]
     if not matrix or any(len(s) != len(matrix[0]) for s in matrix):
@@ -192,7 +192,7 @@ def deflated_sharpe_report(trial_dict):
     sr_thresh_raw = expected_max_sharpe(sharpes, float(m_raw))
     sr_thresh_eff = expected_max_sharpe(sharpes, n_eff)
 
-    return {
+    report = {
         "best_trial": best_name,
         "windows": len(matrix[0]),
         "num_trials_raw": m_raw,
@@ -204,6 +204,19 @@ def deflated_sharpe_report(trial_dict):
         "dsr_effective": probabilistic_sharpe_ratio(best_mom, sr_thresh_eff),
         "trials": per_trial,
     }
+    if m_cum is not None:
+        m_cum_val = int(m_cum)
+        fam_val = max(1, int(hypothesis_families))
+        m_eff_floored = max(float(n_eff), 0.25 * float(m_cum_val), float(fam_val))
+        sr_thresh_floored = expected_max_sharpe(sharpes, m_eff_floored)
+        report.update({
+            "m_cum": m_cum_val,
+            "hypothesis_families": fam_val,
+            "effective_trials_floored": m_eff_floored,
+            "sr_threshold_floored": sr_thresh_floored,
+            "dsr_effective_floored": probabilistic_sharpe_ratio(best_mom, sr_thresh_floored),
+        })
+    return report
 
 
 def cscv_pbo(trial_dict, num_blocks=8):
@@ -270,6 +283,141 @@ def cscv_pbo(trial_dict, num_blocks=8):
         "prob_is_winner_oos_nonpositive": oos_nonpos / n_splits,
         "median_logit": median_logit,
         "in_sample_tied_splits": tied_splits,
+    }
+
+
+def purged_embargoed_cscv_pbo(
+    trial_dict,
+    window_intervals_ms,
+    *,
+    max_holding_ms,
+    embargo_ms=0,
+    num_blocks=8,
+    min_windows=16,
+):
+    """Timestamp-aware Purged & Embargoed CSCV PBO (preserves multi-day natural calendar gaps)."""
+    if num_blocks < 4 or num_blocks % 2 != 0:
+        raise ValueError("num_blocks must be an even integer >= 4")
+    if max_holding_ms < 0 or embargo_ms < 0:
+        raise ValueError("max_holding_ms and embargo_ms must be non-negative")
+    names = sorted(trial_dict.keys())
+    m = len(names)
+    if m < 2:
+        raise ValueError("CSCV PBO requires at least 2 candidate strategies")
+    t = len(trial_dict[names[0]])
+    if t < min_windows:
+        raise ValueError(f"timestamp Purged CSCV requires at least {min_windows} windows, got {t}")
+    if any(len(trial_dict[name]) != t for name in names):
+        raise ValueError("all trial series must share the same window roster")
+    if len(window_intervals_ms) != t:
+        raise ValueError("window_intervals_ms length must match trial window count")
+
+    intervals = [(int(s), int(e)) for s, e in window_intervals_ms]
+    for idx, (s, e) in enumerate(intervals):
+        if s <= 0 or e <= s:
+            raise ValueError(f"invalid window interval at index {idx}: {(s, e)}")
+        if idx > 0 and s < intervals[idx - 1][0]:
+            raise ValueError("window_intervals_ms must be chronologically ordered")
+
+    block_size = t // num_blocks
+    if block_size < 2:
+        raise ValueError("not enough windows per block for timestamp Purged CSCV")
+    t_used = block_size * num_blocks
+    block_window_indices = [list(range(b * block_size, (b + 1) * block_size)) for b in range(num_blocks)]
+
+    half = num_blocks // 2
+    logits = []
+    oos_nonpos = 0.0
+    tied_splits = 0
+    total_purged = 0
+    for is_indices in itertools.combinations(range(num_blocks), half):
+        is_set = set(is_indices)
+        test_windows = [w for b in range(num_blocks) if b not in is_set for w in block_window_indices[b]]
+        train_raw = [w for b in is_indices for w in block_window_indices[b]]
+        kept_train = []
+        for w_tr in train_raw:
+            tr_s, tr_e = intervals[w_tr]
+            overlaps = any(
+                not (tr_e < (intervals[w_te][0] - max_holding_ms)
+                     or tr_s > (intervals[w_te][1] + max_holding_ms + embargo_ms))
+                for w_te in test_windows
+            )
+            if not overlaps:
+                kept_train.append(w_tr)
+            else:
+                total_purged += 1
+        if len(kept_train) < 2:
+            raise ValueError("purging removed too many training windows for Sharpe estimation")
+
+        is_sr = {n: series_moments([trial_dict[n][w] for w in kept_train])["sr"] for n in names}
+        oos_sr = {n: series_moments([trial_dict[n][w] for w in test_windows])["sr"] for n in names}
+        best = max(is_sr.values())
+        winners = [name for name in names if is_sr[name] == best]
+        tied_splits += len(winners) > 1
+        weight = 1.0 / len(winners)
+        for name in winners:
+            score = oos_sr[name]
+            oos_nonpos += weight * (score <= 0.0)
+            lower = sum(other < score for other in oos_sr.values())
+            tied = sum(other == score for other in oos_sr.values())
+            rel_rank = (lower + (tied + 1) / 2) / (m + 1)
+            logits.append((math.log(rel_rank / (1.0 - rel_rank)), weight))
+
+    n_splits = math.comb(num_blocks, half)
+    pbo = math.fsum(w for value, w in logits if value <= 0.0) / n_splits
+    cumulative = 0.0
+    median_logit = 0.0
+    for median_logit, weight in sorted(logits):
+        cumulative += weight
+        if cumulative >= n_splits / 2:
+            break
+    return {
+        "blocks": num_blocks,
+        "windows_used": t_used,
+        "splits": n_splits,
+        "strategies": m,
+        "pbo": pbo,
+        "prob_is_winner_oos_nonpositive": oos_nonpos / n_splits,
+        "median_logit": median_logit,
+        "in_sample_tied_splits": tied_splits,
+        "max_holding_ms": int(max_holding_ms),
+        "embargo_ms": int(embargo_ms),
+        "avg_purged_train_windows": total_purged / n_splits,
+    }
+
+
+def trade_excursion_metrics(trades):
+    """Compute Lean-inspired per-trade MAE / MFE / EndTradeDrawdown summary over round-trip dicts."""
+    if not trades:
+        return {
+            "trade_count": 0,
+            "avg_mae_usd": 0.0,
+            "worst_mae_usd": 0.0,
+            "avg_mfe_usd": 0.0,
+            "max_mfe_usd": 0.0,
+            "avg_end_trade_drawdown_usd": 0.0,
+            "max_end_trade_drawdown_usd": 0.0,
+        }
+    maes, mfes, etds = [], [], []
+    for tr in trades:
+        mae = float(tr["mae_usd"])
+        mfe = float(tr["mfe_usd"])
+        pnl = float(tr["pnl_usd"])
+        if not (math.isfinite(mae) and math.isfinite(mfe) and math.isfinite(pnl)):
+            raise ValueError("trade excursion fields must be finite")
+        etd = float(tr.get("end_trade_drawdown_usd", max(0.0, mfe - pnl)))
+        maes.append(mae)
+        mfes.append(mfe)
+        etds.append(etd)
+    n = len(trades)
+    return {
+        "trade_count": n,
+        "avg_mae_usd": math.fsum(maes) / n,
+        "worst_mae_usd": min(maes),
+        "avg_mfe_usd": math.fsum(mfes) / n,
+        "max_mfe_usd": max(mfes),
+        "avg_end_trade_drawdown_usd": math.fsum(etds) / n,
+        "max_end_trade_drawdown_usd": max(etds),
     }
 
 

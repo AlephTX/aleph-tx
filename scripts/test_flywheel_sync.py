@@ -731,6 +731,76 @@ class FlywheelSyncTests(unittest.TestCase):
         self.assertTrue(capture.with_name(f"{capture.name}.evicted.json").exists())
         self.assertEqual(json.loads(store[ready_key])["verification"], "whole_download")
 
+    def test_drive_rate_limit_persists_across_runs_and_defers_other_archives(self) -> None:
+        capture_dir = self.root / "captures"
+        captures = []
+        for lane, number in (("bulk", 46), ("crypto", 45)):
+            directory = capture_dir / lane
+            directory.mkdir(parents=True)
+            captures.append(self._write_complete_tokyo_capture(
+                directory, f"tokyo-{lane}-20261205T111554Z-w{number}.ndjson.gz",
+            ))
+        storage = {}
+        calls = []
+        limited = True
+
+        def runner(cmd, **_kwargs):
+            operation, target = cmd[1], cmd[-1]
+            calls.append((operation, target))
+            for flag, value in (("--retries", "1"), ("--low-level-retries", "1"), ("--tpslimit", "2")):
+                self.assertEqual(cmd[cmd.index(flag) + 1], value)
+            if limited:
+                raise subprocess.CalledProcessError(
+                    1, cmd, stderr='googleapi: Error 403: quota, userRateLimitExceeded; synthetic secret marker',
+                )
+            if operation == "copyto":
+                storage[target] = Path(cmd[-2]).read_bytes()
+                output = ""
+            elif operation == "lsjson":
+                output = json.dumps({"Size": len(storage[target])})
+            else:
+                self.assertIn("--download", cmd)
+                output = sha256(storage[target]).hexdigest()
+            return subprocess.CompletedProcess(cmd, 0, stdout=output, stderr="")
+
+        def run(at):
+            return ship_public_bronze(
+                capture_dir, collector_region="tokyo", split_role="selection_dev", remote_dir="drive:",
+                drive_handoff=True, evict_after_verify=True, min_evict_age_secs=0,
+                which=lambda _: None, runner=runner, now_epoch=at,
+            )
+
+        now = 1_900_000_000
+        with mock.patch("sys.stderr") as stderr:
+            first = run(now)
+            second = run(now + 100)
+            third = run(now + 900)
+        self.assertEqual(calls, [("copyto", f"drive:/{captures[0].name}")] * 2)
+        self.assertEqual(first["drive_rate_limit_count"], 1)
+        self.assertEqual(first["drive_retry_not_before"], now + 900)
+        self.assertEqual(first["drive_deferred_count"], 1)
+        self.assertEqual(second["drive_deferred_count"], 2)
+        self.assertEqual(second["upload_failure_count"], 0)
+        self.assertEqual(third["drive_retry_not_before"], now + 2700)
+        self.assertEqual(third["pending_backup_count"], 2)
+        diagnostics = " ".join(str(call.args[0]) for call in stderr.write.call_args_list)
+        self.assertIn('"reason": "rate_limit"', diagnostics)
+        self.assertIn('"artifact": "archive"', diagnostics)
+        self.assertNotIn("synthetic secret marker", diagnostics)
+        self.assertTrue(all(capture.exists() for capture in captures))
+        self.assertTrue(all(not capture.with_name(capture.name + ".drive-complete.json").exists()
+                            for capture in captures))
+        self.assertTrue(captures[1].with_name(captures[1].name + ".bronze_manifest.json").is_file())
+
+        limited = False
+        finished = run(now + 2700)
+        self.assertEqual(finished["drive_deferred_count"], 0)
+        self.assertIsNone(finished["drive_retry_not_before"])
+        self.assertEqual(finished["pending_backup_count"], 0)
+        self.assertEqual(finished["shipped_count"], 2)
+        self.assertFalse((capture_dir / ".flywheel_drive_backoff.json").exists())
+        self.assertEqual(set(finished["evicted"]), {capture.name for capture in captures})
+
     def test_drive_handoff_excludes_presealed_holdout_even_with_a_receipt(self) -> None:
         capture_dir = self.root / "captures"
         lane = capture_dir / "crypto"

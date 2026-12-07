@@ -33,7 +33,7 @@ or restored to new inodes, and deduplicates each record before updating totals.
 
 ## Alerts
 
-The monitor evaluates alert rules every 15 seconds: feeder down, live unit failed (`aleph-tx-live` or `aleph-tx-arcus-xyz`), stale or missing quotes while `aleph-tx-live` is active, stale telemetry, private-stream gaps, dropped telemetry records, daily drawdown approaching the loss breaker, cross-venue imbalance while hedged, and host free disk space (`disk_space_low`, warning `< 8 GiB`, critical `< 3 GiB`). Daily drawdown uses the strategy's
+The monitor evaluates alert rules every 15 seconds: feeder down, live unit failed (`aleph-tx-live` or `aleph-tx-arcus-xyz`), stale or missing quotes while `aleph-tx-live` is active, stale telemetry, private-stream gaps, dropped telemetry records, daily drawdown approaching the loss breaker, cross-venue imbalance while hedged, flywheel archive upload failures/Drive rate-limit backoff (`flywheel_upload_failed`), and host free disk space (`disk_space_low`, warning `< 25 GiB`, critical `< 3 GiB`). Daily drawdown uses the strategy's
 persisted UTC-day equity baseline and configured `max_daily_loss_pct` from
 telemetry. It warns at 60% and turns critical at 90% of that limit. Snapshots
 without a baseline for the current UTC day cannot drive this alert. Active alerts appear
