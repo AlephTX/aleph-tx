@@ -9,8 +9,6 @@ use chrono::{
     DateTime, Datelike, Duration as ChronoDuration, NaiveDate, NaiveTime, Timelike, Weekday,
 };
 
-const DAY_MS: u64 = 86_400_000;
-const MINUTE_MS: u64 = 60_000;
 /// Standard 2-hour mandatory RWA pre-close flatten lead window before multi-day closures.
 pub const DEFAULT_RWA_FLATTEN_LEAD_MS: u64 = 7_200_000;
 /// Minimum closure gap (`>= 36h`) distinguishing weekends/holidays from overnight RTH breaks.
@@ -182,6 +180,21 @@ pub fn rwa_session_regime_at(now_ms: u64) -> SessionRegime {
     }
 }
 
+/// UTC Unix ms of the most recent US RTH close at or strictly before `now_ms`.
+pub fn prev_rwa_rth_close_ms(now_ms: u64) -> Option<u64> {
+    let (start_date, _) = utc_ms_to_et_date_minute(now_ms)?;
+    for day_off in 0..=15_i64 {
+        let date = start_date - ChronoDuration::days(day_off);
+        if let Some(close_min) = us_equity_rth_close_minute_et(date)
+            && let Some(close_ms) = et_date_minute_to_utc_ms(date, close_min)
+            && close_ms <= now_ms
+        {
+            return Some(close_ms);
+        }
+    }
+    None
+}
+
 /// UTC Unix ms of the next US RTH close at or strictly after `now_ms`.
 pub fn next_rwa_rth_close_ms(now_ms: u64) -> Option<u64> {
     let (start_date, _) = utc_ms_to_et_date_minute(now_ms)?;
@@ -225,23 +238,26 @@ pub fn is_in_rwa_pre_close_flatten_window(
     let Some(close_ms) = next_rwa_rth_close_ms(now_ms) else {
         return true;
     };
-    let Some(next_open_ms) = next_rwa_rth_open_ms(close_ms) else {
+    let Some(next_open_after_close_ms) = next_rwa_rth_open_ms(close_ms) else {
         return true;
     };
-    // Already inside a weekend/holiday/post-half-day closure (gap from today's close or earlier).
+    // Already inside a weekend/holiday/post-half-day closure (gap from most recent close to next open).
     let in_active_trading = us_equity_rth_close_minute_et(date)
         .is_some_and(|rth_close| (240..rth_close).contains(&minute));
-    if !in_active_trading && next_open_ms.saturating_sub(now_ms) >= min_closure_gap_ms {
-        return true;
+    if !in_active_trading {
+        let Some(prev_close_ms) = prev_rwa_rth_close_ms(now_ms) else {
+            return true;
+        };
+        let Some(next_open_now_ms) = next_rwa_rth_open_ms(now_ms) else {
+            return true;
+        };
+        if next_open_now_ms.saturating_sub(prev_close_ms) >= min_closure_gap_ms {
+            return true;
+        }
     }
     // Check upcoming close -> reopen gap (triggers flatten `flatten_lead_ms` before close).
-    let closure_gap = next_open_ms.saturating_sub(close_ms);
-    if closure_gap >= min_closure_gap_ms && now_ms >= close_ms.saturating_sub(flatten_lead_ms) {
-        return true;
-    }
-    // Also flatten if the next session is far away (> 1 day + buffer) right after a half-day postmarket.
-    let _ = (DAY_MS, MINUTE_MS);
-    false
+    let closure_gap = next_open_after_close_ms.saturating_sub(close_ms);
+    closure_gap >= min_closure_gap_ms && now_ms >= close_ms.saturating_sub(flatten_lead_ms)
 }
 
 #[cfg(test)]
@@ -315,6 +331,80 @@ mod tests {
         // Saturday afternoon (active closure): flatten = true.
         assert!(is_in_rwa_pre_close_flatten_window(
             et_ms(2026, 12, 5, 15, 0),
+            lead,
+            gap
+        ));
+    }
+
+    #[test]
+    fn pre_close_flatten_does_not_false_trigger_on_thursday_night_or_holiday_eve() {
+        let lead = DEFAULT_RWA_FLATTEN_LEAD_MS;
+        let gap = DEFAULT_MULTI_DAY_GAP_MS;
+
+        // Normal Thursday night / Friday pre-04:00 ET must NOT flatten 24h before Friday close.
+        for (y, m, d, hh, mm) in [
+            (2026, 11, 19, 16, 0),
+            (2026, 11, 19, 16, 30),
+            (2026, 11, 19, 23, 30),
+            (2026, 11, 20, 1, 0),
+            (2026, 11, 20, 3, 59),
+            (2026, 11, 20, 13, 59),
+        ] {
+            assert!(
+                !is_in_rwa_pre_close_flatten_window(et_ms(y, m, d, hh, mm), lead, gap),
+                "unexpected pre-close flatten at {y:04}-{m:02}-{d:02} {hh:02}:{mm:02} ET"
+            );
+        }
+
+        // Friday 14:00 ET onwards (<=2h before weekend) and entire weekend through Mon 03:59 ET DO flatten.
+        for (y, m, d, hh, mm) in [
+            (2026, 11, 20, 14, 0),
+            (2026, 11, 20, 16, 0),
+            (2026, 12, 6, 15, 0),
+            (2026, 12, 6, 23, 0),
+            (2026, 12, 7, 3, 59),
+        ] {
+            assert!(
+                is_in_rwa_pre_close_flatten_window(et_ms(y, m, d, hh, mm), lead, gap),
+                "expected flatten at {y:04}-{m:02}-{d:02} {hh:02}:{mm:02} ET"
+            );
+        }
+        assert!(!is_in_rwa_pre_close_flatten_window(
+            et_ms(2026, 12, 7, 4, 0),
+            lead,
+            gap
+        ));
+
+        // Holiday eve two days before Good Friday (Wed 2026-04-01 night / Thu 2026-04-02 early): Thu is a full trading day.
+        assert!(!is_in_rwa_pre_close_flatten_window(
+            et_ms(2026, 4, 1, 16, 30),
+            lead,
+            gap
+        ));
+        assert!(!is_in_rwa_pre_close_flatten_window(
+            et_ms(2026, 4, 2, 1, 0),
+            lead,
+            gap
+        ));
+
+        // Mid-week Thanksgiving (2026-11-26): Tue night does NOT flatten; Wed 14:00 ET & Thanksgiving DO; Black Friday 04:00 does NOT.
+        assert!(!is_in_rwa_pre_close_flatten_window(
+            et_ms(2026, 11, 24, 17, 0),
+            lead,
+            gap
+        ));
+        for (y, m, d, hh, mm) in [
+            (2026, 11, 25, 14, 0),
+            (2026, 11, 26, 12, 0),
+            (2026, 11, 26, 22, 0),
+        ] {
+            assert!(
+                is_in_rwa_pre_close_flatten_window(et_ms(y, m, d, hh, mm), lead, gap),
+                "expected Thanksgiving-window flatten at {y:04}-{m:02}-{d:02} {hh:02}:{mm:02} ET"
+            );
+        }
+        assert!(!is_in_rwa_pre_close_flatten_window(
+            et_ms(2026, 11, 27, 4, 0),
             lead,
             gap
         ));
