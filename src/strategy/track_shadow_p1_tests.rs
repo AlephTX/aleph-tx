@@ -258,6 +258,7 @@ fn setup_retired_and_active_bids(
         activated: true,
         reduce_only: false,
         base_qty: active_qty,
+        ..Track03OrderMeta::default()
     };
     crate::strategy::track03_shield::push_retired_order(
         &mut s.arms[0].retired_resting,
@@ -276,6 +277,7 @@ fn setup_retired_and_active_bids(
             activated: true,
             reduce_only: false,
             base_qty: retired_qty,
+            ..Track03OrderMeta::default()
         },
         t0,
         None,

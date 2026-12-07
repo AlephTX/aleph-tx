@@ -79,6 +79,9 @@ pub(super) fn align_depth_snapshot(
     max_skew_ms: u64,
     last_depth_recv_ms: &mut u64,
 ) -> Option<FastBookSnapshot> {
+    // Both `depth.timestamp_ns` (feeder `WriteDepth`) and `l1_slot.recv_ms`
+    // (`shadow/mod.rs` decoding `ShmBboMessage::timestamp_ns`) hold venue event
+    // time rather than wall-clock receipt time, so this comparison is same-domain.
     let depth_recv_ms = depth.timestamp_ns / 1_000_000;
     if depth_recv_ms == 0
         || depth_recv_ms < *last_depth_recv_ms

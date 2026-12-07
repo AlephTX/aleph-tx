@@ -351,5 +351,13 @@ mod tests {
         assert!(!carry_early_profit_exit_ready(
             2.5, 1.0, 0.5, 0.04, rh, 99.99, 100.01, 0.0
         ));
+        // Short Arcus / Long RH symmetry: locked +$0.04 (+4.0bp), closing at target_bid=99.99 vs rh.bid=100.00 (+1.0bp) => +5.0bp net.
+        assert!(carry_early_profit_exit_ready(
+            4.5, -1.0, 0.0, 0.04, rh, 99.99, 100.01, 0.0
+        ));
+        // Positive basis with unfavorable target_bid=100.02 (> rh.bid=100.00 -> -2.0bp): +4.0 - 2.0 = +2.0bp < 2.5bp -> does NOT false-trigger.
+        assert!(!carry_early_profit_exit_ready(
+            2.5, -1.0, 0.0, 0.04, rh, 100.02, 100.04, 0.0
+        ));
     }
 }

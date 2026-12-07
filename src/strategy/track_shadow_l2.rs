@@ -3,7 +3,10 @@
 //! Computes Cont-Kukanov-Stoikov 5-level geometrically decayed OFI ($\eta = 0.5$) with
 //! per-level Winsorization at $3\times$ L1 touch size using zero heap allocations.
 
-use super::{Track01ShadowSession, Track02ShadowSession};
+use super::{
+    QuoteSide, Track01ShadowSession, Track02ShadowSession, Track03ArmRuntime,
+    Track03CapacityTracker, Track03ShadowSession,
+};
 use crate::shm_book::{FastBookSnapshot, FastPriceLevels, MAX_SHM_DEPTH_LEVELS};
 use crate::strategy::defense_fsm::DefenseState;
 use crate::strategy::queue_priority_mm::QueuePriorityMmEngine;
@@ -394,6 +397,102 @@ impl Track02ShadowSession {
     }
 }
 
+impl Track03ShadowSession {
+    pub(super) fn flush_deferred_cancels(&mut self, idx: usize, now_ms: u64) -> u32 {
+        if self.capacity.is_in_hard_429_cooldown(now_ms) {
+            return 0;
+        }
+        let mut flushed = 0_u32;
+        for pos in (0..self.arms[idx].scratch_resting.len()).rev() {
+            if !self.arms[idx].resting_meta[pos].cancel_deferred {
+                continue;
+            }
+            let pending = self.arms[idx]
+                .pending_cancels
+                .is_pending(&self.arms[idx].scratch_resting[pos].client_id);
+            if pending {
+                self.arms[idx].resting_meta[pos].cancel_deferred = false;
+                self.arms[idx].resting_meta[pos].cancel_deferred_lead_shield = false;
+                continue;
+            }
+            if !self.capacity.admit_cancel_or_exit(now_ms) {
+                break;
+            }
+            let was_shield = self.arms[idx].resting_meta[pos].cancel_deferred_lead_shield;
+            let n_before = self.arms[idx].scratch_resting.len();
+            if self.arms[idx].apply_cancel_at(pos, now_ms) {
+                if self.arms[idx].scratch_resting.len() == n_before {
+                    self.arms[idx].resting_meta[pos].cancel_deferred = false;
+                    self.arms[idx].resting_meta[pos].cancel_deferred_lead_shield = false;
+                }
+                if was_shield {
+                    self.arms[idx].lead_shield_cancels += 1;
+                }
+                flushed += 1;
+            }
+        }
+        flushed
+    }
+
+    pub(super) fn evaluate_lead_shield_slot(
+        arm: &mut Track03ArmRuntime,
+        slot_idx: usize,
+        now_ms: u64,
+        obs_override: Option<crate::strategy::track03_shield::RefAnchorObservation>,
+        capacity: &mut Track03CapacityTracker,
+    ) -> u32 {
+        let Some(shield) = arm.lead_shield else {
+            return 0;
+        };
+        let max_age = arm.cfg.strategy.max_book_age_ms;
+        if obs_override.is_none()
+            && !arm.ref_slots[slot_idx]
+                .last_sample
+                .is_some_and(|(r_ms, ..)| now_ms >= r_ms && now_ms - r_ms <= max_age)
+        {
+            return 0;
+        }
+        let tb_ta = arm
+            .last_valid_target_touch
+            .map_or((0.0, 0.0), |t| (t.bid, t.ask));
+        let (slot, target_sweeps) = (&mut arm.ref_slots[slot_idx], &arm.sweep_tracker);
+        let (drop_bid, rise_ask) = shield.evaluate_anchor_action(
+            &mut slot.shield_anchor,
+            &slot.lead_sweep_tracker,
+            target_sweeps,
+            tb_ta,
+            now_ms,
+            obs_override,
+        );
+        if !(drop_bid || rise_ask) {
+            return 0;
+        }
+        arm.drain_pending_cancels(now_ms);
+        let mut fired = 0_u32;
+        for pos in (0..arm.scratch_resting.len()).rev() {
+            let q = &arm.scratch_resting[pos];
+            let hit =
+                (drop_bid && q.side == QuoteSide::Bid) || (rise_ask && q.side == QuoteSide::Ask);
+            let meta = arm.resting_meta[pos];
+            if hit
+                && !arm.is_pure_reducing_order(q.side, q.qty, meta)
+                && !arm.pending_cancels.is_pending(&q.client_id)
+            {
+                if capacity.admit_cancel_or_exit(now_ms) {
+                    if arm.apply_cancel_at(pos, now_ms) {
+                        arm.lead_shield_cancels += 1;
+                        fired += 1;
+                    }
+                } else {
+                    arm.resting_meta[pos].cancel_deferred = true;
+                    arm.resting_meta[pos].cancel_deferred_lead_shield = true;
+                }
+            }
+        }
+        fired
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::{t3_cfg, t3_touch};
@@ -547,6 +646,88 @@ mod tests {
             )
             .unwrap();
         assert!(s.report().orders_placed >= 6);
+    }
+
+    #[test]
+    fn track03_hard_429_deferred_cancel_flushes_on_first_post_cooldown_tick() {
+        let t0 = 1_795_564_800_000_u64;
+        let day = utc_day_from_ms(t0);
+        let mut cfg = t3_cfg();
+        cfg.arms[0].strategy.submit_rtt_ms = 0.0;
+        cfg.arms[0].strategy.quiet_regime_max_entry_vol_bps = None;
+        cfg.arms[0].cancel_delay_ms = 0;
+        cfg.arms[0].lead_cancel_shield = Some(
+            crate::strategy::track03_shield::LeadVenueCancelShieldConfig {
+                adverse_move_bps: 1.5,
+                min_ref_mid: 1e-6,
+                require_exceed_target_half_spread: false,
+                half_spread_mult: 1.0,
+                require_sweep_surge: false,
+                sweep_burst_window_ms: 250,
+                min_sweep_burst_notional_usd: 0.0,
+                min_sweep_burst_prints: 0,
+                anchor_window_ms: 250,
+                require_lead_book_collapse: false,
+                lead_l1_collapse_ratio: 0.40,
+            },
+        );
+        cfg.arms[0].strategy.max_book_age_ms = 5_000;
+        cfg.allowlisted_symbols = vec!["AAPL".to_string(), "META".to_string()];
+        let mut arm2 = cfg.arms[0].clone();
+        arm2.symbol = "META".to_string();
+        arm2.symbol_id = 1007;
+        cfg.arms.push(arm2);
+        cfg.capacity = Some(Track03CapacityConfig {
+            order_budget: Some(OrderBudgetConfig {
+                window_ms: 1_000,
+                max_weight_per_window: 5,
+                entry_soft_cap_pct: 80,
+                ..OrderBudgetConfig::default()
+            }),
+            batch_quota_mode: BatchQuotaMode::PerTransaction,
+            reserve_cancel_headroom: false,
+            enforce_hard_429_cooldown_ms: Some(1_000),
+            ..Track03CapacityConfig::default()
+        });
+        let mut s = Track03ShadowSession::new(cfg, day).unwrap();
+
+        let _ = s
+            .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 50.0, t0), day)
+            .unwrap();
+        let _ = s
+            .on_target_bbo(1007, t0, t3_touch(99.98, 100.02, 50.0, t0), day)
+            .unwrap();
+        assert_eq!(s.arms[1].scratch_resting.len(), 2);
+
+        // Arm 1006 shifts and trips 429 cooldown at t0 + 100.
+        let _ = s
+            .on_target_bbo(1006, t0 + 100, t3_touch(99.50, 99.54, 50.0, t0 + 100), day)
+            .unwrap();
+        assert!(s.report().capacity.hard_429_triggers >= 1);
+
+        // During cooldown, reference drop on exchange 7 triggers lead shield on 1007 bid -> deferred.
+        let _ = s.on_reference_touch(1007, 7, t0 + 200, t3_touch(99.98, 100.02, 50.0, t0 + 200));
+        let _ = s.on_reference_touch(1007, 7, t0 + 300, t3_touch(99.70, 99.74, 50.0, t0 + 300));
+        assert_eq!(s.arms[1].lead_shield_cancels, 0);
+
+        // First post-cooldown print tick (at t0 + 1_500 > 1_100 cooldown & 1_000 window)
+        // with NO second adverse move must flush the deferred shield cancel BEFORE fill!
+        let filled = s
+            .on_trade_print(crate::strategy::track_shadow::Track03TradePrintInput {
+                symbol_id: 1007,
+                now_ms: t0 + 1_500,
+                price: 99.97,
+                size: 1.0,
+                is_buy_aggressor: false,
+                recv_ms: t0 + 1_500,
+                utc_day: day,
+            })
+            .unwrap();
+        assert!(
+            !filled,
+            "deferred shield cancel must flush before print fill"
+        );
+        assert_eq!(s.arms[1].lead_shield_cancels, 1);
     }
 }
 

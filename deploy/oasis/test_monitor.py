@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 import monitor
-from alerts import Alerter
+from alerts import Alerter, evaluate
 from telemetry_store import TelemetryStore
 
 SAMPLE_CHRONYC_FAST = """\
@@ -439,6 +439,38 @@ class FlywheelMonitorTest(unittest.TestCase):
             self.assertEqual(status["state"], "unavailable")
             self.assertEqual(status["path"], str(capture))
             self.assertNotIn("free_gib", status)
+
+    def test_parse_flywheel_journal_handles_nested_shipped_objects_and_alert(self) -> None:
+        journal = json.dumps(
+            {
+                "shipped": [{"capture": "tokyo-rwa-w47.ndjson.gz", "bytes": 12345}],
+                "upload_failure_count": 2,
+                "drive_rate_limit_count": 0,
+                "drive_deferred_count": 1,
+                "available_bytes": 50_000_000_000,
+            },
+            indent=2,
+        )
+        parsed = monitor.parse_flywheel_journal(journal)
+        self.assertEqual(parsed.get("upload_failure_count"), 2)
+        self.assertEqual(parsed.get("drive_deferred_count"), 1)
+        self.assertEqual(parsed.get("available_bytes"), 50_000_000_000)
+
+        active_alerts = evaluate(
+            {
+                "services": {"aleph-tx-flywheel": {"active": True}},
+                "disk": {"state": "ok", "free_gib": 50.0, "used_pct": 50.0},
+                "clock": {"synchronized": True, "offset_ms": 0.1},
+                "flywheel": {
+                    **parsed,
+                    "journal_state": "ok",
+                    "backoff_active": False,
+                },
+            },
+            {},
+            1_796_525_000_000,
+        )
+        self.assertIn("flywheel_upload_failed", {a["key"] for a in active_alerts})
 
 
 if __name__ == "__main__":

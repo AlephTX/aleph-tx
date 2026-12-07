@@ -254,7 +254,13 @@ impl Track01ArmRuntime {
         pos.side.sign() * (exit_px - pos.entry_px) * pos.qty
     }
 
-    pub(super) fn enter(&mut self, side: LeadLagSide, tgt_touch: LeadLagTouch, notional: f64) {
+    pub(super) fn enter(
+        &mut self,
+        side: LeadLagSide,
+        tgt_touch: LeadLagTouch,
+        notional: f64,
+        now_ms: u64,
+    ) {
         let entry_px = match side {
             LeadLagSide::Long => tgt_touch.ask,
             LeadLagSide::Short => tgt_touch.bid,
@@ -265,11 +271,8 @@ impl Track01ArmRuntime {
         self.total_fees_usd += entry_fee;
         self.traded_notional_usd += notional;
         self.engine.update_entry_tgt_mid(tgt_touch.mid());
-        self.markouts.record_fill(
-            matches!(side, LeadLagSide::Long),
-            entry_px,
-            tgt_touch.recv_ms,
-        );
+        self.markouts
+            .record_fill(matches!(side, LeadLagSide::Long), entry_px, now_ms);
         self.passive_exit.state = PassiveExitState::Unquoted;
         self.open_pos = Some(OpenShadowPos {
             side,
@@ -350,7 +353,7 @@ impl Track01ArmRuntime {
                     buy_aggressor,
                     fill_notional / entry_px,
                 );
-                self.enter(pe.side, tgt_touch, fill_notional);
+                self.enter(pe.side, tgt_touch, fill_notional, now_ms);
             } else {
                 self.engine.clear_position();
                 self.skips += 1;
@@ -631,7 +634,7 @@ impl Track01ArmRuntime {
                     notional / px,
                 );
             }
-            self.enter(side, tgt_touch, notional);
+            self.enter(side, tgt_touch, notional, now_ms);
         } else {
             self.pending_entry = Some(PendingTrack01Entry {
                 side,
@@ -733,5 +736,64 @@ mod drain_tests {
         );
         assert_eq!(session.report().pending_entry_notional_usd, 0.0);
         assert_eq!(step(&mut session, 3_351, 99.70, 100.0), None);
+    }
+
+    #[test]
+    fn track01_markout_horizon_uses_fill_now_ms_not_stale_quote_recv_ms() {
+        let mut cfg = t1_cfg();
+        cfg.arms[0].strategy.taker_delay_ms = 0;
+        let mut session = Track01ShadowSession::new(cfg, 0).unwrap();
+        let t0 = 1_795_564_800_000_u64;
+        let day = utc_day_from_ms(t0);
+        // Warm up across warmup_ms = 1_000ms.
+        for off in (0..=1_100).step_by(100) {
+            let now = t0 + off;
+            let t = ll_touch(99.99, 100.01, now);
+            step_t1(&mut session, 1002, now, (t, t), (10.0, 10.0), day).unwrap();
+        }
+        // Enter at `fill_ts = t0 + 1_600` while target quote `recv_ms = t0 + 1_100` (500ms older).
+        let fill_ts = t0 + 1_600;
+        let ref_jump = ll_touch(100.19, 100.21, fill_ts);
+        let tgt_old_recv = ll_touch(99.99, 100.01, t0 + 1_100);
+        step_t1(
+            &mut session,
+            1002,
+            fill_ts,
+            (ref_jump, tgt_old_recv),
+            (10.0, 10.0),
+            day,
+        )
+        .unwrap();
+        assert!(session.report().arms[0].traded_notional_usd > 0.0);
+
+        // At `t0 + 11_200` (10_100ms after `tgt.recv_ms`, but only 9_600ms after `fill_ts`), markout must NOT yet mature.
+        let before_horizon = t0 + 11_200;
+        let ref_mid = ll_touch(100.19, 100.21, before_horizon);
+        let tgt_moved = ll_touch(100.19, 100.21, before_horizon);
+        step_t1(
+            &mut session,
+            1002,
+            before_horizon,
+            (ref_mid, tgt_moved),
+            (10.0, 10.0),
+            day,
+        )
+        .unwrap();
+        assert_eq!(session.arms[0].markouts.ewmas().0, 0.0);
+
+        // After full 10_000ms from `fill_ts` (`t0 + 11_600`), positive markout matures cleanly.
+        let at_horizon = fill_ts + 10_000;
+        let ref_later = ll_touch(100.19, 100.21, at_horizon);
+        let tgt_later = ll_touch(100.19, 100.21, at_horizon);
+        step_t1(
+            &mut session,
+            1002,
+            at_horizon,
+            (ref_later, tgt_later),
+            (10.0, 10.0),
+            day,
+        )
+        .unwrap();
+        assert!(session.arms[0].markouts.ewmas().0 > 1.0);
     }
 }

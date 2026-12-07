@@ -2507,6 +2507,8 @@ struct Track03OrderMeta {
     activated: bool,
     reduce_only: bool,
     base_qty: f64,
+    cancel_deferred: bool,
+    cancel_deferred_lead_shield: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3493,10 +3495,12 @@ impl Track03ShadowSession {
                 received_at_ms: ref_touch.recv_ms,
             });
         }
+        let flushed = self.flush_deferred_cancels(idx, now_ms);
+        let arm = &mut self.arms[idx];
         let mut shield_cancels = 0_u32;
         if let Some(shield) = arm.lead_shield {
             let scfg = shield.cfg();
-            if let Some(obs) = slot.shield_anchor.observe(
+            if let Some(obs) = arm.ref_slots[slot_idx].shield_anchor.observe(
                 now_ms,
                 ref_touch.bid,
                 ref_touch.ask,
@@ -3513,70 +3517,18 @@ impl Track03ShadowSession {
                 );
             }
         }
-        if shield_cancels > 0 {
+        let total_cancels = shield_cancels.saturating_add(flushed);
+        if total_cancels > 0 {
             self.capacity.record_step_exp(
                 now_ms,
                 0,
-                shield_cancels,
+                total_cancels,
                 0,
                 0,
                 self.portfolio_exposure(),
             );
         }
         true
-    }
-
-    fn evaluate_lead_shield_slot(
-        arm: &mut Track03ArmRuntime,
-        slot_idx: usize,
-        now_ms: u64,
-        obs_override: Option<crate::strategy::track03_shield::RefAnchorObservation>,
-        capacity: &mut Track03CapacityTracker,
-    ) -> u32 {
-        let Some(shield) = arm.lead_shield else {
-            return 0;
-        };
-        let max_age = arm.cfg.strategy.max_book_age_ms;
-        if obs_override.is_none()
-            && !arm.ref_slots[slot_idx]
-                .last_sample
-                .is_some_and(|(r_ms, ..)| now_ms >= r_ms && now_ms - r_ms <= max_age)
-        {
-            return 0;
-        }
-        let tb_ta = arm
-            .last_valid_target_touch
-            .map_or((0.0, 0.0), |t| (t.bid, t.ask));
-        let (slot, target_sweeps) = (&mut arm.ref_slots[slot_idx], &arm.sweep_tracker);
-        let (drop_bid, rise_ask) = shield.evaluate_anchor_action(
-            &mut slot.shield_anchor,
-            &slot.lead_sweep_tracker,
-            target_sweeps,
-            tb_ta,
-            now_ms,
-            obs_override,
-        );
-        if !(drop_bid || rise_ask) {
-            return 0;
-        }
-        arm.drain_pending_cancels(now_ms);
-        let mut fired = 0_u32;
-        for pos in (0..arm.scratch_resting.len()).rev() {
-            let q = &arm.scratch_resting[pos];
-            let hit =
-                (drop_bid && q.side == QuoteSide::Bid) || (rise_ask && q.side == QuoteSide::Ask);
-            let meta = arm.resting_meta[pos];
-            if hit
-                && !arm.is_pure_reducing_order(q.side, q.qty, meta)
-                && !arm.pending_cancels.is_pending(&q.client_id)
-                && capacity.admit_cancel_or_exit(now_ms)
-                && arm.apply_cancel_at(pos, now_ms)
-            {
-                arm.lead_shield_cancels += 1;
-                fired += 1;
-            }
-        }
-        fired
     }
 
     /// Record a lead-venue aggressive trade print and evaluate immediate shield cancels.
@@ -3625,6 +3577,8 @@ impl Track03ShadowSession {
         else {
             return false;
         };
+        let flushed = self.flush_deferred_cancels(idx, inp.now_ms);
+        let arm = &mut self.arms[idx];
         arm.ref_slots[slot_idx].lead_sweep_tracker.record(
             inp.now_ms,
             inp.is_buy_aggressor,
@@ -3632,9 +3586,16 @@ impl Track03ShadowSession {
         );
         let sc =
             Self::evaluate_lead_shield_slot(arm, slot_idx, inp.now_ms, None, &mut self.capacity);
-        if sc > 0 {
-            self.capacity
-                .record_step_exp(inp.now_ms, 0, sc, 0, 0, self.portfolio_exposure());
+        let total_cancels = sc.saturating_add(flushed);
+        if total_cancels > 0 {
+            self.capacity.record_step_exp(
+                inp.now_ms,
+                0,
+                total_cancels,
+                0,
+                0,
+                self.portfolio_exposure(),
+            );
         }
         true
     }
@@ -3781,8 +3742,10 @@ impl Track03ShadowSession {
 
             arm.mature_markouts(target_touch.mid(), now_ms);
             arm.activate_arrivals(now_ms, bb, bsz, ba, asz);
+            arm.drain_pending_cancels(now_ms);
             ioc_exited
         };
+        let deferred_cancels = self.flush_deferred_cancels(idx, now_ms) as usize;
 
         // Check MTM equity & daily loss brake before sizing any new quotes.
         self.check_equity_and_drawdown(now_ms, utc_day);
@@ -3940,17 +3903,19 @@ impl Track03ShadowSession {
                             let (r, ro) =
                                 (&arm.scratch_resting[pos], arm.resting_meta[pos].reduce_only);
                             let (r_side, r_qty) = (r.side, r.qty);
-                            if self.capacity.admit_cancel_or_exit(now_ms)
-                                && arm.apply_cancel_at(pos, now_ms)
-                            {
-                                cancelled += 1;
-                                exp.on_cancel(
-                                    arm.cfg.cancel_delay_ms,
-                                    r_side,
-                                    r_qty,
-                                    target_touch.mid(),
-                                    ro,
-                                );
+                            if self.capacity.admit_cancel_or_exit(now_ms) {
+                                if arm.apply_cancel_at(pos, now_ms) {
+                                    cancelled += 1;
+                                    exp.on_cancel(
+                                        arm.cfg.cancel_delay_ms,
+                                        r_side,
+                                        r_qty,
+                                        target_touch.mid(),
+                                        ro,
+                                    );
+                                }
+                            } else {
+                                arm.resting_meta[pos].cancel_deferred = true;
                             }
                         }
                     }
@@ -4012,17 +3977,19 @@ impl Track03ShadowSession {
                                 || oversized_for_scale
                                 || net_breach
                             {
-                                if self.capacity.admit_cancel_or_exit(now_ms)
-                                    && arm.apply_cancel_at(pos, now_ms)
-                                {
-                                    cancelled += 1;
-                                    exp.on_cancel(
-                                        arm.cfg.cancel_delay_ms,
-                                        side,
-                                        qty,
-                                        target_touch.mid(),
-                                        is_pure_reduce,
-                                    );
+                                if self.capacity.admit_cancel_or_exit(now_ms) {
+                                    if arm.apply_cancel_at(pos, now_ms) {
+                                        cancelled += 1;
+                                        exp.on_cancel(
+                                            arm.cfg.cancel_delay_ms,
+                                            side,
+                                            qty,
+                                            target_touch.mid(),
+                                            is_pure_reduce,
+                                        );
+                                    }
+                                } else {
+                                    arm.resting_meta[pos].cancel_deferred = true;
                                 }
                                 if defense_blocks_keep {
                                     defense_blocked_entries += 1;
@@ -4163,6 +4130,8 @@ impl Track03ShadowSession {
                             activated,
                             reduce_only,
                             base_qty: qty,
+                            cancel_deferred: false,
+                            cancel_deferred_lead_shield: false,
                         };
                         arm.orders_placed += 1;
                         placed += 1;
@@ -4213,7 +4182,7 @@ impl Track03ShadowSession {
         self.capacity.record_step_exp(
             now_ms,
             placed as u32,
-            cancelled as u32,
+            (cancelled + deferred_cancels) as u32,
             iocs,
             fills_delta,
             self.portfolio_exposure(),
@@ -4273,7 +4242,7 @@ impl Track03ShadowSession {
         }
         let in_terminal_drain = self.in_terminal_drain(now_ms);
         let fills_before = self.arms[idx].maker_fills + self.arms[idx].taker_exits;
-        let (filled_any, iocs) = {
+        {
             let arm = &mut self.arms[idx];
             if arm
                 .target_feed
@@ -4292,10 +4261,17 @@ impl Track03ShadowSession {
             let Some(touch) = arm.last_valid_target_touch else {
                 return Ok(false);
             };
-            // Advance the lifecycle on receipt. Match against the print's own
-            // modeled venue interval and recognize any fill at dispatch time.
+            // Advance the lifecycle on receipt and flush any 429-deferred cancels
+            // before matching this print against resting quotes.
             arm.activate_arrivals(recv_ms, touch.bid, touch.bid_sz, touch.ask, touch.ask_sz);
             arm.drain_pending_cancels(recv_ms);
+        }
+        let deferred_flushed = self.flush_deferred_cancels(idx, now_ms);
+        let (filled_any, iocs) = {
+            let arm = &mut self.arms[idx];
+            let Some(touch) = arm.last_valid_target_touch else {
+                return Ok(false);
+            };
             if record_in_sweep_tracker {
                 arm.sweep_tracker
                     .record(now_ms, is_buy_aggressor, price * size);
@@ -4490,8 +4466,14 @@ impl Track03ShadowSession {
         }
         let fills_delta =
             (self.arms[idx].maker_fills + self.arms[idx].taker_exits).saturating_sub(fills_before);
-        self.capacity
-            .record_step_exp(now_ms, 0, sc, iocs, fills_delta, self.portfolio_exposure());
+        self.capacity.record_step_exp(
+            now_ms,
+            0,
+            sc.saturating_add(deferred_flushed),
+            iocs,
+            fills_delta,
+            self.portfolio_exposure(),
+        );
         self.check_equity_and_drawdown(now_ms, utc_day);
         Ok(filled_any)
     }

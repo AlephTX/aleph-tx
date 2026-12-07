@@ -1912,9 +1912,16 @@ impl QueuePriorityMmEngine {
         if self.cfg.tfi_ewma_tau_ms <= 0.0 || !signed_norm.is_finite() {
             return;
         }
+        self.decay_tfi_to(now_ms);
+        let is_stale_order = self
+            .last_tfi_ts_ms
+            .is_some_and(|prev| prev.saturating_sub(now_ms) > self.cfg.max_book_age_ms);
+        if is_stale_order {
+            return;
+        }
         let s = signed_norm.clamp(-1.0, 1.0);
-        self.tfi_signed_vol_ewma = s;
-        self.tfi_total_vol_ewma = 1.0;
+        self.tfi_signed_vol_ewma += s;
+        self.tfi_total_vol_ewma += 1.0;
         self.last_tfi_ts_ms = Some(self.last_tfi_ts_ms.map_or(now_ms, |prev| prev.max(now_ms)));
     }
 
@@ -3862,6 +3869,34 @@ mod tests {
             ask_px > 100.13,
             "positive cross-venue fair shift must raise opening ask above 100.13, got {ask_px}"
         );
+    }
+
+    #[test]
+    fn observe_signed_flow_accumulates_ewma_and_respects_decay() {
+        let mut cfg = QueuePriorityMmConfig {
+            tfi_ewma_tau_ms: 1_000.0,
+            max_book_age_ms: 5_000,
+            ..Default::default()
+        };
+        let mut eng = QueuePriorityMmEngine::new(cfg.clone()).unwrap();
+        let t0 = 1_795_564_800_000_u64;
+        eng.observe_signed_flow(1.0, t0);
+        assert!((eng.current_tfi_norm(t0) - 1.0).abs() < 1e-12);
+
+        // One tau later, an opposite -1.0 observation must average against the decayed +1.0, not overwrite it.
+        eng.observe_signed_flow(-1.0, t0 + 1_000);
+        let mid_norm = eng.current_tfi_norm(t0 + 1_000);
+        assert!(
+            mid_norm > -0.6 && mid_norm < -0.3,
+            "expected decayed EWMA blend in (-0.6, -0.3), got {mid_norm}"
+        );
+
+        // Jumping past max_book_age_ms resets stale EWMA state cleanly.
+        assert_eq!(eng.current_tfi_norm(t0 + 10_000), 0.0);
+        cfg.tfi_ewma_tau_ms = 0.0;
+        let mut disabled = QueuePriorityMmEngine::new(cfg).unwrap();
+        disabled.observe_signed_flow(1.0, t0);
+        assert_eq!(disabled.current_tfi_norm(t0), 0.0);
     }
 }
 

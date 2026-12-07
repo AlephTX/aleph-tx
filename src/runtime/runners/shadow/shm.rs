@@ -6,6 +6,7 @@ use crate::strategy::track_shadow::{
     Track02MakerBboCrossInput, Track02ShadowConfig, Track02ShadowSession, Track03ShadowConfig,
     Track03ShadowSession, Track03Touch, utc_day_from_ms,
 };
+use aleph_abi::DEPTH_LEVELS;
 use aleph_domain::{Clock, SystemClock};
 use anyhow::Result;
 use std::collections::HashMap;
@@ -76,6 +77,7 @@ pub fn run_shm_with_clock<C: Clock>(
         ),
         TrackKind::Track03 => shm_track03(
             &mut reader,
+            depth_reader.as_ref(),
             config_path,
             init_day,
             start_mono_ns,
@@ -288,6 +290,7 @@ fn shm_track02<C: Clock>(
 
 fn shm_track03<C: Clock>(
     reader: &mut ShmReader,
+    depth_reader: Option<&aleph_shm::ShmDepthReader>,
     config_path: &Path,
     init_day: i32,
     start_mono_ns: u64,
@@ -301,6 +304,8 @@ fn shm_track03<C: Clock>(
         .arm_ids()
         .map(|(sym, tgt, refs)| (sym, (tgt, refs.to_vec())))
         .collect();
+    let mut last_depth_recv_ms: HashMap<u16, u64> =
+        routes.keys().map(|&sym_id| (sym_id, 0_u64)).collect();
     while clock.now_monotonic_ns().0.saturating_sub(start_mono_ns) < deadline_ns {
         let mut progressed = false;
         while let Some(symbol_id) = reader.try_poll() {
@@ -349,7 +354,38 @@ fn shm_track03<C: Clock>(
             };
             let utc_day = utc_day_from_ms(now_ms);
             let _ = session.on_bbo_cross_diagnostic(symbol_id, now_ms, target_touch, utc_day)?;
-            let _ = session.on_target_bbo(symbol_id, now_ms, target_touch, utc_day)?;
+            if let (Some(dr), Some(prev_ms)) =
+                (depth_reader, last_depth_recv_ms.get_mut(&symbol_id))
+                && let Some(l2_snap) = super::depth::decode_aligned_l2_snapshot(
+                    dr,
+                    symbol_id,
+                    *tgt_exch,
+                    &tgt_slot,
+                    super::depth::DEFAULT_MAX_L2_L1_SKEW_MS,
+                    prev_ms,
+                )
+            {
+                let mut bids = [(0.0_f64, 0.0_f64); DEPTH_LEVELS];
+                let mut asks = [(0.0_f64, 0.0_f64); DEPTH_LEVELS];
+                let nb = l2_snap.bids.as_slice().len().min(DEPTH_LEVELS);
+                let na = l2_snap.asks.as_slice().len().min(DEPTH_LEVELS);
+                for (dst, lvl) in bids.iter_mut().zip(l2_snap.bids.as_slice().iter()) {
+                    *dst = (lvl.price, lvl.size);
+                }
+                for (dst, lvl) in asks.iter_mut().zip(l2_snap.asks.as_slice().iter()) {
+                    *dst = (lvl.price, lvl.size);
+                }
+                let _ = session.on_target_l2_bbo(
+                    symbol_id,
+                    now_ms,
+                    &bids[..nb],
+                    &asks[..na],
+                    tgt_slot.recv_ms,
+                    utc_day,
+                )?;
+            } else {
+                let _ = session.on_target_bbo(symbol_id, now_ms, target_touch, utc_day)?;
+            }
         }
         if !progressed {
             std::thread::sleep(Duration::from_millis(1));

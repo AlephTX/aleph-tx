@@ -542,36 +542,31 @@ def parse_flywheel_journal(text: str) -> dict[str, Any]:
     summary: dict[str, Any] = {}
     summary_end_idx = -1
     lines = text.splitlines()
-    idx = 0
-    while idx < len(lines):
-        stripped = lines[idx].strip()
-        if stripped == "{":
-            buf = [lines[idx]]
-            end = idx + 1
-            while end < len(lines):
-                buf.append(lines[end])
-                if lines[end].strip() == "}":
-                    break
-                end += 1
-            if end < len(lines):
+    if lines:
+        decoder = json.JSONDecoder()
+        offsets: list[int] = []
+        pos = 0
+        for line in lines:
+            offsets.append(pos)
+            pos += len(line) + 1
+        full_text = "\n".join(lines)
+        idx = 0
+        while idx < len(lines):
+            stripped = lines[idx].strip()
+            if stripped.startswith("{"):
+                start = offsets[idx] + lines[idx].find("{")
                 try:
-                    parsed = json.loads("\n".join(buf))
+                    parsed, end_pos = decoder.raw_decode(full_text, start)
                 except ValueError:
                     parsed = None
+                    end_pos = -1
                 if isinstance(parsed, dict) and "upload_failure_count" in parsed:
+                    end_line = full_text.count("\n", 0, max(end_pos - 1, start))
                     summary = parsed
-                    summary_end_idx = end
-                    idx = end + 1
+                    summary_end_idx = end_line
+                    idx = end_line + 1
                     continue
-        elif stripped.startswith("{") and stripped.endswith("}"):
-            try:
-                parsed = json.loads(stripped)
-            except ValueError:
-                parsed = None
-            if isinstance(parsed, dict) and "upload_failure_count" in parsed:
-                summary = parsed
-                summary_end_idx = idx
-        idx += 1
+            idx += 1
 
     trailing_failures: list[dict[str, Any]] = []
     for line in lines[summary_end_idx + 1:]:
