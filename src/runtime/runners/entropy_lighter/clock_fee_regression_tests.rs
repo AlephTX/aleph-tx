@@ -368,6 +368,7 @@ async fn resting_alo_fill_reports_its_limit_while_unknown_ioc_price_stays_unveri
         lighter_transaction_time: 10_000,
         shm_verified: false,
         flat_start_verified: true,
+        ws: super::ws_state::EntropyLighterWsBundle::disabled(),
     };
     let lt_trading =
         LighterTrading::mock_multi_lane_test_client("http://127.0.0.1:9", 1, 7, None, None);

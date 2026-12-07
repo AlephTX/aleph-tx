@@ -155,8 +155,43 @@ async fn poll_resting_terminal(
     resting_oid: u64,
     before_pos: Decimal,
 ) -> Result<(Decimal, u64)> {
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    let hl_ws = handles.ws.hl_ws.as_ref();
+    let mut last_lost = hl_ws.map_or(0, |ws| ws.stream_lost_count());
+    let mut initial_rest_checked = false;
     loop {
+        if let Some(ws) = hl_ws
+            && ws.is_ready()
+        {
+            let lost_now = ws.stream_lost_count();
+            let need_gap_sync = lost_now != last_lost;
+            last_lost = lost_now;
+            let notified = ws.notified();
+            if let Some(loc) = ws.lookup_order(identity.cloid, resting_oid)
+                && loc.status != "open"
+                && let Ok(dex_state) = handles
+                    .hl_info
+                    .account_state_for_dex(&handles.hl_account, &handles.cfg.hl_dex)
+                    .await
+                && let Some(confirmed) = verify_hl_resting_cancel_terminal_with_watermark(
+                    identity,
+                    Some(resting_oid),
+                    before_pos,
+                    &crate::exchanges::hyperliquid::OrderLookup::Found(loc),
+                    &[],
+                    &dex_state,
+                    &handles.hl_market.asset.name,
+                )?
+            {
+                return Ok((confirmed, dex_state.time));
+            }
+            if !need_gap_sync {
+                let _ = tokio::time::timeout(Duration::from_millis(500), notified).await;
+                continue;
+            }
+        } else if !initial_rest_checked {
+            initial_rest_checked = true;
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
         if let Ok(open_orders) = handles
             .hl_info
             .open_orders_for_dex(&handles.hl_account, &handles.cfg.hl_dex)

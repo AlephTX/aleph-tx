@@ -1,8 +1,7 @@
 use super::{
     ARCUS_LIST_PAGE_LIMIT, ARCUS_MIN_HISTORY_BOUND_US, arcus_filled_qty, classify_rate_limit_error,
-    is_order_not_found_error, to_arcus_side, to_lighter_side,
+    is_order_not_found_error, to_arcus_side,
 };
-use crate::exchange::{OrderParams as LighterOrderParams, OrderType as LighterOrderType};
 use crate::exchanges::arcus::{
     self, Account as ArcusAccount, ArcusInfo, ArcusTrading, CancelLease, HistoryWindow,
     LimitOrder as ArcusLimitOrder, Market as ArcusMarket, Network as ArcusNetwork,
@@ -316,6 +315,9 @@ pub(crate) trait CanaryVenueApi: Send + Sync {
     async fn arcus_renew_cancel_lease(&self, lease: &mut CancelLease) -> Result<()>;
     async fn arcus_disarm_cancel_lease(&self) -> Result<()>;
     async fn rh_active_orders_count(&self) -> Result<usize>;
+    async fn rh_drain_ws_entry_blocked(&self, _now_ms: u64) -> bool {
+        false
+    }
     async fn rh_position_and_equity(&self, include_equity: bool) -> Result<RhAccountSnap>;
     async fn rh_place_ioc_hedge(
         &self,
@@ -352,6 +354,7 @@ pub(crate) struct LiveVenueApi {
     pub(crate) arc_info: ArcusInfo,
     pub(crate) arc_trading: ArcusTrading,
     pub(crate) lighter_trading: LighterTrading,
+    pub(crate) lighter_ws: super::lighter_ws::ArcusLighterWs,
     pub(crate) http: reqwest::Client,
     pub(crate) rh_url: &'static str,
     pub(crate) rh_account_idx: i64,
@@ -360,14 +363,29 @@ pub(crate) struct LiveVenueApi {
 
 impl LiveVenueApi {
     async fn fetch_rh_account_entry(&self) -> Result<RhAccountEntry> {
+        let now_ms = self.clock.now_unix_ms();
+        self.lighter_ws.waf_breaker().ensure_rest_allowed()?;
         let url = format!(
             "{}/api/v1/account?by=index&value={}",
             self.rh_url, self.rh_account_idx
         );
-        let resp = self.http.get(url).send().await?;
+        let resp = self.http.get(url).send().await.inspect_err(|err| {
+            self.lighter_ws
+                .waf_breaker()
+                .observe_error(&anyhow::anyhow!("{err:#}"), now_ms);
+        })?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
+            if crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker::is_waf_or_405(
+                Some(status.as_u16()),
+                &body,
+            ) {
+                self.lighter_ws.waf_breaker().trip(
+                    format!("Lighter /api/v1/account HTTP {}", status.as_u16()),
+                    now_ms,
+                );
+            }
             bail!("Lighter-RH /api/v1/account HTTP {}: {}", status, body);
         }
         let parsed: RhAccountsResp = resp.json().await?;
@@ -619,12 +637,22 @@ impl CanaryVenueApi for LiveVenueApi {
         Ok(())
     }
 
+    async fn rh_drain_ws_entry_blocked(&self, now_ms: u64) -> bool {
+        self.lighter_ws.drain_and_is_entry_blocked(now_ms).await
+    }
+
     async fn rh_active_orders_count(&self) -> Result<usize> {
-        Ok(self.lighter_trading.get_active_orders().await?.len())
+        self.lighter_ws
+            .active_orders_count(&self.lighter_trading, self.clock.now_unix_ms())
+            .await
     }
 
     async fn rh_position_and_equity(&self, include_equity: bool) -> Result<RhAccountSnap> {
-        let ev = self.lighter_trading.position_evidence().await?;
+        let now_ms = self.clock.now_unix_ms();
+        let ev = self
+            .lighter_ws
+            .position_evidence(&self.lighter_trading, now_ms)
+            .await?;
         let (equity_usd, account_type) = if include_equity {
             let entry = self.fetch_rh_account_entry().await?;
             (Some(parse_rh_equity(&entry)?), entry.account_type)
@@ -644,17 +672,15 @@ impl CanaryVenueApi for LiveVenueApi {
         coi: i64,
         market: i64,
     ) -> Result<Option<crate::exchanges::lighter::trading::recovery::HistoricalOrder>> {
-        use crate::exchanges::lighter::trading::recovery::{OrderState, order_state};
-        let records = self
-            .lighter_trading
-            .account_orders_by_client_ids(&[coi])
-            .await?;
-        Ok(
-            match order_state(&records, coi, self.rh_account_idx, market)? {
-                OrderState::Terminal { order, .. } => Some(order.clone()),
-                _ => None,
-            },
-        )
+        self.lighter_ws
+            .terminal_order(
+                &self.lighter_trading,
+                coi,
+                self.rh_account_idx,
+                market,
+                self.clock.now_unix_ms(),
+            )
+            .await
     }
     async fn rh_place_ioc_hedge(
         &self,
@@ -663,25 +689,16 @@ impl CanaryVenueApi for LiveVenueApi {
         limit_price: f64,
         on_signed: &mut (dyn FnMut(i64) -> Result<()> + Send),
     ) -> Result<i64> {
-        use crate::exchanges::lighter::trading::pre_send::PlaceOrderPreSendError;
-        let result = self
-            .lighter_trading
-            .place_order_with_pre_send_hook(
-                LighterOrderParams {
-                    side: to_lighter_side(side),
-                    size: qty,
-                    price: limit_price,
-                    order_type: LighterOrderType::Ioc,
-                    reduce_only: false,
-                },
-                |id| on_signed(id.client_order_index),
+        self.lighter_ws
+            .place_ioc_hedge(
+                &self.lighter_trading,
+                side,
+                qty,
+                limit_price,
+                self.clock.now_unix_ms(),
+                on_signed,
             )
             .await
-            .map_err(|e| match e {
-                PlaceOrderPreSendError::PreSubmit(err)
-                | PlaceOrderPreSendError::PostSign { err, .. } => err,
-            })?;
-        Ok(result.client_order_index)
     }
 
     fn rh_set_max_worst_case_position(&self, max_pos: f64) {

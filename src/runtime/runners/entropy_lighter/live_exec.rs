@@ -4,9 +4,7 @@ use super::reconcile::{
     LegDispatchError, TrackedReservation, handle_entropy_statuses, settle_dispatched_leg_outcome,
     tracked_meta,
 };
-use super::reconcile_watermark::{
-    VenuePositionWatermarkGuard, reconcile_lighter_order_with_budget,
-};
+use super::reconcile_watermark::VenuePositionWatermarkGuard;
 #[cfg(test)]
 pub(crate) use super::shutdown::verify_shutdown_venue_state;
 use super::venues::LiveHandles;
@@ -634,8 +632,9 @@ async fn execute_lighter_leg(
     trace: &mut LatencyTrace,
 ) -> std::result::Result<(Decimal, Decimal, Option<String>, String), LegDispatchError> {
     let before_ev = ctx
-        .lighter_trading
-        .position_evidence()
+        .handles
+        .ws
+        .lighter_position_ws_or_rest(ctx.lighter_trading, order_req.now_ms)
         .await
         .map_err(LegDispatchError::PreSubmit)?;
     let side = if order_req.is_buy {
@@ -672,8 +671,10 @@ async fn execute_lighter_leg(
     let journal = &mut *ctx.journal;
     let clock = ctx.clock;
     let submit_res = ctx
-        .lighter_trading
-        .place_order_with_trace(
+        .handles
+        .ws
+        .place_lighter_leg_ws_preferred(
+            ctx.lighter_trading,
             LighterOrderParams {
                 side,
                 size: qty_f,
@@ -681,6 +682,9 @@ async fn execute_lighter_leg(
                 order_type: lt_type,
                 reduce_only: order_req.reduce_only,
             },
+            order_req.now_ms,
+            clock,
+            trace,
             |id| {
                 journal.append(&ExecutionJournalRecord::IntentAccepted202 {
                     client_id: order_req.client_id.to_owned(),
@@ -693,7 +697,6 @@ async fn execute_lighter_leg(
                     )),
                 })
             },
-            Some(trace),
         )
         .await;
     match submit_res {
@@ -712,17 +715,21 @@ async fn execute_lighter_leg(
                 })
                 .map_err(|e| lt_err(e, coi, order_req.qty, order_req.limit_price))?;
             let passive_budget = passive_wait_budget_for_order(ctx, order_req);
-            let confirmed = reconcile_lighter_order_with_budget(
-                ctx.lighter_trading,
-                order_req.client_id,
-                res.client_order_index,
-                order_req.is_buy,
-                before_ev.position,
-                norm_qty,
-                passive_budget,
-            )
-            .await
-            .map_err(|e| lt_err(e, coi, norm_qty, norm_px))?;
+            let confirmed = ctx
+                .handles
+                .ws
+                .reconcile_lighter_order_ws_or_rest(
+                    ctx.lighter_trading,
+                    order_req.client_id,
+                    res.client_order_index,
+                    order_req.is_buy,
+                    before_ev.position,
+                    norm_qty,
+                    passive_budget,
+                    ctx.clock,
+                )
+                .await
+                .map_err(|e| lt_err(e, coi, norm_qty, norm_px))?;
             ctx.lighter_trading
                 .confirm_tracker_order_terminal(
                     res.client_order_index,

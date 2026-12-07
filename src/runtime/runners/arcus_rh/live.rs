@@ -508,12 +508,30 @@ pub async fn run_canary_live(
     let arc_trading = ArcusTrading::new(arc_net, ArcusSigner::new(arc_key, &arc_addr, arc_idx)?)?;
     let _ = arc_trading.warm_http().await;
 
-    let lighter_trading =
-        LighterTrading::with_credentials(cfg.lighter_rh_market_id, lighter_creds).await?;
+    let waf_breaker = crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker::new();
+    let ws_domain = super::lighter_ws::ArcusLighterWs::resolve_lighter_domain(
+        &cfg.network,
+        &cfg.lighter_domain,
+    )?;
+    let lighter_trading = LighterTrading::with_credentials_and_precision(
+        cfg.lighter_rh_market_id,
+        lighter_creds,
+        cfg.lighter_static_precision.clone(),
+        Some(&waf_breaker),
+    )
+    .await?;
     lighter_trading.validate_symbol(&cfg.symbol)?;
     lighter_trading
         .validate_precision(cfg.tick_size, cfg.lot_size)
         .context("lot_size/tick_size not representable on Lighter-RH")?;
+    let lighter_ws = super::lighter_ws::ArcusLighterWs::spawn_for_live(
+        ws_domain,
+        rh_account_idx,
+        cfg.lighter_rh_market_id,
+        &lighter_trading,
+        cfg.ws_first_execution,
+        waf_breaker,
+    )?;
 
     let arc_markets = arc_info.markets().await?;
     let arc_market: ArcusMarket = arc_markets
@@ -533,6 +551,7 @@ pub async fn run_canary_live(
         arc_info,
         arc_trading,
         lighter_trading,
+        lighter_ws,
         http,
         rh_url,
         rh_account_idx,

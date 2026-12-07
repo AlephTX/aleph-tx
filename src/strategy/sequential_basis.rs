@@ -659,6 +659,11 @@ pub struct EntropyLighterConfig {
     pub hl_coin: String,
     pub lighter_market_id: i64,
     pub lighter_symbol: String,
+    #[serde(default)]
+    pub lighter_static_precision:
+        Option<crate::exchanges::lighter::rest_guard::LighterMarketPrecision>,
+    #[serde(default = "default_true")]
+    pub ws_first_execution: bool,
 
     pub execution_mode: SequentialExecutionMode,
     pub first_leg: SequentialLeg,
@@ -777,6 +782,8 @@ impl Default for EntropyLighterConfig {
             hl_coin: "io:NVDA".to_owned(),
             lighter_market_id: 0,
             lighter_symbol: "NVDA".to_owned(),
+            lighter_static_precision: None,
+            ws_first_execution: true,
             execution_mode: SequentialExecutionMode::SequentialBounded,
             first_leg: SequentialLeg::Entropy,
             dynamic_leg_switching: false,
@@ -950,6 +957,9 @@ impl EntropyLighterConfig {
             !self.lighter_symbol.trim().is_empty(),
             "lighter_symbol must be non-empty"
         );
+        if let Some(ref prec) = self.lighter_static_precision {
+            prec.validate(Some(&self.lighter_symbol))?;
+        }
 
         // Explicit rejection of dynamic leg switching.
         ensure!(

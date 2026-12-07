@@ -5,7 +5,6 @@ use super::live_exec::{
 };
 use super::reconcile::settle_shutdown_reservations_from_evidence_with_px;
 use super::venues::{
-    LighterAccountsResp, fetch_lighter_book, fetch_lighter_market_detail,
     fetch_live_books_with_lighter_url, parse_hl_market_position, parse_networks,
     validate_lighter_core_env_and_l1_isolation,
 };
@@ -13,10 +12,7 @@ use super::{
     FlattenOutcome, ShmBookFeed, build_http_client, can_write_clean_shutdown, load_config,
     read_env_map,
 };
-use crate::exchange::{
-    BatchAction, OrderParams as LighterOrderParams, OrderType as LighterOrderType,
-    Side as LighterSide,
-};
+use crate::exchange::BatchAction;
 use crate::exchanges::hyperliquid::{
     CancelAction, CancelByCloidAction, CancelByCloidWire, CancelWire, HyperliquidInfo,
     HyperliquidSigner, HyperliquidTrading, OrderAction, OrderWire, PerpMarket as HlPerpMarket,
@@ -26,9 +22,6 @@ use crate::exchanges::lighter::trading::{LighterCredentials, LighterTrading};
 use crate::execution::journal::ExecutionJournalRecord;
 use crate::execution::types::JournalNs;
 use crate::order_budget::SharedPortfolioGrossLedger;
-use crate::runtime::live_dispatch::{
-    decimal_to_price_ticks, decimal_to_size_lots, price_ticks_to_decimal, size_lots_to_decimal,
-};
 use crate::strategy::sequential_basis::{
     EntropyLighterConfig, SequentialLeg, SequentialLegConstraints,
 };
@@ -601,33 +594,43 @@ pub async fn run_flatten_once(
     let hl_info = HyperliquidInfo::new(hl_net)?;
     hl_info.validate_agent(&hl_signer, &hl_master).await?;
     let http = build_http_client()?;
+    let waf_breaker = crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker::new();
     let lt_creds_live = LighterCredentials::from_env(|k| env_map.get(k).cloned())?;
-    let mut lt_client =
-        LighterTrading::with_credentials(cfg.lighter_market_id, lt_creds_live).await?;
+    let mut lt_client = LighterTrading::with_credentials_and_precision(
+        cfg.lighter_market_id,
+        lt_creds_live,
+        cfg.lighter_static_precision.clone(),
+        Some(&waf_breaker),
+    )
+    .await?;
     lt_client.validate_symbol(&cfg.lighter_symbol)?;
     let lighter_tracker = std::sync::Arc::new(crate::order_tracker::OrderTracker::new());
+    let ws = super::ws_state::EntropyLighterWsBundle::spawn_live(
+        &cfg,
+        hl_net,
+        &hl_account,
+        lighter_domain,
+        lighter_creds.account_index(),
+        &lt_client,
+        waf_breaker,
+    )?;
+    let _ = ws
+        .wait_for_lighter_ws_ready(std::time::Duration::from_secs(5), clock)
+        .await;
 
-    let (hl_markets, lighter_detail, hl_open, dex_state, lt_acct_resp, lt_open) = tokio::try_join!(
+    let (hl_markets, lighter_detail, hl_open, dex_state, lt_pos_ev, lt_open) = tokio::try_join!(
         hl_info.perpetual_markets(Some(&cfg.hl_dex)),
-        fetch_lighter_market_detail(&http, lighter_domain.rest_url(), cfg.lighter_market_id),
+        super::venues::resolve_lighter_market_detail(
+            &http,
+            lighter_domain.rest_url(),
+            &cfg,
+            Some(&ws.waf_breaker),
+            clock.now_unix_ms()
+        ),
         hl_info.open_orders_for_dex(&hl_account, &cfg.hl_dex),
         hl_info.account_state_for_dex(&hl_account, &cfg.hl_dex),
-        async {
-            let url = format!(
-                "{}/api/v1/account?by=index&value={}",
-                lighter_domain.rest_url(),
-                lighter_creds.account_index()
-            );
-            let resp: LighterAccountsResp = http
-                .get(url)
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            Ok::<_, anyhow::Error>(resp)
-        },
-        lt_client.get_active_orders(),
+        ws.lighter_position_ws_or_rest(&lt_client, clock.now_unix_ms()),
+        ws.lighter_open_orders_ws_or_rest(&lt_client, clock.now_unix_ms()),
     )?;
     anyhow::ensure!(
         lighter_detail
@@ -647,18 +650,7 @@ pub async fn run_flatten_once(
     )?;
 
     let before_inv_hl = parse_hl_market_position(&dex_state, &cfg.hl_coin)?;
-    let lt_acct = lt_acct_resp
-        .accounts
-        .into_iter()
-        .find(|a| a.index == lighter_creds.account_index())
-        .context("Lighter Core account missing from /api/v1/account")?;
-    let before_inv_lt: Decimal = lt_acct
-        .positions
-        .iter()
-        .find(|p| p.market_id == cfg.lighter_market_id)
-        .map(|p| -> Result<Decimal> { Ok(p.position.parse::<Decimal>()? * Decimal::from(p.sign)) })
-        .transpose()?
-        .unwrap_or(Decimal::ZERO);
+    let before_inv_lt = lt_pos_ev.position;
     lighter_tracker.force_sync_position(before_inv_lt.to_f64().unwrap_or(0.0));
     lt_client.set_order_tracker(lighter_tracker);
 
@@ -681,13 +673,8 @@ pub async fn run_flatten_once(
             .cancel_orders(&CancelAction::new(chunk.to_vec())?)
             .await?;
     }
-    let lt_cancels: Vec<_> = lt_open
-        .iter()
-        .map(|o| BatchAction::Cancel(o.order_index))
-        .collect();
-    for chunk in lt_cancels.chunks(50) {
-        let _ = lt_client.execute_batch(chunk.to_vec()).await?;
-    }
+    ws.cancel_lighter_orders_ws_or_rest(&lt_client, &lt_open, clock.now_unix_ms())
+        .await?;
 
     let e_tol = flat_tol_for_step(constraints.entropy_step_size());
     let l_tol = flat_tol_for_step(constraints.lighter_step_size());
@@ -717,44 +704,26 @@ pub async fn run_flatten_once(
             .await?;
     }
     if before_inv_lt.abs() > l_tol {
-        let lb = fetch_lighter_book(
+        ws.flatten_lighter_residual_ioc(
+            &lt_client,
             &http,
             lighter_domain.rest_url(),
-            cfg.lighter_market_id,
+            &cfg,
+            &constraints,
+            before_inv_lt,
+            slip,
             clock,
         )
         .await?;
-        let is_buy = before_inv_lt < Decimal::ZERO;
-        let raw_px = if is_buy {
-            lb.ask_px * (Decimal::ONE + slip)
-        } else {
-            lb.bid_px * (Decimal::ONE - slip)
-        };
-        let px_ticks = decimal_to_price_ticks(raw_px, constraints.lighter_tick_size(), !is_buy)?;
-        let lots = decimal_to_size_lots(before_inv_lt.abs(), constraints.lighter_step_size())?;
-        let norm_px = price_ticks_to_decimal(px_ticks, constraints.lighter_tick_size())?;
-        let norm_qty = size_lots_to_decimal(lots, constraints.lighter_step_size())?;
-        let _ = lt_client
-            .place_order(LighterOrderParams {
-                side: if is_buy {
-                    LighterSide::Buy
-                } else {
-                    LighterSide::Sell
-                },
-                size: norm_qty.to_f64().context("Lighter qty overflow")?,
-                price: norm_px.to_f64().context("Lighter price overflow")?,
-                order_type: LighterOrderType::Ioc,
-                reduce_only: true,
-            })
-            .await?;
     }
 
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let now_after = clock.now_unix_ms();
     let (after_dex, after_hl_open, after_lt_pos, after_lt_open) = tokio::try_join!(
         hl_info.account_state_for_dex(&hl_account, &cfg.hl_dex),
         hl_info.open_orders_for_dex(&hl_account, &cfg.hl_dex),
-        lt_client.position_evidence(),
-        lt_client.get_active_orders(),
+        ws.lighter_position_ws_or_rest(&lt_client, now_after),
+        ws.lighter_open_orders_ws_or_rest(&lt_client, now_after),
     )?;
     let after_inv_hl = parse_hl_market_position(&after_dex, &cfg.hl_coin)?;
     let after_inv_lt = after_lt_pos.position;

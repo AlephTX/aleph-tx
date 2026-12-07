@@ -115,6 +115,7 @@ pub(crate) struct LiveHandles {
     pub(crate) lighter_transaction_time: u64,
     pub(crate) shm_verified: bool,
     pub(crate) flat_start_verified: bool,
+    pub(crate) ws: super::ws_state::EntropyLighterWsBundle,
 }
 
 pub(crate) fn parse_networks(network: &str) -> Result<(HlNetwork, LighterDomain)> {
@@ -146,6 +147,49 @@ pub(crate) async fn fetch_lighter_market_detail(
     ensure!(
         detail.market_type == "perp" && detail.status == "active",
         "Lighter Core market {market_id} ({}) is not an active perp (type={}, status={})",
+        detail.symbol,
+        detail.market_type,
+        detail.status
+    );
+    Ok(detail)
+}
+
+pub(crate) async fn resolve_lighter_market_detail(
+    client: &reqwest::Client,
+    base_url: &str,
+    cfg: &EntropyLighterConfig,
+    waf_breaker: Option<&crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker>,
+    now_ms: u64,
+) -> Result<LighterMarketDetail> {
+    if let Some(ref prec) = cfg.lighter_static_precision {
+        prec.validate(Some(&cfg.lighter_symbol))?;
+        return Ok(LighterMarketDetail {
+            market_id: cfg.lighter_market_id,
+            symbol: prec.symbol.clone(),
+            market_type: "perp".to_owned(),
+            status: "active".to_owned(),
+            size_decimals: prec.size_decimals,
+            price_decimals: prec.price_decimals,
+        });
+    }
+    if let Some(breaker) = waf_breaker {
+        breaker.ensure_rest_allowed()?;
+    }
+    let url = format!(
+        "{base_url}/api/v1/orderBookDetails?market_id={}",
+        cfg.lighter_market_id
+    );
+    let resp: LighterMarketDetailsResp =
+        super::ws_state::get_json_waf_aware(client, &url, waf_breaker, now_ms).await?;
+    let detail = resp
+        .order_book_details
+        .into_iter()
+        .find(|m| m.market_id == cfg.lighter_market_id)
+        .with_context(|| format!("Lighter Core market {} not found", cfg.lighter_market_id))?;
+    ensure!(
+        detail.market_type == "perp" && detail.status == "active",
+        "Lighter Core market {} ({}) is not an active perp (type={}, status={})",
+        cfg.lighter_market_id,
         detail.symbol,
         detail.market_type,
         detail.status
@@ -438,6 +482,8 @@ pub(crate) struct LiveRefreshSnapshot {
 pub(crate) async fn fetch_live_refresh_snapshot(
     handles: &LiveHandles,
     lighter_trading: &LighterTrading,
+    now_ms: u64,
+    fallback_lt_equity_usd: f64,
 ) -> Result<LiveRefreshSnapshot> {
     let cfg = &handles.cfg;
     let lt_acct_url = format!(
@@ -450,25 +496,33 @@ pub(crate) async fn fetch_live_refresh_snapshot(
         Some("unifiedAccount" | "portfolioMargin")
     );
     let lt_acct_fut = async {
-        let resp: LighterAccountsResp = handles
-            .http
-            .get(&lt_acct_url)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        Ok::<_, anyhow::Error>(resp)
+        if handles.ws.waf_breaker.is_tripped() {
+            return Ok::<_, anyhow::Error>(None);
+        }
+        match super::ws_state::get_json_waf_aware::<LighterAccountsResp>(
+            &handles.http,
+            &lt_acct_url,
+            Some(&handles.ws.waf_breaker),
+            now_ms,
+        )
+        .await
+        {
+            Ok(resp) => Ok(Some(resp)),
+            Err(err) if handles.ws.waf_breaker.observe_error(&err, now_ms) => Ok(None),
+            Err(err) => Err(err),
+        }
     };
-    let (dex_state, hl_eq_dec, lt_pos, lt_acct) = if is_unified {
-        let (dex_st, spot_st, lt_pos, lt_acct) = tokio::try_join!(
+    let (dex_state, hl_eq_dec, lt_pos, lt_acct_opt) = if is_unified {
+        let (dex_st, spot_st, lt_pos, lt_acct_opt) = tokio::try_join!(
             handles
                 .hl_info
                 .account_state_for_dex(&handles.hl_account, &cfg.hl_dex),
             handles
                 .hl_info
                 .spot_clearinghouse_state(&handles.hl_account),
-            lighter_trading.position_evidence(),
+            handles
+                .ws
+                .lighter_position_ws_or_rest(lighter_trading, now_ms),
             lt_acct_fut,
         )?;
         let eq = hyperliquid::aggregate_multi_dex_equity_with_unified_spot(
@@ -477,26 +531,32 @@ pub(crate) async fn fetch_live_refresh_snapshot(
             Some(&spot_st),
             handles.hl_user_abstraction.as_deref(),
         )?;
-        (dex_st, eq, lt_pos, lt_acct)
+        (dex_st, eq, lt_pos, lt_acct_opt)
     } else {
-        let (core_st, dex_st, lt_pos, lt_acct) = tokio::try_join!(
+        let (core_st, dex_st, lt_pos, lt_acct_opt) = tokio::try_join!(
             handles.hl_info.account_state(&handles.hl_account),
             handles
                 .hl_info
                 .account_state_for_dex(&handles.hl_account, &cfg.hl_dex),
-            lighter_trading.position_evidence(),
+            handles
+                .ws
+                .lighter_position_ws_or_rest(lighter_trading, now_ms),
             lt_acct_fut,
         )?;
         let eq = hyperliquid::aggregate_multi_dex_equity(&core_st, &[(&cfg.hl_dex, &dex_st)])?;
-        (dex_st, eq, lt_pos, lt_acct)
+        (dex_st, eq, lt_pos, lt_acct_opt)
     };
-    let lt_equity_usd = lt_acct
-        .accounts
-        .into_iter()
-        .find(|a| a.index == handles.lighter_creds.account_index())
-        .map(|a| parse_lighter_equity(&a))
-        .transpose()?
-        .unwrap_or(0.0);
+    let lt_equity_usd = if let Some(lt_acct) = lt_acct_opt {
+        lt_acct
+            .accounts
+            .into_iter()
+            .find(|a| a.index == handles.lighter_creds.account_index())
+            .map(|a| parse_lighter_equity(&a))
+            .transpose()?
+            .unwrap_or(fallback_lt_equity_usd)
+    } else {
+        fallback_lt_equity_usd
+    };
     Ok(LiveRefreshSnapshot {
         dex_state,
         hl_equity_usd: hl_eq_dec.to_f64().unwrap_or(0.0),

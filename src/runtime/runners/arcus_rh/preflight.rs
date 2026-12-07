@@ -1,6 +1,4 @@
-use super::venues::{
-    ArcusAccountStatsResp, RhAccountsResp, ensure_rh_standard_account, fetch_rh_market_detail,
-};
+use super::venues::{ArcusAccountStatsResp, RhAccountsResp, ensure_rh_standard_account};
 use super::{
     arcus_network, build_http_client, lighter_hedge_base_url, read_env_map, rh_size_step,
     validate_lot_size_steps,
@@ -274,7 +272,7 @@ pub async fn run_canary_preflight(config_path: &Path, env_path: &Path) -> Result
     let (arc_markets, rh_market, arc_summary, arc_open, arc_positions, arc_stats_res, rh_acct_resp) =
         tokio::try_join!(
             arc_info.markets(),
-            fetch_rh_market_detail(&http, rh_url, cfg.lighter_rh_market_id),
+            super::lighter_ws::resolve_rh_market_detail(&http, rh_url, &cfg, None, 0),
             arc_info.account(&arc_account),
             arc_info.open_orders(&arc_account, &arc_win),
             arc_info.positions(&arc_account),

@@ -566,6 +566,7 @@ async fn run_shutdown_case(
         lighter_transaction_time: 10_000,
         shm_verified: false,
         flat_start_verified: true,
+        ws: super::ws_state::EntropyLighterWsBundle::disabled(),
     };
 
     let sys_clock = SystemClock;

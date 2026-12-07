@@ -29,6 +29,9 @@ mod tests;
 mod venues;
 #[cfg(test)]
 mod wire_parity_tests;
+mod ws_state;
+#[cfg(test)]
+mod ws_state_tests;
 
 use crate::shm_book::{GenericShmBookFeed, ShmPairFeedConfig};
 use crate::strategy::basis_core::NormalizedLegBook;

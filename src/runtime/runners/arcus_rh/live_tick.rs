@@ -476,6 +476,7 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
         .await?;
     }
 
+    let rh_ws_blocked = tctx.api.rh_drain_ws_entry_blocked(now_ms).await;
     let lease_ok = !tctx.cfg.require_arcus_cancel_lease
         || rt
             .lease
@@ -532,7 +533,9 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                     OrderIntentClass::RiskIncreasingEntry
                 };
                 let ws_blocks_entry = !is_reducing
-                    && (rt.ws_state.needs_fill_backfill || rt.ws_state.position_mismatch_active);
+                    && (rt.ws_state.needs_fill_backfill
+                        || rt.ws_state.position_mismatch_active
+                        || rh_ws_blocked);
                 let arc_order_ok = rt
                     .arcus_budget
                     .admit_order_write(now_ms, intent_class)

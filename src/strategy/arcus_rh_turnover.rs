@@ -18,7 +18,13 @@ pub mod spread_floor;
 use crate::transport::RejectEffect;
 use anyhow::{Context, Result, bail, ensure};
 pub use inputs::{MakerPlaceSubmit, TurnoverIntentOpenInput, TurnoverIntentTerminalInput};
-use inputs::{default_lighter_domain, validate_network_and_domain};
+use inputs::{
+    default_arcus_exchange_id, default_arcus_symbol, default_lighter_domain,
+    default_lighter_rh_exchange_id, default_lighter_rh_market_id, default_lot_size,
+    default_min_notional_usd, default_min_order_size, default_network, default_symbol,
+    default_symbol_id, default_tick_size, default_true, validate_network_and_domain,
+    validate_static_precision,
+};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 pub use spread_floor::{
@@ -38,42 +44,6 @@ pub const DEFAULT_LIVE_HEDGE_DISPATCH_DELAY_MS: u64 = 0;
 pub const MAX_PENDING_HEDGES: usize = 32;
 pub const MAX_LOTS_FIFO: usize = 64;
 
-fn default_network() -> String {
-    "mainnet".to_owned()
-}
-fn default_symbol() -> String {
-    "NVDA".to_owned()
-}
-fn default_arcus_symbol() -> String {
-    "NVDA-USD".to_owned()
-}
-fn default_lighter_rh_market_id() -> i64 {
-    15
-}
-fn default_symbol_id() -> u16 {
-    1005
-}
-fn default_arcus_exchange_id() -> u8 {
-    7
-}
-fn default_lighter_rh_exchange_id() -> u8 {
-    8
-}
-fn default_true() -> bool {
-    true
-}
-fn default_tick_size() -> f64 {
-    0.01
-}
-fn default_lot_size() -> f64 {
-    0.01
-}
-fn default_min_order_size() -> f64 {
-    0.01
-}
-fn default_min_notional_usd() -> f64 {
-    10.0
-}
 fn default_clip_usd() -> f64 {
     100.0
 }
@@ -424,6 +394,11 @@ pub struct ArcusRhTurnoverConfig {
     pub shm_enabled: bool,
     #[serde(default = "default_true")]
     pub private_ws_enabled: bool,
+    #[serde(default)]
+    pub lighter_static_precision:
+        Option<crate::exchanges::lighter::rest_guard::LighterMarketPrecision>,
+    #[serde(default = "default_true")]
+    pub ws_first_execution: bool,
     #[serde(default = "default_bbo_shm_path")]
     pub bbo_shm_path: String,
     #[serde(default = "default_journal_path")]
@@ -509,6 +484,8 @@ impl Default for ArcusRhTurnoverConfig {
             warmup_ms: 0,
             shm_enabled: false,
             private_ws_enabled: true,
+            lighter_static_precision: None,
+            ws_first_execution: true,
             bbo_shm_path: default_bbo_shm_path(),
             journal_path: default_journal_path(),
             daily_loss_state_path: default_daily_loss_state_path(),
@@ -529,6 +506,7 @@ impl ArcusRhTurnoverConfig {
     /// Validate offline config invariants (rejects `hedge_delay_ms == 0`, bad tick/lot, missing budgets).
     pub fn validate(&self) -> Result<()> {
         validate_network_and_domain(&self.network, &self.lighter_domain)?;
+        validate_static_precision(self.lighter_static_precision.as_ref(), &self.symbol)?;
         ensure!(!self.symbol.trim().is_empty(), "symbol must be non-empty");
         ensure!(
             !self.arcus_symbol.trim().is_empty(),

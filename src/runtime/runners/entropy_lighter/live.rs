@@ -205,6 +205,7 @@ pub async fn run_canary_live(
         clock,
     };
 
+    let mut refresh_entry_ok = true;
     let loop_res: Result<LiveLoopExit> = async {
         loop {
             if latch.is_triggered() {
@@ -212,6 +213,7 @@ pub async fn run_canary_live(
             }
 
             let now_ms = clock.now_unix_ms();
+            let ws_entry_blocked = exec_ctx.handles.ws.drain_and_gate_entry(now_ms).await;
             if let Some(ks_path) = check_kill_switch(cfg.kill_switch_path.as_deref()) {
                 return Ok(LiveLoopExit::KillSwitch(ks_path));
             }
@@ -240,27 +242,27 @@ pub async fn run_canary_live(
                         }
                     }
                 }
-                if now_mono_ns.saturating_sub(last_funding_fetch_mono_ns) >= FUNDING_REFRESH_NS {
+                if !exec_ctx.handles.ws.waf_breaker.is_tripped()
+                    && now_mono_ns.saturating_sub(last_funding_fetch_mono_ns) >= FUNDING_REFRESH_NS
+                {
                     last_funding_fetch_mono_ns = now_mono_ns;
-                    match fetch_lighter_hourly_funding_bps(
-                        &exec_ctx.handles.http,
-                        exec_ctx.handles.lighter_domain.rest_url(),
-                        cfg.lighter_market_id,
-                    )
-                    .await
+                    if let Some(rate_bps) =
+                        super::ws_state::fetch_lighter_funding_waf_aware(exec_ctx.handles, now_ms)
+                            .await
                     {
-                        Ok(Some(rate_bps)) => {
-                            cached_lt_funding_bps = Some(rate_bps);
-                            last_lt_funding_ok_ms = now_ms;
-                        }
-                        Ok(None) | Err(_) => {
-                            if now_ms.saturating_sub(last_lt_funding_ok_ms) > max_funding_stale_ms {
-                                cached_lt_funding_bps = None;
-                            }
-                        }
+                        cached_lt_funding_bps = Some(rate_bps);
+                        last_lt_funding_ok_ms = now_ms;
+                    } else if now_ms.saturating_sub(last_lt_funding_ok_ms) > max_funding_stale_ms {
+                        cached_lt_funding_bps = None;
                     }
                 }
-                match fetch_live_refresh_snapshot(exec_ctx.handles, exec_ctx.lighter_trading).await
+                match fetch_live_refresh_snapshot(
+                    exec_ctx.handles,
+                    exec_ctx.lighter_trading,
+                    now_ms,
+                    last_lt_eq,
+                )
+                .await
                 {
                     Ok(snap) => {
                         consecutive_refresh_errors = 0;
@@ -287,7 +289,7 @@ pub async fn run_canary_live(
                                     exec_ctx.owned.matches_account(inv_e, inv_l, e_tol, l_tol),
                                     "venue net position differs from locally confirmed inventory; halting entries"
                                 );
-                                exec_ctx.engine.set_entry_admission_enabled(true);
+                                refresh_entry_ok = true;
                                 exec_ctx
                                     .handles
                                     .lighter_tracker
@@ -304,7 +306,7 @@ pub async fn run_canary_live(
                                 );
                             }
                             rejected => {
-                                exec_ctx.engine.set_entry_admission_enabled(false);
+                                refresh_entry_ok = false;
                                 tracing::warn!(
                                     ?rejected,
                                     hl_time = snap.dex_state.time,
@@ -323,7 +325,7 @@ pub async fn run_canary_live(
                     }
                     Err(err) => {
                         consecutive_refresh_errors += 1;
-                        exec_ctx.engine.set_entry_admission_enabled(false);
+                        refresh_entry_ok = false;
                         let err_msg = format!("{err:#}");
                         if looks_like_rate_limit_error(&err_msg) {
                             let _ = exec_ctx.engine.budget_mut().record_rate_limit(
@@ -348,6 +350,10 @@ pub async fn run_canary_live(
                     }
                 }
             }
+
+            exec_ctx
+                .engine
+                .set_entry_admission_enabled(refresh_entry_ok && !ws_entry_blocked);
 
             let (e_book, l_book) = fetch_live_books(
                 &mut shm_feed,

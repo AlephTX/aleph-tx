@@ -1,6 +1,6 @@
 use super::venues::{
-    LighterAccountsResp, LiveHandles, fetch_lighter_book, fetch_lighter_market_detail,
-    parse_hl_market_position, parse_lighter_equity, parse_networks,
+    LighterAccountsResp, LiveHandles, fetch_lighter_book, parse_hl_market_position,
+    parse_lighter_equity, parse_networks, resolve_lighter_market_detail,
     validate_lighter_core_env_and_l1_isolation,
 };
 use super::{ShmBookFeed, build_http_client, load_config, read_env_map};
@@ -241,10 +241,17 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
     hl_info.validate_agent(&hl_signer, &hl_master).await?;
     let _ = hl_info.warm_http().await;
     let http = build_http_client()?;
+    let waf_breaker = crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker::new();
 
     let (hl_markets, lighter_detail, hl_open, core_state, dex_state, lt_acct_resp) = tokio::try_join!(
         hl_info.perpetual_markets(Some(&cfg.hl_dex)),
-        fetch_lighter_market_detail(&http, lighter_domain.rest_url(), cfg.lighter_market_id),
+        resolve_lighter_market_detail(
+            &http,
+            lighter_domain.rest_url(),
+            cfg,
+            Some(&waf_breaker),
+            clock.now_unix_ms()
+        ),
         hl_info.open_orders_for_dex(&hl_account, &cfg.hl_dex),
         hl_info.account_state(&hl_account),
         hl_info.account_state_for_dex(&hl_account, &cfg.hl_dex),
@@ -254,14 +261,13 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
                 lighter_domain.rest_url(),
                 lighter_creds.account_index()
             );
-            let resp: LighterAccountsResp = http
-                .get(url)
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            Ok::<_, anyhow::Error>(resp)
+            super::ws_state::get_json_waf_aware::<LighterAccountsResp>(
+                &http,
+                &url,
+                Some(&waf_breaker),
+                clock.now_unix_ms(),
+            )
+            .await
         }
     )?;
 
@@ -310,8 +316,13 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
     let lighter_tracker = Arc::new(OrderTracker::new());
     lighter_tracker.force_sync_position(inv_lighter.to_f64().unwrap_or(0.0));
     let lt_creds_live = LighterCredentials::from_env(|k| env_map.get(k).cloned())?;
-    let mut lt_client =
-        LighterTrading::with_credentials(cfg.lighter_market_id, lt_creds_live).await?;
+    let mut lt_client = LighterTrading::with_credentials_and_precision(
+        cfg.lighter_market_id,
+        lt_creds_live,
+        cfg.lighter_static_precision.clone(),
+        Some(&waf_breaker),
+    )
+    .await?;
     lt_client.validate_symbol(&cfg.lighter_symbol)?;
     lt_client.set_order_tracker(Arc::clone(&lighter_tracker));
     let lt_open = lt_client
@@ -413,6 +424,21 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
     )?;
 
     let lighter_trading = if live { Some(lt_client) } else { None };
+    let ws = if let Some(ref lt) = lighter_trading
+        && cfg.ws_first_execution
+    {
+        super::ws_state::EntropyLighterWsBundle::spawn_live(
+            cfg,
+            hl_net,
+            &hl_account,
+            lighter_domain,
+            lighter_creds.account_index(),
+            lt,
+            Arc::clone(&waf_breaker),
+        )?
+    } else {
+        super::ws_state::EntropyLighterWsBundle::disabled_with_breaker(Arc::clone(&waf_breaker))
+    };
 
     Ok((
         LiveHandles {
@@ -437,6 +463,7 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
             lighter_transaction_time,
             shm_verified,
             flat_start_verified: true,
+            ws,
         },
         report,
     ))

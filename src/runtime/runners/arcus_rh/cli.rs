@@ -2,7 +2,7 @@ use super::live::run_canary_live;
 use super::preflight::{load_config, run_canary_preflight, run_check};
 use super::venues::{fetch_rh_bbo, fetch_rh_market_detail};
 use super::{
-    USAGE, arcus_network, build_http_client, latency_stats_ms, lighter_rh_base_url,
+    USAGE, arcus_network, build_http_client, latency_stats_ms, lighter_hedge_base_url,
     read_shm_books_raw, to_arcus_venue_book,
 };
 use crate::daily_loss::{DailyLossGuard, utc_day_now};
@@ -390,7 +390,7 @@ pub(crate) async fn run_shadow(config_path: &Path, duration_secs: u64) -> Result
     }
 
     let arc_net = arcus_network(&cfg.network)?;
-    let rh_url = lighter_rh_base_url(&cfg.network)?;
+    let rh_url = lighter_hedge_base_url(&cfg.network, &cfg.lighter_domain)?;
     let arc_info = ArcusInfo::new(arc_net)?;
     let http = build_http_client()?;
 
@@ -402,7 +402,8 @@ pub(crate) async fn run_shadow(config_path: &Path, duration_secs: u64) -> Result
                 .eq_ignore_ascii_case(&cfg.arcus_symbol)
         })
         .with_context(|| format!("unknown Arcus market {}", cfg.arcus_symbol))?;
-    let _rh_market = fetch_rh_market_detail(&http, rh_url, cfg.lighter_rh_market_id).await?;
+    let _rh_market =
+        super::lighter_ws::resolve_rh_market_detail(&http, rh_url, &cfg, None, 0).await?;
 
     let mut shm_reader = ShmReader::open(&cfg.bbo_shm_path, NUM_SYMBOLS)
         .with_context(|| format!("--shadow requires BBO SHM at {}", cfg.bbo_shm_path))?;

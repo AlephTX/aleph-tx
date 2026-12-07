@@ -1,0 +1,133 @@
+//! Lighter REST WAF/405 circuit breaker and static market precision config
+//! for WS-first startup without probing WAF-gated REST metadata endpoints.
+
+use anyhow::{Result, bail, ensure};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+/// Static market precision configuration allowing WS-only startup when REST
+/// `orderBookDetails` is unavailable or WAF-gated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LighterMarketPrecision {
+    pub symbol: String,
+    pub size_decimals: u8,
+    pub price_decimals: u8,
+}
+
+impl LighterMarketPrecision {
+    /// Validate symbol identity and non-zero bounded decimals `(1..=8)`.
+    pub fn validate(&self, expected_symbol: Option<&str>) -> Result<()> {
+        let sym = self.symbol.trim();
+        ensure!(
+            !sym.is_empty(),
+            "lighter_static_precision.symbol must not be empty"
+        );
+        if let Some(exp) = expected_symbol.map(str::trim).filter(|s| !s.is_empty()) {
+            ensure!(
+                sym.eq_ignore_ascii_case(exp),
+                "lighter_static_precision.symbol ({sym}) does not match expected symbol ({exp})"
+            );
+        }
+        ensure!(
+            (1..=8).contains(&self.size_decimals),
+            "lighter_static_precision.size_decimals ({}) must be in 1..=8",
+            self.size_decimals
+        );
+        ensure!(
+            (1..=8).contains(&self.price_decimals),
+            "lighter_static_precision.price_decimals ({}) must be in 1..=8",
+            self.price_decimals
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WafBreakerTrip {
+    pub reason: String,
+    pub tripped_at_ms: u64,
+}
+
+/// Sticky REST HTTP 405 / AWS WAF circuit breaker (zero bypass / zero retry).
+#[derive(Debug, Default)]
+pub struct RestWafCircuitBreaker {
+    tripped: AtomicBool,
+    detail: Mutex<Option<WafBreakerTrip>>,
+}
+
+impl RestWafCircuitBreaker {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Detect HTTP 405 or AWS WAF CAPTCHA markers in status codes or bodies/errors.
+    pub fn is_waf_or_405(status: Option<u16>, body_or_err: &str) -> bool {
+        if status == Some(405) {
+            return true;
+        }
+        let low = body_or_err.to_ascii_lowercase();
+        low.contains("awswafintegration")
+            || low.contains("captcha.awswaf.com")
+            || low.contains("x-amzn-waf-action")
+            || low.contains("awswaf")
+            || low.contains("http 405")
+            || low.contains("405 method not allowed")
+            || low.contains("status: 405")
+    }
+
+    /// Latch the breaker ON once. Returns `true` if this call transitioned from off -> on.
+    pub fn trip(&self, reason: impl Into<String>, now_ms: u64) -> bool {
+        let reason = reason.into();
+        if !self.tripped.swap(true, Ordering::AcqRel) {
+            *self.detail.lock() = Some(WafBreakerTrip {
+                reason: reason.clone(),
+                tripped_at_ms: now_ms,
+            });
+            tracing::error!(
+                event = "lighter_rest_waf_breaker_tripped",
+                reason = %reason,
+                tripped_at_ms = now_ms,
+                "Lighter REST WAF/405 circuit breaker tripped; disabling REST fallback with zero retries"
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Inspect an error chain; trip immediately if WAF/405 signatures appear.
+    pub fn observe_error(&self, err: &anyhow::Error, now_ms: u64) -> bool {
+        let msg = format!("{err:#}");
+        if Self::is_waf_or_405(None, &msg) {
+            self.trip(msg, now_ms);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_tripped(&self) -> bool {
+        self.tripped.load(Ordering::Acquire)
+    }
+
+    pub fn trip_detail(&self) -> Option<WafBreakerTrip> {
+        self.detail.lock().clone()
+    }
+
+    /// Fail closed immediately with zero HTTP call once tripped.
+    pub fn ensure_rest_allowed(&self) -> Result<()> {
+        if self.is_tripped() {
+            let reason = self.trip_detail().map_or_else(
+                || "WAF/405 circuit breaker tripped".to_owned(),
+                |d| d.reason,
+            );
+            bail!("Lighter REST fallback disabled by WAF/405 circuit breaker: {reason}");
+        }
+        Ok(())
+    }
+}

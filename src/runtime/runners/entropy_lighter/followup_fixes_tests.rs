@@ -197,10 +197,9 @@ fn build_test_handles(
         hourly_funding: Decimal::ZERO,
         open_interest: d("1000"),
     };
-    let priv_hex = "11".repeat(40);
     let creds = LighterCredentials::from_env(|k| match k {
         "LIGHTER_ACCOUNT_INDEX" => Some("1".to_owned()),
-        "LIGHTER_PRIVATE_KEY" => Some(priv_hex.clone()),
+        "LIGHTER_PRIVATE_KEY" => Some("11".repeat(40)),
         "LIGHTER_API_KEY_INDEX" => Some("7".to_owned()),
         "LIGHTER_CHAIN_ID" => Some("300".to_owned()),
         _ => None,
@@ -238,6 +237,7 @@ fn build_test_handles(
         lighter_transaction_time: 10_000,
         shm_verified: false,
         flat_start_verified: true,
+        ws: super::ws_state::EntropyLighterWsBundle::disabled(),
     };
     (handles, cfg, hl_market)
 }
@@ -794,7 +794,6 @@ fn sequential_basis_preserves_unknown_fill_vwap_without_limit_price_fabrication(
         .unwrap();
     let rec = engine.is_records().last().unwrap();
     assert_eq!(rec.fill_leg2_px, Decimal::ZERO);
-    assert!(rec.fill_price_unknown);
-    assert!(rec.fee_unknown);
+    assert!(rec.fill_price_unknown && rec.fee_unknown);
     assert_eq!(rec.outcome, ShortfallOutcome::PairedFillUnverified);
 }

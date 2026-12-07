@@ -194,6 +194,7 @@ fn test_handles(hl_url: String) -> (LiveHandles, EntropyLighterConfig, HlPerpMar
         lighter_transaction_time: 10_000,
         shm_verified: false,
         flat_start_verified: true,
+        ws: super::ws_state::EntropyLighterWsBundle::disabled(),
     };
     (handles, cfg, hl_market)
 }

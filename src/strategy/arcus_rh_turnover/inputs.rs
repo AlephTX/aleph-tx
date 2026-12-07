@@ -58,3 +58,50 @@ pub(crate) fn validate_network_and_domain(
     );
     Ok(())
 }
+
+pub(crate) fn validate_static_precision(
+    prec: Option<&crate::exchanges::lighter::rest_guard::LighterMarketPrecision>,
+    expected_symbol: &str,
+) -> anyhow::Result<()> {
+    if let Some(p) = prec {
+        p.validate(Some(expected_symbol))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn default_network() -> String {
+    "mainnet".to_owned()
+}
+pub(crate) fn default_symbol() -> String {
+    "NVDA".to_owned()
+}
+pub(crate) fn default_arcus_symbol() -> String {
+    "NVDA-USD".to_owned()
+}
+pub(crate) fn default_lighter_rh_market_id() -> i64 {
+    15
+}
+pub(crate) fn default_symbol_id() -> u16 {
+    1005
+}
+pub(crate) fn default_arcus_exchange_id() -> u8 {
+    7
+}
+pub(crate) fn default_lighter_rh_exchange_id() -> u8 {
+    8
+}
+pub(crate) fn default_true() -> bool {
+    true
+}
+pub(crate) fn default_tick_size() -> f64 {
+    0.01
+}
+pub(crate) fn default_lot_size() -> f64 {
+    0.01
+}
+pub(crate) fn default_min_order_size() -> f64 {
+    0.01
+}
+pub(crate) fn default_min_notional_usd() -> f64 {
+    10.0
+}

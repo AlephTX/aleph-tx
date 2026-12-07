@@ -17,6 +17,7 @@
 
 mod cli;
 mod fills;
+mod lighter_ws;
 mod live;
 mod live_ops;
 mod live_tick;
@@ -113,10 +114,6 @@ pub(crate) fn lighter_hedge_base_url(network: &str, lighter_domain: &str) -> Res
         ("testnet", "robinhood" | "core") => Ok(LighterDomain::CoreTestnet.rest_url()),
         _ => bail!("unsupported network/lighter_domain '{network}/{lighter_domain}'"),
     }
-}
-
-pub(crate) fn lighter_rh_base_url(network: &str) -> Result<&'static str> {
-    lighter_hedge_base_url(network, "robinhood")
 }
 
 pub(crate) fn build_http_client() -> Result<reqwest::Client> {

@@ -303,6 +303,7 @@ async fn entropy_and_lighter_wire_requests_match_journal_intents_after_precision
         lighter_transaction_time: 10_000,
         shm_verified: false,
         flat_start_verified: true,
+        ws: super::ws_state::EntropyLighterWsBundle::disabled(),
     };
 
     let sys_clock = SystemClock;

@@ -35,6 +35,7 @@ pub(crate) mod pre_send;
 pub(crate) mod recovery;
 #[cfg(test)]
 mod serial_journal_trial;
+pub mod ws_ext;
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
