@@ -39,3 +39,22 @@ pub struct TurnoverIntentTerminalInput<'a> {
     pub rh_pos: f64,
     pub journal_ms: u64,
 }
+
+pub(crate) fn default_lighter_domain() -> String {
+    "robinhood".to_owned()
+}
+
+pub(crate) fn validate_network_and_domain(
+    network: &str,
+    lighter_domain: &str,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        matches!(network, "mainnet" | "testnet"),
+        "network must be 'mainnet' or 'testnet'"
+    );
+    anyhow::ensure!(
+        matches!(lighter_domain, "robinhood" | "core"),
+        "lighter_domain must be 'robinhood' or 'core'"
+    );
+    Ok(())
+}

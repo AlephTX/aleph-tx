@@ -14,6 +14,13 @@ use std::env;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .try_init();
     let args: Vec<String> = env::args().skip(1).collect();
     aleph_tx::runtime::runners::arcus_rh::run_cli(&args).await
 }

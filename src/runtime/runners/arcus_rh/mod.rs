@@ -106,12 +106,17 @@ pub(crate) fn arcus_network(network: &str) -> Result<ArcusNetwork> {
     }
 }
 
-pub(crate) fn lighter_rh_base_url(network: &str) -> Result<&'static str> {
-    match network {
-        "mainnet" => Ok(LighterDomain::RobinhoodMainnet.rest_url()),
-        "testnet" => Ok(LighterDomain::CoreTestnet.rest_url()),
-        other => bail!("unsupported network '{other}'"),
+pub(crate) fn lighter_hedge_base_url(network: &str, lighter_domain: &str) -> Result<&'static str> {
+    match (network, lighter_domain) {
+        ("mainnet", "robinhood") => Ok(LighterDomain::RobinhoodMainnet.rest_url()),
+        ("mainnet", "core") => Ok(LighterDomain::CoreMainnet.rest_url()),
+        ("testnet", "robinhood" | "core") => Ok(LighterDomain::CoreTestnet.rest_url()),
+        _ => bail!("unsupported network/lighter_domain '{network}/{lighter_domain}'"),
     }
+}
+
+pub(crate) fn lighter_rh_base_url(network: &str) -> Result<&'static str> {
+    lighter_hedge_base_url(network, "robinhood")
 }
 
 pub(crate) fn build_http_client() -> Result<reqwest::Client> {

@@ -2,7 +2,7 @@ use super::venues::{
     ArcusAccountStatsResp, RhAccountsResp, ensure_rh_standard_account, fetch_rh_market_detail,
 };
 use super::{
-    arcus_network, build_http_client, lighter_rh_base_url, read_env_map, rh_size_step,
+    arcus_network, build_http_client, lighter_hedge_base_url, read_env_map, rh_size_step,
     validate_lot_size_steps,
 };
 use crate::exchanges::arcus::{Account as ArcusAccount, ArcusInfo, HistoryWindow};
@@ -52,10 +52,20 @@ pub fn run_check(config_path: &Path) -> Result<serde_json::Value> {
                 && c.asset_scope == CapabilityAssetScope::Equity
         })
         .context("missing audited Arcus Equity level_0 capability")?;
+    let hedge_venue_id = if cfg.lighter_domain == "core" {
+        "lighter"
+    } else {
+        "lighter_robinhood"
+    };
+    let hedge_collateral = if cfg.lighter_domain == "core" {
+        "USDC"
+    } else {
+        "USDG"
+    };
     let rh_cap = caps
         .iter()
-        .find(|c| c.venue_id == "lighter_robinhood" && c.tier == "standard")
-        .context("missing audited lighter_robinhood standard capability")?;
+        .find(|c| c.venue_id == hedge_venue_id && c.tier == "standard")
+        .with_context(|| format!("missing audited {hedge_venue_id} standard capability"))?;
 
     let allowed_pairs = if arc_cap
         .settlement_currency
@@ -88,8 +98,8 @@ pub fn run_check(config_path: &Path) -> Result<serde_json::Value> {
             adl_level: AdlRiskLevel::Low,
         },
         VenueMarginSnapshot {
-            venue: "lighter_robinhood".to_owned(),
-            collateral_asset: "USDG".to_owned(),
+            venue: hedge_venue_id.to_owned(),
+            collateral_asset: hedge_collateral.to_owned(),
             equity_usd: cfg.allocated_capital_usd * 0.5,
             margin_used_usd: 0.0,
             liquidation_distance_bps: None,
@@ -125,6 +135,7 @@ pub fn run_check(config_path: &Path) -> Result<serde_json::Value> {
     Ok(json!({
         "status": "Configuration OK",
         "network": cfg.network,
+        "lighter_domain": cfg.lighter_domain,
         "symbol": cfg.symbol,
         "arcus_symbol": cfg.arcus_symbol,
         "lighter_rh_market_id": cfg.lighter_rh_market_id,
@@ -189,10 +200,11 @@ pub(crate) fn validate_lighter_rh_env(
     cfg: &ArcusRhTurnoverConfig,
     env_map: &HashMap<String, String>,
 ) -> Result<(i64, i32)> {
-    let expected_chain = match cfg.network.as_str() {
-        "mainnet" => 466324_i32,
-        "testnet" => 300_i32,
-        other => bail!("unsupported network {other}"),
+    let expected_chain = match (cfg.network.as_str(), cfg.lighter_domain.as_str()) {
+        ("mainnet", "core") => 304_i32,
+        ("mainnet", "robinhood") => 466324_i32,
+        ("testnet", "robinhood" | "core") => 300_i32,
+        (other, domain) => bail!("unsupported network/lighter_domain {other}/{domain}"),
     };
     let chain_id: i32 = env_map
         .get("LIGHTER_CHAIN_ID")
@@ -202,8 +214,9 @@ pub(crate) fn validate_lighter_rh_env(
         .unwrap_or(expected_chain);
     ensure!(
         chain_id == expected_chain,
-        "LIGHTER_CHAIN_ID ({chain_id}) does not match {} Robinhood domain ({expected_chain})",
-        cfg.network
+        "LIGHTER_CHAIN_ID ({chain_id}) does not match {} {} domain ({expected_chain})",
+        cfg.network,
+        cfg.lighter_domain
     );
     let account_index: i64 = env_map
         .get("LIGHTER_ACCOUNT_INDEX")
@@ -253,7 +266,7 @@ pub async fn run_canary_preflight(config_path: &Path, env_path: &Path) -> Result
     report.push("credentials", true, "validated");
 
     let arc_net = arcus_network(&cfg.network)?;
-    let rh_url = lighter_rh_base_url(&cfg.network)?;
+    let rh_url = lighter_hedge_base_url(&cfg.network, &cfg.lighter_domain)?;
     let arc_info = ArcusInfo::new(arc_net)?;
     let http = build_http_client()?;
 
@@ -382,6 +395,7 @@ pub async fn run_canary_preflight(config_path: &Path, env_path: &Path) -> Result
             "preflight": "OK",
             "journal_clean": true,
             "network": cfg.network,
+            "lighter_domain": cfg.lighter_domain,
             "dry_run": cfg.dry_run,
             "live_enabled": cfg.live_enabled,
             "signer_platform_ready": signer_ready,

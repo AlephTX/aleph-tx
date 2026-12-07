@@ -525,3 +525,60 @@ async fn canary_live_startup_rejects_forbidden_shared_l1_address_fail_closed() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lighter_domain_core_and_robinhood_check_env_and_url() {
+    use super::super::lighter_hedge_base_url;
+    use super::super::preflight::validate_lighter_rh_env;
+
+    assert_eq!(
+        lighter_hedge_base_url("mainnet", "core").unwrap(),
+        "https://mainnet.zklighter.elliot.ai"
+    );
+    assert_eq!(
+        lighter_hedge_base_url("mainnet", "robinhood").unwrap(),
+        "https://api.rh.lighter.xyz"
+    );
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let raw =
+        fs::read_to_string(manifest_dir.join("examples/arcus_rh_turnover_canary.toml")).unwrap();
+    let core_raw = format!("{raw}\nlighter_domain = \"core\"\n");
+    let core_path = temp_file("core_domain_check.toml", &core_raw);
+    let check = run_check(&core_path).unwrap();
+    assert_eq!(check["status"], "Configuration OK");
+    assert_eq!(check["lighter_domain"], "core");
+
+    let mut cfg = load_config(&core_path).unwrap();
+    fs::remove_file(&core_path).unwrap();
+
+    cfg.lighter_domain = "invalid".to_owned();
+    assert!(cfg.validate().is_err());
+
+    cfg.lighter_domain = "core".to_owned();
+    let mut env_map = HashMap::from([
+        ("LIGHTER_ACCOUNT_INDEX".to_owned(), "12345".to_owned()),
+        ("LIGHTER_API_KEY_INDEX".to_owned(), "4".to_owned()),
+        (
+            "LIGHTER_PRIVATE_KEY".to_owned(),
+            "0x11111111111111111111111111111111111111111111111111111111111111111111111111111111"
+                .to_owned(),
+        ),
+        ("LIGHTER_CHAIN_ID".to_owned(), "304".to_owned()),
+    ]);
+    assert_eq!(
+        validate_lighter_rh_env(&cfg, &env_map).unwrap(),
+        (12345, 304)
+    );
+
+    env_map.insert("LIGHTER_CHAIN_ID".to_owned(), "466324".to_owned());
+    assert!(validate_lighter_rh_env(&cfg, &env_map).is_err());
+
+    cfg.lighter_domain = "robinhood".to_owned();
+    assert_eq!(
+        validate_lighter_rh_env(&cfg, &env_map).unwrap(),
+        (12345, 466324)
+    );
+    env_map.insert("LIGHTER_CHAIN_ID".to_owned(), "304".to_owned());
+    assert!(validate_lighter_rh_env(&cfg, &env_map).is_err());
+}

@@ -15,7 +15,7 @@ use super::venues::{
 };
 use super::{
     arcus_network, build_cancel_lease_policy, build_http_client, build_rh_budget,
-    lighter_rh_base_url, read_env_map, read_shm_books_raw, validate_lot_multiple,
+    lighter_hedge_base_url, read_env_map, read_shm_books_raw, validate_lot_multiple,
 };
 use crate::daily_loss::{DailyLossGuard, utc_day_now};
 use crate::exchanges::arcus::{
@@ -243,6 +243,7 @@ pub(crate) async fn run_canary_live_inner<C: Clock + 'static>(
 
     let mut tick_count = 0_u64;
     let mut drain_started_ms: Option<u64> = None;
+    let mut last_heartbeat_ms: u64 = 0;
     let mut outer_daily_loss_err: Option<anyhow::Error> = None;
     let started_mono_ns = clock.now_monotonic_ns().0;
 
@@ -317,6 +318,27 @@ pub(crate) async fn run_canary_live_inner<C: Clock + 'static>(
                 outer_daily_loss_err.is_some(),
             )
             .await?;
+
+            if now_ms.saturating_sub(last_heartbeat_ms) >= 60_000 {
+                last_heartbeat_ms = now_ms;
+                let m = rt.engine.metrics();
+                tracing::info!(
+                    arcus_symbol = %tctx.cfg.arcus_symbol,
+                    lighter_domain = %tctx.cfg.lighter_domain,
+                    arc_pos = m.arc_confirmed_pos,
+                    rh_pos = m.rh_confirmed_pos,
+                    dual_eq = rt.observed_dual_eq,
+                    arc_bid = arc_book.bid_px,
+                    arc_ask = arc_book.ask_px,
+                    rh_bid = rh_book.bid_px,
+                    rh_ask = rh_book.ask_px,
+                    ws_healthy = rt.ws_state.healthy,
+                    filled_vol_usd = m.arcus_volume_usd,
+                    cost_per_m = m.cost_per_m_combined_usd,
+                    halted = m.halted,
+                    "live canary heartbeat"
+                );
+            }
 
             if rt.engine.halt_permits_hedge_drain() {
                 drain_started_ms.get_or_insert(now_ms);
@@ -468,13 +490,19 @@ pub async fn run_canary_live(
     validate_env_l1_isolation(&cfg, &arc_addr, &env_map)?;
     let (rh_account_idx, _rh_chain) = validate_lighter_rh_env(&cfg, &env_map)?;
     let lighter_creds = LighterCredentials::from_env(|k| env_map.get(k).cloned())?;
+    let expected_domain = if cfg.lighter_domain == "core" {
+        LighterDomain::CoreMainnet
+    } else {
+        LighterDomain::RobinhoodMainnet
+    };
     ensure!(
-        lighter_creds.domain()? == LighterDomain::RobinhoodMainnet || cfg.network == "testnet",
-        "Lighter credentials domain does not match RobinhoodMainnet"
+        lighter_creds.domain()? == expected_domain || cfg.network == "testnet",
+        "Lighter credentials domain does not match lighter_domain '{}'",
+        cfg.lighter_domain
     );
 
     let arc_net = arcus_network(&cfg.network)?;
-    let rh_url = lighter_rh_base_url(&cfg.network)?;
+    let rh_url = lighter_hedge_base_url(&cfg.network, &cfg.lighter_domain)?;
     let http = build_http_client()?;
     let arc_info = ArcusInfo::new(arc_net)?;
     let arc_trading = ArcusTrading::new(arc_net, ArcusSigner::new(arc_key, &arc_addr, arc_idx)?)?;

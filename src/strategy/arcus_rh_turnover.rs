@@ -18,6 +18,7 @@ pub mod spread_floor;
 use crate::transport::RejectEffect;
 use anyhow::{Context, Result, bail, ensure};
 pub use inputs::{MakerPlaceSubmit, TurnoverIntentOpenInput, TurnoverIntentTerminalInput};
+use inputs::{default_lighter_domain, validate_network_and_domain};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 pub use spread_floor::{
@@ -270,6 +271,9 @@ impl CarryRotationConfig {
 pub struct ArcusRhTurnoverConfig {
     #[serde(default = "default_network")]
     pub network: String,
+    /// Target Lighter hedge domain: `"robinhood"` (chain 466324, USDG) or `"core"` (chain 304, USDC).
+    #[serde(default = "default_lighter_domain")]
+    pub lighter_domain: String,
     #[serde(default = "default_symbol")]
     pub symbol: String,
     #[serde(default = "default_arcus_symbol")]
@@ -439,6 +443,7 @@ impl Default for ArcusRhTurnoverConfig {
     fn default() -> Self {
         Self {
             network: default_network(),
+            lighter_domain: default_lighter_domain(),
             symbol: default_symbol(),
             arcus_symbol: default_arcus_symbol(),
             lighter_rh_market_id: default_lighter_rh_market_id(),
@@ -523,10 +528,7 @@ impl ArcusRhTurnoverConfig {
 
     /// Validate offline config invariants (rejects `hedge_delay_ms == 0`, bad tick/lot, missing budgets).
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            matches!(self.network.as_str(), "mainnet" | "testnet"),
-            "network must be 'mainnet' or 'testnet'"
-        );
+        validate_network_and_domain(&self.network, &self.lighter_domain)?;
         ensure!(!self.symbol.trim().is_empty(), "symbol must be non-empty");
         ensure!(
             !self.arcus_symbol.trim().is_empty(),
