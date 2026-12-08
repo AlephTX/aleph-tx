@@ -400,25 +400,31 @@ async fn verify_and_settle_shutdown_with_poll(
     step: std::time::Duration,
     require_flat: bool,
 ) -> (FlattenOutcome, u64) {
-    let mut verify_ms = now_ms;
-    let mut last_round = FlattenOutcome::default();
-    for attempt in 0..max_polls.max(1) {
-        if attempt > 0 && !step.is_zero() {
-            tokio::time::sleep(step).await;
-            verify_ms = ctx.clock.now_unix_ms().max(verify_ms);
-        }
-        let mut round = FlattenOutcome::default();
-        verify_ms = verify_and_settle_shutdown_venues(ctx, cfg, &mut round, verify_ms).await;
-        let ready = round.venue_verify_errors == 0
-            && round.unresolved_venue_open_orders == 0
-            && ctx.active_reservations.is_empty()
-            && (!require_flat || !round.residual_non_flat);
-        last_round = round;
-        if ready {
-            break;
-        }
-    }
-    (last_round, verify_ms)
+    let mut state = (ctx, now_ms);
+    let outcome = crate::runtime::reconcile_lag::poll_with_ctx_until_settled(
+        &mut state,
+        max_polls,
+        step,
+        |(ctx, verify_ms), attempt| {
+            Box::pin(async move {
+                if attempt > 0 && !step.is_zero() {
+                    *verify_ms = ctx.clock.now_unix_ms().max(*verify_ms);
+                }
+                let mut round = FlattenOutcome::default();
+                *verify_ms =
+                    verify_and_settle_shutdown_venues(ctx, cfg, &mut round, *verify_ms).await;
+                round
+            })
+        },
+        |(ctx, _verify_ms), round| {
+            round.venue_verify_errors == 0
+                && round.unresolved_venue_open_orders == 0
+                && ctx.active_reservations.is_empty()
+                && (!require_flat || !round.residual_non_flat)
+        },
+    )
+    .await;
+    (outcome, state.1)
 }
 
 pub(crate) async fn shutdown_flatten_if_needed(

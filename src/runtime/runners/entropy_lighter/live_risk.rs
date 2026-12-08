@@ -153,39 +153,6 @@ pub(crate) async fn evaluate_synced_daily_loss_with_url(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn evaluate_synced_daily_loss(
-    handles: &LiveHandles,
-    lighter_trading: &LighterTrading,
-    cfg: &EntropyLighterConfig,
-    snap: &LiveRefreshSnapshot,
-    daily_loss: &mut DailyLossGuard,
-    today: i32,
-    now_ms: u64,
-    now_mono_ns: u64,
-    last_lt_equity_rest_mono_ns: &mut u64,
-    last_lt_eq: f64,
-    last_lt_margin_used: Option<f64>,
-    last_synced_hl_eq: f64,
-) -> Result<SyncedEquityCheckResult> {
-    evaluate_synced_daily_loss_with_url(
-        handles,
-        lighter_trading,
-        handles.lighter_domain.rest_url(),
-        cfg,
-        snap,
-        daily_loss,
-        today,
-        now_ms,
-        now_mono_ns,
-        last_lt_equity_rest_mono_ns,
-        last_lt_eq,
-        last_lt_margin_used,
-        last_synced_hl_eq,
-    )
-    .await
-}
-
 pub(crate) fn compute_hl_liquidation_distance_bps(
     dex_state: &HlAccountState,
     hl_coin: &str,
@@ -295,13 +262,15 @@ pub(crate) struct PeriodicRiskState {
     pub(crate) last_synced_hl_eq: f64,
     pub(crate) last_lt_margin_used: Option<f64>,
     pub(crate) last_lt_equity_rest_mono_ns: u64,
+    pub(crate) synced_cross_venue_reduce_only: bool,
     pub(crate) tail_risk_entry_ok: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn evaluate_periodic_risk(
+pub(crate) async fn evaluate_periodic_risk_with_url(
     handles: &LiveHandles,
     lighter_trading: &LighterTrading,
+    lighter_base_url: &str,
     cfg: &EntropyLighterConfig,
     snap: &LiveRefreshSnapshot,
     daily_loss: &mut DailyLossGuard,
@@ -311,9 +280,10 @@ pub(crate) async fn evaluate_periodic_risk(
     oracle_px: f64,
     state: &mut PeriodicRiskState,
 ) -> Result<()> {
-    let synced = evaluate_synced_daily_loss(
+    let synced = evaluate_synced_daily_loss_with_url(
         handles,
         lighter_trading,
+        lighter_base_url,
         cfg,
         snap,
         daily_loss,
@@ -342,6 +312,45 @@ pub(crate) async fn evaluate_periodic_risk(
         oracle_px,
         synced.lt_equity_synced,
     )?;
-    state.tail_risk_entry_ok = apply_tail_risk_assessment(&tail_assessment)?;
+    if synced.lt_equity_synced {
+        let synced_imbalance_breach = tail_assessment.equity_imbalance_ratio
+            >= cfg.tail_risk.max_venue_equity_imbalance_ratio;
+        let synced_lighter_margin_breach = synced.lt_eq > 0.0
+            && (synced.lt_margin_used.unwrap_or(0.0).max(0.0) / synced.lt_eq)
+                >= cfg.tail_risk.reduce_only_margin_util;
+        state.synced_cross_venue_reduce_only =
+            synced_imbalance_breach || synced_lighter_margin_breach;
+    }
+    let tick_entry_ok = apply_tail_risk_assessment(&tail_assessment)?;
+    state.tail_risk_entry_ok = tick_entry_ok && !state.synced_cross_venue_reduce_only;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn evaluate_periodic_risk(
+    handles: &LiveHandles,
+    lighter_trading: &LighterTrading,
+    cfg: &EntropyLighterConfig,
+    snap: &LiveRefreshSnapshot,
+    daily_loss: &mut DailyLossGuard,
+    today: i32,
+    now_ms: u64,
+    now_mono_ns: u64,
+    oracle_px: f64,
+    state: &mut PeriodicRiskState,
+) -> Result<()> {
+    evaluate_periodic_risk_with_url(
+        handles,
+        lighter_trading,
+        handles.lighter_domain.rest_url(),
+        cfg,
+        snap,
+        daily_loss,
+        today,
+        now_ms,
+        now_mono_ns,
+        oracle_px,
+        state,
+    )
+    .await
 }

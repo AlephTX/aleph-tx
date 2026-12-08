@@ -160,7 +160,36 @@ def run_hygiene_checks(
                         f"tighten or remove entry in {effective_ratchet.name}"
                     )
 
+    _check_raw_error_for_status_in_prod(repo_root, rust_paths, errors)
+
     return errors
+
+
+def _is_test_only_rust_path(rel: str) -> bool:
+    return "/tests/" in f"/{rel}" or rel.endswith("_tests.rs") or rel.endswith("/tests.rs")
+
+
+def _check_raw_error_for_status_in_prod(repo_root: Path, rust_paths: set[str], errors: list[str]) -> None:
+    """Enforce ARCH-03 / LBUG-029: disallow raw `.error_for_status(` in lighter/runner prod code."""
+    resolved_root = repo_root.resolve()
+    prefixes = ("src/exchanges/lighter/", "src/runtime/runners/")
+    for rel in sorted(rust_paths):
+        if not rel.startswith(prefixes) or _is_test_only_rust_path(rel):
+            continue
+        rs_file = repo_root / rel
+        if rs_file.is_symlink() or not rs_file.resolve().is_relative_to(resolved_root) or not rs_file.is_file():
+            continue
+        for lineno, line in enumerate(rs_file.read_text(encoding="utf-8").splitlines(), start=1):
+            stripped = line.strip()
+            if stripped.startswith("#[cfg(test)]"):
+                break
+            if stripped.startswith("//"):
+                continue
+            if ".error_for_status(" in line:
+                errors.append(
+                    f"{rel}:{lineno}: raw `.error_for_status(` forbidden in Lighter/runner prod code; "
+                    "use `rest_guard::{check_response_waf_and_json, get_json_waf_aware}` (ARCH-03 / LBUG-029)"
+                )
 
 
 def main() -> int:

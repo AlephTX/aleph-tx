@@ -1,9 +1,5 @@
 use super::live_reconcile::{LiveMutableState, LiveStaticCtx, MAX_CONSECUTIVE_POLL_ERRORS};
-use super::retry_with_backoff;
-use super::venues::{
-    ARCUS_DMS_TRACK_ID, RECONCILE_BASE_BACKOFF_MS, RECONCILE_MAX_ATTEMPTS, classify_poll_error,
-    reconcile_both_venues_with_retry,
-};
+use super::venues::{ARCUS_DMS_TRACK_ID, classify_poll_error, reconcile_both_venues_with_retry};
 use crate::exchanges::arcus::HistoryWindow;
 use crate::execution::CancelLeaseSupervisor;
 use crate::runtime::app_harness::disarm_arcus_dms_lease;
@@ -17,6 +13,24 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
 
+const SHUTDOWN_OPEN_ORDER_POLLS: usize = 5;
+const SHUTDOWN_OPEN_ORDER_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(200);
+
+async fn poll_shutdown_open_orders_settled<F, Fut>(
+    max_attempts: usize,
+    step: std::time::Duration,
+    probe: F,
+) -> Result<(usize, usize)>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<(usize, usize)>>,
+{
+    crate::runtime::reconcile_lag::poll_until_settled(max_attempts, step, probe, |res| {
+        matches!(res, Ok((0, 0)))
+    })
+    .await
+}
+
 pub(crate) async fn handle_canary_shutdown(
     sig: &str,
     ctx: &LiveStaticCtx<'_>,
@@ -27,10 +41,10 @@ pub(crate) async fn handle_canary_shutdown(
         .arc_trading
         .cancel_all_confirmed(Some(ctx.handles.arc_market.market_id))
         .await;
-    let open_orders_res = retry_with_backoff(
-        RECONCILE_MAX_ATTEMPTS,
-        RECONCILE_BASE_BACKOFF_MS,
-        || async {
+    let open_orders_res = poll_shutdown_open_orders_settled(
+        SHUTDOWN_OPEN_ORDER_POLLS,
+        SHUTDOWN_OPEN_ORDER_POLL_STEP,
+        |_attempt| async {
             let win = HistoryWindow::default();
             let (arc_open, hl_open) = tokio::try_join!(
                 ctx.handles
@@ -335,5 +349,49 @@ mod shutdown_tests {
             );
             assert_eq!(disarmed.get(), expect_disarm);
         }
+    }
+
+    #[tokio::test]
+    async fn shutdown_open_order_poll_retries_transient_lag_and_errors_before_failing_closed() {
+        let step = std::time::Duration::from_millis(1);
+
+        // Immediate clean settle takes 1 poll.
+        let calls_fast = Cell::new(0_usize);
+        let res_fast = poll_shutdown_open_orders_settled(5, step, |_| {
+            calls_fast.set(calls_fast.get() + 1);
+            async { Ok((0, 0)) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(res_fast, (0, 0));
+        assert_eq!(calls_fast.get(), 1);
+
+        // Transient probe error + Arcus 202 read lag resolves on attempt 3.
+        let calls_lag = Cell::new(0_usize);
+        let res_lag = poll_shutdown_open_orders_settled(5, step, |attempt| {
+            calls_lag.set(calls_lag.get() + 1);
+            async move {
+                match attempt {
+                    0 => Err(anyhow::anyhow!("transient timeout")),
+                    1 => Ok((1, 0)),
+                    _ => Ok((0, 0)),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(res_lag, (0, 0));
+        assert_eq!(calls_lag.get(), 3);
+
+        // Persistent open orders fail closed after bounded attempts.
+        let calls_fail = Cell::new(0_usize);
+        let res_fail = poll_shutdown_open_orders_settled(4, step, |_| {
+            calls_fail.set(calls_fail.get() + 1);
+            async { Ok((1, 0)) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(res_fail, (1, 0));
+        assert_eq!(calls_fail.get(), 4);
     }
 }

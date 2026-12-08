@@ -164,6 +164,7 @@ pub async fn run_canary_live(
         last_synced_hl_eq: handles.hl_equity_usd,
         last_lt_margin_used: handles.lighter_margin_used_usd,
         last_lt_equity_rest_mono_ns: started_mono_ns,
+        synced_cross_venue_reduce_only: false,
         tail_risk_entry_ok: true,
     };
     let mut last_heartbeat_mono_ns: Option<u64> = None;

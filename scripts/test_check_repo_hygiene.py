@@ -162,6 +162,50 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertIn("permissions.deny must be non-empty", joined)
             self.assertIn("Bash(make:*)", joined)
 
+    def test_hygiene_blocks_raw_error_for_status_in_lighter_and_runner_prod_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_base_repo(root)
+            (root / "src" / "exchanges" / "lighter").mkdir(parents=True)
+            (root / "src" / "runtime" / "runners" / "demo" / "tests").mkdir(parents=True)
+
+            # Prod violations in both prefixes
+            (root / "src" / "exchanges" / "lighter" / "bad.rs").write_text(
+                "async fn f(r: reqwest::Response) { let _ = r.error_for_status(); }\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "runtime" / "runners" / "demo" / "bad_runner.rs").write_text(
+                "// .error_for_status() in comment is fine\n"
+                "async fn g(r: reqwest::Response) {\n"
+                "    let _ = r.error_for_status();\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # Allowed: #[cfg(test)], *_tests.rs, tests/*.rs
+            (root / "src" / "exchanges" / "lighter" / "ok_mod.rs").write_text(
+                "fn prod() {}\n"
+                "#[cfg(test)]\n"
+                "mod tests { fn t(r: reqwest::Response) { let _ = r.error_for_status(); } }\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "exchanges" / "lighter" / "ok_tests.rs").write_text(
+                "fn t(r: reqwest::Response) { let _ = r.error_for_status(); }\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "runtime" / "runners" / "demo" / "tests" / "fake.rs").write_text(
+                "fn t(r: reqwest::Response) { let _ = r.error_for_status(); }\n",
+                encoding="utf-8",
+            )
+
+            violations = run_hygiene_checks(root)
+            self.assertEqual(len(violations), 2)
+            joined = "\n".join(violations)
+            self.assertIn("src/exchanges/lighter/bad.rs:1", joined)
+            self.assertIn("src/runtime/runners/demo/bad_runner.rs:3", joined)
+            self.assertNotIn("ok_mod.rs", joined)
+            self.assertNotIn("ok_tests.rs", joined)
+            self.assertNotIn("fake.rs", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

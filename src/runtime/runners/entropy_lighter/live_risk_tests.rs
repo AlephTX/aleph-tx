@@ -1,6 +1,6 @@
 use super::live_risk::{
-    LIGHTER_EQUITY_EMERGENCY_CONFIRM_NS, apply_tail_risk_assessment, evaluate_live_tail_risk,
-    evaluate_synced_daily_loss_with_url,
+    LIGHTER_EQUITY_EMERGENCY_CONFIRM_NS, PeriodicRiskState, apply_tail_risk_assessment,
+    evaluate_live_tail_risk, evaluate_periodic_risk_with_url, evaluate_synced_daily_loss_with_url,
 };
 use super::venues::{
     L1IsolationCheck, LighterMarketDetail, LiveHandles, LiveRefreshSnapshot,
@@ -423,4 +423,155 @@ fn live_tail_risk_wiring_escalates_margin_liq_and_synced_imbalance() {
     )
     .unwrap();
     assert_eq!(imb.action, TailRiskAction::ReduceOnly);
+}
+
+#[tokio::test]
+async fn synced_imbalance_and_lighter_margin_latch_across_unsynced_ticks() {
+    let breaker = RestWafCircuitBreaker::new();
+    let handles = build_handles("http://127.0.0.1:9".to_owned(), breaker);
+    let lt = LighterTrading::mock_multi_lane_test_client("http://127.0.0.1:9", 1, 110, None, None);
+    let mut dl = DailyLossGuard::open(None, 0.0143, 140.0, 100).unwrap();
+    let mut state = PeriodicRiskState {
+        last_hl_eq: 100.0,
+        last_lt_eq: 40.0,
+        last_synced_hl_eq: 100.0,
+        last_lt_margin_used: Some(4.0),
+        last_lt_equity_rest_mono_ns: 0,
+        synced_cross_venue_reduce_only: false,
+        tail_risk_entry_ok: true,
+    };
+    let dummy_pos = PositionEvidence {
+        account_index: 1,
+        market_id: 110,
+        position: Decimal::ZERO,
+        transaction_time: Some(20_000),
+        requested_at: Instant::now(),
+        received_at: Instant::now(),
+    };
+
+    // 1. Synced tick with imbalance 110/(110+30) = 0.7857 >= 0.75 latches ReduceOnly.
+    let imb_synced = LiveRefreshSnapshot {
+        dex_state: hl_state("110.0", "10.0", "-0.2", Some("500.0")),
+        hl_equity_usd: 110.0,
+        lt_pos: dummy_pos,
+        lt_equity_usd: 30.0,
+        lt_equity_fresh: true,
+        lt_margin_used_usd: Some(5.0),
+    };
+    evaluate_periodic_risk_with_url(
+        &handles,
+        &lt,
+        "http://127.0.0.1:9",
+        &handles.cfg,
+        &imb_synced,
+        &mut dl,
+        100,
+        20_000,
+        100,
+        100.0,
+        &mut state,
+    )
+    .await
+    .unwrap();
+    assert!(state.synced_cross_venue_reduce_only);
+    assert!(!state.tail_risk_entry_ok);
+
+    // 2. Subsequent unsynced 3s tick preserves the ReduceOnly latch without flapping.
+    let unsynced = LiveRefreshSnapshot {
+        dex_state: hl_state("110.0", "10.0", "-0.2", Some("500.0")),
+        hl_equity_usd: 110.0,
+        lt_pos: dummy_pos,
+        lt_equity_usd: 30.0,
+        lt_equity_fresh: false,
+        lt_margin_used_usd: None,
+    };
+    evaluate_periodic_risk_with_url(
+        &handles,
+        &lt,
+        "http://127.0.0.1:9",
+        &handles.cfg,
+        &unsynced,
+        &mut dl,
+        100,
+        23_000,
+        200,
+        100.0,
+        &mut state,
+    )
+    .await
+    .unwrap();
+    assert!(state.synced_cross_venue_reduce_only);
+    assert!(!state.tail_risk_entry_ok);
+
+    // 3. Balanced synced tick clears the latch and restores entries.
+    let balanced = LiveRefreshSnapshot {
+        dex_state: hl_state("80.0", "10.0", "-0.2", Some("500.0")),
+        hl_equity_usd: 80.0,
+        lt_pos: dummy_pos,
+        lt_equity_usd: 60.0,
+        lt_equity_fresh: true,
+        lt_margin_used_usd: Some(6.0),
+    };
+    evaluate_periodic_risk_with_url(
+        &handles,
+        &lt,
+        "http://127.0.0.1:9",
+        &handles.cfg,
+        &balanced,
+        &mut dl,
+        100,
+        26_000,
+        300,
+        100.0,
+        &mut state,
+    )
+    .await
+    .unwrap();
+    assert!(!state.synced_cross_venue_reduce_only);
+    assert!(state.tail_risk_entry_ok);
+
+    // 4. High Lighter margin utilization (>= 0.70) also latches across unsynced ticks.
+    let lt_high_margin = LiveRefreshSnapshot {
+        dex_state: hl_state("80.0", "10.0", "-0.2", Some("500.0")),
+        hl_equity_usd: 80.0,
+        lt_pos: dummy_pos,
+        lt_equity_usd: 60.0,
+        lt_equity_fresh: true,
+        lt_margin_used_usd: Some(45.0),
+    };
+    evaluate_periodic_risk_with_url(
+        &handles,
+        &lt,
+        "http://127.0.0.1:9",
+        &handles.cfg,
+        &lt_high_margin,
+        &mut dl,
+        100,
+        29_000,
+        400,
+        100.0,
+        &mut state,
+    )
+    .await
+    .unwrap();
+    assert!(state.synced_cross_venue_reduce_only);
+    assert!(!state.tail_risk_entry_ok);
+
+    evaluate_periodic_risk_with_url(
+        &handles,
+        &lt,
+        "http://127.0.0.1:9",
+        &handles.cfg,
+        &unsynced,
+        &mut dl,
+        100,
+        32_000,
+        500,
+        100.0,
+        &mut state,
+    )
+    .await
+    .unwrap();
+    assert!(state.synced_cross_venue_reduce_only);
+    assert!(!state.tail_risk_entry_ok);
 }
