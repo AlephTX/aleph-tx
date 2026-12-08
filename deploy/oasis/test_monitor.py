@@ -472,6 +472,33 @@ class FlywheelMonitorTest(unittest.TestCase):
         )
         self.assertIn("flywheel_upload_failed", {a["key"] for a in active_alerts})
 
+    def test_alert_pass_forwards_account_snapshots_for_naked_exposure(self):
+        fake_store = mock.MagicMock()
+        fake_store.alert_summary.return_value = {}
+        fake_accounts = mock.MagicMock()
+        fake_accounts.snapshots = {
+            "Arcus": {"state": "ready", "positions": [{"symbol": "MU-USD", "size": "0.02"}]},
+            "Lighter": {"state": "ready", "positions": []},
+        }
+        alerter = Alerter("")
+        with (
+            mock.patch.object(monitor, "services", return_value={"aleph-tx-feeder": {"ActiveState": "active"}}),
+            mock.patch.object(monitor, "markets", return_value=[]),
+            mock.patch.object(monitor, "disk_status", return_value={"state": "ok", "path": "/", "free_gib": 50.0}),
+            mock.patch.object(
+                monitor,
+                "flywheel_status",
+                return_value={"backoff_active": False, "upload_failure_count": 0},
+            ),
+        ):
+            active = monitor.run_alert_pass(
+                fake_store,
+                alerter,
+                fake_accounts,
+                now_ms=1_796_525_000_000,
+            )
+        self.assertEqual([(a["key"], a["severity"]) for a in active], [("naked_exposure_MU", "critical")])
+
 
 if __name__ == "__main__":
     unittest.main()

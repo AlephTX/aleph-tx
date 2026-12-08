@@ -726,17 +726,22 @@ def ingest_loop(store, on_beat=None):
         time.sleep(2)
 
 
-def alert_loop(store, alerter):
+def run_alert_pass(store, alerter, accounts=None, *, now_ms=None):
+    status = {
+        "services": services(),
+        "markets": markets(),
+        "accounts": accounts.snapshots.copy() if accounts is not None else {},
+        "disk": disk_status(),
+        "flywheel": flywheel_status(),
+    }
+    ts_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    return alerter.update(evaluate(status, store.alert_summary(now_ms=ts_ms), ts_ms))
+
+
+def alert_loop(store, alerter, accounts=None):
     while True:
         try:
-            status = {
-                "services": services(),
-                "markets": markets(),
-                "disk": disk_status(),
-                "flywheel": flywheel_status(),
-            }
-            now_ms = int(time.time() * 1000)
-            alerter.update(evaluate(status, store.alert_summary(now_ms=now_ms), now_ms))
+            run_alert_pass(store, alerter, accounts)
         except Exception as exc:  # keep serving; the next pass retries
             print(f"alert evaluation failed: {type(exc).__name__}: {exc}", flush=True)
         time.sleep(ALERT_INTERVAL)
@@ -1088,7 +1093,11 @@ if __name__ == "__main__":
         daemon=True,
     ).start()
     server.alerter = Alerter(ALERT_WEBHOOK)
-    threading.Thread(target=alert_loop, args=(server.store, server.alerter), daemon=True).start()
+    threading.Thread(
+        target=alert_loop,
+        args=(server.store, server.alerter, server.accounts),
+        daemon=True,
+    ).start()
     print(f"AlephTX dashboard listening on http://127.0.0.1:{port}", flush=True)
     sd_notify(b"READY=1")
     stop_watchdog, _ = start_watchdog_thread(

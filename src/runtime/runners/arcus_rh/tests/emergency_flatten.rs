@@ -3,11 +3,11 @@ use super::super::emergency::{emergency_fail_safe_with_delays, flatten_both_legs
 use super::super::venues::{
     ArcusFillSnap, ArcusOrderSnap, ArcusPlaceSnap, CanaryVenueApi, RhAccountSnap,
 };
-use super::{base_live_test_cfg, test_dir};
+use super::{base_live_test_cfg, test_dir, write_test_shm_file};
 use crate::exchanges::arcus::{Account as ArcusAccount, CancelLease, HistoryWindow};
 use crate::exchanges::lighter::trading::recovery::HistoricalOrder;
 use crate::strategy::arcus_rh_turnover::{CancelRpcOutcome, OrderSide, VenueBook};
-use aleph_domain::SystemClock;
+use aleph_domain::{Clock, SystemClock};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
@@ -24,6 +24,7 @@ struct EmergencyMockState {
     rh_active_orders: usize,
     fail_arc_pos: bool,
     fail_rh_pos: bool,
+    fail_rh_bbo: bool,
     arc_ioc_orders: Vec<(OrderSide, f64, f64, bool)>,
     rh_ioc_orders: Vec<(OrderSide, f64, f64)>,
     cancel_all_calls: usize,
@@ -147,6 +148,9 @@ impl CanaryVenueApi for EmergencyMockApi {
         Ok(())
     }
     async fn rh_bbo(&self, _market_id: i64) -> Result<VenueBook> {
+        if self.state.lock().unwrap().fail_rh_bbo {
+            bail!("rh REST BBO WAF-gated");
+        }
         Ok(VenueBook {
             bid_px: 699.80,
             ask_px: 700.20,
@@ -330,5 +334,37 @@ async fn flatten_once_cli_and_dual_leg_closure() {
     assert_eq!(audit.arc_pos, Some(0.0));
     assert_eq!(audit.rh_pos, Some(0.0));
     assert!((audit.flattened_qty - 0.04).abs() < 1e-9);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn emergency_fail_safe_uses_fresh_shm_bbo_when_rh_rest_bbo_fails() {
+    let clock = SystemClock;
+    let dir = test_dir("emergency_shm_bbo");
+    let shm_path = dir.join("bbo.shm");
+    let now_ns = clock.now_unix_ns();
+    write_test_shm_file(
+        &shm_path,
+        1005,
+        7,
+        8,
+        Some((699.90, 700.10, 5.0, 5.0, now_ns)),
+        Some((699.85, 700.15, 5.0, 5.0, now_ns)),
+    );
+    let cfg = base_live_test_cfg(&dir, &shm_path);
+    let api = EmergencyMockApi::new(EmergencyMockState {
+        arc_pos: 0.0,
+        rh_pos: -0.02,
+        fail_rh_bbo: true,
+        ..Default::default()
+    });
+    let audit = emergency_fail_safe_with_delays(&cfg, &api, &clock, 0, 0).await;
+    assert_eq!(audit.arc_pos, Some(0.0));
+    assert_eq!(audit.rh_pos, Some(0.0));
+    assert!((audit.flattened_qty - 0.02).abs() < 1e-9);
+    let st = api.state.lock().unwrap();
+    assert_eq!(st.rh_ioc_orders.len(), 1);
+    assert_eq!(st.rh_ioc_orders[0].0, OrderSide::Buy);
+    assert!(st.rh_ioc_orders[0].2 >= 700.15);
     let _ = fs::remove_dir_all(dir);
 }

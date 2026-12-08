@@ -8,8 +8,9 @@
 //!   - **Case C (Ambiguous / unreadable state)**: open orders remain or a venue read fails -> send
 //!     ZERO orders, rely on cancel-all + CancelLease, and fail closed.
 
-use super::quantize_rh_hedge_params;
 use super::venues::CanaryVenueApi;
+use super::{quantize_rh_hedge_params, read_shm_books_raw};
+use crate::shm_reader::{NUM_SYMBOLS, ShmReader};
 use crate::strategy::arcus_rh_turnover::{ArcusRhTurnoverConfig, OrderSide, VenueBook};
 use aleph_domain::Clock;
 use anyhow::{Result, bail, ensure};
@@ -172,6 +173,31 @@ async fn poll_after_ioc(
     audit
 }
 
+async fn resolve_emergency_bbo<C: Clock>(
+    cfg: &ArcusRhTurnoverConfig,
+    api: &dyn CanaryVenueApi,
+    venue: FlattenVenue,
+    clock: &C,
+) -> Result<VenueBook> {
+    let now_ms = clock.now_unix_ms();
+    if cfg.shm_enabled
+        && let Ok(mut reader) = ShmReader::open(&cfg.bbo_shm_path, NUM_SYMBOLS)
+    {
+        let (arc_b, rh_b) = read_shm_books_raw(&mut reader, cfg, now_ms);
+        let shm_b = match venue {
+            FlattenVenue::Arcus => arc_b,
+            FlattenVenue::LighterRh => rh_b,
+        };
+        if shm_b.is_valid() && now_ms.saturating_sub(shm_b.source_ms) <= cfg.max_book_age_ms {
+            return Ok(shm_b);
+        }
+    }
+    match venue {
+        FlattenVenue::Arcus => api.arcus_bbo().await,
+        FlattenVenue::LighterRh => api.rh_bbo(cfg.lighter_rh_market_id).await,
+    }
+}
+
 async fn submit_reduce_only_ioc<C: Clock>(
     cfg: &ArcusRhTurnoverConfig,
     api: &dyn CanaryVenueApi,
@@ -180,10 +206,7 @@ async fn submit_reduce_only_ioc<C: Clock>(
     attempt_idx: usize,
     clock: &C,
 ) -> Result<f64> {
-    let book = match plan.venue {
-        FlattenVenue::Arcus => api.arcus_bbo().await?,
-        FlattenVenue::LighterRh => api.rh_bbo(cfg.lighter_rh_market_id).await?,
-    };
+    let book = resolve_emergency_bbo(cfg, api, plan.venue, clock).await?;
     ensure!(book.is_valid(), "emergency flatten received invalid BBO");
     let raw_px = aggressive_ioc_price(&book, plan.side, slip_bps);
     let (qty_dec, px_dec) =
