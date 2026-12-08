@@ -107,82 +107,6 @@ pub(super) fn anchor_quotes_to_touch(params: &AnchorParams) -> (f64, f64) {
     (bid, ask)
 }
 
-/// Explicit opt-in hardened touch anchoring for RWA quoting (not active by default).
-#[allow(dead_code)]
-pub(super) fn anchor_quotes_to_touch_rwa_safe(params: &AnchorParams) -> (f64, f64) {
-    const TICK_EPS: f64 = 1e-9;
-    let tick = if params.tick_size.is_finite() && params.tick_size > 0.0 {
-        params.tick_size
-    } else {
-        return (params.raw_bid, params.raw_ask);
-    };
-    let floor_tick = |px: f64| ((px / tick) + TICK_EPS).floor().max(1.0) * tick;
-    let ceil_tick = |px: f64| ((px / tick) - TICK_EPS).ceil().max(1.0) * tick;
-
-    if !params.raw_bid.is_finite()
-        || !params.raw_ask.is_finite()
-        || !params.bid_touch.is_finite()
-        || !params.ask_touch.is_finite()
-        || params.bid_touch <= 0.0
-        || params.ask_touch <= params.bid_touch
-    {
-        return (params.raw_bid, params.raw_ask);
-    }
-
-    let penny = if params.penny_ticks.is_finite() {
-        params.penny_ticks.max(1.0)
-    } else {
-        1.0
-    };
-    let urgency = if params.inventory_urgency_ratio.is_finite() {
-        params.inventory_urgency_ratio
-    } else {
-        0.0
-    };
-    let join_buffer = (penny * tick).max(tick);
-    let flatten_bias = urgency.abs().clamp(0.0, 1.0) * tick;
-    let bid_join_buffer = if urgency > 0.0 {
-        join_buffer + flatten_bias
-    } else {
-        (join_buffer - flatten_bias).max(tick)
-    };
-    let ask_join_buffer = if urgency < 0.0 {
-        join_buffer + flatten_bias
-    } else {
-        (join_buffer - flatten_bias).max(tick)
-    };
-    let join_bid = if params.ask_touch - params.bid_touch > bid_join_buffer {
-        params.ask_touch - bid_join_buffer
-    } else {
-        params.bid_touch
-    };
-    let join_ask = if params.ask_touch - params.bid_touch > ask_join_buffer {
-        params.bid_touch + ask_join_buffer
-    } else {
-        params.ask_touch
-    };
-    let mut bid = floor_tick(
-        params
-            .raw_bid
-            .min(join_bid)
-            .min(params.ask_touch - tick)
-            .max(tick),
-    );
-    let mut ask = ceil_tick(
-        params
-            .raw_ask
-            .max(join_ask)
-            .max(params.bid_touch + tick)
-            .max(tick),
-    );
-
-    if bid >= ask {
-        bid = floor_tick(bid.min(params.bid_touch).max(tick));
-        ask = ceil_tick(ask.max(params.ask_touch).max(tick));
-    }
-    (bid, ask)
-}
-
 pub(super) fn stabilize_crossed_quotes(
     bid: f64,
     ask: f64,
@@ -222,56 +146,6 @@ pub(super) fn stabilize_crossed_quotes(
     }
 }
 
-/// Explicit opt-in non-worsening crossed-quote fallback for RWA quoting (not active by default).
-#[allow(dead_code)]
-pub(super) fn stabilize_crossed_quotes_rwa_safe(
-    bid: f64,
-    ask: f64,
-    bid_touch: f64,
-    ask_touch: f64,
-    tick_size: f64,
-) -> Option<(f64, f64)> {
-    if !bid.is_finite()
-        || !ask.is_finite()
-        || !bid_touch.is_finite()
-        || !ask_touch.is_finite()
-        || !tick_size.is_finite()
-        || tick_size <= 0.0
-        || bid <= 0.0
-        || ask <= 0.0
-        || bid_touch <= 0.0
-        || ask_touch <= bid_touch
-    {
-        return None;
-    }
-
-    if bid < ask {
-        return Some((bid, ask));
-    }
-
-    if ask_touch <= bid_touch {
-        return None;
-    }
-
-    const TICK_EPS: f64 = 1e-9;
-    let touch_bid = (((bid_touch / tick_size) + TICK_EPS).floor().max(1.0)) * tick_size;
-    let touch_ask = (((ask_touch / tick_size) - TICK_EPS).ceil().max(1.0)) * tick_size;
-    let safe_bid = (((bid.min(touch_bid) / tick_size) + TICK_EPS)
-        .floor()
-        .max(1.0))
-        * tick_size;
-    let safe_ask = (((ask.max(touch_ask) / tick_size) - TICK_EPS)
-        .ceil()
-        .max(1.0))
-        * tick_size;
-
-    if safe_bid < safe_ask {
-        Some((safe_bid, safe_ask))
-    } else {
-        None
-    }
-}
-
 /// Preserve the fee/profit floor even when volatility would prefer a tighter cap.
 pub(super) fn fee_aware_half_spread(
     raw: f64,
@@ -300,28 +174,6 @@ pub(super) fn momentum_half_spreads(half_spread: f64, momentum_bps: f64, scale: 
         half_spread * (1.0 - adjustment),
         half_spread * (1.0 + adjustment),
     )
-}
-
-/// Explicit opt-in asymmetric momentum half-spreads for RWA quoting (not active by default).
-#[allow(dead_code)]
-pub(super) fn momentum_half_spreads_rwa_safe(
-    half_spread: f64,
-    momentum_bps: f64,
-    scale: f64,
-) -> (f64, f64) {
-    if !half_spread.is_finite() || half_spread <= 0.0 {
-        return (0.0, 0.0);
-    }
-    if !momentum_bps.is_finite() || !scale.is_finite() {
-        return (half_spread, half_spread);
-    }
-    let adjustment = (momentum_bps / 10.0).clamp(-0.5, 0.5) * scale.clamp(0.0, 1.0);
-    let (bid_mult, ask_mult) = if adjustment >= 0.0 {
-        (1.0 - 0.5 * adjustment, 1.0 + adjustment)
-    } else {
-        (1.0 - adjustment, 1.0 + 0.5 * adjustment)
-    };
-    (half_spread * bid_mult, half_spread * ask_mult)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -389,39 +241,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_pricing_matches_frozen_baseline_and_rwa_safe_helpers_are_opt_in() {
-        // Default momentum_half_spreads preserves exact symmetric 6bcb3ca behavior.
-        let (sym_bid, sym_ask) = momentum_half_spreads(2.0, 50.0, 1.0);
-        assert!((sym_bid - 1.0).abs() < 1e-9);
-        assert!((sym_ask - 3.0).abs() < 1e-9);
-
-        // Opt-in RWA-safe helpers remain available and verified.
-        let (bid, ask) = anchor_quotes_to_touch_rwa_safe(&AnchorParams {
-            raw_bid: 2105.05,
-            raw_ask: 2105.00,
-            bid_touch: 2105.00,
-            ask_touch: 2105.03,
-            tick_size: 0.01,
-            penny_ticks: 1.0,
-            inventory_urgency_ratio: 0.0,
-        });
-        assert!(bid < ask, "anchored quotes crossed: bid={bid}, ask={ask}");
-        assert!(bid <= 2105.00 + 1e-9 && ask >= 2105.03 - 1e-9);
-
-        let (sb, sa) =
-            stabilize_crossed_quotes_rwa_safe(2180.00, 2179.00, 2188.07, 2188.17, 0.01).unwrap();
-        assert!(sb < sa);
-        assert!(sb <= 2180.00 + 1e-9, "pulled bid up from 2180.00 to {sb}");
-        assert!((sa - 2188.17).abs() < 1e-9);
-
-        assert_eq!(
-            momentum_half_spreads_rwa_safe(2.0, f64::NAN, 1.0),
-            (2.0, 2.0)
-        );
-        assert_eq!(momentum_half_spreads_rwa_safe(-1.0, 10.0, 1.0), (0.0, 0.0));
-        let (rwa_bid, rwa_ask) = momentum_half_spreads_rwa_safe(2.0, 50.0, 1.0);
-        assert!((rwa_ask - 3.0).abs() < 1e-9);
-        assert!((rwa_bid - 1.5).abs() < 1e-9);
-        assert!(rwa_bid + rwa_ask >= 4.0 - 1e-9);
+    fn momentum_half_spreads_are_symmetric_around_the_adjustment() {
+        let (bid, ask) = momentum_half_spreads(2.0, 50.0, 1.0);
+        assert!((bid - 1.0).abs() < 1e-9);
+        assert!((ask - 3.0).abs() < 1e-9);
     }
 }

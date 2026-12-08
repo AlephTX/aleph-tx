@@ -1,15 +1,13 @@
-//! 交易所抽象层 - 统一的订单执行接口
-//!
-//! 定义交易所无关的 trait，使策略可以跨交易所复用。
+//! Venue-agnostic order execution interface, so strategies can be reused across venues.
 
 pub use crate::exchanges::lighter::risk::{AccountMarginHealth, MarginRegime};
 use anyhow::Result;
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 
-// ─── 通用类型定义 ────────────────────────────────────────────────────────────
+// ─── Common types ────────────────────────────────────────────────────────────
 
-/// 订单方向
+/// Order side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
     Buy,
@@ -33,7 +31,7 @@ impl std::fmt::Display for Side {
     }
 }
 
-/// 批量订单参数（不对称大小版本）
+/// Parameters for a two-sided order with independent sizes.
 #[derive(Debug, Clone)]
 pub struct BatchOrderParams {
     pub bid_price: f64,
@@ -42,14 +40,14 @@ pub struct BatchOrderParams {
     pub ask_size: f64,
 }
 
-/// 下单结果
+/// Result of placing one order.
 #[derive(Debug, Clone)]
 pub struct OrderResult {
     pub tx_hash: String,
     pub client_order_index: i64,
 }
 
-/// 批量下单结果
+/// Result of placing a two-sided order.
 #[derive(Debug, Clone)]
 pub struct BatchOrderResult {
     pub tx_hashes: Vec<String>,
@@ -86,7 +84,7 @@ pub struct BatchResult {
     pub place_results: Vec<PlaceResult>,
 }
 
-/// 订单信息（查询用）
+/// Order information returned by a query.
 #[derive(Debug, Clone)]
 pub struct OrderInfo {
     pub order_id: String,
@@ -168,7 +166,7 @@ pub trait HedgeVenue: Send + Sync {
 
 // ─── Exchange Trait ──────────────────────────────────────────────────────────
 
-/// 交易所通用接口
+/// Common venue interface.
 #[async_trait]
 pub trait Exchange: Send + Sync {
     /// Venue identifier for telemetry and diagnostics.
@@ -176,25 +174,25 @@ pub trait Exchange: Send + Sync {
         "generic"
     }
 
-    /// 买入（市价或限价）
+    /// Buy at market or limit.
     async fn buy(&self, size: f64, price: f64) -> Result<OrderResult>;
 
-    /// 卖出（市价或限价）
+    /// Sell at market or limit.
     async fn sell(&self, size: f64, price: f64) -> Result<OrderResult>;
 
-    /// 批量下单（一买一卖，不对称大小）
+    /// Place one bid and one ask with independent sizes.
     async fn place_batch(&self, params: BatchOrderParams) -> Result<BatchOrderResult>;
 
-    /// 撤销单个订单
+    /// Cancel one order.
     async fn cancel_order(&self, order_id: i64) -> Result<()>;
 
-    /// 撤销所有订单
+    /// Cancel every order.
     async fn cancel_all(&self) -> Result<u32>;
 
-    /// 获取活跃订单列表
+    /// List active orders.
     async fn get_active_orders(&self) -> Result<Vec<OrderInfo>>;
 
-    /// 平仓（紧急风控用）
+    /// Flatten the position (emergency risk control).
     async fn close_all_positions(&self, current_price: f64) -> Result<()>;
 
     /// Prove terminal orders and a flat position using independent venue evidence.
@@ -207,7 +205,7 @@ pub trait Exchange: Send + Sync {
         anyhow::bail!("Venue cannot reconcile reserved orders without private events")
     }
 
-    /// 通用批量执行（支持混合 挂单/撤单）
+    /// Execute a mixed batch of placements and cancellations.
     async fn execute_batch(&self, actions: Vec<BatchAction>) -> Result<BatchResult>;
 
     /// Get account stats (balance, position, etc.)
@@ -215,7 +213,7 @@ pub trait Exchange: Send + Sync {
         &self,
     ) -> Result<crate::strategy::inventory_neutral_mm::AccountStats>;
 
-    /// 获取限价单类型（PostOnly 或 Limit）
+    /// Limit order type used for quoting (`PostOnly` or `Limit`).
     fn limit_order_type(&self) -> OrderType;
 
     /// Update the execution-boundary ceiling on worst-case single-leg position

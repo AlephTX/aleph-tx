@@ -544,7 +544,8 @@ fn shm_reader_multi_reader_seqlock_stress_never_yields_torn_frames() {
             .write(true)
             .open(&writer_path)
             .unwrap();
-        let mut mmap = unsafe { memmap2::MmapMut::map_mut(&file).unwrap() };
+        // SAFETY: `file` was opened read/write, so mapping it mutable is valid.
+        let mut mmap = unsafe { memmap2::MmapMut::map_mut(&file) }.unwrap();
         let base_ptr = mmap.as_mut_ptr();
         let slot_offset =
             NUM_SYMBOLS * VERSION_SIZE + (SYM as usize * NUM_EXCHANGES + EXCH) * SLOT_SIZE;
@@ -558,6 +559,7 @@ fn shm_reader_multi_reader_seqlock_stress_never_yields_torn_frames() {
             let ts_ns = step * 100;
             let header = 1u32 | ((EXCH as u32) << 8) | ((SYM as u32) << 16);
 
+            // SAFETY: `slot_offset` addresses the BBO slot inside the mapped file.
             unsafe {
                 let slot_ptr = base_ptr.add(slot_offset).cast::<ShmBboMessage>();
                 let seq_ptr = slot_ptr.cast::<AtomicU32>();

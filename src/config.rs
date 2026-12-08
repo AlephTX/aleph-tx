@@ -281,20 +281,20 @@ fn default_flatten_age_start_fraction() -> f64 {
     1.0
 }
 
-/// Inventory Neutral Market Maker 策略配置
+/// Inventory-neutral market maker configuration.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InventoryNeutralMMConfig {
-    // 交易所
-    pub exchange_id: u8, // BBO 过滤用 (2=Lighter)
+    // Venue.
+    pub exchange_id: u8, // BBO filter (2 = Lighter)
     pub symbol_id: u16,  // SHM symbol ID
     pub market_id: i64,  // Lighter market ID, independent of the SHM symbol ID
-    pub tick_size: f64,  // 价格精度
-    pub step_size: f64,  // 数量精度
-    // 费率
+    pub tick_size: f64,  // price precision
+    pub step_size: f64,  // size precision
+    // Fees.
     pub maker_fee_bps: f64,  // default: 0.38
     pub min_profit_bps: f64, // default: 1.0
-    // 报价
+    // Quoting.
     pub penny_ticks: f64,        // default: 1.0
     pub inventory_skew_bps: f64, // default: 3.0
     // Grid Quoting (Multi-Level Laddering)
@@ -304,7 +304,7 @@ pub struct InventoryNeutralMMConfig {
     pub grid_spacing_bps: f64, // default: 2.0 (spacing between levels)
     #[serde(default = "default_grid_size_decay")]
     pub grid_size_decay: f64, // default: 0.7 (size multiplier per level)
-    // 仓位
+    // Position.
     pub base_order_size: f64,             // default: 0.05
     pub max_position: f64,                // default: 0.15
     pub inventory_urgency_threshold: f64, // default: 0.08
@@ -326,26 +326,26 @@ pub struct InventoryNeutralMMConfig {
     pub min_portfolio_scale: f64, // lower clamp for equity-aware scaling
     #[serde(default = "default_max_portfolio_scale")]
     pub max_portfolio_scale: f64, // upper clamp for equity-aware scaling
-    // Sigmoid SIZE偏移 (v4.0.0)
+    // Sigmoid size skew.
     #[serde(default = "default_sigmoid_steepness")]
-    pub sigmoid_steepness: f64, // default: 4.0 (控制sigmoid曲线陡峭度)
-    // Flattening hard cap: max single-order size = base_order_size * cap_mult (v5.0.0)
+    pub sigmoid_steepness: f64, // default: 4.0 (sigmoid curve steepness)
+    // Flattening hard cap: max single-order size = base_order_size * cap_mult.
     #[serde(default = "default_flattening_cap_mult")]
-    pub flattening_cap_mult: f64, // default: 2.0 (防止反向巨单鞭尾)
-    // 微观结构参数 (v4.0.0)
+    pub flattening_cap_mult: f64, // default: 2.0 (caps an adverse flattening order)
+    // Microstructure.
     #[serde(default = "default_micro_samples")]
-    pub micro_samples: usize, // default: 200 (价格样本数)
+    pub micro_samples: usize, // default: 200 (price samples)
     #[serde(default = "default_ema_fast_period")]
-    pub ema_fast_period: usize, // default: 5 (快速EMA周期)
+    pub ema_fast_period: usize, // default: 5 (fast EMA period)
     #[serde(default = "default_ema_slow_period")]
-    pub ema_slow_period: usize, // default: 20 (慢速EMA周期)
+    pub ema_slow_period: usize, // default: 20 (slow EMA period)
     #[serde(default = "default_use_depth_pricing")]
-    pub use_depth_pricing: bool, // default: true (启用OBI+VWMicro定价)
+    pub use_depth_pricing: bool, // default: true (OBI + VWMicro pricing)
     #[serde(default = "default_vol_spread_scale")]
-    pub vol_spread_scale: f64, // default: 0.5 (波动率价差缩放)
+    pub vol_spread_scale: f64, // default: 0.5 (volatility spread scale)
     #[serde(default = "default_momentum_skew_scale")]
-    pub momentum_skew_scale: f64, // default: 0.3 (动量偏移缩放)
-    // External fair value anchor (v6.0.0)
+    pub momentum_skew_scale: f64, // default: 0.3 (momentum skew scale)
+    // External fair value anchor.
     #[serde(default = "default_external_staleness_ms")]
     pub external_staleness_ms: u64, // default: 2000 (max age for external BBO in ms)
     /// Cancel resting quotes instead of falling back to Lighter's own mid when
@@ -368,16 +368,16 @@ pub struct InventoryNeutralMMConfig {
     /// Clamp on the applied basis; 0 disables the correction.
     #[serde(default = "default_max_basis_bps")]
     pub max_basis_bps: f64, // default: 20
-    // Avellaneda-Stoikov 定价参数 (v5.1.0)
+    // Avellaneda-Stoikov pricing.
     #[serde(default = "default_as_gamma")]
-    pub as_gamma: f64, // default: 5000.0 (风险厌恶系数，fractional σ 下需要大值)
+    pub as_gamma: f64, // default: 5000.0 (risk aversion; large because sigma is fractional)
     #[serde(default = "default_as_time_horizon_sec")]
-    pub as_time_horizon_sec: f64, // default: 1.0 (时间窗口秒，DEX 短周期)
+    pub as_time_horizon_sec: f64, // default: 1.0 (horizon in seconds; short for a DEX)
     #[serde(default = "default_as_kappa")]
-    pub as_kappa: f64, // default: 1.5 (订单到达强度，可配置)
+    pub as_kappa: f64, // default: 1.5 (order arrival intensity)
     #[serde(default = "default_max_spread_bps")]
-    pub max_spread_bps: f64, // default: 30.0 (A-S spread 安全上限)
-    // 风控
+    pub max_spread_bps: f64, // default: 30.0 (A-S spread safety cap)
+    // Risk.
     pub adverse_selection_threshold: f64, // default: 2.0
     pub requote_threshold_bps: f64,       // default: 1.5
     pub order_ttl_secs: u64,              // default: 5

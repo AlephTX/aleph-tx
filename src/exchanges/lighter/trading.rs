@@ -1,13 +1,9 @@
-//! Lighter Trading API - 币种无关的交易接口封装
+//! Lighter trading client: market-agnostic order entry over the native signer and HTTP.
 //!
-//! 基于 lighter_ffi (签名) + HTTP (执行) 的完整交易层。
-//! 修复了 nonce 管理、价格格式、连接池复用、批量下单等问题。
-//!
-//! 功能：
-//! - buy / sell — 单独下单
-//! - place_batch — 一买一卖（真正的 sendTxBatch）
-//! - cancel_order / cancel_all — 撤单
-//! - get_order / get_active_orders / verify_order — 查询验证
+//! - `buy` / `sell`: single orders
+//! - `place_batch`: one bid and one ask in a single `sendTxBatch`
+//! - `cancel_order` / `cancel_all`: cancellation
+//! - `get_order` / `get_active_orders` / `verify_order`: queries and verification
 
 use super::error::{LighterErrorCode, LighterErrorResponse};
 use crate::error::TradingError;
@@ -45,7 +41,7 @@ use crate::exchange::{
 };
 use async_trait::async_trait;
 
-/// 订单详情（匹配 Lighter API 实际返回格式）
+/// Order detail as returned by the Lighter API.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrderDetail {
     pub order_index: i64,
@@ -77,7 +73,7 @@ pub struct OrderDetail {
     pub updated_at: i64,
 }
 
-/// API 响应：订单列表
+/// API response: order list.
 #[derive(Debug, Deserialize)]
 struct OrdersResponse {
     code: i32,
@@ -85,26 +81,25 @@ struct OrdersResponse {
     orders: Vec<OrderDetail>,
 }
 
-/// API 响应：sendTx
+/// API response: `sendTx`.
 #[derive(Debug, Deserialize)]
 struct SendTxResponse {
-    #[allow(dead_code)]
     tx_hash: Option<String>,
 }
 
-/// API 响应：sendTxBatch
+/// API response: `sendTxBatch`.
 #[derive(Debug, Deserialize)]
 struct SendTxBatchResponse {
     tx_hash: Option<Vec<String>>,
 }
 
-/// API 响应：nextNonce
+/// API response: `nextNonce`.
 #[derive(Debug, Deserialize)]
 struct NonceResponse {
     nonce: i64,
 }
 
-/// 仓位信息
+/// Position information.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Position {
     pub market_id: i64,
@@ -116,7 +111,7 @@ pub struct Position {
     pub liquidation_price: String,
 }
 
-/// 账户信息
+/// Account information.
 #[derive(Debug, Deserialize)]
 struct AccountInfo {
     index: i64,
@@ -1035,34 +1030,11 @@ impl SigningLane {
         Ok(parsed)
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
-    async fn send_tx_batch(
-        &self,
-        client: &Client,
-        send_tx_batch_url: &str,
-        txs: &[(u8, String)],
-    ) -> Result<SendTxBatchResponse> {
-        self.send_tx_batch_inner(client, send_tx_batch_url, None, txs)
-            .await
-    }
-
     async fn send_tx_batch_with_nonce(
         &self,
         client: &Client,
         send_tx_batch_url: &str,
         base_nonce: i64,
-        txs: &[(u8, String)],
-    ) -> Result<SendTxBatchResponse> {
-        self.send_tx_batch_inner(client, send_tx_batch_url, Some(base_nonce), txs)
-            .await
-    }
-
-    async fn send_tx_batch_inner(
-        &self,
-        client: &Client,
-        send_tx_batch_url: &str,
-        base_nonce: Option<i64>,
         txs: &[(u8, String)],
     ) -> Result<SendTxBatchResponse> {
         // Python SDK: json.dumps([14, 14]) and json.dumps(["{...}", "{...}"])
@@ -1105,10 +1077,9 @@ impl SigningLane {
         }
         self.quota.record_from_body(&body);
         self.nonce.fetch_add(txs.len() as i64, Ordering::SeqCst);
-        if let Some(base_nonce) = base_nonce
-            && let Err(err) = self
-                .lock_watchdog()?
-                .mark_committed_batch(base_nonce, txs.len())
+        if let Err(err) = self
+            .lock_watchdog()?
+            .mark_committed_batch(base_nonce, txs.len())
         {
             return Err(TradingError::SubmissionUncertain(format!(
                 "Batch nonce high-water persistence failed after submission: {err}"
@@ -1153,7 +1124,7 @@ struct AuthTokenCacheState {
     entry: Option<CachedAuthToken>,
 }
 
-/// Lighter 交易客户端（币种无关，支持 Maker / Cancel / Taker 多 API Key 隔离）
+/// Lighter trading client with isolated Maker, Cancel, and Taker API-key lanes.
 pub struct LighterTrading {
     maker_lane: SigningLane,
     cancel_lane: Option<SigningLane>,
@@ -1169,7 +1140,7 @@ pub struct LighterTrading {
     size_multiplier: f64,
     price_multiplier: f64,
     client_order_counter: AtomicI64,
-    /// Optional order tracker for per-order state machine (v5.0.0)
+    /// Optional order tracker for the per-order state machine.
     order_tracker: Option<Arc<OrderTracker>>,
     /// Lock-free execution-boundary ceiling on worst-case single-leg position (base units).
     max_worst_case_position_bits: AtomicU64,
@@ -1451,10 +1422,10 @@ impl LighterTrading {
         }
     }
 
-    /// 创建交易客户端
+    /// Create a trading client.
     ///
-    /// `market_id`: 市场索引 (0 = ETH perps)
-    /// 自动从 orderBookDetails 获取价格/大小精度
+    /// `market_id` is the market index (`0` is ETH perps). Price and size precision are read
+    /// from `orderBookDetails`.
     pub async fn new(market_id: impl Into<i64>) -> Result<Self> {
         Self::with_credentials(
             market_id,
@@ -1575,7 +1546,7 @@ impl LighterTrading {
         })
     }
 
-    /// 从 orderBookDetails 获取市场精度
+    /// Load market precision from `orderBookDetails`, retrying transient failures.
     async fn fetch_market_with_retry(
         client: &Client,
         base_url: &str,
@@ -1602,7 +1573,7 @@ impl LighterTrading {
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("orderBookDetails retry exhausted")))
     }
 
-    /// 从 orderBookDetails 获取市场精度
+    /// Load market precision from `orderBookDetails`.
     async fn fetch_market(client: &Client, base_url: &str, market_id: i64) -> Result<MarketDetail> {
         #[derive(Deserialize)]
         struct OBDetailsResp {
@@ -1632,7 +1603,7 @@ impl LighterTrading {
         Ok(market)
     }
 
-    /// Attach an order tracker for per-order state machine (v5.0.0)
+    /// Attach an order tracker for the per-order state machine.
     pub fn set_order_tracker(&mut self, tracker: Arc<OrderTracker>) {
         self.order_tracker = Some(tracker);
     }
@@ -1652,7 +1623,7 @@ impl LighterTrading {
         self.quote_expiry = Some(Duration::from_secs(600));
     }
 
-    // ─── Lane Routing & Nonce 管理 ──────────────────────────────────────────
+    // ─── Lane routing and nonce management ──────────────────────────────────
 
     fn lane_for_order(&self, order_type: OrderType) -> &SigningLane {
         match order_type {
@@ -1684,15 +1655,18 @@ impl LighterTrading {
         &self.maker_lane
     }
 
-    /// 生成唯一 client_order_index
+    /// Generate a unique `client_order_index`.
     fn next_client_order_index(&self) -> i64 {
         self.client_order_counter.fetch_add(1, Ordering::SeqCst)
     }
 
     // ─── Auth Token ──────────────────────────────────────────────────────
 
-    /// 创建认证 token（用于查询需要认证的 API）
-    /// Go feeder 用 deadline.Unix()（秒级绝对时间戳）；在单调与墙钟双时钟均留出 1 分钟安全余量时复用缓存，并按 generation 防并发失效回写竞态。
+    /// Mint an auth token for authenticated queries.
+    ///
+    /// The Go feeder signs a wall-clock `deadline.Unix()` in seconds. The cache is reused while
+    /// both the monotonic and wall clocks keep a one-minute margin, and writes back only when the
+    /// generation is unchanged so a concurrent invalidation cannot be overwritten.
     fn unix_now_secs() -> Result<i64> {
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1771,9 +1745,9 @@ impl LighterTrading {
         cache.entry = None;
     }
 
-    // ─── 签名 + 发送 ─────────────────────────────────────────────────────
+    // ─── Signing and submission ─────────────────────────────────────────────
 
-    /// 签名一笔订单（在指定的 signing lane 上使用指定的 nonce）
+    /// Sign one order on the given signing lane with the given nonce.
     async fn sign_order_with_nonce_on_lane(
         &self,
         lane: &SigningLane,
@@ -1782,7 +1756,7 @@ impl LighterTrading {
     ) -> Result<(u8, String, String, i64)> {
         let client_order_index = self.next_client_order_index();
 
-        // 使用 round() 防止浮点截断: 2085.87 * 100 = 208587.0 而非 208586
+        // round() avoids truncation: 2085.87 * 100 is 208587.0, not 208586
         let (price_int, base_amount) = encode_order(
             params.price,
             params.size,
@@ -1851,7 +1825,7 @@ impl LighterTrading {
         ))
     }
 
-    /// 签名一笔订单，返回 (nonce, tx_type, tx_info, tx_hash, client_order_index)
+    /// Sign one order, returning `(nonce, tx_type, tx_info, tx_hash, client_order_index)`.
     async fn sign_order_on_lane(
         &self,
         lane: &SigningLane,
@@ -1880,7 +1854,7 @@ impl LighterTrading {
             .await
     }
 
-    // ─── 公开交易接口 ─────────────────────────────────────────────────────
+    // ─── Public trading interface ───────────────────────────────────────────
 
     /// Verify a strategy's coarser tick/step is representable at the venue.
     pub fn validate_precision(&self, tick: f64, step: f64) -> Result<()> {
@@ -2088,7 +2062,7 @@ impl LighterTrading {
         Ok(())
     }
 
-    /// 通用下单 (v5.0.0: per-order tracking + multi-key lane isolation)
+    /// Generic order entry with per-order tracking and multi-key lane isolation.
     pub async fn place_order(&self, params: OrderParams) -> Result<OrderResult> {
         self.place_order_with_proof(params, None).await
     }
@@ -2178,7 +2152,7 @@ impl LighterTrading {
         }
     }
 
-    /// 下买单（限价）
+    /// Place a limit bid.
     pub async fn buy_internal(&self, size: f64, price: f64) -> Result<OrderResult> {
         self.place_order(OrderParams {
             size,
@@ -2190,7 +2164,7 @@ impl LighterTrading {
         .await
     }
 
-    /// 下卖单（限价）
+    /// Place a limit ask.
     pub async fn sell_internal(&self, size: f64, price: f64) -> Result<OrderResult> {
         self.place_order(OrderParams {
             size,
@@ -2202,7 +2176,7 @@ impl LighterTrading {
         .await
     }
 
-    /// 批量下单（一买一卖），使用 sendTxBatch 一次性提交 (v5.0.0: per-order tracking)
+    /// Submit one bid and one ask atomically through `sendTxBatch`, with per-order tracking.
     pub async fn place_batch(
         &self,
         params: BatchOrderParams,
@@ -2237,12 +2211,12 @@ impl LighterTrading {
             .get_nonce(&self.client, &self.base_url, self.account_index)
             .await?;
 
-        // 签名买单 (nonce = base_nonce)
+        // Sign the bid at `base_nonce`.
         let (bid_type, bid_info, _bid_hash, bid_coi) = self
             .sign_order_with_nonce_on_lane(lane, &bid, base_nonce)
             .await?;
 
-        // 签名卖单 (nonce = base_nonce + 1)
+        // Sign the ask at `base_nonce + 1`.
         let ask_nonce = base_nonce
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("Batch nonce overflow"))?;
@@ -2326,7 +2300,7 @@ impl LighterTrading {
         }
     }
 
-    /// 核心：通用批量执行（支持混合 挂单/撤单，纯撤单自动路由至 cancel_lane）
+    /// Execute a mixed batch of placements and cancellations; a cancel-only batch uses the cancel lane.
     pub async fn execute_batch(&self, actions: Vec<BatchAction>) -> Result<BatchResult> {
         if actions.is_empty() {
             return Ok(BatchResult {
@@ -2383,7 +2357,7 @@ impl LighterTrading {
             self.ensure_reduce_only_valid(Side::Sell, ro_sell_total, None, ro_sell_passive)?;
         }
 
-        // 获取起始 Nonce
+        // Reserve the starting nonce.
         let base_nonce = lane
             .get_nonce(&self.client, &self.base_url, self.account_index)
             .await?;
@@ -2610,9 +2584,9 @@ impl LighterTrading {
         }
     }
 
-    // ─── 撤单 ────────────────────────────────────────────────────────────
+    // ─── Cancellation ──────────────────────────────────────────────────────
 
-    /// 撤销单笔订单（支持 cancel_lane 独立队列与 InvalidNonce 单次自愈重同步）
+    /// Cancel one order on the cancel lane, resyncing the nonce once after `InvalidNonce`.
     pub async fn cancel_order(&self, order_index: i64) -> Result<()> {
         let lane = self.cancel_lane();
         let _submission = lane.submission_lock.lock().await;
@@ -2672,7 +2646,7 @@ impl LighterTrading {
         unreachable!("cancel_order loop returns within 2 attempts")
     }
 
-    /// 撤销所有活跃订单 (Batched for speed)
+    /// Cancel every active order, batched.
     pub async fn cancel_all(&self) -> Result<u32> {
         let orders = self.get_active_orders().await?;
         let count = orders.len() as u32;
@@ -2697,9 +2671,9 @@ impl LighterTrading {
         Ok(count)
     }
 
-    // ─── 查询 ────────────────────────────────────────────────────────────
+    // ─── Queries ───────────────────────────────────────────────────────────
 
-    /// 查询活跃订单
+    /// Query active orders.
     pub async fn get_active_orders(&self) -> Result<Vec<OrderDetail>> {
         let auth = self.create_auth_token().await?;
 
@@ -2747,7 +2721,7 @@ impl LighterTrading {
         Ok(orders_resp.orders)
     }
 
-    /// 通过 order_index 查询单笔订单（从活跃订单中查找）
+    /// Look up one order by `order_index` among the active orders.
     pub async fn get_order(&self, order_index: i64) -> Result<OrderDetail> {
         let orders = self.get_active_orders().await?;
         orders
@@ -2756,7 +2730,7 @@ impl LighterTrading {
             .ok_or_else(|| anyhow::anyhow!("Order {} not found in active orders", order_index))
     }
 
-    /// 验证订单是否符合预期
+    /// Verify that an order matches the expected parameters.
     pub async fn verify_order(
         &self,
         order_index: i64,
@@ -2782,9 +2756,9 @@ impl LighterTrading {
         Ok(side_ok && price_ok && size_ok && status_ok)
     }
 
-    // ─── 仓位管理 ────────────────────────────────────────────────────────
+    // ─── Positions ──────────────────────────────────────────────────────────
 
-    /// 查询当前仓位
+    /// Query the current position.
     pub async fn get_position(&self) -> Result<Option<Position>> {
         Ok(self.position_snapshot().await?.0)
     }
@@ -2838,7 +2812,7 @@ impl LighterTrading {
         })
     }
 
-    /// 关闭所有仓位：先撤销所有订单，再用市价单平仓
+    /// Close every position: cancel all orders, then flatten with market orders.
     pub async fn close_all_positions(&self, current_price: f64) -> Result<()> {
         if self.cancel_all().await? > 0 {
             for _ in 0..5 {
@@ -2874,10 +2848,10 @@ impl LighterTrading {
             "Invalid position or close price"
         );
         let (side, close_price) = if position > 0.0 {
-            // 多头 → 卖出平仓
+            // Long position: sell to flatten.
             (Side::Sell, current_price * 0.98)
         } else {
-            // 空头 → 买入平仓
+            // Short position: buy to flatten.
             (Side::Buy, current_price * 1.02)
         };
 
@@ -3794,7 +3768,7 @@ mod tests {
         assert!(encode_order(100.005, 1.0, 100.0, 1e6).is_err());
         assert!(encode_order(100.0, 0.0015, 100.0, 1000.0).is_err());
         assert!(encode_order(i32::MAX as f64 + 1.0, 1.0, 1.0, 1e6).is_err());
-        let signer = crate::lighter_ffi::LighterSigner::mock_for_test(0, 1);
+        let signer = crate::exchanges::lighter::ffi::LighterSigner::mock_for_test(0, 1);
         assert!(
             signer
                 .sign_create_order(
@@ -4133,7 +4107,7 @@ mod tests {
             (466324, 1003, 8, [0, 104]),
             (300, 1002, 9, [4095, 4096]),
         ] {
-            let signer = crate::lighter_ffi::LighterSigner::new(
+            let signer = crate::exchanges::lighter::ffi::LighterSigner::new(
                 "http://127.0.0.1:1",
                 &"01".repeat(40),
                 chain,

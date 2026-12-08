@@ -78,6 +78,8 @@ impl AccountStatsReader {
         // before fence(Ordering::Acquire) + version seqlock verification.
         let load_u64 = |offset: usize| -> u64 {
             debug_assert!(offset + 8 <= ACCOUNT_STATS_SIZE && offset.is_multiple_of(8));
+            // SAFETY: every caller passes a compile-time field offset that is 8-byte aligned and
+            // ends inside the validated mapping (see the comment above).
             unsafe { (*base.byte_add(offset).cast::<AtomicU64>()).load(Ordering::Relaxed) }
         };
         AccountStatsSnapshot {

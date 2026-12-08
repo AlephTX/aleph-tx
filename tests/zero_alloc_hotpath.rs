@@ -51,20 +51,24 @@ fn record_thread_alloc() {
 unsafe impl GlobalAlloc for ThreadLocalCountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         record_thread_alloc();
+        // SAFETY: forwards the caller's `layout` unchanged to `System`, which upholds the `GlobalAlloc` contract.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` and `layout` come from a matching allocation by the caller, per the `GlobalAlloc` contract.
         unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         record_thread_alloc();
+        // SAFETY: forwards the caller's `layout` unchanged to `System`, which upholds the `GlobalAlloc` contract.
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         record_thread_alloc();
+        // SAFETY: `ptr`, `layout`, and `new_size` satisfy the `GlobalAlloc::realloc` contract by the caller.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }

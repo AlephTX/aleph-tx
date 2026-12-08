@@ -104,23 +104,11 @@ impl DefenseRegime {
 pub(super) struct DefenseStateMachine {
     regime: DefenseRegime,
     escalated_at_ms: Option<u64>,
-    external_floor: DefenseRegime,
 }
 
 impl DefenseStateMachine {
     pub(super) fn regime(&self) -> DefenseRegime {
         self.regime
-    }
-
-    /// Optional deterministic external defense floor hook (e.g. for future `OPT-06`
-    /// public event/news telemetry). May only restrict risk, never enlarge limits.
-    #[allow(dead_code)]
-    pub(super) fn set_external_floor(&mut self, floor: DefenseRegime, now_ms: u64) {
-        self.external_floor = floor;
-        if floor.escalates_beyond(self.regime) {
-            self.regime = self.regime.combine(floor);
-            self.escalated_at_ms = Some(now_ms);
-        }
     }
 
     pub(super) fn evaluate(
@@ -132,11 +120,11 @@ impl DefenseStateMachine {
         can_recover: bool,
     ) -> DefenseRegime {
         let Some(policy) = policy else {
-            self.regime = self.external_floor;
+            self.regime = DefenseRegime::Normal;
             return self.regime;
         };
 
-        let raw = if !local_spread_bps.is_finite()
+        let desired = if !local_spread_bps.is_finite()
             || !momentum_bps.is_finite()
             || local_spread_bps >= policy.halt_spread_bps
         {
@@ -158,7 +146,6 @@ impl DefenseStateMachine {
             DefenseRegime::Normal
         };
 
-        let desired = raw.combine(self.external_floor);
         if desired.escalates_beyond(self.regime) {
             self.regime = self.regime.combine(desired);
             self.escalated_at_ms = Some(now_ms);
@@ -232,22 +219,6 @@ mod tests {
         // With `can_recover == true` and cooldown elapsed, recover cleanly to Normal.
         assert_eq!(
             sm.evaluate(pol, 5_100, 1.0, 0.0, true),
-            DefenseRegime::Normal
-        );
-    }
-
-    #[test]
-    fn external_defense_floor_overrides_normal_state() {
-        let mut sm = DefenseStateMachine::default();
-        let pol = Some(policy());
-        sm.set_external_floor(DefenseRegime::ReduceOnly, 10_000);
-        assert_eq!(
-            sm.evaluate(pol, 20_000, 1.0, 0.0, true),
-            DefenseRegime::ReduceOnly
-        );
-        sm.set_external_floor(DefenseRegime::Normal, 20_000);
-        assert_eq!(
-            sm.evaluate(pol, 24_000, 1.0, 0.0, true),
             DefenseRegime::Normal
         );
     }

@@ -26,7 +26,4 @@ pub mod transport;
 pub mod types;
 pub mod venues;
 
-// Re-export Lighter execution, risk, and FFI surfaces
-pub use exchanges::lighter::ffi as lighter_ffi;
-pub use exchanges::lighter::risk as lighter_risk;
 pub use exchanges::lighter::trading as lighter_trading;

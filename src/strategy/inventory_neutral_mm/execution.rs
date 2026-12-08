@@ -36,7 +36,6 @@ pub(super) struct InventoryContext<'a> {
 #[derive(Debug, Clone)]
 pub(super) struct SideExecutionPlan {
     pub to_cancel: Vec<i64>,
-    #[allow(dead_code)]
     pub cancel_reasons: Vec<(i64, CancelReason)>,
     pub to_place: Vec<OrderParams>,
     pub had_adverse_retreat: bool,

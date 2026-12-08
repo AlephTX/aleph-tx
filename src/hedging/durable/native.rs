@@ -261,7 +261,7 @@ impl NativeEvidence {
                 v.order_id,
                 v.status,
                 v.original_size,
-                Some(v.remaining_size),
+                v.remaining_size,
                 v.updated_at,
                 v.client_id,
                 v.price,
@@ -288,7 +288,7 @@ impl NativeEvidence {
                 v.order.oid.to_string(),
                 v.status,
                 v.order.orig_sz,
-                Some(v.order.sz),
+                v.order.sz,
                 ms_to_us(v.status_timestamp)?,
                 v.order.cloid,
                 v.order.limit_px,
@@ -304,7 +304,6 @@ impl NativeEvidence {
                 && time > 0,
             "Native order differs from durable intent"
         );
-        let remaining = remaining.unwrap();
         ensure!(
             remaining >= Decimal::ZERO && remaining <= original,
             "Invalid native remaining size"

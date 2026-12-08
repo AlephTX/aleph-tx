@@ -7,7 +7,6 @@ use aleph_abi::{
 };
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-#[allow(unused_imports)]
 mod sync_atomic {
     #[cfg(all(loom, test))]
     pub use loom::hint::spin_loop;
@@ -17,7 +16,7 @@ mod sync_atomic {
     #[cfg(not(all(loom, test)))]
     pub use std::hint::spin_loop;
     #[cfg(not(all(loom, test)))]
-    pub use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+    pub use std::sync::atomic::{Ordering, fence};
 }
 
 const HEADER_SIZE: usize = NUM_SYMBOLS * std::mem::size_of::<u64>();

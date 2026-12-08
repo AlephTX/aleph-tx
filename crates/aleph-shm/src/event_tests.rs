@@ -13,6 +13,7 @@ mod std_tests {
         map[0..8].copy_from_slice(&index.to_ne_bytes());
         map[8..16].copy_from_slice(&generation.to_ne_bytes());
         let slot = event.sequence as usize % V2_RING_BUFFER_SLOTS as usize;
+        // SAFETY: the computed slot offset lies inside the freshly mapped region.
         unsafe {
             std::ptr::write(
                 map.as_mut_ptr()
@@ -131,6 +132,7 @@ mod std_tests {
         map[0..8].copy_from_slice(&1u64.to_ne_bytes());
         map[8..16].copy_from_slice(&2u64.to_ne_bytes());
         let event = ShmPrivateEvent::order_created(0, 2, 1, 5, 0.1, false);
+        // SAFETY: the V1 header offset lies inside the freshly mapped region.
         unsafe {
             std::ptr::write(map.as_mut_ptr().add(V1_HEADER_SIZE).cast(), event);
         }
@@ -165,6 +167,7 @@ mod std_tests {
             is_ask: false,
             timestamp_ns: 0,
         });
+        // SAFETY: the V2 header offset lies inside the freshly mapped region.
         unsafe {
             std::ptr::write(map.as_mut_ptr().add(V2_HEADER_SIZE).cast(), event);
         }
@@ -200,6 +203,7 @@ mod std_tests {
         v1_map[0..8].copy_from_slice(&10u64.to_ne_bytes());
         v1_map[8..16].copy_from_slice(&2u64.to_ne_bytes());
         let v1_slot = 9usize;
+        // SAFETY: the computed V1 slot offset lies inside the freshly mapped region.
         unsafe {
             std::ptr::write(
                 v1_map
@@ -277,6 +281,7 @@ mod std_tests {
         unsafe {
             std::ptr::write(v1_buf[1..2].as_mut_ptr().cast::<ShmPrivateEvent>(), ev1);
         }
+        // SAFETY: `v1_buf` is owned by this test and outlives the reader.
         let mut r1 = unsafe { ShmEventReader::from_aligned_slice(&mut v1_buf).unwrap() };
         assert_eq!(r1.try_read().unwrap().order_id, 55);
         assert!(r1.try_read().is_none());

@@ -37,6 +37,7 @@ mod std_tests {
             }; DEPTH_LEVELS],
             ..Default::default()
         };
+        // SAFETY: `slot_offset(0, 2)` lies inside the freshly mapped region.
         unsafe {
             std::ptr::write(
                 mmap.as_mut_ptr()
@@ -101,7 +102,8 @@ mod std_tests {
                 .write(true)
                 .open(&writer_path)
                 .unwrap();
-            let mut mmap = unsafe { memmap2::MmapMut::map_mut(&file).unwrap() };
+            // SAFETY: `file` was opened read/write, so mapping it mutable is valid.
+            let mut mmap = unsafe { memmap2::MmapMut::map_mut(&file) }.unwrap();
             let base_ptr = mmap.as_mut_ptr();
             let slot_offset = ShmDepthReader::slot_offset(SYM, EXCH);
 
@@ -116,6 +118,7 @@ mod std_tests {
                 let ts_ns = step * 10;
                 let header = (EXCH as u32) | ((SYM as u32) << 16);
 
+                // SAFETY: `slot_offset` addresses the depth slot inside the mapped file.
                 unsafe {
                     let slot_ptr = base_ptr.add(slot_offset).cast::<ShmDepthSnapshot>();
                     let seq_ptr = slot_ptr.cast::<AtomicU32>();
@@ -283,6 +286,7 @@ mod std_tests {
         };
         write_aligned_depth_slot(&mut buf, 1, 2, &snap);
 
+        // SAFETY: `buf` is owned by this test and outlives the reader.
         let reader = unsafe { ShmDepthReader::from_aligned_slice(&mut buf, 2).unwrap() };
         let got = reader.read_depth(1, 2).unwrap();
         assert_eq!((got.seqlock, got.exchange_id, got.symbol_id), (6, 2, 1));

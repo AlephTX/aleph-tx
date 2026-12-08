@@ -19,7 +19,7 @@ fn temp_journal(name: &str) -> (PathBuf, PathBuf) {
         "aleph-dst-faults-{name}-{}-{id}",
         std::process::id()
     ));
-    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&dir).expect("create temp journal dir");
     let jpath = dir.join("exec.journal.jsonl");
     (dir, jpath)
 }

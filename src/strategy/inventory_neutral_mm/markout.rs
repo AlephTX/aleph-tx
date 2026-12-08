@@ -70,15 +70,6 @@ pub(crate) struct MarkoutStats {
     pub marked_notional_usd: f64,
 }
 
-/// Multi-horizon markout diagnostics snapshot across `[1s, 5s, 30s, 60s]`.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(crate) struct MultiHorizonMarkoutSnapshot {
-    pub horizons_secs: [f64; 4],
-    pub ewma_bps: [Option<f64>; 4],
-    pub median_bps: [Option<f64>; 4],
-    pub samples: [u32; 4],
-}
-
 #[derive(Clone, Copy)]
 struct CurvePending {
     print: FillPrint,
@@ -90,7 +81,6 @@ struct HorizonRing {
     samples: [f64; CURVE_RING],
     head: usize,
     len: usize,
-    mean: FillMean,
     updated_at: Option<Instant>,
 }
 
@@ -100,7 +90,6 @@ impl Default for HorizonRing {
             samples: [0.0; CURVE_RING],
             head: 0,
             len: 0,
-            mean: FillMean::default(),
             updated_at: None,
         }
     }
@@ -110,11 +99,10 @@ impl HorizonRing {
     fn reset(&mut self) {
         self.head = 0;
         self.len = 0;
-        self.mean = FillMean::default();
         self.updated_at = None;
     }
 
-    fn record(&mut self, bps: f64, alpha: f64, now: Instant, max_age: Option<Duration>) {
+    fn record(&mut self, bps: f64, now: Instant, max_age: Option<Duration>) {
         if !bps.is_finite() {
             return;
         }
@@ -130,7 +118,6 @@ impl HorizonRing {
         if self.len < CURVE_RING {
             self.len += 1;
         }
-        self.mean.record(bps, alpha);
         self.updated_at = Some(now);
     }
 
@@ -152,17 +139,6 @@ impl HorizonRing {
         let hi = pos.ceil() as usize;
         let frac = pos - (lo as f64);
         Some(scratch[lo] + frac * (scratch[hi] - scratch[lo]))
-    }
-
-    fn median_unexpired(&self) -> Option<f64> {
-        if self.len < MIN_SAMPLES as usize {
-            return None;
-        }
-        let mut scratch = [0.0_f64; CURVE_RING];
-        scratch[..self.len].copy_from_slice(&self.samples[..self.len]);
-        scratch[..self.len].sort_by(f64::total_cmp);
-        let mid = self.len - 1;
-        Some(0.5 * (scratch[mid / 2] + scratch[mid.div_ceil(2)]))
     }
 }
 
@@ -235,7 +211,6 @@ pub(super) struct MarkoutTracker {
     curve_tolerances: [Duration; 4],
     curve_pending: [Option<CurvePending>; PENDING],
     side_curves: [[HorizonRing; 4]; 2],
-    overall_curves: [HorizonRing; 4],
 }
 
 impl MarkoutTracker {
@@ -260,7 +235,6 @@ impl MarkoutTracker {
             curve_tolerances,
             curve_pending: [None; PENDING],
             side_curves: [[HorizonRing::default(); 4]; 2],
-            overall_curves: [HorizonRing::default(); 4],
         }
     }
 
@@ -357,8 +331,7 @@ impl MarkoutTracker {
                 }
                 if let Some(bps) = markout_bps(entry.print, fair) {
                     let side_idx = usize::from(entry.print.side == OrderSide::Sell);
-                    self.side_curves[side_idx][h].record(bps, self.alpha, now, side_max_age);
-                    self.overall_curves[h].record(bps, self.alpha, now, None);
+                    self.side_curves[side_idx][h].record(bps, now, side_max_age);
                 }
                 entry.marked_mask |= bit;
             }
@@ -471,25 +444,6 @@ impl MarkoutTracker {
                 .map(|q_bps| (-q_bps).max(0.0))
                 .fold(0.0_f64, f64::max)
         })
-    }
-
-    /// Per-horizon EWMA and median markouts across `[1s, 5s, 30s, 60s]`.
-    #[allow(dead_code)]
-    pub(crate) fn curve_snapshot(&self) -> MultiHorizonMarkoutSnapshot {
-        let mut ewma_bps = [None; 4];
-        let mut median_bps = [None; 4];
-        let mut samples = [0; 4];
-        for h in 0..4 {
-            ewma_bps[h] = self.overall_curves[h].mean.average();
-            median_bps[h] = self.overall_curves[h].median_unexpired();
-            samples[h] = self.overall_curves[h].mean.samples;
-        }
-        MultiHorizonMarkoutSnapshot {
-            horizons_secs: CURVE_HORIZONS_SECS,
-            ewma_bps,
-            median_bps,
-            samples,
-        }
     }
 
     /// Spread multiplier in [1, MAX_MARKOUT_SPREAD_MULT]: +10% per bp of
@@ -870,9 +824,6 @@ mod tests {
         assert_eq!(losses_1s[1], 0.0);
         // At +30s: buys deteriorated to -4.5 bps (999.55), dominating the 1s curve!
         markout.update(&orders, 999.55, start + Duration::from_secs(30));
-        let curve = markout.curve_snapshot();
-        assert_eq!(curve.horizons_secs, CURVE_HORIZONS_SECS);
-        assert!(curve.median_bps[0].is_some() && curve.median_bps[2].is_some());
         let losses = markout.adverse_quantile_loss_bps(start + Duration::from_secs(30), 0.5, None);
         assert!(
             (losses[0] - 4.5).abs() < 1e-6,

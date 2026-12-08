@@ -8,7 +8,6 @@ use std::fs::OpenOptions;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
-#[allow(unused_imports)]
 mod sync_atomic {
     #[cfg(all(loom, test))]
     pub use loom::hint::spin_loop;
@@ -18,7 +17,7 @@ mod sync_atomic {
     #[cfg(not(all(loom, test)))]
     pub use std::hint::spin_loop;
     #[cfg(not(all(loom, test)))]
-    pub use std::sync::atomic::{AtomicU64, Ordering, fence};
+    pub use std::sync::atomic::{Ordering, fence};
 }
 
 const V1_RING_BUFFER_SLOTS: u64 = 1024;
@@ -123,8 +122,11 @@ impl ShmEventReader {
         let offset = V1_HEADER_SIZE + (slot * V1_EVENT_SIZE);
         // SAFETY: Backing is page/64B-aligned and validated >= V1_TOTAL_SIZE; slot < V1_RING_BUFFER_SLOTS.
         let words_ptr = unsafe { self.data.add(offset).cast::<AtomicU64>() };
-        let words: [u64; 8] =
-            std::array::from_fn(|i| unsafe { (*words_ptr.add(i)).load(Ordering::Relaxed) });
+        let words: [u64; 8] = std::array::from_fn(|i| {
+            // SAFETY: `i < 8` and the 64-byte event fits inside the validated mapping, so
+            // `words_ptr.add(i)` stays within the slot. The words are read as atomics.
+            unsafe { (*words_ptr.add(i)).load(Ordering::Relaxed) }
+        });
         ShmPrivateEvent::from_words(words)
     }
 
@@ -148,6 +150,7 @@ impl ShmEventReader {
         let slot = (read_idx % V1_RING_BUFFER_SLOTS) as usize;
         let event = self.read_slot(slot);
         fence(Ordering::Acquire);
+        // SAFETY: Header bytes 8..16 hold the producer generation, validated at construction.
         if unsafe { load_header_u64(self.data, 8) } != before {
             return None;
         }
@@ -223,7 +226,11 @@ impl V2RingAccess for RawV2Ring {
         let offset = V2_HEADER_SIZE + (slot * V2_EVENT_SIZE);
         // SAFETY: Backing is page/64B-aligned and validated >= V2_TOTAL_SIZE; slot < V2_RING_BUFFER_SLOTS.
         let words_ptr = unsafe { self.0.add(offset).cast::<AtomicU64>() };
-        std::array::from_fn(|i| unsafe { (*words_ptr.add(i)).load(Ordering::Relaxed) })
+        std::array::from_fn(|i| {
+            // SAFETY: `i < 16` and the 128-byte event fits inside the validated mapping, so
+            // `words_ptr.add(i)` stays within the slot. The words are read as atomics.
+            unsafe { (*words_ptr.add(i)).load(Ordering::Relaxed) }
+        })
     }
 }
 

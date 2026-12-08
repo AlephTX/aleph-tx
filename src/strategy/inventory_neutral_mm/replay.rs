@@ -760,7 +760,7 @@ impl ShmFiles {
         slot[40..48].copy_from_slice(&ask.1.to_le_bytes());
         let offset = (NUM_SYMBOLS * 8) as u64
             + (self.symbol as u64 * NUM_EXCHANGES as u64 + exchange as u64) * 64;
-        self.matrix.write_all_at(&slot, offset).unwrap();
+        self.matrix.write_all_at(&slot, offset).expect("slot");
     }
 
     #[cfg(test)]
@@ -785,7 +785,7 @@ impl ShmFiles {
         self.version += 1;
         self.matrix
             .write_all_at(&self.version.to_le_bytes(), u64::from(self.symbol) * 8)
-            .unwrap();
+            .expect("version");
     }
 
     #[cfg(test)]
@@ -825,7 +825,7 @@ impl ShmFiles {
         stats[56..64].copy_from_slice(&ts_ns.to_le_bytes());
         stats[64..72].copy_from_slice(&f(position));
         stats[72..80].copy_from_slice(&ts_ns.to_le_bytes());
-        self.account.write_all_at(&stats, 0).unwrap();
+        self.account.write_all_at(&stats, 0).expect("account stats");
     }
 }
 

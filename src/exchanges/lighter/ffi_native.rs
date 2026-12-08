@@ -138,7 +138,8 @@ impl SignedTxResponse {
             unsafe { Free(ptr.cast()) };
             Some(value)
         }
-        // Consume all fields before returning, including on malformed/error responses.
+        // SAFETY: `self` was returned by the bundled signer FFI; consuming all fields
+        // frees every non-null C string owned by this response, including on error paths.
         let (error, info, hash) = unsafe {
             let error = take(self.err);
             let info = take(self.tx_info);
@@ -207,6 +208,8 @@ impl LighterSigner {
         let key_bytes: Zeroizing<Vec<u8>> =
             super::super::nul_terminated_secret_bytes(private_key).map_err(str::to_string)?;
 
+        // SAFETY: `url_cstr` and `key_bytes` are NUL-terminated for the duration of the FFI call,
+        // and any non-null error pointer returned by `CreateClient` is an owned C string freed via `Free`.
         unsafe {
             let err_ptr = CreateClient(
                 url_cstr.as_ptr(),
@@ -361,6 +364,8 @@ impl LighterSigner {
                 self.account_index, self.api_key_index
             ));
         }
+        // SAFETY: argument types match the v1.0.13 header, and any non-null `err`/`str` pointers
+        // returned by `CreateAuthToken` are owned C strings freed via `Free`.
         unsafe {
             let response = CreateAuthToken(
                 deadline_secs,

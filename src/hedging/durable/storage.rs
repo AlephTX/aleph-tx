@@ -295,7 +295,10 @@ impl Writer {
         // A complete tail may have survived a failed fsync. Make it durable
         // before a recovered Closed record can release ownership.
         file.sync_all()?;
-        let checksum = checksums.last().unwrap().clone();
+        let checksum = checksums
+            .last()
+            .cloned()
+            .context("Execution journal has no records")?;
         Ok((
             Self {
                 sink: Box::new(file),

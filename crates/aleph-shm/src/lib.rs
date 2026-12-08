@@ -3,7 +3,6 @@
 //!
 //! Intentionally free of `tokio` and `reqwest` so Loom model checking (`RUSTFLAGS="--cfg loom"`)
 //! compiles and executes directly against `aleph-shm`.
-#![allow(unexpected_cfgs)]
 
 pub mod backing;
 pub mod bbo;

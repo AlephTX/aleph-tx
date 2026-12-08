@@ -40,9 +40,7 @@ jobs:
           shared-key: verify-v1
       - run: make fmt-check
       - name: Rust clippy and Go vet
-        run: |
-          cargo clippy --workspace --locked --features research-replay --all-targets -- -D warnings
-          cd feeder && go vet ./...
+        run: make check
       - if: matrix.os == 'ubuntu-latest'
         run: make check-repo-hygiene
       - if: matrix.os == 'ubuntu-latest'

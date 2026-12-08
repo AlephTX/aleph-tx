@@ -1,18 +1,21 @@
 [package]
 name = "aleph-shm"
-version = "0.1.0"
-edition = "2024"
-publish = false
 description = "Lock-free shared memory BBO, depth, and private event readers with Miri and Loom verification"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [dependencies]
-aleph-abi = { path = "../aleph-abi" }
-memmap2 = "0.9"
-thiserror = "2"
-tracing = "0.1"
+aleph-abi.workspace = true
+memmap2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
-uuid = { version = "1", features = ["v4"] }
+uuid.workspace = true
 
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7"

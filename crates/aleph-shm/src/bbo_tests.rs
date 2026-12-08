@@ -107,7 +107,8 @@ mod std_tests {
                 .write(true)
                 .open(&writer_path)
                 .unwrap();
-            let mut mmap = unsafe { memmap2::MmapMut::map_mut(&file).unwrap() };
+            // SAFETY: `file` was opened read/write, so mapping it mutable is valid.
+            let mut mmap = unsafe { memmap2::MmapMut::map_mut(&file) }.unwrap();
             let base_ptr = mmap.as_mut_ptr();
             let slot_offset =
                 NUM_SYMBOLS * VERSION_SIZE + (SYM as usize * NUM_EXCHANGES + EXCH) * SLOT_SIZE;
@@ -121,6 +122,7 @@ mod std_tests {
                 let ts_ns = step * 10;
                 let header = 1u32 | ((EXCH as u32) << 8) | ((SYM as u32) << 16);
 
+                // SAFETY: `slot_offset` is the computed BBO slot, inside the freshly mapped file.
                 unsafe {
                     let slot_ptr = base_ptr.add(slot_offset).cast::<ShmBboMessage>();
                     let seq_ptr = slot_ptr.cast::<AtomicU32>();
@@ -205,6 +207,7 @@ mod std_tests {
         let slot_offset =
             NUM_SYMBOLS * VERSION_SIZE + (sym as usize * NUM_EXCHANGES + exch) * SLOT_SIZE;
         let chunk = slot_offset / 64;
+        // SAFETY: `ShmBboMessage` is `#[repr(C)]` and exactly 64 bytes, so the transmute preserves size.
         let raw = unsafe { std::mem::transmute::<ShmBboMessage, [u8; 64]>(*msg) };
         buf[chunk].0.copy_from_slice(&raw);
     }
@@ -229,6 +232,7 @@ mod std_tests {
         msg.set_feeder_receipt_ns(1_700_000_500_000);
         write_aligned_bbo_slot(&mut buf, 1, 2, &msg);
 
+        // SAFETY: `buf` is owned by this test and outlives the reader.
         let mut reader = unsafe { ShmReader::from_aligned_slice(&mut buf, 2).unwrap() };
         assert_eq!(reader.try_poll(), Some(1));
         assert_eq!(reader.try_poll(), None);

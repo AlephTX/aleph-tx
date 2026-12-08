@@ -1,6 +1,4 @@
-# ============================================================================
-# AlephTX v5.0.0 - Institutional Grade Build System
-# ============================================================================
+# AlephTX build, verification, and operations entry points. Run `make help`.
 
 .PHONY: help build build-rust build-feeder build-release-portable test test-rust test-go check fmt-check benchmark clean status clean-shm
 .PHONY: trade
@@ -32,7 +30,7 @@ NC     := \033[0m
 
 help:
 	@echo "$(BLUE)━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━$(NC)"
-	@echo "$(BLUE)  AlephTX v5.0.0 - Institutional HFT Framework$(NC)"
+	@echo "$(BLUE)  AlephTX - execution and research infrastructure$(NC)"
 	@echo "$(BLUE)━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━$(NC)"
 	@echo ""
 	@echo "$(YELLOW)Build Commands:$(NC)"
@@ -96,7 +94,7 @@ dashboard-dev:
 	cd dashboard && npm run dev
 
 check:
-	cargo clippy --workspace --locked --features research-replay --lib --bins -- -D warnings
+	cargo clippy --workspace --locked --features research-replay --all-targets -- -D warnings
 	cd feeder && go vet ./...
 
 fmt-check:

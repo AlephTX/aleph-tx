@@ -58,6 +58,7 @@ pub(super) fn write_test_shm_file(
             ask_size: data.3,
             _reserved: [0; 16],
         };
+        // SAFETY: `msg` is a fully initialized `#[repr(C)]` value and `slot_size` is its size.
         let raw = unsafe {
             std::slice::from_raw_parts((&msg as *const ShmBboMessage).cast::<u8>(), slot_size)
         };

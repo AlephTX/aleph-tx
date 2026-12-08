@@ -1,9 +1,12 @@
 [package]
 name = "aleph-abi"
-version = "0.1.0"
-edition = "2024"
-publish = false
 description = "C-ABI shared memory wire schemas and compile-time layout assertions for AlephTX"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [lints]
 workspace = true

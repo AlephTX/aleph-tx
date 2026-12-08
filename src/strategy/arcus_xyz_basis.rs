@@ -2701,36 +2701,30 @@ pub fn classify_shutdown(
     open_orders: Result<(usize, usize)>,
     reconciled: Result<(Decimal, Decimal)>,
 ) -> ShutdownDisposition {
-    let (open_res, open_err) = match open_orders {
-        Ok(counts) => (Some(counts), None),
-        Err(err) => (None, Some(err.to_string())),
-    };
-    let (pos_res, pos_err) = match reconciled {
-        Ok(pos) => (Some(pos), None),
-        Err(err) => (None, Some(err.to_string())),
-    };
-    if !cancel_ok || open_res.is_none() || pos_res.is_none() {
+    let open = open_orders.map_err(|err| err.to_string());
+    let pos = reconciled.map_err(|err| err.to_string());
+    let (Ok(&(open_arc, open_hl)), Ok(&(inv_a, inv_x)), true) =
+        (open.as_ref(), pos.as_ref(), cancel_ok)
+    else {
         let mut details = Vec::new();
         if !cancel_ok {
             details.push("arcus_cancel_all_failed".to_owned());
         }
-        if let Some(err) = open_err {
+        if let Err(err) = &open {
             details.push(format!("open_orders_err={err}"));
         }
-        if let Some(err) = pos_err {
+        if let Err(err) = &pos {
             details.push(format!("reconcile_err={err}"));
         }
         return ShutdownDisposition::CancelUnknown {
             cancel_ok,
-            open_orders_arcus: open_res.map(|c| c.0),
-            open_orders_hl: open_res.map(|c| c.1),
-            inv_arc: pos_res.map(|p| p.0),
-            inv_xyz: pos_res.map(|p| p.1),
+            open_orders_arcus: open.as_ref().ok().map(|counts| counts.0),
+            open_orders_hl: open.as_ref().ok().map(|counts| counts.1),
+            inv_arc: pos.as_ref().ok().map(|inv| inv.0),
+            inv_xyz: pos.as_ref().ok().map(|inv| inv.1),
             detail: details.join("; "),
         };
-    }
-    let (open_arc, open_hl) = open_res.unwrap();
-    let (inv_a, inv_x) = pos_res.unwrap();
+    };
     if open_arc > 0 || open_hl > 0 {
         return ShutdownDisposition::OpenOrdersRemaining {
             open_orders_arcus: open_arc,

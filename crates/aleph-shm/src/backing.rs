@@ -17,7 +17,7 @@ const _: () = {
 };
 
 pub(crate) enum ShmBacking {
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "held only to keep the mapping alive")]
     Mmap(memmap2::Mmap),
     Boxed {
         ptr: *mut Align64,

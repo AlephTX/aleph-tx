@@ -8,10 +8,12 @@ use std::time::Duration;
 use tracing::{debug, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Ord, PartialOrd)]
-#[allow(dead_code)]
 pub(in crate::strategy::inventory_neutral_mm) enum CancelReason {
+    #[cfg(feature = "research-replay")]
     EdgeFloorCancelAll,
+    #[cfg(feature = "research-replay")]
     RiskOrSpreadCancelAll,
+    #[cfg(feature = "research-replay")]
     TimeoutOrShutdownCancelAll,
     SideWithdrawn,
     DepthCapPriceImproved,
@@ -23,7 +25,7 @@ pub(in crate::strategy::inventory_neutral_mm) enum CancelReason {
     ReducingCapOrNonRo,
     NormalPriceRequote,
     NormalSizeOrGridRequote,
-    ReduceOnlyAutoCancel,
+    #[cfg(feature = "research-replay")]
     Other,
 }
 
@@ -44,7 +46,6 @@ impl CancelReason {
             Self::ReducingCapOrNonRo => "reducing_cap_or_non_ro",
             Self::NormalPriceRequote => "normal_price_requote",
             Self::NormalSizeOrGridRequote => "normal_size_or_grid_requote",
-            Self::ReduceOnlyAutoCancel => "reduce_only_auto_cancel",
             Self::Other => "other",
         }
     }
