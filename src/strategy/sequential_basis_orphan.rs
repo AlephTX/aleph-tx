@@ -147,8 +147,10 @@ impl SequentialBasisEngine {
                     filled_leg2_qty: pending.attribution.hedge.qty,
                     unwind_qty: pending.attribution.unwind.qty,
                     decision_leg1_px: pending.decision_leg1_px,
-                    arrival_leg1_px: if pending.leg1_avg_px > Decimal::ZERO {
-                        pending.leg1_avg_px
+                    arrival_leg1_px: if pending.leg1_passive
+                        && pending.leg1_limit_px > Decimal::ZERO
+                    {
+                        pending.leg1_limit_px
                     } else {
                         pending.decision_leg1_px
                     },
@@ -405,5 +407,176 @@ mod tests {
             (fills.unwind.qty, fills.unwind.vwap()),
             (q(2), Decimal::ZERO)
         );
+    }
+
+    #[test]
+    fn orphan_ioc_leg1_fill_preserves_decision_arrival_price_and_leg1_slippage() {
+        let primary = l1(1_130, "99.99", "100.00");
+        let hedge = l1(1_130, "100.20", "100.21");
+        let books = (&primary, &hedge);
+        let (mut engine, guard, action) =
+            orphan_after_leg2_miss(false, "100.02".parse().unwrap(), books);
+        let SequentialAction::DispatchOrphanUnwind {
+            client_id,
+            qty,
+            limit_price,
+            ..
+        } = action
+        else {
+            panic!("expected DispatchOrphanUnwind, got {action:?}");
+        };
+        engine
+            .on_orphan_unwind_terminal(terminal(1_140, &client_id, qty, limit_price, books, &guard))
+            .unwrap();
+        let record = engine.is_records().last().unwrap();
+        assert_eq!(
+            record.decision_leg1_px,
+            "100.00".parse::<Decimal>().unwrap()
+        );
+        assert_eq!(record.arrival_leg1_px, "100.00".parse::<Decimal>().unwrap());
+        assert_eq!(record.fill_leg1_px, "100.02".parse::<Decimal>().unwrap());
+        assert_eq!(record.signal_to_arrival_bps, 0.0);
+        assert!((record.leg1_slip_bps - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ioc_and_passive_paired_leg1_fills_attribute_slippage_and_arrival_accurately() {
+        let d = |s: &str| s.parse::<Decimal>().unwrap();
+        let mut cfg = EntropyLighterConfig {
+            persist_ms: 0,
+            require_reference_oracle_for_entry: false,
+            session_bands: SessionBandsConfig {
+                enabled: false,
+                ..SessionBandsConfig::default()
+            },
+            entropy_maker_fee_bps: Some(0.30),
+            slippage_bps: 8.0,
+            ..EntropyLighterConfig::default()
+        };
+        cfg.track02_extensions = Some(
+            crate::strategy::track02_allocator::Track02ExtensionsConfig {
+                leg1_passive_wait_ms: 2_500,
+                ..Default::default()
+            },
+        );
+        let mut engine =
+            SequentialBasisEngine::new(cfg, SequentialLegConstraints::default(), 120_001, 1)
+                .unwrap();
+        let guard = DailyLossGuard::open(None, 0.05, 1_000.0, 100).unwrap();
+
+        let (e_en, l_en) = (l1(1_000, "99.99", "100.00"), l1(1_000, "100.20", "100.21"));
+        let (en_cid1, en_qty, en_lim, en_tif) = match engine.on_books_with_context(
+            SequentialBooksInput {
+                now_ms: 1_000,
+                mono_ns: 1_000_000,
+                entropy_book: &e_en,
+                lighter_book: &l_en,
+                daily_loss: &guard,
+                reference_oracle_px: None,
+            },
+            BasisMarketContext::default(),
+        ) {
+            SequentialAction::DispatchLeg1 {
+                client_id,
+                qty,
+                limit_price,
+                time_in_force,
+                ..
+            } => (client_id, qty, limit_price, time_in_force),
+            other => panic!("expected ALO DispatchLeg1, got {other:?}"),
+        };
+        assert!(en_tif.is_post_only() && en_lim == d("99.99"));
+        let en_cid2 = match engine
+            .on_leg1_terminal(terminal(
+                1_050,
+                &en_cid1,
+                en_qty,
+                d("99.99"),
+                (&e_en, &l_en),
+                &guard,
+            ))
+            .unwrap()
+        {
+            SequentialAction::DispatchLeg2 { client_id, .. } => client_id,
+            other => panic!("expected entry DispatchLeg2, got {other:?}"),
+        };
+        let _ = engine
+            .on_leg2_terminal(terminal(
+                1_080,
+                &en_cid2,
+                en_qty,
+                d("100.20"),
+                (&e_en, &l_en),
+                &guard,
+            ))
+            .unwrap();
+        let recs_en = engine.drain_is_records();
+        assert_eq!(recs_en.len(), 1);
+        assert_eq!(
+            (recs_en[0].decision_leg1_px, recs_en[0].arrival_leg1_px),
+            (d("100.00"), d("99.99"))
+        );
+        assert!((recs_en[0].signal_to_arrival_bps + 1.0).abs() < 1e-6);
+        assert_eq!(recs_en[0].leg1_slip_bps, 0.0);
+
+        let (e_ex, l_ex) = (l1(2_000, "100.12", "100.14"), l1(2_000, "100.05", "100.07"));
+        let (ex_cid1, ex_qty, ex_tif) = match engine.on_books_with_context(
+            SequentialBooksInput {
+                now_ms: 2_000,
+                mono_ns: 2_000_000,
+                entropy_book: &e_ex,
+                lighter_book: &l_ex,
+                daily_loss: &guard,
+                reference_oracle_px: None,
+            },
+            BasisMarketContext::default(),
+        ) {
+            SequentialAction::DispatchLeg1 {
+                client_id,
+                qty,
+                time_in_force,
+                is_exit: true,
+                ..
+            } => (client_id, qty, time_in_force),
+            other => panic!("expected Exit IOC DispatchLeg1, got {other:?}"),
+        };
+        assert_eq!(ex_tif, OmsTimeInForce::Ioc);
+        let ex_cid2 = match engine
+            .on_leg1_terminal(terminal(
+                2_830,
+                &ex_cid1,
+                ex_qty,
+                d("100.07"),
+                (&e_ex, &l_ex),
+                &guard,
+            ))
+            .unwrap()
+        {
+            SequentialAction::DispatchLeg2 { client_id, .. } => client_id,
+            other => panic!("expected exit DispatchLeg2, got {other:?}"),
+        };
+        let _ = engine
+            .on_leg2_terminal(terminal(
+                2_855,
+                &ex_cid2,
+                ex_qty,
+                d("100.07"),
+                (&e_ex, &l_ex),
+                &guard,
+            ))
+            .unwrap();
+        let recs_ex = engine.drain_is_records();
+        assert_eq!(recs_ex.len(), 1);
+        assert_eq!(
+            (
+                recs_ex[0].decision_leg1_px,
+                recs_ex[0].arrival_leg1_px,
+                recs_ex[0].fill_leg1_px
+            ),
+            (d("100.12"), d("100.12"), d("100.07"))
+        );
+        assert_eq!(recs_ex[0].signal_to_arrival_bps, 0.0);
+        let expected_slip = ((100.12 - 100.07) / 100.12) * 10_000.0;
+        assert!((recs_ex[0].leg1_slip_bps - expected_slip).abs() < 1e-6);
     }
 }
