@@ -186,3 +186,135 @@ async fn flexible_u64_fields_and_empty_or_alt_order_deltas_do_not_drop_stream() 
     assert_eq!(fills[0].created_at, 1_796_701_714_700_000);
     assert_eq!(fills[0].sequence_number, Some(102));
 }
+
+#[tokio::test]
+async fn account_channel_activity_delta_placed_is_ignored_without_stream_lost() {
+    let mut tracker = AccountSequenceTracker::default();
+    let mut conn = ConnState::default();
+    let (tx, mut rx) = mpsc::channel(16);
+    let cfg = test_cfg();
+
+    let snap_init = json!({
+        "type": "subscribed",
+        "channel": "account",
+        "id": ADDR,
+        "accountIndex": 0,
+        "contents": {
+            "isSnapshot": true,
+            "address": ADDR,
+            "accountIndex": 0,
+            "lastSequenceId": 1058,
+            "netQuoteBalance": "99.591039824",
+            "freeCollateral": "99.591039824",
+            "accountEquity": "99.591039824",
+            "netDeposits": "100",
+            "positions": {}
+        }
+    })
+    .to_string();
+    assert!(matches!(
+        frame(&snap_init, &mut tracker, &mut conn, &tx).await,
+        FrameAction::None
+    ));
+    assert!(matches!(
+        rx.try_recv().ok(),
+        Some(PrivateWsEvent::AccountSnapshot(_))
+    ));
+
+    // Live order activity delta on `account` omits `isSnapshot`, `accountEquity`, `freeCollateral`.
+    let activity_delta = json!({
+        "type": "channel_data",
+        "channel": "account",
+        "id": ADDR,
+        "accountIndex": 0,
+        "contents": {
+            "type": "PLACED",
+            "id": "7a44b16dabc744b5",
+            "clientId": "a-0003-000000000f0a",
+            "marketDisplayName": "MU-USD",
+            "marketId": 16,
+            "side": "BUY",
+            "price": "688.35",
+            "originalSize": "0.02",
+            "remainingSize": "0.02",
+            "timeInForce": "ALO",
+            "goodTilTime": "1800159311692927",
+            "sequenceNumber": 1059,
+            "orderState": "OPEN",
+            "netQuoteBalance": "99.591039824",
+            "reduceOnly": false
+        }
+    })
+    .to_string();
+    assert!(matches!(
+        frame(&activity_delta, &mut tracker, &mut conn, &tx).await,
+        FrameAction::None
+    ));
+    assert!(rx.try_recv().is_err());
+
+    // Subsequent 5s snapshot at `1058` then `1059` must succeed without false regression.
+    for seq in [1058_u64, 1059_u64] {
+        let periodic = json!({
+            "type": "channel_data",
+            "channel": "account",
+            "id": ADDR,
+            "accountIndex": 0,
+            "contents": {
+                "isSnapshot": true,
+                "address": ADDR,
+                "accountIndex": 0,
+                "lastSequenceId": seq,
+                "netQuoteBalance": "99.591039824",
+                "freeCollateral": "99.591039824",
+                "accountEquity": "99.591039824",
+                "positions": {}
+            }
+        })
+        .to_string();
+        assert!(matches!(
+            frame(&periodic, &mut tracker, &mut conn, &tx).await,
+            FrameAction::None
+        ));
+        assert!(matches!(
+            rx.try_recv().ok(),
+            Some(PrivateWsEvent::AccountSnapshot(_))
+        ));
+    }
+
+    // Malformed `isSnapshot: true` missing `accountEquity` still errors.
+    let bad_snap = json!({
+        "type": "channel_data",
+        "channel": "account",
+        "contents": {
+            "isSnapshot": true,
+            "address": ADDR,
+            "accountIndex": 0,
+            "netQuoteBalance": "99.5"
+        }
+    })
+    .to_string();
+    assert!(
+        handle_private_frame(&bad_snap, &cfg, &mut tracker, &mut conn, &tx)
+            .await
+            .is_err()
+    );
+
+    // Non-snapshot `account` delta with mismatched `accountIndex` still errors fail-closed.
+    let wrong_acct_delta = json!({
+        "type": "channel_data",
+        "channel": "account",
+        "id": ADDR,
+        "accountIndex": 1,
+        "contents": {
+            "type": "PLACED",
+            "orderState": "OPEN",
+            "netQuoteBalance": "99.5"
+        }
+    })
+    .to_string();
+    assert!(
+        handle_private_frame(&wrong_acct_delta, &cfg, &mut tracker, &mut conn, &tx)
+            .await
+            .is_err()
+    );
+}

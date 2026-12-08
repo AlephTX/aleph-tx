@@ -1790,7 +1790,7 @@ async fn run_private_ws_loop(
                                                 },
                                             );
                                     lost_reason = Some(format!(
-                                        "private frame parse error (type={frame_type}, channel={channel}): {err}"
+                                        "private frame parse error (type={frame_type}, channel={channel}): {err:#}"
                                     ));
                                     break;
                                 }
@@ -2429,6 +2429,30 @@ async fn handle_private_frame(
                         sequence_number: envelope_seq,
                     })
                     .await;
+                return Ok(FrameAction::None);
+            }
+
+            if !is_snapshot
+                && contents.get("accountEquity").is_none()
+                && contents.get("equity").is_none()
+            {
+                if let Some(addr) = contents.get("address").and_then(|v| v.as_str()) {
+                    ensure!(
+                        addr.eq_ignore_ascii_case(&cfg.address),
+                        "Arcus account WS activity address mismatch"
+                    );
+                }
+                if let Some(idx) = contents
+                    .get("accountIndex")
+                    .or_else(|| val.get("accountIndex"))
+                    .and_then(|v| v.as_u64())
+                {
+                    ensure!(
+                        idx == u64::from(cfg.account_index),
+                        "Arcus account WS activity accountIndex mismatch: expected {}, got {idx}",
+                        cfg.account_index
+                    );
+                }
                 return Ok(FrameAction::None);
             }
 
