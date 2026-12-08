@@ -204,3 +204,25 @@ fn corrupt_brake_tier_or_negative_peak_equity_is_rejected() {
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }
+
+#[test]
+fn would_breach_is_side_effect_free() {
+    let path = temp_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut guard = DailyLossGuard::open(Some(path.clone()), 0.05, 1000.0, 10).unwrap();
+    let raw_before = fs::read(&path).unwrap();
+
+    assert!(!guard.would_breach(1200.0, 10));
+    assert!(!guard.would_breach(960.0, 10));
+    assert!(guard.would_breach(940.0, 10));
+    assert!(guard.would_breach(0.0, 10));
+    assert!(!guard.would_breach(940.0, 11));
+    assert!(guard.would_breach(990.0, 9));
+
+    assert_eq!(guard.peak_equity(), 1000.0);
+    assert_eq!(guard.brake_tier(), 0);
+    assert_eq!(fs::read(&path).unwrap(), raw_before);
+
+    assert!(guard.check(960.0, 10).is_ok());
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

@@ -133,31 +133,19 @@ pub(crate) struct LiveVenueApi {
 impl LiveVenueApi {
     async fn fetch_rh_account_entry(&self) -> Result<RhAccountEntry> {
         let now_ms = self.clock.now_unix_ms();
-        self.lighter_ws.waf_breaker().ensure_rest_allowed()?;
         let url = format!(
             "{}/api/v1/account?by=index&value={}",
             self.rh_url, self.rh_account_idx
         );
-        let resp = self.http.get(url).send().await.inspect_err(|err| {
-            self.lighter_ws
-                .waf_breaker()
-                .observe_error(&anyhow::anyhow!("{err:#}"), now_ms);
-        })?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            if crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker::is_waf_or_405(
-                Some(status.as_u16()),
-                &body,
-            ) {
-                self.lighter_ws.waf_breaker().trip(
-                    format!("Lighter /api/v1/account HTTP {}", status.as_u16()),
-                    now_ms,
-                );
-            }
-            bail!("Lighter-RH /api/v1/account HTTP {}: {}", status, body);
-        }
-        let parsed: RhAccountsResp = resp.json().await?;
+        let parsed: RhAccountsResp = crate::exchanges::lighter::rest_guard::get_json_waf_aware(
+            &self.http,
+            &url,
+            &[],
+            Some(self.lighter_ws.waf_breaker()),
+            now_ms,
+        )
+        .await
+        .map_err(|err| anyhow::anyhow!("Lighter-RH /api/v1/account failed: {err:#}"))?;
         ensure!(
             parsed.code == 200,
             "Lighter-RH /api/v1/account returned code {}",
@@ -443,14 +431,15 @@ impl CanaryVenueApi for LiveVenueApi {
 
     async fn rh_bbo(&self, market_id: i64) -> Result<VenueBook> {
         let now_ms = self.clock.now_unix_ms();
-        self.lighter_ws.waf_breaker().ensure_rest_allowed()?;
-        match fetch_rh_bbo(&self.http, self.rh_url, market_id, &self.clock).await {
-            Ok(book) => Ok(book),
-            Err(err) => {
-                self.lighter_ws.waf_breaker().observe_error(&err, now_ms);
-                Err(err)
-            }
-        }
+        fetch_rh_bbo(
+            &self.http,
+            self.rh_url,
+            market_id,
+            Some(self.lighter_ws.waf_breaker()),
+            now_ms,
+            &self.clock,
+        )
+        .await
     }
 
     async fn rh_drain_ws_entry_blocked(&self, now_ms: u64) -> bool {

@@ -457,7 +457,7 @@ fn immediate_hedge_pricing_l1_depth_gate_at_20usd_tier() {
         spread_floor_bps: 1.0,
         decouple_basis_ewma: true,
         min_rh_l1_depth_fraction: 1.0,
-        carry_profit_exit_bps: 0.0,
+        ..ImmediateHedgePricingConfig::default()
     };
     cfg.validate().unwrap();
     let mut eng = ArcusRhTurnoverEngine::new(cfg).unwrap();

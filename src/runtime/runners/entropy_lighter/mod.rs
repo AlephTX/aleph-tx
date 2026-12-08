@@ -14,6 +14,9 @@ mod followup_fixes_tests;
 mod lbug_hardening_tests;
 mod live;
 mod live_exec;
+mod live_risk;
+#[cfg(test)]
+mod live_risk_tests;
 mod owned_positions;
 mod passive_entry;
 #[cfg(test)]

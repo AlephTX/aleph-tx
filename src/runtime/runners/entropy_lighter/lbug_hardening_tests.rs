@@ -204,6 +204,7 @@ fn build_test_handles(
         },
         hl_equity_usd: 1_000.0,
         lighter_equity_usd: 1_000.0,
+        lighter_margin_used_usd: None,
         lighter_account_type: Some(0),
         lighter_transaction_time: 10_000,
         shm_verified: false,
@@ -432,6 +433,7 @@ async fn fetch_live_refresh_snapshot_skips_lighter_account_rest_when_throttled()
     assert_eq!(lt_hits.load(Ordering::SeqCst), 0);
     assert_eq!(snap.lt_pos.position, d("0.2"));
     assert!((snap.lt_equity_usd - 321.5).abs() < 1e-9);
+    assert!(!snap.lt_equity_fresh);
 
     hl_srv.abort();
     lt_srv.abort();

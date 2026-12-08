@@ -240,7 +240,7 @@ pub(crate) async fn run_probe_public<C: Clock>(
         .iter()
         .find(|m| m.market_display_name.eq_ignore_ascii_case(arcus_symbol))
         .with_context(|| format!("unknown Arcus market {arcus_symbol}"))?;
-    let rh_market = fetch_rh_market_detail(&http, rh_url, rh_market_id).await?;
+    let rh_market = fetch_rh_market_detail(&http, rh_url, rh_market_id, None, 0).await?;
 
     let mut arc_rtts = Vec::with_capacity(samples);
     let mut rh_rtts = Vec::with_capacity(samples);
@@ -255,7 +255,7 @@ pub(crate) async fn run_probe_public<C: Clock>(
         last_arc = Some(to_arcus_venue_book(&b, clock.now_unix_ms())?);
 
         let t1 = clock.now_monotonic_ns();
-        let rh = fetch_rh_bbo(&http, rh_url, rh_market_id, clock).await?;
+        let rh = fetch_rh_bbo(&http, rh_url, rh_market_id, None, 0, clock).await?;
         let rh_elapsed_ns = clock.now_monotonic_ns().0.saturating_sub(t1.0);
         rh_rtts.push(rh_elapsed_ns as f64 / 1_000_000.0);
         last_rh = Some(rh);

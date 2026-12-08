@@ -131,3 +131,135 @@ impl RestWafCircuitBreaker {
         Ok(())
     }
 }
+
+/// Inspect a raw `reqwest::Response` for HTTP/2 WAF status/headers/HTML challenges
+/// BEFORE JSON deserialization, tripping `waf_breaker` with zero retries.
+pub async fn check_response_waf_and_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    url: &str,
+    waf_breaker: Option<&RestWafCircuitBreaker>,
+    now_ms: u64,
+) -> Result<T> {
+    let status = resp.status();
+    let has_waf_header = resp.headers().contains_key("x-amzn-waf-action");
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() || has_waf_header {
+        if let Some(breaker) = waf_breaker
+            && (has_waf_header
+                || RestWafCircuitBreaker::is_waf_or_405(Some(status.as_u16()), &body))
+        {
+            breaker.trip(format!("HTTP {} at {url}", status.as_u16()), now_ms);
+        }
+        bail!("HTTP {} from {url}: {body}", status.as_u16());
+    }
+    serde_json::from_str::<T>(&body).map_err(|parse_err| {
+        if let Some(breaker) = waf_breaker
+            && RestWafCircuitBreaker::is_waf_or_405(None, &body)
+        {
+            breaker.trip(
+                format!("HTTP {} WAF body at {url}", status.as_u16()),
+                now_ms,
+            );
+        }
+        anyhow::Error::new(parse_err).context(format!("invalid JSON from {url}"))
+    })
+}
+
+/// Perform one HTTP GET JSON request through the shared HTTP/2 WAF-aware guard.
+pub async fn get_json_waf_aware<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    waf_breaker: Option<&RestWafCircuitBreaker>,
+    now_ms: u64,
+) -> Result<T> {
+    if let Some(breaker) = waf_breaker {
+        breaker.ensure_rest_allowed()?;
+    }
+    let mut req = client.get(url);
+    for (k, v) in extra_headers {
+        req = req.header(*k, *v);
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            let err: anyhow::Error = err.into();
+            if let Some(breaker) = waf_breaker {
+                let _ = breaker.observe_error(&err, now_ms);
+            }
+            return Err(err);
+        }
+    };
+    check_response_waf_and_json(resp, url, waf_breaker, now_ms).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn serve_once(
+        status_line: &str,
+        headers: &str,
+        body: &str,
+    ) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let status_line = status_line.to_owned();
+        let headers = headers.to_owned();
+        let body = body.to_owned();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, AtomicOrdering::AcqRel);
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let raw = format!(
+                    "HTTP/1.1 {status_line}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(raw.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}/test"), hits)
+    }
+
+    #[tokio::test]
+    async fn waf_guard_trips_on_405_header_or_200_challenge_and_blocks_retries() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (status_line, headers, body) in [
+            ("405 ", "", "{}"),
+            ("202 Accepted", "x-amzn-waf-action: captcha\r\n", "{}"),
+            (
+                "200 OK",
+                "",
+                "<html><script src=\"https://captcha.awswaf.com/awswafintegration.js\"></script></html>",
+            ),
+        ] {
+            let (url, hits) = serve_once(status_line, headers, body).await;
+            let breaker = RestWafCircuitBreaker::new();
+            let first = get_json_waf_aware::<serde_json::Value>(
+                &client,
+                &url,
+                &[("cache-control", "no-cache")],
+                Some(&breaker),
+                1_000,
+            )
+            .await;
+            assert!(first.is_err(), "expected WAF error for {status_line}");
+            assert!(
+                breaker.is_tripped(),
+                "expected breaker trip for {status_line}"
+            );
+            assert_eq!(hits.load(AtomicOrdering::Acquire), 1);
+
+            let second =
+                get_json_waf_aware::<serde_json::Value>(&client, &url, &[], Some(&breaker), 2_000)
+                    .await;
+            assert!(second.is_err());
+            assert_eq!(hits.load(AtomicOrdering::Acquire), 1);
+        }
+    }
+}

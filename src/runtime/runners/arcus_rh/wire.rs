@@ -93,15 +93,18 @@ pub(crate) async fn fetch_rh_market_detail(
     client: &reqwest::Client,
     base_url: &str,
     market_id: i64,
+    waf_breaker: Option<&crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker>,
+    now_ms: u64,
 ) -> Result<RhMarketDetail> {
     let url = format!("{base_url}/api/v1/orderBookDetails?market_id={market_id}");
-    let resp: RhMarketDetailsResp = client
-        .get(url)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let resp: RhMarketDetailsResp = crate::exchanges::lighter::rest_guard::get_json_waf_aware(
+        client,
+        &url,
+        &[],
+        waf_breaker,
+        now_ms,
+    )
+    .await?;
     let detail = resp
         .order_book_details
         .into_iter()
@@ -121,17 +124,19 @@ pub(crate) async fn fetch_rh_bbo<C: Clock>(
     client: &reqwest::Client,
     base_url: &str,
     market_id: i64,
+    waf_breaker: Option<&crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker>,
+    now_ms: u64,
     clock: &C,
 ) -> Result<VenueBook> {
     let url = format!("{base_url}/api/v1/orderBookOrders?market_id={market_id}&limit=1");
-    let resp: RhOrderBookOrdersResp = client
-        .get(url)
-        .header(reqwest::header::CACHE_CONTROL, "no-cache")
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let resp: RhOrderBookOrdersResp = crate::exchanges::lighter::rest_guard::get_json_waf_aware(
+        client,
+        &url,
+        &[("cache-control", "no-cache")],
+        waf_breaker,
+        now_ms,
+    )
+    .await?;
     ensure!(
         resp.code == 200,
         "Lighter-RH orderBookOrders returned code {}",

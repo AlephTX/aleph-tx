@@ -492,6 +492,38 @@ def check_writable_paths(
     return violations
 
 
+def check_advisory_warnings(
+    etc_dir: Path,
+    target_tomls: list[Path],
+    cfgs: dict[Path, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Emit non-blocking advisory warnings without ever printing secret URLs."""
+    warnings: list[dict[str, Any]] = []
+    monitor_env = etc_dir / "monitor.env"
+    webhook_set = False
+    if monitor_env.is_file():
+        parsed_mon = _parse_dotenv(monitor_env)
+        webhook_set = bool(parsed_mon.get("ALEPH_MONITOR_ALERT_WEBHOOK", "").strip())
+    if not webhook_set:
+        warnings.append({
+            "check": "monitor_alerts",
+            "code": "monitor_webhook_unset",
+            "file": monitor_env.name,
+        })
+
+    for toml_path in target_tomls:
+        cfg = cfgs[toml_path]
+        if str(cfg.get("hl_dex") or "").lower() == "xyz" and not bool(
+            _get_nested(cfg, ("session_bands", "enabled"))
+        ):
+            warnings.append({
+                "check": "session_bands",
+                "code": "session_bands_disabled_for_rwa",
+                "file": toml_path.name,
+            })
+    return warnings
+
+
 def run_preflight_node(
     *,
     etc_dir: Path,
@@ -550,9 +582,11 @@ def run_preflight_node(
     active_tomls = [p for p in toml_files if p.resolve(strict=False) in services_by_toml]
     target_tomls = active_tomls if active_tomls else toml_files
 
+    parsed_cfgs: dict[Path, dict[str, Any]] = {}
     for toml_path in target_tomls:
         with toml_path.open("rb") as fh:
             cfg = tomllib.load(fh)
+        parsed_cfgs[toml_path] = cfg
         violations.extend(check_mode_coherence(toml_path, cfg))
         if feeder_cfg:
             violations.extend(check_feeder_alignment(toml_path, cfg, feeder_cfg))
@@ -566,10 +600,13 @@ def run_preflight_node(
             )
         )
 
+    warnings = check_advisory_warnings(etc_dir, target_tomls, parsed_cfgs)
+
     return {
         "schema": "alephtx_preflight_node_v1",
         "passed": len(violations) == 0,
         "violation_count": len(violations),
+        "warning_count": len(warnings),
         "scanned": {
             "env_files": [p.name for p in env_files if p.name != "monitor.env"],
             "strategy_tomls": [p.name for p in target_tomls],
@@ -577,6 +614,7 @@ def run_preflight_node(
             "dormant_units": dormant_units,
         },
         "violations": violations,
+        "warnings": warnings,
     }
 
 

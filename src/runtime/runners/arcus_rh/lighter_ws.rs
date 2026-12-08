@@ -270,13 +270,14 @@ pub(crate) async fn resolve_rh_market_detail(
         breaker.ensure_rest_allowed()?;
     }
     let _ = build_http_client;
-    super::venues::fetch_rh_market_detail(client, base_url, cfg.lighter_rh_market_id)
-        .await
-        .inspect_err(|err| {
-            if let Some(breaker) = waf_breaker {
-                breaker.observe_error(err, now_ms);
-            }
-        })
+    super::venues::fetch_rh_market_detail(
+        client,
+        base_url,
+        cfg.lighter_rh_market_id,
+        waf_breaker,
+        now_ms,
+    )
+    .await
 }
 
 #[cfg(test)]

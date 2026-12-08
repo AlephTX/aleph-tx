@@ -364,6 +364,7 @@ async fn resting_alo_fill_reports_its_limit_while_unknown_ioc_price_stays_unveri
         },
         hl_equity_usd: 1_000.0,
         lighter_equity_usd: 1_000.0,
+        lighter_margin_used_usd: None,
         lighter_account_type: Some(0),
         lighter_transaction_time: 10_000,
         shm_verified: false,

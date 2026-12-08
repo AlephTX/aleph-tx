@@ -403,6 +403,8 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
         .filter(|v| v.is_finite() && *v > 0.0)
         .context("non-positive Entropy/HL equity")?;
     let lighter_equity_usd = parse_lighter_equity(&lt_acct)?;
+    let lighter_margin_used_usd =
+        super::venues::parse_lighter_margin_used(&lt_acct, lighter_equity_usd);
     if cfg.lighter_entry_fee_bps == 0.0 && cfg.lighter_exit_fee_bps == 0.0 {
         ensure!(
             lt_acct.account_type == Some(0),
@@ -461,6 +463,7 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
             l1_isolation,
             hl_equity_usd,
             lighter_equity_usd,
+            lighter_margin_used_usd,
             lighter_account_type,
             lighter_transaction_time,
             shm_verified,

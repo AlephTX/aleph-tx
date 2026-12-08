@@ -188,6 +188,27 @@ impl DailyLossGuard {
         }
     }
 
+    /// Side-effect-free read-only predicate matching [`Self::check`] breach logic without
+    /// mutating `peak_equity`, `brake_tier`, `breached`, or the persisted file.
+    pub fn would_breach(&self, equity: f64, today: i32) -> bool {
+        if today < self.state.utc_day {
+            return true;
+        }
+        if today == self.state.utc_day && self.state.breached {
+            return true;
+        }
+        if !equity.is_finite() {
+            return false;
+        }
+        if equity <= 0.0 {
+            return true;
+        }
+        if today > self.state.utc_day {
+            return false;
+        }
+        ((equity - self.state.start_equity) / self.state.start_equity) < -self.limit_pct
+    }
+
     /// Check `equity` against today's baseline, rolling it at UTC midnight.
     /// Returns the fractional PnL; errors once the loss limit is breached.
     pub fn check(&mut self, equity: f64, today: i32) -> Result<f64> {

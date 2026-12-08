@@ -295,14 +295,14 @@ pub async fn run_canary_preflight(config_path: &Path, env_path: &Path) -> Result
             },
             async {
                 let url = format!("{rh_url}/api/v1/account?by=index&value={rh_account_idx}");
-                let r: RhAccountsResp = http
-                    .get(url)
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json()
-                    .await?;
-                Ok::<_, anyhow::Error>(r)
+                crate::exchanges::lighter::rest_guard::get_json_waf_aware::<RhAccountsResp>(
+                    &http,
+                    &url,
+                    &[],
+                    None,
+                    0,
+                )
+                .await
             }
         )?;
 

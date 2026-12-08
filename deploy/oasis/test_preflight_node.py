@@ -330,6 +330,30 @@ ExecStart=/opt/aleph-tx/current/bin/lighter_inventory_mm --live {etc}/live.toml
             parsed = json.loads(proc.stdout)
             self.assertTrue(parsed["passed"])
 
+    def test_advisory_warnings_cover_webhook_and_session_bands_without_leaking_url(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            etc, sysd, var_lib = self._build_clean_fixture(Path(td))
+            rep_warn = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertTrue(rep_warn["passed"])
+            warn_codes = {w["code"] for w in rep_warn["warnings"]}
+            self.assertEqual(warn_codes, {"monitor_webhook_unset", "session_bands_disabled_for_rwa"})
+
+            secret_url = "https://hooks.example.invalid/services/SECRET_TOKEN_XYZ"
+            (etc / "monitor.env").write_text(
+                f"ALEPH_MONITOR_ALERT_WEBHOOK={secret_url}\n",
+                encoding="utf-8",
+            )
+            nvda = etc / "xyz_lighter_nvda_20.toml"
+            nvda.write_text(
+                nvda.read_text(encoding="utf-8") + "\n[session_bands]\nenabled = true\n",
+                encoding="utf-8",
+            )
+            rep_clean = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertTrue(rep_clean["passed"])
+            self.assertEqual(rep_clean["warnings"], [])
+            self.assertEqual(rep_clean["warning_count"], 0)
+            self.assertNotIn(secret_url, json.dumps(rep_clean))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -233,6 +233,7 @@ fn build_test_handles(
         },
         hl_equity_usd: 1_000.0,
         lighter_equity_usd: 1_000.0,
+        lighter_margin_used_usd: None,
         lighter_account_type: Some(0),
         lighter_transaction_time: 10_000,
         shm_verified: false,

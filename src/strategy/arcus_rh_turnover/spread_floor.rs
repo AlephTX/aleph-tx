@@ -18,8 +18,12 @@ pub struct ImmediateHedgePricingConfig {
     /// Positive enforces a profit cushion; bounded negative (e.g. `-0.15`) permits bounded
     /// turnover wear offset by Arcus T5 `-0.20bp` rebates.
     pub spread_floor_bps: f64,
-    /// When `true` and `carry_rotation.enabled == false`, ignores `basis_ewma_bps` completely.
+    /// When `true` and `carry_rotation.enabled == false`, ignores `basis_ewma_bps` on opening legs.
     pub decouple_basis_ewma: bool,
+    /// When `true`, inventory-reducing legs keep `basis_ewma_bps` anchoring even when opening legs decouple.
+    pub reducing_uses_basis_ewma: bool,
+    /// Optional separate spread floor (bps) applied only to inventory-reducing legs when `immediate_hedge_pricing.enabled == true`.
+    pub reduce_spread_floor_bps: Option<f64>,
     /// Requires opposing RH L1 notional `>= clip_usd * min_rh_l1_depth_fraction` before opening (`0.0` disables).
     pub min_rh_l1_depth_fraction: f64,
     /// When `> 0.0` and `carry_rotation.enabled == true`, permits reducing-side close prior to
@@ -33,6 +37,8 @@ impl Default for ImmediateHedgePricingConfig {
             enabled: false,
             spread_floor_bps: 0.5,
             decouple_basis_ewma: true,
+            reducing_uses_basis_ewma: false,
+            reduce_spread_floor_bps: None,
             min_rh_l1_depth_fraction: 0.0,
             carry_profit_exit_bps: 0.0,
         }
@@ -45,6 +51,12 @@ impl ImmediateHedgePricingConfig {
             self.spread_floor_bps.is_finite() && (-5.0..=100.0).contains(&self.spread_floor_bps),
             "immediate_hedge_pricing.spread_floor_bps must be finite and in [-5.0, 100.0]"
         );
+        if let Some(rf) = self.reduce_spread_floor_bps {
+            ensure!(
+                rf.is_finite() && (-5.0..=100.0).contains(&rf),
+                "immediate_hedge_pricing.reduce_spread_floor_bps must be finite and in [-5.0, 100.0]"
+            );
+        }
         ensure!(
             self.min_rh_l1_depth_fraction.is_finite()
                 && (0.0..=10.0).contains(&self.min_rh_l1_depth_fraction),
@@ -142,31 +154,69 @@ pub fn compute_target_quotes(inp: &QuoteCalcInput) -> Option<TargetQuotes> {
     let skew_bps = inv_ratio * inp.inventory_skew_bps;
 
     let immediate_active = inp.immediate.enabled && !inp.carry_enabled;
-    let eff_basis_bps = if immediate_active && inp.immediate.decouple_basis_ewma {
+    let bid_reduces = inp.arc_confirmed_pos < -1e-9;
+    let ask_reduces = inp.arc_confirmed_pos > 1e-9;
+    let bid_decoupled = immediate_active
+        && inp.immediate.decouple_basis_ewma
+        && !(bid_reduces && inp.immediate.reducing_uses_basis_ewma);
+    let ask_decoupled = immediate_active
+        && inp.immediate.decouple_basis_ewma
+        && !(ask_reduces && inp.immediate.reducing_uses_basis_ewma);
+    let bid_basis_bps = if bid_decoupled {
         0.0
     } else {
         inp.basis_ewma_bps
     };
-    let edge_or_floor_bps = if immediate_active {
+    let ask_basis_bps = if ask_decoupled {
+        0.0
+    } else {
+        inp.basis_ewma_bps
+    };
+    let open_edge_bps = if immediate_active {
         inp.immediate.spread_floor_bps
     } else {
         inp.entry_edge_bps
     };
-    let total_hurdle_bps =
-        inp.arcus_maker_fee_bps + inp.rh_taker_fee_bps + inp.fx_drag_bps + edge_or_floor_bps;
-
-    let anchor_mult = 1.0 + (eff_basis_bps + lead_shift_bps - skew_bps) / 10_000.0;
-    let raw_bid_floor = inp.rh_book.bid_px * (1.0 - total_hurdle_bps / 10_000.0);
-    let raw_ask_ceil = inp.rh_book.ask_px * (1.0 + total_hurdle_bps / 10_000.0);
-    let (raw_bid_px, raw_ask_px) = if immediate_active {
-        (
-            (inp.rh_book.bid_px * anchor_mult * (1.0 - total_hurdle_bps / 10_000.0))
-                .min(raw_bid_floor),
-            (inp.rh_book.ask_px * anchor_mult * (1.0 + total_hurdle_bps / 10_000.0))
-                .max(raw_ask_ceil),
-        )
+    let reduce_edge_bps = if immediate_active {
+        inp.immediate
+            .reduce_spread_floor_bps
+            .unwrap_or(open_edge_bps)
     } else {
-        (raw_bid_floor * anchor_mult, raw_ask_ceil * anchor_mult)
+        inp.entry_edge_bps
+    };
+    let base_fees_bps = inp.arcus_maker_fee_bps + inp.rh_taker_fee_bps + inp.fx_drag_bps;
+    let bid_hurdle_bps = base_fees_bps
+        + if bid_reduces {
+            reduce_edge_bps
+        } else {
+            open_edge_bps
+        };
+    let ask_hurdle_bps = base_fees_bps
+        + if ask_reduces {
+            reduce_edge_bps
+        } else {
+            open_edge_bps
+        };
+
+    let bid_anchor_mult = 1.0 + (bid_basis_bps + lead_shift_bps - skew_bps) / 10_000.0;
+    let ask_anchor_mult = 1.0 + (ask_basis_bps + lead_shift_bps - skew_bps) / 10_000.0;
+    let raw_bid_floor = inp.rh_book.bid_px * (1.0 - bid_hurdle_bps / 10_000.0);
+    let raw_ask_ceil = inp.rh_book.ask_px * (1.0 + ask_hurdle_bps / 10_000.0);
+    let bid_anchored = inp.rh_book.bid_px * bid_anchor_mult * (1.0 - bid_hurdle_bps / 10_000.0);
+    let ask_anchored = inp.rh_book.ask_px * ask_anchor_mult * (1.0 + ask_hurdle_bps / 10_000.0);
+    let bid_clamp_floor =
+        immediate_active && !(bid_reduces && inp.immediate.reducing_uses_basis_ewma);
+    let ask_clamp_ceil =
+        immediate_active && !(ask_reduces && inp.immediate.reducing_uses_basis_ewma);
+    let raw_bid_px = if bid_clamp_floor {
+        bid_anchored.min(raw_bid_floor)
+    } else {
+        bid_anchored
+    };
+    let raw_ask_px = if ask_clamp_ceil {
+        ask_anchored.max(raw_ask_ceil)
+    } else {
+        ask_anchored
     };
 
     let improve_delta = f64::from(inp.max_improve_ticks) * inp.tick_size;
@@ -297,7 +347,7 @@ mod tests {
             spread_floor_bps: 1.0,
             decouple_basis_ewma: true,
             min_rh_l1_depth_fraction: 1.0,
-            carry_profit_exit_bps: 0.0,
+            ..ImmediateHedgePricingConfig::default()
         };
         let q_dec = compute_target_quotes(&legacy).expect("valid");
         assert!(q_dec.target_bid_px < rh.bid_px);
@@ -330,7 +380,7 @@ mod tests {
             spread_floor_bps: 0.5,
             decouple_basis_ewma: true,
             min_rh_l1_depth_fraction: 1.0, // requires $200 >= $50 fails on bid!
-            carry_profit_exit_bps: 0.0,
+            ..ImmediateHedgePricingConfig::default()
         };
         let q = compute_target_quotes(&inp).expect("valid");
         assert!(!q.bid_open_allowed);
@@ -359,5 +409,35 @@ mod tests {
         assert!(!carry_early_profit_exit_ready(
             2.5, -1.0, 0.0, 0.04, rh, 100.02, 100.04, 0.0
         ));
+    }
+
+    #[test]
+    fn asymmetric_reducing_uses_basis_ewma_tracks_touch_while_opening_stays_floored() {
+        let arc = mk_book(99.90, 99.93, 5.0, 5.0);
+        let rh = mk_book(100.00, 100.02, 5.0, 5.0);
+        let mut inp = base_inp(arc, rh);
+        inp.basis_ewma_bps = -8.0; // Arcus trades at -8bp discount vs RH.
+        inp.arc_confirmed_pos = 1.0; // Long Arcus => Ask is reducing, Bid is opening.
+        inp.max_improve_ticks = 20;
+        inp.immediate = ImmediateHedgePricingConfig {
+            enabled: true,
+            spread_floor_bps: 2.0,
+            decouple_basis_ewma: true,
+            reducing_uses_basis_ewma: true,
+            reduce_spread_floor_bps: Some(0.0),
+            ..ImmediateHedgePricingConfig::default()
+        };
+        let q = compute_target_quotes(&inp).expect("valid");
+        // Opening bid remains decoupled + clamped below rh.bid * (1 - 2bp) = 99.98.
+        assert!(q.target_bid_px <= 99.98 + 1e-9);
+        // Reducing ask incorporates basis_ewma_bps (-8bp) + reduce_spread_floor_bps (0bp), tracking Arcus touch (~99.93) instead of resting at >= 100.04!
+        assert!(q.target_ask_px < 100.00);
+        assert!(q.target_ask_px >= arc.bid_px + inp.tick_size - 1e-9);
+
+        // Symmetric control (reducing_uses_basis_ewma=false, reduce_spread_floor_bps=None) leaves ask clamped above rh.ask + 2bp = 100.04.
+        inp.immediate.reducing_uses_basis_ewma = false;
+        inp.immediate.reduce_spread_floor_bps = None;
+        let q_sym = compute_target_quotes(&inp).expect("valid");
+        assert!(q_sym.target_ask_px >= 100.04 - 1e-9);
     }
 }

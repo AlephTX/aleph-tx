@@ -750,6 +750,8 @@ pub(crate) async fn fetch_lighter_funding_waf_aware(
         &handles.http,
         handles.lighter_domain.rest_url(),
         handles.cfg.lighter_market_id,
+        Some(&handles.ws.waf_breaker),
+        now_ms,
     )
     .await
     {
@@ -768,28 +770,6 @@ pub(crate) async fn get_json_waf_aware<T: DeserializeOwned>(
     waf_breaker: Option<&RestWafCircuitBreaker>,
     now_ms: u64,
 ) -> Result<T> {
-    if let Some(breaker) = waf_breaker {
-        breaker.ensure_rest_allowed()?;
-    }
-    let resp = match client.get(url).send().await {
-        Ok(r) => r,
-        Err(err) => {
-            let err: anyhow::Error = err.into();
-            if let Some(breaker) = waf_breaker {
-                breaker.observe_error(&err, now_ms);
-            }
-            return Err(err);
-        }
-    };
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        if let Some(breaker) = waf_breaker
-            && RestWafCircuitBreaker::is_waf_or_405(Some(status.as_u16()), &body)
-        {
-            breaker.trip(format!("HTTP {} at {url}", status.as_u16()), now_ms);
-        }
-        anyhow::bail!("HTTP {} from {url}: {body}", status.as_u16());
-    }
-    resp.json::<T>().await.map_err(Into::into)
+    crate::exchanges::lighter::rest_guard::get_json_waf_aware(client, url, &[], waf_breaker, now_ms)
+        .await
 }

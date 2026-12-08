@@ -111,6 +111,7 @@ pub(crate) struct LiveHandles {
     pub(crate) l1_isolation: L1IsolationCheck,
     pub(crate) hl_equity_usd: f64,
     pub(crate) lighter_equity_usd: f64,
+    pub(crate) lighter_margin_used_usd: Option<f64>,
     pub(crate) lighter_account_type: Option<i64>,
     pub(crate) lighter_transaction_time: u64,
     pub(crate) shm_verified: bool,
@@ -177,41 +178,16 @@ pub(crate) async fn fetch_lighter_book_waf_aware<C: Clock>(
     now_ms: u64,
     clock: &C,
 ) -> Result<NormalizedLegBook> {
-    if let Some(breaker) = waf_breaker {
-        breaker.ensure_rest_allowed()?;
-    }
     let url = format!("{base_url}/api/v1/orderBookOrders?market_id={market_id}&limit=5");
-    let raw_resp = match client
-        .get(&url)
-        .header(reqwest::header::CACHE_CONTROL, "no-cache")
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(err) => {
-            let err: anyhow::Error = err.into();
-            if let Some(breaker) = waf_breaker {
-                let _ = breaker.observe_error(&err, now_ms);
-            }
-            return Err(err);
-        }
-    };
-    let status = raw_resp.status();
-    let has_waf_header = raw_resp.headers().contains_key("x-amzn-waf-action");
-    let body = raw_resp.text().await.unwrap_or_default();
-    if !status.is_success() || has_waf_header {
-        if let Some(breaker) = waf_breaker
-            && (has_waf_header
-                || crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker::is_waf_or_405(
-                    Some(status.as_u16()),
-                    &body,
-                ))
-        {
-            breaker.trip(format!("HTTP {} at {url}", status.as_u16()), now_ms);
-        }
-        bail!("HTTP {} from {url}: {body}", status.as_u16());
-    }
-    let resp: LighterOrderBookOrdersResp = serde_json::from_str(&body)?;
+    let resp: LighterOrderBookOrdersResp =
+        crate::exchanges::lighter::rest_guard::get_json_waf_aware(
+            client,
+            &url,
+            &[("cache-control", "no-cache")],
+            waf_breaker,
+            now_ms,
+        )
+        .await?;
     ensure!(
         resp.code == 200,
         "Lighter Core orderBookOrders returned code {}",
@@ -311,6 +287,21 @@ pub(crate) fn parse_lighter_equity(entry: &LighterAccountEntry) -> Result<f64> {
     )
 }
 
+pub(crate) fn parse_lighter_margin_used(
+    entry: &LighterAccountEntry,
+    equity_usd: f64,
+) -> Option<f64> {
+    if !equity_usd.is_finite() || equity_usd <= 0.0 {
+        return None;
+    }
+    entry
+        .available_balance
+        .as_deref()
+        .and_then(|raw| raw.parse::<f64>().ok())
+        .filter(|avail| avail.is_finite() && *avail >= 0.0)
+        .map(|avail| (equity_usd - avail).max(0.0))
+}
+
 pub(crate) fn validate_lighter_core_env_and_l1_isolation(
     cfg: &EntropyLighterConfig,
     env_map: &HashMap<String, String>,
@@ -379,16 +370,18 @@ pub(crate) async fn fetch_lighter_hourly_funding_bps(
     client: &reqwest::Client,
     base_url: &str,
     market_id: i64,
+    waf_breaker: Option<&crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker>,
+    now_ms: u64,
 ) -> Result<Option<f64>> {
     let url = format!("{base_url}/api/v1/funding-rates");
-    let resp: LighterFundingRatesResp = client
-        .get(url)
-        .header(reqwest::header::CACHE_CONTROL, "no-cache")
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let resp: LighterFundingRatesResp = crate::exchanges::lighter::rest_guard::get_json_waf_aware(
+        client,
+        &url,
+        &[("cache-control", "no-cache")],
+        waf_breaker,
+        now_ms,
+    )
+    .await?;
     for row in resp.funding_rates {
         if !row.exchange.eq_ignore_ascii_case("lighter") || row.market_id != market_id {
             continue;
@@ -486,6 +479,8 @@ pub(crate) struct LiveRefreshSnapshot {
     pub(crate) hl_equity_usd: f64,
     pub(crate) lt_pos: crate::exchanges::lighter::trading::PositionEvidence,
     pub(crate) lt_equity_usd: f64,
+    pub(crate) lt_equity_fresh: bool,
+    pub(crate) lt_margin_used_usd: Option<f64>,
 }
 
 pub(crate) async fn fetch_live_refresh_snapshot(
@@ -574,21 +569,27 @@ pub(crate) async fn fetch_live_refresh_snapshot_with_lighter_url(
         let eq = hyperliquid::aggregate_multi_dex_equity(&core_st, &[(&cfg.hl_dex, &dex_st)])?;
         (dex_st, eq, lt_pos, lt_acct_opt)
     };
-    let lt_equity_usd = if let Some(lt_acct) = lt_acct_opt {
-        lt_acct
+    let (lt_equity_usd, lt_equity_fresh, lt_margin_used_usd) = if let Some(lt_acct) = lt_acct_opt {
+        if let Some(entry) = lt_acct
             .accounts
             .into_iter()
             .find(|a| a.index == handles.lighter_creds.account_index())
-            .map(|a| parse_lighter_equity(&a))
-            .transpose()?
-            .unwrap_or(fallback_lt_equity_usd)
+        {
+            let eq = parse_lighter_equity(&entry)?;
+            let mu = parse_lighter_margin_used(&entry, eq);
+            (eq, true, mu)
+        } else {
+            (fallback_lt_equity_usd, false, None)
+        }
     } else {
-        fallback_lt_equity_usd
+        (fallback_lt_equity_usd, false, None)
     };
     Ok(LiveRefreshSnapshot {
         dex_state,
         hl_equity_usd: hl_eq_dec.to_f64().unwrap_or(0.0),
         lt_pos,
         lt_equity_usd,
+        lt_equity_fresh,
+        lt_margin_used_usd,
     })
 }
