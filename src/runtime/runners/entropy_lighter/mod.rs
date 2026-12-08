@@ -7,8 +7,11 @@ mod batch3_tests;
 mod clock_fee_regression_tests;
 #[cfg(test)]
 mod compound_shutdown_tests;
+mod flatten_cli;
 #[cfg(test)]
 mod followup_fixes_tests;
+#[cfg(test)]
+mod lbug_hardening_tests;
 mod live;
 mod live_exec;
 mod owned_positions;
@@ -45,13 +48,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub use flatten_cli::run_flatten_once;
 pub use live::run_canary_live;
 pub use preflight::{
     QuietDefectsPreflight, build_check_json, evaluate_quiet_defects_preflight,
     run_canary_preflight, run_check, validate_canary_live,
 };
 pub use shadow::{ShadowRunner, run_shadow};
-pub use shutdown::run_flatten_once;
 
 const CRED_KEYS: &[&str] = &[
     "HYPERLIQUID_ACCOUNT_ADDRESS",
@@ -229,14 +232,19 @@ impl ShmBookFeed {
         Ok(Some(Self { inner }))
     }
 
+    pub(crate) fn read_books_raw(&mut self) -> Option<(NormalizedLegBook, NormalizedLegBook)> {
+        let (e_snap, l_snap) = self.inner.read_pair()?;
+        let e_book = NormalizedLegBook::try_from(&e_snap).ok()?;
+        let l_book = NormalizedLegBook::try_from(&l_snap).ok()?;
+        Some((e_book, l_book))
+    }
+
     pub(crate) fn read_books(
         &mut self,
         cfg: &EntropyLighterConfig,
         now_ms: u64,
     ) -> Option<(NormalizedLegBook, NormalizedLegBook)> {
-        let (e_snap, l_snap) = self.inner.read_pair()?;
-        let e_book = NormalizedLegBook::try_from(&e_snap).ok()?;
-        let l_book = NormalizedLegBook::try_from(&l_snap).ok()?;
+        let (e_book, l_book) = self.read_books_raw()?;
         if cfg
             .to_basis_core_config()
             .book_problem(now_ms, &e_book, &l_book)

@@ -1,5 +1,5 @@
 use super::venues::{
-    LighterAccountsResp, LiveHandles, fetch_lighter_book, parse_hl_market_position,
+    LighterAccountsResp, LiveHandles, fetch_lighter_book_waf_aware, parse_hl_market_position,
     parse_lighter_equity, parse_networks, resolve_lighter_market_detail,
     validate_lighter_core_env_and_l1_isolation,
 };
@@ -344,18 +344,6 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
         "zero HL & Lighter open orders and zero positions",
     );
 
-    let (e_book_res, l_book_res) = tokio::join!(
-        hl_info.l2_book(&cfg.hl_coin),
-        fetch_lighter_book(
-            &http,
-            lighter_domain.rest_url(),
-            cfg.lighter_market_id,
-            clock
-        ),
-    );
-    let _ = e_book_res.context("Entropy REST l2Book preflight failed")?;
-    let _ = l_book_res.context("Lighter Core REST orderBookOrders preflight failed")?;
-
     let shm_verified = if cfg.shm_book_feed.enabled {
         let mut shm = ShmBookFeed::open_required(cfg)?
             .context("shm_book_feed.enabled = true but failed to open SHM")?;
@@ -368,6 +356,20 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
     } else {
         false
     };
+    let e_book_res = hl_info.l2_book(&cfg.hl_coin).await;
+    let _ = e_book_res.context("Entropy REST l2Book preflight failed")?;
+    if !shm_verified {
+        let l_book_res = fetch_lighter_book_waf_aware(
+            &http,
+            lighter_domain.rest_url(),
+            cfg.lighter_market_id,
+            Some(&waf_breaker),
+            clock.now_unix_ms(),
+            clock,
+        )
+        .await;
+        let _ = l_book_res.context("Lighter Core REST orderBookOrders preflight failed")?;
+    }
     report.push("feeds", true, format!("shm_verified={shm_verified}"));
 
     let hl_user_abstraction = match hl_info.user_abstraction(&hl_account).await {

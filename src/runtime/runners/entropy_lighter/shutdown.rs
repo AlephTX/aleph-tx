@@ -4,32 +4,21 @@ use super::live_exec::{
     LiveExecCtx, flat_tol_for_step, flatten_residual_positions_live, sync_portfolio_ledger,
 };
 use super::reconcile::settle_shutdown_reservations_from_evidence_with_px;
-use super::venues::{
-    fetch_live_books_with_lighter_url, parse_hl_market_position, parse_networks,
-    validate_lighter_core_env_and_l1_isolation,
-};
-use super::{
-    FlattenOutcome, ShmBookFeed, build_http_client, can_write_clean_shutdown, load_config,
-    read_env_map,
-};
+use super::venues::{fetch_live_books_with_lighter_url, parse_hl_market_position};
+use super::{FlattenOutcome, ShmBookFeed, can_write_clean_shutdown};
 use crate::exchanges::hyperliquid::{
-    CancelAction, CancelByCloidAction, CancelByCloidWire, CancelWire, HyperliquidInfo,
-    HyperliquidSigner, HyperliquidTrading, OrderAction, OrderWire, PerpMarket as HlPerpMarket,
-    PerpOrder, SharedNoncePool, TimeInForce as HlTif,
+    CancelByCloidAction, CancelByCloidWire, PerpMarket as HlPerpMarket,
 };
-use crate::exchanges::lighter::trading::{LighterCredentials, LighterTrading};
 use crate::execution::journal::ExecutionJournalRecord;
 use crate::execution::types::JournalNs;
 use crate::order_budget::SharedPortfolioGrossLedger;
-use crate::strategy::sequential_basis::{
-    EntropyLighterConfig, SequentialLeg, SequentialLegConstraints,
-};
-use aleph_domain::{Clock, SystemClock};
-use anyhow::{Context, Result};
+use crate::strategy::sequential_basis::{EntropyLighterConfig, SequentialLeg};
+use aleph_domain::Clock;
+use anyhow::Result;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::{BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 fn owned_hl_order(ctx: &LiveExecCtx<'_>, coin: &str, cloid: Option<&str>) -> bool {
     coin == ctx.handles.hl_market.asset.name
@@ -399,6 +388,39 @@ pub(crate) enum LiveLoopExit {
     AbnormalError(anyhow::Error),
 }
 
+const SHUTDOWN_VERIFY_POLLS: usize = 5;
+const POST_FLATTEN_VERIFY_POLLS: usize = 3;
+const SHUTDOWN_VERIFY_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(200);
+
+async fn verify_and_settle_shutdown_with_poll(
+    ctx: &mut LiveExecCtx<'_>,
+    cfg: &EntropyLighterConfig,
+    now_ms: u64,
+    max_polls: usize,
+    step: std::time::Duration,
+    require_flat: bool,
+) -> (FlattenOutcome, u64) {
+    let mut verify_ms = now_ms;
+    let mut last_round = FlattenOutcome::default();
+    for attempt in 0..max_polls.max(1) {
+        if attempt > 0 && !step.is_zero() {
+            tokio::time::sleep(step).await;
+            verify_ms = ctx.clock.now_unix_ms().max(verify_ms);
+        }
+        let mut round = FlattenOutcome::default();
+        verify_ms = verify_and_settle_shutdown_venues(ctx, cfg, &mut round, verify_ms).await;
+        let ready = round.venue_verify_errors == 0
+            && round.unresolved_venue_open_orders == 0
+            && ctx.active_reservations.is_empty()
+            && (!require_flat || !round.residual_non_flat);
+        last_round = round;
+        if ready {
+            break;
+        }
+    }
+    (last_round, verify_ms)
+}
+
 pub(crate) async fn shutdown_flatten_if_needed(
     shm_feed: &mut Option<ShmBookFeed>,
     ctx: &mut LiveExecCtx<'_>,
@@ -409,11 +431,23 @@ pub(crate) async fn shutdown_flatten_if_needed(
 ) -> FlattenOutcome {
     let e_tol = flat_tol_for_step(ctx.handles.constraints.entropy_step_size());
     let l_tol = flat_tol_for_step(ctx.handles.constraints.lighter_step_size());
+    let cancel_errors = cancel_owned_venue_orders(ctx).await;
+    let (settled_round, mut verify_ms) = verify_and_settle_shutdown_with_poll(
+        ctx,
+        cfg,
+        now_ms,
+        SHUTDOWN_VERIFY_POLLS,
+        SHUTDOWN_VERIFY_POLL_STEP,
+        false,
+    )
+    .await;
     let mut outcome = FlattenOutcome {
-        cancel_errors: cancel_owned_venue_orders(ctx).await,
-        ..FlattenOutcome::default()
+        cancel_errors,
+        flatten_errors: 0,
+        residual_non_flat: settled_round.residual_non_flat,
+        unresolved_venue_open_orders: settled_round.unresolved_venue_open_orders,
+        venue_verify_errors: settled_round.venue_verify_errors,
     };
-    let mut verify_ms = verify_and_settle_shutdown_venues(ctx, cfg, &mut outcome, now_ms).await;
     for _ in 0..2 {
         let reducible_e = ctx
             .owned
@@ -443,9 +477,19 @@ pub(crate) async fn shutdown_flatten_if_needed(
         {
             Ok((eb, lb)) => {
                 flatten_residual_positions_live(ctx, cfg, &eb, &lb, verify_ms, &mut outcome).await;
-                outcome.residual_non_flat = false;
-                verify_ms =
-                    verify_and_settle_shutdown_venues(ctx, cfg, &mut outcome, verify_ms).await;
+                let (post_round, next_ms) = verify_and_settle_shutdown_with_poll(
+                    ctx,
+                    cfg,
+                    verify_ms,
+                    POST_FLATTEN_VERIFY_POLLS,
+                    SHUTDOWN_VERIFY_POLL_STEP,
+                    true,
+                )
+                .await;
+                verify_ms = next_ms;
+                outcome.venue_verify_errors = post_round.venue_verify_errors;
+                outcome.unresolved_venue_open_orders = post_round.unresolved_venue_open_orders;
+                outcome.residual_non_flat = post_round.residual_non_flat;
             }
             Err(err) => {
                 tracing::error!(error = %err, "book fetch failed during verified shutdown flatten");
@@ -571,194 +615,4 @@ pub(crate) async fn finalize_live_shutdown(
             Err(err)
         }
     }
-}
-
-/// Cancels open orders and flattens any residual paired/unpaired position on `cfg.hl_coin` and
-/// `cfg.lighter_market_id` via reduce-only IOCs, printing a redacted JSON summary.
-pub async fn run_flatten_once(
-    config_path: &Path,
-    env_path: &Path,
-    clock: &SystemClock,
-) -> Result<()> {
-    let cfg = load_config(config_path)?;
-    let env_map = read_env_map(env_path)?;
-    let hl_master = env_map
-        .get("HYPERLIQUID_ACCOUNT_ADDRESS")
-        .filter(|s| !s.is_empty())
-        .context("missing HYPERLIQUID_ACCOUNT_ADDRESS")?
-        .clone();
-    let hl_vault = env_map
-        .get("HYPERLIQUID_VAULT_ADDRESS")
-        .filter(|s| !s.trim().is_empty())
-        .cloned();
-    let hl_account = hl_vault.clone().unwrap_or_else(|| hl_master.clone());
-    let hl_key_hex = env_map
-        .get("HYPERLIQUID_AGENT_PRIVATE_KEY")
-        .filter(|s| !s.is_empty())
-        .context("missing HYPERLIQUID_AGENT_PRIVATE_KEY")?;
-    let hl_signer = HyperliquidSigner::from_private_key(hl_key_hex)
-        .map_err(|_| anyhow::anyhow!("invalid HYPERLIQUID_AGENT_PRIVATE_KEY"))?;
-    let (lighter_creds, _) =
-        validate_lighter_core_env_and_l1_isolation(&cfg, &env_map, &hl_account)?;
-    let (hl_net, lighter_domain) = parse_networks(&cfg.network)?;
-
-    let hl_info = HyperliquidInfo::new(hl_net)?;
-    hl_info.validate_agent(&hl_signer, &hl_master).await?;
-    let http = build_http_client()?;
-    let waf_breaker = crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker::new();
-    let lt_creds_live = LighterCredentials::from_env(|k| env_map.get(k).cloned())?;
-    let mut lt_client = LighterTrading::with_credentials_and_precision(
-        cfg.lighter_market_id,
-        lt_creds_live,
-        cfg.lighter_static_precision.clone(),
-        Some(&waf_breaker),
-    )
-    .await?;
-    lt_client.validate_symbol(&cfg.lighter_symbol)?;
-    let lighter_tracker = std::sync::Arc::new(crate::order_tracker::OrderTracker::new());
-    let ws = super::ws_state::EntropyLighterWsBundle::spawn_live(
-        &cfg,
-        hl_net,
-        &hl_account,
-        lighter_domain,
-        lighter_creds.account_index(),
-        &lt_client,
-        waf_breaker,
-    )?;
-    let _ = ws
-        .wait_for_lighter_ws_ready(std::time::Duration::from_secs(5), clock)
-        .await;
-
-    let (hl_markets, lighter_detail, hl_open, dex_state, lt_pos_ev, lt_open) = tokio::try_join!(
-        hl_info.perpetual_markets(Some(&cfg.hl_dex)),
-        super::venues::resolve_lighter_market_detail(
-            &http,
-            lighter_domain.rest_url(),
-            &cfg,
-            Some(&ws.waf_breaker),
-            clock.now_unix_ms()
-        ),
-        hl_info.open_orders_for_dex(&hl_account, &cfg.hl_dex),
-        hl_info.account_state_for_dex(&hl_account, &cfg.hl_dex),
-        ws.lighter_position_ws_or_rest(&lt_client, clock.now_unix_ms()),
-        ws.lighter_open_orders_ws_or_rest(&lt_client, clock.now_unix_ms()),
-    )?;
-    anyhow::ensure!(
-        lighter_detail
-            .symbol
-            .eq_ignore_ascii_case(&cfg.lighter_symbol),
-        "Lighter Core market {} symbol mismatch",
-        cfg.lighter_market_id
-    );
-    let hl_market = hl_markets
-        .into_iter()
-        .find(|m| m.asset.name == cfg.hl_coin)
-        .with_context(|| format!("unknown Entropy market {}", cfg.hl_coin))?;
-    let constraints = SequentialLegConstraints::from_markets(
-        &hl_market.asset,
-        lighter_detail.size_decimals,
-        lighter_detail.price_decimals,
-    )?;
-
-    let before_inv_hl = parse_hl_market_position(&dex_state, &cfg.hl_coin)?;
-    let before_inv_lt = lt_pos_ev.position;
-    lighter_tracker.force_sync_position(before_inv_lt.to_f64().unwrap_or(0.0));
-    lt_client.set_order_tracker(lighter_tracker);
-
-    let hl_trading = HyperliquidTrading::with_shared_nonce(
-        hl_info.clone(),
-        hl_signer,
-        hl_vault,
-        SharedNoncePool::default(),
-    )?;
-    let hl_cancels: Vec<_> = hl_open
-        .iter()
-        .filter(|o| o.coin == cfg.hl_coin)
-        .map(|o| CancelWire {
-            a: hl_market.asset_id,
-            o: o.oid,
-        })
-        .collect();
-    for chunk in hl_cancels.chunks(100) {
-        let _ = hl_trading
-            .cancel_orders(&CancelAction::new(chunk.to_vec())?)
-            .await?;
-    }
-    ws.cancel_lighter_orders_ws_or_rest(&lt_client, &lt_open, clock.now_unix_ms())
-        .await?;
-
-    let e_tol = flat_tol_for_step(constraints.entropy_step_size());
-    let l_tol = flat_tol_for_step(constraints.lighter_step_size());
-    let slip = Decimal::from_f64_retain(cfg.orphan_unwind.flatten_slippage_bps / 10_000.0)
-        .unwrap_or(Decimal::new(15, 4));
-    if before_inv_hl.abs() > e_tol {
-        let book = hl_info.l2_book(&cfg.hl_coin).await?;
-        let is_buy = before_inv_hl < Decimal::ZERO;
-        let raw_px = if is_buy {
-            book.bbo.ask * (Decimal::ONE + slip)
-        } else {
-            book.bbo.bid * (Decimal::ONE - slip)
-        };
-        let cid = crate::execution::types::HyperliquidCloid::format(9999, clock.now_unix_ms())
-            .to_string();
-        let ord = hl_market.asset.normalize_order(PerpOrder {
-            is_buy,
-            limit_price: raw_px,
-            size: before_inv_hl.abs(),
-            reduce_only: true,
-            time_in_force: HlTif::Ioc,
-            client_order_id: Some(cid),
-        })?;
-        let wire = OrderWire::new(hl_market.asset_id, &hl_market.asset, &ord)?;
-        let _ = hl_trading
-            .submit_orders(&OrderAction::new(vec![wire])?)
-            .await?;
-    }
-    if before_inv_lt.abs() > l_tol {
-        ws.flatten_lighter_residual_ioc(
-            &lt_client,
-            &http,
-            lighter_domain.rest_url(),
-            &cfg,
-            &constraints,
-            before_inv_lt,
-            slip,
-            clock,
-        )
-        .await?;
-    }
-
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-    let now_after = clock.now_unix_ms();
-    let (after_dex, after_hl_open, after_lt_pos, after_lt_open) = tokio::try_join!(
-        hl_info.account_state_for_dex(&hl_account, &cfg.hl_dex),
-        hl_info.open_orders_for_dex(&hl_account, &cfg.hl_dex),
-        ws.lighter_position_ws_or_rest(&lt_client, now_after),
-        ws.lighter_open_orders_ws_or_rest(&lt_client, now_after),
-    )?;
-    let after_inv_hl = parse_hl_market_position(&after_dex, &cfg.hl_coin)?;
-    let after_inv_lt = after_lt_pos.position;
-    let hl_open_orders = after_hl_open
-        .iter()
-        .filter(|o| o.coin == cfg.hl_coin)
-        .count();
-    let lt_open_orders = after_lt_open.len();
-    let flat_verified = after_inv_hl.abs() <= e_tol
-        && after_inv_lt.abs() <= l_tol
-        && hl_open_orders == 0
-        && lt_open_orders == 0;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "before_inv_hl": before_inv_hl.to_string(),
-            "before_inv_lt": before_inv_lt.to_string(),
-            "after_inv_hl": after_inv_hl.to_string(),
-            "after_inv_lt": after_inv_lt.to_string(),
-            "hl_open_orders": hl_open_orders,
-            "lt_open_orders": lt_open_orders,
-            "flat_verified": flat_verified,
-        }))?
-    );
-    anyhow::ensure!(flat_verified, "venues not yet flat after --flatten-once");
-    Ok(())
 }

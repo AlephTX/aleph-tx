@@ -31,6 +31,7 @@ use tokio::task::JoinHandle;
 const MAX_HL_SEEN_TIDS: usize = 8_192;
 const MAX_HL_CACHED_ORDERS: usize = 4_096;
 const POST_CANCEL_WS_WAIT: Duration = Duration::from_millis(1_500);
+const IOC_WS_PROBE_BUDGET: Duration = Duration::from_millis(3_500);
 
 struct BoundedCache<K, V> {
     map: HashMap<K, V>,
@@ -450,7 +451,7 @@ impl EntropyLighterWsBundle {
         clock: &SystemClock,
     ) -> Result<LighterTerminalConfirmation> {
         if let Some(ref ws_arc) = self.lighter_ws {
-            let ws_probe_budget = passive_budget.unwrap_or(Duration::from_millis(1_500));
+            let ws_probe_budget = passive_budget.unwrap_or(IOC_WS_PROBE_BUDGET);
             let (confirmed, pending_oid) = Self::poll_ws_terminal_confirmation(
                 ws_arc,
                 client_order_index,
@@ -656,19 +657,30 @@ impl EntropyLighterWsBundle {
         clock: &SystemClock,
     ) -> Result<()> {
         let now_ms = clock.now_unix_ms();
-        let lb = if let Some((_, shm_lb)) = super::ShmBookFeed::open_required(cfg)
+        let shm_lb = super::ShmBookFeed::open_required(cfg)
             .ok()
             .flatten()
-            .and_then(|mut s| s.read_books(cfg, now_ms))
-        {
+            .and_then(|mut s| {
+                s.read_books(cfg, now_ms).map(|(_, lb)| lb).or_else(|| {
+                    s.read_books_raw().map(|(_, lb)| lb).filter(|lb| {
+                        lb.bid_px > Decimal::ZERO
+                            && lb.ask_px > lb.bid_px
+                            && now_ms.saturating_sub(lb.receipt_ms) <= 60_000
+                    })
+                })
+            });
+        let lb = if let Some(shm_lb) = shm_lb {
             shm_lb
         } else {
-            self.waf_breaker.ensure_rest_allowed()?;
-            super::venues::fetch_lighter_book(http, lighter_base_url, cfg.lighter_market_id, clock)
-                .await
-                .inspect_err(|err| {
-                    let _ = self.waf_breaker.observe_error(err, now_ms);
-                })?
+            super::venues::fetch_lighter_book_waf_aware(
+                http,
+                lighter_base_url,
+                cfg.lighter_market_id,
+                Some(&self.waf_breaker),
+                now_ms,
+                clock,
+            )
+            .await?
         };
         let is_buy = before_inv_lt < Decimal::ZERO;
         let raw_px = if is_buy {

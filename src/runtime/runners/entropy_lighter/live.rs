@@ -7,8 +7,8 @@ use super::passive_entry::PassiveEntryMonitor;
 use super::preflight::run_preflight_checks;
 use super::shutdown::{LiveLoopExit, finalize_live_shutdown};
 use super::venues::{
-    build_live_funding_clock, fetch_lighter_hourly_funding_bps, fetch_live_books,
-    fetch_live_refresh_snapshot, parse_hl_market_position,
+    build_live_funding_clock, fetch_live_books, fetch_live_refresh_snapshot,
+    parse_hl_market_position,
 };
 use super::{ShmBookFeed, append_is_record, check_kill_switch, load_config};
 use crate::daily_loss::{DailyLossGuard, utc_day_now};
@@ -39,6 +39,7 @@ use std::time::Duration;
 
 const MARKET_META_REFRESH_NS: u64 = 30_000_000_000;
 const FUNDING_REFRESH_NS: u64 = 60_000_000_000;
+const LIGHTER_EQUITY_REST_REFRESH_NS: u64 = 60_000_000_000;
 const REFRESH_ERR_BACKOFF_NS: u64 = 5_000_000_000;
 const MAX_CONSECUTIVE_REFRESH_ERRORS: u32 = 10;
 
@@ -157,24 +158,15 @@ pub async fn run_canary_live(
     let mut next_refresh_mono_ns = started_mono_ns.saturating_add(refresh_interval_ns);
     let mut last_market_meta_mono_ns = started_mono_ns;
     let mut last_funding_fetch_mono_ns = started_mono_ns;
+    let mut last_lt_equity_rest_mono_ns = started_mono_ns;
     let mut consecutive_refresh_errors: u32 = 0;
     let mut last_hl_eq = handles.hl_equity_usd;
     let mut last_lt_eq = handles.lighter_equity_usd;
     let mut last_heartbeat_mono_ns: Option<u64> = None;
     let mut cached_hl_market = handles.hl_market.clone();
-    let mut cached_lt_funding_bps: Option<f64> = fetch_lighter_hourly_funding_bps(
-        &handles.http,
-        handles.lighter_domain.rest_url(),
-        cfg.lighter_market_id,
-    )
-    .await
-    .ok()
-    .flatten();
-    let mut last_lt_funding_ok_ms: u64 = if cached_lt_funding_bps.is_some() {
-        clock.now_unix_ms()
-    } else {
-        0
-    };
+    let mut cached_lt_funding_bps: Option<f64> =
+        super::ws_state::fetch_lighter_funding_waf_aware(&handles, clock.now_unix_ms()).await;
+    let mut last_lt_funding_ok_ms = cached_lt_funding_bps.map_or(0, |_| clock.now_unix_ms());
     let max_funding_stale_ms = cfg
         .account_refresh_interval_ms
         .saturating_mul(5)
@@ -204,6 +196,15 @@ pub async fn run_canary_live(
         started_mono_ns,
         clock,
     };
+
+    if cfg.ws_first_execution {
+        let ws_ready = exec_ctx
+            .handles
+            .ws
+            .wait_for_lighter_ws_ready(Duration::from_secs(5), clock)
+            .await;
+        tracing::info!(ws_ready, "initial Lighter WS readiness check complete");
+    }
 
     let mut refresh_entry_ok = true;
     let loop_res: Result<LiveLoopExit> = async {
@@ -256,11 +257,18 @@ pub async fn run_canary_live(
                         cached_lt_funding_bps = None;
                     }
                 }
+                let refresh_lt_equity_rest = exec_ctx.handles.ws.lighter_ws.is_none()
+                    || now_mono_ns.saturating_sub(last_lt_equity_rest_mono_ns)
+                        >= LIGHTER_EQUITY_REST_REFRESH_NS;
+                if refresh_lt_equity_rest {
+                    last_lt_equity_rest_mono_ns = now_mono_ns;
+                }
                 match fetch_live_refresh_snapshot(
                     exec_ctx.handles,
                     exec_ctx.lighter_trading,
                     now_ms,
                     last_lt_eq,
+                    refresh_lt_equity_rest,
                 )
                 .await
                 {

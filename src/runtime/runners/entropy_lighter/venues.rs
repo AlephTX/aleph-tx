@@ -169,21 +169,49 @@ pub(crate) async fn resolve_lighter_market_detail(
     Ok(detail)
 }
 
-pub(crate) async fn fetch_lighter_book<C: Clock>(
+pub(crate) async fn fetch_lighter_book_waf_aware<C: Clock>(
     client: &reqwest::Client,
     base_url: &str,
     market_id: i64,
+    waf_breaker: Option<&crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker>,
+    now_ms: u64,
     clock: &C,
 ) -> Result<NormalizedLegBook> {
+    if let Some(breaker) = waf_breaker {
+        breaker.ensure_rest_allowed()?;
+    }
     let url = format!("{base_url}/api/v1/orderBookOrders?market_id={market_id}&limit=5");
-    let resp: LighterOrderBookOrdersResp = client
-        .get(url)
+    let raw_resp = match client
+        .get(&url)
         .header(reqwest::header::CACHE_CONTROL, "no-cache")
         .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            let err: anyhow::Error = err.into();
+            if let Some(breaker) = waf_breaker {
+                let _ = breaker.observe_error(&err, now_ms);
+            }
+            return Err(err);
+        }
+    };
+    let status = raw_resp.status();
+    let has_waf_header = raw_resp.headers().contains_key("x-amzn-waf-action");
+    let body = raw_resp.text().await.unwrap_or_default();
+    if !status.is_success() || has_waf_header {
+        if let Some(breaker) = waf_breaker
+            && (has_waf_header
+                || crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker::is_waf_or_405(
+                    Some(status.as_u16()),
+                    &body,
+                ))
+        {
+            breaker.trip(format!("HTTP {} at {url}", status.as_u16()), now_ms);
+        }
+        bail!("HTTP {} from {url}: {body}", status.as_u16());
+    }
+    let resp: LighterOrderBookOrdersResp = serde_json::from_str(&body)?;
     ensure!(
         resp.code == 200,
         "Lighter Core orderBookOrders returned code {}",
@@ -408,18 +436,27 @@ pub(crate) async fn fetch_live_books_with_lighter_url<C: Clock>(
     now_ms: u64,
     clock: &C,
 ) -> Result<(NormalizedLegBook, NormalizedLegBook)> {
-    if let Some((eb, lb)) = shm_feed.as_mut().and_then(|f| f.read_books(cfg, now_ms)) {
-        return Ok((eb, lb));
+    if let Some(feed) = shm_feed.as_mut() {
+        if let Some((eb, lb)) = feed.read_books(cfg, now_ms) {
+            return Ok((eb, lb));
+        }
+        // Keep consuming raw SHM snapshots when temporarily stale so BasisCore `Hold`s on age
+        // without triggering a Lighter REST `/api/v1/orderBookOrders` fallback storm.
+        if let Some((eb, lb)) = feed.read_books_raw() {
+            return Ok((eb, lb));
+        }
     }
     let (hl_b, lt_b) = tokio::try_join!(
         async {
             let b = handles.hl_info.l2_book(&cfg.hl_coin).await?;
             Ok::<_, anyhow::Error>(hl_validated_to_normalized(&b, clock.now_unix_ms()))
         },
-        fetch_lighter_book(
+        fetch_lighter_book_waf_aware(
             &handles.http,
             lighter_base_url,
             cfg.lighter_market_id,
+            Some(&handles.ws.waf_breaker),
+            now_ms,
             clock,
         ),
     )?;
@@ -456,11 +493,30 @@ pub(crate) async fn fetch_live_refresh_snapshot(
     lighter_trading: &LighterTrading,
     now_ms: u64,
     fallback_lt_equity_usd: f64,
+    refresh_lt_equity_rest: bool,
+) -> Result<LiveRefreshSnapshot> {
+    fetch_live_refresh_snapshot_with_lighter_url(
+        handles,
+        lighter_trading,
+        handles.lighter_domain.rest_url(),
+        now_ms,
+        fallback_lt_equity_usd,
+        refresh_lt_equity_rest,
+    )
+    .await
+}
+
+pub(crate) async fn fetch_live_refresh_snapshot_with_lighter_url(
+    handles: &LiveHandles,
+    lighter_trading: &LighterTrading,
+    lighter_base_url: &str,
+    now_ms: u64,
+    fallback_lt_equity_usd: f64,
+    refresh_lt_equity_rest: bool,
 ) -> Result<LiveRefreshSnapshot> {
     let cfg = &handles.cfg;
     let lt_acct_url = format!(
-        "{}/api/v1/account?by=index&value={}",
-        handles.lighter_domain.rest_url(),
+        "{lighter_base_url}/api/v1/account?by=index&value={}",
         handles.lighter_creds.account_index()
     );
     let is_unified = matches!(
@@ -468,7 +524,7 @@ pub(crate) async fn fetch_live_refresh_snapshot(
         Some("unifiedAccount" | "portfolioMargin")
     );
     let lt_acct_fut = async {
-        if handles.ws.waf_breaker.is_tripped() {
+        if !refresh_lt_equity_rest || handles.ws.waf_breaker.is_tripped() {
             return Ok::<_, anyhow::Error>(None);
         }
         match super::ws_state::get_json_waf_aware::<LighterAccountsResp>(

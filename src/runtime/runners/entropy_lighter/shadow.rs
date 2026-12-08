@@ -1,6 +1,7 @@
 use super::live_exec::estimate_leg_fee_usd;
 use super::venues::{
-    fetch_lighter_book, hl_validated_to_normalized, parse_networks, resolve_lighter_market_detail,
+    fetch_lighter_book_waf_aware, hl_validated_to_normalized, parse_networks,
+    resolve_lighter_market_detail,
 };
 use super::{ShmBookFeed, append_is_record, build_http_client, check_kill_switch, load_config};
 use crate::daily_loss::{DailyLossGuard, utc_day_now};
@@ -389,19 +390,14 @@ pub async fn run_shadow<C: Clock>(
                     let b = hl_info.l2_book(&cfg.hl_coin).await?;
                     Ok::<_, anyhow::Error>(hl_validated_to_normalized(&b, clock.now_unix_ms()))
                 },
-                async {
-                    waf_breaker.ensure_rest_allowed()?;
-                    fetch_lighter_book(
-                        &http,
-                        lighter_domain.rest_url(),
-                        cfg.lighter_market_id,
-                        clock,
-                    )
-                    .await
-                    .inspect_err(|err| {
-                        waf_breaker.observe_error(err, clock.now_unix_ms());
-                    })
-                },
+                fetch_lighter_book_waf_aware(
+                    &http,
+                    lighter_domain.rest_url(),
+                    cfg.lighter_market_id,
+                    Some(&waf_breaker),
+                    poll_now_ms,
+                    clock,
+                ),
             );
             (hl_res, lt_res)
         };
