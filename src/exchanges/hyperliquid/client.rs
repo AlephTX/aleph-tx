@@ -1,5 +1,6 @@
 use super::model::*;
 use super::signing::{HyperliquidSigner, L1Signature};
+use super::ws_codec::HyperliquidWsOp;
 use anyhow::{Context, Result, ensure};
 use reqwest::Client;
 use rust_decimal::Decimal;
@@ -409,6 +410,22 @@ pub struct PreparedSubmission<'a> {
     _lane: tokio::sync::MutexGuard<'a, ()>,
 }
 
+/// Locally signed Hyperliquid WS `post` operation holding the nonce-lane lock until WS submission completes.
+pub struct PreparedWsOp<'a> {
+    op: HyperliquidWsOp,
+    _lane: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> PreparedWsOp<'a> {
+    pub fn op(&self) -> &HyperliquidWsOp {
+        &self.op
+    }
+
+    pub(crate) fn into_parts(self) -> (HyperliquidWsOp, tokio::sync::MutexGuard<'a, ()>) {
+        (self.op, self._lane)
+    }
+}
+
 /// Production always signs; the unsigned variant exists only in test builds.
 enum ActionSigner {
     Key(HyperliquidSigner),
@@ -479,11 +496,7 @@ impl HyperliquidTrading {
             .await
     }
 
-    pub async fn prepare_orders(
-        &self,
-        action: &OrderAction,
-        explicit_expires_after: Option<u64>,
-    ) -> Result<PreparedSubmission<'_>> {
+    fn validate_order_batch(action: &OrderAction) -> Result<()> {
         ensure!(
             !action.orders.is_empty() && action.orders.len() <= 100,
             "Order batch must contain 1..=100 orders"
@@ -501,8 +514,74 @@ impl HyperliquidTrading {
             ids.len() == action.orders.len(),
             "Duplicate client order ID within batch"
         );
+        Ok(())
+    }
+
+    pub async fn prepare_orders(
+        &self,
+        action: &OrderAction,
+        explicit_expires_after: Option<u64>,
+    ) -> Result<PreparedSubmission<'_>> {
+        Self::validate_order_batch(action)?;
         self.prepare(action, "order", action.orders.len(), explicit_expires_after)
             .await
+    }
+
+    /// Sign an `OrderAction` and keep the nonce lane reserved until WS submission finishes.
+    pub async fn sign_order_ws_op(
+        &self,
+        action: &OrderAction,
+        explicit_expires_after: Option<u64>,
+    ) -> Result<PreparedWsOp<'_>> {
+        Self::validate_order_batch(action)?;
+        let (lane, nonce, expires_after, signature) = self
+            .allocate_and_sign(action, explicit_expires_after)
+            .await?;
+        let op = HyperliquidWsOp::from_signed_order(
+            action,
+            nonce,
+            signature,
+            self.vault_address.as_deref(),
+            Some(expires_after),
+        )?;
+        Ok(PreparedWsOp { op, _lane: lane })
+    }
+
+    /// Sign a `CancelAction` and keep the nonce lane reserved until WS submission finishes.
+    pub async fn sign_cancel_ws_op(&self, action: &CancelAction) -> Result<PreparedWsOp<'_>> {
+        ensure!(
+            !action.cancels.is_empty() && action.cancels.len() <= 100,
+            "Cancel batch must contain 1..=100 orders"
+        );
+        let (lane, nonce, expires_after, signature) = self.allocate_and_sign(action, None).await?;
+        let op = HyperliquidWsOp::from_signed_cancel(
+            action,
+            nonce,
+            signature,
+            self.vault_address.as_deref(),
+            Some(expires_after),
+        )?;
+        Ok(PreparedWsOp { op, _lane: lane })
+    }
+
+    /// Sign a `CancelByCloidAction` and keep the nonce lane reserved until WS submission finishes.
+    pub async fn sign_cancel_by_cloid_ws_op(
+        &self,
+        action: &CancelByCloidAction,
+    ) -> Result<PreparedWsOp<'_>> {
+        ensure!(
+            !action.cancels.is_empty() && action.cancels.len() <= 100,
+            "Cancel-by-cloid batch must contain 1..=100 orders"
+        );
+        let (lane, nonce, expires_after, signature) = self.allocate_and_sign(action, None).await?;
+        let op = HyperliquidWsOp::from_signed_cancel_by_cloid(
+            action,
+            nonce,
+            signature,
+            self.vault_address.as_deref(),
+            Some(expires_after),
+        )?;
+        Ok(PreparedWsOp { op, _lane: lane })
     }
 
     pub async fn cancel_orders(&self, action: &CancelAction) -> Result<Vec<ExecutionStatus>> {
@@ -581,13 +660,11 @@ impl HyperliquidTrading {
         Ok(())
     }
 
-    async fn prepare<T: Serialize>(
+    async fn allocate_and_sign<T: Serialize>(
         &self,
         action: &T,
-        response_type: &'static str,
-        expected: usize,
         explicit_expires_after: Option<u64>,
-    ) -> Result<PreparedSubmission<'_>> {
+    ) -> Result<(tokio::sync::MutexGuard<'_, ()>, u64, u64, L1Signature)> {
         let lane = self.nonce_pool.submission.lock().await;
         let now = unix_ms()?;
         let nonce = self.nonce_pool.next_nonce_now(now)?;
@@ -615,6 +692,19 @@ impl HyperliquidTrading {
                 v: 0,
             },
         };
+        Ok((lane, nonce, expires_after, signature))
+    }
+
+    async fn prepare<T: Serialize>(
+        &self,
+        action: &T,
+        response_type: &'static str,
+        expected: usize,
+        explicit_expires_after: Option<u64>,
+    ) -> Result<PreparedSubmission<'_>> {
+        let (lane, nonce, expires_after, signature) = self
+            .allocate_and_sign(action, explicit_expires_after)
+            .await?;
         let request = SignedRequest {
             action,
             nonce,
@@ -636,6 +726,34 @@ impl HyperliquidTrading {
             _lane: lane,
         })
     }
+
+    pub(crate) fn parse_execution_response_with_expiry(
+        &self,
+        body: &str,
+        response_type: &'static str,
+        expected: usize,
+    ) -> Result<Vec<ExecutionStatus>> {
+        let is_exp = |s: &str| s.to_ascii_lowercase().contains("expire");
+        match parse_execution_response(body, response_type, expected) {
+            Ok(statuses) => {
+                if statuses
+                    .iter()
+                    .any(|s| matches!(s, ExecutionStatus::Rejected { reason } if is_exp(reason)))
+                {
+                    self.expires_after_rejects.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(statuses)
+            }
+            Err(err) => {
+                if let SubmissionError::Rejected(reason) = &err
+                    && is_exp(reason)
+                {
+                    self.expires_after_rejects.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(err.into())
+            }
+        }
+    }
 }
 
 impl PreparedSubmission<'_> {
@@ -656,33 +774,8 @@ impl PreparedSubmission<'_> {
         if !status.is_success() {
             return Err(SubmissionError::Uncertain(format!("HTTP {status}")).into());
         }
-        match parse_execution_response(&body, self.response_type, self.expected) {
-            Ok(statuses) => {
-                let expired = statuses.iter().any(|s| {
-                    matches!(
-                        s,
-                        ExecutionStatus::Rejected { reason }
-                            if reason.to_ascii_lowercase().contains("expire")
-                    )
-                });
-                if expired {
-                    self.client
-                        .expires_after_rejects
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                Ok(statuses)
-            }
-            Err(err) => {
-                if let SubmissionError::Rejected(reason) = &err
-                    && reason.to_ascii_lowercase().contains("expire")
-                {
-                    self.client
-                        .expires_after_rejects
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                Err(err.into())
-            }
-        }
+        self.client
+            .parse_execution_response_with_expiry(&body, self.response_type, self.expected)
     }
 }
 

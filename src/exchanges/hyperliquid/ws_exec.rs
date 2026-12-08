@@ -1,0 +1,524 @@
+//! Stateful Hyperliquid WebSocket `post` execution session backed by [`WsExecutionTransport`].
+//!
+//! Routes single orders and `cancelByCloid` actions over a persistent `wss://api.hyperliquid.xyz/ws`
+//! connection while strictly upholding the no-double-send safety boundary: only pre-wire
+//! `NotSent` failures (disconnected socket, local cancellation, or guaranteed `TransmissionFailed`)
+//! fall back to HTTP `/exchange`. In-flight ambiguity (`Uncertain`, timeouts, disconnects after
+//! `PostSent`, or HTTP 429 rate limits) never retries or falls back to HTTP.
+
+use super::client::{HyperliquidTrading, PreparedWsOp};
+use super::model::{CancelByCloidAction, ExecutionStatus, Network, OrderAction, SubmissionError};
+use super::ws_codec::{HyperliquidWsCodec, HyperliquidWsOp, hyperliquid_ws_url};
+use crate::transport::{
+    PriorityLane,
+    ws_exec::{
+        PostOutcome, WsExecEvent, WsExecutionConfig, WsExecutionTransport, WsPostCodec, WsRpcReply,
+    },
+};
+use aleph_domain::{Clock, LatencyTrace};
+use anyhow::Result;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
+
+const MAX_CACHED_PAYLOADS: usize = 256;
+const DEFAULT_HL_WS_SUBMIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Codec wrapper capturing raw `response.payload` JSON strings from `channel="post"` action frames
+/// so callers can run exact `ExecutionStatus` parsing (`avgPx`, `totalSz`, `oid`, `expiresAfter`).
+struct RecordingHlWsCodec {
+    inner: HyperliquidWsCodec,
+    payloads: Arc<Mutex<BTreeMap<u64, String>>>,
+}
+
+impl RecordingHlWsCodec {
+    fn new(payloads: Arc<Mutex<BTreeMap<u64, String>>>) -> Self {
+        Self {
+            inner: HyperliquidWsCodec::new(),
+            payloads,
+        }
+    }
+
+    fn record_action_payload(&self, frame_text: &str) {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(frame_text) else {
+            return;
+        };
+        if val.get("channel").and_then(|v| v.as_str()) != Some("post") {
+            return;
+        }
+        let Some(data) = val.get("data") else {
+            return;
+        };
+        let Some(id) = data.get("id").and_then(|v| v.as_u64()) else {
+            return;
+        };
+        let Some(response) = data.get("response") else {
+            return;
+        };
+        if response.get("type").and_then(|v| v.as_str()) != Some("action") {
+            return;
+        }
+        let Some(payload) = response.get("payload") else {
+            return;
+        };
+        let mut map = self.payloads.lock().unwrap_or_else(PoisonError::into_inner);
+        map.insert(id, payload.to_string());
+        while map.len() > MAX_CACHED_PAYLOADS {
+            map.pop_first();
+        }
+    }
+}
+
+impl WsPostCodec<HyperliquidWsOp> for RecordingHlWsCodec {
+    fn encode_post(&self, id: u64, op: &HyperliquidWsOp) -> Result<String> {
+        if id == 1 {
+            self.payloads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+        }
+        self.inner.encode_post(id, op)
+    }
+
+    fn classify_response(&self, frame_text: &str) -> WsRpcReply {
+        self.record_action_payload(frame_text);
+        self.inner.classify_response(frame_text)
+    }
+
+    fn is_place_for(&self, op: &HyperliquidWsOp, client_id: &str) -> bool {
+        self.inner.is_place_for(op, client_id)
+    }
+
+    fn is_cancel_for<'a>(&self, op: &'a HyperliquidWsOp) -> Option<&'a str> {
+        self.inner.is_cancel_for(op)
+    }
+
+    fn lane_of(&self, op: &HyperliquidWsOp) -> PriorityLane {
+        self.inner.lane_of(op)
+    }
+
+    fn client_id_of<'a>(&self, op: &'a HyperliquidWsOp) -> Option<&'a str> {
+        self.inner.client_id_of(op)
+    }
+}
+
+/// Outcome of a single Hyperliquid WS `post` submission.
+#[derive(Debug)]
+pub enum HlWsSubmitError {
+    /// Guaranteed never written to the peer wire (`connected=false`, local eviction, or
+    /// `TransmissionFailed`). Caller may safely fall back to HTTP `/exchange`.
+    NotSent(anyhow::Error),
+    /// Peer definitively rejected the signed action before resting or filling.
+    DefiniteReject(anyhow::Error),
+    /// Action was written to wire without an authoritative outcome or hit HTTP 429.
+    /// Caller MUST NOT fall back or resend over HTTP.
+    Uncertain(anyhow::Error),
+}
+
+/// Dispatch failure classifier for callers separating pre-submit aborts from uncertain wire outcomes.
+#[derive(Debug)]
+pub enum HlOrderDispatchError {
+    PreSubmit(anyhow::Error),
+    Uncertain(anyhow::Error),
+}
+
+/// Persistent Hyperliquid WebSocket execution session for `order` and `cancel` `post` RPCs.
+pub struct HyperliquidWsExecSession {
+    transport: WsExecutionTransport<HyperliquidWsOp>,
+    rx: mpsc::Receiver<WsExecEvent>,
+    payloads: Arc<Mutex<BTreeMap<u64, String>>>,
+    connected: bool,
+    submit_timeout: Duration,
+    ws_url: String,
+    next_req_token: u64,
+}
+
+impl HyperliquidWsExecSession {
+    /// Spawn a persistent execution WS session against official Hyperliquid `network`.
+    pub fn spawn(network: Network) -> Result<Self> {
+        Self::spawn_with_url(hyperliquid_ws_url(network).to_owned())
+    }
+
+    /// Spawn against a custom WS URL (e.g., loopback `MockWsServer` in unit tests).
+    pub fn spawn_with_url(ws_url: String) -> Result<Self> {
+        let mut cfg = WsExecutionConfig::new(ws_url.clone());
+        cfg.auto_reconnect = true;
+        cfg.ping_interval = Duration::from_secs(15);
+        cfg.liveness_timeout = Duration::from_secs(40);
+        let payloads = Arc::new(Mutex::new(BTreeMap::new()));
+        let (transport, rx) =
+            WsExecutionTransport::spawn(cfg, RecordingHlWsCodec::new(Arc::clone(&payloads)))?;
+        Ok(Self {
+            transport,
+            rx,
+            payloads,
+            connected: false,
+            submit_timeout: DEFAULT_HL_WS_SUBMIT_TIMEOUT,
+            ws_url,
+            next_req_token: 1,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_submit_timeout_for_test(&mut self, timeout: Duration) {
+        self.submit_timeout = timeout;
+    }
+
+    pub fn ws_url(&self) -> &str {
+        &self.ws_url
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    /// Non-blocking drain of pending transport lifecycle events to keep `connected` fresh.
+    pub fn drain_events(&mut self) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                WsExecEvent::Connected { .. } => self.connected = true,
+                WsExecEvent::StreamLost { .. } | WsExecEvent::ConnectFailed { .. } => {
+                    self.connected = false;
+                }
+                WsExecEvent::GracefulRollover { .. }
+                | WsExecEvent::CancelledLocally { .. }
+                | WsExecEvent::PostSent { .. }
+                | WsExecEvent::PostOutcome { .. }
+                | WsExecEvent::LatePostOutcome { .. }
+                | WsExecEvent::UnmatchedProtocolError { .. } => {}
+            }
+        }
+    }
+
+    /// Block up to `timeout` waiting for the WS transport to enter `Connected`.
+    pub async fn wait_connected(&mut self, timeout: Duration) -> bool {
+        self.drain_events();
+        if self.connected {
+            return true;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return self.connected;
+            }
+            match tokio::time::timeout(deadline - now, self.rx.recv()).await {
+                Ok(Some(WsExecEvent::Connected { .. })) => {
+                    self.connected = true;
+                    return true;
+                }
+                Ok(Some(WsExecEvent::StreamLost { .. } | WsExecEvent::ConnectFailed { .. })) => {
+                    self.connected = false;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => return self.connected,
+            }
+        }
+    }
+
+    /// Submit one signed [`PreparedWsOp`] over the active WS connection and wait for its matching
+    /// `PostOutcome`, keeping the nonce lane held until submission finishes. Once queued in the
+    /// transport, timeouts or closed channels always fail as `Uncertain` (never `NotSent`).
+    pub async fn submit_action<C: Clock>(
+        &mut self,
+        prepared: PreparedWsOp<'_>,
+        response_type: &'static str,
+        expected: usize,
+        trading: &HyperliquidTrading,
+        mut trace: Option<&mut LatencyTrace>,
+        clock: Option<&C>,
+    ) -> std::result::Result<Vec<ExecutionStatus>, HlWsSubmitError> {
+        self.drain_events();
+        if !self.connected {
+            return Err(HlWsSubmitError::NotSent(anyhow::anyhow!(
+                "Hyperliquid execution WS not connected"
+            )));
+        }
+        let token = self.next_req_token;
+        self.next_req_token = self.next_req_token.wrapping_add(1).max(1);
+        let (op, _lane) = prepared.into_parts();
+        if let Err(err) = self.transport.submit(op, [token, 0, 0, 0, 0, 0, 0]).await {
+            return Err(HlWsSubmitError::NotSent(anyhow::anyhow!(
+                "Hyperliquid WS submit queue failed: {err:#}"
+            )));
+        }
+
+        let deadline = tokio::time::Instant::now() + self.submit_timeout;
+        let mut assigned: Option<(u64, u64)> = None;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(HlWsSubmitError::Uncertain(anyhow::anyhow!(
+                    "Hyperliquid WS post reply timeout"
+                )));
+            }
+            match tokio::time::timeout(deadline - now, self.rx.recv()).await {
+                Err(_) => {
+                    return Err(HlWsSubmitError::Uncertain(anyhow::anyhow!(
+                        "Hyperliquid WS post reply timeout"
+                    )));
+                }
+                Ok(None) => {
+                    self.connected = false;
+                    return Err(HlWsSubmitError::Uncertain(anyhow::anyhow!(
+                        "Hyperliquid WS event channel closed"
+                    )));
+                }
+                Ok(Some(ev)) => match ev {
+                    WsExecEvent::Connected { .. } => self.connected = true,
+                    WsExecEvent::StreamLost { .. } | WsExecEvent::ConnectFailed { .. } => {
+                        self.connected = false;
+                    }
+                    WsExecEvent::PostSent {
+                        connection_epoch,
+                        id,
+                        trace: ev_trace,
+                        ..
+                    } => {
+                        if ev_trace[0] == token && assigned.is_none() {
+                            assigned = Some((connection_epoch, id));
+                            if let (Some(t), Some(c)) = (trace.as_deref_mut(), clock) {
+                                t.set_wire_sent(c.now_monotonic_ns());
+                            }
+                        }
+                    }
+                    WsExecEvent::CancelledLocally {
+                        client_id,
+                        trace: ev_trace,
+                    } => {
+                        if ev_trace[0] == token && assigned.is_none() {
+                            return Err(HlWsSubmitError::NotSent(anyhow::anyhow!(
+                                "Hyperliquid order {client_id} evicted locally before write"
+                            )));
+                        }
+                    }
+                    WsExecEvent::PostOutcome {
+                        connection_epoch,
+                        id,
+                        outcome,
+                        trace: ev_trace,
+                        ..
+                    } => {
+                        if ev_trace[0] != token {
+                            continue;
+                        }
+                        if let Some((ep, rid)) = assigned
+                            && id > 0
+                            && (ep != connection_epoch || rid != id)
+                        {
+                            continue;
+                        }
+                        if let (Some(t), Some(c)) = (trace.as_deref_mut(), clock) {
+                            t.set_venue_ack(c.now_monotonic_ns());
+                        }
+                        let payload_json = if id > 0 {
+                            self.payloads
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .remove(&id)
+                        } else {
+                            None
+                        };
+                        return classify_ws_post_outcome(
+                            outcome,
+                            payload_json.as_deref(),
+                            response_type,
+                            expected,
+                            trading,
+                        );
+                    }
+                    WsExecEvent::GracefulRollover { .. }
+                    | WsExecEvent::LatePostOutcome { .. }
+                    | WsExecEvent::UnmatchedProtocolError { .. } => {}
+                },
+            }
+        }
+    }
+
+    pub async fn shutdown(self) {
+        self.transport.shutdown().await;
+    }
+}
+
+fn is_rate_limit_text(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("429")
+        || (low.contains("too many") && low.contains("requests"))
+        || low.contains("rate limit")
+}
+
+fn classify_ws_post_outcome(
+    outcome: PostOutcome,
+    payload_json: Option<&str>,
+    response_type: &'static str,
+    expected: usize,
+    trading: &HyperliquidTrading,
+) -> std::result::Result<Vec<ExecutionStatus>, HlWsSubmitError> {
+    match outcome {
+        PostOutcome::TransmissionFailed { message } => {
+            Err(HlWsSubmitError::NotSent(anyhow::anyhow!(message)))
+        }
+        PostOutcome::RateLimited429 { message, .. } => Err(HlWsSubmitError::Uncertain(
+            anyhow::anyhow!("429 Too Many Requests: {message}"),
+        )),
+        PostOutcome::Confirmed200 { .. } | PostOutcome::Rejected { .. } => {
+            if let Some(body) = payload_json {
+                match trading.parse_execution_response_with_expiry(body, response_type, expected) {
+                    Ok(statuses) => Ok(statuses),
+                    Err(err) => match err.downcast_ref::<SubmissionError>() {
+                        Some(SubmissionError::Rejected(reason)) if !is_rate_limit_text(reason) => {
+                            Err(HlWsSubmitError::DefiniteReject(err))
+                        }
+                        Some(SubmissionError::Rejected(_)) => {
+                            Err(HlWsSubmitError::Uncertain(err.context("rate limit")))
+                        }
+                        _ => Err(HlWsSubmitError::Uncertain(err)),
+                    },
+                }
+            } else {
+                match outcome {
+                    PostOutcome::Rejected { message, .. } if !is_rate_limit_text(&message) => {
+                        Err(HlWsSubmitError::DefiniteReject(anyhow::anyhow!(message)))
+                    }
+                    PostOutcome::Rejected { message, .. } => Err(HlWsSubmitError::Uncertain(
+                        anyhow::anyhow!("rate limit: {message}"),
+                    )),
+                    _ => Err(HlWsSubmitError::Uncertain(anyhow::anyhow!(
+                        "Hyperliquid WS action confirmed without response payload"
+                    ))),
+                }
+            }
+        }
+        PostOutcome::Accepted202 { .. } => Err(HlWsSubmitError::Uncertain(anyhow::anyhow!(
+            "unexpected 202 acknowledgement from Hyperliquid WS"
+        ))),
+        PostOutcome::Uncertain { message, .. } | PostOutcome::OrderNotFound { message, .. } => {
+            Err(HlWsSubmitError::Uncertain(anyhow::anyhow!(message)))
+        }
+    }
+}
+
+/// Submit an `OrderAction` over persistent Hyperliquid WS `post` when connected, falling back
+/// to HTTP `/exchange` strictly on pre-wire `NotSent` failures (never double-sending `Uncertain`).
+pub async fn submit_hl_orders_ws_or_rest<C: Clock>(
+    ws_exec: Option<&Arc<AsyncMutex<HyperliquidWsExecSession>>>,
+    hl_trading: &HyperliquidTrading,
+    action: &OrderAction,
+    mut trace: Option<&mut LatencyTrace>,
+    clock: Option<&C>,
+) -> std::result::Result<(Vec<ExecutionStatus>, &'static str), HlOrderDispatchError> {
+    if let Some(ws_arc) = ws_exec {
+        let mut ws = ws_arc.lock().await;
+        ws.drain_events();
+        if ws.is_connected() {
+            let op = hl_trading
+                .sign_order_ws_op(action, None)
+                .await
+                .map_err(HlOrderDispatchError::PreSubmit)?;
+            if let (Some(t), Some(c)) = (trace.as_deref_mut(), clock) {
+                t.set_signed(c.now_monotonic_ns());
+            }
+            match ws
+                .submit_action(
+                    op,
+                    "order",
+                    action.orders.len(),
+                    hl_trading,
+                    trace.as_deref_mut(),
+                    clock,
+                )
+                .await
+            {
+                Ok(statuses) => {
+                    tracing::info!(orders = action.orders.len(), "hl_ws_post_ok");
+                    return Ok((statuses, "ws"));
+                }
+                Err(HlWsSubmitError::NotSent(reason)) => {
+                    tracing::warn!(
+                        error = %reason,
+                        "HL WS execution did not send order; falling back to REST /exchange"
+                    );
+                }
+                Err(HlWsSubmitError::DefiniteReject(err)) => {
+                    if is_rate_limit_text(&format!("{err:#}")) {
+                        return Err(HlOrderDispatchError::Uncertain(err));
+                    }
+                    return Err(HlOrderDispatchError::PreSubmit(err));
+                }
+                Err(HlWsSubmitError::Uncertain(err)) => {
+                    return Err(HlOrderDispatchError::Uncertain(err));
+                }
+            }
+        } else {
+            tracing::warn!("HL execution WS disconnected; falling back to REST /exchange");
+        }
+    }
+
+    let prepared = hl_trading
+        .prepare_orders(action, None)
+        .await
+        .map_err(HlOrderDispatchError::PreSubmit)?;
+    if let (Some(t), Some(c)) = (trace.as_deref_mut(), clock) {
+        let ns = c.now_monotonic_ns();
+        t.set_signed(ns);
+        t.set_wire_sent(ns);
+    }
+    let statuses = prepared.send().await.map_err(|err| {
+        if is_rate_limit_text(&format!("{err:#}")) {
+            HlOrderDispatchError::Uncertain(err.context("rate limit"))
+        } else {
+            HlOrderDispatchError::Uncertain(err)
+        }
+    })?;
+    if let (Some(t), Some(c)) = (trace, clock) {
+        t.set_venue_ack(c.now_monotonic_ns());
+    }
+    let transport = if ws_exec.is_some() {
+        "rest_fallback"
+    } else {
+        "rest"
+    };
+    Ok((statuses, transport))
+}
+
+/// Submit a `CancelByCloidAction` over Hyperliquid WS `post` when connected, falling back to
+/// HTTP `/exchange` strictly on pre-wire `NotSent` failures.
+pub async fn cancel_hl_by_cloid_ws_or_rest(
+    ws_exec: Option<&Arc<AsyncMutex<HyperliquidWsExecSession>>>,
+    hl_trading: &HyperliquidTrading,
+    action: &CancelByCloidAction,
+) -> Result<Vec<ExecutionStatus>> {
+    if let Some(ws_arc) = ws_exec {
+        let mut ws = ws_arc.lock().await;
+        ws.drain_events();
+        if ws.is_connected() {
+            let op = hl_trading.sign_cancel_by_cloid_ws_op(action).await?;
+            match ws
+                .submit_action(
+                    op,
+                    "cancelByCloid",
+                    action.cancels.len(),
+                    hl_trading,
+                    None,
+                    None::<&aleph_domain::SystemClock>,
+                )
+                .await
+            {
+                Ok(statuses) => return Ok(statuses),
+                Err(HlWsSubmitError::NotSent(reason)) => {
+                    tracing::warn!(
+                        error = %reason,
+                        "HL WS cancelByCloid unsent; falling back to REST /exchange"
+                    );
+                }
+                Err(HlWsSubmitError::DefiniteReject(err) | HlWsSubmitError::Uncertain(err)) => {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    hl_trading.cancel_by_cloid(action).await
+}

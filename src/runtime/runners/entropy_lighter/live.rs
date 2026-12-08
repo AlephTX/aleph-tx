@@ -203,12 +203,16 @@ pub async fn run_canary_live(
     };
 
     if cfg.ws_first_execution {
-        let ws_ready = exec_ctx
+        let (ws_ready, hl_exec_ws_ready) = exec_ctx
             .handles
             .ws
-            .wait_for_lighter_ws_ready(Duration::from_secs(5), clock)
+            .wait_for_initial_ws_ready(Duration::from_secs(5), clock)
             .await;
-        tracing::info!(ws_ready, "initial Lighter WS readiness check complete");
+        tracing::info!(
+            ws_ready,
+            hl_exec_ws_ready,
+            "initial WS readiness checks complete"
+        );
     }
 
     let mut consecutive_refresh_errors: u32 = 0;

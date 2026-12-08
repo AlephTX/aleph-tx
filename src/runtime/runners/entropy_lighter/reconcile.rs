@@ -663,7 +663,12 @@ pub(crate) async fn handle_entropy_statuses(
                     .map_err(|e| hl_err(e, Some(order_id)))?,
             ])
             .map_err(|e| hl_err(e, Some(order_id)))?;
-            let cancel_res = ctx.handles.hl_trading.cancel_by_cloid(&cancel).await;
+            let cancel_res = crate::exchanges::hyperliquid::cancel_hl_by_cloid_ws_or_rest(
+                ctx.handles.ws.hl_exec_ws.as_ref(),
+                &ctx.handles.hl_trading,
+                &cancel,
+            )
+            .await;
             let (filled, verified_hl_ms) = reconcile_hl_resting_cancel_with_watermark(
                 ctx.handles,
                 &identity,

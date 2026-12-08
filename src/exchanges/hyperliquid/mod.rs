@@ -10,12 +10,13 @@ mod model;
 pub mod private_ws;
 mod signing;
 pub mod ws_codec;
+pub mod ws_exec;
 
 pub use client::{
     AccountState, AssetPosition, HyperliquidInfo, HyperliquidTrading, LocatedOrder, MarginSummary,
-    OpenOrder, OrderLookup, Position, SharedNoncePool, SpotBalance, SpotClearinghouseState,
-    UserFill, aggregate_multi_dex_equity, aggregate_multi_dex_equity_with_unified_spot,
-    aggregate_multi_dex_margin_used,
+    OpenOrder, OrderLookup, Position, PreparedWsOp, SharedNoncePool, SpotBalance,
+    SpotClearinghouseState, UserFill, aggregate_multi_dex_equity,
+    aggregate_multi_dex_equity_with_unified_spot, aggregate_multi_dex_margin_used,
 };
 pub use model::*;
 pub use private_ws::{
@@ -29,6 +30,12 @@ pub use ws_codec::{
     HyperliquidSignedAction, HyperliquidWsCodec, HyperliquidWsOp, ModifyAction,
     classify_ws_response, hyperliquid_ws_url,
 };
+pub use ws_exec::{
+    HlOrderDispatchError, HlWsSubmitError, HyperliquidWsExecSession, cancel_hl_by_cloid_ws_or_rest,
+    submit_hl_orders_ws_or_rest,
+};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod ws_exec_tests;

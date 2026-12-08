@@ -11,7 +11,10 @@ use super::venues::LiveHandles;
 use crate::exchange::{
     OrderParams as LighterOrderParams, OrderType as LighterOrderType, Side as LighterSide,
 };
-use crate::exchanges::hyperliquid::{OrderAction, OrderWire, PerpOrder, TimeInForce as HlTif};
+use crate::exchanges::hyperliquid::{
+    HlOrderDispatchError, OrderAction, OrderWire, PerpOrder, TimeInForce as HlTif,
+    submit_hl_orders_ws_or_rest,
+};
 use crate::exchanges::lighter::trading::LighterTrading;
 use crate::exchanges::lighter::trading::pre_send::PlaceOrderPreSendError;
 use crate::execution::journal::{ExecutionJournal, ExecutionJournalRecord};
@@ -578,43 +581,45 @@ async fn execute_entropy_leg(
     trace: &mut LatencyTrace,
     monitor: Option<PassiveEntryMonitor<'_>>,
 ) -> std::result::Result<(Decimal, Decimal, Option<String>, String), LegDispatchError> {
-    let prepared = async {
-        let wire = OrderWire::new(
-            ctx.handles.hl_market.asset_id,
-            &ctx.handles.hl_market.asset,
-            &order,
-        )?;
-        let action = OrderAction::new(vec![wire])?;
-        ctx.handles.hl_trading.prepare_orders(&action, None).await
-    }
-    .await
-    .map_err(LegDispatchError::PreSubmit)?;
+    let mkt = &ctx.handles.hl_market;
+    let wire =
+        OrderWire::new(mkt.asset_id, &mkt.asset, &order).map_err(LegDispatchError::PreSubmit)?;
+    let action = OrderAction::new(vec![wire]).map_err(LegDispatchError::PreSubmit)?;
     let before_pos = ctx.engine.inv_entropy();
-    trace.set_signed(ctx.clock.now_monotonic_ns());
-    trace.set_wire_sent(ctx.clock.now_monotonic_ns());
-    let statuses = match prepared.send().await {
-        Ok(statuses) => {
-            trace.set_venue_ack(ctx.clock.now_monotonic_ns());
-            statuses
-        }
+    let (statuses, _hl_transport) = match submit_hl_orders_ws_or_rest(
+        ctx.handles.ws.hl_exec_ws.as_ref(),
+        &ctx.handles.hl_trading,
+        &action,
+        Some(trace),
+        Some(ctx.clock),
+    )
+    .await
+    {
+        Ok(res) => res,
         Err(err) => {
-            if looks_like_rate_limit_error(&format!("{err:#}")) {
+            let inner = match &err {
+                HlOrderDispatchError::PreSubmit(e) | HlOrderDispatchError::Uncertain(e) => e,
+            };
+            if looks_like_rate_limit_error(&format!("{inner:#}")) {
                 let _ = ctx.engine.budget_mut().record_rate_limit(
                     SequentialLeg::Entropy,
                     order_req.now_ms,
                     None,
                 );
             }
-            return Err(LegDispatchError::Uncertain {
-                err,
-                meta: Box::new(tracked_meta(
-                    order_req,
-                    order.size,
-                    order.limit_price,
-                    before_pos,
-                    None,
-                    None,
-                )),
+            return Err(match err {
+                HlOrderDispatchError::PreSubmit(e) => LegDispatchError::PreSubmit(e),
+                HlOrderDispatchError::Uncertain(e) => LegDispatchError::Uncertain {
+                    err: e,
+                    meta: Box::new(tracked_meta(
+                        order_req,
+                        order.size,
+                        order.limit_price,
+                        before_pos,
+                        None,
+                        None,
+                    )),
+                },
             });
         }
     };

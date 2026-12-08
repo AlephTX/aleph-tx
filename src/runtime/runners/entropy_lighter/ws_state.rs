@@ -9,7 +9,7 @@ use crate::exchange::{
     BatchAction, OrderParams as LighterOrderParams, OrderResult as LighterOrderResult,
 };
 use crate::exchanges::hyperliquid::{
-    LocatedOrder, Network as HlNetwork, UserFill,
+    HyperliquidWsExecSession, LocatedOrder, Network as HlNetwork, UserFill,
     private_ws::{HyperliquidPrivateWs, HyperliquidPrivateWsConfig, HyperliquidPrivateWsEvent},
 };
 use crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker;
@@ -263,6 +263,7 @@ impl SharedHlPrivateWs {
 pub(crate) struct EntropyLighterWsBundle {
     pub(crate) waf_breaker: Arc<RestWafCircuitBreaker>,
     pub(crate) hl_ws: Option<SharedHlPrivateWs>,
+    pub(crate) hl_exec_ws: Option<Arc<AsyncMutex<HyperliquidWsExecSession>>>,
     pub(crate) lighter_ws: Option<Arc<AsyncMutex<LighterWsSession>>>,
 }
 
@@ -276,6 +277,7 @@ impl EntropyLighterWsBundle {
         Self {
             waf_breaker,
             hl_ws: None,
+            hl_exec_ws: None,
             lighter_ws: None,
         }
     }
@@ -293,6 +295,7 @@ impl EntropyLighterWsBundle {
             return Ok(Self::disabled_with_breaker(waf_breaker));
         }
         let hl_ws = SharedHlPrivateWs::spawn(hl_net, hl_account, &cfg.hl_dex, &cfg.hl_coin)?;
+        let hl_exec_ws = HyperliquidWsExecSession::spawn(hl_net)?;
         let lighter_ws = LighterWsSession::spawn(
             lighter_domain,
             None,
@@ -304,6 +307,7 @@ impl EntropyLighterWsBundle {
         Ok(Self {
             waf_breaker,
             hl_ws: Some(hl_ws),
+            hl_exec_ws: Some(Arc::new(AsyncMutex::new(hl_exec_ws))),
             lighter_ws: Some(Arc::new(AsyncMutex::new(lighter_ws))),
         })
     }
@@ -554,6 +558,20 @@ impl EntropyLighterWsBundle {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    pub(crate) async fn wait_for_initial_ws_ready(
+        &self,
+        timeout: Duration,
+        clock: &SystemClock,
+    ) -> (bool, bool) {
+        let hl_fut = async {
+            match self.hl_exec_ws {
+                Some(ref ws_arc) => ws_arc.lock().await.wait_connected(timeout).await,
+                None => false,
+            }
+        };
+        tokio::join!(self.wait_for_lighter_ws_ready(timeout, clock), hl_fut)
     }
 
     pub(crate) async fn lighter_open_orders_ws_or_rest(
