@@ -413,14 +413,30 @@ impl LighterTrading {
             .sync_lane_nonce_from_ws_or_rest(lane_kind, ws.as_deref_mut(), now_ms)
             .await
             .map_err(PlaceOrderPreSendError::PreSubmit)?;
+        let ws_ready_for_send = ws
+            .as_deref()
+            .is_some_and(|w| w.has_exec_transport() && (w.is_ws_ready() || params.reduce_only));
+        if !ws_ready_for_send && let Some(ws_ref) = ws.as_deref() {
+            ws_ref
+                .waf_breaker()
+                .ensure_rest_allowed()
+                .map_err(PlaceOrderPreSendError::PreSubmit)?;
+        }
 
         let (tx_type, tx_info, tx_hash, client_order_index) = self
             .sign_order_with_nonce_on_lane(lane, &params, nonce)
             .await
             .map_err(PlaceOrderPreSendError::PreSubmit)?;
+        let release_unconsumed_nonce = || {
+            let _ = lane
+                .lock_watchdog()
+                .map(|mut wd| wd.release_definitively_unconsumed(nonce));
+        };
 
-        self.ensure_can_place(&params, None)
-            .map_err(PlaceOrderPreSendError::PreSubmit)?;
+        if let Err(err) = self.ensure_can_place(&params, None) {
+            release_unconsumed_nonce();
+            return Err(PlaceOrderPreSendError::PreSubmit(err));
+        }
 
         let identity = SignedOrderIdentity {
             client_order_index,
@@ -430,7 +446,10 @@ impl LighterTrading {
             normalized_size_dec: quantized_dec(params.size, self.size_multiplier),
             normalized_price_dec: quantized_dec(params.price, self.price_multiplier),
         };
-        on_signed(&identity).map_err(PlaceOrderPreSendError::PreSubmit)?;
+        if let Err(err) = on_signed(&identity) {
+            release_unconsumed_nonce();
+            return Err(PlaceOrderPreSendError::PreSubmit(err));
+        }
 
         let tracker_side = match params.side {
             crate::exchange::Side::Buy => crate::order_tracker::OrderSide::Buy,
@@ -444,6 +463,7 @@ impl LighterTrading {
                 params.size,
                 params.reduce_only,
             ) {
+                release_unconsumed_nonce();
                 return Err(PlaceOrderPreSendError::PreSubmit(anyhow::anyhow!(
                     "Tracker refused order reservation"
                 )));
@@ -459,15 +479,13 @@ impl LighterTrading {
                 })
             {
                 tracker.mark_failed(client_order_index);
+                release_unconsumed_nonce();
                 return Err(PlaceOrderPreSendError::PreSubmit(err));
             }
             tracker.mark_submission_uncertain(client_order_index);
         }
 
         let mut guard = SubmissionGuard::new(self.order_tracker.as_deref());
-        let ws_ready_for_send = ws
-            .as_deref()
-            .is_some_and(|w| w.has_exec_transport() && (w.is_ws_ready() || params.reduce_only));
         if ws_ready_for_send && let Some(ws_session) = ws.as_deref_mut() {
             *lane.nonce_init.lock().await = false;
             match ws_session
@@ -549,6 +567,7 @@ impl LighterTrading {
             && let Err(err) = ws_ref.waf_breaker().ensure_rest_allowed()
         {
             guard.disarm();
+            release_unconsumed_nonce();
             if let Some(ref tracker) = self.order_tracker {
                 tracker.mark_failed(client_order_index);
             }
@@ -596,17 +615,31 @@ impl LighterTrading {
         let nonce = self
             .sync_lane_nonce_from_ws_or_rest(LighterLaneKind::Cancel, ws.as_deref_mut(), now_ms)
             .await?;
+        let will_use_ws = ws
+            .as_deref()
+            .is_some_and(LighterWsSession::has_exec_transport);
+        if !will_use_ws && let Some(ws_ref) = ws.as_deref() {
+            ws_ref.waf_breaker().ensure_rest_allowed()?;
+        }
+        let release_unconsumed_nonce = || {
+            let _ = lane
+                .lock_watchdog()
+                .map(|mut wd| wd.release_definitively_unconsumed(nonce));
+        };
         let digest = cancel_order_intent_digest(lane.api_key_index, self.market_id, order_index);
         lane.guard_before_sign(nonce, digest)?;
-        let signed = lane
+        let signed = match lane
             .signer
             .sign_cancel_order(self.market_id, order_index, nonce)
-            .map_err(|e| anyhow::anyhow!("Sign cancel failed: {e}"))?;
-
-        if let Some(ws_session) = ws.as_deref_mut()
-            && ws_session.has_exec_transport()
-            && ws_session.is_ws_ready()
         {
+            Ok(s) => s,
+            Err(e) => {
+                release_unconsumed_nonce();
+                return Err(anyhow::anyhow!("Sign cancel failed: {e}"));
+            }
+        };
+
+        if will_use_ws && let Some(ws_session) = ws.as_deref_mut() {
             *lane.nonce_init.lock().await = false;
             match ws_session
                 .submit_single_tx(
@@ -618,34 +651,42 @@ impl LighterTrading {
                     None,
                     now_ms,
                 )
-                .await?
+                .await
             {
-                LighterWsTxOutcome::Confirmed { .. } => {
+                Ok(LighterWsTxOutcome::Confirmed { .. }) => {
                     lane.increment_nonce();
                     lane.lock_watchdog()?.mark_committed(nonce)?;
                     *lane.nonce_init.lock().await = true;
                     return Ok(());
                 }
-                LighterWsTxOutcome::DefinitiveRejectedUnconsumed { message } => {
-                    lane.lock_watchdog()?.release_definitively_unconsumed(nonce);
+                Ok(LighterWsTxOutcome::DefinitiveRejectedUnconsumed { message }) => {
+                    release_unconsumed_nonce();
                     if !is_invalid_nonce_ws_msg(&message) {
                         *lane.nonce_init.lock().await = true;
                     }
                     bail!("Lighter WS cancel rejected: {message}");
                 }
-                LighterWsTxOutcome::RateLimited { message, .. } => {
-                    lane.lock_watchdog()?.release_definitively_unconsumed(nonce);
+                Ok(LighterWsTxOutcome::RateLimited { message, .. }) => {
+                    release_unconsumed_nonce();
                     *lane.nonce_init.lock().await = true;
                     bail!("Lighter WS cancel rate limited: {message}");
                 }
-                LighterWsTxOutcome::Ambiguous { reason } => {
+                Ok(LighterWsTxOutcome::Ambiguous { reason }) => {
                     return Err(crate::error::TradingError::SubmissionUncertain(reason).into());
+                }
+                Err(err) => {
+                    release_unconsumed_nonce();
+                    *lane.nonce_init.lock().await = true;
+                    return Err(err);
                 }
             }
         }
 
-        if let Some(ws_ref) = ws.as_deref() {
-            ws_ref.waf_breaker().ensure_rest_allowed()?;
+        if let Some(ws_ref) = ws.as_deref()
+            && let Err(err) = ws_ref.waf_breaker().ensure_rest_allowed()
+        {
+            release_unconsumed_nonce();
+            return Err(err);
         }
         match lane
             .send_tx_with_nonce(

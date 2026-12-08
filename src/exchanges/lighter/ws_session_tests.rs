@@ -730,3 +730,42 @@ async fn empty_reconnect_orders_snapshot_clears_stale_active_orders_while_preser
     assert!(!s2.entry_blocked);
     assert!(session.active_orders_detail().is_empty());
 }
+
+#[tokio::test]
+async fn orders_by_coi_cache_is_bounded_fifo() {
+    let (_exec_ws, exec_rx) = WsExecutionTransport::<LighterWsOp>::spawn(
+        WsExecutionConfig::new("ws://127.0.0.1:9"),
+        LighterWsCodec::new(),
+    )
+    .unwrap();
+    let (priv_tx, priv_rx) = mpsc::channel(8);
+    let mut session = LighterWsSession::from_parts(
+        LighterDomain::CoreMainnet,
+        42,
+        110,
+        None,
+        priv_rx,
+        None,
+        exec_rx,
+        RestWafCircuitBreaker::new(),
+    );
+    let orders: Vec<LighterWsOrder> = (1_i64..=8_220_i64)
+        .map(|idx| make_ws_order(idx, idx, 110, "filled", Some(idx), Some(4)))
+        .collect();
+    priv_tx
+        .send(LighterPrivateWsEvent::Orders {
+            domain: LighterDomain::CoreMainnet,
+            channel: "account_all_orders/42".to_owned(),
+            is_snapshot: false,
+            orders,
+            transaction_time: Some(2_000),
+        })
+        .await
+        .unwrap();
+    let _ = session.drain_events(2_000);
+    assert_eq!(session.cached_coi_orders_len(), 8_192);
+    assert!(session.terminal_historical_order(1).is_none());
+    assert!(session.terminal_historical_order(28).is_none());
+    assert!(session.terminal_historical_order(29).is_some());
+    assert!(session.terminal_historical_order(8_220).is_some());
+}

@@ -12,7 +12,6 @@ use super::{
     FlattenOutcome, ShmBookFeed, build_http_client, can_write_clean_shutdown, load_config,
     read_env_map,
 };
-use crate::exchange::BatchAction;
 use crate::exchanges::hyperliquid::{
     CancelAction, CancelByCloidAction, CancelByCloidWire, CancelWire, HyperliquidInfo,
     HyperliquidSigner, HyperliquidTrading, OrderAction, OrderWire, PerpMarket as HlPerpMarket,
@@ -103,19 +102,26 @@ pub(crate) async fn cancel_owned_venue_orders(ctx: &LiveExecCtx<'_>) -> usize {
             .filter_map(|res| res.meta.lighter_coi),
         ctx.handles.lighter_tracker.locally_tracked_recovery_cois(),
     );
-    match ctx.lighter_trading.get_active_orders().await {
+    let now_ms = ctx.clock.now_unix_ms();
+    match ctx
+        .handles
+        .ws
+        .lighter_open_orders_ws_or_rest(ctx.lighter_trading, now_ms)
+        .await
+    {
         Ok(orders) => {
             let owned: Vec<_> = orders
                 .into_iter()
                 .filter(|o| o.client_order_index > 0 && owned_cois.contains(&o.client_order_index))
-                .map(|o| o.order_index)
                 .collect();
-            for chunk in owned.chunks(50) {
-                let actions = chunk.iter().copied().map(BatchAction::Cancel).collect();
-                if let Err(err) = ctx.lighter_trading.execute_batch(actions).await {
-                    tracing::error!(error = %err, "failed to cancel owned Lighter orders");
-                    cancel_errors += 1;
-                }
+            if let Err(err) = ctx
+                .handles
+                .ws
+                .cancel_lighter_orders_ws_or_rest(ctx.lighter_trading, &owned, now_ms)
+                .await
+            {
+                tracing::error!(error = %err, "failed to cancel owned Lighter orders");
+                cancel_errors += 1;
             }
         }
         Err(err) => {
@@ -203,7 +209,9 @@ pub(crate) async fn verify_and_settle_shutdown_venues(
         ctx.handles
             .hl_info
             .open_orders_for_dex(&ctx.handles.hl_account, &cfg.hl_dex),
-        ctx.lighter_trading.get_active_orders(),
+        ctx.handles
+            .ws
+            .lighter_open_orders_ws_or_rest(ctx.lighter_trading, now_ms),
     );
 
     let owned_hl_open = hl_open_res.as_ref().map(|orders| {
@@ -257,8 +265,9 @@ pub(crate) async fn verify_and_settle_shutdown_venues(
     } else {
         let cois: Vec<i64> = lt_cois.into_iter().collect();
         match ctx
-            .lighter_trading
-            .account_orders_by_client_ids(&cois)
+            .handles
+            .ws
+            .lighter_historical_orders_ws_or_rest(ctx.lighter_trading, &cois, now_ms)
             .await
         {
             Ok(records) => Some(records),
@@ -273,7 +282,9 @@ pub(crate) async fn verify_and_settle_shutdown_venues(
         ctx.handles
             .hl_info
             .account_state_for_dex(&ctx.handles.hl_account, &cfg.hl_dex),
-        ctx.lighter_trading.position_evidence(),
+        ctx.handles
+            .ws
+            .lighter_position_ws_or_rest(ctx.lighter_trading, now_ms),
     );
     if !ctx.active_reservations.is_empty() {
         let pos_audit = ctx.engine.position_audit();

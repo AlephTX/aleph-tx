@@ -29,18 +29,60 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use tokio::task::JoinHandle;
 
 const MAX_HL_SEEN_TIDS: usize = 8_192;
+const MAX_HL_CACHED_ORDERS: usize = 4_096;
+const POST_CANCEL_WS_WAIT: Duration = Duration::from_millis(1_500);
+
+struct BoundedCache<K, V> {
+    map: HashMap<K, V>,
+    fifo: VecDeque<K>,
+}
+
+impl<K, V> Default for BoundedCache<K, V> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            fifo: VecDeque::new(),
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V> BoundedCache<K, V> {
+    fn reserve_key(&mut self, max_len: usize, key: &K) {
+        if !self.map.contains_key(key) {
+            while self.map.len() >= max_len {
+                let Some(oldest) = self.fifo.pop_front() else {
+                    break;
+                };
+                self.map.remove(&oldest);
+            }
+            self.fifo.push_back(key.clone());
+        }
+    }
+
+    fn insert(&mut self, max_len: usize, key: K, val: V) {
+        self.reserve_key(max_len, &key);
+        self.map.insert(key, val);
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V> BoundedCache<K, Vec<V>> {
+    fn push(&mut self, max_len: usize, key: K, val: V) {
+        self.reserve_key(max_len, &key);
+        self.map.entry(key).or_default().push(val);
+    }
+}
 
 #[derive(Default)]
 struct HlWsCache {
     ready: bool,
     connection_epoch: u64,
     stream_lost_count: u64,
-    orders_by_cloid: HashMap<String, LocatedOrder>,
-    orders_by_oid: HashMap<u64, LocatedOrder>,
+    orders_by_cloid: BoundedCache<String, LocatedOrder>,
+    orders_by_oid: BoundedCache<u64, LocatedOrder>,
     seen_tids: HashSet<u64>,
     seen_tid_order: VecDeque<u64>,
-    fills_by_cloid: HashMap<String, Vec<UserFill>>,
-    fills_by_oid: HashMap<u64, Vec<UserFill>>,
+    fills_by_cloid: BoundedCache<String, Vec<UserFill>>,
+    fills_by_oid: BoundedCache<u64, Vec<UserFill>>,
 }
 
 struct HlWsTaskGuard {
@@ -126,17 +168,19 @@ impl SharedHlPrivateWs {
                                 continue;
                             }
                             if let Some(ref cloid) = loc.order.cloid {
-                                g.orders_by_cloid.insert(cloid.clone(), loc.clone());
+                                g.orders_by_cloid.insert(
+                                    MAX_HL_CACHED_ORDERS,
+                                    cloid.clone(),
+                                    loc.clone(),
+                                );
                             }
-                            g.orders_by_oid.insert(loc.order.oid, loc);
+                            let oid_key = loc.order.oid;
+                            g.orders_by_oid.insert(MAX_HL_CACHED_ORDERS, oid_key, loc);
                         }
                     }
                     HyperliquidPrivateWsEvent::UserFills { fills, .. } => {
                         for f in fills {
-                            if !f.coin.eq_ignore_ascii_case(&coin) {
-                                continue;
-                            }
-                            if !g.seen_tids.insert(f.tid) {
+                            if !f.coin.eq_ignore_ascii_case(&coin) || !g.seen_tids.insert(f.tid) {
                                 continue;
                             }
                             if g.seen_tid_order.len() == MAX_HL_SEEN_TIDS
@@ -146,12 +190,14 @@ impl SharedHlPrivateWs {
                             }
                             g.seen_tid_order.push_back(f.tid);
                             if let Some(ref cloid) = f.cloid {
-                                g.fills_by_cloid
-                                    .entry(cloid.clone())
-                                    .or_default()
-                                    .push(f.clone());
+                                g.fills_by_cloid.push(
+                                    MAX_HL_CACHED_ORDERS,
+                                    cloid.clone(),
+                                    f.clone(),
+                                );
                             }
-                            g.fills_by_oid.entry(f.oid).or_default().push(f);
+                            let f_oid = f.oid;
+                            g.fills_by_oid.push(MAX_HL_CACHED_ORDERS, f_oid, f);
                         }
                     }
                 }
@@ -180,19 +226,31 @@ impl SharedHlPrivateWs {
     pub(crate) fn lookup_order(&self, cloid: &str, oid: u64) -> Option<LocatedOrder> {
         let g = self.cache.lock();
         g.orders_by_cloid
+            .map
             .get(cloid)
-            .or_else(|| g.orders_by_oid.get(&oid))
+            .or_else(|| g.orders_by_oid.map.get(&oid))
             .cloned()
     }
 
     #[cfg(test)]
     pub(crate) fn fills_for(&self, cloid: &str, oid: u64) -> Vec<UserFill> {
         let g = self.cache.lock();
-        let by_cloid = g.fills_by_cloid.get(cloid).cloned().unwrap_or_default();
+        let by_cloid = g.fills_by_cloid.map.get(cloid).cloned().unwrap_or_default();
         if !by_cloid.is_empty() {
             return by_cloid;
         }
-        g.fills_by_oid.get(&oid).cloned().unwrap_or_default()
+        g.fills_by_oid.map.get(&oid).cloned().unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cache_counts(&self) -> (usize, usize, usize, usize) {
+        let g = self.cache.lock();
+        (
+            g.orders_by_cloid.map.len(),
+            g.orders_by_oid.map.len(),
+            g.fills_by_cloid.map.len(),
+            g.fills_by_oid.map.len(),
+        )
     }
 
     pub(crate) fn stream_lost_count(&self) -> u64 {
@@ -321,6 +379,62 @@ impl EntropyLighterWsBundle {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn poll_ws_terminal_confirmation(
+        ws_arc: &Arc<AsyncMutex<LighterWsSession>>,
+        client_order_index: i64,
+        is_buy: bool,
+        before_pos: Decimal,
+        order_qty: Decimal,
+        budget: Duration,
+        clock: &SystemClock,
+    ) -> Result<(Option<LighterTerminalConfirmation>, Option<i64>)> {
+        let wait_started = Instant::now();
+        let mut pending_oid: Option<i64> = None;
+
+        loop {
+            let now_ms = clock.now_unix_ms();
+            let mut ws = ws_arc.lock().await;
+            let _ = ws.drain_events(now_ms);
+            if ws.is_ws_ready() {
+                let active = ws.active_orders_detail();
+                if let Some(ord) = active
+                    .iter()
+                    .find(|o| o.client_order_index == client_order_index)
+                {
+                    pending_oid = Some(ord.order_index);
+                } else {
+                    pending_oid = None;
+                    if let Some(ev) = ws.position_evidence() {
+                        let hist: Vec<_> = ws
+                            .terminal_historical_order(client_order_index)
+                            .into_iter()
+                            .collect();
+                        if let Some(confirmed) = verify_lighter_order_terminal_detail(
+                            client_order_index,
+                            is_buy,
+                            before_pos,
+                            order_qty,
+                            &active,
+                            &hist,
+                            &ev,
+                        )? {
+                            return Ok((Some(confirmed), None));
+                        }
+                    }
+                }
+            }
+            drop(ws);
+
+            let elapsed = wait_started.elapsed();
+            if elapsed >= budget {
+                return Ok((None, pending_oid));
+            }
+            let step = (budget - elapsed).min(Duration::from_millis(25));
+            tokio::time::sleep(step).await;
+        }
+    }
+
     /// Reconcile a submitted Lighter order via WS state first, falling back to
     /// WAF-guarded REST only when WS is unready or misses terminal fill/position.
     #[allow(clippy::too_many_arguments)]
@@ -336,68 +450,52 @@ impl EntropyLighterWsBundle {
         clock: &SystemClock,
     ) -> Result<LighterTerminalConfirmation> {
         if let Some(ref ws_arc) = self.lighter_ws {
-            let wait_started = Instant::now();
             let ws_probe_budget = passive_budget.unwrap_or(Duration::from_millis(1_500));
-            let mut pending_oid: Option<i64> = None;
-
-            loop {
-                let now_ms = clock.now_unix_ms();
-                let mut ws = ws_arc.lock().await;
-                let _ = ws.drain_events(now_ms);
-                if ws.is_ws_ready() {
-                    let active = ws.active_orders_detail();
-                    if let Some(ord) = active
-                        .iter()
-                        .find(|o| o.client_order_index == client_order_index)
-                    {
-                        pending_oid = Some(ord.order_index);
-                    } else {
-                        pending_oid = None;
-                        if let Some(ev) = ws.position_evidence() {
-                            let hist: Vec<_> = ws
-                                .terminal_historical_order(client_order_index)
-                                .into_iter()
-                                .collect();
-                            if let Some(confirmed) = verify_lighter_order_terminal_detail(
-                                client_order_index,
-                                is_buy,
-                                before_pos,
-                                order_qty,
-                                &active,
-                                &hist,
-                                &ev,
-                            )? {
-                                return Ok(confirmed);
-                            }
-                        }
-                    }
-                }
-                drop(ws);
-
-                let elapsed = wait_started.elapsed();
-                if elapsed >= ws_probe_budget {
-                    break;
-                }
-                let step = (ws_probe_budget - elapsed).min(Duration::from_millis(25));
-                tokio::time::sleep(step).await;
+            let (confirmed, pending_oid) = Self::poll_ws_terminal_confirmation(
+                ws_arc,
+                client_order_index,
+                is_buy,
+                before_pos,
+                order_qty,
+                ws_probe_budget,
+                clock,
+            )
+            .await?;
+            if let Some(conf) = confirmed {
+                return Ok(conf);
             }
 
             if passive_budget.is_some()
                 && let Some(oid) = pending_oid
             {
-                let mut ws = ws_arc.lock().await;
-                if let Err(err) = lt
-                    .cancel_order_ws_preferred(oid, Some(&mut *ws), clock.now_unix_ms())
-                    .await
                 {
-                    self.waf_breaker.observe_error(&err, clock.now_unix_ms());
-                    tracing::warn!(
-                        error = %err,
-                        client_id,
-                        client_order_index,
-                        order_index = oid,
-                        "WS passive cancel returned error; proceeding to terminal verification"
-                    );
+                    let mut ws = ws_arc.lock().await;
+                    if let Err(err) = lt
+                        .cancel_order_ws_preferred(oid, Some(&mut *ws), clock.now_unix_ms())
+                        .await
+                    {
+                        self.waf_breaker.observe_error(&err, clock.now_unix_ms());
+                        tracing::warn!(
+                            error = %err,
+                            client_id,
+                            client_order_index,
+                            order_index = oid,
+                            "WS passive cancel returned error; proceeding to terminal verification"
+                        );
+                    }
+                }
+                let (post_cancel_conf, _) = Self::poll_ws_terminal_confirmation(
+                    ws_arc,
+                    client_order_index,
+                    is_buy,
+                    before_pos,
+                    order_qty,
+                    POST_CANCEL_WS_WAIT,
+                    clock,
+                )
+                .await?;
+                if let Some(conf) = post_cancel_conf {
+                    return Ok(conf);
                 }
             }
 
@@ -475,6 +573,33 @@ impl EntropyLighterWsBundle {
         })
     }
 
+    pub(crate) async fn lighter_historical_orders_ws_or_rest(
+        &self,
+        lt: &LighterTrading,
+        cois: &[i64],
+        now_ms: u64,
+    ) -> Result<Vec<crate::exchanges::lighter::trading::recovery::HistoricalOrder>> {
+        if cois.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(ref ws_arc) = self.lighter_ws {
+            let mut ws = ws_arc.lock().await;
+            let _ = ws.drain_events(now_ms);
+            if ws.is_ws_ready() {
+                return Ok(cois
+                    .iter()
+                    .filter_map(|&coi| ws.terminal_historical_order(coi))
+                    .collect());
+            }
+        }
+        self.waf_breaker.ensure_rest_allowed()?;
+        lt.account_orders_by_client_ids(cois)
+            .await
+            .inspect_err(|err| {
+                let _ = self.waf_breaker.observe_error(err, now_ms);
+            })
+    }
+
     pub(crate) async fn cancel_lighter_orders_ws_or_rest(
         &self,
         lt: &LighterTrading,
@@ -487,12 +612,18 @@ impl EntropyLighterWsBundle {
         if let Some(ref ws_arc) = self.lighter_ws {
             let mut ws = ws_arc.lock().await;
             let _ = ws.drain_events(now_ms);
-            if ws.is_ws_ready() && ws.has_exec_transport() {
+            if ws.has_exec_transport() {
+                let mut first_err: Option<anyhow::Error> = None;
                 for o in open {
-                    lt.cancel_order_ws_preferred(o.order_index, Some(&mut *ws), now_ms)
-                        .await?;
+                    if let Err(err) = lt
+                        .cancel_order_ws_preferred(o.order_index, Some(&mut *ws), now_ms)
+                        .await
+                        && first_err.is_none()
+                    {
+                        first_err = Some(err);
+                    }
                 }
-                return Ok(());
+                return first_err.map_or(Ok(()), Err);
             }
         }
         self.waf_breaker.ensure_rest_allowed()?;
@@ -500,12 +631,16 @@ impl EntropyLighterWsBundle {
             .iter()
             .map(|o| BatchAction::Cancel(o.order_index))
             .collect();
+        let mut first_err: Option<anyhow::Error> = None;
         for chunk in actions.chunks(50) {
-            let _ = lt.execute_batch(chunk.to_vec()).await.inspect_err(|err| {
+            if let Err(err) = lt.execute_batch(chunk.to_vec()).await.inspect_err(|err| {
                 let _ = self.waf_breaker.observe_error(err, now_ms);
-            })?;
+            }) && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
         }
-        Ok(())
+        first_err.map_or(Ok(()), Err)
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 const MAX_SEEN_TRADE_IDS: usize = 8_192;
+const MAX_CACHED_COI_ORDERS: usize = 8_192;
 const DEFAULT_WS_SUBMIT_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub use super::rest_guard::{LighterMarketPrecision, RestWafCircuitBreaker, WafBreakerTrip};
@@ -152,6 +153,7 @@ pub struct LighterWsSession {
     entry_blocked: bool,
     active_orders: BTreeMap<i64, LighterWsOrder>,
     orders_by_coi: BTreeMap<i64, (LighterWsOrder, Option<u64>)>,
+    orders_by_coi_order: VecDeque<i64>,
     seen_trade_ids: HashSet<i64>,
     seen_trade_order: VecDeque<i64>,
     position: Option<PositionEvidence>,
@@ -219,6 +221,7 @@ impl LighterWsSession {
             entry_blocked: true,
             active_orders: BTreeMap::new(),
             orders_by_coi: BTreeMap::new(),
+            orders_by_coi_order: VecDeque::with_capacity(MAX_CACHED_COI_ORDERS),
             seen_trade_ids: HashSet::new(),
             seen_trade_order: VecDeque::with_capacity(MAX_SEEN_TRADE_IDS),
             position: None,
@@ -337,6 +340,23 @@ impl LighterWsSession {
             is_terminal_ws_status(&o.status)
                 .then(|| ws_order_to_historical(o, self.account_index, *tx_time))
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_coi_orders_len(&self) -> usize {
+        self.orders_by_coi.len()
+    }
+
+    fn insert_coi_order(&mut self, coi: i64, order: LighterWsOrder, tx_time: Option<u64>) {
+        if self.orders_by_coi.insert(coi, (order, tx_time)).is_none() {
+            self.orders_by_coi_order.push_back(coi);
+            while self.orders_by_coi.len() > MAX_CACHED_COI_ORDERS {
+                let Some(oldest) = self.orders_by_coi_order.pop_front() else {
+                    break;
+                };
+                self.orders_by_coi.remove(&oldest);
+            }
+        }
     }
 
     /// Drain all currently queued private WS & exec WS events without blocking.
@@ -610,8 +630,7 @@ impl LighterWsSession {
                         self.active_orders.insert(o.order_index, o.clone());
                     }
                     if o.client_order_index > 0 {
-                        self.orders_by_coi
-                            .insert(o.client_order_index, (o, transaction_time));
+                        self.insert_coi_order(o.client_order_index, o, transaction_time);
                     }
                 }
             }

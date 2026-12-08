@@ -142,10 +142,8 @@ impl ArcusLighterWs {
         if let Some(ref ws_arc) = self.session {
             let mut ws = ws_arc.lock().await;
             let _ = ws.drain_events(now_ms);
-            if ws.is_ws_ready()
-                && let Some(ord) = ws.terminal_historical_order(coi)
-            {
-                return Ok(Some(ord));
+            if ws.is_ws_ready() {
+                return Ok(ws.terminal_historical_order(coi));
             }
         }
         self.waf_breaker.ensure_rest_allowed()?;
@@ -430,5 +428,128 @@ mod tests {
         let err2 = ws.position_evidence(&lt, 1_050).await.unwrap_err();
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert!(format!("{err2:#}").contains("circuit breaker"));
+    }
+
+    #[tokio::test]
+    async fn terminal_order_stays_ws_only_when_ready_and_in_flight() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0_u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let lt = LighterTrading::mock_multi_lane_test_client(
+            &format!("http://{addr}"),
+            110,
+            4,
+            Some(5),
+            Some(6),
+        );
+        let breaker = RestWafCircuitBreaker::new();
+        let (priv_tx, session) =
+            make_session(LighterDomain::CoreMainnet, 110, Arc::clone(&breaker));
+        let ws = ArcusLighterWs {
+            session: Some(Arc::new(AsyncMutex::new(session))),
+            waf_breaker: Arc::clone(&breaker),
+        };
+
+        priv_tx
+            .send(LighterPrivateWsEvent::Orders {
+                domain: LighterDomain::CoreMainnet,
+                channel: "account_all_orders/42".to_owned(),
+                is_snapshot: true,
+                orders: vec![],
+                transaction_time: Some(1_000),
+            })
+            .await
+            .unwrap();
+        priv_tx
+            .send(LighterPrivateWsEvent::Positions {
+                domain: LighterDomain::CoreMainnet,
+                channel: "account_all_positions/42".to_owned(),
+                is_snapshot: true,
+                positions: vec![LighterWsPosition {
+                    market_id: 110,
+                    symbol: "NVDA".to_owned(),
+                    sign: 0,
+                    size: Decimal::ZERO,
+                    signed_position: Decimal::ZERO,
+                    avg_entry_price: None,
+                    position_value: None,
+                    unrealized_pnl: None,
+                    realized_pnl: None,
+                    liquidation_price: None,
+                    transaction_time: Some(1_000),
+                }],
+                transaction_time: Some(1_000),
+            })
+            .await
+            .unwrap();
+        priv_tx
+            .send(LighterPrivateWsEvent::Connected {
+                domain: LighterDomain::CoreMainnet,
+                connection_epoch: 1,
+            })
+            .await
+            .unwrap();
+
+        assert!(!ws.drain_and_is_entry_blocked(1_005).await);
+        // Even with the REST WAF breaker tripped, in-flight WS lookup must return Ok(None) with zero REST calls.
+        breaker.trip("405 test", 1_006);
+        let pending = ws.terminal_order(&lt, 777, 42, 110, 1_010).await.unwrap();
+        assert!(pending.is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        priv_tx
+            .send(LighterPrivateWsEvent::Orders {
+                domain: LighterDomain::CoreMainnet,
+                channel: "account_all_orders/42".to_owned(),
+                is_snapshot: false,
+                orders: vec![crate::exchanges::lighter::private_ws::LighterWsOrder {
+                    order_index: 901,
+                    client_order_index: 777,
+                    order_id: "901".to_owned(),
+                    market_index: 110,
+                    owner_account_index: Some(42),
+                    initial_base_amount: Decimal::new(1, 1),
+                    price: Decimal::new(130, 0),
+                    remaining_base_amount: Decimal::ZERO,
+                    filled_base_amount: Some(Decimal::new(1, 1)),
+                    filled_quote_amount: Some(Decimal::new(13, 0)),
+                    is_ask: true,
+                    side: Some("sell".to_owned()),
+                    order_type: Some("limit".to_owned()),
+                    time_in_force: Some("immediate-or-cancel".to_owned()),
+                    reduce_only: Some(false),
+                    status: "filled".to_owned(),
+                    nonce: Some(1),
+                    api_key_index: Some(6),
+                    timestamp: Some(1_020),
+                    created_at: Some(1_020),
+                    updated_at: Some(1_020),
+                    transaction_time: Some(1_020),
+                }],
+                transaction_time: Some(1_020),
+            })
+            .await
+            .unwrap();
+
+        let confirmed = ws
+            .terminal_order(&lt, 777, 42, 110, 1_025)
+            .await
+            .unwrap()
+            .expect("terminal fill must resolve via WS");
+        assert_eq!(confirmed.client_order_index, 777);
+        assert_eq!(confirmed.filled_base_amount, Decimal::new(1, 1));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 }
