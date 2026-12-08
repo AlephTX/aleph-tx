@@ -1949,14 +1949,21 @@ impl ArcusRhTurnoverEngine {
                     || side == OrderSide::Sell && (other_px <= 0.0 || target_px > other_px));
 
             // Worst-case exposure room on BOTH Arcus AND Lighter-RH (hedge goes opposite side!).
+            // Exclude this slot's own active reservation so an open order does not consume its own
+            // headroom and self-cancel when `clip_usd` is close to `max_inventory_usd`.
+            let own_reserved = if self.slots[idx].status == SlotStatus::Active {
+                self.slots[idx].remaining_qty
+            } else {
+                0.0
+            };
             let room_base = match side {
                 OrderSide::Buy => {
-                    let arc_room = max_base_pos - arc_worst_long;
+                    let arc_room = max_base_pos - (arc_worst_long - own_reserved);
                     let rh_room = max_base_pos + rh_worst_short;
                     arc_room.min(rh_room)
                 }
                 OrderSide::Sell => {
-                    let arc_room = max_base_pos + arc_worst_short;
+                    let arc_room = max_base_pos + (arc_worst_short + own_reserved);
                     let rh_room = max_base_pos - rh_worst_long;
                     arc_room.min(rh_room)
                 }
@@ -2031,10 +2038,17 @@ impl ArcusRhTurnoverEngine {
             {
                 if is_reducing {
                     let target_usd = pos_usd.min(self.cfg.clip_usd);
-                    let q = round_qty_down_to_lot(
+                    let mut q = round_qty_down_to_lot(
                         (target_usd / target_px).min(self.arc_confirmed_pos.abs()),
                         self.cfg.lot_size,
                     );
+                    if q < self.cfg.min_order_size || q * target_px < self.cfg.min_notional_usd {
+                        let full_q =
+                            round_qty_down_to_lot(self.arc_confirmed_pos.abs(), self.cfg.lot_size);
+                        if full_q * target_px <= self.cfg.clip_usd + 1e-9 {
+                            q = full_q;
+                        }
+                    }
                     if q >= self.cfg.min_order_size && q * target_px >= self.cfg.min_notional_usd {
                         q
                     } else {
@@ -2064,8 +2078,10 @@ impl ArcusRhTurnoverEngine {
                         ((self.slots[idx].price - target_px).abs() / self.cfg.tick_size).round();
                     let size_mismatch_in_drain =
                         in_drain && (self.slots[idx].remaining_qty - desired_qty).abs() > 1e-9;
+                    let exceeds_room = self.slots[idx].remaining_qty > room_base + 1e-9;
                     let invalid_now = desired_qty <= 0.0
                         || size_mismatch_in_drain
+                        || exceeds_room
                         || (side == OrderSide::Buy && self.slots[idx].price >= arc_book.ask_px)
                         || (side == OrderSide::Sell && self.slots[idx].price <= arc_book.bid_px);
                     if invalid_now || drift_ticks > f64::from(self.cfg.requote_threshold_ticks) {
@@ -4554,6 +4570,8 @@ pub fn lock_state_file(path: &Path) -> Result<File> {
 mod legacy_maker_oms;
 #[cfg(test)]
 mod maker_oms_differential_tests;
+#[cfg(test)]
+mod slot_reservation_tests;
 
 #[cfg(test)]
 mod tests {

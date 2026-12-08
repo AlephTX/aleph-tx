@@ -1,0 +1,274 @@
+use super::*;
+
+fn slot_cfg(clip_usd: f64, max_inventory_usd: f64) -> ArcusRhTurnoverConfig {
+    ArcusRhTurnoverConfig {
+        symbol: "MU".to_owned(),
+        arcus_symbol: "MU-USD".to_owned(),
+        lighter_rh_market_id: 164,
+        symbol_id: 1006,
+        tick_size: 0.01,
+        lot_size: 0.01,
+        min_order_size: 0.01,
+        min_notional_usd: 10.0,
+        clip_usd,
+        max_inventory_usd,
+        allocated_capital_usd: 140.0,
+        daily_loss_limit_pct: 0.015,
+        max_daily_loss_usd: 2.0,
+        arcus_maker_fee_bps: 0.0,
+        arcus_taker_fee_bps: 2.14,
+        rh_taker_fee_bps: 0.0,
+        fx_drag_bps: 0.0,
+        entry_edge_bps: 2.0,
+        requote_threshold_ticks: 5,
+        hedge_delay_ms: 330,
+        submit_rtt_ms: 50,
+        cancel_rtt_ms: 50,
+        max_book_age_ms: 2_000,
+        ..Default::default()
+    }
+}
+
+fn slot_book(bid: f64, ask: f64, ts: u64) -> VenueBook {
+    VenueBook {
+        bid_px: bid,
+        ask_px: ask,
+        bid_sz: 5.0,
+        ask_sz: 5.0,
+        source_ms: ts,
+        receipt_ms: ts,
+    }
+}
+
+#[test]
+fn single_slot_active_order_not_self_canceled_by_own_reservation() {
+    let mut eng = ArcusRhTurnoverEngine::new(slot_cfg(20.0, 20.0)).unwrap();
+    let s1 = eng
+        .on_book(
+            10_000,
+            slot_book(693.55, 693.56, 10_000),
+            slot_book(694.00, 694.10, 10_000),
+        )
+        .unwrap();
+    assert_eq!(s1.quote_action_len, 2);
+
+    // Same and 1-4 tick drifted books must NOT cancel/replace active slots.
+    for i in 1..=9 {
+        let shift = (i % 4) as f64 * 0.01;
+        let ts = 10_000 + i * 100;
+        let step = eng
+            .on_book(
+                ts,
+                slot_book(693.55 + shift, 693.56 + shift, ts),
+                slot_book(694.00 + shift, 694.10 + shift, ts),
+            )
+            .unwrap();
+        assert_eq!(
+            step.quote_action_len,
+            0,
+            "unexpected self-cancel/requote at tick {i}: {:?}",
+            step.quote_slice()
+        );
+    }
+
+    let max_base = 20.0 / 693.555;
+    let (wl, ws) = eng.arc_worst_case_bounds();
+    assert!(wl <= max_base + 1e-9);
+    assert!(ws >= -max_base - 1e-9);
+
+    // A >5-tick jump cleanly cancels both resting quotes for requoting.
+    let s11 = eng
+        .on_book(
+            11_000,
+            slot_book(694.20, 694.21, 11_000),
+            slot_book(694.65, 694.75, 11_000),
+        )
+        .unwrap();
+    assert_eq!(s11.quote_action_len, 2);
+    for act in s11.quote_slice().iter().flatten() {
+        assert!(matches!(act, QuoteActionKind::Cancel { .. }));
+    }
+}
+
+#[test]
+fn active_order_canceled_when_room_shrinks_below_remaining_qty() {
+    let mut cfg = slot_cfg(100.0, 150.0);
+    cfg.requote_threshold_ticks = 5;
+    let mut eng = ArcusRhTurnoverEngine::new(cfg).unwrap();
+    let s1 = eng
+        .on_book(
+            10_000,
+            slot_book(99.98, 100.02, 10_000),
+            slot_book(99.99, 100.01, 10_000),
+        )
+        .unwrap();
+    assert_eq!(s1.quote_action_len, 2);
+    let buy_seq = match s1.quote_slice()[0].unwrap() {
+        QuoteActionKind::PlacePostOnly {
+            side: OrderSide::Buy,
+            qty,
+            order_seq,
+            ..
+        } => {
+            assert!((qty - 1.00).abs() < 1e-9);
+            order_seq
+        }
+        other => panic!("expected Buy PlacePostOnly, got {other:?}"),
+    };
+
+    // External/reconciled position leaves only 0.70 base room (< 1.00 active Buy).
+    eng.reconcile_positions(10_050, 0.80, -0.80).unwrap();
+    let s2 = eng
+        .on_book(
+            10_100,
+            slot_book(99.98, 100.02, 10_100),
+            slot_book(99.99, 100.01, 10_100),
+        )
+        .unwrap();
+    assert!(s2.quote_slice().iter().flatten().any(|a| matches!(
+        a,
+        QuoteActionKind::Cancel {
+            side: OrderSide::Buy,
+            order_seq,
+        } if *order_seq == buy_seq
+    )));
+
+    eng.on_cancel_ack(10_150, OrderSide::Buy, Some(buy_seq))
+        .unwrap();
+    let s3 = eng
+        .on_book(
+            10_200,
+            slot_book(99.98, 100.02, 10_200),
+            slot_book(99.99, 100.01, 10_200),
+        )
+        .unwrap();
+    assert!(s3.quote_slice().iter().flatten().any(|a| matches!(
+        a,
+        QuoteActionKind::PlacePostOnly {
+            side: OrderSide::Buy,
+            qty,
+            ..
+        } if (*qty - 0.70).abs() < 1e-9
+    )));
+}
+
+#[test]
+fn price_rally_shrinking_max_base_pos_cancels_once_without_oscillation() {
+    let mut eng = ArcusRhTurnoverEngine::new(slot_cfg(20.0, 20.0)).unwrap();
+    let s1 = eng
+        .on_book(
+            10_000,
+            slot_book(99.99, 100.01, 10_000),
+            slot_book(99.99, 100.01, 10_000),
+        )
+        .unwrap();
+    assert_eq!(s1.quote_action_len, 2);
+
+    // Mid moves from 100.00 -> 100.01, so max_base_pos = 0.19998 < Buy 0.20 (Sell was 0.19).
+    let s2 = eng
+        .on_book(
+            10_100,
+            slot_book(100.00, 100.02, 10_100),
+            slot_book(100.00, 100.02, 10_100),
+        )
+        .unwrap();
+    assert_eq!(s2.quote_action_len, 1);
+    match s2.quote_slice()[0].unwrap() {
+        QuoteActionKind::Cancel {
+            side: OrderSide::Buy,
+            order_seq,
+        } => eng
+            .on_cancel_ack(10_150, OrderSide::Buy, Some(order_seq))
+            .unwrap(),
+        other => panic!("expected Buy Cancel, got {other:?}"),
+    }
+
+    // Re-places 0.19 on Buy while Sell 0.19 remains active, then stays stable on 100.00 <-> 100.01 bounces.
+    let s3 = eng
+        .on_book(
+            10_200,
+            slot_book(100.00, 100.02, 10_200),
+            slot_book(100.00, 100.02, 10_200),
+        )
+        .unwrap();
+    assert_eq!(s3.quote_action_len, 1);
+    assert!(matches!(
+        s3.quote_slice()[0].unwrap(),
+        QuoteActionKind::PlacePostOnly {
+            side: OrderSide::Buy,
+            qty,
+            ..
+        } if (qty - 0.19).abs() < 1e-9
+    ));
+
+    for (ts, bid, ask) in [
+        (10_300, 99.99, 100.01),
+        (10_400, 100.00, 100.02),
+        (10_500, 99.99, 100.01),
+    ] {
+        let s = eng
+            .on_book(ts, slot_book(bid, ask, ts), slot_book(bid, ask, ts))
+            .unwrap();
+        assert_eq!(s.quote_action_len, 0);
+    }
+}
+
+#[test]
+fn reducing_active_order_stays_when_exact_and_cancels_if_pos_shrinks() {
+    let mut cfg = slot_cfg(20.0, 20.0);
+    cfg.declared_end_ms = Some(10_500);
+    cfg.terminal_drain_ms = Some(500);
+    let mut eng = ArcusRhTurnoverEngine::new(cfg).unwrap();
+    eng.reconcile_positions(10_000, 0.02, -0.02).unwrap();
+    let s1 = eng
+        .on_book(
+            10_100,
+            slot_book(693.55, 693.56, 10_100),
+            slot_book(694.00, 694.10, 10_100),
+        )
+        .unwrap();
+    let sell_seq = s1
+        .quote_slice()
+        .iter()
+        .flatten()
+        .find_map(|a| match *a {
+            QuoteActionKind::PlacePostOnly {
+                side: OrderSide::Sell,
+                qty,
+                order_seq,
+                ..
+            } => {
+                assert!((qty - 0.02).abs() < 1e-9);
+                Some(order_seq)
+            }
+            _ => None,
+        })
+        .expect("expected reducing Sell PlacePostOnly via full_q fallback");
+
+    // Repeated ticks must NOT self-cancel the active reducing Sell 0.02.
+    let s2 = eng
+        .on_book(
+            10_200,
+            slot_book(693.55, 693.56, 10_200),
+            slot_book(694.00, 694.10, 10_200),
+        )
+        .unwrap();
+    assert_eq!(s2.quote_action_len, 0);
+
+    // In terminal drain, shrinking position to 0.01 (< active reducing Sell 0.02) cancels resting Sell.
+    eng.reconcile_positions(10_250, 0.01, -0.01).unwrap();
+    let s3 = eng
+        .on_book(
+            10_300,
+            slot_book(693.55, 693.56, 10_300),
+            slot_book(694.00, 694.10, 10_300),
+        )
+        .unwrap();
+    assert!(s3.quote_slice().iter().flatten().any(|a| matches!(
+        a,
+        QuoteActionKind::Cancel {
+            side: OrderSide::Sell,
+            order_seq,
+        } if *order_seq == sell_seq
+    )));
+}

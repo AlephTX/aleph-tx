@@ -134,64 +134,33 @@ pub(crate) async fn handle_private_ws_event<C: Clock>(
             open_orders,
             recent_closed_orders,
             ..
+        } => {
+            apply_orders_state(
+                ctx,
+                open_orders,
+                recent_closed_orders,
+                false,
+                now_ms,
+                max_skew_us,
+                clock,
+            )
+            .await?;
         }
-        | PrivateWsEvent::OrdersReconciled {
+        PrivateWsEvent::OrdersReconciled {
             open_orders,
             recent_closed_orders,
             ..
         } => {
-            let open_len = open_orders.len();
-            let closed_len = recent_closed_orders.len();
-            for ord in open_orders {
-                apply_ws_order_update(ctx, &ord, now_ms, false, clock).await?;
-            }
-            for ord in recent_closed_orders {
-                let up = ord.status.to_ascii_uppercase();
-                if up == "FILLED" {
-                    match ctx.oms.lookup_order_identity(
-                        ord.client_id.as_deref(),
-                        Some(ord.order_id.as_str()),
-                    ) {
-                        OrderIdentityLookup::Matched(_) => {
-                            apply_ws_order_update(ctx, &ord, now_ms, true, clock).await?;
-                            ctx.ws_state.needs_fill_backfill = true;
-                            let closed_floor = ord
-                                .created_at
-                                .or(ord.updated_at)
-                                .map_or(ctx.cursor.last_fill_ts_us, |ts| {
-                                    ts.saturating_sub(max_skew_us)
-                                });
-                            ctx.ws_state.disconnect_watermark_us = Some(
-                                ctx.ws_state
-                                    .disconnect_watermark_us
-                                    .map_or(closed_floor, |prev| prev.min(closed_floor)),
-                            );
-                        }
-                        OrderIdentityLookup::Conflict {
-                            by_client_id,
-                            by_order_id,
-                        } => {
-                            ctx.oms.mark_identity_conflict(by_client_id, by_order_id);
-                            ctx.ws_state.needs_fill_backfill = true;
-                        }
-                        OrderIdentityLookup::RetiredConflict { by_client_id } => {
-                            ctx.oms.mark_reconcile_conflict(by_client_id);
-                            ctx.ws_state.needs_fill_backfill = true;
-                        }
-                        OrderIdentityLookup::NotFound => {}
-                    }
-                } else if is_terminal_order_status(&up) {
-                    apply_ws_order_update(ctx, &ord, now_ms, true, clock).await?;
-                }
-            }
-            ctx.ws_state.seen_orders_snapshot = true;
-            ctx.ws_state.try_mark_healthy(true);
-            tracing::info!(
-                open_orders = open_len,
-                recent_closed = closed_len,
-                ws_healthy = ctx.ws_state.healthy,
-                "Arcus private WS orders snapshot"
-            );
+            apply_orders_state(
+                ctx,
+                open_orders,
+                recent_closed_orders,
+                true,
+                now_ms,
+                max_skew_us,
+                clock,
+            )
+            .await?;
         }
         PrivateWsEvent::OrderUpdates { orders, .. } => {
             for ord in orders {
@@ -311,6 +280,79 @@ pub(crate) async fn handle_private_ws_event<C: Clock>(
         PrivateWsEvent::ReconciliationRequested { .. }
         | PrivateWsEvent::AccountSnapshot(_)
         | PrivateWsEvent::AccountNoActivity { .. } => {}
+    }
+    Ok(())
+}
+
+async fn apply_orders_state<C: Clock>(
+    ctx: &mut WsEventCtx<'_>,
+    open_orders: Vec<ArcusWsOrder>,
+    recent_closed_orders: Vec<ArcusWsOrder>,
+    is_reconcile: bool,
+    now_ms: u64,
+    max_skew_us: u64,
+    clock: &C,
+) -> Result<()> {
+    let open_len = open_orders.len();
+    let closed_len = recent_closed_orders.len();
+    for ord in open_orders {
+        apply_ws_order_update(ctx, &ord, now_ms, false, clock).await?;
+    }
+    for ord in recent_closed_orders {
+        let up = ord.status.to_ascii_uppercase();
+        if up == "FILLED" {
+            match ctx
+                .oms
+                .lookup_order_identity(ord.client_id.as_deref(), Some(ord.order_id.as_str()))
+            {
+                OrderIdentityLookup::Matched(_) => {
+                    apply_ws_order_update(ctx, &ord, now_ms, true, clock).await?;
+                    ctx.ws_state.needs_fill_backfill = true;
+                    let closed_floor = ord
+                        .created_at
+                        .or(ord.updated_at)
+                        .map_or(ctx.cursor.last_fill_ts_us, |ts| {
+                            ts.saturating_sub(max_skew_us)
+                        });
+                    ctx.ws_state.disconnect_watermark_us = Some(
+                        ctx.ws_state
+                            .disconnect_watermark_us
+                            .map_or(closed_floor, |prev| prev.min(closed_floor)),
+                    );
+                }
+                OrderIdentityLookup::Conflict {
+                    by_client_id,
+                    by_order_id,
+                } => {
+                    ctx.oms.mark_identity_conflict(by_client_id, by_order_id);
+                    ctx.ws_state.needs_fill_backfill = true;
+                }
+                OrderIdentityLookup::RetiredConflict { by_client_id } => {
+                    ctx.oms.mark_reconcile_conflict(by_client_id);
+                    ctx.ws_state.needs_fill_backfill = true;
+                }
+                OrderIdentityLookup::NotFound => {}
+            }
+        } else if is_terminal_order_status(&up) {
+            apply_ws_order_update(ctx, &ord, now_ms, true, clock).await?;
+        }
+    }
+    ctx.ws_state.seen_orders_snapshot = true;
+    ctx.ws_state.try_mark_healthy(true);
+    if is_reconcile {
+        tracing::debug!(
+            open_orders = open_len,
+            recent_closed = closed_len,
+            ws_healthy = ctx.ws_state.healthy,
+            "Arcus private WS orders reconciled"
+        );
+    } else {
+        tracing::info!(
+            open_orders = open_len,
+            recent_closed = closed_len,
+            ws_healthy = ctx.ws_state.healthy,
+            "Arcus private WS orders snapshot"
+        );
     }
     Ok(())
 }
