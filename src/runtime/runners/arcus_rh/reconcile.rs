@@ -21,6 +21,7 @@ use crate::strategy::arcus_rh_turnover::{
 use aleph_domain::Clock;
 use anyhow::{Result, bail, ensure};
 use rust_decimal::prelude::ToPrimitive;
+use std::time::Duration;
 
 pub(crate) async fn apply_ws_order_update<C: Clock>(
     ctx: &mut WsEventCtx<'_>,
@@ -404,8 +405,25 @@ pub(crate) async fn verify_canceled_makers<C: Clock>(
     max_skew_us: u64,
     clock: &C,
 ) -> Result<()> {
-    let seqs = ctx.oms.all_orders().map(|ord| ord.order_seq).collect();
-    reconcile_maker_seqs(ctx, seqs, clock.now_unix_ms(), max_skew_us, clock).await?;
+    const VERIFY_CANCELED_ATTEMPTS: u32 = 5;
+    const VERIFY_CANCELED_RETRY_MS: u64 = 200;
+
+    for attempt in 0..VERIFY_CANCELED_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(VERIFY_CANCELED_RETRY_MS)).await;
+        }
+        let seqs: Vec<u64> = ctx.oms.all_orders().map(|ord| ord.order_seq).collect();
+        if seqs.is_empty() && ctx.journal.unresolved_count() == 0 {
+            break;
+        }
+        reconcile_maker_seqs(ctx, seqs, clock.now_unix_ms(), max_skew_us, clock).await?;
+        if ctx.oms.is_empty()
+            && ctx.oms.total_reserved_qty().is_zero()
+            && ctx.journal.unresolved_count() == 0
+        {
+            break;
+        }
+    }
     ensure!(
         ctx.oms.is_empty()
             && ctx.oms.total_reserved_qty().is_zero()

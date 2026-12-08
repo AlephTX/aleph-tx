@@ -2,6 +2,7 @@ use super::super::FILLS_BACKFILL_MAX_WEIGHT;
 use super::super::fills::FillsCursorState;
 use super::super::live::run_canary_live_with_api;
 use super::super::live_ops::{CanaryLoopOptions, LeaseRecoveryCtx, recover_cancel_lease};
+use super::super::reconcile::verify_canceled_makers;
 use super::super::venues::ensure_rh_standard_account;
 use super::fake_api::HttpFakeVenueApi;
 use super::fake_server::{FakeVenueState, spawn_fake_venue};
@@ -266,4 +267,101 @@ async fn live_startup_refuses_non_standard_or_unknown_rh_account_type() {
     }
     let cfg = ArcusRhTurnoverConfig::default();
     assert!(ensure_rh_standard_account(Some(0), &cfg).is_ok());
+}
+
+#[tokio::test]
+async fn verify_canceled_makers_retries_transient_lag_and_fails_closed_when_still_open() {
+    use super::super::fills::FillsSyncCtx;
+    use crate::strategy::arcus_rh_turnover::{MakerPlaceSubmit, OrderSide};
+
+    let clock = SystemClock;
+    for (tag, lag_until_canceled, expect_ok) in
+        [("lag_recovers", true, true), ("stays_open", false, false)]
+    {
+        let dir = test_dir(&format!("verify_canceled_{tag}"));
+        let shm_path = dir.join("bbo.shm");
+        let now_ns = clock.now_unix_ns();
+        write_test_shm_file(
+            &shm_path,
+            1005,
+            7,
+            8,
+            Some((99.98, 100.02, 5.0, 5.0, now_ns)),
+            Some((99.99, 100.01, 5.0, 5.0, now_ns)),
+        );
+        let cfg = base_live_test_cfg(&dir, &shm_path);
+        let cid = "a-0001-000000000001";
+        let oid = "oid-lag-1";
+        let open_row = json!({
+            "orderId": oid, "clientId": cid, "marketId": 1, "side": "BUY",
+            "status": "OPEN", "price": "100.0", "originalSize": "1.0",
+            "remainingSize": "1.0", "updatedAt": 1
+        });
+        let canceled_row = json!({
+            "orderId": oid, "clientId": cid, "marketId": 1, "side": "BUY",
+            "status": "CANCELED", "price": "100.0", "originalSize": "1.0",
+            "remainingSize": "1.0", "updatedAt": 2
+        });
+        let mut init = FakeVenueState::default();
+        init.arcus_order_lookup.insert(
+            oid.to_owned(),
+            if lag_until_canceled {
+                vec![(200, open_row), (200, canceled_row)]
+            } else {
+                vec![(200, open_row)]
+            },
+        );
+        let srv = spawn_fake_venue(init).await;
+        let api = HttpFakeVenueApi::new(srv.base_url.clone());
+
+        let mut journal = ExecutionJournal::open_and_check_restart(&cfg.journal_path).unwrap();
+        let rec = crate::strategy::arcus_rh_turnover::turnover_intent_open_record(
+            crate::strategy::arcus_rh_turnover::TurnoverIntentOpenInput {
+                intent_id: cid,
+                venue: "arcus",
+                market_id: 1,
+                kind: "arcus_alo_maker",
+                side: OrderSide::Buy,
+                qty: 1.0,
+                price: 100.0,
+                journal_ms: 1_000,
+            },
+        )
+        .unwrap();
+        journal.append(&rec).unwrap();
+
+        let mut oms = ArcusMakerOms::new();
+        oms.on_place_submit(MakerPlaceSubmit {
+            order_seq: 1,
+            side: OrderSide::Buy,
+            client_id: cid.to_owned(),
+            intent_id: cid.to_owned(),
+            price: 100.0,
+            qty: 1.0,
+            now_ms: 1_000,
+        });
+        oms.on_place_receipt(1, 200, Some(oid.to_owned()), "OPEN");
+
+        let mut ip_bucket = IpReadBucketGuard::default();
+        let mut engine = ArcusRhTurnoverEngine::new(cfg).unwrap();
+        let mut cursor = FillsCursorState {
+            last_fill_ts_us: 1_700_000_000_000_000,
+            ..Default::default()
+        };
+        let mut fctx = FillsSyncCtx {
+            api: &api,
+            ip_bucket: &mut ip_bucket,
+            engine: &mut engine,
+            oms: &mut oms,
+            journal: &mut journal,
+            cursor: &mut cursor,
+        };
+        let res = verify_canceled_makers(&mut fctx, 2_000_000, &clock).await;
+        assert_eq!(res.is_ok(), expect_ok, "{tag}: res={res:?}");
+        if expect_ok {
+            assert!(oms.is_empty());
+            assert_eq!(journal.unresolved_count(), 0);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
