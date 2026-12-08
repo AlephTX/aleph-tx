@@ -41,6 +41,7 @@ class DeployInstallRollbackTest(unittest.TestCase):
             "telemetry_store.py",
             "alerts.py",
             "sync_monitor_env.py",
+            "preflight_node.py",
             "feeder.toml",
             "aleph-tx-telemetry.conf",
             "50-aleph-tx-monitor.rules",

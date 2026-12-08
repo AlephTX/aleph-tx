@@ -187,7 +187,7 @@ done
 run_priv install -m 0755 "${bin_paths[@]}" "$dest/bin/"
 run_priv install -m 0644 src/native/lighter-signer-linux-amd64.so "$dest/lib/"
 run_priv install -m 0644 examples/{crypto_funding_paper,equity_basis_paper}.json "$dest/examples/"
-run_priv install -m 0644 deploy/oasis/{monitor,telemetry_store,alerts,sync_monitor_env}.py "$dest/"
+run_priv install -m 0644 deploy/oasis/{monitor,telemetry_store,alerts,sync_monitor_env,preflight_node}.py "$dest/"
 run_priv install -m 0755 deploy/oasis/rollback.sh "$dest/rollback.sh"
 run_priv install -m 0644 deploy/oasis/release-state.sh "$dest/"
 run_priv install -m 0755 \
@@ -217,6 +217,7 @@ fi
 "$python_bin" -E -S -B "$dest/scripts/perp_rolling_runner.py" --help >/dev/null
 "$python_bin" -E -S -B "$dest/scripts/flywheel_sync.py" ship-public --help >/dev/null
 "$python_bin" -E -S -B "$dest/scripts/aleph_sealed_eval_gateway.py" --help >/dev/null
+"$python_bin" -E -S -B "$dest/preflight_node.py" --help >/dev/null
 
 # A dry replay checks the deployed executable and native loader before switching releases.
 LD_LIBRARY_PATH="$dest/lib" "$dest/bin/cross_venue" perp-replay "$dest/examples/crypto_funding_paper.json" >/dev/null

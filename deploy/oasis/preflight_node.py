@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+"""Cross-process Oasis node preflight auditor (ARCH-05).
+
+Verifies cross-file Lighter API key-slot uniqueness, `feeder.toml` alignment,
+POSIX directory writability for state/ledger paths, systemd `ReadWritePaths` /
+`ProtectSystem=strict` coverage, and `dry_run` / `live_enabled` coherence without
+ever printing private keys, wallet addresses, or raw `account_index` values.
+
+Stdlib-only (`python3 -E -S -B` safe).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import stat
+import tomllib
+from pathlib import Path
+from typing import Any
+
+try:
+    import grp
+    import pwd
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    grp = None  # type: ignore[assignment]
+    pwd = None  # type: ignore[assignment]
+
+LIGHTER_SLOT_KEYS = (
+    "LIGHTER_API_KEY_INDEX",
+    "LIGHTER_CANCEL_API_KEY_INDEX",
+    "LIGHTER_TAKER_API_KEY_INDEX",
+)
+
+WRITABLE_FILE_KEYS = (
+    ("journal_path",),
+    ("daily_loss_state_path",),
+    ("is_telemetry_path",),
+    ("portfolio_cap", "ledger_path"),
+)
+
+WRITABLE_DIR_KEYS = (
+    ("rh_shared_quota_dir",),
+    ("lighter_budget", "shared_quota_dir"),
+)
+
+_TOML_ARG_RE = re.compile(r"(/[^\s'\"]+\.toml)\b")
+_ENV_ARG_RE = re.compile(r"(/[^\s'\"]+\.env)\b")
+_IGNORED_SUFFIXES = (".tmp", ".disabled")
+
+
+def _redact_account(account_index: str) -> str:
+    digest = hashlib.sha256(account_index.encode("utf-8")).hexdigest()[:8]
+    return f"sha256:{digest}"
+
+
+def _is_backup_or_ignored(path: Path) -> bool:
+    name = path.name
+    if ".bak" in name or name.endswith(_IGNORED_SUFFIXES):
+        return True
+    return False
+
+
+def _strip_quotes(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+        return value[1:-1].strip()
+    if value and value[0] in ('"', "'"):
+        q = value[0]
+        end = value.find(q, 1)
+        if end != -1:
+            return value[1:end].strip()
+    if "#" in value:
+        value = value.split("#", 1)[0].strip()
+    return value
+
+
+def _parse_dotenv(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = _strip_quotes(v)
+    return out
+
+
+def _get_nested(cfg: dict[str, Any], path: tuple[str, ...]) -> Any:
+    cur: Any = cfg
+    for key in path:
+        if not isinstance(cur, dict) or key not in cur:
+            return None
+        cur = cur[key]
+    return cur
+
+
+def _is_subpath(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve(strict=False).relative_to(parent.resolve(strict=False))
+        return True
+    except ValueError:
+        return False
+
+
+def check_key_slots(env_files: list[Path]) -> list[dict[str, Any]]:
+    """Detect duplicate Lighter API key slots within or across `.env` files."""
+    violations: list[dict[str, Any]] = []
+    seen_slots: dict[tuple[str, int], tuple[str, str]] = {}
+
+    for env_path in sorted(env_files):
+        if env_path.name == "monitor.env" or _is_backup_or_ignored(env_path):
+            continue
+        if not env_path.is_file():
+            continue
+        parsed = _parse_dotenv(env_path)
+        acct_raw = parsed.get("LIGHTER_ACCOUNT_INDEX", "").strip()
+        slot_vals = {k: parsed.get(k, "").strip() for k in LIGHTER_SLOT_KEYS if parsed.get(k, "").strip()}
+        if not slot_vals:
+            continue
+        if not acct_raw or not re.fullmatch(r"[0-9]{1,19}", acct_raw):
+            violations.append({
+                "check": "key_slots",
+                "code": "invalid_or_missing_account_index",
+                "file": env_path.name,
+            })
+            continue
+        acct_ref = _redact_account(acct_raw)
+        intra_seen: dict[int, str] = {}
+        for var_name, raw_idx in slot_vals.items():
+            if not re.fullmatch(r"[0-9]{1,5}", raw_idx):
+                violations.append({
+                    "check": "key_slots",
+                    "code": "invalid_slot_index",
+                    "file": env_path.name,
+                    "var": var_name,
+                })
+                continue
+            slot_idx = int(raw_idx)
+            if slot_idx in intra_seen:
+                violations.append({
+                    "check": "key_slots",
+                    "code": "duplicate_slot_within_file",
+                    "file": env_path.name,
+                    "slot": slot_idx,
+                    "vars": [intra_seen[slot_idx], var_name],
+                    "account_ref": acct_ref,
+                })
+                continue
+            intra_seen[slot_idx] = var_name
+
+            global_key = (acct_raw, slot_idx)
+            if global_key in seen_slots:
+                prev_file, prev_var = seen_slots[global_key]
+                violations.append({
+                    "check": "key_slots",
+                    "code": "cross_file_slot_collision",
+                    "files": [prev_file, env_path.name],
+                    "vars": [prev_var, var_name],
+                    "slot": slot_idx,
+                    "account_ref": acct_ref,
+                })
+            else:
+                seen_slots[global_key] = (env_path.name, var_name)
+    return violations
+
+
+def _join_systemd_continuations(text: str) -> list[str]:
+    logical: list[str] = []
+    buf: list[str] = []
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not buf and (not stripped or stripped.startswith(("#", ";"))):
+            continue
+        if raw.rstrip().endswith("\\"):
+            part = raw.rstrip()[:-1].strip()
+            if part:
+                buf.append(part)
+            continue
+        buf.append(stripped)
+        logical.append(" ".join(p for p in buf if p))
+        buf.clear()
+    if buf:
+        logical.append(" ".join(p for p in buf if p))
+    return logical
+
+
+def parse_systemd_service(path: Path) -> dict[str, Any]:
+    """Parse `[Unit]` conditions and `[Service]` attributes from a systemd unit."""
+    section = ""
+    unit_attrs: dict[str, list[str]] = {}
+    attrs: dict[str, list[str]] = {}
+    for line in _join_systemd_continuations(path.read_text(encoding="utf-8")):
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            continue
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        key, val = k.strip(), v.strip()
+        if section == "Unit":
+            unit_attrs.setdefault(key, []).append(val)
+        elif section == "Service":
+            attrs.setdefault(key, []).append(val)
+
+    cond_paths: list[str] = []
+    for raw_cond in unit_attrs.get("ConditionPathExists", []):
+        cleaned = raw_cond.lstrip("|").strip()
+        if cleaned and not cleaned.startswith("!"):
+            cond_paths.append(cleaned)
+
+    exec_lines = attrs.get("ExecStartPre", []) + attrs.get("ExecStart", [])
+    toml_refs: list[str] = []
+    env_refs: list[str] = []
+    for cmd in exec_lines:
+        toml_refs.extend(_TOML_ARG_RE.findall(cmd))
+        env_refs.extend(_ENV_ARG_RE.findall(cmd))
+
+    rw_paths: list[str] = []
+    for entry in attrs.get("ReadWritePaths", []):
+        for token in entry.split():
+            cleaned = token.lstrip("-+")
+            if cleaned:
+                rw_paths.append(cleaned)
+
+    supp_groups = [
+        g for entry in attrs.get("SupplementaryGroups", []) for g in entry.split() if g
+    ]
+
+    return {
+        "unit": path.name,
+        "condition_paths": cond_paths,
+        "user": attrs.get("User", [""])[-1],
+        "group": attrs.get("Group", [""])[-1],
+        "supplementary_groups": supp_groups,
+        "protect_system": attrs.get("ProtectSystem", [""])[-1].lower(),
+        "state_directories": [x for e in attrs.get("StateDirectory", []) for x in e.split()],
+        "read_write_paths": rw_paths,
+        "toml_refs": list(dict.fromkeys(toml_refs)),
+        "env_refs": list(dict.fromkeys(env_refs)),
+    }
+
+
+def _resolve_user_ids(
+    username: str, group_name: str = "", extra_groups: list[str] | None = None
+) -> tuple[int, set[int]] | None:
+    if not username or pwd is None:
+        return None
+    try:
+        pw = pwd.getpwnam(username)
+    except KeyError:
+        return None
+    gids = {pw.pw_gid}
+    if grp is not None:
+        for gr in grp.getgrall():
+            if username in gr.gr_mem:
+                gids.add(gr.gr_gid)
+        for gname in [group_name, *(extra_groups or [])]:
+            if gname:
+                try:
+                    gids.add(grp.getgrnam(gname).gr_gid)
+                except KeyError:
+                    pass
+    return pw.pw_uid, gids
+
+
+def _can_write_execute_dir(dir_path: Path, uid_gids: tuple[int, set[int]] | None) -> bool:
+    st = os.stat(dir_path)
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if uid_gids is None:
+        return os.access(dir_path, os.W_OK | os.X_OK)
+    uid, gids = uid_gids
+    if uid == 0:
+        return True
+    mode = stat.S_IMODE(st.st_mode)
+    if st.st_uid == uid:
+        return bool((mode & stat.S_IWUSR) and (mode & stat.S_IXUSR))
+    if st.st_gid in gids:
+        return bool((mode & stat.S_IWGRP) and (mode & stat.S_IXGRP))
+    return bool((mode & stat.S_IWOTH) and (mode & stat.S_IXOTH))
+
+
+def check_mode_coherence(toml_path: Path, cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    violations: list[dict[str, Any]] = []
+    if cfg.get("dry_run") is True and cfg.get("live_enabled") is True:
+        violations.append({
+            "check": "mode_coherence",
+            "code": "contradictory_dry_run_and_live_enabled",
+            "file": toml_path.name,
+        })
+    return violations
+
+
+def _as_dict(mapping: dict[str, Any], key: str) -> dict[str, Any]:
+    val = mapping.get(key)
+    return val if isinstance(val, dict) else {}
+
+
+def check_feeder_alignment(
+    toml_path: Path, cfg: dict[str, Any], feeder_cfg: dict[str, Any]
+) -> list[dict[str, Any]]:
+    violations: list[dict[str, Any]] = []
+    symbols_tbl = _as_dict(feeder_cfg, "symbols")
+
+    symbol = cfg.get("symbol") or cfg.get("lighter_symbol")
+    shm_enabled = bool(
+        cfg.get("shm_enabled")
+        or _get_nested(cfg, ("shm_book_feed", "enabled"))
+    )
+    sym_id = cfg.get("symbol_id")
+    if sym_id is None:
+        sym_id = _get_nested(cfg, ("shm_book_feed", "symbol_id"))
+
+    if shm_enabled and symbol:
+        feeder_sid = symbols_tbl.get(str(symbol))
+        if feeder_sid != sym_id:
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "symbol_id_mismatch",
+                "file": toml_path.name,
+                "symbol": str(symbol),
+                "strategy_symbol_id": sym_id,
+                "feeder_symbol_id": feeder_sid,
+            })
+
+    # Arcus leg
+    arc_sym = cfg.get("arcus_symbol")
+    if arc_sym and symbol:
+        arc_sec = _as_dict(feeder_cfg, "arcus")
+        if not arc_sec.get("feeder_enabled"):
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "arcus_feeder_disabled",
+                "file": toml_path.name,
+            })
+        elif _as_dict(arc_sec, "feeder_symbols").get(str(symbol)) != str(arc_sym):
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "missing_arcus_feeder_symbol",
+                "file": toml_path.name,
+                "symbol": str(symbol),
+                "expected": str(arc_sym),
+            })
+
+    # Hyperliquid / TradeXYZ / Entropy leg
+    hl_coin = cfg.get("hl_coin")
+    if hl_coin and symbol:
+        hl_dex = str(cfg.get("hl_dex") or "").lower()
+        sec_name = "tradexyz" if hl_dex == "xyz" else ("entropy" if hl_dex == "io" else "hyperliquid")
+        hl_sec = _as_dict(feeder_cfg, sec_name)
+        if not hl_sec.get("feeder_enabled"):
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "hl_feeder_disabled",
+                "file": toml_path.name,
+                "section": sec_name,
+            })
+        if hl_sec.get("feeder_fast_book") is not True:
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "feeder_fast_book_not_enabled",
+                "file": toml_path.name,
+                "section": sec_name,
+            })
+        if _as_dict(hl_sec, "feeder_symbols").get(str(symbol)) != str(hl_coin):
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "missing_hl_feeder_symbol",
+                "file": toml_path.name,
+                "section": sec_name,
+                "symbol": str(symbol),
+                "expected": str(hl_coin),
+            })
+
+    # Lighter Core vs Robinhood leg
+    lig_mkt = cfg.get("lighter_rh_market_id")
+    lig_sec_name = "lighter"
+    if lig_mkt is not None:
+        dom = str(cfg.get("lighter_domain") or "robinhood").lower()
+        lig_sec_name = "lighter" if dom == "core" else "lighter_robinhood"
+    elif cfg.get("lighter_market_id") is not None:
+        lig_mkt = cfg.get("lighter_market_id")
+        lig_sec_name = "lighter"
+
+    if lig_mkt is not None and symbol:
+        lig_sec = _as_dict(feeder_cfg, lig_sec_name)
+        merged_syms: dict[str, Any] = {}
+        for key in ("feeder_public_symbols", "feeder_symbols"):
+            sub = lig_sec.get(key)
+            if isinstance(sub, dict):
+                merged_syms.update(sub)
+        if not lig_sec.get("feeder_enabled"):
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "lighter_feeder_disabled",
+                "file": toml_path.name,
+                "section": lig_sec_name,
+            })
+        elif str(merged_syms.get(str(symbol), "")) != str(lig_mkt):
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "missing_lighter_feeder_market",
+                "file": toml_path.name,
+                "section": lig_sec_name,
+                "symbol": str(symbol),
+                "expected_market_id": str(lig_mkt),
+                "actual_market_id": merged_syms.get(str(symbol)),
+            })
+
+    return violations
+
+
+def check_writable_paths(
+    toml_path: Path,
+    cfg: dict[str, Any],
+    service_info: dict[str, Any] | None,
+    *,
+    service_user: str | None = None,
+    var_lib_root: Path = Path("/var/lib"),
+) -> list[dict[str, Any]]:
+    violations: list[dict[str, Any]] = []
+    targets: list[tuple[str, Path]] = []
+    for key_path in WRITABLE_FILE_KEYS:
+        val = _get_nested(cfg, key_path)
+        if isinstance(val, str) and val.strip():
+            targets.append((".".join(key_path), Path(val.strip()).parent))
+    for key_path in WRITABLE_DIR_KEYS:
+        val = _get_nested(cfg, key_path)
+        if isinstance(val, str) and val.strip():
+            targets.append((".".join(key_path), Path(val.strip())))
+
+    eff_user = service_user if service_user is not None else (service_info["user"] if service_info else "")
+    uid_gids: tuple[int, set[int]] | None = None
+    if eff_user:
+        uid_gids = _resolve_user_ids(
+            eff_user,
+            service_info["group"] if service_info else "",
+            service_info["supplementary_groups"] if service_info else [],
+        )
+        if uid_gids is None:
+            violations.append({
+                "check": "writable_paths",
+                "code": "unknown_service_user",
+                "file": toml_path.name,
+                "user": eff_user,
+            })
+
+    rw_roots: list[Path] = []
+    if service_info and service_info["protect_system"] == "strict":
+        rw_roots.extend(Path(p) for p in service_info["read_write_paths"])
+        rw_roots.extend(var_lib_root / sd for sd in service_info["state_directories"])
+
+    for key_label, dir_path in targets:
+        if not dir_path.exists():
+            violations.append({
+                "check": "writable_paths",
+                "code": "missing_writable_dir",
+                "file": toml_path.name,
+                "key": key_label,
+                "dir": str(dir_path),
+            })
+        elif not eff_user or uid_gids is not None:
+            if not _can_write_execute_dir(dir_path, uid_gids):
+                violations.append({
+                    "check": "writable_paths",
+                    "code": "dir_not_writable_by_service_user",
+                    "file": toml_path.name,
+                    "key": key_label,
+                    "dir": str(dir_path),
+                    "user": eff_user or "current",
+                })
+
+        if service_info and service_info["protect_system"] == "strict":
+            if not any(_is_subpath(dir_path, root) for root in rw_roots):
+                violations.append({
+                    "check": "writable_paths",
+                    "code": "dir_outside_systemd_read_write_paths",
+                    "file": toml_path.name,
+                    "unit": service_info["unit"],
+                    "key": key_label,
+                    "dir": str(dir_path),
+                })
+    return violations
+
+
+def run_preflight_node(
+    *,
+    etc_dir: Path,
+    systemd_dir: Path | None = None,
+    feeder_toml: Path | None = None,
+    service_user: str | None = None,
+    var_lib_root: Path = Path("/var/lib"),
+) -> dict[str, Any]:
+    """Run all node-wide preflight checks and return a redacted report dict."""
+    violations: list[dict[str, Any]] = []
+
+    env_files = sorted(p for p in etc_dir.glob("*.env") if not _is_backup_or_ignored(p))
+    violations.extend(check_key_slots(env_files))
+
+    feeder_path = feeder_toml or (etc_dir / "feeder.toml")
+    feeder_cfg: dict[str, Any] = {}
+    if feeder_path.is_file():
+        with feeder_path.open("rb") as fh:
+            feeder_cfg = tomllib.load(fh)
+    else:
+        violations.append({
+            "check": "feeder_alignment",
+            "code": "missing_feeder_toml",
+            "file": feeder_path.name,
+        })
+
+    services_by_toml: dict[Path, dict[str, Any]] = {}
+    scanned_units: list[str] = []
+    dormant_units: list[str] = []
+    if systemd_dir is not None and systemd_dir.is_dir():
+        for unit_path in sorted(systemd_dir.glob("aleph-tx-*.service")):
+            info = parse_systemd_service(unit_path)
+            cond_paths: list[str] = info["condition_paths"]
+            if cond_paths and all(not Path(p).resolve(strict=False).exists() for p in cond_paths):
+                dormant_units.append(unit_path.name)
+                continue
+            if info["toml_refs"]:
+                scanned_units.append(unit_path.name)
+            for ref in info["toml_refs"]:
+                norm_ref = Path(ref).resolve(strict=False)
+                services_by_toml[norm_ref] = info
+                if not norm_ref.is_file():
+                    violations.append({
+                        "check": "systemd_alignment",
+                        "code": "missing_strategy_toml",
+                        "unit": unit_path.name,
+                        "file": Path(ref).name,
+                    })
+
+    feeder_res = feeder_path.resolve(strict=False)
+    toml_files = sorted(
+        p
+        for p in etc_dir.glob("*.toml")
+        if p.resolve(strict=False) != feeder_res and not _is_backup_or_ignored(p)
+    )
+    active_tomls = [p for p in toml_files if p.resolve(strict=False) in services_by_toml]
+    target_tomls = active_tomls if active_tomls else toml_files
+
+    for toml_path in target_tomls:
+        with toml_path.open("rb") as fh:
+            cfg = tomllib.load(fh)
+        violations.extend(check_mode_coherence(toml_path, cfg))
+        if feeder_cfg:
+            violations.extend(check_feeder_alignment(toml_path, cfg, feeder_cfg))
+        violations.extend(
+            check_writable_paths(
+                toml_path,
+                cfg,
+                services_by_toml.get(toml_path.resolve(strict=False)),
+                service_user=service_user,
+                var_lib_root=var_lib_root,
+            )
+        )
+
+    return {
+        "schema": "alephtx_preflight_node_v1",
+        "passed": len(violations) == 0,
+        "violation_count": len(violations),
+        "scanned": {
+            "env_files": [p.name for p in env_files if p.name != "monitor.env"],
+            "strategy_tomls": [p.name for p in target_tomls],
+            "systemd_units": scanned_units,
+            "dormant_units": dormant_units,
+        },
+        "violations": violations,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="AlephTX cross-process Oasis node preflight auditor (ARCH-05)")
+    ap.add_argument("--etc-dir", type=Path, default=Path("/etc/aleph-tx"))
+    ap.add_argument("--systemd-dir", type=Path, default=Path("/etc/systemd/system"))
+    ap.add_argument("--feeder-toml", type=Path, default=None)
+    ap.add_argument("--service-user", default=None)
+    ap.add_argument("--check", action="store_true", help="Accepted for explicit read-only invocation parity")
+    args = ap.parse_args(argv)
+
+    report = run_preflight_node(
+        etc_dir=args.etc_dir,
+        systemd_dir=args.systemd_dir,
+        feeder_toml=args.feeder_toml,
+        service_user=args.service_user,
+    )
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

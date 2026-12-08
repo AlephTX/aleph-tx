@@ -349,3 +349,138 @@ fn adverse_requote_cancels_on_unfavorable_move_while_holding_favorable_drift() {
         "favorable downward shift within 15 ticks must hold Sell"
     );
 }
+
+#[test]
+fn small_capital_boundary_matrix_covers_lot_quantization_and_single_slot_limits() {
+    for (clip_usd, max_inv_usd, expected_qty) in [
+        (15.0, 15.0, 0.02),
+        (20.0, 20.0, 0.02),
+        (50.0, 50.0, 0.07),
+        (250.0, 250.0, 0.36),
+    ] {
+        let mut cfg = slot_cfg(clip_usd, max_inv_usd);
+        cfg.entry_edge_bps = -1.0;
+        cfg.validate().expect("valid matrix config");
+        let mut eng = ArcusRhTurnoverEngine::new(cfg).unwrap();
+
+        let s1 = eng
+            .on_book(
+                10_000,
+                slot_book(693.55, 693.56, 10_000),
+                slot_book(694.00, 694.10, 10_000),
+            )
+            .unwrap();
+        assert_eq!(
+            s1.quote_action_len, 2,
+            "clip={clip_usd} expected both open quotes"
+        );
+        for act in s1.quote_slice().iter().flatten() {
+            match *act {
+                QuoteActionKind::PlacePostOnly { price, qty, .. } => {
+                    assert!(
+                        (qty - expected_qty).abs() <= 1e-9,
+                        "clip={clip_usd} got qty={qty} expected={expected_qty}"
+                    );
+                    assert!(qty * price >= 10.0 - 1e-9);
+                }
+                other => panic!("unexpected action for clip={clip_usd}: {other:?}"),
+            }
+        }
+        // Single-slot cap must tolerate 1-tick drift without self-cancel loops.
+        let s2 = eng
+            .on_book(
+                10_100,
+                slot_book(693.56, 693.57, 10_100),
+                slot_book(694.01, 694.11, 10_100),
+            )
+            .unwrap();
+        assert_eq!(s2.quote_action_len, 0);
+    }
+
+    // At $800/unit, $15 clip quantizes to 0.01 ($8 < $10 min_notional_usd) -> suppresses open safely.
+    let mut small_cfg = slot_cfg(15.0, 15.0);
+    small_cfg.entry_edge_bps = -1.0;
+    let mut small_eng = ArcusRhTurnoverEngine::new(small_cfg).unwrap();
+    let suppressed = small_eng
+        .on_book(
+            10_000,
+            slot_book(799.99, 800.01, 10_000),
+            slot_book(800.50, 800.60, 10_000),
+        )
+        .unwrap();
+    assert_eq!(suppressed.quote_action_len, 0);
+}
+
+#[test]
+fn net_unhedged_limit_halts_when_orphan_cap_raised_to_two_x_clip_on_20usd_tier() {
+    let mut cfg = slot_cfg(20.0, 20.0);
+    cfg.max_orphan_notional_usd = 40.0;
+    cfg.max_net_unhedged_usd = Some(20.0);
+    cfg.validate().unwrap();
+    let mut eng = ArcusRhTurnoverEngine::new(cfg).unwrap();
+
+    // Seed book mid ~$693.555.
+    eng.on_book(
+        10_000,
+        slot_book(693.55, 693.56, 10_000),
+        slot_book(694.00, 694.10, 10_000),
+    )
+    .unwrap();
+
+    // +0.02 MU unhedged (~$13.87 < $20.0): remains within NetUnhedgedLimit and Orphan cap.
+    eng.reconcile_positions(10_050, 0.02, 0.0).unwrap();
+    eng.on_book(
+        10_100,
+        slot_book(693.55, 693.56, 10_100),
+        slot_book(694.00, 694.10, 10_100),
+    )
+    .unwrap();
+    assert_eq!(eng.halt_reason(), None);
+
+    // +0.03 MU unhedged (~$20.81 > $20.0, < $40.0): NetUnhedgedLimit halts cleanly.
+    eng.reconcile_positions(10_150, 0.03, 0.0).unwrap();
+    eng.on_book(
+        10_200,
+        slot_book(693.55, 693.56, 10_200),
+        slot_book(694.00, 694.10, 10_200),
+    )
+    .unwrap();
+    assert_eq!(eng.halt_reason(), Some(HaltReason::NetUnhedgedLimit));
+}
+
+#[test]
+fn immediate_hedge_pricing_l1_depth_gate_at_20usd_tier() {
+    let mut cfg = slot_cfg(20.0, 20.0);
+    cfg.entry_edge_bps = 1.0;
+    cfg.immediate_hedge_pricing = ImmediateHedgePricingConfig {
+        enabled: true,
+        spread_floor_bps: 1.0,
+        decouple_basis_ewma: true,
+        min_rh_l1_depth_fraction: 1.0,
+        carry_profit_exit_bps: 0.0,
+    };
+    cfg.validate().unwrap();
+    let mut eng = ArcusRhTurnoverEngine::new(cfg).unwrap();
+
+    let thin_bid_rh = VenueBook {
+        bid_px: 693.00,
+        ask_px: 694.00,
+        bid_sz: 0.02, // ~$13.86 < $20 clip -> blocks Buy open
+        ask_sz: 0.04, // ~$27.76 >= $20 clip -> allows Sell open
+        source_ms: 10_000,
+        receipt_ms: 10_000,
+    };
+    let step = eng
+        .on_book(10_000, slot_book(693.55, 693.56, 10_000), thin_bid_rh)
+        .unwrap();
+    let sides: Vec<OrderSide> = step
+        .quote_slice()
+        .iter()
+        .flatten()
+        .filter_map(|a| match *a {
+            QuoteActionKind::PlacePostOnly { side, .. } => Some(side),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sides, vec![OrderSide::Sell]);
+}
