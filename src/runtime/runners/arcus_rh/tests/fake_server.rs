@@ -12,6 +12,7 @@ pub(super) struct FakeVenueState {
     pub(super) arcus_pos: f64,
     pub(super) rh_pos: f64,
     pub(super) rh_tx_time: u64,
+    pub(super) rh_order_tx_time: Option<u64>,
     pub(super) rh_active_orders: usize,
     pub(super) arcus_open_orders: Vec<serde_json::Value>,
     pub(super) arcus_order_history: Vec<serde_json::Value>,
@@ -350,7 +351,7 @@ async fn handle_fake_request(
                     let filled = s.rh_fill_qty_on_send;
                     rows.push(json!({"client_order_index":req["coi"], "market_index":15, "owner_account_index":1,
                         "filled_base_amount":filled.to_string(), "filled_quote_amount":(filled*req["price"].as_f64().unwrap()).to_string(),
-                        "transaction_time":s.rh_tx_time,"status":if filled>0.0 {"filled"} else {"canceled"}}));
+                        "transaction_time": s.rh_order_tx_time.unwrap_or(s.rh_tx_time),"status":if filled>0.0 {"filled"} else {"canceled"}}));
                 }
             }
             (200, json!(rows))

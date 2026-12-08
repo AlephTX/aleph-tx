@@ -169,13 +169,52 @@ impl ArcusLighterWs {
         now_ms: u64,
         on_signed: &mut (dyn FnMut(i64) -> Result<()> + Send),
     ) -> Result<i64> {
-        let params = LighterOrderParams {
-            side: to_lighter_side(side),
-            size: qty,
-            price: limit_price,
-            order_type: LighterOrderType::Ioc,
-            reduce_only: false,
-        };
+        self.place_ioc_order(
+            lt,
+            LighterOrderParams {
+                side: to_lighter_side(side),
+                size: qty,
+                price: limit_price,
+                order_type: LighterOrderType::Ioc,
+                reduce_only: false,
+            },
+            now_ms,
+            on_signed,
+        )
+        .await
+    }
+
+    pub(crate) async fn place_ioc_reduce_only(
+        &self,
+        lt: &LighterTrading,
+        side: OrderSide,
+        qty: f64,
+        limit_price: f64,
+        now_ms: u64,
+        on_signed: &mut (dyn FnMut(i64) -> Result<()> + Send),
+    ) -> Result<i64> {
+        self.place_ioc_order(
+            lt,
+            LighterOrderParams {
+                side: to_lighter_side(side),
+                size: qty,
+                price: limit_price,
+                order_type: LighterOrderType::Ioc,
+                reduce_only: true,
+            },
+            now_ms,
+            on_signed,
+        )
+        .await
+    }
+
+    async fn place_ioc_order(
+        &self,
+        lt: &LighterTrading,
+        params: LighterOrderParams,
+        now_ms: u64,
+        on_signed: &mut (dyn FnMut(i64) -> Result<()> + Send),
+    ) -> Result<i64> {
         if let Some(ref ws_arc) = self.session {
             let mut ws = ws_arc.lock().await;
             let res = lt

@@ -136,6 +136,8 @@ check_stopped_units() {
     aleph-tx-arcus-xyz.service
     aleph-tx-entropy-lighter.service
     aleph-tx-arcus-rh.service
+    aleph-tx-arcus-core-mu.service
+    aleph-tx-xyz-lighter.service
   )
   local unit rc properties load active
   for unit in "${units[@]}"; do

@@ -105,3 +105,35 @@ pub(crate) fn default_min_order_size() -> f64 {
 pub(crate) fn default_min_notional_usd() -> f64 {
     10.0
 }
+pub(crate) fn default_inventory_skew_bps() -> f64 {
+    1.5
+}
+pub(crate) fn default_max_improve_ticks() -> u32 {
+    1
+}
+pub(crate) fn default_requote_threshold_ticks() -> u32 {
+    1
+}
+
+/// Evaluates whether an active resting Arcus quote should be canceled due to symmetric target
+/// drift or (when configured) tighter adverse-selection drift toward immediate fill.
+pub(crate) fn should_requote_active_slot(
+    side: OrderSide,
+    slot_price: f64,
+    target_px: f64,
+    tick_size: f64,
+    requote_threshold_ticks: u32,
+    adverse_requote_threshold_ticks: Option<u32>,
+) -> bool {
+    let drift_ticks = ((slot_price - target_px).abs() / tick_size).round();
+    if drift_ticks > f64::from(requote_threshold_ticks) {
+        return true;
+    }
+    adverse_requote_threshold_ticks.is_some_and(|adverse_lim| {
+        let adverse_ticks = match side {
+            OrderSide::Buy => ((slot_price - target_px) / tick_size).round(),
+            OrderSide::Sell => ((target_px - slot_price) / tick_size).round(),
+        };
+        adverse_ticks > f64::from(adverse_lim)
+    })
+}

@@ -272,3 +272,80 @@ fn reducing_active_order_stays_when_exact_and_cancels_if_pos_shrinks() {
         } if *order_seq == sell_seq
     )));
 }
+
+#[test]
+fn adverse_requote_cancels_on_unfavorable_move_while_holding_favorable_drift() {
+    let mut cfg = slot_cfg(20.0, 20.0);
+    cfg.entry_edge_bps = -1.0;
+    cfg.requote_threshold_ticks = 15;
+    cfg.adverse_requote_threshold_ticks = Some(2);
+    let mut eng = ArcusRhTurnoverEngine::new(cfg).unwrap();
+
+    // Place Buy and Sell around 693.555 / 694.05.
+    let s1 = eng
+        .on_book(
+            1_000,
+            slot_book(693.55, 693.56, 1_000),
+            slot_book(694.00, 694.10, 1_000),
+        )
+        .unwrap();
+    let buy_seq = s1
+        .quote_slice()
+        .iter()
+        .flatten()
+        .find_map(|a| match *a {
+            QuoteActionKind::PlacePostOnly {
+                side: OrderSide::Buy,
+                order_seq,
+                ..
+            } => Some(order_seq),
+            _ => None,
+        })
+        .expect("initial Buy order");
+    let sell_seq = s1
+        .quote_slice()
+        .iter()
+        .flatten()
+        .find_map(|a| match *a {
+            QuoteActionKind::PlacePostOnly {
+                side: OrderSide::Sell,
+                order_seq,
+                ..
+            } => Some(order_seq),
+            _ => None,
+        })
+        .expect("initial Sell order");
+
+    // RH moves DOWN by 5 ticks ($0.05): Buy faces adverse selection -> MUST cancel Buy,
+    // while Sell moves further from fill (favorable drift 5 <= 15) -> holds Sell.
+    let s2 = eng
+        .on_book(
+            1_100,
+            slot_book(693.55, 693.56, 1_100),
+            slot_book(693.95, 694.05, 1_100),
+        )
+        .unwrap();
+    let buy_canceled = s2.quote_slice().iter().flatten().any(|a| {
+        matches!(
+            a,
+            QuoteActionKind::Cancel {
+                side: OrderSide::Buy,
+                order_seq,
+            } if *order_seq == buy_seq
+        )
+    });
+    let sell_canceled = s2.quote_slice().iter().flatten().any(|a| {
+        matches!(
+            a,
+            QuoteActionKind::Cancel {
+                side: OrderSide::Sell,
+                order_seq,
+            } if *order_seq == sell_seq
+        )
+    });
+    assert!(buy_canceled, "adverse downward shift must cancel Buy");
+    assert!(
+        !sell_canceled,
+        "favorable downward shift within 15 ticks must hold Sell"
+    );
+}

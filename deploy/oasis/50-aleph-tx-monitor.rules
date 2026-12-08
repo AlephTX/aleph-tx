@@ -3,7 +3,8 @@ polkit.addRule(function (action, subject) {
   var unit = action.lookup("unit");
   if (action.id == "org.freedesktop.systemd1.manage-units" &&
       subject.user == "aleph-tx" &&
-      (unit == "aleph-tx-live.service" || unit == "aleph-tx-arcus-xyz.service") &&
+      (unit == "aleph-tx-live.service" || unit == "aleph-tx-arcus-xyz.service" ||
+       unit == "aleph-tx-arcus-core-mu.service" || unit == "aleph-tx-xyz-lighter.service") &&
       action.lookup("verb") == "stop") {
     return polkit.Result.YES;
   }

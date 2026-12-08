@@ -731,37 +731,40 @@ impl LighterWsSession {
             }
         }
         let now_inst = Instant::now();
+        let make_ev = |next_pos: Decimal, raw_tx: Option<u64>| {
+            let prev_same_tx = self
+                .position
+                .as_ref()
+                .filter(|prev| prev.position == next_pos)
+                .and_then(|prev| prev.transaction_time);
+            PositionEvidence {
+                account_index: self.account_index,
+                market_id: self.market_id,
+                position: next_pos,
+                transaction_time: raw_tx.filter(|&t| t > 0).or(prev_same_tx),
+                requested_at: now_inst,
+                received_at: now_inst,
+            }
+        };
         if channel.starts_with("account_all_positions") {
             if let Some(tx) = transaction_time {
                 self.watermarks
                     .observe_all_positions_snapshot(self.account_index, tx);
             }
             let next_pos = found.as_ref().map_or(Decimal::ZERO, |p| p.signed_position);
-            let tx_time = found
+            let raw_tx = found
                 .as_ref()
                 .and_then(|p| p.transaction_time)
-                .or(transaction_time)
-                .filter(|&t| t > 0);
-            self.position = Some(PositionEvidence {
-                account_index: self.account_index,
-                market_id: self.market_id,
-                position: next_pos,
-                transaction_time: tx_time,
-                requested_at: now_inst,
-                received_at: now_inst,
-            });
+                .or(transaction_time);
+            self.position = Some(make_ev(next_pos, raw_tx));
             if is_snapshot {
                 self.positions_snapshot_received = true;
             }
         } else if let Some(p) = found {
-            self.position = Some(PositionEvidence {
-                account_index: self.account_index,
-                market_id: self.market_id,
-                position: p.signed_position,
-                transaction_time: p.transaction_time.or(transaction_time).filter(|&t| t > 0),
-                requested_at: now_inst,
-                received_at: now_inst,
-            });
+            self.position = Some(make_ev(
+                p.signed_position,
+                p.transaction_time.or(transaction_time),
+            ));
             if is_snapshot {
                 self.positions_snapshot_received = true;
             }

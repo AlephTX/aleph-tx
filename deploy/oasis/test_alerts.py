@@ -511,5 +511,88 @@ class NotifyUnitFailureCliTest(unittest.TestCase):
         self.assertEqual(alerts_main(["--notify-unit-failure", "aleph-tx-arcus-xyz.service"]), 0)
 
 
+class CrossVenueExposureAndNewUnitsTest(unittest.TestCase):
+    def test_new_live_units_alert_only_when_failed(self):
+        base = {
+            "services": {
+                "aleph-tx-feeder": {"ActiveState": "active"},
+                "aleph-tx-live": {"ActiveState": "inactive"},
+                "aleph-tx-arcus-xyz": {"ActiveState": "inactive"},
+                "aleph-tx-arcus-core-mu": {"ActiveState": "inactive"},
+                "aleph-tx-xyz-lighter": {"ActiveState": "not-found"},
+            },
+            "markets": [],
+        }
+        self.assertEqual(evaluate(base, summary(), NOW), [])
+
+        failed = {
+            **base,
+            "services": {
+                **base["services"],
+                "aleph-tx-arcus-core-mu": {"ActiveState": "failed", "Result": "exit-code"},
+                "aleph-tx-xyz-lighter": {"ActiveState": "failed", "Result": "exit-code"},
+            },
+        }
+        self.assertEqual(
+            [(a["key"], a["severity"]) for a in evaluate(failed, summary(), NOW)],
+            [("arcus_core_mu_failed", CRITICAL), ("xyz_lighter_failed", CRITICAL)],
+        )
+
+    def test_cross_venue_naked_exposure_alert_and_delta_neutral_suppression(self):
+        st = {
+            "services": {"aleph-tx-feeder": {"ActiveState": "active"}},
+            "markets": [],
+            "accounts": {
+                "Arcus": {"state": "ready", "positions": [{"symbol": "MU-USD", "size": "0.02"}]},
+                "Lighter": {"state": "ready", "positions": [{"symbol": "NVDA", "size": "-0.384"}]},
+                "TradeXYZ": {"state": "ready", "positions": [{"symbol": "xyz:NVDA", "size": "0.384"}]},
+                "BULK": {"state": "unconfigured"},
+            },
+        }
+        got = evaluate(st, summary(), NOW)
+        self.assertEqual([(a["key"], a["severity"]) for a in got], [("naked_exposure_MU", CRITICAL)])
+        self.assertIn("+0.02", got[0]["message"])
+
+        degraded = {
+            **st,
+            "accounts": {
+                **st["accounts"],
+                "Lighter": {"state": "error", "error": "HTTP 405"},
+            },
+        }
+        res_deg = evaluate(degraded, summary(), NOW)
+        self.assertEqual(res_deg, [])
+        self.assertIn("naked_exposure_MU", res_deg.hold_keys)
+        self.assertIn("naked_exposure_", res_deg.hold_prefixes)
+        self.assertNotIn("naked_exposure_NVDA", [a["key"] for a in res_deg])
+
+        # Alerter must still hold naked_exposure_MU if the venue holding MU errors out.
+        sent = []
+        alerter = Alerter("https://hooks.example/x", post=lambda _, body: sent.append(body), clock=lambda: 1.0)
+        alerter.update(got)
+        arcus_down = {
+            **st,
+            "accounts": {
+                "Arcus": {"state": "error", "error": "timeout"},
+                "Lighter": {"state": "ready", "positions": [{"symbol": "NVDA", "size": "-0.384"}]},
+                "TradeXYZ": {"state": "ready", "positions": [{"symbol": "xyz:NVDA", "size": "0.384"}]},
+            },
+        }
+        held = alerter.update(evaluate(arcus_down, summary(), NOW))
+        self.assertEqual([a["key"] for a in held], ["naked_exposure_MU"])
+        self.assertEqual(len(sent), 1)
+        flat = {
+            **st,
+            "accounts": {
+                "Arcus": {"state": "ready", "positions": []},
+                "Lighter": {"state": "ready", "positions": [{"symbol": "NVDA", "size": "-0.384"}]},
+                "TradeXYZ": {"state": "ready", "positions": [{"symbol": "xyz:NVDA", "size": "0.384"}]},
+            },
+        }
+        self.assertEqual(alerter.update(evaluate(flat, summary(), NOW)), [])
+        self.assertEqual(len(sent), 2)
+        self.assertIn("[resolved]", sent[1]["text"])
+
+
 if __name__ == "__main__":
     unittest.main()

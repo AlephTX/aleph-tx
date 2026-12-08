@@ -30,12 +30,68 @@ def _alert(key, severity, message):
 
 
 class AlertEvaluation(list):
-    """Alert list carrying unavailable hold keys and observed target identifiers."""
+    """Alert list carrying unavailable hold keys/prefixes and observed target identifiers."""
 
-    def __init__(self, alerts=(), *, hold_keys=(), observed_targets=None):
+    def __init__(self, alerts=(), *, hold_keys=(), hold_prefixes=(), observed_targets=None):
         super().__init__(alerts)
         self.hold_keys = frozenset(hold_keys)
+        self.hold_prefixes = tuple(hold_prefixes)
         self.observed_targets = dict(observed_targets or {})
+
+
+def _normalize_base_symbol(symbol):
+    """Map venue symbol (`MU-USD`, `xyz:NVDA`, `io:NVDA`) to a canonical base asset."""
+    clean = str(symbol or "").strip()
+    if ":" in clean:
+        clean = clean.split(":", 1)[1]
+    upper = clean.upper()
+    for suffix in ("-USD", "-USDC", "-PERP"):
+        if upper.endswith(suffix):
+            return upper[: -len(suffix)]
+    return upper
+
+
+def _evaluate_cross_venue_exposure(alerts, hold_keys, hold_prefixes, accounts):
+    if not isinstance(accounts, dict) or not accounts:
+        return
+    degraded = []
+    legs_by_base = {}
+    for venue, snap in accounts.items():
+        if not isinstance(snap, dict):
+            continue
+        state = snap.get("state")
+        if state == "unconfigured":
+            continue
+        if state != "ready":
+            degraded.append(venue)
+            continue
+        for pos in snap.get("positions") or ():
+            base = _normalize_base_symbol(pos.get("symbol"))
+            if not base:
+                continue
+            try:
+                size = float(pos.get("size"))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(size):
+                continue
+            legs_by_base.setdefault(base, []).append((venue, size))
+
+    if degraded:
+        hold_prefixes.add("naked_exposure_")
+        for base in legs_by_base:
+            hold_keys.add(f"naked_exposure_{base}")
+        return
+
+    for base, legs in sorted(legs_by_base.items()):
+        net = sum(sz for _, sz in legs)
+        if abs(net) > 1e-6:
+            detail = "，".join(f"{v} {sz:+.6g}" for v, sz in legs)
+            alerts.append(_alert(
+                f"naked_exposure_{base}",
+                CRITICAL,
+                f"跨所裸敞口 {base} 净头寸 {net:+.6g}（{detail}）",
+            ))
 
 
 def _evaluate_session_alerts(
@@ -124,6 +180,14 @@ def evaluate(status, summary, now_ms):
     if arcus.get("ActiveState") == "failed":
         alerts.append(_alert("arcus_live_failed", CRITICAL,
                              f"Arcus-XYZ 套利策略异常退出 ({arcus.get('Result', 'unknown')})"))
+    for unit_name, key, label in (
+        ("aleph-tx-arcus-core-mu", "arcus_core_mu_failed", "Arcus-Core MU 策略"),
+        ("aleph-tx-xyz-lighter", "xyz_lighter_failed", "XYZ-Lighter 套利策略"),
+    ):
+        svc = services.get(unit_name, {})
+        if svc.get("ActiveState") == "failed":
+            alerts.append(_alert(key, CRITICAL,
+                                 f"{label}异常退出 ({svc.get('Result', 'unknown')})"))
 
     for market in (status or {}).get("markets", []):
         if market.get("optional"):
@@ -165,8 +229,10 @@ def evaluate(status, summary, now_ms):
         )
 
     hold_keys = set()
+    hold_prefixes = set()
     observed_targets = {}
     status_dict = status or {}
+    _evaluate_cross_venue_exposure(alerts, hold_keys, hold_prefixes, status_dict.get("accounts"))
 
     if "disk" in status_dict:
         disk = status_dict.get("disk")
@@ -244,6 +310,7 @@ def evaluate(status, summary, now_ms):
     return AlertEvaluation(
         sorted(alerts, key=lambda a: (order[a["severity"]], a["key"])),
         hold_keys=hold_keys,
+        hold_prefixes=hold_prefixes,
         observed_targets=observed_targets,
     )
 
@@ -262,6 +329,7 @@ class Alerter:
     def update(self, alerts):
         now = int(self.clock() * 1000)
         hold_keys = getattr(alerts, "hold_keys", frozenset())
+        hold_prefixes = getattr(alerts, "hold_prefixes", ())
         observed_targets = getattr(alerts, "observed_targets", {})
         with self.lock:
             current = {}
@@ -287,7 +355,11 @@ class Alerter:
                     and obs_target is not None
                     and obs_target != prev_target
                 )
-                if key in hold_keys or target_mismatch:
+                if (
+                    key in hold_keys
+                    or any(key.startswith(prefix) for prefix in hold_prefixes)
+                    or target_mismatch
+                ):
                     current[key] = previous
                     next_targets[key] = prev_target
                 else:

@@ -53,6 +53,11 @@ pub enum Command {
         env_path: PathBuf,
         confirm_live_canary: bool,
     },
+    FlattenOnce {
+        config: PathBuf,
+        env_path: PathBuf,
+        confirm_live_canary: bool,
+    },
 }
 
 pub fn parse_command(args: &[String]) -> Result<Command> {
@@ -76,7 +81,9 @@ pub fn parse_command(args: &[String]) -> Result<Command> {
         "--probe-public" => parse_probe_public(args),
         "--replay" => parse_replay(args),
         "--shadow" => parse_shadow(args),
-        "--canary-preflight" | "--canary" => parse_canary(args, first == "--canary"),
+        "--canary-preflight" => parse_canary(args, CanaryAction::Preflight),
+        "--canary" => parse_canary(args, CanaryAction::Live),
+        "--flatten-once" => parse_canary(args, CanaryAction::FlattenOnce),
         _ => bail!("{USAGE}"),
     }
 }
@@ -166,7 +173,14 @@ fn parse_shadow(args: &[String]) -> Result<Command> {
     })
 }
 
-fn parse_canary(args: &[String], is_live: bool) -> Result<Command> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CanaryAction {
+    Preflight,
+    Live,
+    FlattenOnce,
+}
+
+fn parse_canary(args: &[String], action: CanaryAction) -> Result<Command> {
     ensure!(args.len() >= 2, "{USAGE}");
     let config = PathBuf::from(&args[1]);
     let mut env_path: Option<PathBuf> = None;
@@ -184,18 +198,30 @@ fn parse_canary(args: &[String], is_live: bool) -> Result<Command> {
         i += 1;
     }
     let env_path = env_path.context("--env <file> is required")?;
-    if is_live {
-        ensure!(
-            confirm_live_canary,
-            "--canary requires explicit --confirm-live-canary authorization flag"
-        );
-        Ok(Command::CanaryLive {
-            config,
-            env_path,
-            confirm_live_canary,
-        })
-    } else {
-        Ok(Command::CanaryPreflight { config, env_path })
+    match action {
+        CanaryAction::Live => {
+            ensure!(
+                confirm_live_canary,
+                "--canary requires explicit --confirm-live-canary authorization flag"
+            );
+            Ok(Command::CanaryLive {
+                config,
+                env_path,
+                confirm_live_canary,
+            })
+        }
+        CanaryAction::FlattenOnce => {
+            ensure!(
+                confirm_live_canary,
+                "--flatten-once requires explicit --confirm-live-canary authorization flag"
+            );
+            Ok(Command::FlattenOnce {
+                config,
+                env_path,
+                confirm_live_canary,
+            })
+        }
+        CanaryAction::Preflight => Ok(Command::CanaryPreflight { config, env_path }),
     }
 }
 
@@ -458,5 +484,10 @@ pub async fn run_cli(args: &[String]) -> Result<()> {
             env_path,
             confirm_live_canary,
         } => run_canary_live(&config, &env_path, confirm_live_canary).await,
+        Command::FlattenOnce {
+            config,
+            env_path,
+            confirm_live_canary,
+        } => super::live::run_flatten_once(&config, &env_path, confirm_live_canary).await,
     }
 }

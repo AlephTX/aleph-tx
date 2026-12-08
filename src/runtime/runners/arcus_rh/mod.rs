@@ -16,6 +16,7 @@
 //!     `--confirm-live-canary`, or dirty journal).
 
 mod cli;
+mod emergency;
 mod fills;
 mod lighter_ws;
 mod live;
@@ -26,6 +27,7 @@ mod reconcile;
 #[cfg(test)]
 mod tests;
 mod venues;
+mod wire;
 
 use crate::exchange::Side as LighterSide;
 use crate::exchanges::arcus::{
@@ -52,7 +54,7 @@ use std::time::Duration;
 pub use cli::{Command, parse_command, run_cli};
 pub use preflight::{load_config, run_canary_preflight, run_check, validate_l1_address_isolation};
 
-pub(crate) const USAGE: &str = "Usage: arcus_rh_turnover --check <config.toml> | --probe-public [--samples N] [--arcus-symbol S] [--rh-market-id ID] | --replay <config.toml> --tape <jsonl> [--strict-through-prob P] | --shadow <config.toml> [--duration-secs N] | --canary-preflight <config.toml> --env <env_file> | --canary <config.toml> --env <env_file> --confirm-live-canary";
+pub(crate) const USAGE: &str = "Usage: arcus_rh_turnover --check <config.toml> | --probe-public [--samples N] [--arcus-symbol S] [--rh-market-id ID] | --replay <config.toml> --tape <jsonl> [--strict-through-prob P] | --shadow <config.toml> [--duration-secs N] | --canary-preflight <config.toml> --env <env_file> | --canary <config.toml> --env <env_file> --confirm-live-canary | --flatten-once <config.toml> --env <env_file> --confirm-live-canary";
 
 pub(crate) const CRED_KEYS: &[&str] = &[
     "ARCUS_ACCOUNT_ADDRESS",

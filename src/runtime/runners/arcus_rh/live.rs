@@ -457,23 +457,15 @@ pub(crate) async fn run_canary_live_with_api<C: Clock + 'static>(
     )
     .await;
     if let Err(ref err) = res {
-        let _ = api.arcus_cancel_all().await;
-        let open_orders_arcus = api.arcus_open_orders().await.ok().map(|v| v.len());
-        let open_orders_rh = api.rh_active_orders_count().await.ok();
-        let arc_pos = api.arcus_positions().await.ok();
-        let rh_pos = api
-            .rh_position_and_equity(false)
-            .await
-            .ok()
-            .map(|s| s.position);
+        let audit = super::emergency::emergency_fail_safe_on_error(cfg, api, clock).await;
         let journal_ns = journal_ns_from_ms(clock.now_unix_ms()).unwrap_or(JournalNs(0));
         let _ = journal.write_shutdown_unverified_with_positions(
             err.to_string(),
             Some(turnover_shutdown_audit(
-                open_orders_arcus,
-                open_orders_rh,
-                arc_pos,
-                rh_pos,
+                audit.open_orders_arcus,
+                audit.open_orders_rh,
+                audit.arc_pos,
+                audit.rh_pos,
             )),
             journal_ns,
         );
@@ -481,29 +473,14 @@ pub(crate) async fn run_canary_live_with_api<C: Clock + 'static>(
     res
 }
 
-pub async fn run_canary_live(
-    config_path: &Path,
+async fn build_live_venue_api(
+    cfg: &ArcusRhTurnoverConfig,
     env_path: &Path,
-    confirm_live_canary: bool,
-) -> Result<()> {
-    let cfg = load_config(config_path)?;
-    cfg.validate_live_canary(confirm_live_canary)?;
-    let journal_lock_path = cfg.journal_path.with_extension("lock");
-    let _process_lock = ProcessLockGuard::acquire(&journal_lock_path)?;
-    let pin_core = std::env::var("ALEPH_PIN_CORE")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok());
-    if let Err(err) = pin_current_thread_core(pin_core) {
-        tracing::warn!(error = %err, "core affinity pinning skipped in live runner");
-    }
-    if let Err(err) = lock_current_memory() {
-        tracing::warn!(error = %err, "mlockall(MCL_CURRENT) skipped in live runner");
-    }
-
+) -> Result<(LiveVenueApi, SystemClock)> {
     let env_map = read_env_map(env_path)?;
     let (arc_account, arc_key, arc_idx, arc_addr) = parse_arcus_creds(&env_map)?;
-    validate_env_l1_isolation(&cfg, &arc_addr, &env_map)?;
-    let (rh_account_idx, _rh_chain) = validate_lighter_rh_env(&cfg, &env_map)?;
+    validate_env_l1_isolation(cfg, &arc_addr, &env_map)?;
+    let (rh_account_idx, _rh_chain) = validate_lighter_rh_env(cfg, &env_map)?;
     let lighter_creds = LighterCredentials::from_env(|k| env_map.get(k).cloned())?;
     let expected_domain = if cfg.lighter_domain == "core" {
         LighterDomain::CoreMainnet
@@ -559,19 +536,84 @@ pub async fn run_canary_live(
     validate_lot_multiple(cfg.lot_size, arc_market.step_size, "Arcus stepSize")?;
 
     let clock = SystemClock;
-    let api = LiveVenueApi {
-        arc_net,
-        arc_account,
-        arc_market,
-        arc_info,
-        arc_trading,
-        lighter_trading,
-        lighter_ws,
-        http,
-        rh_url,
-        rh_account_idx,
+    Ok((
+        LiveVenueApi {
+            arc_net,
+            arc_account,
+            arc_market,
+            arc_info,
+            arc_trading,
+            lighter_trading,
+            lighter_ws,
+            http,
+            rh_url,
+            rh_account_idx,
+            clock,
+        },
         clock,
-    };
+    ))
+}
+
+pub async fn run_flatten_once(
+    config_path: &Path,
+    env_path: &Path,
+    confirm_live_canary: bool,
+) -> Result<()> {
+    let cfg = load_config(config_path)?;
+    cfg.validate_live_canary(confirm_live_canary)?;
+    let journal_lock_path = cfg.journal_path.with_extension("lock");
+    let _process_lock = ProcessLockGuard::acquire(&journal_lock_path)?;
+    let mut dl_lock_path = cfg.daily_loss_state_path.as_os_str().to_owned();
+    dl_lock_path.push(".lock");
+    let _dl_lock = ProcessLockGuard::acquire(Path::new(&dl_lock_path))?;
+
+    let (api, clock) = build_live_venue_api(&cfg, env_path).await?;
+    if cfg.ws_first_execution {
+        for _ in 0..100 {
+            if !api.rh_drain_ws_entry_blocked(clock.now_unix_ms()).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let audit = super::emergency::flatten_both_legs_once(&cfg, &api, &clock, 200, 200).await?;
+    let _ = api.arcus_disarm_cancel_lease().await;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "mode": "flatten_once",
+            "symbol": cfg.symbol,
+            "arcus_symbol": cfg.arcus_symbol,
+            "arc_pos": audit.arc_pos,
+            "rh_pos": audit.rh_pos,
+            "open_orders_arcus": audit.open_orders_arcus,
+            "open_orders_rh": audit.open_orders_rh,
+            "flattened_qty": audit.flattened_qty,
+        }))?
+    );
+    Ok(())
+}
+
+pub async fn run_canary_live(
+    config_path: &Path,
+    env_path: &Path,
+    confirm_live_canary: bool,
+) -> Result<()> {
+    let cfg = load_config(config_path)?;
+    cfg.validate_live_canary(confirm_live_canary)?;
+    let journal_lock_path = cfg.journal_path.with_extension("lock");
+    let _process_lock = ProcessLockGuard::acquire(&journal_lock_path)?;
+    let pin_core = std::env::var("ALEPH_PIN_CORE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok());
+    if let Err(err) = pin_current_thread_core(pin_core) {
+        tracing::warn!(error = %err, "core affinity pinning skipped in live runner");
+    }
+    if let Err(err) = lock_current_memory() {
+        tracing::warn!(error = %err, "mlockall(MCL_CURRENT) skipped in live runner");
+    }
+
+    let (api, clock) = build_live_venue_api(&cfg, env_path).await?;
     let (_latch, shutdown) = spawn_shutdown_bridge()?;
     run_canary_live_with_api(
         &cfg,

@@ -9,6 +9,8 @@ pub mod ws_codec;
 mod ws_ext_tests;
 pub mod ws_session;
 #[cfg(test)]
+mod ws_session_rollover_tests;
+#[cfg(test)]
 mod ws_session_tests;
 
 pub(crate) fn valid_market_id(id: i64) -> bool {

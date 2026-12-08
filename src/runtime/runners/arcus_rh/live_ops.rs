@@ -469,13 +469,20 @@ pub(crate) async fn verify_rh_hedge_fill<C: Clock + 'static>(
                 bail!("RH terminal quantity outside hedge bounds");
             }
             let delta = (snap.position - *state.prev_rh_pos) * spec.dispatch.side.sign();
-            if snap.transaction_time.is_some_and(|ts| {
-                ts >= order.transaction_time
-                    && state
-                        .prev_rh_tx_time
-                        .is_none_or(|prev| ts > prev || (filled == 0.0 && ts == prev))
-            }) && (delta - filled).abs() <= 1e-9
-            {
+            let ts_ok = if filled > 0.0 {
+                snap.transaction_time.is_some_and(|ts| {
+                    ts >= order.transaction_time
+                        && state.prev_rh_tx_time.is_none_or(|prev| ts > prev)
+                })
+            } else {
+                // Zero-fill IOC leaves exchange position timestamp unchanged (older than
+                // `order.transaction_time` or `None` after WS rollover); require no clock
+                // regression and zero position delta, then arm the delayed late-fill recheck.
+                state
+                    .prev_rh_tx_time
+                    .is_none_or(|prev| snap.transaction_time.is_none_or(|ts| ts >= prev))
+            };
+            if ts_ok && (delta - filled).abs() <= 1e-9 {
                 verified = Some((snap, order, filled));
                 break;
             }
@@ -519,9 +526,14 @@ pub(crate) async fn verify_rh_hedge_fill<C: Clock + 'static>(
                 open_orders_rh: Some(0),
             }),
         })?;
-    let zero_without_clock_advance =
-        filled == 0.0 && snap.transaction_time == *state.prev_rh_tx_time;
-    *state.prev_rh_tx_time = snap.transaction_time;
+    let zero_without_clock_advance = filled == 0.0
+        && (snap
+            .transaction_time
+            .is_none_or(|ts| ts < order.transaction_time)
+            || snap.transaction_time == *state.prev_rh_tx_time);
+    if let Some(ts) = snap.transaction_time {
+        *state.prev_rh_tx_time = Some(state.prev_rh_tx_time.map_or(ts, |prev| prev.max(ts)));
+    }
     *state.prev_rh_pos = snap.position;
     *state.rh_unverified_zero_fill_pending = zero_without_clock_advance;
     *state.rh_zero_fill_recheck_at_ms =

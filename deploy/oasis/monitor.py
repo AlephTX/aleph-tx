@@ -32,7 +32,14 @@ from telemetry_store import TelemetryStore
 
 ROOT = Path(__file__).resolve().parent
 MATRIX = "/run/aleph-tx-market/aleph-matrix"
-SERVICES = ("aleph-tx-feeder", "aleph-tx-monitor", "aleph-tx-live", "aleph-tx-arcus-xyz")
+SERVICES = (
+    "aleph-tx-feeder",
+    "aleph-tx-monitor",
+    "aleph-tx-live",
+    "aleph-tx-arcus-xyz",
+    "aleph-tx-arcus-core-mu",
+    "aleph-tx-xyz-lighter",
+)
 # Layout in feeder/shm/matrix.go; symbol and exchange IDs in feeder/exchanges/common.go.
 NUM_SYMBOLS = 2048
 NUM_EXCHANGES = 12
@@ -92,7 +99,12 @@ def parse_retention_days(raw, default=14.0):
 
 RETENTION_DAYS = parse_retention_days(os.environ.get("ALEPH_MONITOR_RETENTION_DAYS", "14"))
 PRUNE_INTERVAL = 3600
-LIVE_UNITS = ("aleph-tx-live.service", "aleph-tx-arcus-xyz.service")
+LIVE_UNITS = (
+    "aleph-tx-live.service",
+    "aleph-tx-arcus-xyz.service",
+    "aleph-tx-arcus-core-mu.service",
+    "aleph-tx-xyz-lighter.service",
+)
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
         ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png",
         ".ico": "image/x-icon", ".json": "application/json", ".woff2": "font/woff2",

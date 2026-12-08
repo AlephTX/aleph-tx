@@ -1325,6 +1325,8 @@ class ExpandOnlyMigrationAndDeployTest(unittest.TestCase):
                 "aleph-tx-arcus-xyz.service",
                 "aleph-tx-entropy-lighter.service",
                 "aleph-tx-arcus-rh.service",
+                "aleph-tx-arcus-core-mu.service",
+                "aleph-tx-xyz-lighter.service",
             ):
                 self.assertIn(unit, calls)
 

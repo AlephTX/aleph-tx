@@ -19,10 +19,11 @@ use crate::transport::RejectEffect;
 use anyhow::{Context, Result, bail, ensure};
 pub use inputs::{MakerPlaceSubmit, TurnoverIntentOpenInput, TurnoverIntentTerminalInput};
 use inputs::{
-    default_arcus_exchange_id, default_arcus_symbol, default_lighter_domain,
-    default_lighter_rh_exchange_id, default_lighter_rh_market_id, default_lot_size,
-    default_min_notional_usd, default_min_order_size, default_network, default_symbol,
-    default_symbol_id, default_tick_size, default_true, validate_network_and_domain,
+    default_arcus_exchange_id, default_arcus_symbol, default_inventory_skew_bps,
+    default_lighter_domain, default_lighter_rh_exchange_id, default_lighter_rh_market_id,
+    default_lot_size, default_max_improve_ticks, default_min_notional_usd, default_min_order_size,
+    default_network, default_requote_threshold_ticks, default_symbol, default_symbol_id,
+    default_tick_size, default_true, should_requote_active_slot, validate_network_and_domain,
     validate_static_precision,
 };
 use rust_decimal::Decimal;
@@ -79,15 +80,6 @@ fn default_lead_ewma_tau_ms() -> f64 {
 }
 fn default_max_lead_shift_bps() -> f64 {
     5.0
-}
-fn default_inventory_skew_bps() -> f64 {
-    1.5
-}
-fn default_max_improve_ticks() -> u32 {
-    1
-}
-fn default_requote_threshold_ticks() -> u32 {
-    1
 }
 fn default_hedge_delay_ms() -> u64 {
     DEFAULT_HEDGE_DELAY_MS
@@ -313,6 +305,9 @@ pub struct ArcusRhTurnoverConfig {
     pub max_improve_ticks: u32,
     #[serde(default = "default_requote_threshold_ticks")]
     pub requote_threshold_ticks: u32,
+    /// Optional tighter requote tolerance (ticks) for adverse drift only; `None` keeps symmetric behavior.
+    #[serde(default)]
+    pub adverse_requote_threshold_ticks: Option<u32>,
     /// Mandatory non-zero Lighter-RH taker hedge latency (330 ms default; 0 rejected by `--check`).
     /// Used for offline deterministic replay when `replay_hedge_delay_ms` is unset.
     #[serde(default = "default_hedge_delay_ms")]
@@ -453,6 +448,7 @@ impl Default for ArcusRhTurnoverConfig {
             inventory_skew_bps: default_inventory_skew_bps(),
             max_improve_ticks: default_max_improve_ticks(),
             requote_threshold_ticks: default_requote_threshold_ticks(),
+            adverse_requote_threshold_ticks: None,
             hedge_delay_ms: default_hedge_delay_ms(),
             live_hedge_dispatch_delay_ms: DEFAULT_LIVE_HEDGE_DISPATCH_DELAY_MS,
             replay_hedge_delay_ms: None,
@@ -2074,8 +2070,14 @@ impl ArcusRhTurnoverEngine {
                     // Wait for cancel ack or passive fill; never overwrite a cancel-in-flight slot.
                 }
                 SlotStatus::Active => {
-                    let drift_ticks =
-                        ((self.slots[idx].price - target_px).abs() / self.cfg.tick_size).round();
+                    let drifted = should_requote_active_slot(
+                        side,
+                        self.slots[idx].price,
+                        target_px,
+                        self.cfg.tick_size,
+                        self.cfg.requote_threshold_ticks,
+                        self.cfg.adverse_requote_threshold_ticks,
+                    );
                     let size_mismatch_in_drain =
                         in_drain && (self.slots[idx].remaining_qty - desired_qty).abs() > 1e-9;
                     let exceeds_room = self.slots[idx].remaining_qty > room_base + 1e-9;
@@ -2084,7 +2086,7 @@ impl ArcusRhTurnoverEngine {
                         || exceeds_room
                         || (side == OrderSide::Buy && self.slots[idx].price >= arc_book.ask_px)
                         || (side == OrderSide::Sell && self.slots[idx].price <= arc_book.bid_px);
-                    if invalid_now || drift_ticks > f64::from(self.cfg.requote_threshold_ticks) {
+                    if invalid_now || drifted {
                         self.slots[idx].status = SlotStatus::CancelPending;
                         actions.push_quote(QuoteActionKind::Cancel {
                             side,

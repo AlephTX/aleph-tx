@@ -8,6 +8,8 @@ else
     aleph-tx-arcus-xyz.service
     aleph-tx-entropy-lighter.service
     aleph-tx-arcus-rh.service
+    aleph-tx-arcus-core-mu.service
+    aleph-tx-xyz-lighter.service
   )
 fi
 for unit in "${units[@]}"; do

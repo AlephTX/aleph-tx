@@ -1,5 +1,6 @@
 mod breakers_and_risk;
 mod cli_check_replay;
+mod emergency_flatten;
 mod fake_api;
 mod fake_server;
 mod fills_pagination;
@@ -10,6 +11,7 @@ mod rh_hedge_and_lease;
 mod wire_journal_parity;
 mod ws_reconnect;
 mod ws_recovery;
+mod zero_fill_ioc;
 
 use super::live_ops::CanaryLoopOptions;
 use crate::order_budget::IpReadBucketGuard;
