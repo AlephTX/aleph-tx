@@ -53,6 +53,7 @@ pub(crate) struct WsEventCtx<'a> {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PrivateWsRecoveryState {
+    pub(crate) ws_configured: bool,
     pub(crate) healthy: bool,
     pub(crate) seen_orders_snapshot: bool,
     pub(crate) seen_fills_snapshot: bool,

@@ -1,0 +1,188 @@
+use super::tests::{ADDR, far_deadline, frame, open_row, order_delta, test_cfg};
+use super::*;
+use serde_json::json;
+
+#[tokio::test]
+async fn touched_is_bounded_and_overflow_fails_the_reply_for_retry() {
+    let mut tracker = AccountSequenceTracker::default();
+    let mut conn = ConnState::default();
+    let (tx, mut rx) = mpsc::channel(16);
+    conn.track_in_flight(
+        5,
+        ReconcileOrigin {
+            gap: None,
+            market: None,
+        },
+        far_deadline(),
+    );
+    for i in 0..(MAX_TOUCHED_ORDERS + 10) {
+        conn.touch(&format!("o{i}"), Some(i as u64));
+    }
+    assert_eq!(conn.touched.len(), MAX_TOUCHED_ORDERS);
+    assert!(conn.touched_overflow);
+    let reply = json!({"method": "orders", "id": 5, "status": 200,
+                       "result": {"openOrders": [], "recentClosedOrders": []}})
+    .to_string();
+    assert!(matches!(
+        frame(&reply, &mut tracker, &mut conn, &tx).await,
+        FrameAction::ReconcileFailed { .. }
+    ));
+    assert!(
+        rx.try_recv().is_err(),
+        "an unorderable reply is not emitted"
+    );
+    assert!(!conn.touched_overflow && conn.touched.is_empty());
+}
+
+#[tokio::test]
+async fn unanswered_get_orders_is_retried_by_the_stream_loop() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = ws.next().await;
+        for msg in [
+            json!({
+                "type": "subscribed",
+                "channel": "orders",
+                "id": ADDR,
+                "accountIndex": 0,
+                "contents": {
+                    "isSnapshot": true,
+                    "lastSequenceId": 100,
+                    "openOrders": [],
+                    "recentClosedOrders": []
+                }
+            })
+            .to_string(),
+            order_delta("o", "OPEN", "1.0", 105),
+        ] {
+            let _ = ws.send(Message::Text(msg.into())).await;
+        }
+        // Never answer the `get orders`.
+        while ws.next().await.is_some() {}
+    });
+    let mut cfg = ArcusPrivateWsConfig::new(url, ADDR, 0).unwrap();
+    cfg.channels = vec![PrivateChannel::Orders];
+    cfg.auto_reconnect = false;
+    cfg.get_orders_timeout = Duration::from_millis(50);
+    let (client, mut rx) = ArcusPrivateWs::spawn(cfg).unwrap();
+    let mut ids = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                PrivateWsEvent::ReconciliationRequested {
+                    id,
+                    prev_seq,
+                    new_seq,
+                } => {
+                    assert_eq!((prev_seq, new_seq), (100, 105));
+                    ids.push(id);
+                    if ids.len() == 2 {
+                        break;
+                    }
+                }
+                PrivateWsEvent::StreamLost { reason, .. } => panic!("lost: {reason}"),
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        ids,
+        vec![1, 2],
+        "the unanswered request is retried with a new id"
+    );
+    client.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn flexible_u64_fields_and_empty_or_alt_order_deltas_do_not_drop_stream() {
+    let mut tracker = AccountSequenceTracker::default();
+    let mut conn = ConnState::default();
+    let (tx, mut rx) = mpsc::channel(16);
+    let cfg = test_cfg();
+
+    // 1. Empty delta object `{ "isSnapshot": false }` does not trigger parse error.
+    let empty_delta = json!({
+        "type": "channel_data",
+        "channel": "orders",
+        "contents": { "isSnapshot": false }
+    })
+    .to_string();
+    assert!(matches!(
+        frame(&empty_delta, &mut tracker, &mut conn, &tx).await,
+        FrameAction::None
+    ));
+    assert!(rx.try_recv().is_err());
+
+    // 2. String-encoded timestamps/sequences and `orderUpdates` array decode cleanly.
+    let alt_orders = json!({
+        "type": "channel_data",
+        "channel": "orders",
+        "contents": {
+            "orderUpdates": [{
+                "orderId": "ord-s1",
+                "clientId": "c-s1",
+                "marketId": 16,
+                "side": "BUY",
+                "status": "OPEN",
+                "price": "691.91",
+                "originalSize": "0.02",
+                "remainingSize": "0.02",
+                "createdAt": "1796701714695106",
+                "updatedAt": "1796701714695107",
+                "sequenceNumber": "101"
+            }]
+        }
+    })
+    .to_string();
+    assert!(matches!(
+        handle_private_frame(&alt_orders, &cfg, &mut tracker, &mut conn, &tx)
+            .await
+            .unwrap(),
+        FrameAction::None
+    ));
+    let Some(PrivateWsEvent::OrderUpdates { orders, .. }) = rx.try_recv().ok() else {
+        panic!("expected OrderUpdates event");
+    };
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].sequence_number, Some(101));
+    assert_eq!(orders[0].created_at, Some(1_796_701_714_695_106));
+
+    // 3. String-encoded createdAt / sequenceNumber in `userFills` delta decodes cleanly.
+    let str_fill = json!({
+        "type": "channel_data",
+        "channel": "userFills",
+        "isSnapshot": false,
+        "contents": [{
+            "tradeId": "tr-s1",
+            "orderId": open_row("ord-s1", 101)["orderId"],
+            "marketId": 16,
+            "side": "BUY",
+            "size": "0.02",
+            "price": "691.91",
+            "fee": "0",
+            "role": "MAKER",
+            "createdAt": "1796701714700000",
+            "sequenceNumber": "102"
+        }]
+    })
+    .to_string();
+    assert!(matches!(
+        handle_private_frame(&str_fill, &cfg, &mut tracker, &mut conn, &tx)
+            .await
+            .unwrap(),
+        FrameAction::None
+    ));
+    let Some(PrivateWsEvent::FillUpdates { fills, .. }) = rx.try_recv().ok() else {
+        panic!("expected FillUpdates event");
+    };
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].created_at, 1_796_701_714_700_000);
+    assert_eq!(fills[0].sequence_number, Some(102));
+}

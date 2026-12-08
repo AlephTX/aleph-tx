@@ -40,7 +40,7 @@ pub(crate) struct CanaryLoopOptions {
 impl Default for CanaryLoopOptions {
     fn default() -> Self {
         Self {
-            fills_min_interval_ms: 1_000,
+            fills_min_interval_ms: 3_000,
             valuation_refresh_interval_ms: 60_000,
             hedge_verify_initial_delay_ms: None,
             hedge_verify_max_attempts: 12,

@@ -100,12 +100,33 @@ pub(crate) async fn handle_private_ws_event<C: Clock>(
     let target_market_id = ctx.api.arcus_market_id();
     match event {
         PrivateWsEvent::Connected { connection_epoch } => {
+            tracing::info!(connection_epoch, "Arcus private WS event: connected");
             if connection_epoch > 1 {
                 ctx.ws_state
                     .mark_stream_interrupted(ctx.cursor.last_fill_ts_us);
             }
         }
-        PrivateWsEvent::GracefulReconnect { .. } | PrivateWsEvent::StreamLost { .. } => {
+        PrivateWsEvent::GracefulReconnect {
+            connection_epoch,
+            reason,
+        } => {
+            tracing::info!(
+                connection_epoch,
+                reason,
+                "Arcus private WS event: graceful reconnect"
+            );
+            ctx.ws_state
+                .mark_stream_interrupted(ctx.cursor.last_fill_ts_us);
+        }
+        PrivateWsEvent::StreamLost {
+            connection_epoch,
+            reason,
+        } => {
+            tracing::warn!(
+                connection_epoch,
+                %reason,
+                "Arcus private WS event: stream lost"
+            );
             ctx.ws_state
                 .mark_stream_interrupted(ctx.cursor.last_fill_ts_us);
         }
@@ -119,6 +140,8 @@ pub(crate) async fn handle_private_ws_event<C: Clock>(
             recent_closed_orders,
             ..
         } => {
+            let open_len = open_orders.len();
+            let closed_len = recent_closed_orders.len();
             for ord in open_orders {
                 apply_ws_order_update(ctx, &ord, now_ms, false, clock).await?;
             }
@@ -163,6 +186,12 @@ pub(crate) async fn handle_private_ws_event<C: Clock>(
             }
             ctx.ws_state.seen_orders_snapshot = true;
             ctx.ws_state.try_mark_healthy(true);
+            tracing::info!(
+                open_orders = open_len,
+                recent_closed = closed_len,
+                ws_healthy = ctx.ws_state.healthy,
+                "Arcus private WS orders snapshot"
+            );
         }
         PrivateWsEvent::OrderUpdates { orders, .. } => {
             for ord in orders {
@@ -170,6 +199,7 @@ pub(crate) async fn handle_private_ws_event<C: Clock>(
             }
         }
         PrivateWsEvent::FillsSnapshot { mut fills, .. } => {
+            let fills_len = fills.len();
             fills.sort_by(|a, b| {
                 a.created_at
                     .cmp(&b.created_at)
@@ -206,6 +236,11 @@ pub(crate) async fn handle_private_ws_event<C: Clock>(
             }
             ctx.ws_state.seen_fills_snapshot = true;
             ctx.ws_state.try_mark_healthy(true);
+            tracing::info!(
+                fills = fills_len,
+                ws_healthy = ctx.ws_state.healthy,
+                "Arcus private WS fills snapshot"
+            );
         }
         PrivateWsEvent::FillUpdates { mut fills, .. } => {
             fills.sort_by(|a, b| {

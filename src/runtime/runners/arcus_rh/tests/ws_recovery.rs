@@ -548,3 +548,89 @@ async fn apply_arcus_fill_and_ws_terminal_refuse_cross_order_identity_conflict()
     assert_eq!(jraw3.matches("\"intent_terminal\"").count(), 2);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn configured_ws_blocks_entries_until_initial_snapshots_then_places_quotes() {
+    let clock = SystemClock;
+    let dir = test_dir("ws_startup_gate");
+    let shm_path = dir.join("bbo.shm");
+    let now_ns = clock.now_unix_ns();
+    write_test_shm_file(
+        &shm_path,
+        1005,
+        7,
+        8,
+        Some((99.98, 100.02, 5.0, 5.0, now_ns)),
+        Some((99.99, 100.01, 5.0, 5.0, now_ns)),
+    );
+    let mut cfg = base_live_test_cfg(&dir, &shm_path);
+    cfg.poll_interval_ms = 20;
+
+    let server = spawn_fake_venue(FakeVenueState {
+        arcus_equity: 250.0,
+        rh_equity: 250.0,
+        rh_tx_time: 100,
+        ..Default::default()
+    })
+    .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+    let st_ws = server.state.clone();
+    let places_before_snap = Arc::new(AtomicUsize::new(0));
+    let places_before_snap_ws = places_before_snap.clone();
+    let ws_task = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut ws = accept_async(stream).await.unwrap();
+        for _ in 0..4 {
+            let _ = ws.next().await;
+        }
+        // Hold off sending OrdersSnapshot/FillsSnapshot for ~90ms while ticks run.
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        places_before_snap_ws.store(st_ws.lock().await.seen_arcus_places.len(), Ordering::SeqCst);
+        for msg in [
+            json!({
+                "type": "subscribed", "channel": "orders",
+                "contents": { "isSnapshot": true, "lastSequenceId": 10, "openOrders": [], "recentClosedOrders": [] }
+            }),
+            json!({
+                "type": "subscribed", "channel": "userFills",
+                "contents": { "isSnapshot": true, "fills": [] }
+            }),
+        ] {
+            let _ = ws.send(Message::Text(msg.to_string().into())).await;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = ws.close(None).await;
+    });
+
+    let api = HttpFakeVenueApi::new(server.base_url.clone());
+    let _ = run_canary_live_with_api(
+        &cfg,
+        true,
+        &api,
+        std::future::pending::<&'static str>(),
+        CanaryLoopOptions {
+            fills_min_interval_ms: 3_000,
+            max_ticks: Some(12),
+            private_ws_enabled: true,
+            private_ws_url_override: Some(ws_url),
+            ..Default::default()
+        },
+        &clock,
+    )
+    .await;
+    let _ = ws_task.await;
+    assert_eq!(
+        places_before_snap.load(Ordering::SeqCst),
+        0,
+        "must not submit entries while ArcusPrivateWs snapshots are pending"
+    );
+    let places_after = server.state.lock().await.seen_arcus_places.len();
+    assert!(
+        places_after > 0,
+        "expected entries once OrdersSnapshot + FillsSnapshot mark WS healthy"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

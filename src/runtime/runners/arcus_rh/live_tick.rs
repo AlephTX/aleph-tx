@@ -533,9 +533,11 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                 } else {
                     OrderIntentClass::RiskIncreasingEntry
                 };
+                let arc_ws_unhealthy = rt.ws_state.ws_configured && !rt.ws_state.healthy;
                 let ws_blocks_entry = !is_reducing
                     && (rt.ws_state.needs_fill_backfill
                         || rt.ws_state.position_mismatch_active
+                        || arc_ws_unhealthy
                         || rh_ws_blocked);
                 let arc_order_ok = rt
                     .arcus_budget
@@ -581,6 +583,7 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                             is_reducing,
                             lease_ok,
                             arc_backfill = rt.ws_state.needs_fill_backfill,
+                            arc_ws_unhealthy,
                             arc_pos_mismatch = rt.ws_state.position_mismatch_active,
                             rh_ws_blocked,
                             arc_order_ok,

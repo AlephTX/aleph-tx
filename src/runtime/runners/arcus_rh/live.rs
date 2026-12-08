@@ -250,6 +250,7 @@ pub(crate) async fn run_canary_live_inner<C: Clock + 'static>(
         ws_handle = Some(handle);
         ws_rx = Some(rx);
     }
+    rt.ws_state.ws_configured = ws_rx.is_some();
 
     let mut tick_count = 0_u64;
     let mut drain_started_ms: Option<u64> = None;

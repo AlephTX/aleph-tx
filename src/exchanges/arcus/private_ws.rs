@@ -216,6 +216,22 @@ where
     }
 }
 
+fn deserialize_u64_flexible<'de, D>(deserializer: D) -> std::result::Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum U64OrStr {
+        Num(u64),
+        Str(String),
+    }
+    match U64OrStr::deserialize(deserializer)? {
+        U64OrStr::Num(n) => Ok(n),
+        U64OrStr::Str(s) => s.trim().parse::<u64>().map_err(serde::de::Error::custom),
+    }
+}
+
 fn deserialize_opt_u64_flexible<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Option<u64>, D::Error>
@@ -285,11 +301,11 @@ pub struct ArcusWsOrder {
     pub cancel_reason: Option<String>,
     #[serde(default)]
     pub rejection_reason: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_u64_flexible")]
     pub sequence_number: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_u64_flexible")]
     pub created_at: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_u64_flexible")]
     pub updated_at: Option<u64>,
 }
 
@@ -328,8 +344,9 @@ pub struct ArcusWsFill {
     pub remaining_size: Option<Decimal>,
     #[serde(default)]
     pub position_effect: Option<String>,
+    #[serde(deserialize_with = "deserialize_u64_flexible")]
     pub created_at: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_u64_flexible")]
     pub sequence_number: Option<u64>,
     #[serde(default)]
     pub liquidation: Option<ArcusLiquidationInfo>,
@@ -350,7 +367,7 @@ pub struct ArcusWsPosition {
     pub entry_price: Option<Decimal>,
     #[serde(default, deserialize_with = "deserialize_opt_decimal_flexible")]
     pub unrealized_pnl: Option<Decimal>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_u64_flexible")]
     pub sequence_number: Option<u64>,
 }
 
@@ -368,7 +385,11 @@ pub struct ArcusWsAccountSnapshot {
     pub free_collateral: Decimal,
     #[serde(deserialize_with = "deserialize_decimal_flexible")]
     pub net_quote_balance: Decimal,
-    #[serde(default, alias = "sequenceNumber")]
+    #[serde(
+        default,
+        alias = "sequenceNumber",
+        deserialize_with = "deserialize_opt_u64_flexible"
+    )]
     pub last_sequence_id: Option<u64>,
 }
 
@@ -1619,6 +1640,11 @@ async fn run_private_ws_loop(
                 connection_epoch: epoch,
             })
             .await;
+        tracing::info!(
+            connection_epoch = epoch,
+            channels = cfg.channels.len(),
+            "Arcus private WS connected"
+        );
 
         let mut next_rpc_id: u64 = 1;
         let mut conn = ConnState::default();
@@ -1745,7 +1771,27 @@ async fn run_private_ws_loop(
                                     break;
                                 }
                                 Err(err) => {
-                                    lost_reason = Some(format!("private frame parse error: {err}"));
+                                    let (frame_type, channel) =
+                                        serde_json::from_str::<serde_json::Value>(text.as_str())
+                                            .ok()
+                                            .map_or_else(
+                                                || ("invalid_json".to_owned(), "unknown".to_owned()),
+                                                |v| {
+                                                    (
+                                                        v.get("type")
+                                                            .and_then(|x| x.as_str())
+                                                            .unwrap_or("unknown")
+                                                            .to_owned(),
+                                                        v.get("channel")
+                                                            .and_then(|x| x.as_str())
+                                                            .unwrap_or("none")
+                                                            .to_owned(),
+                                                    )
+                                                },
+                                            );
+                                    lost_reason = Some(format!(
+                                        "private frame parse error (type={frame_type}, channel={channel}): {err}"
+                                    ));
                                     break;
                                 }
                             }
@@ -1946,6 +1992,11 @@ async fn run_private_ws_loop(
         }
 
         let reason = lost_reason.unwrap_or_else(|| "private WS disconnected".to_owned());
+        tracing::warn!(
+            connection_epoch = epoch,
+            %reason,
+            "Arcus private WS stream lost; reconnecting"
+        );
         metrics.stream_lost_count.fetch_add(1, Ordering::Relaxed);
         let _ = event_tx
             .send(PrivateWsEvent::StreamLost {
@@ -2437,13 +2488,18 @@ fn parse_orders_delta(contents: &serde_json::Value) -> Result<Vec<ArcusWsOrder>>
     if contents.is_array() {
         return Ok(serde_json::from_value(contents.clone())?);
     }
-    if let Some(arr) = contents.get("orders").and_then(|v| v.as_array()) {
-        return Ok(serde_json::from_value(serde_json::Value::Array(
-            arr.clone(),
-        ))?);
+    for key in ["orders", "orderUpdates", "updates", "data"] {
+        if let Some(arr) = contents.get(key).and_then(|v| v.as_array()) {
+            return Ok(serde_json::from_value(serde_json::Value::Array(
+                arr.clone(),
+            ))?);
+        }
     }
     if let Some(obj) = contents.get("order") {
         return Ok(vec![serde_json::from_value(obj.clone())?]);
+    }
+    if contents.is_object() && contents.get("orderId").is_none() {
+        return Ok(Vec::new());
     }
     Ok(vec![serde_json::from_value(contents.clone())?])
 }
@@ -2504,6 +2560,10 @@ fn parse_account_snapshot(contents: &serde_json::Value) -> Result<ArcusWsAccount
     }
     serde_json::from_value(normalized).context("invalid Arcus account snapshot")
 }
+
+#[cfg(test)]
+#[path = "private_ws_tests.rs"]
+mod extra_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2797,17 +2857,17 @@ mod tests {
         );
     }
 
-    const ADDR: &str = "0x11111111111111111111111111111111111111ab";
+    pub(super) const ADDR: &str = "0x11111111111111111111111111111111111111ab";
 
-    fn test_cfg() -> ArcusPrivateWsConfig {
+    pub(super) fn test_cfg() -> ArcusPrivateWsConfig {
         ArcusPrivateWsConfig::new("wss://api.arcus.xyz/v1/ws", ADDR, 0).unwrap()
     }
 
-    fn far_deadline() -> Instant {
+    pub(super) fn far_deadline() -> Instant {
         Instant::now() + Duration::from_secs(3_600)
     }
 
-    fn order_delta(order_id: &str, status: &str, remaining: &str, seq: u64) -> String {
+    pub(super) fn order_delta(order_id: &str, status: &str, remaining: &str, seq: u64) -> String {
         json!({
             "type": "channel_data",
             "channel": "orders",
@@ -2848,7 +2908,7 @@ mod tests {
         .to_string()
     }
 
-    fn open_row(order_id: &str, seq: u64) -> serde_json::Value {
+    pub(super) fn open_row(order_id: &str, seq: u64) -> serde_json::Value {
         json!({
             "orderId": order_id, "clientId": "c1", "marketId": 15, "side": "BUY",
             "status": "OPEN", "price": "125.00", "originalSize": "1.0",
@@ -2856,7 +2916,7 @@ mod tests {
         })
     }
 
-    async fn frame(
+    pub(super) async fn frame(
         raw: &str,
         tracker: &mut AccountSequenceTracker,
         conn: &mut ConnState,
@@ -3605,91 +3665,5 @@ mod tests {
             FrameAction::None
         ));
         assert!(rx.try_recv().is_err());
-    }
-
-    #[tokio::test]
-    async fn touched_is_bounded_and_overflow_fails_the_reply_for_retry() {
-        let mut tracker = AccountSequenceTracker::default();
-        let mut conn = ConnState::default();
-        let (tx, mut rx) = mpsc::channel(16);
-        conn.track_in_flight(
-            5,
-            ReconcileOrigin {
-                gap: None,
-                market: None,
-            },
-            far_deadline(),
-        );
-        for i in 0..(MAX_TOUCHED_ORDERS + 10) {
-            conn.touch(&format!("o{i}"), Some(i as u64));
-        }
-        assert_eq!(conn.touched.len(), MAX_TOUCHED_ORDERS);
-        assert!(conn.touched_overflow);
-        let reply = json!({"method": "orders", "id": 5, "status": 200,
-                           "result": {"openOrders": [], "recentClosedOrders": []}})
-        .to_string();
-        assert!(matches!(
-            frame(&reply, &mut tracker, &mut conn, &tx).await,
-            FrameAction::ReconcileFailed { .. }
-        ));
-        assert!(
-            rx.try_recv().is_err(),
-            "an unorderable reply is not emitted"
-        );
-        assert!(!conn.touched_overflow && conn.touched.is_empty());
-    }
-
-    #[tokio::test]
-    async fn unanswered_get_orders_is_retried_by_the_stream_loop() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let Ok((stream, _)) = listener.accept().await else {
-                return;
-            };
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-            let _ = ws.next().await;
-            for msg in [
-                orders_snapshot(100, json!([])),
-                order_delta("o", "OPEN", "1.0", 105),
-            ] {
-                let _ = ws.send(Message::Text(msg.into())).await;
-            }
-            // Never answer the `get orders`.
-            while ws.next().await.is_some() {}
-        });
-        let mut cfg = ArcusPrivateWsConfig::new(url, ADDR, 0).unwrap();
-        cfg.channels = vec![PrivateChannel::Orders];
-        cfg.auto_reconnect = false;
-        cfg.get_orders_timeout = Duration::from_millis(50);
-        let (client, mut rx) = ArcusPrivateWs::spawn(cfg).unwrap();
-        let mut ids = Vec::new();
-        let _ = tokio::time::timeout(Duration::from_secs(5), async {
-            while let Some(ev) = rx.recv().await {
-                match ev {
-                    PrivateWsEvent::ReconciliationRequested {
-                        id,
-                        prev_seq,
-                        new_seq,
-                    } => {
-                        assert_eq!((prev_seq, new_seq), (100, 105));
-                        ids.push(id);
-                        if ids.len() == 2 {
-                            break;
-                        }
-                    }
-                    PrivateWsEvent::StreamLost { reason, .. } => panic!("lost: {reason}"),
-                    _ => {}
-                }
-            }
-        })
-        .await;
-        assert_eq!(
-            ids,
-            vec![1, 2],
-            "the unanswered request is retried with a new id"
-        );
-        client.shutdown().await;
-        server.abort();
     }
 }
