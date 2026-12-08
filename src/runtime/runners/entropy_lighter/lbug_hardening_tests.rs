@@ -637,6 +637,7 @@ async fn shutdown_flatten_polls_past_transient_open_order_and_flattens_residual(
                 before_pos: Decimal::ZERO,
                 hl_oid: Some(8901),
                 lighter_coi: None,
+                expires_after_ms: None,
             }),
         }),
         &mut active_reservations,

@@ -626,6 +626,7 @@ async fn run_shutdown_case(
                 before_pos: Decimal::ZERO,
                 hl_oid: None,
                 lighter_coi: Some(701),
+                expires_after_ms: None,
             }),
         }),
         &mut active_reservations,

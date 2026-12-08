@@ -130,6 +130,7 @@ fn mk_meta(
         before_pos: d(before_pos),
         hl_oid,
         lighter_coi,
+        expires_after_ms: None,
     }
 }
 

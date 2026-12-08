@@ -25,6 +25,9 @@ use std::collections::HashMap;
 const RECONCILE_MAX_ATTEMPTS: usize = 12;
 const RECONCILE_BASE_MS: u64 = 100;
 const RECONCILE_MAX_BACKOFF_MS: u64 = 1_000;
+/// Safety margin past a signed Hyperliquid action's `expiresAfter` before
+/// proving non-execution from `OrderLookup::Unknown` + unchanged position.
+pub(crate) const HL_EXPIRY_PROOF_SAFETY_MARGIN_MS: u64 = 1_500;
 
 #[derive(Debug, Clone)]
 pub(crate) struct TrackedOrderMeta {
@@ -37,6 +40,14 @@ pub(crate) struct TrackedOrderMeta {
     pub(crate) before_pos: Decimal,
     pub(crate) hl_oid: Option<u64>,
     pub(crate) lighter_coi: Option<i64>,
+    pub(crate) expires_after_ms: Option<u64>,
+}
+
+impl TrackedOrderMeta {
+    pub(crate) fn with_expires_after(mut self, expires_after_ms: Option<u64>) -> Self {
+        self.expires_after_ms = expires_after_ms;
+        self
+    }
 }
 
 pub(crate) struct TrackedReservation {
@@ -121,6 +132,39 @@ pub(crate) fn verify_hl_resting_cancel_terminal_with_watermark(
         after_pos,
         dex_state.time,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_hl_expired_unadmitted_zero_fill(
+    identity: &crate::live_hedge::IocIdentity<'_>,
+    resting_oid: Option<u64>,
+    before_pos: Decimal,
+    expires_after_ms: Option<u64>,
+    lookup: &hyperliquid::OrderLookup,
+    open_orders: &[hyperliquid::OpenOrder],
+    dex_state: &hyperliquid::AccountState,
+    coin: &str,
+) -> Result<bool> {
+    if resting_oid.is_some() {
+        return Ok(false);
+    }
+    let Some(exp_ms) = expires_after_ms else {
+        return Ok(false);
+    };
+    if !matches!(lookup, hyperliquid::OrderLookup::Unknown) {
+        return Ok(false);
+    }
+    if open_orders
+        .iter()
+        .any(|o| o.cloid.as_deref() == Some(identity.cloid))
+    {
+        return Ok(false);
+    }
+    if dex_state.time <= exp_ms.saturating_add(HL_EXPIRY_PROOF_SAFETY_MARGIN_MS) {
+        return Ok(false);
+    }
+    let after_pos = parse_hl_market_position(dex_state, coin)?;
+    Ok(after_pos == before_pos)
 }
 
 fn hl_reconcile_pending_reason(
@@ -378,7 +422,25 @@ pub(crate) fn settle_shutdown_reservations_from_evidence_with_px(
                         hl_coin,
                     ) {
                         Ok(Some(filled)) => Some((filled, None, "terminal".to_owned())),
-                        Ok(None) => None,
+                        Ok(None) => match verify_hl_expired_unadmitted_zero_fill(
+                            &identity,
+                            meta.hl_oid,
+                            meta.before_pos,
+                            meta.expires_after_ms,
+                            lookup,
+                            open,
+                            dex_state,
+                            hl_coin,
+                        ) {
+                            Ok(true) => {
+                                Some((Decimal::ZERO, None, "expired_unadmitted".to_owned()))
+                            }
+                            Ok(false) => None,
+                            Err(err) => {
+                                tracing::error!(error = %err, client_id = cid, "retaining HL shutdown reservation after expiry proof parse error");
+                                None
+                            }
+                        },
                         Err(err) => {
                             tracing::error!(error = %err, client_id = cid, "retaining HL shutdown reservation after lookup contradiction");
                             None
@@ -489,10 +551,11 @@ pub(crate) fn tracked_meta(
         before_pos,
         hl_oid,
         lighter_coi,
+        expires_after_ms: None,
     }
 }
 
-fn append_entropy_terminal(
+pub(crate) fn append_entropy_terminal(
     ctx: &mut LiveExecCtx<'_>,
     client_id: &str,
     oid: Option<String>,

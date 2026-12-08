@@ -20,6 +20,43 @@ use rust_decimal::prelude::ToPrimitive;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
+#[allow(clippy::too_many_arguments)]
+fn settle_oms_order_reconciled(
+    oms: &mut aleph_exec::UnifiedOms,
+    leg: SequentialLeg,
+    client_id: &str,
+    venue_order_id: Option<&str>,
+    is_buy: bool,
+    filled_qty: Decimal,
+    fill_px: Decimal,
+    mono_ns: aleph_domain::MonotonicNs,
+) {
+    let _ = oms.on_gateway_accepted_202(client_id, venue_order_id);
+    let id_ref = aleph_exec::OmsOrderIdRef::ClientId(client_id);
+    if filled_qty > Decimal::ZERO
+        && let Some(market_id) = oms.get_by_client_id(client_id).map(|o| o.market_id)
+    {
+        let _ = oms.on_fill(aleph_exec::OmsFill {
+            trade_id: format!("shutdown-{client_id}"),
+            order_id: venue_order_id.map(str::to_owned),
+            client_id: Some(client_id.to_owned()),
+            venue_id: leg.venue_id(),
+            market_id,
+            side: if is_buy {
+                aleph_exec::OmsSide::Buy
+            } else {
+                aleph_exec::OmsSide::Sell
+            },
+            fill_qty: filled_qty,
+            fill_price: fill_px.max(Decimal::ZERO),
+            fee: Decimal::ZERO,
+            timestamp_ns: mono_ns.0,
+        });
+    }
+    let _ = oms.on_reconciled_absent(id_ref, filled_qty);
+    let _ = oms.confirm_fill_coverage(id_ref, filled_qty);
+}
+
 fn owned_hl_order(ctx: &LiveExecCtx<'_>, coin: &str, cloid: Option<&str>) -> bool {
     coin == ctx.handles.hl_market.asset.name
         && cloid.is_some_and(|id| {
@@ -282,7 +319,7 @@ pub(crate) async fn verify_and_settle_shutdown_venues(
             .lighter_position_ws_or_rest(ctx.lighter_trading, now_ms),
     );
     if !ctx.active_reservations.is_empty() {
-        let pos_audit = ctx.engine.position_audit();
+        let engine = &mut *ctx.engine;
         let journal = &mut *ctx.journal;
         let owned = &mut ctx.owned;
         let clock = ctx.clock;
@@ -325,14 +362,24 @@ pub(crate) async fn verify_and_settle_shutdown_venues(
                 };
                 journal.append(&ExecutionJournalRecord::IntentTerminal {
                     client_id: meta.client_id.clone(),
-                    order_id,
+                    order_id: order_id.clone(),
                     status: format!("shutdown_reconciled:{status}"),
                     filled_qty: filled.to_string(),
                     avg_price: avg_px.map(|p| p.to_string()),
                     journal_ns: JournalNs(clock.now_unix_ns()),
-                    positions: Some(pos_audit.clone()),
+                    positions: Some(engine.position_audit()),
                 })?;
                 owned.record(meta.leg, meta.is_buy, filled);
+                settle_oms_order_reconciled(
+                    engine.oms_mut(),
+                    meta.leg,
+                    &meta.client_id,
+                    order_id.as_deref(),
+                    meta.is_buy,
+                    filled,
+                    avg_px.unwrap_or(meta.limit_price),
+                    clock.now_monotonic_ns(),
+                );
                 Ok(())
             },
         );
@@ -395,6 +442,7 @@ pub(crate) enum LiveLoopExit {
 }
 
 const SHUTDOWN_VERIFY_POLLS: usize = 5;
+const SHUTDOWN_HL_EXPIRY_VERIFY_POLLS: usize = 40;
 const POST_FLATTEN_VERIFY_POLLS: usize = 3;
 const SHUTDOWN_VERIFY_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(200);
 
@@ -444,11 +492,21 @@ pub(crate) async fn shutdown_flatten_if_needed(
     let e_tol = flat_tol_for_step(ctx.handles.constraints.entropy_step_size());
     let l_tol = flat_tol_for_step(ctx.handles.constraints.lighter_step_size());
     let cancel_errors = cancel_owned_venue_orders(ctx).await;
+    let awaiting_hl_expiry = ctx.active_reservations.values().any(|r| {
+        r.meta.leg == SequentialLeg::Entropy
+            && r.meta.hl_oid.is_none()
+            && r.meta.expires_after_ms.is_some()
+    });
+    let initial_polls = if awaiting_hl_expiry {
+        SHUTDOWN_HL_EXPIRY_VERIFY_POLLS
+    } else {
+        SHUTDOWN_VERIFY_POLLS
+    };
     let (settled_round, mut verify_ms) = verify_and_settle_shutdown_with_poll(
         ctx,
         cfg,
         now_ms,
-        SHUTDOWN_VERIFY_POLLS,
+        initial_polls,
         SHUTDOWN_VERIFY_POLL_STEP,
         false,
     )

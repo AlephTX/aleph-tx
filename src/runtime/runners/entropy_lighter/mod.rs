@@ -10,6 +10,9 @@ mod compound_shutdown_tests;
 mod flatten_cli;
 #[cfg(test)]
 mod followup_fixes_tests;
+mod hl_uncertain;
+#[cfg(test)]
+mod hl_uncertain_tests;
 #[cfg(test)]
 mod lbug_hardening_tests;
 mod live;

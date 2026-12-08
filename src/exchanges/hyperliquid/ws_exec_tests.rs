@@ -175,7 +175,11 @@ async fn hl_ws_exec_transmission_failed_falls_back_cleanly_while_disconnect_afte
     .await
     .unwrap_err();
     match err1 {
-        HlOrderDispatchError::Uncertain(e) => {
+        HlOrderDispatchError::Uncertain {
+            err: e,
+            expires_after_ms,
+        } => {
+            assert!(expires_after_ms.is_some());
             assert!(
                 !format!("{e:#}").contains("transmission"),
                 "expected REST fallback attempt error, got {e:#}"
@@ -199,7 +203,11 @@ async fn hl_ws_exec_transmission_failed_falls_back_cleanly_while_disconnect_afte
     .await
     .unwrap_err();
     match err2 {
-        HlOrderDispatchError::Uncertain(e) => {
+        HlOrderDispatchError::Uncertain {
+            err: e,
+            expires_after_ms,
+        } => {
+            assert!(expires_after_ms.is_some());
             let msg = format!("{e:#}").to_ascii_lowercase();
             assert!(
                 msg.contains("disconnect") || msg.contains("closed") || msg.contains("stream"),
@@ -241,7 +249,11 @@ async fn hl_ws_exec_rate_limit_429_maps_to_uncertain_rate_limit_message() {
     .await
     .unwrap_err();
     match err {
-        HlOrderDispatchError::Uncertain(e) => {
+        HlOrderDispatchError::Uncertain {
+            err: e,
+            expires_after_ms,
+        } => {
+            assert!(expires_after_ms.is_some());
             assert!(format!("{e:#}").contains("429"), "got {e:#}");
         }
         other => panic!("expected Uncertain rate limit, got {other:?}"),
@@ -312,7 +324,11 @@ async fn hl_ws_exec_post_submit_timeout_is_uncertain_and_does_not_alias_next_req
     .await
     .unwrap_err();
     match err_aaa {
-        HlOrderDispatchError::Uncertain(e) => {
+        HlOrderDispatchError::Uncertain {
+            err: e,
+            expires_after_ms,
+        } => {
+            assert!(expires_after_ms.is_some());
             assert!(
                 format!("{e:#}").to_ascii_lowercase().contains("timeout"),
                 "expected timeout Uncertain without REST fallback, got {e:#}"
@@ -372,7 +388,11 @@ async fn hl_ws_exec_cumulative_request_limit_maps_to_uncertain_rate_limit() {
     .await
     .unwrap_err();
     match err {
-        HlOrderDispatchError::Uncertain(e) => {
+        HlOrderDispatchError::Uncertain {
+            err: e,
+            expires_after_ms,
+        } => {
+            assert!(expires_after_ms.is_some());
             let formatted = format!("{e:#}");
             assert!(
                 formatted.contains("Too many cumulative requests")
@@ -382,4 +402,81 @@ async fn hl_ws_exec_cumulative_request_limit_maps_to_uncertain_rate_limit() {
         }
         other => panic!("expected Uncertain cumulative rate limit, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn hl_ws_exec_sends_json_ping_and_survives_idle_window() {
+    let pings_seen = Arc::new(AtomicUsize::new(0));
+    let pings_clone = Arc::clone(&pings_seen);
+    let srv = MockWsServer::start(move |conn_idx, mut ws| {
+        let pings_clone = Arc::clone(&pings_clone);
+        async move {
+            assert_eq!(conn_idx, 0, "session must stay connected without reconnecting");
+            while let Some(Ok(msg)) = ws.next().await {
+                let Message::Text(txt) = msg else {
+                    continue;
+                };
+                let val: serde_json::Value = serde_json::from_str(txt.as_str()).unwrap();
+                if val.get("method").and_then(|v| v.as_str()) == Some("ping") {
+                    pings_clone.fetch_add(1, Ordering::Relaxed);
+                    ws.send(Message::Text(r#"{"channel":"pong"}"#.into()))
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                if val.get("method").and_then(|v| v.as_str()) == Some("post") {
+                    let id = val["id"].as_u64().unwrap();
+                    let reply = post_action_reply(
+                        id,
+                        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"filled":{"totalSz":"0.15","avgPx":"130.50","oid":998877}}]}}}"#,
+                    );
+                    ws.send(Message::Text(reply.into())).await.unwrap();
+                }
+            }
+        }
+    })
+    .await;
+
+    let mut session = HyperliquidWsExecSession::spawn_with_url_and_keepalive(
+        srv.ws_url(),
+        Duration::from_millis(60),
+        Duration::from_millis(180),
+    )
+    .unwrap();
+    assert!(session.wait_connected(Duration::from_secs(2)).await);
+
+    // Stay idle well beyond `liveness_timeout` (180ms -> 300ms): JSON ping/pong keeps link alive.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    session.drain_events();
+    assert!(
+        session.is_connected(),
+        "session should remain connected via JSON ping/pong"
+    );
+    assert!(
+        pings_seen.load(Ordering::Relaxed) >= 2,
+        "expected >=2 HL JSON ping frames, got {}",
+        pings_seen.load(Ordering::Relaxed)
+    );
+
+    let ws_arc = Arc::new(AsyncMutex::new(session));
+    let trading =
+        HyperliquidTrading::unsigned_for_test(HyperliquidInfo::new(Network::Mainnet).unwrap());
+    let (statuses, transport) = submit_hl_orders_ws_or_rest(
+        Some(&ws_arc),
+        &trading,
+        &sample_order_action("0x606627febc4649810000000000000109"),
+        None,
+        None::<&SystemClock>,
+    )
+    .await
+    .unwrap();
+    assert_eq!(transport, "ws");
+    assert_eq!(
+        statuses,
+        vec![ExecutionStatus::Filled {
+            order_id: 998877,
+            total_size: Decimal::new(15, 2),
+            average_price: Decimal::new(13050, 2),
+        }]
+    );
 }

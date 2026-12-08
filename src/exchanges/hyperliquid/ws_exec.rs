@@ -20,7 +20,7 @@ use anyhow::Result;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
@@ -103,6 +103,10 @@ impl WsPostCodec<HyperliquidWsOp> for RecordingHlWsCodec {
     fn client_id_of<'a>(&self, op: &'a HyperliquidWsOp) -> Option<&'a str> {
         self.inner.client_id_of(op)
     }
+
+    fn heartbeat_text(&self) -> Option<&'static str> {
+        Some(r#"{"method":"ping"}"#)
+    }
 }
 
 /// Outcome of a single Hyperliquid WS `post` submission.
@@ -122,7 +126,10 @@ pub enum HlWsSubmitError {
 #[derive(Debug)]
 pub enum HlOrderDispatchError {
     PreSubmit(anyhow::Error),
-    Uncertain(anyhow::Error),
+    Uncertain {
+        err: anyhow::Error,
+        expires_after_ms: Option<u64>,
+    },
 }
 
 /// Persistent Hyperliquid WebSocket execution session for `order` and `cancel` `post` RPCs.
@@ -144,10 +151,19 @@ impl HyperliquidWsExecSession {
 
     /// Spawn against a custom WS URL (e.g., loopback `MockWsServer` in unit tests).
     pub fn spawn_with_url(ws_url: String) -> Result<Self> {
+        Self::spawn_with_url_and_keepalive(ws_url, Duration::from_secs(15), Duration::from_secs(40))
+    }
+
+    /// Spawn against a custom WS URL with explicit keepalive intervals (used by tests).
+    pub(crate) fn spawn_with_url_and_keepalive(
+        ws_url: String,
+        ping_interval: Duration,
+        liveness_timeout: Duration,
+    ) -> Result<Self> {
         let mut cfg = WsExecutionConfig::new(ws_url.clone());
         cfg.auto_reconnect = true;
-        cfg.ping_interval = Duration::from_secs(15);
-        cfg.liveness_timeout = Duration::from_secs(40);
+        cfg.ping_interval = ping_interval;
+        cfg.liveness_timeout = liveness_timeout;
         let payloads = Arc::new(Mutex::new(BTreeMap::new()));
         let (transport, rx) =
             WsExecutionTransport::spawn(cfg, RecordingHlWsCodec::new(Arc::clone(&payloads)))?;
@@ -401,6 +417,15 @@ fn classify_ws_post_outcome(
     }
 }
 
+fn default_hl_expires_after_ms() -> Result<u64> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_millis()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Hyperliquid system clock overflow"))?;
+    u64::checked_add(now_ms, 5_000).ok_or_else(|| anyhow::anyhow!("Expiry overflow"))
+}
+
 /// Submit an `OrderAction` over persistent Hyperliquid WS `post` when connected, falling back
 /// to HTTP `/exchange` strictly on pre-wire `NotSent` failures (never double-sending `Uncertain`).
 pub async fn submit_hl_orders_ws_or_rest<C: Clock>(
@@ -414,8 +439,10 @@ pub async fn submit_hl_orders_ws_or_rest<C: Clock>(
         let mut ws = ws_arc.lock().await;
         ws.drain_events();
         if ws.is_connected() {
+            let ws_expires_after_ms =
+                default_hl_expires_after_ms().map_err(HlOrderDispatchError::PreSubmit)?;
             let op = hl_trading
-                .sign_order_ws_op(action, None)
+                .sign_order_ws_op(action, Some(ws_expires_after_ms))
                 .await
                 .map_err(HlOrderDispatchError::PreSubmit)?;
             if let (Some(t), Some(c)) = (trace.as_deref_mut(), clock) {
@@ -444,12 +471,18 @@ pub async fn submit_hl_orders_ws_or_rest<C: Clock>(
                 }
                 Err(HlWsSubmitError::DefiniteReject(err)) => {
                     if is_rate_limit_text(&format!("{err:#}")) {
-                        return Err(HlOrderDispatchError::Uncertain(err));
+                        return Err(HlOrderDispatchError::Uncertain {
+                            err,
+                            expires_after_ms: Some(ws_expires_after_ms),
+                        });
                     }
                     return Err(HlOrderDispatchError::PreSubmit(err));
                 }
                 Err(HlWsSubmitError::Uncertain(err)) => {
-                    return Err(HlOrderDispatchError::Uncertain(err));
+                    return Err(HlOrderDispatchError::Uncertain {
+                        err,
+                        expires_after_ms: Some(ws_expires_after_ms),
+                    });
                 }
             }
         } else {
@@ -457,8 +490,10 @@ pub async fn submit_hl_orders_ws_or_rest<C: Clock>(
         }
     }
 
+    let rest_expires_after_ms =
+        default_hl_expires_after_ms().map_err(HlOrderDispatchError::PreSubmit)?;
     let prepared = hl_trading
-        .prepare_orders(action, None)
+        .prepare_orders(action, Some(rest_expires_after_ms))
         .await
         .map_err(HlOrderDispatchError::PreSubmit)?;
     if let (Some(t), Some(c)) = (trace.as_deref_mut(), clock) {
@@ -467,10 +502,14 @@ pub async fn submit_hl_orders_ws_or_rest<C: Clock>(
         t.set_wire_sent(ns);
     }
     let statuses = prepared.send().await.map_err(|err| {
-        if is_rate_limit_text(&format!("{err:#}")) {
-            HlOrderDispatchError::Uncertain(err.context("rate limit"))
+        let err = if is_rate_limit_text(&format!("{err:#}")) {
+            err.context("rate limit")
         } else {
-            HlOrderDispatchError::Uncertain(err)
+            err
+        };
+        HlOrderDispatchError::Uncertain {
+            err,
+            expires_after_ms: Some(rest_expires_after_ms),
         }
     })?;
     if let (Some(t), Some(c)) = (trace, clock) {

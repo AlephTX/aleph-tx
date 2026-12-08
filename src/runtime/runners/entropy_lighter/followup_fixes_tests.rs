@@ -426,10 +426,8 @@ async fn hl_shutdown_cancels_open_resting_order_and_settles_fill_without_touchin
         lt_trading.test_auth_token = Some("fixture-read-auth");
         let sys_clock = SystemClock;
         let rel_clock = RelativeMonotonicClock::new(&sys_clock, sys_clock.now_monotonic_ns().0);
-        let jpath = std::env::temp_dir().join(format!(
-            "hl_shutdown_cancel_{fail_cancel}_{}.jsonl",
-            uuid::Uuid::new_v4()
-        ));
+        let tag = uuid::Uuid::new_v4();
+        let jpath = std::env::temp_dir().join(format!("hl_sd_{fail_cancel}_{tag}.jsonl"));
         let mut journal = ExecutionJournal::open_and_check_restart(&jpath).unwrap();
         let ledger = Arc::new(ExposureReservationLedger::new(SizeLots::new(1_000)));
         let mut risk = PreTradeRiskPipeline::new(1_000.0).unwrap();
@@ -482,6 +480,7 @@ async fn hl_shutdown_cancels_open_resting_order_and_settles_fill_without_touchin
                     before_pos: d("-0.4"),
                     hl_oid: Some(8801),
                     lighter_coi: None,
+                    expires_after_ms: None,
                 }),
             }),
             &mut active_reservations,

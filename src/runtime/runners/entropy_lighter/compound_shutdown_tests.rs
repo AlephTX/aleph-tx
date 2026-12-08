@@ -457,6 +457,7 @@ async fn run_compound_shutdown_scenario(second_disconnect: bool, owns_preexistin
                 before_pos: d("0.1"),
                 hl_oid: Some(8801),
                 lighter_coi: None,
+                expires_after_ms: None,
             }),
         }),
         &mut active_reservations,

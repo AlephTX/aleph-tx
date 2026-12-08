@@ -185,6 +185,11 @@ pub trait WsPostCodec<Op: Send + 'static>: Send + Sync + 'static {
     fn is_cancel_for<'a>(&self, op: &'a Op) -> Option<&'a str>;
     fn lane_of(&self, op: &Op) -> PriorityLane;
     fn client_id_of<'a>(&self, op: &'a Op) -> Option<&'a str>;
+    /// Optional venue application-level heartbeat text frame sent on keepalive ticks
+    /// (e.g. Hyperliquid's `{"method":"ping"}` required to reset its server `Inactive` timer).
+    fn heartbeat_text(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Default Lane-0 in-flight headroom. Lane 1 may occupy at most `max_in_flight - this`
@@ -1416,7 +1421,11 @@ async fn run_transport_loop<Op, C, D>(
                 }
 
                 _ = ping_interval.tick() => {
-                    if let Err(err) = stream.send_ping(Vec::new()).await {
+                    let res = match codec.heartbeat_text() {
+                        Some(hb) => stream.send_text(hb.to_owned()).await,
+                        None => stream.send_ping(Vec::new()).await,
+                    };
+                    if let Err(err) = res {
                         break ConnectionEnd::Lost(format!("ping error: {err}"));
                     }
                 }
@@ -1620,7 +1629,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{ServerConn, fake_driver};
+    use super::test_support::{FakeDriver, ServerConn, fake_driver};
     use super::*;
     use std::sync::Arc;
     use tokio::sync::Semaphore;
@@ -1712,6 +1721,26 @@ mod tests {
         conns.recv().await.expect("driver dropped")
     }
 
+    async fn start_connected(
+        cfg: WsExecutionConfig,
+        driver: FakeDriver,
+        mut conns: mpsc::UnboundedReceiver<ServerConn>,
+    ) -> (
+        WsExecutionTransport<FakeOp>,
+        mpsc::Receiver<WsExecEvent>,
+        mpsc::UnboundedReceiver<ServerConn>,
+        ServerConn,
+    ) {
+        let (exec, mut erx) =
+            WsExecutionTransport::spawn_with_driver(cfg, FakeCodec, driver).unwrap();
+        let c1 = next_conn(&mut conns).await;
+        assert!(matches!(
+            next_event(&mut erx).await,
+            WsExecEvent::Connected { .. }
+        ));
+        (exec, erx, conns, c1)
+    }
+
     #[tokio::test(start_paused = true)]
     async fn clean_rollover_clears_ack_deadlines_so_reused_ids_do_not_expire_early() {
         let (driver, mut conns) = fake_driver();
@@ -1780,19 +1809,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn ack_timeout_zombie_keeps_slot_until_late_reply_which_stays_structured() {
-        let (driver, mut conns) = fake_driver();
+        let (driver, conns) = fake_driver();
         let mut cfg = base_cfg();
         cfg.max_in_flight = 1;
         cfg.lane0_reserved_in_flight = 0;
         cfg.ack_timeout = Duration::from_millis(100);
         cfg.zombie_stall_timeout = Duration::from_secs(30);
-        let (exec, mut erx) =
-            WsExecutionTransport::spawn_with_driver(cfg, FakeCodec, driver).unwrap();
-        let mut c1 = next_conn(&mut conns).await;
-        assert!(matches!(
-            next_event(&mut erx).await,
-            WsExecEvent::Connected { .. }
-        ));
+        let (exec, mut erx, _conns, mut c1) = start_connected(cfg, driver, conns).await;
         exec.submit(FakeOp::Place("a"), [0; 7]).await.unwrap();
         exec.submit(FakeOp::Place("b"), [0; 7]).await.unwrap();
         assert_eq!(c1.recv().await, "1:place:a");
@@ -1831,19 +1854,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn zombies_holding_every_slot_recycle_the_connection() {
-        let (driver, mut conns) = fake_driver();
+        let (driver, conns) = fake_driver();
         let mut cfg = base_cfg();
         cfg.max_in_flight = 1;
         cfg.lane0_reserved_in_flight = 0;
         cfg.ack_timeout = Duration::from_millis(100);
         cfg.zombie_stall_timeout = Duration::from_millis(300);
-        let (exec, mut erx) =
-            WsExecutionTransport::spawn_with_driver(cfg, FakeCodec, driver).unwrap();
-        let mut c1 = next_conn(&mut conns).await;
-        assert!(matches!(
-            next_event(&mut erx).await,
-            WsExecEvent::Connected { .. }
-        ));
+        let (exec, mut erx, _conns, mut c1) = start_connected(cfg, driver, conns).await;
         exec.submit(FakeOp::Place("a"), [0; 7]).await.unwrap();
         exec.submit(FakeOp::Place("b"), [0; 7]).await.unwrap();
         assert_eq!(c1.recv().await, "1:place:a");
@@ -1878,19 +1895,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn lane_queues_are_bounded_and_overflow_fails_as_unsent() {
-        let (driver, mut conns) = fake_driver();
+        let (driver, conns) = fake_driver();
         let mut cfg = base_cfg();
         cfg.max_in_flight = 1;
         cfg.lane0_reserved_in_flight = 0;
         cfg.lane0_queue_capacity = 1;
         cfg.lane1_queue_capacity = 2;
-        let (exec, mut erx) =
-            WsExecutionTransport::spawn_with_driver(cfg, FakeCodec, driver).unwrap();
-        let mut c1 = next_conn(&mut conns).await;
-        assert!(matches!(
-            next_event(&mut erx).await,
-            WsExecEvent::Connected { .. }
-        ));
+        let (exec, mut erx, _conns, mut c1) = start_connected(cfg, driver, conns).await;
         exec.submit(FakeOp::Place("busy"), [0; 7]).await.unwrap();
         assert_eq!(c1.recv().await, "1:place:busy");
 
@@ -1934,19 +1945,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn cancel_arriving_mid_batch_is_written_next() {
-        let (mut driver, mut conns) = fake_driver();
+        let (mut driver, conns) = fake_driver();
         let gate = Arc::new(Semaphore::new(0));
         driver.write_gate = Some(Arc::clone(&gate));
         let mut cfg = base_cfg();
         cfg.max_in_flight = 10;
         cfg.lane0_reserved_in_flight = 0;
-        let (exec, mut erx) =
-            WsExecutionTransport::spawn_with_driver(cfg, FakeCodec, driver).unwrap();
-        let mut c1 = next_conn(&mut conns).await;
-        assert!(matches!(
-            next_event(&mut erx).await,
-            WsExecEvent::Connected { .. }
-        ));
+        let (exec, _erx, _conns, mut c1) = start_connected(cfg, driver, conns).await;
         for cid in ["p1", "p2", "p3"] {
             exec.submit(FakeOp::Place(cid), [0; 7]).await.unwrap();
         }
@@ -1969,14 +1974,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn encode_error_is_reported_as_unsent_not_as_venue_reject() {
-        let (driver, mut conns) = fake_driver();
-        let (exec, mut erx) =
-            WsExecutionTransport::spawn_with_driver(base_cfg(), FakeCodec, driver).unwrap();
-        let mut c1 = next_conn(&mut conns).await;
-        assert!(matches!(
-            next_event(&mut erx).await,
-            WsExecEvent::Connected { .. }
-        ));
+        let (driver, conns) = fake_driver();
+        let (exec, mut erx, _conns, mut c1) = start_connected(base_cfg(), driver, conns).await;
         exec.submit(FakeOp::Unencodable("bad"), [0; 7])
             .await
             .unwrap();

@@ -598,7 +598,8 @@ async fn execute_entropy_leg(
         Ok(res) => res,
         Err(err) => {
             let inner = match &err {
-                HlOrderDispatchError::PreSubmit(e) | HlOrderDispatchError::Uncertain(e) => e,
+                HlOrderDispatchError::PreSubmit(e)
+                | HlOrderDispatchError::Uncertain { err: e, .. } => e,
             };
             if looks_like_rate_limit_error(&format!("{inner:#}")) {
                 let _ = ctx.engine.budget_mut().record_rate_limit(
@@ -607,20 +608,23 @@ async fn execute_entropy_leg(
                     None,
                 );
             }
-            return Err(match err {
-                HlOrderDispatchError::PreSubmit(e) => LegDispatchError::PreSubmit(e),
-                HlOrderDispatchError::Uncertain(e) => LegDispatchError::Uncertain {
+            match err {
+                HlOrderDispatchError::PreSubmit(e) => return Err(LegDispatchError::PreSubmit(e)),
+                HlOrderDispatchError::Uncertain {
                     err: e,
-                    meta: Box::new(tracked_meta(
+                    expires_after_ms,
+                } => {
+                    return super::hl_uncertain::reconcile_hl_uncertain_submit(
+                        ctx,
                         order_req,
-                        order.size,
-                        order.limit_price,
+                        &order,
                         before_pos,
-                        None,
-                        None,
-                    )),
-                },
-            });
+                        e,
+                        expires_after_ms,
+                    )
+                    .await;
+                }
+            }
         }
     };
     ctx.engine
