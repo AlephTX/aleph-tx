@@ -1,10 +1,11 @@
 use super::live_exec::estimate_leg_fee_usd;
 use super::venues::{
-    fetch_lighter_book, fetch_lighter_market_detail, hl_validated_to_normalized, parse_networks,
+    fetch_lighter_book, hl_validated_to_normalized, parse_networks, resolve_lighter_market_detail,
 };
 use super::{ShmBookFeed, append_is_record, build_http_client, check_kill_switch, load_config};
 use crate::daily_loss::{DailyLossGuard, utc_day_now};
 use crate::exchanges::hyperliquid::HyperliquidInfo;
+use crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker;
 use crate::runtime::app_harness::{ShutdownLatch, lock_current_memory, pin_current_thread_core};
 use crate::strategy::basis_core::{BasisMarketContext, NormalizedLegBook};
 use crate::strategy::sequential_basis::{
@@ -311,10 +312,17 @@ pub async fn run_shadow<C: Clock>(
     let (hl_net, lighter_domain) = parse_networks(&cfg.network)?;
     let hl_info = HyperliquidInfo::new(hl_net)?;
     let http = build_http_client()?;
+    let waf_breaker = RestWafCircuitBreaker::new();
 
     let (hl_markets, lighter_detail) = tokio::try_join!(
         hl_info.perpetual_markets(Some(&cfg.hl_dex)),
-        fetch_lighter_market_detail(&http, lighter_domain.rest_url(), cfg.lighter_market_id),
+        resolve_lighter_market_detail(
+            &http,
+            lighter_domain.rest_url(),
+            &cfg,
+            Some(&waf_breaker),
+            clock.now_unix_ms()
+        ),
     )?;
     let hl_market = hl_markets
         .into_iter()
@@ -381,12 +389,16 @@ pub async fn run_shadow<C: Clock>(
                     let b = hl_info.l2_book(&cfg.hl_coin).await?;
                     Ok::<_, anyhow::Error>(hl_validated_to_normalized(&b, clock.now_unix_ms()))
                 },
-                fetch_lighter_book(
-                    &http,
-                    lighter_domain.rest_url(),
-                    cfg.lighter_market_id,
-                    clock
-                ),
+                async {
+                    waf_breaker.ensure_rest_allowed()?;
+                    fetch_lighter_book(
+                        &http,
+                        lighter_domain.rest_url(),
+                        cfg.lighter_market_id,
+                        clock,
+                    )
+                    .await
+                },
             );
             (hl_res, lt_res)
         };

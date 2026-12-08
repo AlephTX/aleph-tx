@@ -685,3 +685,47 @@ async fn shutdown_ws_helpers_handle_open_orders_cancel_and_history_under_waf_lat
     );
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn resolve_lighter_market_detail_uses_static_precision_with_zero_http_under_waf() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0_u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+    let cfg = EntropyLighterConfig {
+        lighter_symbol: "NVDA".to_owned(),
+        lighter_static_precision: Some(LighterMarketPrecision {
+            symbol: "NVDA".to_owned(),
+            size_decimals: 3,
+            price_decimals: 2,
+        }),
+        ..EntropyLighterConfig::default()
+    };
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let breaker = crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker::new();
+    breaker.trip("405 test", 1_000);
+
+    let detail = super::venues::resolve_lighter_market_detail(
+        &client,
+        &format!("http://{addr}"),
+        &cfg,
+        Some(&breaker),
+        1_010,
+    )
+    .await
+    .unwrap();
+    assert_eq!(detail.symbol, "NVDA");
+    assert_eq!(detail.size_decimals, 3);
+    assert_eq!(detail.price_decimals, 2);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}

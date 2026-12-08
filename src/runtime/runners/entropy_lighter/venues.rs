@@ -126,34 +126,6 @@ pub(crate) fn parse_networks(network: &str) -> Result<(HlNetwork, LighterDomain)
     }
 }
 
-pub(crate) async fn fetch_lighter_market_detail(
-    client: &reqwest::Client,
-    base_url: &str,
-    market_id: i64,
-) -> Result<LighterMarketDetail> {
-    let url = format!("{base_url}/api/v1/orderBookDetails?market_id={market_id}");
-    let resp: LighterMarketDetailsResp = client
-        .get(url)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let detail = resp
-        .order_book_details
-        .into_iter()
-        .find(|m| m.market_id == market_id)
-        .with_context(|| format!("Lighter Core market {market_id} not found"))?;
-    ensure!(
-        detail.market_type == "perp" && detail.status == "active",
-        "Lighter Core market {market_id} ({}) is not an active perp (type={}, status={})",
-        detail.symbol,
-        detail.market_type,
-        detail.status
-    );
-    Ok(detail)
-}
-
 pub(crate) async fn resolve_lighter_market_detail(
     client: &reqwest::Client,
     base_url: &str,
