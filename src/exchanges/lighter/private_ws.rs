@@ -1631,9 +1631,20 @@ async fn handle_private_frame(
             // so the caller never overwrites a known position with 0, and do not treat
             // it as position evidence.
             if let Some(pos_val) = val.get("position").filter(|v| !v.is_null()) {
-                let positions = parse_positions_value(pos_val)?;
+                let mut positions = parse_positions_value(pos_val)?;
                 let channel_market = account_market_id(&normalized_channel);
-                for pos in &positions {
+                for pos in &mut positions {
+                    if let Some(expected_mkt) = channel_market
+                        && pos.market_id == 0
+                        && pos.symbol.is_empty()
+                        && pos.sign == 0
+                        && pos.size.is_zero()
+                        && pos.signed_position.is_zero()
+                    {
+                        // Lighter Core sends a Go zero-value `Position{}` placeholder on
+                        // `subscribed/account_market` for markets with no prior trade history.
+                        pos.market_id = expected_mkt;
+                    }
                     ensure!(
                         Some(pos.market_id) == channel_market,
                         "Lighter account_market position for market {} on channel {normalized_channel}",
@@ -1807,13 +1818,13 @@ mod tests {
     };
     use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 
-    struct TestPrivateServer {
+    pub(super) struct TestPrivateServer {
         addr: SocketAddr,
         task: JoinHandle<()>,
     }
 
     impl TestPrivateServer {
-        async fn start<F, Fut>(handler: F) -> Self
+        pub(super) async fn start<F, Fut>(handler: F) -> Self
         where
             F: Fn(usize, WebSocketStream<TcpStream>) -> Fut + Send + Sync + 'static,
             Fut: Future<Output = ()> + Send + 'static,
@@ -1838,7 +1849,7 @@ mod tests {
             Self { addr, task }
         }
 
-        fn ws_url(&self) -> String {
+        pub(super) fn ws_url(&self) -> String {
             format!("ws://{}", self.addr)
         }
     }
@@ -1849,7 +1860,7 @@ mod tests {
         }
     }
 
-    async fn recv_json(ws: &mut WebSocketStream<TcpStream>) -> Option<Value> {
+    pub(super) async fn recv_json(ws: &mut WebSocketStream<TcpStream>) -> Option<Value> {
         while let Some(Ok(msg)) = ws.next().await {
             match msg {
                 Message::Text(txt) => return serde_json::from_str(txt.as_str()).ok(),
@@ -2761,7 +2772,7 @@ mod tests {
 
     /// Server that answers subscriptions as listed in `acks` (by channel kind), sends a live
     /// update, then holds the socket open.
-    async fn ack_subset(
+    pub(super) async fn ack_subset(
         mut ws: WebSocketStream<TcpStream>,
         n: usize,
         acks: &'static [&'static str],
@@ -2848,95 +2859,8 @@ mod tests {
         )));
         client.shutdown().await;
     }
-
-    /// A channel that never acks must not block forever: the connection is lost after
-    /// `subscription_timeout` without signalling readiness. Paused time, no wall clock.
-    #[tokio::test(start_paused = true)]
-    async fn missing_ack_never_signals_readiness_and_times_out() {
-        let server = TestPrivateServer::start(|_idx, ws| {
-            ack_subset(ws, 3, &["account_all_orders", "account_all_positions"])
-        })
-        .await;
-        let auth = Arc::new(StaticLighterAuth::new("opaque-test-token").unwrap());
-        let mut cfg = LighterPrivateWsConfig::new(LighterDomain::CoreMainnet, 42, auth)
-            .unwrap()
-            .with_endpoint_url(&server.ws_url())
-            .unwrap();
-        cfg.auto_reconnect = false;
-        cfg.subscription_timeout = Duration::from_secs(15);
-        cfg.ping_interval = Duration::from_secs(60);
-        let (client, mut rx) = LighterPrivateWs::spawn(cfg).unwrap();
-        loop {
-            match rx.recv().await.unwrap() {
-                LighterPrivateWsEvent::Connected { .. } => {
-                    panic!("readiness signalled without the account_all_trades ack")
-                }
-                LighterPrivateWsEvent::StreamLost {
-                    reason,
-                    connection_epoch,
-                    ..
-                } => {
-                    assert_eq!(connection_epoch, 1);
-                    assert!(reason.contains("subscription ack timeout"), "{reason}");
-                    break;
-                }
-                _ => {}
-            }
-        }
-        client.shutdown().await;
-    }
-
-    /// Review repro (nit): with `biased` polling of the socket first, a peer that floods
-    /// frames starved shutdown. Shutdown is now polled first.
-    #[tokio::test]
-    async fn shutdown_is_not_starved_by_a_frame_flood() {
-        let server = TestPrivateServer::start(|_idx, mut ws| async move {
-            for _ in 0..3 {
-                let _ = recv_json(&mut ws).await;
-            }
-            loop {
-                if ws
-                    .send(Message::Text(r#"{"type":"heartbeat"}"#.into()))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .await;
-        let auth = Arc::new(StaticLighterAuth::new("opaque-test-token").unwrap());
-        let mut cfg = LighterPrivateWsConfig::new(LighterDomain::CoreMainnet, 42, auth)
-            .unwrap()
-            .with_endpoint_url(&server.ws_url())
-            .unwrap();
-        cfg.auto_reconnect = false;
-        let (client, _rx) = LighterPrivateWs::spawn(cfg).unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        tokio::time::timeout(Duration::from_secs(3), client.shutdown())
-            .await
-            .expect("shutdown starved by inbound frames");
-    }
-
-    /// A half-open peer that never answers the close handshake cannot stall shutdown
-    /// beyond [`CLOSE_TIMEOUT`].
-    #[tokio::test(start_paused = true)]
-    async fn close_is_bounded_on_a_peer_that_never_answers() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let ws = accept_async(stream).await.unwrap();
-            // Hold the socket without reading, so the close frame is never answered.
-            tokio::time::sleep(Duration::from_secs(3_600)).await;
-            drop(ws);
-        });
-        let (mut ws, _) = connect_async_with_config(format!("ws://{addr}"), None, true)
-            .await
-            .unwrap();
-        let started = Instant::now();
-        close_quietly(&mut ws).await;
-        assert!(started.elapsed() <= CLOSE_TIMEOUT + Duration::from_millis(10));
-        srv.abort();
-    }
 }
+
+#[cfg(test)]
+#[path = "private_ws_tests.rs"]
+mod extra_tests;

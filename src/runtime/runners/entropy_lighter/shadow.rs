@@ -398,6 +398,9 @@ pub async fn run_shadow<C: Clock>(
                         clock,
                     )
                     .await
+                    .inspect_err(|err| {
+                        waf_breaker.observe_error(err, clock.now_unix_ms());
+                    })
                 },
             );
             (hl_res, lt_res)

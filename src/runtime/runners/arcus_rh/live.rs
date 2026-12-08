@@ -68,6 +68,11 @@ pub(crate) struct LiveCanaryRuntime<C: Clock + 'static> {
     pub(crate) pnl_at_last_refresh: f64,
     pub(crate) last_cost_breaker_eval_ms: u64,
     pub(crate) last_valuation_ms: u64,
+    pub(crate) quotes_submitted_total: u64,
+    pub(crate) quotes_blocked_rh_ws: u64,
+    pub(crate) quotes_blocked_other: u64,
+    pub(crate) last_rh_ws_blocked: bool,
+    pub(crate) last_block_warn_ms: u64,
 }
 
 pub(crate) async fn init_live_runtime<C: Clock + 'static>(
@@ -195,6 +200,11 @@ pub(crate) async fn init_live_runtime<C: Clock + 'static>(
         pnl_at_last_refresh: 0.0,
         last_cost_breaker_eval_ms: now_init_ms,
         last_valuation_ms: now_init_ms,
+        quotes_submitted_total: 0,
+        quotes_blocked_rh_ws: 0,
+        quotes_blocked_other: 0,
+        last_rh_ws_blocked: false,
+        last_block_warn_ms: 0,
     })
 }
 
@@ -333,6 +343,10 @@ pub(crate) async fn run_canary_live_inner<C: Clock + 'static>(
                     rh_bid = rh_book.bid_px,
                     rh_ask = rh_book.ask_px,
                     ws_healthy = rt.ws_state.healthy,
+                    rh_ws_blocked = rt.last_rh_ws_blocked,
+                    quotes_submitted = rt.quotes_submitted_total,
+                    quotes_blocked_rh_ws = rt.quotes_blocked_rh_ws,
+                    quotes_blocked_other = rt.quotes_blocked_other,
                     filled_vol_usd = m.arcus_volume_usd,
                     cost_per_m = m.cost_per_m_combined_usd,
                     halted = m.halted,

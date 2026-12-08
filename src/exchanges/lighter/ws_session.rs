@@ -596,6 +596,14 @@ impl LighterWsSession {
                 self.connection_epoch = connection_epoch;
                 self.connected = true;
                 summary.connected_events += 1;
+                tracing::info!(
+                    domain = ?self.domain,
+                    market_id = self.market_id,
+                    connection_epoch,
+                    orders_snap = self.orders_snapshot_received,
+                    pos_snap = self.positions_snapshot_received,
+                    "Lighter private WS connected"
+                );
             }
             LighterPrivateWsEvent::Orders {
                 channel,
@@ -683,7 +691,17 @@ impl LighterWsSession {
             } => {
                 self.apply_positions(channel, is_snapshot, positions, transaction_time);
             }
-            LighterPrivateWsEvent::StreamLost { fallback_hint, .. } => {
+            LighterPrivateWsEvent::StreamLost {
+                reason,
+                fallback_hint,
+                ..
+            } => {
+                tracing::warn!(
+                    domain = ?self.domain,
+                    market_id = self.market_id,
+                    %reason,
+                    "Lighter private WS stream lost; blocking new entries"
+                );
                 self.connected = false;
                 self.orders_snapshot_received = false;
                 self.positions_snapshot_received = false;

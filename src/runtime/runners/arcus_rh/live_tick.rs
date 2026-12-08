@@ -477,6 +477,7 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
     }
 
     let rh_ws_blocked = tctx.api.rh_drain_ws_entry_blocked(now_ms).await;
+    rt.last_rh_ws_blocked = rh_ws_blocked;
     let lease_ok = !tctx.cfg.require_arcus_cancel_lease
         || rt
             .lease
@@ -568,6 +569,27 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                     || !pretrade_ok
                     || rt.arcus_budget.ip_read.is_halted()
                 {
+                    if !is_reducing && rh_ws_blocked {
+                        rt.quotes_blocked_rh_ws = rt.quotes_blocked_rh_ws.saturating_add(1);
+                    } else {
+                        rt.quotes_blocked_other = rt.quotes_blocked_other.saturating_add(1);
+                    }
+                    if now_ms.saturating_sub(rt.last_block_warn_ms) >= 30_000 {
+                        rt.last_block_warn_ms = now_ms;
+                        tracing::warn!(
+                            ?side,
+                            is_reducing,
+                            lease_ok,
+                            arc_backfill = rt.ws_state.needs_fill_backfill,
+                            arc_pos_mismatch = rt.ws_state.position_mismatch_active,
+                            rh_ws_blocked,
+                            arc_order_ok,
+                            rh_entry_ok,
+                            pretrade_ok,
+                            ip_halted = rt.arcus_budget.ip_read.is_halted(),
+                            "Arcus PlacePostOnly blocked by live risk/WS gate"
+                        );
+                    }
                     rt.engine
                         .on_cancel_ack(tctx.clock.now_unix_ms(), side, Some(order_seq))?;
                     continue;
@@ -623,7 +645,17 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                     &rel_clock,
                 ) {
                     Ok(r) => r,
-                    Err(_) => {
+                    Err((_cancelled, block_reason)) => {
+                        rt.quotes_blocked_other = rt.quotes_blocked_other.saturating_add(1);
+                        if now_ms.saturating_sub(rt.last_block_warn_ms) >= 30_000 {
+                            rt.last_block_warn_ms = now_ms;
+                            tracing::warn!(
+                                ?side,
+                                is_reducing,
+                                ?block_reason,
+                                "Arcus PlacePostOnly blocked by PreTradeRiskPipeline"
+                            );
+                        }
                         rt.engine
                             .on_cancel_ack(tctx.clock.now_unix_ms(), side, Some(order_seq))?;
                         continue;
@@ -672,6 +704,7 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                         if (r.http_status == 202 || r.http_status == 200)
                             && r.rejection_reason.is_none() =>
                     {
+                        rt.quotes_submitted_total = rt.quotes_submitted_total.saturating_add(1);
                         rt.active_reservations.insert(order_seq, dispatched);
                         rt.oms.on_place_receipt(
                             order_seq,
