@@ -34,7 +34,35 @@ impl OrderReceipt {
                     self.status.to_ascii_lowercase().as_str(),
                     "success" | "cancelled" | "canceled"
                 ),
-            "Arcus cancel-all lacks a confirmed success receipt"
+            "Arcus cancel-all lacks a confirmed success receipt (http_status={}, status={:?}, rejection_reason={:?})",
+            self.http_status,
+            self.status,
+            self.rejection_reason
+        );
+        Ok(())
+    }
+
+    /// Accepts HTTP 200 or 202 gateway acknowledgements for cancel-all without
+    /// error markers; callers must verify empty open orders separately.
+    pub fn confirm_cancel_ack(&self) -> Result<()> {
+        ensure!(
+            matches!(self.http_status, 200 | 202)
+                && self.rejection_reason.is_none()
+                && matches!(
+                    self.status.trim().to_ascii_lowercase().as_str(),
+                    "success"
+                        | "cancelled"
+                        | "canceled"
+                        | "ack"
+                        | "accepted"
+                        | "cancel_all_acknowledged"
+                        | "cancel_pending"
+                        | "queued"
+                ),
+            "Arcus cancel-all lacks an accepted receipt (http_status={}, status={:?}, rejection_reason={:?})",
+            self.http_status,
+            self.status,
+            self.rejection_reason
         );
         Ok(())
     }
@@ -227,6 +255,11 @@ impl ArcusTrading {
     pub async fn cancel_all_confirmed(&self, market_id: Option<u16>) -> Result<()> {
         let receipt = self.cancel_all(market_id).await?;
         receipt.confirm_cancel()
+    }
+
+    pub async fn cancel_all_acknowledged(&self, market_id: Option<u16>) -> Result<()> {
+        let receipt = self.cancel_all(market_id).await?;
+        receipt.confirm_cancel_ack()
     }
 
     /// One explicit renewal attempt. This starts no background task and never
@@ -771,7 +804,9 @@ impl ArcusInfo {
 
 #[cfg(test)]
 mod tests {
+    mod cancel_all_tests;
     mod cancel_lease_tests;
+    mod rate_limit_tests;
     mod scheduled_cancel_tests;
     use super::*;
     use crate::exchanges::arcus::TimeInForce;
@@ -784,35 +819,6 @@ mod tests {
 
     const ADDRESS: &str = "0x11111111111111111111111111111111111111ab";
     const KEY: [u8; 32] = [7; 32];
-
-    #[test]
-    fn cancel_receipt_must_confirm_business_success() {
-        for (http, status, reason, ok) in [
-            (200, "canceled", None, true),
-            (200, "rejected", None, false),
-            (200, "success", Some("denied"), false),
-            (202, "accepted", None, false),
-            (200, "unrecognized", None, false),
-        ] {
-            let receipt = OrderReceipt {
-                http_status: http,
-                status: status.into(),
-                order_id: None,
-                client_id: None,
-                rejection_reason: reason.map(str::to_owned),
-            };
-            let confirmed = receipt.confirm_cancel().is_ok();
-            assert_eq!(confirmed, ok);
-            use crate::strategy::arcus_xyz_basis::{ShutdownDisposition, classify_shutdown};
-            assert_eq!(
-                matches!(
-                    classify_shutdown(confirmed, Ok((0, 0)), Ok((Decimal::ZERO, Decimal::ZERO))),
-                    ShutdownDisposition::Clean
-                ),
-                ok
-            );
-        }
-    }
 
     async fn read_request(
         socket: TcpStream,
@@ -1095,57 +1101,6 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn rate_limit_validates_account_index_and_parses_pools() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let trading = local_client(&listener);
-        let server = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let (socket, line, _, _) = read_request(socket).await;
-            assert_eq!(
-                line,
-                format!("GET /v1/rateLimit?address={ADDRESS}&accountIndex=2 HTTP/1.1\r\n")
-            );
-            respond(
-                socket,
-                "200 OK",
-                json!({
-                    "address": ADDRESS,
-                    "accountIndex": 2,
-                    "order": { "used": 120, "cap": 20000, "nextAvailableMs": 0 },
-                    "cancel": { "used": 45, "cap": 40000, "nextAvailableMs": null }
-                }),
-            )
-            .await;
-
-            // Silent fallback to accountIndex 0 must be rejected!
-            let (socket, _) = listener.accept().await.unwrap();
-            let (socket, _, _, _) = read_request(socket).await;
-            respond(
-                socket,
-                "200 OK",
-                json!({
-                    "address": ADDRESS,
-                    "accountIndex": 0,
-                    "order": { "used": 0, "cap": 20000, "nextAvailableMs": 0 },
-                    "cancel": { "used": 0, "cap": 40000, "nextAvailableMs": 0 }
-                }),
-            )
-            .await;
-        });
-
-        let snap = trading.info.rate_limit(ADDRESS, 2).await.unwrap();
-        assert_eq!(snap.account_index, 2);
-        assert_eq!(snap.order.used, 120);
-        assert_eq!(snap.order.cap, 20000);
-        assert_eq!(snap.order.remaining(), 19880);
-        assert_eq!(snap.cancel.used, 45);
-        assert_eq!(snap.cancel.next_available_ms, None);
-
-        assert!(trading.info.rate_limit(ADDRESS, 2).await.is_err());
         server.await.unwrap();
     }
 

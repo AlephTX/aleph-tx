@@ -758,3 +758,36 @@ async fn uncertain_alo_dispatch_retains_ledger_reservation_until_terminal_reconc
     assert_eq!(ledger.reserved_lots(), SizeLots::ZERO);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn classify_cancel_receipt_handles_202_acks_rejections_and_not_found() {
+    use super::super::venues::LiveVenueApi;
+    use crate::exchanges::arcus::OrderReceipt;
+    use crate::strategy::arcus_rh_turnover::CancelRpcOutcome::{
+        Accepted202, GatewayTerminal, OrderNotFound, Uncertain,
+    };
+
+    let classify = |http_status, status: &str, reason: Option<&str>| {
+        LiveVenueApi::classify_cancel_receipt(OrderReceipt {
+            http_status,
+            status: status.to_owned(),
+            order_id: None,
+            client_id: None,
+            rejection_reason: reason.map(str::to_owned),
+        })
+    };
+    assert_eq!(classify(202, "CANCEL_ACKNOWLEDGED", None), Accepted202);
+    assert_eq!(classify(200, "CANCEL_ACKNOWLEDGED", None), Accepted202);
+    assert_eq!(
+        classify(200, "CANCELED", None),
+        GatewayTerminal {
+            status: "canceled".to_owned()
+        }
+    );
+    assert!(matches!(classify(202, "REJECTED", None), Uncertain { .. }));
+    assert_eq!(classify(202, "ACK", Some("ORDER_NOT_FOUND")), OrderNotFound);
+    assert!(matches!(
+        classify(202, "ACK", Some("ENGINE_BUSY")),
+        Uncertain { .. }
+    ));
+}

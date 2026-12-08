@@ -401,30 +401,33 @@ impl LiveVenueApi {
             .context("Lighter-RH account missing from /api/v1/account")
     }
 
-    fn classify_cancel_receipt(receipt: arcus::OrderReceipt) -> CancelRpcOutcome {
+    pub(crate) fn classify_cancel_receipt(receipt: arcus::OrderReceipt) -> CancelRpcOutcome {
+        if let Some(reason) = receipt.rejection_reason {
+            if reason.to_ascii_uppercase().contains("ORDER_NOT_FOUND") {
+                return CancelRpcOutcome::OrderNotFound;
+            }
+            return CancelRpcOutcome::Uncertain { message: reason };
+        }
+        let status_lower = receipt.status.trim().to_ascii_lowercase();
         if receipt.http_status == 200
-            && receipt.rejection_reason.is_none()
-            && (is_terminal_order_status(&receipt.status)
-                || receipt.status.eq_ignore_ascii_case("success"))
+            && (is_terminal_order_status(&receipt.status) || status_lower == "success")
         {
             return CancelRpcOutcome::GatewayTerminal {
-                status: receipt.status.to_ascii_lowercase(),
+                status: status_lower,
             };
         }
-        if receipt.http_status == 202 || receipt.status.eq_ignore_ascii_case("ack") {
+        if matches!(receipt.http_status, 200 | 202)
+            && status_lower != "rejected"
+            && (receipt.http_status == 202
+                || matches!(
+                    status_lower.as_str(),
+                    "ack" | "accepted" | "cancel_acknowledged" | "cancel_pending"
+                ))
+        {
             return CancelRpcOutcome::Accepted202;
         }
-        if receipt
-            .rejection_reason
-            .as_deref()
-            .is_some_and(|r| r.to_ascii_uppercase().contains("ORDER_NOT_FOUND"))
-        {
-            return CancelRpcOutcome::OrderNotFound;
-        }
         CancelRpcOutcome::Uncertain {
-            message: receipt.rejection_reason.unwrap_or_else(|| {
-                format!("http={} status={}", receipt.http_status, receipt.status)
-            }),
+            message: format!("http={} status={}", receipt.http_status, receipt.status),
         }
     }
 
@@ -599,7 +602,7 @@ impl CanaryVenueApi for LiveVenueApi {
 
     async fn arcus_cancel_all(&self) -> Result<()> {
         self.arc_trading
-            .cancel_all_confirmed(Some(self.arc_market.market_id))
+            .cancel_all_acknowledged(Some(self.arc_market.market_id))
             .await
     }
 
