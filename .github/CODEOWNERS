@@ -1,0 +1,37 @@
+# Review 约束。与 AGENT_HANDOFF.md 的编辑锁表配合：
+#   handoff 锁表管「谁正在改」，CODEOWNERS 管「谁必须 approve」。
+# 实盘安全关键路径全部要求 owner 批准，防止 agent 直接合并。
+
+# 默认：所有文件
+* @vimday
+
+# 策略与执行核心（实盘下单/撤单/风控闸门）
+/src/strategy/                 @vimday
+/src/exchanges/                @vimday
+/src/runtime/                  @vimday
+/src/order_budget.rs           @vimday
+/src/daily_loss.rs             @vimday
+/src/live_hedge.rs             @vimday
+/src/order_tracker.rs          @vimday
+/src/shm_book.rs               @vimday
+/src/config.rs                 @vimday
+
+# 控制面与遥测（紧急停止、告警、口径）
+/dashboard/                    @vimday
+/deploy/oasis/                 @vimday
+
+# 执行引擎 crate（OMS / DMS / DST / 门禁）
+/crates/                       @vimday
+
+# 研究脚本与回放
+/scripts/                      @vimday
+
+# CI 与仓库门禁（800 LOC ratchet、冻结文件 SHA）
+/.github/                      @vimday
+/Makefile                      @vimday
+/scripts/check_repo_hygiene.py @vimday
+/scripts/file_size_ratchet.json @vimday
+
+# 冻结文件：任何改动都必须显式批准
+/src/strategy/inventory_neutral_mm.rs @vimday
+/src/native/                   @vimday
