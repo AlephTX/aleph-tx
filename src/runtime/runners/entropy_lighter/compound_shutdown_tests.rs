@@ -1,7 +1,7 @@
 use super::live_exec::LiveExecCtx;
 use super::reconcile::{LegDispatchError, TrackedOrderMeta, settle_dispatched_leg_outcome};
 use super::reconcile_watermark::VenuePositionWatermarkGuard;
-use super::shutdown::{LiveLoopExit, finalize_live_shutdown};
+use super::shutdown::{LiveLoopExit, finalize_live_shutdown, verify_and_settle_shutdown_venues};
 use super::venues::{L1IsolationCheck, LighterMarketDetail, LiveHandles};
 use crate::exchanges::hyperliquid::{
     HyperliquidInfo, HyperliquidTrading, Network as HlNetwork, PerpAsset as HlPerpAsset,
@@ -588,4 +588,157 @@ async fn shutdown_cancel_set_includes_locally_tracked_cois_signed_before_reserva
     let owned =
         super::shutdown::owned_lighter_cois([7_002, 0], tracker.locally_tracked_recovery_cois());
     assert_eq!(owned.into_iter().collect::<Vec<_>>(), vec![7_001, 7_002]);
+}
+
+#[tokio::test]
+async fn foreign_lighter_open_order_does_not_block_clean_shutdown_while_owned_does() {
+    let mk_lt_order = |coi: i64, oid: i64| {
+        json!({
+            "order_index": oid,
+            "client_order_index": coi,
+            "order_id": oid.to_string(),
+            "market_index": 0,
+            "owner_account_index": 1,
+            "initial_base_amount": "0.10",
+            "price": "100.00",
+            "nonce": 10,
+            "remaining_base_amount": "0.10",
+            "is_ask": false,
+            "base_size": 100000,
+            "base_price": 10000,
+            "filled_base_amount": "0",
+            "filled_quote_amount": "0",
+            "side": "buy",
+            "type": "limit",
+            "time_in_force": "post_only",
+            "reduce_only": false,
+            "trigger_price": "0",
+            "order_expiry": 0,
+            "status": "open",
+            "trigger_status": "none",
+            "block_height": 1,
+            "timestamp": 10_000,
+            "created_at": 10_000,
+            "updated_at": 10_000
+        })
+    };
+
+    let hl_coin = EntropyLighterConfig::default().hl_coin;
+    for has_owned in [false, true] {
+        let coin_srv = hl_coin.clone();
+        let (hl_url, hl_srv) = spawn_mock_json(move |ep, body| match ep {
+            "/info" => {
+                let v: serde_json::Value = serde_json::from_str(body).unwrap();
+                match v["type"].as_str().unwrap_or("") {
+                    "openOrders" | "frontendOpenOrders" => (200, "OK", "[]".to_owned()),
+                    "clearinghouseState" => (200, "OK", hl_state(&coin_srv, None, 10_200)),
+                    other => panic!("unexpected HL /info: {other}"),
+                }
+            }
+            "/exchange" => (
+                200,
+                "OK",
+                json!({"status": "ok", "response": {"type": "default"}}).to_string(),
+            ),
+            other => panic!("unexpected HL endpoint: {other}"),
+        })
+        .await;
+
+        let orders = if has_owned {
+            vec![mk_lt_order(999_001, 80_001), mk_lt_order(77_001, 80_002)]
+        } else {
+            vec![mk_lt_order(999_001, 80_001)]
+        };
+        let orders_srv = Arc::new(orders);
+        let (lt_url, lt_srv) = spawn_mock_json(move |ep, _| match ep {
+            "/api/v1/accountActiveOrders" => {
+                (200, "OK", json!({"code": 200, "orders": &*orders_srv}).to_string())
+            }
+            "/api/v1/account" => (
+                200,
+                "OK",
+                json!({"code": 200, "accounts": [{"index": 1, "transaction_time": 10_200, "positions": []}]}).to_string(),
+            ),
+            "/api/v1/nextNonce" => (200, "OK", json!({"nonce": 1}).to_string()),
+            "/api/v1/sendTx" | "/api/v1/sendTxBatch" => {
+                (200, "OK", json!({"code": 200, "tx_hash": "0xcancel"}).to_string())
+            }
+            other => panic!("unexpected LT endpoint: {other}"),
+        })
+        .await;
+
+        let (handles, cfg, hl_market) = test_handles(hl_url);
+        if has_owned {
+            assert!(handles.lighter_tracker.start_tracking_order(
+                77_001,
+                crate::order_tracker::OrderSide::Buy,
+                100.0,
+                0.1,
+                false,
+            ));
+        }
+        let mut lt_trading = LighterTrading::mock_multi_lane_test_client(&lt_url, 1, 7, None, None);
+        lt_trading.test_auth_token = Some("fixture-read-auth");
+        let sys_clock = SystemClock;
+        let jpath = std::env::temp_dir().join(format!(
+            "lt_foreign_{has_owned}_{}.jsonl",
+            uuid::Uuid::new_v4()
+        ));
+        let mut journal = ExecutionJournal::open_and_check_restart(&jpath).unwrap();
+        let mut engine = SequentialBasisEngine::new(
+            cfg.clone(),
+            SequentialLegConstraints::default(),
+            120_002,
+            1,
+        )
+        .unwrap();
+        let gateway =
+            LiveVenueGateway::http_only(VenueId::ENTROPY, sys_clock, Arc::new(DummyGateway))
+                .unwrap();
+        let ledger = Arc::new(ExposureReservationLedger::new(SizeLots::new(1_000)));
+        let mut active_reservations = HashMap::new();
+        let mut wm_guard = VenuePositionWatermarkGuard::seeded(9_000, 9_000);
+        let mut shm_feed = None;
+        let mut ctx = LiveExecCtx {
+            owned: Default::default(),
+            handles: &handles,
+            lighter_trading: &lt_trading,
+            journal: &mut journal,
+            engine: &mut engine,
+            gateway: &gateway,
+            exposure_ledger: &ledger,
+            active_reservations: &mut active_reservations,
+            watermark_guard: &mut wm_guard,
+            started_mono_ns: sys_clock.now_monotonic_ns().0,
+            clock: &sys_clock,
+        };
+
+        let mut outcome = super::FlattenOutcome::default();
+        let _ = verify_and_settle_shutdown_venues(&mut ctx, &cfg, &mut outcome, 10_200).await;
+        assert_eq!(outcome.venue_verify_errors, 0);
+        assert_eq!(outcome.unresolved_venue_open_orders, usize::from(has_owned));
+
+        let exit_res = finalize_live_shutdown(
+            &mut shm_feed,
+            &mut ctx,
+            &cfg,
+            None,
+            &hl_market,
+            1,
+            LiveLoopExit::SignalShutdown,
+        )
+        .await;
+        hl_srv.abort();
+        lt_srv.abort();
+        let _ = std::fs::remove_file(&jpath);
+
+        if has_owned {
+            assert!(exit_res.is_err());
+        } else {
+            assert!(
+                exit_res.is_ok(),
+                "unexpected error with only foreign Lighter order: {exit_res:?}"
+            );
+        }
+    }
 }

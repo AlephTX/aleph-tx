@@ -396,12 +396,35 @@ pub(crate) async fn verify_and_settle_shutdown_venues(
     let verify_ms = ctx.clock.now_unix_ms().max(now_ms);
     let e_tol = flat_tol_for_step(ctx.handles.constraints.entropy_step_size());
     let l_tol = flat_tol_for_step(ctx.handles.constraints.lighter_step_size());
+    let owned_cois = owned_lighter_cois(
+        ctx.active_reservations
+            .values()
+            .filter(|res| res.meta.leg == SequentialLeg::Lighter)
+            .filter_map(|res| res.meta.lighter_coi),
+        ctx.handles.lighter_tracker.locally_tracked_recovery_cois(),
+    );
+    let owned_lt_open = lt_open_res.as_ref().map(|orders| {
+        let mut owned = 0usize;
+        let mut foreign = 0usize;
+        for ord in orders {
+            if ord.client_order_index > 0 && owned_cois.contains(&ord.client_order_index) {
+                owned += 1;
+            } else {
+                foreign += 1;
+            }
+        }
+        if foreign > 0 {
+            tracing::warn!(
+                foreign,
+                market_id = cfg.lighter_market_id,
+                "foreign Lighter open orders observed on shared account during shutdown; leaving untouched"
+            );
+        }
+        owned
+    });
     if let Some((inv_e, inv_l)) = verify_shutdown_venue_state_with_tol(
         owned_hl_open.map_err(|e| anyhow::anyhow!("{e:#}")),
-        lt_open_res
-            .as_ref()
-            .map(|v| v.len())
-            .map_err(|e| anyhow::anyhow!("{e:#}")),
+        owned_lt_open.map_err(|e| anyhow::anyhow!("{e:#}")),
         hl_pos_res,
         lt_pos_res,
         e_tol,
