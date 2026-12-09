@@ -1,3 +1,4 @@
+use super::preflight::{build_arcus_basis_constraints, build_arcus_lighter_constraints};
 use super::venues::{arcus_bbo_to_normalized, parse_networks};
 use super::{ShmBookFeed, append_is_record, check_kill_switch, load_config};
 use crate::daily_loss::{DailyLossGuard, utc_day_now};
@@ -16,7 +17,6 @@ use crate::strategy::sequential_basis::{
 use aleph_domain::Clock;
 use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
@@ -40,7 +40,30 @@ impl ArcusShadowRunner {
         arcus_market_id: u32,
         daily_loss_path: Option<PathBuf>,
     ) -> Result<Self> {
-        let engine = SequentialBasisEngine::new(cfg.clone(), constraints, arcus_market_id, 1)?;
+        let basis_constraints = constraints.to_basis_leg_constraints();
+        Self::with_basis_constraints(
+            cfg,
+            constraints,
+            basis_constraints,
+            arcus_market_id,
+            daily_loss_path,
+        )
+    }
+
+    pub fn with_basis_constraints(
+        cfg: EntropyLighterConfig,
+        constraints: SequentialLegConstraints,
+        basis_constraints: BasisLegConstraints,
+        arcus_market_id: u32,
+        daily_loss_path: Option<PathBuf>,
+    ) -> Result<Self> {
+        let engine = SequentialBasisEngine::with_basis_constraints(
+            cfg.clone(),
+            constraints,
+            basis_constraints,
+            arcus_market_id,
+            1,
+        )?;
         let daily_loss = DailyLossGuard::open(
             daily_loss_path,
             cfg.daily_loss_limit_pct,
@@ -297,24 +320,17 @@ pub async fn run_shadow<C: Clock>(
         .into_iter()
         .find(|m| m.market_display_name == cfg.hl_coin)
         .with_context(|| format!("Arcus market '{}' not found", cfg.hl_coin))?;
-    let lt_step = Decimal::new(1, u32::from(lt_detail.size_decimals));
-    let mut constraints = SequentialLegConstraints::from_basis_constraints(&BasisLegConstraints {
-        primary_step_size: arc_market.step_size,
-        primary_min_order_size: arc_market.min_order_size,
-        primary_min_order_notional_usd: arc_market
-            .min_order_notional
-            .to_f64()
-            .unwrap_or(10.0)
-            .max(10.0),
-        hedge_step_size: lt_step,
-        hedge_min_order_size: lt_step,
-        hedge_min_order_notional_usd: 10.0,
-    })?;
-    constraints.lighter_price_decimals = lt_detail.price_decimals;
+    let constraints = build_arcus_lighter_constraints(
+        &arc_market,
+        lt_detail.size_decimals,
+        lt_detail.price_decimals,
+    )?;
+    let basis_constraints = build_arcus_basis_constraints(&arc_market, &constraints);
 
-    let mut runner = ArcusShadowRunner::new(
+    let mut runner = ArcusShadowRunner::with_basis_constraints(
         cfg.clone(),
         constraints,
+        basis_constraints,
         u32::from(arc_market.market_id),
         None,
     )?;

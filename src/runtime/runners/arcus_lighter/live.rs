@@ -2,7 +2,7 @@ use super::live_exec::{
     LiveExecCtx, LiveLegOrder, PassiveArcusMonitor, check_synced_daily_loss, execute_live_leg,
     execute_live_leg_monitored, settle_markout_post_fill,
 };
-use super::preflight::{PreflightMode, run_preflight_checks};
+use super::preflight::{PreflightMode, build_arcus_basis_constraints, run_preflight_checks};
 use super::shutdown::finalize_shutdown;
 use super::venues::{fetch_live_books, fetch_live_refresh_snapshot};
 use super::{ShmBookFeed, append_is_record, check_kill_switch, load_config};
@@ -100,9 +100,12 @@ pub async fn run_canary_live(
     )?;
     arc_trading.renew_cancel_lease(&mut lease).await?;
 
-    let mut engine = SequentialBasisEngine::new(
+    let basis_constraints =
+        build_arcus_basis_constraints(&handles.arc_market, &handles.constraints);
+    let mut engine = SequentialBasisEngine::with_basis_constraints(
         cfg.clone(),
         handles.constraints,
+        basis_constraints,
         u32::from(handles.arc_market.market_id),
         session_epoch,
     )?;

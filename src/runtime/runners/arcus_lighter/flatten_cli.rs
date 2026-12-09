@@ -187,10 +187,17 @@ pub(crate) async fn run_flatten_with_ops<C: Clock, A: ArcusFlattenOps>(
             let qty = handles
                 .constraints
                 .quantize_leg_qty(SequentialLeg::Entropy, cur_inv_arc.abs())?;
-            if qty > Decimal::ZERO {
+            if qty >= handles.arc_market.min_order_size {
                 let px = quantize_arcus_limit_price(raw_px, &handles.arc_market, is_buy)?;
                 let cid = format!("flat-arc-{}", clock.now_unix_ms());
                 arc_ops.place_ioc(is_buy, qty, px, &cid).await?;
+            } else if qty > Decimal::ZERO {
+                tracing::warn!(
+                    inv = %cur_inv_arc,
+                    qty = %qty,
+                    min_order_size = %handles.arc_market.min_order_size,
+                    "Arcus residual below min_order_size during --flatten-once; skipping unplaceable order"
+                );
             } else {
                 tracing::warn!(
                     inv = %cur_inv_arc,

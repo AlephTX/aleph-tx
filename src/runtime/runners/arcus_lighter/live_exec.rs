@@ -574,7 +574,11 @@ pub(crate) async fn flatten_residual_positions_live(
                 touch * (Decimal::ONE - slip)
             };
             match ctx.handles.constraints.quantize_leg_qty(leg, inv.abs()) {
-                Ok(q) if q > Decimal::ZERO => {
+                Ok(q)
+                    if q > Decimal::ZERO
+                        && (leg != SequentialLeg::Entropy
+                            || q >= ctx.handles.arc_market.min_order_size) =>
+                {
                     let cid = ctx.engine.allocate_client_id(leg);
                     let leg_order = LiveLegOrder {
                         leg,
@@ -611,7 +615,15 @@ pub(crate) async fn flatten_residual_positions_live(
                         }
                     }
                 }
-                Ok(_) => {
+                Ok(q) => {
+                    if q > Decimal::ZERO {
+                        tracing::warn!(
+                            leg = ?leg,
+                            qty = %q,
+                            min_order_size = %ctx.handles.arc_market.min_order_size,
+                            "Residual below Arcus min_order_size during shutdown flatten; leaving residual_non_flat"
+                        );
+                    }
                     outcome.residual_non_flat = true;
                     tracing::warn!(leg = ?leg, inv = %inv, "residual below lot step cannot be quantized");
                 }

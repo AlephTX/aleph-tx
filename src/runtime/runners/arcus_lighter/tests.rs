@@ -15,6 +15,20 @@ fn dec(s: &str) -> Decimal {
     Decimal::from_str(s).unwrap()
 }
 
+fn leg_book(ts_ms: u64, bid: &str, ask: &str) -> NormalizedLegBook {
+    let (b, a, sz) = (dec(bid), dec(ask), dec("5.0"));
+    NormalizedLegBook {
+        source_ms: ts_ms,
+        receipt_ms: ts_ms + 5,
+        bid_px: b,
+        bid_sz: sz,
+        ask_px: a,
+        ask_sz: sz,
+        bids: vec![(b, sz)],
+        asks: vec![(a, sz)],
+    }
+}
+
 fn arcus_cfg() -> EntropyLighterConfig {
     let mut cfg = EntropyLighterConfig {
         network: "mainnet".to_owned(),
@@ -305,26 +319,8 @@ fn portfolio_cap_block_releases_engine_to_idle_and_zeroes_reservation() {
         SequentialBasisEngine::new(cfg.clone(), SequentialLegConstraints::default(), 88, 1)
             .unwrap();
     let dl = DailyLossGuard::open(None, cfg.daily_loss_limit_pct, 100.0, utc_day_now()).unwrap();
-    let arc_b = NormalizedLegBook {
-        source_ms: 1_700_000_000_000,
-        receipt_ms: 1_700_000_000_005,
-        bid_px: dec("99.95"),
-        bid_sz: dec("5.0"),
-        ask_px: dec("100.00"),
-        ask_sz: dec("5.0"),
-        bids: vec![(dec("99.95"), dec("5.0"))],
-        asks: vec![(dec("100.00"), dec("5.0"))],
-    };
-    let lt_b = NormalizedLegBook {
-        source_ms: 1_700_000_000_000,
-        receipt_ms: 1_700_000_000_005,
-        bid_px: dec("100.12"),
-        bid_sz: dec("5.0"),
-        ask_px: dec("100.14"),
-        ask_sz: dec("5.0"),
-        bids: vec![(dec("100.12"), dec("5.0"))],
-        asks: vec![(dec("100.14"), dec("5.0"))],
-    };
+    let arc_b = leg_book(1_700_000_000_000, "99.95", "100.00");
+    let lt_b = leg_book(1_700_000_000_000, "100.12", "100.14");
     let act = engine.on_books_with_context(
         SequentialBooksInput {
             now_ms: 1_700_000_000_010,
@@ -406,26 +402,8 @@ fn periodic_refresh_ms_timestamps_do_not_lock_dual_refresh_on_us_watermark() {
     // Reconcile uses millisecond `now_ms`, never microsecond `lt_tx_us`.
     engine.reconcile_positions(Decimal::ZERO, Decimal::ZERO, now_ms, now_ms, now_ms);
 
-    let arc_b = NormalizedLegBook {
-        source_ms: now_ms + 50,
-        receipt_ms: now_ms + 55,
-        bid_px: dec("99.95"),
-        bid_sz: dec("5.0"),
-        ask_px: dec("100.00"),
-        ask_sz: dec("5.0"),
-        bids: vec![(dec("99.95"), dec("5.0"))],
-        asks: vec![(dec("100.00"), dec("5.0"))],
-    };
-    let lt_b = NormalizedLegBook {
-        source_ms: now_ms + 50,
-        receipt_ms: now_ms + 55,
-        bid_px: dec("100.12"),
-        bid_sz: dec("5.0"),
-        ask_px: dec("100.14"),
-        ask_sz: dec("5.0"),
-        bids: vec![(dec("100.12"), dec("5.0"))],
-        asks: vec![(dec("100.14"), dec("5.0"))],
-    };
+    let arc_b = leg_book(now_ms + 50, "99.95", "100.00");
+    let lt_b = leg_book(now_ms + 50, "100.12", "100.14");
     let act = engine.on_books_with_context(
         SequentialBooksInput {
             now_ms: now_ms + 60,
@@ -731,4 +709,68 @@ async fn flatten_once_syncs_lighter_tracker_and_retries_partial_fill_cleanly() {
     assert_eq!(disarm_hits.load(Ordering::Acquire), 1);
     assert!(tracker.confirmed_position().abs() < 1e-9);
     assert!(tracker.reduce_only_pending_exposure(OrderSide::Sell) < 1e-9);
+}
+
+#[test]
+fn decoupled_min_order_size_blocks_sub_minimum_arcus_partial_exit() {
+    use super::preflight::build_arcus_basis_constraints;
+    use crate::strategy::basis_core::BasisMarketContext;
+    use crate::strategy::sequential_basis::{
+        SequentialAction, SequentialBasisEngine, SequentialBooksInput,
+    };
+
+    let mut cfg = arcus_cfg();
+    cfg.exit_bp = 0.0;
+    let mut mkt = sample_arcus_market();
+    mkt.step_size = dec("0.0000001");
+    mkt.min_order_size = dec("0.01");
+    let c7 = build_arcus_lighter_constraints(&mkt, 3, 2).unwrap();
+    let basis_c = build_arcus_basis_constraints(&mkt, &c7);
+
+    let now_ms = 1_700_000_001_000_u64;
+    let mut engine =
+        SequentialBasisEngine::with_basis_constraints(cfg.clone(), c7, basis_c, 88, 1).unwrap();
+    engine.reconcile_positions(dec("0.005"), dec("-0.005"), now_ms, now_ms, now_ms);
+
+    let arc_b = leg_book(now_ms + 50, "100.35", "100.40");
+    let lt_b = leg_book(now_ms + 50, "99.95", "100.00");
+    let dl = crate::daily_loss::DailyLossGuard::open(
+        None,
+        cfg.daily_loss_limit_pct,
+        100.0,
+        crate::daily_loss::utc_day_now(),
+    )
+    .unwrap();
+    let act = engine.on_books_with_context(
+        SequentialBooksInput {
+            now_ms: now_ms + 60,
+            mono_ns: 60_000_000,
+            entropy_book: &arc_b,
+            lighter_book: &lt_b,
+            daily_loss: &dl,
+            reference_oracle_px: None,
+        },
+        BasisMarketContext::default(),
+    );
+    assert!(
+        matches!(act, SequentialAction::Hold { .. }),
+        "sub-minOrderSize Arcus partial exit must hold cleanly, got {act:?}"
+    );
+    let mut degraded = SequentialBasisEngine::new(cfg, c7, 88, 1).unwrap();
+    degraded.reconcile_positions(dec("0.005"), dec("-0.005"), now_ms, now_ms, now_ms);
+    let degraded_act = degraded.on_books_with_context(
+        SequentialBooksInput {
+            now_ms: now_ms + 60,
+            mono_ns: 60_000_000,
+            entropy_book: &arc_b,
+            lighter_book: &lt_b,
+            daily_loss: &dl,
+            reference_oracle_px: None,
+        },
+        BasisMarketContext::default(),
+    );
+    assert!(
+        matches!(degraded_act, SequentialAction::DispatchLeg1 { .. }),
+        "without min_order_size wiring, BasisCore would emit sub-minOrderSize leg1: {degraded_act:?}"
+    );
 }

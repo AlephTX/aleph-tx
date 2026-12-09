@@ -296,7 +296,9 @@ pub fn sanitize_slippage_bps(bps: f64) -> Bps {
 /// Default exposure ledger capacity in discrete lots (`100_000_000` lots) when exact notional
 /// caps are enforced by [`PreTradeRiskPipeline`] and [`ExposureReservationLedger`] tracks lot balance.
 pub fn default_live_exposure_ledger() -> Arc<ExposureReservationLedger> {
-    Arc::new(ExposureReservationLedger::new(SizeLots::new(100_000_000)))
+    Arc::new(ExposureReservationLedger::new(SizeLots::new(
+        1_000_000_000_000_000_000,
+    )))
 }
 
 /// Helper returning `anyhow::Error` from a `(CancelledOrRejected, anyhow::Error)` failure.
@@ -520,5 +522,47 @@ mod tests {
 
         drop(journal);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_live_exposure_ledger_supports_scale_7_and_scale_12_reservations() {
+        let ledger = default_live_exposure_ledger();
+        assert!(ledger.max_lots().get() >= 1_000_000_000_000_000_000);
+        let mut risk = PreTradeRiskPipeline::new(10_000.0).unwrap();
+        let vclock = VirtualClock::new(1_000);
+        let rel = RelativeMonotonicClock::new(&vclock, 1_000);
+        for (idx, (qty, step)) in [
+            (Decimal::new(250, 1), Decimal::new(1, 7)),
+            (Decimal::new(304, 4), Decimal::new(1, 12)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let _reserved = build_and_reserve_intent(
+                TypestateDraftParams {
+                    client_id: format!("s{idx}"),
+                    venue_id: VenueId::ARCUS,
+                    market_id: VenueMarketId(16),
+                    side: OmsSide::Buy,
+                    time_in_force: OmsTimeInForce::Ioc,
+                    reduce_only: false,
+                    price_ticks: PriceTicks::new(10_000),
+                    lots: decimal_to_size_lots(qty, step).unwrap(),
+                    tick_size: Decimal::new(1, 2),
+                    lot_size: step,
+                    slippage_bps: Bps::ZERO,
+                    intent_kind: ExecutionIntentKind::RiskIncreasingEntry,
+                    projected_exposure_usd: 20.0,
+                    daily_loss_breached: false,
+                    dms_valid: true,
+                    rate_budget_allowed: true,
+                    trace: LatencyTrace::new(),
+                },
+                &mut risk,
+                &ledger,
+                &rel,
+            )
+            .unwrap();
+        }
     }
 }

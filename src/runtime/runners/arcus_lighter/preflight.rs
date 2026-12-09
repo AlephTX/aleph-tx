@@ -168,6 +168,15 @@ pub(crate) fn build_arcus_lighter_constraints(
     Ok(constraints)
 }
 
+pub(crate) fn build_arcus_basis_constraints(
+    arc_market: &arcus::Market,
+    constraints: &SequentialLegConstraints,
+) -> BasisLegConstraints {
+    let mut bc = constraints.to_basis_leg_constraints();
+    bc.primary_min_order_size = arc_market.min_order_size;
+    bc
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PreflightMode {
     CanaryPreflight,
