@@ -214,6 +214,44 @@ fn build_test_handles(
     (handles, cfg, hl_market)
 }
 
+fn write_stale_test_shm(
+    cfg: &mut EntropyLighterConfig,
+    prefix: &str,
+    entries: [(u8, f64, f64); 2],
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let uid = uuid::Uuid::new_v4();
+    let dir = std::env::temp_dir();
+    let bbo_path = dir.join(format!("{prefix}_bbo_{uid}.shm"));
+    let depth_path = dir.join(format!("{prefix}_depth_{uid}.shm"));
+    let version_hdr = NUM_SYMBOLS * 8;
+    let mut bbo_buf = vec![0_u8; version_hdr + NUM_SYMBOLS * NUM_EXCHANGES * 64];
+    bbo_buf[version_hdr + 48..version_hdr + 64].copy_from_slice(&SHM_MAGIC_V12);
+    let stale_ms: u64 = 1_000;
+    for (exch, bid, ask) in entries {
+        let off = version_hdr + usize::from(exch) * 64;
+        bbo_buf[off..off + 4].copy_from_slice(&2_u32.to_le_bytes());
+        bbo_buf[off + 4] = 1;
+        bbo_buf[off + 5] = exch;
+        bbo_buf[off + 8..off + 16].copy_from_slice(&(stale_ms * 1_000_000).to_le_bytes());
+        bbo_buf[off + 16..off + 24].copy_from_slice(&bid.to_le_bytes());
+        bbo_buf[off + 24..off + 32].copy_from_slice(&5.0_f64.to_le_bytes());
+        bbo_buf[off + 32..off + 40].copy_from_slice(&ask.to_le_bytes());
+        bbo_buf[off + 40..off + 48].copy_from_slice(&4.0_f64.to_le_bytes());
+        bbo_buf[off + 48..off + 56].copy_from_slice(&(stale_ms * 1_000_000).to_ne_bytes());
+    }
+    std::fs::write(&bbo_path, &bbo_buf).unwrap();
+    let mut depth_buf = vec![0_u8; version_hdr + NUM_SYMBOLS * NUM_EXCHANGES * 256];
+    depth_buf[version_hdr + 184..version_hdr + 200].copy_from_slice(&DEPTH_MAGIC_V12);
+    std::fs::write(&depth_path, &depth_buf).unwrap();
+    cfg.shm_book_feed.enabled = true;
+    cfg.shm_book_feed.bbo_shm_path = bbo_path.display().to_string();
+    cfg.shm_book_feed.depth_shm_path = depth_path.display().to_string();
+    cfg.shm_book_feed.symbol_id = 0;
+    cfg.shm_book_feed.entropy_exchange_id = 10;
+    cfg.shm_book_feed.lighter_exchange_id = 2;
+    (bbo_path, depth_path)
+}
+
 #[tokio::test]
 async fn fetch_live_books_prefers_raw_shm_over_lighter_rest_and_gates_rest_on_waf() {
     let hl_hits = Arc::new(AtomicUsize::new(0));
@@ -254,45 +292,12 @@ async fn fetch_live_books_prefers_raw_shm_over_lighter_rest_and_gates_rest_on_wa
         }
     });
 
-    let uid = uuid::Uuid::new_v4();
-    let dir = std::env::temp_dir();
-    let bbo_path = dir.join(format!("lbug024_bbo_{uid}.shm"));
-    let depth_path = dir.join(format!("lbug024_depth_{uid}.shm"));
-
-    let version_hdr = NUM_SYMBOLS * 8;
-    let bbo_total = version_hdr + NUM_SYMBOLS * NUM_EXCHANGES * 64;
-    let mut bbo_buf = vec![0_u8; bbo_total];
-    bbo_buf[version_hdr + 48..version_hdr + 64].copy_from_slice(&SHM_MAGIC_V12);
-    let stale_ms: u64 = 1_000;
-    for (exch, bid, ask) in [
-        (10_u8, 100.0_f64, 100.5_f64),
-        (2_u8, 100.25_f64, 100.75_f64),
-    ] {
-        let off = version_hdr + usize::from(exch) * 64;
-        bbo_buf[off..off + 4].copy_from_slice(&2_u32.to_le_bytes());
-        bbo_buf[off + 4] = 1;
-        bbo_buf[off + 5] = exch;
-        bbo_buf[off + 8..off + 16].copy_from_slice(&(stale_ms * 1_000_000).to_le_bytes());
-        bbo_buf[off + 16..off + 24].copy_from_slice(&bid.to_le_bytes());
-        bbo_buf[off + 24..off + 32].copy_from_slice(&5.0_f64.to_le_bytes());
-        bbo_buf[off + 32..off + 40].copy_from_slice(&ask.to_le_bytes());
-        bbo_buf[off + 40..off + 48].copy_from_slice(&4.0_f64.to_le_bytes());
-        bbo_buf[off + 48..off + 56].copy_from_slice(&(stale_ms * 1_000_000).to_ne_bytes());
-    }
-    std::fs::write(&bbo_path, &bbo_buf).unwrap();
-
-    let depth_total = version_hdr + NUM_SYMBOLS * NUM_EXCHANGES * 256;
-    let mut depth_buf = vec![0_u8; depth_total];
-    depth_buf[version_hdr + 184..version_hdr + 200].copy_from_slice(&DEPTH_MAGIC_V12);
-    std::fs::write(&depth_path, &depth_buf).unwrap();
-
     let (handles, mut cfg, _) = build_test_handles(hl_url, EntropyLighterWsBundle::disabled());
-    cfg.shm_book_feed.enabled = true;
-    cfg.shm_book_feed.bbo_shm_path = bbo_path.display().to_string();
-    cfg.shm_book_feed.depth_shm_path = depth_path.display().to_string();
-    cfg.shm_book_feed.symbol_id = 0;
-    cfg.shm_book_feed.entropy_exchange_id = 10;
-    cfg.shm_book_feed.lighter_exchange_id = 2;
+    let (bbo_path, depth_path) = write_stale_test_shm(
+        &mut cfg,
+        "lbug024",
+        [(10_u8, 100.0, 100.5), (2_u8, 100.25, 100.75)],
+    );
 
     let clock = SystemClock;
     let mut no_shm = None;
@@ -347,6 +352,86 @@ async fn fetch_live_books_prefers_raw_shm_over_lighter_rest_and_gates_rest_on_wa
     assert_eq!(lb.bid_px, d("100.25"));
     assert_eq!(lt_hits.load(Ordering::SeqCst), 1);
     assert_eq!(hl_hits.load(Ordering::SeqCst), hits_before_shm);
+
+    let _ = std::fs::remove_file(&bbo_path);
+    let _ = std::fs::remove_file(&depth_path);
+    hl_srv.abort();
+    lt_srv.abort();
+}
+
+#[tokio::test]
+async fn shutdown_book_fetch_skips_stale_shm_and_uses_fresh_rest_or_fails_closed() {
+    let hl_coin = EntropyLighterConfig::default().hl_coin;
+    let hl_coin_srv = hl_coin.clone();
+    let (hl_url, hl_srv) = spawn_mock_json(move |_, _| {
+        (
+            200,
+            "OK",
+            json!({
+                "coin": hl_coin_srv,
+                "time": 1_700_000_000_000_u64,
+                "levels": [
+                    [{"px": "101.0", "sz": "5.0", "n": 1}],
+                    [{"px": "101.2", "sz": "5.0", "n": 1}]
+                ]
+            })
+            .to_string(),
+        )
+    })
+    .await;
+    let (lt_url, lt_srv) = spawn_mock_json(|_, _| {
+        (
+            200,
+            "OK",
+            json!({
+                "code": 200,
+                "bids": [{"price": "101.1", "remaining_base_amount": "4.0"}],
+                "asks": [{"price": "101.3", "remaining_base_amount": "4.0"}]
+            })
+            .to_string(),
+        )
+    })
+    .await;
+
+    let (handles, mut cfg, _) = build_test_handles(hl_url, EntropyLighterWsBundle::disabled());
+    let (bbo_path, depth_path) = write_stale_test_shm(
+        &mut cfg,
+        "lbug040",
+        [(10_u8, 80.0, 80.5), (2_u8, 80.25, 80.75)],
+    );
+
+    let mut feed = super::ShmBookFeed::open_required(&cfg).unwrap();
+    let clock = SystemClock;
+    let (eb, lb) = super::venues::fetch_fresh_books_for_shutdown_with_lighter_url(
+        &mut feed,
+        &handles,
+        &lt_url,
+        &cfg,
+        1_700_000_000_000,
+        &clock,
+    )
+    .await
+    .unwrap();
+    assert_eq!(eb.bid_px, d("101.0"));
+    assert_eq!(lb.bid_px, d("101.1"));
+
+    handles
+        .ws
+        .waf_breaker
+        .trip("synthetic waf", 1_700_000_000_000);
+    assert!(
+        super::venues::fetch_fresh_books_for_shutdown_with_lighter_url(
+            &mut feed,
+            &handles,
+            &lt_url,
+            &cfg,
+            1_700_000_000_001,
+            &clock,
+        )
+        .await
+        .is_err(),
+        "shutdown book fetch must fail closed instead of pricing off stale raw SHM when REST is gated"
+    );
 
     let _ = std::fs::remove_file(&bbo_path);
     let _ = std::fs::remove_file(&depth_path);

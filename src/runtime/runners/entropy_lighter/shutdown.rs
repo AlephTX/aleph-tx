@@ -4,7 +4,7 @@ use super::live_exec::{
     LiveExecCtx, flat_tol_for_step, flatten_residual_positions_live, sync_portfolio_ledger,
 };
 use super::reconcile::settle_shutdown_reservations_from_evidence_with_px;
-use super::venues::{fetch_live_books_with_lighter_url, parse_hl_market_position};
+use super::venues::{fetch_fresh_books_for_shutdown_with_lighter_url, parse_hl_market_position};
 use super::{FlattenOutcome, ShmBookFeed, can_write_clean_shutdown};
 use crate::exchanges::hyperliquid::{
     CancelByCloidAction, CancelByCloidWire, PerpMarket as HlPerpMarket,
@@ -535,7 +535,7 @@ pub(crate) async fn shutdown_flatten_if_needed(
         {
             break;
         }
-        match fetch_live_books_with_lighter_url(
+        match fetch_fresh_books_for_shutdown_with_lighter_url(
             shm_feed,
             ctx.handles,
             ctx.lighter_trading.rest_base_url(),

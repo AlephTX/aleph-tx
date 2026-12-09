@@ -499,6 +499,26 @@ class FlywheelMonitorTest(unittest.TestCase):
             )
         self.assertEqual([(a["key"], a["severity"]) for a in active], [("naked_exposure_MU", "critical")])
 
+    def test_account_poller_tracks_and_resets_consecutive_errors(self) -> None:
+        with mock.patch.dict("os.environ", {"ALEPH_MONITOR_LIGHTER_INDEX": "101"}, clear=False):
+            poller = monitor.Accounts()
+
+        def failing_fetch(_acct: str):
+            raise RuntimeError("boom")
+
+        snap1 = poller.poll_once("Lighter", "101", failing_fetch)
+        self.assertEqual(snap1["state"], "error")
+        self.assertEqual(snap1["consecutive_errors"], 1)
+        snap2 = poller.poll_once("Lighter", "101", failing_fetch)
+        self.assertEqual(snap2["consecutive_errors"], 2)
+
+        snap_ok = poller.poll_once("Lighter", "101", lambda _acct: [])
+        self.assertEqual(snap_ok["state"], "ready")
+        self.assertNotIn("consecutive_errors", snap_ok)
+
+        snap3 = poller.poll_once("Lighter", "101", failing_fetch)
+        self.assertEqual(snap3["consecutive_errors"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

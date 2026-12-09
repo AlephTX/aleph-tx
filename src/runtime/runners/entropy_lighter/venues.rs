@@ -474,6 +474,45 @@ pub(crate) async fn fetch_live_books<C: Clock>(
     .await
 }
 
+/// Fetch fresh books for shutdown flatten: accepts SHM only when within `max_book_age_ms`,
+/// otherwise falls back to fresh REST books (or fails closed without using stale raw SHM).
+pub(crate) async fn fetch_fresh_books_for_shutdown_with_lighter_url<C: Clock>(
+    shm_feed: &mut Option<ShmBookFeed>,
+    handles: &LiveHandles,
+    lighter_base_url: &str,
+    cfg: &EntropyLighterConfig,
+    now_ms: u64,
+    clock: &C,
+) -> Result<(NormalizedLegBook, NormalizedLegBook)> {
+    if let Some(feed) = shm_feed.as_mut()
+        && let Some((eb, lb)) = feed.read_books(cfg, now_ms)
+    {
+        return Ok((eb, lb));
+    }
+    if shm_feed.is_some() {
+        tracing::warn!(
+            hl_coin = %cfg.hl_coin,
+            lighter_market_id = cfg.lighter_market_id,
+            "SHM book stale or unavailable during shutdown flatten; falling back to fresh REST books"
+        );
+    }
+    let (hl_b, lt_b) = tokio::try_join!(
+        async {
+            let b = handles.hl_info.l2_book(&cfg.hl_coin).await?;
+            Ok::<_, anyhow::Error>(hl_validated_to_normalized(&b, clock.now_unix_ms()))
+        },
+        fetch_lighter_book_waf_aware(
+            &handles.http,
+            lighter_base_url,
+            cfg.lighter_market_id,
+            Some(&handles.ws.waf_breaker),
+            now_ms,
+            clock,
+        ),
+    )?;
+    Ok((hl_b, lt_b))
+}
+
 pub(crate) struct LiveRefreshSnapshot {
     pub(crate) dex_state: hyperliquid::AccountState,
     pub(crate) hl_equity_usd: f64,

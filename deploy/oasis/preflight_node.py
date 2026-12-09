@@ -227,25 +227,44 @@ def _join_systemd_continuations(text: str) -> list[str]:
     return logical
 
 
+_SYSTEMD_LIST_DIRECTIVES = frozenset({
+    "ConditionPathExists",
+    "ExecStartPre",
+    "ExecStart",
+    "ReadWritePaths",
+    "SupplementaryGroups",
+    "StateDirectory",
+})
+
+
 def parse_systemd_service(path: Path) -> dict[str, Any]:
-    """Parse `[Unit]` conditions and `[Service]` attributes from a systemd unit."""
-    section = ""
+    """Parse merged `[Unit]`/`[Service]` directives from a unit and `.d/*.conf` drop-ins."""
     unit_attrs: dict[str, list[str]] = {}
     attrs: dict[str, list[str]] = {}
-    for line in _join_systemd_continuations(path.read_text(encoding="utf-8")):
-        if not line or line.startswith(("#", ";")):
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            section = line[1:-1].strip()
-            continue
-        if "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        key, val = k.strip(), v.strip()
-        if section == "Unit":
-            unit_attrs.setdefault(key, []).append(val)
-        elif section == "Service":
-            attrs.setdefault(key, []).append(val)
+    unit_files = [path]
+    dropin_dir = path.parent / f"{path.name}.d"
+    if dropin_dir.is_dir():
+        unit_files.extend(sorted(p for p in dropin_dir.glob("*.conf") if p.is_file()))
+
+    for unit_file in unit_files:
+        section = ""
+        for line in _join_systemd_continuations(unit_file.read_text(encoding="utf-8")):
+            if not line or line.startswith(("#", ";")):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                section = line[1:-1].strip()
+                continue
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            key, val = k.strip(), v.strip()
+            target = unit_attrs if section == "Unit" else (attrs if section == "Service" else None)
+            if target is None:
+                continue
+            if key in _SYSTEMD_LIST_DIRECTIVES and val == "":
+                target[key] = []
+                continue
+            target.setdefault(key, []).append(val)
 
     cond_paths: list[str] = []
     for raw_cond in unit_attrs.get("ConditionPathExists", []):

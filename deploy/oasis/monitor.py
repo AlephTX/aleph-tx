@@ -334,21 +334,34 @@ class Accounts:
         )
         self.snapshots = {venue: {"state": "waiting" if account else "unconfigured"}
                           for venue, account, _ in self.sources}
+        self._consecutive_errors = {venue: 0 for venue, _, _ in self.sources}
 
     def start(self):
         for venue, account, fetch in self.sources:
             if account:
                 threading.Thread(target=self.poll, args=(venue, account, fetch), daemon=True).start()
 
+    def poll_once(self, venue, account, fetch):
+        try:
+            rows = fetch(account)
+            self._consecutive_errors[venue] = 0
+            snapshot = {"state": "ready", "positions": rows, "as_of": now_iso()}
+        except Exception as exc:
+            err_count = self._consecutive_errors.get(venue, 0) + 1
+            self._consecutive_errors[venue] = err_count
+            error = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
+            snapshot = {
+                "state": "error",
+                "error": error,
+                "consecutive_errors": err_count,
+                "as_of": now_iso(),
+            }
+        self.snapshots[venue] = snapshot
+        return snapshot
+
     def poll(self, venue, account, fetch):
         while True:
-            try:
-                rows = fetch(account)
-                snapshot = {"state": "ready", "positions": rows, "as_of": now_iso()}
-            except Exception as exc:
-                error = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
-                snapshot = {"state": "error", "error": error, "as_of": now_iso()}
-            self.snapshots[venue] = snapshot
+            self.poll_once(venue, account, fetch)
             time.sleep(ACCOUNT_REFRESH)
 
 

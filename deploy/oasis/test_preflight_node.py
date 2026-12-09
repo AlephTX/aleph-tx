@@ -555,6 +555,37 @@ ref_exchange_ids = [2]
             ]
             self.assertEqual([v["symbol"] for v in fast_book_v], ["NVDA"])
 
+    def test_systemd_dropin_overrides_merge_and_reset_readwrite_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            etc, sysd, var_lib = self._build_clean_fixture(Path(td))
+            nvda_dir = var_lib / "xyz_lighter_nvda"
+            quota_dir = var_lib / "shared_lighter_quota"
+            port_dir = var_lib / "shared_portfolio"
+
+            # Base unit omits shared_portfolio from ReadWritePaths, drop-in appends it.
+            (sysd / "aleph-tx-xyz-lighter.service").write_text(
+                f"[Service]\nProtectSystem=strict\nReadWritePaths={nvda_dir} {quota_dir}\n"
+                f"ExecStart=/opt/aleph-tx/current/bin/entropy_lighter_basis --canary {etc}/xyz_lighter_nvda_20.toml\n",
+                encoding="utf-8",
+            )
+            dropin_dir = sysd / "aleph-tx-xyz-lighter.service.d"
+            dropin_dir.mkdir(parents=True, exist_ok=True)
+            (dropin_dir / "10-portfolio.conf").write_text(
+                f"[Service]\nReadWritePaths={port_dir}\n",
+                encoding="utf-8",
+            )
+            rep_ok = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertTrue(rep_ok["passed"], rep_ok["violations"])
+
+            # Explicit empty reset (`ReadWritePaths=`) in a later drop-in clears inherited paths.
+            (dropin_dir / "20-reset.conf").write_text(
+                f"[Service]\nReadWritePaths=\nReadWritePaths={nvda_dir} {quota_dir}\n",
+                encoding="utf-8",
+            )
+            rep_reset = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertFalse(rep_reset["passed"])
+            self.assertIn("dir_outside_systemd_read_write_paths", {v["code"] for v in rep_reset["violations"]})
+
 
 if __name__ == "__main__":
     unittest.main()

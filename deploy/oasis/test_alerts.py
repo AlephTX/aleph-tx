@@ -593,6 +593,50 @@ class CrossVenueExposureAndNewUnitsTest(unittest.TestCase):
         self.assertEqual(len(sent), 2)
         self.assertIn("[resolved]", sent[1]["text"])
 
+    def test_persistent_account_poller_degradation_emits_critical_without_clearing_holds(self):
+        base_accounts = {
+            "Arcus": {"state": "ready", "positions": [{"symbol": "MU-USD", "size": "0.02"}]},
+            "Lighter": {"state": "ready", "positions": []},
+        }
+        st_base = {"services": {"aleph-tx-feeder": {"ActiveState": "active"}}, "markets": [], "accounts": base_accounts}
+        alerter = Alerter("")
+        first = alerter.update(evaluate(st_base, summary(), NOW))
+        self.assertEqual([a["key"] for a in first], ["naked_exposure_MU"])
+
+        # Transient 1-2 poll failures suppress new alerts while holding active naked_exposure_MU.
+        transient = {
+            **st_base,
+            "accounts": {
+                **base_accounts,
+                "Lighter": {"state": "error", "error": "HTTP 405", "consecutive_errors": 2},
+            },
+        }
+        res_transient = alerter.update(evaluate(transient, summary(), NOW))
+        self.assertEqual([a["key"] for a in res_transient], ["naked_exposure_MU"])
+
+        # >= 3 consecutive failures emit CRITICAL degraded alert while STILL holding naked_exposure_MU.
+        persistent = {
+            **st_base,
+            "accounts": {
+                **base_accounts,
+                "Lighter": {"state": "error", "error": "HTTP 405", "consecutive_errors": 3},
+            },
+        }
+        res_pers = alerter.update(evaluate(persistent, summary(), NOW))
+        keys_sev = {(a["key"], a["severity"]) for a in res_pers}
+        self.assertIn(("naked_exposure_MU", CRITICAL), keys_sev)
+        self.assertIn(("naked_exposure_monitor_degraded", CRITICAL), keys_sev)
+
+        # Once Lighter recovers, degraded alert clears while delta-neutral position clears MU.
+        recovered = {
+            **st_base,
+            "accounts": {
+                "Arcus": {"state": "ready", "positions": []},
+                "Lighter": {"state": "ready", "positions": []},
+            },
+        }
+        self.assertEqual(alerter.update(evaluate(recovered, summary(), NOW)), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,6 +23,7 @@ QUOTA_WARN_THRESHOLD = 250
 QUOTA_CRIT_THRESHOLD = 50
 DISK_WARN_FREE_GIB = 25.0
 DISK_CRIT_FREE_GIB = 3.0
+ACCOUNT_DEGRADED_ALERT_THRESHOLD = 3
 
 
 def _alert(key, severity, message):
@@ -55,6 +56,7 @@ def _evaluate_cross_venue_exposure(alerts, hold_keys, hold_prefixes, accounts):
     if not isinstance(accounts, dict) or not accounts:
         return
     degraded = []
+    persistent_errors = []
     legs_by_base = {}
     for venue, snap in accounts.items():
         if not isinstance(snap, dict):
@@ -64,6 +66,14 @@ def _evaluate_cross_venue_exposure(alerts, hold_keys, hold_prefixes, accounts):
             continue
         if state != "ready":
             degraded.append(venue)
+            consec = snap.get("consecutive_errors")
+            if (
+                state == "error"
+                and isinstance(consec, int)
+                and not isinstance(consec, bool)
+                and consec >= ACCOUNT_DEGRADED_ALERT_THRESHOLD
+            ):
+                persistent_errors.append((venue, consec, str(snap.get("error") or "unknown")))
             continue
         for pos in snap.get("positions") or ():
             base = _normalize_base_symbol(pos.get("symbol"))
@@ -81,6 +91,13 @@ def _evaluate_cross_venue_exposure(alerts, hold_keys, hold_prefixes, accounts):
         hold_prefixes.add("naked_exposure_")
         for base in legs_by_base:
             hold_keys.add(f"naked_exposure_{base}")
+        if persistent_errors:
+            detail = "，".join(f"{v}({cnt}次:{err})" for v, cnt, err in sorted(persistent_errors))
+            alerts.append(_alert(
+                "naked_exposure_monitor_degraded",
+                CRITICAL,
+                f"跨所仓位监控持续降级，裸敞口校验受阻（{detail}）",
+            ))
         return
 
     for base, legs in sorted(legs_by_base.items()):

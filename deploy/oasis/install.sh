@@ -218,6 +218,9 @@ fi
 "$python_bin" -E -S -B "$dest/scripts/flywheel_sync.py" ship-public --help >/dev/null
 "$python_bin" -E -S -B "$dest/scripts/aleph_sealed_eval_gateway.py" --help >/dev/null
 "$python_bin" -E -S -B "$dest/preflight_node.py" --help >/dev/null
+if [[ "${ALEPH_RUN_PREFLIGHT_CHECK:-0}" == "1" ]]; then
+  run_priv "$python_bin" -E -S -B "$dest/preflight_node.py" --check --etc-dir "$etc_dir" --systemd-dir "$systemd_dir" >/dev/null
+fi
 
 # A dry replay checks the deployed executable and native loader before switching releases.
 LD_LIBRARY_PATH="$dest/lib" "$dest/bin/cross_venue" perp-replay "$dest/examples/crypto_funding_paper.json" >/dev/null
