@@ -260,11 +260,11 @@ impl SharedHlPrivateWs {
 }
 
 /// Combined Hyperliquid + Lighter WS bundle & shared REST WAF circuit breaker.
-pub(crate) struct EntropyLighterWsBundle {
-    pub(crate) waf_breaker: Arc<RestWafCircuitBreaker>,
-    pub(crate) hl_ws: Option<SharedHlPrivateWs>,
-    pub(crate) hl_exec_ws: Option<Arc<AsyncMutex<HyperliquidWsExecSession>>>,
-    pub(crate) lighter_ws: Option<Arc<AsyncMutex<LighterWsSession>>>,
+pub(in crate::runtime::runners) struct EntropyLighterWsBundle {
+    pub(in crate::runtime::runners) waf_breaker: Arc<RestWafCircuitBreaker>,
+    pub(in crate::runtime::runners) hl_ws: Option<SharedHlPrivateWs>,
+    pub(in crate::runtime::runners) hl_exec_ws: Option<Arc<AsyncMutex<HyperliquidWsExecSession>>>,
+    pub(in crate::runtime::runners) lighter_ws: Option<Arc<AsyncMutex<LighterWsSession>>>,
 }
 
 impl EntropyLighterWsBundle {
@@ -273,7 +273,9 @@ impl EntropyLighterWsBundle {
         Self::disabled_with_breaker(RestWafCircuitBreaker::new())
     }
 
-    pub(crate) fn disabled_with_breaker(waf_breaker: Arc<RestWafCircuitBreaker>) -> Self {
+    pub(in crate::runtime::runners) fn disabled_with_breaker(
+        waf_breaker: Arc<RestWafCircuitBreaker>,
+    ) -> Self {
         Self {
             waf_breaker,
             hl_ws: None,
@@ -315,7 +317,7 @@ impl EntropyLighterWsBundle {
     /// Drain pending Lighter WS frames and return `true` when new entries must be blocked.
     /// Healthy WS continues trading even if REST fallback is WAF-latched; entries fail closed
     /// when WS is unready or absent with a tripped REST WAF breaker.
-    pub(crate) async fn drain_and_gate_entry(&self, now_ms: u64) -> bool {
+    pub(in crate::runtime::runners) async fn drain_and_gate_entry(&self, now_ms: u64) -> bool {
         match self.lighter_ws {
             Some(ref ws_arc) => {
                 let mut ws = ws_arc.lock().await;
@@ -326,7 +328,7 @@ impl EntropyLighterWsBundle {
     }
 
     /// Query Lighter position from WS cache when ready, falling back to WAF-gated REST.
-    pub(crate) async fn lighter_position_ws_or_rest(
+    pub(in crate::runtime::runners) async fn lighter_position_ws_or_rest(
         &self,
         lt: &LighterTrading,
         now_ms: u64,
@@ -353,7 +355,7 @@ impl EntropyLighterWsBundle {
     /// Submit one Lighter order via WS `jsonapi/sendtx` when ready, or HTTP mock/fallback,
     /// returning the dispatch result paired with exact transport label (`lighter_ws`,
     /// `rest_fallback`, or `rest`).
-    pub(crate) async fn place_lighter_leg_ws_preferred<F>(
+    pub(in crate::runtime::runners) async fn place_lighter_leg_ws_preferred<F>(
         &self,
         lt: &LighterTrading,
         params: LighterOrderParams,
@@ -455,7 +457,7 @@ impl EntropyLighterWsBundle {
     /// Reconcile a submitted Lighter order via WS state first, falling back to
     /// WAF-guarded REST only when WS is unready or misses terminal fill/position.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn reconcile_lighter_order_ws_or_rest(
+    pub(in crate::runtime::runners) async fn reconcile_lighter_order_ws_or_rest(
         &self,
         lt: &LighterTrading,
         client_id: &str,
@@ -631,7 +633,7 @@ impl EntropyLighterWsBundle {
             })
     }
 
-    pub(crate) async fn cancel_lighter_orders_ws_or_rest(
+    pub(in crate::runtime::runners) async fn cancel_lighter_orders_ws_or_rest(
         &self,
         lt: &LighterTrading,
         open: &[crate::exchanges::lighter::trading::OrderDetail],

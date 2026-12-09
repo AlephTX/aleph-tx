@@ -16,31 +16,31 @@ mod hl_uncertain_tests;
 #[cfg(test)]
 mod lbug_hardening_tests;
 mod live;
-mod live_exec;
+pub(in crate::runtime::runners) mod live_exec;
 mod live_risk;
 #[cfg(test)]
 mod live_risk_tests;
-mod owned_positions;
+pub(in crate::runtime::runners) mod owned_positions;
 mod passive_entry;
 #[cfg(test)]
 mod passive_shutdown_tests;
-mod portfolio_slot;
+pub(in crate::runtime::runners) mod portfolio_slot;
 mod preflight;
 mod reconcile;
-mod reconcile_watermark;
+pub(in crate::runtime::runners) mod reconcile_watermark;
 mod shadow;
 mod shutdown;
 #[cfg(test)]
 mod shutdown_recovery_tests;
 #[cfg(test)]
 mod sync_slot_gross_tests;
-mod telemetry;
+pub(in crate::runtime::runners) mod telemetry;
 #[cfg(test)]
 mod tests;
-mod venues;
+pub(in crate::runtime::runners) mod venues;
 #[cfg(test)]
 mod wire_parity_tests;
-mod ws_state;
+pub(in crate::runtime::runners) mod ws_state;
 #[cfg(test)]
 mod ws_state_tests;
 
@@ -201,6 +201,10 @@ pub fn load_config(path: &Path) -> Result<EntropyLighterConfig> {
     let cfg: EntropyLighterConfig =
         toml::from_str(&raw).with_context(|| format!("parse TOML {}", path.display()))?;
     cfg.validate()?;
+    ensure!(
+        cfg.hl_dex != "arcus",
+        "hl_dex = 'arcus' requires arcus_lighter_basis, not entropy_lighter_basis"
+    );
     Ok(cfg)
 }
 
@@ -218,12 +222,14 @@ pub(crate) fn build_http_client() -> Result<reqwest::Client> {
         .build()?)
 }
 
-pub(crate) struct ShmBookFeed {
+pub(in crate::runtime::runners) struct ShmBookFeed {
     inner: GenericShmBookFeed,
 }
 
 impl ShmBookFeed {
-    pub(crate) fn open_required(cfg: &EntropyLighterConfig) -> Result<Option<Self>> {
+    pub(in crate::runtime::runners) fn open_required(
+        cfg: &EntropyLighterConfig,
+    ) -> Result<Option<Self>> {
         if !cfg.shm_book_feed.enabled {
             return Ok(None);
         }
@@ -240,14 +246,16 @@ impl ShmBookFeed {
         Ok(Some(Self { inner }))
     }
 
-    pub(crate) fn read_books_raw(&mut self) -> Option<(NormalizedLegBook, NormalizedLegBook)> {
+    pub(in crate::runtime::runners) fn read_books_raw(
+        &mut self,
+    ) -> Option<(NormalizedLegBook, NormalizedLegBook)> {
         let (e_snap, l_snap) = self.inner.read_pair()?;
         let e_book = NormalizedLegBook::try_from(&e_snap).ok()?;
         let l_book = NormalizedLegBook::try_from(&l_snap).ok()?;
         Some((e_book, l_book))
     }
 
-    pub(crate) fn read_books(
+    pub(in crate::runtime::runners) fn read_books(
         &mut self,
         cfg: &EntropyLighterConfig,
         now_ms: u64,
@@ -264,7 +272,10 @@ impl ShmBookFeed {
     }
 }
 
-pub(crate) fn append_is_record(path: Option<&PathBuf>, rec: &ImplementationShortfallRecord) {
+pub(in crate::runtime::runners) fn append_is_record(
+    path: Option<&PathBuf>,
+    rec: &ImplementationShortfallRecord,
+) {
     let Some(p) = path else {
         return;
     };
@@ -276,20 +287,20 @@ pub(crate) fn append_is_record(path: Option<&PathBuf>, rec: &ImplementationShort
     }
 }
 
-pub(crate) fn check_kill_switch(path: Option<&Path>) -> Option<PathBuf> {
+pub(in crate::runtime::runners) fn check_kill_switch(path: Option<&Path>) -> Option<PathBuf> {
     path.filter(|p| p.exists()).map(Path::to_path_buf)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct FlattenOutcome {
-    pub(crate) cancel_errors: usize,
-    pub(crate) flatten_errors: usize,
-    pub(crate) residual_non_flat: bool,
-    pub(crate) unresolved_venue_open_orders: usize,
-    pub(crate) venue_verify_errors: usize,
+pub(in crate::runtime::runners) struct FlattenOutcome {
+    pub(in crate::runtime::runners) cancel_errors: usize,
+    pub(in crate::runtime::runners) flatten_errors: usize,
+    pub(in crate::runtime::runners) residual_non_flat: bool,
+    pub(in crate::runtime::runners) unresolved_venue_open_orders: usize,
+    pub(in crate::runtime::runners) venue_verify_errors: usize,
 }
 
-pub(crate) fn can_write_clean_shutdown(
+pub(in crate::runtime::runners) fn can_write_clean_shutdown(
     inv_entropy: Decimal,
     inv_lighter: Decimal,
     unresolved_active_orders: usize,

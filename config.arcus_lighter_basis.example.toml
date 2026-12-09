@@ -1,0 +1,115 @@
+# Dedicated Arcus Core (Equity Level 0) <-> Lighter Core (Standard 0/0 bps)
+# SequentialBounded Basis Arbitrage Profile
+# Synthetic example only: keep `dry_run = true` and `live_enabled = false` for `--check` and `--shadow`.
+# Live canary requires `dry_run = false`, `live_enabled = true`, `--canary --confirm-live-canary`,
+# and verified flat startup across Arcus + Lighter Core.
+
+network = "mainnet"
+hl_dex = "arcus"
+hl_coin = "MU-USD"
+lighter_market_id = 164
+lighter_symbol = "MU"
+
+# Static SequentialBounded execution (Arcus Core Leg 1 passive/IOC -> Lighter Core Standard 0/0 Leg 2)
+execution_mode = "sequential_bounded"
+first_leg = "entropy"
+dynamic_leg_switching = false
+ws_first_execution = true
+
+# Explicit 4-leg execution fee rates in bps (zero-rebate accounting)
+# Arcus Core Equity Level 0: maker = 0.00 bps, taker = 1.12 bps; Lighter Core Standard = 0/0 bps.
+enforce_roundtrip_fee_gate = true
+entropy_maker_fee_bps = 0.0
+entropy_entry_fee_bps = 1.12
+entropy_exit_fee_bps = 1.12
+lighter_entry_fee_bps = 0.0
+lighter_exit_fee_bps = 0.0
+fee_rebate_bps = 0.0
+
+entry_bp = 3.0
+exit_bp = 0.0
+max_entry_bp = 35.0
+persist_ms = 0
+post_trade_refresh_lock = true
+
+clip_usd = 20.0
+max_notional_usd = 20.0
+canary_max_order_usd = 20.0
+canary_max_total_notional_usd = 20.0
+max_worst_case_residual_notional_usd = 100.0
+
+allocated_capital_usd = 100.0
+daily_loss_limit_pct = 0.05
+
+ladder_floor_frac = 0.25
+ladder_scale_bps = 2.0
+ladder_convex_power = 1.0
+
+max_hold_ms = 28800000
+max_entropy_book_age_ms = 1000
+max_lighter_book_age_ms = 1000
+max_venue_clock_skew_ms = 2000
+slippage_bps = 8.0
+take_fraction = 0.5
+
+require_hl_growth_mode = false
+require_isolated_lighter_address = false
+max_oracle_divergence_bps = 25.0
+max_oracle_age_ms = 2000
+require_reference_oracle_for_entry = false
+
+poll_interval_ms = 50
+account_refresh_interval_ms = 1000
+
+dry_run = true
+live_enabled = false
+
+journal_path = "state/arcus_lighter_mu_journal.ndjson"
+daily_loss_state_path = "state/arcus_lighter_mu_daily_loss.json"
+is_telemetry_path = "state/arcus_lighter_mu_is.ndjson"
+kill_switch_path = "state/KILL_SWITCH"
+
+[track02_extensions]
+leg1_passive_wait_ms = 2500
+leg1_passive_cancel_edge_floor_bps = 0.5
+
+[session_bands]
+enabled = false
+
+[session_bands.us_rth]
+entry_bp = 3.0
+exit_bp = 0.0
+max_entry_bp = 30.0
+slippage_bps = 8.0
+
+[session_bands.non_rth]
+entry_bp = 5.0
+exit_bp = 0.5
+max_entry_bp = 35.0
+slippage_bps = 10.0
+
+[orphan_unwind]
+enabled = true
+unwind_delay_ms = 100
+max_recovery_window_ms = 100
+max_recovery_loss_bps = 3.0
+first_leg_adverse_abort_bps = 8.0
+flatten_slippage_bps = 15.0
+max_retries = 3
+
+[lighter_budget]
+soft_entry_cap_rest = 45
+tx_type_soft_entry_cap = 30
+cooldown_ms_on_rate_limit = 60000
+max_consecutive_rate_limits_before_halt = 3
+shared_quota_dir = "state/shared_lighter_quota"
+
+[portfolio_cap]
+ledger_path = "state/shared_portfolio_gross.json"
+max_gross_notional_usd = 500.0
+
+[entropy_budget]
+ip_bucket_capacity = 1200
+ip_bucket_refill_per_sec = 20
+ip_cooldown_ms = 10000
+ip_max_consecutive_rate_limits = 5

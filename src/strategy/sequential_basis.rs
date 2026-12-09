@@ -862,10 +862,10 @@ impl EntropyLighterConfig {
     }
 
     pub fn to_basis_core_config(&self) -> BasisCoreConfig {
-        let primary_venue_id = if self.hl_dex == "xyz" {
-            "trade_xyz".to_owned()
-        } else {
-            "entropy".to_owned()
+        let primary_venue_id = match self.hl_dex.as_str() {
+            "xyz" => "trade_xyz".to_owned(),
+            "arcus" => "arcus".to_owned(),
+            _ => "entropy".to_owned(),
         };
         BasisCoreConfig {
             primary_venue_id,
@@ -936,17 +936,22 @@ impl EntropyLighterConfig {
             "network must be mainnet or testnet"
         );
         ensure!(
-            matches!(self.hl_dex.as_str(), "io" | "xyz"),
-            "hl_dex must be 'io' (Entropy HIP-3) or 'xyz' (TradeXYZ HIP-3); got '{}'",
+            matches!(self.hl_dex.as_str(), "io" | "xyz" | "arcus"),
+            "hl_dex must be 'io', 'xyz', or 'arcus'; got '{}'",
             self.hl_dex
         );
-        let expected_prefix = format!("{}:", self.hl_dex);
+        let pfx = format!("{}:", self.hl_dex);
+        let valid_coin = if self.hl_dex == "arcus" {
+            let b = |c: u8| c.is_ascii_alphanumeric() || b"-_".contains(&c);
+            !self.hl_coin.trim().is_empty() && self.hl_coin.bytes().all(b)
+        } else {
+            self.hl_coin.starts_with(&pfx) && self.hl_coin.len() > pfx.len()
+        };
         ensure!(
-            self.hl_coin.starts_with(&expected_prefix)
-                && self.hl_coin.len() > expected_prefix.len(),
-            "hl_coin '{}' must start with '{}'",
+            valid_coin,
+            "hl_coin '{}' invalid for '{}'",
             self.hl_coin,
-            expected_prefix
+            self.hl_dex
         );
         ensure!(
             crate::exchanges::lighter::valid_market_id(self.lighter_market_id),

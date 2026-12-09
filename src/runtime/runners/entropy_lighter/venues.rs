@@ -29,13 +29,13 @@ pub(crate) struct LighterOrderBookOrdersResp {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub(crate) struct LighterMarketDetail {
-    pub(crate) market_id: i64,
-    pub(crate) symbol: String,
-    pub(crate) market_type: String,
-    pub(crate) status: String,
-    pub(crate) size_decimals: u8,
-    pub(crate) price_decimals: u8,
+pub(in crate::runtime::runners) struct LighterMarketDetail {
+    pub(in crate::runtime::runners) market_id: i64,
+    pub(in crate::runtime::runners) symbol: String,
+    pub(in crate::runtime::runners) market_type: String,
+    pub(in crate::runtime::runners) status: String,
+    pub(in crate::runtime::runners) size_decimals: u8,
+    pub(in crate::runtime::runners) price_decimals: u8,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -57,40 +57,40 @@ pub(crate) struct LighterFundingRatesResp {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub(crate) struct LighterAccountPosition {
-    pub(crate) market_id: i64,
-    pub(crate) symbol: String,
-    pub(crate) sign: i8,
-    pub(crate) position: String,
+pub(in crate::runtime::runners) struct LighterAccountPosition {
+    pub(in crate::runtime::runners) market_id: i64,
+    pub(in crate::runtime::runners) symbol: String,
+    pub(in crate::runtime::runners) sign: i8,
+    pub(in crate::runtime::runners) position: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub(crate) struct LighterAccountEntry {
-    pub(crate) index: i64,
+pub(in crate::runtime::runners) struct LighterAccountEntry {
+    pub(in crate::runtime::runners) index: i64,
     #[serde(default)]
-    pub(crate) account_type: Option<i64>,
+    pub(in crate::runtime::runners) account_type: Option<i64>,
     #[serde(default)]
-    pub(crate) collateral: Option<String>,
+    pub(in crate::runtime::runners) collateral: Option<String>,
     #[serde(default)]
-    pub(crate) available_balance: Option<String>,
+    pub(in crate::runtime::runners) available_balance: Option<String>,
     #[serde(default)]
-    pub(crate) total_asset_value: Option<String>,
+    pub(in crate::runtime::runners) total_asset_value: Option<String>,
     #[serde(default)]
-    pub(crate) positions: Vec<LighterAccountPosition>,
+    pub(in crate::runtime::runners) positions: Vec<LighterAccountPosition>,
     #[serde(default)]
-    pub(crate) transaction_time: u64,
+    pub(in crate::runtime::runners) transaction_time: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub(crate) struct LighterAccountsResp {
-    pub(crate) code: i32,
-    pub(crate) accounts: Vec<LighterAccountEntry>,
+pub(in crate::runtime::runners) struct LighterAccountsResp {
+    pub(in crate::runtime::runners) code: i32,
+    pub(in crate::runtime::runners) accounts: Vec<LighterAccountEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct L1IsolationCheck {
-    pub(crate) isolated: bool,
-    pub(crate) warning: Option<String>,
+pub(in crate::runtime::runners) struct L1IsolationCheck {
+    pub(in crate::runtime::runners) isolated: bool,
+    pub(in crate::runtime::runners) warning: Option<String>,
 }
 
 pub(crate) struct LiveHandles {
@@ -127,7 +127,7 @@ pub(crate) fn parse_networks(network: &str) -> Result<(HlNetwork, LighterDomain)
     }
 }
 
-pub(crate) async fn resolve_lighter_market_detail(
+pub(in crate::runtime::runners) async fn resolve_lighter_market_detail(
     client: &reqwest::Client,
     base_url: &str,
     cfg: &EntropyLighterConfig,
@@ -170,7 +170,7 @@ pub(crate) async fn resolve_lighter_market_detail(
     Ok(detail)
 }
 
-pub(crate) async fn fetch_lighter_book_waf_aware<C: Clock>(
+pub(in crate::runtime::runners) async fn fetch_lighter_book_waf_aware<C: Clock>(
     client: &reqwest::Client,
     base_url: &str,
     market_id: i64,
@@ -265,7 +265,9 @@ pub(crate) fn parse_hl_market_position(
     Ok(total)
 }
 
-pub(crate) fn parse_lighter_equity(entry: &LighterAccountEntry) -> Result<f64> {
+pub(in crate::runtime::runners) fn parse_lighter_equity(
+    entry: &LighterAccountEntry,
+) -> Result<f64> {
     for raw in [
         entry.total_asset_value.as_deref(),
         entry.collateral.as_deref(),
@@ -287,7 +289,7 @@ pub(crate) fn parse_lighter_equity(entry: &LighterAccountEntry) -> Result<f64> {
     )
 }
 
-pub(crate) fn parse_lighter_margin_used(
+pub(in crate::runtime::runners) fn parse_lighter_margin_used(
     entry: &LighterAccountEntry,
     equity_usd: f64,
 ) -> Option<f64> {
@@ -302,7 +304,7 @@ pub(crate) fn parse_lighter_margin_used(
         .map(|avail| (equity_usd - avail).max(0.0))
 }
 
-pub(crate) fn validate_lighter_core_env_and_l1_isolation(
+pub(in crate::runtime::runners) fn validate_lighter_core_env_and_l1_isolation(
     cfg: &EntropyLighterConfig,
     env_map: &HashMap<String, String>,
     hl_account: &str,
@@ -475,7 +477,7 @@ pub(crate) async fn fetch_live_books<C: Clock>(
 }
 
 /// Per-leg freshness & BBO sanity check matching `BasisCore::book_problem`.
-pub(crate) fn is_fresh_leg_book(
+pub(in crate::runtime::runners) fn is_fresh_leg_book(
     book: &NormalizedLegBook,
     now_ms: u64,
     max_age_ms: u64,

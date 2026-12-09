@@ -9,9 +9,9 @@ use async_trait::async_trait;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
-pub(crate) struct NoopLiveGatewayBackend {
-    pub(crate) venue_id: VenueId,
-    pub(crate) clock: SystemClock,
+pub(in crate::runtime::runners) struct NoopLiveGatewayBackend {
+    pub(in crate::runtime::runners) venue_id: VenueId,
+    pub(in crate::runtime::runners) clock: SystemClock,
 }
 
 #[async_trait]
@@ -38,7 +38,7 @@ impl LiveGatewayBackend for NoopLiveGatewayBackend {
     }
 }
 
-pub(crate) fn portfolio_slot_id(cfg: &EntropyLighterConfig) -> String {
+pub(in crate::runtime::runners) fn portfolio_slot_id(cfg: &EntropyLighterConfig) -> String {
     format!("{}:{}", cfg.hl_coin, cfg.lighter_market_id)
 }
 
@@ -91,7 +91,7 @@ pub(crate) fn compute_slot_gross_components(
     Some((filled_gross_usd, in_flight_gross_usd))
 }
 
-pub(crate) fn sync_portfolio_ledger(
+pub(in crate::runtime::runners) fn sync_portfolio_ledger(
     portfolio: Option<&(SharedPortfolioGrossLedger, String, f64)>,
     engine: &SequentialBasisEngine,
     ref_px: f64,
@@ -111,7 +111,7 @@ pub(crate) fn sync_portfolio_ledger(
     }
 }
 
-pub(crate) fn check_and_reserve_portfolio_entry(
+pub(in crate::runtime::runners) fn check_and_reserve_portfolio_entry(
     portfolio: &(SharedPortfolioGrossLedger, String, f64),
     engine: &SequentialBasisEngine,
     qty: Decimal,
@@ -183,7 +183,7 @@ pub(crate) fn check_and_reserve_portfolio_entry(
     Ok(None)
 }
 
-pub(crate) fn init_verified_portfolio_slot(
+pub(in crate::runtime::runners) fn init_verified_portfolio_slot(
     ledger: &SharedPortfolioGrossLedger,
     slot_id: &str,
     flat_start_verified: bool,
@@ -197,7 +197,7 @@ pub(crate) fn init_verified_portfolio_slot(
     Ok(())
 }
 
-pub(crate) fn open_verified_portfolio_ledger(
+pub(in crate::runtime::runners) fn open_verified_portfolio_ledger(
     cfg: &EntropyLighterConfig,
     flat_start_verified: bool,
     now_ms: u64,

@@ -1,0 +1,640 @@
+use super::live_exec::{
+    LiveExecCtx, LiveLegOrder, PassiveArcusMonitor, execute_live_leg, execute_live_leg_monitored,
+    settle_markout_post_fill,
+};
+use super::preflight::{PreflightMode, run_preflight_checks};
+use super::shutdown::finalize_shutdown;
+use super::venues::{fetch_live_books, fetch_live_refresh_snapshot};
+use super::{ShmBookFeed, append_is_record, check_kill_switch, load_config};
+use crate::daily_loss::{DailyLossGuard, utc_day_now};
+use crate::exchanges::arcus::{CancelLease, CancelLeasePolicy};
+use crate::execution::journal::ExecutionJournal;
+use crate::runtime::app_harness::{
+    ProcessLockGuard, ShutdownLatch, lock_current_memory, pin_current_thread_core,
+};
+use crate::runtime::live_dispatch::default_live_exposure_ledger;
+use crate::runtime::live_gateway::LiveVenueGateway;
+use crate::runtime::runners::entropy_lighter::live_exec::{
+    estimate_leg_fee_usd, flat_tol_for_step,
+};
+use crate::runtime::runners::entropy_lighter::owned_positions::OwnedPositions;
+use crate::runtime::runners::entropy_lighter::portfolio_slot::{
+    NoopLiveGatewayBackend, check_and_reserve_portfolio_entry, open_verified_portfolio_ledger,
+    sync_portfolio_ledger,
+};
+use crate::runtime::runners::entropy_lighter::reconcile_watermark::VenuePositionWatermarkGuard;
+use crate::runtime::runners::entropy_lighter::telemetry::{
+    PostFillMarkoutTracker, emit_canary_heartbeat, markout_telemetry_path,
+};
+use crate::strategy::basis_core::{BasisMarketContext, NormalizedLegBook};
+use crate::strategy::sequential_basis::{
+    EntropyLighterConfig, SequentialAction, SequentialBasisEngine, SequentialBooksInput,
+    SequentialLegTerminalInput,
+};
+use aleph_domain::{Clock, SystemClock, VenueId};
+use aleph_exec::{ExecutionIntentKind, OmsTimeInForce};
+use anyhow::{Context, Result, bail};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use serde_json::json;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const LIGHTER_EQUITY_REST_REFRESH_NS: u64 = 60_000_000_000;
+const REFRESH_ERR_BACKOFF_NS: u64 = 5_000_000_000;
+const MAX_CONSECUTIVE_REFRESH_ERRORS: u32 = 10;
+
+pub async fn run_canary_live(
+    config_path: &Path,
+    env_path: &Path,
+    clock: &SystemClock,
+) -> Result<()> {
+    let cfg = load_config(config_path)?;
+    let lock_path = cfg.journal_path.with_extension("lock");
+    let _process_lock = ProcessLockGuard::acquire(&lock_path)?;
+    if let Err(err) = pin_current_thread_core(
+        std::env::var("ALEPH_PIN_CORE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok()),
+    ) {
+        tracing::warn!(error = %err, "core affinity pinning skipped");
+    }
+    if let Err(err) = lock_current_memory() {
+        tracing::warn!(error = %err, "mlockall(MCL_CURRENT) skipped");
+    }
+
+    let (handles, _report) =
+        run_preflight_checks(&cfg, env_path, PreflightMode::CanaryLive, clock).await?;
+    if let Some(ref warn) = handles.l1_isolation.warning {
+        tracing::warn!(warning = %warn, "L1 address isolation notice");
+    }
+    let lighter_trading = handles
+        .lighter_trading
+        .as_ref()
+        .context("missing LighterTrading handle")?;
+    let arc_trading = handles
+        .arc_trading
+        .as_ref()
+        .context("missing ArcusTrading handle")?;
+
+    let mut journal = ExecutionJournal::open_and_check_restart(&cfg.journal_path)?;
+    let session_epoch = journal.session_epoch();
+    let start_eq = handles.arc_equity_usd + handles.lighter_equity_usd;
+    let mut daily_loss = DailyLossGuard::open(
+        Some(cfg.daily_loss_state_path.clone()),
+        cfg.daily_loss_limit_pct,
+        start_eq,
+        utc_day_now(),
+    )?;
+    daily_loss.check(start_eq, utc_day_now())?;
+
+    let mut lease = CancelLease::new(
+        handles.arc_account.clone(),
+        Some(handles.arc_market.market_id),
+        CancelLeasePolicy::from_secs(120, 30, 20),
+    )?;
+    arc_trading.renew_cancel_lease(&mut lease).await?;
+
+    let mut engine = SequentialBasisEngine::new(
+        cfg.clone(),
+        handles.constraints,
+        u32::from(handles.arc_market.market_id),
+        session_epoch,
+    )?;
+    engine.use_live_cloid_namespace();
+    journal.append(&engine.session_start_journal_record(session_epoch, clock.now_unix_ns()))?;
+
+    let portfolio_ledger =
+        open_verified_portfolio_ledger(&cfg, handles.flat_start_verified, clock.now_unix_ms())?;
+    let gateway = LiveVenueGateway::http_only(
+        VenueId::ARCUS,
+        *clock,
+        Arc::new(NoopLiveGatewayBackend {
+            venue_id: VenueId::ARCUS,
+            clock: *clock,
+        }),
+    )?;
+
+    let mut shm_feed = ShmBookFeed::open_required(&cfg)?;
+    let mut active_reservations = HashMap::new();
+    let mut watermark_guard =
+        VenuePositionWatermarkGuard::seeded(clock.now_unix_ms(), handles.lighter_transaction_time)
+            .with_entropy_lot_size(handles.constraints.entropy_step_size());
+    let exposure_ledger = default_live_exposure_ledger();
+    let owned = OwnedPositions::default();
+    let started_mono_ns = clock.now_monotonic_ns().0;
+    let latch = ShutdownLatch::new();
+    let _sig_task = latch.install_signal_handlers()?;
+
+    let mut exec_ctx = LiveExecCtx {
+        handles: &handles,
+        owned,
+        lighter_trading,
+        journal: &mut journal,
+        engine: &mut engine,
+        gateway: &gateway,
+        exposure_ledger: &exposure_ledger,
+        active_reservations: &mut active_reservations,
+        watermark_guard: &mut watermark_guard,
+        started_mono_ns,
+        clock,
+    };
+
+    let mut last_arc_seq = handles.arc_sequence_number;
+    let mut last_arc_eq = handles.arc_equity_usd;
+    let mut last_lt_eq = handles.lighter_equity_usd;
+    let mut last_acct_mono_ns = 0_u64;
+    let mut last_lt_eq_mono_ns = 0_u64;
+    let mut last_refresh_err_mono_ns: Option<u64> = None;
+    let mut consec_refresh_errs = 0_u32;
+    let mut last_hb_mono_ns: Option<u64> = None;
+    let mut markout_tracker = PostFillMarkoutTracker::new();
+    let markout_path = markout_telemetry_path(cfg.is_telemetry_path.as_ref());
+
+    eprintln!(
+        "{}",
+        json!({
+            "mode": "arcus_lighter_live",
+            "event": "started",
+            "arcus_market": cfg.hl_coin,
+            "lighter_market_id": cfg.lighter_market_id,
+            "entry_bp": cfg.entry_bp,
+            "exit_bp": cfg.exit_bp,
+            "max_hold_ms": cfg.max_hold_ms,
+            "clip_usd": cfg.clip_usd,
+            "max_notional_usd": cfg.max_notional_usd,
+        })
+    );
+
+    let loop_res: Result<&'static str> = async {
+        loop {
+            if latch.is_triggered() {
+                return Ok("signal_shutdown");
+            }
+            if let Some(ks) = check_kill_switch(cfg.kill_switch_path.as_deref()) {
+                tracing::warn!(path = %ks.display(), "kill switch detected");
+                return Ok("kill_switch");
+            }
+
+            let mono_now = clock.now_monotonic_ns().0;
+            if lease.needs_renewal(Instant::now())
+                && let Err(err) = arc_trading.renew_cancel_lease(&mut lease).await
+            {
+                tracing::warn!(error = %err, "Arcus cancel lease renewal failed; entry gated off");
+            }
+
+            let refresh_due = mono_now.saturating_sub(last_acct_mono_ns)
+                >= cfg.account_refresh_interval_ms.saturating_mul(1_000_000)
+                && last_refresh_err_mono_ns
+                    .is_none_or(|t| mono_now.saturating_sub(t) >= REFRESH_ERR_BACKOFF_NS);
+            if refresh_due && exec_ctx.active_reservations.is_empty() {
+                let need_lt_eq =
+                    mono_now.saturating_sub(last_lt_eq_mono_ns) >= LIGHTER_EQUITY_REST_REFRESH_NS;
+                let now_ms = clock.now_unix_ms();
+                match fetch_live_refresh_snapshot(
+                    exec_ctx.handles,
+                    exec_ctx.lighter_trading,
+                    now_ms,
+                    last_lt_eq,
+                    need_lt_eq,
+                )
+                .await
+                {
+                    Ok(snap) => {
+                        last_acct_mono_ns = mono_now;
+                        last_refresh_err_mono_ns = None;
+                        consec_refresh_errs = 0;
+                        if snap.lt_equity_fresh {
+                            last_lt_eq_mono_ns = mono_now;
+                        }
+                        if snap.arc_sequence_number >= last_arc_seq {
+                            last_arc_seq = snap.arc_sequence_number;
+                            if let Some(t) = snap.lt_pos.transaction_time {
+                                exec_ctx.watermark_guard.advance_lighter(t);
+                            }
+                            last_arc_eq = snap.arc_equity_usd;
+                            last_lt_eq = snap.lt_equity_usd;
+                            let unified_eq = last_arc_eq + last_lt_eq;
+                            daily_loss.check(unified_eq, utc_day_now())?;
+                            let e_tol =
+                                flat_tol_for_step(exec_ctx.handles.constraints.entropy_step_size());
+                            let l_tol =
+                                flat_tol_for_step(exec_ctx.handles.constraints.lighter_step_size());
+                            if exec_ctx.owned.matches_account(
+                                snap.inv_arc,
+                                snap.lt_pos.position,
+                                e_tol,
+                                l_tol,
+                            ) {
+                                exec_ctx.engine.reconcile_positions(
+                                    snap.inv_arc,
+                                    snap.lt_pos.position,
+                                    now_ms,
+                                    snap.lt_pos.transaction_time.unwrap_or(now_ms),
+                                    now_ms,
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        consec_refresh_errs += 1;
+                        last_refresh_err_mono_ns = Some(mono_now);
+                        tracing::warn!(consec_refresh_errs, error = %err, "account refresh error");
+                        if consec_refresh_errs >= MAX_CONSECUTIVE_REFRESH_ERRORS {
+                            return Err(err.context("max consecutive refresh errors exceeded"));
+                        }
+                    }
+                }
+            }
+
+            let now_ms = clock.now_unix_ms();
+            let (e_book, l_book) =
+                match fetch_live_books(&mut shm_feed, exec_ctx.handles, &cfg, now_ms, clock).await {
+                    Ok(b) => b,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "book fetch error; holding");
+                        tokio::time::sleep(Duration::from_millis(cfg.poll_interval_ms)).await;
+                        continue;
+                    }
+                };
+            markout_tracker.poll_and_emit(now_ms, &e_book, &l_book, markout_path.as_ref());
+            let (hb_e_bid, hb_e_ask, hb_l_bid, hb_l_ask) =
+                (e_book.bid_px, e_book.ask_px, l_book.bid_px, l_book.ask_px);
+
+            let loop_ref_px = ((e_book.bid_px + e_book.ask_px) / Decimal::from(2))
+                .to_f64()
+                .unwrap_or(0.0);
+            sync_portfolio_ledger(
+                portfolio_ledger.as_ref(),
+                exec_ctx.engine,
+                loop_ref_px,
+                now_ms,
+            );
+
+            let ws_entry_blocked = exec_ctx.handles.lt_ws.drain_and_gate_entry(now_ms).await;
+            let entry_ok = !ws_entry_blocked
+                && exec_ctx.active_reservations.is_empty()
+                && lease.allows_new_exposure(Instant::now())
+                && !lease.is_faulted();
+            exec_ctx.engine.set_entry_admission_enabled(entry_ok);
+
+            let eval_mono_ns = clock.now_monotonic_ns().0.saturating_sub(started_mono_ns);
+            let action = exec_ctx.engine.on_books_with_context(
+                SequentialBooksInput {
+                    now_ms,
+                    mono_ns: eval_mono_ns,
+                    entropy_book: &e_book,
+                    lighter_book: &l_book,
+                    daily_loss: &daily_loss,
+                    reference_oracle_px: None,
+                },
+                BasisMarketContext::default(),
+            );
+
+            match action {
+                SequentialAction::Hold { .. } | SequentialAction::DispatchLeg2 { .. } => {}
+                SequentialAction::HaltAndFlatten {
+                    net_delta_base,
+                    elapsed_ms,
+                    reason,
+                } => {
+                    bail!(
+                        "HaltAndFlatten triggered (delta={net_delta_base}, elapsed_ms={elapsed_ms}): {reason}"
+                    );
+                }
+                SequentialAction::EmergencyReduceLeg {
+                    leg,
+                    is_buy,
+                    qty,
+                    limit_price,
+                    reduce_only,
+                } => {
+                    let cid = exec_ctx.engine.allocate_client_id(leg);
+                    let req = LiveLegOrder {
+                        leg,
+                        client_id: &cid,
+                        is_buy,
+                        qty,
+                        limit_price,
+                        reduce_only,
+                        intent_kind: if reduce_only {
+                            ExecutionIntentKind::ReduceOnlyExit
+                        } else {
+                            ExecutionIntentKind::EmergencyHedge
+                        },
+                        time_in_force: OmsTimeInForce::Ioc,
+                        now_ms,
+                    };
+                    let _ = execute_live_leg(&mut exec_ctx, &req).await?;
+                }
+                SequentialAction::DispatchLeg1 {
+                    leg,
+                    client_id,
+                    is_buy,
+                    qty,
+                    limit_price,
+                    time_in_force,
+                    reduce_only,
+                    ..
+                } => {
+                    let intent_kind = if reduce_only {
+                        ExecutionIntentKind::ReduceOnlyExit
+                    } else {
+                        ExecutionIntentKind::RiskIncreasingEntry
+                    };
+                    let mut blocked_portfolio = false;
+                    if !reduce_only
+                        && let Some(ref p) = portfolio_ledger
+                        && let Some(reason) = check_and_reserve_portfolio_entry(
+                            p,
+                            exec_ctx.engine,
+                            qty,
+                            limit_price,
+                            (e_book.bid_px + e_book.ask_px) / Decimal::from(2),
+                            now_ms,
+                        )?
+                    {
+                        tracing::warn!(reason, "portfolio cap blocked entry");
+                        blocked_portfolio = true;
+                    }
+                    if !blocked_portfolio {
+                        let leg1_req = LiveLegOrder {
+                            leg,
+                            client_id: &client_id,
+                            is_buy,
+                            qty,
+                            limit_price,
+                            reduce_only,
+                            intent_kind,
+                            time_in_force,
+                            now_ms,
+                        };
+                        let mon = PassiveArcusMonitor {
+                            shm_feed: &mut shm_feed,
+                            latch: &latch,
+                        };
+                        let (f1, p1, oid1, st1) =
+                            execute_live_leg_monitored(&mut exec_ctx, &leg1_req, Some(mon)).await?;
+                        let d1_ms = clock.now_unix_ms();
+                        let (pe1, pl1) = settle_markout_post_fill(
+                            &mut markout_tracker,
+                            &mut shm_feed,
+                            exec_ctx.handles,
+                            &cfg,
+                            clock,
+                            markout_path.as_ref(),
+                            &leg1_req,
+                            d1_ms,
+                            f1,
+                            p1,
+                            (e_book, l_book),
+                        )
+                        .await;
+                        let fee_px1 = if p1 > Decimal::ZERO { p1 } else { limit_price };
+                        let fee1 =
+                            estimate_leg_fee_usd(&cfg, leg, reduce_only, time_in_force, f1, fee_px1);
+                        let mut next_follow =
+                            exec_ctx.engine.on_leg1_terminal(SequentialLegTerminalInput {
+                                now_ms: d1_ms,
+                                mono_ns: clock
+                                    .now_monotonic_ns()
+                                    .0
+                                    .saturating_sub(started_mono_ns),
+                                client_id: &client_id,
+                                venue_order_id: oid1.as_deref(),
+                                filled_qty: f1,
+                                avg_fill_px: p1,
+                                fee_usd: fee1,
+                                status_label: &st1,
+                                entropy_book: &pe1,
+                                lighter_book: &pl1,
+                                daily_loss: &daily_loss,
+                            })?;
+                        let mut cur_books = (pe1, pl1);
+                        if let SequentialAction::DispatchLeg2 {
+                            leg: l2,
+                            client_id: cid2,
+                            is_buy: b2,
+                            qty: q2,
+                            limit_price: px2,
+                            reduce_only: ro2,
+                            ..
+                        } = next_follow
+                        {
+                            let tif2 = OmsTimeInForce::Ioc;
+                            let req2 = LiveLegOrder {
+                                leg: l2,
+                                client_id: &cid2,
+                                is_buy: b2,
+                                qty: q2,
+                                limit_price: px2,
+                                reduce_only: ro2,
+                                intent_kind: if ro2 {
+                                    ExecutionIntentKind::ReduceOnlyExit
+                                } else {
+                                    ExecutionIntentKind::EmergencyHedge
+                                },
+                                time_in_force: tif2,
+                                now_ms: clock.now_unix_ms(),
+                            };
+                            let (f2, p2, oid2, st2) =
+                                execute_live_leg(&mut exec_ctx, &req2).await?;
+                            let d2_ms = clock.now_unix_ms();
+                            cur_books = settle_markout_post_fill(
+                                &mut markout_tracker,
+                                &mut shm_feed,
+                                exec_ctx.handles,
+                                &cfg,
+                                clock,
+                                markout_path.as_ref(),
+                                &req2,
+                                d2_ms,
+                                f2,
+                                p2,
+                                cur_books,
+                            )
+                            .await;
+                            let fee_px2 = if p2 > Decimal::ZERO { p2 } else { px2 };
+                            let fee2 = estimate_leg_fee_usd(&cfg, l2, ro2, tif2, f2, fee_px2);
+                            next_follow =
+                                exec_ctx.engine.on_leg2_terminal(SequentialLegTerminalInput {
+                                    now_ms: d2_ms,
+                                    mono_ns: clock
+                                        .now_monotonic_ns()
+                                        .0
+                                        .saturating_sub(started_mono_ns),
+                                    client_id: &cid2,
+                                    venue_order_id: oid2.as_deref(),
+                                    filled_qty: f2,
+                                    avg_fill_px: p2,
+                                    fee_usd: fee2,
+                                    status_label: &st2,
+                                    entropy_book: &cur_books.0,
+                                    lighter_book: &cur_books.1,
+                                    daily_loss: &daily_loss,
+                                })?;
+                        }
+                        let _ = drive_live_orphan_unwind(
+                            &mut exec_ctx,
+                            &cfg,
+                            &daily_loss,
+                            &mut shm_feed,
+                            &mut markout_tracker,
+                            markout_path.as_ref(),
+                            next_follow,
+                            cur_books,
+                        )
+                        .await?;
+                        sync_portfolio_ledger(
+                            portfolio_ledger.as_ref(),
+                            exec_ctx.engine,
+                            loop_ref_px,
+                            clock.now_unix_ms(),
+                        );
+                    }
+                }
+                uw @ SequentialAction::DispatchOrphanUnwind { .. } => {
+                    let _ = drive_live_orphan_unwind(
+                        &mut exec_ctx,
+                        &cfg,
+                        &daily_loss,
+                        &mut shm_feed,
+                        &mut markout_tracker,
+                        markout_path.as_ref(),
+                        uw,
+                        (e_book, l_book),
+                    )
+                    .await?;
+                    sync_portfolio_ledger(
+                        portfolio_ledger.as_ref(),
+                        exec_ctx.engine,
+                        loop_ref_px,
+                        clock.now_unix_ms(),
+                    );
+                }
+            }
+
+            for rec in exec_ctx.engine.drain_is_records() {
+                append_is_record(cfg.is_telemetry_path.as_ref(), &rec);
+            }
+            let hb_mono = clock.now_monotonic_ns().0;
+            if last_hb_mono_ns.is_none_or(|p| hb_mono.saturating_sub(p) >= 60_000_000_000) {
+                last_hb_mono_ns = Some(hb_mono);
+                emit_canary_heartbeat(
+                    &cfg.hl_coin,
+                    last_arc_eq,
+                    last_lt_eq,
+                    exec_ctx.engine.inv_entropy(),
+                    exec_ctx.engine.inv_lighter(),
+                    hb_e_bid,
+                    hb_e_ask,
+                    hb_l_bid,
+                    hb_l_ask,
+                    exec_ctx.handles.shm_verified,
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(cfg.poll_interval_ms)).await;
+        }
+    }
+    .await;
+
+    markout_tracker.flush_all(markout_path.as_ref());
+    let final_res = finalize_shutdown(
+        &mut shm_feed,
+        &mut exec_ctx,
+        &cfg,
+        portfolio_ledger.as_ref(),
+        session_epoch,
+        loop_res,
+    )
+    .await;
+    gateway.shutdown().await;
+    final_res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_live_orphan_unwind(
+    ctx: &mut LiveExecCtx<'_>,
+    cfg: &EntropyLighterConfig,
+    daily_loss: &DailyLossGuard,
+    shm_feed: &mut Option<ShmBookFeed>,
+    markout_tracker: &mut PostFillMarkoutTracker,
+    markout_path: Option<&PathBuf>,
+    mut action: SequentialAction,
+    mut books: (NormalizedLegBook, NormalizedLegBook),
+) -> Result<(NormalizedLegBook, NormalizedLegBook)> {
+    for _ in 0..=cfg.orphan_unwind.max_retries + 1 {
+        let SequentialAction::DispatchOrphanUnwind {
+            leg,
+            client_id,
+            is_buy,
+            qty,
+            limit_price,
+            time_in_force,
+            reduce_only,
+            ..
+        } = action
+        else {
+            break;
+        };
+        let req = LiveLegOrder {
+            leg,
+            client_id: &client_id,
+            is_buy,
+            qty,
+            limit_price,
+            reduce_only,
+            intent_kind: if reduce_only {
+                ExecutionIntentKind::ReduceOnlyExit
+            } else {
+                ExecutionIntentKind::EmergencyHedge
+            },
+            time_in_force,
+            now_ms: ctx.clock.now_unix_ms(),
+        };
+        let (filled, avg_px, oid, status) = execute_live_leg(ctx, &req).await?;
+        let done_ms = ctx.clock.now_unix_ms();
+        books = settle_markout_post_fill(
+            markout_tracker,
+            shm_feed,
+            ctx.handles,
+            cfg,
+            ctx.clock,
+            markout_path,
+            &req,
+            done_ms,
+            filled,
+            avg_px,
+            books,
+        )
+        .await;
+        let fee_px = if avg_px > Decimal::ZERO {
+            avg_px
+        } else {
+            limit_price
+        };
+        let fee = estimate_leg_fee_usd(cfg, leg, reduce_only, time_in_force, filled, fee_px);
+        action = ctx
+            .engine
+            .on_orphan_unwind_terminal(SequentialLegTerminalInput {
+                now_ms: done_ms,
+                mono_ns: ctx
+                    .clock
+                    .now_monotonic_ns()
+                    .0
+                    .saturating_sub(ctx.started_mono_ns),
+                client_id: &client_id,
+                venue_order_id: oid.as_deref(),
+                filled_qty: filled,
+                avg_fill_px: avg_px,
+                fee_usd: fee,
+                status_label: &status,
+                entropy_book: &books.0,
+                lighter_book: &books.1,
+                daily_loss,
+            })?;
+    }
+    Ok(books)
+}

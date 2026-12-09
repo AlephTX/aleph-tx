@@ -97,13 +97,15 @@ pub(crate) async fn settle_markout_post_fill(
     post
 }
 
-pub(crate) use super::portfolio_slot::{check_and_reserve_portfolio_entry, sync_portfolio_ledger};
+pub(in crate::runtime::runners) use super::portfolio_slot::{
+    check_and_reserve_portfolio_entry, sync_portfolio_ledger,
+};
 #[cfg(test)]
-pub(crate) use super::portfolio_slot::{
+pub(in crate::runtime::runners) use super::portfolio_slot::{
     compute_slot_gross_components, init_verified_portfolio_slot, portfolio_slot_id,
 };
 
-pub(crate) fn estimate_leg_fee_usd(
+pub(in crate::runtime::runners) fn estimate_leg_fee_usd(
     cfg: &EntropyLighterConfig,
     leg: SequentialLeg,
     reduce_only: bool,
@@ -129,7 +131,7 @@ pub(crate) fn estimate_leg_fee_usd(
     notional * (bps / 10_000.0)
 }
 
-pub(crate) fn flat_tol_for_step(step_size: Decimal) -> Decimal {
+pub(in crate::runtime::runners) fn flat_tol_for_step(step_size: Decimal) -> Decimal {
     if step_size > Decimal::ZERO {
         (step_size / Decimal::from(2)).min(Decimal::new(1, 4))
     } else {

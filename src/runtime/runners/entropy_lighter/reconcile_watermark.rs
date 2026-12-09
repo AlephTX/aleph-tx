@@ -11,7 +11,7 @@ const RECONCILE_MAX_ATTEMPTS: usize = 6;
 const RECONCILE_BASE_MS: u64 = 100;
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct LighterTerminalConfirmation {
+pub(in crate::runtime::runners) struct LighterTerminalConfirmation {
     pub filled_qty: Decimal,
     pub avg_fill_px: Option<Decimal>,
     pub status: String,
@@ -23,7 +23,9 @@ pub(crate) struct LighterTerminalConfirmation {
 /// Compute actual execution VWAP from `filled_quote_amount / filled_base_amount`.
 /// Preserves unknown as `None` when the venue history omits quote notional, and
 /// rejects non-positive quote notional on a positive fill.
-pub(crate) fn lighter_order_avg_fill_price(order: &HistoricalOrder) -> Result<Option<Decimal>> {
+pub(in crate::runtime::runners) fn lighter_order_avg_fill_price(
+    order: &HistoricalOrder,
+) -> Result<Option<Decimal>> {
     if order.filled_base_amount <= Decimal::ZERO {
         return Ok(None);
     }
@@ -39,7 +41,7 @@ pub(crate) fn lighter_order_avg_fill_price(order: &HistoricalOrder) -> Result<Op
     Ok(Some((quote_amt / order.filled_base_amount).normalize()))
 }
 
-pub(crate) fn verify_lighter_order_terminal_detail(
+pub(in crate::runtime::runners) fn verify_lighter_order_terminal_detail(
     client_order_index: i64,
     is_buy: bool,
     before_pos: Decimal,
@@ -131,7 +133,7 @@ pub(crate) async fn reconcile_lighter_order_detail(
 /// remains live, cancels that exact order by its `order_index` (resolved via
 /// `client_order_index`) and confirms terminal state + position watermark
 /// before returning any filled/partial quantity.
-pub(crate) async fn reconcile_lighter_order_with_budget(
+pub(in crate::runtime::runners) async fn reconcile_lighter_order_with_budget(
     lighter_trading: &LighterTrading,
     client_id: &str,
     client_order_index: i64,
@@ -297,7 +299,7 @@ pub(crate) async fn reconcile_lighter_order_with_budget(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RefreshDecision {
+pub(in crate::runtime::runners) enum RefreshDecision {
     Accept {
         entropy_ms: u64,
         lighter_tx_time: u64,
@@ -323,7 +325,7 @@ pub(crate) enum RefreshDecision {
 /// on both periodic refreshes and shutdown verification so stale snapshots never
 /// overwrite confirmed fills.
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct VenuePositionWatermarkGuard {
+pub(in crate::runtime::runners) struct VenuePositionWatermarkGuard {
     last_entropy_ms: u64,
     last_lighter_tx_time: u64,
     pending_entropy_fill: Option<(u64, Decimal)>,
@@ -332,7 +334,7 @@ pub(crate) struct VenuePositionWatermarkGuard {
 
 impl VenuePositionWatermarkGuard {
     /// Seed initial server-side HL time and Lighter transaction time from preflight.
-    pub(crate) fn seeded(hl_time_ms: u64, lighter_tx_time: u64) -> Self {
+    pub(in crate::runtime::runners) fn seeded(hl_time_ms: u64, lighter_tx_time: u64) -> Self {
         Self {
             last_entropy_ms: hl_time_ms,
             last_lighter_tx_time: lighter_tx_time,
@@ -341,12 +343,12 @@ impl VenuePositionWatermarkGuard {
         }
     }
 
-    pub(crate) fn with_entropy_lot_size(mut self, lot_size: Decimal) -> Self {
+    pub(in crate::runtime::runners) fn with_entropy_lot_size(mut self, lot_size: Decimal) -> Self {
         self.entropy_lot_size = (lot_size > Decimal::ZERO).then_some(lot_size);
         self
     }
 
-    pub(crate) fn advance_entropy(&mut self, ts_ms: u64) {
+    pub(in crate::runtime::runners) fn advance_entropy(&mut self, ts_ms: u64) {
         if ts_ms > self.last_entropy_ms {
             self.last_entropy_ms = ts_ms;
         }
@@ -354,7 +356,7 @@ impl VenuePositionWatermarkGuard {
 
     /// Record an unverified HL fill anchored at the venue-clock watermark (`last_entropy_ms`)
     /// so local NTP skew never blocks subsequent HL `clearinghouseState` refreshes.
-    pub(crate) fn record_unverified_entropy_fill_at_venue_clock(
+    pub(in crate::runtime::runners) fn record_unverified_entropy_fill_at_venue_clock(
         &mut self,
         expected_after_pos: Decimal,
     ) {
@@ -390,14 +392,14 @@ impl VenuePositionWatermarkGuard {
         self.advance_entropy(clearinghouse_ms);
     }
 
-    pub(crate) fn advance_lighter(&mut self, tx_time: u64) {
+    pub(in crate::runtime::runners) fn advance_lighter(&mut self, tx_time: u64) {
         if tx_time > self.last_lighter_tx_time {
             self.last_lighter_tx_time = tx_time;
         }
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn accept_periodic_refresh(
+    pub(in crate::runtime::runners) fn accept_periodic_refresh(
         &mut self,
         hl_time_ms: u64,
         lt_tx_time: Option<u64>,
@@ -406,7 +408,7 @@ impl VenuePositionWatermarkGuard {
         self.accept_refresh_with_positions(hl_time_ms, None, lt_tx_time, has_active_reservations)
     }
 
-    pub(crate) fn accept_refresh_with_positions(
+    pub(in crate::runtime::runners) fn accept_refresh_with_positions(
         &mut self,
         hl_time_ms: u64,
         hl_pos: Option<Decimal>,

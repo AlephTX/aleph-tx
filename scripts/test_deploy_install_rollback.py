@@ -69,6 +69,7 @@ class DeployInstallRollbackTest(unittest.TestCase):
         for b in (
             "arcus_xyz_basis",
             "entropy_lighter_basis",
+            "arcus_lighter_basis",
             "arcus_rh_turnover",
             "cross_venue",
             "lighter_inventory_mm",

@@ -609,6 +609,49 @@ ref_exchange_ids = [2]
             self.assertFalse(rep_bad["passed"])
             self.assertIn("broken_systemd_unit_symlink", {v["code"] for v in rep_bad["violations"]})
 
+    def test_arcus_lighter_hl_dex_arcus_feeder_alignment(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            etc, sysd, var_lib = self._build_clean_fixture(Path(td))
+            quota_dir = var_lib / "shared_lighter_quota"
+            port_dir = var_lib / "shared_portfolio"
+            arcus_lt_dir = var_lib / "arcus_lighter_mu"
+            arcus_lt_dir.mkdir(parents=True, exist_ok=True)
+            cfg_path = etc / "arcus_lighter_mu_20.toml"
+            cfg_path.write_text(
+                f"""
+hl_dex = "arcus"
+hl_coin = "MU-USD"
+lighter_market_id = 164
+lighter_symbol = "MU"
+journal_path = "{arcus_lt_dir}/journal.ndjson"
+daily_loss_state_path = "{arcus_lt_dir}/daily_loss.json"
+is_telemetry_path = "{arcus_lt_dir}/is.ndjson"
+
+[shm_book_feed]
+enabled = true
+symbol_id = 1006
+
+[lighter_budget]
+shared_quota_dir = "{quota_dir}"
+
+[portfolio_cap]
+ledger_path = "{port_dir}/shared.json"
+max_gross_notional_usd = 500.0
+""".lstrip(),
+                encoding="utf-8",
+            )
+            rep_ok = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertTrue(rep_ok["passed"], rep_ok["violations"])
+
+            # Mismatch [arcus] feeder symbol fails closed with missing_arcus_feeder_symbol.
+            (etc / "feeder.toml").write_text(
+                (etc / "feeder.toml").read_text(encoding="utf-8").replace('MU = "MU-USD"', 'MU = "WRONG-USD"'),
+                encoding="utf-8",
+            )
+            rep_bad = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertFalse(rep_bad["passed"])
+            self.assertIn("missing_arcus_feeder_symbol", {v["code"] for v in rep_bad["violations"]})
+
 
 if __name__ == "__main__":
     unittest.main()

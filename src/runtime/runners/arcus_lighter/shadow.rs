@@ -1,0 +1,415 @@
+use super::venues::{arcus_bbo_to_normalized, parse_networks};
+use super::{ShmBookFeed, append_is_record, check_kill_switch, load_config};
+use crate::daily_loss::{DailyLossGuard, utc_day_now};
+use crate::exchanges::arcus::ArcusInfo;
+use crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker;
+use crate::runtime::app_harness::{ShutdownLatch, lock_current_memory, pin_current_thread_core};
+use crate::runtime::runners::entropy_lighter::live_exec::estimate_leg_fee_usd;
+use crate::runtime::runners::entropy_lighter::venues::{
+    fetch_lighter_book_waf_aware, resolve_lighter_market_detail,
+};
+use crate::strategy::basis_core::{BasisLegConstraints, BasisMarketContext, NormalizedLegBook};
+use crate::strategy::sequential_basis::{
+    EntropyLighterConfig, ImplementationShortfallRecord, SequentialAction, SequentialBasisEngine,
+    SequentialBooksInput, SequentialLeg, SequentialLegConstraints, SequentialLegTerminalInput,
+};
+use aleph_domain::Clock;
+use anyhow::{Context, Result, ensure};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use serde_json::json;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Offline / SHM shadow runner exercising `SequentialBasisEngine` + `DailyLossGuard` for Arcus-Lighter.
+pub struct ArcusShadowRunner {
+    pub(crate) cfg: EntropyLighterConfig,
+    pub(crate) engine: SequentialBasisEngine,
+    pub(crate) daily_loss: DailyLossGuard,
+    pub(crate) sim_fills: u64,
+    pub(crate) emitted_is_records: Vec<ImplementationShortfallRecord>,
+}
+
+impl ArcusShadowRunner {
+    pub fn new(
+        cfg: EntropyLighterConfig,
+        constraints: SequentialLegConstraints,
+        arcus_market_id: u32,
+        daily_loss_path: Option<PathBuf>,
+    ) -> Result<Self> {
+        let engine = SequentialBasisEngine::new(cfg.clone(), constraints, arcus_market_id, 1)?;
+        let daily_loss = DailyLossGuard::open(
+            daily_loss_path,
+            cfg.daily_loss_limit_pct,
+            cfg.allocated_capital_usd,
+            utc_day_now(),
+        )?;
+        Ok(Self {
+            cfg,
+            engine,
+            daily_loss,
+            sim_fills: 0,
+            emitted_is_records: Vec::new(),
+        })
+    }
+
+    fn sim_fill_qty(
+        tif: aleph_exec::OmsTimeInForce,
+        is_buy: bool,
+        qty: Decimal,
+        limit_px: Decimal,
+        book: &NormalizedLegBook,
+    ) -> Decimal {
+        let touch = if is_buy { book.ask_px } else { book.bid_px };
+        let touch_sz = if is_buy { book.ask_sz } else { book.bid_sz };
+        if tif.is_post_only() || (is_buy && limit_px >= touch) || (!is_buy && limit_px <= touch) {
+            qty.min(touch_sz)
+        } else {
+            Decimal::ZERO
+        }
+    }
+
+    fn drive_orphan_unwind(
+        &mut self,
+        mut follow: SequentialAction,
+        mut step_ts: u64,
+        mut step_mono: u64,
+        arcus_book: &NormalizedLegBook,
+        lighter_book: &NormalizedLegBook,
+    ) -> Result<()> {
+        for _ in 0..=self.cfg.orphan_unwind.max_retries + 1 {
+            let SequentialAction::DispatchOrphanUnwind {
+                leg: uw_leg,
+                client_id: uw_cid,
+                is_buy: uw_buy,
+                qty: uw_qty,
+                limit_price: uw_px,
+                reduce_only: uw_ro,
+                time_in_force: uw_tif,
+                ..
+            } = follow
+            else {
+                break;
+            };
+            let book_uw = match uw_leg {
+                SequentialLeg::Entropy => arcus_book,
+                SequentialLeg::Lighter => lighter_book,
+            };
+            let touch_uw = if uw_buy {
+                book_uw.ask_px
+            } else {
+                book_uw.bid_px
+            };
+            let fill_uw = Self::sim_fill_qty(uw_tif, uw_buy, uw_qty, uw_px, book_uw);
+            let status_uw = if fill_uw > Decimal::ZERO {
+                self.sim_fills += 1;
+                "filled"
+            } else {
+                "rejected"
+            };
+            step_ts += self.cfg.orphan_unwind.unwind_delay_ms.max(5);
+            step_mono += 5_000_000;
+            follow = self
+                .engine
+                .on_orphan_unwind_terminal(SequentialLegTerminalInput {
+                    now_ms: step_ts,
+                    mono_ns: step_mono,
+                    client_id: &uw_cid,
+                    venue_order_id: Some("sim-uw"),
+                    filled_qty: fill_uw,
+                    avg_fill_px: touch_uw,
+                    fee_usd: estimate_leg_fee_usd(
+                        &self.cfg, uw_leg, uw_ro, uw_tif, fill_uw, touch_uw,
+                    ),
+                    status_label: status_uw,
+                    entropy_book: arcus_book,
+                    lighter_book,
+                    daily_loss: &self.daily_loss,
+                })?;
+        }
+        Ok(())
+    }
+
+    pub fn step_books(
+        &mut self,
+        arcus_book: &NormalizedLegBook,
+        lighter_book: &NormalizedLegBook,
+        now_ms: u64,
+        monotonic_ns: u64,
+    ) -> Result<(SequentialAction, Vec<ImplementationShortfallRecord>)> {
+        let mut step_ts = now_ms;
+        let mut step_mono = monotonic_ns;
+        let action = self.engine.on_books_with_context(
+            SequentialBooksInput {
+                now_ms: step_ts,
+                mono_ns: step_mono,
+                entropy_book: arcus_book,
+                lighter_book,
+                daily_loss: &self.daily_loss,
+                reference_oracle_px: None,
+            },
+            BasisMarketContext::default(),
+        );
+        if let SequentialAction::DispatchLeg1 {
+            leg,
+            client_id,
+            is_buy,
+            qty,
+            limit_price,
+            reduce_only,
+            time_in_force,
+            ..
+        } = action.clone()
+        {
+            let book = match leg {
+                SequentialLeg::Entropy => arcus_book,
+                SequentialLeg::Lighter => lighter_book,
+            };
+            let touch = if is_buy { book.ask_px } else { book.bid_px };
+            let fill_px = if time_in_force.is_post_only() {
+                limit_price
+            } else {
+                touch
+            };
+            let fill_qty = Self::sim_fill_qty(time_in_force, is_buy, qty, limit_price, book);
+            let status = if fill_qty > Decimal::ZERO {
+                self.sim_fills += 1;
+                "filled"
+            } else {
+                "canceled"
+            };
+            step_ts += 5;
+            step_mono += 5_000_000;
+            let follow = self.engine.on_leg1_terminal(SequentialLegTerminalInput {
+                now_ms: step_ts,
+                mono_ns: step_mono,
+                client_id: &client_id,
+                venue_order_id: Some("sim-l1"),
+                filled_qty: fill_qty,
+                avg_fill_px: fill_px,
+                fee_usd: estimate_leg_fee_usd(
+                    &self.cfg,
+                    leg,
+                    reduce_only,
+                    time_in_force,
+                    fill_qty,
+                    fill_px,
+                ),
+                status_label: status,
+                entropy_book: arcus_book,
+                lighter_book,
+                daily_loss: &self.daily_loss,
+            })?;
+            match follow {
+                SequentialAction::DispatchLeg2 {
+                    leg: leg2,
+                    client_id: cid2,
+                    is_buy: buy2,
+                    qty: qty2,
+                    limit_price: px2,
+                    reduce_only: ro2,
+                    ..
+                } => {
+                    let tif2 = aleph_exec::OmsTimeInForce::Ioc;
+                    let book2 = match leg2 {
+                        SequentialLeg::Entropy => arcus_book,
+                        SequentialLeg::Lighter => lighter_book,
+                    };
+                    let touch2 = if buy2 { book2.ask_px } else { book2.bid_px };
+                    let fill2 = Self::sim_fill_qty(tif2, buy2, qty2, px2, book2);
+                    let status2 = if fill2 > Decimal::ZERO {
+                        self.sim_fills += 1;
+                        "filled"
+                    } else {
+                        "rejected"
+                    };
+                    step_ts += 5;
+                    step_mono += 5_000_000;
+                    let after_leg2 = self.engine.on_leg2_terminal(SequentialLegTerminalInput {
+                        now_ms: step_ts,
+                        mono_ns: step_mono,
+                        client_id: &cid2,
+                        venue_order_id: Some("sim-l2"),
+                        filled_qty: fill2,
+                        avg_fill_px: touch2,
+                        fee_usd: estimate_leg_fee_usd(&self.cfg, leg2, ro2, tif2, fill2, touch2),
+                        status_label: status2,
+                        entropy_book: arcus_book,
+                        lighter_book,
+                        daily_loss: &self.daily_loss,
+                    })?;
+                    self.drive_orphan_unwind(
+                        after_leg2,
+                        step_ts,
+                        step_mono,
+                        arcus_book,
+                        lighter_book,
+                    )?;
+                }
+                other @ SequentialAction::DispatchOrphanUnwind { .. } => {
+                    self.drive_orphan_unwind(other, step_ts, step_mono, arcus_book, lighter_book)?;
+                }
+                _ => {}
+            }
+        }
+        let emitted = self.engine.drain_is_records();
+        self.emitted_is_records.extend(emitted.iter().cloned());
+        Ok((action, emitted))
+    }
+}
+
+pub async fn run_shadow<C: Clock>(
+    config_path: &Path,
+    duration_secs: u64,
+    _env: Option<&Path>,
+    telemetry_out: Option<&Path>,
+    clock: &C,
+) -> Result<()> {
+    let cfg = load_config(config_path)?;
+    if let Err(err) = pin_current_thread_core(None) {
+        tracing::warn!(error = %err, "core affinity pinning skipped in shadow mode");
+    }
+    if let Err(err) = lock_current_memory() {
+        tracing::warn!(error = %err, "mlockall(MCL_CURRENT) skipped in shadow mode");
+    }
+    let latch = ShutdownLatch::new();
+    let _sig_task = latch.install_signal_handlers()?;
+    let (arc_net, lighter_domain) = parse_networks(&cfg.network)?;
+    let http = super::build_http_client()?;
+    let arc_info = ArcusInfo::new(arc_net)?;
+    let waf_breaker = Arc::new(RestWafCircuitBreaker::new());
+
+    let now_ms = clock.now_unix_ms();
+    let (arc_markets, lt_detail) = tokio::try_join!(
+        arc_info.markets(),
+        resolve_lighter_market_detail(
+            &http,
+            lighter_domain.rest_url(),
+            &cfg,
+            Some(&waf_breaker),
+            now_ms,
+        ),
+    )?;
+    let arc_market = arc_markets
+        .into_iter()
+        .find(|m| m.market_display_name == cfg.hl_coin)
+        .with_context(|| format!("Arcus market '{}' not found", cfg.hl_coin))?;
+    let lt_step = Decimal::new(1, u32::from(lt_detail.size_decimals));
+    let mut constraints = SequentialLegConstraints::from_basis_constraints(&BasisLegConstraints {
+        primary_step_size: arc_market.step_size,
+        primary_min_order_size: arc_market.min_order_size,
+        primary_min_order_notional_usd: arc_market
+            .min_order_notional
+            .to_f64()
+            .unwrap_or(10.0)
+            .max(10.0),
+        hedge_step_size: lt_step,
+        hedge_min_order_size: lt_step,
+        hedge_min_order_notional_usd: 10.0,
+    })?;
+    constraints.lighter_price_decimals = lt_detail.price_decimals;
+
+    let mut runner = ArcusShadowRunner::new(
+        cfg.clone(),
+        constraints,
+        u32::from(arc_market.market_id),
+        None,
+    )?;
+    let mut shm_feed = ShmBookFeed::open_required(&cfg)?;
+    let start_ms = clock.now_unix_ms();
+    let start_mono = clock.now_monotonic_ns().0;
+    let max_ticks = if duration_secs > 0 {
+        ((duration_secs * 1_000) / cfg.poll_interval_ms).max(1)
+    } else {
+        10
+    };
+    let mut ticks = 0_u64;
+    let mut hold_reasons: HashMap<String, u64> = HashMap::new();
+    let is_out = telemetry_out
+        .map(PathBuf::from)
+        .or_else(|| cfg.is_telemetry_path.clone());
+
+    while !latch.is_triggered() {
+        if check_kill_switch(cfg.kill_switch_path.as_deref()).is_some() {
+            break;
+        }
+        let step_ms = clock.now_unix_ms();
+        let step_mono = clock.now_monotonic_ns().0.saturating_sub(start_mono);
+        if duration_secs > 0 && step_ms.saturating_sub(start_ms) >= duration_secs * 1_000 {
+            break;
+        }
+        let books_opt = if let Some(ref mut feed) = shm_feed {
+            feed.read_books(&cfg, step_ms)
+        } else {
+            let (ab, lb) = tokio::try_join!(
+                async {
+                    let b = arc_info.bbo(&cfg.hl_coin).await?;
+                    arcus_bbo_to_normalized(&b, clock.now_unix_ms())
+                },
+                fetch_lighter_book_waf_aware(
+                    &http,
+                    lighter_domain.rest_url(),
+                    cfg.lighter_market_id,
+                    Some(&waf_breaker),
+                    step_ms,
+                    clock,
+                ),
+            )?;
+            Some((ab, lb))
+        };
+        if let Some((eb, lb)) = books_opt {
+            let (act, emitted) = runner.step_books(&eb, &lb, step_ms, step_mono)?;
+            for rec in &emitted {
+                append_is_record(is_out.as_ref(), rec);
+            }
+            if let SequentialAction::Hold { reason } = act {
+                *hold_reasons.entry(reason.to_owned()).or_insert(0) += 1;
+            }
+        } else {
+            *hold_reasons
+                .entry("shm_stale_or_empty".to_owned())
+                .or_insert(0) += 1;
+        }
+        ticks += 1;
+        if duration_secs == 0 && ticks >= max_ticks {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(cfg.poll_interval_ms)).await;
+    }
+
+    ensure!(ticks > 0, "shadow loop ran zero ticks");
+    if let Some(out) = telemetry_out {
+        if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(
+            out,
+            serde_json::to_vec_pretty(&json!({
+                "mode": "arcus_lighter_shadow",
+                "ticks": ticks,
+                "sim_fills": runner.sim_fills,
+                "inv_arcus": runner.engine.inv_entropy().to_string(),
+                "inv_lighter": runner.engine.inv_lighter().to_string(),
+                "hold_reasons": hold_reasons,
+            }))?,
+        )?;
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "mode": "arcus_lighter_shadow",
+            "arcus_market": cfg.hl_coin,
+            "lighter_symbol": cfg.lighter_symbol,
+            "shm_enabled": cfg.shm_book_feed.enabled,
+            "ticks": ticks,
+            "sim_fills": runner.sim_fills,
+            "inv_arcus": runner.engine.inv_entropy().to_string(),
+            "inv_lighter": runner.engine.inv_lighter().to_string(),
+            "hold_reasons": hold_reasons,
+        }))?
+    );
+    Ok(())
+}

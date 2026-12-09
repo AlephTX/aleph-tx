@@ -406,36 +406,53 @@ def check_feeder_alignment(
                 "expected": str(arc_sym),
             })
 
-    # Hyperliquid / TradeXYZ / Entropy leg
+    # Hyperliquid / TradeXYZ / Entropy / Arcus leg
     hl_coin = cfg.get("hl_coin")
     if hl_coin and symbol:
         hl_dex = str(cfg.get("hl_dex") or "").lower()
-        sec_name = "tradexyz" if hl_dex == "xyz" else ("entropy" if hl_dex == "io" else "hyperliquid")
-        hl_sec = _as_dict(feeder_cfg, sec_name)
-        if not hl_sec.get("feeder_enabled"):
-            violations.append({
-                "check": "feeder_alignment",
-                "code": "hl_feeder_disabled",
-                "file": toml_path.name,
-                "section": sec_name,
-            })
-        if hl_sec.get("feeder_fast_book") is not True:
-            violations.append({
-                "check": "feeder_alignment",
-                "code": "feeder_fast_book_not_enabled",
-                "file": toml_path.name,
-                "symbol": str(symbol),
-                "section": sec_name,
-            })
-        if _as_dict(hl_sec, "feeder_symbols").get(str(symbol)) != str(hl_coin):
-            violations.append({
-                "check": "feeder_alignment",
-                "code": "missing_hl_feeder_symbol",
-                "file": toml_path.name,
-                "section": sec_name,
-                "symbol": str(symbol),
-                "expected": str(hl_coin),
-            })
+        if hl_dex == "arcus":
+            arc_sec = _as_dict(feeder_cfg, "arcus")
+            if not arc_sec.get("feeder_enabled"):
+                violations.append({
+                    "check": "feeder_alignment",
+                    "code": "arcus_feeder_disabled",
+                    "file": toml_path.name,
+                })
+            elif _as_dict(arc_sec, "feeder_symbols").get(str(symbol)) != str(hl_coin):
+                violations.append({
+                    "check": "feeder_alignment",
+                    "code": "missing_arcus_feeder_symbol",
+                    "file": toml_path.name,
+                    "symbol": str(symbol),
+                    "expected": str(hl_coin),
+                })
+        else:
+            sec_name = "tradexyz" if hl_dex == "xyz" else ("entropy" if hl_dex == "io" else "hyperliquid")
+            hl_sec = _as_dict(feeder_cfg, sec_name)
+            if not hl_sec.get("feeder_enabled"):
+                violations.append({
+                    "check": "feeder_alignment",
+                    "code": "hl_feeder_disabled",
+                    "file": toml_path.name,
+                    "section": sec_name,
+                })
+            if hl_sec.get("feeder_fast_book") is not True:
+                violations.append({
+                    "check": "feeder_alignment",
+                    "code": "feeder_fast_book_not_enabled",
+                    "file": toml_path.name,
+                    "symbol": str(symbol),
+                    "section": sec_name,
+                })
+            if _as_dict(hl_sec, "feeder_symbols").get(str(symbol)) != str(hl_coin):
+                violations.append({
+                    "check": "feeder_alignment",
+                    "code": "missing_hl_feeder_symbol",
+                    "file": toml_path.name,
+                    "section": sec_name,
+                    "symbol": str(symbol),
+                    "expected": str(hl_coin),
+                })
 
     # Lighter Core vs Robinhood leg
     lig_mkt = cfg.get("lighter_rh_market_id")

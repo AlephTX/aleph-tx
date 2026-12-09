@@ -17,19 +17,19 @@ const MARKOUT_HORIZONS_MS: [u64; 3] = [250, 500, 1000];
 const MARKOUT_MAX_OVERSHOOT_MS: [u64; 3] = [250, 500, 1000];
 const MARKOUT_EXPIRY_MS: u64 = 5_000;
 
-pub(crate) struct OrderLatencyLog<'a> {
-    pub(crate) venue: &'a str,
-    pub(crate) network: &'a str,
-    pub(crate) transport: &'a str,
-    pub(crate) tif: OmsTimeInForce,
-    pub(crate) reduce_only: bool,
-    pub(crate) is_buy: bool,
-    pub(crate) trace: &'a LatencyTrace,
-    pub(crate) ack_to_terminal_ns: Option<u64>,
-    pub(crate) terminal_proven: bool,
+pub(in crate::runtime::runners) struct OrderLatencyLog<'a> {
+    pub(in crate::runtime::runners) venue: &'a str,
+    pub(in crate::runtime::runners) network: &'a str,
+    pub(in crate::runtime::runners) transport: &'a str,
+    pub(in crate::runtime::runners) tif: OmsTimeInForce,
+    pub(in crate::runtime::runners) reduce_only: bool,
+    pub(in crate::runtime::runners) is_buy: bool,
+    pub(in crate::runtime::runners) trace: &'a LatencyTrace,
+    pub(in crate::runtime::runners) ack_to_terminal_ns: Option<u64>,
+    pub(in crate::runtime::runners) terminal_proven: bool,
 }
 
-pub(crate) fn emit_order_latency(log: OrderLatencyLog<'_>) {
+pub(in crate::runtime::runners) fn emit_order_latency(log: OrderLatencyLog<'_>) {
     tracing::info!(
         venue = log.venue,
         network = log.network,
@@ -53,7 +53,7 @@ pub(crate) fn emit_order_latency(log: OrderLatencyLog<'_>) {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_canary_heartbeat(
+pub(in crate::runtime::runners) fn emit_canary_heartbeat(
     hl_coin: &str,
     hl_eq: f64,
     lt_eq: f64,
@@ -82,7 +82,9 @@ pub(crate) fn emit_canary_heartbeat(
 
 /// Derive a per-symbol markout path alongside `is_telemetry_path` so concurrent multi-symbol
 /// runners writing into one state directory never interleave rows into a shared file.
-pub(crate) fn markout_telemetry_path(is_path: Option<&PathBuf>) -> Option<PathBuf> {
+pub(in crate::runtime::runners) fn markout_telemetry_path(
+    is_path: Option<&PathBuf>,
+) -> Option<PathBuf> {
     let p = is_path?;
     let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
     if name == "is_telemetry.ndjson" {
@@ -160,7 +162,7 @@ impl PendingMarkout {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct PostFillMarkoutTracker {
+pub(in crate::runtime::runners) struct PostFillMarkoutTracker {
     pending: VecDeque<PendingMarkout>,
 }
 
@@ -178,14 +180,14 @@ pub(crate) struct FillMarkoutSeed<'a> {
 }
 
 impl PostFillMarkoutTracker {
-    pub(crate) fn new() -> Self {
+    pub(in crate::runtime::runners) fn new() -> Self {
         Self {
             pending: VecDeque::with_capacity(MAX_PENDING_MARKOUTS),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_if_filled(
+    pub(in crate::runtime::runners) fn record_if_filled(
         &mut self,
         cfg: &EntropyLighterConfig,
         client_id: &str,
@@ -262,7 +264,7 @@ impl PostFillMarkoutTracker {
         });
     }
 
-    pub(crate) fn poll_and_emit(
+    pub(in crate::runtime::runners) fn poll_and_emit(
         &mut self,
         now_ms: u64,
         e_book: &NormalizedLegBook,
@@ -322,7 +324,7 @@ impl PostFillMarkoutTracker {
         self.pending = remaining;
     }
 
-    pub(crate) fn flush_all(&mut self, path: Option<&PathBuf>) {
+    pub(in crate::runtime::runners) fn flush_all(&mut self, path: Option<&PathBuf>) {
         while let Some(mut item) = self.pending.pop_front() {
             item.rec.expired_incomplete = !item.is_complete();
             emit_markout_record(path.map(PathBuf::as_path), &item.rec);

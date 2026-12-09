@@ -3,13 +3,18 @@ use crate::strategy::sequential_basis::SequentialLeg;
 use rust_decimal::Decimal;
 
 #[derive(Default)]
-pub(crate) struct OwnedPositions {
+pub(in crate::runtime::runners) struct OwnedPositions {
     entropy: Decimal,
     lighter: Decimal,
 }
 
 impl OwnedPositions {
-    pub(crate) fn record(&mut self, leg: SequentialLeg, buy: bool, filled: Decimal) {
+    pub(in crate::runtime::runners) fn record(
+        &mut self,
+        leg: SequentialLeg,
+        buy: bool,
+        filled: Decimal,
+    ) {
         let pos = match leg {
             SequentialLeg::Entropy => &mut self.entropy,
             SequentialLeg::Lighter => &mut self.lighter,
@@ -17,14 +22,18 @@ impl OwnedPositions {
         *pos += if buy { filled } else { -filled };
     }
 
-    pub(crate) fn net(&self, leg: SequentialLeg) -> Decimal {
+    pub(in crate::runtime::runners) fn net(&self, leg: SequentialLeg) -> Decimal {
         match leg {
             SequentialLeg::Entropy => self.entropy,
             SequentialLeg::Lighter => self.lighter,
         }
     }
 
-    pub(crate) fn reducible(&self, leg: SequentialLeg, account_net: Decimal) -> Decimal {
+    pub(in crate::runtime::runners) fn reducible(
+        &self,
+        leg: SequentialLeg,
+        account_net: Decimal,
+    ) -> Decimal {
         let owned = self.net(leg);
         if account_net > Decimal::ZERO {
             owned.max(Decimal::ZERO).min(account_net)
@@ -35,7 +44,7 @@ impl OwnedPositions {
 
     /// Compare owned inventory with a venue snapshot within per-leg step tolerances, so
     /// sub-step dust that the flat-start preflight accepted does not halt the first refresh.
-    pub(crate) fn matches_account(
+    pub(in crate::runtime::runners) fn matches_account(
         &self,
         entropy: Decimal,
         lighter: Decimal,
