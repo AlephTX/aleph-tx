@@ -1,23 +1,263 @@
 use super::load_config;
 use super::preflight::{PreflightMode, run_preflight_checks};
-use super::venues::{fetch_fresh_books_for_shutdown, parse_arcus_position};
+use super::venues::{ArcusLighterHandles, fetch_fresh_books_for_shutdown, parse_arcus_position};
 use crate::exchanges::arcus::{
-    HistoryWindow, LimitOrder as ArcusLimitOrder, Side as ArcusSide, TimeInForce as ArcusTif,
+    ArcusTrading, HistoryWindow, LimitOrder as ArcusLimitOrder, Side as ArcusSide,
+    TimeInForce as ArcusTif,
 };
+use crate::exchanges::lighter::trading::LighterTrading;
 use crate::runtime::app_harness::ProcessLockGuard;
 use crate::runtime::runners::entropy_lighter::live_exec::flat_tol_for_step;
 use crate::strategy::arcus_xyz_basis::quantize_arcus_limit_price;
-use crate::strategy::sequential_basis::SequentialLeg;
+use crate::strategy::basis_core::NormalizedLegBook;
+use crate::strategy::sequential_basis::{EntropyLighterConfig, SequentialLeg};
 use aleph_domain::Clock;
 use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
+use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
 const FLATTEN_ONCE_MAX_ATTEMPTS: usize = 3;
 const FLATTEN_ONCE_SETTLE_POLLS: usize = 3;
 const FLATTEN_ONCE_SETTLE_STEP: Duration = Duration::from_millis(300);
+
+pub(crate) trait ArcusFlattenOps {
+    fn query_state(&self) -> impl Future<Output = Result<(Decimal, usize)>>;
+    fn cancel_all(&self) -> impl Future<Output = Result<()>>;
+    fn fetch_book(&mut self, now_ms: u64) -> impl Future<Output = Result<NormalizedLegBook>>;
+    fn place_ioc(
+        &self,
+        is_buy: bool,
+        qty: Decimal,
+        px: Decimal,
+        cid: &str,
+    ) -> impl Future<Output = Result<()>>;
+    fn disarm_dms(&self) -> impl Future<Output = Result<()>>;
+}
+
+struct LiveArcusFlattenOps<'a, C: Clock> {
+    handles: &'a ArcusLighterHandles,
+    arc_trading: &'a ArcusTrading,
+    cfg: &'a EntropyLighterConfig,
+    shm_feed: &'a mut Option<super::ShmBookFeed>,
+    clock: &'a C,
+    win: HistoryWindow,
+}
+
+impl<C: Clock> ArcusFlattenOps for LiveArcusFlattenOps<'_, C> {
+    async fn query_state(&self) -> Result<(Decimal, usize)> {
+        let (arc_pos_map, arc_open) = tokio::try_join!(
+            self.handles.arc_info.positions(&self.handles.arc_account),
+            self.handles.arc_info.open_orders_scoped(
+                &self.handles.arc_account,
+                &self.win,
+                Some(self.handles.arc_market.market_id),
+            ),
+        )?;
+        let inv_arc = parse_arcus_position(&arc_pos_map, self.handles.arc_market.market_id);
+        Ok((inv_arc, arc_open.len()))
+    }
+
+    async fn cancel_all(&self) -> Result<()> {
+        self.arc_trading
+            .cancel_all_confirmed(Some(self.handles.arc_market.market_id))
+            .await
+    }
+
+    async fn fetch_book(&mut self, now_ms: u64) -> Result<NormalizedLegBook> {
+        let (arc_b_opt, _) = fetch_fresh_books_for_shutdown(
+            self.shm_feed,
+            self.handles,
+            self.cfg,
+            now_ms,
+            true,
+            false,
+            self.clock,
+        )
+        .await;
+        arc_b_opt
+            .context("missing Arcus BBO for flatten")?
+            .context("Arcus BBO error")
+    }
+
+    async fn place_ioc(&self, is_buy: bool, qty: Decimal, px: Decimal, cid: &str) -> Result<()> {
+        let _ = self
+            .arc_trading
+            .place_limit(
+                &self.handles.arc_market,
+                ArcusLimitOrder {
+                    side: if is_buy {
+                        ArcusSide::Buy
+                    } else {
+                        ArcusSide::Sell
+                    },
+                    quantity: qty,
+                    price: px,
+                    time_in_force: ArcusTif::Ioc,
+                    reduce_only: true,
+                    client_id: cid,
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn disarm_dms(&self) -> Result<()> {
+        self.arc_trading
+            .schedule_cancel(Some(self.handles.arc_market.market_id), None)
+            .await
+            .map(|_| ())
+    }
+}
+
+async fn query_flatten_state<C: Clock, A: ArcusFlattenOps>(
+    arc_ops: &A,
+    handles: &ArcusLighterHandles,
+    lt_trading: &LighterTrading,
+    clock: &C,
+) -> Result<(
+    Decimal,
+    usize,
+    Decimal,
+    Vec<crate::exchanges::lighter::trading::OrderDetail>,
+)> {
+    let now_ms = clock.now_unix_ms();
+    let ((inv_arc, arc_open_cnt), lt_ev, lt_open) = tokio::try_join!(
+        arc_ops.query_state(),
+        handles
+            .lt_ws
+            .lighter_position_ws_or_rest(lt_trading, now_ms),
+        handles
+            .lt_ws
+            .lighter_open_orders_ws_or_rest(lt_trading, now_ms),
+    )?;
+    handles
+        .lighter_tracker
+        .force_sync_position(lt_ev.position.to_f64().unwrap_or(0.0));
+    Ok((inv_arc, arc_open_cnt, lt_ev.position, lt_open))
+}
+
+pub(crate) async fn run_flatten_with_ops<C: Clock, A: ArcusFlattenOps>(
+    cfg: &EntropyLighterConfig,
+    handles: &ArcusLighterHandles,
+    lt_trading: &LighterTrading,
+    lighter_base_url: &str,
+    arc_ops: &mut A,
+    clock: &C,
+) -> Result<(serde_json::Value, bool)> {
+    let e_tol = flat_tol_for_step(handles.constraints.entropy_step_size());
+    let l_tol = flat_tol_for_step(handles.constraints.lighter_step_size());
+
+    let (mut cur_inv_arc, mut cur_arc_open, mut cur_inv_lt, mut cur_lt_open) =
+        query_flatten_state(arc_ops, handles, lt_trading, clock).await?;
+    let mut attempts_run = 0_usize;
+    let base_slip_bps = cfg.orphan_unwind.flatten_slippage_bps.max(15.0);
+
+    for attempt in 0..FLATTEN_ONCE_MAX_ATTEMPTS {
+        if cur_inv_arc.abs() <= e_tol
+            && cur_inv_lt.abs() <= l_tol
+            && cur_arc_open == 0
+            && cur_lt_open.is_empty()
+        {
+            break;
+        }
+        attempts_run = attempt + 1;
+        arc_ops.cancel_all().await?;
+        if !cur_lt_open.is_empty() {
+            handles
+                .lt_ws
+                .cancel_lighter_orders_ws_or_rest(lt_trading, &cur_lt_open, clock.now_unix_ms())
+                .await?;
+        }
+
+        let attempt_slip_bps = (base_slip_bps * (1.0 + attempt as f64)).min(75.0);
+        let slip =
+            Decimal::from_f64_retain(attempt_slip_bps / 10_000.0).unwrap_or(Decimal::new(15, 4));
+        if cur_inv_arc.abs() > e_tol {
+            let b = arc_ops.fetch_book(clock.now_unix_ms()).await?;
+            let is_buy = cur_inv_arc < Decimal::ZERO;
+            let raw_px = if is_buy {
+                b.ask_px * (Decimal::ONE + slip)
+            } else {
+                b.bid_px * (Decimal::ONE - slip)
+            };
+            let qty = handles
+                .constraints
+                .quantize_leg_qty(SequentialLeg::Entropy, cur_inv_arc.abs())?;
+            if qty > Decimal::ZERO {
+                let px = quantize_arcus_limit_price(raw_px, &handles.arc_market, is_buy)?;
+                let cid = format!("flat-arc-{}", clock.now_unix_ms());
+                arc_ops.place_ioc(is_buy, qty, px, &cid).await?;
+            } else {
+                tracing::warn!(
+                    inv = %cur_inv_arc,
+                    "Arcus residual below step_size during --flatten-once; skipping zero-lot order"
+                );
+            }
+        }
+
+        if cur_inv_lt.abs() > l_tol {
+            let qty = handles
+                .constraints
+                .quantize_leg_qty(SequentialLeg::Lighter, cur_inv_lt.abs())?;
+            if qty > Decimal::ZERO {
+                handles
+                    .lt_ws
+                    .flatten_lighter_residual_ioc(
+                        lt_trading,
+                        &handles.http,
+                        lighter_base_url,
+                        cfg,
+                        &handles.constraints,
+                        cur_inv_lt,
+                        slip,
+                        &aleph_domain::SystemClock,
+                    )
+                    .await?;
+            } else {
+                tracing::warn!(
+                    inv = %cur_inv_lt,
+                    "Lighter residual below step_size during --flatten-once; skipping zero-lot order"
+                );
+            }
+        }
+
+        for _ in 0..FLATTEN_ONCE_SETTLE_POLLS {
+            tokio::time::sleep(FLATTEN_ONCE_SETTLE_STEP).await;
+            (cur_inv_arc, cur_arc_open, cur_inv_lt, cur_lt_open) =
+                query_flatten_state(arc_ops, handles, lt_trading, clock).await?;
+            if cur_inv_arc.abs() <= e_tol
+                && cur_inv_lt.abs() <= l_tol
+                && cur_arc_open == 0
+                && cur_lt_open.is_empty()
+            {
+                break;
+            }
+        }
+    }
+
+    let flat_verified = cur_inv_arc.abs() <= e_tol
+        && cur_inv_lt.abs() <= l_tol
+        && cur_arc_open == 0
+        && cur_lt_open.is_empty();
+    if flat_verified && let Err(err) = arc_ops.disarm_dms().await {
+        tracing::warn!(error = %err, "Arcus DMS schedule_cancel disarm failed after --flatten-once");
+    }
+
+    let report = json!({
+        "mode": "arcus_lighter_flatten_once",
+        "attempts": attempts_run,
+        "flat_verified": flat_verified,
+        "inv_arcus_after": cur_inv_arc.to_string(),
+        "inv_lighter_after": cur_inv_lt.to_string(),
+        "arcus_open_orders_after": cur_arc_open,
+        "lighter_open_orders_after": cur_lt_open.len(),
+    });
+    Ok((report, flat_verified))
+}
 
 pub async fn run_flatten_once<C: Clock>(
     config_path: &Path,
@@ -45,178 +285,27 @@ pub async fn run_flatten_once<C: Clock>(
             .await;
     }
 
-    let win = HistoryWindow {
-        limit: Some(500),
-        ..HistoryWindow::default()
-    };
-    let e_tol = flat_tol_for_step(handles.constraints.entropy_step_size());
-    let l_tol = flat_tol_for_step(handles.constraints.lighter_step_size());
-
-    let query_state = || async {
-        let now_ms = clock.now_unix_ms();
-        let (arc_pos_map, arc_open, lt_ev, lt_open) = tokio::try_join!(
-            handles.arc_info.positions(&handles.arc_account),
-            handles.arc_info.open_orders_scoped(
-                &handles.arc_account,
-                &win,
-                Some(handles.arc_market.market_id),
-            ),
-            handles
-                .lt_ws
-                .lighter_position_ws_or_rest(lt_trading, now_ms),
-            handles
-                .lt_ws
-                .lighter_open_orders_ws_or_rest(lt_trading, now_ms),
-        )?;
-        let inv_arc = parse_arcus_position(&arc_pos_map, handles.arc_market.market_id);
-        Ok::<_, anyhow::Error>((inv_arc, arc_open, lt_ev.position, lt_open))
-    };
-
-    let (mut cur_inv_arc, mut cur_arc_open, mut cur_inv_lt, mut cur_lt_open) =
-        query_state().await?;
-    let mut attempts_run = 0_usize;
-    let base_slip_bps = cfg.orphan_unwind.flatten_slippage_bps.max(15.0);
     let mut shm_feed = super::ShmBookFeed::open_required(&cfg).unwrap_or(None);
-
-    for attempt in 0..FLATTEN_ONCE_MAX_ATTEMPTS {
-        if cur_inv_arc.abs() <= e_tol
-            && cur_inv_lt.abs() <= l_tol
-            && cur_arc_open.is_empty()
-            && cur_lt_open.is_empty()
-        {
-            break;
-        }
-        attempts_run = attempt + 1;
-        arc_trading
-            .cancel_all_confirmed(Some(handles.arc_market.market_id))
-            .await?;
-        if !cur_lt_open.is_empty() {
-            handles
-                .lt_ws
-                .cancel_lighter_orders_ws_or_rest(lt_trading, &cur_lt_open, clock.now_unix_ms())
-                .await?;
-        }
-
-        let attempt_slip_bps = (base_slip_bps * (1.0 + attempt as f64)).min(75.0);
-        let slip =
-            Decimal::from_f64_retain(attempt_slip_bps / 10_000.0).unwrap_or(Decimal::new(15, 4));
-        let need_arc = cur_inv_arc.abs() > e_tol;
-        let need_lt = cur_inv_lt.abs() > l_tol;
-        let (arc_b_opt, lt_b_opt) = fetch_fresh_books_for_shutdown(
-            &mut shm_feed,
-            &handles,
-            &cfg,
-            clock.now_unix_ms(),
-            need_arc,
-            need_lt,
-            clock,
-        )
-        .await;
-
-        if need_arc {
-            let b = arc_b_opt
-                .context("missing Arcus BBO for flatten")?
-                .context("Arcus BBO error")?;
-            let is_buy = cur_inv_arc < Decimal::ZERO;
-            let raw_px = if is_buy {
-                b.ask_px * (Decimal::ONE + slip)
-            } else {
-                b.bid_px * (Decimal::ONE - slip)
-            };
-            let qty = handles
-                .constraints
-                .quantize_leg_qty(SequentialLeg::Entropy, cur_inv_arc.abs())?;
-            if qty > Decimal::ZERO {
-                let px = quantize_arcus_limit_price(raw_px, &handles.arc_market, is_buy)?;
-                let cid = format!("flat-arc-{}", clock.now_unix_ms());
-                let _ = arc_trading
-                    .place_limit(
-                        &handles.arc_market,
-                        ArcusLimitOrder {
-                            side: if is_buy {
-                                ArcusSide::Buy
-                            } else {
-                                ArcusSide::Sell
-                            },
-                            quantity: qty,
-                            price: px,
-                            time_in_force: ArcusTif::Ioc,
-                            reduce_only: true,
-                            client_id: &cid,
-                        },
-                    )
-                    .await?;
-            } else {
-                tracing::warn!(
-                    inv = %cur_inv_arc,
-                    "Arcus residual below step_size during --flatten-once; skipping zero-lot order"
-                );
-            }
-        }
-
-        if need_lt {
-            let _ = lt_b_opt
-                .context("missing Lighter BBO for flatten")?
-                .context("Lighter BBO error")?;
-            let qty = handles
-                .constraints
-                .quantize_leg_qty(SequentialLeg::Lighter, cur_inv_lt.abs())?;
-            if qty > Decimal::ZERO {
-                handles
-                    .lt_ws
-                    .flatten_lighter_residual_ioc(
-                        lt_trading,
-                        &handles.http,
-                        handles.lighter_domain.rest_url(),
-                        &cfg,
-                        &handles.constraints,
-                        cur_inv_lt,
-                        slip,
-                        &aleph_domain::SystemClock,
-                    )
-                    .await?;
-            } else {
-                tracing::warn!(
-                    inv = %cur_inv_lt,
-                    "Lighter residual below step_size during --flatten-once; skipping zero-lot order"
-                );
-            }
-        }
-
-        for _ in 0..FLATTEN_ONCE_SETTLE_POLLS {
-            tokio::time::sleep(FLATTEN_ONCE_SETTLE_STEP).await;
-            (cur_inv_arc, cur_arc_open, cur_inv_lt, cur_lt_open) = query_state().await?;
-            if cur_inv_arc.abs() <= e_tol
-                && cur_inv_lt.abs() <= l_tol
-                && cur_arc_open.is_empty()
-                && cur_lt_open.is_empty()
-            {
-                break;
-            }
-        }
-    }
-
-    let flat_verified = cur_inv_arc.abs() <= e_tol
-        && cur_inv_lt.abs() <= l_tol
-        && cur_arc_open.is_empty()
-        && cur_lt_open.is_empty();
-    if flat_verified
-        && let Err(err) = arc_trading
-            .schedule_cancel(Some(handles.arc_market.market_id), None)
-            .await
-    {
-        tracing::warn!(error = %err, "Arcus DMS schedule_cancel disarm failed after --flatten-once");
-    }
-
-    let report = json!({
-        "mode": "arcus_lighter_flatten_once",
-        "attempts": attempts_run,
-        "flat_verified": flat_verified,
-        "inv_arcus_after": cur_inv_arc.to_string(),
-        "inv_lighter_after": cur_inv_lt.to_string(),
-        "arcus_open_orders_after": cur_arc_open.len(),
-        "lighter_open_orders_after": cur_lt_open.len(),
-    });
+    let mut arc_ops = LiveArcusFlattenOps {
+        handles: &handles,
+        arc_trading,
+        cfg: &cfg,
+        shm_feed: &mut shm_feed,
+        clock,
+        win: HistoryWindow {
+            limit: Some(500),
+            ..HistoryWindow::default()
+        },
+    };
+    let (report, flat_verified) = run_flatten_with_ops(
+        &cfg,
+        &handles,
+        lt_trading,
+        handles.lighter_domain.rest_url(),
+        &mut arc_ops,
+        clock,
+    )
+    .await?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     ensure!(
         flat_verified,

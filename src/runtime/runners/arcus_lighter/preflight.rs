@@ -301,6 +301,7 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
 
     let inv_arc = parse_arcus_position(&arc_positions, arc_market.market_id);
     let inv_lighter = lt_pos_ev.position;
+    lighter_tracker.force_sync_position(inv_lighter.to_f64().unwrap_or(0.0));
     let arc_open_target = arc_open
         .iter()
         .filter(|o| o.market_id == arc_market.market_id)

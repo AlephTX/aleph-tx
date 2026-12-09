@@ -112,7 +112,8 @@ pub async fn run_flatten_once(
 
     let before_inv_hl = parse_hl_market_position(&dex_state, &cfg.hl_coin)?;
     let before_inv_lt = lt_pos_ev.position;
-    lighter_tracker.force_sync_position(before_inv_lt.to_f64().unwrap_or(0.0));
+    let lighter_tracker_ref = std::sync::Arc::clone(&lighter_tracker);
+    lighter_tracker_ref.force_sync_position(before_inv_lt.to_f64().unwrap_or(0.0));
     lt_client.set_order_tracker(lighter_tracker);
 
     let hl_trading = HyperliquidTrading::with_shared_nonce(
@@ -219,6 +220,7 @@ pub async fn run_flatten_once(
             )?;
             cur_inv_hl = parse_hl_market_position(&after_dex, &cfg.hl_coin)?;
             cur_inv_lt = after_lt_pos.position;
+            lighter_tracker_ref.force_sync_position(cur_inv_lt.to_f64().unwrap_or(0.0));
             cur_hl_open = after_hl_open
                 .into_iter()
                 .filter(|o| o.coin == cfg.hl_coin)

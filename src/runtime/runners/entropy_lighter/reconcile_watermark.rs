@@ -465,3 +465,130 @@ impl VenuePositionWatermarkGuard {
         }
     }
 }
+
+impl super::ws_state::EntropyLighterWsBundle {
+    /// Submit one reduce-only Lighter flatten IOC and reconcile its terminal outcome
+    /// onto both `LighterTrading`'s attached `OrderTracker` and the position watermark.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::runners) async fn flatten_lighter_residual_ioc(
+        &self,
+        lt: &LighterTrading,
+        http: &reqwest::Client,
+        lighter_base_url: &str,
+        cfg: &crate::strategy::sequential_basis::EntropyLighterConfig,
+        constraints: &crate::strategy::sequential_basis::SequentialLegConstraints,
+        before_inv_lt: Decimal,
+        slip: Decimal,
+        clock: &aleph_domain::SystemClock,
+    ) -> Result<()> {
+        use crate::exchanges::lighter::trading::pre_send::PlaceOrderPreSendError;
+        use aleph_domain::{Clock, LatencyTrace};
+        use rust_decimal::prelude::ToPrimitive;
+
+        let now_ms = clock.now_unix_ms();
+        let shm_lb = super::ShmBookFeed::open_required(cfg)
+            .ok()
+            .flatten()
+            .and_then(|mut s| {
+                s.read_books(cfg, now_ms).map(|(_, lb)| lb).or_else(|| {
+                    s.read_books_raw().map(|(_, lb)| lb).filter(|lb| {
+                        lb.bid_px > Decimal::ZERO
+                            && lb.ask_px > lb.bid_px
+                            && now_ms.saturating_sub(lb.receipt_ms) <= 60_000
+                    })
+                })
+            });
+        let lb = if let Some(shm_lb) = shm_lb {
+            shm_lb
+        } else {
+            super::venues::fetch_lighter_book_waf_aware(
+                http,
+                lighter_base_url,
+                cfg.lighter_market_id,
+                Some(&self.waf_breaker),
+                now_ms,
+                clock,
+            )
+            .await?
+        };
+        let is_buy = before_inv_lt < Decimal::ZERO;
+        let raw_px = if is_buy {
+            lb.ask_px * (Decimal::ONE + slip)
+        } else {
+            lb.bid_px * (Decimal::ONE - slip)
+        };
+        let px_ticks = crate::runtime::live_dispatch::decimal_to_price_ticks(
+            raw_px,
+            constraints.lighter_tick_size(),
+            !is_buy,
+        )?;
+        let lots = crate::runtime::live_dispatch::decimal_to_size_lots(
+            before_inv_lt.abs(),
+            constraints.lighter_step_size(),
+        )?;
+        let norm_px = crate::runtime::live_dispatch::price_ticks_to_decimal(
+            px_ticks,
+            constraints.lighter_tick_size(),
+        )?;
+        let norm_qty = crate::runtime::live_dispatch::size_lots_to_decimal(
+            lots,
+            constraints.lighter_step_size(),
+        )?;
+        if norm_qty <= Decimal::ZERO {
+            return Ok(());
+        }
+        let mut trace = LatencyTrace::new();
+        let coi = match self
+            .place_lighter_leg_ws_preferred(
+                lt,
+                crate::exchange::OrderParams {
+                    side: if is_buy {
+                        crate::exchange::Side::Buy
+                    } else {
+                        crate::exchange::Side::Sell
+                    },
+                    size: norm_qty
+                        .to_f64()
+                        .ok_or_else(|| anyhow::anyhow!("Lighter qty overflow"))?,
+                    price: norm_px
+                        .to_f64()
+                        .ok_or_else(|| anyhow::anyhow!("Lighter price overflow"))?,
+                    order_type: crate::exchange::OrderType::Ioc,
+                    reduce_only: true,
+                },
+                now_ms,
+                clock,
+                &mut trace,
+                |_| Ok(()),
+            )
+            .await
+            .0
+        {
+            Ok(res) => res.client_order_index,
+            Err(PlaceOrderPreSendError::PostSign { identity, err }) => {
+                tracing::warn!(
+                    error = %err,
+                    client_order_index = identity.client_order_index,
+                    "Lighter flatten IOC post-sign error; reconciling terminal state"
+                );
+                identity.client_order_index
+            }
+            Err(PlaceOrderPreSendError::PreSubmit(err)) => return Err(err),
+        };
+        let cid = format!("flat-lt-{coi}");
+        let conf = self
+            .reconcile_lighter_order_ws_or_rest(
+                lt,
+                &cid,
+                coi,
+                is_buy,
+                before_inv_lt,
+                norm_qty,
+                None,
+                clock,
+            )
+            .await?;
+        lt.confirm_tracker_order_terminal(coi, conf.filled_qty, conf.after_pos)?;
+        Ok(())
+    }
+}

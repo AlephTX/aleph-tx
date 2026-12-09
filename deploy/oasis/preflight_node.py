@@ -397,7 +397,7 @@ def check_feeder_alignment(
         }.get(hl_dex_str)
         pri_id = shm_tbl.get("entropy_exchange_id", 9)
         lt_id = shm_tbl.get("lighter_exchange_id", 2)
-        if exp_pri_sec and EXCH_ID_TO_FEEDER_SECTION.get(pri_id) != exp_pri_sec:
+        if exp_pri_sec and (not _is_strict_int(pri_id) or EXCH_ID_TO_FEEDER_SECTION.get(pri_id) != exp_pri_sec):
             violations.append({
                 "check": "feeder_alignment",
                 "code": "shm_primary_exchange_mismatch",
@@ -406,7 +406,7 @@ def check_feeder_alignment(
                 "entropy_exchange_id": pri_id,
                 "expected_section": exp_pri_sec,
             })
-        if EXCH_ID_TO_FEEDER_SECTION.get(lt_id) != "lighter":
+        if not _is_strict_int(lt_id) or EXCH_ID_TO_FEEDER_SECTION.get(lt_id) != "lighter":
             violations.append({
                 "check": "feeder_alignment",
                 "code": "shm_lighter_exchange_mismatch",

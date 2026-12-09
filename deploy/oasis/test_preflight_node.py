@@ -665,18 +665,32 @@ ExecStart=/opt/aleph-tx/current/bin/arcus_lighter_basis --canary {cfg_path} --en
                 {(w["code"], w["file"]) for w in rep_ok["warnings"]},
             )
 
-            # Wrong/default entropy_exchange_id for Arcus fails closed with shm_primary_exchange_mismatch.
+            # Wrong/default entropy_exchange_id (9), unhashable ([7]), and bool lighter_exchange_id (true) fail closed.
             cfg_path.write_text(
                 cfg_path.read_text(encoding="utf-8").replace("entropy_exchange_id = 7", "entropy_exchange_id = 9"),
                 encoding="utf-8",
             )
+            rep_shm_num = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertFalse(rep_shm_num["passed"])
+            self.assertIn("shm_primary_exchange_mismatch", {v["code"] for v in rep_shm_num["violations"]})
+
+            cfg_path.write_text(
+                cfg_path.read_text(encoding="utf-8")
+                .replace("entropy_exchange_id = 9", "entropy_exchange_id = [7]")
+                .replace("lighter_exchange_id = 2", "lighter_exchange_id = true"),
+                encoding="utf-8",
+            )
             rep_shm_bad = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
             self.assertFalse(rep_shm_bad["passed"])
-            self.assertIn("shm_primary_exchange_mismatch", {v["code"] for v in rep_shm_bad["violations"]})
+            shm_bad_codes = {v["code"] for v in rep_shm_bad["violations"]}
+            self.assertIn("shm_primary_exchange_mismatch", shm_bad_codes)
+            self.assertIn("shm_lighter_exchange_mismatch", shm_bad_codes)
 
-            # Restore exchange_id=7 and mismatch [arcus] feeder symbol.
+            # Restore valid exchange IDs and mismatch [arcus] feeder symbol.
             cfg_path.write_text(
-                cfg_path.read_text(encoding="utf-8").replace("entropy_exchange_id = 9", "entropy_exchange_id = 7"),
+                cfg_path.read_text(encoding="utf-8")
+                .replace("entropy_exchange_id = [7]", "entropy_exchange_id = 7")
+                .replace("lighter_exchange_id = true", "lighter_exchange_id = 2"),
                 encoding="utf-8",
             )
             (etc / "feeder.toml").write_text(

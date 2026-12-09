@@ -477,3 +477,243 @@ fn clean_shutdown_requires_zero_residual_and_errors() {
         Some(&non_flat)
     ));
 }
+
+#[tokio::test]
+async fn flatten_once_syncs_lighter_tracker_and_retries_partial_fill_cleanly() {
+    use crate::exchanges::arcus::{Account as ArcusAccount, ArcusInfo, Network as ArcusNetwork};
+    use crate::exchanges::lighter::trading::{LighterCredentials, LighterDomain, LighterTrading};
+    use crate::order_tracker::{OrderSide, OrderTracker};
+    use crate::runtime::runners::arcus_lighter::flatten_cli::{
+        ArcusFlattenOps, run_flatten_with_ops,
+    };
+    use crate::runtime::runners::arcus_lighter::preflight::build_arcus_lighter_constraints;
+    use crate::runtime::runners::arcus_lighter::venues::ArcusLighterHandles;
+    use crate::runtime::runners::entropy_lighter::venues::L1IsolationCheck;
+    use crate::runtime::runners::entropy_lighter::ws_state::EntropyLighterWsBundle;
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let ob_hits = Arc::new(AtomicUsize::new(0));
+    let send_hits = Arc::new(AtomicUsize::new(0));
+    let nonce_seq = Arc::new(AtomicUsize::new(10));
+    let state_phase = Arc::new(AtomicUsize::new(0)); // 0 => 0.20, 1 => 0.08, 2 => 0.00
+    let ob_srv = Arc::clone(&ob_hits);
+    let send_srv = Arc::clone(&send_hits);
+    let nonce_srv = Arc::clone(&nonce_seq);
+    let phase_srv = Arc::clone(&state_phase);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lt_url = format!("http://{}", listener.local_addr().unwrap());
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut reader = BufReader::new(stream);
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut content_len = 0usize;
+            loop {
+                let mut hdr = String::new();
+                reader.read_line(&mut hdr).await.unwrap();
+                if hdr.trim().is_empty() {
+                    break;
+                }
+                if let Some(val) = hdr.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = val.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_len > 0 {
+                let mut body_buf = vec![0u8; content_len];
+                reader.read_exact(&mut body_buf).await.unwrap();
+            }
+            let target = req_line.split_whitespace().nth(1).unwrap_or("/");
+            let (ep, query) = target.split_once('?').unwrap_or((target, ""));
+            let body = match ep {
+                "/api/v1/orderBookOrders" => {
+                    ob_srv.fetch_add(1, Ordering::AcqRel);
+                    json!({
+                        "code": 200,
+                        "bids": [{"price": "100.00", "remaining_base_amount": "5.0"}],
+                        "asks": [{"price": "100.10", "remaining_base_amount": "5.0"}]
+                    })
+                    .to_string()
+                }
+                "/api/v1/nextNonce" => {
+                    let n = nonce_srv.fetch_add(1, Ordering::AcqRel);
+                    json!({"code": 200, "nonce": n}).to_string()
+                }
+                "/api/v1/sendTx" => {
+                    let attempt = send_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                    phase_srv.store(attempt, Ordering::Release);
+                    json!({"code": 200, "tx_hash": format!("0xflat_{attempt}")}).to_string()
+                }
+                "/api/v1/accountActiveOrders" => json!({"code": 200, "orders": []}).to_string(),
+                "/api/v1/accountOrders" => {
+                    let coi: i64 = query
+                        .split('&')
+                        .find_map(|kv| kv.strip_prefix("client_order_indexes="))
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(1);
+                    let ph = phase_srv.load(Ordering::Acquire);
+                    let (status, filled, quote, ts) = if ph <= 1 {
+                        ("canceled", "0.30", "30.00", 20_100_u64)
+                    } else {
+                        ("filled", "0.20", "20.00", 20_200_u64)
+                    };
+                    json!({
+                        "code": 200,
+                        "orders": [{
+                            "client_order_index": coi,
+                            "market_index": 0,
+                            "owner_account_index": 1,
+                            "status": status,
+                            "filled_base_amount": filled,
+                            "filled_quote_amount": quote,
+                            "transaction_time": ts
+                        }]
+                    })
+                    .to_string()
+                }
+                "/api/v1/account" => {
+                    let ph = phase_srv.load(Ordering::Acquire);
+                    let (pos, ts) = match ph {
+                        0 => ("0.50", 20_000_u64),
+                        1 => ("0.20", 20_100_u64),
+                        _ => ("0.00", 20_200_u64),
+                    };
+                    json!({
+                        "code": 200,
+                        "accounts": [{
+                            "index": 1,
+                            "transaction_time": ts,
+                            "positions": [{
+                                "market_id": 0,
+                                "symbol": "ETH",
+                                "sign": 1,
+                                "position": pos,
+                                "avg_entry_price": "100.00",
+                                "unrealized_pnl": "0",
+                                "liquidation_price": "0"
+                            }]
+                        }]
+                    })
+                    .to_string()
+                }
+                other => panic!("unexpected Lighter mock endpoint {other}"),
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            reader.get_mut().write_all(resp.as_bytes()).await.unwrap();
+            let _ = reader.get_mut().shutdown().await;
+        }
+    });
+
+    let mut cfg = arcus_cfg();
+    cfg.lighter_market_id = 0;
+    cfg.lighter_symbol = "ETH".to_owned();
+    cfg.ws_first_execution = false;
+    cfg.shm_book_feed.enabled = false;
+    let arc_market = sample_arcus_market();
+    let constraints = build_arcus_lighter_constraints(&arc_market, 6, 2).unwrap();
+    let priv_hex = "11".repeat(40);
+    let creds = LighterCredentials::from_env(|k| match k {
+        "LIGHTER_ACCOUNT_INDEX" => Some("1".to_owned()),
+        "LIGHTER_PRIVATE_KEY" => Some(priv_hex.clone()),
+        "LIGHTER_API_KEY_INDEX" => Some("4".to_owned()),
+        "LIGHTER_CHAIN_ID" => Some("300".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+
+    let tracker = Arc::new(OrderTracker::new());
+    assert_eq!(tracker.confirmed_position(), 0.0);
+    let mut lt_trading = LighterTrading::mock_multi_lane_test_client(&lt_url, 1, 7, None, None);
+    lt_trading.test_auth_token = Some("fixture-read-auth");
+    lt_trading.set_order_tracker(Arc::clone(&tracker));
+
+    let handles = ArcusLighterHandles {
+        cfg: cfg.clone(),
+        arc_account: ArcusAccount::new("0x1111111111111111111111111111111111111111", 0).unwrap(),
+        arc_info: ArcusInfo::new(ArcusNetwork::Testnet).unwrap(),
+        arc_trading: None,
+        arc_market,
+        lighter_domain: LighterDomain::CoreTestnet,
+        lighter_creds: creds,
+        lighter_trading: None,
+        lighter_tracker: Arc::clone(&tracker),
+        http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        constraints,
+        l1_isolation: L1IsolationCheck {
+            isolated: true,
+            warning: None,
+        },
+        arc_equity_usd: 100.0,
+        lighter_equity_usd: 100.0,
+        lighter_transaction_time: 20_000,
+        arc_sequence_number: 1,
+        shm_verified: false,
+        flat_start_verified: false,
+        arc_ws: None,
+        lt_ws: EntropyLighterWsBundle::disabled(),
+    };
+
+    let disarm_hits = Arc::new(AtomicUsize::new(0));
+    struct MockFlatArcus {
+        disarms: Arc<AtomicUsize>,
+    }
+    impl ArcusFlattenOps for MockFlatArcus {
+        async fn query_state(&self) -> anyhow::Result<(Decimal, usize)> {
+            Ok((Decimal::ZERO, 0))
+        }
+        async fn cancel_all(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn fetch_book(&mut self, _now_ms: u64) -> anyhow::Result<NormalizedLegBook> {
+            anyhow::bail!("Arcus is flat; book should not be fetched")
+        }
+        async fn place_ioc(
+            &self,
+            _is_buy: bool,
+            _qty: Decimal,
+            _px: Decimal,
+            _cid: &str,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("Arcus is flat; IOC should not be placed")
+        }
+        async fn disarm_dms(&self) -> anyhow::Result<()> {
+            self.disarms.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    let mut arc_ops = MockFlatArcus {
+        disarms: Arc::clone(&disarm_hits),
+    };
+    let (report, flat_verified) = run_flatten_with_ops(
+        &cfg,
+        &handles,
+        &lt_trading,
+        &lt_url,
+        &mut arc_ops,
+        &aleph_domain::SystemClock,
+    )
+    .await
+    .unwrap();
+    srv.abort();
+
+    assert!(flat_verified, "report={report}");
+    assert_eq!(report["attempts"], 2, "report={report}");
+    assert_eq!(send_hits.load(Ordering::Acquire), 2);
+    assert_eq!(ob_hits.load(Ordering::Acquire), 2);
+    assert_eq!(disarm_hits.load(Ordering::Acquire), 1);
+    assert!(tracker.confirmed_position().abs() < 1e-9);
+    assert!(tracker.reduce_only_pending_exposure(OrderSide::Sell) < 1e-9);
+}
