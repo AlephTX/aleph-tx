@@ -13,6 +13,7 @@ mod followup_fixes_tests;
 mod hl_uncertain;
 #[cfg(test)]
 mod hl_uncertain_tests;
+pub(in crate::runtime::runners) mod latency_probe;
 #[cfg(test)]
 mod lbug_hardening_tests;
 mod live;
@@ -57,6 +58,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub use flatten_cli::run_flatten_once;
+pub use latency_probe::{HlLatencyProbeArgs, run_hl_latency_probe};
 pub use live::run_canary_live;
 pub use preflight::{
     QuietDefectsPreflight, build_check_json, evaluate_quiet_defects_preflight,
@@ -104,10 +106,11 @@ pub enum Command {
         config: PathBuf,
         env_path: PathBuf,
     },
+    HlLatencyProbe(HlLatencyProbeArgs),
 }
 
 pub fn parse_command(args: &[String]) -> Result<Command> {
-    let usage = "Usage: entropy_lighter_basis --check <config.toml> | --shadow <config.toml> [--duration-secs N] [--env <file>] [--telemetry-out <path>] | --canary-preflight <config.toml> --env <file> | --canary <config.toml> --env <file> --confirm-live-canary | --flatten-once <config.toml> --env <file> --confirm-live-canary";
+    let usage = "Usage: entropy_lighter_basis --check <config.toml> | --shadow <config.toml> [--duration-secs N] [--env <file>] [--telemetry-out <path>] | --canary-preflight <config.toml> --env <file> | --canary <config.toml> --env <file> --confirm-live-canary | --flatten-once <config.toml> --env <file> --confirm-live-canary | --hl-latency-probe <config.toml> --env <file> --confirm-live-canary [--shots N] [--interval-ms N] [--set-abstraction MODE] [--revert-abstraction] [--out <path>]";
     let Some(first) = args.first().map(String::as_str) else {
         bail!("{usage}");
     };
@@ -190,6 +193,65 @@ pub fn parse_command(args: &[String]) -> Result<Command> {
             } else {
                 Ok(Command::CanaryPreflight { config, env_path })
             }
+        }
+        "--hl-latency-probe" => {
+            ensure!(args.len() >= 2, "{usage}");
+            let config = PathBuf::from(&args[1]);
+            let mut env_path: Option<PathBuf> = None;
+            let mut out_path: Option<PathBuf> = None;
+            let mut confirm_live = false;
+            let mut shots = 200_usize;
+            let mut interval_ms = 250_u64;
+            let mut set_abstraction = None;
+            let mut revert_abstraction = false;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--env" => {
+                        i += 1;
+                        env_path = Some(PathBuf::from(args.get(i).context("missing --env path")?));
+                    }
+                    "--shots" => {
+                        i += 1;
+                        shots = args.get(i).context("missing --shots value")?.parse()?;
+                    }
+                    "--interval-ms" => {
+                        i += 1;
+                        interval_ms = args
+                            .get(i)
+                            .context("missing --interval-ms value")?
+                            .parse()?;
+                    }
+                    "--set-abstraction" => {
+                        i += 1;
+                        let raw = args.get(i).context("missing --set-abstraction mode")?;
+                        set_abstraction = Some(
+                            crate::exchanges::hyperliquid::HyperliquidAbstractionMode::from_cli_str(raw)?,
+                        );
+                    }
+                    "--revert-abstraction" => revert_abstraction = true,
+                    "--out" => {
+                        i += 1;
+                        out_path = Some(PathBuf::from(args.get(i).context("missing --out path")?));
+                    }
+                    "--confirm-live-canary" => confirm_live = true,
+                    other => bail!("unknown flag {other}\n{usage}"),
+                }
+                i += 1;
+            }
+            ensure!(
+                confirm_live,
+                "--hl-latency-probe requires explicit --confirm-live-canary authorization flag"
+            );
+            Ok(Command::HlLatencyProbe(HlLatencyProbeArgs {
+                config,
+                env_path: env_path.context("--env <file> is required")?,
+                shots,
+                interval_ms,
+                set_abstraction,
+                revert_abstraction,
+                out_path,
+            }))
         }
         _ => bail!("{usage}"),
     }
@@ -347,6 +409,7 @@ pub async fn run_cli(args: &[String]) -> Result<()> {
         Command::FlattenOnce { config, env_path } => {
             run_flatten_once(&config, &env_path, &clock).await
         }
+        Command::HlLatencyProbe(probe_args) => run_hl_latency_probe(&probe_args, &clock).await,
     }
 }
 
@@ -370,5 +433,42 @@ mod flatten_cli_tests {
             parse_command(&ok).unwrap(),
             Command::FlattenOnce { .. }
         ));
+    }
+
+    #[test]
+    fn hl_latency_probe_requires_confirm_and_parses_options() {
+        let missing = ["--hl-latency-probe", "c.toml", "--env", ".env"].map(str::to_owned);
+        assert!(parse_command(&missing).is_err());
+
+        let ok = [
+            "--hl-latency-probe",
+            "c.toml",
+            "--env",
+            ".env",
+            "--shots",
+            "50",
+            "--interval-ms",
+            "300",
+            "--set-abstraction",
+            "standard",
+            "--revert-abstraction",
+            "--out",
+            "/tmp/probe.ndjson",
+            "--confirm-live-canary",
+        ]
+        .map(str::to_owned);
+        match parse_command(&ok).unwrap() {
+            Command::HlLatencyProbe(p) => {
+                assert_eq!(p.shots, 50);
+                assert_eq!(p.interval_ms, 300);
+                assert_eq!(
+                    p.set_abstraction,
+                    Some(crate::exchanges::hyperliquid::HyperliquidAbstractionMode::Disabled)
+                );
+                assert!(p.revert_abstraction);
+                assert_eq!(p.out_path, Some(PathBuf::from("/tmp/probe.ndjson")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

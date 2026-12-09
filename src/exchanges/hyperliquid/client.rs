@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 
 #[derive(Clone)]
 pub struct HyperliquidInfo {
-    client: Client,
+    pub(super) client: Client,
     network: Network,
     base_url: String,
 }
@@ -393,7 +393,7 @@ pub fn aggregate_multi_dex_margin_used(
 /// usage by signer. Requests are never retried automatically, including
 /// transport failures.
 pub struct HyperliquidTrading {
-    info: HyperliquidInfo,
+    pub(super) info: HyperliquidInfo,
     signer: ActionSigner,
     vault_address: Option<String>,
     nonce_pool: SharedNoncePool,
@@ -403,8 +403,8 @@ pub struct HyperliquidTrading {
 /// A serialized, locally signed request. The nonce lane remains reserved until
 /// the venue responds or the caller discards this unsubmitted request.
 pub struct PreparedSubmission<'a> {
-    client: &'a HyperliquidTrading,
-    request: reqwest::Request,
+    pub(super) client: &'a HyperliquidTrading,
+    pub(super) request: reqwest::Request,
     response_type: &'static str,
     expected: usize,
     _lane: tokio::sync::MutexGuard<'a, ()>,
@@ -622,45 +622,15 @@ impl HyperliquidTrading {
     }
 
     pub async fn schedule_cancel(&self, time_ms: Option<u64>) -> Result<()> {
-        let action = ScheduleCancelAction::new(time_ms);
-        let prepared = self.prepare(&action, "default", 0, None).await?;
-        let response = prepared
-            .client
-            .info
-            .client
-            .execute(prepared.request)
-            .await
-            .map_err(|err| SubmissionError::Uncertain(err.to_string()))?;
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|err| SubmissionError::Uncertain(err.to_string()))?;
-        if !status.is_success() {
-            return Err(SubmissionError::Uncertain(format!("HTTP {status}")).into());
-        }
-        let value: serde_json::Value = serde_json::from_str(&body)
-            .map_err(|_| SubmissionError::Uncertain("Invalid JSON response".to_owned()))?;
-        if value["status"] == "err" {
-            return Err(SubmissionError::Rejected(
-                value["response"]
-                    .as_str()
-                    .unwrap_or("Unspecified error")
-                    .to_owned(),
-            )
-            .into());
-        }
-        let resp_type = value["response"]["type"].as_str().unwrap_or("");
-        if value["status"] != "ok" || !matches!(resp_type, "default" | "scheduleCancel") {
-            return Err(SubmissionError::Uncertain(
-                "Unexpected scheduleCancel envelope".to_owned(),
-            )
-            .into());
-        }
-        Ok(())
+        self.send_default_action(
+            &ScheduleCancelAction::new(time_ms),
+            "scheduleCancel",
+            "Unexpected scheduleCancel envelope",
+        )
+        .await
     }
 
-    async fn allocate_and_sign<T: Serialize>(
+    pub(super) async fn allocate_and_sign<T: Serialize>(
         &self,
         action: &T,
         explicit_expires_after: Option<u64>,
@@ -695,7 +665,7 @@ impl HyperliquidTrading {
         Ok((lane, nonce, expires_after, signature))
     }
 
-    async fn prepare<T: Serialize>(
+    pub(super) async fn prepare<T: Serialize>(
         &self,
         action: &T,
         response_type: &'static str,

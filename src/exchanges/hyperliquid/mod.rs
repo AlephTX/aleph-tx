@@ -5,6 +5,7 @@
 //! caller; account reads always require the actual account address, not that key's
 //! address. HIP-3 IDs are resolved from perpDexs and namespaced metadata; spot is not implemented.
 
+mod abstraction;
 mod client;
 mod model;
 pub mod private_ws;
@@ -12,6 +13,7 @@ mod signing;
 pub mod ws_codec;
 pub mod ws_exec;
 
+pub use abstraction::{AgentSetAbstractionAction, HyperliquidAbstractionMode};
 pub use client::{
     AccountState, AssetPosition, HyperliquidInfo, HyperliquidTrading, LocatedOrder, MarginSummary,
     OpenOrder, OrderLookup, Position, PreparedWsOp, SharedNoncePool, SpotBalance,
