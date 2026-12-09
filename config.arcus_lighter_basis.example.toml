@@ -113,3 +113,11 @@ ip_bucket_capacity = 1200
 ip_bucket_refill_per_sec = 20
 ip_cooldown_ms = 10000
 ip_max_consecutive_rate_limits = 5
+
+[shm_book_feed]
+enabled = false
+bbo_shm_path = "/dev/shm/aleph-matrix"
+depth_shm_path = "/dev/shm/aleph-depth"
+symbol_id = 1006
+entropy_exchange_id = 7
+lighter_exchange_id = 2

@@ -1,6 +1,7 @@
 use super::arcus_exec::execute_arcus_leg;
-use super::venues::{ArcusLighterHandles, fetch_live_books};
+use super::venues::{ArcusLighterHandles, fetch_live_books, fetch_live_refresh_snapshot};
 use super::{FlattenOutcome, ShmBookFeed};
+use crate::daily_loss::{DailyLossGuard, utc_day_now};
 use crate::exchange::{
     OrderParams as LighterOrderParams, OrderType as LighterOrderType, Side as LighterSide,
 };
@@ -35,13 +36,30 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[derive(Debug, Clone)]
+pub(crate) struct TrackedOrderMeta {
+    pub(crate) leg: SequentialLeg,
+    pub(crate) client_id: String,
+    pub(crate) is_buy: bool,
+    pub(crate) qty: Decimal,
+    pub(crate) limit_price: Decimal,
+    pub(crate) sent_at_ms: u64,
+    pub(crate) before_pos: Decimal,
+    pub(crate) arc_oid: Option<String>,
+    pub(crate) lighter_coi: Option<i64>,
+}
+
 pub(crate) struct TrackedReservation {
-    pub(crate) _dispatched: aleph_exec::DispatchedOrder,
+    pub(crate) dispatched: aleph_exec::DispatchedOrder,
+    pub(crate) meta: TrackedOrderMeta,
 }
 
 pub(crate) enum LegDispatchError {
     PreSubmit(anyhow::Error),
-    Uncertain(anyhow::Error),
+    Uncertain {
+        err: anyhow::Error,
+        meta: Box<TrackedOrderMeta>,
+    },
 }
 
 pub(crate) struct LiveExecCtx<'a> {
@@ -73,6 +91,63 @@ pub(crate) struct LiveLegOrder<'a> {
 pub(crate) struct PassiveArcusMonitor<'a> {
     pub(crate) shm_feed: &'a mut Option<ShmBookFeed>,
     pub(crate) latch: &'a ShutdownLatch,
+}
+
+const LIGHTER_EQUITY_EMERGENCY_CONFIRM_NS: u64 = 5_000_000_000;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn check_synced_daily_loss(
+    ctx: &LiveExecCtx<'_>,
+    cfg: &EntropyLighterConfig,
+    snap_arc_eq: f64,
+    snap_lt_eq: f64,
+    lt_equity_fresh: bool,
+    daily_loss: &mut DailyLossGuard,
+    last_lt_eq: &mut f64,
+    last_synced_arc_eq: &mut f64,
+    last_confirm_mono_ns: &mut u64,
+    now_ms: u64,
+    mono_now: u64,
+) -> Result<()> {
+    let today = utc_day_now();
+    if lt_equity_fresh {
+        daily_loss.check(snap_arc_eq + snap_lt_eq, today)?;
+        *last_lt_eq = snap_lt_eq;
+        *last_synced_arc_eq = snap_arc_eq;
+        return Ok(());
+    }
+    let provisional = snap_arc_eq + *last_lt_eq;
+    if !daily_loss.would_breach(provisional, today) {
+        return Ok(());
+    }
+    if !ctx.handles.lt_ws.waf_breaker.is_tripped()
+        && mono_now.saturating_sub(*last_confirm_mono_ns) >= LIGHTER_EQUITY_EMERGENCY_CONFIRM_NS
+    {
+        *last_confirm_mono_ns = mono_now;
+        if let Ok(confirm) =
+            fetch_live_refresh_snapshot(ctx.handles, ctx.lighter_trading, now_ms, *last_lt_eq, true)
+                .await
+            && confirm.lt_equity_fresh
+        {
+            daily_loss.check(confirm.arc_equity_usd + confirm.lt_equity_usd, today)?;
+            *last_lt_eq = confirm.lt_equity_usd;
+            *last_synced_arc_eq = confirm.arc_equity_usd;
+            return Ok(());
+        }
+    }
+    let budget_usd = daily_loss.start_equity() * cfg.daily_loss_limit_pct;
+    if snap_arc_eq <= 0.0 || (*last_synced_arc_eq - snap_arc_eq) > cfg.max_notional_usd + budget_usd
+    {
+        daily_loss.check(provisional, today)?;
+    } else {
+        tracing::warn!(
+            provisional,
+            arc_eq = snap_arc_eq,
+            last_lt_eq = *last_lt_eq,
+            "provisional Arcus equity drop crossed daily loss band without fresh Lighter confirm"
+        );
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -281,12 +356,13 @@ pub(crate) async fn execute_live_leg_monitored(
             });
             Err(err)
         }
-        Err(LegDispatchError::Uncertain(err)) => {
+        Err(LegDispatchError::Uncertain { err, meta }) => {
             let cid = dispatched.client_id.clone();
             ctx.active_reservations.insert(
                 cid,
                 TrackedReservation {
-                    _dispatched: dispatched,
+                    dispatched,
+                    meta: *meta,
                 },
             );
             Err(err)
@@ -325,6 +401,22 @@ async fn execute_lighter_leg(
         OmsTimeInForce::Alo => LighterOrderType::PostOnly,
         OmsTimeInForce::Ioc | OmsTimeInForce::Gtt | OmsTimeInForce::Fok => LighterOrderType::Ioc,
     };
+    let lt_err = |err: anyhow::Error, coi: Option<i64>, qty: Decimal, px: Decimal| {
+        LegDispatchError::Uncertain {
+            err,
+            meta: Box::new(TrackedOrderMeta {
+                leg: SequentialLeg::Lighter,
+                client_id: order_req.client_id.to_owned(),
+                is_buy: order_req.is_buy,
+                qty,
+                limit_price: px,
+                sent_at_ms: order_req.now_ms,
+                before_pos: before_ev.position,
+                arc_oid: None,
+                lighter_coi: coi,
+            }),
+        }
+    };
     let journal = &mut *ctx.journal;
     let clock = ctx.clock;
     let (submit_res, lt_transport) = ctx
@@ -359,6 +451,7 @@ async fn execute_lighter_leg(
     *transport = lt_transport;
     match submit_res {
         Ok(res) => {
+            let coi = Some(res.client_order_index);
             ctx.engine
                 .budget_mut()
                 .record_success(SequentialLeg::Lighter);
@@ -370,7 +463,7 @@ async fn execute_lighter_leg(
                     http_status: Some(200),
                     status: Some(format!("submitted:coi={}", res.client_order_index)),
                 })
-                .map_err(LegDispatchError::Uncertain)?;
+                .map_err(|e| lt_err(e, coi, norm_qty, norm_px))?;
             let confirmed = ctx
                 .handles
                 .lt_ws
@@ -385,14 +478,14 @@ async fn execute_lighter_leg(
                     ctx.clock,
                 )
                 .await
-                .map_err(LegDispatchError::Uncertain)?;
+                .map_err(|e| lt_err(e, coi, norm_qty, norm_px))?;
             ctx.lighter_trading
                 .confirm_tracker_order_terminal(
                     res.client_order_index,
                     confirmed.filled_qty,
                     confirmed.after_pos,
                 )
-                .map_err(LegDispatchError::Uncertain)?;
+                .map_err(|e| lt_err(e, coi, norm_qty, norm_px))?;
             ctx.watermark_guard.advance_lighter(
                 confirmed
                     .fill_watermark
@@ -408,7 +501,7 @@ async fn execute_lighter_leg(
                     journal_ns: JournalNs(ctx.clock.now_unix_ns()),
                     positions: Some(ctx.engine.position_audit()),
                 })
-                .map_err(LegDispatchError::Uncertain)?;
+                .map_err(|e| lt_err(e, coi, norm_qty, norm_px))?;
             Ok((
                 confirmed.filled_qty,
                 confirmed.avg_fill_px.unwrap_or(Decimal::ZERO),
@@ -417,7 +510,7 @@ async fn execute_lighter_leg(
             ))
         }
         Err(PlaceOrderPreSendError::PreSubmit(err)) => Err(LegDispatchError::PreSubmit(err)),
-        Err(PlaceOrderPreSendError::PostSign { err, .. }) => {
+        Err(PlaceOrderPreSendError::PostSign { err, identity }) => {
             if looks_like_rate_limit_error(&format!("{err:#}")) {
                 let _ = ctx.engine.budget_mut().record_rate_limit(
                     SequentialLeg::Lighter,
@@ -425,7 +518,17 @@ async fn execute_lighter_leg(
                     Some(60_000),
                 );
             }
-            Err(LegDispatchError::Uncertain(err))
+            let pq = if identity.normalized_size_dec > Decimal::ZERO {
+                identity.normalized_size_dec
+            } else {
+                norm_qty
+            };
+            let px = if identity.normalized_price_dec > Decimal::ZERO {
+                identity.normalized_price_dec
+            } else {
+                norm_px
+            };
+            Err(lt_err(err, Some(identity.client_order_index), pq, px))
         }
     }
 }
@@ -508,7 +611,10 @@ pub(crate) async fn flatten_residual_positions_live(
                         }
                     }
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    outcome.residual_non_flat = true;
+                    tracing::warn!(leg = ?leg, inv = %inv, "residual below lot step cannot be quantized");
+                }
                 Err(err) => {
                     outcome.flatten_errors += 1;
                     tracing::error!(leg = ?leg, error = %err, "shutdown flatten quantize error");

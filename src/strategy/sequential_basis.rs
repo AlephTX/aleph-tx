@@ -935,23 +935,24 @@ impl EntropyLighterConfig {
             matches!(self.network.as_str(), "mainnet" | "testnet"),
             "network must be mainnet or testnet"
         );
-        ensure!(
-            matches!(self.hl_dex.as_str(), "io" | "xyz" | "arcus"),
-            "hl_dex must be 'io', 'xyz', or 'arcus'; got '{}'",
-            self.hl_dex
-        );
-        let pfx = format!("{}:", self.hl_dex);
-        let valid_coin = if self.hl_dex == "arcus" {
-            let b = |c: u8| c.is_ascii_alphanumeric() || b"-_".contains(&c);
-            !self.hl_coin.trim().is_empty() && self.hl_coin.bytes().all(b)
-        } else {
-            self.hl_coin.starts_with(&pfx) && self.hl_coin.len() > pfx.len()
+        let exp = match self.hl_dex.as_str() {
+            "arcus" => 7_u8,
+            "io" => 9,
+            "xyz" => 10,
+            o => bail!("bad hl_dex '{o}'"),
         };
+        let valid = |b: u8| b.is_ascii_alphanumeric() || b"-_".contains(&b);
+        let coin_ok = if exp == 7 {
+            !self.hl_coin.trim().is_empty() && self.hl_coin.bytes().all(valid)
+        } else {
+            self.hl_coin
+                .strip_prefix(&self.hl_dex)
+                .is_some_and(|r| r.starts_with(':') && r.len() > 1)
+        };
+        let s = &self.shm_book_feed;
         ensure!(
-            valid_coin,
-            "hl_coin '{}' invalid for '{}'",
-            self.hl_coin,
-            self.hl_dex
+            coin_ok && (!s.enabled || (s.entropy_exchange_id, s.lighter_exchange_id) == (exp, 2)),
+            "invalid coin/shm"
         );
         ensure!(
             crate::exchanges::lighter::valid_market_id(self.lighter_market_id),

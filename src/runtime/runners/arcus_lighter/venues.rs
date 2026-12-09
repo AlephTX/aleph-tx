@@ -9,6 +9,7 @@ use crate::exchanges::lighter::trading::{
     LighterCredentials, LighterDomain, LighterTrading, PositionEvidence,
 };
 use crate::exchanges::lighter::ws_session::LighterWsSession;
+use crate::order_tracker::OrderTracker;
 use crate::runtime::runners::entropy_lighter::venues::{
     L1IsolationCheck, LighterAccountsResp, fetch_lighter_book_waf_aware, is_fresh_leg_book,
     parse_lighter_equity,
@@ -179,6 +180,7 @@ pub(crate) struct ArcusLighterHandles {
     pub(crate) lighter_domain: LighterDomain,
     pub(crate) lighter_creds: LighterCredentials,
     pub(crate) lighter_trading: Option<LighterTrading>,
+    pub(crate) lighter_tracker: Arc<OrderTracker>,
     pub(crate) http: reqwest::Client,
     pub(crate) constraints: SequentialLegConstraints,
     pub(crate) l1_isolation: L1IsolationCheck,

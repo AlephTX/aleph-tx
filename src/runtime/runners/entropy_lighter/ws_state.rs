@@ -588,7 +588,7 @@ impl EntropyLighterWsBundle {
         tokio::join!(self.wait_for_lighter_ws_ready(timeout, clock), hl_fut)
     }
 
-    pub(crate) async fn lighter_open_orders_ws_or_rest(
+    pub(in crate::runtime::runners) async fn lighter_open_orders_ws_or_rest(
         &self,
         lt: &LighterTrading,
         now_ms: u64,
@@ -606,7 +606,7 @@ impl EntropyLighterWsBundle {
         })
     }
 
-    pub(crate) async fn lighter_historical_orders_ws_or_rest(
+    pub(in crate::runtime::runners) async fn lighter_historical_orders_ws_or_rest(
         &self,
         lt: &LighterTrading,
         cois: &[i64],
@@ -677,7 +677,7 @@ impl EntropyLighterWsBundle {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn flatten_lighter_residual_ioc(
+    pub(in crate::runtime::runners) async fn flatten_lighter_residual_ioc(
         &self,
         lt: &LighterTrading,
         http: &reqwest::Client,

@@ -354,6 +354,17 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
                 Arc::clone(&waf_breaker),
             )?,
         )
+    } else if mode == PreflightMode::FlattenOnce && cfg.ws_first_execution {
+        (
+            None,
+            spawn_lighter_ws_bundle(
+                cfg,
+                lighter_domain,
+                lighter_creds.account_index(),
+                &lighter_trading,
+                Arc::clone(&waf_breaker),
+            )?,
+        )
     } else {
         (
             None,
@@ -399,6 +410,7 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
         lighter_domain,
         lighter_creds,
         lighter_trading: Some(lighter_trading),
+        lighter_tracker,
         http,
         constraints,
         l1_isolation,

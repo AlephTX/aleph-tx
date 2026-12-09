@@ -387,6 +387,34 @@ def check_feeder_alignment(
                 "feeder_symbol_id": feeder_sid,
             })
 
+    shm_tbl = cfg.get("shm_book_feed")
+    if isinstance(shm_tbl, dict) and shm_tbl.get("enabled") and "hl_dex" in cfg:
+        hl_dex_str = str(cfg.get("hl_dex") or "").lower()
+        exp_pri_sec = {
+            "arcus": "arcus",
+            "xyz": "tradexyz",
+            "io": "entropy",
+        }.get(hl_dex_str)
+        pri_id = shm_tbl.get("entropy_exchange_id", 9)
+        lt_id = shm_tbl.get("lighter_exchange_id", 2)
+        if exp_pri_sec and EXCH_ID_TO_FEEDER_SECTION.get(pri_id) != exp_pri_sec:
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "shm_primary_exchange_mismatch",
+                "file": toml_path.name,
+                "hl_dex": hl_dex_str,
+                "entropy_exchange_id": pri_id,
+                "expected_section": exp_pri_sec,
+            })
+        if EXCH_ID_TO_FEEDER_SECTION.get(lt_id) != "lighter":
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "shm_lighter_exchange_mismatch",
+                "file": toml_path.name,
+                "lighter_exchange_id": lt_id,
+                "expected_section": "lighter",
+            })
+
     # Arcus leg
     arc_sym = cfg.get("arcus_symbol")
     if arc_sym and symbol:
@@ -739,7 +767,7 @@ def check_advisory_warnings(
 
     for toml_path in target_tomls:
         cfg = cfgs[toml_path]
-        if str(cfg.get("hl_dex") or "").lower() == "xyz" and not bool(
+        if str(cfg.get("hl_dex") or "").lower() in ("xyz", "arcus") and not bool(
             _get_nested(cfg, ("session_bands", "enabled"))
         ):
             warnings.append({

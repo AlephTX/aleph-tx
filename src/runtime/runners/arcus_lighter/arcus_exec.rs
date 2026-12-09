@@ -1,5 +1,7 @@
 use super::check_kill_switch;
-use super::live_exec::{LegDispatchError, LiveExecCtx, LiveLegOrder, PassiveArcusMonitor};
+use super::live_exec::{
+    LegDispatchError, LiveExecCtx, LiveLegOrder, PassiveArcusMonitor, TrackedOrderMeta,
+};
 use super::venues::{ArcusLighterHandles, parse_arcus_position};
 use crate::exchanges::arcus::{
     ExecutionError as ArcusExecutionError, HistoryWindow, LimitOrder as ArcusLimitOrder,
@@ -22,6 +24,14 @@ const RECONCILE_MAX_ATTEMPTS: usize = 12;
 const RECONCILE_BASE_MS: u64 = 100;
 const RECONCILE_MAX_BACKOFF_MS: u64 = 1_000;
 
+struct PassiveWaitTarget<'a> {
+    client_id: &'a str,
+    order_id: Option<&'a str>,
+    is_buy: bool,
+    limit_price: Decimal,
+    budget: Duration,
+}
+
 fn passive_arcus_wait_budget(ctx: &LiveExecCtx<'_>, order: &LiveLegOrder<'_>) -> Option<Duration> {
     (order.time_in_force == OmsTimeInForce::Alo).then(|| {
         let wait_ms = ctx.handles.cfg.track02_extensions.map_or(0, |ext| {
@@ -37,22 +47,15 @@ fn passive_arcus_wait_budget(ctx: &LiveExecCtx<'_>, order: &LiveLegOrder<'_>) ->
     })
 }
 
-struct PassiveWaitTarget<'a> {
-    client_id: &'a str,
-    order_id: Option<&'a str>,
-    is_buy: bool,
-    limit_price: Decimal,
-    budget: Duration,
-}
-
+/// Returns `true` when Arcus private WS already confirmed a terminal order status.
 async fn wait_passive_arcus_order(
     handles: &ArcusLighterHandles,
     target: PassiveWaitTarget<'_>,
     monitor: Option<PassiveArcusMonitor<'_>>,
     clock: &SystemClock,
-) {
+) -> bool {
     if target.budget.is_zero() {
-        return;
+        return false;
     }
     let started = Instant::now();
     let cfg = &handles.cfg;
@@ -69,12 +72,12 @@ async fn wait_passive_arcus_order(
         if let Some(ws) = handles.arc_ws.as_ref()
             && ws.is_terminal(target.client_id, target.order_id)
         {
-            return;
+            return true;
         }
         if let Some(l) = latch
             && (l.is_triggered() || check_kill_switch(cfg.kill_switch_path.as_deref()).is_some())
         {
-            return;
+            return false;
         }
         if let (Some(min_edge), Some(Some(feed))) = (floor, shm_feed.as_deref_mut()) {
             let now_ms = clock.now_unix_ms();
@@ -91,12 +94,12 @@ async fn wait_passive_arcus_order(
                 _ => true,
             };
             if cancel_edge {
-                return;
+                return false;
             }
         }
         let elapsed = started.elapsed();
         if elapsed >= target.budget {
-            return;
+            return false;
         }
         let step = (target.budget - elapsed)
             .min(Duration::from_millis(cfg.poll_interval_ms.clamp(10, 50)));
@@ -183,6 +186,27 @@ pub(crate) async fn execute_arcus_leg(
             .budget_mut()
             .record_success(SequentialLeg::Entropy);
     }
+
+    let oid_ref = match &outcome {
+        ArcusSubmitOutcome::GatewayAccepted { order_id, .. }
+        | ArcusSubmitOutcome::GatewayRejected { order_id, .. } => order_id.clone(),
+        _ => None,
+    };
+    let arc_meta = |err: anyhow::Error| LegDispatchError::Uncertain {
+        err,
+        meta: Box::new(TrackedOrderMeta {
+            leg: SequentialLeg::Entropy,
+            client_id: order_req.client_id.to_owned(),
+            is_buy: order_req.is_buy,
+            qty: norm_qty,
+            limit_price: norm_px,
+            sent_at_ms,
+            before_pos,
+            arc_oid: oid_ref.clone(),
+            lighter_coi: None,
+        }),
+    };
+
     if let ArcusSubmitOutcome::GatewayAccepted {
         http_status,
         ref order_id,
@@ -196,18 +220,13 @@ pub(crate) async fn execute_arcus_leg(
                 http_status: Some(http_status),
                 status: Some("accepted".to_owned()),
             })
-            .map_err(LegDispatchError::Uncertain)?;
+            .map_err(&arc_meta)?;
     }
 
-    let oid_ref = match &outcome {
-        ArcusSubmitOutcome::GatewayAccepted { order_id, .. }
-        | ArcusSubmitOutcome::GatewayRejected { order_id, .. } => order_id.clone(),
-        _ => None,
-    };
     if matches!(outcome, ArcusSubmitOutcome::GatewayAccepted { .. })
         && let Some(wait_budget) = passive_arcus_wait_budget(ctx, order_req)
     {
-        wait_passive_arcus_order(
+        let ws_terminal = wait_passive_arcus_order(
             ctx.handles,
             PassiveWaitTarget {
                 client_id: order_req.client_id,
@@ -220,14 +239,16 @@ pub(crate) async fn execute_arcus_leg(
             ctx.clock,
         )
         .await;
-        if let Some(ref oid) = oid_ref {
-            let _ = arc_trading
-                .cancel_by_order_id(ctx.handles.arc_market.market_id, oid)
-                .await;
-        } else {
-            let _ = arc_trading
-                .cancel_by_client_id(ctx.handles.arc_market.market_id, order_req.client_id)
-                .await;
+        if !ws_terminal {
+            if let Some(ref oid) = oid_ref {
+                let _ = arc_trading
+                    .cancel_by_order_id(ctx.handles.arc_market.market_id, oid)
+                    .await;
+            } else {
+                let _ = arc_trading
+                    .cancel_by_client_id(ctx.handles.arc_market.market_id, order_req.client_id)
+                    .await;
+            }
         }
     }
 
@@ -321,19 +342,19 @@ pub(crate) async fn execute_arcus_leg(
                         journal_ns: JournalNs(ctx.clock.now_unix_ns()),
                         positions: Some(ctx.engine.position_audit()),
                     })
-                    .map_err(LegDispatchError::Uncertain)?;
+                    .map_err(&arc_meta)?;
                 return Ok((verified.filled_qty, avg_px, oid_ref, verified.status));
             }
             Ok(None) if attempt + 1 < RECONCILE_MAX_ATTEMPTS => {}
             Ok(None) => {
-                return Err(LegDispatchError::Uncertain(anyhow::anyhow!(
+                return Err(arc_meta(anyhow::anyhow!(
                     "Arcus order {} remained non-terminal after {} attempts",
                     order_req.client_id,
                     RECONCILE_MAX_ATTEMPTS
                 )));
             }
             Err(err) if attempt + 1 >= RECONCILE_MAX_ATTEMPTS => {
-                return Err(LegDispatchError::Uncertain(err));
+                return Err(arc_meta(err));
             }
             Err(_) => {}
         }
@@ -343,5 +364,8 @@ pub(crate) async fn execute_arcus_leg(
             .min(RECONCILE_MAX_BACKOFF_MS);
         tokio::time::sleep(Duration::from_millis(delay)).await;
     }
-    unreachable!()
+    Err(arc_meta(anyhow::anyhow!(
+        "Arcus reconcile loop exited unexpectedly for {}",
+        order_req.client_id
+    )))
 }

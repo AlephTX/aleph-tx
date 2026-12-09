@@ -109,6 +109,8 @@ ledger_path = "{port_dir}/shared_portfolio_gross.json"
 [shm_book_feed]
 enabled = true
 symbol_id = 1003
+entropy_exchange_id = 10
+lighter_exchange_id = 2
 """.lstrip(),
             encoding="utf-8",
         )
@@ -615,6 +617,7 @@ ref_exchange_ids = [2]
             quota_dir = var_lib / "shared_lighter_quota"
             port_dir = var_lib / "shared_portfolio"
             arcus_lt_dir = var_lib / "arcus_lighter_mu"
+            port_dir.mkdir(parents=True, exist_ok=True)
             arcus_lt_dir.mkdir(parents=True, exist_ok=True)
             cfg_path = etc / "arcus_lighter_mu_20.toml"
             cfg_path.write_text(
@@ -623,6 +626,8 @@ hl_dex = "arcus"
 hl_coin = "MU-USD"
 lighter_market_id = 164
 lighter_symbol = "MU"
+dry_run = false
+live_enabled = true
 journal_path = "{arcus_lt_dir}/journal.ndjson"
 daily_loss_state_path = "{arcus_lt_dir}/daily_loss.json"
 is_telemetry_path = "{arcus_lt_dir}/is.ndjson"
@@ -630,6 +635,8 @@ is_telemetry_path = "{arcus_lt_dir}/is.ndjson"
 [shm_book_feed]
 enabled = true
 symbol_id = 1006
+entropy_exchange_id = 7
+lighter_exchange_id = 2
 
 [lighter_budget]
 shared_quota_dir = "{quota_dir}"
@@ -640,10 +647,38 @@ max_gross_notional_usd = 500.0
 """.lstrip(),
                 encoding="utf-8",
             )
+            (sysd / "aleph-tx-arcus-core-mu.service").write_text(
+                f"""
+[Service]
+User=
+ProtectSystem=strict
+ReadWritePaths={arcus_lt_dir} {quota_dir} {port_dir}
+ExecStartPre=/opt/aleph-tx/current/bin/arcus_lighter_basis --check {cfg_path}
+ExecStart=/opt/aleph-tx/current/bin/arcus_lighter_basis --canary {cfg_path} --env {etc}/arcus_core_mu.env
+""".lstrip(),
+                encoding="utf-8",
+            )
             rep_ok = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
             self.assertTrue(rep_ok["passed"], rep_ok["violations"])
+            self.assertIn(
+                ("session_bands_disabled_for_rwa", "arcus_lighter_mu_20.toml"),
+                {(w["code"], w["file"]) for w in rep_ok["warnings"]},
+            )
 
-            # Mismatch [arcus] feeder symbol fails closed with missing_arcus_feeder_symbol.
+            # Wrong/default entropy_exchange_id for Arcus fails closed with shm_primary_exchange_mismatch.
+            cfg_path.write_text(
+                cfg_path.read_text(encoding="utf-8").replace("entropy_exchange_id = 7", "entropy_exchange_id = 9"),
+                encoding="utf-8",
+            )
+            rep_shm_bad = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertFalse(rep_shm_bad["passed"])
+            self.assertIn("shm_primary_exchange_mismatch", {v["code"] for v in rep_shm_bad["violations"]})
+
+            # Restore exchange_id=7 and mismatch [arcus] feeder symbol.
+            cfg_path.write_text(
+                cfg_path.read_text(encoding="utf-8").replace("entropy_exchange_id = 9", "entropy_exchange_id = 7"),
+                encoding="utf-8",
+            )
             (etc / "feeder.toml").write_text(
                 (etc / "feeder.toml").read_text(encoding="utf-8").replace('MU = "MU-USD"', 'MU = "WRONG-USD"'),
                 encoding="utf-8",
