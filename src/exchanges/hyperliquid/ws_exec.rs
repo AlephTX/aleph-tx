@@ -523,14 +523,14 @@ pub async fn submit_hl_orders_ws_or_rest<C: Clock>(
     Ok((statuses, transport))
 }
 
-/// Submit a `CancelByCloidAction` over Hyperliquid WS `post` when connected, falling back to
-/// HTTP `/exchange` strictly on pre-wire `NotSent` failures.
-pub async fn cancel_hl_by_cloid_ws_or_rest(
+/// Submit a `CancelByCloidAction` over Hyperliquid WS `post` when connected, returning statuses,
+/// transport label (`"ws"`, `"rest_fallback"`, or `"rest"`), and wire-to-ack latency in nanoseconds.
+pub async fn cancel_hl_by_cloid_ws_or_rest_traced<C: Clock>(
     ws_exec: Option<&Arc<AsyncMutex<HyperliquidWsExecSession>>>,
     hl_trading: &HyperliquidTrading,
     action: &CancelByCloidAction,
-) -> Result<Vec<ExecutionStatus>> {
-    let clock = SystemClock;
+    clock: Option<&C>,
+) -> Result<(Vec<ExecutionStatus>, &'static str, Option<u64>)> {
     if let Some(ws_arc) = ws_exec {
         let mut ws = ws_arc.lock().await;
         ws.drain_events();
@@ -543,8 +543,8 @@ pub async fn cancel_hl_by_cloid_ws_or_rest(
                     "cancelByCloid",
                     action.cancels.len(),
                     hl_trading,
-                    Some(&mut trace),
-                    Some(&clock),
+                    clock.map(|_| &mut trace),
+                    clock,
                 )
                 .await;
             let submit_to_ack_ns =
@@ -559,7 +559,7 @@ pub async fn cancel_hl_by_cloid_ws_or_rest(
                         ok = true,
                         "hl_cancel_by_cloid_latency"
                     );
-                    return Ok(statuses);
+                    return Ok((statuses, "ws", submit_to_ack_ns));
                 }
                 Err(HlWsSubmitError::NotSent(reason)) => {
                     tracing::warn!(
@@ -588,9 +588,11 @@ pub async fn cancel_hl_by_cloid_ws_or_rest(
     } else {
         "rest"
     };
-    let start_ns = clock.now_monotonic_ns();
+    let start_ns = clock.map(Clock::now_monotonic_ns);
     let res = hl_trading.cancel_by_cloid(action).await;
-    let submit_to_ack_ns = clock.now_monotonic_ns().0.checked_sub(start_ns.0);
+    let submit_to_ack_ns = start_ns
+        .zip(clock)
+        .and_then(|(s, c)| c.now_monotonic_ns().0.checked_sub(s.0));
     tracing::info!(
         transport,
         fast = action.f,
@@ -599,5 +601,17 @@ pub async fn cancel_hl_by_cloid_ws_or_rest(
         ok = res.is_ok(),
         "hl_cancel_by_cloid_latency"
     );
-    res
+    Ok((res?, transport, submit_to_ack_ns))
+}
+
+/// Submit a `CancelByCloidAction` over Hyperliquid WS `post` when connected, falling back to
+/// HTTP `/exchange` strictly on pre-wire `NotSent` failures.
+pub async fn cancel_hl_by_cloid_ws_or_rest(
+    ws_exec: Option<&Arc<AsyncMutex<HyperliquidWsExecSession>>>,
+    hl_trading: &HyperliquidTrading,
+    action: &CancelByCloidAction,
+) -> Result<Vec<ExecutionStatus>> {
+    cancel_hl_by_cloid_ws_or_rest_traced(ws_exec, hl_trading, action, Some(&SystemClock))
+        .await
+        .map(|(statuses, _, _)| statuses)
 }

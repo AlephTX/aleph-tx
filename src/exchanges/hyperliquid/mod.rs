@@ -34,7 +34,7 @@ pub use ws_codec::{
 };
 pub use ws_exec::{
     HlOrderDispatchError, HlWsSubmitError, HyperliquidWsExecSession, cancel_hl_by_cloid_ws_or_rest,
-    submit_hl_orders_ws_or_rest,
+    cancel_hl_by_cloid_ws_or_rest_traced, submit_hl_orders_ws_or_rest,
 };
 
 #[cfg(test)]

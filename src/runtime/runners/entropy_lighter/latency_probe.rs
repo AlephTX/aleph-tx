@@ -1,18 +1,19 @@
 //! Safe zero-crossing Hyperliquid `ALO` + `fast=true` `cancelByCloid` latency probe (`P0-a`).
 //!
-//! Places limit buys 15% below best bid (strictly `< bid_px`), aborts on any fill,
-//! immediately cancels via `CancelByCloidAction::with_fast(true)`, and guards
-//! `--set-abstraction` with flat-account + post-switch margin checks.
+//! Places limit buys 15% below best bid (strictly `< bid_px`), aborts on any fill or reject,
+//! immediately cancels via `CancelByCloidAction::with_fast(true)`, installs signal handlers,
+//! enforces account-wide flat checks before `--set-abstraction`, and verifies clean teardown.
 
-use super::venues::parse_networks;
+use super::venues::{parse_hl_market_position, parse_networks};
 use super::{load_config, read_env_map};
 use crate::exchanges::hyperliquid::{
-    CancelByCloidAction, CancelByCloidWire, ExecutionStatus, HyperliquidAbstractionMode,
-    HyperliquidInfo, HyperliquidSigner, HyperliquidTrading, HyperliquidWsExecSession, OrderAction,
-    OrderWire, PerpMarket, PerpOrder, SharedNoncePool, TimeInForce as HlTif,
-    cancel_hl_by_cloid_ws_or_rest, submit_hl_orders_ws_or_rest,
+    AccountState, CancelByCloidAction, CancelByCloidWire, ExecutionStatus,
+    HyperliquidAbstractionMode, HyperliquidInfo, HyperliquidSigner, HyperliquidTrading,
+    HyperliquidWsExecSession, OpenOrder, OrderAction, OrderWire, PerpMarket, PerpOrder,
+    SharedNoncePool, TimeInForce as HlTif, cancel_hl_by_cloid_ws_or_rest_traced,
+    submit_hl_orders_ws_or_rest,
 };
-use crate::runtime::app_harness::ProcessLockGuard;
+use crate::runtime::app_harness::{ProcessLockGuard, ShutdownLatch};
 use aleph_domain::{Clock, LatencyStage, LatencyTrace};
 use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
@@ -29,6 +30,7 @@ const MIN_PROBE_NOTIONAL_USD: f64 = 11.50;
 const MIN_POST_SWITCH_DEX_EQUITY_USD: f64 = 15.0;
 const WS_CONNECT_WAIT: Duration = Duration::from_secs(5);
 const SWITCH_SETTLE_WAIT: Duration = Duration::from_millis(500);
+const LATCH_POLL_STEP: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HlLatencyProbeArgs {
@@ -113,7 +115,7 @@ pub(crate) fn summarize_latencies_ms(samples: &[f64]) -> serde_json::Value {
     })
 }
 
-fn has_nonzero_perp_positions(state: &crate::exchanges::hyperliquid::AccountState) -> bool {
+fn has_nonzero_perp_positions(state: &AccountState) -> bool {
     state
         .asset_positions
         .iter()
@@ -134,6 +136,163 @@ fn append_jsonl(path: Option<&PathBuf>, value: &serde_json::Value) {
     }
 }
 
+async fn sleep_with_latch(total_ms: u64, latch: &ShutdownLatch) -> bool {
+    let mut remaining = total_ms;
+    while remaining > 0 {
+        if latch.is_triggered() {
+            return true;
+        }
+        let chunk = remaining.min(LATCH_POLL_STEP.as_millis() as u64);
+        tokio::time::sleep(Duration::from_millis(chunk)).await;
+        remaining -= chunk;
+    }
+    latch.is_triggered()
+}
+
+async fn ensure_account_wide_flat_for_switch(
+    hl_info: &HyperliquidInfo,
+    hl_account: &str,
+    cfg_dex: &str,
+    main_state: &AccountState,
+    cfg_dex_state: &AccountState,
+    cfg_dex_open: &[OpenOrder],
+) -> Result<()> {
+    ensure!(
+        !has_nonzero_perp_positions(main_state)
+            && !has_nonzero_perp_positions(cfg_dex_state)
+            && cfg_dex_open.is_empty(),
+        "refusing --set-abstraction while core/{cfg_dex} positions or open orders exist"
+    );
+    let core_open = hl_info.open_orders(hl_account).await?;
+    ensure!(
+        core_open.is_empty(),
+        "refusing --set-abstraction while {} Core open orders exist",
+        core_open.len()
+    );
+    for dex in hl_info.perpetual_dexs().await?.into_iter().flatten() {
+        if dex.name.is_empty() || dex.name == cfg_dex {
+            continue;
+        }
+        let (sib_state, sib_open) = tokio::try_join!(
+            hl_info.account_state_for_dex(hl_account, &dex.name),
+            hl_info.open_orders_for_dex(hl_account, &dex.name),
+        )?;
+        ensure!(
+            !has_nonzero_perp_positions(&sib_state) && sib_open.is_empty(),
+            "refusing --set-abstraction while sibling DEX '{}' has active positions or open orders",
+            dex.name
+        );
+    }
+    Ok(())
+}
+
+async fn revert_abstraction_verified(
+    hl_info: &HyperliquidInfo,
+    hl_trading: &HyperliquidTrading,
+    hl_account: &str,
+    orig: HyperliquidAbstractionMode,
+) -> Result<String> {
+    hl_trading.agent_set_abstraction(orig).await?;
+    tokio::time::sleep(SWITCH_SETTLE_WAIT).await;
+    let post = hl_info.user_abstraction(hl_account).await?;
+    let parsed = HyperliquidAbstractionMode::from_cli_str(&post).ok();
+    ensure!(
+        parsed == Some(orig),
+        "post-revert userAbstraction mismatch: expected '{}', observed '{post}'",
+        orig.api_name()
+    );
+    Ok(post)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cleanup_and_verify_probe(
+    hl_info: &HyperliquidInfo,
+    hl_trading: &HyperliquidTrading,
+    ws_sess: &Arc<AsyncMutex<HyperliquidWsExecSession>>,
+    hl_account: &str,
+    hl_dex: &str,
+    hl_coin: &str,
+    asset_id: u32,
+    probe_cloids: &HashSet<String>,
+    baseline_coin_pos: Decimal,
+) -> (Option<usize>, bool, Option<anyhow::Error>) {
+    let mut errors = Vec::new();
+    let mut open_orders_after = None;
+    for attempt in 0..2 {
+        match hl_info.open_orders_for_dex(hl_account, hl_dex).await {
+            Ok(open_now) => {
+                let target_open: Vec<_> = open_now.iter().filter(|o| o.coin == hl_coin).collect();
+                let mine: Vec<_> = target_open
+                    .iter()
+                    .filter_map(|o| o.cloid.as_ref().filter(|c| probe_cloids.contains(*c)))
+                    .collect();
+                if mine.is_empty() {
+                    open_orders_after = Some(target_open.len());
+                    break;
+                }
+                if attempt == 1 {
+                    errors.push(format!(
+                        "{} probe orders remained open after cleanup on {hl_coin}",
+                        mine.len()
+                    ));
+                    open_orders_after = Some(target_open.len());
+                    break;
+                }
+                let wires: Vec<_> = mine
+                    .iter()
+                    .filter_map(|c| CancelByCloidWire::new(asset_id, c.as_str()).ok())
+                    .collect();
+                for chunk in wires.chunks(100) {
+                    match CancelByCloidAction::new(chunk.to_vec()).map(|a| a.with_fast(true)) {
+                        Ok(act) => {
+                            if let Err(err) = cancel_hl_by_cloid_ws_or_rest_traced(
+                                Some(ws_sess),
+                                hl_trading,
+                                &act,
+                                None::<&aleph_domain::SystemClock>,
+                            )
+                            .await
+                            {
+                                errors.push(format!("cleanup cancelByCloid failed: {err:#}"));
+                            }
+                        }
+                        Err(err) => errors.push(format!("cleanup cancel build failed: {err:#}")),
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(err) => {
+                errors.push(format!("post-probe openOrders check failed: {err:#}"));
+                open_orders_after = None;
+                break;
+            }
+        }
+    }
+
+    let mut pos_unchanged = false;
+    match hl_info.account_state_for_dex(hl_account, hl_dex).await {
+        Ok(post_dex) => match parse_hl_market_position(&post_dex, hl_coin) {
+            Ok(pos_after) => {
+                pos_unchanged = pos_after == baseline_coin_pos;
+                if !pos_unchanged {
+                    errors.push(format!(
+                        "position changed during probe on {hl_coin}: before={baseline_coin_pos}, after={pos_after}"
+                    ));
+                }
+            }
+            Err(err) => errors.push(format!("parse post-probe position failed: {err:#}")),
+        },
+        Err(err) => errors.push(format!("post-probe position check failed: {err:#}")),
+    }
+
+    let cleanup_err = if errors.is_empty() {
+        None
+    } else {
+        Some(anyhow::anyhow!("{}", errors.join("; ")))
+    };
+    (open_orders_after, pos_unchanged, cleanup_err)
+}
+
 pub async fn run_hl_latency_probe<C: Clock>(args: &HlLatencyProbeArgs, clock: &C) -> Result<()> {
     ensure!(
         (1..=500).contains(&args.shots),
@@ -150,6 +309,9 @@ pub async fn run_hl_latency_probe<C: Clock>(args: &HlLatencyProbeArgs, clock: &C
     let lock_path = cfg.journal_path.with_extension("lock");
     let _process_lock = ProcessLockGuard::acquire(&lock_path)
         .context("refusing --hl-latency-probe while another live process holds the lock")?;
+    let latch = ShutdownLatch::new();
+    let _sig_guard = latch.install_signal_handlers()?;
+
     let env_map = read_env_map(&args.env_path)?;
     let hl_master = env_map
         .get("HYPERLIQUID_ACCOUNT_ADDRESS")
@@ -186,6 +348,7 @@ pub async fn run_hl_latency_probe<C: Clock>(args: &HlLatencyProbeArgs, clock: &C
         hl_info.perpetual_markets(Some(&cfg.hl_dex)),
     )?;
     let orig_mode = HyperliquidAbstractionMode::from_cli_str(&orig_abs).ok();
+    let baseline_coin_pos = parse_hl_market_position(&dex_state, &cfg.hl_coin)?;
     let hl_market = hl_markets
         .into_iter()
         .find(|m| m.asset.name == cfg.hl_coin)
@@ -201,15 +364,23 @@ pub async fn run_hl_latency_probe<C: Clock>(args: &HlLatencyProbeArgs, clock: &C
     let mut switched_from: Option<HyperliquidAbstractionMode> = None;
     let mut during_abs = orig_abs.clone();
     if let Some(target) = args.set_abstraction {
-        ensure!(
-            !has_nonzero_perp_positions(&main_state)
-                && !has_nonzero_perp_positions(&dex_state)
-                && open_orders.is_empty(),
-            "refusing --set-abstraction while main/dex positions or open orders exist"
-        );
-        if orig_mode != Some(target) {
+        let orig = orig_mode.with_context(|| {
+            format!(
+                "refusing --set-abstraction: current userAbstraction '{orig_abs}' cannot be restored"
+            )
+        })?;
+        if orig != target {
+            ensure_account_wide_flat_for_switch(
+                &hl_info,
+                &hl_account,
+                &cfg.hl_dex,
+                &main_state,
+                &dex_state,
+                &open_orders,
+            )
+            .await?;
             hl_trading.agent_set_abstraction(target).await?;
-            switched_from = orig_mode;
+            switched_from = Some(orig);
             tokio::time::sleep(SWITCH_SETTLE_WAIT).await;
             let (post_abs, post_dex) = tokio::try_join!(
                 hl_info.user_abstraction(&hl_account),
@@ -222,12 +393,12 @@ pub async fn run_hl_latency_probe<C: Clock>(args: &HlLatencyProbeArgs, clock: &C
                 .parse::<f64>()
                 .unwrap_or(f64::NAN);
             if !post_dex_eq.is_finite() || post_dex_eq < MIN_POST_SWITCH_DEX_EQUITY_USD {
-                let mut reverted = false;
-                if let Some(orig) = switched_from
-                    && hl_trading.agent_set_abstraction(orig).await.is_ok()
-                {
-                    reverted = true;
-                }
+                let revert_res =
+                    revert_abstraction_verified(&hl_info, &hl_trading, &hl_account, orig).await;
+                let (reverted, post_revert_abs) = match &revert_res {
+                    Ok(cur) => (true, cur.clone()),
+                    Err(_) => (false, during_abs.clone()),
+                };
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
@@ -238,30 +409,34 @@ pub async fn run_hl_latency_probe<C: Clock>(args: &HlLatencyProbeArgs, clock: &C
                         "reverted_abstraction": reverted,
                         "abstraction_before": orig_abs,
                         "abstraction_post_switch": during_abs,
+                        "abstraction_after": post_revert_abs,
                         "post_switch_dex_account_value": post_dex_eq,
                     }))?
                 );
+                revert_res?;
                 return Ok(());
             }
         }
     }
 
     let ws_sess = Arc::new(AsyncMutex::new(HyperliquidWsExecSession::spawn(hl_net)?));
-    let ws_ready = {
-        let mut guard = ws_sess.lock().await;
-        guard.wait_connected(WS_CONNECT_WAIT).await
-    };
+    let ws_ready = ws_sess.lock().await.wait_connected(WS_CONNECT_WAIT).await;
 
     let epoch = clock.now_unix_ms() / 1_000;
     let mut probe_cloids: HashSet<String> = HashSet::with_capacity(args.shots);
-    let mut alo_ms = Vec::with_capacity(args.shots);
-    let mut alo_wire_ms = Vec::with_capacity(args.shots);
-    let mut cancel_ms = Vec::with_capacity(args.shots);
+    let (mut alo_ms, mut alo_wire_ms, mut cancel_ms, mut cancel_wire_ms) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut alo_transports: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut cancel_transports: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut unexpected_fills = 0_usize;
+    let mut interrupted = false;
 
     let run_res: Result<()> = async {
         for idx in 0..args.shots {
+            if latch.is_triggered() {
+                interrupted = true;
+                break;
+            }
             let bbo = hl_info.bbo(&cfg.hl_coin).await?;
             let (probe_px, probe_qty) = compute_far_from_mid_probe_order(bbo.bid, &hl_market)?;
             let cloid = crate::execution::types::HyperliquidCloid::format(
@@ -284,7 +459,7 @@ pub async fn run_hl_latency_probe<C: Clock>(args: &HlLatencyProbeArgs, clock: &C
 
             let mut trace = LatencyTrace::new();
             let t0 = clock.now_monotonic_ns().0;
-            let (statuses, transport) = submit_hl_orders_ws_or_rest(
+            let (statuses, alo_tr) = submit_hl_orders_ws_or_rest(
                 Some(&ws_sess),
                 &hl_trading,
                 &order_act,
@@ -294,17 +469,17 @@ pub async fn run_hl_latency_probe<C: Clock>(args: &HlLatencyProbeArgs, clock: &C
             .await
             .map_err(|e| anyhow::anyhow!("probe ALO shot {idx} failed: {e:?}"))?;
             let elapsed_alo = clock.now_monotonic_ns().0.saturating_sub(t0) as f64 / 1e6;
-            *alo_transports.entry(transport).or_default() += 1;
+            *alo_transports.entry(alo_tr).or_default() += 1;
             alo_ms.push(elapsed_alo);
             if let Some(w_ns) = trace.stage_delta_ns(LatencyStage::WireSent, LatencyStage::VenueAck)
             {
                 alo_wire_ms.push(w_ns as f64 / 1e6);
             }
 
-            let filled_unexpectedly = statuses
+            if statuses
                 .iter()
-                .any(|s| matches!(s, ExecutionStatus::Filled { .. }));
-            if filled_unexpectedly {
+                .any(|s| matches!(s, ExecutionStatus::Filled { .. }))
+            {
                 unexpected_fills += 1;
                 bail!("probe ALO order unexpectedly filled on shot {idx}; aborting");
             }
@@ -321,9 +496,18 @@ pub async fn run_hl_latency_probe<C: Clock>(args: &HlLatencyProbeArgs, clock: &C
             )?])?
             .with_fast(true);
             let c0 = clock.now_monotonic_ns().0;
-            let cancel_st =
-                cancel_hl_by_cloid_ws_or_rest(Some(&ws_sess), &hl_trading, &cancel_act).await?;
+            let (cancel_st, cancel_tr, cancel_w_ns) = cancel_hl_by_cloid_ws_or_rest_traced(
+                Some(&ws_sess),
+                &hl_trading,
+                &cancel_act,
+                Some(clock),
+            )
+            .await?;
             let elapsed_cancel = clock.now_monotonic_ns().0.saturating_sub(c0) as f64 / 1e6;
+            *cancel_transports.entry(cancel_tr).or_default() += 1;
+            if let Some(w_ns) = cancel_w_ns {
+                cancel_wire_ms.push(w_ns as f64 / 1e6);
+            }
             if let Some(reason) = cancel_st.iter().find_map(|s| match s {
                 ExecutionStatus::Rejected { reason } => Some(reason.as_str()),
                 _ => None,
@@ -339,89 +523,82 @@ pub async fn run_hl_latency_probe<C: Clock>(args: &HlLatencyProbeArgs, clock: &C
                     "ts_ms": clock.now_unix_ms(),
                     "coin": cfg.hl_coin,
                     "abstraction": during_abs,
-                    "transport": transport,
+                    "alo_transport": alo_tr,
+                    "cancel_transport": cancel_tr,
                     "bid_px": bbo.bid.to_string(),
                     "probe_px": probe_px.to_string(),
                     "probe_qty": probe_qty.to_string(),
                     "alo_ack_ms": (elapsed_alo * 100.0).round() / 100.0,
                     "cancel_fast_ack_ms": (elapsed_cancel * 100.0).round() / 100.0,
+                    "cancel_wire_to_ack_ms": cancel_w_ns.map(|v| ((v as f64 / 1e6) * 100.0).round() / 100.0),
                 }),
             );
-            if idx + 1 < args.shots {
-                tokio::time::sleep(Duration::from_millis(args.interval_ms)).await;
+            if idx + 1 < args.shots && sleep_with_latch(args.interval_ms, &latch).await {
+                interrupted = true;
+                break;
             }
         }
         Ok(())
     }
     .await;
 
-    // Guaranteed cleanup: cancel any leftover probe-owned orders and optionally revert abstraction.
-    let mut remaining_after = 0_usize;
-    if let Ok(open_now) = hl_info.open_orders_for_dex(&hl_account, &cfg.hl_dex).await {
-        let mine: Vec<_> = open_now
-            .iter()
-            .filter(|o| o.coin == cfg.hl_coin)
-            .filter_map(|o| o.cloid.as_ref().filter(|c| probe_cloids.contains(*c)))
-            .collect();
-        if !mine.is_empty() {
-            let wires: Vec<_> = mine
-                .iter()
-                .filter_map(|c| CancelByCloidWire::new(hl_market.asset_id, c.as_str()).ok())
-                .collect();
-            for chunk in wires.chunks(100) {
-                if let Ok(act) = CancelByCloidAction::new(chunk.to_vec()).map(|a| a.with_fast(true))
-                {
-                    let _ = cancel_hl_by_cloid_ws_or_rest(Some(&ws_sess), &hl_trading, &act).await;
-                }
-            }
-            if let Ok(recheck) = hl_info.open_orders_for_dex(&hl_account, &cfg.hl_dex).await {
-                remaining_after = recheck.iter().filter(|o| o.coin == cfg.hl_coin).count();
-            }
-        } else {
-            remaining_after = open_now.iter().filter(|o| o.coin == cfg.hl_coin).count();
-        }
-    }
+    let (open_orders_after, position_unchanged, cleanup_err) = cleanup_and_verify_probe(
+        &hl_info,
+        &hl_trading,
+        &ws_sess,
+        &hl_account,
+        &cfg.hl_dex,
+        &cfg.hl_coin,
+        hl_market.asset_id,
+        &probe_cloids,
+        baseline_coin_pos,
+    )
+    .await;
 
     let mut after_abs = during_abs.clone();
-    let mut revert_err: Option<anyhow::Error> = None;
+    let mut revert_err = None;
     if args.revert_abstraction
         && let Some(orig) = switched_from
     {
-        match hl_trading.agent_set_abstraction(orig).await {
-            Ok(()) => {
-                tokio::time::sleep(SWITCH_SETTLE_WAIT).await;
-                if let Ok(cur) = hl_info.user_abstraction(&hl_account).await {
-                    after_abs = cur;
-                }
-            }
+        match revert_abstraction_verified(&hl_info, &hl_trading, &hl_account, orig).await {
+            Ok(cur) => after_abs = cur,
             Err(err) => {
                 tracing::error!(error = %err, "failed to revert Hyperliquid abstraction mode");
-                revert_err = Some(err.context("failed to revert Hyperliquid abstraction mode"));
+                revert_err = Some(err);
             }
         }
     }
+    _sig_guard.abort();
 
-    let final_res = match (run_res, revert_err) {
-        (Err(e), _) => Err(e),
-        (Ok(()), Some(re)) => Err(re),
-        (Ok(()), None) => Ok(()),
-    };
+    let final_res = run_res
+        .and_then(|()| match cleanup_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        })
+        .and_then(|()| match revert_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        });
     let report = json!({
         "mode": "hl_latency_probe",
         "coin": cfg.hl_coin,
         "dex": cfg.hl_dex,
         "ws_ready": ws_ready,
+        "interrupted": interrupted,
         "abstraction_before": orig_abs,
         "abstraction_during": during_abs,
         "abstraction_after": after_abs,
         "shots_requested": args.shots,
         "shots_completed": alo_ms.len(),
         "unexpected_fills": unexpected_fills,
-        "open_orders_after": remaining_after,
+        "open_orders_after": open_orders_after,
+        "position_unchanged": position_unchanged,
         "alo_transports": alo_transports,
+        "cancel_transports": cancel_transports,
         "alo_ack_ms": summarize_latencies_ms(&alo_ms),
         "alo_wire_to_ack_ms": summarize_latencies_ms(&alo_wire_ms),
         "cancel_fast_ack_ms": summarize_latencies_ms(&cancel_ms),
+        "cancel_fast_wire_to_ack_ms": summarize_latencies_ms(&cancel_wire_ms),
         "error": final_res.as_ref().err().map(|e| format!("{e:#}")),
     });
     println!("{}", serde_json::to_string_pretty(&report)?);

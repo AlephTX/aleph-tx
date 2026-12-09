@@ -15,7 +15,7 @@ impl HyperliquidAbstractionMode {
     /// Parse CLI or API abstraction strings (`disabled`/`standard`/`i`, `unifiedAccount`/`u`, `portfolioMargin`/`p`).
     pub fn from_cli_str(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "disabled" | "standard" | "i" => Ok(Self::Disabled),
+            "disabled" | "standard" | "default" | "i" => Ok(Self::Disabled),
             "unifiedaccount" | "unified_account" | "unified" | "u" => Ok(Self::UnifiedAccount),
             "portfoliomargin" | "portfolio_margin" | "portfolio" | "p" => Ok(Self::PortfolioMargin),
             other => bail!(
@@ -165,6 +165,11 @@ mod tests {
             HyperliquidAbstractionMode::from_cli_str("unifiedAccount").unwrap(),
             HyperliquidAbstractionMode::UnifiedAccount
         );
+        assert_eq!(
+            HyperliquidAbstractionMode::from_cli_str("default").unwrap(),
+            HyperliquidAbstractionMode::Disabled
+        );
+        assert!(HyperliquidAbstractionMode::from_cli_str("dexAbstraction").is_err());
         assert!(HyperliquidAbstractionMode::from_cli_str("unknown").is_err());
     }
 }
