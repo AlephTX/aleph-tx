@@ -90,8 +90,10 @@ impl LighterTrading {
         if let Some(trace) = trace.as_deref_mut() {
             trace.set_signed(SystemClock.now_monotonic_ns());
         }
-        self.ensure_can_place(&params, None)
-            .map_err(PlaceOrderPreSendError::PreSubmit)?;
+        if let Err(err) = self.ensure_can_place(&params, None) {
+            lane.release_unconsumed_nonce(nonce);
+            return Err(PlaceOrderPreSendError::PreSubmit(err));
+        }
 
         let identity = SignedOrderIdentity {
             client_order_index,
@@ -101,39 +103,13 @@ impl LighterTrading {
             normalized_size_dec: quantized_float_to_decimal(params.size, self.size_multiplier),
             normalized_price_dec: quantized_float_to_decimal(params.price, self.price_multiplier),
         };
-        on_signed(&identity).map_err(PlaceOrderPreSendError::PreSubmit)?;
-
-        let tracker_side = match params.side {
-            Side::Buy => TrackerSide::Buy,
-            Side::Sell => TrackerSide::Sell,
-        };
-        if let Some(ref tracker) = self.order_tracker {
-            if !tracker.start_tracking_order(
-                client_order_index,
-                tracker_side,
-                params.price,
-                params.size,
-                params.reduce_only,
-            ) {
-                return Err(PlaceOrderPreSendError::PreSubmit(anyhow::anyhow!(
-                    "Tracker refused order reservation"
-                )));
-            }
-            if let Err(err) = self
-                .ensure_can_place_with_pending(&params, None, false)
-                .and_then(|()| {
-                    if params.reduce_only {
-                        Ok(())
-                    } else {
-                        self.ensure_side_exposure_within_cap(params.side)
-                    }
-                })
-            {
-                tracker.mark_failed(client_order_index);
-                return Err(PlaceOrderPreSendError::PreSubmit(err));
-            }
-            tracker.mark_submission_uncertain(client_order_index);
+        if let Err(err) = on_signed(&identity) {
+            lane.release_unconsumed_nonce(nonce);
+            return Err(PlaceOrderPreSendError::PreSubmit(err));
         }
+
+        self.reserve_signed_order_tracker(lane, nonce, &params, None, client_order_index)
+            .map_err(PlaceOrderPreSendError::PreSubmit)?;
 
         tracing::info!(
             api_key_index = lane.api_key_index,
@@ -201,6 +177,51 @@ impl LighterTrading {
         }
         Ok(())
     }
+
+    /// Reserve the order in `order_tracker` and enforce post-reservation limits; releases
+    /// `nonce` on pre-send failure so the lane is never permanently wedged.
+    pub(super) fn reserve_signed_order_tracker(
+        &self,
+        lane: &SigningLane,
+        nonce: i64,
+        params: &OrderParams,
+        verified_position: Option<f64>,
+        client_order_index: i64,
+    ) -> Result<()> {
+        let Some(ref tracker) = self.order_tracker else {
+            return Ok(());
+        };
+        let tracker_side = match params.side {
+            Side::Buy => TrackerSide::Buy,
+            Side::Sell => TrackerSide::Sell,
+        };
+        if !tracker.start_tracking_order(
+            client_order_index,
+            tracker_side,
+            params.price,
+            params.size,
+            params.reduce_only,
+        ) {
+            lane.release_unconsumed_nonce(nonce);
+            anyhow::bail!("Tracker refused order reservation");
+        }
+        if let Err(err) = self
+            .ensure_can_place_with_pending(params, verified_position, false)
+            .and_then(|()| {
+                if params.reduce_only {
+                    Ok(())
+                } else {
+                    self.ensure_side_exposure_within_cap(params.side)
+                }
+            })
+        {
+            tracker.mark_failed(client_order_index);
+            lane.release_unconsumed_nonce(nonce);
+            return Err(err);
+        }
+        tracker.mark_submission_uncertain(client_order_index);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -220,5 +241,205 @@ mod counter_tests {
             client_order_counter_start(Uuid::from_u128(1)),
             client_order_counter_start(Uuid::from_u128(2))
         );
+    }
+}
+
+#[cfg(test)]
+mod pre_send_nonce_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    async fn spawn_mock_lt(
+        on_next_nonce: impl Fn() + Send + Sync + 'static,
+    ) -> (
+        String,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let nonce_calls = Arc::new(AtomicUsize::new(0));
+        let send_calls = Arc::new(AtomicUsize::new(0));
+        let nc = Arc::clone(&nonce_calls);
+        let sc = Arc::clone(&send_calls);
+        let hook = Arc::new(on_next_nonce);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut hdr = String::new();
+                    reader.read_line(&mut hdr).await.unwrap();
+                    if hdr.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = hdr.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    reader.read_exact(&mut body).await.unwrap();
+                }
+                let path = req_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .split('?')
+                    .next()
+                    .unwrap_or("/");
+                let resp = if path == "/api/v1/nextNonce" {
+                    let n = 50 + nc.fetch_add(1, Ordering::AcqRel);
+                    hook();
+                    serde_json::json!({"nonce": n}).to_string()
+                } else if path == "/api/v1/sendTx" {
+                    let s = sc.fetch_add(1, Ordering::AcqRel);
+                    serde_json::json!({"code": 200, "tx_hash": format!("0xok{s}")}).to_string()
+                } else {
+                    panic!("unexpected path: {path}");
+                };
+                let mut stream = reader.into_inner();
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp.len(),
+                            resp
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        (url, nonce_calls, send_calls, task)
+    }
+
+    fn post_only(price: f64, size: f64) -> OrderParams {
+        OrderParams {
+            size,
+            price,
+            side: Side::Buy,
+            order_type: OrderType::PostOnly,
+            reduce_only: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn post_sign_pre_submit_failures_release_nonce_for_subsequent_orders() {
+        let tracker = Arc::new(OrderTracker::new());
+        let trip_band_on_nonce = Arc::new(AtomicBool::new(false));
+        let band_flag = Arc::clone(&trip_band_on_nonce);
+        let trading_slot: Arc<std::sync::Mutex<Option<Arc<LighterTrading>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let slot_srv = Arc::clone(&trading_slot);
+
+        let (url, _, send_calls, srv) = spawn_mock_lt(move || {
+            if band_flag.swap(false, Ordering::AcqRel)
+                && let Some(t) = slot_srv.lock().unwrap().as_ref()
+            {
+                // Tight band makes price=2000.0 fail post-sign ensure_can_place.
+                t.set_reference_price_band(1000.0, 1.0);
+            }
+        })
+        .await;
+
+        let mut inner = LighterTrading::mock_multi_lane_test_client(&url, 10, 7, None, None);
+        inner.set_order_tracker(Arc::clone(&tracker));
+        let trading = Arc::new(inner);
+        *trading_slot.lock().unwrap() = Some(Arc::clone(&trading));
+
+        // 1. Post-sign ensure_can_place failure releases nonce 50.
+        trip_band_on_nonce.store(true, Ordering::Release);
+        let err1 = trading
+            .place_order_with_pre_send_hook(post_only(2000.0, 0.01), |_| Ok(()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err1, PlaceOrderPreSendError::PreSubmit(_)));
+        assert_eq!(trading.maker_lane.lock_watchdog().unwrap().pending_len(), 0);
+        assert_eq!(send_calls.load(Ordering::Acquire), 0);
+
+        trading.set_reference_price_band(2000.0, 5_000.0);
+        let res1 = trading
+            .place_order_with_pre_send_hook(post_only(2001.0, 0.01), |_| Ok(()))
+            .await
+            .unwrap();
+        tracker.mark_failed(res1.client_order_index);
+        assert_eq!(send_calls.load(Ordering::Acquire), 1);
+
+        // 2. on_signed failure releases nonce 51.
+        let err2 = trading
+            .place_order_with_pre_send_hook(post_only(2002.0, 0.01), |_| {
+                anyhow::bail!("journal write failed")
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, PlaceOrderPreSendError::PreSubmit(_)));
+        assert_eq!(trading.maker_lane.lock_watchdog().unwrap().pending_len(), 0);
+        let res2 = trading
+            .place_order_with_pre_send_hook(post_only(2003.0, 0.01), |_| Ok(()))
+            .await
+            .unwrap();
+        tracker.mark_failed(res2.client_order_index);
+        assert_eq!(send_calls.load(Ordering::Acquire), 2);
+
+        // 3. Tracker start_tracking_order refusal releases nonce 52.
+        let dup_tracker = Arc::clone(&tracker);
+        let err3 = trading
+            .place_order_with_pre_send_hook(post_only(2004.0, 0.01), move |id| {
+                assert!(dup_tracker.start_tracking_order(
+                    id.client_order_index,
+                    TrackerSide::Buy,
+                    2004.0,
+                    0.01,
+                    false,
+                ));
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err3, PlaceOrderPreSendError::PreSubmit(_)));
+        assert_eq!(trading.maker_lane.lock_watchdog().unwrap().pending_len(), 0);
+        let res3 = trading
+            .place_order_with_pre_send_hook(post_only(2005.0, 0.01), |_| Ok(()))
+            .await
+            .unwrap();
+        tracker.mark_failed(res3.client_order_index);
+        assert_eq!(send_calls.load(Ordering::Acquire), 3);
+
+        // 4. Side exposure cap failure releases nonce 53 in both pre_send and place_order.
+        trading.set_max_worst_case_position(0.005);
+        let err4 = trading
+            .place_order_with_pre_send_hook(post_only(2006.0, 0.01), |_| Ok(()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err4, PlaceOrderPreSendError::PreSubmit(_)));
+        assert_eq!(trading.maker_lane.lock_watchdog().unwrap().pending_len(), 0);
+
+        assert!(trading.place_order(post_only(2007.0, 0.01)).await.is_err());
+        assert_eq!(trading.maker_lane.lock_watchdog().unwrap().pending_len(), 0);
+
+        trading.set_max_worst_case_position(1.0);
+        trading.place_order(post_only(2008.0, 0.01)).await.unwrap();
+        assert_eq!(send_calls.load(Ordering::Acquire), 4);
+        assert_eq!(
+            trading
+                .maker_lane
+                .lock_watchdog()
+                .unwrap()
+                .released_unconsumed_count(),
+            5
+        );
+
+        srv.abort();
     }
 }

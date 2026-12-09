@@ -905,6 +905,12 @@ impl SigningLane {
         self.lock_watchdog()?.guard_before_sign(nonce, digest)
     }
 
+    pub(super) fn release_unconsumed_nonce(&self, nonce: i64) {
+        let _ = self
+            .lock_watchdog()
+            .map(|mut wd| wd.release_definitively_unconsumed(nonce));
+    }
+
     async fn fetch_nonce(
         &self,
         client: &Client,
@@ -1790,22 +1796,25 @@ impl LighterTrading {
         lane.guard_before_sign(nonce, digest)?;
 
         // Phase 3: Direct FFI call (<100us, no spawn_blocking needed)
-        let signed = lane
-            .signer
-            .sign_create_order(
-                market_id,
-                client_order_index,
-                base_amount,
-                price_int,
-                is_ask,
-                ot,
-                tif,
-                params.reduce_only,
-                0u32,
-                expiry,
-                nonce,
-            )
-            .map_err(|e| anyhow::anyhow!("Sign failed: {}", e))?;
+        let signed = match lane.signer.sign_create_order(
+            market_id,
+            client_order_index,
+            base_amount,
+            price_int,
+            is_ask,
+            ot,
+            tif,
+            params.reduce_only,
+            0u32,
+            expiry,
+            nonce,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                lane.release_unconsumed_nonce(nonce);
+                return Err(anyhow::anyhow!("Sign failed: {}", e));
+            }
+        };
 
         tracing::debug!(
             api_key_index = lane.api_key_index,
@@ -2078,42 +2087,17 @@ impl LighterTrading {
         self.ensure_can_place(&params, verified_position)?;
         let (nonce, tx_type, tx_info, tx_hash, client_order_index) =
             self.sign_order_on_lane(lane, &params).await?;
-        self.ensure_can_place(&params, verified_position)?;
-
-        // Optimistic accounting: register per-order BEFORE API call
-        let tracker_side = match params.side {
-            Side::Buy => TrackerSide::Buy,
-            Side::Sell => TrackerSide::Sell,
-        };
-        if let Some(ref tracker) = self.order_tracker {
-            anyhow::ensure!(
-                tracker.start_tracking_order(
-                    client_order_index,
-                    tracker_side,
-                    params.price,
-                    params.size,
-                    params.reduce_only,
-                ),
-                "Tracker refused order reservation"
-            );
-            // Re-verify reconciliation state and execution-boundary exposure cap
-            // after reserving so concurrent lane failures or strategy bugs cannot
-            // slip excess exposure across the wire boundary.
-            if let Err(err) = self
-                .ensure_can_place_with_pending(&params, verified_position, false)
-                .and_then(|()| {
-                    if params.reduce_only {
-                        Ok(())
-                    } else {
-                        self.ensure_side_exposure_within_cap(params.side)
-                    }
-                })
-            {
-                tracker.mark_failed(client_order_index);
-                return Err(err);
-            }
-            tracker.mark_submission_uncertain(client_order_index);
+        if let Err(err) = self.ensure_can_place(&params, verified_position) {
+            lane.release_unconsumed_nonce(nonce);
+            return Err(err);
         }
+        self.reserve_signed_order_tracker(
+            lane,
+            nonce,
+            &params,
+            verified_position,
+            client_order_index,
+        )?;
 
         tracing::info!(
             api_key_index = lane.api_key_index,
@@ -2598,10 +2582,13 @@ impl LighterTrading {
                 .await?;
             let digest = cancel_order_intent_digest(lane.api_key_index, market_id, order_index);
             lane.guard_before_sign(nonce, digest)?;
-            let signed = lane
-                .signer
-                .sign_cancel_order(market_id, order_index, nonce)
-                .map_err(|e| anyhow::anyhow!("Sign cancel failed: {}", e))?;
+            let signed = match lane.signer.sign_cancel_order(market_id, order_index, nonce) {
+                Ok(s) => s,
+                Err(e) => {
+                    lane.release_unconsumed_nonce(nonce);
+                    return Err(anyhow::anyhow!("Sign cancel failed: {}", e));
+                }
+            };
 
             let mut guard = SubmissionGuard::new(self.order_tracker.as_deref());
             match lane
