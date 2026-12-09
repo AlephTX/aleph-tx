@@ -1,14 +1,14 @@
+import { useMemo } from 'react'
 import type { Service, StatusResp } from '../types'
 import { ago, duration } from '../format'
 import { Badge, type BadgeTone } from './ui'
 import { StopButton } from './StopButton'
 import { useNow } from '../clock'
+import { liveUnitsOf } from '../queries'
 
 const LABELS: Record<string, string> = {
   'aleph-tx-feeder': '行情 Feeder',
   'aleph-tx-monitor': '监控',
-  'aleph-tx-live': '实盘策略',
-  'aleph-tx-arcus-xyz': 'Arcus-XYZ 套利',
 }
 
 function serviceTone(s: Service): BadgeTone {
@@ -40,9 +40,12 @@ export function StatusBar({
   sessionStopped: number | null
 }) {
   const now = useNow()
-  const live = status?.services['aleph-tx-live']
-  const arcusLive = status?.services['aleph-tx-arcus-xyz']
-  const liveActive = live?.ActiveState === 'active' || arcusLive?.ActiveState === 'active'
+  const liveUnits = useMemo(() => liveUnitsOf(status), [status])
+  const labels = useMemo(
+    () => ({ ...LABELS, ...Object.fromEntries(liveUnits.map((u) => [u.unit, u.label])) }),
+    [liveUnits],
+  )
+  const liveActive = liveUnits.some((u) => status?.services[u.unit]?.ActiveState === 'active')
   const stale = updatedAt > 0 && now - updatedAt > 15_000
   const link: { tone: BadgeTone; text: string } = error
     ? { tone: 'bad', text: '连接中断' }
@@ -72,7 +75,7 @@ export function StatusBar({
             Object.entries(status.services).map(([name, s]) => (
               <span key={name} title={`${s.ActiveState}/${s.SubState ?? ''} restarts=${s.NRestarts ?? 0}`}>
                 <Badge tone={serviceTone(s)} dot={s.ActiveState === 'active'}>
-                  {LABELS[name] ?? name} · {s.SubState ?? s.ActiveState}
+                  {labels[name] ?? name} · {s.SubState ?? s.ActiveState}
                 </Badge>
               </span>
             ))}
@@ -89,7 +92,7 @@ export function StatusBar({
             <div className="num">release {status?.release?.id ?? '—'}</div>
             <div>更新 {updatedAt ? ago(updatedAt, now) : '—'}</div>
           </div>
-          {status?.control_enabled && <StopButton liveActive={liveActive} />}
+          {status?.control_enabled && <StopButton liveActive={liveActive} units={liveUnits} />}
         </div>
       </div>
     </header>

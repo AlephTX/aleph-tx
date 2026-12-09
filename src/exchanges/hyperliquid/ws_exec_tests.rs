@@ -1,3 +1,4 @@
+use super::ws_codec::is_rate_limit_message;
 use super::{
     CancelByCloidAction, CancelByCloidWire, ExecutionStatus, HlOrderDispatchError, HyperliquidInfo,
     HyperliquidTrading, HyperliquidWsExecSession, Network, OrderAction, OrderWire, PerpAsset,
@@ -406,6 +407,28 @@ async fn hl_ws_exec_cumulative_request_limit_maps_to_uncertain_rate_limit() {
             );
         }
         other => panic!("expected Uncertain cumulative rate limit, got {other:?}"),
+    }
+}
+
+/// A rate limit is only a leading HTTP `429` or a message opening with a known rate-limit
+/// phrase; a substring `429`/`rate limit` inside a definite refusal must stay definite.
+#[test]
+fn ws_exec_rate_limit_classification_never_trusts_substrings() {
+    for text in [
+        "429 Too Many Requests",
+        "Too many requests",
+        "Too many cumulative requests sent (10000 USDC traded)",
+    ] {
+        assert!(is_rate_limit_message(text), "{text}");
+    }
+    for text in [
+        "asset=110429",
+        "Order has invalid price. px=429.5",
+        "4290 Unknown",
+        "Order rejected: too many requests are pending",
+        "asset=110429 rate limit",
+    ] {
+        assert!(!is_rate_limit_message(text), "{text}");
     }
 }
 

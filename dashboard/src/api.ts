@@ -21,18 +21,42 @@ export class ApiError extends Error {
   }
 }
 
-async function call<T>(route: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(`/api${route}`, { ...init, headers: { Accept: 'application/json', ...init?.headers } })
-  if (resp.ok) return (await resp.json()) as T
-  const text = await resp.text()
-  let message = `HTTP ${resp.status}`
+const REQUEST_TIMEOUT_MS = 10_000
+
+async function call<T>(route: string, init?: RequestInit & { timeoutMs?: number }): Promise<T> {
+  const { timeoutMs = REQUEST_TIMEOUT_MS, signal, ...rest } = init ?? {}
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
+  const forward = () => controller.abort()
+  if (signal?.aborted) controller.abort()
+  else signal?.addEventListener('abort', forward, { once: true })
   try {
-    const body = JSON.parse(text) as { error?: unknown }
-    if (typeof body.error === 'string') message = body.error
-  } catch {
-    if (text) message = `${message}: ${text.slice(0, 200)}`
+    const resp = await fetch(`/api${route}`, {
+      ...rest,
+      signal: controller.signal,
+      headers: { Accept: 'application/json', ...rest.headers },
+    })
+    if (resp.ok) return (await resp.json()) as T
+    const text = await resp.text()
+    let message = `HTTP ${resp.status}`
+    try {
+      const body = JSON.parse(text) as { error?: unknown }
+      if (typeof body.error === 'string') message = body.error
+    } catch {
+      if (text) message = `${message}: ${text.slice(0, 200)}`
+    }
+    throw new ApiError(resp.status, message)
+  } catch (error) {
+    if (timedOut) throw new ApiError(0, `请求超时（${timeoutMs / 1000}s）`)
+    throw error
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', forward)
   }
-  throw new ApiError(resp.status, message)
 }
 
 const qs = (params: Record<string, string | number | undefined>) => {
@@ -59,6 +83,6 @@ export const api = {
     call<PnLResp>(withQuery('/pnl', { bucket, since, session })),
   sessions: (limit = 50) => call<{ sessions: Session[] }>(withQuery('/sessions', { limit })),
   logs: (unit: string, lines = 200) => call<{ logs: LogLine[] }>(withQuery('/logs', { unit, lines })),
-  stopLive: (token: string) =>
-    call<StopResp>('/live/stop', { method: 'POST', headers: { 'X-Aleph-Control': token } }),
+  stopLive: (token: string, signal?: AbortSignal) =>
+    call<StopResp>('/live/stop', { method: 'POST', headers: { 'X-Aleph-Control': token }, signal }),
 }

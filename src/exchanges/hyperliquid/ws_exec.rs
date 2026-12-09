@@ -8,7 +8,9 @@
 
 use super::client::{HyperliquidTrading, PreparedWsOp};
 use super::model::{CancelByCloidAction, ExecutionStatus, Network, OrderAction, SubmissionError};
-use super::ws_codec::{HyperliquidWsCodec, HyperliquidWsOp, hyperliquid_ws_url};
+use super::ws_codec::{
+    HyperliquidWsCodec, HyperliquidWsOp, hyperliquid_ws_url, is_rate_limit_message,
+};
 use crate::transport::{
     PriorityLane,
     ws_exec::{
@@ -359,13 +361,6 @@ impl HyperliquidWsExecSession {
     }
 }
 
-fn is_rate_limit_text(msg: &str) -> bool {
-    let low = msg.to_ascii_lowercase();
-    low.contains("429")
-        || (low.contains("too many") && low.contains("requests"))
-        || low.contains("rate limit")
-}
-
 fn classify_ws_post_outcome(
     outcome: PostOutcome,
     payload_json: Option<&str>,
@@ -385,7 +380,9 @@ fn classify_ws_post_outcome(
                 match trading.parse_execution_response_with_expiry(body, response_type, expected) {
                     Ok(statuses) => Ok(statuses),
                     Err(err) => match err.downcast_ref::<SubmissionError>() {
-                        Some(SubmissionError::Rejected(reason)) if !is_rate_limit_text(reason) => {
+                        Some(SubmissionError::Rejected(reason))
+                            if !is_rate_limit_message(reason) =>
+                        {
                             Err(HlWsSubmitError::DefiniteReject(err))
                         }
                         Some(SubmissionError::Rejected(_)) => {
@@ -396,7 +393,7 @@ fn classify_ws_post_outcome(
                 }
             } else {
                 match outcome {
-                    PostOutcome::Rejected { message, .. } if !is_rate_limit_text(&message) => {
+                    PostOutcome::Rejected { message, .. } if !is_rate_limit_message(&message) => {
                         Err(HlWsSubmitError::DefiniteReject(anyhow::anyhow!(message)))
                     }
                     PostOutcome::Rejected { message, .. } => Err(HlWsSubmitError::Uncertain(
@@ -470,7 +467,7 @@ pub async fn submit_hl_orders_ws_or_rest<C: Clock>(
                     );
                 }
                 Err(HlWsSubmitError::DefiniteReject(err)) => {
-                    if is_rate_limit_text(&format!("{err:#}")) {
+                    if is_rate_limit_message(&format!("{err:#}")) {
                         return Err(HlOrderDispatchError::Uncertain {
                             err,
                             expires_after_ms: Some(ws_expires_after_ms),
@@ -502,7 +499,7 @@ pub async fn submit_hl_orders_ws_or_rest<C: Clock>(
         t.set_wire_sent(ns);
     }
     let statuses = prepared.send().await.map_err(|err| {
-        let err = if is_rate_limit_text(&format!("{err:#}")) {
+        let err = if is_rate_limit_message(&format!("{err:#}")) {
             err.context("rate limit")
         } else {
             err

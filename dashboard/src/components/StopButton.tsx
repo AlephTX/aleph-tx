@@ -1,18 +1,21 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useRef, useState } from 'react'
-import { api, ApiError } from '../api'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { api } from '../api'
+import { useStopConfirmation } from '../queries'
+import type { LiveUnit } from '../types'
 
 const TOKEN_KEY = 'aleph-control-token'
 const CONFIRM_WORD = 'STOP'
 
 /**
- * Emergency stop for active live strategy units (`aleph-tx-live` / `aleph-tx-arcus-xyz`).
- * Requires typing a confirmation word and the control token. The token is kept
- * in sessionStorage only for this tab.
+ * Emergency stop for every live strategy unit the server reports in `live_units`.
+ * Requires typing a confirmation word and the control token. The token stays in
+ * sessionStorage only until one request has carried it.
  */
-export function StopButton({ liveActive }: { liveActive: boolean }) {
+export function StopButton({ liveActive, units }: { liveActive: boolean; units: LiveUnit[] }) {
   const [open, setOpen] = useState(false)
   const dialog = useRef<HTMLDialogElement>(null)
+  const unitNames = useMemo(() => units.map((u) => u.unit).join(' / '), [units])
 
   useEffect(() => {
     const el = dialog.current
@@ -28,43 +31,88 @@ export function StopButton({ liveActive }: { liveActive: boolean }) {
         disabled={!liveActive}
         onClick={() => setOpen(true)}
         className="rounded-md bg-down px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:bg-down/85 disabled:cursor-not-allowed disabled:bg-panel-2 disabled:text-muted"
-        title={liveActive ? '停止运行中的实盘策略 (aleph-tx-live / aleph-tx-arcus-xyz)' : '实盘策略未运行'}
+        title={liveActive ? `停止运行中的实盘策略 (${unitNames})` : '实盘策略未运行'}
       >
         ■ 紧急停止
       </button>
       <dialog
         ref={dialog}
         onClose={() => setOpen(false)}
+        aria-labelledby="stop-dialog-title"
+        aria-describedby="stop-dialog-desc"
         className="m-auto w-[min(28rem,92vw)] rounded-lg border border-down/40 bg-panel p-0 text-text backdrop:bg-black/70"
       >
-        {open && <StopForm onDone={() => setOpen(false)} />}
+        {open && <StopForm units={units} onDone={() => setOpen(false)} />}
       </dialog>
     </>
   )
 }
 
-function StopForm({ onDone }: { onDone: () => void }) {
+function UnitNames({ units }: { units: LiveUnit[] }) {
+  return (
+    <>
+      {units.map((u, i) => (
+        <span key={u.unit}>
+          {i > 0 && ' / '}
+          <code className="num text-text">{u.unit}</code>
+        </span>
+      ))}
+    </>
+  )
+}
+
+function StopForm({ units, onDone }: { units: LiveUnit[]; onDone: () => void }) {
   const qc = useQueryClient()
   const [token, setToken] = useState(() => sessionStorage.getItem(TOKEN_KEY) ?? '')
   const [confirm, setConfirm] = useState('')
+  const inFlight = useRef<AbortController | null>(null)
   const stop = useMutation({
-    mutationFn: () => api.stopLive(token.trim()),
+    mutationFn: () => {
+      inFlight.current?.abort()
+      const controller = new AbortController()
+      inFlight.current = controller
+      return api.stopLive(token.trim(), controller.signal)
+    },
     onSuccess: () => {
-      sessionStorage.setItem(TOKEN_KEY, token.trim())
       void qc.invalidateQueries({ queryKey: ['status'] })
     },
-    onError: (error) => {
-      if (error instanceof ApiError && error.status === 403) sessionStorage.removeItem(TOKEN_KEY)
+    onSettled: () => {
+      // One-shot token: never keep it after a request has carried it.
+      sessionStorage.removeItem(TOKEN_KEY)
+      setToken('')
     },
   })
   const ready = confirm === CONFIRM_WORD && token.trim().length > 0 && !stop.isPending
+  const confirmation = useStopConfirmation(units, stop.isSuccess)
+  const unitArgs = useMemo(() => units.map((u) => u.unit).join(' '), [units])
+
+  useEffect(
+    () => () => {
+      inFlight.current?.abort()
+    },
+    [],
+  )
 
   if (stop.isSuccess) {
+    const data = confirmation.data
+    const active = data ? units.filter((u) => data.services[u.unit]?.ActiveState === 'active') : undefined
     return (
       <div className="space-y-4 p-5">
-        <h3 className="text-base font-semibold text-up">停止指令已发送</h3>
-        <p className="text-sm text-muted">
-          systemd 正在停止运行中的实盘策略（<code className="num text-text">aleph-tx-live</code> / <code className="num text-text">aleph-tx-arcus-xyz</code>），策略会执行优雅退出（撤单 + 对冲收尾）。请在服务状态和日志中确认。
+        <h3 id="stop-dialog-title" className="text-base font-semibold text-up">
+          停止指令已发送
+        </h3>
+        <p id="stop-dialog-desc" className="text-sm text-muted">
+          systemd 正在停止运行中的实盘策略（<UnitNames units={units} />
+          ），策略会执行优雅退出（撤单 + 对冲收尾）。请在服务状态和日志中确认。
+        </p>
+        <p role="status" className="text-sm text-muted">
+          {confirmation.isError
+            ? `状态确认失败：${confirmation.error.message}`
+            : !active
+              ? '正在确认服务状态…'
+              : active.length > 0
+                ? `仍在停止中：${active.map((u) => u.unit).join(' / ')}`
+                : '全部单元已停止。'}
         </p>
         <div className="flex justify-end">
           <button type="button" onClick={onDone} className="rounded-md bg-panel-2 px-3 py-1.5 text-sm hover:bg-line">
@@ -85,9 +133,12 @@ function StopForm({ onDone }: { onDone: () => void }) {
       }}
     >
       <div>
-        <h3 className="text-base font-semibold text-down">紧急停止实盘策略</h3>
-        <p className="mt-1 text-sm text-muted">
-          将执行 <code className="num text-text">systemctl stop aleph-tx-live aleph-tx-arcus-xyz</code>。服务停止后不会自动重启，需在 VM 上手动启动。
+        <h3 id="stop-dialog-title" className="text-base font-semibold text-down">
+          紧急停止实盘策略
+        </h3>
+        <p id="stop-dialog-desc" className="mt-1 text-sm text-muted">
+          将执行 <code className="num text-text">systemctl stop --no-block {unitArgs}</code>
+          。服务停止后不会自动重启，需在 VM 上手动启动。
         </p>
       </div>
       <label className="block space-y-1">

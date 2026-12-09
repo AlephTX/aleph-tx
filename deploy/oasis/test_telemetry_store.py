@@ -120,6 +120,37 @@ class StoreTest(unittest.TestCase):
         series = self.store.pnl_series("1m")["pnl"]
         self.assertEqual([row["cumulative"] for row in series], [0.0, 1.0, 1.0, 3.0])
 
+    def test_pnl_series_nulls_pnl_when_the_arcus_primary_ledger_is_missing(self):
+        self.write({"type": "session", "ts_ms": 1000, "exchange": "arcus_xyz_basis"},
+                   fill(10_000, "buy", 100.0, 1.0, 0.0, 1),
+                   fill(70_000, "sell", 101.0, 1.0, 0.0, 2),
+                   {"type": "snapshot", "ts_ms": 75_000, "equity": 1001.0, "session_start_equity": 1000.0})
+        self.store.ingest()
+        window = self.store.summary(now_ms=200_000, session_id="s1")["windows"]["all"]
+        self.assertIsNone(window["net_pnl"])
+        # The series must agree with the window, scoped and unscoped alike.
+        for series in (self.store.pnl_series("1m", session_id="s1"), self.store.pnl_series("1m")):
+            self.assertEqual([row["net"] for row in series["pnl"]], [None, None])
+            self.assertEqual([row["cumulative"] for row in series["pnl"]], [None, None])
+            # Volume, fills and equity are not PnL and stay reported.
+            self.assertEqual([row["fills"] for row in series["pnl"]], [1, 1])
+            self.assertEqual([row["volume"] for row in series["pnl"]], [100.0, 101.0])
+            self.assertEqual([row["equity"] for row in series["equity"]], [1001.0])
+
+    def test_pnl_series_keeps_pnl_for_a_scoped_session_without_an_arcus_gap(self):
+        (self.dir / "s2.jsonl").write_text("".join(json.dumps(r) + "\n" for r in (
+            {"type": "session", "ts_ms": 500, "exchange": "arcus_xyz_basis"},
+            fill(5_000, "buy", 50.0, 1.0, 0.0, 9))))
+        self.write({"type": "session", "ts_ms": 1000, "exchange": "lighter"},
+                   fill(10_000, "buy", 100.0, 1.0, 0.0, 1),
+                   fill(70_000, "sell", 101.0, 1.0, 0.0, 2))
+        self.store.ingest()
+        scoped = self.store.pnl_series("1m", session_id="s1")["pnl"]
+        self.assertEqual([row["net"] for row in scoped], [0.0, 1.0])
+        self.assertEqual([row["cumulative"] for row in scoped], [0.0, 1.0])
+        # Unscoped, the window spans the Arcus session, so its PnL is unknown.
+        self.assertEqual([row["cumulative"] for row in self.store.pnl_series("1m")["pnl"]], [None, None])
+
     def test_replaced_file_does_not_reapply_fills_or_event_counters(self):
         self.write({"type": "session", "ts_ms": 1},
                    fill(2, "buy", 100.0, 1.0, 0.1, 0),

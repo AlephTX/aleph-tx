@@ -500,6 +500,20 @@ class TelemetryStore:
                               (session_id,)).fetchone()
         return dict(row) if row else None
 
+    def _primary_ledger_missing(self, since_ms, session_id=None):
+        """Whether an Arcus session in this window has no primary fill ledger.
+
+        The window can span multiple sessions. A missing primary ledger
+        invalidates the PnL aggregate even when other sessions have fills, so
+        every window-shaped PnL report must apply this same test. Callers build
+        their own WHERE and parameters; this builds its own.
+        """
+        return self.db.execute(
+            "SELECT 1 FROM sessions WHERE exchange='arcus_xyz_basis' AND last_ms>=?"
+            + (" AND session_id=?" if session_id is not None else "") + " LIMIT 1",
+            (since_ms,) if session_id is None else (since_ms, session_id),
+        ).fetchone() is not None
+
     def _window(self, since_ms, session_id=None):
         where = "ts_ms>=?" if session_id is None else "ts_ms>=? AND session_id=?"
         args = (since_ms,) if session_id is None else (since_ms, session_id)
@@ -517,12 +531,7 @@ class TelemetryStore:
         closes = result["winning"] + result["losing"]
         result["win_rate"] = result["winning"] / closes if closes else None
         result["net_bps"] = result["net_pnl"] / result["volume"] * 1e4 if result["volume"] > 0 else None
-        # This window can span multiple sessions. A missing primary ledger
-        # invalidates the PnL aggregate even when other sessions have fills.
-        if self.db.execute(
-            "SELECT 1 FROM sessions WHERE exchange='arcus_xyz_basis' AND last_ms>=?"
-            + (" AND session_id=?" if session_id is not None else "") + " LIMIT 1", args
-        ).fetchone():
+        if self._primary_ledger_missing(since_ms, session_id):
             result.update(realized=None, fees=None, net_pnl=None, net_bps=None, win_rate=None)
         return result
 
@@ -763,6 +772,11 @@ class TelemetryStore:
         for row in rows:
             cumulative += row["net"]
             row["cumulative"] = cumulative
+        # Same criterion as `_window`: without the primary ledger the PnL
+        # aggregate is unknown, while volume and fill counts stay reported.
+        if self._primary_ledger_missing(since_ms, session_id):
+            for row in rows:
+                row.update(net=None, cumulative=None)
         equity = self._rows(
             # SQLite returns bare columns from the row holding max(ts_ms).
             f"SELECT (ts_ms/?)*? AS t, max(ts_ms) AS last_ts, equity, exchange_position AS position,"

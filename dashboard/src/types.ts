@@ -41,6 +41,11 @@ export interface DiskStatus {
   used_pct: number
 }
 
+export interface LiveUnit {
+  unit: string
+  label: string
+}
+
 export interface StatusResp {
   host: string
   checked_at: string
@@ -51,6 +56,8 @@ export interface StatusResp {
   disk?: DiskStatus | null
   control_enabled: boolean
   alerts?: Alert[]
+  /** Units the emergency stop covers; absent on servers older than the live_units contract. */
+  live_units?: LiveUnit[]
 }
 
 export interface Alert {

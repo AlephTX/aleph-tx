@@ -7,7 +7,7 @@ use aleph_tx::account_stats_reader::AccountStatsReader;
 use aleph_tx::config::InventoryNeutralMMConfig;
 use aleph_tx::exchange::{Exchange, ShadowExchange};
 use aleph_tx::exchanges::hyperliquid::Network;
-use aleph_tx::lighter_trading::{LighterCredentials, LighterDomain, LighterTrading};
+use aleph_tx::lighter_trading::{LighterDomain, LighterTrading};
 use aleph_tx::order_tracker::OrderTracker;
 use aleph_tx::shm_depth_reader::ShmDepthReader;
 use aleph_tx::shm_event_reader::ShmEventReaderV2;
@@ -217,7 +217,6 @@ async fn main() -> Result<()> {
             };
             session::launch(profile, network, Path::new(dotenv), Path::new(feeder)).await
         }
-        [] => run_existing_feeder().await,
         _ => bail!(
             "Usage: lighter_inventory_mm --check CONFIG [CONFIG2 ...] | --shadow CONFIG | (--live | --testnet) CONFIG DOTENV FEEDER"
         ),
@@ -392,55 +391,6 @@ async fn run_shadow_feeder(config_path: &Path) -> Result<()> {
     let stats = shadow.stats();
     tracing::info!(?stats, "Shadow runner finished cleanly");
     res
-}
-
-// Keep the established standalone entry for an externally managed feeder.
-async fn run_existing_feeder() -> Result<()> {
-    session::require_platform()?;
-    let profile = session::Profile::load(Path::new("config.toml"))?;
-    anyhow::ensure!(
-        !profile.has_hedge(),
-        "Use make trade MODE=live for the inventory hedge"
-    );
-    let credentials = LighterCredentials::from_env(|key| std::env::var(key).ok())?;
-    let domain = credentials.domain()?;
-    let network = domain.network();
-    anyhow::ensure!(
-        profile.domain == domain,
-        "Lighter feeder and signer must use the same domain"
-    );
-    profile.verify_account_binding(credentials.account_index())?;
-    let symbol = profile.symbol;
-    let config = profile.strategy;
-    let _lock = session::lock_account(&credentials, domain)?;
-    anyhow::ensure!(
-        !Path::new("pids/aleph-trade.active.jsonl").try_exists()?,
-        "Previous supervised trading session still requires reconciliation"
-    );
-    let mut sigint = signal(SignalKind::interrupt())?;
-    let mut sigterm = signal(SignalKind::terminate())?;
-    let (stop, shutdown) = watch::channel(false);
-    tokio::spawn(async move {
-        tokio::select! { _ = sigint.recv() => {}, _ = sigterm.recv() => {} }
-        let _ = stop.send(true);
-    });
-    let account = credentials.account_index();
-    let trading = LighterTrading::with_credentials(config.market_id, credentials).await?;
-    trading.validate_symbol(&symbol)?;
-    trading.validate_precision(config.tick_size, config.step_size)?;
-    trading.set_max_worst_case_position(config.max_position * config.max_portfolio_scale.max(1.0));
-    let telemetry = TelemetrySink::from_env(&SessionInfo {
-        session_id: uuid::Uuid::new_v4().to_string(),
-        network: format!("{network:?}"),
-        exchange: domain.telemetry_exchange().into(),
-        symbol: symbol.clone(),
-        market_id: config.market_id as u64,
-        account,
-        hedge_account: None,
-    });
-    let (mut strategy, _) =
-        connect_strategy(config, trading, domain, &shm_dir(), telemetry).await?;
-    strategy.run(Some(shutdown)).await
 }
 
 #[cfg(test)]

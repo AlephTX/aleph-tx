@@ -9,7 +9,7 @@
     "src/capture/feeds.rs": 837,
     "src/capture/tests.rs": 977,
     "src/capture.rs": 1269,
-    "src/config.rs": 2005,
+    "src/config.rs": 2033,
     "src/exchanges/arcus/private_ws.rs": 3695,
     "src/exchanges/arcus/rest.rs": 1259,
     "src/exchanges/arcus/ws_codec.rs": 1532,

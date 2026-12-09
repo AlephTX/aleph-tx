@@ -689,7 +689,7 @@ fn is_definite_refusal(status: u16) -> bool {
 }
 
 /// Parse the leading 3-digit HTTP status of an error string such as `"429 Too Many Requests"`.
-fn leading_http_status(message: &str) -> Option<u16> {
+pub(crate) fn leading_http_status(message: &str) -> Option<u16> {
     let bytes = message.trim_start().as_bytes();
     let digits = bytes.get(..3)?;
     if !digits.iter().all(u8::is_ascii_digit) || bytes.get(3).is_some_and(u8::is_ascii_digit) {
@@ -897,7 +897,7 @@ const HL_RATE_LIMIT_PREFIXES: [&str; 2] = ["too many requests", "too many cumula
 /// A rate limit is recognised only by a leading HTTP `429` status or a message that opens
 /// with one of [`HL_RATE_LIMIT_PREFIXES`]. Substrings are never trusted: an order refusal
 /// naming `asset=110429` or a price `429.5` is not a rate limit.
-fn is_rate_limit_message(msg: &str) -> bool {
+pub(crate) fn is_rate_limit_message(msg: &str) -> bool {
     if leading_http_status(msg) == Some(429) {
         return true;
     }

@@ -208,7 +208,7 @@ export default function App() {
               </div>
               <div className="grid grid-cols-1 gap-3 xl:grid-cols-3">
                 <div className="xl:col-span-2">
-                  <PnlChart sessionId={selectedSessionId} />
+                  <PnlChart sessionId={selectedSessionId} exchange={session?.exchange} />
                 </div>
                 <Performance summary={summary.data} />
               </div>

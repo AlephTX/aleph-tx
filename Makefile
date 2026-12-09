@@ -61,7 +61,10 @@ benchmark:
 	cargo test --locked --release --lib benchmark_ -- --ignored --nocapture
 	cd feeder && go test -run '^$$' -bench . -benchmem ./shm ./exchanges
 
-test: test-rust test-go test-research
+test: test-rust test-doc test-go test-research
+
+test-doc:
+	cargo test --workspace --locked --features research-replay --doc
 
 test-rust:
 	cargo test --workspace --locked --features research-replay --lib --bins --tests

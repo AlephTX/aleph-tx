@@ -21,10 +21,10 @@ use crate::runtime::app_harness::{
 };
 use crate::runtime::live_dispatch::default_live_exposure_ledger;
 use crate::runtime::live_gateway::LiveVenueGateway;
-use crate::strategy::basis_core::BasisMarketContext;
+use crate::strategy::basis_core::{BasisMarketContext, NormalizedLegBook};
 use crate::strategy::sequential_basis::{
-    SequentialAction, SequentialBasisEngine, SequentialBooksInput, SequentialLeg,
-    SequentialLegTerminalInput,
+    EntropyLighterConfig, SequentialAction, SequentialBasisEngine, SequentialBooksInput,
+    SequentialLeg, SequentialLegTerminalInput,
 };
 use aleph_domain::{Clock, SystemClock, VenueId};
 use aleph_exec::ExecutionIntentKind;
@@ -33,7 +33,7 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -526,61 +526,56 @@ pub async fn run_canary_live(
                             exec_ctx.engine.on_leg1_terminal(leg1_term)?
                         };
 
-                        if let SequentialAction::DispatchLeg2 {
-                            leg: leg2,
-                            client_id: cid2,
-                            is_buy: buy2,
-                            qty: qty2,
-                            limit_price: px2,
-                            reduce_only: ro2,
-                            ..
-                        } = next_act
-                        {
-                            let req2 = LiveLegOrder {
+                        match next_act {
+                            SequentialAction::DispatchLeg2 {
                                 leg: leg2,
-                                client_id: &cid2,
+                                client_id: cid2,
                                 is_buy: buy2,
                                 qty: qty2,
                                 limit_price: px2,
                                 reduce_only: ro2,
-                                intent_kind: if ro2 {
-                                    ExecutionIntentKind::ReduceOnlyExit
-                                } else {
-                                    ExecutionIntentKind::EmergencyHedge
-                                },
-                                time_in_force: aleph_exec::OmsTimeInForce::Ioc,
-                                now_ms: clock.now_unix_ms(),
-                            };
-                            let (f2, p2, oid2, st2) =
-                                execute_live_leg(&mut exec_ctx, &req2).await?;
-                            let leg2_done_ms = clock.now_unix_ms();
-                            let (post2_e_book, post2_l_book) = settle_markout_post_fill(
-                                &mut markout_tracker,
-                                &mut shm_feed,
-                                exec_ctx.handles,
-                                &cfg,
-                                clock,
-                                markout_path.as_ref(),
-                                &req2,
-                                leg2_done_ms,
-                                f2,
-                                p2,
-                                (post_e_book, post_l_book),
-                            )
-                            .await;
-                            let leg2_fee_px = if p2 > Decimal::ZERO {
-                                p2
-                            } else {
-                                req2.limit_price
-                            };
-                            let leg2_fee_usd =
-                                estimate_leg_fee_usd(&cfg, leg2, ro2, req2.time_in_force, f2, leg2_fee_px);
-                            let leg2_mono_ns =
-                                clock.now_monotonic_ns().0.saturating_sub(started_mono_ns);
-                            let mut follow_act =
-                                exec_ctx
-                                    .engine
-                                    .on_leg2_terminal(SequentialLegTerminalInput {
+                                ..
+                            } => {
+                                let req2 = LiveLegOrder {
+                                    leg: leg2,
+                                    client_id: &cid2,
+                                    is_buy: buy2,
+                                    qty: qty2,
+                                    limit_price: px2,
+                                    reduce_only: ro2,
+                                    intent_kind: if ro2 {
+                                        ExecutionIntentKind::ReduceOnlyExit
+                                    } else {
+                                        ExecutionIntentKind::EmergencyHedge
+                                    },
+                                    time_in_force: aleph_exec::OmsTimeInForce::Ioc,
+                                    now_ms: clock.now_unix_ms(),
+                                };
+                                let (f2, p2, oid2, st2) =
+                                    execute_live_leg(&mut exec_ctx, &req2).await?;
+                                let leg2_done_ms = clock.now_unix_ms();
+                                let (post2_e_book, post2_l_book) = settle_markout_post_fill(
+                                    &mut markout_tracker,
+                                    &mut shm_feed,
+                                    exec_ctx.handles,
+                                    &cfg,
+                                    clock,
+                                    markout_path.as_ref(),
+                                    &req2,
+                                    leg2_done_ms,
+                                    f2,
+                                    p2,
+                                    (post_e_book, post_l_book),
+                                )
+                                .await;
+                                let leg2_fee_px = if p2 > Decimal::ZERO { p2 } else { px2 };
+                                let leg2_fee_usd = estimate_leg_fee_usd(
+                                    &cfg, leg2, ro2, req2.time_in_force, f2, leg2_fee_px,
+                                );
+                                let leg2_mono_ns =
+                                    clock.now_monotonic_ns().0.saturating_sub(started_mono_ns);
+                                let follow_act = exec_ctx.engine.on_leg2_terminal(
+                                    SequentialLegTerminalInput {
                                         now_ms: leg2_done_ms,
                                         mono_ns: leg2_mono_ns,
                                         client_id: &cid2,
@@ -592,80 +587,45 @@ pub async fn run_canary_live(
                                         entropy_book: &post2_e_book,
                                         lighter_book: &post2_l_book,
                                         daily_loss: &daily_loss,
-                                    })?;
-                            let mut cur_e_book = post2_e_book;
-                            let mut cur_l_book = post2_l_book;
-                            for _ in 0..=cfg.orphan_unwind.max_retries + 1 {
-                                let SequentialAction::DispatchOrphanUnwind {
-                                    leg: uw_leg,
-                                    client_id: uw_cid,
-                                    is_buy: uw_buy,
-                                    qty: uw_qty,
-                                    limit_price: uw_px,
-                                    time_in_force: uw_tif,
-                                    reduce_only: uw_ro,
-                                    ..
-                                } = follow_act
-                                else {
-                                    break;
-                                };
-                                let uw_req = LiveLegOrder {
-                                    leg: uw_leg,
-                                    client_id: &uw_cid,
-                                    is_buy: uw_buy,
-                                    qty: uw_qty,
-                                    limit_price: uw_px,
-                                    reduce_only: uw_ro,
-                                    intent_kind: if uw_ro {
-                                        ExecutionIntentKind::ReduceOnlyExit
-                                    } else {
-                                        ExecutionIntentKind::EmergencyHedge
-                                    },
-                                    time_in_force: uw_tif,
-                                    now_ms: clock.now_unix_ms(),
-                                };
-                                let (uw_filled, uw_avg_px, uw_oid, uw_status) =
-                                    execute_live_leg(&mut exec_ctx, &uw_req).await?;
-                                let uw_done_ms = clock.now_unix_ms();
-                                (cur_e_book, cur_l_book) = settle_markout_post_fill(
-                                    &mut markout_tracker,
-                                    &mut shm_feed,
-                                    exec_ctx.handles,
-                                    &cfg,
-                                    clock,
-                                    markout_path.as_ref(),
-                                    &uw_req,
-                                    uw_done_ms,
-                                    uw_filled,
-                                    uw_avg_px,
-                                    (cur_e_book, cur_l_book),
-                                )
-                                .await;
-                                let uw_fee_px = if uw_avg_px > Decimal::ZERO {
-                                    uw_avg_px
-                                } else {
-                                    uw_req.limit_price
-                                };
-                                let uw_fee = estimate_leg_fee_usd(
-                                    &cfg, uw_leg, uw_ro, uw_tif, uw_filled, uw_fee_px,
-                                );
-                                let uw_mono_ns =
-                                    clock.now_monotonic_ns().0.saturating_sub(started_mono_ns);
-                                follow_act = exec_ctx.engine.on_orphan_unwind_terminal(
-                                    SequentialLegTerminalInput {
-                                        now_ms: uw_done_ms,
-                                        mono_ns: uw_mono_ns,
-                                        client_id: &uw_cid,
-                                        venue_order_id: uw_oid.as_deref(),
-                                        filled_qty: uw_filled,
-                                        avg_fill_px: uw_avg_px,
-                                        fee_usd: uw_fee,
-                                        status_label: &uw_status,
-                                        entropy_book: &cur_e_book,
-                                        lighter_book: &cur_l_book,
-                                        daily_loss: &daily_loss,
                                     },
                                 )?;
+                                drive_live_orphan_unwind(
+                                    &mut exec_ctx,
+                                    &cfg,
+                                    &daily_loss,
+                                    &mut shm_feed,
+                                    &mut markout_tracker,
+                                    markout_path.as_ref(),
+                                    follow_act,
+                                    (post2_e_book, post2_l_book),
+                                )
+                                .await?;
+                            }
+                            orphan @ SequentialAction::DispatchOrphanUnwind { .. } => {
+                                drive_live_orphan_unwind(
+                                    &mut exec_ctx,
+                                    &cfg,
+                                    &daily_loss,
+                                    &mut shm_feed,
+                                    &mut markout_tracker,
+                                    markout_path.as_ref(),
+                                    orphan,
+                                    (post_e_book, post_l_book),
+                                )
+                                .await?;
+                            }
+                            SequentialAction::HaltAndFlatten { reason, .. } => {
+                                bail!("HaltAndFlatten triggered ({reason})");
+                            }
+                            SequentialAction::EmergencyReduceLeg { .. } => {
+                                bail!("unexpected EmergencyReduceLeg after leg1 terminal");
+                            }
+                            SequentialAction::Hold { reason } => {
+                                tracing::debug!(reason, "leg1 terminal hold; no follow-up");
+                            }
+                            SequentialAction::DispatchLeg1 { .. } => {
+                                tracing::warn!("unexpected DispatchLeg1 after leg1 terminal");
+                                bail!("unexpected DispatchLeg1 after leg1 terminal");
                             }
                         }
                         sync_portfolio_ledger(
@@ -676,71 +636,18 @@ pub async fn run_canary_live(
                         );
                     }
                 }
-                SequentialAction::DispatchOrphanUnwind {
-                    leg,
-                    client_id,
-                    is_buy,
-                    qty,
-                    limit_price,
-                    time_in_force,
-                    reduce_only,
-                    ..
-                } => {
-                    let uw_req = LiveLegOrder {
-                        leg,
-                        client_id: &client_id,
-                        is_buy,
-                        qty,
-                        limit_price,
-                        reduce_only,
-                        intent_kind: if reduce_only {
-                            ExecutionIntentKind::ReduceOnlyExit
-                        } else {
-                            ExecutionIntentKind::EmergencyHedge
-                        },
-                        time_in_force,
-                        now_ms: eval_now_ms,
-                    };
-                    let (uw_filled, uw_avg_px, uw_oid, uw_status) =
-                        execute_live_leg(&mut exec_ctx, &uw_req).await?;
-                    let uw_done_ms = clock.now_unix_ms();
-                    let (post_e_book, post_l_book) = settle_markout_post_fill(
-                        &mut markout_tracker,
-                        &mut shm_feed,
-                        exec_ctx.handles,
+                orphan @ SequentialAction::DispatchOrphanUnwind { .. } => {
+                    drive_live_orphan_unwind(
+                        &mut exec_ctx,
                         &cfg,
-                        clock,
+                        &daily_loss,
+                        &mut shm_feed,
+                        &mut markout_tracker,
                         markout_path.as_ref(),
-                        &uw_req,
-                        uw_done_ms,
-                        uw_filled,
-                        uw_avg_px,
+                        orphan,
                         (e_book, l_book),
                     )
-                    .await;
-                    let uw_fee_px = if uw_avg_px > Decimal::ZERO {
-                        uw_avg_px
-                    } else {
-                        uw_req.limit_price
-                    };
-                    let uw_fee = estimate_leg_fee_usd(&cfg, leg, reduce_only, time_in_force, uw_filled, uw_fee_px);
-                    let uw_mono_ns = clock.now_monotonic_ns().0.saturating_sub(started_mono_ns);
-                    let _ =
-                        exec_ctx
-                            .engine
-                            .on_orphan_unwind_terminal(SequentialLegTerminalInput {
-                                now_ms: uw_done_ms,
-                                mono_ns: uw_mono_ns,
-                                client_id: &client_id,
-                                venue_order_id: uw_oid.as_deref(),
-                                filled_qty: uw_filled,
-                                avg_fill_px: uw_avg_px,
-                                fee_usd: uw_fee,
-                                status_label: &uw_status,
-                                entropy_book: &post_e_book,
-                                lighter_book: &post_l_book,
-                                daily_loss: &daily_loss,
-                            })?;
+                    .await?;
                 }
                 SequentialAction::DispatchLeg2 { .. } => {}
             }
@@ -790,4 +697,98 @@ pub async fn run_canary_live(
     .await;
     gateway.shutdown().await;
     final_res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_live_orphan_unwind(
+    ctx: &mut LiveExecCtx<'_>,
+    cfg: &EntropyLighterConfig,
+    daily_loss: &DailyLossGuard,
+    shm_feed: &mut Option<ShmBookFeed>,
+    markout_tracker: &mut PostFillMarkoutTracker,
+    markout_path: Option<&PathBuf>,
+    mut action: SequentialAction,
+    mut books: (NormalizedLegBook, NormalizedLegBook),
+) -> Result<()> {
+    for _ in 0..=cfg.orphan_unwind.max_retries + 1 {
+        let SequentialAction::DispatchOrphanUnwind {
+            leg,
+            client_id,
+            is_buy,
+            qty,
+            limit_price: px,
+            time_in_force,
+            reduce_only,
+            ..
+        } = action
+        else {
+            break;
+        };
+        let req = LiveLegOrder {
+            leg,
+            client_id: &client_id,
+            is_buy,
+            qty,
+            limit_price: px,
+            reduce_only,
+            intent_kind: if reduce_only {
+                ExecutionIntentKind::ReduceOnlyExit
+            } else {
+                ExecutionIntentKind::EmergencyHedge
+            },
+            time_in_force,
+            now_ms: ctx.clock.now_unix_ms(),
+        };
+        let (filled, avg_px, oid, status) = execute_live_leg(ctx, &req).await?;
+        let done_ms = ctx.clock.now_unix_ms();
+        let now_mono = ctx.clock.now_monotonic_ns().0;
+        let done_mono_ns = now_mono.saturating_sub(ctx.started_mono_ns);
+        books = settle_markout_post_fill(
+            markout_tracker,
+            shm_feed,
+            ctx.handles,
+            cfg,
+            ctx.clock,
+            markout_path,
+            &req,
+            done_ms,
+            filled,
+            avg_px,
+            books,
+        )
+        .await;
+        let fee_px = if avg_px > Decimal::ZERO { avg_px } else { px };
+        let fee = estimate_leg_fee_usd(cfg, leg, reduce_only, time_in_force, filled, fee_px);
+        action = ctx
+            .engine
+            .on_orphan_unwind_terminal(SequentialLegTerminalInput {
+                now_ms: done_ms,
+                mono_ns: done_mono_ns,
+                client_id: &client_id,
+                venue_order_id: oid.as_deref(),
+                filled_qty: filled,
+                avg_fill_px: avg_px,
+                fee_usd: fee,
+                status_label: &status,
+                entropy_book: &books.0,
+                lighter_book: &books.1,
+                daily_loss,
+            })?;
+    }
+    resolve_orphan_tail(action)
+}
+
+/// Fail closed on any follow-up the orphan unwind chain leaves behind, so no engine
+/// variant (notably `HaltAndFlatten`) is silently dropped.
+pub(super) fn resolve_orphan_tail(action: SequentialAction) -> Result<()> {
+    match action {
+        SequentialAction::Hold { reason } => {
+            tracing::debug!(reason, "orphan unwind chain settled");
+            Ok(())
+        }
+        SequentialAction::HaltAndFlatten { reason, .. } => {
+            bail!("HaltAndFlatten triggered ({reason})");
+        }
+        other => bail!("unexpected action after orphan unwind chain: {other:?}"),
+    }
 }

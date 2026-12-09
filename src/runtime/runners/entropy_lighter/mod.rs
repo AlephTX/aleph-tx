@@ -18,6 +18,8 @@ pub(in crate::runtime::runners) mod latency_probe;
 mod lbug_hardening_tests;
 mod live;
 pub(in crate::runtime::runners) mod live_exec;
+#[cfg(test)]
+mod live_orphan_dispatch_tests;
 mod live_risk;
 #[cfg(test)]
 mod live_risk_tests;

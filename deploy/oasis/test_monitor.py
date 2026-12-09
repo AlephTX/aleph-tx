@@ -520,5 +520,65 @@ class FlywheelMonitorTest(unittest.TestCase):
         self.assertEqual(snap3["consecutive_errors"], 1)
 
 
+class LiveStopScopeTest(unittest.TestCase):
+    def test_status_route_reports_every_live_unit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            srv = monitor.MonitorHTTPServer(("127.0.0.1", 0), monitor.Handler)
+            srv.release = {"id": "test"}
+            srv.accounts = monitor.Accounts({})
+            srv.store = TelemetryStore(str(root / "db.sqlite3"), str(root / "telemetry"))
+            srv.alerter = Alerter("")
+            port = srv.server_address[1]
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with (
+                    mock.patch.object(
+                        monitor,
+                        "services",
+                        return_value={"aleph-tx-live": {"ActiveState": "active"}},
+                    ),
+                    mock.patch.object(monitor, "markets", return_value=[]),
+                    mock.patch.object(monitor, "disk_status", return_value={"free_gib": 25.0}),
+                    mock.patch.object(monitor, "chrony_status", return_value={"state": "ok"}),
+                    mock.patch.object(monitor, "cgroup_cpu_status", return_value={"state": "ok"}),
+                    mock.patch.object(monitor, "flywheel_status", return_value={}),
+                ):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("GET", "/api/status", headers={"Host": f"127.0.0.1:{port}"})
+                    resp = conn.getresponse()
+                    body = resp.read().decode("utf-8")
+                    conn.close()
+
+                self.assertEqual(resp.status, 200)
+                payload = json.loads(body)
+                live_units = payload["live_units"]
+                self.assertEqual(len(live_units), 4)
+                self.assertEqual(
+                    [entry["unit"] for entry in live_units],
+                    [unit.removesuffix(".service") for unit in monitor.LIVE_UNITS],
+                )
+                self.assertTrue(all(entry["label"] for entry in live_units))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thread.join(timeout=2)
+
+    def test_stop_live_stops_every_live_unit(self) -> None:
+        ok_proc = subprocess.CompletedProcess(["systemctl"], 0, stdout="", stderr="")
+        with mock.patch.object(monitor.subprocess, "run", return_value=ok_proc) as run:
+            monitor.stop_live()
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[:3], ["systemctl", "stop", "--no-block"])
+        self.assertEqual(argv[3:], list(monitor.LIVE_UNITS))
+        self.assertEqual(len(argv[3:]), 4)
+
+        denied = subprocess.CompletedProcess(["systemctl"], 1, stdout="", stderr="Access denied")
+        with mock.patch.object(monitor.subprocess, "run", return_value=denied):
+            with self.assertRaises(PermissionError):
+                monitor.stop_live()
+
+
 if __name__ == "__main__":
     unittest.main()

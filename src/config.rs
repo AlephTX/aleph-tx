@@ -262,6 +262,10 @@ fn default_min_portfolio_scale() -> f64 {
 fn default_max_portfolio_scale() -> f64 {
     20.0
 }
+/// Hard ceiling for `max_portfolio_scale`. The widest value in any shipped `config*.toml`
+/// is the serde default (`20.0`), so `1.5x` headroom leaves room to tune while keeping the
+/// worst-case position ceiling (`max_position * max_portfolio_scale`) bounded.
+const MAX_PORTFOLIO_SCALE_LIMIT: f64 = 30.0;
 fn default_as_gamma() -> f64 {
     5000.0
 }
@@ -996,6 +1000,10 @@ impl InventoryNeutralMMConfig {
             "{name}: portfolio scale bounds reversed"
         );
         anyhow::ensure!(
+            self.max_portfolio_scale <= MAX_PORTFOLIO_SCALE_LIMIT,
+            "{name}: max_portfolio_scale must be <= {MAX_PORTFOLIO_SCALE_LIMIT}"
+        );
+        anyhow::ensure!(
             (1..=5).contains(&self.grid_levels)
                 && self.grid_size_decay.is_finite()
                 && self.grid_size_decay > 0.0
@@ -1725,6 +1733,26 @@ mod tests {
             ..Default::default()
         };
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn max_portfolio_scale_above_limit_is_rejected() {
+        let config = InventoryNeutralMMConfig {
+            max_portfolio_scale: MAX_PORTFOLIO_SCALE_LIMIT + 1.0,
+            ..Default::default()
+        };
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn max_portfolio_scale_within_limit_is_accepted() {
+        for scale in [default_max_portfolio_scale(), MAX_PORTFOLIO_SCALE_LIMIT] {
+            let config = InventoryNeutralMMConfig {
+                max_portfolio_scale: scale,
+                ..Default::default()
+            };
+            assert!(config.validate().is_ok(), "scale {scale}");
+        }
     }
 
     #[test]

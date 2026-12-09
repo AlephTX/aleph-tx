@@ -105,6 +105,13 @@ LIVE_UNITS = (
     "aleph-tx-arcus-core-mu.service",
     "aleph-tx-xyz-lighter.service",
 )
+# Display names only; which units the emergency stop covers stays defined by LIVE_UNITS alone.
+LIVE_LABELS = {
+    "aleph-tx-live": "实盘策略",
+    "aleph-tx-arcus-xyz": "Arcus-XYZ 套利",
+    "aleph-tx-arcus-core-mu": "Arcus-Core MU 策略",
+    "aleph-tx-xyz-lighter": "XYZ-Lighter 套利策略",
+}
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
         ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png",
         ".ico": "image/x-icon", ".json": "application/json", ".woff2": "font/woff2",
@@ -208,6 +215,13 @@ def services():
                for block in proc.stdout.strip().split("\n\n"))
     by_id = {entry.get("Id", "").removesuffix(".service"): entry for entry in entries}
     return {name: by_id.get(name, {"ActiveState": "unknown"}) for name in SERVICES}
+
+
+def live_units():
+    """Dashboard view of LIVE_UNITS: bare unit names plus display labels, so the UI cannot
+    understate what the emergency stop covers."""
+    names = [unit.removesuffix(".service") for unit in LIVE_UNITS]
+    return [{"unit": name, "label": LIVE_LABELS.get(name, name)} for name in names]
 
 
 def request_json(url, body=None):
@@ -814,6 +828,7 @@ class Handler(BaseHTTPRequestHandler):
         if route == "/api/status":
             return {"host": socket.gethostname(), "checked_at": now_iso(),
                     "release": srv.release, "services": services(),
+                    "live_units": live_units(),
                     "markets": markets(), "accounts": srv.accounts.snapshots.copy(),
                     "disk": disk_status(),
                     "flywheel": flywheel_status(),

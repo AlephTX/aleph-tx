@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { api } from './api'
+import type { LiveUnit, StatusResp } from './types'
 
 export type Bucket = '1m' | '5m' | '15m' | '1h' | '1d'
 
@@ -8,6 +9,28 @@ const SLOW = 15_000
 
 export const useStatus = () =>
   useQuery({ queryKey: ['status'], queryFn: api.status, refetchInterval: FAST })
+
+/** Units the emergency stop covered before the backend published `live_units`. */
+const LEGACY_LIVE_UNITS: LiveUnit[] = [
+  { unit: 'aleph-tx-live', label: '实盘策略' },
+  { unit: 'aleph-tx-arcus-xyz', label: 'Arcus-XYZ 套利' },
+]
+
+/** The units the emergency stop actually covers, from the server when it reports them. */
+export const liveUnitsOf = (status?: StatusResp): LiveUnit[] =>
+  status?.live_units?.length ? status.live_units : LEGACY_LIVE_UNITS
+
+export const useLiveUnits = (): LiveUnit[] => liveUnitsOf(useStatus().data)
+
+/** After a stop request, poll status until none of the covered units is active any more. */
+export const useStopConfirmation = (units: LiveUnit[], enabled: boolean) =>
+  useQuery({
+    queryKey: ['status'],
+    queryFn: api.status,
+    enabled,
+    refetchInterval: (query) =>
+      units.some((u) => query.state.data?.services[u.unit]?.ActiveState === 'active') ? 1_000 : false,
+  })
 
 export const useSummary = (session?: string) =>
   useQuery({

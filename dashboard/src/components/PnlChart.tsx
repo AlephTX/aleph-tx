@@ -12,6 +12,7 @@ import {
 } from 'lightweight-charts'
 import { compactUsd, num, signedUsd } from '../format'
 import { usePnl, type Bucket } from '../queries'
+import type { PnLBucket } from '../types'
 import { Card, Empty, ErrorNote } from './ui'
 
 const RANGES: { label: string; bucket: Bucket; span: number }[] = [
@@ -25,7 +26,16 @@ const RANGES: { label: string; bucket: Bucket; span: number }[] = [
 const css = (name: string) => getComputedStyle(document.documentElement).getPropertyValue(name).trim()
 const ts = (ms: number) => Math.floor(ms / 1000) as UTCTimestamp
 
-export function PnlChart({ sessionId }: { sessionId?: string }) {
+/** The store nulls the PnL fields when the window's primary ledger is missing. */
+type PnlRow = Omit<PnLBucket, 'net' | 'cumulative'> & { net: number | null; cumulative: number | null }
+
+export function PnlChart({
+  sessionId,
+  exchange,
+}: {
+  sessionId?: string
+  exchange?: string | null
+}) {
   const [range, setRange] = useState(1)
   const [showEquity, setShowEquity] = useState(true)
   const [showVolume, setShowVolume] = useState(false)
@@ -33,6 +43,7 @@ export function PnlChart({ sessionId }: { sessionId?: string }) {
   // Round `since` to the bucket so the query key stays stable between polls.
   const [since] = useSinceFor(r.span)
   const { data, error } = usePnl(r.bucket, since, sessionId)
+  const venue = exchange === 'arcus_xyz_basis' ? 'Arcus' : 'Lighter'
   const host = useRef<HTMLDivElement>(null)
   const chart = useRef<IChartApi | null>(null)
   const pnl = useRef<ISeriesApi<'Area'> | null>(null)
@@ -94,13 +105,17 @@ export function PnlChart({ sessionId }: { sessionId?: string }) {
 
   useEffect(() => {
     if (!data || !pnl.current || !equity.current || !volume.current) return
-    pnl.current.setData(data.pnl.map((p) => ({ time: ts(p.t), value: p.cumulative })))
+    const rows: PnlRow[] = data.pnl
+    // Unknown PnL is not plotted: the buckets stay, the curve does not.
+    pnl.current.setData(
+      rows.flatMap((p) => (p.cumulative === null ? [] : [{ time: ts(p.t), value: p.cumulative }])),
+    )
     equity.current.setData(data.equity.map((p) => ({ time: ts(p.t), value: p.equity })))
     volume.current.setData(
-      data.pnl.map((p) => ({
+      rows.map((p) => ({
         time: ts(p.t),
         value: p.volume,
-        color: p.net >= 0 ? '#2ed3a045' : '#f0596b45',
+        color: p.net === null ? '#7d8a9c40' : p.net >= 0 ? '#2ed3a045' : '#f0596b45',
       })),
     )
     chart.current?.timeScale().fitContent()
@@ -116,22 +131,24 @@ export function PnlChart({ sessionId }: { sessionId?: string }) {
   }, [showVolume])
 
   const windowStats = useMemo(() => {
-    if (!data || data.pnl.length === 0) return null
+    const rows: PnlRow[] = data?.pnl ?? []
+    if (rows.length === 0) return null
     let vol = 0
     let fills = 0
-    let netDelta = 0
-    for (const row of data.pnl) {
+    let netDelta: number | null = 0
+    for (const row of rows) {
       vol += row.volume
       fills += row.fills
-      netDelta += row.net
+      if (row.net === null || row.cumulative === null) netDelta = null
+      else if (netDelta !== null) netDelta += row.net
     }
-    return { vol, fills, netDelta }
+    return { vol, fills, netDelta, unavailable: netDelta === null }
   }, [data])
 
   const empty = data && data.pnl.length === 0 && data.equity.length === 0
   return (
     <Card
-      title={`Lighter 累计净盈亏 / 权益${sessionId ? '（当前固定会话）' : '（全局时间线）'}`}
+      title={`${venue} 累计净盈亏 / 权益${sessionId ? '（当前固定会话）' : '（跨会话聚合）'}`}
       right={
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex rounded-md bg-bg p-0.5 text-xs">
@@ -166,6 +183,9 @@ export function PnlChart({ sessionId }: { sessionId?: string }) {
       }
     >
       <ErrorNote error={error} />
+      {windowStats?.unavailable && (
+        <p className="px-4 pt-2 text-xs text-warn">Arcus 主账本缺失，累计净盈亏不可用</p>
+      )}
       <div className="relative h-80">
         <div ref={host} className="absolute inset-0" />
         {empty && (
@@ -178,12 +198,22 @@ export function PnlChart({ sessionId }: { sessionId?: string }) {
         <div className="num flex flex-wrap items-center gap-x-5 gap-y-1 border-t border-line px-4 py-2 text-xs text-muted">
           <span>
             区间已实现变动：
-            <span className={windowStats.netDelta >= 0 ? 'text-up' : 'text-down'}>
+            <span
+              className={
+                windowStats.netDelta === null
+                  ? 'text-muted'
+                  : windowStats.netDelta >= 0
+                    ? 'text-up'
+                    : 'text-down'
+              }
+            >
               {' '}
               {signedUsd(windowStats.netDelta)}
             </span>
           </span>
-          <span>区间 Lighter 成交额：{compactUsd(windowStats.vol)}</span>
+          <span>
+            区间 {venue} 成交额：{compactUsd(windowStats.vol)}
+          </span>
           <span>区间成交笔数：{num(windowStats.fills, 0)}</span>
         </div>
       )}
