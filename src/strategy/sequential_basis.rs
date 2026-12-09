@@ -1165,7 +1165,7 @@ impl SequentialLegConstraints {
         let h_norm = bc.hedge_step_size.normalize();
         let p_scale = p_norm.scale();
         let h_scale = h_norm.scale();
-        ensure!(p_scale <= 6, "unsupported primary step scale {p_scale}");
+        ensure!(p_scale <= 12, "unsupported primary step scale {p_scale}");
         ensure!(h_scale <= 12, "unsupported hedge step scale {h_scale}");
         ensure!(
             p_norm == Decimal::new(1, p_scale).normalize(),

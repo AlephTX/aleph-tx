@@ -138,6 +138,21 @@ fn arcus_constraints_and_position_parsing() {
     assert_eq!(c.lighter_size_decimals, 3);
     assert_eq!(c.lighter_price_decimals, 2);
 
+    let mut mkt_scale7 = sample_arcus_market();
+    mkt_scale7.step_size = dec("0.0000001");
+    let c7 = build_arcus_lighter_constraints(&mkt_scale7, 3, 2).unwrap();
+    assert_eq!(c7.entropy_sz_decimals, 7);
+    assert_eq!(c7.entropy_step_size(), dec("0.0000001"));
+    assert_eq!(c7.quantize_shared(dec("0.03049")).unwrap(), dec("0.03"));
+    assert_eq!(
+        c7.quantize_leg_qty(
+            crate::strategy::sequential_basis::SequentialLeg::Entropy,
+            dec("0.03049123"),
+        )
+        .unwrap(),
+        dec("0.0304912")
+    );
+
     let mut positions = BTreeMap::new();
     positions.insert(
         88,
