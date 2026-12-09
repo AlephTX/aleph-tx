@@ -1,6 +1,7 @@
 use super::venues::{
     ArcusLighterHandles, ArcusLighterRefreshSnapshot, fetch_live_refresh_snapshot,
 };
+use crate::daily_loss::DailyLossGuard;
 use crate::exchanges::arcus::{
     Account as ArcusAccount, ArcusTrading, CancelLease, CancelLeasePolicy, HistoryWindow,
     Order as ArcusOrder,
@@ -13,7 +14,9 @@ use crate::runtime::runners::entropy_lighter::owned_positions::OwnedPositions;
 use crate::runtime::runners::entropy_lighter::reconcile_watermark::{
     RefreshDecision, VenuePositionWatermarkGuard,
 };
-use crate::strategy::sequential_basis::{SequentialBasisEngine, SequentialLeg};
+use crate::strategy::sequential_basis::{
+    EntropyLighterConfig, SequentialBasisEngine, SequentialLeg,
+};
 use aleph_domain::Clock;
 use anyhow::{Result, anyhow, bail};
 use rust_decimal::Decimal;
@@ -73,6 +76,20 @@ impl LeaseRecoveryState {
         self.consec_errors
     }
 
+    pub(crate) fn commit_recovered(
+        &mut self,
+        lease: &mut CancelLease,
+        sync: &mut LeaseSyncState<'_>,
+        fresh: CancelLease,
+    ) {
+        *lease = fresh;
+        self.record_success();
+        *sync.refresh_entry_ok = true;
+        *sync.last_refresh_err_mono_ns = None;
+        *sync.consec_refresh_errs = 0;
+        tracing::info!("Arcus cancel lease recovered and re-armed");
+    }
+
     pub(crate) async fn maintain(
         &mut self,
         lease: &mut CancelLease,
@@ -96,21 +113,33 @@ impl LeaseRecoveryState {
             tracing::warn!(error = %err, "Arcus cancel lease renewal failed; triggering recovery");
         }
         if lease.requires_reconciliation(Instant::now()) && self.should_attempt(mono_now) {
+            let now_ms = ctx.clock.now_unix_ms();
             match recover_arcus_cancel_lease(
                 ctx,
                 arc_trading,
-                ctx.clock.now_unix_ms(),
+                now_ms,
                 sync.last_arc_seq,
                 sync.last_arc_eq,
-                sync.last_lt_eq,
+                *sync.last_lt_eq,
             )
             .await
             {
-                LeaseRecoveryOutcome::Recovered(fresh) => {
-                    *lease = *fresh;
-                    self.record_success();
-                    *sync.refresh_entry_ok = true;
-                    tracing::info!("Arcus cancel lease recovered and re-armed");
+                LeaseRecoveryOutcome::Recovered { lease: fresh, snap } => {
+                    super::live_exec::check_synced_daily_loss(
+                        ctx,
+                        sync.cfg,
+                        snap.arc_equity_usd,
+                        snap.lt_equity_usd,
+                        snap.lt_equity_fresh,
+                        sync.daily_loss,
+                        sync.last_lt_eq,
+                        sync.last_synced_arc_eq,
+                        sync.last_lt_confirm_mono_ns,
+                        now_ms,
+                        mono_now,
+                    )
+                    .await?;
+                    self.commit_recovered(lease, sync, *fresh);
                 }
                 LeaseRecoveryOutcome::RetryableError(err) => {
                     if looks_like_rate_limit_error(&format!("{err:#}")) {
@@ -136,14 +165,23 @@ impl LeaseRecoveryState {
 }
 
 pub(crate) struct LeaseSyncState<'a> {
+    pub(crate) cfg: &'a EntropyLighterConfig,
+    pub(crate) daily_loss: &'a mut DailyLossGuard,
     pub(crate) refresh_entry_ok: &'a mut bool,
+    pub(crate) last_refresh_err_mono_ns: &'a mut Option<u64>,
+    pub(crate) consec_refresh_errs: &'a mut u32,
     pub(crate) last_arc_seq: &'a mut u64,
     pub(crate) last_arc_eq: &'a mut f64,
-    pub(crate) last_lt_eq: f64,
+    pub(crate) last_lt_eq: &'a mut f64,
+    pub(crate) last_synced_arc_eq: &'a mut f64,
+    pub(crate) last_lt_confirm_mono_ns: &'a mut u64,
 }
 
 pub(crate) enum LeaseRecoveryOutcome {
-    Recovered(Box<CancelLease>),
+    Recovered {
+        lease: Box<CancelLease>,
+        snap: ArcusLighterRefreshSnapshot,
+    },
     RetryableError(anyhow::Error),
     Fatal(anyhow::Error),
 }
@@ -385,7 +423,10 @@ pub(crate) async fn recover_arcus_cancel_lease_with_ops(
             err.context("fresh CancelLease renewal failed during recovery"),
         );
     }
-    LeaseRecoveryOutcome::Recovered(Box::new(fresh))
+    LeaseRecoveryOutcome::Recovered {
+        lease: Box::new(fresh),
+        snap,
+    }
 }
 
 #[cfg(test)]
@@ -584,12 +625,14 @@ mod tests {
         )
         .await;
 
-        let fresh = match res {
-            LeaseRecoveryOutcome::Recovered(l) => *l,
+        let (fresh, snap) = match res {
+            LeaseRecoveryOutcome::Recovered { lease, snap } => (*lease, snap),
             LeaseRecoveryOutcome::RetryableError(e) | LeaseRecoveryOutcome::Fatal(e) => {
                 panic!("expected clean recovery, got error: {e:#}");
             }
         };
+        assert!((snap.arc_equity_usd - 99.5).abs() < 1e-9);
+        assert_eq!(snap.arc_sequence_number, 42);
         assert!(!fresh.is_faulted());
         assert!(!fresh.requires_reconciliation(Instant::now()));
         assert!(fresh.allows_new_exposure(Instant::now()));
@@ -689,5 +732,54 @@ mod tests {
         ];
         assert_eq!(count_arcus_open_orders_for_market(&orders, 88), 2);
         assert_eq!(count_arcus_open_orders_for_market(&orders, 16), 0);
+    }
+
+    #[test]
+    fn commit_recovered_clears_refresh_backoff_and_rearms_lease() {
+        let acct = ArcusAccount::new("0x1111111111111111111111111111111111111111", 0).unwrap();
+        let policy = CancelLeasePolicy::from_secs(120, 30, 20);
+        let mut lease = CancelLease::new(acct.clone(), Some(88), policy).unwrap();
+        lease.invalidate();
+        let fresh = CancelLease::new(acct, Some(88), policy).unwrap();
+        let (cfg, day) = (
+            EntropyLighterConfig::default(),
+            crate::daily_loss::utc_day_now(),
+        );
+        let mut dl = DailyLossGuard::open(None, cfg.daily_loss_limit_pct, 150.0, day).unwrap();
+        let mut recovery = LeaseRecoveryState::new();
+        assert!(!recovery.record_failure(1_000));
+        let (mut ok, mut err_t, mut errs, mut seq, mut a_eq, mut l_eq, mut s_eq, mut c_ns) = (
+            false,
+            Some(500),
+            3_u32,
+            10_u64,
+            100.0_f64,
+            50.0_f64,
+            100.0_f64,
+            0_u64,
+        );
+        let mut sync = LeaseSyncState {
+            cfg: &cfg,
+            daily_loss: &mut dl,
+            refresh_entry_ok: &mut ok,
+            last_refresh_err_mono_ns: &mut err_t,
+            consec_refresh_errs: &mut errs,
+            last_arc_seq: &mut seq,
+            last_arc_eq: &mut a_eq,
+            last_lt_eq: &mut l_eq,
+            last_synced_arc_eq: &mut s_eq,
+            last_lt_confirm_mono_ns: &mut c_ns,
+        };
+        // Breached daily loss must fail closed before commit_recovered re-arms the lease.
+        assert!(sync.daily_loss.check(120.0, day).is_err());
+        assert!(lease.is_faulted() && !*sync.refresh_entry_ok);
+        assert_eq!(*sync.last_refresh_err_mono_ns, Some(500));
+
+        *sync.daily_loss =
+            DailyLossGuard::open(None, cfg.daily_loss_limit_pct, 150.0, day).unwrap();
+        sync.daily_loss.check(149.5, day).unwrap();
+        recovery.commit_recovered(&mut lease, &mut sync, fresh);
+        assert!(!lease.is_faulted() && ok);
+        assert_eq!((err_t, errs, recovery.consec_errors()), (None, 0, 0));
     }
 }

@@ -197,10 +197,16 @@ pub async fn run_canary_live(
                     &mut exec_ctx,
                     arc_trading,
                     &mut LeaseSyncState {
+                        cfg: &cfg,
+                        daily_loss: &mut daily_loss,
                         refresh_entry_ok: &mut refresh_entry_ok,
+                        last_refresh_err_mono_ns: &mut last_refresh_err_mono_ns,
+                        consec_refresh_errs: &mut consec_refresh_errs,
                         last_arc_seq: &mut last_arc_seq,
                         last_arc_eq: &mut last_arc_eq,
-                        last_lt_eq,
+                        last_lt_eq: &mut last_lt_eq,
+                        last_synced_arc_eq: &mut last_synced_arc_eq,
+                        last_lt_confirm_mono_ns: &mut last_lt_confirm_mono_ns,
                     },
                     mono_now,
                 )

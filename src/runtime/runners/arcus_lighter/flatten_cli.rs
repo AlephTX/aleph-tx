@@ -58,7 +58,11 @@ impl<C: Clock> ArcusFlattenOps for LiveArcusFlattenOps<'_, C> {
             ),
         )?;
         let inv_arc = parse_arcus_position(&arc_pos_map, self.handles.arc_market.market_id);
-        Ok((inv_arc, arc_open.len()))
+        let open_count = super::lease_recovery::count_arcus_open_orders_for_market(
+            &arc_open,
+            self.handles.arc_market.market_id,
+        );
+        Ok((inv_arc, open_count))
     }
 
     async fn cancel_all(&self) -> Result<()> {
