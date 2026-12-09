@@ -47,14 +47,32 @@ pub(crate) async fn handle_canary_shutdown(
         |_attempt| async {
             let win = HistoryWindow::default();
             let (arc_open, hl_open) = tokio::try_join!(
-                ctx.handles
-                    .arc_info
-                    .open_orders(&ctx.handles.arc_account, &win),
+                ctx.handles.arc_info.open_orders_scoped(
+                    &ctx.handles.arc_account,
+                    &win,
+                    Some(ctx.handles.arc_market.market_id)
+                ),
                 ctx.handles
                     .hl_info
                     .open_orders_for_dex(&ctx.handles.hl_account, &ctx.cfg.hl_dex),
             )?;
-            Ok((arc_open.len(), hl_open.len()))
+            let (arc_target_open, hl_target_open, arc_foreign_open, hl_foreign_open) =
+                super::preflight::count_scoped_open_orders(
+                    &arc_open,
+                    ctx.handles.arc_market.market_id,
+                    &hl_open,
+                    &ctx.cfg.hl_coin,
+                );
+            if arc_foreign_open > 0 || hl_foreign_open > 0 {
+                tracing::info!(
+                    arc_market_id = ctx.handles.arc_market.market_id,
+                    hl_coin = %ctx.cfg.hl_coin,
+                    arc_foreign_open,
+                    hl_foreign_open,
+                    "ignoring foreign-market open orders during shutdown verification"
+                );
+            }
+            Ok((arc_target_open, hl_target_open))
         },
     )
     .await;

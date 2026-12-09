@@ -354,6 +354,207 @@ ExecStart=/opt/aleph-tx/current/bin/lighter_inventory_mm --live {etc}/live.toml
             self.assertEqual(rep_clean["warning_count"], 0)
             self.assertNotIn(secret_url, json.dumps(rep_clean))
 
+    def test_cross_file_hl_agent_key_collision_caught_and_redacted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            etc, sysd, var_lib = self._build_clean_fixture(Path(td))
+            shared_key = "0xAbCdEf0123456789" * 4
+            other_key = "0x9999888877776666" * 4
+            # Colliding key without Lighter slots on second file & stripped 0x/case variant.
+            (etc / "xyz_lighter_nvda.env").write_text(
+                (etc / "xyz_lighter_nvda.env").read_text(encoding="utf-8")
+                + f"HYPERLIQUID_AGENT_PRIVATE_KEY={shared_key}\n",
+                encoding="utf-8",
+            )
+            (etc / "xyz_lighter_meta.env").write_text(
+                f"HYPERLIQUID_AGENT_PRIVATE_KEY={shared_key[2:].upper()}\n",
+                encoding="utf-8",
+            )
+            rep = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertFalse(rep["passed"])
+            codes = {v["code"] for v in rep["violations"]}
+            self.assertIn("cross_file_hl_agent_collision", codes)
+            serialized = json.dumps(rep)
+            self.assertNotIn(shared_key[2:].lower(), serialized.lower())
+
+            # Unique HL agent keys pass cleanly.
+            (etc / "xyz_lighter_meta.env").write_text(
+                f"HYPERLIQUID_AGENT_PRIVATE_KEY={other_key}\n",
+                encoding="utf-8",
+            )
+            rep_ok = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertTrue(rep_ok["passed"], rep_ok["violations"])
+
+    def test_multi_arm_track3_feeder_alignment_passes_when_complete(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            etc, sysd, var_lib = self._build_clean_fixture(Path(td))
+            (etc / "feeder.toml").write_text(
+                """
+[symbols]
+AMZN = 1007
+MU = 1006
+NVDA = 1003
+
+[lighter]
+feeder_enabled = true
+feeder_symbols = { AMZN = "11", NVDA = "110" }
+feeder_public_symbols = { MU = "164" }
+
+[lighter_robinhood]
+feeder_enabled = true
+feeder_symbols = { AMZN = "11" }
+
+[tradexyz]
+feeder_enabled = true
+feeder_fast_book = true
+feeder_symbols = { AMZN = "xyz:AMZN", NVDA = "xyz:NVDA" }
+
+[arcus]
+feeder_enabled = true
+feeder_symbols = { AMZN = "AMZN-USD", MU = "MU-USD" }
+""".lstrip(),
+                encoding="utf-8",
+            )
+            (etc / "track03_shadow.toml").write_text(
+                f"""
+dry_run = true
+live_enabled = false
+journal_path = "{var_lib}/track03/journal.ndjson"
+daily_loss_state_path = "{var_lib}/track03/daily_loss.json"
+
+[[arms]]
+symbol = "AMZN"
+symbol_id = 1007
+target_exchange_id = 8
+ref_exchange_ids = [2, 7, 10]
+""".lstrip(),
+                encoding="utf-8",
+            )
+            (var_lib / "track03").mkdir(parents=True, exist_ok=True)
+            (sysd / "aleph-tx-track03-shadow.service").write_text(
+                f"[Service]\nProtectSystem=strict\nReadWritePaths={var_lib}/track03\n"
+                "ExecStart=/opt/aleph-tx/current/bin/track01_track02_shadow --track 3 "
+                f"--config {etc}/track03_shadow.toml\n",
+                encoding="utf-8",
+            )
+            rep = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertTrue(rep["passed"], rep["violations"])
+            self.assertIn("track03_shadow.toml", rep["scanned"]["strategy_tomls"])
+
+    def test_multi_arm_track3_feeder_alignment_catches_missing_ref_and_disabled_exch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            etc, sysd, var_lib = self._build_clean_fixture(Path(td))
+            (etc / "feeder.toml").write_text(
+                """
+[symbols]
+AMZN = 1007
+MU = 1006
+NVDA = 1003
+
+[lighter]
+feeder_enabled = true
+feeder_symbols = { NVDA = "110" }
+feeder_public_symbols = { MU = "164" }
+
+[lighter_robinhood]
+feeder_enabled = true
+feeder_symbols = {}
+
+[tradexyz]
+feeder_enabled = false
+feeder_fast_book = true
+feeder_symbols = { AMZN = "xyz:AMZN", NVDA = "xyz:NVDA" }
+
+[arcus]
+feeder_enabled = true
+feeder_symbols = { MU = "MU-USD" }
+""".lstrip(),
+                encoding="utf-8",
+            )
+            (etc / "track03_shadow.toml").write_text(
+                """
+dry_run = true
+live_enabled = false
+
+[[arms]]
+symbol = "AMZN"
+symbol_id = 9999
+target_exchange_id = 8
+ref_exchange_ids = [2, 7, 10, 99]
+""".lstrip(),
+                encoding="utf-8",
+            )
+            (sysd / "aleph-tx-track03-shadow.service").write_text(
+                "[Service]\nExecStart=/opt/aleph-tx/current/bin/track01_track02_shadow "
+                f"--track 3 --config {etc}/track03_shadow.toml\n",
+                encoding="utf-8",
+            )
+            rep = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertFalse(rep["passed"])
+            codes = {v["code"] for v in rep["violations"]}
+            self.assertIn("symbol_id_mismatch", codes)
+            self.assertIn("missing_arm_feeder_symbol", codes)
+            self.assertIn("arm_exchange_feeder_disabled", codes)
+            self.assertIn("unknown_arm_exchange_id", codes)
+
+    def test_multi_arm_malformed_fields_and_target_fast_book_enforced(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            etc, sysd, var_lib = self._build_clean_fixture(Path(td))
+            (etc / "feeder.toml").write_text(
+                """
+[symbols]
+MU = 1006
+NVDA = 1003
+
+[lighter]
+feeder_enabled = true
+feeder_symbols = { NVDA = "110" }
+feeder_public_symbols = { MU = "164" }
+
+[tradexyz]
+feeder_enabled = true
+feeder_fast_book = false
+feeder_symbols = { NVDA = "xyz:NVDA" }
+
+[arcus]
+feeder_enabled = true
+feeder_symbols = { MU = "MU-USD" }
+""".lstrip(),
+                encoding="utf-8",
+            )
+            (etc / "track03_bad.toml").write_text(
+                """
+dry_run = true
+live_enabled = false
+
+[[arms]]
+symbol = "NVDA"
+symbol_id = true
+target_exchange_id = 10
+ref_exchange_ids = 2
+
+[[arms]]
+ref_exchange_ids = [2]
+""".lstrip(),
+                encoding="utf-8",
+            )
+            (sysd / "aleph-tx-track03-bad.service").write_text(
+                "[Service]\nExecStart=/opt/aleph-tx/current/bin/track01_track02_shadow "
+                f"--track 3 --config {etc}/track03_bad.toml\n",
+                encoding="utf-8",
+            )
+            rep = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertFalse(rep["passed"])
+            codes = {v["code"] for v in rep["violations"]}
+            self.assertIn("symbol_id_mismatch", codes)
+            self.assertIn("malformed_arm_field", codes)
+            self.assertIn("missing_arm_field", codes)
+            fast_book_v = [
+                v
+                for v in rep["violations"]
+                if v["code"] == "feeder_fast_book_not_enabled" and v.get("file") == "track03_bad.toml"
+            ]
+            self.assertEqual([v["symbol"] for v in fast_book_v], ["NVDA"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,9 @@ use crate::exchanges::hyperliquid;
 use crate::execution::epoch_sidecar_path;
 use crate::runtime::app_harness::ShutdownLatch;
 use crate::runtime::runners::arcus_xyz::live_reconcile::{is_fatal_verify_error, prepare_pair};
-use crate::runtime::runners::arcus_xyz::preflight::{run_check, validate_flat_start};
+use crate::runtime::runners::arcus_xyz::preflight::{
+    count_scoped_open_orders, run_check, validate_flat_start,
+};
 use crate::runtime::runners::arcus_xyz::venues::{
     AdmitJournalCtx, KNOWN_POLL_REASONS, Valuation, VenueSnapshot, classify_poll_error,
     should_refresh_account,
@@ -408,4 +410,68 @@ fn cached_account_freshness_respects_spread_and_post_reconcile_book_age() {
 fn run_check_passes_with_usdg_arcus_and_usdc_hyperliquid_policy() {
     let clk = VirtualClock::new(1_796_169_500_000);
     run_check(Path::new("config.arcus_xyz_basis.example.toml"), &clk).unwrap();
+}
+
+#[test]
+fn scoped_open_orders_ignores_foreign_markets_and_fails_closed_on_target_market() {
+    let arc_foreign: crate::exchanges::arcus::Order = serde_json::from_value(json!({
+        "orderId": "arc-foreign",
+        "clientId": null,
+        "marketId": 99,
+        "side": "BUY",
+        "status": "OPEN",
+        "price": "100.0",
+        "originalSize": "0.1",
+        "remainingSize": "0.1",
+        "createdAt": 1,
+        "updatedAt": 2
+    }))
+    .unwrap();
+    let arc_target: crate::exchanges::arcus::Order = serde_json::from_value(json!({
+        "orderId": "arc-target",
+        "clientId": null,
+        "marketId": 15,
+        "side": "SELL",
+        "status": "OPEN",
+        "price": "100.0",
+        "originalSize": "0.1",
+        "remainingSize": "0.1",
+        "createdAt": 1,
+        "updatedAt": 2
+    }))
+    .unwrap();
+    let hl_foreign = hyperliquid::OpenOrder {
+        coin: "xyz:META".into(),
+        side: "A".into(),
+        limit_px: "100.0".into(),
+        sz: "0.1".into(),
+        oid: 11,
+        timestamp: 1_796_000_000_000,
+        cloid: None,
+        original_size: None,
+    };
+    let hl_target = hyperliquid::OpenOrder {
+        coin: "xyz:NVDA".into(),
+        side: "B".into(),
+        limit_px: "100.0".into(),
+        sz: "0.1".into(),
+        oid: 12,
+        timestamp: 1_796_000_000_000,
+        cloid: None,
+        original_size: None,
+    };
+
+    assert_eq!(
+        count_scoped_open_orders(
+            &[arc_foreign],
+            15,
+            std::slice::from_ref(&hl_foreign),
+            "xyz:NVDA"
+        ),
+        (0, 0, 1, 1)
+    );
+    assert_eq!(
+        count_scoped_open_orders(&[arc_target], 15, &[hl_foreign, hl_target], "xyz:NVDA"),
+        (1, 1, 0, 1)
+    );
 }

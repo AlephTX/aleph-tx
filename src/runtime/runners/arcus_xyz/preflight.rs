@@ -345,18 +345,31 @@ pub async fn load_and_preflight<C: Clock>(
 
     let window = HistoryWindow::default();
     let (arc_open, hl_open, arc_positions, arc_summary, core_state, dex_state) = tokio::try_join!(
-        arc_info.open_orders(&arc_account, &window),
+        arc_info.open_orders_scoped(&arc_account, &window, Some(arc_market.market_id)),
         hl_info.open_orders_for_dex(&hl_account, &cfg.hl_dex),
         arc_info.positions(&arc_account),
         arc_info.account(&arc_account),
         hl_info.account_state(&hl_account),
         hl_info.account_state_for_dex(&hl_account, &cfg.hl_dex),
     )?;
+    let (arc_target_open, hl_target_open, arc_foreign_open, hl_foreign_open) =
+        count_scoped_open_orders(&arc_open, arc_market.market_id, &hl_open, &cfg.hl_coin);
+    if arc_foreign_open > 0 || hl_foreign_open > 0 {
+        tracing::info!(
+            arc_market_id = arc_market.market_id,
+            hl_coin = %cfg.hl_coin,
+            arc_foreign_open,
+            hl_foreign_open,
+            "ignoring open orders on foreign markets during symbol-scoped preflight"
+        );
+    }
     ensure!(
-        arc_open.is_empty() && hl_open.is_empty(),
-        "refusing startup with open orders on Arcus ({}) or HL ({})",
-        arc_open.len(),
-        hl_open.len()
+        arc_target_open == 0 && hl_target_open == 0,
+        "refusing startup with open orders on Arcus market {} ({}) or HL coin {} ({})",
+        arc_market.market_id,
+        arc_target_open,
+        cfg.hl_coin,
+        hl_target_open
     );
     report.push("open_orders", true, "0 open orders");
     let inv_arc = arc_positions
@@ -413,6 +426,23 @@ pub(crate) async fn run_canary_preflight<C: Clock>(
         }))?
     );
     Ok(())
+}
+
+/// Count open orders belonging to `(arc_market_id, hl_coin)` vs foreign markets/coins.
+pub(crate) fn count_scoped_open_orders(
+    arc_open: &[crate::exchanges::arcus::Order],
+    arc_market_id: u16,
+    hl_open: &[crate::exchanges::hyperliquid::OpenOrder],
+    hl_coin: &str,
+) -> (usize, usize, usize, usize) {
+    let arc_target = arc_open
+        .iter()
+        .filter(|o| o.market_id == arc_market_id)
+        .count();
+    let arc_foreign = arc_open.len().saturating_sub(arc_target);
+    let hl_target = hl_open.iter().filter(|o| o.coin == hl_coin).count();
+    let hl_foreign = hl_open.len().saturating_sub(hl_target);
+    (arc_target, hl_target, arc_foreign, hl_foreign)
 }
 
 pub(crate) fn validate_flat_start(arc: Decimal, hl: Decimal) -> Result<()> {

@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import stat
 import tomllib
 from pathlib import Path
@@ -33,6 +35,20 @@ LIGHTER_SLOT_KEYS = (
     "LIGHTER_CANCEL_API_KEY_INDEX",
     "LIGHTER_TAKER_API_KEY_INDEX",
 )
+
+EXCH_ID_TO_FEEDER_SECTION: dict[int, str] = {
+    1: "hyperliquid",
+    2: "lighter",
+    3: "edgex",
+    4: "01",
+    5: "backpack",
+    6: "binance",
+    7: "arcus",
+    8: "lighter_robinhood",
+    9: "entropy",
+    10: "tradexyz",
+    11: "extended",
+}
 
 WRITABLE_FILE_KEYS = (
     ("journal_path",),
@@ -110,9 +126,11 @@ def _is_subpath(child: Path, parent: Path) -> bool:
 
 
 def check_key_slots(env_files: list[Path]) -> list[dict[str, Any]]:
-    """Detect duplicate Lighter API key slots within or across `.env` files."""
+    """Detect duplicate Lighter API slots and shared HL agent keys across `.env` files."""
     violations: list[dict[str, Any]] = []
     seen_slots: dict[tuple[str, int], tuple[str, str]] = {}
+    seen_hl_agents: dict[str, str] = {}
+    run_salt = secrets.token_bytes(16)
 
     for env_path in sorted(env_files):
         if env_path.name == "monitor.env" or _is_backup_or_ignored(env_path):
@@ -120,6 +138,24 @@ def check_key_slots(env_files: list[Path]) -> list[dict[str, Any]]:
         if not env_path.is_file():
             continue
         parsed = _parse_dotenv(env_path)
+
+        hl_key_raw = parsed.get("HYPERLIQUID_AGENT_PRIVATE_KEY", "").strip()
+        if hl_key_raw:
+            hl_norm = hl_key_raw.lower()
+            if hl_norm.startswith("0x"):
+                hl_norm = hl_norm[2:]
+            hl_digest = hmac.new(run_salt, hl_norm.encode("utf-8"), hashlib.sha256).hexdigest()
+            if hl_digest in seen_hl_agents:
+                violations.append({
+                    "check": "key_slots",
+                    "code": "cross_file_hl_agent_collision",
+                    "files": [seen_hl_agents[hl_digest], env_path.name],
+                    "var": "HYPERLIQUID_AGENT_PRIVATE_KEY",
+                    "agent_ref": f"hmac:{hl_digest[:8]}",
+                })
+            else:
+                seen_hl_agents[hl_digest] = env_path.name
+
         acct_raw = parsed.get("LIGHTER_ACCOUNT_INDEX", "").strip()
         slot_vals = {k: parsed.get(k, "").strip() for k in LIGHTER_SLOT_KEYS if parsed.get(k, "").strip()}
         if not slot_vals:
@@ -369,6 +405,7 @@ def check_feeder_alignment(
                 "check": "feeder_alignment",
                 "code": "feeder_fast_book_not_enabled",
                 "file": toml_path.name,
+                "symbol": str(symbol),
                 "section": sec_name,
             })
         if _as_dict(hl_sec, "feeder_symbols").get(str(symbol)) != str(hl_coin):
@@ -415,6 +452,159 @@ def check_feeder_alignment(
                 "expected_market_id": str(lig_mkt),
                 "actual_market_id": merged_syms.get(str(symbol)),
             })
+
+    if "arms" in cfg:
+        raw_arms = cfg["arms"]
+        if not isinstance(raw_arms, list) or not raw_arms:
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "malformed_arm_entry",
+                "file": toml_path.name,
+            })
+        else:
+            violations.extend(_check_multi_arm_feeder_alignment(toml_path, raw_arms, feeder_cfg))
+
+    return violations
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _check_multi_arm_feeder_alignment(
+    toml_path: Path, arms: list[Any], feeder_cfg: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Verify multi-arm strategy configs (e.g. Track 3) against `feeder.toml`."""
+    violations: list[dict[str, Any]] = []
+    symbols_tbl = _as_dict(feeder_cfg, "symbols")
+
+    for idx, arm in enumerate(arms):
+        if not isinstance(arm, dict):
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "malformed_arm_entry",
+                "file": toml_path.name,
+                "arm_index": idx,
+            })
+            continue
+        raw_sym = arm.get("symbol")
+        sym_key = raw_sym.strip() if isinstance(raw_sym, str) else ""
+        if not sym_key:
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "missing_arm_field",
+                "file": toml_path.name,
+                "arm_index": idx,
+                "field": "symbol",
+            })
+
+        arm_sid = arm.get("symbol_id")
+        if arm_sid is None:
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "missing_arm_field",
+                "file": toml_path.name,
+                "arm_index": idx,
+                "field": "symbol_id",
+            })
+        elif not _is_strict_int(arm_sid):
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "symbol_id_mismatch",
+                "file": toml_path.name,
+                "symbol": sym_key,
+                "strategy_symbol_id": arm_sid,
+                "feeder_symbol_id": symbols_tbl.get(sym_key) if sym_key else None,
+            })
+        elif sym_key:
+            feeder_sid = symbols_tbl.get(sym_key)
+            if not _is_strict_int(feeder_sid) or feeder_sid != arm_sid:
+                violations.append({
+                    "check": "feeder_alignment",
+                    "code": "symbol_id_mismatch",
+                    "file": toml_path.name,
+                    "symbol": sym_key,
+                    "strategy_symbol_id": arm_sid,
+                    "feeder_symbol_id": feeder_sid,
+                })
+
+        exch_checks: list[tuple[str, Any]] = []
+        if arm.get("target_exchange_id") is None:
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "missing_arm_field",
+                "file": toml_path.name,
+                "arm_index": idx,
+                "symbol": sym_key,
+                "field": "target_exchange_id",
+            })
+        else:
+            exch_checks.append(("target", arm.get("target_exchange_id")))
+
+        ref_ids = arm.get("ref_exchange_ids")
+        if ref_ids is not None:
+            if not isinstance(ref_ids, list):
+                violations.append({
+                    "check": "feeder_alignment",
+                    "code": "malformed_arm_field",
+                    "file": toml_path.name,
+                    "arm_index": idx,
+                    "symbol": sym_key,
+                    "field": "ref_exchange_ids",
+                })
+            else:
+                for ref_id in ref_ids:
+                    exch_checks.append(("reference", ref_id))
+
+        for role, exch_id in exch_checks:
+            if not _is_strict_int(exch_id) or exch_id not in EXCH_ID_TO_FEEDER_SECTION:
+                violations.append({
+                    "check": "feeder_alignment",
+                    "code": "unknown_arm_exchange_id",
+                    "file": toml_path.name,
+                    "symbol": sym_key,
+                    "role": role,
+                    "exchange_id": exch_id,
+                })
+                continue
+            sec_name = EXCH_ID_TO_FEEDER_SECTION[exch_id]
+            sec = _as_dict(feeder_cfg, sec_name)
+            if not sec.get("feeder_enabled"):
+                violations.append({
+                    "check": "feeder_alignment",
+                    "code": "arm_exchange_feeder_disabled",
+                    "file": toml_path.name,
+                    "symbol": sym_key,
+                    "role": role,
+                    "section": sec_name,
+                })
+                continue
+            if (
+                role == "target"
+                and sec_name in ("hyperliquid", "tradexyz", "entropy")
+                and sec.get("feeder_fast_book") is not True
+            ):
+                violations.append({
+                    "check": "feeder_alignment",
+                    "code": "feeder_fast_book_not_enabled",
+                    "file": toml_path.name,
+                    "symbol": sym_key,
+                    "section": sec_name,
+                })
+            merged_syms: dict[str, Any] = {}
+            for key in ("feeder_public_symbols", "feeder_symbols"):
+                sub = sec.get(key)
+                if isinstance(sub, dict):
+                    merged_syms.update(sub)
+            if sym_key and not str(merged_syms.get(sym_key, "")).strip():
+                violations.append({
+                    "check": "feeder_alignment",
+                    "code": "missing_arm_feeder_symbol",
+                    "file": toml_path.name,
+                    "symbol": sym_key,
+                    "role": role,
+                    "section": sec_name,
+                })
 
     return violations
 

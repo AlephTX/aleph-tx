@@ -169,6 +169,16 @@ pub fn run_check(config_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Count open orders on `hl_coin` vs sibling coins on the same Hyperliquid DEX.
+pub(crate) fn count_hl_open_orders_for_coin(
+    open_orders: &[crate::exchanges::hyperliquid::OpenOrder],
+    hl_coin: &str,
+) -> (usize, usize) {
+    let target = open_orders.iter().filter(|o| o.coin == hl_coin).count();
+    let foreign = open_orders.len().saturating_sub(target);
+    (target, foreign)
+}
+
 pub(crate) fn ensure_flat_start_venues(
     hl_open_count: usize,
     lt_open_count: usize,
@@ -330,12 +340,21 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
         .await
         .context("Lighter Core /api/v1/accountActiveOrders preflight failed")?;
 
+    let (hl_coin_open, hl_foreign_open) = count_hl_open_orders_for_coin(&hl_open, &cfg.hl_coin);
+    if hl_foreign_open > 0 {
+        tracing::info!(
+            hl_dex = %cfg.hl_dex,
+            hl_coin = %cfg.hl_coin,
+            foreign_open_orders = hl_foreign_open,
+            "ignoring open orders on sibling HL coins during symbol-scoped flat-start preflight"
+        );
+    }
     ensure_flat_start_venues(
-        hl_open.len(),
+        hl_coin_open,
         lt_open.len(),
         inv_entropy,
         inv_lighter,
-        &cfg.hl_dex,
+        &cfg.hl_coin,
         cfg.lighter_market_id,
     )?;
     report.push(
@@ -519,4 +538,56 @@ pub async fn run_canary_preflight<C: Clock>(
         }))?
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exchanges::hyperliquid::OpenOrder;
+
+    fn sample_hl_open_order(coin: &str, oid: u64) -> OpenOrder {
+        OpenOrder {
+            coin: coin.to_string(),
+            side: "B".to_string(),
+            limit_px: "100.0".to_string(),
+            sz: "0.1".to_string(),
+            oid,
+            timestamp: 1_796_000_000_000,
+            cloid: None,
+            original_size: None,
+        }
+    }
+
+    #[test]
+    fn hl_open_order_preflight_filters_by_configured_coin_only() {
+        let sibling_orders = vec![
+            sample_hl_open_order("xyz:META", 1),
+            sample_hl_open_order("xyz:AMZN", 2),
+        ];
+        let (target, foreign) = count_hl_open_orders_for_coin(&sibling_orders, "xyz:NVDA");
+        assert_eq!((target, foreign), (0, 2));
+        assert!(
+            ensure_flat_start_venues(target, 0, Decimal::ZERO, Decimal::ZERO, "xyz:NVDA", 110)
+                .is_ok()
+        );
+
+        let mixed_orders = vec![
+            sample_hl_open_order("xyz:META", 1),
+            sample_hl_open_order("xyz:NVDA", 3),
+        ];
+        let (target_mixed, foreign_mixed) =
+            count_hl_open_orders_for_coin(&mixed_orders, "xyz:NVDA");
+        assert_eq!((target_mixed, foreign_mixed), (1, 1));
+        assert!(
+            ensure_flat_start_venues(
+                target_mixed,
+                0,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                "xyz:NVDA",
+                110
+            )
+            .is_err()
+        );
+    }
 }
