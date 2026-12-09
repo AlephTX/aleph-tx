@@ -535,36 +535,60 @@ pub(crate) async fn shutdown_flatten_if_needed(
         {
             break;
         }
-        match fetch_fresh_books_for_shutdown_with_lighter_url(
+        let need_e = reducible_e.abs() > e_tol;
+        let need_l = reducible_l.abs() > l_tol;
+        let (eb_res, lb_res) = fetch_fresh_books_for_shutdown_with_lighter_url(
             shm_feed,
             ctx.handles,
             ctx.lighter_trading.rest_base_url(),
             cfg,
             verify_ms,
+            need_e,
+            need_l,
             ctx.clock,
         )
-        .await
-        {
-            Ok((eb, lb)) => {
-                flatten_residual_positions_live(ctx, cfg, &eb, &lb, verify_ms, &mut outcome).await;
-                let (post_round, next_ms) = verify_and_settle_shutdown_with_poll(
-                    ctx,
-                    cfg,
-                    verify_ms,
-                    POST_FLATTEN_VERIFY_POLLS,
-                    SHUTDOWN_VERIFY_POLL_STEP,
-                    true,
-                )
-                .await;
-                verify_ms = next_ms;
-                outcome.venue_verify_errors = post_round.venue_verify_errors;
-                outcome.unresolved_venue_open_orders = post_round.unresolved_venue_open_orders;
-                outcome.residual_non_flat = post_round.residual_non_flat;
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "book fetch failed during verified shutdown flatten");
+        .await;
+        let eb = match eb_res {
+            Some(Ok(book)) => Some(book),
+            Some(Err(err)) => {
+                tracing::error!(error = %err, "HL book fetch failed during verified shutdown flatten");
                 outcome.flatten_errors += 1;
+                None
             }
+            None => None,
+        };
+        let lb = match lb_res {
+            Some(Ok(book)) => Some(book),
+            Some(Err(err)) => {
+                tracing::error!(error = %err, "Lighter book fetch failed during verified shutdown flatten");
+                outcome.flatten_errors += 1;
+                None
+            }
+            None => None,
+        };
+        if eb.is_some() || lb.is_some() {
+            flatten_residual_positions_live(
+                ctx,
+                cfg,
+                eb.as_ref(),
+                lb.as_ref(),
+                verify_ms,
+                &mut outcome,
+            )
+            .await;
+            let (post_round, next_ms) = verify_and_settle_shutdown_with_poll(
+                ctx,
+                cfg,
+                verify_ms,
+                POST_FLATTEN_VERIFY_POLLS,
+                SHUTDOWN_VERIFY_POLL_STEP,
+                true,
+            )
+            .await;
+            verify_ms = next_ms;
+            outcome.venue_verify_errors = post_round.venue_verify_errors;
+            outcome.unresolved_venue_open_orders = post_round.unresolved_venue_open_orders;
+            outcome.residual_non_flat = post_round.residual_non_flat;
         }
     }
     if ctx.owned.net(SequentialLeg::Entropy).abs() > e_tol

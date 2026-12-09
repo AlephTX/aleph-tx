@@ -144,25 +144,47 @@ pub async fn check_response_waf_and_json<T: serde::de::DeserializeOwned>(
     let has_waf_header = resp.headers().contains_key("x-amzn-waf-action");
     let body = resp.text().await.unwrap_or_default();
     if !status.is_success() || has_waf_header {
+        let waf_detected =
+            has_waf_header || RestWafCircuitBreaker::is_waf_or_405(Some(status.as_u16()), &body);
         if let Some(breaker) = waf_breaker
-            && (has_waf_header
-                || RestWafCircuitBreaker::is_waf_or_405(Some(status.as_u16()), &body))
+            && waf_detected
         {
             breaker.trip(format!("HTTP {} at {url}", status.as_u16()), now_ms);
+        }
+        if has_waf_header {
+            bail!(
+                "awswaf challenge (x-amzn-waf-action) HTTP {} from {url}: {body}",
+                status.as_u16()
+            );
         }
         bail!("HTTP {} from {url}: {body}", status.as_u16());
     }
     serde_json::from_str::<T>(&body).map_err(|parse_err| {
+        let is_waf_body = RestWafCircuitBreaker::is_waf_or_405(None, &body);
         if let Some(breaker) = waf_breaker
-            && RestWafCircuitBreaker::is_waf_or_405(None, &body)
+            && is_waf_body
         {
             breaker.trip(
                 format!("HTTP {} WAF body at {url}", status.as_u16()),
                 now_ms,
             );
         }
-        anyhow::Error::new(parse_err).context(format!("invalid JSON from {url}"))
+        let ctx = if is_waf_body {
+            format!("awswaf challenge / invalid JSON from {url}")
+        } else {
+            format!("invalid JSON from {url}")
+        };
+        anyhow::Error::new(parse_err).context(ctx)
     })
+}
+
+/// Convenience wrapper stamping `SystemClock.now_unix_ms()` when no stateful breaker is passed.
+pub async fn check_response_waf_and_json_now<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    url: &str,
+) -> Result<T> {
+    use aleph_domain::{Clock, SystemClock};
+    check_response_waf_and_json(resp, url, None, SystemClock.now_unix_ms()).await
 }
 
 /// Perform one HTTP GET JSON request through the shared HTTP/2 WAF-aware guard.
@@ -260,6 +282,31 @@ mod tests {
                     .await;
             assert!(second.is_err());
             assert_eq!(hits.load(AtomicOrdering::Acquire), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn check_response_without_inline_breaker_preserves_waf_markers_for_observe_error() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (status_line, headers, body) in [
+            ("202 Accepted", "x-amzn-waf-action: captcha\r\n", "{}"),
+            (
+                "200 OK",
+                "",
+                "<html><script src=\"https://captcha.awswaf.com/awswafintegration.js\"></script></html>",
+            ),
+        ] {
+            let (url, _) = serve_once(status_line, headers, body).await;
+            let resp = client.get(&url).send().await.unwrap();
+            let err = check_response_waf_and_json::<serde_json::Value>(resp, &url, None, 1_000)
+                .await
+                .unwrap_err();
+            let outer_breaker = RestWafCircuitBreaker::new();
+            assert!(
+                outer_breaker.observe_error(&err, 2_000),
+                "expected outer observe_error to trip on {status_line}: {err:#}"
+            );
+            assert!(outer_breaker.is_tripped());
         }
     }
 }

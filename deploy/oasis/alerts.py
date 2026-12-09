@@ -94,7 +94,7 @@ def _evaluate_cross_venue_exposure(alerts, hold_keys, hold_prefixes, accounts):
         if persistent_errors:
             detail = "，".join(f"{v}({cnt}次:{err})" for v, cnt, err in sorted(persistent_errors))
             alerts.append(_alert(
-                "naked_exposure_monitor_degraded",
+                "cross_venue_monitor_degraded",
                 CRITICAL,
                 f"跨所仓位监控持续降级，裸敞口校验受阻（{detail}）",
             ))

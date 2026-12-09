@@ -586,6 +586,29 @@ ref_exchange_ids = [2]
             self.assertFalse(rep_reset["passed"])
             self.assertIn("dir_outside_systemd_read_write_paths", {v["code"] for v in rep_reset["violations"]})
 
+    def test_masked_and_dangling_systemd_unit_symlinks_handled_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            etc, sysd, var_lib = self._build_clean_fixture(Path(td))
+            # Masked unit symlink to /dev/null with a leftover drop-in must stay dormant, never parsed.
+            masked = sysd / "aleph-tx-masked.service"
+            masked.symlink_to("/dev/null")
+            masked_dropin = sysd / "aleph-tx-masked.service.d"
+            masked_dropin.mkdir(parents=True, exist_ok=True)
+            (masked_dropin / "99-override.conf").write_text(
+                f"[Service]\nExecStart=/opt/aleph-tx/current/bin/x --canary {etc}/missing.toml\n",
+                encoding="utf-8",
+            )
+            rep_masked = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertTrue(rep_masked["passed"], rep_masked["violations"])
+            self.assertIn("aleph-tx-masked.service", rep_masked["scanned"]["dormant_units"])
+
+            # Dangling unit symlink reports structured violation rather than crashing.
+            dangling = sysd / "aleph-tx-dangling.service"
+            dangling.symlink_to(Path(td) / "nonexistent.service")
+            rep_bad = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertFalse(rep_bad["passed"])
+            self.assertIn("broken_systemd_unit_symlink", {v["code"] for v in rep_bad["violations"]})
+
 
 if __name__ == "__main__":
     unittest.main()

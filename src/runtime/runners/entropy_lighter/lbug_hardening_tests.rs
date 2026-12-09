@@ -142,7 +142,7 @@ fn hl_state(coin: &str, szi: Option<&str>, time_ms: u64) -> String {
     .to_string()
 }
 
-fn build_test_handles(
+pub(super) fn build_test_handles(
     hl_url: String,
     bundle: EntropyLighterWsBundle,
 ) -> (LiveHandles, EntropyLighterConfig, HlPerpMarket) {
@@ -352,86 +352,6 @@ async fn fetch_live_books_prefers_raw_shm_over_lighter_rest_and_gates_rest_on_wa
     assert_eq!(lb.bid_px, d("100.25"));
     assert_eq!(lt_hits.load(Ordering::SeqCst), 1);
     assert_eq!(hl_hits.load(Ordering::SeqCst), hits_before_shm);
-
-    let _ = std::fs::remove_file(&bbo_path);
-    let _ = std::fs::remove_file(&depth_path);
-    hl_srv.abort();
-    lt_srv.abort();
-}
-
-#[tokio::test]
-async fn shutdown_book_fetch_skips_stale_shm_and_uses_fresh_rest_or_fails_closed() {
-    let hl_coin = EntropyLighterConfig::default().hl_coin;
-    let hl_coin_srv = hl_coin.clone();
-    let (hl_url, hl_srv) = spawn_mock_json(move |_, _| {
-        (
-            200,
-            "OK",
-            json!({
-                "coin": hl_coin_srv,
-                "time": 1_700_000_000_000_u64,
-                "levels": [
-                    [{"px": "101.0", "sz": "5.0", "n": 1}],
-                    [{"px": "101.2", "sz": "5.0", "n": 1}]
-                ]
-            })
-            .to_string(),
-        )
-    })
-    .await;
-    let (lt_url, lt_srv) = spawn_mock_json(|_, _| {
-        (
-            200,
-            "OK",
-            json!({
-                "code": 200,
-                "bids": [{"price": "101.1", "remaining_base_amount": "4.0"}],
-                "asks": [{"price": "101.3", "remaining_base_amount": "4.0"}]
-            })
-            .to_string(),
-        )
-    })
-    .await;
-
-    let (handles, mut cfg, _) = build_test_handles(hl_url, EntropyLighterWsBundle::disabled());
-    let (bbo_path, depth_path) = write_stale_test_shm(
-        &mut cfg,
-        "lbug040",
-        [(10_u8, 80.0, 80.5), (2_u8, 80.25, 80.75)],
-    );
-
-    let mut feed = super::ShmBookFeed::open_required(&cfg).unwrap();
-    let clock = SystemClock;
-    let (eb, lb) = super::venues::fetch_fresh_books_for_shutdown_with_lighter_url(
-        &mut feed,
-        &handles,
-        &lt_url,
-        &cfg,
-        1_700_000_000_000,
-        &clock,
-    )
-    .await
-    .unwrap();
-    assert_eq!(eb.bid_px, d("101.0"));
-    assert_eq!(lb.bid_px, d("101.1"));
-
-    handles
-        .ws
-        .waf_breaker
-        .trip("synthetic waf", 1_700_000_000_000);
-    assert!(
-        super::venues::fetch_fresh_books_for_shutdown_with_lighter_url(
-            &mut feed,
-            &handles,
-            &lt_url,
-            &cfg,
-            1_700_000_000_001,
-            &clock,
-        )
-        .await
-        .is_err(),
-        "shutdown book fetch must fail closed instead of pricing off stale raw SHM when REST is gated"
-    );
 
     let _ = std::fs::remove_file(&bbo_path);
     let _ = std::fs::remove_file(&depth_path);

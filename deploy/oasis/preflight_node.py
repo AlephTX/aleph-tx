@@ -764,6 +764,19 @@ def run_preflight_node(
     dormant_units: list[str] = []
     if systemd_dir is not None and systemd_dir.is_dir():
         for unit_path in sorted(systemd_dir.glob("aleph-tx-*.service")):
+            if unit_path.is_symlink():
+                if os.readlink(unit_path) == "/dev/null" or str(unit_path.resolve(strict=False)) == "/dev/null":
+                    dormant_units.append(unit_path.name)
+                    continue
+                if not unit_path.exists():
+                    violations.append({
+                        "check": "systemd_alignment",
+                        "code": "broken_systemd_unit_symlink",
+                        "unit": unit_path.name,
+                    })
+                    continue
+            if not unit_path.is_file():
+                continue
             info = parse_systemd_service(unit_path)
             cond_paths: list[str] = info["condition_paths"]
             if cond_paths and all(not Path(p).resolve(strict=False).exists() for p in cond_paths):

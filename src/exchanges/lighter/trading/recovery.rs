@@ -1,8 +1,7 @@
 //! REST recovery with terminal-order and account position evidence.
 
 use super::*;
-use crate::exchanges::lighter::rest_guard::check_response_waf_and_json;
-use aleph_domain::{Clock, SystemClock};
+use crate::exchanges::lighter::rest_guard::check_response_waf_and_json_now;
 use anyhow::{Context, ensure};
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, BTreeSet};
@@ -268,9 +267,8 @@ impl LighterTrading {
             ) {
                 self.invalidate_auth_token_cache();
             }
-            let now_ms = SystemClock.now_unix_ms();
             let response: OrderHistory =
-                check_response_waf_and_json(resp, "/api/v1/accountOrders", None, now_ms).await?;
+                check_response_waf_and_json_now(resp, "/api/v1/accountOrders").await?;
             ensure!(
                 response.code == 200,
                 "Lighter order reconciliation failed with code {}",
@@ -310,8 +308,7 @@ impl LighterTrading {
             .timeout(Duration::from_secs(2))
             .send()
             .await?;
-        let now_ms = SystemClock.now_unix_ms();
-        let book: Book = check_response_waf_and_json(resp, &book_url, None, now_ms).await?;
+        let book: Book = check_response_waf_and_json_now(resp, &book_url).await?;
         ensure!(
             book.code == 200,
             "Lighter recovery book returned code {}",

@@ -245,8 +245,8 @@ pub(crate) fn flat_tol_for_step(step_size: Decimal) -> Decimal {
 pub(crate) async fn flatten_residual_positions_live(
     ctx: &mut LiveExecCtx<'_>,
     cfg: &EntropyLighterConfig,
-    e_book: &NormalizedLegBook,
-    l_book: &NormalizedLegBook,
+    e_book: Option<&NormalizedLegBook>,
+    l_book: Option<&NormalizedLegBook>,
     now_ms: u64,
     outcome: &mut FlattenOutcome,
 ) {
@@ -268,7 +268,7 @@ pub(crate) async fn flatten_residual_positions_live(
             l_book,
         ),
     ] {
-        if inv.abs() > tol {
+        if let (true, Some(book)) = (inv.abs() > tol, book) {
             let flatten_buy = inv < Decimal::ZERO;
             let touch = if flatten_buy {
                 book.ask_px

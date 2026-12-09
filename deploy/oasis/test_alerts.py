@@ -625,9 +625,21 @@ class CrossVenueExposureAndNewUnitsTest(unittest.TestCase):
         res_pers = alerter.update(evaluate(persistent, summary(), NOW))
         keys_sev = {(a["key"], a["severity"]) for a in res_pers}
         self.assertIn(("naked_exposure_MU", CRITICAL), keys_sev)
-        self.assertIn(("naked_exposure_monitor_degraded", CRITICAL), keys_sev)
+        self.assertIn(("cross_venue_monitor_degraded", CRITICAL), keys_sev)
 
-        # Once Lighter recovers, degraded alert clears while delta-neutral position clears MU.
+        # Staggered recovery: Lighter recovers to ready while Arcus has 1 transient error;
+        # cross_venue_monitor_degraded MUST clear (not held by naked_exposure_), while naked_exposure_MU stays held.
+        staggered = {
+            **st_base,
+            "accounts": {
+                "Arcus": {"state": "error", "error": "timeout", "consecutive_errors": 1},
+                "Lighter": {"state": "ready", "positions": []},
+            },
+        }
+        res_stag = alerter.update(evaluate(staggered, summary(), NOW))
+        self.assertEqual([(a["key"], a["severity"]) for a in res_stag], [("naked_exposure_MU", CRITICAL)])
+
+        # Once both venues recover cleanly with flat net positions, all alerts clear.
         recovered = {
             **st_base,
             "accounts": {

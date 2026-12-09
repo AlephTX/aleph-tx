@@ -474,43 +474,126 @@ pub(crate) async fn fetch_live_books<C: Clock>(
     .await
 }
 
-/// Fetch fresh books for shutdown flatten: accepts SHM only when within `max_book_age_ms`,
-/// otherwise falls back to fresh REST books (or fails closed without using stale raw SHM).
+/// Per-leg freshness & BBO sanity check matching `BasisCore::book_problem`.
+pub(crate) fn is_fresh_leg_book(
+    book: &NormalizedLegBook,
+    now_ms: u64,
+    max_age_ms: u64,
+    max_skew_ms: u64,
+) -> bool {
+    now_ms > 0
+        && book.bid_px > Decimal::ZERO
+        && book.ask_px > book.bid_px
+        && book.bid_sz > Decimal::ZERO
+        && book.ask_sz > Decimal::ZERO
+        && book.receipt_ms > 0
+        && book.receipt_ms <= now_ms
+        && now_ms.saturating_sub(book.receipt_ms) <= max_age_ms
+        && book.source_ms > 0
+        && book.source_ms <= now_ms.saturating_add(max_skew_ms)
+        && now_ms.saturating_sub(book.source_ms) <= max_age_ms.saturating_add(max_skew_ms)
+}
+
+/// Resolve fresh books per needed leg for shutdown flatten without letting one venue's stale
+/// SHM or REST/WAF failure strand flattening an independent healthy leg.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn fetch_fresh_books_for_shutdown_with_lighter_url<C: Clock>(
     shm_feed: &mut Option<ShmBookFeed>,
     handles: &LiveHandles,
     lighter_base_url: &str,
     cfg: &EntropyLighterConfig,
     now_ms: u64,
+    need_entropy: bool,
+    need_lighter: bool,
     clock: &C,
-) -> Result<(NormalizedLegBook, NormalizedLegBook)> {
-    if let Some(feed) = shm_feed.as_mut()
-        && let Some((eb, lb)) = feed.read_books(cfg, now_ms)
-    {
-        return Ok((eb, lb));
-    }
-    if shm_feed.is_some() {
-        tracing::warn!(
-            hl_coin = %cfg.hl_coin,
-            lighter_market_id = cfg.lighter_market_id,
-            "SHM book stale or unavailable during shutdown flatten; falling back to fresh REST books"
-        );
-    }
-    let (hl_b, lt_b) = tokio::try_join!(
-        async {
-            let b = handles.hl_info.l2_book(&cfg.hl_coin).await?;
-            Ok::<_, anyhow::Error>(hl_validated_to_normalized(&b, clock.now_unix_ms()))
-        },
-        fetch_lighter_book_waf_aware(
-            &handles.http,
-            lighter_base_url,
-            cfg.lighter_market_id,
-            Some(&handles.ws.waf_breaker),
-            now_ms,
-            clock,
-        ),
-    )?;
-    Ok((hl_b, lt_b))
+) -> (
+    Option<Result<NormalizedLegBook>>,
+    Option<Result<NormalizedLegBook>>,
+) {
+    let raw_shm = shm_feed.as_mut().and_then(ShmBookFeed::read_books_raw);
+    let core_cfg = cfg.to_basis_core_config();
+    let fresh_hl = if need_entropy {
+        raw_shm
+            .as_ref()
+            .map(|(eb, _)| eb)
+            .filter(|b| {
+                is_fresh_leg_book(
+                    b,
+                    now_ms,
+                    core_cfg.max_primary_book_age_ms,
+                    core_cfg.max_venue_clock_skew_ms,
+                )
+            })
+            .cloned()
+    } else {
+        None
+    };
+    let fresh_lt = if need_lighter {
+        raw_shm
+            .as_ref()
+            .map(|(_, lb)| lb)
+            .filter(|b| {
+                is_fresh_leg_book(
+                    b,
+                    now_ms,
+                    core_cfg.max_hedge_book_age_ms,
+                    core_cfg.max_venue_clock_skew_ms,
+                )
+            })
+            .cloned()
+    } else {
+        None
+    };
+
+    let shm_present = shm_feed.is_some();
+    let resolve_e = async {
+        if !need_entropy {
+            return None;
+        }
+        if let Some(book) = fresh_hl {
+            return Some(Ok(book));
+        }
+        if shm_present {
+            tracing::warn!(
+                hl_coin = %cfg.hl_coin,
+                "HL SHM book stale or unavailable during shutdown flatten; falling back to HL REST"
+            );
+        }
+        Some(
+            handles
+                .hl_info
+                .l2_book(&cfg.hl_coin)
+                .await
+                .map(|b| hl_validated_to_normalized(&b, clock.now_unix_ms())),
+        )
+    };
+    let resolve_l = async {
+        if !need_lighter {
+            return None;
+        }
+        if let Some(book) = fresh_lt {
+            return Some(Ok(book));
+        }
+        if shm_present {
+            tracing::warn!(
+                lighter_market_id = cfg.lighter_market_id,
+                "Lighter SHM book stale or unavailable during shutdown flatten; falling back to Lighter REST"
+            );
+        }
+        Some(
+            fetch_lighter_book_waf_aware(
+                &handles.http,
+                lighter_base_url,
+                cfg.lighter_market_id,
+                Some(&handles.ws.waf_breaker),
+                now_ms,
+                clock,
+            )
+            .await,
+        )
+    };
+
+    tokio::join!(resolve_e, resolve_l)
 }
 
 pub(crate) struct LiveRefreshSnapshot {
@@ -631,4 +714,83 @@ pub(crate) async fn fetch_live_refresh_snapshot_with_lighter_url(
         lt_equity_fresh,
         lt_margin_used_usd,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_per_leg_isolation_and_freshness_gate() {
+        let fresh = NormalizedLegBook {
+            source_ms: 100_000,
+            receipt_ms: 100_000,
+            bid_px: Decimal::new(990, 1),
+            bid_sz: Decimal::ONE,
+            ask_px: Decimal::new(995, 1),
+            ask_sz: Decimal::ONE,
+            bids: vec![],
+            asks: vec![],
+        };
+        assert!(is_fresh_leg_book(&fresh, 100_500, 1_000, 500));
+        assert!(!is_fresh_leg_book(&fresh, 105_000, 1_000, 500));
+
+        let hl_coin = EntropyLighterConfig::default().hl_coin;
+        let hl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hl_addr = hl_listener.local_addr().unwrap();
+        let hl_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = hl_listener.accept().await {
+                let mut buf = [0_u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await;
+                let body = serde_json::json!({
+                    "coin": hl_coin,
+                    "time": 1_700_000_000_000_u64,
+                    "levels": [[{"px": "101.0", "sz": "5.0", "n": 1}], [{"px": "101.2", "sz": "5.0", "n": 1}]]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut s, resp.as_bytes()).await;
+            }
+        });
+        let (handles, cfg, _) = super::super::lbug_hardening_tests::build_test_handles(
+            format!("http://{hl_addr}"),
+            super::super::ws_state::EntropyLighterWsBundle::disabled(),
+        );
+        handles
+            .ws
+            .waf_breaker
+            .trip("synthetic waf", 1_700_000_000_000);
+        let mut no_shm = None;
+        let (eb_only, lb_none) = fetch_fresh_books_for_shutdown_with_lighter_url(
+            &mut no_shm,
+            &handles,
+            "http://127.0.0.1:9",
+            &cfg,
+            1_700_000_000_000,
+            true,
+            false,
+            &aleph_domain::SystemClock,
+        )
+        .await;
+        assert_eq!(eb_only.unwrap().unwrap().bid_px, Decimal::new(1010, 1));
+        assert!(lb_none.is_none());
+
+        let (eb_both, lb_both) = fetch_fresh_books_for_shutdown_with_lighter_url(
+            &mut no_shm,
+            &handles,
+            "http://127.0.0.1:9",
+            &cfg,
+            1_700_000_000_001,
+            true,
+            true,
+            &aleph_domain::SystemClock,
+        )
+        .await;
+        assert_eq!(eb_both.unwrap().unwrap().bid_px, Decimal::new(1010, 1));
+        assert!(lb_both.unwrap().is_err());
+        hl_srv.abort();
+    }
 }
