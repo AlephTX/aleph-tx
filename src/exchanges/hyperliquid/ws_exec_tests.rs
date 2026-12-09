@@ -68,6 +68,10 @@ async fn hl_ws_exec_filled_and_cancel_by_cloid_roundtrip_over_ws() {
                     )
                 } else {
                     assert_eq!(action_type, "cancelByCloid");
+                    assert_eq!(
+                        val["request"]["payload"]["action"]["f"],
+                        serde_json::json!(true)
+                    );
                     post_action_reply(
                         id,
                         r#"{"status":"ok","response":{"type":"cancelByCloid","data":{"statuses":["success"]}}}"#,
@@ -114,7 +118,8 @@ async fn hl_ws_exec_filled_and_cancel_by_cloid_roundtrip_over_ws() {
     let cancel = CancelByCloidAction::new(vec![
         CancelByCloidWire::new(110_002, "0x606627febc4649810000000000000102").unwrap(),
     ])
-    .unwrap();
+    .unwrap()
+    .with_fast(true);
     let cancel_statuses = cancel_hl_by_cloid_ws_or_rest(Some(&ws_arc), &trading, &cancel)
         .await
         .unwrap();

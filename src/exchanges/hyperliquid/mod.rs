@@ -36,6 +36,8 @@ pub use ws_exec::{
 };
 
 #[cfg(test)]
+mod fast_cancel_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod ws_exec_tests;

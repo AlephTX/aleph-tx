@@ -19,7 +19,7 @@ async fn try_cancel_hl_by_cloid(ctx: &LiveExecCtx<'_>, client_id: &str) {
     let Ok(wire) = CancelByCloidWire::new(ctx.handles.hl_market.asset_id, client_id) else {
         return;
     };
-    let Ok(action) = CancelByCloidAction::new(vec![wire]) else {
+    let Ok(action) = CancelByCloidAction::new(vec![wire]).map(|a| a.with_fast(true)) else {
         return;
     };
     if let Err(err) = cancel_hl_by_cloid_ws_or_rest(

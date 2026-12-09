@@ -150,6 +150,7 @@ pub async fn run_flatten_once(
             })
             .collect();
         for chunk in hl_cancels.chunks(100) {
+            // Keep fast=false here: flatten_cli cancels arbitrary external orders (potentially trigger orders).
             let _ = hl_trading
                 .cancel_orders(&CancelAction::new(chunk.to_vec())?)
                 .await?;

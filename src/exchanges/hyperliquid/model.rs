@@ -431,6 +431,10 @@ impl OrderAction {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CancelWire {
     pub a: u32,
@@ -441,6 +445,9 @@ pub struct CancelAction {
     #[serde(rename = "type")]
     kind: &'static str,
     pub cancels: Vec<CancelWire>,
+    /// Optional Hyperliquid fast-cancel mempool priority flag; must be omitted when false.
+    #[serde(skip_serializing_if = "is_false")]
+    pub f: bool,
 }
 impl CancelAction {
     pub fn new(cancels: Vec<CancelWire>) -> Result<Self> {
@@ -451,7 +458,13 @@ impl CancelAction {
         Ok(Self {
             kind: "cancel",
             cancels,
+            f: false,
         })
+    }
+
+    pub fn with_fast(mut self, fast: bool) -> Self {
+        self.f = fast;
+        self
     }
 }
 
@@ -475,6 +488,9 @@ pub struct CancelByCloidAction {
     #[serde(rename = "type")]
     kind: &'static str,
     pub cancels: Vec<CancelByCloidWire>,
+    /// Optional Hyperliquid fast-cancel mempool priority flag; must be omitted when false.
+    #[serde(skip_serializing_if = "is_false")]
+    pub f: bool,
 }
 
 impl CancelByCloidAction {
@@ -489,7 +505,13 @@ impl CancelByCloidAction {
         Ok(Self {
             kind: "cancelByCloid",
             cancels,
+            f: false,
         })
+    }
+
+    pub fn with_fast(mut self, fast: bool) -> Self {
+        self.f = fast;
+        self
     }
 }
 

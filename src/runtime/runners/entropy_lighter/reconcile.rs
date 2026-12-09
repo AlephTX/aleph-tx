@@ -725,7 +725,8 @@ pub(crate) async fn handle_entropy_statuses(
                 CancelByCloidWire::new(ctx.handles.hl_market.asset_id, order_req.client_id)
                     .map_err(|e| hl_err(e, Some(order_id)))?,
             ])
-            .map_err(|e| hl_err(e, Some(order_id)))?;
+            .map_err(|e| hl_err(e, Some(order_id)))?
+            .with_fast(true);
             let cancel_res = crate::exchanges::hyperliquid::cancel_hl_by_cloid_ws_or_rest(
                 ctx.handles.ws.hl_exec_ws.as_ref(),
                 &ctx.handles.hl_trading,

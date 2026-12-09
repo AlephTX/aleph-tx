@@ -4,8 +4,13 @@ use super::live_exec::{
     portfolio_slot_id, sync_portfolio_ledger,
 };
 use super::passive_entry::PassiveEntryMonitor;
+use super::portfolio_slot::NoopLiveGatewayBackend;
 use super::preflight::run_preflight_checks;
 use super::shutdown::{LiveLoopExit, finalize_live_shutdown};
+use super::telemetry::{
+    FillMarkoutSeed, PostFillMarkoutTracker, book_mid, emit_canary_heartbeat,
+    markout_telemetry_path,
+};
 use super::venues::{
     build_live_funding_clock, fetch_live_books, fetch_live_refresh_snapshot,
     parse_hl_market_position,
@@ -18,17 +23,15 @@ use crate::runtime::app_harness::{
     ProcessLockGuard, ShutdownLatch, lock_current_memory, pin_current_thread_core,
 };
 use crate::runtime::live_dispatch::default_live_exposure_ledger;
-use crate::runtime::live_gateway::{LiveGatewayBackend, LiveGatewayOp, LiveVenueGateway};
+use crate::runtime::live_gateway::LiveVenueGateway;
 use crate::strategy::basis_core::BasisMarketContext;
 use crate::strategy::sequential_basis::{
     SequentialAction, SequentialBasisEngine, SequentialBooksInput, SequentialLeg,
     SequentialLegTerminalInput,
 };
-use crate::transport::http_rest::RestOutcome;
-use aleph_domain::{Clock, SystemClock, VenueId, VenueMarketId};
-use aleph_exec::{ExecutionIntentKind, GatewayError, ReconcileSnapshot};
+use aleph_domain::{Clock, SystemClock, VenueId};
+use aleph_exec::ExecutionIntentKind;
 use anyhow::{Context, Result, bail};
-use async_trait::async_trait;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
@@ -42,35 +45,6 @@ const FUNDING_REFRESH_NS: u64 = 60_000_000_000;
 const LIGHTER_EQUITY_REST_REFRESH_NS: u64 = 60_000_000_000;
 const REFRESH_ERR_BACKOFF_NS: u64 = 5_000_000_000;
 const MAX_CONSECUTIVE_REFRESH_ERRORS: u32 = 10;
-
-struct NoopLiveGatewayBackend {
-    venue_id: VenueId,
-    clock: SystemClock,
-}
-
-#[async_trait]
-impl LiveGatewayBackend for NoopLiveGatewayBackend {
-    async fn execute_http_op(&self, _op: &LiveGatewayOp, _trace: [u64; 7]) -> RestOutcome {
-        RestOutcome::Rejected {
-            status: 501,
-            message: "direct leg executors handle REST dispatch".to_owned(),
-        }
-    }
-
-    async fn reconcile_open_orders(
-        &self,
-        market_id: VenueMarketId,
-    ) -> Result<ReconcileSnapshot, GatewayError> {
-        let now_ns = self.clock.now_unix_ns();
-        Ok(ReconcileSnapshot {
-            venue_id: self.venue_id,
-            market_id,
-            observed_unix_ns: now_ns,
-            open_orders: Vec::new(),
-            fill_watermark_unix_ns: now_ns,
-        })
-    }
-}
 
 pub async fn run_canary_live(
     config_path: &Path,
@@ -168,6 +142,8 @@ pub async fn run_canary_live(
         tail_risk_entry_ok: true,
     };
     let mut last_heartbeat_mono_ns: Option<u64> = None;
+    let mut markout_tracker = PostFillMarkoutTracker::new();
+    let markout_path = markout_telemetry_path(cfg.is_telemetry_path.as_ref());
     let mut cached_hl_market = handles.hl_market.clone();
     let mut cached_lt_funding_bps: Option<f64> =
         super::ws_state::fetch_lighter_funding_waf_aware(&handles, clock.now_unix_ms()).await;
@@ -375,6 +351,7 @@ pub async fn run_canary_live(
                 (e_book.bid_px, e_book.ask_px, l_book.bid_px, l_book.ask_px);
             let eval_now_ms = clock.now_unix_ms();
             let eval_mono_ns = clock.now_monotonic_ns().0.saturating_sub(started_mono_ns);
+            markout_tracker.poll_and_emit(eval_now_ms, &e_book, &l_book, markout_path.as_ref());
 
             let lt_bps_fresh = cached_lt_funding_bps.filter(|_| {
                 last_lt_funding_ok_ms > 0
@@ -511,6 +488,18 @@ pub async fn run_canary_live(
                             execute_live_leg_monitored(&mut exec_ctx, &req, Some(monitor)).await?;
 
                         let leg1_done_ms = clock.now_unix_ms();
+                        if filled_qty > Decimal::ZERO && avg_px > Decimal::ZERO {
+                            markout_tracker.record_fill(FillMarkoutSeed {
+                                client_id: &client_id,
+                                leg,
+                                is_buy,
+                                reduce_only,
+                                fill_ms: leg1_done_ms,
+                                fill_px: avg_px,
+                                decision_mid_e: book_mid(&e_book),
+                                decision_mid_l: book_mid(&l_book),
+                            });
+                        }
                         let (post_e_book, post_l_book) = fetch_live_books(
                             &mut shm_feed,
                             exec_ctx.handles,
@@ -757,18 +746,17 @@ pub async fn run_canary_live(
                 .is_none_or(|prev| hb_mono_ns.saturating_sub(prev) >= 60_000_000_000)
             {
                 last_heartbeat_mono_ns = Some(hb_mono_ns);
-                tracing::info!(
-                    hl_coin = %cfg.hl_coin,
-                    hl_eq = risk_state.last_hl_eq,
-                    lt_eq = risk_state.last_lt_eq,
-                    inv_entropy = %exec_ctx.engine.inv_entropy(),
-                    inv_lighter = %exec_ctx.engine.inv_lighter(),
-                    e_bid = %hb_e_bid,
-                    e_ask = %hb_e_ask,
-                    l_bid = %hb_l_bid,
-                    l_ask = %hb_l_ask,
-                    shm_verified = exec_ctx.handles.shm_verified,
-                    "live canary heartbeat"
+                emit_canary_heartbeat(
+                    &cfg.hl_coin,
+                    risk_state.last_hl_eq,
+                    risk_state.last_lt_eq,
+                    exec_ctx.engine.inv_entropy(),
+                    exec_ctx.engine.inv_lighter(),
+                    hb_e_bid,
+                    hb_e_ask,
+                    hb_l_bid,
+                    hb_l_ask,
+                    exec_ctx.handles.shm_verified,
                 );
             }
 

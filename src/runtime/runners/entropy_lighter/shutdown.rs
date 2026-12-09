@@ -108,7 +108,7 @@ pub(crate) async fn cancel_owned_venue_orders(ctx: &LiveExecCtx<'_>) -> usize {
         }
     }
     for chunk in cloid_wires.chunks(100) {
-        match CancelByCloidAction::new(chunk.to_vec()) {
+        match CancelByCloidAction::new(chunk.to_vec()).map(|a| a.with_fast(true)) {
             Ok(act) => {
                 if let Err(err) = crate::exchanges::hyperliquid::cancel_hl_by_cloid_ws_or_rest(
                     handles.ws.hl_exec_ws.as_ref(),

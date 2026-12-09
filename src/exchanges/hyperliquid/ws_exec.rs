@@ -15,7 +15,7 @@ use crate::transport::{
         PostOutcome, WsExecEvent, WsExecutionConfig, WsExecutionTransport, WsPostCodec, WsRpcReply,
     },
 };
-use aleph_domain::{Clock, LatencyTrace};
+use aleph_domain::{Clock, LatencyStage, LatencyTrace, SystemClock};
 use anyhow::Result;
 use std::{
     collections::BTreeMap,
@@ -530,34 +530,74 @@ pub async fn cancel_hl_by_cloid_ws_or_rest(
     hl_trading: &HyperliquidTrading,
     action: &CancelByCloidAction,
 ) -> Result<Vec<ExecutionStatus>> {
+    let clock = SystemClock;
     if let Some(ws_arc) = ws_exec {
         let mut ws = ws_arc.lock().await;
         ws.drain_events();
         if ws.is_connected() {
             let op = hl_trading.sign_cancel_by_cloid_ws_op(action).await?;
-            match ws
+            let mut trace = LatencyTrace::new();
+            let res = ws
                 .submit_action(
                     op,
                     "cancelByCloid",
                     action.cancels.len(),
                     hl_trading,
-                    None,
-                    None::<&aleph_domain::SystemClock>,
+                    Some(&mut trace),
+                    Some(&clock),
                 )
-                .await
-            {
-                Ok(statuses) => return Ok(statuses),
+                .await;
+            let submit_to_ack_ns =
+                trace.stage_delta_ns(LatencyStage::WireSent, LatencyStage::VenueAck);
+            match res {
+                Ok(statuses) => {
+                    tracing::info!(
+                        transport = "ws",
+                        fast = action.f,
+                        cancels = action.cancels.len(),
+                        submit_to_ack_ns,
+                        ok = true,
+                        "hl_cancel_by_cloid_latency"
+                    );
+                    return Ok(statuses);
+                }
                 Err(HlWsSubmitError::NotSent(reason)) => {
                     tracing::warn!(
                         error = %reason,
+                        fast = action.f,
+                        cancels = action.cancels.len(),
                         "HL WS cancelByCloid unsent; falling back to REST /exchange"
                     );
                 }
                 Err(HlWsSubmitError::DefiniteReject(err) | HlWsSubmitError::Uncertain(err)) => {
+                    tracing::info!(
+                        transport = "ws",
+                        fast = action.f,
+                        cancels = action.cancels.len(),
+                        submit_to_ack_ns,
+                        ok = false,
+                        "hl_cancel_by_cloid_latency"
+                    );
                     return Err(err);
                 }
             }
         }
     }
-    hl_trading.cancel_by_cloid(action).await
+    let transport = if ws_exec.is_some() {
+        "rest_fallback"
+    } else {
+        "rest"
+    };
+    let start_ns = clock.now_monotonic_ns();
+    let res = hl_trading.cancel_by_cloid(action).await;
+    let submit_to_ack_ns = clock.now_monotonic_ns().0.checked_sub(start_ns.0);
+    tracing::info!(
+        transport,
+        fast = action.f,
+        cancels = action.cancels.len(),
+        submit_to_ack_ns,
+        ok = res.is_ok(),
+        "hl_cancel_by_cloid_latency"
+    );
+    res
 }

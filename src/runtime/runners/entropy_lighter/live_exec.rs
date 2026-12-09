@@ -19,7 +19,7 @@ use crate::exchanges::lighter::trading::LighterTrading;
 use crate::exchanges::lighter::trading::pre_send::PlaceOrderPreSendError;
 use crate::execution::journal::{ExecutionJournal, ExecutionJournalRecord};
 use crate::execution::types::JournalNs;
-use crate::order_budget::{SharedPortfolioGrossLedger, looks_like_rate_limit_error};
+use crate::order_budget::looks_like_rate_limit_error;
 use crate::runtime::live_dispatch::{
     RelativeMonotonicClock, TypestateDraftParams, build_and_reserve_intent, decimal_to_price_ticks,
     decimal_to_size_lots, price_ticks_to_decimal, sanitize_slippage_bps, size_lots_to_decimal,
@@ -29,7 +29,7 @@ use crate::strategy::basis_core::NormalizedLegBook;
 use crate::strategy::sequential_basis::{
     EntropyLighterConfig, SequentialBasisEngine, SequentialLeg,
 };
-use aleph_domain::{Clock, LatencyStage, LatencyTrace, SystemClock};
+use aleph_domain::{Clock, LatencyTrace, SystemClock};
 use aleph_exec::{ExecutionIntentKind, ExposureReservationLedger, OmsSide, OmsTimeInForce};
 use anyhow::{Context, Result};
 use rust_decimal::Decimal;
@@ -63,150 +63,12 @@ pub(crate) struct LiveLegOrder<'a> {
     pub(crate) now_ms: u64,
 }
 
-pub(crate) fn portfolio_slot_id(cfg: &EntropyLighterConfig) -> String {
-    format!("{}:{}", cfg.hl_coin, cfg.lighter_market_id)
-}
-
-pub(crate) fn compute_slot_gross_components(
-    engine: &SequentialBasisEngine,
-    ref_px: f64,
-) -> Option<(f64, f64)> {
-    let filled_qty = (engine.inv_entropy().abs() + engine.inv_lighter().abs())
-        .to_f64()
-        .unwrap_or(f64::NAN);
-    let reserved_qty = engine
-        .oms()
-        .total_reserved_qty(None, None)
-        .max(Decimal::ZERO)
-        .to_f64()
-        .unwrap_or(f64::NAN);
-    if !filled_qty.is_finite() || !reserved_qty.is_finite() {
-        tracing::error!(
-            filled_qty,
-            reserved_qty,
-            "non-finite slot quantities when computing portfolio gross components; preserving prior ledger slot"
-        );
-        return None;
-    }
-    if (filled_qty > 0.0 || reserved_qty > 0.0) && (!ref_px.is_finite() || ref_px <= 0.0) {
-        tracing::error!(
-            ref_px,
-            filled_qty,
-            reserved_qty,
-            "invalid ref_px while holding filled or reserved exposure; refusing to overwrite portfolio ledger slot with zero"
-        );
-        return None;
-    }
-    if filled_qty == 0.0 && reserved_qty == 0.0 {
-        return Some((0.0, 0.0));
-    }
-    let filled_gross_usd = filled_qty * ref_px;
-    let in_flight_gross_usd = reserved_qty * ref_px;
-    if !filled_gross_usd.is_finite() || !in_flight_gross_usd.is_finite() {
-        tracing::error!(
-            ref_px,
-            filled_qty,
-            reserved_qty,
-            filled_gross_usd,
-            in_flight_gross_usd,
-            "non-finite portfolio gross notional; preserving prior ledger slot"
-        );
-        return None;
-    }
-    Some((filled_gross_usd, in_flight_gross_usd))
-}
-
-pub(crate) fn sync_portfolio_ledger(
-    portfolio: Option<&(SharedPortfolioGrossLedger, String, f64)>,
-    engine: &SequentialBasisEngine,
-    ref_px: f64,
-    now_ms: u64,
-) {
-    let Some((ledger, slot_id, _)) = portfolio else {
-        return;
-    };
-    let Some((filled_gross_usd, in_flight_gross_usd)) =
-        compute_slot_gross_components(engine, ref_px)
-    else {
-        return;
-    };
-    if let Err(err) = ledger.sync_slot_gross(slot_id, filled_gross_usd, in_flight_gross_usd, now_ms)
-    {
-        tracing::warn!(error = %err, slot_id, "failed to sync shared portfolio gross ledger");
-    }
-}
-
-pub(crate) fn check_and_reserve_portfolio_entry(
-    portfolio: &(SharedPortfolioGrossLedger, String, f64),
-    engine: &SequentialBasisEngine,
-    qty: Decimal,
-    limit_price: Decimal,
-    oracle_price: Decimal,
-    now_ms: u64,
-) -> Result<Option<&'static str>> {
-    let (ledger, slot_id, cap_usd) = portfolio;
-    let ref_px = limit_price
-        .to_f64()
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or_else(|| oracle_price.to_f64().unwrap_or(f64::NAN));
-    if !ref_px.is_finite() || ref_px <= 0.0 {
-        tracing::error!(
-            slot_id = slot_id.as_str(),
-            ref_px,
-            limit_price = %limit_price,
-            oracle_price = %oracle_price,
-            "invalid ref_px at portfolio cap reservation; blocking entry fail-closed"
-        );
-        return Ok(Some("portfolio_cap_invalid_ref_px"));
-    }
-
-    let filled_qty = (engine.inv_entropy().abs() + engine.inv_lighter().abs())
-        .to_f64()
-        .unwrap_or(f64::NAN);
-    let prior_reserved_qty = (engine.oms().total_reserved_qty(None, None) - qty)
-        .max(Decimal::ZERO)
-        .to_f64()
-        .unwrap_or(f64::NAN);
-    let candidate_qty = qty.max(Decimal::ZERO).to_f64().unwrap_or(f64::NAN);
-    if !filled_qty.is_finite() || !prior_reserved_qty.is_finite() || !candidate_qty.is_finite() {
-        tracing::error!(
-            slot_id = slot_id.as_str(),
-            filled_qty,
-            prior_reserved_qty,
-            candidate_qty,
-            "non-finite quantities at portfolio cap reservation; blocking entry fail-closed"
-        );
-        return Ok(Some("portfolio_cap_invalid_ref_px"));
-    }
-
-    let current_filled_gross_usd = filled_qty * ref_px;
-    let add_gross_usd = (prior_reserved_qty + 2.0 * candidate_qty) * ref_px;
-    if !current_filled_gross_usd.is_finite() || !add_gross_usd.is_finite() {
-        tracing::error!(
-            slot_id = slot_id.as_str(),
-            ref_px,
-            current_filled_gross_usd,
-            add_gross_usd,
-            "non-finite portfolio cap reservation notionals; blocking entry fail-closed"
-        );
-        return Ok(Some("portfolio_cap_invalid_ref_px"));
-    }
-
-    if !ledger
-        .try_reserve_entry(
-            slot_id,
-            current_filled_gross_usd,
-            add_gross_usd,
-            *cap_usd,
-            now_ms,
-        )?
-        .is_allowed()
-    {
-        return Ok(Some("portfolio_cap_blocked"));
-    }
-
-    Ok(None)
-}
+#[cfg(test)]
+pub(crate) use super::portfolio_slot::compute_slot_gross_components;
+pub(crate) use super::portfolio_slot::{
+    check_and_reserve_portfolio_entry, init_verified_portfolio_slot, portfolio_slot_id,
+    sync_portfolio_ledger,
+};
 
 pub(crate) fn estimate_leg_fee_usd(
     cfg: &EntropyLighterConfig,
@@ -329,20 +191,6 @@ pub(crate) async fn flatten_residual_positions_live(
     }
     outcome.residual_non_flat =
         ctx.engine.inv_entropy().abs() > e_tol || ctx.engine.inv_lighter().abs() > l_tol;
-}
-
-pub(crate) fn init_verified_portfolio_slot(
-    ledger: &SharedPortfolioGrossLedger,
-    slot_id: &str,
-    flat_start_verified: bool,
-    now_ms: u64,
-) -> Result<()> {
-    anyhow::ensure!(
-        flat_start_verified,
-        "refusing to reset SharedPortfolioGrossLedger slot '{slot_id}' without verified flat venues"
-    );
-    ledger.sync_slot_gross(slot_id, 0.0, 0.0, now_ms)?;
-    Ok(())
 }
 
 struct QuantizedLiveLeg {
@@ -504,6 +352,7 @@ pub(crate) async fn execute_live_leg_monitored(
 
     let gateway = ctx.gateway;
     let clock = ctx.clock;
+    let mut transport = "unknown";
     let outcome = async {
         match order_req.leg {
             SequentialLeg::Entropy => {
@@ -511,9 +360,15 @@ pub(crate) async fn execute_live_leg_monitored(
                     .hl_order
                     .context("missing pre-normalized Hyperliquid order")
                     .map_err(LegDispatchError::PreSubmit)?;
-                execute_entropy_leg(ctx, order_req, order, &mut trace, monitor).await
+                execute_entropy_leg(ctx, order_req, order, &mut trace, &mut transport, monitor)
+                    .await
             }
             SequentialLeg::Lighter => {
+                transport = if ctx.handles.ws.lighter_ws.is_some() {
+                    "lighter_ws"
+                } else {
+                    "rest"
+                };
                 execute_lighter_leg(
                     ctx,
                     order_req,
@@ -533,23 +388,23 @@ pub(crate) async fn execute_live_leg_monitored(
         SequentialLeg::Entropy => ctx.handles.cfg.hl_dex.as_str(),
         SequentialLeg::Lighter => "lighter_core",
     };
-    let ack = trace.get(LatencyStage::VenueAck);
+    let ack = trace.get(aleph_domain::LatencyStage::VenueAck);
     let ack_to_terminal_ns = if outcome.is_ok() && ack != 0 {
         completed.0.checked_sub(ack)
     } else {
         None
     };
-    tracing::info!(
+    super::telemetry::emit_order_latency(super::telemetry::OrderLatencyLog {
         venue,
-        network = ctx.handles.cfg.network.as_str(),
-        tif = ?order_req.time_in_force,
-        risk_to_signed_ns = trace.stage_delta_ns(LatencyStage::RiskAdmitted, LatencyStage::Signed),
-        signed_to_submit_ns = trace.stage_delta_ns(LatencyStage::Signed, LatencyStage::WireSent),
-        submit_to_ack_ns = trace.stage_delta_ns(LatencyStage::WireSent, LatencyStage::VenueAck),
+        network: ctx.handles.cfg.network.as_str(),
+        transport,
+        tif: order_req.time_in_force,
+        reduce_only: order_req.reduce_only,
+        is_buy: order_req.is_buy,
+        trace: &trace,
         ack_to_terminal_ns,
-        terminal_proven = outcome.is_ok(),
-        "track02_order_latency"
-    );
+        terminal_proven: outcome.is_ok(),
+    });
 
     if let Err(LegDispatchError::PreSubmit(ref err)) = outcome
         && let Err(jerr) = ctx.journal.append(&ExecutionJournalRecord::IntentTerminal {
@@ -579,6 +434,7 @@ async fn execute_entropy_leg(
     order_req: &LiveLegOrder<'_>,
     order: PerpOrder,
     trace: &mut LatencyTrace,
+    transport: &mut &'static str,
     monitor: Option<PassiveEntryMonitor<'_>>,
 ) -> std::result::Result<(Decimal, Decimal, Option<String>, String), LegDispatchError> {
     let mkt = &ctx.handles.hl_market;
@@ -586,7 +442,7 @@ async fn execute_entropy_leg(
         OrderWire::new(mkt.asset_id, &mkt.asset, &order).map_err(LegDispatchError::PreSubmit)?;
     let action = OrderAction::new(vec![wire]).map_err(LegDispatchError::PreSubmit)?;
     let before_pos = ctx.engine.inv_entropy();
-    let (statuses, _hl_transport) = match submit_hl_orders_ws_or_rest(
+    let (statuses, hl_transport) = match submit_hl_orders_ws_or_rest(
         ctx.handles.ws.hl_exec_ws.as_ref(),
         &ctx.handles.hl_trading,
         &action,
@@ -627,6 +483,7 @@ async fn execute_entropy_leg(
             }
         }
     };
+    *transport = hl_transport;
     ctx.engine
         .budget_mut()
         .record_success(SequentialLeg::Entropy);

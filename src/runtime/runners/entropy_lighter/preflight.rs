@@ -398,6 +398,12 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
             None
         }
     };
+    if !is_hl_mempool_priority_eligible(hl_user_abstraction.as_deref()) {
+        tracing::warn!(
+            user_abstraction = ?hl_user_abstraction,
+            "HL account uses unified/portfolio abstraction; Hyperliquid mempool prioritization only applies to Standard mode (~700-800ms expected vs ~380ms)"
+        );
+    }
     let hl_spot_state = if matches!(
         hl_user_abstraction.as_deref(),
         Some("unifiedAccount" | "portfolioMargin")
@@ -493,6 +499,10 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
     ))
 }
 
+pub(crate) fn is_hl_mempool_priority_eligible(user_abstraction: Option<&str>) -> bool {
+    !matches!(user_abstraction, Some("unifiedAccount" | "portfolioMargin"))
+}
+
 pub async fn run_canary_preflight<C: Clock>(
     config_path: &Path,
     env_path: &Path,
@@ -509,6 +519,9 @@ pub async fn run_canary_preflight<C: Clock>(
             "journal_clean": true,
             "network": cfg.network,
             "user_abstraction": handles.hl_user_abstraction,
+            "mempool_priority_eligible": is_hl_mempool_priority_eligible(
+                handles.hl_user_abstraction.as_deref()
+            ),
             "dry_run": cfg.dry_run,
             "live_enabled": cfg.live_enabled,
             "session_bands_wired": quiet_defects.session_bands_wired,
@@ -589,5 +602,14 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn hl_mempool_priority_eligibility_flags_unified_and_portfolio_accounts() {
+        assert!(!is_hl_mempool_priority_eligible(Some("unifiedAccount")));
+        assert!(!is_hl_mempool_priority_eligible(Some("portfolioMargin")));
+        assert!(is_hl_mempool_priority_eligible(Some("standard")));
+        assert!(is_hl_mempool_priority_eligible(Some("disabled")));
+        assert!(is_hl_mempool_priority_eligible(None));
     }
 }

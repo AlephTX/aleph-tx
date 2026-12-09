@@ -24,6 +24,7 @@ mod owned_positions;
 mod passive_entry;
 #[cfg(test)]
 mod passive_shutdown_tests;
+mod portfolio_slot;
 mod preflight;
 mod reconcile;
 mod reconcile_watermark;
@@ -33,6 +34,7 @@ mod shutdown;
 mod shutdown_recovery_tests;
 #[cfg(test)]
 mod sync_slot_gross_tests;
+mod telemetry;
 #[cfg(test)]
 mod tests;
 mod venues;
