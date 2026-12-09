@@ -63,11 +63,44 @@ pub(crate) struct LiveLegOrder<'a> {
     pub(crate) now_ms: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn settle_markout_post_fill(
+    tracker: &mut super::telemetry::PostFillMarkoutTracker,
+    shm_feed: &mut Option<super::ShmBookFeed>,
+    handles: &LiveHandles,
+    cfg: &EntropyLighterConfig,
+    clock: &SystemClock,
+    markout_path: Option<&std::path::PathBuf>,
+    order_req: &LiveLegOrder<'_>,
+    done_ms: u64,
+    filled_qty: Decimal,
+    avg_px: Decimal,
+    prev_books: (NormalizedLegBook, NormalizedLegBook),
+) -> (NormalizedLegBook, NormalizedLegBook) {
+    tracker.record_if_filled(
+        cfg,
+        order_req.client_id,
+        order_req.leg,
+        order_req.is_buy,
+        order_req.reduce_only,
+        done_ms,
+        filled_qty,
+        avg_px,
+        &prev_books.0,
+        &prev_books.1,
+        markout_path,
+    );
+    let post = super::venues::fetch_live_books(shm_feed, handles, cfg, done_ms, clock)
+        .await
+        .unwrap_or(prev_books);
+    tracker.poll_and_emit(done_ms, &post.0, &post.1, markout_path);
+    post
+}
+
+pub(crate) use super::portfolio_slot::{check_and_reserve_portfolio_entry, sync_portfolio_ledger};
 #[cfg(test)]
-pub(crate) use super::portfolio_slot::compute_slot_gross_components;
 pub(crate) use super::portfolio_slot::{
-    check_and_reserve_portfolio_entry, init_verified_portfolio_slot, portfolio_slot_id,
-    sync_portfolio_ledger,
+    compute_slot_gross_components, init_verified_portfolio_slot, portfolio_slot_id,
 };
 
 pub(crate) fn estimate_leg_fee_usd(
@@ -364,17 +397,13 @@ pub(crate) async fn execute_live_leg_monitored(
                     .await
             }
             SequentialLeg::Lighter => {
-                transport = if ctx.handles.ws.lighter_ws.is_some() {
-                    "lighter_ws"
-                } else {
-                    "rest"
-                };
                 execute_lighter_leg(
                     ctx,
                     order_req,
                     quantized.norm_qty,
                     quantized.norm_px,
                     &mut trace,
+                    &mut transport,
                 )
                 .await
             }
@@ -470,6 +499,11 @@ async fn execute_entropy_leg(
                     err: e,
                     expires_after_ms,
                 } => {
+                    *transport = if ctx.handles.ws.hl_exec_ws.is_some() {
+                        "ws_or_rest_uncertain"
+                    } else {
+                        "rest_uncertain"
+                    };
                     return super::hl_uncertain::reconcile_hl_uncertain_submit(
                         ctx,
                         order_req,
@@ -496,6 +530,7 @@ async fn execute_lighter_leg(
     norm_qty: Decimal,
     norm_px: Decimal,
     trace: &mut LatencyTrace,
+    transport: &mut &'static str,
 ) -> std::result::Result<(Decimal, Decimal, Option<String>, String), LegDispatchError> {
     let before_ev = ctx
         .handles
@@ -536,7 +571,7 @@ async fn execute_lighter_leg(
     };
     let journal = &mut *ctx.journal;
     let clock = ctx.clock;
-    let submit_res = ctx
+    let (submit_res, lt_transport) = ctx
         .handles
         .ws
         .place_lighter_leg_ws_preferred(
@@ -565,6 +600,7 @@ async fn execute_lighter_leg(
             },
         )
         .await;
+    *transport = lt_transport;
     match submit_res {
         Ok(res) => {
             let coi = Some(res.client_order_index);

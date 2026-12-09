@@ -196,3 +196,47 @@ pub(crate) fn init_verified_portfolio_slot(
     ledger.sync_slot_gross(slot_id, 0.0, 0.0, now_ms)?;
     Ok(())
 }
+
+pub(crate) fn open_verified_portfolio_ledger(
+    cfg: &EntropyLighterConfig,
+    flat_start_verified: bool,
+    now_ms: u64,
+) -> Result<Option<(SharedPortfolioGrossLedger, String, f64)>> {
+    match (
+        &cfg.portfolio_cap.ledger_path,
+        cfg.portfolio_cap.max_gross_notional_usd,
+    ) {
+        (Some(path), Some(cap_usd)) => {
+            let ledger = SharedPortfolioGrossLedger::open(path)?;
+            let slot_id = portfolio_slot_id(cfg);
+            init_verified_portfolio_slot(&ledger, &slot_id, flat_start_verified, now_ms)?;
+            Ok(Some((ledger, slot_id, cap_usd)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Fetch Lighter hourly funding rate (bps) once, observing any HTTP 405 / WAF error.
+pub(crate) async fn fetch_lighter_funding_waf_aware(
+    handles: &super::venues::LiveHandles,
+    now_ms: u64,
+) -> Option<f64> {
+    if handles.ws.waf_breaker.is_tripped() {
+        return None;
+    }
+    match super::venues::fetch_lighter_hourly_funding_bps(
+        &handles.http,
+        handles.lighter_domain.rest_url(),
+        handles.cfg.lighter_market_id,
+        Some(&handles.ws.waf_breaker),
+        now_ms,
+    )
+    .await
+    {
+        Ok(rate) => rate,
+        Err(err) => {
+            handles.ws.waf_breaker.observe_error(&err, now_ms);
+            None
+        }
+    }
+}

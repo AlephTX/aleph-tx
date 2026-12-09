@@ -350,7 +350,9 @@ impl EntropyLighterWsBundle {
         }
     }
 
-    /// Submit one Lighter order via WS `jsonapi/sendtx` when ready, or HTTP mock/fallback.
+    /// Submit one Lighter order via WS `jsonapi/sendtx` when ready, or HTTP mock/fallback,
+    /// returning the dispatch result paired with exact transport label (`lighter_ws`,
+    /// `rest_fallback`, or `rest`).
     pub(crate) async fn place_lighter_leg_ws_preferred<F>(
         &self,
         lt: &LighterTrading,
@@ -359,12 +361,20 @@ impl EntropyLighterWsBundle {
         clock: &SystemClock,
         trace: &mut LatencyTrace,
         on_signed: F,
-    ) -> std::result::Result<LighterOrderResult, PlaceOrderPreSendError>
+    ) -> (
+        std::result::Result<LighterOrderResult, PlaceOrderPreSendError>,
+        &'static str,
+    )
     where
         F: FnOnce(&SignedOrderIdentity) -> Result<()>,
     {
         if let Some(ref ws_arc) = self.lighter_ws {
             let mut ws = ws_arc.lock().await;
+            let transport = if ws.has_exec_transport() && (ws.is_ws_ready() || params.reduce_only) {
+                "lighter_ws"
+            } else {
+                "rest_fallback"
+            };
             let res = lt
                 .place_order_ws_preferred(params, Some(&mut *ws), now_ms, |id| {
                     trace.set_signed(clock.now_monotonic_ns());
@@ -378,10 +388,12 @@ impl EntropyLighterWsBundle {
             {
                 self.waf_breaker.observe_error(err, clock.now_unix_ms());
             }
-            return res;
+            return (res, transport);
         }
-        lt.place_order_with_trace(params, on_signed, Some(trace))
-            .await
+        let res = lt
+            .place_order_with_trace(params, on_signed, Some(trace))
+            .await;
+        (res, "rest")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -748,6 +760,7 @@ impl EntropyLighterWsBundle {
             |_| Ok(()),
         )
         .await
+        .0
         .map(|_| ())
         .map_err(|e| match e {
             PlaceOrderPreSendError::PreSubmit(err)
@@ -756,30 +769,7 @@ impl EntropyLighterWsBundle {
     }
 }
 
-/// Fetch Lighter hourly funding rate (bps) once, observing any HTTP 405 / WAF error.
-pub(crate) async fn fetch_lighter_funding_waf_aware(
-    handles: &super::venues::LiveHandles,
-    now_ms: u64,
-) -> Option<f64> {
-    if handles.ws.waf_breaker.is_tripped() {
-        return None;
-    }
-    match super::venues::fetch_lighter_hourly_funding_bps(
-        &handles.http,
-        handles.lighter_domain.rest_url(),
-        handles.cfg.lighter_market_id,
-        Some(&handles.ws.waf_breaker),
-        now_ms,
-    )
-    .await
-    {
-        Ok(rate) => rate,
-        Err(err) => {
-            handles.ws.waf_breaker.observe_error(&err, now_ms);
-            None
-        }
-    }
-}
+pub(crate) use super::portfolio_slot::fetch_lighter_funding_waf_aware;
 
 /// Perform one HTTP GET JSON request without retries on HTTP 405 / AWS WAF.
 pub(crate) async fn get_json_waf_aware<T: DeserializeOwned>(

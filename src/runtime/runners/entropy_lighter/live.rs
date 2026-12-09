@@ -1,16 +1,13 @@
 use super::live_exec::{
     LiveExecCtx, LiveLegOrder, check_and_reserve_portfolio_entry, estimate_leg_fee_usd,
-    execute_live_leg, execute_live_leg_monitored, flat_tol_for_step, init_verified_portfolio_slot,
-    portfolio_slot_id, sync_portfolio_ledger,
+    execute_live_leg, execute_live_leg_monitored, flat_tol_for_step, settle_markout_post_fill,
+    sync_portfolio_ledger,
 };
 use super::passive_entry::PassiveEntryMonitor;
-use super::portfolio_slot::NoopLiveGatewayBackend;
+use super::portfolio_slot::{NoopLiveGatewayBackend, open_verified_portfolio_ledger};
 use super::preflight::run_preflight_checks;
 use super::shutdown::{LiveLoopExit, finalize_live_shutdown};
-use super::telemetry::{
-    FillMarkoutSeed, PostFillMarkoutTracker, book_mid, emit_canary_heartbeat,
-    markout_telemetry_path,
-};
+use super::telemetry::{PostFillMarkoutTracker, emit_canary_heartbeat, markout_telemetry_path};
 use super::venues::{
     build_live_funding_clock, fetch_live_books, fetch_live_refresh_snapshot,
     parse_hl_market_position,
@@ -18,7 +15,7 @@ use super::venues::{
 use super::{ShmBookFeed, append_is_record, check_kill_switch, load_config};
 use crate::daily_loss::{DailyLossGuard, utc_day_now};
 use crate::execution::journal::ExecutionJournal;
-use crate::order_budget::{SharedPortfolioGrossLedger, looks_like_rate_limit_error};
+use crate::order_budget::looks_like_rate_limit_error;
 use crate::runtime::app_harness::{
     ProcessLockGuard, ShutdownLatch, lock_current_memory, pin_current_thread_core,
 };
@@ -97,23 +94,8 @@ pub async fn run_canary_live(
     engine.update_entropy_market_policy(Some(&handles.hl_market));
     journal.append(&engine.session_start_journal_record(session_epoch, clock.now_unix_ns()))?;
 
-    let portfolio_ledger = match (
-        &cfg.portfolio_cap.ledger_path,
-        cfg.portfolio_cap.max_gross_notional_usd,
-    ) {
-        (Some(path), Some(cap_usd)) => {
-            let ledger = SharedPortfolioGrossLedger::open(path)?;
-            let slot_id = portfolio_slot_id(&cfg);
-            init_verified_portfolio_slot(
-                &ledger,
-                &slot_id,
-                handles.flat_start_verified,
-                clock.now_unix_ms(),
-            )?;
-            Some((ledger, slot_id, cap_usd))
-        }
-        _ => None,
-    };
+    let portfolio_ledger =
+        open_verified_portfolio_ledger(&cfg, handles.flat_start_verified, clock.now_unix_ms())?;
 
     let gateway = LiveVenueGateway::http_only(
         VenueId::ENTROPY,
@@ -405,7 +387,7 @@ pub async fn run_canary_live(
                         time_in_force: aleph_exec::OmsTimeInForce::Ioc,
                         now_ms,
                     };
-                    let (filled, _, _, _) = execute_live_leg(&mut exec_ctx, &req).await?;
+                    let (filled, avg_px, _, _) = execute_live_leg(&mut exec_ctx, &req).await?;
                     if filled > Decimal::ZERO {
                         let signed = if is_buy { filled } else { -filled };
                         let (mut inv_e, mut inv_l) =
@@ -415,6 +397,19 @@ pub async fn run_canary_live(
                             SequentialLeg::Lighter => inv_l += signed,
                         }
                         let ts = clock.now_unix_ms();
+                        markout_tracker.record_if_filled(
+                            &cfg,
+                            &cid,
+                            leg,
+                            is_buy,
+                            reduce_only,
+                            ts,
+                            filled,
+                            avg_px,
+                            &e_book,
+                            &l_book,
+                            markout_path.as_ref(),
+                        );
                         exec_ctx
                             .engine
                             .reconcile_positions(inv_e, inv_l, ts, ts, ts);
@@ -488,27 +483,20 @@ pub async fn run_canary_live(
                             execute_live_leg_monitored(&mut exec_ctx, &req, Some(monitor)).await?;
 
                         let leg1_done_ms = clock.now_unix_ms();
-                        if filled_qty > Decimal::ZERO && avg_px > Decimal::ZERO {
-                            markout_tracker.record_fill(FillMarkoutSeed {
-                                client_id: &client_id,
-                                leg,
-                                is_buy,
-                                reduce_only,
-                                fill_ms: leg1_done_ms,
-                                fill_px: avg_px,
-                                decision_mid_e: book_mid(&e_book),
-                                decision_mid_l: book_mid(&l_book),
-                            });
-                        }
-                        let (post_e_book, post_l_book) = fetch_live_books(
+                        let (post_e_book, post_l_book) = settle_markout_post_fill(
+                            &mut markout_tracker,
                             &mut shm_feed,
                             exec_ctx.handles,
                             &cfg,
-                            leg1_done_ms,
                             clock,
+                            markout_path.as_ref(),
+                            &req,
+                            leg1_done_ms,
+                            filled_qty,
+                            avg_px,
+                            (e_book, l_book),
                         )
-                        .await
-                        .unwrap_or((e_book, l_book));
+                        .await;
                         let leg1_fee_px = if avg_px > Decimal::ZERO {
                             avg_px
                         } else {
@@ -566,15 +554,20 @@ pub async fn run_canary_live(
                             let (f2, p2, oid2, st2) =
                                 execute_live_leg(&mut exec_ctx, &req2).await?;
                             let leg2_done_ms = clock.now_unix_ms();
-                            let (post2_e_book, post2_l_book) = fetch_live_books(
+                            let (post2_e_book, post2_l_book) = settle_markout_post_fill(
+                                &mut markout_tracker,
                                 &mut shm_feed,
                                 exec_ctx.handles,
                                 &cfg,
-                                leg2_done_ms,
                                 clock,
+                                markout_path.as_ref(),
+                                &req2,
+                                leg2_done_ms,
+                                f2,
+                                p2,
+                                (post_e_book, post_l_book),
                             )
-                            .await
-                            .unwrap_or((post_e_book, post_l_book));
+                            .await;
                             let leg2_fee_px = if p2 > Decimal::ZERO {
                                 p2
                             } else {
@@ -634,15 +627,20 @@ pub async fn run_canary_live(
                                 let (uw_filled, uw_avg_px, uw_oid, uw_status) =
                                     execute_live_leg(&mut exec_ctx, &uw_req).await?;
                                 let uw_done_ms = clock.now_unix_ms();
-                                (cur_e_book, cur_l_book) = fetch_live_books(
+                                (cur_e_book, cur_l_book) = settle_markout_post_fill(
+                                    &mut markout_tracker,
                                     &mut shm_feed,
                                     exec_ctx.handles,
                                     &cfg,
-                                    uw_done_ms,
                                     clock,
+                                    markout_path.as_ref(),
+                                    &uw_req,
+                                    uw_done_ms,
+                                    uw_filled,
+                                    uw_avg_px,
+                                    (cur_e_book, cur_l_book),
                                 )
-                                .await
-                                .unwrap_or((cur_e_book, cur_l_book));
+                                .await;
                                 let uw_fee_px = if uw_avg_px > Decimal::ZERO {
                                     uw_avg_px
                                 } else {
@@ -706,10 +704,20 @@ pub async fn run_canary_live(
                     let (uw_filled, uw_avg_px, uw_oid, uw_status) =
                         execute_live_leg(&mut exec_ctx, &uw_req).await?;
                     let uw_done_ms = clock.now_unix_ms();
-                    let (post_e_book, post_l_book) =
-                        fetch_live_books(&mut shm_feed, exec_ctx.handles, &cfg, uw_done_ms, clock)
-                            .await
-                            .unwrap_or((e_book, l_book));
+                    let (post_e_book, post_l_book) = settle_markout_post_fill(
+                        &mut markout_tracker,
+                        &mut shm_feed,
+                        exec_ctx.handles,
+                        &cfg,
+                        clock,
+                        markout_path.as_ref(),
+                        &uw_req,
+                        uw_done_ms,
+                        uw_filled,
+                        uw_avg_px,
+                        (e_book, l_book),
+                    )
+                    .await;
                     let uw_fee_px = if uw_avg_px > Decimal::ZERO {
                         uw_avg_px
                     } else {
@@ -764,6 +772,7 @@ pub async fn run_canary_live(
         }
     }
     .await;
+    markout_tracker.flush_all(markout_path.as_ref());
 
     let exit_reason = match loop_res {
         Ok(exit) => exit,

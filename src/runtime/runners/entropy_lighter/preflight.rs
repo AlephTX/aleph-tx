@@ -398,11 +398,19 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
             None
         }
     };
-    if !is_hl_mempool_priority_eligible(hl_user_abstraction.as_deref()) {
-        tracing::warn!(
-            user_abstraction = ?hl_user_abstraction,
-            "HL account uses unified/portfolio abstraction; Hyperliquid mempool prioritization only applies to Standard mode (~700-800ms expected vs ~380ms)"
-        );
+    match is_hl_mempool_priority_eligible(hl_user_abstraction.as_deref()) {
+        Some(true) => {}
+        Some(false) => {
+            tracing::warn!(
+                user_abstraction = ?hl_user_abstraction,
+                "HL account uses non-Standard abstraction; Hyperliquid mempool prioritization only applies to Standard mode (~700-800ms expected vs ~380ms)"
+            );
+        }
+        None => {
+            tracing::warn!(
+                "HL userAbstraction could not be verified; mempool priority eligibility is unknown"
+            );
+        }
     }
     let hl_spot_state = if matches!(
         hl_user_abstraction.as_deref(),
@@ -499,8 +507,9 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
     ))
 }
 
-pub(crate) fn is_hl_mempool_priority_eligible(user_abstraction: Option<&str>) -> bool {
-    !matches!(user_abstraction, Some("unifiedAccount" | "portfolioMargin"))
+/// Fail-closed allowlist for HL mempool prioritization: only explicit Standard modes qualify.
+pub(crate) fn is_hl_mempool_priority_eligible(user_abstraction: Option<&str>) -> Option<bool> {
+    user_abstraction.map(|mode| matches!(mode, "disabled" | "default" | "standard"))
 }
 
 pub async fn run_canary_preflight<C: Clock>(
@@ -605,11 +614,28 @@ mod tests {
     }
 
     #[test]
-    fn hl_mempool_priority_eligibility_flags_unified_and_portfolio_accounts() {
-        assert!(!is_hl_mempool_priority_eligible(Some("unifiedAccount")));
-        assert!(!is_hl_mempool_priority_eligible(Some("portfolioMargin")));
-        assert!(is_hl_mempool_priority_eligible(Some("standard")));
-        assert!(is_hl_mempool_priority_eligible(Some("disabled")));
-        assert!(is_hl_mempool_priority_eligible(None));
+    fn hl_mempool_priority_eligibility_uses_fail_closed_standard_allowlist() {
+        assert_eq!(
+            is_hl_mempool_priority_eligible(Some("unifiedAccount")),
+            Some(false)
+        );
+        assert_eq!(
+            is_hl_mempool_priority_eligible(Some("portfolioMargin")),
+            Some(false)
+        );
+        assert_eq!(
+            is_hl_mempool_priority_eligible(Some("dexAbstraction")),
+            Some(false)
+        );
+        assert_eq!(
+            is_hl_mempool_priority_eligible(Some("standard")),
+            Some(true)
+        );
+        assert_eq!(is_hl_mempool_priority_eligible(Some("default")), Some(true));
+        assert_eq!(
+            is_hl_mempool_priority_eligible(Some("disabled")),
+            Some(true)
+        );
+        assert_eq!(is_hl_mempool_priority_eligible(None), None);
     }
 }
