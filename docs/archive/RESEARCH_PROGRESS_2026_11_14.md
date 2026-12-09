@@ -46,8 +46,8 @@ The current official account-types page specifies 200 ms additional
 Maker/Cancel latency for RH Standard. This newly checked rule does not
 rewrite the older 300 ms research assumption or the frozen prospective run.
 Binance A/B requires separate receipt/availability evidence and a new frozen
-window. See the [execution audit](archive/EXECUTION_CLOCK_REVIEW_2026_11_14.md) and
-[priority venue design](archive/PRIORITY_VENUE_RESEARCH_DESIGN_2026_11_14.md).
+window. See the [execution audit](EXECUTION_CLOCK_REVIEW_2026_11_14.md) and
+[priority venue design](PRIORITY_VENUE_RESEARCH_DESIGN_2026_11_14.md).
 
 ## Execution and incentive review
 
@@ -444,7 +444,7 @@ reserve. Existing collectors and services were not restarted.
 The local reversal hypothesis now has an offline entry gate and paired
 runner, with the original ETH baseline retained as the economic control.
 Its parameters, source-age rules and 1/5/30-second fill diagnostics are
-specified in the [runbook](TEN_HOUR_RESEARCH.md#core-local-participation-probe).
+specified in the [runbook](../TEN_HOUR_RESEARCH.md#core-local-participation-probe).
 This is a fixed mechanism probe, not the fitted classifier suggested by
 the external review. It uses local entry evidence while retaining the
 baseline fair-value reference, cancellation delays and exit controls.
@@ -569,7 +569,7 @@ execution or basis cost; the earlier +1.04 bps/hour snapshot is not a
 persistent-rate assumption. Published rates still need payment marks and
 contract/position coverage to become simulated cash flows. Acknowledged trade-feed coverage for the new Arcus capture and BULK
 funding remain separate gaps.
-[Funding sources and transformations](RESEARCH_DATA_SOURCES.md#november-14-funding-supplement)
+[Funding sources and transformations](../RESEARCH_DATA_SOURCES.md#november-14-funding-supplement)
 
 Preserved evidence includes `public-funding-review-20261114T025117Z`,
 `arcus-funding-supplement-20261114T025903Z` and
@@ -755,7 +755,7 @@ or live execution. The final review matched all 31 Linux-tested source files
 against the current local snapshot. The initial turnover sensitivity snapshot
 predates the subsequent wrapper config-hash checks; engine and policy
 semantics are unchanged, and each snapshot retains its own identity manifest.
-[Runbook and reproduction flags](TEN_HOUR_RESEARCH.md#independent-scheduling-and-input-admission)
+[Runbook and reproduction flags](../TEN_HOUR_RESEARCH.md#independent-scheduling-and-input-admission)
 
 The collection milestone is now a usable baseline corpus, not full-platform
 economic coverage. Indexed Extended/Core basis is still waiting for its
@@ -777,7 +777,7 @@ are research budgets, not demonstrated margin capacity. Zero-cost turnover
 and the explicit 4 bps paid-turnover allowance are different experiments;
 the latter cannot pass a zero-cost claim. Every accepted run needs ten
 continuous decision hours, separately measured warm-up and final exits.
-[Measurement contract](TEN_HOUR_RESEARCH.md)
+[Measurement contract](../TEN_HOUR_RESEARCH.md)
 
 The supplied external review identifies useful candidates, but its single
 snapshot and 76-minute diagnostic do not establish a ten-hour edge. In
@@ -865,7 +865,7 @@ Some jobs overlap in markets or channels; overlapping observations cannot
 be counted twice as market time. This is not yet a single consolidated,
 deduplicated venue-wide repository. Preserve the original files and lineage;
 merge complementary sources by receipt time with explicit deduplication and
-gap checks. [Archive contract](PUBLIC_MARKET_ARCHIVE.md)
+gap checks. [Archive contract](../PUBLIC_MARKET_ARCHIVE.md)
 
 The inventory scanner now discovers the newer `hyperliquid-public-*`,
 `public-venues-*` and index-smoke campaigns and exact `metadata` directories.
@@ -886,7 +886,7 @@ windows with final inventory and both legs' costs reconciled.
 
 ## Binance 同机链路与下一窗口冻结（2026-11-14 16:04 BJT）
 
-审计修复先完成提交并推送 `2d5a5c7`。随后新增公开 Binance 单币 BBO、同进程精确时间归档、独立盘口编译和研究专用方向风险过滤；协议见 [Binance A/B](BINANCE_REFERENCE_AB.md)。原有两份其他工作文档未修改或暂存。
+审计修复先完成提交并推送 `2d5a5c7`。随后新增公开 Binance 单币 BBO、同进程精确时间归档、独立盘口编译和研究专用方向风险过滤；协议见 [Binance A/B](../BINANCE_REFERENCE_AB.md)。原有两份其他工作文档未修改或暂存。
 
 **新连续验证尚未开始，没有新的十小时盈利结论。** 90 秒 Oasis 同机探测已封存，共 127,842 条消息，覆盖 RH/Core、Arcus、BULK、Entropy、TradeXYZ；Binance BTC/ETH/NVDA/SNDK 均有 BBO。ETH 原始 51,884 条 BBO 全部通过本轮字段、时钟差诊断和原始序号检查。全归档同进程序号验证通过，队列消费延迟最大约 4.31 ms。源时间与本机接收差值中位数约 18–21 ms，仅为未校时差值。
 

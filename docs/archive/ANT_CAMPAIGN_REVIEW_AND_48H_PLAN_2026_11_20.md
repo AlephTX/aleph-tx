@@ -55,10 +55,10 @@ Claude 短板报告和本地完整库存周期研究已经表明：1 秒待撤�
 
 ## 3. 已实施的第一批代码
 
-1. [Arcus 定时撤单](../src/exchanges/arcus/scheduled_cancel.rs)：`ArcusSigner::schedule_cancel` 使用官方 legacy Scheme 2；签名时间纳秒、撤单时间微秒，严格检查 5 秒至 5 分钟窗口，不通过取整放行边界外请求。账户级与市场级是独立 scope；无 time 为该 scope 的 disarm。
-2. [REST](../src/exchanges/arcus/rest.rs)：`ArcusTrading::schedule_cancel` 只将 HTTP 200 且地址、子账户、市场、deadline、status 全部匹配的回执作为成功；到达时已过期、202、损坏/错位响应、503 都不算保护成功。400/401/403/429 分类为拒绝，无自动重试、无自动 disarm、无输出私有响应体。
-3. [离线规则工具](../scripts/audit_ant_campaign.py)：只允许三种固定公共数据请求。快照独立目录、正常 TLS、请求开始和接收时间分别记载、哈希/大小/身份检查。两处 Arcus 费率交叉比对，检查 session/价格带、HL growth mode/scale；四腿费用按明确分母计算，不将积分当现金。
-4. [合成回归](../scripts/test_audit_ant_campaign.py)及 Rust 假交易所测试覆盖签名、单位、scope、过期、拒绝和未知结果；元数据错误、费率变更、折扣取消、重复身份、时钟与内容篡改均不能取得一致性结果。
+1. [Arcus 定时撤单](../../src/exchanges/arcus/scheduled_cancel.rs)：`ArcusSigner::schedule_cancel` 使用官方 legacy Scheme 2；签名时间纳秒、撤单时间微秒，严格检查 5 秒至 5 分钟窗口，不通过取整放行边界外请求。账户级与市场级是独立 scope；无 time 为该 scope 的 disarm。
+2. [REST](../../src/exchanges/arcus/rest.rs)：`ArcusTrading::schedule_cancel` 只将 HTTP 200 且地址、子账户、市场、deadline、status 全部匹配的回执作为成功；到达时已过期、202、损坏/错位响应、503 都不算保护成功。400/401/403/429 分类为拒绝，无自动重试、无自动 disarm、无输出私有响应体。
+3. [离线规则工具](../../scripts/audit_ant_campaign.py)：只允许三种固定公共数据请求。快照独立目录、正常 TLS、请求开始和接收时间分别记载、哈希/大小/身份检查。两处 Arcus 费率交叉比对，检查 session/价格带、HL growth mode/scale；四腿费用按明确分母计算，不将积分当现金。
+4. [合成回归](../../scripts/test_audit_ant_campaign.py)及 Rust 假交易所测试覆盖签名、单位、scope、过期、拒绝和未知结果；元数据错误、费率变更、折扣取消、重复身份、时钟与内容篡改均不能取得一致性结果。
 
 这是接口与研究准入工具，**尚未将 DMS 接入 live supervisor**。没有生成或运行新的实盘 profile。现有 `place_limit` 不会因新增接口而自动获得 session/band/DMS 保护；后续必须在监督器风险边界接线。DMS HTTP 成功也不是订单终结、仓位归零或释放 reserve 的证据。
 

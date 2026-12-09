@@ -14,6 +14,13 @@ inventory, cash, loss controls and funding across the entire interval.
 Storage shards may change; trading state must not restart with each shard.
 Ten flat-start hourly runs remain ten short diagnostics.
 
+Deterministic fault simulation (`cross_venue dst-sim --seed SEED [--steps N]`
+and `tests/dst_chaos_sim.rs`) checks recovery invariants offline and does not
+substitute for a sealed unit. Replay binds its clocks to recorded availability
+and reconciles delayed funding settlement evidence before a slot counts as
+settled cash; until then it reports `unverified_settlement_slots` and
+`unverified_forecast_funding_estimate_usd`.
+
 Freeze the configuration and window before execution. Previously inspected
 history is historical validation, not untouched out-of-sample evidence.
 Paired variants may share tape, but repeated configurations do not create
@@ -43,6 +50,9 @@ Run these commands only against reviewed public research directories:
 
 The research scripts require Python 3.11 or newer. `make test-research`
 runs their offline synthetic regressions and is included in `make test`.
+It discovers only `scripts/`; regressions that live under `scripts/archive/`
+need `PYTHONPATH=scripts:scripts/archive python3 -m unittest discover -s
+scripts/archive -p 'test_*.py'`.
 
 ```sh
 python3 scripts/inventory_public_sources.py /path/to/public-research \
@@ -179,6 +189,11 @@ allowance, not a cap on realized loss or an observed cost estimate. Preserve
 the original independent turnover, fee and loss limits. Do not pool volume
 across arms or discard feed-gap failures. The 750 ms trade preflight runs
 once per input; passing timing does not certify feed continuity.
+
+`scripts/replay_turnover_cost_curve.py` extends that grid: `--tight-002-caps`
+replaces the six caps with `0/0.02/0.1/0.5/1/2/4/8` bps, `--basis-risk-ablation`
+adds the frozen basis-risk reserve mechanism as its own arms, and `--workers`
+selects one or two concurrent engines.
 
 `diagnose_cycles` adds optional offline attribution without changing orders:
 
@@ -321,7 +336,7 @@ cargo build --locked --release --features research-replay \
 python3 scripts/replay_ten_hour_scenarios.py /path/to/campaign \
   target/release/maker_replay target/release/cross_venue \
   config.example.toml /path/to/public-market-terms.json /path/to/new-study
-python3 scripts/replay_ten_hour_arbitrage.py target/release/cross_venue \
+python3 scripts/archive/replay_ten_hour_arbitrage.py target/release/cross_venue \
   /path/to/BTC-freshest.ndjson.zst /path/to/new-arbitrage-study
 ```
 
@@ -409,7 +424,7 @@ the same terminal drain as the native Hyperliquid baseline. A fee override
 is recorded as a sensitivity case. Public fees are account assumptions.
 
 ```sh
-python3 scripts/replay_ten_hour_arbitrage.py target/release/cross_venue \
+python3 scripts/archive/replay_ten_hour_arbitrage.py target/release/cross_venue \
   /path/to/ETH-lighter-extended.ndjson.zst /path/to/new-eth-basis-study \
   --route lighter-extended --public-archive /path/to/venue-archive --start-ms UTC_MS
 ```

@@ -1,8 +1,10 @@
 # 开源量化全栈与对抗式 AI 研究台深度研究及 AlephTX 改进方案（2026-12-02）
 
-> **边界与合规声明（`HEAD = 73669cc`）**：本文档为只读深度研究与架构演进建议，基于对 X 推文 [`@helicerat0x/status/2127810737418457197`](https://x.com/helicerat0x/status/2127810737418457197)（含 3 张配图、引用文章与论文）、9 个开源量化仓库的 2025–2026 一手核验、业界机构量化工程实践，以及对 AlephTX 现行源码的逐行审阅。当前三条赛道（`01_quant_profit`、`02_hedge_arbitrage`、`03_incentive_turnover`）继续严格维持 **`HOLD`**（零实盘下单、撤单、重启或部署）；`W35–W39` 已重分类为**已消耗诊断样本**，**`W41–W43` 为唯一未触碰 OOS 留出集**；冻结模块 [`inventory_neutral_mm.rs`](../src/strategy/inventory_neutral_mm.rs) 与 [`feeder/shm/`](../feeder/shm/) 保持零修改。
+> **边界与合规声明（`HEAD = 73669cc`）**：本文档为只读深度研究与架构演进建议，基于对 X 推文 [`@helicerat0x/status/2127810737418457197`](https://x.com/helicerat0x/status/2127810737418457197)（含 3 张配图、引用文章与论文）、9 个开源量化仓库的 2025–2026 一手核验、业界机构量化工程实践，以及对 AlephTX 现行源码的逐行审阅。当前三条赛道（`01_quant_profit`、`02_hedge_arbitrage`、`03_incentive_turnover`）继续严格维持 **`HOLD`**（零实盘下单、撤单、重启或部署）；`W35–W39` 已重分类为**已消耗诊断样本**，**`W41–W43` 为唯一未触碰 OOS 留出集**；冻结模块 [`inventory_neutral_mm.rs`](../../src/strategy/inventory_neutral_mm.rs) 与 [`feeder/shm/`](../../feeder/shm) 保持零修改。
 
 **Top-Line Summary：** 目标推文表面的“9 个 GitHub 仓库 = 基金 `\$300k` 量化全栈”将开源脚手架误等同于生产基础设施（9 仓仅 2 个是实盘执行引擎，其余多为研究/绘图/SDK 甚至失效入口），但其引用的 **Builder / Breaker / 不可篡改 Harness / 负结果记忆账本** 长文方法论及实证论文直击 AI 量化“拟合过去却死在未见样本”的核心痛点。对照源码现状，AlephTX 在低延迟 SHM/WAL 执行底座、湖仓与微秒归因上已显著领先该开源清单，但在**静默合规缺陷防线、回测—实盘同核收敛、物理隔离的留出集与一键 Breaker 压测、自相关统计修正与统一 Tear-Sheet、以及稀缺 L1 配额组合调度**上存在明确可落地的补强空间。
+
+> **状态更新（2026-12-09）**：本文保留 2026-12-02 的原始调研口径，下列事实已变化。`src/bin/` 现有 11 个顶层入口；`arcus_rh_turnover`、`arcus_xyz_basis`、`entropy_lighter_basis` 已是薄壳，主体位于 `src/runtime/runners/*`，并新增 `arcus_lighter_basis`。`scripts/quant_breaker_suite.py`、`scripts/quant_tearsheet.py`、`scripts/dead_hypothesis_gate.py` 已存在。`.claude/settings.json` 已有非空 `deny` 与 `PreToolUse` 钩子（`.claude/hooks/guard_sealed_holdout.py`、`guard_secrets_and_live.py`）。`src/strategy/portfolio_risk.rs` 已被 `cross_venue`、`multiday_carry.rs`、`cross_venue_router.rs` 与 `carry_caps.rs` 引用。`directional_alpha.rs`、`funding_basis_carry.rs`、`track_coordinator.rs`、`stat_arb.rs` 已从仓库删除，且不存在 `legacy/` 目录。`scripts/` 现有 195 个顶层 Python 文件（含子目录共 304 个）。
 
 ---
 
@@ -104,33 +106,33 @@
 结合前述研究对标与对本仓库全量静态审阅，当前阻止策略高效迭代与安全推进实盘的 **6 大结构性现状** 如下：
 
 #### 1. “静默合理型缺陷”实证命中（直接呼应 `arXiv:2610.21846`）
-- **实盘 P0 Bug — `sync_portfolio_ledger` 双倍复计已成交持仓**：在 [`src/bin/entropy_lighter_basis.rs#L602-L630`](../src/bin/entropy_lighter_basis.rs#L602-L630) 中，`L624-L625` 先计算 `reserved_gross_usd = filled_gross_usd + reserved_qty * safe_px`，紧接着 `L626` 将其作为第 3 个参数传给 [`SharedPortfolioGrossLedger::sync_slot_gross`](../src/order_budget.rs#L829-L855)；而 `sync_slot_gross` 内部（`L851`）会再加一次 `filled_gross_usd`，导致写入跨进程 `flock` 账本的实际金额变成 **`2 * filled_gross_usd + reserved_qty * safe_px`**。该缺陷不会触发编译或运行报错，却会在实盘成交后**将 `\$500` 多进程组合上限的有效额度悄悄腰斩**。
-- **预登记门禁口径矛盾**：[`src/strategy/basis_replay.rs`](../src/strategy/basis_replay.rs#L2848-L2890) 将 `current_reserved_gross_notional_usd()` 叠加在含浮盈亏的实时 MTM `current_gross_notional_usd()` 之上。结果即便开仓预留 `0` 越界，仅仅 `+0.5%` 的正常价格波动就会使峰值到达 `\$500.54–\$502.72`，在 `W35–W39` 上导致 `reserved_within_cap <= cap + 0.01` **全军覆没（`0/9`）**，而 `gross_within_2pct_mtm` 全过（`9/9`）。目前 `W41–W43` 预登记文件中的 `strict_reserved_within_cap: true` 与实际门禁脚本硬断言之间若不事前拆分口径，将在盲测时造成误杀。
+- **实盘 P0 Bug — `sync_portfolio_ledger` 双倍复计已成交持仓**：在 [`src/bin/entropy_lighter_basis.rs#L602-L630`](../../src/bin/entropy_lighter_basis.rs#L602-L630) 中，`L624-L625` 先计算 `reserved_gross_usd = filled_gross_usd + reserved_qty * safe_px`，紧接着 `L626` 将其作为第 3 个参数传给 [`SharedPortfolioGrossLedger::sync_slot_gross`](../../src/order_budget.rs#L829-L855)；而 `sync_slot_gross` 内部（`L851`）会再加一次 `filled_gross_usd`，导致写入跨进程 `flock` 账本的实际金额变成 **`2 * filled_gross_usd + reserved_qty * safe_px`**。该缺陷不会触发编译或运行报错，却会在实盘成交后**将 `\$500` 多进程组合上限的有效额度悄悄腰斩**。
+- **预登记门禁口径矛盾**：[`src/strategy/basis_replay.rs`](../../src/strategy/basis_replay.rs#L2848-L2890) 将 `current_reserved_gross_notional_usd()` 叠加在含浮盈亏的实时 MTM `current_gross_notional_usd()` 之上。结果即便开仓预留 `0` 越界，仅仅 `+0.5%` 的正常价格波动就会使峰值到达 `\$500.54–\$502.72`，在 `W35–W39` 上导致 `reserved_within_cap <= cap + 0.01` **全军覆没（`0/9`）**，而 `gross_within_2pct_mtm` 全过（`9/9`）。目前 `W41–W43` 预登记文件中的 `strict_reserved_within_cap: true` 与实际门禁脚本硬断言之间若不事前拆分口径，将在盲测时造成误杀。
 
 #### 2. 执行核孤岛化与回测—实盘状态机分裂（对照 `NautilusTrader`）
 - **4 个二进制各自为政**：统计 `src/bin/` 下的 10 个可执行入口（共 12 个文件）：
-  - **`0 / 10` 导入 `aleph_tx::transport`**（[`src/transport/`](../src/transport/) 仅在策略库和私流编解码内被局部引用）；
-  - **仅 `3 / 10` 部分导入 `aleph_tx::execution`**：[`entropy_lighter_basis.rs`](../src/bin/entropy_lighter_basis.rs) 仅导入 `ExecutionJournal` 并把 `UnifiedOms` 委托给 `SequentialBasisEngine`，但自己仍实例化老旧 `OrderTracker`、绕过 `CancelLeaseSupervisor`（[`dms.rs`](../crates/aleph-exec/src/dms.rs)）且实盘直接裸调 REST；[`arcus_rh_turnover.rs`](../src/bin/arcus_rh_turnover.rs)（`10,056` 行）用自建 `ArcusMakerOms`；[`arcus_xyz_basis.rs`](../src/bin/arcus_xyz_basis.rs)（`9,030` 行）用自建 `BasisJournal`。全仓并存 **3 套 OMS 与 3 套 Journal**。
-- **Track 2 回测引擎未驱动实盘核心**：[`src/strategy/basis_replay.rs`](../src/strategy/basis_replay.rs)（`5,942` 行）**并没有调用**实盘状态机 [`SequentialBasisEngine`](../src/strategy/sequential_basis.rs)（`5,302` 行），而是在 `BasisCoreEngine` 之上独立重写了 `ReplaySession`、`pending_legs` 与风控门控；且 `basis_replay.rs` **从未调用 `record_rate_limit`**（没有模拟交易所突发 `HTTP 429` 冷却，导致此前报告中 `429 = 0`），也未注入随机 RTT 延迟抖动。
+  - **`0 / 10` 导入 `aleph_tx::transport`**（[`src/transport/`](../../src/transport) 仅在策略库和私流编解码内被局部引用）；
+  - **仅 `3 / 10` 部分导入 `aleph_tx::execution`**：[`entropy_lighter_basis.rs`](../../src/bin/entropy_lighter_basis.rs) 仅导入 `ExecutionJournal` 并把 `UnifiedOms` 委托给 `SequentialBasisEngine`，但自己仍实例化老旧 `OrderTracker`、绕过 `CancelLeaseSupervisor`（[`dms.rs`](../../crates/aleph-exec/src/dms.rs)）且实盘直接裸调 REST；[`arcus_rh_turnover.rs`](../../src/bin/arcus_rh_turnover.rs)（`10,056` 行）用自建 `ArcusMakerOms`；[`arcus_xyz_basis.rs`](../../src/bin/arcus_xyz_basis.rs)（`9,030` 行）用自建 `BasisJournal`。全仓并存 **3 套 OMS 与 3 套 Journal**。
+- **Track 2 回测引擎未驱动实盘核心**：[`src/strategy/basis_replay.rs`](../../src/strategy/basis_replay.rs)（`5,942` 行）**并没有调用**实盘状态机 [`SequentialBasisEngine`](../../src/strategy/sequential_basis.rs)（`5,302` 行），而是在 `BasisCoreEngine` 之上独立重写了 `ReplaySession`、`pending_legs` 与风控门控；且 `basis_replay.rs` **从未调用 `record_rate_limit`**（没有模拟交易所突发 `HTTP 429` 冷却，导致此前报告中 `429 = 0`），也未注入随机 RTT 延迟抖动。
 
 #### 3. 对抗式研发闭环与密封留出集的物理防线缺位（对照 `@helicerat0x` 长文与 `Quant-Arena`）
 - **强项**：AlephTX 已经建成了跨模型交叉审校纪律（Gemini 只读复算就成功拦截了上述两项 P0 缺陷）、连续 10h 验证单元、SHA-256 固定二进制与 RFC-3161 TSA 时间戳。
 - **痛点**：
-  - **`W35–W39` 为何退化为“已消耗诊断样本”**：当历史窗口落在可读盘路径后，随着代码从 `db0ee4d → 892590f → 73669cc` 演进，人在无物理阻断的情况下对同一批样本做了 Phase 4 → C1 v2 → Phase 5 → v5 → v5b 多轮重跑与复盘。查看 [`.claude/settings.json#L32`](../.claude/settings.json#L32) 可见 `"deny": []` 为空，仓内**零 `.claude/agents/` 角色文件**，也**零 `PreToolUse` 密封路径隔离钩子**。
-  - **缺一键式自动化 Breaker 压测台**：`Ex-NVDA` 留一标的斩首（此前正是它揭露出慢波段 `97.74%` 收益来自单标 NVDA）目前仅硬编码在 [`scripts/run_oos_validation_gate.py`](../scripts/run_oos_validation_gate.py) 的 W15 检查里，没有作为所有候选策略晋级前的统一强制 Breaker 套件。
-  - **负结果记忆停留在散文**：`.agent-state/research/methodology_inventory.ndjson` 虽已累计 `981` 行，但前后 Schema 漂移，且全仓仅 [`scripts/audit_multiple_testing_overfitting.py#L345-L347`](../scripts/audit_multiple_testing_overfitting.py#L345-L347) 读过一次它的**行数**；已证伪路线（`B0`、`t50_iso0`、无条件 `VVV`、高频 `G4` 等）只靠人工阅读交接文档约束，没有脚本运行前的自动化拒绝门槛。
+  - **`W35–W39` 为何退化为“已消耗诊断样本”**：当历史窗口落在可读盘路径后，随着代码从 `db0ee4d → 892590f → 73669cc` 演进，人在无物理阻断的情况下对同一批样本做了 Phase 4 → C1 v2 → Phase 5 → v5 → v5b 多轮重跑与复盘。查看 [`.claude/settings.json#L32`](../../.claude/settings.json#L32) 可见 `"deny": []` 为空，仓内**零 `.claude/agents/` 角色文件**，也**零 `PreToolUse` 密封路径隔离钩子**。
+  - **缺一键式自动化 Breaker 压测台**：`Ex-NVDA` 留一标的斩首（此前正是它揭露出慢波段 `97.74%` 收益来自单标 NVDA）目前仅硬编码在 [`scripts/run_oos_validation_gate.py`](../../scripts/run_oos_validation_gate.py) 的 W15 检查里，没有作为所有候选策略晋级前的统一强制 Breaker 套件。
+  - **负结果记忆停留在散文**：`.agent-state/research/methodology_inventory.ndjson` 虽已累计 `981` 行，但前后 Schema 漂移，且全仓仅 [`scripts/audit_multiple_testing_overfitting.py#L345-L347`](../../scripts/audit_multiple_testing_overfitting.py#L345-L347) 读过一次它的**行数**；已证伪路线（`B0`、`t50_iso0`、无条件 `VVV`、高频 `G4` 等）只靠人工阅读交接文档约束，没有脚本运行前的自动化拒绝门槛。
 
 #### 4. 统计自相关修正与标准化 Tear-Sheet 缺口（对照 `QuantStats` / `ML4T`）
-- [`scripts/audit_multiple_testing_overfitting.py`](../scripts/audit_multiple_testing_overfitting.py) 已实现 PSR、DSR、MinTRL、CSCV-PBO；[`scripts/live_attribution.py`](../scripts/live_attribution.py) 已实现毫秒 `ASOF JOIN` Markout；[`scripts/score_strategy_arms.py`](../scripts/archive/score_strategy_arms.py) 与 [`dashboard/src/analytics.ts`](../dashboard/src/analytics.ts) 已覆盖核心实盘运维指标。
+- [`scripts/audit_multiple_testing_overfitting.py`](../../scripts/audit_multiple_testing_overfitting.py) 已实现 PSR、DSR、MinTRL、CSCV-PBO；[`scripts/live_attribution.py`](../../scripts/live_attribution.py) 已实现毫秒 `ASOF JOIN` Markout；[`scripts/score_strategy_arms.py`](../../scripts/archive/score_strategy_arms.py) 与 [`dashboard/src/analytics.ts`](../../dashboard/src/analytics.ts) 已覆盖核心实盘运维指标。
 - **核心短板**：全仓库 **0 处 Newey–West HAC 自相关修正**（此前小时级 `DSR ≈ 1` 受自相关与 `N_eff ≈ 1.35` 放大正是该缺口的直接后果）；Politis–Romano 平稳块自助法在 3 个 Python 脚本中各自重复实现；全仓 **0 处 Sortino、Calmar、Ulcer Index 或 Underwater 回撤持续期分布**；离线多实验回放之间缺少一份标准的单页对比 Tear-Sheet。
 
 #### 5. 组合资金与稀缺 L1 配额调度粗放（对照 `PyPortfolioOpt` / `Riskfolio-Lib`）
-- [`src/strategy/portfolio_risk.rs`](../src/strategy/portfolio_risk.rs)（`1,291` 行）已完整写好反波动率权重、`stress_rho_floor = 0.70` 危机相关性收缩、Euler 风险贡献、VaR/ES、分数 Kelly 与回撤刹车，但 **0 个实盘二进制调用它**。
-- 在 Track 2 组合回放（[`src/strategy/basis_replay.rs#L3872-L3945`](../src/strategy/basis_replay.rs#L3872-L3945)）中，全部 10 个标的均使用静态均匀上限（`clip_usd = \$50`、`max_notional = \$100`），并按堆时间戳 **先到先得（FCFS）** 抢占 `\$500` 总槽位与共享 `40 creates/min` L1 配额——在 `cap500` 压测下触发了 **`42,684–49,339` 次组合上限拦截** 与 **`19–233` 次限频拦截**，让低边缘机会频繁挤占高期望收益标的的宝贵配额。
+- [`src/strategy/portfolio_risk.rs`](../../src/strategy/portfolio_risk.rs)（`1,291` 行）已完整写好反波动率权重、`stress_rho_floor = 0.70` 危机相关性收缩、Euler 风险贡献、VaR/ES、分数 Kelly 与回撤刹车，但 **0 个实盘二进制调用它**。
+- 在 Track 2 组合回放（[`src/strategy/basis_replay.rs#L3872-L3945`](../../src/strategy/basis_replay.rs#L3872-L3945)）中，全部 10 个标的均使用静态均匀上限（`clip_usd = \$50`、`max_notional = \$100`），并按堆时间戳 **先到先得（FCFS）** 抢占 `\$500` 总槽位与共享 `40 creates/min` L1 配额——在 `cap500` 压测下触发了 **`42,684–49,339` 次组合上限拦截** 与 **`19–233` 次限频拦截**，让低边缘机会频繁挤占高期望收益标的的宝贵配额。
 
 #### 6. 研究脚本碎片化与死代码债务（对照 `Qlib` / `ML4T`）
-- [`scripts/`](../scripts/) 下共有 **201 个 Python 文件**（113 个业务脚本 + 88 个测试），其中包含 `26` 个 `*replay*.py` 与 `26` 个 `research_*.py` 大量重复造轮子；[`scripts/lakehouse_grid.py#L25-L41`](../scripts/lakehouse_grid.py#L25-L41) 硬编码仅支持 `w19/w23/w24`，[`scripts/causal_book_forecast.py#L268-L270`](../scripts/archive/causal_book_forecast.py#L268-L270) 硬编码单一 `6h/4h` 切分，全仓缺乏可复用的 **Purged & Embargoed K-Fold / CPCV** 交叉验证器。
-- [`src/strategy/`](../src/strategy/) 中存在 **`7,640` 行零实盘调用的死代码**（`directional_alpha.rs` 2,015 行、`funding_basis_carry.rs` 1,654 行、`track_coordinator.rs` 666 行、`stat_arb.rs` 1,892 行、`cross_sectional.rs` 1,413 行），且核心引擎和二进制文件普遍膨胀至 `5,000–10,000+` 行单体结构，显著拉高多 Agent 协作时的理解与审查成本。
+- [`scripts/`](../../scripts) 下共有 **201 个 Python 文件**（113 个业务脚本 + 88 个测试），其中包含 `26` 个 `*replay*.py` 与 `26` 个 `research_*.py` 大量重复造轮子；[`scripts/lakehouse_grid.py#L25-L41`](../../scripts/lakehouse_grid.py#L25-L41) 硬编码仅支持 `w19/w23/w24`，[`scripts/causal_book_forecast.py#L268-L270`](../../scripts/archive/causal_book_forecast.py#L268-L270) 硬编码单一 `6h/4h` 切分，全仓缺乏可复用的 **Purged & Embargoed K-Fold / CPCV** 交叉验证器。
+- [`src/strategy/`](../../src/strategy) 中存在 **`7,640` 行零实盘调用的死代码**（`directional_alpha.rs` 2,015 行、`funding_basis_carry.rs` 1,654 行、`track_coordinator.rs` 666 行、`stat_arb.rs` 1,892 行、`cross_sectional.rs` 1,413 行），且核心引擎和二进制文件普遍膨胀至 `5,000–10,000+` 行单体结构，显著拉高多 Agent 协作时的理解与审查成本。
 
 ---
 
@@ -140,7 +142,7 @@
 1. **绝不用 NautilusTrader / LEAN 重写低延迟核心**：我们的 Go 12 槽 SHM、128B V2 私有事件环、Lighter CGo 3 通道签名器、Arcus/HIP-3 适配与写前双所恢复屏障已远超通用开源框架的定制深度，迁移只会丧失确定性并重踩协议坑。
 2. **绝不把 `gs-quant`、`vectorbt` 或 `quantstats` 接入生产或真值裁决链路**：前两者各有商业闭源壁垒或股票日频局限，`quantstats` 存在 252 天年化与多列污染隐患，不得充当收益/风险真值来源。
 3. **绝不在无物理留出集与多重检验门禁下启动 `Qlib RD-Agent` 式自动挖因子**：否则只会以机器速度复现 `Quant-Arena`“样本内节节高、样本外归零”的过拟合灾难。
-4. **绝不越界触碰冻结区与未开封样本**：任何阶段都严禁改动 [`inventory_neutral_mm.rs`](../src/strategy/inventory_neutral_mm.rs) 与 [`feeder/shm/`](../feeder/shm/)；除按预登记盲测入口授权运行外，严禁在研发迭代中提前窥探 `W41–W43`。
+4. **绝不越界触碰冻结区与未开封样本**：任何阶段都严禁改动 [`inventory_neutral_mm.rs`](../../src/strategy/inventory_neutral_mm.rs) 与 [`feeder/shm/`](../../feeder/shm)；除按预登记盲测入口授权运行外，严禁在研发迭代中提前窥探 `W41–W43`。
 
 ---
 
@@ -164,15 +166,15 @@ flowchart LR
 #### Phase 0：止血与留出集物理防泄密（立即执行 · `W41–W43` 盲测裁决前，1–2 天）
 
 1. **`QS-IMP-01` · 修复 `sync_portfolio_ledger` 2× 复计并固化“6 大静默缺陷” Pre-flight 自检**
-   - **依据**：`arXiv:2610.21846` 静默合理型缺陷警示 + [`src/bin/entropy_lighter_basis.rs#L624-L626`](../src/bin/entropy_lighter_basis.rs#L624-L626) 实锤 bug。
+   - **依据**：`arXiv:2610.21846` 静默合理型缺陷警示 + [`src/bin/entropy_lighter_basis.rs#L624-L626`](../../src/bin/entropy_lighter_basis.rs#L624-L626) 实锤 bug。
    - **实施步骤**：
-     1. 将 [`sync_portfolio_ledger`](../src/bin/entropy_lighter_basis.rs#L602-L630) 第 `L626` 行传给 [`SharedPortfolioGrossLedger::sync_slot_gross`](../src/order_budget.rs#L829-L855) 的第 3 参数由 `reserved_gross_usd` 修正为纯在途量 **`reserved_qty * safe_px`**（或直接拆出 `in_flight_gross_usd` 局部变量，消除歧义）。
-     2. 在 [`order_budget.rs`](../src/order_budget.rs) 或 `entropy_lighter_basis.rs` 新增单元/跨进程回归测试：模拟双进程各持仓 `$200` 后再同步账本，断言全组合剩余可用额度确为 `$100` 而非错误归零。
+     1. 将 [`sync_portfolio_ledger`](../../src/bin/entropy_lighter_basis.rs#L602-L630) 第 `L626` 行传给 [`SharedPortfolioGrossLedger::sync_slot_gross`](../../src/order_budget.rs#L829-L855) 的第 3 参数由 `reserved_gross_usd` 修正为纯在途量 **`reserved_qty * safe_px`**（或直接拆出 `in_flight_gross_usd` 局部变量，消除歧义）。
+     2. 在 [`order_budget.rs`](../../src/order_budget.rs) 或 `entropy_lighter_basis.rs` 新增单元/跨进程回归测试：模拟双进程各持仓 `$200` 后再同步账本，断言全组合剩余可用额度确为 `$100` 而非错误归零。
      3. 在 `scripts/replay_trade_preflight.py` 或统一启动自检器中增设对标 `arXiv:2610.21846` 的 **6 大静默缺陷自动核验清单**：① 配置开关透传到实际执行结构体校验（防“配置开了、代码没接”）；② RTH/盘外时区 (`America/New_York` vs `UTC`) 跨日夏令时边界测试；③ 单腿/组合名义额 vs 实盘账户精度/上限核对；④ 复权/分割公司行动门禁；⑤ 线上线下依赖数据集一致性哈希；⑥ 首分钟流动性/盘口口径一致。
    - **验收标准（DoD）**：`make test` 全绿；`sync_slot_gross` 后单槽 `reserved_gross_usd == filled_gross_usd + in_flight_entry_gross_usd` 精确成立。
 
 2. **`QS-IMP-02` · 拆解“入场预留峰值”与“持仓 MTM 峰值”消除预登记门禁矛盾**
-   - **依据**：[`src/strategy/basis_replay.rs#L2848-L2890`](../src/strategy/basis_replay.rs#L2848-L2890) 口径混同导致 `0/9` 误杀。
+   - **依据**：[`src/strategy/basis_replay.rs#L2848-L2890`](../../src/strategy/basis_replay.rs#L2848-L2890) 口径混同导致 `0/9` 误杀。
    - **实施步骤**：
      1. 在 `basis_replay.rs` 指标结构体中把单一口径拆分为两个正交字段：`peak_entry_reserved_notional_usd`（开仓/加仓入场决策瞬间“已有持仓建仓名义额 + 在途新增预留”，严格要求 `<= cap + 0.01`）与 `peak_mtm_gross_notional_usd`（持仓后随市场价格波动的 MTM 盯市峰值，接受 `<= cap * 1.02` 波动容差，超限触发降仓/拒新单）。
      2. 保留原 `W41–W43` 预登记原件不动，通过增补一条带签名时间戳的版本化勘误记录与 `forward.py` 字段映射，确保盲测结果无歧义裁决。
@@ -183,7 +185,7 @@ flowchart LR
    - **实施步骤**：
      1. 新建 `.claude/agents/quant-builder.md`（明确：仅允许读取 `tokyo_selection_dev` 与已批准诊断样本，禁止直接修改 Harness 评分逻辑，禁止自行出具通过结论，优先单/双特征与可解释物理约束）。
      2. 新建 `.claude/agents/quant-breaker.md`（明确：强制只读代码权限，专门调用独立 Harness 对候选策略施加破坏性攻击并输出原始数字，一票否决权）。
-     3. 配置 [`.claude/settings.json`](../.claude/settings.json) 的 `permissions.deny` 与 `PreToolUse` Hook，在常规研发会话中物理禁止读取 `W41–W43` 对应的冻结 Silver/Bronze 路径与原始标的数据目录——只有经签名的正式盲测入口脚本才能在特定只读上下文中解封执行。
+     3. 配置 [`.claude/settings.json`](../../.claude/settings.json) 的 `permissions.deny` 与 `PreToolUse` Hook，在常规研发会话中物理禁止读取 `W41–W43` 对应的冻结 Silver/Bronze 路径与原始标的数据目录——只有经签名的正式盲测入口脚本才能在特定只读上下文中解封执行。
    - **验收标准（DoD）**：常规调研会话尝试读取配置中的密封 `W41–W43` 路径时被 Hook/权限规则当场拦截，实现制度与技术双重防偷看。
 
 ---
@@ -205,10 +207,10 @@ flowchart LR
 5. **`QS-IMP-05` · 补全 Newey–West HAC 自相关修正、统一块自助法与标准化 Tear-Sheet（`scripts/quant_tearsheet.py`）**
    - **依据**：弥补 `QuantStats` 缺口与本仓此前小时级 `DSR` 虚高缺陷。
    - **实施步骤**：
-     1. 在 [`scripts/audit_multiple_testing_overfitting.py`](../scripts/audit_multiple_testing_overfitting.py) 新增：
+     1. 在 [`scripts/audit_multiple_testing_overfitting.py`](../../scripts/audit_multiple_testing_overfitting.py) 新增：
         - **Bartlett 核 Newey–West HAC 方差与调整后 t 统计量**（默认滞后阶数 $L = \lceil 4(T/100)^{2/9} \rceil$ 且允许按策略最大持仓周期显式传参 $L$，同时严禁对 4h–8h 持仓用小时收益直接算独立样本 DSR）；
         - **统一的 Politis–Romano 平稳块自助法库函数**（以期望块长 $\bar{b} \ge \tau_{1/2}$ 产出夏普比与 10h 窗净现金的 95% 置信下界），逐步替换分散在 `research_track03_core4_hold_ablation.py` 等 3 个脚本中的重复实现。
-     2. 结合 `QuantStats` 的可读性与 [`scripts/live_attribution.py`](../scripts/live_attribution.py) / [`scripts/score_strategy_arms.py`](../scripts/archive/score_strategy_arms.py) 的微结构真值，构建 **`scripts/quant_tearsheet.py`**：
+     2. 结合 `QuantStats` 的可读性与 [`scripts/live_attribution.py`](../../scripts/live_attribution.py) / [`scripts/score_strategy_arms.py`](../../scripts/archive/score_strategy_arms.py) 的微结构真值，构建 **`scripts/quant_tearsheet.py`**：
         - **输出模块**：① 连续 10h 单元净现金与年化归因曲线；② Underwater 回撤深度与持续期分布；③ 传统风险比（Sortino / Calmar / Ulcer / 盈亏比）+ **机构级统计学指标**（PSR / DSR_raw / DSR_eff / MinTRL / CSCV-PBO / Newey-West HAC t-stat / 块自助 95% 下界）；④ 体制分拆表（`US_RTH` vs 盘前盘后 vs 休市/周末）；⑤ 两腿 IS（实施缺口）拆账与 `-500ms..+30s` 成交后 Markout 衰减表；⑥ Breaker 5 项攻击摘要。
         - 产出标准 `tearsheet.json` + 自包含离线单页 HTML（无外部 CDN 依赖），供本地与未来 `dashboard/` 多实验横向对比。
    - **验收标准（DoD）**：自研 `pytest` 对合成 AR(1) 高自相关序列验证 HAC t-stat 正确收窄、对 `QuantStats` 缺失的 DSR/Markout/Underwater 字段全部对齐，且现有 `v5b` 归因结果可一键生成标准 HTML Tear-Sheet。
@@ -227,16 +229,16 @@ flowchart LR
 > **阶段触发条件**：仅当 `W41–W43` 在冻结 `fe273a9d`（及 `QS-IMP-01/02` 修正口径）下证明 Track 2 `entropy_x_lighter` 仍具有实盘经济价值时，才投入 Phase 2 Rust 核心改造；否则直接冻结节省算力。
 
 7. **`QS-IMP-07` · `BasisReplay` 直驱实盘 `SequentialBasisEngine`（同核同码）与 429/抖动注入**
-   - **依据**：`NautilusTrader` 同核同码架构 + `hftbacktest` 延迟/限流拟真 + 现状 [`basis_replay.rs`](../src/strategy/basis_replay.rs) 与 [`sequential_basis.rs`](../src/strategy/sequential_basis.rs) 分裂。
+   - **依据**：`NautilusTrader` 同核同码架构 + `hftbacktest` 延迟/限流拟真 + 现状 [`basis_replay.rs`](../../src/strategy/basis_replay.rs) 与 [`sequential_basis.rs`](../../src/strategy/sequential_basis.rs) 分裂。
    - **实施步骤**：
-     1. 抽离 `SequentialBasisEngine` 的时钟与执行发送接口为无副作用事件输入/Intent 输出（继承已有纯策略核边界，绝不引入 `exchanges/` 或 `transport/`），令 `basis_replay.rs` 直接喂入驱动 `SequentialBasisEngine::on_event(...)`，终结“两套 `pending_legs` 状态机”导致的回测-实盘逻辑漂移；将 [`scripts/p0_same_event_parity_harness.py`](../scripts/p0_same_event_parity_harness.py) 的“同事件零差对拍”门禁从 Track 3 扩至 Track 2。
+     1. 抽离 `SequentialBasisEngine` 的时钟与执行发送接口为无副作用事件输入/Intent 输出（继承已有纯策略核边界，绝不引入 `exchanges/` 或 `transport/`），令 `basis_replay.rs` 直接喂入驱动 `SequentialBasisEngine::on_event(...)`，终结“两套 `pending_legs` 状态机”导致的回测-实盘逻辑漂移；将 [`scripts/p0_same_event_parity_harness.py`](../../scripts/p0_same_event_parity_harness.py) 的“同事件零差对拍”门禁从 Track 3 扩至 Track 2。
      2. 在 `basis_replay.rs` 引入 **交易所突发 `HTTP 429` 故障注入器**：按配置泊松/突发密度触发 `LighterStandardBudget::record_rate_limit(now_ms)`（强制模拟 `60s` 冷却期内新单拦截与未平单腿风险），并支持确定性种子驱动的异尾延迟抖动分布（替代单一固定标量延迟）。
    - **验收标准（DoD）**：Track 2 同事件回放与影子/实盘核心指令序列 100% 一致；突发 429 注入单测验证 60s 冷却期间严格拒新开仓且正常放行减仓平仓。
 
 8. **`QS-IMP-08` · 接入 `PortfolioRisk` 收缩协方差与“单位配额期望边缘”优先级调度**
    - **依据**：`PyPortfolioOpt` / `Riskfolio-Lib` 风险平价与收缩协方差 + 现状 `cap500` 4.2 万次 FCFS 互斥拥堵。
    - **实施步骤**：
-     1. 在 `entropy_lighter_basis` 多进程/多标的配置生成与运行期接入 [`src/strategy/portfolio_risk.rs`](../src/strategy/portfolio_risk.rs) 的逆波动率与危机相关性收缩（`stress_rho_floor = 0.70`）上限配额分配，离线端可用 `Riskfolio-Lib`（HERC/CVaR）定期离线校准各标的动态风险权重上限，替换纯拍脑袋的“全标一律 `\$50 / \$100`”。
+     1. 在 `entropy_lighter_basis` 多进程/多标的配置生成与运行期接入 [`src/strategy/portfolio_risk.rs`](../../src/strategy/portfolio_risk.rs) 的逆波动率与危机相关性收缩（`stress_rho_floor = 0.70`）上限配额分配，离线端可用 `Riskfolio-Lib`（HERC/CVaR）定期离线校准各标的动态风险权重上限，替换纯拍脑袋的“全标一律 `\$50 / \$100`”。
      2. 针对最稀缺的两个共享资源——**`\$500` 组合名义额**与 **`40 creates/60s` 共享 L1 配额**——在 `basis_replay.rs` 组合调度器与跨进程准入逻辑中实验 **预期净边缘 / 单位配额优先级准入（Expected Net Edge per Quota Unit & High-Water Reserve）**：当共享 L1 配额利用率超过警戒水位（如 `> 70%`）或组合可用名义额低于安全缓冲时，提高最低入场边缘门槛（或保留最后 `20%` 配额仅服务高置信/高净边缘信号与减仓对冲），消除低质边际信号对核心标的的挤出。
    - **验收标准（DoD）**：在历史开发集与 `W35–W39` 上对比原 FCFS：`40/60s` 限频拦截率与组合阻塞率显著下降，且 `Ex-NVDA` 收益及单位成交额净现金不劣化。
 
@@ -246,13 +248,13 @@ flowchart LR
 
 9. **`QS-IMP-09` · 收敛 `src/bin/` 执行孤岛并清理 `7,640` 行死策略模块**
    - **实施步骤**：
-     1. 为活跃实盘二进制（优先 `entropy_lighter_basis` 与保留候选 `arcus_xyz_basis`）完成对 [`src/execution/`](../src/execution/)（`UnifiedOms`、`PreTradeRiskPipeline`、`ExecutionJournal`、`CancelLeaseSupervisor`）与 [`src/transport/`](../src/transport/) 的全量收口，逐步退役多套并存的自定义 OMS 与 Journal。
+     1. 为活跃实盘二进制（优先 `entropy_lighter_basis` 与保留候选 `arcus_xyz_basis`）完成对 [`src/execution/`](../../src/execution)（`UnifiedOms`、`PreTradeRiskPipeline`、`ExecutionJournal`、`CancelLeaseSupervisor`）与 [`src/transport/`](../../src/transport) 的全量收口，逐步退役多套并存的自定义 OMS 与 Journal。
      2. 将已明确停研且全仓 0 二进制调用的 `7,640` 行死代码（`directional_alpha.rs`、`funding_basis_carry.rs`、`track_coordinator.rs`、`stat_arb.rs`、`cross_sectional.rs`）迁出主编译路径归档至 `legacy/`（或删除），同步按功能拆分 `5,000–10,000` 行单体文件，**全程不触碰冻结文件**。
    - **验收标准（DoD）**：`make fmt-check && make check && make test && make build` 全绿，活跃执行引擎共用同一套 OMS/Journal/Transport 底座。
 
 10. **`QS-IMP-10` · 整合 `scripts/` 研究碎片，沉淀通用 `LakehouseGrid` + `PurgedKFold` + `ResearchRunner`**
     - **实施步骤**：
-      1. 解除 [`scripts/lakehouse_grid.py`](../scripts/lakehouse_grid.py) 的硬编码旧窗限制，抽象为通用的 DuckDB Silver 因果栅格加载库；
+      1. 解除 [`scripts/lakehouse_grid.py`](../../scripts/lakehouse_grid.py) 的硬编码旧窗限制，抽象为通用的 DuckDB Silver 因果栅格加载库；
       2. 吸收 `machine-learning-for-trading` 范式，在 `scripts/` 新增纯 Python 通用 **`Purged & Embargoed K-Fold / CPCV` 切分器**，强制接入所有 `XGBoost` 毒流与短时标价预测实验（消除跨折标签时间窗口重叠泄漏）；
       3. 提供统一 `research_runner` 模板收口高频重复的 `replay_*.py` / `research_*.py` 脚手架，串联“死假设拦截 → 固定二进制回放 → Breaker 5 项攻击 → Tear-Sheet 落盘 → NDJSON 清单登记”。
     - **验收标准（DoD）**：新增特征/毒流实验可复用标准 3 件套，不再新增独立 `sys.path` 孤岛脚本。
@@ -261,7 +263,7 @@ flowchart LR
 
 ### §2.4 全局工程门禁验收矩阵
 
-每次推进上述任一阶段修改，必须通过 [Makefile](../Makefile) 与本地合规门禁：
+每次推进上述任一阶段修改，必须通过 [Makefile](../../Makefile) 与本地合规门禁：
 
 | 变更范围 | 必跑命令与校验门禁 | 通过标准 |
 | --- | --- | --- |

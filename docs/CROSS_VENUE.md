@@ -8,12 +8,13 @@ or equity perpetuals, use the depth-aware [paper replay](PERP_RELATIVE_VALUE.md)
 
 | Venue | Data in AlephTX | Order transport | Operating scope |
 | --- | --- | --- | --- |
-| Lighter Core | Go BBO, depth and private events plus public L2 capture | Native signer on Linux x86-64 | Primary BTC or ETH maker |
-| Lighter Robinhood Chain | Separate public L2, market statistics and trade capture | Read-only integration | Domain-specific offline research |
-| Hyperliquid | Go BBO plus public WebSocket and REST L2 capture | Native REST limit orders, cancellation and order status | Native BTC or ETH inventory hedge |
-| Entropy | HIP-3 metadata and `io:SYMBOL` books via both Hyperliquid transports | Hyperliquid REST with resolved HIP-3 asset IDs | Offline pair replay |
-| TradeXYZ | HIP-3 metadata and `xyz:SYMBOL` books via both Hyperliquid transports | Hyperliquid REST with resolved HIP-3 asset IDs | Offline pair replay |
-| Arcus | Public REST metadata and BBO, REST and WebSocket L2 capture | Standalone signed Ed25519 REST, order status and fills | Offline pair replay |
+| Lighter Core | Go BBO, depth and private events plus public L2 capture | Native signer on Linux x86-64; REST for the supervised maker, WebSocket-first with REST fallback in the basis and turnover runners | Primary BTC or ETH maker |
+| Lighter Robinhood Chain | Separate public L2, market statistics and trade capture | Native signer on Linux x86-64 (chain `466324`, USDG) | Arcus RWA turnover hedge leg and domain-specific research |
+| Hyperliquid | Go BBO plus public WebSocket and REST L2 capture | REST limit orders, cancellation and order status for the inventory hedge; WebSocket-first with REST fallback in the basis runners; account-level `agentSetAbstraction` writes and `userAbstraction` reads | Native BTC or ETH inventory hedge |
+| Entropy | HIP-3 metadata and `io:SYMBOL` books via both Hyperliquid transports | Hyperliquid WebSocket-first with REST fallback, resolved HIP-3 asset IDs | Offline pair replay |
+| TradeXYZ | HIP-3 metadata and `xyz:SYMBOL` books via both Hyperliquid transports | Hyperliquid WebSocket-first with REST fallback, resolved HIP-3 asset IDs | Offline pair replay |
+| Arcus | Public REST metadata and BBO, REST and WebSocket L2 capture | Standalone signed Ed25519 REST plus private WebSocket writes, order status and fills | Offline pair replay and Arcus-primary live runners |
+| Backpack | Public REST depth snapshot plus sequenced `bookTicker` and `depth` capture | Read-only integration, no live order route | Offline research |
 | BULK | Public REST metadata and BBO, REST and WebSocket L2 capture | Read-only integration | Offline pair replay |
 | Extended | Public CLOB metadata, sequenced WebSocket L2 and public trades | Read-only capture | Offline maker-first replay |
 | Variational | Public v2 perpetual and swap statistics with source timestamps | Read-only indicative data | Market research |
@@ -33,7 +34,9 @@ assigns both to the `lighter` risk domain, so a Core/Robinhood research pair
 requires the shared-risk opt-in **and** verified matching economics.
 Robinhood's USDG deposit documentation must not be treated as a USDC
 settlement guarantee. Core signing chain IDs and account settings are not
-reused for Robinhood; live order support is not enabled.
+reused for Robinhood; live order support is enabled through the Lighter gateway
+for the Arcus RWA turnover hedge leg (`arcus_rh_turnover`), which signs against
+chain `466324` with its own account settings.
 [Official domain specifications](https://docs.robinhood.com/chain/lighter-domains/) ·
 [Public domain capture](PERP_RECORDING.md#lighter-core-and-robinhood-chain)
 
@@ -49,9 +52,16 @@ and registry entry. Research capture runs outside the live shared-memory path. [
 ```sh
 make build
 target/release/cross_venue venues
+target/release/cross_venue capabilities
+target/release/cross_venue capability-check arcus level_0 crypto
 target/release/cross_venue replay examples/cross_venue_replay.json
 target/release/cross_venue hedge-replay examples/hedge_replay.json
 ```
+
+`venues` and `capabilities` export the audited registry snapshot from
+`src/venues.rs`. `capability-check VENUE TIER ASSET_CLASS` resolves one
+execution capability, for example `arcus level_0 crypto` or
+`lighter_robinhood standard equity`.
 
 The synthetic market fixture contains an eligible Lighter/Hyperliquid pair, a
 more attractive indicative quote, a fee increase and stale books. Each frame
@@ -80,8 +90,9 @@ payment schedule. A settlement or payoff mismatch excludes a pair. FX,
 inverse contracts, spot-perpetual pairs and asymmetric swap funding require
 separate models. The included examples use synthetic terms.
 
-The SHM scanner accepts explicit economics and instrument metadata through
-`configure_market`. Without that configuration it collects BBOs only.
+The shared-memory path carries quotes, depth and account observations only.
+Pair economics, precision and instrument metadata are supplied explicitly in the
+replay and pair configuration, never through shared memory.
 
 ## Arcus REST
 
@@ -146,10 +157,12 @@ then create a fresh unprotected guard and obtain a new confirmed schedule.
 Do not clear this boundary from an empty open-order snapshot or a timer alone.
 The gate is intentionally not serializable, never releases exposure, and does
 not implement that durable supervisor. Absolute venue-clock synchronization and
-order/session/fee checks remain separate requirements. No live order path has
-been connected to it yet.
+order/session/fee checks remain separate requirements. Live Arcus-primary
+runners (`arcus_xyz`, `arcus_rh`, `arcus_lighter`) now drive this gate: they
+renew the lease, recover a faulted lease through bounded reconciliation, and
+re-check the daily-loss guard before clearing the reconciliation boundary.
 
-The [ANT research and readiness plan](ANT_CAMPAIGN_REVIEW_AND_48H_PLAN_2026_11_20.md)
+The [ANT research and readiness plan](archive/ANT_CAMPAIGN_REVIEW_AND_48H_PLAN_2026_11_20.md)
 includes a public-only snapshot auditor. It deliberately never grants live
 readiness; fees, session bands and account eligibility still need execution-boundary
 integration and current evidence.
@@ -271,8 +284,8 @@ USDC or the market's display quote currency by assumption.
 
 Arcus settles in USDG (user-confirmed 2026-11-30; code alignment
 authorized 2026-12-01). Research prices USDG and USDC at `1:1` with zero
-per-trade conversion cost. The capability registry (`src/venues.rs`, five
-Arcus entries) aligns Arcus to `USDG`, which makes Arcus × Lighter RH a
+per-trade conversion cost. The capability registry (`src/venues.rs`, four
+Arcus execution entries) aligns Arcus to `USDG`, which makes Arcus × Lighter RH a
 same-currency pair (`USDG/USDG`) and requires Arcus × Lighter Core and
 Arcus × HIP-3 / Hyperliquid pairs (`USDG/USDC`) to be listed in
 `CrossStablecoinHedgePolicy.allowed_pairs`. Fill fee-asset attribution above

@@ -7,8 +7,9 @@ strategy supplies its own configuration, execution state, balances and report.
 ## Hyperliquid collection
 
 ```sh
+make build   # builds feeder/perp-capture from feeder/cmd/perp-capture
 feeder/perp-capture -hyperliquid BTC,ETH -hl-trades \
-  -hl-funding-interval 1m -duration 10h15m -gzip \
+  -hl-funding-interval 1m -duration 10h15m -gzip -precise-times \
   -output /path/to/capture.ndjson.gz.partial
 ```
 
@@ -43,7 +44,12 @@ python3 scripts/archive_public_capture.py prepare-stream \
 python3 scripts/archive_public_capture.py compile --precise-times \
   /path/to/public-archive target/release/cross_venue \
   /path/to/compiled/BTC-capture.json /path/to/compiled/BTC-freshest.ndjson.zst
+python3 scripts/archive_public_capture.py export \
+  /path/to/public-archive /path/to/reproduced.ndjson
 ```
+
+`export` reproduces the exact stream bound by the manifest from the shards, and
+`compile` also accepts `--raw-capture` to bind the original sealed capture.
 
 Shards use `exchange/domain/source/UTC-date/UTC-hour.ndjson.gz`. Native market
 IDs remain in the records. Lighter Core and Robinhood are separate domains.
@@ -66,7 +72,9 @@ with a positive integer nonce. For Arcus, it waits for a book message with a
 positive venue timestamp. The replay compiler applies its own per-market book
 reconstruction and continuity checks.
 
-The quant and turnover runner accepts `--public-archive` and `--compiled-dir`.
+`scripts/replay_ten_hour_scenarios.py` is the quant and turnover runner and
+accepts `--public-archive` and `--compiled-dir`; `--public-archive` requires
+`--compiled-dir`, and Robinhood turnover additionally requires a public archive.
 Use `--program quant` or `--program turnover` to schedule each objective
 independently, and `--symbols ETH` to select one asset. The turnover matrix
 shares a hash-bound trade-timing admission audit before starting its independent
@@ -76,8 +84,8 @@ The runner verifies the profile hash before using its market IDs and terms.
 For turnover on native Hyperliquid, use `--turnover-venue hyperliquid` with
 explicit `--turnover-fees-bps MAKER TAKER`. Both strategies then reference the
 same `BTC-freshest` or `ETH-freshest` tape while retaining independent ledgers.
-`replay_ten_hour_arbitrage.py --public-archive` verifies that tape's source
-manifest. Use the same `--start-ms` in both ten-hour runners to compare the
+`scripts/archive/replay_ten_hour_arbitrage.py --public-archive` verifies that
+tape's source manifest. Use the same `--start-ms` in both ten-hour runners to compare the
 same decision window. `replay_funding_campaign.py --public-archive` includes the recorded
 funding history using its original availability times. Existing campaign inputs
 remain supported.
@@ -92,7 +100,7 @@ The current runner assumes 300 ms target cancel/Taker delay plus transport;
 domain-specific fees, latency, collateral and reward eligibility remain
 qualification requirements. This offline addition does not change an
 already frozen replay job. See the
-[current research checkpoint](RESEARCH_PROGRESS_2026_11_14.md).
+[current research checkpoint](archive/RESEARCH_PROGRESS_2026_11_14.md).
 
 ## Compact rebuilt inputs
 
@@ -127,7 +135,8 @@ A local WebSocket test covers disconnect and renewed acknowledgment.
 The historical rebuild matched 44 single-venue maker inputs and 48 paired
 inputs, including the upstream capture partitions and compiled tapes. Their
 matching copies and path aliases now reference 92 compressed objects in
-`results/rebuilt-input-store-v1` and `results/rebuilt-paired-input-store-v1`.
+`results/rebuilt-input-store-v1` and `results/rebuilt-paired-input-store-v1`
+inside that campaign's local results tree, which is not tracked in Git.
 The stores replaced 232 plain files and saved approximately 12.6 GiB.
 Each batch passed a sample restore and report hash comparison. Other
 historical inputs retain their original storage until verified.

@@ -94,7 +94,7 @@ API 不暴露，也可能调整。因此不能把报告中的 50 ms 写成已证
 
 下限生效比例不能单独解释成交亏损；放置边界还混合费用、利润、锚和分位风险
 准备。尤其不能因为少成交后现金变好就认定 alpha 有改善。新诊断的用法和
-报告字段见[回放运行说明](PERP_RELATIVE_VALUE.md#recorded-maker-pricing-constraints)。
+报告字段见[回放运行说明](../PERP_RELATIVE_VALUE.md#recorded-maker-pricing-constraints)。
 
 还需保留一个边界：减仓方向会按放宽后的利润目标重新计算基础价差，本轮
 `base_spread` 计数没有声称覆盖这条二次计算。库存保留价中的 γ 也仍可能起

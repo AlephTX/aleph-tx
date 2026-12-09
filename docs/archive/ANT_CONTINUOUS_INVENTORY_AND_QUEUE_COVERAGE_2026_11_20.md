@@ -6,7 +6,7 @@
 
 ## 1. 实现与实际结论
 
-[新研究钱包](../scripts/archive/research_ant_inventory.py)在多轮报价之间保留库存、现金、费用、未决订单和损失预算；同侧成交不再机械地逐笔外部对冲，也不在每笔成交后强制清仓。已确认的模拟净敞口超过固定带才提出保护价对冲，最后分别清掉两所库存。
+[新研究钱包](../../scripts/archive/research_ant_inventory.py)在多轮报价之间保留库存、现金、费用、未决订单和损失预算；同侧成交不再机械地逐笔外部对冲，也不在每笔成交后强制清仓。已确认的模拟净敞口超过固定带才提出保护价对冲，最后分别清掉两所库存。
 
 三个既有历史短窗最终为 **1 个微利结清、2 个未结清**。唯一正值只有一次约 $60 的 maker 卖出及之后的主动买回，**尚未观察到双边 maker 自然对消，三个窗口也均无外部净额对冲成交**。这轮完成了机制和失败状态的实现，不能据此声称连续库存已经验证盈利或巨量能力。
 
@@ -80,7 +80,7 @@ v1 全部源码、冻结凭据和结果另存；v2 在独立子目录重新冻�
 - 原三份同事账本哈希未变；同事的基差、OFI、19:00/20:00及次日10h任务未改。可见队列空档问题作为独立复核发现交接，不能直接覆盖它们的冻结方法。
 
 ```sh
-python3 -m unittest discover -s scripts -p test_research_ant_inventory.py -v
+python3 -m unittest discover -s scripts/archive -p test_research_ant_inventory.py -v
 make test-research
 ```
 

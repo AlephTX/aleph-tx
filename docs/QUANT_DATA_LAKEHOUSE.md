@@ -33,7 +33,7 @@ Related contracts and tools:
 │    - 10_bronze_raw/         Coarse-grained .ndjson.gz/.zst streams       │
 │      ├── tokyo_selection_dev/    Open for SQL screening & tuning         │
 │      ├── tokyo_holdout_vault/    Frozen W_holdout 10h validation vault   │
-│      └── taiwan_legacy_archive/  Historical ~50ms+ regime (never pooled) │
+│      └── taiwan_legacy_archive/  Historical ~50ms+ regime (split_role=legacy_diagnostic, never pooled) │
 │    - 20_silver_normalized/  Single-file .parquet.tar & replay tapes      │
 │    - 30_external_evidence/  Market terms, fee schedules, RWA calendars   │
 │    - 40_gold_experiments/   Isolated ledgers (quant / arb / turnover)    │
@@ -80,22 +80,24 @@ Related contracts and tools:
 
 `scripts/quant_lakehouse.py normalize` and `build-duckdb` materialize four
 canonical tables sorted strictly by **`(venue, domain, market, available_at_ms, sequence)`**
+(`public_trades` adds `trade_index` as a sixth key)
 and Hive-partitioned by **`(collector_region, venue, utc_date, campaign_id)`** with
 `COMPRESSION ZSTD` and `ROW_GROUP_SIZE 250000`:
 
 | Table | Primary Contents | Critical Causal & Precision Invariants |
 | --- | --- | --- |
-| `bbo_quotes` | Top-of-book & depth counts across `arcus`, `entropy` (`io:*`), `trade_xyz` (`xyz:*`), `lighter_robinhood`, `lighter`, `binance`, `bulk`, `extended`, `hyperliquid`, `coinbase` | Reconstructs stateful L2 deltas (`lighter`, `lighter_robinhood`, `extended`), converts wire µs/ns clocks (`arcus`, `lighter`, `bulk`) to `source_time_ms` while preserving `raw_source_time`, and stores both `DECIMAL(38, 12)` (`bid_px`, `ask_px`, `bid_sz`, `ask_sz`) and `DOUBLE` (`mid_px_f64`, `spread_bps_f64`). |
+| `bbo_quotes` | Top-of-book & depth counts across `arcus`, `entropy` (`io:*`), `trade_xyz` (`xyz:*`), `lighter_robinhood`, `lighter`, `binance`, `bulk`, `extended`, `hyperliquid`, `coinbase`, plus `hyperliquid_<prefix>` for other HIP-3 deployers | Reconstructs stateful L2 deltas (`lighter`, `lighter_robinhood`, `extended`), converts wire µs/ns clocks (`arcus`, `lighter`, `bulk`) to `source_time_ms` while preserving `raw_source_time`, and stores both `DECIMAL(38, 12)` (`bid_px`, `ask_px`, `bid_sz`, `ask_sz`) and `DOUBLE` (`mid_px_f64`, `spread_bps_f64`). |
 | `public_trades` | Post-subscription acknowledged public trades (`arcus_trades`, `hyperliquid_trades`, `lighter_trades`, `lighter_robinhood_trades`, `extended_trades`) | Requires explicit subscription ack before accepting prints, drops pre-subscription cached snapshots (`subscribed/trade`, Extended `seq=1`, Hyperliquid `time < online_since`), deduplicates reconnect prints, preserves Arcus and Lighter `transaction_time_us` plus Lighter integer `maker_fee_raw`/`taker_fee_raw`, and flags `price == 0` bankruptcy transfers via `is_zero_price_transfer = true`. |
-| `funding_and_ctx` | `market_stats`, `active_asset_ctx`, `hourly_funding_history`, `index_price` | Preserves `source_time_ms = NULL` when a venue publishes no exchange clock (`Hyperliquid activeAssetCtx`) instead of fabricating receipt time; binds settled hourly funding rates to their true receipt `available_at_ms`. |
-| `feed_lifecycle` | `connected`, `subscribed`, `disconnect`, `clock_refresh`, `sequence_gap`, `end` | Captures Lighter subscription RTT brackets (`request_sent_at_ms`..`received_at_ms`) and records sequence/nonce discontinuities explicitly so downstream queries never bridge across unrecorded gaps. |
+| `funding_and_ctx` | `market_stats`, `active_asset_ctx`, `hourly_funding_history`, `index_price`, `market_ctx` (Arcus REST) | Preserves `source_time_ms = NULL` when a venue publishes no exchange clock (`Hyperliquid activeAssetCtx`) instead of fabricating receipt time; binds settled hourly funding rates to their true receipt `available_at_ms`. |
+| `feed_lifecycle` | `connected`, `subscribed`, `disconnect`, `clock_refresh`, `clock_probe`, `sequence_gap`, `segment_start`, `segment_end`, `end` | Captures Lighter subscription RTT brackets (`request_sent_at_ms`..`received_at_ms`) and records sequence/nonce discontinuities explicitly so downstream queries never bridge across unrecorded gaps. `v_stream_health` excludes `clock_probe` rows. |
 
 > **Why sort by `available_at_ms, sequence` instead of `source_time_ms`?**
 > Sorting a backtest table by exchange timestamp (`source_time_ms`) moves
 > network-delayed venue packets backward in time before the collector actually
 > observed them, creating synthetic arbitrage edges. Always join across venues
-> using `ASOF JOIN` on `available_at_ms` (or `available_wall_ns` when
-> `--precise-times` is enabled).
+> using `ASOF JOIN` on `available_at_ms`. The nanosecond columns
+> `available_wall_ns` and `receipt_wall_ns` exist only in `v_bbo_quotes`, so a
+> `--precise-times` join on them is limited to that table.
 
 ---
 
@@ -108,7 +110,7 @@ TCP sysctls sized to stay comfortably within a 49-day promotional credit budget:
 
 | Component | `oasis-tokyo` Production Spec | Engineering Rationale |
 | --- | --- | --- |
-| Machine type | `t2d-standard-2` (2 physical AMD EPYC Milan Zen 3 cores, 8 GB RAM + 4 GB swap) | True non-SMT physical cores (32 MB L3 cache) eliminate hyperthread contention between Go `feeder` and Rust live trading while cutting compute burn in half versus 4-core instances. Can be resized offline to `t2d-standard-4` in 30s without changing IP or disk. |
+| Machine type | `t2d-standard-2` (2 vCPU = SMT siblings of one physical AMD EPYC Milan Zen 3 core, 8 GB RAM + 4 GB swap) | One physical core with two hardware threads, so the 4+ vCPU CPU-affinity layout in [the edge runbook](../deploy/oasis/README.md) does not fit; override `CPUAffinity` through a systemd drop-in when a second live unit shares the host. Can be resized offline to `t2d-standard-4` in 30s without changing IP or disk. |
 | Boot disk | **`60 GB` `pd-balanced`** (Ubuntu 24.04 LTS) | Provides >`40 GiB` free buffer for 10-hour multi-venue capture windows prior to verified Google Drive eviction (`evict-local`) and permanent local SQLite order history (`telemetry.sqlite3`). |
 | NIC driver | **`GVNIC`** (`--network-interface=nic-type=GVNIC,network-tier=PREMIUM`) | Replaces legacy `virtio_net` (`ens4`) with Google Virtual NIC (`gve`) for cleaner packet pacing and lower tail latency. |
 | External IP | **Reserved Static Regional IP (`asia-northeast1`, `PREMIUM`)** | Verified for `country=JP` (`NRT`) and `200 OK` / `101 Switching Protocols` across Arcus, Entropy (`io:*`), TradeXYZ (`xyz:*`), Lighter Robinhood, Lighter Core, and Binance USD-M. |
@@ -129,7 +131,8 @@ TCP sysctls sized to stay comfortably within a 49-day promotional credit budget:
      --split-role selection_dev \
      --manifest-out data/captures/2026-11-16-tokyo-priority.manifest.json
    ```
-3. **Upload with idle CPU/IO priority and bandwidth cap** (protects live trading):
+3. **Upload with idle CPU/IO priority and bandwidth cap** (protects live trading;
+   the deployed flywheel unit uses `--bwlimit 3M`):
    ```bash
    nice -n 19 ionice -c 3 rclone copyto --bwlimit 5M --drive-chunk-size 64M \
      data/captures/2026-11-16-tokyo-priority.ndjson.gz \
@@ -220,6 +223,12 @@ rclone copy --transfers 4 --drive-chunk-size 128M \
   --source-dir "$ALEPH_PARQUET_ROOT" \
   --bundle-out "$ALEPH_BUNDLE_CACHE/2026-11-16-tokyo-priority.parquet.tar" \
   --campaign-id 2026-11-16-tokyo-priority
+
+# 5. (Optional) Verify and unpack a Silver bundle back onto local storage
+~/aleph-tx-lakehouse/.venv/bin/python scripts/quant_lakehouse.py unpack-bundle \
+  --bundle "$ALEPH_BUNDLE_CACHE/2026-11-16-tokyo-priority.parquet.tar" \
+  --manifest "$ALEPH_BUNDLE_CACHE/2026-11-16-tokyo-priority.manifest.json" \
+  --target-dir "$ALEPH_PARQUET_ROOT"
 ```
 
 Before writing Parquet or DuckDB output, `build-duckdb` checks each staged
@@ -383,13 +392,21 @@ feed post-trade attribution on `aleph` with zero impact on order/cancel latency:
 
    **Tokyo direct Drive handoff.** With `ship-public --drive-handoff`, Tokyo
    uploads each complete development capture from W44 onward into the configured
-   Drive archive folder. The job streams back the compressed capture and its
+   Drive archive folder. The handoff accepts only files named
+   `tokyo-(crypto|rwa|bulk)-YYYYMMDDTHHMMSSZ-wNN.ndjson.gz` with `wNN >= 44`
+   whose parent is `<capture-dir>/<stream>`, so `--capture-dir` must be the
+   parent of the stream directories; a shipper started against a single stream
+   directory cannot use `--drive-handoff`. It also requires a configured remote
+   destination with `collector_region = tokyo` and `split_role = selection_dev`.
+   The job streams back the compressed capture and its
    manifest and compares sizes and SHA-256 before publishing the associated
    `.drive-ready.json`. It writes its local `.drive-complete.json` receipt only
    after reading back that marker. A legacy upload receipt alone leaves the
    Drive handoff pending. Tokyo may reclaim a verified archive under the disk
    watermark without waiting for a workstation. The remote ready marker
    remains available for Mac delivery after Tokyo has reclaimed its copy.
+   Drive rate limiting backs off from `900 s` for up to four steps and records
+   `drive_rate_limit_count`, `drive_deferred_count` and `drive_retry_not_before`.
    Give the flywheel service a private writable state directory for its own
    OAuth configuration and refresh token. Keep that configuration outside the
    repository. The opt-in scope excludes W41–W43 and unsealed fragments.

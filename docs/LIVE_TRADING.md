@@ -5,6 +5,16 @@ ETH perpetual. With hedging enabled it uses the matching native
 Hyperliquid perpetual to reduce confirmed net base exposure. The signer
 and supervised session require Linux x86-64.
 
+This runbook covers `lighter_inventory_mm`. The other supervised runners have
+their own procedures: [Arcus × `xyz:` basis](ARCUS_XYZ_BASIS_RUNBOOK.md),
+[Entropy and TradeXYZ × Lighter basis](ENTROPY_LIGHTER_BASIS_RUNBOOK.md) and
+[Arcus turnover canary readiness](ARCUS_TURNOVER_LIVE_CANARY_READINESS_2026_11_27.md).
+`arcus_lighter_basis` has no dedicated runbook yet; it uses the same
+`--check` / `--shadow` / `--canary-preflight` / `--canary` / `--flatten-once`
+sequence and the gates in [configuration](CONFIGURATION.md#runner-specific-profiles).
+Behavior shared by all of them is listed under
+[shared execution behavior](#shared-execution-behavior-across-runners).
+
 ## Configure and validate
 
 Set `strategy_mode` before the TOML tables.
@@ -181,6 +191,40 @@ separate entry points.
   orders and confirms known orders by client ID. It checks the account
   transaction watermark after fills before issuing or confirming a
   reduce-only IOC. The hedge is unwound after Lighter confirms flat.
+
+## Shared execution behavior across runners
+
+The basis and turnover runners reuse the shared execution core with
+route-specific admission. These behaviors apply to them and are not specific to
+`lighter_inventory_mm`.
+
+- **WebSocket-first writes.** Lighter and Hyperliquid order and cancel writes
+  prefer the venue WebSocket session and fall back to REST
+  (`src/exchanges/lighter/trading/ws_ext.rs`,
+  `src/exchanges/hyperliquid/ws_exec.rs`). A shared `RestWafCircuitBreaker`
+  trips on WAF or `405` responses and gates the REST path until it recovers.
+- **Hyperliquid fast cancel.** Shutdown, uncertain-order and reconciliation
+  cancels set the venue `fast` flag through
+  `CancelByCloidAction::with_fast(true)`.
+- **Hyperliquid abstraction mode.** `HyperliquidTrading::agent_set_abstraction`
+  switches the account abstraction through the `agentSetAbstraction` action
+  (`i` = disabled/standard, `u` = unifiedAccount, `p` = portfolioMargin), and
+  `HyperliquidInfo::user_abstraction` reads it back. The call itself performs no
+  precondition checks; the caller must enforce flat accounts, zero open orders and
+  a post-switch equity floor, as `--hl-latency-probe` does.
+- **Post-fill markout telemetry.** `PostFillMarkoutTracker` writes one
+  `markout_telemetry.ndjson` per symbol for the `250`, `500` and `1000` ms
+  horizons. A horizon counts only when the book `receipt_ms` falls inside
+  `[fill_ms + horizon, fill_ms + horizon + overshoot]`; a record that never
+  completes is written with `expired_incomplete = true`.
+- **CancelLease recovery.** A faulted or expired Arcus lease enters bounded
+  recovery: cancel-all, open-order verification, dual-venue reconciliation and a
+  fresh renewal. Recovery re-checks the synced daily-loss guard before it
+  re-arms the lease, and consecutive recovery failures fail closed.
+- **Node preflight audit.** `deploy/oasis/preflight_node.py --check` verifies
+  cross-process Lighter API key-slot uniqueness, `feeder.toml` alignment, state
+  and ledger writability and systemd drop-in consistency. The installer runs it
+  before switching `current` and rolls back on failure.
 
 ## Offline evidence and audit
 

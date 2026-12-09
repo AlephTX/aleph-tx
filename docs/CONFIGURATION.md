@@ -24,9 +24,10 @@ Set `strategy_mode` at the TOML root, before the first table.
 | `[lighter]` | Enable the feeder and map exactly one configured ticker to its native Lighter market ID. |
 | `[hyperliquid]` | For hedging, enable the feed and map the same ticker to its native perpetual on the same network. |
 | `[binance]` | Optional public USD-M `bookTicker` reference feed (`feeder_enabled`, `feeder_ws_url`, `feeder_symbols`) written into `EXCH_BINANCE = 6` SHM slots. |
-| `[inventory_neutral_mm]` | Set the exchange and symbol IDs, Lighter market ID, native tick and step, maker fee, quote size, decoupled reducing TTL/hysteresis (`reducing_order_ttl_secs`, `reducing_requote_threshold_bps`), local shock gate (`max_local_momentum_bps`), and position and loss limits. |
+| `[arcus]`, `[lighter_robinhood]`, `[entropy]`, `[tradexyz]` | Optional public reference feeds with the same three keys, written into slots `EXCH_ARCUS = 7`, `EXCH_LIGHTER_ROBINHOOD = 8`, `EXCH_ENTROPY = 9` and `EXCH_TRADEXYZ = 10`. Slots `3..5` (EdgeX, 01, Backpack) and `11` (Extended) stay reserved. |
+| `[inventory_neutral_mm]` | Set the exchange and symbol IDs, Lighter market ID, native tick and step, maker fee, quote size, decoupled reducing TTL/hysteresis (`reducing_order_ttl_secs`, `reducing_requote_threshold_bps`), local shock gate (`max_local_momentum_bps`), and position and loss limits. `max_daily_loss_pct` (default `0.05`) bounds the persisted UTC-day loss breaker and must stay inside `(0, 1)`. |
 | `[inventory_hedge]` | Set `max_unhedged_base`, `deadband_base`, per-IOC notional, minimum available balance, limit slippage and taker fee. |
-| `[deployment]` | Optional multi-profile isolation metadata (`scenario`, `l1_group`, `subaccount_slot`, `expected_account_index`, `hedge_account_slot`) validated offline when passing two or more profiles to `lighter_inventory_mm --check`; rejects any same-domain `(exchange_id, market_id / symbol)` overlap across all operator-controlled profiles regardless of `l1_group` (preventing both single-account STP cancels and common-control wash trades). |
+| `[deployment]` | Optional multi-profile isolation metadata (`scenario`, `l1_group`, `subaccount_slot`, `expected_account_index`, `hedge_account_slot`) validated offline when passing two or more profiles to `lighter_inventory_mm --check`; rejects any same-domain `(exchange_id, market_id / symbol)` overlap across all operator-controlled profiles regardless of `l1_group` (preventing both single-account STP cancels and common-control wash trades). `scenario` accepts `quant_profit`, `hedge_arbitrage` or `incentive_turnover`; `hedge_arbitrage` requires `[inventory_hedge]`, `quant_profit` forbids it, and `hedge_account_slot` requires `[inventory_hedge]`. |
 
 A shared-memory symbol ID identifies a local slot. A venue market ID
 identifies an instrument in the venue protocol and can differ between
@@ -90,6 +91,27 @@ The example profile leaves this option disabled.
 [Crypto volatility and liquidity cycles](https://arxiv.org/abs/2109.12142) ·
 [Oasis strategy comparison](PERP_RELATIVE_VALUE.md#adaptive-quoting-and-turnover-replay-2026-11-13)
 
+## Runner-specific profiles
+
+`config.example.toml` and the sections above describe the supervised
+`lighter_inventory_mm` profile parsed by `AppConfig`. The dedicated basis and
+turnover runners use their own profile schemas and their own `--check`:
+
+| Profile | Runner |
+| --- | --- |
+| [config.arcus_xyz_basis.example.toml](../config.arcus_xyz_basis.example.toml) | `arcus_xyz_basis` |
+| [config.entropy_lighter_basis.example.toml](../config.entropy_lighter_basis.example.toml) | `entropy_lighter_basis` |
+| [config.trade_xyz_lighter_basis.example.toml](../config.trade_xyz_lighter_basis.example.toml) | `entropy_lighter_basis` (TradeXYZ `xyz:` variant) |
+| [config.arcus_lighter_basis.example.toml](../config.arcus_lighter_basis.example.toml) | `arcus_lighter_basis` |
+
+These profiles carry keys such as `execution_mode`, `first_leg`,
+`ws_first_execution`, `daily_loss_limit_pct`, `max_venue_clock_skew_ms`,
+`[lighter_budget]`, `[portfolio_cap]`, `[orphan_unwind]` and `[session_bands]`.
+They are not parsed by `AppConfig`, so `make trade MODE=check` does not
+validate them; use each runner's own `--check`, `--shadow` and
+`--canary-preflight` modes instead. Every committed example keeps
+`dry_run = true` and `live_enabled = false`.
+
 ## Credentials and network
 
 Keep funded credentials in the local environment file or process
@@ -100,8 +122,9 @@ Treat account responses and session journals as private operational data.
 | Venue | Environment keys |
 | --- | --- |
 | Lighter | `LIGHTER_PRIVATE_KEY` or legacy `API_KEY_PRIVATE_KEY`, `LIGHTER_ACCOUNT_INDEX`, `LIGHTER_API_KEY_INDEX` |
+| Lighter isolation lanes | `LIGHTER_CANCEL_PRIVATE_KEY` + `LIGHTER_CANCEL_API_KEY_INDEX`, `LIGHTER_TAKER_PRIVATE_KEY` + `LIGHTER_TAKER_API_KEY_INDEX`; used only by the main process and stripped from the child feeder environment |
 | Lighter network override | `LIGHTER_BASE_URL`, `LIGHTER_CHAIN_ID` |
-| Hyperliquid inventory hedge | `HYPERLIQUID_ACCOUNT_ADDRESS`, `HYPERLIQUID_AGENT_PRIVATE_KEY` |
+| Hyperliquid inventory hedge | `HYPERLIQUID_ACCOUNT_ADDRESS`, `HYPERLIQUID_AGENT_PRIVATE_KEY`, optional `HYPERLIQUID_VAULT_ADDRESS` (routes orders, equity and positions to the vault or subaccount while the agent is still validated against the master address) |
 
 Use the signer key for the selected Lighter API key slot and an approved
 Hyperliquid agent for the selected account. The profile endpoints and

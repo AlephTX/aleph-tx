@@ -53,11 +53,11 @@
 这些是**报价目标次数**，不是已成功撤单次数，更不是两种原因分别造成的现金收益。
 现有 A/B 本身不能独立识别“缺失过滤”的 PnL 效应；后续量化实验应加 stale-only 对照。
 原八臂冻结源码、配置、引擎、输入和结果不变。新诊断用
-`audit_binance_attribution.py` 对同一输入复跑，逐项比对完整原报告，
+`scripts/archive/audit_binance_attribution.py` 对同一输入复跑，逐项比对完整原报告，
 只容许新增诊断字段不同；任何决策/成交/现金差异都使该臂归因无效。
 
 ```sh
-python3 scripts/audit_binance_attribution.py \
+python3 scripts/archive/audit_binance_attribution.py \
   /absolute/diagnostic/maker_replay /absolute/original/frozen \
   /absolute/original/results /absolute/new/audit-output
 ```

@@ -2,10 +2,13 @@
 
 AlephTX uses shared memory for two data paths. Go publishes market and
 account observations for Rust strategies, while a separate ring carries
-ordered private events for the Lighter order tracker. The supervisor
-sets `ALEPH_SHM_DIR` to a session-owned directory under `/dev/shm`.
-Standalone processes default to the legacy paths when the variable is
-absent. [Supervised launch and cleanup](LIVE_TRADING.md#shutdown-and-restart).
+ordered private events for the Lighter order tracker. The supervised session
+sets `ALEPH_SHM_DIR` to a session-owned directory: `lighter_inventory_mm`
+resolves it under `ALEPH_IPC_ROOT` (default `/dev/shm`), and the Oasis feeder
+unit uses `/run/aleph-tx-market`. Standalone processes default to `/dev/shm`
+when the variable is absent, and `ALEPH_SHM` overrides the matrix segment name
+for the feeder.
+[Supervised launch and cleanup](LIVE_TRADING.md#shutdown-and-restart).
 
 ## Data paths
 
@@ -30,6 +33,8 @@ Hyperliquid Core, Entropy (`io:*`) and TradeXYZ (`xyz:*`) share a WebSocket
 per configured `ws_url` and publish to separate slots. Lighter Core and
 Lighter Robinhood have separate public feeds. Use `feeder_public_symbols`
 for extra Lighter Core BBOs alongside the single-symbol account statistics.
+Slot `0` is padding, slots `3..5` (EdgeX, 01, Backpack) are legacy and
+reserved, and slot `11` is Extended; the feeder no longer publishes to them.
 
 In `[strategy]`, `external_reference_exchanges` selects the fair-value and
 cancel-shield inputs. USDG and RWA reference feeds are opt-in.
@@ -62,7 +67,11 @@ with C representation and 64-byte alignment. The Go writer uses the same
 field offsets for the sequence, exchange and symbol IDs, order IDs,
 fill and fee fields, and feeder timestamp. The Rust type assertions and Go layout test
 are the source for exact offsets. Legacy V1 uses 64-byte events in its
-own ring. [Rust types](../src/types/events.rs) ·
+own ring. The V2 header also carries `producer_epoch` at bytes `16..24`,
+incremented on every writer start, and reopening a non-empty ring pushes
+`PrivateStreamLost` immediately so consumers reconcile fills and cancels
+missed while the feeder was down.
+[Rust types](../crates/aleph-abi/src/events.rs) ·
 [Go writer](../feeder/shm/events.go) · [ABI tests](../feeder/shm/shm_test.go).
 
 The writer marks the generation odd, copies the event, advances the
@@ -70,7 +79,7 @@ write index to the next sequence and publishes the even generation. The reader c
 the generation is even before copying and unchanged afterwards. A
 concurrent write causes a retry. The reader checks the slot sequence
 against its expected position and raises an integrity alarm on overflow,
-a corrupt slot or a producer index reset. [Rust reader](../src/shm_event_reader.rs).
+a corrupt slot or a producer index reset. [Rust reader](../crates/aleph-shm/src/event.rs).
 
 ## Recovery and verification
 

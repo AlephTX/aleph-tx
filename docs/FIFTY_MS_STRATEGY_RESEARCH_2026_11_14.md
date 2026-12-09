@@ -690,7 +690,9 @@ SHA-256: `26106e202e0f498669e649ed7bc4cc446d3cfb6b9ba2c48b57cb770c4b6d514d`) and
 Using `public-fee-observability-20261114T134000Z/public.ndjson.gz.partial` (`21.41`
 minutes live post-subscribe capture stopped by Oasis disk-reserve guard; summary
 SHA-256: `79469efd724d51cea62903b5072b7d0f9d2182a904a3fd462d4d5f5b6b3e5b08`;
-**diagnostic only, not 10-hour qualification**), `scripts/analyze_lighter_fee_signatures.py`
+**diagnostic only, not 10-hour qualification**), the since-removed
+`scripts/analyze_lighter_fee_signatures.py` (its current successor is
+`scripts/audit_lighter_public_fees.py`)
 classified `36,043` live unique trades (`$89.15M` notional) by public wire
 `maker_fee` and `taker_fee` integers:
 

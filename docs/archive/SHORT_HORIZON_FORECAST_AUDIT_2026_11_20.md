@@ -12,19 +12,19 @@
 reduce-only开关作为未测试创新。查Gold配置和原报告后确认：S17已经在同样19窗
 验证纯减仓上限及提前贴盘，现金更差。例如月首14窗的压力现金为
 −$0.29844 / −$1.69474 / −$2.01940；台湾两窗为+$1.72511 / −$0.04093 / −$0.19039。
-因此排除重复运行。[原完整实验](../.agent-state/research/MAKER_TIMEOUT_AND_PASSIVE_EXIT_TRANSFER_2026_11_19.md)
+因此排除重复运行。[原完整实验](../../.agent-state/research/MAKER_TIMEOUT_AND_PASSIVE_EXIT_TRANSFER_2026_11_19.md)
 
 改为推进Claude §3.5/M2和Gemini §3.1提出的短期价格预测缺口。已有微价、OFI、
 动量过滤和风险准备不等于预测增益已被验证；本轮先检查一个固定模型的预测
 能力，不以拟合改善直接调整报价。两篇报告正文的阅读与逐项采纳凭据仍见
-[双报告交接](../.agent-state/research/report_synthesis_20261120/HANDOFF.md)。
+[双报告交接](../../.agent-state/research/report_synthesis_20261120/HANDOFF.md)。
 
 ## 新代码与因果边界
 
-[causal_book_forecast.py](../scripts/archive/causal_book_forecast.py)仅使用Python标准库，
+[causal_book_forecast.py](../../scripts/archive/causal_book_forecast.py)仅使用Python标准库，
 没有网络请求、交易客户端或服务操作。它提供流式特征/标签提取、固定岭回归、
 基准评分、不可覆盖模型产物和准入门槛。测试见
-[test_causal_book_forecast.py](../scripts/archive/test_causal_book_forecast.py)。
+[test_causal_book_forecast.py](../../scripts/archive/test_causal_book_forecast.py)。
 
 固定特征只有两个，均以bp计：
 
@@ -121,7 +121,7 @@ p值；日期、资产及预测模型选择仍有依赖。
 动量+$2.848依赖ETH腿+$6.013，扣除该腿其余−$3.165且43日均有路径缺口。
 原四钱包七日前向的逐资产归因已由同事冻结，本轮不接管，不提前消费，不把
 这些旧结果算作本轮成果。三条资金及账本继续独立，仍HOLD。
-[最新同事三线报告](../.agent-state/research/REFRESH_SPREAD_ASSET_AND_GUARD_2026_11_20.md)
+[最新同事三线报告](../../.agent-state/research/REFRESH_SPREAD_ASSET_AND_GUARD_2026_11_20.md)
 
 ## 验证与凭据
 
@@ -131,11 +131,11 @@ p值；日期、资产及预测模型选择仍有依赖。
 - `make test-research`实际通过217项；隔离Linux13项同样通过，CLI帮助和
   `git diff --check`通过。本轮没有改Rust/Go、ABI或生产配置，因此未重跑其
   构建与测试，不能把上一轮门禁记作本轮新执行。
-- [冻结设计](../.agent-state/research/short_forecast_20261120/design.json)、
-  [训练模型](../.agent-state/research/short_forecast_20261120/remote/model.json)、
-  [全部评分](../.agent-state/research/short_forecast_20261120/remote/summary.json)、
-  [逐日期核账](../.agent-state/research/short_forecast_20261120/date_analysis.json)、
-  [接力交接](../.agent-state/research/short_forecast_20261120/HANDOFF.md)。
+- [冻结设计](../../.agent-state/research/short_forecast_20261120/design.json)、
+  [训练模型](../../.agent-state/research/short_forecast_20261120/remote/model.json)、
+  [全部评分](../../.agent-state/research/short_forecast_20261120/remote/summary.json)、
+  [逐日期核账](../../.agent-state/research/short_forecast_20261120/date_analysis.json)、
+  [接力交接](../../.agent-state/research/short_forecast_20261120/HANDOFF.md)。
   评分汇总SHA256 `2a647a5e86290e095438d2683d1e829223085e73506bc21a5a8dd96b1c10f5be`。
 - 源路径/hash/时窗/转换和代码版本追加到Git外来源、方法及campaign库存。
   原模型、旧报告、初始失败和负结果保留；无暂存、提交、推送或实盘动作。

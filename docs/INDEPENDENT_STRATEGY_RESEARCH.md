@@ -40,6 +40,29 @@ Admission requires a positive terminal confirmation for each window. Track 02
 also needs a settlement-slot audit in every window. An omitted audit or a
 partial sum from the reported legs does not establish total funding cash.
 
+The runner records three further terminal states: `REJECTED_INCOMPLETE_COVERAGE`
+when `coverage_sufficient_10h` is not true or `summary.funding_evidence_complete`
+is false, `INCOMPLETE_EVIDENCE` when a terminal is unconfirmed, an attack was not
+evaluated or capacity feasibility is unknown, and `DEAD` when the breaker suite
+kills the run. `ALEPH_MCUM_TRIALS` supplies the cumulative trial count, and
+`summary.dsr_effective_trials` the effective count used by the deflation
+adjustment.
+
+The sealed gateway (`scripts/aleph_sealed_eval_gateway.py`) admits one window or
+a `windows[]` manifest. Each entry binds `window_id`, `config_path`, `tape_path`,
+`config_sha256` and `tape_sha256`; duplicate or time-overlapping tapes and
+inconsistent `capital_usd` across windows are rejected. Windows are independent
+sessions that reset inventory, equity and budgets, so a multi-window aggregate
+is diagnostic only. The breaker suite requires `TEN_HOUR_CONTINUOUS_MS =
+36,000,000` per window and reads `full_10h_symbol_count`,
+`is_full_10h_continuous`, `coverage_sufficient_10h` and
+`terminal_confirmed_all_windows`; `--strict` also requires all five attacks plus
+matching window IDs and tape SHA-256. Track 03 capacity metering
+(`src/strategy/track03_shield/capacity.rs`, `CAPACITY_WINDOW_MS = 60,000`) runs
+before ALO bookkeeping and reports `portfolio_cap_usd`, `budget_window_ms`,
+`budget_max_weight_per_window` and `quota_feasible`; the gateway aggregates
+`quota_feasible_all_windows` and `quota_infeasible_windows`.
+
 Current perpetual basis reversion is statistical relative value, not a
 locked terminal cash flow. Funding carry remains a separate, uncertain
 cash-flow component. Neither is relabeled as risk-free arbitrage.
@@ -201,7 +224,7 @@ started/completed cohorts and realized cash PnL by originating posture in
 ```sh
 cargo build --locked --release --features research-replay \
   --bin cross_venue --bin maker_replay
-python3 scripts/replay_turnover_postures.py \
+python3 scripts/archive/replay_turnover_postures.py \
   target/release/cross_venue /path/to/sealed-capture.ndjson.zst \
   /path/to/metadata-000 /path/to/new-study --symbol BTC
 ```

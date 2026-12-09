@@ -61,7 +61,7 @@ PnL_T = -Σ ε_i v_i p_i + q_T m_T - Fees
 
 ### 2.3 当前能力与增量
 
-[maker-first 成本归因](../src/strategy/relative_value/paper/maker_first/costs.rs) 已有阶段费用、成交额、现金核对、价格漂移分解，以及1s/5s `markout_quote` 和 `marked_turnover`；模块开头明确写明 forward markouts 不可叠加到现金账本。应把这个约束延伸到各研究分支，不另建互相矛盾的 PnL 系统。
+[maker-first 成本归因](../../src/strategy/relative_value/paper/maker_first/costs.rs) 已有阶段费用、成交额、现金核对、价格漂移分解，以及1s/5s `markout_quote` 和 `marked_turnover`；模块开头明确写明 forward markouts 不可叠加到现金账本。应把这个约束延伸到各研究分支，不另建互相矛盾的 PnL 系统。
 
 库存风险也不能只看最终是否归零。建议补充基础数量或美元敞口的时间积分、`∫q(t)^2 dt`、库存年龄分布、最大单腿敞口和恢复成本。多腿应再报告 `∫x(t)'Σ(t)x(t)dt` 这一模型风险代理及每腿限额；相关性估计不能替代断腿场景的最坏风险。它们是比较风险使用的指标，不是现金扣款或确定损失。
 
@@ -84,9 +84,9 @@ PnL_T = -Σ ε_i v_i p_i + q_T m_T - Fees
 
 ### 3.2 代码中已存在的三种口径
 
-- [在线 MarkoutTracker](../src/strategy/inventory_neutral_mm/markout.rs) 明确按成交笔数等权，起点是 `FillPrint::at` 的本地应用时刻，故意不表示 venue trade time。已有固定64槽队列、最少8个样本、过期/覆盖/漏读计数、单侧样本与上限1.5的扩大点差倍率，不能描述成“完全没有成交质量监控”。
-- [OrderTracker](../src/order_tracker.rs) 的 `FillPrint` 含 sequence、side、price、size、Instant；近期环为256。它不是包含所有订单身份和多时钟的完整研究事件。优先在分析层与已有生命周期关联，新增在线字段再评估 ABI，不为研究随意改私有128字节V2。
-- [离线 live_attribution](../scripts/live_attribution.py) 已有100ms/500ms/1s/5s/30s多期限、因果对齐、标签延迟及精确费用可用性。`mean_markouts_bps` 聚合仍按样本等权；maker-first 的金额归因则已有另一套能力。需要统一字段语义和对账，不是从零实现多期限标签。
+- [在线 MarkoutTracker](../../src/strategy/inventory_neutral_mm/markout.rs) 明确按成交笔数等权，起点是 `FillPrint::at` 的本地应用时刻，故意不表示 venue trade time。已有固定64槽队列、最少8个样本、过期/覆盖/漏读计数、单侧样本与上限1.5的扩大点差倍率，不能描述成“完全没有成交质量监控”。
+- [OrderTracker](../../src/order_tracker.rs) 的 `FillPrint` 含 sequence、side、price、size、Instant；近期环为256。它不是包含所有订单身份和多时钟的完整研究事件。优先在分析层与已有生命周期关联，新增在线字段再评估 ABI，不为研究随意改私有128字节V2。
+- [离线 live_attribution](../../scripts/live_attribution.py) 已有100ms/500ms/1s/5s/30s多期限、因果对齐、标签延迟及精确费用可用性。`mean_markouts_bps` 聚合仍按样本等权；maker-first 的金额归因则已有另一套能力。需要统一字段语义和对账，不是从零实现多期限标签。
 
 在线容忍迟到为 `max(0.2h,500ms)`：默认5s可接受5–6s的实际采样；若把h降到100ms，容忍范围仍可达100–600ms，不能称为严格100ms曲线。研究应逐样本报告实际间隔、参考年龄及错位上界；短期限需独立采样或更严格标签窗口，不能只改配置数值。
 
@@ -112,7 +112,7 @@ weighted_mid = (a*Vb + b*Va)/(Vb+Va) = m + (I-0.5)*s
 
 原始 Stoikov microprice 用 `(mid, imbalance, spread)` 的马尔可夫结构，对未来价格变化事件时刻的条件期望迭代取极限；固定h的分箱回归 `m+E[m(t+h)-m(t)|I,s]` 是实用的另一种估计，不能声称等价复现原模型。核对依据为[Stoikov 作者讲义](https://wwwf.imperial.ac.uk/~ajacquie/Gatheral60/Slides/Gatheral60%20-%20Stoikov.pdf)。
 
-[当前库存策略](../src/strategy/inventory_neutral_mm.rs) 的 `calculate_vw_micro_price`（审阅时约1605行）用L1–L5的价量权重与touch组合；它属于启发式盘口加权，不是学习了转移矩阵的 Stoikov 模型。外部参考、OBI、cross pressure 已参与部分定价路径，故新特征应检查重复使用相同信息。
+[当前库存策略](../../src/strategy/inventory_neutral_mm.rs) 的 `calculate_vw_micro_price`（审阅时约1605行）用L1–L5的价量权重与touch组合；它属于启发式盘口加权，不是学习了转移矩阵的 Stoikov 模型。外部参考、OBI、cross pressure 已参与部分定价路径，故新特征应检查重复使用相同信息。
 
 ### 4.2 最小可检验改进
 
@@ -122,7 +122,7 @@ weighted_mid = (a*Vb + b*Va)/(Vb+Va) = m + (I-0.5)*s
 
 选h应考虑可执行延迟、预期持有时间、对冲时点和机会寿命。markout曲线出现平台仅提供线索，不自动给出最优持仓期限。预测无条件未来mid与预测“自己的订单成交后”未来mid是两个任务；预测准确的模型仍可能只成交最坏的一小部分订单。
 
-跨所价格须先扣可解释的长期/时段基差，并核对指数、合约、单位、资金费与市场开闭。当前[跨市场状态](../src/strategy/inventory_neutral_mm/market_state.rs) 已有时效、时间偏斜和basis EWMA；复用这一层。不同永续价格没有天然必须归零的差值。
+跨所价格须先扣可解释的长期/时段基差，并核对指数、合约、单位、资金费与市场开闭。当前[跨市场状态](../../src/strategy/inventory_neutral_mm/market_state.rs) 已有时效、时间偏斜和basis EWMA；复用这一层。不同永续价格没有天然必须归零的差值。
 
 ## 5. Alpha 清单：数据条件、现有代码与采用路径
 
@@ -161,7 +161,7 @@ OFI 原论文研究的是短期价格变化与订单流不平衡的经验关系�
 
 报价策略决定哪些价格被观察到，历史策略之外的动作缺乏支持；禁止据此无界外推。首版只在已有行为覆盖的邻近价格与尺寸上做shadow比较。P=0或1的小样本桶采用收缩或置信区间，不能直接取对数得到无穷强度后喂入报价器。
 
-当前两类回放已经比“touch即成交”严格：[单所 recorded replay](../src/strategy/inventory_neutral_mm/replay/recorded.rs) 和 [maker-first](../src/strategy/relative_value/paper/maker_first.rs) 都维护ahead，对同价主动成交先吃排队量，并处理到达/取消时序。新工作是在这些约束之上标定误差、增加统计模型，不以一个拟合的λ替换事件成交事实。
+当前两类回放已经比“touch即成交”严格：[单所 recorded replay](../../src/strategy/inventory_neutral_mm/replay/recorded.rs) 和 [maker-first](../../src/strategy/relative_value/paper/maker_first.rs) 都维护ahead，对同价主动成交先吃排队量，并处理到达/取消时序。新工作是在这些约束之上标定误差、增加统计模型，不以一个拟合的λ替换事件成交事实。
 
 ## 7. 队列价值：排得靠前不只是更容易成交
 
@@ -203,9 +203,9 @@ EV(action|state)
 
 成交量与markout相关时必须估计联合期望，不能粗暴把两个无条件均值相乘。定义net_markout已包含哪些费用、参考是否包含对冲现金；已经计入的spread、漂移、对冲滑点不能二次扣除。risk penalty与额度影子成本是决策偏好，不进入已实现账本；等待价值也应体现在保留动作的条件估计里。
 
-原文在弱alpha讨论中说“移动报价不花成本”，但第8章也承认改价损失队列；前一句只能按简化语境理解。实际至少付出队列重置、错过无毒流量、签名/额度、取消未决风险和延迟。另一个“缩量保留队列”的建议必须由场所原生amend规则证明；当前[execution规划](../src/strategy/inventory_neutral_mm/execution.rs) 主要通过cancel/place计划表达修改，不能据此保证缩量保序。
+原文在弱alpha讨论中说“移动报价不花成本”，但第8章也承认改价损失队列；前一句只能按简化语境理解。实际至少付出队列重置、错过无毒流量、签名/额度、取消未决风险和延迟。另一个“缩量保留队列”的建议必须由场所原生amend规则证明；当前[execution规划](../../src/strategy/inventory_neutral_mm/execution.rs) 主要通过cancel/place计划表达修改，不能据此保证缩量保序。
 
-当前已存在 quote hysteresis、订单寿命/数量容忍、单侧计划与 `MakerPriceBounds`；[策略主模块](../src/strategy/inventory_neutral_mm.rs) 明确要求价格跌破edge floor时绕过最短存活时间。新队列保留策略必须继承这个优先级：危险价、陈旧参考、仓位/保证金保护先执行，不能因为“队列很值钱”而阻止安全撤单。单侧路径的适用范围仍受hedge等当前条件约束。
+当前已存在 quote hysteresis、订单寿命/数量容忍、单侧计划与 `MakerPriceBounds`；[策略主模块](../../src/strategy/inventory_neutral_mm.rs) 明确要求价格跌破edge floor时绕过最短存活时间。新队列保留策略必须继承这个优先级：危险价、陈旧参考、仓位/保证金保护先执行，不能因为“队列很值钱”而阻止安全撤单。单侧路径的适用范围仍受hedge等当前条件约束。
 
 首轮只做shadow候选和保留/改单两动作离线比较，测净现金、成交金额、撤成比、危险单暴露时间与尾部损失。需与 `OPT-04/05` 的执行和额度证据合并，防止独立实现一套取消状态机。
 
@@ -213,9 +213,9 @@ EV(action|state)
 
 ### 9.1 波动时钟已经部分解决，剩余问题要精确定位
 
-`TimeScaledVolatility`（[主策略](../src/strategy/inventory_neutral_mm.rs)，约278行）已使用实际Δt、`log-return²/Δt` 与60s时间衰减，输出每平方根秒的相对波动，匹配 `as_time_horizon_sec`。所以“给A–S首次增加时间归一化”会重复建设。
+`TimeScaledVolatility`（[主策略](../../src/strategy/inventory_neutral_mm.rs)，约278行）已使用实际Δt、`log-return²/Δt` 与60s时间衰减，输出每平方根秒的相对波动，匹配 `as_time_horizon_sec`。所以“给A–S首次增加时间归一化”会重复建设。
 
-同时，`MicrostructureSignals` 的经验volatility与部分EMA按采样更新；`vol_cap_bps` 仍依赖每样本vol。另有[慢速波动状态](../src/strategy/inventory_neutral_mm/volatility_regime.rs) 的分钟覆盖和缺口控制。应测试同一路径不同采样频率下，哪些变化是合理观测差异，哪些只是循环快慢改变了参数意义。
+同时，`MicrostructureSignals` 的经验volatility与部分EMA按采样更新；`vol_cap_bps` 仍依赖每样本vol。另有[慢速波动状态](../../src/strategy/inventory_neutral_mm/volatility_regime.rs) 的分钟覆盖和缺口控制。应测试同一路径不同采样频率下，哪些变化是合理观测差异，哪些只是循环快慢改变了参数意义。
 
 `TimeScaledVolatility` 对超过10s的间隔更新价格锚后返回，现有variance/weight仍保留；注释中的“restart baseline”不等于重置全部估计。下一步须明确长断档后是保留但标记年龄、重新预热，还是保守回退，并用受控时钟验证。本文标为待审计策略语义，不直接判成已确认故障。
 
@@ -282,15 +282,15 @@ VPIN把成交量划成等量桶，以窗口内买卖量差绝对值除总量度�
 
 | 边界 | 已确认可复用内容 | 真实增量 | 约束 |
 | --- | --- | --- | --- |
-| [inventory strategy](../src/strategy/inventory_neutral_mm.rs) | 加权价格、动量、时间化A–S波动、库存年龄、fee floor、hysteresis | 单位契约、采样敏感性、可解释的价格/库存/毒性组合 | 不能让新预测绕过风险快照与价格界 |
-| [market state](../src/strategy/inventory_neutral_mm/market_state.rs) | 外部OFI代理、basis、时效/偏斜和衰减 | 特征来源/覆盖可解释性、精确增量流准入 | 不把采样代理宣传成无损事件流 |
-| [markout](../src/strategy/inventory_neutral_mm/markout.rs) / [tracker](../src/order_tracker.rs) | 有界队列、等权统计、缺失计数及成交事实 | 名义金额与多时钟标签、订单聚合、覆盖门槛 | 保留固定容量热路径；满环与漏读可见 |
-| [live attribution](../scripts/live_attribution.py) | 多期限、因果匹配、参考/费用状态 | 与线上及paper统一权重、参考和缺失口径 | 原始私有回报与逐笔数据继续在Git之外 |
-| [paper costs](../src/strategy/relative_value/paper/maker_first/costs.rs) | 阶段现金、金额markout、重叠项说明 | 可比较的分层与库存风险统计 | 复用现金恒等式，不把诊断重复加到账本 |
-| [recorded replay](../src/strategy/inventory_neutral_mm/replay/recorded.rs) / [maker-first](../src/strategy/relative_value/paper/maker_first.rs) | 排队、到达、取消guard、部分成交 | 队列误差/删失/成交质量的联合校准 | 保留保守时序，和并行maker-first工作合并复核 |
-| [execution](../src/strategy/inventory_neutral_mm/execution.rs) / [Lighter trading](../src/exchanges/lighter/trading.rs) | 单侧计划、cancel/place、现有边界 | 队列保留与改单效益的shadow选择 | 未证实原生amend时不承诺保序；复用OPT-04/05 |
-| [telemetry](../src/telemetry_sink.rs) | markout缺失、延迟、可选EWMA | 稳定的quality/weight/clock字段 | 改合同需writer、reader、API类型、fixtures同步 |
-| [data registry](RESEARCH_DATA_SOURCES.md) / [10h research contract](INDEPENDENT_STRATEGY_RESEARCH.md) | 数据域、来源和独立赛道 | 新实验源、标签、参数/模型哈希登记 | 先查append-only inventory再判断可用性；缺口保留 |
+| [inventory strategy](../../src/strategy/inventory_neutral_mm.rs) | 加权价格、动量、时间化A–S波动、库存年龄、fee floor、hysteresis | 单位契约、采样敏感性、可解释的价格/库存/毒性组合 | 不能让新预测绕过风险快照与价格界 |
+| [market state](../../src/strategy/inventory_neutral_mm/market_state.rs) | 外部OFI代理、basis、时效/偏斜和衰减 | 特征来源/覆盖可解释性、精确增量流准入 | 不把采样代理宣传成无损事件流 |
+| [markout](../../src/strategy/inventory_neutral_mm/markout.rs) / [tracker](../../src/order_tracker.rs) | 有界队列、等权统计、缺失计数及成交事实 | 名义金额与多时钟标签、订单聚合、覆盖门槛 | 保留固定容量热路径；满环与漏读可见 |
+| [live attribution](../../scripts/live_attribution.py) | 多期限、因果匹配、参考/费用状态 | 与线上及paper统一权重、参考和缺失口径 | 原始私有回报与逐笔数据继续在Git之外 |
+| [paper costs](../../src/strategy/relative_value/paper/maker_first/costs.rs) | 阶段现金、金额markout、重叠项说明 | 可比较的分层与库存风险统计 | 复用现金恒等式，不把诊断重复加到账本 |
+| [recorded replay](../../src/strategy/inventory_neutral_mm/replay/recorded.rs) / [maker-first](../../src/strategy/relative_value/paper/maker_first.rs) | 排队、到达、取消guard、部分成交 | 队列误差/删失/成交质量的联合校准 | 保留保守时序，和并行maker-first工作合并复核 |
+| [execution](../../src/strategy/inventory_neutral_mm/execution.rs) / [Lighter trading](../../src/exchanges/lighter/trading.rs) | 单侧计划、cancel/place、现有边界 | 队列保留与改单效益的shadow选择 | 未证实原生amend时不承诺保序；复用OPT-04/05 |
+| [telemetry](../../src/telemetry_sink.rs) | markout缺失、延迟、可选EWMA | 稳定的quality/weight/clock字段 | 改合同需writer、reader、API类型、fixtures同步 |
+| [data registry](../RESEARCH_DATA_SOURCES.md) / [10h research contract](../INDEPENDENT_STRATEGY_RESEARCH.md) | 数据域、来源和独立赛道 | 新实验源、标签、参数/模型哈希登记 | 先查append-only inventory再判断可用性；缺口保留 |
 
 代码存在不代表当前profile启用。例如 `use_markout_spread`、directional reserve、quote hysteresis都有配置条件。后续证据须记录展开配置与模型版本；本次未读取私有profile或验证运行时启用状态。
 

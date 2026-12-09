@@ -23,7 +23,7 @@ Claude 报告 §3.7 的报价约束短板；本轮只解释已淘汰的 0.7bp �
 分类成交，覆盖maker和IOC。订单意图、撤单原因、成交时净仓三者分别保留。
 穿零成交按实际数量拆成平旧仓和开反向新仓，费用按量分摊；FIFO配对计算
 完整损益与数量加权持有时间。只输出模拟聚合cohort和周期，不输出账户、
-订单标识或原始成交记录。启用方式见[回放指南](PERP_RELATIVE_VALUE.md)。
+订单标识或原始成交记录。启用方式见[回放指南](../PERP_RELATIVE_VALUE.md)。
 
 每个自然周期从平仓状态开仓，到再次归零或穿零。对比两臂时，合并相交或
 首尾相接的周期，直至两臂同时为空仓；不能把第N个周期机械配成同一个交易。
@@ -193,8 +193,8 @@ XRP只有2周期、1次穿零。16159.070–16566.211秒的多→空路径中，
 额外20.442秒对应−$0.071721；三窗额外配对损益−$0.0799405，已由同事核账，
 本轮不重复声称新发现。四币43日排名动量+$2.848、去最佳日+$2.076、逐月剔除
 最低+$1.781，但调整后DSR仅0.141；保留其原11月20–26日前向，首个样本最早
-11月21日01:00 UTC消费。见[套利时钟复核](../.agent-state/research/SPRINT18_PEER_FACTOR_AND_BASIS_CLOCK_2026_11_19.md)
-及[同事最新三线交接](../.agent-state/research/BOOK_REFRESH_AND_ZERO_REWARD_WALLETS_2026_11_20.md)。
+11月21日01:00 UTC消费。见[套利时钟复核](../../.agent-state/research/SPRINT18_PEER_FACTOR_AND_BASIS_CLOCK_2026_11_19.md)
+及[同事最新三线交接](../../.agent-state/research/BOOK_REFRESH_AND_ZERO_REWARD_WALLETS_2026_11_20.md)。
 
 三线继续HOLD。本轮完成了现金损失的可复验解释，没有证明可实盘盈利，
 也没有训练短期预测器或验证对手方反应、真实队列、账户额度和实际奖励。
@@ -208,7 +208,7 @@ XRP只有2周期、1次穿零。16159.070–16566.211秒的多→空路径中，
   完整现金变差。未改线格式、生产profile或前向配置，无实盘操作、提交或推送。
 - 源码115项清单SHA256 `3d0a0920e4a16428ae10fb5fdcfb32fd36086566083d1e1c4e92c6bd766be31b`。
   结果汇总SHA256 `b236f0ef1f997fc9b93ee4a19136f3fec935837049b37d405538b329ba62ac10`。
-- [完整交接](../.agent-state/research/inventory_cycles_20261120/HANDOFF.md)、
-  [逐窗/共同空仓区间分析](../.agent-state/research/inventory_cycles_20261120/analysis.json)、
-  [原诊断聚合结果](../.agent-state/research/inventory_cycles_20261120/replay/remote/summary.json)。
+- [完整交接](../../.agent-state/research/inventory_cycles_20261120/HANDOFF.md)、
+  [逐窗/共同空仓区间分析](../../.agent-state/research/inventory_cycles_20261120/analysis.json)、
+  [原诊断聚合结果](../../.agent-state/research/inventory_cycles_20261120/replay/remote/summary.json)。
   失败记录、来源与方法库存保留在Git外，不把诊断38次记作38个新经济变体。

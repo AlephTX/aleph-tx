@@ -14,7 +14,10 @@ Verify the destination and use a Conventional Commit subject.
 
 Use offline tests and replay by default. Orders, cancellations, deployments,
 restarts, and account or recovery changes require explicit authorization.
-Read the [trading runbook](docs/LIVE_TRADING.md) before operating a runner.
+Read the [trading runbook](docs/LIVE_TRADING.md) and the route's own runbook
+before operating a runner; `make trade MODE=check` validates only the
+`lighter_inventory_mm` profile, so other runners need their own `--check`,
+`--shadow` and `--canary-preflight`.
 Keep sealed research holdouts W41–W43 inaccessible during development.
 
 Preserve local changes and runtime evidence. Check the ignored

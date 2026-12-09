@@ -125,7 +125,7 @@ Mac `make test-research` 242 项通过；aleph 隔离 Linux 新增 9 项通过�
 
 初次合成 fixture 缺 collector end 标记导致 9 项失败，补齐合成终止记录后通过；
 未放宽归档 reader。失败登记保留。官方时间戳文档本轮访问失败；字段语义沿用
-[11 月 14 日已存档核验](archive/EXECUTION_CLOCK_REVIEW_2026_11_14.md)，
+[11 月 14 日已存档核验](EXECUTION_CLOCK_REVIEW_2026_11_14.md)，
 不能称为本轮重新获取了最新官方正文。
 
 下一轮先读取最新交接、核对数据库存和锁，再认领一项：
@@ -139,6 +139,6 @@ Mac `make test-research` 242 项通过；aleph 隔离 Linux 新增 9 项通过�
    先核对同事是否已认领，不能把累计撤单次数当请求数或额外费用。
 
 完整冻结协议、输入范围/哈希、失败及检查记录留在
-[本轮交接目录](../.agent-state/research/trade_delivery_20261120/HANDOFF.md)。
+[本轮交接目录](../../.agent-state/research/trade_delivery_20261120/HANDOFF.md)。
 只消费 aleph 已签收公开数据；没有连接或操作 oasis-tokyo，没有交易、部署、
 暂存、提交或推送。

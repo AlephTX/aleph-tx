@@ -6,6 +6,8 @@ writes public messages with their local receipt and availability times.
 Arcus and BULK WebSocket books and REST snapshots can join the same recording.
 The compiler preserves the exchange publication time for books and joins only
 observations available at the replay clock. Both tools run without trading keys.
+`recordings/` is local evidence excluded from Git: the paths below are produced
+by the commands shown or by the campaigns they describe.
 
 ```sh
 make build
@@ -101,6 +103,17 @@ individual segment (`coverage_class = "rolling_segment"`) never certifies a
 `python3 scripts/quant_lakehouse.py seal-segment-chain` over the full contiguous
 chain (`seg0000`..`segNNNN`) to verify `run_id` and `sequence` continuity before
 normalization or causal compilation (`cross_venue perp-compile config.json seg0.ndjson,seg1.ndjson out.ndjson`).
+
+Other recorder flags:
+
+- `-premium-log-1m` writes a 17-column one-minute cross-venue premium and
+  executable-edge CSV sidecar next to the capture.
+- `-arcus-funding-interval` (minimum `1m`) polls the public Arcus `/v1/markets`
+  context and `/v1/fundingRates` history.
+- `-lighter-clock-probe` collects Lighter clock evidence on an auxiliary
+  WebSocket without disconnecting the primary stream.
+- `-idle-read-timeout` (default `30s`, `0` disables it) bounds per-message reads
+  on non-trade streams while the 15 s ping/pong keepalive stays active.
 
 ## Lighter Core and Robinhood Chain
 
@@ -212,10 +225,10 @@ availability times. The compiler converts Arcus epoch microseconds and
 BULK epoch nanoseconds or milliseconds to milliseconds. It rejects future
 or mismatched publications. A disconnect invalidates the active book from
 that transport, and the next book must advance the publication time.
-Arcus REST market context and hourly funding history can carry
-`request_sent_at_ms`. The compiler validates the request and receipt order
-and checks that the context identifies the same market as the capture
-record. The request clock does not change when the publication becomes
+Arcus REST market context and hourly funding history, and `hyperliquid_funding`
+messages, can carry `request_sent_at_ms`. The compiler validates the request and
+receipt order and checks that the context identifies the same market as the
+capture record. The request clock does not change when the publication becomes
 available to the strategy.
 
 An invalid arrival-order error includes the capture record number and the
@@ -442,6 +455,25 @@ files and before starting each window. `--min-start-free-gib` defaults to
 threshold the runner waits and keeps its watchdog active. The archive
 process remains responsible for shipping and verified eviction.
 
+### Current rolling capture
+
+The deployed Oasis units run `scripts/perp_rolling_runner.py` with
+`--window-duration 36900s` and `--evict-below-free-gib 16.0`. A completed window
+is sealed as `{region}-{stream}-{UTC}-wNN.ndjson.gz`, and `scripts/flywheel_sync.py`
+writes `<window>.ndjson.gz.bronze_manifest.json` for it. An interrupted window
+moves to `quarantine/` with a `{campaign_id}.quarantine_manifest.json`
+(`manifest_kind = quarantine_partial`, `split_role = quarantine_diagnostic`,
+`sealed_cleanly = false`), so `selection_dev` never contains a short capture.
+Each window also writes `{campaign_id}.window_health.json` with pre and post
+`chronyc tracking`, the cgroup `cpu.stat` delta and stall observations.
+`--stall-warn-secs` and `--max-intra-window-stall-secs` add a stall-age watchdog.
+The `Type=notify` units feed `WatchdogSec` from `WATCHDOG_USEC/2` capped at 15 s,
+and a stop first halts the watchdog thread, joins it, then sends `STOPPING=1`.
+Shipping verifies the remote byte length and SHA-256 before writing
+`.upload_receipt.json`, and a window whose Drive handoff is incomplete is not
+evicted. `scripts/archive_public_capture.py` shards an archive by UTC hour, not
+by the capture window.
+
 For a multi-venue campaign, keep public L2 updates and snapshots alongside
 the public trade tape. Preserve depth on both sides, sequence and transport
 events, and source and receipt timestamps. Count validated L2 bytes after
@@ -605,6 +637,8 @@ Witness cash bounds are expressed for one long base unit. A short reverses
 the sign and the order of the bounds. The report's funding and realized PnL
 use the lower cash outcome and include separate upper bounds. The
 `funding_guard_ms` interval reserves time on either side of the nominal slot.
+It must stay within `1..=60_000` ms and at most a quarter of the configured
+funding interval.
 Paper fills pause in that window and new entries require an execution
 window outside it. This separates nominal replay booking time from the
 exchange event time and the second precision of Lighter's public receipts.
@@ -640,7 +674,9 @@ receipt time. Exact 10 ms compilation requires publication receipts. Retain
 proof files outside Git, including the unverified attempts.
 
 To audit round trips in `basis-portfolio-replay`, opt in to
-`execution_latency.episode_ledger` in the replay configuration. Use the `episodes`
+`execution_latency.episode_ledger` in the replay configuration. It requires
+`execution_mode = sequential_bounded` and the same-kernel evaluator; the legacy
+replay rejects it. Use the `episodes`
 and `decision_path` fields only when the ledger status is `reconciled`. The
 ledger accounts for entry, exit, recovery and verified funding cash. The existing
 native summary remains available when the ledger cannot allocate the costs.

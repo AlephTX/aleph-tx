@@ -16,7 +16,7 @@ make trade MODE=check CONFIG=config.example.toml
 # 2. 代码格式、静态检查、仓库卫生门禁、全套单元/集成测试与 Release 编译
 make fmt-check
 make check
-cargo clippy --locked --features research-replay --all-targets -- -D warnings
+cargo clippy --workspace --locked --features research-replay --all-targets -- -D warnings
 make check-repo-hygiene
 make test
 make test-python
@@ -48,8 +48,9 @@ target/release/cross_venue perp-replay examples/equity_basis_paper.json
 生产采集在 `oasis-tokyo` 上通过三路物理隔离 systemd 守护进程（`aleph-perp-capture-{crypto,rwa,bulk}.service` + [perp_rolling_runner.py](../scripts/perp_rolling_runner.py)）按 **`10h15m` (`36,900s`) 窗口 7×24h 永续滚动运行**，也可在本地运行单次或进程内零断流切片录制：
 
 ```sh
-# 1. 本地短时多源录制示例（支持 -segment-duration 进程内无断连切分）
-feeder/perp-capture -duration 5m -gzip \
+# 1. 本地短时多源录制示例（支持 -segment-duration 进程内无断连切分；
+#    -precise-times 记录进程身份、序号、连接 epoch 与 wall/monotonic 纳秒，供后续精确时钟归因）
+feeder/perp-capture -duration 5m -gzip -precise-times \
   -binance BTCUSDT,ETHUSDT -coinbase BTC-USD,ETH-USD \
   -lighter 0,1 -lighter-trades -lighter-robinhood 0,1 -lighter-robinhood-trades \
   -arcus-ws NVDA-USD,BTC-USD,ETH-USD -arcus-trades \
@@ -57,8 +58,11 @@ feeder/perp-capture -duration 5m -gzip \
   -output recordings/sample.ndjson.gz
 
 # 2. 封存 Bronze 清单并归一化为 Silver Parquet + DuckDB 视图
+#    --split-role 仅接受 selection_dev / holdout_vault / legacy_diagnostic；
+#    --manifest-out 为必填，输出不可变 Bronze 清单
 python3 scripts/quant_lakehouse.py seal-bronze recordings/sample.ndjson.gz \
-  --campaign-id sample-run --collector-region tokyo --split-role diagnostic_only
+  --campaign-id sample-run --collector-region tokyo --split-role legacy_diagnostic \
+  --manifest-out recordings/sample.manifest.json
 python3 scripts/quant_lakehouse.py normalize recordings/sample.ndjson.gz \
   --output-dir recordings/silver_staging --campaign-id sample-run --collector-region tokyo --precise-times
 ```

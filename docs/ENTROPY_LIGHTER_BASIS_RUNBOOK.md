@@ -1,6 +1,6 @@
 # `entropy_lighter_basis` Runbook (`Entropy io:/xyz: HIP-3 <-> Lighter Core`)
 
-Current status: **`HOLD` across all three tracks**. Keep `dry_run = true` and `live_enabled = false` in committed profiles (`config.entropy_lighter_basis.example.toml` and `config.trade_xyz_lighter_basis.example.toml`). Do not enable `--canary` without explicit live promotion sign-off after untouched `W41–W43` holdout validation.
+Current status: **`HOLD` across all three tracks**. Keep `dry_run = true` and `live_enabled = false` in committed profiles (`config.entropy_lighter_basis.example.toml` and `config.trade_xyz_lighter_basis.example.toml`). Do not enable `--canary` without explicit live promotion sign-off after untouched `W41–W43` holdout validation. `--hl-latency-probe` is the one exception: it submits and cancels real Hyperliquid orders even when the profile keeps `dry_run = true` and `live_enabled = false`, and its only authorization gate is `--confirm-live-canary`, so it requires the same explicit live authorization as `--canary`.
 
 ## 1. Architecture & Strategy Invariants
 
@@ -17,9 +17,21 @@ Current status: **`HOLD` across all three tracks**. Keep `dry_run = true` and `l
 | Mode | Command | Credentials / Network | Notes |
 | --- | --- | --- | --- |
 | `--check` | `cargo run --release --locked --bin entropy_lighter_basis -- --check config.entropy_lighter_basis.example.toml` | None / Offline | Validates TOML bounds, fee gate, `kill_switch_path`, `[lighter_budget]`, and `[portfolio_cap]`. |
-| `--shadow` | `cargo run --release --locked --bin entropy_lighter_basis -- --shadow config.entropy_lighter_basis.example.toml --duration-secs 60` | None / Public REST | Zero-credential read-only shadow loop. **Latency caveat**: REST polling has ~170 ms median RTT and does NOT exercise Tokyo SHM `< 50 ms` first-leg latency regimes; use compiled SHM capture replay (`cross_venue`) for economic latency evaluation. |
+| `--shadow` | `cargo run --release --locked --bin entropy_lighter_basis -- --shadow config.entropy_lighter_basis.example.toml --duration-secs 60 [--telemetry-out <path>]` | None / Public REST | Zero-credential read-only shadow loop. **Latency caveat**: REST polling has ~170 ms median RTT and does NOT exercise Tokyo SHM `< 50 ms` first-leg latency regimes; use compiled SHM capture replay (`cross_venue`) for economic latency evaluation. |
 | `--canary-preflight` | `entropy_lighter_basis --canary-preflight <cfg.toml> --env <env_file>` | Read-only live account checks | Verifies clean `ExecutionJournal`, HL agent, `growthMode`, Lighter `account_type = 0` (`Standard`), L1 isolation, zero open orders, zero residual positions on both venues, and fresh SHM snapshots (`feeder_receipt_ms`). |
 | `--canary` | `entropy_lighter_basis --canary <cfg.toml> --env <env_file> --confirm-live-canary` | Live trading (GATED) | Requires `dry_run = false`, `live_enabled = true`, non-empty `kill_switch_path`, non-empty `[lighter_budget].shared_quota_dir`, valid `[portfolio_cap]`, and `--confirm-live-canary`. |
+| `--flatten-once` | `entropy_lighter_basis --flatten-once <cfg.toml> --env <env_file> --confirm-live-canary` | Live trading (GATED) | One authorized flatten pass under the same gates as `--canary`. |
+| `--hl-latency-probe` | `entropy_lighter_basis --hl-latency-probe <cfg.toml> --env <env_file> --confirm-live-canary [--shots N] [--interval-ms N] [--set-abstraction MODE] [--revert-abstraction] [--out <path>]` | Live Hyperliquid orders (GATED) | Zero-crossing ALO latency probe. `--shots` defaults to `200` and must stay in `1..=500`; `--interval-ms` defaults to `250` and must stay in `50..=5000`. |
+
+`--hl-latency-probe` details:
+
+- It places a limit buy about 15% below the best bid, strictly below it, targeting `$11.50` notional, and cancels immediately through `CancelByCloidAction::with_fast(true)`. Any `Filled` status aborts the probe.
+- It takes the journal process lock (`<journal_path>.lock`), validates the Hyperliquid agent against the master address, and refuses to start while `cfg.hl_coin` has open orders. It touches Hyperliquid only; the Lighter leg is not used. Orders route to `HYPERLIQUID_VAULT_ADDRESS` when set, otherwise to the master account.
+- `--set-abstraction` accepts `disabled` / `standard` (`i`), `unifiedAccount` (`u`) and `portfolioMargin` (`p`). A switch requires zero perpetual positions on both the main and `cfg.hl_dex` accounts and zero open orders; afterwards it waits `500 ms` and re-reads the dex account value, and an absent or sub-`$15` value triggers a best-effort rollback and an `aborted_margin_isolated` stop. `--revert-abstraction` restores the previous mode only when a switch actually happened.
+- `--out` receives one appended JSONL record per shot; the final report goes to standard output. Cleanup cancels any remaining probe orders in batches of 100 with the fast flag.
+
+Live and canary execution is WebSocket-first (`ws_first_execution`, default `true`)
+with a WAF-gated REST fallback; only the read-only shadow loop polls public REST.
 
 ## 3. Cross-Process Limits (`flock`)
 
@@ -52,7 +64,7 @@ require independent evidence.
   - Creating the kill-switch file halts entries, cancels owned venue orders, and attempts a reduce-only IOC flatten for tradable residual inventory.
   - The kill-switch path **never** writes `CleanShutdown` and always exits non-zero so `ShutdownUnverified` is appended to `ExecutionJournal`, preventing unattended restarts until manually reconciled.
 - **SIGTERM Shutdown**:
-  - Runs the same cancel/flatten verification (`shutdown_flatten_if_needed`) and writes `CleanShutdown` **only** when both legs are confirmed flat (`|inv| <= min(lot_size / 2, 1e-4)` on each venue), `unresolved_active_orders == 0`, and zero cancel/flatten errors occurred. Otherwise it appends `ShutdownUnverified` and fails closed.
+  - Runs the same cancel/flatten verification (`shutdown_flatten_if_needed`) and writes `CleanShutdown` **only** when both legs are confirmed flat (`|inv| <= min(lot_size / 2, 1e-4)` on each venue), `unresolved_active_orders == 0`, and zero cancel/flatten errors occurred. Otherwise it appends `ShutdownUnverified` and fails closed. Shutdown reconciliation polls through the shared bounded-lag primitives (`src/runtime/reconcile_lag.rs`), which remove single-shot false positives from venue propagation lag without weakening terminal verification.
 - **Venue Cancel Semantics**:
   - Hyperliquid shutdown cancels the exact CLOIDs of locally tracked orders, including uncertain ALO submissions absent from the first open-order snapshot. Resting orders discovered on the venue must match the market and an outstanding local identity. The account-wide dead-man timer remains under the control of the process that armed it.
   - The runner starts from verified flat venues and maintains its own signed inventory from confirmed submissions and terminal reconciliation. A stale account refresh pauses new entries until freshness is restored. A fresh position that disagrees with local fills halts the runner. Shutdown uses a fresh venue snapshot, reduces at most the same-direction quantity attributable to this runner, and retains the restart barrier when unowned exposure or locally attributed residuals remain. A dedicated subaccount prevents other strategies from changing the net position during execution.

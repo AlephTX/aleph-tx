@@ -10,11 +10,13 @@ mandatory `--confirm-live-canary` CLI flag.
 
 This infrastructure implements live-canary-ready offline/shadow tooling for two
 Arcus-primary zero-points turnover methods (`OPT-01` verified fee tiers: Arcus RWA
-`0.00 / 2.1375 bps` `USDC`, Lighter-RH Standard `0.00 / 0.00 bps` `USDG`):
+registry snapshot `0.00 / 2.25 bps` settling in `USDG` — the strategy's default
+`2.1375 bps` taker applies a 5% discount to that snapshot — and Lighter-RH
+Standard `0.00 / 0.00 bps` `USDG`):
 
 1. **Method 1 (法1: Single-Venue Arcus RWA MM)** — [track03_arcus_rwa_shadow.toml](../examples/track03_arcus_rwa_shadow.toml)
    - Runs on the isolated Track 03 shadow runner ([track01_track02_shadow.rs](../src/bin/track01_track02_shadow.rs)).
-   - Targets Arcus (`target_exchange_id = 7`, `USDC`, `0.00 bps` maker / `2.1375 bps` taker)
+   - Targets Arcus (`target_exchange_id = 7`, `USDG`, `0.00 bps` maker / `2.1375 bps` taker)
      with Lighter-RH (`8`) and TradeXYZ (`10`) as lead-lag references on the lowest-cost
      5-ticker RWA cohort (`AAPL, AMZN, META, MSFT, SPY`).
    - Enforces non-zero IOC exit latency (`ioc_exit_delay_ms = 150`), single-use L1
@@ -57,9 +59,13 @@ Arcus-primary zero-points turnover methods (`OPT-01` verified fee tiers: Arcus R
    - `on_book`, `on_passive_fill`, `on_cancel_ack`, `on_hedge_complete`, `on_usdg_usdc_peg`,
      and `reconcile_positions` all enforce `now_ms > 0 && now_ms >= last_callback_ms`,
      latching `HaltReason::ClockRegression` on violation.
-4. **Mandatory Non-Zero Hedge Latency (`hedge_delay_ms = 330`):**
-   - `ArcusRhTurnoverConfig::validate()` and `--check` reject `hedge_delay_ms == 0`.
-   - Initial hedges and orphan retries are always scheduled at `now_ms + hedge_delay_ms`.
+4. **Mandatory Non-Zero Replay Hedge Latency (`hedge_delay_ms = 330`):**
+   - `ArcusRhTurnoverConfig::validate()` and `--check` reject `hedge_delay_ms == 0`
+     and `replay_hedge_delay_ms == 0`.
+   - Replay schedules initial hedges and orphan retries at
+     `now_ms + effective_replay_hedge_delay_ms()` (`330 ms` by default). Live and
+     canary execution instead uses `live_hedge_dispatch_delay_ms` through
+     `effective_pre_send_hedge_delay_ms()`, which defaults to `0 ms`.
 5. **Bounded Orphan Retry & Fail-Closed Circuit Breakers:**
    - Halts immediately and pulls quotes (`CancelAll`) on:
      - `ConsecutiveHedgeFailures` (`>= max_consecutive_hedge_failures`, default `3`),
@@ -84,7 +90,8 @@ Arcus-primary zero-points turnover methods (`OPT-01` verified fee tiers: Arcus R
 6. **Fail-Closed Live Canary Gates (`--canary`):**
    - Refuses unless `dry_run = false`, `live_enabled = true`, `require_arcus_cancel_lease = true`,
      explicit `--confirm-live-canary` flag is passed, the shared `ExecutionJournal`
-     (`src/execution/journal.rs`) passes clean-restart verification, both venues start flat
+     ([crates/aleph-exec/src/journal/](../crates/aleph-exec/src/journal/), re-exported
+     as `src/execution::journal`) passes clean-restart verification, both venues start flat
      with zero open orders, and `LighterTrading` can initialize the pinned Linux x86-64 signer
      on Robinhood Chain (`chain_id = 466324`).
    - The journal refuses restart on any unresolved intent (opened or gateway 200/202 ack
@@ -119,6 +126,13 @@ cargo run --bin arcus_rh_turnover -- --canary-preflight examples/arcus_rh_turnov
 
 - [ ] Empirical `W01-W27` benchmark and toxic-fill stress (`strict_through 50%`, `opposite_touch`) reviewed and approved (`$/M` meets target).
 - [ ] `examples/arcus_rh_turnover_canary.toml` copied to a private runtime profile outside Git with `dry_run = false` and `live_enabled = true`.
-- [ ] `ARCUS_*` (`USDC`) and `LIGHTER_*` (`chain_id = 466324`, `USDG`, Standard `0/0 bps` verified, non-157 API key index) credentials verified via `--canary-preflight` on the target Linux x86-64 host.
-- [ ] Both venues confirmed flat (`position = 0`, `open_orders = 0`) and `ExecutionJournal` (journal + `.epoch` sidecar) + `DailyLossGuard` state paths clean and writable (`0600`).
+- [ ] `ARCUS_*` (`USDG`) and `LIGHTER_*` (`chain_id = 466324`, `USDG`, Standard `0/0 bps` verified, non-157 API key index) credentials verified via `--canary-preflight` on the target Linux x86-64 host.
+- [ ] Both venues confirmed flat (`position = 0`, `open_orders = 0`) and `ExecutionJournal` (journal + `.epoch` sidecar) + `DailyLossGuard` state paths clean and writable (`0600`). The defaults are `state/arcus_rh_turnover_journal.ndjson` and `state/arcus_rh_turnover_daily_loss.json`.
 - [ ] Explicit human authorization obtained before executing `--canary ... --confirm-live-canary`.
+
+## 5. Current Runner Surface
+
+- `lighter_domain` selects the hedge venue domain and accepts `robinhood` (default) or `core`.
+- `--flatten-once` runs one authorized flatten pass and requires `--confirm-live-canary`.
+- CancelLease recovery reconciles both venues, re-checks the daily-loss guard and only then renews a fresh lease; consecutive recovery failures fail closed.
+- The runner still defaults to `dry_run = true` and `live_enabled = false`; no live `--canary` is authorized by this document.

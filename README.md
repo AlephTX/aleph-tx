@@ -53,8 +53,12 @@ supported, venue-side cancel leases provide protection if the runner stops renew
 **Runner boundaries.** The supervised Lighter runner uses its own order tracker,
 session supervision, and hedge recovery path. It supports inventory-neutral quoting
 and a Lighter Core mode that hedges confirmed inventory with protected Hyperliquid
-immediate-or-cancel (IOC) orders. Participating canary runners use the shared
-dispatch and journal primitives with route-specific preflight and reconciliation.
+immediate-or-cancel (IOC) orders. The basis and turnover runners — Arcus × `xyz:`
+(`arcus_xyz_basis`), Entropy or TradeXYZ × Lighter (`entropy_lighter_basis`),
+Arcus × Lighter Core (`arcus_lighter_basis`) and Arcus turnover (`arcus_rh_turnover`) —
+use the shared dispatch and journal primitives with route-specific preflight,
+reconciliation and WebSocket-first venue writes. The shadow runner replays research
+tracks without credentials.
 [Lighter entry point](src/bin/lighter_inventory_mm.rs) · [Live hedge](src/live_hedge.rs) ·
 [Route implementations](src/runtime/runners/) ·
 [Shared execution core](crates/aleph-exec/src/lib.rs)
@@ -96,7 +100,10 @@ Validation uses a continuous **10-hour decision window**. Inventory and cash car
 across file shards, and warm-up and terminal drain are reported separately. Strategy
 parameters and data splits are frozen before sealed evaluation. Synthetic and
 historical diagnostics support development. The sealed gateway verifies the
-preregistered manifest and records its use in a one-shot evaluation ledger.
+preregistered manifest and records its use in a one-shot evaluation ledger. It also
+admits a manifest of several windows; each window is an independent session with
+inventory, equity and budgets reset, so a multi-window aggregate stays diagnostic and
+is not a continuous ten-hour session.
 [Research contract](docs/INDEPENDENT_STRATEGY_RESEARCH.md) ·
 [Ten-hour protocol](docs/TEN_HOUR_RESEARCH.md) · [Data-source registry](docs/RESEARCH_DATA_SOURCES.md) ·
 [Sealed evaluation gateway](scripts/aleph_sealed_eval_gateway.py)
@@ -116,6 +123,7 @@ make trade MODE=check CONFIG=config.example.toml
 cargo build --locked --release --bin cross_venue
 target/release/cross_venue hedge-replay examples/hedge_replay.json
 target/release/cross_venue perp-replay examples/crypto_funding_paper.json
+target/release/cross_venue dst-sim --seed 42
 ```
 
 Run `make test` for the Rust, Go, and research suites. The test suite covers

@@ -5,7 +5,7 @@ AlephTX. It records provenance and intended use. It does not certify that
 all sources are recording, contain a complete history, or support profitable
 execution. Consult the sealed campaign inventory before each new study.
 
-The [November 14 checkpoint](RESEARCH_PROGRESS_2026_11_14.md) records the
+The [November 14 checkpoint](archive/RESEARCH_PROGRESS_2026_11_14.md) records the
 expanded Entropy/TradeXYZ/Arcus/BULK collection, fast-book supplement,
 remaining channel gaps and updated immutable inventory. It distinguishes
 strategy-independent capture from consolidation of older campaign files.
@@ -160,7 +160,7 @@ Each source campaign has an append-only `inventory-entry.json`, actual
 request/response times and a saved capture driver. They supplement the old
 raw-tape inventory rather than changing its totals. These rates support
 historical screening, not account-confirmed payments or executable returns.
-See the [new review results](RESEARCH_PROGRESS_2026_11_14.md#external-review-follow-up).
+See the [new review results](archive/RESEARCH_PROGRESS_2026_11_14.md).
 
 ### November 14 RH/Core and prospective inputs
 
@@ -219,7 +219,7 @@ uncertified (`null`).
 summary `317d3bf3...`, `3` trade disconnects per leg preserved, `8/8` runs
 `incomplete = null` and `10/10` slots verified across `0.001` vs. `0.0001` lot
 asymmetry).
-[Frozen study](RESEARCH_PROGRESS_2026_11_14.md#prospective-window-already-frozen) ·
+[Frozen study](archive/RESEARCH_PROGRESS_2026_11_14.md) ·
 [50 ms holdout results](FIFTY_MS_STRATEGY_RESEARCH_2026_11_14.md)
 
 ### November 14 public incentive and execution rules
@@ -260,7 +260,7 @@ inventory is `execution-review-20261114T060430Z`. The separate
 two unchanged-parameter replays to their original configurations and raw
 reports. It verifies economic/cycle parity and replaces one serialization
 classification in a new review report; it does not repair feed gaps or
-create holdout evidence. See the [results and remaining limits](RESEARCH_PROGRESS_2026_11_14.md#execution-and-incentive-review).
+create holdout evidence. See the [results and remaining limits](archive/RESEARCH_PROGRESS_2026_11_14.md).
 `execution-final-checkpoint-20261114T060808Z` binds the final curve,
 source verification, rules and unchanged prospective policy; inventory
 SHA-256 is `0a1284abc1acae274aedf3d35cb6ebd419a331e88b777f290af258f4485ab595`.
@@ -402,7 +402,7 @@ Recorded continuously on `oasis-tokyo` (`20261115-6ebe647bc3e4`, seamless roll f
 - Source: user-supplied local copy of [Vertox's market-making guide](https://www.vertoxquant.com/p/market-making-guide), domain `vertoxquant.com`; SHA-256 `d7079d1ef93fb375e13cc5f619b8a202ad28590525b8586744071f0a308d6aa6`.
 - Classification: methodology literature, not a market-data campaign. Market, event-time range, funding coverage and executable fee coverage are **not applicable**; no new trading observation or 10-hour coverage is claimed. Fee examples in the article do not establish current venue/account terms.
 - Transformation: extract the public article body and MathML/code from saved HTML without executing scripts; inspect the ten substantive figures. The saved page includes linked article cards whose full texts were not supplied. Preserve the saved-source hash and public-body extraction outside Git; do not archive browser/session metadata in the repository.
-- Detailed synthesis, code mapping, primary-source checks and proposed experiments: [Vertox research and optimization plan](VERTOX_MARKET_MAKING_RESEARCH_2026_11_17.md). Supporting references and their read-access limits are listed in its §15.2; full source bytes were not archived for those online references, so their content hashes remain unknown.
+- Detailed synthesis, code mapping, primary-source checks and proposed experiments: [Vertox research and optimization plan](archive/VERTOX_MARKET_MAKING_RESEARCH_2026_11_17.md). Supporting references and their read-access limits are listed in its §15.2; full source bytes were not archived for those online references, so their content hashes remain unknown.
 - Local append-only literature record: `.agent-state/research/methodology_inventory.ndjson`; source manifest: `.agent-state/research/vertox-source-manifest-20261117.json`. This literature record supplements the campaign inventory and does not replace any sealed market-data manifest. Future experiments must register their actual consumed markets, windows, fees/funding, gaps and transformations separately.
 
 ## Three-source review and RWA rule references (2026-11-17)
@@ -410,14 +410,14 @@ Recorded continuously on `oasis-tokyo` (`20261115-6ebe647bc3e4`, seamless roll f
 - Literature: user-provided Gemini R1 and Gemini R2 (2026-11-17; private share URLs redacted from public repository), domains `share.gemini.google` / `gemini.google.com`, reviewed alongside the Vertox source above. Read the rendered report bodies, tables and formulas; embedded Preview chart data and unpublished simulation implementations remain unverified. These are research hypotheses, not executable market or performance evidence. No full browser/session export is retained; report content hashes remain unknown.
 - Public rule references: [NYSE calendar](https://www.nyse.com/trade/hours-calendars), [TradeXYZ perpetual specifications](https://docs.trade.xyz/perpetuals/specifications-and-schedules/specification-index/), [product definition](https://docs.trade.xyz/perpetuals/), [oracle](https://docs.trade.xyz/perpetuals/mechanics/oracle-price/), [external price](https://docs.trade.xyz/perpetuals/mechanics/external-price/), [Pre-IPO terms](https://docs.trade.xyz/legal-and-disclaimers/perpetuals-risks-and-disclaimers/pre-ipo-perpetual-markets-risks-and-disclaimers/), [Entropy oracle](https://docs.entropy.io/equity-perp-mechanics/oracle-price), and [Lighter funding](https://docs.lighter.xyz/trading/funding). Domains: `nyse.com`, `docs.trade.xyz`, `docs.entropy.io`, `docs.lighter.xyz`. These dated documentation observations supplement existing venue entries; they do not establish any historical contract version, real-time reference availability, account fee entitlement, or settled funding series.
 - Transformation: manual source-to-code coverage audit and rule/assumption classification; no market observations synthesized or rewritten. Source event-time ranges and trading coverage are **not applicable**. Raw online content hashes remain unknown; future campaigns must archive the exact applicable terms, available/effective times and hashes, and register actual markets, gaps, transformations and fees/funding separately.
-- Full coverage map, RWA code-path distinction and seven implementation contracts: [integrated research §15–16](DEEP_OPTIMIZATION_RESEARCH_2026_11_17.md). Local audit manifest/checks: `.agent-state/research/three-source-rwa-audit-20261117.json` and `.agent-state/research/three-source-rwa-checks-20261117.json`; new literature/rule consumption records append to `.agent-state/research/methodology_inventory.ndjson`, preserving the prior record. No sealed capture or campaign result is replaced by this review.
+- Full coverage map, RWA code-path distinction and seven implementation contracts: [integrated research §15–16](archive/DEEP_OPTIMIZATION_RESEARCH_2026_11_17.md). Local audit manifest/checks: `.agent-state/research/three-source-rwa-audit-20261117.json` and `.agent-state/research/three-source-rwa-checks-20261117.json`; new literature/rule consumption records append to `.agent-state/research/methodology_inventory.ndjson`, preserving the prior record. No sealed capture or campaign result is replaced by this review.
 
 ## November 16–17 Official Arcus Fee-Tier Schedule & Rolling 3-Stream `w03` Captures (Monday Regular US Cash Session)
 
 - **Official `Arcus` Public Fee-Tier & Per-Market Schedule Snapshots (`2026-11-17`)**:
   Archived outside Git under `/mnt/c/AlephTX-Lakehouse/30_external_evidence/fee_and_incentive_rules/` from live public endpoints `https://api.arcus.xyz/v1/feetiers` (`sha256 = 0d608aa1eb377b41bb0caaf6e73c4b3772afbab599d4f8d876721d2446c30e0d`) and `https://api.arcus.xyz/v1/markets` (`sha256 = 5f5a5f0045c2aa80f2b43888e68e879dd41299efad531b0b942806b8d760e1ed`). Confirms Level 0 (`Base`, `$0` 30d volume) charges `0.00 bps` Maker / `2.25 bps` Taker on all RWA perpetuals (`SPY-USD`, `QQQ-USD`, `NVDA-USD`, `AMZN-USD`, `MU-USD`, `SNDK-USD`, `AAPL-USD`, `TSLA-USD`, ...) and `1.50 bps` Maker / `4.50 bps` Taker on Crypto perpetuals (`BTC-USD`, `ETH-USD`, `SOL-USD`), with shared wallet-wide 30-day volume tiers reaching `0.00 / 2.30 bps` on Crypto at Level 4 (`Platinum`). Account-specific tier entitlements remain unassumed until verified per account.
 - **Tokyo `w03` (`2026-11-16 10:19:10 UTC` to `20:34:10 UTC`, `36,900 s` = `10 h 15 m`; US Eastern Monday `05:19–15:34 EST`, covering the full regular NYSE/NASDAQ cash open `09:30–15:34 EST`)**:
-  Classified strictly as `split_role = historical_validation` because parameter freezing occurred after `w03` collection had started (whereas `w04`, `20261116T203410Z-w04`, was pre-registered `181.7 min` prior to start under `campaigns/frozen_tokyo_w04_prospective_oos_20261117.json`, `sha256 = 756fd62bec811c1add6cbb8e78f1e43a639cd9ee08c7b36a175fccc11de875bc`). Independently sealed on both `oasis-tokyo` and `aleph` (`15,480,890,218` compressed bytes = `15.48 GB`), normalized into `211,088,057` Silver rows (`206,940,712` `bbo_quotes`, `2,098,190` `public_trades`, `2,036,633` `funding_and_ctx`, `12,522` `feed_lifecycle`), with parent `manifest_sha256` bound in `readiness_{bulk,crypto,rwa}_w03.json`:
+  Classified strictly as a campaign-inventory `historical_validation` role because parameter freezing occurred after `w03` collection had started (whereas `w04`, `20261116T203410Z-w04`, was pre-registered `181.7 min` prior to start under `campaigns/frozen_tokyo_w04_prospective_oos_20261117.json`, `sha256 = 756fd62bec811c1add6cbb8e78f1e43a639cd9ee08c7b36a175fccc11de875bc`). It is not a Lakehouse `split_role`: those values are `selection_dev`, `holdout_vault` and `legacy_diagnostic`, and the research runner uses `selection_dev`, `diagnostic` and `sealed_holdout`. Independently sealed on both `oasis-tokyo` and `aleph` (`15,480,890,218` compressed bytes = `15.48 GB`), normalized into `211,088,057` Silver rows (`206,940,712` `bbo_quotes`, `2,098,190` `public_trades`, `2,036,633` `funding_and_ctx`, `12,522` `feed_lifecycle`), with parent `manifest_sha256` bound in `readiness_{bulk,crypto,rwa}_w03.json`:
   - **`tokyo-crypto-20261116T101910Z-w03.ndjson.gz`**: `4,937,756,549` bytes, `capture_sha256 = 85b6b667d9eda2657c7b36775adf046b1fa48816023c3388663ceafc55f81b9f`, `stream_sha256 = 663e02e6119d87bfee674bfdf013ed53e8cbd94f9675ad98ac79e997183744b7`, `manifest_sha256 = 48cda64aa6b08fe786564708dd5ca10e39ffb55d12bf5fd17471d28233cab6a0`. Zero disconnects on `lighter` Core BBO (`2,111,191` messages) and `binance` (`65,402,770` messages, capturing the Monday `BTC` dip to `$63,871.05` / `-36.67 bps` worst 1m return); records non-refresh reconnect barriers on `arcus` (`3`), `arcus_trades` (`3`, plus US-open burst delivery lag exceeding `3,000 ms` `trade_delivery_grace_ms` on `BTC`), `lighter_robinhood` (`2`), `lighter_robinhood_trades` (`2`), `lighter_trades` (`7`), `hyperliquid` (`3`), `hyperliquid_trades` (`3`), `extended` (`1`), and `coinbase` (`2`).
   - **`tokyo-rwa-20261116T101910Z-w03.ndjson.gz`**: `6,493,455,922` bytes, `capture_sha256 = 12b7760863ea12af676636db319257ac9f9f19373b863fcb4cac0f128cff1e89`, `stream_sha256 = 222bd4ebcd284895acef0bdd943b1a3f51fa416003b9a77ec077765690b4b969`, `manifest_sha256 = 4f5790efca86b59270b5f88f164368195b676a8cf1177a1b63f290aadfe130f9`. Covers peak Monday US regular cash-session RWA volume (`xyz:XYZ100 $344.54M`, `xyz:NVDA $338.13M`, `xyz:SP500 $227.54M`, `xyz:SNDK $103.39M`, `lighter_robinhood SPY $66.78M`, `110,118` `arcus_trades`, `207,258` `lighter_robinhood_trades`, `291,379` `hyperliquid_trades`). Zero disconnects on `binance` (`58,103,815` BBOs); preserves reconnect and US-open `arcus_trades` delivery-grace barriers (`funding_trade_delivery_bound_violated` / `trade_delivery_grace_exceeded` withheld rather than synthesized into cash PnL).
   - **`tokyo-bulk-20261116T101910Z-w03.ndjson.gz`**: `4,049,677,747` bytes, `capture_sha256 = ac2a1eabc21786a5fa187bf74236ba1a0eb90734f7d285ac0042a9120138c59c`, `stream_sha256 = ddb8c2cf1831024eed763c50a663429fe114215126180c60d43b925bb47bc510`, `manifest_sha256 = be50b5a053b4aea7a8dac7e7bfcb2d8589d5c08c617b6c48e2d2aaa8f09be248` (`2,582,923` `BULK` L2 snapshots + `58,103,589` `binance` BBOs; `1` reconnect each).
@@ -1257,7 +1257,7 @@ Nine third Mondays, BTC, ETH, SOL and XRP, 06:00 UTC, yielded 36 pre-registered 
 | [Lighter rate limits](https://docs.lighter.xyz/developers/reference/rate-limits.md) | `305e3f2b12c269a435dcc7f9b8e355cd405d44e0ec2856866a244f46fe6138ef` | 请求桶与交易类型限频分别核查 |
 | [Arcus public market fee schedules](https://api.arcus.xyz/v1/markets/feeSchedules) | `9c87ba33fef682dd8a0ae49ff13007468535f02f329696465d2edfec78c06338` | BTC 及 SPY/QQQ/GLD/NVDA 条件费表，非账户资格 |
 
-- 同期离线报价诊断复用 Sprint 18 已冻结的 19 个公共原生历史市场窗，来源/市场/时间、资金费和队列沿用父协议。不开新策略参数，只增加诊断开关；每个决策区间连续十小时，预热和排空另列。原始输入、代码版本、对照字节和所有失败在 Git 外追加登记，不将 19 窗相加冒充连续 190 小时。新工具不改变原有盘口缺口或未知净现金。见[研究与工程边界](RESEARCH_SYNTHESIS_AND_QUOTE_CONSTRAINTS_2026_11_20.md)。
+- 同期离线报价诊断复用 Sprint 18 已冻结的 19 个公共原生历史市场窗，来源/市场/时间、资金费和队列沿用父协议。不开新策略参数，只增加诊断开关；每个决策区间连续十小时，预热和排空另列。原始输入、代码版本、对照字节和所有失败在 Git 外追加登记，不将 19 窗相加冒充连续 190 小时。新工具不改变原有盘口缺口或未知净现金。见[研究与工程边界](archive/RESEARCH_SYNTHESIS_AND_QUOTE_CONSTRAINTS_2026_11_20.md)。
 
 ### 2026-11-20 东京盘口刷新到恢复的原始时钟、四币历史收益集中度及做市钱包匹配
 
@@ -1282,7 +1282,7 @@ Nine third Mondays, BTC, ETH, SOL and XRP, 06:00 UTC, yielded 36 pre-registered 
   时间/输入/hash/参数/可用性/失败及转换规则追加保留在Git外
   `bound_guard_20261120/{variant_design.json,calibration.json,variant_parameters.freeze.json}`
   和campaign/methodology库存。未改已有前向配置。详见
-  [关联与验收规则](BOUND_BREACH_LINKAGE_AND_GUARD_2026_11_20.md)。
+  [关联与验收规则](archive/BOUND_BREACH_LINKAGE_AND_GUARD_2026_11_20.md)。
 
 ### 2026-11-20 实际库存周期与结清现金归因
 
@@ -1296,7 +1296,7 @@ Nine third Mondays, BTC, ETH, SOL and XRP, 06:00 UTC, yielded 36 pre-registered 
   不变；结果摘要SHA256 `b236f0ef1f997fc9b93ee4a19136f3fec935837049b37d405538b329ba62ac10`。
 - 逐源时间、hash、转换和失败追加于Git外
   `inventory_cycles_20261120/source_inventory.ndjson`、方法及campaign库存；
-  [分析与限制](INVENTORY_CYCLE_CASH_ATTRIBUTION_2026_11_20.md)。
+  [分析与限制](archive/INVENTORY_CYCLE_CASH_ATTRIBUTION_2026_11_20.md)。
 
 ### 2026-11-20 固定短期盘口预测验收
 
@@ -1312,7 +1312,7 @@ Nine third Mondays, BTC, ETH, SOL and XRP, 06:00 UTC, yielded 36 pre-registered 
   BTC验证门槛失败后停止。源/域/市场/时窗/哈希与变换清单位于Git外
   `short_forecast_20261120/source_inventory.ndjson`；结果汇总SHA256
   `2a647a5e86290e095438d2683d1e829223085e73506bc21a5a8dd96b1c10f5be`。
-  [结果与局限](SHORT_HORIZON_FORECAST_AUDIT_2026_11_20.md)。
+  [结果与局限](archive/SHORT_HORIZON_FORECAST_AUDIT_2026_11_20.md)。
 
 ### 2026-11-20 东京恢复后价差、四币逐资产归因及做市保护成本复核
 
@@ -1375,7 +1375,7 @@ Five hash-verified CryptoHFTData BTC order-book hours cover all six long recover
 
 - 重用已签收的 Binance BTCUSDT/ETHUSDT/SOLUSDT/XRPUSDT 61 日、244 个官方一秒现货 ZIP，436,568,106 字节；原公开 URL、CHECKSUM 和归档 SHA 保持原 cross_spot_20261120 来源链。新增变换仅取 00:01–06:00 UTC 360 个一分钟 ASOF 锚点，最后实际成交至少滞后一秒、最多再老十秒；359 个相邻收益至少288对有效，无缺口跨接。第二 CSV 解析器核对87,341个有效价格，Decimal回归与原系数最大差异1.3923e-13。历史一秒发布时间为假设，未被解释为实际接收时钟。
 - 原生Lighter 07–13 UTC残差排名、13–23 UTC独立钱包使用原44日CryptoHFTData、11日Goldmine、7个月首Tardis及原官方资金费/执行腿哈希。62来源日期代表61独立日期，11/01跨源重复保留；59可结算、3原生锚点未知，仅10/29四币持有路径覆盖完整。全组合回撤仍未知。11/08通过原S19→S18哈希链补回父级未携带的模拟腿账，其余61日期逐字不变；旧版本保留，非新经济变体。
-- 做市15窗、套利24角色窗仅重核原大档账，maker0.25bp/taker1.25bp额外费用与固定运行费分列，套利3个未结终值不当成零。协议、修正、源哈希、两经济臂和所有未知已追加到本地methodology inventory与aleph campaign inventory。完整公开输入仍在aleph Gold；本地只取回不含日志、价格样本和逐腿账的已审查汇总。[方法、结果与来源](RESIDUAL_SIGNAL_AND_CASH_FEASIBILITY_2026_11_20.md) · [最小结果凭据](../.agent-state/research/residual_signal_20261120/v2/reviewed-export.json)
+- 做市15窗、套利24角色窗仅重核原大档账，maker0.25bp/taker1.25bp额外费用与固定运行费分列，套利3个未结终值不当成零。协议、修正、源哈希、两经济臂和所有未知已追加到本地methodology inventory与aleph campaign inventory。完整公开输入仍在aleph Gold；本地只取回不含日志、价格样本和逐腿账的已审查汇总。[方法、结果与来源](archive/RESIDUAL_SIGNAL_AND_CASH_FEASIBILITY_2026_11_20.md) · [最小结果凭据](../.agent-state/research/residual_signal_20261120/v2/reviewed-export.json)
 
 ### 2026-11-20 双腿退出时钟、基础报价金额上限与残差方向的周度复核
 
@@ -1393,7 +1393,7 @@ Five hash-verified CryptoHFTData BTC order-book hours cover all six long recover
 
 - 复用已签收Lighter Core/RH BTC、ETH的16份原生回放带，W01–W06及W09/W10全部32个100美元角色钱包；W06 BTC角色1的150美元已知触发只作额外诊断。每钱包60秒预热、连续10小时决策、15秒排空，原始配置、带、报告及W09/W10签收哈希写入新协议；没有新采集或重编译盘口。全部为历史复用selection_dev，不称untouched holdout。
 - 转换只增加一个默认关闭的整周期保本估值触发：模拟费用后，全成交0.25bp及taker额外1bp；触发后原取消、迟到成交、通知及分腿保护IOC规则原样执行。33个原基准逐字节一致，31个未触发变体只多诊断字段。两次报价正值均在完整退出后为负；主样本仅W10改善0.000574785美元，仍亏；150美元诊断恶化0.014746288美元，不晋级。
-- 16份带均有原双腿报价缺口，单份12.408–443.755秒；成交流停顿独立记录，3个原资金费/终态未知不补零。新覆盖重算与W09/W10原回执一致。两路径22个已结周期按阶段现金和共同平仓区间核对；币种等价、原费率/延迟假设和无对手方反应的限制保留。单一经济臂、所有来源/配置哈希、失败及结果已追加methodology与aleph campaign。只回读不含日志、价格样本或逐笔账的161,705字节汇总。[完整报告](PAIRED_CASH_EXIT_AUDIT_2026_11_20.md) · [协议及最小证据](../.agent-state/research/paired_cash_exit_20261120/reviewed-export.json)
+- 16份带均有原双腿报价缺口，单份12.408–443.755秒；成交流停顿独立记录，3个原资金费/终态未知不补零。新覆盖重算与W09/W10原回执一致。两路径22个已结周期按阶段现金和共同平仓区间核对；币种等价、原费率/延迟假设和无对手方反应的限制保留。单一经济臂、所有来源/配置哈希、失败及结果已追加methodology与aleph campaign。只回读不含日志、价格样本或逐笔账的161,705字节汇总。[完整报告](archive/PAIRED_CASH_EXIT_AUDIT_2026_11_20.md) · [协议及最小证据](../.agent-state/research/paired_cash_exit_20261120/reviewed-export.json)
 
 ### November 20 native four-asset controls, five-month clock availability and paired exit attribution
 
@@ -1438,7 +1438,7 @@ frozen at 2026-11-20 06:23:00 UTC, under the local/aleph campaign directory
 `.agent-state/research/trade_delivery_20261120`. The official timestamp page was
 inaccessible in this round; semantic interpretation uses the November 14 archived
 review, not a claimed new official-document retrieval.
-[Results and limits](TRADE_DELIVERY_CLOCK_LINEAGE_2026_11_20.md).
+[Results and limits](archive/TRADE_DELIVERY_CLOCK_LINEAGE_2026_11_20.md).
 
 ### November 20 sealed W11 and public native recorder cross-check
 
@@ -1454,7 +1454,7 @@ The previously registered 63 recorder-date units supplied 60 complete signed fou
 
 ## ANT campaign public-rule snapshots — 2026-11-20
 
-[ANT review and 48-hour plan](ANT_CAMPAIGN_REVIEW_AND_48H_PLAN_2026_11_20.md)
+[ANT review and 48-hour plan](archive/ANT_CAMPAIGN_REVIEW_AND_48H_PLAN_2026_11_20.md)
 uses Arcus ANT announcement, fee/funding/RWA/DMS/authentication documentation,
 Protocol Terms Annex C, Arcus `/v1/markets` and `/v1/markets/feeSchedules`,
 and Hyperliquid `metaAndAssetCtxs` for dex `xyz` plus its official fee formula.
@@ -1532,7 +1532,7 @@ Equal-notional rate differences are not actual base-position funding cash.
 Initial CA and exact-hour-boundary attempts remain documented. Source hashes,
 request receipts, transformations and complete diagnostic outputs are in
 `.agent-state/research/ant_opportunity_frontier_20261120/source_inventory.ndjson`.
-[Full cost and capacity study](ANT_PROFIT_AND_TURNOVER_FRONTIER_2026_11_20.md) ·
+[Full cost and capacity study](archive/ANT_PROFIT_AND_TURNOVER_FRONTIER_2026_11_20.md) ·
 [Arcus funding history contract](https://docs.arcus.xyz/api-reference/public/get-market-funding-rates.md) ·
 [HL funding contract](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding)
 
@@ -1554,7 +1554,7 @@ crosses an hourly settlement boundary. Source and receipt clocks, partial fills,
 unknown risk intervals, early stops, full terminal drain, fee assumptions and
 the synthetic two-venue accounting regression are in the append-only campaign at
 `.agent-state/research/ant_continuous_maker_20261120/`. Public modeled fills are
-not account evidence. [Research report and reproduction](ANT_CONTINUOUS_INVENTORY_AND_QUEUE_COVERAGE_2026_11_20.md)
+not account evidence. [Research report and reproduction](archive/ANT_CONTINUOUS_INVENTORY_AND_QUEUE_COVERAGE_2026_11_20.md)
 
 ### ANT first forward depth test and protected paired wallet, 2026-11-20
 
@@ -3059,10 +3059,11 @@ a summarizer; re-read the pages before citing them as exact text.
   settles in USDG. Research treats USDG and USDC at `1:1` with zero per-trade
   conversion cost. Earlier entries and reports that label Arcus `USDC` keep
   their original text as the historical record. On 2026-11-30 the code registry
-  still recorded `USDC` across all five Arcus entries (`src/venues.rs:220`,
-  `:241`, `:260`, `:279`, `:356`); the 2026-12-01 integration wave authorizes
-  and lands the `USDG` alignment across `src/venues.rs`, strategy/router
-  configs, and Python settlement maps (`SETTLEMENT` / `SETTLE`).
+  still recorded `USDC` across all five Arcus entries; the 2026-12-01 integration
+  wave landed the `USDG` alignment, which now lives in `src/venues.rs`
+  (the Arcus `VenueExecutionCapability` entries and the Arcus
+  `VenueOnboardingProfile`), in the strategy and router configs, and in the
+  Python settlement maps (`SETTLEMENT` and `TARGET_SETTLEMENT`).
 - **Off-hours pricing rules** (from `https://docs.trade.xyz`,
   `https://docs.arcus.xyz/llms-full.txt`, `https://docs.lighter.xyz`):
   - xyz uses external prices 24/5 (Sunday 20:05 ET to Friday 20:00 ET for

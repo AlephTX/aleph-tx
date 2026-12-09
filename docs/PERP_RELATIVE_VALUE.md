@@ -13,7 +13,7 @@ limits. Its public queue model is not private execution or recovery evidence.
 Complete L2-prefix price gaps have zero displayed queue; prices outside that
 prefix stay unknown. Partial fills retain their exact quantity even below the
 order lot. Residual inventory, ambiguous cancels and missing funding payments
-withhold terminal cash. See the [model, six historical results and limitations](ANT_CONTINUOUS_INVENTORY_AND_QUEUE_COVERAGE_2026_11_20.md).
+withhold terminal cash. See the [model, six historical results and limitations](archive/ANT_CONTINUOUS_INVENTORY_AND_QUEUE_COVERAGE_2026_11_20.md).
 
 | Strategy | Entry signal | Exits |
 | --- | --- | --- |
@@ -117,11 +117,19 @@ upper outcome in `funding_attribution.realized_funding_net_upper_usd`.
 The replay emits `funding_evidence_complete` for each symbol and the portfolio.
 An open position needs a previously observed funding clock covering the time it
 was held and authoritative payments for each exposed boundary. An expired or
-absent clock leaves coverage incomplete even when the count of known
-unverified slots is zero. A position that stays flat accrues no funding.
+absent clock leaves coverage incomplete even when
+`unverified_settlement_slots` is zero; until delayed authoritative evidence
+arrives, the report also carries `unverified_forecast_funding_estimate_usd`.
+A position that stays flat accrues no funding.
 The research gateways also check constituent symbols in earlier portfolio reports.
 The strict Track 02 breaker requires a separate audit for each parameter
 neighbor and each latency cohort that contributes a net return.
+
+The replay CLI also exposes `dst-sim`, `portfolio-risk`, `basis-portfolio-caps`,
+`multiday-carry-portfolio`, `pipeline-replay`, `track02-parity`, `venues`,
+`capabilities`, `capability-check` and the
+`perp-funding-proof` / `perp-funding-observe` / `perp-funding-audit` commands;
+`cross_venue` prints its full usage when it receives an unknown command.
 
 For IOC delay calibration, set `execution_latency.decision_interval_ms` on a
 `sequential_bounded` configuration. A value of 250 schedules strategy ticks
@@ -352,7 +360,7 @@ archived public market terms and UTC hour boundaries in milliseconds.
 python3 scripts/replay_maker_first_campaign.py target/release/cross_venue \
   "$campaign" "$compiled" "$market_terms" "$study/maker-first" \
   --begin-ms "$begin" --holdout-ms "$holdout" --end-ms "$end"
-python3 scripts/replay_witnessed_carry.py target/release/cross_venue \
+python3 scripts/archive/replay_witnessed_carry.py target/release/cross_venue \
   "$campaign" "$compiled" "$study/carry" --start-ms "$begin" --end-ms "$end"
 ```
 
@@ -1052,9 +1060,9 @@ On Oasis, use the prior study's sealed inputs and the current binary.
 quality="$HOME/aleph-tx-research/2026-11-12-quality-15gb"
 parent="$HOME/aleph-tx-research/2026-11-12-20h-full/results/production-study-2effb88e8816"
 result=$(mktemp -d "$parent/replay-XXXXXXXX")
-python3 scripts/replay_execution_policies.py "$parent/adaptive-strategy-07480bdf7830/study" \
+python3 scripts/archive/replay_execution_policies.py "$parent/adaptive-strategy-07480bdf7830/study" \
   "$quality" config.example.toml target/release/cross_venue target/release/maker_replay "$result/policies"
-python3 scripts/replay_witnessed_carry.py target/release/cross_venue "$quality" \
+python3 scripts/archive/replay_witnessed_carry.py target/release/cross_venue "$quality" \
   "$parent/maker-first-62e4ba4eadda/compiled" "$result/carry" \
   --start-ms 1794510000000 --end-ms 1794531600000 \
   --credit-half-life-ms 3600000 --min-net-return-bps-per-day 0.5
@@ -1209,7 +1217,7 @@ validation are in progress.
 
 ```sh
 cargo build --locked --release --features research-replay --bin maker_replay --bin cross_venue
-python3 scripts/replay_maker_attribution.py target/release/maker_replay \
+python3 scripts/archive/replay_maker_attribution.py target/release/maker_replay \
   "$maker_inputs" "$output/eth-attribution" "$eth_profile_1" "$eth_profile_2"
 python3 scripts/replay_extended_lighter.py target/release/cross_venue \
   "$sealed_shard" "$metadata_directory" "$output/extended-btc" --symbol BTC
@@ -1463,6 +1471,10 @@ An observed mark and funding transfer can value a position. Evidence of
 executable size, timing and both legs' entry and exit fills is additionally
 needed to score a trading strategy.
 [Scenario implementation](../src/strategy/multiday_carry.rs) ·
+[V2 variant](../src/strategy/multiday_carry_v2.rs)
+(`cross_venue multiday-carry-v2 FILE`) ·
+[Portfolio request](../src/strategy/multiday_carry_v2.rs)
+(`cross_venue multiday-carry-portfolio FILE`) ·
 [Offline reporting command](../scripts/archive/run_multiday_carry_subtrack.py)
 
 ### Recorded maker calibration clocks
@@ -1554,7 +1566,7 @@ cash. This diagnostic cannot establish profitability or authorize live changes.
 Tokyo W08–W16 sources remain `selection_dev`. Only configurations with valid
 pre-start freeze evidence qualify as **preregistered forward windows**. That
 does not certify untouched holdout custody. The legacy-named
-`freeze_sprint9_w08_holdout_manifest.py` now emits `sprint9_forward_manifest.v2`
+`scripts/archive/freeze_sprint9_w08_holdout_manifest.py` now emits `sprint9_forward_manifest.v2`
 with hash-bound `evidence_class`, `source_role`, and `untouched_holdout: false`.
 Its time and probability gates remain enforced. Do not regenerate or rewrite
 existing v1 manifests, relabel source archives, backdate freezes, or apply new
@@ -1580,7 +1592,7 @@ values in `(0, 10]` only for Core-only replay with per-side bound cancellation a
 no passive-touch override. It is absent from production strategy configuration,
 defaults to off, and is echoed in enabled reports. Freeze its value, training and
 assessment periods, and rejection criteria before running economic comparisons.
-See [the 2026-11-20 experiment](BOUND_BREACH_LINKAGE_AND_GUARD_2026_11_20.md).
+See [the 2026-11-20 experiment](archive/BOUND_BREACH_LINKAGE_AND_GUARD_2026_11_20.md).
 
 ### Actual inventory cycles and cash attribution
 
@@ -1606,11 +1618,11 @@ Compare paths using unions of overlapping or touching episodes until both arms
 are flat, rather than joining episode ordinal numbers. Keep native quantity-time
 statistics separate by market. Freeze economic parameters separately; this flag
 must not change any existing report field. See the
-[complete-cycle attribution](INVENTORY_CYCLE_CASH_ATTRIBUTION_2026_11_20.md).
+[complete-cycle attribution](archive/INVENTORY_CYCLE_CASH_ATTRIBUTION_2026_11_20.md).
 
 ### Frozen short-horizon forecast audit
 
-`scripts/causal_book_forecast.py` is an offline public-book audit. It does not
+`scripts/archive/causal_book_forecast.py` is an offline public-book audit. It does not
 change maker quotes, orders, capital, or any strategy profile. It tests one fixed
 two-feature ridge model against zero drift, the training mean, and unscaled touch
 microprice. Features are touch microprice displacement and the preceding one-second
@@ -1620,7 +1632,7 @@ an immutable model artifact before validation scoring and later-window reads.
 Use a copied, hash-frozen design and the original public configuration directory:
 
 ```bash
-python3 scripts/causal_book_forecast.py \
+python3 scripts/archive/causal_book_forecast.py \
   --design /path/to/research/design.json \
   --config-root /path/to/original/configs \
   --output /path/to/new/forecast-results
@@ -1647,7 +1659,7 @@ Failure stops this model without retuning. Passing prediction MSE would still
 require a separately frozen complete-cycle experiment covering actual fills,
 queue selection, costs, inventory and pending cancellation risk before changing
 quotes. Outputs and consumed-source hashes stay outside Git. See
-[the first forecast audit](SHORT_HORIZON_FORECAST_AUDIT_2026_11_20.md).
+[the first forecast audit](archive/SHORT_HORIZON_FORECAST_AUDIT_2026_11_20.md).
 
 ### Offline paired cash exit experiment
 
@@ -1681,7 +1693,7 @@ terminal drain and source outages reported separately. A changed cycle cannot
 be matched to the original merely by its ordinal number.
 
 This is an offline research policy. Its first historical evaluation and retained
-limitations are in [the paired cash exit audit](PAIRED_CASH_EXIT_AUDIT_2026_11_20.md).
+limitations are in [the paired cash exit audit](archive/PAIRED_CASH_EXIT_AUDIT_2026_11_20.md).
 
 
 ### Sealed public trade delivery lineage
@@ -1690,7 +1702,7 @@ Use the existing `replay_trade_preflight.py` before a new offline policy matrix.
 To explain its timing failures against a signed Lighter public archive, run:
 
 ```bash
-python3 scripts/audit_replay_trade_delivery.py \
+python3 scripts/archive/audit_replay_trade_delivery.py \
   /absolute/frozen-config.json /absolute/frozen-tape.jsonl \
   /absolute/sealed-public-archive lighter_robinhood 1 1 \
   /absolute/new-clock-link.json
@@ -1718,4 +1730,4 @@ delivery times unverified. Earlier schema 1 reports require checking
 This command does not change `source_ms`, cash, grace or cancellation barriers.
 Cross-clock differences are not calibrated network latency, and observed maxima
 cannot certify a future bound. Timing admission alone does not certify stream
-coverage. See the [first full lineage audit](TRADE_DELIVERY_CLOCK_LINEAGE_2026_11_20.md).
+coverage. See the [first full lineage audit](archive/TRADE_DELIVERY_CLOCK_LINEAGE_2026_11_20.md).

@@ -6,7 +6,7 @@
 
 ## 零、 Sprint 8 实证纠偏与可行边界勘误（Superseding Errata · 2026-11-18）
 
-> **重要更正（吸收 Claude Code 只读审计 + Codex Sprint 7 全量多月证据）**：本总案初版（`15:50 CST`）存在数处过度乐观或后验切片偏差，特此正式更正，以下口径覆盖正文对应段落，详证见 [Sprint 8 可行性边界与执行pivoting报告](archive/SPRINT8_FEASIBILITY_BOUNDARIES_QUEUE_SENSITIVITY_AND_CARRY_PIVOT_2026_11_18.md)：
+> **重要更正（吸收 Claude Code 只读审计 + Codex Sprint 7 全量多月证据）**：本总案初版（`15:50 CST`）存在数处过度乐观或后验切片偏差，特此正式更正，以下口径覆盖正文对应段落，详证见 [Sprint 8 可行性边界与执行pivoting报告](SPRINT8_FEASIBILITY_BOUNDARIES_QUEUE_SENSITIVITY_AND_CARRY_PIVOT_2026_11_18.md)：
 >
 > 1. **关于“底层 `~85%+` 交易所解耦”的定位**：解耦（`Exchange` / `HedgeVenue` / SHM 槽位 / 通用 `DailyLossGuard` 与 `OrderTracker`）是**工程卫生条件**，不代表策略具备正期望；按当前模型与 `$500–$1,000` 资金约束，三条赛道**尚无任何一条具备已证明的正期望**。
 > 2. **赛道 `1A`（四币动量）初版盈利宣称已证伪并正式转向**：
@@ -17,13 +17,13 @@
 >    - **Pivot**：停止在 50–200 ms 吃单竞速套利投入新开发；**仅保留双腿 `PostOnly` 被动循环（`passive_only` 原 11 轮 `+0.430`）与时延不敏感的跨所资金费率 Carry**。
 > 4. **赛道 `3`（`$100 / $50M = $2/M = 0.02 bp`）可行边界与防过拟合冻结**：
 >    - 初版引用“后 4 窗 `+1.04`”在全 8 窗实为 `−16.93`（即便 `1 ms` 网络 + `0 ms` 延迟 + `0` 费率在拥挤的 BTC/ETH 上仍亏 `−6.66`）；按每百万合格目标所 Maker 成交分母与三项结构性成本，`$2/M` 在 `$500–$1,000` 资金 + `50–200 ms` 条件下距现实差 `15×–75×`（Arcus Crypto L0 maker `$150/M`、HIP-3 Growth Mode 最低 `$30/M` 且排除主流 Crypto 并削减 90% 返佣与量级贡献、HL 返佣需 `>0.5%` 14 天 Maker 份额、Lighter RH 排除 Standard-vs-Standard、Arcus Annex C 禁止纯积分对冲循环）。
->    - **可执行修正**：(a) 用 [rescore_decomposed_overhead.py](../scripts/archive/rescore_decomposed_overhead.py) 剥离 `0.25 bps` 拍脑袋模型税（拆分为 `$50/30d` 固定基建 + 实测滑点/费用），(b) 用 `ProbabilisticQueueConfig` 报告悲观/乐观双队列边界（拒绝单一历史过拟合），(c) 在**严格冻结参数**下仅通过 `W07–W16` 事前冻结前向期验证两项高潜线索（`$1,000` + `25×` 杠杆台湾 Core BTC Mode B，明确单列 `RH 合格量=$0`；与 `screen_market_spread_to_vol.py` 筛选高价差/短波比的 Arcus RWA 0 费/长尾市场），并将刷量目标实事求是锚定在 **合格 Maker 分母 `$20–$50/M`（或相应提高资金规模）**。
+>    - **可执行修正**：(a) 用 [rescore_decomposed_overhead.py](../../scripts/archive/rescore_decomposed_overhead.py) 剥离 `0.25 bps` 拍脑袋模型税（拆分为 `$50/30d` 固定基建 + 实测滑点/费用），(b) 用 `ProbabilisticQueueConfig` 报告悲观/乐观双队列边界（拒绝单一历史过拟合），(c) 在**严格冻结参数**下仅通过 `W07–W16` 事前冻结前向期验证两项高潜线索（`$1,000` + `25×` 杠杆台湾 Core BTC Mode B，明确单列 `RH 合格量=$0`；与 `screen_market_spread_to_vol.py` 筛选高价差/短波比的 Arcus RWA 0 费/长尾市场），并将刷量目标实事求是锚定在 **合格 Maker 分母 `$20–$50/M`（或相应提高资金规模）**。
 >
-> 5. **Sprint 9（2026-11-19）升级摘要**：按“五项优先动作 + Codex 队列/`$1k/25x` 复核”完成策略与代码全面升级（详情见 [Sprint 9 交付报告](archive/SPRINT9_MARKOUT_CALIBRATION_PASSIVE_CARRY_AND_DSR_AUDIT_2026_11_19.md)）：
+> 5. **Sprint 9（2026-11-19）升级摘要**：按“五项优先动作 + Codex 队列/`$1k/25x` 复核”完成策略与代码全面升级（详情见 [Sprint 9 交付报告](SPRINT9_MARKOUT_CALIBRATION_PASSIVE_CARRY_AND_DSR_AUDIT_2026_11_19.md)）：
 >    - **`S9-0/S9-1`（账本剥离与 `OPT-01` 闭环）**：增补 `ReplayQueueDepth::trade` sweep-through 单调性边界、HIP-3 Growth Mode/部署者费率公式（`compute_hip3_execution_fees`）与三分解摩擦账本（无 `0.25 bp` 模型税）+ 分项目 `eligible_score_per_usd_cost`；重算 Codex `$1,000 / 25×` Core BTC 12 个已结算窗（`rh_points = $0`），剥离 `-$4.4375` 模型税后变动净额仍为 `-$7.7321`（全包含 `-$16.0654`，OOS 7 月新窗 7/18+7/21 合亏 `-$21.5396`、`7/24` `trade_withheld`），实证证伪台湾单窗幻觉。
->    - **`S9-2`（Markout 驱动做市与 `(κ, γ)` 解耦校准）**：[markout.rs](../src/strategy/inventory_neutral_mm/markout.rs) 零分配维护 `[1s, 5s, 30s, 60s]` 曲线与非减仓入场分位保护 `quantile_floor_p`；[inventory_neutral_mm.rs](../src/strategy/inventory_neutral_mm.rs) 以 `as_risk_budget_bps_at_max_pos` 独立推导 `gamma_inv`，消除默认 `γ` 仅移动 `0.005 bps` 却被固定 `κ` 拉宽 `2.5 bps` 的结构性错配；配套 [calibrate_mm_markout_and_as.py](../scripts/calibrate_mm_markout_and_as.py)。
->    - **`S9-3`（纯被动循环与独立多日 Carry 子赛道）**：[maker_first.rs](../src/strategy/relative_value/paper/maker_first.rs) 新增 `PassiveOffset::passive_loop_only`（避免 `max_wait_ms` 到期主动吃单 `externalize`）与因果 `EntryMarkoutGate`；新增隔离仓位与 `10h` 连续计分单元的 [multiday_carry.rs](../src/strategy/multiday_carry.rs)（`cross_venue multiday-carry` + [run_multiday_carry_subtrack.py](../scripts/archive/run_multiday_carry_subtrack.py)）。
->    - **`S9-4/S9-5`（DSR/PBO 回溯审计与 `W08–W16` 前瞻冻结）**：[audit_multiple_testing_overfitting.py](../scripts/audit_multiple_testing_overfitting.py) 验证 `early_rank_2026` 3 臂（206 窗）`reverse_fixed` 虽为 `+$1.9249`，但 `dsr_raw = 0.4737`、`min_trl_95 = 13,136` 窗、`CSCV PBO = 0.8286`（正式冻结 `cross_sectional.rs` 新增变体）；[freeze_sprint9_w08_holdout_manifest.py](../scripts/archive/freeze_sprint9_w08_holdout_manifest.py) 预注册 `W08–W16` 前向验证清单（来源为 `selection_dev`，非未触碰留出集）（保持在采 `W07` 不受污染）。
+>    - **`S9-2`（Markout 驱动做市与 `(κ, γ)` 解耦校准）**：[markout.rs](../../src/strategy/inventory_neutral_mm/markout.rs) 零分配维护 `[1s, 5s, 30s, 60s]` 曲线与非减仓入场分位保护 `quantile_floor_p`；[inventory_neutral_mm.rs](../../src/strategy/inventory_neutral_mm.rs) 以 `as_risk_budget_bps_at_max_pos` 独立推导 `gamma_inv`，消除默认 `γ` 仅移动 `0.005 bps` 却被固定 `κ` 拉宽 `2.5 bps` 的结构性错配；配套 [calibrate_mm_markout_and_as.py](../../scripts/calibrate_mm_markout_and_as.py)。
+>    - **`S9-3`（纯被动循环与独立多日 Carry 子赛道）**：[maker_first.rs](../../src/strategy/relative_value/paper/maker_first.rs) 新增 `PassiveOffset::passive_loop_only`（避免 `max_wait_ms` 到期主动吃单 `externalize`）与因果 `EntryMarkoutGate`；新增隔离仓位与 `10h` 连续计分单元的 [multiday_carry.rs](../../src/strategy/multiday_carry.rs)（`cross_venue multiday-carry` + [run_multiday_carry_subtrack.py](../../scripts/archive/run_multiday_carry_subtrack.py)）。
+>    - **`S9-4/S9-5`（DSR/PBO 回溯审计与 `W08–W16` 前瞻冻结）**：[audit_multiple_testing_overfitting.py](../../scripts/audit_multiple_testing_overfitting.py) 验证 `early_rank_2026` 3 臂（206 窗）`reverse_fixed` 虽为 `+$1.9249`，但 `dsr_raw = 0.4737`、`min_trl_95 = 13,136` 窗、`CSCV PBO = 0.8286`（正式冻结 `cross_sectional.rs` 新增变体）；[freeze_sprint9_w08_holdout_manifest.py](../../scripts/archive/freeze_sprint9_w08_holdout_manifest.py) 预注册 `W08–W16` 前向验证清单（来源为 `selection_dev`，非未触碰留出集）（保持在采 `W07` 不受污染）。
 
 ---
 
@@ -35,17 +35,17 @@
 
 | 系统层级 | 解耦现状与 Sprint 4 补齐内容 | 对应源码契约 |
 | --- | --- | --- |
-| **Go ↔ Rust SHM IPC** | **完全解耦**：64B BBO 矩阵按槽位 `exchange_id (1..11)` 隔离，128B V2 私有事件与 128B 账户快照均只承载中性方向、数量、价格与权威时间戳 | [matrix.go](../feeder/shm/matrix.go)、[events.rs](../src/types/events.rs)、[shm_depth_reader.rs](../src/shm_depth_reader.rs) |
-| **执行与保证金风控接口** | **Sprint 4 完成解耦**：`Exchange` 新增 `venue_name()`、`volume_quota_snapshot()`（`OPT-05`）、`set_reference_price_band()`（`§7.E` 防呆价带）与 `evaluate_venue_margin_health()`（`MarginCheckInputs` 通用永续保证金计算，默认提供通用 Fair-Mark 评估，各交易所可覆写）；并抽出跨所 IOC 对冲 trait `HedgeVenue` | [exchange.rs](../src/exchange.rs)、[trading.rs](../src/exchanges/lighter/trading.rs) |
-| **订单状态机与风控** | **完全解耦**：`OrderTracker` 仅维护本地/交易所中立订单生命周期、最坏净敞口与平仓水位；`DailyLossGuard` 按 UTC 日切基线持久化止损 | [order_tracker.rs](../src/order_tracker.rs)、[daily_loss.rs](../src/daily_loss.rs) |
-| **配置与做市主核** | **Sprint 4 移除 Lighter 硬编码**：`InventoryNeutralMMConfig::validate()` 开放全部有效 `SHM exchange_id (1..11)`；`RiskSnapshot.margin_per_eth` 更名为 `margin_per_unit`；`InventoryNeutralMM` 不再直连 `lighter::risk` 也不再硬编码 `"lighter_*"` 标记来源（非 Lighter 场所自动输出 `"local_book"` / `"local_depth"` / `"local_touch_micro"`，并打通 Python 监控与 React 看板字典） | [config.rs](../src/config.rs)、[inventory_neutral_mm.rs](../src/strategy/inventory_neutral_mm.rs)、[telemetry_store.py](../deploy/oasis/telemetry_store.py)、[valuation.ts](../dashboard/src/valuation.ts) |
-| **慢 Alpha 多资产引擎** | **100% 交易所无关（Sprint 4 新建 `S4-3`）**：只消费 `symbol_id`、收件因果 BBO 与资金费率，输出标准化 `OrderParams`（`PostOnly` 贴盘 / 有界 `Ioc` / 自动 `reduce_only`），可直接跑在任何 `impl Exchange` 之上 | [cross_sectional.rs](../src/strategy/cross_sectional.rs) |
-| **双腿对冲器（阶段二待收尾）** | **明确透明披露**：[live_hedge.rs](../src/live_hedge.rs) 与 [session.rs](../src/bin/lighter_inventory_mm/session.rs) 当前分别针对 Hyperliquid IOC 对冲腿与 Lighter 主腿实例化（`W07–W16` 封窗期间保持零结构扰动）。Trait `HedgeVenue` 已于本轮定义就绪，待 `W07–W16` 结束后可把 `LiveInventoryHedge` 内部字段切换为 `Box<dyn HedgeVenue>` 彻底泛型化 | [live_hedge.rs](../src/live_hedge.rs)、[session.rs](../src/bin/lighter_inventory_mm/session.rs) |
+| **Go ↔ Rust SHM IPC** | **完全解耦**：64B BBO 矩阵按槽位 `exchange_id (1..11)` 隔离，128B V2 私有事件与 128B 账户快照均只承载中性方向、数量、价格与权威时间戳 | [matrix.go](../../feeder/shm/matrix.go)、[events.rs](../../src/types/events.rs)、[shm_depth_reader.rs](../../src/shm_depth_reader.rs) |
+| **执行与保证金风控接口** | **Sprint 4 完成解耦**：`Exchange` 新增 `venue_name()`、`volume_quota_snapshot()`（`OPT-05`）、`set_reference_price_band()`（`§7.E` 防呆价带）与 `evaluate_venue_margin_health()`（`MarginCheckInputs` 通用永续保证金计算，默认提供通用 Fair-Mark 评估，各交易所可覆写）；并抽出跨所 IOC 对冲 trait `HedgeVenue` | [exchange.rs](../../src/exchange.rs)、[trading.rs](../../src/exchanges/lighter/trading.rs) |
+| **订单状态机与风控** | **完全解耦**：`OrderTracker` 仅维护本地/交易所中立订单生命周期、最坏净敞口与平仓水位；`DailyLossGuard` 按 UTC 日切基线持久化止损 | [order_tracker.rs](../../src/order_tracker.rs)、[daily_loss.rs](../../src/daily_loss.rs) |
+| **配置与做市主核** | **Sprint 4 移除 Lighter 硬编码**：`InventoryNeutralMMConfig::validate()` 开放全部有效 `SHM exchange_id (1..11)`；`RiskSnapshot.margin_per_eth` 更名为 `margin_per_unit`；`InventoryNeutralMM` 不再直连 `lighter::risk` 也不再硬编码 `"lighter_*"` 标记来源（非 Lighter 场所自动输出 `"local_book"` / `"local_depth"` / `"local_touch_micro"`，并打通 Python 监控与 React 看板字典） | [config.rs](../../src/config.rs)、[inventory_neutral_mm.rs](../../src/strategy/inventory_neutral_mm.rs)、[telemetry_store.py](../../deploy/oasis/telemetry_store.py)、[valuation.ts](../../dashboard/src/valuation.ts) |
+| **慢 Alpha 多资产引擎** | **100% 交易所无关（Sprint 4 新建 `S4-3`）**：只消费 `symbol_id`、收件因果 BBO 与资金费率，输出标准化 `OrderParams`（`PostOnly` 贴盘 / 有界 `Ioc` / 自动 `reduce_only`），可直接跑在任何 `impl Exchange` 之上 | [cross_sectional.rs](../../src/strategy/cross_sectional.rs) |
+| **双腿对冲器（阶段二待收尾）** | **明确透明披露**：[live_hedge.rs](../../src/live_hedge.rs) 与 [session.rs](../../src/bin/lighter_inventory_mm/session.rs) 当前分别针对 Hyperliquid IOC 对冲腿与 Lighter 主腿实例化（`W07–W16` 封窗期间保持零结构扰动）。Trait `HedgeVenue` 已于本轮定义就绪，待 `W07–W16` 结束后可把 `LiveInventoryHedge` 内部字段切换为 `Box<dyn HedgeVenue>` 彻底泛型化 | [live_hedge.rs](../../src/live_hedge.rs)、[session.rs](../../src/bin/lighter_inventory_mm/session.rs) |
 
 ### 1.2 新接入一家交易所的标准化 4 步清单（无需改核心策略/风控代码）
 
 1. **Go 行情与私有流插件**：在 `feeder/exchanges/` 实现公开盘口（写 64B `BboMatrix[sym][EXCH_NEW]`）与私有回报/账户统计，并在 `feeder/config/` 与 `src/config.rs` 注册 `EXCH_*` 常量（注意：`ShmBboMessage` 严禁写入 `time.Now()` 伪造交易所时间）。
-2. **版本化场所能力与费率表**：在 [venues.rs](../src/venues.rs) 登记该场所的真实 `maker/taker/cancel` 减速带、费用结构、额度语义与官方一手出处（`OPT-01`）。
+2. **版本化场所能力与费率表**：在 [venues.rs](../../src/venues.rs) 登记该场所的真实 `maker/taker/cancel` 减速带、费用结构、额度语义与官方一手出处（`OPT-01`）。
 3. **Rust 执行适配器**：在 `src/exchanges/<venue>/` 实现 `Exchange` trait（含批处理、预签名 `ensure_can_place` 与可选 `volume_quota_snapshot` / `evaluate_venue_margin_health`）；若用于对冲腿，额外实现 `HedgeVenue` trait。
 4. **独立 Profile 配置与离线自检**：新建配置文件并运行 `cargo run --bin cross_venue --` / `--check` 校验符号、精度与多账户 STP 隔离后，进入历史/前瞻回放。
 
@@ -59,10 +59,10 @@
 
 | 赛道 | 盈利逻辑与实证锚点 | 核心实现模块 | 实盘前核心目标 |
 | --- | --- | --- | --- |
-| **1A · 4 币截面强弱动量**<br>（纯盈利首选慢 Alpha） | `basis_hours_v2`：`{BTC, ETH, SOL, XRP}` 24h 强弱美元中性多强空弱，78 窗在 `0.25bp` 盈利 **`+$2.68`**、在 `1.25bp` 盈利 **`+$1.13`**（每美元换手毛优势 `+1.98 bp`，仅被旧 5m K 线滑点模型拖负） | [cross_sectional.rs](../src/strategy/cross_sectional.rs)<br>（因果排序 + rank 滞回 + 资金费 veto + Lighter `0ms PostOnly` 贴盘追价 + 有界 IOC 兜底） | 用 `aleph` 真实逐笔/盘口带替换 5m K 线近似，验证全时段扣费正现金与最大回撤 |
-| **1B · 状态机非连续做市 & 贴盘反转做市** | 避开突破毒流量，只在平静均值回归区间与砸盘耗竭见底瞬间提供流动性；配合 `asymmetric_entry_ratchet`（0 秒强撤不利挂单）、`ofi_withdraw_threshold`（硬撤单而非加宽 2bp）与 `entry_touch_offset_bps`（解决 1,006 笔零成交） | [defense.rs](../src/strategy/inventory_neutral_mm/defense.rs)、[local_signal.rs](../src/strategy/inventory_neutral_mm/replay/recorded/local_signal.rs)、[components.rs](../src/strategy/inventory_neutral_mm/components.rs) | 通过 6/8 窗全套 Sprint 3+4 消融 A/B，并在 `W07–W16` 验证连续 10h 净现金转正 |
-| **2 · 美股 RWA / 跨所基差套利** | 只在高确定性美股正规时段做 `MakerFirst` 被动入场 + 对冲腿流量撤单保护（W05 SPY/QQQ 闭合循环分别 `+0.1393` / `+0.0648` 美元）；拒绝盲目高频对冲 | [maker_first.rs](../src/strategy/relative_value/paper/maker_first.rs)、`HedgeVenue` | 完成 W06 部分投影核算与 `W07–W16` 冻结前瞻全量评分（`score_forward.py`） |
-| **3 · 低损高确定性激励做市** | 限缩 2 笔库存 + Stoikov `TouchMicro` + `OPT-05` 额度保护（后 4 窗 BTC/ETH 净盈 `+$1.04`；台湾 Mode B `$500` 三档深度两窗正现金），严格先核实账户/资产返佣资格（`VMM-01`） | [inventory_neutral_mm.rs](../src/strategy/inventory_neutral_mm.rs)、[trading.rs](../src/exchanges/lighter/trading.rs) | 未完成真实账户等级与合格量实证前，禁止为刷量硬扛现金负期望 |
+| **1A · 4 币截面强弱动量**<br>（纯盈利首选慢 Alpha） | `basis_hours_v2`：`{BTC, ETH, SOL, XRP}` 24h 强弱美元中性多强空弱，78 窗在 `0.25bp` 盈利 **`+$2.68`**、在 `1.25bp` 盈利 **`+$1.13`**（每美元换手毛优势 `+1.98 bp`，仅被旧 5m K 线滑点模型拖负） | [cross_sectional.rs](../../src/strategy/cross_sectional.rs)<br>（因果排序 + rank 滞回 + 资金费 veto + Lighter `0ms PostOnly` 贴盘追价 + 有界 IOC 兜底） | 用 `aleph` 真实逐笔/盘口带替换 5m K 线近似，验证全时段扣费正现金与最大回撤 |
+| **1B · 状态机非连续做市 & 贴盘反转做市** | 避开突破毒流量，只在平静均值回归区间与砸盘耗竭见底瞬间提供流动性；配合 `asymmetric_entry_ratchet`（0 秒强撤不利挂单）、`ofi_withdraw_threshold`（硬撤单而非加宽 2bp）与 `entry_touch_offset_bps`（解决 1,006 笔零成交） | [defense.rs](../../src/strategy/inventory_neutral_mm/defense.rs)、[local_signal.rs](../../src/strategy/inventory_neutral_mm/replay/recorded/local_signal.rs)、[components.rs](../../src/strategy/inventory_neutral_mm/components.rs) | 通过 6/8 窗全套 Sprint 3+4 消融 A/B，并在 `W07–W16` 验证连续 10h 净现金转正 |
+| **2 · 美股 RWA / 跨所基差套利** | 只在高确定性美股正规时段做 `MakerFirst` 被动入场 + 对冲腿流量撤单保护（W05 SPY/QQQ 闭合循环分别 `+0.1393` / `+0.0648` 美元）；拒绝盲目高频对冲 | [maker_first.rs](../../src/strategy/relative_value/paper/maker_first.rs)、`HedgeVenue` | 完成 W06 部分投影核算与 `W07–W16` 冻结前瞻全量评分（`score_forward.py`） |
+| **3 · 低损高确定性激励做市** | 限缩 2 笔库存 + Stoikov `TouchMicro` + `OPT-05` 额度保护（后 4 窗 BTC/ETH 净盈 `+$1.04`；台湾 Mode B `$500` 三档深度两窗正现金），严格先核实账户/资产返佣资格（`VMM-01`） | [inventory_neutral_mm.rs](../../src/strategy/inventory_neutral_mm.rs)、[trading.rs](../../src/exchanges/lighter/trading.rs) | 未完成真实账户等级与合格量实证前，禁止为刷量硬扛现金负期望 |
 
 ---
 

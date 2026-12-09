@@ -58,25 +58,25 @@
 
 | 边界与入口 | 已有实现 | 应增补或澄清 |
 | --- | --- | --- |
-| [行情矩阵](../src/shm_reader.rs)，[Go writer](../feeder/shm/matrix.go) | 12×2048、64B BBO、版本计数与 seqlock；latest-state-only | 跨语言并发模型审计、读重试/跳版本观测；快照不能用于声称保存全部更新 |
-| [深度读取](../src/shm_depth_reader.rs)，[Go depth](../feeder/shm/depth.go) | 256B Top-5；布局有编译/测试断言 | 注释有旧 offset，应以实际布局和断言为准；扩档需新 ABI，不能照抄704B |
-| [私有事件类型](../src/types/events.rs)，[reader](../src/shm_event_reader.rs)，[writer](../feeder/shm/events.go) | 128B V2 订单事件和 PrivateStreamLost | 不给新闻复用；公共信号另建，过载分别处理 |
-| [market_state](../src/strategy/inventory_neutral_mm/market_state.rs) | BBO 变化 OFI、基差 EWMA、微价偏移、时效/执行延迟折扣、allowlist 中位参考价 | 不是完整逐更新 MLOFI/VPIN；外部BBO不代表外部深度完整可得 |
-| [quote_cycle](../src/strategy/inventory_neutral_mm.rs) | 跨所 fair value、库存偏斜、滞回、方向性撤单；保证金函数已接入约887–947行 | 单侧撤单约2443行受 `hedge.is_none()` 与订单绑定条件限制；不能宣称所有模式通用 |
-| [Lighter trading](../src/exchanges/lighter/trading.rs) | Maker/Cancel/Taker 可独立 key/锁；提交不确定时 nonce 失效；风险预留；确认后递增 | 缺 volume quota 响应建模、maker-only 能力校验；`SigningLane` 是 nonce+初始化状态，不是完整双账本持久 nonce 系统 |
+| [行情矩阵](../../src/shm_reader.rs)，[Go writer](../../feeder/shm/matrix.go) | 12×2048、64B BBO、版本计数与 seqlock；latest-state-only | 跨语言并发模型审计、读重试/跳版本观测；快照不能用于声称保存全部更新 |
+| [深度读取](../../src/shm_depth_reader.rs)，[Go depth](../../feeder/shm/depth.go) | 256B Top-5；布局有编译/测试断言 | 注释有旧 offset，应以实际布局和断言为准；扩档需新 ABI，不能照抄704B |
+| [私有事件类型](../../src/types/events.rs)，[reader](../../src/shm_event_reader.rs)，[writer](../../feeder/shm/events.go) | 128B V2 订单事件和 PrivateStreamLost | 不给新闻复用；公共信号另建，过载分别处理 |
+| [market_state](../../src/strategy/inventory_neutral_mm/market_state.rs) | BBO 变化 OFI、基差 EWMA、微价偏移、时效/执行延迟折扣、allowlist 中位参考价 | 不是完整逐更新 MLOFI/VPIN；外部BBO不代表外部深度完整可得 |
+| [quote_cycle](../../src/strategy/inventory_neutral_mm.rs) | 跨所 fair value、库存偏斜、滞回、方向性撤单；保证金函数已接入约887–947行 | 单侧撤单约2443行受 `hedge.is_none()` 与订单绑定条件限制；不能宣称所有模式通用 |
+| [Lighter trading](../../src/exchanges/lighter/trading.rs) | Maker/Cancel/Taker 可独立 key/锁；提交不确定时 nonce 失效；风险预留；确认后递增 | 缺 volume quota 响应建模、maker-only 能力校验；`SigningLane` 是 nonce+初始化状态，不是完整双账本持久 nonce 系统 |
 | 同上 `cancel_all`，约1658行 | 读取当前市场 active orders 后分批发逐单撤销 | 不等于服务端全账户原生 cancel-all，更不等于定时撤单租约；范围和可达性要显式表达 |
-| [session supervisor](../src/bin/lighter_inventory_mm/session.rs) | 启动锁、会话监督、退出清理与恢复屏障；RH quant 可用，RH hedge 被阻断 | 尚无本方案的独立进程 riskd；文档中的 RH“只读”旧表不能覆盖当前代码限制 |
-| [live hedge](../src/live_hedge.rs)、[journal](../src/live_hedge/journal.rs)、[audit](../src/live_hedge/audit.rs) | 待决敞口、终态/仓位新鲜度、双所恢复；live schema2，schema3仅离线 maker trial | 新事件路径必须复用这些限制；audit 不授权重启，schema3不能顺手进入 live |
-| [连续策略回放](../src/strategy/inventory_neutral_mm/replay.rs)、[recorded](../src/strategy/inventory_neutral_mm/replay/recorded/continuous.rs) | 能调用实际报价逻辑、连续状态推进 | 应加事件可用时刻、撤单生效窗口、额度和策略切换，不新造一个脱离实盘逻辑的“漂亮”模拟器 |
-| [maker-first paper](../src/strategy/relative_value/paper/maker_first.rs) | maker创建延迟、队列、基差回归、成交后对冲、碎仓恢复及量剔除 | 复用正确的 RH200/200/300 模型；新场所、新闻跳变及失败分布另扩展 |
-| [研究窗口合同](../scripts/research_windows.py) | engine/config/fee hash、冻结时间、训练隔离、连续段状态验证 | 强制接入每个新 runner，不能只生成清单却忽略准入失败 |
-| [capture timing](../src/capture/timing.rs)、[readiness](../scripts/audit_tokyo_selection_readiness.py) | 可用时间、时钟代际、计划校时与断流分离、窗口缺口审计 | 新新闻源/链上源纳入相同因果纪律；不要重建已解决的数据链 |
-| [live attribution](../scripts/live_attribution.py) | 时区/采集域限制、available-time 对齐、断流屏障、100/500ms等 markout | 在数据分辨率允许时补50/250ms；未知标签保持未知，不能用数秒后的价格填50ms指标 |
-| [fleet isolation](../src/config.rs)，约1139行 | 同域同市场 profile 隔离校验 | 保持共同控制账户层面的自成交防护；账户拆分不能成为互成交理由 |
+| [session supervisor](../../src/bin/lighter_inventory_mm/session.rs) | 启动锁、会话监督、退出清理与恢复屏障；RH quant 可用，RH hedge 被阻断 | 尚无本方案的独立进程 riskd；文档中的 RH“只读”旧表不能覆盖当前代码限制 |
+| [live hedge](../../src/live_hedge.rs)、[journal](../../src/live_hedge/journal.rs)、[audit](../../src/live_hedge/audit.rs) | 待决敞口、终态/仓位新鲜度、双所恢复；live schema2，schema3仅离线 maker trial | 新事件路径必须复用这些限制；audit 不授权重启，schema3不能顺手进入 live |
+| [连续策略回放](../../src/strategy/inventory_neutral_mm/replay.rs)、[recorded](../../src/strategy/inventory_neutral_mm/replay/recorded/continuous.rs) | 能调用实际报价逻辑、连续状态推进 | 应加事件可用时刻、撤单生效窗口、额度和策略切换，不新造一个脱离实盘逻辑的“漂亮”模拟器 |
+| [maker-first paper](../../src/strategy/relative_value/paper/maker_first.rs) | maker创建延迟、队列、基差回归、成交后对冲、碎仓恢复及量剔除 | 复用正确的 RH200/200/300 模型；新场所、新闻跳变及失败分布另扩展 |
+| [研究窗口合同](../../scripts/research_windows.py) | engine/config/fee hash、冻结时间、训练隔离、连续段状态验证 | 强制接入每个新 runner，不能只生成清单却忽略准入失败 |
+| [capture timing](../../src/capture/timing.rs)、[readiness](../../scripts/audit_tokyo_selection_readiness.py) | 可用时间、时钟代际、计划校时与断流分离、窗口缺口审计 | 新新闻源/链上源纳入相同因果纪律；不要重建已解决的数据链 |
+| [live attribution](../../scripts/live_attribution.py) | 时区/采集域限制、available-time 对齐、断流屏障、100/500ms等 markout | 在数据分辨率允许时补50/250ms；未知标签保持未知，不能用数秒后的价格填50ms指标 |
+| [fleet isolation](../../src/config.rs)，约1139行 | 同域同市场 profile 隔离校验 | 保持共同控制账户层面的自成交防护；账户拆分不能成为互成交理由 |
 
-**已有模块与新提议的边界。** 当前有 Lighter、Hyperliquid、Arcus 等适配代码和公开采集；Backpack/edgeX 不是已经接好的执行场所。先添加公开数据和能力契约，后做只读/离线适配。不要使用报告中的旧 binary 名称启动任何程序；实际入口以 [Makefile](../Makefile)、[LIVE_TRADING](LIVE_TRADING.md) 为准。
+**已有模块与新提议的边界。** 当前有 Lighter、Hyperliquid、Arcus 等适配代码和公开采集；Backpack/edgeX 不是已经接好的执行场所。先添加公开数据和能力契约，后做只读/离线适配。不要使用报告中的旧 binary 名称启动任何程序；实际入口以 [Makefile](../../Makefile)、[LIVE_TRADING](../LIVE_TRADING.md) 为准。
 
-**既有文档也需纠偏，不能只纠正外部报告。** [Tokyo既有待办](TOKYO_RESEARCH_AND_EXECUTION_TODO.md) 的 `TODO-COST-01` 将18%写成净留存利润率，缺少所引论文支持；`TODO-SEC-01` 对原生key零提币/零划转权限的普遍表述不适用于所有场所；其账户隔离文字应改为研究和风险隔离，并明确共同控制账户仍须遵守自成交限制。README对“双状态nonce”的描述也强于当前 `SigningLane` 实现。下一次相关边界开发应同步这些说明；本轮保留旧文档原状，避免把研究审阅扩成未经验证的功能修改。
+**既有文档也需纠偏，不能只纠正外部报告。** [Tokyo既有待办](../TOKYO_RESEARCH_AND_EXECUTION_TODO.md) 的 `TODO-COST-01` 将18%写成净留存利润率，缺少所引论文支持；`TODO-SEC-01` 对原生key零提币/零划转权限的普遍表述不适用于所有场所；其账户隔离文字应改为研究和风险隔离，并明确共同控制账户仍须遵守自成交限制。README对“双状态nonce”的描述也强于当前 `SigningLane` 实现。下一次相关边界开发应同步这些说明；本轮保留旧文档原状，避免把研究审阅扩成未经验证的功能修改。
 
 ## 4. 目标架构：在现有三平面旁增加公共事件证据链
 
@@ -290,7 +290,7 @@ TWAP/分片仅作为降低冲击的执行候选，不以隐藏身份或规避平
 
 ## 12. 数据、回放与统计验证：让优化结论能被推翻
 
-**A. 一个试验身份对应一套不可变输入。** 延续 [数据源登记](RESEARCH_DATA_SOURCES.md) 与Git外append-only campaign inventory。新增新闻/链上/费用规则都记录source、domain、市场、时间范围、hash、可用时间规则、缺口、转换、版本及失败；官方网页可记录公开内容版本/摘要hash，绝不把带鉴权响应混入公共证据。先查inventory再说“没有数据”。保留旧结果，修复后以新engine/config/fee/input hash生成新身份。
+**A. 一个试验身份对应一套不可变输入。** 延续 [数据源登记](../RESEARCH_DATA_SOURCES.md) 与Git外append-only campaign inventory。新增新闻/链上/费用规则都记录source、domain、市场、时间范围、hash、可用时间规则、缺口、转换、版本及失败；官方网页可记录公开内容版本/摘要hash，绝不把带鉴权响应混入公共证据。先查inventory再说“没有数据”。保留旧结果，修复后以新engine/config/fee/input hash生成新身份。
 
 **B. 区分三种窗口，不能补写历史。**
 
@@ -352,7 +352,7 @@ TWAP/分片仅作为降低冲击的执行候选，不以隐藏身份或规避平
 **各里程碑统一验收。**
 
 1. 设计检查：字段、时钟、账户/市场作用域、未知状态、失败路径、rollback和runbook齐全；引用公开规则有版本。
-2. 离线工程检查：按改动边界跑 [Makefile](../Makefile) 要求；Rust/Go运行 `make fmt-check`、`make check`、`make test`、`make build`；配置还需 `make trade MODE=check CONFIG=config.example.toml`。线协议必须两侧测试；Python/telemetry跑 `make test-python`，API契约/仪表盘变更补 `make dashboard-build`。
+2. 离线工程检查：按改动边界跑 [Makefile](../../Makefile) 要求；Rust/Go运行 `make fmt-check`、`make check`、`make test`、`make build`；配置还需 `make trade MODE=check CONFIG=config.example.toml`。线协议必须两侧测试；Python/telemetry跑 `make test-python`，API契约/仪表盘变更补 `make dashboard-build`。
 3. 因果研究检查：单一engine/config/fee/source身份、连续10h、无未来信息、完整费用/资金费、全部variant和不完整结果留存；性能测试与收益测试分开。
 4. 影子检查：只读信号与模拟动作，对照实时数据健康、时效和状态机行为；不把shadow中假设成交当实盘成交。
 5. 后续动作检查：实际下单、账户升级/配置、部署、服务重启或迁移仅在具体结果可审阅且取得对应授权后进行。小资金实盘仍需单独预算、停止条件和恢复计划。
@@ -383,7 +383,7 @@ TWAP/分片仅作为降低冲击的执行候选，不以隐藏身份或规避平
 
 三份材料的主要方法已经进入本总案及[Vertox详案](VERTOX_MARKET_MAKING_RESEARCH_2026_11_17.md)，但前版的RWA适配分散在身份、日历、资金费和基差段落，尚不足以直接指导实现。本次补齐的是**原理如何随具体产品改变，以及约束是否沿代码调用链真正生效**。第16节因此是新增实施依据，不只是再次概括文章。
 
-再次读取两份Gemini的可见正文、表格和公式；分享页实际落点分别为 [R1](https://gemini.google.com/share/578e298113cd) 和 [R2](https://gemini.google.com/share/68f0f82ccb64)。嵌入Preview仍不算已核验图表数据。Vertox以用户本地HTML为准，文件身份与十章、60个公式节点、3段教学代码、10张正文图表的既有复核见详案§1、§11、§15；本次重新核对其章节、关键原文和代码映射。正文中的扩展文章链接、广告卡片和两报告未提供的实验代码，不冒充已读全文或已复现实验。
+再次读取两份Gemini的可见正文、表格和公式；两份私密分享页（R1、R2）的地址只保留在本地研究证据中，公开仓库不记录。嵌入Preview仍不算已核验图表数据。Vertox以用户本地HTML为准，文件身份与十章、60个公式节点、3段教学代码、10张正文图表的既有复核见详案§1、§11、§15；本次重新核对其章节、关键原文和代码映射。正文中的扩展文章链接、广告卡片和两报告未提供的实验代码，不冒充已读全文或已复现实验。
 
 下表中“吸收”包括采纳、修正、保留为假设和明确否决。把错误公式或没有依据的收益数字照抄进方案，不算完整吸收。`D`指本总案，`V`指Vertox详案；任务状态以handoff为准。
 
@@ -472,15 +472,15 @@ Arcus RWA与Crypto费档已在handoff的01:39证据中分开核准；本次未�
 
 | 路径与源码入口 | 已确认能力 | 不可越过的结论边界 |
 | --- | --- | --- |
-| [relative_value.rs](../src/strategy/relative_value.rs) `MarketTerms`（约230）、`validate_markets`（约798） | underlying/payoff一致性、乘数、tick/lot、最小量、结算币和流动性/风险域检查 | 静态ID相等需要证据支持；代码不自动核验每种公司行动，也不自动建立ETF/指数或ADR等价性 |
+| [relative_value.rs](../../src/strategy/relative_value.rs) `MarketTerms`（约230）、`validate_markets`（约798） | underlying/payoff一致性、乘数、tick/lot、最小量、结算币和流动性/风险域检查 | 静态ID相等需要证据支持；代码不自动核验每种公司行动，也不自动建立ETF/指数或ADR等价性 |
 | 同文件 `EquitySession`（约367）、`session_end/cutoff`（约1211）、`basis_bps`（约1243） | 已观测session、开闭市、halt、公司行动证据覆盖截止 `clear_until_ms`、关市缓冲、参考及venue oracle有效性 | `clear_until_ms`是证据覆盖边界，不是股息支付/拆股调仓引擎；session内容由输入提供，代码没有内置所有市场日历 |
 | 同文件 `reference_deadline_ms`（约762） | LiveExternal时效；显式允许的EquityMinuteClose、分钟对齐和开市后时刻；Internal/LastClose不能冒充独立live参考 | 分钟收盘只能用于相应低频/诊断用途，不能证明毫秒事件优势；配置标记external本身不是源真实性证据 |
-| [capture.rs](../src/capture.rs) `validate/frame/market_frame`（约388/640/706） | equity且 `paper_entries=true` 要求参考与session；按可用时间选择session/参考/archived context；分别输出Frame字段 | `book.tradable`不等价于该Frame通过session/oracle准入；关闭paper_entries的只采集/制带用途也不是执行授权 |
-| [paper.rs](../src/strategy/relative_value/paper.rs) 的 `session_end/basis_bps` 调用 | `perp-replay`的RelativeValue顺序执行路径确实消费相关门控 | 不能从这一路推断另一个replay或live策略继承相同限制 |
-| [maker_first.rs](../src/strategy/relative_value/paper/maker_first.rs) `MakerFirstEvent`（约240）、`preflight`（约657）、`fresh/quote` | 独立的book/trade/feed/control/end事件、静态PairConfig检查、成交/深度/延迟、资金费前平仓及执行风险控制 | 事件无EquitySession/reference/oracle模式；非Crypto要求flat_at_funding不等于已验证股票时段/公司行动。没有直接调用RelativeValue的动态门控 |
-| [replay_maker_first_campaign.py](../scripts/replay_maker_first_campaign.py) `book_rows`（约31） | 从编译Frame提取两腿book及时间，设置模拟资金容量 | 本仓库此转换未传递Frame的reference/equity_session/leg oracle；上游 `market_frame`也没有把这些检查全部压入tradable。不能依赖“编译过”三个字保证门控仍在 |
-| [prepare_equity_replay.py](../scripts/prepare_equity_replay.py) `prepare`、[replay_pair_campaign.py](../scripts/replay_pair_campaign.py) `equity_config` | 命名时区、reviewed session、分钟参考、发布延迟和停牌区间；历史runner明确写 `RESEARCH-ASSUMPTION` payoff | reviewed历史停牌的生效时间不等于实时首次得知时间；有的历史配置给整场halted=false，不能当作具备当日全量停牌证据 |
-| [inventory_neutral_mm](../src/strategy/inventory_neutral_mm.rs) 与 [market_state](../src/strategy/inventory_neutral_mm/market_state.rs) | 实盘报价已有跨所参考、基差、时效和风险控制 | 本次审阅未见其接入上述EquitySession状态链；上线RWA需要独立路径审计，不能引用paper能力替代 |
+| [capture.rs](../../src/capture.rs) `validate/frame/market_frame`（约388/640/706） | equity且 `paper_entries=true` 要求参考与session；按可用时间选择session/参考/archived context；分别输出Frame字段 | `book.tradable`不等价于该Frame通过session/oracle准入；关闭paper_entries的只采集/制带用途也不是执行授权 |
+| [paper.rs](../../src/strategy/relative_value/paper.rs) 的 `session_end/basis_bps` 调用 | `perp-replay`的RelativeValue顺序执行路径确实消费相关门控 | 不能从这一路推断另一个replay或live策略继承相同限制 |
+| [maker_first.rs](../../src/strategy/relative_value/paper/maker_first.rs) `MakerFirstEvent`（约240）、`preflight`（约657）、`fresh/quote` | 独立的book/trade/feed/control/end事件、静态PairConfig检查、成交/深度/延迟、资金费前平仓及执行风险控制 | 事件无EquitySession/reference/oracle模式；非Crypto要求flat_at_funding不等于已验证股票时段/公司行动。没有直接调用RelativeValue的动态门控 |
+| [replay_maker_first_campaign.py](../../scripts/replay_maker_first_campaign.py) `book_rows`（约31） | 从编译Frame提取两腿book及时间，设置模拟资金容量 | 本仓库此转换未传递Frame的reference/equity_session/leg oracle；上游 `market_frame`也没有把这些检查全部压入tradable。不能依赖“编译过”三个字保证门控仍在 |
+| [prepare_equity_replay.py](../../scripts/prepare_equity_replay.py) `prepare`、[replay_pair_campaign.py](../../scripts/replay_pair_campaign.py) `equity_config` | 命名时区、reviewed session、分钟参考、发布延迟和停牌区间；历史runner明确写 `RESEARCH-ASSUMPTION` payoff | reviewed历史停牌的生效时间不等于实时首次得知时间；有的历史配置给整场halted=false，不能当作具备当日全量停牌证据 |
+| [inventory_neutral_mm](../../src/strategy/inventory_neutral_mm.rs) 与 [market_state](../../src/strategy/inventory_neutral_mm/market_state.rs) | 实盘报价已有跨所参考、基差、时效和风险控制 | 本次审阅未见其接入上述EquitySession状态链；上线RWA需要独立路径审计，不能引用paper能力替代 |
 
 **这次确认的是门控传递缺口，而不是“所有既有RWA报告都错了”。** 外部/新制带工具可能已有过滤或固定窗口约束，需要逐campaign检查真实输入、代码hash和准入依据。不能直接给未读取的w01/w02/w04结果改判；也不能因为现有maker-first用book-only路径，就假定休市研究天然无效。休市定价可以研究，但须明确为内部定价/盘后策略，具备自己的经济与证据合同。
 

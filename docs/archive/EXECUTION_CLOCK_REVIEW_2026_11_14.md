@@ -117,7 +117,7 @@ Volume Quota 当前涉及 Create、Modify、Grouped、CancelAll，单个 Cancel 
 
 同时复核官方时间戳和账户类型文档，确认毫秒区块时间与微秒执行时间的区别，以及当前 RH Standard Maker/Cancel 的 200 ms 附加延迟。历史配置未更新。README 增加研究入口，进展文档修正旧撤单指标的解释；Arcus 现货抵押组合保留低频、半自动定位。
 
-本次没有连接 Oasis、重启采集或运行真实归档回测，没有新的 Binance A/B 结果。原有 `docs/PERP_RELATIVE_VALUE.md` 和 `docs/STRATEGY_RESEARCH_2026_11_13.md` 的内容 hash 与接入前一致。测试日志留在 Git 外；代码尚未 commit 或 push。
+本次没有连接 Oasis、重启采集或运行真实归档回测，没有新的 Binance A/B 结果。原有 `docs/PERP_RELATIVE_VALUE.md` 和 `docs/archive/STRATEGY_RESEARCH_2026_11_13.md` 的内容 hash 与接入前一致。测试日志留在 Git 外；代码尚未 commit 或 push。
 
 ## 5. 来源
 
