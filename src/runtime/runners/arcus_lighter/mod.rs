@@ -3,6 +3,7 @@
 
 mod arcus_exec;
 mod flatten_cli;
+mod lease_recovery;
 mod live;
 mod live_exec;
 mod preflight;

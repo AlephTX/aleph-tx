@@ -318,3 +318,83 @@ async fn account_channel_activity_delta_placed_is_ignored_without_stream_lost() 
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn user_fills_subscribed_ack_without_trade_id_is_accepted_and_malformed_fills_fail_closed() {
+    let cfg = test_cfg();
+    for raw in [
+        json!({
+            "type": "subscribed",
+            "channel": "userFills",
+            "id": ADDR,
+            "accountIndex": 0
+        }),
+        json!({
+            "type": "subscribed",
+            "channel": "userFills",
+            "id": ADDR,
+            "accountIndex": 0,
+            "contents": {"isSnapshot": false}
+        }),
+        json!({
+            "type": "subscribed",
+            "channel": "userFills",
+            "id": ADDR,
+            "accountIndex": 0,
+            "contents": {}
+        }),
+        json!({
+            "type": "subscribed",
+            "channel": "userFills",
+            "id": ADDR,
+            "accountIndex": 0,
+            "contents": {"fills": null}
+        }),
+    ] {
+        let mut tracker = AccountSequenceTracker::default();
+        let mut conn = ConnState::default();
+        let (tx, mut rx) = mpsc::channel(8);
+        let action = handle_private_frame(&raw.to_string(), &cfg, &mut tracker, &mut conn, &tx)
+            .await
+            .expect("empty userFills subscribed ack must succeed");
+        assert!(matches!(action, FrameAction::None));
+        let ev = rx.try_recv().expect("expected FillsSnapshot event");
+        assert!(
+            matches!(ev, PrivateWsEvent::FillsSnapshot { ref fills, .. } if fills.is_empty()),
+            "expected empty FillsSnapshot, got {ev:?}"
+        );
+    }
+
+    for malformed in [
+        json!({
+            "type": "subscribed",
+            "channel": "userFills",
+            "contents": {"orderId": "o1", "size": "1"}
+        }),
+        json!({
+            "type": "subscribed",
+            "channel": "userFills",
+            "contents": {"fills": [{"orderId": "o1"}]}
+        }),
+        json!({
+            "type": "subscribed",
+            "channel": "userFills",
+            "contents": {"fills": "bad"}
+        }),
+        json!({
+            "type": "channel_data",
+            "channel": "userFills",
+            "contents": {}
+        }),
+    ] {
+        let mut tracker = AccountSequenceTracker::default();
+        let mut conn = ConnState::default();
+        let (tx, _rx) = mpsc::channel(8);
+        assert!(
+            handle_private_frame(&malformed.to_string(), &cfg, &mut tracker, &mut conn, &tx)
+                .await
+                .is_err(),
+            "malformed userFills frame must fail closed: {malformed}"
+        );
+    }
+}

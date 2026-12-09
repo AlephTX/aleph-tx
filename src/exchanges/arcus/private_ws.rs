@@ -2307,7 +2307,7 @@ async fn handle_private_frame(
         }
 
         PrivateChannel::UserFills => {
-            let fills = parse_user_fills(contents)?;
+            let fills = parse_user_fills(contents, is_subscribed)?;
             let row_seqs: Vec<SequencedRow<'_>> = fills
                 .iter()
                 .filter_map(|f| {
@@ -2320,7 +2320,7 @@ async fn handle_private_frame(
                 .filter_map(|f| f.sequence_number)
                 .max()
                 .or(envelope_seq);
-            if is_snapshot {
+            if is_snapshot || (is_subscribed && fills.is_empty()) {
                 seq_tracker.observe_snapshot(PrivateChannel::UserFills, max_seq);
                 seq_tracker.observe_snapshot_fills(fills.iter().map(|f| f.order_id.as_str()));
                 let _ = event_tx
@@ -2528,19 +2528,21 @@ fn parse_orders_delta(contents: &serde_json::Value) -> Result<Vec<ArcusWsOrder>>
     Ok(vec![serde_json::from_value(contents.clone())?])
 }
 
-fn parse_user_fills(contents: &serde_json::Value) -> Result<Vec<ArcusWsFill>> {
-    if contents.is_array() {
-        return Ok(serde_json::from_value(contents.clone())?);
+fn parse_user_fills(c: &serde_json::Value, is_sub: bool) -> Result<Vec<ArcusWsFill>> {
+    if c.is_array() {
+        return Ok(serde_json::from_value(c.clone())?);
     }
-    if let Some(arr) = contents.get("fills").and_then(|v| v.as_array()) {
-        return Ok(serde_json::from_value(serde_json::Value::Array(
-            arr.clone(),
-        ))?);
+    if let Some(arr) = c.get("fills").filter(|v| v.is_array()) {
+        return Ok(serde_json::from_value(arr.clone())?);
     }
-    if let Some(obj) = contents.get("fill") {
+    if let Some(obj) = c.get("fill").filter(|v| !v.is_null()) {
         return Ok(vec![serde_json::from_value(obj.clone())?]);
     }
-    Ok(vec![serde_json::from_value(contents.clone())?])
+    let no_id = c.get("tradeId").is_none() && c.get("orderId").is_none();
+    if is_sub && c.is_object() && no_id && c.get("fills").is_none_or(serde_json::Value::is_null) {
+        return Ok(Vec::new());
+    }
+    Ok(vec![serde_json::from_value(c.clone())?])
 }
 
 /// Parse `positions` payload supporting both snapshot Map (`{"15": {...}}`) and

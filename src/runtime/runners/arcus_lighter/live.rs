@@ -1,3 +1,4 @@
+use super::lease_recovery::{LeaseRecoveryState, LeaseSyncState};
 use super::live_exec::{
     LiveExecCtx, LiveLegOrder, PassiveArcusMonitor, check_synced_daily_loss, execute_live_leg,
     execute_live_leg_monitored, settle_markout_post_fill,
@@ -160,6 +161,7 @@ pub async fn run_canary_live(
     let mut refresh_entry_ok = true;
     let mut last_ref_px = 0.0_f64;
     let mut last_hb_mono_ns: Option<u64> = None;
+    let mut lease_recovery = LeaseRecoveryState::new();
     let mut markout_tracker = PostFillMarkoutTracker::new();
     let markout_path = markout_telemetry_path(cfg.is_telemetry_path.as_ref());
 
@@ -189,11 +191,20 @@ pub async fn run_canary_live(
             }
 
             let mono_now = clock.now_monotonic_ns().0;
-            if lease.needs_renewal(Instant::now())
-                && let Err(err) = arc_trading.renew_cancel_lease(&mut lease).await
-            {
-                tracing::warn!(error = %err, "Arcus cancel lease renewal failed; entry gated off");
-            }
+            lease_recovery
+                .maintain(
+                    &mut lease,
+                    &mut exec_ctx,
+                    arc_trading,
+                    &mut LeaseSyncState {
+                        refresh_entry_ok: &mut refresh_entry_ok,
+                        last_arc_seq: &mut last_arc_seq,
+                        last_arc_eq: &mut last_arc_eq,
+                        last_lt_eq,
+                    },
+                    mono_now,
+                )
+                .await?;
 
             let refresh_due = mono_now.saturating_sub(last_acct_mono_ns)
                 >= cfg.account_refresh_interval_ms.saturating_mul(1_000_000)

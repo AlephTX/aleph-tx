@@ -311,10 +311,8 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
     let inv_arc = parse_arcus_position(&arc_positions, arc_market.market_id);
     let inv_lighter = lt_pos_ev.position;
     lighter_tracker.force_sync_position(inv_lighter.to_f64().unwrap_or(0.0));
-    let arc_open_target = arc_open
-        .iter()
-        .filter(|o| o.market_id == arc_market.market_id)
-        .count();
+    let arc_open_target =
+        super::lease_recovery::count_arcus_open_orders_for_market(&arc_open, arc_market.market_id);
     let lt_open_target = lt_active.len();
     let e_tol = super::super::entropy_lighter::live_exec::flat_tol_for_step(arc_market.step_size);
     let l_tol = super::super::entropy_lighter::live_exec::flat_tol_for_step(

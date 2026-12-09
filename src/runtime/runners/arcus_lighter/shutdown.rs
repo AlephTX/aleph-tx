@@ -288,7 +288,13 @@ async fn verify_round_once(
 
     let owned_cois = collect_owned_cois(ctx.active_reservations, ctx);
     match &open_arc_res {
-        Ok(open_arc) => outcome.unresolved_venue_open_orders += open_arc.len(),
+        Ok(open_arc) => {
+            outcome.unresolved_venue_open_orders +=
+                super::lease_recovery::count_arcus_open_orders_for_market(
+                    open_arc,
+                    handles.arc_market.market_id,
+                );
+        }
         Err(err) => {
             outcome.venue_verify_errors += 1;
             tracing::error!(error = %err, "Arcus open orders shutdown verification failed");
