@@ -148,3 +148,104 @@ async fn rollover_snapshot_without_tx_time_preserves_same_position_watermark() {
         None
     );
 }
+
+#[tokio::test]
+async fn sibling_market_all_positions_delta_does_not_zero_our_position() {
+    let (_exec_ws, exec_rx) = WsExecutionTransport::<LighterWsOp>::spawn(
+        WsExecutionConfig::new("ws://127.0.0.1:9"),
+        LighterWsCodec::new(),
+    )
+    .unwrap();
+    let (priv_tx, priv_rx) = mpsc::channel(16);
+    let mut session = LighterWsSession::from_parts(
+        LighterDomain::CoreMainnet,
+        42,
+        110,
+        None,
+        priv_rx,
+        None,
+        exec_rx,
+        RestWafCircuitBreaker::new(),
+    );
+
+    priv_tx
+        .send(LighterPrivateWsEvent::Orders {
+            domain: LighterDomain::CoreMainnet,
+            channel: "account_all_orders/42".to_owned(),
+            is_snapshot: true,
+            orders: vec![],
+            transaction_time: Some(1_000),
+        })
+        .await
+        .unwrap();
+    priv_tx
+        .send(LighterPrivateWsEvent::Positions {
+            domain: LighterDomain::CoreMainnet,
+            channel: "account_all_positions/42".to_owned(),
+            is_snapshot: true,
+            positions: vec![],
+            transaction_time: Some(1_000),
+        })
+        .await
+        .unwrap();
+    priv_tx
+        .send(LighterPrivateWsEvent::Connected {
+            domain: LighterDomain::CoreMainnet,
+            connection_epoch: 1,
+        })
+        .await
+        .unwrap();
+    let s1 = session.drain_events(1_000);
+    assert!(!s1.entry_blocked);
+    let ev1 = session.position_evidence().unwrap();
+    assert_eq!(ev1.position, Decimal::ZERO);
+    assert_eq!(ev1.transaction_time, Some(1_000));
+
+    let short_nvda = Decimal::new(-151, 3);
+    priv_tx
+        .send(LighterPrivateWsEvent::Positions {
+            domain: LighterDomain::CoreMainnet,
+            channel: "account_all_positions/42".to_owned(),
+            is_snapshot: false,
+            positions: vec![make_ws_pos(110, short_nvda, 2_000)],
+            transaction_time: Some(2_000),
+        })
+        .await
+        .unwrap();
+    let _ = session.drain_events(2_000);
+    let ev2 = session.position_evidence().unwrap();
+    assert_eq!(ev2.position, short_nvda);
+    assert_eq!(ev2.transaction_time, Some(2_000));
+
+    // Sibling market delta (e.g. MU market_id=164) must NOT overwrite NVDA/110 with 0.
+    priv_tx
+        .send(LighterPrivateWsEvent::Positions {
+            domain: LighterDomain::CoreMainnet,
+            channel: "account_all_positions/42".to_owned(),
+            is_snapshot: false,
+            positions: vec![make_ws_pos(164, Decimal::new(-274, 4), 3_000)],
+            transaction_time: Some(3_000),
+        })
+        .await
+        .unwrap();
+    let _ = session.drain_events(3_000);
+    let ev3 = session.position_evidence().unwrap();
+    assert_eq!(ev3.position, short_nvda);
+    assert_eq!(ev3.transaction_time, Some(2_000));
+
+    // Explicit update for NVDA/110 closing to 0 must still apply cleanly.
+    priv_tx
+        .send(LighterPrivateWsEvent::Positions {
+            domain: LighterDomain::CoreMainnet,
+            channel: "account_all_positions/42".to_owned(),
+            is_snapshot: false,
+            positions: vec![make_ws_pos(110, Decimal::ZERO, 4_000)],
+            transaction_time: Some(4_000),
+        })
+        .await
+        .unwrap();
+    let _ = session.drain_events(4_000);
+    let ev4 = session.position_evidence().unwrap();
+    assert_eq!(ev4.position, Decimal::ZERO);
+    assert_eq!(ev4.transaction_time, Some(4_000));
+}

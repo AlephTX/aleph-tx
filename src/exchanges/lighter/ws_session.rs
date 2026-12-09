@@ -746,7 +746,7 @@ impl LighterWsSession {
                 received_at: now_inst,
             }
         };
-        if channel.starts_with("account_all_positions") {
+        if channel.starts_with("account_all_positions") && is_snapshot {
             if let Some(tx) = transaction_time {
                 self.watermarks
                     .observe_all_positions_snapshot(self.account_index, tx);
@@ -757,9 +757,7 @@ impl LighterWsSession {
                 .and_then(|p| p.transaction_time)
                 .or(transaction_time);
             self.position = Some(make_ev(next_pos, raw_tx));
-            if is_snapshot {
-                self.positions_snapshot_received = true;
-            }
+            self.positions_snapshot_received = true;
         } else if let Some(p) = found {
             self.position = Some(make_ev(
                 p.signed_position,
