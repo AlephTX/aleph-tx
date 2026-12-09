@@ -67,7 +67,7 @@ impl<C: Clock> ArcusFlattenOps for LiveArcusFlattenOps<'_, C> {
 
     async fn cancel_all(&self) -> Result<()> {
         self.arc_trading
-            .cancel_all_confirmed(Some(self.handles.arc_market.market_id))
+            .cancel_all_acknowledged(Some(self.handles.arc_market.market_id))
             .await
     }
 

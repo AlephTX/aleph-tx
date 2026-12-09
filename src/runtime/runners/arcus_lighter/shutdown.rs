@@ -375,11 +375,11 @@ pub(crate) async fn finalize_shutdown(
     let handles = ctx.handles;
     if let Some(ref arc_trading) = handles.arc_trading
         && let Err(err) = arc_trading
-            .cancel_all_confirmed(Some(handles.arc_market.market_id))
+            .cancel_all_acknowledged(Some(handles.arc_market.market_id))
             .await
     {
         cancel_errors += 1;
-        tracing::error!(error = %err, "Arcus cancel_all_confirmed error during shutdown");
+        tracing::error!(error = %err, "Arcus cancel_all_acknowledged error during shutdown");
     }
     let cancel_ms = ctx.clock.now_unix_ms();
     let owned_cois = collect_owned_cois(ctx.active_reservations, ctx);

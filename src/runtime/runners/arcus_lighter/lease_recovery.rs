@@ -212,7 +212,7 @@ impl ArcusLeaseRecoveryOps for LiveArcusLeaseRecoveryOps<'_> {
     fn cancel_all_market(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
         Box::pin(async move {
             self.arc_trading
-                .cancel_all_confirmed(Some(self.handles.arc_market.market_id))
+                .cancel_all_acknowledged(Some(self.handles.arc_market.market_id))
                 .await?;
             Ok(())
         })
@@ -322,7 +322,7 @@ pub(crate) async fn recover_arcus_cancel_lease_with_ops(
     }
     if let Err(err) = ops.cancel_all_market().await {
         return LeaseRecoveryOutcome::RetryableError(
-            err.context("Arcus cancel_all_confirmed failed during CancelLease recovery"),
+            err.context("Arcus cancel_all_acknowledged failed during CancelLease recovery"),
         );
     }
 
