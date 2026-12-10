@@ -8,6 +8,7 @@ use super::ws_codec::LighterWsCodec;
 use super::ws_session::LighterWsSession;
 use crate::exchange::{OrderParams, OrderType, Side};
 use crate::transport::ws_exec::{WsExecutionConfig, WsExecutionTransport};
+use aleph_domain::{LatencyStage, LatencyTrace};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::sync::{
@@ -376,12 +377,20 @@ async fn pre_send_failures_do_not_poison_nonce_watchdog() {
         order_type: OrderType::Ioc,
         reduce_only: false,
     };
+    let mut waf_trace = LatencyTrace::new();
     let res_a = trading_a
-        .place_order_ws_preferred(order_a, Some(&mut session_none), 1_010, |_| {
-            signed_calls_ref.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        })
+        .place_order_ws_preferred_traced(
+            order_a,
+            Some(&mut session_none),
+            1_010,
+            |_| {
+                signed_calls_ref.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            Some(&mut waf_trace),
+        )
         .await;
+    assert_eq!(waf_trace, LatencyTrace::new());
     assert!(matches!(res_a, Err(PlaceOrderPreSendError::PreSubmit(_))));
     assert_eq!(signed_calls.load(Ordering::SeqCst), 0);
     assert!(
@@ -480,15 +489,24 @@ async fn pre_send_failures_do_not_poison_nonce_watchdog() {
         order_type: OrderType::Ioc,
         reduce_only: false,
     };
+    let mut trace = LatencyTrace::new();
     let hook_err = trading_b
-        .place_order_ws_preferred(order_fail_hook, Some(&mut session), 1_020, |_| {
-            anyhow::bail!("simulated WAL persistence failure")
-        })
+        .place_order_ws_preferred_traced(
+            order_fail_hook,
+            Some(&mut session),
+            1_020,
+            |_| anyhow::bail!("simulated WAL persistence failure"),
+            Some(&mut trace),
+        )
         .await;
     assert!(matches!(
         hook_err,
         Err(PlaceOrderPreSendError::PreSubmit(_))
     ));
+
+    assert!(trace.get(LatencyStage::Signed) > 0);
+    assert_eq!(trace.get(LatencyStage::WireSent), 0);
+    assert_eq!(trace.get(LatencyStage::VenueAck), 0);
 
     let order_retry = OrderParams {
         size: 0.1,
@@ -499,10 +517,18 @@ async fn pre_send_failures_do_not_poison_nonce_watchdog() {
     };
     assert!(
         trading_b
-            .place_order_ws_preferred(order_retry, Some(&mut session), 1_030, |_| Ok(()))
+            .place_order_ws_preferred_traced(
+                order_retry,
+                Some(&mut session),
+                1_030,
+                |_| Ok(()),
+                Some(&mut trace)
+            )
             .await
             .is_ok()
     );
+    assert!(trace.get(LatencyStage::WireSent) >= trace.get(LatencyStage::Signed));
+    assert!(trace.get(LatencyStage::VenueAck) >= trace.get(LatencyStage::WireSent));
 }
 
 #[tokio::test]

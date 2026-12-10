@@ -171,15 +171,18 @@ async fn hl_ws_exec_transmission_failed_falls_back_cleanly_while_disconnect_afte
         .with_test_url("http://127.0.0.1:9".to_owned());
     let trading = HyperliquidTrading::unsigned_for_test(info);
 
+    let mut trace1 = LatencyTrace::new();
     let err1 = submit_hl_orders_ws_or_rest(
         Some(&ws_arc),
         &trading,
         &sample_order_action("0x606627febc4649810000000000000103"),
-        None,
-        None::<&SystemClock>,
+        Some(&mut trace1),
+        Some(&SystemClock),
     )
     .await
     .unwrap_err();
+    assert_eq!(trace1.get(LatencyStage::VenueAck), 0);
+    assert_eq!(trace1.get(LatencyStage::WireSent), 0);
     match err1 {
         HlOrderDispatchError::Uncertain {
             err: e,
@@ -199,15 +202,18 @@ async fn hl_ws_exec_transmission_failed_falls_back_cleanly_while_disconnect_afte
         let mut s = ws_arc.lock().await;
         assert!(s.wait_connected(Duration::from_secs(2)).await);
     }
+    let mut trace2 = LatencyTrace::new();
     let err2 = submit_hl_orders_ws_or_rest(
         Some(&ws_arc),
         &trading,
         &sample_order_action("0x606627febc4649810000000000000104"),
-        None,
-        None::<&SystemClock>,
+        Some(&mut trace2),
+        Some(&SystemClock),
     )
     .await
     .unwrap_err();
+    assert_eq!(trace2.get(LatencyStage::VenueAck), 0);
+    assert!(trace2.get(LatencyStage::WireSent) > 0);
     match err2 {
         HlOrderDispatchError::Uncertain {
             err: e,

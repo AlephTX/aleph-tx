@@ -1,5 +1,6 @@
 pub mod account_stats_reader;
 pub mod capture;
+mod checkpoint;
 pub mod config;
 pub mod daily_loss;
 pub mod data_plane;

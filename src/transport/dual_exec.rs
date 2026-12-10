@@ -75,6 +75,20 @@ pub struct OpMeta {
     pub client_id: Option<String>,
 }
 
+#[derive(Clone)]
+struct DispatchMeta {
+    op: OpMeta,
+    request_tag: Option<String>,
+}
+
+impl DispatchMeta {
+    fn event_id(&self) -> Option<String> {
+        self.request_tag
+            .clone()
+            .or_else(|| self.op.client_id.clone())
+    }
+}
+
 /// Pluggable inspector allowing external op types to participate without modifying their crates.
 pub trait DualOpInspector<Op>: Send + Sync + 'static {
     fn inspect(&self, op: &Op) -> OpMeta;
@@ -309,6 +323,7 @@ pub enum DualExecEvent {
         trace: [u64; 7],
     },
     WsPostSent {
+        written_at: std::time::Instant,
         connection_epoch: u64,
         id: u64,
         client_id: Option<String>,
@@ -316,6 +331,7 @@ pub enum DualExecEvent {
         trace: [u64; 7],
     },
     WsOutcome {
+        reply_at: Option<std::time::Instant>,
         connection_epoch: u64,
         id: u64,
         client_id: Option<String>,
@@ -330,6 +346,7 @@ pub enum DualExecEvent {
     /// In-flight order had an ambiguous wire/disconnect outcome and MUST be reconciled
     /// via private WS/REST query rather than blindly replayed over HTTP.
     UncertainNeedsReconcile {
+        reply_at: Option<std::time::Instant>,
         channel: TransportChannel,
         connection_epoch: u64,
         id: u64,
@@ -341,6 +358,7 @@ pub enum DualExecEvent {
     /// Shared IP 429 cooldown latched or enforced across WS and HTTP. For a WS 429 reply,
     /// `connection_epoch` and `id` identify the post; they are 0 for HTTP and local blocks.
     RateLimitedCooldown {
+        reply_at: Option<std::time::Instant>,
         channel: TransportChannel,
         connection_epoch: u64,
         id: u64,
@@ -438,7 +456,7 @@ impl DualExecMetrics {
 
 struct DeferredOp<Op> {
     op: Op,
-    meta: OpMeta,
+    meta: DispatchMeta,
     trace: [u64; 7],
 }
 
@@ -469,6 +487,7 @@ struct SharedState<Op: Send + Sync + 'static> {
     deferred: Mutex<VecDeque<DeferredOp<Op>>>,
     deferred_capacity: usize,
     deferred_notify: Notify,
+    shutdown_notify: Notify,
     closing: AtomicBool,
 }
 
@@ -505,13 +524,14 @@ impl<Op: Send + Sync + 'static> SharedState<Op> {
     async fn evict_before_http(
         &self,
         op: Op,
-        meta: &OpMeta,
+        meta: &DispatchMeta,
         trace: [u64; 7],
+        publish_event: bool,
     ) -> std::result::Result<DualDispatchOutcome, Op> {
-        let (Some(ws), Some(cid)) = (&self.ws_submitter, meta.client_id.as_deref()) else {
+        let (Some(ws), Some(cid)) = (&self.ws_submitter, meta.op.client_id.as_deref()) else {
             return Err(op);
         };
-        if meta.lane != PriorityLane::Lane0High || !meta.idempotent_fallback_safe {
+        if meta.op.lane != PriorityLane::Lane0High || !meta.op.idempotent_fallback_safe {
             return Err(op);
         }
         match ws.evict_unsent(cid, self.ws_evict_timeout).await {
@@ -519,27 +539,39 @@ impl<Op: Send + Sync + 'static> SharedState<Op> {
                 self.metrics
                     .coalesced_before_http
                     .fetch_add(1, Ordering::Relaxed);
+                if publish_event && meta.request_tag.is_some() {
+                    self.send_deferred_event(DualExecEvent::CancelledLocally {
+                        client_id: meta.event_id().unwrap_or_default(),
+                        trace,
+                    })
+                    .await;
+                }
                 Ok(DualDispatchOutcome::CoalescedLocally)
             }
             EvictOutcome::NotQueued => Err(op),
-            EvictOutcome::NoReply => match ws.try_submit_or_return(op, trace) {
-                Ok(()) => {
-                    self.metrics.ws_dispatched.fetch_add(1, Ordering::Relaxed);
-                    Ok(DualDispatchOutcome::DispatchedWs)
+            EvictOutcome::NoReply => {
+                match ws.try_submit_tagged(op, trace, meta.request_tag.clone()) {
+                    Ok(()) => {
+                        self.metrics.ws_dispatched.fetch_add(1, Ordering::Relaxed);
+                        Ok(DualDispatchOutcome::DispatchedWs)
+                    }
+                    Err(_op) => {
+                        // Full (or closed) WS queue. Waiting on it would block the caller behind
+                        // the congestion we are bypassing, and HTTP could beat the queued place.
+                        self.metrics
+                            .eviction_unconfirmed_not_sent
+                            .fetch_add(1, Ordering::Relaxed);
+                        if publish_event {
+                            self.emit_not_sent(
+                                meta.event_id(),
+                                "WS eviction unconfirmed and WS queue full",
+                            )
+                            .await;
+                        }
+                        Ok(DualDispatchOutcome::NotSentEvictionUnconfirmed)
+                    }
                 }
-                Err(_op) => {
-                    // Full (or closed) WS queue. Waiting on it would block the caller behind
-                    // the congestion we are bypassing, and HTTP could beat the queued place.
-                    self.metrics
-                        .eviction_unconfirmed_not_sent
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.emit_event(DualExecEvent::DeferredNotSent {
-                        client_id: meta.client_id.clone(),
-                        reason: "WS eviction unconfirmed and WS queue full".to_owned(),
-                    });
-                    Ok(DualDispatchOutcome::NotSentEvictionUnconfirmed)
-                }
-            },
+            }
         }
     }
 
@@ -547,16 +579,20 @@ impl<Op: Send + Sync + 'static> SharedState<Op> {
     async fn http_fallback(
         &self,
         op: Op,
-        meta: OpMeta,
+        meta: DispatchMeta,
         trace: [u64; 7],
         is_fallback: bool,
     ) -> DualDispatchOutcome {
-        let op = match self.evict_before_http(op, &meta, trace).await {
+        let publish_event = meta.request_tag.is_none();
+        let op = match self
+            .evict_before_http(op, &meta, trace, publish_event)
+            .await
+        {
             Ok(decided) => return decided,
             Err(op) => op,
         };
         let outcome = self
-            .execute_http_and_record(&op, meta.client_id, trace, is_fallback)
+            .execute_http_and_record(&op, meta.event_id(), trace, is_fallback, publish_event)
             .await;
         DualDispatchOutcome::ExecutedHttp(outcome)
     }
@@ -570,36 +606,52 @@ impl<Op: Send + Sync + 'static> SharedState<Op> {
         }
     }
 
+    /// Deliver an event from deferred/closing paths without deadlocking shutdown if `event_rx`
+    /// is full and unpolled.
+    async fn send_deferred_event(&self, ev: DualExecEvent) {
+        if self.closing.load(Ordering::Acquire) {
+            self.emit_event(ev);
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = self.shutdown_notify.notified() => {
+                self.emit_event(ev);
+            }
+            permit = self.event_tx.reserve() => {
+                if let Ok(permit) = permit {
+                    permit.send(ev);
+                }
+            }
+        }
+    }
+
     async fn emit_not_sent(&self, client_id: Option<String>, reason: &str) {
         self.metrics
             .deferred_not_sent_count
             .fetch_add(1, Ordering::Relaxed);
-        let _ = self
-            .event_tx
-            .send(DualExecEvent::DeferredNotSent {
-                client_id,
-                reason: reason.to_owned(),
-            })
-            .await;
+        self.send_deferred_event(DualExecEvent::DeferredNotSent {
+            client_id,
+            reason: reason.to_owned(),
+        })
+        .await;
     }
 
     /// Defer `item` again after another IP 429, at the head of the queue so deferred ops keep
     /// their FIFO order. The flusher popped it a moment ago, so this may exceed
     /// `cooldown_deferred_capacity` by at most one entry; a risk-reducing op is never dropped.
     async fn redefer(&self, item: DeferredOp<Op>) {
-        let client_id = item.meta.client_id.clone();
+        let client_id = item.meta.event_id();
         self.deferred.lock().push_front(item);
         self.metrics
             .redeferred_count
             .fetch_add(1, Ordering::Relaxed);
         self.deferred_notify.notify_one();
-        let _ = self
-            .event_tx
-            .send(DualExecEvent::CooldownDeferred {
-                client_id,
-                cooldown_until_ns: self.cooldown_until_ns.load(Ordering::Acquire),
-            })
-            .await;
+        self.send_deferred_event(DualExecEvent::CooldownDeferred {
+            client_id,
+            cooldown_until_ns: self.cooldown_until_ns.load(Ordering::Acquire),
+        })
+        .await;
     }
 
     /// Send one deferred op after the cooldown, following the normal mode routing. An HTTP
@@ -612,11 +664,11 @@ impl<Op: Send + Sync + 'static> SharedState<Op> {
             TransportMode::HttpOnly => {
                 let Ok(_permit) = Arc::clone(&self.http_permits).acquire_owned().await else {
                     return self
-                        .emit_not_sent(meta.client_id, "HTTP permits closed")
+                        .emit_not_sent(meta.event_id(), "HTTP permits closed")
                         .await;
                 };
                 let outcome = self
-                    .execute_http_and_record(&op, meta.client_id.clone(), trace, false)
+                    .execute_http_and_record(&op, meta.event_id(), trace, false, true)
                     .await;
                 if is_ip_429(&outcome) {
                     self.redefer(DeferredOp { op, meta, trace }).await;
@@ -624,10 +676,14 @@ impl<Op: Send + Sync + 'static> SharedState<Op> {
             }
             TransportMode::WsOnly => {
                 let Some(ws) = &self.ws_submitter else {
-                    return self.emit_not_sent(meta.client_id, "no WS transport").await;
+                    return self.emit_not_sent(meta.event_id(), "no WS transport").await;
                 };
-                if ws.submit(op, trace).await.is_err() {
-                    self.emit_not_sent(meta.client_id, "WS transport closed")
+                if ws
+                    .submit_tagged(op, trace, meta.request_tag.clone())
+                    .await
+                    .is_err()
+                {
+                    self.emit_not_sent(meta.event_id(), "WS transport closed")
                         .await;
                 } else {
                     self.metrics.ws_dispatched.fetch_add(1, Ordering::Relaxed);
@@ -635,26 +691,28 @@ impl<Op: Send + Sync + 'static> SharedState<Op> {
             }
             TransportMode::WsPreferred => {
                 let op = match &self.ws_submitter {
-                    Some(ws) if self.is_ws_healthy() => match ws.try_submit_or_return(op, trace) {
-                        Ok(()) => {
-                            self.metrics.ws_dispatched.fetch_add(1, Ordering::Relaxed);
-                            return;
+                    Some(ws) if self.is_ws_healthy() => {
+                        match ws.try_submit_tagged(op, trace, meta.request_tag.clone()) {
+                            Ok(()) => {
+                                self.metrics.ws_dispatched.fetch_add(1, Ordering::Relaxed);
+                                return;
+                            }
+                            Err(op) => op,
                         }
-                        Err(op) => op,
-                    },
+                    }
                     _ => op,
                 };
                 let Ok(_permit) = Arc::clone(&self.http_permits).acquire_owned().await else {
                     return self
-                        .emit_not_sent(meta.client_id, "HTTP permits closed")
+                        .emit_not_sent(meta.event_id(), "HTTP permits closed")
                         .await;
                 };
-                let op = match self.evict_before_http(op, &meta, trace).await {
+                let op = match self.evict_before_http(op, &meta, trace, true).await {
                     Ok(_decided) => return,
                     Err(op) => op,
                 };
                 let outcome = self
-                    .execute_http_and_record(&op, meta.client_id.clone(), trace, true)
+                    .execute_http_and_record(&op, meta.event_id(), trace, true, true)
                     .await;
                 if is_ip_429(&outcome) {
                     self.redefer(DeferredOp { op, meta, trace }).await;
@@ -689,6 +747,7 @@ impl<Op: Send + Sync + 'static> SharedState<Op> {
         client_id: Option<String>,
         mut trace: [u64; 7],
         is_fallback: bool,
+        publish_event: bool,
     ) -> RestOutcome {
         let now = self.clock.now_unix_ns();
         if trace[LatencyTrace::STAGE_SIGNAL] == 0 {
@@ -700,10 +759,9 @@ impl<Op: Send + Sync + 'static> SharedState<Op> {
         if trace[LatencyTrace::STAGE_DEQUEUE] == 0 {
             trace[LatencyTrace::STAGE_DEQUEUE] = now;
         }
-        if trace[LatencyTrace::STAGE_ENCODE] == 0 {
-            trace[LatencyTrace::STAGE_ENCODE] = now;
-        }
-        trace[LatencyTrace::STAGE_WRITE] = self.clock.now_unix_ns();
+        // This executor does not expose request encoding or socket write completion.
+        trace[LatencyTrace::STAGE_ENCODE] = 0;
+        trace[LatencyTrace::STAGE_WRITE] = 0;
 
         if is_fallback {
             self.metrics
@@ -716,71 +774,59 @@ impl<Op: Send + Sync + 'static> SharedState<Op> {
         }
 
         let outcome = self.http_executor.execute_http(op, trace).await;
-        trace[LatencyTrace::STAGE_ACK] = self.clock.now_unix_ns();
+        trace[LatencyTrace::STAGE_ACK] = if outcome.has_venue_ack() {
+            self.clock.now_unix_ns()
+        } else {
+            0
+        };
 
-        match &outcome {
-            RestOutcome::Confirmed200 { .. }
-            | RestOutcome::Accepted202 { .. }
-            | RestOutcome::TransmissionFailed { .. }
-            | RestOutcome::Rejected { .. } => {
-                self.http_latency.record_trace(trace);
-                let _ = self
-                    .event_tx
-                    .send(DualExecEvent::HttpOutcome {
-                        client_id,
-                        outcome: outcome.clone(),
-                        trace,
-                    })
-                    .await;
-            }
+        if outcome.has_venue_ack() {
+            self.http_latency.record_trace(trace);
+        }
+        let event = match &outcome {
             RestOutcome::RateLimited429 {
-                reason,
+                reason: RateLimitReason::Ip,
                 retry_after_ms,
                 message,
             } => {
-                self.http_latency.record_trace(trace);
-                if *reason == RateLimitReason::Ip {
-                    let until = self.latch_ip_cooldown(*retry_after_ms);
-                    let _ = self
-                        .event_tx
-                        .send(DualExecEvent::RateLimitedCooldown {
-                            channel: TransportChannel::Http,
-                            connection_epoch: 0,
-                            id: 0,
-                            client_id,
-                            retry_after_ms: *retry_after_ms,
-                            cooldown_until_ns: until,
-                            message: message.clone(),
-                        })
-                        .await;
-                } else {
-                    let _ = self
-                        .event_tx
-                        .send(DualExecEvent::HttpOutcome {
-                            client_id,
-                            outcome: outcome.clone(),
-                            trace,
-                        })
-                        .await;
+                let until = self.latch_ip_cooldown(*retry_after_ms);
+                DualExecEvent::RateLimitedCooldown {
+                    reply_at: None,
+                    channel: TransportChannel::Http,
+                    connection_epoch: 0,
+                    id: 0,
+                    client_id,
+                    retry_after_ms: *retry_after_ms,
+                    cooldown_until_ns: until,
+                    message: message.clone(),
                 }
             }
             RestOutcome::Uncertain { status, message } => {
                 self.metrics
                     .uncertain_reconcile_count
                     .fetch_add(1, Ordering::Relaxed);
-                let _ = self
-                    .event_tx
-                    .send(DualExecEvent::UncertainNeedsReconcile {
-                        channel: TransportChannel::Http,
-                        connection_epoch: 0,
-                        id: 0,
-                        client_id,
-                        status: *status,
-                        message: message.clone(),
-                        trace,
-                    })
-                    .await;
+                DualExecEvent::UncertainNeedsReconcile {
+                    reply_at: None,
+                    channel: TransportChannel::Http,
+                    connection_epoch: 0,
+                    id: 0,
+                    client_id,
+                    status: *status,
+                    message: message.clone(),
+                    trace,
+                }
             }
+            _ => DualExecEvent::HttpOutcome {
+                client_id,
+                outcome: outcome.clone(),
+                trace,
+            },
+        };
+        // Tagged synchronous callers own the returned receipt. Sending a duplicate while the
+        // same caller is waiting here could deadlock a full channel. Deferred operations and
+        // the public event-stream API deliver their receipts reliably via the channel.
+        if publish_event {
+            self.send_deferred_event(event).await;
         }
 
         outcome
@@ -863,6 +909,7 @@ impl<Op: Send + Sync + 'static> DualExecutionTransport<Op> {
             deferred: Mutex::new(VecDeque::new()),
             deferred_capacity: cfg.cooldown_deferred_capacity,
             deferred_notify: Notify::new(),
+            shutdown_notify: Notify::new(),
             closing: AtomicBool::new(false),
         });
 
@@ -942,8 +989,8 @@ impl<Op: Send + Sync + 'static> DualExecutionTransport<Op> {
         }
     }
 
-    fn should_bypass_ws_for_lane0(&self, meta: &OpMeta) -> bool {
-        if meta.lane != PriorityLane::Lane0High || !meta.idempotent_fallback_safe {
+    fn should_bypass_ws_for_lane0(&self, meta: &DispatchMeta) -> bool {
+        if meta.op.lane != PriorityLane::Lane0High || !meta.op.idempotent_fallback_safe {
             return false;
         }
         if !self.is_ws_healthy() {
@@ -964,23 +1011,25 @@ impl<Op: Send + Sync + 'static> DualExecutionTransport<Op> {
     fn apply_cooldown(
         &self,
         op: Op,
-        meta: &OpMeta,
+        meta: &DispatchMeta,
         trace: [u64; 7],
     ) -> std::result::Result<DualDispatchOutcome, Op> {
         let Some((retry_after_ms, until)) = self.shared.active_cooldown() else {
             return Err(op);
         };
-        if meta.lane == PriorityLane::Lane0High {
+        if meta.op.lane == PriorityLane::Lane0High {
             let item = DeferredOp {
                 op,
                 meta: meta.clone(),
                 trace,
             };
             if self.shared.defer(item).is_ok() {
-                self.shared.emit_event(DualExecEvent::CooldownDeferred {
-                    client_id: meta.client_id.clone(),
-                    cooldown_until_ns: until,
-                });
+                if meta.request_tag.is_none() {
+                    self.shared.emit_event(DualExecEvent::CooldownDeferred {
+                        client_id: meta.event_id(),
+                        cooldown_until_ns: until,
+                    });
+                }
                 return Ok(DualDispatchOutcome::DeferredByIpCooldown {
                     retry_after_ms,
                     cooldown_until_ns: until,
@@ -991,15 +1040,18 @@ impl<Op: Send + Sync + 'static> DualExecutionTransport<Op> {
             .metrics
             .cooldown_blocked_count
             .fetch_add(1, Ordering::Relaxed);
-        self.shared.emit_event(DualExecEvent::RateLimitedCooldown {
-            channel: self.preferred_cooldown_channel(),
-            connection_epoch: 0,
-            id: 0,
-            client_id: meta.client_id.clone(),
-            retry_after_ms,
-            cooldown_until_ns: until,
-            message: "blocked by active shared IP 429 cooldown".to_owned(),
-        });
+        if meta.request_tag.is_none() {
+            self.shared.emit_event(DualExecEvent::RateLimitedCooldown {
+                reply_at: None,
+                channel: self.preferred_cooldown_channel(),
+                connection_epoch: 0,
+                id: 0,
+                client_id: meta.event_id(),
+                retry_after_ms,
+                cooldown_until_ns: until,
+                message: "blocked by active shared IP 429 cooldown".to_owned(),
+            });
+        }
         Ok(DualDispatchOutcome::BlockedByIpCooldown {
             retry_after_ms,
             cooldown_until_ns: until,
@@ -1007,14 +1059,29 @@ impl<Op: Send + Sync + 'static> DualExecutionTransport<Op> {
     }
 
     /// Submit an operation according to [`TransportMode`], awaiting HTTP execution when routed over HTTP.
-    pub async fn submit(&self, op: Op, mut trace: [u64; 7]) -> Result<DualDispatchOutcome>
+    pub async fn submit(&self, op: Op, trace: [u64; 7]) -> Result<DualDispatchOutcome>
+    where
+        Op: Clone,
+    {
+        self.submit_tagged(op, trace, None).await
+    }
+
+    pub(crate) async fn submit_tagged(
+        &self,
+        op: Op,
+        mut trace: [u64; 7],
+        request_tag: Option<String>,
+    ) -> Result<DualDispatchOutcome>
     where
         Op: Clone,
     {
         if trace[LatencyTrace::STAGE_SIGNAL] == 0 {
             trace[LatencyTrace::STAGE_SIGNAL] = self.shared.clock.now_unix_ns();
         }
-        let meta = self.inspector.inspect(&op);
+        let meta = DispatchMeta {
+            op: self.inspector.inspect(&op),
+            request_tag,
+        };
         let op = match self.apply_cooldown(op, &meta, trace) {
             Ok(decided) => return Ok(decided),
             Err(op) => op,
@@ -1028,7 +1095,13 @@ impl<Op: Send + Sync + 'static> DualExecutionTransport<Op> {
                     .map_err(|_| anyhow!("HTTP permits closed"))?;
                 let outcome = self
                     .shared
-                    .execute_http_and_record(&op, meta.client_id, trace, false)
+                    .execute_http_and_record(
+                        &op,
+                        meta.event_id(),
+                        trace,
+                        false,
+                        meta.request_tag.is_none(),
+                    )
                     .await;
                 Ok(DualDispatchOutcome::ExecutedHttp(outcome))
             }
@@ -1037,7 +1110,9 @@ impl<Op: Send + Sync + 'static> DualExecutionTransport<Op> {
                     .ws
                     .as_ref()
                     .ok_or_else(|| anyhow!("WsOnly mode missing WsExecutionTransport"))?;
-                ws.submit(op, trace).await?;
+                ws.submitter()
+                    .submit_tagged(op, trace, meta.request_tag)
+                    .await?;
                 self.shared
                     .metrics
                     .ws_dispatched
@@ -1048,7 +1123,10 @@ impl<Op: Send + Sync + 'static> DualExecutionTransport<Op> {
                 if self.is_ws_healthy()
                     && !self.should_bypass_ws_for_lane0(&meta)
                     && let Some(ws) = &self.ws
-                    && ws.try_submit(op.clone(), trace).is_ok()
+                    && ws
+                        .submitter()
+                        .try_submit_tagged(op.clone(), trace, meta.request_tag.clone())
+                        .is_ok()
                 {
                     self.shared
                         .metrics
@@ -1079,7 +1157,10 @@ impl<Op: Send + Sync + 'static> DualExecutionTransport<Op> {
         if trace[LatencyTrace::STAGE_SIGNAL] == 0 {
             trace[LatencyTrace::STAGE_SIGNAL] = self.shared.clock.now_unix_ns();
         }
-        let meta = self.inspector.inspect(&op);
+        let meta = DispatchMeta {
+            op: self.inspector.inspect(&op),
+            request_tag: None,
+        };
         let op = match self.apply_cooldown(op, &meta, trace) {
             Ok(DualDispatchOutcome::DeferredByIpCooldown {
                 retry_after_ms,
@@ -1137,7 +1218,7 @@ impl<Op: Send + Sync + 'static> DualExecutionTransport<Op> {
     fn spawn_http_task(
         &self,
         op: Op,
-        meta: OpMeta,
+        meta: DispatchMeta,
         trace: [u64; 7],
         is_fallback: bool,
     ) -> Result<()> {
@@ -1159,7 +1240,7 @@ impl<Op: Send + Sync + 'static> DualExecutionTransport<Op> {
                 let _ = shared.http_fallback(op, meta, trace, true).await;
             } else {
                 let _ = shared
-                    .execute_http_and_record(&op, meta.client_id, trace, false)
+                    .execute_http_and_record(&op, meta.event_id(), trace, false, true)
                     .await;
             }
         });
@@ -1172,7 +1253,8 @@ impl<Op: Send + Sync + 'static> DualExecutionTransport<Op> {
     /// are never sent after shutdown.
     pub async fn shutdown(mut self) {
         self.shared.closing.store(true, Ordering::Release);
-        self.shared.deferred_notify.notify_one();
+        self.shared.deferred_notify.notify_waiters();
+        self.shared.shutdown_notify.notify_waiters();
         if let Some(task) = self.flusher_task.take() {
             let _ = task.await;
         }
@@ -1180,7 +1262,7 @@ impl<Op: Send + Sync + 'static> DualExecutionTransport<Op> {
         for item in leftovers {
             self.shared
                 .emit_not_sent(
-                    item.meta.client_id,
+                    item.meta.event_id(),
                     "transport shut down during IP cooldown",
                 )
                 .await;
@@ -1240,146 +1322,8 @@ fn is_ip_429(outcome: &RestOutcome) -> bool {
     )
 }
 
-/// Translate one WS event into its dual event, applying shared-state side effects
-/// (health flag, IP cooldown latch, latency, uncertainty counter) immediately.
-fn map_ws_event<Op: Send + Sync + 'static>(
-    ev: WsExecEvent,
-    shared: &SharedState<Op>,
-) -> DualExecEvent {
-    match ev {
-        WsExecEvent::Connected { connection_epoch } => {
-            shared.ws_connected.store(true, Ordering::Release);
-            DualExecEvent::WsConnected { connection_epoch }
-        }
-        WsExecEvent::GracefulRollover {
-            connection_epoch,
-            reason,
-        } => {
-            shared.ws_connected.store(false, Ordering::Release);
-            DualExecEvent::WsGracefulRollover {
-                connection_epoch,
-                reason,
-            }
-        }
-        WsExecEvent::StreamLost {
-            connection_epoch,
-            reason,
-        } => {
-            shared.ws_connected.store(false, Ordering::Release);
-            DualExecEvent::WsStreamLost {
-                connection_epoch,
-                reason,
-            }
-        }
-        WsExecEvent::ConnectFailed {
-            last_connection_epoch,
-            reason,
-        } => {
-            shared.ws_connected.store(false, Ordering::Release);
-            DualExecEvent::WsConnectFailed {
-                last_connection_epoch,
-                reason,
-            }
-        }
-        WsExecEvent::CancelledLocally { client_id, trace } => {
-            DualExecEvent::CancelledLocally { client_id, trace }
-        }
-        WsExecEvent::PostSent {
-            connection_epoch,
-            id,
-            client_id,
-            lane,
-            trace,
-        } => DualExecEvent::WsPostSent {
-            connection_epoch,
-            id,
-            client_id,
-            lane,
-            trace,
-        },
-        WsExecEvent::PostOutcome {
-            connection_epoch,
-            id,
-            client_id,
-            outcome,
-            trace,
-        } => match outcome {
-            PostOutcome::Uncertain { status, message } => {
-                // NEVER auto-replay an already-dispatched order over HTTP.
-                shared
-                    .metrics
-                    .uncertain_reconcile_count
-                    .fetch_add(1, Ordering::Relaxed);
-                DualExecEvent::UncertainNeedsReconcile {
-                    channel: TransportChannel::Ws,
-                    connection_epoch,
-                    id,
-                    client_id,
-                    status,
-                    message,
-                    trace,
-                }
-            }
-            PostOutcome::RateLimited429 {
-                reason: RateLimitReason::Ip,
-                retry_after_ms,
-                message,
-            } => {
-                shared.ws_latency.record_trace(trace);
-                let until = shared.latch_ip_cooldown(retry_after_ms);
-                DualExecEvent::RateLimitedCooldown {
-                    channel: TransportChannel::Ws,
-                    connection_epoch,
-                    id,
-                    client_id,
-                    retry_after_ms,
-                    cooldown_until_ns: until,
-                    message,
-                }
-            }
-            other => {
-                shared.ws_latency.record_trace(trace);
-                DualExecEvent::WsOutcome {
-                    connection_epoch,
-                    id,
-                    client_id,
-                    outcome: other,
-                    trace,
-                }
-            }
-        },
-        WsExecEvent::LatePostOutcome {
-            connection_epoch,
-            id,
-            client_id,
-            outcome,
-            trace,
-        } => {
-            if let PostOutcome::RateLimited429 {
-                reason: RateLimitReason::Ip,
-                retry_after_ms,
-                ..
-            } = &outcome
-            {
-                shared.latch_ip_cooldown(*retry_after_ms);
-            }
-            DualExecEvent::WsLateOutcome {
-                connection_epoch,
-                id,
-                client_id,
-                outcome,
-                trace,
-            }
-        }
-        WsExecEvent::UnmatchedProtocolError {
-            connection_epoch,
-            message,
-        } => DualExecEvent::WsUnmatchedProtocolError {
-            connection_epoch,
-            message,
-        },
-    }
-}
+mod ws_events;
+use ws_events::map_ws_event;
 
 /// Bounded FIFO between the WS bridge and the dual event channel, mirroring the
 /// `WsExecutionTransport` outbox: never blocks, drops the newest event when full and
@@ -2823,6 +2767,72 @@ mod tests {
 
         clock.advance_ms(501);
         assert!(!dual.is_in_ip_cooldown());
+        dual.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn deferred_tagged_cancel_coalesced_before_http_emits_cancel_tag() {
+        let (driver, mut conns) = crate::transport::ws_exec::test_support::fake_driver();
+        let mut ws_cfg = WsExecutionConfig::new("ws://fake");
+        ws_cfg.max_in_flight = 1;
+        let (ws_exec, ws_rx) =
+            WsExecutionTransport::spawn_with_driver(ws_cfg, TestWsCodec, driver).unwrap();
+        let mut cfg = DualExecConfig::new(TransportMode::WsPreferred);
+        cfg.event_channel_capacity = 8;
+        let (dual, mut rx) = DualExecutionTransport::new(
+            cfg,
+            Some((ws_exec, ws_rx)),
+            Arc::new(MockHttpExecutor::with_default_200()),
+        )
+        .unwrap();
+        let mut conn = conns.recv().await.unwrap();
+        while !dual.is_ws_healthy() {
+            tokio::task::yield_now().await;
+        }
+        // Hold in_flight=1 so place "cid-a" stays queued inside WS Lane1.
+        dual.submit(TestOp::Place { cid: "hold".into() }, [0; 7])
+            .await
+            .unwrap();
+        let _ = conn.recv().await;
+        dual.submit_tagged(
+            TestOp::Place {
+                cid: "cid-a".into(),
+            },
+            [0; 7],
+            Some("15/1/cid-a".into()),
+        )
+        .await
+        .unwrap();
+        // Force dispatch_deferred HTTP-fallback path while WS queue still holds place "cid-a".
+        dual.shared.ws_connected.store(false, Ordering::Release);
+        dual.shared
+            .dispatch_deferred(DeferredOp {
+                op: TestOp::Cancel {
+                    cid: "cid-a".into(),
+                },
+                meta: DispatchMeta {
+                    op: OpMeta {
+                        lane: PriorityLane::Lane0High,
+                        idempotent_fallback_safe: true,
+                        client_id: Some("cid-a".into()),
+                    },
+                    request_tag: Some("15/2/cid-a".into()),
+                },
+                trace: [0; 7],
+            })
+            .await;
+
+        let mut seen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !seen.iter().any(|s| s == "15/2/cid-a") {
+                if let Some(DualExecEvent::CancelledLocally { client_id, .. }) = rx.recv().await {
+                    seen.push(client_id);
+                }
+            }
+        })
+        .await
+        .expect("deferred cancel must emit CancelledLocally with cancel request_tag");
+        assert!(seen.iter().any(|s| s == "15/1/cid-a"));
         dual.shutdown().await;
     }
 }

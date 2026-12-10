@@ -975,7 +975,7 @@ impl SigningLane {
         nonce: Option<i64>,
         tx_type: u8,
         tx_info: String,
-        mut trace: Option<&mut LatencyTrace>,
+        trace: Option<&mut LatencyTrace>,
     ) -> Result<SendTxResponse> {
         let form = reqwest::multipart::Form::new()
             .text("tx_type", tx_type.to_string())
@@ -988,9 +988,6 @@ impl SigningLane {
         // an extra `/api/v1/nextNonce` HTTP round-trip.
         let was_initialized = std::mem::replace(&mut *self.nonce_init.lock().await, false);
         let request = client.post(send_tx_url).multipart(form);
-        if let Some(trace) = trace.as_deref_mut() {
-            trace.set_wire_sent(SystemClock.now_monotonic_ns());
-        }
         let resp = request
             .send()
             .await
@@ -3061,16 +3058,12 @@ fn account_position(
     let transaction_time = (account.transaction_time > 0).then_some(account.transaction_time);
     let position = match unique_position(account.positions, market_id)? {
         None => Decimal::ZERO,
-        Some(position) => {
-            let size = Decimal::from_str_exact(&position.position)?;
-            anyhow::ensure!(
-                position.symbol == symbol
-                    && size >= Decimal::ZERO
-                    && (matches!(position.sign, -1 | 1) || (position.sign == 0 && size.is_zero())),
-                "Invalid Lighter position snapshot"
-            );
-            size * Decimal::from(position.sign)
-        }
+        Some(position) => super::account::signed_position(
+            &position.position,
+            position.sign,
+            &position.symbol,
+            symbol,
+        )?,
     };
     Ok((position, transaction_time))
 }

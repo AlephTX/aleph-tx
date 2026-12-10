@@ -58,6 +58,17 @@ impl WsPostCodec<LiveGatewayOp> for TestLiveWsCodec {
         let Some(id) = v.get("id").and_then(Value::as_u64) else {
             return WsRpcReply::NonRpcFrame;
         };
+        if v["status"] == 400 {
+            return WsRpcReply::Outcome {
+                id: Some(id),
+                outcome: PostOutcome::Rejected {
+                    status: Some(400),
+                    code: None,
+                    message: "synthetic cancel rejection".into(),
+                    effect: RejectEffect::OriginalSurvives,
+                },
+            };
+        }
         WsRpcReply::Outcome {
             id: Some(id),
             outcome: PostOutcome::Confirmed200 {
@@ -177,6 +188,18 @@ fn live_gateway_http_only_lifecycle_errors_and_cooldown() {
             retry_after_ms: 250
         })
     );
+    assert_eq!(
+        gw.latency_histogram()
+            .snapshot(PipelineLatencyStage::DecisionToAck)
+            .count,
+        5
+    );
+    assert_eq!(
+        gw.latency_histogram()
+            .snapshot(PipelineLatencyStage::WireToAck)
+            .count,
+        0
+    );
     clock.advance_ms(251);
     assert!(!gw.is_in_ip_cooldown());
 }
@@ -221,6 +244,12 @@ async fn live_gateway_ws_preferred_and_system_clock_async() {
             .snapshot(PipelineLatencyStage::DecisionToAck)
             .count
             >= 1
+    );
+    assert_eq!(
+        gw.latency_histogram()
+            .snapshot(PipelineLatencyStage::WireToAck)
+            .count,
+        1
     );
     gw.shutdown().await;
 }
@@ -341,3 +370,246 @@ async fn submit_journaled_intent_async_conserves_exposure_across_ack_reject_and_
     drop(journal);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn local_cooldown_coalesce_unsent_and_transport_errors_do_not_increment_ack_histogram() {
+    let clock = VirtualClock::new(1_800_000_000_000);
+    let mut gw = LiveVenueGateway::http_only(
+        VenueId::ARCUS,
+        clock.clone(),
+        Arc::new(MockBackend::new(vec![])),
+    )
+    .unwrap();
+    for outcome in [
+        DualDispatchOutcome::CoalescedLocally,
+        DualDispatchOutcome::BlockedByIpCooldown {
+            retry_after_ms: 5,
+            cooldown_until_ns: 5000,
+        },
+        DualDispatchOutcome::DeferredByIpCooldown {
+            retry_after_ms: 5,
+            cooldown_until_ns: 5000,
+        },
+        DualDispatchOutcome::NotSentEvictionUnconfirmed,
+        DualDispatchOutcome::ExecutedHttp(RestOutcome::Uncertain {
+            status: None,
+            message: "timeout".into(),
+        }),
+        DualDispatchOutcome::ExecutedHttp(RestOutcome::Rejected {
+            status: 501,
+            message: "unsupported local executor".into(),
+        }),
+    ] {
+        let (trace, _) = gw.build_initial_trace();
+        let _ = gw.resolve_dispatch_outcome(outcome, "local", trace).await;
+    }
+    let hist = gw.latency_histogram();
+    assert_eq!(hist.snapshot(PipelineLatencyStage::DecisionToRisk).count, 6);
+    assert_eq!(hist.snapshot(PipelineLatencyStage::DecisionToAck).count, 0);
+    assert_eq!(hist.snapshot(PipelineLatencyStage::WireToAck).count, 0);
+
+    let (event_tx, event_rx) = tokio::sync::mpsc::channel(1);
+    gw.event_rx = event_rx;
+    let (decision, _) = gw.build_initial_trace();
+    let trace = [0; 7];
+    event_tx
+        .send(DualExecEvent::CancelledLocally {
+            client_id: "coalesced".into(),
+            trace,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        gw.resolve_dispatch_outcome(DualDispatchOutcome::DispatchedWs, "coalesced", decision)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        gw.latency_histogram()
+            .snapshot(PipelineLatencyStage::DecisionToAck)
+            .count,
+        0
+    );
+}
+
+#[tokio::test]
+async fn websocket_legacy_wall_stages_cannot_turn_an_unsent_failure_into_an_ack() {
+    let clock = SystemClock;
+    let mut gw =
+        LiveVenueGateway::http_only(VenueId::ARCUS, clock, Arc::new(MockBackend::new(vec![])))
+            .unwrap();
+    let (event_tx, event_rx) = tokio::sync::mpsc::channel(1);
+    gw.event_rx = event_rx;
+    let (initial, _) = gw.build_initial_trace();
+    event_tx
+        .send(DualExecEvent::WsOutcome {
+            connection_epoch: 1,
+            id: 17,
+            client_id: Some("never-sent".into()),
+            outcome: PostOutcome::TransmissionFailed {
+                message: "synthetic encode failure".into(),
+            },
+            reply_at: None,
+            trace: [clock.now_unix_ns(); 7],
+        })
+        .await
+        .unwrap();
+    assert!(
+        gw.resolve_dispatch_outcome(DualDispatchOutcome::DispatchedWs, "never-sent", initial)
+            .await
+            .is_err()
+    );
+    let hist = gw.latency_histogram();
+    assert_eq!(hist.snapshot(PipelineLatencyStage::DecisionToAck).count, 0);
+    assert_eq!(hist.snapshot(PipelineLatencyStage::WireToAck).count, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_place_response_cannot_ack_same_cid_cancel_or_retry() {
+    for cancel in [true, false] {
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::channel(2);
+        let ws_server = MockWsServer::start(move |_, mut ws| {
+            let seen = seen_tx.clone();
+            async move {
+                let mut first_id = None;
+                while let Some(Ok(Message::Text(frame))) = ws.next().await {
+                    let v: Value = serde_json::from_str(frame.as_str()).unwrap();
+                    assert_eq!(v["cid"], "same-cid");
+                    let id = v["id"].as_u64().unwrap();
+                    seen.send(id).await.unwrap();
+                    if let Some(old) = first_id {
+                        for (target, status) in [(old, 200), (id, if cancel { 400 } else { 200 })] {
+                            ws.send(Message::Text(
+                                json!({"id":target,"status":status}).to_string().into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        break;
+                    }
+                    first_id = Some(id);
+                }
+            }
+        })
+        .await;
+        let mut cfg = WsExecutionConfig::new(ws_server.ws_url());
+        cfg.auto_reconnect = false;
+        let (ws, rx) = WsExecutionTransport::spawn(cfg, TestLiveWsCodec).unwrap();
+        let mut gateway = LiveVenueGateway::new(
+            VenueId::ARCUS,
+            SystemClock,
+            DualExecConfig::new(TransportMode::WsOnly),
+            Some((ws, rx)),
+            Arc::new(MockBackend::new(vec![])),
+        )
+        .unwrap();
+        assert!(gateway.wait_ws_connected(Duration::from_secs(2)).await);
+        gateway.ws_outcome_timeout = Duration::from_millis(75);
+        let req = sample_req("same-cid", OmsSide::Buy);
+        assert_eq!(
+            gateway.submit_quote_async(&req).await,
+            Err(GatewayError::UncertainTimeout)
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), seen_rx.recv())
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        gateway.ws_outcome_timeout = Duration::from_secs(2);
+        if cancel {
+            let result = gateway
+                .cancel_order_async(req.market_id, "same-cid", None)
+                .await;
+            assert!(matches!(result, Err(GatewayError::Rejected { .. })));
+        } else {
+            assert_eq!(
+                gateway.submit_quote_async(&req).await.unwrap().order_id,
+                "ws-oid-2"
+            );
+        }
+        let evidence = gateway.take_reconciliation_events();
+        assert!(evidence.iter().any(|e| matches!(
+            e,
+            DualExecEvent::WsOutcome {
+                id: 1,
+                outcome: PostOutcome::Confirmed200 { .. },
+                ..
+            }
+        )));
+        assert_eq!(
+            gateway
+                .latency_histogram()
+                .snapshot(PipelineLatencyStage::DecisionToAck)
+                .count,
+            1
+        );
+        gateway.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn delayed_sent_and_reply_from_old_connection_with_reused_wire_id_remain_reconcilable() {
+    let mut gateway = LiveVenueGateway::http_only(
+        VenueId::ARCUS,
+        SystemClock,
+        Arc::new(MockBackend::new(vec![])),
+    )
+    .unwrap();
+    let old = gateway
+        .next_request_tag("same-cid", VenueMarketId(15))
+        .unwrap();
+    let current = gateway
+        .next_request_tag("same-cid", VenueMarketId(15))
+        .unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    gateway.event_rx = rx;
+    let (decision, _) = gateway.build_initial_trace();
+    for (epoch, tag) in [(1, old.clone()), (2, current.clone())] {
+        tx.send(DualExecEvent::WsPostSent {
+            written_at: std::time::Instant::now(),
+            connection_epoch: epoch,
+            id: 1,
+            client_id: Some(tag.clone()),
+            lane: PriorityLane::Lane1Normal,
+            trace: [0; 7],
+        })
+        .await
+        .unwrap();
+        tx.send(DualExecEvent::WsOutcome {
+            reply_at: Some(std::time::Instant::now()),
+            connection_epoch: epoch,
+            id: 1,
+            client_id: Some(tag),
+            outcome: PostOutcome::Confirmed200 {
+                order_id: Some(format!("epoch-{epoch}")),
+                client_id: Some("same-cid".into()),
+                status: "ok".into(),
+            },
+            trace: [0; 7],
+        })
+        .await
+        .unwrap();
+    }
+    let body = gateway
+        .resolve_dispatch_outcome(DualDispatchOutcome::DispatchedWs, &current, decision)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["order_id"],
+        "epoch-2"
+    );
+    let pending = gateway.take_reconciliation_events();
+    assert_eq!(pending.len(), 2);
+    assert!(
+        matches!(&pending[0],DualExecEvent::WsPostSent{connection_epoch:1,id:1,client_id:Some(t),..} if t == &old)
+    );
+    assert!(
+        matches!(&pending[1],DualExecEvent::WsOutcome{connection_epoch:1,id:1,client_id:Some(t),..} if t == &old)
+    );
+}
+
+#[path = "live_gateway/evidence_tests.rs"]
+mod evidence_tests;

@@ -291,6 +291,7 @@ impl HyperliquidWsExecSession {
                         self.connected = false;
                     }
                     WsExecEvent::PostSent {
+                        written_at,
                         connection_epoch,
                         id,
                         trace: ev_trace,
@@ -298,8 +299,10 @@ impl HyperliquidWsExecSession {
                     } => {
                         if ev_trace[0] == token && assigned.is_none() {
                             assigned = Some((connection_epoch, id));
-                            if let (Some(t), Some(c)) = (trace.as_deref_mut(), clock) {
-                                t.set_wire_sent(c.now_monotonic_ns());
+                            if let (Some(t), Some(c)) = (trace.as_deref_mut(), clock)
+                                && let Some(ns) = c.monotonic_at(written_at)
+                            {
+                                t.set_wire_sent(ns);
                             }
                         }
                     }
@@ -314,6 +317,7 @@ impl HyperliquidWsExecSession {
                         }
                     }
                     WsExecEvent::PostOutcome {
+                        reply_at,
                         connection_epoch,
                         id,
                         outcome,
@@ -329,9 +333,7 @@ impl HyperliquidWsExecSession {
                         {
                             continue;
                         }
-                        if let (Some(t), Some(c)) = (trace.as_deref_mut(), clock) {
-                            t.set_venue_ack(c.now_monotonic_ns());
-                        }
+                        let has_ack = outcome.has_venue_ack();
                         let payload_json = if id > 0 {
                             self.payloads
                                 .lock()
@@ -340,13 +342,26 @@ impl HyperliquidWsExecSession {
                         } else {
                             None
                         };
-                        return classify_ws_post_outcome(
+                        let classified = classify_ws_post_outcome(
                             outcome,
                             payload_json.as_deref(),
                             response_type,
                             expected,
                             trading,
                         );
+                        if has_ack
+                            && !matches!(
+                                classified,
+                                Err(HlWsSubmitError::Uncertain(_))
+                                    | Err(HlWsSubmitError::NotSent(_))
+                            )
+                            && let (Some(t), Some(c), Some(at)) =
+                                (trace.as_deref_mut(), clock, reply_at)
+                            && let Some(ns) = c.monotonic_at(at)
+                        {
+                            t.set_venue_ack(ns);
+                        }
+                        return classified;
                     }
                     WsExecEvent::GracefulRollover { .. }
                     | WsExecEvent::LatePostOutcome { .. }
@@ -505,9 +520,10 @@ pub async fn submit_hl_orders_ws_or_rest<C: Clock>(
         .await
         .map_err(HlOrderDispatchError::PreSubmit)?;
     if let (Some(t), Some(c)) = (trace.as_deref_mut(), clock) {
-        let ns = c.now_monotonic_ns();
-        t.set_signed(ns);
-        t.set_wire_sent(ns);
+        t.set_signed(c.now_monotonic_ns());
+        // A fallback starts a different attempt. reqwest exposes no socket-write timestamp.
+        t.record(LatencyStage::WireSent, 0);
+        t.record(LatencyStage::VenueAck, 0);
     }
     let statuses = prepared.send().await.map_err(|err| {
         let err = if is_rate_limit_error(&err) {
@@ -596,11 +612,8 @@ pub async fn cancel_hl_by_cloid_ws_or_rest_traced<C: Clock>(
     } else {
         "rest"
     };
-    let start_ns = clock.map(Clock::now_monotonic_ns);
     let res = hl_trading.cancel_by_cloid(action).await;
-    let submit_to_ack_ns = start_ns
-        .zip(clock)
-        .and_then(|(s, c)| c.now_monotonic_ns().0.checked_sub(s.0));
+    let submit_to_ack_ns: Option<u64> = None;
     tracing::info!(
         transport,
         fast = action.f,

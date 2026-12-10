@@ -9,18 +9,19 @@ use super::private_ws::{
 use super::trading::{OrderDetail, PositionEvidence, recovery::HistoricalOrder};
 use super::ws_codec::{LighterWsCodec, LighterWsOp, resolve_lighter_ws_url};
 use super::ws_session_helpers::{
-    SeenFill, classify_post_outcome, is_terminal_ws_status, ws_order_to_detail,
-    ws_order_to_historical,
+    SeenFill, is_terminal_ws_status, ws_order_to_detail, ws_order_to_historical,
 };
 use crate::exchanges::lighter::trading::LighterDomain;
 use crate::transport::ws_exec::{WsExecEvent, WsExecutionConfig, WsExecutionTransport};
 use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
-use serde_json::Value;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+#[path = "ws_session_submit.rs"]
+mod submit;
 
 const MAX_SEEN_TRADE_IDS: usize = 8_192;
 const MAX_CACHED_COI_ORDERS: usize = 8_192;
@@ -366,162 +367,6 @@ impl LighterWsSession {
                 _ = tokio::time::sleep(wait) => {}
             }
         }
-    }
-
-    /// Submit one signed `jsonapi/sendtx` frame over `WsExecutionTransport`.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn submit_single_tx(
-        &mut self,
-        api_key_index: i64,
-        nonce: i64,
-        tx_type: u8,
-        tx_info_json: String,
-        is_cancel: bool,
-        client_order_index: Option<i64>,
-        now_ms: u64,
-    ) -> Result<LighterWsTxOutcome> {
-        if !is_cancel
-            && matches!(
-                self.lane_state(api_key_index),
-                LaneNonceState::Reconciling { .. }
-            )
-        {
-            return Ok(LighterWsTxOutcome::Ambiguous {
-                reason: format!("lane {api_key_index} is Reconciling"),
-            });
-        }
-        if self.exec_ws.is_none() {
-            return Ok(LighterWsTxOutcome::Ambiguous {
-                reason: "WS execution transport not initialized".to_owned(),
-            });
-        }
-        let tx_val: Value =
-            serde_json::from_str(&tx_info_json).context("invalid signed Lighter tx_info JSON")?;
-        let tag = format!("sendtx/{}", self.next_request_seq);
-        self.next_request_seq = self
-            .next_request_seq
-            .checked_add(1)
-            .context("WS request tag overflow")?;
-        let op = LighterWsOp::send_tx_with_tag(
-            tx_type,
-            tx_val,
-            client_order_index,
-            is_cancel,
-            Some(tag.clone()),
-        )?;
-
-        let _ = self.drain_events(now_ms);
-        let exec_ws = self
-            .exec_ws
-            .as_ref()
-            .context("WS execution transport not initialized")?;
-        if let Err(err) = exec_ws.submit(op, [0_u64; 7]).await {
-            return Ok(LighterWsTxOutcome::Ambiguous {
-                reason: format!("WS submit queue failed: {err:#}"),
-            });
-        }
-
-        let deadline = tokio::time::Instant::now() + self.ws_submit_timeout;
-        loop {
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                let reason = "WS sendtx reply timeout".to_owned();
-                self.mark_lane_ambiguous(api_key_index, nonce, now_ms);
-                return Ok(LighterWsTxOutcome::Ambiguous { reason });
-            }
-            tokio::select! {
-                ev_opt = self.exec_rx.recv() => {
-                    let Some(ev) = ev_opt else {
-                        let reason = "WS exec event channel closed".to_owned();
-                        self.exec_stream_healthy = false;
-                        self.mark_lane_ambiguous(api_key_index, nonce, now_ms);
-                        return Ok(LighterWsTxOutcome::Ambiguous { reason });
-                    };
-                    match ev {
-                        WsExecEvent::PostSent { .. } => {}
-                        WsExecEvent::PostOutcome { connection_epoch, id, client_id, outcome, .. } => {
-                            if client_id.as_deref() == Some(tag.as_str()) {
-                                return Ok(self.classify_ws_outcome(
-                                    api_key_index,
-                                    nonce,
-                                    now_ms,
-                                    outcome,
-                                ));
-                            }
-                            self.record_late_post_outcome(
-                                LighterWsLateOutcome {
-                                    connection_epoch,
-                                    id,
-                                    client_id,
-                                    outcome,
-                                },
-                                None,
-                            );
-                        }
-                        WsExecEvent::StreamLost { reason, .. } => {
-                            self.exec_stream_healthy = false;
-                            self.mark_lane_ambiguous(api_key_index, nonce, now_ms);
-                            return Ok(LighterWsTxOutcome::Ambiguous {
-                                reason: format!("WS stream lost during sendtx: {reason}"),
-                            });
-                        }
-                        WsExecEvent::ConnectFailed { reason, .. } => {
-                            self.exec_stream_healthy = false;
-                            self.mark_lane_ambiguous(api_key_index, nonce, now_ms);
-                            return Ok(LighterWsTxOutcome::Ambiguous {
-                                reason: format!("WS connect failed during sendtx: {reason}"),
-                            });
-                        }
-                        WsExecEvent::UnmatchedProtocolError { message, .. } => {
-                            self.mark_lane_ambiguous(api_key_index, nonce, now_ms);
-                            return Ok(LighterWsTxOutcome::Ambiguous { reason: message });
-                        }
-                        WsExecEvent::Connected { .. } => {
-                            self.exec_stream_healthy = true;
-                            self.recompute_entry_blocked();
-                        }
-                        WsExecEvent::LatePostOutcome {
-                            connection_epoch,
-                            id,
-                            client_id,
-                            outcome,
-                            ..
-                        } => {
-                            self.record_late_post_outcome(
-                                LighterWsLateOutcome {
-                                    connection_epoch,
-                                    id,
-                                    client_id,
-                                    outcome,
-                                },
-                                None,
-                            );
-                        }
-                        WsExecEvent::GracefulRollover { .. }
-                        | WsExecEvent::CancelledLocally { .. } => {}
-                    }
-                }
-                _ = tokio::time::sleep(deadline - now) => {
-                    let reason = "WS sendtx reply timeout".to_owned();
-                    self.mark_lane_ambiguous(api_key_index, nonce, now_ms);
-                    return Ok(LighterWsTxOutcome::Ambiguous { reason });
-                }
-            }
-        }
-    }
-
-    fn classify_ws_outcome(
-        &mut self,
-        api_key_index: i64,
-        nonce: i64,
-        now_ms: u64,
-        outcome: crate::transport::ws_exec::PostOutcome,
-    ) -> LighterWsTxOutcome {
-        let (classified, ambiguous) = classify_post_outcome(outcome, &self.waf_breaker, now_ms);
-        if ambiguous {
-            self.mark_lane_ambiguous(api_key_index, nonce, now_ms);
-        }
-        classified
     }
 
     fn apply_private_event(

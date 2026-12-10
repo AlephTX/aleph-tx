@@ -1,19 +1,20 @@
 //! Live execution gateway implementing [`aleph_exec::VenueGateway`] on top of
 //! [`crate::transport::dual_exec::DualExecutionTransport`] and [`LatencyHistogram6`].
 
+mod evidence;
+
 use crate::runtime::live_dispatch::{price_ticks_to_decimal, size_lots_to_decimal};
 use crate::transport::{
-    LatencyTrace as TransportTrace, PriorityLane,
+    PriorityLane,
     dual_exec::{
         DualDispatchOutcome, DualExecConfig, DualExecEvent, DualExecutionTransport, DualOpMeta,
-        HttpFallbackExecutor, TraitOpInspector, TransportMode,
+        HttpFallbackExecutor, TraitOpInspector, TransportChannel, TransportMode,
     },
     http_rest::RestOutcome,
     ws_exec::{PostOutcome, WsExecEvent, WsExecutionTransport},
 };
 use aleph_domain::{
-    Clock, LatencyHistogram6, LatencyStage, LatencyTrace, MonotonicNs, PriceTicks, RejectEffect,
-    VenueId, VenueMarketId,
+    Clock, LatencyHistogram6, LatencyTrace, PriceTicks, RejectEffect, VenueId, VenueMarketId,
 };
 use aleph_exec::{
     CancelAck, CancelledOrRejected, DispatchedOrder, GatewayError, JournaledIntent, OmsFill,
@@ -24,8 +25,9 @@ use anyhow::Result;
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::runtime::{Builder as RuntimeBuilder, Handle, Runtime, RuntimeFlavor};
 use tokio::sync::mpsc;
@@ -98,10 +100,33 @@ pub struct LiveCancelPayload {
 pub trait LiveGatewayBackend: Send + Sync + 'static {
     async fn execute_http_op(&self, op: &LiveGatewayOp, trace: [u64; 7]) -> RestOutcome;
 
+    /// Return a complete venue snapshot for this market, with the time through which fills
+    /// are accounted for. A backend lacking authoritative order or fill data must return Err.
     async fn reconcile_open_orders(
         &self,
         market_id: VenueMarketId,
     ) -> Result<ReconcileSnapshot, GatewayError>;
+}
+
+/// Routes whose orders and reconciliation run through direct leg executors use this backend.
+pub(crate) struct DirectLegGatewayBackend;
+
+#[async_trait]
+impl LiveGatewayBackend for DirectLegGatewayBackend {
+    async fn execute_http_op(&self, _op: &LiveGatewayOp, _trace: [u64; 7]) -> RestOutcome {
+        RestOutcome::Rejected {
+            status: 501,
+            message: "direct leg executors handle REST dispatch".into(),
+        }
+    }
+
+    async fn reconcile_open_orders(
+        &self,
+        _market_id: VenueMarketId,
+    ) -> Result<ReconcileSnapshot, GatewayError> {
+        Err(GatewayError::Rejected { effect: RejectEffect::Unknown,
+            reason: "authoritative order and fill reconciliation is unavailable on the direct leg gateway".into() })
+    }
 }
 
 struct BackendHttpExecutor {
@@ -125,7 +150,17 @@ pub struct LiveVenueGateway<C: Clock + 'static> {
     backend: Arc<dyn LiveGatewayBackend>,
     latency: Arc<LatencyHistogram6>,
     open_orders: BTreeMap<String, SimRestingOrder>,
-    fill_watermark_unix_ns: u64,
+    market_fill_watermarks: BTreeMap<VenueMarketId, u64>,
+    market_snapshot_times: BTreeMap<VenueMarketId, u64>,
+    next_post_id: u64,
+    pending_evidence: VecDeque<(VenueMarketId, DualExecEvent)>,
+    overflowed_markets: BTreeMap<VenueMarketId, u64>,
+    seen_transport_drops: u64,
+    seen_overflow_latch: bool,
+    global_overflow_at_ns: Option<u64>,
+    reconciled_after_global_overflow: BTreeSet<VenueMarketId>,
+    deferred_tags: BTreeSet<String>,
+    evidence_capacity: usize,
     ws_outcome_timeout: Duration,
     _owned_runtime: Option<Arc<Runtime>>,
     runtime_handle: Handle,
@@ -156,6 +191,7 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
                 backend: Arc::clone(&backend),
             });
         let _guard = runtime_handle.enter();
+        let evidence_capacity = cfg.event_channel_capacity.max(1);
         let (transport, event_rx) = DualExecutionTransport::with_clock(
             cfg,
             ws,
@@ -171,8 +207,18 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
             backend,
             latency: Arc::new(LatencyHistogram6::new()),
             open_orders: BTreeMap::new(),
-            fill_watermark_unix_ns: 0,
+            market_fill_watermarks: BTreeMap::new(),
+            market_snapshot_times: BTreeMap::new(),
             ws_outcome_timeout: Duration::from_secs(5),
+            next_post_id: 0,
+            pending_evidence: VecDeque::new(),
+            overflowed_markets: BTreeMap::new(),
+            seen_transport_drops: 0,
+            seen_overflow_latch: false,
+            global_overflow_at_ns: None,
+            reconciled_after_global_overflow: BTreeSet::new(),
+            deferred_tags: BTreeSet::new(),
+            evidence_capacity,
             _owned_runtime,
             runtime_handle,
         })
@@ -224,6 +270,7 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
                 if matches!(ev, DualExecEvent::WsConnected { .. }) {
                     return true;
                 }
+                self.remember(ev);
             }
             false
         };
@@ -252,52 +299,67 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
         (domain_trace, transport_trace)
     }
 
-    /// Bridge `transport_trace` Unix-ns (`STAGE_ACK - STAGE_WRITE`) into `domain_trace`'s monotonic
-    /// `WireToAck` stage (`MonotonicNs`) so downstream histograms match monotonic units.
-    fn finish_latency_trace(&self, mut domain_trace: LatencyTrace, transport_trace: [u64; 7]) {
-        let ack_mono = self.clock.now_monotonic_ns();
-        let wire = transport_trace[TransportTrace::STAGE_WRITE];
-        let ack = transport_trace[TransportTrace::STAGE_ACK];
-        if wire > 0 && ack >= wire {
-            let wire_to_ack_ns = ack - wire;
-            let decision_mono = domain_trace.get(LatencyStage::StrategyDecision);
-            let wire_mono = ack_mono.0.saturating_sub(wire_to_ack_ns).max(decision_mono);
-            domain_trace.set_wire_sent(MonotonicNs(wire_mono));
-        }
-        domain_trace.set_venue_ack(ack_mono);
-        self.latency.record_trace(&domain_trace);
-    }
-
-    async fn await_ws_outcome(&mut self, target_cid: &str) -> Result<RestOutcome, GatewayError> {
+    async fn await_ws_outcome(
+        &mut self,
+        request_tag: &str,
+        domain: &mut LatencyTrace,
+    ) -> Result<Option<RestOutcome>, GatewayError> {
+        let timeout = self.ws_outcome_timeout;
         let wait = async {
             while let Some(ev) = self.event_rx.recv().await {
                 match ev {
+                    DualExecEvent::WsPostSent {
+                        client_id,
+                        written_at,
+                        ..
+                    } if client_id.as_deref() == Some(request_tag) => {
+                        if let Some(wire) = self.clock.monotonic_at(written_at) {
+                            domain.set_wire_sent(wire);
+                        }
+                    }
                     DualExecEvent::WsOutcome {
-                        client_id, outcome, ..
-                    } if client_id.as_deref() == Some(target_cid) => {
-                        return Ok(map_post_outcome_to_rest(outcome));
+                        client_id,
+                        outcome,
+                        reply_at,
+                        ..
+                    } if client_id.as_deref() == Some(request_tag) => {
+                        if outcome.has_venue_ack()
+                            && let Some(at) = reply_at.and_then(|at| self.clock.monotonic_at(at))
+                        {
+                            domain.set_venue_ack(at);
+                        }
+                        return Ok(Some(map_post_outcome_to_rest(outcome)));
                     }
                     DualExecEvent::CancelledLocally { client_id, .. }
-                        if client_id == target_cid =>
+                        if client_id == request_tag =>
                     {
-                        return Ok(RestOutcome::Confirmed200 {
-                            body: String::new(),
-                        });
+                        return Ok(None);
                     }
-                    DualExecEvent::UncertainNeedsReconcile { client_id, .. }
-                        if client_id.as_deref() == Some(target_cid) =>
-                    {
+                    DualExecEvent::UncertainNeedsReconcile {
+                        channel: TransportChannel::Ws,
+                        client_id,
+                        ..
+                    } if client_id.as_deref() == Some(request_tag) => {
                         return Err(GatewayError::UncertainTimeout);
                     }
-                    DualExecEvent::RateLimitedCooldown { retry_after_ms, .. } => {
+                    DualExecEvent::RateLimitedCooldown {
+                        channel: TransportChannel::Ws,
+                        client_id,
+                        reply_at: Some(reply_at),
+                        retry_after_ms,
+                        ..
+                    } if client_id.as_deref() == Some(request_tag) => {
+                        if let Some(at) = self.clock.monotonic_at(reply_at) {
+                            domain.set_venue_ack(at);
+                        }
                         return Err(GatewayError::RateLimited { retry_after_ms });
                     }
-                    _ => {}
+                    other => self.remember(other),
                 }
             }
             Err(GatewayError::UncertainTimeout)
         };
-        tokio::time::timeout(self.ws_outcome_timeout, wait)
+        tokio::time::timeout(timeout, wait)
             .await
             .unwrap_or(Err(GatewayError::UncertainTimeout))
     }
@@ -305,24 +367,32 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
     async fn resolve_dispatch_outcome(
         &mut self,
         outcome: DualDispatchOutcome,
-        target_cid: &str,
-        domain_trace: LatencyTrace,
-        transport_trace: [u64; 7],
+        request_tag: &str,
+        mut domain_trace: LatencyTrace,
     ) -> Result<Option<String>, GatewayError> {
         let res = match outcome {
             DualDispatchOutcome::CoalescedLocally => Ok(None),
-            DualDispatchOutcome::ExecutedHttp(rest) => map_rest_error(rest).map(Some),
-            DualDispatchOutcome::DispatchedWs => {
-                let rest = self.await_ws_outcome(target_cid).await?;
+            DualDispatchOutcome::ExecutedHttp(rest) => {
+                self.collect_available();
+                if rest.has_venue_ack() {
+                    domain_trace.set_venue_ack(self.clock.now_monotonic_ns());
+                }
                 map_rest_error(rest).map(Some)
             }
-            DualDispatchOutcome::DeferredByIpCooldown { retry_after_ms, .. }
-            | DualDispatchOutcome::BlockedByIpCooldown { retry_after_ms, .. } => {
+            DualDispatchOutcome::DispatchedWs => self
+                .await_ws_outcome(request_tag, &mut domain_trace)
+                .await
+                .and_then(|rest| rest.map(map_rest_error).transpose()),
+            DualDispatchOutcome::DeferredByIpCooldown { retry_after_ms, .. } => {
+                self.deferred_tags.insert(request_tag.to_owned());
+                Err(GatewayError::RateLimited { retry_after_ms })
+            }
+            DualDispatchOutcome::BlockedByIpCooldown { retry_after_ms, .. } => {
                 Err(GatewayError::RateLimited { retry_after_ms })
             }
             DualDispatchOutcome::NotSentEvictionUnconfirmed => Err(GatewayError::UncertainTimeout),
         };
-        self.finish_latency_trace(domain_trace, transport_trace);
+        self.latency.record_trace(&domain_trace);
         res
     }
 
@@ -331,20 +401,28 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
         &mut self,
         req: &OrderSubmitRequest,
     ) -> Result<OrderSubmitAck, GatewayError> {
+        let request_tag = self.next_request_tag(&req.client_id, req.market_id)?;
+        if !req.reduce_only && self.market_overflow_gap(req.market_id).is_some() {
+            self.reconcile_open_orders_async(req.market_id).await?;
+        }
         let (domain_trace, transport_trace) = self.build_initial_trace();
         let transport = self
             .transport
             .as_ref()
             .ok_or(GatewayError::UncertainTimeout)?;
         let outcome = transport
-            .submit(LiveGatewayOp::SubmitQuote(req.clone()), transport_trace)
+            .submit_tagged(
+                LiveGatewayOp::SubmitQuote(req.clone()),
+                transport_trace,
+                Some(request_tag.clone()),
+            )
             .await
             .map_err(|e| GatewayError::Rejected {
                 effect: RejectEffect::OriginalSurvives,
                 reason: e.to_string(),
             })?;
         let Some(body) = self
-            .resolve_dispatch_outcome(outcome, &req.client_id, domain_trace, transport_trace)
+            .resolve_dispatch_outcome(outcome, &request_tag, domain_trace)
             .await?
         else {
             return Err(GatewayError::UncertainTimeout);
@@ -358,7 +436,15 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
             .fills
             .into_iter()
             .map(|f| {
-                self.fill_watermark_unix_ns = self.fill_watermark_unix_ns.max(f.timestamp_ns);
+                // Keep fill watermarks in the gateway's local clock epoch so a slightly ahead
+                // venue clock cannot make ReconcileSnapshot.fill_watermark_unix_ns <= observed_unix_ns
+                // unsatisfiable.
+                let watermark = self
+                    .market_fill_watermarks
+                    .entry(req.market_id)
+                    .or_default();
+                let bounded_ts = f.timestamp_ns.min(self.clock.now_unix_ns());
+                *watermark = (*watermark).max(bounded_ts);
                 OmsFill {
                     trade_id: f.trade_id,
                     order_id: f.order_id.or_else(|| Some(payload.order_id.clone())),
@@ -484,6 +570,7 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
         client_id: &str,
         order_id: Option<&str>,
     ) -> Result<CancelAck, GatewayError> {
+        let request_tag = self.next_request_tag(client_id, market_id)?;
         let (domain_trace, transport_trace) = self.build_initial_trace();
         let transport = self
             .transport
@@ -494,16 +581,15 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
             client_id: client_id.to_owned(),
             order_id: order_id.map(str::to_owned),
         };
-        let outcome =
-            transport
-                .submit(op, transport_trace)
-                .await
-                .map_err(|e| GatewayError::Rejected {
-                    effect: RejectEffect::Unknown,
-                    reason: e.to_string(),
-                })?;
+        let outcome = transport
+            .submit_tagged(op, transport_trace, Some(request_tag.clone()))
+            .await
+            .map_err(|e| GatewayError::Rejected {
+                effect: RejectEffect::Unknown,
+                reason: e.to_string(),
+            })?;
         let body_opt = self
-            .resolve_dispatch_outcome(outcome, client_id, domain_trace, transport_trace)
+            .resolve_dispatch_outcome(outcome, &request_tag, domain_trace)
             .await?;
         let (order_id_out, filled_qty) = match body_opt {
             None => (order_id.map(str::to_owned), Decimal::ZERO),
@@ -530,20 +616,21 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
         &mut self,
         market_id: VenueMarketId,
     ) -> Result<ReconcileSnapshot, GatewayError> {
+        self.collect_available();
         let snap = self.backend.reconcile_open_orders(market_id).await?;
-        self.open_orders
-            .retain(|_, order| order.market_id != market_id);
-        for order in &snap.open_orders {
-            self.open_orders
-                .insert(order.client_id.clone(), order.clone());
-        }
-        self.fill_watermark_unix_ns = self.fill_watermark_unix_ns.max(snap.fill_watermark_unix_ns);
+        self.apply_snapshot(market_id, &snap)?;
         Ok(snap)
     }
 
     /// Gracefully shut down the wrapped [`DualExecutionTransport`].
-    pub async fn shutdown(mut self) {
-        if let Some(transport) = self.transport.take() {
+    pub async fn shutdown(self) {
+        let Self {
+            mut transport,
+            event_rx,
+            ..
+        } = self;
+        drop(event_rx);
+        if let Some(transport) = transport.take() {
             transport.shutdown().await;
         }
     }

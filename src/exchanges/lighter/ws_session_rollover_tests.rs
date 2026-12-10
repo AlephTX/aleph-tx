@@ -257,6 +257,7 @@ async fn w6_2_drain_events_and_submit_retain_late_post_outcome_evidence() {
         PriorityLane,
         ws_exec::{PostOutcome, WsExecEvent},
     };
+    use aleph_domain::{Clock, LatencyStage, LatencyTrace, SystemClock};
 
     let (exec_ws, exec_rx) = WsExecutionTransport::<LighterWsOp>::spawn(
         WsExecutionConfig::new("ws://127.0.0.1:9"),
@@ -293,6 +294,7 @@ async fn w6_2_drain_events_and_submit_retain_late_post_outcome_evidence() {
         .unwrap();
     exec_tx
         .send(WsExecEvent::PostOutcome {
+            reply_at: Some(std::time::Instant::now()),
             connection_epoch: 1,
             id: 8,
             client_id: Some("cid-unsolicited".to_owned()),
@@ -319,12 +321,15 @@ async fn w6_2_drain_events_and_submit_retain_late_post_outcome_evidence() {
 
     // LatePostOutcome arriving mid-submit must be buffered rather than dropped.
     let exec_tx_mid = exec_tx.clone();
+    let _ = SystemClock.now_monotonic_ns();
+    let written_at = std::time::Instant::now();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         // The preceding call timed out locally before the actor's ACK deadline.
         // Its normal outcome can arrive between this submit and its PostSent.
         exec_tx_mid
             .send(WsExecEvent::PostOutcome {
+                reply_at: Some(std::time::Instant::now()),
                 connection_epoch: 1,
                 id: 88,
                 client_id: Some("older".into()),
@@ -337,6 +342,7 @@ async fn w6_2_drain_events_and_submit_retain_late_post_outcome_evidence() {
             .unwrap();
         exec_tx_mid
             .send(WsExecEvent::PostSent {
+                written_at,
                 connection_epoch: 1,
                 id: 1,
                 client_id: Some("sendtx/1".into()),
@@ -361,6 +367,7 @@ async fn w6_2_drain_events_and_submit_retain_late_post_outcome_evidence() {
             .unwrap();
         exec_tx_mid
             .send(WsExecEvent::PostOutcome {
+                reply_at: Some(std::time::Instant::now()),
                 connection_epoch: 1,
                 id: 1,
                 client_id: Some("sendtx/1".into()),
@@ -375,10 +382,26 @@ async fn w6_2_drain_events_and_submit_retain_late_post_outcome_evidence() {
             .unwrap();
     });
 
+    let mut trace = LatencyTrace::new();
     let res = session
-        .submit_single_tx(3, 1, 14, "{\"nonce\":1}".to_owned(), false, None, 2_000)
+        .submit_single_tx_traced(
+            3,
+            1,
+            14,
+            "{\"nonce\":1}".to_owned(),
+            false,
+            None,
+            2_000,
+            Some(&mut trace),
+        )
         .await
         .unwrap();
+    // Both events were delivered together. Use their transport times for the duration.
+    assert!(
+        trace
+            .stage_delta_ns(LatencyStage::WireSent, LatencyStage::VenueAck)
+            .is_some_and(|elapsed| elapsed >= 10_000_000)
+    );
     assert_eq!(
         res,
         LighterWsTxOutcome::Confirmed {
@@ -549,4 +572,52 @@ async fn w6_3_exec_stream_lost_blocks_ready_and_entry_until_exec_reconnected() {
     let ro_drain = ro.drain_events(1_400);
     assert!(ro.is_ws_ready());
     assert!(!ro_drain.entry_blocked);
+
+    // M3 regression: closed exec_ws submit channel must fail Definitively (unconsumed)
+    // and mark exec_stream_healthy = false so NonceReuseWatchdog releases the nonce.
+    let (_closed_exec_tx, closed_exec_rx) = mpsc::channel(1);
+    let (_closed_priv_tx, closed_priv_rx) = mpsc::channel(1);
+    let (driver, _) = crate::transport::ws_exec::test_support::fake_driver();
+    driver
+        .fail_connects
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let mut cfg = WsExecutionConfig::new("ws://127.0.0.1:9");
+    cfg.auto_reconnect = false;
+    let (closed_ws, mut closed_events) =
+        WsExecutionTransport::spawn_with_driver(cfg, LighterWsCodec::new(), driver).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while closed_events.recv().await.is_some() {}
+    })
+    .await
+    .expect("the failed one-shot connection must close its event channel");
+    let mut s_closed = LighterWsSession::from_parts(
+        LighterDomain::CoreMainnet,
+        42,
+        110,
+        None,
+        closed_priv_rx,
+        Some(closed_ws),
+        closed_exec_rx,
+        RestWafCircuitBreaker::new(),
+    );
+    let mut trace = aleph_domain::LatencyTrace::new();
+    let closed_res = s_closed
+        .submit_single_tx_traced(
+            3,
+            1,
+            7,
+            "{\"nonce\":7}".to_owned(),
+            false,
+            None,
+            2_000,
+            Some(&mut trace),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        closed_res,
+        crate::exchanges::lighter::ws_session::LighterWsTxOutcome::DefinitiveRejectedUnconsumed { .. }
+    ));
+    assert!(!s_closed.exec_stream_healthy());
+    assert_eq!(trace.get(aleph_domain::LatencyStage::VenueAck), 0);
 }

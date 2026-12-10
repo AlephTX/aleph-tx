@@ -177,6 +177,24 @@ pub enum PostOutcome {
     },
 }
 
+impl PostOutcome {
+    /// Whether this outcome reflects an actual venue/gateway RPC response rather than
+    /// a local transmission failure, timeout/disconnect uncertainty, or 5xx error.
+    pub(crate) fn has_venue_ack(&self) -> bool {
+        matches!(
+            self,
+            Self::Confirmed200 { .. }
+                | Self::Accepted202 { .. }
+                | Self::RateLimited429 { .. }
+                | Self::OrderNotFound { .. }
+                | Self::Rejected {
+                    status: None | Some(400..=499),
+                    ..
+                }
+        )
+    }
+}
+
 /// Venue-specific serializer and classifier plugged into [`WsExecutionTransport`].
 pub trait WsPostCodec<Op: Send + 'static>: Send + Sync + 'static {
     fn encode_post(&self, id: u64, op: &Op) -> Result<String>;
@@ -219,7 +237,6 @@ pub const DEFAULT_LANE1_QUEUE_CAPACITY: usize = 1_024;
 
 /// Bound on a graceful close so an unresponsive peer cannot stall shutdown or reconnect.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
-
 /// Far-future placeholder deadline for disarmed timers.
 const FAR_FUTURE: Duration = Duration::from_secs(86_400 * 365);
 
@@ -324,6 +341,7 @@ pub enum WsExecEvent {
         trace: [u64; 7],
     },
     PostSent {
+        written_at: std::time::Instant,
         connection_epoch: u64,
         id: u64,
         client_id: Option<String>,
@@ -331,6 +349,7 @@ pub enum WsExecEvent {
         trace: [u64; 7],
     },
     PostOutcome {
+        reply_at: Option<std::time::Instant>,
         connection_epoch: u64,
         id: u64,
         client_id: Option<String>,
@@ -405,6 +424,7 @@ pub enum EvictOutcome {
 
 enum TransportCmd<Op> {
     Submit {
+        tag: Option<String>,
         op: Op,
         trace: [u64; 7],
     },
@@ -417,6 +437,7 @@ enum TransportCmd<Op> {
 }
 
 struct QueuedOp<Op> {
+    tag: Option<String>,
     op: Op,
     trace: [u64; 7],
 }
@@ -442,77 +463,7 @@ pub struct WsExecSubmitter<Op> {
     metrics: Arc<WsExecMetrics>,
 }
 
-impl<Op> Clone for WsExecSubmitter<Op> {
-    fn clone(&self) -> Self {
-        Self {
-            cmd_tx: self.cmd_tx.clone(),
-            metrics: Arc::clone(&self.metrics),
-        }
-    }
-}
-
-impl<Op: Send + 'static> WsExecSubmitter<Op> {
-    /// Enqueue an operation, waiting for command-channel capacity.
-    pub async fn submit(&self, op: Op, mut trace: [u64; 7]) -> Result<()> {
-        trace[LatencyTrace::STAGE_ENQUEUE] = now_unix_ns();
-        self.cmd_tx
-            .send(TransportCmd::Submit { op, trace })
-            .await
-            .map_err(|_| anyhow!("WS execution transport closed"))
-    }
-
-    pub fn try_submit(&self, op: Op, trace: [u64; 7]) -> Result<()> {
-        self.try_submit_or_return(op, trace)
-            .map_err(|_| anyhow!("WS execution transport command queue full/closed"))
-    }
-
-    /// Like [`Self::try_submit`] but hands the operation back when it was not accepted, so
-    /// callers can route it elsewhere without cloning.
-    pub fn try_submit_or_return(&self, op: Op, mut trace: [u64; 7]) -> std::result::Result<(), Op> {
-        trace[LatencyTrace::STAGE_ENQUEUE] = now_unix_ns();
-        self.cmd_tx
-            .try_send(TransportCmd::Submit { op, trace })
-            .map_err(|err| match err.into_inner() {
-                TransportCmd::Submit { op, .. } => op,
-                _ => unreachable!("try_send returns the command it was given"),
-            })
-    }
-
-    /// Ask the worker to drop any queued, never-written place for `client_id`.
-    ///
-    /// Commands are processed in order, so a place submitted before this call is either
-    /// still queued (evicted) or already written (`NotQueued`). Use before cancelling the
-    /// same client id over another channel.
-    pub async fn evict_unsent(&self, client_id: &str, timeout: Duration) -> EvictOutcome {
-        let (reply, rx) = oneshot::channel();
-        let cmd = TransportCmd::Evict {
-            client_id: client_id.to_owned(),
-            reply,
-        };
-        let res = tokio::time::timeout(timeout, async {
-            if self.cmd_tx.send(cmd).await.is_err() {
-                // Worker gone: nothing queued can ever be written.
-                return Some(false);
-            }
-            rx.await.ok()
-        })
-        .await;
-        match res {
-            Ok(Some(true)) => EvictOutcome::Evicted,
-            Ok(Some(false)) => EvictOutcome::NotQueued,
-            Ok(None) | Err(_) => EvictOutcome::NoReply,
-        }
-    }
-
-    pub fn metrics(&self) -> &WsExecMetrics {
-        &self.metrics
-    }
-
-    /// Shared handle to the metrics, for owners that outlive a borrow (dual router).
-    pub fn metrics_arc(&self) -> Arc<WsExecMetrics> {
-        Arc::clone(&self.metrics)
-    }
-}
+mod submitter;
 
 /// Handle to submit prioritized WS execution operations and inspect transport metrics.
 pub struct WsExecutionTransport<Op> {
@@ -770,9 +721,9 @@ impl<Op: Send + 'static> TransportState<Op> {
         }
     }
 
-    fn fail_unsent(&mut self, client_id: Option<String>, mut trace: [u64; 7], message: String) {
-        trace[LatencyTrace::STAGE_ACK] = now_unix_ns();
+    fn fail_unsent(&mut self, client_id: Option<String>, trace: [u64; 7], message: String) {
         self.emit(WsExecEvent::PostOutcome {
+            reply_at: None,
             connection_epoch: self.epoch,
             id: 0,
             client_id,
@@ -783,12 +734,12 @@ impl<Op: Send + 'static> TransportState<Op> {
 
     fn handle_cmd<C: WsPostCodec<Op>>(&mut self, codec: &C, cmd: TransportCmd<Op>) {
         match cmd {
-            TransportCmd::Submit { op, trace } => {
+            TransportCmd::Submit { op, trace, tag } => {
                 if self.reject_until_connected {
-                    let cid = codec.client_id_of(&op).map(str::to_owned);
+                    let cid = tag.or_else(|| codec.client_id_of(&op).map(str::to_owned));
                     self.fail_unsent(cid, trace, "unsent: WS execution disconnected".to_owned());
                 } else {
-                    self.enqueue_with_coalescing(codec, op, trace);
+                    self.enqueue_with_coalescing(codec, op, trace, tag);
                 }
             }
             TransportCmd::Evict { client_id, reply } => {
@@ -799,22 +750,33 @@ impl<Op: Send + 'static> TransportState<Op> {
         }
     }
 
-    fn enqueue_with_coalescing<C: WsPostCodec<Op>>(&mut self, codec: &C, op: Op, trace: [u64; 7]) {
+    fn enqueue_with_coalescing<C: WsPostCodec<Op>>(
+        &mut self,
+        codec: &C,
+        op: Op,
+        trace: [u64; 7],
+        tag: Option<String>,
+    ) {
         if let Some(cancel_cid) = codec.is_cancel_for(&op) {
             let pos = self
                 .lane1
                 .iter()
                 .position(|q| codec.is_place_for(&q.op, cancel_cid));
             if let Some(pos) = pos {
-                let _evicted = self.lane1.remove(pos);
+                let evicted = self.lane1.remove(pos).expect("position exists");
                 // Also drop any unsent modify for the same never-sent client_id if queued behind it.
-                self.lane1
-                    .retain(|q| codec.client_id_of(&q.op) != Some(cancel_cid));
+                self.remove_coalesced_followers(codec, cancel_cid);
                 self.metrics
                     .coalesced_locally
                     .fetch_add(1, Ordering::Relaxed);
                 self.sync_queue_metrics();
-                let client_id = cancel_cid.to_owned();
+                if let Some(place_tag) = evicted.tag {
+                    self.emit(WsExecEvent::CancelledLocally {
+                        client_id: place_tag,
+                        trace: evicted.trace,
+                    });
+                }
+                let client_id = tag.unwrap_or_else(|| cancel_cid.to_owned());
                 self.emit(WsExecEvent::CancelledLocally { client_id, trace });
                 return;
             }
@@ -830,7 +792,7 @@ impl<Op: Send + 'static> TransportState<Op> {
             self.metrics
                 .lane_queue_overflow
                 .fetch_add(1, Ordering::Relaxed);
-            let cid = codec.client_id_of(&op).map(str::to_owned);
+            let cid = tag.or_else(|| codec.client_id_of(&op).map(str::to_owned));
             let message = match lane {
                 PriorityLane::Lane0High => "unsent: Lane-0 queue full",
                 PriorityLane::Lane1Normal => "unsent: Lane-1 queue full",
@@ -838,7 +800,7 @@ impl<Op: Send + 'static> TransportState<Op> {
             self.fail_unsent(cid, trace, message.to_owned());
             return;
         }
-        queue.push_back(QueuedOp { op, trace });
+        queue.push_back(QueuedOp { op, trace, tag });
         self.sync_queue_metrics();
     }
 
@@ -863,17 +825,35 @@ impl<Op: Send + 'static> TransportState<Op> {
         let Some(item) = item else {
             return false;
         };
-        self.lane1
-            .retain(|q| codec.client_id_of(&q.op) != Some(client_id));
+        self.remove_coalesced_followers(codec, client_id);
         self.metrics
             .coalesced_locally
             .fetch_add(1, Ordering::Relaxed);
         self.sync_queue_metrics();
         self.emit(WsExecEvent::CancelledLocally {
-            client_id: client_id.to_owned(),
+            client_id: item.tag.unwrap_or_else(|| client_id.to_owned()),
             trace: item.trace,
         });
         true
+    }
+
+    fn remove_coalesced_followers<C: WsPostCodec<Op>>(&mut self, codec: &C, client_id: &str) {
+        let mut removed = Vec::new();
+        self.lane1.retain(|q| {
+            if codec.client_id_of(&q.op) != Some(client_id) {
+                return true;
+            }
+            if let Some(tag) = &q.tag {
+                removed.push(WsExecEvent::CancelledLocally {
+                    client_id: tag.clone(),
+                    trace: q.trace,
+                });
+            }
+            false
+        });
+        for event in removed {
+            self.emit(event);
+        }
     }
 
     /// Process every command already in the channel. Stops at `Shutdown`; anything behind it
@@ -935,16 +915,17 @@ impl<Op: Send + 'static> TransportState<Op> {
             }
             .expect("lane checked non-empty");
             item.trace[LatencyTrace::STAGE_DEQUEUE] = now_unix_ns();
-            let client_id = codec.client_id_of(&item.op).map(str::to_owned);
+            let client_id = item
+                .tag
+                .or_else(|| codec.client_id_of(&item.op).map(str::to_owned));
             let id = self.next_id;
             let encoded = match codec.encode_post(id, &item.op) {
                 Ok(json) => json,
                 Err(err) => {
-                    item.trace[LatencyTrace::STAGE_ACK] = now_unix_ns();
                     self.sync_queue_metrics();
-                    // Local failure, never written: report it as unsent so it can never be
-                    // read as a venue reject. The id is not consumed.
+                    // Encoding failed before write. Preserve the id for the next request.
                     self.emit(WsExecEvent::PostOutcome {
+                        reply_at: None,
                         connection_epoch: self.epoch,
                         id: 0,
                         client_id,
@@ -974,19 +955,19 @@ impl<Op: Send + 'static> TransportState<Op> {
             if let Err(err) = stream.send_text(encoded).await {
                 return Err(format!("socket write error: {err}"));
             }
-            let write_ns = now_unix_ns();
+            let written_at = std::time::Instant::now();
+            item.trace[LatencyTrace::STAGE_WRITE] = now_unix_ns();
             if let Some(entry) = self.in_flight.get_mut(&id) {
-                entry.trace[LatencyTrace::STAGE_WRITE] = write_ns;
+                entry.trace = item.trace;
             }
-            let mut sent_trace = item.trace;
-            sent_trace[LatencyTrace::STAGE_WRITE] = write_ns;
             self.metrics.frames_sent.fetch_add(1, Ordering::Relaxed);
             self.emit(WsExecEvent::PostSent {
+                written_at,
                 connection_epoch: self.epoch,
                 id,
                 client_id,
                 lane,
-                trace: sent_trace,
+                trace: item.trace,
             });
         }
     }
@@ -1025,9 +1006,8 @@ impl<Op: Send + 'static> TransportState<Op> {
     }
 
     fn emit_uncertain(&mut self, id: u64, entry: InFlightEntry, message: String) {
-        let mut trace = entry.trace;
-        trace[LatencyTrace::STAGE_ACK] = now_unix_ns();
         self.emit(WsExecEvent::PostOutcome {
+            reply_at: None,
             connection_epoch: self.epoch,
             id,
             client_id: entry.client_id,
@@ -1035,7 +1015,7 @@ impl<Op: Send + 'static> TransportState<Op> {
                 status: None,
                 message,
             },
-            trace,
+            trace: entry.trace,
         });
     }
 
@@ -1064,13 +1044,15 @@ impl<Op: Send + 'static> TransportState<Op> {
         self.fail_in_flight(&format!("socket disconnected before ACK: {reason}"));
         let unsent = format!("unsent before disconnect: {reason}");
         while let Some((_, item)) = self.pop_next() {
-            let client_id = codec.client_id_of(&item.op).map(str::to_owned);
+            let client_id = item
+                .tag
+                .or_else(|| codec.client_id_of(&item.op).map(str::to_owned));
             self.fail_unsent(client_id, item.trace, unsent.clone());
         }
         loop {
             match cmd_rx.try_recv() {
-                Ok(TransportCmd::Submit { op, trace }) => {
-                    let client_id = codec.client_id_of(&op).map(str::to_owned);
+                Ok(TransportCmd::Submit { op, trace, tag }) => {
+                    let client_id = tag.or_else(|| codec.client_id_of(&op).map(str::to_owned));
                     self.fail_unsent(client_id, trace, unsent.clone());
                 }
                 Ok(TransportCmd::Evict { reply, .. }) => {
@@ -1477,17 +1459,22 @@ where
     Op: Send + 'static,
     Codec: WsPostCodec<Op>,
 {
+    let received_at = std::time::Instant::now();
     match codec.classify_response(text) {
         WsRpcReply::NonRpcFrame => {}
         WsRpcReply::Outcome {
             id: Some(id),
             outcome,
         } => {
+            let has_ack = outcome.has_venue_ack();
             if let Some(entry) = state.in_flight.remove(&id) {
                 state.sync_queue_metrics();
                 let mut trace = entry.trace;
-                trace[LatencyTrace::STAGE_ACK] = now_unix_ns();
+                if has_ack {
+                    trace[LatencyTrace::STAGE_ACK] = now_unix_ns();
+                }
                 state.emit(WsExecEvent::PostOutcome {
+                    reply_at: has_ack.then_some(received_at),
                     connection_epoch: state.epoch,
                     id,
                     client_id: entry.client_id,
@@ -1500,7 +1487,9 @@ where
                 state.metrics.late_replies.fetch_add(1, Ordering::Relaxed);
                 state.sync_queue_metrics();
                 let mut trace = entry.trace;
-                trace[LatencyTrace::STAGE_ACK] = now_unix_ns();
+                if has_ack {
+                    trace[LatencyTrace::STAGE_ACK] = now_unix_ns();
+                }
                 state.emit(WsExecEvent::LatePostOutcome {
                     connection_epoch: state.epoch,
                     id,

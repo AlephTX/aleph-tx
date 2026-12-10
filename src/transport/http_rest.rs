@@ -85,6 +85,23 @@ pub enum RestOutcome {
     },
 }
 
+impl RestOutcome {
+    /// Responses recognized by the HTTP adapter. Local backend refusals (e.g. 501),
+    /// failed transmissions and ambiguous timeouts provide no RPC acknowledgement.
+    pub(crate) fn has_venue_ack(&self) -> bool {
+        matches!(
+            self,
+            Self::Confirmed200 { .. }
+                | Self::Accepted202 { .. }
+                | Self::RateLimited429 { .. }
+                | Self::Rejected {
+                    status: 400..=499,
+                    ..
+                }
+        )
+    }
+}
+
 /// Error fields extracted leniently from a venue error body.
 ///
 /// Parsed through [`serde_json::Value`] so escaped strings, numeric codes (`"code":429`),

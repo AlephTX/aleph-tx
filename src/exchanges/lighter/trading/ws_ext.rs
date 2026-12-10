@@ -400,9 +400,24 @@ impl LighterTrading {
     pub(crate) async fn place_order_ws_preferred<F>(
         &self,
         params: crate::exchange::OrderParams,
+        ws: Option<&mut LighterWsSession>,
+        now_ms: u64,
+        on_signed: F,
+    ) -> std::result::Result<crate::exchange::OrderResult, PlaceOrderPreSendError>
+    where
+        F: FnOnce(&SignedOrderIdentity) -> Result<()>,
+    {
+        self.place_order_ws_preferred_traced(params, ws, now_ms, on_signed, None)
+            .await
+    }
+
+    pub(crate) async fn place_order_ws_preferred_traced<F>(
+        &self,
+        params: crate::exchange::OrderParams,
         mut ws: Option<&mut LighterWsSession>,
         now_ms: u64,
         on_signed: F,
+        mut trace: Option<&mut aleph_domain::LatencyTrace>,
     ) -> std::result::Result<crate::exchange::OrderResult, PlaceOrderPreSendError>
     where
         F: FnOnce(&SignedOrderIdentity) -> Result<()>,
@@ -456,6 +471,10 @@ impl LighterTrading {
             .await
             .map_err(PlaceOrderPreSendError::PreSubmit)?;
 
+        if let Some(t) = trace.as_deref_mut() {
+            use aleph_domain::{Clock, SystemClock};
+            t.set_signed(SystemClock.now_monotonic_ns());
+        }
         if let Err(err) = self.ensure_can_place(&params, None) {
             lane.release_unconsumed_nonce(nonce);
             return Err(PlaceOrderPreSendError::PreSubmit(err));
@@ -481,7 +500,7 @@ impl LighterTrading {
         if ws_ready_for_send && let Some(ws_session) = ws.as_deref_mut() {
             *lane.nonce_init.lock().await = false;
             match ws_session
-                .submit_single_tx(
+                .submit_single_tx_traced(
                     lane.api_key_index,
                     nonce,
                     tx_type,
@@ -489,6 +508,7 @@ impl LighterTrading {
                     false,
                     Some(client_order_index),
                     now_ms,
+                    trace,
                 )
                 .await
             {
@@ -563,7 +583,14 @@ impl LighterTrading {
         }
 
         match lane
-            .send_tx_with_nonce(&self.client, &self.send_tx_url, nonce, tx_type, tx_info)
+            .send_tx_inner(
+                &self.client,
+                &self.send_tx_url,
+                Some(nonce),
+                tx_type,
+                tx_info,
+                trace,
+            )
             .await
         {
             Ok(_) => {

@@ -1,3 +1,4 @@
+pub(crate) mod account;
 pub mod error;
 pub mod ffi;
 pub mod private_ws;

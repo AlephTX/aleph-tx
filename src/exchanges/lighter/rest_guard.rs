@@ -143,24 +143,74 @@ pub async fn check_response_waf_and_json<T: serde::de::DeserializeOwned>(
     let status = resp.status();
     let has_waf_header = resp.headers().contains_key("x-amzn-waf-action");
     let body = resp.text().await.unwrap_or_default();
+    parse_waf_checked_json(status, has_waf_header, &body, url, waf_breaker, now_ms)
+}
+
+/// Decode a public JSON feed with the same WAF checks and a streaming body-size limit.
+pub(crate) async fn check_bounded_response_waf_and_json<T: serde::de::DeserializeOwned>(
+    mut resp: reqwest::Response,
+    url: &str,
+    max_bytes: usize,
+) -> Result<T> {
+    let status = resp.status();
+    let has_waf_header = resp.headers().contains_key("x-amzn-waf-action");
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        ensure!(
+            chunk.len() <= max_bytes.saturating_sub(bytes.len()),
+            "response exceeds {max_bytes} bytes"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    // No stateful breaker or timestamp is needed for a public data-only feed.
+    parse_waf_checked_json(
+        status,
+        has_waf_header,
+        std::str::from_utf8(&bytes)?,
+        url,
+        None,
+        0,
+    )
+}
+
+fn truncate_body_excerpt(body: &str, max_bytes: usize) -> String {
+    if body.len() <= max_bytes {
+        return body.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...(truncated {}B)", &body[..end], body.len())
+}
+
+fn parse_waf_checked_json<T: serde::de::DeserializeOwned>(
+    status: reqwest::StatusCode,
+    has_waf_header: bool,
+    body: &str,
+    url: &str,
+    waf_breaker: Option<&RestWafCircuitBreaker>,
+    now_ms: u64,
+) -> Result<T> {
     if !status.is_success() || has_waf_header {
         let waf_detected =
-            has_waf_header || RestWafCircuitBreaker::is_waf_or_405(Some(status.as_u16()), &body);
+            has_waf_header || RestWafCircuitBreaker::is_waf_or_405(Some(status.as_u16()), body);
         if let Some(breaker) = waf_breaker
             && waf_detected
         {
             breaker.trip(format!("HTTP {} at {url}", status.as_u16()), now_ms);
         }
+        let excerpt = truncate_body_excerpt(body, 256);
         if has_waf_header {
             bail!(
-                "awswaf challenge (x-amzn-waf-action) HTTP {} from {url}: {body}",
+                "awswaf challenge (x-amzn-waf-action) HTTP {} from {url}: {excerpt}",
                 status.as_u16()
             );
         }
-        bail!("HTTP {} from {url}: {body}", status.as_u16());
+        bail!("HTTP {} from {url}: {excerpt}", status.as_u16());
     }
-    serde_json::from_str::<T>(&body).map_err(|parse_err| {
-        let is_waf_body = RestWafCircuitBreaker::is_waf_or_405(None, &body);
+    serde_json::from_str::<T>(body).map_err(|parse_err| {
+        let is_waf_body = RestWafCircuitBreaker::is_waf_or_405(None, body);
         if let Some(breaker) = waf_breaker
             && is_waf_body
         {
@@ -308,5 +358,65 @@ mod tests {
             );
             assert!(outer_breaker.is_tripped());
         }
+    }
+
+    #[tokio::test]
+    async fn check_bounded_response_rejects_oversize_and_invalid_utf8_and_truncates_errors() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (oversize_url, _) = serve_once("200 OK", "", "0123456789abcdef").await;
+        let err = check_bounded_response_waf_and_json::<serde_json::Value>(
+            client.get(&oversize_url).send().await.unwrap(),
+            &oversize_url,
+            8,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds 8 bytes"), "{err:#}");
+
+        let (utf8_url, _) = serve_once_bytes("200 OK", "", &[0xff, 0xfe, 0x00]).await;
+        let err = check_bounded_response_waf_and_json::<serde_json::Value>(
+            client.get(&utf8_url).send().await.unwrap(),
+            &utf8_url,
+            64,
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.to_string().is_empty());
+
+        let long_err = "e".repeat(600);
+        let (err_url, _) = serve_once("502 Bad Gateway", "", &long_err).await;
+        let err = check_bounded_response_waf_and_json::<serde_json::Value>(
+            client.get(&err_url).send().await.unwrap(),
+            &err_url,
+            1024,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("truncated 600B"), "{err:#}");
+    }
+
+    async fn serve_once_bytes(
+        status_line: &'static str,
+        extra_headers: &'static str,
+        body: &'static [u8],
+    ) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            hits_bg.fetch_add(1, AtomicOrdering::Release);
+            let mut buf = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            let header = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, header.as_bytes()).await;
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, body).await;
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut socket).await;
+        });
+        (format!("http://{addr}/public"), hits)
     }
 }
