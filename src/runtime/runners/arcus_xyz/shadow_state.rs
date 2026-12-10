@@ -12,7 +12,7 @@ use crate::strategy::arcus_xyz_basis::{
     SequentialLeg2Decision, VenueOrderConstraints, plan_sequential_leg2,
 };
 use crate::strategy::oneleg::BasisVenue;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::HashMap;
@@ -98,14 +98,7 @@ impl ShadowRunnerState {
         cfg: ArcusXyzBasisConfig,
         constraints: VenueOrderConstraints,
     ) -> Result<Self> {
-        if let Some(ref cap_path) = cfg.hard_cap_file_path {
-            let cap = HardCapPolicy::load_readonly(cap_path)?;
-            ensure!(
-                cfg.canary_max_order_usd <= cap.max_order_usd
-                    && cfg.canary_max_total_notional_usd <= cap.max_total_notional_usd,
-                "shadow profile exceeds read-only 0444 hard cap"
-            );
-        }
+        HardCapPolicy::check_profile(&cfg)?;
         let mut engine = ArcusXyzBasisEngine::new(cfg.clone())?;
         engine.set_constraints(constraints);
         let _ = update_dynamic_equity_cap(

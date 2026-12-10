@@ -43,6 +43,7 @@ pub(crate) struct LiveStaticCtx<'a> {
     pub(crate) telemetry: Option<&'a TelemetrySink>,
     pub(crate) session_start_equity: f64,
     pub(crate) gateway: &'a LiveVenueGateway<SystemClock>,
+    pub(crate) pegs: tokio::sync::watch::Receiver<super::pegs::PegSnapshot>,
     pub(crate) clock: &'a SystemClock,
 }
 
@@ -69,19 +70,53 @@ pub(crate) struct LiveMutableState {
     pub(crate) process_started_mono_ns: u64,
 }
 
-pub(crate) fn record_gateway_latency(
+pub(crate) async fn observe_submission<T>(
     ctx: &LiveStaticCtx<'_>,
+    decision: MonotonicNs,
+    signed: MonotonicNs,
+    submit: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let result = submit.await;
+    ctx.gateway.record_stage_trace(&submission_latency(
+        decision,
+        signed,
+        ctx.clock.now_monotonic_ns(),
+        &result,
+    ));
+    result
+}
+
+pub(crate) fn submission_latency<T>(
     decision_mono: MonotonicNs,
     signed_mono: MonotonicNs,
-    ack_mono: MonotonicNs,
-) {
+    returned_mono: MonotonicNs,
+    result: &Result<T>,
+) -> LatencyTrace {
+    use crate::exchanges::{arcus::ExecutionError, hyperliquid::SubmissionError};
     let mut trace = LatencyTrace::new();
     trace.set_strategy_decision(decision_mono);
     trace.set_risk_admitted(decision_mono);
     trace.set_signed(signed_mono);
-    trace.set_wire_sent(signed_mono);
-    trace.set_venue_ack(ack_mono);
-    ctx.gateway.record_stage_trace(&trace);
+    let venue_replied = match result {
+        Ok(_) => true,
+        Err(err) => {
+            matches!(
+                err.downcast_ref::<ExecutionError>(),
+                Some(
+                    ExecutionError::Rejected { .. }
+                        | ExecutionError::RateLimited { .. }
+                        | ExecutionError::TransmissionFailed { .. }
+                )
+            ) || matches!(
+                err.downcast_ref::<SubmissionError>(),
+                Some(SubmissionError::Rejected(_))
+            )
+        }
+    };
+    if venue_replied {
+        trace.set_venue_ack(returned_mono);
+    }
+    trace
 }
 
 pub(crate) fn is_fatal_verify_error(hl_submit: &HlSubmitOutcome, msg: &str) -> bool {

@@ -76,7 +76,7 @@ impl LiveGatewayBackend for TestGatewayBackend {
     }
 }
 
-async fn spawn_mock_json(
+pub(in crate::runtime::runners::arcus_xyz) async fn spawn_mock_json(
     handler: impl Fn(&str, &str) -> (u16, &'static str, String) + Send + Sync + 'static,
 ) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -148,7 +148,7 @@ fn hl_state_json(coin: &str, pos: Decimal, time_ms: u64) -> String {
     .to_string()
 }
 
-fn setup_test_env(
+pub(in crate::runtime::runners::arcus_xyz) fn setup_test_env(
     arc_url: String,
     hl_url: String,
     root: &PathBuf,
@@ -245,6 +245,10 @@ fn setup_test_env(
         inv_xyz: Decimal::ZERO,
         hl_equity: d("1000"),
         arc_equity: d("1000"),
+        preflight_margins: [
+            crate::strategy::arcus_xyz_basis::arcus_margin_snapshot(1000.0, 0.0, None),
+            crate::strategy::arcus_xyz_basis::hl_margin_snapshot(1000.0, 0.0, None),
+        ],
     };
     let journal = BasisJournal::open_and_check_restart(cfg.journal_path.clone()).unwrap();
     journal
@@ -545,6 +549,7 @@ async fn w6_7_sequential_hl_first_aborts_and_flattens_leg1_and_reconciles() {
     );
     let clock = SystemClock;
     let ctx = LiveStaticCtx {
+        pegs: tokio::sync::watch::channel(Default::default()).1,
         handles: &handles,
         cfg: &cfg,
         journal: &journal,
@@ -632,6 +637,7 @@ async fn w6_6_sequential_arcus_first_abort_flatten_reconciles_without_pos_delta_
     );
     let clock = SystemClock;
     let ctx = LiveStaticCtx {
+        pegs: tokio::sync::watch::channel(Default::default()).1,
         handles: &handles,
         cfg: &cfg,
         journal: &journal,

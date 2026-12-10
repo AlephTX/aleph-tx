@@ -36,7 +36,7 @@ pub struct ShadowRunner {
 fn validate_shadow_execution(cfg: &EntropyLighterConfig) -> Result<()> {
     ensure!(
         !cfg.track02_extensions
-            .is_some_and(|extensions| extensions.leg1_passive_wait_ms > 0),
+            .is_some_and(|extensions| extensions.passive_leg1_enabled()),
         "passive Leg 1 requires basis-portfolio-replay; the shadow runner has no resting-order model"
     );
     Ok(())

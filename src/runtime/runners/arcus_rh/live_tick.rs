@@ -502,13 +502,15 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                 } else {
                     tctx.api.arcus_cancel_by_client_id(&ord.client_id).await
                 };
-                if !matches!(
+                // Rate-limit and not-found classifications can also come from local error text.
+                if matches!(
                     outcome,
-                    crate::strategy::arcus_rh_turnover::CancelRpcOutcome::Uncertain { .. }
+                    crate::strategy::arcus_rh_turnover::CancelRpcOutcome::Accepted202
+                        | crate::strategy::arcus_rh_turnover::CancelRpcOutcome::GatewayTerminal { .. }
                 ) {
                     trace.set_venue_ack(tctx.clock.now_monotonic_ns());
-                    rt.gateway.record_stage_trace(&trace);
                 }
+                rt.gateway.record_stage_trace(&trace);
                 handle_cancel_rpc_outcome(
                     order_seq,
                     outcome,

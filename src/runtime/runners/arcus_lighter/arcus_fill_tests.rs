@@ -1,0 +1,148 @@
+use super::{ArcusAccountEvidence, ArcusLegIntent, ArcusSide, ArcusSubmitOutcome};
+use crate::exchanges::arcus::{Fill, Order};
+use crate::strategy::sequential_basis::EntropyLighterConfig;
+use crate::telemetry_sink::basis::BasisTelemetry;
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+
+fn fill(trade: &str, order: &str, client: Option<&str>, size: &str, fee: &str) -> Fill {
+    serde_json::from_value(json!({
+        "tradeId":trade,"orderId":order,"clientId":client,"marketId":12,"side":"BUY",
+        "size":size,"price":"50.25","fee":fee,"role":"maker","createdAt":1700000000123456_u64
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn reconciled_primary_trades_reach_the_session_file_once_per_fill() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let cfg = EntropyLighterConfig {
+        hl_dex: "arcus".into(),
+        hl_coin: "TEST-USD".into(),
+        lighter_market_id: 37,
+        ..Default::default()
+    };
+    let sink = BasisTelemetry::open(&dir, &cfg, 12, Some(7), 8, 1000.0).unwrap();
+    let intent = ArcusLegIntent {
+        market_id: 12,
+        client_id: "local".into(),
+        side: ArcusSide::Buy,
+        qty: Decimal::ONE,
+        limit_price: Decimal::from(51),
+        sent_at_us: 1700000000000000,
+        prev_inv_arc: Decimal::ZERO,
+    };
+    // No receipt survived. The terminal order from scoped history links local client ID to venue ID.
+    let history: Vec<Order> = serde_json::from_value(json!([{
+        "orderId":"venue-1","clientId":"local","marketId":12,"side":"BUY","status":"FILLED","price":"51",
+        "originalSize":"1","remainingSize":"0","updatedAt":1700000000321000_u64
+    }])).unwrap();
+    let submit = ArcusSubmitOutcome::Ambiguous {
+        reason: "response lost".into(),
+    };
+    let mut fills = vec![
+        fill("a", "venue-1", None, "0.4", "-0.01"),
+        fill("b", "venue-1", Some("local"), "0.6", "0.02"),
+        fill("a", "venue-1", None, "0.4", "-0.01"),
+        fill("foreign", "sibling", Some("other"), "1", "9.99"),
+    ];
+    let verify = |sink: &BasisTelemetry, rows: &[Fill], position, quote_asset| {
+        ArcusAccountEvidence {
+            direct: None,
+            open: &[],
+            history: &history,
+            fills: rows,
+            position,
+        }
+        .verify_terminal(&intent, &submit, None, quote_asset, Some(sink))
+    };
+    assert!(
+        verify(&sink, &fills, Decimal::ZERO, "USD")
+            .unwrap()
+            .is_none()
+    );
+    // Conflicting fee evidence suppresses export without changing the trading verdict.
+    fills[2].fee = Decimal::from(20);
+    assert_eq!(
+        verify(&sink, &fills, Decimal::ONE, "USD")
+            .unwrap()
+            .unwrap()
+            .filled_qty,
+        Decimal::ONE
+    );
+    fills[2].fee = Decimal::new(-1, 2);
+    assert_eq!(
+        verify(&sink, &fills, Decimal::ONE, "USD")
+            .unwrap()
+            .unwrap()
+            .filled_qty,
+        Decimal::ONE
+    );
+    sink.stopped().await;
+
+    let path = std::fs::read_dir(&dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let sid = path.file_stem().unwrap().to_str().unwrap();
+    let raw = std::fs::read_to_string(&path).unwrap();
+    // Captured output supplies this synthetic session to ingestion parity checks.
+    print!("{raw}");
+    let rows: Vec<Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let kinds: Vec<_> = rows.iter().map(|r| r["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["session", "basis_fill", "basis_fill", "stopped"]);
+    assert_eq!(rows[0]["primary_market_id"], "12");
+    assert_eq!(rows[0]["hedge_market_id"], "37");
+    assert_eq!(rows[0]["primary_account_id"], "7");
+    for r in &rows[1..3] {
+        assert_eq!(r["session_id"], sid);
+        assert_eq!(r["leg"], "primary");
+        assert_eq!(r["venue"], "arcus");
+        assert_eq!(r["market_id"], "12");
+        assert_eq!(r["account_id"], "7");
+        assert_eq!(r["side"], "buy");
+        assert_eq!(r["order_id"], "venue-1");
+        assert_eq!(r["evidence_source"], "arcus_order_fills");
+        assert_eq!(r["price"], "50.25");
+        assert_eq!(r["exchange_ts_ms"], 1700000000123_u64);
+    }
+    assert_eq!(rows[1]["trade_id"], "a");
+    assert_eq!(rows[1]["size"], "0.4");
+    assert_eq!(rows[1]["fee_usd"], "-0.01");
+    assert_eq!(rows[1]["fee_source"], "reported");
+    assert_eq!(rows[2]["trade_id"], "b");
+    assert_eq!(rows[2]["size"], "0.6");
+    assert_eq!(rows[2]["fee_asset"], "USD");
+    // A quoted stablecoin fee is preserved in its original unit.
+    let stable_dir = dir.join("stablecoin");
+    let stable_sink = BasisTelemetry::open(&stable_dir, &cfg, 12, Some(7), 8, 1000.0).unwrap();
+    let stable = [fill("third", "venue-1", Some("local"), "1", "0.05")];
+    assert_eq!(
+        verify(&stable_sink, &stable, Decimal::ONE, "USDC")
+            .unwrap()
+            .unwrap()
+            .filled_qty,
+        Decimal::ONE
+    );
+
+    stable_sink.stopped().await;
+    let stable_file = std::fs::read_dir(stable_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let stable_raw = std::fs::read_to_string(stable_file).unwrap();
+    let stable_row: Value = serde_json::from_str(stable_raw.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(stable_row["quote_asset"], "USDC");
+    assert_eq!(stable_row["fee_asset"], "USDC");
+    assert_eq!(stable_row["fee_amount"], "0.05");
+    assert_eq!(stable_row["fee_source"], "unknown");
+    assert!(stable_row["fee_usd"].is_null());
+    std::fs::remove_dir_all(dir).unwrap();
+}

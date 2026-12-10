@@ -63,6 +63,7 @@ pub(crate) enum LegDispatchError {
 }
 
 pub(crate) struct LiveExecCtx<'a> {
+    pub(crate) telemetry: Option<crate::telemetry_sink::basis::BasisTelemetry>,
     pub(crate) handles: &'a ArcusLighterHandles,
     pub(crate) owned: OwnedPositions,
     pub(crate) lighter_trading: &'a LighterTrading,

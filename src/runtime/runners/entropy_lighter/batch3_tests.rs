@@ -295,10 +295,10 @@ async fn lighter_transport_stages_bracket_journal_and_verified_submit_reply() {
         assert!(
             0 < trace.get(LatencyStage::Signed) && trace.get(LatencyStage::Signed) <= journal_at
         );
-        assert!(journal_at <= trace.get(LatencyStage::WireSent));
+        assert_eq!(trace.get(LatencyStage::WireSent), 0);
         assert_eq!(result.is_ok(), status == 200);
         if status == 200 {
-            assert!(trace.get(LatencyStage::VenueAck) >= trace.get(LatencyStage::WireSent));
+            assert!(trace.get(LatencyStage::VenueAck) >= journal_at);
         } else {
             assert_eq!(trace.get(LatencyStage::VenueAck), 0);
         }

@@ -459,12 +459,8 @@ pub(crate) async fn fetch_live_refresh_snapshot(
     let inv_arc = parse_arcus_position(&arc_pos_vec, handles.arc_market.market_id);
     let arc_equity_usd = arc_acct.equity.to_string().parse::<f64>().unwrap_or(0.0);
     let arc_sequence_number = arc_acct.sequence_number;
-    let (lt_equity_usd, lt_equity_fresh) = if let Some(lt_acct) = lt_acct_opt
-        && let Some(entry) = lt_acct
-            .accounts
-            .into_iter()
-            .find(|a| a.index == handles.lighter_creds.account_index())
-    {
+    let (lt_equity_usd, lt_equity_fresh) = if let Some(lt_acct) = lt_acct_opt {
+        let entry = lt_acct.account(handles.lighter_creds.account_index())?;
         (parse_lighter_equity(&entry)?, true)
     } else {
         (fallback_lt_equity_usd, false)

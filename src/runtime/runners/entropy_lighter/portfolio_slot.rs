@@ -1,42 +1,8 @@
 use crate::order_budget::SharedPortfolioGrossLedger;
-use crate::runtime::live_gateway::{LiveGatewayBackend, LiveGatewayOp};
 use crate::strategy::sequential_basis::{EntropyLighterConfig, SequentialBasisEngine};
-use crate::transport::http_rest::RestOutcome;
-use aleph_domain::{Clock, SystemClock, VenueId, VenueMarketId};
-use aleph_exec::{GatewayError, ReconcileSnapshot};
 use anyhow::Result;
-use async_trait::async_trait;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
-
-pub(in crate::runtime::runners) struct NoopLiveGatewayBackend {
-    pub(in crate::runtime::runners) venue_id: VenueId,
-    pub(in crate::runtime::runners) clock: SystemClock,
-}
-
-#[async_trait]
-impl LiveGatewayBackend for NoopLiveGatewayBackend {
-    async fn execute_http_op(&self, _op: &LiveGatewayOp, _trace: [u64; 7]) -> RestOutcome {
-        RestOutcome::Rejected {
-            status: 501,
-            message: "direct leg executors handle REST dispatch".to_owned(),
-        }
-    }
-
-    async fn reconcile_open_orders(
-        &self,
-        market_id: VenueMarketId,
-    ) -> Result<ReconcileSnapshot, GatewayError> {
-        let now_ns = self.clock.now_unix_ns();
-        Ok(ReconcileSnapshot {
-            venue_id: self.venue_id,
-            market_id,
-            observed_unix_ns: now_ns,
-            open_orders: Vec::new(),
-            fill_watermark_unix_ns: now_ns,
-        })
-    }
-}
 
 pub(in crate::runtime::runners) fn portfolio_slot_id(cfg: &EntropyLighterConfig) -> String {
     format!("{}:{}", cfg.hl_coin, cfg.lighter_market_id)

@@ -1,10 +1,12 @@
-use super::venues::{ArcusAccountStatsResp, RhAccountsResp, ensure_rh_standard_account};
+use super::venues::{
+    ArcusAccountStatsResp, RhAccountsResp, ensure_rh_standard_account, parse_rh_equity,
+};
 use super::{
     arcus_network, build_http_client, lighter_hedge_base_url, read_env_map, rh_size_step,
     validate_lot_size_steps,
 };
 use crate::exchanges::arcus::{Account as ArcusAccount, ArcusInfo, HistoryWindow};
-use crate::exchanges::lighter::trading::LighterCredentials;
+use crate::exchanges::lighter::trading::{LighterCredentials, LighterTrading};
 use crate::execution::ExecutionJournal;
 use crate::runtime::app_harness::PreflightReport;
 pub use crate::runtime::runners::common_preflight::validate_l1_address_isolation;
@@ -20,6 +22,7 @@ use crate::venues::{
 use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::SigningKey;
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
@@ -196,6 +199,24 @@ pub(crate) fn parse_arcus_creds(
     Ok((account, SigningKey::from_bytes(&key_bytes), idx, addr))
 }
 
+fn validate_lighter_creds_domain(
+    cfg: &ArcusRhTurnoverConfig,
+    creds: &LighterCredentials,
+) -> Result<()> {
+    let expected_domain = super::lighter_ws::ArcusLighterWs::resolve_lighter_domain(
+        &cfg.network,
+        &cfg.lighter_domain,
+    )?;
+    let actual_domain = creds.domain()?;
+    ensure!(
+        actual_domain == expected_domain,
+        "Lighter credentials domain ({actual_domain:?}) does not match {}/{} ({expected_domain:?})",
+        cfg.network,
+        cfg.lighter_domain
+    );
+    Ok(())
+}
+
 pub(crate) fn validate_lighter_rh_env(
     cfg: &ArcusRhTurnoverConfig,
     env_map: &HashMap<String, String>,
@@ -224,7 +245,8 @@ pub(crate) fn validate_lighter_rh_env(
         .context("missing LIGHTER_ACCOUNT_INDEX")?
         .parse()?;
     ensure!(account_index > 0, "LIGHTER_ACCOUNT_INDEX must be > 0");
-    let _creds = LighterCredentials::from_env(|k| env_map.get(k).cloned())?;
+    let creds = LighterCredentials::from_env(|k| env_map.get(k).cloned())?;
+    validate_lighter_creds_domain(cfg, &creds)?;
     Ok((account_index, chain_id))
 }
 
@@ -249,6 +271,17 @@ pub(crate) fn validate_env_l1_isolation(
         })?;
     validate_l1_address_isolation(lighter_l1, &cfg.forbidden_shared_l1_addresses)?;
     Ok(())
+}
+
+fn verify_rh_flat(
+    account: &super::wire::RhAccountEntry,
+    market_id: i64,
+    symbol: &str,
+    open_orders: usize,
+) -> Result<Decimal> {
+    let position = account.market_position(market_id, symbol)?;
+    ensure_venue_flat_start("Lighter", symbol, open_orders, position, Decimal::new(1, 9))?;
+    Ok(position)
 }
 
 pub async fn run_canary_preflight(config_path: &Path, env_path: &Path) -> Result<()> {
@@ -345,37 +378,45 @@ pub async fn run_canary_preflight(config_path: &Path, env_path: &Path) -> Result
         "Lighter-RH /api/v1/account returned code {}",
         rh_acct_resp.code
     );
-    let rh_acct = rh_acct_resp
-        .accounts
-        .into_iter()
-        .find(|a| a.index == rh_account_idx)
-        .context("Lighter-RH account missing from /api/v1/account")?;
+    let rh_acct = rh_acct_resp.account(rh_account_idx)?;
     ensure_rh_standard_account(rh_acct.account_type, &cfg)?;
-    let rh_pos: f64 = rh_acct
-        .positions
-        .iter()
-        .find(|p| p.market_id == cfg.lighter_rh_market_id)
-        .map(|p| -> Result<f64> {
-            ensure!(
-                p.symbol == rh_market.symbol,
-                "Lighter-RH position symbol mismatch: {} != {}",
-                p.symbol,
-                rh_market.symbol
-            );
-            let sz: f64 = p.position.parse()?;
-            Ok(sz * f64::from(p.sign))
-        })
-        .transpose()?
-        .unwrap_or(0.0);
-    let rh_pos_dec = Decimal::try_from(rh_pos)
-        .with_context(|| format!("Lighter-RH invalid position value {rh_pos}"))?;
-    ensure_venue_flat_start(
-        "Lighter-RH",
-        &format!("market {} ({})", cfg.lighter_rh_market_id, rh_market.symbol),
-        0,
-        rh_pos_dec,
-        Decimal::new(1, 9),
+    let creds = LighterCredentials::from_env(|key| env_map.get(key).cloned())?;
+    validate_lighter_creds_domain(&cfg, &creds)?;
+    let lighter = LighterTrading::with_credentials_and_precision(
+        cfg.lighter_rh_market_id,
+        creds,
+        cfg.lighter_static_precision.clone(),
+        None,
+    )
+    .await?;
+    lighter.validate_symbol(&cfg.symbol)?;
+    lighter.validate_precision(cfg.tick_size, cfg.lot_size)?;
+    let order_count = lighter
+        .get_active_orders()
+        .await
+        .context("Lighter accountActiveOrders preflight failed")?
+        .len();
+    let rh_pos = verify_rh_flat(
+        &rh_acct,
+        cfg.lighter_rh_market_id,
+        &rh_market.symbol,
+        order_count,
     )?;
+    let arc_equity = arc_summary
+        .equity
+        .to_f64()
+        .context("invalid Arcus equity")?;
+    ensure!(
+        arc_equity.is_finite() && arc_equity > 0.0,
+        "non-positive Arcus equity"
+    );
+    crate::daily_loss::DailyLossGuard::check_startup(
+        &cfg.daily_loss_state_path,
+        cfg.daily_loss_limit_pct,
+        arc_equity + parse_rh_equity(&rh_acct)?,
+        crate::daily_loss::utc_day_now(),
+    )?;
+    report.push("daily_loss", true, "startup observation accepted");
     report.push("rh_flat", true, "standard & flat");
     tracing::info!("{}", report.summary_line());
 
@@ -424,9 +465,61 @@ pub async fn run_canary_preflight(config_path: &Path, env_path: &Path) -> Result
                 "collateral_usdg": rh_acct.collateral,
                 "available_balance_usdg": rh_acct.available_balance,
                 "transaction_time": rh_acct.transaction_time,
-                "position": rh_pos,
+                "position": rh_pos.to_f64(),
+                "open_orders": order_count,
             },
         }))?
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod flat_tests {
+    use super::*;
+
+    #[test]
+    fn flat_preflight_requires_both_order_and_position_evidence() {
+        let flat = json!({"index":7,"positions":[]});
+        let account = serde_json::from_value(flat).unwrap();
+        assert!(verify_rh_flat(&account, 4, "SYNTH", 0).is_ok());
+        assert!(verify_rh_flat(&account, 4, "SYNTH", 1).is_err());
+        assert!(
+            serde_json::from_value::<super::super::wire::RhAccountEntry>(json!({"index":7}))
+                .is_err()
+        );
+        for (symbol, sign, size) in [("SYNTH", -1, "0.2"), ("SYNTH", 0, "2"), ("OTHER", 1, "0")] {
+            let account = serde_json::from_value(json!({"index":7,"positions":[
+                {"market_id":4,"symbol":symbol,"sign":sign,"position":size}
+            ]}))
+            .unwrap();
+            assert!(verify_rh_flat(&account, 4, "SYNTH", 0).is_err());
+        }
+    }
+
+    #[test]
+    fn lighter_preflight_rejects_omitted_chain_or_mismatched_base_url() {
+        let mut cfg = load_config(Path::new("examples/arcus_rh_turnover_canary.toml")).unwrap();
+        cfg.network = "mainnet".to_owned();
+        cfg.lighter_domain = "robinhood".to_owned();
+        let mut env_map = HashMap::from([
+            ("LIGHTER_ACCOUNT_INDEX".to_owned(), "12345".to_owned()),
+            ("LIGHTER_API_KEY_INDEX".to_owned(), "4".to_owned()),
+            (
+                "LIGHTER_PRIVATE_KEY".to_owned(),
+                format!("0x{}", "11".repeat(40)),
+            ),
+        ]);
+        // Omitting LIGHTER_CHAIN_ID would fall back to 304 (CoreMainnet) inside LighterCredentials.
+        assert!(validate_lighter_rh_env(&cfg, &env_map).is_err());
+
+        // Matching chain id + URL passes, while pointing LIGHTER_BASE_URL at Core fails closed.
+        env_map.insert("LIGHTER_CHAIN_ID".to_owned(), "466324".to_owned());
+        assert!(validate_lighter_rh_env(&cfg, &env_map).is_ok());
+
+        env_map.insert(
+            "LIGHTER_BASE_URL".to_owned(),
+            "https://mainnet.zklighter.elliot.ai".to_owned(),
+        );
+        assert!(validate_lighter_rh_env(&cfg, &env_map).is_err());
+    }
 }

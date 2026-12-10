@@ -10,6 +10,7 @@ mod live_exec_seq_helpers;
 mod live_gates;
 mod live_reconcile;
 mod live_shutdown;
+mod pegs;
 mod preflight;
 mod risk;
 mod shadow;
@@ -53,6 +54,9 @@ pub enum Command {
     Check {
         config: PathBuf,
     },
+    ProbePegs {
+        config: PathBuf,
+    },
     ProbePublic {
         samples: usize,
         arcus_symbol: String,
@@ -79,7 +83,7 @@ pub enum Command {
 }
 
 pub fn parse_command(args: &[String]) -> Result<Command> {
-    let usage = "Usage: arcus_xyz_basis --check <config.toml> | --probe-public [--samples N] [--arcus-symbol S] [--hl-dex D] [--hl-coin C] | --shadow <config.toml> [--duration-secs N] [--env <file>] | --canary-preflight <config.toml> --env <file> | --canary <config.toml> --env <file> --confirm-live-canary | --manual-unlock <config.toml> --reason <text>";
+    let usage = "Usage: arcus_xyz_basis --check <config.toml> | --probe-pegs <config.toml> | --probe-public [--samples N] [--arcus-symbol S] [--hl-dex D] [--hl-coin C] | --shadow <config.toml> [--duration-secs N] [--env <file>] | --canary-preflight <config.toml> --env <file> | --canary <config.toml> --env <file> --confirm-live-canary | --manual-unlock <config.toml> --reason <text>";
     let Some(first) = args.first().map(String::as_str) else {
         bail!("{usage}");
     };
@@ -87,6 +91,12 @@ pub fn parse_command(args: &[String]) -> Result<Command> {
         "--check" => {
             ensure!(args.len() == 2, "{usage}");
             Ok(Command::Check {
+                config: PathBuf::from(&args[1]),
+            })
+        }
+        "--probe-pegs" => {
+            ensure!(args.len() == 2, "{usage}");
+            Ok(Command::ProbePegs {
                 config: PathBuf::from(&args[1]),
             })
         }
@@ -344,6 +354,25 @@ pub async fn run_cli(args: &[String]) -> Result<()> {
     let clock = SystemClock;
     match parse_command(args)? {
         Command::Check { config } => run_check(&config, &clock),
+        Command::ProbePegs { config } => {
+            let cfg = load_config(&config)?;
+            let snapshot = pegs::probe_once(
+                cfg.live_peg_sources_enabled,
+                cfg.tail_risk.max_future_skew_ms,
+                &clock,
+            )
+            .await?;
+            let now_ms = clock.now_unix_ms();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "live_peg_sources_enabled": cfg.live_peg_sources_enabled,
+                    "observed_ms": now_ms,
+                    "live_peg_coverage": snapshot.coverage(now_ms, &cfg.tail_risk),
+                }))?
+            );
+            Ok(())
+        }
         Command::ProbePublic {
             samples,
             arcus_symbol,

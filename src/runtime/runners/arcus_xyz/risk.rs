@@ -132,11 +132,24 @@ impl EquityBasis {
         append_path_suffix(&cfg.daily_loss_state_path, ".basis")
     }
 
+    #[cfg(test)]
     pub(crate) fn restore(
         cfg: &ArcusXyzBasisConfig,
         scopes: &[String; 2],
         hl: Decimal,
     ) -> Result<Self> {
+        let (state, is_new) = Self::read(cfg, scopes, hl)?;
+        if is_new {
+            state.persist(cfg)?;
+        }
+        Ok(state)
+    }
+
+    pub(crate) fn read(
+        cfg: &ArcusXyzBasisConfig,
+        scopes: &[String; 2],
+        hl: Decimal,
+    ) -> Result<(Self, bool)> {
         let scope = format!(
             "{}/{}/{}/{}/{}",
             scopes[0], scopes[1], cfg.arcus_symbol, cfg.hl_dex, cfg.hl_coin
@@ -155,7 +168,7 @@ impl EquityBasis {
                     cfg.daily_loss_state_path.try_exists()?,
                     "equity checkpoint missing its daily loss state"
                 );
-                Ok(state)
+                Ok((state, false))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 ensure!(
@@ -169,8 +182,7 @@ impl EquityBasis {
                     initial_hl_equity: hl,
                     arc: ArcusLegPnlTracker::new(Decimal::ZERO, None),
                 };
-                state.persist(cfg)?;
-                Ok(state)
+                Ok((state, true))
             }
             Err(e) => Err(e.into()),
         }
@@ -190,23 +202,7 @@ impl EquityBasis {
     }
 
     pub(crate) fn persist(&self, cfg: &ArcusXyzBasisConfig) -> Result<()> {
-        let path = Self::path(cfg);
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        fs::create_dir_all(parent)?;
-        let tmp = parent.join(format!(".basis-{}", uuid::Uuid::new_v4()));
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&tmp)?;
-        file.write_all(&serde_json::to_vec(self)?)?;
-        file.sync_all()?;
-        fs::rename(tmp, &path)?;
-        File::open(parent)?.sync_all()?;
-        Ok(())
+        crate::checkpoint::write_private_checkpoint(&Self::path(cfg), &serde_json::to_vec(self)?)
     }
 }
 
@@ -221,6 +217,34 @@ pub(crate) struct HardCapPolicy {
 }
 
 impl HardCapPolicy {
+    pub(crate) fn check_profile(cfg: &ArcusXyzBasisConfig) -> Result<()> {
+        let Some(path) = &cfg.hard_cap_file_path else {
+            return Ok(());
+        };
+        let cap = Self::load_readonly(path)?;
+        for (name, requested, limit) in [
+            ("order", cfg.canary_max_order_usd, cap.max_order_usd),
+            ("position", cfg.max_notional_usd, cap.max_position_usd),
+            (
+                "total",
+                cfg.canary_max_total_notional_usd,
+                cap.max_total_notional_usd,
+            ),
+            (
+                "daily_loss",
+                cfg.daily_loss_limit_pct,
+                cap.max_daily_loss_pct,
+            ),
+            ("equity_weight", cfg.equity_weight, cap.equity_weight),
+        ] {
+            ensure!(
+                requested <= limit,
+                "hard_cap_policy_exceeded: {name}={requested}/{limit}"
+            );
+        }
+        Ok(())
+    }
+
     /// Load and validate a hard-cap JSON/TOML policy file, refusing any file that is not
     /// strictly read-only (`mode & 0o222 == 0`, e.g., `chmod 0444`).
     pub(crate) fn load_readonly(path: &Path) -> Result<Self> {
@@ -310,6 +334,34 @@ pub(crate) fn update_dynamic_equity_cap(
     cap
 }
 
+pub(crate) fn open_live_daily_loss(
+    cfg: &ArcusXyzBasisConfig,
+    halt_gate: &mut PersistentHaltGate,
+    session_eq: f64,
+    today: i32,
+    now_ms: i64,
+) -> Result<DailyLossGuard> {
+    halt_gate.can_resume(now_ms).map_err(anyhow::Error::msg)?;
+    if let Err(err) = HardCapPolicy::check_profile(cfg) {
+        halt_gate.record_sticky_breach(now_ms, format!("hard_cap_check_failed: {err:#}"))?;
+        return Err(err);
+    }
+    let guard = DailyLossGuard::open(
+        Some(cfg.daily_loss_state_path.clone()),
+        cfg.daily_loss_limit_pct,
+        session_eq,
+        today,
+    );
+    if let Err(err) = &guard
+        && err.is::<crate::daily_loss::DailyLossBreach>()
+    {
+        halt_gate.record_sticky_breach(now_ms, format!("daily_loss_breached: {err:#}"))?;
+    }
+    let mut guard = guard?;
+    enforce_rts6_startup_gates(cfg, &mut guard, halt_gate, session_eq, today, now_ms)?;
+    Ok(guard)
+}
+
 pub(crate) fn enforce_rts6_startup_gates(
     cfg: &ArcusXyzBasisConfig,
     daily_loss: &mut DailyLossGuard,
@@ -321,36 +373,12 @@ pub(crate) fn enforce_rts6_startup_gates(
     if let Err(reason) = halt_gate.can_resume(now_ms) {
         bail!("refusing startup while persistent halt is active: {reason}");
     }
-    if let Some(ref cap_path) = cfg.hard_cap_file_path {
-        let cap = match HardCapPolicy::load_readonly(cap_path) {
-            Ok(cap) => cap,
-            Err(err) => {
-                let _ = halt_gate.record_sticky_breach(
-                    now_ms,
-                    format!("hard_cap_readonly_check_failed: {err:#}"),
-                );
-                return Err(err);
-            }
-        };
-        if cfg.canary_max_order_usd > cap.max_order_usd
-            || cfg.canary_max_total_notional_usd > cap.max_total_notional_usd
-            || cfg.daily_loss_limit_pct > cap.max_daily_loss_pct
-        {
-            let reason = format!(
-                "hard_cap_policy_exceeded: order={}/{} total={}/{} loss_pct={}/{}",
-                cfg.canary_max_order_usd,
-                cap.max_order_usd,
-                cfg.canary_max_total_notional_usd,
-                cap.max_total_notional_usd,
-                cfg.daily_loss_limit_pct,
-                cap.max_daily_loss_pct
-            );
-            halt_gate.record_sticky_breach(now_ms, reason.clone())?;
-            bail!("{reason}");
-        }
+    if let Err(err) = HardCapPolicy::check_profile(cfg) {
+        halt_gate.record_sticky_breach(now_ms, format!("hard_cap_check_failed: {err:#}"))?;
+        return Err(err);
     }
     if let Err(err) = daily_loss.check(session_eq, today) {
-        let _ = halt_gate.record_sticky_breach(now_ms, format!("daily_loss_breached: {err:#}"));
+        halt_gate.record_sticky_breach(now_ms, format!("daily_loss_breached: {err:#}"))?;
         return Err(err);
     }
     Ok(())
@@ -391,7 +419,7 @@ impl PersistentHaltGate {
         let mut sticky_reason = None;
         let mut sticky_halted_at_ms = None;
         if let Some(ref path) = state_path
-            && path.exists()
+            && path.try_exists()?
         {
             let raw = fs::read_to_string(path)
                 .with_context(|| format!("failed reading halt state {}", path.display()))?;
@@ -443,9 +471,6 @@ impl PersistentHaltGate {
                 self.sticky_reason = Some(reason.clone());
                 self.sticky_halted_at_ms = Some(now_ms);
                 if let Some(ref path) = self.state_path {
-                    if let Some(parent) = path.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
                     let rec = StickyHaltRecord {
                         halted_at_ms: now_ms,
                         reason,
@@ -453,7 +478,10 @@ impl PersistentHaltGate {
                         unlocked_at_ms: None,
                         unlock_reason: None,
                     };
-                    fs::write(path, serde_json::to_string_pretty(&rec)?)?;
+                    crate::checkpoint::write_private_checkpoint(
+                        path,
+                        &serde_json::to_vec_pretty(&rec)?,
+                    )?;
                 }
                 Ok(())
             }
@@ -481,22 +509,22 @@ impl PersistentHaltGate {
 
     /// Explicit operator unlock (never called automatically by runtime).
     pub(crate) fn manual_unlock(&mut self, now_ms: i64, operator_reason: &str) -> Result<()> {
-        let Some(prior_reason) = self.sticky_reason.take() else {
+        let Some(prior_reason) = self.sticky_reason.as_ref() else {
             return Ok(());
         };
-        let prior_halted_at_ms = self.sticky_halted_at_ms.take();
-        if let Some(ref path) = self.state_path
-            && path.exists()
-        {
+        if let Some(ref path) = self.state_path {
+            ensure!(path.try_exists()?, "sticky halt checkpoint is missing");
             let rec = StickyHaltRecord {
-                halted_at_ms: prior_halted_at_ms.unwrap_or(0),
-                reason: prior_reason,
+                halted_at_ms: self.sticky_halted_at_ms.unwrap_or(0),
+                reason: prior_reason.clone(),
                 unlocked: true,
                 unlocked_at_ms: Some(now_ms),
                 unlock_reason: Some(operator_reason.to_string()),
             };
-            fs::write(path, serde_json::to_string_pretty(&rec)?)?;
+            crate::checkpoint::write_private_checkpoint(path, &serde_json::to_vec_pretty(&rec)?)?;
         }
+        self.sticky_reason = None;
+        self.sticky_halted_at_ms = None;
         Ok(())
     }
 

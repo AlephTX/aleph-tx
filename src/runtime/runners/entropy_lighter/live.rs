@@ -6,7 +6,7 @@ use super::live_exec::{
     sync_portfolio_ledger,
 };
 use super::passive_entry::PassiveEntryMonitor;
-use super::portfolio_slot::{NoopLiveGatewayBackend, open_verified_portfolio_ledger};
+use super::portfolio_slot::open_verified_portfolio_ledger;
 use super::preflight::run_preflight_checks;
 use super::shutdown::{LiveLoopExit, finalize_live_shutdown};
 use super::telemetry::{PostFillMarkoutTracker, emit_canary_heartbeat, markout_telemetry_path};
@@ -22,7 +22,7 @@ use crate::runtime::app_harness::{
     ProcessLockGuard, ShutdownLatch, lock_current_memory, pin_current_thread_core,
 };
 use crate::runtime::live_dispatch::default_live_exposure_ledger;
-use crate::runtime::live_gateway::LiveVenueGateway;
+use crate::runtime::live_gateway::{DirectLegGatewayBackend, LiveVenueGateway};
 use crate::strategy::basis_core::{BasisMarketContext, NormalizedLegBook};
 use crate::strategy::sequential_basis::{
     EntropyLighterConfig, SequentialAction, SequentialBasisEngine, SequentialBooksInput,
@@ -142,14 +142,8 @@ pub async fn run_canary_live(
     let portfolio_ledger =
         open_verified_portfolio_ledger(&cfg, handles.flat_start_verified, clock.now_unix_ms())?;
 
-    let gateway = LiveVenueGateway::http_only(
-        VenueId::ENTROPY,
-        *clock,
-        Arc::new(NoopLiveGatewayBackend {
-            venue_id: VenueId::ENTROPY,
-            clock: *clock,
-        }),
-    )?;
+    let gateway =
+        LiveVenueGateway::http_only(VenueId::ENTROPY, *clock, Arc::new(DirectLegGatewayBackend))?;
 
     let mut shm_feed = ShmBookFeed::open_required(&cfg)?;
     let started_mono_ns = clock.now_monotonic_ns().0;
@@ -220,6 +214,13 @@ pub async fn run_canary_live(
 
     let mut consecutive_refresh_errors: u32 = 0;
     let mut refresh_entry_ok = true;
+    let mut telemetry = crate::telemetry_sink::basis::BasisTelemetry::from_env(
+        &cfg,
+        handles.hl_market.asset_id,
+        None,
+        handles.lighter_creds.account_index(),
+        start_eq,
+    );
     let loop_res: Result<LiveLoopExit> = async {
         loop {
             if latch.is_triggered() {
@@ -317,7 +318,8 @@ pub async fn run_canary_live(
                                 );
                             }
                         }
-                        super::live_risk::evaluate_periodic_risk(
+                        let observed_ms = (refresh_entry_ok && telemetry.is_some()).then(|| clock.now_unix_ms());
+                        let risk = super::live_risk::evaluate_periodic_risk(
                             exec_ctx.handles,
                             exec_ctx.lighter_trading,
                             &cfg,
@@ -329,7 +331,12 @@ pub async fn run_canary_live(
                             cached_hl_market.oracle_price.to_f64().unwrap_or(0.0),
                             &mut risk_state,
                         )
-                        .await?;
+                        .await;
+                        if let (Some(sink), Some(observed)) = (&mut telemetry, observed_ms) {
+                            sink.observe(observed, inv_e, inv_l, snap.hl_equity_usd,
+                                snap.lt_equity_fresh.then_some(snap.lt_equity_usd), &daily_loss);
+                        }
+                        risk?;
                     }
                     Err(err) => {
                         consecutive_refresh_errors += 1;
@@ -758,5 +765,8 @@ pub async fn run_canary_live(
     )
     .await;
     gateway.shutdown().await;
+    if let Some(sink) = telemetry {
+        sink.stopped().await;
+    }
     final_res
 }

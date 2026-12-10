@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(crate) mod basis;
+
 /// Environment variable that enables telemetry export.
 pub const TELEMETRY_DIR_ENV: &str = "ALEPH_TELEMETRY_DIR";
 const CHANNEL_CAPACITY: usize = 8192;
@@ -162,6 +164,8 @@ enum Record {
     Order(OrderEventRecord),
     HedgeFill(HedgeFillRecord),
     Snapshot(StrategySnapshot),
+    BasisSnapshot(basis::BasisSnapshot),
+    BasisFill(basis::fills::BasisFill),
     Stopped(Sender<std::io::Result<()>>),
 }
 
@@ -193,8 +197,16 @@ pub struct TelemetrySink {
 impl TelemetrySink {
     /// Open `<dir>/<session_id>.jsonl` (mode 0640) and start the writer thread.
     pub fn open(dir: &Path, session: &SessionInfo) -> std::io::Result<Self> {
+        Self::open_record(dir, &session.session_id, session)
+    }
+
+    fn open_record(
+        dir: &Path,
+        session_id: &str,
+        session: &impl Serialize,
+    ) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
-        let path = dir.join(format!("{}.jsonl", session.session_id));
+        let path = dir.join(format!("{session_id}.jsonl"));
         let file = OpenOptions::new()
             .create_new(true)
             .append(true)
@@ -214,8 +226,12 @@ impl TelemetrySink {
 
     /// Open from `ALEPH_TELEMETRY_DIR`; returns `None` when unset or on error.
     pub fn from_env(session: &SessionInfo) -> Option<Self> {
+        Self::from_env_record(&session.session_id, session)
+    }
+
+    fn from_env_record(session_id: &str, session: &impl Serialize) -> Option<Self> {
         let dir = std::env::var_os(TELEMETRY_DIR_ENV)?;
-        match Self::open(Path::new(&dir), session) {
+        match Self::open_record(Path::new(&dir), session_id, session) {
             Ok(sink) => Some(sink),
             Err(error) => {
                 tracing::warn!(%error, "Telemetry export disabled");
@@ -302,6 +318,16 @@ fn writer_loop(
             Record::Snapshot(snapshot) => write_line(
                 &mut out,
                 "snapshot",
+                Some(dropped.load(Ordering::Relaxed)),
+                snapshot,
+            )
+            .and_then(|()| out.flush()),
+            Record::BasisFill(fill) => {
+                write_line(&mut out, "basis_fill", None, fill).and_then(|()| out.flush())
+            }
+            Record::BasisSnapshot(snapshot) => write_line(
+                &mut out,
+                "basis_snapshot",
                 Some(dropped.load(Ordering::Relaxed)),
                 snapshot,
             )

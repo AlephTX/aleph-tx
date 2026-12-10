@@ -103,7 +103,7 @@ pub fn run_check(config_path: &Path) -> Result<()> {
 }
 
 pub fn validate_canary_live(cfg: &EntropyLighterConfig) -> Result<()> {
-    crate::runtime::runners::entropy_lighter::validate_canary_live(cfg)?;
+    crate::runtime::runners::entropy_lighter::validate_shared_canary_config(cfg)?;
     ensure!(
         !cfg.require_reference_oracle_for_entry,
         "arcus_lighter_basis has no HL reference oracle; set require_reference_oracle_for_entry = false"
@@ -250,16 +250,7 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
         ),
     )?;
 
-    let lt_entry = lt_acct_resp
-        .accounts
-        .into_iter()
-        .find(|a| a.index == lighter_creds.account_index())
-        .with_context(|| {
-            format!(
-                "Lighter Core account {} not found",
-                lighter_creds.account_index()
-            )
-        })?;
+    let lt_entry = lt_acct_resp.account(lighter_creds.account_index())?;
     let lighter_account_type = lt_entry.account_type;
     ensure!(
         matches!(lighter_account_type, None | Some(0)),
@@ -407,8 +398,14 @@ pub async fn run_canary_preflight<C: Clock>(
     clock: &C,
 ) -> Result<()> {
     let cfg = load_config(config_path)?;
-    let (_, report) =
+    let (handles, report) =
         run_preflight_checks(&cfg, env_path, PreflightMode::CanaryPreflight, clock).await?;
+    crate::daily_loss::DailyLossGuard::check_startup(
+        &cfg.daily_loss_state_path,
+        cfg.daily_loss_limit_pct,
+        handles.arc_equity_usd + handles.lighter_equity_usd,
+        crate::daily_loss::utc_day_from_ms(clock.now_unix_ms()),
+    )?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }

@@ -338,6 +338,35 @@ async fn entropy_and_lighter_wire_requests_match_journal_intents_after_precision
         clock: &sys_clock,
     };
 
+    // Shared account safety applies before journal reservation or either venue call.
+    for leg in [SequentialLeg::Entropy, SequentialLeg::Lighter] {
+        for (time_in_force, reason) in [
+            (OmsTimeInForce::Alo, "DmsInvalid"),
+            (OmsTimeInForce::Fok, "unsupported Entropy"),
+            (OmsTimeInForce::Gtt, "unsupported Entropy"),
+        ] {
+            let blocked = execute_live_leg(
+                &mut ctx,
+                &LiveLegOrder {
+                    leg,
+                    client_id: "0x00000000000000000000000000000001",
+                    is_buy: true,
+                    qty: d("1.0"),
+                    limit_price: d("100.0"),
+                    reduce_only: false,
+                    intent_kind: ExecutionIntentKind::RiskIncreasingEntry,
+                    time_in_force,
+                    now_ms: 9_999,
+                    daily_loss_breached: false,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(blocked.to_string().contains(reason), "{blocked:#}");
+        }
+    }
+    assert!(ctx.active_reservations.is_empty());
+    assert!(hl_seen.lock().unwrap().is_empty());
     // Case 1: Entropy HL buy at 1234.56 (5 sig figs -> 1234.5) and qty 1.239 (sz_decimals=2 -> 1.23).
     let hl_buy_cid = "0x00000000000000000000000000000101";
     execute_live_leg(
@@ -358,7 +387,7 @@ async fn entropy_and_lighter_wire_requests_match_journal_intents_after_precision
     .await
     .unwrap();
 
-    // Case 2: Entropy HL sell at 1234.51 (5 sig figs ceil -> 1234.6) and reduce_only=true.
+    // Case 2: Entropy HL sell at 1234.51 (5 sig figs ceil -> 1234.6) and reduce_only=true. A protective ALO exit is admissible.
     let hl_sell_cid = "0x00000000000000000000000000000102";
     execute_live_leg(
         &mut ctx,
@@ -370,9 +399,9 @@ async fn entropy_and_lighter_wire_requests_match_journal_intents_after_precision
             limit_price: d("1234.51"),
             reduce_only: true,
             intent_kind: ExecutionIntentKind::ReduceOnlyExit,
-            time_in_force: OmsTimeInForce::Ioc,
+            time_in_force: OmsTimeInForce::Alo,
             now_ms: 10_010,
-            daily_loss_breached: false,
+            daily_loss_breached: true,
         },
     )
     .await
@@ -422,7 +451,7 @@ async fn entropy_and_lighter_wire_requests_match_journal_intents_after_precision
             .latency_histogram()
             .snapshot(aleph_domain::PipelineLatencyStage::WireToAck)
             .count,
-        4,
+        0, // reqwest has no socket-write timestamp for either venue.
     );
     hl_srv.abort();
     lt_srv.abort();
@@ -436,6 +465,8 @@ async fn entropy_and_lighter_wire_requests_match_journal_intents_after_precision
     assert_eq!(hl_buy_wire["p"].as_str(), Some("1234.5"));
     assert_eq!(hl_buy_wire["s"].as_str(), Some("1.23"));
     assert_eq!(hl_buy_wire["r"].as_bool(), Some(false));
+    assert_eq!(hl_buy_wire["t"]["limit"]["tif"], "Ioc");
+    assert_eq!(hl_sell_wire["t"]["limit"]["tif"], "Alo");
     assert_eq!(hl_sell_wire["p"].as_str(), Some("1234.6"));
     assert_eq!(hl_sell_wire["s"].as_str(), Some("1.23"));
     assert_eq!(hl_sell_wire["r"].as_bool(), Some(true));
@@ -447,6 +478,7 @@ async fn entropy_and_lighter_wire_requests_match_journal_intents_after_precision
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
+    assert!(!raw.contains("0x00000000000000000000000000000001"));
     for (cid, exp_px, exp_qty) in [
         (hl_buy_cid, d("1234.5"), d("1.23")),
         (hl_sell_cid, d("1234.6"), d("1.23")),

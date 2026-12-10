@@ -2,7 +2,7 @@ mod cli;
 mod gates;
 mod gates_wave2;
 mod risk;
-mod seq;
+pub(super) mod seq;
 mod shadow;
 
 use crate::strategy::arcus_xyz_basis::ArcusXyzBasisConfig;

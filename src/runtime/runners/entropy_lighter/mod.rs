@@ -62,6 +62,7 @@ use std::time::Duration;
 pub use flatten_cli::run_flatten_once;
 pub use latency_probe::{HlLatencyProbeArgs, run_hl_latency_probe};
 pub use live::run_canary_live;
+pub(in crate::runtime::runners) use preflight::validate_shared_canary_config;
 pub use preflight::{
     QuietDefectsPreflight, build_check_json, evaluate_quiet_defects_preflight,
     run_canary_preflight, run_check, validate_canary_live,

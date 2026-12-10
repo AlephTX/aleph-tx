@@ -1,4 +1,4 @@
-use super::live_exec::{LiveExecCtx, LiveLegOrder};
+use super::live_exec::LiveExecCtx;
 use super::reconcile::verify_hl_resting_cancel_terminal_with_watermark;
 use super::venues::{LiveHandles, fetch_live_books};
 use super::{ShmBookFeed, check_kill_switch};
@@ -6,7 +6,6 @@ use crate::live_hedge::IocIdentity;
 use crate::runtime::app_harness::ShutdownLatch;
 use crate::strategy::track02_allocator::passive_leg1_net_edge_bps;
 use aleph_domain::{Clock, SystemClock};
-use aleph_exec::{ExecutionIntentKind, OmsTimeInForce};
 use anyhow::Result;
 use rust_decimal::Decimal;
 use std::future::{Future, pending};
@@ -16,23 +15,6 @@ use std::time::Duration;
 pub(crate) struct PassiveEntryMonitor<'a> {
     pub(crate) shm_feed: &'a mut Option<ShmBookFeed>,
     pub(crate) latch: &'a ShutdownLatch,
-}
-
-pub(crate) fn passive_wait_budget_for_order(
-    ctx: &LiveExecCtx<'_>,
-    order: &LiveLegOrder<'_>,
-) -> Option<Duration> {
-    (order.time_in_force == OmsTimeInForce::Alo).then(|| {
-        let is_entry = order.intent_kind == ExecutionIntentKind::RiskIncreasingEntry;
-        let wait_ms = ctx.handles.cfg.track02_extensions.map_or(0, |ext| {
-            if is_entry && ext.leg1_passive_wait_ms > 0 {
-                ext.leg1_passive_wait_ms
-            } else {
-                ext.hybrid_max_passive_wait_ms
-            }
-        });
-        Duration::from_millis(wait_ms)
-    })
 }
 
 // A cancel trigger only ends the passive wait. The caller still sends the
@@ -60,6 +42,7 @@ async fn wait_until_cancel_or_terminal(
 pub(crate) async fn wait_for_resting_leg(
     ctx: &LiveExecCtx<'_>,
     identity: &IocIdentity<'_>,
+    is_entry: bool,
     resting_oid: u64,
     before_pos: Decimal,
     budget: Duration,
@@ -74,7 +57,7 @@ pub(crate) async fn wait_for_resting_leg(
         wait_until_cancel_or_terminal(
             budget,
             wait_for_shutdown(monitor.latch, handles.cfg.kill_switch_path.as_deref()),
-            wait_for_hedge_edge(monitor.shm_feed, handles, ctx.clock, identity),
+            wait_for_hedge_edge(monitor.shm_feed, handles, ctx.clock, identity, is_entry),
             terminal,
         )
         .await?
@@ -111,15 +94,12 @@ async fn wait_for_hedge_edge(
     handles: &LiveHandles,
     clock: &SystemClock,
     identity: &IocIdentity<'_>,
+    is_entry: bool,
 ) -> &'static str {
     let cfg = &handles.cfg;
-    let Some(floor) = cfg
-        .track02_extensions
-        .and_then(|ext| ext.leg1_passive_cancel_edge_floor_bps)
-    else {
+    let Some((threshold_bp, fees)) = cfg.passive_leg1_cancel_threshold_and_fees(is_entry) else {
         return pending().await;
     };
-    let fees = cfg.passive_leg1_roundtrip_fee_bps();
     let book_config = cfg.to_basis_core_config();
     loop {
         let (primary, hedge) = if let Some(shm) = feed.as_mut() {
@@ -141,7 +121,7 @@ async fn wait_for_hedge_edge(
             return "stale_passive_entry_books";
         }
         match passive_leg1_net_edge_bps(identity.is_buy, identity.limit_price, &hedge, fees) {
-            Some(edge) if edge < floor => return "passive_entry_net_edge_below_floor",
+            Some(edge) if edge < threshold_bp => return "passive_entry_net_edge_below_floor",
             None => return "invalid_passive_entry_net_edge",
             Some(_) => {}
         }

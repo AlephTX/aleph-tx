@@ -8,10 +8,7 @@
 use anyhow::{Context, Result};
 use chrono::{Datelike, Utc};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -33,8 +30,12 @@ pub struct DailyLossGuard {
     path: Option<PathBuf>,
     limit_pct: f64,
     state: DailyLossState,
-    persisted_peak_equity: f64,
+    persisted: Option<DailyLossState>,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct DailyLossBreach(String);
 
 /// The baseline and limit used by the strategy's daily loss check.
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -90,54 +91,49 @@ impl DailyLossGuard {
     /// Fails if today's breaker already tripped, or if the stored state is
     /// unreadable (a corrupt file must not reset the loss budget).
     pub fn open(path: Option<PathBuf>, limit_pct: f64, equity: f64, today: i32) -> Result<Self> {
+        let stored = path.as_deref().map(load).transpose()?.flatten();
+        Self::resume(path, stored, limit_pct, equity, today)
+    }
+
+    /// Evaluate the live startup observation without creating or updating a checkpoint.
+    pub(crate) fn check_startup(
+        path: &Path,
+        limit_pct: f64,
+        equity: f64,
+        today: i32,
+    ) -> Result<()> {
+        Self::resume(None, load(path)?, limit_pct, equity, today).map(drop)
+    }
+
+    fn resume(
+        path: Option<PathBuf>,
+        stored: Option<DailyLossState>,
+        limit_pct: f64,
+        equity: f64,
+        today: i32,
+    ) -> Result<Self> {
         anyhow::ensure!(
             limit_pct.is_finite() && limit_pct > 0.0 && limit_pct < 1.0,
             "daily loss limit must be in (0, 1)"
         );
         anyhow::ensure!(
-            equity.is_finite() && equity > 0.0,
-            "daily loss baseline requires positive equity"
+            equity.is_finite() && (stored.is_some() || equity > 0.0),
+            "daily loss baseline requires finite positive equity"
         );
-        let stored = match &path {
-            Some(path) => load(path)?,
-            None => None,
-        };
-        anyhow::ensure!(
-            stored.is_none_or(|state| state.utc_day <= today),
-            "daily loss state is from a later UTC day; refusing to reset the budget"
-        );
-        let state = match stored {
-            Some(mut state) if state.utc_day == today => {
-                anyhow::ensure!(
-                    !state.breached,
-                    "daily loss limit already breached today (baseline ${:.2}); refusing to start",
-                    state.start_equity
-                );
-                state.peak_equity = state.peak_equity.max(equity);
-                let budget_usd = state.start_equity * limit_pct;
-                let r_dd = if budget_usd > 0.0 {
-                    (state.peak_equity - equity).max(0.0) / budget_usd
-                } else {
-                    0.0
-                };
-                state.brake_tier = next_brake_tier(state.brake_tier, r_dd);
-                state
-            }
-            _ => DailyLossState {
+        let mut guard = Self {
+            path,
+            limit_pct,
+            persisted: stored,
+            state: stored.unwrap_or(DailyLossState {
                 utc_day: today,
                 start_equity: equity,
                 breached: false,
                 peak_equity: equity,
                 brake_tier: 0,
-            },
+            }),
         };
-        let guard = Self {
-            path,
-            limit_pct,
-            persisted_peak_equity: state.peak_equity,
-            state,
-        };
-        if stored != Some(state) {
+        guard.check(equity, today)?;
+        if guard.persisted != Some(guard.state) {
             guard.persist()?;
         }
         Ok(guard)
@@ -161,7 +157,7 @@ impl DailyLossGuard {
 
     /// Real-time progressive sizing scale in `[0.0, 1.0]` (never `> 1.0`).
     pub fn risk_scale(&self) -> f64 {
-        if self.state.breached {
+        if self.state.breached || self.checkpoint_due() {
             return 0.0;
         }
         match self.state.brake_tier {
@@ -198,7 +194,7 @@ impl DailyLossGuard {
     /// Side-effect-free read-only predicate matching [`Self::check`] breach logic without
     /// mutating `peak_equity`, `brake_tier`, `breached`, or the persisted file.
     pub fn would_breach(&self, equity: f64, today: i32) -> bool {
-        if today < self.state.utc_day {
+        if self.checkpoint_due() || today < self.state.utc_day {
             return true;
         }
         if today == self.state.utc_day && self.state.breached {
@@ -219,14 +215,17 @@ impl DailyLossGuard {
     /// Check `equity` against today's baseline, rolling it at UTC midnight.
     /// Returns the fractional PnL; errors once the loss limit is breached.
     pub fn check(&mut self, equity: f64, today: i32) -> Result<f64> {
+        // Retry any failed checkpoint before a later observation can replace it.
+        if self.checkpoint_due() {
+            self.persist()?;
+        }
         anyhow::ensure!(
             today >= self.state.utc_day,
             "UTC day moved backward; refusing to reset the daily loss budget"
         );
-        anyhow::ensure!(
-            today > self.state.utc_day || !self.state.breached,
-            "daily loss limit already breached today"
-        );
+        if today == self.state.utc_day && self.state.breached {
+            return Err(DailyLossBreach("daily loss limit already breached today".into()).into());
+        }
         anyhow::ensure!(
             equity.is_finite(),
             "non-finite equity snapshot ({equity}); failing closed"
@@ -239,11 +238,11 @@ impl DailyLossGuard {
             self.state.brake_tier = 4;
             // Persist before failing so a wipeout cannot re-arm on restart.
             self.persist()?;
-            anyhow::bail!(
+            return Err(DailyLossBreach(format!(
                 "daily loss limit breached: non-positive equity (${:.2} -> ${:.2})",
-                self.state.start_equity,
-                equity
-            );
+                self.state.start_equity, equity
+            ))
+            .into());
         }
         if today > self.state.utc_day {
             self.state = DailyLossState {
@@ -253,7 +252,6 @@ impl DailyLossGuard {
                 peak_equity: equity,
                 brake_tier: 0,
             };
-            self.persisted_peak_equity = equity;
             self.persist()?;
             return Ok(0.0);
         }
@@ -263,46 +261,41 @@ impl DailyLossGuard {
             self.state.brake_tier = 4;
             // Persist before failing so a restart cannot re-arm the budget.
             self.persist()?;
-            anyhow::bail!(
+            return Err(DailyLossBreach(format!(
                 "daily loss limit breached: {:.2}% (${:.2} -> ${:.2})",
                 pnl_pct * 100.0,
                 self.state.start_equity,
                 equity
-            );
+            ))
+            .into());
         }
         self.state.peak_equity = self.state.peak_equity.max(equity);
         let r_dd = self.drawdown_budget_ratio(equity);
-        let new_tier = next_brake_tier(self.state.brake_tier, r_dd);
-        let tier_changed = new_tier != self.state.brake_tier;
-        self.state.brake_tier = new_tier;
-        let peak_step = 0.10 * self.state.start_equity * self.limit_pct;
-        if tier_changed || (self.state.peak_equity - self.persisted_peak_equity) >= peak_step {
-            self.persisted_peak_equity = self.state.peak_equity;
+        self.state.brake_tier = next_brake_tier(self.state.brake_tier, r_dd);
+        if self.checkpoint_due() {
             self.persist()?;
         }
         Ok(pnl_pct)
     }
 
-    fn persist(&self) -> Result<()> {
+    fn checkpoint_due(&self) -> bool {
+        let Some(saved) = self.persisted else {
+            return true;
+        };
+        let peak_gain = self.state.peak_equity - saved.peak_equity;
+        self.state.utc_day != saved.utc_day
+            || self.state.breached != saved.breached
+            || self.state.brake_tier != saved.brake_tier
+            || (peak_gain > 0.0 && peak_gain >= 0.10 * self.state.start_equity * self.limit_pct)
+    }
+
+    fn persist(&mut self) -> Result<()> {
         let Some(path) = &self.path else {
+            self.persisted = Some(self.state);
             return Ok(());
         };
-        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-        if let Some(dir) = parent {
-            fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("tmp");
-        {
-            let mut opts = OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            opts.mode(0o600);
-            let mut file = opts.open(&tmp)?;
-            file.write_all(&serde_json::to_vec(&self.state)?)?;
-            file.sync_all()?;
-        }
-        fs::rename(&tmp, path)?;
-        File::open(parent.unwrap_or(Path::new(".")))?.sync_all()?;
+        crate::checkpoint::write_private_checkpoint(path, &serde_json::to_vec(&self.state)?)?;
+        self.persisted = Some(self.state);
         Ok(())
     }
 }

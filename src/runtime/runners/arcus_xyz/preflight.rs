@@ -6,7 +6,7 @@ use crate::exchanges::arcus::{
 };
 use crate::exchanges::hyperliquid::{
     self, HyperliquidInfo, HyperliquidSigner, HyperliquidTrading, Network as HlNetwork, PerpMarket,
-    SharedNoncePool, aggregate_multi_dex_equity,
+    SharedNoncePool, aggregate_multi_dex_equity, aggregate_multi_dex_margin_used,
 };
 use crate::runtime::app_harness::{PreflightReport, ProcessLockGuard};
 pub(crate) use crate::runtime::runners::common_preflight::latency_stats_ms;
@@ -17,6 +17,7 @@ use crate::strategy::arcus_xyz_basis::{
     ArcusBookSnapshot, ArcusXyzBasisConfig, BasisJournal, evaluate_arcus_xyz_topology_check,
     parse_hl_market_position, validate_hl_market_preflight,
 };
+use crate::strategy::tail_risk::VenueMarginSnapshot;
 use crate::venues::{CapabilityAssetScope, audited_execution_capabilities};
 use aleph_domain::Clock;
 use anyhow::{Context, Result, ensure};
@@ -103,7 +104,8 @@ pub fn run_check<C: Clock>(config_path: &Path, clock: &C) -> Result<()> {
             },
             "topology": topology_eval.topology,
             "topology_peg_inputs": "synthetic_offline",
-            "live_peg_coverage": "unavailable",
+            "live_peg_sources_enabled": cfg.live_peg_sources_enabled,
+            "live_peg_coverage": if cfg.live_peg_sources_enabled { "not_probed_offline" } else { "unavailable" },
         }))?
     );
     Ok(())
@@ -246,6 +248,7 @@ pub struct LiveHandles {
     pub(crate) hl_equity: Decimal,
     /// Arcus `/v1/account` equity, kept separate from HL equity for the dynamic notional cap.
     pub(crate) arc_equity: Decimal,
+    pub(crate) preflight_margins: [VenueMarginSnapshot; 2],
 }
 
 pub async fn load_and_preflight<C: Clock>(
@@ -388,7 +391,21 @@ pub async fn load_and_preflight<C: Clock>(
     report.push("account_time", true, "fresh");
     tracing::info!("{}", report.summary_line());
 
+    let arc_used = (arc_summary.equity - arc_summary.free_collateral).max(Decimal::ZERO);
+    let hl_used = aggregate_multi_dex_margin_used(&core_state, &[(&cfg.hl_dex, &dex_state)])?;
     Ok(LiveHandles {
+        preflight_margins: [
+            crate::strategy::arcus_xyz_basis::arcus_margin_snapshot(
+                arc_summary.equity.to_f64().context("Arcus equity")?,
+                arc_used.to_f64().context("Arcus margin")?,
+                None,
+            ),
+            crate::strategy::arcus_xyz_basis::hl_margin_snapshot(
+                hl_equity.to_f64().context("HL equity")?,
+                hl_used.to_f64().context("HL margin")?,
+                None,
+            ),
+        ],
         scopes,
         _account_locks: locks,
         arc_account,
@@ -415,12 +432,36 @@ pub(crate) async fn run_canary_preflight<C: Clock>(
 ) -> Result<()> {
     let cfg = load_config(config_path)?;
     let handles = load_and_preflight(&cfg, env_path, false, clock).await?;
+    super::risk::HardCapPolicy::check_profile(&cfg)?;
+    let (basis, _) = super::risk::EquityBasis::read(&cfg, &handles.scopes, handles.hl_equity)?;
+    let equity = basis.equity(handles.hl_equity, Decimal::ZERO)?.0;
+    let observed_ms = clock.now_unix_ms();
+    super::risk::PersistentHaltGate::open(Some(super::effective_halt_state_path(&cfg)))?
+        .can_resume(observed_ms as i64)
+        .map_err(anyhow::Error::msg)?;
+    crate::daily_loss::DailyLossGuard::check_startup(
+        &cfg.daily_loss_state_path,
+        cfg.daily_loss_limit_pct,
+        equity,
+        crate::daily_loss::utc_day_from_ms(observed_ms),
+    )?;
+    let pegs = super::pegs::probe_once(
+        cfg.live_peg_sources_enabled,
+        cfg.tail_risk.max_future_skew_ms,
+        clock,
+    )
+    .await?;
+    let now_ms = clock.now_unix_ms();
+    let risk = pegs.assess(now_ms, &handles.preflight_margins, &cfg.tail_risk)?;
+    ensure_preflight_tail_risk(&risk)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
             "preflight": "OK",
-            "live_peg_coverage": "unavailable",
-            "entry_block_reasons": ["missing_peg_coverage:USDG", "missing_peg_coverage:USDC"],
+            "live_peg_sources_enabled": cfg.live_peg_sources_enabled,
+            "live_peg_coverage": pegs.coverage(now_ms, &cfg.tail_risk),
+            "tail_risk_action": risk.action,
+            "entry_block_reasons": risk.reasons,
             "network": cfg.network,
             "arcus_symbol": handles.arc_market.market_display_name,
             "hl_coin": handles.hl_market.asset.name,
@@ -429,6 +470,17 @@ pub(crate) async fn run_canary_preflight<C: Clock>(
             "inv_xyz": handles.inv_xyz.to_string(),
             "hl_equity_usd": handles.hl_equity.to_string(),
         }))?
+    );
+    Ok(())
+}
+
+pub(crate) fn ensure_preflight_tail_risk(
+    risk: &crate::strategy::tail_risk::TailRiskAssessment,
+) -> Result<()> {
+    ensure!(
+        risk.action != crate::strategy::tail_risk::TailRiskAction::HaltAndFlatten,
+        "preflight tail-risk halt active: {:?}",
+        risk.reasons
     );
     Ok(())
 }

@@ -14,14 +14,13 @@ use super::live_shutdown::{
 };
 use super::preflight::load_and_preflight;
 use super::risk::{
-    EquityBasis, MtmStopStore, PersistentHaltGate, StateBinding, enforce_rts6_startup_gates,
+    EquityBasis, MtmStopStore, PersistentHaltGate, StateBinding, open_live_daily_loss,
     persist_mtm_stop, update_dynamic_equity_cap,
 };
 use super::venues::{ARCUS_DMS_TRACK_ID, ShmBookFeed, poll_valuation, venue_from_error};
 use super::{
     append_path_suffix, effective_halt_state_path, load_config, parse_networks, utc_day_from_clock,
 };
-use crate::daily_loss::DailyLossGuard;
 use crate::execution::PreTradeRiskPipeline;
 use crate::order_budget::looks_like_rate_limit_error;
 use crate::runtime::app_harness::{
@@ -30,16 +29,13 @@ use crate::runtime::app_harness::{
     renew_arcus_dms_lease,
 };
 use crate::runtime::live_dispatch::default_live_exposure_ledger;
-use crate::runtime::live_gateway::{LiveGatewayBackend, LiveGatewayOp, LiveVenueGateway};
+use crate::runtime::live_gateway::{DirectLegGatewayBackend, LiveVenueGateway};
 use crate::strategy::arcus_xyz_basis::{
     ArcusXyzBasisEngine, BasisAction, BasisJournal, BasisJournalEvent, VenueOrderConstraints,
 };
 use crate::telemetry_sink::{SessionInfo, TelemetrySink};
-use crate::transport::http_rest::RestOutcome;
-use aleph_domain::{Clock, SystemClock, VenueId, VenueMarketId};
-use aleph_exec::{GatewayError, ReconcileSnapshot};
+use aleph_domain::{Clock, SystemClock, VenueId};
 use anyhow::{Result, bail};
-use async_trait::async_trait;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
@@ -48,35 +44,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
-
-struct NoopLiveGatewayBackend {
-    venue_id: VenueId,
-    clock: SystemClock,
-}
-
-#[async_trait]
-impl LiveGatewayBackend for NoopLiveGatewayBackend {
-    async fn execute_http_op(&self, _op: &LiveGatewayOp, _trace: [u64; 7]) -> RestOutcome {
-        RestOutcome::Rejected {
-            status: 501,
-            message: "direct leg executors handle REST dispatch".to_owned(),
-        }
-    }
-
-    async fn reconcile_open_orders(
-        &self,
-        market_id: VenueMarketId,
-    ) -> Result<ReconcileSnapshot, GatewayError> {
-        let now_ns = self.clock.now_unix_ns();
-        Ok(ReconcileSnapshot {
-            venue_id: self.venue_id,
-            market_id,
-            observed_unix_ns: now_ns,
-            open_orders: Vec::new(),
-            fill_watermark_unix_ns: now_ns,
-        })
-    }
-}
 
 pub async fn run_canary_live(
     config_path: &Path,
@@ -122,36 +89,18 @@ pub async fn run_canary_live(
     let _guard_lock = ProcessLockGuard::acquire(&guard_lock_path)?;
     let handles = load_and_preflight(&cfg, env_path, true, clock).await?;
     let binding = StateBinding::check(&cfg, &handles.scopes)?;
-    journal.append(&BasisJournalEvent::SessionStart {
-        network: cfg.network.clone(),
-        arcus_symbol: cfg.arcus_symbol.clone(),
-        hl_coin: cfg.hl_coin.clone(),
-        dry_run: cfg.dry_run,
-        journal_ms: clock.now_unix_ms(),
-    })?;
-
-    let basis = EquityBasis::restore(&cfg, &handles.scopes, handles.hl_equity)?;
+    let mut halt_gate = PersistentHaltGate::open(Some(effective_halt_state_path(&cfg)))?;
+    halt_gate
+        .can_resume(clock.now_unix_ms() as i64)
+        .map_err(anyhow::Error::msg)?;
+    let (basis, basis_is_new) = EquityBasis::read(&cfg, &handles.scopes, handles.hl_equity)?;
     let session_eq = basis.equity(handles.hl_equity, Decimal::ZERO)?.0;
     let session_start_equity = session_eq;
     let today = utc_day_from_clock(clock);
-    let mut halt_gate = PersistentHaltGate::open(Some(effective_halt_state_path(&cfg)))?;
     let init_ms = clock.now_unix_ms();
-    let mut daily_loss = DailyLossGuard::open(
-        Some(cfg.daily_loss_state_path.clone()),
-        cfg.daily_loss_limit_pct,
-        session_eq.max(f64::MIN_POSITIVE),
-        today,
-    )?;
-    enforce_rts6_startup_gates(
-        &cfg,
-        &mut daily_loss,
-        &mut halt_gate,
-        session_eq,
-        today,
-        init_ms as i64,
-    )?;
-    if let Some(binding) = binding {
-        binding.record()?;
+    let daily_loss = open_live_daily_loss(&cfg, &mut halt_gate, session_eq, today, init_ms as i64)?;
+    if basis_is_new {
+        basis.persist(&cfg)?;
     }
     let telemetry = TelemetrySink::from_env(&SessionInfo {
         session_id: format!("arcus-xyz-{}-{}", cfg.arcus_symbol, clock.now_unix_ms()),
@@ -163,14 +112,8 @@ pub async fn run_canary_live(
         hedge_account: Some(handles.hl_account.clone()),
     });
 
-    let gateway = LiveVenueGateway::http_only(
-        VenueId::ARCUS,
-        *clock,
-        Arc::new(NoopLiveGatewayBackend {
-            venue_id: VenueId::ARCUS,
-            clock: *clock,
-        }),
-    )?;
+    let gateway =
+        LiveVenueGateway::http_only(VenueId::ARCUS, *clock, Arc::new(DirectLegGatewayBackend))?;
 
     let mut dms_supervisor = build_dms_supervisor(DmsLeaseSpec {
         track_id: ARCUS_DMS_TRACK_ID,
@@ -181,18 +124,6 @@ pub async fn run_canary_live(
         max_daily_fires: cfg.dms_max_daily_fires,
         today_utc_day: today,
     })?;
-    if cfg.require_arcus_cancel_lease {
-        renew_arcus_dms_lease(
-            &handles.arc_trading,
-            &mut dms_supervisor,
-            ARCUS_DMS_TRACK_ID,
-            Some(handles.arc_market.market_id),
-            clock,
-            today,
-        )
-        .await?;
-    }
-
     let mut engine = ArcusXyzBasisEngine::new(cfg.clone())?;
     engine.set_constraints(VenueOrderConstraints::from_markets(
         &handles.arc_market,
@@ -219,8 +150,40 @@ pub async fn run_canary_live(
     }
     persist_mtm_stop(&engine, &mut mtm_store)?;
     engine.reconcile_positions(handles.inv_arc, handles.inv_xyz, init_ms, init_ms, init_ms);
+    let risk_pipeline =
+        PreTradeRiskPipeline::new(cfg.max_notional_usd.min(cfg.canary_max_total_notional_usd))?;
+    let order_budget = build_multi_bucket_order_budget(&cfg)?;
+    let pegs = super::pegs::start_feed(
+        cfg.live_peg_sources_enabled,
+        cfg.tail_risk.max_future_skew_ms,
+        *clock,
+    )?;
+
+    // All local startup checks passed; write SessionStart/binding and arm the live cancel lease.
+    journal.append(&BasisJournalEvent::SessionStart {
+        network: cfg.network.clone(),
+        arcus_symbol: cfg.arcus_symbol.clone(),
+        hl_coin: cfg.hl_coin.clone(),
+        dry_run: cfg.dry_run,
+        journal_ms: clock.now_unix_ms(),
+    })?;
+    if let Some(binding) = binding {
+        binding.record()?;
+    }
+    if cfg.require_arcus_cancel_lease {
+        renew_arcus_dms_lease(
+            &handles.arc_trading,
+            &mut dms_supervisor,
+            ARCUS_DMS_TRACK_ID,
+            Some(handles.arc_market.market_id),
+            clock,
+            today,
+        )
+        .await?;
+    }
 
     let ctx = LiveStaticCtx {
+        pegs,
         exposure_ledger: default_live_exposure_ledger(),
         handles: &handles,
         cfg: &cfg,
@@ -273,9 +236,6 @@ pub async fn run_canary_live(
         );
     }
 
-    let risk_pipeline =
-        PreTradeRiskPipeline::new(cfg.max_notional_usd.min(cfg.canary_max_total_notional_usd))?;
-    let order_budget = build_multi_bucket_order_budget(&cfg)?;
     let mut state = LiveMutableState {
         engine,
         basis,

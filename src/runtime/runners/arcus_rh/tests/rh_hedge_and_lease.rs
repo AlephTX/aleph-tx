@@ -6,7 +6,7 @@ use super::fake_server::{FakeVenueState, spawn_fake_venue};
 use super::{base_live_test_cfg, due_books, test_dir, write_test_shm_file};
 use crate::execution::ExecutionJournal;
 use crate::order_budget::LighterStandardBudget;
-use crate::runtime::live_gateway::LiveVenueGateway;
+use crate::runtime::live_gateway::{DirectLegGatewayBackend, LiveVenueGateway};
 use crate::strategy::arcus_rh_turnover::{ArcusRhTurnoverEngine, HedgeDispatch, OrderSide};
 use aleph_domain::{Clock, SystemClock};
 use serde_json::json;
@@ -671,4 +671,58 @@ async fn fresh_flat_account_without_matching_rh_order_keeps_signed_coi_and_block
     assert!(raw.contains("signed_pre_send"));
     assert!(!raw.contains("intent_terminal"));
     let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn hedge_without_rpc_response_records_signing_but_no_wire_or_ack_sample() {
+    use aleph_domain::{PipelineLatencyStage, VenueId};
+    use std::sync::Arc;
+    let clock = SystemClock;
+    let dir = test_dir("rh_hedge_no_ack");
+    let mut cfg = base_live_test_cfg(&dir, &dir.join("book"));
+    cfg.hedge_delay_ms = 20;
+    let api = HttpFakeVenueApi::new("http://127.0.0.1:0".into());
+    let mut journal = ExecutionJournal::open_and_check_restart(&cfg.journal_path).unwrap();
+    let mut engine = ArcusRhTurnoverEngine::new_live(cfg.clone()).unwrap();
+    engine
+        .on_passive_fill(1_000, OrderSide::Buy, None, 1.0, 100.0)
+        .unwrap();
+    let (a, r) = due_books(1_500);
+    let dispatch = engine.on_book(1_500, a, r).unwrap().hedge_dispatch.unwrap();
+    let gateway =
+        LiveVenueGateway::http_only(VenueId::ARCUS, clock, Arc::new(DirectLegGatewayBackend))
+            .unwrap();
+    let mut ctx = HedgeVerifyCtx {
+        api: &api,
+        cfg: &cfg,
+        rh_budget: &mut LighterStandardBudget::default(),
+        engine: &mut engine,
+        journal: &mut journal,
+        gateway: Some(&gateway),
+        opts: &CanaryLoopOptions::default(),
+    };
+    let mut state = HedgeVerifyState {
+        prev_rh_pos: &mut 0.0,
+        prev_rh_tx_time: &mut None,
+        rh_unverified_zero_fill_pending: &mut false,
+        rh_zero_fill_recheck_at_ms: &mut None,
+    };
+    let res = verify_rh_hedge_fill(
+        &mut ctx,
+        HedgeOrderSpec {
+            dispatch,
+            qty: 1.0,
+            px: 100.0,
+            intent_id: "rh-wire-unknown".into(),
+        },
+        &mut state,
+        &clock,
+    )
+    .await;
+    assert!(res.is_err());
+    let hist = gateway.latency_histogram();
+    assert_eq!(hist.snapshot(PipelineLatencyStage::RiskToSigned).count, 1);
+    assert_eq!(hist.snapshot(PipelineLatencyStage::SignedToWire).count, 0);
+    assert_eq!(hist.snapshot(PipelineLatencyStage::DecisionToAck).count, 0);
+    fs::remove_dir_all(dir).unwrap();
 }

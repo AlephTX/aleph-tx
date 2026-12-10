@@ -56,36 +56,9 @@ pub(crate) struct LighterFundingRatesResp {
     pub(crate) funding_rates: Vec<LighterFundingRateEntry>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub(in crate::runtime::runners) struct LighterAccountPosition {
-    pub(in crate::runtime::runners) market_id: i64,
-    pub(in crate::runtime::runners) symbol: String,
-    pub(in crate::runtime::runners) sign: i8,
-    pub(in crate::runtime::runners) position: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub(in crate::runtime::runners) struct LighterAccountEntry {
-    pub(in crate::runtime::runners) index: i64,
-    #[serde(default)]
-    pub(in crate::runtime::runners) account_type: Option<i64>,
-    #[serde(default)]
-    pub(in crate::runtime::runners) collateral: Option<String>,
-    #[serde(default)]
-    pub(in crate::runtime::runners) available_balance: Option<String>,
-    #[serde(default)]
-    pub(in crate::runtime::runners) total_asset_value: Option<String>,
-    #[serde(default)]
-    pub(in crate::runtime::runners) positions: Vec<LighterAccountPosition>,
-    #[serde(default)]
-    pub(in crate::runtime::runners) transaction_time: u64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub(in crate::runtime::runners) struct LighterAccountsResp {
-    pub(in crate::runtime::runners) code: i32,
-    pub(in crate::runtime::runners) accounts: Vec<LighterAccountEntry>,
-}
+pub(in crate::runtime::runners) use crate::exchanges::lighter::account::{
+    AccountSummaries as LighterAccountsResp, AccountSummary as LighterAccountEntry,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::runtime::runners) struct L1IsolationCheck {
@@ -268,8 +241,10 @@ pub(crate) fn parse_hl_market_position(
 pub(in crate::runtime::runners) fn parse_lighter_equity(
     entry: &LighterAccountEntry,
 ) -> Result<f64> {
+    if let Some(total) = entry.reported_equity()? {
+        return Ok(total);
+    }
     for raw in [
-        entry.total_asset_value.as_deref(),
         entry.collateral.as_deref(),
         entry.available_balance.as_deref(),
     ]
@@ -694,17 +669,10 @@ pub(crate) async fn fetch_live_refresh_snapshot_with_lighter_url(
         (dex_st, eq, lt_pos, lt_acct_opt)
     };
     let (lt_equity_usd, lt_equity_fresh, lt_margin_used_usd) = if let Some(lt_acct) = lt_acct_opt {
-        if let Some(entry) = lt_acct
-            .accounts
-            .into_iter()
-            .find(|a| a.index == handles.lighter_creds.account_index())
-        {
-            let eq = parse_lighter_equity(&entry)?;
-            let mu = parse_lighter_margin_used(&entry, eq);
-            (eq, true, mu)
-        } else {
-            (fallback_lt_equity_usd, false, None)
-        }
+        let entry = lt_acct.account(handles.lighter_creds.account_index())?;
+        let eq = parse_lighter_equity(&entry)?;
+        let mu = parse_lighter_margin_used(&entry, eq);
+        (eq, true, mu)
     } else {
         (fallback_lt_equity_usd, false, None)
     };

@@ -23,7 +23,7 @@ use crate::strategy::arcus_xyz_basis::{
     BasisAction, arcus_margin_snapshot, hl_margin_snapshot, liquidation_distance_bps,
 };
 use crate::strategy::tail_risk::{
-    AdlDeltaAction, TailRiskAction, TailRiskAssessment, TailRiskConfig, evaluate_tail_risk,
+    AdlDeltaAction, TailRiskAction, TailRiskAssessment, TailRiskConfig,
 };
 use aleph_domain::Clock;
 use anyhow::{Result, bail};
@@ -211,6 +211,7 @@ pub(crate) fn evaluate_arcus_xyz_live_tail_risk(
     account: &VenueSnapshot,
     mid_px: Decimal,
     cfg: &TailRiskConfig,
+    pegs: &super::pegs::PegSnapshot,
 ) -> Result<TailRiskAssessment> {
     let arc_snap = arcus_margin_snapshot(
         account.arc_equity.to_f64().unwrap_or(f64::NAN),
@@ -222,7 +223,7 @@ pub(crate) fn evaluate_arcus_xyz_live_tail_risk(
         account.hl_margin_used.to_f64().unwrap_or(f64::NAN),
         liquidation_distance_bps(account.inv_xyz, mid_px, account.hl_liq_px),
     );
-    evaluate_tail_risk(ts_ms, &[arc_snap, hl_snap], &[], cfg)
+    pegs.assess(ts_ms, &[arc_snap, hl_snap], cfg)
 }
 
 pub(crate) async fn check_tail_risk_gate(
@@ -235,13 +236,12 @@ pub(crate) async fn check_tail_risk_gate(
     pre_dispatch: bool,
 ) -> Result<bool> {
     let prefix = if pre_dispatch { "pre_dispatch_" } else { "" };
-    match evaluate_arcus_xyz_live_tail_risk(ts_ms, &v.account, v.mid(), &ctx.cfg.tail_risk) {
+    let pegs = *ctx.pegs.borrow();
+    match evaluate_arcus_xyz_live_tail_risk(ts_ms, &v.account, v.mid(), &ctx.cfg.tail_risk, &pegs) {
         Err(err) => {
-            if !pre_dispatch {
-                let _ = state
-                    .halt_gate
-                    .record_sticky_breach(ts_ms as i64, format!("tail_risk_halt: {err}"));
-            }
+            let _ = state
+                .halt_gate
+                .record_sticky_breach(ts_ms as i64, format!("tail_risk_halt: {err}"));
             eprintln!(
                 "{}",
                 json!({
@@ -254,12 +254,10 @@ pub(crate) async fn check_tail_risk_gate(
             Err(halt_canary_on_budget("tail_risk_halt", ctx, state, Some(&v.arc), lease_ok).await)
         }
         Ok(assess) if assess.action == TailRiskAction::HaltAndFlatten => {
-            if !pre_dispatch {
-                let _ = state.halt_gate.record_sticky_breach(
-                    ts_ms as i64,
-                    format!("tail_risk_halt: {:?}", assess.reasons),
-                );
-            }
+            let _ = state.halt_gate.record_sticky_breach(
+                ts_ms as i64,
+                format!("tail_risk_halt: {:?}", assess.reasons),
+            );
             eprintln!(
                 "{}",
                 json!({
@@ -656,7 +654,6 @@ pub(crate) async fn refresh_and_recheck_before_dispatch(
     }
     let fresh_now_ms = ctx.clock.now_unix_ms();
     if check_hl_policy_gate(ctx, state, v, action, fresh_now_ms, lease_ok, true).await?
-        || check_tail_risk_gate(ctx, state, v, action, fresh_now_ms, lease_ok, true).await?
         || check_oracle_gate(ctx, state, v, action, fresh_now_ms, lease_ok, true).await?
     {
         return Ok(PreDispatchOutcome::Skip);

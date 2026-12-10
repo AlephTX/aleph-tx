@@ -34,6 +34,62 @@ fn breach_is_sticky_for_the_day_and_clears_next_day() {
 }
 
 #[test]
+fn startup_observation_can_latch_a_loss_before_any_caller_tick() {
+    for equity in [949.0, 0.0] {
+        let path = temp_path();
+        drop(DailyLossGuard::open(Some(path.clone()), 0.05, 1000.0, 10).unwrap());
+        assert!(DailyLossGuard::open(Some(path.clone()), 0.05, equity, 10).is_err());
+        assert!(DailyLossGuard::open(Some(path.clone()), 0.05, 1000.0, 10).is_err());
+        let next = DailyLossGuard::open(Some(path.clone()), 0.05, 980.0, 11).unwrap();
+        assert_eq!(next.start_equity(), 980.0);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn readonly_preflight_preserves_the_checkpoint_on_both_sides_of_the_limit() {
+    let path = temp_path();
+    DailyLossGuard::check_startup(&path, 0.05, 1000.0, 10).unwrap();
+    assert!(!path.exists());
+    drop(DailyLossGuard::open(Some(path.clone()), 0.05, 1000.0, 10).unwrap());
+    let initial = fs::read(&path).unwrap();
+    DailyLossGuard::check_startup(&path, 0.05, 951.0, 10).unwrap();
+    assert!(DailyLossGuard::check_startup(&path, 0.05, 949.0, 10).is_err());
+    assert!(DailyLossGuard::check_startup(&path, 0.05, 1000.0, 9).is_err());
+    DailyLossGuard::check_startup(&path, 0.05, 900.0, 11).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), initial);
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn failed_rollover_or_breach_is_retried_before_a_new_observation() {
+    for breach in [false, true] {
+        let path = temp_path();
+        let mut guard = DailyLossGuard::open(Some(path.clone()), 0.05, 1000.0, 10).unwrap();
+        let parent = path.parent().unwrap();
+        let moved = parent.with_extension("saved");
+        fs::rename(parent, &moved).unwrap();
+        fs::write(parent, b"synthetic unavailable state directory").unwrap();
+        let day = if breach { 10 } else { 11 };
+        assert!(guard.check(940.0, day).is_err());
+        assert!(guard.check(980.0, day).is_err());
+        assert!(guard.would_breach(980.0, day));
+        assert_eq!(guard.risk_scale(), 0.0);
+        fs::remove_file(parent).unwrap();
+        fs::rename(moved, parent).unwrap();
+        assert_eq!(guard.check(980.0, day).is_err(), breach);
+        drop(guard);
+        let restart = DailyLossGuard::open(Some(path.clone()), 0.05, 980.0, day);
+        if breach {
+            assert!(restart.is_err());
+        } else {
+            assert_eq!(restart.unwrap().start_equity(), 940.0);
+        }
+        fs::remove_dir_all(parent).unwrap();
+    }
+}
+
+#[test]
 fn utc_midnight_rolls_the_baseline() {
     let mut guard = DailyLossGuard::open(None, 0.05, 1000.0, 10).unwrap();
     assert_eq!(guard.check(960.0, 11).unwrap(), 0.0);

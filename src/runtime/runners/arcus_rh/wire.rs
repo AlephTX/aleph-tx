@@ -36,38 +36,9 @@ pub(crate) struct RhMarketDetailsResp {
     pub(crate) order_book_details: Vec<RhMarketDetail>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct RhAccountPosition {
-    pub(crate) market_id: i64,
-    pub(crate) symbol: String,
-    pub(crate) sign: i8,
-    pub(crate) position: String,
-    #[serde(default)]
-    pub(crate) unrealized_pnl: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct RhAccountEntry {
-    pub(crate) index: i64,
-    #[serde(default)]
-    pub(crate) account_type: Option<i64>,
-    #[serde(default)]
-    pub(crate) collateral: Option<String>,
-    #[serde(default)]
-    pub(crate) available_balance: Option<String>,
-    #[serde(default)]
-    pub(crate) total_asset_value: Option<String>,
-    #[serde(default)]
-    pub(crate) positions: Vec<RhAccountPosition>,
-    #[serde(default)]
-    pub(crate) transaction_time: u64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct RhAccountsResp {
-    pub(crate) code: i32,
-    pub(crate) accounts: Vec<RhAccountEntry>,
-}
+pub(crate) use crate::exchanges::lighter::account::{
+    AccountSummaries as RhAccountsResp, AccountSummary as RhAccountEntry,
+};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -158,15 +129,8 @@ pub(crate) async fn fetch_rh_bbo<C: Clock>(
 }
 
 pub(crate) fn parse_rh_equity(acct: &RhAccountEntry) -> Result<f64> {
-    if let Some(tav) = acct.total_asset_value.as_deref()
-        && !tav.trim().is_empty()
-    {
-        let parsed: f64 = tav
-            .parse()
-            .with_context(|| format!("invalid Lighter-RH total_asset_value '{tav}'"))?;
-        if parsed.is_finite() && parsed > 0.0 {
-            return Ok(parsed);
-        }
+    if let Some(equity) = acct.reported_equity()? {
+        return Ok(equity);
     }
     let collateral: f64 = acct
         .collateral

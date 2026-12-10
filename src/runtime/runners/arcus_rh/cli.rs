@@ -5,7 +5,7 @@ use super::{
     USAGE, arcus_network, build_http_client, latency_stats_ms, lighter_hedge_base_url,
     read_shm_books_raw, to_arcus_venue_book,
 };
-use crate::daily_loss::{DailyLossGuard, utc_day_now};
+use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::exchanges::arcus::{ArcusInfo, Network as ArcusNetwork};
 use crate::exchanges::lighter::trading::LighterDomain;
 use crate::runtime::app_harness::{
@@ -349,7 +349,7 @@ pub(crate) async fn run_shadow_loop<C: Clock>(
         None,
         cfg.daily_loss_limit_pct,
         cfg.allocated_capital_usd,
-        utc_day_now(),
+        utc_day_from_ms(clock.now_unix_ms()),
     )?;
 
     let start_mono_ns = clock.now_monotonic_ns().0;

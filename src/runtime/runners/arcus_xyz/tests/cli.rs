@@ -499,8 +499,14 @@ fn cross_venue_tail_risk_enforces_arcus_margin_imbalance_and_missing_peg_fail_cl
         hl_account_time_ms: ts_ms,
     };
 
-    let missing_peg =
-        evaluate_arcus_xyz_live_tail_risk(ts_ms, &base_account, 100.into(), &cfg).unwrap();
+    let missing_peg = evaluate_arcus_xyz_live_tail_risk(
+        ts_ms,
+        &base_account,
+        100.into(),
+        &cfg,
+        &Default::default(),
+    )
+    .unwrap();
     assert_eq!(missing_peg.action, TailRiskAction::ReduceOnly);
     assert!(
         missing_peg
@@ -520,8 +526,14 @@ fn cross_venue_tail_risk_enforces_arcus_margin_imbalance_and_missing_peg_fail_cl
         arc_equity: 100.into(),
         ..base_account.clone()
     };
-    let imbalanced =
-        evaluate_arcus_xyz_live_tail_risk(ts_ms, &imbalanced_account, 100.into(), &cfg).unwrap();
+    let imbalanced = evaluate_arcus_xyz_live_tail_risk(
+        ts_ms,
+        &imbalanced_account,
+        100.into(),
+        &cfg,
+        &Default::default(),
+    )
+    .unwrap();
     assert_eq!(imbalanced.action, TailRiskAction::ReduceOnly);
     assert!(
         imbalanced
@@ -534,9 +546,14 @@ fn cross_venue_tail_risk_enforces_arcus_margin_imbalance_and_missing_peg_fail_cl
         arc_margin_used: 90.into(),
         ..base_account
     };
-    let breached =
-        evaluate_arcus_xyz_live_tail_risk(ts_ms, &arc_margin_breach_account, 100.into(), &cfg)
-            .unwrap();
+    let breached = evaluate_arcus_xyz_live_tail_risk(
+        ts_ms,
+        &arc_margin_breach_account,
+        100.into(),
+        &cfg,
+        &Default::default(),
+    )
+    .unwrap();
     assert_eq!(breached.action, TailRiskAction::HaltAndFlatten);
 }
 
@@ -575,5 +592,25 @@ fn corporate_action_monitor_config_defaults_and_examples_fail_closed() {
             cfg.corporate_actions.fail_closed_on_fetch_error,
             "{rel} must fail closed on corporate action fetch error"
         );
+    }
+}
+
+#[test]
+fn followup_submission_trace_records_observed_replies_without_fabricating_wire_time() {
+    use crate::runtime::runners::arcus_xyz::live_reconcile::submission_latency;
+    use aleph_domain::{LatencyStage, MonotonicNs};
+    let rejected = hyperliquid::SubmissionError::Rejected("synthetic rejection".into());
+    let unknown = hyperliquid::SubmissionError::Uncertain("lost response".into());
+    for (response, ack) in [
+        (Ok(()), 30),
+        (Err(rejected.into()), 30),
+        (Err(unknown.into()), 0),
+        (Err(anyhow::anyhow!("local request build failed")), 0),
+    ] {
+        let trace =
+            submission_latency(MonotonicNs(10), MonotonicNs(20), MonotonicNs(30), &response);
+        assert_eq!(trace.get(LatencyStage::Signed), 20);
+        assert_eq!(trace.get(LatencyStage::WireSent), 0);
+        assert_eq!(trace.get(LatencyStage::VenueAck), ack);
     }
 }

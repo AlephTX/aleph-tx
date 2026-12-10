@@ -8,7 +8,7 @@ use super::live_exec::{
 };
 use super::live_reconcile::{
     FinalizeIntentParams, LiveMutableState, LiveStaticCtx, finalize_reconciled_intent,
-    prepare_pair, release_on_verified_terminal,
+    observe_submission, prepare_pair, release_on_verified_terminal,
 };
 use super::live_shutdown::halt_canary_on_budget;
 use super::risk::{PersistentHaltGate, persist_mtm_stop};
@@ -16,7 +16,6 @@ use super::venues::{BudgetVenue, Valuation};
 use crate::exchanges::arcus::{LimitOrder, Side as ArcusSide, TimeInForce as ArcusTif};
 use crate::exchanges::hyperliquid::{OrderAction, OrderWire, PerpOrder, TimeInForce as HlTif};
 use crate::order_budget::LinkedLimitWeightPair;
-use crate::runtime::live_dispatch::dispatch_journaled_with_transport_async;
 use crate::strategy::arcus_xyz_basis::{
     ArcusBookSnapshot, ArcusLegIntent, ArcusSubmitOutcome, BasisJournalEvent, HlLegIntent,
     HlSubmitOutcome, ImplementationShortfallInput, ImplementationShortfallRecord,
@@ -26,7 +25,7 @@ use crate::strategy::oneleg::{
     BasisVenue, LegOrderPlan, OneLegRecoveryDecision, OneLegRecoveryInput,
     OrphanImplementationShortfall, OrphanOutcome, OrphanShortfallInput, evaluate_oneleg_recovery,
 };
-use aleph_domain::{Clock, LatencyTrace, VenueId, VenueMarketId};
+use aleph_domain::{Clock, VenueId, VenueMarketId};
 use aleph_exec::ExecutionIntentKind;
 use anyhow::{Result, ensure};
 use rust_decimal::Decimal;
@@ -201,27 +200,16 @@ pub(crate) async fn execute_concurrent_pair(
         ],
     );
     let exec_started_ns = ctx.clock.now_monotonic_ns().0;
-    let mut trace = LatencyTrace::new();
-    trace.set_strategy_decision(decision_mono);
-    trace.set_risk_admitted(decision_mono);
-    trace.set_signed(signed_mono);
-    let (dispatched, (arc_res, hl_res)) = match dispatch_journaled_with_transport_async(
-        journaled,
-        Some(ctx.gateway),
-        &mut trace,
-        ctx.clock,
-        async {
-            Ok::<_, std::convert::Infallible>(tokio::join!(
-                ctx.handles.arc_trading.submit_limit(arc_prepared),
-                hl_prepared.send()
-            ))
-        },
-    )
-    .await
-    {
-        Ok(pair) => pair,
-        Err((_cancelled, never)) => match never {},
-    };
+    let (arc_res, hl_res) = tokio::join!(
+        observe_submission(
+            ctx,
+            decision_mono,
+            signed_mono,
+            ctx.handles.arc_trading.submit_limit(arc_prepared)
+        ),
+        observe_submission(ctx, decision_mono, signed_mono, hl_prepared.send())
+    );
+    let dispatched = journaled.into_dispatched(ctx.clock.now_monotonic_ns());
     let ack_mono = ctx.clock.now_monotonic_ns();
     let exec_ms = ack_mono.0.saturating_sub(exec_started_ns) as f64 / 1_000_000.0;
     let arc_submit = classify_arcus_submit(&arc_res, &m.arc_cid);

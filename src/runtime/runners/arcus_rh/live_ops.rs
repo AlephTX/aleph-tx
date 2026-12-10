@@ -379,12 +379,11 @@ pub(crate) async fn verify_rh_hedge_fill<C: Clock + 'static>(
     let t_decide = clock.now_monotonic_ns();
     trace.set_strategy_decision(t_decide);
     trace.set_risk_admitted(t_decide);
-    trace.set_signed(t_decide);
-    trace.set_wire_sent(clock.now_monotonic_ns());
     ctx.rh_budget.record_dispatch(clock.now_unix_ms(), 1);
     let place_res = ctx
         .api
         .rh_place_ioc_hedge(spec.dispatch.side, spec.qty, spec.px, &mut |coi| {
+            trace.set_signed(clock.now_monotonic_ns());
             ctx.journal.append(
                 &crate::execution::ExecutionJournalRecord::IntentAccepted202 {
                     client_id: spec.intent_id.clone(),
@@ -396,7 +395,9 @@ pub(crate) async fn verify_rh_hedge_fill<C: Clock + 'static>(
             )
         })
         .await;
-    trace.set_venue_ack(clock.now_monotonic_ns());
+    if place_res.is_ok() {
+        trace.set_venue_ack(clock.now_monotonic_ns());
+    }
     if let Some(gw) = ctx.gateway {
         gw.record_stage_trace(&trace);
     }

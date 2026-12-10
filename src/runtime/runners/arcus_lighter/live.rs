@@ -15,14 +15,13 @@ use crate::runtime::app_harness::{
     ProcessLockGuard, ShutdownLatch, lock_current_memory, pin_current_thread_core,
 };
 use crate::runtime::live_dispatch::default_live_exposure_ledger;
-use crate::runtime::live_gateway::LiveVenueGateway;
+use crate::runtime::live_gateway::{DirectLegGatewayBackend, LiveVenueGateway};
 use crate::runtime::runners::entropy_lighter::live_exec::{
     estimate_leg_fee_usd, flat_tol_for_step,
 };
 use crate::runtime::runners::entropy_lighter::owned_positions::OwnedPositions;
 use crate::runtime::runners::entropy_lighter::portfolio_slot::{
-    NoopLiveGatewayBackend, check_and_reserve_portfolio_entry, open_verified_portfolio_ledger,
-    sync_portfolio_ledger,
+    check_and_reserve_portfolio_entry, open_verified_portfolio_ledger, sync_portfolio_ledger,
 };
 use crate::runtime::runners::entropy_lighter::reconcile_watermark::{
     RefreshDecision, VenuePositionWatermarkGuard,
@@ -100,7 +99,6 @@ pub async fn run_canary_live(
         Some(handles.arc_market.market_id),
         CancelLeasePolicy::from_secs(120, 30, 20),
     )?;
-    arc_trading.renew_cancel_lease(&mut lease).await?;
 
     let basis_constraints =
         build_arcus_basis_constraints(&handles.arc_market, &handles.constraints);
@@ -112,18 +110,11 @@ pub async fn run_canary_live(
         session_epoch,
     )?;
     engine.use_live_cloid_namespace();
-    journal.append(&engine.session_start_journal_record(session_epoch, clock.now_unix_ns()))?;
 
     let portfolio_ledger =
         open_verified_portfolio_ledger(&cfg, handles.flat_start_verified, clock.now_unix_ms())?;
-    let gateway = LiveVenueGateway::http_only(
-        VenueId::ARCUS,
-        *clock,
-        Arc::new(NoopLiveGatewayBackend {
-            venue_id: VenueId::ARCUS,
-            clock: *clock,
-        }),
-    )?;
+    let gateway =
+        LiveVenueGateway::http_only(VenueId::ARCUS, *clock, Arc::new(DirectLegGatewayBackend))?;
 
     let mut shm_feed = ShmBookFeed::open_required(&cfg)?;
     let mut active_reservations = HashMap::new();
@@ -136,7 +127,17 @@ pub async fn run_canary_live(
     let latch = ShutdownLatch::new();
     let _sig_task = latch.install_signal_handlers()?;
 
+    journal.append(&engine.session_start_journal_record(session_epoch, clock.now_unix_ns()))?;
+    arc_trading.renew_cancel_lease(&mut lease).await?;
+
     let mut exec_ctx = LiveExecCtx {
+        telemetry: crate::telemetry_sink::basis::BasisTelemetry::from_env(
+            &cfg,
+            u32::from(handles.arc_market.market_id),
+            Some(handles.arc_account.index()),
+            handles.lighter_creds.account_index(),
+            start_eq,
+        ),
         handles: &handles,
         owned,
         lighter_trading,
@@ -287,6 +288,10 @@ pub async fn run_canary_live(
                                         snap.lt_pos.position
                                     );
                                     refresh_entry_ok = true;
+                                    if let Some(sink) = exec_ctx.telemetry.as_mut() {
+                                        sink.observe(clock.now_unix_ms(), snap.inv_arc, snap.lt_pos.position, snap.arc_equity_usd,
+                                            snap.lt_equity_fresh.then_some(snap.lt_equity_usd), &daily_loss);
+                                    }
                                     exec_ctx.handles.lighter_tracker.force_sync_position(
                                         snap.lt_pos.position.to_f64().unwrap_or(0.0),
                                     );
@@ -690,7 +695,11 @@ pub async fn run_canary_live(
         loop_res,
     )
     .await;
+    let telemetry = exec_ctx.telemetry.take();
     gateway.shutdown().await;
+    if let Some(sink) = telemetry {
+        sink.stopped().await;
+    }
     final_res
 }
 

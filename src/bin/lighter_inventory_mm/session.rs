@@ -549,12 +549,11 @@ fn build_feeder_command(
     feeder
         .env("ALEPH_FEEDER_CONFIG", feeder_config)
         .env("ALEPH_SHM_DIR", ipc_dir)
-        .env_remove("ALEPH_SHM")
-        .env_remove("ALEPH_FEEDER_PUBLIC_ONLY")
         .env_remove(HEDGE_KEY)
         .env_remove(HEDGE_ACCOUNT)
         .process_group(0)
         .kill_on_drop(true);
+    crate::owner_fd::configure_owner_fd_for_child(&mut feeder);
     feeder
 }
 

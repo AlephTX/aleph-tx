@@ -2,7 +2,7 @@
 pub(crate) use super::shutdown::verify_shutdown_venue_state;
 use super::{
     FlattenOutcome,
-    passive_entry::{PassiveEntryMonitor, passive_wait_budget_for_order},
+    passive_entry::PassiveEntryMonitor,
     reconcile::{
         LegDispatchError, TrackedReservation, handle_entropy_statuses,
         settle_dispatched_leg_outcome, tracked_meta,
@@ -201,6 +201,20 @@ pub(crate) async fn flatten_residual_positions_live(
         ctx.engine.inv_entropy().abs() > e_tol || ctx.engine.inv_lighter().abs() > l_tol;
 }
 
+enum VenueOrder {
+    Hyperliquid(PerpOrder),
+    Lighter(LighterOrderType),
+}
+
+impl VenueOrder {
+    fn can_enter_without_cancel_lease(&self) -> bool {
+        match self {
+            Self::Hyperliquid(order) => order.time_in_force == HlTif::Ioc,
+            Self::Lighter(kind) => *kind == LighterOrderType::Ioc,
+        }
+    }
+}
+
 struct QuantizedLiveLeg {
     market_id: u32,
     tick_size: Decimal,
@@ -209,13 +223,21 @@ struct QuantizedLiveLeg {
     lots: aleph_domain::SizeLots,
     norm_px: Decimal,
     norm_qty: Decimal,
-    hl_order: Option<PerpOrder>,
+    wire_order: VenueOrder,
 }
 
 fn quantize_live_leg_order(
     ctx: &LiveExecCtx<'_>,
     order_req: &LiveLegOrder<'_>,
 ) -> Result<QuantizedLiveLeg> {
+    anyhow::ensure!(
+        matches!(
+            order_req.time_in_force,
+            OmsTimeInForce::Ioc | OmsTimeInForce::Alo
+        ),
+        "unsupported Entropy × Lighter time-in-force: {:?}",
+        order_req.time_in_force
+    );
     match order_req.leg {
         SequentialLeg::Entropy => {
             let hl_tif = if order_req.time_in_force.is_post_only() {
@@ -244,7 +266,7 @@ fn quantize_live_leg_order(
                 lots,
                 norm_px: hl_order.limit_price,
                 norm_qty: hl_order.size,
-                hl_order: Some(hl_order),
+                wire_order: VenueOrder::Hyperliquid(hl_order),
             })
         }
         SequentialLeg::Lighter => {
@@ -264,7 +286,11 @@ fn quantize_live_leg_order(
                 lots,
                 norm_px,
                 norm_qty,
-                hl_order: None,
+                wire_order: VenueOrder::Lighter(if order_req.time_in_force.is_post_only() {
+                    LighterOrderType::PostOnly
+                } else {
+                    LighterOrderType::Ioc
+                }),
             })
         }
     }
@@ -326,7 +352,9 @@ pub(crate) async fn execute_live_leg_monitored(
             intent_kind: order_req.intent_kind,
             projected_exposure_usd: cur_exp + add_exp,
             daily_loss_breached: order_req.daily_loss_breached,
-            dms_valid: true,
+            // Shared accounts have no exclusive cancel-all lease. IOC expires unfilled
+            // size at the venue. The risk pipeline admits protective intents separately.
+            dms_valid: quantized.wire_order.can_enter_without_cancel_lease(),
             rate_budget_allowed: !ctx.engine.budget().is_any_halted(),
             trace,
         },
@@ -362,21 +390,18 @@ pub(crate) async fn execute_live_leg_monitored(
     let clock = ctx.clock;
     let mut transport = "unknown";
     let outcome = async {
-        match order_req.leg {
-            SequentialLeg::Entropy => {
-                let order = quantized
-                    .hl_order
-                    .context("missing pre-normalized Hyperliquid order")
-                    .map_err(LegDispatchError::PreSubmit)?;
+        match quantized.wire_order {
+            VenueOrder::Hyperliquid(order) => {
                 execute_entropy_leg(ctx, order_req, order, &mut trace, &mut transport, monitor)
                     .await
             }
-            SequentialLeg::Lighter => {
+            VenueOrder::Lighter(order_type) => {
                 execute_lighter_leg(
                     ctx,
                     order_req,
                     quantized.norm_qty,
                     quantized.norm_px,
+                    order_type,
                     &mut trace,
                     &mut transport,
                 )
@@ -504,6 +529,7 @@ async fn execute_lighter_leg(
     order_req: &LiveLegOrder<'_>,
     norm_qty: Decimal,
     norm_px: Decimal,
+    order_type: LighterOrderType,
     trace: &mut LatencyTrace,
     transport: &mut &'static str,
 ) -> std::result::Result<(Decimal, Decimal, Option<String>, String), LegDispatchError> {
@@ -526,10 +552,6 @@ async fn execute_lighter_leg(
         .to_f64()
         .context("Lighter price overflow")
         .map_err(LegDispatchError::PreSubmit)?;
-    let lt_type = match order_req.time_in_force {
-        OmsTimeInForce::Alo => LighterOrderType::PostOnly,
-        OmsTimeInForce::Ioc | OmsTimeInForce::Gtt | OmsTimeInForce::Fok => LighterOrderType::Ioc,
-    };
     let lt_err = |err: anyhow::Error,
                   lighter_coi: Option<i64>,
                   qty: Decimal,
@@ -555,7 +577,7 @@ async fn execute_lighter_leg(
                 side,
                 size: qty_f,
                 price: px_f,
-                order_type: lt_type,
+                order_type,
                 reduce_only: order_req.reduce_only,
             },
             order_req.now_ms,
@@ -591,7 +613,11 @@ async fn execute_lighter_leg(
                     status: Some(format!("submitted:coi={}", res.client_order_index)),
                 })
                 .map_err(|e| lt_err(e, coi, order_req.qty, order_req.limit_price))?;
-            let passive_budget = passive_wait_budget_for_order(ctx, order_req);
+            let passive_budget = ctx.handles.cfg.passive_order_wait(
+                order_req.leg,
+                order_req.intent_kind,
+                order_req.time_in_force,
+            );
             let confirmed = ctx
                 .handles
                 .ws

@@ -53,6 +53,8 @@ max_oracle_divergence_bps = 25.0
 # (reduce/close stay open). Must be >= poll_interval_ms.
 max_oracle_age_ms = 2000
 dry_run = true
+# Explicit opt-in to public Kraken and Bitstamp USDG/USD and USDC/USD trades.
+live_peg_sources_enabled = false
 # poll_interval_ms must be <= adl_delta_breaker.halt_sla_ms (see that section) so the ADL
 # reduce-only response tier is reachable rather than skipped straight to halt.
 poll_interval_ms = 100

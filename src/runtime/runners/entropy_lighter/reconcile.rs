@@ -1,7 +1,5 @@
 use super::live_exec::{LiveExecCtx, LiveLegOrder};
-use super::passive_entry::{
-    PassiveEntryMonitor, passive_wait_budget_for_order, wait_for_resting_leg,
-};
+use super::passive_entry::{PassiveEntryMonitor, wait_for_resting_leg};
 use super::reconcile_watermark::{
     lighter_order_avg_fill_price, verify_lighter_order_terminal_detail,
 };
@@ -18,6 +16,7 @@ use crate::execution::types::JournalNs;
 use crate::order_budget::looks_like_rate_limit_error;
 use crate::strategy::sequential_basis::SequentialLeg;
 use aleph_domain::Clock;
+use aleph_exec::ExecutionIntentKind;
 use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
@@ -697,11 +696,21 @@ pub(crate) async fn handle_entropy_statuses(
                 sent_at_ms: order_req.now_ms,
             };
             let oid_str = order_id.to_string();
-            if let Some(budget) = passive_wait_budget_for_order(ctx, order_req)
-                && let Some((filled, verified_hl_ms)) =
-                    wait_for_resting_leg(ctx, &identity, order_id, before_pos, budget, monitor)
-                        .await
-                        .map_err(|e| hl_err(e, Some(order_id)))?
+            if let Some(budget) = ctx.handles.cfg.passive_order_wait(
+                order_req.leg,
+                order_req.intent_kind,
+                order_req.time_in_force,
+            ) && let Some((filled, verified_hl_ms)) = wait_for_resting_leg(
+                ctx,
+                &identity,
+                order_req.intent_kind == ExecutionIntentKind::RiskIncreasingEntry,
+                order_id,
+                before_pos,
+                budget,
+                monitor,
+            )
+            .await
+            .map_err(|e| hl_err(e, Some(order_id)))?
             {
                 append_entropy_terminal(
                     ctx,

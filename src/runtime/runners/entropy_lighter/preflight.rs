@@ -93,7 +93,23 @@ pub fn evaluate_quiet_defects_preflight(cfg: &EntropyLighterConfig) -> QuietDefe
     }
 }
 
+fn validate_entry_lifetime(cfg: &EntropyLighterConfig) -> Result<()> {
+    ensure!(
+        cfg.track02_extensions
+            .is_none_or(|e| e.leg1_passive_wait_ms == 0),
+        "shared Entropy × Lighter accounts have no verified cancel lease for resting entry orders; set track02_extensions.leg1_passive_wait_ms = 0 for IOC entry"
+    );
+    Ok(())
+}
+
 pub fn validate_canary_live(cfg: &EntropyLighterConfig) -> Result<QuietDefectsPreflight> {
+    validate_entry_lifetime(cfg)?;
+    validate_shared_canary_config(cfg)
+}
+
+pub(in crate::runtime::runners) fn validate_shared_canary_config(
+    cfg: &EntropyLighterConfig,
+) -> Result<QuietDefectsPreflight> {
     cfg.validate_canary_live()?;
     let preflight = evaluate_quiet_defects_preflight(cfg);
     ensure!(
@@ -116,6 +132,7 @@ pub fn validate_canary_live(cfg: &EntropyLighterConfig) -> Result<QuietDefectsPr
 }
 
 pub fn build_check_json(cfg: &EntropyLighterConfig) -> Result<serde_json::Value> {
+    validate_entry_lifetime(cfg)?;
     let (lighter_cap, hl_cap) = verified_venue_capabilities()?;
     let corp_guard = cfg.corporate_actions.build_static_guard(&cfg.hl_coin);
     let quiet_defects = evaluate_quiet_defects_preflight(cfg);
@@ -127,6 +144,7 @@ pub fn build_check_json(cfg: &EntropyLighterConfig) -> Result<serde_json::Value>
         "lighter_market_id": cfg.lighter_market_id,
         "lighter_symbol": cfg.lighter_symbol,
         "execution_mode": cfg.execution_mode,
+        "entry_order_lifetime": "venue_ioc_only",
         "first_leg": cfg.first_leg,
         "dynamic_leg_switching": cfg.dynamic_leg_switching,
         "enforce_roundtrip_fee_gate": cfg.enforce_roundtrip_fee_gate,
@@ -213,9 +231,15 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
     if live {
         let _ = validate_canary_live(cfg)?;
     } else {
+        validate_entry_lifetime(cfg)?;
         cfg.validate()?;
     }
     report.push("config", true, "validated");
+    report.push(
+        "entry_order_lifetime",
+        true,
+        "venue IOC only on shared accounts",
+    );
 
     ExecutionJournal::check_clean_restart(&cfg.journal_path)?;
     report.push("journal", true, "clean restart");
@@ -303,25 +327,8 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
         "Lighter Core /api/v1/account returned code {}",
         lt_acct_resp.code
     );
-    let lt_acct = lt_acct_resp
-        .accounts
-        .into_iter()
-        .find(|a| a.index == lighter_creds.account_index())
-        .context("Lighter Core account missing from /api/v1/account")?;
-    let inv_lighter: Decimal = lt_acct
-        .positions
-        .iter()
-        .find(|p| p.market_id == cfg.lighter_market_id)
-        .map(|p| -> Result<Decimal> {
-            ensure!(
-                p.symbol == lighter_detail.symbol,
-                "Lighter position symbol mismatch"
-            );
-            let sz: Decimal = p.position.parse()?;
-            Ok(sz * Decimal::from(p.sign))
-        })
-        .transpose()?
-        .unwrap_or(Decimal::ZERO);
+    let lt_acct = lt_acct_resp.account(lighter_creds.account_index())?;
+    let inv_lighter = lt_acct.market_position(cfg.lighter_market_id, &lighter_detail.symbol)?;
 
     let lighter_tracker = Arc::new(OrderTracker::new());
     lighter_tracker.force_sync_position(inv_lighter.to_f64().unwrap_or(0.0));
@@ -519,11 +526,18 @@ pub async fn run_canary_preflight<C: Clock>(
 ) -> Result<()> {
     let cfg = load_config(config_path)?;
     let (handles, report) = run_preflight_checks(&cfg, env_path, false, clock).await?;
+    crate::daily_loss::DailyLossGuard::check_startup(
+        &cfg.daily_loss_state_path,
+        cfg.daily_loss_limit_pct,
+        handles.hl_equity_usd + handles.lighter_equity_usd,
+        crate::daily_loss::utc_day_from_ms(clock.now_unix_ms()),
+    )?;
     let quiet_defects = evaluate_quiet_defects_preflight(&cfg);
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
             "preflight": "OK",
+            "entry_order_lifetime": "venue_ioc_only",
             "report": report.summary_line(),
             "journal_clean": true,
             "network": cfg.network,
@@ -566,6 +580,7 @@ pub async fn run_canary_preflight<C: Clock>(
 mod tests {
     use super::*;
     use crate::exchanges::hyperliquid::OpenOrder;
+    use aleph_domain::VirtualClock;
 
     fn sample_hl_open_order(coin: &str, oid: u64) -> OpenOrder {
         OpenOrder {
@@ -637,5 +652,68 @@ mod tests {
             Some(true)
         );
         assert_eq!(is_hl_mempool_priority_eligible(None), None);
+    }
+
+    #[tokio::test]
+    async fn entry_lifetime_checked_before_credentials_and_preserves_protective_exits() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("config.entropy_lighter_basis.example.toml");
+        let mut cfg = load_config(&path).unwrap();
+        cfg.dry_run = false;
+        cfg.live_enabled = true;
+        let ext = cfg.track02_extensions.get_or_insert_with(Default::default);
+        ext.leg1_passive_exit_wait_ms = 100;
+        let ext_hybrid_wait = ext.hybrid_max_passive_wait_ms;
+        assert_eq!(
+            build_check_json(&cfg).unwrap()["entry_order_lifetime"],
+            "venue_ioc_only"
+        );
+        validate_canary_live(&cfg).unwrap();
+        use aleph_exec::{
+            ExecutionIntentKind::ReduceOnlyExit,
+            OmsTimeInForce::{Alo, Ioc},
+        };
+        assert_eq!(
+            cfg.passive_order_wait(cfg.first_leg, ReduceOnlyExit, Alo),
+            Some(std::time::Duration::from_millis(100))
+        );
+        assert_eq!(
+            cfg.passive_order_wait(cfg.first_leg, ReduceOnlyExit, Ioc),
+            None
+        );
+        assert_eq!(
+            cfg.passive_order_wait(cfg.first_leg.other(), ReduceOnlyExit, Alo),
+            Some(std::time::Duration::from_millis(ext_hybrid_wait))
+        );
+
+        cfg.track02_extensions
+            .as_mut()
+            .unwrap()
+            .leg1_passive_wait_ms = 100;
+        assert!(
+            build_check_json(&cfg)
+                .unwrap_err()
+                .to_string()
+                .contains("no verified cancel lease")
+        );
+        assert!(
+            validate_canary_live(&cfg)
+                .unwrap_err()
+                .to_string()
+                .contains("no verified cancel lease")
+        );
+        let error = run_preflight_checks(
+            &cfg,
+            Path::new("unavailable-synthetic-env"),
+            false,
+            &VirtualClock::new(1_700_000_000_000),
+        )
+        .await
+        .err()
+        .expect("credentials-only preflight must detect an unprotected entry");
+        assert!(
+            error.to_string().contains("no verified cancel lease"),
+            "{error:#}"
+        );
     }
 }

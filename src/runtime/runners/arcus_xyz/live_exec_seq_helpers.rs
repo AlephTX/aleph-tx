@@ -7,19 +7,18 @@ use super::live_exec::{
     reserve_and_journal_xyz_intent,
 };
 use super::live_exec_pair::{PairFinishParams, PairOrderMeta, finish_pair_is_and_halt};
-use super::live_reconcile::{LiveMutableState, LiveStaticCtx, record_gateway_latency};
+use super::live_reconcile::{LiveMutableState, LiveStaticCtx, observe_submission};
 use super::venues::{BudgetVenue, Valuation};
 use crate::exchanges::arcus::{LimitOrder, Side as ArcusSide, TimeInForce as ArcusTif};
 use crate::exchanges::hyperliquid::{OrderAction, OrderWire, PerpOrder, TimeInForce as HlTif};
 use crate::order_budget::LinkedLimitWeightPair;
-use crate::runtime::live_dispatch::dispatch_journaled_with_transport_async;
 use crate::strategy::arcus_xyz_basis::{
     ArcusLegIntent, ArcusSubmitOutcome, BasisJournalEvent, HlLegIntent, HlSubmitOutcome,
     ImplementationShortfallInput, ImplementationShortfallRecord, VerifiedLegTerminal,
     classify_arcus_submit, classify_hl_submit, quantize_arcus_limit_price,
 };
 use crate::strategy::oneleg::BasisVenue;
-use aleph_domain::{Clock, LatencyTrace, MonotonicNs, VenueId, VenueMarketId};
+use aleph_domain::{Clock, MonotonicNs, VenueId, VenueMarketId};
 use aleph_exec::{DispatchedOrder, ExecutionIntentKind};
 use anyhow::Result;
 use rust_decimal::Decimal;
@@ -190,13 +189,13 @@ pub(super) async fn submit_arcus_ioc_followup(
     state
         .order_budget
         .record_linked_dispatch(sent_ms, &[LinkedLimitWeightPair::unit("arcus")]);
-    let res = ctx.handles.arc_trading.submit_limit(prepared).await;
-    record_gateway_latency(
+    let res = observe_submission(
         ctx,
         decision_mono,
         signed_mono,
-        ctx.clock.now_monotonic_ns(),
-    );
+        ctx.handles.arc_trading.submit_limit(prepared),
+    )
+    .await;
     let submit = classify_arcus_submit(&res, &spec.client_id);
     let rate_limited = is_arcus_rate_limit(&res, &submit);
     let halted = update_multi_bucket_submit_budget(
@@ -256,13 +255,7 @@ pub(super) async fn submit_hl_ioc_followup(
     state
         .order_budget
         .record_linked_dispatch(sent_ms, &[LinkedLimitWeightPair::unit("hl")]);
-    let res = prepared.send().await;
-    record_gateway_latency(
-        ctx,
-        decision_mono,
-        signed_mono,
-        ctx.clock.now_monotonic_ns(),
-    );
+    let res = observe_submission(ctx, decision_mono, signed_mono, prepared.send()).await;
     let submit = classify_hl_submit(&res, spec.qty);
     let rate_limited = is_hl_rate_limit(&res, &HlSubmitOutcomeAdapter(&submit));
     let halted = update_multi_bucket_submit_budget(
@@ -398,9 +391,9 @@ pub(super) async fn dispatch_seq_leg1<T, Fut>(
     probe: &ShutdownSignalProbe<'_>,
     meta: SeqLeg1Meta,
     send_op: impl FnOnce() -> Fut,
-) -> Result<SeqLeg1Dispatch<T>>
+) -> Result<SeqLeg1Dispatch<Result<T>>>
 where
-    Fut: Future<Output = T>,
+    Fut: Future<Output = Result<T>>,
 {
     let sent_at_ms = meta.order.sent_at_ms;
     let journaled = reserve_and_journal_xyz_intent(ctx, state, meta.order)?;
@@ -413,22 +406,8 @@ where
         .order_budget
         .record_linked_dispatch(sent_at_ms, &[LinkedLimitWeightPair::unit(meta.venue_key)]);
     let exec_started_ns = ctx.clock.now_monotonic_ns().0;
-    let mut trace = LatencyTrace::new();
-    trace.set_strategy_decision(meta.decision_mono);
-    trace.set_risk_admitted(meta.decision_mono);
-    trace.set_signed(meta.signed_mono);
-    let (dispatched, res) = match dispatch_journaled_with_transport_async(
-        journaled,
-        Some(ctx.gateway),
-        &mut trace,
-        ctx.clock,
-        async { Ok::<_, std::convert::Infallible>(send_op().await) },
-    )
-    .await
-    {
-        Ok(pair) => pair,
-        Err((_cancelled, never)) => match never {},
-    };
+    let res = observe_submission(ctx, meta.decision_mono, meta.signed_mono, send_op()).await;
+    let dispatched = journaled.into_dispatched(ctx.clock.now_monotonic_ns());
     let leg1_ms = ctx
         .clock
         .now_monotonic_ns()

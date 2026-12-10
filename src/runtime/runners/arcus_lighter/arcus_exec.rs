@@ -28,23 +28,9 @@ struct PassiveWaitTarget<'a> {
     client_id: &'a str,
     order_id: Option<&'a str>,
     is_buy: bool,
+    is_entry: bool,
     limit_price: Decimal,
     budget: Duration,
-}
-
-fn passive_arcus_wait_budget(ctx: &LiveExecCtx<'_>, order: &LiveLegOrder<'_>) -> Option<Duration> {
-    (order.time_in_force == OmsTimeInForce::Alo).then(|| {
-        let wait_ms = ctx.handles.cfg.track02_extensions.map_or(0, |ext| {
-            if order.intent_kind == ExecutionIntentKind::RiskIncreasingEntry
-                && ext.leg1_passive_wait_ms > 0
-            {
-                ext.leg1_passive_wait_ms
-            } else {
-                ext.hybrid_max_passive_wait_ms
-            }
-        });
-        Duration::from_millis(wait_ms)
-    })
 }
 
 /// Returns `true` when Arcus private WS already confirmed a terminal order status.
@@ -59,10 +45,7 @@ async fn wait_passive_arcus_order(
     }
     let started = Instant::now();
     let cfg = &handles.cfg;
-    let floor = cfg
-        .track02_extensions
-        .and_then(|ext| ext.leg1_passive_cancel_edge_floor_bps);
-    let fees = cfg.passive_leg1_roundtrip_fee_bps();
+    let threshold_and_fees = cfg.passive_leg1_cancel_threshold_and_fees(target.is_entry);
     let book_cfg = cfg.to_basis_core_config();
     let (mut shm_feed, latch) = match monitor {
         Some(m) => (Some(m.shm_feed), Some(m.latch)),
@@ -79,7 +62,9 @@ async fn wait_passive_arcus_order(
         {
             return false;
         }
-        if let (Some(min_edge), Some(Some(feed))) = (floor, shm_feed.as_deref_mut()) {
+        if let (Some((threshold_bp, fees)), Some(Some(feed))) =
+            (threshold_and_fees, shm_feed.as_deref_mut())
+        {
             let now_ms = clock.now_unix_ms();
             let cancel_edge = match feed.read_books(cfg, now_ms) {
                 Some((ref pri, ref hedge))
@@ -87,7 +72,7 @@ async fn wait_passive_arcus_order(
                 {
                     match passive_leg1_net_edge_bps(target.is_buy, target.limit_price, hedge, fees)
                     {
-                        Some(edge) => edge < min_edge,
+                        Some(edge) => edge < threshold_bp,
                         None => true,
                     }
                 }
@@ -162,9 +147,7 @@ pub(crate) async fn execute_arcus_leg(
         .map_err(LegDispatchError::PreSubmit)?;
     trace.set_signed(ctx.clock.now_monotonic_ns());
     let sent_at_ms = ctx.clock.now_unix_ms();
-    trace.set_wire_sent(ctx.clock.now_monotonic_ns());
-    let submit_res = arc_trading.submit_limit(prepared).await;
-    trace.set_venue_ack(ctx.clock.now_monotonic_ns());
+    let submit_res = arc_trading.submit_limit_traced(prepared, trace).await;
 
     if let Err(ref err) = submit_res
         && err
@@ -224,7 +207,11 @@ pub(crate) async fn execute_arcus_leg(
     }
 
     if matches!(outcome, ArcusSubmitOutcome::GatewayAccepted { .. })
-        && let Some(wait_budget) = passive_arcus_wait_budget(ctx, order_req)
+        && let Some(wait_budget) = ctx.handles.cfg.passive_order_wait(
+            order_req.leg,
+            order_req.intent_kind,
+            order_req.time_in_force,
+        )
     {
         let ws_terminal = wait_passive_arcus_order(
             ctx.handles,
@@ -232,6 +219,7 @@ pub(crate) async fn execute_arcus_leg(
                 client_id: order_req.client_id,
                 order_id: oid_ref.as_deref(),
                 is_buy: order_req.is_buy,
+                is_entry: order_req.intent_kind == ExecutionIntentKind::RiskIncreasingEntry,
                 limit_price: norm_px,
                 budget: wait_budget,
             },
@@ -317,14 +305,19 @@ pub(crate) async fn execute_arcus_leg(
                         .await;
                 }
             }
-            verify_arcus_leg_terminal(
+            ArcusAccountEvidence {
+                direct: direct_ord.as_ref(),
+                open: &open_ords,
+                history: &hist_ords,
+                fills: &fills,
+                position: inv_arc,
+            }
+            .verify_terminal(
                 &intent,
                 &outcome,
-                direct_ord.as_ref(),
-                &open_ords,
-                &hist_ords,
-                &fills,
-                inv_arc,
+                oid_ref.as_deref(),
+                &ctx.handles.arc_market.quote_asset,
+                ctx.telemetry.as_ref(),
             )
         }
         .await;
@@ -369,3 +362,48 @@ pub(crate) async fn execute_arcus_leg(
         order_req.client_id
     )))
 }
+
+struct ArcusAccountEvidence<'a> {
+    direct: Option<&'a crate::exchanges::arcus::Order>,
+    open: &'a [crate::exchanges::arcus::Order],
+    history: &'a [crate::exchanges::arcus::Order],
+    fills: &'a [crate::exchanges::arcus::Fill],
+    position: Decimal,
+}
+
+impl ArcusAccountEvidence<'_> {
+    fn verify_terminal(
+        &self,
+        intent: &ArcusLegIntent,
+        submit: &ArcusSubmitOutcome,
+        receipt_oid: Option<&str>,
+        quote_asset: &str,
+        telemetry: Option<&crate::telemetry_sink::basis::BasisTelemetry>,
+    ) -> Result<Option<crate::strategy::arcus_xyz_basis::VerifiedLegTerminal>> {
+        let terminal = verify_arcus_leg_terminal(
+            intent,
+            submit,
+            self.direct,
+            self.open,
+            self.history,
+            self.fills,
+            self.position,
+        )?;
+        if let (Some(verified), Some(sink)) = (&terminal, telemetry)
+            && verified.filled_qty > Decimal::ZERO
+            && let Some(oid) = receipt_oid.or_else(|| {
+                self.history
+                    .iter()
+                    .find(|o| o.client_id.as_deref() == Some(intent.client_id.as_str()))
+                    .map(|o| o.order_id.as_str())
+            })
+        {
+            sink.verified_arcus_fills(intent, oid, verified.filled_qty, quote_asset, self.fills);
+        }
+        Ok(terminal)
+    }
+}
+
+#[cfg(test)]
+#[path = "arcus_fill_tests.rs"]
+mod fill_tests;

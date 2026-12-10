@@ -3,8 +3,8 @@ use crate::daily_loss::DailyLossGuard;
 use crate::exchanges::hyperliquid;
 use crate::runtime::runners::arcus_xyz::risk::{
     EquityBasis, HardCapPolicy, MtmStopStore, PersistentHaltGate, StateBinding, account_scopes,
-    compute_dynamic_max_notional_usd, enforce_rts6_startup_gates, persist_mtm_stop,
-    run_manual_unlock, update_dynamic_equity_cap,
+    compute_dynamic_max_notional_usd, enforce_rts6_startup_gates, open_live_daily_loss,
+    persist_mtm_stop, run_manual_unlock, update_dynamic_equity_cap,
 };
 use crate::runtime::runners::arcus_xyz::{
     Command, append_path_suffix, effective_halt_state_path, parse_command,
@@ -61,6 +61,29 @@ fn shared_venue_account_excludes_an_independent_runner_until_drop() {
     assert!(lock_state_file(&root.join(&b[1])).is_err());
     drop(locks);
     assert!(lock_state_file(&root.join(&b[1])).is_ok());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn startup_preview_leaves_new_state_absent_and_live_breach_survives_utc_rollover() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let mut cfg = example_cfg();
+    cfg.daily_loss_state_path = root.join("guard");
+    cfg.hard_cap_file_path = None;
+    cfg.daily_loss_limit_pct = 0.05;
+    let scope = account_scopes("testnet", "synthetic", 0, "synthetic");
+    let (_, is_new) = EquityBasis::read(&cfg, &scope, Decimal::from(1000)).unwrap();
+    assert!(is_new);
+    DailyLossGuard::check_startup(&cfg.daily_loss_state_path, 0.05, 1000.0, 1).unwrap();
+    assert!(!root.exists());
+
+    let halt_path = Some(root.join("halt"));
+    let mut gate = PersistentHaltGate::open(halt_path.clone()).unwrap();
+    open_live_daily_loss(&cfg, &mut gate, 1000.0, 1, 86_400_000).unwrap();
+    assert!(open_live_daily_loss(&cfg, &mut gate, 900.0, 1, 86_401_000).is_err());
+    let mut reopened = PersistentHaltGate::open(halt_path).unwrap();
+    assert!(open_live_daily_loss(&cfg, &mut reopened, 1000.0, 2, 172_800_000).is_err());
+    assert!(reopened.can_resume(172_800_000).is_err());
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -175,6 +198,28 @@ fn wp1b_daily_loss_valuation_uses_configured_arcus_fee_rate_without_phantom_5bp(
 }
 
 #[test]
+fn failed_operator_unlock_keeps_the_halt_in_memory_and_on_restart() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let path = root.join("halt");
+    let mut gate = PersistentHaltGate::open(Some(path.clone())).unwrap();
+    gate.record_sticky_breach(50, "synthetic breach").unwrap();
+    let saved = root.join("saved");
+    fs::rename(&path, &saved).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(gate.manual_unlock(100, "synthetic verification").is_err());
+    assert!(gate.can_resume(200).is_err());
+    fs::remove_dir(&path).unwrap();
+    fs::rename(saved, &path).unwrap();
+    assert!(
+        PersistentHaltGate::open(Some(path))
+            .unwrap()
+            .can_resume(201)
+            .is_err()
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn wp3_rts6_readonly_hard_cap_dynamic_equity_cap_and_sticky_halt_gate() {
     use crate::runtime::runners::arcus_xyz::risk::HaltClassification;
 
@@ -195,6 +240,30 @@ fn wp3_rts6_readonly_hard_cap_dynamic_equity_cap_and_sticky_halt_gate() {
     }
     let cap = HardCapPolicy::load_readonly(&cap_path).unwrap();
     assert_eq!(cap.max_position_usd, 1000.0);
+
+    let mut profile = example_cfg();
+    profile.hard_cap_file_path = Some(cap_path.clone());
+    profile.canary_max_order_usd = cap.max_order_usd;
+    profile.max_notional_usd = cap.max_position_usd;
+    profile.canary_max_total_notional_usd = cap.max_total_notional_usd;
+    profile.daily_loss_limit_pct = cap.max_daily_loss_pct;
+    profile.equity_weight = cap.equity_weight;
+    HardCapPolicy::check_profile(&profile).unwrap();
+    profile.max_notional_usd += 1.0;
+    assert!(
+        HardCapPolicy::check_profile(&profile)
+            .unwrap_err()
+            .to_string()
+            .contains("position")
+    );
+    profile.max_notional_usd = cap.max_position_usd;
+    profile.equity_weight += 0.01;
+    assert!(
+        HardCapPolicy::check_profile(&profile)
+            .unwrap_err()
+            .to_string()
+            .contains("equity_weight")
+    );
 
     let dyn_cap = compute_dynamic_max_notional_usd(0.5, 1_200.0, 200.0, 900.0, 100.0, 2.0);
     assert!((dyn_cap - 800.0).abs() < 1e-9);
@@ -528,6 +597,80 @@ fn release_on_verified_terminal_retains_lots_when_verification_fails() {
     assert_eq!(ledger.reserved_lots(), SizeLots::new(100));
     release_on_verified_terminal(d2, Ok(()), "seq_arc_leg1_terminal").unwrap();
     assert_eq!(ledger.reserved_lots(), SizeLots::new(50));
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn preflight_tail_risk_rejects_halt_and_permits_reduce_only() {
+    use super::super::preflight::ensure_preflight_tail_risk;
+    use crate::strategy::tail_risk::{AdlRiskLevel, TailRiskAction, TailRiskAssessment};
+
+    let halt = TailRiskAssessment {
+        action: TailRiskAction::HaltAndFlatten,
+        reasons: vec!["depeg_halt".to_owned()],
+        max_margin_util: 0.95,
+        min_liq_buffer_bps: Some(50.0),
+        equity_imbalance_ratio: 0.2,
+        max_depeg_bps: 120.0,
+        worst_adl_level: AdlRiskLevel::High,
+        distinct_collateral_assets: vec!["USDC".to_owned(), "USDG".to_owned()],
+    };
+    assert!(ensure_preflight_tail_risk(&halt).is_err());
+
+    let reduce_only = TailRiskAssessment {
+        action: TailRiskAction::ReduceOnly,
+        reasons: vec!["missing_live_peg_sources".to_owned()],
+        max_margin_util: 0.1,
+        min_liq_buffer_bps: None,
+        equity_imbalance_ratio: 0.0,
+        max_depeg_bps: 0.0,
+        worst_adl_level: AdlRiskLevel::Low,
+        distinct_collateral_assets: vec!["USDC".to_owned(), "USDG".to_owned()],
+    };
+    assert!(ensure_preflight_tail_risk(&reduce_only).is_ok());
+}
+
+#[test]
+fn hard_cap_rejection_before_daily_loss_open_preserves_state_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir_all(&root).unwrap();
+    let mut cfg = example_cfg();
+    cfg.daily_loss_state_path = root.join("guard");
+    cfg.halt_state_path = Some(root.join("halt"));
+    let policy_path = root.join("policy.json");
+    fs::write(
+        &policy_path,
+        serde_json::to_vec(&HardCapPolicy {
+            max_order_usd: 1.0,
+            max_position_usd: 1.0,
+            max_total_notional_usd: 1.0,
+            max_daily_loss_pct: 0.01,
+            equity_weight: 0.5,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o444)).unwrap();
+    cfg.hard_cap_file_path = Some(policy_path);
+
+    let before = serde_json::json!({
+        "utc_day": 1,
+        "start_equity": 1000.0,
+        "breached": false
+    });
+    fs::write(
+        &cfg.daily_loss_state_path,
+        serde_json::to_vec(&before).unwrap(),
+    )
+    .unwrap();
+    let before_bytes = fs::read(&cfg.daily_loss_state_path).unwrap();
+
+    let mut gate = PersistentHaltGate::open(cfg.halt_state_path.clone()).unwrap();
+    assert!(open_live_daily_loss(&cfg, &mut gate, 1000.0, 2, 172_800_000).is_err());
+    assert_eq!(fs::read(&cfg.daily_loss_state_path).unwrap(), before_bytes);
 
     let _ = fs::remove_dir_all(root);
 }

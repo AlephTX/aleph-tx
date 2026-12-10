@@ -15,13 +15,10 @@ use crate::exchanges::arcus::{
 };
 use crate::exchanges::lighter::trading::LighterTrading;
 use crate::runtime::app_harness::clock_to_monotonic_instant;
-use crate::runtime::live_gateway::{LiveGatewayBackend, LiveGatewayOp};
 use crate::strategy::arcus_rh_turnover::{
     CancelRpcOutcome, OrderSide, VenueBook, is_terminal_order_status,
 };
-use crate::transport::http_rest::RestOutcome;
-use aleph_domain::{Clock, SystemClock, VenueId, VenueMarketId};
-use aleph_exec::{GatewayError, ReconcileSnapshot};
+use aleph_domain::{Clock, SystemClock};
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
@@ -151,11 +148,7 @@ impl LiveVenueApi {
             "Lighter-RH /api/v1/account returned code {}",
             parsed.code
         );
-        parsed
-            .accounts
-            .into_iter()
-            .find(|a| a.index == self.rh_account_idx)
-            .context("Lighter-RH account missing from /api/v1/account")
+        parsed.account(self.rh_account_idx)
     }
 
     pub(crate) fn classify_cancel_receipt(receipt: arcus::OrderReceipt) -> CancelRpcOutcome {
@@ -527,34 +520,5 @@ impl CanaryVenueApi for LiveVenueApi {
 
     fn rh_set_max_worst_case_position(&self, max_pos: f64) {
         self.lighter_trading.set_max_worst_case_position(max_pos);
-    }
-}
-
-pub(crate) struct NoopLiveGatewayBackend<C: Clock> {
-    pub(crate) venue_id: VenueId,
-    pub(crate) clock: C,
-}
-
-#[async_trait]
-impl<C: Clock + 'static> LiveGatewayBackend for NoopLiveGatewayBackend<C> {
-    async fn execute_http_op(&self, _op: &LiveGatewayOp, _trace: [u64; 7]) -> RestOutcome {
-        RestOutcome::Rejected {
-            status: 501,
-            message: "direct CanaryVenueApi executors handle REST dispatch".to_owned(),
-        }
-    }
-
-    async fn reconcile_open_orders(
-        &self,
-        market_id: VenueMarketId,
-    ) -> Result<ReconcileSnapshot, GatewayError> {
-        let now_ns = self.clock.now_unix_ns();
-        Ok(ReconcileSnapshot {
-            venue_id: self.venue_id,
-            market_id,
-            observed_unix_ns: now_ns,
-            open_orders: Vec::new(),
-            fill_watermark_unix_ns: now_ns,
-        })
     }
 }

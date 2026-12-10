@@ -425,13 +425,14 @@ impl EntropyLighterWsBundle {
                 "rest_fallback"
             };
             let res = lt
-                .place_order_ws_preferred(params, Some(&mut *ws), now_ms, |id| {
-                    trace.set_signed(clock.now_monotonic_ns());
-                    trace.set_wire_sent(clock.now_monotonic_ns());
-                    on_signed(id)
-                })
+                .place_order_ws_preferred_traced(
+                    params,
+                    Some(&mut *ws),
+                    now_ms,
+                    on_signed,
+                    Some(trace),
+                )
                 .await;
-            trace.set_venue_ack(clock.now_monotonic_ns());
             if let Err(PlaceOrderPreSendError::PostSign { ref err, .. })
             | Err(PlaceOrderPreSendError::PreSubmit(ref err)) = res
             {

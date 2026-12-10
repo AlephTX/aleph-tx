@@ -21,6 +21,100 @@ use std::fs;
 use std::time::Duration;
 
 #[tokio::test]
+async fn startup_loss_then_recovery_cannot_rearm_the_same_day_or_send_venue_writes() {
+    let clock = VirtualClock::new(1_704_067_200_000);
+    let dir = test_dir("restart_loss");
+    let shm_path = dir.join("bbo.shm");
+    let book = Some((99.99, 100.01, 5.0, 5.0, clock.now_unix_ns()));
+    write_test_shm_file(&shm_path, 1005, 7, 8, book, book);
+    let mut cfg = base_live_test_cfg(&dir, &shm_path);
+    cfg.daily_loss_limit_pct = 0.05;
+    let day = crate::daily_loss::utc_day_from_ms(clock.now_unix_ms());
+    DailyLossGuard::open(Some(cfg.daily_loss_state_path.clone()), 0.05, 500.0, day).unwrap();
+    let server = spawn_fake_venue(FakeVenueState {
+        arcus_equity: 200.0,
+        rh_equity: 200.0,
+        ..Default::default()
+    })
+    .await;
+    let api = HttpFakeVenueApi::with_clock(server.base_url.clone(), clock.clone());
+    for balance in [200.0, 350.0] {
+        server.state.lock().await.arcus_equity = balance;
+        let err = run_canary_live_with_api(
+            &cfg,
+            true,
+            &api,
+            std::future::pending::<&'static str>(),
+            CanaryLoopOptions {
+                max_ticks: Some(1),
+                ..Default::default()
+            },
+            &clock,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("daily loss"), "{err:#}");
+        ExecutionJournal::check_clean_restart(&cfg.journal_path).unwrap();
+        assert!(
+            server
+                .state
+                .lock()
+                .await
+                .seen_paths
+                .iter()
+                .all(|req| req.starts_with("GET "))
+        );
+    }
+    DailyLossGuard::check_startup(&cfg.daily_loss_state_path, 0.05, 550.0, day + 1).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn failed_first_lease_receipt_blocks_restart_before_any_further_venue_request() {
+    let clock = VirtualClock::new(1_704_067_200_000);
+    let dir = test_dir("first_lease_unknown");
+    let shm_path = dir.join("bbo.shm");
+    let book = Some((99.99, 100.01, 5.0, 5.0, clock.now_unix_ns()));
+    write_test_shm_file(&shm_path, 1005, 7, 8, book, book);
+    let cfg = base_live_test_cfg(&dir, &shm_path);
+    let mut venue = FakeVenueState {
+        arcus_equity: 250.0,
+        rh_equity: 250.0,
+        ..Default::default()
+    };
+    venue
+        .next_schedule_responses
+        .push_back((200, json!({"unexpected":"receipt"})));
+    let server = spawn_fake_venue(venue).await;
+    let api = HttpFakeVenueApi::with_clock(server.base_url.clone(), clock.clone());
+    let run = || {
+        run_canary_live_with_api(
+            &cfg,
+            true,
+            &api,
+            std::future::pending::<&'static str>(),
+            CanaryLoopOptions {
+                max_ticks: Some(1),
+                ..Default::default()
+            },
+            &clock,
+        )
+    };
+    assert!(run().await.is_err());
+    let after_first = server.state.lock().await.seen_paths.clone();
+    let writes: Vec<_> = after_first
+        .iter()
+        .filter(|req| req.starts_with("POST "))
+        .collect();
+    assert_eq!(writes, ["POST /v1/scheduleCancel"]);
+    assert!(ExecutionJournal::check_clean_restart(&cfg.journal_path).is_err());
+    let err = run().await.unwrap_err();
+    assert!(err.to_string().contains("dirty journal"), "{err:#}");
+    assert_eq!(server.state.lock().await.seen_paths, after_first);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn fake_venue_arcus_429_writes_shutdown_unverified_and_blocks_restart() {
     assert_eq!(
         replay_arcus_rate_limit().await,
@@ -85,6 +179,27 @@ async fn replay_arcus_rate_limit() -> String {
     let persisted: serde_json::Value =
         serde_json::from_slice(&fs::read(&cfg.daily_loss_state_path).unwrap()).unwrap();
     assert_eq!(persisted["utc_day"], 738886); // Gregorian day from CE
+    let prior_requests = server.state.lock().await.seen_paths.len();
+    clock.advance_ms(86_400_000);
+    let next_day_restart = run_canary_live_with_api(
+        &cfg,
+        true,
+        &api,
+        std::future::pending::<&'static str>(),
+        CanaryLoopOptions {
+            max_ticks: Some(1),
+            ..Default::default()
+        },
+        &clock,
+    )
+    .await
+    .expect_err("a new UTC day must not clear unverified orders");
+    assert!(next_day_restart.to_string().contains("dirty journal"));
+    assert_eq!(server.state.lock().await.seen_paths.len(), prior_requests);
+    assert_eq!(fs::read_to_string(&cfg.journal_path).unwrap(), journal_raw);
+    let after_restart: serde_json::Value =
+        serde_json::from_slice(&fs::read(&cfg.daily_loss_state_path).unwrap()).unwrap();
+    assert_eq!(after_restart, persisted);
     let _ = fs::remove_dir_all(&dir);
     journal_raw
 }

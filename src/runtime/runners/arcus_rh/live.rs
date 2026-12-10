@@ -10,9 +10,7 @@ use super::preflight::{
     validate_lighter_rh_env,
 };
 use super::reconcile::handle_private_ws_event;
-use super::venues::{
-    CanaryVenueApi, LiveVenueApi, NoopLiveGatewayBackend, ensure_rh_standard_account,
-};
+use super::venues::{CanaryVenueApi, LiveVenueApi, ensure_rh_standard_account};
 use super::{
     arcus_network, build_cancel_lease_policy, build_http_client, build_rh_budget,
     lighter_hedge_base_url, read_env_map, read_shm_books_raw, validate_lot_multiple,
@@ -31,7 +29,7 @@ use crate::order_budget::{
 };
 use crate::runtime::app_harness::{ProcessLockGuard, lock_current_memory, pin_current_thread_core};
 use crate::runtime::live_dispatch::default_live_exposure_ledger;
-use crate::runtime::live_gateway::LiveVenueGateway;
+use crate::runtime::live_gateway::{DirectLegGatewayBackend, LiveVenueGateway};
 use crate::runtime::runners::common_preflight::validate_arcus_market_preflight;
 use crate::shm_reader::{NUM_SYMBOLS, ShmReader};
 use crate::strategy::arcus_rh_turnover::{
@@ -151,17 +149,6 @@ pub(crate) async fn init_live_runtime<C: Clock + 'static>(
         Some(api.arcus_market_id()),
         build_cancel_lease_policy(cfg),
     )?;
-    if cfg.require_arcus_cancel_lease {
-        api.arcus_renew_cancel_lease(&mut lease).await?;
-        arcus_budget.record_schedule_cancel();
-    }
-
-    journal.append(&turnover_session_start_record(
-        cfg,
-        session_epoch,
-        clock.now_unix_ms(),
-    )?)?;
-
     let mut engine = ArcusRhTurnoverEngine::new_live(cfg.clone())?;
     engine.reconcile_positions(clock.now_unix_ms(), inv_arc, inv_rh)?;
 
@@ -170,11 +157,21 @@ pub(crate) async fn init_live_runtime<C: Clock + 'static>(
     let gateway = LiveVenueGateway::http_only(
         VenueId::ARCUS,
         clock.clone(),
-        Arc::new(NoopLiveGatewayBackend {
-            venue_id: VenueId::ARCUS,
-            clock: clock.clone(),
-        }),
+        Arc::new(DirectLegGatewayBackend),
     )?;
+
+    let pretrade = PreTradeRiskPipeline::new(cfg.max_inventory_usd)?;
+    // A missing lease receipt leaves a venue-side mutation unresolved on restart.
+    journal.append(&turnover_session_start_record(
+        cfg,
+        session_epoch,
+        clock.now_unix_ms(),
+    )?)?;
+
+    if cfg.require_arcus_cancel_lease {
+        api.arcus_renew_cancel_lease(&mut lease).await?;
+        arcus_budget.record_schedule_cancel();
+    }
 
     let now_init_ms = clock.now_unix_ms();
     Ok(LiveCanaryRuntime {
@@ -190,7 +187,7 @@ pub(crate) async fn init_live_runtime<C: Clock + 'static>(
             last_fills_poll_ms: 0,
         },
         ws_state: PrivateWsRecoveryState::new(last_fill_ts_us),
-        pretrade: PreTradeRiskPipeline::new(cfg.max_inventory_usd)?,
+        pretrade,
         exposure_ledger: default_live_exposure_ledger(),
         active_reservations: HashMap::new(),
         lease,

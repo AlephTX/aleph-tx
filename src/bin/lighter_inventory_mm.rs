@@ -1,5 +1,7 @@
 //! Lighter inventory market maker and supervised trading entry point.
 
+#[path = "lighter_inventory_mm/owner_fd.rs"]
+mod owner_fd;
 #[path = "lighter_inventory_mm/session.rs"]
 mod session;
 

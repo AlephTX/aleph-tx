@@ -1,0 +1,328 @@
+use super::*;
+use crate::strategy::arcus_xyz_basis::{arcus_margin_snapshot, hl_margin_snapshot};
+use aleph_domain::SystemClock;
+
+const NOW: u64 = 1_700_000_000_000;
+
+fn record(snapshot: &mut PegSnapshot, slot: usize, at: u64, px: f64, id: u64) {
+    snapshot.slots[slot].observe(
+        Some(Trade {
+            source_ms: at,
+            price: px,
+            id,
+        }),
+        NOW,
+        TailRiskConfig::default().max_future_skew_ms,
+    );
+}
+
+fn assess(snapshot: &PegSnapshot, now_ms: u64) -> TailRiskAssessment {
+    let venues = [
+        arcus_margin_snapshot(1000.0, 0.0, None),
+        hl_margin_snapshot(1000.0, 0.0, None),
+    ];
+    snapshot
+        .assess(now_ms, &venues, &TailRiskConfig::default())
+        .unwrap()
+}
+
+#[test]
+fn public_trade_payloads_use_exchange_time_and_trade_id() {
+    let kraken = json!({"error": [], "result": {"USDGUSD": [["1.001","17",1700000000.125,"b","l","",42]], "last":"opaque"}});
+    let trade = MARKETS[0].decode(&kraken).unwrap();
+    assert_eq!(
+        (trade.source_ms, trade.id, trade.price),
+        (NOW + 125, 42, 1.001)
+    );
+    assert!(MARKETS[2].decode(&kraken).is_none());
+    assert!(
+        MARKETS[0]
+            .decode(&json!({"error":["E"],"result":kraken["result"]}))
+            .is_none()
+    );
+    let bitstamp = json!([{"price":"1.0","tid":"5","date":"1700000000"},
+        {"price":"0.99","tid":"7","date":"1700000000"}, {"price":"1.02","tid":"1","date":"1699999999"}]);
+    let trade = MARKETS[1].decode(&bitstamp).unwrap();
+    assert_eq!((trade.source_ms, trade.id, trade.price), (NOW, 7, 0.99));
+    for malformed in [
+        json!([]),
+        json!([{"price":"NaN","tid":"7","date":"1700000000"}]),
+        json!([{"price":"1","tid":7}]),
+    ] {
+        assert!(MARKETS[1].decode(&malformed).is_none());
+    }
+}
+
+#[test]
+fn independent_fresh_exchange_votes_are_required_for_each_asset() {
+    let mut snapshot = PegSnapshot::default();
+    for id in [1, 2, 3] {
+        record(&mut snapshot, 0, NOW, 1.0, id);
+    }
+    record(&mut snapshot, 2, NOW, 1.0, 1);
+    record(&mut snapshot, 3, NOW, 1.0, 1);
+    let risk = assess(&snapshot, NOW);
+    assert_eq!(risk.action, TailRiskAction::ReduceOnly);
+    assert_eq!(risk.reasons, ["insufficient_peg_quorum:USDG"]);
+    record(&mut snapshot, 1, NOW, 1.0, 1);
+    assert_eq!(assess(&snapshot, NOW).action, TailRiskAction::Normal);
+    let max_age = TailRiskConfig::default().max_peg_age_ms;
+    assert_eq!(
+        assess(&snapshot, NOW + max_age).action,
+        TailRiskAction::Normal
+    );
+    // Receiving identical trades never renews their exchange timestamps.
+    let repeated = snapshot.slots[0].trade;
+    snapshot.slots[0].observe(repeated, NOW + max_age + 1, 5000);
+    assert_eq!(
+        assess(&snapshot, NOW + max_age + 1).action,
+        TailRiskAction::ReduceOnly
+    );
+}
+
+#[test]
+fn future_and_regressing_trade_times_cannot_vote_and_failed_polls_preserve_halts() {
+    let mut snapshot = PegSnapshot::default();
+    for index in 0..4 {
+        record(&mut snapshot, index, NOW, 1.0, 10);
+    }
+    let skew = TailRiskConfig::default().max_future_skew_ms;
+    record(&mut snapshot, 1, NOW + skew + 1, 1.0, 11);
+    assert_eq!(
+        assess(&snapshot, NOW + skew + 1).action,
+        TailRiskAction::ReduceOnly
+    );
+    record(&mut snapshot, 1, NOW - 1, 1.0, 12);
+    assert_eq!(assess(&snapshot, NOW).action, TailRiskAction::ReduceOnly);
+    record(&mut snapshot, 0, NOW, 0.95, 11);
+    snapshot.slots[0].observe(None, NOW, skew);
+    let risk = assess(&snapshot, NOW);
+    assert_eq!(risk.action, TailRiskAction::HaltAndFlatten);
+    assert!(
+        risk.reasons
+            .contains(&"stablecoin_depeg_halt:USDG".to_string())
+    );
+    assert!(
+        risk.reasons
+            .contains(&"insufficient_peg_quorum:USDG".to_string())
+    );
+}
+
+#[tokio::test]
+async fn disabled_legacy_feed_and_preflight_remain_reduce_only() {
+    let rx = start_feed(false, 0, SystemClock).unwrap();
+    assert!(rx.has_changed().is_err());
+    let preflight = probe_once(false, 0, &SystemClock).await.unwrap();
+    for snapshot in [*rx.borrow(), preflight] {
+        let risk = assess(&snapshot, NOW);
+        assert_eq!(risk.action, TailRiskAction::ReduceOnly);
+        assert!(
+            risk.reasons
+                .contains(&"missing_peg_coverage:USDC".to_string())
+        );
+    }
+}
+
+#[tokio::test]
+async fn entry_admitted_at_decision_is_blocked_at_dispatch_when_quorum_disappears() {
+    use super::super::live_exec::{DispatchLoopStep, ShutdownSignalProbe, dispatch_live_action};
+    use super::super::live_gates::check_tail_risk_gate;
+    use super::super::live_reconcile::LiveStaticCtx;
+    use super::super::tests::seq::setup_test_env;
+    use crate::runtime::app_harness::ShutdownLatch;
+    use crate::runtime::live_dispatch::default_live_exposure_ledger;
+    use crate::strategy::arcus_xyz_basis::BasisAction;
+    use std::sync::{Arc, Mutex};
+    let root = std::env::temp_dir().join(format!("xyz-peg-check-{}", uuid::Uuid::new_v4()));
+    let (cfg, handles, journal, gateway, mut state, valuation) = setup_test_env(
+        "http://127.0.0.1:1".into(),
+        "http://127.0.0.1:1".into(),
+        &root,
+        100.into(),
+        101.into(),
+        100.into(),
+        101.into(),
+    );
+    let clock = SystemClock;
+    let now = clock.now_unix_ms();
+    let mut snapshot = PegSnapshot::default();
+    for slot in &mut snapshot.slots {
+        slot.observe(
+            Some(Trade {
+                price: 1.0,
+                source_ms: now,
+                id: 42,
+            }),
+            now,
+            0,
+        );
+    }
+    let (tx, pegs) = watch::channel(snapshot);
+    let ctx = LiveStaticCtx {
+        pegs,
+        handles: &handles,
+        cfg: &cfg,
+        journal: &journal,
+        exposure_ledger: default_live_exposure_ledger(),
+        telemetry: None,
+        session_start_equity: 1000.0,
+        gateway: &gateway,
+        clock: &clock,
+    };
+    let entry = BasisAction::EnterPairIoc {
+        direction_arcus_buy: true,
+        qty: 1.into(),
+        arcus_limit_px: 101.into(),
+        xyz_limit_px: 100.into(),
+        raw_edge_bp: 20.0,
+        req_edge_bp: 5.0,
+        brake_scale: 1.0,
+    };
+    assert!(
+        !check_tail_risk_gate(&ctx, &mut state, &valuation, &entry, now, true, false)
+            .await
+            .unwrap()
+    );
+    tx.send_modify(|snapshot| snapshot.slots[1].observe(None, now, 0));
+    let probe = ShutdownSignalProbe {
+        latch: &ShutdownLatch::new(),
+        signal_name: &Arc::new(Mutex::new("test")),
+    };
+    let before = std::fs::read(&cfg.journal_path).unwrap();
+    let step = dispatch_live_action(&ctx, &mut state, &valuation, entry, now, true, &probe)
+        .await
+        .unwrap();
+    assert!(matches!(step, DispatchLoopStep::Continue));
+    assert_eq!(std::fs::read(&cfg.journal_path).unwrap(), before);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn legacy_profile_omitting_public_peg_option_deserializes_disabled() {
+    let example = include_str!("../../../../../config.arcus_xyz_basis.example.toml");
+    let legacy = example.replace("live_peg_sources_enabled = false", "");
+    let cfg: crate::strategy::arcus_xyz_basis::ArcusXyzBasisConfig =
+        toml::from_str(&legacy).unwrap();
+    assert!(!cfg.live_peg_sources_enabled);
+}
+
+#[test]
+fn enabling_real_peg_inputs_enforces_the_topology_policy_even_on_direct_canary_start() {
+    let mut cfg = super::super::tests::example_cfg();
+    cfg.dry_run = false;
+    cfg.live_peg_sources_enabled = true;
+    cfg.tail_risk.depeg_reduce_only_bps = 31.0;
+    assert!(
+        cfg.validate_canary_caps()
+            .unwrap_err()
+            .to_string()
+            .contains("depeg_reduce_only_bps")
+    );
+    cfg.tail_risk.depeg_reduce_only_bps = 30.0;
+    cfg.tail_risk.depeg_halt_bps = 76.0;
+    assert!(
+        cfg.validate_canary_caps()
+            .unwrap_err()
+            .to_string()
+            .contains("depeg_halt_bps")
+    );
+}
+
+#[tokio::test]
+async fn public_probe_http_failures_invalid_json_and_oversize_never_supply_votes() {
+    use super::super::tests::seq::spawn_mock_json;
+    use aleph_domain::VirtualClock;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let faults = Arc::new(AtomicBool::new(false));
+    let enabled = Arc::clone(&faults);
+    let (url, server) = spawn_mock_json(move |path, _| {
+        if enabled.load(Ordering::Relaxed) {
+            match path {
+                "/0" => return (503, "Unavailable", "{}".into()),
+                "/1" => return (200, "OK", "<html>".into()),
+                "/2" => return (200, "OK", "x".repeat(MAX_BODY_BYTES + 1)),
+                _ => {}
+            }
+        }
+        let body = match path {
+            "/0" => json!({"error":[],"result":{"USDGUSD":[["1.0","5",1700000000,"b","l","",42]],"last":"123"}}),
+            "/2" => json!({"error":[],"result":{"USDCUSD":[["1.0","5",1700000000,"b","l","",43]],"last":"124"}}),
+            "/1" | "/3" => json!([{"date":"1700000000","price":"1.0","tid":"123","amount":"2","type":"1"}]),
+            _ => panic!("unexpected request"),
+        };
+        (200, "OK", body.to_string())
+    }).await;
+    let urls: [String; 4] = std::array::from_fn(|i| format!("{url}/{i}"));
+    let markets = std::array::from_fn(|i| Market {
+        url: &urls[i],
+        ..MARKETS[i]
+    });
+    let client = build_http_client(&HttpRestConfig::default()).unwrap();
+    let clock = VirtualClock::new(NOW);
+    let complete = probe_markets(&markets, &client, 0, &clock).await;
+    assert_eq!(assess(&complete, NOW).action, TailRiskAction::Normal);
+    faults.store(true, Ordering::Relaxed);
+    let partial = probe_markets(&markets, &client, 0, &clock).await;
+    let coverage = partial.coverage(NOW, &TailRiskConfig::default());
+    assert_eq!(coverage["fresh_sources"], json!({"USDG":0,"USDC":1}));
+    assert_eq!(assess(&partial, NOW).action, TailRiskAction::ReduceOnly);
+    server.abort();
+}
+
+#[tokio::test]
+async fn bitstamp_minute_first_falls_back_to_hour_only_when_empty() {
+    use super::super::tests::seq::spawn_mock_json;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    let hour_hits = Arc::new(AtomicUsize::new(0));
+    let minute_empty = Arc::new(AtomicBool::new(false));
+    let hour_hits_srv = Arc::clone(&hour_hits);
+    let minute_empty_srv = Arc::clone(&minute_empty);
+    let (base, server) = spawn_mock_json(move |path, _| match path {
+        "/minute" => {
+            if minute_empty_srv.load(Ordering::Relaxed) {
+                (200, "OK", "[]".into())
+            } else {
+                (
+                    200,
+                    "OK",
+                    json!([{"date":"1700000001","price":"1.0001","tid":"88"}]).to_string(),
+                )
+            }
+        }
+        "/hour" => {
+            hour_hits_srv.fetch_add(1, Ordering::Relaxed);
+            (
+                200,
+                "OK",
+                json!([{"date":"1700000000","price":"0.9999","tid":"77"}]).to_string(),
+            )
+        }
+        _ => panic!("unexpected path {path}"),
+    })
+    .await;
+    let minute_url = format!("{base}/minute");
+    let hour_url = format!("{base}/hour");
+    let market = Market {
+        exchange: Exchange::Bitstamp,
+        asset: "USDC",
+        url: &minute_url,
+        fallback_url: Some(&hour_url),
+    };
+    let client = build_http_client(&HttpRestConfig::default()).unwrap();
+    let t1 = market.fetch(&client).await.unwrap();
+    assert_eq!(t1.id, 88);
+    assert_eq!(hour_hits.load(Ordering::Relaxed), 0);
+
+    minute_empty.store(true, Ordering::Relaxed);
+    let t2 = market.fetch(&client).await.unwrap();
+    assert_eq!(t2.id, 77);
+    assert_eq!(hour_hits.load(Ordering::Relaxed), 1);
+    server.abort();
+}
