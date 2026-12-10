@@ -107,12 +107,11 @@ fmt-check:
 ifneq ($(filter $(MODE),live testnet),)
 trade: build-feeder
 	cargo build --locked --release --bin lighter_inventory_mm
-	@mkdir -p $(PID_DIR)
-	@trap 'rm -f "$(PID_DIR)/lighter-lighter_inventory_mm.pid"' EXIT; \
-	"$(BIN_DIR)/lighter_inventory_mm" "--$(MODE)" "$(CONFIG)" "$(ENV_FILE)" "$(FEEDER_BIN)" & \
-	pid=$$!; \
-	echo $$pid > "$(PID_DIR)/lighter-lighter_inventory_mm.pid"; \
-	wait $$pid
+	@record="$(PID_DIR)/lighter-lighter_inventory_mm.pid"; \
+	python3 -m scripts.local_strategy "$$record" "$(BIN_DIR)/lighter_inventory_mm" \
+		"--$(MODE)" "$(CONFIG)" "$(ENV_FILE)" "$(FEEDER_BIN)"; result=$$?; \
+	python3 -m scripts.local_strategy "$$record" || exit 1; \
+	exit $$result
 else ifeq ($(MODE),check)
 trade:
 	cargo run --locked --quiet --bin lighter_inventory_mm -- --check "$(CONFIG)"
@@ -234,17 +233,7 @@ lighter-logs:
 status:
 	@echo "$(BLUE)📊 AlephTX System Status$(NC)"
 	@echo "--------------------------------------------------"
-	@for pid_file in $(PID_DIR)/*.pid; do \
-		if [ -f "$$pid_file" ]; then \
-			strategy=$$(basename $$pid_file .pid); \
-			if kill -0 $$(cat $$pid_file) 2>/dev/null; then \
-				echo "  ✅ $$strategy: RUNNING (PID: $$(cat $$pid_file))"; \
-			else \
-				echo "  ❌ $$strategy: STOPPED"; \
-			fi; \
-		fi; \
-	done
-	@echo ""
+	@python3 scripts/stop_local_exchange.py --status "$(PID_DIR)" "$(FEEDER_BIN)"
 
 clean:
 	@echo "🧹 Cleaning build artifacts..."

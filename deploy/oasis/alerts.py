@@ -20,6 +20,7 @@ from archive_health import stalled_archive_alerts
 CRITICAL, WARNING = "critical", "warning"
 QUOTE_STALE_MS = 15_000
 SNAPSHOT_STALE_MS = 60_000
+BASIS_EQUITY_FRESH_MS = 120_000
 LOSS_WARN_FRACTION = 0.6  # warn at 60% of the configured daily loss budget
 QUOTA_WARN_THRESHOLD = 250
 QUOTA_CRIT_THRESHOLD = 50
@@ -156,23 +157,37 @@ def _evaluate_session_alerts(
         if now_ms - last > SNAPSHOT_STALE_MS:
             alerts.append(_alert(f"{key_prefix}telemetry_stale", WARNING,
                                  f"遥测已 {(now_ms - last) // 1000}s 未更新"))
-    if session.get("stream_lost", 0) > 0:
+    if (session.get("stream_lost") or 0) > 0:
         alerts.append(_alert(f"{key_prefix}stream_lost", WARNING,
                              f"私有流中断 {session['stream_lost']} 次"))
-    if snapshot.get("dropped", 0) > 0:
+    if (snapshot.get("dropped") or 0) > 0:
         alerts.append(_alert(f"{key_prefix}telemetry_dropped", WARNING,
                              f"遥测丢弃 {int(snapshot['dropped'])} 条"))
 
-    start = snapshot.get("daily_loss_start_equity") or 0
-    limit = snapshot.get("daily_loss_limit_pct") or 0
     raw_equity = snapshot.get("equity")
+    utc_day_start = now_ms - now_ms % 86_400_000
+    if raw_equity is not None:
+        start = snapshot.get("daily_loss_start_equity") or 0
+        limit = snapshot.get("daily_loss_limit_pct") or 0
+        day_start = snapshot.get("daily_loss_day_start_ms")
+    else:
+        paired_ts = snapshot.get("paired_equity_ts_ms")
+        if (isinstance(paired_ts, (int, float))
+                and not isinstance(paired_ts, bool)
+                and paired_ts >= utc_day_start
+                and 0 <= now_ms - paired_ts <= BASIS_EQUITY_FRESH_MS):
+            raw_equity = snapshot.get("paired_equity")
+            start = snapshot.get("paired_daily_loss_start_equity") or 0
+            limit = snapshot.get("paired_daily_loss_limit_pct") or 0
+            day_start = snapshot.get("paired_daily_loss_day_start_ms")
+        else:
+            start, limit, day_start = 0, 0, None
     equity_valid = (
         isinstance(raw_equity, (int, float))
         and not isinstance(raw_equity, bool)
         and math.isfinite(raw_equity)
     )
-    utc_day_start = now_ms - now_ms % 86_400_000
-    if (running and snapshot.get("daily_loss_day_start_ms") == utc_day_start
+    if (running and day_start == utc_day_start
             and start > 0 and equity_valid and 0 < limit < 1):
         equity = float(raw_equity)
         budget = start * limit
@@ -183,10 +198,9 @@ def _evaluate_session_alerts(
                                  f"当日回撤 {drawdown * 100:.2f}%（UTC 日亏熔断 {limit * 100:g}%）"))
 
     if running and snapshot and session.get("hedge_account"):
-        primary = snapshot.get("exchange_position") or 0.0
-        hedge = session.get("hedge_position") or 0.0
-        net = primary + hedge
-        if abs(net) > max(abs(primary) * 0.5, 1e-12):
+        primary = snapshot.get("exchange_position")
+        hedge = session.get("hedge_position")
+        if primary is not None and hedge is not None and abs(net := primary + hedge) > max(abs(primary) * 0.5, 1e-12):
             alerts.append(_alert(f"{key_prefix}hedge_imbalance", WARNING,
                                  f"两腿净敞口 {net:+.4f}（{primary_venue} {primary:+.4f}）"))
 
@@ -245,13 +259,20 @@ def evaluate(status, summary, now_ms):
     unit_sessions = (summary or {}).get("unit_sessions")
     if isinstance(unit_sessions, dict):
         for unit, entry in unit_sessions.items():
-            if (isinstance(entry, dict) and entry.get("telemetry_status") == "unwired"
-                    and services.get(unit, {}).get("ActiveState") == "active"):
-                alerts.append(_alert(f"telemetry_unwired_{unit}", WARNING,
-                                     f"{unit} 正在运行，缺少策略会话遥测"))
+            if isinstance(entry, dict) and services.get(unit, {}).get("ActiveState") == "active":
+                status_name = entry.get("telemetry_status")
+                if status_name == "unwired":
+                    alerts.append(_alert(f"telemetry_unwired_{unit}", WARNING, f"{unit} 正在运行，缺少策略会话遥测"))
+                elif status_name == "awaiting_session" or (entry.get("session") or {}).get("stopped_ms"):
+                    alerts.append(_alert(f"telemetry_session_missing_{unit}", WARNING,
+                                         f"{unit} 正在运行，尚未收到本次运行的策略会话"))
         unit_specs = (
             ("aleph-tx-live", live_active, "", "Lighter", True),
             ("aleph-tx-arcus-xyz", arcus_active, "arcus_", "Arcus", False),
+            ("aleph-tx-arcus-core-mu", services.get("aleph-tx-arcus-core-mu", {}).get("ActiveState") == "active",
+             "arcus_lighter_", "Arcus", False),
+            ("aleph-tx-xyz-lighter", services.get("aleph-tx-xyz-lighter", {}).get("ActiveState") == "active",
+             "xyz_lighter_", "TradeXYZ", False),
         )
         for unit, unit_active, prefix, primary_venue, include_quota in unit_specs:
             entry = unit_sessions.get(unit)

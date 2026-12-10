@@ -2,6 +2,10 @@
 
 Current status: **`HOLD` across all three tracks**. Keep `dry_run = true` and `live_enabled = false` in committed profiles (`config.entropy_lighter_basis.example.toml` and `config.trade_xyz_lighter_basis.example.toml`). Do not enable `--canary` without explicit live promotion sign-off after untouched `W41–W43` holdout validation. `--hl-latency-probe` is the one exception: it submits and cancels real Hyperliquid orders even when the profile keeps `dry_run = true` and `live_enabled = false`, and its only authorization gate is `--confirm-live-canary`, so it requires the same explicit live authorization as `--canary`.
 
+## Session telemetry
+
+When `ALEPH_TELEMETRY_DIR` is configured, the live runner records its session, accepted account observations and a final telemetry marker. Entropy and TradeXYZ sessions have distinct route IDs. Confirmed positions, per-leg equity availability, unit attribution and missing fill-ledger semantics are documented in the [monitor runbook](../deploy/oasis/README.md#telemetry-retention-and-history).
+
 ## 1. Architecture & Strategy Invariants
 
 - **Binary**: [`src/bin/entropy_lighter_basis.rs`](../src/bin/entropy_lighter_basis.rs) running [`SequentialBasisEngine`](../src/strategy/sequential_basis.rs).
@@ -49,10 +53,10 @@ When running multiple single-symbol `entropy_lighter_basis` processes on the sam
 Implementation shortfall reports retain the first-leg fill, the cumulative hedge and unwind quantities, and their quantity-weighted prices across retries. A missing price on any component keeps that aggregate price unknown. The reports use configured fee rates. For fills, `fee_source = "configured_rate"` identifies the estimate and `fee_unknown = true` indicates that the venue-paid amount is unknown. The runner does not reconcile funding cash flows and records `funding_reconciled = false`.
 
 The `track02_order_latency` event identifies the network, venue and time in force.
-Its monotonic durations are nanoseconds. `signed_to_submit_ns` includes local
-journaling and risk checks after signing. `submit_to_ack_ns` covers local HTTP
-dispatch through validation of the venue response, including network travel and
-venue processing. `ack_to_terminal_ns` covers subsequent terminal evidence and
+Its monotonic durations are nanoseconds. For WebSocket orders, `signed_to_submit_ns`
+ends on the transport’s socket-write event and `submit_to_ack_ns` ends on a correlated
+venue reply. HTTP submits omit both durations because the client exposes no
+socket-write timestamp. A validated HTTP receipt supplies the acknowledgement. `ack_to_terminal_ns` covers subsequent terminal evidence and
 its local journal write. Missing stages are omitted, including the terminal
 duration when reconciliation fails. Count attempts and missing acknowledgements
 alongside per-venue quantiles. Matching-engine arrival and one-way latency
@@ -65,6 +69,8 @@ require independent evidence.
   - The kill-switch path **never** writes `CleanShutdown` and always exits non-zero so `ShutdownUnverified` is appended to `ExecutionJournal`, preventing unattended restarts until manually reconciled.
 - **SIGTERM Shutdown**:
   - Runs the same cancel/flatten verification (`shutdown_flatten_if_needed`) and writes `CleanShutdown` **only** when both legs are confirmed flat (`|inv| <= min(lot_size / 2, 1e-4)` on each venue), `unresolved_active_orders == 0`, and zero cancel/flatten errors occurred. Otherwise it appends `ShutdownUnverified` and fails closed. Shutdown reconciliation polls through the shared bounded-lag primitives (`src/runtime/reconcile_lag.rs`), which remove single-shot false positives from venue propagation lag without weakening terminal verification.
+- **Entry order lifetime.** Both venues require IOC for risk-increasing live entries on this shared-account route. Keep `track02_extensions.leg1_passive_wait_ms = 0`. A positive value fails the offline configuration check and canary preflight. An unexpected resting entry also fails risk admission before journal reservation or network submission. Protective exits, emergency hedges and owned-order cancellation remain available. Use same-kernel replay for resting-order experiments. A positive `leg1_passive_exit_wait_ms` applies only to a protective first-leg exit. The shadow runner models immediate fills and rejects either passive mode.
+- Hyperliquid `expiresAfter` bounds acceptance of a signed action. An accepted ALO can rest after that deadline. A server-side `scheduleCancel` would cancel every open order on the account, including sibling strategies' orders. The shared-account runner uses scoped cancellation for its own orders. [Hyperliquid exchange API](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint)
 - **Venue Cancel Semantics**:
   - Hyperliquid shutdown cancels the exact CLOIDs of locally tracked orders, including uncertain ALO submissions absent from the first open-order snapshot. Resting orders discovered on the venue must match the market and an outstanding local identity. The account-wide dead-man timer remains under the control of the process that armed it.
   - The runner starts from verified flat venues and maintains its own signed inventory from confirmed submissions and terminal reconciliation. A stale account refresh pauses new entries until freshness is restored. A fresh position that disagrees with local fills halts the runner. Shutdown uses a fresh venue snapshot, reduces at most the same-direction quantity attributable to this runner, and retains the restart barrier when unowned exposure or locally attributed residuals remain. A dedicated subaccount prevents other strategies from changing the net position during execution.

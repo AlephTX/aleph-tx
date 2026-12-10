@@ -42,9 +42,15 @@ CLOUDSDK_PYTHON_SITEPACKAGES=1 gcloud compute ssh oasis-tokyo \
 target/release/arcus_xyz_basis --shadow config.arcus_xyz_basis.example.toml --duration-secs 30
 ```
 
-The offline topology check uses synthetic USDG and USDC prices. The live runner currently receives no peg observations for these two collateral assets. The live tail-risk check therefore permits only risk reduction. A successful credential and flat-account preflight can coexist with this entry block.
+The offline `--check` uses synthetic USDG and USDC prices to validate the topology. It reports `not_probed_offline` when the public feed is configured. Omitting `live_peg_sources_enabled` or setting it to `false` keeps the public feed off and the live runner in reduce-only mode.
+
+To check actual coverage without credentials, copy the example config to a local file, set the top-level `live_peg_sources_enabled = true` in the copy, and run `target/release/arcus_xyz_basis --probe-pegs <local-config.toml>`. The output includes each exchange's last trade price, source timestamp, age and eligibility. Kraken and Bitstamp supply USDG/USD and USDC/USD trades. Each exchange contributes at most one vote per asset. [Kraken recent trades](https://docs.kraken.com/api/docs/rest-api/get-recent-trades/) · [Bitstamp transactions](https://www.bitstamp.net/api/)
+
+The live runner polls each public market independently, waits 15 seconds between completed requests and uses exchange trade time to check freshness. In a quiet market the latest trade can exceed `tail_risk.max_peg_age_ms` even if every request succeeds. Both assets require two fresh exchange votes for entry. A failed poll, regressing trade, or timestamp beyond `tail_risk.max_future_skew_ms` removes that source's vote. One fresh trade beyond the halt threshold can trigger halt-and-flatten even with fewer than two votes. The decision and pre-dispatch gates both evaluate the latest snapshot. Enabling the feed in a deployed profile still requires live authorization.
 
 4. **Read-only live credential & journal preflight** (requires `/etc/aleph-tx/arcus_xyz_basis.env` on host):
+
+A successful account preflight can still report a blocked entry. Inspect `tail_risk_action`, `entry_block_reasons` and the per-exchange `live_peg_coverage` fields.
 
 Expected environment variables in `/etc/aleph-tx/arcus_xyz_basis.env` (`chmod 640`, `root:aleph-tx-trader`, never in Git):
 
@@ -174,6 +180,7 @@ sudo systemctl start aleph-tx-arcus-xyz.service
 Operational notes for live `aleph-tx-arcus-xyz.service`:
 - Normal admission requires zero open orders and exactly flat positions on both configured markets. The live process holds exclusive locks on the journal and both venue accounts. Linux CLI and systemd use the same account lock directory under `/var/lib/aleph-tx-arcus-xyz/locks`. Run the foreground CLI as the service user with the same working directory and state files. The runner retains a durable path binding for the account pair and market, and rejects a later launch against different state files.
 - The private `.basis` file adjacent to `daily_loss_state_path` contains the original HL equity reference and cumulative Arcus fill ledger. Preserve both files across restarts. A legacy guard without its matching checkpoint requires manual risk reconciliation. Each valuation uses new books and account reads with checked timestamps and positions. The runner persists verified fills and the UTC guard before clearing the intent barrier.
+- When `hard_cap_file_path` is configured, shadow, canary preflight and live startup compare the profile's order, position, total notional, daily loss and equity weight limits with the read-only policy. Canary preflight also checks the route's allocated equity and existing halt. A daily-loss breach discovered at live startup requires operator unlock on this route, including after UTC rollover.
 - Entry, paired exit and residual orders are clipped to the protected leg values and checked again on normalized orders. Small reduce-only exits still respect venue lots. Both signed requests are prepared locally before paired dispatch. After the durable intent write, shutdown, lease and data age are checked again. An intent blocked at this point receives `intent_not_sent`. Previously dispatched orders still require terminal proof.
 - The console reports combined trade PnL as unknown while the Arcus primary fill ledger is absent from telemetry. Hedge PnL and strategy equity change are reported separately.
 

@@ -80,8 +80,8 @@ describe('PnlChart', () => {
     expect(mocks.setData[0]).toEqual([])
     expect(screen.getByText('Arcus 主账本缺失，累计净盈亏不可用')).toBeTruthy()
     expect(screen.getByText('区间已实现变动：').textContent).toBe('区间已实现变动： —')
-    // Volume and fill counts stay reported.
-    expect(screen.getByText('区间 Arcus 成交额：$100.00')).toBeTruthy()
+    expect(screen.getByText('区间 Arcus 已记录成交额：$100.00')).toBeTruthy()
+    expect(screen.getByText('区间已记录成交笔数：1')).toBeTruthy()
   })
 
   it('preserves a known window delta when the opening balance is unknown', () => {
@@ -91,8 +91,17 @@ describe('PnlChart', () => {
     })
     render(<PnlChart />)
     expect(mocks.setData[0]).toEqual([])
-    expect(screen.getByText('Arcus 主账本缺失，累计净盈亏不可用')).toBeTruthy()
+    expect(screen.getByText('部分会话主账本缺失，累计净盈亏不可用')).toBeTruthy()
     expect(screen.getByText('区间已实现变动：').textContent).toContain('+$2.00')
+    expect(screen.getByText('区间成交笔数：1')).toBeTruthy()
+  })
+
+  it('shows the coverage gap when a mixed window has no recorded trades or equity', () => {
+    mocks.usePnl.mockReturnValue({
+      data: { bucket: '5m', pnl: [], equity: [], cumulative_ledger_missing: true, window_ledger_missing: true },
+    })
+    render(<PnlChart />)
+    expect(screen.getByText('该时段成交账本不完整，暂无可绘制的观测')).toBeTruthy()
   })
 
   it('clears the previous session while waiting for the selected session', () => {

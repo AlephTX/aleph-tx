@@ -42,20 +42,36 @@ export function Headline({ summary }: { summary: SummaryResp | undefined }) {
   const snap = summary?.snapshot
   const position = snap?.exchange_position ?? s?.position
   const valuation = sessionValuation(s)
+  const primary = primaryVenueLabel(s?.session_id, s?.exchange)
+  const displayEquity = snap?.equity ?? snap?.paired_equity ?? null
+  const displayPrimaryEquity =
+    snap?.equity == null ? (snap?.paired_primary_equity ?? null) : (snap?.primary_equity ?? null)
+  const displayHedgeEquity =
+    snap?.equity == null ? (snap?.paired_hedge_equity ?? null) : (snap?.hedge_equity ?? null)
+  const displayEquityChange =
+    s?.equity_change ??
+    (snap?.equity == null &&
+    snap?.paired_equity != null &&
+    snap.session_start_equity > 0
+      ? snap.paired_equity - snap.session_start_equity
+      : null)
   return (
     <div className="space-y-2">
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
         <Stat
           label="账户权益"
-          value={usd(snap?.equity)}
+          value={usd(displayEquity)}
           sub={
-            <>
-              可用 {usd(snap?.available_balance)} · 保证金 {pct(snap?.margin_usage)}
-            </>
+            snap?.observed_ms != null
+              ? <>
+                  {primary} {usd(displayPrimaryEquity)} · Lighter {usd(displayHedgeEquity)}
+                  {snap.equity == null && snap.paired_equity != null ? ' (配对)' : ''}
+                </>
+              : <>可用 {usd(snap?.available_balance)} · 保证金 {pct(snap?.margin_usage)}</>
           }
         />
         <Stat
-          label="Lighter 会话盈亏"
+          label={`${primary} 会话盈亏`}
           value={signedUsd(s?.total_pnl)}
           valueClass={toneClass[tone(s?.total_pnl)]}
           badge={valuation?.lighter}
@@ -81,8 +97,8 @@ export function Headline({ summary }: { summary: SummaryResp | undefined }) {
         )}
         <Stat
           label="权益变化"
-          value={signedUsd(s?.equity_change)}
-          valueClass={toneClass[tone(s?.equity_change)]}
+          value={signedUsd(displayEquityChange)}
+          valueClass={toneClass[tone(displayEquityChange)]}
           sub={<>起始 {usd(snap?.session_start_equity)}</>}
         />
         <Stat
@@ -325,16 +341,16 @@ export function SessionEfficiencyCard({ summary }: { summary: SummaryResp | unde
           value={
             eff?.volumePerDollarLoss != null
               ? compactUsd(eff.volumePerDollarLoss)
-              : eff && eff.grossVolume > 0 && eff.realizedCombinedNet != null && eff.realizedCombinedNet >= 0
+              : eff?.grossVolume != null && eff.grossVolume > 0 && eff.realizedCombinedNet != null && eff.realizedCombinedNet >= 0
                 ? '净盈利 / 零损耗'
                 : '—'
           }
-          valueClass={eff && eff.grossVolume > 0 && eff.realizedCombinedNet != null && eff.realizedCombinedNet >= 0 ? 'text-up' : ''}
+          valueClass={eff?.grossVolume != null && eff.grossVolume > 0 && eff.realizedCombinedNet != null && eff.realizedCombinedNet >= 0 ? 'text-up' : ''}
         />
         <WindowRow
           label="双腿净敞口"
           value={eff ? size(eff.netExposure) : '—'}
-          valueClass={eff && !eff.isFlat ? 'text-warn' : ''}
+          valueClass={eff?.isFlat === false ? 'text-warn' : ''}
         />
       </div>
     </Card>
@@ -395,7 +411,10 @@ export function Risk({ summary }: { summary: SummaryResp | undefined }) {
     <Card title="风险与执行">
       <div className="grid grid-cols-1 gap-x-6 px-4 py-2 sm:grid-cols-2">
         <WindowRow label="交易所持仓" value={size(snap?.exchange_position)} />
-        <WindowRow label="已确认持仓" value={size(snap?.confirmed_position)} />
+        <WindowRow
+          label={s?.hedge_account ? '两腿净敞口' : '已确认持仓'}
+          value={size(snap?.confirmed_position)}
+        />
         <WindowRow label="报价用持仓" value={size(snap?.quote_position)} />
         <WindowRow label="在途敞口" value={size(snap?.pending_exposure)} />
         <WindowRow label="最坏多头" value={size(snap?.worst_case_long)} />

@@ -29,19 +29,41 @@ import os
 import sqlite3
 import threading
 import time
+from decimal import Decimal, InvalidOperation, localcontext
 from functools import wraps
 from pathlib import Path
 from typing import Any, overload
 
 EPS = 1e-12
 UNIT_EXCHANGE_FILTERS = {
-    "aleph-tx-live": "(exchange IS NULL OR exchange != 'arcus_xyz_basis')",
+    "aleph-tx-live": "(exchange IS NULL OR exchange IN ('lighter', 'lighter_robinhood'))",
     "aleph-tx-arcus-xyz": "exchange = 'arcus_xyz_basis'",
+    "aleph-tx-arcus-core-mu": "exchange = 'arcus_lighter_basis' AND systemd_unit = 'aleph-tx-arcus-core-mu'",
+    "aleph-tx-xyz-lighter": "exchange = 'trade_xyz_lighter_basis' AND systemd_unit = 'aleph-tx-xyz-lighter'",
 }
-NO_TELEMETRY_UNITS = (
-    "aleph-tx-arcus-core-mu",
-    "aleph-tx-xyz-lighter",
-)
+SEQUENTIAL_PRIMARY = {"arcus_lighter_basis": "arcus", "trade_xyz_lighter_basis": "trade_xyz",
+                      "entropy_lighter_basis": "entropy"}
+BASIS_FILL_SOURCES = {("arcus_lighter_basis", "primary"): ("arcus", "arcus_order_fills")}
+BASIS_EQUITY_FRESH_MS = 120_000
+# A replacement of a known singleton systemd runner sets an upper bound on the old
+# session. An interactive session, silence, or another service on the same account cannot.
+BASIS_SUCCESSOR_BEFORE = """
+    SELECT 1 FROM sessions AS successor
+    WHERE (s.exchange, s.systemd_unit) IN (
+        ('arcus_lighter_basis', 'aleph-tx-arcus-core-mu'),
+        ('trade_xyz_lighter_basis', 'aleph-tx-xyz-lighter'))
+      AND successor.exchange=s.exchange AND successor.systemd_unit=s.systemd_unit
+      AND successor.started_ms>max(s.last_ms, coalesce(s.basis_last_fill_report_ms, 0))
+      AND successor.started_ms<=?
+      AND NOT EXISTS (
+          SELECT 1 FROM sessions AS earlier
+          WHERE earlier.exchange=s.exchange AND earlier.systemd_unit=s.systemd_unit
+            AND earlier.started_ms>s.started_ms
+            AND earlier.started_ms<=max(s.last_ms, coalesce(s.basis_last_fill_report_ms, 0))
+      )
+"""
+BASIS_SNAPSHOT_FIELDS = (("observed_ms", "INTEGER"), ("hedge_exchange_position", "REAL"),
+                         ("primary_equity", "REAL"), ("hedge_equity", "REAL"))
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS ingest_offsets (
@@ -82,6 +104,13 @@ CREATE TABLE IF NOT EXISTS hedge_fills (
   fee_source TEXT, PRIMARY KEY (session_id, offset));
 CREATE UNIQUE INDEX IF NOT EXISTS hedge_fills_cloid ON hedge_fills (session_id, client_order_id);
 CREATE INDEX IF NOT EXISTS hedge_fills_ts ON hedge_fills (ts_ms);
+CREATE TABLE IF NOT EXISTS basis_fills (
+  session_id TEXT NOT NULL, offset INTEGER NOT NULL, ts_ms INTEGER NOT NULL, exchange_ts_ms INTEGER,
+  network TEXT NOT NULL, leg TEXT NOT NULL, venue TEXT NOT NULL, account_id TEXT NOT NULL, market_id TEXT NOT NULL,
+  order_id TEXT NOT NULL, trade_id TEXT NOT NULL, client_order_id TEXT, evidence_source TEXT NOT NULL,
+  side TEXT NOT NULL, price TEXT NOT NULL, size TEXT NOT NULL, notional TEXT NOT NULL, quote_asset TEXT,
+  fee_amount TEXT, fee_asset TEXT, fee_usd TEXT, fee_source TEXT NOT NULL,
+  PRIMARY KEY (session_id, offset), UNIQUE (session_id, leg, venue, account_id, market_id, order_id, trade_id));
 CREATE TABLE IF NOT EXISTS snapshots (
   session_id TEXT NOT NULL, ts_ms INTEGER NOT NULL, equity REAL,
   session_start_equity REAL, available_balance REAL, margin_usage REAL,
@@ -134,7 +163,9 @@ SESSION_MIGRATIONS = (("hedge_position", "REAL NOT NULL DEFAULT 0"),
                       ("hedge_realized", "REAL NOT NULL DEFAULT 0"),
                       ("hedge_fees", "REAL NOT NULL DEFAULT 0"),
                       ("hedge_volume", "REAL NOT NULL DEFAULT 0"),
-                      ("hedge_fills", "INTEGER NOT NULL DEFAULT 0"))
+                      ("hedge_fills", "INTEGER NOT NULL DEFAULT 0"), ("systemd_unit", "TEXT"),
+                      ("primary_account_id", "TEXT"), ("primary_market_id", "TEXT"), ("hedge_market_id", "TEXT"),
+                      ("basis_last_fill_report_ms", "INTEGER"))
 # Hedge fill columns added later; legacy rows keep NULL (= unknown source).
 HEDGE_FILL_MIGRATIONS = (("fee_source", "TEXT"),)
 HEDGE_PRICE_SOURCES = ("fill", "limit")
@@ -162,7 +193,7 @@ def finite(value: Any, default: None) -> float | None: ...
 def finite(value: Any, default: float | None = 0.0) -> float | None:
     try:
         value = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return value if math.isfinite(value) else default
 
@@ -172,6 +203,40 @@ def positive_int(value):
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         return None
     return value
+
+
+def basis_id(value):
+    """Arcus account and market indices use canonical decimal text."""
+    return value if isinstance(value, str) and value.isascii() and value.isdigit() \
+        and len(value) <= 40 and (value == "0" or not value.startswith("0")) else None
+
+
+def venue_id(value):
+    """Order, trade and client IDs are opaque strings, including their leading zeros."""
+    return value if isinstance(value, str) and value and value.strip() == value and value.isprintable() else None
+
+
+def basis_decimal(value):
+    """The native writer sends rust_decimal values as strings (96-bit coefficient, at most 28 places)."""
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    try:
+        number = Decimal(value)
+    except InvalidOperation:
+        return None
+    parts = number.as_tuple()
+    if not isinstance(parts.exponent, int) or parts.exponent < -28 or number.adjusted() > 28 or len(parts.digits) > 29:
+        return None
+    return number
+
+
+def decimal_text(value):
+    if value is None:
+        return None
+    if value == 0:
+        return "0"
+    text = format(value, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
 
 
 @overload
@@ -232,7 +297,7 @@ class TelemetryStore:
             if name not in columns:
                 self.db.execute(f"ALTER TABLE sessions ADD COLUMN {name} {ddl}")
         for table, migrations in (("snapshots", SNAPSHOT_MIGRATIONS + MARK_MIGRATIONS
-                                   + DAILY_LOSS_MIGRATIONS + GUARD_MIGRATIONS),
+                                   + DAILY_LOSS_MIGRATIONS + GUARD_MIGRATIONS + BASIS_SNAPSHOT_FIELDS),
                                   ("hedge_fills", HEDGE_FILL_MIGRATIONS),
                                   ("fills", FILL_MIGRATIONS)):
             columns = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
@@ -302,19 +367,45 @@ class TelemetryStore:
             return
         kind = record.get("type")
         ts = integer(record.get("ts_ms"))
+        if kind == "basis_snapshot":
+            observed_ms = positive_int(record.get("observed_ms"))
+            session = self.session(sid)
+            if observed_ms is None or not session or session["exchange"] not in SEQUENTIAL_PRIMARY:
+                return
+            ts = observed_ms
         if kind == "session":
+            if record.get("primary_account_id") is not None and record.get("session_id") != sid:
+                return
             self.db.execute(
                 "INSERT INTO sessions (session_id, network, exchange, symbol, market_id, account,"
-                " hedge_account, started_ms, last_ms) VALUES (?,?,?,?,?,?,?,?,?)"
+                " hedge_account, started_ms, last_ms, systemd_unit, primary_account_id, primary_market_id,"
+                " hedge_market_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
                 " ON CONFLICT(session_id) DO NOTHING",
                 (sid, record.get("network"), record.get("exchange"), record.get("symbol"),
-                 record.get("market_id"), record.get("account"), record.get("hedge_account"), ts, ts))
+                 record.get("market_id"), record.get("account"), record.get("hedge_account"), ts, ts,
+                 record.get("systemd_unit"), basis_id(record.get("primary_account_id")),
+                 basis_id(record.get("primary_market_id")), basis_id(record.get("hedge_market_id"))))
             return
-        self.db.execute("INSERT INTO sessions (session_id, started_ms, last_ms) VALUES (?,?,?)"
-                        " ON CONFLICT(session_id) DO UPDATE SET last_ms=max(last_ms, excluded.last_ms)",
-                        (sid, ts, ts))
-        if kind == "snapshot":
-            values = [finite(record.get(name)) for name in SNAPSHOT_FIELDS]
+        if kind == "basis_fill":
+            self._apply_basis_fill(sid, offset, ts, record)
+            return
+        if kind == "stopped":
+            self.db.execute(
+                "UPDATE sessions SET last_ms=max(last_ms, ?), stopped_ms=? WHERE session_id=?",
+                (ts, ts, sid),
+            )
+            return
+        if kind == "basis_snapshot":
+            self.db.execute(
+                "UPDATE sessions SET last_ms=max(last_ms, ?) WHERE session_id=?",
+                (ts, sid),
+            )
+        else:
+            self.db.execute("INSERT INTO sessions (session_id, started_ms, last_ms) VALUES (?,?,?)"
+                            " ON CONFLICT(session_id) DO UPDATE SET last_ms=max(last_ms, excluded.last_ms)",
+                            (sid, ts, ts))
+        if kind in ("snapshot", "basis_snapshot"):
+            values = [finite(record.get(name), None if kind == "basis_snapshot" else 0.0) for name in SNAPSHOT_FIELDS]
             # Optional markout fields: null stays null (estimate not warm yet).
             extra = [name for name, _ in SNAPSHOT_MIGRATIONS]
             values += [None if record.get(name) is None else finite(record.get(name))
@@ -330,8 +421,10 @@ class TelemetryStore:
             quota = None if isinstance(raw_quota, bool) else integer(raw_quota, None)
             defense = record.get("defense_regime")
             values += [quota, defense if defense in DEFENSE_REGIMES else None]
-            fields = (*SNAPSHOT_FIELDS, *extra,
-                      *(name for name, _ in MARK_MIGRATIONS + DAILY_LOSS_MIGRATIONS + GUARD_MIGRATIONS))
+            values += [positive_int(record.get("observed_ms")), *(finite(record.get(name), None)
+                       for name, _ in BASIS_SNAPSHOT_FIELDS[1:])]
+            fields = (*SNAPSHOT_FIELDS, *extra, *(name for name, _ in
+                      MARK_MIGRATIONS + DAILY_LOSS_MIGRATIONS + GUARD_MIGRATIONS + BASIS_SNAPSHOT_FIELDS))
             self.db.execute(f"INSERT OR REPLACE INTO snapshots (session_id, ts_ms, {', '.join(fields)})"
                             f" VALUES (?,?{',?' * len(fields)})", (sid, ts, *values))
         elif kind == "stopped":
@@ -340,6 +433,58 @@ class TelemetryStore:
             self._apply_order(sid, offset, ts, record)
         elif kind == "hedge_fill":
             self._apply_hedge_fill(sid, offset, ts, record)
+
+    def _apply_basis_fill(self, sid, offset, ts, r):
+        session = self.session(sid)
+        if not session or r.get("session_id") != sid or ts <= 0 or not session["network"]:
+            return
+        leg, venue, source = r.get("leg"), r.get("venue"), r.get("evidence_source")
+        if leg not in ("primary", "hedge") or BASIS_FILL_SOURCES.get((session["exchange"], leg)) != (venue, source):
+            return
+        acct = session["primary_account_id"] if leg == "primary" else session["hedge_account"]
+        market = session[f"{leg}_market_id"]
+        order_id, trade_id = venue_id(r.get("order_id")), venue_id(r.get("trade_id"))
+        if acct is None or market is None or r.get("account_id") != acct or r.get("market_id") != market \
+                or order_id is None or trade_id is None or r.get("side") not in ("buy", "sell"):
+            return
+        price, size = basis_decimal(r.get("price")), basis_decimal(r.get("size"))
+        if price is None or size is None or min(price, size) <= 0:
+            return
+        with localcontext() as context:
+            context.prec = 58  # exact product of two 29-digit native coefficients
+            notional = price * size
+        quote_asset = venue_id(r.get("quote_asset"))
+        fee_asset = venue_id(r.get("fee_asset"))
+        if quote_asset and quote_asset.upper() == "USD":
+            quote_asset = "USD"
+        if fee_asset and fee_asset.upper() == "USD":
+            fee_asset = "USD"
+        fee_amount = basis_decimal(r.get("fee_amount"))
+        fee_usd = basis_decimal(r.get("fee_usd")) if fee_asset == quote_asset == "USD" \
+            and r.get("fee_source") == "reported" else None
+        if fee_usd != fee_amount:
+            fee_usd = None
+        exchange_ts = integer(positive_int(r.get("exchange_ts_ms")), None)
+        self.db.execute(
+            "INSERT INTO basis_fills (session_id,offset,ts_ms,exchange_ts_ms,network,leg,venue,"
+            "account_id,market_id,order_id,trade_id,client_order_id,evidence_source,side,price,size,notional,"
+            "quote_asset,fee_amount,fee_asset,fee_usd,fee_source) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(session_id,leg,venue,account_id,market_id,order_id,trade_id) DO UPDATE SET"
+            " fee_amount=coalesce(fee_amount,excluded.fee_amount), fee_asset=coalesce(fee_asset,excluded.fee_asset),"
+            " fee_usd=coalesce(fee_usd,excluded.fee_usd),"
+            " fee_source=CASE WHEN fee_usd IS NULL THEN excluded.fee_source ELSE fee_source END"
+            " WHERE side=excluded.side AND price=excluded.price AND size=excluded.size"
+            " AND quote_asset IS excluded.quote_asset"
+            " AND (fee_amount IS NULL OR fee_amount=excluded.fee_amount)"
+            " AND (fee_asset IS NULL OR fee_asset=excluded.fee_asset)",
+            (sid, offset, ts, exchange_ts, session["network"], leg, venue, acct, market, order_id, trade_id,
+             venue_id(r.get("client_order_id")), source, r["side"], decimal_text(price), decimal_text(size),
+             decimal_text(notional), quote_asset, decimal_text(fee_amount), fee_asset, decimal_text(fee_usd),
+             "reported" if fee_usd is not None else "unknown"))
+        # A fresh delivery, even of an old trade, is evidence that the source session still wrote at ts.
+        # Account snapshot freshness continues to use the independently observed account time.
+        self.db.execute("UPDATE sessions SET basis_last_fill_report_ms=? WHERE session_id=?"
+                        " AND (basis_last_fill_report_ms IS NULL OR basis_last_fill_report_ms<?)", (ts, sid, ts))
 
     def _apply_hedge_fill(self, sid, offset, ts, r):
         side, cloid = r.get("side"), r.get("client_order_id")
@@ -464,19 +609,14 @@ class TelemetryStore:
         for unit in UNIT_EXCHANGE_FILTERS:
             session = self.latest_session_for_unit(unit)
             if session is None:
+                if unit in ("aleph-tx-arcus-core-mu", "aleph-tx-xyz-lighter"):
+                    out[unit] = {"telemetry_status": "awaiting_session", "session": None, "snapshot": None}
                 continue
             enriched, snapshot = self._enrich_session(session, now_ms)
             out[unit] = {
                 "telemetry_status": "ok",
                 "session": enriched,
                 "snapshot": snapshot,
-            }
-        for unit in NO_TELEMETRY_UNITS:
-            out[unit] = {
-                "telemetry_status": "unwired",
-                "telemetry_note": "无遥测 (该 runner 尚未接入 TelemetrySink)",
-                "session": None,
-                "snapshot": None,
             }
         return out
 
@@ -501,6 +641,42 @@ class TelemetryStore:
             **self._session_pnl(session, snapshot, now_ms),
             "open_orders": open_orders,
         }
+        enriched.pop("basis_last_fill_report_ms", None)
+        if session["exchange"] in SEQUENTIAL_PRIMARY:
+            # The observed trades cannot certify a continuous fill ledger for either leg.
+            enriched["basis_fill_coverage"] = self._basis_fill_coverage(session)
+            for key in ("avg_cost", "buy_volume", "sell_volume", "volume", "fills", "open_orders",
+                        "hedge_avg_cost", "hedge_fees", "hedge_realized", "hedge_volume", "hedge_fills",
+                        "stream_lost", "rejected"):
+                enriched[key] = None
+            enriched["position"] = snapshot.get("exchange_position") if snapshot else None
+            enriched["hedge_position"] = snapshot.get("hedge_exchange_position") if snapshot else None
+            if snapshot and snapshot.get("equity") is None:
+                pair = self.db.execute(
+                    "SELECT ts_ms, equity, primary_equity, hedge_equity, daily_loss_day_start_ms,"
+                    " daily_loss_start_equity, daily_loss_limit_pct FROM snapshots"
+                    " WHERE session_id=? AND equity IS NOT NULL AND hedge_equity IS NOT NULL"
+                    " ORDER BY ts_ms DESC LIMIT 1",
+                    (session["session_id"],),
+                ).fetchone()
+                if (
+                    pair is not None
+                    and 0 <= snapshot["ts_ms"] - pair["ts_ms"] <= BASIS_EQUITY_FRESH_MS
+                    and 0 <= now_ms - pair["ts_ms"] <= BASIS_EQUITY_FRESH_MS
+                ):
+                    snapshot["paired_equity"] = pair["equity"]
+                    snapshot["paired_primary_equity"] = pair["primary_equity"]
+                    snapshot["paired_hedge_equity"] = pair["hedge_equity"]
+                    snapshot["paired_equity_ts_ms"] = pair["ts_ms"]
+                    snapshot["paired_daily_loss_day_start_ms"] = pair["daily_loss_day_start_ms"]
+                    snapshot["paired_daily_loss_start_equity"] = pair["daily_loss_start_equity"]
+                    snapshot["paired_daily_loss_limit_pct"] = pair["daily_loss_limit_pct"]
+        else:
+            for field in ("systemd_unit", "primary_account_id", "primary_market_id", "hedge_market_id"):
+                enriched.pop(field, None)
+            if snapshot:
+                for name, _ in BASIS_SNAPSHOT_FIELDS:
+                    snapshot.pop(name, None)
         return enriched, snapshot
 
     @locked
@@ -516,17 +692,20 @@ class TelemetryStore:
         return dict(row) if row else None
 
     def _primary_ledger_missing(self, since_ms, session_id=None):
-        """Whether an Arcus session in this window has no primary fill ledger.
+        """Whether a session in this window has no primary fill ledger.
 
         The window can span multiple sessions. A missing primary ledger
         invalidates the PnL aggregate even when other sessions have fills, so
         every window-shaped PnL report must apply this same test. Callers build
         their own WHERE and parameters; this builds its own.
         """
+        routes = ("arcus_xyz_basis", *SEQUENTIAL_PRIMARY)
         return self.db.execute(
-            "SELECT 1 FROM sessions WHERE exchange='arcus_xyz_basis' AND last_ms>=?"
+            f"SELECT 1 FROM sessions AS s WHERE exchange IN ({','.join('?' for _ in routes)})"
+            " AND (last_ms>=? OR (exchange!='arcus_xyz_basis' AND stopped_ms IS NULL"
+            f" AND NOT EXISTS ({BASIS_SUCCESSOR_BEFORE})))"
             + (" AND session_id=?" if session_id is not None else "") + " LIMIT 1",
-            (since_ms,) if session_id is None else (since_ms, session_id),
+            (*routes, since_ms, since_ms) if session_id is None else (*routes, since_ms, since_ms, session_id),
         ).fetchone() is not None
 
     def _window(self, since_ms, session_id=None):
@@ -548,7 +727,8 @@ class TelemetryStore:
         result["net_bps"] = result["net_pnl"] / result["volume"] * 1e4 if result["volume"] > 0 else None
         if self._primary_ledger_missing(since_ms, session_id):
             result.update(realized=None, fees=None, rebates=None, winning=None, losing=None,
-                          net_pnl=None, net_bps=None, win_rate=None)
+                          net_pnl=None, net_bps=None, win_rate=None, volume=None, fills=None,
+                          buy_volume=None, sell_volume=None)
         return result
 
     def _hedge_sources(self, session_id):
@@ -680,11 +860,19 @@ class TelemetryStore:
         if fee["unknown"]:
             missing.append("hedge_fee_source")
         missing.append("funding")
-        primary_missing = session["exchange"] == "arcus_xyz_basis"
+        sequential_primary = SEQUENTIAL_PRIMARY.get(session["exchange"])
+        primary_missing = session["exchange"] == "arcus_xyz_basis" or sequential_primary is not None
         if primary_missing:
-            missing.append("arcus_fill_ledger")
+            has_arcus_source = session["exchange"] == "arcus_lighter_basis" \
+                and session.get("primary_account_id") is not None and session.get("primary_market_id") is not None
+            missing.append("arcus_fill_ledger_incomplete" if has_arcus_source else
+                           (sequential_primary or "arcus") + "_fill_ledger")
             lighter.update(realized="unknown", fees="unknown", unrealized="unknown", quality="unknown")
             net = total = unrealized = None
+        if sequential_primary is not None:
+            missing.append("lighter_hedge_fill_ledger")
+            hedge.update(realized="unknown", fees="unknown", unrealized="unknown", quality="unknown")
+            hedge_net = hedge_total = hedge_unrealized = None
         start_equity = snapshot["session_start_equity"] if snapshot else 0.0
         return {
             **({"realized": None, "fees": None} if primary_missing else {}),
@@ -692,8 +880,8 @@ class TelemetryStore:
             "hedge_unrealized": hedge_unrealized, "hedge_net_pnl": hedge_net,
             "hedge_total_pnl": hedge_total,
             "combined_pnl": None if total is None or hedge_total is None else total + hedge_total,
-            "equity_change": (snapshot["equity"] - start_equity
-                              if snapshot and start_equity and start_equity > 0 else None),
+            "equity_change": (snapshot["equity"] - start_equity if snapshot and snapshot["equity"] is not None
+                              and start_equity and start_equity > 0 else None),
             "valuation": {
                 "mark": mark_info,
                 "lighter": lighter, "hedge": hedge,
@@ -756,6 +944,41 @@ class TelemetryStore:
         return self._rows(f"SELECT * FROM hedge_fills WHERE {' AND '.join(clauses)}"
                           " ORDER BY ts_ms DESC, offset DESC LIMIT ?", (*args, limit))
 
+    def _basis_fill_coverage(self, session):
+        totals = {row["leg"]: row for row in self._rows(
+            "SELECT leg, count(*) AS observed_count, count(CASE WHEN quote_asset='USD' THEN 1 END) AS usd_count,"
+            " sum(CASE WHEN quote_asset='USD' THEN CAST(notional AS REAL) END) AS observed_notional_usd,"
+            " count(fee_usd) AS usd_fee_count, sum(CAST(fee_usd AS REAL)) AS observed_fees_usd"
+            " FROM basis_fills WHERE session_id=? GROUP BY leg", (session["session_id"],))}
+        coverage = {}
+        for leg in ("primary", "hedge"):
+            acct = session["primary_account_id"] if leg == "primary" else session["hedge_account"]
+            registered = (session["exchange"], leg) in BASIS_FILL_SOURCES and acct is not None \
+                and session[f"{leg}_market_id"] is not None
+            row = totals.get(leg)
+            coverage[leg] = {"coverage": "partial" if registered else "unavailable",
+                             "observed_count": row["observed_count"] if row else 0,
+                             "usd_count": row["usd_count"] if row else 0,
+                             "observed_notional_usd": row["observed_notional_usd"] if row else None,
+                             "usd_fee_count": row["usd_fee_count"] if row else 0,
+                             "observed_fees_usd": row["observed_fees_usd"] if row else None}
+        return coverage
+
+    @locked
+    def basis_fills(self, session_id, limit=200, before_offset=None):
+        session = self.session(session_id)
+        if not session or session["exchange"] not in SEQUENTIAL_PRIMARY:
+            raise ValueError("basis fills require an existing sequential basis session")
+        # Byte offsets provide a stable cursor even when multiple fills share a millisecond.
+        where, args = "session_id=?", [session_id]
+        if before_offset is not None:
+            if integer(before_offset, None) is None or before_offset < 0:
+                raise ValueError("invalid basis fill cursor")
+            where += " AND offset<?"
+            args.append(before_offset)
+        return {"coverage": self._basis_fill_coverage(session), "fills": self._rows(
+            f"SELECT * FROM basis_fills WHERE {where} ORDER BY offset DESC LIMIT ?", (*args, limit))}
+
     @locked
     def orders(self, status="open", limit=200, session_id=None):
         session_id = session_id or (self.latest_session() or {}).get("session_id")
@@ -785,7 +1008,9 @@ class TelemetryStore:
                                base_args).fetchone()[0]
         window_missing = self._primary_ledger_missing(since_ms, session_id)
         # The opening balance also includes fills before the requested window.
-        cumulative_missing = window_missing or (since_ms > 0 and self._primary_ledger_missing(0, session_id))
+        cumulative_missing = window_missing or (
+            since_ms > 0 and self._primary_ledger_missing(0, session_id)
+        )
         cumulative = base
         for row in rows:
             cumulative += row["net"]
@@ -798,27 +1023,27 @@ class TelemetryStore:
             " mid FROM snapshots WHERE ts_ms>=? AND equity>0 AND session_id=? GROUP BY t ORDER BY t",
             (width, width, since_ms, equity_session))
         return {"bucket": bucket, "pnl": rows, "equity": equity, "equity_session_id": equity_session,
-                "cumulative_ledger_missing": cumulative_missing}
+                "cumulative_ledger_missing": cumulative_missing, "window_ledger_missing": window_missing}
 
     @locked
     def prune_expired(self, retention_days=14, now_ms=None):
         """Delete stopped sessions older than `retention_days` and trim old snapshots."""
         if retention_days is None or retention_days <= 0:
-            return {"sessions": 0, "snapshots": 0, "fills": 0, "hedge_fills": 0, "orders": 0}
+            return {"sessions": 0, "snapshots": 0, "fills": 0, "hedge_fills": 0, "basis_fills": 0, "orders": 0}
         now = int(time.time() * 1000) if now_ms is None else int(now_ms)
         cutoff_ms = now - int(float(retention_days) * 86_400_000)
         expired_ids = [
             row["session_id"]
             for row in self.db.execute(
-                "SELECT session_id FROM sessions WHERE stopped_ms IS NOT NULL AND stopped_ms < ?",
-                (cutoff_ms,),
+                "SELECT session_id FROM sessions AS s WHERE (stopped_ms IS NOT NULL AND stopped_ms < ?)"
+                f" OR (stopped_ms IS NULL AND EXISTS ({BASIS_SUCCESSOR_BEFORE}))", (cutoff_ms, cutoff_ms),
             ).fetchall()
         ]
-        counts = {"sessions": 0, "snapshots": 0, "fills": 0, "hedge_fills": 0, "orders": 0}
+        counts = {"sessions": 0, "snapshots": 0, "fills": 0, "hedge_fills": 0, "basis_fills": 0, "orders": 0}
         self.db.execute("BEGIN IMMEDIATE")
         try:
             for sid in expired_ids:
-                for table in ("snapshots", "fills", "hedge_fills", "orders"):
+                for table in ("snapshots", "fills", "hedge_fills", "basis_fills", "orders"):
                     cur = self.db.execute(f"DELETE FROM {table} WHERE session_id=?", (sid,))
                     counts[table] += cur.rowcount
                 self.db.execute("DELETE FROM ingest_records WHERE session_id=?", (sid,))

@@ -7,12 +7,15 @@ import type { Market, Session, Snapshot } from './types'
 
 const EPS = 1e-12
 const DAY_MS = 86_400_000
+const BASIS_EQUITY_FRESH_MS = 120_000
 export const DAILY_LOSS_WARN_FRACTION = 0.6
 export const DAILY_LOSS_CRITICAL_FRACTION = 0.9
 
 export function primaryVenueLabel(sessionId?: string, exchange?: string | null): string {
   if (!sessionId) return '全场所'
   if (exchange === 'arcus_xyz_basis' || exchange === 'arcus_lighter_basis') return 'Arcus'
+  if (exchange === 'entropy_lighter_basis') return 'Entropy'
+  if (exchange === 'trade_xyz_lighter_basis') return 'TradeXYZ'
   if (exchange === 'lighter' || exchange?.startsWith('lighter_')) return 'Lighter'
   return exchange || '主场所'
 }
@@ -33,7 +36,10 @@ export interface ArchetypeMeta {
 
 /** Structural execution mode observed in session telemetry (never guesses
  * unrecorded off-ledger intent and never merges budgets across sessions). */
-export function classifySession(s: Pick<Session, 'hedge_account'> | null | undefined): ArchetypeMeta {
+export function classifySession(s: (Pick<Session, 'hedge_account'> & Partial<Pick<Session, 'exchange'>>) | null | undefined): ArchetypeMeta {
+  if (s?.exchange?.endsWith('_basis')) {
+    return { kind: 'hedged', label: '跨场所基差策略', shortLabel: '双腿基差', tone: 'info' }
+  }
   if (s?.hedge_account) {
     return {
       kind: 'hedged',
@@ -52,10 +58,10 @@ export function classifySession(s: Pick<Session, 'hedge_account'> | null | undef
 
 export interface SessionEfficiency {
   archetype: ArchetypeMeta
-  lighterVolume: number
-  hedgeVolume: number
-  grossVolume: number
-  totalFills: number
+  lighterVolume: number | null
+  hedgeVolume: number | null
+  grossVolume: number | null
+  totalFills: number | null
   /** Realized cash PnL net of booked/estimated fees (excludes unrealized & funding). */
   realizedCombinedNet: number | null
   /** Marked total PnL across both legs; null when an open leg lacks a valid mark. */
@@ -69,28 +75,30 @@ export interface SessionEfficiency {
   /** Gross turnover achieved per $1 of realized loss; null when profitable or flat. */
   volumePerDollarLoss: number | null
   /** Signed base-asset net exposure (Lighter + hedge when hedged). */
-  netExposure: number
-  isFlat: boolean
+  netExposure: number | null
+  isFlat: boolean | null
 }
 
 export function sessionEfficiency(s: Session | null | undefined): SessionEfficiency | null {
   if (!s) return null
-  const lighterVolume = Math.max(0, s.volume || 0)
-  const hedgeVolume = Math.max(0, s.hedge_volume || 0)
-  const grossVolume = lighterVolume + hedgeVolume
-  const totalFills = (s.fills || 0) + (s.hedge_fills || 0)
-  const realizedCombinedNet = s.net_pnl == null ? null : s.net_pnl + (s.hedge_account ? s.hedge_net_pnl : 0)
+  const lighterVolume = s.volume
+  const hedgeVolume = s.hedge_volume
+  const grossVolume = lighterVolume == null || hedgeVolume == null ? null : lighterVolume + hedgeVolume
+  const totalFills = s.fills == null || s.hedge_fills == null ? null : s.fills + s.hedge_fills
+  const hedgeNet = s.hedge_account ? s.hedge_net_pnl : 0
+  const realizedCombinedNet = s.net_pnl == null || hedgeNet == null ? null : s.net_pnl + hedgeNet
   const markedCombinedPnl = s.hedge_account ? s.combined_pnl : s.total_pnl
-  const lighterRealizedBps = s.net_pnl != null && lighterVolume > 0 ? (s.net_pnl / lighterVolume) * 10_000 : null
-  const combinedRealizedBps = realizedCombinedNet != null && grossVolume > 0 ? (realizedCombinedNet / grossVolume) * 10_000 : null
+  const lighterRealizedBps = s.net_pnl != null && lighterVolume != null && lighterVolume > 0 ? (s.net_pnl / lighterVolume) * 10_000 : null
+  const combinedRealizedBps = realizedCombinedNet != null && grossVolume != null && grossVolume > 0 ? (realizedCombinedNet / grossVolume) * 10_000 : null
   const costUsdPerMillionGross =
-    realizedCombinedNet != null && grossVolume > 0 ? (-realizedCombinedNet / grossVolume) * 1_000_000 : null
+    realizedCombinedNet != null && grossVolume != null && grossVolume > 0 ? (-realizedCombinedNet / grossVolume) * 1_000_000 : null
   const volumePerDollarLoss =
-    realizedCombinedNet != null && realizedCombinedNet < -EPS && grossVolume > 0
+    realizedCombinedNet != null && realizedCombinedNet < -EPS && grossVolume != null && grossVolume > 0
       ? grossVolume / Math.abs(realizedCombinedNet)
       : null
-  const netExposure = s.position + (s.hedge_account ? s.hedge_position : 0)
-  const isFlat = Math.abs(s.position) <= EPS && Math.abs(s.hedge_position) <= EPS
+  const hedgePosition = s.hedge_account ? s.hedge_position : 0
+  const netExposure = s.position == null || hedgePosition == null ? null : s.position + hedgePosition
+  const isFlat = s.position == null || hedgePosition == null ? null : Math.abs(s.position) <= EPS && Math.abs(hedgePosition) <= EPS
   return {
     archetype: classifySession(s),
     lighterVolume,
@@ -140,10 +148,19 @@ export function dailyLossBudget(
   nowMs: number,
   sessionStopped = false,
 ): DailyLossBudget {
-  const dayStart = snap?.daily_loss_day_start_ms
-  const start = snap?.daily_loss_start_equity
-  const limit = snap?.daily_loss_limit_pct
-  const equity = snap?.equity
+  const currentUtcDay = nowMs - (nowMs % DAY_MS)
+  const pairedTs = snap?.paired_equity_ts_ms
+  const usePaired =
+    snap?.equity == null &&
+    typeof pairedTs === 'number' &&
+    Number.isFinite(pairedTs) &&
+    pairedTs >= currentUtcDay &&
+    nowMs - pairedTs >= 0 &&
+    nowMs - pairedTs <= BASIS_EQUITY_FRESH_MS
+  const dayStart = usePaired ? snap?.paired_daily_loss_day_start_ms : snap?.daily_loss_day_start_ms
+  const start = usePaired ? snap?.paired_daily_loss_start_equity : snap?.daily_loss_start_equity
+  const limit = usePaired ? snap?.paired_daily_loss_limit_pct : snap?.daily_loss_limit_pct
+  const equity = usePaired ? snap?.paired_equity : snap?.equity
 
   const hasValidBaseline =
     typeof dayStart === 'number' &&
@@ -157,8 +174,7 @@ export function dailyLossBudget(
     limit > 0 &&
     limit < 1 &&
     typeof equity === 'number' &&
-    Number.isFinite(equity) &&
-    equity > 0
+    Number.isFinite(equity)
 
   if (!hasValidBaseline) {
     return {
@@ -166,7 +182,7 @@ export function dailyLossBudget(
       severity: 'unknown',
       utcDayLabel: null,
       startEquity: null,
-      currentEquity: typeof equity === 'number' && equity > 0 ? equity : null,
+      currentEquity: typeof equity === 'number' && Number.isFinite(equity) ? equity : null,
       limitPct: null,
       budgetUsd: null,
       drawdownUsd: null,
@@ -176,7 +192,6 @@ export function dailyLossBudget(
     }
   }
 
-  const currentUtcDay = nowMs - (nowMs % DAY_MS)
   const state: DailyLossState =
     !sessionStopped && dayStart === currentUtcDay ? 'active_utc_day' : 'historical_day'
   const budgetUsd = start * limit
@@ -187,9 +202,10 @@ export function dailyLossBudget(
   const usedFraction = budgetUsd > 0 ? Math.max(0, rawLoss / budgetUsd) : null
 
   let severity: GuardSeverity = 'ok'
-  if (usedFraction !== null) {
-    if (usedFraction >= DAILY_LOSS_CRITICAL_FRACTION) severity = 'critical'
-    else if (usedFraction >= DAILY_LOSS_WARN_FRACTION) severity = 'warn'
+  if (equity <= 0 || (usedFraction !== null && usedFraction >= DAILY_LOSS_CRITICAL_FRACTION)) {
+    severity = 'critical'
+  } else if (usedFraction !== null && usedFraction >= DAILY_LOSS_WARN_FRACTION) {
+    severity = 'warn'
   }
 
   return {

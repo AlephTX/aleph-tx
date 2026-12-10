@@ -1,6 +1,8 @@
 // HTTP client for the monitor backend (deploy/oasis/monitor.py).
 
 import type {
+  BasisFill,
+  BasisFillCoverage,
   Fill,
   HedgeFill,
   LogLine,
@@ -77,6 +79,8 @@ export const api = {
     call<{ fills: Fill[] }>(withQuery('/fills', { limit, before, session })),
   hedgeFills: (limit = 200, before?: number, session?: string) =>
     call<{ fills: HedgeFill[] }>(withQuery('/hedge_fills', { limit, before, session })),
+  basisFills: (session: string, limit = 200) =>
+    call<{ fills: BasisFill[]; coverage: BasisFillCoverage }>(withQuery('/basis_fills', { session, limit })),
   orders: (status: 'open' | 'all' = 'open', limit = 200, session?: string) =>
     call<{ orders: Order[] }>(withQuery('/orders', { status, limit, session })),
   pnl: (bucket: string, since = 0, session?: string) =>

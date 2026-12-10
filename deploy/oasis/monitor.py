@@ -855,6 +855,9 @@ class Handler(BaseHTTPRequestHandler):
             return {"fills": store.hedge_fills(limit=bounded(q.get("limit"), 200, 1000),
                                                before_ms=int(q["before"]) if "before" in q else None,
                                                session_id=q.get("session"))}
+        if route == "/api/basis_fills":
+            return store.basis_fills(q.get("session"), limit=bounded(q.get("limit"), 200, 1000),
+                                     before_offset=int(q["before_offset"]) if "before_offset" in q else None)
         if route == "/api/orders":
             status = q.get("status", "open")
             if status not in ("open", "all"):

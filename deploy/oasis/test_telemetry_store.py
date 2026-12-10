@@ -1185,7 +1185,7 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
         self.assertEqual(monitor.parse_retention_days("-3"), 14.0)
         self.assertEqual(monitor.parse_retention_days(""), 14.0)
 
-    def test_unit_summaries_reports_unwired_telemetry_units_explicitly(self):
+    def test_unit_summaries_reports_no_session_for_managed_basis_units(self):
         import alerts
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1209,11 +1209,10 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
                 self.assertEqual(units["aleph-tx-live"]["telemetry_status"], "ok")
                 self.assertIsNotNone(units["aleph-tx-live"]["session"])
                 self.assertNotIn("aleph-tx-arcus-xyz", units)
-                for unwired in ("aleph-tx-arcus-core-mu", "aleph-tx-xyz-lighter"):
-                    self.assertEqual(units[unwired]["telemetry_status"], "unwired")
-                    self.assertIsNone(units[unwired]["session"])
-                    self.assertIsNone(units[unwired]["snapshot"])
-                    self.assertIn("无遥测", units[unwired]["telemetry_note"])
+                for unit in ("aleph-tx-arcus-core-mu", "aleph-tx-xyz-lighter"):
+                    self.assertEqual(units[unit]["telemetry_status"], "awaiting_session")
+                    self.assertIsNone(units[unit]["session"])
+                    self.assertIsNone(units[unit]["snapshot"])
 
                 summary = store.alert_summary(now_ms=1_005_000)
                 self.assertEqual(summary["unit_sessions"], units)

@@ -78,38 +78,68 @@ export interface Session {
   started_ms: number | null
   last_ms: number | null
   stopped_ms: number | null
-  position: number
-  avg_cost: number
+  position: number | null
+  avg_cost: number | null
   realized: number | null
   fees: number | null
-  volume: number
-  fills: number
-  buy_volume: number
-  sell_volume: number
-  stream_lost: number
-  rejected: number
+  volume: number | null
+  fills: number | null
+  buy_volume: number | null
+  sell_volume: number | null
+  stream_lost: number | null
+  rejected: number | null
   /** null when an open position has no valid mark. */
   unrealized: number | null
   net_pnl: number | null
   /** null when an open position has no valid mark. */
   total_pnl: number | null
   equity_change: number | null
-  open_orders: number
-  hedge_position: number
-  hedge_avg_cost: number
-  hedge_realized: number
-  hedge_fees: number
-  hedge_volume: number
-  hedge_fills: number
+  open_orders: number | null
+  hedge_position: number | null
+  hedge_avg_cost: number | null
+  hedge_realized: number | null
+  hedge_fees: number | null
+  hedge_volume: number | null
+  hedge_fills: number | null
   /** null when an open position has no valid mark. */
   hedge_unrealized: number | null
-  hedge_net_pnl: number
+  hedge_net_pnl: number | null
   /** null when an open position has no valid mark. */
   hedge_total_pnl: number | null
   /** null when an open position has no valid mark. */
   combined_pnl: number | null
   /** Absent on servers older than the cost provenance contract. */
   valuation?: Valuation
+  basis_fill_coverage?: BasisFillCoverage
+}
+
+export interface BasisLegCoverage {
+  coverage: 'partial' | 'unavailable'
+  observed_count: number
+  usd_count: number
+  observed_notional_usd: number | null
+  usd_fee_count: number
+  observed_fees_usd: number | null
+}
+
+export type BasisFillCoverage = Record<'primary' | 'hedge', BasisLegCoverage>
+
+export interface BasisFill {
+  session_id: string
+  offset: number
+  exchange_ts_ms: number | null
+  leg: 'primary' | 'hedge'
+  venue: string
+  order_id: string
+  trade_id: string
+  side: 'buy' | 'sell'
+  price: string
+  size: string
+  notional: string
+  quote_asset: string | null
+  fee_amount: string | null
+  fee_asset: string | null
+  fee_usd: string | null
 }
 
 /** reported: venue-reported · estimated: limit price, configured or declared
@@ -185,32 +215,43 @@ export interface Valuation {
 }
 
 export interface Snapshot {
+  observed_ms?: number | null
+  primary_equity?: number | null
+  hedge_equity?: number | null
+  paired_equity?: number | null
+  paired_primary_equity?: number | null
+  paired_hedge_equity?: number | null
+  paired_equity_ts_ms?: number | null
+  paired_daily_loss_day_start_ms?: number | null
+  paired_daily_loss_start_equity?: number | null
+  paired_daily_loss_limit_pct?: number | null
+  hedge_exchange_position?: number | null
   ts_ms?: number
-  equity: number
+  equity: number | null
   session_start_equity: number
   daily_loss_day_start_ms?: number | null
   daily_loss_start_equity?: number | null
   daily_loss_limit_pct?: number | null
-  available_balance: number
-  margin_usage: number
-  exchange_position: number
-  quote_position: number
-  confirmed_position: number
-  pending_exposure: number
-  worst_case_long: number
-  worst_case_short: number
-  mid: number
+  available_balance: number | null
+  margin_usage: number | null
+  exchange_position: number | null
+  quote_position: number | null
+  confirmed_position: number | null
+  pending_exposure: number | null
+  worst_case_long: number | null
+  worst_case_short: number | null
+  mid: number | null
   mark_source?: string | null
   mark_sampled_ms?: number | null
   mark_feed_ms?: number | null
-  spread_bps: number
-  adverse_selection: number
-  trade_cash_flow: number
-  total_fees: number
-  fill_count: number
-  orders_placed: number
-  orders_rejected: number
-  active_orders: number
+  spread_bps: number | null
+  adverse_selection: number | null
+  trade_cash_flow: number | null
+  total_fees: number | null
+  fill_count: number | null
+  orders_placed: number | null
+  orders_rejected: number | null
+  active_orders: number | null
   dropped: number
   /** Post-fill markout diagnostics; null on legacy snapshots or before warm-up. */
   markout_marked?: number | null
@@ -224,13 +265,13 @@ export interface Snapshot {
 }
 
 export interface Window {
-  fills: number
-  volume: number
+  fills: number | null
+  volume: number | null
   realized: number | null
   fees: number | null
   rebates: number | null
-  buy_volume: number
-  sell_volume: number
+  buy_volume: number | null
+  sell_volume: number | null
   winning: number | null
   losing: number | null
   net_pnl: number | null
@@ -318,6 +359,7 @@ export interface PnLResp {
   bucket: string
   equity_session_id?: string | null
   cumulative_ledger_missing?: boolean
+  window_ledger_missing?: boolean
   pnl: PnLBucket[]
   equity: EquityBucket[]
 }

@@ -643,7 +643,7 @@ export function Sessions({
         key: 'fills',
         label: '双腿笔数',
         align: 'right',
-        sortValue: (s) => (s.fills || 0) + (s.hedge_fills || 0),
+        sortValue: (s) => sessionEfficiency(s)?.totalFills,
         render: (s) =>
           s.hedge_account ? `${num(s.fills, 0)} + ${num(s.hedge_fills, 0)}` : num(s.fills, 0),
       },
@@ -651,17 +651,20 @@ export function Sessions({
         key: 'pos',
         label: '净敞口',
         align: 'right',
-        sortValue: (s) => Math.abs(sessionEfficiency(s)?.netExposure ?? 0),
+        sortValue: (s) => {
+          const n = sessionEfficiency(s)?.netExposure
+          return n == null ? null : Math.abs(n)
+        },
         render: (s) => size(sessionEfficiency(s)?.netExposure),
       },
       {
         key: 'issues',
         label: '异常',
         align: 'right',
-        sortValue: (s) => s.stream_lost + s.rejected,
+        sortValue: (s) => s.stream_lost == null || s.rejected == null ? null : s.stream_lost + s.rejected,
         render: (s) => (
-          <span className={s.stream_lost + s.rejected > 0 ? 'text-warn' : 'text-muted'}>
-            断流 {s.stream_lost} · 拒单 {s.rejected}
+          <span className={(s.stream_lost ?? 0) > 0 || (s.rejected ?? 0) > 0 ? 'text-warn' : 'text-muted'}>
+            断流 {num(s.stream_lost, 0)} · 拒单 {num(s.rejected, 0)}
           </span>
         ),
       },

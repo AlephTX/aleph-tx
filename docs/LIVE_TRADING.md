@@ -132,6 +132,12 @@ record or a shutdown timeout leaves the feeder running. The command confirms
 process exit. Use the runner's shutdown journal and venue orders and
 positions to verify account cleanup.
 
+The foreground Make launcher locks the strategy record, records its PID and
+process start time, then runs the strategy under that same PID. A second
+launch fails while the first owns the record. `make status` verifies the
+recorded executable and start time when available. For a legacy numeric PID
+record, it compares the process start time with the file's last modification time.
+
 The supervisor owns a private directory under `/dev/shm` and locks each
 configured account on the host. Use each account and signing key exclusively
 for the session across hosts. The legacy launch targets and paper replay use
@@ -231,6 +237,12 @@ route-specific admission. These behaviors apply to them and are not specific to
   cross-process Lighter API key-slot uniqueness, `feeder.toml` alignment, state
   and ledger writability and systemd drop-in consistency. The installer runs it
   before switching `current` and rolls back on failure.
+- **Restart budget.** The basis and turnover `--canary-preflight` commands
+  compare current route equity with the persisted UTC daily-loss budget.
+  Preflight leaves the checkpoint untouched. Live startup records a same-day
+  breach even when it is the first observation after a restart. Arcus × RH
+  also reads authenticated Lighter open orders for the configured account and
+  market before declaring that leg flat.
 
 ## Offline evidence and audit
 

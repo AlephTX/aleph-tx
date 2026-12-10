@@ -1,5 +1,8 @@
 """Stop the processes recorded by the local Make launcher, strategy first."""
 
+import calendar
+import errno
+import fcntl
 import os
 import signal
 import subprocess
@@ -12,7 +15,7 @@ from pathlib import Path
 def process_identity(pid: int) -> tuple[str, str] | None:
     result = subprocess.run(
         ["ps", "-ww", "-p", str(pid), "-o", "lstart=", "-o", "stat=", "-o", "comm="],
-        env={**os.environ, "LC_ALL": "C"}, capture_output=True, text=True, check=False,
+        env={**os.environ, "LC_ALL": "C", "TZ": "UTC"}, capture_output=True, text=True, check=False,
     )
     if result.returncode == 1 and not result.stdout.strip() and not result.stderr.strip():
         return None
@@ -26,6 +29,11 @@ def process_identity(pid: int) -> tuple[str, str] | None:
         except FileNotFoundError:
             return None
     return Path(command).name, " ".join(started)
+
+
+def started_after_record(start: str, record: Path) -> bool:
+    started_at = calendar.timegm(time.strptime(start, "%a %b %d %H:%M:%S %Y"))
+    return started_at > record.stat().st_mtime
 
 
 @dataclass(frozen=True)
@@ -43,10 +51,13 @@ class LocalProcess:
         identity = process_identity(pid)
         if identity is None or identity[0] != executable:
             raise ValueError(f"PID in {record} cannot be verified as {executable}")
+        owner = record.with_suffix(".owner")
+        stamp = owner.read_text().splitlines() if owner.exists() else []
+        if stamp and stamp != [raw, identity[1]]:
+            raise ValueError(f"Launch identity in {record} no longer matches its owner")
         # Legacy PID files are written after launch. A newer process with the
         # same executable and a recycled PID belongs to a different launch.
-        started_at = time.mktime(time.strptime(identity[1], "%a %b %d %H:%M:%S %Y"))
-        if started_at > record.stat().st_mtime:
+        if started_after_record(identity[1], record):
             raise ValueError(f"PID in {record} was reused after the record was written")
         return cls(record, pid, identity)
 
@@ -57,13 +68,30 @@ class LocalProcess:
         return current is not None
 
     def signal_and_wait(self, sig: signal.Signals, seconds: float) -> bool:
-        if self.running():
-            try:
-                os.kill(self.pid, sig)
-            except ProcessLookupError:
-                return True
+        open_pid = getattr(os, "pidfd_open", None)
+        send_pid = getattr(signal, "pidfd_send_signal", None)
+        fd = None
+        try:
+            if open_pid and send_pid:
+                try:
+                    fd = open_pid(self.pid)
+                except OSError as error:
+                    if error.errno != errno.ENOSYS:
+                        raise
+            if self.running():
+                if fd is not None and send_pid:
+                    send_pid(fd, sig)
+                else:
+                    os.kill(self.pid, sig)
+        except ProcessLookupError:
+            return True
+        finally:
+            if fd is not None:
+                os.close(fd)
         deadline = time.monotonic() + seconds
-        while self.running():
+        # During exit, ps can report a different command for the same process.
+        # Wait for its original PID generation to disappear before removing its record.
+        while (current := process_identity(self.pid)) is not None and current[1] == self.identity[1]:
             if time.monotonic() >= deadline:
                 return False
             time.sleep(0.2)
@@ -71,10 +99,25 @@ class LocalProcess:
 
     def remove_record(self) -> None:
         try:
-            if self.record.read_text().strip() == str(self.pid):
+            owner = self.record.with_suffix(".owner")
+            if owner.exists():
+                with owner.open("r+") as handle:
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        return
+                    stamp = handle.read().splitlines()
+                    if (not stamp or stamp == [str(self.pid), self.identity[1]]) and (
+                        self.record.read_text().strip() == str(self.pid)
+                    ):
+                        handle.seek(0)
+                        handle.truncate()
+                        handle.flush()
+                        self.record.unlink()
+            elif self.record.read_text().strip() == str(self.pid):
                 self.record.unlink()
         except FileNotFoundError:
-            pass  # The foreground launcher's wait trap also removes this record.
+            pass
 
 
 def stop_local_exchange(pid_dir: Path, exchange: str, feeder_bin: Path) -> None:
@@ -98,8 +141,22 @@ def stop_local_exchange(pid_dir: Path, exchange: str, feeder_bin: Path) -> None:
     print("Recorded local processes exited. Verify exchange orders and positions separately.")
 
 
+def print_status(pid_dir: Path, feeder_bin: Path) -> None:
+    for record in sorted(pid_dir.glob("*.pid")):
+        prefix, _, strategy = record.stem.partition("-")
+        try:
+            proc = LocalProcess.from_record(record, feeder_bin.name if prefix == "feeder" else strategy)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            print(f"{record.stem}: stopped or unverified")
+        else:
+            print(f"{record.stem}: running (PID {proc.pid})")
+
+
 if __name__ == "__main__":
     try:
-        stop_local_exchange(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]))
+        if sys.argv[1] == "--status":
+            print_status(Path(sys.argv[2]), Path(sys.argv[3]))
+        else:
+            stop_local_exchange(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]))
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(str(error))

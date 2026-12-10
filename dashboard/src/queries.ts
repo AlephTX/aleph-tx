@@ -51,11 +51,12 @@ export const useOrders = (status: 'open' | 'all' = 'open', limit = 200, session?
 
 export const useOpenOrders = (session?: string) => useOrders('open', 200, session)
 
-export const useFills = (limit = 150, session?: string) =>
+export const useFills = (limit = 150, session?: string, enabled = true) =>
   useQuery({
     queryKey: ['fills', limit, session ?? 'latest'],
     queryFn: () => api.fills(limit, undefined, session),
     refetchInterval: FAST,
+    enabled,
   })
 
 export const useHedgeFills = (limit = 150, session?: string, enabled = true) =>
@@ -64,6 +65,13 @@ export const useHedgeFills = (limit = 150, session?: string, enabled = true) =>
     queryFn: () => api.hedgeFills(limit, undefined, session),
     refetchInterval: FAST,
     enabled,
+  })
+
+export const useBasisFills = (session: string) =>
+  useQuery({
+    queryKey: ['basis_fills', session],
+    queryFn: () => api.basisFills(session),
+    refetchInterval: FAST,
   })
 
 export const useSessions = (limit = 100) =>

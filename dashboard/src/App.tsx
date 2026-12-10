@@ -10,6 +10,7 @@ import {
   SessionEfficiencyCard,
 } from './components/Kpis'
 import { Logs } from './components/Logs'
+import { BasisFills } from './components/BasisFills'
 import { PnlChart } from './components/PnlChart'
 import { ResearchPanel } from './components/ResearchPanel'
 import { StatusBar } from './components/StatusBar'
@@ -21,7 +22,7 @@ import {
   RecentFills,
   Sessions,
 } from './components/Tables'
-import { Badge } from './components/ui'
+import { Badge, Card } from './components/ui'
 import { dateTime, signedUsd } from './format'
 import {
   useFills,
@@ -51,12 +52,15 @@ export default function App() {
   const summary = useSummary(selectedSessionId)
   const session = summary.data?.session ?? null
   const effectiveSessionId = selectedSessionId ?? session?.session_id
+  const accountSnapshotsOnly = session?.valuation?.missing.includes('lighter_hedge_fill_ledger') === true
+  const legacyFillsAvailable = Boolean(session && effectiveSessionId === session.session_id &&
+    !session.basis_fill_coverage && !accountSnapshotsOnly)
 
-  const fills = useFills(200, effectiveSessionId)
+  const fills = useFills(200, effectiveSessionId, legacyFillsAvailable)
   const hedgeFills = useHedgeFills(
     200,
     effectiveSessionId,
-    activeTab === 'execution' || Boolean(session?.hedge_account),
+    legacyFillsAvailable && (activeTab === 'execution' || Boolean(session?.hedge_account)),
   )
 
   useEffect(() => {
@@ -169,7 +173,11 @@ export default function App() {
 
           <Headline summary={summary.data} />
           <p className="px-1 text-xs text-muted">
-            Lighter 盈亏统计 Lighter 成交、手续费和返佣；对冲盈亏统计 Hyperliquid IOC 成交和估算的 taker 手续费，浮动部分按同一参考价估算。两者均不含资金费，且各独立策略会话严禁跨账本混算。
+            {session?.basis_fill_coverage?.primary.coverage === 'partial'
+              ? '账户观测提供双腿仓位与权益。可核验的逐笔成交见执行页，两腿成交账本覆盖不完整，交易盈亏与总成交额未知。'
+              : accountSnapshotsOnly
+              ? '双腿仓位与权益来自通过对账校验的账户观测。该会话尚未接入两腿成交账本，交易盈亏与成交额未知。'
+              : '交易盈亏按会话内的成交、手续费和返佣计算，尚未计入资金费。浮动盈亏使用最近的有效标记价。'}
           </p>
 
           {/* Accessible Single-Row Workspace Tablist */}
@@ -227,17 +235,25 @@ export default function App() {
             aria-labelledby="tab-execution"
             hidden={activeTab !== 'execution'}
           >
-            <div className="space-y-3 pt-1">
-              <OrdersPanel sessionId={effectiveSessionId} />
-              <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
-                <RecentFills fills={fills.data?.fills} error={fills.error} />
-                <HedgeFills
-                  fills={hedgeFills.data?.fills}
-                  error={hedgeFills.error}
-                  hedgeAccount={session?.hedge_account}
-                />
+            {session?.basis_fill_coverage ? (
+              activeTab === 'execution' && <BasisFills session={session.session_id} coverage={session.basis_fill_coverage} />
+            ) : accountSnapshotsOnly ? (
+              <Card title="委托与双腿成交">
+                <p className="px-4 py-3 text-sm text-muted">该会话仅上报账户观测，委托与双腿成交明细尚未接入。</p>
+              </Card>
+            ) : (
+              <div className="space-y-3 pt-1">
+                <OrdersPanel sessionId={effectiveSessionId} />
+                <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+                  <RecentFills fills={fills.data?.fills} error={fills.error} />
+                  <HedgeFills
+                    fills={hedgeFills.data?.fills}
+                    error={hedgeFills.error}
+                    hedgeAccount={session?.hedge_account}
+                  />
+                </div>
               </div>
-            </div>
+            )}
           </div>
 
           {/* Tab Panel 3: Multi-Session Matrix & Cost Efficiency */}

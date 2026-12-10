@@ -6,6 +6,7 @@ import {
   crossVenueSpreads,
   dailyLossBudget,
   markoutSummary,
+  primaryVenueLabel,
   sessionEfficiency,
 } from './analytics'
 import { NowContext } from './clock'
@@ -24,6 +25,25 @@ const cost = costSummary as unknown as SummaryResp
 const legacy = legacySummary as unknown as SummaryResp
 
 describe('strategy analytics & guard invariants', () => {
+  it('uses the primary venue and preserves unknown basis turnover and PnL', () => {
+    for (const [exchange, label] of [
+      ['arcus_lighter_basis', 'Arcus'], ['trade_xyz_lighter_basis', 'TradeXYZ'], ['entropy_lighter_basis', 'Entropy'],
+    ]) {
+      const session = { ...costSummary.session, exchange, fills: null, hedge_fills: null, volume: null,
+        hedge_volume: null, net_pnl: null, hedge_net_pnl: null, total_pnl: null, combined_pnl: null,
+        position: 2, hedge_position: -2 } as Session
+      const result = sessionEfficiency(session)
+      expect(primaryVenueLabel(session.session_id, exchange)).toBe(label)
+      expect(result?.archetype.shortLabel).toBe('双腿基差')
+      expect(result?.grossVolume).toBeNull()
+      expect(result?.totalFills).toBeNull()
+      expect(result?.realizedCombinedNet).toBeNull()
+      expect(result?.netExposure).toBe(0)
+      expect(result?.isFlat).toBe(false)
+      expect(sessionEfficiency({ ...session, hedge_position: null })?.netExposure).toBeNull()
+    }
+  })
+
   it('propagates the missing Arcus ledger through combined cost and efficiency', () => {
     const session = { ...cost.session, exchange: 'arcus_xyz_basis', net_pnl: null, combined_pnl: null } as Session
     const eff = sessionEfficiency(session)!
@@ -42,7 +62,7 @@ describe('strategy analytics & guard invariants', () => {
     // Unmarked open hedge leg keeps markedCombinedPnl null (never 0).
     expect(eff.markedCombinedPnl).toBeNull()
     // Realized cashflow across legs remains exact and finite.
-    expect(eff.realizedCombinedNet).toBeCloseTo(base.net_pnl! + base.hedge_net_pnl, 8)
+    expect(eff.realizedCombinedNet).toBeCloseTo(costSummary.session.net_pnl + costSummary.session.hedge_net_pnl, 8)
 
     // Turnover efficiency check: -$100 realized net on $50M gross turnover => +$2.00 / $1M cost, $500k / $1 loss.
     const turnoverSession: Session = {
@@ -112,6 +132,52 @@ describe('strategy analytics & guard invariants', () => {
     // Next UTC day without rollover or stopped session -> historical_day
     const histBudget = dailyLossBudget(baseSnap, dayStart + 90_000_000, false)
     expect(histBudget.state).toBe('historical_day')
+
+    // Paired equity keeps DailyLossGuard active within 120s and falls back to unknown when stale
+    const pairedSnap: Snapshot = {
+      ...baseSnap,
+      equity: null,
+      paired_equity: 9_650,
+      paired_hedge_equity: 4_650,
+      paired_equity_ts_ms: dayStart + 10_000,
+      paired_daily_loss_day_start_ms: dayStart,
+      paired_daily_loss_start_equity: 10_000,
+      paired_daily_loss_limit_pct: 0.05,
+    }
+    const freshPaired = dailyLossBudget(pairedSnap, dayStart + 70_000, false)
+    expect(freshPaired.state).toBe('active_utc_day')
+    expect(freshPaired.severity).toBe('warn')
+    expect(freshPaired.currentEquity).toBe(9_650)
+    const stalePaired = dailyLossBudget(pairedSnap, dayStart + 131_000, false)
+    expect(stalePaired.state).toBe('unknown')
+
+    // Zero or negative equity must be reported as critical breach, not masked as unknown.
+    const wipeoutBudget = dailyLossBudget({ ...baseSnap, equity: 0 }, nowSameDay, false)
+    expect(wipeoutBudget.state).toBe('active_utc_day')
+    expect(wipeoutBudget.severity).toBe('critical')
+    expect(wipeoutBudget.currentEquity).toBe(0)
+
+    // Across UTC midnight or when paired daily-loss baseline is missing, never mix snapshots.
+    const nextDayEarly = dayStart + 86_400_000 + 10_000
+    const crossDayPaired = dailyLossBudget(
+      { ...pairedSnap, paired_equity_ts_ms: dayStart + 86_400_000 - 5_000 },
+      nextDayEarly,
+      false,
+    )
+    expect(crossDayPaired.state).toBe('unknown')
+
+    const partialPaired = dailyLossBudget(
+      {
+        ...pairedSnap,
+        daily_loss_day_start_ms: dayStart,
+        daily_loss_start_equity: 1_000,
+        daily_loss_limit_pct: 0.02,
+        paired_daily_loss_limit_pct: null,
+      },
+      dayStart + 70_000,
+      false,
+    )
+    expect(partialPaired.state).toBe('unknown')
   })
 
   it('preserves unwarmed or missing markout EWMA as null rather than zero', () => {

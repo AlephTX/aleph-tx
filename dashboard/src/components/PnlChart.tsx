@@ -144,6 +144,7 @@ export function PnlChart({
   }, [data])
 
   const empty = data && data.pnl.length === 0 && data.equity.length === 0
+  const incompleteWindow = data?.window_ledger_missing ?? data?.pnl.some((p) => p.net === null)
   return (
     <Card
       title={sessionId ? `${venue} 累计净盈亏 / 权益（当前固定会话）` : '全场所累计净盈亏 / 最新会话权益'}
@@ -182,13 +183,13 @@ export function PnlChart({
     >
       <ErrorNote error={error} />
       {(data?.cumulative_ledger_missing ?? data?.pnl.some((p) => p.cumulative === null)) && (
-        <p className="px-4 pt-2 text-xs text-warn">Arcus 主账本缺失，累计净盈亏不可用</p>
+        <p className="px-4 pt-2 text-xs text-warn">{sessionId ? venue + ' ' : '部分会话'}主账本缺失，累计净盈亏不可用</p>
       )}
       <div className="relative h-80">
         <div ref={host} className="absolute inset-0" />
         {empty && (
           <div className="absolute inset-0 grid place-items-center">
-            <Empty>该时间范围内暂无成交或快照</Empty>
+            <Empty>{incompleteWindow ? '该时段成交账本不完整，暂无可绘制的观测' : '该时间范围内暂无成交或快照'}</Empty>
           </div>
         )}
       </div>
@@ -210,9 +211,9 @@ export function PnlChart({
             </span>
           </span>
           <span>
-            区间 {venue} 成交额：{compactUsd(windowStats.vol)}
+            区间 {venue} {incompleteWindow ? '已记录成交额' : '成交额'}：{compactUsd(windowStats.vol)}
           </span>
-          <span>区间成交笔数：{num(windowStats.fills, 0)}</span>
+          <span>区间{incompleteWindow ? '已记录成交笔数' : '成交笔数'}：{num(windowStats.fills, 0)}</span>
         </div>
       )}
     </Card>
