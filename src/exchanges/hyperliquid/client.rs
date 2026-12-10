@@ -160,6 +160,15 @@ impl HyperliquidInfo {
         OrderLookup::from_response(response)
     }
 
+    /// Fallback lookup by numeric exchange order ID when `orderStatus` misses `cloid`.
+    pub async fn order_by_oid(&self, account_address: &str, oid: u64) -> Result<OrderLookup> {
+        validate_hex(account_address, 20)?;
+        let response: serde_json::Value = self
+            .info(json!({"type": "orderStatus", "user": account_address, "oid": oid}))
+            .await?;
+        OrderLookup::from_response(response)
+    }
+
     pub async fn spot_clearinghouse_state(
         &self,
         account_address: &str,

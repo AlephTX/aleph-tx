@@ -9,7 +9,8 @@ use crate::exchange::{
     BatchAction, OrderParams as LighterOrderParams, OrderResult as LighterOrderResult,
 };
 use crate::exchanges::hyperliquid::{
-    HyperliquidWsExecSession, LocatedOrder, Network as HlNetwork, UserFill,
+    HyperliquidInfo, HyperliquidWsExecSession, LocatedOrder, Network as HlNetwork, OrderLookup,
+    UserFill,
     private_ws::{HyperliquidPrivateWs, HyperliquidPrivateWsConfig, HyperliquidPrivateWsEvent},
 };
 use crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker;
@@ -688,4 +689,25 @@ pub(crate) async fn get_json_waf_aware<T: DeserializeOwned>(
 ) -> Result<T> {
     crate::exchanges::lighter::rest_guard::get_json_waf_aware(client, url, &[], waf_breaker, now_ms)
         .await
+}
+
+/// Resolve `OrderLookup::Unknown` by falling back to numeric `orderStatus(oid)` and
+/// the local `HyperliquidPrivateWs` `orderUpdates` cache before failing reconciliation.
+pub(crate) async fn resolve_hl_cancel_lookup(
+    hl_info: &HyperliquidInfo,
+    hl_account: &str,
+    hl_ws: Option<&SharedHlPrivateWs>,
+    cloid: &str,
+    resting_oid: u64,
+    initial: OrderLookup,
+) -> OrderLookup {
+    if !matches!(initial, OrderLookup::Unknown) {
+        return initial;
+    }
+    if let Ok(found @ OrderLookup::Found(_)) = hl_info.order_by_oid(hl_account, resting_oid).await {
+        return found;
+    }
+    hl_ws
+        .and_then(|ws| ws.lookup_order(cloid, resting_oid))
+        .map_or(initial, OrderLookup::Found)
 }

@@ -216,6 +216,15 @@ pub(crate) async fn reconcile_hl_resting_cancel_with_watermark(
         );
         match round {
             Ok((lookup, open_orders, dex_state)) => {
+                let lookup = super::ws_state::resolve_hl_cancel_lookup(
+                    &handles.hl_info,
+                    &handles.hl_account,
+                    handles.ws.hl_ws.as_ref(),
+                    client_id,
+                    resting_oid,
+                    lookup,
+                )
+                .await;
                 if let Some(confirmed) = verify_hl_resting_cancel_terminal_with_watermark(
                     identity,
                     Some(resting_oid),

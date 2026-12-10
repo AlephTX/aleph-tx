@@ -320,3 +320,183 @@ async fn lighter_shutdown_temporal_sequence_retains_on_lagging_watermark_and_jou
     assert_eq!(hits.account.load(Ordering::Acquire), 2);
     let _ = std::fs::remove_file(&jpath);
 }
+
+#[tokio::test]
+async fn hl_cancel_lookup_falls_back_to_numeric_oid_and_private_ws_cache() {
+    use super::super::ws_state::{SharedHlPrivateWs, resolve_hl_cancel_lookup};
+    use super::tests::acct_state;
+    use crate::exchanges::hyperliquid::{
+        HyperliquidInfo, LocatedOrder, Network, OpenOrder, OrderLookup,
+        private_ws::HyperliquidPrivateWsEvent,
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let oid_found: u64 = 630_392_081_760;
+    let oid_ws: u64 = 630_392_081_761;
+    let acct = "0x1111111111111111111111111111111111111111";
+    let cloid = "0x22222222222222222222222222222222";
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let mut content_len = 0usize;
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                if let Some(rest) = line
+                    .strip_prefix("Content-Length:")
+                    .or_else(|| line.strip_prefix("content-length:"))
+                {
+                    content_len = rest.trim().parse().unwrap_or(0);
+                }
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                line.clear();
+            }
+            let mut body = vec![0u8; content_len];
+            let _ = reader.read_exact(&mut body).await;
+            let body_str = String::from_utf8_lossy(&body);
+            let payload = if body_str.contains(&oid_found.to_string()) {
+                serde_json::json!({
+                    "status": "order",
+                    "order": {
+                        "order": {
+                            "coin": "xyz:NVDA",
+                            "side": "B",
+                            "limitPx": "131.50",
+                            "sz": "0.151",
+                            "oid": oid_found,
+                            "timestamp": 20_000,
+                            "cloid": cloid,
+                            "origSz": "0.151"
+                        },
+                        "status": "canceled",
+                        "statusTimestamp": 20_005
+                    }
+                })
+            } else {
+                serde_json::json!({"status": "unknownOid"})
+            };
+            let json_bytes = serde_json::to_vec(&payload).unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                json_bytes.len()
+            );
+            let mut sock = reader.into_inner();
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.write_all(&json_bytes).await;
+        }
+    });
+
+    let hl_info = HyperliquidInfo::new(Network::Testnet)
+        .unwrap()
+        .with_test_url(url);
+    let ident = crate::live_hedge::IocIdentity {
+        cloid,
+        coin: "xyz:NVDA",
+        is_buy: true,
+        size: d("0.151"),
+        limit_price: d("131.50"),
+        sent_at_ms: 20_000,
+    };
+
+    // Case A: cloid Unknown -> numeric order_by_oid returns canceled @ 20_005.
+    let resolved_a =
+        resolve_hl_cancel_lookup(&hl_info, acct, None, cloid, oid_found, OrderLookup::Unknown)
+            .await;
+    assert!(matches!(resolved_a, OrderLookup::Found(_)));
+    assert_eq!(
+        verify_hl_resting_cancel_terminal_with_watermark(
+            &ident,
+            Some(oid_found),
+            d("0"),
+            &resolved_a,
+            &[],
+            &acct_state(20_004, "xyz:NVDA", "0"),
+            "xyz:NVDA",
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        verify_hl_resting_cancel_terminal_with_watermark(
+            &ident,
+            Some(oid_found),
+            d("0"),
+            &resolved_a,
+            &[],
+            &acct_state(20_005, "xyz:NVDA", "0"),
+            "xyz:NVDA",
+        )
+        .unwrap(),
+        Some(d("0"))
+    );
+
+    // Case B: both REST orderStatus unknownOid -> SharedHlPrivateWs cache supplies canceled status.
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let hl_ws = SharedHlPrivateWs::from_rx_for_test(rx, "xyz:NVDA");
+    tx.send(HyperliquidPrivateWsEvent::OrderUpdate {
+        connection_epoch: 1,
+        is_snapshot: false,
+        orders: vec![LocatedOrder {
+            order: OpenOrder {
+                coin: "xyz:NVDA".into(),
+                side: "B".into(),
+                limit_px: "131.50".into(),
+                sz: "0.151".into(),
+                oid: oid_ws,
+                timestamp: 20_000,
+                cloid: Some(cloid.into()),
+                original_size: Some("0.151".into()),
+            },
+            status: "canceled".into(),
+            status_timestamp: 20_010,
+        }],
+    })
+    .await
+    .unwrap();
+    tokio::task::yield_now().await;
+
+    let resolved_b = resolve_hl_cancel_lookup(
+        &hl_info,
+        acct,
+        Some(&hl_ws),
+        cloid,
+        oid_ws,
+        OrderLookup::Unknown,
+    )
+    .await;
+    srv.abort();
+    assert!(matches!(resolved_b, OrderLookup::Found(_)));
+    assert_eq!(
+        verify_hl_resting_cancel_terminal_with_watermark(
+            &ident,
+            Some(oid_ws),
+            d("0"),
+            &resolved_b,
+            &[],
+            &acct_state(20_009, "xyz:NVDA", "0"),
+            "xyz:NVDA",
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        verify_hl_resting_cancel_terminal_with_watermark(
+            &ident,
+            Some(oid_ws),
+            d("0"),
+            &resolved_b,
+            &[],
+            &acct_state(20_010, "xyz:NVDA", "0"),
+            "xyz:NVDA",
+        )
+        .unwrap(),
+        Some(d("0"))
+    );
+}

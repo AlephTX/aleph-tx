@@ -18,7 +18,7 @@ pub(super) fn d(s: &str) -> Decimal {
     s.parse().unwrap()
 }
 
-fn acct_state(time: u64, coin: &str, szi: &str) -> hyperliquid::AccountState {
+pub(super) fn acct_state(time: u64, coin: &str, szi: &str) -> hyperliquid::AccountState {
     hyperliquid::AccountState {
         margin_summary: MarginSummary {
             account_value: "1000".into(),
