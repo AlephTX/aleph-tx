@@ -13,17 +13,21 @@ use super::risk::{persist_mtm_stop, update_dynamic_equity_cap};
 use super::utc_day_from_clock;
 use super::venues::{
     ARCUS_DMS_TRACK_ID, BudgetVenue, OracleFreshness, OracleGateOutcome, RuntimeHlMarketStatus,
-    Valuation, adl_delta_blocks_action, evaluate_action_oracle_gate,
+    Valuation, VenueSnapshot, adl_delta_blocks_action, evaluate_action_oracle_gate,
     evaluate_runtime_hl_market_policy, reconcile_both_venues, venue_from_error,
 };
 use crate::execution::{DmsTrackStatus, RiskVerdict};
 use crate::order_budget::looks_like_rate_limit_error;
 use crate::runtime::app_harness::{clock_to_monotonic_instant, renew_arcus_dms_lease};
-use crate::strategy::arcus_xyz_basis::evaluate_hl_basis_tail_risk;
-use crate::strategy::arcus_xyz_basis::{BasisAction, liquidation_distance_bps};
-use crate::strategy::tail_risk::{AdlDeltaAction, TailRiskAction};
+use crate::strategy::arcus_xyz_basis::{
+    BasisAction, arcus_margin_snapshot, hl_margin_snapshot, liquidation_distance_bps,
+};
+use crate::strategy::tail_risk::{
+    AdlDeltaAction, TailRiskAction, TailRiskAssessment, TailRiskConfig, evaluate_tail_risk,
+};
 use aleph_domain::Clock;
 use anyhow::{Result, bail};
+use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
 use std::time::Duration;
@@ -202,6 +206,25 @@ pub(crate) async fn maintain_cancel_lease(
     Ok(())
 }
 
+pub(crate) fn evaluate_arcus_xyz_live_tail_risk(
+    ts_ms: u64,
+    account: &VenueSnapshot,
+    mid_px: Decimal,
+    cfg: &TailRiskConfig,
+) -> Result<TailRiskAssessment> {
+    let arc_snap = arcus_margin_snapshot(
+        account.arc_equity.to_f64().unwrap_or(f64::NAN),
+        account.arc_margin_used.to_f64().unwrap_or(f64::NAN),
+        None,
+    );
+    let hl_snap = hl_margin_snapshot(
+        account.hl_equity.to_f64().unwrap_or(f64::NAN),
+        account.hl_margin_used.to_f64().unwrap_or(f64::NAN),
+        liquidation_distance_bps(account.inv_xyz, mid_px, account.hl_liq_px),
+    );
+    evaluate_tail_risk(ts_ms, &[arc_snap, hl_snap], &[], cfg)
+}
+
 pub(crate) async fn check_tail_risk_gate(
     ctx: &LiveStaticCtx<'_>,
     state: &mut LiveMutableState,
@@ -212,13 +235,7 @@ pub(crate) async fn check_tail_risk_gate(
     pre_dispatch: bool,
 ) -> Result<bool> {
     let prefix = if pre_dispatch { "pre_dispatch_" } else { "" };
-    match evaluate_hl_basis_tail_risk(
-        ts_ms,
-        v.account.hl_equity.to_f64().unwrap_or(f64::NAN),
-        v.account.hl_margin_used.to_f64().unwrap_or(f64::NAN),
-        liquidation_distance_bps(v.account.inv_xyz, v.mid(), v.account.hl_liq_px),
-        &ctx.cfg.tail_risk,
-    ) {
+    match evaluate_arcus_xyz_live_tail_risk(ts_ms, &v.account, v.mid(), &ctx.cfg.tail_risk) {
         Err(err) => {
             if !pre_dispatch {
                 let _ = state

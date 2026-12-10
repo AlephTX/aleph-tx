@@ -551,7 +551,12 @@ mod tests {
             entropy_exit_fee_bps: 1.12,
             ..EntropyLighterConfig::default()
         };
-        cfg.lighter_budget.shared_quota_dir = Some("state/shared_lighter_quota".into());
+        static QUOTA_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let qseq = QUOTA_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        cfg.lighter_budget.shared_quota_dir = Some(std::env::temp_dir().join(format!(
+            "alephtx_arcus_lease_test_quota_{}_{qseq}",
+            std::process::id()
+        )));
         let mkt = serde_json::from_value(serde_json::json!({
             "marketId": 88,
             "marketDisplayName": "MU-USD",

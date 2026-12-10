@@ -575,3 +575,163 @@ async fn synced_imbalance_and_lighter_margin_latch_across_unsynced_ticks() {
     assert!(state.synced_cross_venue_reduce_only);
     assert!(!state.tail_risk_entry_ok);
 }
+
+#[tokio::test]
+async fn non_finite_margin_or_equity_fails_closed() {
+    let breaker = RestWafCircuitBreaker::new();
+    let handles = build_handles("http://127.0.0.1:9".to_owned(), breaker);
+    let lt = LighterTrading::mock_multi_lane_test_client("http://127.0.0.1:9", 1, 7, None, None);
+    let dummy_pos = PositionEvidence {
+        account_index: 1,
+        market_id: 0,
+        position: Decimal::ZERO,
+        transaction_time: Some(1_000),
+        requested_at: Instant::now(),
+        received_at: Instant::now(),
+    };
+
+    let mut dl = DailyLossGuard::open(None, 0.10, 140.0, 100).unwrap();
+    let mut state = PeriodicRiskState {
+        last_hl_eq: 80.0,
+        last_lt_eq: 60.0,
+        last_synced_hl_eq: 80.0,
+        last_lt_margin_used: Some(4.0),
+        last_lt_equity_rest_mono_ns: 0,
+        synced_cross_venue_reduce_only: false,
+        tail_risk_entry_ok: true,
+    };
+
+    let nan_margin = LiveRefreshSnapshot {
+        dex_state: hl_state("80.0", "10.0", "0.0", Some("500.0")),
+        hl_equity_usd: 80.0,
+        lt_pos: dummy_pos,
+        lt_equity_usd: 60.0,
+        lt_equity_fresh: true,
+        lt_margin_used_usd: Some(f64::NAN),
+    };
+    evaluate_periodic_risk_with_url(
+        &handles,
+        &lt,
+        "http://127.0.0.1:9",
+        &handles.cfg,
+        &nan_margin,
+        &mut dl,
+        100,
+        30_000,
+        600,
+        100.0,
+        &mut state,
+    )
+    .await
+    .unwrap();
+    assert!(state.synced_cross_venue_reduce_only);
+    assert!(!state.tail_risk_entry_ok);
+
+    let nan_eq = LiveRefreshSnapshot {
+        hl_equity_usd: f64::NAN,
+        lt_equity_usd: 60.0,
+        lt_equity_fresh: true,
+        ..nan_margin
+    };
+    assert!(
+        evaluate_synced_daily_loss_with_url(
+            &handles,
+            &lt,
+            "http://127.0.0.1:9",
+            &handles.cfg,
+            &nan_eq,
+            &mut dl,
+            100,
+            31_000,
+            700,
+            &mut 0,
+            60.0,
+            None,
+            80.0,
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[test]
+fn sequential_order_budget_is_halted_tracks_rate_limit_halt_and_typestate_gate() {
+    use crate::runtime::live_dispatch::{TypestateDraftParams, build_and_reserve_intent};
+    use crate::strategy::sequential_basis::{SequentialLeg, SequentialOrderBudget};
+    use aleph_domain::{
+        Bps, LatencyTrace, PriceTicks, SizeLots, VenueId, VenueMarketId, VirtualClock,
+    };
+    use aleph_exec::{
+        ExecutionIntentKind, ExposureReservationLedger, OmsSide, OmsTimeInForce,
+        PreTradeRiskPipeline, RiskBlockReason,
+    };
+
+    let mut cfg = EntropyLighterConfig::default();
+    cfg.lighter_budget.shared_quota_dir = None;
+    cfg.lighter_budget.max_consecutive_rate_limits_before_halt = 2;
+    let mut budget = SequentialOrderBudget::new(&cfg).unwrap();
+    assert!(!budget.is_any_halted());
+    assert!(!budget.record_rate_limit(SequentialLeg::Lighter, 1_000, None));
+    assert!(!budget.is_any_halted());
+    assert!(budget.record_rate_limit(SequentialLeg::Lighter, 2_000, None));
+    assert!(budget.is_any_halted());
+
+    let clk = VirtualClock::new(1_700_000_000_000);
+    let ledger = Arc::new(ExposureReservationLedger::new(SizeLots::new(100)));
+    let mut risk = PreTradeRiskPipeline::new(1_000.0).unwrap();
+    let blocked = build_and_reserve_intent(
+        TypestateDraftParams {
+            client_id: "seq-rl-entry".into(),
+            venue_id: VenueId::LIGHTER_CORE,
+            market_id: VenueMarketId(110),
+            side: OmsSide::Buy,
+            time_in_force: OmsTimeInForce::Ioc,
+            reduce_only: false,
+            price_ticks: PriceTicks::new(10_000),
+            lots: SizeLots::new(10),
+            tick_size: Decimal::new(1, 2),
+            lot_size: Decimal::new(1, 2),
+            slippage_bps: Bps::ZERO,
+            intent_kind: ExecutionIntentKind::RiskIncreasingEntry,
+            projected_exposure_usd: 100.0,
+            daily_loss_breached: false,
+            dms_valid: true,
+            rate_budget_allowed: !budget.is_any_halted(),
+            trace: LatencyTrace::new(),
+        },
+        &mut risk,
+        &ledger,
+        &clk,
+    );
+    assert!(matches!(
+        blocked,
+        Err((_, RiskBlockReason::RateBudgetBlocked))
+    ));
+
+    let exit_ok = build_and_reserve_intent(
+        TypestateDraftParams {
+            client_id: "seq-rl-exit".into(),
+            venue_id: VenueId::LIGHTER_CORE,
+            market_id: VenueMarketId(110),
+            side: OmsSide::Sell,
+            time_in_force: OmsTimeInForce::Ioc,
+            reduce_only: true,
+            price_ticks: PriceTicks::new(10_000),
+            lots: SizeLots::new(10),
+            tick_size: Decimal::new(1, 2),
+            lot_size: Decimal::new(1, 2),
+            slippage_bps: Bps::ZERO,
+            intent_kind: ExecutionIntentKind::ReduceOnlyExit,
+            projected_exposure_usd: 100.0,
+            daily_loss_breached: false,
+            dms_valid: true,
+            rate_budget_allowed: !budget.is_any_halted(),
+            trace: LatencyTrace::new(),
+        },
+        &mut risk,
+        &ledger,
+        &clk,
+    )
+    .expect("reduce-only exit bypasses rate-budget block");
+    exit_ok.abort("test");
+}

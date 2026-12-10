@@ -378,9 +378,9 @@ pub struct InventoryNeutralMMConfig {
     #[serde(default = "default_as_time_horizon_sec")]
     pub as_time_horizon_sec: f64, // default: 1.0 (horizon in seconds; short for a DEX)
     #[serde(default = "default_as_kappa")]
-    pub as_kappa: f64, // default: 1.5 (order arrival intensity)
+    pub as_kappa: f64, // default: 2000.0 (order arrival intensity)
     #[serde(default = "default_max_spread_bps")]
-    pub max_spread_bps: f64, // default: 30.0 (A-S spread safety cap)
+    pub max_spread_bps: f64, // default: 60.0 (A-S spread safety cap)
     // Risk.
     pub adverse_selection_threshold: f64, // default: 2.0
     pub requote_threshold_bps: f64,       // default: 1.5
@@ -398,10 +398,10 @@ pub struct InventoryNeutralMMConfig {
     pub position_timeout_secs: u64, // default: 60
     /// Local BBO older than this freezes quoting.
     #[serde(default = "default_local_staleness_ms")]
-    pub local_staleness_ms: u64, // default: 5000
+    pub local_staleness_ms: u64, // default: 1000
     /// Local BBO stale for longer than this cancels all resting orders.
     #[serde(default = "default_stale_bbo_cancel_ms")]
-    pub stale_bbo_cancel_ms: u64, // default: 15000
+    pub stale_bbo_cancel_ms: u64, // default: 2500
     /// Fraction of leveraged usable balance targeted by resting top-level quotes.
     #[serde(default = "default_target_resting_margin_utilization")]
     pub target_resting_margin_utilization: f64, // default: 0.35
@@ -1321,27 +1321,27 @@ impl Default for InventoryNeutralMMConfig {
             min_profit_bps: 1.0,
             penny_ticks: 1.0,
             inventory_skew_bps: 3.0,
-            grid_levels: 3,
-            grid_spacing_bps: 2.0,
-            grid_size_decay: 0.7,
-            sigmoid_steepness: 4.0,
-            flattening_cap_mult: 2.0,
-            micro_samples: 200,
-            ema_fast_period: 5,
-            ema_slow_period: 20,
-            use_depth_pricing: true,
-            vol_spread_scale: 0.5,
-            momentum_skew_scale: 0.3,
-            external_staleness_ms: 2000,
+            grid_levels: default_grid_levels(),
+            grid_spacing_bps: default_grid_spacing_bps(),
+            grid_size_decay: default_grid_size_decay(),
+            sigmoid_steepness: default_sigmoid_steepness(),
+            flattening_cap_mult: default_flattening_cap_mult(),
+            micro_samples: default_micro_samples(),
+            ema_fast_period: default_ema_fast_period(),
+            ema_slow_period: default_ema_slow_period(),
+            use_depth_pricing: default_use_depth_pricing(),
+            vol_spread_scale: default_vol_spread_scale(),
+            momentum_skew_scale: default_momentum_skew_scale(),
+            external_staleness_ms: default_external_staleness_ms(),
             require_external_fair_value: default_require_external_fair_value(),
             external_reference_exchanges: None,
             primary_reference_exchange: None,
             basis_tau_secs: default_basis_tau_secs(),
             max_basis_bps: default_max_basis_bps(),
-            as_gamma: 5000.0,
-            as_time_horizon_sec: 1.0,
-            as_kappa: 2000.0,
-            max_spread_bps: 60.0,
+            as_gamma: default_as_gamma(),
+            as_time_horizon_sec: default_as_time_horizon_sec(),
+            as_kappa: default_as_kappa(),
+            max_spread_bps: default_max_spread_bps(),
             base_order_size: 0.05,
             max_position: 0.15,
             inventory_urgency_threshold: 0.08,
@@ -1350,15 +1350,15 @@ impl Default for InventoryNeutralMMConfig {
             max_position_notional_usd: 0.0,
             inventory_urgency_notional_usd: 0.0,
             min_inventory_notional_usd: default_min_inventory_notional_usd(),
-            reference_portfolio_value: 100.0,
-            min_portfolio_scale: 0.5,
-            max_portfolio_scale: 20.0,
+            reference_portfolio_value: default_reference_portfolio_value(),
+            min_portfolio_scale: default_min_portfolio_scale(),
+            max_portfolio_scale: default_max_portfolio_scale(),
             adverse_selection_threshold: 2.0,
             requote_threshold_bps: 1.5,
             order_ttl_secs: 5,
             max_leverage: 10.0,
             min_available_balance: 2.0,
-            margin_cooldown_secs: 5,
+            margin_cooldown_secs: default_margin_cooldown_secs(),
             max_daily_loss_pct: default_max_daily_loss_pct(),
             position_timeout_secs: default_position_timeout_secs(),
             local_staleness_ms: default_local_staleness_ms(),
@@ -1367,7 +1367,7 @@ impl Default for InventoryNeutralMMConfig {
             maintenance_margin_fraction: None,
             pre_liquidation_safety_multiple: default_pre_liquidation_safety_multiple(),
             use_post_only: false,
-            poll_interval_ms: 100,
+            poll_interval_ms: default_poll_interval_ms(),
             min_cycle_interval_ms: default_min_cycle_interval_ms(),
             use_markout_spread: false,
             markout_horizon_secs: default_markout_horizon_secs(),

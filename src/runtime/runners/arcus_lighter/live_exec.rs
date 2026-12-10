@@ -86,6 +86,8 @@ pub(crate) struct LiveLegOrder<'a> {
     pub(crate) intent_kind: ExecutionIntentKind,
     pub(crate) time_in_force: OmsTimeInForce,
     pub(crate) now_ms: u64,
+    pub(crate) daily_loss_breached: bool,
+    pub(crate) dms_valid: bool,
 }
 
 pub(crate) struct PassiveArcusMonitor<'a> {
@@ -109,6 +111,12 @@ pub(crate) async fn check_synced_daily_loss(
     now_ms: u64,
     mono_now: u64,
 ) -> Result<()> {
+    anyhow::ensure!(
+        snap_arc_eq.is_finite()
+            && last_lt_eq.is_finite()
+            && (!lt_equity_fresh || snap_lt_eq.is_finite()),
+        "refusing daily loss check with non-finite equity snapshot"
+    );
     let today = utc_day_now();
     if lt_equity_fresh {
         daily_loss.check(snap_arc_eq + snap_lt_eq, today)?;
@@ -128,6 +136,8 @@ pub(crate) async fn check_synced_daily_loss(
             fetch_live_refresh_snapshot(ctx.handles, ctx.lighter_trading, now_ms, *last_lt_eq, true)
                 .await
             && confirm.lt_equity_fresh
+            && confirm.arc_equity_usd.is_finite()
+            && confirm.lt_equity_usd.is_finite()
         {
             daily_loss.check(confirm.arc_equity_usd + confirm.lt_equity_usd, today)?;
             *last_lt_eq = confirm.lt_equity_usd;
@@ -268,9 +278,9 @@ pub(crate) async fn execute_live_leg_monitored(
             slippage_bps,
             intent_kind: order_req.intent_kind,
             projected_exposure_usd: cur_exp + add_exp,
-            daily_loss_breached: false,
-            dms_valid: true,
-            rate_budget_allowed: true,
+            daily_loss_breached: order_req.daily_loss_breached,
+            dms_valid: order_req.dms_valid,
+            rate_budget_allowed: !ctx.engine.budget().is_any_halted(),
             trace,
         },
         ctx.engine.risk_pipeline_mut(),
@@ -590,6 +600,8 @@ pub(crate) async fn flatten_residual_positions_live(
                         intent_kind: ExecutionIntentKind::ReduceOnlyExit,
                         time_in_force: OmsTimeInForce::Ioc,
                         now_ms: ctx.clock.now_unix_ms(),
+                        daily_loss_breached: false,
+                        dms_valid: true,
                     };
                     match execute_live_leg(ctx, &leg_order).await {
                         Ok((filled, _, _, _)) => {

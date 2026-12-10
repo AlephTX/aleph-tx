@@ -107,7 +107,12 @@ fmt-check:
 ifneq ($(filter $(MODE),live testnet),)
 trade: build-feeder
 	cargo build --locked --release --bin lighter_inventory_mm
-	"$(BIN_DIR)/lighter_inventory_mm" "--$(MODE)" "$(CONFIG)" "$(ENV_FILE)" "$(FEEDER_BIN)"
+	@mkdir -p $(PID_DIR)
+	@trap 'rm -f "$(PID_DIR)/lighter-lighter_inventory_mm.pid"' EXIT; \
+	"$(BIN_DIR)/lighter_inventory_mm" "--$(MODE)" "$(CONFIG)" "$(ENV_FILE)" "$(FEEDER_BIN)" & \
+	pid=$$!; \
+	echo $$pid > "$(PID_DIR)/lighter-lighter_inventory_mm.pid"; \
+	wait $$pid
 else ifeq ($(MODE),check)
 trade:
 	cargo run --locked --quiet --bin lighter_inventory_mm -- --check "$(CONFIG)"
@@ -204,9 +209,10 @@ endef
 
 define exchange_down
 	@echo "$(YELLOW)🛑 Stopping $(1)...$(NC)"
-	@# Kill strategies
-	@for pid_file in $(PID_DIR)/$(1)-*.pid; do \
+	@found_pid=0; \
+	for pid_file in $(PID_DIR)/$(1)-*.pid; do \
 		if [ -f "$$pid_file" ]; then \
+			found_pid=1; \
 			pid=$$(cat $$pid_file); \
 			kill -2 $$pid 2>/dev/null || true; \
 			echo "⏳ Waiting for PID $$pid..."; \
@@ -216,9 +222,9 @@ define exchange_down
 			fi; \
 			rm -f $$pid_file; \
 		fi; \
-	done
-	@# Graceful feeder shutdown (SIGTERM + up to 10s drain, then SIGKILL fallback)
-	@if [ -f $(PID_DIR)/feeder-$(1).pid ]; then \
+	done; \
+	if [ -f $(PID_DIR)/feeder-$(1).pid ]; then \
+		found_pid=1; \
 		fpid=$$(cat $(PID_DIR)/feeder-$(1).pid); \
 		kill -TERM $$fpid 2>/dev/null || true; \
 		for i in $$(seq 1 50); do \
@@ -230,6 +236,10 @@ define exchange_down
 			kill -9 $$fpid 2>/dev/null || true; \
 		fi; \
 		rm -f $(PID_DIR)/feeder-$(1).pid; \
+	fi; \
+	if [ $$found_pid -eq 0 ]; then \
+		echo "$(RED)❌ No PID files found under $(PID_DIR) for $(1); refusing to report clean stop$(NC)" >&2; \
+		exit 1; \
 	fi
 	@echo "$(GREEN)✅ $(1) clean stop complete$(NC)"
 endef

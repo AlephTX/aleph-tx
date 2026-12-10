@@ -352,6 +352,7 @@ async fn entropy_and_lighter_wire_requests_match_journal_intents_after_precision
             intent_kind: ExecutionIntentKind::RiskIncreasingEntry,
             time_in_force: OmsTimeInForce::Ioc,
             now_ms: 10_000,
+            daily_loss_breached: false,
         },
     )
     .await
@@ -371,6 +372,7 @@ async fn entropy_and_lighter_wire_requests_match_journal_intents_after_precision
             intent_kind: ExecutionIntentKind::ReduceOnlyExit,
             time_in_force: OmsTimeInForce::Ioc,
             now_ms: 10_010,
+            daily_loss_breached: false,
         },
     )
     .await
@@ -389,6 +391,7 @@ async fn entropy_and_lighter_wire_requests_match_journal_intents_after_precision
             intent_kind: ExecutionIntentKind::RiskIncreasingEntry,
             time_in_force: OmsTimeInForce::Ioc,
             now_ms: 10_020,
+            daily_loss_breached: false,
         },
     )
     .await
@@ -408,6 +411,7 @@ async fn entropy_and_lighter_wire_requests_match_journal_intents_after_precision
             intent_kind: ExecutionIntentKind::RiskIncreasingEntry,
             time_in_force: OmsTimeInForce::Ioc,
             now_ms: 10_030,
+            daily_loss_breached: false,
         },
     )
     .await;

@@ -70,7 +70,12 @@ fn invalid_inputs_are_rejected() {
     assert!(DailyLossGuard::open(None, 1.0, 1000.0, 10).is_err());
     assert!(DailyLossGuard::open(None, 0.05, 0.0, 10).is_err());
     let mut guard = DailyLossGuard::open(None, 0.05, 1000.0, 10).unwrap();
-    assert_eq!(guard.check(f64::NAN, 10).unwrap(), 0.0);
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(guard.would_breach(bad, 10));
+        assert!(guard.check(bad, 10).is_err());
+    }
+    // Non-finite check fails closed without latching persistent breached state.
+    assert!(guard.check(990.0, 10).is_ok());
 }
 
 #[test]

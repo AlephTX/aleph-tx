@@ -329,3 +329,147 @@ fn wave2_cancel_lease_supervisor_lifecycle_renewal_fire_cap_and_clean_disarm() {
         .is_err()
     );
 }
+
+#[test]
+fn xyz_typestate_gate_flags_enforce_daily_loss_dms_and_rate_limit_while_exempting_exits() {
+    use super::super::live_exec::xyz_typestate_gate_flags;
+    use super::super::utc_day_from_clock;
+    use crate::daily_loss::DailyLossGuard;
+    use crate::runtime::live_dispatch::{TypestateDraftParams, build_and_reserve_intent};
+    use aleph_domain::{Bps, LatencyTrace, PriceTicks, SizeLots, VenueMarketId};
+    use aleph_exec::{ExecutionIntentKind, ExposureReservationLedger, OmsSide, OmsTimeInForce};
+    use std::sync::Arc;
+
+    let clk = VirtualClock::new(1_700_000_000_000);
+    let day = utc_day_from_clock(&clk);
+    let mut cfg = example_cfg();
+    cfg.require_arcus_cancel_lease = true;
+
+    let mut sup = CancelLeaseSupervisor::new(2).unwrap();
+    sup.register_track(
+        TrackLeaseRegistration {
+            track_id: ARCUS_DMS_TRACK_ID.to_string(),
+            venue_id: VenueId::ARCUS,
+            account_index: 0,
+            market_id: Some(7),
+            policy: BasisDmsPreset::HighSafety.policy(),
+        },
+        day,
+    )
+    .unwrap();
+    let t0 = clock_to_monotonic_instant(&clk);
+    let _ = sup
+        .begin_renewal(ARCUS_DMS_TRACK_ID, 1_700_000_000_000_000_000, t0, day)
+        .unwrap();
+    sup.confirm_renewal(ARCUS_DMS_TRACK_ID, t0).unwrap();
+
+    let mut dl = DailyLossGuard::open(None, 0.05, 1_000.0, day).unwrap();
+    let ledger = Arc::new(ExposureReservationLedger::new(SizeLots::new(100)));
+    let reserve_with = |dl_guard: &DailyLossGuard,
+                        sup_ref: &CancelLeaseSupervisor,
+                        arc_rl: bool,
+                        kind: ExecutionIntentKind,
+                        cid: &str| {
+        let (daily_loss_breached, dms_valid, rate_budget_allowed) =
+            xyz_typestate_gate_flags(&cfg, dl_guard, sup_ref, arc_rl, false, &clk);
+        let mut risk = PreTradeRiskPipeline::new(1_000.0).unwrap();
+        let res = build_and_reserve_intent(
+            TypestateDraftParams {
+                client_id: cid.to_owned(),
+                venue_id: VenueId::ARCUS,
+                market_id: VenueMarketId(7),
+                side: OmsSide::Buy,
+                time_in_force: OmsTimeInForce::Ioc,
+                reduce_only: matches!(kind, ExecutionIntentKind::ReduceOnlyExit),
+                price_ticks: PriceTicks::new(10_000),
+                lots: SizeLots::new(10),
+                tick_size: Decimal::new(1, 2),
+                lot_size: Decimal::new(1, 2),
+                slippage_bps: Bps::ZERO,
+                intent_kind: kind,
+                projected_exposure_usd: 100.0,
+                daily_loss_breached,
+                dms_valid,
+                rate_budget_allowed,
+                trace: LatencyTrace::new(),
+            },
+            &mut risk,
+            &ledger,
+            &clk,
+        );
+        match res {
+            Ok(r) => {
+                r.abort("test");
+                Ok(())
+            }
+            Err((_, reason)) => Err(reason),
+        }
+    };
+
+    assert_eq!(
+        reserve_with(
+            &dl,
+            &sup,
+            true,
+            ExecutionIntentKind::RiskIncreasingEntry,
+            "rl-entry"
+        ),
+        Err(RiskBlockReason::RateBudgetBlocked)
+    );
+    assert!(
+        reserve_with(
+            &dl,
+            &sup,
+            true,
+            ExecutionIntentKind::ReduceOnlyExit,
+            "rl-exit"
+        )
+        .is_ok()
+    );
+
+    let mut sup_expired = CancelLeaseSupervisor::new(2).unwrap();
+    sup_expired
+        .register_track(
+            TrackLeaseRegistration {
+                track_id: ARCUS_DMS_TRACK_ID.to_string(),
+                venue_id: VenueId::ARCUS,
+                account_index: 0,
+                market_id: Some(7),
+                policy: BasisDmsPreset::HighSafety.policy(),
+            },
+            day,
+        )
+        .unwrap();
+    assert_eq!(
+        reserve_with(
+            &dl,
+            &sup_expired,
+            false,
+            ExecutionIntentKind::RiskIncreasingEntry,
+            "dms-entry"
+        ),
+        Err(RiskBlockReason::DmsInvalid)
+    );
+
+    let _ = dl.check(900.0, day);
+    assert_eq!(
+        reserve_with(
+            &dl,
+            &sup,
+            false,
+            ExecutionIntentKind::RiskIncreasingEntry,
+            "dl-entry"
+        ),
+        Err(RiskBlockReason::DailyLossBreached)
+    );
+    assert!(
+        reserve_with(
+            &dl,
+            &sup,
+            false,
+            ExecutionIntentKind::ReduceOnlyExit,
+            "dl-exit"
+        )
+        .is_ok()
+    );
+}

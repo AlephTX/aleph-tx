@@ -63,6 +63,17 @@ impl OrphanAttribution {
     }
 }
 
+fn resolve_orphan_unwind_fill_px(
+    avg_fill_px: Decimal,
+    active_unwind_limit_px: Option<Decimal>,
+) -> Decimal {
+    if avg_fill_px > Decimal::ZERO {
+        avg_fill_px
+    } else {
+        active_unwind_limit_px.unwrap_or(Decimal::ZERO)
+    }
+}
+
 impl SequentialBasisEngine {
     /// Confirm an orphan protective unwind / bounded hedge fill or terminal.
     pub fn on_orphan_unwind_terminal(
@@ -86,11 +97,7 @@ impl SequentialBasisEngine {
         let unwind_is_buy = !pending.orphan_is_buy;
 
         let _mono = self.next_mono(inp.mono_ns);
-        let px = if inp.avg_fill_px > Decimal::ZERO {
-            inp.avg_fill_px
-        } else {
-            pending.leg1_avg_px
-        };
+        let px = resolve_orphan_unwind_fill_px(inp.avg_fill_px, pending.active_unwind_limit_px);
         let _ = inp.status_label;
         self.settle_oms_order_terminal(OmsTerminalSettleInput {
             leg,
@@ -122,6 +129,7 @@ impl SequentialBasisEngine {
         pending.leg1_fee_usd += inp.fee_usd.max(0.0);
         pending.active_unwind_client_id = None;
         pending.active_unwind_leg = None;
+        pending.active_unwind_limit_px = None;
 
         let step_tol = self
             .constraints
@@ -180,6 +188,32 @@ impl SequentialBasisEngine {
             inp.lighter_book,
             inp.daily_loss,
         ))
+    }
+}
+
+impl SequentialOrphanUnwindConfig {
+    /// Converts replay [`crate::strategy::basis_replay::OrphanUnwindConfig`] latency bounds into
+    /// a validated sequential orphan-unwind configuration (`max_hold_ms == 0` maps to `5_000` ms).
+    pub fn from_replay_params(
+        unwind_delay_ms: u64,
+        max_hold_ms: u64,
+        flatten_slippage_bps: f64,
+        max_retries: u32,
+    ) -> Self {
+        let unwind_delay_ms = unwind_delay_ms.clamp(1, 4_999);
+        let raw_window_ms = if max_hold_ms == 0 {
+            5_000
+        } else {
+            max_hold_ms.clamp(1, 5_000) as i64
+        };
+        Self {
+            enabled: true,
+            unwind_delay_ms,
+            max_recovery_window_ms: raw_window_ms.max((unwind_delay_ms as i64) + 1),
+            flatten_slippage_bps,
+            max_retries: max_retries.max(1),
+            ..Self::default()
+        }
     }
 }
 
@@ -578,5 +612,81 @@ mod tests {
         assert_eq!(recs_ex[0].signal_to_arrival_bps, 0.0);
         let expected_slip = ((100.12 - 100.07) / 100.12) * 10_000.0;
         assert!((recs_ex[0].leg1_slip_bps - expected_slip).abs() < 1e-6);
+    }
+
+    #[test]
+    fn orphan_unwind_terminal_fallback_uses_active_unwind_limit_px_not_leg1_avg() {
+        let leg1_avg: Decimal = "100.00".parse().unwrap();
+        let (e_bad, l_bad) = (l1(1_130, "99.96", "99.97"), l1(1_130, "100.15", "100.16"));
+        let (mut engine, guard, act) = orphan_after_leg2_miss(false, leg1_avg, (&e_bad, &l_bad));
+        let (cid_uw, qty, limit_price) = match act {
+            SequentialAction::DispatchOrphanUnwind {
+                client_id,
+                qty,
+                limit_price,
+                ..
+            } => (client_id, qty, limit_price),
+            other => panic!("expected DispatchOrphanUnwind, got {other:?}"),
+        };
+        assert_ne!(limit_price, leg1_avg);
+        assert_eq!(
+            resolve_orphan_unwind_fill_px(Decimal::ZERO, Some(limit_price)),
+            limit_price
+        );
+        assert_eq!(
+            resolve_orphan_unwind_fill_px("100.05".parse().unwrap(), Some(limit_price)),
+            "100.05".parse::<Decimal>().unwrap()
+        );
+        let mut uw_term = terminal(1_140, &cid_uw, qty, Decimal::ZERO, (&e_bad, &l_bad), &guard);
+        uw_term.venue_order_id = Some("uw-1");
+        let res = engine.on_orphan_unwind_terminal(uw_term).unwrap();
+        assert_eq!(
+            res,
+            SequentialAction::Hold {
+                reason: "orphan_resolved"
+            }
+        );
+        let order = engine
+            .oms()
+            .get_by_client_id(&cid_uw)
+            .expect("settled unwind in OMS");
+        assert_eq!(order.filled_qty, qty);
+        assert_eq!(order.price, limit_price);
+        assert_ne!(order.price, leg1_avg);
+    }
+
+    #[test]
+    fn orphan_unwind_config_requires_recovery_window_exceeding_delay() {
+        let def = super::SequentialOrphanUnwindConfig::default();
+        assert_eq!(def.unwind_delay_ms, 100);
+        assert_eq!(def.max_recovery_window_ms, 1_000);
+        def.validate()
+            .expect("default orphan_unwind config must be valid");
+
+        let equal = super::SequentialOrphanUnwindConfig {
+            max_recovery_window_ms: def.unwind_delay_ms as i64,
+            ..def
+        };
+        assert!(equal.validate().is_err());
+
+        let inverted = super::SequentialOrphanUnwindConfig {
+            max_recovery_window_ms: 50,
+            ..def
+        };
+        assert!(inverted.validate().is_err());
+
+        let unlimited = super::SequentialOrphanUnwindConfig::from_replay_params(100, 0, 15.0, 3);
+        assert_eq!(unlimited.max_recovery_window_ms, 5_000);
+        unlimited
+            .validate()
+            .expect("unlimited replay mapping must be valid");
+
+        let saturated =
+            super::SequentialOrphanUnwindConfig::from_replay_params(5_000, 5_000, 15.0, 3);
+        assert_eq!(saturated.unwind_delay_ms, 4_999);
+        assert_eq!(saturated.max_recovery_window_ms, 5_000);
+        saturated
+            .validate()
+            .expect("saturated replay mapping must be valid");
     }
 }

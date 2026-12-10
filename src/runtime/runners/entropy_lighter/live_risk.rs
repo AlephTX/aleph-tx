@@ -85,6 +85,12 @@ pub(crate) async fn evaluate_synced_daily_loss_with_url(
     last_lt_margin_used: Option<f64>,
     last_synced_hl_eq: f64,
 ) -> Result<SyncedEquityCheckResult> {
+    anyhow::ensure!(
+        snap.hl_equity_usd.is_finite()
+            && last_lt_eq.is_finite()
+            && (!snap.lt_equity_fresh || snap.lt_equity_usd.is_finite()),
+        "refusing daily loss check with non-finite equity snapshot"
+    );
     if snap.lt_equity_fresh {
         daily_loss.check(snap.hl_equity_usd + snap.lt_equity_usd, today)?;
         return Ok(SyncedEquityCheckResult {
@@ -120,6 +126,8 @@ pub(crate) async fn evaluate_synced_daily_loss_with_url(
         )
         .await
             && confirm.lt_equity_fresh
+            && confirm.hl_equity_usd.is_finite()
+            && confirm.lt_equity_usd.is_finite()
         {
             daily_loss.check(confirm.hl_equity_usd + confirm.lt_equity_usd, today)?;
             return Ok(SyncedEquityCheckResult {
@@ -313,11 +321,15 @@ pub(crate) async fn evaluate_periodic_risk_with_url(
         synced.lt_equity_synced,
     )?;
     if synced.lt_equity_synced {
-        let synced_imbalance_breach = tail_assessment.equity_imbalance_ratio
-            >= cfg.tail_risk.max_venue_equity_imbalance_ratio;
-        let synced_lighter_margin_breach = synced.lt_eq > 0.0
-            && (synced.lt_margin_used.unwrap_or(0.0).max(0.0) / synced.lt_eq)
-                >= cfg.tail_risk.reduce_only_margin_util;
+        let synced_imbalance_breach = !tail_assessment.equity_imbalance_ratio.is_finite()
+            || tail_assessment.equity_imbalance_ratio
+                >= cfg.tail_risk.max_venue_equity_imbalance_ratio;
+        let synced_lighter_margin_breach = !synced.lt_eq.is_finite()
+            || synced.lt_eq <= 0.0
+            || synced.lt_margin_used.is_some_and(|m| {
+                !m.is_finite()
+                    || (m.max(0.0) / synced.lt_eq) >= cfg.tail_risk.reduce_only_margin_util
+            });
         state.synced_cross_venue_reduce_only =
             synced_imbalance_breach || synced_lighter_margin_breach;
     }

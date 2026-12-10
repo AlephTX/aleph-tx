@@ -32,6 +32,7 @@ use crate::order_budget::{
 use crate::runtime::app_harness::{ProcessLockGuard, lock_current_memory, pin_current_thread_core};
 use crate::runtime::live_dispatch::default_live_exposure_ledger;
 use crate::runtime::live_gateway::LiveVenueGateway;
+use crate::runtime::runners::common_preflight::validate_arcus_market_preflight;
 use crate::shm_reader::{NUM_SYMBOLS, ShmReader};
 use crate::strategy::arcus_rh_turnover::{
     ArcusMakerOms, ArcusRhTurnoverConfig, ArcusRhTurnoverEngine, journal_ns_from_ms,
@@ -208,6 +209,21 @@ pub(crate) async fn init_live_runtime<C: Clock + 'static>(
     })
 }
 
+#[derive(Debug)]
+struct StartupRejection(anyhow::Error);
+
+impl std::fmt::Display for StartupRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for StartupRejection {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
 pub(crate) async fn run_canary_live_inner<C: Clock + 'static>(
     cfg: &ArcusRhTurnoverConfig,
     journal: &mut ExecutionJournal,
@@ -217,16 +233,21 @@ pub(crate) async fn run_canary_live_inner<C: Clock + 'static>(
     opts: CanaryLoopOptions,
     clock: &C,
 ) -> Result<()> {
-    validate_l1_address_isolation(
-        api.arcus_account().address(),
-        &cfg.forbidden_shared_l1_addresses,
-    )?;
+    let mut rt = async {
+        validate_l1_address_isolation(
+            api.arcus_account().address(),
+            &cfg.forbidden_shared_l1_addresses,
+        )?;
+        let _ = u32::try_from(cfg.lighter_rh_market_id)
+            .context("lighter_rh_market_id does not fit the journal market_id")?;
+        init_live_runtime(cfg, journal, api, clock).await
+    }
+    .await
+    .map_err(|err| anyhow::Error::new(StartupRejection(err)))?;
     let session_epoch = journal.session_epoch();
     let rh_journal_market_id = u32::try_from(cfg.lighter_rh_market_id)
         .context("lighter_rh_market_id does not fit the journal market_id")?;
     let max_skew_us = cfg.max_venue_clock_skew_ms.max(2_000) * 1_000;
-
-    let mut rt = init_live_runtime(cfg, journal, api, clock).await?;
     tokio::pin!(shutdown);
 
     let mut ws_handle: Option<ArcusPrivateWs> = None;
@@ -242,11 +263,13 @@ pub(crate) async fn run_canary_live_inner<C: Clock + 'static>(
             ws_url,
             api.arcus_account().address(),
             api.arcus_account().index(),
-        )?;
+        )
+        .map_err(|err| anyhow::Error::new(StartupRejection(err)))?;
         ws_cfg.market = Some(cfg.arcus_symbol.clone());
         ws_cfg.fills_snapshot = true;
         ws_cfg.n_fills = Some(500);
-        let (handle, rx) = ArcusPrivateWs::spawn(ws_cfg)?;
+        let (handle, rx) = ArcusPrivateWs::spawn(ws_cfg)
+            .map_err(|err| anyhow::Error::new(StartupRejection(err)))?;
         ws_handle = Some(handle);
         ws_rx = Some(rx);
     }
@@ -456,7 +479,9 @@ pub(crate) async fn run_canary_live_with_api<C: Clock + 'static>(
         clock,
     )
     .await;
-    if let Err(ref err) = res {
+    if let Err(ref err) = res
+        && err.downcast_ref::<StartupRejection>().is_none()
+    {
         let audit = super::emergency::emergency_fail_safe_on_error(cfg, api, clock).await;
         let journal_ns = journal_ns_from_ms(clock.now_unix_ms()).unwrap_or(JournalNs(0));
         let _ = journal.write_shutdown_unverified_with_positions(
@@ -533,6 +558,12 @@ async fn build_live_venue_api(
                 .eq_ignore_ascii_case(&cfg.arcus_symbol)
         })
         .with_context(|| format!("unknown Arcus market {}", cfg.arcus_symbol))?;
+    validate_arcus_market_preflight(
+        &arc_market,
+        cfg.clip_usd,
+        Some(cfg.min_order_size),
+        Some(cfg.min_notional_usd),
+    )?;
     validate_lot_multiple(cfg.lot_size, arc_market.step_size, "Arcus stepSize")?;
 
     let clock = SystemClock;

@@ -11,7 +11,7 @@ use crate::exchanges::hyperliquid::{
 use crate::runtime::app_harness::{PreflightReport, ProcessLockGuard};
 pub(crate) use crate::runtime::runners::common_preflight::latency_stats_ms;
 use crate::runtime::runners::common_preflight::{
-    ensure_clock_skew_within_ms, ensure_venue_flat_start,
+    ensure_clock_skew_within_ms, ensure_venue_flat_start, validate_arcus_market_preflight,
 };
 use crate::strategy::arcus_xyz_basis::{
     ArcusBookSnapshot, ArcusXyzBasisConfig, BasisJournal, evaluate_arcus_xyz_topology_check,
@@ -333,6 +333,7 @@ pub async fn load_and_preflight<C: Clock>(
                 .eq_ignore_ascii_case(&cfg.arcus_symbol)
         })
         .with_context(|| format!("unknown Arcus market {}", cfg.arcus_symbol))?;
+    validate_arcus_market_preflight(&arc_market, cfg.clip_usd, None, None)?;
     let hl_markets = hl_info
         .perpetual_markets((!cfg.hl_dex.is_empty()).then_some(cfg.hl_dex.as_str()))
         .await?;

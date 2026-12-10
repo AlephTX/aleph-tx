@@ -120,3 +120,10 @@ halt_sla_ms = 200
 # symbol_id = 0
 # arcus_exchange_id = 7
 # hl_exchange_id = 10
+
+[corporate_actions]
+enabled = true
+poll_interval_ms = 300000
+close_hour_utc = 20
+close_minute_utc = 55
+fail_closed_on_fetch_error = true

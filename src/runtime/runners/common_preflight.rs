@@ -61,6 +61,72 @@ pub fn ensure_venue_flat_start(
     Ok(())
 }
 
+/// Validate live Arcus venue market metadata and configured order size / notional minimums.
+pub(crate) fn validate_arcus_market_preflight(
+    market: &crate::exchanges::arcus::Market,
+    clip_usd: f64,
+    configured_min_order_size: Option<f64>,
+    configured_min_notional_usd: Option<f64>,
+) -> Result<()> {
+    ensure!(
+        market.status == "ONLINE" && market.contract_type == "PERPETUAL",
+        "Arcus market {} is not an ONLINE PERPETUAL (status={}, type={})",
+        market.market_display_name,
+        market.status,
+        market.contract_type
+    );
+    ensure!(
+        market.tick_size > Decimal::ZERO
+            && market.step_size > Decimal::ZERO
+            && market.min_order_size > Decimal::ZERO
+            && market.min_order_notional >= Decimal::ZERO,
+        "Arcus market {} has invalid constraints (tick={}, step={}, min_sz={}, min_ntl={})",
+        market.market_display_name,
+        market.tick_size,
+        market.step_size,
+        market.min_order_size,
+        market.min_order_notional
+    );
+    let clip = clip_usd
+        .is_finite()
+        .then(|| Decimal::from_f64_retain(clip_usd))
+        .flatten()
+        .ok_or_else(|| anyhow::anyhow!("non-finite clip_usd ({clip_usd})"))?;
+    ensure!(
+        clip >= market.min_order_notional,
+        "configured clip_usd ({clip}) below Arcus {} min_order_notional ({})",
+        market.market_display_name,
+        market.min_order_notional
+    );
+    if let Some(cfg_min_sz) = configured_min_order_size {
+        let min_sz = cfg_min_sz
+            .is_finite()
+            .then(|| Decimal::from_f64_retain(cfg_min_sz))
+            .flatten()
+            .ok_or_else(|| anyhow::anyhow!("non-finite min_order_size ({cfg_min_sz})"))?;
+        ensure!(
+            min_sz + Decimal::new(1, 9) >= market.min_order_size,
+            "configured min_order_size ({min_sz}) below Arcus {} min_order_size ({})",
+            market.market_display_name,
+            market.min_order_size
+        );
+    }
+    if let Some(cfg_min_ntl) = configured_min_notional_usd {
+        let min_ntl = cfg_min_ntl
+            .is_finite()
+            .then(|| Decimal::from_f64_retain(cfg_min_ntl))
+            .flatten()
+            .ok_or_else(|| anyhow::anyhow!("non-finite min_notional_usd ({cfg_min_ntl})"))?;
+        ensure!(
+            min_ntl + Decimal::new(1, 6) >= market.min_order_notional,
+            "configured min_notional_usd ({min_ntl}) below Arcus {} min_order_notional ({})",
+            market.market_display_name,
+            market.min_order_notional
+        );
+    }
+    Ok(())
+}
+
 /// Verify `remote_ms > 0` and clock skew `|local_ms - remote_ms| <= max_skew_ms`, returning skew ms.
 pub fn ensure_clock_skew_within_ms(
     venue: &str,
@@ -136,5 +202,30 @@ mod tests {
         );
         assert!(ensure_clock_skew_within_ms("HL", 10_000, 0, 500).is_err());
         assert!(ensure_clock_skew_within_ms("HL", 10_000, 10_600, 500).is_err());
+    }
+
+    #[test]
+    fn arcus_market_preflight_enforces_status_and_order_minimums() {
+        let mut mkt: crate::exchanges::arcus::Market = serde_json::from_value(serde_json::json!({
+            "marketId": 88,
+            "marketDisplayName": "NVDA-USD",
+            "status": "ONLINE",
+            "type": "PERPETUAL",
+            "baseAsset": "NVDA",
+            "quoteAsset": "USD",
+            "tickSize": "0.01",
+            "stepSize": "0.01",
+            "minOrderSize": "0.05",
+            "maxOrderSize": "1000",
+            "minOrderNotional": "10",
+            "tickTiers": []
+        }))
+        .unwrap();
+        assert!(validate_arcus_market_preflight(&mkt, 20.0, Some(0.05), Some(10.0)).is_ok());
+        assert!(validate_arcus_market_preflight(&mkt, 9.5, Some(0.05), Some(10.0)).is_err());
+        assert!(validate_arcus_market_preflight(&mkt, 20.0, Some(0.01), Some(10.0)).is_err());
+        assert!(validate_arcus_market_preflight(&mkt, 20.0, Some(0.05), Some(5.0)).is_err());
+        mkt.status = "HALTED".to_owned();
+        assert!(validate_arcus_market_preflight(&mkt, 20.0, None, None).is_err());
     }
 }

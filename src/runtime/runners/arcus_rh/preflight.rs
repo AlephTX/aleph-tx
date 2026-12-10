@@ -7,8 +7,10 @@ use crate::exchanges::arcus::{Account as ArcusAccount, ArcusInfo, HistoryWindow}
 use crate::exchanges::lighter::trading::LighterCredentials;
 use crate::execution::ExecutionJournal;
 use crate::runtime::app_harness::PreflightReport;
-use crate::runtime::runners::common_preflight::ensure_venue_flat_start;
 pub use crate::runtime::runners::common_preflight::validate_l1_address_isolation;
+use crate::runtime::runners::common_preflight::{
+    ensure_venue_flat_start, validate_arcus_market_preflight,
+};
 use crate::strategy::arcus_rh_turnover::ArcusRhTurnoverConfig;
 use crate::strategy::tail_risk::{AdlRiskLevel, StablecoinPegSample, VenueMarginSnapshot};
 use crate::venues::{
@@ -313,11 +315,12 @@ pub async fn run_canary_preflight(config_path: &Path, env_path: &Path) -> Result
                 .eq_ignore_ascii_case(&cfg.arcus_symbol)
         })
         .with_context(|| format!("unknown Arcus market {}", cfg.arcus_symbol))?;
-    ensure!(
-        arc_market.status == "ONLINE" && arc_market.contract_type == "PERPETUAL",
-        "Arcus market {} is not ONLINE PERPETUAL",
-        cfg.arcus_symbol
-    );
+    validate_arcus_market_preflight(
+        arc_market,
+        cfg.clip_usd,
+        Some(cfg.min_order_size),
+        Some(cfg.min_notional_usd),
+    )?;
     validate_lot_size_steps(
         cfg.lot_size,
         arc_market.step_size,

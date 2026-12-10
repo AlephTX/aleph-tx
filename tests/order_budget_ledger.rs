@@ -29,3 +29,12 @@ fn open_cleans_orphan_tmp_files_for_target_ledger_only() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn rate_limit_detector_matches_cumulative_requests_without_false_positives() {
+    use aleph_tx::order_budget::looks_like_rate_limit_error;
+    assert!(looks_like_rate_limit_error(
+        "Too many cumulative requests sent (100 > 90)"
+    ));
+    assert!(!looks_like_rate_limit_error("Order rejected: invalid tick"));
+}

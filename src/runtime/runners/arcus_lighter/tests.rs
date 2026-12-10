@@ -60,7 +60,12 @@ fn arcus_cfg() -> EntropyLighterConfig {
         }),
         ..EntropyLighterConfig::default()
     };
-    cfg.lighter_budget.shared_quota_dir = Some("state/shared_lighter_quota".into());
+    static QUOTA_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let qseq = QUOTA_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    cfg.lighter_budget.shared_quota_dir = Some(std::env::temp_dir().join(format!(
+        "alephtx_arcus_lighter_test_quota_{}_{qseq}",
+        std::process::id()
+    )));
     cfg.portfolio_cap.ledger_path = Some("state/shared_portfolio_gross.json".into());
     cfg.portfolio_cap.max_gross_notional_usd = Some(500.0);
     cfg
@@ -134,14 +139,24 @@ fn cli_flags_enforce_confirm_live_canary() {
 }
 
 #[test]
-fn validate_live_rejects_oracle_requirement_for_arcus() {
+fn validate_live_rejects_oracle_requirement_and_missing_shared_gates_for_arcus() {
     let mut cfg = arcus_cfg();
     cfg.dry_run = false;
     cfg.live_enabled = true;
+    cfg.kill_switch_path = Some("state/kill_switch".into());
     assert!(validate_canary_live(&cfg).is_ok());
 
-    cfg.require_reference_oracle_for_entry = true;
-    assert!(validate_canary_live(&cfg).is_err());
+    let mut bad_oracle = cfg.clone();
+    bad_oracle.require_reference_oracle_for_entry = true;
+    assert!(validate_canary_live(&bad_oracle).is_err());
+
+    let mut missing_ks = cfg.clone();
+    missing_ks.kill_switch_path = None;
+    assert!(validate_canary_live(&missing_ks).is_err());
+
+    let mut disabled_fee_gate = cfg;
+    disabled_fee_gate.enforce_roundtrip_fee_gate = false;
+    assert!(validate_canary_live(&disabled_fee_gate).is_err());
 }
 
 #[test]

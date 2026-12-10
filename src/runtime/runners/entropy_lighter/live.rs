@@ -1,7 +1,9 @@
+#[cfg(test)]
+pub(super) use super::live_exec::resolve_orphan_tail;
 use super::live_exec::{
-    LiveExecCtx, LiveLegOrder, check_and_reserve_portfolio_entry, estimate_leg_fee_usd,
-    execute_live_leg, execute_live_leg_monitored, flat_tol_for_step, settle_markout_post_fill,
-    sync_portfolio_ledger,
+    LiveExecCtx, LiveLegOrder, check_and_reserve_portfolio_entry, drive_live_orphan_unwind,
+    estimate_leg_fee_usd, execute_live_leg, execute_live_leg_monitored, flat_tol_for_step,
+    settle_markout_post_fill, sync_portfolio_ledger,
 };
 use super::passive_entry::PassiveEntryMonitor;
 use super::portfolio_slot::{NoopLiveGatewayBackend, open_verified_portfolio_ledger};
@@ -21,10 +23,10 @@ use crate::runtime::app_harness::{
 };
 use crate::runtime::live_dispatch::default_live_exposure_ledger;
 use crate::runtime::live_gateway::LiveVenueGateway;
-use crate::strategy::basis_core::{BasisMarketContext, NormalizedLegBook};
+use crate::strategy::basis_core::BasisMarketContext;
 use crate::strategy::sequential_basis::{
-    EntropyLighterConfig, SequentialAction, SequentialBasisEngine, SequentialBooksInput,
-    SequentialLeg, SequentialLegTerminalInput,
+    SequentialAction, SequentialBasisEngine, SequentialBooksInput, SequentialLeg,
+    SequentialLegTerminalInput,
 };
 use aleph_domain::{Clock, SystemClock, VenueId};
 use aleph_exec::ExecutionIntentKind;
@@ -33,7 +35,7 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -386,6 +388,7 @@ pub async fn run_canary_live(
                         },
                         time_in_force: aleph_exec::OmsTimeInForce::Ioc,
                         now_ms,
+                        daily_loss_breached: daily_loss.risk_scale() <= 0.0,
                     };
                     let (filled, avg_px, _, _) = execute_live_leg(&mut exec_ctx, &req).await?;
                     if filled > Decimal::ZERO {
@@ -477,6 +480,7 @@ pub async fn run_canary_live(
                             },
                             time_in_force: tif,
                             now_ms: eval_now_ms,
+                            daily_loss_breached: daily_loss.risk_scale() <= 0.0,
                         };
                         let monitor = PassiveEntryMonitor { shm_feed: &mut shm_feed, latch: &latch };
                         let (filled_qty, avg_px, oid_opt, status_lbl) =
@@ -550,6 +554,7 @@ pub async fn run_canary_live(
                                     },
                                     time_in_force: aleph_exec::OmsTimeInForce::Ioc,
                                     now_ms: clock.now_unix_ms(),
+                                    daily_loss_breached: daily_loss.risk_scale() <= 0.0,
                                 };
                                 let (f2, p2, oid2, st2) =
                                     execute_live_leg(&mut exec_ctx, &req2).await?;
@@ -648,6 +653,12 @@ pub async fn run_canary_live(
                         (e_book, l_book),
                     )
                     .await?;
+                    sync_portfolio_ledger(
+                        portfolio_ledger.as_ref(),
+                        exec_ctx.engine,
+                        loop_ref_px,
+                        clock.now_unix_ms(),
+                    );
                 }
                 SequentialAction::DispatchLeg2 { .. } => {}
             }
@@ -697,98 +708,4 @@ pub async fn run_canary_live(
     .await;
     gateway.shutdown().await;
     final_res
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn drive_live_orphan_unwind(
-    ctx: &mut LiveExecCtx<'_>,
-    cfg: &EntropyLighterConfig,
-    daily_loss: &DailyLossGuard,
-    shm_feed: &mut Option<ShmBookFeed>,
-    markout_tracker: &mut PostFillMarkoutTracker,
-    markout_path: Option<&PathBuf>,
-    mut action: SequentialAction,
-    mut books: (NormalizedLegBook, NormalizedLegBook),
-) -> Result<()> {
-    for _ in 0..=cfg.orphan_unwind.max_retries + 1 {
-        let SequentialAction::DispatchOrphanUnwind {
-            leg,
-            client_id,
-            is_buy,
-            qty,
-            limit_price: px,
-            time_in_force,
-            reduce_only,
-            ..
-        } = action
-        else {
-            break;
-        };
-        let req = LiveLegOrder {
-            leg,
-            client_id: &client_id,
-            is_buy,
-            qty,
-            limit_price: px,
-            reduce_only,
-            intent_kind: if reduce_only {
-                ExecutionIntentKind::ReduceOnlyExit
-            } else {
-                ExecutionIntentKind::EmergencyHedge
-            },
-            time_in_force,
-            now_ms: ctx.clock.now_unix_ms(),
-        };
-        let (filled, avg_px, oid, status) = execute_live_leg(ctx, &req).await?;
-        let done_ms = ctx.clock.now_unix_ms();
-        let now_mono = ctx.clock.now_monotonic_ns().0;
-        let done_mono_ns = now_mono.saturating_sub(ctx.started_mono_ns);
-        books = settle_markout_post_fill(
-            markout_tracker,
-            shm_feed,
-            ctx.handles,
-            cfg,
-            ctx.clock,
-            markout_path,
-            &req,
-            done_ms,
-            filled,
-            avg_px,
-            books,
-        )
-        .await;
-        let fee_px = if avg_px > Decimal::ZERO { avg_px } else { px };
-        let fee = estimate_leg_fee_usd(cfg, leg, reduce_only, time_in_force, filled, fee_px);
-        action = ctx
-            .engine
-            .on_orphan_unwind_terminal(SequentialLegTerminalInput {
-                now_ms: done_ms,
-                mono_ns: done_mono_ns,
-                client_id: &client_id,
-                venue_order_id: oid.as_deref(),
-                filled_qty: filled,
-                avg_fill_px: avg_px,
-                fee_usd: fee,
-                status_label: &status,
-                entropy_book: &books.0,
-                lighter_book: &books.1,
-                daily_loss,
-            })?;
-    }
-    resolve_orphan_tail(action)
-}
-
-/// Fail closed on any follow-up the orphan unwind chain leaves behind, so no engine
-/// variant (notably `HaltAndFlatten`) is silently dropped.
-pub(super) fn resolve_orphan_tail(action: SequentialAction) -> Result<()> {
-    match action {
-        SequentialAction::Hold { reason } => {
-            tracing::debug!(reason, "orphan unwind chain settled");
-            Ok(())
-        }
-        SequentialAction::HaltAndFlatten { reason, .. } => {
-            bail!("HaltAndFlatten triggered ({reason})");
-        }
-        other => bail!("unexpected action after orphan unwind chain: {other:?}"),
-    }
 }

@@ -43,7 +43,12 @@ export function PnlChart({
   // Round `since` to the bucket so the query key stays stable between polls.
   const [since] = useSinceFor(r.span)
   const { data, error } = usePnl(r.bucket, since, sessionId)
-  const venue = exchange === 'arcus_xyz_basis' ? 'Arcus' : 'Lighter'
+  const venue =
+    exchange === 'arcus_xyz_basis' || exchange === 'arcus_lighter_basis'
+      ? 'Arcus'
+      : exchange
+        ? 'Lighter'
+        : '全场所'
   const host = useRef<HTMLDivElement>(null)
   const chart = useRef<IChartApi | null>(null)
   const pnl = useRef<ISeriesApi<'Area'> | null>(null)

@@ -92,7 +92,7 @@ slippage_bps = 10.0
 [orphan_unwind]
 enabled = true
 unwind_delay_ms = 100
-max_recovery_window_ms = 100
+max_recovery_window_ms = 1000
 max_recovery_loss_bps = 3.0
 first_leg_adverse_abort_bps = 8.0
 flatten_slippage_bps = 15.0
@@ -155,4 +155,4 @@ enabled = true
 poll_interval_ms = 300000
 close_hour_utc = 20
 close_minute_utc = 55
-fail_closed_on_fetch_error = false
+fail_closed_on_fetch_error = true

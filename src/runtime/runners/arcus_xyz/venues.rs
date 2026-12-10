@@ -228,6 +228,7 @@ pub(crate) struct VenueSnapshot {
     pub(crate) inv_xyz: Decimal,
     pub(crate) hl_equity: Decimal,
     pub(crate) arc_equity: Decimal,
+    pub(crate) arc_margin_used: Decimal,
     pub(crate) hl_margin_used: Decimal,
     pub(crate) hl_liq_px: Option<Decimal>,
     pub(crate) hl_oracle_px: Option<Decimal>,
@@ -302,9 +303,9 @@ pub(crate) async fn reconcile_both_venues(
             .perpetual_markets((!cfg.hl_dex.is_empty()).then_some(cfg.hl_dex.as_str())),
     );
     let arc_positions = arc_res.map_err(|e| tag_venue_err(BudgetVenue::Arcus, e))?;
-    let arc_equity = arc_acct_res
-        .map_err(|e| tag_venue_err(BudgetVenue::Arcus, e))?
-        .equity;
+    let arc_acct = arc_acct_res.map_err(|e| tag_venue_err(BudgetVenue::Arcus, e))?;
+    let arc_equity = arc_acct.equity;
+    let arc_margin_used = (arc_acct.equity - arc_acct.free_collateral).max(Decimal::ZERO);
     let core_state = core_res.map_err(|e| tag_venue_err(BudgetVenue::Hl, e))?;
     let dex_state = dex_res.map_err(|e| tag_venue_err(BudgetVenue::Hl, e))?;
     let hl_market = markets_res
@@ -327,6 +328,7 @@ pub(crate) async fn reconcile_both_venues(
         inv_xyz,
         hl_equity,
         arc_equity,
+        arc_margin_used,
         hl_margin_used,
         hl_liq_px,
         hl_oracle_px,

@@ -17,11 +17,11 @@ dynamic_leg_switching = false
 ws_first_execution = true
 
 # Explicit 4-leg execution fee rates in bps (zero-rebate accounting)
-# Arcus Core Equity Level 0: maker = 0.00 bps, taker = 1.12 bps; Lighter Core Standard = 0/0 bps.
+# Arcus Core Equity Level 0 default: maker = 0.00 bps, taker = 2.25 bps (custom fee schedules like ANT-USD 1.12 bps are per-market); Lighter Core Standard = 0/0 bps.
 enforce_roundtrip_fee_gate = true
 entropy_maker_fee_bps = 0.0
-entropy_entry_fee_bps = 1.12
-entropy_exit_fee_bps = 1.12
+entropy_entry_fee_bps = 2.25
+entropy_exit_fee_bps = 2.25
 lighter_entry_fee_bps = 0.0
 lighter_exit_fee_bps = 0.0
 fee_rebate_bps = 0.0
@@ -91,7 +91,7 @@ slippage_bps = 10.0
 [orphan_unwind]
 enabled = true
 unwind_delay_ms = 100
-max_recovery_window_ms = 100
+max_recovery_window_ms = 1000
 max_recovery_loss_bps = 3.0
 first_leg_adverse_abort_bps = 8.0
 flatten_slippage_bps = 15.0

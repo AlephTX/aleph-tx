@@ -245,7 +245,7 @@ impl Default for CorporateActionMonitorConfig {
             close_minute_utc: default_corp_action_close_minute_utc(),
             scheduled_ex_date: None,
             scheduled_announced_at_ms: None,
-            fail_closed_on_fetch_error: false,
+            fail_closed_on_fetch_error: true,
         }
     }
 }

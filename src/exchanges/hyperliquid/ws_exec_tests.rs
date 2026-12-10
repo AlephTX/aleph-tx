@@ -508,3 +508,101 @@ async fn hl_ws_exec_sends_json_ping_and_survives_idle_window() {
         }]
     );
 }
+
+#[tokio::test]
+async fn hl_rest_fallback_unwraps_submission_error_before_rate_limit_check() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let seq = Arc::new(AtomicUsize::new(0));
+    let seq_srv = Arc::clone(&seq);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut reader = BufReader::new(stream);
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut len = 0usize;
+            loop {
+                let mut hdr = String::new();
+                reader.read_line(&mut hdr).await.unwrap();
+                if hdr.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = hdr.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; len];
+            if len > 0 {
+                reader.read_exact(&mut body).await.unwrap();
+            }
+            let step = seq_srv.fetch_add(1, Ordering::AcqRel);
+            let (status, reason, payload) = match step {
+                0 => (
+                    429,
+                    "Too Many Requests",
+                    r#"{"status":"err","response":"slow down"}"#,
+                ),
+                1 => (
+                    200,
+                    "OK",
+                    r#"{"status":"err","response":"Too many cumulative requests sent (100 > 90)"}"#,
+                ),
+                2 => (
+                    200,
+                    "OK",
+                    r#"{"status":"err","response":"Order has asset=110429"}"#,
+                ),
+                other => panic!("unexpected request step {other}"),
+            };
+            let resp = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            reader.get_mut().write_all(resp.as_bytes()).await.unwrap();
+            let _ = reader.get_mut().shutdown().await;
+        }
+    });
+
+    let info = HyperliquidInfo::new(Network::Testnet)
+        .unwrap()
+        .with_test_url(base_url);
+    let signer = super::HyperliquidSigner::from_private_key(&"11".repeat(32)).unwrap();
+    let trading = HyperliquidTrading::new(info, signer, None).unwrap();
+
+    for (idx, expect_tag) in [(0, true), (1, true), (2, false)] {
+        let cloid = format!("0x606627febc464981000000000000020{idx}");
+        let err = submit_hl_orders_ws_or_rest(
+            None,
+            &trading,
+            &sample_order_action(&cloid),
+            None,
+            None::<&SystemClock>,
+        )
+        .await
+        .unwrap_err();
+        match err {
+            HlOrderDispatchError::Uncertain { err, .. } => {
+                let formatted = format!("{err:#}");
+                assert_eq!(
+                    formatted.starts_with("rate limit:"),
+                    expect_tag,
+                    "step {idx}: got {formatted}"
+                );
+                assert_eq!(
+                    crate::order_budget::looks_like_rate_limit_error(&formatted),
+                    expect_tag || idx == 2, // step 2 intentionally has substring 110429 in body
+                    "step {idx}: got {formatted}"
+                );
+            }
+            other => panic!("expected Uncertain on step {idx}, got {other:?}"),
+        }
+    }
+    srv.abort();
+}

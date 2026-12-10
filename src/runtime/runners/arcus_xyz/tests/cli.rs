@@ -6,6 +6,7 @@ use crate::exchanges::arcus::{
 use crate::exchanges::hyperliquid;
 use crate::execution::epoch_sidecar_path;
 use crate::runtime::app_harness::ShutdownLatch;
+use crate::runtime::runners::arcus_xyz::live_gates::evaluate_arcus_xyz_live_tail_risk;
 use crate::runtime::runners::arcus_xyz::live_reconcile::{is_fatal_verify_error, prepare_pair};
 use crate::runtime::runners::arcus_xyz::preflight::{
     count_scoped_open_orders, run_check, validate_flat_start,
@@ -101,6 +102,7 @@ async fn dispatch_after_slow_book_read_or_journal_delay_rechecks_every_gate() {
             hl_account_time_ms: now,
             hl_equity: 100.into(),
             arc_equity: 100.into(),
+            arc_margin_used: Decimal::ZERO,
             hl_margin_used: Decimal::ZERO,
             hl_liq_px: None,
             hl_oracle_px: None,
@@ -383,6 +385,7 @@ fn cached_account_freshness_respects_spread_and_post_reconcile_book_age() {
             inv_xyz: Decimal::ZERO,
             hl_equity: 100.into(),
             arc_equity: 100.into(),
+            arc_margin_used: Decimal::ZERO,
             hl_margin_used: Decimal::ZERO,
             hl_liq_px: None,
             hl_oracle_px: None,
@@ -474,4 +477,103 @@ fn scoped_open_orders_ignores_foreign_markets_and_fails_closed_on_target_market(
         count_scoped_open_orders(&[arc_target], 15, &[hl_foreign, hl_target], "xyz:NVDA"),
         (1, 1, 0, 1)
     );
+}
+
+#[test]
+fn cross_venue_tail_risk_enforces_arcus_margin_imbalance_and_missing_peg_fail_closed() {
+    use crate::strategy::tail_risk::{TailRiskAction, TailRiskConfig};
+
+    let cfg = TailRiskConfig::default();
+    let ts_ms = 1_796_169_500_000;
+    let base_account = VenueSnapshot {
+        core_time: ts_ms,
+        inv_arc: Decimal::ZERO,
+        inv_xyz: Decimal::ZERO,
+        hl_equity: 100.into(),
+        arc_equity: 100.into(),
+        arc_margin_used: Decimal::ZERO,
+        hl_margin_used: Decimal::ZERO,
+        hl_liq_px: None,
+        hl_oracle_px: None,
+        hl_market: None,
+        hl_account_time_ms: ts_ms,
+    };
+
+    let missing_peg =
+        evaluate_arcus_xyz_live_tail_risk(ts_ms, &base_account, 100.into(), &cfg).unwrap();
+    assert_eq!(missing_peg.action, TailRiskAction::ReduceOnly);
+    assert!(
+        missing_peg
+            .reasons
+            .iter()
+            .any(|r| r == "missing_peg_coverage:USDG")
+    );
+    assert!(
+        missing_peg
+            .reasons
+            .iter()
+            .any(|r| r == "missing_peg_coverage:USDC")
+    );
+
+    let imbalanced_account = VenueSnapshot {
+        hl_equity: 400.into(),
+        arc_equity: 100.into(),
+        ..base_account.clone()
+    };
+    let imbalanced =
+        evaluate_arcus_xyz_live_tail_risk(ts_ms, &imbalanced_account, 100.into(), &cfg).unwrap();
+    assert_eq!(imbalanced.action, TailRiskAction::ReduceOnly);
+    assert!(
+        imbalanced
+            .reasons
+            .iter()
+            .any(|r| r == "cross_venue_equity_imbalance")
+    );
+
+    let arc_margin_breach_account = VenueSnapshot {
+        arc_margin_used: 90.into(),
+        ..base_account
+    };
+    let breached =
+        evaluate_arcus_xyz_live_tail_risk(ts_ms, &arc_margin_breach_account, 100.into(), &cfg)
+            .unwrap();
+    assert_eq!(breached.action, TailRiskAction::HaltAndFlatten);
+}
+
+#[test]
+fn corporate_action_monitor_config_defaults_and_examples_fail_closed() {
+    assert!(
+        crate::strategy::arcus_xyz_basis::CorporateActionMonitorConfig::default()
+            .fail_closed_on_fetch_error
+    );
+    assert!(
+        crate::strategy::sequential_basis::EntropyLighterConfig::default()
+            .corporate_actions
+            .fail_closed_on_fetch_error
+    );
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let arc_xyz_cfg = load_config(&root.join("config.arcus_xyz_basis.example.toml")).unwrap();
+    assert!(arc_xyz_cfg.corporate_actions.enabled);
+    assert!(arc_xyz_cfg.corporate_actions.fail_closed_on_fetch_error);
+
+    let arc_lighter_cfg = crate::runtime::runners::arcus_lighter::load_config(
+        &root.join("config.arcus_lighter_basis.example.toml"),
+    )
+    .unwrap();
+    assert!(
+        arc_lighter_cfg.corporate_actions.fail_closed_on_fetch_error,
+        "config.arcus_lighter_basis.example.toml must fail closed on corporate action fetch error"
+    );
+
+    for rel in [
+        "config.entropy_lighter_basis.example.toml",
+        "config.trade_xyz_lighter_basis.example.toml",
+    ] {
+        let cfg = crate::runtime::runners::entropy_lighter::load_config(&root.join(rel)).unwrap();
+        assert!(
+            cfg.corporate_actions.fail_closed_on_fetch_error,
+            "{rel} must fail closed on corporate action fetch error"
+        );
+    }
 }

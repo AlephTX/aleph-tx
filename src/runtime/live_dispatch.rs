@@ -153,6 +153,9 @@ impl<C: Clock> Clock for RelativeMonotonicClock<'_, C> {
     }
 }
 
+/// Hard fat-finger ceiling (`500 bps` = 5%) enforced on typed live-dispatch slippage bounds.
+pub const MAX_DISPATCH_SLIPPAGE_BPS: f64 = 500.0;
+
 /// Inputs required to construct a typed [`DraftIntent`] and acquire a [`RiskReservedIntent`].
 pub struct TypestateDraftParams {
     pub client_id: String,
@@ -207,7 +210,19 @@ pub fn build_and_reserve_intent<C: Clock>(
             ));
         }
     };
-    let _ = params.slippage_bps;
+    if !params.slippage_bps.is_finite()
+        || params.slippage_bps.get() < 0.0
+        || params.slippage_bps.get() > MAX_DISPATCH_SLIPPAGE_BPS
+    {
+        return Err((
+            CancelledOrRejected {
+                client_id: params.client_id,
+                reason: format!("invalid_slippage_bps:{}", params.slippage_bps.get()),
+                released_lots: SizeLots::ZERO,
+            },
+            RiskBlockReason::ExposureCapExceeded,
+        ));
+    }
     DraftIntent {
         client_id: params.client_id,
         venue_id: params.venue_id,
@@ -563,6 +578,47 @@ mod tests {
                 &rel,
             )
             .unwrap();
+        }
+    }
+
+    #[test]
+    fn build_and_reserve_intent_rejects_invalid_or_excessive_slippage_bps() {
+        let ledger = default_live_exposure_ledger();
+        let mut risk = PreTradeRiskPipeline::new(10_000.0).unwrap();
+        let vclock = VirtualClock::new(1_000);
+        let rel = RelativeMonotonicClock::new(&vclock, 1_000);
+        for bad_bps in [
+            Bps(f64::NAN),
+            Bps(-1.0),
+            Bps(MAX_DISPATCH_SLIPPAGE_BPS + 0.1),
+        ] {
+            let err = build_and_reserve_intent(
+                TypestateDraftParams {
+                    client_id: "bad-slip".into(),
+                    venue_id: VenueId::ARCUS,
+                    market_id: VenueMarketId(16),
+                    side: OmsSide::Buy,
+                    time_in_force: OmsTimeInForce::Ioc,
+                    reduce_only: false,
+                    price_ticks: PriceTicks::new(10_000),
+                    lots: SizeLots::new(10),
+                    tick_size: Decimal::new(1, 2),
+                    lot_size: Decimal::new(1, 2),
+                    slippage_bps: bad_bps,
+                    intent_kind: ExecutionIntentKind::RiskIncreasingEntry,
+                    projected_exposure_usd: 20.0,
+                    daily_loss_breached: false,
+                    dms_valid: true,
+                    rate_budget_allowed: true,
+                    trace: LatencyTrace::new(),
+                },
+                &mut risk,
+                &ledger,
+                &rel,
+            )
+            .unwrap_err();
+            assert!(err.0.reason.starts_with("invalid_slippage_bps:"));
+            assert_eq!(ledger.reserved_lots(), SizeLots::ZERO);
         }
     }
 }

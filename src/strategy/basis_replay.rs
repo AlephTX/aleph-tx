@@ -216,6 +216,12 @@ impl OrphanUnwindConfig {
             self.retry_interval_ms > 0,
             "orphan_unwind.retry_interval_ms must be > 0"
         );
+        if self.enabled && self.max_hold_ms > 0 {
+            ensure!(
+                self.max_hold_ms > self.unwind_delay_ms,
+                "orphan_unwind.max_hold_ms must exceed unwind_delay_ms"
+            );
+        }
         Ok(())
     }
 }
@@ -5006,14 +5012,12 @@ fn build_sequential_config_for_parity(
         slow_band: cfg.slow_band.clone().unwrap_or_default(),
         toxicity_guard: cfg.core.toxicity_guard,
         track02_extensions: cfg.track02_extensions,
-        orphan_unwind: SequentialOrphanUnwindConfig {
-            enabled: true,
-            unwind_delay_ms: cfg.execution_latency.orphan_unwind.unwind_delay_ms.max(1),
-            max_recovery_window_ms: cfg.execution_latency.orphan_unwind.max_hold_ms.max(1) as i64,
-            flatten_slippage_bps: cfg.execution_latency.orphan_unwind.protective_limit_bps,
-            max_retries: cfg.execution_latency.orphan_unwind.max_retries.max(1),
-            ..SequentialOrphanUnwindConfig::default()
-        },
+        orphan_unwind: SequentialOrphanUnwindConfig::from_replay_params(
+            cfg.execution_latency.orphan_unwind.unwind_delay_ms,
+            cfg.execution_latency.orphan_unwind.max_hold_ms,
+            cfg.execution_latency.orphan_unwind.protective_limit_bps,
+            cfg.execution_latency.orphan_unwind.max_retries,
+        ),
         ..EntropyLighterConfig::default()
     };
 

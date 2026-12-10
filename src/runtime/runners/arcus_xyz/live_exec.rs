@@ -9,11 +9,12 @@ use super::live_reconcile::{
     finalize_reconciled_intent, release_on_verified_terminal,
 };
 use super::live_shutdown::{emit_basis_snapshot, halt_canary_on_budget, handle_canary_shutdown};
-use super::venues::{AdmitJournalCtx, BudgetVenue, Valuation};
+use super::utc_day_from_clock;
+use super::venues::{ARCUS_DMS_TRACK_ID, AdmitJournalCtx, BudgetVenue, Valuation};
 use crate::exchanges::arcus::{LimitOrder, Side as ArcusSide, TimeInForce as ArcusTif};
 use crate::exchanges::hyperliquid::{OrderAction, OrderWire, PerpOrder, TimeInForce as HlTif};
 use crate::order_budget::LinkedLimitWeightPair;
-use crate::runtime::app_harness::ShutdownLatch;
+use crate::runtime::app_harness::{ShutdownLatch, clock_to_monotonic_instant};
 use crate::runtime::live_dispatch::{
     RelativeMonotonicClock, TypestateDraftParams, build_and_reserve_intent, decimal_to_price_ticks,
     decimal_to_size_lots, dispatch_journaled_with_transport_async, sanitize_slippage_bps,
@@ -273,6 +274,25 @@ pub(crate) struct XyzTypestateOrder {
     pub(crate) sent_at_ms: u64,
 }
 
+pub(crate) fn xyz_typestate_gate_flags(
+    cfg: &crate::strategy::arcus_xyz_basis::ArcusXyzBasisConfig,
+    daily_loss: &crate::daily_loss::DailyLossGuard,
+    dms_supervisor: &crate::execution::CancelLeaseSupervisor,
+    arcus_order_rate_limited: bool,
+    hl_order_rate_limited: bool,
+    clock: &impl Clock,
+) -> (bool, bool, bool) {
+    let daily_loss_breached = daily_loss.risk_scale() <= 0.0;
+    let dms_valid = !cfg.require_arcus_cancel_lease
+        || dms_supervisor.allows_new_exposure(
+            ARCUS_DMS_TRACK_ID,
+            clock_to_monotonic_instant(clock),
+            utc_day_from_clock(clock),
+        );
+    let rate_budget_allowed = !arcus_order_rate_limited && !hl_order_rate_limited;
+    (daily_loss_breached, dms_valid, rate_budget_allowed)
+}
+
 pub(crate) fn reserve_and_journal_xyz_intent(
     ctx: &LiveStaticCtx<'_>,
     state: &mut LiveMutableState,
@@ -286,6 +306,14 @@ pub(crate) fn reserve_and_journal_xyz_intent(
     trace.set_strategy_decision(mono);
     trace.set_risk_admitted(mono);
     let rel_clock = RelativeMonotonicClock::new(ctx.clock, state.process_started_mono_ns);
+    let (daily_loss_breached, dms_valid, rate_budget_allowed) = xyz_typestate_gate_flags(
+        ctx.cfg,
+        &state.daily_loss,
+        &state.dms_supervisor,
+        state.arcus_order_rate_limited,
+        state.hl_order_rate_limited,
+        ctx.clock,
+    );
     let reserved = build_and_reserve_intent(
         TypestateDraftParams {
             client_id: order.client_id,
@@ -305,9 +333,9 @@ pub(crate) fn reserve_and_journal_xyz_intent(
             slippage_bps,
             intent_kind: order.intent_kind,
             projected_exposure_usd: order.projected_exposure_usd,
-            daily_loss_breached: false,
-            dms_valid: true,
-            rate_budget_allowed: true,
+            daily_loss_breached,
+            dms_valid,
+            rate_budget_allowed,
             trace,
         },
         &mut state.risk_pipeline,

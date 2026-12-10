@@ -263,6 +263,11 @@ async fn live_startup_refuses_non_standard_or_unknown_rh_account_type() {
             err.to_string().contains("account_type"),
             "{label}: err={err}"
         );
+        assert_eq!(
+            server.state.lock().await.cancel_all_calls,
+            0,
+            "{label}: startup rejection before entering live loop must not issue account-wide arcus_cancel_all"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
     let cfg = ArcusRhTurnoverConfig::default();

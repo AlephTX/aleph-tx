@@ -81,6 +81,7 @@ pub const VENUE_ID_ENTROPY: VenueId = VenueId(9);
 
 pub const DEFAULT_MAX_WORST_CASE_RESIDUAL_NOTIONAL_USD: f64 = 500.0;
 pub const DEFAULT_ORPHAN_UNWIND_MS: u64 = 100;
+pub const DEFAULT_ORPHAN_MAX_RECOVERY_WINDOW_MS: i64 = 1_000;
 pub const DEFAULT_HL_MIN_ORDER_NOTIONAL_USD: f64 = 10.0;
 pub const DEFAULT_LIGHTER_MIN_ORDER_NOTIONAL_USD: f64 = 5.0;
 
@@ -345,7 +346,7 @@ impl Default for SequentialOrphanUnwindConfig {
         Self {
             enabled: true,
             unwind_delay_ms: DEFAULT_ORPHAN_UNWIND_MS,
-            max_recovery_window_ms: DEFAULT_ORPHAN_UNWIND_MS as i64,
+            max_recovery_window_ms: DEFAULT_ORPHAN_MAX_RECOVERY_WINDOW_MS,
             max_recovery_loss_bps: 3.0,
             first_leg_adverse_abort_bps: 8.0,
             flatten_slippage_bps: 15.0,
@@ -367,6 +368,10 @@ impl SequentialOrphanUnwindConfig {
         ensure!(
             (1..=5_000).contains(&self.max_recovery_window_ms),
             "orphan_unwind.max_recovery_window_ms must be in 1..=5000"
+        );
+        ensure!(
+            self.max_recovery_window_ms > self.unwind_delay_ms as i64,
+            "orphan_unwind.max_recovery_window_ms must exceed unwind_delay_ms"
         );
         ensure!(
             self.max_recovery_loss_bps.is_finite()
@@ -577,7 +582,7 @@ impl Default for CorporateActionMonitorConfig {
             close_minute_utc: default_corp_action_close_minute_utc(),
             scheduled_ex_date: None,
             scheduled_announced_at_ms: None,
-            fail_closed_on_fetch_error: false,
+            fail_closed_on_fetch_error: true,
         }
     }
 }
@@ -1866,6 +1871,7 @@ pub struct OrphanPending {
     pub retries: u32,
     pub active_unwind_client_id: Option<String>,
     pub active_unwind_leg: Option<SequentialLeg>,
+    pub active_unwind_limit_px: Option<Decimal>,
     pub is_exit_orphan: bool,
 }
 
@@ -1988,7 +1994,6 @@ pub struct SequentialBasisEngine {
     hl_cloid_namespace: u64,
     session_epoch: u16,
     last_monotonic_ns: u64,
-    dms_valid: bool,
     entry_admission_enabled: bool,
     position_opened_ms: Option<u64>,
     pub(super) passive_exit_cooldown_until_ms: u64,
@@ -2133,7 +2138,6 @@ impl SequentialBasisEngine {
             hl_cloid_namespace: u64::from(session_epoch),
             session_epoch,
             last_monotonic_ns: 0,
-            dms_valid: true,
             entry_admission_enabled: true,
             position_opened_ms: None,
             passive_exit_cooldown_until_ms: 0,
@@ -2203,10 +2207,6 @@ impl SequentialBasisEngine {
 
     pub fn inv_lighter(&self) -> Decimal {
         self.inv_lighter
-    }
-
-    pub fn set_dms_valid(&mut self, valid: bool) {
-        self.dms_valid = valid;
     }
 
     pub fn set_corporate_action(&mut self, guard: Option<CorporateActionGuard>) {
@@ -2388,7 +2388,8 @@ impl SequentialBasisEngine {
             monotonic_ns: mono_ns,
             projected_exposure_usd,
             daily_loss_breached: daily_loss.risk_scale() <= 0.0,
-            dms_valid: self.dms_valid,
+            // SequentialBasisEngine gates liveness via heartbeat/CancelLease, not venue account DMS.
+            dms_valid: true,
             rate_budget_allowed,
         })
     }
@@ -2519,16 +2520,14 @@ impl SequentialBasisEngine {
         } else {
             0.0
         };
-        self.slow_band
-            .observe(inp.now_ms as i64, raw_mid_basis_bps, regime);
-        let sb_decision = self.slow_band.evaluate(
-            inp.now_ms as i64,
-            raw_mid_basis_bps,
-            regime,
-            self.corp_action.as_ref(),
-            None,
-        );
-
+        let sb_ok = !self.config.slow_band_enabled || {
+            let now_i64 = inp.now_ms as i64;
+            self.slow_band.observe(now_i64, raw_mid_basis_bps, regime);
+            let corp = self.corp_action.as_ref();
+            self.slow_band
+                .evaluate(now_i64, raw_mid_basis_bps, regime, corp, None)
+                .allows_open
+        };
         let mut open_block_reason: Option<&'static str> = None;
         if let RuntimeEntropyMarketStatus::ReduceOnly { .. } = &self.entropy_policy {
             self.counters.growth_mode_blocked_entries += 1;
@@ -2538,7 +2537,7 @@ impl SequentialBasisEngine {
         {
             self.counters.corp_action_blocked_entries += 1;
             open_block_reason = Some("corporate_action_open_halted");
-        } else if self.config.slow_band_enabled && !sb_decision.allows_open {
+        } else if !sb_ok {
             open_block_reason = Some("slow_band_open_blocked");
         }
 
@@ -3208,6 +3207,7 @@ impl SequentialBasisEngine {
             retries: 0,
             active_unwind_client_id: None,
             active_unwind_leg: None,
+            active_unwind_limit_px: None,
             is_exit_orphan,
         });
         let mono = self.next_mono(mono_ns);
@@ -3473,6 +3473,7 @@ impl SequentialBasisEngine {
         }
         pending.active_unwind_client_id = Some(client_id.clone());
         pending.active_unwind_leg = Some(target_leg);
+        pending.active_unwind_limit_px = Some(limit_px);
         let intent_id = pending.intent_id.clone();
         self.state = SequentialState::OrphanUnwindActive(pending);
 
@@ -3720,7 +3721,7 @@ mod tests {
     fn orphan_100ms_bounded_protective_unwind_flattens_on_miss_and_logs_is() {
         let mut cfg = base_cfg();
         cfg.orphan_unwind.unwind_delay_ms = 100;
-        cfg.orphan_unwind.max_recovery_window_ms = 100;
+        cfg.orphan_unwind.max_recovery_window_ms = 105;
         let mut engine =
             SequentialBasisEngine::new(cfg, SequentialLegConstraints::default(), 120_001, 1)
                 .unwrap();
@@ -4095,6 +4096,7 @@ mod tests {
     fn partial_entry_and_exit_leg2_miss_and_rate_limit_exempt_exit_guards() {
         let mut cfg = base_cfg();
         cfg.orphan_unwind.unwind_delay_ms = 10;
+        cfg.orphan_unwind.max_recovery_window_ms = 150;
         let mut engine =
             SequentialBasisEngine::new(cfg, SequentialLegConstraints::default(), 120_001, 9)
                 .unwrap();
@@ -4545,10 +4547,6 @@ mod fault_injection_tests {
         let mut cfg = EntropyLighterConfig {
             lighter_market_id: 110,
             require_reference_oracle_for_entry: false,
-            session_bands: SessionBandsConfig {
-                enabled: false,
-                ..SessionBandsConfig::default()
-            },
             clip_usd: 100.0,
             max_notional_usd: 200.0,
             canary_max_order_usd: 200.0,
@@ -4560,6 +4558,8 @@ mod fault_injection_tests {
             is_telemetry_path: None,
             ..EntropyLighterConfig::default()
         };
+        cfg.session_bands.enabled = false;
+        cfg.orphan_unwind.max_recovery_window_ms = 105;
         cfg.lighter_budget.tx_type_soft_entry_cap = 40;
         cfg.lighter_budget.soft_entry_cap_rest = 60;
         cfg

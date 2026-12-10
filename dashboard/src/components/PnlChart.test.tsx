@@ -83,4 +83,18 @@ describe('PnlChart', () => {
     expect(mocks.setData[0]).toEqual([{ time: 60, value: 2 }])
     expect(screen.getByText('区间已实现变动：').textContent).toBe('区间已实现变动： +$1.00')
   })
+
+  it('titles arcus_lighter_basis as Arcus and missing exchange as 全场所', () => {
+    mocks.usePnl.mockReturnValue({
+      data: { bucket: '5m', pnl: [bucket(1, 1)], equity: [] },
+      error: null,
+    })
+    const { rerender } = render(<PnlChart sessionId="s1" exchange="arcus_lighter_basis" />)
+    expect(screen.getByText('Arcus 累计净盈亏 / 权益（当前固定会话）')).toBeTruthy()
+    expect(screen.getByText('区间 Arcus 成交额：$100.00')).toBeTruthy()
+
+    rerender(<PnlChart />)
+    expect(screen.getByText('全场所 累计净盈亏 / 权益（跨会话聚合）')).toBeTruthy()
+    expect(screen.getByText('区间 全场所 成交额：$100.00')).toBeTruthy()
+  })
 })

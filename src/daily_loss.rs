@@ -198,7 +198,7 @@ impl DailyLossGuard {
             return true;
         }
         if !equity.is_finite() {
-            return false;
+            return true;
         }
         if equity <= 0.0 {
             return true;
@@ -220,9 +220,10 @@ impl DailyLossGuard {
             today > self.state.utc_day || !self.state.breached,
             "daily loss limit already breached today"
         );
-        if !equity.is_finite() {
-            return Ok(0.0); // Non-finite snapshots are rejected upstream.
-        }
+        anyhow::ensure!(
+            equity.is_finite(),
+            "non-finite equity snapshot ({equity}); failing closed"
+        );
         if equity <= 0.0 {
             if today > self.state.utc_day {
                 self.state.utc_day = today;

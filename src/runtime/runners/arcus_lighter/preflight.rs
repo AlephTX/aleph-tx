@@ -9,7 +9,9 @@ use crate::exchanges::arcus::{self, ArcusInfo, ArcusSigner, ArcusTrading, Histor
 use crate::exchanges::lighter::rest_guard::{RestWafCircuitBreaker, get_json_waf_aware};
 use crate::exchanges::lighter::trading::{LighterCredentials, LighterTrading};
 use crate::order_tracker::OrderTracker;
-use crate::runtime::runners::common_preflight::ensure_venue_flat_start;
+use crate::runtime::runners::common_preflight::{
+    ensure_venue_flat_start, validate_arcus_market_preflight,
+};
 use crate::runtime::runners::entropy_lighter::venues::{
     LighterAccountsResp, parse_lighter_equity, parse_lighter_margin_used,
     resolve_lighter_market_detail, validate_lighter_core_env_and_l1_isolation,
@@ -101,43 +103,10 @@ pub fn run_check(config_path: &Path) -> Result<()> {
 }
 
 pub fn validate_canary_live(cfg: &EntropyLighterConfig) -> Result<()> {
-    ensure!(
-        !cfg.dry_run && cfg.live_enabled,
-        "HOLD: live canary requires dry_run = false and live_enabled = true"
-    );
-    ensure!(
-        cfg.enforce_roundtrip_fee_gate,
-        "refusing live canary: enforce_roundtrip_fee_gate must be true"
-    );
+    crate::runtime::runners::entropy_lighter::validate_canary_live(cfg)?;
     ensure!(
         !cfg.require_reference_oracle_for_entry,
         "arcus_lighter_basis has no HL reference oracle; set require_reference_oracle_for_entry = false"
-    );
-    ensure!(
-        cfg.lighter_budget
-            .shared_quota_dir
-            .as_ref()
-            .is_some_and(|p| !p.as_os_str().is_empty()),
-        "refusing live canary: lighter_budget.shared_quota_dir must be configured"
-    );
-    if let Some(cap) = cfg.portfolio_cap.max_gross_notional_usd {
-        ensure!(
-            2.0 * cfg.max_notional_usd <= cap + 1e-6,
-            "per-symbol gross max (2 * max_notional_usd = ${:.2}) exceeds portfolio_cap.max_gross_notional_usd (${cap:.2})",
-            2.0 * cfg.max_notional_usd
-        );
-    }
-    ensure!(
-        cfg.clip_usd <= cfg.canary_max_order_usd,
-        "clip_usd (${:.2}) exceeds canary_max_order_usd (${:.2})",
-        cfg.clip_usd,
-        cfg.canary_max_order_usd
-    );
-    ensure!(
-        cfg.max_notional_usd <= cfg.canary_max_total_notional_usd,
-        "max_notional_usd (${:.2}) exceeds canary_max_total_notional_usd (${:.2})",
-        cfg.max_notional_usd,
-        cfg.canary_max_total_notional_usd
     );
     Ok(())
 }
@@ -210,13 +179,7 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
         .into_iter()
         .find(|m| m.market_display_name == cfg.hl_coin)
         .with_context(|| format!("Arcus market '{}' not found", cfg.hl_coin))?;
-    ensure!(
-        arc_market.status == "ONLINE" && arc_market.contract_type == "PERPETUAL",
-        "Arcus market {} is not an ONLINE PERPETUAL (status={}, type={})",
-        cfg.hl_coin,
-        arc_market.status,
-        arc_market.contract_type
-    );
+    validate_arcus_market_preflight(&arc_market, cfg.clip_usd, None, None)?;
     arcus::validate_tick_rules(arc_market.tick_size, &arc_market.tick_tiers)?;
 
     let lighter_detail = resolve_lighter_market_detail(

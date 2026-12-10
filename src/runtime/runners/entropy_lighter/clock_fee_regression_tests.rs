@@ -408,6 +408,7 @@ async fn resting_alo_fill_reports_its_limit_while_unknown_ioc_price_stays_unveri
         intent_kind: ExecutionIntentKind::RiskIncreasingEntry,
         time_in_force: OmsTimeInForce::Alo,
         now_ms: 10_010,
+        daily_loss_breached: false,
     };
     let perp_order = PerpOrder {
         is_buy: true,

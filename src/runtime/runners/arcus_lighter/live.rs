@@ -361,11 +361,12 @@ pub async fn run_canary_live(
             );
 
             let ws_entry_blocked = exec_ctx.handles.lt_ws.drain_and_gate_entry(now_ms).await;
+            let lease_ok = lease.allows_new_exposure(Instant::now()) && !lease.is_faulted();
+            let dl_breached = daily_loss.risk_scale() <= 0.0;
             let entry_ok = refresh_entry_ok
                 && !ws_entry_blocked
                 && exec_ctx.active_reservations.is_empty()
-                && lease.allows_new_exposure(Instant::now())
-                && !lease.is_faulted();
+                && lease_ok;
             exec_ctx.engine.set_entry_admission_enabled(entry_ok);
 
             let eval_mono_ns = clock.now_monotonic_ns().0.saturating_sub(started_mono_ns);
@@ -414,6 +415,8 @@ pub async fn run_canary_live(
                         },
                         time_in_force: OmsTimeInForce::Ioc,
                         now_ms,
+                        daily_loss_breached: dl_breached,
+                        dms_valid: lease_ok,
                     };
                     let (filled, avg_px, _, _) = execute_live_leg(&mut exec_ctx, &req).await?;
                     if filled > Decimal::ZERO {
@@ -501,6 +504,8 @@ pub async fn run_canary_live(
                             intent_kind,
                             time_in_force,
                             now_ms,
+                            daily_loss_breached: dl_breached,
+                            dms_valid: lease_ok,
                         };
                         let mon = PassiveArcusMonitor {
                             shm_feed: &mut shm_feed,
@@ -569,6 +574,8 @@ pub async fn run_canary_live(
                                 },
                                 time_in_force: tif2,
                                 now_ms: clock.now_unix_ms(),
+                                daily_loss_breached: dl_breached,
+                                dms_valid: lease_ok,
                             };
                             let (f2, p2, oid2, st2) =
                                 execute_live_leg(&mut exec_ctx, &req2).await?;
@@ -725,6 +732,8 @@ async fn drive_live_orphan_unwind(
             },
             time_in_force,
             now_ms: ctx.clock.now_unix_ms(),
+            daily_loss_breached: daily_loss.risk_scale() <= 0.0,
+            dms_valid: true,
         };
         let (filled, avg_px, oid, status) = execute_live_leg(ctx, &req).await?;
         let done_ms = ctx.clock.now_unix_ms();

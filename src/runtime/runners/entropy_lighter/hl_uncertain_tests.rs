@@ -361,6 +361,7 @@ fn sample_leg_req(cloid: &str) -> LiveLegOrder<'_> {
         intent_kind: ExecutionIntentKind::ReduceOnlyExit,
         time_in_force: OmsTimeInForce::Ioc,
         now_ms: 10_000,
+        daily_loss_breached: false,
     }
 }
 

@@ -161,7 +161,7 @@ async fn wp3_mock_exchange_stress_single_leg_failure_and_halt_recovery() {
     ])
     .await;
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let (r1, r2) = tokio::join!(
         client
             .post(&arc_url)

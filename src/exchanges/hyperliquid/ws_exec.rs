@@ -361,6 +361,17 @@ impl HyperliquidWsExecSession {
     }
 }
 
+fn is_rate_limit_error(err: &anyhow::Error) -> bool {
+    match err.downcast_ref::<SubmissionError>() {
+        Some(SubmissionError::Rejected(reason)) => is_rate_limit_message(reason),
+        Some(SubmissionError::Uncertain(reason)) => {
+            let raw = reason.strip_prefix("HTTP ").unwrap_or(reason);
+            is_rate_limit_message(raw)
+        }
+        None => is_rate_limit_message(&format!("{err:#}")),
+    }
+}
+
 fn classify_ws_post_outcome(
     outcome: PostOutcome,
     payload_json: Option<&str>,
@@ -467,7 +478,7 @@ pub async fn submit_hl_orders_ws_or_rest<C: Clock>(
                     );
                 }
                 Err(HlWsSubmitError::DefiniteReject(err)) => {
-                    if is_rate_limit_message(&format!("{err:#}")) {
+                    if is_rate_limit_error(&err) {
                         return Err(HlOrderDispatchError::Uncertain {
                             err,
                             expires_after_ms: Some(ws_expires_after_ms),
@@ -499,7 +510,7 @@ pub async fn submit_hl_orders_ws_or_rest<C: Clock>(
         t.set_wire_sent(ns);
     }
     let statuses = prepared.send().await.map_err(|err| {
-        let err = if is_rate_limit_message(&format!("{err:#}")) {
+        let err = if is_rate_limit_error(&err) {
             err.context("rate limit")
         } else {
             err
