@@ -109,6 +109,94 @@ warmup_ms = 1000
     assert_eq!(rep.wins, 1);
     assert!(rep.realized_pnl_usd > 0.0);
 
+    // Enabling `--ledger-out` must keep the summary JSON byte-identical while emitting
+    // exact additive per-intent attribution rows, including distinct `tape_event_index`
+    // even when consecutive events share the same `now_ms`.
+    let ledger_path = temp_file("t1_ledger.ndjson", "");
+    let rep_with_ledger = run_replay_with_ledger(
+        TrackKind::Track01,
+        &cfg_path,
+        &replay_path,
+        &clock,
+        Some(&ledger_path),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_vec(&ShadowOutput::Track01(rep.clone())).unwrap(),
+        serde_json::to_vec(&rep_with_ledger).unwrap(),
+    );
+    let ledger_rows: Vec<serde_json::Value> = fs::read_to_string(&ledger_path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let signals: Vec<_> = ledger_rows
+        .iter()
+        .filter(|r| r["event"] == "entry_signal" && r["admitted"] == true)
+        .collect();
+    let fills: Vec<_> = ledger_rows
+        .iter()
+        .filter(|r| r["event"] == "entry_fill")
+        .collect();
+    let slices: Vec<_> = ledger_rows
+        .iter()
+        .filter(|r| r["event"] == "exit_slice")
+        .collect();
+    assert_eq!((signals.len(), fills.len(), slices.len()), (1, 1, 1));
+    assert_eq!(slices[0]["intent_id"], signals[0]["intent_id"]);
+    assert_eq!(slices[0]["exit_kind"], "ioc");
+    let net_sum: f64 = slices
+        .iter()
+        .map(|s| s["net_slice_pnl_usd"].as_f64().unwrap())
+        .sum();
+    assert!((net_sum - rep.realized_pnl_usd).abs() < 1e-9);
+    let s0 = &slices[0];
+    let decomp = s0["mid_move_usd"].as_f64().unwrap()
+        - s0["entry_spread_cost_usd"].as_f64().unwrap()
+        - s0["exit_spread_cost_usd"].as_f64().unwrap()
+        - s0["entry_fee_share_usd"].as_f64().unwrap()
+        - s0["exit_fee_usd"].as_f64().unwrap();
+    assert!((decomp - s0["net_slice_pnl_usd"].as_f64().unwrap()).abs() < 1e-9);
+
+    // Reject invalid `--ledger-out` flag combinations cleanly.
+    for bad_args in [
+        vec![
+            "--track",
+            "2",
+            "--config",
+            "c.toml",
+            "--replay",
+            "r.jsonl",
+            "--ledger-out",
+            "l.ndjson",
+        ],
+        vec![
+            "--track",
+            "1",
+            "--config",
+            "c.toml",
+            "--check",
+            "--ledger-out",
+            "l.ndjson",
+        ],
+        vec![
+            "--track",
+            "1",
+            "--config",
+            "c.toml",
+            "--shm-path",
+            "/shm",
+            "--duration-secs",
+            "10",
+            "--ledger-out",
+            "l.ndjson",
+        ],
+    ] {
+        let owned: Vec<String> = bad_args.into_iter().map(str::to_owned).collect();
+        assert!(parse_args(&owned).is_err(), "expected error for {owned:?}");
+    }
+
+    fs::remove_file(ledger_path).unwrap();
     fs::remove_file(cfg_path).unwrap();
     fs::remove_file(replay_path).unwrap();
 }

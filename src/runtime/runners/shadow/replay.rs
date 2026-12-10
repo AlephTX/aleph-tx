@@ -56,6 +56,17 @@ pub fn run_replay<C: Clock>(
     replay_path: &Path,
     clock: &C,
 ) -> Result<ShadowOutput> {
+    run_replay_with_ledger(track, config_path, replay_path, clock, None)
+}
+
+/// Same as [`run_replay`], optionally writing Track 01 per-intent attribution events to `ledger_out`.
+pub fn run_replay_with_ledger<C: Clock>(
+    track: TrackKind,
+    config_path: &Path,
+    replay_path: &Path,
+    clock: &C,
+    ledger_out: Option<&Path>,
+) -> Result<ShadowOutput> {
     let events = read_replay_events(replay_path)?;
     let init_day = events.first().map_or_else(
         || utc_day_from_ms(clock.now_unix_ms()),
@@ -63,9 +74,19 @@ pub fn run_replay<C: Clock>(
     );
 
     match track {
-        TrackKind::Track01 => replay_track01(config_path, events, init_day),
-        TrackKind::Track02 => replay_track02(config_path, events, init_day),
-        TrackKind::Track03 => replay_track03(config_path, events, init_day),
+        TrackKind::Track01 => replay_track01(config_path, events, init_day, ledger_out),
+        TrackKind::Track02 => {
+            if ledger_out.is_some() {
+                bail!("--ledger-out is only supported for Track 01");
+            }
+            replay_track02(config_path, events, init_day)
+        }
+        TrackKind::Track03 => {
+            if ledger_out.is_some() {
+                bail!("--ledger-out is only supported for Track 01");
+            }
+            replay_track03(config_path, events, init_day)
+        }
     }
 }
 
@@ -73,10 +94,14 @@ fn replay_track01(
     config_path: &Path,
     events: Vec<ReplayEvent>,
     init_day: i32,
+    ledger_out: Option<&Path>,
 ) -> Result<ShadowOutput> {
     let cfg: Track01ShadowConfig = load_toml(config_path)?;
     let mut session = Track01ShadowSession::new(cfg, init_day)?;
-    for ev in events {
+    if let Some(path) = ledger_out {
+        session.attach_ledger(path)?;
+    }
+    for (tape_event_index, ev) in events.into_iter().enumerate() {
         let ReplayEvent::Track1Bbo {
             symbol_id,
             now_ms,
@@ -101,6 +126,7 @@ fn replay_track01(
             (Some(bid), Some(ask), Some(recv_ms)) => Some(LeadLagTouch { bid, ask, recv_ms }),
             _ => None,
         };
+        session.set_tape_event_index(tape_event_index);
         let _ = session.on_bbo_pair_with_confirm(Track01BboConfirmInput {
             symbol_id,
             now_ms,
@@ -120,6 +146,7 @@ fn replay_track01(
             utc_day: day,
         })?;
     }
+    session.flush_ledger()?;
     Ok(ShadowOutput::Track01(session.report()))
 }
 

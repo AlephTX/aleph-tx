@@ -7,9 +7,14 @@
 
 #[path = "track_shadow_l2.rs"]
 mod l2;
+#[path = "track_shadow_t1_config.rs"]
+mod t1_cfg;
 #[path = "track_shadow_t1.rs"]
 mod t1_exec;
-pub use t1_exec::{Track01PassiveExitConfig, Track01PassiveExitReport};
+#[path = "track_shadow_t1_ledger.rs"]
+mod t1_ledger;
+pub use t1_cfg::{Track01PassiveExitConfig, Track01PassiveExitReport};
+pub use t1_ledger::{Track01ExitKind, Track01LedgerEvent};
 
 use crate::daily_loss::DailyLossGuard;
 use crate::order_budget::OrderIntentClass;
@@ -356,9 +361,12 @@ pub struct OpenShadowPos {
     pub side: LeadLagSide,
     pub qty: f64,
     pub entry_px: f64,
+    pub entry_mid: f64,
     pub notional_usd: f64,
     pub(super) entry_fee_usd: f64,
     pub(super) cumulative_net_pnl_usd: f64,
+    pub(super) intent_id: u64,
+    pub(super) signal_tape_event_index: usize,
 }
 
 struct Track01ArmRuntime {
@@ -368,7 +376,7 @@ struct Track01ArmRuntime {
     pending_entry: Option<t1_exec::PendingTrack01Entry>,
     pending_exit: Option<t1_exec::PendingTrack01Exit>,
     passive_exit: t1_exec::Track01PassiveExit,
-    book_consumption: t1_exec::Track01BookConsumption,
+    book_consumption: t1_cfg::Track01BookConsumption,
     last_tgt_touch: Option<LeadLagTouch>,
     last_alpha_obs_ms: Option<u64>,
     ref_feed: VenueFeedTracker,
@@ -535,6 +543,8 @@ pub struct Track01ShadowSession {
     halted: bool,
     peak_equity_usd: f64,
     max_drawdown_usd: f64,
+    current_tape_event_index: usize,
+    ledger: Option<t1_ledger::Track01LedgerRecorder>,
 }
 
 impl Track01ShadowSession {
@@ -559,7 +569,7 @@ impl Track01ShadowSession {
                 pending_entry: None,
                 pending_exit: None,
                 passive_exit: t1_exec::Track01PassiveExit::default(),
-                book_consumption: t1_exec::Track01BookConsumption::default(),
+                book_consumption: t1_cfg::Track01BookConsumption::default(),
                 last_tgt_touch: None,
                 last_alpha_obs_ms: None,
                 ref_feed: VenueFeedTracker::new(arm_cfg.ref_exchange_id),
@@ -587,7 +597,25 @@ impl Track01ShadowSession {
             daily_loss,
             halted: false,
             max_drawdown_usd: 0.0,
+            current_tape_event_index: 0,
+            ledger: None,
         })
+    }
+
+    pub fn attach_ledger(&mut self, path: &std::path::Path) -> Result<()> {
+        self.ledger = Some(t1_ledger::Track01LedgerRecorder::create(path)?);
+        Ok(())
+    }
+
+    pub fn set_tape_event_index(&mut self, idx: usize) {
+        self.current_tape_event_index = idx;
+    }
+
+    pub fn flush_ledger(&mut self) -> Result<()> {
+        if let Some(ref mut rec) = self.ledger {
+            rec.flush()?;
+        }
+        Ok(())
     }
 
     pub fn config(&self) -> &Track01ShadowConfig {
@@ -762,8 +790,16 @@ impl Track01ShadowSession {
         if tgt_obs == FeedObservation::Fresh && tgt_touch.valid() {
             arm.markouts.mature(tgt_touch.mid(), now_ms);
         }
-        arm.settle_due_orders(now_ms, tgt_touch, tgt_obs, tgt_bid_sz, tgt_ask_sz);
-        arm.settle_passive_exit(now_ms, tgt_touch, tgt_obs, tgt_bid_sz, tgt_ask_sz, draining);
+        let frame = t1_exec::TargetBookFrame {
+            now_ms,
+            touch: tgt_touch,
+            obs: tgt_obs,
+            bid_sz: tgt_bid_sz,
+            ask_sz: tgt_ask_sz,
+            tape_event_index: self.current_tape_event_index,
+        };
+        arm.settle_due_orders(frame, self.ledger.as_mut());
+        arm.settle_passive_exit(frame, draining, self.ledger.as_mut());
         // Check MTM equity & daily loss brake before sizing any new entry.
         self.check_equity_and_drawdown(utc_day);
 
@@ -864,76 +900,32 @@ impl Track01ShadowSession {
                     .collect()
             });
         let arm = &mut self.arms[arm_idx];
-        let mut emitted = action;
-        match action {
-            LeadLagAction::Enter { side, .. } => {
-                let alpha_blocked = arm
-                    .alpha_gate
-                    .as_mut()
-                    .and_then(|g| {
-                        g.evaluate_entry_by_symbol(peers_snapshot.as_deref(), self_symbol_id)
-                    })
-                    .is_some();
-                if alpha_blocked {
-                    arm.engine.clear_position();
-                    arm.blocks += 1;
-                    emitted = LeadLagAction::Idle;
-                } else {
-                    let def_side = match side {
-                        LeadLagSide::Long => DefenseSide::Buy,
-                        LeadLagSide::Short => DefenseSide::Sell,
-                    };
-                    let defense_scale = arm.defense.as_ref().map_or(1.0, |fsm| {
-                        if fsm.permits_intent(OrderIntentClass::RiskIncreasingEntry, Some(def_side))
-                        {
-                            fsm.entry_size_scale(Some(def_side))
-                        } else {
-                            0.0
-                        }
-                    });
-                    let entry_l1_usd = arm.available_l1_usd(
-                        tgt_touch,
-                        tgt_bid_sz,
-                        tgt_ask_sz,
-                        matches!(side, LeadLagSide::Long),
-                    );
-                    let capped = arm.cfg.clip_usd.min(entry_l1_usd);
-                    let notional = capped * risk_scale * defense_scale;
-                    if defense_scale <= 0.0
-                        || self.halted
-                        || ref_obs != FeedObservation::Fresh
-                        || tgt_obs != FeedObservation::Fresh
-                        || !tgt_touch.valid()
-                        || !entry_l1_usd.is_finite()
-                        || entry_l1_usd <= 0.0
-                        || !notional.is_finite()
-                        || notional <= 0.0
-                    {
-                        if defense_scale <= 0.0 {
-                            arm.defense_blocked_entries += 1;
-                        }
-                        arm.engine.clear_position();
-                        arm.skips += 1;
-                        emitted = LeadLagAction::Idle;
-                    } else {
-                        arm.schedule_or_enter(
-                            now_ms, side, tgt_touch, tgt_bid_sz, tgt_ask_sz, notional,
-                        );
-                    }
-                }
-            }
-            LeadLagAction::Exit { .. } => {
-                emitted = arm
-                    .schedule_or_exit(now_ms, tgt_touch, tgt_obs, tgt_bid_sz, tgt_ask_sz, action);
-            }
+        let emitted = match action {
+            LeadLagAction::Enter { side, .. } => arm.handle_enter_action(
+                side,
+                action,
+                t1_exec::LedgerEnterCtx {
+                    frame,
+                    ref_mid,
+                    ref_obs,
+                    risk_scale,
+                    halted: self.halted,
+                    self_symbol_id,
+                    peers_snapshot: peers_snapshot.as_deref(),
+                },
+                self.ledger.as_mut(),
+            ),
+            LeadLagAction::Exit { .. } => arm.schedule_or_exit(frame, action, self.ledger.as_mut()),
             LeadLagAction::Blocked(_) => {
                 arm.blocks += 1;
+                action
             }
             LeadLagAction::QuotePassiveExit { side } => {
                 arm.quote_passive_exit(now_ms, side, tgt_touch, tgt_obs);
+                action
             }
-            LeadLagAction::Idle => {}
-        }
+            LeadLagAction::Idle => action,
+        };
 
         self.check_equity_and_drawdown(utc_day);
         Ok(Some(emitted))

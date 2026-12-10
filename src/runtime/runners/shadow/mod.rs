@@ -2,6 +2,8 @@
 //! Track 02 (`02_hedge_arbitrage`), and Track 03 (`03_incentive_turnover`).
 
 mod depth;
+#[cfg(test)]
+mod ledger_tests;
 mod replay;
 mod shm;
 #[cfg(test)]
@@ -18,10 +20,10 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub use replay::run_replay;
+pub use replay::{run_replay, run_replay_with_ledger};
 pub use shm::{run_shm, run_shm_with_clock};
 
-const USAGE: &str = "Usage: track01_track02_shadow --track <1|2|3> --config <path.toml> (--check | --replay <events.jsonl> | --shm-path <path> --duration-secs <u64> [--num-symbols <usize>])";
+const USAGE: &str = "Usage: track01_track02_shadow --track <1|2|3> --config <path.toml> (--check | --replay <events.jsonl> [--ledger-out <path.ndjson>] | --shm-path <path> --duration-secs <u64> [--num-symbols <usize>])";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackKind {
@@ -33,7 +35,10 @@ pub enum TrackKind {
 #[derive(Debug, PartialEq, Eq)]
 pub enum RunMode {
     Check,
-    Replay(PathBuf),
+    Replay {
+        path: PathBuf,
+        ledger_out: Option<PathBuf>,
+    },
     Shm {
         path: String,
         duration_secs: u64,
@@ -54,6 +59,7 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs> {
     let mut config: Option<PathBuf> = None;
     let mut check = false;
     let mut replay: Option<PathBuf> = None;
+    let mut ledger_out: Option<PathBuf> = None;
     let mut shm_path: Option<String> = None;
     let mut duration_secs: Option<u64> = None;
     let mut num_symbols: usize = NUM_SYMBOLS;
@@ -83,6 +89,11 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs> {
                 i += 1;
                 let val = args.get(i).context("missing --replay path")?;
                 replay = Some(PathBuf::from(val));
+            }
+            "--ledger-out" => {
+                i += 1;
+                let val = args.get(i).context("missing --ledger-out path")?;
+                ledger_out = Some(PathBuf::from(val));
             }
             "--shm-path" => {
                 i += 1;
@@ -122,18 +133,30 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs> {
             duration_secs.is_none(),
             "--duration-secs is only valid with --shm-path"
         );
+        ensure!(
+            ledger_out.is_none(),
+            "--ledger-out is only valid with --track 1 --replay"
+        );
         RunMode::Check
     } else if let Some(path) = replay {
         ensure!(
             duration_secs.is_none(),
             "--duration-secs is only valid with --shm-path"
         );
-        RunMode::Replay(path)
+        ensure!(
+            ledger_out.is_none() || track == TrackKind::Track01,
+            "--ledger-out is only supported with --track 1 --replay"
+        );
+        RunMode::Replay { path, ledger_out }
     } else {
         let path = shm_path.expect("checked above");
         let dur = duration_secs
             .with_context(|| format!("--duration-secs is required with --shm-path\n{USAGE}"))?;
         ensure!(dur > 0, "--duration-secs must be > 0");
+        ensure!(
+            ledger_out.is_none(),
+            "--ledger-out is only valid with --track 1 --replay"
+        );
         RunMode::Shm {
             path,
             duration_secs: dur,
@@ -456,8 +479,14 @@ pub fn run_cli(args: &[String]) -> Result<()> {
             let summary = run_check(cli.track, &cli.config)?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
-        RunMode::Replay(replay_path) => {
-            let report = run_replay(cli.track, &cli.config, &replay_path, &SystemClock)?;
+        RunMode::Replay { path, ledger_out } => {
+            let report = run_replay_with_ledger(
+                cli.track,
+                &cli.config,
+                &path,
+                &SystemClock,
+                ledger_out.as_deref(),
+            )?;
             let m_cum = crate::strategy::basis_replay::read_mcum_trials_env();
             let val = format_replay_report_json(&report, m_cum)?;
             println!("{}", serde_json::to_string_pretty(&val)?);
