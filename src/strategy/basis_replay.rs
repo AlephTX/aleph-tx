@@ -5,7 +5,7 @@
 //! [`PerpFrame`] tapes) under `#694` continuous-coverage accounting, marketable-touch IOC
 //! simulation, and deterministic ADL surviving-leg reduction checks.
 
-use crate::daily_loss::DailyLossGuard;
+use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::execution::oms::{OmsSide, OmsTimeInForce};
 use crate::execution::types::{VenueId, VenueMarketId};
 use crate::order_budget::{
@@ -37,11 +37,6 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-
-fn sim_utc_day(now_ms: u64) -> i32 {
-    let days_since_unix = (now_ms / 86_400_000).min(i32::MAX as u64 - 719_163) as i32;
-    719_163 + days_since_unix
-}
 
 fn decimal_from_f64(value: f64) -> Option<Decimal> {
     if !value.is_finite() {
@@ -1426,7 +1421,7 @@ impl<'a> ReplayRunner<'a> {
             None,
             cfg.daily_loss_limit_pct,
             cfg.initial_capital_usd,
-            sim_utc_day(cfg.window.warmup_start_ms),
+            utc_day_from_ms(cfg.window.warmup_start_ms),
         )?;
         let primary_budget = if let Some(shared) = shared_primary_budget {
             Some(shared)
@@ -3323,7 +3318,7 @@ impl<'a> ReplaySession<'a> {
         let _ = self
             .runner
             .daily_loss
-            .check(equity_usd, sim_utc_day(now_ms));
+            .check(equity_usd, utc_day_from_ms(now_ms));
 
         if in_drain
             && self.cfg.execution_latency.drain_flatten_positions
@@ -5929,7 +5924,7 @@ mod tests {
             max_exit_bp_adjust: 10.0,
         };
         let mut engine = BasisCoreEngine::new(core_cfg, BasisLegConstraints::default()).unwrap();
-        let dl = DailyLossGuard::open(None, 0.05, 1_000.0, sim_utc_day(now)).unwrap();
+        let dl = DailyLossGuard::open(None, 0.05, 1_000.0, utc_day_from_ms(now)).unwrap();
         let p_book = NormalizedLegBook::from_l1(
             now,
             now,

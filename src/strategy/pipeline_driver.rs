@@ -5,7 +5,7 @@
 //! via [`BatchAction`] while honoring [`HybridExitController`] queue preservation (`reprice_required == false`),
 //! `reduce_only` safety, and strict `AGENTS.md` continuous-window warm-up / eval / drain accounting.
 
-use crate::daily_loss::DailyLossGuard;
+use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::exchange::{BatchAction, BatchResult, Exchange, OrderParams, OrderType, Side};
 use crate::strategy::hybrid_exit::{
     CycleCashSummary, CycleFillInput, ExitDirective, FillExitMode, InventoryCycleCashLedger,
@@ -879,11 +879,6 @@ fn forward_1s_markout_usd(
     Some(sign * qty * (mid_1s - fill_price))
 }
 
-fn sim_utc_day(now_ms: u64) -> i32 {
-    let days_since_unix = (now_ms / 86_400_000).min(i32::MAX as u64 - 719_163) as i32;
-    719_163 + days_since_unix
-}
-
 /// Run a deterministic single continuous replay across `warmup -> eval -> drain` without
 /// resetting inventory, equity, or drawdown state.
 pub fn run_continuous_pipeline_replay(
@@ -904,7 +899,7 @@ pub fn run_continuous_pipeline_replay(
         None,
         cfg.daily_loss_limit_pct,
         cfg.initial_capital_usd,
-        sim_utc_day(cfg.window.warmup_start_ms),
+        utc_day_from_ms(cfg.window.warmup_start_ms),
     )?;
 
     let mut warmup_ledger = InventoryCycleCashLedger::new();
@@ -1269,7 +1264,7 @@ pub fn run_continuous_pipeline_replay(
             equity_usd.is_finite(),
             "non-finite replay equity at tick {tick_idx}"
         );
-        let _ = daily_loss.check(equity_usd, sim_utc_day(now_ms));
+        let _ = daily_loss.check(equity_usd, utc_day_from_ms(now_ms));
         peak_abs_inventory_base = peak_abs_inventory_base.max(signed_inv.abs());
 
         let inv_state = GenericInventoryState {

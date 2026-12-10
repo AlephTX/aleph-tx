@@ -371,11 +371,11 @@ impl<'a> same_kernel::SameKernelSession<'a> {
             let _ = b
                 .borrow_mut()
                 .record_rate_limit_with_retry(now_ms, retry_after_ms);
-        }
-        if let Some(ra) = retry_after_ms {
+        } else {
             let idx = usize::from(leg == PairedLeg::Hedge);
+            let cooldown = retry_after_ms.unwrap_or(LighterStandardBudget::MIN_COOLDOWN_MS);
             self.synthetic_rate_limit_until_ms[idx] =
-                self.synthetic_rate_limit_until_ms[idx].max(now_ms.saturating_add(ra));
+                self.synthetic_rate_limit_until_ms[idx].max(now_ms.saturating_add(cooldown));
         }
     }
 

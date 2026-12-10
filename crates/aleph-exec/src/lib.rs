@@ -19,7 +19,10 @@ pub use dms::{
     ARCUS_MAX_DAILY_DMS_FIRES_HARD, CancelLeasePreset, CancelLeaseSupervisor,
     DEFAULT_MAX_DAILY_DMS_FIRES, DmsTrackStatus, TrackLeaseRegistration,
 };
-pub use dst::{DstConfig, DstFaultCounts, DstReport, DstRng, run_dst_simulation};
+pub use dst::{
+    DstConfig, DstFaultCounts, DstReport, DstRng, DstSweepReport, fnv1a64, run_dst_seed_sweep,
+    run_dst_simulation,
+};
 pub use gateway::{
     CancelAck, GatewayError, OrderSubmitAck, OrderSubmitRequest, ReconcileSnapshot, SimFaultHook,
     SimRestingOrder, SimVenueGateway, VenueGateway,

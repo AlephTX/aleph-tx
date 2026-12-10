@@ -173,9 +173,10 @@ fn dst_forced_rate_limit_429_502_and_ws_storm_recovers_cleanly() {
 fn cross_venue_dst_sim_cli_emits_deterministic_json_report() {
     let _guard = FORK_FLOCK_GUARD.write().unwrap_or_else(|e| e.into_inner());
     let bin = env!("CARGO_BIN_EXE_cross_venue");
-    let run_once = || {
+    let run_once = |args: &[&str]| {
         let out = Command::new(bin)
-            .args(["dst-sim", "--seed", "42", "--steps", "120"])
+            .arg("dst-sim")
+            .args(args)
             .output()
             .expect("spawn cross_venue dst-sim");
         assert!(
@@ -186,12 +187,19 @@ fn cross_venue_dst_sim_cli_emits_deterministic_json_report() {
         serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("parse dst-sim JSON")
     };
 
-    let j1 = run_once();
-    let j2 = run_once();
+    let single = ["--seed", "42", "--steps", "120"];
+    let j1 = run_once(&single);
+    let j2 = run_once(&single);
     assert_eq!(j1, j2);
     assert_eq!(j1["passed"], true);
     assert_eq!(j1["seed"], 42);
     assert_eq!(j1["steps"], 120);
     assert!(j1["crashes_recovered"].as_u64().unwrap_or(0) >= 1);
     assert!(j1["state_hash"].as_str().is_some_and(|s| s.len() == 16));
+
+    let sweep = run_once(&["--seeds", "42..=43", "--steps", "120", "--threads", "2"]);
+    assert_eq!(sweep["passed"], true);
+    assert_eq!(sweep["seeds_tested"], 2);
+    assert_eq!(sweep["reports"][0], j1);
+    assert_eq!(sweep["reports"][1]["seed"], 43);
 }

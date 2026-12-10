@@ -79,7 +79,7 @@ impl<'a> SameKernelSession<'a> {
             None,
             cfg.daily_loss_limit_pct,
             cfg.initial_capital_usd,
-            sim_utc_day(cfg.window.warmup_start_ms),
+            utc_day_from_ms(cfg.window.warmup_start_ms),
         )?;
         let dust = cfg
             .constraints
@@ -597,7 +597,7 @@ impl<'a> SameKernelSession<'a> {
             + mtm_p.to_f64().unwrap_or(0.0)
             + mtm_h.to_f64().unwrap_or(0.0);
         ensure!(equity_usd.is_finite(), "frame {idx}: non-finite equity");
-        let _ = self.daily_loss.check(equity_usd, sim_utc_day(now_ms));
+        let _ = self.daily_loss.check(equity_usd, utc_day_from_ms(now_ms));
 
         if decision_tick
             && in_drain

@@ -44,14 +44,9 @@ use std::path::PathBuf;
 
 pub use crate::strategy::basis_maker_hedge::Touch as MakerTouch;
 
-const UNIX_EPOCH_CE_DAY: i32 = 719_163;
-const REF_RING_CAP: usize = 64;
+pub use crate::daily_loss::utc_day_from_ms;
 
-/// Convert Unix epoch milliseconds to UTC days since CE (matching `chrono::Datelike::num_days_from_ce`).
-pub fn utc_day_from_ms(now_ms: u64) -> i32 {
-    let days_since_unix = (now_ms / 86_400_000).min((i32::MAX - UNIX_EPOCH_CE_DAY) as u64) as i32;
-    UNIX_EPOCH_CE_DAY + days_since_unix
-}
+const REF_RING_CAP: usize = 64;
 
 fn valid_bid_ask(bid: f64, ask: f64) -> bool {
     bid.is_finite() && ask.is_finite() && bid > 0.0 && ask > bid
