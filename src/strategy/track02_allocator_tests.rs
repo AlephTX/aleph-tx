@@ -198,3 +198,44 @@ fn carry_exit_hourly_period_converts_to_daily_hold_and_flatten() {
         Some(FundingCarryExitDecision::HoldForCarry)
     );
 }
+
+#[test]
+fn passive_leg1_cancel_threshold_distinguishes_entry_normal_exit_and_early_exit() {
+    use crate::strategy::sequential_basis::EntropyLighterConfig;
+    let mut cfg = EntropyLighterConfig {
+        exit_bp: 0.0,
+        entropy_entry_fee_bps: 1.5,
+        entropy_maker_fee_bps: Some(0.0),
+        entropy_exit_fee_bps: 1.5,
+        lighter_entry_fee_bps: 0.0,
+        lighter_exit_fee_bps: 0.0,
+        track02_extensions: Some(Track02ExtensionsConfig {
+            leg1_passive_wait_ms: 0,
+            leg1_passive_exit_wait_ms: 2_500,
+            leg1_passive_cancel_edge_floor_bps: Some(5.0),
+            ..Track02ExtensionsConfig::default()
+        }),
+        ..EntropyLighterConfig::default()
+    };
+    // Entry compares raw net edge after roundtrip taker entry (1.5) + passive exit (0.0) against +5.0.
+    assert_eq!(
+        cfg.passive_leg1_cancel_threshold_and_fees(true),
+        Some((5.0, 1.5))
+    );
+    // Normal passive exit compares raw exit edge (0 fees) against exit_bp - floor (-5.0), so
+    // an edge of 0.0 bps does NOT cancel on tick 1.
+    let (exit_thresh, exit_fees) = cfg.passive_leg1_cancel_threshold_and_fees(false).unwrap();
+    assert_eq!((exit_thresh, exit_fees), (-5.0, 0.0));
+    assert!(0.0 >= exit_thresh);
+
+    // Early passive exit uses early_ref_bp - floor and charges maker + lighter_exit fees.
+    cfg.lighter_exit_fee_bps = 0.25;
+    cfg.track02_extensions
+        .as_mut()
+        .unwrap()
+        .leg1_early_passive_exit_bp = Some(1.0);
+    assert_eq!(
+        cfg.passive_leg1_cancel_threshold_and_fees(false),
+        Some((-4.0, 0.25))
+    );
+}

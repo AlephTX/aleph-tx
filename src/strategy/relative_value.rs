@@ -934,6 +934,10 @@ impl PairConfig {
 }
 
 impl Book {
+    fn available_by(&self, now: u64) -> bool {
+        self.timestamp_ms <= now && self.receipt_ms.is_none_or(|receipt| receipt <= now)
+    }
+
     fn valid_depth(&self, terms: &MarketTerms) -> bool {
         self.market == terms.market
             && self.tradable
@@ -1183,7 +1187,7 @@ impl RelativeValue {
         let book = &frame.legs[i].book;
         let gate = if book.timestamp_ms == 0 {
             EntryGate::BookMissing
-        } else if book.timestamp_ms < self.last_book_ms[i] || book.timestamp_ms > frame.now_ms {
+        } else if book.timestamp_ms < self.last_book_ms[i] || !book.available_by(frame.now_ms) {
             EntryGate::BookClock
         } else if frame.now_ms - book.timestamp_ms > self.config.planner.max_quote_age_ms {
             EntryGate::BookStale

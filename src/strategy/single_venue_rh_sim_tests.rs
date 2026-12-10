@@ -526,151 +526,13 @@ fn zone2_ioc_respects_taker_delay_and_never_flips_after_passive_fill() {
     cfg.taker_delay_ms = 330;
     cfg.max_hold_ms = 1_000;
     cfg.drain_start_ms = 10_000;
-    let frames = vec![
-        PassiveSimFrame {
-            now_ms: 1_000,
-            primary: NormalizedLegBook::from_l1(
-                1_000,
-                1_000,
-                d("99.980"),
-                d("1.0"),
-                d("100.020"),
-                d("1.0"),
-            )
-            .unwrap(),
-            hedge: NormalizedLegBook::from_l1(
-                1_000,
-                1_000,
-                d("99.980"),
-                d("1.0"),
-                d("100.020"),
-                d("1.0"),
-            )
-            .unwrap(),
-            fast_mid: 100.0,
-            mlofi_signed: 0.0,
-            defense_state: DefenseState::Normal,
-        },
-        PassiveSimFrame {
-            now_ms: 1_100,
-            primary: NormalizedLegBook::from_l1(
-                1_100,
-                1_100,
-                d("99.950"),
-                d("0.2"),
-                d("99.970"),
-                d("3.0"),
-            )
-            .unwrap(),
-            hedge: NormalizedLegBook::from_l1(
-                1_100,
-                1_100,
-                d("99.950"),
-                d("0.2"),
-                d("99.970"),
-                d("3.0"),
-            )
-            .unwrap(),
-            fast_mid: 100.0,
-            mlofi_signed: 0.0,
-            defense_state: DefenseState::Normal,
-        },
-        PassiveSimFrame {
-            now_ms: 1_130,
-            primary: NormalizedLegBook::from_l1(
-                1_130,
-                1_130,
-                d("99.950"),
-                d("0.2"),
-                d("99.970"),
-                d("2.5"),
-            )
-            .unwrap(),
-            hedge: NormalizedLegBook::from_l1(
-                1_130,
-                1_130,
-                d("99.950"),
-                d("0.2"),
-                d("99.970"),
-                d("2.5"),
-            )
-            .unwrap(),
-            fast_mid: 100.0,
-            mlofi_signed: 0.0,
-            defense_state: DefenseState::Normal,
-        },
-        PassiveSimFrame {
-            now_ms: 2_160,
-            primary: NormalizedLegBook::from_l1(
-                2_160,
-                2_160,
-                d("99.940"),
-                d("1.0"),
-                d("99.960"),
-                d("1.0"),
-            )
-            .unwrap(),
-            hedge: NormalizedLegBook::from_l1(
-                2_160,
-                2_160,
-                d("99.940"),
-                d("1.0"),
-                d("99.960"),
-                d("1.0"),
-            )
-            .unwrap(),
-            fast_mid: 100.0,
-            mlofi_signed: 0.0,
-            defense_state: DefenseState::Normal,
-        },
-        PassiveSimFrame {
-            now_ms: 2_170,
-            primary: NormalizedLegBook::from_l1(
-                2_170,
-                2_170,
-                d("99.980"),
-                d("3.5"),
-                d("100.000"),
-                d("5.0"),
-            )
-            .unwrap(),
-            hedge: NormalizedLegBook::from_l1(
-                2_170,
-                2_170,
-                d("99.980"),
-                d("3.5"),
-                d("100.000"),
-                d("5.0"),
-            )
-            .unwrap(),
-            fast_mid: 100.0,
-            mlofi_signed: 0.0,
-            defense_state: DefenseState::Normal,
-        },
-        PassiveSimFrame {
-            now_ms: 2_500,
-            primary: NormalizedLegBook::from_l1(
-                2_500,
-                2_500,
-                d("100.050"),
-                d("5.0"),
-                d("100.100"),
-                d("5.0"),
-            )
-            .unwrap(),
-            hedge: NormalizedLegBook::from_l1(
-                2_500,
-                2_500,
-                d("100.050"),
-                d("5.0"),
-                d("100.100"),
-                d("5.0"),
-            )
-            .unwrap(),
-            fast_mid: 100.0,
-            mlofi_signed: 0.0,
-            defense_state: DefenseState::Normal,
-        },
+    let mut frames = vec![
+        mk_frame(1_000, "99.980", "1.0", "100.020", "1.0"),
+        mk_frame(1_100, "99.950", "0.2", "99.970", "3.0"),
+        mk_frame(1_130, "99.950", "0.2", "99.970", "2.5"),
+        mk_frame(2_160, "99.940", "1.0", "99.960", "1.0"),
+        mk_frame(2_170, "99.980", "3.5", "100.000", "5.0"),
+        mk_frame(2_500, "100.050", "5.0", "100.100", "5.0"),
     ];
     let rep = run_single_venue_rh_sim(&cfg, &frames).unwrap();
     assert_eq!(rep.passive_primary_fills, 2);
@@ -681,6 +543,13 @@ fn zone2_ioc_respects_taker_delay_and_never_flips_after_passive_fill() {
     assert!(rep.terminal_drain_verified);
     // Executed residual 1.0 @ 2_500 arrival bid 100.05 (+0.07) vs passive 1.0 @ 99.97 (-0.01) => +0.06 USD
     assert!((rep.realized_pnl_usd - 0.06).abs() < 1e-9);
+
+    // Same submissions, but the arrival bid falls below the sell limit of 99.940.
+    frames[5] = mk_frame(2_500, "99.930", "5.0", "100.000", "5.0");
+    let adverse = run_single_venue_rh_sim(&cfg, &frames).unwrap();
+    assert_eq!(adverse.zone2_ioc_fills, 0);
+    assert_eq!(adverse.zone2_timeout_escapes, 0);
+    assert_eq!(adverse.terminal_ioc_fills, 1);
 }
 
 fn mk_frame(now_ms: u64, bid: &str, bsz: &str, ask: &str, asz: &str) -> PassiveSimFrame {
@@ -692,6 +561,86 @@ fn mk_frame(now_ms: u64, bid: &str, bsz: &str, ask: &str, asz: &str) -> PassiveS
         fast_mid: 100.0,
         mlofi_signed: 0.0,
         defense_state: DefenseState::Normal,
+    }
+}
+
+#[test]
+fn exhausted_quota_blocks_entry_but_counts_exempt_cancel_and_its_overflow() {
+    for (standard, cap) in [(true, 40), (false, 4_000)] {
+        let mut cfg = base_rh_cfg();
+        cfg.enforce_lighter_budget = standard;
+        cfg.lighter_soft_cap_per_min = 1;
+        let mut state = RhExecState::new(&cfg).unwrap();
+        let mut slot = None;
+        let book = mk_frame(1000, "99", "1", "101", "1").primary;
+        state
+            .apply_directive(
+                true,
+                QuoteDirective::ReplaceOrPlace {
+                    price: 99.0,
+                    reduce_only: false,
+                },
+                1.0,
+                1000,
+                &mut slot,
+                &book,
+            )
+            .unwrap();
+        // Standard quota is per TX type, premium counts the preceding create as well.
+        for _ in 0..if standard { cap } else { cap - 1 } {
+            assert!(state.record_tx(OrderIntentClass::Cancel, 1001).unwrap());
+        }
+        assert!(
+            !state
+                .record_tx(OrderIntentClass::RiskIncreasingEntry, 1002)
+                .unwrap()
+        );
+        let before = state.sim.lighter_tx_count;
+        assert_eq!(state.sim.lighter_quota_overflows, 0);
+        state.cancel_unrequested(1002, &mut slot).unwrap();
+        assert_eq!(
+            slot.unwrap().cancel_effective_ms,
+            Some(1002 + cfg.leg.cancel_delay_ms)
+        );
+        state.cancel_unrequested(1003, &mut slot).unwrap();
+        assert_eq!(state.sim.lighter_tx_count, before + 1);
+        assert_eq!(state.sim.lighter_quota_overflows, 1);
+    }
+}
+
+#[test]
+fn zone2_ioc_only_prices_fillable_lots_within_the_submitted_buy_or_sell_limit() {
+    let mut cfg = base_rh_cfg();
+    cfg.leg.lot_step_qty = 0.1;
+    let mut book = mk_frame(1000, "99", "1", "101", "1").primary;
+    book.asks
+        .extend([(d("102"), d("0.45")), (d("103"), d("3"))]);
+    book.bids.extend([(d("98"), d("0.45")), (d("97"), d("3"))]);
+    for (is_buy, limit, notional) in [(true, 102.0, 141.8), (false, 98.0, 138.2)] {
+        let mut state = RhExecState::new(&cfg).unwrap();
+        state.sim.apply_leg_fill(
+            PairLeg::Primary,
+            !is_buy,
+            3.4,
+            100.0,
+            0.0,
+            FillKind::PassiveMaker,
+        );
+        let before = state.sim.traded_notional_usd;
+        let mut ioc = PendingZone2Ioc {
+            is_buy,
+            qty: 3.4,
+            limit_px: 100.0,
+            arrived_ms: 1000,
+            reason: Zone2EscapeReason::MaxHoldTimeout,
+        };
+        state.execute_zone2_ioc(ioc, &book);
+        assert_eq!(state.sim.zone2_ioc_fills, 0);
+        ioc.limit_px = limit;
+        state.execute_zone2_ioc(ioc, &book);
+        assert_eq!(state.sim.zone2_ioc_fills, 1);
+        assert!((state.sim.inv_primary.abs() - 2.0).abs() < 1e-9);
+        assert!((state.sim.traded_notional_usd - before - notional).abs() < 1e-9);
     }
 }
 
@@ -763,4 +712,48 @@ fn floor_qty_recovers_ieee754_one_lot_drift_without_dust_loop() {
     assert!((floor_qty(0.0009999999999985576, 0.001) - 0.001).abs() < 1e-12);
     assert!((floor_qty(9.999999999987e-5, 0.0001) - 0.0001).abs() < 1e-12);
     assert_eq!(floor_qty(0.00099, 0.001), 0.0);
+}
+
+#[test]
+fn zone2_ioc_does_not_overshoot_depth_just_below_lot_boundary() {
+    let mut cfg = base_rh_cfg();
+    cfg.leg.lot_step_qty = 0.1;
+    cfg.leg.taker_fee_bps = 0.0;
+    let mut sim = RhExecState::new(&cfg).unwrap();
+    sim.sim.apply_leg_fill(
+        PairLeg::Primary,
+        true,
+        0.5,
+        100.0,
+        0.0,
+        FillKind::PassiveMaker,
+    );
+    let book = mk_frame(1_000, "99.90", "0.29999999999", "100.05", "1").primary;
+    sim.execute_zone2_ioc(
+        PendingZone2Ioc {
+            reason: Zone2EscapeReason::MaxHoldTimeout,
+            is_buy: false,
+            qty: 0.5,
+            arrived_ms: 1_000,
+            limit_px: 99.8,
+        },
+        &book,
+    );
+    assert_eq!(sim.sim.zone2_ioc_escapes, 1);
+    assert!((sim.sim.inv_primary - 0.3).abs() < 1e-9);
+}
+
+#[test]
+fn shield_lookback_must_fit_the_oldest_sample_after_ring_wrap() {
+    let mut cfg = base_rh_cfg();
+    cfg.shield_lookback_ms = (FAST_HIST_CAP as u64 - 1) * FAST_HIST_STEP_MS;
+    let mut ctrl = SingleVenueRhController::new(cfg).unwrap();
+    let last = 10_000;
+    for i in (1..=FAST_HIST_CAP).rev() {
+        ctrl.push_fast_mid(last - i as u64 * FAST_HIST_STEP_MS, 100.0);
+    }
+    ctrl.push_fast_mid(last, 101.0);
+    assert!(ctrl.leader_return_bps(last, 101.0) > cfg.shield_theta_bps);
+    cfg.shield_lookback_ms += 1;
+    assert!(SingleVenueRhController::new(cfg).is_err());
 }

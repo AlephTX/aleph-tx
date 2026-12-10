@@ -523,15 +523,18 @@ pub struct Track02ExtensionsConfig {
 }
 
 impl Track02ExtensionsConfig {
-    pub(crate) fn valid_passive_entry(&self, primary_first: bool, max_hold_ms: u64) -> bool {
+    pub(crate) fn passive_leg1_enabled(&self) -> bool {
+        self.leg1_passive_wait_ms > 0 || self.leg1_passive_exit_wait_ms > 0
+    }
+
+    pub(crate) fn valid_passive_leg1(&self, primary_first: bool, max_hold_ms: u64) -> bool {
         if !self.leg1_passive_queue_ahead_fraction.is_finite()
             || !(0.0..=1.0).contains(&self.leg1_passive_queue_ahead_fraction)
         {
             return false;
         }
-        if self.leg1_passive_wait_ms == 0 {
-            return self.leg1_passive_exit_wait_ms == 0
-                && self.leg1_early_passive_exit_bp.is_none()
+        if !self.passive_leg1_enabled() {
+            return self.leg1_early_passive_exit_bp.is_none()
                 && self.leg1_passive_cancel_edge_floor_bps.is_none()
                 && self.leg1_passive_queue_ahead_fraction == 0.0
                 && !self.leg1_passive_cancel_on_partial_fill
@@ -666,6 +669,33 @@ pub fn evaluate_track02_carry_exit_from_clock(
         remaining_convergence_bps,
         held_ms as f64 / 3_600_000.0,
     ))
+}
+
+impl crate::strategy::sequential_basis::EntropyLighterConfig {
+    /// Returns `(cancel_threshold_bps, fee_bps)` for resting passive Leg-1 edge supervision.
+    pub(crate) fn passive_leg1_cancel_threshold_and_fees(
+        &self,
+        is_entry: bool,
+    ) -> Option<(f64, f64)> {
+        let floor = self
+            .track02_extensions
+            .and_then(|ext| ext.leg1_passive_cancel_edge_floor_bps)?;
+        if is_entry {
+            return Some((floor, self.passive_leg1_roundtrip_fee_bps()));
+        }
+        let early = self
+            .track02_extensions
+            .and_then(|ext| ext.leg1_early_passive_exit_bp);
+        let fee_bps = if early.is_some() {
+            self.entropy_maker_fee_bps
+                .unwrap_or(self.entropy_entry_fee_bps)
+                + self.lighter_exit_fee_bps
+        } else {
+            0.0
+        };
+        let exit_ref_bp = early.unwrap_or(self.exit_bp);
+        Some((exit_ref_bp - floor, fee_bps))
+    }
 }
 
 #[cfg(test)]

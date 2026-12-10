@@ -501,43 +501,18 @@ impl same_kernel::SameKernelSession<'_> {
         now_ms: u64,
         order: &SameKernelPendingOrder,
     ) -> Option<CancelCause> {
-        if matches!(order.kind, SameKernelOrderKind::Leg1 { is_entry: false }) {
-            if now_ms > self.cfg.window.eval_end_ms || self.engine.is_position_timed_out(now_ms) {
-                return Some(CancelCause::Drain);
-            }
-            let floor = self
-                .cfg
-                .track02_extensions
-                .and_then(|e| e.leg1_passive_cancel_edge_floor_bps)?;
-            let Some(hedge) = self
-                .last_visible_hedge
-                .as_ref()
-                .filter(|hedge| book_fresh(hedge, now_ms, self.cfg.core.max_hedge_book_age_ms))
-            else {
-                return Some(CancelCause::HedgeUnavailable);
-            };
-            let early = self
-                .cfg
-                .track02_extensions
-                .and_then(|e| e.leg1_early_passive_exit_bp);
-            let fee_bps = if early.is_some() {
-                let ec = self.engine.config();
-                ec.entropy_maker_fee_bps.unwrap_or(ec.entropy_entry_fee_bps)
-                    + ec.lighter_exit_fee_bps
-            } else {
-                0.0
-            };
-            let exit_ref_bp = early.unwrap_or(self.cfg.core.exit_bp);
-            return match passive_leg1_net_edge_bps(order.is_buy, order.limit_price, hedge, fee_bps)
-            {
-                Some(edge) => (edge < exit_ref_bp - floor).then_some(CancelCause::EdgeFloor),
-                None => Some(CancelCause::HedgeUnavailable),
-            };
+        let SameKernelOrderKind::Leg1 { is_entry } = order.kind else {
+            return None;
+        };
+        if !is_entry
+            && (now_ms > self.cfg.window.eval_end_ms || self.engine.is_position_timed_out(now_ms))
+        {
+            return Some(CancelCause::Drain);
         }
-        let floor = self
-            .cfg
-            .track02_extensions
-            .and_then(|e| e.leg1_passive_cancel_edge_floor_bps)?;
+        let (threshold_bp, fee_bps) = self
+            .engine
+            .config()
+            .passive_leg1_cancel_threshold_and_fees(is_entry)?;
         let Some(hedge) = self
             .last_visible_hedge
             .as_ref()
@@ -545,13 +520,8 @@ impl same_kernel::SameKernelSession<'_> {
         else {
             return Some(CancelCause::HedgeUnavailable);
         };
-        match passive_leg1_net_edge_bps(
-            order.is_buy,
-            order.limit_price,
-            hedge,
-            self.engine.config().passive_leg1_roundtrip_fee_bps(),
-        ) {
-            Some(edge) => (edge < floor).then_some(CancelCause::EdgeFloor),
+        match passive_leg1_net_edge_bps(order.is_buy, order.limit_price, hedge, fee_bps) {
+            Some(edge) => (edge < threshold_bp).then_some(CancelCause::EdgeFloor),
             None => Some(CancelCause::HedgeUnavailable),
         }
     }

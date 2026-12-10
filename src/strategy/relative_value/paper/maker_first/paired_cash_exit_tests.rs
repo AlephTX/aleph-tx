@@ -83,7 +83,7 @@ fn cash_exit_requires_confirmed_exact_pair_fresh_unconsumed_full_depth() {
     let cfg = setup();
     let now = cfg.start_ms;
     let mut r = seed(&cfg);
-    r.notices.push_back((now + 100, d("0.01")));
+    r.notices.push_back(FillNotice { due_ms:now + 100, signed_base:d("0.01"), entry_episode:None });
     assert!(r.paired_cash_exit_value(now).is_none());
     r.notices.clear();
     r.ledger.positions[1] = d("-0.03");
@@ -112,7 +112,9 @@ fn cash_exit_supports_reverse_pair_and_charges_both_venue_fees() {
 
 #[test]
 fn cash_exit_cancel_race_retains_notice_barrier_and_does_not_overclose() {
-    let cfg = setup();
+    let mut cfg = setup();
+    cfg.fill_notice_ms = 200; // Venue fill at +200 produces a notice at +400.
+
     let start = cfg.start_ms;
     let mut r = seed(&cfg);
     let mut q = cancellation_quote(start);
@@ -129,6 +131,7 @@ fn cash_exit_cancel_race_retains_notice_barrier_and_does_not_overclose() {
     // A pre-cancel public print arrives after the cancellation's source cutoff.
     r.trade(start + 310, start + 200, HedgeSide::Buy, d("1000.2"), d("0.04")).unwrap();
     assert_eq!(r.ledger.positions, [Decimal::ZERO, d("-0.04")]);
+    assert_eq!(r.notices.front().unwrap().due_ms, start + 400);
     r.advance_quote(start + 361, false);
     r.advance(start + 361).unwrap();
     assert!(r.ioc.is_none(), "late-fill notice has not arrived");

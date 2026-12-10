@@ -15,7 +15,8 @@ use crate::strategy::passive_internalize_sim::sim_book::{
     SlotEvents, available_ioc_depth, cancel_if_present, floor_qty, mid_f64,
 };
 use anyhow::{Result, ensure};
-use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::Decimal;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -57,8 +58,8 @@ impl SingleVenueRhConfig {
             "shield_theta_bps must be > 0"
         );
         ensure!(
-            self.shield_lookback_ms > 0,
-            "shield_lookback_ms must be > 0"
+            (1..=(FAST_HIST_CAP as u64 - 1) * FAST_HIST_STEP_MS).contains(&self.shield_lookback_ms),
+            "shield_lookback_ms exceeds available fast-price history or is zero"
         );
         ensure!(
             self.cancel_gate_bps.is_finite() && self.cancel_gate_bps >= 0.0,
@@ -323,6 +324,7 @@ impl SingleVenueRhController {
 struct PendingZone2Ioc {
     is_buy: bool,
     qty: f64,
+    limit_px: f64,
     arrived_ms: u64,
     reason: Zone2EscapeReason,
 }
@@ -365,50 +367,55 @@ impl<'a> RhExecState<'a> {
         now_ms: u64,
         slot_opt: &mut Option<SimRestingOrder>,
     ) -> Result<()> {
-        if slot_opt.is_some_and(|ord| ord.cancel_requested_ms.is_none()) {
-            let _ = self.record_tx(OrderIntentClass::Cancel, now_ms)?;
+        if slot_opt.is_some_and(|ord| ord.cancel_requested_ms.is_none())
+            && self.record_tx(OrderIntentClass::Cancel, now_ms)?
+        {
             cancel_if_present(slot_opt, now_ms, self.cfg.leg.cancel_delay_ms);
         }
         Ok(())
     }
 
-    fn execute_zone2_ioc(
-        &mut self,
-        is_buy: bool,
-        qty: f64,
-        reason: Zone2EscapeReason,
-        book: &NormalizedLegBook,
-    ) {
-        let live_red = if is_buy {
+    fn execute_zone2_ioc(&mut self, ioc: PendingZone2Ioc, book: &NormalizedLegBook) {
+        let live_red = if ioc.is_buy {
             (-self.sim.inv_primary).max(0.0)
         } else {
             self.sim.inv_primary.max(0.0)
         };
-        let want = qty.min(live_red);
+        let want = ioc.qty.min(live_red);
         if want <= SIM_QTY_EPS {
             return;
         }
-        let px = if is_buy {
-            book.ask_px.to_f64().unwrap_or(0.0)
-        } else {
-            book.bid_px.to_f64().unwrap_or(0.0)
-        };
-        if !px.is_finite() || px <= 0.0 {
+        let Some(limit) = Decimal::from_f64(ioc.limit_px) else {
             return;
+        };
+        let avail_dec = book.visible_size_within_limit(ioc.is_buy, limit);
+        let avail = avail_dec.to_f64().unwrap_or(0.0);
+        let mut q_step = floor_qty(want.min(avail), self.cfg.leg.lot_step_qty);
+        // `floor_qty` adds +1e-9 epsilon to recover IEEE-754 drift, which can overshoot `avail_dec`
+        // when exact touch depth sits barely below a lot boundary.
+        if Decimal::from_f64(q_step).is_some_and(|qty| qty > avail_dec)
+            && let Some(step_dec) = Decimal::from_f64(self.cfg.leg.lot_step_qty)
+            && step_dec > Decimal::ZERO
+        {
+            q_step = ((avail_dec / step_dec).floor() * step_dec)
+                .to_f64()
+                .unwrap_or(0.0);
         }
-        let avail = available_ioc_depth(book, is_buy, px);
-        let q_step = floor_qty(want.min(avail), self.cfg.leg.lot_step_qty);
-        if q_step > SIM_QTY_EPS {
+        if q_step > SIM_QTY_EPS
+            && let Some(px) = Decimal::from_f64(q_step)
+                .and_then(|qty| book.vwap_within_limit(ioc.is_buy, limit, qty))
+                .and_then(|vwap| vwap.to_f64())
+        {
             self.sim.apply_leg_fill(
                 PairLeg::Primary,
-                is_buy,
+                ioc.is_buy,
                 q_step,
                 px,
                 self.cfg.leg.taker_fee_bps,
                 FillKind::Zone2Ioc,
             );
             self.sim.zone2_ioc_escapes += 1;
-            if matches!(reason, Zone2EscapeReason::MaxHoldTimeout) {
+            if matches!(ioc.reason, Zone2EscapeReason::MaxHoldTimeout) {
                 self.sim.zone2_timeout_escapes += 1;
             }
         }
@@ -573,7 +580,7 @@ pub fn run_single_venue_rh_sim(
             && frame.now_ms >= ioc.arrived_ms
         {
             pending_ioc = None;
-            state.execute_zone2_ioc(ioc.is_buy, ioc.qty, ioc.reason, &frame.primary);
+            state.execute_zone2_ioc(ioc, &frame.primary);
         }
 
         let eq_now = state.sim.mark_to_market_equity(mid, mid);
@@ -618,7 +625,7 @@ pub fn run_single_venue_rh_sim(
             SingleVenueDecision::Zone2Ioc {
                 is_buy,
                 qty,
-                limit_px: _,
+                limit_px,
                 reason,
             } => {
                 for slot_opt in [&mut bid_slot, &mut ask_slot] {
@@ -632,15 +639,17 @@ pub fn run_single_venue_rh_sim(
                 if pending_ioc.is_none()
                     && state.record_tx(OrderIntentClass::ReduceOnlyExit, frame.now_ms)?
                 {
+                    let ioc = PendingZone2Ioc {
+                        is_buy,
+                        qty,
+                        limit_px,
+                        arrived_ms: frame.now_ms.saturating_add(cfg.taker_delay_ms),
+                        reason,
+                    };
                     if cfg.taker_delay_ms == 0 {
-                        state.execute_zone2_ioc(is_buy, qty, reason, &frame.primary);
+                        state.execute_zone2_ioc(ioc, &frame.primary);
                     } else {
-                        pending_ioc = Some(PendingZone2Ioc {
-                            is_buy,
-                            qty,
-                            arrived_ms: frame.now_ms.saturating_add(cfg.taker_delay_ms),
-                            reason,
-                        });
+                        pending_ioc = Some(ioc);
                     }
                 }
             }

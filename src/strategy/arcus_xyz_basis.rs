@@ -423,6 +423,8 @@ pub struct ArcusXyzBasisConfig {
     #[serde(default)]
     pub tail_risk: TailRiskConfig,
     #[serde(default)]
+    pub live_peg_sources_enabled: bool,
+    #[serde(default)]
     pub adl_delta_breaker: AdlDeltaBreakerConfig,
     #[serde(default)]
     pub kalman_basis: Option<KalmanBasisConfig>,
@@ -711,7 +713,11 @@ impl ArcusXyzBasisConfig {
             self.poll_interval_ms
         );
         self.order_budget.validate()?;
-        self.tail_risk.validate()?;
+        if self.live_peg_sources_enabled {
+            arcus_xyz_cross_stablecoin_policy(self.tail_risk.clone()).validate()?;
+        } else {
+            self.tail_risk.validate()?;
+        }
         self.adl_delta_breaker.validate()?;
         // The ADL breaker's response/halt SLAs are measured against the loop that observes
         // the residual, which runs at most once per `poll_interval_ms`. If `halt_sla_ms` is
@@ -3442,6 +3448,7 @@ mod tests {
             account_refresh_interval_ms: 1_000,
             order_budget: OrderBudgetConfig::default(),
             tail_risk: TailRiskConfig::default(),
+            live_peg_sources_enabled: false,
             adl_delta_breaker: AdlDeltaBreakerConfig::default(),
             kalman_basis: None,
             shm_book_feed: ShmBookFeedConfig::default(),

@@ -10,7 +10,7 @@ pub(super) fn validate_passive_replay_config(cfg: &BasisReplayConfig) -> Result<
     );
     slow_band_validate::validate_slow_band_opt(&cfg.slow_band)?;
     ensure!(
-        cfg.track02_extensions.is_none_or(|e| e.valid_passive_entry(
+        cfg.track02_extensions.is_none_or(|e| e.valid_passive_leg1(
             cfg.execution_latency.execution_mode == ReplayExecutionMode::SequentialBounded
                 && cfg.execution_latency.sequential_first_leg == PairedLeg::Primary,
             cfg.core.max_hold_ms,
@@ -27,7 +27,7 @@ pub(super) fn require_legacy_compatible(cfg: &BasisReplayConfig) -> Result<()> {
     );
     ensure!(
         cfg.track02_extensions
-            .is_none_or(|ext| ext.leg1_passive_wait_ms == 0),
+            .is_none_or(|ext| !ext.passive_leg1_enabled()),
         "passive Leg 1 requires the same-kernel evaluator"
     );
     Ok(())

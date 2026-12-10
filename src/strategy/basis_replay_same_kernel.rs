@@ -252,7 +252,7 @@ impl<'a> SameKernelSession<'a> {
                     && self
                         .cfg
                         .track02_extensions
-                        .is_some_and(|e| e.leg1_passive_wait_ms > 0)
+                        .is_some_and(|e| e.passive_leg1_enabled())
                 {
                     self.st
                         .passive_leg1

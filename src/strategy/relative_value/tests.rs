@@ -563,37 +563,6 @@ fn mismatched_economic_payoffs_and_shared_risk_are_rejected() {
 }
 
 #[test]
-fn duplicate_or_regressed_books_do_not_train_a_pair() {
-    let scenario = equity();
-    let mut engine = RelativeValue::new(scenario.pair.clone(), &VenueRegistry::default()).unwrap();
-    for frame in &scenario.frames[..3] {
-        assert!(matches!(
-            engine.observe(frame).unwrap(),
-            Err(Rejection::Warmup)
-        ));
-    }
-    let mut stale = scenario.frames[3].clone();
-    stale.legs[1].book.timestamp_ms = scenario.frames[2].now_ms;
-    stale.legs[0].book.timestamp_ms = scenario.frames[2].now_ms;
-    assert!(matches!(
-        engine.observe(&stale).unwrap(),
-        Err(Rejection::SampleCadence)
-    ));
-    let mut regressed = scenario.frames[4].clone();
-    for leg in &mut regressed.legs {
-        leg.book.timestamp_ms = scenario.frames[1].now_ms;
-    }
-    assert!(matches!(
-        engine.observe(&regressed).unwrap(),
-        Err(Rejection::Book)
-    ));
-    assert!(matches!(
-        engine.observe(&scenario.frames[5]).unwrap(),
-        Err(Rejection::Warmup)
-    ));
-}
-
-#[test]
 fn short_book_skew_rejects_the_frame_without_starving_the_estimator() {
     let scenario = equity();
     let mut engine = RelativeValue::new(scenario.pair.clone(), &VenueRegistry::default()).unwrap();
@@ -935,3 +904,6 @@ fn entry_does_not_start_if_the_paired_execution_window_straddles_a_guard() {
     assert_eq!(report.ioc_filled, 0);
     assert_eq!(report.funding, Decimal::ZERO);
 }
+
+#[path = "clock_tests.rs"]
+mod clock_tests;

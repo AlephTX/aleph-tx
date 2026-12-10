@@ -466,7 +466,7 @@ impl<'a> same_kernel::SameKernelSession<'a> {
             || self
                 .cfg
                 .track02_extensions
-                .is_some_and(|ext| ext.leg1_passive_wait_ms > 0);
+                .is_some_and(|ext| ext.passive_leg1_enabled());
         let terminal_drain_verified = requires_drain_proof.then(|| {
             self.cfg.window.eval_end_ms < self.cfg.window.drain_end_ms
                 && self.st.prev_ms == self.cfg.window.drain_end_ms

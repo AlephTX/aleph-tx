@@ -371,6 +371,17 @@ fn passive_exit_fills_at_maker_fee_and_hedges_zero_residual() {
     assert!((rep.fees_usd - 0.0).abs() < 1e-9);
     assert!((rep.terminal_inv_primary - 0.0).abs() < 1e-9);
     assert!((rep.terminal_inv_hedge - 0.0).abs() < 1e-9);
+
+    // A shared-account live profile enters by IOC and can still exit at the maker fee.
+    cfg.track02_extensions
+        .as_mut()
+        .unwrap()
+        .leg1_passive_wait_ms = 0;
+    let rep = run_same_kernel_basis_replay(&cfg, &frames).unwrap();
+    assert_eq!(passive(&rep).exits_passive_maker, 1);
+    assert!(rep.fees_usd > 0.0);
+    assert!(rep.terminal_inv_primary.abs() < 1e-9);
+    assert!(rep.terminal_inv_hedge.abs() < 1e-9);
 }
 
 #[test]

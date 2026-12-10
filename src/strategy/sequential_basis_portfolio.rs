@@ -2,14 +2,43 @@ use super::*;
 use crate::strategy::track02_allocator::{DepthLevel, passive_leg1_net_edge_bps};
 
 impl EntropyLighterConfig {
+    pub(crate) fn passive_order_wait(
+        &self,
+        leg: SequentialLeg,
+        intent: ExecutionIntentKind,
+        tif: OmsTimeInForce,
+    ) -> Option<std::time::Duration> {
+        (tif == OmsTimeInForce::Alo).then(|| {
+            let ms =
+                self.track02_extensions
+                    .map_or(0, |ext| match (leg == self.first_leg, intent) {
+                        (true, ExecutionIntentKind::RiskIncreasingEntry) => {
+                            ext.leg1_passive_wait_ms
+                        }
+                        (true, ExecutionIntentKind::ReduceOnlyExit) => {
+                            ext.leg1_passive_exit_wait_ms
+                        }
+                        _ => ext.hybrid_max_passive_wait_ms,
+                    });
+            std::time::Duration::from_millis(ms)
+        })
+    }
+
     pub(crate) fn passive_leg1_roundtrip_fee_bps(&self) -> f64 {
-        let p_entry = self
-            .entropy_maker_fee_bps
-            .unwrap_or(self.entropy_entry_fee_bps);
+        let p_entry = if self
+            .track02_extensions
+            .is_some_and(|ext| ext.leg1_passive_wait_ms > 0)
+        {
+            self.entropy_maker_fee_bps
+                .unwrap_or(self.entropy_entry_fee_bps)
+        } else {
+            self.entropy_entry_fee_bps
+        };
         let p_exit = if self.track02_extensions.is_some_and(|e| {
             e.leg1_passive_exit_wait_ms > 0 && e.leg1_early_passive_exit_bp.is_none()
         }) {
-            p_entry
+            self.entropy_maker_fee_bps
+                .unwrap_or(self.entropy_exit_fee_bps)
         } else {
             self.entropy_exit_fee_bps
         };

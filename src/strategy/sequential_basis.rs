@@ -1002,7 +1002,7 @@ impl EntropyLighterConfig {
         );
         ensure!(
             self.track02_extensions.is_none_or(|e| e
-                .valid_passive_entry(self.first_leg == SequentialLeg::Entropy, self.max_hold_ms)),
+                .valid_passive_leg1(self.first_leg == SequentialLeg::Entropy, self.max_hold_ms)),
             "passive Leg 1 requires the primary venue first, a wait within max_hold_ms, and an optional finite edge floor only when active"
         );
         ensure!(
@@ -1817,7 +1817,7 @@ pub struct Leg1Pending {
     pub decision_leg2_px: Decimal,
     pub expected_edge_bps: f64,
     pub dispatched_at_ms: u64,
-    /// `Alo` only for Track 02 time-limited passive entries; `Ioc` otherwise.
+    /// Track 02 uses `Alo` for configured passive entries and exits. Other first legs use `Ioc`.
     pub time_in_force: OmsTimeInForce,
 }
 
@@ -1837,7 +1837,7 @@ pub struct Leg2Pending {
     pub leg1_avg_px: Decimal,
     /// Leg 1 limit, a conservative execution-price bound after venue rounding.
     pub leg1_limit_px: Decimal,
-    /// Leg 1 was a post-only entry charged the primary maker fee.
+    /// Leg 1 was post-only and charged the primary maker fee.
     pub leg1_passive: bool,
     pub leg1_fee_usd: f64,
     pub leg2_target_qty: Decimal,

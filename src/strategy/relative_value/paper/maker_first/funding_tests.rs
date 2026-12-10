@@ -119,7 +119,7 @@ fn net_zero_is_not_a_flat_funding_position() {
 fn outstanding_fill_notice_blocks_boundary_even_when_ledger_is_flat() {
     let cfg = funding_config();
     let mut r = new_replay(&cfg).unwrap();
-    r.notices.push_back((HOUR + 2_000, d("0.1")));
+    r.notices.push_back(FillNotice { due_ms:HOUR + 2_000, signed_base:d("0.1"), entry_episode:None });
     r.funding_timers(HOUR).unwrap();
     assert_eq!(
         r.report.incomplete,

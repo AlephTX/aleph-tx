@@ -95,6 +95,7 @@ pub struct MakerFirstConfig {
     /// False preserves the historical strict-before-cancel matching model.
     #[serde(default)]
     pub conservative_cancel_guard: bool,
+    /// Maximum exchange-to-visible age of a print eligible to consume queue or fill a quote.
     pub trade_delivery_grace_ms: u64,
     pub quote_lifetime_ms: u64,
     pub reprice_ms: u64,
@@ -216,7 +217,8 @@ pub struct MakerFirstConfig {
     pub post_fill_book_refresh: Option<PostFillRefreshMode>,
     /// Optional opt-in latency model (`ConstantLatency` or `IntpOrderLatency`) separating
     /// feed arrival delay, order-entry `req->exch` delay, and ack/response `exch->resp` delay.
-    /// `None` preserves `transport_ms` and `fill_notice_ms` byte-identically.
+    /// Market data becomes visible at the later of its tape receipt and its modeled source-to-feed
+    /// arrival. Without a model the tape receipt, `transport_ms` and `fill_notice_ms` apply.
     #[serde(default)]
     pub order_latency: Option<ReplayOrderLatency>,
     /// Optional Track 01 pure-quant alpha v2 gating (`VolNormalizedSignal`, `SectorResidualFilter`,
@@ -353,7 +355,10 @@ pub struct EntryHedgeEpisode {
     pub opening_maker_leg: usize,
     pub hedge_leg: usize,
     pub hedge_side: HedgeSide,
+    /// Venue timestamp of the first opening fill.
     pub opening_fill_ms: u64,
+    /// First local observation of that fill in this replay.
+    pub opening_fill_receipt_ms: u64,
     pub first_notice_ms: Option<u64>,
     pub first_ioc_submit_ms: Option<u64>,
     pub first_ioc_arrival_ms: Option<u64>,
@@ -419,7 +424,8 @@ struct EntryHedgeDiagState {
 
 #[derive(Clone, Copy)]
 struct OpeningFillDiag {
-    now: u64,
+    source_ms: u64,
+    receipt_ms: u64,
     maker_leg: usize,
     hedge_side: HedgeSide,
     base: Decimal,
@@ -431,7 +437,8 @@ struct OpeningFillDiag {
 impl EntryHedgeDiagState {
     fn on_opening_fill(&mut self, fill: OpeningFillDiag) {
         let OpeningFillDiag {
-            now,
+            source_ms,
+            receipt_ms,
             maker_leg,
             hedge_side,
             base,
@@ -451,7 +458,8 @@ impl EntryHedgeDiagState {
             opening_maker_leg: maker_leg,
             hedge_leg: 1 - maker_leg,
             hedge_side,
-            opening_fill_ms: now,
+            opening_fill_ms: source_ms,
+            opening_fill_receipt_ms: receipt_ms,
             first_notice_ms: None,
             first_ioc_submit_ms: None,
             first_ioc_arrival_ms: None,
@@ -959,6 +967,7 @@ pub struct MakerFirstReport {
     pub quote_cancels: usize,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub opening_cancel_requested: BTreeMap<&'static str, usize>,
+    /// Maker prints excluded because the source is in the future or beyond the delivery bound.
     pub late_trade_prints: usize,
     pub quote_expired_before_activation: usize,
     pub quote_cancelled_before_activation: usize,
@@ -1447,19 +1456,17 @@ impl KalmanBasisState {
     }
 }
 
-struct PendingDelayedBook {
-    deliver_at: u64,
-    books: [Book; 2],
-    reference: Option<Oracle>,
-    equity_session: Option<EquitySession>,
-    leg_oracles: Option<[Oracle; 2]>,
+struct FillNotice {
+    due_ms: u64,
+    signed_base: Decimal,
+    entry_episode: Option<usize>,
 }
+
+mod delivery;
 
 struct Replay<'a> {
     config: &'a MakerFirstConfig,
     order_latency: Option<OrderLatencyModelKind>,
-    pending_books: VecDeque<PendingDelayedBook>,
-    last_book_deliver_ms: u64,
     rules: Rules,
     common_step: Decimal,
     ledger: Ledger,
@@ -1484,7 +1491,7 @@ struct Replay<'a> {
     next_quote_ms: u64,
     next_ioc_ms: u64,
     next_entry_ioc_ms: u64,
-    notices: VecDeque<(u64, Decimal)>,
+    notices: VecDeque<FillNotice>,
     unhedged_since: Option<u64>,
     cost_feedback: CostFeedback,
     basis_risk: BasisRiskState,
@@ -2042,13 +2049,6 @@ impl Replay<'_> {
     }
 
     #[inline]
-    fn feed_delay_ms_at(&self, now: u64) -> u64 {
-        self.order_latency
-            .as_ref()
-            .map_or(0, |m| m.delay_ms(now).feed_ms)
-    }
-
-    #[inline]
     fn maker_arrival_delay_ms_at(&self, now: u64) -> u64 {
         self.entry_delay_ms_at(now)
             .saturating_add(self.config.maker_create_delay_ms)
@@ -2177,7 +2177,16 @@ impl Replay<'_> {
         self.carry_drift.next_stale_at(policy)
     }
 
-    fn advance_timers(&mut self, until: u64, mut min_now: u64) -> Result<()> {
+    fn advance_timers(&mut self, until: u64, min_now: u64) -> Result<()> {
+        self.advance_timers_with_tie(until, min_now, false)
+    }
+
+    fn advance_timers_with_tie(
+        &mut self,
+        until: u64,
+        mut min_now: u64,
+        include_tied_notices: bool,
+    ) -> Result<()> {
         loop {
             let funding_at = self
                 .funding
@@ -2192,7 +2201,20 @@ impl Replay<'_> {
                 .next_carry_drift_stale_at()
                 .map(|at| at.max(min_now))
                 .filter(|at| *at <= until);
-            let next_at = [funding_at, lifecycle_at, carry_stale_at]
+            // The market event supplies any fresh book at an exact tie. Between market
+            // events the response is independently observable and can trigger a hedge.
+            let notice_at = self
+                .notices
+                .front()
+                .map(|notice| notice.due_ms.max(min_now))
+                .filter(|at| {
+                    if include_tied_notices {
+                        *at <= until
+                    } else {
+                        *at < until
+                    }
+                });
+            let next_at = [funding_at, lifecycle_at, carry_stale_at, notice_at]
                 .into_iter()
                 .flatten()
                 .min();
@@ -2396,8 +2418,8 @@ impl Replay<'_> {
     fn set_books(&mut self, books: [Book; 2], now: u64) -> Result<()> {
         for (i, book) in books.iter().enumerate() {
             ensure!(
-                book.timestamp_ms <= now,
-                "maker-first book is from the future"
+                book.available_by(now),
+                "maker-first book is from the future (publication or receipt)"
             );
             self.usable[i] = book.timestamp_ms > 0
                 && book.timestamp_ms >= self.last_source_ms[i]
@@ -2808,8 +2830,18 @@ impl Replay<'_> {
     ) -> Result<()> {
         let i = self.maker();
         self.report.trade_prints += 1;
-        if now.saturating_sub(source) > self.config.trade_delivery_grace_ms {
+        if now
+            .checked_sub(source)
+            .is_none_or(|age| age > self.config.trade_delivery_grace_ms)
+        {
             self.report.late_trade_prints += 1;
+            // A late print cannot safely be assigned to an order whose cancellation tombstone
+            // may already have expired, or used to deplete an active price-level queue.
+            ensure!(
+                self.quote.as_ref().is_none_or(|q| q.queue_depth.is_none()),
+                "queue model requires bounded trade delivery"
+            );
+            return Ok(());
         }
         let midpoint = self.fresh(i, now).map(Book::mid);
         let reference_mids = [
@@ -2819,25 +2851,21 @@ impl Replay<'_> {
         let Some(quote) = self.quote.as_mut() else {
             return Ok(());
         };
-        if let Some(depth) = quote.queue_depth.as_mut() {
-            ensure!(
-                source <= now && now - source <= self.config.trade_delivery_grace_ms,
-                "queue model requires bounded trade delivery"
+        if let Some(depth) = quote.queue_depth.as_mut()
+            && side != quote.side
+            && signed_cost(quote.side, price, quote.price) <= Decimal::ZERO
+        {
+            let volume = contracts * self.config.pair.legs[i].base_per_contract;
+            depth.trade(
+                source,
+                volume,
+                now,
+                self.config.trade_clock_guard_ms,
+                self.config.pair.planner.max_quote_age_ms,
             );
-            if side != quote.side && signed_cost(quote.side, price, quote.price) <= Decimal::ZERO {
-                let volume = contracts * self.config.pair.legs[i].base_per_contract;
-                depth.trade(
-                    source,
-                    volume,
-                    now,
-                    self.config.trade_clock_guard_ms,
-                    self.config.pair.planner.max_quote_age_ms,
-                );
-            }
         }
         let guarded = source.saturating_sub(self.config.trade_clock_guard_ms);
         if quote.activated_ms.is_none_or(|at| at >= guarded)
-            || source > now
             || quote.side == side
             || signed_cost(quote.side, price, quote.price) > Decimal::ZERO
         {
@@ -3002,7 +3030,8 @@ impl Replay<'_> {
                 .map(|level| level.price);
             if let Some(diag) = &mut self.entry_hedge_diag {
                 diag.on_opening_fill(OpeningFillDiag {
-                    now,
+                    source_ms: source,
+                    receipt_ms: now,
                     maker_leg: i,
                     hedge_side,
                     base,
@@ -3012,8 +3041,24 @@ impl Replay<'_> {
                 });
             }
         }
-        let resp_delay_ms = self.resp_delay_ms_at(now);
-        self.notices.push_back((now + resp_delay_ms, signed_base));
+        let due = source
+            .saturating_add(self.resp_delay_ms_at(source))
+            .max(now);
+        let entry_episode = self
+            .entry_hedge_diag
+            .as_ref()
+            .and_then(|diag| diag.active.as_ref())
+            .filter(|_| !closing)
+            .map(|ep| ep.cycle_id);
+        let index = self.notices.partition_point(|notice| notice.due_ms <= due);
+        self.notices.insert(
+            index,
+            FillNotice {
+                due_ms: due,
+                signed_base,
+                entry_episode,
+            },
+        );
         if self.config.post_fill_book_refresh.is_some() {
             self.post_fill_refresh.arm(self.last_source_ms);
         }
@@ -4958,9 +5003,21 @@ impl Replay<'_> {
         true
     }
 
+    #[cfg(test)]
     fn observe_rwa_frame(
         &mut self,
         now: u64,
+        reference: Option<Oracle>,
+        equity_session: Option<EquitySession>,
+        leg_oracles: Option<[Oracle; 2]>,
+    ) -> Option<EquitySession> {
+        self.observe_rwa_frame_with_receipt(now, now, reference, equity_session, leg_oracles)
+    }
+
+    fn observe_rwa_frame_with_receipt(
+        &mut self,
+        now: u64,
+        receipt: u64,
         reference: Option<Oracle>,
         equity_session: Option<EquitySession>,
         leg_oracles: Option<[Oracle; 2]>,
@@ -4973,10 +5030,10 @@ impl Replay<'_> {
             self.saw_rwa_metadata = true;
         }
         if let Some(r) = reference {
-            let _ = self.admit_reference(now, r);
+            let _ = self.admit_reference(receipt, r);
         }
         let received_session = equity_session.is_some();
-        let equity_session = equity_session.filter(|s| self.admit_equity_session(now, *s));
+        let equity_session = equity_session.filter(|s| self.admit_equity_session(receipt, *s));
         if !self.saw_rwa_metadata {
             return self.effective_equity_session(now);
         }
@@ -5445,19 +5502,24 @@ impl Replay<'_> {
         }
         self.poll_ioc(now)?;
         let mut confirmed = false;
-        while self.notices.front().is_some_and(|(at, _)| *at <= now) {
-            self.notices.pop_front();
+        let mut entry_confirmed = false;
+        let current_episode = self
+            .entry_hedge_diag
+            .as_ref()
+            .and_then(|d| d.active.as_ref())
+            .map(|ep| ep.cycle_id);
+        while self.notices.front().is_some_and(|n| n.due_ms <= now) {
+            let notice = self.notices.pop_front().expect("checked fill notice");
             confirmed = true;
+            entry_confirmed |=
+                notice.entry_episode.is_some() && notice.entry_episode == current_episode;
         }
-        if confirmed
+        if entry_confirmed
             && let Some((hedge_leg, hedge_side)) = self
                 .entry_hedge_diag
                 .as_ref()
                 .and_then(|d| d.active.as_ref())
-                .filter(|ep| {
-                    ep.first_notice_ms.is_none()
-                        && now - ep.opening_fill_ms >= self.resp_delay_ms_at(ep.opening_fill_ms)
-                })
+                .filter(|ep| ep.first_notice_ms.is_none())
                 .map(|ep| (ep.hedge_leg, ep.hedge_side))
         {
             let hedge_touch_at_notice = self
@@ -5728,7 +5790,7 @@ impl Replay<'_> {
             // delivery window are complete. Keep the hedge waiting.
             self.cancel(now, "externalize");
         } else {
-            let pending: Decimal = self.notices.iter().map(|(_, quantity)| quantity).sum();
+            let pending: Decimal = self.notices.iter().map(|notice| notice.signed_base).sum();
             let confirmed = self.net() - pending;
             self.submit_ioc(now, 1 - self.maker(), confirmed, false)?;
         }
@@ -5817,6 +5879,7 @@ impl Replay<'_> {
     fn apply_book_frame(
         &mut self,
         now: u64,
+        receipt: u64,
         books: [Book; 2],
         reference: Option<Oracle>,
         equity_session: Option<EquitySession>,
@@ -5828,7 +5891,13 @@ impl Replay<'_> {
         let reference = reference.filter(|oracle| !oracle.is_missing_capture());
         let leg_oracles =
             leg_oracles.filter(|oracles| oracles.iter().any(|oracle| !oracle.is_missing_capture()));
-        let admitted_session = self.observe_rwa_frame(now, reference, equity_session, leg_oracles);
+        let admitted_session = self.observe_rwa_frame_with_receipt(
+            now,
+            receipt,
+            reference,
+            equity_session,
+            leg_oracles,
+        );
         self.observe_kalman_basis(now, reference, admitted_session, leg_oracles);
         if self.quant_alpha_v2.is_some()
             && self.feed_online
@@ -5867,55 +5936,21 @@ impl Replay<'_> {
         Ok(self.classify_persistence_book(now))
     }
 
-    fn deliver_pending_books_until(&mut self, until: u64, prev_event: &mut u64) -> Result<()> {
-        while self
-            .pending_books
-            .front()
-            .is_some_and(|frame| frame.deliver_at <= until)
-        {
-            let frame = self
-                .pending_books
-                .pop_front()
-                .expect("checked delayed book");
-            let at = frame.deliver_at;
-            self.advance_timers(at, *prev_event)?;
-            *prev_event = at;
-            if self.posture.expire(at) {
-                self.report.turnover_posture.controls_expired += 1;
-                self.posture_changed(at);
-            }
-            let evidence = self.apply_book_frame(
-                at,
-                frame.books,
-                frame.reference,
-                frame.equity_session,
-                frame.leg_oracles,
-            )?;
-            self.risk(at);
-            self.advance_quote(at, true);
-            self.advance_with_frame(at, evidence)?;
-            self.risk(at);
-        }
-        Ok(())
-    }
-
     fn run(
         mut self,
         events: impl IntoIterator<Item = Result<MakerFirstEvent>>,
     ) -> Result<MakerFirstReport> {
         let mut previous = self.config.start_ms;
         let mut ended = false;
-        for event in events {
-            let event = event?;
-            let now = event.time();
-            ensure!(
-                !ended && (previous..=self.config.end_ms).contains(&now),
-                "unordered maker-first tape"
-            );
-            let mut prev_event = previous;
+        let mut delivery = delivery::FeedDelivery::starting_at(previous);
+        let mut records = events.into_iter().enumerate();
+        while let Some((now, event)) = delivery.next_visible(
+            &mut records,
+            self.config.end_ms,
+            self.order_latency.as_ref(),
+        )? {
+            self.advance_timers(now, previous)?;
             previous = now;
-            self.deliver_pending_books_until(now, &mut prev_event)?;
-            self.advance_timers(now, prev_event)?;
             if self.posture.expire(now) {
                 self.report.turnover_posture.controls_expired += 1;
                 self.posture_changed(now);
@@ -5924,35 +5959,21 @@ impl Replay<'_> {
             let mut book_evidence = BookEvidence::None;
             match event {
                 MakerFirstEvent::Book {
+                    at_ms: receipt,
                     books,
                     reference,
                     equity_session,
                     leg_oracles,
-                    ..
                 } => {
-                    let feed_delay = self.feed_delay_ms_at(now);
-                    if feed_delay == 0 && self.pending_books.is_empty() {
-                        book_evidence = self.apply_book_frame(
-                            now,
-                            books,
-                            reference,
-                            equity_session,
-                            leg_oracles,
-                        )?;
-                        book_frame = true;
-                    } else {
-                        let deliver_at = now
-                            .saturating_add(feed_delay)
-                            .max(self.last_book_deliver_ms);
-                        self.last_book_deliver_ms = deliver_at;
-                        self.pending_books.push_back(PendingDelayedBook {
-                            deliver_at,
-                            books,
-                            reference,
-                            equity_session,
-                            leg_oracles,
-                        });
-                    }
+                    book_evidence = self.apply_book_frame(
+                        now,
+                        receipt,
+                        books,
+                        reference,
+                        equity_session,
+                        leg_oracles,
+                    )?;
+                    book_frame = true;
                 }
                 MakerFirstEvent::Trade {
                     source_ms,
@@ -6110,6 +6131,7 @@ impl Replay<'_> {
                         now == self.config.end_ms,
                         "incorrect maker-first tape cutoff"
                     );
+                    self.advance_timers_with_tie(now, now, true)?;
                     if let Some(policy) = self.config.entry_markout_gate {
                         self.entry_markout.advance(now, None, policy);
                     }
@@ -6346,8 +6368,6 @@ fn new_replay(config: &MakerFirstConfig) -> Result<Replay<'_>> {
     Ok(Replay {
         config,
         order_latency,
-        pending_books: VecDeque::new(),
-        last_book_deliver_ms: 0,
         rules: Rules::new(&config.pair)?,
         common_step: common_quantity_step(a.base_step(), b.base_step())?,
         ledger: Ledger::default(),
@@ -6435,6 +6455,10 @@ mod tests {
 
     mod entry_guards_tests {
         include!("maker_first/entry_guards_tests.rs");
+    }
+
+    mod delivery_tests {
+        include!("maker_first/delivery_tests.rs");
     }
 
     mod placeholder_frame_tests {
@@ -9530,11 +9554,13 @@ mod tests {
             price: d("1000.3"),
             contracts: d("0.20"),
         });
-        for dt in [900, 1_100, 1_400, 23_500] {
+        // Flush the quote cancelled by the drain book, including its late-print window,
+        // before closing the feed. A feed gap during that window is genuinely incomplete.
+        for dt in [900, 1_100, 1_400, 23_500, 24_000] {
             events.push(mk_book(start + dt));
         }
         events.push(MakerFirstEvent::TradeFeed {
-            at_ms: start + 23_600,
+            at_ms: start + 24_001,
             leg: 1,
             online: false,
         });

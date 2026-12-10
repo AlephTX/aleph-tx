@@ -175,7 +175,7 @@ impl FundingTimelineTracker {
             seen_authoritative_hedge_ms: BTreeSet::new(),
             unverified_slot_estimates: BTreeMap::new(),
             passive_funding: ext
-                .filter(|e| e.leg1_passive_wait_ms > 0)
+                .filter(|e| e.passive_leg1_enabled())
                 .map(|_| Default::default()),
             pos_timeline: vec![(0, false, Decimal::ZERO, Decimal::ZERO)],
             episode_cash_by_slot: None,
