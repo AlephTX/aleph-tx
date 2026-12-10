@@ -597,7 +597,7 @@ async fn hl_rest_fallback_unwraps_submission_error_before_rate_limit_check() {
                 );
                 assert_eq!(
                     crate::order_budget::looks_like_rate_limit_error(&formatted),
-                    expect_tag || idx == 2, // step 2 intentionally has substring 110429 in body
+                    expect_tag,
                     "step {idx}: got {formatted}"
                 );
             }

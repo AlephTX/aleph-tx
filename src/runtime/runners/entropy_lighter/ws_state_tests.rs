@@ -637,6 +637,11 @@ async fn shutdown_ws_helpers_handle_open_orders_cancel_and_history_under_waf_lat
         .await
         .unwrap();
 
+    assert!(
+        bundle
+            .wait_for_lighter_ws_ready(Duration::from_secs(2), &SystemClock)
+            .await
+    );
     assert!(!bundle.drain_and_gate_entry(1_005).await);
     bundle.waf_breaker.trip("405 test", 1_006);
 
@@ -729,3 +734,5 @@ async fn resolve_lighter_market_detail_uses_static_precision_with_zero_http_unde
     assert_eq!(detail.price_decimals, 2);
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 }
+
+mod markout;

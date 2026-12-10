@@ -690,15 +690,14 @@ fn is_definite_refusal(status: u16) -> bool {
 
 /// Parse the leading 3-digit HTTP status of an error string such as `"429 Too Many Requests"`.
 pub(crate) fn leading_http_status(message: &str) -> Option<u16> {
-    let bytes = message.trim_start().as_bytes();
-    let digits = bytes.get(..3)?;
-    if !digits.iter().all(u8::is_ascii_digit) || bytes.get(3).is_some_and(u8::is_ascii_digit) {
+    let token = message
+        .trim_start()
+        .split(|c: char| c.is_ascii_whitespace() || c == ':')
+        .next()?;
+    if token.len() != 3 || !token.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let status = u16::from(digits[0] - b'0') * 100
-        + u16::from(digits[1] - b'0') * 10
-        + u16::from(digits[2] - b'0');
-    (100..600).contains(&status).then_some(status)
+    token.parse().ok().filter(|s| (100..600).contains(s))
 }
 
 fn rate_limited(message: String) -> PostOutcome {
@@ -1489,6 +1488,7 @@ mod tests {
             "Order has invalid price. px=429.5",
             "asset=110429 rate limit",
             "4290 Unknown",
+            "429.5 outside price band",
             "Order rejected: too many requests are pending",
         ] {
             assert!(!is_rate_limit_message(text), "{text}");

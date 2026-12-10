@@ -1,0 +1,444 @@
+use super::budget::{
+    HlSubmitOutcomeAdapter, SubmitBudgetUpdate, is_arcus_rate_limit, is_hl_rate_limit,
+    update_multi_bucket_submit_budget,
+};
+use super::live_exec::{
+    DispatchLoopStep, ShutdownSignalProbe, XyzTypestateOrder, admit_or_shutdown,
+    reserve_and_journal_xyz_intent,
+};
+use super::live_exec_pair::{PairFinishParams, PairOrderMeta, finish_pair_is_and_halt};
+use super::live_reconcile::{LiveMutableState, LiveStaticCtx, record_gateway_latency};
+use super::venues::{BudgetVenue, Valuation};
+use crate::exchanges::arcus::{LimitOrder, Side as ArcusSide, TimeInForce as ArcusTif};
+use crate::exchanges::hyperliquid::{OrderAction, OrderWire, PerpOrder, TimeInForce as HlTif};
+use crate::order_budget::LinkedLimitWeightPair;
+use crate::runtime::live_dispatch::dispatch_journaled_with_transport_async;
+use crate::strategy::arcus_xyz_basis::{
+    ArcusLegIntent, ArcusSubmitOutcome, BasisJournalEvent, HlLegIntent, HlSubmitOutcome,
+    ImplementationShortfallInput, ImplementationShortfallRecord, VerifiedLegTerminal,
+    classify_arcus_submit, classify_hl_submit, quantize_arcus_limit_price,
+};
+use crate::strategy::oneleg::BasisVenue;
+use aleph_domain::{Clock, LatencyTrace, MonotonicNs, VenueId, VenueMarketId};
+use aleph_exec::{DispatchedOrder, ExecutionIntentKind};
+use anyhow::Result;
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use serde_json::json;
+use std::future::Future;
+
+pub(super) fn apply_signed_delta(prev: Decimal, is_buy: bool, filled: Decimal) -> Decimal {
+    if is_buy { prev + filled } else { prev - filled }
+}
+
+pub(super) fn resolve_unwind_from_proof(
+    attempted: bool,
+    proof: Option<&VerifiedLegTerminal>,
+    fallback_px: Option<Decimal>,
+) -> (Decimal, Option<Decimal>) {
+    if !attempted {
+        return (Decimal::ZERO, None);
+    }
+    let qty = proof.map_or(Decimal::ZERO, |p| p.filled_qty);
+    let px = (qty > Decimal::ZERO)
+        .then(|| proof.and_then(|p| p.avg_price).or(fallback_px))
+        .flatten();
+    (qty, px)
+}
+
+pub(super) fn log_seq_abort_flatten(
+    intent_id: &str,
+    reason: &str,
+    flat_qty: Decimal,
+    flat_submit: &impl std::fmt::Debug,
+) {
+    eprintln!(
+        "{}",
+        json!({
+            "mode": "canary_warn",
+            "event": "sequential_leg1_abort_flatten",
+            "intent_id": intent_id,
+            "reason": reason,
+            "flat_qty": flat_qty.to_string(),
+            "flat_submit": format!("{flat_submit:?}"),
+        })
+    );
+}
+
+pub(super) fn build_seq_typestate_order(
+    ctx: &LiveStaticCtx<'_>,
+    state: &LiveMutableState,
+    m: &PairOrderMeta,
+    leg1_is_arcus: bool,
+    limit_price: Decimal,
+    sent_at_ms: u64,
+) -> XyzTypestateOrder {
+    let (
+        client_id,
+        venue_id,
+        market_id,
+        is_buy,
+        tick_size,
+        lot_size,
+        touch,
+        arcus_client_id,
+        hl_cloid,
+    ) = if leg1_is_arcus {
+        (
+            m.arc_cid.clone(),
+            VenueId::ARCUS,
+            VenueMarketId(u32::from(ctx.handles.arc_market.market_id)),
+            m.direction_arcus_buy,
+            ctx.handles.arc_market.tick_size,
+            ctx.handles.arc_market.step_size,
+            m.arc_touch,
+            Some(m.arc_cid.clone()),
+            None,
+        )
+    } else {
+        (
+            m.hl_cloid.clone(),
+            VenueId::HYPERLIQUID,
+            VenueMarketId(ctx.handles.hl_market.asset_id),
+            !m.direction_arcus_buy,
+            Decimal::new(1, 6),
+            Decimal::new(1, ctx.handles.hl_market.asset.sz_decimals),
+            m.hl_touch,
+            None,
+            Some(m.hl_cloid.clone()),
+        )
+    };
+    let max_pos = state
+        .engine
+        .inv_arc()
+        .abs()
+        .max(state.engine.inv_xyz().abs());
+    let ref_px = limit_price.max(touch).to_f64().unwrap_or(0.0);
+    XyzTypestateOrder {
+        client_id,
+        venue_id,
+        market_id,
+        is_buy,
+        reduce_only: m.reduce_only,
+        limit_price,
+        qty: m.q,
+        tick_size,
+        lot_size,
+        intent_kind: if m.reduce_only {
+            ExecutionIntentKind::ReduceOnlyExit
+        } else {
+            ExecutionIntentKind::RiskIncreasingEntry
+        },
+        projected_exposure_usd: ((max_pos + m.q).to_f64().unwrap_or(0.0) * ref_px)
+            .min(state.dynamic_max_notional_usd.max(0.0)),
+        open_event: BasisJournalEvent::IntentOpen {
+            intent_id: m.intent_id.clone(),
+            kind: m.kind.into(),
+            arcus_client_id,
+            hl_cloid,
+            qty: m.q,
+            journal_ms: sent_at_ms,
+        },
+        sent_at_ms,
+    }
+}
+
+pub(super) struct SeqFollowupSpec {
+    pub(super) is_buy: bool,
+    pub(super) qty: Decimal,
+    pub(super) raw_px: Decimal,
+    pub(super) reduce_only: bool,
+    pub(super) prev_inv: Decimal,
+    pub(super) client_id: String,
+    pub(super) budget_source: &'static str,
+}
+
+pub(super) async fn submit_arcus_ioc_followup(
+    ctx: &LiveStaticCtx<'_>,
+    state: &mut LiveMutableState,
+    spec: SeqFollowupSpec,
+) -> Result<(ArcusLegIntent, ArcusSubmitOutcome, bool, Decimal)> {
+    let px = quantize_arcus_limit_price(spec.raw_px, &ctx.handles.arc_market, spec.is_buy)?;
+    let side = if spec.is_buy {
+        ArcusSide::Buy
+    } else {
+        ArcusSide::Sell
+    };
+    let decision_mono = ctx.clock.now_monotonic_ns();
+    let prepared = ctx.handles.arc_trading.prepare_limit(
+        &ctx.handles.arc_market,
+        LimitOrder {
+            side,
+            quantity: spec.qty,
+            price: px,
+            time_in_force: ArcusTif::Ioc,
+            reduce_only: spec.reduce_only,
+            client_id: &spec.client_id,
+        },
+    )?;
+    let signed_mono = ctx.clock.now_monotonic_ns();
+    let sent_ms = ctx.clock.now_unix_ms();
+    let intent = ArcusLegIntent {
+        market_id: ctx.handles.arc_market.market_id,
+        client_id: spec.client_id.clone(),
+        side,
+        qty: spec.qty,
+        limit_price: px,
+        sent_at_us: sent_ms.saturating_mul(1_000),
+        prev_inv_arc: spec.prev_inv,
+    };
+    state
+        .order_budget
+        .record_linked_dispatch(sent_ms, &[LinkedLimitWeightPair::unit("arcus")]);
+    let res = ctx.handles.arc_trading.submit_limit(prepared).await;
+    record_gateway_latency(
+        ctx,
+        decision_mono,
+        signed_mono,
+        ctx.clock.now_monotonic_ns(),
+    );
+    let submit = classify_arcus_submit(&res, &spec.client_id);
+    let rate_limited = is_arcus_rate_limit(&res, &submit);
+    let halted = update_multi_bucket_submit_budget(
+        SubmitBudgetUpdate {
+            venue: BudgetVenue::Arcus,
+            source: spec.budget_source,
+            now_ms: if rate_limited {
+                ctx.clock.now_unix_ms()
+            } else {
+                sent_ms
+            },
+            submit_ok: res.is_ok(),
+            rate_limited,
+            order_rate_limited_flag: &mut state.arcus_order_rate_limited,
+        },
+        &mut state.order_budget,
+    );
+    Ok((intent, submit, halted, px))
+}
+
+pub(super) async fn submit_hl_ioc_followup(
+    ctx: &LiveStaticCtx<'_>,
+    state: &mut LiveMutableState,
+    spec: SeqFollowupSpec,
+) -> Result<(HlLegIntent, HlSubmitOutcome, bool, Decimal)> {
+    let hl_order = ctx.handles.hl_market.asset.normalize_order(PerpOrder {
+        is_buy: spec.is_buy,
+        limit_price: spec.raw_px,
+        size: spec.qty,
+        reduce_only: spec.reduce_only,
+        time_in_force: HlTif::Ioc,
+        client_order_id: Some(spec.client_id.clone()),
+    })?;
+    let wire = OrderWire::new(
+        ctx.handles.hl_market.asset_id,
+        &ctx.handles.hl_market.asset,
+        &hl_order,
+    )?;
+    let hl_action = OrderAction::new(vec![wire])?;
+    let decision_mono = ctx.clock.now_monotonic_ns();
+    let prepared = ctx
+        .handles
+        .hl_trading
+        .prepare_orders(&hl_action, None)
+        .await?;
+    let signed_mono = ctx.clock.now_monotonic_ns();
+    let sent_ms = ctx.clock.now_unix_ms();
+    let intent = HlLegIntent {
+        cloid: spec.client_id,
+        coin: ctx.cfg.hl_coin.clone(),
+        is_buy: spec.is_buy,
+        qty: spec.qty,
+        limit_price: hl_order.limit_price,
+        sent_at_ms: sent_ms,
+        prev_inv_xyz: spec.prev_inv,
+    };
+    state
+        .order_budget
+        .record_linked_dispatch(sent_ms, &[LinkedLimitWeightPair::unit("hl")]);
+    let res = prepared.send().await;
+    record_gateway_latency(
+        ctx,
+        decision_mono,
+        signed_mono,
+        ctx.clock.now_monotonic_ns(),
+    );
+    let submit = classify_hl_submit(&res, spec.qty);
+    let rate_limited = is_hl_rate_limit(&res, &HlSubmitOutcomeAdapter(&submit));
+    let halted = update_multi_bucket_submit_budget(
+        SubmitBudgetUpdate {
+            venue: BudgetVenue::Hl,
+            source: spec.budget_source,
+            now_ms: if rate_limited {
+                ctx.clock.now_unix_ms()
+            } else {
+                sent_ms
+            },
+            submit_ok: res.is_ok(),
+            rate_limited,
+            order_rate_limited_flag: &mut state.hl_order_rate_limited,
+        },
+        &mut state.order_budget,
+    );
+    Ok((intent, submit, halted, hl_order.limit_price))
+}
+
+pub(super) struct SeqFinishArgs<'a> {
+    pub(super) m: &'a PairOrderMeta,
+    pub(super) v: &'a Valuation,
+    pub(super) leg1_is_arcus: bool,
+    pub(super) l1_filled: Decimal,
+    pub(super) l1_fill_px: Decimal,
+    pub(super) l2_q: Decimal,
+    pub(super) l2_px: Option<Decimal>,
+    pub(super) unwind_qty: Decimal,
+    pub(super) unwind_px: Option<Decimal>,
+    pub(super) sent_at_ms: u64,
+    pub(super) arc_halted: bool,
+    pub(super) hl_halted: bool,
+    pub(super) record_markout: bool,
+    pub(super) record_budget_halt_in_gate: bool,
+}
+
+pub(super) async fn finish_sequential_is(
+    ctx: &LiveStaticCtx<'_>,
+    state: &mut LiveMutableState,
+    a: SeqFinishArgs<'_>,
+) -> Result<DispatchLoopStep> {
+    let (l1_venue, l2_venue, l1_is_buy, l1_touch, l2_touch, l1_fee, l2_fee) = if a.leg1_is_arcus {
+        (
+            BasisVenue::Arcus,
+            BasisVenue::Hyperliquid,
+            a.m.direction_arcus_buy,
+            a.m.arc_touch,
+            a.m.hl_touch,
+            a.m.arcus_fee_rate,
+            a.m.hl_fee_rate,
+        )
+    } else {
+        (
+            BasisVenue::Hyperliquid,
+            BasisVenue::Arcus,
+            !a.m.direction_arcus_buy,
+            a.m.hl_touch,
+            a.m.arc_touch,
+            a.m.hl_fee_rate,
+            a.m.arcus_fee_rate,
+        )
+    };
+    let is_rec = ImplementationShortfallRecord::compute(&ImplementationShortfallInput {
+        intent_id: a.m.intent_id.clone(),
+        execution_mode: ctx.cfg.execution_mode,
+        direction_arcus_buy: a.m.direction_arcus_buy,
+        leg1_venue: l1_venue,
+        leg2_venue: l2_venue,
+        leg1_is_buy: l1_is_buy,
+        target_qty: a.m.q,
+        leg1_signal_px: l1_touch,
+        leg2_signal_px: l2_touch,
+        leg1_arrival_px: l1_touch,
+        leg2_arrival_px: l2_touch,
+        leg1_filled_qty: a.l1_filled,
+        leg1_fill_px: Some(a.l1_fill_px),
+        leg2_filled_qty: a.l2_q,
+        leg2_fill_px: a.l2_px,
+        orphan_unwind_qty: a.unwind_qty,
+        orphan_unwind_px: a.unwind_px,
+        leg1_fee_rate: l1_fee,
+        leg2_fee_rate: l2_fee,
+        orphan_unwind_fee_rate: l1_fee,
+        funding_net_usd: 0.0,
+        signal_ts_ms: a.m.eval_now_ms,
+        arrival_ts_ms: a.sent_at_ms,
+        recorded_ms: ctx.clock.now_unix_ms(),
+    });
+    finish_pair_is_and_halt(
+        ctx,
+        state,
+        &PairFinishParams {
+            arc_snap: &a.v.arc,
+            is_rec,
+            l1_q: a.l1_filled,
+            l1_px: Some(a.l1_fill_px),
+            l2_px: a.l2_px,
+            leg1_is_buy: l1_is_buy,
+            sent_at_ms: a.sent_at_ms,
+            lease_ok: a.m.lease_ok,
+            arc_halted: a.arc_halted,
+            hl_halted: a.hl_halted,
+            record_markout: a.record_markout,
+            record_budget_halt_in_gate: a.record_budget_halt_in_gate,
+        },
+    )
+    .await
+}
+
+pub(super) struct SeqLeg1Meta {
+    pub(super) order: XyzTypestateOrder,
+    pub(super) venue_key: &'static str,
+    pub(super) decision_mono: MonotonicNs,
+    pub(super) signed_mono: MonotonicNs,
+}
+
+pub(super) enum SeqLeg1Dispatch<T> {
+    Stop(DispatchLoopStep),
+    Sent {
+        dispatched: DispatchedOrder,
+        res: T,
+        exec_started_ns: u64,
+        leg1_ms: f64,
+    },
+}
+
+pub(super) async fn dispatch_seq_leg1<T, Fut>(
+    ctx: &LiveStaticCtx<'_>,
+    state: &mut LiveMutableState,
+    v: &Valuation,
+    m: &PairOrderMeta,
+    probe: &ShutdownSignalProbe<'_>,
+    meta: SeqLeg1Meta,
+    send_op: impl FnOnce() -> Fut,
+) -> Result<SeqLeg1Dispatch<T>>
+where
+    Fut: Future<Output = T>,
+{
+    let sent_at_ms = meta.order.sent_at_ms;
+    let journaled = reserve_and_journal_xyz_intent(ctx, state, meta.order)?;
+    if let Some(step) = admit_or_shutdown(ctx, state, v, &m.intent_id, m.reduce_only, probe).await?
+    {
+        let _ = journaled.rollback("admit_or_shutdown");
+        return Ok(SeqLeg1Dispatch::Stop(step));
+    }
+    state
+        .order_budget
+        .record_linked_dispatch(sent_at_ms, &[LinkedLimitWeightPair::unit(meta.venue_key)]);
+    let exec_started_ns = ctx.clock.now_monotonic_ns().0;
+    let mut trace = LatencyTrace::new();
+    trace.set_strategy_decision(meta.decision_mono);
+    trace.set_risk_admitted(meta.decision_mono);
+    trace.set_signed(meta.signed_mono);
+    let (dispatched, res) = match dispatch_journaled_with_transport_async(
+        journaled,
+        Some(ctx.gateway),
+        &mut trace,
+        ctx.clock,
+        async { Ok::<_, std::convert::Infallible>(send_op().await) },
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err((_cancelled, never)) => match never {},
+    };
+    let leg1_ms = ctx
+        .clock
+        .now_monotonic_ns()
+        .0
+        .saturating_sub(exec_started_ns) as f64
+        / 1_000_000.0;
+    Ok(SeqLeg1Dispatch::Sent {
+        dispatched,
+        res,
+        exec_started_ns,
+        leg1_ms,
+    })
+}

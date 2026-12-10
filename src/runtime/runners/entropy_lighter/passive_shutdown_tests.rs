@@ -740,3 +740,56 @@ async fn foreign_lighter_open_order_is_untouched_and_missing_owned_proof_blocks_
         Some(ExecutionJournalRecord::ShutdownUnverified { .. })
     ));
 }
+
+#[tokio::test]
+async fn w6_1_ws_unready_rest_fallback_cancels_resting_passive_order() {
+    use super::ws_state::EntropyLighterWsBundle;
+    use crate::exchanges::lighter::ws_session::LighterWsSession;
+    use tokio::sync::{Mutex as AsyncMutex, mpsc};
+
+    let (lt_url, cancel_hits, lt_srv) = spawn_lighter_passive_mock(
+        555,
+        888,
+        "canceled",
+        "0",
+        "0",
+        "0",
+        50_000,
+        200,
+        r#"{"code":200,"tx_hash":"0xcancel"}"#,
+    )
+    .await;
+    let mut lt = LighterTrading::mock_multi_lane_test_client(&lt_url, 1, 7, None, None);
+    lt.test_auth_token = Some("fixture-read-auth");
+
+    let ((_exec_tx, exec_rx), (_priv_tx, priv_rx)) = (mpsc::channel(1), mpsc::channel(8));
+    let mut bundle = EntropyLighterWsBundle::disabled();
+    let session = LighterWsSession::from_parts(
+        LighterDomain::CoreMainnet,
+        1,
+        0,
+        None,
+        priv_rx,
+        None,
+        exec_rx,
+        Arc::clone(&bundle.waf_breaker),
+    );
+    bundle.lighter_ws = Some(Arc::new(AsyncMutex::new(session)));
+
+    let conf = bundle
+        .reconcile_lighter_order_ws_or_rest(
+            &lt,
+            "c555",
+            555,
+            true,
+            Decimal::ZERO,
+            Decimal::ONE,
+            Some(Duration::from_millis(5)),
+            &SystemClock,
+        )
+        .await
+        .expect("unready WS REST fallback must cancel resting passive order");
+    lt_srv.abort();
+    assert!(cancel_hits.load(Ordering::Acquire) >= 1);
+    assert!(conf.filled_qty.is_zero());
+}

@@ -784,7 +784,11 @@ impl OrderTracker {
         count
     }
 
-    /// Reconcile active orders with exchange actual open orders
+    /// Reconcile active orders against an exchange open-order snapshot.
+    ///
+    /// Returns the number of cleared entries (`Ok(0)` here because open-order snapshots never
+    /// unilaterally release tracked exposure); sets `require_reconciliation()` whenever
+    /// `unresolved_count > 0` so downstream cleanup verifies terminal status authoritatively.
     pub async fn reconcile_with_exchange(&self, exchange: &dyn Exchange) -> anyhow::Result<usize> {
         let request_started = Instant::now();
         let open_orders = match exchange.get_active_orders().await {

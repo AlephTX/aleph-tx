@@ -4,16 +4,16 @@
 
 use super::private_ws::{
     LighterAuthProvider, LighterPrivateWs, LighterPrivateWsConfig, LighterPrivateWsEvent,
-    LighterRestFallbackHint, LighterWatermarkTracker, LighterWsFill, LighterWsOrder,
-    LighterWsPosition,
+    LighterRestFallbackHint, LighterWatermarkTracker, LighterWsOrder, LighterWsPosition,
 };
 use super::trading::{OrderDetail, PositionEvidence, recovery::HistoricalOrder};
 use super::ws_codec::{LighterWsCodec, LighterWsOp, resolve_lighter_ws_url};
-use crate::exchanges::lighter::trading::LighterDomain;
-use crate::transport::{
-    RejectEffect,
-    ws_exec::{PostOutcome, WsExecEvent, WsExecutionConfig, WsExecutionTransport},
+use super::ws_session_helpers::{
+    SeenFill, classify_post_outcome, is_terminal_ws_status, ws_order_to_detail,
+    ws_order_to_historical,
 };
+use crate::exchanges::lighter::trading::LighterDomain;
+use crate::transport::ws_exec::{WsExecEvent, WsExecutionConfig, WsExecutionTransport};
 use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -24,115 +24,13 @@ use tokio::sync::mpsc;
 
 const MAX_SEEN_TRADE_IDS: usize = 8_192;
 const MAX_CACHED_COI_ORDERS: usize = 8_192;
+const MAX_LATE_OUTCOMES: usize = 256;
 const DEFAULT_WS_SUBMIT_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub use super::rest_guard::{LighterMarketPrecision, RestWafCircuitBreaker, WafBreakerTrip};
-
-/// Per-API-key-lane monotonic nonce state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LaneNonceState {
-    Ready,
-    Reconciling { ambiguous_nonce: i64, since_ms: u64 },
-}
-
-/// Result of submitting a single transaction via [`LighterWsSession::submit_single_tx`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LighterWsTxOutcome {
-    Confirmed {
-        tx_hash_or_id: Option<String>,
-    },
-    DefinitiveRejectedUnconsumed {
-        message: String,
-    },
-    RateLimited {
-        retry_after_ms: u64,
-        message: String,
-    },
-    Ambiguous {
-        reason: String,
-    },
-}
-
-/// Summary returned by [`LighterWsSession::drain_events`].
-#[derive(Debug, Clone, Default)]
-pub struct LighterWsDrainSummary {
-    pub events_processed: usize,
-    pub new_fills: Vec<LighterWsFill>,
-    pub stream_lost_events: usize,
-    pub connected_events: usize,
-    pub unmatched_protocol_errors: usize,
-    pub entry_blocked: bool,
-}
-
-fn is_terminal_ws_status(status: &str) -> bool {
-    matches!(status, "filled" | "canceled" | "rejected" | "expired")
-        || status.starts_with("canceled-")
-}
-
-fn ws_order_to_detail(o: &LighterWsOrder, fallback_acct: i64) -> OrderDetail {
-    let filled_base = o
-        .filled_base_amount
-        .unwrap_or_else(|| (o.initial_base_amount - o.remaining_base_amount).max(Decimal::ZERO));
-    let filled_quote = o.filled_quote_amount.unwrap_or(Decimal::ZERO);
-    let side = o
-        .side
-        .clone()
-        .unwrap_or_else(|| if o.is_ask { "sell" } else { "buy" }.to_owned());
-    OrderDetail {
-        order_index: o.order_index,
-        client_order_index: o.client_order_index,
-        order_id: if o.order_id.is_empty() {
-            o.order_index.to_string()
-        } else {
-            o.order_id.clone()
-        },
-        market_index: o.market_index,
-        owner_account_index: o.owner_account_index.unwrap_or(fallback_acct),
-        initial_base_amount: o.initial_base_amount.normalize().to_string(),
-        price: o.price.normalize().to_string(),
-        nonce: o.nonce.unwrap_or(0),
-        remaining_base_amount: o.remaining_base_amount.normalize().to_string(),
-        is_ask: o.is_ask,
-        base_size: 0,
-        base_price: 0,
-        filled_base_amount: filled_base.normalize().to_string(),
-        filled_quote_amount: filled_quote.normalize().to_string(),
-        side,
-        order_type: o.order_type.clone().unwrap_or_else(|| "limit".to_owned()),
-        time_in_force: o
-            .time_in_force
-            .clone()
-            .unwrap_or_else(|| "good-till-time".to_owned()),
-        reduce_only: o.reduce_only.unwrap_or(false),
-        trigger_price: "0".to_owned(),
-        order_expiry: 0,
-        status: o.status.clone(),
-        trigger_status: "na".to_owned(),
-        block_height: 0,
-        timestamp: i64::try_from(o.timestamp.unwrap_or(0)).unwrap_or(0),
-        created_at: i64::try_from(o.created_at.unwrap_or(0)).unwrap_or(0),
-        updated_at: i64::try_from(o.updated_at.unwrap_or(0)).unwrap_or(0),
-    }
-}
-
-fn ws_order_to_historical(
-    o: &LighterWsOrder,
-    fallback_acct: i64,
-    frame_tx_time: Option<u64>,
-) -> HistoricalOrder {
-    let filled = o
-        .filled_base_amount
-        .unwrap_or_else(|| (o.initial_base_amount - o.remaining_base_amount).max(Decimal::ZERO));
-    HistoricalOrder {
-        client_order_index: o.client_order_index,
-        market_index: o.market_index,
-        owner_account_index: o.owner_account_index.unwrap_or(fallback_acct),
-        status: o.status.clone(),
-        filled_base_amount: filled,
-        filled_quote_amount: o.filled_quote_amount,
-        transaction_time: o.transaction_time.or(frame_tx_time).unwrap_or(0),
-    }
-}
+pub use super::ws_session_helpers::{
+    LaneNonceState, LighterWsDrainSummary, LighterWsLateOutcome, LighterWsTxOutcome,
+};
 
 /// Unified authenticated private WS + WS order execution session for Lighter Core and RH.
 pub struct LighterWsSession {
@@ -148,6 +46,7 @@ pub struct LighterWsSession {
     lane_states: BTreeMap<i64, LaneNonceState>,
     connection_epoch: u64,
     connected: bool,
+    exec_stream_healthy: bool,
     orders_snapshot_received: bool,
     positions_snapshot_received: bool,
     entry_blocked: bool,
@@ -155,10 +54,14 @@ pub struct LighterWsSession {
     orders_by_coi: BTreeMap<i64, (LighterWsOrder, Option<u64>)>,
     orders_by_coi_order: VecDeque<i64>,
     seen_trade_ids: HashSet<i64>,
-    seen_trade_order: VecDeque<i64>,
+    seen_trade_order: VecDeque<SeenFill>,
+    last_signed_order: Option<(String, i64)>,
     position: Option<PositionEvidence>,
     last_fallback_hint: Option<LighterRestFallbackHint>,
+    pending_late_outcomes: VecDeque<LighterWsLateOutcome>,
+    recent_late_outcomes: VecDeque<LighterWsLateOutcome>,
     ws_submit_timeout: Duration,
+    next_request_seq: u64,
 }
 
 impl LighterWsSession {
@@ -216,6 +119,7 @@ impl LighterWsSession {
             lane_states: BTreeMap::new(),
             connection_epoch: 0,
             connected: false,
+            exec_stream_healthy: false,
             orders_snapshot_received: false,
             positions_snapshot_received: false,
             entry_blocked: true,
@@ -224,9 +128,13 @@ impl LighterWsSession {
             orders_by_coi_order: VecDeque::with_capacity(MAX_CACHED_COI_ORDERS),
             seen_trade_ids: HashSet::new(),
             seen_trade_order: VecDeque::with_capacity(MAX_SEEN_TRADE_IDS),
+            last_signed_order: None,
             position: None,
             last_fallback_hint: None,
+            pending_late_outcomes: VecDeque::new(),
+            recent_late_outcomes: VecDeque::new(),
             ws_submit_timeout: DEFAULT_WS_SUBMIT_TIMEOUT,
+            next_request_seq: 1,
         }
     }
 
@@ -250,8 +158,21 @@ impl LighterWsSession {
         self.exec_ws.is_some()
     }
 
+    pub fn exec_stream_healthy(&self) -> bool {
+        self.exec_stream_healthy
+    }
+
+    pub fn can_submit_via_ws(&self) -> bool {
+        self.exec_ws.is_some() && self.exec_stream_healthy
+    }
+
+    pub fn recent_late_outcomes(&self) -> &VecDeque<LighterWsLateOutcome> {
+        &self.recent_late_outcomes
+    }
+
     pub fn is_ws_ready(&self) -> bool {
         self.connected
+            && (self.exec_ws.is_none() || self.exec_stream_healthy)
             && self.orders_snapshot_received
             && self.positions_snapshot_received
             && !self.any_lane_reconciling()
@@ -319,6 +240,31 @@ impl LighterWsSession {
         self.position
     }
 
+    pub(crate) fn remember_signed_order(&mut self, hash: String, coi: i64) {
+        self.last_signed_order = Some((hash, coi));
+    }
+
+    /// This sequential runner resolves only its current signed order. Missing ownership
+    /// or a missing per-trade timestamp leaves the local completion clock as fallback.
+    pub(crate) fn last_fill_time_for_signed_order(&self, tx_hash: &str) -> Option<u64> {
+        let (hash, coi) = self.last_signed_order.as_ref()?;
+        if hash != tx_hash {
+            return None;
+        }
+        self.seen_trade_order
+            .iter()
+            .filter_map(|fill| {
+                let (order, time) = fill.order_timestamp?;
+                (order == *coi).then_some(time)
+            })
+            .max()
+    }
+
+    pub fn fill_transaction_time(&self) -> Option<u64> {
+        self.watermarks
+            .fill_transaction_time(self.account_index, self.market_id)
+    }
+
     pub fn high_water_nonce(&self, api_key_index: i64) -> Option<i64> {
         self.watermarks.high_water_nonce(api_key_index)
     }
@@ -362,14 +308,30 @@ impl LighterWsSession {
     /// Drain all currently queued private WS & exec WS events without blocking.
     pub fn drain_events(&mut self, _now_ms: u64) -> LighterWsDrainSummary {
         let mut summary = LighterWsDrainSummary::default();
+        summary
+            .late_post_outcomes
+            .extend(self.pending_late_outcomes.drain(..));
 
         while let Ok(ev) = self.private_rx.try_recv() {
             summary.events_processed += 1;
             self.apply_private_event(ev, &mut summary);
         }
-        while let Ok(ev) = self.exec_rx.try_recv() {
-            summary.events_processed += 1;
-            self.apply_exec_event(ev, &mut summary);
+        loop {
+            match self.exec_rx.try_recv() {
+                Ok(ev) => {
+                    summary.events_processed += 1;
+                    self.apply_exec_event(ev, &mut summary);
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    if self.exec_ws.is_some() && self.exec_stream_healthy {
+                        self.exec_stream_healthy = false;
+                        summary.stream_lost_events += 1;
+                        tracing::warn!("Lighter WS execution event channel disconnected");
+                    }
+                    break;
+                }
+            }
         }
 
         self.recompute_entry_blocked();
@@ -435,7 +397,18 @@ impl LighterWsSession {
         }
         let tx_val: Value =
             serde_json::from_str(&tx_info_json).context("invalid signed Lighter tx_info JSON")?;
-        let op = LighterWsOp::send_tx(tx_type, tx_val, client_order_index, is_cancel)?;
+        let tag = format!("sendtx/{}", self.next_request_seq);
+        self.next_request_seq = self
+            .next_request_seq
+            .checked_add(1)
+            .context("WS request tag overflow")?;
+        let op = LighterWsOp::send_tx_with_tag(
+            tx_type,
+            tx_val,
+            client_order_index,
+            is_cancel,
+            Some(tag.clone()),
+        )?;
 
         let _ = self.drain_events(now_ms);
         let exec_ws = self
@@ -449,7 +422,6 @@ impl LighterWsSession {
         }
 
         let deadline = tokio::time::Instant::now() + self.ws_submit_timeout;
-        let mut assigned: Option<(u64, u64)> = None;
         loop {
             let now = tokio::time::Instant::now();
             if now >= deadline {
@@ -461,21 +433,14 @@ impl LighterWsSession {
                 ev_opt = self.exec_rx.recv() => {
                     let Some(ev) = ev_opt else {
                         let reason = "WS exec event channel closed".to_owned();
+                        self.exec_stream_healthy = false;
                         self.mark_lane_ambiguous(api_key_index, nonce, now_ms);
                         return Ok(LighterWsTxOutcome::Ambiguous { reason });
                     };
                     match ev {
-                        WsExecEvent::PostSent { connection_epoch, id, .. } => {
-                            if assigned.is_none() {
-                                assigned = Some((connection_epoch, id));
-                            }
-                        }
-                        WsExecEvent::PostOutcome { connection_epoch, id, outcome, .. } => {
-                            let matches_req = match assigned {
-                                Some((ep, rid)) => ep == connection_epoch && rid == id,
-                                None => true,
-                            };
-                            if matches_req {
+                        WsExecEvent::PostSent { .. } => {}
+                        WsExecEvent::PostOutcome { connection_epoch, id, client_id, outcome, .. } => {
+                            if client_id.as_deref() == Some(tag.as_str()) {
                                 return Ok(self.classify_ws_outcome(
                                     api_key_index,
                                     nonce,
@@ -483,14 +448,25 @@ impl LighterWsSession {
                                     outcome,
                                 ));
                             }
+                            self.record_late_post_outcome(
+                                LighterWsLateOutcome {
+                                    connection_epoch,
+                                    id,
+                                    client_id,
+                                    outcome,
+                                },
+                                None,
+                            );
                         }
                         WsExecEvent::StreamLost { reason, .. } => {
+                            self.exec_stream_healthy = false;
                             self.mark_lane_ambiguous(api_key_index, nonce, now_ms);
                             return Ok(LighterWsTxOutcome::Ambiguous {
                                 reason: format!("WS stream lost during sendtx: {reason}"),
                             });
                         }
                         WsExecEvent::ConnectFailed { reason, .. } => {
+                            self.exec_stream_healthy = false;
                             self.mark_lane_ambiguous(api_key_index, nonce, now_ms);
                             return Ok(LighterWsTxOutcome::Ambiguous {
                                 reason: format!("WS connect failed during sendtx: {reason}"),
@@ -500,10 +476,29 @@ impl LighterWsSession {
                             self.mark_lane_ambiguous(api_key_index, nonce, now_ms);
                             return Ok(LighterWsTxOutcome::Ambiguous { reason: message });
                         }
-                        WsExecEvent::Connected { .. }
-                        | WsExecEvent::GracefulRollover { .. }
-                        | WsExecEvent::CancelledLocally { .. }
-                        | WsExecEvent::LatePostOutcome { .. } => {}
+                        WsExecEvent::Connected { .. } => {
+                            self.exec_stream_healthy = true;
+                            self.recompute_entry_blocked();
+                        }
+                        WsExecEvent::LatePostOutcome {
+                            connection_epoch,
+                            id,
+                            client_id,
+                            outcome,
+                            ..
+                        } => {
+                            self.record_late_post_outcome(
+                                LighterWsLateOutcome {
+                                    connection_epoch,
+                                    id,
+                                    client_id,
+                                    outcome,
+                                },
+                                None,
+                            );
+                        }
+                        WsExecEvent::GracefulRollover { .. }
+                        | WsExecEvent::CancelledLocally { .. } => {}
                     }
                 }
                 _ = tokio::time::sleep(deadline - now) => {
@@ -520,66 +515,13 @@ impl LighterWsSession {
         api_key_index: i64,
         nonce: i64,
         now_ms: u64,
-        outcome: PostOutcome,
+        outcome: crate::transport::ws_exec::PostOutcome,
     ) -> LighterWsTxOutcome {
-        match outcome {
-            PostOutcome::Confirmed200 { order_id, .. }
-            | PostOutcome::Accepted202 { order_id, .. } => LighterWsTxOutcome::Confirmed {
-                tx_hash_or_id: order_id,
-            },
-            PostOutcome::TransmissionFailed { message } => {
-                LighterWsTxOutcome::DefinitiveRejectedUnconsumed { message }
-            }
-            PostOutcome::RateLimited429 {
-                retry_after_ms,
-                message,
-                ..
-            } => LighterWsTxOutcome::RateLimited {
-                retry_after_ms,
-                message,
-            },
-            PostOutcome::Rejected {
-                code,
-                message,
-                effect,
-                status,
-            } => {
-                if status == Some(405) {
-                    self.waf_breaker
-                        .trip(format!("Lighter WS returned status 405: {message}"), now_ms);
-                }
-                let code_num = code.as_deref().and_then(|s| s.parse::<i32>().ok());
-                let pre_seq = matches!(effect, RejectEffect::OriginalSurvives)
-                    || code_num.is_some_and(|c| {
-                        matches!(
-                            c,
-                            21104
-                                | 21108
-                                | 21109
-                                | 21110
-                                | 21120
-                                | 21711
-                                | 21301
-                                | 21706
-                                | 21739
-                                | 23000
-                        )
-                    });
-                if pre_seq {
-                    LighterWsTxOutcome::DefinitiveRejectedUnconsumed { message }
-                } else {
-                    self.mark_lane_ambiguous(api_key_index, nonce, now_ms);
-                    LighterWsTxOutcome::Ambiguous { reason: message }
-                }
-            }
-            PostOutcome::OrderNotFound { message, .. } => {
-                LighterWsTxOutcome::DefinitiveRejectedUnconsumed { message }
-            }
-            PostOutcome::Uncertain { message, .. } => {
-                self.mark_lane_ambiguous(api_key_index, nonce, now_ms);
-                LighterWsTxOutcome::Ambiguous { reason: message }
-            }
+        let (classified, ambiguous) = classify_post_outcome(outcome, &self.waf_breaker, now_ms);
+        if ambiguous {
+            self.mark_lane_ambiguous(api_key_index, nonce, now_ms);
         }
+        classified
     }
 
     fn apply_private_event(
@@ -675,9 +617,10 @@ impl LighterWsSession {
                         if self.seen_trade_order.len() == MAX_SEEN_TRADE_IDS
                             && let Some(old) = self.seen_trade_order.pop_front()
                         {
-                            self.seen_trade_ids.remove(&old);
+                            self.seen_trade_ids.remove(&old.trade_id);
                         }
-                        self.seen_trade_order.push_back(f.trade_id);
+                        self.seen_trade_order
+                            .push_back(SeenFill::for_account(&f, self.account_index));
                         summary.new_fills.push(f);
                     }
                 }
@@ -771,23 +714,80 @@ impl LighterWsSession {
         }
     }
 
+    fn record_late_post_outcome(
+        &mut self,
+        ev: LighterWsLateOutcome,
+        summary: Option<&mut LighterWsDrainSummary>,
+    ) {
+        tracing::info!(
+            connection_epoch = ev.connection_epoch,
+            request_id = ev.id,
+            client_id = ev.client_id.as_deref().unwrap_or(""),
+            outcome = ?ev.outcome,
+            "Retained late Lighter WS post outcome for reconciliation"
+        );
+        self.recent_late_outcomes.push_back(ev.clone());
+        while self.recent_late_outcomes.len() > MAX_LATE_OUTCOMES {
+            let _ = self.recent_late_outcomes.pop_front();
+        }
+        if let Some(s) = summary {
+            s.late_post_outcomes.push(ev);
+        } else {
+            self.pending_late_outcomes.push_back(ev);
+            while self.pending_late_outcomes.len() > MAX_LATE_OUTCOMES {
+                let _ = self.pending_late_outcomes.pop_front();
+            }
+        }
+    }
+
     fn apply_exec_event(&mut self, ev: WsExecEvent, summary: &mut LighterWsDrainSummary) {
         match ev {
+            WsExecEvent::Connected { .. } => {
+                self.exec_stream_healthy = true;
+            }
+            WsExecEvent::LatePostOutcome {
+                connection_epoch,
+                id,
+                client_id,
+                outcome,
+                ..
+            }
+            | WsExecEvent::PostOutcome {
+                connection_epoch,
+                id,
+                client_id,
+                outcome,
+                ..
+            } => {
+                self.record_late_post_outcome(
+                    LighterWsLateOutcome {
+                        connection_epoch,
+                        id,
+                        client_id,
+                        outcome,
+                    },
+                    Some(summary),
+                );
+            }
             WsExecEvent::UnmatchedProtocolError { message, .. } => {
                 tracing::warn!(%message, "Lighter WS unmatched protocol error");
                 summary.unmatched_protocol_errors += 1;
             }
-            WsExecEvent::StreamLost { reason, .. } => {
-                tracing::warn!(%reason, "Lighter WS execution stream lost");
+            WsExecEvent::StreamLost { reason, .. } | WsExecEvent::ConnectFailed { reason, .. }
+                if self.exec_ws.is_some() =>
+            {
+                tracing::warn!(
+                    %reason,
+                    "Lighter WS execution stream lost; gating readiness and WS send"
+                );
+                self.exec_stream_healthy = false;
+                summary.stream_lost_events += 1;
             }
             _ => {}
         }
     }
 
     fn recompute_entry_blocked(&mut self) {
-        self.entry_blocked = !(self.connected
-            && self.orders_snapshot_received
-            && self.positions_snapshot_received
-            && !self.any_lane_reconciling());
+        self.entry_blocked = !self.is_ws_ready();
     }
 }

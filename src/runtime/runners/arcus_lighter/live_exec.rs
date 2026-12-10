@@ -1,7 +1,7 @@
 use super::arcus_exec::execute_arcus_leg;
 use super::venues::{ArcusLighterHandles, fetch_live_books, fetch_live_refresh_snapshot};
 use super::{FlattenOutcome, ShmBookFeed};
-use crate::daily_loss::{DailyLossGuard, utc_day_now};
+use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::exchange::{
     OrderParams as LighterOrderParams, OrderType as LighterOrderType, Side as LighterSide,
 };
@@ -117,7 +117,7 @@ pub(crate) async fn check_synced_daily_loss(
             && (!lt_equity_fresh || snap_lt_eq.is_finite()),
         "refusing daily loss check with non-finite equity snapshot"
     );
-    let today = utc_day_now();
+    let today = utc_day_from_ms(ctx.clock.now_unix_ms());
     if lt_equity_fresh {
         daily_loss.check(snap_arc_eq + snap_lt_eq, today)?;
         *last_lt_eq = snap_lt_eq;

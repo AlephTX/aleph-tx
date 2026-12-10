@@ -49,6 +49,13 @@ pub fn utc_day_now() -> i32 {
     Utc::now().date_naive().num_days_from_ce()
 }
 
+/// Unix milliseconds as the UTC day used in persisted daily loss state.
+pub fn utc_day_from_ms(now_ms: u64) -> i32 {
+    const UNIX_EPOCH_CE_DAY: i32 = 719_163;
+    let days = (now_ms / 86_400_000).min((i32::MAX - UNIX_EPOCH_CE_DAY) as u64);
+    UNIX_EPOCH_CE_DAY + days as i32
+}
+
 /// Compute next drawdown brake tier (`0..=3`) with `0.05` recovery hysteresis.
 fn next_brake_tier(current_tier: u8, r_dd: f64) -> u8 {
     let r = if r_dd.is_finite() { r_dd.max(0.0) } else { 0.0 };

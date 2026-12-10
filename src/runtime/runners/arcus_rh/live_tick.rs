@@ -13,7 +13,7 @@ use super::{
     bail_if_rate_limited, classify_rate_limit_error, decimal_from_f64_exact,
     quantize_rh_hedge_params,
 };
-use crate::daily_loss::utc_day_now;
+use crate::daily_loss::utc_day_from_ms;
 use crate::exchanges::arcus::{ExecutionError, private_ws::PrivateWsEvent};
 use crate::execution::ExecutionJournal;
 use crate::order_budget::{ARCUS_IP_WEIGHT_ACCOUNT, ARCUS_IP_WEIGHT_POSITIONS, OrderIntentClass};
@@ -394,7 +394,7 @@ pub(crate) async fn refresh_valuation_and_daily_loss<C: Clock + 'static>(
     if outer_daily_loss_err.is_none() {
         let unified_eq =
             rt.observed_dual_eq + (rt.engine.total_equity_pnl_usd() - rt.pnl_at_last_refresh);
-        if let Err(err) = rt.daily_loss.check(unified_eq, utc_day_now()) {
+        if let Err(err) = rt.daily_loss.check(unified_eq, utc_day_from_ms(now_ms)) {
             rt.engine.latch_halt(HaltReason::DailyLossLimit);
             *outer_daily_loss_err = Some(err);
         }

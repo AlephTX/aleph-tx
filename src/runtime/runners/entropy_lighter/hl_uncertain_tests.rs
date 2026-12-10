@@ -784,3 +784,5 @@ fn lbug036_settle_shutdown_fails_closed_if_hl_oid_some_or_expiry_none() {
         let _ = std::fs::remove_file(&h.jpath);
     }
 }
+
+mod cancel_receipts;

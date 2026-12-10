@@ -4,37 +4,98 @@ use super::reconcile::{
     verify_hl_expired_unadmitted_zero_fill, verify_hl_resting_cancel_terminal_with_watermark,
 };
 use crate::exchanges::hyperliquid::{
-    CancelByCloidAction, CancelByCloidWire, OrderLookup, PerpOrder, TimeInForce as HlTif,
-    cancel_hl_by_cloid_ws_or_rest,
+    CancelByCloidAction, CancelByCloidWire, ExecutionStatus, OrderLookup, PerpOrder,
+    TimeInForce as HlTif, cancel_hl_by_cloid_ws_or_rest,
 };
 use crate::order_budget::looks_like_rate_limit_error;
 use crate::strategy::sequential_basis::SequentialLeg;
+use aleph_domain::Clock;
 use rust_decimal::Decimal;
 use std::time::Duration;
 
 const HL_UNCERTAIN_POLL_STEP: Duration = Duration::from_millis(400);
 const HL_UNCERTAIN_MAX_ATTEMPTS: usize = 22;
 
-async fn try_cancel_hl_by_cloid(ctx: &LiveExecCtx<'_>, client_id: &str) {
+#[derive(Clone, Copy, PartialEq)]
+enum CancelOutcome {
+    Acknowledged,
+    RateLimited,
+    Retry,
+}
+
+struct CancelRetryGate {
+    next_attempt: Option<usize>,
+    backoff_step: usize,
+}
+
+impl CancelRetryGate {
+    fn new() -> Self {
+        Self {
+            next_attempt: Some(0),
+            backoff_step: 1,
+        }
+    }
+
+    fn should_attempt(&self, attempt: usize) -> bool {
+        self.next_attempt.is_some_and(|next| attempt >= next)
+    }
+
+    fn record_attempt(&mut self, attempt: usize, outcome: CancelOutcome) {
+        self.next_attempt = match outcome {
+            CancelOutcome::Acknowledged | CancelOutcome::RateLimited => None,
+            CancelOutcome::Retry => {
+                let next = attempt.saturating_add(self.backoff_step);
+                self.backoff_step = self.backoff_step.saturating_mul(2).min(8);
+                Some(next)
+            }
+        };
+    }
+}
+
+fn confirm_single_cancel(statuses: Vec<ExecutionStatus>) -> anyhow::Result<()> {
+    match statuses.as_slice() {
+        [ExecutionStatus::Canceled] => Ok(()),
+        [ExecutionStatus::Rejected { reason }] => anyhow::bail!("{reason}"),
+        _ => anyhow::bail!("unexpected response to single HL cancel"),
+    }
+}
+
+async fn try_cancel_hl_by_cloid(ctx: &mut LiveExecCtx<'_>, client_id: &str) -> CancelOutcome {
     let Ok(wire) = CancelByCloidWire::new(ctx.handles.hl_market.asset_id, client_id) else {
-        return;
+        return CancelOutcome::Retry;
     };
     let Ok(action) = CancelByCloidAction::new(vec![wire]).map(|a| a.with_fast(true)) else {
-        return;
+        return CancelOutcome::Retry;
     };
+    let now_ms = ctx.clock.now_unix_ms();
+    ctx.engine.budget_mut().record_entropy_dispatch(now_ms, 1);
     if let Err(err) = cancel_hl_by_cloid_ws_or_rest(
         ctx.handles.ws.hl_exec_ws.as_ref(),
         &ctx.handles.hl_trading,
         &action,
     )
     .await
+    .and_then(confirm_single_cancel)
     {
+        let rate_limited = looks_like_rate_limit_error(&format!("{err:#}"));
+        if rate_limited {
+            ctx.engine
+                .budget_mut()
+                .record_rate_limit(SequentialLeg::Entropy, now_ms, None);
+        }
         tracing::warn!(
             error = %err,
             client_id,
+            rate_limited,
             "best-effort cancelByCloid during uncertain HL reconciliation failed"
         );
+        return if rate_limited {
+            CancelOutcome::RateLimited
+        } else {
+            CancelOutcome::Retry
+        };
     }
+    CancelOutcome::Acknowledged
 }
 
 pub(crate) async fn reconcile_hl_uncertain_submit(
@@ -95,8 +156,10 @@ pub(crate) async fn reconcile_hl_uncertain_submit_with_step(
         return Err(fail_closed(orig_err));
     }
 
+    let mut cancel_gate = CancelRetryGate::new();
     if order.time_in_force == HlTif::Alo {
-        try_cancel_hl_by_cloid(ctx, order_req.client_id).await;
+        let outcome = try_cancel_hl_by_cloid(ctx, order_req.client_id).await;
+        cancel_gate.record_attempt(0, outcome);
     }
 
     let hl_coin = ctx.handles.hl_market.asset.name.clone();
@@ -130,7 +193,10 @@ pub(crate) async fn reconcile_hl_uncertain_submit_with_step(
                     .iter()
                     .any(|o| o.cloid.as_deref() == Some(order_req.client_id))
                 {
-                    try_cancel_hl_by_cloid(ctx, order_req.client_id).await;
+                    if cancel_gate.should_attempt(attempt) {
+                        let outcome = try_cancel_hl_by_cloid(ctx, order_req.client_id).await;
+                        cancel_gate.record_attempt(attempt, outcome);
+                    }
                 } else {
                     match verify_hl_resting_cancel_terminal_with_watermark(
                         &identity,
@@ -227,4 +293,39 @@ pub(crate) async fn reconcile_hl_uncertain_submit_with_step(
     }
 
     Err(fail_closed(orig_err))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_transport_success_requires_one_cancel_confirmation() {
+        assert!(confirm_single_cancel(vec![ExecutionStatus::Canceled]).is_ok());
+        assert!(confirm_single_cancel(vec![]).is_err());
+        let rejected = ExecutionStatus::Rejected {
+            reason: "Too many cumulative requests sent".into(),
+        };
+        let err = confirm_single_cancel(vec![rejected]).unwrap_err();
+        assert!(looks_like_rate_limit_error(&err.to_string()));
+        assert!(confirm_single_cancel(vec![ExecutionStatus::Resting { order_id: 1 }]).is_err());
+    }
+
+    #[test]
+    fn only_unconfirmed_cancels_retry() {
+        let mut gate = CancelRetryGate::new();
+        let mut sent = Vec::new();
+        for attempt in 0..22 {
+            if gate.should_attempt(attempt) {
+                sent.push(attempt);
+                gate.record_attempt(attempt, CancelOutcome::Retry);
+            }
+        }
+        assert_eq!(sent, [0, 1, 3, 7, 15]);
+        for outcome in [CancelOutcome::Acknowledged, CancelOutcome::RateLimited] {
+            let mut gate = CancelRetryGate::new();
+            gate.record_attempt(0, outcome);
+            assert!(!(0..22).any(|attempt| gate.should_attempt(attempt)));
+        }
+    }
 }

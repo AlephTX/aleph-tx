@@ -6,6 +6,7 @@ mod live;
 mod live_exec;
 mod live_exec_pair;
 mod live_exec_seq;
+mod live_exec_seq_helpers;
 mod live_gates;
 mod live_reconcile;
 mod live_shutdown;
@@ -17,7 +18,7 @@ mod shadow_state;
 mod tests;
 mod venues;
 
-use crate::daily_loss::utc_day_now;
+use crate::daily_loss::utc_day_from_ms;
 use crate::exchanges::arcus::Network as ArcusNetwork;
 use crate::exchanges::hyperliquid::Network as HlNetwork;
 use crate::runtime::app_harness::load_credential_env_map;
@@ -25,7 +26,6 @@ use crate::strategy::arcus_xyz_basis::ArcusXyzBasisConfig;
 use crate::telemetry_sink::HedgeFillRecord;
 use aleph_domain::{Clock, SystemClock};
 use anyhow::{Context, Result, bail, ensure};
-use chrono::Datelike;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::HashMap;
@@ -235,9 +235,7 @@ pub(crate) fn parse_networks(network: &str) -> Result<(ArcusNetwork, HlNetwork)>
 }
 
 pub(crate) fn utc_day_from_clock<C: Clock>(clock: &C) -> i32 {
-    let ms = i64::try_from(clock.now_unix_ms()).unwrap_or(i64::MAX);
-    chrono::DateTime::from_timestamp_millis(ms)
-        .map_or_else(utc_day_now, |dt| dt.date_naive().num_days_from_ce())
+    utc_day_from_ms(clock.now_unix_ms())
 }
 
 pub(crate) fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {

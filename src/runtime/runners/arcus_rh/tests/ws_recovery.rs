@@ -285,6 +285,21 @@ fn rate_limited_variant_and_transmission_failed_classified_safely() {
     .into();
     assert_eq!(classify_rate_limit_error(&rl_err), Some(Some(1_500)));
 
+    for (text, expected) in [
+        (r#"HTTP 429: {"retryAfterMs":1800}"#, Some(Some(1800))),
+        (
+            r#"HTTP 429: {"retryAfterMs":null,"orderId":9000}"#,
+            Some(None),
+        ),
+        ("HTTP 429: retryAfterMs=-400", Some(None)),
+        ("rejected order id=90429 with price 405.1", None),
+    ] {
+        assert_eq!(
+            classify_rate_limit_error(&anyhow::anyhow!("{text}")),
+            expected
+        );
+    }
+
     let cancel_rl = LiveVenueApi::classify_cancel_error(
         ExecutionError::RateLimited {
             path: "/v1/cancelOrder",

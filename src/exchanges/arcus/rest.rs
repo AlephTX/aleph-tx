@@ -200,6 +200,12 @@ impl ArcusTrading {
         )?))
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_url(mut self, base_url: String) -> Self {
+        self.info = self.info.with_test_url(base_url);
+        self
+    }
+
     pub async fn submit_limit(&self, order: PreparedLimit) -> Result<OrderReceipt> {
         self.submit(order.0).await
     }
@@ -610,6 +616,20 @@ fn apply_list_scope(
 }
 
 impl ArcusInfo {
+    #[cfg(test)]
+    pub(crate) fn with_test_url(mut self, base_url: String) -> Self {
+        self.client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .expect("test arcus no_proxy client");
+        self.base_url = base_url;
+        self
+    }
+
     pub async fn order(&self, account: &Account, order_id: &str) -> Result<Option<Order>> {
         super::validate_id(order_id)?;
         ensure!(
@@ -1166,20 +1186,33 @@ mod tests {
         }))
         .unwrap();
 
-        let receipt = trading
-            .modify_limit(
+        let future_gtt_us = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64
+            + 86_400 * 1_000_000;
+        let modify = ModifyOrder {
+            target: ModifyTarget::ClientId("a-0001-000000000001"),
+            side: Side::Buy,
+            quantity: Decimal::new(2, 3),
+            price: Decimal::new(600005, 1),
+            time_in_force: TimeInForce::Alo,
+            reduce_only: false,
+            good_til_time_us: Some(future_gtt_us),
+        };
+        let err = trading
+            .prepare_modify_limit(
                 &market,
                 ModifyOrder {
-                    target: ModifyTarget::ClientId("a-0001-000000000001"),
-                    side: Side::Buy,
-                    quantity: Decimal::new(2, 3),
-                    price: Decimal::new(600005, 1),
-                    time_in_force: TimeInForce::Alo,
-                    reduce_only: false,
+                    good_til_time_us: None,
+                    ..modify.clone()
                 },
             )
-            .await
-            .unwrap();
+            .err()
+            .expect("modify without goodTilTime must fail closed");
+        assert!(err.to_string().contains("from placement"), "{err}");
+
+        let receipt = trading.modify_limit(&market, modify).await.unwrap();
         assert_eq!(receipt.http_status, 202);
         assert_eq!(receipt.order_id.as_deref(), Some("oid-1"));
 

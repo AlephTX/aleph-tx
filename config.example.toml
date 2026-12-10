@@ -111,6 +111,7 @@ stale_bbo_cancel_ms = 2500
 require_external_fair_value = true
 use_post_only = true
 poll_interval_ms = 300
+max_order_price_band_bps = 500.0 # pre-nonce fat-finger entry deviation cap from fair mid in bps [5.0, 2000.0]
 
 # Grid & Sigmoid
 grid_levels = 1

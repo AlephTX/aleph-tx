@@ -412,12 +412,7 @@ pub(crate) fn handle_cancel_rpc_outcome(
             ref message,
         } => Some((retry_after_ms, message.clone())),
         CancelRpcOutcome::Uncertain { ref message } => {
-            let lower = message.to_ascii_lowercase();
-            if lower.contains("429")
-                || lower.contains("rate limit")
-                || lower.contains("rate-limit")
-                || lower.contains("rate_limit")
-            {
+            if crate::order_budget::looks_like_rate_limit_error(message) {
                 Some((parse_retry_after_ms(message), message.clone()))
             } else {
                 None

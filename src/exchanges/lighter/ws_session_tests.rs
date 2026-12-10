@@ -225,6 +225,12 @@ async fn nonce_monotonicity_enters_reconciling_on_ambiguous_send_and_never_reuse
         })
         .await
         .unwrap();
+    assert!(
+        session
+            .wait_until_ready(Duration::from_secs(2))
+            .await
+            .unwrap()
+    );
     let s = session.drain_events(1_000);
     assert!(!s.entry_blocked);
 

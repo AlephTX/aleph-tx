@@ -3,7 +3,7 @@ pub(super) use super::live_exec::resolve_orphan_tail;
 use super::live_exec::{
     LiveExecCtx, LiveLegOrder, check_and_reserve_portfolio_entry, drive_live_orphan_unwind,
     estimate_leg_fee_usd, execute_live_leg, execute_live_leg_monitored, flat_tol_for_step,
-    settle_markout_post_fill, sync_portfolio_ledger,
+    sync_portfolio_ledger,
 };
 use super::passive_entry::PassiveEntryMonitor;
 use super::portfolio_slot::{NoopLiveGatewayBackend, open_verified_portfolio_ledger};
@@ -11,11 +11,11 @@ use super::preflight::run_preflight_checks;
 use super::shutdown::{LiveLoopExit, finalize_live_shutdown};
 use super::telemetry::{PostFillMarkoutTracker, emit_canary_heartbeat, markout_telemetry_path};
 use super::venues::{
-    build_live_funding_clock, fetch_live_books, fetch_live_refresh_snapshot,
+    LiveHandles, build_live_funding_clock, fetch_live_books, fetch_live_refresh_snapshot,
     parse_hl_market_position,
 };
 use super::{ShmBookFeed, append_is_record, check_kill_switch, load_config};
-use crate::daily_loss::{DailyLossGuard, utc_day_now};
+use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::execution::journal::ExecutionJournal;
 use crate::order_budget::looks_like_rate_limit_error;
 use crate::runtime::app_harness::{
@@ -23,10 +23,10 @@ use crate::runtime::app_harness::{
 };
 use crate::runtime::live_dispatch::default_live_exposure_ledger;
 use crate::runtime::live_gateway::LiveVenueGateway;
-use crate::strategy::basis_core::BasisMarketContext;
+use crate::strategy::basis_core::{BasisMarketContext, NormalizedLegBook};
 use crate::strategy::sequential_basis::{
-    SequentialAction, SequentialBasisEngine, SequentialBooksInput, SequentialLeg,
-    SequentialLegTerminalInput,
+    EntropyLighterConfig, SequentialAction, SequentialBasisEngine, SequentialBooksInput,
+    SequentialLeg, SequentialLegTerminalInput,
 };
 use aleph_domain::{Clock, SystemClock, VenueId};
 use aleph_exec::ExecutionIntentKind;
@@ -43,6 +43,48 @@ const MARKET_META_REFRESH_NS: u64 = 30_000_000_000;
 const FUNDING_REFRESH_NS: u64 = 60_000_000_000;
 const LIGHTER_EQUITY_REST_REFRESH_NS: u64 = 60_000_000_000;
 const REFRESH_ERR_BACKOFF_NS: u64 = 5_000_000_000;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn settle_markout_post_fill(
+    tracker: &mut PostFillMarkoutTracker,
+    shm_feed: &mut Option<ShmBookFeed>,
+    handles: &LiveHandles,
+    cfg: &EntropyLighterConfig,
+    clock: &SystemClock,
+    markout_path: Option<&std::path::PathBuf>,
+    order_req: &LiveLegOrder<'_>,
+    oid: Option<&str>,
+    done_ms: u64,
+    filled_qty: Decimal,
+    avg_px: Decimal,
+    prev_books: (NormalizedLegBook, NormalizedLegBook),
+) -> (NormalizedLegBook, NormalizedLegBook) {
+    if filled_qty > Decimal::ZERO && avg_px > Decimal::ZERO {
+        let venue_fill = handles
+            .ws
+            .resolve_venue_fill_ms(order_req.leg, order_req.client_id, oid)
+            .await;
+        tracker.record_if_filled_with_venue(
+            cfg,
+            order_req.client_id,
+            order_req.leg,
+            order_req.is_buy,
+            order_req.reduce_only,
+            done_ms,
+            venue_fill,
+            filled_qty,
+            avg_px,
+            &prev_books.0,
+            &prev_books.1,
+            markout_path,
+        );
+    }
+    let post = fetch_live_books(shm_feed, handles, cfg, done_ms, clock)
+        .await
+        .unwrap_or(prev_books);
+    tracker.poll_and_emit(done_ms, &post.0, &post.1, markout_path);
+    post
+}
 const MAX_CONSECUTIVE_REFRESH_ERRORS: u32 = 10;
 
 pub async fn run_canary_live(
@@ -78,13 +120,14 @@ pub async fn run_canary_live(
     let mut journal = ExecutionJournal::open_and_check_restart(&cfg.journal_path)?;
     let session_epoch = journal.session_epoch();
     let start_eq = handles.hl_equity_usd + handles.lighter_equity_usd;
+    let today = utc_day_from_ms(clock.now_unix_ms());
     let mut daily_loss = DailyLossGuard::open(
         Some(cfg.daily_loss_state_path.clone()),
         cfg.daily_loss_limit_pct,
         start_eq,
-        utc_day_now(),
+        today,
     )?;
-    daily_loss.check(start_eq, utc_day_now())?;
+    daily_loss.check(start_eq, today)?;
 
     let mut engine = SequentialBasisEngine::new(
         cfg.clone(),
@@ -280,7 +323,7 @@ pub async fn run_canary_live(
                             &cfg,
                             &snap,
                             &mut daily_loss,
-                            utc_day_now(),
+                            utc_day_from_ms(clock.now_unix_ms()),
                             now_ms,
                             now_mono_ns,
                             cached_hl_market.oracle_price.to_f64().unwrap_or(0.0),
@@ -390,7 +433,7 @@ pub async fn run_canary_live(
                         now_ms,
                         daily_loss_breached: daily_loss.risk_scale() <= 0.0,
                     };
-                    let (filled, avg_px, _, _) = execute_live_leg(&mut exec_ctx, &req).await?;
+                    let (filled, avg_px, oid, _) = execute_live_leg(&mut exec_ctx, &req).await?;
                     if filled > Decimal::ZERO {
                         let signed = if is_buy { filled } else { -filled };
                         let (mut inv_e, mut inv_l) =
@@ -400,13 +443,19 @@ pub async fn run_canary_live(
                             SequentialLeg::Lighter => inv_l += signed,
                         }
                         let ts = clock.now_unix_ms();
-                        markout_tracker.record_if_filled(
+                        let venue_fill = exec_ctx
+                            .handles
+                            .ws
+                            .resolve_venue_fill_ms(leg, &cid, oid.as_deref())
+                            .await;
+                        markout_tracker.record_if_filled_with_venue(
                             &cfg,
                             &cid,
                             leg,
                             is_buy,
                             reduce_only,
                             ts,
+                            venue_fill,
                             filled,
                             avg_px,
                             &e_book,
@@ -495,6 +544,7 @@ pub async fn run_canary_live(
                             clock,
                             markout_path.as_ref(),
                             &req,
+                            oid_opt.as_deref(),
                             leg1_done_ms,
                             filled_qty,
                             avg_px,
@@ -567,6 +617,7 @@ pub async fn run_canary_live(
                                     clock,
                                     markout_path.as_ref(),
                                     &req2,
+                                    oid2.as_deref(),
                                     leg2_done_ms,
                                     f2,
                                     p2,

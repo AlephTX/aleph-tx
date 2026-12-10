@@ -238,6 +238,8 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
             .is_some_and(DualExecutionTransport::is_in_ip_cooldown)
     }
 
+    /// Stamp initial `domain_trace` (`MonotonicNs`) alongside `transport_trace` (Unix wall-clock
+    /// ns deltas from `now_unix_ns`) for simultaneous cross-domain transport/execution tracing.
     fn build_initial_trace(&self) -> (LatencyTrace, [u64; 7]) {
         let mono = self.clock.now_monotonic_ns();
         let unix = self.clock.now_unix_ns();
@@ -250,6 +252,8 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
         (domain_trace, transport_trace)
     }
 
+    /// Bridge `transport_trace` Unix-ns (`STAGE_ACK - STAGE_WRITE`) into `domain_trace`'s monotonic
+    /// `WireToAck` stage (`MonotonicNs`) so downstream histograms match monotonic units.
     fn finish_latency_trace(&self, mut domain_trace: LatencyTrace, transport_trace: [u64; 7]) {
         let ack_mono = self.clock.now_monotonic_ns();
         let wire = transport_trace[TransportTrace::STAGE_WRITE];

@@ -113,7 +113,12 @@ async fn ws_rate_limited_and_non_nonce_reject_preserve_nonce_init_without_rest_r
         })
         .await
         .unwrap();
-    let _ = session.drain_events(1_000);
+    assert!(
+        session
+            .wait_until_ready(std::time::Duration::from_secs(2))
+            .await
+            .unwrap()
+    );
 
     let trading = LighterTrading::mock_multi_lane_test_client(
         &format!("http://{http_addr}"),
@@ -265,7 +270,12 @@ async fn cancel_order_uses_ws_even_when_other_lane_is_reconciling_and_waf_trippe
         })
         .await
         .unwrap();
-    let _ = session.drain_events(1_000);
+    assert!(
+        session
+            .wait_until_ready(std::time::Duration::from_secs(2))
+            .await
+            .unwrap()
+    );
 
     let trading = LighterTrading::mock_multi_lane_test_client(
         &format!("http://{http_addr}"),
@@ -444,7 +454,12 @@ async fn pre_send_failures_do_not_poison_nonce_watchdog() {
         })
         .await
         .unwrap();
-    let _ = session.drain_events(1_000);
+    assert!(
+        session
+            .wait_until_ready(std::time::Duration::from_secs(2))
+            .await
+            .unwrap()
+    );
 
     let trading_b = LighterTrading::mock_multi_lane_test_client(
         &format!("http://{http_addr}"),
@@ -488,4 +503,201 @@ async fn pre_send_failures_do_not_poison_nonce_watchdog() {
             .await
             .is_ok()
     );
+}
+
+#[tokio::test]
+async fn w6_4_ws_high_water_nonce_regression_falls_back_to_rest_next_nonce() {
+    let http_hits = Arc::new(AtomicUsize::new(0));
+    let http_hits_bg = Arc::clone(&http_hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            http_hits_bg.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0_u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"code":200,"nonce":11}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let (_exec_tx, exec_rx) = mpsc::channel(4);
+    let (priv_tx, priv_rx) = mpsc::channel(8);
+    let mut session = LighterWsSession::from_parts(
+        LighterDomain::CoreMainnet,
+        42,
+        110,
+        None,
+        priv_rx,
+        None,
+        exec_rx,
+        RestWafCircuitBreaker::new(),
+    );
+    let stale_ord: super::private_ws::LighterWsOrder = serde_json::from_str(
+        r#"{"order_index":1,"client_order_index":1,"market_index":110,"initial_base_amount":"1","price":"100","remaining_base_amount":"1","is_ask":false,"status":"open","api_key_index":4,"nonce":5}"#,
+    ).unwrap();
+    priv_tx
+        .send(LighterPrivateWsEvent::Orders {
+            domain: LighterDomain::CoreMainnet,
+            channel: "account_all_orders/42".into(),
+            is_snapshot: true,
+            orders: vec![stale_ord],
+            transaction_time: Some(1_000),
+        })
+        .await
+        .unwrap();
+    let _ = session.drain_events(1_000);
+
+    let trading =
+        LighterTrading::mock_multi_lane_test_client(&format!("http://{addr}"), 110, 4, None, None);
+    trading.mark_lane_committed_for_test(LighterLaneKind::Maker, 10);
+    let nonce = trading
+        .sync_lane_nonce_from_ws_or_rest(LighterLaneKind::Maker, Some(&mut session), 1_010)
+        .await
+        .expect("stale WS high-water must fall back to REST nextNonce");
+    assert_eq!(nonce, 11);
+    assert_eq!(http_hits.load(Ordering::SeqCst), 1);
+    session.mark_lane_ambiguous(4, 5, 1_011);
+    let recovered = trading
+        .sync_lane_nonce_from_ws_or_rest(LighterLaneKind::Maker, Some(&mut session), 1_012)
+        .await
+        .expect("a stale WS watermark must also fall back for a reconciling lane");
+    assert_eq!(recovered, 11);
+    assert_eq!(http_hits.load(Ordering::SeqCst), 2);
+    assert!(!session.any_lane_reconciling());
+}
+
+#[tokio::test]
+async fn w6_5_typed_21104_reject_without_text_clears_nonce_init_and_resyncs() {
+    let http_hits = Arc::new(AtomicUsize::new(0));
+    let http_hits_bg = Arc::clone(&http_hits);
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = http_listener.accept().await {
+            let n = http_hits_bg.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0_u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let body = if n == 0 {
+                r#"{"code":200,"nonce":5}"#
+            } else {
+                r#"{"code":200,"nonce":20}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut idx = 0_usize;
+        while let Ok((stream, _)) = ws_listener.accept().await {
+            let ws = accept_async(stream).await.unwrap();
+            let (mut write, mut read) = ws.split();
+            while let Some(Ok(Message::Text(txt))) = read.next().await {
+                let val: Value = serde_json::from_str(&txt).unwrap_or(Value::Null);
+                let id = val
+                    .get("data")
+                    .and_then(|d| d.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("1")
+                    .to_owned();
+                idx += 1;
+                // Attempt 1 returns typed code=21104 WITHOUT "21104"/"invalid nonce" in message.
+                let data = if idx == 1 {
+                    json!({"id": id, "code": 21104, "message": "bad tx"})
+                } else {
+                    json!({"id": id, "code": 200, "tx_hash": "0xresynced"})
+                };
+                let _ = write
+                    .send(Message::Text(
+                        json!({"type": "jsonapi/sendtx", "data": data})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await;
+            }
+        }
+    });
+
+    let (exec_ws, exec_rx) = WsExecutionTransport::spawn(
+        WsExecutionConfig::new(format!("ws://{ws_addr}")),
+        LighterWsCodec::new(),
+    )
+    .unwrap();
+    let (priv_tx, priv_rx) = mpsc::channel(8);
+    let mut session = LighterWsSession::from_parts(
+        LighterDomain::CoreMainnet,
+        42,
+        110,
+        None,
+        priv_rx,
+        Some(exec_ws),
+        exec_rx,
+        RestWafCircuitBreaker::new(),
+    );
+    for ev in [
+        LighterPrivateWsEvent::Orders {
+            domain: LighterDomain::CoreMainnet,
+            channel: "account_all_orders/42".into(),
+            is_snapshot: true,
+            orders: vec![],
+            transaction_time: Some(1_000),
+        },
+        LighterPrivateWsEvent::Positions {
+            domain: LighterDomain::CoreMainnet,
+            channel: "account_all_positions/42".into(),
+            is_snapshot: true,
+            positions: vec![],
+            transaction_time: Some(1_000),
+        },
+        LighterPrivateWsEvent::Connected {
+            domain: LighterDomain::CoreMainnet,
+            connection_epoch: 1,
+        },
+    ] {
+        priv_tx.send(ev).await.unwrap();
+    }
+    assert!(
+        session
+            .wait_until_ready(std::time::Duration::from_secs(2))
+            .await
+            .unwrap()
+    );
+
+    let trading = LighterTrading::mock_multi_lane_test_client(
+        &format!("http://{http_addr}"),
+        110,
+        4,
+        None,
+        None,
+    );
+    let ioc = OrderParams {
+        size: 0.1,
+        price: 130.0,
+        side: Side::Buy,
+        order_type: OrderType::Ioc,
+        reduce_only: false,
+    };
+    assert!(
+        trading
+            .place_order_ws_preferred(ioc.clone(), Some(&mut session), 1_010, |_| Ok(()))
+            .await
+            .is_err()
+    );
+    assert!(
+        trading
+            .place_order_ws_preferred(ioc, Some(&mut session), 1_020, |_| Ok(()))
+            .await
+            .is_ok()
+    );
+    assert_eq!(http_hits.load(Ordering::SeqCst), 2);
 }

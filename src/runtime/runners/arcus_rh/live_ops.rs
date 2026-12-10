@@ -5,7 +5,7 @@ use super::{
     FILLS_BACKFILL_MAX_WEIGHT, MAX_FILLS_BUDGET_WAIT_MS, bail_if_rate_limited,
     build_cancel_lease_policy,
 };
-use crate::daily_loss::{DailyLossGuard, utc_day_now};
+use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::exchanges::arcus::CancelLease;
 use crate::execution::{
     DefensiveMode, ExecutionIntentKind, ExecutionJournal, MonotonicNs, PreTradeRiskPipeline,
@@ -276,7 +276,8 @@ pub(crate) async fn recover_cancel_lease<C: Clock>(
     if let Some(rh_eq) = rh_snap.equity_usd {
         *ctx.observed_dual_eq = arc_eq + rh_eq;
         *ctx.pnl_at_last_refresh = ctx.engine.total_equity_pnl_usd();
-        ctx.daily_loss.check(*ctx.observed_dual_eq, utc_day_now())?;
+        ctx.daily_loss
+            .check(*ctx.observed_dual_eq, utc_day_from_ms(clock.now_unix_ms()))?;
     }
 
     let mut fresh = CancelLease::new(

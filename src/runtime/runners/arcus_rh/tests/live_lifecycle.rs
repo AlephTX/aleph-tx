@@ -14,7 +14,7 @@ use crate::strategy::arcus_rh_turnover::{
     ArcusMakerOms, ArcusRhTurnoverConfig, ArcusRhTurnoverEngine, MakerPlaceSubmit, OrderSide,
     VenueBook,
 };
-use aleph_domain::{Clock, SystemClock};
+use aleph_domain::{Clock, SystemClock, VirtualClock};
 use serde_json::json;
 use std::collections::HashSet;
 use std::fs;
@@ -22,7 +22,15 @@ use std::time::Duration;
 
 #[tokio::test]
 async fn fake_venue_arcus_429_writes_shutdown_unverified_and_blocks_restart() {
-    let clock = SystemClock;
+    assert_eq!(
+        replay_arcus_rate_limit().await,
+        replay_arcus_rate_limit().await,
+        "replaying the same 429 must reproduce the execution journal"
+    );
+}
+
+async fn replay_arcus_rate_limit() -> String {
+    let clock = VirtualClock::new(1_704_067_200_000); // 2024-01-01 UTC
     let dir = test_dir("arcus_429");
     let shm_path = dir.join("bbo.shm");
     let now_ns = clock.now_unix_ns();
@@ -47,7 +55,7 @@ async fn fake_venue_arcus_429_writes_shutdown_unverified_and_blocks_restart() {
         json!({ "error": "rate_limited", "reason": "ip", "retryAfterMs": 10000 }),
     ));
     let server = spawn_fake_venue(init).await;
-    let api = HttpFakeVenueApi::new(server.base_url.clone());
+    let api = HttpFakeVenueApi::with_clock(server.base_url.clone(), clock.clone());
 
     let err = run_canary_live_with_api(
         &cfg,
@@ -74,7 +82,11 @@ async fn fake_venue_arcus_429_writes_shutdown_unverified_and_blocks_restart() {
         restart_err.to_string().contains("dirty journal"),
         "restart_err={restart_err}"
     );
+    let persisted: serde_json::Value =
+        serde_json::from_slice(&fs::read(&cfg.daily_loss_state_path).unwrap()).unwrap();
+    assert_eq!(persisted["utc_day"], 738886); // Gregorian day from CE
     let _ = fs::remove_dir_all(&dir);
+    journal_raw
 }
 
 #[tokio::test]

@@ -102,6 +102,8 @@ pub fn run_check<C: Clock>(config_path: &Path, clock: &C) -> Result<()> {
                 "order_budget": "MultiBucketOrderBudget",
             },
             "topology": topology_eval.topology,
+            "topology_peg_inputs": "synthetic_offline",
+            "live_peg_coverage": "unavailable",
         }))?
     );
     Ok(())
@@ -417,6 +419,8 @@ pub(crate) async fn run_canary_preflight<C: Clock>(
         "{}",
         serde_json::to_string_pretty(&json!({
             "preflight": "OK",
+            "live_peg_coverage": "unavailable",
+            "entry_block_reasons": ["missing_peg_coverage:USDG", "missing_peg_coverage:USDC"],
             "network": cfg.network,
             "arcus_symbol": handles.arc_market.market_display_name,
             "hl_coin": handles.hl_market.asset.name,

@@ -214,6 +214,12 @@ fn wp3_rts6_readonly_hard_cap_dynamic_equity_cap_and_sticky_halt_gate() {
     assert!(gate.can_resume(11_000).is_err());
     assert!(gate.can_resume(16_000).is_ok());
 
+    for reason in ["invalid size 429.5", "rejected oid=9050321"] {
+        assert!(matches!(
+            PersistentHaltGate::classify_error(reason),
+            HaltClassification::ManualUnlockRequired { .. }
+        ));
+    }
     let m_class = PersistentHaltGate::classify_error("daily_loss_limit_breached");
     assert!(matches!(
         m_class,

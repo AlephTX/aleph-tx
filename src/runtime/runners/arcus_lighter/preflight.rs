@@ -116,6 +116,14 @@ pub(crate) fn build_arcus_lighter_constraints(
     lt_size_decimals: u8,
     lt_price_decimals: u8,
 ) -> Result<SequentialLegConstraints> {
+    ensure!(
+        lt_size_decimals <= 12 && lt_price_decimals <= 12,
+        "unsupported Lighter decimals ({lt_size_decimals}, {lt_price_decimals})"
+    );
+    ensure!(
+        arc_market.min_order_notional >= Decimal::ZERO,
+        "negative Arcus min_order_notional"
+    );
     let min_ntl = arc_market
         .min_order_notional
         .to_f64()
@@ -129,10 +137,6 @@ pub(crate) fn build_arcus_lighter_constraints(
         hedge_min_order_size: lt_step,
         hedge_min_order_notional_usd: 10.0,
     })?;
-    ensure!(
-        lt_price_decimals <= 12,
-        "unsupported Lighter price_decimals {lt_price_decimals}"
-    );
     constraints.lighter_price_decimals = lt_price_decimals;
     Ok(constraints)
 }

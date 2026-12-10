@@ -17,7 +17,7 @@ use super::{
     arcus_network, build_cancel_lease_policy, build_http_client, build_rh_budget,
     lighter_hedge_base_url, read_env_map, read_shm_books_raw, validate_lot_multiple,
 };
-use crate::daily_loss::{DailyLossGuard, utc_day_now};
+use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::exchanges::arcus::{
     ArcusInfo, ArcusSigner, ArcusTrading, CancelLease, Market as ArcusMarket,
     private_ws::{ArcusPrivateWs, ArcusPrivateWsConfig, PrivateWsEvent},
@@ -137,13 +137,14 @@ pub(crate) async fn init_live_runtime<C: Clock + 'static>(
         "invalid unified starting equity ({session_start_eq})"
     );
 
+    let today = utc_day_from_ms(startup_ms);
     let mut daily_loss = DailyLossGuard::open(
         Some(cfg.daily_loss_state_path.clone()),
         cfg.daily_loss_limit_pct,
         session_start_eq,
-        utc_day_now(),
+        today,
     )?;
-    daily_loss.check(session_start_eq, utc_day_now())?;
+    daily_loss.check(session_start_eq, today)?;
 
     let mut lease = CancelLease::new(
         api.arcus_account().clone(),

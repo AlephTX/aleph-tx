@@ -305,18 +305,20 @@ pub(crate) fn build_cancel_lease_policy(cfg: &ArcusRhTurnoverConfig) -> CancelLe
 }
 
 pub(crate) fn parse_retry_after_ms(msg: &str) -> Option<u64> {
-    if let Some(pos) = msg.find("retryAfterMs") {
-        let tail = &msg[pos + "retryAfterMs".len()..];
-        let digits: String = tail
-            .chars()
-            .skip_while(|c| !c.is_ascii_digit())
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        if let Ok(ms) = digits.parse::<u64>() {
-            return Some(ms);
-        }
+    let (_, tail) = msg.split_once("retryAfterMs")?;
+    let value = tail
+        .trim_start_matches('"')
+        .trim_start()
+        .strip_prefix([':', '='])?
+        .trim_start();
+    let value = value.strip_prefix('"').unwrap_or(value);
+    let digits = value
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | '}' | ']' | ')' | '"'))
+        .next()?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    None
+    digits.parse().ok()
 }
 
 /// Returns `Some(retry_after_ms)` if the error represents HTTP 429 / HTTP 405 / rate limit.
@@ -332,7 +334,8 @@ pub(crate) fn classify_rate_limit_error(err: &anyhow::Error) -> Option<Option<u6
                 return Some(parse_retry_after_ms(message));
             }
             ExecutionError::Uncertain { message, .. }
-                if message.contains("429") || message.contains("405") =>
+                if crate::order_budget::looks_like_rate_limit_error(message)
+                    || crate::order_budget::mentions_http_status(message, "405") =>
             {
                 return Some(parse_retry_after_ms(message));
             }
@@ -346,15 +349,8 @@ pub(crate) fn classify_rate_limit_error(err: &anyhow::Error) -> Option<Option<u6
         return Some(None);
     }
     let text = err.to_string();
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("429")
-        || lower.contains("http 405")
-        || lower.contains("status 405")
-        || lower.contains("rate limit")
-        || lower.contains("rate-limit")
-        || lower.contains("rate_limit")
-        || lower.contains("too many requests")
-        || lower.contains("throttl")
+    if crate::order_budget::looks_like_rate_limit_error(&text)
+        || crate::order_budget::mentions_http_status(&text, "405")
     {
         return Some(parse_retry_after_ms(&text));
     }

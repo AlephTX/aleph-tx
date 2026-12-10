@@ -10,9 +10,13 @@ use anyhow::{Result, ensure};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum L2 depth levels decoded per side on the stack (matches [`ShmDepthSnapshot`]).
 pub const MAX_SHM_DEPTH_LEVELS: usize = 5;
+
+/// Maximum timestamp skew tolerated between async BBO and L2 depth slots when both price and size match at the touch.
+pub const MAX_DEPTH_BBO_SKEW_NS: u64 = 500_000_000;
 
 /// Fixed-capacity stack-allocated `(price, size)` ladder eliminating heap allocations on SHM reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -317,6 +321,7 @@ pub struct GenericShmBookFeed {
     bbo: ShmReader,
     depth: Option<ShmDepthReader>,
     depth_status: DepthStatus,
+    depth_fallback_count: AtomicU64,
     symbol_id: u16,
     primary_exchange_id: u8,
     hedge_exchange_id: u8,
@@ -344,6 +349,7 @@ impl GenericShmBookFeed {
             bbo,
             depth,
             depth_status,
+            depth_fallback_count: AtomicU64::new(0),
             symbol_id,
             primary_exchange_id: cfg.primary_exchange_id,
             hedge_exchange_id: cfg.hedge_exchange_id,
@@ -353,6 +359,11 @@ impl GenericShmBookFeed {
     /// Why L2 depth is (or is not) available, so a caller can log the degradation reason.
     pub fn depth_status(&self) -> &DepthStatus {
         &self.depth_status
+    }
+
+    /// Count of reads where depth was attached yet degraded to L1 BBO.
+    pub fn depth_fallback_count(&self) -> u64 {
+        self.depth_fallback_count.load(Ordering::Relaxed)
     }
 
     /// Synchronously read a paired `[primary, hedge]` book snapshot without holding `!Send` across `.await`.
@@ -498,26 +509,38 @@ impl GenericShmBookFeed {
             return None;
         }
 
-        let (bids, asks) = self
-            .depth
-            .as_ref()
-            .and_then(|depth_reader| depth_reader.read_depth(self.symbol_id, exchange_id))
-            .and_then(|depth_snap| {
-                validated_fast_depth_levels(
-                    &depth_snap,
-                    self.symbol_id,
-                    exchange_id,
-                    msg.timestamp_ns,
-                    msg.bid_price,
-                    msg.ask_price,
-                )
-            })
-            .unwrap_or_else(|| {
-                (
-                    FastPriceLevels::from_l1(msg.bid_price, msg.bid_size),
-                    FastPriceLevels::from_l1(msg.ask_price, msg.ask_size),
-                )
-            });
+        let l1_fallback = || {
+            (
+                FastPriceLevels::from_l1(msg.bid_price, msg.bid_size),
+                FastPriceLevels::from_l1(msg.ask_price, msg.ask_size),
+            )
+        };
+        let (bids, asks) = match self.depth.as_ref() {
+            Some(depth_reader) => {
+                let depth_snap = depth_reader.read_depth(self.symbol_id, exchange_id);
+                let depth_ts_ns = depth_snap.as_ref().map(|s| s.timestamp_ns);
+                if let Some(levels) = depth_snap
+                    .as_ref()
+                    .and_then(|snap| validated_fast_depth_levels(snap, &msg))
+                {
+                    levels
+                } else {
+                    let count = self.depth_fallback_count.fetch_add(1, Ordering::Relaxed) + 1;
+                    if count == 1 || count.is_multiple_of(1_000) {
+                        tracing::warn!(
+                            symbol_id = self.symbol_id,
+                            exchange_id,
+                            bbo_ts_ns = msg.timestamp_ns,
+                            ?depth_ts_ns,
+                            depth_fallback_count = count,
+                            "SHM L2 depth degraded to L1 BBO fallback"
+                        );
+                    }
+                    l1_fallback()
+                }
+            }
+            None => l1_fallback(),
+        };
 
         Some(FastBookSnapshot {
             source_ms: slot_ms,
@@ -566,21 +589,22 @@ fn parse_fast_depth_side(
 
 fn validated_fast_depth_levels(
     snap: &crate::shm_depth_reader::ShmDepthSnapshot,
-    symbol_id: u16,
-    exchange_id: u8,
-    bbo_ts_ns: u64,
-    bid_px: f64,
-    ask_px: f64,
+    bbo: &crate::shm_reader::ShmBboMessage,
 ) -> Option<(FastPriceLevels, FastPriceLevels)> {
-    if snap.symbol_id != symbol_id
-        || snap.exchange_id != exchange_id
-        || snap.timestamp_ns != bbo_ts_ns
+    if snap.symbol_id != bbo.symbol_id
+        || snap.exchange_id != bbo.exchange_id
+        || snap.timestamp_ns == 0
+        || snap.timestamp_ns.abs_diff(bbo.timestamp_ns) > MAX_DEPTH_BBO_SKEW_NS
     {
         return None;
     }
     let bids = parse_fast_depth_side(&snap.bids, true)?;
     let asks = parse_fast_depth_side(&snap.asks, false)?;
-    if bids[0].price >= asks[0].price || bids[0].price != bid_px || asks[0].price != ask_px {
+    if bids[0].price != bbo.bid_price
+        || asks[0].price != bbo.ask_price
+        || bids[0].size != bbo.bid_size
+        || asks[0].size != bbo.ask_size
+    {
         return None;
     }
     Some((bids, asks))
@@ -608,6 +632,64 @@ mod tests {
         }
     }
 
+    fn write_test_bbo_slot(
+        buf: &mut [u8],
+        version_hdr: usize,
+        exch: u8,
+        ts_ms: u64,
+        bid: f64,
+        ask: f64,
+        receipt_ns: u64,
+    ) {
+        let off = version_hdr + usize::from(exch) * 64;
+        buf[off..off + 4].copy_from_slice(&2_u32.to_le_bytes());
+        buf[off + 4] = 1;
+        buf[off + 5] = exch;
+        buf[off + 6..off + 8].copy_from_slice(&0_u16.to_le_bytes());
+        buf[off + 8..off + 16].copy_from_slice(&(ts_ms * 1_000_000).to_le_bytes());
+        buf[off + 16..off + 24].copy_from_slice(&bid.to_le_bytes());
+        buf[off + 24..off + 32].copy_from_slice(&5.0_f64.to_le_bytes());
+        buf[off + 32..off + 40].copy_from_slice(&ask.to_le_bytes());
+        buf[off + 40..off + 48].copy_from_slice(&4.0_f64.to_le_bytes());
+        buf[off + 48..off + 56].copy_from_slice(&receipt_ns.to_ne_bytes());
+    }
+
+    fn write_test_depth_slot(
+        buf: &mut [u8],
+        version_hdr: usize,
+        exch: u8,
+        ts_ms: u64,
+        bids: [(f64, f64); 2],
+        asks: [(f64, f64); 2],
+    ) {
+        let d_off = version_hdr + usize::from(exch) * 256;
+        buf[d_off..d_off + 4].copy_from_slice(&2_u32.to_le_bytes());
+        buf[d_off + 4] = exch;
+        buf[d_off + 6..d_off + 8].copy_from_slice(&0_u16.to_le_bytes());
+        buf[d_off + 16..d_off + 24].copy_from_slice(&(ts_ms * 1_000_000).to_le_bytes());
+        for (i, (px, sz)) in bids.into_iter().enumerate() {
+            let p_off = d_off + 24 + i * 16;
+            buf[p_off..p_off + 8].copy_from_slice(&px.to_le_bytes());
+            buf[p_off + 8..p_off + 16].copy_from_slice(&sz.to_le_bytes());
+        }
+        for (i, (px, sz)) in asks.into_iter().enumerate() {
+            let p_off = d_off + 104 + i * 16;
+            buf[p_off..p_off + 8].copy_from_slice(&px.to_le_bytes());
+            buf[p_off + 8..p_off + 16].copy_from_slice(&sz.to_le_bytes());
+        }
+    }
+
+    fn test_pair_cfg(bbo: &std::path::Path, depth: &std::path::Path) -> ShmPairFeedConfig {
+        ShmPairFeedConfig {
+            enabled: true,
+            bbo_shm_path: bbo.display().to_string(),
+            depth_shm_path: depth.display().to_string(),
+            symbol_id: 0,
+            primary_exchange_id: 7,
+            hedge_exchange_id: 10,
+        }
+    }
+
     #[test]
     fn generic_shm_book_feed_decodes_bbo_depth_and_rejects_crossed_or_zero_slots() {
         let dir = std::env::temp_dir();
@@ -623,56 +705,24 @@ mod tests {
         bbo_buf[version_hdr + 48..version_hdr + 64].copy_from_slice(&SHM_MAGIC_V12);
 
         let now_ms: u64 = 1_700_000_000_000;
-        let write_bbo = |buf: &mut [u8], exch: u8, ts_ms: u64, bid: f64, ask: f64| {
-            let off = version_hdr + usize::from(exch) * 64;
-            buf[off..off + 4].copy_from_slice(&2_u32.to_le_bytes());
-            buf[off + 4] = 1;
-            buf[off + 5] = exch;
-            buf[off + 6..off + 8].copy_from_slice(&0_u16.to_le_bytes());
-            buf[off + 8..off + 16].copy_from_slice(&(ts_ms * 1_000_000).to_le_bytes());
-            buf[off + 16..off + 24].copy_from_slice(&bid.to_le_bytes());
-            buf[off + 24..off + 32].copy_from_slice(&5.0_f64.to_le_bytes());
-            buf[off + 32..off + 40].copy_from_slice(&ask.to_le_bytes());
-            buf[off + 40..off + 48].copy_from_slice(&4.0_f64.to_le_bytes());
-        };
-        write_bbo(&mut bbo_buf, 7, now_ms, 100.0, 100.1);
-        write_bbo(&mut bbo_buf, 10, now_ms, 100.2, 100.3);
+        write_test_bbo_slot(&mut bbo_buf, version_hdr, 7, now_ms, 100.0, 100.1, 0);
+        write_test_bbo_slot(&mut bbo_buf, version_hdr, 10, now_ms, 100.2, 100.3, 0);
         fs::write(&bbo_path, &bbo_buf).unwrap();
 
         let depth_total = version_hdr + NUM_SYMBOLS * NUM_EXCHANGES * 256;
         let mut depth_buf = vec![0_u8; depth_total];
         depth_buf[version_hdr + 184..version_hdr + 200].copy_from_slice(&DEPTH_MAGIC_V12);
-        let d_off = version_hdr + 10 * 256;
-        depth_buf[d_off..d_off + 4].copy_from_slice(&2_u32.to_le_bytes());
-        depth_buf[d_off + 4] = 10;
-        depth_buf[d_off + 6..d_off + 8].copy_from_slice(&0_u16.to_le_bytes());
-        depth_buf[d_off + 16..d_off + 24].copy_from_slice(&(now_ms * 1_000_000).to_le_bytes());
-        for (i, (px, sz)) in [(100.2_f64, 5.0_f64), (100.1_f64, 10.0_f64)]
-            .into_iter()
-            .enumerate()
-        {
-            let p_off = d_off + 24 + i * 16;
-            depth_buf[p_off..p_off + 8].copy_from_slice(&px.to_le_bytes());
-            depth_buf[p_off + 8..p_off + 16].copy_from_slice(&sz.to_le_bytes());
-        }
-        for (i, (px, sz)) in [(100.3_f64, 4.0_f64), (100.4_f64, 8.0_f64)]
-            .into_iter()
-            .enumerate()
-        {
-            let p_off = d_off + 104 + i * 16;
-            depth_buf[p_off..p_off + 8].copy_from_slice(&px.to_le_bytes());
-            depth_buf[p_off + 8..p_off + 16].copy_from_slice(&sz.to_le_bytes());
-        }
+        write_test_depth_slot(
+            &mut depth_buf,
+            version_hdr,
+            10,
+            now_ms,
+            [(100.2, 5.0), (100.1, 10.0)],
+            [(100.3, 4.0), (100.4, 8.0)],
+        );
         fs::write(&depth_path, &depth_buf).unwrap();
 
-        let cfg = ShmPairFeedConfig {
-            enabled: true,
-            bbo_shm_path: bbo_path.display().to_string(),
-            depth_shm_path: depth_path.display().to_string(),
-            symbol_id: 0,
-            primary_exchange_id: 7,
-            hedge_exchange_id: 10,
-        };
+        let cfg = test_pair_cfg(&bbo_path, &depth_path);
         let mut feed = GenericShmBookFeed::open(&cfg).unwrap().unwrap();
         let (p, h) = feed.read_pair().expect("pair read should succeed");
         assert_eq!(p.source_ms, now_ms);
@@ -682,7 +732,7 @@ mod tests {
         assert_eq!(h.asks.len(), 2);
 
         // Crossed slot (bid >= ask) must return None fail-closed.
-        write_bbo(&mut bbo_buf, 7, now_ms + 1, 100.5, 100.1);
+        write_test_bbo_slot(&mut bbo_buf, version_hdr, 7, now_ms + 1, 100.5, 100.1, 0);
         fs::write(&bbo_path, &bbo_buf).unwrap();
         let mut feed2 = GenericShmBookFeed::open(&cfg).unwrap().unwrap();
         assert!(feed2.read_pair().is_none());
@@ -703,56 +753,26 @@ mod tests {
         bbo_buf[version_hdr + 48..version_hdr + 64].copy_from_slice(&SHM_MAGIC_V12);
 
         let now_ms: u64 = 1_700_000_000_000;
-        for (exch, bid, ask) in [(7_u8, 100.0_f64, 100.1_f64), (10_u8, 100.2_f64, 100.3_f64)] {
-            let off = version_hdr + usize::from(exch) * 64;
-            bbo_buf[off..off + 4].copy_from_slice(&2_u32.to_le_bytes());
-            bbo_buf[off + 4] = 1;
-            bbo_buf[off + 5] = exch;
-            bbo_buf[off + 6..off + 8].copy_from_slice(&0_u16.to_le_bytes());
-            bbo_buf[off + 8..off + 16].copy_from_slice(&(now_ms * 1_000_000).to_le_bytes());
-            bbo_buf[off + 16..off + 24].copy_from_slice(&bid.to_le_bytes());
-            bbo_buf[off + 24..off + 32].copy_from_slice(&5.0_f64.to_le_bytes());
-            bbo_buf[off + 32..off + 40].copy_from_slice(&ask.to_le_bytes());
-            bbo_buf[off + 40..off + 48].copy_from_slice(&4.0_f64.to_le_bytes());
-        }
+        write_test_bbo_slot(&mut bbo_buf, version_hdr, 7, now_ms, 100.0, 100.1, 0);
+        write_test_bbo_slot(&mut bbo_buf, version_hdr, 10, now_ms, 100.2, 100.3, 0);
         fs::write(&bbo_path, &bbo_buf).unwrap();
 
         let depth_total = version_hdr + NUM_SYMBOLS * NUM_EXCHANGES * 256;
         let mut depth_buf = vec![0_u8; depth_total];
         depth_buf[version_hdr + 184..version_hdr + 200].copy_from_slice(&DEPTH_MAGIC_V12);
         let d_off = version_hdr + 10 * 256;
-        depth_buf[d_off..d_off + 4].copy_from_slice(&2_u32.to_le_bytes());
-        depth_buf[d_off + 4] = 10;
-        depth_buf[d_off + 6..d_off + 8].copy_from_slice(&0_u16.to_le_bytes());
-        depth_buf[d_off + 16..d_off + 24].copy_from_slice(&(now_ms * 1_000_000).to_le_bytes());
-
         // Case 1: unsorted bid ladder ([100.1, 100.2]) -> falls back safely to L1 BBO [(100.2, 5.0)].
-        for (i, (px, sz)) in [(100.1_f64, 5.0_f64), (100.2_f64, 10.0_f64)]
-            .into_iter()
-            .enumerate()
-        {
-            let p_off = d_off + 24 + i * 16;
-            depth_buf[p_off..p_off + 8].copy_from_slice(&px.to_le_bytes());
-            depth_buf[p_off + 8..p_off + 16].copy_from_slice(&sz.to_le_bytes());
-        }
-        for (i, (px, sz)) in [(100.3_f64, 4.0_f64), (100.4_f64, 8.0_f64)]
-            .into_iter()
-            .enumerate()
-        {
-            let p_off = d_off + 104 + i * 16;
-            depth_buf[p_off..p_off + 8].copy_from_slice(&px.to_le_bytes());
-            depth_buf[p_off + 8..p_off + 16].copy_from_slice(&sz.to_le_bytes());
-        }
+        write_test_depth_slot(
+            &mut depth_buf,
+            version_hdr,
+            10,
+            now_ms,
+            [(100.1, 5.0), (100.2, 10.0)],
+            [(100.3, 4.0), (100.4, 8.0)],
+        );
         fs::write(&depth_path, &depth_buf).unwrap();
 
-        let cfg = ShmPairFeedConfig {
-            enabled: true,
-            bbo_shm_path: bbo_path.display().to_string(),
-            depth_shm_path: depth_path.display().to_string(),
-            symbol_id: 0,
-            primary_exchange_id: 7,
-            hedge_exchange_id: 10,
-        };
+        let cfg = test_pair_cfg(&bbo_path, &depth_path);
         let mut feed = GenericShmBookFeed::open(&cfg).unwrap().unwrap();
         let (_, h) = feed.read_pair().expect("pair should fall back to valid L1");
         assert_eq!(h.bids.len(), 1);
@@ -767,23 +787,45 @@ mod tests {
         assert_eq!(h2.bids.len(), 1);
         assert_eq!(h2.bids[0].0, Decimal::from_f64_retain(100.2).unwrap());
 
-        // Case 3: Depth timestamp mismatch vs L1 timestamp falls back cleanly to L1.
-        for (i, (px, sz)) in [(100.2_f64, 5.0_f64), (100.1_f64, 10.0_f64)]
-            .into_iter()
-            .enumerate()
-        {
-            let p_off = d_off + 24 + i * 16;
-            depth_buf[p_off..p_off + 8].copy_from_slice(&px.to_le_bytes());
-            depth_buf[p_off + 8..p_off + 16].copy_from_slice(&sz.to_le_bytes());
-        }
-        depth_buf[d_off + 16..d_off + 24]
-            .copy_from_slice(&((now_ms + 5) * 1_000_000).to_le_bytes());
+        // Case 3: Async depth within MAX_DEPTH_BBO_SKEW_NS (50ms) stays L2 when top prices match;
+        // skew beyond MAX_DEPTH_BBO_SKEW_NS (600ms) falls back to L1 and bumps fallback counter.
+        write_test_depth_slot(
+            &mut depth_buf,
+            version_hdr,
+            10,
+            now_ms + 50,
+            [(100.2, 5.0), (100.1, 10.0)],
+            [(100.3, 4.0), (100.4, 8.0)],
+        );
         fs::write(&depth_path, &depth_buf).unwrap();
-        let (_, h3) = feed
-            .read_pair()
-            .expect("mismatched-clock L2 falls back to L1");
+        let before_fb = feed.depth_fallback_count();
+        let h_skew_ok = feed
+            .read_exchange(10)
+            .expect("bounded async depth skew should stay L2");
+        assert_eq!(h_skew_ok.bids.len(), 2);
+        assert_eq!(h_skew_ok.asks.len(), 2);
+        assert_eq!(feed.depth_fallback_count(), before_fb);
+
+        depth_buf[d_off + 16..d_off + 24]
+            .copy_from_slice(&((now_ms + 600) * 1_000_000).to_le_bytes());
+        fs::write(&depth_path, &depth_buf).unwrap();
+        let h3 = feed
+            .read_exchange(10)
+            .expect("excessive-skew L2 falls back to L1");
         assert_eq!(h3.bids.len(), 1);
         assert_eq!(h3.asks.len(), 1);
+        assert_eq!(feed.depth_fallback_count(), before_fb + 1);
+
+        // A previous large queue at the same price cannot supply liquidity after a touch update.
+        let px_start = d_off + 24;
+        depth_buf[d_off + 16..d_off + 24]
+            .copy_from_slice(&((now_ms - 50) * 1_000_000).to_le_bytes());
+        depth_buf[px_start + 8..px_start + 16].copy_from_slice(&500.0_f64.to_le_bytes());
+        fs::write(&depth_path, &depth_buf).unwrap();
+        let current = feed.read_exchange_fast(10).unwrap();
+        assert_eq!(current.bids.len(), 1);
+        assert_eq!(current.bids[0].size, 5.0);
+        assert_eq!(feed.depth_fallback_count(), before_fb + 2);
     }
 
     #[test]
@@ -801,18 +843,8 @@ mod tests {
         bbo_buf[version_hdr + 48..version_hdr + 64].copy_from_slice(&SHM_MAGIC_V12);
 
         let now_ms: u64 = 1_700_000_000_000;
-        for (exch, bid, ask) in [(7_u8, 100.0_f64, 100.1_f64), (10_u8, 100.2_f64, 100.3_f64)] {
-            let off = version_hdr + usize::from(exch) * 64;
-            bbo_buf[off..off + 4].copy_from_slice(&2_u32.to_le_bytes());
-            bbo_buf[off + 4] = 1;
-            bbo_buf[off + 5] = exch;
-            bbo_buf[off + 6..off + 8].copy_from_slice(&0_u16.to_le_bytes());
-            bbo_buf[off + 8..off + 16].copy_from_slice(&(now_ms * 1_000_000).to_le_bytes());
-            bbo_buf[off + 16..off + 24].copy_from_slice(&bid.to_le_bytes());
-            bbo_buf[off + 24..off + 32].copy_from_slice(&5.0_f64.to_le_bytes());
-            bbo_buf[off + 32..off + 40].copy_from_slice(&ask.to_le_bytes());
-            bbo_buf[off + 40..off + 48].copy_from_slice(&4.0_f64.to_le_bytes());
-        }
+        write_test_bbo_slot(&mut bbo_buf, version_hdr, 7, now_ms, 100.0, 100.1, 0);
+        write_test_bbo_slot(&mut bbo_buf, version_hdr, 10, now_ms, 100.2, 100.3, 0);
         fs::write(&bbo_path, &bbo_buf).unwrap();
 
         // Correct size depth file, but WRONG magic -> ShmDepthReader::open returns Err.
@@ -821,14 +853,7 @@ mod tests {
         depth_buf[version_hdr + 184..version_hdr + 200].copy_from_slice(b"ALEPHTX_DEP_BAD\0");
         fs::write(&depth_path, &depth_buf).unwrap();
 
-        let cfg = ShmPairFeedConfig {
-            enabled: true,
-            bbo_shm_path: bbo_path.display().to_string(),
-            depth_shm_path: depth_path.display().to_string(),
-            symbol_id: 0,
-            primary_exchange_id: 7,
-            hedge_exchange_id: 10,
-        };
+        let cfg = test_pair_cfg(&bbo_path, &depth_path);
         let mut feed = GenericShmBookFeed::open(&cfg).unwrap().unwrap();
 
         // Degradation is observable with a reason rather than a silent None.
@@ -862,44 +887,21 @@ mod tests {
         bbo_buf[version_hdr + 48..version_hdr + 64].copy_from_slice(&SHM_MAGIC_V12);
 
         let now_ms: u64 = 1_700_000_000_000;
-        for (exch, bid, ask) in [(7_u8, 100.0_f64, 100.1_f64), (10_u8, 100.2_f64, 100.3_f64)] {
-            let off = version_hdr + usize::from(exch) * 64;
-            bbo_buf[off..off + 4].copy_from_slice(&2_u32.to_le_bytes());
-            bbo_buf[off + 4] = 1;
-            bbo_buf[off + 5] = exch;
-            bbo_buf[off + 6..off + 8].copy_from_slice(&0_u16.to_le_bytes());
-            bbo_buf[off + 8..off + 16].copy_from_slice(&(now_ms * 1_000_000).to_le_bytes());
-            bbo_buf[off + 16..off + 24].copy_from_slice(&bid.to_le_bytes());
-            bbo_buf[off + 24..off + 32].copy_from_slice(&5.0_f64.to_le_bytes());
-            bbo_buf[off + 32..off + 40].copy_from_slice(&ask.to_le_bytes());
-            bbo_buf[off + 40..off + 48].copy_from_slice(&4.0_f64.to_le_bytes());
-        }
+        write_test_bbo_slot(&mut bbo_buf, version_hdr, 7, now_ms, 100.0, 100.1, 0);
+        write_test_bbo_slot(&mut bbo_buf, version_hdr, 10, now_ms, 100.2, 100.3, 0);
         fs::write(&bbo_path, &bbo_buf).unwrap();
 
         let depth_total = version_hdr + NUM_SYMBOLS * NUM_EXCHANGES * 256;
         let mut depth_buf = vec![0_u8; depth_total];
         depth_buf[version_hdr + 184..version_hdr + 200].copy_from_slice(&DEPTH_MAGIC_V12);
-        let d_off = version_hdr + 10 * 256;
-        depth_buf[d_off..d_off + 4].copy_from_slice(&2_u32.to_le_bytes());
-        depth_buf[d_off + 4] = 10;
-        depth_buf[d_off + 6..d_off + 8].copy_from_slice(&0_u16.to_le_bytes());
-        depth_buf[d_off + 16..d_off + 24].copy_from_slice(&(now_ms * 1_000_000).to_le_bytes());
-        for (i, (px, sz)) in [(100.2_f64, 5.0_f64), (100.1_f64, 9.0_f64)]
-            .into_iter()
-            .enumerate()
-        {
-            let p_off = d_off + 24 + i * 16;
-            depth_buf[p_off..p_off + 8].copy_from_slice(&px.to_le_bytes());
-            depth_buf[p_off + 8..p_off + 16].copy_from_slice(&sz.to_le_bytes());
-        }
-        for (i, (px, sz)) in [(100.3_f64, 4.0_f64), (100.4_f64, 8.0_f64)]
-            .into_iter()
-            .enumerate()
-        {
-            let p_off = d_off + 104 + i * 16;
-            depth_buf[p_off..p_off + 8].copy_from_slice(&px.to_le_bytes());
-            depth_buf[p_off + 8..p_off + 16].copy_from_slice(&sz.to_le_bytes());
-        }
+        write_test_depth_slot(
+            &mut depth_buf,
+            version_hdr,
+            10,
+            now_ms,
+            [(100.2, 5.0), (100.1, 9.0)],
+            [(100.3, 4.0), (100.4, 8.0)],
+        );
         fs::write(&depth_path, &depth_buf).unwrap();
 
         let cfg = ShmPairFeedConfig {
@@ -951,21 +953,16 @@ mod tests {
 
         let src_ms: u64 = 1_700_000_000_000;
         let rx_ms_primary: u64 = 1_700_000_000_123;
-        let write_slot = |buf: &mut [u8], exch: u8, receipt_ns: u64| {
-            let off = version_hdr + usize::from(exch) * 64;
-            buf[off..off + 4].copy_from_slice(&2_u32.to_le_bytes());
-            buf[off + 4] = 1;
-            buf[off + 5] = exch;
-            buf[off + 6..off + 8].copy_from_slice(&0_u16.to_le_bytes());
-            buf[off + 8..off + 16].copy_from_slice(&(src_ms * 1_000_000).to_le_bytes());
-            buf[off + 16..off + 24].copy_from_slice(&100.0_f64.to_le_bytes());
-            buf[off + 24..off + 32].copy_from_slice(&5.0_f64.to_le_bytes());
-            buf[off + 32..off + 40].copy_from_slice(&100.1_f64.to_le_bytes());
-            buf[off + 40..off + 48].copy_from_slice(&4.0_f64.to_le_bytes());
-            buf[off + 48..off + 56].copy_from_slice(&receipt_ns.to_ne_bytes());
-        };
-        write_slot(&mut bbo_buf, 7, rx_ms_primary * 1_000_000 + 456_789);
-        write_slot(&mut bbo_buf, 10, 0); // Legacy V12 slot without receipt clock.
+        write_test_bbo_slot(
+            &mut bbo_buf,
+            version_hdr,
+            7,
+            src_ms,
+            100.0,
+            100.1,
+            rx_ms_primary * 1_000_000 + 456_789,
+        );
+        write_test_bbo_slot(&mut bbo_buf, version_hdr, 10, src_ms, 100.0, 100.1, 0);
         fs::write(&bbo_path, &bbo_buf).unwrap();
 
         let cfg = ShmPairFeedConfig {

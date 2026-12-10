@@ -357,6 +357,55 @@ func TestArcusParsesBBOChannel(t *testing.T) {
 	}
 }
 
+func TestArcusEmptyBBOAdvancesDepthWatermarkAgainstStaleL2(t *testing.T) {
+	arc, matrix, depth := newArcusBBOTestFeed(t, "arcus-empty-bbo-depth-wm")
+	states := make(map[uint16]arcusSymbolState)
+	now := time.UnixMicro(1_795_691_151_000_000)
+
+	if err := arc.handleMessage(arcusL2Frame(1795691150100000, 100, "60415.0", "60415.5"), now, states); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := depth.ReadDepth(1, ExchangeArcus); !ok {
+		t.Fatal("expected initial l2 depth publication")
+	}
+
+	empty := []byte(`{"type":"channel_data","channel":"bbo","id":"BTC-USD","contents":{"bestBid":null,"bestAsk":{"price":"60415.5","size":"1"},"timestamp":1795691150200000,"globalSequenceId":200}}`)
+	if err := arc.handleMessage(empty, now, states); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := matrix.ReadBBO(ExchangeArcus, 1); ok {
+		t.Fatal("empty bbo side did not invalidate bbo")
+	}
+	if _, ok := depth.ReadDepth(1, ExchangeArcus); ok {
+		t.Fatal("empty bbo side did not invalidate depth")
+	}
+	if st := states[1]; st.bboSeq != 200 || st.depthSeq != 200 || st.depthTsUs != 1795691150200000 {
+		t.Fatalf("empty bbo did not advance depth watermark: %+v", st)
+	}
+
+	// An older delayed l2 frame (seq 150 between 100 and 200) must not resurrect either BBO or depth.
+	if err := arc.handleMessage(arcusL2Frame(1795691150150000, 150, "60414.0", "60416.0"), now, states); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := matrix.ReadBBO(ExchangeArcus, 1); ok {
+		t.Fatal("stale l2 resurrected invalidated bbo")
+	}
+	if _, ok := depth.ReadDepth(1, ExchangeArcus); ok {
+		t.Fatal("stale l2 resurrected invalidated depth after empty bbo")
+	}
+
+	// A strictly newer l2 frame restores both BBO and depth cleanly.
+	if err := arc.handleMessage(arcusL2Frame(1795691150250000, 250, "60416.0", "60416.5"), now, states); err != nil {
+		t.Fatal(err)
+	}
+	if bbo, ok := matrix.ReadBBO(ExchangeArcus, 1); !ok || bbo.BidPrice != 60416.0 {
+		t.Fatalf("newer l2 did not restore bbo: ok=%v %+v", ok, bbo)
+	}
+	if d, ok := depth.ReadDepth(1, ExchangeArcus); !ok || d.Bids[0].Price != 60416.0 {
+		t.Fatalf("newer l2 did not restore depth: ok=%v %+v", ok, d)
+	}
+}
+
 func TestArcusSequenceGuardKeepsFresherBBO(t *testing.T) {
 	arc, matrix, depth := newArcusBBOTestFeed(t, "arcus-bbo-seq")
 	states := make(map[uint16]arcusSymbolState)

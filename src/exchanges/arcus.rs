@@ -206,6 +206,8 @@ pub struct ModifyOrder<'a> {
     pub price: Decimal,
     pub time_in_force: TimeInForce,
     pub reduce_only: bool,
+    /// Echoed placement expiry in Unix microseconds; callers must pass the resting order's expiry.
+    pub good_til_time_us: Option<u64>,
 }
 
 /// Timestamp and signature headers must accompany this exact body.
@@ -329,17 +331,16 @@ impl ArcusSigner {
         }))
     }
 
-    /// Sign an Arcus `modifyOrder` (`op = 3`) payload using the standard 40-day `goodTilTime`.
+    /// Sign an Arcus `modifyOrder` (`op = 3`) payload using the resting order's explicit `goodTilTime`.
     pub fn modify_limit(
         &self,
         market: &Market,
         order: ModifyOrder<'_>,
         timestamp_ns: u64,
     ) -> Result<SignedRequest> {
-        const FORTY_DAYS_US: u64 = 40 * 86_400 * 1_000_000;
-        let expiry_us = (timestamp_ns / 1_000)
-            .checked_add(FORTY_DAYS_US)
-            .context("Arcus modify expiry overflow")?;
+        let expiry_us = order
+            .good_til_time_us
+            .context("Arcus modify requires the resting order's goodTilTime from placement")?;
         self.modify_limit_with_expiry(market, order, expiry_us, timestamp_ns)
     }
 
@@ -378,13 +379,13 @@ impl ArcusSigner {
                         >= market.min_order_notional),
             "Arcus size/notional outside market limits"
         );
+        ensure!(
+            good_til_time_us > timestamp_ns / 1_000,
+            "Arcus modify goodTilTime must be after clientTime"
+        );
         let expiry_ns = good_til_time_us
             .checked_mul(1_000)
             .context("Arcus modify expiry overflow")?;
-        ensure!(
-            expiry_ns > timestamp_ns,
-            "Arcus modify goodTilTime must be in the future"
-        );
         // Canonical op=3 payload with strict lexical field ordering.
         #[derive(Serialize)]
         struct Payload<'a> {
@@ -760,56 +761,53 @@ mod tests {
     fn modify_limit_signs_exact_op3_payload_and_body_schema() {
         let signer = ArcusSigner::new(SigningKey::from_bytes(&[7; 32]), ADDRESS, 2).unwrap();
         let m = market();
-
-        let by_cid = signer
-            .modify_limit(
-                &m,
-                ModifyOrder {
-                    target: ModifyTarget::ClientId("a-0001-000000000007"),
-                    side: Side::Buy,
-                    quantity: Decimal::new(3, 3),
-                    price: Decimal::new(600005, 1),
-                    time_in_force: TimeInForce::Alo,
-                    reduce_only: false,
-                },
-                TS,
-            )
-            .unwrap();
-        assert_eq!(by_cid.path, "/v1/modifyOrder");
-        assert_eq!(by_cid.body["side"], "BUY");
-        assert!(by_cid.body.get("orderSide").is_none());
-        assert!(by_cid.body.get("orderType").is_none());
-        assert!(by_cid.body.get("timestamp").is_none());
-        assert_eq!(by_cid.body["clientTime"], TS.to_string());
+        let base = ModifyOrder {
+            target: ModifyTarget::ClientId("a-0001-000000000007"),
+            side: Side::Buy,
+            quantity: Decimal::new(3, 3),
+            price: Decimal::new(600005, 1),
+            time_in_force: TimeInForce::Alo,
+            reduce_only: false,
+            good_til_time_us: Some(1_803_456_000_000_000),
+        };
+        let by_cid = signer.modify_limit(&m, base.clone(), TS).unwrap();
+        assert!(by_cid.path == "/v1/modifyOrder" && by_cid.body["side"] == "BUY");
+        assert!(
+            by_cid.body["clientTime"] == "1800000000000000000"
+                && by_cid.body["reduceOnly"] == false
+        );
         assert_eq!(by_cid.body["goodTilTime"], "1803456000000000");
-        assert_eq!(by_cid.body["reduceOnly"], false);
         assert_eq!(by_cid.body["clientId"], "a-0001-000000000007");
-        assert!(by_cid.body.get("orderId").is_none());
         assert_eq!(by_cid.body.as_object().unwrap().len(), 11);
+        for k in ["orderSide", "orderType", "timestamp", "orderId"] {
+            assert!(by_cid.body.get(k).is_none());
+        }
         verify(
             &signer,
             &by_cid,
             br#"{"ad":"0x11111111111111111111111111111111111111ab","ai":2,"c":"a-0001-000000000007","ct":1800000000000000000,"g":1803456000000000000,"m":1,"op":3,"p":600005,"q":3,"r":0,"s":0,"t":3,"v":1}"#,
         );
-
-        let by_oid = signer
-            .modify_limit(
-                &m,
-                ModifyOrder {
-                    target: ModifyTarget::OrderId("ord-999"),
-                    side: Side::Sell,
-                    quantity: Decimal::new(2, 3),
-                    price: Decimal::new(600010, 1),
-                    time_in_force: TimeInForce::Gtt,
-                    reduce_only: true,
-                },
-                TS,
-            )
-            .unwrap();
-        assert_eq!(by_oid.body["orderId"], "ord-999");
-        assert!(by_oid.body.get("clientId").is_none());
-        assert_eq!(by_oid.body["side"], "SELL");
-        assert_eq!(by_oid.body.as_object().unwrap().len(), 11);
+        for (gtt, msg) in [
+            (None, "from placement"),
+            (Some(TS / 1_000), "after clientTime"),
+        ] {
+            let mut bad = base.clone();
+            bad.good_til_time_us = gtt;
+            let err = signer.modify_limit(&m, bad, TS).err().unwrap();
+            assert!(err.to_string().contains(msg), "{err}");
+        }
+        let oid_ord = ModifyOrder {
+            target: ModifyTarget::OrderId("ord-999"),
+            side: Side::Sell,
+            quantity: Decimal::new(2, 3),
+            price: Decimal::new(600010, 1),
+            time_in_force: TimeInForce::Gtt,
+            reduce_only: true,
+            ..base
+        };
+        let by_oid = signer.modify_limit(&m, oid_ord, TS).unwrap();
+        assert!(by_oid.body["orderId"] == "ord-999" && by_oid.body.get("clientId").is_none());
+        assert!(by_oid.body["side"] == "SELL" && by_oid.body.as_object().unwrap().len() == 11);
         verify(
             &signer,
             &by_oid,

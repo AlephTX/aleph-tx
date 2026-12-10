@@ -412,12 +412,10 @@ impl PersistentHaltGate {
 
     pub(crate) fn classify_error(err_msg: &str) -> HaltClassification {
         let lower = err_msg.to_ascii_lowercase();
-        if lower.contains("429")
-            || lower.contains("rate limit")
-            || lower.contains("too many requests")
+        if crate::order_budget::looks_like_rate_limit_error(err_msg)
             || lower.contains("timeout")
             || lower.contains("temporarily unavailable")
-            || lower.contains("503")
+            || crate::order_budget::mentions_http_status(err_msg, "503")
             || lower.contains("connection reset")
         {
             HaltClassification::AutoResumeTransient {

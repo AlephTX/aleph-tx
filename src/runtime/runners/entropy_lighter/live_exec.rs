@@ -1,14 +1,16 @@
-use super::FlattenOutcome;
-use super::passive_entry::{PassiveEntryMonitor, passive_wait_budget_for_order};
-use super::reconcile::{
-    LegDispatchError, TrackedReservation, handle_entropy_statuses, settle_dispatched_leg_outcome,
-    tracked_meta,
-};
-use super::reconcile_watermark::VenuePositionWatermarkGuard;
 #[cfg(test)]
 pub(crate) use super::shutdown::verify_shutdown_venue_state;
-use super::telemetry::PostFillMarkoutTracker;
-use super::venues::LiveHandles;
+use super::{
+    FlattenOutcome,
+    passive_entry::{PassiveEntryMonitor, passive_wait_budget_for_order},
+    reconcile::{
+        LegDispatchError, TrackedReservation, handle_entropy_statuses,
+        settle_dispatched_leg_outcome, tracked_meta,
+    },
+    reconcile_watermark::VenuePositionWatermarkGuard,
+    telemetry::PostFillMarkoutTracker,
+    venues::LiveHandles,
+};
 use crate::daily_loss::DailyLossGuard;
 use crate::exchange::{
     OrderParams as LighterOrderParams, OrderType as LighterOrderType, Side as LighterSide,
@@ -65,40 +67,6 @@ pub(crate) struct LiveLegOrder<'a> {
     pub(crate) time_in_force: OmsTimeInForce,
     pub(crate) now_ms: u64,
     pub(crate) daily_loss_breached: bool,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn settle_markout_post_fill(
-    tracker: &mut super::telemetry::PostFillMarkoutTracker,
-    shm_feed: &mut Option<super::ShmBookFeed>,
-    handles: &LiveHandles,
-    cfg: &EntropyLighterConfig,
-    clock: &SystemClock,
-    markout_path: Option<&std::path::PathBuf>,
-    order_req: &LiveLegOrder<'_>,
-    done_ms: u64,
-    filled_qty: Decimal,
-    avg_px: Decimal,
-    prev_books: (NormalizedLegBook, NormalizedLegBook),
-) -> (NormalizedLegBook, NormalizedLegBook) {
-    tracker.record_if_filled(
-        cfg,
-        order_req.client_id,
-        order_req.leg,
-        order_req.is_buy,
-        order_req.reduce_only,
-        done_ms,
-        filled_qty,
-        avg_px,
-        &prev_books.0,
-        &prev_books.1,
-        markout_path,
-    );
-    let post = super::venues::fetch_live_books(shm_feed, handles, cfg, done_ms, clock)
-        .await
-        .unwrap_or(prev_books);
-    tracker.poll_and_emit(done_ms, &post.0, &post.1, markout_path);
-    post
 }
 
 pub(in crate::runtime::runners) use super::portfolio_slot::{
@@ -178,11 +146,7 @@ pub(crate) async fn flatten_residual_positions_live(
             };
             let slip = Decimal::from_f64_retain(cfg.orphan_unwind.flatten_slippage_bps / 10_000.0)
                 .unwrap_or(Decimal::ZERO);
-            let px = if flatten_buy {
-                touch * (Decimal::ONE + slip)
-            } else {
-                touch * (Decimal::ONE - slip)
-            };
+            let px = touch * (Decimal::ONE + if flatten_buy { slip } else { -slip });
             match ctx.handles.constraints.quantize_leg_qty(leg, inv.abs()) {
                 Ok(q) if q > Decimal::ZERO => {
                     let cid = ctx.engine.allocate_client_id(leg);
@@ -201,15 +165,19 @@ pub(crate) async fn flatten_residual_positions_live(
                     match execute_live_leg(ctx, &leg_order).await {
                         Ok((filled, _, _, _)) => {
                             if filled > Decimal::ZERO {
-                                let signed = if flatten_buy { filled } else { -filled };
-                                let (mut inv_e, mut inv_l) =
-                                    (ctx.engine.inv_entropy(), ctx.engine.inv_lighter());
-                                match leg {
-                                    SequentialLeg::Entropy => inv_e += signed,
-                                    SequentialLeg::Lighter => inv_l += signed,
+                                let mut inv = (ctx.engine.inv_entropy(), ctx.engine.inv_lighter());
+                                let leg_inv = match leg {
+                                    SequentialLeg::Entropy => inv.0,
+                                    SequentialLeg::Lighter => inv.1,
+                                };
+                                let new_inv = leg_inv + if flatten_buy { filled } else { -filled };
+                                if matches!(leg, SequentialLeg::Entropy) {
+                                    inv.0 = new_inv
+                                } else {
+                                    inv.1 = new_inv
                                 }
                                 let ts = ctx.clock.now_unix_ms().max(now_ms);
-                                ctx.engine.reconcile_positions(inv_e, inv_l, ts, ts, ts);
+                                ctx.engine.reconcile_positions(inv.0, inv.1, ts, ts, ts);
                             }
                         }
                         Err(err) => {
@@ -250,9 +218,10 @@ fn quantize_live_leg_order(
 ) -> Result<QuantizedLiveLeg> {
     match order_req.leg {
         SequentialLeg::Entropy => {
-            let hl_tif = match order_req.time_in_force {
-                OmsTimeInForce::Alo => HlTif::Alo,
-                OmsTimeInForce::Ioc | OmsTimeInForce::Gtt | OmsTimeInForce::Fok => HlTif::Ioc,
+            let hl_tif = if order_req.time_in_force.is_post_only() {
+                HlTif::Alo
+            } else {
+                HlTif::Ioc
             };
             let hl_order = ctx.handles.hl_market.asset.normalize_order(PerpOrder {
                 is_buy: order_req.is_buy,
@@ -328,26 +297,25 @@ pub(crate) async fn execute_live_leg_monitored(
         );
     }
     let slippage_bps = sanitize_slippage_bps(ctx.engine.config().slippage_bps);
-    let cur_exp = ctx
+    let px_f = quantized.norm_px.to_f64().unwrap_or(0.0);
+    let max_inv = ctx
         .engine
         .inv_entropy()
         .abs()
-        .max(ctx.engine.inv_lighter().abs())
-        .to_f64()
-        .unwrap_or(0.0)
-        * quantized.norm_px.to_f64().unwrap_or(0.0);
-    let add_exp =
-        quantized.norm_qty.to_f64().unwrap_or(0.0) * quantized.norm_px.to_f64().unwrap_or(0.0);
+        .max(ctx.engine.inv_lighter().abs());
+    let cur_exp = max_inv.to_f64().unwrap_or(0.0) * px_f;
+    let add_exp = quantized.norm_qty.to_f64().unwrap_or(0.0) * px_f;
+    let side = if order_req.is_buy {
+        OmsSide::Buy
+    } else {
+        OmsSide::Sell
+    };
     let reserved = build_and_reserve_intent(
         TypestateDraftParams {
             client_id: order_req.client_id.to_owned(),
             venue_id: order_req.leg.venue_id(),
             market_id: aleph_domain::VenueMarketId(quantized.market_id),
-            side: if order_req.is_buy {
-                OmsSide::Buy
-            } else {
-                OmsSide::Sell
-            },
+            side,
             time_in_force: order_req.time_in_force,
             reduce_only: order_req.reduce_only,
             price_ticks: quantized.price_ticks,
@@ -744,7 +712,7 @@ pub(super) async fn drive_live_orphan_unwind(
         let done_ms = ctx.clock.now_unix_ms();
         let now_mono = ctx.clock.now_monotonic_ns().0;
         let done_mono_ns = now_mono.saturating_sub(ctx.started_mono_ns);
-        books = settle_markout_post_fill(
+        books = super::live::settle_markout_post_fill(
             markout_tracker,
             shm_feed,
             ctx.handles,
@@ -752,6 +720,7 @@ pub(super) async fn drive_live_orphan_unwind(
             ctx.clock,
             markout_path,
             &req,
+            oid.as_deref(),
             done_ms,
             filled,
             avg_px,

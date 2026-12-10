@@ -197,6 +197,7 @@ pub enum LighterWsOp {
         tx_type: u8,
         tx_info: serde_json::Value,
         client_order_index: Option<i64>,
+        local_request_tag: Option<String>,
         is_cancel: bool,
     },
     SendTxBatch {
@@ -206,39 +207,9 @@ pub enum LighterWsOp {
     },
 }
 
+mod constructors;
+
 impl LighterWsOp {
-    /// Construct and validate a single `jsonapi/sendtx` operation.
-    pub fn send_tx(
-        tx_type: u8,
-        tx_info: serde_json::Value,
-        client_order_index: Option<i64>,
-        is_cancel: bool,
-    ) -> Result<Self> {
-        let op = Self::SendTx {
-            tx_type,
-            tx_info,
-            client_order_index,
-            is_cancel,
-        };
-        op.validate()?;
-        Ok(op)
-    }
-
-    /// Construct and validate a batched `jsonapi/sendtxbatch` operation (1..=50 transactions).
-    pub fn send_tx_batch(
-        tx_types: Vec<u8>,
-        tx_infos: Vec<serde_json::Value>,
-        is_cancel: bool,
-    ) -> Result<Self> {
-        let op = Self::SendTxBatch {
-            tx_types,
-            tx_infos,
-            is_cancel,
-        };
-        op.validate()?;
-        Ok(op)
-    }
-
     /// Validate operation invariants (`client_order_index` range and batch bounds).
     pub fn validate(&self) -> Result<()> {
         match self {
@@ -922,8 +893,13 @@ impl WsPostCodec<LighterWsOp> for LighterWsCodec {
         op.lane()
     }
 
-    fn client_id_of<'a>(&self, _op: &'a LighterWsOp) -> Option<&'a str> {
-        None
+    fn client_id_of<'a>(&self, op: &'a LighterWsOp) -> Option<&'a str> {
+        match op {
+            LighterWsOp::SendTx {
+                local_request_tag, ..
+            } => local_request_tag.as_deref(),
+            LighterWsOp::SendTxBatch { .. } => None,
+        }
     }
 }
 

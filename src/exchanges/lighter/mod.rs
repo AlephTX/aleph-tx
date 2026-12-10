@@ -8,6 +8,7 @@ pub mod ws_codec;
 #[cfg(test)]
 mod ws_ext_tests;
 pub mod ws_session;
+mod ws_session_helpers;
 #[cfg(test)]
 mod ws_session_rollover_tests;
 #[cfg(test)]

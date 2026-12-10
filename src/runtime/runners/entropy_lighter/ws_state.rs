@@ -234,6 +234,25 @@ impl SharedHlPrivateWs {
             .cloned()
     }
 
+    /// Return the latest non-zero exchange fill timestamp (`UserFill.time` in Unix ms)
+    /// observed on the HL private `userFills` WS cache for `cloid` or `oid`.
+    pub(crate) fn latest_fill_time_ms(&self, cloid: &str, oid: Option<u64>) -> Option<u64> {
+        let g = self.cache.lock();
+        let by_cloid = g
+            .fills_by_cloid
+            .map
+            .get(cloid)
+            .and_then(|fills| fills.iter().map(|f| f.time).filter(|&t| t > 0).max());
+        by_cloid.or_else(|| {
+            oid.and_then(|id| {
+                g.fills_by_oid
+                    .map
+                    .get(&id)
+                    .and_then(|fills| fills.iter().map(|f| f.time).filter(|&t| t > 0).max())
+            })
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn fills_for(&self, cloid: &str, oid: u64) -> Vec<UserFill> {
         let g = self.cache.lock();
@@ -266,6 +285,33 @@ pub(in crate::runtime::runners) struct EntropyLighterWsBundle {
     pub(in crate::runtime::runners) hl_ws: Option<SharedHlPrivateWs>,
     pub(in crate::runtime::runners) hl_exec_ws: Option<Arc<AsyncMutex<HyperliquidWsExecSession>>>,
     pub(in crate::runtime::runners) lighter_ws: Option<Arc<AsyncMutex<LighterWsSession>>>,
+}
+
+impl EntropyLighterWsBundle {
+    /// Resolve the best available exchange fill timestamp for post-fill markout anchoring
+    /// without network I/O. Lighter requires a per-trade timestamp for the signed order.
+    pub(in crate::runtime::runners) async fn resolve_venue_fill_ms(
+        &self,
+        leg: crate::strategy::sequential_basis::SequentialLeg,
+        cloid: &str,
+        oid: Option<&str>,
+    ) -> Option<(u64, &'static str)> {
+        match leg {
+            crate::strategy::sequential_basis::SequentialLeg::Entropy => {
+                let parsed_oid = oid.and_then(|s| s.parse::<u64>().ok());
+                self.hl_ws
+                    .as_ref()?
+                    .latest_fill_time_ms(cloid, parsed_oid)
+                    .map(|ts| (ts, "hl_ws_user_fill"))
+            }
+            crate::strategy::sequential_basis::SequentialLeg::Lighter => {
+                let ws_arc = self.lighter_ws.as_ref()?;
+                let ws = ws_arc.lock().await;
+                ws.last_fill_time_for_signed_order(oid?)
+                    .map(|ts| (ts, "lighter_ws_transaction_time"))
+            }
+        }
+    }
 }
 
 impl EntropyLighterWsBundle {
@@ -373,7 +419,7 @@ impl EntropyLighterWsBundle {
     {
         if let Some(ref ws_arc) = self.lighter_ws {
             let mut ws = ws_arc.lock().await;
-            let transport = if ws.has_exec_transport() && (ws.is_ws_ready() || params.reduce_only) {
+            let transport = if ws.can_submit_via_ws() && (ws.is_ws_ready() || params.reduce_only) {
                 "lighter_ws"
             } else {
                 "rest_fallback"
@@ -390,6 +436,9 @@ impl EntropyLighterWsBundle {
             | Err(PlaceOrderPreSendError::PreSubmit(ref err)) = res
             {
                 self.waf_breaker.observe_error(err, clock.now_unix_ms());
+            }
+            if let Ok(receipt) = &res {
+                ws.remember_signed_order(receipt.tx_hash.clone(), receipt.client_order_index);
             }
             return (res, transport);
         }
@@ -520,6 +569,8 @@ impl EntropyLighterWsBundle {
             }
 
             self.waf_breaker.ensure_rest_allowed()?;
+            // Preserve passive cancel duty on REST fallback without sleeping another
+            // full passive budget (`Some(Duration::ZERO)` cancels any resting order).
             return match reconcile_lighter_order_with_budget(
                 lt,
                 client_id,
@@ -527,7 +578,7 @@ impl EntropyLighterWsBundle {
                 is_buy,
                 before_pos,
                 order_qty,
-                None,
+                passive_budget.map(|_| Duration::ZERO),
             )
             .await
             {
@@ -646,7 +697,7 @@ impl EntropyLighterWsBundle {
         if let Some(ref ws_arc) = self.lighter_ws {
             let mut ws = ws_arc.lock().await;
             let _ = ws.drain_events(now_ms);
-            if ws.has_exec_transport() {
+            if ws.can_submit_via_ws() {
                 let mut first_err: Option<anyhow::Error> = None;
                 for o in open {
                     if let Err(err) = lt

@@ -188,7 +188,8 @@ impl Default for ReconnectBackoff {
 
 pub use aleph_domain::RejectEffect;
 
-/// Monotonic nanosecond helper from `SystemTime::UNIX_EPOCH` for trace stamping.
+/// Wall-clock Unix epoch nanosecond helper from `SystemTime::UNIX_EPOCH` for transport
+/// trace delta stamping (`STAGE_ENQUEUE`..`STAGE_ACK`; NOT monotonic across NTP steps).
 #[inline]
 pub fn now_unix_ns() -> u64 {
     std::time::SystemTime::now()

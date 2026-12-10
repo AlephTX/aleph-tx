@@ -7,7 +7,7 @@ use super::preflight::{PreflightMode, build_arcus_basis_constraints, run_preflig
 use super::shutdown::finalize_shutdown;
 use super::venues::{fetch_live_books, fetch_live_refresh_snapshot};
 use super::{ShmBookFeed, append_is_record, check_kill_switch, load_config};
-use crate::daily_loss::{DailyLossGuard, utc_day_now};
+use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::exchanges::arcus::{CancelLease, CancelLeasePolicy};
 use crate::execution::journal::ExecutionJournal;
 use crate::order_budget::looks_like_rate_limit_error;
@@ -86,13 +86,14 @@ pub async fn run_canary_live(
     let mut journal = ExecutionJournal::open_and_check_restart(&cfg.journal_path)?;
     let session_epoch = journal.session_epoch();
     let start_eq = handles.arc_equity_usd + handles.lighter_equity_usd;
+    let today = utc_day_from_ms(clock.now_unix_ms());
     let mut daily_loss = DailyLossGuard::open(
         Some(cfg.daily_loss_state_path.clone()),
         cfg.daily_loss_limit_pct,
         start_eq,
-        utc_day_now(),
+        today,
     )?;
-    daily_loss.check(start_eq, utc_day_now())?;
+    daily_loss.check(start_eq, today)?;
 
     let mut lease = CancelLease::new(
         handles.arc_account.clone(),

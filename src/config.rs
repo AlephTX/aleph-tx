@@ -284,6 +284,9 @@ fn default_min_inventory_notional_usd() -> f64 {
 fn default_flatten_age_start_fraction() -> f64 {
     1.0
 }
+fn default_max_order_price_band_bps() -> Option<f64> {
+    Some(500.0)
+}
 
 /// Inventory-neutral market maker configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -468,7 +471,7 @@ pub struct InventoryNeutralMMConfig {
     #[serde(default)]
     pub min_volume_quota_for_quoting: Option<i64>,
     /// Maximum entry deviation (bps) from fair mid enforced pre-nonce at execution boundary (`§7.E`).
-    #[serde(default)]
+    #[serde(default = "default_max_order_price_band_bps")]
     pub max_order_price_band_bps: Option<f64>,
     /// Deterministic 5-state defense escalation state machine (`OPT-07`).
     #[serde(default)]
@@ -1383,7 +1386,7 @@ impl Default for InventoryNeutralMMConfig {
             local_fair_value_config: None,
             local_toxicity: None,
             min_volume_quota_for_quoting: None,
-            max_order_price_band_bps: None,
+            max_order_price_band_bps: default_max_order_price_band_bps(),
             defense_policy: None,
             as_inventory_notional_usd: None,
             vol_gap_reset_secs: None,
@@ -1696,10 +1699,10 @@ mod tests {
         .unwrap();
         legacy.validate().unwrap();
         let bp = legacy.backpack.unwrap();
-        assert_eq!(bp.tick_size, 0.01);
-        assert_eq!(bp.step_size, 0.01);
-        assert_eq!(bp.gamma, 0.1);
-        assert_eq!(bp.time_horizon_sec, 60.0);
+        assert_eq!(
+            (bp.tick_size, bp.step_size, bp.gamma, bp.time_horizon_sec),
+            (0.01, 0.01, 0.1, 60.0)
+        );
     }
     #[test]
     fn example_and_default_configuration_validate() {
@@ -1788,10 +1791,16 @@ mod tests {
     #[test]
     fn risk_knobs_default_to_previous_constants_and_are_validated() {
         let config = InventoryNeutralMMConfig::default();
-        assert_eq!(config.max_daily_loss_pct, 0.05);
-        assert_eq!(config.position_timeout_secs, 60);
-        assert_eq!(config.local_staleness_ms, 1000);
-        assert_eq!(config.stale_bbo_cancel_ms, 2500);
+        assert_eq!(
+            (
+                config.max_daily_loss_pct,
+                config.position_timeout_secs,
+                config.local_staleness_ms,
+                config.stale_bbo_cancel_ms,
+                config.max_order_price_band_bps,
+            ),
+            (0.05, 60, 1000, 2500, Some(500.0))
+        );
         assert!(config.require_external_fair_value);
         assert_eq!(
             config.external_reference_mask(),
@@ -1801,37 +1810,20 @@ mod tests {
         assert_eq!(config.max_basis_bps, 20.0);
         assert_eq!(config.min_cycle_interval_ms, 50);
 
-        let invalid = [
-            InventoryNeutralMMConfig {
-                max_daily_loss_pct: 0.0,
-                ..Default::default()
-            },
-            InventoryNeutralMMConfig {
-                max_daily_loss_pct: 1.0,
-                ..Default::default()
-            },
-            InventoryNeutralMMConfig {
-                position_timeout_secs: 0,
-                ..Default::default()
-            },
-            InventoryNeutralMMConfig {
-                stale_bbo_cancel_ms: 500,
-                ..Default::default()
-            },
-            InventoryNeutralMMConfig {
-                target_resting_margin_utilization: 1.5,
-                ..Default::default()
-            },
-            InventoryNeutralMMConfig {
-                max_basis_bps: -1.0,
-                ..Default::default()
-            },
-            InventoryNeutralMMConfig {
-                basis_tau_secs: 0.0,
-                ..Default::default()
-            },
+        let mutators: [fn(&mut InventoryNeutralMMConfig); 9] = [
+            |c| c.max_daily_loss_pct = 0.0,
+            |c| c.max_daily_loss_pct = 1.0,
+            |c| c.position_timeout_secs = 0,
+            |c| c.stale_bbo_cancel_ms = 500,
+            |c| c.target_resting_margin_utilization = 1.5,
+            |c| c.max_basis_bps = -1.0,
+            |c| c.basis_tau_secs = 0.0,
+            |c| c.max_order_price_band_bps = Some(2.0),
+            |c| c.max_order_price_band_bps = Some(2_500.0),
         ];
-        for config in invalid {
+        for mutate in mutators {
+            let mut config = InventoryNeutralMMConfig::default();
+            mutate(&mut config);
             assert!(config.validate().is_err(), "{config:?}");
         }
     }

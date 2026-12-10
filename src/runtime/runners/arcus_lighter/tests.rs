@@ -162,6 +162,12 @@ fn validate_live_rejects_oracle_requirement_and_missing_shared_gates_for_arcus()
 #[test]
 fn arcus_constraints_and_position_parsing() {
     let mkt = sample_arcus_market();
+    for (size, price) in [(13, 2), (u8::MAX, 2), (3, 13)] {
+        assert!(build_arcus_lighter_constraints(&mkt, size, price).is_err());
+    }
+    let mut invalid = sample_arcus_market();
+    invalid.min_order_notional = dec("-1");
+    assert!(build_arcus_lighter_constraints(&invalid, 3, 2).is_err());
     let c = build_arcus_lighter_constraints(&mkt, 3, 2).unwrap();
     assert_eq!(c.entropy_sz_decimals, 2);
     assert_eq!(c.lighter_size_decimals, 3);

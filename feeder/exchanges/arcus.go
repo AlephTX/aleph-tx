@@ -834,10 +834,12 @@ func (a *Arcus) handleBBO(env *arcusEnvelope, symID uint16, st *arcusSymbolState
 	bid := &env.Contents.BestBid
 	ask := &env.Contents.BestAsk
 	if !bid.present || !ask.present {
-		// An authoritative empty side; later stale l2 snapshots must not
-		// resurrect the previous quote.
+		// An authoritative empty side; advance both BBO and depth watermarks
+		// alongside invalidateBook so later stale l2 snapshots cannot resurrect
+		// either the previous quote or pre-invalidation depth.
 		a.invalidateBook(symID)
 		st.markBBO(seq, tsUs)
+		st.markDepth(seq, tsUs)
 		states[symID] = *st
 		return nil
 	}

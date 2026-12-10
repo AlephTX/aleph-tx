@@ -1346,23 +1346,10 @@ impl VenueOrderBudget {
     }
 }
 
-/// Detect HTTP 429 / rate-limit / throttling messages case-insensitively without allocating.
-pub fn looks_like_rate_limit_error(msg: &str) -> bool {
-    const PATTERNS: [&[u8]; 6] = [
-        b"429",
-        b"rate limit",
-        b"rate_limit",
-        b"too many requests",
-        b"too many cumulative requests",
-        b"throttl",
-    ];
-    let bytes = msg.as_bytes();
-    PATTERNS.iter().any(|needle| {
-        bytes
-            .windows(needle.len())
-            .any(|window| window.eq_ignore_ascii_case(needle))
-    })
-}
+mod rate_limit;
+pub use rate_limit::looks_like_rate_limit_error;
+pub(crate) use rate_limit::mentions_http_status;
+
 /// Official Arcus per-IP base read weights and post-flight per-item charge helpers.
 pub const ARCUS_IP_WEIGHT_ORDER: u32 = 2;
 pub const ARCUS_IP_WEIGHT_ACCOUNT: u32 = 2;

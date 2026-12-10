@@ -42,6 +42,8 @@ CLOUDSDK_PYTHON_SITEPACKAGES=1 gcloud compute ssh oasis-tokyo \
 target/release/arcus_xyz_basis --shadow config.arcus_xyz_basis.example.toml --duration-secs 30
 ```
 
+The offline topology check uses synthetic USDG and USDC prices. The live runner currently receives no peg observations for these two collateral assets. The live tail-risk check therefore permits only risk reduction. A successful credential and flat-account preflight can coexist with this entry block.
+
 4. **Read-only live credential & journal preflight** (requires `/etc/aleph-tx/arcus_xyz_basis.env` on host):
 
 Expected environment variables in `/etc/aleph-tx/arcus_xyz_basis.env` (`chmod 640`, `root:aleph-tx-trader`, never in Git):
