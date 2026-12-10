@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import {
   dailyLossBudget,
+  primaryVenueLabel,
   markoutSummary,
   sessionEfficiency,
   type GuardSeverity,
@@ -347,12 +348,12 @@ const WINDOWS = [
   ['all', '全部'],
 ] as const
 
-export function Performance({ summary }: { summary: SummaryResp | undefined }) {
+export function Performance({ summary, sessionId }: { summary: SummaryResp | undefined; sessionId?: string }) {
   const [key, setKey] = useState<(typeof WINDOWS)[number][0]>('today')
   const w: Window | undefined = summary?.windows[key]
   return (
     <Card
-      title="Lighter 交易绩效"
+      title={`${primaryVenueLabel(sessionId, summary?.session?.exchange)} 交易绩效`}
       right={
         <div className="flex rounded-md bg-bg p-0.5 text-xs">
           {WINDOWS.map(([k, label]) => (
@@ -420,7 +421,7 @@ export function Risk({ summary }: { summary: SummaryResp | undefined }) {
           value={num(snap?.dropped, 0)}
           valueClass={warn((snap?.dropped ?? 0) > 0)}
         />
-        <WindowRow label="账户 / 网络" value={s ? `#${s.account} · ${s.network ?? '—'}` : '—'} />
+        <WindowRow label="账户 / 网络" value={s ? `#${s.account ?? '—'} · ${s.network ?? '—'}` : '—'} />
       </div>
     </Card>
   )

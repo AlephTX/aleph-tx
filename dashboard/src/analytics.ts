@@ -10,6 +10,18 @@ const DAY_MS = 86_400_000
 export const DAILY_LOSS_WARN_FRACTION = 0.6
 export const DAILY_LOSS_CRITICAL_FRACTION = 0.9
 
+export function primaryVenueLabel(sessionId?: string, exchange?: string | null): string {
+  if (!sessionId) return '全场所'
+  if (exchange === 'arcus_xyz_basis' || exchange === 'arcus_lighter_basis') return 'Arcus'
+  if (exchange === 'lighter' || exchange?.startsWith('lighter_')) return 'Lighter'
+  return exchange || '主场所'
+}
+
+export function sessionDuration(s: Pick<Session, 'started_ms' | 'last_ms' | 'stopped_ms'>): number | null {
+  const end = s.stopped_ms ?? s.last_ms
+  return s.started_ms !== null && end !== null && end >= s.started_ms ? end - s.started_ms : null
+}
+
 export type SessionArchetype = 'hedged' | 'single_leg'
 
 export interface ArchetypeMeta {

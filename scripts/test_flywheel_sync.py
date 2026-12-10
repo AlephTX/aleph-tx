@@ -1,3 +1,4 @@
+import errno
 import gzip
 import json
 import os
@@ -698,10 +699,21 @@ class FlywheelSyncTests(unittest.TestCase):
         store: dict[str, bytes] = {}
         ready_key = f"drive:/{capture.name}.drive-ready.json"
         fail_marker = True
+        stage_path = capture_dir / ".flywheel_progress.json"
+        observed = []
 
         def runner(cmd: list[str], **_kwargs) -> subprocess.CompletedProcess:
             action = cmd[1]
             target = cmd[-1]
+            stage = json.loads(stage_path.read_bytes())
+            artifact = ("ready_marker" if target.endswith(".drive-ready.json") else
+                        "manifest" if target.endswith(".bronze_manifest.json") else "archive")
+            observed.append((action, stage["phase"], stage["artifact"]))
+            self.assertEqual(stage["capture"], capture.name)
+            self.assertEqual(stage["artifact"], artifact)
+            self.assertEqual(stage["phase"], "upload" if action == "copyto" else "readback")
+            self.assertGreater(stage["bytes_total"], 0)
+            self.assertNotIn("drive:", stage_path.read_text())
             if action == "copyto":
                 assert "--immutable" in cmd
                 store[target] = Path(cmd[-2]).read_bytes()
@@ -731,8 +743,99 @@ class FlywheelSyncTests(unittest.TestCase):
         self.assertTrue(protected.exists())
         self.assertTrue(capture.with_name(f"{capture.name}.evicted.json").exists())
         self.assertEqual(json.loads(store[ready_key])["verification"], "whole_download")
+        self.assertIn(("copyto", "upload", "archive"), observed)
+        self.assertIn(("hashsum", "readback", "archive"), observed)
+        self.assertEqual(json.loads(stage_path.read_bytes())["phase"], "idle")
 
-    def test_invalid_capture_does_not_block_the_next_drive_archive(self) -> None:
+    def test_public_progress_retains_real_advance_across_restart(self) -> None:
+        capture = "tokyo-bulk-20000101T010203Z-w45.ndjson.gz"
+        now = 1000
+
+        def read():
+            return json.loads((self.root / ".flywheel_progress.json").read_bytes())
+
+        with (
+            mock.patch.object(flywheel_sync.time, "time", side_effect=lambda: now),
+            mock.patch.object(flywheel_sync.time, "monotonic", side_effect=lambda: now),
+        ):
+            writer = flywheel_sync._PublicProgress(self.root)
+            writer.start(capture, "seal")
+            now += 6
+            writer.add(500)
+            self.assertEqual((read()["bytes_done"], read()["last_progress_at"]), (500, 1006))
+
+            now += 600
+            writer = flywheel_sync._PublicProgress(self.root)
+            writer.start(capture, "seal")
+            self.assertEqual((read()["stage_started_at"], read()["last_progress_at"]), (1000, 1006))
+            now += 10
+            writer.add(500)
+            self.assertEqual((read()["bytes_done"], read()["last_progress_at"]), (500, 1006))
+            writer.add(1)
+            self.assertEqual((read()["bytes_done"], read()["last_progress_at"]), (501, now))
+            writer.start(capture, "upload", artifact="archive", bytes_total=1000)
+            self.assertEqual((read()["bytes_done"], read()["last_progress_at"]), (0, now))
+
+    def test_invalid_progress_fifo_cannot_block_the_shipper(self) -> None:
+        path = self.root / ".flywheel_progress.json"
+        os.mkfifo(path)
+        subprocess.run(
+            [sys.executable, "-c",
+             "from flywheel_sync import _PublicProgress; from pathlib import Path; from sys import argv; "
+             "_PublicProgress(Path(argv[1])).start(None, 'idle')", str(self.root)],
+            cwd=Path(__file__).parent, check=True, timeout=5,
+        )
+        self.assertEqual(json.loads(path.read_text())["phase"], "idle")
+
+    def test_rclone_progress_reads_only_numeric_byte_counts(self) -> None:
+        records = [
+            {"stats": {"bytes": 6}, "msg": "private example URL"},
+            {"stats": {"bytes": False}},
+            {"stats": {"bytes": 12}, "msg": "private example URL"},
+        ]
+        source = (
+            "import sys;"
+            f"sys.stderr.write({''.join(json.dumps(row) + chr(10) for row in records)!r});"
+            "print('sha256 fixture')"
+        )
+        observer = mock.Mock()
+        result = flywheel_sync._run_rclone_with_progress([sys.executable, "-c", source], observer)
+        self.assertEqual(observer.advance.call_args_list, [mock.call(6), mock.call(12)])
+        self.assertEqual(result.stdout, "sha256 fixture\n")
+        self.assertNotIn("private example URL", result.stderr)
+
+    def test_rolling_lane_reports_seal_progress_and_clears_active_record(self) -> None:
+        lane = self.root / "bulk"
+        lane.mkdir()
+        capture = self._write_complete_tokyo_capture(lane, "tokyo-bulk-20000101T010203Z-w45.ndjson.gz")
+        stage_path = lane / ".flywheel_progress.json"
+        seal = flywheel_sync.seal_bronze_capture
+        now = 1000
+        snapshots = []
+
+        def inspect_seal(path, *, progress, **kwargs):
+            def inspect_progress(count):
+                nonlocal now
+                now += 6
+                progress(count)
+                snapshots.append(json.loads(stage_path.read_bytes()))
+
+            return seal(path, progress=inspect_progress, **kwargs)
+
+        with (
+            mock.patch.object(flywheel_sync.time, "time", side_effect=lambda: now),
+            mock.patch.object(flywheel_sync.time, "monotonic", side_effect=lambda: now),
+            mock.patch.object(flywheel_sync, "seal_bronze_capture", side_effect=inspect_seal),
+        ):
+            result = ship_public_bronze(lane, collector_region="tokyo", split_role="selection_dev")
+        self.assertEqual(result["sealed_count"], 1)
+        self.assertEqual(len(snapshots), 3)
+        self.assertEqual({row["phase"] for row in snapshots}, {"seal"})
+        self.assertEqual({row["capture"] for row in snapshots}, {capture.name})
+        self.assertGreater(snapshots[-1]["bytes_done"], capture.stat().st_size * 2)
+        self.assertEqual(json.loads(stage_path.read_bytes())["phase"], "idle")
+
+    def test_invalid_capture_with_unwritable_cache_does_not_block_the_next_archive(self) -> None:
         capture_dir = self.root / "captures"
         crypto, rwa = capture_dir / "crypto", capture_dir / "rwa"
         crypto.mkdir(parents=True)
@@ -747,6 +850,12 @@ class FlywheelSyncTests(unittest.TestCase):
         invalid_bytes = invalid.read_bytes()
         valid = self._write_complete_tokyo_capture(rwa, "tokyo-rwa-20261209T073049Z-w54.ndjson.gz")
         store: dict[str, bytes] = {}
+        real_mkstemp = tempfile.mkstemp
+
+        def mkstemp(*args, **kwargs):
+            if ".seal_failed.json." in kwargs.get("prefix", ""):
+                raise OSError(errno.ENOSPC, "synthetic seal-failure cache write error")
+            return real_mkstemp(*args, **kwargs)
 
         def runner(cmd, **_kwargs):
             action, destination = cmd[1], cmd[-1]
@@ -762,7 +871,7 @@ class FlywheelSyncTests(unittest.TestCase):
                 output = sha256(store[destination]).hexdigest()
             return subprocess.CompletedProcess(cmd, 0, stdout=output, stderr="")
 
-        with mock.patch("sys.stderr") as stderr:
+        with mock.patch("flywheel_sync.tempfile.mkstemp", side_effect=mkstemp), mock.patch("sys.stderr") as stderr:
             result = ship_public_bronze(
                 capture_dir, collector_region="tokyo", split_role="selection_dev", remote_dir="drive:",
                 drive_handoff=True, evict_after_verify=True, which=lambda _: None, runner=runner,
@@ -772,14 +881,17 @@ class FlywheelSyncTests(unittest.TestCase):
         self.assertEqual(result["pending_backup_bytes"], len(invalid_bytes))
         self.assertEqual(result["evicted"], [valid.name])
         self.assertEqual(invalid.read_bytes(), invalid_bytes)
-        for suffix in ("bronze_manifest.json", "drive-complete.json", "evicted.json"):
+        for suffix in ("bronze_manifest.json", "drive-complete.json", "evicted.json", "seal_failed.json"):
             self.assertFalse(invalid.with_name(f"{invalid.name}.{suffix}").exists())
         self.assertTrue(valid.with_name(f"{valid.name}.drive-complete.json").is_file())
-        self.assertTrue(invalid.with_name(f"{invalid.name}.seal_failed.json").is_file())
-        diagnostic = json.loads(stderr.write.call_args_list[0].args[0])
-        self.assertEqual(diagnostic, {
+        diagnostics = [json.loads(call.args[0]) for call in stderr.write.call_args_list
+                       if call.args[0].startswith("{")]
+        self.assertIn({
             "event": "bronze_seal_failed", "capture": invalid.name, "reason": "ValueError",
-        })
+        }, diagnostics)
+        self.assertIn({
+            "event": "bronze_seal_cache_write_failed", "capture": invalid.name, "errno": errno.ENOSPC,
+        }, diagnostics)
 
     def test_failed_seal_sidecar_skips_rescan_and_catches_zlib_error(self) -> None:
         capture_dir = self.root / "captures"

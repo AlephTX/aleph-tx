@@ -1,7 +1,7 @@
 # AlephTX build, verification, and operations entry points. Run `make help`.
 
 .PHONY: help build build-rust build-feeder build-release-portable test test-rust test-go check fmt-check benchmark clean status clean-shm
-.PHONY: trade
+.PHONY: trade check-example-profiles test-doc
 .PHONY: dashboard-install dashboard-build dashboard-check dashboard-dev test-python test-research check-repo-hygiene
 .PHONY: lighter-up lighter-down lighter-logs
 
@@ -74,7 +74,7 @@ test-go:
 	cd feeder && go test -race ./...
 
 test-python:
-	cd deploy/oasis && python3 -m unittest -v test_telemetry_store test_alerts test_monitor test_preflight_node
+	cd deploy/oasis && python3 -m unittest discover -v -p 'test_*.py'
 
 test-research:
 	python3 -m unittest discover -s scripts -p 'test_*.py'
@@ -123,6 +123,15 @@ else
 trade:
 	@echo "MODE must be check, shadow, live, or testnet" >&2; exit 2
 endif
+
+# Validate each route with its own offline entry point using the built binaries.
+check-example-profiles:
+	"$(BIN_DIR)/lighter_inventory_mm" --check config.example.toml
+	"$(BIN_DIR)/arcus_xyz_basis" --check config.arcus_xyz_basis.example.toml
+	"$(BIN_DIR)/arcus_lighter_basis" --check config.arcus_lighter_basis.example.toml
+	"$(BIN_DIR)/entropy_lighter_basis" --check config.entropy_lighter_basis.example.toml
+	"$(BIN_DIR)/entropy_lighter_basis" --check config.trade_xyz_lighter_basis.example.toml
+	"$(BIN_DIR)/arcus_rh_turnover" --check examples/arcus_rh_turnover_canary.toml
 
 # Core Build
 build: build-rust build-feeder
@@ -207,43 +216,6 @@ define exchange_up
 	@echo "$(GREEN)✅ $(1) components started$(NC)"
 endef
 
-define exchange_down
-	@echo "$(YELLOW)🛑 Stopping $(1)...$(NC)"
-	@found_pid=0; \
-	for pid_file in $(PID_DIR)/$(1)-*.pid; do \
-		if [ -f "$$pid_file" ]; then \
-			found_pid=1; \
-			pid=$$(cat $$pid_file); \
-			kill -2 $$pid 2>/dev/null || true; \
-			echo "⏳ Waiting for PID $$pid..."; \
-			timeout 30s tail --pid=$$pid -f /dev/null 2>/dev/null || true; \
-			if kill -0 $$pid 2>/dev/null; then \
-				echo "Strategy did not finish cleanup; feeder left running." >&2; exit 1; \
-			fi; \
-			rm -f $$pid_file; \
-		fi; \
-	done; \
-	if [ -f $(PID_DIR)/feeder-$(1).pid ]; then \
-		found_pid=1; \
-		fpid=$$(cat $(PID_DIR)/feeder-$(1).pid); \
-		kill -TERM $$fpid 2>/dev/null || true; \
-		for i in $$(seq 1 50); do \
-			if ! kill -0 $$fpid 2>/dev/null; then break; fi; \
-			sleep 0.2; \
-		done; \
-		if kill -0 $$fpid 2>/dev/null; then \
-			echo "⚠️ Feeder PID $$fpid did not exit within 10s; sending SIGKILL"; \
-			kill -9 $$fpid 2>/dev/null || true; \
-		fi; \
-		rm -f $(PID_DIR)/feeder-$(1).pid; \
-	fi; \
-	if [ $$found_pid -eq 0 ]; then \
-		echo "$(RED)❌ No PID files found under $(PID_DIR) for $(1); refusing to report clean stop$(NC)" >&2; \
-		exit 1; \
-	fi
-	@echo "$(GREEN)✅ $(1) clean stop complete$(NC)"
-endef
-
 # Exchange Targets
 ifeq ($(STRATEGY),lighter_inventory_mm)
 lighter-up:
@@ -254,7 +226,7 @@ lighter-up: build-feeder
 endif
 
 lighter-down:
-	$(call exchange_down,lighter)
+	python3 scripts/stop_local_exchange.py "$(PID_DIR)" lighter "$(FEEDER_BIN)"
 
 lighter-logs:
 	@tail -f $(LOG_DIR)/feeder-lighter.log $(LOG_DIR)/lighter-*.log

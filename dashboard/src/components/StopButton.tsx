@@ -1,7 +1,7 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
-import { useStopConfirmation } from '../queries'
+import { unconfirmedStopUnits, useStopConfirmation } from '../queries'
 import type { LiveUnit } from '../types'
 
 const TOKEN_KEY = 'aleph-control-token'
@@ -61,7 +61,8 @@ function UnitNames({ units }: { units: LiveUnit[] }) {
   )
 }
 
-function StopForm({ units, onDone }: { units: LiveUnit[]; onDone: () => void }) {
+function StopForm({ units: advertisedUnits, onDone }: { units: LiveUnit[]; onDone: () => void }) {
+  const [units] = useState(advertisedUnits)
   const qc = useQueryClient()
   const [token, setToken] = useState(() => sessionStorage.getItem(TOKEN_KEY) ?? '')
   const [confirm, setConfirm] = useState('')
@@ -71,7 +72,7 @@ function StopForm({ units, onDone }: { units: LiveUnit[]; onDone: () => void }) 
       inFlight.current?.abort()
       const controller = new AbortController()
       inFlight.current = controller
-      return api.stopLive(token.trim(), controller.signal)
+      return api.stopLive(token.trim(), units.map((u) => u.unit), controller.signal)
     },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['status'] })
@@ -83,7 +84,9 @@ function StopForm({ units, onDone }: { units: LiveUnit[]; onDone: () => void }) 
     },
   })
   const ready = confirm === CONFIRM_WORD && token.trim().length > 0 && !stop.isPending
-  const confirmation = useStopConfirmation(units, stop.isSuccess)
+  const coveredUnits = stop.data?.units ?? units
+  const targetUnits = coveredUnits.map((u) => u.unit)
+  const confirmation = useStopConfirmation(targetUnits, stop.isSuccess ? stop.submittedAt : undefined)
   const unitArgs = useMemo(() => units.map((u) => u.unit).join(' '), [units])
 
   useEffect(
@@ -95,23 +98,23 @@ function StopForm({ units, onDone }: { units: LiveUnit[]; onDone: () => void }) 
 
   if (stop.isSuccess) {
     const data = confirmation.data
-    const active = data ? units.filter((u) => data.services[u.unit]?.ActiveState === 'active') : undefined
+    const pending = data ? unconfirmedStopUnits(targetUnits, data) : undefined
     return (
       <div className="space-y-4 p-5">
         <h3 id="stop-dialog-title" className="text-base font-semibold text-up">
           停止指令已发送
         </h3>
         <p id="stop-dialog-desc" className="text-sm text-muted">
-          systemd 正在停止运行中的实盘策略（<UnitNames units={units} />
+          systemd 正在停止运行中的实盘策略（<UnitNames units={coveredUnits} />
           ），策略会执行优雅退出（撤单 + 对冲收尾）。请在服务状态和日志中确认。
         </p>
         <p role="status" className="text-sm text-muted">
           {confirmation.isError
             ? `状态确认失败：${confirmation.error.message}`
-            : !active
+            : !pending
               ? '正在确认服务状态…'
-              : active.length > 0
-                ? `仍在停止中：${active.map((u) => u.unit).join(' / ')}`
+              : pending.length > 0
+                ? `尚未确认停止：${pending.map((u) => `${u} (${data?.services[u]?.ActiveState ?? '未知'})`).join(' / ')}`
                 : '全部单元已停止。'}
         </p>
         <div className="flex justify-end">

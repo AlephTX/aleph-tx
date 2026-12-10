@@ -83,6 +83,10 @@ export const api = {
     call<PnLResp>(withQuery('/pnl', { bucket, since, session })),
   sessions: (limit = 50) => call<{ sessions: Session[] }>(withQuery('/sessions', { limit })),
   logs: (unit: string, lines = 200) => call<{ logs: LogLine[] }>(withQuery('/logs', { unit, lines })),
-  stopLive: (token: string, signal?: AbortSignal) =>
-    call<StopResp>('/live/stop', { method: 'POST', headers: { 'X-Aleph-Control': token }, signal }),
+  stopLive: (token: string, expectedUnits: string[], signal?: AbortSignal) =>
+    call<StopResp>('/live/stop', {
+      method: 'POST',
+      headers: { 'X-Aleph-Control': token, 'X-Aleph-Expected-Units': expectedUnits.join(',') },
+      signal,
+    }),
 }

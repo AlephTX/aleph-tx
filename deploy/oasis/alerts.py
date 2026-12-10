@@ -15,6 +15,8 @@ import threading
 import time
 from urllib.request import Request, urlopen
 
+from archive_health import stalled_archive_alerts
+
 CRITICAL, WARNING = "critical", "warning"
 QUOTE_STALE_MS = 15_000
 SNAPSHOT_STALE_MS = 60_000
@@ -22,6 +24,7 @@ LOSS_WARN_FRACTION = 0.6  # warn at 60% of the configured daily loss budget
 QUOTA_WARN_THRESHOLD = 250
 QUOTA_CRIT_THRESHOLD = 50
 DISK_WARN_FREE_GIB = 25.0
+CAPTURE_DISK_WARN_FREE_GIB = 41.0
 DISK_CRIT_FREE_GIB = 3.0
 ACCOUNT_DEGRADED_ALERT_THRESHOLD = 3
 
@@ -54,18 +57,21 @@ def _normalize_base_symbol(symbol):
 
 def _evaluate_cross_venue_exposure(alerts, hold_keys, hold_prefixes, accounts):
     if not isinstance(accounts, dict) or not accounts:
+        hold_prefixes.add("naked_exposure_")
         return
-    degraded = []
+    degraded = set()
+    observed = False
     persistent_errors = []
     legs_by_base = {}
     for venue, snap in accounts.items():
         if not isinstance(snap, dict):
+            degraded.add(venue)
             continue
         state = snap.get("state")
         if state == "unconfigured":
             continue
         if state != "ready":
-            degraded.append(venue)
+            degraded.add(venue)
             consec = snap.get("consecutive_errors")
             if (
                 state == "error"
@@ -75,19 +81,34 @@ def _evaluate_cross_venue_exposure(alerts, hold_keys, hold_prefixes, accounts):
             ):
                 persistent_errors.append((venue, consec, str(snap.get("error") or "unknown")))
             continue
-        for pos in snap.get("positions") or ():
+        positions = snap.get("positions")
+        if not isinstance(positions, list):
+            degraded.add(venue)
+            continue
+        observed = True
+        for pos in positions:
+            if not isinstance(pos, dict):
+                degraded.add(venue)
+                continue
             base = _normalize_base_symbol(pos.get("symbol"))
             if not base:
+                degraded.add(venue)
+                continue
+            raw_size = pos.get("size")
+            if not isinstance(raw_size, (str, int, float)) or isinstance(raw_size, bool):
+                degraded.add(venue)
                 continue
             try:
-                size = float(pos.get("size"))
-            except (TypeError, ValueError):
+                size = float(raw_size)
+            except (ValueError, OverflowError):
+                degraded.add(venue)
                 continue
             if not math.isfinite(size):
+                degraded.add(venue)
                 continue
             legs_by_base.setdefault(base, []).append((venue, size))
 
-    if degraded:
+    if degraded or not observed:
         hold_prefixes.add("naked_exposure_")
         for base in legs_by_base:
             hold_keys.add(f"naked_exposure_{base}")
@@ -98,12 +119,19 @@ def _evaluate_cross_venue_exposure(alerts, hold_keys, hold_prefixes, accounts):
                 CRITICAL,
                 f"跨所仓位监控持续降级，裸敞口校验受阻（{detail}）",
             ))
-        return
 
+    unavailable = "、".join(sorted(degraded))
     for base, legs in sorted(legs_by_base.items()):
         net = sum(sz for _, sz in legs)
         if abs(net) > 1e-6:
             detail = "，".join(f"{v} {sz:+.6g}" for v, sz in legs)
+            if degraded:
+                alerts.append({
+                    **_alert(f"naked_exposure_{base}", WARNING,
+                             f"{base} 可见净头寸 {net:+.6g}（{detail}），全账户净额待核实（{unavailable} 数据不全）"),
+                    "coverage": "partial",
+                })
+                continue
             alerts.append(_alert(
                 f"naked_exposure_{base}",
                 CRITICAL,
@@ -216,6 +244,11 @@ def evaluate(status, summary, now_ms):
 
     unit_sessions = (summary or {}).get("unit_sessions")
     if isinstance(unit_sessions, dict):
+        for unit, entry in unit_sessions.items():
+            if (isinstance(entry, dict) and entry.get("telemetry_status") == "unwired"
+                    and services.get(unit, {}).get("ActiveState") == "active"):
+                alerts.append(_alert(f"telemetry_unwired_{unit}", WARNING,
+                                     f"{unit} 正在运行，缺少策略会话遥测"))
         unit_specs = (
             ("aleph-tx-live", live_active, "", "Lighter", True),
             ("aleph-tx-arcus-xyz", arcus_active, "arcus_", "Arcus", False),
@@ -262,20 +295,36 @@ def evaluate(status, summary, now_ms):
                     and not isinstance(free_gib, bool)
                     and math.isfinite(free_gib)):
                 observed_targets["disk_space_low"] = disk_target
-                if free_gib < DISK_CRIT_FREE_GIB:
+                flywheel_disk = status_dict.get("flywheel")
+                capture_path = flywheel_disk.get("capture_dir") if isinstance(flywheel_disk, dict) else None
+                warn_gib = DISK_WARN_FREE_GIB
+                if disk_target and disk_target == capture_path:
+                    warn_gib = CAPTURE_DISK_WARN_FREE_GIB
+                free_bytes = disk.get("free_bytes")
+                actual_free = free_bytes / (1 << 30) if type(free_bytes) is int and free_bytes >= 0 else free_gib
+                if actual_free < DISK_CRIT_FREE_GIB:
                     alerts.append(_alert("disk_space_low", CRITICAL,
                                          f"宿主机磁盘可用空间不足 ({free_gib:.2f} GiB < {DISK_CRIT_FREE_GIB:g} GiB)"))
-                elif free_gib < DISK_WARN_FREE_GIB:
+                elif actual_free < warn_gib:
                     alerts.append(_alert("disk_space_low", WARNING,
-                                         f"宿主机磁盘可用空间偏低 ({free_gib:.2f} GiB < {DISK_WARN_FREE_GIB:g} GiB)"))
+                                         f"宿主机磁盘可用空间偏低 ({free_gib:.2f} GiB < {warn_gib:g} GiB)"))
             else:
                 hold_keys.add("disk_space_low")
 
+    flywheel = status_dict.get("flywheel")
+    if not isinstance(flywheel, dict) or not isinstance(flywheel.get("progress"), dict):
+        hold_prefixes.add("flywheel_stalled_")
+        hold_keys.add("flywheel_queue_unassigned")
     if "flywheel" in status_dict:
-        flywheel = status_dict.get("flywheel")
         if not isinstance(flywheel, dict):
             hold_keys.add("flywheel_upload_failed")
         else:
+            backoff_active = flywheel.get("backoff_active") is True
+            progress = flywheel.get("progress")
+            if isinstance(progress, dict):
+                stalled, unavailable = stalled_archive_alerts(progress, now_ms / 1000, backoff_active=backoff_active)
+                alerts.extend(stalled)
+                hold_prefixes.update(unavailable)
             fw_target = flywheel.get("capture_dir") or flywheel.get("unit")
             if not isinstance(fw_target, str) or not fw_target:
                 fw_target = None
@@ -285,7 +334,6 @@ def evaluate(status, summary, now_ms):
                 and not isinstance(upload_failures, bool)
                 and upload_failures > 0
             )
-            backoff_active = flywheel.get("backoff_active") is True
             if has_upload_failure or backoff_active:
                 parts = []
                 if has_upload_failure:
@@ -341,7 +389,9 @@ class Alerter:
         self.clock = clock
         self.active = {}
         self._targets = {}
+        self._delivered = {}
         self.lock = threading.Lock()
+        self._delivery_lock = threading.Lock()
 
     def update(self, alerts):
         now = int(self.clock() * 1000)
@@ -351,17 +401,17 @@ class Alerter:
         with self.lock:
             current = {}
             next_targets = {}
-            changed = []
             for alert in alerts:
                 key = alert["key"]
                 previous = self.active.get(key)
+                # Keep an established critical exposure open until all accounts
+                # can verify it. The partial observation supplies current context.
+                if alert.get("coverage") == "partial" and previous and previous["severity"] == CRITICAL:
+                    alert = {**alert, "severity": CRITICAL, "message": f"上次确认的裸敞口待复核。{alert['message']}"}
                 since = previous["since_ms"] if previous else now
                 current[key] = {**alert, "since_ms": since}
                 obs_target = observed_targets.get(key, self._targets.get(key))
                 next_targets[key] = obs_target
-                if previous is None or previous["severity"] != alert["severity"]:
-                    changed.append(alert)
-            resolved = []
             for key, previous in self.active.items():
                 if key in current:
                     continue
@@ -377,22 +427,38 @@ class Alerter:
                     or any(key.startswith(prefix) for prefix in hold_prefixes)
                     or target_mismatch
                 ):
+                    if key.startswith("naked_exposure_") and previous.get("coverage") != "held":
+                        previous = {
+                            **previous, "coverage": "held",
+                            "message": f"观测不全，保留上次记录。{previous['message']}",
+                        }
                     current[key] = previous
                     next_targets[key] = prev_target
-                else:
-                    resolved.append(previous)
             self.active = current
             self._targets = next_targets
             snapshot = sorted(self.active.values(),
                               key=lambda a: (a["severity"] != CRITICAL, a["key"]))
-        if self.webhook and (changed or resolved):
+        if self.webhook:
+            self._deliver()
+        return snapshot
+
+    def _deliver(self):
+        with self._delivery_lock:
+            with self.lock:
+                current = self.active.copy()
+            changed = [alert for key, alert in current.items()
+                       if key not in self._delivered or self._delivered[key]["severity"] != alert["severity"]]
+            resolved = [alert for key, alert in self._delivered.items() if key not in current]
+            if not (changed or resolved):
+                return
             lines = [f"[{a['severity']}] {a['message']}" for a in changed]
             lines += [f"[resolved] {a['message']}" for a in resolved]
             try:
                 self.post(self.webhook, {"text": "AlephTX\n" + "\n".join(lines)})
             except Exception as exc:  # notification failure must not stop monitoring
                 print(f"alert webhook failed: {type(exc).__name__}", flush=True)
-        return snapshot
+            else:
+                self._delivered = current
 
     def snapshot(self):
         with self.lock:

@@ -28,6 +28,7 @@ except ModuleNotFoundError:  # pragma: no cover
     tomllib = None
 
 from alerts import Alerter, evaluate
+from archive_health import archive_progress
 from telemetry_store import TelemetryStore
 
 ROOT = Path(__file__).resolve().parent
@@ -406,6 +407,7 @@ def stop_live():
                           text=True, timeout=10, check=False)
     if proc.returncode != 0:
         raise PermissionError(proc.stderr.strip()[:300] or "systemctl stop failed")
+    return live_units()
 
 
 _CHRONY_SECONDS_RE = re.compile(r"([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s+seconds?\b", re.IGNORECASE)
@@ -571,6 +573,7 @@ def disk_status(paths=(CAPTURE_DIR, TELEMETRY_DIR, DB_PATH, "/")):
         "state": "ok",
         "path": str(target),
         "free_gib": round(usage.free / (1 << 30), 2),
+        "free_bytes": usage.free,
         "total_gib": round(usage.total / (1 << 30), 2),
         "used_pct": round((usage.total - usage.free) / usage.total * 100.0, 1),
     }
@@ -647,7 +650,11 @@ def flywheel_status(capture_dir: str | Path | None = None, *, now: float | None 
     now_ts = time.time() if now is None else now
     target_dir = Path(CAPTURE_DIR if capture_dir is None else capture_dir)
     cache_key = _flywheel_cache_key(target_dir)
-    out: dict[str, Any] = {"capture_dir": str(target_dir), "backoff_active": None}
+    out: dict[str, Any] = {
+        "capture_dir": str(target_dir),
+        "backoff_active": None,
+        "progress": archive_progress(target_dir, now_ts),
+    }
     backoff_path = target_dir / ".flywheel_drive_backoff.json"
 
     try:
@@ -883,12 +890,15 @@ class Handler(BaseHTTPRequestHandler):
         supplied = self.headers.get("X-Aleph-Control", "")
         if not hmac.compare_digest(supplied.encode(), CONTROL_TOKEN.encode()):
             return self.json({"error": "invalid control token"}, 403)
+        expected = self.headers.get("X-Aleph-Expected-Units")
+        if expected is not None and set(expected.split(",")) != {item["unit"] for item in live_units()}:
+            return self.json({"error": "策略单元已变更，请重新打开停止确认框"}, 409)
         try:
-            stop_live()
+            units = stop_live()
         except (OSError, subprocess.TimeoutExpired, PermissionError) as exc:
             return self.json({"error": str(exc)}, 500)
         print("live strategy stop requested from dashboard", flush=True)
-        return self.json({"ok": True, "requested_at": now_iso()}, 202)
+        return self.json({"ok": True, "requested_at": now_iso(), "units": units}, 202)
 
     def static(self, route):
         target = (STATIC / route.lstrip("/")).resolve()

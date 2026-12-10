@@ -20,6 +20,7 @@ include = [
   "scripts/quant_breaker_suite.py",
   "scripts/quant_research_runner.py",
   "scripts/quant_tearsheet.py",
+  "scripts/stop_local_exchange.py",
   "scripts/track02_same_event_parity_harness.py",
   "scripts/test_alephtx_research_pkg.py",
   "scripts/test_check_md_links.py",
@@ -31,6 +32,7 @@ include = [
   "scripts/test_quant_breaker_suite.py",
   "scripts/test_quant_research_runner.py",
   "scripts/test_quant_tearsheet.py",
+  "scripts/test_stop_local_exchange.py",
   "scripts/test_track02_same_event_parity_harness.py",
 ]
 
@@ -53,6 +55,7 @@ include = [
   "scripts/quant_breaker_suite.py",
   "scripts/quant_research_runner.py",
   "scripts/quant_tearsheet.py",
+  "scripts/stop_local_exchange.py",
   "scripts/track02_same_event_parity_harness.py",
   "scripts/test_alephtx_research_pkg.py",
   "scripts/test_check_md_links.py",
@@ -64,5 +67,6 @@ include = [
   "scripts/test_quant_breaker_suite.py",
   "scripts/test_quant_research_runner.py",
   "scripts/test_quant_tearsheet.py",
+  "scripts/test_stop_local_exchange.py",
   "scripts/test_track02_same_event_parity_harness.py",
 ]

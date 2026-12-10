@@ -126,6 +126,12 @@ orders and verifies or closes the primary position. It then closes the
 Hyperliquid hedge and verifies cleanup on both legs. Resting quotes also
 have a ten-minute venue expiry.
 
+For a local Make launch, `make lighter-down` requires a strategy PID record
+and checks the executable before sending a signal. A missing strategy
+record or a shutdown timeout leaves the feeder running. The command confirms
+process exit. Use the runner's shutdown journal and venue orders and
+positions to verify account cleanup.
+
 The supervisor owns a private directory under `/dev/shm` and locks each
 configured account on the host. Use each account and signing key exclusively
 for the session across hosts. The legacy launch targets and paper replay use

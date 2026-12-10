@@ -41,6 +41,7 @@ import stat
 import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
+from typing import Callable
 
 from archive_public_capture import (
     MAX_ROW,
@@ -116,7 +117,7 @@ def reject_unsafe_path(
     return resolved
 
 
-def digest_unchanged(path: Path) -> tuple[str, int]:
+def digest_unchanged(path: Path, *, progress: Callable[[int], None] | None = None) -> tuple[str, int]:
     """Compute SHA-256 while verifying the file did not mutate during reading."""
     if path.is_symlink():
         raise ValueError(f"symlink rejected: {path}")
@@ -128,6 +129,8 @@ def digest_unchanged(path: Path) -> tuple[str, int]:
         hasher = sha256()
         while chunk := handle.read(1024 * 1024):
             hasher.update(chunk)
+            if progress is not None:
+                progress(len(chunk))
         after = os.fstat(handle.fileno())
     current = path.lstat()
     sig = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
@@ -288,6 +291,7 @@ def seal_bronze_capture(
     collector_region: str,
     split_role: str,
     manifest_out: Path | None = None,
+    progress: Callable[[int], None] | None = None,
 ) -> dict:
     """Verify a completed raw capture and emit an immutable Bronze manifest."""
     if collector_region not in VALID_REGIONS:
@@ -298,7 +302,7 @@ def seal_bronze_capture(
         raise ValueError(f"invalid or private-indicating campaign_id: {campaign_id!r}")
 
     resolved = reject_unsafe_path(capture_path)
-    before_sha, before_bytes = digest_unchanged(resolved)
+    before_sha, before_bytes = digest_unchanged(resolved, progress=progress)
 
     stream_hash = sha256()
     record_count = 0
@@ -311,6 +315,7 @@ def seal_bronze_capture(
     prev_segment_name: str | None = None
     precise_clock: ClockAudit | None = None
     precise_records = 0
+    parsed_bytes = 0
     source_counts: Counter[str] = Counter()
     disconnect_counts: Counter[str] = Counter()
     markets_seen: set[str] = set()
@@ -387,8 +392,15 @@ def seal_bronze_capture(
                 ended = True
             record_count += 1
             stream_hash.update(raw_line)
+            if progress is not None:
+                parsed_bytes += len(raw_line)
+                if parsed_bytes >= 1024 * 1024:
+                    progress(parsed_bytes)
+                    parsed_bytes = 0
 
-    after_sha, after_bytes = digest_unchanged(resolved)
+    if progress is not None and parsed_bytes:
+        progress(parsed_bytes)
+    after_sha, after_bytes = digest_unchanged(resolved, progress=progress)
     if (before_sha, before_bytes) != (after_sha, after_bytes):
         raise ValueError("capture mutated while sealing")
     if not ended or record_count <= 1 or first_at is None or last_at is None:
@@ -574,6 +586,7 @@ def evict_local_capture(
     *,
     manifest_path: Path,
     remote_receipt_path: Path,
+    progress: Callable[[int], None] | None = None,
 ) -> dict:
     """Safely evict a multi-GB local capture only after Drive SHA-256 verification."""
     resolved_capture = reject_unsafe_path(capture_path)
@@ -583,7 +596,9 @@ def evict_local_capture(
     manifest = json.loads(resolved_manifest.read_text(encoding="utf-8"))
     receipt = json.loads(resolved_receipt.read_text(encoding="utf-8"))
 
-    local_sha, local_bytes = digest_unchanged(resolved_capture)
+    local_sha, local_bytes = (
+        digest_unchanged(resolved_capture) if progress is None else digest_unchanged(resolved_capture, progress=progress)
+    )
     if local_sha != manifest.get("capture_sha256") or local_bytes != manifest.get("capture_bytes"):
         raise ValueError("local capture does not match sealed Bronze manifest; refusing eviction")
 

@@ -29,6 +29,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -68,6 +69,110 @@ DRIVE_RATE_LIMIT = re.compile(r"\b(?:user[ _-]?)?rate[ _-]?limit[ _-]?exceeded\b
                               r"\b(?:HTTP(?: status)?|Error)\s+429\b|\b429 Too Many Requests\b", re.I)
 DRIVE_BACKOFF_BASE_SECONDS = 900
 DRIVE_BACKOFF_MAX_STEPS = 4
+PROGRESS_WRITE_INTERVAL_SECONDS = 5
+
+
+class _PublicProgress:
+    """Persist completed work for the current archive under its shipper lock."""
+
+    def __init__(self, root: Path) -> None:
+        self.path = root / ".flywheel_progress.json"
+        self.record = {}
+        self.last_write = float("-inf")
+        self.worked = 0
+        self.dirty = False
+        self.write_error_logged = False
+        try:
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(self.path, flags), "rb") as stream:
+                if stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raw = stream.read(2049)
+                    if len(raw) <= 2048:
+                        prior = json.loads(raw)
+                        if isinstance(prior, dict) and prior.get("schema_version") == 1:
+                            self.record = prior
+        except (OSError, ValueError):
+            pass
+
+    def start(
+        self,
+        capture: str | None,
+        phase: str,
+        *,
+        artifact: str | None = None,
+        bytes_total: int | None = None,
+    ) -> None:
+        now = int(time.time())
+        prior = self.record
+        started = prior.get("stage_started_at")
+        progressed = prior.get("last_progress_at")
+        bytes_done = prior.get("bytes_done")
+        if not (
+            phase != "idle"
+            and (capture, phase, artifact, bytes_total)
+            == tuple(prior.get(key) for key in ("capture", "phase", "artifact", "bytes_total"))
+            and type(started) is int
+            and type(progressed) is int
+            and type(bytes_done) is int
+            and 0 < started <= progressed <= now
+            and bytes_done >= 0
+            and (bytes_total is None or bytes_done <= bytes_total)
+        ):
+            started, progressed, bytes_done = now, now, 0
+        self.worked = 0
+        self.record = {
+            "schema_version": 1,
+            "pid": os.getpid(),
+            "capture": capture,
+            "phase": phase,
+            "artifact": artifact,
+            "stage_started_at": started,
+            "last_progress_at": progressed,
+            "bytes_done": bytes_done if phase != "idle" else None,
+            "bytes_total": bytes_total,
+        }
+        self._write()
+
+    def add(self, count: int) -> None:
+        self.worked += count
+        self.advance(self.worked)
+
+    def advance(self, done: int) -> None:
+        total = self.record["bytes_total"]
+        done = min(done, total) if total is not None else done
+        if done > self.record["bytes_done"]:
+            self.record["bytes_done"] = done
+            self.record["last_progress_at"] = int(time.time())
+            self.dirty = True
+        if self.dirty and time.monotonic() - self.last_write >= PROGRESS_WRITE_INTERVAL_SECONDS:
+            self._write()
+
+    def _write(self) -> None:
+        self.last_write = time.monotonic()
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", prefix=".flywheel-progress-", dir=self.path.parent, delete=False,
+            ) as handle:
+                temporary = Path(handle.name)
+                json.dump(self.record, handle, separators=(",", ":"))
+                handle.write("\n")
+            # This receipt contains only the validated public archive name and byte counts.
+            temporary.chmod(0o644)
+            os.replace(temporary, self.path)
+            self.dirty = False
+        except OSError as error:
+            self.dirty = True
+            if not self.write_error_logged:
+                print(json.dumps({"event": "bronze_progress_write_failed", "errno": error.errno}),
+                      file=sys.stderr, flush=True)
+                self.write_error_logged = True
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 def _load_cached_seal_failure(seal_failed_path: Path, cap_path: Path) -> tuple[str, int] | None:
@@ -97,20 +202,24 @@ def _write_seal_failed_sidecar(seal_failed_path: Path, cap_path: Path, error: Ba
         "reason": type(error).__name__,
         "failed_at_utc": datetime.now(timezone.utc).isoformat(),
     }
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{seal_failed_path.name}.", dir=cap_path.parent)
-    tmp_path = Path(tmp_name)
+    tmp_path = None
     try:
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{seal_failed_path.name}.", dir=cap_path.parent)
+        tmp_path = Path(tmp_name)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, sort_keys=True)
             handle.write("\n")
         os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, seal_failed_path)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    except OSError as cache_error:
+        # The cache avoids rescans. A write failure must not block other archives.
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        print(json.dumps({"event": "bronze_seal_cache_write_failed", "capture": cap_path.name,
+                          "errno": cache_error.errno}), file=sys.stderr, flush=True)
     return st.st_size
 
 
@@ -124,20 +233,54 @@ class DriveHandoffError(RuntimeError):
         self.reason = reason
 
 
-def _drive_rclone_runner(runner: Callable) -> Callable:
+def _drive_artifact(name: str) -> str:
+    if name.endswith(".drive-ready.json"):
+        return "ready_marker"
+    if name.endswith(".bronze_manifest.json"):
+        return "manifest"
+    return "archive"
+
+
+def _run_rclone_with_progress(cmd: list[str], progress: _PublicProgress) -> subprocess.CompletedProcess:
+    """Consume rclone byte counters without keeping its remote-bearing stats output."""
+    diagnostics: deque[str] = deque(maxlen=16)
+    with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as stdout:
+        with subprocess.Popen(cmd, stdout=stdout, stderr=subprocess.PIPE, text=True, errors="replace") as child:
+            assert child.stderr is not None
+            read_line = child.stderr.readline
+            try:
+                for line in iter(lambda: read_line(65536), ""):
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        row = None
+                    stats = row.get("stats") if isinstance(row, dict) else None
+                    if isinstance(stats, dict) and type(stats.get("bytes")) is int:
+                        progress.advance(stats["bytes"])
+                        continue
+                    diagnostics.append(line[-4096:])
+                code = child.wait()
+            except BaseException:
+                child.kill()
+                raise
+        stdout.seek(0)
+        result = subprocess.CompletedProcess(cmd, code, stdout.read(), "".join(diagnostics))
+    result.check_returncode()
+    return result
+
+
+def _drive_rclone_runner(runner: Callable, progress: _PublicProgress | None = None) -> Callable:
     def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
         index = cmd.index("rclone") + 1
         operation = cmd[index]
         limited = [*cmd[:index + 1], *DRIVE_HANDOFF_RCLONE_FLAGS, *cmd[index + 1:]]
         try:
+            if progress is not None and runner is subprocess.run and operation in {"copyto", "hashsum"}:
+                stats_flags = ["--use-json-log", "--stats", "5s", "--stats-log-level", "NOTICE"]
+                return _run_rclone_with_progress([*limited[:index + 1], *stats_flags, *limited[index + 1:]], progress)
             return runner(limited, **kwargs)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-            if cmd[-1].endswith(".drive-ready.json"):
-                artifact = "ready_marker"
-            elif cmd[-1].endswith(".bronze_manifest.json"):
-                artifact = "manifest"
-            else:
-                artifact = "archive"
+            artifact = _drive_artifact(cmd[-1])
             diagnostic = error.stderr or ""
             if isinstance(diagnostic, bytes):
                 diagnostic = diagnostic.decode(errors="replace")
@@ -359,11 +502,15 @@ def _ship_drive_handoff(
     drive_chunk_size: str,
     which: Callable[[str], str | None],
     runner: Callable[..., subprocess.CompletedProcess],
+    progress: _PublicProgress | None = None,
 ) -> None:
     """Publish a consumer-visible receipt before making the local file evictable."""
-    runner = _drive_rclone_runner(runner)
+    runner = _drive_rclone_runner(runner, progress)
 
     def copy(local: Path, remote_name: str) -> None:
+        if progress is not None:
+            progress.start(capture.name, "upload", artifact=_drive_artifact(local.name),
+                           bytes_total=local.stat().st_size)
         cmd = build_idle_command(
             ["rclone", "copyto", "--immutable", "--checksum", "--bwlimit", bwlimit,
              "--drive-chunk-size", drive_chunk_size, "--", str(local), remote_name],
@@ -372,6 +519,8 @@ def _ship_drive_handoff(
         runner(cmd, capture_output=True, text=True, check=True)
 
     def readback(remote_name: str, digest: str, size: int) -> dict:
+        if progress is not None:
+            progress.start(capture.name, "readback", artifact=_drive_artifact(remote_name), bytes_total=size)
         return _verify_remote_rclone_object(
             remote_name, expected_sha256=digest, expected_bytes=size, download_bwlimit=bwlimit,
             which=which, runner=runner,
@@ -409,6 +558,13 @@ def _ship_drive_handoff(
 def _tokyo_drive_candidate(path: Path, root: Path) -> bool:
     match = TOKYO_DRIVE_HANDOFF_CAPTURE.fullmatch(path.name)
     return bool(match and int(match[2]) >= 44 and path.parent == root / match[1])
+
+
+def _tracked_public_capture(path: Path, root: Path) -> bool:
+    # The timer processes the whole public tree. A rolling lane can also seal under its own lock.
+    return _tokyo_drive_candidate(path, root) or (
+        path.parent == root and _tokyo_drive_candidate(path, root.parent)
+    )
 
 
 def ship_public_bronze(
@@ -471,10 +627,16 @@ def ship_public_bronze(
 
     def reclaim(cap_path: Path) -> None:
         try:
+            capture_progress = (
+                progress if progress is not None and _tracked_public_capture(cap_path, resolved_root) else None
+            )
+            if capture_progress is not None:
+                capture_progress.start(cap_path.name, "seal", artifact="archive", bytes_total=cap_path.stat().st_size)
             tombstone = evict_local_capture(
                 cap_path,
                 manifest_path=cap_path.with_name(f"{cap_path.name}.bronze_manifest.json"),
                 remote_receipt_path=receipt_for(cap_path),
+                progress=capture_progress.add if capture_progress is not None else None,
             )
         except FileNotFoundError:
             if cap_path.exists():
@@ -488,6 +650,9 @@ def ship_public_bronze(
 
     with (resolved_root / ".flywheel_public.lock").open("a+", encoding="utf-8") as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        progress = (
+            _PublicProgress(resolved_root) if collector_region == "tokyo" and split_role == "selection_dev" else None
+        )
         backoff_path = resolved_root / ".flywheel_drive_backoff.json"
         destination = sha256(remote_base.encode()).hexdigest()
         consecutive, retry_until = _read_drive_backoff(backoff_path, destination) if drive_handoff else (0, 0)
@@ -521,6 +686,9 @@ def ship_public_bronze(
             else:
                 cap_path = priority_capture
                 captures.remove(cap_path)
+            capture_progress = (
+                progress if progress is not None and _tracked_public_capture(cap_path, resolved_root) else None
+            )
             cid = campaign_id or _infer_campaign_id(cap_path.name)
             manifest_path = cap_path.with_name(f"{cap_path.name}.bronze_manifest.json")
             receipt_path = receipt_for(cap_path)
@@ -541,12 +709,15 @@ def ship_public_bronze(
                                               "reason": cached_reason}), file=sys.stderr, flush=True)
                             continue
                     try:
+                        if capture_progress is not None:
+                            capture_progress.start(cap_path.name, "seal")
                         manifest = seal_bronze_capture(
                             cap_path,
                             campaign_id=cid,
                             collector_region=collector_region,
                             split_role=split_role,
                             manifest_out=manifest_path,
+                            progress=capture_progress.add if capture_progress is not None else None,
                         )
                     except FileExistsError:
                         already_sealed = True
@@ -577,7 +748,11 @@ def ship_public_bronze(
                     if cap_path.stat().st_size != manifest.get("capture_bytes"):
                         raise ValueError(f"sealed capture mutated on disk: {cap_path}")
                     if will_upload and not defer_this_upload:
-                        cur_sha, cur_bytes = digest_unchanged(cap_path)
+                        if capture_progress is not None:
+                            capture_progress.start(cap_path.name, "seal", bytes_total=manifest["capture_bytes"])
+                        cur_sha, cur_bytes = digest_unchanged(
+                            cap_path, progress=capture_progress.add if capture_progress is not None else None,
+                        )
                         if cur_sha != manifest.get("capture_sha256") or cur_bytes != manifest.get("capture_bytes"):
                             raise ValueError(f"sealed capture mutated on disk: {cap_path}")
             except FileNotFoundError:
@@ -605,6 +780,7 @@ def ship_public_bronze(
                         _ship_drive_handoff(
                             cap_path, manifest_path, manifest, receipt_path, remote_base,
                             bwlimit=bwlimit, drive_chunk_size=drive_chunk_size, which=which, runner=runner,
+                            progress=capture_progress,
                         )
                     except DriveHandoffError as error:
                         if error.reason == "rate_limit":
@@ -726,6 +902,8 @@ def ship_public_bronze(
             if path.exists() and not receipt_for(path).exists()
         ]
         available_bytes = disk_free_bytes_fn(resolved_root)
+        if progress is not None:
+            progress.start(None, "idle")
 
     result = {
         "schema_version": 1,

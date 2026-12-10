@@ -48,7 +48,7 @@ describe('PnlChart', () => {
   it('titles an unpinned series as a cross-session aggregate', () => {
     mocks.usePnl.mockReturnValue({ data: { bucket: '5m', pnl: [], equity: [] }, error: null })
     render(<PnlChart exchange="lighter" />)
-    expect(screen.getByText('Lighter 累计净盈亏 / 权益（跨会话聚合）')).toBeTruthy()
+    expect(screen.getByText('全场所累计净盈亏 / 最新会话权益')).toBeTruthy()
   })
 
   it('labels the window volume with the session venue', () => {
@@ -58,6 +58,16 @@ describe('PnlChart', () => {
     })
     render(<PnlChart sessionId="s1" exchange="arcus_xyz_basis" />)
     expect(screen.getByText('区间 Arcus 成交额：$100.00')).toBeTruthy()
+  })
+
+  it('plots unpinned equity only with a known session', () => {
+    const values = { bucket: '5m', pnl: [], equity: [{ t: 60_000, equity: 42 }] }
+    mocks.usePnl.mockReturnValue({ data: values })
+    const { rerender } = render(<PnlChart />)
+    expect(mocks.setData[1]).toEqual([])
+    mocks.usePnl.mockReturnValue({ data: { ...values, equity_session_id: 'latest' } })
+    rerender(<PnlChart />)
+    expect(mocks.setData.at(-2)).toEqual([{ time: 60, value: 42 }])
   })
 
   it('plots nothing and says so when the store nulls the PnL fields', () => {
@@ -72,6 +82,26 @@ describe('PnlChart', () => {
     expect(screen.getByText('区间已实现变动：').textContent).toBe('区间已实现变动： —')
     // Volume and fill counts stay reported.
     expect(screen.getByText('区间 Arcus 成交额：$100.00')).toBeTruthy()
+  })
+
+  it('preserves a known window delta when the opening balance is unknown', () => {
+    mocks.usePnl.mockReturnValue({
+      data: { bucket: '5m', pnl: [bucket(2, null)], equity: [], cumulative_ledger_missing: true },
+      error: null,
+    })
+    render(<PnlChart />)
+    expect(mocks.setData[0]).toEqual([])
+    expect(screen.getByText('Arcus 主账本缺失，累计净盈亏不可用')).toBeTruthy()
+    expect(screen.getByText('区间已实现变动：').textContent).toContain('+$2.00')
+  })
+
+  it('clears the previous session while waiting for the selected session', () => {
+    mocks.usePnl.mockReturnValue({ data: { bucket: '5m', pnl: [bucket(1, 2)], equity: [] } })
+    const { rerender } = render(<PnlChart sessionId="s1" />)
+    expect(mocks.setData[0]).toEqual([{ time: 60, value: 2 }])
+    mocks.usePnl.mockReturnValue({ data: undefined })
+    rerender(<PnlChart sessionId="s2" />)
+    expect(mocks.setData.slice(-3)).toEqual([[], [], []])
   })
 
   it('keeps plotting a valued series', () => {
@@ -94,7 +124,7 @@ describe('PnlChart', () => {
     expect(screen.getByText('区间 Arcus 成交额：$100.00')).toBeTruthy()
 
     rerender(<PnlChart />)
-    expect(screen.getByText('全场所 累计净盈亏 / 权益（跨会话聚合）')).toBeTruthy()
+    expect(screen.getByText('全场所累计净盈亏 / 最新会话权益')).toBeTruthy()
     expect(screen.getByText('区间 全场所 成交额：$100.00')).toBeTruthy()
   })
 })

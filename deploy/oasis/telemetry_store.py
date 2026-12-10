@@ -38,6 +38,10 @@ UNIT_EXCHANGE_FILTERS = {
     "aleph-tx-live": "(exchange IS NULL OR exchange != 'arcus_xyz_basis')",
     "aleph-tx-arcus-xyz": "exchange = 'arcus_xyz_basis'",
 }
+NO_TELEMETRY_UNITS = (
+    "aleph-tx-arcus-core-mu",
+    "aleph-tx-xyz-lighter",
+)
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS ingest_offsets (
@@ -462,7 +466,18 @@ class TelemetryStore:
             if session is None:
                 continue
             enriched, snapshot = self._enrich_session(session, now_ms)
-            out[unit] = {"session": enriched, "snapshot": snapshot}
+            out[unit] = {
+                "telemetry_status": "ok",
+                "session": enriched,
+                "snapshot": snapshot,
+            }
+        for unit in NO_TELEMETRY_UNITS:
+            out[unit] = {
+                "telemetry_status": "unwired",
+                "telemetry_note": "无遥测 (该 runner 尚未接入 TelemetrySink)",
+                "session": None,
+                "snapshot": None,
+            }
         return out
 
     @locked
@@ -532,7 +547,8 @@ class TelemetryStore:
         result["win_rate"] = result["winning"] / closes if closes else None
         result["net_bps"] = result["net_pnl"] / result["volume"] * 1e4 if result["volume"] > 0 else None
         if self._primary_ledger_missing(since_ms, session_id):
-            result.update(realized=None, fees=None, net_pnl=None, net_bps=None, win_rate=None)
+            result.update(realized=None, fees=None, rebates=None, winning=None, losing=None,
+                          net_pnl=None, net_bps=None, win_rate=None)
         return result
 
     def _hedge_sources(self, session_id):
@@ -760,29 +776,29 @@ class TelemetryStore:
         fill_args = (width, width, since_ms) if session_id is None else (width, width, since_ms, session_id)
         base_where = "ts_ms<?" if session_id is None else "ts_ms<? AND session_id=?"
         base_args = (since_ms,) if session_id is None else (since_ms, session_id)
-        snap_where = "ts_ms>=? AND equity>0" if session_id is None else "ts_ms>=? AND equity>0 AND session_id=?"
-        snap_args = (width, width, since_ms) if session_id is None else (width, width, since_ms, session_id)
+        equity_session = session_id if session_id is not None else (self.latest_session() or {}).get("session_id")
         # Cumulative net PnL across sessions (or within the requested session) at the end of each bucket.
         rows = self._rows(
             f"SELECT (ts_ms/?)*? AS t, sum(realized_delta - fee) AS net, sum(notional) AS volume,"
             f" count(*) AS fills FROM fills WHERE {fill_where} GROUP BY t ORDER BY t", fill_args)
         base = self.db.execute(f"SELECT coalesce(sum(realized_delta - fee),0) FROM fills WHERE {base_where}",
                                base_args).fetchone()[0]
+        window_missing = self._primary_ledger_missing(since_ms, session_id)
+        # The opening balance also includes fills before the requested window.
+        cumulative_missing = window_missing or (since_ms > 0 and self._primary_ledger_missing(0, session_id))
         cumulative = base
         for row in rows:
             cumulative += row["net"]
-            row["cumulative"] = cumulative
-        # Same criterion as `_window`: without the primary ledger the PnL
-        # aggregate is unknown, while volume and fill counts stay reported.
-        if self._primary_ledger_missing(since_ms, session_id):
-            for row in rows:
-                row.update(net=None, cumulative=None)
+            row["cumulative"] = None if cumulative_missing else cumulative
+            if window_missing:
+                row["net"] = None
         equity = self._rows(
             # SQLite returns bare columns from the row holding max(ts_ms).
-            f"SELECT (ts_ms/?)*? AS t, max(ts_ms) AS last_ts, equity, exchange_position AS position,"
-            f" mid FROM snapshots WHERE {snap_where} GROUP BY t ORDER BY t",
-            snap_args)
-        return {"bucket": bucket, "pnl": rows, "equity": equity}
+            "SELECT (ts_ms/?)*? AS t, max(ts_ms) AS last_ts, equity, exchange_position AS position,"
+            " mid FROM snapshots WHERE ts_ms>=? AND equity>0 AND session_id=? GROUP BY t ORDER BY t",
+            (width, width, since_ms, equity_session))
+        return {"bucket": bucket, "pnl": rows, "equity": equity, "equity_session_id": equity_session,
+                "cumulative_ledger_missing": cumulative_missing}
 
     @locked
     def prune_expired(self, retention_days=14, now_ms=None):

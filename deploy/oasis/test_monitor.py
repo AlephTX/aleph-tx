@@ -521,6 +521,19 @@ class FlywheelMonitorTest(unittest.TestCase):
 
 
 class LiveStopScopeTest(unittest.TestCase):
+    def test_changed_confirmation_scope_is_rejected_before_systemctl(self) -> None:
+        handler = mock.Mock(path="/api/live/stop", headers={
+            "X-Aleph-Control": "test", "X-Aleph-Expected-Units": "previous-test-unit",
+        })
+        with mock.patch.object(monitor, "CONTROL_TOKEN", "test"), mock.patch.object(monitor, "stop_live") as stop:
+            monitor.Handler.do_POST(handler)
+            stop.assert_not_called()
+            self.assertEqual(handler.json.call_args.args[1], 409)
+            handler.headers["X-Aleph-Expected-Units"] = ",".join(u["unit"] for u in monitor.live_units())
+            monitor.Handler.do_POST(handler)
+            stop.assert_called_once_with()
+            self.assertEqual(handler.json.call_args.args[1], 202)
+
     def test_status_route_reports_every_live_unit(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -568,10 +581,11 @@ class LiveStopScopeTest(unittest.TestCase):
     def test_stop_live_stops_every_live_unit(self) -> None:
         ok_proc = subprocess.CompletedProcess(["systemctl"], 0, stdout="", stderr="")
         with mock.patch.object(monitor.subprocess, "run", return_value=ok_proc) as run:
-            monitor.stop_live()
+            receipt_units = monitor.stop_live()
         argv = run.call_args.args[0]
         self.assertEqual(argv[:3], ["systemctl", "stop", "--no-block"])
         self.assertEqual(argv[3:], list(monitor.LIVE_UNITS))
+        self.assertEqual([u["unit"] for u in receipt_units], [u.removesuffix(".service") for u in argv[3:]])
         self.assertEqual(len(argv[3:]), 4)
 
         denied = subprocess.CompletedProcess(["systemctl"], 1, stdout="", stderr="Access denied")

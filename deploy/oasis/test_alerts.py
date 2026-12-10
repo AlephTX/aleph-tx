@@ -290,6 +290,30 @@ class AlerterTest(unittest.TestCase):
         self.assertEqual(len(sent), 2)
         self.assertIn("[resolved]", sent[1]["text"])
 
+    def test_retries_transient_raise_and_resolution_failures(self):
+        post = mock.Mock(side_effect=[OSError("down"), None, OSError("down"), None])
+        alerter = Alerter("https://hooks.example/x", post=post, clock=lambda: 1.0)
+        warning = [{"key": "disk_space_low", "severity": WARNING, "message": "disk low"}]
+        alerter.update(warning)
+        self.assertEqual(keys(alerter.snapshot()), ["disk_space_low"])
+        alerter.update(warning)
+        alerter.update(warning)
+        self.assertEqual(post.call_count, 2)
+        self.assertTrue(all("[warning] disk low" in call.args[1]["text"] for call in post.call_args_list))
+
+        self.assertEqual(alerter.update([]), [])
+        alerter.update([])
+        alerter.update([])
+        self.assertEqual(post.call_count, 4)
+        self.assertTrue(all("[resolved] disk low" in call.args[1]["text"] for call in post.call_args_list[2:]))
+
+    def test_resolution_of_undelivered_raise_sends_no_phantom_transition(self):
+        post = mock.Mock(side_effect=OSError("down"))
+        alerter = Alerter("https://hooks.example/x", post=post, clock=lambda: 1.0)
+        alerter.update([{"key": "k", "severity": WARNING, "message": "m"}])
+        self.assertEqual(alerter.update([]), [])
+        self.assertEqual(post.call_count, 1)
+
     def test_without_webhook_tracks_state_and_swallows_post_errors(self):
         quiet = Alerter("", post=lambda *_: self.fail("posted without webhook"))
         quiet.update([{"key": "k", "severity": WARNING, "message": "m"}])
@@ -343,7 +367,7 @@ class AlerterTest(unittest.TestCase):
         # Confirmed healthy reading on SAME target (plus deadline-expired backoff) resolves cleanly once.
         s4_recovered = {
             **status(live="inactive"),
-            "disk": {"state": "ok", "path": cap, "free_gib": 32.0},
+            "disk": {"state": "ok", "path": cap, "free_gib": 42.0},
             "flywheel": {"capture_dir": cap, "upload_failure_count": 0, "backoff_active": False,
                          "journal_state": "ok", "backoff_state": "unavailable",
                          "backoff_expired_by_deadline": True},
@@ -538,6 +562,14 @@ class CrossVenueExposureAndNewUnitsTest(unittest.TestCase):
             [("arcus_core_mu_failed", CRITICAL), ("xyz_lighter_failed", CRITICAL)],
         )
 
+    def test_unwired_telemetry_is_visible_only_for_active_units(self):
+        unit = "aleph-tx-xyz-lighter"
+        data = {**summary(), "unit_sessions": {unit: {"telemetry_status": "unwired", "session": None}}}
+        st = {"services": {unit: {"ActiveState": "active"}}}
+        self.assertEqual(keys(evaluate(st, data, NOW)), [f"telemetry_unwired_{unit}"])
+        st["services"][unit]["ActiveState"] = "inactive"
+        self.assertEqual(evaluate(st, data, NOW), [])
+
     def test_cross_venue_naked_exposure_alert_and_delta_neutral_suppression(self):
         st = {
             "services": {"aleph-tx-feeder": {"ActiveState": "active"}},
@@ -561,10 +593,11 @@ class CrossVenueExposureAndNewUnitsTest(unittest.TestCase):
             },
         }
         res_deg = evaluate(degraded, summary(), NOW)
-        self.assertEqual(res_deg, [])
+        self.assertEqual({(a["key"], a["severity"], a["coverage"]) for a in res_deg},
+                         {("naked_exposure_MU", WARNING, "partial"), ("naked_exposure_NVDA", WARNING, "partial")})
+        self.assertIn("Lighter", res_deg[0]["message"])
         self.assertIn("naked_exposure_MU", res_deg.hold_keys)
         self.assertIn("naked_exposure_", res_deg.hold_prefixes)
-        self.assertNotIn("naked_exposure_NVDA", [a["key"] for a in res_deg])
 
         # Alerter must still hold naked_exposure_MU if the venue holding MU errors out.
         sent = []
@@ -581,6 +614,9 @@ class CrossVenueExposureAndNewUnitsTest(unittest.TestCase):
         held = alerter.update(evaluate(arcus_down, summary(), NOW))
         self.assertEqual([a["key"] for a in held], ["naked_exposure_MU"])
         self.assertEqual(len(sent), 1)
+        self.assertEqual(held[0]["coverage"], "held")
+        unconfigured = {**st, "accounts": {"Arcus": {"state": "unconfigured"}}}
+        self.assertEqual(alerter.update(evaluate(unconfigured, summary(), NOW)), held)
         flat = {
             **st,
             "accounts": {
@@ -603,7 +639,7 @@ class CrossVenueExposureAndNewUnitsTest(unittest.TestCase):
         first = alerter.update(evaluate(st_base, summary(), NOW))
         self.assertEqual([a["key"] for a in first], ["naked_exposure_MU"])
 
-        # Transient 1-2 poll failures suppress new alerts while holding active naked_exposure_MU.
+        # A partial observation cannot downgrade a confirmed critical exposure.
         transient = {
             **st_base,
             "accounts": {

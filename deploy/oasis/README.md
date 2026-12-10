@@ -42,6 +42,13 @@ as banners in the console and at `/api/alerts`. To also receive a JSON
 `ALEPH_MONITOR_ALERT_WEBHOOK` in `/etc/aleph-tx/monitor.env` and restart the
 monitor. Alerts never act on trading.
 
+Tokyo public capture storage warns below 41 GiB when the probe reads the
+configured capture volume. The critical threshold remains 3 GiB. The monitor
+raises a per-archive warning after 15 minutes without progress during sealing,
+upload, or whole-file readback. The status endpoint reports the last observed
+progress and any unreadable receipt scope. An unreadable receipt keeps an
+existing alert open until the monitor can observe progress again.
+
 ## Emergency stop
 
 The console's stop button sends `systemctl stop --no-block` for the four live units `aleph-tx-live.service`, `aleph-tx-arcus-xyz.service`, `aleph-tx-arcus-core-mu.service` and `aleph-tx-xyz-lighter.service`; each strategy cancels open orders and reconciles positions on `SIGTERM` / `SIGINT`. A polkit rule allows user `aleph-tx` to stop those four units and nothing else; there is no start control. `install.sh` generates the control token once in `/etc/aleph-tx/monitor.env` (mode 0600). Read it with `sudo grep CONTROL_TOKEN /etc/aleph-tx/monitor.env`; the browser keeps it only for the tab session. Remove the line and restart the monitor to disable the button.

@@ -130,7 +130,7 @@ export default function App() {
                 <>
                   <Badge tone={sessionMeta.tone}>{sessionMeta.label}</Badge>
                   <span className="num text-text">
-                    {session.exchange} {session.symbol} · 账户 #{session.account}
+                    {session.exchange} {session.symbol} · 账户 #{session.account ?? '—'}
                     {session.hedge_account ? ' · 含对冲腿' : ''}
                   </span>
                   <span className="num text-muted">启动于 {dateTime(session.started_ms)}</span>
@@ -150,7 +150,7 @@ export default function App() {
                 <option value="">最新会话（自动跟随）</option>
                 {(sessions.data?.sessions ?? []).map((s) => (
                   <option key={s.session_id} value={s.session_id}>
-                    {dateTime(s.started_ms)} · {s.exchange} {s.symbol} #{s.account} (
+                    {dateTime(s.started_ms)} · {s.exchange} {s.symbol} #{s.account ?? '—'} (
                     {s.hedge_account ? '双腿对冲' : '单腿'}) {signedUsd(s.net_pnl)}
                   </option>
                 ))}
@@ -210,7 +210,7 @@ export default function App() {
                 <div className="xl:col-span-2">
                   <PnlChart sessionId={selectedSessionId} exchange={session?.exchange} />
                 </div>
-                <Performance summary={summary.data} />
+                <Performance summary={summary.data} sessionId={selectedSessionId} />
               </div>
               <div className="grid grid-cols-1 gap-3 xl:grid-cols-3">
                 <div className="xl:col-span-2">

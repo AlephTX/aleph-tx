@@ -18,18 +18,21 @@ const LEGACY_LIVE_UNITS: LiveUnit[] = [
 
 /** The units the emergency stop actually covers, from the server when it reports them. */
 export const liveUnitsOf = (status?: StatusResp): LiveUnit[] =>
-  status?.live_units?.length ? status.live_units : LEGACY_LIVE_UNITS
+  status?.live_units ?? LEGACY_LIVE_UNITS
 
 export const useLiveUnits = (): LiveUnit[] => liveUnitsOf(useStatus().data)
 
-/** After a stop request, poll status until none of the covered units is active any more. */
-export const useStopConfirmation = (units: LiveUnit[], enabled: boolean) =>
+/** A failed, missing, or transitioning service still requires verification. */
+export const unconfirmedStopUnits = (units: string[], status?: StatusResp) =>
+  units.filter((unit) => status?.services[unit]?.ActiveState !== 'inactive')
+
+export const useStopConfirmation = (units: string[], submittedAt?: number) =>
   useQuery({
-    queryKey: ['status'],
+    queryKey: ['stop-confirmation', submittedAt, units],
     queryFn: api.status,
-    enabled,
+    enabled: submittedAt !== undefined,
     refetchInterval: (query) =>
-      units.some((u) => query.state.data?.services[u.unit]?.ActiveState === 'active') ? 1_000 : false,
+      unconfirmedStopUnits(units, query.state.data).length ? 1_000 : false,
   })
 
 export const useSummary = (session?: string) =>

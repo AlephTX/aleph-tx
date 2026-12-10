@@ -3,6 +3,7 @@ import {
   classifySession,
   crossVenueSpreads,
   sessionEfficiency,
+  sessionDuration,
   type SessionArchetype,
 } from '../analytics'
 import { useNow } from '../clock'
@@ -76,6 +77,7 @@ function SessionState({ session: s }: { session: Session }) {
   const now = useNow()
   if (s.stopped_ms) return <Badge tone="idle">已停止</Badge>
   // Snapshots arrive every housekeeping cycle; two minutes of silence means trouble.
+  if (s.last_ms == null) return <Badge tone="idle">心跳未知</Badge>
   if (now - s.last_ms < 120_000)
     return (
       <Badge tone="ok" dot>
@@ -570,8 +572,8 @@ export function Sessions({
         key: 'dur',
         label: '时长',
         align: 'right',
-        sortValue: (s) => (s.stopped_ms ?? s.last_ms) - s.started_ms,
-        render: (s) => duration((s.stopped_ms ?? s.last_ms) - s.started_ms),
+        sortValue: (s) => sessionDuration(s),
+        render: (s) => duration(sessionDuration(s)),
       },
       {
         key: 'state',
@@ -594,7 +596,7 @@ export function Sessions({
         render: (s) => (
           <span>
             {s.exchange ?? '—'} {s.symbol ?? ''}{' '}
-            <span className="num text-xs text-muted">#{s.account}</span>
+            <span className="num text-xs text-muted">#{s.account ?? '—'}</span>
           </span>
         ),
       },

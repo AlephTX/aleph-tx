@@ -40,6 +40,7 @@ class DeployInstallRollbackTest(unittest.TestCase):
             "monitor.py",
             "telemetry_store.py",
             "alerts.py",
+            "archive_health.py",
             "sync_monitor_env.py",
             "preflight_node.py",
             "feeder.toml",

@@ -52,7 +52,8 @@ jobs:
         run: pyright
       - if: matrix.os == 'ubuntu-latest'
         run: cargo deny check licenses bans sources
-      - run: make test
+      - name: Test workspace, DST seed sweep and CLI, Go and research
+        run: make test
       - if: matrix.os == 'ubuntu-latest'
         run: cargo test --workspace --locked --tests
       - name: Miri UB checks on ABI, domain, and SHM
@@ -68,10 +69,18 @@ jobs:
           dyn_info="$(readelf -d target/release/cross_venue)"
           echo "$dyn_info"
           echo "$dyn_info" | grep -q '\$ORIGIN/../lib'
-      - name: Validate the example trading profile offline
+      - name: Validate all example trading profiles offline
         if: matrix.os == 'ubuntu-latest'
         # The portable build's RPATH is $ORIGIN/../lib; in the checkout the signer lives in src/native.
-        run: LD_LIBRARY_PATH="$PWD/src/native" target/release/lighter_inventory_mm --check config.example.toml
+        run: LD_LIBRARY_PATH="$PWD/src/native" make check-example-profiles
+      - name: Enforce lighter_inventory_mm no-args usage guard (W1-A / W11-8)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          if out="$(LD_LIBRARY_PATH="$PWD/src/native" target/release/lighter_inventory_mm 2>&1)"; then
+            echo "expected non-zero exit when invoked with no args, got 0: $out" >&2
+            exit 1
+          fi
+          echo "$out" | grep -q "Usage: lighter_inventory_mm"
       - name: Build Go feeder
         if: matrix.os == 'macos-latest'
         run: make build-feeder

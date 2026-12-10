@@ -151,6 +151,15 @@ class StoreTest(unittest.TestCase):
         # Unscoped, the window spans the Arcus session, so its PnL is unknown.
         self.assertEqual([row["cumulative"] for row in self.store.pnl_series("1m")["pnl"]], [None, None])
 
+        later = self.store.pnl_series("1m", since_ms=60_000)
+        self.assertEqual([row["net"] for row in later["pnl"]], [1.0])
+        self.assertEqual([row["cumulative"] for row in later["pnl"]], [None])
+        self.assertTrue(later["cumulative_ledger_missing"])
+        empty_arcus = self.store.pnl_series("1m", since_ms=60_000, session_id="s2")
+        self.assertFalse(empty_arcus["pnl"])
+        self.assertTrue(empty_arcus["cumulative_ledger_missing"])
+        self.assertFalse(self.store.pnl_series("1m", session_id="s1")["cumulative_ledger_missing"])
+
     def test_replaced_file_does_not_reapply_fills_or_event_counters(self):
         self.write({"type": "session", "ts_ms": 1},
                    fill(2, "buy", 100.0, 1.0, 0.1, 0),
@@ -735,6 +744,10 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
                 latest = store.summary(now_ms=140_000)
                 self.assertEqual(latest["session"]["session_id"], "s_hedge")
                 self.assertEqual(latest["windows"]["all"]["fills"], 4)
+                combined = store.pnl_series("1m")
+                self.assertEqual(combined["equity_session_id"], "s_hedge")
+                self.assertEqual(combined["equity"], store.pnl_series("1m", session_id="s_hedge")["equity"])
+                self.assertEqual(sum(row["fills"] for row in combined["pnl"]), 4)
 
                 # Scoped summary isolates `s_quant` session, snapshot, and windows.
                 quant = store.summary(now_ms=140_000, session_id="s_quant")
@@ -1171,6 +1184,47 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
         self.assertEqual(monitor.parse_retention_days("nan"), 14.0)
         self.assertEqual(monitor.parse_retention_days("-3"), 14.0)
         self.assertEqual(monitor.parse_retention_days(""), 14.0)
+
+    def test_unit_summaries_reports_unwired_telemetry_units_explicitly(self):
+        import alerts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "telemetry.sqlite3"
+            (root / "live.jsonl").write_text(
+                json.dumps({
+                    "type": "session",
+                    "ts_ms": 1_000_000,
+                    "exchange": "lighter",
+                    "symbol": "ETH",
+                    "account": 1,
+                    "hedge_account": "0xhl",
+                }) + "\n",
+                encoding="utf-8",
+            )
+            store = TelemetryStore(db_path, root)
+            try:
+                store.ingest()
+                units = store.unit_summaries(now_ms=1_005_000)
+                self.assertEqual(units["aleph-tx-live"]["telemetry_status"], "ok")
+                self.assertIsNotNone(units["aleph-tx-live"]["session"])
+                self.assertNotIn("aleph-tx-arcus-xyz", units)
+                for unwired in ("aleph-tx-arcus-core-mu", "aleph-tx-xyz-lighter"):
+                    self.assertEqual(units[unwired]["telemetry_status"], "unwired")
+                    self.assertIsNone(units[unwired]["session"])
+                    self.assertIsNone(units[unwired]["snapshot"])
+                    self.assertIn("无遥测", units[unwired]["telemetry_note"])
+
+                summary = store.alert_summary(now_ms=1_005_000)
+                self.assertEqual(summary["unit_sessions"], units)
+                res = alerts.evaluate(
+                    {"services": {"aleph-tx-arcus-core-mu": {"ActiveState": "active"}}, "markets": []},
+                    summary,
+                    1_005_000,
+                )
+                self.assertIsInstance(res, list)
+            finally:
+                store.db.close()
 
 
 class ExpandOnlyMigrationAndDeployTest(unittest.TestCase):

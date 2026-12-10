@@ -195,7 +195,7 @@ done
 run_priv install -m 0755 "${bin_paths[@]}" "$dest/bin/"
 run_priv install -m 0644 src/native/lighter-signer-linux-amd64.so "$dest/lib/"
 run_priv install -m 0644 examples/{crypto_funding_paper,equity_basis_paper}.json "$dest/examples/"
-run_priv install -m 0644 deploy/oasis/{monitor,telemetry_store,alerts,sync_monitor_env,preflight_node}.py "$dest/"
+run_priv install -m 0644 deploy/oasis/{monitor,telemetry_store,alerts,archive_health,sync_monitor_env,preflight_node}.py "$dest/"
 run_priv install -m 0755 deploy/oasis/rollback.sh "$dest/rollback.sh"
 run_priv install -m 0644 deploy/oasis/release-state.sh "$dest/"
 run_priv install -m 0755 \

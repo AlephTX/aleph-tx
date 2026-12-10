@@ -69,14 +69,14 @@ export interface Alert {
 
 export interface Session {
   session_id: string
-  network: string
-  exchange: string
-  symbol: string
-  market_id: number
-  account: number
+  network: string | null
+  exchange: string | null
+  symbol: string | null
+  market_id: number | null
+  account: number | null
   hedge_account: string | null
-  started_ms: number
-  last_ms: number
+  started_ms: number | null
+  last_ms: number | null
   stopped_ms: number | null
   position: number
   avg_cost: number
@@ -228,11 +228,11 @@ export interface Window {
   volume: number
   realized: number | null
   fees: number | null
-  rebates: number
+  rebates: number | null
   buy_volume: number
   sell_volume: number
-  winning: number
-  losing: number
+  winning: number | null
+  losing: number | null
   net_pnl: number | null
   win_rate: number | null
   net_bps: number | null
@@ -300,10 +300,10 @@ export interface Order {
 
 export interface PnLBucket {
   t: number
-  net: number
+  net: number | null
   volume: number
   fills: number
-  cumulative: number
+  cumulative: number | null
 }
 
 export interface EquityBucket {
@@ -316,6 +316,8 @@ export interface EquityBucket {
 
 export interface PnLResp {
   bucket: string
+  equity_session_id?: string | null
+  cumulative_ledger_missing?: boolean
   pnl: PnLBucket[]
   equity: EquityBucket[]
 }
@@ -328,5 +330,6 @@ export interface LogLine {
 
 export interface StopResp {
   ok: boolean
+  units?: LiveUnit[]
   requested_at: string
 }
