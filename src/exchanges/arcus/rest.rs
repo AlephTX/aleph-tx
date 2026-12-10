@@ -890,9 +890,9 @@ mod tests {
 
     fn local_client(listener: &TcpListener) -> ArcusTrading {
         let signer = ArcusSigner::new(SigningKey::from_bytes(&KEY), ADDRESS, 2).unwrap();
-        let mut client = ArcusTrading::new(Network::Testnet, signer).unwrap();
-        client.info.base_url = format!("http://{}", listener.local_addr().unwrap());
-        client
+        ArcusTrading::new(Network::Testnet, signer)
+            .unwrap()
+            .with_test_url(format!("http://{}", listener.local_addr().unwrap()))
     }
 
     #[tokio::test]
