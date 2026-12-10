@@ -22,10 +22,12 @@ type captureTiming struct {
 }
 
 type captureClock struct {
-	start    time.Time
-	id       string
-	sequence uint64
-	lastWall int64
+	start       time.Time
+	id          string
+	sequence    uint64
+	lastWall    int64
+	originSet   bool
+	firstOrigin int64
 }
 
 // consistentNow samples time.Now() while bounding any OS/hypervisor preemption
@@ -85,6 +87,15 @@ func (c *captureClock) stamp(row *record, now time.Time) error {
 	}
 	if delta := clockDeltaNS(now, c.start); delta < -1_000_000 || delta > 1_000_000 {
 		return errors.New("capture wall/monotonic clock divergence")
+	}
+	availOrigin := now.UnixNano() - now.Sub(c.start).Nanoseconds()
+	if c.originSet {
+		if drift := availOrigin - c.firstOrigin; drift < -1_000_000 || drift > 1_000_000 {
+			return errors.New("capture wall/monotonic clock divergence")
+		}
+	} else {
+		c.firstOrigin = availOrigin
+		c.originSet = true
 	}
 	c.sequence++
 	c.lastWall = now.UnixNano()

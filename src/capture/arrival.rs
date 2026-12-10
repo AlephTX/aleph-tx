@@ -32,7 +32,7 @@ impl Record<'_> {
         match (self.source.as_str(), self.event.as_str()) {
             ("lighter" | "lighter_robinhood", "message" | "clock_probe")
             | ("hyperliquid_funding", "message") => true,
-            ("arcus", "message") => self.is_arcus_rest_context(),
+            ("arcus" | "arcus_funding", "message") => self.is_arcus_rest_context(),
             _ => false,
         }
     }

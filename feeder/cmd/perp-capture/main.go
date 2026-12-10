@@ -219,7 +219,7 @@ func pollSnapshots(ctx context.Context, source subscription, emit func(record) e
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	defer client.CloseIdleConnections()
-	if source.source == "arcus" && source.interval > 0 {
+	if source.source == "arcus_funding" && source.interval > 0 {
 		return pollArcusFundingAndCtx(ctx, source, client, emit)
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -553,7 +553,27 @@ func captureWithRotation(ctx context.Context, sources []subscription, out syncWr
 	return captureWithOptions(ctx, sources, out, rolling, "", precise, segmentDuration, false)
 }
 
+func validateUniqueWorkerKeys(sources []subscription) error {
+	type workerKey struct {
+		source     string
+		market     string
+		clockProbe bool
+	}
+	seen := make(map[workerKey]struct{}, len(sources))
+	for _, s := range sources {
+		key := workerKey{source: s.source, market: s.market, clockProbe: s.clockProbe}
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("duplicate capture worker identity (%s, %q, clock_probe=%v)", s.source, s.market, s.clockProbe)
+		}
+		seen[key] = struct{}{}
+	}
+	return nil
+}
+
 func captureWithOptions(ctx context.Context, sources []subscription, out syncWriter, rolling *rollingCaptureOutput, outputPath string, precise bool, segmentDuration time.Duration, premiumLog1m bool) error {
+	if err := validateUniqueWorkerKeys(sources); err != nil {
+		return err
+	}
 	if rolling != nil {
 		out = rolling
 	}

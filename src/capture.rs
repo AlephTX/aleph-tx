@@ -520,6 +520,7 @@ impl<'a> Compiler<'a> {
                     | "hyperliquid_trades"
                     | "hyperliquid_funding"
                     | "arcus"
+                    | "arcus_funding"
                     | "arcus_snapshot"
                     | "arcus_trades"
                     | "bulk"

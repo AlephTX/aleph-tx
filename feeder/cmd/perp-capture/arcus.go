@@ -93,7 +93,7 @@ func arcusFundingSubscriptions(arcusWS, arcusREST string, interval time.Duration
 		return nil, errors.New("too many Arcus funding markets per source")
 	}
 	return []subscription{{
-		source:      "arcus",
+		source:      "arcus_funding",
 		url:         arcusMarketsURL,
 		snapshotURL: arcusFundingRatesURL,
 		coins:       coins,
@@ -178,7 +178,7 @@ func emitArcusMarketContexts(coins []string, sent, received int64, receivedTime 
 			return err
 		}
 		if err := emit(record{
-			Source:        "arcus",
+			Source:        "arcus_funding",
 			Market:        coin,
 			Event:         "message",
 			ReceivedAt:    received,
@@ -238,7 +238,7 @@ func emitArcusFundingRates(coin string, sent, received int64, receivedTime time.
 		return err
 	}
 	return emit(record{
-		Source:        "arcus",
+		Source:        "arcus_funding",
 		Market:        coin,
 		Event:         "message",
 		ReceivedAt:    received,

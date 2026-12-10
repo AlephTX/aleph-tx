@@ -73,6 +73,7 @@ RAW_SOURCE_MAP = {
     "extended_trades": ("extended", "mainnet"),
     "extended_index": ("extended", "mainnet"),
     "arcus": ("arcus", "mainnet"),
+    "arcus_funding": ("arcus", "mainnet"),
     "arcus_snapshot": ("arcus", "mainnet"),
     "arcus_trades": ("arcus", "mainnet"),
     "bulk": ("bulk", "mainnet"),
@@ -357,7 +358,7 @@ def seal_bronze_capture(
                 payload = row["payload"]
                 if raw_source in ("hyperliquid", "hyperliquid_snapshot") and isinstance(payload.get("data"), dict):
                     market = payload["data"].get("coin")
-                elif raw_source in ("arcus", "arcus_trades"):
+                elif raw_source in ("arcus", "arcus_funding", "arcus_trades"):
                     market = payload.get("id")
                 elif raw_source in ("arcus_snapshot", "bulk_snapshot"):
                     market = payload.get("market")
@@ -1000,11 +1001,11 @@ def normalize_capture(
                 )
 
             # 3. Arcus & BULK (WebSocket + REST Snapshots)
-            elif raw_source in ("arcus", "arcus_snapshot", "bulk", "bulk_snapshot"):
+            elif raw_source in ("arcus", "arcus_funding", "arcus_snapshot", "bulk", "bulk_snapshot"):
                 is_snap = raw_source.endswith("_snapshot")
                 transport = "rest_snapshot" if is_snap else "ws"
                 arcus_chan = None
-                if raw_source == "arcus":
+                if raw_source in ("arcus", "arcus_funding"):
                     arcus_chan = payload.get("channel")
                     if arcus_chan == "funding_and_ctx":
                         if payload.get("type") not in ("subscribed", "channel_data", "message"):

@@ -93,6 +93,11 @@ fn arcus_rest_context_accepts_request_clock_only_for_matching_public_context() {
         assert_eq!(coverage.leg_book_updates, [1, 1]);
     }
 
+    let mut isolated_ctx = market_ctx.clone();
+    isolated_ctx["source"] = json!("arcus_funding");
+    let (cov_iso, _) = replay(&config(), &rows_with(isolated_ctx));
+    assert_eq!(cov_iso.source_messages.get("arcus_funding"), Some(&1));
+
     let mut wrong_channel = market_ctx.clone();
     wrong_channel["payload"]["channel"] = json!("l2Orderbook");
     let mut wrong_market = market_ctx.clone();

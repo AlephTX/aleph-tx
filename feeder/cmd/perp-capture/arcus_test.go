@@ -236,7 +236,7 @@ func TestArcusFundingAndCtxSubscriptionsAndPolling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(subs) != 1 || subs[0].source != "arcus" || subs[0].interval != 5*time.Minute || len(subs[0].coins) != 2 {
+	if len(subs) != 1 || subs[0].source != "arcus_funding" || subs[0].interval != 5*time.Minute || len(subs[0].coins) != 2 {
 		t.Fatalf("unexpected Arcus funding subscription: %+v", subs)
 	}
 
@@ -275,7 +275,7 @@ func TestArcusFundingAndCtxSubscriptionsAndPolling(t *testing.T) {
 		t.Fatalf("expected 4 Arcus funding_and_ctx records (2 market_ctx + 2 fundingRates), got %d", len(emitted))
 	}
 	for _, r := range emitted {
-		if r.Source != "arcus" || r.Event != "message" || (r.Market != "NVDA-USD" && r.Market != "SNDK-USD") {
+		if r.Source != "arcus_funding" || r.Event != "message" || (r.Market != "NVDA-USD" && r.Market != "SNDK-USD") {
 			t.Fatalf("unexpected record identity: %+v", r)
 		}
 		if !strings.Contains(string(r.Payload), `"channel":"funding_and_ctx"`) {
@@ -293,5 +293,24 @@ func TestArcusFundingAndCtxSubscriptionsAndPolling(t *testing.T) {
 		if envelope.Contents.AvailableAtMs <= 0 || envelope.Contents.AvailableAtMs < r.RequestSentAt || envelope.Contents.AvailableAtMs != r.ReceivedAt {
 			t.Fatalf("invalid available_at_ms on %s: got=%d sent=%d recv=%d", envelope.Contents.CtxKind, envelope.Contents.AvailableAtMs, r.RequestSentAt, r.ReceivedAt)
 		}
+	}
+}
+
+func TestArcusFundingAndWsHaveDisjointWorkerKeys(t *testing.T) {
+	subs, err := subscriptions("", "", "", "", "", "BTC-USD,ETH-USD", "", 0, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fundingSubs, err := arcusFundingSubscriptions("BTC-USD,ETH-USD", "", 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	combined := append(subs, fundingSubs...)
+	if err := validateUniqueWorkerKeys(combined); err != nil {
+		t.Fatalf("expected disjoint worker keys, got: %v", err)
+	}
+	dup := append(subs, subscription{source: "arcus", url: "https://api.arcus.xyz/v1/markets"})
+	if err := validateUniqueWorkerKeys(dup); err == nil {
+		t.Fatal("expected duplicate worker identity to fail validateUniqueWorkerKeys")
 	}
 }

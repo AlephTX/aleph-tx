@@ -163,6 +163,54 @@ class QuantLakehouseTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "epoch or clock continuity failed"):
                     normalize_capture(bad, self.root / f"silver-{label}", precise_times=True, **metadata)
 
+    def test_arcus_funding_epoch_isolated_from_arcus_ws_and_normalizes_identically(self) -> None:
+        ctx_payload = {
+            "channel": "funding_and_ctx",
+            "type": "message",
+            "id": "BTC-USD",
+            "contents": {
+                "ctxKind": "market_ctx",
+                "marketDisplayName": "BTC-USD",
+                "oraclePrice": "95000.5",
+                "markPrice": "95010.0",
+                "fundingRate": "0.00015",
+            },
+        }
+        ws_bbo = {
+            "channel": "bbo",
+            "type": "channel_data",
+            "id": "BTC-USD",
+            "contents": {"timestamp": self.t0, "bidPrice": "95000", "bidSize": "1.0", "askPrice": "95002", "askSize": "1.0"},
+        }
+        rows = [
+            self._timed_row(1, "arcus", "message", 10, payload=ws_bbo, market="BTC-USD"),
+            self._timed_row(2, "arcus_funding", "disconnect", 20, epoch=2),
+            self._timed_row(3, "arcus", "message", 30, payload=ws_bbo, market="BTC-USD", epoch=1),
+            self._timed_row(
+                4,
+                "arcus_funding",
+                "message",
+                40,
+                payload=ctx_payload,
+                market="BTC-USD",
+                request_sent_at_ms=self.t0 + 35,
+                epoch=2,
+            ),
+            self._timed_row(5, "collector", "end", 50),
+        ]
+        cap = self._write_gz_capture("arcus-funding-isolated.ndjson.gz", rows)
+        meta = dict(campaign_id="arcus-isolation", collector_region="tokyo")
+        sealed = seal_bronze_capture(cap, split_role="selection_dev", **meta)
+        self.assertEqual(sealed["precise_timing_records"], 5)
+        stage = self.root / "silver-arcus-funding"
+        manifest = normalize_capture(cap, stage, precise_times=True, **meta)
+        self.assertEqual(manifest["tables"]["funding_and_ctx"]["rows"], 1)
+        fnd_rows = [json.loads(line) for line in gzip.open(stage / manifest["tables"]["funding_and_ctx"]["file"], "rt")]
+        self.assertEqual(fnd_rows[0]["raw_source"], "arcus_funding")
+        self.assertEqual(fnd_rows[0]["venue"], "arcus")
+        self.assertEqual(fnd_rows[0]["market"], "BTC-USD")
+        self.assertAlmostEqual(fnd_rows[0]["funding_rate_bps_f64"], 1.5)
+
     def test_duckdb_checks_digest_of_zero_row_table_before_writing(self) -> None:
         capture = self._write_gz_capture("public-empty.ndjson.gz", [self._timed_row(1, "collector", "end", 10)])
         stage = self.root / "silver"
