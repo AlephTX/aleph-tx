@@ -397,6 +397,9 @@ with gzip.open(out_path, "wt", encoding="utf-8") as fh:
 
             received: list[bytes] = []
             stop_rx = threading.Event()
+            stopping_received = threading.Event()
+            capture_started = self.root / "capture-started"
+            heartbeat_seen = self.root / "heartbeat-seen"
 
             def _reader() -> None:
                 while not stop_rx.is_set():
@@ -407,6 +410,11 @@ with gzip.open(out_path, "wt", encoding="utf-8") as fh:
                     except OSError:
                         break
                     received.append(data)
+                    if data == b"WATCHDOG=1" and capture_started.exists():
+                        heartbeat_seen.touch()
+                    if data == b"STOPPING=1":
+                        stopping_received.set()
+                        return
 
             reader_thread = threading.Thread(target=_reader, daemon=True)
             reader_thread.start()
@@ -417,7 +425,13 @@ with gzip.open(out_path, "wt", encoding="utf-8") as fh:
 import pathlib, sys, time
 args = sys.argv[1:]
 out_path = pathlib.Path(args[args.index("-output") + 1])
-time.sleep(0.12)
+out_path.touch()
+pathlib.Path({str(capture_started)!r}).touch()
+deadline = time.monotonic() + 8
+while not pathlib.Path({str(heartbeat_seen)!r}).exists():
+    if time.monotonic() >= deadline:
+        sys.exit("watchdog did not reach the notification socket during capture")
+    time.sleep(0.01)
 out_path.write_bytes(b"window-bytes")
 """,
                 encoding="utf-8",
@@ -445,10 +459,12 @@ out_path.write_bytes(b"window-bytes")
                         remote_dir="",
                         max_windows=1,
                         watchdog_interval_secs=0.02,
+                        min_start_free_gib=0,
                         chronyc_fn=lambda: {"status": "unavailable"},
                         cpu_stat_fn=lambda: {"status": "unavailable"},
                     )
                     self.assertEqual(len(summary["completed_windows"]), 1)
+                    self.assertTrue(stopping_received.wait(timeout=2.0))
             finally:
                 stop_rx.set()
                 rx.close()
