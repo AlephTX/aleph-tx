@@ -182,14 +182,15 @@ def _evaluate_session_alerts(
             day_start = snapshot.get("paired_daily_loss_day_start_ms")
         else:
             start, limit, day_start = 0, 0, None
-    equity_valid = (
-        isinstance(raw_equity, (int, float))
+    equity: float | None = (
+        float(raw_equity)
+        if isinstance(raw_equity, (int, float))
         and not isinstance(raw_equity, bool)
         and math.isfinite(raw_equity)
+        else None
     )
     if (running and day_start == utc_day_start
-            and start > 0 and equity_valid and 0 < limit < 1):
-        equity = float(raw_equity)
+            and start > 0 and equity is not None and 0 < limit < 1):
         budget = start * limit
         if equity <= start - budget * LOSS_WARN_FRACTION:
             severity = CRITICAL if (equity <= 0 or equity <= start - budget * 0.9) else WARNING
