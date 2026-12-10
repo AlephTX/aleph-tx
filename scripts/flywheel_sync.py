@@ -33,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from collections import deque
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -67,6 +68,50 @@ DRIVE_RATE_LIMIT = re.compile(r"\b(?:user[ _-]?)?rate[ _-]?limit[ _-]?exceeded\b
                               r"\b(?:HTTP(?: status)?|Error)\s+429\b|\b429 Too Many Requests\b", re.I)
 DRIVE_BACKOFF_BASE_SECONDS = 900
 DRIVE_BACKOFF_MAX_STEPS = 4
+
+
+def _load_cached_seal_failure(seal_failed_path: Path, cap_path: Path) -> tuple[str, int] | None:
+    if not seal_failed_path.exists():
+        return None
+    try:
+        cached = json.loads(reject_unsafe_path(seal_failed_path).read_text(encoding="utf-8"))
+        st = reject_unsafe_path(cap_path).stat()
+    except (OSError, ValueError):
+        return None
+    if (
+        isinstance(cached, dict)
+        and cached.get("capture_bytes") == st.st_size
+        and cached.get("capture_mtime_ns") == st.st_mtime_ns
+    ):
+        return str(cached.get("reason", "unknown")), st.st_size
+    return None
+
+
+def _write_seal_failed_sidecar(seal_failed_path: Path, cap_path: Path, error: BaseException) -> int:
+    st = reject_unsafe_path(cap_path).stat()
+    payload = {
+        "event": "bronze_seal_failed",
+        "capture": cap_path.name,
+        "capture_bytes": st.st_size,
+        "capture_mtime_ns": st.st_mtime_ns,
+        "reason": type(error).__name__,
+        "failed_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{seal_failed_path.name}.", dir=cap_path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, sort_keys=True)
+            handle.write("\n")
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, seal_failed_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return st.st_size
 
 
 class DriveHandoffError(RuntimeError):
@@ -401,6 +446,7 @@ def ship_public_bronze(
     evicted = []
     pending_backups: dict[Path, int] = {}
     upload_failures: set[Path] = set()
+    seal_failures = 0
     eviction_failures: set[Path] = set()
     eviction_candidates: set[Path] = set()
     drive_deferred = 0
@@ -478,12 +524,22 @@ def ship_public_bronze(
             cid = campaign_id or _infer_campaign_id(cap_path.name)
             manifest_path = cap_path.with_name(f"{cap_path.name}.bronze_manifest.json")
             receipt_path = receipt_for(cap_path)
+            seal_failed_path = cap_path.with_name(f"{cap_path.name}.seal_failed.json")
 
             try:
                 already_sealed = manifest_path.exists()
                 if already_sealed:
                     manifest = json.loads(reject_unsafe_path(manifest_path).read_text(encoding="utf-8"))
                 else:
+                    if drive_handoff:
+                        cached = _load_cached_seal_failure(seal_failed_path, cap_path)
+                        if cached is not None:
+                            cached_reason, cached_bytes = cached
+                            pending_backups[cap_path] = cached_bytes
+                            seal_failures += 1
+                            print(json.dumps({"event": "bronze_seal_failed_cached", "capture": cap_path.name,
+                                              "reason": cached_reason}), file=sys.stderr, flush=True)
+                            continue
                     try:
                         manifest = seal_bronze_capture(
                             cap_path,
@@ -495,6 +551,16 @@ def ship_public_bronze(
                     except FileExistsError:
                         already_sealed = True
                         manifest = json.loads(reject_unsafe_path(manifest_path).read_text(encoding="utf-8"))
+                    except (ValueError, EOFError, gzip.BadGzipFile, zlib.error) as error:
+                        if not drive_handoff:
+                            raise
+                        # A failed seal has no authority to publish or evict this archive.
+                        # Keep it available for diagnosis and allow the next archive to ship.
+                        pending_backups[cap_path] = _write_seal_failed_sidecar(seal_failed_path, cap_path, error)
+                        seal_failures += 1
+                        print(json.dumps({"event": "bronze_seal_failed", "capture": cap_path.name,
+                                          "reason": type(error).__name__}), file=sys.stderr, flush=True)
+                        continue
                 if drive_handoff and (
                     not isinstance(manifest, dict)
                     or manifest.get("artifact_kind") != "bronze_public_capture"
@@ -669,14 +735,15 @@ def ship_public_bronze(
         "pending_backup_count": len(pending_bytes),
         "pending_backup_bytes": sum(pending_bytes),
         "eviction_failure_count": len(eviction_failures),
-        "upload_failure_count": len(upload_failures),
+        "upload_failure_count": len(upload_failures) + seal_failures,
         "available_bytes": available_bytes,
         "disk_below_eviction_threshold": min_free_bytes is not None and available_bytes < min_free_bytes,
         "shipped": shipped,
         "evicted": evicted,
     }
     if drive_handoff:
-        result.update(drive_rate_limit_count=drive_rate_limits, drive_deferred_count=drive_deferred,
+        result.update(seal_failure_count=seal_failures,
+                      drive_rate_limit_count=drive_rate_limits, drive_deferred_count=drive_deferred,
                       drive_retry_not_before=retry_until or None)
     return result
 

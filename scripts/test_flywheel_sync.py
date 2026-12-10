@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from hashlib import sha256
 from pathlib import Path
 from unittest import mock
@@ -730,6 +731,124 @@ class FlywheelSyncTests(unittest.TestCase):
         self.assertTrue(protected.exists())
         self.assertTrue(capture.with_name(f"{capture.name}.evicted.json").exists())
         self.assertEqual(json.loads(store[ready_key])["verification"], "whole_download")
+
+    def test_invalid_capture_does_not_block_the_next_drive_archive(self) -> None:
+        capture_dir = self.root / "captures"
+        crypto, rwa = capture_dir / "crypto", capture_dir / "rwa"
+        crypto.mkdir(parents=True)
+        rwa.mkdir()
+        invalid = self._write_closed_segment(crypto, "tokyo-crypto-20261209T073054Z-w54.ndjson.gz")
+        with gzip.open(invalid, "rt") as source:
+            rows = [json.loads(line) for line in source]
+        rows[-1]["capture_timing"]["sequence"] += 1
+        with gzip.open(invalid, "wt") as target:
+            for row in rows:
+                target.write(json.dumps(row) + "\n")
+        invalid_bytes = invalid.read_bytes()
+        valid = self._write_complete_tokyo_capture(rwa, "tokyo-rwa-20261209T073049Z-w54.ndjson.gz")
+        store: dict[str, bytes] = {}
+
+        def runner(cmd, **_kwargs):
+            action, destination = cmd[1], cmd[-1]
+            self.assertNotIn(invalid.name, destination)
+            if action == "copyto":
+                store[destination] = Path(cmd[-2]).read_bytes()
+                output = ""
+            elif action == "lsjson":
+                output = json.dumps({"Size": len(store[destination])})
+            else:
+                self.assertEqual(action, "hashsum")
+                self.assertIn("--download", cmd)
+                output = sha256(store[destination]).hexdigest()
+            return subprocess.CompletedProcess(cmd, 0, stdout=output, stderr="")
+
+        with mock.patch("sys.stderr") as stderr:
+            result = ship_public_bronze(
+                capture_dir, collector_region="tokyo", split_role="selection_dev", remote_dir="drive:",
+                drive_handoff=True, evict_after_verify=True, which=lambda _: None, runner=runner,
+            )
+        self.assertEqual(result["seal_failure_count"], 1)
+        self.assertEqual(result["upload_failure_count"], 1)
+        self.assertEqual(result["pending_backup_bytes"], len(invalid_bytes))
+        self.assertEqual(result["evicted"], [valid.name])
+        self.assertEqual(invalid.read_bytes(), invalid_bytes)
+        for suffix in ("bronze_manifest.json", "drive-complete.json", "evicted.json"):
+            self.assertFalse(invalid.with_name(f"{invalid.name}.{suffix}").exists())
+        self.assertTrue(valid.with_name(f"{valid.name}.drive-complete.json").is_file())
+        self.assertTrue(invalid.with_name(f"{invalid.name}.seal_failed.json").is_file())
+        diagnostic = json.loads(stderr.write.call_args_list[0].args[0])
+        self.assertEqual(diagnostic, {
+            "event": "bronze_seal_failed", "capture": invalid.name, "reason": "ValueError",
+        })
+
+    def test_failed_seal_sidecar_skips_rescan_and_catches_zlib_error(self) -> None:
+        capture_dir = self.root / "captures"
+        crypto, rwa = capture_dir / "crypto", capture_dir / "rwa"
+        crypto.mkdir(parents=True)
+        rwa.mkdir()
+        invalid = self._write_closed_segment(crypto, "tokyo-crypto-20261209T073054Z-w54.ndjson.gz")
+        with gzip.open(invalid, "rt") as source:
+            rows = [json.loads(line) for line in source]
+        rows[-1]["capture_timing"]["sequence"] += 1
+        with gzip.open(invalid, "wt") as target:
+            for row in rows:
+                target.write(json.dumps(row) + "\n")
+        valid = self._write_complete_tokyo_capture(rwa, "tokyo-rwa-20261209T073049Z-w54.ndjson.gz")
+        store: dict[str, bytes] = {}
+        orig_seal = flywheel_sync.seal_bronze_capture
+
+        def runner(cmd, **_kwargs):
+            action, destination = cmd[1], cmd[-1]
+            if action == "copyto":
+                store[destination] = Path(cmd[-2]).read_bytes()
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if action == "lsjson":
+                payload = json.dumps({"Size": len(store[destination])})
+                return subprocess.CompletedProcess(cmd, 0, stdout=payload, stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=sha256(store[destination]).hexdigest(), stderr="")
+
+        with mock.patch("sys.stderr"):
+            first = ship_public_bronze(
+                capture_dir, collector_region="tokyo", split_role="selection_dev", remote_dir="drive:",
+                drive_handoff=True, evict_after_verify=True, which=lambda _: None, runner=runner,
+            )
+        self.assertEqual(first["seal_failure_count"], 1)
+        self.assertEqual(first["evicted"], [valid.name])
+
+        corrupt = self._write_complete_tokyo_capture(crypto, "tokyo-crypto-20261209T174554Z-w55.ndjson.gz")
+        corrupt_bytes = corrupt.read_bytes()
+        valid2 = self._write_complete_tokyo_capture(rwa, "tokyo-rwa-20261209T174549Z-w55.ndjson.gz")
+        seen_paths: list[str] = []
+
+        def guarded_seal(path, **kwargs):
+            seen_paths.append(Path(path).name)
+            if Path(path).name == corrupt.name:
+                raise zlib.error("corrupt deflate")
+            return orig_seal(path, **kwargs)
+
+        with (
+            mock.patch("flywheel_sync.seal_bronze_capture", side_effect=guarded_seal),
+            mock.patch("sys.stderr") as stderr,
+        ):
+            second = ship_public_bronze(
+                capture_dir, collector_region="tokyo", split_role="selection_dev", remote_dir="drive:",
+                drive_handoff=True, evict_after_verify=True, which=lambda _: None, runner=runner,
+            )
+        self.assertNotIn(invalid.name, seen_paths)
+        self.assertEqual(seen_paths, [corrupt.name, valid2.name])
+        self.assertEqual(second["seal_failure_count"], 2)
+        self.assertEqual(second["upload_failure_count"], 2)
+        self.assertEqual(second["evicted"], [valid2.name])
+        self.assertEqual(corrupt.read_bytes(), corrupt_bytes)
+        corrupt_sidecar = json.loads(corrupt.with_name(f"{corrupt.name}.seal_failed.json").read_text())
+        self.assertEqual(corrupt_sidecar["reason"], "error")
+        lines = [
+            json.loads(call.args[0])
+            for call in stderr.write.call_args_list
+            if call.args and call.args[0].startswith("{")
+        ]
+        self.assertIn({"event": "bronze_seal_failed_cached", "capture": invalid.name, "reason": "ValueError"}, lines)
+        self.assertIn({"event": "bronze_seal_failed", "capture": corrupt.name, "reason": "error"}, lines)
 
     def test_drive_rate_limit_persists_across_runs_and_defers_other_archives(self) -> None:
         capture_dir = self.root / "captures"
