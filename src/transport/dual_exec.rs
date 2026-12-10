@@ -487,7 +487,7 @@ struct SharedState<Op: Send + Sync + 'static> {
     deferred: Mutex<VecDeque<DeferredOp<Op>>>,
     deferred_capacity: usize,
     deferred_notify: Notify,
-    shutdown_notify: Notify,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
     closing: AtomicBool,
 }
 
@@ -609,20 +609,15 @@ impl<Op: Send + Sync + 'static> SharedState<Op> {
     /// Deliver an event from deferred/closing paths without deadlocking shutdown if `event_rx`
     /// is full and unpolled.
     async fn send_deferred_event(&self, ev: DualExecEvent) {
-        if self.closing.load(Ordering::Acquire) {
+        let mut closed_rx = self.shutdown_tx.subscribe();
+        if *closed_rx.borrow_and_update() || self.closing.load(Ordering::Acquire) {
             self.emit_event(ev);
             return;
         }
         tokio::select! {
             biased;
-            _ = self.shutdown_notify.notified() => {
-                self.emit_event(ev);
-            }
-            permit = self.event_tx.reserve() => {
-                if let Ok(permit) = permit {
-                    permit.send(ev);
-                }
-            }
+            _ = closed_rx.wait_for(|&c| c) => self.emit_event(ev),
+            permit = self.event_tx.reserve() => if let Ok(p) = permit { p.send(ev); }
         }
     }
 
@@ -909,7 +904,7 @@ impl<Op: Send + Sync + 'static> DualExecutionTransport<Op> {
             deferred: Mutex::new(VecDeque::new()),
             deferred_capacity: cfg.cooldown_deferred_capacity,
             deferred_notify: Notify::new(),
-            shutdown_notify: Notify::new(),
+            shutdown_tx: tokio::sync::watch::channel(false).0,
             closing: AtomicBool::new(false),
         });
 
@@ -1253,8 +1248,8 @@ impl<Op: Send + Sync + 'static> DualExecutionTransport<Op> {
     /// are never sent after shutdown.
     pub async fn shutdown(mut self) {
         self.shared.closing.store(true, Ordering::Release);
+        let _ = self.shared.shutdown_tx.send(true);
         self.shared.deferred_notify.notify_waiters();
-        self.shared.shutdown_notify.notify_waiters();
         if let Some(task) = self.flusher_task.take() {
             let _ = task.await;
         }
@@ -1289,18 +1284,23 @@ impl<Op: Send + Sync + 'static> Drop for DualExecutionTransport<Op> {
 
 /// Sends deferred risk-reducing ops in FIFO order once the shared IP cooldown has ended.
 async fn run_deferred_flusher<Op: Send + Sync + 'static>(shared: Arc<SharedState<Op>>) {
+    let mut closed_rx = shared.shutdown_tx.subscribe();
     loop {
-        if shared.closing.load(Ordering::Acquire) {
+        let wake = shared.deferred_notify.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        if *closed_rx.borrow_and_update() || shared.closing.load(Ordering::Acquire) {
             return;
         }
         if shared.deferred.lock().is_empty() {
-            shared.deferred_notify.notified().await;
-            continue;
+            tokio::select! { biased; _ = closed_rx.wait_for(|&c| c) => return, _ = &mut wake => continue }
         }
         if let Some((retry_after_ms, _)) = shared.active_cooldown() {
             tokio::select! {
+                biased;
+                _ = closed_rx.wait_for(|&c| c) => return,
                 _ = tokio::time::sleep(Duration::from_millis(retry_after_ms.max(1))) => {}
-                _ = shared.deferred_notify.notified() => {}
+                _ = &mut wake => {}
             }
             continue;
         }

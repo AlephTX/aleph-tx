@@ -236,3 +236,59 @@ fn track01_replay_ledger_records_delayed_entry_skip_and_same_ms_indices() {
         fs::remove_file(path).unwrap();
     }
 }
+
+#[test]
+fn track01_replay_ledger_closes_realized_and_unrealized_pnl_with_open_residual() {
+    let flat = (99.99, 100.01);
+    let leader = (100.09, 100.11);
+    let cfg_path = temp_file("t1_residual_ledger.toml", &passive_cfg_toml(0));
+
+    let mut lines = Vec::new();
+    for now in (10_000..11_500).step_by(100) {
+        lines.push(bbo_line(now, flat, flat, now, (10.0, 10.0)));
+    }
+    // Immediate zero-delay entry at 11_500, followed by price move up to (100.04, 100.06) without exiting.
+    lines.push(bbo_line(11_500, leader, flat, 11_500, (10.0, 10.0)));
+    lines.push(bbo_line(
+        11_600,
+        (100.04, 100.06),
+        (100.04, 100.06),
+        11_600,
+        (10.0, 10.0),
+    ));
+
+    let replay_path = temp_file("t1_residual.jsonl", &lines.join("\n"));
+    let ledger_path = temp_file("t1_residual.ndjson", "");
+    let clock = VirtualClock::new(1_700_000_000_000);
+    let ShadowOutput::Track01(rep) = run_replay_with_ledger(
+        TrackKind::Track01,
+        &cfg_path,
+        &replay_path,
+        &clock,
+        Some(&ledger_path),
+    )
+    .unwrap() else {
+        panic!("expected Track01 report");
+    };
+    assert!(rep.open_notional_usd > 0.0);
+
+    let rows = read_ndjson(&ledger_path);
+    let residuals: Vec<_> = rows
+        .iter()
+        .filter(|r| r["event"] == "terminal_residual")
+        .collect();
+    assert_eq!(residuals.len(), 1);
+    let unamortized_fee = residuals[0]["unamortized_entry_fee_usd"].as_f64().unwrap();
+    let open_mtm = residuals[0]["open_mtm_usd"].as_f64().unwrap();
+    let slice_net: f64 = rows
+        .iter()
+        .filter(|r| r["event"] == "exit_slice")
+        .map(|r| r["net_slice_pnl_usd"].as_f64().unwrap())
+        .sum();
+    assert!(((slice_net - unamortized_fee) - rep.realized_pnl_usd).abs() < 1e-9);
+    assert!((open_mtm - rep.unrealized_pnl_usd).abs() < 1e-9);
+
+    for path in [cfg_path, replay_path, ledger_path] {
+        fs::remove_file(path).unwrap();
+    }
+}

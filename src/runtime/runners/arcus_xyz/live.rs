@@ -159,29 +159,6 @@ pub async fn run_canary_live(
         *clock,
     )?;
 
-    // All local startup checks passed; write SessionStart/binding and arm the live cancel lease.
-    journal.append(&BasisJournalEvent::SessionStart {
-        network: cfg.network.clone(),
-        arcus_symbol: cfg.arcus_symbol.clone(),
-        hl_coin: cfg.hl_coin.clone(),
-        dry_run: cfg.dry_run,
-        journal_ms: clock.now_unix_ms(),
-    })?;
-    if let Some(binding) = binding {
-        binding.record()?;
-    }
-    if cfg.require_arcus_cancel_lease {
-        renew_arcus_dms_lease(
-            &handles.arc_trading,
-            &mut dms_supervisor,
-            ARCUS_DMS_TRACK_ID,
-            Some(handles.arc_market.market_id),
-            clock,
-            today,
-        )
-        .await?;
-    }
-
     let ctx = LiveStaticCtx {
         pegs,
         exposure_ledger: default_live_exposure_ledger(),
@@ -193,6 +170,32 @@ pub async fn run_canary_live(
         gateway: &gateway,
         clock,
     };
+    // All local startup checks passed; write SessionStart/binding and arm the live cancel lease.
+    journal.append(&BasisJournalEvent::SessionStart {
+        network: cfg.network.clone(),
+        arcus_symbol: cfg.arcus_symbol.clone(),
+        hl_coin: cfg.hl_coin.clone(),
+        dry_run: cfg.dry_run,
+        journal_ms: clock.now_unix_ms(),
+    })?;
+    if let Some(binding) = binding {
+        binding.record()?;
+    }
+    if cfg.require_arcus_cancel_lease
+        && let Err(err) = renew_arcus_dms_lease(
+            &handles.arc_trading,
+            &mut dms_supervisor,
+            ARCUS_DMS_TRACK_ID,
+            Some(handles.arc_market.market_id),
+            clock,
+            today,
+        )
+        .await
+    {
+        let _ =
+            handle_canary_shutdown("startup_cancel_lease_failed", &ctx, &mut dms_supervisor).await;
+        return Err(err);
+    }
 
     let (arc_net, _) = parse_networks(&cfg.network)?;
     let mut corp_tracker =

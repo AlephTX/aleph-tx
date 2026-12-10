@@ -619,5 +619,44 @@ async fn w6_3_exec_stream_lost_blocks_ready_and_entry_until_exec_reconnected() {
         crate::exchanges::lighter::ws_session::LighterWsTxOutcome::DefinitiveRejectedUnconsumed { .. }
     ));
     assert!(!s_closed.exec_stream_healthy());
+    assert!(s_closed.entry_blocked());
     assert_eq!(trace.get(aleph_domain::LatencyStage::VenueAck), 0);
+
+    // P2-1 regression: GracefulRollover drains must also mark exec_stream_healthy = false
+    // and block new entries immediately.
+    let (rollover_tx, rollover_rx) = mpsc::channel(4);
+    let (_p_tx, p_rx) = mpsc::channel(4);
+    let (driver2, _) = crate::transport::ws_exec::test_support::fake_driver();
+    let mut cfg2 = WsExecutionConfig::new("ws://127.0.0.1:9");
+    cfg2.auto_reconnect = false;
+    let (ws2, _) =
+        WsExecutionTransport::spawn_with_driver(cfg2, LighterWsCodec::new(), driver2).unwrap();
+    let mut s_rollover = LighterWsSession::from_parts(
+        LighterDomain::CoreMainnet,
+        42,
+        110,
+        None,
+        p_rx,
+        Some(ws2),
+        rollover_rx,
+        RestWafCircuitBreaker::new(),
+    );
+    rollover_tx
+        .send(crate::transport::ws_exec::WsExecEvent::Connected {
+            connection_epoch: 1,
+        })
+        .await
+        .unwrap();
+    let _ = s_rollover.drain_events(3_000);
+    assert!(s_rollover.exec_stream_healthy());
+    rollover_tx
+        .send(crate::transport::ws_exec::WsExecEvent::GracefulRollover {
+            connection_epoch: 1,
+            reason: "scheduled 23h rollover",
+        })
+        .await
+        .unwrap();
+    let _ = s_rollover.drain_events(3_001);
+    assert!(!s_rollover.exec_stream_healthy());
+    assert!(s_rollover.entry_blocked());
 }

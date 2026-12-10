@@ -83,6 +83,18 @@ pub enum Track01LedgerEvent {
         net_slice_pnl_usd: f64,
         closed_round_trip: bool,
     },
+    TerminalResidual {
+        intent_id: u64,
+        signal_tape_event_index: usize,
+        tape_event_index: usize,
+        symbol_id: u16,
+        symbol: String,
+        side: &'static str,
+        remaining_qty: f64,
+        mark_exit_px: f64,
+        unamortized_entry_fee_usd: f64,
+        open_mtm_usd: f64,
+    },
 }
 
 pub(super) const fn side_label(side: LeadLagSide) -> &'static str {
@@ -130,6 +142,7 @@ pub(super) struct ExitSliceParams<'a> {
 pub(super) struct Track01LedgerRecorder {
     writer: BufWriter<File>,
     next_intent_id: u64,
+    residuals_emitted: bool,
     io_error: Option<io::Error>,
 }
 
@@ -144,8 +157,17 @@ impl Track01LedgerRecorder {
         Ok(Self {
             writer: BufWriter::new(file),
             next_intent_id: 1,
+            residuals_emitted: false,
             io_error: None,
         })
+    }
+
+    pub(super) fn begin_terminal_flush(&mut self) -> bool {
+        if self.residuals_emitted {
+            return false;
+        }
+        self.residuals_emitted = true;
+        true
     }
 
     pub(super) fn alloc_intent_id(&mut self) -> u64 {

@@ -341,3 +341,106 @@ fn fill_notice_due_exactly_at_end_ms_drains_without_incomplete_cutoff() {
     replay.advance_timers_with_tie(cfg.end_ms, cfg.end_ms, true).unwrap();
     assert!(replay.notices.is_empty());
 }
+
+#[test]
+fn rejected_future_reference_and_leg_oracles_cannot_leak_into_rwa_or_kalman_state() {
+    let mut cfg = config();
+    cfg.pair.asset_class = AssetClass::Equity;
+    cfg.pair.oracle_max_age_ms = 5_000;
+    cfg.pair.equity_close_buffer_ms = 1_000;
+    cfg.enforce_equity_session_gate = true;
+    cfg.flat_at_funding = Some(FlatAtFunding {
+        settlement_guard_ms: 2_000,
+    });
+    cfg.kalman_basis = Some(KalmanBasisConfig::default());
+    let t = cfg.start_ms;
+    cfg.end_ms = t + 20_000;
+    let at = t + 100;
+    let session = EquitySession {
+        observed_at_ms: at,
+        opens_at_ms: t,
+        closes_at_ms: t + 50_000,
+        clear_until_ms: t + 100_000,
+        halted: false,
+    };
+    let valid_ref = Oracle {
+        price: d("1000"),
+        timestamp_ms: at,
+        mode: OracleMode::LiveExternal,
+    };
+    let future_close = Oracle {
+        price: d("1000"),
+        timestamp_ms: at + 50,
+        mode: OracleMode::LastClose,
+    };
+    let MakerFirstEvent::Book { books: b0, .. } = books(&cfg, at, "1000") else {
+        unreachable!()
+    };
+    let rep = run_maker_first(
+        &cfg,
+        [
+            Ok(MakerFirstEvent::TradeFeed {
+                at_ms: t,
+                leg: 0,
+                online: true,
+            }),
+            Ok(MakerFirstEvent::Book {
+                at_ms: at,
+                books: b0,
+                reference: Some(future_close),
+                equity_session: Some(session),
+                leg_oracles: Some([valid_ref, future_close]),
+            }),
+            Ok(MakerFirstEvent::End { at_ms: cfg.end_ms }),
+        ],
+        &VenueRegistry::default(),
+    )
+    .unwrap();
+    let rwa = rep.rwa_session.unwrap();
+    assert_eq!(rwa.off_hours_internal_or_close_frames, 0);
+    assert_eq!(rwa.regular_cash_frames, 1);
+    assert_eq!(
+        rep.kalman_basis.unwrap().current_regime,
+        Some(SessionRegime::OffHours)
+    );
+    assert_eq!(rep.quotes_submitted, 0);
+
+    // Also verify valid reference + future LastClose in leg_oracles[1] is caught fail-closed
+    // as `equity_stale_reference` without contaminating `off_hours_internal_or_close_frames`.
+    let MakerFirstEvent::Book { books: b1, .. } = books(&cfg, at, "1000") else {
+        unreachable!()
+    };
+    let rep_leg = run_maker_first(
+        &cfg,
+        [
+            Ok(MakerFirstEvent::TradeFeed {
+                at_ms: t,
+                leg: 0,
+                online: true,
+            }),
+            Ok(MakerFirstEvent::Book {
+                at_ms: at,
+                books: b1,
+                reference: Some(valid_ref),
+                equity_session: Some(session),
+                leg_oracles: Some([valid_ref, future_close]),
+            }),
+            Ok(MakerFirstEvent::End { at_ms: cfg.end_ms }),
+        ],
+        &VenueRegistry::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        rep_leg
+            .rwa_session
+            .unwrap()
+            .off_hours_internal_or_close_frames,
+        0
+    );
+    assert!(
+        rep_leg
+            .entry_blocked
+            .contains_key("equity_stale_reference")
+    );
+    assert_eq!(rep_leg.quotes_submitted, 0);
+}

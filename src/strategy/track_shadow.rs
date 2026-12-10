@@ -613,6 +613,11 @@ impl Track01ShadowSession {
 
     pub fn flush_ledger(&mut self) -> Result<()> {
         if let Some(ref mut rec) = self.ledger {
+            if rec.begin_terminal_flush() {
+                for arm in &self.arms {
+                    arm.record_terminal_residual(self.current_tape_event_index, rec);
+                }
+            }
             rec.flush()?;
         }
         Ok(())

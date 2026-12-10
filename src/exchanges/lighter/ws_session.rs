@@ -628,6 +628,12 @@ impl LighterWsSession {
                 self.exec_stream_healthy = false;
                 summary.stream_lost_events += 1;
             }
+            WsExecEvent::GracefulRollover { .. } if self.exec_ws.is_some() => {
+                tracing::warn!(
+                    "Lighter WS execution stream rolling over; gating new entries until re-ready"
+                );
+                self.exec_stream_healthy = false;
+            }
             _ => {}
         }
     }

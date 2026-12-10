@@ -360,10 +360,13 @@ async fn upstream_transport_overflow_forces_reconcile_and_shutdown_with_deferred
             [0; 7],
         )
         .ok();
-    // H2: shutdown must never deadlock even with full event_rx + deferred op.
-    tokio::time::timeout(Duration::from_secs(2), gw.shutdown())
+    // P1-1: shutdown during an active 60s IP cooldown with deferred cancel + full channel
+    // must abort the cooldown sleep immediately rather than waiting 60s.
+    let elapsed = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_millis(500), gw.shutdown())
         .await
-        .expect("gateway shutdown must complete promptly with deferred ops and full channel");
+        .expect("gateway shutdown must interrupt IP cooldown promptly without deadlocking");
+    assert!(elapsed.elapsed() < Duration::from_millis(500));
 }
 
 #[tokio::test]

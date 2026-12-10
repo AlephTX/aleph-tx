@@ -78,6 +78,7 @@ impl LighterWsSession {
             .context("WS execution transport not initialized")?;
         if let Err(err) = exec_ws.submit(op, [0_u64; 7]).await {
             self.exec_stream_healthy = false;
+            self.recompute_entry_blocked();
             return Ok(LighterWsTxOutcome::DefinitiveRejectedUnconsumed {
                 code: None,
                 message: format!("WS submit queue failed: {err:#}"),
@@ -175,8 +176,11 @@ impl LighterWsSession {
                                 None,
                             );
                         }
-                        WsExecEvent::GracefulRollover { .. }
-                        | WsExecEvent::CancelledLocally { .. } => {}
+                        WsExecEvent::GracefulRollover { .. } => {
+                            self.exec_stream_healthy = false;
+                            self.recompute_entry_blocked();
+                        }
+                        WsExecEvent::CancelledLocally { .. } => {}
                     }
                 }
                 _ = tokio::time::sleep(deadline - now) => {

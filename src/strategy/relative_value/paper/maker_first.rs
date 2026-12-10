@@ -5003,6 +5003,29 @@ impl Replay<'_> {
         true
     }
 
+    fn admit_leg_oracles(
+        &mut self,
+        receipt: u64,
+        leg_oracles: Option<[Oracle; 2]>,
+    ) -> Option<[Oracle; 2]> {
+        let mut oracles = leg_oracles?;
+        let enforce = self.config.enforce_equity_session_gate
+            && self.config.pair.asset_class == AssetClass::Equity;
+        let mut any_kept = false;
+        for slot in &mut oracles {
+            if slot.is_missing_capture() {
+                continue;
+            }
+            if enforce && (slot.timestamp_ms == 0 || slot.timestamp_ms > receipt) {
+                self.equity_reference_uncertain = true;
+                *slot = Oracle::MISSING_CAPTURE;
+                continue;
+            }
+            any_kept = true;
+        }
+        any_kept.then_some(oracles)
+    }
+
     #[cfg(test)]
     fn observe_rwa_frame(
         &mut self,
@@ -5012,6 +5035,7 @@ impl Replay<'_> {
         leg_oracles: Option<[Oracle; 2]>,
     ) -> Option<EquitySession> {
         self.observe_rwa_frame_with_receipt(now, now, reference, equity_session, leg_oracles)
+            .1
     }
 
     fn observe_rwa_frame_with_receipt(
@@ -5021,7 +5045,7 @@ impl Replay<'_> {
         reference: Option<Oracle>,
         equity_session: Option<EquitySession>,
         leg_oracles: Option<[Oracle; 2]>,
-    ) -> Option<EquitySession> {
+    ) -> (Option<Oracle>, Option<EquitySession>, Option<[Oracle; 2]>) {
         if reference.is_some()
             || equity_session.is_some()
             || leg_oracles.is_some()
@@ -5029,13 +5053,12 @@ impl Replay<'_> {
         {
             self.saw_rwa_metadata = true;
         }
-        if let Some(r) = reference {
-            let _ = self.admit_reference(receipt, r);
-        }
+        let reference = reference.filter(|r| self.admit_reference(receipt, *r));
+        let leg_oracles = self.admit_leg_oracles(receipt, leg_oracles);
         let received_session = equity_session.is_some();
         let equity_session = equity_session.filter(|s| self.admit_equity_session(receipt, *s));
         if !self.saw_rwa_metadata {
-            return self.effective_equity_session(now);
+            return (reference, self.effective_equity_session(now), leg_oracles);
         }
         let any_internal = reference.is_some_and(Oracle::is_observed_internal_or_close)
             || leg_oracles.is_some_and(|oracles| {
@@ -5071,7 +5094,7 @@ impl Replay<'_> {
         {
             self.cancel(now, reason);
         }
-        self.effective_equity_session(now)
+        (reference, self.effective_equity_session(now), leg_oracles)
     }
 
     fn equity_entry_block_reason(&self, now: u64) -> Option<&'static str> {
@@ -5891,14 +5914,14 @@ impl Replay<'_> {
         let reference = reference.filter(|oracle| !oracle.is_missing_capture());
         let leg_oracles =
             leg_oracles.filter(|oracles| oracles.iter().any(|oracle| !oracle.is_missing_capture()));
-        let admitted_session = self.observe_rwa_frame_with_receipt(
+        let (admitted_reference, admitted_session, admitted_leg_oracles) = self
+            .observe_rwa_frame_with_receipt(now, receipt, reference, equity_session, leg_oracles);
+        self.observe_kalman_basis(
             now,
-            receipt,
-            reference,
-            equity_session,
-            leg_oracles,
+            admitted_reference,
+            admitted_session,
+            admitted_leg_oracles,
         );
-        self.observe_kalman_basis(now, reference, admitted_session, leg_oracles);
         if self.quant_alpha_v2.is_some()
             && self.feed_online
             && let Some(books) = self.pair_books(now)

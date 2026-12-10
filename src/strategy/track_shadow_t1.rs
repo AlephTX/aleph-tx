@@ -93,6 +93,34 @@ impl Track01ArmRuntime {
         pos.side.sign() * (exit_px - pos.entry_px) * pos.qty
     }
 
+    pub(super) fn record_terminal_residual(
+        &self,
+        tape_event_index: usize,
+        rec: &mut Track01LedgerRecorder,
+    ) {
+        let Some(pos) = self.open_pos else {
+            return;
+        };
+        let mark_exit_px = self
+            .last_tgt_touch
+            .map_or(pos.entry_px, |t| match pos.side {
+                LeadLagSide::Long => t.bid,
+                LeadLagSide::Short => t.ask,
+            });
+        rec.write_event(&Track01LedgerEvent::TerminalResidual {
+            intent_id: pos.intent_id,
+            signal_tape_event_index: pos.signal_tape_event_index,
+            tape_event_index,
+            symbol_id: self.cfg.symbol_id,
+            symbol: self.cfg.symbol.clone(),
+            side: side_label(pos.side),
+            remaining_qty: pos.qty,
+            mark_exit_px,
+            unamortized_entry_fee_usd: pos.entry_fee_usd,
+            open_mtm_usd: self.open_mtm_usd(),
+        });
+    }
+
     pub(super) fn enter(
         &mut self,
         p: EnterOrderParams,
