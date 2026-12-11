@@ -30,6 +30,7 @@ use rust_decimal::Decimal;
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 fn d(s: &str) -> Decimal {
@@ -270,42 +271,60 @@ async fn resting_alo_fill_reports_its_limit_while_unknown_ioc_price_stays_unveri
     let cloid = crate::execution::types::HyperliquidCloid::format(1, 9).to_string();
     let cloid_srv = cloid.clone();
     let hl_coin = cfg.hl_coin.clone();
-    let (hl_url, hl_srv) = spawn_hl_server(move |ep, body| match ep {
-        "/info" => {
-            let v: serde_json::Value = serde_json::from_str(body).unwrap();
-            match v["type"].as_str().unwrap_or("") {
-                "openOrders" | "frontendOpenOrders" => (200, "OK", "[]".to_owned()),
-                "orderStatus" => (
-                    200,
-                    "OK",
-                    json!({
-                        "status": "order",
-                        "order": {
-                            "order": {
-                                "coin": hl_coin, "side": "B", "limitPx": "100.0", "sz": "0.0",
-                                "oid": 9001, "timestamp": 10_000, "cloid": cloid_srv, "origSz": "0.5"
-                            },
-                            "status": "filled",
-                            "statusTimestamp": 10_020
-                        }
-                    })
-                    .to_string(),
-                ),
-                "clearinghouseState" => (
-                    200,
-                    "OK",
-                    json!({
-                        "marginSummary": {"accountValue": "1000", "totalNtlPos": "0", "totalMarginUsed": "0"},
-                        "assetPositions": [{"position": {"coin": hl_coin, "szi": "0.5", "unrealizedPnl": "0"}}],
-                        "withdrawable": "1000",
-                        "time": 10_030
-                    })
-                    .to_string(),
-                ),
-                other => panic!("unexpected /info: {other}"),
+    let asset_id = 100_000;
+    let cancel_seen = Arc::new(AtomicBool::new(false));
+    let cancel_seen_srv = Arc::clone(&cancel_seen);
+    let (hl_url, hl_srv) = spawn_hl_server(move |ep, body| {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        let response = match (ep, v["type"].as_str()) {
+            ("/exchange", _) => {
+                assert_eq!(v["action"]["type"], "cancelByCloid");
+                assert_eq!(v["action"]["f"], true);
+                assert_eq!(
+                    v["action"]["cancels"],
+                    json!([{ "asset": asset_id, "cloid": cloid_srv }])
+                );
+                assert!(!cancel_seen_srv.swap(true, Ordering::Relaxed));
+                json!({
+                    "status": "ok",
+                    "response": {"type": "cancel", "data": {"statuses": [{"error": "Order already filled"}]}}
+                })
             }
-        }
-        other => panic!("unexpected endpoint: {other}"),
+            ("/info", Some("openOrders" | "frontendOpenOrders")) => {
+                // Keep the order resting until cancel so runner scheduling cannot select the test branch.
+                if cancel_seen_srv.load(Ordering::Relaxed) {
+                    json!([])
+                } else {
+                    json!([{"coin": hl_coin, "side": "B", "limitPx": "100.0", "sz": "0.5",
+                           "oid": 9001, "timestamp": 10_000, "cloid": cloid_srv, "origSz": "0.5"}])
+                }
+            }
+            ("/info", Some("orderStatus")) => {
+                assert!(cancel_seen_srv.load(Ordering::Relaxed));
+                json!({
+                    "status": "order",
+                    "order": {
+                        "order": {
+                            "coin": hl_coin, "side": "B", "limitPx": "100.0", "sz": "0.0",
+                            "oid": 9001, "timestamp": 10_000, "cloid": cloid_srv, "origSz": "0.5"
+                        },
+                        "status": "filled",
+                        "statusTimestamp": 10_020
+                    }
+                })
+            }
+            ("/info", Some("clearinghouseState")) => {
+                assert!(cancel_seen_srv.load(Ordering::Relaxed));
+                json!({
+                    "marginSummary": {"accountValue": "1000", "totalNtlPos": "0", "totalMarginUsed": "0"},
+                    "assetPositions": [{"position": {"coin": hl_coin, "szi": "0.5", "unrealizedPnl": "0"}}],
+                    "withdrawable": "1000",
+                    "time": 10_030
+                })
+            }
+            _ => panic!("unexpected mock endpoint or operation"),
+        };
+        (200, "OK", response.to_string())
     })
     .await;
 
@@ -313,7 +332,7 @@ async fn resting_alo_fill_reports_its_limit_while_unknown_ioc_price_stays_unveri
         .unwrap()
         .with_test_url(hl_url);
     let hl_market = HlPerpMarket {
-        asset_id: 100_000,
+        asset_id,
         asset: HlPerpAsset {
             name: cfg.hl_coin.clone(),
             sz_decimals: 4,
@@ -450,6 +469,7 @@ async fn resting_alo_fill_reports_its_limit_while_unknown_ioc_price_stays_unveri
     )
     .await
     .unwrap();
+    assert!(cancel_seen.load(Ordering::Relaxed));
     hl_srv.abort();
     let last = std::fs::read_to_string(&jpath).unwrap();
     let terminal: ExecutionJournalRecord =
@@ -458,8 +478,9 @@ async fn resting_alo_fill_reports_its_limit_while_unknown_ioc_price_stays_unveri
         terminal,
         ExecutionJournalRecord::IntentTerminal {
             avg_price: None,
+            status,
             ..
-        }
+        } if status == "resting_canceled"
     ));
     let _ = std::fs::remove_file(&jpath);
 
@@ -467,7 +488,7 @@ async fn resting_alo_fill_reports_its_limit_while_unknown_ioc_price_stays_unveri
     // Post-only fills execute at the resting limit; the journal above still records no price.
     assert_eq!(alo_avg_px, d("100.0"));
     assert_eq!(alo_oid.as_deref(), Some("9001"));
-    assert_eq!(alo_label, "resting_filled");
+    assert_eq!(alo_label, "resting_canceled");
 
     let alo_fee = estimate_leg_fee_usd(
         &cfg,
