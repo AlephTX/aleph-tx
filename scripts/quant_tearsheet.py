@@ -898,7 +898,7 @@ def generate_tearsheet(
         breaker_payload = payload["breaker_report"]
     breaker_summary = _summarize_breaker(breaker_payload)
 
-    return {
+    tearsheet = {
         "schema": "alephtx_quant_tearsheet_v1",
         "track_badge": resolve_track_badge(payload, track_override=track),
         "selected_arm": extracted["selected_arm"],
@@ -938,6 +938,10 @@ def generate_tearsheet(
         "symbol_nets_usd": extracted["symbol_nets"],
         "windows": windows,
     }
+    verdict, reasons = _evaluate_tearsheet_verdict(tearsheet)
+    tearsheet["recommended_status"] = verdict
+    tearsheet["verdict_reasons"] = reasons
+    return tearsheet
 
 
 def _fmt_num(val: Any, digits: int = 2, prefix: str = "", suffix: str = "") -> str:
@@ -1311,6 +1315,64 @@ def write_tearsheet(
     return output_json, output_html
 
 
+def _evaluate_tearsheet_verdict(tearsheet: Mapping[str, Any]) -> tuple[str, list[str]]:
+    risk = tearsheet.get("risk") or {}
+    stats = tearsheet.get("statistics") or {}
+    dsr = stats.get("dsr") or {}
+    cscv = stats.get("cscv_pbo") or {}
+    breaker = tearsheet.get("breaker") or {}
+
+    dsr_eff_val = _finite_float(dsr.get("dsr_effective"))
+    if dsr_eff_val is None and isinstance(dsr.get("payload"), Mapping):
+        first_cohort = next(iter(dsr["payload"].values()), None)
+        if isinstance(first_cohort, Mapping):
+            dsr_eff_val = _finite_float(first_cohort.get("dsr_effective"))
+
+    n_windows = int(tearsheet.get("window_count") or 0)
+    total_pnl = _finite_float(risk.get("total_pnl_usd"), 0.0) or 0.0
+    min_trl_95 = _finite_float(stats.get("min_trl_95"))
+    pbo_val = _finite_float(cscv.get("pbo"))
+    cov_ok = tearsheet.get("coverage_sufficient_10h") is True
+    brk_verdict = str(breaker.get("verdict") or "").upper() or None
+
+    reasons: list[str] = []
+    if brk_verdict is not None and brk_verdict not in ("SURVIVED", "PASS"):
+        verdict = "BREAKER_KILLED"
+        reasons.append(f"Adversarial breaker failed with verdict={brk_verdict}.")
+        return verdict, reasons
+
+    checks_ok = True
+    if not cov_ok:
+        checks_ok = False
+        reasons.append(f"Coverage is not certified 10h continuous ({tearsheet.get('decision_unit')}).")
+    if total_pnl <= 0.0:
+        checks_ok = False
+        reasons.append(f"Total net PnL is non-positive ({_fmt_num(total_pnl, 2, '$')}).")
+    else:
+        reasons.append(f"Total net PnL is positive ({_fmt_num(total_pnl, 2, '$')}).")
+    if dsr_eff_val is None or dsr_eff_val < 0.95:
+        checks_ok = False
+        reasons.append(f"DSR(N_eff) {_fmt_pct(dsr_eff_val, 1, scale_100=True)} is below 95.0%.")
+    else:
+        reasons.append(f"DSR(N_eff) {_fmt_pct(dsr_eff_val, 1, scale_100=True)} clears 95.0%.")
+    if min_trl_95 is None or min_trl_95 > n_windows:
+        checks_ok = False
+        reasons.append(f"MinTRL(95%)={_fmt_num(min_trl_95, 1)} exceeds observed windows ({n_windows}).")
+    else:
+        reasons.append(f"Track record ({n_windows} windows) meets MinTRL(95%)={_fmt_num(min_trl_95, 1)}.")
+    if pbo_val is not None:
+        if pbo_val > 0.25:
+            checks_ok = False
+            reasons.append(f"CSCV PBO {_fmt_pct(pbo_val, 1, scale_100=True)} exceeds 25.0% cap.")
+        else:
+            reasons.append(f"CSCV PBO {_fmt_pct(pbo_val, 1, scale_100=True)} is within 25.0% cap.")
+    if not cov_ok and total_pnl > 0.0:
+        verdict = "DIAGNOSTIC_ONLY"
+    else:
+        verdict = "ADMISSION_READY" if checks_ok else "NOT_PROVEN"
+    return verdict, reasons
+
+
 def format_tearsheet_summary(tearsheet: Mapping[str, Any]) -> str:
     """Format a concise terminal verdict summary (per-10h decision unit, no 252-day annualization)."""
     badge = tearsheet.get("track_badge") or {}
@@ -1335,43 +1397,8 @@ def format_tearsheet_summary(tearsheet: Mapping[str, Any]) -> str:
     psr_zero = _finite_float(stats.get("psr_zero"))
     min_trl_95 = _finite_float(stats.get("min_trl_95"))
     pbo_val = _finite_float(cscv.get("pbo"))
-    cov_ok = tearsheet.get("coverage_sufficient_10h") is True
     brk_verdict = str(breaker.get("verdict") or "").upper() or None
-
-    reasons: list[str] = []
-    if brk_verdict is not None and brk_verdict not in ("SURVIVED", "PASS"):
-        verdict = "BREAKER_KILLED"
-        reasons.append(f"Adversarial breaker failed with verdict={brk_verdict}.")
-    else:
-        checks_ok = True
-        if not cov_ok:
-            checks_ok = False
-            reasons.append(f"Coverage is not certified 10h continuous ({tearsheet.get('decision_unit')}).")
-        if total_pnl <= 0.0:
-            checks_ok = False
-            reasons.append(f"Total net PnL is non-positive ({_fmt_num(total_pnl, 2, '$')}).")
-        else:
-            reasons.append(f"Total net PnL is positive ({_fmt_num(total_pnl, 2, '$')}).")
-        if dsr_eff_val is None or dsr_eff_val < 0.95:
-            checks_ok = False
-            reasons.append(f"DSR(N_eff) {_fmt_pct(dsr_eff_val, 1, scale_100=True)} is below 95.0%.")
-        else:
-            reasons.append(f"DSR(N_eff) {_fmt_pct(dsr_eff_val, 1, scale_100=True)} clears 95.0%.")
-        if min_trl_95 is None or min_trl_95 > n_windows:
-            checks_ok = False
-            reasons.append(f"MinTRL(95%)={_fmt_num(min_trl_95, 1)} exceeds observed windows ({n_windows}).")
-        else:
-            reasons.append(f"Track record ({n_windows} windows) meets MinTRL(95%)={_fmt_num(min_trl_95, 1)}.")
-        if pbo_val is not None:
-            if pbo_val > 0.25:
-                checks_ok = False
-                reasons.append(f"CSCV PBO {_fmt_pct(pbo_val, 1, scale_100=True)} exceeds 25.0% cap.")
-            else:
-                reasons.append(f"CSCV PBO {_fmt_pct(pbo_val, 1, scale_100=True)} is within 25.0% cap.")
-        if not cov_ok and total_pnl > 0.0:
-            verdict = "DIAGNOSTIC_ONLY"
-        else:
-            verdict = "ADMISSION_READY" if checks_ok else "NOT_PROVEN"
+    verdict, reasons = _evaluate_tearsheet_verdict(tearsheet)
 
     mean_s = _fmt_num(risk.get("mean_pnl_usd"), 2, "$")
     win_s = _fmt_pct(risk.get("win_rate"), 1, scale_100=True)

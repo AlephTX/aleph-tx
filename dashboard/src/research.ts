@@ -135,7 +135,8 @@ export function verdictTone(verdict: string): BadgeTone {
     upper === 'PROMOTE' ||
     upper === 'OK' ||
     upper === 'SURVIVED' ||
-    upper === 'CANDIDATE'
+    upper === 'CANDIDATE' ||
+    upper === 'ADMISSION_READY'
   ) {
     return 'ok'
   }
@@ -155,6 +156,8 @@ export function verdictTone(verdict: string): BadgeTone {
     upper === 'HOLD' ||
     upper === 'NOT_EVALUATED' ||
     upper === 'NOT_EVALUATED_BY_GATEWAY' ||
+    upper === 'DIAGNOSTIC_ONLY' ||
+    upper === 'NOT_PROVEN' ||
     upper === 'INCOMPLETE_DIAGNOSTIC' ||
     upper === 'INCOMPLETE_EVIDENCE' ||
     upper === 'SUB_10H_DIAGNOSTIC_WINDOW'
@@ -166,7 +169,14 @@ export function verdictTone(verdict: string): BadgeTone {
 
 function isPassingGateStatus(status: string): boolean {
   const v = status.trim().toUpperCase()
-  return v === 'PASS' || v === 'PROMOTE' || v === 'OK' || v === 'SURVIVED' || v === 'CANDIDATE'
+  return (
+    v === 'PASS' ||
+    v === 'PROMOTE' ||
+    v === 'OK' ||
+    v === 'SURVIVED' ||
+    v === 'CANDIDATE' ||
+    v === 'ADMISSION_READY'
+  )
 }
 
 function verdictSeverityRank(verdict: string): number {
@@ -180,6 +190,8 @@ function verdictSeverityRank(verdict: string): number {
   if (
     v === 'INCOMPLETE_DIAGNOSTIC' ||
     v === 'INCOMPLETE_EVIDENCE' ||
+    v === 'DIAGNOSTIC_ONLY' ||
+    v === 'NOT_PROVEN' ||
     v === 'SUB_10H_DIAGNOSTIC_WINDOW' ||
     v === 'NOT_EVALUATED' ||
     v === 'NOT_EVALUATED_BY_GATEWAY' ||

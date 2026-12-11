@@ -440,10 +440,23 @@ class QuantTearsheetTest(unittest.TestCase):
             },
         }
         ts_strong = generate_tearsheet(strong_payload, arm="winner")
+        self.assertEqual(ts_strong["recommended_status"], "ADMISSION_READY")
+        self.assertIn("Research admission: ADMISSION_READY", render_tearsheet_html(ts_strong))
         summary_strong = format_tearsheet_summary(ts_strong)
         self.assertIn("Verdict: ADMISSION_READY", summary_strong)
         self.assertIn("Reasons:", summary_strong)
         self.assertIn("DSR_eff:", summary_strong)
+
+        diag_payload = dict(strong_payload, duration_hours=4.0, windows=[
+            dict(w, eval_duration_ms=14_400_000) for w in strong_payload["windows"]
+        ])
+        ts_diag = generate_tearsheet(diag_payload, arm="winner")
+        self.assertEqual(ts_diag["recommended_status"], "DIAGNOSTIC_ONLY")
+        self.assertIn("Research admission: DIAGNOSTIC_ONLY", render_tearsheet_html(ts_diag))
+
+        ts_killed = generate_tearsheet(strong_payload, arm="winner", breaker_payload={"verdict": "BREAKER_KILLED"})
+        self.assertEqual(ts_killed["recommended_status"], "BREAKER_KILLED")
+        self.assertIn("Research admission: BREAKER_KILLED", render_tearsheet_html(ts_killed))
 
         failing_payload = {
             "schema": "wp_r_b0_audit_v1",
@@ -453,6 +466,8 @@ class QuantTearsheetTest(unittest.TestCase):
             ],
         }
         ts_fail = generate_tearsheet(failing_payload)
+        self.assertEqual(ts_fail["recommended_status"], "NOT_PROVEN")
+        self.assertIn("Research admission: NOT_PROVEN", render_tearsheet_html(ts_fail))
         summary_fail = format_tearsheet_summary(ts_fail)
         self.assertIn("Verdict: NOT_PROVEN", summary_fail)
 

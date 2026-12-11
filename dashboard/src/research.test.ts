@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import sampleBundle from './fixtures/research_tearsheets_sample.json'
 import {
+  effectiveGateVerdict,
   filterByTrack,
   parseResearchJsonText,
   parseResearchPayload,
@@ -452,5 +453,37 @@ describe('research TearSheet & Breaker strict parser', () => {
     expect(evSummary.failOrKillCount).toBe(0)
     expect(evSummary.rejectedOrIncompleteCount).toBe(1)
     expect(evSummary.worstBreakerVerdict).toBe('INCOMPLETE_EVIDENCE')
+  })
+
+  it('maps standalone tearsheet recommended_status verdicts to expected tones and gate rankings', () => {
+    expect(verdictTone('ADMISSION_READY')).toBe('ok')
+    expect(verdictTone('DIAGNOSTIC_ONLY')).toBe('warn')
+    expect(verdictTone('NOT_PROVEN')).toBe('warn')
+    expect(verdictTone('BREAKER_KILLED')).toBe('bad')
+
+    expect(
+      effectiveGateVerdict({
+        breaker: { verdict: 'UNKNOWN', killedAttacks: [], notEvaluatedAttacks: [], counterexamples: [], attacks: [] },
+        recommendedStatus: 'ADMISSION_READY',
+      }),
+    ).toBe('UNKNOWN')
+    expect(
+      effectiveGateVerdict({
+        breaker: { verdict: 'SURVIVED', killedAttacks: [], notEvaluatedAttacks: [], counterexamples: [], attacks: [] },
+        recommendedStatus: 'DIAGNOSTIC_ONLY',
+      }),
+    ).toBe('DIAGNOSTIC_ONLY')
+    expect(
+      effectiveGateVerdict({
+        breaker: { verdict: 'SURVIVED', killedAttacks: [], notEvaluatedAttacks: [], counterexamples: [], attacks: [] },
+        recommendedStatus: 'NOT_PROVEN',
+      }),
+    ).toBe('NOT_PROVEN')
+    expect(
+      effectiveGateVerdict({
+        breaker: { verdict: 'BREAKER_KILLED', killedAttacks: ['attack_4'], notEvaluatedAttacks: [], counterexamples: [], attacks: [] },
+        recommendedStatus: 'BREAKER_KILLED',
+      }),
+    ).toBe('BREAKER_KILLED')
   })
 })
