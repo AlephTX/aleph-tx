@@ -180,9 +180,10 @@ impl SigningLane {
         match self.lock_watchdog() {
             Ok(mut watchdog) => {
                 if invalid_nonce {
-                    let seen = ws
-                        .high_water_nonce(self.api_key_index)
-                        .map_or(nonce, |high| high.saturating_add(1));
+                    let seen = NonceReuseWatchdog::ws_candidate_floor(
+                        nonce,
+                        ws.high_water_nonce(self.api_key_index),
+                    );
                     watchdog.note_invalid_nonce(nonce, Some(seen));
                 }
             }
@@ -436,6 +437,27 @@ impl LighterTrading {
         Ok(server_nonce)
     }
 
+    fn observe_rest_fallback_error(
+        &self,
+        lane: &SigningLane,
+        nonce: i64,
+        err: &anyhow::Error,
+        ws: Option<&mut LighterWsSession>,
+        now_ms: u64,
+    ) {
+        let Some(ws_session) = ws else {
+            return;
+        };
+        ws_session.waf_breaker().observe_error(err, now_ms);
+        if let Ok(mut watchdog) = lane.lock_watchdog() {
+            let ws_hw = ws_session.high_water_nonce(lane.api_key_index);
+            watchdog.attach_ws_candidate_floor(nonce, ws_hw);
+        }
+        if is_uncertain(err) {
+            ws_session.mark_lane_ambiguous(lane.api_key_index, nonce, now_ms);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn mark_lane_committed_for_test(&self, kind: LighterLaneKind, nonce: i64) {
         self.resolve_lane(kind)
@@ -651,12 +673,7 @@ impl LighterTrading {
                 })
             }
             Err(err) => {
-                if let Some(ws_session) = ws {
-                    ws_session.waf_breaker().observe_error(&err, now_ms);
-                    if is_uncertain(&err) {
-                        ws_session.mark_lane_ambiguous(lane.api_key_index, nonce, now_ms);
-                    }
-                }
+                self.observe_rest_fallback_error(lane, nonce, &err, ws, now_ms);
                 if !is_uncertain(&err) {
                     if let Some(ref tracker) = self.order_tracker {
                         tracker.mark_failed(client_order_index);
@@ -757,12 +774,7 @@ impl LighterTrading {
         {
             Ok(_) => Ok(()),
             Err(err) => {
-                if let Some(ws_session) = ws {
-                    ws_session.waf_breaker().observe_error(&err, now_ms);
-                    if is_uncertain(&err) {
-                        ws_session.mark_lane_ambiguous(lane.api_key_index, nonce, now_ms);
-                    }
-                }
+                self.observe_rest_fallback_error(lane, nonce, &err, ws, now_ms);
                 if is_invalid_nonce_rejection(&err) {
                     tracing::warn!(
                         api_key = lane.api_key_index,

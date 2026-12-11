@@ -9,6 +9,21 @@ pub(super) struct PendingNonce {
 }
 
 impl NonceReuseWatchdog {
+    pub(super) fn ws_candidate_floor(nonce: i64, ws_high_water: Option<i64>) -> i64 {
+        ws_high_water.map_or(nonce, |high| high.saturating_add(1))
+    }
+
+    /// Record the contemporaneous WS candidate floor for an active REST 21104 rejection
+    /// so key-scoped WS advancement can still recover without requiring REST `/nextNonce`.
+    pub(super) fn attach_ws_candidate_floor(&mut self, nonce: i64, ws_high_water: Option<i64>) {
+        if let Some(rejected) = self.rejected_nonce.as_mut()
+            && rejected.nonce == nonce
+            && rejected.ws_candidate_floor.is_none()
+        {
+            rejected.ws_candidate_floor = Some(Self::ws_candidate_floor(nonce, ws_high_water));
+        }
+    }
+
     fn begin_send(&mut self, nonce: i64) -> bool {
         self.pending
             .get_mut(&nonce)

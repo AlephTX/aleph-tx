@@ -170,3 +170,173 @@ async fn batch_invalid_nonce_cannot_release_either_order_on_rest_rollback() {
         server.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn place_rest_fallback_invalid_nonce_recovers_over_ws_under_waf() {
+    use super::private_ws::LighterPrivateWsEvent;
+    use super::rest_guard::RestWafCircuitBreaker;
+    use super::trading::{LighterDomain, ws_ext::LighterLaneKind};
+    use super::ws_session::LighterWsSession;
+    use tokio::sync::mpsc;
+
+    let (trading, hits, server) = scripted_rest(vec![NEXT5, ("/sendTx ", Some(INVALID))]).await;
+    let ioc = OrderParams {
+        size: 0.1,
+        price: 130.0,
+        side: Side::Buy,
+        order_type: OrderType::Ioc,
+        reduce_only: false,
+    };
+    let (priv_tx, priv_rx) = mpsc::channel(8);
+    let (_exec_tx, exec_rx) = mpsc::channel(1);
+    let mut session = LighterWsSession::from_parts(
+        LighterDomain::CoreMainnet,
+        10,
+        0,
+        None,
+        priv_rx,
+        None,
+        exec_rx,
+        RestWafCircuitBreaker::new(),
+    );
+    let order_with_nonce = |nonce| {
+        serde_json::from_value(serde_json::json!({
+            "order_index": 1,
+            "client_order_index": 1,
+            "market_index": 0,
+            "initial_base_amount": "1",
+            "price": "100",
+            "remaining_base_amount": "1",
+            "is_ask": false,
+            "status": "open",
+            "api_key_index": 7,
+            "nonce": nonce
+        }))
+        .unwrap()
+    };
+
+    assert!(
+        trading
+            .place_order_ws_preferred(ioc, Some(&mut session), 1_000, |_| Ok(()))
+            .await
+            .is_err()
+    );
+    session.waf_breaker().trip("synthetic WAF", 1_005);
+    for (nonce, should_recover) in [(4, false), (5, true)] {
+        priv_tx
+            .send(LighterPrivateWsEvent::Orders {
+                domain: LighterDomain::CoreMainnet,
+                channel: "account_all_orders/10".into(),
+                is_snapshot: nonce == 4,
+                orders: vec![order_with_nonce(nonce)],
+                transaction_time: Some(1_010 + nonce as u64),
+            })
+            .await
+            .unwrap();
+        session.drain_events(1_020 + nonce as u64);
+        let synced = trading
+            .sync_lane_nonce_from_ws_or_rest(
+                LighterLaneKind::Taker,
+                Some(&mut session),
+                1_030 + nonce as u64,
+            )
+            .await;
+        if should_recover {
+            assert_eq!(synced.unwrap(), 6);
+        } else {
+            assert!(synced.is_err());
+        }
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn cancel_rest_fallback_invalid_nonce_uses_existing_ws_floor_for_recovery() {
+    use super::private_ws::LighterPrivateWsEvent;
+    use super::rest_guard::RestWafCircuitBreaker;
+    use super::trading::{LighterDomain, ws_ext::LighterLaneKind};
+    use super::ws_session::LighterWsSession;
+    use tokio::sync::mpsc;
+
+    let (trading, hits, server) = scripted_rest(vec![NEXT3, OK, ("/sendTx ", Some(INVALID))]).await;
+    let (priv_tx, priv_rx) = mpsc::channel(8);
+    let (_exec_tx, exec_rx) = mpsc::channel(1);
+    let mut session = LighterWsSession::from_parts(
+        LighterDomain::CoreMainnet,
+        10,
+        0,
+        None,
+        priv_rx,
+        None,
+        exec_rx,
+        RestWafCircuitBreaker::new(),
+    );
+    let order_with_nonce = |nonce| {
+        serde_json::from_value(serde_json::json!({
+            "order_index": 2,
+            "client_order_index": 2,
+            "market_index": 0,
+            "initial_base_amount": "1",
+            "price": "100",
+            "remaining_base_amount": "1",
+            "is_ask": false,
+            "status": "open",
+            "api_key_index": 7,
+            "nonce": nonce
+        }))
+        .unwrap()
+    };
+
+    // Prime cached REST nonce=3 -> ok (cached nonce advances to 4).
+    trading
+        .cancel_order_ws_preferred(41, Some(&mut session), 2_000)
+        .await
+        .unwrap();
+    // Advance WS high-water to 5 (candidate 6) before stale cached REST nonce 4 hits 21104.
+    priv_tx
+        .send(LighterPrivateWsEvent::Orders {
+            domain: LighterDomain::CoreMainnet,
+            channel: "account_all_orders/10".into(),
+            is_snapshot: true,
+            orders: vec![order_with_nonce(5)],
+            transaction_time: Some(2_005),
+        })
+        .await
+        .unwrap();
+    session.drain_events(2_006);
+    assert!(
+        trading
+            .cancel_order_ws_preferred(42, Some(&mut session), 2_010)
+            .await
+            .is_err()
+    );
+    session.waf_breaker().trip("synthetic WAF", 2_011);
+    // Candidate 6 > rejected(4) is still <= ws_candidate_floor(6) and must remain blocked under WAF.
+    assert!(
+        trading
+            .sync_lane_nonce_from_ws_or_rest(LighterLaneKind::Cancel, Some(&mut session), 2_012)
+            .await
+            .is_err()
+    );
+    priv_tx
+        .send(LighterPrivateWsEvent::Orders {
+            domain: LighterDomain::CoreMainnet,
+            channel: "account_all_orders/10".into(),
+            is_snapshot: false,
+            orders: vec![order_with_nonce(6)],
+            transaction_time: Some(2_015),
+        })
+        .await
+        .unwrap();
+    session.drain_events(2_016);
+    assert_eq!(
+        trading
+            .sync_lane_nonce_from_ws_or_rest(LighterLaneKind::Cancel, Some(&mut session), 2_017)
+            .await
+            .unwrap(),
+        7
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    server.await.unwrap();
+}
