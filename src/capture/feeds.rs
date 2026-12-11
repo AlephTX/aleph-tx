@@ -23,6 +23,7 @@ pub(super) struct ContextTick {
     pub raw_rate: Option<Decimal>,
     pub funding_price: Option<Decimal>,
     pub last_settled_ms: Option<u64>,
+    pub raw_published_ms: Option<u64>,
 }
 
 pub(super) struct LegFeed<'a> {
@@ -474,19 +475,16 @@ impl<'a> LegFeed<'a> {
                         return Ok(change);
                     }
                 };
-                self.set_context(
-                    time,
-                    value.index_price.parse()?,
-                    value
-                        .current_funding_rate
-                        .as_deref()
-                        .map(str::parse)
-                        .transpose()?,
-                    value.mark_price.as_deref().map(str::parse).transpose()?,
-                    value
-                        .funding_timestamp
-                        .filter(|time| *time > 0 && *time <= raw_time),
-                )?;
+                let parse_dec = |s: &Option<String>| s.as_deref().map(str::parse).transpose();
+                let (rate, mark) = (
+                    parse_dec(&value.current_funding_rate)?,
+                    parse_dec(&value.mark_price)?,
+                );
+                let settled = value
+                    .funding_timestamp
+                    .filter(|t| *t > 0 && *t <= raw_time)
+                    .map(|s| (s, raw_time));
+                self.set_context(time, value.index_price.parse()?, rate, mark, settled)?;
                 Ok(Change::Other)
             }
             _ => Ok(Change::Other),
@@ -668,7 +666,7 @@ impl<'a> LegFeed<'a> {
         price: Decimal,
         raw_rate: Option<Decimal>,
         funding_price: Option<Decimal>,
-        last_settled_ms: Option<u64>,
+        settled: Option<(u64, u64)>,
     ) -> Result<()> {
         ensure!(price > Decimal::ZERO, "invalid exchange oracle");
         if self
@@ -688,7 +686,8 @@ impl<'a> LegFeed<'a> {
                 },
                 raw_rate,
                 funding_price: funding_price.filter(|price| *price > Decimal::ZERO),
-                last_settled_ms,
+                last_settled_ms: settled.map(|v| v.0),
+                raw_published_ms: settled.map(|v| v.1),
             });
         }
         Ok(())

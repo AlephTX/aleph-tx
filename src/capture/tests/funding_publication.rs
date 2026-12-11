@@ -97,3 +97,82 @@ fn assert_witness_release(available_at_ms: Option<u64>, expected_release_lag: u6
         .collect();
     assert_eq!(emitted, [(slot + expected_release_lag, slot + 14)]);
 }
+
+#[test]
+fn lighter_forecast_accepts_post_settlement_message_when_correction_shifts_observed_below_slot() {
+    let mut cfg = config();
+    cfg.legs[0].funding = Some(FundingRule {
+        raw_rate_scale: Decimal::new(1, 2),
+        uncertainty_bps: Decimal::ZERO,
+    });
+    cfg.legs[0].source_clock_ahead_bound_ms = 150;
+    let slot = T;
+    let rows = [
+        lighter(slot - 200, slot - 100, 10, 0, true),
+        hl("hyperliquid", slot - 200),
+        // Lighter server settles slot H and publishes at raw_time = H + 10 with correction = 150,
+        // yielding observed = H - 140 < H, arriving at collector time H - 110.
+        row(
+            "lighter",
+            slot - 110,
+            json!({
+                "type": "update/market_stats",
+                "channel": "market_stats:0",
+                "market_stats": {
+                    "market_id": 0, "symbol": "ETH",
+                    "index_price": "2000.0", "mark_price": "2000.0",
+                    "current_funding_rate": "0.01", "funding_timestamp": slot
+                },
+                "timestamp": slot + 10
+            }),
+        ),
+        hl("hyperliquid", slot - 100),
+        hl("hyperliquid", slot),
+        hl("hyperliquid", slot + 100),
+        footer(slot + 200),
+    ];
+    let (_cov, frames) = replay(&cfg, &rows);
+    let before = frames
+        .iter()
+        .find(|f| f["now_ms"].as_u64() == Some(slot - 100))
+        .unwrap();
+    assert!(before["legs"][0]["forecast"].is_null());
+    for at in [slot, slot + 100] {
+        let frame = frames
+            .iter()
+            .find(|f| f["now_ms"].as_u64() == Some(at))
+            .unwrap();
+        let fc = &frame["legs"][0]["forecast"];
+        assert_eq!(fc["observed_at_ms"].as_u64(), Some(slot - 140));
+        assert_eq!(fc["payments"][0]["at_ms"].as_u64(), Some(slot + 3_600_000));
+    }
+
+    // Future-dated funding_timestamp (> raw_time) remains rejected even after now reaches that slot.
+    let bad_slot = slot + 3_600_000;
+    let bad_rows = [
+        lighter(bad_slot - 100, bad_slot - 101, 10, 0, true),
+        hl("hyperliquid", bad_slot - 100),
+        row(
+            "lighter",
+            bad_slot - 50,
+            json!({
+                "type": "update/market_stats",
+                "channel": "market_stats:0",
+                "market_stats": {
+                    "market_id": 0, "symbol": "ETH",
+                    "index_price": "2000.0", "mark_price": "2000.0",
+                    "current_funding_rate": "0.01", "funding_timestamp": bad_slot
+                },
+                "timestamp": bad_slot - 10
+            }),
+        ),
+        hl("hyperliquid", bad_slot),
+        footer(bad_slot + 100),
+    ];
+    let (_cov2, bad_frames) = replay(&cfg, &bad_rows);
+    let at_bad = bad_frames
+        .iter()
+        .find(|f| f["now_ms"].as_u64() == Some(bad_slot))
+        .unwrap();
+    assert!(at_bad["legs"][0]["forecast"].is_null());
+}

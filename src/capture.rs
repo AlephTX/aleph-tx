@@ -791,7 +791,8 @@ impl<'a> Compiler<'a> {
         let observed = ctx.oracle.timestamp_ms;
         let origin = if self.config.legs[i].lighter_market_id.is_some() {
             let settled = ctx.last_settled_ms?;
-            if settled > observed {
+            let raw_published = ctx.raw_published_ms?;
+            if settled > raw_published || settled > now {
                 return None;
             }
             let delay = ((settled % schedule.interval_ms) + schedule.interval_ms
