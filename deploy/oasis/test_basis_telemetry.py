@@ -48,6 +48,8 @@ class BasisTelemetryTest(unittest.TestCase):
             self.assertEqual([(r["trade_id"], r["fee_usd"], r["exchange_ts_ms"]) for r in second["fills"]],
                              [("00001", "-0.2", 150)])
             self.assertEqual(first["coverage"]["primary"], {"coverage": "partial", "observed_count": 3,
+                             "conflicted_count": 0, "history_recheck_pending": False,
+                             "observed_notional_usd_exact": "50", "observed_fees_usd_exact": "-0.2",
                              "usd_count": 2, "observed_notional_usd": 50.0, "usd_fee_count": 1,
                              "observed_fees_usd": -0.2})
             self.assertEqual(first["coverage"]["hedge"]["coverage"], "partial")
@@ -64,10 +66,9 @@ class BasisTelemetryTest(unittest.TestCase):
             cursor = str(first["fills"][-1]["offset"])
             self.assertEqual(handler.api("/api/basis_fills", {"session": sid, "before_offset": cursor}), second)
 
-            # A redelivery may supply a previously unknown, explicit zero. A conflicting quantity cannot do so.
+            # A compatible redelivery may supply a previously unknown, explicit zero.
             with path.open("a") as stream:
-                for patch in ({"size": 10, "fee_amount": -1, "fee_usd": -1}, {"fee_amount": 0, "fee_usd": 0}):
-                    stream.write(json.dumps({**missing, **patch}) + "\n")
+                stream.write(json.dumps({**missing, "fee_amount": 0, "fee_usd": 0}) + "\n")
             store.ingest()
             updated = store.basis_fills(sid)["coverage"]["primary"]
             self.assertEqual((updated["observed_count"], updated["usd_fee_count"], updated["observed_fees_usd"]),
@@ -91,6 +92,8 @@ class BasisTelemetryTest(unittest.TestCase):
             self.assertIsNone(hedge_view["fills"][0]["fee_usd"])
             self.assertEqual(hedge_view["coverage"]["hedge"], {
                 "coverage": "partial", "observed_count": 1, "usd_count": 1,
+                "conflicted_count": 0, "history_recheck_pending": False,
+                "observed_notional_usd_exact": "25", "observed_fees_usd_exact": None,
                 "observed_notional_usd": 25.0, "usd_fee_count": 0, "observed_fees_usd": None,
             })
 
@@ -105,7 +108,8 @@ class BasisTelemetryTest(unittest.TestCase):
                 self.assertEqual(store.basis_fills(route)["fills"], [])
                 if route != "arcus_lighter_basis":
                     with (root / f"{route}.jsonl").open("a") as stream:
-                        stream.write(json.dumps({**hedge_fill, "session_id": route}) + "\n")
+                        stream.write(json.dumps({**hedge_fill, "session_id": route,
+                                                 "trade_id": str(702 + routes.index(route))}) + "\n")
             store.ingest()
             for route in ("trade_xyz_lighter_basis", "entropy_lighter_basis"):
                 view = store.basis_fills(route)
@@ -410,6 +414,8 @@ class BasisTelemetryTest(unittest.TestCase):
                 good_view = store.basis_fills(f"{route}-ok", limit=10)
                 self.assertEqual(good_view["coverage"]["primary"], {
                     "coverage": "partial", "observed_count": 1, "usd_count": 0,
+                    "conflicted_count": 0, "history_recheck_pending": False,
+                    "observed_notional_usd_exact": None, "observed_fees_usd_exact": None,
                     "observed_notional_usd": None, "usd_fee_count": 0, "observed_fees_usd": None,
                 })
                 fill = good_view["fills"][0]

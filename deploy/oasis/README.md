@@ -20,6 +20,10 @@ Arcus×Lighter can export observed Arcus fills for orders owned by the session. 
 
 A silent basis session keeps its end time unknown until it records `stopped` or the same managed route starts a new session in its own systemd unit after the previous session's last evidence. This upper bound governs window coverage and SQLite retention. An interactive run or a different unit using the same account supplies no end-time evidence.
 
+The monitor matches Lighter fills by network, account, market and native trade ID. A compatible replay can upgrade an older transaction reference or client order reference to `order_id_source=venue_order_index`. Two sessions claiming that trade, or contradictory known values for the same fill, leave a persistent conflict. `conflicted_count` reports excluded identities per leg. Compatible replays can supply missing fields. Hyperliquid keeps the native order and trade ID pair so both orders of a self-match survive.
+
+`observed_notional_usd_exact` and `observed_fees_usd_exact` sum the eligible decimal amounts before rounding and return decimal strings. The corresponding numeric fields remain available for existing callers. Lighter's rate-derived fee is labeled as an estimate and does not enter the reported USD fee subtotal. An upgraded database rechecks retained JSONL incrementally using independent byte checkpoints. While historical source bytes are unavailable or still being verified, `history_recheck_pending` is true and the USD subtotals are unknown.
+
 API: `/api/status`, `/api/summary?session=`, `/api/alerts`, `/api/orders?status=open|all&limit=&session=`, `/api/fills?limit=&before=&session=`, `/api/hedge_fills?limit=&before=&session=`, `/api/pnl?bucket=1m|5m|15m|1h|1d&since=&session=`, `/api/sessions?limit=`, `/api/logs?unit=aleph-tx-live|aleph-tx-arcus-xyz|aleph-tx-arcus-core-mu|aleph-tx-xyz-lighter|aleph-tx-feeder|aleph-tx-monitor`.
 
 Lighter trade PnL covers Lighter fills, fees and rebates. Each Lighter fee

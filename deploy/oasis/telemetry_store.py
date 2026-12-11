@@ -29,7 +29,7 @@ import os
 import sqlite3
 import threading
 import time
-from decimal import Decimal, InvalidOperation, localcontext
+from decimal import Context, Decimal, InvalidOperation, localcontext
 from functools import wraps
 from pathlib import Path
 from typing import Any, overload
@@ -119,6 +119,10 @@ CREATE TABLE IF NOT EXISTS basis_fills (
   side TEXT NOT NULL, price TEXT NOT NULL, size TEXT NOT NULL, notional TEXT NOT NULL, quote_asset TEXT,
   fee_amount TEXT, fee_asset TEXT, fee_usd TEXT, fee_source TEXT NOT NULL,
   PRIMARY KEY (session_id, offset), UNIQUE (session_id, leg, venue, account_id, market_id, order_id, trade_id));
+CREATE INDEX IF NOT EXISTS basis_lighter_trade ON basis_fills (network,account_id,market_id,trade_id,session_id)
+  WHERE venue='lighter' AND leg='hedge';
+CREATE TABLE IF NOT EXISTS basis_fill_history (session_id TEXT PRIMARY KEY, cursor INTEGER NOT NULL,
+  end_offset INTEGER);
 CREATE TABLE IF NOT EXISTS snapshots (
   session_id TEXT NOT NULL, ts_ms INTEGER NOT NULL, equity REAL,
   session_start_equity REAL, available_balance REAL, margin_usage REAL,
@@ -261,6 +265,21 @@ def decimal_text(value):
     return text.rstrip("0").rstrip(".") if "." in text else text
 
 
+class DecimalSum:
+    """Sum native notionals (at most 58 integer and 56 fractional places) across up to 2**63 rows."""
+    def __init__(self):
+        self.total = None
+        self.context = Context(prec=140)
+
+    def step(self, value):
+        if value is not None:
+            number = Decimal(value)
+            self.total = number if self.total is None else self.context.add(self.total, number)
+
+    def finalize(self) -> Any:
+        return decimal_text(self.total)
+
+
 @overload
 def integer(value: Any, default: int = 0) -> int: ...
 
@@ -313,6 +332,7 @@ class TelemetryStore:
         self.source_dir = Path(source_dir)
         self.db = sqlite3.connect(db_path, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
+        self.db.create_aggregate("decimal_sum", 1, DecimalSum)
         self.db.executescript(SCHEMA)
         columns = {row["name"] for row in self.db.execute("PRAGMA table_info(sessions)")}
         for name, ddl in SESSION_MIGRATIONS:
@@ -326,7 +346,44 @@ class TelemetryStore:
             for name, ddl in migrations:
                 if name not in columns:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+        self._migrate_basis_fill_integrity()
         self.db.execute("PRAGMA synchronous=NORMAL")
+
+    def _migrate_basis_fill_integrity(self):
+        if any(row["name"] == "integrity_conflict" for row in self.db.execute("PRAGMA table_info(basis_fills)")):
+            return
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            if any(r["name"] == "integrity_conflict" for r in self.db.execute("PRAGMA table_info(basis_fills)")):
+                self.db.execute("COMMIT")
+                return
+            self.db.execute("ALTER TABLE basis_fills ADD COLUMN integrity_conflict INTEGER NOT NULL DEFAULT 0")
+            self.db.execute("ALTER TABLE basis_fills ADD COLUMN duplicate_of INTEGER")
+            self.db.execute("ALTER TABLE basis_fills ADD COLUMN venue_order_id TEXT")
+            self.db.execute("INSERT INTO basis_fill_history SELECT DISTINCT f.session_id,0,i.offset FROM basis_fills f"
+                            " LEFT JOIN ingest_offsets i ON i.file=f.session_id||'.jsonl'")
+            # Different legacy TX/COI references can describe the same Lighter trade. Keep every historical row.
+            groups = self.db.execute("SELECT network,account_id,market_id,trade_id FROM basis_fills"
+                                     " WHERE venue='lighter' AND leg='hedge' GROUP BY 1,2,3,4 HAVING count(*)>1")
+            for key in groups.fetchall():
+                group = self._lighter_identity_rows(tuple(key))
+                canonical = {}
+                for row in group:
+                    sid = row["session_id"]
+                    if sid not in canonical:
+                        canonical[sid] = row["offset"]
+                        continue
+                    first = self.db.execute("SELECT * FROM basis_fills WHERE session_id=? AND offset=?",
+                                            (sid, canonical[sid])).fetchone()
+                    self._merge_basis_fill(first, row)
+                    self.db.execute("UPDATE basis_fills SET duplicate_of=? WHERE session_id=? AND offset=?",
+                                    (canonical[sid], sid, row["offset"]))
+                if len(canonical) > 1:
+                    self._mark_lighter_claim_conflicts(tuple(key))
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
 
     # ── ingest ──────────────────────────────────────────────────────────
     @locked
@@ -336,8 +393,71 @@ class TelemetryStore:
         if not self.source_dir.is_dir():
             return 0
         for path in sorted(self.source_dir.glob("*.jsonl")):
+            self._recheck_basis_history(path, max_bytes)
             total += self._ingest_file(path, max_bytes)
         return total
+
+    def _recheck_basis_history(self, path, max_bytes):
+        sid = path.stem
+        pending = self.db.execute("SELECT cursor,end_offset FROM basis_fill_history WHERE session_id=?",
+                                  (sid,)).fetchone()
+        if pending is None or not pending["end_offset"]:
+            return
+        pos, end = pending
+        try:
+            with path.open("rb") as handle:
+                handle.seek(pos)
+                chunk = handle.read(min(max_bytes, end - pos))
+        except FileNotFoundError:
+            return
+        boundary = chunk.rfind(b"\n")
+        if boundary < 0:
+            return
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            # Restores may replace the inode. Check historical source identity and committed row offsets
+            # before certifying a byte range, even if an unrelated file has the same name and length.
+            expected = {r["offset"]: r for r in self.db.execute(
+                "SELECT offset,leg,venue,account_id,market_id,trade_id,order_id FROM basis_fills"
+                " WHERE session_id=? AND offset>=? AND offset<?", (sid, pos, pos + boundary + 1))}
+            for raw in chunk[:boundary + 1].splitlines(keepends=True):
+                offset, pos = pos, pos + len(raw)
+                try:
+                    record = json.loads(raw)
+                except ValueError:
+                    record = None
+                if offset == 0:
+                    session = self.session(sid)
+                    if (not isinstance(record, dict) or not session or record.get("type") != "session"
+                            or record.get("session_id") != sid or record.get("exchange") != session["exchange"]
+                            or record.get("network") != session["network"]):
+                        self.db.execute("ROLLBACK")
+                        return
+                required = offset in expected
+                if required:
+                    row = expected.pop(offset)
+                    if (not isinstance(record, dict) or record.get("type") != "basis_fill"
+                            or record.get("session_id") != sid
+                            or any(record.get(k) != row[k] for k in row.keys() if k != "offset")):
+                        self.db.execute("ROLLBACK")
+                        return
+                if isinstance(record, dict) and record.get("type") == "basis_fill":
+                    verified = self._apply_basis_fill(sid, offset, integer(record.get("ts_ms")),
+                                                      record, historical=True)
+                    if required and not verified:
+                        self.db.execute("ROLLBACK")
+                        return
+            if expected:
+                self.db.execute("ROLLBACK")
+                return
+            if pos == end:
+                self.db.execute("DELETE FROM basis_fill_history WHERE session_id=?", (sid,))
+            else:
+                self.db.execute("UPDATE basis_fill_history SET cursor=? WHERE session_id=?", (pos, sid))
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
 
     def _ingest_file(self, path, max_bytes):
         try:
@@ -456,7 +576,7 @@ class TelemetryStore:
         elif kind == "hedge_fill":
             self._apply_hedge_fill(sid, offset, ts, record)
 
-    def _apply_basis_fill(self, sid, offset, ts, r):
+    def _apply_basis_fill(self, sid, offset, ts, r, historical=False):
         session = self.session(sid)
         if not session or r.get("session_id") != sid or ts <= 0 or not session["network"]:
             return
@@ -490,34 +610,89 @@ class TelemetryStore:
             fee_usd = None
         raw_fee_source = r.get("fee_source")
         fee_source = ("reported" if fee_usd is not None
-                      else "rate_derived" if raw_fee_source == "rate_derived" and fee_amount is not None
-                      else "missing" if raw_fee_source == "missing"
+                      else "rate_derived" if source == "lighter_ws_fills" and raw_fee_source == "rate_derived"
+                      and fee_amount is not None and fee_asset is not None and fee_asset == quote_asset
+                      else "missing" if raw_fee_source == "missing" and fee_amount is None
                       else "unknown")
         exchange_ts = integer(positive_int(r.get("exchange_ts_ms")), None)
-        self.db.execute(
-            "INSERT INTO basis_fills (session_id,offset,ts_ms,exchange_ts_ms,network,leg,venue,"
-            "account_id,market_id,order_id,trade_id,client_order_id,evidence_source,side,price,size,notional,"
-            "quote_asset,fee_amount,fee_asset,fee_usd,fee_source) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
-            " ON CONFLICT(session_id,leg,venue,account_id,market_id,order_id,trade_id) DO UPDATE SET"
-            " fee_amount=coalesce(fee_amount,excluded.fee_amount), fee_asset=coalesce(fee_asset,excluded.fee_asset),"
-            " fee_usd=coalesce(fee_usd,excluded.fee_usd),"
-            " fee_source=CASE WHEN fee_usd IS NULL AND (excluded.fee_usd IS NOT NULL"
-            " OR (fee_amount IS NULL AND excluded.fee_amount IS NOT NULL)"
-            " OR (fee_source='unknown' AND (excluded.fee_source='rate_derived'"
-            " OR (excluded.fee_source='missing' AND fee_amount IS NULL))))"
-            " THEN excluded.fee_source ELSE fee_source END"
-            " WHERE side=excluded.side AND price=excluded.price AND size=excluded.size"
-            " AND quote_asset IS excluded.quote_asset"
-            " AND (fee_amount IS NULL OR fee_amount=excluded.fee_amount)"
-            " AND (fee_asset IS NULL OR fee_asset=excluded.fee_asset)",
-            (sid, offset, ts, exchange_ts, session["network"], leg, venue, acct, market, order_id, trade_id,
-             venue_id(r.get("client_order_id")), source, r["side"], decimal_text(price), decimal_text(size),
-             decimal_text(notional), quote_asset, decimal_text(fee_amount), fee_asset, decimal_text(fee_usd),
-             fee_source))
+        incoming = dict(session_id=sid, offset=offset, ts_ms=ts, exchange_ts_ms=exchange_ts,
+                        network=session["network"], leg=leg, venue=venue, account_id=acct, market_id=market,
+                        order_id=order_id, trade_id=trade_id, client_order_id=venue_id(r.get("client_order_id")),
+                        evidence_source=source, side=r["side"], price=decimal_text(price), size=decimal_text(size),
+                        notional=decimal_text(notional), quote_asset=quote_asset, fee_amount=decimal_text(fee_amount),
+                        fee_asset=fee_asset, fee_usd=decimal_text(fee_usd), fee_source=fee_source, venue_order_id=None)
+        lighter_key = None
+        foreign_claim = False
+        if source == "lighter_ws_fills":
+            marker = r.get("order_id_source")
+            if marker == "venue_order_index":
+                # Native Lighter order indices and trade IDs are positive i64s serialized canonically.
+                if any(basis_id(v) is None or integer(v) <= 0 for v in (order_id, trade_id)):
+                    return
+                incoming["venue_order_id"] = order_id
+            elif marker is not None:
+                return
+            lighter_key = (session["network"], acct, market, trade_id)
+            claims = self._lighter_identity_rows(lighter_key)
+            current = next((row for row in claims if row["session_id"] == sid), None)
+            foreign_claim = any(row["session_id"] != sid for row in claims)
+        else:
+            # A Hyperliquid self-match legitimately shares tid on two different native order IDs.
+            current = self.db.execute("SELECT * FROM basis_fills WHERE session_id=? AND leg=? AND venue=?"
+                                      " AND account_id=? AND market_id=? AND order_id=? AND trade_id=?",
+                                      (sid, leg, venue, acct, market, order_id, trade_id)).fetchone()
+        if current:
+            self._merge_basis_fill(current, incoming)
+        elif historical:
+            return
+        else:
+            columns = ",".join(incoming)
+            params = ",".join("?" for _ in incoming)
+            self.db.execute(f"INSERT INTO basis_fills ({columns}) VALUES ({params})", tuple(incoming.values()))
+        if foreign_claim:
+            self._mark_lighter_claim_conflicts(lighter_key)
         # A fresh delivery, even of an old trade, is evidence that the source session still wrote at ts.
         # Account snapshot freshness continues to use the independently observed account time.
         self.db.execute("UPDATE sessions SET basis_last_fill_report_ms=? WHERE session_id=?"
                         " AND (basis_last_fill_report_ms IS NULL OR basis_last_fill_report_ms<?)", (ts, sid, ts))
+        return True
+
+    def _lighter_identity_rows(self, key):
+        return self.db.execute(
+            "SELECT * FROM basis_fills WHERE venue='lighter' AND leg='hedge' AND network=? AND account_id=?"
+            " AND market_id=? AND trade_id=? AND duplicate_of IS NULL ORDER BY session_id,offset",
+            key).fetchall()
+
+    def _mark_lighter_claim_conflicts(self, key):
+        self.db.execute("UPDATE basis_fills SET integrity_conflict=1 WHERE venue='lighter' AND leg='hedge'"
+                        " AND network=? AND account_id=? AND market_id=? AND trade_id=?", key)
+
+    def _merge_basis_fill(self, current, incoming):
+        identity = (current["session_id"], current["offset"])
+        invariant = ("side", "price", "size", "exchange_ts_ms", "client_order_id", "venue_order_id",
+                     "quote_asset", "fee_amount", "fee_asset", "fee_usd")
+        if any(current[k] is not None and incoming[k] is not None and current[k] != incoming[k] for k in invariant):
+            self.db.execute("UPDATE basis_fills SET integrity_conflict=1 WHERE session_id=? AND offset=?", identity)
+            return
+        if current["integrity_conflict"]:
+            return
+        optional = invariant[3:]
+        changes = {k: incoming[k] for k in optional if current[k] is None and incoming[k] is not None}
+        sources = (current["fee_source"], incoming["fee_source"])
+        if "reported" in sources:
+            fee_source = "reported"
+        elif "rate_derived" in sources:
+            fee_source = "rate_derived"
+        elif "missing" in sources and current["fee_amount"] is None and incoming["fee_amount"] is None:
+            fee_source = "missing"
+        else:
+            fee_source = "unknown"
+        if fee_source != current["fee_source"]:
+            changes["fee_source"] = fee_source
+        if changes:
+            fields = ",".join(f"{k}=?" for k in changes)
+            self.db.execute(f"UPDATE basis_fills SET {fields} WHERE session_id=? AND offset=?",
+                            (*changes.values(), *identity))
 
     def _apply_hedge_fill(self, sid, offset, ts, r):
         side, cloid = r.get("side"), r.get("client_order_id")
@@ -655,7 +830,10 @@ class TelemetryStore:
 
     @locked
     def ingested_offsets(self):
-        rows = self.db.execute("SELECT file, inode, offset FROM ingest_offsets").fetchall()
+        # The prune CLI may only evict source bytes after both ingestion and any historical recheck.
+        rows = self.db.execute("SELECT i.file,i.inode,min(i.offset,coalesce(h.cursor,i.offset)) AS offset"
+                               " FROM ingest_offsets i LEFT JOIN basis_fill_history h"
+                               " ON h.session_id=substr(i.file,1,length(i.file)-6)").fetchall()
         return {row["file"]: (int(row["inode"]), int(row["offset"])) for row in rows}
 
     @locked
@@ -981,23 +1159,35 @@ class TelemetryStore:
                           " ORDER BY ts_ms DESC, offset DESC LIMIT ?", (*args, limit))
 
     def _basis_fill_coverage(self, session):
+        pending = self.db.execute("SELECT 1 FROM basis_fill_history WHERE session_id=?",
+                                  (session["session_id"],)).fetchone() is not None
         totals = {row["leg"]: row for row in self._rows(
-            "SELECT leg, count(*) AS observed_count, count(CASE WHEN quote_asset='USD' THEN 1 END) AS usd_count,"
-            " sum(CASE WHEN quote_asset='USD' THEN CAST(notional AS REAL) END) AS observed_notional_usd,"
-            " count(fee_usd) AS usd_fee_count, sum(CAST(fee_usd AS REAL)) AS observed_fees_usd"
-            " FROM basis_fills WHERE session_id=? GROUP BY leg", (session["session_id"],))}
+            "WITH entries AS (SELECT *, CASE WHEN integrity_conflict=0 AND quote_asset='USD' THEN notional END AS usd,"
+            " CASE WHEN integrity_conflict=0 AND evidence_source='arcus_order_fills' AND fee_source='reported'"
+            " AND fee_asset='USD' AND quote_asset='USD' THEN fee_usd END AS reported_fee FROM basis_fills"
+            " WHERE session_id=? AND duplicate_of IS NULL)"
+            " SELECT leg,count(CASE WHEN integrity_conflict=0 THEN 1 END) AS observed_count,"
+            " sum(integrity_conflict) AS conflicts,count(usd) AS usd_count,decimal_sum(usd) AS notional,"
+            " count(reported_fee) AS usd_fee_count,decimal_sum(reported_fee) AS fees FROM entries GROUP BY leg",
+            (session["session_id"],))}
         coverage = {}
         for leg in ("primary", "hedge"):
             acct = session["primary_account_id"] if leg == "primary" else session["hedge_account"]
             registered = (session["exchange"], leg) in BASIS_FILL_SOURCES and acct is not None \
                 and session[f"{leg}_market_id"] is not None
             row = totals.get(leg)
+            notional = row["notional"] if row and not pending else None
+            fees = row["fees"] if row and not pending else None
             coverage[leg] = {"coverage": "partial" if registered else "unavailable",
                              "observed_count": row["observed_count"] if row else 0,
+                             "conflicted_count": row["conflicts"] if row else 0,
+                             "history_recheck_pending": pending and row is not None,
                              "usd_count": row["usd_count"] if row else 0,
-                             "observed_notional_usd": row["observed_notional_usd"] if row else None,
+                             "observed_notional_usd_exact": notional,
+                             "observed_notional_usd": float(notional) if notional is not None else None,
                              "usd_fee_count": row["usd_fee_count"] if row else 0,
-                             "observed_fees_usd": row["observed_fees_usd"] if row else None}
+                             "observed_fees_usd_exact": fees,
+                             "observed_fees_usd": float(fees) if fees is not None else None}
         return coverage
 
     @locked
@@ -1006,14 +1196,22 @@ class TelemetryStore:
         if not session or session["exchange"] not in SEQUENTIAL_PRIMARY:
             raise ValueError("basis fills require an existing sequential basis session")
         # Byte offsets provide a stable cursor even when multiple fills share a millisecond.
-        where, args = "session_id=?", [session_id]
+        where, args = "session_id=? AND duplicate_of IS NULL AND integrity_conflict=0", [session_id]
         if before_offset is not None:
             if integer(before_offset, None) is None or before_offset < 0:
                 raise ValueError("invalid basis fill cursor")
             where += " AND offset<?"
             args.append(before_offset)
-        return {"coverage": self._basis_fill_coverage(session), "fills": self._rows(
-            f"SELECT * FROM basis_fills WHERE {where} ORDER BY offset DESC LIMIT ?", (*args, limit))}
+        rows = self._rows(f"SELECT * FROM basis_fills WHERE {where} ORDER BY offset DESC LIMIT ?", (*args, limit))
+        for row in rows:
+            order_index = row.pop("venue_order_id")
+            if row["evidence_source"] == "lighter_ws_fills":
+                row["order_id_source"] = "venue_order_index" if order_index is not None else "legacy_reference"
+                if order_index is not None:
+                    row["order_id"] = order_index
+            row.pop("duplicate_of")
+            row.pop("integrity_conflict")
+        return {"coverage": self._basis_fill_coverage(session), "fills": rows}
 
     @locked
     def orders(self, status="open", limit=200, session_id=None):
@@ -1086,6 +1284,7 @@ class TelemetryStore:
                 # Keep ingest_offsets while the JSONL remains on disk so expired sessions are not re-ingested.
                 if not (self.source_dir / f"{sid}.jsonl").is_file():
                     self.db.execute("DELETE FROM ingest_offsets WHERE file=?", (f"{sid}.jsonl",))
+                self.db.execute("DELETE FROM basis_fill_history WHERE session_id=?", (sid,))
                 cur = self.db.execute("DELETE FROM sessions WHERE session_id=?", (sid,))
                 counts["sessions"] += cur.rowcount
             cur = self.db.execute(

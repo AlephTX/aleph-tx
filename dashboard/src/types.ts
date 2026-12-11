@@ -116,6 +116,10 @@ export interface Session {
 export interface BasisLegCoverage {
   coverage: 'partial' | 'unavailable'
   observed_count: number
+  conflicted_count?: number
+  history_recheck_pending?: boolean
+  observed_notional_usd_exact?: string | null
+  observed_fees_usd_exact?: string | null
   usd_count: number
   observed_notional_usd: number | null
   usd_fee_count: number
@@ -131,6 +135,7 @@ export interface BasisFill {
   leg: 'primary' | 'hedge'
   venue: string
   order_id: string
+  order_id_source?: 'venue_order_index' | 'legacy_reference'
   trade_id: string
   side: 'buy' | 'sell'
   price: string
@@ -140,6 +145,7 @@ export interface BasisFill {
   fee_amount: string | null
   fee_asset: string | null
   fee_usd: string | null
+  fee_source?: 'reported' | 'rate_derived' | 'missing' | 'unknown'
 }
 
 /** reported: venue-reported · estimated: limit price, configured or declared
