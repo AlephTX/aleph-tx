@@ -81,6 +81,9 @@ A venue rejection with code `21104` also invalidates that signing key's cached
 nonce. Repeated reports of the rejected nonce leave the key waiting. An
 independently validated, different REST `nextNonce` or an advancing private
 watermark can resume signing. The rejection is tracked for the current process.
+If an earlier send may have reached the venue, a rejected retry leaves the
+original order unresolved. A lower REST cursor preserves the signed intent for
+that nonce. A batch rejection also leaves each member pending until reconciled.
 
 ## 4. Emergency Kill Switch, Cancel Semantics & Restart Barrier
 

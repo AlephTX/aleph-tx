@@ -3,6 +3,8 @@ use super::super::live_ops::CanaryLoopOptions;
 use super::fake_api::HttpFakeVenueApi;
 use super::fake_server::{FakeVenueState, spawn_fake_venue};
 use super::{base_live_test_cfg, test_dir, write_test_shm_file};
+use crate::execution::ExecutionJournal;
+use crate::strategy::arcus_rh_turnover::MAX_UNRESOLVED_EVIDENCE_ROUNDS;
 use aleph_domain::{Clock, SystemClock};
 use futures::{SinkExt, StreamExt};
 use serde_json::json;
@@ -294,12 +296,33 @@ async fn private_ws_reconnect_recovers_outage_fills_and_positions_mismatch_block
     )
     .await
     .expect_err("missing per-order terminal history must block clean shutdown");
-    assert!(
-        missing_terminal
-            .to_string()
-            .contains("without terminal evidence"),
-        "unexpected shutdown error: {missing_terminal:#}"
-    );
+    let restart_err = ExecutionJournal::check_clean_restart(&cfg.journal_path)
+        .expect_err("a missing maker terminal must leave the journal dirty")
+        .to_string();
+    assert!(restart_err.contains("unresolved intents"), "{restart_err}");
+    // The live loop and shutdown verification both consume reconciliation rounds.
+    // Which one reaches its limit first depends on when the socket reconnects.
+    let reason = missing_terminal.to_string();
+    if let Some((client_id, detail)) = reason
+        .strip_prefix("Arcus order ")
+        .and_then(|message| message.split_once(" unresolved "))
+    {
+        assert_eq!(
+            detail,
+            format!(
+                "without authoritative evidence after {MAX_UNRESOLVED_EVIDENCE_ROUNDS} reconcile rounds: absent from /v1/openOrders, /v1/order and /v1/orders"
+            )
+        );
+        assert!(
+            restart_err.contains(&format!("\"{client_id}\"")),
+            "the unresolved order must still block restart: {restart_err}"
+        );
+    } else {
+        assert_eq!(
+            reason,
+            "cancel-all left maker reservations or unresolved order intents without terminal evidence"
+        );
+    }
     let _ = ws_task.await;
     assert!(
         saw_nfills_500.load(Ordering::SeqCst),

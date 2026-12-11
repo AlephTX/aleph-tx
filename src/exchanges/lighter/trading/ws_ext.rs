@@ -179,7 +179,6 @@ impl SigningLane {
         let invalid_nonce = is_invalid_nonce_ws(code, message);
         match self.lock_watchdog() {
             Ok(mut watchdog) => {
-                watchdog.release_definitively_unconsumed(nonce);
                 if invalid_nonce {
                     let seen = ws
                         .high_water_nonce(self.api_key_index)
@@ -550,7 +549,10 @@ impl LighterTrading {
         let mut guard = SubmissionGuard::new(self.order_tracker.as_deref());
         if ws_ready_for_send && let Some(ws_session) = ws.as_deref_mut() {
             *lane.nonce_init.lock().await = false;
-            match ws_session
+            let previous_send = lane
+                .begin_single_send(Some(nonce))
+                .map_err(PlaceOrderPreSendError::PreSubmit)?;
+            let reply = ws_session
                 .submit_single_tx_traced(
                     lane.api_key_index,
                     nonce,
@@ -561,8 +563,8 @@ impl LighterTrading {
                     now_ms,
                     trace,
                 )
-                .await
-            {
+                .await;
+            match lane.single_ws_reply(nonce, previous_send, reply, ws_session, now_ms) {
                 Ok(LighterWsTxOutcome::Confirmed { .. }) => {
                     guard.disarm();
                     lane.increment_nonce();
@@ -594,7 +596,6 @@ impl LighterTrading {
                     retry_after_ms,
                     message,
                 }) => {
-                    lane.release_unconsumed_nonce(nonce);
                     *lane.nonce_init.lock().await = true;
                     if let Some(ref tracker) = self.order_tracker {
                         tracker.mark_failed(client_order_index);
@@ -700,7 +701,8 @@ impl LighterTrading {
 
         if will_use_ws && let Some(ws_session) = ws.as_deref_mut() {
             *lane.nonce_init.lock().await = false;
-            match ws_session
+            let previous_send = lane.begin_single_send(Some(nonce))?;
+            let reply = ws_session
                 .submit_single_tx(
                     lane.api_key_index,
                     nonce,
@@ -710,8 +712,8 @@ impl LighterTrading {
                     None,
                     now_ms,
                 )
-                .await
-            {
+                .await;
+            match lane.single_ws_reply(nonce, previous_send, reply, ws_session, now_ms) {
                 Ok(LighterWsTxOutcome::Confirmed { .. }) => {
                     lane.increment_nonce();
                     lane.lock_watchdog()?.mark_committed(nonce)?;
@@ -724,7 +726,6 @@ impl LighterTrading {
                     bail!("Lighter WS cancel rejected: {message}");
                 }
                 Ok(LighterWsTxOutcome::RateLimited { message, .. }) => {
-                    lane.release_unconsumed_nonce(nonce);
                     *lane.nonce_init.lock().await = true;
                     bail!("Lighter WS cancel rate limited: {message}");
                 }
@@ -732,7 +733,6 @@ impl LighterTrading {
                     return Err(crate::error::TradingError::SubmissionUncertain(reason).into());
                 }
                 Err(err) => {
-                    lane.release_unconsumed_nonce(nonce);
                     *lane.nonce_init.lock().await = true;
                     return Err(err);
                 }

@@ -27,6 +27,8 @@ use tokio::sync::Mutex as TokioMutex;
 
 #[cfg(test)]
 mod batch_journal_tests;
+mod nonce_delivery;
+use nonce_delivery::PendingNonce;
 pub(crate) mod pre_send;
 pub(crate) mod recovery;
 #[cfg(test)]
@@ -592,7 +594,7 @@ pub struct NonceReuseWatchdog {
     api_key_index: i64,
     highest_committed_nonce: Option<i64>,
     rejected_nonce: Option<RejectedLaneNonce>,
-    pending: BTreeMap<i64, [u8; 32]>,
+    pending: BTreeMap<i64, PendingNonce>,
     committed_digests: VecDeque<(i64, [u8; 32])>,
     high_water_path: Option<PathBuf>,
     released_unconsumed_count: u64,
@@ -735,11 +737,7 @@ impl NonceReuseWatchdog {
             "REST nextNonce still reports rejected nonce {nonce} on key {}",
             self.api_key_index
         );
-        if let Some(rejected) = self.rejected_nonce.take()
-            && nonce < rejected.nonce
-        {
-            self.release_definitively_unconsumed(rejected.nonce);
-        }
+        self.rejected_nonce = None;
         Ok(())
     }
 
@@ -782,9 +780,9 @@ impl NonceReuseWatchdog {
                 self.api_key_index
             );
         }
-        if let Some(&prev) = self.pending.get(&nonce) {
+        if let Some(prev) = self.pending.get(&nonce) {
             anyhow::ensure!(
-                prev == digest,
+                prev.digest == digest,
                 "Refusing conflicting payload for already-signed (api_key_index={}, nonce={})",
                 self.api_key_index,
                 nonce
@@ -809,7 +807,13 @@ impl NonceReuseWatchdog {
             self.lane_name,
             self.api_key_index
         );
-        self.pending.insert(nonce, digest);
+        self.pending.insert(
+            nonce,
+            PendingNonce {
+                digest,
+                submitted: false,
+            },
+        );
         Ok(())
     }
 
@@ -835,11 +839,11 @@ impl NonceReuseWatchdog {
             .ok_or_else(|| anyhow::anyhow!("Batch committed nonce overflow"))?;
         for offset in 0..count {
             let nonce = base_nonce + (offset as i64);
-            if let Some(digest) = self.pending.remove(&nonce) {
+            if let Some(pending) = self.pending.remove(&nonce) {
                 if self.committed_digests.len() >= MAX_COMMITTED_DIGEST_HISTORY {
                     self.committed_digests.pop_front();
                 }
-                self.committed_digests.push_back((nonce, digest));
+                self.committed_digests.push_back((nonce, pending.digest));
             }
         }
         let next_hw = self
@@ -935,7 +939,7 @@ impl SigningLane {
     pub(super) fn release_unconsumed_nonce(&self, nonce: i64) {
         let _ = self
             .lock_watchdog()
-            .map(|mut wd| wd.release_definitively_unconsumed(nonce));
+            .map(|mut wd| wd.release_if_never_submitted(nonce));
     }
 
     async fn fetch_nonce(
@@ -1014,6 +1018,7 @@ impl SigningLane {
         // (where Lighter did not consume the nonce) can restore it without burning
         // an extra `/api/v1/nextNonce` HTTP round-trip.
         let was_initialized = std::mem::replace(&mut *self.nonce_init.lock().await, false);
+        let previous_send = self.begin_single_send(nonce)?;
         let request = client.post(send_tx_url).multipart(form);
         let resp = request
             .send()
@@ -1025,20 +1030,13 @@ impl SigningLane {
             .await
             .map_err(|e| TradingError::SubmissionUncertain(e.to_string()))?;
         if let Err(failure) = classify_submission_response(status, &body) {
-            if failure.preserves_unconsumed_single_tx_nonce() {
-                if let Some(n) = nonce {
-                    self.lock_watchdog()?.release_definitively_unconsumed(n);
-                }
-                if was_initialized {
-                    *self.nonce_init.lock().await = true;
-                }
+            let restore =
+                failure.preserves_unconsumed_single_tx_nonce() && !previous_send && was_initialized;
+            let err = self.single_rest_rejection(nonce, previous_send, failure)?;
+            if restore {
+                *self.nonce_init.lock().await = true;
             }
-            if let (Some(n), SubmissionFailure::Rejected(rej)) = (nonce, &failure)
-                && rej.error_code == LighterErrorCode::InvalidNonce
-            {
-                self.lock_watchdog()?.note_invalid_nonce(n, None);
-            }
-            return Err(failure.into_error());
+            return Err(err);
         }
         let parsed: SendTxResponse = serde_json::from_str(&body)
             .map_err(|e| TradingError::SubmissionUncertain(e.to_string()))?;
@@ -1086,6 +1084,7 @@ impl SigningLane {
         // Invalidate before the request: cancellation/timeouts or partial batch
         // acceptance can consume a subset of nonces. Always resync after a failed batch.
         *self.nonce_init.lock().await = false;
+        self.begin_batch_send(base_nonce, txs.len())?;
         let resp = client
             .post(send_tx_batch_url)
             .multipart(form)
@@ -1099,7 +1098,12 @@ impl SigningLane {
             .map_err(|e| TradingError::SubmissionUncertain(e.to_string()))?;
         if let Err(err) = validate_submission_response(status, &body) {
             if is_invalid_nonce_rejection(&err) {
+                // A batch rejection invalidates the starting cursor without proving which item executed.
                 self.lock_watchdog()?.note_invalid_nonce(base_nonce, None);
+                return Err(TradingError::SubmissionUncertain(
+                    "InvalidNonce on batch: individual outcomes unresolved".into(),
+                )
+                .into());
             }
             return Err(err);
         }
@@ -2645,7 +2649,7 @@ impl LighterTrading {
                     return Ok(());
                 }
                 Err(err) if attempt == 0 && is_invalid_nonce_rejection(&err) => {
-                    // Definitive 21104 InvalidNonce: nothing executed and `send_tx`
+                    // First-attempt 21104: the server rejected this send and `send_tx`
                     // left `nonce_init = false`, so the retry fetches `nextNonce`.
                     guard.disarm();
                     tracing::warn!(
@@ -4794,7 +4798,7 @@ mod tests {
                     ),
                     // 1: Missing tx_hash (SubmissionUncertain) -> MUST keep nonce 50 pending!
                     1 => (200, serde_json::json!({"code": 200}).to_string()),
-                    // 2: InvalidNonce (21104) -> MUST NOT call release_definitively_unconsumed!
+                    // 2: First send at nonce 51 is explicitly rejected. Nonce 50 is still unresolved.
                     2 => (
                         200,
                         serde_json::json!({"code": 21104, "message": "bad nonce"}).to_string(),
@@ -4855,7 +4859,7 @@ mod tests {
             assert!(wd.has_pending(50));
         }
 
-        // Step 2: Advance to server nonce 51 via simulated resync -> 21104 InvalidNonce does NOT release.
+        // Step 2: The first send at nonce 51 is rejected, independently of unresolved 50.
         step.store(2, Ordering::Release);
         let err2 = trading
             .place_order(OrderParams {
@@ -4870,8 +4874,9 @@ mod tests {
         assert!(is_invalid_nonce_rejection(&err2));
         {
             let wd = trading.maker_lane.lock_watchdog().unwrap();
-            assert_eq!(wd.released_unconsumed_count(), 1);
-            assert!(wd.has_pending(51));
+            assert_eq!(wd.released_unconsumed_count(), 2);
+            assert!(!wd.has_pending(51));
+            assert!(wd.has_pending(50));
         }
 
         // Step 3/4: sendTxBatch failure NEVER releases batch nonces (60, 61).
@@ -4891,7 +4896,7 @@ mod tests {
         ));
         {
             let wd = trading.maker_lane.lock_watchdog().unwrap();
-            assert_eq!(wd.released_unconsumed_count(), 1);
+            assert_eq!(wd.released_unconsumed_count(), 2);
             assert!(wd.has_pending(60));
             assert!(wd.has_pending(61));
             assert_eq!(wd.highest_committed_nonce(), None);
