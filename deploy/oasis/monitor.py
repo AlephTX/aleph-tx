@@ -625,7 +625,7 @@ def parse_flywheel_journal(text: str) -> dict[str, Any]:
     out: dict[str, Any] = {}
     if summary:
         out["upload_failure_count"] = summary.get("upload_failure_count", 0)
-        for key in ("drive_rate_limit_count", "drive_deferred_count", "available_bytes"):
+        for key in ("seal_failure_count", "drive_rate_limit_count", "drive_deferred_count", "available_bytes"):
             if key in summary:
                 out[key] = summary[key]
     if trailing_failures:
@@ -1055,6 +1055,40 @@ def format_prometheus_metrics(
     if isinstance(flywheel, dict) and isinstance(flywheel.get("backoff_active"), bool):
         backoff_flag = 1 if flywheel.get("backoff_active") else 0
         lines.append(f"alephtx_flywheel_backoff_active {backoff_flag}")
+
+    fw_progress = flywheel.get("progress") if isinstance(flywheel, dict) else None
+    fw_queue = fw_progress.get("queue") if isinstance(fw_progress, dict) else None
+    fw_quarantine = fw_progress.get("quarantine") if isinstance(fw_progress, dict) else None
+
+    seal_failures = None
+    if isinstance(flywheel, dict):
+        seal_failures = _finite_number(flywheel.get("seal_failure_count"))
+    if seal_failures is None and isinstance(fw_queue, dict) and not fw_queue.get("unavailable"):
+        seal_failures = _finite_number(fw_queue.get("rejected_count"))
+    lines.extend([
+        "# HELP alephtx_flywheel_seal_failures Latest flywheel bronze seal failure / rejected archive count.",
+        "# TYPE alephtx_flywheel_seal_failures gauge",
+    ])
+    if seal_failures is not None:
+        lines.append(f"alephtx_flywheel_seal_failures {int(seal_failures)}")
+
+    lines.extend([
+        "# HELP alephtx_flywheel_rejected_bytes Total bytes of public captures with unchanged .seal_failed.json.",
+        "# TYPE alephtx_flywheel_rejected_bytes gauge",
+    ])
+    if isinstance(fw_queue, dict) and not fw_queue.get("unavailable"):
+        rejected_bytes = _finite_number(fw_queue.get("rejected_bytes"))
+        if rejected_bytes is not None:
+            lines.append(f"alephtx_flywheel_rejected_bytes {int(rejected_bytes)}")
+
+    lines.extend([
+        "# HELP alephtx_capture_quarantine_bytes Total bytes of interrupted capture files stored under quarantine/.",
+        "# TYPE alephtx_capture_quarantine_bytes gauge",
+    ])
+    if isinstance(fw_quarantine, dict) and fw_quarantine.get("unavailable") is False:
+        quarantine_bytes = _finite_number(fw_quarantine.get("total_bytes"))
+        if quarantine_bytes is not None:
+            lines.append(f"alephtx_capture_quarantine_bytes {int(quarantine_bytes)}")
 
     return "\n".join(lines) + "\n"
 

@@ -16,6 +16,7 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 STALL_SECONDS = 900
 # The 15-minute timer allows two minutes of randomization plus systemd's accuracy window.
 QUEUE_STALL_SECONDS = 1_200
+QUARANTINE_WARN_GIB = 15.0
 MAX_RECEIPT_BYTES = 4096
 
 
@@ -76,22 +77,23 @@ def _drive_complete(path, archive_stat):
     )
 
 
-def _queue_pending(path, archive_stat):
-    """Skip acknowledged and unchanged rejected files without opening a capture."""
-    if _drive_complete(path, archive_stat):
-        return False
+def _rejected_seal_reason(path, archive_stat):
+    """Return the cached failure reason for an unchanged rejected capture, or None."""
     try:
         rejected = _read_receipt(path.with_name(path.name + ".seal_failed.json"))
     except (FileNotFoundError, ValueError):
-        return True
-    return not (isinstance(rejected, dict) and rejected.get("capture") == path.name
-                and rejected.get("capture_bytes") == archive_stat.st_size
-                and rejected.get("capture_mtime_ns") == archive_stat.st_mtime_ns)
+        return None
+    if (isinstance(rejected, dict) and rejected.get("capture") == path.name
+            and rejected.get("capture_bytes") == archive_stat.st_size
+            and rejected.get("capture_mtime_ns") == archive_stat.st_mtime_ns):
+        return str(rejected.get("reason") or "unknown")
+    return None
 
 
 def _pending_queue(root):
     count = 0
     oldest = None
+    rejected = []
     unavailable = []
     for lane in LANES:
         directory = root / lane
@@ -109,18 +111,57 @@ def _pending_queue(root):
                         continue
                     if not stat.S_ISREG(archive_stat.st_mode):
                         continue
-                    if _queue_pending(directory / entry.name, archive_stat):
-                        count += 1
-                        key = archive_stat.st_mtime, entry.name
-                        if oldest is None or key < oldest:
-                            oldest = key
+                    path = directory / entry.name
+                    if _drive_complete(path, archive_stat):
+                        continue
+                    reason = _rejected_seal_reason(path, archive_stat)
+                    if reason is not None:
+                        rejected.append({
+                            "lane": lane,
+                            "capture": entry.name,
+                            "bytes": archive_stat.st_size,
+                            "reason": reason,
+                        })
+                        continue
+                    count += 1
+                    key = archive_stat.st_mtime, entry.name
+                    if oldest is None or key < oldest:
+                        oldest = key
         except (OSError, ValueError):
             unavailable.append(lane)
+    rejected.sort(key=lambda item: (item["lane"], item["capture"]))
     return {
         "pending_count": count,
         "oldest": {"capture": oldest[1], "closed_at": oldest[0]} if oldest is not None else None,
+        "rejected_count": len(rejected),
+        "rejected_bytes": sum(item["bytes"] for item in rejected),
+        "rejected": rejected,
         "unavailable": unavailable,
     }
+
+
+def _quarantine_summary(root):
+    directory = root / "quarantine"
+    try:
+        if root.is_symlink() or directory.is_symlink():
+            raise ValueError("quarantine directory must not be a symlink")
+        file_count = 0
+        total_bytes = 0
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                try:
+                    entry_stat = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:  # Reclaimed concurrently during inspection.
+                    continue
+                if not stat.S_ISREG(entry_stat.st_mode):
+                    continue
+                file_count += 1
+                total_bytes += entry_stat.st_size
+    except FileNotFoundError:
+        return {"file_count": 0, "total_bytes": 0, "unavailable": False}
+    except (OSError, ValueError):
+        return {"file_count": 0, "total_bytes": 0, "unavailable": True}
+    return {"file_count": file_count, "total_bytes": total_bytes, "unavailable": False}
 
 
 def archive_progress(root, now):
@@ -161,12 +202,22 @@ def archive_progress(root, now):
             prior["last_progress_at"], prior["stage_started_at"]
         ):
             active[name] = record
-    return {"active": list(active.values()), "unavailable": unavailable, "queue": _pending_queue(root)}
+    return {
+        "active": list(active.values()),
+        "unavailable": unavailable,
+        "queue": _pending_queue(root),
+        "quarantine": _quarantine_summary(root),
+    }
 
 
 def stalled_archive_alerts(progress, now, *, backoff_active=False):
     if not isinstance(progress.get("active"), list) or not isinstance(progress.get("unavailable"), list):
-        return [], ["flywheel_stalled_", "flywheel_queue_unassigned"]
+        return [], [
+            "flywheel_stalled_",
+            "flywheel_queue_unassigned",
+            "flywheel_seal_failed",
+            "capture_quarantine_large",
+        ]
     alerts = []
     active = progress["active"]
     for record in active:
@@ -194,4 +245,42 @@ def stalled_archive_alerts(progress, now, *, backoff_active=False):
             })
         elif not isinstance(queue, dict) or queue.get("unavailable"):
             held.append("flywheel_queue_unassigned")
+    rejected_count = queue.get("rejected_count") if isinstance(queue, dict) else None
+    if isinstance(queue, dict) and type(rejected_count) is int and rejected_count > 0:
+        rejected_bytes = queue.get("rejected_bytes")
+        total_bytes = rejected_bytes if type(rejected_bytes) is int and rejected_bytes >= 0 else 0
+        raw_items = queue.get("rejected")
+        items = raw_items if isinstance(raw_items, list) else []
+        labels = [
+            f"{item['capture']}({item.get('reason') or 'unknown'})"
+            for item in items[:3]
+            if isinstance(item, dict) and isinstance(item.get("capture"), str)
+        ]
+        suffix = f"：{', '.join(labels)}{' 等' if len(items) > 3 else ''}" if labels else ""
+        alerts.append({
+            "key": "flywheel_seal_failed",
+            "severity": "warning",
+            "message": (
+                f"东京归档封存失败 {rejected_count} 份"
+                f"（占 {total_bytes / (1 << 30):.2f} GiB{suffix}），已跳过上传等待人工排查"
+            ),
+        })
+    elif not isinstance(queue, dict) or queue.get("unavailable"):
+        held.append("flywheel_seal_failed")
+    quarantine = progress.get("quarantine")
+    if isinstance(quarantine, dict) and quarantine.get("unavailable") is False:
+        q_bytes = quarantine.get("total_bytes")
+        q_files = quarantine.get("file_count")
+        if type(q_bytes) is int and q_bytes >= int(QUARANTINE_WARN_GIB * (1 << 30)):
+            file_count = q_files if type(q_files) is int and q_files >= 0 else 0
+            alerts.append({
+                "key": "capture_quarantine_large",
+                "severity": "warning",
+                "message": (
+                    f"东京采集隔离区占用 {q_bytes / (1 << 30):.2f} GiB"
+                    f"（{file_count} 个文件 >= {QUARANTINE_WARN_GIB:g} GiB），请及时排查清理"
+                ),
+            })
+    else:
+        held.append("capture_quarantine_large")
     return alerts, held

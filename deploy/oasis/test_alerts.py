@@ -685,6 +685,54 @@ class CrossVenueExposureAndNewUnitsTest(unittest.TestCase):
         }
         self.assertEqual(alerter.update(evaluate(recovered, summary(), NOW)), [])
 
+    def test_flywheel_seal_failure_journal_fallback_raises_holds_and_clears(self):
+        alerter = Alerter("")
+        cap = "/var/lib/aleph-tx-captures"
+        failed = {
+            **status(live="inactive"),
+            "flywheel": {
+                "capture_dir": cap,
+                "upload_failure_count": 0,
+                "seal_failure_count": 2,
+                "journal_state": "ok",
+                "backoff_active": False,
+                "backoff_state": "ok",
+            },
+        }
+        raised = alerter.update(evaluate(failed, summary(), NOW))
+        self.assertEqual([(a["key"], a["severity"]) for a in raised], [("flywheel_seal_failed", WARNING)])
+        self.assertIn("2 份", raised[0]["message"])
+
+        # Unavailable journal holds the warning rather than flapping.
+        unavailable = {
+            **status(live="inactive"),
+            "flywheel": {
+                "capture_dir": cap,
+                "upload_failure_count": 0,
+                "journal_state": "unavailable",
+                "backoff_active": False,
+                "backoff_state": "ok",
+            },
+        }
+        self.assertEqual(
+            [(a["key"], a["severity"]) for a in alerter.update(evaluate(unavailable, summary(), NOW))],
+            [("flywheel_seal_failed", WARNING)],
+        )
+
+        # Confirmed clean summary clears the alert cleanly.
+        recovered = {
+            **status(live="inactive"),
+            "flywheel": {
+                "capture_dir": cap,
+                "upload_failure_count": 0,
+                "seal_failure_count": 0,
+                "journal_state": "ok",
+                "backoff_active": False,
+                "backoff_state": "ok",
+            },
+        }
+        self.assertEqual(alerter.update(evaluate(recovered, summary(), NOW)), [])
+
 
 if __name__ == "__main__":
     unittest.main()

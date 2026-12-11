@@ -163,7 +163,15 @@ class PrometheusMetricsAndWatchdogTest(unittest.TestCase):
             cpu_stat={"state": "ok", "throttled_ms": 7.5},
             alerts=[{"key": "quote_stale", "severity": "warning", "message": "stale"}],
             summary={"session": {"fills": 11, "net_pnl": -3.75}},
-            flywheel={"upload_failure_count": 2, "backoff_active": True},
+            flywheel={
+                "upload_failure_count": 2,
+                "seal_failure_count": 1,
+                "backoff_active": True,
+                "progress": {
+                    "queue": {"rejected_count": 1, "rejected_bytes": 12_345, "unavailable": []},
+                    "quarantine": {"file_count": 1, "total_bytes": 67_890, "unavailable": False},
+                },
+            },
         )
         self.assertIn("alephtx_monitor_up 1\n", text)
         self.assertIn('alephtx_monitor_service_active{unit="aleph-tx-feeder"} 1\n', text)
@@ -179,6 +187,9 @@ class PrometheusMetricsAndWatchdogTest(unittest.TestCase):
         self.assertIn("alephtx_monitor_session_net_pnl -3.75\n", text)
         self.assertIn("alephtx_flywheel_upload_failures 2\n", text)
         self.assertIn("alephtx_flywheel_backoff_active 1\n", text)
+        self.assertIn("alephtx_flywheel_seal_failures 1\n", text)
+        self.assertIn("alephtx_flywheel_rejected_bytes 12345\n", text)
+        self.assertIn("alephtx_capture_quarantine_bytes 67890\n", text)
 
         # Unavailable probes / unknown PnL stay omitted rather than emitting fake zeroes.
         unknown_text = monitor.format_prometheus_metrics(
@@ -445,6 +456,7 @@ class FlywheelMonitorTest(unittest.TestCase):
             {
                 "shipped": [{"capture": "tokyo-rwa-w47.ndjson.gz", "bytes": 12345}],
                 "upload_failure_count": 2,
+                "seal_failure_count": 3,
                 "drive_rate_limit_count": 0,
                 "drive_deferred_count": 1,
                 "available_bytes": 50_000_000_000,
@@ -453,6 +465,7 @@ class FlywheelMonitorTest(unittest.TestCase):
         )
         parsed = monitor.parse_flywheel_journal(journal)
         self.assertEqual(parsed.get("upload_failure_count"), 2)
+        self.assertEqual(parsed.get("seal_failure_count"), 3)
         self.assertEqual(parsed.get("drive_deferred_count"), 1)
         self.assertEqual(parsed.get("available_bytes"), 50_000_000_000)
 

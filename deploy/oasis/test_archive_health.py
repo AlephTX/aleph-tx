@@ -105,13 +105,21 @@ class ArchiveHealthTest(unittest.TestCase):
         rejected = self.raw.with_name(CAPTURE + ".seal_failed.json")
         rejected.write_text(json.dumps({"capture": CAPTURE, "capture_bytes": raw_stat.st_size,
                                         "capture_mtime_ns": raw_stat.st_mtime_ns + 1}))
-        self.assertEqual(archive_progress(self.root, NOW)["queue"]["pending_count"], 1)
+        queue_stale = archive_progress(self.root, NOW)["queue"]
+        self.assertEqual(queue_stale["pending_count"], 1)
+        self.assertEqual(queue_stale["rejected_count"], 0)
         rejected.write_text(json.dumps({"capture": CAPTURE, "capture_bytes": raw_stat.st_size,
-                                        "capture_mtime_ns": raw_stat.st_mtime_ns}))
-        self.assertEqual(archive_progress(self.root, NOW)["queue"]["pending_count"], 0)
+                                        "capture_mtime_ns": raw_stat.st_mtime_ns, "reason": "ValueError"}))
+        queue_rejected = archive_progress(self.root, NOW)["queue"]
+        self.assertEqual(queue_rejected["pending_count"], 0)
+        self.assertEqual(queue_rejected["rejected_count"], 1)
+        self.assertEqual(queue_rejected["rejected_bytes"], raw_stat.st_size)
+        self.assertEqual(queue_rejected["rejected"][0]["reason"], "ValueError")
         rejected.unlink()
         self.drive_complete()
-        self.assertEqual(archive_progress(self.root, NOW)["queue"]["pending_count"], 0)
+        queue_done = archive_progress(self.root, NOW)["queue"]
+        self.assertEqual(queue_done["pending_count"], 0)
+        self.assertEqual(queue_done["rejected_count"], 0)
 
     def test_queue_ignores_holdout_partial_and_nonlane_files(self):
         self.raw.unlink()
@@ -171,3 +179,53 @@ class ArchiveHealthTest(unittest.TestCase):
         progress = archive_progress(self.root, NOW)
         self.assertIn("crypto", progress["unavailable"])
         self.assertEqual(progress["active"], [])
+
+    def test_seal_failed_and_quarantine_alerts_and_hold_semantics(self):
+        raw_stat = self.raw.stat()
+        rejected = self.raw.with_name(CAPTURE + ".seal_failed.json")
+        rejected.write_text(json.dumps({
+            "capture": CAPTURE,
+            "capture_bytes": raw_stat.st_size,
+            "capture_mtime_ns": raw_stat.st_mtime_ns,
+            "reason": "ValueError",
+        }))
+        notifier = Alerter(clock=lambda: NOW)
+        alerts_raised = notifier.update(self.evaluate())
+        self.assertIn("flywheel_seal_failed", [a["key"] for a in alerts_raised])
+        seal_alert = next(a for a in alerts_raised if a["key"] == "flywheel_seal_failed")
+        self.assertIn("ValueError", seal_alert["message"])
+
+        # Missing/unavailable progress keeps the alert held instead of flapping.
+        held = notifier.update(evaluate({}, {}, NOW * 1000))
+        self.assertIn("flywheel_seal_failed", [a["key"] for a in held])
+
+        rejected.unlink()
+        self.assertNotIn("flywheel_seal_failed", [a["key"] for a in notifier.update(self.evaluate())])
+
+        qdir = self.root / "quarantine"
+        qdir.mkdir()
+        qfile = qdir / (CAPTURE + ".partial")
+        qfile.write_bytes(b"q" * 16)
+        small_progress = archive_progress(self.root, NOW)
+        self.assertEqual(small_progress["quarantine"], {"file_count": 1, "total_bytes": 16, "unavailable": False})
+        self.assertNotIn("capture_quarantine_large", [a["key"] for a in self.evaluate()])
+
+        fake_large = {
+            **small_progress,
+            "quarantine": {"file_count": 2, "total_bytes": 16 * GIB, "unavailable": False},
+        }
+        status_large = {
+            "disk": {"path": str(self.root), "free_gib": 50.0, "free_bytes": 50 * GIB},
+            "flywheel": {"capture_dir": str(self.root), "upload_failure_count": 0, "backoff_active": False,
+                         "progress": fake_large},
+        }
+        large_alerts = evaluate(status_large, {}, NOW * 1000)
+        self.assertIn("capture_quarantine_large", [a["key"] for a in large_alerts])
+
+        target_q = self.root / "quarantine_real"
+        target_q.mkdir()
+        qfile.unlink()
+        qdir.rmdir()
+        qdir.symlink_to(target_q, target_is_directory=True)
+        sym_progress = archive_progress(self.root, NOW)
+        self.assertTrue(sym_progress["quarantine"]["unavailable"])

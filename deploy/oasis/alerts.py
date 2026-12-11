@@ -337,19 +337,44 @@ def evaluate(status, summary, now_ms):
     if not isinstance(flywheel, dict) or not isinstance(flywheel.get("progress"), dict):
         hold_prefixes.add("flywheel_stalled_")
         hold_keys.add("flywheel_queue_unassigned")
+        hold_keys.add("flywheel_seal_failed")
+        hold_keys.add("capture_quarantine_large")
     if "flywheel" in status_dict:
         if not isinstance(flywheel, dict):
             hold_keys.add("flywheel_upload_failed")
         else:
             backoff_active = flywheel.get("backoff_active") is True
             progress = flywheel.get("progress")
+            progress_unavailable = ()
             if isinstance(progress, dict):
-                stalled, unavailable = stalled_archive_alerts(progress, now_ms / 1000, backoff_active=backoff_active)
+                stalled, progress_unavailable = stalled_archive_alerts(
+                    progress, now_ms / 1000, backoff_active=backoff_active
+                )
                 alerts.extend(stalled)
-                hold_prefixes.update(unavailable)
+                hold_prefixes.update(progress_unavailable)
             fw_target = flywheel.get("capture_dir") or flywheel.get("unit")
             if not isinstance(fw_target, str) or not fw_target:
                 fw_target = None
+            if isinstance(progress, dict):
+                if "flywheel_seal_failed" not in progress_unavailable:
+                    observed_targets["flywheel_seal_failed"] = fw_target
+                if "capture_quarantine_large" not in progress_unavailable:
+                    observed_targets["capture_quarantine_large"] = fw_target
+            journal_state = flywheel.get("journal_state")
+            seal_failures = flywheel.get("seal_failure_count")
+            seal_count_valid = type(seal_failures) is int
+            if (not isinstance(progress, dict) or "flywheel_seal_failed" in progress_unavailable) and seal_count_valid:
+                if seal_failures > 0:
+                    hold_keys.discard("flywheel_seal_failed")
+                    observed_targets["flywheel_seal_failed"] = fw_target
+                    alerts.append(_alert(
+                        "flywheel_seal_failed",
+                        WARNING,
+                        f"采集归档封存失败 {seal_failures} 份，请检查 .seal_failed.json 并清理",
+                    ))
+                elif journal_state not in ("unavailable", "no_summary") and not isinstance(progress, dict):
+                    hold_keys.discard("flywheel_seal_failed")
+                    observed_targets["flywheel_seal_failed"] = fw_target
             upload_failures = flywheel.get("upload_failure_count")
             has_upload_failure = (
                 isinstance(upload_failures, int)
@@ -372,7 +397,6 @@ def evaluate(status, summary, now_ms):
                 observed_targets["flywheel_upload_failed"] = fw_target
                 alerts.append(_alert("flywheel_upload_failed", WARNING, f"采集归档飞轮{detail}"))
             else:
-                journal_state = flywheel.get("journal_state")
                 backoff_state = flywheel.get("backoff_state")
                 backoff_expired = bool(flywheel.get("backoff_expired_by_deadline"))
                 upload_zero = (
