@@ -403,6 +403,17 @@ def _available_bytes(directory: Path) -> int:
             directory = parent
 
 
+CURRENT_FLYWHEEL_SCRIPT = Path("/opt/aleph-tx/current/scripts/flywheel_sync.py")
+
+
+def resolve_live_flywheel_script(flywheel_script: Path, fallback: Path | None = None) -> Path | None:
+    """Resolve shipper path dynamically so long-lived daemons survive old release pruning."""
+    resolved_fallback = CURRENT_FLYWHEEL_SCRIPT if fallback is None else fallback
+    if flywheel_script.is_file():
+        return flywheel_script
+    return resolved_fallback if resolved_fallback.is_file() else None
+
+
 def run_rolling_loop(
     *,
     stream_name: str,
@@ -628,31 +639,40 @@ def run_rolling_loop(
                 if not health_path.exists():
                     write_immutable_json(health_path, health_payload)
                     health_snapshots.append(health_path.name)
-                print(
-                    f"[rolling:{stream_name}] sealed window w{win_idx:02d}"
-                    f" -> {final_path.name}; spawning async Bronze shipper",
-                    flush=True,
-                )
-                ship_cmd = build_idle_command(
-                    [
-                        sys.executable,
-                        str(flywheel_script),
-                        "ship-public",
-                        "--capture-dir",
-                        str(output_dir),
-                        "--remote-dir",
-                        remote_dir,
-                        "--collector-region",
-                        collector_region,
-                        "--split-role",
-                        split_role,
-                        "--evict-below-free-gib",
-                        str(evict_below_free_gib),
-                        "--min-evict-age-secs",
-                        "0",
-                    ]
-                )
-                bg_shippers.append(subprocess.Popen(ship_cmd))
+                bg_shippers[:] = [p for p in bg_shippers if p.poll() is None]
+                live_shipper = resolve_live_flywheel_script(flywheel_script)
+                if live_shipper is not None:
+                    print(
+                        f"[rolling:{stream_name}] sealed window w{win_idx:02d}"
+                        f" -> {final_path.name}; spawning async Bronze shipper",
+                        flush=True,
+                    )
+                    ship_cmd = build_idle_command(
+                        [
+                            sys.executable,
+                            str(live_shipper),
+                            "ship-public",
+                            "--capture-dir",
+                            str(output_dir),
+                            "--remote-dir",
+                            remote_dir,
+                            "--collector-region",
+                            collector_region,
+                            "--split-role",
+                            split_role,
+                            "--evict-below-free-gib",
+                            str(evict_below_free_gib),
+                            "--min-evict-age-secs",
+                            "0",
+                        ]
+                    )
+                    bg_shippers.append(subprocess.Popen(ship_cmd))
+                else:
+                    print(
+                        f"[rolling:{stream_name}] sealed window w{win_idx:02d}"
+                        f" -> {final_path.name}; skipping async shipper (missing {flywheel_script})",
+                        flush=True,
+                    )
 
                 if max_windows > 0 and (len(completed_windows) + len(quarantined_windows)) >= max_windows:
                     break
@@ -731,7 +751,7 @@ def main() -> None:
     parser.add_argument(
         "--flywheel-script",
         type=Path,
-        default=Path(__file__).resolve().parent / "flywheel_sync.py",
+        default=Path(os.path.abspath(__file__)).parent / "flywheel_sync.py",
     )
     parser.add_argument("--window-duration", default="36900s")
     parser.add_argument("--collector-region", choices=VALID_REGIONS, default="tokyo")

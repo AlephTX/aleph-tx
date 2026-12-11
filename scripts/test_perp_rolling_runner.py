@@ -594,6 +594,44 @@ pathlib.Path({str(timing_path)!r}).write_text(json.dumps({{"t_grow": t_grow, "t_
         suppressed_beats = [ts for ts in beats_after_grow if ts >= t_grow + 0.35]
         self.assertEqual(suppressed_beats, [], msg=f"t_grow={t_grow}, beats_after_grow={beats_after_grow}")
 
+    def test_pruned_flywheel_script_falls_back_to_current_symlink_or_skips_cleanly(self) -> None:
+        from unittest import mock
+
+        from perp_rolling_runner import resolve_live_flywheel_script
+
+        old_release_flywheel = self.root / "releases" / "old" / "scripts" / "flywheel_sync.py"
+        current_flywheel = self.root / "current" / "scripts" / "flywheel_sync.py"
+        current_flywheel.parent.mkdir(parents=True)
+        marker = self.root / "shipper_ran.txt"
+        current_flywheel.write_text(
+            f"import pathlib\npathlib.Path({str(marker)!r}).write_text('ok')\n",
+            encoding="utf-8",
+        )
+
+        # When pruned old release disappears, fallback resolves to current live script; if neither exists, returns None.
+        self.assertEqual(resolve_live_flywheel_script(old_release_flywheel, current_flywheel), current_flywheel)
+        self.assertIsNone(resolve_live_flywheel_script(old_release_flywheel, self.root / "missing.py"))
+
+        fake_bin = self.root / "fake_capture.py"
+        self._make_fake_perp_capture(fake_bin, fail_first=False)
+        out_dir = self.root / "bulk"
+        quar_dir = self.root / "quarantine"
+        with mock.patch("perp_rolling_runner.CURRENT_FLYWHEEL_SCRIPT", current_flywheel):
+            summary = run_rolling_loop(
+                stream_name="bulk",
+                output_dir=out_dir,
+                quarantine_dir=quar_dir,
+                perp_capture_bin=fake_bin,
+                flywheel_script=old_release_flywheel,
+                capture_args=["-binance", "BTCUSDT"],
+                window_duration="5s",
+                max_windows=1,
+                chronyc_fn=dict,
+                cpu_stat_fn=dict,
+            )
+        self.assertEqual(len(summary["completed_windows"]), 1)
+        self.assertEqual(marker.read_text(encoding="utf-8"), "ok")
+
 
 if __name__ == "__main__":
     unittest.main()
