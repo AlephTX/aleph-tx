@@ -61,15 +61,9 @@ async fn reconciled_primary_trades_reach_the_session_file_once_per_fill() {
             .unwrap()
             .is_none()
     );
-    // Conflicting fee evidence suppresses export without changing the trading verdict.
+    // Conflicting duplicates cannot prove a terminal fill or produce telemetry.
     fills[2].fee = Decimal::from(20);
-    assert_eq!(
-        verify(&sink, &fills, Decimal::ONE, "USD")
-            .unwrap()
-            .unwrap()
-            .filled_qty,
-        Decimal::ONE
-    );
+    assert!(verify(&sink, &fills, Decimal::ONE, "USD").is_err());
     fills[2].fee = Decimal::new(-1, 2);
     assert_eq!(
         verify(&sink, &fills, Decimal::ONE, "USD")
@@ -158,7 +152,7 @@ async fn verified_lighter_hedge_fills_dedup_and_derive_ppm_fee_estimates() {
                 "market_id": 37,
                 "size": size,
                 "price": price,
-                "ask_id": 100 + id,
+                "ask_id": 100,
                 "bid_id": 200 + id,
                 "ask_account_id": 8,
                 "bid_account_id": 99,
@@ -192,7 +186,7 @@ async fn verified_lighter_hedge_fills_dedup_and_derive_ppm_fee_estimates() {
             lt_fill(10, "0.4", "51", Some(200), 901),
             lt_fill(11, "0.6", "50", None, 901),
         ];
-        sink.verified_lighter_fills("tx-bad", "h-901", 901, false, Decimal::ONE, "USD", &bad);
+        sink.verified_lighter_fills("h-901", 901, false, Decimal::ONE, "USD", &bad);
 
         // Foreign market/order and exact duplicate trade_id are handled cleanly.
         let mut self_trade = lt_fill(98, "1", "50", Some(200), 901);
@@ -204,7 +198,7 @@ async fn verified_lighter_hedge_fills_dedup_and_derive_ppm_fee_estimates() {
             lt_fill(12, "5.0", "50", Some(200), 999),
             self_trade,
         ];
-        sink.verified_lighter_fills("tx-ok", "h-902", 901, false, Decimal::ONE, "USD", &fills);
+        sink.verified_lighter_fills("h-902", 901, false, Decimal::ONE, "USD", &fills);
         sink.stopped().await;
 
         let path = std::fs::read_dir(&dir)
@@ -226,7 +220,8 @@ async fn verified_lighter_hedge_fills_dedup_and_derive_ppm_fee_estimates() {
         assert_eq!(rows[1]["evidence_source"], "lighter_ws_fills");
         assert_eq!(rows[1]["account_id"], "8");
         assert_eq!(rows[1]["market_id"], "37");
-        assert_eq!(rows[1]["order_id"], "tx-ok");
+        assert_eq!(rows[1]["order_id"], "100");
+        assert_eq!(rows[1]["order_id_source"], "venue_order_index");
         assert_eq!(rows[1]["trade_id"], "10");
         assert_eq!(rows[1]["side"], "sell");
         assert_eq!(rows[1]["fee_amount"], "0.004");

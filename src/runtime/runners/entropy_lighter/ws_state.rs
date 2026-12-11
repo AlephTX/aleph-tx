@@ -23,7 +23,7 @@ use anyhow::Result;
 use parking_lot::Mutex as SyncMutex;
 use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
@@ -74,6 +74,9 @@ impl<K: Eq + std::hash::Hash + Clone, V> BoundedCache<K, Vec<V>> {
     }
 }
 
+#[path = "hl_fill_cache.rs"]
+mod hl_fill_cache;
+
 #[derive(Default)]
 struct HlWsCache {
     ready: bool,
@@ -81,8 +84,10 @@ struct HlWsCache {
     stream_lost_count: u64,
     orders_by_cloid: BoundedCache<String, LocatedOrder>,
     orders_by_oid: BoundedCache<u64, LocatedOrder>,
-    seen_tids: HashSet<u64>,
-    seen_tid_order: VecDeque<u64>,
+    // Vector index of the first order-scoped observation.
+    seen_tids: HashMap<(u64, u64), usize>,
+    disputed_orders: BoundedCache<u64, ()>,
+    seen_tid_order: VecDeque<(u64, u64)>,
     fills_by_cloid: BoundedCache<String, Vec<UserFill>>,
     fills_by_oid: BoundedCache<u64, Vec<UserFill>>,
 }
@@ -180,26 +185,14 @@ impl SharedHlPrivateWs {
                             g.orders_by_oid.insert(MAX_HL_CACHED_ORDERS, oid_key, loc);
                         }
                     }
+                    HyperliquidPrivateWsEvent::FillConflicts { order_ids } => {
+                        g.invalidate_fill_orders(&order_ids)
+                    }
                     HyperliquidPrivateWsEvent::UserFills { fills, .. } => {
                         for f in fills {
-                            if !f.coin.eq_ignore_ascii_case(&coin) || !g.seen_tids.insert(f.tid) {
-                                continue;
+                            if f.coin.eq_ignore_ascii_case(&coin) {
+                                g.cache_fill(f);
                             }
-                            if g.seen_tid_order.len() == MAX_HL_SEEN_TIDS
-                                && let Some(old) = g.seen_tid_order.pop_front()
-                            {
-                                g.seen_tids.remove(&old);
-                            }
-                            g.seen_tid_order.push_back(f.tid);
-                            if let Some(ref cloid) = f.cloid {
-                                g.fills_by_cloid.push(
-                                    MAX_HL_CACHED_ORDERS,
-                                    cloid.clone(),
-                                    f.clone(),
-                                );
-                            }
-                            let f_oid = f.oid;
-                            g.fills_by_oid.push(MAX_HL_CACHED_ORDERS, f_oid, f);
                         }
                     }
                 }
@@ -238,6 +231,9 @@ impl SharedHlPrivateWs {
     /// observed on the HL private `userFills` WS cache for `cloid` or `oid`.
     pub(crate) fn latest_fill_time_ms(&self, cloid: &str, oid: Option<u64>) -> Option<u64> {
         let g = self.cache.lock();
+        if oid.is_some_and(|id| g.disputed_orders.map.contains_key(&id)) {
+            return None;
+        }
         let by_cloid = g
             .fills_by_cloid
             .map
@@ -255,21 +251,23 @@ impl SharedHlPrivateWs {
 
     pub(crate) fn fills_for(&self, cloid: &str, oid: u64) -> Vec<UserFill> {
         let g = self.cache.lock();
-        let mut seen_tids = std::collections::HashSet::new();
-        let mut out = Vec::new();
-        for fill in g
-            .fills_by_cloid
-            .map
-            .get(cloid)
+        if g.disputed_orders.map.contains_key(&oid) {
+            return Vec::new();
+        }
+        let by_oid = g.fills_by_oid.map.get(&oid);
+        by_oid
             .into_iter()
             .flatten()
-            .chain(g.fills_by_oid.map.get(&oid).into_iter().flatten())
-        {
-            if seen_tids.insert(fill.tid) {
-                out.push(fill.clone());
-            }
-        }
-        out
+            .chain(
+                g.fills_by_cloid
+                    .map
+                    .get(cloid)
+                    .into_iter()
+                    .flatten()
+                    .filter(|fill| by_oid.is_none() || fill.oid != oid),
+            )
+            .cloned()
+            .collect()
     }
 
     #[cfg(test)]

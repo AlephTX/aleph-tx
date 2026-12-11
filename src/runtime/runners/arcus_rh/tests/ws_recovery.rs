@@ -1,6 +1,6 @@
 use super::super::classify_rate_limit_error;
 use super::super::fills::{
-    CancelBudgetRef, FillsCursorState, WsEventCtx, apply_arcus_fill, handle_cancel_rpc_outcome,
+    CancelBudgetRef, FillsCursorState, WsEventCtx, apply_arcus_fills, handle_cancel_rpc_outcome,
 };
 use super::super::live::run_canary_live_with_api;
 use super::super::live_ops::CanaryLoopOptions;
@@ -168,7 +168,7 @@ async fn ws_private_fills_skip_steady_state_rest_and_stream_lost_falls_back_to_r
                         "price": "99.99",
                         "fee": "0",
                         "role": "MAKER",
-                        "createdAt": 1_800_000_000_100_000_u64,
+                        "createdAt": now_ns / 1_000,
                         "sequenceNumber": 102
                     }]
                 })
@@ -197,7 +197,7 @@ async fn ws_private_fills_skip_steady_state_rest_and_stream_lost_falls_back_to_r
                         "price": "100.01",
                         "fee": "0",
                         "role": "MAKER",
-                        "createdAt": 1_800_000_000_200_000_u64,
+                        "createdAt": now_ns / 1_000 + 1,
                         "sequenceNumber": 103
                     }]
                 })
@@ -261,10 +261,11 @@ async fn ws_private_fills_skip_steady_state_rest_and_stream_lost_falls_back_to_r
         "WS Maker fills must dispatch RH IOC hedges without needing REST /v1/fills: {:?}",
         st.seen_paths
     );
+    let expected_backfill = format!("GET /v1/fills?from={}", now_ns / 1_000 + 1 - 1_000_000);
     assert!(
         st.seen_paths
             .iter()
-            .any(|p| p.starts_with("GET /v1/fills?from=1799999999200000")),
+            .any(|p| p.starts_with(&expected_backfill)),
         "expected StreamLost fallback to resume REST /v1/fills at WS watermark, paths={:?}",
         st.seen_paths
     );
@@ -359,7 +360,7 @@ fn rate_limited_variant_and_transmission_failed_classified_safely() {
 }
 
 #[tokio::test]
-async fn apply_arcus_fill_and_ws_terminal_refuse_cross_order_identity_conflict() {
+async fn apply_arcus_fills_and_ws_terminal_refuse_cross_order_identity_conflict() {
     let clock = SystemClock;
     let dir = test_dir("oms_p1_conflict");
     let jpath = dir.join("j.ndjson");
@@ -454,23 +455,24 @@ async fn apply_arcus_fill_and_ws_terminal_refuse_cross_order_identity_conflict()
     assert!((worst_short_before + qty_b).abs() < 1e-9);
 
     let mut cursor = FillsCursorState::default();
-    apply_arcus_fill(
+    apply_arcus_fills(
         1,
-        &ArcusFillSnap {
+        [ArcusFillSnap {
             trade_id: "tr-conflict-1".to_owned(),
             order_id: "ord-A".to_owned(),
             client_id: Some(cid_b.clone()),
             market_id: 1,
             side: OrderSide::Buy,
-            qty: qty_a,
-            price: px_a,
-            fee_usd: Some(0.0),
+            role: "MAKER".into(),
+            qty: Decimal::try_from(qty_a).unwrap(),
+            price: Decimal::try_from(px_a).unwrap(),
+            fee_usd: Some(Decimal::ZERO),
             created_at_us: 1_700_000_000_000_000,
-        },
+        }],
         &mut engine,
         &mut oms,
         &mut journal,
-        &mut cursor.seen_trade_ids,
+        &mut cursor,
         &clock,
     )
     .unwrap();
@@ -516,23 +518,24 @@ async fn apply_arcus_fill_and_ws_terminal_refuse_cross_order_identity_conflict()
     let jraw2 = fs::read_to_string(&jpath).unwrap();
     assert!(!jraw2.contains("intent_terminal"));
 
-    apply_arcus_fill(
+    apply_arcus_fills(
         1,
-        &ArcusFillSnap {
+        [ArcusFillSnap {
             trade_id: "tr-clean-a".to_owned(),
             order_id: "ord-A".to_owned(),
             client_id: Some(cid_a),
             market_id: 1,
             side: OrderSide::Buy,
-            qty: qty_a,
-            price: px_a,
-            fee_usd: Some(0.0),
+            role: "MAKER".into(),
+            qty: Decimal::try_from(qty_a).unwrap(),
+            price: Decimal::try_from(px_a).unwrap(),
+            fee_usd: Some(Decimal::ZERO),
             created_at_us: 1_700_000_000_001_000,
-        },
+        }],
         &mut engine,
         &mut oms,
         &mut journal,
-        &mut cursor.seen_trade_ids,
+        &mut cursor,
         &clock,
     )
     .unwrap();

@@ -3,8 +3,7 @@ use super::venues::{
 };
 use crate::daily_loss::DailyLossGuard;
 use crate::exchanges::arcus::{
-    Account as ArcusAccount, ArcusTrading, CancelLease, CancelLeasePolicy, HistoryWindow,
-    Order as ArcusOrder,
+    Account as ArcusAccount, ArcusTrading, CancelLease, CancelLeasePolicy, Order as ArcusOrder,
 };
 use crate::exchanges::lighter::trading::LighterTrading;
 use crate::order_budget::looks_like_rate_limit_error;
@@ -222,16 +221,12 @@ impl ArcusLeaseRecoveryOps for LiveArcusLeaseRecoveryOps<'_> {
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<ArcusOrder>>> + Send + '_>> {
         Box::pin(async move {
-            let win = HistoryWindow {
-                limit: Some(500),
-                ..HistoryWindow::default()
-            };
             self.handles
                 .arc_info
-                .open_orders_scoped(
+                .complete_market_open_orders(
                     &self.handles.arc_account,
-                    &win,
-                    Some(self.handles.arc_market.market_id),
+                    self.handles.arc_market.market_id,
+                    500,
                 )
                 .await
         })
@@ -340,7 +335,7 @@ pub(crate) async fn recover_arcus_cancel_lease_with_ops(
             }
             Err(err) if attempt + 1 >= LEASE_OPEN_ORDERS_VERIFY_POLLS => {
                 return LeaseRecoveryOutcome::RetryableError(
-                    err.context("Arcus open_orders_scoped failed during CancelLease recovery"),
+                    err.context("Arcus open orders incomplete during CancelLease recovery"),
                 );
             }
             Err(_) => {}

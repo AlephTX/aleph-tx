@@ -11,7 +11,7 @@ use super::{
 use crate::exchanges::arcus::{
     self, Account as ArcusAccount, ArcusInfo, ArcusTrading, CancelLease, HistoryWindow,
     LimitOrder as ArcusLimitOrder, Market as ArcusMarket, Network as ArcusNetwork,
-    Side as ArcusSide, TimeInForce as ArcusTif, private_ws::ArcusPrivateWsConfig,
+    TimeInForce as ArcusTif, private_ws::ArcusPrivateWsConfig,
 };
 use crate::exchanges::lighter::trading::LighterTrading;
 use crate::runtime::app_harness::clock_to_monotonic_instant;
@@ -242,20 +242,21 @@ impl CanaryVenueApi for LiveVenueApi {
     }
 
     async fn arcus_open_orders(&self) -> Result<Vec<ArcusOrderSnap>> {
-        let window = HistoryWindow {
-            limit: Some(ARCUS_LIST_PAGE_LIMIT),
-            ..HistoryWindow::default()
-        };
         let orders = self
             .arc_info
-            .open_orders_scoped(&self.arc_account, &window, Some(self.arc_market.market_id))
+            .complete_market_open_orders(
+                &self.arc_account,
+                self.arc_market.market_id,
+                ARCUS_LIST_PAGE_LIMIT,
+            )
             .await?;
         Ok(orders.into_iter().map(ArcusOrderSnap::from_arcus).collect())
     }
 
     async fn arcus_order(&self, order_id: &str) -> Result<Option<ArcusOrderSnap>> {
         let ord = self.arc_info.order(&self.arc_account, order_id).await?;
-        Ok(ord.map(ArcusOrderSnap::from_arcus))
+        ord.map(|row| ArcusOrderSnap::from_lookup(row, self.arc_market.market_id, order_id))
+            .transpose()
     }
 
     async fn arcus_order_history(&self, from_us: u64) -> Result<Vec<ArcusOrderSnap>> {
@@ -273,7 +274,10 @@ impl CanaryVenueApi for LiveVenueApi {
                 &[],
             )
             .await?;
-        Ok(orders.into_iter().map(ArcusOrderSnap::from_arcus).collect())
+        orders
+            .into_iter()
+            .map(|row| ArcusOrderSnap::from_market(row, self.arc_market.market_id))
+            .collect()
     }
 
     async fn arcus_fills(&self, window: &HistoryWindow) -> Result<Vec<ArcusFillSnap>> {
@@ -281,23 +285,7 @@ impl CanaryVenueApi for LiveVenueApi {
             .arc_info
             .fills_scoped(&self.arc_account, window, Some(self.arc_market.market_id))
             .await?;
-        Ok(fills
-            .into_iter()
-            .map(|f| ArcusFillSnap {
-                trade_id: f.trade_id,
-                order_id: f.order_id,
-                client_id: f.client_id,
-                market_id: f.market_id,
-                side: match f.side {
-                    ArcusSide::Buy => OrderSide::Buy,
-                    ArcusSide::Sell => OrderSide::Sell,
-                },
-                qty: f.size.to_f64().unwrap_or(f64::NAN),
-                price: f.price.to_f64().unwrap_or(f64::NAN),
-                fee_usd: f.fee.to_f64(),
-                created_at_us: f.created_at,
-            })
-            .collect())
+        Ok(fills.into_iter().map(ArcusFillSnap::from).collect())
     }
 
     async fn arcus_positions(&self) -> Result<f64> {

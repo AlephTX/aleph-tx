@@ -41,7 +41,7 @@ use k256::elliptic_curve::zeroize::Zeroizing;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -54,6 +54,10 @@ use tokio::{
     time::{Instant, MissedTickBehavior},
 };
 use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
+
+#[path = "private_ws_fill_evidence.rs"]
+mod fill_evidence;
+pub(super) use fill_evidence::FillConflict;
 
 const MAX_SEEN_TRADE_IDS: usize = 8_192;
 /// Upper bound on connection age. The effective age is further capped by the auth
@@ -581,12 +585,12 @@ pub struct LighterRestFallbackHint {
     /// [`Self::trades_backfill_from_transaction_time`].
     pub requires_trades_backfill: bool,
     pub use_http_send_tx: bool,
-    /// Lowest per-market fill watermark seen on this stream. Fills strictly after it on
+    /// Lowest per-market backfill cursor on this stream. Fills strictly after it on
     /// any tracked market may be missing. `None` means no fill was observed, so the
     /// caller must backfill from its own durable fill watermark. A market absent from
     /// [`Self::fill_watermarks`] is also covered only by the caller's own watermark.
     pub trades_backfill_from_transaction_time: Option<u64>,
-    /// Highest fill `transaction_time` seen per `market_id`.
+    /// Per-market backfill cursors, lowered to precede any retained disputed execution.
     pub fill_watermarks: BTreeMap<i64, u64>,
     /// Position watermark per `market_id`, from position-carrying frames only.
     pub position_watermarks: BTreeMap<i64, u64>,
@@ -625,7 +629,7 @@ pub enum LighterPrivateWsEvent {
     },
     /// `is_snapshot: true` marks fills from a `subscribed/*` snapshot (trade history).
     /// Dedup is in memory only, so after a process restart a snapshot repeats fills the
-    /// consumer may already hold: dedup by `trade_id` against the durable journal.
+    /// consumer may already hold: dedup by (account, market, trade ID) in the durable journal.
     Fills {
         domain: LighterDomain,
         channel: String,
@@ -633,6 +637,20 @@ pub enum LighterPrivateWsEvent {
         fills: Vec<LighterWsFill>,
         high_water_block_height: Option<i64>,
         transaction_time: Option<u64>,
+    },
+    /// Additional evidence or a later market cursor for previously published trades.
+    /// This event must never trigger an execution or hedge.
+    FillEvidenceUpdated {
+        domain: LighterDomain,
+        account_index: i64,
+        fills: Vec<LighterWsFill>,
+        market_watermarks: BTreeMap<i64, u64>,
+    },
+    /// Quarantine these (market, trade ID) pairs before the stream enters REST fallback.
+    FillEvidenceDisputed {
+        domain: LighterDomain,
+        account_index: i64,
+        backfill_cursors: BTreeMap<(i64, i64), u64>,
     },
     Positions {
         domain: LighterDomain,
@@ -665,8 +683,7 @@ pub struct LighterWatermarkTracker {
     position_tx_times: HashMap<(i64, i64), u64>,
     all_markets_position_tx_times: HashMap<i64, u64>,
     fill_tx_times: HashMap<(i64, i64), u64>,
-    seen_trade_ids: HashSet<i64>,
-    seen_trade_order: VecDeque<i64>,
+    fill_cache: fill_evidence::FillCache,
 }
 
 fn advance_watermark(slot: &mut u64, t: u64) {
@@ -796,73 +813,33 @@ impl LighterWatermarkTracker {
         Ok(())
     }
 
-    /// Filter out already-seen `trade_id`s (recording snapshot and live IDs without
-    /// double-emitting) and advance the per-market fill watermark from each trade's
-    /// `transaction_time`, or `frame_tx_time` when the trade omits it.
-    ///
-    /// Fails closed, before changing any state, when a trade has `trade_id <= 0`: such a
-    /// fill cannot be deduplicated or journaled, and dropping it would hide an execution.
-    ///
-    /// Deduplication is in memory and bounded ([`MAX_SEEN_TRADE_IDS`]); a restarted process
-    /// sees the subscription snapshot's trade history again. Consumers must dedup by
-    /// `trade_id` against their durable journal.
+    /// Return new executions only. Duplicate deliveries may enrich cached evidence.
+    /// The bounded identity is (account, market, trade ID); durable consumers must
+    /// keep their own journal across restarts and cache eviction.
     pub fn observe_fills(
         &mut self,
-        account_index: i64,
+        account: i64,
         fills: Vec<LighterWsFill>,
-        frame_tx_time: Option<u64>,
+        frame_time: Option<u64>,
     ) -> Result<Vec<LighterWsFill>> {
-        if let Some(bad) = fills.iter().find(|f| f.trade_id <= 0) {
-            bail!(
-                "Lighter fill with invalid trade_id {} on market {}; cannot dedup or journal it",
-                bad.trade_id,
-                bad.market_id
-            );
-        }
-        let mut accepted = Vec::with_capacity(fills.len());
-        for fill in fills {
-            if let Some(bh) = fill.block_height {
-                self.high_water_block_height =
-                    Some(self.high_water_block_height.map_or(bh, |h| h.max(bh)));
-            }
-            if let Some(t) = fill.transaction_time.or(frame_tx_time).filter(|&t| t > 0) {
-                advance_watermark(
-                    self.fill_tx_times
-                        .entry((account_index, fill.market_id))
-                        .or_default(),
-                    t,
-                );
-            }
-            if !self.record_trade_id(fill.trade_id) {
-                continue;
-            }
-            accepted.push(fill);
-        }
-        Ok(accepted)
+        let batch = self.plan_fills(account, fills, frame_time)?;
+        self.accept_fills(account, &batch);
+        Ok(batch.new)
     }
 
-    fn record_trade_id(&mut self, trade_id: i64) -> bool {
-        if self.seen_trade_ids.contains(&trade_id) {
-            return false;
-        }
-        if self.seen_trade_order.len() >= MAX_SEEN_TRADE_IDS
-            && let Some(evicted) = self.seen_trade_order.pop_front()
-        {
-            self.seen_trade_ids.remove(&evicted);
-        }
-        self.seen_trade_ids.insert(trade_id);
-        self.seen_trade_order.push_back(trade_id);
-        true
-    }
-
-    fn fallback_hint(&self, domain: LighterDomain, account_index: i64) -> LighterRestFallbackHint {
+    pub(super) fn fallback_hint(
+        &self,
+        domain: LighterDomain,
+        account_index: i64,
+    ) -> LighterRestFallbackHint {
         let per_market = |map: &HashMap<(i64, i64), u64>| -> BTreeMap<i64, u64> {
             map.iter()
                 .filter(|((acct, _), _)| *acct == account_index)
                 .map(|((_, market), t)| (*market, *t))
                 .collect()
         };
-        let fill_watermarks = per_market(&self.fill_tx_times);
+        let mut fill_watermarks = per_market(&self.fill_tx_times);
+        self.cap_backfill_cursors(account_index, &mut fill_watermarks);
         LighterRestFallbackHint {
             domain,
             account_index,
@@ -1566,11 +1543,46 @@ async fn handle_private_frame(
         .get("transaction_time")
         .and_then(|v| v.as_u64())
         .filter(|&t| t > 0);
+    let account = cfg.account_index;
+    let fills = if matches!(kind, ChannelKind::Market | ChannelKind::AllTrades) {
+        let raw = parse_trades_field(val.get("trades"))?;
+        ensure_fills_account(&raw, account)?;
+        if let Some(market) = account_market_id(&normalized_channel) {
+            ensure!(
+                raw.iter().all(|f| f.market_id == market),
+                "Lighter fill market mismatch on {normalized_channel}"
+            );
+        }
+        let frame_time = tx_time.or_else(|| {
+            raw.iter()
+                .filter_map(|f| f.transaction_time.filter(|&t| t > 0))
+                .max()
+        });
+        match tracker.plan_fills(account, raw, tx_time) {
+            Ok(batch) => Some((batch, frame_time)),
+            Err(err) => {
+                if let Some(FillConflict(cursors)) = err.downcast_ref::<FillConflict>()
+                    && !emit(
+                        event_tx,
+                        LighterPrivateWsEvent::FillEvidenceDisputed {
+                            domain: cfg.domain,
+                            account_index: account,
+                            backfill_cursors: cursors.clone(),
+                        },
+                    )
+                    .await
+                {
+                    return Ok(FrameControl::ReceiverClosed);
+                }
+                return Ok(FrameControl::StreamLost(err.to_string()));
+            }
+        }
+    } else {
+        None
+    };
     if let Err(err) = tracker.observe_transaction_time(&normalized_channel, tx_time, is_snapshot) {
         return Ok(FrameControl::StreamLost(err.to_string()));
     }
-
-    let account = cfg.account_index;
     let mut events = Vec::with_capacity(3);
     match kind {
         ChannelKind::AllOrders | ChannelKind::Market => {
@@ -1599,32 +1611,7 @@ async fn handle_private_frame(
         ChannelKind::AllPositions | ChannelKind::AllTrades => {}
     }
 
-    if matches!(kind, ChannelKind::Market | ChannelKind::AllTrades) {
-        let raw_fills = parse_trades_field(val.get("trades"))?;
-        ensure_fills_account(&raw_fills, account)?;
-        let fills_time = tx_time.or_else(|| {
-            raw_fills
-                .iter()
-                .filter_map(|f| f.transaction_time.filter(|&t| t > 0))
-                .max()
-        });
-        let fills = match tracker.observe_fills(account, raw_fills, tx_time) {
-            Ok(fills) => fills,
-            Err(err) => return Ok(FrameControl::StreamLost(err.to_string())),
-        };
-        if !fills.is_empty() {
-            metrics.fills_events.fetch_add(1, Ordering::Relaxed);
-            events.push(LighterPrivateWsEvent::Fills {
-                domain: cfg.domain,
-                channel: normalized_channel.clone(),
-                is_snapshot,
-                fills,
-                high_water_block_height: tracker.high_water_block_height(),
-                transaction_time: fills_time,
-            });
-        }
-    }
-
+    let before_positions = events.len();
     match kind {
         ChannelKind::Market => {
             // Lighter sometimes sends `"position": null` between real updates; ignore null
@@ -1696,6 +1683,44 @@ async fn handle_private_frame(
         ChannelKind::AllOrders | ChannelKind::AllTrades => {}
     }
 
+    if let Some((batch, frame_time)) = fills {
+        // New fill events carry the frame clock for compatibility. Separate cursors
+        // cover markets whose newer clock was supplied by a duplicate or the envelope.
+        let mut cursors = batch.watermarks.clone();
+        cursors.retain(|market, time| {
+            tracker.fill_transaction_time(account, *market).unwrap_or(0) < *time
+        });
+        for fill in &batch.new {
+            if let Some(time) = fill.transaction_time
+                && cursors.get(&fill.market_id) == Some(&time)
+            {
+                cursors.remove(&fill.market_id);
+            }
+        }
+        tracker.accept_fills(account, &batch);
+        if !batch.new.is_empty() {
+            metrics.fills_events.fetch_add(1, Ordering::Relaxed);
+            events.insert(
+                before_positions,
+                LighterPrivateWsEvent::Fills {
+                    domain: cfg.domain,
+                    channel: normalized_channel,
+                    is_snapshot,
+                    fills: batch.new,
+                    high_water_block_height: tracker.high_water_block_height(),
+                    transaction_time: frame_time,
+                },
+            );
+        }
+        if !batch.enriched.is_empty() || !cursors.is_empty() {
+            events.push(LighterPrivateWsEvent::FillEvidenceUpdated {
+                domain: cfg.domain,
+                account_index: account,
+                fills: batch.enriched,
+                market_watermarks: cursors,
+            });
+        }
+    }
     for event in events {
         if !emit(event_tx, event).await {
             return Ok(FrameControl::ReceiverClosed);
@@ -2072,7 +2097,11 @@ mod tests {
                         assert_eq!(transaction_time, Some(1000));
                         saw_orders = true;
                     }
-                    LighterPrivateWsEvent::Orders { .. } => {}
+                    LighterPrivateWsEvent::FillEvidenceDisputed { .. } => {
+                        panic!("unexpected fill dispute")
+                    }
+                    LighterPrivateWsEvent::FillEvidenceUpdated { .. }
+                    | LighterPrivateWsEvent::Orders { .. } => {}
                     LighterPrivateWsEvent::Fills {
                         is_snapshot: true, ..
                     } => {}
@@ -2764,10 +2793,7 @@ mod tests {
         // Nothing from the refused frames was emitted or recorded.
         assert!(rx.try_recv().is_err());
         assert_eq!(tracker.fill_transaction_time(42, 10), None);
-        assert!(
-            tracker.record_trade_id(7),
-            "good fill in a refused frame is not consumed"
-        );
+        assert_eq!(tracker.verified_fills(42, 10).count(), 0);
     }
 
     /// Server that answers subscriptions as listed in `acks` (by channel kind), sends a live
@@ -2864,3 +2890,7 @@ mod tests {
 #[cfg(test)]
 #[path = "private_ws_tests.rs"]
 mod extra_tests;
+
+#[cfg(test)]
+#[path = "private_ws_fill_evidence_tests.rs"]
+mod fill_evidence_tests;

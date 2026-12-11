@@ -734,6 +734,9 @@ pub async fn run_canary_live(
             }
 
             if let Some(sink) = telemetry.as_ref() {
+                super::hl_fill_telemetry::flush_one_lighter_fill(
+                    sink, exec_ctx.handles.ws.lighter_ws.as_ref(), clock.now_unix_ms(), false,
+                );
                 super::hl_fill_telemetry::flush_pending_hl_fills(
                     sink, exec_ctx.handles, clock.now_unix_ms(), &mut hl_fill_poller,
                 )
@@ -767,6 +770,12 @@ pub async fn run_canary_live(
         exec_ctx.gateway.latency_histogram(),
     );
     if let Some(ref sink) = telemetry {
+        super::hl_fill_telemetry::drain_pending_lighter_fills(
+            sink,
+            exec_ctx.handles.ws.lighter_ws.as_ref(),
+            clock.now_unix_ms(),
+        )
+        .await;
         super::hl_fill_telemetry::drain_pending_hl_fills_on_shutdown(
             sink,
             exec_ctx.handles,

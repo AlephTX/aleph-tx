@@ -1,5 +1,5 @@
 use super::super::MAX_UNAPPLIED_TERMINAL_FILL_ROUNDS;
-use super::super::fills::{FillsCursorState, FillsSyncCtx, apply_arcus_fill};
+use super::super::fills::{FillsCursorState, FillsSyncCtx, apply_arcus_fills};
 use super::super::reconcile::{reconcile_pending_maker_orders, reconcile_round_weight};
 use super::super::venues::ArcusFillSnap;
 use super::fake_api::HttpFakeVenueApi;
@@ -14,6 +14,7 @@ use crate::strategy::arcus_rh_turnover::{
     MakerOrderState, MakerPlaceSubmit, OrderSide,
 };
 use aleph_domain::SystemClock;
+use rust_decimal::Decimal;
 use serde_json::json;
 use std::fs;
 
@@ -405,18 +406,19 @@ async fn pending_create_order_id_backfilled_from_open_orders_and_partial_fill_jo
             client_id: Some(cid2.to_owned()),
             market_id: 1,
             side: OrderSide::Buy,
-            qty: q,
-            price: 100.0,
+            role: "MAKER".into(),
+            qty: Decimal::try_from(q).unwrap(),
+            price: Decimal::from(100),
             fee_usd: None,
             created_at_us: 1_700_000_000_100_000 + idx * 1_000,
         };
-        apply_arcus_fill(
+        apply_arcus_fills(
             1,
-            &f,
+            [f.clone()],
             &mut engine,
             &mut oms,
             &mut journal,
-            &mut cursor.seen_trade_ids,
+            &mut cursor,
             &clock,
         )
         .unwrap();

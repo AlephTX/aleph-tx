@@ -4,31 +4,6 @@ use super::trading::{OrderDetail, recovery::HistoricalOrder};
 use crate::transport::{RejectEffect, ws_exec::PostOutcome};
 use rust_decimal::Decimal;
 
-pub(super) struct SeenFill {
-    pub(super) trade_id: i64,
-    pub(super) coi: Option<i64>,
-    pub(super) order_timestamp: Option<(i64, u64)>,
-    pub(super) fill: LighterWsFill,
-}
-
-impl SeenFill {
-    pub(super) fn for_account(fill: LighterWsFill, account: i64) -> Self {
-        let coi = fill.order_is_ask_for_account(account).and_then(|ask| {
-            if ask {
-                fill.ask_client_id
-            } else {
-                fill.bid_client_id
-            }
-        });
-        Self {
-            trade_id: fill.trade_id,
-            coi,
-            order_timestamp: coi.zip(fill.transaction_time.filter(|&time| time > 0)),
-            fill,
-        }
-    }
-}
-
 /// Per-API-key-lane monotonic nonce state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaneNonceState {

@@ -5,7 +5,7 @@ use super::{
     arcus_network, build_http_client, lighter_hedge_base_url, read_env_map, rh_size_step,
     validate_lot_size_steps,
 };
-use crate::exchanges::arcus::{Account as ArcusAccount, ArcusInfo, HistoryWindow};
+use crate::exchanges::arcus::{Account as ArcusAccount, ArcusInfo};
 use crate::exchanges::lighter::trading::{LighterCredentials, LighterTrading};
 use crate::execution::ExecutionJournal;
 use crate::runtime::app_harness::PreflightReport;
@@ -303,43 +303,38 @@ pub async fn run_canary_preflight(config_path: &Path, env_path: &Path) -> Result
     let arc_info = ArcusInfo::new(arc_net)?;
     let http = build_http_client()?;
 
-    let arc_win = HistoryWindow::default();
-    let (arc_markets, rh_market, arc_summary, arc_open, arc_positions, arc_stats_res, rh_acct_resp) =
-        tokio::try_join!(
-            arc_info.markets(),
-            super::lighter_ws::resolve_rh_market_detail(&http, rh_url, &cfg, None, 0),
-            arc_info.account(&arc_account),
-            arc_info.open_orders(&arc_account, &arc_win),
-            arc_info.positions(&arc_account),
-            async {
-                let url = format!("{}/v1/account/stats", arc_net.base_url());
-                let resp = http
-                    .get(url)
-                    .query(&[
-                        ("address", arc_addr.to_ascii_lowercase()),
-                        ("include", "feeTier".into()),
-                    ])
-                    .send()
-                    .await;
-                Ok::<_, anyhow::Error>(match resp {
-                    Ok(r) if r.status().is_success() => {
-                        r.json::<ArcusAccountStatsResp>().await.ok()
-                    }
-                    _ => None,
-                })
-            },
-            async {
-                let url = format!("{rh_url}/api/v1/account?by=index&value={rh_account_idx}");
-                crate::exchanges::lighter::rest_guard::get_json_waf_aware::<RhAccountsResp>(
-                    &http,
-                    &url,
-                    &[],
-                    None,
-                    0,
-                )
-                .await
-            }
-        )?;
+    let (arc_markets, rh_market, arc_summary, arc_positions, arc_stats_res, rh_acct_resp) = tokio::try_join!(
+        arc_info.markets(),
+        super::lighter_ws::resolve_rh_market_detail(&http, rh_url, &cfg, None, 0),
+        arc_info.account(&arc_account),
+        arc_info.positions(&arc_account),
+        async {
+            let url = format!("{}/v1/account/stats", arc_net.base_url());
+            let resp = http
+                .get(url)
+                .query(&[
+                    ("address", arc_addr.to_ascii_lowercase()),
+                    ("include", "feeTier".into()),
+                ])
+                .send()
+                .await;
+            Ok::<_, anyhow::Error>(match resp {
+                Ok(r) if r.status().is_success() => r.json::<ArcusAccountStatsResp>().await.ok(),
+                _ => None,
+            })
+        },
+        async {
+            let url = format!("{rh_url}/api/v1/account?by=index&value={rh_account_idx}");
+            crate::exchanges::lighter::rest_guard::get_json_waf_aware::<RhAccountsResp>(
+                &http,
+                &url,
+                &[],
+                None,
+                0,
+            )
+            .await
+        }
+    )?;
 
     let arc_market = arc_markets
         .iter()
@@ -360,6 +355,13 @@ pub async fn run_canary_preflight(config_path: &Path, env_path: &Path) -> Result
         rh_size_step(rh_market.size_decimals)?,
     )?;
     report.push("lot_steps", true, "aligned");
+    let arc_open = arc_info
+        .complete_market_open_orders(
+            &arc_account,
+            arc_market.market_id,
+            super::ARCUS_LIST_PAGE_LIMIT,
+        )
+        .await?;
     let arc_pos = arc_positions
         .get(&arc_market.market_id)
         .map(|p| p.size)

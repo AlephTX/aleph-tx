@@ -40,7 +40,7 @@ use aleph_domain::{Clock, SystemClock, VenueId};
 use aleph_exec::ExposureReservationLedger;
 use anyhow::{Context, Result, bail, ensure};
 use futures::FutureExt;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
@@ -182,9 +182,8 @@ pub(crate) async fn init_live_runtime<C: Clock + 'static>(
         oms: ArcusMakerOms::new(),
         daily_loss,
         cursor: FillsCursorState {
-            seen_trade_ids: HashSet::new(),
             last_fill_ts_us,
-            last_fills_poll_ms: 0,
+            ..Default::default()
         },
         ws_state: PrivateWsRecoveryState::new(last_fill_ts_us),
         pretrade,

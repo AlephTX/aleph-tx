@@ -165,8 +165,11 @@ enum Record {
     HedgeFill(HedgeFillRecord),
     Snapshot(StrategySnapshot),
     BasisSnapshot(basis::BasisSnapshot),
-    BasisFill(basis::fills::BasisFill),
-    Stopped(Sender<std::io::Result<()>>),
+    BasisFills {
+        fills: Vec<basis::fills::BasisFill>,
+        _slots: tokio::sync::OwnedSemaphorePermit,
+    },
+    Stopped(Sender<std::io::Result<()>>, serde_json::Value),
 }
 
 #[derive(Serialize)]
@@ -192,6 +195,7 @@ fn now_ms() -> u64 {
 pub struct TelemetrySink {
     tx: SyncSender<Record>,
     dropped: Arc<AtomicU64>,
+    fill_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl TelemetrySink {
@@ -221,7 +225,11 @@ impl TelemetrySink {
         std::thread::Builder::new()
             .name("telemetry-sink".into())
             .spawn(move || writer_loop(rx, out, path, writer_dropped))?;
-        Ok(Self { tx, dropped })
+        Ok(Self {
+            tx,
+            dropped,
+            fill_slots: Arc::new(tokio::sync::Semaphore::new(CHANNEL_CAPACITY)),
+        })
     }
 
     /// Open from `ALEPH_TELEMETRY_DIR`; returns `None` when unset or on error.
@@ -240,13 +248,39 @@ impl TelemetrySink {
         }
     }
 
-    fn send(&self, record: Record) {
+    fn send(&self, record: Record) -> bool {
         match self.tx.try_send(record) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
+            Ok(()) => true,
+            Err(TrySendError::Full(record) | TrySendError::Disconnected(record)) => {
+                let count = match record {
+                    Record::BasisFills { fills, .. } => fills.len() as u64,
+                    _ => 1,
+                };
+                self.dropped.fetch_add(count, Ordering::Relaxed);
+                false
             }
         }
+    }
+
+    // One queue entry per verified order, with a separate bound on queued trade rows.
+    fn send_basis_fills(&self, fills: Vec<basis::fills::BasisFill>) -> bool {
+        if fills.is_empty() {
+            return false;
+        }
+        let slots = u32::try_from(fills.len()).ok().and_then(|count| {
+            Arc::clone(&self.fill_slots)
+                .try_acquire_many_owned(count)
+                .ok()
+        });
+        let Some(slots) = slots else {
+            self.dropped
+                .fetch_add(fills.len() as u64, Ordering::Relaxed);
+            return false;
+        };
+        self.send(Record::BasisFills {
+            fills,
+            _slots: slots,
+        })
     }
 
     pub fn order_event(&self, event: &ShmPrivateEventV2) {
@@ -264,12 +298,17 @@ impl TelemetrySink {
     /// Drain queued records and persist the final marker before shutdown.
     /// Only shutdown may wait for queue capacity; trading sends remain nonblocking.
     pub async fn stopped(&self) -> std::io::Result<()> {
+        self.stopped_with(serde_json::json!({})).await
+    }
+
+    async fn stopped_with(&self, details: serde_json::Value) -> std::io::Result<()> {
         let tx = self.tx.clone();
         tokio::task::spawn_blocking(move || {
             let (done, completed) = channel();
             let disconnected =
                 || std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Telemetry writer stopped");
-            tx.send(Record::Stopped(done)).map_err(|_| disconnected())?;
+            tx.send(Record::Stopped(done, details))
+                .map_err(|_| disconnected())?;
             completed.recv().map_err(|_| disconnected())?
         })
         .await
@@ -322,9 +361,10 @@ fn writer_loop(
                 snapshot,
             )
             .and_then(|()| out.flush()),
-            Record::BasisFill(fill) => {
-                write_line(&mut out, "basis_fill", None, fill).and_then(|()| out.flush())
-            }
+            Record::BasisFills { fills, _slots } => fills
+                .into_iter()
+                .try_for_each(|fill| write_line(&mut out, "basis_fill", None, fill))
+                .and_then(|()| out.flush()),
             Record::BasisSnapshot(snapshot) => write_line(
                 &mut out,
                 "basis_snapshot",
@@ -332,8 +372,8 @@ fn writer_loop(
                 snapshot,
             )
             .and_then(|()| out.flush()),
-            Record::Stopped(done) => {
-                let result = write_line(&mut out, "stopped", None, serde_json::json!({}))
+            Record::Stopped(done, details) => {
+                let result = write_line(&mut out, "stopped", None, details)
                     .and_then(|()| out.flush())
                     .and_then(|()| out.get_ref().sync_data());
                 let _ = done.send(result);
@@ -673,6 +713,7 @@ mod tests {
         let sink = TelemetrySink {
             tx,
             dropped: Arc::clone(&dropped),
+            fill_slots: Arc::new(tokio::sync::Semaphore::new(CHANNEL_CAPACITY)),
         };
         sink.snapshot(StrategySnapshot {
             equity: 123.0,

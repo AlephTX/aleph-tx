@@ -1,10 +1,12 @@
 pub(super) mod fills;
+mod lighter_pending;
 use super::{Record, TelemetrySink};
 use crate::daily_loss::{DailyLossGuard, DailyLossSnapshot};
 use crate::strategy::sequential_basis::EntropyLighterConfig;
 #[cfg(test)]
 pub(crate) use fills::MAX_PENDING_HL_FILLS;
 pub(crate) use fills::PendingHlFill;
+pub(crate) use lighter_pending::{PendingLighterFills, SettledLighterFill};
 use rust_decimal::Decimal;
 use serde::Serialize;
 
@@ -35,6 +37,7 @@ pub(crate) struct BasisTelemetry {
     last_snapshot_ms: Option<u64>,
     last_pair_ms: Option<u64>,
     pending_hl_fills: std::sync::Mutex<std::collections::VecDeque<fills::PendingHlFill>>,
+    pub(crate) pending_lighter: parking_lot::Mutex<PendingLighterFills>,
 }
 
 fn route(dex: &str) -> Option<(&'static str, &'static str, Option<&'static str>)> {
@@ -190,6 +193,7 @@ impl BasisTelemetry {
             last_snapshot_ms: None,
             last_pair_ms: None,
             pending_hl_fills: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            pending_lighter: Default::default(),
         })
     }
 
@@ -227,7 +231,8 @@ impl BasisTelemetry {
     }
 
     pub(crate) async fn stopped(self) {
-        if let Err(error) = self.sink.stopped().await {
+        let coverage = self.pending_lighter.into_inner().stopped_record();
+        if let Err(error) = self.sink.stopped_with(coverage).await {
             tracing::warn!(%error, "Unable to flush final basis telemetry");
         }
     }
@@ -274,6 +279,7 @@ mod tests {
             last_snapshot_ms: None,
             last_pair_ms: None,
             pending_hl_fills: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            pending_lighter: Default::default(),
         };
         let loss = DailyLossGuard::open(None, 0.05, 150.0, 730120).unwrap();
         for (t, hedge_equity) in [
@@ -314,3 +320,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "basis/fill_queue_tests.rs"]
+mod fill_queue_tests;

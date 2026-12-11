@@ -3,20 +3,20 @@
 //! both **Lighter Core** and **Lighter Robinhood** runners.
 
 use super::private_ws::{
-    LighterAuthProvider, LighterPrivateWs, LighterPrivateWsConfig, LighterPrivateWsEvent,
-    LighterRestFallbackHint, LighterWatermarkTracker, LighterWsFill, LighterWsOrder,
-    LighterWsPosition,
+    FillConflict, LighterAuthProvider, LighterPrivateWs, LighterPrivateWsConfig,
+    LighterPrivateWsEvent, LighterRestFallbackHint, LighterWatermarkTracker, LighterWsFill,
+    LighterWsOrder, LighterWsPosition,
 };
 use super::trading::{OrderDetail, PositionEvidence, recovery::HistoricalOrder};
 use super::ws_codec::{LighterWsCodec, LighterWsOp, resolve_lighter_ws_url};
 use super::ws_session_helpers::{
-    SeenFill, is_terminal_ws_status, ws_order_to_detail, ws_order_to_historical,
+    is_terminal_ws_status, ws_order_to_detail, ws_order_to_historical,
 };
 use crate::exchanges::lighter::trading::LighterDomain;
 use crate::transport::ws_exec::{WsExecEvent, WsExecutionConfig, WsExecutionTransport};
 use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -24,7 +24,6 @@ use tokio::sync::mpsc;
 #[path = "ws_session_submit.rs"]
 mod submit;
 
-const MAX_SEEN_TRADE_IDS: usize = 8_192;
 const MAX_CACHED_COI_ORDERS: usize = 8_192;
 const MAX_LATE_OUTCOMES: usize = 256;
 const DEFAULT_WS_SUBMIT_TIMEOUT: Duration = Duration::from_secs(12);
@@ -55,8 +54,6 @@ pub struct LighterWsSession {
     active_orders: BTreeMap<i64, LighterWsOrder>,
     orders_by_coi: BTreeMap<i64, (LighterWsOrder, Option<u64>)>,
     orders_by_coi_order: VecDeque<i64>,
-    seen_trade_ids: HashSet<i64>,
-    seen_trade_order: VecDeque<SeenFill>,
     last_signed_order: Option<(String, i64)>,
     position: Option<PositionEvidence>,
     last_fallback_hint: Option<LighterRestFallbackHint>,
@@ -128,8 +125,6 @@ impl LighterWsSession {
             active_orders: BTreeMap::new(),
             orders_by_coi: BTreeMap::new(),
             orders_by_coi_order: VecDeque::with_capacity(MAX_CACHED_COI_ORDERS),
-            seen_trade_ids: HashSet::new(),
-            seen_trade_order: VecDeque::with_capacity(MAX_SEEN_TRADE_IDS),
             last_signed_order: None,
             position: None,
             last_fallback_hint: None,
@@ -253,12 +248,10 @@ impl LighterWsSession {
         if hash != tx_hash {
             return None;
         }
-        self.seen_trade_order
-            .iter()
-            .filter_map(|fill| {
-                let (order, time) = fill.order_timestamp?;
-                (order == *coi).then_some(time)
-            })
+        self.watermarks
+            .verified_fills(self.account_index, self.market_id)
+            .filter(|fill| fill.client_id_for_account(self.account_index) == Some(*coi))
+            .filter_map(|fill| fill.transaction_time)
             .max()
     }
 
@@ -294,10 +287,10 @@ impl LighterWsSession {
         if coi <= 0 {
             return Vec::new();
         }
-        self.seen_trade_order
-            .iter()
-            .filter(|seen| seen.coi == Some(coi))
-            .map(|seen| seen.fill.clone())
+        self.watermarks
+            .verified_fills(self.account_index, self.market_id)
+            .filter(|fill| fill.client_id_for_account(self.account_index) == Some(coi))
+            .cloned()
             .collect()
     }
 
@@ -455,31 +448,36 @@ impl LighterWsSession {
                 ) {
                     tracing::warn!(error = %err, "Lighter WS tx_time watermark warning");
                 }
-                let dedup =
-                    match self
-                        .watermarks
-                        .observe_fills(self.account_index, fills, transaction_time)
-                    {
-                        Ok(v) => v,
-                        Err(err) => {
-                            tracing::warn!(error = %err, "Lighter WS fill watermark warning");
-                            Vec::new()
-                        }
-                    };
-                for f in dedup {
-                    if f.market_id != self.market_id {
-                        continue;
-                    }
-                    if self.seen_trade_ids.insert(f.trade_id) {
-                        if self.seen_trade_order.len() == MAX_SEEN_TRADE_IDS
-                            && let Some(old) = self.seen_trade_order.pop_front()
-                        {
-                            self.seen_trade_ids.remove(&old.trade_id);
-                        }
-                        self.seen_trade_order
-                            .push_back(SeenFill::for_account(f.clone(), self.account_index));
-                        summary.new_fills.push(f);
-                    }
+                // On account_all_trades this clock may be the maximum on another
+                // market. The decoder separately delivers explicit per-market cursors.
+                let envelope = channel
+                    .starts_with("account_market/")
+                    .then_some(transaction_time)
+                    .flatten();
+                self.apply_fills(fills, envelope, true, summary);
+            }
+            LighterPrivateWsEvent::FillEvidenceUpdated {
+                domain,
+                account_index,
+                fills,
+                market_watermarks,
+            } => {
+                if domain == self.domain
+                    && account_index == self.account_index
+                    && self.apply_fills(fills, None, false, summary)
+                    && let Some(&time) = market_watermarks.get(&self.market_id)
+                {
+                    self.watermarks
+                        .advance_fill_cursor(self.account_index, self.market_id, time);
+                }
+            }
+            LighterPrivateWsEvent::FillEvidenceDisputed {
+                domain,
+                account_index,
+                backfill_cursors,
+            } => {
+                if domain == self.domain && account_index == self.account_index {
+                    self.dispute_fills(&backfill_cursors, summary);
                 }
             }
             LighterPrivateWsEvent::Positions {
@@ -511,6 +509,76 @@ impl LighterWsSession {
                 summary.stream_lost_events += 1;
             }
         }
+    }
+
+    fn apply_fills(
+        &mut self,
+        mut fills: Vec<LighterWsFill>,
+        envelope: Option<u64>,
+        executions: bool,
+        summary: &mut LighterWsDrainSummary,
+    ) -> bool {
+        fills.retain(|fill| fill.market_id == self.market_id);
+        match self
+            .watermarks
+            .plan_fills(self.account_index, fills, envelope)
+        {
+            Ok(batch) => {
+                self.watermarks.accept_fills(self.account_index, &batch);
+                if executions {
+                    summary.new_fills.extend(batch.new);
+                }
+                for update in batch.enriched {
+                    if let Some(pending) = summary
+                        .new_fills
+                        .iter_mut()
+                        .find(|fill| fill.trade_id == update.trade_id)
+                    {
+                        *pending = update;
+                    }
+                }
+                true
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Lighter WS fill evidence refused");
+                self.connected = false;
+                self.orders_snapshot_received = false;
+                self.positions_snapshot_received = false;
+                self.entry_blocked = true;
+                if let Some(FillConflict(cursors)) = err.downcast_ref::<FillConflict>() {
+                    self.dispute_fills(cursors, summary);
+                }
+                self.watermarks.reset_for_connection();
+                summary.stream_lost_events += 1;
+                false
+            }
+        }
+    }
+
+    fn dispute_fills(
+        &mut self,
+        cursors: &BTreeMap<(i64, i64), u64>,
+        summary: &mut LighterWsDrainSummary,
+    ) {
+        let target: BTreeMap<_, _> = cursors
+            .range((self.market_id, i64::MIN)..=(self.market_id, i64::MAX))
+            .map(|(&key, &cursor)| (key, cursor))
+            .collect();
+        if target.is_empty() {
+            return;
+        }
+        self.watermarks
+            .quarantine_fills(self.account_index, &target);
+        summary
+            .new_fills
+            .retain(|fill| !cursors.contains_key(&(fill.market_id, fill.trade_id)));
+        self.connected = false;
+        self.orders_snapshot_received = false;
+        self.positions_snapshot_received = false;
+        self.last_fallback_hint = Some(
+            self.watermarks
+                .fallback_hint(self.domain, self.account_index),
+        );
     }
 
     fn apply_positions(

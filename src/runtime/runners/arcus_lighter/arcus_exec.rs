@@ -270,10 +270,10 @@ pub(crate) async fn execute_arcus_leg(
             };
             let (direct_ord, open_ords, hist_ords, fills, positions) = tokio::try_join!(
                 direct_fut,
-                ctx.handles.arc_info.open_orders_scoped(
+                ctx.handles.arc_info.complete_market_open_orders(
                     &ctx.handles.arc_account,
-                    &win,
-                    Some(ctx.handles.arc_market.market_id),
+                    ctx.handles.arc_market.market_id,
+                    500,
                 ),
                 ctx.handles.arc_info.order_history_scoped(
                     &ctx.handles.arc_account,

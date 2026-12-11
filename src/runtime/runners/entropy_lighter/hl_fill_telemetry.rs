@@ -119,46 +119,87 @@ fn apply_rest_fills_to_pending(
     rest_fills: &[UserFill],
     pending: &[PendingHlFill],
 ) -> usize {
+    let mut by_oid = std::collections::HashMap::<u64, Vec<&UserFill>>::new();
+    let mut by_cloid = std::collections::HashMap::<&str, Vec<&UserFill>>::new();
+    for fill in rest_fills {
+        by_oid.entry(fill.oid).or_default().push(fill);
+        if let Some(cloid) = fill.cloid.as_deref() {
+            by_cloid.entry(cloid).or_default().push(fill);
+        }
+    }
     let mut flushed = 0usize;
     for item in pending {
-        let verified = if let Some(ws) = hl_ws {
-            let mut combined = ws.fills_for(&item.client_order_id, item.order_id);
-            if combined.is_empty() {
-                sink.verified_hl_fills(
-                    &item.coin,
-                    item.order_id,
-                    &item.client_order_id,
-                    item.is_buy,
-                    item.terminal_size,
-                    rest_fills,
-                )
-            } else {
-                combined.extend(rest_fills.iter().cloned());
-                sink.verified_hl_fills(
-                    &item.coin,
-                    item.order_id,
-                    &item.client_order_id,
-                    item.is_buy,
-                    item.terminal_size,
-                    &combined,
-                )
-            }
-        } else {
-            sink.verified_hl_fills(
-                &item.coin,
-                item.order_id,
-                &item.client_order_id,
-                item.is_buy,
-                item.terminal_size,
-                rest_fills,
-            )
-        };
+        let mut combined = hl_ws
+            .map(|ws| ws.fills_for(&item.client_order_id, item.order_id))
+            .unwrap_or_default();
+        combined.extend(
+            by_oid
+                .get(&item.order_id)
+                .into_iter()
+                .flatten()
+                .map(|f| (*f).clone()),
+        );
+        combined.extend(
+            by_cloid
+                .get(item.client_order_id.as_str())
+                .into_iter()
+                .flatten()
+                .filter(|f| f.oid != item.order_id)
+                .map(|f| (*f).clone()),
+        );
+        let verified = sink.verified_hl_fills(
+            &item.coin,
+            item.order_id,
+            &item.client_order_id,
+            item.is_buy,
+            item.terminal_size,
+            &combined,
+        );
         if verified {
             sink.remove_pending_hl_fill(item.order_id, &item.client_order_id);
             flushed += 1;
         }
     }
     flushed
+}
+
+// Hyperliquid time-range endpoints may stop at 500 distinct blocks or 2,000 rows.
+// The next page includes the boundary millisecond. Trade identity handles its repeated rows.
+async fn fetch_pending_hl_fills(
+    info: &HyperliquidInfo,
+    account: &str,
+    mut start_ms: u64,
+    pending: &[PendingHlFill],
+) -> anyhow::Result<Vec<UserFill>> {
+    use std::collections::HashSet;
+    let orders: HashSet<_> = pending.iter().map(|p| p.order_id).collect();
+    let clients: HashSet<_> = pending.iter().map(|p| p.client_order_id.as_str()).collect();
+    let mut observed = Vec::new();
+    for _ in 0..5 {
+        let page = info.user_fills_by_time(account, start_ms, None).await?;
+        let page_count = page.len();
+        let newest = page.iter().map(|fill| fill.time).max();
+        observed.extend(page.into_iter().filter(|f| {
+            orders.contains(&f.oid) || f.cloid.as_deref().is_some_and(|c| clients.contains(c))
+        }));
+        if page_count < 500 {
+            break;
+        }
+        let Some(newest) = newest.filter(|t| *t >= start_ms) else {
+            break;
+        };
+        // A saturated millisecond has no finer public cursor. Other orders can still
+        // be proved on later pages; an incomplete terminal quantity stays pending.
+        start_ms = if newest == start_ms {
+            let Some(next) = newest.checked_add(1) else {
+                break;
+            };
+            next
+        } else {
+            newest
+        };
+    }
+    Ok(observed)
 }
 
 async fn flush_pending_hl_fills_via_rest(
@@ -179,21 +220,19 @@ async fn flush_pending_hl_fills_via_rest(
         .min()
         .unwrap_or(now_ms);
     let start_time_ms = min_settled_ms.saturating_sub(HL_FILL_REST_LOOKBACK_MS);
-    let rest_fills = match hl_info
-        .user_fills_by_time(hl_account, start_time_ms, None)
-        .await
-    {
-        Ok(fills) => fills,
-        Err(err) => {
-            waf_breaker.observe_error(&err, now_ms);
-            tracing::warn!(
-                error = %err,
-                pending = pending.len(),
-                "pending HL fill REST fallback failed"
-            );
-            return 0;
-        }
-    };
+    let rest_fills =
+        match fetch_pending_hl_fills(hl_info, hl_account, start_time_ms, &pending).await {
+            Ok(fills) => fills,
+            Err(err) => {
+                waf_breaker.observe_error(&err, now_ms);
+                tracing::warn!(
+                    error = %err,
+                    pending = pending.len(),
+                    "pending HL fill REST fallback failed"
+                );
+                return 0;
+            }
+        };
     apply_rest_fills_to_pending(sink, hl_ws, &rest_fills, &pending)
 }
 
@@ -287,9 +326,7 @@ async fn flush_pending_hl_fills_inner(
         let hl_info = hl_info.clone();
         let hl_account = hl_account.to_owned();
         poller.in_flight = Some(tokio::spawn(async move {
-            hl_info
-                .user_fills_by_time(&hl_account, start_time_ms, None)
-                .await
+            fetch_pending_hl_fills(&hl_info, &hl_account, start_time_ms, &pending).await
         }));
     }
 }
@@ -434,12 +471,7 @@ async fn drain_pending_hl_fills_inner(
     }
 }
 
-pub(in crate::runtime::runners) struct ShutdownSettledLighterFill {
-    pub(in crate::runtime::runners) client_id: String,
-    pub(in crate::runtime::runners) coi: i64,
-    pub(in crate::runtime::runners) is_buy: bool,
-    pub(in crate::runtime::runners) filled_qty: Decimal,
-}
+pub(in crate::runtime::runners) use crate::telemetry_sink::basis::SettledLighterFill as ShutdownSettledLighterFill;
 
 pub(in crate::runtime::runners) fn push_settled_lighter_fill(
     out: &mut Vec<ShutdownSettledLighterFill>,
@@ -460,64 +492,19 @@ pub(in crate::runtime::runners) fn push_settled_lighter_fill(
     }
 }
 
-fn lighter_fills_cover_terminal(
-    coi: i64,
-    is_buy: bool,
-    terminal_size: Decimal,
-    fills: &[crate::exchanges::lighter::private_ws::LighterWsFill],
-) -> bool {
-    let mut seen = std::collections::HashSet::new();
-    let mut total = Decimal::ZERO;
-    for fill in fills {
-        let fill_coi = if is_buy {
-            fill.bid_client_id
-        } else {
-            fill.ask_client_id
-        };
-        if fill_coi != Some(coi) || fill.trade_id <= 0 || fill.size <= Decimal::ZERO {
-            continue;
-        }
-        if seen.insert(fill.trade_id) {
-            let Some(sum) = total.checked_add(fill.size) else {
-                return false;
-            };
-            total = sum;
-        }
-    }
-    total == terminal_size
-}
-
 pub(in crate::runtime::runners) fn record_shutdown_lighter_ws_fills(
     sink: &BasisTelemetry,
     settled: &ShutdownSettledLighterFill,
     fills: &[crate::exchanges::lighter::private_ws::LighterWsFill],
 ) -> bool {
-    if settled.coi <= 0 || settled.filled_qty <= Decimal::ZERO || fills.is_empty() {
-        return false;
-    }
-    if !lighter_fills_cover_terminal(settled.coi, settled.is_buy, settled.filled_qty, fills) {
-        return false;
-    }
-    let order_id = fills
-        .iter()
-        .find_map(|f| {
-            f.tx_hash
-                .as_deref()
-                .map(str::trim)
-                .filter(|h| !h.is_empty())
-        })
-        .map(str::to_owned)
-        .unwrap_or_else(|| settled.coi.to_string());
     sink.verified_lighter_fills(
-        &order_id,
         &settled.client_id,
         settled.coi,
         settled.is_buy,
         settled.filled_qty,
         "USD",
         fills,
-    );
-    true
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -564,47 +551,101 @@ pub(in crate::runtime::runners) fn record_shutdown_settled_leg_fill(
     }
 }
 
-pub(in crate::runtime::runners) async fn record_shutdown_lighter_fills(
+type LighterWs =
+    std::sync::Arc<tokio::sync::Mutex<crate::exchanges::lighter::ws_session::LighterWsSession>>;
+
+pub(in crate::runtime::runners) fn record_or_enqueue_lighter_fill(
     sink: &BasisTelemetry,
-    lighter_ws: Option<
-        &std::sync::Arc<
-            tokio::sync::Mutex<crate::exchanges::lighter::ws_session::LighterWsSession>,
-        >,
-    >,
+    client_id: &str,
+    coi: i64,
+    is_buy: bool,
+    filled_qty: Decimal,
+    fills: &[crate::exchanges::lighter::private_ws::LighterWsFill],
+    now_ms: u64,
+) {
+    if filled_qty <= Decimal::ZERO || coi <= 0 {
+        return;
+    }
+    let order = ShutdownSettledLighterFill {
+        client_id: client_id.to_owned(),
+        coi,
+        is_buy,
+        filled_qty,
+    };
+    if !sink.pending_lighter.lock().accepts(&order) {
+        return;
+    }
+    if record_shutdown_lighter_ws_fills(sink, &order, fills) {
+        sink.pending_lighter.lock().remove(&order);
+    } else {
+        sink.pending_lighter.lock().enqueue(order, now_ms);
+    }
+}
+
+pub(in crate::runtime::runners) fn flush_one_lighter_fill(
+    sink: &BasisTelemetry,
+    ws: Option<&LighterWs>,
+    now_ms: u64,
+    shutdown: bool,
+) {
+    let Some(mut cache) = ws.and_then(|socket| socket.try_lock().ok()) else {
+        return;
+    };
+    let Some(order) = sink.pending_lighter.lock().next(now_ms, shutdown) else {
+        return;
+    };
+    // During trading only the existing event consumers may drain the WS. They
+    // deliver unmatched fills, order updates and risk watermarks to the runner.
+    if shutdown {
+        let _ = cache.drain_events(now_ms);
+    }
+    let fills = cache.fills_for_coi(order.coi);
+    drop(cache);
+    if record_shutdown_lighter_ws_fills(sink, &order, &fills) {
+        sink.pending_lighter.lock().remove(&order);
+    }
+}
+
+pub(in crate::runtime::runners) fn record_shutdown_lighter_fills(
+    sink: &BasisTelemetry,
     settled: &[ShutdownSettledLighterFill],
     now_ms: u64,
 ) {
-    let Some(ws_arc) = lighter_ws else {
-        return;
-    };
-    if settled.is_empty() {
+    let mut queue = sink.pending_lighter.lock();
+    for order in settled {
+        queue.enqueue(order.clone(), now_ms);
+    }
+}
+
+pub(in crate::runtime::runners) async fn drain_pending_lighter_fills(
+    sink: &BasisTelemetry,
+    ws: Option<&LighterWs>,
+    now_ms: u64,
+) {
+    if ws.is_none() {
         return;
     }
-    let mut pending: Vec<&ShutdownSettledLighterFill> = settled.iter().collect();
-    let deadline = tokio::time::Instant::now() + HL_FILL_SHUTDOWN_WS_WAIT;
+    let start = tokio::time::Instant::now();
+    let deadline = start + HL_FILL_SHUTDOWN_WS_WAIT;
     loop {
-        {
-            let mut ws = ws_arc.lock().await;
-            let _ = ws.drain_events(now_ms);
-            pending.retain(|item| {
-                let fills = ws.fills_for_coi(item.coi);
-                !record_shutdown_lighter_ws_fills(sink, item, &fills)
-            });
+        let count = sink.pending_lighter.lock().retryable_len();
+        if count == 0 {
+            return;
         }
-        if pending.is_empty() {
-            break;
+        for _ in 0..count {
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            let now_ms = now_ms.saturating_add(start.elapsed().as_millis() as u64);
+            flush_one_lighter_fill(sink, ws, now_ms, true);
         }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            break;
+        if sink.pending_lighter.lock().retryable_len() == 0 {
+            return;
         }
-        tokio::time::sleep(Duration::from_millis(25).min(remaining)).await;
-    }
-    if !pending.is_empty() {
-        tracing::warn!(
-            pending_count = pending.len(),
-            "shutdown completed with unverified Lighter hedge fill telemetry"
-        );
+        tokio::time::sleep_until(
+            (tokio::time::Instant::now() + Duration::from_millis(25)).min(deadline),
+        )
+        .await;
     }
 }
 

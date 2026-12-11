@@ -16,7 +16,6 @@ use crate::strategy::arcus_rh_turnover::{
 };
 use aleph_domain::{Clock, SystemClock, VirtualClock};
 use serde_json::json;
-use std::collections::HashSet;
 use std::fs;
 use std::time::Duration;
 
@@ -680,9 +679,8 @@ async fn fake_venue_sliding_cursor_paginates_over_50_fills() {
     let api = HttpFakeVenueApi::new(server.base_url.clone());
 
     let mut cursor = FillsCursorState {
-        seen_trade_ids: HashSet::new(),
         last_fill_ts_us: base_ts,
-        last_fills_poll_ms: 0,
+        ..Default::default()
     };
     let mut fctx = FillsSyncCtx {
         api: &api,
@@ -706,7 +704,7 @@ async fn fake_venue_sliding_cursor_paginates_over_50_fills() {
     .unwrap();
 
     assert_eq!(
-        cursor.seen_trade_ids.len(),
+        cursor.applied.len(),
         30,
         "must paginate beyond the 1,000-fill page limit"
     );

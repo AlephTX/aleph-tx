@@ -5,7 +5,7 @@ use super::venues::{
 use super::{
     ShmBookFeed, build_http_client, evaluate_quiet_defects_preflight, load_config, read_env_map,
 };
-use crate::exchanges::arcus::{self, ArcusInfo, ArcusSigner, ArcusTrading, HistoryWindow};
+use crate::exchanges::arcus::{self, ArcusInfo, ArcusSigner, ArcusTrading};
 use crate::exchanges::lighter::rest_guard::{RestWafCircuitBreaker, get_json_waf_aware};
 use crate::exchanges::lighter::trading::{LighterCredentials, LighterTrading};
 use crate::order_tracker::OrderTracker;
@@ -226,17 +226,13 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
     lighter_trading.validate_symbol(&cfg.lighter_symbol)?;
     lighter_trading.set_order_tracker(Arc::clone(&lighter_tracker));
 
-    let win = HistoryWindow {
-        limit: Some(1_000),
-        ..HistoryWindow::default()
-    };
     let lt_acct_url = format!(
         "{}/api/v1/account?by=index&value={}",
         lighter_domain.rest_url(),
         lighter_creds.account_index()
     );
     let (arc_open, arc_positions, arc_acct, lt_active, lt_pos_ev, lt_acct_resp) = tokio::try_join!(
-        arc_info.open_orders_scoped(&arc_account, &win, Some(arc_market.market_id)),
+        arc_info.complete_market_open_orders(&arc_account, arc_market.market_id, 1_000),
         arc_info.positions(&arc_account),
         arc_info.account(&arc_account),
         lighter_trading.get_active_orders(),

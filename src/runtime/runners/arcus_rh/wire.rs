@@ -5,6 +5,7 @@ use crate::strategy::arcus_rh_turnover::{
 };
 use aleph_domain::Clock;
 use anyhow::{Context, Result, bail, ensure};
+use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
 
@@ -167,6 +168,22 @@ pub(crate) struct ArcusOrderSnap {
 }
 
 impl ArcusOrderSnap {
+    pub(crate) fn from_market(ord: ArcusOrder, market_id: u16) -> Result<Self> {
+        ensure!(
+            ord.market_id == market_id,
+            "Arcus order response contains a foreign market"
+        );
+        Ok(Self::from_arcus(ord))
+    }
+
+    pub(crate) fn from_lookup(ord: ArcusOrder, market_id: u16, requested: &str) -> Result<Self> {
+        ensure!(
+            ord.order_id == requested,
+            "Arcus order detail returned a different order ID"
+        );
+        Self::from_market(ord, market_id)
+    }
+
     pub(crate) fn from_arcus(ord: ArcusOrder) -> Self {
         Self {
             filled_qty: arcus_filled_qty(ord.original_size, ord.remaining_size),
@@ -195,10 +212,53 @@ pub(crate) struct ArcusFillSnap {
     pub(crate) client_id: Option<String>,
     pub(crate) market_id: u16,
     pub(crate) side: OrderSide,
-    pub(crate) qty: f64,
-    pub(crate) price: f64,
-    pub(crate) fee_usd: Option<f64>,
+    pub(crate) role: String,
+    pub(crate) qty: Decimal,
+    pub(crate) price: Decimal,
+    pub(crate) fee_usd: Option<Decimal>,
     pub(crate) created_at_us: u64,
+}
+
+impl From<crate::exchanges::arcus::Fill> for ArcusFillSnap {
+    fn from(f: crate::exchanges::arcus::Fill) -> Self {
+        use crate::exchanges::arcus::Side;
+        Self {
+            trade_id: f.trade_id,
+            order_id: f.order_id,
+            client_id: f.client_id.filter(|id| !id.is_empty()),
+            market_id: f.market_id,
+            side: match f.side {
+                Side::Buy => OrderSide::Buy,
+                Side::Sell => OrderSide::Sell,
+            },
+            role: f.role,
+            qty: f.size,
+            price: f.price,
+            fee_usd: Some(f.fee),
+            created_at_us: f.created_at,
+        }
+    }
+}
+
+impl From<crate::exchanges::arcus::private_ws::ArcusWsFill> for ArcusFillSnap {
+    fn from(f: crate::exchanges::arcus::private_ws::ArcusWsFill) -> Self {
+        use crate::exchanges::arcus::private_ws::PrivateOrderSide;
+        Self {
+            trade_id: f.trade_id,
+            order_id: f.order_id,
+            client_id: f.client_id.filter(|id| !id.is_empty()),
+            market_id: f.market_id,
+            side: match f.side {
+                PrivateOrderSide::Buy => OrderSide::Buy,
+                PrivateOrderSide::Sell => OrderSide::Sell,
+            },
+            role: f.role,
+            qty: f.size,
+            price: f.price,
+            fee_usd: Some(f.fee),
+            created_at_us: f.created_at,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

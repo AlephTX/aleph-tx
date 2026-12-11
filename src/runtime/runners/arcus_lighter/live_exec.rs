@@ -512,14 +512,9 @@ async fn execute_lighter_leg(
             if confirmed.filled_qty > Decimal::ZERO
                 && let Some(sink) = ctx.telemetry.as_ref()
             {
-                sink.verified_lighter_fills(
-                    &res.tx_hash,
-                    order_req.client_id,
-                    res.client_order_index,
-                    order_req.is_buy,
-                    confirmed.filled_qty,
-                    "USD",
-                    &confirmed.fills,
+                crate::runtime::runners::entropy_lighter::hl_fill_telemetry::record_or_enqueue_lighter_fill(
+                    sink, order_req.client_id, res.client_order_index, order_req.is_buy,
+                    confirmed.filled_qty, &confirmed.fills, ctx.clock.now_unix_ms(),
                 );
             }
             ctx.journal

@@ -23,7 +23,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::HashSet,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -123,6 +123,8 @@ pub enum HyperliquidPrivateWsEvent {
         is_snapshot: bool,
         fills: Vec<UserFill>,
     },
+    /// A known trade identity returned contradictory economics. Discard WS evidence for its order.
+    FillConflicts { order_ids: Vec<u64> },
     /// Every subscription on the first connection (`connection_epoch == 1`) is
     /// acknowledged. Data frames of the same epoch may precede it. `orderUpdates` has no
     /// snapshot, so a consumer that placed orders before this event reconciles once with
@@ -340,47 +342,8 @@ pub fn build_subscribe_messages(cfg: &HyperliquidPrivateWsConfig) -> Result<Vec<
     Ok(out)
 }
 
-/// Bounded memory of forwarded fills, kept across reconnects.
-///
-/// On (re)subscribe, Hyperliquid's "subscription ack provides a snapshot of previous data
-/// for time series data (e.g. user fills)", tagged `isSnapshot: true`, which "can be ignored
-/// if previous data was already processed". A reconnect therefore repeats fills this client
-/// already forwarded. The key is `(tid, oid)`: `tid` identifies the trade and `oid` keeps
-/// both legs of a self-match distinct. Eviction is FIFO, so a repeat older than `capacity`
-/// forwarded fills is forwarded again; consumers must still tolerate rare duplicates. The
-/// memory does not survive a process restart, so consumers dedup against their journal.
-#[derive(Debug)]
-struct FillDedup {
-    capacity: usize,
-    seen: HashSet<(u64, u64)>,
-    order: VecDeque<(u64, u64)>,
-}
-
-impl FillDedup {
-    fn new(capacity: usize) -> Self {
-        let capacity = capacity.max(1);
-        Self {
-            capacity,
-            seen: HashSet::with_capacity(capacity),
-            order: VecDeque::with_capacity(capacity),
-        }
-    }
-
-    /// Record `fill`; `false` if it was already forwarded.
-    fn insert(&mut self, fill: &UserFill) -> bool {
-        let key = (fill.tid, fill.oid);
-        if !self.seen.insert(key) {
-            return false;
-        }
-        self.order.push_back(key);
-        if self.order.len() > self.capacity
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.seen.remove(&oldest);
-        }
-        true
-    }
-}
+mod fill_dedup;
+use fill_dedup::{FillDedup, FillObservation};
 
 /// Why one connection ended.
 enum ConnectionEnd {
@@ -753,10 +716,35 @@ async fn handle_private_frame(
                 )
             };
 
-            fills.retain(|f| cfg.coin_filter.matches(&f.coin));
-            let before = fills.len();
-            fills.retain(|f| fills_seen.insert(f));
-            let dropped = before - fills.len();
+            let mut disputes = std::collections::BTreeSet::new();
+            let mut dropped = 0;
+            fills.retain(|f| {
+                if !cfg.coin_filter.matches(&f.coin) && !fills_seen.remembers(f) {
+                    return false;
+                }
+                match fills_seen.insert(f) {
+                    FillObservation::New => true,
+                    FillObservation::Duplicate => {
+                        dropped += 1;
+                        false
+                    }
+                    FillObservation::Conflict => {
+                        disputes.insert(f.oid);
+                        false
+                    }
+                }
+            });
+            if !disputes.is_empty() {
+                // Invalidate first, including when the first observation and contradiction
+                // occur in the same frame. Unrelated orders and empty snapshots still pass.
+                fills.retain(|f| !disputes.contains(&f.oid));
+                let event = HyperliquidPrivateWsEvent::FillConflicts {
+                    order_ids: disputes.into_iter().collect(),
+                };
+                if event_tx.send(event).await.is_err() {
+                    return Ok(FrameEffect::ReceiverDropped);
+                }
+            }
             if dropped > 0 {
                 metrics
                     .duplicate_fills_dropped
@@ -1491,15 +1479,14 @@ mod tests {
             serde_json::from_value(fill_json("BTC", oid, tid)).unwrap()
         };
         let mut seen = FillDedup::new(2);
-        assert!(seen.insert(&fill(1, 10)));
-        assert!(!seen.insert(&fill(1, 10)));
+        assert_eq!(FillObservation::New, seen.insert(&fill(1, 10)));
+        assert_eq!(FillObservation::Duplicate, seen.insert(&fill(1, 10)));
         // Both legs of a self-match share `tid` but not `oid`.
-        assert!(seen.insert(&fill(2, 10)));
-        assert!(seen.insert(&fill(3, 11)));
-        assert_eq!(seen.seen.len(), 2);
-        assert_eq!(seen.order.len(), 2);
+        assert_eq!(FillObservation::New, seen.insert(&fill(2, 10)));
+        assert_eq!(FillObservation::New, seen.insert(&fill(3, 11)));
+        assert_eq!(seen.len(), 2);
         // Evicted oldest entry is forwarded again.
-        assert!(seen.insert(&fill(1, 10)));
+        assert_eq!(FillObservation::New, seen.insert(&fill(1, 10)));
     }
 
     #[tokio::test]
@@ -1544,7 +1531,10 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
         // Filtered-out fills are not remembered, so another filter is unaffected.
-        assert!(seen.insert(&serde_json::from_value(fill_json("io:BTC", 3, 3)).unwrap()));
+        assert_eq!(
+            FillObservation::New,
+            seen.insert(&serde_json::from_value(fill_json("io:BTC", 3, 3)).unwrap())
+        );
 
         // Subscription acks for another user or a channel not requested do not count.
         let other_user = json!({ "channel": "subscriptionResponse", "data": {

@@ -379,11 +379,9 @@ pub(crate) async fn verify_and_settle_shutdown_venues_with_telemetry(
         if let Some(sink) = telemetry {
             super::hl_fill_telemetry::record_shutdown_lighter_fills(
                 sink,
-                ctx.handles.ws.lighter_ws.as_ref(),
                 &settled_lighter,
                 ctx.clock.now_unix_ms(),
-            )
-            .await;
+            );
         }
     }
 

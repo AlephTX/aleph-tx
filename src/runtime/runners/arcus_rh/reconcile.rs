@@ -1,5 +1,5 @@
 use super::fills::{
-    CancelBudgetRef, FillsSyncCtx, PollFillsReq, WsEventCtx, apply_arcus_fill,
+    CancelBudgetRef, FillsSyncCtx, PollFillsReq, WsEventCtx, apply_arcus_fills,
     handle_cancel_rpc_outcome, poll_arcus_fills_paginated, release_order,
 };
 use super::venues::{ArcusFillSnap, ArcusOrderSnap};
@@ -7,7 +7,7 @@ use super::{
     FILLS_BACKFILL_MAX_WEIGHT, MAX_FILLS_BUDGET_WAIT_MS, MAX_UNAPPLIED_TERMINAL_FILL_ROUNDS,
     arcus_filled_qty, bail_if_rate_limited, signed_ws_position,
 };
-use crate::exchanges::arcus::private_ws::{ArcusWsOrder, PrivateOrderSide, PrivateWsEvent};
+use crate::exchanges::arcus::private_ws::{ArcusWsOrder, PrivateWsEvent};
 use crate::order_budget::{
     ARCUS_IP_WEIGHT_OPEN_ORDERS_BASE, ARCUS_IP_WEIGHT_OPEN_ORDERS_MAX, ARCUS_IP_WEIGHT_ORDER,
     ARCUS_IP_WEIGHT_ORDERS_BASE, ARCUS_IP_WEIGHT_ORDERS_MAX, arcus_open_orders_post_flight_weight,
@@ -15,12 +15,11 @@ use crate::order_budget::{
 };
 use crate::strategy::arcus_rh_turnover::{
     ArcusMakerOms, ArcusRhTurnoverEngine, DirectLookup, HistoryLookup,
-    MAX_UNRESOLVED_EVIDENCE_ROUNDS, OrderIdentityLookup, OrderSide, ReconcileOrderAction,
+    MAX_UNRESOLVED_EVIDENCE_ROUNDS, OrderIdentityLookup, ReconcileOrderAction,
     is_terminal_order_status,
 };
 use aleph_domain::Clock;
 use anyhow::{Result, bail, ensure};
-use rust_decimal::prelude::ToPrimitive;
 use std::time::Duration;
 
 pub(crate) async fn apply_ws_order_update<C: Clock>(
@@ -168,42 +167,21 @@ pub(crate) async fn handle_private_ws_event<C: Clock>(
                 apply_ws_order_update(ctx, &ord, now_ms, false, clock).await?;
             }
         }
-        PrivateWsEvent::FillsSnapshot { mut fills, .. } => {
+        PrivateWsEvent::FillsSnapshot { fills, .. } => {
             let fills_len = fills.len();
-            fills.sort_by(|a, b| {
-                a.created_at
-                    .cmp(&b.created_at)
-                    .then_with(|| a.trade_id.cmp(&b.trade_id))
-            });
-            for f in fills {
-                if f.created_at < ctx.ws_state.session_fill_floor_us {
-                    continue;
-                }
-                ctx.cursor.last_fill_ts_us = ctx.cursor.last_fill_ts_us.max(f.created_at);
-                let snap = ArcusFillSnap {
-                    trade_id: f.trade_id,
-                    order_id: f.order_id,
-                    client_id: f.client_id,
-                    market_id: f.market_id,
-                    side: match f.side {
-                        PrivateOrderSide::Buy => OrderSide::Buy,
-                        PrivateOrderSide::Sell => OrderSide::Sell,
-                    },
-                    qty: f.size.to_f64().unwrap_or(f64::NAN),
-                    price: f.price.to_f64().unwrap_or(f64::NAN),
-                    fee_usd: f.fee.to_f64(),
-                    created_at_us: f.created_at,
-                };
-                apply_arcus_fill(
-                    target_market_id,
-                    &snap,
-                    ctx.engine,
-                    ctx.oms,
-                    ctx.journal,
-                    &mut ctx.cursor.seen_trade_ids,
-                    clock,
-                )?;
-            }
+            let floor = ctx.ws_state.session_fill_floor_us;
+            apply_arcus_fills(
+                target_market_id,
+                fills
+                    .into_iter()
+                    .filter(|f| f.created_at >= floor)
+                    .map(ArcusFillSnap::from),
+                ctx.engine,
+                ctx.oms,
+                ctx.journal,
+                ctx.cursor,
+                clock,
+            )?;
             ctx.ws_state.seen_fills_snapshot = true;
             ctx.ws_state.try_mark_healthy(true);
             tracing::info!(
@@ -212,38 +190,16 @@ pub(crate) async fn handle_private_ws_event<C: Clock>(
                 "Arcus private WS fills snapshot"
             );
         }
-        PrivateWsEvent::FillUpdates { mut fills, .. } => {
-            fills.sort_by(|a, b| {
-                a.created_at
-                    .cmp(&b.created_at)
-                    .then_with(|| a.trade_id.cmp(&b.trade_id))
-            });
-            for f in fills {
-                ctx.cursor.last_fill_ts_us = ctx.cursor.last_fill_ts_us.max(f.created_at);
-                let snap = ArcusFillSnap {
-                    trade_id: f.trade_id,
-                    order_id: f.order_id,
-                    client_id: f.client_id,
-                    market_id: f.market_id,
-                    side: match f.side {
-                        PrivateOrderSide::Buy => OrderSide::Buy,
-                        PrivateOrderSide::Sell => OrderSide::Sell,
-                    },
-                    qty: f.size.to_f64().unwrap_or(f64::NAN),
-                    price: f.price.to_f64().unwrap_or(f64::NAN),
-                    fee_usd: f.fee.to_f64(),
-                    created_at_us: f.created_at,
-                };
-                apply_arcus_fill(
-                    target_market_id,
-                    &snap,
-                    ctx.engine,
-                    ctx.oms,
-                    ctx.journal,
-                    &mut ctx.cursor.seen_trade_ids,
-                    clock,
-                )?;
-            }
+        PrivateWsEvent::FillUpdates { fills, .. } => {
+            apply_arcus_fills(
+                target_market_id,
+                fills.into_iter().map(ArcusFillSnap::from),
+                ctx.engine,
+                ctx.oms,
+                ctx.journal,
+                ctx.cursor,
+                clock,
+            )?;
         }
         PrivateWsEvent::PositionsUpdate {
             is_snapshot,

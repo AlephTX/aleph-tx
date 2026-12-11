@@ -3,6 +3,7 @@ mod cli_check_replay;
 mod emergency_flatten;
 mod fake_api;
 mod fake_server;
+mod fill_identity;
 mod fills_pagination;
 mod lease_recovery;
 mod live_lifecycle;

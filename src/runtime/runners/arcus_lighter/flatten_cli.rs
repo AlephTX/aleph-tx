@@ -2,8 +2,7 @@ use super::load_config;
 use super::preflight::{PreflightMode, run_preflight_checks};
 use super::venues::{ArcusLighterHandles, fetch_fresh_books_for_shutdown, parse_arcus_position};
 use crate::exchanges::arcus::{
-    ArcusTrading, HistoryWindow, LimitOrder as ArcusLimitOrder, Side as ArcusSide,
-    TimeInForce as ArcusTif,
+    ArcusTrading, LimitOrder as ArcusLimitOrder, Side as ArcusSide, TimeInForce as ArcusTif,
 };
 use crate::exchanges::lighter::trading::LighterTrading;
 use crate::runtime::app_harness::ProcessLockGuard;
@@ -44,17 +43,16 @@ struct LiveArcusFlattenOps<'a, C: Clock> {
     cfg: &'a EntropyLighterConfig,
     shm_feed: &'a mut Option<super::ShmBookFeed>,
     clock: &'a C,
-    win: HistoryWindow,
 }
 
 impl<C: Clock> ArcusFlattenOps for LiveArcusFlattenOps<'_, C> {
     async fn query_state(&self) -> Result<(Decimal, usize)> {
         let (arc_pos_map, arc_open) = tokio::try_join!(
             self.handles.arc_info.positions(&self.handles.arc_account),
-            self.handles.arc_info.open_orders_scoped(
+            self.handles.arc_info.complete_market_open_orders(
                 &self.handles.arc_account,
-                &self.win,
-                Some(self.handles.arc_market.market_id),
+                self.handles.arc_market.market_id,
+                500,
             ),
         )?;
         let inv_arc = parse_arcus_position(&arc_pos_map, self.handles.arc_market.market_id);
@@ -303,10 +301,6 @@ pub async fn run_flatten_once<C: Clock>(
         cfg: &cfg,
         shm_feed: &mut shm_feed,
         clock,
-        win: HistoryWindow {
-            limit: Some(500),
-            ..HistoryWindow::default()
-        },
     };
     let (report, flat_verified) = run_flatten_with_ops(
         &cfg,

@@ -4,7 +4,7 @@ use super::super::venues::{
 };
 use crate::exchanges::arcus::{
     self, Account as ArcusAccount, ArcusSigner, CancelLease, ExecutionError, HistoryWindow,
-    Order as ArcusOrder, Side as ArcusSide,
+    Order as ArcusOrder,
 };
 use crate::runtime::app_harness::clock_to_monotonic_instant;
 use crate::strategy::arcus_rh_turnover::{CancelRpcOutcome, OrderSide};
@@ -89,7 +89,7 @@ impl<C: Clock + 'static> CanaryVenueApi for HttpFakeVenueApi<C> {
             bail!("HTTP {}: {}", status.as_u16(), v);
         }
         let ord: ArcusOrder = serde_json::from_value(v)?;
-        Ok(Some(ArcusOrderSnap::from_arcus(ord)))
+        ArcusOrderSnap::from_lookup(ord, self.market_id, order_id).map(Some)
     }
 
     async fn arcus_order_history(&self, from_us: u64) -> Result<Vec<ArcusOrderSnap>> {
@@ -105,7 +105,10 @@ impl<C: Clock + 'static> CanaryVenueApi for HttpFakeVenueApi<C> {
             bail!("HTTP {}: {}", status.as_u16(), v);
         }
         let orders: Vec<ArcusOrder> = serde_json::from_value(v["orders"].clone())?;
-        Ok(orders.into_iter().map(ArcusOrderSnap::from_arcus).collect())
+        orders
+            .into_iter()
+            .map(|ord| ArcusOrderSnap::from_market(ord, self.market_id))
+            .collect()
     }
 
     async fn arcus_fills(&self, window: &HistoryWindow) -> Result<Vec<ArcusFillSnap>> {
@@ -121,23 +124,7 @@ impl<C: Clock + 'static> CanaryVenueApi for HttpFakeVenueApi<C> {
             bail!("HTTP {}: {}", status.as_u16(), v);
         }
         let fills: Vec<arcus::Fill> = serde_json::from_value(v["fills"].clone())?;
-        Ok(fills
-            .into_iter()
-            .map(|f| ArcusFillSnap {
-                trade_id: f.trade_id,
-                order_id: f.order_id,
-                client_id: f.client_id,
-                market_id: f.market_id,
-                side: match f.side {
-                    ArcusSide::Buy => OrderSide::Buy,
-                    ArcusSide::Sell => OrderSide::Sell,
-                },
-                qty: f.size.to_f64().unwrap_or(f64::NAN),
-                price: f.price.to_f64().unwrap_or(f64::NAN),
-                fee_usd: f.fee.to_f64(),
-                created_at_us: f.created_at,
-            })
-            .collect())
+        Ok(fills.into_iter().map(ArcusFillSnap::from).collect())
     }
 
     async fn arcus_positions(&self) -> Result<f64> {

@@ -1,5 +1,5 @@
 use super::super::fills::{
-    FillsCursorState, FillsPollOutcome, FillsSyncCtx, PollFillsReq, WsEventCtx, apply_arcus_fill,
+    FillsCursorState, FillsPollOutcome, FillsSyncCtx, PollFillsReq, WsEventCtx, apply_arcus_fills,
     poll_arcus_fills_paginated,
 };
 use super::super::live::run_canary_live_with_api;
@@ -163,7 +163,7 @@ async fn underfunded_fills_backfill_defers_without_reading_or_moving_watermark()
         .map(|i| {
             json!({
                 "tradeId": format!("tr-{i:03}"), "orderId": "oid-x", "clientId": "c-x",
-                "marketId": 99, "side": "BUY", "size": "0.01", "price": "100.0",
+                "marketId": if i == 58 { 1 } else { 99 }, "side": "BUY", "size": "0.01", "price": "100.0",
                 "fee": "0", "role": "MAKER", "createdAt": base_ts + i * 1_000,
             })
         })
@@ -198,7 +198,7 @@ async fn underfunded_fills_backfill_defers_without_reading_or_moving_watermark()
     assert_eq!(out, FillsPollOutcome::Deferred);
     assert_eq!(cursor.last_fill_ts_us, base_ts);
     assert_eq!(cursor.last_fills_poll_ms, 0);
-    assert!(cursor.seen_trade_ids.is_empty());
+    assert!(cursor.applied.is_empty());
     assert!(
         !srv.state
             .lock()
@@ -222,7 +222,8 @@ async fn underfunded_fills_backfill_defers_without_reading_or_moving_watermark()
         .await
         .unwrap();
     assert_eq!(out, FillsPollOutcome::Complete);
-    assert_eq!(cursor.last_fill_ts_us, base_ts + 59 * 1_000);
+    assert_eq!(cursor.last_fill_ts_us, base_ts + 58 * 1_000);
+    assert_eq!(cursor.applied.len(), 1);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -546,7 +547,7 @@ async fn fills_pagination_exclusive_to_retrieves_boundary_fills_via_min_ts_plus_
     .await
     .unwrap();
     assert_eq!(out, FillsPollOutcome::Complete);
-    assert_eq!(cursor.seen_trade_ids.len(), 24);
+    assert_eq!(cursor.applied.len(), 24);
     assert_eq!(engine.metrics().passive_fills, 24);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -605,23 +606,24 @@ async fn ws_canceled_with_unapplied_partial_fill_keeps_reservation_until_fill_ap
     assert!((ord.unapplied_venue_fill_qty() - 0.4).abs() < 1e-12);
     assert_eq!(oms.due_reconcile_seqs(2_300, true), vec![1]);
 
-    apply_arcus_fill(
+    apply_arcus_fills(
         1,
-        &ArcusFillSnap {
+        [ArcusFillSnap {
             trade_id: "tr-cp".to_owned(),
             order_id: "oid-cp".to_owned(),
             client_id: Some(cid.to_owned()),
             market_id: 1,
             side: OrderSide::Buy,
-            qty: 0.4,
-            price: 100.0,
+            role: "MAKER".into(),
+            qty: Decimal::new(4, 1),
+            price: Decimal::from(100),
             fee_usd: None,
             created_at_us: 1_700_000_000_000_000,
-        },
+        }],
         &mut engine,
         &mut oms,
         &mut journal,
-        &mut cursor.seen_trade_ids,
+        &mut cursor,
         &clock,
     )
     .unwrap();
@@ -652,14 +654,15 @@ fn unparsable_fill_fails_closed_and_dedup_keys_on_order_and_trade() {
         client_id: None,
         market_id: 1,
         side: OrderSide::Buy,
-        qty: f64::NAN,
-        price: 100.0,
+        role: "MAKER".into(),
+        qty: Decimal::ZERO,
+        price: Decimal::from(100),
         fee_usd: None,
         created_at_us: 1_700_000_000_000_000,
     };
-    let err = apply_arcus_fill(
+    let err = apply_arcus_fills(
         1,
-        &fill,
+        [fill.clone()],
         &mut engine,
         &mut oms,
         &mut journal,
@@ -669,13 +672,13 @@ fn unparsable_fill_fails_closed_and_dedup_keys_on_order_and_trade() {
     .expect_err("an unparsable fill must fail closed");
     assert!(err.to_string().contains("unusable size/price"), "{err}");
     assert!(engine.is_halted());
-    assert!(seen.is_empty());
+    assert!(seen.applied.is_empty());
 
     let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
-    fill.qty = 0.1;
-    apply_arcus_fill(
+    fill.qty = Decimal::new(1, 1);
+    apply_arcus_fills(
         1,
-        &fill,
+        [fill.clone()],
         &mut engine,
         &mut oms,
         &mut journal,
@@ -683,9 +686,9 @@ fn unparsable_fill_fails_closed_and_dedup_keys_on_order_and_trade() {
         &clock,
     )
     .unwrap();
-    apply_arcus_fill(
+    apply_arcus_fills(
         1,
-        &fill,
+        [fill.clone()],
         &mut engine,
         &mut oms,
         &mut journal,
@@ -697,9 +700,9 @@ fn unparsable_fill_fails_closed_and_dedup_keys_on_order_and_trade() {
         order_id: "oid-b".to_owned(),
         ..fill.clone()
     };
-    apply_arcus_fill(
+    apply_arcus_fills(
         1,
-        &other_side,
+        [other_side.clone()],
         &mut engine,
         &mut oms,
         &mut journal,

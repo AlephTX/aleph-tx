@@ -1,4 +1,4 @@
-use super::{BasisTelemetry, Record};
+use super::BasisTelemetry;
 use crate::exchanges::arcus::{Fill, Side};
 use crate::exchanges::hyperliquid::UserFill;
 use crate::exchanges::lighter::private_ws::LighterWsFill;
@@ -16,6 +16,8 @@ pub(in crate::telemetry_sink) struct BasisFill {
     account_id: String,
     market_id: String,
     order_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    order_id_source: Option<&'static str>,
     trade_id: String,
     client_order_id: String,
     side: &'static str,
@@ -31,6 +33,22 @@ pub(in crate::telemetry_sink) struct BasisFill {
     #[serde(with = "rust_decimal::serde::str_option")]
     fee_usd: Option<Decimal>,
     fee_source: &'static str,
+}
+
+// Historical private trade frames use seconds; current Lighter trade timestamps use milliseconds.
+// A transaction watermark may be in microseconds. Retain only plausible Unix epoch units.
+fn lighter_fill_time_ms(fill: &LighterWsFill) -> Option<u64> {
+    fn epoch_ms(raw: u64) -> Option<u64> {
+        match raw {
+            1_000_000_000..10_000_000_000 => raw.checked_mul(1_000),
+            1_000_000_000_000..10_000_000_000_000 => Some(raw),
+            1_000_000_000_000_000..10_000_000_000_000_000 => Some(raw / 1_000),
+            _ => None,
+        }
+    }
+    fill.transaction_time
+        .and_then(epoch_ms)
+        .or_else(|| u64::try_from(fill.timestamp).ok().and_then(epoch_ms))
 }
 
 impl BasisTelemetry {
@@ -95,56 +113,60 @@ impl BasisTelemetry {
         // Arcus defines closedPnl in the quote currency, after deducting this per-fill fee.
         let mut fills: Vec<_> = trades.into_values().collect();
         fills.sort_by_key(|fill| fill.created_at);
-        for fill in fills {
-            let fee_usd = (quote == "USD").then_some(fill.fee);
-            self.sink.send(Record::BasisFill(BasisFill {
-                session_id: self.session_id.clone(),
-                venue: "arcus",
-                leg: "primary",
-                evidence_source: "arcus_order_fills",
-                account_id: account.to_string(),
-                market_id: intent.market_id.to_string(),
-                order_id: order_id.to_owned(),
-                trade_id: fill.trade_id.clone(),
-                client_order_id: intent.client_id.clone(),
-                side: match fill.side {
-                    Side::Buy => "buy",
-                    Side::Sell => "sell",
-                },
-                size: fill.size,
-                price: fill.price,
-                exchange_ts_ms: (fill.created_at > 0).then_some(fill.created_at / 1_000),
-                quote_asset: Some(quote.to_owned()),
-                fee_amount: Some(fill.fee),
-                fee_asset: Some(quote.to_owned()),
-                fee_usd,
-                fee_source: if fee_usd.is_some() {
-                    "reported"
-                } else {
-                    "unknown"
-                },
-            }));
-        }
+        let rows = fills
+            .into_iter()
+            .map(|fill| {
+                let fee_usd = (quote == "USD").then_some(fill.fee);
+                BasisFill {
+                    session_id: self.session_id.clone(),
+                    venue: "arcus",
+                    leg: "primary",
+                    evidence_source: "arcus_order_fills",
+                    account_id: account.to_string(),
+                    market_id: intent.market_id.to_string(),
+                    order_id: order_id.to_owned(),
+                    order_id_source: None,
+                    trade_id: fill.trade_id.clone(),
+                    client_order_id: intent.client_id.clone(),
+                    side: match fill.side {
+                        Side::Buy => "buy",
+                        Side::Sell => "sell",
+                    },
+                    size: fill.size,
+                    price: fill.price,
+                    exchange_ts_ms: (fill.created_at > 0).then_some(fill.created_at / 1_000),
+                    quote_asset: Some(quote.to_owned()),
+                    fee_amount: Some(fill.fee),
+                    fee_asset: Some(quote.to_owned()),
+                    fee_usd,
+                    fee_source: if fee_usd.is_some() {
+                        "reported"
+                    } else {
+                        "unknown"
+                    },
+                }
+            })
+            .collect();
+        self.sink.send_basis_fills(rows);
     }
 
     /// Emit verified Lighter private WS fills matching `coi` when their summed size equals `terminal_size`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn verified_lighter_fills(
         &self,
-        order_id: &str,
         client_order_id: &str,
         coi: i64,
         is_buy: bool,
         terminal_size: Decimal,
         quote: &str,
         fills: &[LighterWsFill],
-    ) {
-        if coi <= 0 || order_id.trim().is_empty() || terminal_size <= Decimal::ZERO {
-            return;
+    ) -> bool {
+        if coi <= 0 || client_order_id.trim().is_empty() || terminal_size <= Decimal::ZERO {
+            return false;
         }
         let quote = quote.trim();
         if quote.is_empty() {
-            return;
+            return false;
         }
         let quote = if quote.eq_ignore_ascii_case("USD") {
             "USD"
@@ -154,6 +176,7 @@ impl BasisTelemetry {
         let expected_market = self.hedge_market;
         let mut trades = BTreeMap::<i64, &LighterWsFill>::new();
         let mut total = Decimal::ZERO;
+        let mut order_index = None;
         for fill in fills {
             if fill.market_id != expected_market
                 || fill.order_is_ask_for_account(self.hedge_account) != Some(!is_buy)
@@ -168,17 +191,16 @@ impl BasisTelemetry {
             if fill_coi != Some(coi) {
                 continue;
             }
-            if fill
-                .tx_hash
-                .as_deref()
-                .map(str::trim)
-                .filter(|h| !h.is_empty())
-                .is_some_and(|h| h != order_id)
+            let side_order = if is_buy { fill.bid_id } else { fill.ask_id };
+            if side_order <= 0
+                || order_index
+                    .replace(side_order)
+                    .is_some_and(|prev| prev != side_order)
                 || fill.trade_id <= 0
                 || fill.size <= Decimal::ZERO
                 || fill.price <= Decimal::ZERO
             {
-                return;
+                return false;
             }
             if let Some(prev) = trades.insert(fill.trade_id, fill) {
                 if (
@@ -187,23 +209,29 @@ impl BasisTelemetry {
                     prev.maker_fee,
                     prev.taker_fee,
                     prev.transaction_time,
+                    prev.timestamp,
+                    prev.is_maker_ask,
+                    prev.tx_hash.as_deref(),
                 ) != (
                     fill.size,
                     fill.price,
                     fill.maker_fee,
                     fill.taker_fee,
                     fill.transaction_time,
+                    fill.timestamp,
+                    fill.is_maker_ask,
+                    fill.tx_hash.as_deref(),
                 ) {
-                    return;
+                    return false;
                 }
             } else if let Some(sum) = total.checked_add(fill.size) {
                 total = sum;
             } else {
-                return;
+                return false;
             }
         }
         if total != terminal_size {
-            return;
+            return false;
         }
         let mut verified: Vec<_> = trades.into_values().collect();
         verified.sort_by_key(|fill| {
@@ -213,16 +241,19 @@ impl BasisTelemetry {
                 fill.trade_id,
             )
         });
-        let mut prepared = Vec::with_capacity(verified.len());
+        let Some(order_index) = order_index else {
+            return false;
+        };
+        let mut rows = Vec::with_capacity(verified.len());
         for fill in verified {
             let (fee_amount, fee_asset, fee_source) =
                 match fill.fee_ppm_for_account(self.hedge_account) {
                     Some(ppm) => {
                         let Some(notional) = fill.size.checked_mul(fill.price) else {
-                            return;
+                            return false;
                         };
                         let Some(est_fee) = Decimal::new(ppm, 6).checked_mul(notional) else {
-                            return;
+                            return false;
                         };
                         (
                             Some(est_fee.normalize()),
@@ -232,23 +263,17 @@ impl BasisTelemetry {
                     }
                     None => (None, None, "missing"),
                 };
-            prepared.push((fill, fee_amount, fee_asset, fee_source));
-        }
-        for (fill, fee_amount, fee_asset, fee_source) in prepared {
-            let exchange_ts_ms = fill.transaction_time.filter(|&t| t > 0).or_else(|| {
-                u64::try_from(fill.timestamp)
-                    .ok()
-                    .filter(|&t| t > 0)
-                    .map(|t| t.saturating_mul(1_000))
-            });
-            self.sink.send(Record::BasisFill(BasisFill {
+
+            let exchange_ts_ms = lighter_fill_time_ms(fill);
+            rows.push(BasisFill {
                 session_id: self.session_id.clone(),
                 venue: "lighter",
                 leg: "hedge",
                 evidence_source: "lighter_ws_fills",
                 account_id: self.hedge_account.to_string(),
                 market_id: self.hedge_market.to_string(),
-                order_id: order_id.to_owned(),
+                order_id: order_index.to_string(),
+                order_id_source: Some("venue_order_index"),
                 trade_id: fill.trade_id.to_string(),
                 client_order_id: client_order_id.to_owned(),
                 side: if is_buy { "buy" } else { "sell" },
@@ -260,8 +285,9 @@ impl BasisTelemetry {
                 fee_asset,
                 fee_usd: None,
                 fee_source,
-            }));
+            });
         }
+        self.sink.send_basis_fills(rows)
     }
 
     /// Emit verified Hyperliquid `userFills` WS fills when their summed size equals `terminal_size`.
@@ -337,8 +363,9 @@ impl BasisTelemetry {
         verified.sort_by_key(|(fill, _, _, _)| (fill.time, fill.tid));
         let market_id = self.primary_market.to_string();
         let side_str = if is_buy { "buy" } else { "sell" };
-        for (fill, sz, px, fee) in verified {
-            self.sink.send(Record::BasisFill(BasisFill {
+        let rows = verified
+            .into_iter()
+            .map(|(fill, sz, px, fee)| BasisFill {
                 session_id: self.session_id.clone(),
                 venue: self.primary_venue,
                 leg: "primary",
@@ -346,6 +373,7 @@ impl BasisTelemetry {
                 account_id: account_id.clone(),
                 market_id: market_id.clone(),
                 order_id: order_id.to_string(),
+                order_id_source: None,
                 trade_id: fill.tid.to_string(),
                 client_order_id: client_order_id.to_owned(),
                 side: side_str,
@@ -362,9 +390,9 @@ impl BasisTelemetry {
                     .map(str::to_owned),
                 fee_usd: None,
                 fee_source: "unknown",
-            }));
-        }
-        true
+            })
+            .collect();
+        self.sink.send_basis_fills(rows)
     }
 }
 

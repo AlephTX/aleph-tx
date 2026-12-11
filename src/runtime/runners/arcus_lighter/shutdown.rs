@@ -1,3 +1,5 @@
+#[path = "shutdown_history.rs"]
+mod shutdown_history;
 use super::arcus_exec::ArcusAccountEvidence;
 use super::live_exec::{LiveExecCtx, TrackedReservation, flatten_residual_positions_live};
 use super::venues::{fetch_fresh_books_for_shutdown, parse_arcus_position};
@@ -92,7 +94,7 @@ async fn reconcile_pending_reservations(
     now_ms: u64,
     lt_open_ok: Option<&[crate::exchanges::lighter::trading::OrderDetail]>,
     lt_pos_ok: Option<&crate::exchanges::lighter::trading::PositionEvidence>,
-    arc_open: &[crate::exchanges::arcus::Order],
+    arc_open: Option<&[crate::exchanges::arcus::Order]>,
     arc_inv: Option<Decimal>,
 ) {
     if ctx.active_reservations.is_empty() {
@@ -132,20 +134,45 @@ async fn reconcile_pending_reservations(
             .get(k)
             .is_some_and(|r| r.meta.leg == SequentialLeg::Entropy)
     });
-    let (arc_hist, arc_fills) = if arc_needs {
+    let (arc_hist, arc_fills) = if arc_needs && arc_open.is_some() {
         let (h, f) = tokio::join!(
-            handles.arc_info.order_history_scoped(
-                &handles.arc_account,
-                &win,
-                Some(handles.arc_market.market_id),
-                &[],
+            shutdown_history::complete_window(
+                win.clone(),
+                |window| async move {
+                    handles
+                        .arc_info
+                        .order_history_scoped(
+                            &handles.arc_account,
+                            &window,
+                            Some(handles.arc_market.market_id),
+                            &[],
+                        )
+                        .await
+                },
+                |row| row.updated_at
             ),
-            handles.arc_info.fills_scoped(
-                &handles.arc_account,
-                &win,
-                Some(handles.arc_market.market_id),
+            shutdown_history::complete_window(
+                win,
+                |window| async move {
+                    handles
+                        .arc_info
+                        .fills_scoped(
+                            &handles.arc_account,
+                            &window,
+                            Some(handles.arc_market.market_id),
+                        )
+                        .await
+                },
+                |row| row.created_at
             ),
         );
+        if h.is_err() || f.is_err() {
+            tracing::warn!(
+                history_complete = h.is_ok(),
+                fills_complete = f.is_ok(),
+                "Arcus shutdown history incomplete; retaining unresolved reservations"
+            );
+        }
         (h.ok(), f.ok())
     } else {
         (None, None)
@@ -159,8 +186,8 @@ async fn reconcile_pending_reservations(
         };
         match tr.meta.leg {
             SequentialLeg::Entropy => {
-                if let (Some(h), Some(f), Some(inv_a)) =
-                    (arc_hist.as_deref(), arc_fills.as_deref(), arc_inv)
+                if let (Some(h), Some(f), Some(inv_a), Some(arc_open)) =
+                    (arc_hist.as_deref(), arc_fills.as_deref(), arc_inv, arc_open)
                 {
                     let intent = ArcusLegIntent {
                         market_id: handles.arc_market.market_id,
@@ -299,13 +326,7 @@ async fn reconcile_pending_reservations(
         }
     }
     if let Some(sink) = ctx.telemetry.as_ref() {
-        record_shutdown_lighter_fills(
-            sink,
-            handles.lt_ws.lighter_ws.as_ref(),
-            &settled_lighter,
-            now_ms,
-        )
-        .await;
+        record_shutdown_lighter_fills(sink, &settled_lighter, now_ms);
     }
 }
 
@@ -315,15 +336,11 @@ async fn verify_round_once(
     verify_ms: u64,
 ) -> (Decimal, Decimal) {
     let handles = ctx.handles;
-    let win = HistoryWindow {
-        limit: Some(500),
-        ..HistoryWindow::default()
-    };
     let (open_arc_res, open_lt_res, arc_pos_res, lt_pos_res) = tokio::join!(
-        handles.arc_info.open_orders_scoped(
+        handles.arc_info.complete_market_open_orders(
             &handles.arc_account,
-            &win,
-            Some(handles.arc_market.market_id),
+            handles.arc_market.market_id,
+            500,
         ),
         handles
             .lt_ws
@@ -337,13 +354,12 @@ async fn verify_round_once(
         .as_ref()
         .ok()
         .map(|m| parse_arcus_position(m, handles.arc_market.market_id));
-    let arc_open_vec = open_arc_res.as_ref().ok().map(Vec::as_slice).unwrap_or(&[]);
     reconcile_pending_reservations(
         ctx,
         verify_ms,
         open_lt_res.as_deref().ok(),
         lt_pos_res.as_ref().ok(),
-        arc_open_vec,
+        open_arc_res.as_deref().ok(),
         arc_inv,
     )
     .await;

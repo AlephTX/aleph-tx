@@ -17,6 +17,9 @@ use crate::runtime::app_harness::{
 };
 use crate::runtime::live_dispatch::default_live_exposure_ledger;
 use crate::runtime::live_gateway::{DirectLegGatewayBackend, LiveVenueGateway};
+use crate::runtime::runners::entropy_lighter::hl_fill_telemetry::{
+    drain_pending_lighter_fills, flush_one_lighter_fill,
+};
 use crate::runtime::runners::entropy_lighter::latency_summary::emit_latency_histogram_summary;
 use crate::runtime::runners::entropy_lighter::live_exec::{
     estimate_leg_fee_usd, flat_tol_for_step,
@@ -685,6 +688,11 @@ pub async fn run_canary_live(
                 );
                 emit_latency_histogram_summary("arcus_lighter_basis", &cfg.hl_coin, "heartbeat", exec_ctx.gateway.latency_histogram());
             }
+            if let Some(sink) = exec_ctx.telemetry.as_ref() {
+                flush_one_lighter_fill(
+                    sink, handles.lt_ws.lighter_ws.as_ref(), clock.now_unix_ms(), false,
+                );
+            }
             tokio::time::sleep(Duration::from_millis(cfg.poll_interval_ms)).await;
         }
     }
@@ -702,6 +710,10 @@ pub async fn run_canary_live(
     )
     .await;
     let telemetry = exec_ctx.telemetry.take();
+    if let Some(sink) = telemetry.as_ref() {
+        drain_pending_lighter_fills(sink, handles.lt_ws.lighter_ws.as_ref(), clock.now_unix_ms())
+            .await;
+    }
     emit_latency_histogram_summary(
         "arcus_lighter_basis",
         &cfg.hl_coin,
