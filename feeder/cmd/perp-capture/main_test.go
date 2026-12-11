@@ -796,3 +796,115 @@ func TestClockRefreshAnchoredScheduleSurvivesUnexpectedDisconnect(t *testing.T) 
 		t.Fatalf("expected anchored clock_refresh near 120ms (no disconnect drift), fired at %dms", refreshOffsetMs)
 	}
 }
+
+func parseSystemdPerpCaptureArgs(t *testing.T, unitPath string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(unitPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", unitPath, err)
+	}
+	lines := strings.Split(string(raw), "\n")
+	var tokens []string
+	inExec := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if !inExec {
+			if strings.HasPrefix(trimmed, "ExecStart=") {
+				inExec = true
+				trimmed = strings.TrimPrefix(trimmed, "ExecStart=")
+			} else {
+				continue
+			}
+		}
+		cont := strings.HasSuffix(trimmed, `\`)
+		part := strings.TrimSpace(strings.TrimSuffix(trimmed, `\`))
+		if part != "" {
+			tokens = append(tokens, strings.Fields(part)...)
+		}
+		if !cont {
+			break
+		}
+	}
+	sep := -1
+	for i, tok := range tokens {
+		if tok == "--" {
+			sep = i
+			break
+		}
+	}
+	if sep < 0 || sep+1 >= len(tokens) {
+		t.Fatalf("missing '--' perp-capture args in %s: %v", unitPath, tokens)
+	}
+	return tokens[sep+1:]
+}
+
+func TestValidateCaptureSourcesContract(t *testing.T) {
+	valid := []subscription{
+		{source: "arcus_funding", url: "https://api.arcus.xyz/v1/markets", coins: []string{"NVDA-USD"}, interval: time.Minute},
+		{source: "hyperliquid", url: "wss://api.hyperliquid.xyz/ws", coins: []string{"BTC"}},
+		{source: "binance", market: "BTCUSDT", url: "wss://fstream.binance.com/ws"},
+		{source: "lighter", url: "wss://mainnet.zklighter.elliot.ai/stream", clockProbe: true},
+	}
+	if err := validateCaptureSources(valid); err != nil {
+		t.Fatalf("valid contract rejected: %v", err)
+	}
+	for _, bad := range []struct {
+		name string
+		sub  subscription
+	}{
+		{"unknown_source", subscription{source: "mystery", url: "wss://example.com"}},
+		{"missing_url", subscription{source: "binance", market: "BTCUSDT"}},
+		{"arcus_funding_no_coins", subscription{source: "arcus_funding", url: "https://api.arcus.xyz/v1/markets", interval: time.Minute}},
+		{"arcus_funding_zero_interval", subscription{source: "arcus_funding", url: "https://api.arcus.xyz/v1/markets", coins: []string{"NVDA-USD"}}},
+		{"per_coin_no_coins", subscription{source: "hyperliquid_trades", url: "wss://api.hyperliquid.xyz/ws"}},
+		{"binance_no_market", subscription{source: "binance", url: "wss://fstream.binance.com/ws"}},
+		{"probe_non_lighter", subscription{source: "binance", url: "wss://fstream.binance.com/ws", clockProbe: true}},
+	} {
+		if err := validateCaptureSources([]subscription{bad.sub}); err == nil {
+			t.Fatalf("%s unexpectedly accepted", bad.name)
+		}
+	}
+	if err := validateCaptureSources([]subscription{
+		{source: "binance", market: "BTCUSDT", url: "wss://fstream.binance.com/ws"},
+		{source: "binance", market: "BTCUSDT", url: "wss://fstream.binance.com/ws"},
+	}); err == nil {
+		t.Fatal("duplicate worker key accepted")
+	}
+}
+
+func TestCheckModeValidatesProductionSystemdUnits(t *testing.T) {
+	for _, unit := range []string{
+		"aleph-perp-capture-bulk.service",
+		"aleph-perp-capture-crypto.service",
+		"aleph-perp-capture-rwa.service",
+	} {
+		args := parseSystemdPerpCaptureArgs(t, filepath.Join("..", "..", "..", "deploy", "oasis", unit))
+		var out strings.Builder
+		if err := runArgs(append([]string{"-check"}, args...), &out); err != nil {
+			t.Fatalf("%s failed -check: %v", unit, err)
+		}
+		var payload struct {
+			Status  string `json:"status"`
+			Sources int    `json:"sources"`
+		}
+		if err := json.Unmarshal([]byte(out.String()), &payload); err != nil || payload.Status != "OK" || payload.Sources == 0 {
+			t.Fatalf("%s unexpected -check output %q (err=%v)", unit, out.String(), err)
+		}
+	}
+
+	var extOut strings.Builder
+	if err := runArgs([]string{"-check", "-extended", "BTC-USD", "-extended-index"}, &extOut); err != nil {
+		t.Fatalf("-check with -extended offline failed: %v", err)
+	}
+	for _, badArgs := range [][]string{
+		{"-check"},
+		{"-check", "-extended-index"},
+		{"-check", "-hl-fast-book"},
+		{"-check", "-lighter-trades"},
+		{"-check", "-binance", "BTCUSDT,BTCUSDT"},
+	} {
+		if err := runArgs(badArgs, &extOut); err == nil {
+			t.Fatalf("expected invalid flags %v to fail -check", badArgs)
+		}
+	}
+}

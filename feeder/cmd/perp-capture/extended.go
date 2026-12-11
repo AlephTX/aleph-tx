@@ -38,6 +38,29 @@ func extendedSubscriptions(ctx context.Context, raw string, withIndex bool) ([]s
 	return extendedMarkets(io.LimitReader(response.Body, 1<<20), markets, withIndex)
 }
 
+func extendedOfflineSubscriptions(raw string, withIndex bool) ([]subscription, error) {
+	markets, err := perpetualSymbols(raw)
+	if err != nil {
+		return nil, err
+	}
+	return buildExtendedFeeds(markets, withIndex), nil
+}
+
+func buildExtendedFeeds(markets []string, withIndex bool) []subscription {
+	stream := "wss://" + extendedHost + "/stream.extended.exchange/v1/"
+	var feeds []subscription
+	for _, market := range markets {
+		feeds = append(feeds,
+			subscription{source: "extended", market: market, url: stream + "orderbooks/" + market},
+			subscription{source: "extended_trades", market: market, url: stream + "publicTrades/" + market},
+		)
+		if withIndex {
+			feeds = append(feeds, subscription{source: "extended_index", market: market, url: stream + "prices/index/" + market})
+		}
+	}
+	return feeds
+}
+
 func extendedMarkets(body io.Reader, markets []string, withIndex bool) ([]subscription, error) {
 	var result struct {
 		Status string
@@ -54,21 +77,12 @@ func extendedMarkets(body io.Reader, markets []string, withIndex bool) ([]subscr
 	for _, m := range result.Data {
 		eligible[m.Name] = m.Active && m.Status == "ACTIVE" && m.Type == "PERPETUAL" && m.IsRFQ != nil && !*m.IsRFQ
 	}
-	var feeds []subscription
 	for _, market := range markets {
 		if !eligible[market] {
 			return nil, fmt.Errorf("Extended %s requires active perpetual CLOB metadata", market)
 		}
-		stream := "wss://" + extendedHost + "/stream.extended.exchange/v1/"
-		feeds = append(feeds,
-			subscription{source: "extended", market: market, url: stream + "orderbooks/" + market},
-			subscription{source: "extended_trades", market: market, url: stream + "publicTrades/" + market},
-		)
-		if withIndex {
-			feeds = append(feeds, subscription{source: "extended_index", market: market, url: stream + "prices/index/" + market})
-		}
 	}
-	return feeds, nil
+	return buildExtendedFeeds(markets, withIndex), nil
 }
 
 func extendedPublication(raw []byte, source subscription, previous uint64) (uint64, error) {

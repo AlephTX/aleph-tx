@@ -226,6 +226,9 @@ fi
 "$python_bin" -E -S -B "$dest/scripts/flywheel_sync.py" ship-public --help >/dev/null
 "$python_bin" -E -S -B "$dest/scripts/aleph_sealed_eval_gateway.py" --help >/dev/null
 "$python_bin" -E -S -B "$dest/preflight_node.py" --help >/dev/null
+"$dest/bin/perp-capture" -check -binance BTCUSDT -arcus-ws NVDA-USD -arcus-trades -arcus-funding-interval 5m \
+  -hyperliquid io:NVDA -hl-fast-book -hl-trades -hl-funding-interval 5m \
+  -lighter 110 -lighter-trades -lighter-robinhood 15 -lighter-robinhood-trades -lighter-clock-refresh 4m >/dev/null
 
 # A dry replay checks the deployed executable and native loader before switching releases.
 LD_LIBRARY_PATH="$dest/lib" "$dest/bin/cross_venue" perp-replay "$dest/examples/crypto_funding_paper.json" >/dev/null

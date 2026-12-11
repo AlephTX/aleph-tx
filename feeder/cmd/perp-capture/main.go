@@ -554,6 +554,38 @@ func captureWithRotation(ctx context.Context, sources []subscription, out syncWr
 	return captureWithOptions(ctx, sources, out, rolling, "", precise, segmentDuration, false)
 }
 
+type finalizationKind uint8
+
+const (
+	finalizeSingleMarket finalizationKind = iota
+	finalizePerCoin
+	finalizeArcusFunding
+)
+
+func sourceFinalizationKind(source string) (finalizationKind, bool) {
+	switch source {
+	case "arcus_funding":
+		return finalizeArcusFunding, true
+	case "hyperliquid", "hyperliquid_funding", "hyperliquid_trades", "arcus_trades":
+		return finalizePerCoin, true
+	case "lighter", "lighter_trades", "lighter_robinhood", "lighter_robinhood_trades",
+		"coinbase", "arcus", "bulk", "hyperliquid_snapshot", "arcus_snapshot", "bulk_snapshot",
+		"extended", "extended_trades", "extended_index", "backpack", "binance":
+		return finalizeSingleMarket, true
+	default:
+		return 0, false
+	}
+}
+
+func sourceRequiresExplicitMarket(source string) bool {
+	switch source {
+	case "extended", "extended_trades", "extended_index", "backpack", "binance":
+		return true
+	default:
+		return false
+	}
+}
+
 func validateUniqueWorkerKeys(sources []subscription) error {
 	type workerKey struct {
 		source     string
@@ -571,8 +603,44 @@ func validateUniqueWorkerKeys(sources []subscription) error {
 	return nil
 }
 
-func captureWithOptions(ctx context.Context, sources []subscription, out syncWriter, rolling *rollingCaptureOutput, outputPath string, precise bool, segmentDuration time.Duration, premiumLog1m bool) error {
+func validateCaptureSources(sources []subscription) error {
 	if err := validateUniqueWorkerKeys(sources); err != nil {
+		return err
+	}
+	for _, s := range sources {
+		if s.url == "" {
+			return fmt.Errorf("capture source %s (%q) missing endpoint URL", s.source, s.market)
+		}
+		if s.clockProbe {
+			if !isLighterBookSource(s.source) {
+				return fmt.Errorf("clock probe is only supported for Lighter domains, got %s", s.source)
+			}
+			continue
+		}
+		kind, ok := sourceFinalizationKind(s.source)
+		if !ok {
+			return fmt.Errorf("unsupported capture source %q", s.source)
+		}
+		switch kind {
+		case finalizeArcusFunding:
+			if len(s.coins) == 0 || s.interval <= 0 {
+				return fmt.Errorf("capture source %s requires non-empty coins and positive interval", s.source)
+			}
+		case finalizePerCoin:
+			if len(s.coins) == 0 {
+				return fmt.Errorf("capture source %s requires non-empty coins for per-coin finalization", s.source)
+			}
+		case finalizeSingleMarket:
+			if sourceRequiresExplicitMarket(s.source) && s.market == "" {
+				return fmt.Errorf("capture source %s requires non-empty market", s.source)
+			}
+		}
+	}
+	return nil
+}
+
+func captureWithOptions(ctx context.Context, sources []subscription, out syncWriter, rolling *rollingCaptureOutput, outputPath string, precise bool, segmentDuration time.Duration, premiumLog1m bool) error {
+	if err := validateCaptureSources(sources); err != nil {
 		return err
 	}
 	if rolling != nil {
@@ -777,7 +845,12 @@ func captureWithOptions(ctx context.Context, sources []subscription, out syncWri
 		if source.clockProbe {
 			continue
 		}
-		if source.source == "arcus_funding" {
+		kind, ok := sourceFinalizationKind(source.source)
+		if !ok {
+			return fmt.Errorf("unsupported capture source %q", source.source)
+		}
+		switch kind {
+		case finalizeArcusFunding:
 			for _, coin := range source.coins {
 				got := arcusCoverage[coin]
 				if got&arcusMarketContext == 0 {
@@ -787,20 +860,16 @@ func captureWithOptions(ctx context.Context, sources []subscription, out syncWri
 					return fmt.Errorf("no funding history from arcus_funding %s", coin)
 				}
 			}
-			continue
-		}
-		market := source.market
-		if source.source == "hyperliquid" || source.source == "hyperliquid_funding" ||
-			source.source == "hyperliquid_trades" || source.source == "arcus_trades" {
+		case finalizePerCoin:
 			for _, coin := range source.coins {
 				if counts[source.source+"\x00"+coin] == 0 {
 					return fmt.Errorf("no publications from %s %s", source.source, coin)
 				}
 			}
-			continue
-		}
-		if counts[source.source+"\x00"+market] == 0 {
-			return fmt.Errorf("no publications from %s %s", source.source, source.market)
+		case finalizeSingleMarket:
+			if counts[source.source+"\x00"+source.market] == 0 {
+				return fmt.Errorf("no publications from %s %s", source.source, source.market)
+			}
 		}
 	}
 	if pLog != nil {
@@ -839,39 +908,47 @@ func captureWithOptions(ctx context.Context, sources []subscription, out syncWri
 	return nil
 }
 
-func run() error {
-	binance := flag.String("binance", "", "comma-separated Binance USD-M USDT symbols; enables precise timing for all sources")
-	precise := flag.Bool("precise-times", false, "record process identity, sequence, connection epoch and wall/monotonic nanoseconds")
-	lighter := flag.String("lighter", "", "comma-separated Lighter market IDs")
-	rh := flag.String("lighter-robinhood", "", "comma-separated Robinhood Chain Lighter market IDs (independent domain)")
-	rhTrades := flag.Bool("lighter-robinhood-trades", false, "record Robinhood Chain Lighter public trades")
-	lighterTrades := flag.Bool("lighter-trades", false, "record Lighter public trades on a separate connection")
-	extended := flag.String("extended", "", "comma-separated active Extended CLOB perpetuals for public depth and trades")
-	backpack := flag.String("backpack", "", "comma-separated Backpack USDC perpetuals for public depth, trades and mark prices")
-	extendedIndex := flag.Bool("extended-index", false, "record Extended public index prices for the selected markets")
-	hl := flag.String("hyperliquid", "", "comma-separated Hyperliquid core or HIP-3 coins")
-	hlTrades := flag.Bool("hl-trades", false, "record Hyperliquid public trades and subscription acknowledgments")
-	hlFunding := flag.Duration("hl-funding-interval", 0, "poll public Hyperliquid funding history (minimum 1m)")
-	coinbase := flag.String("coinbase", "", "comma-separated Coinbase spot products")
-	arcus := flag.String("arcus", "", "comma-separated Arcus perpetuals for 1s REST snapshots")
-	bulk := flag.String("bulk", "", "comma-separated BULK perpetuals for 1s REST snapshots")
-	arcusWS := flag.String("arcus-ws", "", "comma-separated Arcus perpetuals for WebSocket L2 books and event-driven BBO")
-	arcusTrades := flag.Bool("arcus-trades", false, "record Arcus public trades and subscription acknowledgments")
-	arcusFunding := flag.Duration("arcus-funding-interval", 0, "poll public Arcus /v1/markets context and /v1/fundingRates history (minimum 1m)")
-	premiumLog1m := flag.Bool("premium-log-1m", false, "write lightweight 17-column 1-minute cross-venue premium & executable-edge CSV sidecar")
-	bulkWS := flag.String("bulk-ws", "", "comma-separated BULK perpetuals for WebSocket L2 snapshots")
-	snapshotInterval := flag.Duration("hl-snapshot-interval", 0, "optional Hyperliquid REST L2 interval")
-	hlFastBook := flag.Bool("hl-fast-book", false, "request Hyperliquid's fast five-level WebSocket book")
-	clockRefresh := flag.Duration("lighter-clock-refresh", 0, "renew the Lighter connection and clock evidence periodically")
-	staggerRefresh := flag.Bool("stagger-lighter-clock-refresh", false, "offset Robinhood book refreshes by half the Core interval")
-	clockProbe := flag.Bool("lighter-clock-probe", false, "probe Lighter clock evidence on an auxiliary WebSocket without disconnecting the primary stream")
-	idleReadTimeout := flag.Duration("idle-read-timeout", 30*time.Second, "per-message WebSocket read timeout for non-trade streams (0 disables app timeout while 15s Ping/Pong keepalive remains active)")
-	duration := flag.Duration("duration", time.Minute, "recording duration")
-	segmentDuration := flag.Duration("segment-duration", 0, "optional in-process rolling segment duration (e.g. 1h); 0 writes a single file")
-	path := flag.String("output", "", "new output NDJSON file (or base stem for rolling segments)")
-	compressed := flag.Bool("gzip", false, "stream gzip-compressed NDJSON to the output file")
-	flag.Parse()
-	if *path == "" || *duration < time.Second || *duration > 24*time.Hour {
+func runArgs(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("perp-capture", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	binance := fs.String("binance", "", "comma-separated Binance USD-M USDT symbols; enables precise timing for all sources")
+	precise := fs.Bool("precise-times", false, "record process identity, sequence, connection epoch and wall/monotonic nanoseconds")
+	lighter := fs.String("lighter", "", "comma-separated Lighter market IDs")
+	rh := fs.String("lighter-robinhood", "", "comma-separated Robinhood Chain Lighter market IDs (independent domain)")
+	rhTrades := fs.Bool("lighter-robinhood-trades", false, "record Robinhood Chain Lighter public trades")
+	lighterTrades := fs.Bool("lighter-trades", false, "record Lighter public trades on a separate connection")
+	extended := fs.String("extended", "", "comma-separated active Extended CLOB perpetuals for public depth and trades")
+	backpack := fs.String("backpack", "", "comma-separated Backpack USDC perpetuals for public depth, trades and mark prices")
+	extendedIndex := fs.Bool("extended-index", false, "record Extended public index prices for the selected markets")
+	hl := fs.String("hyperliquid", "", "comma-separated Hyperliquid core or HIP-3 coins")
+	hlTrades := fs.Bool("hl-trades", false, "record Hyperliquid public trades and subscription acknowledgments")
+	hlFunding := fs.Duration("hl-funding-interval", 0, "poll public Hyperliquid funding history (minimum 1m)")
+	coinbase := fs.String("coinbase", "", "comma-separated Coinbase spot products")
+	arcus := fs.String("arcus", "", "comma-separated Arcus perpetuals for 1s REST snapshots")
+	bulk := fs.String("bulk", "", "comma-separated BULK perpetuals for 1s REST snapshots")
+	arcusWS := fs.String("arcus-ws", "", "comma-separated Arcus perpetuals for WebSocket L2 books and event-driven BBO")
+	arcusTrades := fs.Bool("arcus-trades", false, "record Arcus public trades and subscription acknowledgments")
+	arcusFunding := fs.Duration("arcus-funding-interval", 0, "poll public Arcus /v1/markets context and /v1/fundingRates history (minimum 1m)")
+	premiumLog1m := fs.Bool("premium-log-1m", false, "write lightweight 17-column 1-minute cross-venue premium & executable-edge CSV sidecar")
+	bulkWS := fs.String("bulk-ws", "", "comma-separated BULK perpetuals for WebSocket L2 snapshots")
+	snapshotInterval := fs.Duration("hl-snapshot-interval", 0, "optional Hyperliquid REST L2 interval")
+	hlFastBook := fs.Bool("hl-fast-book", false, "request Hyperliquid's fast five-level WebSocket book")
+	clockRefresh := fs.Duration("lighter-clock-refresh", 0, "renew the Lighter connection and clock evidence periodically")
+	staggerRefresh := fs.Bool("stagger-lighter-clock-refresh", false, "offset Robinhood book refreshes by half the Core interval")
+	clockProbe := fs.Bool("lighter-clock-probe", false, "probe Lighter clock evidence on an auxiliary WebSocket without disconnecting the primary stream")
+	idleReadTimeout := fs.Duration("idle-read-timeout", 30*time.Second, "per-message WebSocket read timeout for non-trade streams (0 disables app timeout while 15s Ping/Pong keepalive remains active)")
+	duration := fs.Duration("duration", time.Minute, "recording duration")
+	segmentDuration := fs.Duration("segment-duration", 0, "optional in-process rolling segment duration (e.g. 1h); 0 writes a single file")
+	path := fs.String("output", "", "new output NDJSON file (or base stem for rolling segments)")
+	compressed := fs.Bool("gzip", false, "stream gzip-compressed NDJSON to the output file")
+	checkOnly := fs.Bool("check", false, "validate flags and capture source contracts offline without connecting or writing files")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	if (!*checkOnly && *path == "") || *duration < time.Second || *duration > 24*time.Hour {
 		return errors.New("provide -output and a duration from 1s to 24h")
 	}
 	if *segmentDuration < 0 || (*segmentDuration > 0 && (*segmentDuration < time.Second || *segmentDuration > *duration)) {
@@ -928,11 +1005,17 @@ func run() error {
 		sources = append(sources, source)
 	}
 	if *extended != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		extra, err := extendedSubscriptions(ctx, *extended, *extendedIndex)
-		cancel()
-		if err != nil {
-			return err
+		var extra []subscription
+		var extErr error
+		if *checkOnly {
+			extra, extErr = extendedOfflineSubscriptions(*extended, *extendedIndex)
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			extra, extErr = extendedSubscriptions(ctx, *extended, *extendedIndex)
+			cancel()
+		}
+		if extErr != nil {
+			return extErr
 		}
 		sources = append(sources, extra...)
 	}
@@ -966,6 +1049,20 @@ func run() error {
 		staggerLighterClockRefresh(sources, time.Now())
 	}
 	usePrecise := *precise || *binance != "" || *segmentDuration > 0
+	if err := validateCaptureSources(sources); err != nil {
+		return err
+	}
+	if *checkOnly {
+		return json.NewEncoder(stdout).Encode(struct {
+			Status  string `json:"status"`
+			Sources int    `json:"sources"`
+			Precise bool   `json:"precise"`
+		}{
+			Status:  "OK",
+			Sources: len(sources),
+			Precise: usePrecise,
+		})
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, *duration)
@@ -985,6 +1082,10 @@ func run() error {
 		return err
 	}
 	return errors.Join(captureWithOptions(ctx, sources, out, nil, *path, usePrecise, 0, *premiumLog1m), out.Close())
+}
+
+func run() error {
+	return runArgs(os.Args[1:], os.Stdout)
 }
 
 func main() {
