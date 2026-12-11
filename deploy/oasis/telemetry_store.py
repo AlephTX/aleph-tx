@@ -46,7 +46,9 @@ SEQUENTIAL_PRIMARY = {"arcus_lighter_basis": "arcus", "trade_xyz_lighter_basis":
 BASIS_FILL_SOURCES = {
     ("arcus_lighter_basis", "primary"): ("arcus", "arcus_order_fills"),
     ("arcus_lighter_basis", "hedge"): ("lighter", "lighter_ws_fills"),
+    ("entropy_lighter_basis", "primary"): ("entropy", "hl_user_fills"),
     ("entropy_lighter_basis", "hedge"): ("lighter", "lighter_ws_fills"),
+    ("trade_xyz_lighter_basis", "primary"): ("trade_xyz", "hl_user_fills"),
     ("trade_xyz_lighter_basis", "hedge"): ("lighter", "lighter_ws_fills"),
 }
 BASIS_REPORTED_FEE_SOURCES = {"arcus_order_fills"}
@@ -211,10 +213,24 @@ def positive_int(value):
     return value
 
 
+HL_BASIS_EXCHANGES = frozenset({"entropy_lighter_basis", "trade_xyz_lighter_basis"})
+
+
 def basis_id(value):
     """Arcus account and market indices use canonical decimal text."""
     return value if isinstance(value, str) and value.isascii() and value.isdigit() \
         and len(value) <= 40 and (value == "0" or not value.startswith("0")) else None
+
+
+def basis_account_id(exchange, value):
+    """HL routes use canonical 42-char lowercase hex addresses; Arcus uses canonical decimal text."""
+    if exchange in HL_BASIS_EXCHANGES:
+        if isinstance(value, str) and len(value) == 42 and value.startswith("0x"):
+            body = value[2:]
+            if all(c in "0123456789abcdef" for c in body):
+                return value
+        return None
+    return basis_id(value)
 
 
 def venue_id(value):
@@ -389,7 +405,7 @@ class TelemetryStore:
                 " ON CONFLICT(session_id) DO NOTHING",
                 (sid, record.get("network"), record.get("exchange"), record.get("symbol"),
                  record.get("market_id"), record.get("account"), record.get("hedge_account"), ts, ts,
-                 record.get("systemd_unit"), basis_id(record.get("primary_account_id")),
+                 record.get("systemd_unit"), basis_account_id(record.get("exchange"), record.get("primary_account_id")),
                  basis_id(record.get("primary_market_id")), basis_id(record.get("hedge_market_id"))))
             return
         if kind == "basis_fill":
@@ -880,10 +896,11 @@ class TelemetryStore:
         sequential_primary = SEQUENTIAL_PRIMARY.get(session["exchange"])
         primary_missing = session["exchange"] == "arcus_xyz_basis" or sequential_primary is not None
         if primary_missing:
-            has_arcus_source = session["exchange"] == "arcus_lighter_basis" \
+            has_primary_source = (session["exchange"], "primary") in BASIS_FILL_SOURCES \
                 and session.get("primary_account_id") is not None and session.get("primary_market_id") is not None
-            missing.append("arcus_fill_ledger_incomplete" if has_arcus_source else
-                           (sequential_primary or "arcus") + "_fill_ledger")
+            primary_label = sequential_primary or "arcus"
+            missing.append(f"{primary_label}_fill_ledger_incomplete" if has_primary_source
+                           else f"{primary_label}_fill_ledger")
             lighter.update(realized="unknown", fees="unknown", unrealized="unknown", quality="unknown")
             net = total = unrealized = None
         if sequential_primary is not None:

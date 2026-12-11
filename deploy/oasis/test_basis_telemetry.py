@@ -365,3 +365,56 @@ class BasisTelemetryTest(unittest.TestCase):
                              ("0.005", None, "unknown"))
             cov = res["coverage"]["hedge"]
             self.assertEqual((cov["usd_fee_count"], cov["observed_fees_usd"]), (0, None))
+
+    def test_hl_primary_fills_require_canonical_hex_and_preserve_native_fee_tokens(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = TelemetryStore(":memory:", root)
+            self.addCleanup(store.db.close)
+            acct = "0xabcdef0123456789abcdef0123456789abcdef01"
+            for route, venue in (
+                ("entropy_lighter_basis", "entropy"),
+                ("trade_xyz_lighter_basis", "trade_xyz"),
+            ):
+                bad_sid = f"{route}-bad"
+                bad_rows = [
+                    {"type": "session", "session_id": bad_sid, "ts_ms": 1000, "network": "Mainnet",
+                     "exchange": route, "primary_account_id": acct.upper(), "primary_market_id": "110001"},
+                    {"type": "basis_fill", "session_id": bad_sid, "ts_ms": 1100, "leg": "primary", "venue": venue,
+                     "evidence_source": "hl_user_fills", "account_id": acct.upper(), "market_id": "110001",
+                     "order_id": "501", "trade_id": "10", "side": "buy", "price": "100", "size": "1",
+                     "quote_asset": None, "fee_amount": "-0.015", "fee_asset": "USDC", "fee_source": "unknown"},
+                ]
+                (root / f"{bad_sid}.jsonl").write_text("\n".join(map(json.dumps, bad_rows)) + "\n")
+                good_sid = f"{route}-ok"
+                good_rows = [
+                    {"type": "session", "session_id": good_sid, "ts_ms": 1000, "network": "Mainnet",
+                     "exchange": route, "primary_account_id": acct, "primary_market_id": "110001",
+                     "hedge_account": "42", "hedge_market_id": "37"},
+                    {"type": "basis_fill", "session_id": good_sid, "ts_ms": 1200, "exchange_ts_ms": 1150,
+                     "leg": "primary", "venue": venue, "evidence_source": "hl_user_fills", "account_id": acct,
+                     "market_id": "110001", "order_id": "502", "trade_id": "21", "client_order_id": "0x02",
+                     "side": "buy", "price": "100.25", "size": "0.6", "quote_asset": None,
+                     "fee_amount": "-0.015", "fee_asset": "USDC", "fee_usd": "0.015", "fee_source": "reported"},
+                ]
+                (root / f"{good_sid}.jsonl").write_text("\n".join(map(json.dumps, good_rows)) + "\n")
+            store.ingest()
+            for route, venue, label in (
+                ("entropy_lighter_basis", "entropy", "entropy_fill_ledger"),
+                ("trade_xyz_lighter_basis", "trade_xyz", "trade_xyz_fill_ledger"),
+            ):
+                bad_view = store.basis_fills(f"{route}-bad", limit=10)
+                self.assertEqual(bad_view["fills"], [])
+                self.assertEqual(bad_view["coverage"]["primary"]["coverage"], "unavailable")
+                self.assertIn(label, store.summary(2000, f"{route}-bad")["session"]["valuation"]["missing"])
+                good_view = store.basis_fills(f"{route}-ok", limit=10)
+                self.assertEqual(good_view["coverage"]["primary"], {
+                    "coverage": "partial", "observed_count": 1, "usd_count": 0,
+                    "observed_notional_usd": None, "usd_fee_count": 0, "observed_fees_usd": None,
+                })
+                fill = good_view["fills"][0]
+                self.assertEqual((fill["venue"], fill["evidence_source"], fill["quote_asset"],
+                                  fill["fee_amount"], fill["fee_asset"], fill["fee_usd"], fill["fee_source"]),
+                                 (venue, "hl_user_fills", None, "-0.015", "USDC", None, "unknown"))
+                missing = store.summary(2000, f"{route}-ok")["session"]["valuation"]["missing"]
+                self.assertIn(f"{label}_incomplete", missing)

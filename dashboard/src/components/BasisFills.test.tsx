@@ -1,7 +1,9 @@
-import { render, screen } from '@testing-library/react'
-import { expect, it, vi } from 'vitest'
+import { cleanup, render, screen } from '@testing-library/react'
+import { afterEach, expect, it, vi } from 'vitest'
 import { BasisFills } from './BasisFills'
 import type { BasisFillCoverage } from '../types'
+
+afterEach(cleanup)
 
 const query = vi.hoisted(() => vi.fn())
 vi.mock('../queries', () => ({ useBasisFills: query }))
@@ -46,4 +48,23 @@ it('renders verified Lighter hedge fills when hedge coverage is partial', () => 
   expect(screen.getByText('对冲腿 · 已记录 1 笔，覆盖不完整')).toBeTruthy()
   expect(screen.getByText('lighter · 对冲腿')).toBeTruthy()
   expect(screen.getByText('0.004 USD')).toBeTruthy()
+})
+
+it('renders verified Hyperliquid primary fills with unknown quote currency and native rebate fee token', () => {
+  const empty = { observed_count: 0, usd_count: 0, observed_notional_usd: null,
+    usd_fee_count: 0, observed_fees_usd: null }
+  const coverage: BasisFillCoverage = {
+    primary: { ...empty, coverage: 'partial', observed_count: 1 },
+    hedge: { ...empty, coverage: 'partial', observed_count: 0 },
+  }
+  query.mockReturnValue({ data: { coverage, fills: [{
+    session_id: 's-hl', offset: 140, venue: 'entropy', leg: 'primary',
+    order_id: '502', trade_id: '21', side: 'buy', exchange_ts_ms: 3000,
+    price: '100.25', size: '0.6', quote_asset: null, fee_amount: '-0.015', fee_asset: 'USDC',
+  }] } })
+  render(<BasisFills session="s-hl" coverage={coverage} />)
+  expect(screen.getByText('主腿 · 已记录 1 笔，覆盖不完整')).toBeTruthy()
+  expect(screen.getByText('entropy · 主腿')).toBeTruthy()
+  expect(screen.getByText('100.25 报价币未知')).toBeTruthy()
+  expect(screen.getByText('-0.015 USDC')).toBeTruthy()
 })
