@@ -1,4 +1,4 @@
-use aleph_exec::dst::{DstConfig, run_dst_seed_sweep, run_dst_simulation};
+use aleph_exec::dst::{DstConfig, run_dst_seed_sweep_with_cross_day, run_dst_simulation};
 use anyhow::{Context, Result, bail, ensure};
 use std::ops::RangeInclusive;
 
@@ -13,6 +13,7 @@ pub(super) struct DstCliArgs {
     pub target: DstTarget,
     pub steps: usize,
     pub threads: usize,
+    pub cross_day_rollover: bool,
 }
 
 fn parse_seed_range(raw: &str) -> Result<RangeInclusive<u64>> {
@@ -32,6 +33,7 @@ pub(super) fn parse_args(args: &[String]) -> Result<DstCliArgs> {
     let mut seeds: Option<RangeInclusive<u64>> = None;
     let mut steps: usize = 500;
     let mut threads: usize = 1;
+    let mut cross_day_rollover = false;
     let mut idx = 0;
 
     while idx < args.len() {
@@ -84,9 +86,12 @@ pub(super) fn parse_args(args: &[String]) -> Result<DstCliArgs> {
                 .parse::<usize>()
                 .context("invalid --threads usize value")?;
             idx += 2;
+        } else if arg == "--cross-day-rollover" {
+            cross_day_rollover = true;
+            idx += 1;
         } else {
             bail!(
-                "unknown dst-sim argument '{arg}'; usage: cross_venue dst-sim (--seed <u64> | --seeds <start>..=<end>) [--steps <N>] [--threads <N>]"
+                "unknown dst-sim argument '{arg}'; usage: cross_venue dst-sim (--seed <u64> | --seeds <start>..=<end>) [--steps <N>] [--threads <N>] [--cross-day-rollover]"
             );
         }
     }
@@ -98,13 +103,14 @@ pub(super) fn parse_args(args: &[String]) -> Result<DstCliArgs> {
         (None, Some(range)) => DstTarget::Sweep(range),
         (Some(_), Some(_)) => bail!("--seed and --seeds are mutually exclusive"),
         (None, None) => bail!(
-            "missing required --seed <u64> or --seeds <start>..=<end>; usage: cross_venue dst-sim (--seed <u64> | --seeds <start>..=<end>) [--steps <N>] [--threads <N>]"
+            "missing required --seed <u64> or --seeds <start>..=<end>; usage: cross_venue dst-sim (--seed <u64> | --seeds <start>..=<end>) [--steps <N>] [--threads <N>] [--cross-day-rollover]"
         ),
     };
     Ok(DstCliArgs {
         target,
         steps,
         threads,
+        cross_day_rollover,
     })
 }
 
@@ -112,12 +118,21 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     let parsed = parse_args(args)?;
     match parsed.target {
         DstTarget::Single(seed) => {
-            let report = run_dst_simulation(&DstConfig::for_seed(seed, parsed.steps))?;
+            let cfg = DstConfig {
+                cross_day_rollover: parsed.cross_day_rollover,
+                ..DstConfig::for_seed(seed, parsed.steps)
+            };
+            let report = run_dst_simulation(&cfg)?;
             super::print(&report)?;
             ensure!(report.passed, "DST simulation failed invariants");
         }
         DstTarget::Sweep(range) => {
-            let report = run_dst_seed_sweep(range, parsed.steps, parsed.threads)?;
+            let report = run_dst_seed_sweep_with_cross_day(
+                range,
+                parsed.steps,
+                parsed.threads,
+                parsed.cross_day_rollover,
+            )?;
             super::print(&report)?;
             ensure!(report.passed, "DST sweep simulation failed invariants");
         }
@@ -139,6 +154,7 @@ mod tests {
                 target: DstTarget::Single(42),
                 steps: 250,
                 threads: 1,
+                cross_day_rollover: false,
             }
         );
 
@@ -149,6 +165,7 @@ mod tests {
                 target: DstTarget::Single(99),
                 steps: 500,
                 threads: 1,
+                cross_day_rollover: false,
             }
         );
 
@@ -157,6 +174,7 @@ mod tests {
             "--threads".into(),
             "2".into(),
             "--steps=50".into(),
+            "--cross-day-rollover".into(),
         ])
         .unwrap();
         assert_eq!(
@@ -165,6 +183,7 @@ mod tests {
                 target: DstTarget::Sweep(1..=4),
                 steps: 50,
                 threads: 2,
+                cross_day_rollover: true,
             }
         );
 

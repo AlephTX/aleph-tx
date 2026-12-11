@@ -23,6 +23,25 @@ pub fn run_dst_seed_sweep(
     steps: usize,
     threads: usize,
 ) -> Result<DstSweepReport> {
+    run_dst_seed_sweep_inner(seeds, steps, threads, false)
+}
+
+/// Run [`run_dst_simulation`] across `seeds` with cross-day UTC/DMS/WS-rollover chaos enabled.
+pub fn run_dst_seed_sweep_with_cross_day(
+    seeds: RangeInclusive<u64>,
+    steps: usize,
+    threads: usize,
+    cross_day_rollover: bool,
+) -> Result<DstSweepReport> {
+    run_dst_seed_sweep_inner(seeds, steps, threads, cross_day_rollover)
+}
+
+fn run_dst_seed_sweep_inner(
+    seeds: RangeInclusive<u64>,
+    steps: usize,
+    threads: usize,
+    cross_day_rollover: bool,
+) -> Result<DstSweepReport> {
     ensure!(!seeds.is_empty(), "DST seed range must be non-empty");
     ensure!(steps >= 1, "DST steps must be >= 1");
     ensure!(threads >= 1, "DST threads must be >= 1");
@@ -47,7 +66,13 @@ pub fn run_dst_seed_sweep(
             offset += len;
             handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
                 (0..len)
-                    .map(|i| run_dst_simulation(&DstConfig::for_seed(start + i as u64, steps)))
+                    .map(|i| {
+                        let cfg = DstConfig {
+                            cross_day_rollover,
+                            ..DstConfig::for_seed(start + i as u64, steps)
+                        };
+                        run_dst_simulation(&cfg)
+                    })
                     .collect::<Result<Vec<_>>>()
             })?);
         }

@@ -203,3 +203,62 @@ fn cross_venue_dst_sim_cli_emits_deterministic_json_report() {
     assert_eq!(sweep["reports"][0], j1);
     assert_eq!(sweep["reports"][1]["seed"], 43);
 }
+
+#[test]
+fn dst_cross_day_utc_rollover_dms_daily_loss_and_ws_rollover_chaos() {
+    let _guard = FORK_FLOCK_GUARD.write().unwrap_or_else(|e| e.into_inner());
+    for seed in [42_u64, 99, 2026] {
+        let cfg = DstConfig {
+            cross_day_rollover: true,
+            ..DstConfig::for_seed(seed, 160)
+        };
+        let r1 = run_dst_simulation(&cfg).expect("cross-day DST run 1");
+        let r2 = run_dst_simulation(&cfg).expect("cross-day DST run 2");
+        assert_eq!(r1, r2, "cross-day DST must be byte-exact deterministic");
+        assert_report_invariants(&r1);
+        assert!(
+            r1.utc_day_rollovers >= 1,
+            "seed {seed} expected utc_day_rollovers >= 1"
+        );
+        assert!(r1.dms_blocks >= 1, "seed {seed} expected dms_blocks >= 1");
+        assert!(
+            r1.daily_loss_blocks >= 1,
+            "seed {seed} expected daily_loss_blocks >= 1"
+        );
+        assert!(
+            r1.ws_graceful_rollovers >= 1,
+            "seed {seed} expected ws_graceful_rollovers >= 1"
+        );
+
+        let base = run_dst_simulation(&DstConfig::for_seed(seed, 160)).expect("baseline DST run");
+        assert_ne!(r1.state_hash, base.state_hash);
+        assert_eq!(base.utc_day_rollovers, 0);
+        assert_eq!(base.dms_blocks, 0);
+        assert_eq!(base.daily_loss_blocks, 0);
+        assert_eq!(base.ws_graceful_rollovers, 0);
+    }
+
+    let bin = env!("CARGO_BIN_EXE_cross_venue");
+    let out = Command::new(bin)
+        .args([
+            "dst-sim",
+            "--seed",
+            "42",
+            "--steps",
+            "160",
+            "--cross-day-rollover",
+        ])
+        .output()
+        .expect("spawn cross_venue dst-sim --cross-day-rollover");
+    assert!(
+        out.status.success(),
+        "cross_venue dst-sim --cross-day-rollover failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse rollover JSON");
+    assert_eq!(json["passed"], true);
+    assert!(json["utc_day_rollovers"].as_u64().unwrap_or(0) >= 1);
+    assert!(json["dms_blocks"].as_u64().unwrap_or(0) >= 1);
+    assert!(json["daily_loss_blocks"].as_u64().unwrap_or(0) >= 1);
+    assert!(json["ws_graceful_rollovers"].as_u64().unwrap_or(0) >= 1);
+}

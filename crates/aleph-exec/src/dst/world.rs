@@ -1,4 +1,5 @@
 use super::rng::DstDomainRngs;
+use super::rollover::RolloverChaos;
 use super::{DstConfig, DstFaultCounts, DstReport};
 use crate::gateway::{
     GatewayError as GwErr, OrderSubmitAck, OrderSubmitRequest as SubmitReq, SimFaultHook as Hook,
@@ -9,9 +10,7 @@ use crate::oms::{
     HedgeDemand, OmsCreateRequest, OmsFill, OmsOrderIdRef as OidRef, OmsOrderState as OState,
     OmsRejectedRequest as RejReq, OmsSide, OmsTimeInForce as Tif, UnifiedOms,
 };
-use crate::risk_pipeline::{
-    DefensiveMode, ExecutionIntentKind as Intent, PreTradeRiskPipeline, RiskCheckInput, RiskVerdict,
-};
+use crate::risk_pipeline::{DefensiveMode, ExecutionIntentKind as Intent, PreTradeRiskPipeline};
 use aleph_domain::{
     Clock, JournalNs, LatencyHistogram6, LatencyTrace, MonotonicNs, PipelineLatencyStage,
     ReceiptNs, RejectEffect as RejEff, SourceNs, VenueId, VenueMarketId, VirtualClock,
@@ -75,6 +74,7 @@ struct World<'a> {
     hedges: Vec<HedgeDemand>,
     cids: BTreeSet<String>,
     s: Sim,
+    rollover: Option<RolloverChaos>,
     hash: u64,
 }
 
@@ -99,6 +99,23 @@ impl<'a> World<'a> {
             let nm = (self.s.mark + d).clamp(Decimal::new(5_000, 2), Decimal::new(20_000, 2));
             self.s.exp_eq += (self.s.pos[0] + self.s.pos[1]) * (nm - self.s.mark);
             self.s.mark = nm;
+
+            if let Some(r) = self.rollover.as_mut() {
+                let fx = r.on_step(
+                    step,
+                    n,
+                    self.clk.now_unix_ms(),
+                    fa,
+                    self.cfg.fault_scale_bps,
+                );
+                if fx.dms_fired {
+                    for o in self.gws[0].reconcile_open_orders(MKTS[0])?.open_orders {
+                        let _ = self.gws[0].cancel_order(MKTS[0], &o.client_id, Some(&o.order_id));
+                    }
+                    self.sync();
+                }
+                self.s.reconcile |= fx.force_reconcile;
+            }
 
             let fd = fa && step == n / 3 && self.s.faults.ws_disconnects == 0;
             let ws_disc_roll = self.rngs.ws.bps(self.sc(350));
@@ -299,15 +316,15 @@ impl<'a> World<'a> {
     }
 
     fn risk_ok(&mut self, intent: Intent, exp: f64, rate_budget_allowed: bool) -> bool {
-        let inp = RiskCheckInput {
+        RolloverChaos::eval_risk(
+            &mut self.rollover,
+            &mut self.risk,
             intent,
-            monotonic_ns: self.clk.now_monotonic_ns(),
-            projected_exposure_usd: exp,
-            daily_loss_breached: false,
-            dms_valid: true,
+            self.clk.now_monotonic_ns(),
+            self.clk.now_unix_ms(),
+            exp,
             rate_budget_allowed,
-        };
-        self.risk.evaluate(&inp) == RiskVerdict::Allowed
+        )
     }
 
     fn send(&mut self, i: usize, cid: &str, p: (OmsSide, Decimal, Decimal)) -> Result<SubRes> {
@@ -486,6 +503,9 @@ impl<'a> World<'a> {
         if self.oms.fill_coverage_pending_count() == 0 {
             self.risk
                 .reset_defensive_mode_if_unfaulted(DefensiveMode::Normal);
+            if let Some(r) = self.rollover.as_mut() {
+                r.on_reconciled(self.clk.now_unix_ms());
+            }
         }
         Ok(())
     }
@@ -541,6 +561,9 @@ impl<'a> World<'a> {
         let net = self.s.pos[0] + self.s.pos[1];
         let s = [OmsSide::Buy, OmsSide::Sell][usize::from(net > Decimal::ZERO)];
         self.hedge(s, net.abs())?;
+        if let Some(r) = self.rollover.as_mut() {
+            r.on_reconciled(self.clk.now_unix_ms());
+        }
         self.s.cnt[6] += 1;
         self.s.cnt[7] += 1;
         Ok(())
@@ -639,6 +662,21 @@ impl<'a> World<'a> {
         ]
         .into_iter()
         .for_each(|v| mix(&mut self.hash, v));
+        let rollover_counts = self
+            .rollover
+            .as_ref()
+            .map_or([0; 4], RolloverChaos::summary);
+        let [
+            utc_day_rollovers,
+            dms_blocks,
+            daily_loss_blocks,
+            ws_graceful_rollovers,
+        ] = rollover_counts;
+        if self.rollover.is_some() || self.cfg.start_unix_ms.is_some() {
+            rollover_counts
+                .into_iter()
+                .for_each(|v| mix(&mut self.hash, v));
+        }
         Ok(DstReport {
             passed: true,
             seed: self.cfg.seed,
@@ -657,6 +695,10 @@ impl<'a> World<'a> {
             final_session_epoch: ep,
             latency_decision_to_ack_count: d2a.count,
             latency_decision_to_ack_p99_us: d2a.p99_us,
+            utc_day_rollovers,
+            dms_blocks,
+            daily_loss_blocks,
+            ws_graceful_rollovers,
             state_hash: format!("{:016x}", self.hash),
         })
     }
@@ -688,7 +730,7 @@ fn scan_unresolved(path: &Path) -> Result<(u16, Vec<String>)> {
 }
 
 pub(super) fn run_inner(cfg: &DstConfig, jpath: PathBuf) -> Result<DstReport> {
-    let clk = VirtualClock::new(1_700_000_000_000);
+    let (clk, rollover) = RolloverChaos::init_clock(cfg);
     let cash = Decimal::from_f64_retain(cfg.initial_capital_usd).context("capital")?;
     let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ cfg.seed;
     mix(&mut hash, cfg.steps as u64);
@@ -712,6 +754,7 @@ pub(super) fn run_inner(cfg: &DstConfig, jpath: PathBuf) -> Result<DstReport> {
         hedges: Vec::new(),
         cids: BTreeSet::new(),
         s,
+        rollover,
         hash,
     }
     .run()

@@ -21,7 +21,7 @@ pub use dms::{
 };
 pub use dst::{
     DstConfig, DstFaultCounts, DstReport, DstRng, DstSweepReport, fnv1a64, run_dst_seed_sweep,
-    run_dst_simulation,
+    run_dst_seed_sweep_with_cross_day, run_dst_simulation,
 };
 pub use gateway::{
     CancelAck, GatewayError, OrderSubmitAck, OrderSubmitRequest, ReconcileSnapshot, SimFaultHook,

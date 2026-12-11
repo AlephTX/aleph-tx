@@ -1,6 +1,7 @@
 //! Deterministic Single-Seed Chaos Simulation (DST) for Layer 3 execution invariants.
 
 mod rng;
+mod rollover;
 mod sweep;
 mod world;
 
@@ -12,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use rng::{DstRng, fnv1a64};
-pub use sweep::{DstSweepReport, run_dst_seed_sweep};
+pub use sweep::{DstSweepReport, run_dst_seed_sweep, run_dst_seed_sweep_with_cross_day};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -26,6 +27,10 @@ pub struct DstConfig {
     pub fault_scale_bps: u64,
     pub crash_bps: u64,
     pub force_all_fault_classes: bool,
+    #[serde(default)]
+    pub start_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub cross_day_rollover: bool,
 }
 
 impl DstConfig {
@@ -38,6 +43,8 @@ impl DstConfig {
             fault_scale_bps: 10_000,
             crash_bps: 200,
             force_all_fault_classes: true,
+            start_unix_ms: None,
+            cross_day_rollover: false,
         }
     }
 }
@@ -76,6 +83,14 @@ pub struct DstReport {
     pub final_session_epoch: u16,
     pub latency_decision_to_ack_count: u64,
     pub latency_decision_to_ack_p99_us: u64,
+    #[serde(default)]
+    pub utc_day_rollovers: u64,
+    #[serde(default)]
+    pub dms_blocks: u64,
+    #[serde(default)]
+    pub daily_loss_blocks: u64,
+    #[serde(default)]
+    pub ws_graceful_rollovers: u64,
     pub state_hash: String,
 }
 

@@ -325,6 +325,9 @@ impl CancelLeaseSupervisor {
         today_utc_day: i32,
     ) -> Option<DmsTrackStatus> {
         let entry = self.tracks.get(track_id)?;
+        if today_utc_day < entry.utc_day {
+            return Some(DmsTrackStatus::RequiresReconciliation);
+        }
         let fires_today = if today_utc_day > entry.utc_day {
             0
         } else {
@@ -494,6 +497,39 @@ mod tests {
         assert!(
             sup.begin_renewal("turnover", 1_800_086_400_000_000_000, t0, today + 1)
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn utc_day_rollback_requires_reconciliation_and_blocks_exposure() {
+        let mut sup = CancelLeaseSupervisor::new(3).unwrap();
+        let today = 739_900;
+        sup.register_track(
+            TrackLeaseRegistration {
+                track_id: "turnover".into(),
+                venue_id: VenueId::ARCUS,
+                account_index: 3,
+                market_id: Some(15),
+                policy: CancelLeasePolicy::high_safety(),
+            },
+            today,
+        )
+        .unwrap();
+
+        let t0 = Instant::now();
+        sup.begin_renewal("turnover", 1_800_000_000_000_000_000, t0, today)
+            .unwrap();
+        sup.confirm_renewal("turnover", t0).unwrap();
+        assert!(sup.allows_new_exposure("turnover", t0, today));
+        assert_eq!(
+            sup.status("turnover", t0, today),
+            Some(DmsTrackStatus::Armed)
+        );
+
+        assert!(!sup.allows_new_exposure("turnover", t0, today - 1));
+        assert_eq!(
+            sup.status("turnover", t0, today - 1),
+            Some(DmsTrackStatus::RequiresReconciliation)
         );
     }
 }
