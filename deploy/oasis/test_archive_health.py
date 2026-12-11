@@ -229,3 +229,16 @@ class ArchiveHealthTest(unittest.TestCase):
         qdir.symlink_to(target_q, target_is_directory=True)
         sym_progress = archive_progress(self.root, NOW)
         self.assertTrue(sym_progress["quarantine"]["unavailable"])
+
+        # Missing root (e.g. unmounted CAPTURE_DIR) marks quarantine unavailable and holds large-quarantine alert.
+        missing_root = self.root / "unmounted"
+        q_alerter = Alerter(clock=lambda: NOW)
+        self.assertIn("capture_quarantine_large", [a["key"] for a in q_alerter.update(large_alerts)])
+        missing_progress = archive_progress(missing_root, NOW)
+        self.assertTrue(missing_progress["quarantine"]["unavailable"])
+        held_missing = q_alerter.update(evaluate(
+            {"flywheel": {"capture_dir": str(self.root), "progress": missing_progress}},
+            {},
+            NOW * 1000,
+        ))
+        self.assertIn("capture_quarantine_large", [a["key"] for a in held_missing])

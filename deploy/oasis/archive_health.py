@@ -143,22 +143,24 @@ def _pending_queue(root):
 def _quarantine_summary(root):
     directory = root / "quarantine"
     try:
-        if root.is_symlink() or directory.is_symlink():
+        root_stat = os.lstat(root)
+        if not stat.S_ISDIR(root_stat.st_mode) or directory.is_symlink():
             raise ValueError("quarantine directory must not be a symlink")
         file_count = 0
         total_bytes = 0
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                try:
-                    entry_stat = entry.stat(follow_symlinks=False)
-                except FileNotFoundError:  # Reclaimed concurrently during inspection.
-                    continue
-                if not stat.S_ISREG(entry_stat.st_mode):
-                    continue
-                file_count += 1
-                total_bytes += entry_stat.st_size
-    except FileNotFoundError:
-        return {"file_count": 0, "total_bytes": 0, "unavailable": False}
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    try:
+                        entry_stat = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:  # Reclaimed concurrently during inspection.
+                        continue
+                    if not stat.S_ISREG(entry_stat.st_mode):
+                        continue
+                    file_count += 1
+                    total_bytes += entry_stat.st_size
+        except FileNotFoundError:
+            return {"file_count": 0, "total_bytes": 0, "unavailable": False}
     except (OSError, ValueError):
         return {"file_count": 0, "total_bytes": 0, "unavailable": True}
     return {"file_count": file_count, "total_bytes": total_bytes, "unavailable": False}

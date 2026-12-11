@@ -1061,10 +1061,10 @@ def format_prometheus_metrics(
     fw_quarantine = fw_progress.get("quarantine") if isinstance(fw_progress, dict) else None
 
     seal_failures = None
-    if isinstance(flywheel, dict):
-        seal_failures = _finite_number(flywheel.get("seal_failure_count"))
-    if seal_failures is None and isinstance(fw_queue, dict) and not fw_queue.get("unavailable"):
+    if isinstance(fw_queue, dict) and not fw_queue.get("unavailable"):
         seal_failures = _finite_number(fw_queue.get("rejected_count"))
+    if seal_failures is None and isinstance(flywheel, dict):
+        seal_failures = _finite_number(flywheel.get("seal_failure_count"))
     lines.extend([
         "# HELP alephtx_flywheel_seal_failures Latest flywheel bronze seal failure / rejected archive count.",
         "# TYPE alephtx_flywheel_seal_failures gauge",

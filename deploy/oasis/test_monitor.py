@@ -191,6 +191,23 @@ class PrometheusMetricsAndWatchdogTest(unittest.TestCase):
         self.assertIn("alephtx_flywheel_rejected_bytes 12345\n", text)
         self.assertIn("alephtx_capture_quarantine_bytes 67890\n", text)
 
+        # Live on-disk progress queue takes precedence over stale journal seal_failure_count.
+        live_cleared = monitor.format_prometheus_metrics(
+            service_map={},
+            market_rows=[],
+            disk=None,
+            clock={},
+            cpu_stat={},
+            alerts=[],
+            summary=None,
+            flywheel={
+                "seal_failure_count": 3,
+                "progress": {"queue": {"rejected_count": 0, "rejected_bytes": 0, "unavailable": []}},
+            },
+        )
+        self.assertIn("alephtx_flywheel_seal_failures 0\n", live_cleared)
+        self.assertIn("alephtx_flywheel_rejected_bytes 0\n", live_cleared)
+
         # Unavailable probes / unknown PnL stay omitted rather than emitting fake zeroes.
         unknown_text = monitor.format_prometheus_metrics(
             service_map={},
