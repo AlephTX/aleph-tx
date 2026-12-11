@@ -27,7 +27,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::runtime::{Builder as RuntimeBuilder, Handle, Runtime, RuntimeFlavor};
 use tokio::sync::mpsc;
@@ -149,6 +149,7 @@ pub struct LiveVenueGateway<C: Clock + 'static> {
     event_rx: mpsc::Receiver<DualExecEvent>,
     backend: Arc<dyn LiveGatewayBackend>,
     latency: Arc<LatencyHistogram6>,
+    last_hedge_rtt_ns: AtomicU64,
     open_orders: BTreeMap<String, SimRestingOrder>,
     market_fill_watermarks: BTreeMap<VenueMarketId, u64>,
     market_snapshot_times: BTreeMap<VenueMarketId, u64>,
@@ -206,6 +207,7 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
             event_rx,
             backend,
             latency: Arc::new(LatencyHistogram6::new()),
+            last_hedge_rtt_ns: AtomicU64::new(0),
             open_orders: BTreeMap::new(),
             market_fill_watermarks: BTreeMap::new(),
             market_snapshot_times: BTreeMap::new(),
@@ -248,6 +250,33 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
     /// Record an external multi-stage [`LatencyTrace`] into the gateway's [`LatencyHistogram6`].
     pub fn record_stage_trace(&self, trace: &LatencyTrace) {
         self.latency.record_trace(trace);
+    }
+
+    /// Record an external hedge-leg [`LatencyTrace`] and cache its venue-acked RTT for strategy admission.
+    pub fn record_hedge_stage_trace(&self, trace: &LatencyTrace) {
+        self.record_stage_trace(trace);
+        if let Some(rtt_ns) = trace
+            .stage_delta_ns(
+                aleph_domain::LatencyStage::WireSent,
+                aleph_domain::LatencyStage::VenueAck,
+            )
+            .or_else(|| {
+                trace.stage_delta_ns(
+                    aleph_domain::LatencyStage::StrategyDecision,
+                    aleph_domain::LatencyStage::VenueAck,
+                )
+            })
+            .filter(|&ns| ns > 0)
+        {
+            self.last_hedge_rtt_ns.store(rtt_ns, Ordering::Release);
+        }
+    }
+
+    /// Consume at most one newly observed hedge RTT sample in milliseconds.
+    #[must_use]
+    pub fn take_last_hedge_rtt_ms(&self) -> Option<f64> {
+        let ns = self.last_hedge_rtt_ns.swap(0, Ordering::AcqRel);
+        (ns > 0).then(|| ns as f64 / 1_000_000.0)
     }
 
     /// Number of currently cached resting orders.

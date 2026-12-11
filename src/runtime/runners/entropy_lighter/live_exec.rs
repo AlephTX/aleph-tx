@@ -8,10 +8,8 @@ use super::{
         settle_dispatched_leg_outcome, tracked_meta,
     },
     reconcile_watermark::VenuePositionWatermarkGuard,
-    telemetry::PostFillMarkoutTracker,
     venues::LiveHandles,
 };
-use crate::daily_loss::DailyLossGuard;
 use crate::exchange::{
     OrderParams as LighterOrderParams, OrderType as LighterOrderType, Side as LighterSide,
 };
@@ -31,8 +29,7 @@ use crate::runtime::live_dispatch::{
 use crate::runtime::live_gateway::LiveVenueGateway;
 use crate::strategy::basis_core::NormalizedLegBook;
 use crate::strategy::sequential_basis::{
-    EntropyLighterConfig, SequentialAction, SequentialBasisEngine, SequentialLeg,
-    SequentialLegTerminalInput,
+    EntropyLighterConfig, SequentialBasisEngine, SequentialLeg,
 };
 use aleph_domain::{Clock, LatencyTrace, SystemClock};
 use aleph_exec::{ExecutionIntentKind, ExposureReservationLedger, OmsSide, OmsTimeInForce};
@@ -300,13 +297,14 @@ pub(crate) async fn execute_live_leg(
     ctx: &mut LiveExecCtx<'_>,
     order_req: &LiveLegOrder<'_>,
 ) -> Result<(Decimal, Decimal, Option<String>, String)> {
-    execute_live_leg_monitored(ctx, order_req, None).await
+    execute_live_leg_with_telemetry(ctx, order_req, None, None).await
 }
 
-pub(crate) async fn execute_live_leg_monitored(
+pub(crate) async fn execute_live_leg_with_telemetry(
     ctx: &mut LiveExecCtx<'_>,
     order_req: &LiveLegOrder<'_>,
     monitor: Option<PassiveEntryMonitor<'_>>,
+    telemetry: Option<&crate::telemetry_sink::basis::BasisTelemetry>,
 ) -> Result<(Decimal, Decimal, Option<String>, String)> {
     let mut trace = LatencyTrace::new();
     let rel_clock = RelativeMonotonicClock::new(ctx.clock, ctx.started_mono_ns);
@@ -404,6 +402,7 @@ pub(crate) async fn execute_live_leg_monitored(
                     order_type,
                     &mut trace,
                     &mut transport,
+                    telemetry,
                 )
                 .await
             }
@@ -412,7 +411,11 @@ pub(crate) async fn execute_live_leg_monitored(
     .await;
     let completed = clock.now_monotonic_ns();
     let dispatched = journaled.into_dispatched(completed);
-    gateway.record_stage_trace(&trace);
+    if matches!(order_req.leg, SequentialLeg::Lighter) {
+        gateway.record_hedge_stage_trace(&trace);
+    } else {
+        gateway.record_stage_trace(&trace);
+    }
     let venue = match order_req.leg {
         SequentialLeg::Entropy => ctx.handles.cfg.hl_dex.as_str(),
         SequentialLeg::Lighter => "lighter_core",
@@ -524,6 +527,7 @@ async fn execute_entropy_leg(
     handle_entropy_statuses(ctx, order_req, &order, before_pos, statuses, monitor).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_lighter_leg(
     ctx: &mut LiveExecCtx<'_>,
     order_req: &LiveLegOrder<'_>,
@@ -532,6 +536,7 @@ async fn execute_lighter_leg(
     order_type: LighterOrderType,
     trace: &mut LatencyTrace,
     transport: &mut &'static str,
+    telemetry: Option<&crate::telemetry_sink::basis::BasisTelemetry>,
 ) -> std::result::Result<(Decimal, Decimal, Option<String>, String), LegDispatchError> {
     let before_ev = ctx
         .handles
@@ -645,6 +650,19 @@ async fn execute_lighter_leg(
                     .fill_watermark
                     .max(confirmed.position_watermark.unwrap_or(0)),
             );
+            if confirmed.filled_qty > Decimal::ZERO
+                && let Some(sink) = telemetry
+            {
+                sink.verified_lighter_fills(
+                    &res.tx_hash,
+                    order_req.client_id,
+                    res.client_order_index,
+                    order_req.is_buy,
+                    confirmed.filled_qty,
+                    "USD",
+                    &confirmed.fills,
+                );
+            }
             ctx.journal
                 .append(&ExecutionJournalRecord::IntentTerminal {
                     client_id: order_req.client_id.to_owned(),
@@ -690,101 +708,5 @@ async fn execute_lighter_leg(
                 post_sign_px,
             ))
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn drive_live_orphan_unwind(
-    ctx: &mut LiveExecCtx<'_>,
-    cfg: &EntropyLighterConfig,
-    daily_loss: &DailyLossGuard,
-    shm_feed: &mut Option<super::ShmBookFeed>,
-    markout_tracker: &mut PostFillMarkoutTracker,
-    markout_path: Option<&std::path::PathBuf>,
-    mut action: SequentialAction,
-    mut books: (NormalizedLegBook, NormalizedLegBook),
-) -> Result<()> {
-    for _ in 0..=cfg.orphan_unwind.max_retries + 1 {
-        let SequentialAction::DispatchOrphanUnwind {
-            leg,
-            client_id,
-            is_buy,
-            qty,
-            limit_price: px,
-            time_in_force,
-            reduce_only,
-            ..
-        } = action
-        else {
-            break;
-        };
-        let req = LiveLegOrder {
-            leg,
-            client_id: &client_id,
-            is_buy,
-            qty,
-            limit_price: px,
-            reduce_only,
-            intent_kind: if reduce_only {
-                ExecutionIntentKind::ReduceOnlyExit
-            } else {
-                ExecutionIntentKind::EmergencyHedge
-            },
-            time_in_force,
-            now_ms: ctx.clock.now_unix_ms(),
-            daily_loss_breached: daily_loss.risk_scale() <= 0.0,
-        };
-        let (filled, avg_px, oid, status) = execute_live_leg(ctx, &req).await?;
-        let done_ms = ctx.clock.now_unix_ms();
-        let now_mono = ctx.clock.now_monotonic_ns().0;
-        let done_mono_ns = now_mono.saturating_sub(ctx.started_mono_ns);
-        books = super::live::settle_markout_post_fill(
-            markout_tracker,
-            shm_feed,
-            ctx.handles,
-            cfg,
-            ctx.clock,
-            markout_path,
-            &req,
-            oid.as_deref(),
-            done_ms,
-            filled,
-            avg_px,
-            books,
-        )
-        .await;
-        let fee_px = if avg_px > Decimal::ZERO { avg_px } else { px };
-        let fee = estimate_leg_fee_usd(cfg, leg, reduce_only, time_in_force, filled, fee_px);
-        action = ctx
-            .engine
-            .on_orphan_unwind_terminal(SequentialLegTerminalInput {
-                now_ms: done_ms,
-                mono_ns: done_mono_ns,
-                client_id: &client_id,
-                venue_order_id: oid.as_deref(),
-                filled_qty: filled,
-                avg_fill_px: avg_px,
-                fee_usd: fee,
-                status_label: &status,
-                entropy_book: &books.0,
-                lighter_book: &books.1,
-                daily_loss,
-            })?;
-    }
-    resolve_orphan_tail(action)
-}
-
-/// Fail closed on any follow-up the orphan unwind chain leaves behind, so no engine
-/// variant (notably `HaltAndFlatten`) is silently dropped.
-pub(super) fn resolve_orphan_tail(action: SequentialAction) -> Result<()> {
-    match action {
-        SequentialAction::Hold { reason } => {
-            tracing::debug!(reason, "orphan unwind chain settled");
-            Ok(())
-        }
-        SequentialAction::HaltAndFlatten { reason, .. } => {
-            anyhow::bail!("HaltAndFlatten triggered ({reason})");
-        }
-        other => anyhow::bail!("unexpected action after orphan unwind chain: {other:?}"),
     }
 }

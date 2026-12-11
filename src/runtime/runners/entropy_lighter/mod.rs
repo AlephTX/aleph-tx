@@ -14,10 +14,12 @@ mod hl_uncertain;
 #[cfg(test)]
 mod hl_uncertain_tests;
 pub(in crate::runtime::runners) mod latency_probe;
+pub(in crate::runtime::runners) mod latency_summary;
 #[cfg(test)]
 mod lbug_hardening_tests;
 mod live;
 pub(in crate::runtime::runners) mod live_exec;
+mod live_orphan;
 #[cfg(test)]
 mod live_orphan_dispatch_tests;
 mod live_risk;

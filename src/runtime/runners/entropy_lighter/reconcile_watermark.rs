@@ -1,5 +1,6 @@
 //! Detailed Lighter terminal VWAP verification and monotonic venue refresh watermarks.
 
+use crate::exchanges::lighter::private_ws::LighterWsFill;
 use crate::exchanges::lighter::trading::recovery::{HistoricalOrder, OrderState, order_state};
 use crate::exchanges::lighter::trading::{LighterTrading, OrderDetail, PositionEvidence};
 use anyhow::{Context, Result, bail, ensure};
@@ -18,6 +19,7 @@ pub(in crate::runtime::runners) struct LighterTerminalConfirmation {
     pub fill_watermark: u64,
     pub position_watermark: Option<u64>,
     pub after_pos: Decimal,
+    pub fills: Vec<LighterWsFill>,
 }
 
 /// Compute actual execution VWAP from `filled_quote_amount / filled_base_amount`.
@@ -104,6 +106,7 @@ pub(in crate::runtime::runners) fn verify_lighter_order_terminal_detail(
         fill_watermark,
         position_watermark: after_ev.transaction_time,
         after_pos: after_ev.position,
+        fills: Vec::new(),
     }))
 }
 

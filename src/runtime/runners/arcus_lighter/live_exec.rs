@@ -16,7 +16,9 @@ use crate::runtime::live_dispatch::{
     decimal_to_size_lots, price_ticks_to_decimal, sanitize_slippage_bps, size_lots_to_decimal,
 };
 use crate::runtime::live_gateway::LiveVenueGateway;
-use crate::runtime::runners::entropy_lighter::live_exec::flat_tol_for_step;
+use crate::runtime::runners::entropy_lighter::live_exec::{
+    estimate_leg_fee_usd, flat_tol_for_step,
+};
 use crate::runtime::runners::entropy_lighter::owned_positions::OwnedPositions;
 use crate::runtime::runners::entropy_lighter::reconcile_watermark::VenuePositionWatermarkGuard;
 use crate::runtime::runners::entropy_lighter::telemetry::{
@@ -25,7 +27,8 @@ use crate::runtime::runners::entropy_lighter::telemetry::{
 use crate::strategy::arcus_xyz_basis::quantize_arcus_limit_price;
 use crate::strategy::basis_core::NormalizedLegBook;
 use crate::strategy::sequential_basis::{
-    EntropyLighterConfig, SequentialBasisEngine, SequentialLeg,
+    EntropyLighterConfig, SequentialAction, SequentialBasisEngine, SequentialLeg,
+    SequentialLegTerminalInput,
 };
 use aleph_domain::{Clock, LatencyTrace, SystemClock};
 use aleph_exec::{ExecutionIntentKind, ExposureReservationLedger, OmsSide, OmsTimeInForce};
@@ -326,7 +329,11 @@ pub(crate) async fn execute_live_leg_monitored(
     };
     let completed = ctx.clock.now_monotonic_ns();
     let dispatched = journaled.into_dispatched(completed);
-    ctx.gateway.record_stage_trace(&trace);
+    if matches!(order_req.leg, SequentialLeg::Lighter) {
+        ctx.gateway.record_hedge_stage_trace(&trace);
+    } else {
+        ctx.gateway.record_stage_trace(&trace);
+    }
     let ack = trace.get(aleph_domain::LatencyStage::VenueAck);
     emit_order_latency(OrderLatencyLog {
         venue: if order_req.leg == SequentialLeg::Entropy {
@@ -502,6 +509,19 @@ async fn execute_lighter_leg(
                     .fill_watermark
                     .max(confirmed.position_watermark.unwrap_or(0)),
             );
+            if confirmed.filled_qty > Decimal::ZERO
+                && let Some(sink) = ctx.telemetry.as_ref()
+            {
+                sink.verified_lighter_fills(
+                    &res.tx_hash,
+                    order_req.client_id,
+                    res.client_order_index,
+                    order_req.is_buy,
+                    confirmed.filled_qty,
+                    "USD",
+                    &confirmed.fills,
+                );
+            }
             ctx.journal
                 .append(&ExecutionJournalRecord::IntentTerminal {
                     client_id: order_req.client_id.to_owned(),
@@ -656,4 +676,92 @@ pub(crate) async fn flatten_residual_positions_live(
             );
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn drive_live_orphan_unwind(
+    ctx: &mut LiveExecCtx<'_>,
+    cfg: &EntropyLighterConfig,
+    daily_loss: &DailyLossGuard,
+    shm_feed: &mut Option<ShmBookFeed>,
+    markout_tracker: &mut PostFillMarkoutTracker,
+    markout_path: Option<&PathBuf>,
+    mut action: SequentialAction,
+    mut books: (NormalizedLegBook, NormalizedLegBook),
+) -> Result<(NormalizedLegBook, NormalizedLegBook)> {
+    for _ in 0..=cfg.orphan_unwind.max_retries + 1 {
+        let SequentialAction::DispatchOrphanUnwind {
+            leg,
+            client_id,
+            is_buy,
+            qty,
+            limit_price,
+            time_in_force,
+            reduce_only,
+            ..
+        } = action
+        else {
+            break;
+        };
+        let req = LiveLegOrder {
+            leg,
+            client_id: &client_id,
+            is_buy,
+            qty,
+            limit_price,
+            reduce_only,
+            intent_kind: if reduce_only {
+                ExecutionIntentKind::ReduceOnlyExit
+            } else {
+                ExecutionIntentKind::EmergencyHedge
+            },
+            time_in_force,
+            now_ms: ctx.clock.now_unix_ms(),
+            daily_loss_breached: daily_loss.risk_scale() <= 0.0,
+            dms_valid: true,
+        };
+        let (filled, avg_px, oid, status) = execute_live_leg(ctx, &req).await?;
+        let done_ms = ctx.clock.now_unix_ms();
+        books = settle_markout_post_fill(
+            markout_tracker,
+            shm_feed,
+            ctx.handles,
+            cfg,
+            ctx.clock,
+            markout_path,
+            &req,
+            done_ms,
+            filled,
+            avg_px,
+            books,
+        )
+        .await;
+        let fee_px = if avg_px > Decimal::ZERO {
+            avg_px
+        } else {
+            limit_price
+        };
+        let fee = estimate_leg_fee_usd(cfg, leg, reduce_only, time_in_force, filled, fee_px);
+        let done_mono_ns = ctx
+            .clock
+            .now_monotonic_ns()
+            .0
+            .saturating_sub(ctx.started_mono_ns);
+        action = ctx
+            .engine
+            .on_orphan_unwind_terminal(SequentialLegTerminalInput {
+                now_ms: done_ms,
+                mono_ns: done_mono_ns,
+                client_id: &client_id,
+                venue_order_id: oid.as_deref(),
+                filled_qty: filled,
+                avg_fill_px: avg_px,
+                fee_usd: fee,
+                status_label: &status,
+                entropy_book: &books.0,
+                lighter_book: &books.1,
+                daily_loss,
+            })?;
+    }
+    Ok(books)
 }

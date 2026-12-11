@@ -70,20 +70,39 @@ pub(crate) struct LiveMutableState {
     pub(crate) process_started_mono_ns: u64,
 }
 
+async fn observe_submission_impl<T>(
+    ctx: &LiveStaticCtx<'_>,
+    decision: MonotonicNs,
+    signed: MonotonicNs,
+    is_hedge: bool,
+    submit: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let result = submit.await;
+    let trace = submission_latency(decision, signed, ctx.clock.now_monotonic_ns(), &result);
+    if is_hedge {
+        ctx.gateway.record_hedge_stage_trace(&trace);
+    } else {
+        ctx.gateway.record_stage_trace(&trace);
+    }
+    result
+}
+
 pub(crate) async fn observe_submission<T>(
     ctx: &LiveStaticCtx<'_>,
     decision: MonotonicNs,
     signed: MonotonicNs,
     submit: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    let result = submit.await;
-    ctx.gateway.record_stage_trace(&submission_latency(
-        decision,
-        signed,
-        ctx.clock.now_monotonic_ns(),
-        &result,
-    ));
-    result
+    observe_submission_impl(ctx, decision, signed, false, submit).await
+}
+
+pub(crate) async fn observe_hedge_submission<T>(
+    ctx: &LiveStaticCtx<'_>,
+    decision: MonotonicNs,
+    signed: MonotonicNs,
+    submit: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    observe_submission_impl(ctx, decision, signed, true, submit).await
 }
 
 pub(crate) fn submission_latency<T>(

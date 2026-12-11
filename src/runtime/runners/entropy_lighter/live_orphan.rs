@@ -1,0 +1,158 @@
+//! Orphan unwind chain driver separated from `live_exec.rs` to keep module size bounded.
+
+use super::ShmBookFeed;
+use super::live_exec::{
+    LiveExecCtx, LiveLegOrder, estimate_leg_fee_usd, execute_live_leg_with_telemetry,
+};
+use super::telemetry::PostFillMarkoutTracker;
+use super::venues::{LiveHandles, fetch_live_books};
+use crate::daily_loss::DailyLossGuard;
+use crate::strategy::basis_core::NormalizedLegBook;
+use crate::strategy::sequential_basis::{
+    EntropyLighterConfig, SequentialAction, SequentialLegTerminalInput,
+};
+use crate::telemetry_sink::basis::BasisTelemetry;
+use aleph_domain::{Clock, SystemClock};
+use aleph_exec::ExecutionIntentKind;
+use anyhow::Result;
+use rust_decimal::Decimal;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn settle_markout_post_fill(
+    tracker: &mut PostFillMarkoutTracker,
+    shm_feed: &mut Option<ShmBookFeed>,
+    handles: &LiveHandles,
+    cfg: &EntropyLighterConfig,
+    clock: &SystemClock,
+    markout_path: Option<&std::path::PathBuf>,
+    order_req: &LiveLegOrder<'_>,
+    oid: Option<&str>,
+    done_ms: u64,
+    filled_qty: Decimal,
+    avg_px: Decimal,
+    prev_books: (NormalizedLegBook, NormalizedLegBook),
+) -> (NormalizedLegBook, NormalizedLegBook) {
+    if filled_qty > Decimal::ZERO && avg_px > Decimal::ZERO {
+        let venue_fill = handles
+            .ws
+            .resolve_venue_fill_ms(order_req.leg, order_req.client_id, oid)
+            .await;
+        tracker.record_if_filled_with_venue(
+            cfg,
+            order_req.client_id,
+            order_req.leg,
+            order_req.is_buy,
+            order_req.reduce_only,
+            done_ms,
+            venue_fill,
+            filled_qty,
+            avg_px,
+            &prev_books.0,
+            &prev_books.1,
+            markout_path,
+        );
+    }
+    let post = fetch_live_books(shm_feed, handles, cfg, done_ms, clock)
+        .await
+        .unwrap_or(prev_books);
+    tracker.poll_and_emit(done_ms, &post.0, &post.1, markout_path);
+    post
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn drive_live_orphan_unwind(
+    ctx: &mut LiveExecCtx<'_>,
+    cfg: &EntropyLighterConfig,
+    daily_loss: &DailyLossGuard,
+    shm_feed: &mut Option<super::ShmBookFeed>,
+    markout_tracker: &mut PostFillMarkoutTracker,
+    markout_path: Option<&std::path::PathBuf>,
+    telemetry: Option<&BasisTelemetry>,
+    mut action: SequentialAction,
+    mut books: (NormalizedLegBook, NormalizedLegBook),
+) -> Result<()> {
+    for _ in 0..=cfg.orphan_unwind.max_retries + 1 {
+        let SequentialAction::DispatchOrphanUnwind {
+            leg,
+            client_id,
+            is_buy,
+            qty,
+            limit_price: px,
+            time_in_force,
+            reduce_only,
+            ..
+        } = action
+        else {
+            break;
+        };
+        let req = LiveLegOrder {
+            leg,
+            client_id: &client_id,
+            is_buy,
+            qty,
+            limit_price: px,
+            reduce_only,
+            intent_kind: if reduce_only {
+                ExecutionIntentKind::ReduceOnlyExit
+            } else {
+                ExecutionIntentKind::EmergencyHedge
+            },
+            time_in_force,
+            now_ms: ctx.clock.now_unix_ms(),
+            daily_loss_breached: daily_loss.risk_scale() <= 0.0,
+        };
+        let (filled, avg_px, oid, status) =
+            execute_live_leg_with_telemetry(ctx, &req, None, telemetry).await?;
+        let done_ms = ctx.clock.now_unix_ms();
+        let now_mono = ctx.clock.now_monotonic_ns().0;
+        let done_mono_ns = now_mono.saturating_sub(ctx.started_mono_ns);
+        books = settle_markout_post_fill(
+            markout_tracker,
+            shm_feed,
+            ctx.handles,
+            cfg,
+            ctx.clock,
+            markout_path,
+            &req,
+            oid.as_deref(),
+            done_ms,
+            filled,
+            avg_px,
+            books,
+        )
+        .await;
+        let fee_px = if avg_px > Decimal::ZERO { avg_px } else { px };
+        let fee = estimate_leg_fee_usd(cfg, leg, reduce_only, time_in_force, filled, fee_px);
+        action = ctx
+            .engine
+            .on_orphan_unwind_terminal(SequentialLegTerminalInput {
+                now_ms: done_ms,
+                mono_ns: done_mono_ns,
+                client_id: &client_id,
+                venue_order_id: oid.as_deref(),
+                filled_qty: filled,
+                avg_fill_px: avg_px,
+                fee_usd: fee,
+                status_label: &status,
+                entropy_book: &books.0,
+                lighter_book: &books.1,
+                daily_loss,
+            })?;
+    }
+    resolve_orphan_tail(action)
+}
+
+/// Fail closed on any follow-up the orphan unwind chain leaves behind, so no engine
+/// variant (notably `HaltAndFlatten`) is silently dropped.
+pub(super) fn resolve_orphan_tail(action: SequentialAction) -> Result<()> {
+    match action {
+        SequentialAction::Hold { reason } => {
+            tracing::debug!(reason, "orphan unwind chain settled");
+            Ok(())
+        }
+        SequentialAction::HaltAndFlatten { reason, .. } => {
+            anyhow::bail!("HaltAndFlatten triggered ({reason})");
+        }
+        other => anyhow::bail!("unexpected action after orphan unwind chain: {other:?}"),
+    }
+}

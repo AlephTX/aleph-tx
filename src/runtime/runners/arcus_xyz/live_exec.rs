@@ -6,7 +6,8 @@ use super::live_exec_pair::{PairOrderMeta, execute_concurrent_pair};
 use super::live_exec_seq::{execute_sequential_arcus_first, execute_sequential_hl_first};
 use super::live_reconcile::{
     FinalizeIntentParams, LiveMutableState, LiveStaticCtx, MAX_CONSECUTIVE_RESIDUAL_REJECTS,
-    finalize_reconciled_intent, observe_submission, release_on_verified_terminal,
+    finalize_reconciled_intent, observe_hedge_submission, observe_submission,
+    release_on_verified_terminal,
 };
 use super::live_shutdown::{emit_basis_snapshot, halt_canary_on_budget, handle_canary_shutdown};
 use super::utc_day_from_clock;
@@ -621,7 +622,7 @@ pub(crate) async fn execute_hedge_residual_xyz(
         .record_linked_dispatch(sent_at_ms, &[LinkedLimitWeightPair::unit("hl")]);
     let exec_started_ns = ctx.clock.now_monotonic_ns().0;
     let hl_submit_res =
-        observe_submission(ctx, decision_mono, signed_mono, hl_prepared.send()).await;
+        observe_hedge_submission(ctx, decision_mono, signed_mono, hl_prepared.send()).await;
     let dispatched = journaled.into_dispatched(ctx.clock.now_monotonic_ns());
     let ack_mono = ctx.clock.now_monotonic_ns();
     let exec_ms = ack_mono.0.saturating_sub(exec_started_ns) as f64 / 1_000_000.0;

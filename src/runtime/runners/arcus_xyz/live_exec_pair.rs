@@ -8,7 +8,7 @@ use super::live_exec::{
 };
 use super::live_reconcile::{
     FinalizeIntentParams, LiveMutableState, LiveStaticCtx, finalize_reconciled_intent,
-    observe_submission, prepare_pair, release_on_verified_terminal,
+    observe_hedge_submission, observe_submission, prepare_pair, release_on_verified_terminal,
 };
 use super::live_shutdown::halt_canary_on_budget;
 use super::risk::{PersistentHaltGate, persist_mtm_stop};
@@ -207,7 +207,7 @@ pub(crate) async fn execute_concurrent_pair(
             signed_mono,
             ctx.handles.arc_trading.submit_limit(arc_prepared)
         ),
-        observe_submission(ctx, decision_mono, signed_mono, hl_prepared.send())
+        observe_hedge_submission(ctx, decision_mono, signed_mono, hl_prepared.send())
     );
     let dispatched = journaled.into_dispatched(ctx.clock.now_monotonic_ns());
     let ack_mono = ctx.clock.now_monotonic_ns();

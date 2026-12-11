@@ -30,9 +30,12 @@ use crate::runtime::app_harness::{
 };
 use crate::runtime::live_dispatch::default_live_exposure_ledger;
 use crate::runtime::live_gateway::{DirectLegGatewayBackend, LiveVenueGateway};
+use crate::runtime::runners::entropy_lighter::latency_summary::emit_latency_histogram_summary;
 use crate::strategy::arcus_xyz_basis::{
-    ArcusXyzBasisEngine, BasisAction, BasisJournal, BasisJournalEvent, VenueOrderConstraints,
+    ArcusXyzBasisEngine, ArcusXyzBooksInput, BasisAction, BasisJournal, BasisJournalEvent,
+    VenueOrderConstraints,
 };
+use crate::strategy::basis_core::{BasisMarketContext, session_regime_at};
 use crate::telemetry_sink::{SessionInfo, TelemetrySink};
 use aleph_domain::{Clock, SystemClock, VenueId};
 use anyhow::{Result, bail};
@@ -262,6 +265,7 @@ pub async fn run_canary_live(
         process_started_mono_ns: clock.now_monotonic_ns().0,
     };
     let mut shm_feed = ShmBookFeed::try_open(&cfg);
+    let mut last_latency_hb_mono_ns: Option<u64> = None;
 
     loop {
         if let Some(sig) = probe.active_signal() {
@@ -386,13 +390,21 @@ pub async fn run_canary_live(
             }
         }
 
-        let action = state.engine.on_books(
-            eval_now_ms,
-            &v.arc,
-            &v.hl,
-            v.hl_rx,
-            &state.daily_loss,
-            lease_ok,
+        let action = state.engine.on_books_with_context(
+            ArcusXyzBooksInput {
+                now_ms: eval_now_ms,
+                arc: &v.arc,
+                xyz: &v.hl,
+                xyz_rx_ms: v.hl_rx,
+                daily_loss: &state.daily_loss,
+                cancel_lease_ok: lease_ok,
+                reference_oracle_px: None,
+                regime: session_regime_at(eval_now_ms),
+            },
+            BasisMarketContext {
+                hedge_rtt_ms: gateway.take_last_hedge_rtt_ms(),
+                ..BasisMarketContext::default()
+            },
         );
         if let Some(reason) = state.engine.residual_blocked() {
             let _ = state.halt_gate.record_sticky_breach(
@@ -479,11 +491,28 @@ pub async fn run_canary_live(
             state.last_snapshot_mono_ns = Some(now_mono_ns);
         }
 
+        if last_latency_hb_mono_ns
+            .is_none_or(|prev| now_mono_ns.saturating_sub(prev) >= 60_000_000_000)
+        {
+            last_latency_hb_mono_ns = Some(now_mono_ns);
+            emit_latency_histogram_summary(
+                "arcus_xyz_basis",
+                &ctx.cfg.hl_coin,
+                "heartbeat",
+                gateway.latency_histogram(),
+            );
+        }
+
         if sleep_or_shutdown(&ctx, &mut state, &probe, &shutdown_notify).await? {
             break;
         }
     }
-    let _ = gateway.latency_histogram();
+    emit_latency_histogram_summary(
+        "arcus_xyz_basis",
+        &ctx.cfg.hl_coin,
+        "shutdown",
+        gateway.latency_histogram(),
+    );
     Ok(())
 }
 

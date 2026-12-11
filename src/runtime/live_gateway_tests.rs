@@ -611,5 +611,100 @@ async fn delayed_sent_and_reply_from_old_connection_with_reused_wire_id_remain_r
     );
 }
 
+#[tokio::test]
+async fn hedge_stage_trace_consumes_once_and_feeds_latency_budget_gate() {
+    use crate::daily_loss::DailyLossGuard;
+    use crate::strategy::basis_core::wp1_shared_fixtures::{
+        SharedTickInput, shared_basis_core_config, shared_constraints, to_normalized_books,
+    };
+    use crate::strategy::basis_core::{
+        BasisCoreAction, BasisCoreBooksInput, BasisCoreEngine, BasisMarketContext,
+        session_regime_at,
+    };
+    use aleph_domain::{LatencyStage, MonotonicNs};
+
+    let gw = Arc::new(
+        LiveVenueGateway::http_only(
+            VenueId::LIGHTER_CORE,
+            SystemClock,
+            Arc::new(MockBackend::new(vec![])),
+        )
+        .unwrap(),
+    );
+
+    // Traces without VenueAck must never populate cached hedge RTT.
+    let mut unacked = LatencyTrace::new();
+    unacked.set_strategy_decision(MonotonicNs(1_000_000));
+    unacked.set_wire_sent(MonotonicNs(2_000_000));
+    gw.record_hedge_stage_trace(&unacked);
+    assert_eq!(gw.take_last_hedge_rtt_ms(), None);
+
+    // Fallback to DecisionToAck when WireSent is absent, consumed once.
+    let mut fallback = LatencyTrace::new();
+    fallback.set_strategy_decision(MonotonicNs(10_000_000));
+    fallback.set_venue_ack(MonotonicNs(35_000_000));
+    gw.record_hedge_stage_trace(&fallback);
+    assert_eq!(gw.take_last_hedge_rtt_ms(), Some(25.0));
+    assert_eq!(gw.take_last_hedge_rtt_ms(), None);
+
+    // WireToAck takes precedence over DecisionToAck when both exist.
+    let mut wired = LatencyTrace::new();
+    wired.set_strategy_decision(MonotonicNs(10_000_000));
+    wired.set_wire_sent(MonotonicNs(20_000_000));
+    wired.set_venue_ack(MonotonicNs(470_000_000));
+    gw.record_hedge_stage_trace(&wired);
+    assert_eq!(
+        wired.stage_delta_ns(LatencyStage::WireSent, LatencyStage::VenueAck),
+        Some(450_000_000)
+    );
+    let rtt_ms = gw.take_last_hedge_rtt_ms();
+    assert_eq!(rtt_ms, Some(450.0));
+    assert_eq!(gw.take_last_hedge_rtt_ms(), None);
+
+    // Consumed hedge RTT activates BasisCoreEngine latency_budget gate.
+    let mut cfg = shared_basis_core_config();
+    cfg.latency_budget.enabled = true;
+    cfg.latency_budget.target_rtt_ms = 50.0;
+    cfg.latency_budget.max_entry_rtt_ms = 200.0;
+    let mut engine = BasisCoreEngine::new(cfg, shared_constraints()).unwrap();
+    let dl = DailyLossGuard::open(None, 0.05, 500.0, 20261211).unwrap();
+    let (p_book, h_book) = to_normalized_books(SharedTickInput {
+        now_ms: 10_000,
+        primary_source_ms: 10_000,
+        primary_receipt_ms: 10_000,
+        primary_bid: "100.00",
+        primary_bid_sz: "10",
+        primary_ask: "100.01",
+        primary_ask_sz: "10",
+        hedge_source_ms: 10_000,
+        hedge_receipt_ms: 10_000,
+        hedge_bid: "100.25",
+        hedge_bid_sz: "10",
+        hedge_ask: "100.26",
+        hedge_ask_sz: "10",
+    });
+    let action = engine.on_books_with_context(
+        BasisCoreBooksInput {
+            now_ms: 10_000,
+            primary: &p_book,
+            hedge: &h_book,
+            daily_loss: &dl,
+            primary_lease_ok: true,
+            reference_oracle_px: None,
+            regime: session_regime_at(10_000),
+        },
+        BasisMarketContext {
+            hedge_rtt_ms: rtt_ms,
+            ..BasisMarketContext::default()
+        },
+    );
+    assert!(matches!(
+        action,
+        BasisCoreAction::Hold {
+            reason: "latency_budget_exceeded"
+        }
+    ));
+}
+
 #[path = "live_gateway/evidence_tests.rs"]
 mod evidence_tests;

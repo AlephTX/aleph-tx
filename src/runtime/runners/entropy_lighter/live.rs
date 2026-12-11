@@ -1,17 +1,18 @@
-#[cfg(test)]
-pub(super) use super::live_exec::resolve_orphan_tail;
+use super::latency_summary::emit_latency_histogram_summary;
 use super::live_exec::{
-    LiveExecCtx, LiveLegOrder, check_and_reserve_portfolio_entry, drive_live_orphan_unwind,
-    estimate_leg_fee_usd, execute_live_leg, execute_live_leg_monitored, flat_tol_for_step,
-    sync_portfolio_ledger,
+    LiveExecCtx, LiveLegOrder, check_and_reserve_portfolio_entry, estimate_leg_fee_usd,
+    execute_live_leg_with_telemetry, flat_tol_for_step, sync_portfolio_ledger,
 };
+#[cfg(test)]
+pub(super) use super::live_orphan::resolve_orphan_tail;
+use super::live_orphan::{drive_live_orphan_unwind, settle_markout_post_fill};
 use super::passive_entry::PassiveEntryMonitor;
 use super::portfolio_slot::open_verified_portfolio_ledger;
 use super::preflight::run_preflight_checks;
 use super::shutdown::{LiveLoopExit, finalize_live_shutdown};
 use super::telemetry::{PostFillMarkoutTracker, emit_canary_heartbeat, markout_telemetry_path};
 use super::venues::{
-    LiveHandles, build_live_funding_clock, fetch_live_books, fetch_live_refresh_snapshot,
+    build_live_funding_clock, fetch_live_books, fetch_live_refresh_snapshot,
     parse_hl_market_position,
 };
 use super::{ShmBookFeed, append_is_record, check_kill_switch, load_config};
@@ -23,10 +24,10 @@ use crate::runtime::app_harness::{
 };
 use crate::runtime::live_dispatch::default_live_exposure_ledger;
 use crate::runtime::live_gateway::{DirectLegGatewayBackend, LiveVenueGateway};
-use crate::strategy::basis_core::{BasisMarketContext, NormalizedLegBook};
+use crate::strategy::basis_core::BasisMarketContext;
 use crate::strategy::sequential_basis::{
-    EntropyLighterConfig, SequentialAction, SequentialBasisEngine, SequentialBooksInput,
-    SequentialLeg, SequentialLegTerminalInput,
+    SequentialAction, SequentialBasisEngine, SequentialBooksInput, SequentialLeg,
+    SequentialLegTerminalInput,
 };
 use aleph_domain::{Clock, SystemClock, VenueId};
 use aleph_exec::ExecutionIntentKind;
@@ -43,48 +44,6 @@ const MARKET_META_REFRESH_NS: u64 = 30_000_000_000;
 const FUNDING_REFRESH_NS: u64 = 60_000_000_000;
 const LIGHTER_EQUITY_REST_REFRESH_NS: u64 = 60_000_000_000;
 const REFRESH_ERR_BACKOFF_NS: u64 = 5_000_000_000;
-
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn settle_markout_post_fill(
-    tracker: &mut PostFillMarkoutTracker,
-    shm_feed: &mut Option<ShmBookFeed>,
-    handles: &LiveHandles,
-    cfg: &EntropyLighterConfig,
-    clock: &SystemClock,
-    markout_path: Option<&std::path::PathBuf>,
-    order_req: &LiveLegOrder<'_>,
-    oid: Option<&str>,
-    done_ms: u64,
-    filled_qty: Decimal,
-    avg_px: Decimal,
-    prev_books: (NormalizedLegBook, NormalizedLegBook),
-) -> (NormalizedLegBook, NormalizedLegBook) {
-    if filled_qty > Decimal::ZERO && avg_px > Decimal::ZERO {
-        let venue_fill = handles
-            .ws
-            .resolve_venue_fill_ms(order_req.leg, order_req.client_id, oid)
-            .await;
-        tracker.record_if_filled_with_venue(
-            cfg,
-            order_req.client_id,
-            order_req.leg,
-            order_req.is_buy,
-            order_req.reduce_only,
-            done_ms,
-            venue_fill,
-            filled_qty,
-            avg_px,
-            &prev_books.0,
-            &prev_books.1,
-            markout_path,
-        );
-    }
-    let post = fetch_live_books(shm_feed, handles, cfg, done_ms, clock)
-        .await
-        .unwrap_or(prev_books);
-    tracker.poll_and_emit(done_ms, &post.0, &post.1, markout_path);
-    post
-}
 const MAX_CONSECUTIVE_REFRESH_ERRORS: u32 = 10;
 
 pub async fn run_canary_live(
@@ -214,6 +173,11 @@ pub async fn run_canary_live(
 
     let mut consecutive_refresh_errors: u32 = 0;
     let mut refresh_entry_ok = true;
+    let runner_name = if cfg.hl_dex == "xyz" {
+        "trade_xyz_lighter_basis"
+    } else {
+        "entropy_lighter_basis"
+    };
     let mut telemetry = crate::telemetry_sink::basis::BasisTelemetry::from_env(
         &cfg,
         handles.hl_market.asset_id,
@@ -407,6 +371,7 @@ pub async fn run_canary_live(
                 },
                 BasisMarketContext {
                     funding_clock: live_funding_clock,
+                    hedge_rtt_ms: exec_ctx.gateway.take_last_hedge_rtt_ms(),
                     ..BasisMarketContext::default()
                 },
             );
@@ -440,7 +405,9 @@ pub async fn run_canary_live(
                         now_ms,
                         daily_loss_breached: daily_loss.risk_scale() <= 0.0,
                     };
-                    let (filled, avg_px, oid, _) = execute_live_leg(&mut exec_ctx, &req).await?;
+                    let (filled, avg_px, oid, _) =
+                        execute_live_leg_with_telemetry(&mut exec_ctx, &req, None, telemetry.as_ref())
+                            .await?;
                     if filled > Decimal::ZERO {
                         let signed = if is_buy { filled } else { -filled };
                         let (mut inv_e, mut inv_l) =
@@ -540,7 +507,13 @@ pub async fn run_canary_live(
                         };
                         let monitor = PassiveEntryMonitor { shm_feed: &mut shm_feed, latch: &latch };
                         let (filled_qty, avg_px, oid_opt, status_lbl) =
-                            execute_live_leg_monitored(&mut exec_ctx, &req, Some(monitor)).await?;
+                            execute_live_leg_with_telemetry(
+                                &mut exec_ctx,
+                                &req,
+                                Some(monitor),
+                                telemetry.as_ref(),
+                            )
+                            .await?;
 
                         let leg1_done_ms = clock.now_unix_ms();
                         let (post_e_book, post_l_book) = settle_markout_post_fill(
@@ -613,8 +586,13 @@ pub async fn run_canary_live(
                                     now_ms: clock.now_unix_ms(),
                                     daily_loss_breached: daily_loss.risk_scale() <= 0.0,
                                 };
-                                let (f2, p2, oid2, st2) =
-                                    execute_live_leg(&mut exec_ctx, &req2).await?;
+                                let (f2, p2, oid2, st2) = execute_live_leg_with_telemetry(
+                                    &mut exec_ctx,
+                                    &req2,
+                                    None,
+                                    telemetry.as_ref(),
+                                )
+                                .await?;
                                 let leg2_done_ms = clock.now_unix_ms();
                                 let (post2_e_book, post2_l_book) = settle_markout_post_fill(
                                     &mut markout_tracker,
@@ -659,6 +637,7 @@ pub async fn run_canary_live(
                                     &mut shm_feed,
                                     &mut markout_tracker,
                                     markout_path.as_ref(),
+                                    telemetry.as_ref(),
                                     follow_act,
                                     (post2_e_book, post2_l_book),
                                 )
@@ -672,6 +651,7 @@ pub async fn run_canary_live(
                                     &mut shm_feed,
                                     &mut markout_tracker,
                                     markout_path.as_ref(),
+                                    telemetry.as_ref(),
                                     orphan,
                                     (post_e_book, post_l_book),
                                 )
@@ -707,6 +687,7 @@ pub async fn run_canary_live(
                         &mut shm_feed,
                         &mut markout_tracker,
                         markout_path.as_ref(),
+                        telemetry.as_ref(),
                         orphan,
                         (e_book, l_book),
                     )
@@ -742,6 +723,12 @@ pub async fn run_canary_live(
                     hb_l_ask,
                     exec_ctx.handles.shm_verified,
                 );
+                emit_latency_histogram_summary(
+                    runner_name,
+                    &cfg.hl_coin,
+                    "heartbeat",
+                    exec_ctx.gateway.latency_histogram(),
+                );
             }
 
             tokio::time::sleep(Duration::from_millis(cfg.poll_interval_ms)).await;
@@ -764,6 +751,12 @@ pub async fn run_canary_live(
         exit_reason,
     )
     .await;
+    emit_latency_histogram_summary(
+        runner_name,
+        &cfg.hl_coin,
+        "shutdown",
+        exec_ctx.gateway.latency_histogram(),
+    );
     gateway.shutdown().await;
     if let Some(sink) = telemetry {
         sink.stopped().await;

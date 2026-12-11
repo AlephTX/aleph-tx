@@ -4,7 +4,8 @@
 
 use super::private_ws::{
     LighterAuthProvider, LighterPrivateWs, LighterPrivateWsConfig, LighterPrivateWsEvent,
-    LighterRestFallbackHint, LighterWatermarkTracker, LighterWsOrder, LighterWsPosition,
+    LighterRestFallbackHint, LighterWatermarkTracker, LighterWsFill, LighterWsOrder,
+    LighterWsPosition,
 };
 use super::trading::{OrderDetail, PositionEvidence, recovery::HistoricalOrder};
 use super::ws_codec::{LighterWsCodec, LighterWsOp, resolve_lighter_ws_url};
@@ -289,6 +290,17 @@ impl LighterWsSession {
         })
     }
 
+    pub(crate) fn fills_for_coi(&self, coi: i64) -> Vec<LighterWsFill> {
+        if coi <= 0 {
+            return Vec::new();
+        }
+        self.seen_trade_order
+            .iter()
+            .filter(|seen| seen.coi == Some(coi))
+            .map(|seen| seen.fill.clone())
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn cached_coi_orders_len(&self) -> usize {
         self.orders_by_coi.len()
@@ -465,7 +477,7 @@ impl LighterWsSession {
                             self.seen_trade_ids.remove(&old.trade_id);
                         }
                         self.seen_trade_order
-                            .push_back(SeenFill::for_account(&f, self.account_index));
+                            .push_back(SeenFill::for_account(f.clone(), self.account_index));
                         summary.new_fills.push(f);
                     }
                 }

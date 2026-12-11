@@ -480,7 +480,7 @@ impl EntropyLighterWsBundle {
                             .terminal_historical_order(client_order_index)
                             .into_iter()
                             .collect();
-                        if let Some(confirmed) = verify_lighter_order_terminal_detail(
+                        if let Some(mut confirmed) = verify_lighter_order_terminal_detail(
                             client_order_index,
                             is_buy,
                             before_pos,
@@ -489,6 +489,9 @@ impl EntropyLighterWsBundle {
                             &hist,
                             &ev,
                         )? {
+                            if confirmed.filled_qty > Decimal::ZERO {
+                                confirmed.fills = ws.fills_for_coi(client_order_index);
+                            }
                             return Ok((Some(confirmed), None));
                         }
                     }
@@ -583,7 +586,14 @@ impl EntropyLighterWsBundle {
             )
             .await
             {
-                Ok(conf) => Ok(conf),
+                Ok(mut conf) => {
+                    if conf.filled_qty > Decimal::ZERO && conf.fills.is_empty() {
+                        let mut ws = ws_arc.lock().await;
+                        let _ = ws.drain_events(clock.now_unix_ms());
+                        conf.fills = ws.fills_for_coi(client_order_index);
+                    }
+                    Ok(conf)
+                }
                 Err(err) => {
                     self.waf_breaker.observe_error(&err, clock.now_unix_ms());
                     Err(err)

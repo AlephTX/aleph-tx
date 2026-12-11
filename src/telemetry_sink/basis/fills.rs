@@ -1,5 +1,6 @@
 use super::{BasisTelemetry, Record};
 use crate::exchanges::arcus::{Fill, Side};
+use crate::exchanges::lighter::private_ws::LighterWsFill;
 use crate::strategy::arcus_xyz_basis::ArcusLegIntent;
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -23,8 +24,8 @@ pub(in crate::telemetry_sink) struct BasisFill {
     price: Decimal,
     exchange_ts_ms: Option<u64>,
     quote_asset: String,
-    #[serde(with = "rust_decimal::serde::str")]
-    fee_amount: Decimal,
+    #[serde(with = "rust_decimal::serde::str_option")]
+    fee_amount: Option<Decimal>,
     fee_asset: String,
     #[serde(with = "rust_decimal::serde::str_option")]
     fee_usd: Option<Decimal>,
@@ -113,7 +114,7 @@ impl BasisTelemetry {
                 price: fill.price,
                 exchange_ts_ms: (fill.created_at > 0).then_some(fill.created_at / 1_000),
                 quote_asset: quote.to_owned(),
-                fee_amount: fill.fee,
+                fee_amount: Some(fill.fee),
                 fee_asset: quote.to_owned(),
                 fee_usd,
                 fee_source: if fee_usd.is_some() {
@@ -121,6 +122,139 @@ impl BasisTelemetry {
                 } else {
                     "unknown"
                 },
+            }));
+        }
+    }
+
+    /// Emit verified Lighter private WS fills matching `coi` when their summed size equals `terminal_size`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verified_lighter_fills(
+        &self,
+        order_id: &str,
+        client_order_id: &str,
+        coi: i64,
+        is_buy: bool,
+        terminal_size: Decimal,
+        quote: &str,
+        fills: &[LighterWsFill],
+    ) {
+        if coi <= 0 || order_id.trim().is_empty() || terminal_size <= Decimal::ZERO {
+            return;
+        }
+        let quote = quote.trim();
+        if quote.is_empty() {
+            return;
+        }
+        let quote = if quote.eq_ignore_ascii_case("USD") {
+            "USD"
+        } else {
+            quote
+        };
+        let expected_market = self.hedge_market;
+        let mut trades = BTreeMap::<i64, &LighterWsFill>::new();
+        let mut total = Decimal::ZERO;
+        for fill in fills {
+            if fill.market_id != expected_market
+                || fill.order_is_ask_for_account(self.hedge_account) != Some(!is_buy)
+            {
+                continue;
+            }
+            let fill_coi = if is_buy {
+                fill.bid_client_id
+            } else {
+                fill.ask_client_id
+            };
+            if fill_coi != Some(coi) {
+                continue;
+            }
+            if fill
+                .tx_hash
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .is_some_and(|h| h != order_id)
+                || fill.trade_id <= 0
+                || fill.size <= Decimal::ZERO
+                || fill.price <= Decimal::ZERO
+            {
+                return;
+            }
+            if let Some(prev) = trades.insert(fill.trade_id, fill) {
+                if (
+                    prev.size,
+                    prev.price,
+                    prev.maker_fee,
+                    prev.taker_fee,
+                    prev.transaction_time,
+                ) != (
+                    fill.size,
+                    fill.price,
+                    fill.maker_fee,
+                    fill.taker_fee,
+                    fill.transaction_time,
+                ) {
+                    return;
+                }
+            } else if let Some(sum) = total.checked_add(fill.size) {
+                total = sum;
+            } else {
+                return;
+            }
+        }
+        if total != terminal_size {
+            return;
+        }
+        let mut verified: Vec<_> = trades.into_values().collect();
+        verified.sort_by_key(|fill| {
+            (
+                fill.transaction_time.unwrap_or(0),
+                fill.timestamp,
+                fill.trade_id,
+            )
+        });
+        let mut prepared = Vec::with_capacity(verified.len());
+        for fill in verified {
+            let (fee_amount, fee_asset, fee_source) =
+                match fill.fee_ppm_for_account(self.hedge_account) {
+                    Some(ppm) => {
+                        let Some(notional) = fill.size.checked_mul(fill.price) else {
+                            return;
+                        };
+                        let Some(est_fee) = Decimal::new(ppm, 6).checked_mul(notional) else {
+                            return;
+                        };
+                        (Some(est_fee.normalize()), quote.to_owned(), "rate_derived")
+                    }
+                    None => (None, String::new(), "missing"),
+                };
+            prepared.push((fill, fee_amount, fee_asset, fee_source));
+        }
+        for (fill, fee_amount, fee_asset, fee_source) in prepared {
+            let exchange_ts_ms = fill.transaction_time.filter(|&t| t > 0).or_else(|| {
+                u64::try_from(fill.timestamp)
+                    .ok()
+                    .filter(|&t| t > 0)
+                    .map(|t| t.saturating_mul(1_000))
+            });
+            self.sink.send(Record::BasisFill(BasisFill {
+                session_id: self.session_id.clone(),
+                venue: "lighter",
+                leg: "hedge",
+                evidence_source: "lighter_ws_fills",
+                account_id: self.hedge_account.to_string(),
+                market_id: self.hedge_market.to_string(),
+                order_id: order_id.to_owned(),
+                trade_id: fill.trade_id.to_string(),
+                client_order_id: client_order_id.to_owned(),
+                side: if is_buy { "buy" } else { "sell" },
+                size: fill.size,
+                price: fill.price,
+                exchange_ts_ms,
+                quote_asset: quote.to_owned(),
+                fee_amount,
+                fee_asset,
+                fee_usd: None,
+                fee_source,
             }));
         }
     }

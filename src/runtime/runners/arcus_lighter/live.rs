@@ -1,7 +1,8 @@
 use super::lease_recovery::{LeaseRecoveryState, LeaseSyncState};
 use super::live_exec::{
-    LiveExecCtx, LiveLegOrder, PassiveArcusMonitor, check_synced_daily_loss, execute_live_leg,
-    execute_live_leg_monitored, settle_markout_post_fill,
+    LiveExecCtx, LiveLegOrder, PassiveArcusMonitor, check_synced_daily_loss,
+    drive_live_orphan_unwind, execute_live_leg, execute_live_leg_monitored,
+    settle_markout_post_fill,
 };
 use super::preflight::{PreflightMode, build_arcus_basis_constraints, run_preflight_checks};
 use super::shutdown::finalize_shutdown;
@@ -16,6 +17,7 @@ use crate::runtime::app_harness::{
 };
 use crate::runtime::live_dispatch::default_live_exposure_ledger;
 use crate::runtime::live_gateway::{DirectLegGatewayBackend, LiveVenueGateway};
+use crate::runtime::runners::entropy_lighter::latency_summary::emit_latency_histogram_summary;
 use crate::runtime::runners::entropy_lighter::live_exec::{
     estimate_leg_fee_usd, flat_tol_for_step,
 };
@@ -29,10 +31,10 @@ use crate::runtime::runners::entropy_lighter::reconcile_watermark::{
 use crate::runtime::runners::entropy_lighter::telemetry::{
     PostFillMarkoutTracker, emit_canary_heartbeat, markout_telemetry_path,
 };
-use crate::strategy::basis_core::{BasisMarketContext, NormalizedLegBook};
+use crate::strategy::basis_core::BasisMarketContext;
 use crate::strategy::sequential_basis::{
-    EntropyLighterConfig, SequentialAction, SequentialBasisEngine, SequentialBooksInput,
-    SequentialLeg, SequentialLegTerminalInput,
+    SequentialAction, SequentialBasisEngine, SequentialBooksInput, SequentialLeg,
+    SequentialLegTerminalInput,
 };
 use aleph_domain::{Clock, SystemClock, VenueId};
 use aleph_exec::{ExecutionIntentKind, OmsTimeInForce};
@@ -41,7 +43,7 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -385,7 +387,10 @@ pub async fn run_canary_live(
                     daily_loss: &daily_loss,
                     reference_oracle_px: None,
                 },
-                BasisMarketContext::default(),
+                BasisMarketContext {
+                    hedge_rtt_ms: exec_ctx.gateway.take_last_hedge_rtt_ms(),
+                    ..BasisMarketContext::default()
+                },
             );
 
             match action {
@@ -678,6 +683,7 @@ pub async fn run_canary_live(
                     hb_l_ask,
                     exec_ctx.handles.shm_verified,
                 );
+                emit_latency_histogram_summary("arcus_lighter_basis", &cfg.hl_coin, "heartbeat", exec_ctx.gateway.latency_histogram());
             }
             tokio::time::sleep(Duration::from_millis(cfg.poll_interval_ms)).await;
         }
@@ -696,96 +702,15 @@ pub async fn run_canary_live(
     )
     .await;
     let telemetry = exec_ctx.telemetry.take();
+    emit_latency_histogram_summary(
+        "arcus_lighter_basis",
+        &cfg.hl_coin,
+        "shutdown",
+        gateway.latency_histogram(),
+    );
     gateway.shutdown().await;
     if let Some(sink) = telemetry {
         sink.stopped().await;
     }
     final_res
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn drive_live_orphan_unwind(
-    ctx: &mut LiveExecCtx<'_>,
-    cfg: &EntropyLighterConfig,
-    daily_loss: &DailyLossGuard,
-    shm_feed: &mut Option<ShmBookFeed>,
-    markout_tracker: &mut PostFillMarkoutTracker,
-    markout_path: Option<&PathBuf>,
-    mut action: SequentialAction,
-    mut books: (NormalizedLegBook, NormalizedLegBook),
-) -> Result<(NormalizedLegBook, NormalizedLegBook)> {
-    for _ in 0..=cfg.orphan_unwind.max_retries + 1 {
-        let SequentialAction::DispatchOrphanUnwind {
-            leg,
-            client_id,
-            is_buy,
-            qty,
-            limit_price,
-            time_in_force,
-            reduce_only,
-            ..
-        } = action
-        else {
-            break;
-        };
-        let req = LiveLegOrder {
-            leg,
-            client_id: &client_id,
-            is_buy,
-            qty,
-            limit_price,
-            reduce_only,
-            intent_kind: if reduce_only {
-                ExecutionIntentKind::ReduceOnlyExit
-            } else {
-                ExecutionIntentKind::EmergencyHedge
-            },
-            time_in_force,
-            now_ms: ctx.clock.now_unix_ms(),
-            daily_loss_breached: daily_loss.risk_scale() <= 0.0,
-            dms_valid: true,
-        };
-        let (filled, avg_px, oid, status) = execute_live_leg(ctx, &req).await?;
-        let done_ms = ctx.clock.now_unix_ms();
-        books = settle_markout_post_fill(
-            markout_tracker,
-            shm_feed,
-            ctx.handles,
-            cfg,
-            ctx.clock,
-            markout_path,
-            &req,
-            done_ms,
-            filled,
-            avg_px,
-            books,
-        )
-        .await;
-        let fee_px = if avg_px > Decimal::ZERO {
-            avg_px
-        } else {
-            limit_price
-        };
-        let fee = estimate_leg_fee_usd(cfg, leg, reduce_only, time_in_force, filled, fee_px);
-        action = ctx
-            .engine
-            .on_orphan_unwind_terminal(SequentialLegTerminalInput {
-                now_ms: done_ms,
-                mono_ns: ctx
-                    .clock
-                    .now_monotonic_ns()
-                    .0
-                    .saturating_sub(ctx.started_mono_ns),
-                client_id: &client_id,
-                venue_order_id: oid.as_deref(),
-                filled_qty: filled,
-                avg_fill_px: avg_px,
-                fee_usd: fee,
-                status_label: &status,
-                entropy_book: &books.0,
-                lighter_book: &books.1,
-                daily_loss,
-            })?;
-    }
-    Ok(books)
 }

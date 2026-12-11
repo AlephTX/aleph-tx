@@ -32,6 +32,19 @@ impl PipelineLatencyStage {
         Self::WireToAck,
         Self::DecisionToAck,
     ];
+
+    /// Stable snake_case identifier used by structured latency summary logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FeedToDecision => "feed_to_decision",
+            Self::DecisionToRisk => "decision_to_risk",
+            Self::RiskToSigned => "risk_to_signed",
+            Self::SignedToWire => "signed_to_wire",
+            Self::WireToAck => "wire_to_ack",
+            Self::DecisionToAck => "decision_to_ack",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -300,6 +313,17 @@ mod tests {
         assert_eq!(
             hist.snapshot(PipelineLatencyStage::DecisionToAck).max_us,
             1_050
+        );
+        assert_eq!(
+            PipelineLatencyStage::ALL.map(PipelineLatencyStage::as_str),
+            [
+                "feed_to_decision",
+                "decision_to_risk",
+                "risk_to_signed",
+                "signed_to_wire",
+                "wire_to_ack",
+                "decision_to_ack",
+            ]
         );
     }
 }

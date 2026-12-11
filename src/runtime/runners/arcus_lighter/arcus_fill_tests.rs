@@ -146,3 +146,97 @@ async fn reconciled_primary_trades_reach_the_session_file_once_per_fill() {
     assert!(stable_row["fee_usd"].is_null());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn verified_lighter_hedge_fills_dedup_and_derive_ppm_fee_estimates() {
+    use crate::exchanges::lighter::private_ws::LighterWsFill;
+
+    let lt_fill =
+        |id: i64, size: &str, price: &str, taker_fee: Option<i64>, coi: i64| -> LighterWsFill {
+            serde_json::from_value(json!({
+                "trade_id": id,
+                "market_id": 37,
+                "size": size,
+                "price": price,
+                "ask_id": 100 + id,
+                "bid_id": 200 + id,
+                "ask_account_id": 8,
+                "bid_account_id": 99,
+                "ask_client_id": coi,
+                "bid_client_id": 555,
+                "is_maker_ask": false,
+                "timestamp": 1700000100,
+                "taker_fee": taker_fee,
+                "transaction_time": 1700000100456_u64
+            }))
+            .unwrap()
+        };
+
+    for (dex, expected_exchange) in [
+        ("arcus", "arcus_lighter_basis"),
+        ("io", "entropy_lighter_basis"),
+        ("xyz", "trade_xyz_lighter_basis"),
+    ] {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let cfg = EntropyLighterConfig {
+            hl_dex: dex.into(),
+            hl_coin: "TEST-USD".into(),
+            lighter_market_id: 37,
+            ..Default::default()
+        };
+        let sink = BasisTelemetry::open(&dir, &cfg, 12, None, 8, 1000.0).unwrap();
+
+        // Conflicting duplicate trade_id suppresses export.
+        let bad = vec![
+            lt_fill(10, "0.4", "50", Some(200), 901),
+            lt_fill(10, "0.4", "51", Some(200), 901),
+            lt_fill(11, "0.6", "50", None, 901),
+        ];
+        sink.verified_lighter_fills("tx-bad", "h-901", 901, false, Decimal::ONE, "USD", &bad);
+
+        // Foreign market/order and exact duplicate trade_id are handled cleanly.
+        let mut self_trade = lt_fill(98, "1", "50", Some(200), 901);
+        self_trade.bid_account_id = Some(8);
+        let fills = vec![
+            lt_fill(10, "0.4", "50", Some(200), 901),
+            lt_fill(10, "0.4", "50", Some(200), 901),
+            lt_fill(11, "0.6", "50", None, 901),
+            lt_fill(12, "5.0", "50", Some(200), 999),
+            self_trade,
+        ];
+        sink.verified_lighter_fills("tx-ok", "h-902", 901, false, Decimal::ONE, "USD", &fills);
+        sink.stopped().await;
+
+        let path = std::fs::read_dir(&dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let rows: Vec<Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let kinds: Vec<_> = rows.iter().map(|r| r["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["session", "basis_fill", "basis_fill", "stopped"]);
+        assert_eq!(rows[0]["exchange"], expected_exchange);
+        assert_eq!(rows[1]["leg"], "hedge");
+        assert_eq!(rows[1]["venue"], "lighter");
+        assert_eq!(rows[1]["evidence_source"], "lighter_ws_fills");
+        assert_eq!(rows[1]["account_id"], "8");
+        assert_eq!(rows[1]["market_id"], "37");
+        assert_eq!(rows[1]["order_id"], "tx-ok");
+        assert_eq!(rows[1]["trade_id"], "10");
+        assert_eq!(rows[1]["side"], "sell");
+        assert_eq!(rows[1]["fee_amount"], "0.004");
+        assert_eq!(rows[1]["fee_asset"], "USD");
+        assert_eq!(rows[1]["fee_source"], "rate_derived");
+        assert!(rows[1]["fee_usd"].is_null());
+        assert_eq!(rows[2]["trade_id"], "11");
+        assert!(rows[2]["fee_amount"].is_null());
+        assert_eq!(rows[2]["fee_source"], "missing");
+        assert!(rows[2]["fee_usd"].is_null());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
