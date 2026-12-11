@@ -19,6 +19,7 @@ _SYMMETRY_TOL = 1e-6
 _DIAG_TOL = 1e-6
 _ENTRY_BOUND_TOL = 1e-9
 _PSD_EIG_TOL = 1e-8
+_STRESS_PSD_TOL = 1e-10
 _COND_SINGULAR_RATIO = 1e-12
 _JACOBI_MAX_SWEEPS = 100
 
@@ -202,31 +203,77 @@ def stressed_corr_matrix_convex(
     ]
 
 
+def _floor_corr_matrix(mat: Sequence[Sequence[float]], floor: float) -> list[list[float]]:
+    n = len(mat)
+    return [[1.0 if i == j else max(mat[i][j], floor) for j in range(n)] for i in range(n)]
+
+
+def _bisect_psd_floor(mat: Sequence[Sequence[float]], lo: float, hi: float) -> list[list[float]]:
+    for _ in range(52):
+        mid = 0.5 * (lo + hi)
+        if is_positive_semidefinite(_floor_corr_matrix(mat, mid), tol=_STRESS_PSD_TOL):
+            hi = mid
+        else:
+            lo = mid
+    return _floor_corr_matrix(mat, hi)
+
+
 def stressed_corr_matrix(
     corr: Sequence[Sequence[float]],
     stress_rho_floor: float = 0.70,
 ) -> list[list[float]]:
-    """Lift off-diagonal correlations to at least `stress_rho_floor`, preserving PSD."""
+    """Lift off-diagonal correlations to >= `stress_rho_floor`, preserving PSD and monotonicity."""
     if not math.isfinite(stress_rho_floor) or not (0.0 <= stress_rho_floor <= 1.0):
         raise ValueError("stress_rho_floor must be in [0, 1]")
     mat = _validate_corr_matrix(corr, len(corr))
     n = len(mat)
-    cand = [
-        [1.0 if i == j else max(mat[i][j], stress_rho_floor) for j in range(n)]
-        for i in range(n)
-    ]
-    if is_positive_semidefinite(cand, tol=_PSD_EIG_TOL):
+    cand = _floor_corr_matrix(mat, stress_rho_floor)
+    if is_positive_semidefinite(cand, tol=_STRESS_PSD_TOL):
         return cand
 
-    delta = stress_rho_floor
-    for i in range(n):
-        for j in range(n):
-            if i != j and mat[i][j] < stress_rho_floor:
-                needed = (stress_rho_floor - mat[i][j]) / (1.0 - mat[i][j])
-                if needed > delta:
-                    delta = needed
-    delta = max(0.0, min(1.0, delta))
-    return stressed_corr_matrix_convex(mat, shrinkage_delta=delta)
+    raw_pts = sorted(
+        mat[i][j] for i in range(n) for j in range(i + 1, n) if stress_rho_floor < mat[i][j] < 1.0
+    )
+    pts: list[float] = []
+    for val in raw_pts:
+        if not pts or abs(val - pts[-1]) > 1e-15:
+            pts.append(val)
+    breaks = [stress_rho_floor, *pts, 1.0]
+
+    phi = 0.5 * (math.sqrt(5.0) - 1.0)
+    for k in range(len(breaks) - 1):
+        lo, hi = breaks[k], breaks[k + 1]
+        if hi - lo <= 1e-15:
+            continue
+        if is_positive_semidefinite(_floor_corr_matrix(mat, hi), tol=_STRESS_PSD_TOL):
+            return _bisect_psd_floor(mat, lo, hi)
+        ga, gb = lo, hi
+        c = gb - phi * (gb - ga)
+        d = ga + phi * (gb - ga)
+        fc = corr_matrix_diagnostics(_floor_corr_matrix(mat, c))["min_eigenvalue"]
+        if fc >= -_STRESS_PSD_TOL:
+            return _bisect_psd_floor(mat, lo, c)
+        fd = corr_matrix_diagnostics(_floor_corr_matrix(mat, d))["min_eigenvalue"]
+        if fd >= -_STRESS_PSD_TOL:
+            return _bisect_psd_floor(mat, lo, d)
+        for _ in range(32):
+            if fc < fd:
+                ga = c
+                c, fc = d, fd
+                d = ga + phi * (gb - ga)
+                fd = corr_matrix_diagnostics(_floor_corr_matrix(mat, d))["min_eigenvalue"]
+                if fd >= -_STRESS_PSD_TOL:
+                    return _bisect_psd_floor(mat, lo, d)
+            else:
+                gb = d
+                d, fd = c, fc
+                c = gb - phi * (gb - ga)
+                fc = corr_matrix_diagnostics(_floor_corr_matrix(mat, c))["min_eigenvalue"]
+                if fc >= -_STRESS_PSD_TOL:
+                    return _bisect_psd_floor(mat, lo, c)
+            if gb - ga <= 1e-12:
+                break
+    return _floor_corr_matrix(mat, 1.0)
 
 
 def constant_correlation_target(corr: Sequence[Sequence[float]]) -> list[list[float]]:

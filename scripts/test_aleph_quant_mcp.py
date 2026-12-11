@@ -186,6 +186,24 @@ class AlephQuantMcpTests(unittest.TestCase):
         assert bool_boot is not None
         self.assertTrue(bool_boot["result"]["isError"])
 
+        huge_blocks = handle(
+            self.tools,
+            {
+                "jsonrpc": "2.0",
+                "id": 104,
+                "method": "tools/call",
+                "params": {
+                    "name": "audit_multiple_testing",
+                    "arguments": {
+                        "trials": {"a": [1.0, 2.0, 3.0, 4.0], "b": [0.5, 1.5, 2.5, 3.5]},
+                        "num_blocks": 32,
+                    },
+                },
+            },
+        )
+        assert huge_blocks is not None
+        self.assertTrue(huge_blocks["result"]["isError"])
+
     def test_stdio_subprocess_under_python_dash_s(self) -> None:
         requests = "\n".join([
             json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),

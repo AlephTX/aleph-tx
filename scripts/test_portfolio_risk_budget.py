@@ -202,6 +202,36 @@ class PortfolioRiskBudgetTests(unittest.TestCase):
             self.assertGreater(res["shrunk_corr"][0][1], 0.85)
             self.assertLess(abs(res["shrunk_corr"][0][2]), 0.20)
 
+    def test_stressed_corr_matrix_monotonicity_across_codex_boundary(self) -> None:
+        r = _corr_from_factors([
+            [0.90, 0.40, 0.1732],
+            [0.10, 0.98, 0.172],
+            [0.75, 0.50, 0.433],
+            [0.35, 0.92, 0.176],
+            [0.55, 0.75, 0.367],
+        ])
+        w = [0.2] * 5
+        vols = [10.0] * 5
+        prev_mat: list[list[float]] | None = None
+        prev_vol = -1.0
+        vols_by_floor: dict[float, float] = {}
+        for floor in (0.50, 0.70, 0.80, 0.88, 0.885, 0.89, 0.90, 0.95, 1.0):
+            m = stressed_corr_matrix(r, stress_rho_floor=floor)
+            self.assertTrue(is_positive_semidefinite(m, tol=1e-10))
+            vol, _ = portfolio_vol_and_rc(w, vols, m)
+            self.assertGreaterEqual(vol, prev_vol - 1e-11)
+            for i in range(5):
+                self.assertAlmostEqual(m[i][i], 1.0, places=12)
+                for j in range(5):
+                    if i != j:
+                        self.assertGreaterEqual(m[i][j], max(r[i][j], floor) - 1e-12)
+                        if prev_mat is not None:
+                            self.assertGreaterEqual(m[i][j], prev_mat[i][j] - 1e-12)
+            vols_by_floor[floor] = vol
+            prev_mat = m
+            prev_vol = vol
+        self.assertLessEqual(vols_by_floor[0.88], vols_by_floor[0.89])
+
 
 if __name__ == "__main__":
     unittest.main()

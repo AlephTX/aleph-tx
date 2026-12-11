@@ -4,8 +4,9 @@
 //! - Cyclic Jacobi symmetric eigensolver (`O(N^3)` for small multi-asset baskets)
 //! - Positive semi-definiteness (PSD) validation and spectral diagnostics (`condition_number`, PC1 share)
 //! - Convex crisis correlation shrinkage toward the all-ones crisis matrix (PSD-preserving)
-//! - PSD-safe `stressed_corr_matrix` preserving exact elementwise floor when PSD and falling back
-//!   to the minimal dominating convex shrinkage toward `11^T` when elementwise flooring breaks PSD.
+//! - PSD-safe `stressed_corr_matrix` preserving exact elementwise floor when PSD and lifting
+//!   the off-diagonal floor minimally to `rho*(floor) >= floor` so `max(R, rho*)` stays PSD and
+//!   strictly monotone in `stress_rho_floor`.
 
 use serde::Serialize;
 
@@ -15,6 +16,7 @@ const SYMMETRY_TOL: f64 = 1e-6;
 const DIAG_TOL: f64 = 1e-6;
 const ENTRY_BOUND_TOL: f64 = 1e-9;
 const PSD_EIG_TOL: f64 = 1e-8;
+const STRESS_PSD_TOL: f64 = 1e-10;
 const COND_SINGULAR_RATIO: f64 = 1e-12;
 const JACOBI_MAX_SWEEPS: usize = 100;
 
@@ -327,11 +329,40 @@ pub fn stressed_corr_matrix_convex(
     Ok(stressed)
 }
 
+fn floor_corr_matrix(corr: &[Vec<f64>], floor: f64) -> Vec<Vec<f64>> {
+    corr.iter()
+        .enumerate()
+        .map(|(i, row)| {
+            row.iter()
+                .enumerate()
+                .map(|(j, &val)| if i == j { 1.0 } else { val.max(floor) })
+                .collect()
+        })
+        .collect()
+}
+
+fn bisect_psd_floor(
+    corr: &[Vec<f64>],
+    mut lo: f64,
+    mut hi: f64,
+) -> Result<Vec<Vec<f64>>, PortfolioRiskError> {
+    for _ in 0..52 {
+        let mid = 0.5 * (lo + hi);
+        if is_positive_semidefinite(&floor_corr_matrix(corr, mid), STRESS_PSD_TOL)? {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    Ok(floor_corr_matrix(corr, hi))
+}
+
 /// Lift off-diagonal correlations to at least `stress_rho_floor` for crisis sizing.
 ///
-/// Uses exact elementwise flooring when the resulting matrix remains PSD (preserving exact
-/// compatibility with existing calibrations), and falls back to the minimal dominating convex
-/// shrinkage toward `11^T` whenever elementwise flooring breaks positive semi-definiteness.
+/// Returns `max(R, u)` (unit diagonal) at the smallest `u in [stress_rho_floor, 1.0]` such that
+/// `max(R, u)` is positive semi-definite (`min_eigenvalue >= -1e-10`). When elementwise flooring
+/// at `stress_rho_floor` is already PSD, `u = stress_rho_floor` is returned unchanged; otherwise
+/// minimal piecewise-affine floor lifting preserves entrywise and portfolio-vol monotonicity.
 pub fn stressed_corr_matrix(
     corr: &[Vec<f64>],
     stress_rho_floor: f64,
@@ -339,40 +370,74 @@ pub fn stressed_corr_matrix(
     check_unit_closed(stress_rho_floor, "stress_rho_floor")?;
     validate_corr_matrix(corr, corr.len())?;
 
-    let cand: Vec<Vec<f64>> = corr
-        .iter()
-        .enumerate()
-        .map(|(i, row)| {
-            row.iter()
-                .enumerate()
-                .map(|(j, &val)| {
-                    if i == j {
-                        1.0
-                    } else {
-                        val.max(stress_rho_floor)
-                    }
-                })
-                .collect()
-        })
-        .collect();
-
-    if is_positive_semidefinite(&cand, PSD_EIG_TOL)? {
+    let cand = floor_corr_matrix(corr, stress_rho_floor);
+    if is_positive_semidefinite(&cand, STRESS_PSD_TOL)? {
         return Ok(cand);
     }
 
-    let mut delta = stress_rho_floor;
+    let mut pts: Vec<f64> = Vec::new();
     for (i, row) in corr.iter().enumerate() {
-        for (j, &val) in row.iter().enumerate() {
-            if i != j && val < stress_rho_floor {
-                let needed = (stress_rho_floor - val) / (1.0 - val);
-                if needed > delta {
-                    delta = needed;
-                }
+        for &val in row.iter().skip(i + 1) {
+            if val > stress_rho_floor && val < 1.0 {
+                pts.push(val);
             }
         }
     }
-    let delta = delta.clamp(0.0, 1.0);
-    stressed_corr_matrix_convex(corr, delta)
+    pts.sort_by(f64::total_cmp);
+    pts.dedup_by(|a, b| (*a - *b).abs() <= 1e-15);
+
+    let mut breaks = Vec::with_capacity(pts.len() + 2);
+    breaks.push(stress_rho_floor);
+    breaks.extend(pts);
+    breaks.push(1.0);
+
+    let phi = 0.5 * (5.0_f64.sqrt() - 1.0);
+    for win in breaks.windows(2) {
+        let (lo, hi) = (win[0], win[1]);
+        if hi - lo <= 1e-15 {
+            continue;
+        }
+        if is_positive_semidefinite(&floor_corr_matrix(corr, hi), STRESS_PSD_TOL)? {
+            return bisect_psd_floor(corr, lo, hi);
+        }
+        // min_eig(max(R, u)) is concave on the affine segment [lo, hi], so check any interior peak.
+        let (mut ga, mut gb) = (lo, hi);
+        let mut c = gb - phi * (gb - ga);
+        let mut d = ga + phi * (gb - ga);
+        let mut fc = corr_matrix_diagnostics(&floor_corr_matrix(corr, c))?.min_eigenvalue;
+        if fc >= -STRESS_PSD_TOL {
+            return bisect_psd_floor(corr, lo, c);
+        }
+        let mut fd = corr_matrix_diagnostics(&floor_corr_matrix(corr, d))?.min_eigenvalue;
+        if fd >= -STRESS_PSD_TOL {
+            return bisect_psd_floor(corr, lo, d);
+        }
+        for _ in 0..32 {
+            if fc < fd {
+                ga = c;
+                c = d;
+                fc = fd;
+                d = ga + phi * (gb - ga);
+                fd = corr_matrix_diagnostics(&floor_corr_matrix(corr, d))?.min_eigenvalue;
+                if fd >= -STRESS_PSD_TOL {
+                    return bisect_psd_floor(corr, lo, d);
+                }
+            } else {
+                gb = d;
+                d = c;
+                fd = fc;
+                c = gb - phi * (gb - ga);
+                fc = corr_matrix_diagnostics(&floor_corr_matrix(corr, c))?.min_eigenvalue;
+                if fc >= -STRESS_PSD_TOL {
+                    return bisect_psd_floor(corr, lo, c);
+                }
+            }
+            if gb - ga <= 1e-12 {
+                break;
+            }
+        }
+    }
+    Ok(floor_corr_matrix(corr, 1.0))
 }
 
 #[cfg(test)]
@@ -547,6 +612,51 @@ mod tests {
                     assert!(stressed[i][j] >= r[i][j].max(0.70) - 1e-12);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn stressed_corr_matrix_is_monotone_across_codex_five_asset_boundary() {
+        let r = corr_from_factors(&[
+            [0.90, 0.40, 0.1732],
+            [0.10, 0.98, 0.172],
+            [0.75, 0.50, 0.433],
+            [0.35, 0.92, 0.176],
+            [0.55, 0.75, 0.367],
+        ]);
+        let w = [0.2; 5];
+        let vols = [10.0; 5];
+        let floors = [0.50, 0.70, 0.80, 0.88, 0.885, 0.89, 0.90, 0.95, 1.0];
+        let mut prev_mat: Option<Vec<Vec<f64>>> = None;
+        let mut prev_vol = -1.0_f64;
+
+        for &floor in &floors {
+            let m = stressed_corr_matrix(&r, floor).expect("PSD stressed corr");
+            validate_corr_matrix(&m, 5).expect("valid PSD corr");
+            assert!(is_positive_semidefinite(&m, STRESS_PSD_TOL).expect("psd check"));
+            let (vol, _) = portfolio_vol_and_rc(&w, &vols, &m).expect("vol ok");
+            assert!(
+                vol >= prev_vol - 1e-11,
+                "portfolio vol dropped at floor={floor}: {vol} < {prev_vol}"
+            );
+            for i in 0..5 {
+                assert_close(m[i][i], 1.0, 1e-12);
+                for j in 0..5 {
+                    if i != j {
+                        assert!(m[i][j] >= r[i][j].max(floor) - 1e-12);
+                        if let Some(prev) = &prev_mat {
+                            assert!(
+                                m[i][j] >= prev[i][j] - 1e-12,
+                                "entry ({i},{j}) dropped at floor={floor}: {} < {}",
+                                m[i][j],
+                                prev[i][j]
+                            );
+                        }
+                    }
+                }
+            }
+            prev_mat = Some(m);
+            prev_vol = vol;
         }
     }
 }

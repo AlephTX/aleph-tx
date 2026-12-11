@@ -178,7 +178,7 @@ def audit_multiple_testing(
                 raise ValueError("each window_intervals_ms entry must be [start_ms, end_ms]")
             intervals.append((_strict_int(pair[0], "start_ms", minimum=0), _strict_int(pair[1], "end_ms", minimum=0)))
         blocks = (
-            _strict_int(num_blocks, "num_blocks", minimum=2)
+            _strict_int(num_blocks, "num_blocks", minimum=2, maximum=16)
             if num_blocks is not None
             else min(8, max(4, (t_len // 2) & ~1))
         )
@@ -190,7 +190,7 @@ def audit_multiple_testing(
             num_blocks=blocks,
         )
     elif num_blocks is not None:
-        cscv_rep = cscv_pbo(clean_trials, num_blocks=_strict_int(num_blocks, "num_blocks", minimum=2))
+        cscv_rep = cscv_pbo(clean_trials, num_blocks=_strict_int(num_blocks, "num_blocks", minimum=2, maximum=16))
     elif t_len >= 8:
         auto_blocks = min(8, t_len // 2)
         if auto_blocks % 2 == 1:
