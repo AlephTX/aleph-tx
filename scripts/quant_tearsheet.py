@@ -1311,6 +1311,102 @@ def write_tearsheet(
     return output_json, output_html
 
 
+def format_tearsheet_summary(tearsheet: Mapping[str, Any]) -> str:
+    """Format a concise terminal verdict summary (per-10h decision unit, no 252-day annualization)."""
+    badge = tearsheet.get("track_badge") or {}
+    risk = tearsheet.get("risk") or {}
+    stats = tearsheet.get("statistics") or {}
+    moments = tearsheet.get("moments") or {}
+    hac = stats.get("hac") or {}
+    boot = stats.get("bootstrap") or {}
+    dsr = stats.get("dsr") or {}
+    cscv = stats.get("cscv_pbo") or {}
+    cb = tearsheet.get("cost_breakeven") or {}
+    breaker = tearsheet.get("breaker") or {}
+
+    dsr_eff_val = _finite_float(dsr.get("dsr_effective"))
+    if dsr_eff_val is None and isinstance(dsr.get("payload"), Mapping):
+        first_cohort = next(iter(dsr["payload"].values()), None)
+        if isinstance(first_cohort, Mapping):
+            dsr_eff_val = _finite_float(first_cohort.get("dsr_effective"))
+
+    n_windows = int(tearsheet.get("window_count") or 0)
+    total_pnl = _finite_float(risk.get("total_pnl_usd"), 0.0) or 0.0
+    psr_zero = _finite_float(stats.get("psr_zero"))
+    min_trl_95 = _finite_float(stats.get("min_trl_95"))
+    pbo_val = _finite_float(cscv.get("pbo"))
+    cov_ok = tearsheet.get("coverage_sufficient_10h") is True
+    brk_verdict = str(breaker.get("verdict") or "").upper() or None
+
+    reasons: list[str] = []
+    if brk_verdict is not None and brk_verdict not in ("SURVIVED", "PASS"):
+        verdict = "BREAKER_KILLED"
+        reasons.append(f"Adversarial breaker failed with verdict={brk_verdict}.")
+    else:
+        checks_ok = True
+        if not cov_ok:
+            checks_ok = False
+            reasons.append(f"Coverage is not certified 10h continuous ({tearsheet.get('decision_unit')}).")
+        if total_pnl <= 0.0:
+            checks_ok = False
+            reasons.append(f"Total net PnL is non-positive ({_fmt_num(total_pnl, 2, '$')}).")
+        else:
+            reasons.append(f"Total net PnL is positive ({_fmt_num(total_pnl, 2, '$')}).")
+        if dsr_eff_val is None or dsr_eff_val < 0.95:
+            checks_ok = False
+            reasons.append(f"DSR(N_eff) {_fmt_pct(dsr_eff_val, 1, scale_100=True)} is below 95.0%.")
+        else:
+            reasons.append(f"DSR(N_eff) {_fmt_pct(dsr_eff_val, 1, scale_100=True)} clears 95.0%.")
+        if min_trl_95 is None or min_trl_95 > n_windows:
+            checks_ok = False
+            reasons.append(f"MinTRL(95%)={_fmt_num(min_trl_95, 1)} exceeds observed windows ({n_windows}).")
+        else:
+            reasons.append(f"Track record ({n_windows} windows) meets MinTRL(95%)={_fmt_num(min_trl_95, 1)}.")
+        if pbo_val is not None:
+            if pbo_val > 0.25:
+                checks_ok = False
+                reasons.append(f"CSCV PBO {_fmt_pct(pbo_val, 1, scale_100=True)} exceeds 25.0% cap.")
+            else:
+                reasons.append(f"CSCV PBO {_fmt_pct(pbo_val, 1, scale_100=True)} is within 25.0% cap.")
+        if not cov_ok and total_pnl > 0.0:
+            verdict = "DIAGNOSTIC_ONLY"
+        else:
+            verdict = "ADMISSION_READY" if checks_ok else "NOT_PROVEN"
+
+    mean_s = _fmt_num(risk.get("mean_pnl_usd"), 2, "$")
+    win_s = _fmt_pct(risk.get("win_rate"), 1, scale_100=True)
+    mdd_usd_s = _fmt_num(risk.get("max_drawdown_usd"), 2, "$")
+    mdd_pct_s = _fmt_pct(risk.get("max_drawdown_pct"), 2)
+    uw_s = risk.get("longest_underwater_windows")
+    neff_s = _fmt_num(dsr.get("effective_independent_trials"), 2)
+    mcum_s = dsr.get("m_cum_env_applied")
+    hac_t_s = _fmt_num(hac.get("hac_t_stat"), 2)
+    naive_t_s = _fmt_num(hac.get("naive_t_stat"), 2)
+    lrv_s = _fmt_num(hac.get("long_run_var_ratio"), 2)
+    ci_lo_s = _fmt_num(boot.get("mean_ci95_lower"), 2, "$")
+    ci_hi_s = _fmt_num(boot.get("mean_ci95_upper"), 2, "$")
+    p_nonpos_s = _fmt_pct(boot.get("prob_mean_nonpositive"), 1, scale_100=True)
+    be_s = _fmt_num(cb.get("breakeven_extra_bps"), 3, suffix=" bps")
+
+    lines = [
+        f"Verdict: {verdict}",
+        f"Track / Arm:      {badge.get('label', 'UNSPECIFIED')} | {tearsheet.get('selected_arm') or 'default'}",
+        f"Decision unit:    {tearsheet.get('decision_unit')} ({n_windows} windows)",
+        f"Net PnL / Mean:   {_fmt_num(total_pnl, 2, '$')} / {mean_s} per win (win rate {win_s})",
+        f"Drawdown:         {mdd_usd_s} ({mdd_pct_s}), longest UW {uw_s} wins",
+        f"Per-10h SR / PSR: {_fmt_num(moments.get('sr'), 3)} / {_fmt_pct(psr_zero, 1, scale_100=True)}",
+        f"DSR_eff:          {_fmt_pct(dsr_eff_val, 1, scale_100=True)} (N_eff={neff_s}, M_cum={mcum_s})",
+        f"MinTRL (95%):     {_fmt_num(min_trl_95, 1)} windows (observed {n_windows})",
+        f"Newey-West HAC:   t={hac_t_s} (naive {naive_t_s}, LRV ratio {lrv_s})",
+        f"Bootstrap 95% CI: [{ci_lo_s}, {ci_hi_s}], P(mean<=0)={p_nonpos_s}",
+        f"CSCV PBO:         {_fmt_pct(pbo_val, 1, scale_100=True)}",
+        f"Breakeven / Brk:  {be_s} | {brk_verdict or 'NOT_ATTACHED'}",
+        "Reasons:",
+    ]
+    lines.extend(f"  - {r}" for r in reasons)
+    return "\n".join(lines)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, required=True, help="Primary 10h PnL / v5b / Track 01/02/03 JSON")
@@ -1335,6 +1431,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--bootstrap-block-len", type=float, default=4.0)
     parser.add_argument("--bootstrap-n", type=int, default=2000)
     parser.add_argument("--bootstrap-seed", type=int, default=42)
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Print a concise terminal verdict summary instead of raw JSON to stdout",
+    )
     args = parser.parse_args(argv)
 
     payload = json.loads(args.input.read_text(encoding="utf-8"))
@@ -1358,10 +1459,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     out_json = args.output_json or ((args.out_dir / "tearsheet.json") if args.out_dir else None)
     out_html = args.output_html or ((args.out_dir / "tearsheet.html") if args.out_dir else None)
-    if out_json is None and out_html is None:
-        print(json.dumps(ts, indent=2, sort_keys=True, allow_nan=False))
-    else:
+    if out_json is not None or out_html is not None:
         write_tearsheet(ts, output_json=out_json, output_html=out_html)
+    if args.summary:
+        print(format_tearsheet_summary(ts))
+    elif out_json is None and out_html is None:
+        print(json.dumps(ts, indent=2, sort_keys=True, allow_nan=False))
     return 0
 
 

@@ -18,7 +18,11 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from quant_breaker_suite import run_breaker_suite  # noqa: E402
-from quant_tearsheet import generate_tearsheet, render_tearsheet_html  # noqa: E402
+from quant_tearsheet import (  # noqa: E402
+    format_tearsheet_summary,
+    generate_tearsheet,
+    render_tearsheet_html,
+)
 
 
 class QuantTearsheetTest(unittest.TestCase):
@@ -416,6 +420,53 @@ class QuantTearsheetTest(unittest.TestCase):
             ts_deflated["statistics"]["dsr"]["dsr_effective"],
             ts_b0["statistics"]["dsr"]["dsr_effective"],
         )
+
+    def test_terminal_summary_verdicts_and_cli_flag(self) -> None:
+        strong_payload = {
+            "schema": "track02_basis_v1",
+            "duration_hours": 10.0,
+            "windows": [
+                {
+                    "window_id": f"W{i + 1:02d}",
+                    "net_cash_usd": 12.0 + (i % 3),
+                    "traded_notional_usd": 50_000.0,
+                    "eval_duration_ms": 36_000_000,
+                }
+                for i in range(16)
+            ],
+            "trials": {
+                "winner": [12.0 + (i % 3) for i in range(16)],
+                "loser": [-4.0 - (i % 2) for i in range(16)],
+            },
+        }
+        ts_strong = generate_tearsheet(strong_payload, arm="winner")
+        summary_strong = format_tearsheet_summary(ts_strong)
+        self.assertIn("Verdict: ADMISSION_READY", summary_strong)
+        self.assertIn("Reasons:", summary_strong)
+        self.assertIn("DSR_eff:", summary_strong)
+
+        failing_payload = {
+            "schema": "wp_r_b0_audit_v1",
+            "windows": [
+                {"window_id": f"W{i + 1:02d}", "net_cash_usd": -2.0 + (i % 2)}
+                for i in range(8)
+            ],
+        }
+        ts_fail = generate_tearsheet(failing_payload)
+        summary_fail = format_tearsheet_summary(ts_fail)
+        self.assertIn("Verdict: NOT_PROVEN", summary_fail)
+
+        with TemporaryDirectory() as tmp:
+            in_path = Path(tmp) / "input.json"
+            in_path.write_text(json.dumps(strong_payload), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT_DIR / "quant_tearsheet.py"), "--input", str(in_path), "--summary"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("Verdict: ADMISSION_READY", proc.stdout)
+            self.assertIn("Newey-West HAC:", proc.stdout)
 
 
 if __name__ == "__main__":

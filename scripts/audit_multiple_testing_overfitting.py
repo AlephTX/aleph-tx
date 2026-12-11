@@ -87,7 +87,16 @@ def series_moments(returns):
     s2 = sum(c * c for c in centered) / (t - 1)
     std = math.sqrt(s2)
     if std <= 0.0:
-        return {"t": t, "mean": mean, "std": 0.0, "sr": 0.0, "t_stat": 0.0, "skew": 0.0, "kurtosis": 3.0}
+        return {
+            "t": t,
+            "mean": mean,
+            "std": 0.0,
+            "sr": 0.0,
+            "t_stat": 0.0,
+            "skew": 0.0,
+            "kurtosis": 3.0,
+            "moments_estimator": "plug_in_biased",
+        }
     sr = mean / std
     se_mean = std / math.sqrt(t)
     t_stat = mean / se_mean
@@ -103,6 +112,7 @@ def series_moments(returns):
         "t_stat": t_stat,
         "skew": skew,
         "kurtosis": kurt,
+        "moments_estimator": "plug_in_biased",
     }
 
 
@@ -418,6 +428,189 @@ def trade_excursion_metrics(trades):
         "max_mfe_usd": max(mfes),
         "avg_end_trade_drawdown_usd": math.fsum(etds) / n,
         "max_end_trade_drawdown_usd": max(etds),
+    }
+
+
+_COINT_CRIT_2 = {
+    "1%": (-3.89644, -10.9519, -22.527, 0.0),
+    "5%": (-3.33613, -6.1101, -6.823, 0.0),
+    "10%": (-3.04445, -4.2412, -2.720, 0.0),
+}
+
+
+def mackinnon_coint_crit(n_obs: int) -> dict[str, float]:
+    """MacKinnon (2010) finite-sample critical values for Engle-Granger (N=2, constant)."""
+    if isinstance(n_obs, bool) or not isinstance(n_obs, int) or n_obs < 10:
+        raise ValueError("n_obs must be an integer >= 10")
+    t_f = float(n_obs)
+    return {
+        key: float(b0 + b1 / t_f + b2 / (t_f ** 2) + b3 / (t_f ** 3))
+        for key, (b0, b1, b2, b3) in _COINT_CRIT_2.items()
+    }
+
+
+def _qr_ols(x_rows: list[list[float]], y_vals: list[float]) -> tuple[list[float], list[float], list[float]]:
+    """Numerically stable Householder QR OLS returning `(beta, residuals, diag((X^T X)^-1))`."""
+    m = len(x_rows)
+    if m == 0 or len(y_vals) != m:
+        raise ValueError("X and y must have identical non-zero row counts")
+    p = len(x_rows[0])
+    if p == 0 or m < p:
+        raise ValueError("need at least as many rows as regressors")
+
+    a = [list(row) for row in x_rows]
+    b = list(y_vals)
+    col_norms = [math.sqrt(math.fsum(a[r][c] * a[r][c] for r in range(m))) for c in range(p)]
+    max_col_norm = max(col_norms) if col_norms else 0.0
+    if max_col_norm <= 0.0:
+        raise ValueError("degenerate zero design matrix")
+
+    for k in range(p):
+        norm_x = math.sqrt(math.fsum(a[i][k] * a[i][k] for i in range(k, m)))
+        if not math.isfinite(norm_x) or norm_x <= 1e-12 * max_col_norm:
+            raise ValueError("degenerate rank-deficient regression design matrix")
+        alpha = -norm_x if a[k][k] >= 0.0 else norm_x
+        v = [0.0] * (m - k)
+        v[0] = a[k][k] - alpha
+        for i in range(k + 1, m):
+            v[i - k] = a[i][k]
+        v_norm_sq = math.fsum(val * val for val in v)
+        if v_norm_sq <= 0.0:
+            continue
+        for j in range(k, p):
+            dot = math.fsum(v[i - k] * a[i][j] for i in range(k, m))
+            scale = 2.0 * dot / v_norm_sq
+            for i in range(k, m):
+                a[i][j] -= scale * v[i - k]
+        dot_b = math.fsum(v[i - k] * b[i] for i in range(k, m))
+        scale_b = 2.0 * dot_b / v_norm_sq
+        for i in range(k, m):
+            b[i] -= scale_b * v[i - k]
+
+    for k in range(p):
+        if not math.isfinite(a[k][k]) or abs(a[k][k]) <= 1e-12 * max_col_norm:
+            raise ValueError("degenerate rank-deficient regression R factor")
+
+    beta = [0.0] * p
+    for i in range(p - 1, -1, -1):
+        rhs = b[i] - math.fsum(a[i][j] * beta[j] for j in range(i + 1, p))
+        beta[i] = rhs / a[i][i]
+
+    residuals = [
+        y_vals[r] - math.fsum(x_rows[r][c] * beta[c] for c in range(p))
+        for r in range(m)
+    ]
+
+    inv_diag = [0.0] * p
+    for col in range(p):
+        u = [0.0] * p
+        for i in range(col, -1, -1):
+            rhs = (1.0 if i == col else 0.0) - math.fsum(a[i][j] * u[j] for j in range(i + 1, col + 1))
+            u[i] = rhs / a[i][i]
+            inv_diag[i] += u[i] * u[i]
+
+    return beta, residuals, inv_diag
+
+
+def adf_statistic(series, *, lags: int = 0) -> float:
+    """ADF t-statistic with constant (no trend) solved via Householder QR."""
+    vals = _validate_finite_series(series, min_len=10, name="adf_statistic")
+    if isinstance(lags, bool) or not isinstance(lags, int) or lags < 0:
+        raise ValueError("lags must be a non-negative integer")
+    dy = [vals[i + 1] - vals[i] for i in range(len(vals) - 1)]
+    n = len(dy) - lags
+    if n < lags + 5:
+        raise ValueError("series too short for this many lags")
+    y_vec = dy[lags:]
+    x_rows = [
+        [1.0, vals[lags + r]] + [dy[lags - lag + r] for lag in range(1, lags + 1)]
+        for r in range(n)
+    ]
+    beta, residuals, inv_diag = _qr_ols(x_rows, y_vec)
+    dof = n - len(beta)
+    if dof <= 0:
+        raise ValueError("insufficient degrees of freedom")
+    s2 = math.fsum(e * e for e in residuals) / dof
+    se = math.sqrt(max(0.0, s2 * inv_diag[1]))
+    if not math.isfinite(se) or se <= 0.0:
+        raise ValueError("degenerate regression standard error")
+    return float(beta[1] / se)
+
+
+def discrete_half_life(series) -> dict[str, float | bool | None]:
+    """Discrete AR(1) mean-reversion speed and exact half-life in bars."""
+    vals = _validate_finite_series(series, min_len=5, name="discrete_half_life")
+    lag = vals[:-1]
+    mean_lag = math.fsum(lag) / len(lag)
+    var_lag = math.fsum((v - mean_lag) ** 2 for v in lag)
+    if var_lag <= 0.0:
+        raise ValueError("series is constant")
+    ds = [vals[i + 1] - vals[i] for i in range(len(vals) - 1)]
+    x_rows = [[1.0, v] for v in lag]
+    beta, _, _ = _qr_ols(x_rows, ds)
+    lam = float(beta[1])
+    phi = 1.0 + lam
+    if -2.0 < lam < 0.0:
+        if phi == 0.0:
+            mean_reverting = True
+            hl = 0.0
+        elif abs(phi) >= 1.0:
+            mean_reverting = False
+            hl = None
+        else:
+            mean_reverting = True
+            hl = math.log(2.0) / -math.log(abs(phi))
+    else:
+        mean_reverting = False
+        hl = None
+    return {
+        "lambda": lam,
+        "phi": phi,
+        "mean_reverting": mean_reverting,
+        "half_life_bars": hl,
+    }
+
+
+def engle_granger_coint_test(
+    series_a,
+    series_b,
+    *,
+    lags: int = 0,
+    use_log: bool = True,
+) -> dict[str, object]:
+    """Engle-Granger two-step cointegration screen with MacKinnon (2010) critical values."""
+    a_raw = _validate_finite_series(series_a, min_len=10, name="series_a")
+    b_raw = _validate_finite_series(series_b, min_len=10, name="series_b")
+    if len(a_raw) != len(b_raw):
+        raise ValueError("series_a and series_b must have equal length")
+    if use_log:
+        if any(v <= 0.0 for v in a_raw) or any(v <= 0.0 for v in b_raw):
+            raise ValueError("series must be strictly positive when use_log=True")
+        a_vals = [math.log(v) for v in a_raw]
+        b_vals = [math.log(v) for v in b_raw]
+    else:
+        a_vals = a_raw
+        b_vals = b_raw
+
+    beta_vec, resid, _ = _qr_ols([[1.0, vb] for vb in b_vals], a_vals)
+    intercept = float(beta_vec[0])
+    beta = float(beta_vec[1])
+    stat = adf_statistic(resid, lags=lags)
+    crit = mackinnon_coint_crit(len(a_vals))
+    hl = discrete_half_life(resid)
+    return {
+        "n_obs": len(a_vals),
+        "lags": int(lags),
+        "use_log": bool(use_log),
+        "beta": beta,
+        "intercept": intercept,
+        "stat": stat,
+        "crit": crit,
+        "cointegrated_1pct": bool(stat < crit["1%"]),
+        "cointegrated_5pct": bool(stat < crit["5%"]),
+        "cointegrated_10pct": bool(stat < crit["10%"]),
+        "half_life_bars": hl["half_life_bars"],
+        "mean_reversion_lambda": hl["lambda"],
     }
 
 

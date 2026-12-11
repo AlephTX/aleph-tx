@@ -4,17 +4,34 @@
 from __future__ import annotations
 
 import math
+import random
 import unittest
 
 from scripts.portfolio_risk_budget import (
     capped_fractional_kelly,
+    corr_matrix_diagnostics,
     empirical_var_es,
     evaluate_perp_stress_scenarios,
     inverse_vol_weights,
+    is_positive_semidefinite,
+    ledoit_wolf_corr_shrinkage,
     portfolio_vol_and_rc,
     real_time_drawdown_brake_scale,
     stressed_corr_matrix,
+    stressed_corr_matrix_convex,
 )
+
+
+def _corr_from_factors(factors: list[list[float]]) -> list[list[float]]:
+    norms = []
+    for row in factors:
+        norm = math.sqrt(sum(v * v for v in row))
+        norms.append([v / norm for v in row])
+    m = len(norms)
+    return [
+        [1.0 if i == j else sum(norms[i][k] * norms[j][k] for k in range(3)) for j in range(m)]
+        for i in range(m)
+    ]
 
 
 class PortfolioRiskBudgetTests(unittest.TestCase):
@@ -66,7 +83,8 @@ class PortfolioRiskBudgetTests(unittest.TestCase):
 
     def test_peak_to_day_start_only_soft_brakes(self):
         from scripts.ant_rth_replay import _next_drawdown_brake
-        for equity, prior, expected in [(500, 0, (3, 0.25)), (475, 3, (3, 0.25)), (474, 3, (4, 0.0)), (510, 4, (4, 0.0))]:
+        cases = [(500, 0, (3, 0.25)), (475, 3, (3, 0.25)), (474, 3, (4, 0.0)), (510, 4, (4, 0.0))]
+        for equity, prior, expected in cases:
             self.assertEqual(_next_drawdown_brake(530, equity, 25, prior, 500), expected)
             self.assertEqual(real_time_drawdown_brake_scale(530, equity, 25, prior, day_start_equity=500), expected)
 
@@ -98,6 +116,91 @@ class PortfolioRiskBudgetTests(unittest.TestCase):
             inverse_vol_weights([0.0, 0.1])
         with self.assertRaises(ValueError):
             capped_fractional_kelly(0.01, 0.01, max_scale=1.5)
+
+    def test_non_psd_matrix_rejected_and_diagnostics_work(self) -> None:
+        non_psd = [
+            [1.0, 0.9, 0.9],
+            [0.9, 1.0, -0.9],
+            [0.9, -0.9, 1.0],
+        ]
+        self.assertFalse(is_positive_semidefinite(non_psd))
+        diag = corr_matrix_diagnostics(non_psd)
+        self.assertFalse(diag["is_psd"])
+        self.assertLess(diag["min_eigenvalue"], -0.5)
+        self.assertIsNone(diag["condition_number"])
+        with self.assertRaises(ValueError):
+            stressed_corr_matrix(non_psd, stress_rho_floor=0.70)
+        with self.assertRaises(ValueError):
+            portfolio_vol_and_rc([0.3, 0.3, 0.4], [0.02, 0.02, 0.02], non_psd)
+
+        equi = [[1.0 if i == j else 0.80 for j in range(5)] for i in range(5)]
+        eq_diag = corr_matrix_diagnostics(equi)
+        self.assertTrue(eq_diag["is_psd"])
+        self.assertAlmostEqual(eq_diag["max_eigenvalue"], 4.2, places=10)
+        self.assertAlmostEqual(eq_diag["min_eigenvalue"], 0.2, places=10)
+        self.assertAlmostEqual(eq_diag["condition_number"], 21.0, places=9)
+        self.assertAlmostEqual(eq_diag["pc1_variance_share"], 0.84, places=10)
+
+    def test_elementwise_floor_counterexample_preserves_psd_via_convex_fallback(self) -> None:
+        r = _corr_from_factors([
+            [0.90, 0.40, 0.1732],
+            [0.10, 0.98, 0.172],
+            [0.75, 0.50, 0.433],
+            [0.35, 0.92, 0.176],
+            [0.55, 0.75, 0.367],
+        ])
+        self.assertTrue(is_positive_semidefinite(r))
+        naive_floor = [[1.0 if i == j else max(r[i][j], 0.70) for j in range(5)] for i in range(5)]
+        self.assertFalse(is_positive_semidefinite(naive_floor))
+
+        stressed = stressed_corr_matrix(r, stress_rho_floor=0.70)
+        self.assertTrue(is_positive_semidefinite(stressed))
+        for i in range(5):
+            self.assertAlmostEqual(stressed[i][i], 1.0, places=12)
+            for j in range(5):
+                if i != j:
+                    self.assertGreaterEqual(stressed[i][j], max(r[i][j], 0.70) - 1e-12)
+
+        convex = stressed_corr_matrix_convex(r, shrinkage_delta=0.70)
+        self.assertTrue(is_positive_semidefinite(convex))
+        base_vol, _ = portfolio_vol_and_rc([0.2] * 5, [0.02] * 5, r)
+        conv_vol, rcs = portfolio_vol_and_rc([0.2] * 5, [0.02] * 5, convex)
+        self.assertGreater(conv_vol, base_vol)
+        self.assertAlmostEqual(sum(rcs), 1.0, places=12)
+
+    def test_ledoit_wolf_corr_shrinkage_identity_and_constant_corr(self) -> None:
+        rng = random.Random(2026)
+        # T < N regime (T=10 windows, N=14 assets): raw sample corr is singular, shrunk is strictly PD.
+        small_t_returns = []
+        for _ in range(10):
+            mkt = rng.gauss(0.0, 0.015)
+            small_t_returns.append([0.8 * mkt + rng.gauss(0.0, 0.008) for _ in range(14)])
+        for target in ("identity", "constant_corr"):
+            res = ledoit_wolf_corr_shrinkage(small_t_returns, target=target)
+            self.assertEqual(res["target"], target)
+            self.assertEqual((res["t_obs"], res["n_assets"]), (10, 14))
+            self.assertGreater(res["shrinkage_delta"], 0.0)
+            self.assertLessEqual(res["shrinkage_delta"], 1.0)
+            self.assertIsNone(res["diagnostics_raw"]["condition_number"])
+            self.assertTrue(res["diagnostics_shrunk"]["is_psd"])
+            self.assertIsNotNone(res["diagnostics_shrunk"]["condition_number"])
+
+        # Large-T regime (T=400, N=4) with two distinct factor blocks: both targets keep delta < 0.15.
+        large_t_returns = []
+        for _ in range(400):
+            f1 = rng.gauss(0.0, 0.02)
+            f2 = rng.gauss(0.0, 0.02)
+            large_t_returns.append([
+                f1 + rng.gauss(0.0, 0.005),
+                f1 + rng.gauss(0.0, 0.005),
+                f2 + rng.gauss(0.0, 0.005),
+                f2 + rng.gauss(0.0, 0.005),
+            ])
+        for target in ("identity", "constant_corr"):
+            res = ledoit_wolf_corr_shrinkage(large_t_returns, target=target)
+            self.assertLess(res["shrinkage_delta"], 0.15)
+            self.assertGreater(res["shrunk_corr"][0][1], 0.85)
+            self.assertLess(abs(res["shrunk_corr"][0][2]), 0.20)
 
 
 if __name__ == "__main__":

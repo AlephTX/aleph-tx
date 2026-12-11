@@ -5,6 +5,7 @@ import random
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -14,12 +15,19 @@ from audit_multiple_testing_overfitting import (
     cscv_pbo,
     collect_local_multiple_testing_audit,
     deflated_sharpe_report,
+    discrete_half_life,
     effective_num_trials,
+    engle_granger_coint_test,
     expected_max_sharpe,
+    mackinnon_coint_crit,
+    min_track_record_length,
     newey_west_hac_variance,
     newey_west_t_stat,
+    norm_ppf,
+    probabilistic_sharpe_ratio,
     purged_embargoed_cscv_pbo,
     risk_adjusted_metrics,
+    series_moments,
     stationary_block_bootstrap,
     trade_excursion_metrics,
 )
@@ -234,6 +242,75 @@ class MultipleTestingOverfittingTest(unittest.TestCase):
         self.assertEqual(exc["trade_count"], 2)
         self.assertAlmostEqual(exc["worst_mae_usd"], -1.5)
         self.assertAlmostEqual(exc["max_end_trade_drawdown_usd"], 1.2)
+
+    def test_moments_estimator_tag_mackinnon_coint_and_half_life(self) -> None:
+        mom = series_moments([1.0, 2.0, 3.0, 4.0])
+        self.assertEqual(mom["moments_estimator"], "plug_in_biased")
+        mom_flat = series_moments([2.0, 2.0, 2.0, 2.0])
+        self.assertEqual(mom_flat["moments_estimator"], "plug_in_biased")
+
+        c100 = mackinnon_coint_crit(100)
+        self.assertAlmostEqual(c100["5%"], -3.3979133, places=5)
+        self.assertAlmostEqual(mackinnon_coint_crit(10**6)["5%"], -3.33613, places=4)
+
+        hl_exact = discrete_half_life([0.5 ** k for k in range(25)])
+        self.assertTrue(hl_exact["mean_reverting"])
+        self.assertAlmostEqual(hl_exact["lambda"], -0.5, places=9)
+        self.assertAlmostEqual(hl_exact["half_life_bars"], 1.0, places=9)
+
+        hl_09 = discrete_half_life([0.9 ** k for k in range(50)])
+        self.assertAlmostEqual(hl_09["half_life_bars"], math.log(2.0) / -math.log(0.9), places=9)
+
+        hl_drift = discrete_half_life([float(k) for k in range(20)])
+        self.assertFalse(hl_drift["mean_reverting"])
+        self.assertIsNone(hl_drift["half_life_bars"])
+
+        # Ultra-tiny negative slope that rounds phi = 1.0 + lam back to 1.0 in float64 must not raise ZeroDivisionError.
+        with mock.patch("audit_multiple_testing_overfitting._qr_ols", return_value=([0.0, -1e-17], 0.0, [])):
+            near_unit = discrete_half_life([1.0, 2.0, 3.0, 4.0, 5.0])
+        self.assertFalse(near_unit["mean_reverting"])
+        self.assertIsNone(near_unit["half_life_bars"])
+        with mock.patch("audit_multiple_testing_overfitting._qr_ols", return_value=([0.0, -2.0 + 1e-17], 0.0, [])):
+            near_neg_unit = discrete_half_life([1.0, 2.0, 3.0, 4.0, 5.0])
+        self.assertFalse(near_neg_unit["mean_reverting"])
+        self.assertIsNone(near_neg_unit["half_life_bars"])
+
+        rng = random.Random(42)
+        b_walk = []
+        x = 100.0
+        for _ in range(250):
+            x *= math.exp(rng.gauss(0.0, 0.01))
+            b_walk.append(x)
+        # Cointegrated pair: log(A) = 0.2 + 1.5 * log(B) + stationary AR(1)
+        err = 0.0
+        a_coint = []
+        for bv in b_walk:
+            err = 0.6 * err + rng.gauss(0.0, 0.005)
+            a_coint.append(math.exp(0.2 + 1.5 * math.log(bv) + err))
+        eg = engle_granger_coint_test(a_coint, b_walk, lags=0, use_log=True)
+        self.assertTrue(eg["cointegrated_5pct"])
+        self.assertAlmostEqual(eg["beta"], 1.5, places=1)
+        self.assertIsNotNone(eg["half_life_bars"])
+
+        # Independent random walks should not reject unit root.
+        rw_a = []
+        rw_b = []
+        xa, xb = 100.0, 100.0
+        for _ in range(250):
+            xa *= math.exp(rng.gauss(0.0, 0.01))
+            xb *= math.exp(rng.gauss(0.0, 0.01))
+            rw_a.append(xa)
+            rw_b.append(xb)
+        eg_spurious = engle_granger_coint_test(rw_a, rw_b, lags=0, use_log=True)
+        self.assertFalse(eg_spurious["cointegrated_5pct"])
+
+        # Differential reference checks against closed-form PSR / MinTRL / norm_ppf
+        self.assertAlmostEqual(norm_ppf(0.95), 1.6448536269514722, places=7)
+        psr_ref = probabilistic_sharpe_ratio({"t": 100, "sr": 0.1, "skew": 0.0, "kurtosis": 3.0}, 0.0)
+        self.assertAlmostEqual(psr_ref, 0.83953, places=4)
+        mintrl_ref = min_track_record_length({"sr": 0.1, "skew": 0.0, "kurtosis": 3.0}, z_target=norm_ppf(0.95))
+        self.assertAlmostEqual(round(mintrl_ref), 273)
+        self.assertAlmostEqual(expected_max_sharpe([0.0, 1.0], 50), 1.613, places=2)
 
 
 if __name__ == "__main__":

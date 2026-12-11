@@ -11,6 +11,11 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+pub use super::portfolio_risk_matrix::{
+    CorrMatrixDiagnostics, corr_matrix_diagnostics, is_positive_semidefinite, stressed_corr_matrix,
+    stressed_corr_matrix_convex,
+};
+
 /// Validation and computation errors returned fail-closed by portfolio risk helpers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PortfolioRiskError {
@@ -311,52 +316,7 @@ fn validate_positive_finite_slice(
 }
 
 fn validate_corr_matrix(corr: &[Vec<f64>], expected_n: usize) -> Result<(), PortfolioRiskError> {
-    if corr.is_empty() {
-        return Err(PortfolioRiskError::EmptyInput("corr"));
-    }
-    if corr.len() != expected_n {
-        return Err(PortfolioRiskError::LengthMismatch {
-            context: "correlation matrix row count",
-            expected: expected_n,
-            actual: corr.len(),
-        });
-    }
-    for (row_idx, row) in corr.iter().enumerate() {
-        if row.len() != expected_n {
-            return Err(PortfolioRiskError::InvalidCorrelationMatrix {
-                row: row_idx,
-                col: row.len(),
-                reason: format!("row length {} != {expected_n}", row.len()),
-            });
-        }
-    }
-    for (i, row) in corr.iter().enumerate() {
-        let diag = row[i];
-        if !diag.is_finite() || (diag - 1.0).abs() > 1e-6 {
-            return Err(PortfolioRiskError::InvalidCorrelationMatrix {
-                row: i,
-                col: i,
-                reason: "diagonal entry must equal 1.0 within 1e-6".to_string(),
-            });
-        }
-        for (j, &val) in row.iter().enumerate() {
-            if !val.is_finite() || val < -1.0 - 1e-9 || val > 1.0 + 1e-9 {
-                return Err(PortfolioRiskError::InvalidCorrelationMatrix {
-                    row: i,
-                    col: j,
-                    reason: "entry must be finite and within [-1.0, 1.0]".to_string(),
-                });
-            }
-            if (val - corr[j][i]).abs() > 1e-6 {
-                return Err(PortfolioRiskError::InvalidCorrelationMatrix {
-                    row: i,
-                    col: j,
-                    reason: "matrix must be symmetric within 1e-6".to_string(),
-                });
-            }
-        }
-    }
-    Ok(())
+    super::portfolio_risk_matrix::validate_corr_matrix(corr, expected_n)
 }
 
 /// Compute normalized inverse-volatility weights summing to `1.0`.
@@ -462,33 +422,6 @@ pub fn cap_and_renormalize_weights(
     }
 
     Ok(capped_weights)
-}
-
-/// Lift off-diagonal correlations to at least `stress_rho_floor` for crisis sizing.
-pub fn stressed_corr_matrix(
-    corr: &[Vec<f64>],
-    stress_rho_floor: f64,
-) -> Result<Vec<Vec<f64>>, PortfolioRiskError> {
-    check_unit_closed(stress_rho_floor, "stress_rho_floor")?;
-    validate_corr_matrix(corr, corr.len())?;
-
-    let stressed = corr
-        .iter()
-        .enumerate()
-        .map(|(i, row)| {
-            row.iter()
-                .enumerate()
-                .map(|(j, &val)| {
-                    if i == j {
-                        1.0
-                    } else {
-                        val.max(stress_rho_floor)
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    Ok(stressed)
 }
 
 /// Compute `(portfolio_vol, fractional_risk_contributions)` under correlation matrix `corr`.
