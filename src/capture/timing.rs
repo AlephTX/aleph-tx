@@ -95,6 +95,7 @@ impl PreciseClockAudit {
         &mut self,
         stamp: Option<CaptureTiming>,
         source: &str,
+        event: &str,
         market: Option<&str>,
         received_at_ms: u64,
         available_at_ms: u64,
@@ -127,7 +128,14 @@ impl PreciseClockAudit {
             self.run_id = Some(t.run_id.clone());
             self.origin_ns = i128::from(aw) - i128::from(am);
         }
-        let key = (source.to_owned(), market.map(str::to_owned));
+        // One funding poller multiplexes every configured Arcus market. Its disconnect
+        // has no market and closes the epoch for all subsequent publications.
+        let worker_market = if source == "arcus_funding" {
+            None
+        } else {
+            market
+        };
+        let key = (source.to_owned(), worker_market.map(str::to_owned));
         let prior_epoch = self.epochs.get(&key).copied().unwrap_or(0);
         ensure!(
             self.run_id.as_deref() == Some(t.run_id.as_str())
@@ -141,7 +149,14 @@ impl PreciseClockAudit {
         self.sequence = t.sequence;
         self.last_wall_ns = aw;
         self.last_mono_ns = am;
-        self.epochs.insert(key, t.connection_epoch);
+        let minimum_next_epoch = if source == "arcus_funding" && event == "disconnect" {
+            t.connection_epoch
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("capture epoch overflow"))?
+        } else {
+            t.connection_epoch
+        };
+        self.epochs.insert(key, minimum_next_epoch);
         // Ceiling division ensures availability never precedes receipt.
         Ok(aw.div_ceil(1_000_000))
     }

@@ -194,10 +194,19 @@ class QuantLakehouseTests(unittest.TestCase):
                 payload=ctx_payload,
                 market="BTC-USD",
                 request_sent_at_ms=self.t0 + 35,
-                epoch=2,
+                epoch=3,
             ),
             self._timed_row(5, "collector", "end", 50),
         ]
+        for epoch in (1, 2):
+            old = [dict(row, capture_timing=dict(row["capture_timing"])) for row in rows]
+            old[3]["capture_timing"]["connection_epoch"] = epoch
+            old_cap = self._write_gz_capture(f"funding-old-epoch-{epoch}.ndjson.gz", old)
+            with self.assertRaisesRegex(ValueError, "epoch or clock continuity failed"):
+                seal_bronze_capture(old_cap, split_role="selection_dev", campaign_id="fixture", collector_region="tokyo")
+            with self.assertRaisesRegex(ValueError, "epoch or clock continuity failed"):
+                normalize_capture(old_cap, self.root / f"old-funding-{epoch}", precise_times=True,
+                                  campaign_id="fixture", collector_region="tokyo")
         cap = self._write_gz_capture("arcus-funding-isolated.ndjson.gz", rows)
         meta = dict(campaign_id="arcus-isolation", collector_region="tokyo")
         sealed = seal_bronze_capture(cap, split_role="selection_dev", **meta)

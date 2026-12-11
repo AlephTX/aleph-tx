@@ -176,3 +176,58 @@ fn lighter_forecast_accepts_post_settlement_message_when_correction_shifts_obser
         .unwrap();
     assert!(at_bad["legs"][0]["forecast"].is_null());
 }
+
+#[test]
+fn precise_arcus_funding_uses_one_worker_epoch_for_all_markets() {
+    let publication = |at, market: &str| {
+        let mut r = row(
+            "arcus_funding",
+            at,
+            json!({
+                "channel": "funding_and_ctx", "type": "message", "id": market,
+                "contents": {"ctxKind":"market_ctx","marketDisplayName":market,"markPrice":"100","available_at_ms":at}
+            }),
+        );
+        r["market"] = json!(market);
+        r["request_sent_at_ms"] = json!(at - 1);
+        r
+    };
+    let mut rows = [
+        lighter(T, T - 1, 10, 0, true),
+        hl("hyperliquid", T),
+        publication(T + 1, "ALPHA-USD"),
+        json!({"source":"arcus_funding","event":"disconnect","received_at_ms":T+2,"available_at_ms":T+2}),
+        publication(T + 3, "BETA-USD"),
+        publication(T + 4, "ALPHA-USD"),
+        footer(T + 5),
+    ];
+    for (seq, (record, epoch)) in rows.iter_mut().zip([1, 1, 1, 1, 2, 2, 0]).enumerate() {
+        let at = record["received_at_ms"].as_u64().unwrap();
+        let mono = (at - T + 1) * 1_000_000;
+        record["capture_timing"] = json!({
+            "run_id": "1234567890abcdef1234567890abcdef", "sequence": seq+1, "connection_epoch": epoch,
+            "receipt_wall_ns":at*1_000_000,"available_wall_ns":at*1_000_000,
+            "receipt_monotonic_ns":mono,"available_monotonic_ns":mono
+        });
+    }
+    let compile_rows = |rs: &[Value]| {
+        compile_with_options(
+            &config(),
+            true,
+            text(rs).as_bytes(),
+            &mut Vec::new(),
+            &VenueRegistry::default(),
+        )
+    };
+    assert_eq!(compile_rows(&rows).unwrap().precise_records, Some(7));
+    let mut disconnected = rows.clone();
+    disconnected[4]["capture_timing"]["connection_epoch"] = json!(1);
+    assert!(
+        format!("{:#}", compile_rows(&disconnected).unwrap_err())
+            .contains("epoch or clock continuity")
+    );
+    rows[5]["capture_timing"]["connection_epoch"] = json!(1);
+    assert!(
+        format!("{:#}", compile_rows(&rows).unwrap_err()).contains("epoch or clock continuity")
+    );
+}

@@ -29,16 +29,17 @@ import (
 )
 
 type record struct {
-	Timing        *captureTiming `json:"capture_timing,omitempty"`
-	received      time.Time
-	epoch         uint64
-	Source        string          `json:"source"`
-	Event         string          `json:"event"`
-	ReceivedAt    int64           `json:"received_at_ms"`
-	AvailableAt   int64           `json:"available_at_ms"`
-	RequestSentAt int64           `json:"request_sent_at_ms,omitempty"`
-	Market        string          `json:"market,omitempty"`
-	Payload       json.RawMessage `json:"payload,omitempty"`
+	arcusPublication arcusFundingPublication
+	Timing           *captureTiming `json:"capture_timing,omitempty"`
+	received         time.Time
+	epoch            uint64
+	Source           string          `json:"source"`
+	Event            string          `json:"event"`
+	ReceivedAt       int64           `json:"received_at_ms"`
+	AvailableAt      int64           `json:"available_at_ms"`
+	RequestSentAt    int64           `json:"request_sent_at_ms,omitempty"`
+	Market           string          `json:"market,omitempty"`
+	Payload          json.RawMessage `json:"payload,omitempty"`
 }
 
 type lighterSubscription struct {
@@ -671,6 +672,7 @@ func captureWithOptions(ctx context.Context, sources []subscription, out syncWri
 	encoder := json.NewEncoder(writer)
 	var last int64
 	counts := make(map[string]int)
+	arcusCoverage := make(map[string]arcusFundingPublication)
 	writeAt := func(row *record, now time.Time) error {
 		row.AvailableAt = now.UnixMilli()
 		if precise {
@@ -755,9 +757,17 @@ func captureWithOptions(ctx context.Context, sources []subscription, out syncWri
 				return err
 			}
 		}
+		if row.Source == "arcus_funding" && row.Event == "message" {
+			arcusCoverage[row.Market] |= row.arcusPublication
+		}
 		if row.Event == "message" || (row.Source == "hyperliquid_trades" || row.Source == "arcus_trades") && row.Event == "subscribed" {
 			counts[row.Source+"\x00"+row.Market]++
 		}
+	}
+	// Keep successfully received publications available for diagnosis even when a
+	// required source never completed. Only a fully validated capture gets a footer.
+	if err := writer.Flush(); err != nil {
+		return err
 	}
 	if err := context.Cause(ctx); err != nil &&
 		!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
@@ -767,10 +777,21 @@ func captureWithOptions(ctx context.Context, sources []subscription, out syncWri
 		if source.clockProbe {
 			continue
 		}
+		if source.source == "arcus_funding" {
+			for _, coin := range source.coins {
+				got := arcusCoverage[coin]
+				if got&arcusMarketContext == 0 {
+					return fmt.Errorf("no market context from arcus_funding %s", coin)
+				}
+				if source.snapshotURL != "" && got&arcusFundingHistory == 0 {
+					return fmt.Errorf("no funding history from arcus_funding %s", coin)
+				}
+			}
+			continue
+		}
 		market := source.market
 		if source.source == "hyperliquid" || source.source == "hyperliquid_funding" ||
-			source.source == "hyperliquid_trades" || source.source == "arcus_trades" ||
-			source.source == "arcus_funding" {
+			source.source == "hyperliquid_trades" || source.source == "arcus_trades" {
 			for _, coin := range source.coins {
 				if counts[source.source+"\x00"+coin] == 0 {
 					return fmt.Errorf("no publications from %s %s", source.source, coin)

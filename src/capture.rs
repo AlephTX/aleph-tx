@@ -946,6 +946,7 @@ pub fn compile_with_options(
                 .observe(
                     stamp,
                     timing_source,
+                    &row.event,
                     row.market.as_deref(),
                     row.received_at_ms,
                     row.available_at_ms,

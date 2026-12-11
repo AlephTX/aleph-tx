@@ -101,6 +101,13 @@ func arcusFundingSubscriptions(arcusWS, arcusREST string, interval time.Duration
 	}}, nil
 }
 
+type arcusFundingPublication uint8
+
+const (
+	arcusMarketContext arcusFundingPublication = 1 << iota
+	arcusFundingHistory
+)
+
 func emitArcusMarketContexts(coins []string, sent, received int64, receivedTime time.Time, raw []byte, emit func(record) error) error {
 	var doc struct {
 		Markets []struct {
@@ -120,10 +127,12 @@ func emitArcusMarketContexts(coins []string, sent, received int64, receivedTime 
 	for i, m := range doc.Markets {
 		byMarket[m.MarketDisplayName] = i
 	}
+	var missing error
 	for _, coin := range coins {
 		idx, ok := byMarket[coin]
 		if !ok {
-			return fmt.Errorf("Arcus /v1/markets missing configured market %s", coin)
+			missing = errors.Join(missing, fmt.Errorf("Arcus /v1/markets missing configured market %s", coin))
+			continue
 		}
 		m := doc.Markets[idx]
 		oracle := m.OraclePrice
@@ -131,7 +140,8 @@ func emitArcusMarketContexts(coins []string, sent, received int64, receivedTime 
 			oracle = m.IndexPrice
 		}
 		if oracle == "" && m.MarkPrice == "" {
-			return fmt.Errorf("Arcus /v1/markets missing prices for %s", coin)
+			missing = errors.Join(missing, fmt.Errorf("Arcus /v1/markets missing prices for %s", coin))
+			continue
 		}
 		payload, err := json.Marshal(struct {
 			Channel  string `json:"channel"`
@@ -178,18 +188,19 @@ func emitArcusMarketContexts(coins []string, sent, received int64, receivedTime 
 			return err
 		}
 		if err := emit(record{
-			Source:        "arcus_funding",
-			Market:        coin,
-			Event:         "message",
-			ReceivedAt:    received,
-			received:      receivedTime,
-			RequestSentAt: sent,
-			Payload:       payload,
+			arcusPublication: arcusMarketContext,
+			Source:           "arcus_funding",
+			Market:           coin,
+			Event:            "message",
+			ReceivedAt:       received,
+			received:         receivedTime,
+			RequestSentAt:    sent,
+			Payload:          payload,
 		}); err != nil {
 			return err
 		}
 	}
-	return nil
+	return missing
 }
 
 func emitArcusFundingRates(coin string, sent, received int64, receivedTime time.Time, raw []byte, emit func(record) error) error {
@@ -238,42 +249,65 @@ func emitArcusFundingRates(coin string, sent, received int64, receivedTime time.
 		return err
 	}
 	return emit(record{
-		Source:        "arcus_funding",
-		Market:        coin,
-		Event:         "message",
-		ReceivedAt:    received,
-		received:      receivedTime,
-		RequestSentAt: sent,
-		Payload:       payload,
+		arcusPublication: arcusFundingHistory,
+		Source:           "arcus_funding",
+		Market:           coin,
+		Event:            "message",
+		ReceivedAt:       received,
+		received:         receivedTime,
+		RequestSentAt:    sent,
+		Payload:          payload,
 	})
+}
+
+type arcusPollResponse struct {
+	sent     int64
+	received time.Time
+	body     []byte
+}
+
+func fetchArcusPublic(ctx context.Context, client *http.Client, endpoint string, maxBytes int64) (arcusPollResponse, int, error) {
+	var result arcusPollResponse
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return result, 0, err
+	}
+	req.Header.Set("User-Agent", "AlephTX-public-capture/1.0")
+	result.sent = consistentNow().UnixMilli()
+	resp, err := client.Do(req)
+	if err != nil {
+		return result, 0, err
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	result.received = consistentNow()
+	if err := errors.Join(readErr, resp.Body.Close()); err != nil {
+		return result, resp.StatusCode, err
+	}
+	if resp.StatusCode != http.StatusOK || int64(len(body)) > maxBytes {
+		return result, resp.StatusCode, fmt.Errorf("invalid HTTP %d response (%d bytes)", resp.StatusCode, len(body))
+	}
+	result.body = body
+	return result, resp.StatusCode, nil
 }
 
 func pollArcusFundingAndCtx(ctx context.Context, source subscription, client *http.Client, emit func(record) error) error {
 	ticker := time.NewTicker(source.interval)
 	defer ticker.Stop()
-	fetchOnce := func() error {
-		sent := consistentNow().UnixMilli()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, source.url, nil)
-		if err != nil {
-			return err
+	for {
+		var writeErr error
+		publish := func(row record) error { writeErr = emit(row); return writeErr }
+		markets, status, pollErr := fetchArcusPublic(ctx, client, source.url, 4<<20)
+		if pollErr == nil {
+			pollErr = emitArcusMarketContexts(source.coins, markets.sent, markets.received.UnixMilli(), markets.received, markets.body, publish)
 		}
-		req.Header.Set("User-Agent", "AlephTX-public-capture/1.0")
-		resp, err := client.Do(req)
-		if err != nil {
-			return fmt.Errorf("arcus markets: %w", err)
+		if writeErr != nil {
+			return writeErr
 		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
-		receivedTime := consistentNow()
-		received := receivedTime.UnixMilli()
-		closeErr := resp.Body.Close()
-		if err := errors.Join(readErr, closeErr); err != nil {
-			return err
+		if status == http.StatusTooManyRequests {
+			return pollErr
 		}
-		if resp.StatusCode != http.StatusOK || len(body) > 4<<20 {
-			return fmt.Errorf("invalid arcus /v1/markets: HTTP %d", resp.StatusCode)
-		}
-		if err := emitArcusMarketContexts(source.coins, sent, received, receivedTime, body, emit); err != nil {
-			return err
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		if source.snapshotURL != "" {
 			for idx, coin := range source.coins {
@@ -287,36 +321,26 @@ func pollArcusFundingAndCtx(ctx context.Context, source subscription, client *ht
 					}
 				}
 				query := url.Values{"market": {coin}, "limit": {"24"}}
-				fSent := consistentNow().UnixMilli()
-				fReq, err := http.NewRequestWithContext(ctx, http.MethodGet, source.snapshotURL+"?"+query.Encode(), nil)
+				rates, status, err := fetchArcusPublic(ctx, client, source.snapshotURL+"?"+query.Encode(), 1<<20)
+				if err == nil {
+					err = emitArcusFundingRates(coin, rates.sent, rates.received.UnixMilli(), rates.received, rates.body, publish)
+				}
+				if writeErr != nil {
+					return writeErr
+				}
 				if err != nil {
-					return err
+					pollErr = errors.Join(pollErr, fmt.Errorf("Arcus fundingRates %s: %w", coin, err))
 				}
-				fReq.Header.Set("User-Agent", "AlephTX-public-capture/1.0")
-				fResp, err := client.Do(fReq)
-				if err != nil {
-					return fmt.Errorf("arcus fundingRates %s: %w", coin, err)
+				if status == http.StatusTooManyRequests {
+					break
 				}
-				fBody, fReadErr := io.ReadAll(io.LimitReader(fResp.Body, (1<<20)+1))
-				fRecvTime := consistentNow()
-				fRecv := fRecvTime.UnixMilli()
-				fCloseErr := fResp.Body.Close()
-				if err := errors.Join(fReadErr, fCloseErr); err != nil {
-					return err
-				}
-				if fResp.StatusCode != http.StatusOK || len(fBody) > 1<<20 {
-					return fmt.Errorf("invalid arcus /v1/fundingRates %s: HTTP %d", coin, fResp.StatusCode)
-				}
-				if err := emitArcusFundingRates(coin, fSent, fRecv, fRecvTime, fBody, emit); err != nil {
-					return err
+				if ctx.Err() != nil {
+					return ctx.Err()
 				}
 			}
 		}
-		return nil
-	}
-	for {
-		if err := fetchOnce(); err != nil {
-			return err
+		if pollErr != nil {
+			return pollErr
 		}
 		select {
 		case <-ctx.Done():

@@ -43,7 +43,9 @@ class ClockAudit:
             self.first_sequence = t['sequence']
         # The auxiliary Lighter socket has its own reconnect epoch.
         auxiliary = row['source'] in ('lighter', 'lighter_robinhood') and row.get('event') == 'clock_probe'
-        key = row['source'], row.get('market'), auxiliary
+        # Arcus REST funding is one multiplexed worker; its disconnect closes every market.
+        arcus_funding = row['source'] == 'arcus_funding'
+        key = row['source'], (None if arcus_funding else row.get('market')), auxiliary
         if (t['run_id'] != self.run_id or t['sequence'] != self.sequence + 1
                 or t['available_wall_ns'] < self.last_wall
                 or t['available_monotonic_ns'] < self.last_mono
@@ -53,5 +55,5 @@ class ClockAudit:
         self.sequence = t['sequence']
         self.last_wall = t['available_wall_ns']
         self.last_mono = t['available_monotonic_ns']
-        self.epochs[key] = t['connection_epoch']
+        self.epochs[key] = t['connection_epoch'] + int(arcus_funding and row.get('event') == 'disconnect')
         return at

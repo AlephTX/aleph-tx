@@ -321,26 +321,37 @@ func TestArcusFundingCaptureFinalizesRequiredMarkets(t *testing.T) {
 	const nvda = `{"marketDisplayName":"NVDA-USD","markPrice":"150.20"}`
 	const sndk = `{"marketDisplayName":"SNDK-USD","markPrice":"42.55"}`
 	cases := []struct {
-		name, markets, wantError string
+		name, markets, wantError    string
+		failHistory, recoverHistory bool
 	}{
 		{name: "complete", markets: nvda + "," + sndk},
-		{name: "missing_market", markets: nvda, wantError: "no publications from arcus_funding SNDK-USD"},
+		{name: "missing_market", markets: nvda, wantError: "no market context from arcus_funding SNDK-USD"},
+		{name: "history_missing", markets: nvda + "," + sndk, failHistory: true, wantError: "no funding history from arcus_funding NVDA-USD"},
+		{name: "history_recovers", markets: nvda + "," + sndk, failHistory: true, recoverHistory: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			var marketPolls atomic.Int32
+			stopAt := int32(2)
+			if tc.recoverHistory {
+				stopAt = 3
+			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/v1/markets":
 					// A second request starts only after the first poll has finished publishing.
-					if marketPolls.Add(1) == 2 {
+					if marketPolls.Add(1) == stopAt {
 						cancel()
 						return
 					}
 					_, _ = fmt.Fprintf(w, `{"markets":[%s]}`, tc.markets)
 				case "/v1/fundingRates":
+					if tc.failHistory && r.URL.Query().Get("market") == "NVDA-USD" && marketPolls.Load() == 1 {
+						http.Error(w, "synthetic timeout", http.StatusServiceUnavailable)
+						return
+					}
 					_, _ = fmt.Fprintf(w, `{"fundingRates":[{"market":%q,"time":1800000000000000,"fundingRate":"0.00012"}]}`, r.URL.Query().Get("market"))
 				default:
 					http.NotFound(w, r)
@@ -364,11 +375,42 @@ func TestArcusFundingCaptureFinalizesRequiredMarkets(t *testing.T) {
 			if err := out.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if marketPolls.Load() != 2 {
+			if marketPolls.Load() != stopAt {
 				t.Fatal("capture did not complete its first Arcus funding poll")
 			}
 			rows := decodeCaptureRows(t, path)
 			hasEnd := len(rows) > 0 && rows[len(rows)-1].Source == "collector" && rows[len(rows)-1].Event == "end"
+			history := make(map[string]map[uint64]bool)
+			disconnects := 0
+			for _, row := range rows {
+				if row.Source != "arcus_funding" {
+					continue
+				}
+				if row.Event == "disconnect" {
+					disconnects++
+					continue
+				}
+				var payload struct {
+					Contents struct {
+						Kind string `json:"ctxKind"`
+					}
+				}
+				if err := json.Unmarshal(row.Payload, &payload); err != nil {
+					t.Fatal(err)
+				}
+				if payload.Contents.Kind == "hourly_funding_history" {
+					if history[row.Market] == nil {
+						history[row.Market] = make(map[uint64]bool)
+					}
+					history[row.Market][row.Timing.ConnectionEpoch] = true
+				}
+			}
+			if tc.failHistory && (disconnects != 1 || !history["SNDK-USD"][1] || history["NVDA-USD"][1]) {
+				t.Fatalf("partial epoch evidence lost: disconnects=%d, history=%v", disconnects, history)
+			}
+			if tc.recoverHistory && !history["NVDA-USD"][2] {
+				t.Fatalf("missing recovered funding history: %v", history)
+			}
 			if tc.wantError != "" {
 				if captureErr == nil || captureErr.Error() != tc.wantError || hasEnd {
 					t.Fatalf("expected missing-market rejection without footer, got error %v, footer %t", captureErr, hasEnd)
@@ -384,7 +426,7 @@ func TestArcusFundingCaptureFinalizesRequiredMarkets(t *testing.T) {
 					published[row.Market]++
 				}
 			}
-			if published["NVDA-USD"] != 2 || published["SNDK-USD"] != 2 {
+			if !tc.recoverHistory && (published["NVDA-USD"] != 2 || published["SNDK-USD"] != 2) {
 				t.Fatalf("missing persisted Arcus funding context or history: %v", published)
 			}
 		})
