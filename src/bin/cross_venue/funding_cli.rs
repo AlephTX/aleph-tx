@@ -18,23 +18,22 @@ struct ArchivedProof<P, R> {
 type HyperliquidProof = ArchivedProof<hyperliquid::Policy, hyperliquid::RawEvidence>;
 type LighterProof = ArchivedProof<lighter::Policy, lighter::RawEvidence>;
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Archives<P> {
-    One(P),
-    ProspectiveBatch(Vec<P>),
+fn parse_archives<P: serde::de::DeserializeOwned>(
+    raw: &serde_json::value::RawValue,
+) -> Result<(bool, Vec<P>)> {
+    let trimmed = raw.get().trim_start();
+    if trimmed.starts_with('[') {
+        let proofs: Vec<P> = serde_json::from_str(trimmed)?;
+        ensure!(!proofs.is_empty(), "funding publication batch is empty");
+        Ok((true, proofs))
+    } else {
+        Ok((false, vec![serde_json::from_str(trimmed)?]))
+    }
 }
 
-impl<P> Archives<P> {
-    fn unpack(self) -> Result<(bool, Vec<P>)> {
-        match self {
-            Self::One(proof) => Ok((false, vec![proof])),
-            Self::ProspectiveBatch(proofs) => {
-                ensure!(!proofs.is_empty(), "funding publication batch is empty");
-                Ok((true, proofs))
-            }
-        }
-    }
+fn read_archives<P: serde::de::DeserializeOwned>(path: &str) -> Result<(bool, Vec<P>)> {
+    let raw: Box<serde_json::value::RawValue> = read_replay(path)?;
+    parse_archives(&raw)
 }
 
 pub(super) async fn collect(
@@ -127,8 +126,7 @@ pub(super) fn attach(
     hyperliquid_path: &str,
 ) -> Result<()> {
     if lighter_path != "-" {
-        let (prospective, proofs) =
-            read_replay::<Archives<LighterProof>>(lighter_path)?.unpack()?;
+        let (prospective, proofs) = read_archives::<LighterProof>(lighter_path)?;
         let i = config
             .pair
             .legs
@@ -154,8 +152,7 @@ pub(super) fn attach(
         validate_attached(witnesses, prospective)?;
     }
     if hyperliquid_path != "-" {
-        let (prospective, proofs) =
-            read_replay::<Archives<HyperliquidProof>>(hyperliquid_path)?.unpack()?;
+        let (prospective, proofs) = read_archives::<HyperliquidProof>(hyperliquid_path)?;
         let market = &proofs[0].policy.coin;
         let venue_id = proofs[0].policy.venue_id()?;
         let i = config
@@ -200,4 +197,90 @@ fn validate_attached(witnesses: &mut [WitnessedSettlement], prospective: bool) -
         "duplicate audited funding settlement in batch"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json, value::RawValue};
+
+    fn lighter_proof_json(first_slot_ms: u64) -> Value {
+        json!({
+            "policy": {
+                "market_id": 1,
+                "symbol": "ETH",
+                "funding_guard_ms": 5_000,
+                "cash_tolerance_quote": "0.01",
+                "market_value_tolerance_per_base": "0.0001",
+                "public_pool_indices": [281474976710654_u64]
+            },
+            "raw": {
+                "first_slot_ms": first_slot_ms,
+                "last_slot_ms": first_slot_ms,
+                "market_id": 1,
+                "symbol": "ETH",
+                "market_history": {
+                    "code": 200,
+                    "resolution": "1h",
+                    "fundings": []
+                },
+                "public_ledger": {
+                    "281474976710654": {
+                        "code": 200,
+                        "position_fundings": [],
+                        "next_cursor": null
+                    }
+                }
+            },
+            "publication": null
+        })
+    }
+
+    #[test]
+    fn read_archives_handles_lighter_public_ledger_single_and_batch() {
+        let single_raw: Box<RawValue> =
+            serde_json::from_str(&lighter_proof_json(10_000).to_string()).unwrap();
+        let (prospective, single) = parse_archives::<LighterProof>(&single_raw).unwrap();
+        assert!(!prospective);
+        assert_eq!(single.len(), 1);
+        assert!(single[0].raw.public_ledger.contains_key(&281474976710654));
+
+        let batch_text = format!(
+            "  \n{}",
+            serde_json::to_string(&vec![
+                lighter_proof_json(10_000),
+                lighter_proof_json(13_600_000),
+            ])
+            .unwrap()
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "aleph_funding_cli_batch_{}_{}",
+            std::process::id(),
+            1u64
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let batch_path = dir.join("lighter_batch.json");
+        std::fs::write(&batch_path, batch_text).unwrap();
+        let (prospective, batch) =
+            read_archives::<LighterProof>(batch_path.to_str().unwrap()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(prospective);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[1].raw.first_slot_ms, 13_600_000);
+        assert!(batch[1].raw.public_ledger.contains_key(&281474976710654));
+
+        let empty_raw: Box<RawValue> = serde_json::from_str(" [] ").unwrap();
+        let err = parse_archives::<LighterProof>(&empty_raw)
+            .err()
+            .expect("empty batch must fail");
+        assert!(
+            err.to_string()
+                .contains("funding publication batch is empty")
+        );
+
+        for invalid_root in ["null", "123"] {
+            let raw: Box<RawValue> = serde_json::from_str(invalid_root).unwrap();
+            assert!(parse_archives::<LighterProof>(&raw).is_err());
+        }
+    }
 }
