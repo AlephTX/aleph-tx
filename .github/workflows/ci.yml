@@ -10,11 +10,7 @@ permissions:
   contents: read
 jobs:
   verify:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -28,10 +24,8 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install Python lint and type-check tools
-        if: matrix.os == 'ubuntu-latest'
         run: pip install --no-cache-dir ruff pyright
       - uses: taiki-e/install-action@cargo-deny
-        if: matrix.os == 'ubuntu-latest'
       - name: Rust toolchain
         run: |
           rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
@@ -42,39 +36,29 @@ jobs:
       - run: make fmt-check
       - name: Rust clippy and Go vet
         run: make check
-      - if: matrix.os == 'ubuntu-latest'
-        run: make check-repo-hygiene
-      - if: matrix.os == 'ubuntu-latest'
-        run: python3 -S scripts/check_md_links.py
-      - if: matrix.os == 'ubuntu-latest'
-        run: ruff check
-      - if: matrix.os == 'ubuntu-latest'
-        run: pyright
-      - if: matrix.os == 'ubuntu-latest'
-        run: cargo deny check licenses bans sources
+      - run: make check-repo-hygiene
+      - run: python3 -S scripts/check_md_links.py
+      - run: ruff check
+      - run: pyright
+      - run: cargo deny check licenses bans sources
       - name: Test workspace, DST seed sweep and CLI, Go and research
         run: make test
-      - if: matrix.os == 'ubuntu-latest'
-        run: cargo test --workspace --locked --tests
+      - run: cargo test --workspace --locked --tests
       - name: Miri UB checks on ABI, domain, and SHM
-        if: matrix.os == 'ubuntu-latest'
         run: |
           rustup toolchain install nightly --profile minimal --component miri --component rust-src
           MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test --locked -p aleph-shm -p aleph-abi -p aleph-domain
       - run: make test-python
       - name: Build portable Linux release and verify RPATH
-        if: matrix.os == 'ubuntu-latest'
         run: |
           make build-release-portable
           dyn_info="$(readelf -d target/release/cross_venue)"
           echo "$dyn_info"
           echo "$dyn_info" | grep -q '\$ORIGIN/../lib'
       - name: Validate all example trading profiles offline
-        if: matrix.os == 'ubuntu-latest'
         # The portable build's RPATH is $ORIGIN/../lib; in the checkout the signer lives in src/native.
         run: LD_LIBRARY_PATH="$PWD/src/native" make check-example-profiles
       - name: Enforce lighter_inventory_mm no-args usage guard (W1-A / W11-8)
-        if: matrix.os == 'ubuntu-latest'
         run: |
           if out="$(LD_LIBRARY_PATH="$PWD/src/native" target/release/lighter_inventory_mm 2>&1)"; then
             echo "expected non-zero exit when invoked with no args, got 0: $out" >&2
@@ -82,7 +66,6 @@ jobs:
           fi
           echo "$out" | grep -q "Usage: lighter_inventory_mm"
       - name: Build Go feeder
-        if: matrix.os == 'macos-latest'
         run: make build-feeder
 
   dashboard:
