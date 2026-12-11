@@ -770,7 +770,7 @@ func captureWithOptions(ctx context.Context, sources []subscription, out syncWri
 		market := source.market
 		if source.source == "hyperliquid" || source.source == "hyperliquid_funding" ||
 			source.source == "hyperliquid_trades" || source.source == "arcus_trades" ||
-			(source.source == "arcus" && source.interval > 0) {
+			source.source == "arcus_funding" {
 			for _, coin := range source.coins {
 				if counts[source.source+"\x00"+coin] == 0 {
 					return fmt.Errorf("no publications from %s %s", source.source, coin)

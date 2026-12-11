@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -312,5 +314,79 @@ func TestArcusFundingAndWsHaveDisjointWorkerKeys(t *testing.T) {
 	dup := append(subs, subscription{source: "arcus", url: "https://api.arcus.xyz/v1/markets"})
 	if err := validateUniqueWorkerKeys(dup); err == nil {
 		t.Fatal("expected duplicate worker identity to fail validateUniqueWorkerKeys")
+	}
+}
+
+func TestArcusFundingCaptureFinalizesRequiredMarkets(t *testing.T) {
+	const nvda = `{"marketDisplayName":"NVDA-USD","markPrice":"150.20"}`
+	const sndk = `{"marketDisplayName":"SNDK-USD","markPrice":"42.55"}`
+	cases := []struct {
+		name, markets, wantError string
+	}{
+		{name: "complete", markets: nvda + "," + sndk},
+		{name: "missing_market", markets: nvda, wantError: "no publications from arcus_funding SNDK-USD"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var marketPolls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/markets":
+					// A second request starts only after the first poll has finished publishing.
+					if marketPolls.Add(1) == 2 {
+						cancel()
+						return
+					}
+					_, _ = fmt.Fprintf(w, `{"markets":[%s]}`, tc.markets)
+				case "/v1/fundingRates":
+					_, _ = fmt.Fprintf(w, `{"fundingRates":[{"market":%q,"time":1800000000000000,"fundingRate":"0.00012"}]}`, r.URL.Query().Get("market"))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			sources, err := arcusFundingSubscriptions("NVDA-USD,SNDK-USD", "", time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sources[0].url = srv.URL + "/v1/markets"
+			sources[0].snapshotURL = srv.URL + "/v1/fundingRates"
+			sources[0].interval = time.Millisecond
+			path := filepath.Join(t.TempDir(), "funding.ndjson")
+			out, err := openCaptureOutput(path, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			captureErr := captureWithTiming(ctx, sources, out, true)
+			if err := out.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if marketPolls.Load() != 2 {
+				t.Fatal("capture did not complete its first Arcus funding poll")
+			}
+			rows := decodeCaptureRows(t, path)
+			hasEnd := len(rows) > 0 && rows[len(rows)-1].Source == "collector" && rows[len(rows)-1].Event == "end"
+			if tc.wantError != "" {
+				if captureErr == nil || captureErr.Error() != tc.wantError || hasEnd {
+					t.Fatalf("expected missing-market rejection without footer, got error %v, footer %t", captureErr, hasEnd)
+				}
+				return
+			}
+			if captureErr != nil || !hasEnd {
+				t.Fatalf("expected successful finalization, got error %v, footer %t", captureErr, hasEnd)
+			}
+			published := make(map[string]int)
+			for _, row := range rows {
+				if row.Source == "arcus_funding" && row.Event == "message" {
+					published[row.Market]++
+				}
+			}
+			if published["NVDA-USD"] != 2 || published["SNDK-USD"] != 2 {
+				t.Fatalf("missing persisted Arcus funding context or history: %v", published)
+			}
+		})
 	}
 }
