@@ -477,3 +477,88 @@ async fn verified_hl_primary_fills_dedup_and_preserve_native_fee_tokens() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[tokio::test]
+async fn shutdown_arcus_evidence_recovers_oid_from_direct_or_fills_without_receipt() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let cfg = EntropyLighterConfig {
+        hl_dex: "arcus".into(),
+        hl_coin: "TEST-USD".into(),
+        lighter_market_id: 37,
+        ..Default::default()
+    };
+    let sink = BasisTelemetry::open(&dir, &cfg, 12, Some(7), 8, 1000.0).unwrap();
+    let intent = ArcusLegIntent {
+        market_id: 12,
+        client_id: "shutdown-ambig".into(),
+        side: ArcusSide::Buy,
+        qty: Decimal::ONE,
+        limit_price: Decimal::from(51),
+        sent_at_us: 1_700_000_000_000_000,
+        prev_inv_arc: Decimal::ZERO,
+    };
+    let fills = vec![fill(
+        "f-99",
+        "arc-oid-99",
+        Some("shutdown-ambig"),
+        "1",
+        "0.02",
+    )];
+    let direct: Order = serde_json::from_value(json!({
+        "orderId":"arc-oid-99","clientId":"shutdown-ambig","marketId":12,"side":"BUY",
+        "status":"FILLED","price":"51","originalSize":"1","remainingSize":"0",
+        "updatedAt":1700000000500000_u64
+    }))
+    .unwrap();
+    let fills_only = ArcusAccountEvidence {
+        direct: None,
+        open: &[],
+        history: &[],
+        fills: &fills,
+        position: Decimal::ONE,
+    };
+    assert_eq!(
+        fills_only.resolved_order_id(&intent, None),
+        Some("arc-oid-99")
+    );
+
+    let direct_evidence = ArcusAccountEvidence {
+        direct: Some(&direct),
+        open: &[],
+        history: &[],
+        fills: &fills,
+        position: Decimal::ONE,
+    };
+    let terminal = direct_evidence
+        .verify_terminal(
+            &intent,
+            &ArcusSubmitOutcome::Ambiguous {
+                reason: "shutdown reconcile".into(),
+            },
+            None,
+            "USD",
+            Some(&sink),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(terminal.filled_qty, Decimal::ONE);
+    sink.stopped().await;
+
+    let path = std::fs::read_dir(&dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let rows: Vec<Value> = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v["type"] == "basis_fill")
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["evidence_source"], "arcus_order_fills");
+    assert_eq!(rows[0]["order_id"], "arc-oid-99");
+    assert_eq!(rows[0]["fee_source"], "reported");
+    std::fs::remove_dir_all(dir).unwrap();
+}

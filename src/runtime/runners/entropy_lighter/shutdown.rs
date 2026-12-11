@@ -304,6 +304,7 @@ pub(crate) async fn verify_and_settle_shutdown_venues_with_telemetry(
         let hl_ws = ctx.handles.ws.hl_ws.as_ref();
         let hl_state_time = dex_state_res.as_ref().ok().map(|s| s.time).unwrap_or(0);
         let lt_pos_ok = lt_pos_ev_res.as_ref().ok();
+        let mut settled_lighter = Vec::new();
         let _ = settle_shutdown_reservations_from_evidence_with_px(
             ctx.active_reservations,
             &cfg.hl_coin,
@@ -362,24 +363,28 @@ pub(crate) async fn verify_and_settle_shutdown_venues_with_telemetry(
                     avg_px.unwrap_or(meta.limit_price),
                     clock.now_monotonic_ns(),
                 );
-                if filled > Decimal::ZERO
-                    && matches!(meta.leg, SequentialLeg::Entropy)
-                    && let (Some(sink), Some(oid)) = (telemetry, hl_oid_for_fill)
-                {
-                    super::hl_fill_telemetry::record_or_enqueue_hl_fills(
-                        sink,
-                        hl_ws,
-                        &cfg.hl_coin,
-                        oid,
-                        &meta.client_id,
-                        meta.is_buy,
-                        filled,
-                        clock.now_unix_ms(),
-                    );
-                }
+                super::hl_fill_telemetry::record_shutdown_settled_leg_fill(
+                    telemetry,
+                    hl_ws,
+                    &mut settled_lighter,
+                    &cfg.hl_coin,
+                    meta,
+                    hl_oid_for_fill,
+                    filled,
+                    clock.now_unix_ms(),
+                );
                 Ok(())
             },
         );
+        if let Some(sink) = telemetry {
+            super::hl_fill_telemetry::record_shutdown_lighter_fills(
+                sink,
+                ctx.handles.ws.lighter_ws.as_ref(),
+                &settled_lighter,
+                ctx.clock.now_unix_ms(),
+            )
+            .await;
+        }
     }
 
     let hl_pos_res = dex_state_res

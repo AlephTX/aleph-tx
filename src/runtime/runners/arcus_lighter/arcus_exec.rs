@@ -363,16 +363,37 @@ pub(crate) async fn execute_arcus_leg(
     )))
 }
 
-struct ArcusAccountEvidence<'a> {
-    direct: Option<&'a crate::exchanges::arcus::Order>,
-    open: &'a [crate::exchanges::arcus::Order],
-    history: &'a [crate::exchanges::arcus::Order],
-    fills: &'a [crate::exchanges::arcus::Fill],
-    position: Decimal,
+pub(super) struct ArcusAccountEvidence<'a> {
+    pub(super) direct: Option<&'a crate::exchanges::arcus::Order>,
+    pub(super) open: &'a [crate::exchanges::arcus::Order],
+    pub(super) history: &'a [crate::exchanges::arcus::Order],
+    pub(super) fills: &'a [crate::exchanges::arcus::Fill],
+    pub(super) position: Decimal,
 }
 
 impl ArcusAccountEvidence<'_> {
-    fn verify_terminal(
+    pub(super) fn resolved_order_id<'a>(
+        &'a self,
+        intent: &ArcusLegIntent,
+        receipt_oid: Option<&'a str>,
+    ) -> Option<&'a str> {
+        receipt_oid
+            .or_else(|| self.direct.map(|o| o.order_id.as_str()))
+            .or_else(|| {
+                self.history
+                    .iter()
+                    .find(|o| o.client_id.as_deref() == Some(intent.client_id.as_str()))
+                    .map(|o| o.order_id.as_str())
+            })
+            .or_else(|| {
+                self.fills
+                    .iter()
+                    .find(|f| f.client_id.as_deref() == Some(intent.client_id.as_str()))
+                    .map(|f| f.order_id.as_str())
+            })
+    }
+
+    pub(super) fn verify_terminal(
         &self,
         intent: &ArcusLegIntent,
         submit: &ArcusSubmitOutcome,
@@ -391,12 +412,7 @@ impl ArcusAccountEvidence<'_> {
         )?;
         if let (Some(verified), Some(sink)) = (&terminal, telemetry)
             && verified.filled_qty > Decimal::ZERO
-            && let Some(oid) = receipt_oid.or_else(|| {
-                self.history
-                    .iter()
-                    .find(|o| o.client_id.as_deref() == Some(intent.client_id.as_str()))
-                    .map(|o| o.order_id.as_str())
-            })
+            && let Some(oid) = self.resolved_order_id(intent, receipt_oid)
         {
             sink.verified_arcus_fills(intent, oid, verified.filled_qty, quote_asset, self.fills);
         }

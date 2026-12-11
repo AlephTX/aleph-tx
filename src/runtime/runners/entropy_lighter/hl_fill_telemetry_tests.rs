@@ -610,3 +610,74 @@ async fn shutdown_issues_follow_up_rest_poll_only_for_fill_settled_after_in_flig
     assert_eq!(rows.len(), 2);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn shutdown_lighter_ws_fills_records_tx_hash_falls_back_to_coi_and_rejects_mismatch() {
+    use crate::exchanges::lighter::private_ws::LighterWsFill;
+
+    let make_fill = |tid: i64, coi: i64, tx_hash: Option<&str>| LighterWsFill {
+        trade_id: tid,
+        tx_hash: tx_hash.map(str::to_owned),
+        trade_type: None,
+        market_id: 37,
+        size: dec("0.5"),
+        price: dec("100"),
+        usd_amount: None,
+        ask_id: 1,
+        bid_id: 2,
+        ask_account_id: Some(9),
+        bid_account_id: Some(8),
+        ask_client_id: Some(1),
+        bid_client_id: Some(coi),
+        is_maker_ask: true,
+        block_height: None,
+        timestamp: 1_700_000_005_000,
+        taker_fee: Some(100),
+        maker_fee: None,
+        transaction_time: Some(1_700_000_005_000),
+    };
+
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let sink = open_test_telemetry(&dir);
+
+    let s1 = ShutdownSettledLighterFill {
+        client_id: "c-hash".to_owned(),
+        coi: 701,
+        is_buy: true,
+        filled_qty: dec("0.5"),
+    };
+    record_shutdown_lighter_ws_fills(&sink, &s1, &[make_fill(71, 701, Some("tx-shutdown-1"))]);
+
+    let s2 = ShutdownSettledLighterFill {
+        client_id: "c-coi".to_owned(),
+        coi: 702,
+        is_buy: true,
+        filled_qty: dec("0.5"),
+    };
+    record_shutdown_lighter_ws_fills(&sink, &s2, &[make_fill(72, 702, None)]);
+
+    // Contradictory tx_hash across fills for the same COI must fail closed.
+    let s3 = ShutdownSettledLighterFill {
+        client_id: "c-bad".to_owned(),
+        coi: 703,
+        is_buy: true,
+        filled_qty: dec("1.0"),
+    };
+    record_shutdown_lighter_ws_fills(
+        &sink,
+        &s3,
+        &[
+            make_fill(73, 703, Some("tx-1")),
+            make_fill(74, 703, Some("tx-2")),
+        ],
+    );
+
+    sink.stopped().await;
+    let rows = read_basis_fills(&dir);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["evidence_source"], "lighter_ws_fills");
+    assert_eq!(rows[0]["order_id"], "tx-shutdown-1");
+    assert_eq!(rows[0]["fee_source"], "rate_derived");
+    assert_eq!(rows[1]["order_id"], "702");
+    std::fs::remove_dir_all(dir).unwrap();
+}

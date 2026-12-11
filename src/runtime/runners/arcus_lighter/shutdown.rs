@@ -1,3 +1,4 @@
+use super::arcus_exec::ArcusAccountEvidence;
 use super::live_exec::{LiveExecCtx, TrackedReservation, flatten_residual_positions_live};
 use super::venues::{fetch_fresh_books_for_shutdown, parse_arcus_position};
 use super::{FlattenOutcome, ShmBookFeed, can_write_clean_shutdown};
@@ -6,14 +7,15 @@ use crate::execution::journal::ExecutionJournalRecord;
 use crate::execution::types::JournalNs;
 use crate::order_budget::SharedPortfolioGrossLedger;
 use crate::runtime::reconcile_lag::poll_with_ctx_until_settled;
+use crate::runtime::runners::entropy_lighter::hl_fill_telemetry::{
+    push_settled_lighter_fill, record_shutdown_lighter_fills,
+};
 use crate::runtime::runners::entropy_lighter::live_exec::flat_tol_for_step;
 use crate::runtime::runners::entropy_lighter::portfolio_slot::sync_portfolio_ledger;
 use crate::runtime::runners::entropy_lighter::reconcile_watermark::{
     RefreshDecision, verify_lighter_order_terminal_detail,
 };
-use crate::strategy::arcus_xyz_basis::{
-    ArcusLegIntent, ArcusSubmitOutcome, verify_arcus_leg_terminal,
-};
+use crate::strategy::arcus_xyz_basis::{ArcusLegIntent, ArcusSubmitOutcome};
 use crate::strategy::sequential_basis::{EntropyLighterConfig, SequentialLeg};
 use aleph_domain::Clock;
 use anyhow::{Result, bail};
@@ -131,6 +133,7 @@ async fn reconcile_pending_reservations(
     };
 
     let mut settled = Vec::new();
+    let mut settled_lighter = Vec::new();
     for cid in cids {
         let Some(tr) = ctx.active_reservations.get(&cid) else {
             continue;
@@ -171,22 +174,24 @@ async fn reconcile_pending_reservations(
                             .flatten(),
                         None => None,
                     };
-                    if let Ok(Some(v)) = verify_arcus_leg_terminal(
+                    let evidence = ArcusAccountEvidence {
+                        direct: direct_ord.as_ref(),
+                        open: arc_open,
+                        history: h,
+                        fills: f,
+                        position: inv_a,
+                    };
+                    if let Ok(Some(v)) = evidence.verify_terminal(
                         &intent,
                         &submit,
-                        direct_ord.as_ref(),
-                        arc_open,
-                        h,
-                        f,
-                        inv_a,
+                        tr.meta.arc_oid.as_deref(),
+                        &handles.arc_market.quote_asset,
+                        ctx.telemetry.as_ref(),
                     ) {
-                        settled.push((
-                            cid,
-                            v.filled_qty,
-                            v.avg_price,
-                            tr.meta.arc_oid.clone(),
-                            v.status,
-                        ));
+                        let resolved_oid = evidence
+                            .resolved_order_id(&intent, tr.meta.arc_oid.as_deref())
+                            .map(str::to_owned);
+                        settled.push((cid, v.filled_qty, v.avg_price, resolved_oid, v.status));
                     }
                 }
             }
@@ -209,6 +214,13 @@ async fn reconcile_pending_reservations(
                         coi,
                         conf.filled_qty,
                         conf.after_pos,
+                    );
+                    push_settled_lighter_fill(
+                        &mut settled_lighter,
+                        &tr.meta.client_id,
+                        Some(coi),
+                        tr.meta.is_buy,
+                        conf.filled_qty,
                     );
                     settled.push((
                         cid,
@@ -244,6 +256,15 @@ async fn reconcile_pending_reservations(
             );
             let _ = tr.dispatched.release_terminal("shutdown_reconciled");
         }
+    }
+    if let Some(sink) = ctx.telemetry.as_ref() {
+        record_shutdown_lighter_fills(
+            sink,
+            handles.lt_ws.lighter_ws.as_ref(),
+            &settled_lighter,
+            now_ms,
+        )
+        .await;
     }
 }
 

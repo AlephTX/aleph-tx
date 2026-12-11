@@ -422,6 +422,129 @@ async fn drain_pending_hl_fills_inner(
     }
 }
 
+pub(in crate::runtime::runners) struct ShutdownSettledLighterFill {
+    pub(in crate::runtime::runners) client_id: String,
+    pub(in crate::runtime::runners) coi: i64,
+    pub(in crate::runtime::runners) is_buy: bool,
+    pub(in crate::runtime::runners) filled_qty: Decimal,
+}
+
+pub(in crate::runtime::runners) fn push_settled_lighter_fill(
+    out: &mut Vec<ShutdownSettledLighterFill>,
+    client_id: &str,
+    coi: Option<i64>,
+    is_buy: bool,
+    filled_qty: Decimal,
+) {
+    if filled_qty > Decimal::ZERO
+        && let Some(coi) = coi.filter(|&id| id > 0)
+    {
+        out.push(ShutdownSettledLighterFill {
+            client_id: client_id.to_owned(),
+            coi,
+            is_buy,
+            filled_qty,
+        });
+    }
+}
+
+pub(in crate::runtime::runners) fn record_shutdown_lighter_ws_fills(
+    sink: &BasisTelemetry,
+    settled: &ShutdownSettledLighterFill,
+    fills: &[crate::exchanges::lighter::private_ws::LighterWsFill],
+) {
+    if settled.coi <= 0 || settled.filled_qty <= Decimal::ZERO || fills.is_empty() {
+        return;
+    }
+    let order_id = fills
+        .iter()
+        .find_map(|f| {
+            f.tx_hash
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+        })
+        .map(str::to_owned)
+        .unwrap_or_else(|| settled.coi.to_string());
+    sink.verified_lighter_fills(
+        &order_id,
+        &settled.client_id,
+        settled.coi,
+        settled.is_buy,
+        settled.filled_qty,
+        "USD",
+        fills,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime::runners) fn record_shutdown_settled_leg_fill(
+    telemetry: Option<&BasisTelemetry>,
+    hl_ws: Option<&SharedHlPrivateWs>,
+    settled_lighter: &mut Vec<ShutdownSettledLighterFill>,
+    hl_coin: &str,
+    meta: &super::reconcile::TrackedOrderMeta,
+    hl_oid: Option<u64>,
+    filled: Decimal,
+    now_ms: u64,
+) {
+    let Some(sink) = telemetry else {
+        return;
+    };
+    if filled <= Decimal::ZERO {
+        return;
+    }
+    match meta.leg {
+        crate::strategy::sequential_basis::SequentialLeg::Entropy => {
+            if let Some(oid) = hl_oid {
+                record_or_enqueue_hl_fills(
+                    sink,
+                    hl_ws,
+                    hl_coin,
+                    oid,
+                    &meta.client_id,
+                    meta.is_buy,
+                    filled,
+                    now_ms,
+                );
+            }
+        }
+        crate::strategy::sequential_basis::SequentialLeg::Lighter => {
+            push_settled_lighter_fill(
+                settled_lighter,
+                &meta.client_id,
+                meta.lighter_coi,
+                meta.is_buy,
+                filled,
+            );
+        }
+    }
+}
+
+pub(in crate::runtime::runners) async fn record_shutdown_lighter_fills(
+    sink: &BasisTelemetry,
+    lighter_ws: Option<
+        &std::sync::Arc<
+            tokio::sync::Mutex<crate::exchanges::lighter::ws_session::LighterWsSession>,
+        >,
+    >,
+    settled: &[ShutdownSettledLighterFill],
+    now_ms: u64,
+) {
+    let Some(ws_arc) = lighter_ws else {
+        return;
+    };
+    if settled.is_empty() {
+        return;
+    }
+    let mut ws = ws_arc.lock().await;
+    let _ = ws.drain_events(now_ms);
+    for item in settled {
+        let fills = ws.fills_for_coi(item.coi);
+        record_shutdown_lighter_ws_fills(sink, item, &fills);
+    }
+}
+
 #[cfg(test)]
 #[path = "hl_fill_telemetry_tests.rs"]
 mod tests;
