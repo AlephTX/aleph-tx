@@ -562,3 +562,28 @@ async fn shutdown_arcus_evidence_recovers_oid_from_direct_or_fills_without_recei
     assert_eq!(rows[0]["fee_source"], "reported");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn arcus_shutdown_lookback_expands_beyond_300s_for_older_reservations() {
+    let now_ms = 2_000_000_u64;
+    // Empty or recent (<300s) orders use the default 300s window.
+    assert_eq!(
+        crate::runtime::runners::arcus_lighter::shutdown::arcus_shutdown_lookback_us(now_ms, []),
+        1_700_000_u64 * 1_000
+    );
+    assert_eq!(
+        crate::runtime::runners::arcus_lighter::shutdown::arcus_shutdown_lookback_us(
+            now_ms,
+            [1_900_000, 1_950_000]
+        ),
+        1_700_000_u64 * 1_000
+    );
+    // Orders older than 300s expand lookback to min(sent_at_ms) - 60s.
+    assert_eq!(
+        crate::runtime::runners::arcus_lighter::shutdown::arcus_shutdown_lookback_us(
+            now_ms,
+            [1_400_000, 1_900_000]
+        ),
+        1_340_000_u64 * 1_000
+    );
+}

@@ -75,6 +75,18 @@ fn settle_reconciled_oms(
     let _ = oms.confirm_fill_coverage(id_ref, filled);
 }
 
+pub(super) fn arcus_shutdown_lookback_us(
+    now_ms: u64,
+    sent_at_ms: impl IntoIterator<Item = u64>,
+) -> u64 {
+    let min_sent = sent_at_ms.into_iter().filter(|&ms| ms > 0).min();
+    min_sent
+        .map(|ms| ms.saturating_sub(60_000))
+        .unwrap_or_else(|| now_ms.saturating_sub(300_000))
+        .min(now_ms.saturating_sub(300_000))
+        .saturating_mul(1_000)
+}
+
 async fn reconcile_pending_reservations(
     ctx: &mut LiveExecCtx<'_>,
     now_ms: u64,
@@ -103,8 +115,15 @@ async fn reconcile_pending_reservations(
         None
     };
 
+    let lookback_us = arcus_shutdown_lookback_us(
+        now_ms,
+        cids.iter().filter_map(|k| {
+            let tr = ctx.active_reservations.get(k)?;
+            (tr.meta.leg == SequentialLeg::Entropy).then_some(tr.meta.sent_at_ms)
+        }),
+    );
     let win = HistoryWindow {
-        from_us: Some(now_ms.saturating_sub(300_000).saturating_mul(1_000)),
+        from_us: Some(lookback_us),
         to_us: None,
         limit: Some(500),
     };
@@ -210,18 +229,19 @@ async fn reconcile_pending_reservations(
                     hist,
                     ev,
                 ) {
-                    let _ = ctx.lighter_trading.confirm_tracker_order_terminal(
+                    if let Err(err) = ctx.lighter_trading.confirm_tracker_order_terminal(
                         coi,
                         conf.filled_qty,
                         conf.after_pos,
-                    );
-                    push_settled_lighter_fill(
-                        &mut settled_lighter,
-                        &tr.meta.client_id,
-                        Some(coi),
-                        tr.meta.is_buy,
-                        conf.filled_qty,
-                    );
+                    ) {
+                        tracing::warn!(
+                            client_id = %cid,
+                            coi,
+                            error = %err,
+                            "shutdown Lighter tracker terminal confirm failed; retaining reservation"
+                        );
+                        continue;
+                    }
                     settled.push((
                         cid,
                         conf.filled_qty,
@@ -235,17 +255,38 @@ async fn reconcile_pending_reservations(
     }
 
     for (cid, filled, avg_px, oid, status) in settled {
+        let Some(tr_ref) = ctx.active_reservations.get(&cid) else {
+            continue;
+        };
+        if let Err(err) = ctx.journal.append(&ExecutionJournalRecord::IntentTerminal {
+            client_id: tr_ref.meta.client_id.clone(),
+            order_id: oid.clone(),
+            status: format!("shutdown_reconciled:{status}"),
+            filled_qty: filled.to_string(),
+            avg_price: avg_px.map(|p| p.to_string()),
+            journal_ns: JournalNs(ctx.clock.now_unix_ns()),
+            positions: Some(ctx.engine.position_audit()),
+        }) {
+            tracing::warn!(
+                client_id = %cid,
+                error = %err,
+                "shutdown IntentTerminal journal append failed; retaining reservation"
+            );
+            continue;
+        }
         if let Some(tr) = ctx.active_reservations.remove(&cid) {
             ctx.owned.record(tr.meta.leg, tr.meta.is_buy, filled);
-            let _ = ctx.journal.append(&ExecutionJournalRecord::IntentTerminal {
-                client_id: tr.meta.client_id.clone(),
-                order_id: oid.clone(),
-                status: format!("shutdown_reconciled:{status}"),
-                filled_qty: filled.to_string(),
-                avg_price: avg_px.map(|p| p.to_string()),
-                journal_ns: JournalNs(ctx.clock.now_unix_ns()),
-                positions: Some(ctx.engine.position_audit()),
-            });
+            if tr.meta.leg == SequentialLeg::Lighter
+                && let Some(coi) = tr.meta.lighter_coi.filter(|&c| c > 0)
+            {
+                push_settled_lighter_fill(
+                    &mut settled_lighter,
+                    &tr.meta.client_id,
+                    Some(coi),
+                    tr.meta.is_buy,
+                    filled,
+                );
+            }
             settle_reconciled_oms(
                 ctx.engine.oms_mut(),
                 &tr.meta,

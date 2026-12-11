@@ -341,21 +341,32 @@ async fn spawn_sequenced_user_fills_server(
     bodies: Vec<String>,
     delay: Duration,
 ) -> (String, Arc<AtomicUsize>) {
+    spawn_status_sequenced_user_fills_server(
+        bodies.into_iter().map(|b| ("200 OK", b)).collect(),
+        delay,
+    )
+    .await
+}
+
+async fn spawn_status_sequenced_user_fills_server(
+    responses: Vec<(&'static str, String)>,
+    delay: Duration,
+) -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_bg = Arc::clone(&hits);
-    let bodies = Arc::new(bodies);
+    let responses = Arc::new(responses);
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let idx = hits_bg.fetch_add(1, Ordering::SeqCst);
-            let body = bodies[idx.min(bodies.len() - 1)].clone();
+            let (status, body) = responses[idx.min(responses.len() - 1)].clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 let _ = stream.read(&mut buf).await;
                 tokio::time::sleep(delay).await;
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -679,5 +690,97 @@ async fn shutdown_lighter_ws_fills_records_tx_hash_falls_back_to_coi_and_rejects
     assert_eq!(rows[0]["order_id"], "tx-shutdown-1");
     assert_eq!(rows[0]["fee_source"], "rate_derived");
     assert_eq!(rows[1]["order_id"], "702");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_retries_in_flight_empty_index_lag_and_transient_http_error() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let sink = open_test_telemetry(&dir);
+    let acct = "0xabcdef0123456789abcdef0123456789abcdef01";
+    let fill_json = |oid: u64, tid: u64, cloid: &str| {
+        serde_json::json!([{
+            "coin": "io:NVDA", "px": "133.0", "sz": "0.5", "side": "B",
+            "time": 1_700_000_006_000_u64 + tid, "oid": oid, "tid": tid,
+            "fee": "0.015", "feeToken": "USDC", "crossed": false, "cloid": cloid
+        }])
+        .to_string()
+    };
+
+    // Case 1: in-flight poll returns [] due to /info indexing lag (`settled_ms < poll_started_ms`).
+    let (u1, h1) = spawn_sequenced_user_fills_server(
+        vec!["[]".to_owned(), fill_json(910, 81, "0x0010")],
+        Duration::from_millis(20),
+    )
+    .await;
+    let info1 = HyperliquidInfo::new(HlNetwork::Mainnet)
+        .unwrap()
+        .with_test_url(u1);
+    let mut poller1 = AsyncHlRestFillPoller::default();
+    assert!(!record_or_enqueue_hl_fills(
+        &sink,
+        None,
+        "io:NVDA",
+        910,
+        "0x0010",
+        true,
+        dec("0.5"),
+        80_000
+    ));
+    flush_pending_hl_fills_inner(&sink, None, &info1, acct, 82_500, &mut poller1).await;
+    drain_pending_hl_fills_inner(
+        &sink,
+        None,
+        &info1,
+        acct,
+        82_550,
+        Duration::from_millis(5),
+        Duration::from_millis(500),
+        &mut poller1,
+    )
+    .await;
+    assert_eq!(h1.load(Ordering::SeqCst), 2);
+    assert_eq!(sink.pending_hl_fill_count(), 0);
+
+    // Case 2: in-flight poll hits transient HTTP 502; shutdown retries once within deadline.
+    let (u2, h2) = spawn_status_sequenced_user_fills_server(
+        vec![
+            ("502 Bad Gateway", "bad gateway".to_owned()),
+            ("200 OK", fill_json(911, 82, "0x0011")),
+        ],
+        Duration::from_millis(20),
+    )
+    .await;
+    let info2 = HyperliquidInfo::new(HlNetwork::Mainnet)
+        .unwrap()
+        .with_test_url(u2);
+    let mut poller2 = AsyncHlRestFillPoller::default();
+    assert!(!record_or_enqueue_hl_fills(
+        &sink,
+        None,
+        "io:NVDA",
+        911,
+        "0x0011",
+        true,
+        dec("0.5"),
+        90_000
+    ));
+    flush_pending_hl_fills_inner(&sink, None, &info2, acct, 92_500, &mut poller2).await;
+    drain_pending_hl_fills_inner(
+        &sink,
+        None,
+        &info2,
+        acct,
+        92_550,
+        Duration::from_millis(5),
+        Duration::from_millis(500),
+        &mut poller2,
+    )
+    .await;
+    assert_eq!(h2.load(Ordering::SeqCst), 2);
+    assert_eq!(sink.pending_hl_fill_count(), 0);
+
+    sink.stopped().await;
+    assert_eq!(read_basis_fills(&dir).len(), 2);
     std::fs::remove_dir_all(dir).unwrap();
 }

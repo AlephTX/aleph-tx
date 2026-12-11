@@ -360,20 +360,25 @@ async fn drain_pending_hl_fills_inner(
     let rest_deadline = tokio::time::Instant::now() + rest_wait;
     let poll_started_ms = poller.last_rest_poll_ms;
     let mut should_issue_fresh_rest = true;
+    let mut need_index_lag_pause = false;
     if let Some(mut handle) = poller.in_flight.take() {
         let remaining = rest_deadline.saturating_duration_since(tokio::time::Instant::now());
         match tokio::time::timeout(remaining, &mut handle).await {
             Ok(Ok(Ok(rest_fills))) => {
                 let pending = sink.pending_hl_fills_snapshot();
                 let _ = apply_rest_fills_to_pending(sink, hl_ws, &rest_fills, &pending);
-                should_issue_fresh_rest = sink
-                    .pending_hl_fills_snapshot()
-                    .iter()
-                    .any(|item| item.settled_ms >= poll_started_ms);
+                let after = sink.pending_hl_fills_snapshot();
+                if !after.is_empty() {
+                    need_index_lag_pause =
+                        after.iter().all(|item| item.settled_ms < poll_started_ms);
+                    should_issue_fresh_rest = true;
+                } else {
+                    should_issue_fresh_rest = false;
+                }
             }
             Ok(Ok(Err(err))) => {
                 poller.hl_waf_breaker.observe_error(&err, now_ms);
-                should_issue_fresh_rest = false;
+                should_issue_fresh_rest = poller.hl_waf_breaker.ensure_rest_allowed().is_ok();
                 tracing::warn!(error = %err, "shutdown HL fill REST fallback failed");
             }
             Ok(Err(err)) => {
@@ -391,6 +396,13 @@ async fn drain_pending_hl_fills_inner(
         }
     }
     if should_issue_fresh_rest && sink.pending_hl_fill_count() > 0 {
+        if need_index_lag_pause {
+            let lag_wait = Duration::from_millis(120)
+                .min(rest_deadline.saturating_duration_since(tokio::time::Instant::now()));
+            if !lag_wait.is_zero() {
+                tokio::time::sleep(lag_wait).await;
+            }
+        }
         let remaining = rest_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero()
             || tokio::time::timeout(
@@ -448,13 +460,43 @@ pub(in crate::runtime::runners) fn push_settled_lighter_fill(
     }
 }
 
+fn lighter_fills_cover_terminal(
+    coi: i64,
+    is_buy: bool,
+    terminal_size: Decimal,
+    fills: &[crate::exchanges::lighter::private_ws::LighterWsFill],
+) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut total = Decimal::ZERO;
+    for fill in fills {
+        let fill_coi = if is_buy {
+            fill.bid_client_id
+        } else {
+            fill.ask_client_id
+        };
+        if fill_coi != Some(coi) || fill.trade_id <= 0 || fill.size <= Decimal::ZERO {
+            continue;
+        }
+        if seen.insert(fill.trade_id) {
+            let Some(sum) = total.checked_add(fill.size) else {
+                return false;
+            };
+            total = sum;
+        }
+    }
+    total == terminal_size
+}
+
 pub(in crate::runtime::runners) fn record_shutdown_lighter_ws_fills(
     sink: &BasisTelemetry,
     settled: &ShutdownSettledLighterFill,
     fills: &[crate::exchanges::lighter::private_ws::LighterWsFill],
-) {
+) -> bool {
     if settled.coi <= 0 || settled.filled_qty <= Decimal::ZERO || fills.is_empty() {
-        return;
+        return false;
+    }
+    if !lighter_fills_cover_terminal(settled.coi, settled.is_buy, settled.filled_qty, fills) {
+        return false;
     }
     let order_id = fills
         .iter()
@@ -475,6 +517,7 @@ pub(in crate::runtime::runners) fn record_shutdown_lighter_ws_fills(
         "USD",
         fills,
     );
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -537,11 +580,31 @@ pub(in crate::runtime::runners) async fn record_shutdown_lighter_fills(
     if settled.is_empty() {
         return;
     }
-    let mut ws = ws_arc.lock().await;
-    let _ = ws.drain_events(now_ms);
-    for item in settled {
-        let fills = ws.fills_for_coi(item.coi);
-        record_shutdown_lighter_ws_fills(sink, item, &fills);
+    let mut pending: Vec<&ShutdownSettledLighterFill> = settled.iter().collect();
+    let deadline = tokio::time::Instant::now() + HL_FILL_SHUTDOWN_WS_WAIT;
+    loop {
+        {
+            let mut ws = ws_arc.lock().await;
+            let _ = ws.drain_events(now_ms);
+            pending.retain(|item| {
+                let fills = ws.fills_for_coi(item.coi);
+                !record_shutdown_lighter_ws_fills(sink, item, &fills)
+            });
+        }
+        if pending.is_empty() {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25).min(remaining)).await;
+    }
+    if !pending.is_empty() {
+        tracing::warn!(
+            pending_count = pending.len(),
+            "shutdown completed with unverified Lighter hedge fill telemetry"
+        );
     }
 }
 
