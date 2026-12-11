@@ -7,6 +7,7 @@ mod live_exec;
 mod live_exec_pair;
 mod live_exec_seq;
 mod live_exec_seq_helpers;
+mod live_exec_seq_recovery;
 mod live_gates;
 mod live_reconcile;
 mod live_shutdown;

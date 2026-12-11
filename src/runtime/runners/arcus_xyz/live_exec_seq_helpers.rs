@@ -7,6 +7,7 @@ use super::live_exec::{
     reserve_and_journal_xyz_intent,
 };
 use super::live_exec_pair::{PairFinishParams, PairOrderMeta, finish_pair_is_and_halt};
+use super::live_exec_seq_recovery::UnsentFollowupExpired;
 use super::live_reconcile::{
     LiveMutableState, LiveStaticCtx, observe_hedge_submission, observe_submission,
 };
@@ -27,6 +28,7 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
 use std::future::Future;
+use std::time::Duration;
 
 pub(super) fn apply_signed_delta(prev: Decimal, is_buy: bool, filled: Decimal) -> Decimal {
     if is_buy { prev + filled } else { prev - filled }
@@ -152,6 +154,7 @@ pub(super) struct SeqFollowupSpec {
     pub(super) prev_inv: Decimal,
     pub(super) client_id: String,
     pub(super) budget_source: &'static str,
+    pub(super) submit_before_ns: u64,
 }
 
 pub(super) async fn submit_arcus_ioc_followup(
@@ -188,6 +191,9 @@ pub(super) async fn submit_arcus_ioc_followup(
         sent_at_us: sent_ms.saturating_mul(1_000),
         prev_inv_arc: spec.prev_inv,
     };
+    if ctx.clock.now_monotonic_ns().0 >= spec.submit_before_ns {
+        return Err(UnsentFollowupExpired.into());
+    }
     state
         .order_budget
         .record_linked_dispatch(sent_ms, &[LinkedLimitWeightPair::unit("arcus")]);
@@ -238,11 +244,14 @@ pub(super) async fn submit_hl_ioc_followup(
     )?;
     let hl_action = OrderAction::new(vec![wire])?;
     let decision_mono = ctx.clock.now_monotonic_ns();
-    let prepared = ctx
-        .handles
-        .hl_trading
-        .prepare_orders(&hl_action, None)
-        .await?;
+    if decision_mono.0 >= spec.submit_before_ns {
+        return Err(UnsentFollowupExpired.into());
+    }
+    let prepare = ctx.handles.hl_trading.prepare_orders(&hl_action, None);
+    let remaining = spec.submit_before_ns.saturating_sub(decision_mono.0);
+    let prepared = tokio::time::timeout(Duration::from_nanos(remaining), prepare)
+        .await
+        .map_err(|_| UnsentFollowupExpired)??;
     let signed_mono = ctx.clock.now_monotonic_ns();
     let sent_ms = ctx.clock.now_unix_ms();
     let intent = HlLegIntent {
@@ -254,6 +263,9 @@ pub(super) async fn submit_hl_ioc_followup(
         sent_at_ms: sent_ms,
         prev_inv_xyz: spec.prev_inv,
     };
+    if ctx.clock.now_monotonic_ns().0 >= spec.submit_before_ns {
+        return Err(UnsentFollowupExpired.into());
+    }
     state
         .order_budget
         .record_linked_dispatch(sent_ms, &[LinkedLimitWeightPair::unit("hl")]);
@@ -381,7 +393,6 @@ pub(super) enum SeqLeg1Dispatch<T> {
         dispatched: DispatchedOrder,
         res: T,
         exec_started_ns: u64,
-        leg1_ms: f64,
     },
 }
 
@@ -414,16 +425,9 @@ where
         observe_submission(ctx, meta.decision_mono, meta.signed_mono, send_op()).await
     };
     let dispatched = journaled.into_dispatched(ctx.clock.now_monotonic_ns());
-    let leg1_ms = ctx
-        .clock
-        .now_monotonic_ns()
-        .0
-        .saturating_sub(exec_started_ns) as f64
-        / 1_000_000.0;
     Ok(SeqLeg1Dispatch::Sent {
         dispatched,
         res,
         exec_started_ns,
-        leg1_ms,
     })
 }

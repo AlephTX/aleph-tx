@@ -243,6 +243,7 @@ pub async fn run_canary_live(
     }
 
     let mut state = LiveMutableState {
+        shm_feed: ShmBookFeed::try_open(&cfg),
         engine,
         basis,
         daily_loss,
@@ -264,7 +265,6 @@ pub async fn run_canary_live(
         last_snapshot_mono_ns: None,
         process_started_mono_ns: clock.now_monotonic_ns().0,
     };
-    let mut shm_feed = ShmBookFeed::try_open(&cfg);
     let mut last_latency_hb_mono_ns: Option<u64> = None;
 
     loop {
@@ -278,7 +278,7 @@ pub async fn run_canary_live(
             ctx.handles,
             ctx.cfg,
             &mut state.cached_account,
-            shm_feed.as_mut(),
+            state.shm_feed.as_mut(),
             ctx.clock,
         )
         .await;

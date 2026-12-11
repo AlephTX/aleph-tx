@@ -35,9 +35,7 @@ use crate::strategy::basis_core::{
     ResidualRecoveryPolicy, quantize_shared_step_qty, quantize_step_qty, session_regime_at,
 };
 use crate::strategy::kalman_basis::{KalmanBasisConfig, KalmanBasisSnapshot, SessionRegime};
-use crate::strategy::oneleg::{
-    BasisVenue, LegOrderPlan, OneLegRecoveryDecision, OneLegRecoveryInput, evaluate_oneleg_recovery,
-};
+use crate::strategy::oneleg::{BasisVenue, LegOrderPlan};
 use crate::strategy::tail_risk::{
     AdlDeltaAction, AdlDeltaBreakerConfig, AdlRiskLevel, StablecoinPegSample, TailRiskAction,
     TailRiskAssessment, TailRiskConfig, VenueMarginSnapshot, evaluate_tail_risk,
@@ -62,6 +60,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 mod fills;
+mod sequential;
+pub(crate) use sequential::plan_sequential_leg2_at_touch;
 
 fn default_entry_bp() -> f64 {
     10.0
@@ -1220,7 +1220,7 @@ pub fn quantize_arcus_limit_price(
     Ok((ticks * tick).normalize())
 }
 
-fn to_normalized_pair(
+pub(crate) fn to_normalized_pair(
     arc: &ArcusBookSnapshot,
     xyz: &ValidatedBook,
     xyz_rx_ms: u64,
@@ -2907,49 +2907,15 @@ pub fn plan_sequential_leg2(
             },
         ),
     };
-    let decision = evaluate_oneleg_recovery(
-        &cfg.oneleg_recovery,
-        &OneLegRecoveryInput {
-            first_leg_venue: leg_plan.first_leg,
-            first_leg_is_buy: leg_plan.first_leg_is_buy,
-            first_leg_fill_px: leg1_fill_px,
-            first_leg_current_bid: first_bid,
-            first_leg_current_ask: first_ask,
-            hedge_venue_touch_px: hedge_touch,
-            roundtrip_fee_bps: cfg.total_roundtrip_fee_bps(),
-            elapsed_ms,
-        },
-    );
-    match decision {
-        OneLegRecoveryDecision::PlaceBoundedHedge {
-            hedge_venue,
-            hedge_is_buy,
-            hedge_limit_px,
-            projected_net_bps,
-        } => SequentialLeg2Decision::DispatchBoundedHedge {
-            hedge_venue,
-            hedge_is_buy,
-            qty: leg1_filled_qty,
-            hedge_limit_px,
-            projected_net_bps,
-        },
-        OneLegRecoveryDecision::AbortAndFlattenFirstLeg {
-            first_leg_venue,
-            flatten_is_buy,
-            flatten_limit_px,
-            adverse_move_bps,
-            projected_hedge_net_bps,
-            reason,
-        } => SequentialLeg2Decision::AbortAndFlattenLeg1 {
-            flatten_venue: first_leg_venue,
-            flatten_is_buy,
-            qty: leg1_filled_qty,
-            flatten_limit_px,
-            adverse_move_bps,
-            projected_hedge_net_bps,
-            reason,
-        },
-    }
+    plan_sequential_leg2_at_touch(
+        cfg,
+        leg_plan,
+        leg1_filled_qty,
+        leg1_fill_px,
+        (first_bid, first_ask),
+        Some(hedge_touch),
+        elapsed_ms,
+    )
 }
 
 /// Perold (1988) / Kissell multi-leg Implementation Shortfall (IS) attribution components.

@@ -48,6 +48,7 @@ pub(crate) struct LiveStaticCtx<'a> {
 }
 
 pub(crate) struct LiveMutableState {
+    pub(crate) shm_feed: Option<super::venues::ShmBookFeed>,
     pub(crate) engine: ArcusXyzBasisEngine,
     pub(crate) basis: EquityBasis,
     pub(crate) daily_loss: DailyLossGuard,

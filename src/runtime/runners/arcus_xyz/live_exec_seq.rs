@@ -10,6 +10,9 @@ use super::live_exec_seq_helpers::{
     build_seq_typestate_order, dispatch_seq_leg1, finish_sequential_is, log_seq_abort_flatten,
     resolve_unwind_from_proof, submit_arcus_ioc_followup, submit_hl_ioc_followup,
 };
+use super::live_exec_seq_recovery::{
+    SequentialRecovery, UnsentFollowupExpired, plan_verified_followup,
+};
 use super::live_reconcile::{
     FinalizeIntentParams, LiveMutableState, LiveStaticCtx, finalize_reconciled_intent,
     release_on_verified_terminal, verify_single_leg_terminal,
@@ -19,7 +22,7 @@ use crate::exchanges::arcus::{LimitOrder, Side as ArcusSide, TimeInForce as Arcu
 use crate::exchanges::hyperliquid::{OrderAction, OrderWire, PerpOrder, TimeInForce as HlTif};
 use crate::strategy::arcus_xyz_basis::{
     ArcusLegIntent, ArcusSubmitOutcome, HlLegIntent, HlSubmitOutcome, SequentialLeg2Decision,
-    classify_arcus_submit, classify_hl_submit, plan_sequential_leg2, quantize_hl_base_qty,
+    classify_arcus_submit, classify_hl_submit, quantize_hl_base_qty,
 };
 use aleph_domain::Clock;
 use anyhow::{Context, Result, ensure};
@@ -89,7 +92,7 @@ pub(crate) async fn execute_sequential_arcus_first(
         sent_at_us: sent_at_ms.saturating_mul(1_000),
         prev_inv_arc: state.engine.inv_arc(),
     };
-    let (dispatched, arc_res, exec_started_ns, leg1_ms) = match dispatch_seq_leg1(
+    let (dispatched, arc_res, exec_started_ns) = match dispatch_seq_leg1(
         ctx,
         state,
         v,
@@ -110,8 +113,7 @@ pub(crate) async fn execute_sequential_arcus_first(
             dispatched,
             res,
             exec_started_ns,
-            leg1_ms,
-        } => (dispatched, res, exec_started_ns, leg1_ms),
+        } => (dispatched, res, exec_started_ns),
     };
     let arc_submit = classify_arcus_submit(&arc_res, &m.arc_cid);
     let arc_rate_limited = is_arcus_rate_limit(&arc_res, &arc_submit);
@@ -145,91 +147,105 @@ pub(crate) async fn execute_sequential_arcus_first(
     let arc_proof = arc_proof_opt.context("missing Leg 1 Arcus terminal proof")?;
     let l1_filled = arc_proof.filled_qty;
     let l1_fill_px = arc_proof.avg_price.unwrap_or(m.arc_px);
-    let seq_decision = plan_sequential_leg2(
-        ctx.cfg,
-        &m.leg_plan,
-        l1_filled,
-        l1_fill_px,
-        &v.arc,
-        &v.hl,
-        leg1_ms as i64,
-    );
     let mut hl_halted = false;
     let mut hl_leg2_ctx: Option<(HlLegIntent, HlSubmitOutcome)> = None;
     let mut arc_final_ctx: Option<(ArcusLegIntent, ArcusSubmitOutcome)> = None;
     let mut unwind_fallback_px: Option<Decimal> = None;
-    match seq_decision {
-        SequentialLeg2Decision::SkipHedgeZeroFirstFill => {}
-        SequentialLeg2Decision::DispatchBoundedHedge {
-            hedge_is_buy,
-            qty: target_l2,
-            hedge_limit_px,
-            ..
-        } => {
-            let q2 = quantize_hl_base_qty(target_l2, ctx.handles.hl_market.asset.sz_decimals)?;
-            if q2 > Decimal::ZERO {
-                let (hl_intent, hl_submit, halted, _) = submit_hl_ioc_followup(
+    let mut recovery = SequentialRecovery::new(exec_started_ns);
+    loop {
+        match plan_verified_followup(
+            ctx,
+            state.shm_feed.as_mut(),
+            v,
+            &m.leg_plan,
+            l1_filled,
+            l1_fill_px,
+            &mut recovery,
+        )
+        .await?
+        {
+            SequentialLeg2Decision::SkipHedgeZeroFirstFill => {}
+            SequentialLeg2Decision::DispatchBoundedHedge {
+                hedge_is_buy,
+                qty: target_l2,
+                hedge_limit_px,
+                ..
+            } => {
+                let q2 = quantize_hl_base_qty(target_l2, ctx.handles.hl_market.asset.sz_decimals)?;
+                if q2 > Decimal::ZERO {
+                    let (hl_intent, hl_submit, halted, _) = match submit_hl_ioc_followup(
+                        ctx,
+                        state,
+                        SeqFollowupSpec {
+                            is_buy: hedge_is_buy,
+                            qty: q2,
+                            raw_px: hedge_limit_px,
+                            reduce_only: m.reduce_only,
+                            prev_inv: state.engine.inv_xyz(),
+                            client_id: m.hl_cloid.clone(),
+                            budget_source: "sequential_leg2_hedge",
+                            submit_before_ns: recovery.submit_before_ns,
+                        },
+                    )
+                    .await
+                    {
+                        Err(e) if e.is::<UnsentFollowupExpired>() => {
+                            recovery.allow_hedge = false;
+                            continue;
+                        }
+                        result => result?,
+                    };
+                    hl_halted = halted;
+                    hl_leg2_ctx = Some((hl_intent, hl_submit));
+                }
+            }
+            SequentialLeg2Decision::AbortAndFlattenLeg1 {
+                flatten_is_buy,
+                qty: flat_qty,
+                flatten_limit_px,
+                reason,
+                ..
+            } => {
+                state.engine.record_hedge_miss(sent_at_ms as i64);
+                let flat_cid = ctx
+                    .journal
+                    .next_arcus_client_order_id()
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|_| format!("axf{}", uuid::Uuid::new_v4().simple()));
+                let after_l1_inv_arc = apply_signed_delta(
+                    arc_intent.prev_inv_arc,
+                    matches!(arc_intent.side, ArcusSide::Buy),
+                    l1_filled,
+                );
+                let (flat_intent, flat_submit, halted, flat_px) = submit_arcus_ioc_followup(
                     ctx,
                     state,
                     SeqFollowupSpec {
-                        is_buy: hedge_is_buy,
-                        qty: q2,
-                        raw_px: hedge_limit_px,
-                        reduce_only: m.reduce_only,
-                        prev_inv: state.engine.inv_xyz(),
-                        client_id: m.hl_cloid.clone(),
-                        budget_source: "sequential_leg2_hedge",
+                        is_buy: flatten_is_buy,
+                        qty: flat_qty,
+                        raw_px: flatten_limit_px,
+                        reduce_only: true,
+                        prev_inv: after_l1_inv_arc,
+                        client_id: flat_cid,
+                        budget_source: "sequential_leg1_abort_flatten",
+                        submit_before_ns: recovery.submit_before_ns,
                     },
                 )
                 .await?;
-                hl_halted = halted;
-                hl_leg2_ctx = Some((hl_intent, hl_submit));
+                arc_halted |= halted;
+                log_seq_abort_flatten(&m.intent_id, &reason, flat_qty, &flat_submit);
+                if l1_filled > Decimal::ZERO {
+                    state.basis.arc.record_verified_fill(
+                        arc_intent.side,
+                        &arc_proof,
+                        &ctx.handles.arc_market.quote_asset,
+                    )?;
+                }
+                arc_final_ctx = Some((flat_intent, flat_submit));
+                unwind_fallback_px = Some(flat_px);
             }
         }
-        SequentialLeg2Decision::AbortAndFlattenLeg1 {
-            flatten_is_buy,
-            qty: flat_qty,
-            flatten_limit_px,
-            reason,
-            ..
-        } => {
-            state.engine.record_hedge_miss(sent_at_ms as i64);
-            let flat_cid = ctx
-                .journal
-                .next_arcus_client_order_id()
-                .map(|id| id.to_string())
-                .unwrap_or_else(|_| format!("axf{}", uuid::Uuid::new_v4().simple()));
-            let after_l1_inv_arc = apply_signed_delta(
-                arc_intent.prev_inv_arc,
-                matches!(arc_intent.side, ArcusSide::Buy),
-                l1_filled,
-            );
-            let (flat_intent, flat_submit, halted, flat_px) = submit_arcus_ioc_followup(
-                ctx,
-                state,
-                SeqFollowupSpec {
-                    is_buy: flatten_is_buy,
-                    qty: flat_qty,
-                    raw_px: flatten_limit_px,
-                    reduce_only: true,
-                    prev_inv: after_l1_inv_arc,
-                    client_id: flat_cid,
-                    budget_source: "sequential_leg1_abort_flatten",
-                },
-            )
-            .await?;
-            arc_halted |= halted;
-            log_seq_abort_flatten(&m.intent_id, &reason, flat_qty, &flat_submit);
-            if l1_filled > Decimal::ZERO {
-                state.basis.arc.record_verified_fill(
-                    arc_intent.side,
-                    &arc_proof,
-                    &ctx.handles.arc_market.quote_asset,
-                )?;
-            }
-            arc_final_ctx = Some((flat_intent, flat_submit));
-            unwind_fallback_px = Some(flat_px);
-        }
+        break;
     }
     let exec_ms = ctx
         .clock
@@ -324,7 +340,7 @@ pub(crate) async fn execute_sequential_hl_first(
         sent_at_ms,
         prev_inv_xyz: state.engine.inv_xyz(),
     };
-    let (dispatched, hl_res, exec_started_ns, leg1_ms) = match dispatch_seq_leg1(
+    let (dispatched, hl_res, exec_started_ns) = match dispatch_seq_leg1(
         ctx,
         state,
         v,
@@ -352,8 +368,7 @@ pub(crate) async fn execute_sequential_hl_first(
             dispatched,
             res,
             exec_started_ns,
-            leg1_ms,
-        } => (dispatched, res, exec_started_ns, leg1_ms),
+        } => (dispatched, res, exec_started_ns),
     };
     let hl_submit = classify_hl_submit(&hl_res, m.q);
     let hl_rl = is_hl_rate_limit(&hl_res, &HlSubmitOutcomeAdapter(&hl_submit));
@@ -391,89 +406,105 @@ pub(crate) async fn execute_sequential_hl_first(
     let mut arc_leg2_ctx: Option<(ArcusLegIntent, ArcusSubmitOutcome)> = None;
     let mut hl_final_ctx: Option<(HlLegIntent, HlSubmitOutcome)> = None;
     let mut unwind_fallback_px: Option<Decimal> = None;
-    match plan_sequential_leg2(
-        ctx.cfg,
-        &m.leg_plan,
-        l1_filled,
-        l1_fill_px,
-        &v.arc,
-        &v.hl,
-        leg1_ms as i64,
-    ) {
-        SequentialLeg2Decision::SkipHedgeZeroFirstFill => {}
-        SequentialLeg2Decision::DispatchBoundedHedge {
-            hedge_is_buy,
-            qty: target_l2,
-            hedge_limit_px,
-            ..
-        } => {
-            let (arc_intent, arc_submit, halted, _) = submit_arcus_ioc_followup(
-                ctx,
-                state,
-                SeqFollowupSpec {
-                    is_buy: hedge_is_buy,
-                    qty: target_l2,
-                    raw_px: hedge_limit_px,
-                    reduce_only: m.reduce_only,
-                    prev_inv: state.engine.inv_arc(),
-                    client_id: m.arc_cid.clone(),
-                    budget_source: "sequential_leg2_hedge",
-                },
-            )
-            .await?;
-            arc_halted = halted;
-            arc_leg2_ctx = Some((arc_intent, arc_submit));
-        }
-        SequentialLeg2Decision::AbortAndFlattenLeg1 {
-            flatten_is_buy,
-            qty: flat_qty,
-            flatten_limit_px,
-            reason,
-            ..
-        } => {
-            state.engine.record_hedge_miss(sent_at_ms as i64);
-            let flat_qty = quantize_hl_base_qty(flat_qty, ctx.handles.hl_market.asset.sz_decimals)?;
-            if flat_qty > Decimal::ZERO {
-                let flat_cloid = format!("0x{}", uuid::Uuid::new_v4().simple());
-                let after_l1_inv_xyz =
-                    apply_signed_delta(hl_intent.prev_inv_xyz, hl_intent.is_buy, l1_filled);
-                let (flat_intent, flat_submit, halted, flat_px) = submit_hl_ioc_followup(
+    let mut recovery = SequentialRecovery::new(exec_started_ns);
+    loop {
+        match plan_verified_followup(
+            ctx,
+            state.shm_feed.as_mut(),
+            v,
+            &m.leg_plan,
+            l1_filled,
+            l1_fill_px,
+            &mut recovery,
+        )
+        .await?
+        {
+            SequentialLeg2Decision::SkipHedgeZeroFirstFill => {}
+            SequentialLeg2Decision::DispatchBoundedHedge {
+                hedge_is_buy,
+                qty: target_l2,
+                hedge_limit_px,
+                ..
+            } => {
+                let (arc_intent, arc_submit, halted, _) = match submit_arcus_ioc_followup(
                     ctx,
                     state,
                     SeqFollowupSpec {
-                        is_buy: flatten_is_buy,
-                        qty: flat_qty,
-                        raw_px: flatten_limit_px,
-                        reduce_only: true,
-                        prev_inv: after_l1_inv_xyz,
-                        client_id: flat_cloid,
-                        budget_source: "sequential_leg1_abort_flatten",
+                        is_buy: hedge_is_buy,
+                        qty: target_l2,
+                        raw_px: hedge_limit_px,
+                        reduce_only: m.reduce_only,
+                        prev_inv: state.engine.inv_arc(),
+                        client_id: m.arc_cid.clone(),
+                        budget_source: "sequential_leg2_hedge",
+                        submit_before_ns: recovery.submit_before_ns,
                     },
                 )
-                .await?;
-                hl_halted |= halted;
-                log_seq_abort_flatten(&m.intent_id, &reason, flat_qty, &flat_submit);
-                if let Some(sink) = ctx.telemetry
-                    && l1_filled > Decimal::ZERO
-                    && let Some(rec) = build_xyz_hedge_fill_record(
-                        hl_intent.cloid.clone(),
-                        if hl_intent.is_buy {
-                            l1_filled
-                        } else {
-                            -l1_filled
-                        },
-                        hl_proof.avg_price,
-                        hl_intent.limit_price,
-                        after_l1_inv_xyz,
-                        m.hl_fee_rate,
-                    )
+                .await
                 {
-                    sink.hedge_fill(rec);
+                    Err(e) if e.is::<UnsentFollowupExpired>() => {
+                        recovery.allow_hedge = false;
+                        continue;
+                    }
+                    result => result?,
+                };
+                arc_halted = halted;
+                arc_leg2_ctx = Some((arc_intent, arc_submit));
+            }
+            SequentialLeg2Decision::AbortAndFlattenLeg1 {
+                flatten_is_buy,
+                qty: flat_qty,
+                flatten_limit_px,
+                reason,
+                ..
+            } => {
+                state.engine.record_hedge_miss(sent_at_ms as i64);
+                let flat_qty =
+                    quantize_hl_base_qty(flat_qty, ctx.handles.hl_market.asset.sz_decimals)?;
+                if flat_qty > Decimal::ZERO {
+                    let flat_cloid = format!("0x{}", uuid::Uuid::new_v4().simple());
+                    let after_l1_inv_xyz =
+                        apply_signed_delta(hl_intent.prev_inv_xyz, hl_intent.is_buy, l1_filled);
+                    let (flat_intent, flat_submit, halted, flat_px) = submit_hl_ioc_followup(
+                        ctx,
+                        state,
+                        SeqFollowupSpec {
+                            is_buy: flatten_is_buy,
+                            qty: flat_qty,
+                            raw_px: flatten_limit_px,
+                            reduce_only: true,
+                            prev_inv: after_l1_inv_xyz,
+                            client_id: flat_cloid,
+                            budget_source: "sequential_leg1_abort_flatten",
+                            submit_before_ns: recovery.submit_before_ns,
+                        },
+                    )
+                    .await?;
+                    hl_halted |= halted;
+                    log_seq_abort_flatten(&m.intent_id, &reason, flat_qty, &flat_submit);
+                    if let Some(sink) = ctx.telemetry
+                        && l1_filled > Decimal::ZERO
+                        && let Some(rec) = build_xyz_hedge_fill_record(
+                            hl_intent.cloid.clone(),
+                            if hl_intent.is_buy {
+                                l1_filled
+                            } else {
+                                -l1_filled
+                            },
+                            hl_proof.avg_price,
+                            hl_intent.limit_price,
+                            after_l1_inv_xyz,
+                            m.hl_fee_rate,
+                        )
+                    {
+                        sink.hedge_fill(rec);
+                    }
+                    hl_final_ctx = Some((flat_intent, flat_submit));
+                    unwind_fallback_px = Some(flat_px);
                 }
-                hl_final_ctx = Some((flat_intent, flat_submit));
-                unwind_fallback_px = Some(flat_px);
             }
         }
+        break;
     }
     let exec_ms = ctx
         .clock

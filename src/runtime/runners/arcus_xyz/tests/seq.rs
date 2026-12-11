@@ -25,7 +25,7 @@ use crate::runtime::runners::arcus_xyz::risk::{
 use crate::runtime::runners::arcus_xyz::venues::{Valuation, VenueSnapshot};
 use crate::strategy::arcus_xyz_basis::{
     ArcusXyzBasisConfig, ArcusXyzBasisEngine, BasisExecutionMode, BasisJournal, BasisJournalEvent,
-    VenueOrderConstraints,
+    SequentialLeg2Decision, VenueOrderConstraints, plan_sequential_leg2,
 };
 use crate::strategy::oneleg::{BasisVenue, LegOrderPlan};
 use crate::transport::http_rest::RestOutcome;
@@ -109,6 +109,11 @@ pub(in crate::runtime::runners::arcus_xyz) async fn spawn_mock_json(
             }
             let path = req_line.split_whitespace().nth(1).unwrap_or("/");
             let (status, reason, body) = h(path, &String::from_utf8_lossy(&body_buf));
+            if status == 0 {
+                // Hold only this synthetic public response past the caller's deadline.
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                continue;
+            }
             let resp = format!(
                 "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -128,6 +133,14 @@ struct MockVenueState {
     hl_placed: Vec<(bool, bool, Decimal)>,
     arc_orders: Vec<Value>,
     arc_fills: Vec<Value>,
+    delay_first_fill_page: bool,
+    stale_public_book: bool,
+    stall_arc_book: bool,
+    arc_book_reads: u32,
+    hl_book_reads: u32,
+    reads_at_unwind: Option<(u32, u32)>,
+    stale_public_hedge: bool,
+    hl_order_arrived: Option<Arc<tokio::sync::Notify>>,
     hl_orders: HashMap<String, Value>,
 }
 
@@ -279,6 +292,7 @@ pub(in crate::runtime::runners::arcus_xyz) fn setup_test_env(
     let halt_gate = PersistentHaltGate::open(cfg.halt_state_path.clone()).unwrap();
     let mtm_store = MtmStopStore::open(&cfg);
     let state = LiveMutableState {
+        shm_feed: None,
         engine,
         basis,
         daily_loss,
@@ -390,6 +404,7 @@ async fn spawn_test_servers(
                 let idx = seq_arc.fetch_add(1, Ordering::Relaxed);
                 let oid = format!("arc-ord-{idx}");
                 let mut g = m_arc.lock().unwrap();
+                if ro { g.reads_at_unwind = Some((g.arc_book_reads, g.hl_book_reads)); }
                 g.arc_placed.push((is_buy, ro, qty));
                 g.arc_pos = if is_buy { g.arc_pos + qty } else { g.arc_pos - qty };
                 g.arc_orders.push(json!({
@@ -417,7 +432,12 @@ async fn spawn_test_servers(
             }
             "/v1/openOrders" => (200, "OK", json!({"orders": []}).to_string()),
             "/v1/orders" => (200, "OK", json!({"orders": m_arc.lock().unwrap().arc_orders}).to_string()),
-            "/v1/fills" => (200, "OK", json!({"fills": m_arc.lock().unwrap().arc_fills}).to_string()),
+            "/v1/fills" => {
+                let mut venue = m_arc.lock().unwrap();
+                let rows = if std::mem::take(&mut venue.delay_first_fill_page) { Vec::new() } else { venue.arc_fills.clone() };
+                (200, "OK", json!({"fills":rows}).to_string())
+            }
+
             "/v1/account" => (200, "OK", json!({
                 "accountIndex": 0, "address": ACCOUNT_ADDR,
                 "netQuoteBalance": "1000", "equity": "1000", "freeCollateral": "1000", "sequenceNumber": 1
@@ -434,11 +454,15 @@ async fn spawn_test_servers(
                 }
                 (200, "OK", json!({"positions": positions}).to_string())
             }
-            p if p.starts_with("/v1/bbo/") => (200, "OK", json!({
+            p if p.starts_with("/v1/bbo/") => {
+                let mut g = m_arc.lock().unwrap();
+                g.arc_book_reads += 1;
+                if g.stall_arc_book { return (0,"",String::new()); }
+                (200, "OK", json!({
                 "bestBid": {"price": arc_bid.to_string(), "size": "5"},
                 "bestAsk": {"price": arc_ask.to_string(), "size": "5"},
-                "lastSequenceId": 1, "globalSequenceId": 1, "timestamp": now_us,
-            }).to_string()),
+                "lastSequenceId": 1, "globalSequenceId": 1, "timestamp": if g.stale_public_book { 0 } else { now_us },
+            }).to_string())},
             other => panic!("unexpected Arcus endpoint: {other}"),
         }
     });
@@ -462,13 +486,16 @@ async fn spawn_test_servers(
                         {"universe": [{"name": hl_coin, "szDecimals": 2, "maxLeverage": 10, "growthMode": "enabled", "deployerFeeScale": "1.0"}], "collateralToken": 0},
                         [{"funding": "0", "markPx": hl_bid.to_string(), "oraclePx": hl_bid.to_string(), "openInterest": "1000"}]
                     ]).to_string()),
-                    "l2Book" => (200, "OK", json!({
-                        "coin": hl_coin, "time": now_ms,
+                    "l2Book" => {
+                        let mut g = m_hl.lock().unwrap();
+                        g.hl_book_reads += 1;
+                        (200, "OK", json!({
+                        "coin": hl_coin, "time": if g.stale_public_hedge { 0 } else { now_ms },
                         "levels": [
                             [{"px": hl_bid.to_string(), "sz": "5", "n": 1}],
                             [{"px": hl_ask.to_string(), "sz": "5", "n": 1}],
                         ]
-                    }).to_string()),
+                    }).to_string())},
                     "openOrders" => (200, "OK", "[]".to_owned()),
                     "orderStatus" => {
                         let cloid = v["oid"].as_str().unwrap_or("");
@@ -492,6 +519,9 @@ async fn spawn_test_servers(
                 let oid = 9000 + seq_hl.fetch_add(1, Ordering::Relaxed);
                 let mut g = m_hl.lock().unwrap();
                 g.hl_placed.push((is_buy, ro, qty));
+                if let Some(arrived) = &g.hl_order_arrived {
+                    arrived.notify_one();
+                }
                 g.hl_pos = if is_buy {
                     g.hl_pos + qty
                 } else {
@@ -524,178 +554,4 @@ async fn spawn_test_servers(
     (au, at, hu, ht)
 }
 
-#[tokio::test]
-async fn w6_7_sequential_hl_first_aborts_and_flattens_leg1_and_reconciles() {
-    let mock = Arc::new(Mutex::new(MockVenueState::default()));
-    let cfg_ref = example_cfg();
-    let (arc_url, arc_srv, hl_url, hl_srv) = spawn_test_servers(
-        &cfg_ref,
-        Arc::clone(&mock),
-        d("104.9"),
-        d("105.0"),
-        d("100.0"),
-        d("100.1"),
-    )
-    .await;
-    let root = std::env::temp_dir().join(format!("seq_w6_7_{}", uuid::Uuid::new_v4()));
-    let (cfg, handles, journal, gateway, mut state, v) = setup_test_env(
-        arc_url,
-        hl_url,
-        &root,
-        d("104.9"),
-        d("105.0"),
-        d("100.0"),
-        d("100.1"),
-    );
-    let clock = SystemClock;
-    let ctx = LiveStaticCtx {
-        pegs: tokio::sync::watch::channel(Default::default()).1,
-        handles: &handles,
-        cfg: &cfg,
-        journal: &journal,
-        exposure_ledger: default_live_exposure_ledger(),
-        telemetry: None,
-        session_start_equity: 1000.0,
-        gateway: &gateway,
-        clock: &clock,
-    };
-    let meta = PairOrderMeta {
-        direction_arcus_buy: true,
-        reduce_only: false,
-        q: d("0.5"),
-        arc_cid: journal.next_arcus_client_order_id().unwrap().to_string(),
-        hl_cloid: format!("0x{}", uuid::Uuid::new_v4().simple()),
-        intent_id: "w6-7-hl-first-abort".into(),
-        kind: "enter_pair",
-        arc_px: d("105.0"),
-        arc_side: ArcusSide::Buy,
-        arc_touch: d("105.0"),
-        hl_touch: d("100.0"),
-        xyz_limit_px: d("99.9"),
-        leg_plan: LegOrderPlan {
-            first_leg: BasisVenue::Hyperliquid,
-            hedge_leg: BasisVenue::Arcus,
-            first_leg_is_buy: false,
-            hedge_leg_is_buy: true,
-            hedge_fee_bps: 4.5,
-            avoided_arcus_taker_on_hedge: false,
-            rationale: "test_hl_first".into(),
-        },
-        arcus_fee_rate: 0.000225,
-        hl_fee_rate: 0.00045,
-        eval_now_ms: v.sampled_ms,
-        lease_ok: true,
-    };
-    let latch = crate::runtime::app_harness::ShutdownLatch::new();
-    let sig = Arc::new(Mutex::new("SIGINT"));
-    let probe = ShutdownSignalProbe {
-        latch: &latch,
-        signal_name: &sig,
-    };
-
-    let step = execute_sequential_hl_first(&ctx, &mut state, &v, &meta, &probe)
-        .await
-        .expect("w6-7 hl_first abort-and-flatten must converge");
-    assert!(matches!(step, DispatchLoopStep::Continue));
-    assert_eq!(state.engine.inv_xyz(), Decimal::ZERO);
-    assert_eq!(state.engine.inv_arc(), Decimal::ZERO);
-    assert_eq!(state.basis.arc.position(), Decimal::ZERO);
-    let g = mock.lock().unwrap();
-    assert_eq!(g.arc_placed.len(), 0, "Leg 2 Arcus hedge must be aborted");
-    assert_eq!(
-        g.hl_placed,
-        vec![(false, false, d("0.5")), (true, true, d("0.5"))],
-        "Leg 1 HL sell + reduce-only HL buy flatten must execute"
-    );
-    arc_srv.abort();
-    hl_srv.abort();
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[tokio::test]
-async fn w6_6_sequential_arcus_first_abort_flatten_reconciles_without_pos_delta_deadlock() {
-    let mock = Arc::new(Mutex::new(MockVenueState::default()));
-    let cfg_ref = example_cfg();
-    let (arc_url, arc_srv, hl_url, hl_srv) = spawn_test_servers(
-        &cfg_ref,
-        Arc::clone(&mock),
-        d("100.0"),
-        d("100.1"),
-        d("95.0"),
-        d("95.1"),
-    )
-    .await;
-    let root = std::env::temp_dir().join(format!("seq_w6_6_{}", uuid::Uuid::new_v4()));
-    let (cfg, handles, journal, gateway, mut state, v) = setup_test_env(
-        arc_url,
-        hl_url,
-        &root,
-        d("100.0"),
-        d("100.1"),
-        d("95.0"),
-        d("95.1"),
-    );
-    let clock = SystemClock;
-    let ctx = LiveStaticCtx {
-        pegs: tokio::sync::watch::channel(Default::default()).1,
-        handles: &handles,
-        cfg: &cfg,
-        journal: &journal,
-        exposure_ledger: default_live_exposure_ledger(),
-        telemetry: None,
-        session_start_equity: 1000.0,
-        gateway: &gateway,
-        clock: &clock,
-    };
-    let meta = PairOrderMeta {
-        direction_arcus_buy: true,
-        reduce_only: false,
-        q: d("0.5"),
-        arc_cid: journal.next_arcus_client_order_id().unwrap().to_string(),
-        hl_cloid: format!("0x{}", uuid::Uuid::new_v4().simple()),
-        intent_id: "w6-6-arcus-first-abort".into(),
-        kind: "enter_pair",
-        arc_px: d("100.2"),
-        arc_side: ArcusSide::Buy,
-        arc_touch: d("100.1"),
-        hl_touch: d("95.0"),
-        xyz_limit_px: d("94.9"),
-        leg_plan: LegOrderPlan {
-            first_leg: BasisVenue::Arcus,
-            hedge_leg: BasisVenue::Hyperliquid,
-            first_leg_is_buy: true,
-            hedge_leg_is_buy: false,
-            hedge_fee_bps: 4.5,
-            avoided_arcus_taker_on_hedge: true,
-            rationale: "test_arcus_first".into(),
-        },
-        arcus_fee_rate: 0.000225,
-        hl_fee_rate: 0.00045,
-        eval_now_ms: v.sampled_ms,
-        lease_ok: true,
-    };
-    let latch = crate::runtime::app_harness::ShutdownLatch::new();
-    let sig = Arc::new(Mutex::new("SIGINT"));
-    let probe = ShutdownSignalProbe {
-        latch: &latch,
-        signal_name: &sig,
-    };
-
-    let step = execute_sequential_arcus_first(&ctx, &mut state, &v, &meta, &probe)
-        .await
-        .expect("w6-6 arcus_first abort-and-flatten must converge cleanly");
-    assert!(matches!(step, DispatchLoopStep::Continue));
-    assert_eq!(state.engine.inv_arc(), Decimal::ZERO);
-    assert_eq!(state.basis.arc.position(), Decimal::ZERO);
-    assert_eq!(state.engine.inv_xyz(), Decimal::ZERO);
-    let g = mock.lock().unwrap();
-    assert_eq!(g.hl_placed.len(), 0, "Leg 2 HL hedge must be aborted");
-    assert_eq!(
-        g.arc_placed,
-        vec![(true, false, d("0.5")), (false, true, d("0.5"))],
-        "Leg 1 Arcus buy + reduce-only Arcus sell flatten must execute"
-    );
-    arc_srv.abort();
-    hl_srv.abort();
-    let _ = fs::remove_dir_all(&root);
-}
+mod recovery;

@@ -490,28 +490,40 @@ pub(crate) fn classify_poll_error(err: &anyhow::Error) -> &'static str {
     "poll_failed"
 }
 
+pub(crate) async fn fetch_arcus_book<C: Clock>(
+    handles: &LiveHandles,
+    cfg: &ArcusXyzBasisConfig,
+    clock: &C,
+) -> Result<ArcusBookSnapshot> {
+    let bbo = handles
+        .arc_info
+        .bbo(&cfg.arcus_symbol)
+        .await
+        .map_err(|e| tag_venue_err(BudgetVenue::Arcus, e))?;
+    to_arcus_snapshot(&bbo, clock.now_unix_ms())
+}
+
+pub(crate) async fn fetch_hl_book<C: Clock>(
+    handles: &LiveHandles,
+    cfg: &ArcusXyzBasisConfig,
+    clock: &C,
+) -> Result<(hyperliquid::ValidatedBook, u64)> {
+    let book = handles
+        .hl_info
+        .l2_book(&cfg.hl_coin)
+        .await
+        .map_err(|e| tag_venue_err(BudgetVenue::Hl, e))?;
+    Ok((book, clock.now_unix_ms()))
+}
+
 pub(crate) async fn fetch_rest_books<C: Clock>(
     handles: &LiveHandles,
     cfg: &ArcusXyzBasisConfig,
     clock: &C,
 ) -> Result<(ArcusBookSnapshot, hyperliquid::ValidatedBook, u64)> {
     let (arc_res, hl_res) = tokio::join!(
-        async {
-            let bbo = handles
-                .arc_info
-                .bbo(&cfg.arcus_symbol)
-                .await
-                .map_err(|e| tag_venue_err(BudgetVenue::Arcus, e))?;
-            to_arcus_snapshot(&bbo, clock.now_unix_ms())
-        },
-        async {
-            let book = handles
-                .hl_info
-                .l2_book(&cfg.hl_coin)
-                .await
-                .map_err(|e| tag_venue_err(BudgetVenue::Hl, e))?;
-            Ok::<_, anyhow::Error>((book, clock.now_unix_ms()))
-        },
+        fetch_arcus_book(handles, cfg, clock),
+        fetch_hl_book(handles, cfg, clock)
     );
     let arc = arc_res?;
     let (hl, hl_rx) = hl_res?;
