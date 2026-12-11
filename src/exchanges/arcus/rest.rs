@@ -690,6 +690,35 @@ impl ArcusInfo {
             .await
     }
 
+    /// All current orders on a market, for callers that must prove an order is absent.
+    pub(crate) async fn complete_market_open_orders(
+        &self,
+        account: &Account,
+        market_id: u16,
+        limit: u16,
+    ) -> Result<Vec<Order>> {
+        ensure!(
+            (1..=1000).contains(&limit),
+            "Arcus open-order limit outside venue range"
+        );
+        let window = HistoryWindow {
+            limit: Some(limit),
+            ..HistoryWindow::default()
+        };
+        let orders = self
+            .open_orders_scoped(account, &window, Some(market_id))
+            .await?;
+        ensure!(
+            orders.iter().all(|o| o.market_id == market_id),
+            "Arcus open orders response contains a foreign market"
+        );
+        ensure!(
+            orders.len() < usize::from(limit),
+            "Arcus open orders page reached its limit; order absence is unverified"
+        );
+        Ok(orders)
+    }
+
     /// `GET /v1/orders` (newest-first by `updatedAt`, inclusive `from`/`to` on `updatedAt`)
     /// restricted by the documented `market` and `status` filters.
     pub async fn order_history_scoped(
@@ -838,6 +867,7 @@ impl ArcusInfo {
 mod tests {
     mod cancel_all_tests;
     mod cancel_lease_tests;
+    mod open_orders_tests;
     mod place_receipt_tests;
     mod rate_limit_tests;
     mod scheduled_cancel_tests;

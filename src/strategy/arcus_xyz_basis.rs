@@ -56,11 +56,12 @@ use parking_lot::Mutex;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+
+mod fills;
 
 fn default_entry_bp() -> f64 {
     10.0
@@ -953,6 +954,7 @@ impl VenueOrderConstraints {
     }
 
     pub fn from_markets(arc: &ArcusMarket, hl: &HlPerpAsset) -> Result<Self> {
+        ArcusLegPnlTracker::require_usd_quote(&arc.quote_asset)?;
         ensure!(
             arc.step_size > Decimal::ZERO
                 && arc.min_order_size >= Decimal::ZERO
@@ -990,7 +992,9 @@ pub struct ArcusLegPnlTracker {
     #[serde(with = "rust_decimal::serde::str")]
     avg_cost: Decimal,
     realized_pnl_usd: f64,
-    estimated_fees_usd: f64,
+    // The wire name is shared with earlier binaries that accrued model fees.
+    #[serde(rename = "estimated_fees_usd")]
+    fees_usd: f64,
     resynced: bool,
 }
 
@@ -1007,7 +1011,7 @@ impl ArcusLegPnlTracker {
             position: initial_pos,
             avg_cost,
             realized_pnl_usd: 0.0,
-            estimated_fees_usd: 0.0,
+            fees_usd: 0.0,
             resynced: false,
         }
     }
@@ -1025,7 +1029,7 @@ impl ArcusLegPnlTracker {
     }
 
     pub fn estimated_fees_usd(&self) -> f64 {
-        self.estimated_fees_usd
+        self.fees_usd
     }
 
     pub fn resynced(&self) -> bool {
@@ -1042,6 +1046,42 @@ impl ArcusLegPnlTracker {
         }
     }
 
+    pub(crate) fn require_usd_quote(quote_asset: &str) -> Result<()> {
+        ensure!(
+            quote_asset.eq_ignore_ascii_case("USD"),
+            "Arcus XYZ equity requires USD quote currency"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn record_verified_fill(
+        &mut self,
+        side: ArcusSide,
+        proof: &VerifiedLegTerminal,
+        quote_asset: &str,
+    ) -> Result<()> {
+        Self::require_usd_quote(quote_asset)?;
+        let fee = proof
+            .arcus_fee_quote
+            .context("missing verified Arcus fee")?;
+        if proof.filled_qty.is_zero() {
+            ensure!(fee.is_zero(), "Arcus fee without a fill");
+            return Ok(());
+        }
+        let price = proof
+            .avg_price
+            .filter(|p| *p > Decimal::ZERO)
+            .context("missing verified Arcus fill price")?;
+        let new_fees = self.fees_usd
+            + fee
+                .to_f64()
+                .context("Arcus fee outside USD valuation range")?;
+        ensure!(new_fees.is_finite(), "Arcus cumulative fee overflow");
+        self.apply_fill_position(matches!(side, ArcusSide::Buy), proof.filled_qty, price);
+        self.fees_usd = new_fees;
+        Ok(())
+    }
+
     pub fn record_fill(
         &mut self,
         is_buy: bool,
@@ -1056,8 +1096,12 @@ impl ArcusLegPnlTracker {
             && fee_rate > 0.0
             && let Some(notional) = (filled_qty * avg_price).to_f64()
         {
-            self.estimated_fees_usd += notional * fee_rate;
+            self.fees_usd += notional * fee_rate;
         }
+        self.apply_fill_position(is_buy, filled_qty, avg_price);
+    }
+
+    fn apply_fill_position(&mut self, is_buy: bool, filled_qty: Decimal, avg_price: Decimal) {
         let sign = if is_buy { Decimal::ONE } else { -Decimal::ONE };
         if self.position == Decimal::ZERO || self.position.is_sign_positive() == is_buy {
             let new_abs = self.position.abs() + filled_qty;
@@ -1121,7 +1165,7 @@ impl ArcusLegPnlTracker {
     }
 
     pub fn estimated_total_pnl_usd(&self, current_mid: f64) -> Option<f64> {
-        let base = self.realized_pnl_usd - self.estimated_fees_usd;
+        let base = self.realized_pnl_usd - self.fees_usd;
         if self.position == Decimal::ZERO {
             return Some(base);
         }
@@ -2188,6 +2232,8 @@ pub fn classify_arcus_submit(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedLegTerminal {
+    /// Signed fees on verified Arcus trades in the market quote currency.
+    pub arcus_fee_quote: Option<Decimal>,
     pub status: String,
     pub filled_qty: Decimal,
     pub avg_price: Option<Decimal>,
@@ -2309,6 +2355,7 @@ pub fn verify_hl_leg_terminal(
                 return Ok(None);
             };
             Ok(Some(VerifiedLegTerminal {
+                arcus_fee_quote: None,
                 status: located.status.clone(),
                 filled_qty: confirmed_fill,
                 avg_price,
@@ -2328,6 +2375,7 @@ pub fn verify_hl_leg_terminal(
                     intent.prev_inv_xyz
                 );
                 Ok(Some(VerifiedLegTerminal {
+                    arcus_fee_quote: None,
                     status: "rejected".into(),
                     filled_qty: Decimal::ZERO,
                     avg_price: None,
@@ -2507,6 +2555,7 @@ pub fn verify_arcus_leg_terminal(
                         intent.prev_inv_arc
                     );
                     Ok(Some(VerifiedLegTerminal {
+                        arcus_fee_quote: Some(Decimal::ZERO),
                         status: "rejected".into(),
                         filled_qty: Decimal::ZERO,
                         avg_price: None,
@@ -2589,64 +2638,7 @@ pub fn verify_arcus_leg_terminal(
         ),
     };
 
-    let mut seen_trade_ids: HashMap<&str, (Decimal, Decimal)> = HashMap::new();
-    let mut fills_qty = Decimal::ZERO;
-    let mut fills_notional = Decimal::ZERO;
-    for fill in fills {
-        let matches = fill.order_id == order.order_id
-            || fill.client_id.as_deref() == Some(intent.client_id.as_str());
-        if !matches {
-            continue;
-        }
-        ensure!(
-            !fill.trade_id.trim().is_empty(),
-            "Arcus fill for order {} has empty trade_id",
-            order.order_id
-        );
-        ensure!(
-            fill.market_id == intent.market_id,
-            "Arcus fill {} disagrees with market_id",
-            fill.trade_id
-        );
-        ensure!(
-            fill.order_id == order.order_id && arcus_sides_match(fill.side, intent.side),
-            "Arcus fill {} disagrees with order/side",
-            fill.trade_id
-        );
-        ensure!(
-            fill.client_id
-                .as_deref()
-                .is_none_or(|client_id| client_id == intent.client_id),
-            "Arcus fill client ID differs from the journaled intent"
-        );
-        ensure!(
-            fill.size > Decimal::ZERO && fill.price > Decimal::ZERO,
-            "Arcus fill {} has non-positive size/price",
-            fill.trade_id
-        );
-        let within_limit = match intent.side {
-            ArcusSide::Buy => fill.price <= intent.limit_price,
-            ArcusSide::Sell => fill.price >= intent.limit_price,
-        };
-        ensure!(
-            within_limit,
-            "Arcus fill {} exceeded the journaled IOC limit",
-            fill.trade_id
-        );
-        if let Some(&(prev_size, prev_price)) = seen_trade_ids.get(fill.trade_id.as_str()) {
-            ensure!(
-                prev_size == fill.size && prev_price == fill.price,
-                "Arcus duplicate trade_id {} disagrees on size/price ({prev_size}@{prev_price} vs {}@{})",
-                fill.trade_id,
-                fill.size,
-                fill.price
-            );
-            continue;
-        }
-        seen_trade_ids.insert(fill.trade_id.as_str(), (fill.size, fill.price));
-        fills_qty += fill.size;
-        fills_notional += fill.size * fill.price;
-    }
+    let (fills_qty, fills_notional, fee_quote) = fills::order_fill_totals(intent, order, fills)?;
 
     ensure!(
         fills_qty <= expected_filled,
@@ -2658,19 +2650,25 @@ pub fn verify_arcus_leg_terminal(
     }
 
     let pos_delta = match intent.side {
-        ArcusSide::Buy => inv_arc - intent.prev_inv_arc,
-        ArcusSide::Sell => intent.prev_inv_arc - inv_arc,
-    };
+        ArcusSide::Buy => inv_arc.checked_sub(intent.prev_inv_arc),
+        ArcusSide::Sell => intent.prev_inv_arc.checked_sub(inv_arc),
+    }
+    .context("Arcus inventory delta overflow")?;
     if pos_delta != expected_filled {
         return Ok(None);
     }
 
     let avg_price = if fills_qty > Decimal::ZERO {
-        Some(fills_notional / fills_qty)
+        Some(
+            fills_notional
+                .checked_div(fills_qty)
+                .context("Arcus average fill price overflow")?,
+        )
     } else {
         None
     };
     Ok(Some(VerifiedLegTerminal {
+        arcus_fee_quote: Some(fee_quote),
         status: norm_status,
         filled_qty: expected_filled,
         avg_price,

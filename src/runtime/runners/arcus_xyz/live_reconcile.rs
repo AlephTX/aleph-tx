@@ -9,7 +9,7 @@ use super::venues::{
 use super::{build_xyz_hedge_fill_record, retry_with_backoff, utc_day_from_clock};
 use crate::daily_loss::DailyLossGuard;
 use crate::exchanges::arcus::{
-    self, ArcusTrading, HistoryWindow, LimitOrder, Market as ArcusMarket, Side as ArcusSide,
+    self, ArcusTrading, HistoryWindow, LimitOrder, Market as ArcusMarket,
 };
 use crate::execution::{CancelLeaseSupervisor, PreTradeRiskPipeline};
 use crate::order_budget::MultiBucketOrderBudget;
@@ -208,11 +208,22 @@ pub(crate) async fn verify_intent_round(
             };
             let (direct_ord, arc_open, arc_hist, arc_fills) = tokio::try_join!(
                 query_arcus_order_opt(handles, oid),
-                handles.arc_info.open_orders(&handles.arc_account, &arc_win),
-                handles
-                    .arc_info
-                    .order_history(&handles.arc_account, &arc_win),
-                handles.arc_info.fills(&handles.arc_account, &arc_win),
+                handles.arc_info.complete_market_open_orders(
+                    &handles.arc_account,
+                    arc_intent.market_id,
+                    100
+                ),
+                handles.arc_info.order_history_scoped(
+                    &handles.arc_account,
+                    &arc_win,
+                    Some(arc_intent.market_id),
+                    &[]
+                ),
+                handles.arc_info.fills_scoped(
+                    &handles.arc_account,
+                    &arc_win,
+                    Some(arc_intent.market_id)
+                ),
             )?;
             Some((direct_ord, arc_open, arc_hist, arc_fills))
         }
@@ -391,7 +402,6 @@ pub(crate) async fn finalize_reconciled_intent(
     };
     let is_exit = params.kind == "exit_pair";
     let hl_fee_rate = ctx.cfg.hl_fee_rate(is_exit);
-    let arcus_fee_rate = ctx.cfg.arcus_fee_rate(is_exit);
     if let Some(hl_p) = &hl_proof
         && let Some((hl_intent, _)) = params.hl_ctx
     {
@@ -417,12 +427,11 @@ pub(crate) async fn finalize_reconciled_intent(
         && let Some((arc_i, _)) = params.arc_ctx
         && arc_p.filled_qty > Decimal::ZERO
     {
-        state.basis.arc.record_fill(
-            matches!(arc_i.side, ArcusSide::Buy),
-            arc_p.filled_qty,
-            arc_p.avg_price.unwrap_or(arc_i.limit_price),
-            arcus_fee_rate,
-        );
+        state.basis.arc.record_verified_fill(
+            arc_i.side,
+            arc_p,
+            &ctx.handles.arc_market.quote_asset,
+        )?;
     }
     ensure!(
         state.basis.arc.position() == snap.inv_arc,
@@ -520,11 +529,14 @@ pub(crate) async fn recover_cancel_lease(
         .await
         .map_err(|e| super::venues::tag_venue_err(super::venues::BudgetVenue::Arcus, e))
         .context("cancel all Arcus orders during lease recovery")?;
-    let win = HistoryWindow::default();
     let arc_open = ctx
         .handles
         .arc_info
-        .open_orders(&ctx.handles.arc_account, &win)
+        .complete_market_open_orders(
+            &ctx.handles.arc_account,
+            ctx.handles.arc_market.market_id,
+            100,
+        )
         .await
         .map_err(|e| super::venues::tag_venue_err(super::venues::BudgetVenue::Arcus, e))
         .context("verify Arcus open orders cleared during lease recovery")?;

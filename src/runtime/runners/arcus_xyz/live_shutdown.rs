@@ -1,6 +1,5 @@
 use super::live_reconcile::{LiveMutableState, LiveStaticCtx, MAX_CONSECUTIVE_POLL_ERRORS};
 use super::venues::{ARCUS_DMS_TRACK_ID, classify_poll_error, reconcile_both_venues_with_retry};
-use crate::exchanges::arcus::HistoryWindow;
 use crate::execution::CancelLeaseSupervisor;
 use crate::runtime::app_harness::disarm_arcus_dms_lease;
 use crate::strategy::arcus_xyz_basis::{
@@ -45,12 +44,11 @@ pub(crate) async fn handle_canary_shutdown(
         SHUTDOWN_OPEN_ORDER_POLLS,
         SHUTDOWN_OPEN_ORDER_POLL_STEP,
         |_attempt| async {
-            let win = HistoryWindow::default();
             let (arc_open, hl_open) = tokio::try_join!(
-                ctx.handles.arc_info.open_orders_scoped(
+                ctx.handles.arc_info.complete_market_open_orders(
                     &ctx.handles.arc_account,
-                    &win,
-                    Some(ctx.handles.arc_market.market_id)
+                    ctx.handles.arc_market.market_id,
+                    1000
                 ),
                 ctx.handles
                     .hl_info

@@ -221,12 +221,11 @@ pub(crate) async fn execute_sequential_arcus_first(
             arc_halted |= halted;
             log_seq_abort_flatten(&m.intent_id, &reason, flat_qty, &flat_submit);
             if l1_filled > Decimal::ZERO {
-                state.basis.arc.record_fill(
-                    matches!(arc_intent.side, ArcusSide::Buy),
-                    l1_filled,
-                    l1_fill_px,
-                    ctx.cfg.arcus_fee_rate(m.kind == "exit_pair"),
-                );
+                state.basis.arc.record_verified_fill(
+                    arc_intent.side,
+                    &arc_proof,
+                    &ctx.handles.arc_market.quote_asset,
+                )?;
             }
             arc_final_ctx = Some((flat_intent, flat_submit));
             unwind_fallback_px = Some(flat_px);

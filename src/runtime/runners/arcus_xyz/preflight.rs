@@ -1,8 +1,8 @@
 use super::risk::{account_locks, account_scopes};
 use super::{load_config, parse_networks, read_env, resolve_hl_trading_account};
 use crate::exchanges::arcus::{
-    self, Account as ArcusAccount, ArcusInfo, ArcusSigner, ArcusTrading, HistoryWindow,
-    Market as ArcusMarket, Network as ArcusNetwork,
+    self, Account as ArcusAccount, ArcusInfo, ArcusSigner, ArcusTrading, Market as ArcusMarket,
+    Network as ArcusNetwork,
 };
 use crate::exchanges::hyperliquid::{
     self, HyperliquidInfo, HyperliquidSigner, HyperliquidTrading, Network as HlNetwork, PerpMarket,
@@ -339,6 +339,9 @@ pub async fn load_and_preflight<C: Clock>(
         })
         .with_context(|| format!("unknown Arcus market {}", cfg.arcus_symbol))?;
     validate_arcus_market_preflight(&arc_market, cfg.clip_usd, None, None)?;
+    crate::strategy::arcus_xyz_basis::ArcusLegPnlTracker::require_usd_quote(
+        &arc_market.quote_asset,
+    )?;
     let hl_markets = hl_info
         .perpetual_markets((!cfg.hl_dex.is_empty()).then_some(cfg.hl_dex.as_str()))
         .await?;
@@ -349,9 +352,8 @@ pub async fn load_and_preflight<C: Clock>(
     validate_hl_market_preflight(&hl_market, cfg)?;
     report.push("markets", true, "arcus + hl market metadata verified");
 
-    let window = HistoryWindow::default();
     let (arc_open, hl_open, arc_positions, arc_summary, core_state, dex_state) = tokio::try_join!(
-        arc_info.open_orders_scoped(&arc_account, &window, Some(arc_market.market_id)),
+        arc_info.complete_market_open_orders(&arc_account, arc_market.market_id, 1000),
         hl_info.open_orders_for_dex(&hl_account, &cfg.hl_dex),
         arc_info.positions(&arc_account),
         arc_info.account(&arc_account),
