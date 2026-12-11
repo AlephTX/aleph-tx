@@ -100,6 +100,43 @@ pub(in crate::runtime::runners) fn estimate_leg_fee_usd(
     notional * (bps / 10_000.0)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn settle_oms_order_reconciled(
+    oms: &mut aleph_exec::UnifiedOms,
+    leg: SequentialLeg,
+    client_id: &str,
+    venue_order_id: Option<&str>,
+    is_buy: bool,
+    filled_qty: Decimal,
+    fill_px: Decimal,
+    mono_ns: aleph_domain::MonotonicNs,
+) {
+    let _ = oms.on_gateway_accepted_202(client_id, venue_order_id);
+    let id_ref = aleph_exec::OmsOrderIdRef::ClientId(client_id);
+    if filled_qty > Decimal::ZERO
+        && let Some(market_id) = oms.get_by_client_id(client_id).map(|o| o.market_id)
+    {
+        let _ = oms.on_fill(aleph_exec::OmsFill {
+            trade_id: format!("shutdown-{client_id}"),
+            order_id: venue_order_id.map(str::to_owned),
+            client_id: Some(client_id.to_owned()),
+            venue_id: leg.venue_id(),
+            market_id,
+            side: if is_buy {
+                aleph_exec::OmsSide::Buy
+            } else {
+                aleph_exec::OmsSide::Sell
+            },
+            fill_qty: filled_qty,
+            fill_price: fill_px.max(Decimal::ZERO),
+            fee: Decimal::ZERO,
+            timestamp_ns: mono_ns.0,
+        });
+    }
+    let _ = oms.on_reconciled_absent(id_ref, filled_qty);
+    let _ = oms.confirm_fill_coverage(id_ref, filled_qty);
+}
+
 pub(in crate::runtime::runners) fn flat_tol_for_step(step_size: Decimal) -> Decimal {
     if step_size > Decimal::ZERO {
         (step_size / Decimal::from(2)).min(Decimal::new(1, 4))
@@ -115,6 +152,7 @@ pub(crate) async fn flatten_residual_positions_live(
     l_book: Option<&NormalizedLegBook>,
     now_ms: u64,
     outcome: &mut FlattenOutcome,
+    telemetry: Option<&crate::telemetry_sink::basis::BasisTelemetry>,
 ) {
     let e_tol = flat_tol_for_step(ctx.handles.constraints.entropy_step_size());
     let l_tol = flat_tol_for_step(ctx.handles.constraints.lighter_step_size());
@@ -159,7 +197,7 @@ pub(crate) async fn flatten_residual_positions_live(
                         now_ms: ctx.clock.now_unix_ms(),
                         daily_loss_breached: false,
                     };
-                    match execute_live_leg(ctx, &leg_order).await {
+                    match execute_live_leg_with_telemetry(ctx, &leg_order, None, telemetry).await {
                         Ok((filled, _, _, _)) => {
                             if filled > Decimal::ZERO {
                                 let mut inv = (ctx.engine.inv_entropy(), ctx.engine.inv_lighter());
@@ -293,6 +331,7 @@ fn quantize_live_leg_order(
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn execute_live_leg(
     ctx: &mut LiveExecCtx<'_>,
     order_req: &LiveLegOrder<'_>,
@@ -455,6 +494,22 @@ pub(crate) async fn execute_live_leg_with_telemetry(
     match settle_dispatched_leg_outcome(dispatched, outcome, ctx.active_reservations) {
         Ok(val) => {
             ctx.owned.record(order_req.leg, order_req.is_buy, val.0);
+            if matches!(order_req.leg, SequentialLeg::Entropy)
+                && val.0 > Decimal::ZERO
+                && let (Some(sink), Some(oid_str)) = (telemetry, val.2.as_deref())
+                && let Ok(oid) = oid_str.parse::<u64>()
+            {
+                super::hl_fill_telemetry::record_or_enqueue_hl_fills(
+                    sink,
+                    ctx.handles.ws.hl_ws.as_ref(),
+                    &ctx.handles.hl_market.asset.name,
+                    oid,
+                    order_req.client_id,
+                    order_req.is_buy,
+                    val.0,
+                    ctx.clock.now_unix_ms(),
+                );
+            }
             Ok(val)
         }
         Err(err) => Err(err),

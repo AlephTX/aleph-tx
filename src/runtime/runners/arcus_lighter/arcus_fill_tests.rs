@@ -240,3 +240,240 @@ async fn verified_lighter_hedge_fills_dedup_and_derive_ppm_fee_estimates() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[tokio::test]
+async fn verified_hl_primary_fills_dedup_and_preserve_native_fee_tokens() {
+    use crate::exchanges::hyperliquid::UserFill;
+
+    let hl_fill = |coin: &str,
+                   oid: u64,
+                   tid: u64,
+                   cloid: Option<&str>,
+                   side: &str,
+                   sz: &str,
+                   px: &str,
+                   fee: &str,
+                   fee_token: &str| UserFill {
+        coin: coin.to_owned(),
+        px: px.to_owned(),
+        sz: sz.to_owned(),
+        side: side.to_owned(),
+        time: 1_700_000_200_123,
+        oid,
+        tid,
+        fee: fee.to_owned(),
+        fee_token: Some(fee_token.to_owned()),
+        crossed: false,
+        cloid: cloid.map(str::to_owned),
+        closed_pnl: None,
+    };
+
+    let mixed_acct = "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01";
+    let expected_acct = "0xabcdef0123456789abcdef0123456789abcdef01";
+
+    for (dex, coin, fee_tok, expected_exchange, expected_venue) in [
+        ("io", "io:NVDA", "USDC", "entropy_lighter_basis", "entropy"),
+        (
+            "xyz",
+            "xyz:TSLA",
+            "USDH",
+            "trade_xyz_lighter_basis",
+            "trade_xyz",
+        ),
+    ] {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let cfg = EntropyLighterConfig {
+            hl_dex: dex.into(),
+            hl_coin: coin.into(),
+            lighter_market_id: 37,
+            ..Default::default()
+        };
+
+        let bad_dir = dir.join("bad_acct");
+        let bad_sink = BasisTelemetry::open_with_primary_account_id(
+            &bad_dir,
+            &cfg,
+            110_001,
+            Some("not-an-address"),
+            8,
+            1000.0,
+        )
+        .unwrap();
+        let ok_batch = vec![hl_fill(
+            coin,
+            501,
+            10,
+            Some("0x01"),
+            "B",
+            "1",
+            "100",
+            "-0.01",
+            fee_tok,
+        )];
+        assert!(!bad_sink.verified_hl_fills(coin, 501, "0x01", true, Decimal::ONE, &ok_batch));
+        bad_sink.stopped().await;
+
+        let ok_dir = dir.join("valid");
+        let sink = BasisTelemetry::open_with_primary_account_id(
+            &ok_dir,
+            &cfg,
+            110_001,
+            Some(mixed_acct),
+            8,
+            1000.0,
+        )
+        .unwrap();
+
+        let bad_cases = [
+            vec![
+                hl_fill(
+                    coin,
+                    501,
+                    10,
+                    Some("0x01"),
+                    "B",
+                    "0.4",
+                    "100",
+                    "0.01",
+                    fee_tok,
+                ),
+                hl_fill(
+                    coin,
+                    501,
+                    10,
+                    Some("0x01"),
+                    "B",
+                    "0.4",
+                    "101",
+                    "0.01",
+                    fee_tok,
+                ),
+                hl_fill(coin, 501, 11, None, "B", "0.6", "100", "-0.015", fee_tok),
+            ],
+            vec![hl_fill(
+                coin,
+                501,
+                10,
+                Some("0x01"),
+                "A",
+                "1",
+                "100",
+                "0.01",
+                fee_tok,
+            )],
+            vec![hl_fill(
+                coin,
+                501,
+                10,
+                Some("0xother"),
+                "B",
+                "1",
+                "100",
+                "0.01",
+                fee_tok,
+            )],
+            vec![hl_fill(
+                "other:COIN",
+                501,
+                10,
+                Some("0x01"),
+                "B",
+                "1",
+                "100",
+                "0.01",
+                fee_tok,
+            )],
+            vec![hl_fill(
+                coin,
+                501,
+                10,
+                Some("0x01"),
+                "B",
+                "0.4",
+                "100",
+                "0.01",
+                fee_tok,
+            )],
+        ];
+        for case in &bad_cases {
+            assert!(!sink.verified_hl_fills(coin, 501, "0x01", true, Decimal::ONE, case));
+        }
+
+        let good = vec![
+            hl_fill(
+                coin,
+                502,
+                20,
+                Some("0x02"),
+                "B",
+                "0.400",
+                "100.50",
+                "0.010",
+                fee_tok,
+            ),
+            hl_fill(
+                coin,
+                502,
+                20,
+                Some("0x02"),
+                "B",
+                "0.400",
+                "100.50",
+                "0.010",
+                fee_tok,
+            ),
+            hl_fill(coin, 502, 21, None, "B", "0.6", "100.25", "-0.015", fee_tok),
+            hl_fill(
+                "other:COIN",
+                999,
+                99,
+                Some("0x02"),
+                "A",
+                "5",
+                "99",
+                "0.1",
+                fee_tok,
+            ),
+        ];
+        assert!(sink.verified_hl_fills(coin, 502, "0x02", true, Decimal::ONE, &good));
+        sink.stopped().await;
+
+        let path = std::fs::read_dir(&ok_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let rows: Vec<Value> = std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let kinds: Vec<_> = rows.iter().map(|r| r["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["session", "basis_fill", "basis_fill", "stopped"]);
+        assert_eq!(rows[0]["exchange"], expected_exchange);
+        assert_eq!(rows[0]["primary_account_id"], expected_acct);
+        assert!(rows[0]["account"].is_null());
+        for r in &rows[1..3] {
+            assert_eq!(r["leg"], "primary");
+            assert_eq!(r["venue"], expected_venue);
+            assert_eq!(r["evidence_source"], "hl_user_fills");
+            assert_eq!(r["account_id"], expected_acct);
+            assert_eq!(r["market_id"], "110001");
+            assert_eq!(r["order_id"], "502");
+            assert_eq!(r["fee_asset"], fee_tok);
+            assert_eq!(r["fee_source"], "unknown");
+            assert!(r["quote_asset"].is_null());
+            assert!(r["fee_usd"].is_null());
+        }
+        assert_eq!(
+            (rows[1]["trade_id"].as_str(), rows[1]["fee_amount"].as_str()),
+            (Some("20"), Some("0.01"))
+        );
+        assert_eq!(
+            (rows[2]["trade_id"].as_str(), rows[2]["fee_amount"].as_str()),
+            (Some("21"), Some("-0.015"))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

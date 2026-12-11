@@ -103,20 +103,30 @@ async fn hl_private_ws_cache_wakes_immediately_on_order_update_and_dedups_fills(
     })
     .await
     .unwrap();
-    let notified_dup = hl_ws.notified();
+    let oid_only_fill = UserFill {
+        tid: 7_778,
+        cloid: None,
+        ..fill.clone()
+    };
+    let notified_oid = hl_ws.notified();
     tx.send(HyperliquidPrivateWsEvent::UserFills {
         connection_epoch: 2,
         is_snapshot: true,
-        fills: vec![fill],
+        fills: vec![fill, oid_only_fill],
     })
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(1), notified_dup)
+    tokio::time::timeout(Duration::from_secs(1), notified_oid)
         .await
         .unwrap();
 
     assert_eq!(hl_ws.stream_lost_count(), 1);
-    assert_eq!(hl_ws.fills_for("0x0001", 901).len(), 1);
+    let tids: Vec<u64> = hl_ws
+        .fills_for("0x0001", 901)
+        .into_iter()
+        .map(|f| f.tid)
+        .collect();
+    assert_eq!(tids, vec![7_777, 7_778]);
 }
 
 #[tokio::test]

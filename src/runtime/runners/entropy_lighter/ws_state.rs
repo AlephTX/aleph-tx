@@ -253,14 +253,23 @@ impl SharedHlPrivateWs {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn fills_for(&self, cloid: &str, oid: u64) -> Vec<UserFill> {
         let g = self.cache.lock();
-        let by_cloid = g.fills_by_cloid.map.get(cloid).cloned().unwrap_or_default();
-        if !by_cloid.is_empty() {
-            return by_cloid;
+        let mut seen_tids = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for fill in g
+            .fills_by_cloid
+            .map
+            .get(cloid)
+            .into_iter()
+            .flatten()
+            .chain(g.fills_by_oid.map.get(&oid).into_iter().flatten())
+        {
+            if seen_tids.insert(fill.tid) {
+                out.push(fill.clone());
+            }
         }
-        g.fills_by_oid.map.get(&oid).cloned().unwrap_or_default()
+        out
     }
 
     #[cfg(test)]

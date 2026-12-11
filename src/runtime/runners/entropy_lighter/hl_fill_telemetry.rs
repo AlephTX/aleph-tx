@@ -1,0 +1,427 @@
+use super::venues::LiveHandles;
+use super::ws_state::SharedHlPrivateWs;
+use crate::exchanges::hyperliquid::{HyperliquidInfo, UserFill};
+use crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker;
+use crate::telemetry_sink::basis::{BasisTelemetry, PendingHlFill};
+use aleph_domain::{Clock, SystemClock};
+use rust_decimal::Decimal;
+use std::time::Duration;
+
+const HL_FILL_REST_FALLBACK_AGE_MS: u64 = 2_000;
+const HL_FILL_REST_COOLDOWN_MS: u64 = 5_000;
+const HL_FILL_PENDING_TTL_MS: u64 = 300_000;
+const HL_FILL_REST_LOOKBACK_MS: u64 = 60_000;
+const HL_FILL_SHUTDOWN_WS_WAIT: Duration = Duration::from_millis(500);
+const HL_FILL_SHUTDOWN_REST_WAIT: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+pub(crate) struct AsyncHlRestFillPoller {
+    last_rest_poll_ms: u64,
+    hl_waf_breaker: RestWafCircuitBreaker,
+    in_flight: Option<tokio::task::JoinHandle<anyhow::Result<Vec<UserFill>>>>,
+}
+
+impl Drop for AsyncHlRestFillPoller {
+    fn drop(&mut self) {
+        if let Some(handle) = self.in_flight.take() {
+            handle.abort();
+        }
+    }
+}
+
+pub(crate) fn resolved_hl_oid(
+    meta_hl_oid: Option<u64>,
+    lookup: Option<&crate::exchanges::hyperliquid::OrderLookup>,
+) -> Option<u64> {
+    meta_hl_oid.or(match lookup {
+        Some(crate::exchanges::hyperliquid::OrderLookup::Found(loc)) => Some(loc.order.oid),
+        _ => None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_or_enqueue_hl_fills(
+    sink: &BasisTelemetry,
+    hl_ws: Option<&SharedHlPrivateWs>,
+    coin: &str,
+    oid: u64,
+    client_order_id: &str,
+    is_buy: bool,
+    terminal_size: Decimal,
+    now_ms: u64,
+) -> bool {
+    if terminal_size <= Decimal::ZERO || oid == 0 {
+        return false;
+    }
+    if let Some(ws) = hl_ws {
+        let fills = ws.fills_for(client_order_id, oid);
+        if sink.verified_hl_fills(coin, oid, client_order_id, is_buy, terminal_size, &fills) {
+            sink.remove_pending_hl_fill(oid, client_order_id);
+            return true;
+        }
+    }
+    sink.enqueue_pending_hl_fill(PendingHlFill {
+        coin: coin.to_owned(),
+        order_id: oid,
+        client_order_id: client_order_id.to_owned(),
+        is_buy,
+        terminal_size,
+        settled_ms: now_ms,
+    });
+    false
+}
+
+pub(crate) fn flush_pending_hl_fills_from_ws(
+    sink: &BasisTelemetry,
+    hl_ws: Option<&SharedHlPrivateWs>,
+) -> usize {
+    let Some(ws) = hl_ws else {
+        return 0;
+    };
+    let pending = sink.pending_hl_fills_snapshot();
+    let mut flushed = 0usize;
+    for item in pending {
+        let fills = ws.fills_for(&item.client_order_id, item.order_id);
+        if sink.verified_hl_fills(
+            &item.coin,
+            item.order_id,
+            &item.client_order_id,
+            item.is_buy,
+            item.terminal_size,
+            &fills,
+        ) {
+            sink.remove_pending_hl_fill(item.order_id, &item.client_order_id);
+            flushed += 1;
+        }
+    }
+    flushed
+}
+
+fn evict_expired_pending_hl_fills(sink: &BasisTelemetry, now_ms: u64) {
+    sink.retain_pending_hl_fills(|item| {
+        let expired = now_ms.saturating_sub(item.settled_ms) > HL_FILL_PENDING_TTL_MS;
+        if expired {
+            tracing::warn!(
+                order_id = item.order_id,
+                client_order_id = item.client_order_id,
+                settled_ms = item.settled_ms,
+                now_ms,
+                "dropping expired pending HL fill telemetry entry"
+            );
+        }
+        !expired
+    });
+}
+
+fn apply_rest_fills_to_pending(
+    sink: &BasisTelemetry,
+    hl_ws: Option<&SharedHlPrivateWs>,
+    rest_fills: &[UserFill],
+    pending: &[PendingHlFill],
+) -> usize {
+    let mut flushed = 0usize;
+    for item in pending {
+        let verified = if let Some(ws) = hl_ws {
+            let mut combined = ws.fills_for(&item.client_order_id, item.order_id);
+            if combined.is_empty() {
+                sink.verified_hl_fills(
+                    &item.coin,
+                    item.order_id,
+                    &item.client_order_id,
+                    item.is_buy,
+                    item.terminal_size,
+                    rest_fills,
+                )
+            } else {
+                combined.extend(rest_fills.iter().cloned());
+                sink.verified_hl_fills(
+                    &item.coin,
+                    item.order_id,
+                    &item.client_order_id,
+                    item.is_buy,
+                    item.terminal_size,
+                    &combined,
+                )
+            }
+        } else {
+            sink.verified_hl_fills(
+                &item.coin,
+                item.order_id,
+                &item.client_order_id,
+                item.is_buy,
+                item.terminal_size,
+                rest_fills,
+            )
+        };
+        if verified {
+            sink.remove_pending_hl_fill(item.order_id, &item.client_order_id);
+            flushed += 1;
+        }
+    }
+    flushed
+}
+
+async fn flush_pending_hl_fills_via_rest(
+    sink: &BasisTelemetry,
+    hl_info: &HyperliquidInfo,
+    hl_account: &str,
+    hl_ws: Option<&SharedHlPrivateWs>,
+    waf_breaker: &RestWafCircuitBreaker,
+    now_ms: u64,
+) -> usize {
+    let pending = sink.pending_hl_fills_snapshot();
+    if pending.is_empty() || waf_breaker.ensure_rest_allowed().is_err() {
+        return 0;
+    }
+    let min_settled_ms = pending
+        .iter()
+        .map(|item| item.settled_ms)
+        .min()
+        .unwrap_or(now_ms);
+    let start_time_ms = min_settled_ms.saturating_sub(HL_FILL_REST_LOOKBACK_MS);
+    let rest_fills = match hl_info
+        .user_fills_by_time(hl_account, start_time_ms, None)
+        .await
+    {
+        Ok(fills) => fills,
+        Err(err) => {
+            waf_breaker.observe_error(&err, now_ms);
+            tracing::warn!(
+                error = %err,
+                pending = pending.len(),
+                "pending HL fill REST fallback failed"
+            );
+            return 0;
+        }
+    };
+    apply_rest_fills_to_pending(sink, hl_ws, &rest_fills, &pending)
+}
+
+async fn harvest_in_flight_rest_poll(
+    sink: &BasisTelemetry,
+    hl_ws: Option<&SharedHlPrivateWs>,
+    now_ms: u64,
+    poller: &mut AsyncHlRestFillPoller,
+) {
+    let Some(handle) = poller.in_flight.take() else {
+        return;
+    };
+    if !handle.is_finished() {
+        poller.in_flight = Some(handle);
+        return;
+    }
+    poller.last_rest_poll_ms = poller.last_rest_poll_ms.max(now_ms);
+    match handle.await {
+        Ok(Ok(rest_fills)) => {
+            let pending = sink.pending_hl_fills_snapshot();
+            let _ = apply_rest_fills_to_pending(sink, hl_ws, &rest_fills, &pending);
+        }
+        Ok(Err(err)) => {
+            poller.hl_waf_breaker.observe_error(&err, now_ms);
+            tracing::warn!(error = %err, "background HL fill REST fallback failed");
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "background HL fill REST fallback task failed");
+        }
+    }
+}
+
+pub(crate) async fn flush_pending_hl_fills(
+    sink: &BasisTelemetry,
+    handles: &LiveHandles,
+    now_ms: u64,
+    poller: &mut AsyncHlRestFillPoller,
+) {
+    flush_pending_hl_fills_inner(
+        sink,
+        handles.ws.hl_ws.as_ref(),
+        &handles.hl_info,
+        &handles.hl_account,
+        now_ms,
+        poller,
+    )
+    .await;
+}
+
+async fn flush_pending_hl_fills_inner(
+    sink: &BasisTelemetry,
+    hl_ws: Option<&SharedHlPrivateWs>,
+    hl_info: &HyperliquidInfo,
+    hl_account: &str,
+    now_ms: u64,
+    poller: &mut AsyncHlRestFillPoller,
+) {
+    harvest_in_flight_rest_poll(sink, hl_ws, now_ms, poller).await;
+    if sink.pending_hl_fill_count() == 0 {
+        if let Some(handle) = poller.in_flight.take() {
+            handle.abort();
+        }
+        return;
+    }
+    flush_pending_hl_fills_from_ws(sink, hl_ws);
+    evict_expired_pending_hl_fills(sink, now_ms);
+    let pending = sink.pending_hl_fills_snapshot();
+    if pending.is_empty() {
+        if let Some(handle) = poller.in_flight.take() {
+            handle.abort();
+        }
+        return;
+    }
+    let need_rest = pending.iter().any(|item| {
+        hl_ws.is_none() || now_ms.saturating_sub(item.settled_ms) >= HL_FILL_REST_FALLBACK_AGE_MS
+    });
+    let cooldown_elapsed = poller.last_rest_poll_ms == 0
+        || now_ms.saturating_sub(poller.last_rest_poll_ms) >= HL_FILL_REST_COOLDOWN_MS;
+    if poller.in_flight.is_none()
+        && need_rest
+        && cooldown_elapsed
+        && poller.hl_waf_breaker.ensure_rest_allowed().is_ok()
+    {
+        let min_settled_ms = pending
+            .iter()
+            .map(|item| item.settled_ms)
+            .min()
+            .unwrap_or(now_ms);
+        let start_time_ms = min_settled_ms.saturating_sub(HL_FILL_REST_LOOKBACK_MS);
+        poller.last_rest_poll_ms = now_ms;
+        let hl_info = hl_info.clone();
+        let hl_account = hl_account.to_owned();
+        poller.in_flight = Some(tokio::spawn(async move {
+            hl_info
+                .user_fills_by_time(&hl_account, start_time_ms, None)
+                .await
+        }));
+    }
+}
+
+pub(crate) async fn drain_pending_hl_fills_on_shutdown(
+    sink: &BasisTelemetry,
+    handles: &LiveHandles,
+    clock: &SystemClock,
+    poller: &mut AsyncHlRestFillPoller,
+) {
+    drain_pending_hl_fills_inner(
+        sink,
+        handles.ws.hl_ws.as_ref(),
+        &handles.hl_info,
+        &handles.hl_account,
+        clock.now_unix_ms(),
+        HL_FILL_SHUTDOWN_WS_WAIT,
+        HL_FILL_SHUTDOWN_REST_WAIT,
+        poller,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drain_pending_hl_fills_inner(
+    sink: &BasisTelemetry,
+    hl_ws: Option<&SharedHlPrivateWs>,
+    hl_info: &HyperliquidInfo,
+    hl_account: &str,
+    now_ms: u64,
+    ws_wait: Duration,
+    rest_wait: Duration,
+    poller: &mut AsyncHlRestFillPoller,
+) {
+    harvest_in_flight_rest_poll(sink, hl_ws, now_ms, poller).await;
+    if sink.pending_hl_fill_count() == 0 {
+        if let Some(handle) = poller.in_flight.take() {
+            handle.abort();
+        }
+        return;
+    }
+    flush_pending_hl_fills_from_ws(sink, hl_ws);
+    if sink.pending_hl_fill_count() > 0
+        && let Some(ws) = hl_ws
+    {
+        let deadline = tokio::time::Instant::now() + ws_wait;
+        loop {
+            let notified = ws.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            flush_pending_hl_fills_from_ws(sink, Some(ws));
+            if sink.pending_hl_fill_count() == 0 {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
+                break;
+            }
+        }
+        flush_pending_hl_fills_from_ws(sink, Some(ws));
+    }
+    if sink.pending_hl_fill_count() == 0 {
+        if let Some(handle) = poller.in_flight.take() {
+            handle.abort();
+        }
+        return;
+    }
+    let rest_deadline = tokio::time::Instant::now() + rest_wait;
+    let poll_started_ms = poller.last_rest_poll_ms;
+    let mut should_issue_fresh_rest = true;
+    if let Some(mut handle) = poller.in_flight.take() {
+        let remaining = rest_deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, &mut handle).await {
+            Ok(Ok(Ok(rest_fills))) => {
+                let pending = sink.pending_hl_fills_snapshot();
+                let _ = apply_rest_fills_to_pending(sink, hl_ws, &rest_fills, &pending);
+                should_issue_fresh_rest = sink
+                    .pending_hl_fills_snapshot()
+                    .iter()
+                    .any(|item| item.settled_ms >= poll_started_ms);
+            }
+            Ok(Ok(Err(err))) => {
+                poller.hl_waf_breaker.observe_error(&err, now_ms);
+                should_issue_fresh_rest = false;
+                tracing::warn!(error = %err, "shutdown HL fill REST fallback failed");
+            }
+            Ok(Err(err)) => {
+                should_issue_fresh_rest = false;
+                tracing::warn!(error = %err, "shutdown HL fill REST fallback task failed");
+            }
+            Err(_) => {
+                handle.abort();
+                should_issue_fresh_rest = false;
+                tracing::warn!(
+                    wait_ms = rest_wait.as_millis() as u64,
+                    "shutdown HL fill REST wait timed out"
+                );
+            }
+        }
+    }
+    if should_issue_fresh_rest && sink.pending_hl_fill_count() > 0 {
+        let remaining = rest_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero()
+            || tokio::time::timeout(
+                remaining,
+                flush_pending_hl_fills_via_rest(
+                    sink,
+                    hl_info,
+                    hl_account,
+                    hl_ws,
+                    &poller.hl_waf_breaker,
+                    now_ms,
+                ),
+            )
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                wait_ms = rest_wait.as_millis() as u64,
+                "shutdown HL fill REST fallback timed out"
+            );
+        }
+    }
+    let rem = sink.pending_hl_fill_count();
+    if rem > 0 {
+        tracing::warn!(
+            pending_count = rem,
+            "shutdown completed with unverified HL fill telemetry"
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "hl_fill_telemetry_tests.rs"]
+mod tests;

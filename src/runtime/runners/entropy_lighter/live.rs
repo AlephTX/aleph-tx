@@ -9,7 +9,7 @@ use super::live_orphan::{drive_live_orphan_unwind, settle_markout_post_fill};
 use super::passive_entry::PassiveEntryMonitor;
 use super::portfolio_slot::open_verified_portfolio_ledger;
 use super::preflight::run_preflight_checks;
-use super::shutdown::{LiveLoopExit, finalize_live_shutdown};
+use super::shutdown::{LiveLoopExit, finalize_live_shutdown_with_telemetry};
 use super::telemetry::{PostFillMarkoutTracker, emit_canary_heartbeat, markout_telemetry_path};
 use super::venues::{
     build_live_funding_clock, fetch_live_books, fetch_live_refresh_snapshot,
@@ -178,13 +178,15 @@ pub async fn run_canary_live(
     } else {
         "entropy_lighter_basis"
     };
-    let mut telemetry = crate::telemetry_sink::basis::BasisTelemetry::from_env(
-        &cfg,
-        handles.hl_market.asset_id,
-        None,
-        handles.lighter_creds.account_index(),
-        start_eq,
-    );
+    let mut telemetry =
+        crate::telemetry_sink::basis::BasisTelemetry::from_env_with_primary_account_id(
+            &cfg,
+            handles.hl_market.asset_id,
+            Some(&handles.hl_account),
+            handles.lighter_creds.account_index(),
+            start_eq,
+        );
+    let mut hl_fill_poller = super::hl_fill_telemetry::AsyncHlRestFillPoller::default();
     let loop_res: Result<LiveLoopExit> = async {
         loop {
             if latch.is_triggered() {
@@ -731,6 +733,12 @@ pub async fn run_canary_live(
                 );
             }
 
+            if let Some(sink) = telemetry.as_ref() {
+                super::hl_fill_telemetry::flush_pending_hl_fills(
+                    sink, exec_ctx.handles, clock.now_unix_ms(), &mut hl_fill_poller,
+                )
+                .await;
+            }
             tokio::time::sleep(Duration::from_millis(cfg.poll_interval_ms)).await;
         }
     }
@@ -741,7 +749,7 @@ pub async fn run_canary_live(
         Ok(exit) => exit,
         Err(err) => LiveLoopExit::AbnormalError(err),
     };
-    let final_res = finalize_live_shutdown(
+    let final_res = finalize_live_shutdown_with_telemetry(
         &mut shm_feed,
         &mut exec_ctx,
         &cfg,
@@ -749,6 +757,7 @@ pub async fn run_canary_live(
         &cached_hl_market,
         session_epoch,
         exit_reason,
+        telemetry.as_ref(),
     )
     .await;
     emit_latency_histogram_summary(
@@ -757,6 +766,15 @@ pub async fn run_canary_live(
         "shutdown",
         exec_ctx.gateway.latency_histogram(),
     );
+    if let Some(ref sink) = telemetry {
+        super::hl_fill_telemetry::drain_pending_hl_fills_on_shutdown(
+            sink,
+            exec_ctx.handles,
+            clock,
+            &mut hl_fill_poller,
+        )
+        .await;
+    }
     gateway.shutdown().await;
     if let Some(sink) = telemetry {
         sink.stopped().await;

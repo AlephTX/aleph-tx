@@ -1,7 +1,8 @@
 //! Unified shutdown/exit cleanup shared by signal, kill-switch, halt, and error paths.
 
 use super::live_exec::{
-    LiveExecCtx, flat_tol_for_step, flatten_residual_positions_live, sync_portfolio_ledger,
+    LiveExecCtx, flat_tol_for_step, flatten_residual_positions_live, settle_oms_order_reconciled,
+    sync_portfolio_ledger,
 };
 use super::reconcile::settle_shutdown_reservations_from_evidence_with_px;
 use super::venues::{fetch_fresh_books_for_shutdown_with_lighter_url, parse_hl_market_position};
@@ -13,49 +14,13 @@ use crate::execution::journal::ExecutionJournalRecord;
 use crate::execution::types::JournalNs;
 use crate::order_budget::SharedPortfolioGrossLedger;
 use crate::strategy::sequential_basis::{EntropyLighterConfig, SequentialLeg};
+use crate::telemetry_sink::basis::BasisTelemetry;
 use aleph_domain::Clock;
 use anyhow::Result;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-
-#[allow(clippy::too_many_arguments)]
-fn settle_oms_order_reconciled(
-    oms: &mut aleph_exec::UnifiedOms,
-    leg: SequentialLeg,
-    client_id: &str,
-    venue_order_id: Option<&str>,
-    is_buy: bool,
-    filled_qty: Decimal,
-    fill_px: Decimal,
-    mono_ns: aleph_domain::MonotonicNs,
-) {
-    let _ = oms.on_gateway_accepted_202(client_id, venue_order_id);
-    let id_ref = aleph_exec::OmsOrderIdRef::ClientId(client_id);
-    if filled_qty > Decimal::ZERO
-        && let Some(market_id) = oms.get_by_client_id(client_id).map(|o| o.market_id)
-    {
-        let _ = oms.on_fill(aleph_exec::OmsFill {
-            trade_id: format!("shutdown-{client_id}"),
-            order_id: venue_order_id.map(str::to_owned),
-            client_id: Some(client_id.to_owned()),
-            venue_id: leg.venue_id(),
-            market_id,
-            side: if is_buy {
-                aleph_exec::OmsSide::Buy
-            } else {
-                aleph_exec::OmsSide::Sell
-            },
-            fill_qty: filled_qty,
-            fill_price: fill_px.max(Decimal::ZERO),
-            fee: Decimal::ZERO,
-            timestamp_ns: mono_ns.0,
-        });
-    }
-    let _ = oms.on_reconciled_absent(id_ref, filled_qty);
-    let _ = oms.confirm_fill_coverage(id_ref, filled_qty);
-}
 
 fn owned_hl_order(ctx: &LiveExecCtx<'_>, coin: &str, cloid: Option<&str>) -> bool {
     coin == ctx.handles.hl_market.asset.name
@@ -231,11 +196,22 @@ pub(crate) fn verify_shutdown_venue_state_with_tol(
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn verify_and_settle_shutdown_venues(
     ctx: &mut LiveExecCtx<'_>,
     cfg: &EntropyLighterConfig,
     outcome: &mut FlattenOutcome,
     now_ms: u64,
+) -> u64 {
+    verify_and_settle_shutdown_venues_with_telemetry(ctx, cfg, outcome, now_ms, None).await
+}
+
+pub(crate) async fn verify_and_settle_shutdown_venues_with_telemetry(
+    ctx: &mut LiveExecCtx<'_>,
+    cfg: &EntropyLighterConfig,
+    outcome: &mut FlattenOutcome,
+    now_ms: u64,
+    telemetry: Option<&BasisTelemetry>,
 ) -> u64 {
     let (hl_open_res, lt_open_res) = tokio::join!(
         ctx.handles
@@ -325,6 +301,7 @@ pub(crate) async fn verify_and_settle_shutdown_venues(
         let clock = ctx.clock;
         let lighter_trading = ctx.lighter_trading;
         let wm_guard = &mut *ctx.watermark_guard;
+        let hl_ws = ctx.handles.ws.hl_ws.as_ref();
         let hl_state_time = dex_state_res.as_ref().ok().map(|s| s.time).unwrap_or(0);
         let lt_pos_ok = lt_pos_ev_res.as_ref().ok();
         let _ = settle_shutdown_reservations_from_evidence_with_px(
@@ -337,12 +314,17 @@ pub(crate) async fn verify_and_settle_shutdown_venues(
             lt_pos_ok,
             lt_history.as_deref(),
             |meta, filled, avg_px, status| {
+                let mut hl_oid_for_fill = None;
                 let order_id = match meta.leg {
                     SequentialLeg::Entropy => {
                         if hl_state_time > 0 {
                             wm_guard.advance_entropy_verified(hl_state_time);
                         }
-                        meta.hl_oid.map(|id| id.to_string())
+                        hl_oid_for_fill = super::hl_fill_telemetry::resolved_hl_oid(
+                            meta.hl_oid,
+                            hl_lookups.get(&meta.client_id),
+                        );
+                        hl_oid_for_fill.map(|id| id.to_string())
                     }
                     SequentialLeg::Lighter => {
                         if let (Some(coi), Some(pos_ev)) =
@@ -380,6 +362,21 @@ pub(crate) async fn verify_and_settle_shutdown_venues(
                     avg_px.unwrap_or(meta.limit_price),
                     clock.now_monotonic_ns(),
                 );
+                if filled > Decimal::ZERO
+                    && matches!(meta.leg, SequentialLeg::Entropy)
+                    && let (Some(sink), Some(oid)) = (telemetry, hl_oid_for_fill)
+                {
+                    super::hl_fill_telemetry::record_or_enqueue_hl_fills(
+                        sink,
+                        hl_ws,
+                        &cfg.hl_coin,
+                        oid,
+                        &meta.client_id,
+                        meta.is_buy,
+                        filled,
+                        clock.now_unix_ms(),
+                    );
+                }
                 Ok(())
             },
         );
@@ -476,6 +473,7 @@ async fn verify_and_settle_shutdown_with_poll(
     max_polls: usize,
     step: std::time::Duration,
     require_flat: bool,
+    telemetry: Option<&BasisTelemetry>,
 ) -> (FlattenOutcome, u64) {
     let mut state = (ctx, now_ms);
     let outcome = crate::runtime::reconcile_lag::poll_with_ctx_until_settled(
@@ -488,8 +486,10 @@ async fn verify_and_settle_shutdown_with_poll(
                     *verify_ms = ctx.clock.now_unix_ms().max(*verify_ms);
                 }
                 let mut round = FlattenOutcome::default();
-                *verify_ms =
-                    verify_and_settle_shutdown_venues(ctx, cfg, &mut round, *verify_ms).await;
+                *verify_ms = verify_and_settle_shutdown_venues_with_telemetry(
+                    ctx, cfg, &mut round, *verify_ms, telemetry,
+                )
+                .await;
                 round
             })
         },
@@ -504,6 +504,7 @@ async fn verify_and_settle_shutdown_with_poll(
     (outcome, state.1)
 }
 
+#[cfg(test)]
 pub(crate) async fn shutdown_flatten_if_needed(
     shm_feed: &mut Option<ShmBookFeed>,
     ctx: &mut LiveExecCtx<'_>,
@@ -511,6 +512,27 @@ pub(crate) async fn shutdown_flatten_if_needed(
     portfolio: Option<&(SharedPortfolioGrossLedger, String, f64)>,
     cached_hl_market: &HlPerpMarket,
     now_ms: u64,
+) -> FlattenOutcome {
+    shutdown_flatten_if_needed_with_telemetry(
+        shm_feed,
+        ctx,
+        cfg,
+        portfolio,
+        cached_hl_market,
+        now_ms,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn shutdown_flatten_if_needed_with_telemetry(
+    shm_feed: &mut Option<ShmBookFeed>,
+    ctx: &mut LiveExecCtx<'_>,
+    cfg: &EntropyLighterConfig,
+    portfolio: Option<&(SharedPortfolioGrossLedger, String, f64)>,
+    cached_hl_market: &HlPerpMarket,
+    now_ms: u64,
+    telemetry: Option<&BasisTelemetry>,
 ) -> FlattenOutcome {
     let e_tol = flat_tol_for_step(ctx.handles.constraints.entropy_step_size());
     let l_tol = flat_tol_for_step(ctx.handles.constraints.lighter_step_size());
@@ -532,6 +554,7 @@ pub(crate) async fn shutdown_flatten_if_needed(
         initial_polls,
         SHUTDOWN_VERIFY_POLL_STEP,
         false,
+        telemetry,
     )
     .await;
     let mut outcome = FlattenOutcome {
@@ -597,6 +620,7 @@ pub(crate) async fn shutdown_flatten_if_needed(
                 lb.as_ref(),
                 verify_ms,
                 &mut outcome,
+                telemetry,
             )
             .await;
             let (post_round, next_ms) = verify_and_settle_shutdown_with_poll(
@@ -606,6 +630,7 @@ pub(crate) async fn shutdown_flatten_if_needed(
                 POST_FLATTEN_VERIFY_POLLS,
                 SHUTDOWN_VERIFY_POLL_STEP,
                 true,
+                telemetry,
             )
             .await;
             verify_ms = next_ms;
@@ -634,8 +659,7 @@ pub(crate) async fn shutdown_flatten_if_needed(
     outcome
 }
 
-/// Unified live shutdown/exit handler shared identically by signal shutdown,
-/// kill-switch activation, HaltAndFlatten, lost acks, and loop errors.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finalize_live_shutdown(
     shm_feed: &mut Option<ShmBookFeed>,
@@ -646,13 +670,40 @@ pub(crate) async fn finalize_live_shutdown(
     session_epoch: u16,
     exit_reason: LiveLoopExit,
 ) -> Result<()> {
-    let outcome = shutdown_flatten_if_needed(
+    finalize_live_shutdown_with_telemetry(
+        shm_feed,
+        ctx,
+        cfg,
+        portfolio,
+        cached_hl_market,
+        session_epoch,
+        exit_reason,
+        None,
+    )
+    .await
+}
+
+/// Unified live shutdown/exit handler shared identically by signal shutdown,
+/// kill-switch activation, HaltAndFlatten, lost acks, and loop errors.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn finalize_live_shutdown_with_telemetry(
+    shm_feed: &mut Option<ShmBookFeed>,
+    ctx: &mut LiveExecCtx<'_>,
+    cfg: &EntropyLighterConfig,
+    portfolio: Option<&(SharedPortfolioGrossLedger, String, f64)>,
+    cached_hl_market: &HlPerpMarket,
+    session_epoch: u16,
+    exit_reason: LiveLoopExit,
+    telemetry: Option<&BasisTelemetry>,
+) -> Result<()> {
+    let outcome = shutdown_flatten_if_needed_with_telemetry(
         shm_feed,
         ctx,
         cfg,
         portfolio,
         cached_hl_market,
         ctx.clock.now_unix_ms(),
+        telemetry,
     )
     .await;
     let remaining_unresolved = (ctx.engine.oms().active_order_count()

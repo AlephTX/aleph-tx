@@ -2,6 +2,9 @@ pub(super) mod fills;
 use super::{Record, TelemetrySink};
 use crate::daily_loss::{DailyLossGuard, DailyLossSnapshot};
 use crate::strategy::sequential_basis::EntropyLighterConfig;
+#[cfg(test)]
+pub(crate) use fills::MAX_PENDING_HL_FILLS;
+pub(crate) use fills::PendingHlFill;
 use rust_decimal::Decimal;
 use serde::Serialize;
 
@@ -22,22 +25,42 @@ pub(super) struct BasisSnapshot {
 pub(crate) struct BasisTelemetry {
     sink: TelemetrySink,
     session_id: String,
+    primary_venue: &'static str,
     primary_account: Option<u8>,
+    primary_account_id: Option<String>,
     primary_market: u32,
     hedge_account: i64,
     hedge_market: i64,
     start_equity: f64,
     last_snapshot_ms: Option<u64>,
     last_pair_ms: Option<u64>,
+    pending_hl_fills: std::sync::Mutex<std::collections::VecDeque<fills::PendingHlFill>>,
 }
 
-fn route(dex: &str) -> Option<(&'static str, Option<&'static str>)> {
+fn route(dex: &str) -> Option<(&'static str, &'static str, Option<&'static str>)> {
     match dex {
-        "arcus" => Some(("arcus_lighter_basis", Some("aleph-tx-arcus-core-mu"))),
-        "xyz" => Some(("trade_xyz_lighter_basis", Some("aleph-tx-xyz-lighter"))),
-        "io" => Some(("entropy_lighter_basis", None)),
+        "arcus" => Some((
+            "arcus_lighter_basis",
+            "arcus",
+            Some("aleph-tx-arcus-core-mu"),
+        )),
+        "xyz" => Some((
+            "trade_xyz_lighter_basis",
+            "trade_xyz",
+            Some("aleph-tx-xyz-lighter"),
+        )),
+        "io" => Some(("entropy_lighter_basis", "entropy", None)),
         _ => None,
     }
+}
+
+fn canonical_hl_account(addr: &str) -> Option<String> {
+    let trimmed = addr.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))?;
+    (hex.len() == 40 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!("0x{}", hex.to_ascii_lowercase()))
 }
 
 fn owned_unit<'a>(expected: Option<&'a str>, cgroups: &str) -> Option<&'a str> {
@@ -69,6 +92,24 @@ impl BasisTelemetry {
         )
     }
 
+    pub(crate) fn from_env_with_primary_account_id(
+        cfg: &EntropyLighterConfig,
+        primary_market: u32,
+        primary_account_id: Option<&str>,
+        lighter_account: i64,
+        start_equity: f64,
+    ) -> Option<Self> {
+        let dir = std::env::var_os(super::TELEMETRY_DIR_ENV)?;
+        Self::open_with_primary_account_id(
+            std::path::Path::new(&dir),
+            cfg,
+            primary_market,
+            primary_account_id,
+            lighter_account,
+            start_equity,
+        )
+    }
+
     pub(crate) fn open(
         dir: &std::path::Path,
         cfg: &EntropyLighterConfig,
@@ -77,13 +118,60 @@ impl BasisTelemetry {
         lighter_account: i64,
         start_equity: f64,
     ) -> Option<Self> {
-        let (exchange, expected_unit) = route(&cfg.hl_dex)?;
+        let primary_account_id = primary_account.map(|account| account.to_string());
+        Self::open_with_ids(
+            dir,
+            cfg,
+            primary_market,
+            primary_account,
+            primary_account_id,
+            lighter_account,
+            start_equity,
+        )
+    }
+
+    pub(crate) fn open_with_primary_account_id(
+        dir: &std::path::Path,
+        cfg: &EntropyLighterConfig,
+        primary_market: u32,
+        primary_account_id: Option<&str>,
+        lighter_account: i64,
+        start_equity: f64,
+    ) -> Option<Self> {
+        let (_, venue, _) = route(&cfg.hl_dex)?;
+        let (primary_account, normalized_id) = if venue == "arcus" {
+            let parsed = primary_account_id.and_then(|raw| raw.trim().parse::<u8>().ok());
+            (parsed, parsed.map(|id| id.to_string()))
+        } else {
+            (None, primary_account_id.and_then(canonical_hl_account))
+        };
+        Self::open_with_ids(
+            dir,
+            cfg,
+            primary_market,
+            primary_account,
+            normalized_id,
+            lighter_account,
+            start_equity,
+        )
+    }
+
+    fn open_with_ids(
+        dir: &std::path::Path,
+        cfg: &EntropyLighterConfig,
+        primary_market: u32,
+        primary_account: Option<u8>,
+        primary_account_id: Option<String>,
+        lighter_account: i64,
+        start_equity: f64,
+    ) -> Option<Self> {
+        let (exchange, primary_venue, expected_unit) = route(&cfg.hl_dex)?;
         let cgroups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
         let id = uuid::Uuid::new_v4().to_string();
         let meta = serde_json::json!({
             "session_id": id, "exchange": exchange, "network": cfg.network,
             "symbol": cfg.hl_coin, "market_id": primary_market, "account": primary_account,
-            "primary_account_id": primary_account.map(|account| account.to_string()),
+            "primary_account_id": primary_account_id.as_deref(),
             "primary_market_id": primary_market.to_string(), "hedge_market_id": cfg.lighter_market_id.to_string(),
             "hedge_account": lighter_account.to_string(), "systemd_unit": owned_unit(expected_unit, &cgroups),
         });
@@ -92,13 +180,16 @@ impl BasisTelemetry {
                 .inspect_err(|error| tracing::warn!(%error, "Basis telemetry export disabled"))
                 .ok()?,
             session_id: id,
+            primary_venue,
             primary_account,
+            primary_account_id,
             primary_market,
             hedge_account: lighter_account,
             hedge_market: cfg.lighter_market_id,
             start_equity,
             last_snapshot_ms: None,
             last_pair_ms: None,
+            pending_hl_fills: std::sync::Mutex::new(std::collections::VecDeque::new()),
         })
     }
 
@@ -158,7 +249,7 @@ mod tests {
             ("io", "entropy_lighter_basis", None),
             ("arcus", "arcus_lighter_basis", None),
         ] {
-            let (exchange, unit) = route(dex).unwrap();
+            let (exchange, _, unit) = route(dex).unwrap();
             assert_eq!(exchange, name);
             assert_eq!(owned_unit(unit, cgroup), expected_owner);
             assert_eq!(owned_unit(unit, "0::/user.slice/session-1.scope"), None);
@@ -173,13 +264,16 @@ mod tests {
         let mut telemetry = BasisTelemetry {
             sink: TelemetrySink::open_record(&dir, "fixture", &meta).unwrap(),
             session_id: "fixture".to_owned(),
+            primary_venue: "trade_xyz",
             primary_account: None,
+            primary_account_id: None,
             primary_market: 42,
             hedge_account: 7,
             hedge_market: 9,
             start_equity: 150.0,
             last_snapshot_ms: None,
             last_pair_ms: None,
+            pending_hl_fills: std::sync::Mutex::new(std::collections::VecDeque::new()),
         };
         let loss = DailyLossGuard::open(None, 0.05, 150.0, 730120).unwrap();
         for (t, hedge_equity) in [
