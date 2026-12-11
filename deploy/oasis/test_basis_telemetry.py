@@ -50,10 +50,11 @@ class BasisTelemetryTest(unittest.TestCase):
             self.assertEqual(first["coverage"]["primary"], {"coverage": "partial", "observed_count": 3,
                              "usd_count": 2, "observed_notional_usd": 50.0, "usd_fee_count": 1,
                              "observed_fees_usd": -0.2})
-            self.assertEqual(first["coverage"]["hedge"]["coverage"], "unavailable")
+            self.assertEqual(first["coverage"]["hedge"]["coverage"], "partial")
             summary = store.summary(300, sid)
             self.assertEqual(summary["session"]["basis_fill_coverage"], first["coverage"])
             self.assertIn("arcus_fill_ledger_incomplete", summary["session"]["valuation"]["missing"])
+            self.assertIn("lighter_hedge_fill_ledger_incomplete", summary["session"]["valuation"]["missing"])
             self.assertIsNone(summary["windows"]["all"]["volume"])
             self.assertIsNone(summary["session"]["combined_pnl"])
             from monitor import Handler
@@ -72,6 +73,27 @@ class BasisTelemetryTest(unittest.TestCase):
             self.assertEqual((updated["observed_count"], updated["usd_fee_count"], updated["observed_fees_usd"]),
                              (3, 2, -0.2))
 
+            # Verified Lighter hedge WS fills preserve estimated rate_derived fees without populating reported fee_usd.
+            hedge_fill = {"type": "basis_fill", "session_id": sid, "ts_ms": 250, "exchange_ts_ms": 240,
+                          "leg": "hedge", "venue": "lighter", "account_id": "42", "market_id": "9",
+                          "evidence_source": "lighter_ws_fills", "order_id": "tx-hedge-1", "trade_id": "701",
+                          "client_order_id": "h-001", "side": "sell", "price": "12.5", "size": "2",
+                          "quote_asset": "USD", "fee_asset": "USD", "fee_usd": "0.005", "fee_amount": "0.005",
+                          "fee_source": "rate_derived"}
+            with path.open("a") as stream:
+                stream.write(json.dumps(hedge_fill) + "\n")
+                stream.write(json.dumps(hedge_fill) + "\n")
+                stream.write(json.dumps({**hedge_fill, "trade_id": "rejected", "market_id": "8"}) + "\n")
+            store.ingest()
+            hedge_view = store.basis_fills(sid)
+            self.assertEqual(hedge_view["fills"][0]["trade_id"], "701")
+            self.assertEqual(hedge_view["fills"][0]["fee_amount"], "0.005")
+            self.assertIsNone(hedge_view["fills"][0]["fee_usd"])
+            self.assertEqual(hedge_view["coverage"]["hedge"], {
+                "coverage": "partial", "observed_count": 1, "usd_count": 1,
+                "observed_notional_usd": 25.0, "usd_fee_count": 0, "observed_fees_usd": None,
+            })
+
             routes = ("arcus_lighter_basis", "trade_xyz_lighter_basis", "entropy_lighter_basis")
             for route in routes:
                 rows = [{**header, "session_id": route, "exchange": route}, fill]
@@ -81,13 +103,24 @@ class BasisTelemetryTest(unittest.TestCase):
             store.ingest()
             for route in routes:
                 self.assertEqual(store.basis_fills(route)["fills"], [])
+                if route != "arcus_lighter_basis":
+                    with (root / f"{route}.jsonl").open("a") as stream:
+                        stream.write(json.dumps({**hedge_fill, "session_id": route}) + "\n")
+            store.ingest()
+            for route in ("trade_xyz_lighter_basis", "entropy_lighter_basis"):
+                view = store.basis_fills(route)
+                self.assertEqual(view["coverage"]["primary"]["coverage"], "unavailable")
+                self.assertEqual(view["coverage"]["hedge"]["coverage"], "partial")
+                self.assertEqual(len(view["fills"]), 1)
+                self.assertEqual((view["fills"][0]["fee_source"], view["fills"][0]["fee_usd"]),
+                                 ("rate_derived", None))
             with self.assertRaises(ValueError):
                 store.basis_fills(None)
             with path.open("a") as stream:
                 stream.write(json.dumps({"type": "stopped", "ts_ms": 300}) + "\n")
             store.ingest()
-            self.assertEqual(store.prune_expired(1, 100_000_000)["basis_fills"], 3)
-            self.assertEqual(store.db.execute("SELECT count(*) FROM basis_fills").fetchone()[0], 0)
+            self.assertEqual(store.prune_expired(1, 100_000_000)["basis_fills"], 4)
+            self.assertEqual(store.db.execute("SELECT count(*) FROM basis_fills").fetchone()[0], 2)
 
     def test_route_owner_and_account_observations_survive_ingestion_without_creating_trades(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -277,3 +310,58 @@ class BasisTelemetryTest(unittest.TestCase):
             self.assertEqual(summary["snapshot"]["paired_equity"], 100.0)
             self.assertEqual(summary["snapshot"]["paired_primary_equity"], 60.0)
             self.assertEqual(summary["snapshot"]["paired_hedge_equity"], 40.0)
+
+    def test_basis_fill_fee_source_preserves_rate_derived_invariants(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = TelemetryStore(":memory:", root)
+            self.addCleanup(store.db.close)
+            session = {"type": "session", "session_id": "s1", "ts_ms": 1000, "network": "Mainnet",
+                       "exchange": "arcus_lighter_basis", "hedge_account": "42", "hedge_market_id": "9"}
+            base = {"type": "basis_fill", "session_id": "s1", "leg": "hedge", "venue": "lighter",
+                    "evidence_source": "lighter_ws_fills", "account_id": "42", "market_id": "9",
+                    "order_id": "tx-1", "side": "sell", "price": "10", "size": "2",
+                    "quote_asset": "USD", "fee_asset": "USD", "fee_usd": None}
+            rows = [
+                session,
+                # Claims rate_derived without a derived fee_amount -> stored as unknown.
+                {**base, "ts_ms": 1100, "trade_id": "t-no-amt", "fee_amount": None, "fee_asset": None,
+                 "fee_source": "rate_derived"},
+                # Existing rate_derived fill keeps its fee_source on late missing redelivery.
+                {**base, "ts_ms": 1200, "trade_id": "t-keep-rate", "fee_amount": "0.005", "fee_source": "rate_derived"},
+                {**base, "ts_ms": 1300, "trade_id": "t-keep-rate", "fee_amount": None, "fee_asset": None,
+                 "fee_source": "missing"},
+                # Starts missing with None, then receives derived fee_amount -> upgrades to rate_derived.
+                {**base, "ts_ms": 1400, "trade_id": "t-upgrade", "fee_amount": None, "fee_asset": None,
+                 "fee_source": "missing"},
+                {**base, "ts_ms": 1500, "trade_id": "t-upgrade", "fee_amount": "0.004", "fee_source": "rate_derived"},
+                # Unknown upgrades to rate_derived or missing cleanly regardless of arrival order.
+                {**base, "ts_ms": 1600, "trade_id": "t-unk-rate", "fee_amount": "0.005", "fee_source": "unknown"},
+                {**base, "ts_ms": 1700, "trade_id": "t-unk-rate", "fee_amount": "0.005", "fee_source": "rate_derived"},
+                {**base, "ts_ms": 1800, "trade_id": "t-unk-miss", "fee_amount": None, "fee_asset": None,
+                 "fee_source": "unknown"},
+                {**base, "ts_ms": 1900, "trade_id": "t-unk-miss", "fee_amount": None, "fee_asset": None,
+                 "fee_source": "missing"},
+                # Non-arcus_order_fills (lighter_ws_fills) cannot claim reported fee_usd.
+                {**base, "ts_ms": 2000, "trade_id": "t-ws-reported", "fee_amount": "0.005", "fee_usd": "0.005",
+                 "fee_source": "reported"},
+            ]
+            (root / "s1.jsonl").write_text("\n".join(map(json.dumps, rows)) + "\n", encoding="utf-8")
+            store.ingest()
+            res = store.basis_fills("s1", limit=10)
+            by_tid = {row["trade_id"]: row for row in res["fills"]}
+            self.assertEqual(by_tid["t-no-amt"]["fee_source"], "unknown")
+            self.assertEqual((by_tid["t-keep-rate"]["fee_amount"], by_tid["t-keep-rate"]["fee_source"]),
+                             ("0.005", "rate_derived"))
+            self.assertEqual((by_tid["t-upgrade"]["fee_amount"], by_tid["t-upgrade"]["fee_source"],
+                              by_tid["t-upgrade"]["fee_usd"]),
+                             ("0.004", "rate_derived", None))
+            self.assertEqual((by_tid["t-unk-rate"]["fee_amount"], by_tid["t-unk-rate"]["fee_source"],
+                              by_tid["t-unk-rate"]["fee_usd"]),
+                             ("0.005", "rate_derived", None))
+            self.assertEqual(by_tid["t-unk-miss"]["fee_source"], "missing")
+            self.assertEqual((by_tid["t-ws-reported"]["fee_amount"], by_tid["t-ws-reported"]["fee_usd"],
+                              by_tid["t-ws-reported"]["fee_source"]),
+                             ("0.005", None, "unknown"))
+            cov = res["coverage"]["hedge"]
+            self.assertEqual((cov["usd_fee_count"], cov["observed_fees_usd"]), (0, None))

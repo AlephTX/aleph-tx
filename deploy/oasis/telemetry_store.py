@@ -43,7 +43,13 @@ UNIT_EXCHANGE_FILTERS = {
 }
 SEQUENTIAL_PRIMARY = {"arcus_lighter_basis": "arcus", "trade_xyz_lighter_basis": "trade_xyz",
                       "entropy_lighter_basis": "entropy"}
-BASIS_FILL_SOURCES = {("arcus_lighter_basis", "primary"): ("arcus", "arcus_order_fills")}
+BASIS_FILL_SOURCES = {
+    ("arcus_lighter_basis", "primary"): ("arcus", "arcus_order_fills"),
+    ("arcus_lighter_basis", "hedge"): ("lighter", "lighter_ws_fills"),
+    ("entropy_lighter_basis", "hedge"): ("lighter", "lighter_ws_fills"),
+    ("trade_xyz_lighter_basis", "hedge"): ("lighter", "lighter_ws_fills"),
+}
+BASIS_REPORTED_FEE_SOURCES = {"arcus_order_fills"}
 BASIS_EQUITY_FRESH_MS = 120_000
 # A replacement of a known singleton systemd runner sets an upper bound on the old
 # session. An interactive session, silence, or another service on the same account cannot.
@@ -460,10 +466,17 @@ class TelemetryStore:
         if fee_asset and fee_asset.upper() == "USD":
             fee_asset = "USD"
         fee_amount = basis_decimal(r.get("fee_amount"))
-        fee_usd = basis_decimal(r.get("fee_usd")) if fee_asset == quote_asset == "USD" \
-            and r.get("fee_source") == "reported" else None
+        fee_usd = basis_decimal(r.get("fee_usd")) if (
+            source in BASIS_REPORTED_FEE_SOURCES and fee_asset == quote_asset == "USD"
+            and r.get("fee_source") == "reported"
+        ) else None
         if fee_usd != fee_amount:
             fee_usd = None
+        raw_fee_source = r.get("fee_source")
+        fee_source = ("reported" if fee_usd is not None
+                      else "rate_derived" if raw_fee_source == "rate_derived" and fee_amount is not None
+                      else "missing" if raw_fee_source == "missing"
+                      else "unknown")
         exchange_ts = integer(positive_int(r.get("exchange_ts_ms")), None)
         self.db.execute(
             "INSERT INTO basis_fills (session_id,offset,ts_ms,exchange_ts_ms,network,leg,venue,"
@@ -472,7 +485,11 @@ class TelemetryStore:
             " ON CONFLICT(session_id,leg,venue,account_id,market_id,order_id,trade_id) DO UPDATE SET"
             " fee_amount=coalesce(fee_amount,excluded.fee_amount), fee_asset=coalesce(fee_asset,excluded.fee_asset),"
             " fee_usd=coalesce(fee_usd,excluded.fee_usd),"
-            " fee_source=CASE WHEN fee_usd IS NULL THEN excluded.fee_source ELSE fee_source END"
+            " fee_source=CASE WHEN fee_usd IS NULL AND (excluded.fee_usd IS NOT NULL"
+            " OR (fee_amount IS NULL AND excluded.fee_amount IS NOT NULL)"
+            " OR (fee_source='unknown' AND (excluded.fee_source='rate_derived'"
+            " OR (excluded.fee_source='missing' AND fee_amount IS NULL))))"
+            " THEN excluded.fee_source ELSE fee_source END"
             " WHERE side=excluded.side AND price=excluded.price AND size=excluded.size"
             " AND quote_asset IS excluded.quote_asset"
             " AND (fee_amount IS NULL OR fee_amount=excluded.fee_amount)"
@@ -480,7 +497,7 @@ class TelemetryStore:
             (sid, offset, ts, exchange_ts, session["network"], leg, venue, acct, market, order_id, trade_id,
              venue_id(r.get("client_order_id")), source, r["side"], decimal_text(price), decimal_text(size),
              decimal_text(notional), quote_asset, decimal_text(fee_amount), fee_asset, decimal_text(fee_usd),
-             "reported" if fee_usd is not None else "unknown"))
+             fee_source))
         # A fresh delivery, even of an old trade, is evidence that the source session still wrote at ts.
         # Account snapshot freshness continues to use the independently observed account time.
         self.db.execute("UPDATE sessions SET basis_last_fill_report_ms=? WHERE session_id=?"
@@ -870,7 +887,9 @@ class TelemetryStore:
             lighter.update(realized="unknown", fees="unknown", unrealized="unknown", quality="unknown")
             net = total = unrealized = None
         if sequential_primary is not None:
-            missing.append("lighter_hedge_fill_ledger")
+            has_hedge_source = (session["exchange"], "hedge") in BASIS_FILL_SOURCES \
+                and session.get("hedge_account") is not None and session.get("hedge_market_id") is not None
+            missing.append("lighter_hedge_fill_ledger_incomplete" if has_hedge_source else "lighter_hedge_fill_ledger")
             hedge.update(realized="unknown", fees="unknown", unrealized="unknown", quality="unknown")
             hedge_net = hedge_total = hedge_unrealized = None
         start_equity = snapshot["session_start_equity"] if snapshot else 0.0

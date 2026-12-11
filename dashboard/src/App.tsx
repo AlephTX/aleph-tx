@@ -173,7 +173,8 @@ export default function App() {
 
           <Headline summary={summary.data} />
           <p className="px-1 text-xs text-muted">
-            {session?.basis_fill_coverage?.primary.coverage === 'partial'
+            {session?.basis_fill_coverage?.primary.coverage === 'partial' ||
+            session?.basis_fill_coverage?.hedge.coverage === 'partial'
               ? '账户观测提供双腿仓位与权益。可核验的逐笔成交见执行页，两腿成交账本覆盖不完整，交易盈亏与总成交额未知。'
               : accountSnapshotsOnly
               ? '双腿仓位与权益来自通过对账校验的账户观测。该会话尚未接入两腿成交账本，交易盈亏与成交额未知。'

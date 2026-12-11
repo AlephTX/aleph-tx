@@ -78,6 +78,7 @@ const MISSING: Record<string, string> = {
   trade_xyz_fill_ledger: '缺少 TradeXYZ 主腿成交账本',
   entropy_fill_ledger: '缺少 Entropy 主腿成交账本',
   lighter_hedge_fill_ledger: '缺少 Lighter 对冲腿成交账本',
+  lighter_hedge_fill_ledger_incomplete: 'Lighter 对冲腿逐笔成交覆盖不完整',
   lighter_actual_fee: 'Lighter 手续费按成交声明费率估算，非实际扣款',
   lighter_fee_rate: '部分 Lighter 成交费率缺失或无效，手续费未知',
   lighter_fee_source: '旧记录 Lighter 手续费来源未知',

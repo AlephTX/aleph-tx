@@ -29,3 +29,21 @@ it('shows observed partial fills of one order and preserves the currency of a re
   expect(screen.getByText('-0.50000000000000000001 USDC')).toBeTruthy()
   expect(screen.getByText('—')).toBeTruthy()
 })
+
+it('renders verified Lighter hedge fills when hedge coverage is partial', () => {
+  const empty = { observed_count: 0, usd_count: 0, observed_notional_usd: null,
+    usd_fee_count: 0, observed_fees_usd: null }
+  const coverage: BasisFillCoverage = {
+    primary: { ...empty, coverage: 'partial', observed_count: 1 },
+    hedge: { ...empty, coverage: 'partial', observed_count: 1 },
+  }
+  query.mockReturnValue({ data: { coverage, fills: [{
+    session_id: 's-hedge', offset: 120, venue: 'lighter', leg: 'hedge',
+    order_id: 'tx-hedge-1', trade_id: '701', side: 'sell', exchange_ts_ms: 2000,
+    price: '50', size: '0.4', quote_asset: 'USD', fee_amount: '0.004', fee_asset: 'USD',
+  }] } })
+  render(<BasisFills session="s-hedge" coverage={coverage} />)
+  expect(screen.getByText('对冲腿 · 已记录 1 笔，覆盖不完整')).toBeTruthy()
+  expect(screen.getByText('lighter · 对冲腿')).toBeTruthy()
+  expect(screen.getByText('0.004 USD')).toBeTruthy()
+})
