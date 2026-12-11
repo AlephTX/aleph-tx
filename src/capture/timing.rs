@@ -80,6 +80,20 @@ pub struct CaptureTiming {
     pub available_monotonic_ns: u64,
 }
 
+fn is_multiplexed_worker_source(source: &str) -> bool {
+    matches!(
+        source,
+        "arcus_funding"
+            | "hyperliquid"
+            | "hyperliquid_trades"
+            | "hyperliquid_funding"
+            | "hyperliquid_snapshot"
+            | "arcus_trades"
+            | "arcus_snapshot"
+            | "bulk_snapshot"
+    )
+}
+
 #[derive(Default)]
 pub(super) struct PreciseClockAudit {
     run_id: Option<String>,
@@ -128,13 +142,10 @@ impl PreciseClockAudit {
             self.run_id = Some(t.run_id.clone());
             self.origin_ns = i128::from(aw) - i128::from(am);
         }
-        // One funding poller multiplexes every configured Arcus market. Its disconnect
-        // has no market and closes the epoch for all subsequent publications.
-        let worker_market = if source == "arcus_funding" {
-            None
-        } else {
-            market
-        };
+        // Multiplexed pollers and multi-market sockets emit unmarketed disconnects that
+        // close the epoch for every configured market carried by that worker.
+        let multiplexed = is_multiplexed_worker_source(source);
+        let worker_market = if multiplexed { None } else { market };
         let key = (source.to_owned(), worker_market.map(str::to_owned));
         let prior_epoch = self.epochs.get(&key).copied().unwrap_or(0);
         ensure!(
@@ -149,7 +160,7 @@ impl PreciseClockAudit {
         self.sequence = t.sequence;
         self.last_wall_ns = aw;
         self.last_mono_ns = am;
-        let minimum_next_epoch = if source == "arcus_funding" && event == "disconnect" {
+        let minimum_next_epoch = if multiplexed && event == "disconnect" {
             t.connection_epoch
                 .checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("capture epoch overflow"))?

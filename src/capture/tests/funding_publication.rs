@@ -231,3 +231,100 @@ fn precise_arcus_funding_uses_one_worker_epoch_for_all_markets() {
         format!("{:#}", compile_rows(&rows).unwrap_err()).contains("epoch or clock continuity")
     );
 }
+
+#[test]
+fn precise_multiplexed_workers_enforce_post_disconnect_epoch_while_per_market_stays_isolated() {
+    let timed = |rows: &mut [Value], epochs: &[u64]| {
+        for (seq, (record, &epoch)) in rows.iter_mut().zip(epochs).enumerate() {
+            let at = record["received_at_ms"].as_u64().unwrap();
+            let mono = (at - T + 1) * 1_000_000;
+            record["capture_timing"] = json!({
+                "run_id": "1234567890abcdef1234567890abcdef",
+                "sequence": seq + 1,
+                "connection_epoch": epoch,
+                "receipt_wall_ns": at * 1_000_000,
+                "available_wall_ns": at * 1_000_000,
+                "receipt_monotonic_ns": mono,
+                "available_monotonic_ns": mono,
+            });
+        }
+    };
+    let compile_rows = |rs: &[Value]| {
+        compile_with_options(
+            &config(),
+            true,
+            text(rs).as_bytes(),
+            &mut Vec::new(),
+            &VenueRegistry::default(),
+        )
+    };
+
+    for (source, extra) in [
+        (
+            "hyperliquid_funding",
+            json!({
+                "market": "ETH",
+                "request_sent_at_ms": T + 2,
+                "payload": {"query": {"coin": "ETH", "startTime": T - 1000, "endTime": T + 2}, "data": []}
+            }),
+        ),
+        (
+            "hyperliquid",
+            json!({
+                "market": "ETH",
+                "payload": {
+                    "channel": "bbo",
+                    "data": {"coin": "ETH", "time": T + 3, "bbo": [{"px": "1999", "sz": "1"}, {"px": "2001", "sz": "1"}]}
+                }
+            }),
+        ),
+        (
+            "arcus_trades",
+            json!({
+                "market": "ALPHA-USD",
+                "payload": {"channel": "trades", "id": "ALPHA-USD", "contents": []}
+            }),
+        ),
+    ] {
+        let mut msg = row(source, T + 3, extra["payload"].clone());
+        msg["market"] = extra["market"].clone();
+        if let Some(sent) = extra.get("request_sent_at_ms") {
+            msg["request_sent_at_ms"] = sent.clone();
+        }
+        let mut rows = vec![
+            lighter(T, T - 1, 10, 0, true),
+            hl("hyperliquid", T),
+            json!({"source": source, "event": "disconnect", "received_at_ms": T + 1, "available_at_ms": T + 1}),
+            msg,
+            footer(T + 4),
+        ];
+        let mut stale = rows.clone();
+        timed(&mut stale, &[1, 1, 1, 1, 0]);
+        assert!(
+            format!("{:#}", compile_rows(&stale).unwrap_err())
+                .contains("epoch or clock continuity"),
+            "{source} allowed stale epoch=1 after disconnect"
+        );
+        timed(&mut rows, &[1, 1, 1, 2, 0]);
+        assert_eq!(compile_rows(&rows).unwrap().precise_records, Some(5));
+    }
+
+    // Per-market binance disconnects are isolated by market.
+    let mut binance_rows = vec![
+        lighter(T, T - 1, 10, 0, true),
+        hl("hyperliquid", T),
+        json!({"source": "binance", "event": "disconnect", "market": "BTCUSDT", "received_at_ms": T + 1, "available_at_ms": T + 1}),
+        row(
+            "binance",
+            T + 2,
+            json!({"stream": "ethusdt@bookTicker", "data": {"u": 1, "s": "ETHUSDT", "b": "2000", "B": "1", "a": "2001", "A": "1"}}),
+        ),
+        footer(T + 3),
+    ];
+    binance_rows[3]["market"] = json!("ETHUSDT");
+    timed(&mut binance_rows, &[1, 1, 1, 1, 0]);
+    assert_eq!(
+        compile_rows(&binance_rows).unwrap().precise_records,
+        Some(5)
+    );
+}

@@ -218,6 +218,27 @@ class QuantLakehouseTests(unittest.TestCase):
         self.assertEqual(fnd_rows[0]["raw_source"], "arcus_funding")
         self.assertEqual(fnd_rows[0]["venue"], "arcus")
         self.assertEqual(fnd_rows[0]["market"], "BTC-USD")
+
+        # Multiplexed sources (hyperliquid, hyperliquid_funding, arcus_trades) also require epoch >= 2
+        # after disconnect, whereas per-market binance keeps BTCUSDT disconnects isolated from ETHUSDT.
+        from scripts.capture_timing import ClockAudit
+
+        for src, mkt in (
+            ("hyperliquid_funding", "ETH"),
+            ("hyperliquid", "ETH"),
+            ("arcus_trades", "NVDA-USD"),
+        ):
+            good = ClockAudit()
+            good.observe(self._timed_row(1, src, "disconnect", 10, epoch=1))
+            good.observe(self._timed_row(2, src, "message", 20, market=mkt, epoch=2))
+            stale = ClockAudit()
+            stale.observe(self._timed_row(1, src, "disconnect", 10, epoch=1))
+            with self.assertRaisesRegex(ValueError, "epoch or clock continuity failed"):
+                stale.observe(self._timed_row(2, src, "message", 20, market=mkt, epoch=1))
+
+        per_market = ClockAudit()
+        per_market.observe(self._timed_row(1, "binance", "disconnect", 10, market="BTCUSDT", epoch=1))
+        per_market.observe(self._timed_row(2, "binance", "message", 20, market="ETHUSDT", epoch=1))
         self.assertAlmostEqual(fnd_rows[0]["funding_rate_bps_f64"], 1.5)
 
     def test_duckdb_checks_digest_of_zero_row_table_before_writing(self) -> None:
