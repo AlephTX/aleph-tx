@@ -14,6 +14,7 @@ import fcntl
 import hashlib
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -26,7 +27,8 @@ _PRIVATE_KEY_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 _BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._\-]{12,}")
 _ACCOUNT_INDEX_RE = re.compile(r"\b(?:account_index|LIGHTER_ACCOUNT_INDEX|ARCUS_ACCOUNT_INDEX)\s*[=:]\s*\d+\b")
 _ENV_SECRET_RE = re.compile(
-    r"\b(?:[A-Z0-9_]*(?:PRIVATE_KEY|SECRET|API_KEY|CONTROL_TOKEN|PASSWORD)[A-Z0-9_]*)\s*=\s*(?:0x)?[A-Za-z0-9+/_=\-]{16,}"
+    r"""\b(?:[A-Za-z0-9_]*(?:PRIVATE_KEY|SECRET|API_KEY|CONTROL_TOKEN|PASSWORD)[A-Za-z0-9_]*)\s*["']?\s*[=:]\s*["']?(?:0x)?[A-Za-z0-9+/_=\-]{16,}["']?""",
+    re.IGNORECASE,
 )
 _IPV4_RE = re.compile(r"(?<![.\d])(\d{1,3}(?:\.\d{1,3}){3})(?![.\d])")
 
@@ -48,18 +50,15 @@ def parse_handoff(text: str) -> tuple[int, list[str], str]:
     for line in body_lines:
         if line.startswith("### "):
             if cur:
-                entries.append("".join(cur).strip("\n"))
+                entries.append("".join(cur))
             cur = [line]
         elif cur:
-            if line.strip() == "---" and any(ln.strip() for ln in cur[1:]):
-                entries.append("".join(cur).rstrip("\n"))
-                cur = []
-            else:
-                cur.append(line)
+            cur.append(line)
     if cur:
-        entries.append("".join(cur).rstrip("\n"))
+        entries.append("".join(cur))
 
-    # Strip trailing horizontal separators from each entry block cleanly.
+    # Strip trailing horizontal separators only at the end of each entry block so
+    # internal `---` dividers inside an entry are preserved verbatim.
     cleaned_entries: list[str] = []
     for entry in entries:
         entry_lines = entry.splitlines()
@@ -129,6 +128,10 @@ def validate_handoff(
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
+    try:
+        target_mode = path.stat().st_mode & 0o777
+    except FileNotFoundError:
+        target_mode = 0o644
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     tmp_path = Path(tmp_name)
     try:
@@ -136,7 +139,7 @@ def _atomic_write_text(path: Path, content: str) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(tmp_path, 0o644)
+        os.chmod(tmp_path, target_mode)
         os.replace(tmp_path, path)
     except Exception:
         try:
@@ -146,16 +149,41 @@ def _atomic_write_text(path: Path, content: str) -> None:
         raise
 
 
+def _resolve_target_path(path: Path, *, must_exist: bool, create_parent: bool = False) -> Path:
+    if path.is_symlink() and not path.exists():
+        raise ValueError(f"refusing dangling symlink: {path}")
+    if must_exist:
+        return path.resolve(strict=True)
+    parent = path.parent.resolve(strict=False)
+    if create_parent:
+        parent.mkdir(parents=True, exist_ok=True)
+    resolved_parent = parent.resolve(strict=create_parent)
+    if path.is_symlink():
+        return path.resolve(strict=True)
+    return resolved_parent / path.name
+
+
+def _parse_sync_dest(sync_dest: str) -> tuple[str, str]:
+    if ":" not in sync_dest:
+        raise ValueError(f"invalid --sync-dest: {sync_dest}")
+    host, remote_path = sync_dest.split(":", 1)
+    if not host or host.startswith("-") or any(ch.isspace() for ch in host):
+        raise ValueError(f"invalid --sync-dest host: {sync_dest}")
+    if not remote_path or remote_path.endswith("/") or any(ch in remote_path for ch in ("\n", "\r", "\x00")):
+        raise ValueError(f"invalid --sync-dest remote path: {sync_dest}")
+    return host, remote_path
+
+
 def _append_archive(archive_path: Path, overflow_entries: list[str]) -> None:
     if not overflow_entries:
         return
-    archive_path.parent.mkdir(parents=True, exist_ok=True)
-    existing = archive_path.read_text(encoding="utf-8") if archive_path.exists() else ""
+    resolved_archive = _resolve_target_path(archive_path, must_exist=False, create_parent=True)
+    existing = resolved_archive.read_text(encoding="utf-8") if resolved_archive.exists() else ""
     chunk = "\n\n".join(entry.strip() for entry in overflow_entries) + "\n"
     prefix = ""
     if existing and not existing.endswith("\n\n"):
         prefix = "\n" if existing.endswith("\n") else "\n\n"
-    _atomic_write_text(archive_path, existing + prefix + chunk)
+    _atomic_write_text(resolved_archive, existing + prefix + chunk)
 
 
 def prepend_handoff_entry(
@@ -169,14 +197,38 @@ def prepend_handoff_entry(
     sync_dest: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Atomically prepend one Section-2 entry under flock, archive overflow, validate, and optionally sync."""
-    normalized_entry = new_entry_text.strip()
+    normalized_lines = new_entry_text.strip().splitlines()
+    while normalized_lines and normalized_lines[-1].strip() in ("", "---"):
+        normalized_lines.pop()
+    normalized_entry = "\n".join(normalized_lines)
     if not normalized_entry.startswith("### "):
         return 1, {"passed": False, "errors": ["new entry must start with '### '"]}
+    if any(ln.startswith(("## ", "### ")) for ln in normalized_lines[1:]):
+        return 1, {"passed": False, "errors": ["new entry must not contain extra '## ' or '### ' headings"]}
 
-    lock_path = file_path.with_name(f"{file_path.name}.lock")
-    with lock_path.open("a+", encoding="utf-8") as lock_fh:
+    parsed_sync: tuple[str, str] | None = None
+    if sync_dest is not None:
+        try:
+            parsed_sync = _parse_sync_dest(sync_dest)
+        except ValueError as exc:
+            return 1, {"passed": False, "errors": [str(exc)]}
+
+    try:
+        resolved_file = _resolve_target_path(file_path, must_exist=True)
+        resolved_archive = _resolve_target_path(archive_path, must_exist=False) if archive_path else archive_path
+    except (OSError, ValueError) as exc:
+        return 1, {"passed": False, "errors": [str(exc)]}
+
+    lock_path = resolved_file.with_name(f"{resolved_file.name}.lock")
+    lock_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        lock_fd = os.open(lock_path, lock_flags, 0o644)
+    except OSError as exc:
+        return 1, {"passed": False, "errors": [f"cannot open lock file {lock_path}: {exc}"]}
+
+    with os.fdopen(lock_fd, "a+", encoding="utf-8") as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-        current_text = file_path.read_text(encoding="utf-8")
+        current_text = resolved_file.read_text(encoding="utf-8")
         current_sha = _file_sha256(current_text)
         if expect_sha256 and current_sha != expect_sha256.strip().lower():
             return 2, {
@@ -193,21 +245,23 @@ def prepend_handoff_entry(
         overflow = updated_entries[max_sec2_entries:]
 
         new_text = prefix.rstrip("\n") + "\n\n" + "\n\n---\n\n".join(kept) + "\n\n---\n"
+        _, roundtrip_entries, _ = parse_handoff(new_text)
+        if not roundtrip_entries or roundtrip_entries[0] != normalized_entry:
+            return 1, {"passed": False, "errors": ["new entry did not round-trip cleanly through parser"]}
+
         report = validate_handoff(new_text, max_sec1_lines=max_sec1_lines, max_sec2_entries=max_sec2_entries)
         if not report["passed"]:
             return 1, report
 
-        _append_archive(archive_path, overflow)
-        _atomic_write_text(file_path, new_text)
+        _append_archive(resolved_archive, overflow)
+        _atomic_write_text(resolved_file, new_text)
 
         remote_sha = None
-        if sync_dest:
-            if ":" not in sync_dest:
-                return 1, {**report, "passed": False, "errors": [f"invalid --sync-dest: {sync_dest}"]}
-            host, remote_path = sync_dest.split(":", 1)
-            subprocess.run(["scp", "-q", str(file_path), sync_dest], check=True)
+        if parsed_sync is not None and sync_dest is not None:
+            host, remote_path = parsed_sync
+            subprocess.run(["scp", "-q", "--", str(resolved_file), sync_dest], check=True)
             sha_proc = subprocess.run(
-                ["ssh", host, "sha256sum", remote_path],
+                ["ssh", "--", host, f"sha256sum -- {shlex.quote(remote_path)}"],
                 capture_output=True,
                 text=True,
                 check=True,

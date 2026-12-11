@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import handoff_guard  # noqa: E402
@@ -100,6 +101,127 @@ class HandoffGuardTest(unittest.TestCase):
             )
             cli_out = json.loads(proc.stdout)
             self.assertTrue(cli_out["passed"])
+
+    def test_internal_divider_worktree_symlink_permissions_sync_and_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shared_dir = root / "main"
+            wt_dir = root / "worktree"
+            shared_dir.mkdir()
+            wt_dir.mkdir()
+
+            shared_handoff = shared_dir / "AGENT_HANDOFF.md"
+            wt_handoff = wt_dir / "AGENT_HANDOFF.md"
+            archive = shared_dir / "overflow.md"
+            initial = _make_handoff(sec1_pad=3, n_entries=2)
+            shared_handoff.write_text(initial, encoding="utf-8")
+            shared_handoff.chmod(0o600)
+            wt_handoff.symlink_to(shared_handoff)
+
+            # Invalid --sync-dest must reject before mutating local files.
+            entry_with_divider = (
+                "### [2026-12-12 11:00 CST] Entry With Internal Divider\n\n"
+                "- before divider\n\n---\n\n- preserved after divider"
+            )
+            for bad_dest in ("no_colon", "-oProxyCommand=evil:path", "aleph:", "aleph:dir/"):
+                code_bad, err_bad = handoff_guard.prepend_handoff_entry(
+                    wt_handoff,
+                    archive,
+                    entry_with_divider,
+                    sync_dest=bad_dest,
+                )
+                self.assertEqual(code_bad, 1, bad_dest)
+                self.assertEqual(shared_handoff.read_text(encoding="utf-8"), initial)
+
+            # Prepending via worktree symlink keeps symlink intact, preserves 0o600, and keeps post-divider text.
+            code_ok, rep_ok = handoff_guard.prepend_handoff_entry(
+                wt_handoff,
+                archive,
+                entry_with_divider,
+            )
+            self.assertEqual(code_ok, 0, rep_ok)
+            self.assertTrue(wt_handoff.is_symlink())
+            self.assertEqual(shared_handoff.stat().st_mode & 0o777, 0o600)
+            self.assertTrue((shared_dir / "AGENT_HANDOFF.md.lock").exists())
+            self.assertFalse((wt_dir / "AGENT_HANDOFF.md.lock").exists())
+
+            # Second prepend must parse the first entry losslessly including text after its internal `---`.
+            code_ok2, _ = handoff_guard.prepend_handoff_entry(
+                wt_handoff,
+                archive,
+                "### [2026-12-12 12:00 CST] Followup",
+                max_sec2_entries=2,
+            )
+            self.assertEqual(code_ok2, 0)
+            self.assertIn("- preserved after divider", shared_handoff.read_text(encoding="utf-8"))
+
+            # Symlinked lock file and dangling archive symlink must fail closed.
+            (shared_dir / "AGENT_HANDOFF.md.lock").unlink()
+            (shared_dir / "AGENT_HANDOFF.md.lock").symlink_to(shared_dir / "other")
+            code_lock, _ = handoff_guard.prepend_handoff_entry(
+                wt_handoff,
+                archive,
+                "### [2026-12-12 13:00 CST] Blocked Lock",
+            )
+            self.assertEqual(code_lock, 1)
+            (shared_dir / "AGENT_HANDOFF.md.lock").unlink()
+
+            dangling_archive = shared_dir / "dangling.md"
+            dangling_archive.symlink_to(shared_dir / "does_not_exist.md")
+            code_arch, _ = handoff_guard.prepend_handoff_entry(
+                wt_handoff,
+                dangling_archive,
+                "### [2026-12-12 13:05 CST] Blocked Archive",
+                max_sec2_entries=1,
+            )
+            self.assertEqual(code_arch, 1)
+
+            # Lowercase / colon / quoted secrets must be caught.
+            for secret_line in (
+                'private_key: 0x0123456789abcdef0123',
+                '"api_key": "secret_value_12345678"',
+            ):
+                res_s = handoff_guard.validate_handoff(initial + f"\n- {secret_line}\n")
+                self.assertFalse(res_s["passed"], secret_line)
+
+            # Conflict exit 2 must not create missing archive parent directories.
+            nonexistent_archive = root / "nested" / "missing" / "overflow.md"
+            code_conf, _ = handoff_guard.prepend_handoff_entry(
+                wt_handoff,
+                nonexistent_archive,
+                "### [2026-12-12 13:10 CST] Conflict",
+                expect_sha256="0" * 64,
+            )
+            self.assertEqual(code_conf, 2)
+            self.assertFalse((root / "nested").exists())
+
+            # Remote sync quotes remote_path safely and passes `--` option terminators.
+            cur_sha = handoff_guard.validate_handoff(shared_handoff.read_text(encoding="utf-8"))["sha256"]
+            with mock.patch("handoff_guard.subprocess.run") as mock_run:
+                expected_sha: list[str] = []
+
+                def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                    if cmd[0] == "scp":
+                        expected_sha.append(
+                            handoff_guard.validate_handoff(shared_handoff.read_text(encoding="utf-8"))["sha256"]
+                        )
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    return subprocess.CompletedProcess(cmd, 0, f"{expected_sha[0]}  remote\n", "")
+
+                mock_run.side_effect = fake_run
+                code_sync, rep_sync = handoff_guard.prepend_handoff_entry(
+                    wt_handoff,
+                    archive,
+                    "### [2026-12-12 13:15 CST] Synced",
+                    expect_sha256=cur_sha,
+                    sync_dest="aleph:sub dir/my handoff.md",
+                )
+                self.assertEqual(code_sync, 0, rep_sync)
+                scp_cmd = mock_run.call_args_list[0].args[0]
+                ssh_cmd = mock_run.call_args_list[1].args[0]
+                self.assertEqual(scp_cmd[:3], ["scp", "-q", "--"])
+                self.assertEqual(ssh_cmd[:3], ["ssh", "--", "aleph"])
+                self.assertEqual(ssh_cmd[3], "sha256sum -- 'sub dir/my handoff.md'")
 
 
 if __name__ == "__main__":
