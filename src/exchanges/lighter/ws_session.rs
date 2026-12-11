@@ -346,9 +346,34 @@ impl LighterWsSession {
             .late_post_outcomes
             .extend(self.pending_late_outcomes.drain(..));
 
-        while let Ok(ev) = self.private_rx.try_recv() {
-            summary.events_processed += 1;
-            self.apply_private_event(ev, &mut summary);
+        loop {
+            match self.private_rx.try_recv() {
+                Ok(ev) => {
+                    summary.events_processed += 1;
+                    self.apply_private_event(ev, &mut summary);
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    if self.connected
+                        || self.orders_snapshot_received
+                        || self.positions_snapshot_received
+                    {
+                        let hint = self
+                            .watermarks
+                            .fallback_hint(self.domain, self.account_index);
+                        self.apply_private_event(
+                            LighterPrivateWsEvent::StreamLost {
+                                domain: self.domain,
+                                connection_epoch: self.connection_epoch,
+                                reason: "private WS event channel disconnected".into(),
+                                fallback_hint: hint,
+                            },
+                            &mut summary,
+                        );
+                    }
+                    break;
+                }
+            }
         }
         loop {
             match self.exec_rx.try_recv() {

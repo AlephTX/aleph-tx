@@ -76,6 +76,12 @@ missing Lighter venue clock on the REST fallback leaves that leg's markout
 empty. A valid primary-leg mark can still be recorded. Missing or late labels
 count against coverage when comparing routes.
 
+If the Lighter private event channel closes, new entries wait for reconciliation.
+A venue rejection with code `21104` also invalidates that signing key's cached
+nonce. Repeated reports of the rejected nonce leave the key waiting. An
+independently validated, different REST `nextNonce` or an advancing private
+watermark can resume signing. The rejection is tracked for the current process.
+
 ## 4. Emergency Kill Switch, Cancel Semantics & Restart Barrier
 
 - **Kill Switch (`kill_switch_path`, e.g. `state/KILL_SWITCH`)**:

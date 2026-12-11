@@ -3,8 +3,9 @@
 
 use super::pre_send::{PlaceOrderPreSendError, SignedOrderIdentity};
 use super::{
-    LighterCredentials, LighterTrading, MarketDetail, SigningLane, SubmissionGuard,
-    cancel_order_intent_digest, is_invalid_nonce_rejection, is_uncertain,
+    LighterCredentials, LighterTrading, MarketDetail, NonceReuseWatchdog, RejectedLaneNonce,
+    SigningLane, SubmissionGuard, cancel_order_intent_digest, is_invalid_nonce_rejection,
+    is_uncertain,
 };
 use crate::exchanges::lighter::private_ws::LighterAuthProvider;
 use crate::exchanges::lighter::ws_session::{
@@ -142,6 +143,59 @@ async fn fetch_market_details_waf_aware(
         return Ok(market);
     }
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("orderBookDetails failed")))
+}
+
+impl NonceReuseWatchdog {
+    pub(super) fn note_invalid_nonce(&mut self, nonce: i64, ws_candidate_floor: Option<i64>) {
+        self.rejected_nonce = Some(RejectedLaneNonce {
+            nonce,
+            ws_candidate_floor,
+        });
+    }
+
+    fn validate_ws_nonce(&self, nonce: i64) -> Result<()> {
+        if let Some(rejected) = &self.rejected_nonce {
+            anyhow::ensure!(
+                rejected
+                    .ws_candidate_floor
+                    .is_some_and(|floor| nonce > floor)
+                    && nonce > rejected.nonce,
+                "WS next nonce {nonce} lacks new evidence after rejection on key {}",
+                self.api_key_index
+            );
+        }
+        self.validate_server_nonce(nonce)
+    }
+}
+
+impl SigningLane {
+    async fn finish_ws_rejection(
+        &self,
+        nonce: i64,
+        code: Option<i32>,
+        message: &str,
+        ws: &LighterWsSession,
+    ) {
+        let invalid_nonce = is_invalid_nonce_ws(code, message);
+        match self.lock_watchdog() {
+            Ok(mut watchdog) => {
+                watchdog.release_definitively_unconsumed(nonce);
+                if invalid_nonce {
+                    let seen = ws
+                        .high_water_nonce(self.api_key_index)
+                        .map_or(nonce, |high| high.saturating_add(1));
+                    watchdog.note_invalid_nonce(nonce, Some(seen));
+                }
+            }
+            Err(err) => {
+                tracing::error!(%err, "Lighter rejected nonce could not be released");
+                return;
+            }
+        }
+        if !invalid_nonce {
+            *self.nonce_init.lock().await = true;
+        }
+    }
 }
 
 impl LighterTrading {
@@ -306,10 +360,7 @@ impl LighterTrading {
                 .high_water_nonce(api_key)
                 .and_then(|hw| hw.checked_add(1))
                 && next_nonce > ambiguous_nonce
-                && lane
-                    .lock_watchdog()?
-                    .validate_server_nonce(next_nonce)
-                    .is_ok()
+                && lane.lock_watchdog()?.validate_ws_nonce(next_nonce).is_ok()
             {
                 lane.nonce.store(next_nonce, Ordering::Release);
                 *lane.nonce_init.lock().await = true;
@@ -332,7 +383,7 @@ impl LighterTrading {
                 server_nonce > ambiguous_nonce,
                 "server nonce {server_nonce} did not advance past ambiguous_nonce {ambiguous_nonce}; keeping lane {api_key} Reconciling"
             );
-            lane.lock_watchdog()?.validate_server_nonce(server_nonce)?;
+            lane.lock_watchdog()?.accept_rest_nonce(server_nonce)?;
             lane.nonce.store(server_nonce, Ordering::Release);
             *lane.nonce_init.lock().await = true;
             ws_session.try_clear_reconciling(api_key, server_nonce)?;
@@ -349,7 +400,7 @@ impl LighterTrading {
                 .high_water_nonce(api_key)
                 .and_then(|hw| hw.checked_add(1))
             {
-                match lane.lock_watchdog()?.validate_server_nonce(candidate) {
+                match lane.lock_watchdog()?.validate_ws_nonce(candidate) {
                     Ok(()) => {
                         lane.nonce.store(candidate, Ordering::Release);
                         *init_guard = true;
@@ -380,7 +431,7 @@ impl LighterTrading {
                 return Err(err);
             }
         };
-        lane.lock_watchdog()?.validate_server_nonce(server_nonce)?;
+        lane.lock_watchdog()?.accept_rest_nonce(server_nonce)?;
         lane.nonce.store(server_nonce, Ordering::Release);
         *init_guard = true;
         Ok(server_nonce)
@@ -528,10 +579,8 @@ impl LighterTrading {
                     });
                 }
                 Ok(LighterWsTxOutcome::DefinitiveRejectedUnconsumed { code, message }) => {
-                    lane.release_unconsumed_nonce(nonce);
-                    if !is_invalid_nonce_ws(code, &message) {
-                        *lane.nonce_init.lock().await = true;
-                    }
+                    lane.finish_ws_rejection(nonce, code, &message, ws_session)
+                        .await;
                     if let Some(ref tracker) = self.order_tracker {
                         tracker.mark_failed(client_order_index);
                     }
@@ -670,10 +719,8 @@ impl LighterTrading {
                     return Ok(());
                 }
                 Ok(LighterWsTxOutcome::DefinitiveRejectedUnconsumed { code, message }) => {
-                    lane.release_unconsumed_nonce(nonce);
-                    if !is_invalid_nonce_ws(code, &message) {
-                        *lane.nonce_init.lock().await = true;
-                    }
+                    lane.finish_ws_rejection(nonce, code, &message, ws_session)
+                        .await;
                     bail!("Lighter WS cancel rejected: {message}");
                 }
                 Ok(LighterWsTxOutcome::RateLimited { message, .. }) => {

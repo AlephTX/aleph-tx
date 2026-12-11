@@ -576,6 +576,13 @@ struct NonceHighWaterRecord {
     highest_committed_nonce: i64,
 }
 
+#[derive(Debug)]
+struct RejectedLaneNonce {
+    nonce: i64,
+    // None for a REST-only rejection where no contemporaneous WS cursor was available.
+    ws_candidate_floor: Option<i64>,
+}
+
 /// Per-API-key defense-in-depth guard against same-`(api_key_index, nonce)`
 /// conflicting payload reuse and server nonce regression.
 #[derive(Debug)]
@@ -584,6 +591,7 @@ pub struct NonceReuseWatchdog {
     chain_id: i32,
     api_key_index: i64,
     highest_committed_nonce: Option<i64>,
+    rejected_nonce: Option<RejectedLaneNonce>,
     pending: BTreeMap<i64, [u8; 32]>,
     committed_digests: VecDeque<(i64, [u8; 32])>,
     high_water_path: Option<PathBuf>,
@@ -601,6 +609,7 @@ impl NonceReuseWatchdog {
             chain_id,
             api_key_index,
             highest_committed_nonce: None,
+            rejected_nonce: None,
             pending: BTreeMap::new(),
             committed_digests: VecDeque::with_capacity(MAX_COMMITTED_DIGEST_HISTORY),
             high_water_path: None,
@@ -714,6 +723,24 @@ impl NonceReuseWatchdog {
             let _ = std::fs::remove_file(&tmp_path);
         }
         write_res
+    }
+
+    fn accept_rest_nonce(&mut self, nonce: i64) -> Result<()> {
+        self.validate_server_nonce(nonce)?;
+        // nextNonce is an explicit server read, and can also correct a too-high guess.
+        anyhow::ensure!(
+            self.rejected_nonce
+                .as_ref()
+                .is_none_or(|rejected| nonce != rejected.nonce),
+            "REST nextNonce still reports rejected nonce {nonce} on key {}",
+            self.api_key_index
+        );
+        if let Some(rejected) = self.rejected_nonce.take()
+            && nonce < rejected.nonce
+        {
+            self.release_definitively_unconsumed(rejected.nonce);
+        }
+        Ok(())
     }
 
     pub fn validate_server_nonce(&self, server_nonce: i64) -> Result<()> {
@@ -938,7 +965,7 @@ impl SigningLane {
             let mut initialized = self.nonce_init.lock().await;
             if !*initialized {
                 let server_nonce = self.fetch_nonce(client, base_url, account_index).await?;
-                self.lock_watchdog()?.validate_server_nonce(server_nonce)?;
+                self.lock_watchdog()?.accept_rest_nonce(server_nonce)?;
                 self.nonce.store(server_nonce, Ordering::Release);
                 *initialized = true;
                 tracing::info!(
@@ -1006,6 +1033,11 @@ impl SigningLane {
                     *self.nonce_init.lock().await = true;
                 }
             }
+            if let (Some(n), SubmissionFailure::Rejected(rej)) = (nonce, &failure)
+                && rej.error_code == LighterErrorCode::InvalidNonce
+            {
+                self.lock_watchdog()?.note_invalid_nonce(n, None);
+            }
             return Err(failure.into_error());
         }
         let parsed: SendTxResponse = serde_json::from_str(&body)
@@ -1065,7 +1097,12 @@ impl SigningLane {
             .text()
             .await
             .map_err(|e| TradingError::SubmissionUncertain(e.to_string()))?;
-        validate_submission_response(status, &body)?;
+        if let Err(err) = validate_submission_response(status, &body) {
+            if is_invalid_nonce_rejection(&err) {
+                self.lock_watchdog()?.note_invalid_nonce(base_nonce, None);
+            }
+            return Err(err);
+        }
         let parsed: SendTxBatchResponse = serde_json::from_str(&body)
             .map_err(|e| TradingError::SubmissionUncertain(e.to_string()))?;
         if parsed

@@ -660,3 +660,57 @@ async fn w6_3_exec_stream_lost_blocks_ready_and_entry_until_exec_reconnected() {
     assert!(!s_rollover.exec_stream_healthy());
     assert!(s_rollover.entry_blocked());
 }
+
+#[tokio::test]
+async fn closed_private_event_channel_retires_ready_snapshot_and_preserves_fallback_cursor_once() {
+    let (_exec_tx, exec_rx) = mpsc::channel(4);
+    let (priv_tx, priv_rx) = mpsc::channel(4);
+    let mut session = LighterWsSession::from_parts(
+        LighterDomain::CoreMainnet,
+        42,
+        110,
+        None,
+        priv_rx,
+        None,
+        exec_rx,
+        RestWafCircuitBreaker::new(),
+    );
+    for ev in [
+        LighterPrivateWsEvent::Orders {
+            domain: LighterDomain::CoreMainnet,
+            channel: "account_all_orders/42".into(),
+            is_snapshot: true,
+            orders: vec![],
+            transaction_time: Some(1_000),
+        },
+        LighterPrivateWsEvent::Positions {
+            domain: LighterDomain::CoreMainnet,
+            channel: "account_all_positions/42".into(),
+            is_snapshot: true,
+            positions: vec![make_ws_pos(110, Decimal::ONE, 1_000)],
+            transaction_time: Some(1_000),
+        },
+        LighterPrivateWsEvent::Connected {
+            domain: LighterDomain::CoreMainnet,
+            connection_epoch: 1,
+        },
+    ] {
+        priv_tx.send(ev).await.unwrap();
+    }
+    assert!(!session.drain_events(1_001).entry_blocked);
+    assert!(session.is_ws_ready());
+    drop(priv_tx);
+    let lost = session.drain_events(1_002);
+    assert!(lost.entry_blocked);
+    assert!(!session.is_ws_ready());
+    assert_eq!(lost.stream_lost_events, 1);
+    assert_eq!(
+        session
+            .last_fallback_hint()
+            .unwrap()
+            .position_watermarks
+            .get(&110),
+        Some(&1_000)
+    );
+    assert_eq!(session.drain_events(1_003).stream_lost_events, 0);
+}

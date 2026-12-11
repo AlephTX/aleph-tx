@@ -3,6 +3,8 @@ pub mod error;
 pub mod ffi;
 pub mod private_ws;
 pub mod rest_guard;
+#[cfg(test)]
+mod rest_nonce_tests;
 pub mod risk;
 pub mod trading;
 pub mod ws_codec;

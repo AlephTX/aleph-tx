@@ -608,13 +608,13 @@ async fn w6_5_typed_21104_reject_without_text_clears_nonce_init_and_resyncs() {
             let n = http_hits_bg.fetch_add(1, Ordering::SeqCst);
             let mut buf = [0_u8; 512];
             let _ = sock.read(&mut buf).await;
-            let body = if n == 0 {
-                r#"{"code":200,"nonce":5}"#
-            } else {
-                r#"{"code":200,"nonce":20}"#
+            let (status, body) = match n {
+                0 => ("503 Service Unavailable", "{}"),
+                1 | 2 => ("200 OK", r#"{"code":200,"nonce":5}"#),
+                _ => ("200 OK", r#"{"code":200,"nonce":3}"#),
             };
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             );
             let _ = sock.write_all(resp.as_bytes()).await;
@@ -637,8 +637,9 @@ async fn w6_5_typed_21104_reject_without_text_clears_nonce_init_and_resyncs() {
                     .unwrap_or("1")
                     .to_owned();
                 idx += 1;
+                assert_eq!(val["data"]["tx_info"]["Nonce"], [5, 3, 4][idx - 1]);
                 // Attempt 1 returns typed code=21104 WITHOUT "21104"/"invalid nonce" in message.
-                let data = if idx == 1 {
+                let data = if idx == 1 || idx == 3 {
                     json!({"id": id, "code": 21104, "message": "bad tx"})
                 } else {
                     json!({"id": id, "code": 200, "tx_hash": "0xresynced"})
@@ -670,12 +671,20 @@ async fn w6_5_typed_21104_reject_without_text_clears_nonce_init_and_resyncs() {
         exec_rx,
         RestWafCircuitBreaker::new(),
     );
+    let order_with_nonce = |nonce| {
+        serde_json::from_value(json!({
+            "order_index":1, "client_order_index":1, "market_index":110,
+            "initial_base_amount":"1", "price":"100", "remaining_base_amount":"1",
+            "is_ask":false, "status":"open", "api_key_index":4, "nonce":nonce
+        }))
+        .unwrap()
+    };
     for ev in [
         LighterPrivateWsEvent::Orders {
             domain: LighterDomain::CoreMainnet,
             channel: "account_all_orders/42".into(),
             is_snapshot: true,
-            orders: vec![],
+            orders: vec![order_with_nonce(4)],
             transaction_time: Some(1_000),
         },
         LighterPrivateWsEvent::Positions {
@@ -719,11 +728,66 @@ async fn w6_5_typed_21104_reject_without_text_clears_nonce_init_and_resyncs() {
             .await
             .is_err()
     );
+    // No independent nonce read was needed before the typed rejection of candidate 5.
+    assert_eq!(http_hits.load(Ordering::SeqCst), 0);
+    for tick in 1_015..=1_017 {
+        assert!(
+            trading
+                .place_order_ws_preferred(ioc.clone(), Some(&mut session), tick, |_| {
+                    panic!("failed or contradictory nonce reads must prevent signing")
+                })
+                .await
+                .is_err()
+        );
+    }
     assert!(
         trading
             .place_order_ws_preferred(ioc, Some(&mut session), 1_020, |_| Ok(()))
             .await
             .is_ok()
     );
-    assert_eq!(http_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(http_hits.load(Ordering::SeqCst), 4);
+
+    assert_eq!(
+        trading
+            .sync_lane_nonce_from_ws_or_rest(LighterLaneKind::Taker, Some(&mut session), 1_025)
+            .await
+            .unwrap(),
+        4
+    );
+
+    // The cancel shares the same signing key. During a REST latch only advanced
+    // key-scoped WS evidence can recover from its independent invalid-nonce rejection.
+    assert!(
+        trading
+            .cancel_order_ws_preferred(99, Some(&mut session), 1_030)
+            .await
+            .is_err()
+    );
+    session.waf_breaker().trip("synthetic WAF", 1_031);
+    assert!(
+        trading
+            .sync_lane_nonce_from_ws_or_rest(LighterLaneKind::Cancel, Some(&mut session), 1_032)
+            .await
+            .is_err()
+    );
+    priv_tx
+        .send(LighterPrivateWsEvent::Orders {
+            domain: LighterDomain::CoreMainnet,
+            channel: "account_all_orders/42".into(),
+            is_snapshot: false,
+            orders: vec![order_with_nonce(24)],
+            transaction_time: Some(1_035),
+        })
+        .await
+        .unwrap();
+    session.drain_events(1_036);
+    assert_eq!(
+        trading
+            .sync_lane_nonce_from_ws_or_rest(LighterLaneKind::Cancel, Some(&mut session), 1_036)
+            .await
+            .unwrap(),
+        25
+    );
+    assert_eq!(http_hits.load(Ordering::SeqCst), 4);
 }
