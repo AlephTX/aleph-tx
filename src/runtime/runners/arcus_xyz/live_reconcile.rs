@@ -152,6 +152,7 @@ pub(crate) fn is_fatal_verify_error(hl_submit: &HlSubmitOutcome, msg: &str) -> b
             "non-positive",
             "empty trade_id",
             "wrong market",
+            "foreign market",
             "mismatch",
         ]
         .iter()

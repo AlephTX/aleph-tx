@@ -315,6 +315,7 @@ fn is_fatal_verify_error_covers_resting_and_identity_limit_keywords() {
         "Arcus fills sum conflicts / conflicting order",
         "Arcus fill t1 has non-positive size/price",
         "Arcus fill for order o1 has empty trade_id",
+        "Arcus open orders response contains a foreign market",
     ] {
         assert!(
             is_fatal_verify_error(&HlSubmitOutcome::CanceledAck, msg),
