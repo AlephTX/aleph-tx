@@ -3,12 +3,12 @@
 
 Performs causal `ASOF JOIN` alignment between private live session fills/orders
 and public multi-venue BBO recordings to answer three institutional diagnostics:
-  1. Cross-venue lead/lag at fill time (`available_at_ms <= fill_alignment_ms`):
+  1. Cross-venue lead/lag using the latest book state available by the fill:
      how many bps Binance, Arcus, Entropy, TradeXYZ, Lighter Robinhood, or
      Hyperliquid led our fill price and local DEX book when we got hit.
   2. Multi-horizon realized markout (`+100ms`, `+500ms`, `+1s`, `+5s`, `+30s`):
-     signed post-fill mid-price drift (`available_at_ms >= fill_alignment_ms + h`)
-     separating toxic informed flow from benign noise turnover.
+     signed drift at the first tradable midpoint available at or after the horizon,
+     subject to quote-delay limits and feed continuity.
   3. Resting queue lifetime (`fill.ts_ms - order.created_ms`) and paired hedge
      leg slippage/fee summary, keeping source, receipt, and telemetry clocks
      distinct and preserving unrated fees as `None` (`AGENTS.md` invariants).
@@ -33,7 +33,9 @@ except ModuleNotFoundError:
     _duckdb_mod = None
 
 
+NS_PER_MS = 1_000_000
 DEFAULT_HORIZONS_MS = (100, 500, 1_000, 5_000, 30_000)
+PER_LEG_BASIS_EXCHANGES = {"arcus_lighter_basis", "entropy_lighter_basis", "trade_xyz_lighter_basis"}
 RATED_FEE_SOURCES = ("rate_derived", "explicit_zero")
 BARRIER_EVENTS = (
     "disconnect",
@@ -173,10 +175,11 @@ def load_bbo_series_from_ndjson(
     *,
     collector_region: str | None = None,
     campaign_id: str | None = None,
+    include_untradable: bool = False,
 ) -> dict[str, tuple[list[int], list[dict]]]:
-    """Load tradable BBO series keyed by `venue:domain:market`, sorted by `available_at_ms`."""
+    """Load receipt-ordered BBOs. Attribution also needs untradable book states."""
     opener = gzip.open if bbo_ndjson_path.suffix == ".gz" else open
-    grouped: dict[str, list[dict]] = {}
+    grouped: dict[str, dict[tuple[int, int], dict]] = {}
     with opener(bbo_ndjson_path, "rt", encoding="utf-8") as handle:
         for line in handle:
             if not line.strip():
@@ -186,28 +189,43 @@ def load_bbo_series_from_ndjson(
                 continue
             if campaign_id is not None and row.get("campaign_id") != campaign_id:
                 continue
-            if not row.get("tradable"):
-                continue
-            mid = row.get("mid_px_f64")
             avail = row.get("available_at_ms")
-            if mid is None or not math.isfinite(mid) or mid <= 0 or type(avail) is not int:
+            if type(avail) is not int:
                 continue
             key = f"{row['venue']}:{row['domain']}:{row['market']}"
-            grouped.setdefault(key, []).append(
-                {
-                    "available_at_ms": avail,
-                    "sequence": int(row.get("sequence", 0)),
-                    "source_time_ms": row.get("source_time_ms"),
-                    "bid_px_f64": float(row["bid_px_f64"]),
-                    "ask_px_f64": float(row["ask_px_f64"]),
-                    "mid_px_f64": float(mid),
-                    "spread_bps_f64": float(row["spread_bps_f64"]),
-                }
-            )
-    indexed: dict[str, tuple[list[int], list[dict]]] = {}
-    for key, rows in grouped.items():
-        rows.sort(key=lambda r: (r["available_at_ms"], r["sequence"]))
-        indexed[key] = ([r["available_at_ms"] for r in rows], rows)
+            sequence = row.get("sequence")
+            identity = (avail, sequence if type(sequence) is int else -1)
+            bid, ask, mid = (row.get(field) for field in ("bid_px_f64", "ask_px_f64", "mid_px_f64"))
+            valid = (row.get("tradable") is True
+                     and all(type(v) in (int, float) and math.isfinite(v) for v in (bid, ask, mid))
+                     and 0 < bid < ask and bid <= mid <= ask)
+            wall_ns = row.get("available_wall_ns")
+            available_ns = max(avail * NS_PER_MS, wall_ns) if type(wall_ns) is int else avail * NS_PER_MS
+            record = {"available_at_ms": avail, "available_ns": available_ns, "sequence": identity[1], "source_time_ms": row.get("source_time_ms"),
+                      "bid_px_f64": bid, "ask_px_f64": ask, "mid_px_f64": mid if valid else None,
+                      "spread_bps_f64": row.get("spread_bps_f64")}
+            stored = grouped.setdefault(key, {}).setdefault(identity, record)
+            if stored is not record:
+                stored["available_ns"] = max(stored["available_ns"], available_ns)
+                # An unresolved redelivery stays invalid until another sequenced state.
+                if any(stored[k] != record[k] for k in ("bid_px_f64", "ask_px_f64", "mid_px_f64")):
+                    stored["mid_px_f64"] = None
+                for field in ("source_time_ms", "spread_bps_f64"):
+                    if stored[field] != record[field]:
+                        stored[field] = None
+    indexed = {}
+    for key, states in grouped.items():
+        rows = []
+        latest_ns = 0
+        for _, record in sorted(states.items()):
+            # Later sequence cannot be available before an earlier sequenced receipt,
+            # including when only the earlier receipt has a precise clock.
+            latest_ns = max(latest_ns, record["available_ns"])
+            record["available_ns"] = latest_ns
+            if include_untradable or record["mid_px_f64"] is not None:
+                rows.append(record)
+        if rows:
+            indexed[key] = ([r["available_at_ms"] for r in rows], rows)
     return indexed
 
 
@@ -217,9 +235,9 @@ def load_lifecycle_barriers_from_ndjson(
     keys: list[str],
     collector_region: str | None = None,
     campaign_id: str | None = None,
-) -> dict[str, list[int]]:
-    """Load sorted stream-interruption barrier timestamps (`available_at_ms`) per market key."""
-    barriers_by_key: dict[str, list[int]] = {k: [] for k in keys}
+) -> dict[str, list[tuple[int, float | int]]]:
+    """Load receipt-ordered breaks. Without a sequence either same-ms order is possible."""
+    barriers_by_key: dict[str, list[tuple[int, float | int]]] = {k: [] for k in keys}
     if lifecycle_ndjson_path is None:
         return barriers_by_key
     parsed_keys = [(k, *k.split(":", 2)) for k in keys]
@@ -238,7 +256,11 @@ def load_lifecycle_barriers_from_ndjson(
                     collector_region=collector_region,
                     campaign_id=campaign_id,
                 ):
-                    barriers_by_key[full_key].append(int(row["available_at_ms"]))
+                    ts, seq = row["available_at_ms"], row.get("sequence")
+                    if type(seq) is int:
+                        barriers_by_key[full_key].append((ts, seq))
+                    else:
+                        barriers_by_key[full_key].extend(((ts, -math.inf), (ts, math.inf)))
     for full_key in barriers_by_key:
         barriers_by_key[full_key].sort()
     return barriers_by_key
@@ -284,8 +306,10 @@ def generate_duckdb_asof_sql(
             if bbo_raw == "hyperliquid"
             else "FALSE"
         )
-        barriers_cte = f"""SELECT DISTINCT CAST(available_at_ms AS BIGINT) AS available_at_ms
-    FROM {lifecycle_source_expr}
+        barriers_cte = f"""SELECT DISTINCT CAST(available_at_ms AS BIGINT) AS available_at_ms,
+        CAST(sequence AS BIGINT) AS seq
+    FROM (SELECT * FROM {lifecycle_source_expr}
+          UNION ALL BY NAME SELECT NULL::BIGINT AS sequence WHERE FALSE)
     WHERE event IN ({events_sql})
       AND available_at_ms IS NOT NULL{region_pred}{campaign_pred}
       AND (
@@ -300,14 +324,15 @@ def generate_duckdb_asof_sql(
           OR {hl_clause}
       )"""
     else:
-        barriers_cte = "SELECT CAST(NULL AS BIGINT) AS available_at_ms WHERE FALSE"
+        barriers_cte = "SELECT NULL::BIGINT AS available_at_ms, NULL::BIGINT AS seq WHERE FALSE"
 
     q0_valid = (
-        f"q0.available_at_ms IS NOT NULL "
-        f"AND f.fill_alignment_ms - q0.available_at_ms <= {max_quote_age_ms} "
+        f"q0.mid_px_f64 IS NOT NULL "
+        f"AND f.fill_ns - q0.available_ns <= {max_quote_age_ms * NS_PER_MS} "
         f"AND NOT EXISTS ("
         f"SELECT 1 FROM barriers AS b "
-        f"WHERE b.available_at_ms > q0.available_at_ms "
+        f"WHERE (b.available_at_ms > q0.available_at_ms OR (b.available_at_ms = q0.available_at_ms "
+        f"AND (b.seq IS NULL OR q0.seq < 0 OR b.seq >= q0.seq))) "
         f"AND b.available_at_ms <= f.fill_alignment_ms)"
     )
 
@@ -318,11 +343,12 @@ def generate_duckdb_asof_sql(
         max_lag = horizon_max_lag_ms(h, max_quote_age_ms)
         qh_valid = (
             f"{alias}.available_at_ms IS NOT NULL "
-            f"AND {alias}.available_at_ms <= f.fill_alignment_ms + {h + max_lag} "
+            f"AND {alias}.available_ns <= f.fill_ns + {(h + max_lag) * NS_PER_MS} "
             f"AND NOT EXISTS ("
             f"SELECT 1 FROM barriers AS b "
             f"WHERE b.available_at_ms >= f.fill_alignment_ms "
-            f"AND b.available_at_ms <= {alias}.available_at_ms)"
+            f"AND (b.available_at_ms < {alias}.available_at_ms OR (b.available_at_ms = {alias}.available_at_ms "
+            f"AND (b.seq IS NULL OR {alias}.seq < 0 OR b.seq <= {alias}.seq))))"
         )
         horizon_selects.append(
             f"""CASE
@@ -332,32 +358,44 @@ def generate_duckdb_asof_sql(
             END AS markout_{h}ms_bps,
         CASE
                 WHEN {qh_valid}
-                THEN {alias}.available_at_ms - (f.fill_alignment_ms + {h})
+                THEN ({alias}.available_ns - f.fill_ns - {h * NS_PER_MS}) / {NS_PER_MS}.0
                 ELSE NULL
             END AS markout_{h}ms_lag_ms"""
         )
         horizon_joins.append(
-            f"""ASOF LEFT JOIN quotes AS {alias}
-              ON {alias}.available_at_ms >= f.fill_alignment_ms + {h}"""
+            f"""ASOF LEFT JOIN first_marks AS {alias}
+              ON {alias}.available_ns >= f.fill_ns + {h * NS_PER_MS}"""
         )
 
     joins_sql = "\n".join(horizon_joins)
     selects_sql = ",\n        ".join(horizon_selects)
 
-    return f"""WITH quotes AS (
-    SELECT
-        CAST(available_at_ms AS BIGINT) AS available_at_ms,
-        CAST(sequence AS BIGINT) AS sequence,
-        CAST(source_time_ms AS BIGINT) AS source_time_ms,
-        CAST(bid_px_f64 AS DOUBLE) AS bid_px_f64,
-        CAST(ask_px_f64 AS DOUBLE) AS ask_px_f64,
-        CAST(mid_px_f64 AS DOUBLE) AS mid_px_f64
-    FROM {bbo_source_expr}
-    WHERE tradable = true
-      AND venue = '{esc(venue)}'
-      AND domain = '{esc(domain)}'
-      AND market = '{esc(market)}'{region_pred}{campaign_pred}
-    ORDER BY available_at_ms ASC, sequence ASC
+    return f"""WITH quote_events AS (
+    SELECT available_at_ms, coalesce(sequence, -1) AS seq,
+        greatest(available_at_ms::BIGINT * {NS_PER_MS}, max(available_wall_ns)) AS event_ns,
+        CASE WHEN bool_and(coalesce(tradable AND isfinite(bid_px_f64) AND isfinite(ask_px_f64)
+                  AND isfinite(mid_px_f64) AND bid_px_f64 > 0 AND ask_px_f64 > bid_px_f64
+                  AND mid_px_f64 BETWEEN bid_px_f64 AND ask_px_f64, false))
+              AND min(bid_px_f64) = max(bid_px_f64) AND min(ask_px_f64) = max(ask_px_f64)
+              AND min(mid_px_f64) = max(mid_px_f64)
+             THEN min(mid_px_f64) END AS mid_px_f64
+    FROM (SELECT * FROM {bbo_source_expr}
+          UNION ALL BY NAME SELECT NULL::BIGINT AS available_wall_ns, NULL::BIGINT AS sequence WHERE FALSE)
+    WHERE available_at_ms IS NOT NULL AND venue = '{esc(venue)}'
+      AND domain = '{esc(domain)}' AND market = '{esc(market)}'{region_pred}{campaign_pred}
+    GROUP BY available_at_ms, coalesce(sequence, -1)
+),
+ordered_quotes AS (
+    SELECT *, max(event_ns) OVER (ORDER BY available_at_ms, seq ROWS UNBOUNDED PRECEDING) AS available_ns
+    FROM quote_events
+),
+last_states AS (
+    SELECT * FROM ordered_quotes
+    QUALIFY row_number() OVER (PARTITION BY available_ns ORDER BY available_at_ms DESC, seq DESC) = 1
+),
+first_marks AS (
+    SELECT * FROM ordered_quotes WHERE mid_px_f64 IS NOT NULL
+    QUALIFY row_number() OVER (PARTITION BY available_ns ORDER BY available_at_ms ASC, seq ASC) = 1
 ),
 barriers AS (
     {barriers_cte}
@@ -366,11 +404,13 @@ fills_in AS (
     SELECT
         CAST(fill_idx AS INTEGER) AS fill_idx,
         CAST(fill_alignment_ms AS BIGINT) AS fill_alignment_ms,
+        fill_alignment_ms * {NS_PER_MS} + coalesce(fill_sub_ms_ns, 0) AS fill_ns,
         CAST(sign AS DOUBLE) AS sign,
         CAST(fill_price AS DOUBLE) AS fill_price
     FROM read_json('{fills_esc}', format='newline_delimited', columns={{
         fill_idx: 'INTEGER',
         fill_alignment_ms: 'BIGINT',
+        fill_sub_ms_ns: 'INTEGER',
         sign: 'DOUBLE',
         fill_price: 'DOUBLE'
     }})
@@ -384,7 +424,7 @@ SELECT
     END AS at_fill_mid,
     CASE
         WHEN {q0_valid}
-        THEN f.fill_alignment_ms - q0.available_at_ms
+        THEN (f.fill_ns - q0.available_ns) / {NS_PER_MS}.0
         ELSE NULL
     END AS at_fill_age_ms,
     CASE
@@ -394,8 +434,8 @@ SELECT
     END AS vs_fill_bps,
     {selects_sql}
 FROM fills_in AS f
-ASOF LEFT JOIN quotes AS q0
-  ON q0.available_at_ms <= f.fill_alignment_ms
+ASOF LEFT JOIN last_states AS q0
+  ON q0.available_ns <= f.fill_ns
 {joins_sql}
 ORDER BY f.fill_idx ASC;
 """
@@ -431,40 +471,34 @@ def _duckdb_table_or_view_exists(db_path: Path, name: str) -> bool:
     return bool(rows)
 
 
-def _has_barrier_after_up_to(barriers: list[int], lo_exclusive: int, hi_inclusive: int) -> bool:
-    if not barriers or lo_exclusive >= hi_inclusive:
-        return False
-    return bisect_right(barriers, lo_exclusive) < bisect_right(barriers, hi_inclusive)
-
-
-def _has_barrier_between_inclusive(
-    barriers: list[int], lo_inclusive: int, hi_inclusive: int
+def _has_barrier_between(
+    barriers: list[tuple[int, int | float]],
+    start: tuple[int, int | float],
+    end: tuple[int, int | float],
 ) -> bool:
-    if not barriers or lo_inclusive > hi_inclusive:
-        return False
-    return bisect_left(barriers, lo_inclusive) < bisect_right(barriers, hi_inclusive)
+    return bisect_left(barriers, start) < bisect_right(barriers, end)
 
 
 def _asof_at_or_before(
-    times: list[int], rows: list[dict], target_ms: int, max_age_ms: int
+    times: list[int], rows: list[dict], target_ns: int, max_age_ns: int
 ) -> dict | None:
-    idx = bisect_right(times, target_ms) - 1
+    idx = bisect_right(times, target_ns) - 1
     if idx < 0:
         return None
     row = rows[idx]
-    if target_ms - row["available_at_ms"] > max_age_ms:
+    if row["mid_px_f64"] is None or target_ns - row["available_ns"] > max_age_ns:
         return None
     return row
 
 
 def _asof_at_or_after(
-    times: list[int], rows: list[dict], target_ms: int, max_window_ms: int
+    times: list[int], rows: list[dict], target_ns: int, latest_ns: int
 ) -> dict | None:
-    idx = bisect_left(times, target_ms)
+    idx = bisect_left(times, target_ns)
     if idx >= len(rows):
         return None
     row = rows[idx]
-    if row["available_at_ms"] > target_ms + max_window_ms:
+    if row["available_ns"] > latest_ns:
         return None
     return row
 
@@ -528,7 +562,19 @@ def attribute_session(
     horizons_ms: tuple[int, ...] = DEFAULT_HORIZONS_MS,
     prefer_duckdb: bool = True,
 ) -> dict:
-    """Attribute every fill in `telemetry` against local and external BBO streams."""
+    """Attribute each fill on the lakehouse availability clock.
+
+    The pre-fill mark uses the final observed book state. A horizon takes the
+    first valid mark within its delay bound. A precise capture clock can only
+    delay normalized availability. Sequence orders receipts tied at that clock;
+    a lifecycle break at an unresolved boundary invalidates that label.
+    """
+    session = telemetry["session"]
+    if session.get("exchange") in PER_LEG_BASIS_EXCHANGES:
+        raise ValueError(
+            "this basis session records partial per-leg evidence in basis_fills; "
+            "single-market fill attribution requires an inventory session (--session-id)"
+        )
     if (duckdb_path is not None or parquet_bbo_glob is not None) and not collector_region:
         raise ValueError(
             "collector_region (e.g. 'tokyo') is required when querying DuckDB or Parquet lakehouse tables"
@@ -538,12 +584,11 @@ def attribute_session(
     for h in horizons_ms:
         horizon_max_lag_ms(h, max_quote_age_ms)
 
-    session = telemetry["session"]
     fills = telemetry["fills"]
     orders = telemetry["orders"]
     hedge_fills = telemetry["hedge_fills"]
 
-    all_keys = [local_market_key, *[k for k in reference_market_keys if k != local_market_key]]
+    all_keys = list(dict.fromkeys([local_market_key, *reference_market_keys]))
     fill_inputs = []
     for idx, f in enumerate(fills):
         exch_ns = f.get("exchange_ts_ns")
@@ -554,6 +599,7 @@ def attribute_session(
             {
                 "fill_idx": idx,
                 "fill_alignment_ms": align_ms,
+                "fill_sub_ms_ns": exch_ns % 1_000_000 if has_exch_ns else 0,
                 "alignment_clock": "exchange_ts_ns" if has_exch_ns else "telemetry_ts_ms",
                 "sign": sign,
                 "fill_price": float(f["price"]),
@@ -578,7 +624,7 @@ def attribute_session(
                 f"read_json('{esc_nd}', format='newline_delimited', columns={{"
                 "campaign_id:'VARCHAR', collector_region:'VARCHAR', "
                 "venue:'VARCHAR', domain:'VARCHAR', market:'VARCHAR', sequence:'BIGINT', "
-                "available_at_ms:'BIGINT', source_time_ms:'BIGINT', bid_px_f64:'DOUBLE', "
+                "available_at_ms:'BIGINT', available_wall_ns:'BIGINT', source_time_ms:'BIGINT', bid_px_f64:'DOUBLE', "
                 "ask_px_f64:'DOUBLE', mid_px_f64:'DOUBLE', tradable:'BOOLEAN'})"
             )
         if use_duck:
@@ -599,7 +645,9 @@ def attribute_session(
                 lifecycle_expr = "v_feed_lifecycle"
 
     per_venue_metrics: dict[str, list[dict]] = {}
-    if use_duck and fill_inputs:
+    if use_duck and not fill_inputs:
+        per_venue_metrics = {key: [] for key in all_keys}
+    elif use_duck:
         with TemporaryDirectory() as tmp:
             fills_nd = Path(tmp) / "fills_in.ndjson"
             with fills_nd.open("w", encoding="utf-8") as fh:
@@ -624,6 +672,7 @@ def attribute_session(
             bbo_ndjson_path,
             collector_region=collector_region,
             campaign_id=campaign_id,
+            include_untradable=True,
         )
         barriers_map = load_lifecycle_barriers_from_ndjson(
             lifecycle_ndjson_path,
@@ -632,38 +681,45 @@ def attribute_session(
             campaign_id=campaign_id,
         )
         for key in all_keys:
-            times, rows = series_map.get(key, ([], []))
+            _, rows = series_map.get(key, ([], []))
+            times = [r["available_ns"] for r in rows]
+            valid_rows = [r for r in rows if r["mid_px_f64"] is not None]
+            valid_times = [r["available_ns"] for r in valid_rows]
             barriers = barriers_map.get(key, [])
             venue_rows = []
             for item in fill_inputs:
                 align_ms = item["fill_alignment_ms"]
+                fill_ns = align_ms * NS_PER_MS + item["fill_sub_ms_ns"]
                 sign = item["sign"]
                 px = item["fill_price"]
-                q0 = _asof_at_or_before(times, rows, align_ms, max_quote_age_ms)
-                if q0 is not None and _has_barrier_after_up_to(
-                    barriers, q0["available_at_ms"], align_ms
+                q0 = _asof_at_or_before(times, rows, fill_ns, max_quote_age_ms * NS_PER_MS)
+                if q0 is not None and _has_barrier_between(
+                    barriers, (q0["available_at_ms"], q0["sequence"] if q0["sequence"] >= 0 else -math.inf),
+                    (align_ms, math.inf),
                 ):
                     q0 = None
                 rec: dict = {
                     "fill_idx": item["fill_idx"],
                     "at_fill_mid": q0["mid_px_f64"] if q0 else None,
-                    "at_fill_age_ms": (align_ms - q0["available_at_ms"]) if q0 else None,
+                    "at_fill_age_ms": (fill_ns - q0["available_ns"]) / NS_PER_MS if q0 else None,
                     "vs_fill_bps": (
                         sign * ((q0["mid_px_f64"] - px) / px) * 10_000.0 if q0 else None
                     ),
                 }
                 for h in horizons_ms:
                     max_lag = horizon_max_lag_ms(h, max_quote_age_ms)
-                    qh = _asof_at_or_after(times, rows, align_ms + h, max_lag)
-                    if qh is not None and _has_barrier_between_inclusive(
-                        barriers, align_ms, qh["available_at_ms"]
+                    target_ns = fill_ns + h * NS_PER_MS
+                    qh = _asof_at_or_after(valid_times, valid_rows, target_ns, target_ns + max_lag * NS_PER_MS)
+                    if qh is not None and _has_barrier_between(
+                        barriers, (align_ms, -math.inf),
+                        (qh["available_at_ms"], qh["sequence"] if qh["sequence"] >= 0 else math.inf),
                     ):
                         qh = None
                     rec[f"markout_{h}ms_bps"] = (
                         sign * ((qh["mid_px_f64"] - px) / px) * 10_000.0 if qh else None
                     )
                     rec[f"markout_{h}ms_lag_ms"] = (
-                        (qh["available_at_ms"] - (align_ms + h)) if qh else None
+                        (qh["available_ns"] - target_ns) / NS_PER_MS if qh else None
                     )
                 venue_rows.append(rec)
             per_venue_metrics[key] = venue_rows
@@ -752,6 +808,7 @@ def attribute_session(
                 "telemetry_ts_ms": int(f["ts_ms"]),
                 "exchange_ts_ns": f.get("exchange_ts_ns"),
                 "fill_alignment_ms": meta["fill_alignment_ms"],
+                "fill_sub_ms_ns": meta["fill_sub_ms_ns"],
                 "alignment_clock": meta["alignment_clock"],
                 "resting_lifetime_ms": resting_ms,
                 "fee_source": fee_source,
@@ -820,7 +877,7 @@ def attribute_session(
         "fast_sniped_fills_lt_250ms": sniped_count,
         "toxic_fills_500ms_lt_minus_2bps": toxic_500ms_count,
         "mean_resting_lifetime_ms": _mean_or_none([float(x) for x in resting_lifetimes_ms]),
-        "all_fees_rated": len(rated_fee_bps_list) == len(fill_reports),
+        "all_fees_rated": bool(fill_reports) and len(rated_fee_bps_list) == len(fill_reports),
         "mean_rated_fee_bps": _mean_or_none(rated_fee_bps_list)
         if len(rated_fee_bps_list) == len(fill_reports)
         else None,
@@ -907,20 +964,23 @@ def main() -> None:
     parser.add_argument("--markdown-out", type=Path, default=None)
     args = parser.parse_args()
 
-    telemetry = load_session_telemetry(args.telemetry_db, session_id=args.session_id)
-    report = attribute_session(
-        telemetry,
-        bbo_ndjson_path=args.bbo_ndjson,
-        duckdb_path=args.duckdb,
-        parquet_bbo_glob=args.parquet_bbo_glob,
-        lifecycle_ndjson_path=args.lifecycle_ndjson,
-        parquet_lifecycle_glob=args.parquet_lifecycle_glob,
-        collector_region=args.collector_region,
-        campaign_id=args.campaign_id,
-        local_market_key=args.local_market,
-        reference_market_keys=args.reference_markets,
-        max_quote_age_ms=args.max_quote_age_ms,
-    )
+    try:
+        telemetry = load_session_telemetry(args.telemetry_db, session_id=args.session_id)
+        report = attribute_session(
+            telemetry,
+            bbo_ndjson_path=args.bbo_ndjson,
+            duckdb_path=args.duckdb,
+            parquet_bbo_glob=args.parquet_bbo_glob,
+            lifecycle_ndjson_path=args.lifecycle_ndjson,
+            parquet_lifecycle_glob=args.parquet_lifecycle_glob,
+            collector_region=args.collector_region,
+            campaign_id=args.campaign_id,
+            local_market_key=args.local_market,
+            reference_market_keys=args.reference_markets,
+            max_quote_age_ms=args.max_quote_age_ms,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.markdown_out is not None:
         args.markdown_out.write_text(render_markdown_summary(report), encoding="utf-8")
     print(json.dumps(report, indent=2, sort_keys=True))

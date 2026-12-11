@@ -18,6 +18,8 @@ use crate::order_tracker::{FillPrint, OrderSide, OrderTracker, RECENT_FILLS};
 use std::time::Duration;
 use tokio::time::Instant;
 
+mod publication;
+
 /// Pending fills awaiting their horizon. Fixed so the hot path never allocates.
 const PENDING: usize = 64;
 /// Multi-horizon markout curve horizons (seconds) for S9-2 quantile quote floors.
@@ -76,23 +78,12 @@ struct CurvePending {
     marked_mask: u8,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct HorizonRing {
-    samples: [f64; CURVE_RING],
+    samples: [Option<(Instant, f64)>; CURVE_RING],
     head: usize,
     len: usize,
     updated_at: Option<Instant>,
-}
-
-impl Default for HorizonRing {
-    fn default() -> Self {
-        Self {
-            samples: [0.0; CURVE_RING],
-            head: 0,
-            len: 0,
-            updated_at: None,
-        }
-    }
 }
 
 impl HorizonRing {
@@ -113,7 +104,7 @@ impl HorizonRing {
         {
             self.reset();
         }
-        self.samples[self.head] = bps;
+        self.samples[self.head] = Some((now, bps));
         self.head = (self.head + 1) % CURVE_RING;
         if self.len < CURVE_RING {
             self.len += 1;
@@ -132,9 +123,20 @@ impl HorizonRing {
             }
         }
         let mut scratch = [0.0_f64; CURVE_RING];
-        scratch[..self.len].copy_from_slice(&self.samples[..self.len]);
-        scratch[..self.len].sort_by(f64::total_cmp);
-        let pos = p.clamp(0.0, 1.0) * ((self.len - 1) as f64);
+        let mut fresh = 0;
+        for &(at, bps) in self.samples[..self.len].iter().flatten() {
+            if let Some(age) = now.checked_duration_since(at)
+                && max_age.is_none_or(|limit| age <= limit)
+            {
+                scratch[fresh] = bps;
+                fresh += 1;
+            }
+        }
+        if fresh < MIN_SAMPLES as usize {
+            return None;
+        }
+        scratch[..fresh].sort_by(f64::total_cmp);
+        let pos = p.clamp(0.0, 1.0) * ((fresh - 1) as f64);
         let lo = pos.floor() as usize;
         let hi = pos.ceil() as usize;
         let frac = pos - (lo as f64);
@@ -197,6 +199,7 @@ struct SideSamples {
 }
 
 pub(super) struct MarkoutTracker {
+    publications: [publication::Publication; crate::shm_reader::NUM_EXCHANGES],
     horizon: Duration,
     tolerance: Duration,
     alpha: f64,
@@ -221,6 +224,7 @@ impl MarkoutTracker {
         let curve_horizons = CURVE_HORIZONS_SECS.map(Duration::from_secs_f64);
         let curve_tolerances = curve_horizons.map(horizon_tolerance);
         Self {
+            publications: [publication::Publication::default(); crate::shm_reader::NUM_EXCHANGES],
             horizon,
             tolerance: horizon_tolerance(horizon),
             alpha: 1.0 - 0.5_f64.powf(1.0 / halflife_fills.max(1.0)),
@@ -248,9 +252,14 @@ impl MarkoutTracker {
     }
 
     /// Pull new fills from the tracker and mark those whose horizon has come.
-    /// `fair` must be a fresh fair value observed at `now`; pass NaN when none
-    /// is available so due fills can still expire instead of waiting.
-    pub(super) fn update(&mut self, tracker: &OrderTracker, fair: f64, now: Instant) {
+    /// The observation carries the oldest contributing publication. A poll after
+    /// the horizon can still contain a book first published before the horizon.
+    pub(super) fn update(
+        &mut self,
+        tracker: &OrderTracker,
+        fair: Option<(f64, Instant)>,
+        now: Instant,
+    ) {
         let latest = tracker.total_fill_stats().0;
         // Fills older than the ring are gone; skip ahead instead of stalling.
         let oldest_retained = latest.saturating_sub(RECENT_FILLS as u64 - 1);
@@ -265,7 +274,7 @@ impl MarkoutTracker {
             }
         }
         self.last_sequence = self.last_sequence.max(latest);
-        let fair_valid = fair.is_finite() && fair > 0.0;
+        let fair = fair.filter(|(price, at)| price.is_finite() && *price > 0.0 && *at <= now);
         for index in 0..PENDING {
             let Some(entry) = self.pending[index] else {
                 continue;
@@ -280,9 +289,11 @@ impl MarkoutTracker {
                 self.stats.expired += 1;
                 continue;
             }
-            if !fair_valid {
-                continue; // wait within tolerance for a fresh fair value
-            }
+            let Some((fair, _)) =
+                fair.filter(|(_, at)| at.saturating_duration_since(entry.print.at) >= self.horizon)
+            else {
+                continue;
+            };
             self.pending[index] = None;
             match markout_bps(entry.print, fair) {
                 Some(bps) => {
@@ -326,9 +337,11 @@ impl MarkoutTracker {
                     entry.marked_mask |= bit;
                     continue;
                 }
-                if !fair_valid {
+                let Some((fair, _)) = fair.filter(|(_, at)| {
+                    at.saturating_duration_since(entry.print.at) >= self.curve_horizons[h]
+                }) else {
                     continue;
-                }
+                };
                 if let Some(bps) = markout_bps(entry.print, fair) {
                     let side_idx = usize::from(entry.print.side == OrderSide::Sell);
                     self.side_curves[side_idx][h].record(bps, now, side_max_age);
@@ -343,6 +356,11 @@ impl MarkoutTracker {
         }
         self.stats.ewma_bps = self.ewma_bps();
         self.stats.notional_ewma_bps = self.notional_ewma_bps();
+    }
+
+    #[cfg(test)]
+    fn update_fresh(&mut self, orders: &OrderTracker, price: f64, now: Instant) {
+        self.update(orders, Some((price, now)), now);
     }
 
     pub(crate) fn stats(&self) -> MarkoutStats {
@@ -476,6 +494,9 @@ fn markout_bps(print: FillPrint, fair: f64) -> Option<f64> {
 }
 
 #[cfg(test)]
+mod quantile_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -514,11 +535,11 @@ mod tests {
         let fair = 2000.0 * 1.0003; // price rose 3 bps after every sell
         let tracker_state = OrderTracker::new(); // no new fills to pull
         // Before the horizon nothing is marked.
-        tracker.update(&tracker_state, fair, start + Duration::from_secs(1));
+        tracker.update_fresh(&tracker_state, fair, start + Duration::from_secs(1));
         assert_eq!(tracker.ewma_bps(), None);
         assert_eq!(tracker.spread_multiplier(), 1.0);
         // After the horizon every pending sell is marked adverse.
-        tracker.update(&tracker_state, fair, start + Duration::from_secs(6));
+        tracker.update_fresh(&tracker_state, fair, start + Duration::from_secs(6));
         assert!(tracker.ewma_bps().unwrap() < -1.0);
         let mult = tracker.spread_multiplier();
         assert!(mult > 1.0 && mult <= MAX_MARKOUT_SPREAD_MULT);
@@ -551,13 +572,13 @@ mod tests {
         }
         let orders = OrderTracker::new();
         let due = start + Duration::from_secs(5);
-        marks.update(&orders, 100.02, due);
+        marks.update_fresh(&orders, 100.02, due);
         assert_eq!(marks.side_reserve_bps(due, 1.0, 2.0), [0.0, 2.0]);
         let expired = due + Duration::from_secs(21);
         assert_eq!(marks.side_reserve_bps(expired, 1.0, 2.0), [0.0; 2]);
         marks.enqueue(print(60, OrderSide::Sell, 100.0, expired));
         let next = expired + Duration::from_secs(5);
-        marks.update(&orders, 100.02, next);
+        marks.update_fresh(&orders, 100.02, next);
         assert_eq!(marks.side_reserve_bps(next, 1.0, 2.0), [0.0; 2]);
     }
 
@@ -636,9 +657,9 @@ mod tests {
         let start = Instant::now();
         apply_fill(&tracker, 1, OrderSide::Sell, 2000.0, 0.01, 0.0, 1, 1);
         // No fresh fair value for 60 s (NaN), then a large move arrives.
-        markout.update(&tracker, f64::NAN, start);
-        markout.update(&tracker, f64::NAN, start + Duration::from_secs(5));
-        markout.update(&tracker, 2100.0, start + Duration::from_secs(60));
+        markout.update_fresh(&tracker, f64::NAN, start);
+        markout.update_fresh(&tracker, f64::NAN, start + Duration::from_secs(5));
+        markout.update_fresh(&tracker, 2100.0, start + Duration::from_secs(60));
         let stats = markout.stats();
         assert_eq!((stats.marked, stats.expired), (0, 1));
         assert_eq!(markout.ewma_bps(), None);
@@ -651,10 +672,10 @@ mod tests {
         apply_fill(&tracker, 1, OrderSide::Buy, 2000.0, 0.01, 0.0, 1, 1);
         // Fill time is the local apply time recorded by the tracker.
         let at = tracker.fill_at(1).unwrap().at;
-        markout.update(&tracker, f64::NAN, at + Duration::from_millis(5_200));
+        markout.update_fresh(&tracker, f64::NAN, at + Duration::from_millis(5_200));
         assert_eq!(markout.stats().marked, 0);
         // 0.8 s late is within the max(20% of 5 s, 0.5 s) = 1 s tolerance.
-        markout.update(&tracker, 2001.0, at + Duration::from_millis(5_800));
+        markout.update_fresh(&tracker, 2001.0, at + Duration::from_millis(5_800));
         let stats = markout.stats();
         assert_eq!((stats.marked, stats.expired), (1, 0));
         assert!((stats.last_delay_ms - 800.0).abs() < 1.0);
@@ -678,7 +699,7 @@ mod tests {
                 coid * 2,
             );
         }
-        markout.update(&tracker, 2000.0, Instant::now());
+        markout.update_fresh(&tracker, 2000.0, Instant::now());
         let stats = markout.stats();
         assert_eq!(stats.missed, 10);
         // RECENT_FILLS were read, PENDING kept, the rest overwritten.
@@ -696,8 +717,8 @@ mod tests {
         apply_fill(&tracker, 7, OrderSide::Sell, 2000.0, 0.01, 0.0, 702, 5);
         assert_eq!(tracker.total_fill_stats().0, 2);
         let at = tracker.fill_at(2).unwrap().at;
-        markout.update(&tracker, f64::NAN, at);
-        markout.update(&tracker, 2000.0, at + Duration::from_secs(5));
+        markout.update_fresh(&tracker, f64::NAN, at);
+        markout.update_fresh(&tracker, 2000.0, at + Duration::from_secs(5));
         assert_eq!(markout.stats().marked, 2);
     }
 
@@ -715,7 +736,7 @@ mod tests {
             2000.0,
             t0 + Duration::from_secs(25),
         ));
-        markout.update(&tracker, 2002.0, t0 + Duration::from_millis(30_500));
+        markout.update_fresh(&tracker, 2002.0, t0 + Duration::from_millis(30_500));
         let stats = markout.stats();
         // Fill 1 is 25.5 s late and dropped; fill 2 is 0.5 s late and marked.
         assert_eq!((stats.marked, stats.expired), (1, 1));
@@ -740,7 +761,7 @@ mod tests {
             });
         }
         // Bought at 2000.0, fair 2000.2 -> +1.0 bps on each 1-unit fill.
-        markout.update(&orders, 2000.2, t0 + Duration::from_secs(5));
+        markout.update_fresh(&orders, 2000.2, t0 + Duration::from_secs(5));
         assert_eq!(markout.spread_multiplier(), 1.0);
 
         let t1 = t0 + Duration::from_secs(6);
@@ -752,7 +773,7 @@ mod tests {
             at: t1,
         });
         // Bought 100 units at 2000.0, fair 1999.4 -> -3.0 bps on $200k notional.
-        markout.update(&orders, 1999.4, t1 + Duration::from_secs(5));
+        markout.update_fresh(&orders, 1999.4, t1 + Duration::from_secs(5));
 
         let stats = markout.stats();
         assert_eq!((stats.marked, stats.expired), (10, 0));
@@ -783,7 +804,7 @@ mod tests {
         let t0 = Instant::now();
         markout.enqueue(print(1, OrderSide::Buy, 2000.0, t0));
         // At +140 ms (40 ms late <= 50 ms tolerance), sample is accepted.
-        markout.update(&orders, 2000.2, t0 + Duration::from_millis(140));
+        markout.update_fresh(&orders, 2000.2, t0 + Duration::from_millis(140));
         let stats = markout.stats();
         assert_eq!((stats.marked, stats.expired), (1, 0));
         assert!((stats.last_delay_ms - 40.0).abs() < 1e-6);
@@ -791,7 +812,7 @@ mod tests {
         let t1 = t0 + Duration::from_secs(1);
         markout.enqueue(print(2, OrderSide::Buy, 2000.0, t1));
         // At +250 ms (150 ms late > 50 ms tolerance), stale sample expires.
-        markout.update(&orders, 2000.2, t1 + Duration::from_millis(250));
+        markout.update_fresh(&orders, 2000.2, t1 + Duration::from_millis(250));
         let stats = markout.stats();
         assert_eq!((stats.marked, stats.expired), (1, 1));
 
@@ -817,13 +838,13 @@ mod tests {
             markout.enqueue(print(seq + 100, OrderSide::Sell, 1000.0, start));
         }
         // At +1s: buys dropped -1.0 bps (999.9), sells earned +1.0 bps.
-        markout.update(&orders, 999.9, start + Duration::from_secs(1));
+        markout.update_fresh(&orders, 999.9, start + Duration::from_secs(1));
         let losses_1s =
             markout.adverse_quantile_loss_bps(start + Duration::from_secs(1), 0.5, None);
         assert!((losses_1s[0] - 1.0).abs() < 1e-9, "got {:?}", losses_1s);
         assert_eq!(losses_1s[1], 0.0);
         // At +30s: buys deteriorated to -4.5 bps (999.55), dominating the 1s curve!
-        markout.update(&orders, 999.55, start + Duration::from_secs(30));
+        markout.update_fresh(&orders, 999.55, start + Duration::from_secs(30));
         let losses = markout.adverse_quantile_loss_bps(start + Duration::from_secs(30), 0.5, None);
         assert!(
             (losses[0] - 4.5).abs() < 1e-6,

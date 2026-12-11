@@ -40,12 +40,21 @@ The optional `[inventory_neutral_mm.markout_reserve]` table widens the
 inventory-adding side using its own recent fill markouts. An active external
 fair value supplies the mark. With local pricing, explicitly enable
 `local_toxicity.enable_local_markout` to use the fresh local touch microprice.
+The strategy measures each horizon from local fill application. Every book
+in the external median, or the local touch used for a local mark, must have
+a source timestamp at or after that horizon and be read within its tolerance.
+When the feeder supplies a receipt timestamp it must follow or equal the source
+time and precede or equal the read time. Legacy V12 books use source time
+and local read time. Repeated reads of a cached book keep its original age.
+A new publication at the same price can supply the mark.
 `max_widen_bps` caps the reserve on each side and
 `max_spread_bps` caps the model's combined spread. Set `close_cost_bps` to
 the modeled exit fee and impact. The gross markout target includes this
 cost, the maker fee and half the round-trip profit floor. The estimate
 requires eight marked fills per side and expires after
-`max_sample_age_ms`. Validate the policy at the account tier's actual
+`max_sample_age_ms`. With `quantile_floor_p`, each side and horizon needs
+eight individually fresh samples in its 32-fill window. Validate the
+policy at the account tier's actual
 placement, cancellation and IOC latencies in the public-data replay.
 [Limit order placement and latency](https://arxiv.org/abs/1610.00261) ·
 [Oasis execution sensitivity](PERP_RELATIVE_VALUE.md#market-selection-and-execution-sensitivity-2026-11-13)

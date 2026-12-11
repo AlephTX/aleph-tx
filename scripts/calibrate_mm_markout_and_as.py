@@ -16,6 +16,8 @@ Implements empirical calibration replacing static guesses:
 import argparse
 import json
 import math
+from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 
 CURVE_HORIZONS = ("1s", "5s", "30s", "60s")
@@ -53,6 +55,8 @@ def fit_exponential_kappa(depth_bins, *, min_total_fills=1.0):
     is `N * m(kappa) - sum_k n_k d_k` where `m` is the exposure-and-intensity weighted mean
     distance. `m` is strictly decreasing, so the root is unique when it exists.
     """
+    if not math.isfinite(min_total_fills) or min_total_fills < 0:
+        raise ValueError("min_total_fills must be finite and nonnegative")
     rows = []
     for row in depth_bins:
         delta_bps = float(row["distance_bps"])
@@ -119,44 +123,93 @@ def fit_exponential_kappa(depth_bins, *, min_total_fills=1.0):
     }
 
 
-def histogram_quantile(hist, p):
-    """Linear-interpolated quantile of a fixed-width bps histogram.
+def observation_count(value):
+    """Native counts are integers. Preserve integer-valued legacy JSON encodings."""
+    if isinstance(value, str) and value.strip().isascii() and value.strip().isdecimal():
+        return int(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        raise ValueError("invalid markout observation count")
+    if not isinstance(value, int) and not math.isfinite(value):
+        raise ValueError("nonfinite markout observation count")
+    count = int(value)
+    if count < 0 or count != value:
+        raise ValueError("markout observation count must be a nonnegative integer")
+    return count
 
-    `hist = {"bin_bps", "min_bps", "counts", "underflow", "overflow"}`. Returns
-    `(value_bps, censored)`; `censored` is True when the quantile falls in the
-    underflow/overflow tail, in which case the finite edge is returned and the
-    caller must treat the value as a bound rather than an estimate.
-    """
-    width = float(hist["bin_bps"])
-    lo = float(hist["min_bps"])
-    counts = [int(c) for c in hist["counts"]]
-    under = int(hist.get("underflow", 0))
-    over = int(hist.get("overflow", 0))
-    if width <= 0.0 or any(c < 0 for c in counts) or under < 0 or over < 0:
-        raise ValueError("invalid markout histogram")
-    total = under + sum(counts) + over
-    if total == 0:
-        return None, False
-    target = max(0.0, min(1.0, p)) * total
-    if target <= under and under > 0:
-        return lo, True
-    cum = float(under)
-    for i, c in enumerate(counts):
-        if c and cum + c >= target:
-            frac = (target - cum) / c
-            return lo + (i + frac) * width, False
-        cum += c
-    return lo + len(counts) * width, True
+
+@dataclass
+class MarkoutHistogram:
+    width: float
+    lo: float
+    counts: list[int]
+    under: int
+    over: int
+    count: int
+    sum_bps: float | None
+    eligible: int | None
+
+    @classmethod
+    def read(cls, hist):
+        width, lo = float(hist["bin_bps"]), float(hist["min_bps"])
+        if not isinstance(hist["counts"], (list, tuple)):
+            raise ValueError("markout histogram counts must be an array")
+        counts = [observation_count(c) for c in hist["counts"]]
+        if not counts or not (width > 0 and math.isfinite(lo) and math.isfinite(lo + len(counts) * width)):
+            raise ValueError("invalid markout histogram edges")
+        under = observation_count(hist.get("underflow", 0))
+        over = observation_count(hist.get("overflow", 0))
+        count = under + sum(counts) + over
+        total = None if hist.get("sum_bps") is None else float(hist["sum_bps"])
+        eligible = None if hist.get("eligible_fills") is None else observation_count(hist["eligible_fills"])
+        if total is not None and (not math.isfinite(total) or (not count and total != 0.0)):
+            raise ValueError("invalid sum of observed markouts")
+        if total is not None and count:
+            # A tail opens only its own side of the possible sum. Allow for the
+            # native writer's floating-point accumulation at a bin boundary.
+            hi = lo + len(counts) * width
+            tolerance = 1e-9 * max(abs(lo), abs(hi), 1.0) * count
+            if not under:
+                lower = math.fsum((lo + i * width) * c for i, c in enumerate(counts)) + over * hi
+                if total < lower - tolerance:
+                    raise ValueError("markout sum below occupied bins")
+            if not over:
+                upper = math.fsum((lo + (i + 1) * width) * c for i, c in enumerate(counts)) + under * lo
+                if total > upper + tolerance:
+                    raise ValueError("markout sum above occupied bins")
+        if eligible is not None and count > eligible:
+            raise ValueError("more markout labels than eligible fills")
+        return cls(width, lo, counts, under, over, count, total, eligible)
+
+    def quantile(self, p):
+        if not self.count:
+            return None, False
+        target = max(0.0, min(1.0, p)) * self.count
+        if target <= self.under and self.under > 0:
+            return self.lo, True
+        cum = self.under
+        for i, c in enumerate(self.counts):
+            if c and cum + c >= target:
+                return self.lo + (i + (target - cum) / c) * self.width, False
+            cum += c
+        return self.lo + len(self.counts) * self.width, True
+
+    def mean(self):
+        if not self.count:
+            return None, None
+        if self.sum_bps is not None:
+            return self.sum_bps / self.count, "recorded_sum"
+        if self.under or self.over:
+            return None, "unknown_tail_values"
+        midpoint_sum = math.fsum((self.lo + (i + 0.5) * self.width) * c for i, c in enumerate(self.counts))
+        return midpoint_sum / self.count, "bin_midpoints"
+
+
+def histogram_quantile(hist, p):
+    return MarkoutHistogram.read(hist).quantile(p)
 
 
 def histogram_mean(hist):
-    width = float(hist["bin_bps"])
-    lo = float(hist["min_bps"])
-    counts = [int(c) for c in hist["counts"]]
-    n = sum(counts)
-    if n == 0:
-        return None
-    return sum((lo + (i + 0.5) * width) * c for i, c in enumerate(counts)) / n
+    return MarkoutHistogram.read(hist).mean()[0]
 
 
 def summarize_multi_horizon_markout(
@@ -173,13 +226,14 @@ def summarize_multi_horizon_markout(
     censored_any = False
     qualifying = 0
     for h in CURVE_HORIZONS:
+        eligible = None
         if h in histograms_by_horizon:
-            hist = histograms_by_horizon[h]
-            q25, c25 = histogram_quantile(hist, 0.25)
-            q50, c50 = histogram_quantile(hist, 0.50)
-            qp, cp = histogram_quantile(hist, quantile_p)
-            count = int(hist.get("underflow", 0)) + sum(int(c) for c in hist["counts"]) + int(hist.get("overflow", 0))
-            mean = histogram_mean(hist)
+            hist = MarkoutHistogram.read(histograms_by_horizon[h])
+            q25, c25 = hist.quantile(0.25)
+            q50, c50 = hist.quantile(0.50)
+            qp, cp = hist.quantile(quantile_p)
+            count, eligible = hist.count, hist.eligible
+            mean, mean_source = hist.mean()
             censored = c25 or c50 or cp
         else:
             vals = sorted(float(x) for x in samples_by_horizon.get(h, []) if math.isfinite(float(x)))
@@ -187,13 +241,19 @@ def summarize_multi_horizon_markout(
             q25 = _quantile(vals, 0.25)
             q50 = _quantile(vals, 0.50)
             qp = _quantile(vals, quantile_p)
-            mean = sum(vals) / len(vals) if vals else None
+            mean = math.fsum(vals) / count if count else None
+            mean_source = "samples" if count else None
             censored = False
+        coverage = {
+            "count": count,
+            "eligible_fills": eligible,
+            "label_coverage": count / eligible if eligible else None,
+        }
         if not count or q25 is None:
-            summary[h] = {"count": 0, "mean_bps": None, "q25_bps": None, "q50_bps": None, "qp_bps": None}
+            summary[h] = {**coverage, "mean_bps": None, "q25_bps": None, "q50_bps": None, "qp_bps": None}
             continue
         if count < min_samples:
-            summary[h] = {"count": count, "excluded": "below_min_samples"}
+            summary[h] = {**coverage, "excluded": "below_min_samples"}
             continue
         qualifying += 1
         censored_any = censored_any or censored
@@ -201,8 +261,9 @@ def summarize_multi_horizon_markout(
         worst["q50"] = max(worst["q50"], max(0.0, -q50))
         worst["qp"] = max(worst["qp"], max(0.0, -qp))
         summary[h] = {
-            "count": count,
+            **coverage,
             "mean_bps": mean,
+            "mean_source": mean_source,
             "q25_bps": q25,
             "q50_bps": q50,
             "qp_bps": qp,
@@ -238,18 +299,22 @@ def calibrate_mm_parameters(
     """Compute calibrated A-S `(as_gamma, as_kappa, as_risk_budget_bps_at_max_pos)` + markout floor."""
     if not (sigma_per_sqrt_sec > 0.0 and math.isfinite(sigma_per_sqrt_sec)):
         raise ValueError("sigma_per_sqrt_sec must be positive")
-    if not (time_horizon_sec > 0.0 and max_pos_for_as > 0.0 and target_risk_budget_bps_at_max_pos > 0.0):
-        raise ValueError("horizon, max_pos_for_as, and target_risk_budget must be positive")
+    risk_inputs = (time_horizon_sec, max_pos_for_as, target_risk_budget_bps_at_max_pos)
+    if not all(math.isfinite(x) and x > 0 for x in risk_inputs):
+        raise ValueError("horizon, max_pos_for_as, and target_risk_budget must be positive and finite")
+    if not all(math.isfinite(x) for x in (maker_fee_bps, min_profit_bps)):
+        raise ValueError("maker_fee_bps and min_profit_bps must be finite")
     if not (0.0 < quantile_p <= 0.5):
         raise ValueError("quantile_p must lie in (0.0, 0.5]")
 
     if not markout_samples_by_horizon and not markout_histograms_by_horizon:
         raise ValueError("markout samples or histograms are required")
-    if int(min_markout_samples) < 1:
+    min_markout_samples = observation_count(min_markout_samples)
+    if min_markout_samples < 1:
         raise ValueError("min_markout_samples must be at least 1")
     kappa_fit = fit_exponential_kappa(depth_bins, min_total_fills=min_total_fills)
     curve = summarize_multi_horizon_markout(
-        markout_samples_by_horizon, markout_histograms_by_horizon, quantile_p, int(min_markout_samples)
+        markout_samples_by_horizon, markout_histograms_by_horizon, quantile_p, min_markout_samples
     )
     if curve["qualifying_horizons"] == 0:
         raise ValueError(
@@ -259,14 +324,19 @@ def calibrate_mm_parameters(
         raise ValueError("markout quantile falls in a histogram tail; widen bins before calibrating")
     adverse_loss = curve["worst_adverse_qp_loss_bps"]
 
-    denom = (sigma_per_sqrt_sec ** 2) * time_horizon_sec * max_pos_for_as
+    horizon_variance = sigma_per_sqrt_sec * sigma_per_sqrt_sec * time_horizon_sec
+    denom = horizon_variance * max_pos_for_as
+    if not math.isfinite(denom) or denom <= 0.0:
+        raise ValueError("risk calibration variance outside numeric range")
     recommended_gamma = (target_risk_budget_bps_at_max_pos / 10_000.0) / denom
     gamma_safe = max(recommended_gamma, 1e-6)
     as_kappa = kappa_fit["as_kappa_fractional"]
     as_half_spread_bps = (
-        0.5 * (recommended_gamma * (sigma_per_sqrt_sec ** 2) * time_horizon_sec + (2.0 / gamma_safe) * math.log1p(gamma_safe / as_kappa))
+        0.5 * (recommended_gamma * horizon_variance + (2.0 / gamma_safe) * math.log1p(gamma_safe / as_kappa))
     ) * 10_000.0
     markout_half_floor_bps = maker_fee_bps + adverse_loss + 0.5 * min_profit_bps
+    if not all(math.isfinite(x) for x in (recommended_gamma, as_half_spread_bps, markout_half_floor_bps)):
+        raise ValueError("nonfinite calibrated quote parameters")
 
     return {
         "kappa_fit": kappa_fit,
@@ -289,7 +359,7 @@ def main():
     args = parser.parse_args()
     payload = json.loads(args.input_json.read_text())
     result = calibrate_mm_parameters(**payload)
-    print(json.dumps(result, indent=2, sort_keys=True))
+    print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
     return 0
 
 

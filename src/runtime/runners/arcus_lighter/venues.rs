@@ -11,8 +11,8 @@ use crate::exchanges::lighter::trading::{
 use crate::exchanges::lighter::ws_session::LighterWsSession;
 use crate::order_tracker::OrderTracker;
 use crate::runtime::runners::entropy_lighter::venues::{
-    L1IsolationCheck, LighterAccountsResp, fetch_lighter_book_waf_aware, is_fresh_leg_book,
-    parse_lighter_equity,
+    FetchedBooks, L1IsolationCheck, LighterAccountsResp, fetch_lighter_book_waf_aware,
+    is_fresh_leg_book, parse_lighter_equity,
 };
 use crate::runtime::runners::entropy_lighter::ws_state::EntropyLighterWsBundle;
 use crate::strategy::arcus_rh_turnover::is_terminal_order_status;
@@ -300,13 +300,19 @@ pub(crate) async fn fetch_live_books<C: Clock>(
     cfg: &EntropyLighterConfig,
     now_ms: u64,
     clock: &C,
-) -> Result<(NormalizedLegBook, NormalizedLegBook)> {
+) -> Result<FetchedBooks> {
     if let Some(feed) = shm_feed.as_mut() {
         if let Some((eb, lb)) = feed.read_books(cfg, now_ms) {
-            return Ok((eb, lb));
+            return Ok(FetchedBooks {
+                books: (eb, lb),
+                lighter_has_source_time: true,
+            });
         }
         if let Some((eb, lb)) = feed.read_books_raw() {
-            return Ok((eb, lb));
+            return Ok(FetchedBooks {
+                books: (eb, lb),
+                lighter_has_source_time: true,
+            });
         }
     }
     let lighter_base = handles.lighter_domain.rest_url();
@@ -324,7 +330,10 @@ pub(crate) async fn fetch_live_books<C: Clock>(
             clock,
         ),
     )?;
-    Ok((arc_b, lt_b))
+    Ok(FetchedBooks {
+        books: (arc_b, lt_b),
+        lighter_has_source_time: false,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

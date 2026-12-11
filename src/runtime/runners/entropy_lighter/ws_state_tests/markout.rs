@@ -9,11 +9,15 @@ async fn w5_2_bundle_resolve_venue_fill_ms_reads_hl_and_lighter() {
         r#"{"coin":"io:NVDA","px":"100.0","sz":"0.5","side":"B","time":1795900004800,"oid":77,"tid":88,"fee":"0.01","cloid":"0xcloid"}"#,
     )
     .unwrap();
+    let mut hl_final = hl_fill.clone();
+    hl_final.tid += 1;
+    hl_final.time += 50;
+    hl_final.cloid = None;
     hl_tx
         .send(HyperliquidPrivateWsEvent::UserFills {
             connection_epoch: 1,
             is_snapshot: false,
-            fills: vec![hl_fill],
+            fills: vec![hl_fill, hl_final],
         })
         .await
         .unwrap();
@@ -40,12 +44,18 @@ async fn w5_2_bundle_resolve_venue_fill_ms_reads_hl_and_lighter() {
     later_fill.bid_client_id = Some(18);
     later_fill.ask_client_id = Some(17);
     later_fill.transaction_time = Some(1_795_900_004_999);
+    let mut final_fill = lt_fill.clone();
+    final_fill.trade_id += 2;
+    // The first fill uses microseconds, the final fill milliseconds.
+    final_fill.transaction_time = Some(1_795_900_004_925);
+    let mut lt_fill = lt_fill;
+    lt_fill.transaction_time = Some(1_795_900_004_900_123);
     priv_tx
         .send(LighterPrivateWsEvent::Fills {
             domain: LighterDomain::CoreMainnet,
             channel: "account_market:110:42".into(),
             is_snapshot: false,
-            fills: vec![lt_fill, later_fill],
+            fills: vec![lt_fill, later_fill, final_fill],
             transaction_time: Some(1_795_900_004_900),
             high_water_block_height: None,
         })
@@ -56,22 +66,76 @@ async fn w5_2_bundle_resolve_venue_fill_ms_reads_hl_and_lighter() {
     bundle.hl_ws = Some(hl_ws);
     bundle.lighter_ws = Some(Arc::new(AsyncMutex::new(lt)));
 
-    let r1 = bundle
-        .resolve_venue_fill_ms(SequentialLeg::Entropy, "0xcloid", None)
-        .await;
-    let r2 = bundle
-        .resolve_venue_fill_ms(SequentialLeg::Entropy, "missing", Some("77"))
-        .await;
-    let r3 = bundle
-        .resolve_venue_fill_ms(SequentialLeg::Lighter, "local-17", Some("signed-17"))
-        .await;
+    let r1 =
+        bundle.resolve_venue_fill_ms(SequentialLeg::Entropy, "0xcloid", None, true, Decimal::ONE);
+    let r2 = bundle.resolve_venue_fill_ms(
+        SequentialLeg::Entropy,
+        "0xcloid",
+        Some("77"),
+        true,
+        Decimal::ONE,
+    );
+    let r3 = bundle.resolve_venue_fill_ms(
+        SequentialLeg::Lighter,
+        "local-17",
+        Some("signed-17"),
+        true,
+        Decimal::ONE,
+    );
     assert_eq!(
-        bundle
-            .resolve_venue_fill_ms(SequentialLeg::Lighter, "other", Some("missing"))
-            .await,
+        bundle.resolve_venue_fill_ms(
+            SequentialLeg::Lighter,
+            "other",
+            Some("missing"),
+            true,
+            Decimal::ONE
+        ),
         None
     );
-    assert_eq!(r1, Some((1_795_900_004_800, "hl_ws_user_fill")));
-    assert_eq!(r2, Some((1_795_900_004_800, "hl_ws_user_fill")));
-    assert_eq!(r3, Some((1_795_900_004_900, "lighter_ws_transaction_time")));
+    assert_eq!(r1, Some((1_795_900_004_850, "hl_ws_user_fill")));
+    assert_eq!(r2, Some((1_795_900_004_850, "hl_ws_user_fill")));
+    assert_eq!(r3, Some((1_795_900_004_925, "lighter_ws_transaction_time")));
+    for (leg, cloid, oid, is_buy, size) in [
+        (SequentialLeg::Entropy, "other", "77", true, Decimal::ONE),
+        (SequentialLeg::Entropy, "0xcloid", "78", true, Decimal::ONE),
+        (
+            SequentialLeg::Entropy,
+            "0xcloid",
+            "invalid",
+            true,
+            Decimal::ONE,
+        ),
+        (SequentialLeg::Entropy, "0xcloid", "77", false, Decimal::ONE),
+        (SequentialLeg::Entropy, "0xcloid", "77", true, Decimal::TWO),
+        (
+            SequentialLeg::Lighter,
+            "local-17",
+            "signed-17",
+            false,
+            Decimal::ONE,
+        ),
+        (
+            SequentialLeg::Lighter,
+            "local-17",
+            "signed-17",
+            true,
+            Decimal::TWO,
+        ),
+    ] {
+        assert_eq!(
+            bundle.resolve_venue_fill_ms(leg, cloid, Some(oid), is_buy, size),
+            None
+        );
+    }
+    let _busy = bundle.lighter_ws.as_ref().unwrap().lock().await;
+    assert_eq!(
+        bundle.resolve_venue_fill_ms(
+            SequentialLeg::Lighter,
+            "local-17",
+            Some("signed-17"),
+            true,
+            Decimal::ONE
+        ),
+        None,
+    );
 }

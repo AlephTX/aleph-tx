@@ -221,6 +221,10 @@ fn valid_quoteable_book(bbo: &ShmBboMessage) -> bool {
         && (bbo.bid_price == 0.0 || bbo.ask_price == 0.0 || bbo.bid_price < bbo.ask_price)
 }
 
+pub(super) fn valid_two_sided_book(bbo: &ShmBboMessage) -> bool {
+    valid_quoteable_book(bbo) && bbo.bid_price > 0.0 && bbo.ask_price > 0.0
+}
+
 /// Stoikov L1 size-weighted microprice, clamped to `±max_shift_bps` around midpoint.
 pub(super) fn local_touch_micro_price(bbo: &ShmBboMessage, max_shift_bps: f64) -> Option<f64> {
     if !valid_quoteable_book(bbo)
@@ -358,67 +362,10 @@ pub(super) fn build_market_state(
     Some(MarketState { exchanges, bbo })
 }
 
-/// Primary fair value anchor from external high-liquidity exchanges.
-///
-/// Takes ALL non-local exchange BBOs (exchange_id != local AND != 0),
-/// filters stale data (> staleness_ms), calculates mid for each valid
-/// exchange, and returns the median (robust against single-exchange outlier).
-/// Returns None if no valid external data is available; otherwise the
-/// median and the oldest feed timestamp (ns) among the books it used.
-///
-/// v6.0.1: Added DEBUG logging to track staleness and fallback behavior.
+mod external_fair;
 #[cfg(test)]
-pub(super) fn external_fair_value_mid(
-    exchanges: &[(u8, ShmBboMessage); NUM_EXCHANGES],
-    local_exchange_id: u8,
-    now_ns: u64,
-    staleness_ms: u64,
-) -> Option<(f64, u64)> {
-    external_fair_value_mid_filtered(exchanges, local_exchange_id, now_ns, staleness_ms, u16::MAX)
-}
-
-pub(super) fn external_fair_value_mid_filtered(
-    exchanges: &[(u8, ShmBboMessage); NUM_EXCHANGES],
-    local_exchange_id: u8,
-    now_ns: u64,
-    staleness_ms: u64,
-    allowed_mask: u16,
-) -> Option<(f64, u64)> {
-    // Exchange count is fixed by the SHM ABI: keep the fair-value hot path
-    // on the stack, including median sorting and slot allowlist filtering.
-    let mut valid_mids = [0.0_f64; NUM_EXCHANGES];
-    let mut count = 0;
-    let mut oldest_ns = u64::MAX;
-    let skew_ns = live_future_skew_ns();
-    for (exchange_id, bbo) in exchanges {
-        if *exchange_id == local_exchange_id
-            || *exchange_id == 0
-            || (*exchange_id as usize) >= NUM_EXCHANGES
-            || (allowed_mask & (1u16 << *exchange_id)) == 0
-            || !valid_quoteable_book(bbo)
-            || bbo.bid_price == 0.0
-            || bbo.ask_price == 0.0
-            || is_stale_bbo_with_skew(bbo.timestamp_ns, now_ns, staleness_ms, skew_ns)
-        {
-            continue;
-        }
-        // Halve before adding to avoid overflow on otherwise finite prices.
-        valid_mids[count] = bbo.bid_price * 0.5 + bbo.ask_price * 0.5;
-        oldest_ns = oldest_ns.min(bbo.timestamp_ns);
-        count += 1;
-    }
-    if count == 0 {
-        return None;
-    }
-    valid_mids[..count].sort_unstable_by(f64::total_cmp);
-    let middle = count / 2;
-    let mid = if count % 2 == 1 {
-        valid_mids[middle]
-    } else {
-        valid_mids[middle - 1] * 0.5 + valid_mids[middle] * 0.5
-    };
-    Some((mid, oldest_ns))
-}
+use external_fair::external_fair_value_mid;
+pub(super) use external_fair::external_fair_value_mid_filtered;
 
 #[cfg(test)]
 mod tests {
@@ -765,14 +712,14 @@ mod tests {
         let crypto_mid =
             external_fair_value_mid_filtered(&exchanges, EXCH_LIGHTER, now_ns, 2000, crypto_mask)
                 .expect("crypto mid");
-        assert!((crypto_mid.0 - 2452.5).abs() < 1e-9);
+        assert!((crypto_mid.mid - 2452.5).abs() < 1e-9);
 
         // Pin RWA fair-value anchor to Entropy + TradeXYZ only.
         let rwa_mask = (1u16 << EXCH_ENTROPY) | (1u16 << EXCH_TRADEXYZ);
         let rwa_mid =
             external_fair_value_mid_filtered(&exchanges, EXCH_ARCUS, now_ns, 2000, rwa_mask)
                 .expect("rwa mid");
-        assert!((rwa_mid.0 - 145.15).abs() < 1e-9);
+        assert!((rwa_mid.mid - 145.15).abs() < 1e-9);
     }
     #[test]
     #[ignore = "manual release-mode performance benchmark"]

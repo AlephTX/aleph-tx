@@ -26,6 +26,7 @@ pub(in crate::strategy::inventory_neutral_mm) mod crash_pause;
 pub(in crate::strategy::inventory_neutral_mm::replay) mod inventory_cycles;
 pub(in crate::strategy::inventory_neutral_mm) mod local_fair_value;
 pub(in crate::strategy::inventory_neutral_mm) mod local_signal;
+mod markouts;
 pub(in crate::strategy::inventory_neutral_mm) mod quote_constraints;
 
 const HOUR_MS: u64 = 3_600_000;
@@ -1331,75 +1332,21 @@ impl Matching {
     }
 
     fn on_book(&self, book: Book) {
-        inventory_cycles::book(
-            book.timestamp_ms,
-            book.touch().map(|(b, a)| 0.5 * b[0] + 0.5 * a[0]),
-        );
+        let at = now_ms();
+        let mid = book.touch().map(|(bid, ask)| 0.5 * bid[0] + 0.5 * ask[0]);
+        inventory_cycles::book(book.timestamp_ms, mid);
+        let fresh_mid = mid.filter(|_| book.fresh(at, self.max_age_ms));
         let mut state = self.market.lock();
         if state.calibration.is_some() {
-            let at = now_ms();
-            let next = book
-                .touch()
-                .filter(|_| {
-                    book.fresh(at, self.max_age_ms) && state.trade_feed_online == Some(true)
-                })
-                .map(|(bid, ask)| {
-                    (
-                        (bid[0] + ask[0]) * 0.5,
-                        book.timestamp_ms.saturating_add(self.max_age_ms),
-                    )
-                });
+            let next = fresh_mid
+                .filter(|_| state.trade_feed_online == Some(true))
+                .map(|px| (px, book.timestamp_ms.saturating_add(self.max_age_ms)));
             state.calibration_book(at, next);
         }
-        if let Some((bid, ask)) = book.touch() {
-            let mid = bid[0] * 0.5 + ask[0] * 0.5;
+        if let Some(mid) = mid {
             state.last_mid = Some(mid);
-            let Market {
-                calibration,
-                attribution,
-                cancel_attribution,
-                ..
-            } = &mut *state;
-            if let Some(stats) = attribution {
-                let now = now_ms();
-                for (index, pending) in stats.pending_marks.iter_mut().enumerate() {
-                    while let Some(fill) = pending.front() {
-                        // All horizons allow at most one second for a fresh
-                        // post-horizon publication. A late price is not a label.
-                        let expired = now > fill.due_ms + MARKOUT_MS;
-                        let eligible = book.timestamp_ms >= fill.due_ms && book.timestamp_ms <= now;
-                        if !expired && !eligible {
-                            break;
-                        }
-                        let fill = pending.pop_front().expect("checked markout");
-                        if eligible && !expired {
-                            if let Some(cal) = calibration.as_mut() {
-                                cal.on_mark(index, fill.signed_quantity, fill.price, mid);
-                            }
-                            quote_constraints::mark(&fill, index, Some(mid), false);
-                            stats.maker_markouts[index].mark(&fill, mid);
-                            stats.cancel_timing.mark(index, &fill, mid);
-                            if fill.cancel_pending
-                                && let (Some(reason), Some(cancel_stats)) =
-                                    (fill.cancel_reason, cancel_attribution.as_mut())
-                            {
-                                cancel_stats.mark_cancel_pending(reason, index, &fill, mid);
-                            }
-                            if index == 0 {
-                                stats.all_maker_fills.mark(&fill, mid);
-                                if fill.changed_side {
-                                    stats.changed_side_maker_fills.mark(&fill, mid);
-                                }
-                            }
-                        } else {
-                            quote_constraints::mark(&fill, index, None, false);
-                            stats.maker_markouts[index].expired_fills += 1;
-                            stats.cancel_timing.expire(index, fill.cancel_source_timing);
-                        }
-                    }
-                }
-            }
         }
+        state.observe_maker_markouts(at, fresh_mid.map(|px| (book.timestamp_ms, px)));
         if let Some(qm) = self.queue_model {
             let now = now_ms();
             let market = &mut *state;
@@ -2723,6 +2670,7 @@ async fn drive(
     } else {
         active_until_ms / HOUR_MS == config.start_ms / HOUR_MS
     };
+    market.observe_maker_markouts(config.drain_until_ms, None);
     let cross_market_attribution = market.attribution.take().map(|mut execution| {
         for (quality, pending) in execution
             .maker_markouts
@@ -2832,7 +2780,7 @@ async fn drive(
         calibration: market
             .calibration
             .as_ref()
-            .map(calibration::CalibrationAccum::finish),
+            .map(|cal| cal.finish(matching.max_age_ms)),
         quote_participation: strategy.quote_participation,
         local_participation: strategy.local_participation,
         binance_participation: strategy.binance_participation,
@@ -2913,6 +2861,7 @@ mod tests {
         let _clock = ReplayClock::open(START, false);
         let mut cfg = config();
         cfg.diagnose_cross_market = true;
+        cfg.strategy.local_staleness_ms = 50;
         let matching = Matching::new(&cfg);
         {
             let mut market = matching.market.lock();
@@ -2932,9 +2881,9 @@ mod tests {
         }
         for (advance, publication, mid) in [
             (1_000, START + 999, 101.0),
-            (100, START + 1_000, 101.0),
-            (3_900, START + 5_000, 99.0),
-            (26_001, START + 31_001, 200.0),
+            (100, START + 1_000, 200.0), // after target, already stale at receipt
+            (20, START + 1_110, 101.0),
+            (3_880, START + 5_000, 99.0),
         ] {
             tokio::time::sleep(Duration::from_millis(advance)).await;
             matching.on_book(Book {
@@ -2943,6 +2892,12 @@ mod tests {
                 asks: vec![[mid + 0.01, 1.0]],
             });
         }
+        tokio::time::sleep(Duration::from_millis(26_001)).await;
+        // EOF without a final book must expire the 30s target.
+        matching
+            .market
+            .lock()
+            .observe_maker_markouts(now_ms(), None);
         let state = matching.market.lock();
         let stats = state.attribution.as_ref().unwrap();
         assert_eq!(stats.all_maker_fills.marked_fills_1s, 1);
@@ -4404,7 +4359,16 @@ mod tests {
                 .sum::<u64>()
                 + hist["underflow"].as_u64().unwrap()
                 + hist["overflow"].as_u64().unwrap();
-            assert_eq!(total, attribution.maker_markouts[index].marked_fills);
+            let outcome = &attribution.maker_markouts[index];
+            assert_eq!(total, outcome.marked_fills);
+            assert_eq!(
+                hist["eligible_fills"].as_u64(),
+                Some(calibrated.maker_fills)
+            );
+            assert_eq!(
+                outcome.marked_fills + outcome.expired_fills + outcome.pending_at_cutoff as u64,
+                calibrated.maker_fills
+            );
         }
 
         let mut invalid = make_cfg(true);

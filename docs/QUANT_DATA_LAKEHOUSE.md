@@ -447,7 +447,7 @@ feed post-trade attribution on `aleph` with zero impact on order/cancel latency:
    boot out the LaunchAgent. Receipts and unfinished staging stay available
    to the next run.
 
-3. **Millisecond Causal `ASOF JOIN` Attribution ([live_attribution.py](../scripts/live_attribution.py))**:
+3. **Inventory maker fill attribution** ([live_attribution.py](../scripts/live_attribution.py))
    ```bash
    ~/aleph-tx-lakehouse/.venv/bin/python scripts/live_attribution.py \
      --telemetry-db ~/aleph-tx-lakehouse/private_telemetry/telemetry-latest.sqlite3.gz \
@@ -457,11 +457,16 @@ feed post-trade attribution on `aleph` with zero impact on order/cancel latency:
      --reference-markets binance:usdm:BTCUSDT arcus:mainnet:BTC-USD trade_xyz:hip3-xyz:xyz:NVDA \
      --markdown-out ~/aleph-tx-lakehouse/private_telemetry/attribution_latest.md
    ```
-   - Aligns each fill at `exchange_ts_ns // 1_000_000` (when venue-reported) or
-     `telemetry_ts_ms` (explicitly labeled in `alignment_clock`), computing
-     at-fill cross-venue lead/lag (`available_at_ms <= fill_alignment_ms`),
-     `+100ms / +500ms / +1s / +5s / +30s` realized markouts, `<250ms` sniped-fill
-     ratios, and rated-only fee attribution (`role_unknown`/`missing` stay `null`).
+   - Uses the venue's `exchange_ts_ns` when available and otherwise records
+     `telemetry_ts_ms` as the alignment clock. At-fill attribution uses the last
+     observed book at or before the fill. A locked, withdrawn or conflicting book
+     clears that price. Each horizon uses the first valid book in its own window.
+     The NDJSON and DuckDB readers order same-millisecond updates by sequence and
+     use `available_wall_ns` when present to resolve sub-millisecond arrivals.
+     With millisecond-only input, quote ages retain millisecond precision.
+   - The single-market report covers inventory maker sessions. Sequential basis
+     sessions require attribution for each leg. Use `--session-id` to select a maker
+     session when the latest session belongs to a basis runner.
    - Attribution schema 2 preserves the existing equal-weight means and adds
      `markout_statistics` per reference/horizon, `local_markout_statistics`,
      `net_primary_markout_statistics`, and `rated_fee_statistics`. Each reports

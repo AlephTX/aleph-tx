@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from calibrate_mm_markout_and_as import calibrate_mm_parameters, histogram_quantile
+from calibrate_mm_markout_and_as import calibrate_mm_parameters, histogram_quantile, summarize_multi_horizon_markout
 from extract_mm_calibration_inputs import (
     aggregate_calibration_reports,
     build_calibrator_payload,
@@ -177,6 +177,60 @@ class ExtractMmCalibrationInputsTest(unittest.TestCase):
         ])
         stab_direct = compute_leave_one_window_stability([("a", block_a), ("b", block_b)])
         self.assertEqual(stab_direct["windows_total"], 2)
+
+    def test_tail_mean_and_coverage_survive_pooling_and_legacy_reads(self):
+        # Ten labels from twelve fills: nine at +1 bp and one at -100 bps.
+        def replay():
+            rep = _block({1: 100}, {1: 11}, {102: 9}, 0.0, 1.0)
+            for hist in rep["markout_histograms"]:
+                hist.update(underflow=1, sum_bps=-91.0, eligible_fills=12)
+            return rep
+
+        def summarize(reports):
+            pooled = aggregate_calibration_reports(reports)["markout_histograms_by_horizon"]
+            return summarize_multi_horizon_markout(histograms_by_horizon=pooled)["horizons"]["1s"]
+
+        two = summarize([replay(), replay()])
+        self.assertEqual((two["count"], two["eligible_fills"]), (20, 24))
+        self.assertAlmostEqual(two["label_coverage"], 20 / 24)
+        self.assertEqual((two["mean_bps"], two["mean_source"]), (-9.1, "recorded_sum"))
+        self.assertGreater(two["q50_bps"], 0)
+        old = replay()
+        for hist in old["markout_histograms"]:
+            del hist["sum_bps"], hist["eligible_fills"]
+        legacy = summarize([replay(), old])
+        self.assertIsNone(legacy["mean_bps"])
+        self.assertIsNone(legacy["label_coverage"])
+        self.assertEqual(legacy["q50_bps"], two["q50_bps"])
+
+    def test_rejects_duplicated_horizons_and_invalid_counts_before_pooling(self):
+        def replay():
+            return _block({1: 100}, {1: 11}, {102: 9}, 0.0, 1.0)
+
+        repeated = replay()
+        repeated["markout_histograms"].append(repeated["markout_histograms"][0])
+        with self.assertRaisesRegex(ValueError, "duplicate markout horizon"):
+            aggregate_calibration_reports([repeated])
+        for bad in (-1, 1.5, True):
+            rep = replay()
+            rep["markout_histograms"][0]["counts"][102] = bad
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                aggregate_calibration_reports([replay(), rep])
+        rep = replay()
+        rep["markout_histograms"][0]["eligible_fills"] = 9
+        with self.assertRaisesRegex(ValueError, "replay fill count"):
+            aggregate_calibration_reports([rep])
+        for tails, total in [({"underflow": 1}, 9.0), ({"overflow": 1}, -91.0)]:
+            rep = replay()
+            rep["markout_histograms"][0].update(tails, sum_bps=total)
+            with self.subTest(tails=tails), self.assertRaisesRegex(ValueError, "occupied bins"):
+                aggregate_calibration_reports([rep])
+        new = dict(replay(), markout_model="fresh_post_horizon_publication", markout_max_book_age_ms=50)
+        for hist in new["markout_histograms"]:
+            hist.update(eligible_fills=12, sum_bps=9.0)
+        for other in [replay(), dict(new, markout_max_book_age_ms=500)]:
+            with self.assertRaisesRegex(ValueError, "markout clock models"):
+                aggregate_calibration_reports([new, other])
 
     def test_histogram_quantile_flags_censored_tails(self):
         hist = {"bin_bps": 0.5, "min_bps": -50.0, "counts": [0] * MARK_BINS, "underflow": 6, "overflow": 0}
@@ -454,6 +508,7 @@ class ExtractMmCalibrationInputsTest(unittest.TestCase):
 
     def test_rejects_binary64_rounded_json_literals_and_normalizes_decimal_bin_edges(self):
         from decimal import Decimal
+
         from extract_mm_calibration_inputs import _extract_window_bounds
 
         for bad in (

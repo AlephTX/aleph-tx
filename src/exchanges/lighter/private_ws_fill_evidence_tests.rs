@@ -97,15 +97,23 @@ impl Feed {
     }
 }
 
+const EPOCH_MS: u64 = 1_700_000_000_000;
+
+fn timed_trade(id: i64, market: i64, offset_ms: u64) -> Value {
+    let mut fill = trade(id, market, offset_ms);
+    fill["transaction_time"] = json!(EPOCH_MS + offset_ms);
+    fill
+}
+
 #[tokio::test]
 async fn overlapping_channels_enrich_target_fill_without_retriggering_or_crossing_market_clocks() {
     let (mut feed, mut session) = Feed::session();
     session.remember_signed_order("signed-test".into(), 55);
-    let mut bare = trade(1, 10, 100);
+    let mut bare = timed_trade(1, 10, 100);
     bare.as_object_mut().unwrap().remove("transaction_time");
     bare.as_object_mut().unwrap().remove("ask_client_id");
     assert!(
-        feed.frame(all_trades(json!([trade(1, 11, 500), bare])))
+        feed.frame(all_trades(json!([timed_trade(1, 11, 500), bare])))
             .await
     );
     let summary = session.drain_events(100);
@@ -113,10 +121,13 @@ async fn overlapping_channels_enrich_target_fill_without_retriggering_or_crossin
     assert_eq!(summary.new_fills[0].market_id, 10);
     assert_eq!(session.fill_transaction_time(), None);
     assert!(session.fills_for_coi(55).is_empty());
-    assert_eq!(session.last_fill_time_for_signed_order("signed-test"), None);
-    let mut full = trade(1, 10, 100);
+    assert_eq!(
+        session.last_fill_time_for_signed_order("signed-test", false, Decimal::new(5, 1)),
+        None
+    );
+    let mut full = timed_trade(1, 10, 100);
     full["maker_fee"] = json!(-2);
-    let market = json!({"type":"update/account_market","channel":"account_market:10:42","transaction_time":120,"trades":[full]});
+    let market = json!({"type":"update/account_market","channel":"account_market:10:42","transaction_time":EPOCH_MS+120,"trades":[full]});
     assert!(feed.frame(market).await);
     let enriched = session.drain_events(120);
     assert!(enriched.new_fills.is_empty());
@@ -126,11 +137,14 @@ async fn overlapping_channels_enrich_target_fill_without_retriggering_or_crossin
         Some(-2)
     );
     assert_eq!(
-        session.last_fill_time_for_signed_order("signed-test"),
-        Some(100)
+        session.last_fill_time_for_signed_order("signed-test", false, Decimal::new(5, 1)),
+        Some(EPOCH_MS + 100)
     );
-    assert_eq!(session.fill_transaction_time(), Some(100));
-    assert_eq!(feed.tracker.fill_transaction_time(42, 11), Some(500));
+    assert_eq!(session.fill_transaction_time(), Some(EPOCH_MS + 100));
+    assert_eq!(
+        feed.tracker.fill_transaction_time(42, 11),
+        Some(EPOCH_MS + 500)
+    );
     assert!(feed.frame(all_trades(json!([bare, full]))).await);
     assert!(session.drain_events(200).new_fills.is_empty());
     assert_eq!(
@@ -139,10 +153,13 @@ async fn overlapping_channels_enrich_target_fill_without_retriggering_or_crossin
     );
     // Once per-trade time is known, a later sparse delivery's envelope cannot
     // move the REST cursor past other executions that the feed may have missed.
-    assert!(feed.frame(json!({"type":"update/account_market","channel":"account_market:10:42","transaction_time":900,"trades":[bare]})).await);
+    assert!(feed.frame(json!({"type":"update/account_market","channel":"account_market:10:42","transaction_time":EPOCH_MS+900,"trades":[bare]})).await);
     assert!(session.drain_events(900).new_fills.is_empty());
-    assert_eq!(feed.tracker.fill_transaction_time(42, 10), Some(100));
-    assert_eq!(session.fill_transaction_time(), Some(100));
+    assert_eq!(
+        feed.tracker.fill_transaction_time(42, 10),
+        Some(EPOCH_MS + 100)
+    );
+    assert_eq!(session.fill_transaction_time(), Some(EPOCH_MS + 100));
 }
 
 #[tokio::test]
@@ -154,26 +171,26 @@ async fn disputed_frame_atomically_rolls_back_and_withdraws_session_evidence() {
         ("ask_client_id", json!(56)),
         ("is_maker_ask", json!(false)),
         ("maker_fee", json!(0)),
-        ("transaction_time", json!(89)),
+        ("transaction_time", json!(EPOCH_MS + 89)),
     ] {
         let (mut feed, mut session) = Feed::session();
         feed.ready(&mut session).await;
         session.remember_signed_order("signed-test".into(), 55);
-        let mut trusted = trade(1, 10, 100);
+        let mut trusted = timed_trade(1, 10, 100);
         trusted["maker_fee"] = json!(-3);
         assert!(
-            feed.frame(all_trades(json!([trusted, trade(1, 11, 550)])))
+            feed.frame(all_trades(json!([trusted, timed_trade(1, 11, 550)])))
                 .await
         );
         assert_eq!(session.drain_events(100).new_fills.len(), 1);
         assert_eq!(
-            session.last_fill_time_for_signed_order("signed-test"),
-            Some(100)
+            session.last_fill_time_for_signed_order("signed-test", false, Decimal::new(5, 1)),
+            Some(EPOCH_MS + 100)
         );
         let mut changed = trusted.clone();
         changed[field] = replacement;
         // The apparently good fill is first and carries a much later clock and block height.
-        let good = trade(2, 10, 800);
+        let good = timed_trade(2, 10, 800);
         assert!(
             !feed.frame(all_trades(json!([good, changed]))).await,
             "{field}"
@@ -183,15 +200,18 @@ async fn disputed_frame_atomically_rolls_back_and_withdraws_session_evidence() {
         assert!(result.entry_blocked);
         assert_eq!(result.stream_lost_events, 1);
         assert!(session.fills_for_coi(55).is_empty());
-        assert_eq!(session.last_fill_time_for_signed_order("signed-test"), None);
-        assert_eq!(session.fill_transaction_time(), Some(100));
+        assert_eq!(
+            session.last_fill_time_for_signed_order("signed-test", false, Decimal::new(5, 1)),
+            None
+        );
+        assert_eq!(session.fill_transaction_time(), Some(EPOCH_MS + 100));
         assert_eq!(feed.tracker.high_water_block_height(), Some(550));
         let hint = session.last_fallback_hint().unwrap();
-        let cursor = if field == "transaction_time" { 88 } else { 99 };
+        let cursor = EPOCH_MS + if field == "transaction_time" { 88 } else { 99 };
         assert_eq!(hint.trades_backfill_from_transaction_time, Some(cursor));
         assert_eq!(
             hint.fill_watermarks,
-            BTreeMap::from([(10, cursor), (11, 550)])
+            BTreeMap::from([(10, cursor), (11, EPOCH_MS + 550)])
         );
         feed.tracker.reset_for_connection();
         assert!(!feed.frame(all_trades(json!([trusted]))).await);
@@ -344,4 +364,27 @@ async fn local_session_fill_conflict_blocks_entries_and_records_stream_lost() {
     assert_eq!(summary.stream_lost_events, 1);
     assert!(session.fills_for_coi(55).is_empty());
     assert!(session.last_fallback_hint().is_some());
+}
+
+#[tokio::test]
+async fn terminal_fill_clock_requires_one_native_order_and_precise_time_on_every_partial() {
+    for (second_order, second_time, expected) in [
+        (900, Some(EPOCH_MS + 4), Some(EPOCH_MS + 4)),
+        (901, Some(EPOCH_MS + 4), None),
+        (900, Some(EPOCH_MS / 1_000), None),
+        (900, None, None),
+    ] {
+        let (mut feed, mut session) = Feed::session();
+        session.remember_signed_order("owned".into(), 55);
+        let first = timed_trade(1, 10, 1);
+        let mut second = timed_trade(2, 10, 4);
+        second["ask_id"] = json!(second_order);
+        second["transaction_time"] = json!(second_time);
+        assert!(feed.frame(all_trades(json!([first, second]))).await);
+        assert_eq!(session.drain_events(EPOCH_MS + 5).new_fills.len(), 2);
+        assert_eq!(
+            session.last_fill_time_for_signed_order("owned", false, Decimal::ONE),
+            expected
+        );
+    }
 }

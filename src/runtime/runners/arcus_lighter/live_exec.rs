@@ -191,11 +191,17 @@ pub(crate) async fn settle_markout_post_fill(
         &prev_books.1,
         markout_path,
     );
-    let post = fetch_live_books(shm_feed, handles, cfg, done_ms, clock)
-        .await
-        .unwrap_or(prev_books);
-    tracker.poll_and_emit(done_ms, &post.0, &post.1, markout_path);
-    post
+    let Ok(fetched) = fetch_live_books(shm_feed, handles, cfg, done_ms, clock).await else {
+        return prev_books;
+    };
+    let (primary, lighter) = &fetched.books;
+    tracker.poll_and_emit(
+        clock.now_unix_ms(),
+        primary,
+        fetched.lighter_has_source_time.then_some(lighter),
+        markout_path,
+    );
+    fetched.books
 }
 
 pub(crate) async fn execute_live_leg(

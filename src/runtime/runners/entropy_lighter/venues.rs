@@ -398,6 +398,13 @@ pub(crate) fn build_live_funding_clock(
     })
 }
 
+#[derive(Debug)]
+pub(in crate::runtime::runners) struct FetchedBooks {
+    pub(in crate::runtime::runners) books: (NormalizedLegBook, NormalizedLegBook),
+    /// REST orderBookOrders supplies no venue timestamp. Its receipt clock still serves execution.
+    pub(in crate::runtime::runners) lighter_has_source_time: bool,
+}
+
 pub(crate) async fn fetch_live_books_with_lighter_url<C: Clock>(
     shm_feed: &mut Option<ShmBookFeed>,
     handles: &LiveHandles,
@@ -405,15 +412,21 @@ pub(crate) async fn fetch_live_books_with_lighter_url<C: Clock>(
     cfg: &EntropyLighterConfig,
     now_ms: u64,
     clock: &C,
-) -> Result<(NormalizedLegBook, NormalizedLegBook)> {
+) -> Result<FetchedBooks> {
     if let Some(feed) = shm_feed.as_mut() {
         if let Some((eb, lb)) = feed.read_books(cfg, now_ms) {
-            return Ok((eb, lb));
+            return Ok(FetchedBooks {
+                books: (eb, lb),
+                lighter_has_source_time: true,
+            });
         }
         // Keep consuming raw SHM snapshots when temporarily stale so BasisCore `Hold`s on age
         // without triggering a Lighter REST `/api/v1/orderBookOrders` fallback storm.
         if let Some((eb, lb)) = feed.read_books_raw() {
-            return Ok((eb, lb));
+            return Ok(FetchedBooks {
+                books: (eb, lb),
+                lighter_has_source_time: true,
+            });
         }
     }
     let (hl_b, lt_b) = tokio::try_join!(
@@ -430,7 +443,10 @@ pub(crate) async fn fetch_live_books_with_lighter_url<C: Clock>(
             clock,
         ),
     )?;
-    Ok((hl_b, lt_b))
+    Ok(FetchedBooks {
+        books: (hl_b, lt_b),
+        lighter_has_source_time: false,
+    })
 }
 
 pub(crate) async fn fetch_live_books<C: Clock>(
@@ -439,7 +455,7 @@ pub(crate) async fn fetch_live_books<C: Clock>(
     cfg: &EntropyLighterConfig,
     now_ms: u64,
     clock: &C,
-) -> Result<(NormalizedLegBook, NormalizedLegBook)> {
+) -> Result<FetchedBooks> {
     fetch_live_books_with_lighter_url(
         shm_feed,
         handles,

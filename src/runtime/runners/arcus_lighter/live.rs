@@ -345,7 +345,7 @@ pub async fn run_canary_live(
             }
 
             let now_ms = clock.now_unix_ms();
-            let (e_book, l_book) =
+            let fetched =
                 match fetch_live_books(&mut shm_feed, exec_ctx.handles, &cfg, now_ms, clock).await {
                     Ok(b) => b,
                     Err(err) => {
@@ -354,7 +354,8 @@ pub async fn run_canary_live(
                         continue;
                     }
                 };
-            markout_tracker.poll_and_emit(now_ms, &e_book, &l_book, markout_path.as_ref());
+            let (e_book, l_book) = fetched.books;
+            markout_tracker.poll_and_emit(clock.now_unix_ms(), &e_book, fetched.lighter_has_source_time.then_some(&l_book), markout_path.as_ref());
             let (hb_e_bid, hb_e_ask, hb_l_bid, hb_l_ask) =
                 (e_book.bid_px, e_book.ask_px, l_book.bid_px, l_book.ask_px);
 

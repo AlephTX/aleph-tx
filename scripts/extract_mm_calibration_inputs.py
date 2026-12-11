@@ -14,14 +14,19 @@ distances the replayed strategy actually quoted; sparse bins are dropped by
 `--min-bin-exposure-secs` rather than extrapolated.
 """
 import argparse
-from decimal import Decimal
 import hashlib
 import json
 import math
-from pathlib import Path
 import re
+from decimal import Decimal
+from pathlib import Path
 
-from calibrate_mm_markout_and_as import calibrate_mm_parameters, fit_exponential_kappa
+from calibrate_mm_markout_and_as import (
+    MarkoutHistogram,
+    calibrate_mm_parameters,
+    fit_exponential_kappa,
+    observation_count,
+)
 
 HORIZON_LABELS = {1_000: "1s", 5_000: "5s", 30_000: "30s", 60_000: "60s"}
 ALLOWED_SPLITS = ("selection_dev", "historical_regression", "diagnostic")
@@ -276,7 +281,13 @@ def aggregate_calibration_reports(reports, *, sigma_scope="legacy"):
     if not reports:
         raise ValueError("no calibration reports supplied")
     first = reports[0]
-    model = {k: first.get(k) for k in ("exposure_model", "fill_distance_model")}
+    model_keys = ("exposure_model", "fill_distance_model", "markout_model", "markout_max_book_age_ms")
+    model = {k: first.get(k) for k in model_keys}
+    if model["markout_model"] == "fresh_post_horizon_publication":
+        age = observation_count(model["markout_max_book_age_ms"])
+        if age == 0:
+            raise ValueError("fresh-book markouts require a positive maximum book age")
+    expected_horizons = None
     n_bins = len(first["distance_bins"])
     agg_bins = [
         {
@@ -295,7 +306,7 @@ def aggregate_calibration_reports(reports, *, sigma_scope="legacy"):
     unpriced = 0
     for rep in reports:
         if any(rep.get(k) != v for k, v in model.items()):
-            raise ValueError("incompatible resting-exposure or fill-distance models")
+            raise ValueError("incompatible resting-exposure, fill-distance or markout clock models")
         if (
             len(rep["distance_bins"]) != n_bins
             or float(rep["distance_bin_bps"]) != float(first["distance_bin_bps"])
@@ -303,32 +314,49 @@ def aggregate_calibration_reports(reports, *, sigma_scope="legacy"):
             or float(rep["markout_min_bps"]) != float(first["markout_min_bps"])
         ):
             raise ValueError("incompatible calibration binning across reports")
-        for agg, b in zip(agg_bins, rep["distance_bins"]):
+        eligible = observation_count(rep["unpriced_fills"])
+        for agg, b in zip(agg_bins, rep["distance_bins"], strict=True):
             hi_bps = float(b["hi_bps"]) if b["hi_bps"] is not None else None
             if (float(b["lo_bps"]), hi_bps) != (agg["lo_bps"], agg["hi_bps"]):
                 raise ValueError("incompatible distance bin edges across reports")
-            agg["exposure_secs"] += float(b["exposure_secs"])
-            agg["fill_count"] += int(b["fill_count"])
-            agg["fill_turnover"] += float(b["fill_turnover"])
+            fills = observation_count(b["fill_count"])
+            eligible += fills
+            agg["exposure_secs"] += _parse_nonneg_float(b["exposure_secs"], "exposure_secs")
+            agg["fill_count"] += fills
+            agg["fill_turnover"] += _parse_nonneg_float(b["fill_turnover"], "fill_turnover")
+        horizons = set()
         for h in rep["markout_histograms"]:
-            label = HORIZON_LABELS.get(int(h["horizon_ms"]))
+            label = HORIZON_LABELS.get(_parse_int_ms(h["horizon_ms"], "horizon_ms"))
             if label is None:
                 raise ValueError(f"unsupported markout horizon {h['horizon_ms']}")
-            slot = hist.setdefault(
-                label,
-                {
-                    "bin_bps": float(rep["markout_bin_bps"]),
-                    "min_bps": float(rep["markout_min_bps"]),
-                    "counts": [0] * len(h["counts"]),
-                    "underflow": 0,
-                    "overflow": 0,
-                },
-            )
-            if len(slot["counts"]) != len(h["counts"]):
+            if label in horizons:
+                raise ValueError(f"duplicate markout horizon {label} within report")
+            horizons.add(label)
+            sample = MarkoutHistogram.read({
+                **h, "bin_bps": rep["markout_bin_bps"], "min_bps": rep["markout_min_bps"],
+            })
+            if model["markout_model"] == "fresh_post_horizon_publication" and (
+                sample.eligible is None or sample.sum_bps is None
+            ):
+                raise ValueError("fresh-book markout histogram lacks fill coverage or sum")
+            if sample.eligible is not None and sample.eligible != eligible:
+                raise ValueError("eligible markout fills disagree with the replay fill count")
+            slot = hist.setdefault(label, {
+                "bin_bps": sample.width, "min_bps": sample.lo, "counts": [0] * len(sample.counts),
+                "underflow": 0, "overflow": 0, "eligible_fills": 0, "sum_bps": 0.0,
+            })
+            if len(slot["counts"]) != len(sample.counts):
                 raise ValueError("incompatible markout histogram width")
-            slot["counts"] = [a + int(c) for a, c in zip(slot["counts"], h["counts"])]
-            slot["underflow"] += int(h["underflow"])
-            slot["overflow"] += int(h["overflow"])
+            slot["counts"] = [a + c for a, c in zip(slot["counts"], sample.counts, strict=True)]
+            slot["underflow"] += sample.under
+            slot["overflow"] += sample.over
+            if slot["eligible_fills"] is not None:
+                slot["eligible_fills"] = None if sample.eligible is None else slot["eligible_fills"] + sample.eligible
+            if slot["sum_bps"] is not None and sample.count:
+                slot["sum_bps"] = None if sample.sum_bps is None else slot["sum_bps"] + sample.sum_bps
+        if expected_horizons is not None and horizons != expected_horizons:
+            raise ValueError("incompatible markout horizons across reports")
+        expected_horizons = horizons
         if sigma_scope == "decision_phase":
             _, _, rep_sum_sq, rep_secs, rep_samples = _parse_decision_phase_sigma(rep)
             sum_sq += rep_sum_sq
@@ -516,6 +544,8 @@ def main():
             for k in (
                 "exposure_model",
                 "fill_distance_model",
+                "markout_model",
+                "markout_max_book_age_ms",
                 "sigma_scope",
                 "sigma_observed_secs",
                 "sigma_samples",
@@ -530,7 +560,7 @@ def main():
         result = calibrate_mm_parameters(**payload)
         out["calibration"] = result
         out["strategy_overlay"] = strategy_overlay(result)
-    text = json.dumps(out, indent=2, sort_keys=True)
+    text = json.dumps(out, indent=2, sort_keys=True, allow_nan=False)
     if args.output:
         args.output.write_text(text + "\n")
     else:

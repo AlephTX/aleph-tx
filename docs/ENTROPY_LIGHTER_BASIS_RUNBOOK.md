@@ -62,6 +62,20 @@ duration when reconciliation fails. Count attempts and missing acknowledgements
 alongside per-venue quantiles. Matching-engine arrival and one-way latency
 require independent evidence.
 
+Post-fill markouts use the terminal order's volume-weighted fill price. The
+250, 500 and 1,000 ms windows start at the last constituent trade when private
+fill evidence covers the full quantity, side and order identity. Hyperliquid
+supplies per-trade `time`. Lighter supplies `transaction_time` in milliseconds
+or microseconds. Seconds-only, incomplete, disputed or unavailable evidence
+uses the local confirmation clock, recorded as `fill_ms_source = "local"`.
+Compare coverage and markouts by clock source.
+
+Each leg needs a two-sided book with positive depth and a venue publication at
+or after the horizon. Receipt and observation must also fit the window. A
+missing Lighter venue clock on the REST fallback leaves that leg's markout
+empty. A valid primary-leg mark can still be recorded. Missing or late labels
+count against coverage when comparing routes.
+
 ## 4. Emergency Kill Switch, Cancel Semantics & Restart Barrier
 
 - **Kill Switch (`kill_switch_path`, e.g. `state/KILL_SWITCH`)**:

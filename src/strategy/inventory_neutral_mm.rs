@@ -2323,6 +2323,7 @@ impl InventoryNeutralMM {
         let (bid_touch, ask_touch) = fallback_bbo_prices(local_mid, bbo, self.config.tick_size);
 
         // External fair value: primary pricing anchor
+        let now = Instant::now();
         let now_ns = wall_time_ns();
         let fresh_local_l1 = bbo.bid_price > 0.0
             && bbo.ask_price > bbo.bid_price
@@ -2364,8 +2365,9 @@ impl InventoryNeutralMM {
 
         // A timestamp of 0 means unknown; it must not win a min() as "oldest".
         let known = |ts_ns: u64| (ts_ns > 0).then_some(ts_ns);
+        let external_mid = external_fair.map(|fair| (fair.mid, fair.oldest_ns));
         let (pricing_mid, using_external, mid, source, source_ts_ns) =
-            if let Some((fair_mid, fair_ts_ns)) = external_fair {
+            if let Some((fair_mid, fair_ts_ns)) = external_mid {
                 // Learn the venue basis only from a fresh two-sided local book.
                 if bbo.bid_price > 0.0
                     && bbo.ask_price > bbo.bid_price
@@ -2490,6 +2492,8 @@ impl InventoryNeutralMM {
                 (vw_mid, false, local_mid, source, source_ts_ns)
             };
 
+        let external_mark = external_fair.map(|fair| (pricing_mid, fair.contributors));
+
         #[cfg(feature = "research-replay")]
         let (pricing_mid, source, source_ts_ns) = self
             .recorded_local_fair_value
@@ -2501,7 +2505,6 @@ impl InventoryNeutralMM {
         // Update microstructure tracker with pricing_mid (now driven by external exchanges)
         // Per-sample signals (EMA periods, per-sample vol, toxicity) were
         // calibrated at the poll cadence; sample them at that rate only.
-        let now = Instant::now();
         let allow_local_sample = using_external
             || !self.use_external_fair_value
             || !self.config.require_external_fair_value;
@@ -2531,22 +2534,9 @@ impl InventoryNeutralMM {
                 self.config.vol_gap_reset_secs.map(Duration::from_secs),
             );
         }
-        // Mark against an independent fresh external fair value when active;
-        // when opted in via `local_toxicity.enable_local_markout` in local mode,
-        // mark against causal Stoikov touch microprice on a fresh local BBO.
-        let enable_local_markout = self
-            .config
-            .local_toxicity
-            .is_some_and(|tox| tox.enable_local_markout);
-        let markout_fair = if using_external {
-            pricing_mid
-        } else if enable_local_markout
-            && !market_state::is_stale_bbo(bbo.timestamp_ns, now_ns, self.config.local_staleness_ms)
-        {
-            market_state::local_touch_micro_price(bbo, 2.0).unwrap_or(f64::NAN)
-        } else {
-            f64::NAN
-        };
+        let markout_fair =
+            self.markout
+                .book_observation(&self.config, exchanges, bbo, external_mark, now_ns, now);
         self.markout.update(&self.order_tracker, markout_fair, now);
         let pricing_mid = if self.config.self_fill_alpha_bps > 0.0
             && pricing_mid.is_finite()

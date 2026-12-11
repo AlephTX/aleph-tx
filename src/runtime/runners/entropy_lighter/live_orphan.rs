@@ -33,10 +33,13 @@ pub(super) async fn settle_markout_post_fill(
     prev_books: (NormalizedLegBook, NormalizedLegBook),
 ) -> (NormalizedLegBook, NormalizedLegBook) {
     if filled_qty > Decimal::ZERO && avg_px > Decimal::ZERO {
-        let venue_fill = handles
-            .ws
-            .resolve_venue_fill_ms(order_req.leg, order_req.client_id, oid)
-            .await;
+        let venue_fill = handles.ws.resolve_venue_fill_ms(
+            order_req.leg,
+            order_req.client_id,
+            oid,
+            order_req.is_buy,
+            filled_qty,
+        );
         tracker.record_if_filled_with_venue(
             cfg,
             order_req.client_id,
@@ -52,11 +55,16 @@ pub(super) async fn settle_markout_post_fill(
             markout_path,
         );
     }
-    let post = fetch_live_books(shm_feed, handles, cfg, done_ms, clock)
-        .await
-        .unwrap_or(prev_books);
-    tracker.poll_and_emit(done_ms, &post.0, &post.1, markout_path);
-    post
+    let Ok(post) = fetch_live_books(shm_feed, handles, cfg, done_ms, clock).await else {
+        return prev_books;
+    };
+    tracker.poll_and_emit(
+        clock.now_unix_ms(),
+        &post.books.0,
+        post.lighter_has_source_time.then_some(&post.books.1),
+        markout_path,
+    );
+    post.books
 }
 
 #[allow(clippy::too_many_arguments)]

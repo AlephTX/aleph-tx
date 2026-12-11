@@ -382,7 +382,7 @@ async fn real_hl_frames_invalidate_conflicts_before_markout_and_recover_from_res
     assert!(matches!(&fresh,HyperliquidPrivateWsEvent::UserFills{fills,..} if fills.len()==2));
     apply(fresh).await;
     assert_eq!(
-        ws.latest_fill_time_ms("first", Some(901)),
+        ws.latest_fill_time_ms("first", Some(901), true, Decimal::ONE),
         Some(1700000000000)
     );
     assert_eq!(ws.fills_for("self-sell", 902).len(), 1);
@@ -406,11 +406,20 @@ async fn real_hl_frames_invalidate_conflicts_before_markout_and_recover_from_res
         apply(snapshot).await;
     }
     assert!(ws.fills_for("first", 901).is_empty());
-    assert_eq!(ws.latest_fill_time_ms("first", None), None);
-    assert_eq!(ws.latest_fill_time_ms("first", Some(901)), None);
-    assert_eq!(ws.latest_fill_time_ms("same-frame", Some(903)), None);
     assert_eq!(
-        ws.latest_fill_time_ms("self-sell", Some(902)),
+        ws.latest_fill_time_ms("first", None, true, Decimal::ONE),
+        None
+    );
+    assert_eq!(
+        ws.latest_fill_time_ms("first", Some(901), true, Decimal::ONE),
+        None
+    );
+    assert_eq!(
+        ws.latest_fill_time_ms("same-frame", Some(903), true, Decimal::ONE),
+        None
+    );
+    assert_eq!(
+        ws.latest_fill_time_ms("self-sell", Some(902), false, Decimal::ONE),
         Some(1700000000000)
     );
 

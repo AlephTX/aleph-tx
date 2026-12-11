@@ -2,6 +2,7 @@ import gzip
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -101,6 +102,140 @@ class LiveAttributionTests(unittest.TestCase):
             "spread_bps_f64": spread_bps,
             "tradable": True,
         }
+
+    def _quote(self, ts: int, sequence: int, mid: float | None) -> dict:
+        row = self._bbo_row(seq=sequence, venue="arcus", domain="mainnet", market="X",
+                            avail_ms=ts, bid=(mid or 100) - 1, ask=(mid or 100) + 1)
+        if mid is None:
+            row.update(tradable=False, bid_px_f64=None, mid_px_f64=None, spread_bps_f64=None)
+        return row
+
+    def _receipt_reports(self, quotes, fills_ns, *, breaks=(), max_age=5_000):
+        telemetry = {
+            "session": {"session_id": "synthetic"}, "orders": {}, "hedge_fills": [],
+            "fills": [{"trade_id": idx + 1, "side": "buy", "size": 1, "price": 100, "notional": 100,
+                       "exchange_ts_ns": ns, "ts_ms": ns // 1_000_000} for idx, ns in enumerate(fills_ns)],
+        }
+        def write_rows(name, rows):
+            path = self.root / name
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            return path
+
+        ndjson = write_rows("book.jsonl", quotes)
+        events = write_rows("lifecycle.jsonl", [
+            {"available_at_ms": ts, "sequence": seq, "collector_region": "tokyo", "campaign_id": "tokyo-w01",
+             "venue": "arcus", "domain": "mainnet", "raw_source": "arcus", "market": "X", "event": "disconnect"}
+            for ts, seq in breaks
+        ]) if breaks else None
+        args = dict(collector_region="tokyo", campaign_id="tokyo-w01", local_market_key="arcus:mainnet:X",
+                    reference_market_keys=[], horizons_ms=(100,), max_quote_age_ms=max_age)
+        engine = live_attribution._duckdb_mod
+        yield "python NDJSON", attribute_session(telemetry, bbo_ndjson_path=ndjson, lifecycle_ndjson_path=events,
+                                                  prefer_duckdb=False, **args)
+        if engine or shutil.which("duckdb") or (Path.home() / ".local/bin/duckdb").is_file():
+            yield "DuckDB NDJSON", attribute_session(telemetry, bbo_ndjson_path=ndjson, lifecycle_ndjson_path=events,
+                                                     **args)
+        if engine:
+            db = self.root / "synthetic.duckdb"
+            with engine.connect(str(db)) as con:
+                con.execute("CREATE OR REPLACE TABLE v_bbo_quotes AS SELECT * FROM read_json_auto(?)", [str(ndjson)])
+                if events:
+                    con.execute("CREATE OR REPLACE TABLE v_feed_lifecycle AS SELECT * FROM read_json_auto(?)",
+                                [str(events)])
+            yield "DuckDB table", attribute_session(telemetry, duckdb_path=db, **args)
+
+    def test_same_ms_receipt_order_withdrawals_ambiguous_duplicates_and_fractional_horizon(self):
+        q = self._quote
+        # Reverse input sequence at equal receipt times. Only identical redeliveries
+        # can be coalesced; a disagreement must hide that book until new evidence.
+        quotes = [q(1000, 2, 102), q(1000, 1, 98), q(1000, 2, 102),
+                  q(1002, 3, None), q(1003, 4, 103), q(1003, 4, 104), q(1004, 5, 105),
+                  q(1100, 6, 60), q(1101, 8, 110), q(1101, 7, 99)]
+        for engine, report in self._receipt_reports(quotes, [1_000_750_000, 1_002_000_000, 1_003_000_000,
+                                                             1_004_000_000, 1_009_750_000], max_age=5):
+            with self.subTest(engine=engine):
+                self.assertEqual(report["fill_count"], 5)
+                books = [f["local_book"] for f in report["fills"]]
+                self.assertEqual([b["at_fill_mid"] for b in books], [102, None, None, 105, None])
+                self.assertEqual(books[0]["at_fill_age_ms"], 0.75)
+                self.assertEqual(books[0]["markouts_bps"]["100ms"], -100)
+                self.assertEqual(books[0]["markouts_lag_ms"]["100ms"], 0.25)
+                self.assertEqual(report["local_markout_statistics"]["100ms"]["valid_label_count"], 1)
+
+    def test_precise_quote_receipt_and_fill_clocks_bound_both_asof_directions(self):
+        q = self._quote
+        quotes = [
+            q(999, 1, 98),
+            q(1000, 2, 120) | {"available_wall_ns": 1_000_800_000},
+            q(1000, 3, 125),  # later sequence cannot precede the known .800 receipt
+            q(1100, 4, 60) | {"available_wall_ns": 1_100_650_000},
+            q(1100, 5, 105) | {"available_wall_ns": 1_100_900_000},
+            q(2001, 6, 140) | {"available_wall_ns": 2_000_600_000},
+        ]
+        for engine, report in self._receipt_reports(quotes, [1_000_750_000, 1_000_810_000, 2_000_750_000],
+                                                   max_age=5):
+            with self.subTest(engine=engine):
+                before, after, normalized_ceiling = [f["local_book"] for f in report["fills"]]
+                self.assertEqual(before["at_fill_mid"], 98)
+                self.assertEqual(before["at_fill_age_ms"], 1.75)
+                self.assertEqual(before["markouts_bps"]["100ms"], 500)
+                self.assertAlmostEqual(before["markouts_lag_ms"]["100ms"], 0.15)
+                self.assertEqual(after["at_fill_mid"], 125)
+                self.assertAlmostEqual(after["at_fill_age_ms"], 0.01)
+                self.assertIsNone(normalized_ceiling["at_fill_mid"])
+
+    def test_lifecycle_and_mark_at_identical_millisecond_require_receipt_order(self):
+        q = self._quote
+        quotes = [q(1000, 1, 100), q(1100, 4, 102), q(1200, 8, 103), q(1300, 12, 104),
+                  q(1400, 14, 105)]
+        for engine, report in self._receipt_reports(quotes, [t * 1_000_000 for t in (1000, 1100, 1200, 1300)],
+                                                   breaks=[(1000, 2), (1100, 3), (1300, 13), (1400, None)]):
+            with self.subTest(engine=engine):
+                books = [f["local_book"] for f in report["fills"]]
+                self.assertEqual([b["at_fill_mid"] for b in books], [None, 102, 103, None])
+                # A break after the selected forward print cannot erase an earlier mark.
+                self.assertEqual(books[2]["markouts_bps"]["100ms"], 400)
+                self.assertIsNone(books[0]["markouts_bps"]["100ms"])
+                self.assertIsNone(books[3]["markouts_bps"]["100ms"])
+
+    def test_empty_inventory_has_no_fee_evidence_and_basis_cannot_report_zero_inventory_fills(self):
+        quotes = [self._quote(1000, 1, 100)]
+        for engine, report in self._receipt_reports(quotes, []):
+            with self.subTest(engine=engine):
+                self.assertEqual(report["fill_count"], 0)
+                self.assertFalse(report["all_fees_rated"])
+                self.assertIsNone(report["mean_rated_fee_bps"])
+        for exchange in ("entropy_lighter_basis", "trade_xyz_lighter_basis", "arcus_lighter_basis"):
+            with self.subTest(exchange=exchange), self.assertRaisesRegex(ValueError, "per-leg evidence in basis_fills"):
+                attribute_session({"session": {"exchange": exchange}, "fills": [], "orders": {}, "hedge_fills": []},
+                                  local_market_key="arcus:mainnet:X", reference_market_keys=[])
+
+    def test_cli_default_latest_basis_session_refuses_a_false_empty_report(self):
+        db = self.root / "fixture.sqlite3"
+        source = self.root / "synthetic-basis.jsonl"
+        common = {"session_id": source.stem, "network": "Testnet"}
+        rows = [
+            dict(common, type="session", ts_ms=100, exchange="arcus_lighter_basis", primary_account_id="0",
+                 primary_market_id="8", hedge_account="42", hedge_market_id="9"),
+            dict(common, type="basis_fill", ts_ms=200, exchange_ts_ms=150, leg="primary", venue="arcus",
+                 account_id="0", market_id="8", evidence_source="arcus_order_fills", order_id="001",
+                 trade_id="002", client_order_id="test-order", side="buy", price="12.5", size="2",
+                 quote_asset="USD", fee_asset="USD", fee_source="reported", fee_amount="0", fee_usd="0"),
+        ]
+        source.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        store = TelemetryStore(db, self.root)
+        try:
+            store.ingest()
+            self.assertEqual(store.db.execute("SELECT COUNT(*) FROM basis_fills").fetchone()[0], 1)
+            self.assertEqual(store.db.execute("SELECT COUNT(*) FROM fills").fetchone()[0], 0)
+        finally:
+            store.db.close()
+        run = subprocess.run([sys.executable, live_attribution.__file__, "--telemetry-db", str(db),
+                              "--local-market", "arcus:mainnet:X", "--reference-markets", "lighter:core:9"],
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, 2)
+        self.assertEqual(run.stdout, "")
+        self.assertIn("per-leg evidence in basis_fills", run.stderr)
 
     def test_causal_asof_attribution_lead_lag_markouts_and_fee_provenance(self) -> None:
         telem_dir = self.root / "telemetry"

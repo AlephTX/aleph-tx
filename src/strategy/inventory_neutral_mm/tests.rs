@@ -3556,9 +3556,8 @@ async fn risk_budgeted_gamma_and_markout_quantile_floor_scale_quotes_by_actual_r
         tracker.apply_event(&fill).unwrap();
     }
     tokio::time::advance(Duration::from_secs(1)).await;
-    strategy
-        .markout
-        .update(&tracker, 999.50, tokio::time::Instant::now());
+    let at = Instant::now();
+    strategy.markout.update(&tracker, Some((999.50, at)), at);
 
     // Flat entry BID must be clamped at <= 999.45 (5.5 bps below fair), even with tight touch!
     let tight_inputs = PricingInputs {
@@ -3642,3 +3641,5 @@ fn bound_guard_production_pricing_preserves_cancel_threshold_and_other_side() {
     }
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+mod markout_publications;

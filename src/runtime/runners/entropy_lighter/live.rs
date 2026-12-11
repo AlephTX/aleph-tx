@@ -336,7 +336,7 @@ pub async fn run_canary_live(
                 refresh_entry_ok && risk_state.tail_risk_entry_ok && !ws_entry_blocked,
             );
 
-            let (e_book, l_book) = fetch_live_books(
+            let fetched = fetch_live_books(
                 &mut shm_feed,
                 exec_ctx.handles,
                 &cfg,
@@ -344,6 +344,7 @@ pub async fn run_canary_live(
                 clock,
             )
             .await?;
+            let (e_book, l_book) = fetched.books;
             let loop_ref_px = ((e_book.bid_px + e_book.ask_px) * Decimal::new(5, 1))
                 .to_f64()
                 .unwrap_or_else(|| cached_hl_market.oracle_price.to_f64().unwrap_or(0.0));
@@ -351,7 +352,7 @@ pub async fn run_canary_live(
                 (e_book.bid_px, e_book.ask_px, l_book.bid_px, l_book.ask_px);
             let eval_now_ms = clock.now_unix_ms();
             let eval_mono_ns = clock.now_monotonic_ns().0.saturating_sub(started_mono_ns);
-            markout_tracker.poll_and_emit(eval_now_ms, &e_book, &l_book, markout_path.as_ref());
+            markout_tracker.poll_and_emit(eval_now_ms, &e_book, fetched.lighter_has_source_time.then_some(&l_book), markout_path.as_ref());
 
             let lt_bps_fresh = cached_lt_funding_bps.filter(|_| {
                 last_lt_funding_ok_ms > 0
@@ -422,8 +423,7 @@ pub async fn run_canary_live(
                         let venue_fill = exec_ctx
                             .handles
                             .ws
-                            .resolve_venue_fill_ms(leg, &cid, oid.as_deref())
-                            .await;
+                            .resolve_venue_fill_ms(leg, &cid, oid.as_deref(), is_buy, filled);
                         markout_tracker.record_if_filled_with_venue(
                             &cfg,
                             &cid,

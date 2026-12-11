@@ -86,6 +86,21 @@ class CalibrateMmMarkoutAndAsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             fit_exponential_kappa(bins)
 
+    def test_nonfinite_inputs_cannot_produce_a_quote_floor(self):
+        good = {
+            "depth_bins": [
+                {"distance_bps": d, "fill_count": n, "exposure_secs": 100.0} for d, n in [(1, 30), (2, 10)]
+            ],
+            "sigma_per_sqrt_sec": 0.0001,
+            "markout_samples_by_horizon": {"1s": [0.5] * 20},
+        }
+        for field, bad in [("maker_fee_bps", math.nan), ("time_horizon_sec", math.inf),
+                           ("min_profit_bps", -math.inf), ("min_markout_samples", 19.5),
+                           ("sigma_per_sqrt_sec", 1e-250), ("min_total_fills", math.nan)]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                calibrate_mm_parameters(**{**good, field: bad})
+        self.assertGreater(calibrate_mm_parameters(**good, maker_fee_bps=-0.2)["recommended_config"]["as_gamma"], 0)
+
     def test_empty_or_thin_markouts_cannot_emit_a_floor(self):
         bins = [{"distance_bps": d, "fill_count": 1000 * math.exp(-0.4 * d), "exposure_secs": 1000.0} for d in (0.5, 1.5, 2.5)]
         empty_hist = {"bin_bps": 0.5, "min_bps": -50.0, "counts": [0] * 200, "underflow": 0, "overflow": 0}

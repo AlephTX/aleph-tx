@@ -27,6 +27,7 @@ const MAX_SIGMA_GAP_MS: u64 = 5_000;
 #[derive(Clone, Copy)]
 pub(super) struct MarkoutHistogram {
     counts: [u64; MARKOUT_BINS],
+    sum_bps: f64,
     underflow: u64,
     overflow: u64,
 }
@@ -35,6 +36,7 @@ impl Default for MarkoutHistogram {
     fn default() -> Self {
         Self {
             counts: [0; MARKOUT_BINS],
+            sum_bps: 0.0,
             underflow: 0,
             overflow: 0,
         }
@@ -46,6 +48,7 @@ impl MarkoutHistogram {
         if !bps.is_finite() {
             return;
         }
+        self.sum_bps += bps;
         let pos = (bps - MARKOUT_MIN_BPS) / MARKOUT_BIN_BPS;
         if pos < 0.0 {
             self.underflow += 1;
@@ -230,7 +233,8 @@ impl CalibrationAccum {
         }
     }
 
-    pub(super) fn finish(&self) -> CalibrationReport {
+    pub(super) fn finish(&self, markout_max_book_age_ms: u64) -> CalibrationReport {
+        let eligible_fills = self.fills.iter().sum::<u64>() + self.unpriced_fills;
         let distance_bins = (0..DISTANCE_BINS)
             .map(|i| DistanceBin {
                 lo_bps: i as f64 * DISTANCE_BIN_BPS,
@@ -246,12 +250,16 @@ impl CalibrationAccum {
             .zip(&self.markouts)
             .map(|(horizon_ms, hist)| HorizonHistogram {
                 horizon_ms: *horizon_ms,
+                eligible_fills,
+                sum_bps: hist.sum_bps,
                 counts: hist.counts.to_vec(),
                 underflow: hist.underflow,
                 overflow: hist.overflow,
             })
             .collect();
         CalibrationReport {
+            markout_model: "fresh_post_horizon_publication",
+            markout_max_book_age_ms,
             exposure_model: "resting_lifetime_fresh_book",
             fill_distance_model: "pre_execution_received_mid",
             distance_bin_bps: DISTANCE_BIN_BPS,
@@ -292,6 +300,8 @@ pub(super) struct DistanceBin {
 
 #[derive(Serialize)]
 pub(super) struct HorizonHistogram {
+    eligible_fills: u64,
+    sum_bps: f64,
     horizon_ms: u64,
     counts: Vec<u64>,
     underflow: u64,
@@ -312,6 +322,8 @@ pub(super) struct DecisionPhaseSigma {
 
 #[derive(Serialize)]
 pub(super) struct CalibrationReport {
+    markout_model: &'static str,
+    markout_max_book_age_ms: u64,
     exposure_model: &'static str,
     fill_distance_model: &'static str,
     distance_bin_bps: f64,
@@ -385,7 +397,7 @@ mod tests {
         acc.on_mark(0, 0.5, 100.0, 99.953); // buy marked lower -> -4.7 bps
         acc.on_mark(0, -0.5, 100.0, 99.953); // sell marked lower -> +4.7 bps
         acc.on_mark(1, 0.5, 100.0, 99.0); // -100 bps underflow
-        let rep = acc.finish();
+        let rep = acc.finish(1_000);
         let json = serde_json::to_value(&rep).unwrap();
         let bins = json["distance_bins"].as_array().unwrap();
         assert_eq!(bins.len(), DISTANCE_BINS);
@@ -404,6 +416,8 @@ mod tests {
             json["markout_histograms"][1]["underflow"].as_u64().unwrap(),
             1
         );
+        assert_eq!(rep.markout_histograms[1].eligible_fills, 2);
+        assert_eq!(rep.markout_histograms[1].sum_bps, -100.0);
         assert_eq!(rep.sigma_samples, 1);
         assert_eq!(rep.sigma_gaps, 1);
         let expected = (100.01f64 / 100.0).ln().powi(2) / 0.4;
@@ -431,9 +445,9 @@ mod tests {
         assert_eq!(scoped.observable_mid(1_000), Some(95.0));
         assert_eq!(scoped.observable_mid(1_601), Some(120.0));
 
-        let legacy_json = serde_json::to_value(legacy.finish()).unwrap();
+        let legacy_json = serde_json::to_value(legacy.finish(1_000)).unwrap();
         assert!(legacy_json.get("decision_phase_sigma").is_none());
-        let scoped_json = serde_json::to_value(scoped.finish()).unwrap();
+        let scoped_json = serde_json::to_value(scoped.finish(1_000)).unwrap();
         assert_eq!(scoped_json["sigma_observed_secs"], 0.7);
         assert_eq!(scoped_json["sigma_samples"], 5);
         assert_eq!(
@@ -461,7 +475,7 @@ mod tests {
             .with_decision_sigma_interval(1_000, 1_500);
         equality.on_book(1_001, Some((100.0, 1_020)), []);
         equality.on_book(1_020, Some((101.0, 1_100)), []);
-        let eq_json = serde_json::to_value(equality.finish()).unwrap();
+        let eq_json = serde_json::to_value(equality.finish(1_000)).unwrap();
         assert_eq!(eq_json["decision_phase_sigma"]["sigma_samples"], 1);
         assert_eq!(eq_json["decision_phase_sigma"]["sigma_gaps"], 0);
         assert_eq!(
@@ -473,7 +487,7 @@ mod tests {
             .with_decision_sigma_interval(1_000, 1_500);
         expired.on_book(1_001, Some((100.0, 1_020)), []);
         expired.on_book(1_021, Some((101.0, 1_100)), []);
-        let exp_json = serde_json::to_value(expired.finish()).unwrap();
+        let exp_json = serde_json::to_value(expired.finish(1_000)).unwrap();
         assert_eq!(exp_json["decision_phase_sigma"]["sigma_samples"], 0);
         assert_eq!(exp_json["decision_phase_sigma"]["sigma_gaps"], 1);
         assert!(exp_json["decision_phase_sigma"]["sigma_per_sqrt_sec"].is_null());
@@ -483,7 +497,7 @@ mod tests {
         for at in [950, 999, 1_000, 1_500, 1_600] {
             single_active.on_book(at, Some((100.0, at + 500)), []);
         }
-        let single_json = serde_json::to_value(single_active.finish()).unwrap();
+        let single_json = serde_json::to_value(single_active.finish(1_000)).unwrap();
         assert_eq!(single_json["decision_phase_sigma"]["sigma_samples"], 0);
         assert_eq!(single_json["decision_phase_sigma"]["sigma_gaps"], 0);
         assert!(single_json["decision_phase_sigma"]["sigma_per_sqrt_sec"].is_null());

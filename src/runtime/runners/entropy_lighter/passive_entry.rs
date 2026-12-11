@@ -112,7 +112,7 @@ async fn wait_for_hedge_edge(
             else {
                 return "missing_passive_entry_books";
             };
-            books
+            books.books
         };
         if book_config
             .book_problem(clock.now_unix_ms(), &primary, &hedge)

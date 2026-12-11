@@ -338,7 +338,7 @@ async fn fetch_live_books_prefers_raw_shm_over_lighter_rest_and_gates_rest_on_wa
     );
     assert!(feed.as_mut().unwrap().read_books_raw().is_some());
     let hits_before_shm = hl_hits.load(Ordering::SeqCst);
-    let (eb, lb) = super::venues::fetch_live_books_with_lighter_url(
+    let fetched = super::venues::fetch_live_books_with_lighter_url(
         &mut feed,
         &handles,
         &format!("http://{lt_addr}"),
@@ -348,6 +348,8 @@ async fn fetch_live_books_prefers_raw_shm_over_lighter_rest_and_gates_rest_on_wa
     )
     .await
     .unwrap();
+    assert!(fetched.lighter_has_source_time);
+    let (eb, lb) = fetched.books;
     assert_eq!(eb.bid_px, d("100.0"));
     assert_eq!(lb.bid_px, d("100.25"));
     assert_eq!(lt_hits.load(Ordering::SeqCst), 1);
@@ -713,4 +715,46 @@ async fn run_flatten_once_rejects_when_process_lock_held() {
     let _ = std::fs::remove_file(&env_path);
     let _ = std::fs::remove_file(&jpath);
     let _ = std::fs::remove_file(&lock_path);
+}
+
+#[tokio::test]
+async fn rest_lighter_book_keeps_execution_bbo_without_claiming_a_venue_clock() {
+    let coin = EntropyLighterConfig::default().hl_coin;
+    let (hl_url, hl_srv) = spawn_mock_json(move |_, _| {
+        (
+            200,
+            "OK",
+            json!({"coin":coin,"time":1_700_000_000_000_u64,"levels":[
+                [{"px":"100","sz":"1","n":1}],[{"px":"101","sz":"1","n":1}]
+            ]})
+            .to_string(),
+        )
+    })
+    .await;
+    let (lt_url, lt_srv) = spawn_mock_json(|_, _| {
+        (
+            200,
+            "OK",
+            json!({"code":200,"bids":[{"price":"100","remaining_base_amount":"1"}],
+        "asks":[{"price":"101","remaining_base_amount":"1"}]})
+            .to_string(),
+        )
+    })
+    .await;
+    let (handles, cfg, _) = build_test_handles(hl_url, EntropyLighterWsBundle::disabled());
+    let fetched = super::venues::fetch_live_books_with_lighter_url(
+        &mut None,
+        &handles,
+        &lt_url,
+        &cfg,
+        1_700_000_000_000,
+        &SystemClock,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fetched.books.0.source_ms, 1_700_000_000_000);
+    assert_eq!(fetched.books.1.bid_px, d("100"));
+    assert!(!fetched.lighter_has_source_time);
+    hl_srv.abort();
+    lt_srv.abort();
 }

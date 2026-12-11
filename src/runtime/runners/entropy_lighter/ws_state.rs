@@ -227,26 +227,17 @@ impl SharedHlPrivateWs {
             .cloned()
     }
 
-    /// Return the latest non-zero exchange fill timestamp (`UserFill.time` in Unix ms)
-    /// observed on the HL private `userFills` WS cache for `cloid` or `oid`.
-    pub(crate) fn latest_fill_time_ms(&self, cloid: &str, oid: Option<u64>) -> Option<u64> {
-        let g = self.cache.lock();
-        if oid.is_some_and(|id| g.disputed_orders.map.contains_key(&id)) {
-            return None;
-        }
-        let by_cloid = g
-            .fills_by_cloid
-            .map
-            .get(cloid)
-            .and_then(|fills| fills.iter().map(|f| f.time).filter(|&t| t > 0).max());
-        by_cloid.or_else(|| {
-            oid.and_then(|id| {
-                g.fills_by_oid
-                    .map
-                    .get(&id)
-                    .and_then(|fills| fills.iter().map(|f| f.time).filter(|&t| t > 0).max())
-            })
-        })
+    /// A whole-order markout uses the last constituent fill of the confirmed total.
+    pub(crate) fn latest_fill_time_ms(
+        &self,
+        cloid: &str,
+        oid: Option<u64>,
+        is_buy: bool,
+        size: Decimal,
+    ) -> Option<u64> {
+        self.cache
+            .try_lock()?
+            .complete_fill_time_ms(cloid, oid, is_buy, size)
     }
 
     pub(crate) fn fills_for(&self, cloid: &str, oid: u64) -> Vec<UserFill> {
@@ -297,24 +288,26 @@ pub(in crate::runtime::runners) struct EntropyLighterWsBundle {
 impl EntropyLighterWsBundle {
     /// Resolve the best available exchange fill timestamp for post-fill markout anchoring
     /// without network I/O. Lighter requires a per-trade timestamp for the signed order.
-    pub(in crate::runtime::runners) async fn resolve_venue_fill_ms(
+    pub(in crate::runtime::runners) fn resolve_venue_fill_ms(
         &self,
         leg: crate::strategy::sequential_basis::SequentialLeg,
         cloid: &str,
         oid: Option<&str>,
+        is_buy: bool,
+        filled_qty: Decimal,
     ) -> Option<(u64, &'static str)> {
         match leg {
             crate::strategy::sequential_basis::SequentialLeg::Entropy => {
-                let parsed_oid = oid.and_then(|s| s.parse::<u64>().ok());
+                let parsed_oid = oid.map(str::parse::<u64>).transpose().ok()?;
                 self.hl_ws
                     .as_ref()?
-                    .latest_fill_time_ms(cloid, parsed_oid)
+                    .latest_fill_time_ms(cloid, parsed_oid, is_buy, filled_qty)
                     .map(|ts| (ts, "hl_ws_user_fill"))
             }
             crate::strategy::sequential_basis::SequentialLeg::Lighter => {
                 let ws_arc = self.lighter_ws.as_ref()?;
-                let ws = ws_arc.lock().await;
-                ws.last_fill_time_for_signed_order(oid?)
+                let ws = ws_arc.try_lock().ok()?;
+                ws.last_fill_time_for_signed_order(oid?, is_buy, filled_qty)
                     .map(|ts| (ts, "lighter_ws_transaction_time"))
             }
         }

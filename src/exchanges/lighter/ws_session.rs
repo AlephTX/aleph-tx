@@ -241,18 +241,46 @@ impl LighterWsSession {
         self.last_signed_order = Some((hash, coi));
     }
 
-    /// This sequential runner resolves only its current signed order. Missing ownership
-    /// or a missing per-trade timestamp leaves the local completion clock as fallback.
-    pub(crate) fn last_fill_time_for_signed_order(&self, tx_hash: &str) -> Option<u64> {
+    /// A terminal average price is timed by its last verified constituent fill.
+    pub(crate) fn last_fill_time_for_signed_order(
+        &self,
+        tx_hash: &str,
+        is_buy: bool,
+        filled_qty: Decimal,
+    ) -> Option<u64> {
         let (hash, coi) = self.last_signed_order.as_ref()?;
-        if hash != tx_hash {
+        if hash != tx_hash || *coi <= 0 || filled_qty <= Decimal::ZERO {
             return None;
         }
-        self.watermarks
+        let mut total = Decimal::ZERO;
+        let mut latest_ms = 0;
+        let mut order_index = None;
+        for fill in self
+            .watermarks
             .verified_fills(self.account_index, self.market_id)
             .filter(|fill| fill.client_id_for_account(self.account_index) == Some(*coi))
-            .filter_map(|fill| fill.transaction_time)
-            .max()
+        {
+            let is_ask = fill.order_is_ask_for_account(self.account_index)?;
+            let id = if is_ask { fill.ask_id } else { fill.bid_id };
+            if is_ask == is_buy
+                || fill.trade_id <= 0
+                || fill.size <= Decimal::ZERO
+                || fill.price <= Decimal::ZERO
+                || id <= 0
+                || *order_index.get_or_insert(id) != id
+            {
+                return None;
+            }
+            // Normalize each timestamp before comparing mixed-precision trades.
+            let ms = match fill.transaction_time? {
+                ms @ 1_000_000_000_000..10_000_000_000_000 => ms,
+                us @ 1_000_000_000_000_000..10_000_000_000_000_000 => us / 1000,
+                _ => return None,
+            };
+            latest_ms = latest_ms.max(ms);
+            total = total.checked_add(fill.size)?;
+        }
+        (total == filled_qty).then_some(latest_ms)
     }
 
     pub fn fill_transaction_time(&self) -> Option<u64> {
