@@ -181,6 +181,8 @@ pub fn evaluate_oneleg_recovery(
         Some("oneleg_recovery_window_expired")
     } else if adverse_move_bps >= cfg.first_leg_adverse_abort_bps {
         Some("first_leg_adverse_move_exceeded")
+    } else if touch_f64 <= 0.0 {
+        Some("hedge_touch_unavailable")
     } else if projected_hedge_net_bps < -cfg.max_recovery_loss_bps {
         Some("hedge_outside_pnl_recovery_bound")
     } else {

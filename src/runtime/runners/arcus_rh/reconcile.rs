@@ -1,3 +1,5 @@
+mod order_identity;
+
 use super::fills::{
     CancelBudgetRef, FillsSyncCtx, PollFillsReq, WsEventCtx, apply_arcus_fills,
     handle_cancel_rpc_outcome, poll_arcus_fills_paginated, release_order,
@@ -5,7 +7,7 @@ use super::fills::{
 use super::venues::{ArcusFillSnap, ArcusOrderSnap};
 use super::{
     FILLS_BACKFILL_MAX_WEIGHT, MAX_FILLS_BUDGET_WAIT_MS, MAX_UNAPPLIED_TERMINAL_FILL_ROUNDS,
-    arcus_filled_qty, bail_if_rate_limited, signed_ws_position,
+    bail_if_rate_limited, signed_ws_position,
 };
 use crate::exchanges::arcus::private_ws::{ArcusWsOrder, PrivateWsEvent};
 use crate::order_budget::{
@@ -16,10 +18,11 @@ use crate::order_budget::{
 use crate::strategy::arcus_rh_turnover::{
     ArcusMakerOms, ArcusRhTurnoverEngine, DirectLookup, HistoryLookup,
     MAX_UNRESOLVED_EVIDENCE_ROUNDS, OrderIdentityLookup, ReconcileOrderAction,
-    is_terminal_order_status,
+    is_open_order_status, is_terminal_order_status,
 };
 use aleph_domain::Clock;
 use anyhow::{Result, bail, ensure};
+use order_identity::matching_order_row;
 use std::time::Duration;
 
 pub(crate) async fn apply_ws_order_update<C: Clock>(
@@ -33,27 +36,11 @@ pub(crate) async fn apply_ws_order_update<C: Clock>(
         return Ok(());
     }
     let up = ord.status.to_ascii_uppercase();
-    if matches!(up.as_str(), "OPEN" | "PARTIALLY_FILLED" | "PENDING" | "NEW") {
-        if let Some((seq, needs_cancel)) = ctx
-            .oms
-            .mark_open(ord.client_id.as_deref(), Some(ord.order_id.as_str()))
-            && needs_cancel
-        {
-            ctx.arcus_budget.record_cancel_order();
-            let outcome = ctx.api.arcus_cancel_by_order_id(&ord.order_id).await;
-            handle_cancel_rpc_outcome(
-                seq,
-                outcome,
-                CancelBudgetRef::ThreePool(ctx.arcus_budget),
-                ctx.engine,
-                ctx.oms,
-                clock.now_unix_ms(),
-                "Arcus WS cancel retry",
-            )?;
-        }
-        return Ok(());
-    }
-    if ord.cancel_reason.as_deref() == Some("MODIFY_CANCELED") || !is_terminal_order_status(&up) {
+    let is_open = is_open_order_status(&up);
+    if !is_open
+        && (ord.cancel_reason.as_deref() == Some("MODIFY_CANCELED")
+            || !is_terminal_order_status(&up))
+    {
         return Ok(());
     }
     let seq = match ctx
@@ -74,10 +61,46 @@ pub(crate) async fn apply_ws_order_update<C: Clock>(
             return Ok(());
         }
     };
-    ctx.oms.set_order_id(seq, &ord.order_id);
+    let Some(filled_qty) =
+        super::wire::checked_order_fill(&ord.order_id, &up, ord.original_size, ord.remaining_size)
+    else {
+        ctx.oms.mark_reconcile_conflict(seq);
+        return Ok(());
+    };
+    if is_open {
+        if let Some((seq, needs_cancel)) = ctx
+            .oms
+            .mark_open(ord.client_id.as_deref(), Some(ord.order_id.as_str()))
+            && needs_cancel
+        {
+            ctx.arcus_budget.record_cancel_order();
+            let outcome = ctx.api.arcus_cancel_by_order_id(&ord.order_id).await;
+            handle_cancel_rpc_outcome(
+                seq,
+                outcome,
+                CancelBudgetRef::ThreePool(ctx.arcus_budget),
+                ctx.engine,
+                ctx.oms,
+                clock.now_unix_ms(),
+                "Arcus WS cancel retry",
+            )?;
+        }
+        return Ok(());
+    }
     let evidence_ms = if from_recent_closed { 0 } else { now_ms };
-    let filled_qty = arcus_filled_qty(ord.original_size, ord.remaining_size);
-    if let Some(released) = ctx.oms.on_venue_terminal(seq, &up, filled_qty, evidence_ms) {
+    if ctx
+        .oms
+        .get(seq)
+        .is_some_and(|order| order.terminal_quantity_conflicts(&up, Some(filled_qty)))
+    {
+        ctx.oms.mark_reconcile_conflict(seq);
+        return Ok(());
+    }
+    ctx.oms.set_order_id(seq, &ord.order_id);
+    if let Some(released) = ctx
+        .oms
+        .on_venue_terminal(seq, &up, Some(filled_qty), evidence_ms)
+    {
         release_order(
             &released,
             &up.to_ascii_lowercase(),
@@ -466,13 +489,15 @@ async fn reconcile_maker_seqs<C: Clock>(
             continue;
         };
         let order_id = ctx.oms.get(seq).and_then(|o| o.order_id.clone());
-        let open_match = open_orders.iter().find(|o| {
-            o.client_id.as_deref() == Some(client_id.as_str())
-                || (order_id.as_deref() == Some(o.order_id.as_str())
-                    && o.client_id
-                        .as_deref()
-                        .is_none_or(|cid| cid == client_id.as_str()))
-        });
+        let open_match =
+            match matching_order_row(&open_orders, ctx.oms, seq, &client_id, order_id.as_deref()) {
+                Ok(row) => row,
+                Err(err) => {
+                    ctx.oms.mark_reconcile_conflict(seq);
+                    record_unresolved_or_halt(ctx.oms, ctx.engine, seq, &err.to_string(), now_ms)?;
+                    continue;
+                }
+            };
         if let Some(m) = open_match {
             ctx.oms.set_order_id(seq, &m.order_id);
         }
@@ -572,16 +597,21 @@ async fn reconcile_maker_seqs<C: Clock>(
             else {
                 continue;
             };
-            let row = history.iter().find(|h| {
-                h.client_id.as_deref() == Some(client_id.as_str())
-                    || (order_id.as_deref() == Some(h.order_id.as_str())
-                        && h.client_id
-                            .as_deref()
-                            .is_none_or(|cid| cid == client_id.as_str()))
-            });
-            if let Some(r) = row {
-                ctx.oms.set_order_id(seq, &r.order_id);
-            }
+            let row =
+                match matching_order_row(&history, ctx.oms, seq, &client_id, order_id.as_deref()) {
+                    Ok(row) => row,
+                    Err(err) => {
+                        ctx.oms.mark_reconcile_conflict(seq);
+                        record_unresolved_or_halt(
+                            ctx.oms,
+                            ctx.engine,
+                            seq,
+                            &err.to_string(),
+                            now_ms,
+                        )?;
+                        continue;
+                    }
+                };
             let snap = row.map(ArcusOrderSnap::to_venue_snapshot);
             let lookup = match &snap {
                 Some(v) => HistoryLookup::Found(v),

@@ -7,6 +7,7 @@ mod fill_identity;
 mod fills_pagination;
 mod lease_recovery;
 mod live_lifecycle;
+mod reconcile_identity;
 mod reconcile_orders;
 mod rh_hedge_and_lease;
 mod wire_journal_parity;

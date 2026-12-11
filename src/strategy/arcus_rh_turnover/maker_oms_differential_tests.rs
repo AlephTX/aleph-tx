@@ -5,7 +5,7 @@
 //! compares each method's return value, every order snapshot, `len`, `is_empty`,
 //! `pending_cancel_seqs`, `has_pending_cancels`, `all_orders`, and `due_reconcile_seqs`.
 //!
-//! The new tracker is stricter in two documented cases, and only these may differ:
+//! Two stricter release rules can leave only the new tracker holding the order:
 //! - a non-`FILLED` venue terminal without a fill quantity is not release evidence
 //!   (`StricterRule::UnknownFillTotal`);
 //! - a placement reject after venue evidence (`OPEN` or a fill) does not release
@@ -14,6 +14,9 @@
 //! When the legacy tracker releases an order that the new one keeps under one of these rules,
 //! the order is *quarantined*: the new tracker must keep holding it with a reservation, and
 //! comparisons skip it until the new tracker releases it too (or it is drained).
+//!
+//! Conflicting identities and contradictory FILLED totals must preserve the entire order and
+//! its reservation and schedule reconciliation. The legacy tracker never receives that evidence.
 //!
 //! Replay one failing sequence with `MAKER_OMS_DIFF_SEED=<seed> cargo test ... differential`.
 
@@ -170,7 +173,7 @@ struct Stats {
     unmatched_fills: u64,
     stricter_unknown_total: u64,
     stricter_place_reject: u64,
-    stricter_identity_conflict: u64,
+    stricter_conflict: u64,
     order_not_found_non_pending_cancel: u64,
 }
 
@@ -186,7 +189,7 @@ impl Stats {
         self.unmatched_fills += other.unmatched_fills;
         self.stricter_unknown_total += other.stricter_unknown_total;
         self.stricter_place_reject += other.stricter_place_reject;
-        self.stricter_identity_conflict += other.stricter_identity_conflict;
+        self.stricter_conflict += other.stricter_conflict;
         self.order_not_found_non_pending_cancel += other.order_not_found_non_pending_cancel;
     }
 }
@@ -579,19 +582,36 @@ impl Harness {
         }
     }
 
+    fn oid_conflicts(&self, seq: u64, oid: Option<&str>) -> bool {
+        self.new
+            .get(seq)
+            .zip(oid.filter(|id| !id.is_empty()))
+            .is_some_and(|(ord, id)| {
+                self.new
+                    .lookup_order_identity(Some(&ord.client_id), Some(id))
+                    != OrderIdentityLookup::Matched(seq)
+            })
+    }
+
+    fn filled_quantity_conflicts(&self, seq: u64, status: &str, qty: Option<f64>) -> bool {
+        let Some(reported) = qty.filter(|q| q.is_finite()) else {
+            return false;
+        };
+        // Synthetic quantities use integral lots: any unequal total differs by at least one lot.
+        status.eq_ignore_ascii_case("filled")
+            && self
+                .new
+                .get(seq)
+                .is_some_and(|ord| reported != ord.original_qty)
+    }
+
     fn snapshot_conflicts_with_new(&self, seq: u64, snap: &VenueOrderSnapshot) -> bool {
         self.new.get(seq).is_some_and(|ord| {
-            let cid_mismatch = snap
-                .client_id
+            snap.client_id
                 .as_deref()
-                .is_some_and(|vc| vc != ord.client_id);
-            let oid_mismatch = !snap.order_id.is_empty()
-                && !matches!(
-                    self.new
-                        .lookup_order_identity(Some(&ord.client_id), Some(&snap.order_id)),
-                    OrderIdentityLookup::Matched(s) if s == seq
-                );
-            cid_mismatch || oid_mismatch
+                .is_some_and(|cid| cid != ord.client_id)
+                || self.oid_conflicts(seq, Some(&snap.order_id))
+                || self.filled_quantity_conflicts(seq, &snap.status, snap.filled_qty)
         })
     }
 
@@ -603,44 +623,30 @@ impl Harness {
     ) -> bool {
         match direct {
             DirectLookup::Found(v) => self.snapshot_conflicts_with_new(seq, v),
-            DirectLookup::Skipped | DirectLookup::NotFound if in_open => {
-                self.new.get(seq).is_some_and(|ord| {
-                    ord.order_id.as_deref().is_some_and(|oid| {
-                        !oid.is_empty()
-                            && !matches!(
-                                self.new
-                                    .lookup_order_identity(Some(&ord.client_id), Some(oid)),
-                                OrderIdentityLookup::Matched(s) if s == seq
-                            )
+            DirectLookup::Skipped | DirectLookup::NotFound => {
+                in_open
+                    && self.new.get(seq).is_some_and(|ord| {
+                        (ord.order_id.is_none() && self.new.needs_reconciliation(seq))
+                            || self.oid_conflicts(seq, ord.order_id.as_deref())
                     })
-                })
             }
-            DirectLookup::Skipped | DirectLookup::NotFound => false,
         }
     }
 
-    fn verify_conflicting_reconcile_snapshot(
-        &mut self,
-        seq: u64,
-        label: &str,
-        action: ReconcileOrderAction,
-        before: Option<(Option<String>, MakerOrderState, bool)>,
-    ) {
-        if !matches!(action, ReconcileOrderAction::Unresolved { .. }) {
-            self.fail(format!(
-                "conflicting {label} returned {action:?} instead of Unresolved"
-            ));
+    fn assert_conflict_held(&mut self, seq: u64, event: impl FnOnce(&mut ArcusMakerOms) -> bool) {
+        let before = self.new.get(seq).cloned();
+        let reserved = self.new.reserved_qty(seq);
+        let known = self.new.fill_total_known.contains(&seq);
+        if !event(&mut self.new) || !self.new.needs_reconciliation(seq) {
+            self.fail("conflicting evidence was accepted or lost its reconciliation flag");
         }
-        let after = self
-            .new
-            .get(seq)
-            .map(|o| (o.order_id.clone(), o.state, o.was_ever_open));
-        if before != after {
-            self.fail(format!("conflicting {label} mutated order snapshot"));
-        }
-        if !self.new.needs_reconciliation(seq) {
-            self.fail(format!("conflicting {label} cleared/missed conflict flag"));
-        }
+        self.compare_orders("conflicting evidence", before.as_ref(), self.new.get(seq));
+        self.compare_value("reserved on conflict", reserved, self.new.reserved_qty(seq));
+        self.compare_value(
+            "fill total known on conflict",
+            known,
+            self.new.fill_total_known.contains(&seq),
+        );
     }
 
     fn quarantined(&self, seq: u64) -> bool {
@@ -699,7 +705,7 @@ impl Harness {
         };
         if !conflict_seqs.is_empty() {
             if !duplicate {
-                self.stats.stricter_identity_conflict += 1;
+                self.stats.stricter_conflict += 1;
             }
             let before: Vec<(u64, f64, Option<Decimal>)> = conflict_seqs
                 .iter()
@@ -795,7 +801,7 @@ impl Harness {
             OrderIdentityLookup::Matched(_) | OrderIdentityLookup::NotFound => Vec::new(),
         };
         if !conflict_seqs.is_empty() {
-            self.stats.stricter_identity_conflict += 1;
+            self.stats.stricter_conflict += 1;
             if self
                 .new
                 .on_fill_observed(cid.as_deref(), oid.as_deref(), qty)
@@ -995,18 +1001,9 @@ impl Harness {
                     _ => self.gen_order(seq).map(|o| o.oid.clone()),
                 };
                 self.count("receipt", format!("seq={seq} {http} {oid:?} {status}"));
-                let conflicts = self.new.get(seq).is_some_and(|ord| {
-                    oid.as_deref().is_some_and(|id| {
-                        !id.is_empty()
-                            && !matches!(
-                                self.new
-                                    .lookup_order_identity(Some(&ord.client_id), Some(id)),
-                                OrderIdentityLookup::Matched(s) if s == seq
-                            )
-                    })
-                });
+                let conflicts = self.oid_conflicts(seq, oid.as_deref());
                 if conflicts {
-                    self.stats.stricter_identity_conflict += 1;
+                    self.stats.stricter_conflict += 1;
                     let prev_oid = self.new.get(seq).and_then(|o| o.order_id.clone());
                     self.new.on_place_receipt(seq, http, oid, status);
                     if self.new.get(seq).and_then(|o| o.order_id.clone()) != prev_oid {
@@ -1045,7 +1042,7 @@ impl Harness {
                         by_client_id,
                         by_order_id,
                     } => {
-                        self.stats.stricter_identity_conflict += 1;
+                        self.stats.stricter_conflict += 1;
                         if self.new.mark_open(cid.as_deref(), oid.as_deref()).is_some() {
                             self.fail("conflicting mark_open returned Some");
                         }
@@ -1056,7 +1053,7 @@ impl Harness {
                         }
                     }
                     OrderIdentityLookup::RetiredConflict { by_client_id } => {
-                        self.stats.stricter_identity_conflict += 1;
+                        self.stats.stricter_conflict += 1;
                         if self.new.mark_open(cid.as_deref(), oid.as_deref()).is_some() {
                             self.fail("retired-conflicting mark_open returned Some");
                         }
@@ -1128,31 +1125,47 @@ impl Harness {
                     |n| n.on_cancel_response(seq, &o2, now),
                 );
             }
-            62..=69 => {
+            62..=73 => {
+                let release = roll < 70;
+                let kind = if release {
+                    "venue_terminal"
+                } else {
+                    "terminal_evidence"
+                };
                 let status = rng.pick(&TERMINAL_STATUSES);
                 let filled = self.venue_fill(rng, seq, true);
-                let at = if rng.chance(25) { 0 } else { now };
+                let at = if release && rng.chance(25) { 0 } else { now };
                 self.count(
-                    "venue_terminal",
+                    kind,
                     format!("seq={seq} {status} filled={filled:?} at={at}"),
                 );
-                self.release_call(seq, StricterRule::UnknownFillTotal, |t| {
-                    t.on_venue_terminal(seq, status, filled, at)
-                });
-            }
-            70..=73 => {
-                let status = rng.pick(&TERMINAL_STATUSES);
-                let filled = self.venue_fill(rng, seq, true);
-                self.count(
-                    "terminal_evidence",
-                    format!("seq={seq} {status} filled={filled:?}"),
-                );
-                self.both(
-                    seq,
-                    "record_terminal_evidence",
-                    |l| l.record_terminal_evidence(seq, status, filled, now),
-                    |n| n.record_terminal_evidence(seq, status, filled, now),
-                );
+                if self.filled_quantity_conflicts(seq, status, filled) {
+                    let event = if release {
+                        "conflicting_terminal"
+                    } else {
+                        "conflicting_terminal_evidence"
+                    };
+                    *self.stats.events.entry(event).or_default() += 1;
+                    self.assert_conflict_held(seq, |oms| {
+                        if release {
+                            oms.on_venue_terminal(seq, status, filled, at).is_none()
+                        } else {
+                            oms.record_terminal_evidence(seq, status, filled, at);
+                            true
+                        }
+                    });
+                } else if release {
+                    self.release_call(seq, StricterRule::UnknownFillTotal, |t| {
+                        t.on_venue_terminal(seq, status, filled, at)
+                    });
+                } else {
+                    self.both(
+                        seq,
+                        kind,
+                        |l| l.record_terminal_evidence(seq, status, filled, at),
+                        |n| n.record_terminal_evidence(seq, status, filled, at),
+                    );
+                }
             }
             74..=80 => {
                 let mut snap = self.snapshot(rng, seq);
@@ -1178,18 +1191,13 @@ impl Harness {
                 };
                 let direct_conflict = self.reconcile_conflicts_with_new(seq, &direct, in_open);
                 if direct_conflict {
-                    self.stats.stricter_identity_conflict += 1;
-                    let before = self
-                        .new
-                        .get(seq)
-                        .map(|o| (o.order_id.clone(), o.state, o.was_ever_open));
-                    let action = self.new.evaluate_reconciliation(seq, direct, in_open);
-                    let label = if matches!(direct, DirectLookup::Found(_)) {
-                        "DirectLookup::Found"
-                    } else {
-                        "in_open_orders"
-                    };
-                    self.verify_conflicting_reconcile_snapshot(seq, label, action, before);
+                    self.stats.stricter_conflict += 1;
+                    self.assert_conflict_held(seq, |oms| {
+                        matches!(
+                            oms.evaluate_reconciliation(seq, direct, in_open),
+                            ReconcileOrderAction::Unresolved { .. }
+                        )
+                    });
                 } else {
                     self.both(
                         seq,
@@ -1212,18 +1220,13 @@ impl Harness {
                     HistoryLookup::NotFound
                 };
                 if found && self.snapshot_conflicts_with_new(seq, &snap) {
-                    self.stats.stricter_identity_conflict += 1;
-                    let before = self
-                        .new
-                        .get(seq)
-                        .map(|o| (o.order_id.clone(), o.state, o.was_ever_open));
-                    let action = self.new.evaluate_history(seq, lookup);
-                    self.verify_conflicting_reconcile_snapshot(
-                        seq,
-                        "HistoryLookup::Found",
-                        action,
-                        before,
-                    );
+                    self.stats.stricter_conflict += 1;
+                    self.assert_conflict_held(seq, |oms| {
+                        matches!(
+                            oms.evaluate_history(seq, lookup),
+                            ReconcileOrderAction::Unresolved { .. }
+                        )
+                    });
                 } else {
                     self.both(
                         seq,
@@ -1290,12 +1293,19 @@ impl Harness {
                     },
                 );
                 self.count("set_order_id", format!("seq={seq} {oid}"));
-                self.both(
-                    seq,
-                    "set_order_id",
-                    |l| l.set_order_id(seq, &oid),
-                    |n| n.set_order_id(seq, &oid),
-                );
+                if self.oid_conflicts(seq, Some(&oid)) {
+                    self.assert_conflict_held(seq, |oms| {
+                        oms.set_order_id(seq, &oid);
+                        true
+                    });
+                } else {
+                    self.both(
+                        seq,
+                        "set_order_id",
+                        |l| l.set_order_id(seq, &oid),
+                        |n| n.set_order_id(seq, &oid),
+                    );
+                }
             }
             95 => {
                 let (cid, oid) = self.ids_for(rng, seq);
@@ -1308,7 +1318,7 @@ impl Harness {
                 match lookup {
                     OrderIdentityLookup::Conflict { .. }
                     | OrderIdentityLookup::RetiredConflict { .. } => {
-                        self.stats.stricter_identity_conflict += 1;
+                        self.stats.stricter_conflict += 1;
                         if n.is_some() {
                             self.fail("find_seq returned Some on identity conflict");
                         }
@@ -1385,6 +1395,8 @@ fn arcus_maker_oms_matches_legacy_tracker_on_random_sequences() {
         "cancel_response",
         "venue_terminal",
         "terminal_evidence",
+        "conflicting_terminal",
+        "conflicting_terminal_evidence",
         "evaluate_reconciliation",
         "evaluate_history",
         "reconcile_no_change",
@@ -1406,7 +1418,7 @@ fn arcus_maker_oms_matches_legacy_tracker_on_random_sequences() {
     assert!(total.duplicate_fills > 1_000, "{total:?}");
     assert!(total.unmatched_fills > 1_000, "{total:?}");
     assert!(total.stricter_unknown_total > 0, "{total:?}");
-    assert!(total.stricter_identity_conflict > 0, "{total:?}");
+    assert!(total.stricter_conflict > 0, "{total:?}");
     assert!(total.order_not_found_non_pending_cancel > 0, "{total:?}");
 }
 
@@ -1668,8 +1680,9 @@ fn evaluate_reconciliation_conflicting_order_id_refuses_mutation_and_keeps_confl
     );
     assert!(oms.needs_reconciliation(21));
 
-    // Also verify DirectLookup::Skipped + in_open_orders = true catches a conflicting order_id set via set_order_id.
+    // Neither binding the retired ID nor unscoped open-list presence can clear the conflict.
     oms.set_order_id(21, "ord-A");
+    assert_eq!(oms.get(21).unwrap().order_id, None);
     assert!(matches!(
         oms.evaluate_reconciliation(21, DirectLookup::Skipped, true),
         ReconcileOrderAction::Unresolved { .. }

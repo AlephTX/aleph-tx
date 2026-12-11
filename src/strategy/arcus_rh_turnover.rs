@@ -15,6 +15,7 @@ use crate::execution::{
 };
 mod inputs;
 pub mod spread_floor;
+mod terminal_evidence;
 use crate::transport::RejectEffect;
 use anyhow::{Context, Result, bail, ensure};
 pub use inputs::{MakerPlaceSubmit, TurnoverIntentOpenInput, TurnoverIntentTerminalInput};
@@ -3056,28 +3057,6 @@ impl TrackedMakerOrder {
     pub fn has_unapplied_venue_fill(&self) -> bool {
         self.unapplied_venue_fill_qty() > self.original_qty.abs() * FILL_QTY_REL_TOLERANCE
     }
-
-    /// Record venue terminal evidence. `venue_filled_qty: None` counts as fully filled for
-    /// `FILLED` and adds nothing otherwise. Reported quantities only ratchet upward. When fills
-    /// are left unapplied, the order is scheduled for REST reconciliation (`now_ms == 0`
-    /// means immediately) unless a fills-lag retry is already scheduled.
-    fn record_venue_terminal(&mut self, status: &str, venue_filled_qty: Option<f64>, now_ms: u64) {
-        let reported = match venue_filled_qty {
-            Some(qty) if qty.is_finite() => qty.clamp(0.0, self.original_qty),
-            _ if status.eq_ignore_ascii_case("filled") => self.original_qty,
-            _ => 0.0,
-        };
-        self.was_ever_open = true;
-        self.terminal_status = Some(status.to_ascii_lowercase());
-        self.venue_filled_qty = self.venue_filled_qty.max(reported);
-        if self.has_unapplied_venue_fill() {
-            self.venue_filled_at_ms =
-                Some(self.venue_filled_at_ms.map_or(now_ms, |p| p.min(now_ms)));
-            if now_ms == 0 && self.unapplied_fill_attempts == 0 {
-                self.next_reconcile_at_ms = 0;
-            }
-        }
-    }
 }
 
 /// Whether an Arcus order `status` is terminal. `MODIFY_CANCELED` is excluded by the caller
@@ -3161,12 +3140,15 @@ pub struct VenueOrderSnapshot {
     pub filled_qty: Option<f64>,
 }
 
+pub(crate) fn is_open_order_status(status: &str) -> bool {
+    ["OPEN", "PARTIALLY_FILLED", "PENDING", "NEW"]
+        .iter()
+        .any(|open| status.eq_ignore_ascii_case(open))
+}
+
 impl VenueOrderSnapshot {
     pub fn is_open(&self) -> bool {
-        matches!(
-            self.status.to_ascii_uppercase().as_str(),
-            "OPEN" | "PARTIALLY_FILLED" | "PENDING" | "NEW"
-        )
+        is_open_order_status(&self.status)
     }
 
     pub fn is_terminal(&self) -> bool {
@@ -3503,7 +3485,11 @@ impl ArcusMakerOms {
         let Some(oid) = order_id.filter(|s| !s.is_empty()) else {
             return false;
         };
-        self.bindable_order_id(client_id, Some(oid)).is_none()
+        self.orders
+            .get(&order_seq)
+            .and_then(|o| o.order_id.as_deref())
+            .is_some_and(|bound| bound != oid)
+            || self.bindable_order_id(client_id, Some(oid)).is_none()
             || self
                 .orders
                 .iter()
@@ -3550,25 +3536,6 @@ impl ArcusMakerOms {
         self.reconcile_conflicts
             .get(&order_seq)
             .is_some_and(|&due_at| now_ms >= due_at)
-    }
-
-    /// Record venue terminal evidence on the tracked order and note whether it carries a fill
-    /// total (`TrackedMakerOrder::record_venue_terminal` treats `None` as zero unless `FILLED`).
-    fn record_terminal(
-        &mut self,
-        order_seq: u64,
-        status: &str,
-        venue_filled_qty: Option<f64>,
-        now_ms: u64,
-    ) -> bool {
-        let Some(ord) = self.orders.get_mut(&order_seq) else {
-            return false;
-        };
-        ord.record_venue_terminal(status, venue_filled_qty, now_ms);
-        if venue_filled_qty.is_some_and(f64::is_finite) || status.eq_ignore_ascii_case("filled") {
-            self.fill_total_known.insert(order_seq);
-        }
-        true
     }
 
     /// Venue evidence that `order_seq` rests (`OPEN` receipt, WS, `/v1/openOrders`,
@@ -3996,10 +3963,18 @@ impl ArcusMakerOms {
                     },
                 };
             }
+            if v.is_terminal()
+                && self.orders[&order_seq].terminal_quantity_conflicts(&v.status, v.filled_qty)
+            {
+                self.mark_reconcile_conflict(order_seq);
+                return ReconcileOrderAction::Unresolved {
+                    reason: "terminal order status contradicts filled quantity".to_owned(),
+                };
+            }
             if let Some(ord) = self.orders.get_mut(&order_seq)
                 && ord.order_id.is_none()
             {
-                ord.order_id = Some(v.order_id.clone());
+                ord.order_id = v_oid.map(str::to_owned);
             }
             if v.is_open() {
                 let oms_open_ok = self.oms_exchange_open(order_seq, v_oid);
@@ -4054,7 +4029,8 @@ impl ArcusMakerOms {
         }
         if in_open_orders {
             let ord_oid = self.orders.get(&order_seq).and_then(|o| o.order_id.clone());
-            let oid_conflict = self.has_order_id_conflict(order_seq, &cid, ord_oid.as_deref());
+            let oid_conflict = (ord_oid.is_none() && self.needs_reconciliation(order_seq))
+                || self.has_order_id_conflict(order_seq, &cid, ord_oid.as_deref());
             let oms_open_ok =
                 !oid_conflict && self.oms_exchange_open(order_seq, ord_oid.as_deref());
             if !oms_open_ok {
@@ -4199,12 +4175,8 @@ impl ArcusMakerOms {
                         by_order_id: other_oid_seq,
                     };
                 }
-                if let Some(oid) = oid_opt
-                    && let Some(ord) = self.orders.get(&cid_seq)
-                    && self
-                        .oms
-                        .get_by_order_id(MAKER_OMS_VENUE, oid)
-                        .is_some_and(|o| o.client_id != ord.client_id)
+                if let Some(ord) = self.orders.get(&cid_seq)
+                    && self.has_order_id_conflict(cid_seq, &ord.client_id, oid_opt)
                 {
                     return OrderIdentityLookup::RetiredConflict {
                         by_client_id: cid_seq,
@@ -4261,10 +4233,25 @@ impl ArcusMakerOms {
     /// Backfill missing `order_id` when `/v1/openOrders` confirms a `PendingCreate`/`GatewayAccepted202`
     /// order so follow-up `/v1/order/{id}` direct lookups can verify it.
     pub fn set_order_id(&mut self, order_seq: u64, order_id: &str) {
-        if let Some(ord) = self.orders.get_mut(&order_seq)
-            && ord.order_id.is_none()
-        {
-            ord.order_id = Some(order_id.to_owned());
+        let Some(ord) = self.orders.get(&order_seq) else {
+            return;
+        };
+        if order_id.is_empty() {
+            return;
+        }
+        match self.lookup_order_identity(Some(&ord.client_id), Some(order_id)) {
+            OrderIdentityLookup::Matched(seq) if seq == order_seq => {
+                if let Some(order) = self.orders.get_mut(&seq) {
+                    order.order_id.get_or_insert_with(|| order_id.to_owned());
+                }
+            }
+            OrderIdentityLookup::Conflict {
+                by_client_id,
+                by_order_id,
+            } => {
+                self.mark_identity_conflict(by_client_id, by_order_id);
+            }
+            _ => self.mark_reconcile_conflict(order_seq),
         }
     }
 

@@ -100,13 +100,15 @@ async fn private_ws_reconnect_recovers_outage_fills_and_positions_mismatch_block
                 let _ = ws1.send(Message::Text(ack.to_string().into())).await;
             }
         }
+        // Private and REST fills carry the venue order ID returned by the
+        // fake placement endpoint for the same client order.
         tokio::time::sleep(Duration::from_millis(40)).await;
         {
             let mut s = st_for_ws.lock().await;
             s.arcus_pos = 0.25;
             s.arcus_fills.push(json!({
                 "tradeId": "tr-before-ws",
-                "orderId": "oid-before",
+                "orderId": "oid-a-0001-000000000001",
                 "clientId": "a-0001-000000000001",
                 "marketId": 1,
                 "side": "BUY",
@@ -125,7 +127,7 @@ async fn private_ws_reconnect_recovers_outage_fills_and_positions_mismatch_block
                     "isSnapshot": false,
                     "contents": [{
                         "tradeId": "tr-before-ws",
-                        "orderId": "oid-before",
+                        "orderId": "oid-a-0001-000000000001",
                         "clientId": "a-0001-000000000001",
                         "marketId": 1,
                         "side": "BUY",
@@ -147,7 +149,7 @@ async fn private_ws_reconnect_recovers_outage_fills_and_positions_mismatch_block
             let mut s = st_for_ws.lock().await;
             s.arcus_fills.push(json!({
                 "tradeId": "tr-outage-ws",
-                "orderId": "oid-out-ws",
+                "orderId": "oid-a-0001-000000000002",
                 "clientId": "a-0001-000000000002",
                 "marketId": 1,
                 "side": "BUY",
@@ -159,7 +161,7 @@ async fn private_ws_reconnect_recovers_outage_fills_and_positions_mismatch_block
             }));
             s.arcus_fills.push(json!({
                 "tradeId": "tr-outage-rest",
-                "orderId": "oid-out-rest",
+                "orderId": "oid-a-0001-000000000003",
                 "clientId": "a-0001-000000000003",
                 "marketId": 1,
                 "side": "SELL",
@@ -197,7 +199,7 @@ async fn private_ws_reconnect_recovers_outage_fills_and_positions_mismatch_block
                             "lastSequenceId": 110,
                             "openOrders": [],
                             "recentClosedOrders": [{
-                                "orderId": "oid-out-rest",
+                                "orderId": "oid-a-0001-000000000003",
                                 "clientId": "a-0001-000000000003",
                                 "marketId": 1,
                                 "side": "SELL",
@@ -217,7 +219,7 @@ async fn private_ws_reconnect_recovers_outage_fills_and_positions_mismatch_block
                             "isSnapshot": true,
                             "fills": [{
                                 "tradeId": "tr-outage-ws",
-                                "orderId": "oid-out-ws",
+                                "orderId": "oid-a-0001-000000000002",
                                 "clientId": "a-0001-000000000002",
                                 "marketId": 1,
                                 "side": "BUY",
@@ -253,7 +255,7 @@ async fn private_ws_reconnect_recovers_outage_fills_and_positions_mismatch_block
                     "isSnapshot": false,
                     "contents": [{
                         "tradeId": "tr-live-after",
-                        "orderId": "oid-live-after",
+                        "orderId": "oid-a-0001-000000000004",
                         "clientId": "a-0001-000000000004",
                         "marketId": 1,
                         "side": "SELL",
@@ -295,7 +297,8 @@ async fn private_ws_reconnect_recovers_outage_fills_and_positions_mismatch_block
     assert!(
         missing_terminal
             .to_string()
-            .contains("without terminal evidence")
+            .contains("without terminal evidence"),
+        "unexpected shutdown error: {missing_terminal:#}"
     );
     let _ = ws_task.await;
     assert!(

@@ -250,7 +250,10 @@ impl CanaryVenueApi for LiveVenueApi {
                 ARCUS_LIST_PAGE_LIMIT,
             )
             .await?;
-        Ok(orders.into_iter().map(ArcusOrderSnap::from_arcus).collect())
+        orders
+            .into_iter()
+            .map(|row| ArcusOrderSnap::from_market(row, self.arc_market.market_id))
+            .collect()
     }
 
     async fn arcus_order(&self, order_id: &str) -> Result<Option<ArcusOrderSnap>> {

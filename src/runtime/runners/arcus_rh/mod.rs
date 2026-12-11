@@ -367,12 +367,15 @@ pub(crate) fn is_order_not_found_error(err: &anyhow::Error) -> bool {
 }
 
 /// Cumulative filled quantity of an Arcus order, `originalSize - remainingSize` per the order
-/// schema. An unparsable value is reported as `None` so callers fall back to the status.
+/// schema. Inconsistent sizes leave the cumulative fill unknown.
 pub(crate) fn arcus_filled_qty(original_size: Decimal, remaining_size: Decimal) -> Option<f64> {
-    (original_size - remaining_size)
-        .max(Decimal::ZERO)
-        .to_f64()
-        .filter(|q| q.is_finite())
+    if original_size <= Decimal::ZERO
+        || remaining_size < Decimal::ZERO
+        || remaining_size > original_size
+    {
+        return None;
+    }
+    original_size.checked_sub(remaining_size)?.to_f64()
 }
 
 pub(crate) fn signed_ws_position(pos: &ArcusWsPosition) -> f64 {

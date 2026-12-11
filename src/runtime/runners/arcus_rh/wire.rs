@@ -1,7 +1,7 @@
 use super::arcus_filled_qty;
 use crate::exchanges::arcus::Order as ArcusOrder;
 use crate::strategy::arcus_rh_turnover::{
-    ArcusRhTurnoverConfig, OrderSide, VenueBook, VenueOrderSnapshot,
+    ArcusRhTurnoverConfig, OrderSide, VenueBook, VenueOrderSnapshot, is_open_order_status,
 };
 use aleph_domain::Clock;
 use anyhow::{Context, Result, bail, ensure};
@@ -167,11 +167,36 @@ pub(crate) struct ArcusOrderSnap {
     pub(crate) filled_qty: Option<f64>,
 }
 
+pub(super) fn checked_order_fill(
+    order_id: &str,
+    status: &str,
+    original: Decimal,
+    remaining: Decimal,
+) -> Option<f64> {
+    if order_id.trim().is_empty()
+        || (is_open_order_status(status) && remaining.is_zero())
+        || (status.eq_ignore_ascii_case("PARTIALLY_FILLED") && original == remaining)
+    {
+        return None;
+    }
+    arcus_filled_qty(original, remaining)
+}
+
 impl ArcusOrderSnap {
     pub(crate) fn from_market(ord: ArcusOrder, market_id: u16) -> Result<Self> {
         ensure!(
             ord.market_id == market_id,
             "Arcus order response contains a foreign market"
+        );
+        ensure!(
+            checked_order_fill(
+                &ord.order_id,
+                &ord.status,
+                ord.original_size,
+                ord.remaining_size
+            )
+            .is_some(),
+            "Arcus order response contains an empty order ID or inconsistent order sizes"
         );
         Ok(Self::from_arcus(ord))
     }
