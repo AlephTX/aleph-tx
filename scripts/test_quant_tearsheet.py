@@ -483,6 +483,23 @@ class QuantTearsheetTest(unittest.TestCase):
             self.assertIn("Verdict: ADMISSION_READY", proc.stdout)
             self.assertIn("Newey-West HAC:", proc.stdout)
 
+        cohort_summary = format_tearsheet_summary({
+            **ts_strong,
+            "statistics": {
+                **ts_strong["statistics"],
+                "dsr": {
+                    "payload": {
+                        "cohort_1": {
+                            "dsr_effective": 0.975,
+                            "effective_independent_trials": 3.25,
+                            "m_cum_env_applied": 42,
+                        }
+                    }
+                },
+            },
+        })
+        self.assertIn("DSR_eff:          97.5% (N_eff=3.25, M_cum=42)", cohort_summary)
+
 
 if __name__ == "__main__":
     unittest.main()

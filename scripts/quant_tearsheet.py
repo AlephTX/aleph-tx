@@ -1386,11 +1386,11 @@ def format_tearsheet_summary(tearsheet: Mapping[str, Any]) -> str:
     cb = tearsheet.get("cost_breakeven") or {}
     breaker = tearsheet.get("breaker") or {}
 
+    first_cohort = next(iter(dsr["payload"].values()), None) if isinstance(dsr.get("payload"), Mapping) else None
+    cohort_dsr = first_cohort if isinstance(first_cohort, Mapping) else {}
     dsr_eff_val = _finite_float(dsr.get("dsr_effective"))
-    if dsr_eff_val is None and isinstance(dsr.get("payload"), Mapping):
-        first_cohort = next(iter(dsr["payload"].values()), None)
-        if isinstance(first_cohort, Mapping):
-            dsr_eff_val = _finite_float(first_cohort.get("dsr_effective"))
+    if dsr_eff_val is None:
+        dsr_eff_val = _finite_float(cohort_dsr.get("dsr_effective"))
 
     n_windows = int(tearsheet.get("window_count") or 0)
     total_pnl = _finite_float(risk.get("total_pnl_usd"), 0.0) or 0.0
@@ -1405,8 +1405,13 @@ def format_tearsheet_summary(tearsheet: Mapping[str, Any]) -> str:
     mdd_usd_s = _fmt_num(risk.get("max_drawdown_usd"), 2, "$")
     mdd_pct_s = _fmt_pct(risk.get("max_drawdown_pct"), 2)
     uw_s = risk.get("longest_underwater_windows")
-    neff_s = _fmt_num(dsr.get("effective_independent_trials"), 2)
+    neff_val = dsr.get("effective_independent_trials")
+    if neff_val is None:
+        neff_val = cohort_dsr.get("effective_independent_trials")
+    neff_s = _fmt_num(neff_val, 2)
     mcum_s = dsr.get("m_cum_env_applied")
+    if mcum_s is None:
+        mcum_s = cohort_dsr.get("m_cum_env_applied")
     hac_t_s = _fmt_num(hac.get("hac_t_stat"), 2)
     naive_t_s = _fmt_num(hac.get("naive_t_stat"), 2)
     lrv_s = _fmt_num(hac.get("long_run_var_ratio"), 2)

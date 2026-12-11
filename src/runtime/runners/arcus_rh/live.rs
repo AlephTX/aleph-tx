@@ -30,7 +30,9 @@ use crate::order_budget::{
 use crate::runtime::app_harness::{ProcessLockGuard, lock_current_memory, pin_current_thread_core};
 use crate::runtime::live_dispatch::default_live_exposure_ledger;
 use crate::runtime::live_gateway::{DirectLegGatewayBackend, LiveVenueGateway};
-use crate::runtime::runners::common_preflight::validate_arcus_market_preflight;
+use crate::runtime::runners::common_preflight::{
+    ensure_arcus_usd_quote, validate_arcus_market_preflight,
+};
 use crate::shm_reader::{NUM_SYMBOLS, ShmReader};
 use crate::strategy::arcus_rh_turnover::{
     ArcusMakerOms, ArcusRhTurnoverConfig, ArcusRhTurnoverEngine, journal_ns_from_ms,
@@ -561,6 +563,7 @@ async fn build_live_venue_api(
         Some(cfg.min_order_size),
         Some(cfg.min_notional_usd),
     )?;
+    ensure_arcus_usd_quote(&arc_market)?;
     validate_lot_multiple(cfg.lot_size, arc_market.step_size, "Arcus stepSize")?;
 
     let clock = SystemClock;

@@ -61,6 +61,17 @@ pub fn ensure_venue_flat_start(
     Ok(())
 }
 
+/// Enforce USD quote currency for live Arcus Equity perpetual markets.
+pub(crate) fn ensure_arcus_usd_quote(market: &crate::exchanges::arcus::Market) -> Result<()> {
+    ensure!(
+        market.quote_asset.eq_ignore_ascii_case("USD"),
+        "Arcus market {} requires USD quote currency, got '{}'",
+        market.market_display_name,
+        market.quote_asset
+    );
+    Ok(())
+}
+
 /// Validate live Arcus venue market metadata and configured order size / notional minimums.
 pub(crate) fn validate_arcus_market_preflight(
     market: &crate::exchanges::arcus::Market,
@@ -222,9 +233,16 @@ mod tests {
         }))
         .unwrap();
         assert!(validate_arcus_market_preflight(&mkt, 20.0, Some(0.05), Some(10.0)).is_ok());
+        assert!(ensure_arcus_usd_quote(&mkt).is_ok());
         assert!(validate_arcus_market_preflight(&mkt, 9.5, Some(0.05), Some(10.0)).is_err());
         assert!(validate_arcus_market_preflight(&mkt, 20.0, Some(0.01), Some(10.0)).is_err());
         assert!(validate_arcus_market_preflight(&mkt, 20.0, Some(0.05), Some(5.0)).is_err());
+        mkt.quote_asset = "usd".to_owned();
+        assert!(ensure_arcus_usd_quote(&mkt).is_ok());
+        for bad_quote in ["USDT", "BTC", ""] {
+            mkt.quote_asset = bad_quote.to_owned();
+            assert!(ensure_arcus_usd_quote(&mkt).is_err());
+        }
         mkt.status = "HALTED".to_owned();
         assert!(validate_arcus_market_preflight(&mkt, 20.0, None, None).is_err());
     }

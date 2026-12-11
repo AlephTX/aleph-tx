@@ -11,7 +11,7 @@ use crate::execution::ExecutionJournal;
 use crate::runtime::app_harness::PreflightReport;
 pub use crate::runtime::runners::common_preflight::validate_l1_address_isolation;
 use crate::runtime::runners::common_preflight::{
-    ensure_venue_flat_start, validate_arcus_market_preflight,
+    ensure_arcus_usd_quote, ensure_venue_flat_start, validate_arcus_market_preflight,
 };
 use crate::strategy::arcus_rh_turnover::ArcusRhTurnoverConfig;
 use crate::strategy::tail_risk::{AdlRiskLevel, StablecoinPegSample, VenueMarginSnapshot};
@@ -349,6 +349,7 @@ pub async fn run_canary_preflight(config_path: &Path, env_path: &Path) -> Result
         Some(cfg.min_order_size),
         Some(cfg.min_notional_usd),
     )?;
+    ensure_arcus_usd_quote(arc_market)?;
     validate_lot_size_steps(
         cfg.lot_size,
         arc_market.step_size,
