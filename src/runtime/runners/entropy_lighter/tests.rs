@@ -174,6 +174,8 @@ fn isolated_l1_lighter_address_and_chain_id_preflight_enforced() {
 
 #[test]
 fn shadow_runner_executes_sequential_flow_and_orphan_unwind_and_budget_throttle() {
+    let telemetry =
+        std::env::temp_dir().join(format!("entropy-shadow-{}.ndjson", uuid::Uuid::new_v4()));
     let cfg = EntropyLighterConfig {
         persist_ms: 0,
         require_reference_oracle_for_entry: false,
@@ -182,7 +184,7 @@ fn shadow_runner_executes_sequential_flow_and_orphan_unwind_and_budget_throttle(
             us_rth: SessionBandParams::default(),
             non_rth: SessionBandParams::default(),
         },
-        is_telemetry_path: None,
+        is_telemetry_path: Some(telemetry.clone()),
         ..EntropyLighterConfig::default()
     };
     let mut runner =
@@ -197,11 +199,9 @@ fn shadow_runner_executes_sequential_flow_and_orphan_unwind_and_budget_throttle(
         runner.engine.inv_entropy() + runner.engine.inv_lighter(),
         Decimal::ZERO
     );
-    assert_eq!(runner.emitted_is_records.len(), 1);
-    assert_eq!(
-        runner.emitted_is_records[0].outcome,
-        ShortfallOutcome::PairedFilled
-    );
+    let record: crate::strategy::sequential_basis::ImplementationShortfallRecord =
+        serde_json::from_str(&fs::read_to_string(&telemetry).unwrap()).unwrap();
+    assert_eq!(record.outcome, ShortfallOutcome::PairedFilled);
 
     let e2 = book(2_000, 2_000, "99.99", "5.0", "100.00", "5.0");
     let l2 = book(2_000, 2_000, "100.25", "5.0", "100.26", "5.0");
@@ -256,6 +256,7 @@ fn shadow_runner_executes_sequential_flow_and_orphan_unwind_and_budget_throttle(
         }));
     let ca_flat = runner.step_books(2_300, 4_000_000, &e2, &l2, None).unwrap();
     assert!(matches!(ca_flat, SequentialAction::HaltAndFlatten { .. }));
+    fs::remove_file(telemetry).unwrap();
 }
 
 #[test]

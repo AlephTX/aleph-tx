@@ -250,7 +250,7 @@ async fn lighter_shutdown_temporal_sequence_retains_on_lagging_watermark_and_jou
         trading.account_orders_by_client_ids(&[123]),
         trading.position_evidence(),
     );
-    let s1 = settle_shutdown_reservations_from_evidence(
+    let s1 = settle_shutdown_reservations_from_evidence_with_px(
         &mut active,
         "xyz:NVDA",
         Some(&[]),
@@ -259,7 +259,7 @@ async fn lighter_shutdown_temporal_sequence_retains_on_lagging_watermark_and_jou
         Some(&lt_open.unwrap()),
         Some(&lt_ev.unwrap()),
         Some(&lt_hist.unwrap()),
-        |_, _, _| Ok(()),
+        |_, _, _, _| Ok(()),
     );
     assert!(s1.is_empty());
     assert_eq!(ledger.reserved_lots(), SizeLots::new(10));
@@ -270,7 +270,7 @@ async fn lighter_shutdown_temporal_sequence_retains_on_lagging_watermark_and_jou
         trading.position_evidence(),
     );
     let (lt_open, lt_hist, lt_ev) = (lt_open.unwrap(), lt_hist.unwrap(), lt_ev.unwrap());
-    let s2 = settle_shutdown_reservations_from_evidence(
+    let s2 = settle_shutdown_reservations_from_evidence_with_px(
         &mut active,
         "xyz:NVDA",
         Some(&[]),
@@ -279,12 +279,12 @@ async fn lighter_shutdown_temporal_sequence_retains_on_lagging_watermark_and_jou
         Some(&lt_open),
         Some(&lt_ev),
         Some(&lt_hist),
-        |_, _, _| anyhow::bail!("disk full"),
+        |_, _, _, _| anyhow::bail!("disk full"),
     );
     assert!(s2.is_empty());
     assert_eq!(ledger.reserved_lots(), SizeLots::new(10));
 
-    let s3 = settle_shutdown_reservations_from_evidence(
+    let s3 = settle_shutdown_reservations_from_evidence_with_px(
         &mut active,
         "xyz:NVDA",
         Some(&[]),
@@ -293,7 +293,7 @@ async fn lighter_shutdown_temporal_sequence_retains_on_lagging_watermark_and_jou
         Some(&lt_open),
         Some(&lt_ev),
         Some(&lt_hist),
-        |meta, filled, status| {
+        |meta, filled, _avg_px, status| {
             journal.append(&ExecutionJournalRecord::IntentTerminal {
                 client_id: meta.client_id.clone(),
                 order_id: meta.lighter_coi.map(|id| id.to_string()),

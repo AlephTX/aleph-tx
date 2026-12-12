@@ -466,7 +466,7 @@ fn settle_dispatched_leg_outcome_retains_uncertain_and_releases_pre_submit() {
 
     let mut empty_lookups = HashMap::new();
     empty_lookups.insert("el-unc".to_owned(), OrderLookup::Unknown);
-    let settled = settle_shutdown_reservations_from_evidence(
+    let settled = settle_shutdown_reservations_from_evidence_with_px(
         &mut active,
         "xyz:NVDA",
         Some(&[]),
@@ -475,7 +475,7 @@ fn settle_dispatched_leg_outcome_retains_uncertain_and_releases_pre_submit() {
         Some(&[]),
         Some(&lt_pos("0.0", Some(20_000))),
         Some(&[]),
-        |_, _, _| Ok(()),
+        |_, _, _, _| Ok(()),
     );
     assert!(settled.is_empty());
     assert!(active.contains_key("el-unc"));
@@ -536,7 +536,7 @@ fn shutdown_settlement_releases_only_individually_proven_reservations() {
     );
 
     // If callback fails, reservation MUST stay armed.
-    let fail_settled = settle_shutdown_reservations_from_evidence(
+    let fail_settled = settle_shutdown_reservations_from_evidence_with_px(
         &mut active,
         "xyz:NVDA",
         Some(&[]),
@@ -545,14 +545,14 @@ fn shutdown_settlement_releases_only_individually_proven_reservations() {
         Some(&[]),
         Some(&lt_pos("0.5", Some(20_000))),
         Some(&[lt_hist(101, "filled", "0.5", 19_000)]),
-        |_, _, _| anyhow::bail!("journal write failed"),
+        |_, _, _, _| anyhow::bail!("journal write failed"),
     );
     assert!(fail_settled.is_empty());
     assert_eq!(active.len(), 4);
     assert_eq!(ledger.reserved_lots(), SizeLots::new(70));
 
     // Only el-hl and el-lt-verified have terminal + watermark proof; el-lt-missing and el-lt-nocoi stay armed.
-    let ok_settled = settle_shutdown_reservations_from_evidence(
+    let ok_settled = settle_shutdown_reservations_from_evidence_with_px(
         &mut active,
         "xyz:NVDA",
         Some(&[]),
@@ -561,7 +561,7 @@ fn shutdown_settlement_releases_only_individually_proven_reservations() {
         Some(&[]),
         Some(&lt_pos("0.5", Some(20_000))),
         Some(&[lt_hist(101, "filled", "0.5", 19_000)]),
-        |_, _, _| Ok(()),
+        |_, _, _, _| Ok(()),
     );
     assert_eq!(ok_settled.len(), 2);
     assert!(!active.contains_key("el-hl"));

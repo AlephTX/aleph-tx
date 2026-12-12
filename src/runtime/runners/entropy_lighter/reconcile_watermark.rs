@@ -401,16 +401,6 @@ impl VenuePositionWatermarkGuard {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(in crate::runtime::runners) fn accept_periodic_refresh(
-        &mut self,
-        hl_time_ms: u64,
-        lt_tx_time: Option<u64>,
-        has_active_reservations: bool,
-    ) -> RefreshDecision {
-        self.accept_refresh_with_positions(hl_time_ms, None, lt_tx_time, has_active_reservations)
-    }
-
     pub(in crate::runtime::runners) fn accept_refresh_with_positions(
         &mut self,
         hl_time_ms: u64,

@@ -1,6 +1,6 @@
 use super::preflight::{build_arcus_basis_constraints, build_arcus_lighter_constraints};
 use super::venues::{arcus_bbo_to_normalized, parse_networks};
-use super::{ShmBookFeed, append_is_record, check_kill_switch, load_config};
+use super::{ShmBookFeed, check_kill_switch, load_config};
 use crate::daily_loss::{DailyLossGuard, utc_day_now};
 use crate::exchanges::arcus::ArcusInfo;
 use crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker;
@@ -19,7 +19,9 @@ use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
 use serde_json::json;
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,7 +32,6 @@ pub struct ArcusShadowRunner {
     pub(crate) engine: SequentialBasisEngine,
     pub(crate) daily_loss: DailyLossGuard,
     pub(crate) sim_fills: u64,
-    pub(crate) emitted_is_records: Vec<ImplementationShortfallRecord>,
 }
 
 impl ArcusShadowRunner {
@@ -75,7 +76,6 @@ impl ArcusShadowRunner {
             engine,
             daily_loss,
             sim_fills: 0,
-            emitted_is_records: Vec::new(),
         })
     }
 
@@ -278,9 +278,72 @@ impl ArcusShadowRunner {
                 _ => {}
             }
         }
-        let emitted = self.engine.drain_is_records();
-        self.emitted_is_records.extend(emitted.iter().cloned());
-        Ok((action, emitted))
+        Ok((action, self.engine.drain_is_records()))
+    }
+
+    pub(super) fn step_received_books<C: Clock>(
+        &mut self,
+        arcus_book: &NormalizedLegBook,
+        lighter_book: &NormalizedLegBook,
+        clock: &C,
+        start_mono_ns: u64,
+    ) -> Result<(SequentialAction, Vec<ImplementationShortfallRecord>)> {
+        self.step_books(
+            arcus_book,
+            lighter_book,
+            clock.now_unix_ms(),
+            clock.now_monotonic_ns().0.saturating_sub(start_mono_ns),
+        )
+    }
+}
+
+pub(super) struct ShadowOutputs {
+    shortfall: Option<File>,
+    summary: Option<File>,
+}
+
+impl ShadowOutputs {
+    pub(super) fn open(shortfall_path: Option<&Path>, summary_path: Option<&Path>) -> Result<Self> {
+        fn open_file(path: &Path, append: bool) -> Result<File> {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent)?;
+            }
+            Ok(OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .append(append)
+                .open(path)?)
+        }
+        let shortfall = shortfall_path.map(|p| open_file(p, true)).transpose()?;
+        let summary = summary_path.map(|p| open_file(p, false)).transpose()?;
+        if let (Some(records), Some(report)) = (&shortfall, &summary) {
+            let records = records.metadata()?;
+            let report = report.metadata()?;
+            ensure!(
+                (records.dev(), records.ino()) != (report.dev(), report.ino()),
+                "--telemetry-out and is_telemetry_path must name distinct files"
+            );
+        }
+        Ok(Self { shortfall, summary })
+    }
+
+    pub(super) fn record(&mut self, record: &ImplementationShortfallRecord) -> Result<()> {
+        if let Some(file) = self.shortfall.as_mut() {
+            let mut line = record.to_log_json();
+            line.push('\n');
+            file.write_all(line.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn write_summary(&mut self, summary: &serde_json::Value) -> Result<()> {
+        if let Some(mut file) = self.summary.take() {
+            let bytes = serde_json::to_vec_pretty(summary)?;
+            file.write_all(&bytes)?;
+            file.set_len(bytes.len() as u64)?;
+        }
+        Ok(())
     }
 }
 
@@ -292,6 +355,7 @@ pub async fn run_shadow<C: Clock>(
     clock: &C,
 ) -> Result<()> {
     let cfg = load_config(config_path)?;
+    let mut outputs = ShadowOutputs::open(cfg.is_telemetry_path.as_deref(), telemetry_out)?;
     if let Err(err) = pin_current_thread_core(None) {
         tracing::warn!(error = %err, "core affinity pinning skipped in shadow mode");
     }
@@ -344,16 +408,12 @@ pub async fn run_shadow<C: Clock>(
     };
     let mut ticks = 0_u64;
     let mut hold_reasons: HashMap<String, u64> = HashMap::new();
-    let is_out = telemetry_out
-        .map(PathBuf::from)
-        .or_else(|| cfg.is_telemetry_path.clone());
 
     while !latch.is_triggered() {
         if check_kill_switch(cfg.kill_switch_path.as_deref()).is_some() {
             break;
         }
         let step_ms = clock.now_unix_ms();
-        let step_mono = clock.now_monotonic_ns().0.saturating_sub(start_mono);
         if duration_secs > 0 && step_ms.saturating_sub(start_ms) >= duration_secs * 1_000 {
             break;
         }
@@ -377,9 +437,9 @@ pub async fn run_shadow<C: Clock>(
             Some((ab, lb))
         };
         if let Some((eb, lb)) = books_opt {
-            let (act, emitted) = runner.step_books(&eb, &lb, step_ms, step_mono)?;
+            let (act, emitted) = runner.step_received_books(&eb, &lb, clock, start_mono)?;
             for rec in &emitted {
-                append_is_record(is_out.as_ref(), rec);
+                outputs.record(rec)?;
             }
             if let SequentialAction::Hold { reason } = act {
                 *hold_reasons.entry(reason.to_owned()).or_insert(0) += 1;
@@ -397,35 +457,18 @@ pub async fn run_shadow<C: Clock>(
     }
 
     ensure!(ticks > 0, "shadow loop ran zero ticks");
-    if let Some(out) = telemetry_out {
-        if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let _ = fs::create_dir_all(parent);
-        }
-        fs::write(
-            out,
-            serde_json::to_vec_pretty(&json!({
-                "mode": "arcus_lighter_shadow",
-                "ticks": ticks,
-                "sim_fills": runner.sim_fills,
-                "inv_arcus": runner.engine.inv_entropy().to_string(),
-                "inv_lighter": runner.engine.inv_lighter().to_string(),
-                "hold_reasons": hold_reasons,
-            }))?,
-        )?;
-    }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "mode": "arcus_lighter_shadow",
-            "arcus_market": cfg.hl_coin,
-            "lighter_symbol": cfg.lighter_symbol,
-            "shm_enabled": cfg.shm_book_feed.enabled,
-            "ticks": ticks,
-            "sim_fills": runner.sim_fills,
-            "inv_arcus": runner.engine.inv_entropy().to_string(),
-            "inv_lighter": runner.engine.inv_lighter().to_string(),
-            "hold_reasons": hold_reasons,
-        }))?
-    );
+    let summary = json!({
+        "mode": "arcus_lighter_shadow",
+        "arcus_market": cfg.hl_coin,
+        "lighter_symbol": cfg.lighter_symbol,
+        "shm_enabled": cfg.shm_book_feed.enabled,
+        "ticks": ticks,
+        "sim_fills": runner.sim_fills,
+        "inv_arcus": runner.engine.inv_entropy().to_string(),
+        "inv_lighter": runner.engine.inv_lighter().to_string(),
+        "hold_reasons": hold_reasons,
+    });
+    outputs.write_summary(&summary)?;
+    println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
 }

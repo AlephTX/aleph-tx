@@ -155,6 +155,33 @@ fn nonce_gaps_require_snapshot_but_clock_rejections_preserve_continuity() {
 }
 
 #[test]
+fn lighter_submillisecond_regression_requires_a_new_snapshot() {
+    let mut initial = lighter(T, T - 1, 10, 0, true);
+    initial["payload"]["order_book"]["last_updated_at"] = json!((T - 1) * 1000 + 500);
+    let mut forward = lighter(T + 100, T - 1, 11, 10, false);
+    forward["payload"]["order_book"]["last_updated_at"] = json!((T - 1) * 1000 + 900);
+    let mut regressed = lighter(T + 200, T - 1, 12, 11, false);
+    regressed["payload"]["order_book"]["last_updated_at"] = json!((T - 1) * 1000 + 100);
+    let rows = [
+        initial,
+        hl("hyperliquid", T),
+        forward,
+        regressed,
+        lighter(T + 300, T + 299, 13, 12, false),
+        lighter(T + 400, T + 399, 14, 0, true),
+        footer(T + 500),
+    ];
+    let (coverage, frames) = replay(&config(), &rows);
+    assert_eq!(coverage.lighter_nonce_gaps, [1, 0]);
+    assert_eq!(coverage.leg_book_updates, [3, 1]);
+    let timestamps: Vec<_> = frames
+        .iter()
+        .map(|f| f["legs"][0]["book"]["timestamp_ms"].as_u64().unwrap())
+        .collect();
+    assert_eq!(timestamps, [T - 1, T - 1, 0, 0, T + 399]);
+}
+
+#[test]
 fn l2_deletions_and_receipt_time_bounds_preserve_exact_levels() {
     let mut config = config();
     config.legs[0].source_clock_ahead_bound_ms = 50;

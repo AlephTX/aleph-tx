@@ -1,5 +1,6 @@
+mod shadow;
+
 use super::preflight::{build_arcus_lighter_constraints, build_check_json, validate_canary_live};
-use super::shadow::ArcusShadowRunner;
 use super::venues::{arcus_bbo_to_normalized, parse_arcus_position};
 use super::{Command, load_config, parse_command};
 use crate::exchanges::arcus::{self, Market as ArcusMarket, Position as ArcusPosition};
@@ -220,56 +221,6 @@ fn arcus_constraints_and_position_parsing() {
     let nb = arcus_bbo_to_normalized(&book, 1_700_000_000_010).unwrap();
     assert_eq!(nb.source_ms, 1_700_000_000_000);
     assert_eq!(nb.bid_px, dec("99.90"));
-}
-
-#[test]
-fn shadow_runner_accepts_passive_leg1_config_and_executes_pair() {
-    let cfg = arcus_cfg();
-    let mut runner = ArcusShadowRunner::new(
-        cfg.clone(),
-        SequentialLegConstraints {
-            entropy_sz_decimals: 2,
-            entropy_min_order_notional_usd: 10.0,
-            lighter_size_decimals: 2,
-            lighter_price_decimals: 2,
-            lighter_min_order_notional_usd: 10.0,
-        },
-        88,
-        None,
-    )
-    .unwrap();
-
-    let arc_book = NormalizedLegBook {
-        source_ms: 1_700_000_000_000,
-        receipt_ms: 1_700_000_000_005,
-        bid_px: dec("99.95"),
-        bid_sz: dec("5.0"),
-        ask_px: dec("100.00"),
-        ask_sz: dec("5.0"),
-        bids: vec![(dec("99.95"), dec("5.0"))],
-        asks: vec![(dec("100.00"), dec("5.0"))],
-    };
-    let lt_book = NormalizedLegBook {
-        source_ms: 1_700_000_000_000,
-        receipt_ms: 1_700_000_000_005,
-        bid_px: dec("100.12"),
-        bid_sz: dec("5.0"),
-        ask_px: dec("100.14"),
-        ask_sz: dec("5.0"),
-        bids: vec![(dec("100.12"), dec("5.0"))],
-        asks: vec![(dec("100.14"), dec("5.0"))],
-    };
-    let (act, _) = runner
-        .step_books(&arc_book, &lt_book, 1_700_000_000_010, 10_000_000)
-        .unwrap();
-    assert!(
-        matches!(
-            act,
-            crate::strategy::sequential_basis::SequentialAction::DispatchLeg1 { .. }
-        ),
-        "expected DispatchLeg1, got {act:?}"
-    );
-    assert_eq!(runner.sim_fills, 2);
 }
 
 #[test]

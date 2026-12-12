@@ -10,8 +10,8 @@ use crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker;
 use crate::runtime::app_harness::{ShutdownLatch, lock_current_memory, pin_current_thread_core};
 use crate::strategy::basis_core::{BasisMarketContext, NormalizedLegBook};
 use crate::strategy::sequential_basis::{
-    EntropyLighterConfig, ImplementationShortfallRecord, SequentialAction, SequentialBasisEngine,
-    SequentialBooksInput, SequentialLeg, SequentialLegConstraints, SequentialLegTerminalInput,
+    EntropyLighterConfig, SequentialAction, SequentialBasisEngine, SequentialBooksInput,
+    SequentialLeg, SequentialLegConstraints, SequentialLegTerminalInput,
     validate_entropy_market_preflight,
 };
 use aleph_domain::Clock;
@@ -30,7 +30,6 @@ pub struct ShadowRunner {
     pub(crate) engine: SequentialBasisEngine,
     pub(crate) daily_loss: DailyLossGuard,
     pub(crate) sim_fills: u64,
-    pub(crate) emitted_is_records: Vec<ImplementationShortfallRecord>,
 }
 
 fn validate_shadow_execution(cfg: &EntropyLighterConfig) -> Result<()> {
@@ -62,7 +61,6 @@ impl ShadowRunner {
             engine,
             daily_loss,
             sim_fills: 0,
-            emitted_is_records: Vec::new(),
         })
     }
 
@@ -267,7 +265,6 @@ impl ShadowRunner {
         }
         for rec in self.engine.drain_is_records() {
             append_is_record(self.cfg.is_telemetry_path.as_ref(), &rec);
-            self.emitted_is_records.push(rec);
         }
         Ok(action)
     }

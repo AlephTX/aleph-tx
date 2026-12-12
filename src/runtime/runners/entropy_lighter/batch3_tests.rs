@@ -569,14 +569,14 @@ fn periodic_refresh_watermark_guard_rejects_stale_zero_snapshot_and_active_reser
 
     // Older Lighter tx_time (19_000 < 20_000) or missing tx_time must be rejected.
     assert_eq!(
-        guard.accept_periodic_refresh(50_100, Some(19_000), false),
+        guard.accept_refresh_with_positions(50_100, None, Some(19_000), false),
         RefreshDecision::RejectStaleLighter {
             snapshot_tx_time: Some(19_000),
             watermark_tx_time: 20_000,
         }
     );
     assert_eq!(
-        guard.accept_periodic_refresh(50_100, None, false),
+        guard.accept_refresh_with_positions(50_100, None, None, false),
         RefreshDecision::RejectStaleLighter {
             snapshot_tx_time: None,
             watermark_tx_time: 20_000,
@@ -585,14 +585,14 @@ fn periodic_refresh_watermark_guard_rejects_stale_zero_snapshot_and_active_reser
 
     // Older or zero HL state timestamp must be rejected.
     assert_eq!(
-        guard.accept_periodic_refresh(49_999, Some(20_500), false),
+        guard.accept_refresh_with_positions(49_999, None, Some(20_500), false),
         RefreshDecision::RejectStaleEntropy {
             snapshot_ms: 49_999,
             watermark_ms: 50_000,
         }
     );
     assert_eq!(
-        guard.accept_periodic_refresh(0, Some(20_500), false),
+        guard.accept_refresh_with_positions(0, None, Some(20_500), false),
         RefreshDecision::RejectStaleEntropy {
             snapshot_ms: 0,
             watermark_ms: 50_000,
@@ -601,20 +601,20 @@ fn periodic_refresh_watermark_guard_rejects_stale_zero_snapshot_and_active_reser
 
     // Active uncertain reservations block periodic overwrite even with newer timestamps.
     assert_eq!(
-        guard.accept_periodic_refresh(51_000, Some(21_000), true),
+        guard.accept_refresh_with_positions(51_000, None, Some(21_000), true),
         RefreshDecision::RejectActiveReservations
     );
 
     // Monotonically newer snapshots with no active reservations are accepted and advance watermarks.
     assert_eq!(
-        guard.accept_periodic_refresh(51_000, Some(20_500), false),
+        guard.accept_refresh_with_positions(51_000, None, Some(20_500), false),
         RefreshDecision::Accept {
             entropy_ms: 51_000,
             lighter_tx_time: 20_500,
         }
     );
     assert_eq!(
-        guard.accept_periodic_refresh(50_999, Some(20_500), false),
+        guard.accept_refresh_with_positions(50_999, None, Some(20_500), false),
         RefreshDecision::RejectStaleEntropy {
             snapshot_ms: 50_999,
             watermark_ms: 51_000,

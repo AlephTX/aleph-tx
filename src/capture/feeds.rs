@@ -376,7 +376,7 @@ impl<'a> LegFeed<'a> {
             bids: levels(&data["b"])?,
             asks: levels(&data["a"])?,
         };
-        let change = self.depth.apply(update, time, snapshot)?;
+        let change = self.depth.apply(time, update, snapshot)?;
         match change {
             Change::Book => {
                 let [bids, asks] = self.depth.levels();
@@ -432,7 +432,7 @@ impl<'a> LegFeed<'a> {
                 } else {
                     raw_time
                 };
-                let change = self.depth.apply(update, raw_time, snapshot)?;
+                let change = self.depth.apply(update.last_updated_at, update, snapshot)?;
                 match change {
                     Change::Book => {
                         let time = match self.lighter_time(raw_time, checked_time, received) {
@@ -753,12 +753,12 @@ struct LighterUpdate {
 #[derive(Default)]
 struct LighterDepth {
     nonce: Option<u64>,
-    time: u64,
+    time: u64, // Continuity uses the venue's precision (Lighter µs, Extended ms).
     sides: [BTreeMap<Decimal, Decimal>; 2],
 }
 
 impl LighterDepth {
-    fn apply(&mut self, update: LighterUpdate, time: u64, snapshot: bool) -> Result<Change> {
+    fn apply(&mut self, time: u64, update: LighterUpdate, snapshot: bool) -> Result<Change> {
         ensure!(update.nonce > 0, "invalid Lighter nonce");
         if !snapshot {
             if self.nonce.is_none() {

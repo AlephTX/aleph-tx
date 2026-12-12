@@ -71,37 +71,6 @@ where
 
 /// Polls `poll_fn` up to `max_attempts.max(1)` times (sleeping `step` before
 /// retries when `!step.is_zero()`) until `is_settled(&value)` returns `true`,
-/// stopping immediately on `Err(err)`.
-#[allow(dead_code)]
-pub(crate) async fn poll_until_settled_result<T, E, F, Fut, P>(
-    max_attempts: usize,
-    step: Duration,
-    mut poll_fn: F,
-    mut is_settled: P,
-) -> Result<T, E>
-where
-    F: FnMut(usize) -> Fut,
-    Fut: Future<Output = Result<T, E>>,
-    P: FnMut(&T) -> bool,
-{
-    let attempts = max_attempts.max(1);
-    let mut last: Option<T> = None;
-    for attempt in 0..attempts {
-        if attempt > 0 && !step.is_zero() {
-            tokio::time::sleep(step).await;
-        }
-        let val = poll_fn(attempt).await?;
-        let settled = is_settled(&val);
-        last = Some(val);
-        if settled {
-            break;
-        }
-    }
-    Ok(last.expect("attempts >= 1 guarantees at least one poll"))
-}
-
-/// Polls `poll_fn` up to `max_attempts.max(1)` times (sleeping `step` before
-/// retries when `!step.is_zero()`) until `is_settled(&value)` returns `true`,
 /// allowing callers whose `T` encodes transient errors or partial outcomes to
 /// retry both uniformly before returning the final observation.
 pub(crate) async fn poll_until_settled<T, F, Fut, P>(
@@ -194,25 +163,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn poll_until_settled_result_bails_early_on_err() {
-        let calls = Cell::new(0_usize);
-        let res: Result<usize, &'static str> = poll_until_settled_result(
+    async fn context_poller_stops_on_the_first_error() {
+        let mut calls = 0;
+        let res: Result<usize, &'static str> = poll_with_ctx_until_settled_result(
+            &mut calls,
             4,
             Duration::from_millis(1),
-            |attempt| {
-                calls.set(calls.get() + 1);
-                async move {
+            |calls, attempt| {
+                Box::pin(async move {
+                    *calls += 1;
                     if attempt == 1 {
                         Err("hard_error")
                     } else {
                         Ok(attempt + 1)
                     }
-                }
+                })
             },
-            |_| false,
+            |_, _| false,
         )
         .await;
         assert_eq!(res, Err("hard_error"));
-        assert_eq!(calls.get(), 2);
+        assert_eq!(calls, 2);
     }
 }

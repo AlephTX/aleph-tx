@@ -348,32 +348,6 @@ pub(crate) async fn reconcile_lighter_order_with_watermark(
     Ok((confirmed.filled_qty, confirmed.status))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn settle_shutdown_reservations_from_evidence(
-    active_reservations: &mut HashMap<String, TrackedReservation>,
-    hl_coin: &str,
-    hl_open: Option<&[hyperliquid::OpenOrder]>,
-    hl_dex_state: Option<&hyperliquid::AccountState>,
-    hl_lookups: &HashMap<String, hyperliquid::OrderLookup>,
-    lt_open: Option<&[OrderDetail]>,
-    lt_pos_ev: Option<&PositionEvidence>,
-    lt_history: Option<&[HistoricalOrder]>,
-    mut on_verified: impl FnMut(&TrackedOrderMeta, Decimal, &str) -> Result<()>,
-) -> Vec<(String, Decimal, String)> {
-    settle_shutdown_reservations_from_evidence_with_px(
-        active_reservations,
-        hl_coin,
-        hl_open,
-        hl_dex_state,
-        hl_lookups,
-        lt_open,
-        lt_pos_ev,
-        lt_history,
-        |meta, filled, _avg_px, status| on_verified(meta, filled, status),
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn settle_shutdown_reservations_from_evidence_with_px(
     active_reservations: &mut HashMap<String, TrackedReservation>,

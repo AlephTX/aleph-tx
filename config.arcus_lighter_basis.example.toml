@@ -66,6 +66,8 @@ live_enabled = false
 
 journal_path = "state/arcus_lighter_mu_journal.ndjson"
 daily_loss_state_path = "state/arcus_lighter_mu_daily_loss.json"
+# Shadow appends individual shortfall records here. Its optional --telemetry-out
+# writes the final session summary to a separate JSON file.
 is_telemetry_path = "state/arcus_lighter_mu_is.ndjson"
 kill_switch_path = "state/KILL_SWITCH"
 

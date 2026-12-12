@@ -597,6 +597,46 @@ pub struct Position {
     pub size: Decimal,
 }
 
+#[derive(Deserialize)]
+struct PositionsResponse {
+    #[serde(deserialize_with = "deserialize_positions")]
+    positions: BTreeMap<u16, Position>,
+}
+
+fn deserialize_positions<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<u16, Position>, D::Error> {
+    struct Positions;
+    impl<'de> serde::de::Visitor<'de> for Positions {
+        type Value = BTreeMap<u16, Position>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("Arcus positions keyed by unique market ID")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut positions = BTreeMap::new();
+            while let Some((key, row)) = map.next_entry::<u16, Position>()? {
+                if key != row.market_id {
+                    return Err(serde::de::Error::custom(
+                        "Arcus position market ID mismatch",
+                    ));
+                }
+                if positions.insert(key, row).is_some() {
+                    return Err(serde::de::Error::custom(
+                        "duplicate Arcus position market ID",
+                    ));
+                }
+            }
+            Ok(positions)
+        }
+    }
+    deserializer.deserialize_map(Positions)
+}
+
 /// Inclusive Unix-microsecond bounds for one page. An empty page is only a
 /// snapshot; it does not prove that a recent submission failed.
 #[derive(Debug, Default, Clone, Serialize)]
@@ -811,16 +851,12 @@ impl ArcusInfo {
     }
 
     pub async fn positions(&self, account: &Account) -> Result<BTreeMap<u16, Position>> {
-        #[derive(Deserialize)]
-        struct Response {
-            positions: BTreeMap<u16, Position>,
-        }
         Ok(self
             .account_get("/v1/positions", account)
             .send()
             .await?
             .error_for_status()?
-            .json::<Response>()
+            .json::<PositionsResponse>()
             .await?
             .positions)
     }
@@ -869,6 +905,7 @@ mod tests {
     mod cancel_lease_tests;
     mod open_orders_tests;
     mod place_receipt_tests;
+    mod position_tests;
     mod rate_limit_tests;
     mod scheduled_cancel_tests;
     use super::*;
@@ -911,7 +948,10 @@ mod tests {
     }
 
     async fn respond(mut socket: TcpStream, status: &str, json: Value) {
-        let body = json.to_string();
+        respond_raw(&mut socket, status, &json.to_string()).await;
+    }
+
+    async fn respond_raw(socket: &mut TcpStream, status: &str, body: &str) {
         socket.write_all(format!(
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len(),
