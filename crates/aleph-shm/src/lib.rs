@@ -22,3 +22,6 @@ pub use depth::ShmDepthReader;
 pub use error::{ShmError, ShmResult};
 pub use event::{ShmEventReader, ShmEventReaderV2};
 pub use path::{DEFAULT_SHM_DIR, SHM_DIR_ENV, shm_dir, shm_path};
+
+#[cfg(all(test, not(loom), not(miri)))]
+mod bench_latency;

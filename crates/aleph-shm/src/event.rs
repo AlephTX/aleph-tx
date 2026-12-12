@@ -367,6 +367,12 @@ impl ShmEventReaderV2 {
         RawV2Ring(self.data).load_write_idx()
     }
 
+    /// Pop the next V2 private event from the SPSC ring buffer (alias for [`Self::try_read`]).
+    #[inline(always)]
+    pub fn try_pop(&mut self) -> Option<ShmPrivateEventV2> {
+        self.try_read()
+    }
+
     pub fn try_read(&mut self) -> Option<ShmPrivateEventV2> {
         let ring = RawV2Ring(self.data);
         try_read_v2_ring(

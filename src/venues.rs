@@ -1,5 +1,7 @@
 //! Venue discovery and validation outside the fixed-size SHM matrix.
 mod aliases;
+#[path = "venues_lifecycle.rs"]
+pub mod lifecycle;
 use aliases::canonical_venue_id;
 
 use crate::strategy::cross_venue::{QuoteKind, VenueSnapshot};

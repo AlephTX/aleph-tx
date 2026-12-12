@@ -200,6 +200,12 @@ impl ShmDepthReader {
         HEADER_SIZE + (symbol_id as usize * NUM_EXCHANGES + exchange_id as usize) * SLOT_SIZE
     }
 
+    /// Lock-free single-slot depth read alias matching `ShmReader::read_slot`.
+    #[inline(always)]
+    pub fn read_slot(&self, symbol_id: u16, exchange_id: u8) -> Option<ShmDepthSnapshot> {
+        self.read_depth(symbol_id, exchange_id)
+    }
+
     pub fn read_depth(&self, symbol_id: u16, exchange_id: u8) -> Option<ShmDepthSnapshot> {
         if symbol_id as usize >= self.max_symbols || exchange_id as usize >= NUM_EXCHANGES {
             return None;

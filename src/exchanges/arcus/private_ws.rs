@@ -2562,8 +2562,25 @@ pub fn parse_positions(
             let s = seq.or(single.sequence_number);
             return Ok((vec![single], s));
         }
-        let map: BTreeMap<String, ArcusWsPosition> = serde_json::from_value(inner.clone())?;
-        let list: Vec<ArcusWsPosition> = map.into_values().collect();
+        let mut keyed: BTreeMap<u16, ArcusWsPosition> = BTreeMap::new();
+        for (raw_key, val) in obj {
+            let key_id: u16 = raw_key
+                .parse()
+                .ok()
+                .filter(|id: &u16| id.to_string() == *raw_key)
+                .with_context(|| format!("invalid Arcus WS position marketId key '{raw_key}'"))?;
+            let pos: ArcusWsPosition = serde_json::from_value(val.clone())?;
+            anyhow::ensure!(
+                key_id == pos.market_id,
+                "Arcus WS position marketId mismatch: key {key_id} != payload {}",
+                pos.market_id
+            );
+            anyhow::ensure!(
+                keyed.insert(key_id, pos).is_none(),
+                "duplicate Arcus WS position marketId {key_id}"
+            );
+        }
+        let list: Vec<ArcusWsPosition> = keyed.into_values().collect();
         let s = seq.or_else(|| list.iter().filter_map(|p| p.sequence_number).max());
         return Ok((list, s));
     }
@@ -2586,6 +2603,10 @@ fn parse_account_snapshot(contents: &serde_json::Value) -> Result<ArcusWsAccount
 #[cfg(test)]
 #[path = "private_ws_tests.rs"]
 mod extra_tests;
+
+#[cfg(test)]
+#[path = "private_ws_position_tests.rs"]
+mod position_identity_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2783,39 +2804,6 @@ mod tests {
         assert_eq!(ArcusTimeInForce::from_wire("GTC"), ArcusTimeInForce::Gtt);
         assert!(ArcusTimeInForce::from_wire("GTC").is_gtt_equivalent());
         assert!(!ArcusTimeInForce::from_wire("ALO").is_gtt_equivalent());
-    }
-
-    #[test]
-    fn positions_parses_both_map_snapshot_and_array_delta() {
-        let map_val = json!({
-            "positions": {
-                "15": {
-                    "marketId": 15,
-                    "marketDisplayName": "NVDA-USD",
-                    "side": "LONG",
-                    "size": "1.25"
-                }
-            },
-            "lastSequenceId": 55
-        });
-        let (pos_map, _) = parse_positions(&map_val).unwrap();
-        assert_eq!(pos_map.len(), 1);
-        assert_eq!(pos_map[0].market_id, 15);
-        assert_eq!(pos_map[0].size, Decimal::new(125, 2));
-
-        let arr_val = json!({
-            "positions": [{
-                "marketId": 15,
-                "marketDisplayName": "NVDA-USD",
-                "side": "SHORT",
-                "size": "-0.5",
-                "sequenceNumber": 56
-            }]
-        });
-        let (pos_arr, seq) = parse_positions(&arr_val).unwrap();
-        assert_eq!(pos_arr.len(), 1);
-        assert_eq!(pos_arr[0].size, Decimal::new(-5, 1));
-        assert_eq!(seq, Some(56));
     }
 
     #[tokio::test]

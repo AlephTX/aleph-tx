@@ -241,6 +241,34 @@ impl ShmReader {
         None
     }
 
+    /// Lock-free single-slot BBO read for `(symbol_id, exchange_id)` using the seqlock protocol.
+    #[inline(always)]
+    pub fn read_slot(&mut self, symbol_id: u16, exchange_id: u8) -> Option<ShmBboMessage> {
+        let exch = exchange_id as usize;
+        if symbol_id as usize >= self.max_symbols || exch >= NUM_EXCHANGES {
+            return None;
+        }
+        let base = NUM_SYMBOLS * VERSION_SIZE;
+        let offset = base + (symbol_id as usize * NUM_EXCHANGES + exch) * SLOT_SIZE;
+        // SAFETY: Bounds were checked above; backing is page/64B-aligned and slots are 64B-aligned.
+        let slot_ptr = unsafe { self.data.add(offset).cast::<ShmBboMessage>() };
+        const MAX_SPINS: u32 = 10_000;
+        let raw_slot = RawBboSlot(slot_ptr);
+        let (msg, retries, exhausted) = read_bbo_slot_seqlock(&raw_slot, MAX_SPINS);
+        self.torn_retries = self.torn_retries.saturating_add(retries);
+        if exhausted.is_some() {
+            self.exhausted_spins = self.exhausted_spins.saturating_add(1);
+            return None;
+        }
+        if msg.timestamp_ns == 0 {
+            return Some(msg);
+        }
+        if msg.msg_type != 1 || msg.exchange_id != exchange_id || msg.symbol_id != symbol_id {
+            return None;
+        }
+        Some(msg)
+    }
+
     #[inline(always)]
     pub fn read_all_exchanges(&mut self, symbol_id: u16) -> [(u8, ShmBboMessage); NUM_EXCHANGES] {
         if symbol_id as usize >= self.max_symbols {
