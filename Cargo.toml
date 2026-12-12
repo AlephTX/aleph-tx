@@ -111,5 +111,12 @@ codegen-units = 1
 lto = true
 codegen-units = 1
 
+[profile.dst]
+inherits = "dev"
+opt-level = 2
+debug = false
+overflow-checks = true
+incremental = false
+
 [lints]
 workspace = true

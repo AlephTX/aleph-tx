@@ -206,6 +206,98 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertNotIn("ok_tests.rs", joined)
             self.assertNotIn("fake.rs", joined)
 
+    def test_debug_secret_field_scanner_blocks_leaks_and_allows_manual_debug_and_benign_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_base_repo(root)
+            (root / "src" / "auth").mkdir(parents=True)
+
+            # 1. Braced struct with sensitive field -> MUST FAIL
+            (root / "src" / "auth" / "leak_struct.rs").write_text(
+                "#[derive(Debug)]\n"
+                "pub struct Leak {\n"
+                "    pub api_secret: String,\n"
+                "    pub seed: u64,\n"
+                "    pub key_index: u32,\n"
+                "    pub api_key_index: i64,\n"
+                "    pub token_bucket: f64,\n"
+                "    pub quote_token: String,\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            # 2. Enum struct variant and tuple variant with sensitive names -> MUST FAIL
+            (root / "src" / "auth" / "leak_enum.rs").write_text(
+                "#[derive(Clone, Debug)]\n"
+                "pub enum Bad {\n"
+                "    Public { seed: u64 },\n"
+                "    Auth { private_key: String, account: u64 },\n"
+                "    AccessToken(String),\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            # 3. Tuple struct with sensitive name -> MUST FAIL
+            (root / "src" / "auth" / "leak_tuple.rs").write_text(
+                "#[derive(Clone, std::fmt::Debug)]\n"
+                "pub struct SigningKey(pub [u8; 32]);\n",
+                encoding="utf-8",
+            )
+
+            # 4. Manual impl fmt::Debug without #[derive(Debug)] -> MUST PASS
+            (root / "src" / "auth" / "manual_ok.rs").write_text(
+                "use std::fmt;\n"
+                "#[derive(Clone)]\n"
+                "pub struct SafeCreds {\n"
+                "    api_secret: String,\n"
+                "    private_key: String,\n"
+                "    passphrase: String,\n"
+                "}\n"
+                "impl fmt::Debug for SafeCreds {\n"
+                "    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n"
+                "        f.write_str(\"SafeCreds(<redacted>)\")\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            # 5. Benign fields + #[cfg(test)] block + *_tests.rs -> MUST PASS
+            (root / "src" / "auth" / "benign_ok.rs").write_text(
+                "#[derive(Debug, Clone)]\n"
+                "pub struct PublicCfg {\n"
+                "    pub seed: u64,\n"
+                "    pub key_index: u32,\n"
+                "    pub api_key_index: Option<i64>,\n"
+                "    pub token_bucket: f64,\n"
+                "    pub quote_token: String,\n"
+                "}\n"
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                "    #[derive(Debug)]\n"
+                "    struct TestOnly { api_secret: String }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "auth" / "leak_tests.rs").write_text(
+                "#[derive(Debug)]\n"
+                "struct IgnoredTestLeak { password: String }\n",
+                encoding="utf-8",
+            )
+
+            violations = run_hygiene_checks(root)
+            joined = "\n".join(violations)
+            self.assertEqual(len(violations), 4, msg=joined)
+            self.assertIn("src/auth/leak_struct.rs:3: `Leak.api_secret`", joined)
+            self.assertIn("src/auth/leak_enum.rs:4: `Bad::Auth.private_key`", joined)
+            self.assertIn("src/auth/leak_enum.rs:5: enum tuple variant `Bad::AccessToken`", joined)
+            self.assertIn("src/auth/leak_tuple.rs:2: tuple struct `SigningKey`", joined)
+            self.assertNotIn("manual_ok.rs", joined)
+            self.assertNotIn("benign_ok.rs", joined)
+            self.assertNotIn("leak_tests.rs", joined)
+            self.assertNotIn("api_key_index", joined)
+            self.assertNotIn("quote_token", joined)
+            self.assertNotIn("token_bucket", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

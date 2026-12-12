@@ -29,6 +29,89 @@ run_priv() {
 
 source "$script_dir/release-state.sh"
 
+sha256_gen() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$@"
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$@"
+  else
+    printf 'Neither sha256sum nor shasum found.\n' >&2
+    return 1
+  fi
+}
+
+sha256_check() {
+  local sums_file=$1
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -c "$sums_file" >/dev/null
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 -c "$sums_file" >/dev/null
+  else
+    printf 'Neither sha256sum nor shasum found.\n' >&2
+    return 1
+  fi
+}
+
+generate_release_sha256sums() {
+  local rel_dir=$1
+  local -a targets=()
+  local rel_path
+  while IFS= read -r rel_path; do
+    targets+=("$rel_path")
+  done < <(cd "$rel_dir" && LC_ALL=C find bin -maxdepth 1 -type f -print | sort)
+  if [[ -f "$rel_dir/lib/lighter-signer-linux-amd64.so" ]]; then
+    targets+=("lib/lighter-signer-linux-amd64.so")
+  fi
+  if [[ ${#targets[@]} -eq 0 ]]; then
+    printf 'No release binaries found for SHA256SUMS in %s\n' "$rel_dir" >&2
+    return 1
+  fi
+  (cd "$rel_dir" && sha256_gen "${targets[@]}") | run_priv tee "$rel_dir/SHA256SUMS" >/dev/null
+  run_priv chmod 0644 "$rel_dir/SHA256SUMS"
+}
+
+verify_release_sha256sums() {
+  local rel_dir=$1
+  if [[ ! -s "$rel_dir/SHA256SUMS" ]]; then
+    printf 'Missing or empty SHA256SUMS in %s\n' "$rel_dir" >&2
+    return 1
+  fi
+  if ! (cd "$rel_dir" && sha256_check "$rel_dir/SHA256SUMS"); then
+    printf 'SHA256SUMS verification failed in %s\n' "$rel_dir" >&2
+    return 1
+  fi
+}
+
+verify_release_ldd() {
+  local rel_dir=$1
+  local default_check_ldd=0
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    default_check_ldd=1
+  fi
+  if [[ "${ALEPH_INSTALL_CHECK_LDD:-$default_check_ldd}" != "1" ]]; then
+    return 0
+  fi
+  if ! command -v ldd >/dev/null 2>&1; then
+    printf 'Warning: ldd not found; skipping dynamic-dependency verification.\n' >&2
+    return 0
+  fi
+  local bin_path ldd_out ldd_rc
+  for bin_path in "$rel_dir"/bin/*; do
+    [[ -f "$bin_path" ]] || continue
+    ldd_out=""
+    ldd_rc=0
+    ldd_out=$(LD_LIBRARY_PATH="$rel_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$bin_path" 2>&1) || ldd_rc=$?
+    if grep -Fq "not found" <<< "$ldd_out"; then
+      printf 'Unresolved dynamic library dependency in %s:\n%s\n' "$bin_path" "$ldd_out" >&2
+      return 1
+    fi
+    if [[ "$ldd_rc" -ne 0 ]] && ! grep -Eqi 'not a dynamic executable|statically linked' <<< "$ldd_out"; then
+      printf 'ldd check failed (rc=%d) for %s:\n%s\n' "$ldd_rc" "$bin_path" "$ldd_out" >&2
+      return 1
+    fi
+  done
+}
+
 rollback_on_failure() {
   local reason=$1
   printf 'Health verification failed after switching to %s: %s\n' "$release" "$reason" >&2
@@ -42,6 +125,8 @@ rollback_on_failure() {
 }
 
 activate_release() {
+  verify_release_sha256sums "$dest" || exit 1
+  verify_release_ldd "$dest" || exit 1
   if [[ -n "$prev_name" ]]; then
     write_release_marker "$root/.previous_verified_release" "$prev_name"
   fi
@@ -194,6 +279,8 @@ for bin_name in "${release_bins[@]}"; do
 done
 run_priv install -m 0755 "${bin_paths[@]}" "$dest/bin/"
 run_priv install -m 0644 src/native/lighter-signer-linux-amd64.so "$dest/lib/"
+generate_release_sha256sums "$dest"
+verify_release_sha256sums "$dest"
 run_priv install -m 0644 examples/{crypto_funding_paper,equity_basis_paper}.json "$dest/examples/"
 run_priv install -m 0644 deploy/oasis/{monitor,telemetry_store,alerts,archive_health,sync_monitor_env,preflight_node}.py "$dest/"
 run_priv install -m 0755 deploy/oasis/rollback.sh "$dest/rollback.sh"
@@ -220,6 +307,8 @@ if [[ "${ALEPH_VERIFY_PORTABLE_RPATH:-1}" == "1" || "${ALEPH_PORTABLE_RELEASE:-0
     printf 'Warning: readelf not found; skipping portable RPATH verification.\n' >&2
   fi
 fi
+
+verify_release_ldd "$dest"
 
 # Check the staged Python entry points with imports limited to the release and standard library.
 "$python_bin" -E -S -B "$dest/scripts/perp_rolling_runner.py" --help >/dev/null

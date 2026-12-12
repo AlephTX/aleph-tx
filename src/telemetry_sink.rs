@@ -22,6 +22,21 @@ pub(crate) mod basis;
 pub const TELEMETRY_DIR_ENV: &str = "ALEPH_TELEMETRY_DIR";
 const CHANNEL_CAPACITY: usize = 8192;
 
+/// Short Git commit hash embedded at compile time (`ALEPH_GIT_COMMIT`).
+pub fn build_git_commit() -> &'static str {
+    env!("ALEPH_GIT_COMMIT")
+}
+
+/// Cargo build profile embedded at compile time (`ALEPH_BUILD_PROFILE`).
+pub fn build_profile() -> &'static str {
+    env!("ALEPH_BUILD_PROFILE")
+}
+
+/// Compile-time build provenance `(git_commit, build_profile)`.
+pub fn build_provenance() -> (&'static str, &'static str) {
+    (build_git_commit(), build_profile())
+}
+
 /// Session metadata written once when the sink opens.
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionInfo {
@@ -183,6 +198,14 @@ struct Line<'a, T: Serialize> {
     body: T,
 }
 
+#[derive(Serialize)]
+struct SessionProvenance<'a, T: Serialize> {
+    git_commit: &'static str,
+    build_profile: &'static str,
+    #[serde(flatten)]
+    body: &'a T,
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -217,7 +240,16 @@ impl TelemetrySink {
             .mode(0o640)
             .open(&path)?;
         let mut out = BufWriter::new(file);
-        write_line(&mut out, "session", None, session)?;
+        write_line(
+            &mut out,
+            "session",
+            None,
+            SessionProvenance {
+                git_commit: build_git_commit(),
+                build_profile: build_profile(),
+                body: session,
+            },
+        )?;
         out.flush()?;
         let (tx, rx) = sync_channel(CHANNEL_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
@@ -679,6 +711,12 @@ mod tests {
                 .map(|(i, line)| {
                     let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
                     value["ts_ms"] = (1_000 * (i as u64 + 1)).into();
+                    if value.get("type").and_then(serde_json::Value::as_str) == Some("session")
+                        && let Some(obj) = value.as_object_mut()
+                    {
+                        obj.remove("git_commit");
+                        obj.remove("build_profile");
+                    }
                     value
                 })
                 .collect()
@@ -750,3 +788,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "telemetry_sink_provenance_tests.rs"]
+mod provenance_tests;

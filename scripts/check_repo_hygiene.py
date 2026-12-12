@@ -7,6 +7,8 @@ Verifies:
   3. `.claude/settings.json` enforces non-empty deny rules and forbids wildcard make/rm/git-push allows.
   4. Tracked and non-ignored Rust files obey `<= 800 LOC` or grandfathered ratchet ceilings.
   5. The Git index excludes the local handoff and agent state, without inspecting their contents.
+  6. Non-test Rust structs, tuple structs, and enums with `#[derive(..., Debug, ...)]`
+     do not expose sensitive credential/secret fields.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -161,6 +164,7 @@ def run_hygiene_checks(
                     )
 
     _check_raw_error_for_status_in_prod(repo_root, rust_paths, errors)
+    _check_debug_secret_fields(repo_root, rust_paths, errors)
 
     return errors
 
@@ -190,6 +194,331 @@ def _check_raw_error_for_status_in_prod(repo_root: Path, rust_paths: set[str], e
                     f"{rel}:{lineno}: raw `.error_for_status(` forbidden in Lighter/runner prod code; "
                     "use `rest_guard::{check_response_waf_and_json, get_json_waf_aware}` (ARCH-03 / LBUG-029)"
                 )
+
+
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_SENSITIVE_DEBUG_IDENT_RE = re.compile(
+    r"(?:secret|private_key|privkey|api_key|apikey|passphrase|password|passwd|"
+    r"mnemonic|signing_key|bearer|auth_token|access_token|secret_key)",
+    re.IGNORECASE,
+)
+_BENIGN_DEBUG_FIELD_NAMES = frozenset({"api_key_index"})
+_DERIVE_DEBUG_RE = re.compile(r"^#\[derive\([^)]*\bDebug\b[^)]*\)\]$", re.DOTALL)
+_CFG_TEST_RE = re.compile(r"^#\[cfg\(\s*test\s*\)\]$", re.DOTALL)
+_TYPE_DECL_RE = re.compile(r"(?:pub(?:\s*\([^)]*\))?\s+)?(struct|enum)\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)")
+_NAMED_FIELD_RE = re.compile(r"^(?:pub(?:\s*\([^)]*\))?\s+)?(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*:")
+_VARIANT_IDENT_RE = re.compile(r"^(?:r#)?([A-Za-z_][A-Za-z0-9_]*)")
+
+# Explicit minimal allowlist of verified non-secret public fields on existing Debug-derived types.
+# Format: `(repo_relative_path, type_name, field_name)`.
+DEBUG_SECRET_FIELD_ALLOWLIST: frozenset[tuple[str, str, str]] = frozenset(
+    {
+        # Arcus `api_key` is the hex-encoded Ed25519 public verifying key
+        # (`self.key.verifying_key().to_bytes()`), sent in public `X-API-Key` headers.
+        ("src/exchanges/arcus/ws_codec.rs", "ArcusWsSignedPost", "api_key"),
+    }
+)
+
+
+def _is_sensitive_debug_ident(ident: str) -> bool:
+    normalized = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", ident).lower()
+    if normalized in _BENIGN_DEBUG_FIELD_NAMES:
+        return False
+    return _SENSITIVE_DEBUG_IDENT_RE.search(normalized) is not None
+
+
+def _strip_rust_comments_and_literals(src: str) -> str:
+    """Replace Rust comments and string/char literals with spaces while preserving newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            while i < n and src[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                else:
+                    out.append("\n" if src[i] == "\n" else " ")
+                    i += 1
+            continue
+        # Raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#
+        if ch in ("r", "b", "c") and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
+            j = i + 1 if ch == "r" else (i + 2 if i + 1 < n and src[i + 1] == "r" else -1)
+            if j != -1:
+                hashes = 0
+                while j < n and src[j] == "#":
+                    hashes += 1
+                    j += 1
+                if j < n and src[j] == '"':
+                    out.append(" " * (j - i + 1))
+                    i = j + 1
+                    closing = '"' + ("#" * hashes)
+                    while i < n:
+                        if src.startswith(closing, i):
+                            out.append(" " * len(closing))
+                            i += len(closing)
+                            break
+                        out.append("\n" if src[i] == "\n" else " ")
+                        i += 1
+                    continue
+        if ch == '"':
+            out.append(" ")
+            i += 1
+            while i < n:
+                if src[i] == "\\" and i + 1 < n:
+                    out.append("\n" if src[i + 1] == "\n" else "  ")
+                    i += 2
+                elif src[i] == '"':
+                    out.append(" ")
+                    i += 1
+                    break
+                else:
+                    out.append("\n" if src[i] == "\n" else " ")
+                    i += 1
+            continue
+        if ch == "'" and i + 1 < n:
+            if src[i + 1] == "\\":
+                end_q = src.find("'", i + 2, min(n, i + 18))
+                if end_q != -1 and "\n" not in src[i:end_q]:
+                    out.append(" " * (end_q - i + 1))
+                    i = end_q + 1
+                    continue
+            elif i + 2 < n and src[i + 2] == "'" and src[i + 1] != "\n":
+                out.append("   ")
+                i += 3
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _find_matching_delim(text: str, open_pos: int, open_ch: str, close_ch: str) -> int:
+    depth = 1
+    i = open_pos + 1
+    n = len(text)
+    while i < n and depth > 0:
+        if text[i] == open_ch:
+            depth += 1
+        elif text[i] == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _strip_leading_attributes(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n:
+        while pos < n and text[pos].isspace():
+            pos += 1
+        if text.startswith("#[", pos):
+            end = _find_matching_delim(text, pos + 1, "[", "]")
+            if end == -1:
+                return pos
+            pos = end + 1
+        else:
+            break
+    return pos
+
+
+def _split_top_level_commas(text: str, start: int, end: int) -> list[tuple[int, int]]:
+    chunks: list[tuple[int, int]] = []
+    cur = start
+    paren = bracket = brace = angle = 0
+    i = start
+    while i < end:
+        ch = text[i]
+        if ch == "(":
+            paren += 1
+        elif ch == ")" and paren > 0:
+            paren -= 1
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]" and bracket > 0:
+            bracket -= 1
+        elif ch == "{":
+            brace += 1
+        elif ch == "}" and brace > 0:
+            brace -= 1
+        elif ch == "<":
+            angle += 1
+        elif ch == ">" and angle > 0 and (i == start or text[i - 1] not in ("-", "=")):
+            angle -= 1
+        elif ch == "," and paren == 0 and bracket == 0 and brace == 0 and angle == 0:
+            chunks.append((cur, i))
+            cur = i + 1
+        i += 1
+    if cur < end:
+        chunks.append((cur, end))
+    return chunks
+
+
+def _skip_item_body(text: str, pos: int) -> int:
+    n = len(text)
+    i = pos
+    while i < n:
+        ch = text[i]
+        if ch == "{":
+            end = _find_matching_delim(text, i, "{", "}")
+            return (end + 1) if end != -1 else n
+        if ch == ";":
+            return i + 1
+        i += 1
+    return n
+
+
+def _check_named_fields_block(
+    rel: str,
+    owner_label: str,
+    allow_owners: tuple[str, ...],
+    cleaned: str,
+    body_start: int,
+    body_end: int,
+    errors: list[str],
+) -> None:
+    for c_start, c_end in _split_top_level_commas(cleaned, body_start, body_end):
+        f_pos = _strip_leading_attributes(cleaned, c_start)
+        if f_pos >= c_end:
+            continue
+        fm = _NAMED_FIELD_RE.match(cleaned[f_pos:c_end])
+        if not fm:
+            continue
+        field_name = fm.group(1)
+        if not _is_sensitive_debug_ident(field_name):
+            continue
+        if any((rel, owner, field_name) in DEBUG_SECRET_FIELD_ALLOWLIST for owner in allow_owners):
+            continue
+        lineno = 1 + cleaned.count("\n", 0, f_pos + fm.start(1))
+        errors.append(
+            f"{rel}:{lineno}: `{owner_label}.{field_name}` derives `Debug` on sensitive field; "
+            "implement manual redacted `fmt::Debug`"
+        )
+
+
+def _check_debug_secret_fields(repo_root: Path, rust_paths: set[str], errors: list[str]) -> None:
+    """Reject `#[derive(..., Debug, ...)]` on non-test Rust structs, tuple structs, and enums with secret fields."""
+    resolved_root = repo_root.resolve()
+    for rel in sorted(rust_paths):
+        if _is_test_only_rust_path(rel) or _is_local_agent_path(rel):
+            continue
+        rs_file = repo_root / rel
+        if rs_file.is_symlink() or not rs_file.resolve().is_relative_to(resolved_root) or not rs_file.is_file():
+            continue
+        cleaned = _strip_rust_comments_and_literals(rs_file.read_text(encoding="utf-8"))
+        n = len(cleaned)
+        i = 0
+        while i < n:
+            if not cleaned.startswith("#[", i) or cleaned.startswith("#![", i):
+                i += 1
+                continue
+            attrs: list[str] = []
+            j = i
+            while j < n:
+                while j < n and cleaned[j].isspace():
+                    j += 1
+                if cleaned.startswith("#[", j) and not cleaned.startswith("#![", j):
+                    end_attr = _find_matching_delim(cleaned, j + 1, "[", "]")
+                    if end_attr == -1:
+                        break
+                    attrs.append(cleaned[j : end_attr + 1])
+                    j = end_attr + 1
+                else:
+                    break
+            if any(_CFG_TEST_RE.match(a) for a in attrs):
+                i = _skip_item_body(cleaned, j)
+                continue
+            if not any(_DERIVE_DEBUG_RE.match(a) for a in attrs):
+                i = j
+                continue
+            decl = _TYPE_DECL_RE.match(cleaned, j)
+            if not decl:
+                i = j
+                continue
+            kind, type_name = decl.group(1), decl.group(2)
+            # Advance past generics and optional `where` clause to `{`, `(`, or `;`.
+            k = decl.end()
+            angle = 0
+            while k < n:
+                ch = cleaned[k]
+                if ch == "<":
+                    angle += 1
+                elif ch == ">" and angle > 0 and (k == decl.end() or cleaned[k - 1] not in ("-", "=")):
+                    angle -= 1
+                elif angle == 0 and ch in "{(;":
+                    break
+                k += 1
+            if k >= n or cleaned[k] == ";":
+                i = k + 1
+                continue
+            if cleaned[k] == "(":
+                end_p = _find_matching_delim(cleaned, k, "(", ")")
+                if kind == "struct" and _is_sensitive_debug_ident(type_name):
+                    if (rel, type_name, "0") not in DEBUG_SECRET_FIELD_ALLOWLIST:
+                        lineno = 1 + cleaned.count("\n", 0, decl.start(2))
+                        errors.append(
+                            f"{rel}:{lineno}: tuple struct `{type_name}` derives `Debug` with sensitive name; "
+                            "implement manual redacted `fmt::Debug`"
+                        )
+                i = (end_p + 1) if end_p != -1 else n
+                continue
+            # Braced struct or enum body.
+            end_b = _find_matching_delim(cleaned, k, "{", "}")
+            if end_b == -1:
+                break
+            if kind == "struct":
+                _check_named_fields_block(rel, type_name, (type_name,), cleaned, k + 1, end_b, errors)
+            else:
+                for v_start, v_end in _split_top_level_commas(cleaned, k + 1, end_b):
+                    v_pos = _strip_leading_attributes(cleaned, v_start)
+                    if v_pos >= v_end:
+                        continue
+                    vm = _VARIANT_IDENT_RE.match(cleaned[v_pos:v_end])
+                    if not vm:
+                        continue
+                    variant_name = vm.group(1)
+                    after_v = v_pos + vm.end()
+                    while after_v < v_end and cleaned[after_v].isspace():
+                        after_v += 1
+                    if after_v >= v_end:
+                        continue
+                    if cleaned[after_v] == "{":
+                        v_brace_end = _find_matching_delim(cleaned, after_v, "{", "}")
+                        if v_brace_end != -1 and v_brace_end < v_end:
+                            _check_named_fields_block(
+                                rel,
+                                f"{type_name}::{variant_name}",
+                                (f"{type_name}::{variant_name}", type_name),
+                                cleaned,
+                                after_v + 1,
+                                v_brace_end,
+                                errors,
+                            )
+                    elif cleaned[after_v] == "(":
+                        if _is_sensitive_debug_ident(variant_name) and (
+                            (rel, type_name, variant_name) not in DEBUG_SECRET_FIELD_ALLOWLIST
+                        ):
+                            lineno = 1 + cleaned.count("\n", 0, v_pos + vm.start(1))
+                            errors.append(
+                                f"{rel}:{lineno}: enum tuple variant `{type_name}::{variant_name}` derives "
+                                "`Debug` with sensitive name; implement manual redacted `fmt::Debug`"
+                            )
+            i = end_b + 1
 
 
 def main() -> int:

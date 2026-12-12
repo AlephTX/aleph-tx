@@ -553,6 +553,105 @@ else:
             )
             self.assertIn("current/scripts/aleph_sealed_eval_gateway.py", setup_sh)
 
+    def test_install_generates_sha256sums_and_rejects_tampered_binary_before_switching_current(self) -> None:
+        with exec_safe_tempdir() as tmp:
+            p = self._prepare_fixture(Path(tmp))
+            mode_file = Path(tmp) / "mode.txt"
+            mode_file.write_text("ok", encoding="utf-8")
+            env = self._base_env(p, mode_file)
+
+            good_rel = "20261202-aaaaaaaaaaaa"
+            first = self._install(p, env, good_rel)
+            self.assertEqual(first.returncode, 0, msg=first.stderr)
+            good_dir = p["opt_root"] / "releases" / good_rel
+            sums_path = good_dir / "SHA256SUMS"
+            self.assertTrue(sums_path.is_file())
+            sums_text = sums_path.read_text(encoding="utf-8")
+            for expected_entry in (
+                "bin/feeder-app",
+                "bin/perp-capture",
+                "bin/cross_venue",
+                "bin/lighter_inventory_mm",
+                "lib/lighter-signer-linux-amd64.so",
+            ):
+                self.assertIn(expected_entry, sums_text)
+
+            # Tamper with a staged binary during the dry replay hook (after SHA256SUMS generation,
+            # before activate_release switches `current`): install MUST fail closed without switching.
+            _make_exe(
+                p["repo"] / "target" / "release" / "cross_venue",
+                "#!/bin/sh\n"
+                "bin_dir=\"$(dirname -- \"$0\")\"\n"
+                "printf '# tampered\\n' >> \"$bin_dir/lighter_inventory_mm\"\n"
+                "exit 0\n",
+            )
+            tampered_rel = "20261204-cccccccccccc"
+            tampered = self._install(p, env, tampered_rel, sha="d")
+            self.assertNotEqual(tampered.returncode, 0)
+            self.assertIn("SHA256SUMS verification failed", tampered.stderr)
+            self.assertEqual((p["opt_root"] / "current").resolve(), good_dir.resolve())
+            self.assertFalse((p["opt_root"] / "releases" / tampered_rel / ".verified").exists())
+
+            # Also verify resumed staging activation rejects an on-disk tamper before switching.
+            _make_exe(p["repo"] / "target" / "release" / "cross_venue", "#!/bin/sh\nexit 0\n")
+            retry_rel = "20261203-bbbbbbbbbbbb"
+            mode_file.write_text("restart_fail_42", encoding="utf-8")
+            first_try = self._install(p, env, retry_rel, sha="e")
+            self.assertNotEqual(first_try.returncode, 0)
+            # First-try rolled back to good_rel; simulate a staged release on current whose signer was tampered.
+            retry_dir = p["opt_root"] / "releases" / retry_rel
+            (retry_dir / "lib" / "lighter-signer-linux-amd64.so").write_bytes(b"TAMPERED")
+            (p["opt_root"] / "current").unlink()
+            (p["opt_root"] / "current").symlink_to(retry_dir)
+            mode_file.write_text("ok", encoding="utf-8")
+            resumed = self._install(p, env, retry_rel, sha="e")
+            self.assertNotEqual(resumed.returncode, 0)
+            self.assertIn("SHA256SUMS verification failed", resumed.stderr)
+            self.assertFalse((retry_dir / ".verified").exists())
+
+    def test_install_ldd_gate_fails_closed_on_missing_shared_library_before_switching_current(self) -> None:
+        with exec_safe_tempdir() as tmp:
+            p = self._prepare_fixture(Path(tmp))
+            mode_file = Path(tmp) / "mode.txt"
+            mode_file.write_text("ok", encoding="utf-8")
+            env = self._base_env(p, mode_file)
+            env["ALEPH_INSTALL_CHECK_LDD"] = "1"
+
+            # Fake healthy `ldd` that verifies LD_LIBRARY_PATH includes $release/lib.
+            ldd_log = Path(tmp) / "ldd.log"
+            _make_exe(
+                p["fake_bin"] / "ldd",
+                f"""#!{sys.executable}
+import os, pathlib, sys
+target = sys.argv[1]
+ld_path = os.environ.get("LD_LIBRARY_PATH", "")
+with open({str(ldd_log)!r}, "a", encoding="utf-8") as handle:
+    handle.write(f"{{target}}|{{ld_path}}\\n")
+if pathlib.Path({str(mode_file)!r}).read_text(encoding="utf-8").strip() == "ldd_missing":
+    print("\\tliblighter_missing.so => not found")
+    sys.exit(0)
+print("\\tlighter-signer-linux-amd64.so => /opt/aleph-tx/lib/lighter-signer-linux-amd64.so (0x00001000)")
+sys.exit(0)
+""",
+            )
+
+            good_rel = "20261202-aaaaaaaaaaaa"
+            ok_proc = self._install(p, env, good_rel)
+            self.assertEqual(ok_proc.returncode, 0, msg=ok_proc.stderr)
+            good_dir = p["opt_root"] / "releases" / good_rel
+            logged = ldd_log.read_text(encoding="utf-8")
+            self.assertIn(str(good_dir / "lib"), logged)
+
+            # Now simulate a missing shared library reported by ldd -> MUST fail before switching current.
+            mode_file.write_text("ldd_missing", encoding="utf-8")
+            bad_rel = "20261203-bbbbbbbbbbbb"
+            bad_proc = self._install(p, env, bad_rel, sha="d")
+            self.assertNotEqual(bad_proc.returncode, 0)
+            self.assertIn("Unresolved dynamic library dependency", bad_proc.stderr)
+            self.assertIn("not found", bad_proc.stderr)
+            self.assertEqual((p["opt_root"] / "current").resolve(), good_dir.resolve())
+            self.assertFalse((p["opt_root"] / "releases" / bad_rel / ".verified").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
