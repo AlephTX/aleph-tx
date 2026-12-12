@@ -36,6 +36,7 @@ use crate::runtime::runners::entropy_lighter::telemetry::{
     PostFillMarkoutTracker, emit_canary_heartbeat, markout_telemetry_path,
 };
 use crate::strategy::basis_core::BasisMarketContext;
+use crate::strategy::rwa_calendar::live_rwa_session_regime_at;
 use crate::strategy::sequential_basis::{
     SequentialAction, SequentialBasisEngine, SequentialBooksInput, SequentialLeg,
     SequentialLegTerminalInput,
@@ -413,6 +414,7 @@ pub async fn run_canary_live(
                     reference_oracle_px: None,
                 },
                 BasisMarketContext {
+                    session_regime_override: Some(live_rwa_session_regime_at(now_ms)),
                     hedge_rtt_ms: exec_ctx.gateway.take_last_hedge_rtt_ms(),
                     ..BasisMarketContext::default()
                 },

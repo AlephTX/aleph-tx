@@ -37,7 +37,8 @@ use crate::strategy::arcus_xyz_basis::{
     ArcusXyzBasisEngine, ArcusXyzBooksInput, BasisAction, BasisJournal, BasisJournalEvent,
     VenueOrderConstraints,
 };
-use crate::strategy::basis_core::{BasisMarketContext, session_regime_at};
+use crate::strategy::basis_core::BasisMarketContext;
+use crate::strategy::rwa_calendar::live_rwa_session_regime_at;
 use crate::telemetry_sink::{SessionInfo, TelemetrySink};
 use aleph_domain::{Clock, SystemClock, VenueId};
 use anyhow::{Result, bail};
@@ -451,7 +452,7 @@ async fn run_canary_live_post_lease(
                 daily_loss: &state.daily_loss,
                 cancel_lease_ok: lease_ok,
                 reference_oracle_px: None,
-                regime: session_regime_at(eval_now_ms),
+                regime: live_rwa_session_regime_at(eval_now_ms),
             },
             BasisMarketContext {
                 hedge_rtt_ms: gateway.take_last_hedge_rtt_ms(),

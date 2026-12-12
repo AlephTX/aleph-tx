@@ -4,10 +4,61 @@
 //! EST/EDT rules matching `basis_core::session_regime_at`, adding sorted `const` lookup tables
 //! for US holidays and early closes so mandatory 2h pre-close RWA flattens fire accurately.
 
+use crate::strategy::basis_core::{BasisMarketContext, FundingClockSample};
 use crate::strategy::kalman_basis::SessionRegime;
 use chrono::{
     DateTime, Datelike, Duration as ChronoDuration, NaiveDate, NaiveTime, Timelike, Weekday,
 };
+use serde::{Deserialize, Serialize};
+
+/// Explicit trading calendar semantics for resolving [`SessionRegime`].
+///
+/// Separates historical nominal US Eastern weekday hours from actual NYSE/Nasdaq
+/// holiday- and half-day-aware market hours so live RWA runners never quote tight
+/// `UsRth` bands during full-day US holidays (e.g. Juneteenth) or post-13:00 ET
+/// early-close afternoons while preserving exact reproducibility of legacy replays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionCalendarMode {
+    /// Nominal US Eastern weekday hours (`09:30–16:00 ET` Mon–Fri, DST-aware),
+    /// ignoring NYSE holidays and 13:00 ET half-days.
+    NominalUsEastern,
+    /// Actual NYSE/Nasdaq equity market open hours (holiday- and 13:00 ET half-day-aware).
+    #[default]
+    NyseActualHours,
+}
+
+/// Resolve [`SessionRegime`] at `now_ms` using the explicit [`SessionCalendarMode`] contract.
+#[inline]
+pub fn resolve_session_regime(now_ms: u64, mode: SessionCalendarMode) -> SessionRegime {
+    match mode {
+        SessionCalendarMode::NominalUsEastern => {
+            crate::strategy::basis_core::session_regime_at(now_ms)
+        }
+        SessionCalendarMode::NyseActualHours => rwa_session_regime_at(now_ms),
+    }
+}
+
+/// Default live RWA runner calendar resolver (`SessionCalendarMode::NyseActualHours`).
+#[inline]
+pub fn live_rwa_session_regime_at(now_ms: u64) -> SessionRegime {
+    resolve_session_regime(now_ms, SessionCalendarMode::NyseActualHours)
+}
+
+/// Build a live RWA [`BasisMarketContext`] bound to [`SessionCalendarMode::NyseActualHours`].
+#[inline]
+pub fn live_rwa_market_context(
+    now_ms: u64,
+    funding_clock: Option<FundingClockSample>,
+    hedge_rtt_ms: Option<f64>,
+) -> BasisMarketContext<'static> {
+    BasisMarketContext {
+        funding_clock,
+        hedge_rtt_ms,
+        session_regime_override: Some(live_rwa_session_regime_at(now_ms)),
+        ..BasisMarketContext::default()
+    }
+}
 
 /// Standard 2-hour mandatory RWA pre-close flatten lead window before multi-day closures.
 pub const DEFAULT_RWA_FLATTEN_LEAD_MS: u64 = 7_200_000;
@@ -419,5 +470,76 @@ mod tests {
         // Fall back 2026-11-01 (EST starts): Monday 2026-11-02 09:30 ET == 14:30 UTC.
         let open_est = et_ms(2026, 11, 2, 9, 30);
         assert_eq!(utc_ms_to_et_date_minute(open_est).unwrap().1, 9 * 60 + 30);
+    }
+
+    #[test]
+    fn calendar_mode_separates_nominal_et_from_actual_nyse_holidays_and_half_days() {
+        // Regular summer weekday 2026-07-15 10:30 ET -> both modes agree on UsRth.
+        let regular_rth = et_ms(2026, 7, 15, 10, 30);
+        assert_eq!(
+            resolve_session_regime(regular_rth, SessionCalendarMode::NominalUsEastern),
+            SessionRegime::UsRth
+        );
+        assert_eq!(
+            resolve_session_regime(regular_rth, SessionCalendarMode::NyseActualHours),
+            SessionRegime::UsRth
+        );
+
+        // Full-day NYSE holidays in 2026: NominalUsEastern returns UsRth; NyseActualHours returns OffHours.
+        for (y, m, d, hh, mm) in [
+            (2026, 6, 19, 12, 0),  // Juneteenth (Fri)
+            (2026, 7, 3, 10, 30),  // Independence Day observed (Fri)
+            (2026, 11, 26, 11, 0), // Thanksgiving (Thu)
+        ] {
+            let ts = et_ms(y, m, d, hh, mm);
+            assert_eq!(
+                resolve_session_regime(ts, SessionCalendarMode::NominalUsEastern),
+                SessionRegime::UsRth
+            );
+            assert_eq!(
+                resolve_session_regime(ts, SessionCalendarMode::NyseActualHours),
+                SessionRegime::OffHours
+            );
+            assert_eq!(live_rwa_session_regime_at(ts), SessionRegime::OffHours);
+        }
+
+        // Half-day early closes (13:00 ET): morning stays UsRth on both; afternoon diverges.
+        let half_day_am = et_ms(2026, 11, 27, 12, 30);
+        assert_eq!(
+            resolve_session_regime(half_day_am, SessionCalendarMode::NominalUsEastern),
+            SessionRegime::UsRth
+        );
+        assert_eq!(
+            resolve_session_regime(half_day_am, SessionCalendarMode::NyseActualHours),
+            SessionRegime::UsRth
+        );
+        for (y, m, d, hh, mm) in [
+            (2026, 11, 27, 13, 5), // Day after Thanksgiving
+            (2026, 12, 24, 13, 5), // Christmas Eve
+        ] {
+            let ts = et_ms(y, m, d, hh, mm);
+            assert_eq!(
+                resolve_session_regime(ts, SessionCalendarMode::NominalUsEastern),
+                SessionRegime::UsRth
+            );
+            assert_eq!(
+                resolve_session_regime(ts, SessionCalendarMode::NyseActualHours),
+                SessionRegime::PostMarket
+            );
+        }
+
+        // Static binary-search tables must remain strictly sorted and mutually disjoint.
+        assert!(US_EQUITY_HOLIDAYS.windows(2).all(|w| w[0] < w[1]));
+        assert!(
+            US_EQUITY_EARLY_CLOSES_1300_ET
+                .windows(2)
+                .all(|w| w[0] < w[1])
+        );
+        for d in US_EQUITY_EARLY_CLOSES_1300_ET {
+            assert!(
+                US_EQUITY_HOLIDAYS.binary_search(d).is_err(),
+                "date {d:?} cannot be both a full-day holiday and an early close"
+            );
+        }
     }
 }

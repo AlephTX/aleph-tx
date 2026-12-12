@@ -15,6 +15,7 @@ use crate::runtime::app_harness::PreflightReport;
 use crate::runtime::runners::common_preflight::ensure_lighter_fee_tier_account;
 use crate::strategy::basis_core::session_regime_at;
 use crate::strategy::kalman_basis::SessionRegime;
+use crate::strategy::rwa_calendar::{SessionCalendarMode, resolve_session_regime};
 use crate::strategy::sequential_basis::{
     EntropyLighterConfig, SequentialLegConstraints, validate_entropy_market_preflight,
     verified_venue_capabilities,
@@ -44,7 +45,7 @@ fn utc_epoch_ms(year: i32, month: u32, day: u32, hour: u32, min: u32) -> Option<
 }
 
 pub(crate) fn verify_timezone_rth_boundaries() -> bool {
-    let cases = [
+    let nominal_cases = [
         (2026, 1, 15, 14, 29, SessionRegime::PreMarket),
         (2026, 1, 15, 14, 30, SessionRegime::UsRth),
         (2026, 1, 15, 20, 59, SessionRegime::UsRth),
@@ -55,9 +56,26 @@ pub(crate) fn verify_timezone_rth_boundaries() -> bool {
         (2026, 7, 15, 20, 0, SessionRegime::PostMarket),
         (2026, 7, 18, 15, 0, SessionRegime::OffHours),
     ];
-    cases.into_iter().all(|(y, m, d, hh, mm, expected)| {
-        utc_epoch_ms(y, m, d, hh, mm).is_some_and(|ts| session_regime_at(ts) == expected)
-    })
+    let nominal_ok = nominal_cases
+        .into_iter()
+        .all(|(y, m, d, hh, mm, expected)| {
+            utc_epoch_ms(y, m, d, hh, mm).is_some_and(|ts| {
+                session_regime_at(ts) == expected
+                    && resolve_session_regime(ts, SessionCalendarMode::NominalUsEastern) == expected
+            })
+        });
+    // Live RWA NyseActualHours: Juneteenth 2026-06-19 12:00 ET (16:00 UTC) -> OffHours;
+    // Christmas Eve half-day 2026-12-24 13:05 ET (18:05 UTC) -> PostMarket.
+    let nyse_cases = [
+        (2026, 6, 19, 16, 0, SessionRegime::OffHours),
+        (2026, 12, 24, 18, 5, SessionRegime::PostMarket),
+    ];
+    let nyse_ok = nyse_cases.into_iter().all(|(y, m, d, hh, mm, expected)| {
+        utc_epoch_ms(y, m, d, hh, mm).is_some_and(|ts| {
+            resolve_session_regime(ts, SessionCalendarMode::NyseActualHours) == expected
+        })
+    });
+    nominal_ok && nyse_ok
 }
 
 pub fn evaluate_quiet_defects_preflight(cfg: &EntropyLighterConfig) -> QuietDefectsPreflight {

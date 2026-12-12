@@ -28,7 +28,7 @@ use crate::runtime::app_harness::{
 use crate::runtime::live_dispatch::default_live_exposure_ledger;
 use crate::runtime::live_gateway::{DirectLegGatewayBackend, LiveVenueGateway};
 use crate::runtime::panic_guard::{LivePanicHookGuard, catch_unwind_result};
-use crate::strategy::basis_core::BasisMarketContext;
+use crate::strategy::rwa_calendar::live_rwa_market_context;
 use crate::strategy::sequential_basis::{
     SequentialAction, SequentialBasisEngine, SequentialBooksInput, SequentialLeg,
     SequentialLegTerminalInput,
@@ -387,11 +387,11 @@ pub async fn run_canary_live(
                     daily_loss: &daily_loss,
                     reference_oracle_px: Some(cached_hl_market.oracle_price),
                 },
-                BasisMarketContext {
-                    funding_clock: live_funding_clock,
-                    hedge_rtt_ms: exec_ctx.gateway.take_last_hedge_rtt_ms(),
-                    ..BasisMarketContext::default()
-                },
+                live_rwa_market_context(
+                    eval_now_ms,
+                    live_funding_clock,
+                    exec_ctx.gateway.take_last_hedge_rtt_ms(),
+                ),
             );
 
             match action {
