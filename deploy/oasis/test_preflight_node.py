@@ -1298,6 +1298,36 @@ ExecStart=/opt/aleph-tx/current/bin/entropy_lighter_basis --canary \\
             self.assertFalse(rep_mixed["passed"])
             self.assertIn("unresolved_stp_env", {v["code"] for v in rep_mixed["violations"]})
 
+    def test_single_arm_lighter_queue_mm_stp_and_feeder_alignment(self) -> None:
+        feeder_cfg = {
+            "symbols": {"META": 1009},
+            "lighter_robinhood": {"feeder_enabled": True, "feeder_public_symbols": {"META": "13"}},
+            "arcus": {"feeder_enabled": True, "feeder_symbols": {"META": "META-USD"}},
+        }
+        cfg = {
+            "lighter_domain": "robinhood",
+            "dry_run": False,
+            "live_enabled": True,
+            "arm": {
+                "symbol": "META",
+                "symbol_id": 1009,
+                "market_id": 13,
+                "target_exchange_id": 8,
+                "ref_exchange_ids": [7],
+            },
+        }
+        self.assertEqual(
+            preflight_node._extract_stp_legs(cfg, feeder_cfg),
+            [("lighter:robinhood", "market:13")],
+        )
+        self.assertEqual(
+            preflight_node.check_feeder_alignment(Path("lqm.toml"), cfg, feeder_cfg),
+            [],
+        )
+        bad_cfg = {**cfg, "arm": {**cfg["arm"], "symbol_id": 9999}}
+        codes = {v["code"] for v in preflight_node.check_feeder_alignment(Path("lqm.toml"), bad_cfg, feeder_cfg)}
+        self.assertIn("symbol_id_mismatch", codes)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -129,6 +129,7 @@ check-example-profiles:
 	"$(BIN_DIR)/entropy_lighter_basis" --check config.entropy_lighter_basis.example.toml
 	"$(BIN_DIR)/entropy_lighter_basis" --check config.trade_xyz_lighter_basis.example.toml
 	"$(BIN_DIR)/arcus_rh_turnover" --check examples/arcus_rh_turnover_canary.toml
+	"$(BIN_DIR)/lighter_queue_mm" --check examples/lighter_queue_mm_meta_canary.toml
 
 # Core Build
 build: build-rust build-feeder
@@ -148,7 +149,7 @@ build-release-portable: build-feeder
 	@echo "$(BLUE)🔨 Building portable AlephTX release binaries...$(NC)"
 	ALEPH_PORTABLE_RELEASE=1 cargo build --locked --release
 	@if command -v readelf >/dev/null 2>&1; then \
-		for bin in arcus_xyz_basis entropy_lighter_basis arcus_lighter_basis arcus_rh_turnover cross_venue lighter_inventory_mm; do \
+		for bin in arcus_xyz_basis entropy_lighter_basis arcus_lighter_basis arcus_rh_turnover cross_venue lighter_inventory_mm lighter_queue_mm; do \
 			dyn_info="$$(readelf -d "$(BIN_DIR)/$$bin" 2>/dev/null || true)"; \
 			if echo "$$dyn_info" | grep -qE '/Users/|/home/|/tmp/|/__w/'; then \
 				echo "Non-portable DT_RPATH/DT_RUNPATH detected in $(BIN_DIR)/$$bin" >&2; \

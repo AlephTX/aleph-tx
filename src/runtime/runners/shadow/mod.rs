@@ -1,7 +1,7 @@
 //! Read-only shadow and JSONL replay runner for Track 01 (`01_quant_profit`),
 //! Track 02 (`02_hedge_arbitrage`), and Track 03 (`03_incentive_turnover`).
 
-mod depth;
+pub(crate) mod depth;
 #[cfg(test)]
 mod ledger_tests;
 mod replay;

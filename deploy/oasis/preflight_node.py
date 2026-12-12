@@ -56,11 +56,14 @@ WRITABLE_FILE_KEYS = (
     ("journal_path",),
     ("daily_loss_state_path",),
     ("is_telemetry_path",),
+    ("telemetry_path",),
     ("portfolio_cap", "ledger_path"),
 )
 
 WRITABLE_DIR_KEYS = (
     ("rh_shared_quota_dir",),
+    ("shared_quota_dir",),
+    ("nonce_high_water_dir",),
     ("lighter_budget", "shared_quota_dir"),
 )
 
@@ -535,6 +538,16 @@ def check_feeder_alignment(
             })
         else:
             violations.extend(_check_multi_arm_feeder_alignment(toml_path, raw_arms, feeder_cfg))
+    if "arm" in cfg:
+        raw_arm = cfg["arm"]
+        if not isinstance(raw_arm, dict) or not raw_arm:
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "malformed_arm_entry",
+                "file": toml_path.name,
+            })
+        else:
+            violations.extend(_check_multi_arm_feeder_alignment(toml_path, [raw_arm], feeder_cfg))
 
     return violations
 
@@ -995,45 +1008,50 @@ def _extract_stp_legs(
             venue_dom = _infer_lighter_domain(cfg, exchange_id=cfg.get("exchange_id"), default_domain="core")
             legs.append((venue_dom, f"market:{_canonical_int_token(str(top_mkt))}"))
 
+    arm_entries: list[Any] = []
     raw_arms = cfg.get("arms")
     if isinstance(raw_arms, list):
-        for arm in raw_arms:
-            if not isinstance(arm, dict):
-                continue
-            if arm.get("enabled") is False or arm.get("dry_run") is True or arm.get("live_enabled") is False:
-                continue
-            exch_id = arm.get("target_exchange_id")
-            if not isinstance(exch_id, int) or isinstance(exch_id, bool) or exch_id not in EXCH_ID_TO_FEEDER_SECTION:
-                continue
-            sec_name = EXCH_ID_TO_FEEDER_SECTION[exch_id]
-            raw_sym = arm.get("symbol")
-            sym_key = raw_sym.strip() if isinstance(raw_sym, str) else ""
-            if sec_name == "lighter":
-                venue_dom = "lighter:core"
-            elif sec_name == "lighter_robinhood":
-                venue_dom = "lighter:robinhood"
-            else:
-                venue_dom = sec_name
-            merged_syms = _merged_feeder_symbols(feeder_cfg, sec_name)
-            market_key: str | None = None
-            if sec_name in ("lighter", "lighter_robinhood"):
-                arm_mkt = arm.get("market_id")
-                if arm_mkt is not None and not isinstance(arm_mkt, bool):
-                    market_key = f"market:{_canonical_int_token(str(arm_mkt))}"
-                elif sym_key:
-                    mapped = str(merged_syms.get(sym_key, "")).strip()
-                    if mapped:
-                        market_key = f"market:{_canonical_int_token(mapped)}"
+        arm_entries.extend(raw_arms)
+    raw_single_arm = cfg.get("arm")
+    if isinstance(raw_single_arm, dict):
+        arm_entries.append(raw_single_arm)
+    for arm in arm_entries:
+        if not isinstance(arm, dict):
+            continue
+        if arm.get("enabled") is False or arm.get("dry_run") is True or arm.get("live_enabled") is False:
+            continue
+        exch_id = arm.get("target_exchange_id")
+        if not isinstance(exch_id, int) or isinstance(exch_id, bool) or exch_id not in EXCH_ID_TO_FEEDER_SECTION:
+            continue
+        sec_name = EXCH_ID_TO_FEEDER_SECTION[exch_id]
+        raw_sym = arm.get("symbol")
+        sym_key = raw_sym.strip() if isinstance(raw_sym, str) else ""
+        if sec_name == "lighter":
+            venue_dom = "lighter:core"
+        elif sec_name == "lighter_robinhood":
+            venue_dom = "lighter:robinhood"
+        else:
+            venue_dom = sec_name
+        merged_syms = _merged_feeder_symbols(feeder_cfg, sec_name)
+        market_key: str | None = None
+        if sec_name in ("lighter", "lighter_robinhood"):
+            arm_mkt = arm.get("market_id")
+            if arm_mkt is not None and not isinstance(arm_mkt, bool):
+                market_key = f"market:{_canonical_int_token(str(arm_mkt))}"
             elif sym_key:
-                mapped_val = merged_syms.get(sym_key)
-                if mapped_val is None:
-                    mapped_val = merged_syms.get(sym_key.upper())
-                raw_market = str(mapped_val).strip() if mapped_val is not None and str(mapped_val).strip() else sym_key
-                market_key = _canonicalize_market_key(venue_dom, raw_market, feeder_cfg)
-            if market_key is None and sym_key:
-                market_key = sym_key.upper()
-            if market_key:
-                legs.append((venue_dom, market_key))
+                mapped = str(merged_syms.get(sym_key, "")).strip()
+                if mapped:
+                    market_key = f"market:{_canonical_int_token(mapped)}"
+        elif sym_key:
+            mapped_val = merged_syms.get(sym_key)
+            if mapped_val is None:
+                mapped_val = merged_syms.get(sym_key.upper())
+            raw_market = str(mapped_val).strip() if mapped_val is not None and str(mapped_val).strip() else sym_key
+            market_key = _canonicalize_market_key(venue_dom, raw_market, feeder_cfg)
+        if market_key is None and sym_key:
+            market_key = sym_key.upper()
+        if market_key:
+            legs.append((venue_dom, market_key))
 
     return list(dict.fromkeys(legs))
 

@@ -5,4 +5,5 @@ pub mod arcus_rh;
 pub mod arcus_xyz;
 pub mod common_preflight;
 pub mod entropy_lighter;
+pub mod lighter_queue;
 pub mod shadow;

@@ -1,0 +1,142 @@
+# Track 03 Live Canary Profile: Lighter Robinhood Chain (466324) META Queue-Priority MM
+#
+# Fail-closed defaults (`dry_run = true`, `live_enabled = false`).
+# Empirical 270h non-holdout basis (150h C1+C2 + 120h fresh Dec 6-12 W47-W61, zero holdouts):
+#   - META ($30 clip / $60 max pos, pure SHM BBO+L2, SF100_5S + ANCHOR_SB330_MK040):
+#     Q100: +$5.31 base / +$2.01 at +0.25bp stress (BE +0.40bp, 23/27 positive windows, MaxDD $0.41)
+#     Q050: +$5.30 base / +$2.06 at +0.25bp stress (BE +0.41bp, 24/27 positive windows, MaxDD $0.41)
+#   - Worst-case Initial Margin at 50% default IMF = $30.00 (fits cleanly in $50 USDG account).
+
+network = "mainnet"
+lighter_domain = "robinhood"
+dry_run = true
+live_enabled = false
+shm_path = "/run/aleph-tx-market/aleph-matrix"
+use_shm_depth = true
+poll_interval_ms = 2
+allocated_capital_usd = 50.0
+daily_loss_limit_pct = 0.06
+max_total_im_fraction = 0.85
+max_venue_clock_skew_ms = 1500
+rest_reconcile_interval_ms = 5000
+quote_expiry_secs = 600
+use_lighter_ws = true
+max_tx_per_min = 36
+max_price_band_bps = 100.0
+journal_path = "state/lighter_queue_mm_meta_journal.ndjson"
+daily_loss_state_path = "state/lighter_queue_mm_meta_daily_loss.json"
+nonce_high_water_dir = "state/lighter_queue_mm_nonces"
+telemetry_path = "state/lighter_queue_mm_meta_telemetry.jsonl"
+
+[defense]
+caution_feed_staleness_ms = 1500
+reduce_only_feed_staleness_ms = 3000
+halt_feed_staleness_ms = 8000
+caution_feed_gap_ms = 500
+reduce_only_feed_gap_ms = 1500
+halt_feed_gap_ms = 5000
+caution_vol_shock_ratio = 2.0
+reduce_only_vol_shock_ratio = 3.5
+halt_vol_shock_ratio = 6.0
+side_defense_adverse_markout_bps = 0.8
+reduce_only_adverse_markout_bps = 1.8
+caution_oracle_divergence_bps = 10.0
+reduce_only_oracle_divergence_bps = 25.0
+halt_oracle_divergence_bps = 60.0
+caution_daily_loss_utilization = 0.50
+reduce_only_daily_loss_utilization = 0.75
+halt_daily_loss_utilization = 1.00
+min_dwell_ms = 5000
+recovery_hysteresis_ratio = 0.80
+caution_size_scale = 0.50
+
+[arm]
+symbol = "META"
+symbol_id = 1009
+market_id = 13
+target_exchange_id = 8
+ref_exchange_ids = [2, 7, 10]
+price_decimals = 2
+size_decimals = 4
+min_base_amount = 0.02
+min_quote_amount = 10.0
+ioc_slippage_bps = 15.0
+
+[arm.lead_cancel_shield]
+adverse_move_bps = 0.90
+min_ref_mid = 1.0
+require_exceed_target_half_spread = true
+half_spread_mult = 0.85
+require_sweep_surge = false
+anchor_window_ms = 250
+require_lead_book_collapse = true
+lead_l1_collapse_ratio = 0.40
+
+[arm.strategy]
+tick_size = 0.01
+lot_size = 0.0001
+min_notional_usd = 10.0
+maker_fee_bps = 0.0
+quote_notional_usd = 30.0
+max_position_notional_usd = 60.0
+ladder_levels = 1
+min_penny_spread_ticks = 4
+min_entry_edge_bps = 0.30
+lead_cancel_threshold_bps = 1.10
+lead_cancel_spread_mult = 1.8
+require_validated_lead_ref = true
+lead_validation_horizon_ms = 1500
+lead_validation_min_move_bps = 0.40
+lead_validation_min_samples = 5
+lead_validation_min_score_bps = 0.02
+max_ref_spread_to_target_ratio = 3.0
+basis_ewma_tau_ms = 120000.0
+inventory_skew_bps_per_full_limit = 2.0
+max_queue_keep_ticks = 3
+sweep_print_pull_ratio = 0.75
+sweep_min_notional_usd = 1000000000.0
+sweep_cooldown_ms = 1200
+alo_reject_cooldown_ms = 600
+alo_reject_stepback_streak = 2
+markout_shield_horizon_ms = 5000
+markout_shield_adverse_threshold_bps = 0.40
+markout_shield_cooldown_ms = 5000
+markout_shield_size_scale = 0.5
+submit_rtt_ms = 230.0
+alo_flight_guard_sigma_bps = 0.35
+alo_flight_guard_obi_threshold = 0.55
+as_inventory_skew_gamma = 2.0
+vol_spread_mult = 0.5
+directional_markout_skew_mult = 1.0
+quiet_regime_min_spread_to_vol = 0.80
+quiet_regime_max_entry_vol_bps = 1.2
+microprice_alpha_weight = 0.25
+tfi_ewma_tau_ms = 2000.0
+tfi_skew_bps = 0.0
+tfi_veto_threshold = 0.75
+self_fill_stepback_bps = 1.0
+self_fill_decay_ms = 5000
+reduce_only_penny_ticks = 0
+speed_bump_cancel_ms = 330.0
+latency_vol_spread_mult = 1.25
+cross_venue_fair_weight = 0.75
+cross_venue_fair_cap_bps = 4.0
+toxicity_pause_ewma_bps = 0.60
+toxicity_pause_ms = 60000
+toxicity_min_fills = 4
+max_book_age_ms = 5000
+max_session_loss_usd = 2.50
+max_inventory_hold_ms = 600000
+require_fresh_reference = false
+obi_ewma_tau_ms = 100.0
+obi_entry_veto_threshold = 0.45
+
+[arm.strategy.hedge_mode]
+mode = "passive_inventory_cycle"
+
+[arm.strategy.passive_timeout_unwind]
+enabled = true
+skew_bps = 4.0
+escalate_after_ms = 1800000
+max_adverse_excursion_bps = 40.0
+penny_ticks = 2

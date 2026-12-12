@@ -11,7 +11,7 @@ pub const DEFAULT_MAX_L2_L1_SKEW_MS: u64 = 250;
 const PX_EPS: f64 = 1e-12;
 
 /// Open the companion depth shared-memory segment if present; returns `None` gracefully otherwise.
-pub(super) fn open_optional_depth_reader(
+pub(crate) fn open_optional_depth_reader(
     bbo_shm_path: &str,
     num_symbols: usize,
 ) -> Option<ShmDepthReader> {
@@ -115,7 +115,7 @@ pub(super) fn align_depth_snapshot(
 }
 
 /// Read an exchange/symbol depth slot from [`ShmDepthReader`] and validate L1/L2 alignment.
-pub(super) fn decode_aligned_l2_snapshot(
+pub(crate) fn decode_aligned_l2_snapshot(
     reader: &ShmDepthReader,
     symbol_id: u16,
     exchange_id: u8,
