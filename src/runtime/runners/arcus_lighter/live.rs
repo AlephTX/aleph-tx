@@ -23,7 +23,7 @@ use crate::runtime::runners::entropy_lighter::hl_fill_telemetry::{
 };
 use crate::runtime::runners::entropy_lighter::latency_summary::emit_latency_histogram_summary;
 use crate::runtime::runners::entropy_lighter::live_exec::{
-    estimate_leg_fee_usd, flat_tol_for_step,
+    estimate_leg_fee_usd, flat_tol_for_step, leg_book_ref_px,
 };
 use crate::runtime::runners::entropy_lighter::owned_positions::OwnedPositions;
 use crate::runtime::runners::entropy_lighter::portfolio_slot::{
@@ -443,6 +443,7 @@ pub async fn run_canary_live(
                         is_buy,
                         qty,
                         limit_price,
+                        ref_px: leg_book_ref_px(leg, is_buy, &e_book, &l_book),
                         reduce_only,
                         intent_kind: if reduce_only {
                             ExecutionIntentKind::ReduceOnlyExit
@@ -536,6 +537,7 @@ pub async fn run_canary_live(
                             is_buy,
                             qty,
                             limit_price,
+                            ref_px: leg_book_ref_px(leg, is_buy, &e_book, &l_book),
                             reduce_only,
                             intent_kind,
                             time_in_force,
@@ -602,6 +604,7 @@ pub async fn run_canary_live(
                                 is_buy: b2,
                                 qty: q2,
                                 limit_price: px2,
+                                ref_px: leg_book_ref_px(l2, b2, &cur_books.0, &cur_books.1),
                                 reduce_only: ro2,
                                 intent_kind: if ro2 {
                                     ExecutionIntentKind::ReduceOnlyExit

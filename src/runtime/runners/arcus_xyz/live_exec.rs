@@ -17,8 +17,9 @@ use crate::exchanges::hyperliquid::{OrderAction, OrderWire, PerpOrder, TimeInFor
 use crate::order_budget::LinkedLimitWeightPair;
 use crate::runtime::app_harness::{ShutdownLatch, clock_to_monotonic_instant};
 use crate::runtime::live_dispatch::{
-    RelativeMonotonicClock, TypestateDraftParams, build_and_reserve_intent, decimal_to_price_ticks,
-    decimal_to_size_lots, sanitize_slippage_bps,
+    RelativeMonotonicClock, TypestateDraftParams, build_and_reserve_intent,
+    conservative_projected_exposure_usd, decimal_to_price_ticks, decimal_to_size_lots,
+    sanitize_slippage_bps,
 };
 use crate::strategy::arcus_xyz_basis::{
     ArcusLegIntent, BasisAction, BasisExecutionMode, BasisJournalEvent, HL_MIN_ORDER_NOTIONAL_USD,
@@ -419,6 +420,16 @@ pub(crate) async fn execute_emergency_reduce_arcus(
         sent_at_us: sent_at_ms.saturating_mul(1_000),
         prev_inv_arc: state.engine.inv_arc(),
     };
+    let arc_touch = if spec.is_buy {
+        v.arc.ask_px
+    } else {
+        v.arc.bid_px
+    };
+    let max_inv = state
+        .engine
+        .inv_arc()
+        .abs()
+        .max(state.engine.inv_xyz().abs());
     let journaled = reserve_and_journal_xyz_intent(
         ctx,
         state,
@@ -437,7 +448,9 @@ pub(crate) async fn execute_emergency_reduce_arcus(
             } else {
                 ExecutionIntentKind::EmergencyHedge
             },
-            projected_exposure_usd: (spec.qty * arc_px).to_f64().unwrap_or(0.0),
+            projected_exposure_usd: conservative_projected_exposure_usd(
+                max_inv, spec.qty, arc_px, arc_touch,
+            ),
             open_event: BasisJournalEvent::IntentOpen {
                 intent_id: intent_id.clone(),
                 kind: "residual_arcus_reduce".into(),
@@ -603,7 +616,16 @@ pub(crate) async fn execute_hedge_residual_xyz(
             } else {
                 ExecutionIntentKind::EmergencyHedge
             },
-            projected_exposure_usd: (q * order.limit_price).to_f64().unwrap_or(0.0),
+            projected_exposure_usd: conservative_projected_exposure_usd(
+                state
+                    .engine
+                    .inv_arc()
+                    .abs()
+                    .max(state.engine.inv_xyz().abs()),
+                q,
+                order.limit_price,
+                touch,
+            ),
             open_event: BasisJournalEvent::IntentOpen {
                 intent_id: intent_id.clone(),
                 kind: "residual_hedge".into(),

@@ -16,10 +16,11 @@ use crate::order_budget::{
     ARCUS_IP_WEIGHT_POSITIONS, IpReadBucketGuard, LighterStandardBudget, OrderIntentClass,
     arcus_open_orders_post_flight_weight,
 };
+use crate::runtime::live_dispatch::conservative_projected_exposure_f64;
 use crate::runtime::live_gateway::LiveVenueGateway;
 use crate::strategy::arcus_rh_turnover::{
     ArcusMakerOms, ArcusRhTurnoverConfig, ArcusRhTurnoverEngine, HedgeDispatch, OrderSide,
-    journal_ns_from_ms,
+    VenueBook, journal_ns_from_ms,
 };
 use aleph_domain::{Clock, LatencyTrace};
 use anyhow::{Context, Result, bail, ensure};
@@ -63,9 +64,29 @@ pub(crate) struct PretradeRiskParams {
     pub(crate) ws_recovery_active: bool,
 }
 
+#[must_use]
+pub(crate) fn conservative_books_ref_px(arc_book: &VenueBook, rh_book: &VenueBook) -> f64 {
+    match (arc_book.is_valid(), rh_book.is_valid()) {
+        (true, true) => arc_book.mid().max(rh_book.mid()),
+        (true, false) => arc_book.mid(),
+        (false, true) => rh_book.mid(),
+        (false, false) => f64::INFINITY,
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn pretrade_risk_input(
     engine: &ArcusRhTurnoverEngine,
     params: &PretradeRiskParams,
+    pipeline: &mut PreTradeRiskPipeline,
+) -> RiskCheckInput {
+    pretrade_risk_input_with_ref_px(engine, params, params.price, pipeline)
+}
+
+pub(crate) fn pretrade_risk_input_with_ref_px(
+    engine: &ArcusRhTurnoverEngine,
+    params: &PretradeRiskParams,
+    ref_px: f64,
     pipeline: &mut PreTradeRiskPipeline,
 ) -> RiskCheckInput {
     if params.ws_recovery_active {
@@ -85,7 +106,11 @@ pub(crate) fn pretrade_risk_input(
             ExecutionIntentKind::RiskIncreasingEntry
         },
         monotonic_ns: MonotonicNs(params.since_start_ns),
-        projected_exposure_usd: worst_base * params.price,
+        projected_exposure_usd: conservative_projected_exposure_f64(
+            worst_base,
+            params.price,
+            ref_px,
+        ),
         daily_loss_breached: params.daily_loss_breached,
         dms_valid: params.dms_valid,
         rate_budget_allowed: params.rate_budget_allowed,
@@ -671,4 +696,81 @@ pub(crate) async fn await_arcus_open_orders_cleared<C: Clock>(
         }
     }
     Ok(last)
+}
+
+#[cfg(test)]
+mod p02_ref_price_tests {
+    use super::*;
+    use crate::execution::{RiskBlockReason, RiskVerdict};
+
+    fn book(bid_px: f64, ask_px: f64) -> VenueBook {
+        VenueBook {
+            bid_px,
+            ask_px,
+            bid_sz: 5.0,
+            ask_sz: 5.0,
+            source_ms: 1_000,
+            receipt_ms: 1_000,
+        }
+    }
+
+    fn params(is_reducing: bool, side: OrderSide, price: f64, ns: u64) -> PretradeRiskParams {
+        PretradeRiskParams {
+            is_reducing,
+            side,
+            price,
+            since_start_ns: ns,
+            daily_loss_breached: is_reducing,
+            dms_valid: !is_reducing,
+            rate_budget_allowed: !is_reducing,
+            ws_recovery_active: is_reducing,
+        }
+    }
+
+    #[test]
+    fn arcus_rh_fat_finger_low_price_uses_ref_px_and_reduce_only_stays_exempt() {
+        let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
+        engine.reconcile_positions(1_000, 2.0, -2.0).unwrap();
+        let mut pipe = PreTradeRiskPipeline::new(150.0).unwrap();
+
+        let ref_px = conservative_books_ref_px(&book(99.5, 100.5), &book(100.0, 102.0));
+        assert!((ref_px - 101.0).abs() < 1e-9);
+
+        // Fat-finger $1 limit price with 2.0 base pos values at ref_px=$101 => $202 > $150 cap.
+        let entry = pretrade_risk_input_with_ref_px(
+            &engine,
+            &params(false, OrderSide::Buy, 1.0, 1_000),
+            ref_px,
+            &mut pipe,
+        );
+        assert!(entry.projected_exposure_usd >= 200.0);
+        assert_eq!(
+            pipe.evaluate(&entry),
+            RiskVerdict::Blocked(RiskBlockReason::ExposureCapExceeded)
+        );
+
+        // Invalid books fail closed to +inf and block entries.
+        let bad_ref = conservative_books_ref_px(&book(0.0, 0.0), &book(0.0, 0.0));
+        assert!(bad_ref.is_infinite());
+        let bad = pretrade_risk_input_with_ref_px(
+            &engine,
+            &params(false, OrderSide::Buy, 10.0, 2_000),
+            bad_ref,
+            &mut pipe,
+        );
+        assert!(bad.projected_exposure_usd.is_infinite());
+        assert_eq!(
+            pipe.evaluate(&bad),
+            RiskVerdict::Blocked(RiskBlockReason::ExposureCapExceeded)
+        );
+
+        // ReduceOnlyExit stays exempt even when ref_px exposure exceeds cap or is +inf.
+        let exit = pretrade_risk_input_with_ref_px(
+            &engine,
+            &params(true, OrderSide::Sell, 1.0, 3_000),
+            bad_ref,
+            &mut pipe,
+        );
+        assert_eq!(pipe.evaluate(&exit), RiskVerdict::Allowed);
+    }
 }

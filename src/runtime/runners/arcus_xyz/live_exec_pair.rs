@@ -16,6 +16,7 @@ use super::venues::{BudgetVenue, Valuation};
 use crate::exchanges::arcus::{LimitOrder, Side as ArcusSide, TimeInForce as ArcusTif};
 use crate::exchanges::hyperliquid::{OrderAction, OrderWire, PerpOrder, TimeInForce as HlTif};
 use crate::order_budget::LinkedLimitWeightPair;
+use crate::runtime::live_dispatch::conservative_projected_exposure_usd;
 use crate::strategy::arcus_xyz_basis::{
     ArcusBookSnapshot, ArcusLegIntent, ArcusSubmitOutcome, BasisJournalEvent, HlLegIntent,
     HlSubmitOutcome, ImplementationShortfallInput, ImplementationShortfallRecord,
@@ -29,7 +30,6 @@ use aleph_domain::{Clock, VenueId, VenueMarketId};
 use aleph_exec::ExecutionIntentKind;
 use anyhow::{Result, ensure};
 use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
 
 pub(crate) struct PairOrderMeta {
@@ -97,26 +97,22 @@ pub(crate) async fn execute_concurrent_pair(
             ),
         "normalized pair exceeds order or position cap"
     );
+    let max_inv = state
+        .engine
+        .inv_arc()
+        .abs()
+        .max(state.engine.inv_xyz().abs());
+    let projected_exposure_usd = conservative_projected_exposure_usd(
+        max_inv,
+        m.q,
+        m.arc_px.max(hl_order.limit_price),
+        m.arc_touch.max(m.hl_touch),
+    );
     if !m.reduce_only {
-        let ref_px = m
-            .arc_px
-            .max(m.arc_touch)
-            .max(hl_order.limit_price.max(m.hl_touch))
-            .to_f64()
-            .unwrap_or(0.0);
-        let projected_open_usd = (state
-            .engine
-            .inv_arc()
-            .abs()
-            .max(state.engine.inv_xyz().abs())
-            + m.q)
-            .to_f64()
-            .unwrap_or(f64::INFINITY)
-            * ref_px;
         ensure!(
             state.dynamic_max_notional_usd > 0.0
-                && projected_open_usd <= state.dynamic_max_notional_usd + 1e-6,
-            "normalized entry exceeds dynamic equity cap ({projected_open_usd:.2} > {:.2})",
+                && projected_exposure_usd <= state.dynamic_max_notional_usd + 1e-6,
+            "normalized entry exceeds dynamic equity cap ({projected_exposure_usd:.2} > {:.2})",
             state.dynamic_max_notional_usd
         );
     }
@@ -165,16 +161,7 @@ pub(crate) async fn execute_concurrent_pair(
             } else {
                 ExecutionIntentKind::RiskIncreasingEntry
             },
-            projected_exposure_usd: ((state
-                .engine
-                .inv_arc()
-                .abs()
-                .max(state.engine.inv_xyz().abs())
-                + m.q)
-                .to_f64()
-                .unwrap_or(0.0)
-                * m.arc_px.max(m.arc_touch).to_f64().unwrap_or(0.0))
-            .min(state.dynamic_max_notional_usd.max(0.0)),
+            projected_exposure_usd,
             open_event: BasisJournalEvent::IntentOpen {
                 intent_id: m.intent_id.clone(),
                 kind: m.kind.into(),

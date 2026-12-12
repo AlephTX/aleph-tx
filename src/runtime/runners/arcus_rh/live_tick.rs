@@ -5,7 +5,8 @@ use super::fills::{
 use super::live::LiveCanaryRuntime;
 use super::live_ops::{
     CanaryLoopOptions, HedgeOrderSpec, HedgeVerifyCtx, HedgeVerifyState, LeaseRecoveryCtx,
-    PretradeRiskParams, pretrade_risk_input, recover_cancel_lease, verify_rh_hedge_fill,
+    PretradeRiskParams, pretrade_risk_input_with_ref_px, recover_cancel_lease,
+    verify_rh_hedge_fill,
 };
 use super::reconcile::{handle_private_ws_event, reconcile_pending_maker_orders};
 use super::venues::CanaryVenueApi;
@@ -402,12 +403,24 @@ pub(crate) async fn refresh_valuation_and_daily_loss<C: Clock + 'static>(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
     rt: &mut LiveCanaryRuntime<C>,
     tctx: &mut TickContext<'_, C>,
     step: BookStepActions,
     now_ms: u64,
     daily_loss_breached: bool,
+) -> Result<()> {
+    dispatch_step_actions_with_ref_px(rt, tctx, step, now_ms, daily_loss_breached, 0.0).await
+}
+
+pub(crate) async fn dispatch_step_actions_with_ref_px<C: Clock + 'static>(
+    rt: &mut LiveCanaryRuntime<C>,
+    tctx: &mut TickContext<'_, C>,
+    step: BookStepActions,
+    now_ms: u64,
+    daily_loss_breached: bool,
+    ref_px: f64,
 ) -> Result<()> {
     if let Some(dispatch) = step.hedge_dispatch {
         let intent_id = format!("rh-{:04x}-{:012x}", tctx.session_epoch, dispatch.hedge_id);
@@ -551,7 +564,7 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                     .now_monotonic_ns()
                     .0
                     .saturating_sub(tctx.started_mono_ns);
-                let pretrade_input = pretrade_risk_input(
+                let pretrade_input = pretrade_risk_input_with_ref_px(
                     &rt.engine,
                     &PretradeRiskParams {
                         is_reducing,
@@ -563,6 +576,7 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
                         rate_budget_allowed: arc_order_ok && rh_entry_ok,
                         ws_recovery_active: ws_blocks_entry,
                     },
+                    ref_px,
                     &mut rt.pretrade,
                 );
                 let pretrade_ok = rt.pretrade.evaluate(&pretrade_input).is_allowed();

@@ -353,6 +353,7 @@ async fn entropy_and_lighter_wire_requests_match_journal_intents_after_precision
                     is_buy: true,
                     qty: d("1.0"),
                     limit_price: d("100.0"),
+                    ref_px: d("100.0"),
                     reduce_only: false,
                     intent_kind: ExecutionIntentKind::RiskIncreasingEntry,
                     time_in_force,
@@ -363,6 +364,35 @@ async fn entropy_and_lighter_wire_requests_match_journal_intents_after_precision
             .await
             .unwrap_err();
             assert!(blocked.to_string().contains(reason), "{blocked:#}");
+        }
+    }
+    // P0-2: Fat-finger low limit price ($1) must be valued at conservative ref_px ($600),
+    // blocking entries whose true projected notional ($6,000) exceeds the $5,000 cap,
+    // and malformed negative ref_px must fail closed to +inf (never 0.0).
+    for leg in [SequentialLeg::Entropy, SequentialLeg::Lighter] {
+        for bad_ref_px in [d("600.0"), d("-1.0")] {
+            let blocked = execute_live_leg(
+                &mut ctx,
+                &LiveLegOrder {
+                    leg,
+                    client_id: "0x00000000000000000000000000000002",
+                    is_buy: true,
+                    qty: d("10.0"),
+                    limit_price: d("1.0"),
+                    ref_px: bad_ref_px,
+                    reduce_only: false,
+                    intent_kind: ExecutionIntentKind::RiskIncreasingEntry,
+                    time_in_force: OmsTimeInForce::Ioc,
+                    now_ms: 9_999,
+                    daily_loss_breached: false,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                blocked.to_string().contains("ExposureCapExceeded"),
+                "expected ExposureCapExceeded for leg={leg:?} ref_px={bad_ref_px}, got: {blocked:#}"
+            );
         }
     }
     assert!(ctx.active_reservations.is_empty());
@@ -377,6 +407,7 @@ async fn entropy_and_lighter_wire_requests_match_journal_intents_after_precision
             is_buy: true,
             qty: d("1.239"),
             limit_price: d("1234.56"),
+            ref_px: d("1234.56"),
             reduce_only: false,
             intent_kind: ExecutionIntentKind::RiskIncreasingEntry,
             time_in_force: OmsTimeInForce::Ioc,
@@ -397,6 +428,8 @@ async fn entropy_and_lighter_wire_requests_match_journal_intents_after_precision
             is_buy: false,
             qty: d("1.239"),
             limit_price: d("1234.51"),
+            // P0-2: Even when ref_px values exposure above the $5,000 cap, ReduceOnlyExit stays exempt.
+            ref_px: d("10000.0"),
             reduce_only: true,
             intent_kind: ExecutionIntentKind::ReduceOnlyExit,
             time_in_force: OmsTimeInForce::Alo,
@@ -416,6 +449,7 @@ async fn entropy_and_lighter_wire_requests_match_journal_intents_after_precision
             is_buy: true,
             qty: d("1.009"),
             limit_price: d("100.129"),
+            ref_px: d("100.129"),
             reduce_only: false,
             intent_kind: ExecutionIntentKind::RiskIncreasingEntry,
             time_in_force: OmsTimeInForce::Ioc,
@@ -436,6 +470,7 @@ async fn entropy_and_lighter_wire_requests_match_journal_intents_after_precision
             is_buy: true,
             qty: d("1"),
             limit_price: d("100.12"),
+            ref_px: d("100.12"),
             reduce_only: false,
             intent_kind: ExecutionIntentKind::RiskIncreasingEntry,
             time_in_force: OmsTimeInForce::Ioc,

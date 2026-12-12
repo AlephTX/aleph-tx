@@ -156,6 +156,67 @@ impl<C: Clock> Clock for RelativeMonotonicClock<'_, C> {
 /// Hard fat-finger ceiling (`500 bps` = 5%) enforced on typed live-dispatch slippage bounds.
 pub const MAX_DISPATCH_SLIPPAGE_BPS: f64 = 500.0;
 
+/// Compute conservative projected USD exposure `(existing_abs_base + add_abs_base) * max(order_px, ref_px)`.
+///
+/// Fails closed to [`f64::INFINITY`] on negative inputs, `Decimal` overflow, non-positive
+/// reference valuation when base exposure is non-zero, or non-finite `f64` conversion so
+/// [`PreTradeRiskPipeline`] blocks malformed or fat-fingered valuation inputs.
+#[must_use]
+pub fn conservative_projected_exposure_usd(
+    existing_abs_base: Decimal,
+    add_abs_base: Decimal,
+    order_px: Decimal,
+    ref_px: Decimal,
+) -> f64 {
+    if existing_abs_base < Decimal::ZERO
+        || add_abs_base < Decimal::ZERO
+        || order_px < Decimal::ZERO
+        || ref_px < Decimal::ZERO
+    {
+        return f64::INFINITY;
+    }
+    let Some(total_base) = existing_abs_base.checked_add(add_abs_base) else {
+        return f64::INFINITY;
+    };
+    let val_px = order_px.max(ref_px);
+    if total_base > Decimal::ZERO && val_px <= Decimal::ZERO {
+        return f64::INFINITY;
+    }
+    let Some(notional_dec) = total_base.checked_mul(val_px) else {
+        return f64::INFINITY;
+    };
+    match notional_dec.to_f64() {
+        Some(v) if v.is_finite() && v >= 0.0 => v,
+        _ => f64::INFINITY,
+    }
+}
+
+/// Compute conservative projected USD exposure `total_abs_base * max(order_px, ref_px)` in `f64`,
+/// failing closed to [`f64::INFINITY`] on any non-finite, negative, or non-positive valuation
+/// with positive base exposure.
+#[must_use]
+pub fn conservative_projected_exposure_f64(total_abs_base: f64, order_px: f64, ref_px: f64) -> f64 {
+    if !total_abs_base.is_finite()
+        || total_abs_base < 0.0
+        || !order_px.is_finite()
+        || order_px < 0.0
+        || !ref_px.is_finite()
+        || ref_px < 0.0
+    {
+        return f64::INFINITY;
+    }
+    let val_px = order_px.max(ref_px);
+    if total_abs_base > 0.0 && val_px <= 0.0 {
+        return f64::INFINITY;
+    }
+    let prod = total_abs_base * val_px;
+    if prod.is_finite() && prod >= 0.0 {
+        prod
+    } else {
+        f64::INFINITY
+    }
+}
+
 /// Inputs required to construct a typed [`DraftIntent`] and acquire a [`RiskReservedIntent`].
 pub struct TypestateDraftParams {
     pub client_id: String,
@@ -620,5 +681,72 @@ mod tests {
             assert!(err.0.reason.starts_with("invalid_slippage_bps:"));
             assert_eq!(ledger.reserved_lots(), SizeLots::ZERO);
         }
+    }
+
+    #[test]
+    fn conservative_projected_exposure_values_at_ref_px_and_fails_closed_on_overflow() {
+        // Fat-finger low limit price ($1) with $100 reference price must value at $100.
+        let exp = conservative_projected_exposure_usd(
+            Decimal::ONE,
+            Decimal::ONE,
+            Decimal::ONE,
+            Decimal::from(100),
+        );
+        assert!((exp - 200.0).abs() < 1e-9);
+
+        // Limit price higher than ref_px uses limit price.
+        let exp_hi = conservative_projected_exposure_usd(
+            Decimal::ZERO,
+            Decimal::from(2),
+            Decimal::from(150),
+            Decimal::from(100),
+        );
+        assert!((exp_hi - 300.0).abs() < 1e-9);
+
+        // Overflow, negative inputs, and zero valuation with non-zero size fail closed to +inf.
+        assert!(
+            conservative_projected_exposure_usd(
+                Decimal::MAX,
+                Decimal::ONE,
+                Decimal::from(100),
+                Decimal::from(100),
+            )
+            .is_infinite()
+        );
+        assert!(
+            conservative_projected_exposure_usd(
+                Decimal::MAX,
+                Decimal::ZERO,
+                Decimal::from(2),
+                Decimal::from(2),
+            )
+            .is_infinite()
+        );
+        assert!(
+            conservative_projected_exposure_usd(
+                Decimal::ZERO,
+                Decimal::ONE,
+                Decimal::ZERO,
+                Decimal::ZERO,
+            )
+            .is_infinite()
+        );
+        assert!(
+            conservative_projected_exposure_usd(
+                Decimal::ZERO,
+                Decimal::ONE,
+                Decimal::from(10),
+                Decimal::from(-1),
+            )
+            .is_infinite()
+        );
+
+        // f64 counterpart: values at max(order_px, ref_px) and fails closed on NaN/inf/negative.
+        assert!((conservative_projected_exposure_f64(2.0, 1.0, 100.0) - 200.0).abs() < 1e-9);
+        assert!(conservative_projected_exposure_f64(1.0, 100.0, f64::NAN).is_infinite());
+        assert!(conservative_projected_exposure_f64(1.0, 100.0, f64::INFINITY).is_infinite());
+        assert!(conservative_projected_exposure_f64(1.0, 100.0, -5.0).is_infinite());
+        assert!(conservative_projected_exposure_f64(1.0, 0.0, 0.0).is_infinite());
+        assert!(conservative_projected_exposure_f64(f64::MAX, 2.0, 2.0).is_infinite());
     }
 }

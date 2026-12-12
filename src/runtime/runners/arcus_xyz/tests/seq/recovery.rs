@@ -506,3 +506,122 @@ async fn expired_hedge_deadline_never_reuses_pre_leg1_quote_without_protection_r
     hl_srv.abort();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn seq_and_pair_typestate_exposure_is_unclamped_and_values_at_ref_touch() {
+    use crate::execution::PreTradeRiskPipeline;
+    use crate::runtime::runners::arcus_xyz::live_exec::reserve_and_journal_xyz_intent;
+    use crate::runtime::runners::arcus_xyz::live_exec_pair::execute_concurrent_pair;
+    use crate::runtime::runners::arcus_xyz::live_exec_seq_helpers::build_seq_typestate_order;
+
+    let mock = Arc::new(Mutex::new(MockVenueState::default()));
+    let (arc_url, arc_srv, hl_url, hl_srv) = spawn_test_servers(
+        &example_cfg(),
+        Arc::clone(&mock),
+        d("199.9"),
+        d("200.0"),
+        d("200.0"),
+        d("200.1"),
+    )
+    .await;
+    let root = std::env::temp_dir().join(format!("p02_unclamped_{}", uuid::Uuid::new_v4()));
+    let (mut cfg, handles, journal, gateway, mut state, v) = setup_test_env(
+        arc_url,
+        hl_url,
+        &root,
+        d("199.9"),
+        d("200.0"),
+        d("200.0"),
+        d("200.1"),
+    );
+    cfg.clip_usd = 1_000.0;
+    cfg.max_notional_usd = 1_000.0;
+    cfg.canary_max_order_usd = 1_000.0;
+    cfg.canary_max_total_notional_usd = 1_000.0;
+    state.risk_pipeline = PreTradeRiskPipeline::new(150.0).unwrap();
+    // Deliberately tiny dynamic cap to verify build_seq_typestate_order NEVER clamps to it!
+    state.dynamic_max_notional_usd = 50.0;
+    let clock = SystemClock;
+    let ctx = LiveStaticCtx {
+        pegs: tokio::sync::watch::channel(Default::default()).1,
+        handles: &handles,
+        cfg: &cfg,
+        journal: &journal,
+        exposure_ledger: default_live_exposure_ledger(),
+        telemetry: None,
+        session_start_equity: 1_000.0,
+        gateway: &gateway,
+        clock: &clock,
+        shutdown_done: std::sync::atomic::AtomicBool::new(false),
+    };
+    let meta = PairOrderMeta {
+        direction_arcus_buy: true,
+        reduce_only: false,
+        q: d("1.0"),
+        arc_cid: journal.next_arcus_client_order_id().unwrap().to_string(),
+        hl_cloid: format!("0x{}", uuid::Uuid::new_v4().simple()),
+        intent_id: "p02-unclamped".into(),
+        kind: "enter_pair",
+        arc_px: d("20.0"),
+        arc_side: ArcusSide::Buy,
+        arc_touch: d("200.0"),
+        hl_touch: d("200.0"),
+        xyz_limit_px: d("20.0"),
+        leg_plan: LegOrderPlan {
+            first_leg: BasisVenue::Arcus,
+            hedge_leg: BasisVenue::Hyperliquid,
+            first_leg_is_buy: true,
+            hedge_leg_is_buy: false,
+            hedge_fee_bps: 4.5,
+            avoided_arcus_taker_on_hedge: false,
+            rationale: "p02_test".into(),
+        },
+        arcus_fee_rate: 0.000225,
+        hl_fee_rate: 0.00045,
+        eval_now_ms: v.sampled_ms,
+        lease_ok: true,
+    };
+
+    // 1. Sequential leg1: fat-finger limit $1 with $200 touch => true $200 exposure (unclamped
+    //    despite dynamic_max_notional_usd = $50), blocked by $150 PreTradeRiskPipeline cap.
+    let seq_order = build_seq_typestate_order(&ctx, &state, &meta, true, d("1.0"), v.sampled_ms);
+    assert!((seq_order.projected_exposure_usd - 200.0).abs() < 1e-6);
+    let seq_err = reserve_and_journal_xyz_intent(&ctx, &mut state, seq_order).unwrap_err();
+    assert!(
+        seq_err.to_string().contains("ExposureCapExceeded"),
+        "expected ExposureCapExceeded, got: {seq_err:#}"
+    );
+
+    // 2. Concurrent pair: raise dynamic_max_notional_usd above $200 so dynamic cap passes;
+    //    PreTradeRiskPipeline ($150 cap) must still see true unclamped $200 exposure and block!
+    state.dynamic_max_notional_usd = 500.0;
+    let latch = crate::runtime::app_harness::ShutdownLatch::new();
+    let sig = Arc::new(Mutex::new("SIGINT"));
+    let probe = ShutdownSignalProbe {
+        latch: &latch,
+        signal_name: &sig,
+        panic_flag: &std::sync::atomic::AtomicBool::new(false),
+    };
+    let Err(pair_err) = execute_concurrent_pair(&ctx, &mut state, &v, &meta, &probe).await else {
+        panic!("expected ExposureCapExceeded in concurrent pair");
+    };
+    assert!(
+        pair_err.to_string().contains("ExposureCapExceeded"),
+        "expected ExposureCapExceeded in concurrent pair, got: {pair_err:#}"
+    );
+
+    // 3. ReduceOnlyExit stays exempt even with $200 unclamped exposure > $150 cap.
+    let mut exit_meta = meta;
+    exit_meta.reduce_only = true;
+    exit_meta.arc_cid = journal.next_arcus_client_order_id().unwrap().to_string();
+    let exit_order =
+        build_seq_typestate_order(&ctx, &state, &exit_meta, true, d("1.0"), v.sampled_ms);
+    assert!((exit_order.projected_exposure_usd - 200.0).abs() < 1e-6);
+    let journaled = reserve_and_journal_xyz_intent(&ctx, &mut state, exit_order)
+        .expect("ReduceOnlyExit must stay exempt from exposure cap");
+    let _ = journaled.rollback("test_done");
+
+    arc_srv.abort();
+    hl_srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}

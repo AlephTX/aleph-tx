@@ -23,8 +23,9 @@ use crate::execution::journal::{ExecutionJournal, ExecutionJournalRecord};
 use crate::execution::types::JournalNs;
 use crate::order_budget::looks_like_rate_limit_error;
 use crate::runtime::live_dispatch::{
-    RelativeMonotonicClock, TypestateDraftParams, build_and_reserve_intent, decimal_to_price_ticks,
-    decimal_to_size_lots, price_ticks_to_decimal, sanitize_slippage_bps, size_lots_to_decimal,
+    RelativeMonotonicClock, TypestateDraftParams, build_and_reserve_intent,
+    conservative_projected_exposure_usd, decimal_to_price_ticks, decimal_to_size_lots,
+    price_ticks_to_decimal, sanitize_slippage_bps, size_lots_to_decimal,
 };
 use crate::runtime::live_gateway::LiveVenueGateway;
 use crate::strategy::basis_core::NormalizedLegBook;
@@ -59,6 +60,7 @@ pub(crate) struct LiveLegOrder<'a> {
     pub(crate) is_buy: bool,
     pub(crate) qty: Decimal,
     pub(crate) limit_price: Decimal,
+    pub(crate) ref_px: Decimal,
     pub(crate) reduce_only: bool,
     pub(crate) intent_kind: ExecutionIntentKind,
     pub(crate) time_in_force: OmsTimeInForce,
@@ -66,6 +68,7 @@ pub(crate) struct LiveLegOrder<'a> {
     pub(crate) daily_loss_breached: bool,
 }
 
+pub(in crate::runtime::runners) use super::live_orphan::leg_book_ref_px;
 pub(in crate::runtime::runners) use super::portfolio_slot::{
     check_and_reserve_portfolio_entry, sync_portfolio_ledger,
 };
@@ -212,6 +215,7 @@ pub(crate) async fn flatten_residual_positions_live(
                         is_buy: flatten_buy,
                         qty: q,
                         limit_price: px,
+                        ref_px: super::live_orphan::leg_book_ref_px(leg, flatten_buy, book, book),
                         reduce_only: true,
                         intent_kind: ExecutionIntentKind::ReduceOnlyExit,
                         time_in_force: OmsTimeInForce::Ioc,
@@ -381,14 +385,17 @@ pub(crate) async fn execute_live_leg_with_telemetry(
         );
     }
     let slippage_bps = sanitize_slippage_bps(ctx.engine.config().slippage_bps);
-    let px_f = quantized.norm_px.to_f64().unwrap_or(0.0);
     let max_inv = ctx
         .engine
         .inv_entropy()
         .abs()
         .max(ctx.engine.inv_lighter().abs());
-    let cur_exp = max_inv.to_f64().unwrap_or(0.0) * px_f;
-    let add_exp = quantized.norm_qty.to_f64().unwrap_or(0.0) * px_f;
+    let projected_exposure_usd = conservative_projected_exposure_usd(
+        max_inv,
+        quantized.norm_qty,
+        quantized.norm_px,
+        order_req.ref_px,
+    );
     let side = if order_req.is_buy {
         OmsSide::Buy
     } else {
@@ -408,7 +415,7 @@ pub(crate) async fn execute_live_leg_with_telemetry(
             lot_size: quantized.lot_size,
             slippage_bps,
             intent_kind: order_req.intent_kind,
-            projected_exposure_usd: cur_exp + add_exp,
+            projected_exposure_usd,
             daily_loss_breached: order_req.daily_loss_breached,
             // Shared accounts have no exclusive cancel-all lease. IOC expires unfilled
             // size at the venue. The risk pipeline admits protective intents separately.

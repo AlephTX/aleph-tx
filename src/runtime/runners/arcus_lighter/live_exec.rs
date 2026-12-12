@@ -12,13 +12,13 @@ use crate::execution::types::JournalNs;
 use crate::order_budget::looks_like_rate_limit_error;
 use crate::runtime::app_harness::ShutdownLatch;
 use crate::runtime::live_dispatch::{
-    RelativeMonotonicClock, TypestateDraftParams, build_and_reserve_intent, decimal_to_price_ticks,
-    decimal_to_size_lots, price_ticks_to_decimal, sanitize_slippage_bps, size_lots_to_decimal,
+    RelativeMonotonicClock, TypestateDraftParams, build_and_reserve_intent,
+    conservative_projected_exposure_usd, decimal_to_price_ticks, decimal_to_size_lots,
+    price_ticks_to_decimal, sanitize_slippage_bps, size_lots_to_decimal,
 };
 use crate::runtime::live_gateway::LiveVenueGateway;
-use crate::runtime::runners::entropy_lighter::live_exec::journal_reserved_leg;
 use crate::runtime::runners::entropy_lighter::live_exec::{
-    estimate_leg_fee_usd, flat_tol_for_step,
+    estimate_leg_fee_usd, flat_tol_for_step, journal_reserved_leg, leg_book_ref_px,
 };
 use crate::runtime::runners::entropy_lighter::owned_positions::OwnedPositions;
 use crate::runtime::runners::entropy_lighter::reconcile_watermark::VenuePositionWatermarkGuard;
@@ -87,6 +87,7 @@ pub(crate) struct LiveLegOrder<'a> {
     pub(crate) is_buy: bool,
     pub(crate) qty: Decimal,
     pub(crate) limit_price: Decimal,
+    pub(crate) ref_px: Decimal,
     pub(crate) reduce_only: bool,
     pub(crate) intent_kind: ExecutionIntentKind,
     pub(crate) time_in_force: OmsTimeInForce,
@@ -212,6 +213,54 @@ pub(crate) async fn execute_live_leg(
     execute_live_leg_monitored(ctx, order_req, None).await
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reserve_arcus_lighter_leg_intent<C: Clock>(
+    engine: &mut SequentialBasisEngine,
+    exposure_ledger: &Arc<ExposureReservationLedger>,
+    clock: &C,
+    order_req: &LiveLegOrder<'_>,
+    market_id: u32,
+    tick_size: Decimal,
+    lot_size: Decimal,
+    norm_px: Decimal,
+    norm_qty: Decimal,
+    trace: LatencyTrace,
+) -> Result<aleph_exec::RiskReservedIntent> {
+    let slippage_bps = sanitize_slippage_bps(engine.config().slippage_bps);
+    let max_inv = engine.inv_entropy().abs().max(engine.inv_lighter().abs());
+    let projected_exposure_usd =
+        conservative_projected_exposure_usd(max_inv, norm_qty, norm_px, order_req.ref_px);
+    build_and_reserve_intent(
+        TypestateDraftParams {
+            client_id: order_req.client_id.to_owned(),
+            venue_id: engine.venue_id_for(order_req.leg),
+            market_id: aleph_domain::VenueMarketId(market_id),
+            side: if order_req.is_buy {
+                OmsSide::Buy
+            } else {
+                OmsSide::Sell
+            },
+            time_in_force: order_req.time_in_force,
+            reduce_only: order_req.reduce_only,
+            price_ticks: decimal_to_price_ticks(norm_px, tick_size, !order_req.is_buy)?,
+            lots: decimal_to_size_lots(norm_qty, lot_size)?,
+            tick_size,
+            lot_size,
+            slippage_bps,
+            intent_kind: order_req.intent_kind,
+            projected_exposure_usd,
+            daily_loss_breached: order_req.daily_loss_breached,
+            dms_valid: order_req.dms_valid,
+            rate_budget_allowed: !engine.budget().is_any_halted(),
+            trace,
+        },
+        engine.risk_pipeline_mut(),
+        exposure_ledger,
+        clock,
+    )
+    .map_err(|(c, reason)| anyhow::anyhow!("pre-trade risk blocked {}: {reason:?}", c.client_id))
+}
+
 pub(crate) async fn execute_live_leg_monitored(
     ctx: &mut LiveExecCtx<'_>,
     order_req: &LiveLegOrder<'_>,
@@ -260,45 +309,18 @@ pub(crate) async fn execute_live_leg_monitored(
         );
     }
 
-    let slippage_bps = sanitize_slippage_bps(ctx.engine.config().slippage_bps);
-    let cur_exp = ctx
-        .engine
-        .inv_entropy()
-        .abs()
-        .max(ctx.engine.inv_lighter().abs())
-        .to_f64()
-        .unwrap_or(0.0)
-        * norm_px.to_f64().unwrap_or(0.0);
-    let add_exp = norm_qty.to_f64().unwrap_or(0.0) * norm_px.to_f64().unwrap_or(0.0);
-    let reserved = build_and_reserve_intent(
-        TypestateDraftParams {
-            client_id: order_req.client_id.to_owned(),
-            venue_id: ctx.engine.venue_id_for(order_req.leg),
-            market_id: aleph_domain::VenueMarketId(market_id),
-            side: if order_req.is_buy {
-                OmsSide::Buy
-            } else {
-                OmsSide::Sell
-            },
-            time_in_force: order_req.time_in_force,
-            reduce_only: order_req.reduce_only,
-            price_ticks: decimal_to_price_ticks(norm_px, tick_size, !order_req.is_buy)?,
-            lots: decimal_to_size_lots(norm_qty, lot_size)?,
-            tick_size,
-            lot_size,
-            slippage_bps,
-            intent_kind: order_req.intent_kind,
-            projected_exposure_usd: cur_exp + add_exp,
-            daily_loss_breached: order_req.daily_loss_breached,
-            dms_valid: order_req.dms_valid,
-            rate_budget_allowed: !ctx.engine.budget().is_any_halted(),
-            trace,
-        },
-        ctx.engine.risk_pipeline_mut(),
+    let reserved = reserve_arcus_lighter_leg_intent(
+        ctx.engine,
         ctx.exposure_ledger,
         &rel_clock,
-    )
-    .map_err(|(c, reason)| anyhow::anyhow!("pre-trade risk blocked {}: {reason:?}", c.client_id))?;
+        order_req,
+        market_id,
+        tick_size,
+        lot_size,
+        norm_px,
+        norm_qty,
+        trace,
+    )?;
 
     trace.set_risk_admitted(ctx.clock.now_monotonic_ns());
     let journaled = journal_reserved_leg(
@@ -610,6 +632,7 @@ pub(crate) async fn flatten_residual_positions_live(
                         is_buy: flatten_buy,
                         qty: q,
                         limit_price: px,
+                        ref_px: leg_book_ref_px(leg, flatten_buy, book, book),
                         reduce_only: true,
                         intent_kind: ExecutionIntentKind::ReduceOnlyExit,
                         time_in_force: OmsTimeInForce::Ioc,
@@ -702,6 +725,7 @@ pub(super) async fn drive_live_orphan_unwind(
             is_buy,
             qty,
             limit_price,
+            ref_px: leg_book_ref_px(leg, is_buy, &books.0, &books.1),
             reduce_only,
             intent_kind: if reduce_only {
                 ExecutionIntentKind::ReduceOnlyExit

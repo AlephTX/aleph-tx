@@ -14,7 +14,7 @@ use crate::daily_loss::DailyLossGuard;
 use crate::runtime::live_gateway::LiveVenueGateway;
 use crate::strategy::basis_core::NormalizedLegBook;
 use crate::strategy::sequential_basis::{
-    EntropyLighterConfig, SequentialAction, SequentialLegTerminalInput,
+    EntropyLighterConfig, SequentialAction, SequentialLeg, SequentialLegTerminalInput,
 };
 use crate::telemetry_sink::basis::BasisTelemetry;
 use aleph_domain::{Clock, SystemClock};
@@ -72,6 +72,28 @@ pub(super) async fn settle_markout_post_fill(
     post.books
 }
 
+/// Conservative reference price for a leg from live BBOs (touch maxed with mid).
+///
+/// Fails closed to [`Decimal::MAX`] if `bid_px + ask_px` overflows `Decimal`.
+#[must_use]
+pub(in crate::runtime::runners) fn leg_book_ref_px(
+    leg: SequentialLeg,
+    is_buy: bool,
+    primary_book: &NormalizedLegBook,
+    lighter_book: &NormalizedLegBook,
+) -> Decimal {
+    let book = match leg {
+        SequentialLeg::Entropy => primary_book,
+        SequentialLeg::Lighter => lighter_book,
+    };
+    let touch = if is_buy { book.ask_px } else { book.bid_px };
+    let mid = book
+        .bid_px
+        .checked_add(book.ask_px)
+        .map_or(Decimal::MAX, |sum| sum / Decimal::TWO);
+    touch.max(mid)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn drive_live_orphan_unwind(
     ctx: &mut LiveExecCtx<'_>,
@@ -104,6 +126,7 @@ pub(super) async fn drive_live_orphan_unwind(
             is_buy,
             qty,
             limit_price: px,
+            ref_px: leg_book_ref_px(leg, is_buy, &books.0, &books.1),
             reduce_only,
             intent_kind: if reduce_only {
                 ExecutionIntentKind::ReduceOnlyExit

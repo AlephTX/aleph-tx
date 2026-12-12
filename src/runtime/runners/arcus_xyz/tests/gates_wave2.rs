@@ -197,6 +197,7 @@ fn wave2_pretrade_risk_pipeline_blocks_entries_on_faults_while_exempting_exits_a
                 action: &entry,
                 inv_arc: Decimal::ZERO,
                 inv_xyz: Decimal::ZERO,
+                ref_px: Decimal::from(100),
                 since_start: Duration::from_millis(100),
                 daily_loss_breached: false,
                 dms_valid: true,
@@ -214,6 +215,7 @@ fn wave2_pretrade_risk_pipeline_blocks_entries_on_faults_while_exempting_exits_a
                 action: &entry,
                 inv_arc: Decimal::ONE,
                 inv_xyz: Decimal::from(-1),
+                ref_px: Decimal::from(100),
                 since_start: Duration::from_millis(200),
                 daily_loss_breached: false,
                 dms_valid: true,
@@ -231,6 +233,7 @@ fn wave2_pretrade_risk_pipeline_blocks_entries_on_faults_while_exempting_exits_a
                 action: &entry,
                 inv_arc: Decimal::ZERO,
                 inv_xyz: Decimal::ZERO,
+                ref_px: Decimal::from(100),
                 since_start: Duration::from_millis(300),
                 daily_loss_breached: false,
                 dms_valid: true,
@@ -249,6 +252,7 @@ fn wave2_pretrade_risk_pipeline_blocks_entries_on_faults_while_exempting_exits_a
                 action: &exit,
                 inv_arc: Decimal::ONE,
                 inv_xyz: Decimal::from(-1),
+                ref_px: Decimal::from(100),
                 since_start: Duration::from_millis(310),
                 daily_loss_breached: true,
                 dms_valid: false,
@@ -265,7 +269,101 @@ fn wave2_pretrade_risk_pipeline_blocks_entries_on_faults_while_exempting_exits_a
                 action: &hedge,
                 inv_arc: Decimal::ONE,
                 inv_xyz: Decimal::ZERO,
+                ref_px: Decimal::from(100),
                 since_start: Duration::from_millis(320),
+                daily_loss_breached: true,
+                dms_valid: false,
+                rate_budget_allowed: false,
+                reduce_only_active: true,
+            }
+        ),
+        RiskVerdict::Allowed
+    );
+
+    // P0-2: Fat-finger low limit prices ($1) must be valued at book ref_px ($200), blocking
+    // RiskIncreasingEntry above the $150 cap while keeping ReduceOnlyExit & EmergencyHedge exempt.
+    let fat_finger_entry = BasisAction::EnterPairIoc {
+        direction_arcus_buy: true,
+        qty: Decimal::ONE,
+        arcus_limit_px: Decimal::ONE,
+        xyz_limit_px: Decimal::ONE,
+        raw_edge_bp: 10.0,
+        req_edge_bp: 5.0,
+        brake_scale: 1.0,
+    };
+    assert_eq!(
+        evaluate_pretrade_risk_for_action(
+            &mut pipeline,
+            &PreTradeRiskEvalInput {
+                action: &fat_finger_entry,
+                inv_arc: Decimal::ZERO,
+                inv_xyz: Decimal::ZERO,
+                ref_px: Decimal::from(200),
+                since_start: Duration::from_millis(400),
+                daily_loss_breached: false,
+                dms_valid: true,
+                rate_budget_allowed: true,
+                reduce_only_active: false,
+            }
+        ),
+        RiskVerdict::Blocked(RiskBlockReason::ExposureCapExceeded)
+    );
+    assert_eq!(
+        evaluate_pretrade_risk_for_action(
+            &mut pipeline,
+            &PreTradeRiskEvalInput {
+                action: &fat_finger_entry,
+                inv_arc: Decimal::ZERO,
+                inv_xyz: Decimal::ZERO,
+                ref_px: Decimal::from(-1),
+                since_start: Duration::from_millis(410),
+                daily_loss_breached: false,
+                dms_valid: true,
+                rate_budget_allowed: true,
+                reduce_only_active: false,
+            }
+        ),
+        RiskVerdict::Blocked(RiskBlockReason::ExposureCapExceeded)
+    );
+    let fat_finger_exit = BasisAction::ExitPairIoc {
+        direction_arcus_buy: false,
+        qty: Decimal::from(5),
+        arcus_limit_px: Decimal::ONE,
+        xyz_limit_px: Decimal::ONE,
+        timed_out: false,
+    };
+    assert_eq!(
+        evaluate_pretrade_risk_for_action(
+            &mut pipeline,
+            &PreTradeRiskEvalInput {
+                action: &fat_finger_exit,
+                inv_arc: Decimal::from(5),
+                inv_xyz: Decimal::from(-5),
+                ref_px: Decimal::from(200),
+                since_start: Duration::from_millis(420),
+                daily_loss_breached: true,
+                dms_valid: false,
+                rate_budget_allowed: false,
+                reduce_only_active: true,
+            }
+        ),
+        RiskVerdict::Allowed
+    );
+    let emergency_reduce = BasisAction::EmergencyReduceArcus {
+        is_buy: false,
+        qty: Decimal::from(5),
+        limit_price: Decimal::ONE,
+        reduce_only: true,
+    };
+    assert_eq!(
+        evaluate_pretrade_risk_for_action(
+            &mut pipeline,
+            &PreTradeRiskEvalInput {
+                action: &emergency_reduce,
+                inv_arc: Decimal::from(5),
+                inv_xyz: Decimal::ZERO,
+                ref_px: Decimal::from(200),
+                since_start: Duration::from_millis(430),
                 daily_loss_breached: true,
                 dms_valid: false,
                 rate_budget_allowed: false,

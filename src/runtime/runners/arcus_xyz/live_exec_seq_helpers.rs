@@ -15,6 +15,7 @@ use super::venues::{BudgetVenue, Valuation};
 use crate::exchanges::arcus::{LimitOrder, Side as ArcusSide, TimeInForce as ArcusTif};
 use crate::exchanges::hyperliquid::{OrderAction, OrderWire, PerpOrder, TimeInForce as HlTif};
 use crate::order_budget::LinkedLimitWeightPair;
+use crate::runtime::live_dispatch::conservative_projected_exposure_usd;
 use crate::strategy::arcus_xyz_basis::{
     ArcusLegIntent, ArcusSubmitOutcome, BasisJournalEvent, HlLegIntent, HlSubmitOutcome,
     ImplementationShortfallInput, ImplementationShortfallRecord, VerifiedLegTerminal,
@@ -25,7 +26,6 @@ use aleph_domain::{Clock, MonotonicNs, VenueId, VenueMarketId};
 use aleph_exec::{DispatchedOrder, ExecutionIntentKind};
 use anyhow::Result;
 use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
 use std::future::Future;
 use std::time::Duration;
@@ -68,7 +68,7 @@ pub(super) fn log_seq_abort_flatten(
     );
 }
 
-pub(super) fn build_seq_typestate_order(
+pub(crate) fn build_seq_typestate_order(
     ctx: &LiveStaticCtx<'_>,
     state: &LiveMutableState,
     m: &PairOrderMeta,
@@ -116,7 +116,8 @@ pub(super) fn build_seq_typestate_order(
         .inv_arc()
         .abs()
         .max(state.engine.inv_xyz().abs());
-    let ref_px = limit_price.max(touch).to_f64().unwrap_or(0.0);
+    let projected_exposure_usd =
+        conservative_projected_exposure_usd(max_pos, m.q, limit_price, touch);
     XyzTypestateOrder {
         client_id,
         venue_id,
@@ -132,8 +133,7 @@ pub(super) fn build_seq_typestate_order(
         } else {
             ExecutionIntentKind::RiskIncreasingEntry
         },
-        projected_exposure_usd: ((max_pos + m.q).to_f64().unwrap_or(0.0) * ref_px)
-            .min(state.dynamic_max_notional_usd.max(0.0)),
+        projected_exposure_usd,
         open_event: BasisJournalEvent::IntentOpen {
             intent_id: m.intent_id.clone(),
             kind: m.kind.into(),

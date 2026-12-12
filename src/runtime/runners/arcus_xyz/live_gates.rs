@@ -565,12 +565,50 @@ pub(crate) async fn evaluate_budget_and_risk_gates(
         .now_monotonic_ns()
         .0
         .saturating_sub(state.process_started_mono_ns);
+    let ref_px = match action {
+        BasisAction::EnterPairIoc {
+            direction_arcus_buy,
+            ..
+        }
+        | BasisAction::ExitPairIoc {
+            direction_arcus_buy,
+            ..
+        } => {
+            let arc_touch = if *direction_arcus_buy {
+                v.arc.ask_px
+            } else {
+                v.arc.bid_px
+            };
+            let hl_touch = if *direction_arcus_buy {
+                v.hl.bbo.bid
+            } else {
+                v.hl.bbo.ask
+            };
+            arc_touch.max(hl_touch)
+        }
+        BasisAction::EmergencyReduceArcus { is_buy, .. } => {
+            if *is_buy {
+                v.arc.ask_px
+            } else {
+                v.arc.bid_px
+            }
+        }
+        BasisAction::HedgeResidualXyz { is_buy, .. } => {
+            if *is_buy {
+                v.hl.bbo.ask
+            } else {
+                v.hl.bbo.bid
+            }
+        }
+        BasisAction::Hold { .. } | BasisAction::HaltAndFlatten { .. } => Decimal::ZERO,
+    };
     let verdict = evaluate_pretrade_risk_for_action(
         &mut state.risk_pipeline,
         &PreTradeRiskEvalInput {
             action,
             inv_arc: state.engine.inv_arc(),
             inv_xyz: state.engine.inv_xyz(),
+            ref_px,
             since_start: Duration::from_nanos(elapsed_ns),
             daily_loss_breached: state.daily_loss.risk_scale() <= 0.0,
             dms_valid: lease_ok,

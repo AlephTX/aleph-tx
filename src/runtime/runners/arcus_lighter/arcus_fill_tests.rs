@@ -582,3 +582,94 @@ fn arcus_shutdown_lookback_expands_beyond_300s_for_older_reservations() {
         1_340_000_u64 * 1_000
     );
 }
+
+#[test]
+fn arcus_lighter_fat_finger_low_limit_valued_at_ref_px_and_reduce_only_exempt() {
+    use crate::runtime::live_dispatch::default_live_exposure_ledger;
+    use crate::runtime::runners::arcus_lighter::live_exec::{
+        LiveLegOrder, reserve_arcus_lighter_leg_intent,
+    };
+    use crate::strategy::sequential_basis::{
+        EntropyLighterConfig, SequentialBasisEngine, SequentialLeg, SequentialLegConstraints,
+    };
+    use aleph_domain::{LatencyTrace, VirtualClock};
+    use aleph_exec::{ExecutionIntentKind, OmsTimeInForce};
+    use std::str::FromStr;
+
+    let d = |s: &str| Decimal::from_str(s).unwrap();
+    let cfg = EntropyLighterConfig {
+        max_notional_usd: 500.0,
+        canary_max_order_usd: 500.0,
+        canary_max_total_notional_usd: 500.0,
+        ..EntropyLighterConfig::default()
+    };
+    let constraints = SequentialLegConstraints::default();
+    let mut engine = SequentialBasisEngine::new(cfg, constraints, 1, 1).unwrap();
+    let ledger = default_live_exposure_ledger();
+    let clock = VirtualClock::new(10_000);
+
+    // Fat-finger low-price limit ($1) with live ref_px=$200 and qty=4 => $800 > $500 cap.
+    for leg in [SequentialLeg::Entropy, SequentialLeg::Lighter] {
+        let req = LiveLegOrder {
+            leg,
+            client_id: "al-fat-finger",
+            is_buy: true,
+            qty: d("4.00"),
+            limit_price: d("1.00"),
+            ref_px: d("200.00"),
+            reduce_only: false,
+            intent_kind: ExecutionIntentKind::RiskIncreasingEntry,
+            time_in_force: OmsTimeInForce::Ioc,
+            now_ms: 10_000,
+            daily_loss_breached: false,
+            dms_valid: true,
+        };
+        let err = reserve_arcus_lighter_leg_intent(
+            &mut engine,
+            &ledger,
+            &clock,
+            &req,
+            12,
+            d("0.01"),
+            d("0.01"),
+            d("1.00"),
+            d("4.00"),
+            LatencyTrace::new(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("ExposureCapExceeded"),
+            "expected ExposureCapExceeded for {leg:?}, got: {err:#}"
+        );
+    }
+
+    // ReduceOnlyExit remains exempt even when ref_px exposure exceeds the cap.
+    let exit_req = LiveLegOrder {
+        leg: SequentialLeg::Entropy,
+        client_id: "al-reduce-exit",
+        is_buy: false,
+        qty: d("4.00"),
+        limit_price: d("1.00"),
+        ref_px: d("200.00"),
+        reduce_only: true,
+        intent_kind: ExecutionIntentKind::ReduceOnlyExit,
+        time_in_force: OmsTimeInForce::Ioc,
+        now_ms: 10_001,
+        daily_loss_breached: false,
+        dms_valid: false,
+    };
+    let reserved = reserve_arcus_lighter_leg_intent(
+        &mut engine,
+        &ledger,
+        &clock,
+        &exit_req,
+        12,
+        d("0.01"),
+        d("0.01"),
+        d("1.00"),
+        d("4.00"),
+        LatencyTrace::new(),
+    )
+    .expect("ReduceOnlyExit must stay exempt from exposure cap");
+    drop(reserved);
+}

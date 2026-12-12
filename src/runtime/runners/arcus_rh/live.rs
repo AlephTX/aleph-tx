@@ -1,9 +1,9 @@
 use super::cli::spawn_shutdown_bridge;
 use super::fills::{FillsCursorState, FillsSyncCtx, PrivateWsRecoveryState, WsEventCtx};
-use super::live_ops::{CanaryLoopOptions, perform_clean_shutdown};
+use super::live_ops::{CanaryLoopOptions, conservative_books_ref_px, perform_clean_shutdown};
 use super::live_tick::{
-    TickContext, dispatch_step_actions, maintain_cancel_lease, refresh_valuation_and_daily_loss,
-    sync_ws_and_rest_fills,
+    TickContext, dispatch_step_actions_with_ref_px, maintain_cancel_lease,
+    refresh_valuation_and_daily_loss, sync_ws_and_rest_fills,
 };
 use super::preflight::{
     load_config, parse_arcus_creds, validate_env_l1_isolation, validate_l1_address_isolation,
@@ -353,12 +353,14 @@ pub(crate) async fn run_canary_live_inner<C: Clock + 'static>(
                 .await?;
 
             let step = rt.engine.on_book(now_ms, arc_book, rh_book)?;
-            dispatch_step_actions(
+            let ref_px = conservative_books_ref_px(&arc_book, &rh_book);
+            dispatch_step_actions_with_ref_px(
                 &mut rt,
                 &mut tctx,
                 step,
                 now_ms,
                 outer_daily_loss_err.is_some(),
+                ref_px,
             )
             .await?;
 

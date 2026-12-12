@@ -357,6 +357,7 @@ fn sample_leg_req(cloid: &str) -> LiveLegOrder<'_> {
         is_buy: false,
         qty: d("0.15"),
         limit_price: d("130.00"),
+        ref_px: d("130.00"),
         reduce_only: true,
         intent_kind: ExecutionIntentKind::ReduceOnlyExit,
         time_in_force: OmsTimeInForce::Ioc,

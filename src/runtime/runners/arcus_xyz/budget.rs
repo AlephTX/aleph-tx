@@ -10,13 +10,13 @@ use crate::order_budget::{
     MultiBucketOrderBudget, OrderIntentClass, SharedQuotaBacking, VenueOrderBudget,
     looks_like_rate_limit_error,
 };
+use crate::runtime::live_dispatch::conservative_projected_exposure_usd;
 use crate::strategy::arcus_xyz_basis::{
     ArcusSubmitOutcome, ArcusXyzBasisConfig, BasisAction, ImplementationShortfallRecord,
 };
 use crate::strategy::oneleg::BasisVenue;
 use anyhow::Result;
 use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -268,6 +268,7 @@ pub(crate) struct PreTradeRiskEvalInput<'a> {
     pub(crate) action: &'a BasisAction,
     pub(crate) inv_arc: Decimal,
     pub(crate) inv_xyz: Decimal,
+    pub(crate) ref_px: Decimal,
     pub(crate) since_start: Duration,
     pub(crate) daily_loss_breached: bool,
     pub(crate) dms_valid: bool,
@@ -287,20 +288,32 @@ pub(crate) fn evaluate_pretrade_risk_for_action(
     let Some(intent) = action_to_risk_intent(input.action) else {
         return RiskVerdict::Allowed;
     };
+    let max_inv = input.inv_arc.abs().max(input.inv_xyz.abs());
     let projected_exposure_usd = match input.action {
         BasisAction::EnterPairIoc {
             qty,
             arcus_limit_px,
             xyz_limit_px,
             ..
-        } => {
-            let ref_px = (*arcus_limit_px).max(*xyz_limit_px).to_f64().unwrap_or(0.0);
-            (input.inv_arc.abs().max(input.inv_xyz.abs()) + *qty)
-                .to_f64()
-                .unwrap_or(f64::INFINITY)
-                * ref_px
         }
-        _ => 0.0,
+        | BasisAction::ExitPairIoc {
+            qty,
+            arcus_limit_px,
+            xyz_limit_px,
+            ..
+        } => conservative_projected_exposure_usd(
+            max_inv,
+            *qty,
+            (*arcus_limit_px).max(*xyz_limit_px),
+            input.ref_px,
+        ),
+        BasisAction::EmergencyReduceArcus {
+            qty, limit_price, ..
+        }
+        | BasisAction::HedgeResidualXyz {
+            qty, limit_price, ..
+        } => conservative_projected_exposure_usd(max_inv, *qty, *limit_price, input.ref_px),
+        BasisAction::Hold { .. } | BasisAction::HaltAndFlatten { .. } => 0.0,
     };
     pipeline.evaluate(&RiskCheckInput {
         intent,

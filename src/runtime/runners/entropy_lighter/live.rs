@@ -6,7 +6,8 @@ use super::live_exec::{
 #[cfg(test)]
 pub(super) use super::live_orphan::resolve_orphan_tail;
 use super::live_orphan::{
-    drive_live_orphan_unwind, finish_live_shutdown_resources, settle_markout_post_fill,
+    drive_live_orphan_unwind, finish_live_shutdown_resources, leg_book_ref_px,
+    settle_markout_post_fill,
 };
 use super::passive_entry::PassiveEntryMonitor;
 use super::portfolio_slot::open_verified_portfolio_ledger;
@@ -412,6 +413,7 @@ pub async fn run_canary_live(
                         is_buy,
                         qty,
                         limit_price,
+                        ref_px: leg_book_ref_px(leg, is_buy, &e_book, &l_book),
                         reduce_only,
                         intent_kind: if reduce_only {
                             ExecutionIntentKind::ReduceOnlyExit
@@ -511,6 +513,7 @@ pub async fn run_canary_live(
                             is_buy,
                             qty,
                             limit_price,
+                            ref_px: leg_book_ref_px(leg, is_buy, &e_book, &l_book),
                             reduce_only,
                             intent_kind: if reduce_only {
                                 ExecutionIntentKind::ReduceOnlyExit
@@ -592,6 +595,7 @@ pub async fn run_canary_live(
                                     is_buy: buy2,
                                     qty: qty2,
                                     limit_price: px2,
+                                    ref_px: leg_book_ref_px(leg2, buy2, &post_e_book, &post_l_book),
                                     reduce_only: ro2,
                                     intent_kind: if ro2 {
                                         ExecutionIntentKind::ReduceOnlyExit

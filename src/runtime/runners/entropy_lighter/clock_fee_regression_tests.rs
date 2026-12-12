@@ -423,6 +423,7 @@ async fn resting_alo_fill_reports_its_limit_while_unknown_ioc_price_stays_unveri
         is_buy: true,
         qty: d("0.5"),
         limit_price: d("100.0"),
+        ref_px: d("100.0"),
         reduce_only: false,
         intent_kind: ExecutionIntentKind::RiskIncreasingEntry,
         time_in_force: OmsTimeInForce::Alo,
