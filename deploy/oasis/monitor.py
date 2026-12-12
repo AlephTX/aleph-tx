@@ -90,10 +90,11 @@ SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
         "Content-Security-Policy",
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
-        "object-src 'none'; base-uri 'self'",
+        "object-src 'none'; base-uri 'self'; form-action 'none'",
     ),
 )
-_FORBIDDEN_COVERAGE_RE = re.compile(r"(?i)(holdout|sealed|vault|w4[1-6])")
+_FORBIDDEN_COVERAGE_RE = re.compile(r"(?i)(w(?:indow)?[-_]?4[1-6]|hold[-_]?out|sealed|vault)")
+_DARWIN_OS_ROOT_SYMLINKS = frozenset({"/var", "/tmp", "/etc"})
 _VALID_COVERAGE_STATUSES = frozenset({"healthy", "degraded", "missing"})
 _FLYWHEEL_STATE_LOCK = threading.Lock()
 _FLYWHEEL_STATE_CACHE: dict[str, dict[str, Any]] = {}
@@ -539,6 +540,27 @@ def _has_forbidden_coverage_token(value: Any) -> bool:
     return False
 
 
+def _has_unsafe_symlink_component(target: Path) -> bool:
+    """Return True if `target` or any ancestor directory is a symlink (rejecting traversal)."""
+    if ".." in target.parts:
+        return True
+    full = target if target.is_absolute() else (Path.cwd() / target)
+    for component in (full, *full.parents):
+        try:
+            if not component.is_symlink():
+                continue
+        except OSError:
+            return True
+        if sys.platform == "darwin" and str(component) in _DARWIN_OS_ROOT_SYMLINKS:
+            try:
+                if component.resolve() == Path(f"/private{component}"):
+                    continue
+            except OSError:
+                return True
+        return True
+    return False
+
+
 def research_coverage(path_override: str | Path | None = None) -> dict[str, Any]:
     """Read-only `selection_dev`-only coverage loader; fails closed on any holdout/sealed token."""
     raw_path = (
@@ -551,20 +573,25 @@ def research_coverage(path_override: str | Path | None = None) -> dict[str, Any]
     target = Path(raw_path)
     if _FORBIDDEN_COVERAGE_RE.search(str(target)):
         return _unavailable_coverage()
+    if _has_unsafe_symlink_component(target):
+        return _unavailable_coverage()
     try:
-        if target.is_symlink():
-            return _unavailable_coverage()
         resolved = target.resolve(strict=True)
+        lstat_expected = os.lstat(resolved)
     except OSError:
         return _unavailable_coverage()
     if _FORBIDDEN_COVERAGE_RE.search(str(resolved)):
+        return _unavailable_coverage()
+    if not stat.S_ISREG(lstat_expected.st_mode):
         return _unavailable_coverage()
 
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     fd: int | None = None
     try:
-        fd = os.open(str(target), flags)
+        fd = os.open(str(resolved), flags)
         st = os.fstat(fd)
+        if not os.path.samestat(st, lstat_expected):
+            return _unavailable_coverage()
         if not stat.S_ISREG(st.st_mode) or st.st_size < 0 or st.st_size > MAX_COVERAGE_FILE_BYTES:
             return _unavailable_coverage()
         chunks: list[bytes] = []
@@ -1268,6 +1295,7 @@ class MonitorHTTPServer(ThreadingHTTPServer):
         self.book_stream_interval_s = float(book_stream_interval_s)
         self.book_stream_keepalive_s = float(book_stream_keepalive_s)
         self._conn_sem = threading.BoundedSemaphore(self.max_connections)
+        self._control_sem = threading.BoundedSemaphore(4)
         self.book_hub = BookStreamHub(
             interval_s=self.book_stream_interval_s,
             keepalive_s=self.book_stream_keepalive_s,
@@ -1304,18 +1332,65 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0:
             self.connection.settimeout(float(timeout))
 
+    def _release_conn_slot(self) -> None:
+        sem = getattr(self, "_active_sem", None)
+        if sem is not None:
+            self._active_sem = None
+            sem.release()
+
+    def _is_emergency_stop_request(self) -> bool:
+        """Peek the request prefix without consuming bytes so stop bypasses read saturation."""
+        conn = self.connection
+        if not hasattr(conn, "recv"):
+            return False
+        peek_flags = int(socket.MSG_PEEK) | (int(socket.MSG_DONTWAIT) if hasattr(socket, "MSG_DONTWAIT") else 0)
+        try:
+            prefix = conn.recv(32, peek_flags)
+        except BlockingIOError:
+            try:
+                fd = conn.fileno()
+                if fd < 0:
+                    return False
+                if hasattr(select, "poll"):
+                    poller = select.poll()
+                    poller.register(fd, select.POLLIN)
+                    if not poller.poll(50):
+                        return False
+                else:
+                    readable, _, _ = select.select([conn], [], [], 0.05)
+                    if not readable:
+                        return False
+                prefix = conn.recv(32, peek_flags)
+            except (BlockingIOError, OSError, ValueError):
+                return False
+        except OSError:
+            return False
+        return prefix.startswith((b"POST /api/live/stop ", b"POST /api/live/stop?"))
+
     def handle(self) -> None:
+        self._active_sem: threading.BoundedSemaphore | None = None
         sem = getattr(self.server, "_conn_sem", None)
         if sem is None:
             super().handle()
             return
-        if not sem.acquire(blocking=False):
-            self._send_service_unavailable("server busy")
-            return
+        if sem.acquire(blocking=False):
+            self._active_sem = sem
+        else:
+            control_sem = getattr(self.server, "_control_sem", None)
+            if (
+                control_sem is not None
+                and self._is_emergency_stop_request()
+                and control_sem.acquire(blocking=False)
+            ):
+                self._active_sem = control_sem
+                self.close_connection = True
+            else:
+                self._send_service_unavailable("server busy")
+                return
         try:
             super().handle()
         finally:
-            sem.release()
+            self._release_conn_slot()
 
     def _send_security_headers(self) -> None:
         existing: set[str] = set()
@@ -1361,9 +1436,28 @@ class Handler(BaseHTTPRequestHandler):
 
     def _client_disconnected(self) -> bool:
         try:
-            readable, _, _ = select.select([self.connection], [], [], 0.0)
-            if readable:
-                peek = self.connection.recv(1, socket.MSG_PEEK)
+            fd = self.connection.fileno()
+            if fd < 0:
+                return True
+            ready = False
+            if hasattr(select, "poll"):
+                poller = select.poll()
+                poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+                events = poller.poll(0)
+                if events:
+                    _, mask = events[0]
+                    if mask & (select.POLLHUP | select.POLLERR | getattr(select, "POLLNVAL", 0)):
+                        return True
+                    ready = bool(mask & select.POLLIN)
+            else:
+                readable, _, _ = select.select([self.connection], [], [], 0.0)
+                ready = bool(readable)
+            if ready:
+                flags = int(socket.MSG_PEEK) | (int(socket.MSG_DONTWAIT) if hasattr(socket, "MSG_DONTWAIT") else 0)
+                try:
+                    peek = self.connection.recv(1, flags)
+                except BlockingIOError:
+                    return False
                 if peek == b"":
                     return True
         except (OSError, ValueError):
@@ -1387,6 +1481,8 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
 
+        # Release the general HTTP slot immediately; active SSE clients are bounded by max_sse_clients.
+        self._release_conn_slot()
         compressor = zlib.compressobj() if compress_mode == "deflate" else None
         self.close_connection = True
         try:

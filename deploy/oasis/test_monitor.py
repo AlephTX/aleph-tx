@@ -820,7 +820,7 @@ class SecurityHardeningAndControlTest(unittest.TestCase):
     EXPECTED_CSP = (
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
-        "object-src 'none'; base-uri 'self'"
+        "object-src 'none'; base-uri 'self'; form-action 'none'"
     )
 
     def _assert_security_headers(self, resp: http.client.HTTPResponse) -> None:
@@ -939,6 +939,33 @@ class SecurityHardeningAndControlTest(unittest.TestCase):
                 self.assertEqual(resp.getheader("Retry-After"), "1")
                 self.assertIn("error", body)
                 self._assert_security_headers(resp)
+
+                # Even while _conn_sem is saturated by a stalled client, emergency POST /api/live/stop succeeds.
+                with (
+                    mock.patch.object(monitor, "CONTROL_TOKEN", "secret-token"),
+                    mock.patch.object(
+                        monitor,
+                        "live_units",
+                        return_value=[{"unit": "aleph-tx-live", "active": True}],
+                    ),
+                    mock.patch.object(monitor, "stop_live", return_value=["aleph-tx-live"]) as stop_fn,
+                ):
+                    stop_conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                    stop_conn.request(
+                        "POST",
+                        "/api/live/stop",
+                        headers={
+                            "Host": f"127.0.0.1:{port}",
+                            "X-Aleph-Control": "secret-token",
+                            "X-Aleph-Expected-Units": "aleph-tx-live",
+                        },
+                    )
+                    stop_resp = stop_conn.getresponse()
+                    stop_body = json.loads(stop_resp.read().decode("utf-8"))
+                    stop_conn.close()
+                    self.assertEqual(stop_resp.status, 202)
+                    self.assertTrue(stop_body["ok"])
+                    stop_fn.assert_called_once()
 
                 # After request_timeout_s elapses, the stalled socket is closed and the slot recovers.
                 stalled.settimeout(1.5)
@@ -1171,6 +1198,66 @@ class BookStreamSseTest(unittest.TestCase):
                 srv.store.db.close()
                 thread.join(timeout=2)
 
+    def test_active_sse_streams_release_general_conn_semaphore_slots(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # max_connections=1 while max_sse_clients=2 proves SSE does not hold _conn_sem.
+            srv, port, thread = _start_test_server(
+                root,
+                max_connections=1,
+                max_sse_clients=2,
+                book_stream_interval_s=0.05,
+                book_stream_keepalive_s=10.0,
+            )
+            c1: http.client.HTTPConnection | None = None
+            c2: http.client.HTTPConnection | None = None
+            try:
+                sample_m = [{"venue": "Lighter", "symbol": "ETH", "state": "live", "bid": 2500.0, "ask": 2500.5}]
+                sample_d = [
+                    {
+                        "venue": "Lighter",
+                        "symbol": "ETH",
+                        "state": "live",
+                        "bids": [{"price": 2500.0, "size": 1.0}],
+                        "asks": [{"price": 2500.5, "size": 1.0}],
+                    }
+                ]
+                with (
+                    mock.patch.object(monitor, "read_markets_shm", return_value=sample_m),
+                    mock.patch.object(monitor, "read_depth_shm", return_value=sample_d),
+                ):
+                    c1 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    c1.request("GET", "/api/stream/book", headers={"Host": f"127.0.0.1:{port}"})
+                    r1 = c1.getresponse()
+                    self.assertEqual(r1.status, 200)
+                    self.assertIn("event: book", _read_sse_frame(r1))
+
+                    c2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    c2.request("GET", "/api/stream/book", headers={"Host": f"127.0.0.1:{port}"})
+                    r2 = c2.getresponse()
+                    self.assertEqual(r2.status, 200)
+                    self.assertIn("event: book", _read_sse_frame(r2))
+
+                    # Regular HTTP request succeeds while 2 SSE clients are active and max_connections=1.
+                    c_http = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    c_http.request("GET", "/api/research/coverage", headers={"Host": f"127.0.0.1:{port}"})
+                    r_http = c_http.getresponse()
+                    r_http.read()
+                    c_http.close()
+                    self.assertEqual(r_http.status, 200)
+
+                    r1.close()
+                    r2.close()
+            finally:
+                if c1 is not None:
+                    c1.close()
+                if c2 is not None:
+                    c2.close()
+                srv.shutdown()
+                srv.server_close()
+                srv.store.db.close()
+                thread.join(timeout=2)
+
 
 class ResearchCoverageEndpointTest(unittest.TestCase):
     def _sample_row(self, window: str = "w35") -> dict[str, object]:
@@ -1278,14 +1365,44 @@ class ResearchCoverageEndpointTest(unittest.TestCase):
                         self.assertEqual(res["rows"], [])
                         self.assertIs(res["sealed_holdout_excluded"], True)
 
-                # 4. Forbidden filename (holdout_vault / w42) and symlinks fail closed.
+                # 4. Forbidden filename (holdout_vault / w42 / separator variants) and symlinks fail closed.
                 vault_file = root / "holdout_vault_summary.json"
                 vault_file.write_text(valid_path.read_text(encoding="utf-8"), encoding="utf-8")
                 self.assertFalse(monitor.research_coverage(vault_file)["available"])
 
+                for idx, sep_token in enumerate(("w_41", "w-43", "window-43", "hold_out", "hold-out")):
+                    # Clean filename verifies JSON payload inspection rejects separator-delimited holdout tokens.
+                    sep_row_path = root / f"clean_dev_row_{idx}.json"
+                    sep_row_path.write_text(
+                        json.dumps(
+                            {
+                                "scope": "selection_dev_only",
+                                "sealed_holdout_excluded": True,
+                                "rows": [self._sample_row(sep_token)],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    # Forbidden filename verifies pre-open path filter rejects separator-delimited holdout tokens.
+                    sep_name_path = root / f"cov_{sep_token}.json"
+                    sep_name_path.write_text(valid_path.read_text(encoding="utf-8"), encoding="utf-8")
+                    with self.subTest(sep_token=sep_token):
+                        self.assertFalse(monitor.research_coverage(sep_row_path)["available"])
+                        self.assertFalse(monitor.research_coverage(sep_name_path)["available"])
+
                 link_path = root / "symlink_cov.json"
                 link_path.symlink_to(valid_path)
                 self.assertFalse(monitor.research_coverage(link_path)["available"])
+
+                # Parent-directory symlink traversal must also fail closed.
+                real_sub = root / "real_dev_dir"
+                real_sub.mkdir()
+                real_cov = real_sub / "dev_coverage.json"
+                real_cov.write_text(valid_path.read_text(encoding="utf-8"), encoding="utf-8")
+                self.assertTrue(monitor.research_coverage(real_cov)["available"])
+                link_dir = root / "linked_dev_dir"
+                link_dir.symlink_to(real_sub, target_is_directory=True)
+                self.assertFalse(monitor.research_coverage(link_dir / "dev_coverage.json")["available"])
             finally:
                 srv.shutdown()
                 srv.server_close()
