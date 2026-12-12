@@ -209,8 +209,8 @@ class LakehouseCoverageTests(unittest.TestCase):
             symlink_trap = dev_dir / "benign_name_link.json"
             symlink_trap.symlink_to(planted_paths[0])
 
-            # Plant a neutrally named JSON inside selection_dev whose JSON body declares holdout_vault or w43.
-            (dev_dir / "neutral_name_holdout_role.json").write_text(
+            # Plant neutrally named JSONs inside selection_dev whose JSON body declares holdout_vault or w43/w_41.
+            (dev_dir / "neutral_manifest_role.json").write_text(
                 json.dumps(
                     {
                         "split_role": "holdout_vault",
@@ -229,11 +229,11 @@ class LakehouseCoverageTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            (dev_dir / "neutral_name_w43_body.json").write_text(
+            (dev_dir / "neutral_manifest_body.json").write_text(
                 json.dumps(
                     {
                         "split_role": "selection_dev",
-                        "campaign_id": "tokyo-crypto-w43",
+                        "campaign_id": "tokyo-crypto-window-43",
                         "streams": [
                             {
                                 "venue": "arcus",
@@ -243,6 +243,35 @@ class LakehouseCoverageTests(unittest.TestCase):
                                 "max_gap_ms": 100,
                                 "row_count": 5000,
                             }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (dev_dir / "neutral_manifest_sep_row.json").write_text(
+                json.dumps(
+                    {
+                        "split_role": "selection_dev",
+                        "campaign_id": "tokyo-crypto-w35",
+                        "streams": [
+                            {
+                                "window": "w_41",
+                                "venue": "arcus",
+                                "stream": "bbo_quotes",
+                                "coverage_pct": 99.9,
+                                "gap_count": 0,
+                                "max_gap_ms": 100,
+                                "row_count": 5000,
+                            },
+                            {
+                                "window": "w35",
+                                "venue": "hold_out_venue",
+                                "stream": "bbo_quotes",
+                                "coverage_pct": 99.9,
+                                "gap_count": 0,
+                                "max_gap_ms": 100,
+                                "row_count": 5000,
+                            },
                         ],
                     }
                 ),
@@ -273,7 +302,7 @@ class LakehouseCoverageTests(unittest.TestCase):
             self.assertEqual(summary["rows"][0]["venue"], "lighter")
 
             # Requesting a forbidden window in allowed_windows fails closed!
-            for bad_win in ("w41", "W42", "w46", "holdout_vault", "sealed_holdout"):
+            for bad_win in ("w41", "W42", "w_41", "window-43", "w46", "holdout_vault", "hold_out", "sealed_holdout"):
                 with self.assertRaises(ValueError):
                     build_dev_coverage_summary(root, allowed_windows=[bad_win])
             self.assertEqual(

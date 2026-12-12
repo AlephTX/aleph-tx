@@ -32,7 +32,9 @@ DEGRADED_MIN_COVERAGE_PCT = 95.0
 HEALTHY_MAX_GAP_MS = 60_000
 
 # Hard-exclude holdout / sealed / vault / W41-W46 tokens anywhere in path, campaign, or window.
-FORBIDDEN_SCOPE_RE = re.compile(r"(?i)(holdout|sealed|vault|(?<![a-z0-9])w4[1-6](?![a-z0-9]))")
+FORBIDDEN_SCOPE_RE = re.compile(
+    r"(?i)(hold[-_]?out|sealed|vault|(?<![a-z0-9])w(?:indow)?[-_]?4[1-6](?![a-z0-9]))"
+)
 _WINDOW_TOKEN_RE = re.compile(r"(?i)(?:^|[-_])(w\d{1,6})(?:$|[-_])")
 
 # Explicit allowlisted `selection_dev` manifest roots under a lakehouse directory.
@@ -239,7 +241,7 @@ def _rows_from_manifest(manifest: Mapping[str, Any], fallback_stem: str) -> list
                 continue
             venue = str(item.get("venue") or "").strip().lower()
             stream = str(item.get("stream") or "").strip().lower()
-            if not venue or not stream:
+            if not venue or not stream or is_forbidden_scope_text(venue) or is_forbidden_scope_text(stream):
                 continue
             cov_raw = _finite_float(item.get("coverage_pct"))
             cov = round(max(0.0, min(100.0, cov_raw if cov_raw is not None else default_cov)), 2)
@@ -275,7 +277,12 @@ def _rows_from_manifest(manifest: Mapping[str, Any], fallback_stem: str) -> list
             parts = str(raw_key).split(":")
             venue = parts[0].strip().lower() if parts else ""
             raw_source = parts[-1].strip().lower() if parts else ""
-            if not venue or venue == "collector":
+            if (
+                not venue
+                or venue == "collector"
+                or is_forbidden_scope_text(venue)
+                or is_forbidden_scope_text(raw_source)
+            ):
                 continue
             stream = _infer_stream_name(raw_source)
             bucket = per_pair.setdefault((venue, stream), {"row_count": 0, "gap_count": 0})
@@ -307,9 +314,14 @@ def _rows_from_manifest(manifest: Mapping[str, Any], fallback_stem: str) -> list
     tables = manifest.get("tables")
     if isinstance(tables, Mapping) and tables:
         venue = str(manifest.get("venue") or "all").strip().lower()
+        if is_forbidden_scope_text(venue):
+            return []
         gap_count = _nonneg_int(manifest.get("gap_count"), default=0)
         for stream_name, t_meta in sorted(tables.items()):
             if not isinstance(t_meta, Mapping):
+                continue
+            norm_stream = str(stream_name).strip().lower()
+            if not norm_stream or is_forbidden_scope_text(norm_stream):
                 continue
             row_count = _nonneg_int(t_meta.get("rows"), default=0)
             cov_raw = _finite_float(t_meta.get("coverage_pct"))
@@ -322,7 +334,7 @@ def _rows_from_manifest(manifest: Mapping[str, Any], fallback_stem: str) -> list
                 {
                     "window": window,
                     "venue": venue,
-                    "stream": str(stream_name).strip().lower(),
+                    "stream": norm_stream,
                     "coverage_pct": cov,
                     "gap_count": _nonneg_int(t_meta.get("gap_count"), default=gap_count),
                     "max_gap_ms": max_gap,
