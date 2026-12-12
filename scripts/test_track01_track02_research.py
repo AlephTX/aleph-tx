@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import json
 import math
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -436,6 +439,33 @@ class MakerHedgeTests(unittest.TestCase):
         self.assertEqual(res["hedge_print_checked"], 1)
         # Must use 820 ms print (101.0 vs h_px 100.0 -> +1.0/unit = +4.95), NOT 450 ms (50.0).
         self.assertAlmostEqual(res["pnl_print_hedge_usd"] - res["pnl_usd"], 4.95, places=4)
+
+
+class MakerHedgeReportTests(unittest.TestCase):
+    def test_missing_out_of_sample_windows_are_not_reported_as_evaluated(self) -> None:
+        data = {"continuous_10h": True, "maker_prints": 20, "span_h": 10, "max_gap_ms": 0, "cadence": {}}
+        pair = next(entry for entry in mh.PAIRS if entry[4] == "crypto")
+        for missing in ((), ("w24",), ("w23",), ("w24", "w23")):
+            loaded = [data, *(None if name in missing else data for name in ("w24", "w23"))]
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "report.json"
+                with (
+                    patch.object(sys, "argv", ["replay", "--output", str(output)]),
+                    patch.object(mh, "PAIRS", (pair,)),
+                    patch.object(mh.lg, "connect"),
+                    patch.object(mh, "load_pair", side_effect=loaded),
+                    patch.object(
+                        mh, "run_variant",
+                        side_effect=lambda *args: {"fills": mh.MIN_FILLS, "pnl_usd": 1.0, "hedge_complete": True},
+                    ),
+                    patch("builtins.print"),
+                ):
+                    self.assertEqual(mh.main(), 0)
+                record = json.loads(output.read_text())["pairs"][0]
+                self.assertEqual(record["status"], "missing_oos_data" if missing else "evaluated")
+                self.assertEqual(record["oos_hedge_complete"], not missing)
+                for name in missing:
+                    self.assertEqual(record[name], {"status": "missing"})
 
 
 class FundingCarryTests(unittest.TestCase):

@@ -427,11 +427,13 @@ def main() -> int:
             continue
         frozen = {k: chosen[k] for k in ("e0_bps", "tau_s", "improve", "lead_beta")}
         rec["frozen_params"] = frozen
+        oos_data_missing = False
         oos_complete = True
         for w in ("w24", "w23"):
             data = load_pair(con, args.lakehouse, w, pair)
             if data is None:
                 rec[w] = {"status": "missing"}
+                oos_data_missing = True
                 continue
             r = run_variant(data, pair, frozen["e0_bps"], frozen["tau_s"], frozen["improve"], frozen["lead_beta"])
             r["continuous_10h"] = data["continuous_10h"]
@@ -448,8 +450,11 @@ def main() -> int:
                 r["arcus_level0_2p25_hedge_complete"] = alt.get("hedge_complete", True)
                 r["arcus_level0_2p25"] = alt.get("pnl_usd") if alt.get("hedge_complete", True) else None
             rec[w] = r
-        rec["oos_hedge_complete"] = oos_complete
-        rec["status"] = "evaluated" if oos_complete else "evaluated_unhedged_oos"
+        rec["oos_hedge_complete"] = oos_complete and not oos_data_missing
+        if oos_data_missing:
+            rec["status"] = "missing_oos_data"
+        else:
+            rec["status"] = "evaluated" if oos_complete else "evaluated_unhedged_oos"
         out["pairs"].append(rec)
         print(json.dumps({"pair": pair[5], "frozen": frozen, "w19": chosen.get("pnl_usd"),
                           "w24": rec.get("w24", {}).get("pnl_usd"), "w23": rec.get("w23", {}).get("pnl_usd")}), flush=True)
