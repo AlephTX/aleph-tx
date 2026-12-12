@@ -10,6 +10,8 @@ use crate::exchanges::lighter::trading::{
 };
 use crate::exchanges::lighter::ws_session::LighterWsSession;
 use crate::order_tracker::OrderTracker;
+use crate::runtime::app_harness::ShutdownLatch;
+use crate::runtime::panic_guard::{SupervisedTask, spawn_supervised};
 use crate::runtime::runners::entropy_lighter::venues::{
     FetchedBooks, L1IsolationCheck, LighterAccountsResp, fetch_lighter_book_waf_aware,
     is_fresh_leg_book, parse_lighter_equity,
@@ -26,7 +28,6 @@ use rust_decimal::Decimal;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
-use tokio::task::JoinHandle;
 
 const MAX_ARCUS_WS_ORDERS: usize = 4_096;
 
@@ -44,13 +45,7 @@ pub(crate) struct ArcusWsOrderCache {
     cache: Arc<SyncMutex<ArcusWsCacheInner>>,
     notify: Arc<Notify>,
     _ws: ArcusPrivateWs,
-    task: JoinHandle<()>,
-}
-
-impl Drop for ArcusWsOrderCache {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+    task: SupervisedTask,
 }
 
 impl ArcusWsOrderCache {
@@ -73,7 +68,7 @@ impl ArcusWsOrderCache {
         let cache_bg = Arc::clone(&cache);
         let notify_bg = Arc::clone(&notify);
         let market_owned = market.to_owned();
-        let task = tokio::spawn(async move {
+        let task = spawn_supervised("arcus_private_ws", ShutdownLatch::new(), async move {
             while let Some(ev) = rx.recv().await {
                 let mut g = cache_bg.lock();
                 match ev {
@@ -168,6 +163,14 @@ impl ArcusWsOrderCache {
             o.cancel_reason.as_deref() != Some("MODIFY_CANCELED")
                 && is_terminal_order_status(&o.status)
         })
+    }
+
+    pub(crate) fn attach_shutdown_latch(&self, latch: ShutdownLatch) {
+        self.task.attach_latch(latch);
+    }
+
+    pub(crate) fn task_panic(&self) -> Option<String> {
+        self.task.panic_reason()
     }
 }
 

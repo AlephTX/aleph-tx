@@ -5,7 +5,9 @@ use super::live_exec::{
 };
 #[cfg(test)]
 pub(super) use super::live_orphan::resolve_orphan_tail;
-use super::live_orphan::{drive_live_orphan_unwind, settle_markout_post_fill};
+use super::live_orphan::{
+    drive_live_orphan_unwind, finish_live_shutdown_resources, settle_markout_post_fill,
+};
 use super::passive_entry::PassiveEntryMonitor;
 use super::portfolio_slot::open_verified_portfolio_ledger;
 use super::preflight::run_preflight_checks;
@@ -24,6 +26,7 @@ use crate::runtime::app_harness::{
 };
 use crate::runtime::live_dispatch::default_live_exposure_ledger;
 use crate::runtime::live_gateway::{DirectLegGatewayBackend, LiveVenueGateway};
+use crate::runtime::panic_guard::{LivePanicHookGuard, catch_unwind_result};
 use crate::strategy::basis_core::BasisMarketContext;
 use crate::strategy::sequential_basis::{
     SequentialAction, SequentialBasisEngine, SequentialBooksInput, SequentialLeg,
@@ -138,6 +141,7 @@ pub async fn run_canary_live(
 
     let latch = ShutdownLatch::new();
     let _sig_task = latch.install_signal_handlers()?;
+    handles.ws.attach_shutdown_latch(latch.clone());
     let exposure_ledger = default_live_exposure_ledger();
     let mut active_reservations: HashMap<String, super::reconcile::TrackedReservation> =
         HashMap::new();
@@ -181,6 +185,7 @@ pub async fn run_canary_live(
     } else {
         "entropy_lighter_basis"
     };
+    let panic_guard = LivePanicHookGuard::install(runner_name, latch.clone());
     let mut telemetry =
         crate::telemetry_sink::basis::BasisTelemetry::from_env_with_primary_account_id(
             &cfg,
@@ -190,8 +195,14 @@ pub async fn run_canary_live(
             start_eq,
         );
     let mut hl_fill_poller = super::hl_fill_telemetry::AsyncHlRestFillPoller::default();
-    let loop_res: Result<LiveLoopExit> = async {
+    let loop_res: Result<LiveLoopExit> = catch_unwind_result(runner_name, &latch, async {
         loop {
+            if let Some(err) = panic_guard.check_error() {
+                return Err(err);
+            }
+            if let Some(reason) = exec_ctx.handles.ws.background_panic() {
+                bail!("{reason}");
+            }
             if latch.is_triggered() {
                 return Ok(LiveLoopExit::SignalShutdown);
             }
@@ -747,7 +758,7 @@ pub async fn run_canary_live(
             }
             tokio::time::sleep(Duration::from_millis(cfg.poll_interval_ms)).await;
         }
-    }
+    })
     .await;
     markout_tracker.flush_all(markout_path.as_ref());
 
@@ -766,30 +777,15 @@ pub async fn run_canary_live(
         telemetry.as_ref(),
     )
     .await;
-    emit_latency_histogram_summary(
+    finish_live_shutdown_resources(
         runner_name,
         &cfg.hl_coin,
-        "shutdown",
-        exec_ctx.gateway.latency_histogram(),
-    );
-    if let Some(ref sink) = telemetry {
-        super::hl_fill_telemetry::drain_pending_lighter_fills(
-            sink,
-            exec_ctx.handles.ws.lighter_ws.as_ref(),
-            clock.now_unix_ms(),
-        )
-        .await;
-        super::hl_fill_telemetry::drain_pending_hl_fills_on_shutdown(
-            sink,
-            exec_ctx.handles,
-            clock,
-            &mut hl_fill_poller,
-        )
-        .await;
-    }
-    gateway.shutdown().await;
-    if let Some(sink) = telemetry {
-        sink.stopped().await;
-    }
+        &handles,
+        clock,
+        gateway,
+        telemetry,
+        &mut hl_fill_poller,
+    )
+    .await;
     final_res
 }

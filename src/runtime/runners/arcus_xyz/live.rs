@@ -10,7 +10,8 @@ use super::live_gates::{
 };
 use super::live_reconcile::{LiveMutableState, LiveStaticCtx, verify_and_mark_valuation};
 use super::live_shutdown::{
-    emit_basis_snapshot, halt_canary_on_budget, handle_canary_shutdown, record_poll_error,
+    emit_basis_snapshot, finish_post_lease_result, halt_canary_on_budget, handle_canary_shutdown,
+    record_poll_error,
 };
 use super::preflight::load_and_preflight;
 use super::risk::{
@@ -30,6 +31,7 @@ use crate::runtime::app_harness::{
 };
 use crate::runtime::live_dispatch::default_live_exposure_ledger;
 use crate::runtime::live_gateway::{DirectLegGatewayBackend, LiveVenueGateway};
+use crate::runtime::panic_guard::{LivePanicHookGuard, catch_unwind_result};
 use crate::runtime::runners::entropy_lighter::latency_summary::emit_latency_histogram_summary;
 use crate::strategy::arcus_xyz_basis::{
     ArcusXyzBasisEngine, ArcusXyzBooksInput, BasisAction, BasisJournal, BasisJournalEvent,
@@ -44,6 +46,7 @@ use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -66,6 +69,9 @@ pub async fn run_canary_live(
     let latch = ShutdownLatch::new();
     let shutdown_sig = Arc::new(Mutex::new("SIGINT"));
     let shutdown_notify = Arc::new(Notify::new());
+    let panic_guard = LivePanicHookGuard::install("arcus_xyz_basis", latch.clone())
+        .with_notify(Arc::clone(&shutdown_notify));
+    let panic_flag = panic_guard.panic_flag();
     {
         let latch_clone = latch.clone();
         let sig_store = Arc::clone(&shutdown_sig);
@@ -83,6 +89,7 @@ pub async fn run_canary_live(
     let probe = ShutdownSignalProbe {
         latch: &latch,
         signal_name: &shutdown_sig,
+        panic_flag: panic_flag.as_ref(),
     };
 
     let cfg = load_config(config_path)?;
@@ -172,6 +179,7 @@ pub async fn run_canary_live(
         session_start_equity,
         gateway: &gateway,
         clock,
+        shutdown_done: AtomicBool::new(false),
     };
     // All local startup checks passed; write SessionStart/binding and arm the live cancel lease.
     journal.append(&BasisJournalEvent::SessionStart {
@@ -200,48 +208,6 @@ pub async fn run_canary_live(
         return Err(err);
     }
 
-    let (arc_net, _) = parse_networks(&cfg.network)?;
-    let mut corp_tracker =
-        CorporateActionTracker::new(corporate_action_http_client()?, arc_net.base_url(), &cfg);
-    if let Err(err) = corp_tracker
-        .poll_once(&cfg, &mut engine, init_ms as i64)
-        .await
-    {
-        eprintln!(
-            "{}",
-            json!({
-                "mode": "canary_warn",
-                "event": "corporate_actions_poll_error",
-                "ms": init_ms,
-                "error": err.to_string(),
-            })
-        );
-        if cfg.corporate_actions.fail_closed_on_fetch_error {
-            let _ = halt_gate.record_sticky_breach(
-                init_ms as i64,
-                format!("corporate_actions_fetch_failed: {err:#}"),
-            );
-            let _ =
-                handle_canary_shutdown("corporate_actions_fetch_failed", &ctx, &mut dms_supervisor)
-                    .await;
-            return Err(err);
-        }
-    }
-    if let Some(guard) = engine.corporate_action() {
-        eprintln!(
-            "{}",
-            json!({
-                "mode": "canary_warn",
-                "event": "corporate_action_guard_active",
-                "ms": init_ms,
-                "symbol": guard.symbol,
-                "action_kind": guard.action_kind,
-                "announced_at_ms": guard.announced_at_ms,
-                "force_flat_at_ms": guard.force_flat_at_ms,
-            })
-        );
-    }
-
     let mut state = LiveMutableState {
         shm_feed: ShmBookFeed::try_open(&cfg),
         engine,
@@ -265,14 +231,100 @@ pub async fn run_canary_live(
         last_snapshot_mono_ns: None,
         process_started_mono_ns: clock.now_monotonic_ns().0,
     };
+
+    let loop_res = catch_unwind_result(
+        "arcus_xyz_basis",
+        &latch,
+        run_canary_live_post_lease(
+            &ctx,
+            &mut state,
+            &probe,
+            &shutdown_notify,
+            &panic_guard,
+            init_ms,
+        ),
+    )
+    .await;
+    let final_res = finish_post_lease_result(loop_res, &ctx.shutdown_done, |reason| {
+        handle_canary_shutdown(reason, &ctx, &mut state.dms_supervisor)
+    })
+    .await;
+    emit_latency_histogram_summary(
+        "arcus_xyz_basis",
+        &ctx.cfg.hl_coin,
+        "shutdown",
+        gateway.latency_histogram(),
+    );
+    final_res
+}
+
+async fn run_canary_live_post_lease(
+    ctx: &LiveStaticCtx<'_>,
+    state: &mut LiveMutableState,
+    probe: &ShutdownSignalProbe<'_>,
+    shutdown_notify: &Notify,
+    panic_guard: &LivePanicHookGuard,
+    init_ms: u64,
+) -> Result<()> {
+    let cfg = ctx.cfg;
+    let clock = ctx.clock;
+    let gateway = ctx.gateway;
+    let (arc_net, _) = parse_networks(&cfg.network)?;
+    let mut corp_tracker =
+        CorporateActionTracker::new(corporate_action_http_client()?, arc_net.base_url(), cfg);
+    if let Err(err) = corp_tracker
+        .poll_once(cfg, &mut state.engine, init_ms as i64)
+        .await
+    {
+        eprintln!(
+            "{}",
+            json!({
+                "mode": "canary_warn",
+                "event": "corporate_actions_poll_error",
+                "ms": init_ms,
+                "error": err.to_string(),
+            })
+        );
+        if cfg.corporate_actions.fail_closed_on_fetch_error {
+            let _ = state.halt_gate.record_sticky_breach(
+                init_ms as i64,
+                format!("corporate_actions_fetch_failed: {err:#}"),
+            );
+            let _ = handle_canary_shutdown(
+                "corporate_actions_fetch_failed",
+                ctx,
+                &mut state.dms_supervisor,
+            )
+            .await;
+            return Err(err);
+        }
+    }
+    if let Some(guard) = state.engine.corporate_action() {
+        eprintln!(
+            "{}",
+            json!({
+                "mode": "canary_warn",
+                "event": "corporate_action_guard_active",
+                "ms": init_ms,
+                "symbol": guard.symbol,
+                "action_kind": guard.action_kind,
+                "announced_at_ms": guard.announced_at_ms,
+                "force_flat_at_ms": guard.force_flat_at_ms,
+            })
+        );
+    }
+
     let mut last_latency_hb_mono_ns: Option<u64> = None;
 
     loop {
+        if let Some(err) = panic_guard.check_error() {
+            return Err(err);
+        }
         if let Some(sig) = probe.active_signal() {
-            handle_canary_shutdown(sig, &ctx, &mut state.dms_supervisor).await?;
+            handle_canary_shutdown(sig, ctx, &mut state.dms_supervisor).await?;
             break;
         }
-        maintain_cancel_lease(&ctx, &mut state).await?;
+        maintain_cancel_lease(ctx, state).await?;
 
         let valuation_result = poll_valuation(
             ctx.handles,
@@ -318,15 +370,15 @@ pub async fn run_canary_live(
                     let snap = state.last_arc_snap.clone();
                     return Err(halt_canary_on_budget(
                         venue.label(),
-                        &ctx,
-                        &mut state,
+                        ctx,
+                        state,
                         snap.as_ref(),
                         lease_ok_now,
                     )
                     .await);
                 }
-                record_poll_error(&ctx, &mut state, &err, eval_now_ms).await?;
-                if sleep_or_shutdown(&ctx, &mut state, &probe, &shutdown_notify).await? {
+                record_poll_error(ctx, state, &err, eval_now_ms).await?;
+                if sleep_or_shutdown(ctx, state, probe, shutdown_notify).await? {
                     break;
                 }
                 continue;
@@ -339,7 +391,7 @@ pub async fn run_canary_live(
                 clock_to_monotonic_instant(clock),
                 utc_day_from_clock(clock),
             );
-        verify_and_mark_valuation(&ctx, &mut state, &v, lease_ok).await?;
+        verify_and_mark_valuation(ctx, state, &v, lease_ok).await?;
         let arc_mid_cur = (v.arc.bid_px + v.arc.ask_px) / Decimal::TWO;
         let hl_mid_cur = (v.hl.bbo.bid + v.hl.bbo.ask) / Decimal::TWO;
         flush_due_markouts(
@@ -350,7 +402,7 @@ pub async fn run_canary_live(
         );
         let (arc_eq_cur, hl_eq_cur) = v.account.leg_equities_usd();
         state.dynamic_max_notional_usd =
-            update_dynamic_equity_cap(&mut state.engine, &cfg, arc_eq_cur, hl_eq_cur);
+            update_dynamic_equity_cap(&mut state.engine, cfg, arc_eq_cur, hl_eq_cur);
         let mtm_breached = state.engine.update_mtm_equity(state.session_eq);
         persist_mtm_stop(&state.engine, &mut state.mtm_store)?;
         if mtm_breached {
@@ -361,7 +413,7 @@ pub async fn run_canary_live(
         }
         state.last_arc_snap = Some(v.arc.clone());
         if let Err(err) = corp_tracker
-            .refresh_if_due(&cfg, &mut state.engine, eval_now_ms as i64)
+            .refresh_if_due(cfg, &mut state.engine, eval_now_ms as i64)
             .await
         {
             eprintln!(
@@ -381,8 +433,8 @@ pub async fn run_canary_live(
                 let snap = v.arc.clone();
                 return Err(halt_canary_on_budget(
                     "corporate_actions_fetch_failed",
-                    &ctx,
-                    &mut state,
+                    ctx,
+                    state,
                     Some(&snap),
                     lease_ok,
                 )
@@ -421,39 +473,27 @@ pub async fn run_canary_live(
                     "inv_xyz": state.engine.inv_xyz().to_string(),
                 })
             );
-            emit_basis_snapshot(&ctx, &state, &v.arc, lease_ok, true);
-            let _ = handle_canary_shutdown(reason, &ctx, &mut state.dms_supervisor).await;
+            emit_basis_snapshot(ctx, state, &v.arc, lease_ok, true);
+            let _ = handle_canary_shutdown(reason, ctx, &mut state.dms_supervisor).await;
             bail!("aborting canary: unhedgeable residual ({reason})");
         }
 
         let skip_gates =
-            check_tail_risk_gate(&ctx, &mut state, &v, &action, eval_now_ms, lease_ok, false)
-                .await?
-                || check_adl_delta_gate(&ctx, &mut state, &v, &action, eval_now_ms, lease_ok)
-                    .await?
-                || check_oracle_gate(&ctx, &mut state, &v, &action, eval_now_ms, lease_ok, false)
-                    .await?
-                || check_hl_policy_gate(
-                    &ctx,
-                    &mut state,
-                    &v,
-                    &action,
-                    eval_now_ms,
-                    lease_ok,
-                    false,
-                )
-                .await?;
+            check_tail_risk_gate(ctx, state, &v, &action, eval_now_ms, lease_ok, false).await?
+                || check_adl_delta_gate(ctx, state, &v, &action, eval_now_ms, lease_ok).await?
+                || check_oracle_gate(ctx, state, &v, &action, eval_now_ms, lease_ok, false).await?
+                || check_hl_policy_gate(ctx, state, &v, &action, eval_now_ms, lease_ok, false)
+                    .await?;
         let mut skip_for_budget = if skip_gates {
             true
         } else {
-            evaluate_budget_and_risk_gates(&ctx, &mut state, &v, &action, eval_now_ms, lease_ok)
-                .await?
+            evaluate_budget_and_risk_gates(ctx, state, &v, &action, eval_now_ms, lease_ok).await?
         };
 
         if !skip_for_budget && !matches!(action, BasisAction::Hold { .. }) && !account_fresh {
             match refresh_and_recheck_before_dispatch(
-                &ctx,
-                &mut state,
+                ctx,
+                state,
                 &mut v,
                 &action,
                 eval_now_ms,
@@ -464,7 +504,7 @@ pub async fn run_canary_live(
                 PreDispatchOutcome::Proceed => {}
                 PreDispatchOutcome::Skip => continue,
                 PreDispatchOutcome::PollErrorSleep => {
-                    if sleep_or_shutdown(&ctx, &mut state, &probe, &shutdown_notify).await? {
+                    if sleep_or_shutdown(ctx, state, probe, shutdown_notify).await? {
                         break;
                     }
                     continue;
@@ -474,8 +514,7 @@ pub async fn run_canary_live(
 
         if !skip_for_budget {
             let step =
-                dispatch_live_action(&ctx, &mut state, &v, action, eval_now_ms, lease_ok, &probe)
-                    .await?;
+                dispatch_live_action(ctx, state, &v, action, eval_now_ms, lease_ok, probe).await?;
             if matches!(step, DispatchLoopStep::BreakShutdown) {
                 break;
             }
@@ -487,7 +526,7 @@ pub async fn run_canary_live(
             .last_snapshot_mono_ns
             .is_none_or(|prev| now_mono_ns.saturating_sub(prev) >= 5_000_000_000)
         {
-            emit_basis_snapshot(&ctx, &state, &v.arc, lease_ok, false);
+            emit_basis_snapshot(ctx, state, &v.arc, lease_ok, false);
             state.last_snapshot_mono_ns = Some(now_mono_ns);
         }
 
@@ -503,16 +542,10 @@ pub async fn run_canary_live(
             );
         }
 
-        if sleep_or_shutdown(&ctx, &mut state, &probe, &shutdown_notify).await? {
+        if sleep_or_shutdown(ctx, state, probe, shutdown_notify).await? {
             break;
         }
     }
-    emit_latency_histogram_summary(
-        "arcus_xyz_basis",
-        &ctx.cfg.hl_coin,
-        "shutdown",
-        gateway.latency_histogram(),
-    );
     Ok(())
 }
 

@@ -595,7 +595,7 @@ pub(crate) async fn finalize_shutdown(
         rem,
         Some(&final_outcome),
     );
-    if clean_flat
+    if should_disarm_arcus_dms(&loop_res, clean_flat)
         && let Some(ref arc_trading) = ctx.handles.arc_trading
         && let Err(err) = arc_trading
             .schedule_cancel(Some(ctx.handles.arc_market.market_id), None)
@@ -639,5 +639,27 @@ pub(crate) async fn finalize_shutdown(
                 });
             Err(err)
         }
+    }
+}
+
+/// Only graceful signal shutdowns with verified flat state may disarm Arcus DMS.
+/// Error, kill-switch, and panic shutdowns MUST leave DMS armed on the exchange.
+fn should_disarm_arcus_dms(loop_res: &Result<&'static str>, clean_flat: bool) -> bool {
+    clean_flat && matches!(loop_res, Ok("signal_shutdown"))
+}
+
+#[cfg(test)]
+mod dms_arm_tests {
+    use super::*;
+
+    #[test]
+    fn error_and_panic_shutdowns_never_disarm_arcus_dms() {
+        assert!(should_disarm_arcus_dms(&Ok("signal_shutdown"), true));
+        assert!(!should_disarm_arcus_dms(&Ok("signal_shutdown"), false));
+        assert!(!should_disarm_arcus_dms(&Ok("kill_switch"), true));
+        assert!(!should_disarm_arcus_dms(
+            &Err(anyhow::anyhow!("live_loop_panic")),
+            true
+        ));
     }
 }

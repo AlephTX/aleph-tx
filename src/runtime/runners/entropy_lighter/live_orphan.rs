@@ -1,12 +1,17 @@
 //! Orphan unwind chain driver separated from `live_exec.rs` to keep module size bounded.
 
 use super::ShmBookFeed;
+use super::hl_fill_telemetry::{
+    AsyncHlRestFillPoller, drain_pending_hl_fills_on_shutdown, drain_pending_lighter_fills,
+};
+use super::latency_summary::emit_latency_histogram_summary;
 use super::live_exec::{
     LiveExecCtx, LiveLegOrder, estimate_leg_fee_usd, execute_live_leg_with_telemetry,
 };
 use super::telemetry::PostFillMarkoutTracker;
 use super::venues::{LiveHandles, fetch_live_books};
 use crate::daily_loss::DailyLossGuard;
+use crate::runtime::live_gateway::LiveVenueGateway;
 use crate::strategy::basis_core::NormalizedLegBook;
 use crate::strategy::sequential_basis::{
     EntropyLighterConfig, SequentialAction, SequentialLegTerminalInput,
@@ -148,6 +153,33 @@ pub(super) async fn drive_live_orphan_unwind(
             })?;
     }
     resolve_orphan_tail(action)
+}
+
+/// Emit shutdown latency summary, drain pending fill telemetry, and shut down gateway/sink.
+pub(super) async fn finish_live_shutdown_resources(
+    runner_name: &str,
+    hl_coin: &str,
+    handles: &LiveHandles,
+    clock: &SystemClock,
+    gateway: LiveVenueGateway<SystemClock>,
+    telemetry: Option<BasisTelemetry>,
+    hl_fill_poller: &mut AsyncHlRestFillPoller,
+) {
+    emit_latency_histogram_summary(
+        runner_name,
+        hl_coin,
+        "shutdown",
+        gateway.latency_histogram(),
+    );
+    if let Some(ref sink) = telemetry {
+        drain_pending_lighter_fills(sink, handles.ws.lighter_ws.as_ref(), clock.now_unix_ms())
+            .await;
+        drain_pending_hl_fills_on_shutdown(sink, handles, clock, hl_fill_poller).await;
+    }
+    gateway.shutdown().await;
+    if let Some(sink) = telemetry {
+        sink.stopped().await;
+    }
 }
 
 /// Fail closed on any follow-up the orphan unwind chain leaves behind, so no engine

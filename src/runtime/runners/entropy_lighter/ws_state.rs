@@ -17,6 +17,8 @@ use crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker;
 use crate::exchanges::lighter::trading::pre_send::{PlaceOrderPreSendError, SignedOrderIdentity};
 use crate::exchanges::lighter::trading::{LighterDomain, LighterTrading, PositionEvidence};
 use crate::exchanges::lighter::ws_session::LighterWsSession;
+use crate::runtime::app_harness::ShutdownLatch;
+use crate::runtime::panic_guard::{SupervisedTask, spawn_supervised};
 use crate::strategy::sequential_basis::EntropyLighterConfig;
 use aleph_domain::{Clock, LatencyTrace, SystemClock};
 use anyhow::Result;
@@ -27,7 +29,6 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
-use tokio::task::JoinHandle;
 
 const MAX_HL_SEEN_TIDS: usize = 8_192;
 const MAX_HL_CACHED_ORDERS: usize = 4_096;
@@ -94,13 +95,7 @@ struct HlWsCache {
 
 struct HlWsTaskGuard {
     _client: Option<HyperliquidPrivateWs>,
-    task: JoinHandle<()>,
-}
-
-impl Drop for HlWsTaskGuard {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+    task: SupervisedTask,
 }
 
 /// Shared, cheaply cloneable cache of Hyperliquid private `orderUpdates` & `userFills`
@@ -147,7 +142,7 @@ impl SharedHlPrivateWs {
         let cache_bg = Arc::clone(&cache);
         let notify_bg = Arc::clone(&notify);
         let coin = target_coin.to_owned();
-        let task = tokio::spawn(async move {
+        let task = spawn_supervised("hl_private_ws", ShutdownLatch::new(), async move {
             while let Some(ev) = rx.recv().await {
                 let mut g = cache_bg.lock();
                 match ev {
@@ -275,6 +270,14 @@ impl SharedHlPrivateWs {
     pub(crate) fn stream_lost_count(&self) -> u64 {
         self.cache.lock().stream_lost_count
     }
+
+    pub(crate) fn attach_shutdown_latch(&self, latch: ShutdownLatch) {
+        self._guard.task.attach_latch(latch);
+    }
+
+    pub(crate) fn task_panic(&self) -> Option<String> {
+        self._guard.task.panic_reason()
+    }
 }
 
 /// Combined Hyperliquid + Lighter WS bundle & shared REST WAF circuit breaker.
@@ -286,6 +289,16 @@ pub(in crate::runtime::runners) struct EntropyLighterWsBundle {
 }
 
 impl EntropyLighterWsBundle {
+    pub(in crate::runtime::runners) fn attach_shutdown_latch(&self, latch: ShutdownLatch) {
+        if let Some(ref ws) = self.hl_ws {
+            ws.attach_shutdown_latch(latch);
+        }
+    }
+
+    pub(in crate::runtime::runners) fn background_panic(&self) -> Option<String> {
+        self.hl_ws.as_ref().and_then(SharedHlPrivateWs::task_panic)
+    }
+
     /// Resolve the best available exchange fill timestamp for post-fill markout anchoring
     /// without network I/O. Lighter requires a per-trade timestamp for the signed order.
     pub(in crate::runtime::runners) fn resolve_venue_fill_ms(

@@ -168,6 +168,7 @@ async fn entry_admitted_at_decision_is_blocked_at_dispatch_when_quorum_disappear
         session_start_equity: 1000.0,
         gateway: &gateway,
         clock: &clock,
+        shutdown_done: std::sync::atomic::AtomicBool::new(false),
     };
     let entry = BasisAction::EnterPairIoc {
         direction_arcus_buy: true,
@@ -187,6 +188,7 @@ async fn entry_admitted_at_decision_is_blocked_at_dispatch_when_quorum_disappear
     let probe = ShutdownSignalProbe {
         latch: &ShutdownLatch::new(),
         signal_name: &Arc::new(Mutex::new("test")),
+        panic_flag: &std::sync::atomic::AtomicBool::new(false),
     };
     let before = std::fs::read(&cfg.journal_path).unwrap();
     let step = dispatch_live_action(&ctx, &mut state, &valuation, entry, now, true, &probe)

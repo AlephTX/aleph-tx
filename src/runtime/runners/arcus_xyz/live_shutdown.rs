@@ -2,6 +2,7 @@ use super::live_reconcile::{LiveMutableState, LiveStaticCtx, MAX_CONSECUTIVE_POL
 use super::venues::{ARCUS_DMS_TRACK_ID, classify_poll_error, reconcile_both_venues_with_retry};
 use crate::execution::CancelLeaseSupervisor;
 use crate::runtime::app_harness::disarm_arcus_dms_lease;
+use crate::runtime::panic_guard::LiveLoopPanic;
 use crate::strategy::arcus_xyz_basis::{
     ArcusBookSnapshot, BasisJournalEvent, ShutdownDisposition, classify_shutdown,
 };
@@ -11,6 +12,42 @@ use anyhow::{Result, bail};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Only explicit OS stop signals may disarm Arcus DMS after full flat/empty verification.
+/// Error, halt, and panic shutdowns MUST leave DMS armed as a venue-side fail-safe.
+pub(crate) fn is_graceful_signal(sig: &str) -> bool {
+    matches!(sig, "SIGINT" | "SIGTERM" | "CTRL_C")
+}
+
+/// Complete a post-lease live loop exit: on any early `Err` or caught panic where
+/// `handle_canary_shutdown` has not yet run, invoke `on_shutdown` with an error/panic reason
+/// before returning `Err`.
+pub(crate) async fn finish_post_lease_result<F, Fut>(
+    loop_res: Result<()>,
+    shutdown_done: &AtomicBool,
+    on_shutdown: F,
+) -> Result<()>
+where
+    F: FnOnce(&'static str) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    match loop_res {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if !shutdown_done.load(Ordering::Acquire) {
+                let reason = if err.downcast_ref::<LiveLoopPanic>().is_some() {
+                    "live_loop_panic"
+                } else {
+                    "live_loop_error"
+                };
+                let _ = on_shutdown(reason).await;
+            }
+            Err(err)
+        }
+    }
+}
 
 const SHUTDOWN_OPEN_ORDER_POLLS: usize = 5;
 const SHUTDOWN_OPEN_ORDER_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(200);
@@ -35,6 +72,7 @@ pub(crate) async fn handle_canary_shutdown(
     ctx: &LiveStaticCtx<'_>,
     dms_supervisor: &mut CancelLeaseSupervisor,
 ) -> Result<()> {
+    ctx.shutdown_done.store(true, Ordering::Release);
     let cancel_res = ctx
         .handles
         .arc_trading
@@ -78,10 +116,12 @@ pub(crate) async fn handle_canary_shutdown(
         .await
         .map(|snap| (snap.inv_arc, snap.inv_xyz));
 
+    let allow_dms_disarm = is_graceful_signal(sig);
     let disp = finish_shutdown_verification(
         classify_shutdown(cancel_res.is_ok(), open_orders_res, rec_res),
         ctx.journal.unresolved_count(),
         ctx.exposure_ledger.reserved_lots().0,
+        allow_dms_disarm,
         async {
             if ctx.cfg.require_arcus_cancel_lease {
                 disarm_arcus_dms_lease(
@@ -225,6 +265,7 @@ async fn finish_shutdown_verification(
     disposition: ShutdownDisposition,
     unresolved: usize,
     reserved: u64,
+    allow_dms_disarm: bool,
     disarm: impl std::future::Future<Output = Result<()>>,
 ) -> ShutdownDisposition {
     if !matches!(disposition, ShutdownDisposition::Clean) {
@@ -232,6 +273,8 @@ async fn finish_shutdown_verification(
     }
     let detail = if unresolved != 0 || reserved != 0 {
         format!("unresolved intents={unresolved}, reserved lots={reserved}")
+    } else if !allow_dms_disarm {
+        "error_shutdown_preserves_dms_arm".to_owned()
     } else if let Err(err) = disarm.await {
         format!("dms_disarm_failed: {err:#}")
     } else {
@@ -347,12 +390,18 @@ mod shutdown_tests {
     use std::cell::Cell;
     #[tokio::test]
     async fn flat_empty_venues_require_local_terminal_proof_before_dms_disarm() {
-        for (unresolved, reserved, expect_disarm) in [(1, 0, false), (0, 5, false), (0, 0, true)] {
+        for (unresolved, reserved, allow_disarm, expect_disarm) in [
+            (1, 0, true, false),
+            (0, 5, true, false),
+            (0, 0, false, false),
+            (0, 0, true, true),
+        ] {
             let disarmed = Cell::new(false);
             let disposition = finish_shutdown_verification(
                 ShutdownDisposition::Clean,
                 unresolved,
                 reserved,
+                allow_disarm,
                 async {
                     disarmed.set(true);
                     Ok(())
@@ -365,6 +414,100 @@ mod shutdown_tests {
             );
             assert_eq!(disarmed.get(), expect_disarm);
         }
+    }
+
+    #[tokio::test]
+    async fn post_lease_early_error_and_panic_run_shutdown_and_preserve_dms_arm() {
+        use crate::runtime::app_harness::ShutdownLatch;
+        use crate::runtime::panic_guard::catch_unwind_result;
+
+        // 1. Early `?` error (e.g. persist_mtm_stop failure) invokes shutdown with
+        //    "live_loop_error" and NEVER disarms DMS.
+        let shutdown_done = AtomicBool::new(false);
+        let shutdown_sig = Cell::new("");
+        let dms_disarmed = Cell::new(false);
+        let early_err: Result<()> = Err(anyhow::anyhow!("persist_mtm_stop io failure"));
+        let res = finish_post_lease_result(early_err, &shutdown_done, |reason| {
+            shutdown_done.store(true, Ordering::Release);
+            shutdown_sig.set(reason);
+            let disarmed_ref = &dms_disarmed;
+            async move {
+                let disp = finish_shutdown_verification(
+                    ShutdownDisposition::Clean,
+                    0,
+                    0,
+                    is_graceful_signal(reason),
+                    async {
+                        disarmed_ref.set(true);
+                        Ok(())
+                    },
+                )
+                .await;
+                assert!(matches!(disp, ShutdownDisposition::CancelUnknown { .. }));
+                Ok(())
+            }
+        })
+        .await;
+        assert!(res.is_err());
+        assert_eq!(shutdown_sig.get(), "live_loop_error");
+        assert!(
+            !dms_disarmed.get(),
+            "error shutdown must NEVER disarm Arcus DMS"
+        );
+
+        // 2. Unwinding panic trips ShutdownLatch, invokes shutdown with "live_loop_panic",
+        //    and preserves DMS arm.
+        let latch = ShutdownLatch::new();
+        let panic_done = AtomicBool::new(false);
+        let panic_sig = Cell::new("");
+        let panic_dms_disarmed = Cell::new(false);
+        let loop_res: Result<()> = catch_unwind_result("arcus_xyz_basis", &latch, async {
+            panic!("unexpected strategy state panic");
+        })
+        .await;
+        let res = finish_post_lease_result(loop_res, &panic_done, |reason| {
+            panic_done.store(true, Ordering::Release);
+            panic_sig.set(reason);
+            let disarmed_ref = &panic_dms_disarmed;
+            async move {
+                let disp = finish_shutdown_verification(
+                    ShutdownDisposition::Clean,
+                    0,
+                    0,
+                    is_graceful_signal(reason),
+                    async {
+                        disarmed_ref.set(true);
+                        Ok(())
+                    },
+                )
+                .await;
+                assert!(matches!(disp, ShutdownDisposition::CancelUnknown { .. }));
+                Ok(())
+            }
+        })
+        .await;
+        assert!(res.is_err());
+        assert!(latch.is_triggered(), "panic must trip ShutdownLatch");
+        assert_eq!(panic_sig.get(), "live_loop_panic");
+        assert!(
+            !panic_dms_disarmed.get(),
+            "panic shutdown must NEVER disarm Arcus DMS"
+        );
+
+        // 3. When shutdown already ran inside the loop, finish_post_lease_result does not double-run.
+        let already_done = AtomicBool::new(true);
+        let calls = Cell::new(0_usize);
+        let res = finish_post_lease_result(
+            Err(anyhow::anyhow!("already halted")),
+            &already_done,
+            |_| {
+                calls.set(calls.get() + 1);
+                async { Ok(()) }
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(calls.get(), 0);
     }
 
     #[tokio::test]

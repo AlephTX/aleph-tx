@@ -29,6 +29,7 @@ use serde_json::json;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 pub(crate) const MAX_CONSECUTIVE_POLL_ERRORS: u32 = 12;
@@ -45,6 +46,7 @@ pub(crate) struct LiveStaticCtx<'a> {
     pub(crate) gateway: &'a LiveVenueGateway<SystemClock>,
     pub(crate) pegs: tokio::sync::watch::Receiver<super::pegs::PegSnapshot>,
     pub(crate) clock: &'a SystemClock,
+    pub(crate) shutdown_done: AtomicBool,
 }
 
 pub(crate) struct LiveMutableState {

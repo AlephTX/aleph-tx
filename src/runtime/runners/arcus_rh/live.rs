@@ -27,9 +27,12 @@ use crate::order_budget::{
     ARCUS_IP_WEIGHT_RATE_LIMIT, ArcusColdStartPacerConfig, ArcusThreePoolBudget, IpReadBucketGuard,
     LighterStandardBudget, arcus_open_orders_post_flight_weight,
 };
-use crate::runtime::app_harness::{ProcessLockGuard, lock_current_memory, pin_current_thread_core};
+use crate::runtime::app_harness::{
+    ProcessLockGuard, ShutdownLatch, lock_current_memory, pin_current_thread_core,
+};
 use crate::runtime::live_dispatch::default_live_exposure_ledger;
 use crate::runtime::live_gateway::{DirectLegGatewayBackend, LiveVenueGateway};
+use crate::runtime::panic_guard::{LiveLoopPanic, LivePanicHookGuard, catch_unwind_result};
 use crate::runtime::runners::common_preflight::{
     ensure_arcus_usd_quote, validate_arcus_market_preflight,
 };
@@ -294,6 +297,13 @@ pub(crate) async fn run_canary_live_inner<C: Clock + 'static>(
         };
         loop {
             if let Some(sig) = shutdown.as_mut().now_or_never() {
+                if sig == "live_loop_panic" {
+                    return Err(anyhow::Error::new(LiveLoopPanic {
+                        runner: "arcus_rh_turnover",
+                        payload: "background thread panic intercepted by LivePanicHookGuard"
+                            .to_owned(),
+                    }));
+                }
                 let mut sctx = FillsSyncCtx {
                     api: tctx.api,
                     ip_bucket: &mut rt.arcus_budget.ip_read,
@@ -468,14 +478,18 @@ pub(crate) async fn run_canary_live_with_api<C: Clock + 'static>(
     let mut shm_reader = ShmReader::open(&cfg.bbo_shm_path, NUM_SYMBOLS)
         .with_context(|| format!("live canary requires BBO SHM at {}", cfg.bbo_shm_path))?;
 
-    let res = run_canary_live_inner(
-        cfg,
-        &mut journal,
-        api,
-        &mut shm_reader,
-        shutdown,
-        opts,
-        clock,
+    let res = catch_unwind_result(
+        "arcus_rh_turnover",
+        &ShutdownLatch::new(),
+        run_canary_live_inner(
+            cfg,
+            &mut journal,
+            api,
+            &mut shm_reader,
+            shutdown,
+            opts,
+            clock,
+        ),
     )
     .await;
     if let Err(ref err) = res
@@ -645,7 +659,23 @@ pub async fn run_canary_live(
     }
 
     let (api, clock) = build_live_venue_api(&cfg, env_path).await?;
-    let (_latch, shutdown) = spawn_shutdown_bridge()?;
+    let (latch, os_shutdown) = spawn_shutdown_bridge()?;
+    let (panic_tx, mut panic_rx) = tokio::sync::watch::channel(false);
+    let _panic_guard = LivePanicHookGuard::install("arcus_rh_turnover", latch).with_watch(panic_tx);
+    let shutdown = async move {
+        tokio::pin!(os_shutdown);
+        tokio::select! {
+            biased;
+            res = panic_rx.wait_for(|tripped| *tripped) => {
+                if res.is_ok() {
+                    "live_loop_panic"
+                } else {
+                    os_shutdown.await
+                }
+            }
+            sig = &mut os_shutdown => sig,
+        }
+    };
     run_canary_live_with_api(
         &cfg,
         confirm_live_canary,

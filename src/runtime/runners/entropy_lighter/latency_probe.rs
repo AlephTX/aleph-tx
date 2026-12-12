@@ -14,6 +14,7 @@ use crate::exchanges::hyperliquid::{
     submit_hl_orders_ws_or_rest,
 };
 use crate::runtime::app_harness::{ProcessLockGuard, ShutdownLatch};
+use crate::runtime::panic_guard::catch_unwind_result;
 use aleph_domain::{Clock, LatencyStage, LatencyTrace};
 use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
@@ -381,6 +382,27 @@ pub async fn run_hl_latency_probe<C: Clock>(args: &HlLatencyProbeArgs, clock: &C
             .await?;
             hl_trading.agent_set_abstraction(target).await?;
             switched_from = Some(orig);
+        }
+    }
+
+    let epoch = clock.now_unix_ms() / 1_000;
+    let mut probe_cloids: HashSet<String> = HashSet::with_capacity(args.shots);
+    let (mut alo_ms, mut alo_wire_ms, mut cancel_ms, mut cancel_wire_ms) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut alo_transports: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut cancel_transports: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut unexpected_fills = 0_usize;
+    let mut interrupted = false;
+    let mut ws_sess: Option<Arc<AsyncMutex<HyperliquidWsExecSession>>> = None;
+    let mut ws_ready = false;
+
+    enum ProbeRunOutcome {
+        Completed,
+        AbortedMarginIsolated,
+    }
+
+    let run_res: Result<ProbeRunOutcome> = catch_unwind_result("hl_latency_probe", &latch, async {
+        if let Some(orig) = switched_from {
             tokio::time::sleep(SWITCH_SETTLE_WAIT).await;
             let (post_abs, post_dex) = tokio::try_join!(
                 hl_info.user_abstraction(&hl_account),
@@ -395,6 +417,7 @@ pub async fn run_hl_latency_probe<C: Clock>(args: &HlLatencyProbeArgs, clock: &C
             if !post_dex_eq.is_finite() || post_dex_eq < MIN_POST_SWITCH_DEX_EQUITY_USD {
                 let revert_res =
                     revert_abstraction_verified(&hl_info, &hl_trading, &hl_account, orig).await;
+                switched_from = None;
                 let (reverted, post_revert_abs) = match &revert_res {
                     Ok(cur) => (true, cur.clone()),
                     Err(_) => (false, during_abs.clone()),
@@ -414,24 +437,14 @@ pub async fn run_hl_latency_probe<C: Clock>(args: &HlLatencyProbeArgs, clock: &C
                     }))?
                 );
                 revert_res?;
-                return Ok(());
+                return Ok(ProbeRunOutcome::AbortedMarginIsolated);
             }
         }
-    }
 
-    let ws_sess = Arc::new(AsyncMutex::new(HyperliquidWsExecSession::spawn(hl_net)?));
-    let ws_ready = ws_sess.lock().await.wait_connected(WS_CONNECT_WAIT).await;
+        let ws = Arc::new(AsyncMutex::new(HyperliquidWsExecSession::spawn(hl_net)?));
+        ws_ready = ws.lock().await.wait_connected(WS_CONNECT_WAIT).await;
+        ws_sess = Some(Arc::clone(&ws));
 
-    let epoch = clock.now_unix_ms() / 1_000;
-    let mut probe_cloids: HashSet<String> = HashSet::with_capacity(args.shots);
-    let (mut alo_ms, mut alo_wire_ms, mut cancel_ms, mut cancel_wire_ms) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut alo_transports: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let mut cancel_transports: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let mut unexpected_fills = 0_usize;
-    let mut interrupted = false;
-
-    let run_res: Result<()> = async {
         for idx in 0..args.shots {
             if latch.is_triggered() {
                 interrupted = true;
@@ -460,7 +473,7 @@ pub async fn run_hl_latency_probe<C: Clock>(args: &HlLatencyProbeArgs, clock: &C
             let mut trace = LatencyTrace::new();
             let t0 = clock.now_monotonic_ns().0;
             let (statuses, alo_tr) = submit_hl_orders_ws_or_rest(
-                Some(&ws_sess),
+                Some(&ws),
                 &hl_trading,
                 &order_act,
                 Some(&mut trace),
@@ -497,7 +510,7 @@ pub async fn run_hl_latency_probe<C: Clock>(args: &HlLatencyProbeArgs, clock: &C
             .with_fast(true);
             let c0 = clock.now_monotonic_ns().0;
             let (cancel_st, cancel_tr, cancel_w_ns) = cancel_hl_by_cloid_ws_or_rest_traced(
-                Some(&ws_sess),
+                Some(&ws),
                 &hl_trading,
                 &cancel_act,
                 Some(clock),
@@ -538,26 +551,35 @@ pub async fn run_hl_latency_probe<C: Clock>(args: &HlLatencyProbeArgs, clock: &C
                 break;
             }
         }
-        Ok(())
-    }
+        Ok(ProbeRunOutcome::Completed)
+    })
     .await;
 
-    let (open_orders_after, position_unchanged, cleanup_err) = cleanup_and_verify_probe(
-        &hl_info,
-        &hl_trading,
-        &ws_sess,
-        &hl_account,
-        &cfg.hl_dex,
-        &cfg.hl_coin,
-        hl_market.asset_id,
-        &probe_cloids,
-        baseline_coin_pos,
-    )
-    .await;
+    if matches!(run_res, Ok(ProbeRunOutcome::AbortedMarginIsolated)) {
+        _sig_guard.abort();
+        return Ok(());
+    }
+
+    let (open_orders_after, position_unchanged, cleanup_err) = if let Some(ref ws) = ws_sess {
+        cleanup_and_verify_probe(
+            &hl_info,
+            &hl_trading,
+            ws,
+            &hl_account,
+            &cfg.hl_dex,
+            &cfg.hl_coin,
+            hl_market.asset_id,
+            &probe_cloids,
+            baseline_coin_pos,
+        )
+        .await
+    } else {
+        (Some(0), true, None)
+    };
 
     let mut after_abs = during_abs.clone();
     let mut revert_err = None;
-    if args.revert_abstraction
+    if should_revert_abstraction(args.revert_abstraction, run_res.is_err(), switched_from)
         && let Some(orig) = switched_from
     {
         match revert_abstraction_verified(&hl_info, &hl_trading, &hl_account, orig).await {
@@ -571,6 +593,7 @@ pub async fn run_hl_latency_probe<C: Clock>(args: &HlLatencyProbeArgs, clock: &C
     _sig_guard.abort();
 
     let final_res = run_res
+        .map(|_| ())
         .and_then(|()| match cleanup_err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -603,6 +626,14 @@ pub async fn run_hl_latency_probe<C: Clock>(args: &HlLatencyProbeArgs, clock: &C
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
     final_res
+}
+
+fn should_revert_abstraction(
+    revert_flag: bool,
+    run_errored: bool,
+    switched_from: Option<HyperliquidAbstractionMode>,
+) -> bool {
+    switched_from.is_some() && (revert_flag || run_errored)
 }
 
 #[cfg(test)]
@@ -655,5 +686,15 @@ mod tests {
         assert_eq!(rep["min"], json!(320.0));
         assert_eq!(rep["p50"], json!(410.0));
         assert_eq!(rep["max"], json!(900.0));
+    }
+
+    #[test]
+    fn post_switch_error_always_triggers_abstraction_revert_guard() {
+        let orig = Some(HyperliquidAbstractionMode::Disabled);
+        assert!(should_revert_abstraction(false, true, orig));
+        assert!(should_revert_abstraction(true, false, orig));
+        assert!(should_revert_abstraction(true, true, orig));
+        assert!(!should_revert_abstraction(false, false, orig));
+        assert!(!should_revert_abstraction(true, true, None));
     }
 }

@@ -11,6 +11,10 @@ use aleph_tx::exchange::{Exchange, ShadowExchange};
 use aleph_tx::exchanges::hyperliquid::Network;
 use aleph_tx::lighter_trading::{LighterDomain, LighterTrading};
 use aleph_tx::order_tracker::OrderTracker;
+use aleph_tx::runtime::app_harness::ShutdownLatch;
+use aleph_tx::runtime::panic_guard::{
+    LivePanicHookGuard, SupervisedTask, run_with_panic_cleanup, spawn_supervised_with_callback,
+};
 use aleph_tx::shm_depth_reader::ShmDepthReader;
 use aleph_tx::shm_event_reader::ShmEventReaderV2;
 use aleph_tx::shm_path::shm_dir;
@@ -56,14 +60,67 @@ async fn wait_for_resource<T>(path: &Path, open: impl Fn(&str) -> Result<T>) -> 
     }
 }
 
+pub(crate) struct LiveEventSupervision {
+    panic_guard: LivePanicHookGuard,
+    latch: ShutdownLatch,
+    event_task: SupervisedTask,
+}
+
+async fn run_strategy_guarded(
+    strategy: &mut InventoryNeutralMM,
+    shutdown: watch::Receiver<bool>,
+    trading: &Arc<LighterTrading>,
+    sup: &LiveEventSupervision,
+) -> Result<()> {
+    let cancel_trading = Arc::clone(trading);
+    run_with_panic_cleanup(
+        "lighter_inventory_mm",
+        &sup.latch,
+        strategy.run(Some(shutdown)),
+        move |_err, is_panic| async move {
+            if is_panic && let Err(cancel_err) = cancel_trading.cancel_all().await {
+                tracing::error!(
+                    error = %cancel_err,
+                    "emergency Lighter cancel_all failed after strategy panic"
+                );
+            }
+        },
+    )
+    .await?;
+    if let Some(reason) = sup.event_task.panic_reason() {
+        bail!("{reason}");
+    }
+    if let Some(err) = sup.panic_guard.check_error() {
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn connect_strategy(
     config: InventoryNeutralMMConfig,
     mut trading: LighterTrading,
     domain: LighterDomain,
     ipc: &Path,
-    telemetry: Option<TelemetrySink>,
-) -> Result<(InventoryNeutralMM, Arc<LighterTrading>)> {
+    session_id: uuid::Uuid,
+    symbol: &str,
+    hedge_account: Option<&str>,
+    stop: watch::Sender<bool>,
+) -> Result<(
+    InventoryNeutralMM,
+    Arc<LighterTrading>,
+    LiveEventSupervision,
+)> {
     let network = domain.network();
+    let telemetry = TelemetrySink::from_env(&SessionInfo {
+        session_id: session_id.to_string(),
+        network: format!("{network:?}"),
+        exchange: domain.telemetry_exchange().into(),
+        symbol: symbol.into(),
+        market_id: config.market_id as u64,
+        account: trading.account_index(),
+        hedge_account: hedge_account.map(str::to_owned),
+    });
     let daily_loss_state = PathBuf::from(format!(
         "pids/daily-loss-{}-{}-{}.json",
         domain.lock_slug(),
@@ -89,50 +146,62 @@ async fn connect_strategy(
         },
     )?;
     event_reader.skip_to_end();
+    let latch = ShutdownLatch::new();
+    let panic_guard =
+        LivePanicHookGuard::install("lighter_inventory_mm", latch.clone()).with_watch(stop.clone());
     let tracker = Arc::new(OrderTracker::new());
     let event_tracker = Arc::clone(&tracker);
+    let panic_tracker = Arc::clone(&tracker);
     let event_sink = telemetry.clone();
     let (exchange_id, symbol_id) = (config.exchange_id, config.symbol_id);
-    tokio::spawn(async move {
-        let mut idle_backoff = PRIVATE_EVENT_BACKOFF_MIN;
-        loop {
-            if event_reader.write_idx() < event_reader.local_read_idx() {
-                event_reader.skip_to_end();
-                event_tracker.reset_event_sequence();
-            }
-            let mut processed = false;
-            while let Some(event) = event_reader.try_read() {
-                processed = true;
-                if event.exchange_id != exchange_id
-                    || (event.symbol_id != symbol_id
-                        && event.event_type() != Some(EventType::PrivateStreamLost))
-                {
+    let event_task = spawn_supervised_with_callback(
+        "lighter_private_events",
+        latch.clone(),
+        async move {
+            let mut idle_backoff = PRIVATE_EVENT_BACKOFF_MIN;
+            loop {
+                if event_reader.write_idx() < event_reader.local_read_idx() {
+                    event_reader.skip_to_end();
+                    event_tracker.reset_event_sequence();
+                }
+                let mut processed = false;
+                while let Some(event) = event_reader.try_read() {
+                    processed = true;
+                    if event.exchange_id != exchange_id
+                        || (event.symbol_id != symbol_id
+                            && event.event_type() != Some(EventType::PrivateStreamLost))
+                    {
+                        event_tracker.require_reconciliation();
+                        tracing::error!(
+                            sequence = event.sequence,
+                            "Private event market does not match the strategy"
+                        );
+                        continue;
+                    }
+                    if let Some(sink) = &event_sink {
+                        sink.order_event(&event);
+                    }
+                    if let Err(error) = event_tracker.apply_event(&event) {
+                        // apply_event already marks the reconciliation epoch.
+                        tracing::warn!(sequence=event.sequence, %error, "Failed to apply private event");
+                    }
+                }
+                if event_reader.take_integrity_loss() {
                     event_tracker.require_reconciliation();
-                    tracing::error!(
-                        sequence = event.sequence,
-                        "Private event market does not match the strategy"
-                    );
-                    continue;
                 }
-                if let Some(sink) = &event_sink {
-                    sink.order_event(&event);
-                }
-                if let Err(error) = event_tracker.apply_event(&event) {
-                    // apply_event already marks the reconciliation epoch.
-                    tracing::warn!(sequence=event.sequence, %error, "Failed to apply private event");
+                if processed {
+                    idle_backoff = next_private_event_backoff(idle_backoff, true);
+                } else {
+                    tokio::time::sleep(idle_backoff).await;
+                    idle_backoff = next_private_event_backoff(idle_backoff, false);
                 }
             }
-            if event_reader.take_integrity_loss() {
-                event_tracker.require_reconciliation();
-            }
-            if processed {
-                idle_backoff = next_private_event_backoff(idle_backoff, true);
-            } else {
-                tokio::time::sleep(idle_backoff).await;
-                idle_backoff = next_private_event_backoff(idle_backoff, false);
-            }
-        }
-    });
+        },
+        move |_reason| {
+            panic_tracker.require_reconciliation();
+            let _ = stop.send(true);
+        },
+    );
     trading.set_order_tracker(Arc::clone(&tracker));
     trading.set_post_only(config.use_post_only);
     let trading = Arc::new(trading);
@@ -152,7 +221,15 @@ async fn connect_strategy(
         // Testnet matching engines can have unrelated price levels.
         strategy.use_local_fair_value();
     }
-    Ok((strategy, trading))
+    Ok((
+        strategy,
+        trading,
+        LiveEventSupervision {
+            panic_guard,
+            latch,
+            event_task,
+        },
+    ))
 }
 
 #[tokio::main]
@@ -343,6 +420,9 @@ async fn run_shadow_feeder(config_path: &Path) -> Result<()> {
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut sigterm = signal(SignalKind::terminate())?;
     let (stop, shutdown) = watch::channel(false);
+    let _shadow_panic_guard =
+        LivePanicHookGuard::install("lighter_inventory_mm_shadow", ShutdownLatch::new())
+            .with_watch(stop.clone());
     tokio::spawn(async move {
         tokio::select! { _ = sigint.recv() => {}, _ = sigterm.recv() => {} }
         let _ = stop.send(true);
@@ -420,5 +500,33 @@ mod tests {
             next_private_event_backoff(backoff, true),
             PRIVATE_EVENT_BACKOFF_MIN
         );
+    }
+
+    #[tokio::test]
+    async fn supervised_private_event_panic_trips_shutdown_watch_and_reconcile() {
+        let latch = ShutdownLatch::new();
+        let (stop, stop_rx) = watch::channel(false);
+        let tracker = Arc::new(OrderTracker::new());
+        let before_epoch = tracker.reconciliation_epoch();
+        let panic_tracker = Arc::clone(&tracker);
+        let task = spawn_supervised_with_callback(
+            "lighter_private_events",
+            latch.clone(),
+            async {
+                panic!("simulated private event ring decode panic");
+            },
+            move |_reason| {
+                panic_tracker.require_reconciliation();
+                let _ = stop.send(true);
+            },
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !*stop_rx.borrow() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(latch.is_triggered());
+        assert!(*stop_rx.borrow());
+        assert!(task.is_panicked());
+        assert!(tracker.reconciliation_epoch() > before_epoch);
     }
 }

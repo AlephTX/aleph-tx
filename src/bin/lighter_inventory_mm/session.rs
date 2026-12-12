@@ -5,7 +5,6 @@ use aleph_tx::exchanges::hyperliquid::{HyperliquidSigner, Network, validate_hex}
 use aleph_tx::lighter_trading::{LighterCredentials, LighterDomain, LighterTrading};
 use aleph_tx::live_hedge::journal::{JOURNAL_SCHEMA, JournalRecord, StartRecord};
 use aleph_tx::live_hedge::{HedgeLimits, LiveInventoryHedge};
-use aleph_tx::telemetry_sink::{SessionInfo, TelemetrySink};
 use anyhow::{Context, Result, ensure};
 use k256::elliptic_curve::zeroize::Zeroizing;
 use serde::Deserialize;
@@ -678,18 +677,18 @@ pub(super) async fn launch(
                 hedge.as_ref().map(|setup| setup.account.as_str()),
                 symbol,
             )?;
-            let telemetry = TelemetrySink::from_env(&SessionInfo {
-                session_id: session.id.to_string(),
-                network: format!("{network:?}"),
-                exchange: domain.telemetry_exchange().into(),
-                symbol: symbol.into(),
-                market_id: profile.strategy.market_id as u64,
-                account,
-                hedge_account: hedge.as_ref().map(|setup| setup.account.clone()),
-            });
-            let (mut strategy, trading) =
-                super::connect_strategy(profile.strategy, trading, domain, &session.ipc, telemetry)
-                    .await?;
+            let hedge_acct = hedge.as_ref().map(|s| s.account.as_str());
+            let (mut strategy, trading, event_sup) = super::connect_strategy(
+                profile.strategy,
+                trading,
+                domain,
+                &session.ipc,
+                session.id,
+                symbol,
+                hedge_acct,
+                stop.clone(),
+            )
+            .await?;
             if let Some(setup) = hedge {
                 strategy = strategy.with_inventory_hedge(
                     LiveInventoryHedge::connect(
@@ -708,7 +707,7 @@ pub(super) async fn launch(
                 return Ok(());
             }
             started = true;
-            strategy.run(Some(shutdown)).await?;
+            super::run_strategy_guarded(&mut strategy, shutdown, &trading, &event_sup).await?;
             let (orders, position) =
                 tokio::try_join!(trading.get_active_orders(), trading.signed_position())?;
             ensure!(

@@ -32,6 +32,7 @@ use anyhow::{Result, bail, ensure};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub(crate) enum DispatchLoopStep {
@@ -42,10 +43,14 @@ pub(crate) enum DispatchLoopStep {
 pub(crate) struct ShutdownSignalProbe<'a> {
     pub(crate) latch: &'a ShutdownLatch,
     pub(crate) signal_name: &'a Arc<Mutex<&'static str>>,
+    pub(crate) panic_flag: &'a AtomicBool,
 }
 
 impl ShutdownSignalProbe<'_> {
     pub(crate) fn active_signal(&self) -> Option<&'static str> {
+        if self.panic_flag.load(Ordering::Acquire) {
+            return Some("live_loop_panic");
+        }
         self.latch
             .is_triggered()
             .then(|| *self.signal_name.lock().unwrap_or_else(|e| e.into_inner()))

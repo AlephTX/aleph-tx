@@ -35,6 +35,7 @@ async fn confirmed_followup_needs_fresh_books_for_hedging_and_none_for_zero_fill
         session_start_equity: 1000.0,
         gateway: &gateway,
         clock: &clock,
+        shutdown_done: std::sync::atomic::AtomicBool::new(false),
     };
     let plan = LegOrderPlan {
         first_leg: BasisVenue::Arcus,
@@ -189,6 +190,7 @@ async fn check_hl_first_unwind(block_unwind_signer: bool) {
         session_start_equity: 1000.0,
         gateway: &gateway,
         clock: &clock,
+        shutdown_done: std::sync::atomic::AtomicBool::new(false),
     };
     let meta = PairOrderMeta {
         direction_arcus_buy: true,
@@ -226,6 +228,7 @@ async fn check_hl_first_unwind(block_unwind_signer: bool) {
     let probe = ShutdownSignalProbe {
         latch: &latch,
         signal_name: &sig,
+        panic_flag: &std::sync::atomic::AtomicBool::new(false),
     };
 
     let execute = execute_sequential_hl_first(&ctx, &mut state, &v, &meta, &probe);
@@ -344,6 +347,7 @@ async fn check_arcus_first_unwind(fault: ArcusFirstFault) {
         session_start_equity: 1000.0,
         gateway: &gateway,
         clock: &clock,
+        shutdown_done: std::sync::atomic::AtomicBool::new(false),
     };
     let meta = PairOrderMeta {
         direction_arcus_buy: true,
@@ -381,6 +385,7 @@ async fn check_arcus_first_unwind(fault: ArcusFirstFault) {
     let probe = ShutdownSignalProbe {
         latch: &latch,
         signal_name: &sig,
+        panic_flag: &std::sync::atomic::AtomicBool::new(false),
     };
 
     let execute = execute_sequential_arcus_first(&ctx, &mut state, &v, &meta, &probe);
@@ -468,6 +473,7 @@ async fn expired_hedge_deadline_never_reuses_pre_leg1_quote_without_protection_r
         session_start_equity: 1000.0,
         gateway: &gateway,
         clock: &clock,
+        shutdown_done: std::sync::atomic::AtomicBool::new(false),
     };
     let plan = LegOrderPlan {
         first_leg: BasisVenue::Hyperliquid,

@@ -17,6 +17,7 @@ use crate::runtime::app_harness::{
 };
 use crate::runtime::live_dispatch::default_live_exposure_ledger;
 use crate::runtime::live_gateway::{DirectLegGatewayBackend, LiveVenueGateway};
+use crate::runtime::panic_guard::{LivePanicHookGuard, catch_unwind_result};
 use crate::runtime::runners::entropy_lighter::hl_fill_telemetry::{
     drain_pending_lighter_fills, flush_one_lighter_fill,
 };
@@ -134,6 +135,11 @@ pub async fn run_canary_live(
     let started_mono_ns = clock.now_monotonic_ns().0;
     let latch = ShutdownLatch::new();
     let _sig_task = latch.install_signal_handlers()?;
+    let panic_guard = LivePanicHookGuard::install("arcus_lighter_basis", latch.clone());
+    if let Some(ref ws) = handles.arc_ws {
+        ws.attach_shutdown_latch(latch.clone());
+    }
+    handles.lt_ws.attach_shutdown_latch(latch.clone());
 
     journal.append(&engine.session_start_journal_record(session_epoch, clock.now_unix_ns()))?;
     arc_trading.renew_cancel_lease(&mut lease).await?;
@@ -190,8 +196,20 @@ pub async fn run_canary_live(
         })
     );
 
-    let loop_res: Result<&'static str> = async {
+    let loop_res: Result<&'static str> = catch_unwind_result("arcus_lighter_basis", &latch, async {
         loop {
+            if let Some(err) = panic_guard.check_error() {
+                return Err(err);
+            }
+            if let Some(reason) = exec_ctx
+                .handles
+                .arc_ws
+                .as_ref()
+                .and_then(|ws| ws.task_panic())
+                .or_else(|| exec_ctx.handles.lt_ws.background_panic())
+            {
+                bail!("{reason}");
+            }
             if latch.is_triggered() {
                 return Ok("signal_shutdown");
             }
@@ -699,7 +717,7 @@ pub async fn run_canary_live(
             }
             tokio::time::sleep(Duration::from_millis(cfg.poll_interval_ms)).await;
         }
-    }
+    })
     .await;
 
     markout_tracker.flush_all(markout_path.as_ref());
