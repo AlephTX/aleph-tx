@@ -74,3 +74,33 @@ async fn json_session_record_also_embeds_build_provenance() {
     assert_eq!(first["git_commit"], build_git_commit());
     assert_eq!(first["build_profile"], build_profile());
 }
+
+#[tokio::test]
+async fn json_session_record_prevents_duplicate_or_spoofed_provenance_keys() {
+    let dir = std::env::temp_dir().join(format!("aleph-prov-dedup-{}", uuid::Uuid::new_v4()));
+    let meta = serde_json::json!({
+        "session_id": "prov-dedup",
+        "type": "spoofed_type",
+        "ts_ms": 0,
+        "git_commit": "deadbeef0000",
+        "build_profile": "spoofed",
+        "exchange": "lighter",
+    });
+
+    let sink = TelemetrySink::open_record(&dir, "prov-dedup", &meta).unwrap();
+    sink.stopped().await.unwrap();
+
+    let text = std::fs::read_to_string(dir.join("prov-dedup.jsonl")).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let first_line = text.lines().next().unwrap();
+    assert_eq!(first_line.matches("\"git_commit\"").count(), 1);
+    assert_eq!(first_line.matches("\"build_profile\"").count(), 1);
+    assert_eq!(first_line.matches("\"type\"").count(), 1);
+    assert_eq!(first_line.matches("\"ts_ms\"").count(), 1);
+    let parsed: serde_json::Value = serde_json::from_str(first_line).unwrap();
+    assert_eq!(parsed["type"], "session");
+    assert_eq!(parsed["git_commit"], build_git_commit());
+    assert_eq!(parsed["build_profile"], build_profile());
+    assert!(parsed["ts_ms"].as_u64().unwrap_or(0) > 0);
+}

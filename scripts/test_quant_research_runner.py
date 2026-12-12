@@ -623,12 +623,13 @@ class QuantResearchRunnerTest(unittest.TestCase):
             root = Path(tmp)
             inv = root / "inv.ndjson"
             payload = healthy_metrics(with_duration=True)
-            # Expand to 12 overlapping-horizon samples (e.g. 5s/30s markout events) + candidate matrix.
-            n_samples = 12
+            # Expand to 24 overlapping-horizon samples (6 groups x 4 samples) so every CPCV split
+            # exercises real purging + embargoing while retaining non-empty training folds.
+            n_samples = 24
             payload["cv_samples"] = [
                 {
                     "event_start_ms": i * 10_000,
-                    "label_end_ms": i * 10_000 + 25_000,
+                    "label_end_ms": i * 10_000 + 15_000,
                     "net_cash_usd": 2.0 + (i % 3) * 0.5,
                 }
                 for i in range(n_samples)
@@ -742,6 +743,117 @@ class QuantResearchRunnerTest(unittest.TestCase):
                     cv_embargo_ms=-1,
                     env={},
                 )
+
+            # 5. Orbit P1-3 hardening: empty-train purged fold, corrupt candidate_matrix,
+            #    partial window timestamps, synthetic_ordinal + embargo > 0, constant-arm Sharpe ranking,
+            #    and symmetric PBO tie weight (0.5 on logit == 0).
+            # 5a. Huge embargo purges all training indices -> fails closed (no vacuous isolation_verified).
+            with self.assertRaises(RunnerGateBlockedError):
+                run_research_pipeline(
+                    family="cv_empty_train",
+                    input_path=inp,
+                    out_dir=root / "out_empty_train",
+                    inventory_path=inv,
+                    bootstrap_n=16,
+                    cv_mode="purged_kfold",
+                    cv_splits=4,
+                    cv_embargo_ms=10_000_000,
+                    env={},
+                )
+
+            # 5b. Corrupt candidate_matrix (NaN / length mismatch) fails closed instead of silently dropping.
+            bad_matrix_payload = json.loads(inp.read_text(encoding="utf-8"))
+            bad_matrix_payload["candidate_matrix"]["corrupt_arm"] = [1.0] * (n_samples - 1)
+            bad_mat_path = root / "bad_matrix.json"
+            bad_mat_path.write_text(json.dumps(bad_matrix_payload), encoding="utf-8")
+            with self.assertRaises(RunnerGateBlockedError):
+                run_research_pipeline(
+                    family="cv_bad_matrix",
+                    input_path=bad_mat_path,
+                    out_dir=root / "out_bad_mat",
+                    inventory_path=inv,
+                    bootstrap_n=16,
+                    cv_mode="cpcv",
+                    cv_groups=6,
+                    cv_test_groups=2,
+                    env={},
+                )
+
+            # 5c. Partially populated window timestamps fail closed; synthetic_ordinal + embargo > 0 fails closed.
+            partial_ts_payload = healthy_metrics(with_duration=False)
+            partial_ts_payload["windows"][0]["first_frame_ms"] = 1_000
+            partial_ts_payload["windows"][0]["last_frame_ms"] = 2_000
+            partial_ts_path = root / "partial_ts.json"
+            partial_ts_path.write_text(json.dumps(partial_ts_payload), encoding="utf-8")
+            with self.assertRaises(RunnerGateBlockedError):
+                run_research_pipeline(
+                    family="cv_partial_ts",
+                    input_path=partial_ts_path,
+                    out_dir=root / "out_partial_ts",
+                    inventory_path=inv,
+                    bootstrap_n=16,
+                    cv_mode="purged_kfold",
+                    cv_splits=3,
+                    env={},
+                )
+
+            synth_payload = healthy_metrics(with_duration=False)
+            synth_path = root / "synth.json"
+            synth_path.write_text(json.dumps(synth_payload), encoding="utf-8")
+            with self.assertRaises(RunnerGateBlockedError):
+                run_research_pipeline(
+                    family="cv_synth_embargo",
+                    input_path=synth_path,
+                    out_dir=root / "out_synth_embargo",
+                    inventory_path=inv,
+                    bootstrap_n=16,
+                    cv_mode="purged_kfold",
+                    cv_splits=3,
+                    cv_embargo_ms=1000,
+                    env={},
+                )
+
+            # 5d. Constant positive arm outranks noisy small arm on >=2-sample folds,
+            #     and all-tied arms yield exact symmetric PBO = 0.5.
+            const_vs_noisy = json.loads(inp.read_text(encoding="utf-8"))
+            const_vs_noisy["candidate_matrix"] = {
+                "constant_50bps": [0.005] * n_samples,
+                "noisy_1bp": [0.0001 + 0.0001 * (i % 2) for i in range(n_samples)],
+            }
+            const_path = root / "const_vs_noisy.json"
+            const_path.write_text(json.dumps(const_vs_noisy), encoding="utf-8")
+            m_const = run_research_pipeline(
+                family="cv_const_arm",
+                input_path=const_path,
+                out_dir=root / "out_const",
+                inventory_path=inv,
+                bootstrap_n=16,
+                cv_mode="cpcv",
+                cv_groups=6,
+                cv_test_groups=2,
+                env={},
+            )
+            self.assertEqual(m_const["purged_cv"]["cpcv_pbo"]["pbo"], 0.0)
+
+            tied_payload = json.loads(inp.read_text(encoding="utf-8"))
+            tied_payload["candidate_matrix"] = {
+                "arm_1": [0.002] * n_samples,
+                "arm_2": [0.002] * n_samples,
+            }
+            tied_path = root / "tied.json"
+            tied_path.write_text(json.dumps(tied_payload), encoding="utf-8")
+            m_tied = run_research_pipeline(
+                family="cv_tied_arms",
+                input_path=tied_path,
+                out_dir=root / "out_tied",
+                inventory_path=inv,
+                bootstrap_n=16,
+                cv_mode="cpcv",
+                cv_groups=6,
+                cv_test_groups=2,
+                env={},
+            )
+            self.assertEqual(m_tied["purged_cv"]["cpcv_pbo"]["pbo"], 0.5)
 
 
 if __name__ == "__main__":

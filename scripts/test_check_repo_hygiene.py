@@ -284,13 +284,51 @@ class RepoHygieneTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            # 6. Orbit P1-2 edge cases: where Fn(...), cfg_attr(..., derive(Debug)),
+            #    tuple wrapper around secret type, enum tuple variant wrapping secret type, macro_rules!
+            (root / "src" / "auth" / "edge_leaks.rs").write_text(
+                "#[derive(Debug)]\n"
+                "pub struct WithWhere<T> where T: Fn(u8) -> u8 {\n"
+                "    pub signing_key: T,\n"
+                "}\n"
+                "#[cfg_attr(not(test), derive(Clone, Debug))]\n"
+                "pub struct CfgAttrLeak {\n"
+                "    pub private_key: String,\n"
+                "}\n"
+                "#[cfg_attr(test, derive(Debug))]\n"
+                "pub struct TestOnlyCfgAttr {\n"
+                "    pub private_key: String,\n"
+                "}\n"
+                "#[derive(Debug)]\n"
+                "pub struct AuthCreds(pub SigningKey);\n"
+                "#[derive(Debug)]\n"
+                "pub enum AuthPayload {\n"
+                "    Key(PrivateKey),\n"
+                "}\n"
+                "macro_rules! gen_secret {\n"
+                "    ($vis:vis struct $name:ident) => {\n"
+                "        #[derive(Debug)]\n"
+                "        $vis struct $name {\n"
+                "            pub api_secret: String,\n"
+                "        }\n"
+                "    };\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
             violations = run_hygiene_checks(root)
             joined = "\n".join(violations)
-            self.assertEqual(len(violations), 4, msg=joined)
+            self.assertEqual(len(violations), 9, msg=joined)
             self.assertIn("src/auth/leak_struct.rs:3: `Leak.api_secret`", joined)
             self.assertIn("src/auth/leak_enum.rs:4: `Bad::Auth.private_key`", joined)
             self.assertIn("src/auth/leak_enum.rs:5: enum tuple variant `Bad::AccessToken`", joined)
             self.assertIn("src/auth/leak_tuple.rs:2: tuple struct `SigningKey`", joined)
+            self.assertIn("src/auth/edge_leaks.rs:3: `WithWhere.signing_key`", joined)
+            self.assertIn("src/auth/edge_leaks.rs:7: `CfgAttrLeak.private_key`", joined)
+            self.assertIn("src/auth/edge_leaks.rs:14: `AuthCreds.0`", joined)
+            self.assertIn("src/auth/edge_leaks.rs:17: `AuthPayload::Key.0`", joined)
+            self.assertIn("src/auth/edge_leaks.rs:23: `$name.api_secret`", joined)
+            self.assertNotIn("TestOnlyCfgAttr", joined)
             self.assertNotIn("manual_ok.rs", joined)
             self.assertNotIn("benign_ok.rs", joined)
             self.assertNotIn("leak_tests.rs", joined)

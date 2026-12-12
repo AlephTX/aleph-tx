@@ -1,18 +1,10 @@
 //! Offline, read-only cost evidence for one reconciled Hyperliquid IOC.
-//!
-//! Sets two records of the same IOC side by side without merging them: the
-//! strategy telemetry `hedge_fill` line (a configured-rate fee estimate,
-//! priced at the venue average or the IOC limit) and the hedge-journal
-//! audit's attribution of frozen venue fills (an exact fee per fee asset).
-//!
-//! Records are bound by identity only. The telemetry `session` record must
-//! name the journal's session, network, both accounts, market and symbol,
-//! and the IOC is selected by its exact CLOID. The live writer exports a
-//! `hedge_fill` only after the journal durably records that IOC's positive
-//! terminal (`LiveInventoryHedge::observe`), so a telemetry fill without
-//! one, a second session record or a record after `stopped` means the files
-//! do not belong together. File names, times and sizes never link records.
-//! The two fees are never subtracted: the estimate names no asset.
+//! Sets the strategy telemetry `hedge_fill` line (configured-rate fee estimate)
+//! side by side with hedge-journal audit attribution (exact venue fee per asset)
+//! without merging or subtracting them. Records are bound strictly by session,
+//! network, account, market, symbol, and CLOID identity (never file names/times);
+//! a telemetry fill without a durable journal terminal, a second session record,
+//! or a record after `stopped` means the files do not belong together.
 
 use super::MAX_TAKER_FEE_BPS;
 use super::audit::{self, AuditStatus, Evidence, FeeReport, OrderReport, OrderStatus, Severity};
@@ -170,6 +162,10 @@ struct SessionLine {
     market_id: u64,
     account: i64,
     hedge_account: Option<String>,
+    #[serde(default, rename = "git_commit")]
+    _git_commit: Option<String>,
+    #[serde(default, rename = "build_profile")]
+    _build_profile: Option<String>,
 }
 
 /// A `hedge_fill` record. Numbers stay raw tokens so the view reports what

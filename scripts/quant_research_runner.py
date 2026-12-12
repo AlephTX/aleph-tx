@@ -222,19 +222,34 @@ def _extract_interval_pair(row: Mapping[str, Any]) -> tuple[int, int] | None:
 
 
 def _extract_candidate_matrix(payload: Mapping[str, Any], expected_len: int) -> dict[str, list[float]] | None:
-    raw = payload.get("candidate_matrix")
-    if not isinstance(raw, Mapping):
-        raw = payload.get("trials")
-    if not isinstance(raw, Mapping):
+    key_name: str | None = None
+    raw: Any = None
+    for candidate_key in ("candidate_matrix", "trials"):
+        if candidate_key in payload and payload[candidate_key] is not None:
+            key_name = candidate_key
+            raw = payload[candidate_key]
+            break
+    if key_name is None:
         return None
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{key_name} must be a JSON object mapping strategy names to return lists")
+    if len(raw) < 2:
+        raise ValueError(f"{key_name} requires at least 2 strategy arms for PBO, got {len(raw)}")
     matrix: dict[str, list[float]] = {}
     for name, series in raw.items():
         if not isinstance(series, list) or len(series) != expected_len:
-            continue
-        parsed = [_finite_float(x) for x in series]
-        if all(x is not None for x in parsed):
-            matrix[str(name)] = [float(x) for x in parsed if x is not None]
-    return matrix if len(matrix) >= 2 else None
+            raise ValueError(
+                f"{key_name}[{name!r}] must be a list of length {expected_len}, "
+                f"got {type(series).__name__} of length {len(series) if isinstance(series, list) else 'n/a'}"
+            )
+        parsed_arm: list[float] = []
+        for idx, item in enumerate(series):
+            val = _finite_float(item)
+            if val is None:
+                raise ValueError(f"{key_name}[{name!r}][{idx}] is not a finite number: {item!r}")
+            parsed_arm.append(val)
+        matrix[str(name)] = parsed_arm
+    return matrix
 
 
 def _extract_cv_inputs(
@@ -295,6 +310,10 @@ def _extract_cv_inputs(
             parsed_pairs.append(_extract_interval_pair(win))
         if all(pair is not None for pair in parsed_pairs):
             intervals = [pair for pair in parsed_pairs if pair is not None]
+        elif any(pair is not None for pair in parsed_pairs):
+            raise ValueError(
+                "windows contains partially populated timestamps; provide valid start/end timestamps for all windows"
+            )
         else:
             interval_source = "synthetic_ordinal"
             intervals = [
@@ -318,7 +337,12 @@ def _series_stats(values: Sequence[float]) -> tuple[float | None, float | None, 
         std = math.sqrt(max(0.0, var))
         if std > 1e-12:
             sharpe = mean / std
-    score = sharpe if sharpe is not None else mean
+            score = sharpe
+        else:
+            # Keep ranking units homogeneous with dimensionless Sharpe on >=2-sample folds.
+            score = math.copysign(1e12, mean) if abs(mean) > 1e-12 else 0.0
+    else:
+        score = mean
     return mean, sharpe, score
 
 
@@ -339,8 +363,10 @@ def _compute_cpcv_pbo(
 
     for sp in splits:
         if not sp.train_indices or not sp.test_indices:
-            skipped_splits += 1
-            continue
+            raise ValueError(
+                f"CPCV split {sp.split_id} has empty fold "
+                f"(train={len(sp.train_indices)}, test={len(sp.test_indices)})"
+            )
         is_scores: dict[str, float] = {}
         oos_scores: dict[str, float] = {}
         for name in names:
@@ -366,7 +392,13 @@ def _compute_cpcv_pbo(
     if evaluated_splits == 0:
         return None
 
-    pbo = math.fsum(w for value, w in logits if value <= 0.0) / evaluated_splits
+    pbo = (
+        math.fsum(
+            (0.5 * w if abs(value) <= 1e-12 else (w if value < 0.0 else 0.0))
+            for value, w in logits
+        )
+        / evaluated_splits
+    )
     cumulative = 0.0
     median_logit = 0.0
     for value, weight in sorted(logits):
@@ -403,6 +435,11 @@ def evaluate_purged_cv(
         raise ValueError(f"cv_embargo_ms must be >= 0, got {cv_embargo_ms}")
 
     intervals, returns, candidate_matrix, interval_source = _extract_cv_inputs(payload, arm=arm, suite=suite)
+    if interval_source == "synthetic_ordinal" and cv_embargo_ms > 0:
+        raise ValueError(
+            "cv_embargo_ms > 0 is invalid with synthetic_ordinal windows; "
+            "provide explicit timestamps via cv_samples, intervals, or window start/end ms"
+        )
     params: dict[str, Any]
     if cv_mode == "purged_kfold":
         cv = PurgedKFold(n_splits=cv_splits, embargo_ms=cv_embargo_ms)
@@ -426,6 +463,12 @@ def evaluate_purged_cv(
     oos_sums: list[float] = []
     oos_means: list[float] = []
     for sp in splits:
+        if not sp.train_indices or not sp.test_indices:
+            raise ValueError(
+                f"purged_cv split {sp.split_id} has empty fold "
+                f"(train={len(sp.train_indices)}, test={len(sp.test_indices)}); "
+                "reduce cv_embargo_ms or label horizon overlap"
+            )
         verify_split_isolation(intervals, sp.train_indices, sp.test_indices, embargo_ms=cv_embargo_ms)
         train_vals = [returns[i] for i in sp.train_indices]
         test_vals = [returns[i] for i in sp.test_indices]

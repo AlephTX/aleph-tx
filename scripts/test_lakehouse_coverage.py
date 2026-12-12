@@ -290,16 +290,90 @@ class LakehouseCoverageTests(unittest.TestCase):
 
             # Prove ZERO planted holdout/sealed/vault/w41-w46 or symlink paths were ever opened!
             for opened in opened_paths:
+                opened_str = str(opened)
                 self.assertFalse(
-                    is_forbidden_scope_text(Path(opened).relative_to(root).as_posix()),
-                    msg=f"Forbidden path was opened: {opened}",
+                    is_forbidden_scope_text(opened_str),
+                    msg=f"Forbidden path was opened: {opened_str}",
                 )
-                self.assertNotEqual(Path(opened), symlink_trap)
+                self.assertNotEqual(Path(opened_str).name, symlink_trap.name)
 
             # Prove ONLY the legitimate w35 selection_dev row was emitted.
             self.assertEqual(len(summary["rows"]), 1)
             self.assertEqual(summary["rows"][0]["window"], "w35")
             self.assertEqual(summary["rows"][0]["venue"], "lighter")
+
+            # Orbit P0-1: ancestor symlink into sealed holdout, direct forbidden root,
+            # and camelCase / dot / whitespace / zero-padded tokens must ALL fail closed.
+            sealed_root = root / "sealed_holdout_vault" / "w41_mirror"
+            sealed_dev = sealed_root / "selection_dev"
+            sealed_dev.mkdir(parents=True)
+            (sealed_dev / "m.json").write_text(
+                (dev_dir / "tokyo-crypto-w35.manifest.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            self.assertEqual(build_dev_coverage_summary(sealed_root)["rows"], [])
+            benign_link = root / "benign_mount"
+            benign_link.symlink_to(root / "sealed_holdout_vault", target_is_directory=True)
+            self.assertEqual(build_dev_coverage_summary(benign_link / "w41_mirror")["rows"], [])
+            for obfuscated in (
+                "w.41",
+                "window.41",
+                "window 41",
+                "hold.out",
+                "hold out",
+                "w041",
+                "window_041",
+                "tokyoW41",
+                "cryptoW42",
+                "rwaWindow43",
+            ):
+                self.assertTrue(is_forbidden_scope_text(obfuscated), msg=f"missed {obfuscated}")
+
+            # Orbit P2-1: duplicate merge preserves worst explicit status and Format B
+            # does not double-count venue-level disconnect fallbacks across sub-streams.
+            p2_root = root / "p2_checks"
+            p2_dev = p2_root / "selection_dev"
+            p2_dev.mkdir(parents=True)
+            for idx in (1, 2):
+                (p2_dev / f"dup_{idx}.json").write_text(
+                    json.dumps(
+                        {
+                            "split_role": "selection_dev",
+                            "window": "w35",
+                            "streams": [
+                                {
+                                    "venue": "lighter",
+                                    "stream": "bbo_quotes",
+                                    "coverage_pct": 99.8,
+                                    "gap_count": 0,
+                                    "max_gap_ms": 100,
+                                    "row_count": 5000,
+                                    "status": "degraded",
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            (p2_dev / "fmt_b_w38.json").write_text(
+                json.dumps(
+                    {
+                        "split_role": "selection_dev",
+                        "campaign_id": "tokyo-crypto-w38",
+                        "span_ms": TEN_HOUR_MS,
+                        "stream_record_counts": {
+                            "lighter:core:bbo_a": 1000,
+                            "lighter:core:bbo_b": 2000,
+                        },
+                        "disconnect_counts": {"lighter": 3},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            p2_sum = build_dev_coverage_summary(p2_root)
+            p2_by_key = {(r["window"], r["venue"], r["stream"]): r for r in p2_sum["rows"]}
+            self.assertEqual(p2_by_key[("w35", "lighter", "bbo_quotes")]["status"], "degraded")
+            self.assertEqual(p2_by_key[("w38", "lighter", "bbo_quotes")]["gap_count"], 3)
 
             # Requesting a forbidden window in allowed_windows fails closed!
             for bad_win in ("w41", "W42", "w_41", "window-43", "w46", "holdout_vault", "hold_out", "sealed_holdout"):

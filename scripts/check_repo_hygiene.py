@@ -203,11 +203,18 @@ _SENSITIVE_DEBUG_IDENT_RE = re.compile(
     re.IGNORECASE,
 )
 _BENIGN_DEBUG_FIELD_NAMES = frozenset({"api_key_index"})
-_DERIVE_DEBUG_RE = re.compile(r"^#\[derive\([^)]*\bDebug\b[^)]*\)\]$", re.DOTALL)
 _CFG_TEST_RE = re.compile(r"^#\[cfg\(\s*test\s*\)\]$", re.DOTALL)
-_TYPE_DECL_RE = re.compile(r"(?:pub(?:\s*\([^)]*\))?\s+)?(struct|enum)\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)")
-_NAMED_FIELD_RE = re.compile(r"^(?:pub(?:\s*\([^)]*\))?\s+)?(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*:")
+_CFG_ATTR_TEST_RE = re.compile(r"^cfg_attr\s*\(\s*test\s*,", re.DOTALL)
+_ATTR_DERIVE_DEBUG_RE = re.compile(r"(?:^|::|\b)derive\s*\([^)]*\bDebug\b", re.DOTALL)
+_TYPE_DECL_RE = re.compile(
+    r"(?:(?:\$[A-Za-z_][A-Za-z0-9_]*|pub(?:\s*\([^)]*\))?)\s+)?(struct|enum)\s+(?:r#)?(\$?[A-Za-z_][A-Za-z0-9_]*)"
+)
+_NAMED_FIELD_RE = re.compile(
+    r"^(?:(?:\$[A-Za-z_][A-Za-z0-9_]*|pub(?:\s*\([^)]*\))?)\s+)?(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*:"
+)
 _VARIANT_IDENT_RE = re.compile(r"^(?:r#)?([A-Za-z_][A-Za-z0-9_]*)")
+_RUST_IDENT_TOKEN_RE = re.compile(r"(?:r#)?([A-Za-z_][A-Za-z0-9_]*)")
+_TUPLE_SKIP_KEYWORDS = frozenset({"pub", "crate", "super", "self", "mut", "dyn", "impl", "const", "ref"})
 
 # Explicit minimal allowlist of verified non-secret public fields on existing Debug-derived types.
 # Format: `(repo_relative_path, type_name, field_name)`.
@@ -225,6 +232,47 @@ def _is_sensitive_debug_ident(ident: str) -> bool:
     if normalized in _BENIGN_DEBUG_FIELD_NAMES:
         return False
     return _SENSITIVE_DEBUG_IDENT_RE.search(normalized) is not None
+
+
+def _attr_derives_debug(attr: str) -> bool:
+    if not (attr.startswith("#[") and attr.endswith("]")):
+        return False
+    inner = attr[2:-1].strip()
+    if _CFG_ATTR_TEST_RE.match(inner):
+        return False
+    return _ATTR_DERIVE_DEBUG_RE.search(inner) is not None
+
+
+def _check_tuple_payload_types(
+    rel: str,
+    owner_label: str,
+    allow_owners: tuple[str, ...],
+    cleaned: str,
+    open_p: int,
+    close_p: int,
+    errors: list[str],
+) -> None:
+    for idx, (e_start, e_end) in enumerate(_split_top_level_commas(cleaned, open_p + 1, close_p)):
+        p = _strip_leading_attributes(cleaned, e_start)
+        if p >= e_end:
+            continue
+        snippet = cleaned[p:e_end]
+        for tm in _RUST_IDENT_TOKEN_RE.finditer(snippet):
+            tok = tm.group(1)
+            if tok in _TUPLE_SKIP_KEYWORDS or not _is_sensitive_debug_ident(tok):
+                continue
+            if any(
+                (rel, owner, str(idx)) in DEBUG_SECRET_FIELD_ALLOWLIST
+                or (rel, owner, tok) in DEBUG_SECRET_FIELD_ALLOWLIST
+                for owner in allow_owners
+            ):
+                continue
+            lineno = 1 + cleaned.count("\n", 0, p + tm.start(1))
+            errors.append(
+                f"{rel}:{lineno}: `{owner_label}.{idx}` derives `Debug` wrapping sensitive type `{tok}`; "
+                "implement manual redacted `fmt::Debug`"
+            )
+            break
 
 
 def _strip_rust_comments_and_literals(src: str) -> str:
@@ -443,7 +491,7 @@ def _check_debug_secret_fields(repo_root: Path, rust_paths: set[str], errors: li
             if any(_CFG_TEST_RE.match(a) for a in attrs):
                 i = _skip_item_body(cleaned, j)
                 continue
-            if not any(_DERIVE_DEBUG_RE.match(a) for a in attrs):
+            if not any(_attr_derives_debug(a) for a in attrs):
                 i = j
                 continue
             decl = _TYPE_DECL_RE.match(cleaned, j)
@@ -454,14 +502,39 @@ def _check_debug_secret_fields(repo_root: Path, rust_paths: set[str], errors: li
             # Advance past generics and optional `where` clause to `{`, `(`, or `;`.
             k = decl.end()
             angle = 0
+            paren = 0
+            bracket = 0
+            in_where = False
             while k < n:
                 ch = cleaned[k]
                 if ch == "<":
                     angle += 1
                 elif ch == ">" and angle > 0 and (k == decl.end() or cleaned[k - 1] not in ("-", "=")):
                     angle -= 1
-                elif angle == 0 and ch in "{(;":
-                    break
+                elif ch == "[":
+                    bracket += 1
+                elif ch == "]" and bracket > 0:
+                    bracket -= 1
+                elif angle == 0 and bracket == 0 and paren == 0:
+                    if ch in "{;":
+                        break
+                    if ch == "(" and not in_where:
+                        break
+                    if ch == "(":
+                        paren += 1
+                    elif (
+                        not in_where
+                        and cleaned.startswith("where", k)
+                        and (k == decl.end() or not (cleaned[k - 1].isalnum() or cleaned[k - 1] == "_"))
+                        and (k + 5 == n or not (cleaned[k + 5].isalnum() or cleaned[k + 5] == "_"))
+                    ):
+                        in_where = True
+                        k += 5
+                        continue
+                elif ch == "(":
+                    paren += 1
+                elif ch == ")" and paren > 0:
+                    paren -= 1
                 k += 1
             if k >= n or cleaned[k] == ";":
                 i = k + 1
@@ -475,6 +548,8 @@ def _check_debug_secret_fields(repo_root: Path, rust_paths: set[str], errors: li
                             f"{rel}:{lineno}: tuple struct `{type_name}` derives `Debug` with sensitive name; "
                             "implement manual redacted `fmt::Debug`"
                         )
+                elif kind == "struct" and end_p != -1:
+                    _check_tuple_payload_types(rel, type_name, (type_name,), cleaned, k, end_p, errors)
                 i = (end_p + 1) if end_p != -1 else n
                 continue
             # Braced struct or enum body.
@@ -510,6 +585,7 @@ def _check_debug_secret_fields(repo_root: Path, rust_paths: set[str], errors: li
                                 errors,
                             )
                     elif cleaned[after_v] == "(":
+                        v_paren_end = _find_matching_delim(cleaned, after_v, "(", ")")
                         if _is_sensitive_debug_ident(variant_name) and (
                             (rel, type_name, variant_name) not in DEBUG_SECRET_FIELD_ALLOWLIST
                         ):
@@ -517,6 +593,16 @@ def _check_debug_secret_fields(repo_root: Path, rust_paths: set[str], errors: li
                             errors.append(
                                 f"{rel}:{lineno}: enum tuple variant `{type_name}::{variant_name}` derives "
                                 "`Debug` with sensitive name; implement manual redacted `fmt::Debug`"
+                            )
+                        elif v_paren_end != -1 and v_paren_end < v_end:
+                            _check_tuple_payload_types(
+                                rel,
+                                f"{type_name}::{variant_name}",
+                                (f"{type_name}::{variant_name}", type_name),
+                                cleaned,
+                                after_v,
+                                v_paren_end,
+                                errors,
                             )
             i = end_b + 1
 

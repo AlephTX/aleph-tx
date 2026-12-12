@@ -198,12 +198,24 @@ struct Line<'a, T: Serialize> {
     body: T,
 }
 
-#[derive(Serialize)]
-struct SessionProvenance<'a, T: Serialize> {
-    git_commit: &'static str,
-    build_profile: &'static str,
-    #[serde(flatten)]
-    body: &'a T,
+fn session_body_with_provenance(
+    session: &impl Serialize,
+) -> std::io::Result<serde_json::Map<String, serde_json::Value>> {
+    let invalid = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
+    let mut map = match serde_json::to_value(session).map_err(|e| invalid(e.to_string()))? {
+        serde_json::Value::Object(map) => map,
+        _ => {
+            return Err(invalid(
+                "telemetry session must serialize as a JSON object".into(),
+            ));
+        }
+    };
+    for k in ["type", "ts_ms", "dropped", "git_commit", "build_profile"] {
+        map.remove(k);
+    }
+    map.insert("git_commit".into(), build_git_commit().into());
+    map.insert("build_profile".into(), build_profile().into());
+    Ok(map)
 }
 
 fn now_ms() -> u64 {
@@ -232,6 +244,7 @@ impl TelemetrySink {
         session_id: &str,
         session: &impl Serialize,
     ) -> std::io::Result<Self> {
+        let session_body = session_body_with_provenance(session)?;
         std::fs::create_dir_all(dir)?;
         let path = dir.join(format!("{session_id}.jsonl"));
         let file = OpenOptions::new()
@@ -240,16 +253,7 @@ impl TelemetrySink {
             .mode(0o640)
             .open(&path)?;
         let mut out = BufWriter::new(file);
-        write_line(
-            &mut out,
-            "session",
-            None,
-            SessionProvenance {
-                git_commit: build_git_commit(),
-                build_profile: build_profile(),
-                body: session,
-            },
-        )?;
+        write_line(&mut out, "session", None, session_body)?;
         out.flush()?;
         let (tx, rx) = sync_channel(CHANNEL_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));

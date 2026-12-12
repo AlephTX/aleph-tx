@@ -609,6 +609,28 @@ else:
             self.assertIn("SHA256SUMS verification failed", resumed.stderr)
             self.assertFalse((retry_dir / ".verified").exists())
 
+            # Truncated SHA256SUMS omitting a staged binary MUST fail closed on resumed activation.
+            trunc_lines = [
+                ln
+                for ln in (retry_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+                if "bin/lighter_inventory_mm" not in ln
+            ]
+            (retry_dir / "SHA256SUMS").write_text("\n".join(trunc_lines) + "\n", encoding="utf-8")
+            resumed_trunc = self._install(p, env, retry_rel, sha="e")
+            self.assertNotEqual(resumed_trunc.returncode, 0)
+            self.assertIn("file manifest mismatch", resumed_trunc.stderr)
+            self.assertFalse((retry_dir / ".verified").exists())
+
+            # Symlinked SHA256SUMS MUST fail closed.
+            sums_copy = Path(tmp) / "external_sums"
+            sums_copy.write_text((good_dir / "SHA256SUMS").read_text(encoding="utf-8"), encoding="utf-8")
+            (retry_dir / "SHA256SUMS").unlink()
+            (retry_dir / "SHA256SUMS").symlink_to(sums_copy)
+            resumed_sym = self._install(p, env, retry_rel, sha="e")
+            self.assertNotEqual(resumed_sym.returncode, 0)
+            self.assertIn("symlinked", resumed_sym.stderr)
+            self.assertFalse((retry_dir / ".verified").exists())
+
     def test_install_ldd_gate_fails_closed_on_missing_shared_library_before_switching_current(self) -> None:
         with exec_safe_tempdir() as tmp:
             p = self._prepare_fixture(Path(tmp))
@@ -616,8 +638,9 @@ else:
             mode_file.write_text("ok", encoding="utf-8")
             env = self._base_env(p, mode_file)
             env["ALEPH_INSTALL_CHECK_LDD"] = "1"
+            env["LANG"] = "ja_JP.UTF-8"
 
-            # Fake healthy `ldd` that verifies LD_LIBRARY_PATH includes $release/lib.
+            # Fake healthy `ldd` that verifies LC_ALL=C and LD_LIBRARY_PATH includes $release/lib.
             ldd_log = Path(tmp) / "ldd.log"
             _make_exe(
                 p["fake_bin"] / "ldd",
@@ -625,8 +648,9 @@ else:
 import os, pathlib, sys
 target = sys.argv[1]
 ld_path = os.environ.get("LD_LIBRARY_PATH", "")
+lc_all = os.environ.get("LC_ALL", "")
 with open({str(ldd_log)!r}, "a", encoding="utf-8") as handle:
-    handle.write(f"{{target}}|{{ld_path}}\\n")
+    handle.write(f"{{target}}|{{ld_path}}|{{lc_all}}\\n")
 if pathlib.Path({str(mode_file)!r}).read_text(encoding="utf-8").strip() == "ldd_missing":
     print("\\tliblighter_missing.so => not found")
     sys.exit(0)
@@ -641,6 +665,8 @@ sys.exit(0)
             good_dir = p["opt_root"] / "releases" / good_rel
             logged = ldd_log.read_text(encoding="utf-8")
             self.assertIn(str(good_dir / "lib"), logged)
+            self.assertIn("|C\n", logged)
+            self.assertIn(str(good_dir / "lib" / "lighter-signer-linux-amd64.so"), logged)
 
             # Now simulate a missing shared library reported by ldd -> MUST fail before switching current.
             mode_file.write_text("ldd_missing", encoding="utf-8")
