@@ -1,12 +1,12 @@
 //! Deterministic 10,000-step randomized invariant fuzzers for `UnifiedOms`,
-//! durable dual-leg `ExecutionJournal`, and lock-free `ShmReader` Seqlock concurrency.
+//! durable dual-leg `DurableAntLedger`, and lock-free `ShmReader` Seqlock concurrency.
 
 use crate::execution::{
     LatencyTrace, OmsFill, OmsOrderIdRef, OmsRejectedRequest, OmsSide, OmsTimeInForce, UnifiedOms,
     VenueId, VenueMarketId,
 };
 use crate::hedging::durable::{
-    ExecutionFill, ExecutionJournal, LegIdentity, LegLimits, OrderAcknowledgement, OrderTerminal,
+    DurableAntLedger, ExecutionFill, LegIdentity, LegLimits, OrderAcknowledgement, OrderTerminal,
     PositionEvidence, Reconciliation, SessionSpec, VenuePriceRules, audit_journal,
 };
 use crate::hedging::{HedgeSide, Leg, OrderIntent, OrderStatus};
@@ -305,7 +305,7 @@ fn durable_journal_randomized_persistence_and_recovery_invariants() {
     let temp = TempDirGuard::new("durable");
     let spec = durable_spec();
     let mut journal =
-        ExecutionJournal::create(&temp.0, spec.clone(), 100).expect("create durable journal");
+        DurableAntLedger::create(&temp.0, spec.clone(), 100).expect("create durable journal");
 
     let mut now_us = 1_000_u64;
     let mut rng = SplitMix64::new(0xD0BA_1E55_0002);
@@ -313,7 +313,7 @@ fn durable_journal_randomized_persistence_and_recovery_invariants() {
     let mut covered_trades: [Vec<String>; 2] = [Vec::new(), Vec::new()];
     let mut next_id = 0_u64;
 
-    let do_reconcile = |j: &mut ExecutionJournal, trades: &[Vec<String>; 2], ts: &mut u64| {
+    let do_reconcile = |j: &mut DurableAntLedger, trades: &[Vec<String>; 2], ts: &mut u64| {
         *ts += 10;
         let proof = Reconciliation {
             observed_sequence: j.sequence(),
@@ -493,7 +493,7 @@ fn durable_journal_randomized_persistence_and_recovery_invariants() {
     let audit = audit_journal(&temp.0, &spec).expect("audit succeeds");
     assert!(!audit.restart_allowed);
     let recovered =
-        ExecutionJournal::recover(&temp.0, &spec, now_us + 10).expect("recover succeeds");
+        DurableAntLedger::recover(&temp.0, &spec, now_us + 10).expect("recover succeeds");
     assert_eq!(recovered.positions(), final_positions);
 }
 

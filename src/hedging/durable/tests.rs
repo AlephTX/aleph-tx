@@ -69,13 +69,13 @@ impl Drop for Temp {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-fn journal() -> (Temp, ExecutionJournal) {
+fn journal() -> (Temp, DurableAntLedger) {
     let temp = Temp::new();
-    let mut j = ExecutionJournal::create(&temp.0, spec(), 100).unwrap();
+    let mut j = DurableAntLedger::create(&temp.0, spec(), 100).unwrap();
     reconcile(&mut j);
     (temp, j)
 }
-fn at(j: &ExecutionJournal) -> u64 {
+fn at(j: &DurableAntLedger) -> u64 {
     j.ledger.written_at_us.max(j.recovery_after_us) + 10
 }
 fn intent(id: &str, leg: Leg, side: HedgeSide, quantity: &str) -> OrderIntent {
@@ -96,7 +96,7 @@ fn intent(id: &str, leg: Leg, side: HedgeSide, quantity: &str) -> OrderIntent {
     }
 }
 fn prepare(
-    j: &mut ExecutionJournal,
+    j: &mut DurableAntLedger,
     id: &str,
     leg: Leg,
     side: HedgeSide,
@@ -106,7 +106,7 @@ fn prepare(
     let bound = (side == HedgeSide::Sell).then_some(order.limit_price);
     j.prepare_intent(order, false, bound, at(j)).unwrap()
 }
-fn ack(j: &mut ExecutionJournal, id: &str) {
+fn ack(j: &mut DurableAntLedger, id: &str) {
     let i = index(j.ledger.orders[id].prepared.intent.leg);
     j.acknowledge(
         OrderAcknowledgement {
@@ -119,7 +119,7 @@ fn ack(j: &mut ExecutionJournal, id: &str) {
     .unwrap();
 }
 fn fill(
-    j: &ExecutionJournal,
+    j: &DurableAntLedger,
     id: &str,
     trade: &str,
     quantity: &str,
@@ -139,7 +139,7 @@ fn fill(
     }
 }
 fn terminal(
-    j: &mut ExecutionJournal,
+    j: &mut DurableAntLedger,
     id: &str,
     quantity: &str,
     status: OrderStatus,
@@ -160,7 +160,7 @@ fn terminal(
     )
     .unwrap();
 }
-fn proof(j: &ExecutionJournal) -> Reconciliation {
+fn proof(j: &DurableAntLedger) -> Reconciliation {
     Reconciliation {
         observed_sequence: j.sequence(),
         legs: std::array::from_fn(|i| {
@@ -199,7 +199,7 @@ fn proof(j: &ExecutionJournal) -> Reconciliation {
         }),
     }
 }
-fn reconcile(j: &mut ExecutionJournal) {
+fn reconcile(j: &mut DurableAntLedger) {
     j.reconcile(proof(j), at(j) + 2).unwrap();
 }
 fn file_path(temp: &Temp, spec: &SessionSpec) -> PathBuf {
@@ -361,7 +361,7 @@ fn recovery_never_resubmits_and_old_reconciliation_cannot_unlock_it() {
     let old = proof(&j);
     let spec = j.ledger.spec.clone();
     drop(j);
-    let mut recovered = ExecutionJournal::recover(&temp.0, &spec, 10_000).unwrap();
+    let mut recovered = DurableAntLedger::recover(&temp.0, &spec, 10_000).unwrap();
     assert!(recovered.requires_reconciliation());
     assert_eq!(
         recovered.prepared_orders()[0].wire_client_id,
@@ -398,7 +398,7 @@ fn ack_loss_and_empty_open_order_lists_do_not_authorize_resume() {
     j.mark_uncertain("p1", at(&j)).unwrap();
     let spec = j.ledger.spec.clone();
     drop(j);
-    let mut recovered = ExecutionJournal::recover(&temp.0, &spec, 1000).unwrap();
+    let mut recovered = DurableAntLedger::recover(&temp.0, &spec, 1000).unwrap();
     let mut p = proof(&recovered);
     for leg in &mut p.legs {
         leg.request_started_us = 1001;
@@ -435,7 +435,7 @@ fn identity_stale_clock_and_incomplete_watermark_fail_closed() {
 fn first_checkpoint_requires_positive_coverage_on_each_venue() {
     for leg in 0..2 {
         let temp = Temp::new();
-        let mut j = ExecutionJournal::create(&temp.0, spec(), 100).unwrap();
+        let mut j = DurableAntLedger::create(&temp.0, spec(), 100).unwrap();
         let mut p = proof(&j);
         p.legs[leg].fills_complete_through_venue_us = 0;
         let before = j.sequence();
@@ -456,7 +456,7 @@ fn recovered_watermarks_are_monotone_by_venue_and_by_source() {
         j.reconcile(anchor, at(&j) + 2).unwrap();
         let spec = j.ledger.spec.clone();
         drop(j);
-        let mut j = ExecutionJournal::recover(&temp.0, &spec, 2000).unwrap();
+        let mut j = DurableAntLedger::recover(&temp.0, &spec, 2000).unwrap();
         let before = j.sequence();
         for (position, fills) in [(999, 900), (1000, 899), (1001, 0)] {
             let mut p = proof(&j);
@@ -490,7 +490,7 @@ fn legacy_checkpoints_remain_auditable_and_cannot_lower_recovery_watermarks() {
     let spec = j.ledger.spec.clone();
     drop(j);
     assert!(!audit_journal(&temp.0, &spec).unwrap().restart_allowed);
-    let mut j = ExecutionJournal::recover(&temp.0, &spec, 2000).unwrap();
+    let mut j = DurableAntLedger::recover(&temp.0, &spec, 2000).unwrap();
     for (position, fills) in [(1099, 900), (1100, 899)] {
         let mut p = proof(&j);
         p.legs[0].position_venue_at_us = position;
@@ -524,7 +524,7 @@ fn account_writer_lock_covers_other_sessions_and_reader_is_read_only() {
     let (temp, j) = journal();
     let mut another = j.ledger.spec.clone();
     another.session_id = uuid::Uuid::new_v4().to_string();
-    assert!(ExecutionJournal::create(&temp.0, another, 1000).is_err());
+    assert!(DurableAntLedger::create(&temp.0, another, 1000).is_err());
     assert!(audit_journal(&temp.0, &j.ledger.spec).is_err());
     let spec = j.ledger.spec.clone();
     let path = file_path(&temp, &spec);
@@ -553,7 +553,7 @@ fn torn_checksum_or_reordered_records_are_rejected_without_truncation() {
             bad = [lines[1], lines[0]].concat();
         }
         fs::write(&path, &bad).unwrap();
-        assert!(ExecutionJournal::recover(&temp.0, &spec, 1000).is_err());
+        assert!(DurableAntLedger::recover(&temp.0, &spec, 1000).is_err());
         assert_eq!(fs::read(&path).unwrap(), bad);
     }
 }
@@ -573,7 +573,7 @@ fn committed_markers_detect_loss_of_a_complete_last_record() {
         + 1;
     let valid_prefix = &bytes[..previous_end];
     fs::write(&path, valid_prefix).unwrap();
-    assert!(ExecutionJournal::recover(&temp.0, &spec, 1000).is_err());
+    assert!(DurableAntLedger::recover(&temp.0, &spec, 1000).is_err());
     assert!(audit_journal(&temp.0, &spec).is_err());
     assert_eq!(fs::read(path).unwrap(), valid_prefix);
 }
@@ -592,7 +592,7 @@ fn crash_between_marker_updates_replays_the_full_wal_behind_a_barrier() {
     drop(j);
     // One account published the new tip; the other still has the old tip.
     fs::write(&marker, before).unwrap();
-    let recovered = ExecutionJournal::recover(&temp.0, &spec, 1000).unwrap();
+    let recovered = DurableAntLedger::recover(&temp.0, &spec, 1000).unwrap();
     assert!(recovered.requires_reconciliation());
     assert!(recovered.prepared_orders() == vec![prepared]);
     assert_eq!(recovered.exposure().unwrap().1.maximum_base, d("1"));
@@ -629,7 +629,7 @@ fn marker_publication_failure_never_returns_a_dispatchable_intent() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let recovered = ExecutionJournal::recover(&temp.0, &spec, 1000).unwrap();
+    let recovered = DurableAntLedger::recover(&temp.0, &spec, 1000).unwrap();
     assert!(recovered.requires_reconciliation());
     // It might have been sent by a crashed caller: recovery reserves it even
     // though this particular caller never received a successful prepare.
@@ -643,7 +643,7 @@ fn wrong_session_identity_cannot_recover_a_valid_file() {
     let mut expected = j.ledger.spec.clone();
     drop(j);
     expected.legs[0].identity.market_id = 89;
-    assert!(ExecutionJournal::recover(&temp.0, &expected, 1000).is_err());
+    assert!(DurableAntLedger::recover(&temp.0, &expected, 1000).is_err());
 }
 
 struct FailingSink {
@@ -685,7 +685,7 @@ fn write_or_sync_failure_never_returns_an_intent_and_poison_stops_all_later_writ
             fail_sync: fail_sync.clone(),
             calls: calls.clone(),
         }));
-        let mut j = ExecutionJournal {
+        let mut j = DurableAntLedger {
             ledger: Ledger::new(spec.clone()).unwrap(),
             writer,
             recovery_required: true,
@@ -762,8 +762,8 @@ fn crash_cannot_be_bypassed_by_creating_a_new_session_uuid() {
     let mut new = old.clone();
     new.session_id = uuid::Uuid::new_v4().to_string();
     drop(j);
-    assert!(ExecutionJournal::create(&temp.0, new, 1000).is_err());
-    let recovered = ExecutionJournal::recover(&temp.0, &old, 1000).unwrap();
+    assert!(DurableAntLedger::create(&temp.0, new, 1000).is_err());
+    let recovered = DurableAntLedger::recover(&temp.0, &old, 1000).unwrap();
     assert!(recovered.requires_reconciliation());
     assert_eq!(recovered.prepared_orders().len(), 1);
 }
@@ -787,7 +787,7 @@ fn only_a_durable_fully_flat_close_releases_account_markers() {
     let bytes = fs::read(file_path(&temp, &original)).unwrap();
     let mut next = original.clone();
     next.session_id = uuid::Uuid::new_v4().to_string();
-    let next_writer = ExecutionJournal::create(&temp.0, next, 1000).unwrap();
+    let next_writer = DurableAntLedger::create(&temp.0, next, 1000).unwrap();
     assert!(next_writer.requires_reconciliation());
     assert_eq!(fs::read(file_path(&temp, &original)).unwrap(), bytes);
 }
@@ -820,13 +820,13 @@ fn crash_between_closed_record_and_marker_cleanup_can_finish_without_resuming() 
         .find(|p| p.to_string_lossy().ends_with(".active.json"))
         .unwrap();
     fs::remove_file(lock).unwrap(); // synthetic crash after clearing only one marker
-    let mut recovered = ExecutionJournal::recover(&temp.0, &spec, 1000).unwrap();
+    let mut recovered = DurableAntLedger::recover(&temp.0, &spec, 1000).unwrap();
     assert!(recovered.requires_reconciliation());
     recovered.close_session(1001).unwrap();
     drop(recovered);
     let mut next = spec;
     next.session_id = uuid::Uuid::new_v4().to_string();
-    assert!(ExecutionJournal::create(&temp.0, next, 1100).is_ok());
+    assert!(DurableAntLedger::create(&temp.0, next, 1100).is_ok());
 }
 
 #[test]
@@ -963,7 +963,7 @@ fn r3_arcus_tiered_ticks_and_hyperliquid_price_precision_are_enforced() {
         ],
     };
     let temp = Temp::new();
-    let mut j = ExecutionJournal::create(&temp.0, s, 100).unwrap();
+    let mut j = DurableAntLedger::create(&temp.0, s, 100).unwrap();
     reconcile(&mut j);
 
     // Invalid price attempts fail without advancing sequence; ledger is flat so reconcile clears.
@@ -1021,7 +1021,7 @@ fn r3_quote_budget_reserves_worst_limit_plus_fee_and_quarantines_unsettled_gains
     s.legs[1].quote_budget = d("501.224100");
     s.legs[1].max_fee_rate = d("0.0005");
     let temp = Temp::new();
-    let mut j = ExecutionJournal::create(&temp.0, s, 100).unwrap();
+    let mut j = DurableAntLedger::create(&temp.0, s, 100).unwrap();
     reconcile(&mut j);
 
     // 5 * 100.23 * 1.0005 = 501.400575 > 501.224100 -> rejected.
@@ -1258,14 +1258,14 @@ fn r3_schema_1_legacy_audit_and_closed_cleanup_remain_compatible() {
     assert_eq!(audited.records, 6);
     assert_eq!(audited.unverified_orders, 0);
 
-    let mut recovered = ExecutionJournal::recover(&temp.0, &s_compat, 2100).unwrap();
+    let mut recovered = DurableAntLedger::recover(&temp.0, &s_compat, 2100).unwrap();
     assert!(recovered.requires_reconciliation());
     recovered.close_session(2101).unwrap();
     drop(recovered);
 
     let mut next = s_compat;
     next.session_id = uuid::Uuid::new_v4().to_string();
-    assert!(ExecutionJournal::create(&temp.0, next, 2200).is_ok());
+    assert!(DurableAntLedger::create(&temp.0, next, 2200).is_ok());
 }
 
 #[test]
@@ -1273,7 +1273,7 @@ fn r4_new_close_checks_earliest_reconciliation_receipt_timestamp() {
     let mut s = spec();
     s.max_observation_age_us = 1_000_000;
     let temp = Temp::new();
-    let mut j = ExecutionJournal::create(&temp.0, s, 1_000_000).unwrap();
+    let mut j = DurableAntLedger::create(&temp.0, s, 1_000_000).unwrap();
 
     // Leg 0 receipt at 1_100_000, Leg 1 receipt at 1_900_000, reconcile written at 2_000_000:
     // Reconcile passes (2_000_000 - 1_100_000 = 900_000 <= 1_000_000).
@@ -1351,11 +1351,11 @@ fn r5_concurrent_account_lock_creation_tolerates_already_exists_and_rejects_syml
         let b2 = Arc::clone(&barrier2);
         let h1 = std::thread::spawn(move || {
             b1.wait();
-            ExecutionJournal::create(&dir1, s1, 100)
+            DurableAntLedger::create(&dir1, s1, 100)
         });
         let h2 = std::thread::spawn(move || {
             b2.wait();
-            ExecutionJournal::create(&dir2, s2, 100)
+            DurableAntLedger::create(&dir2, s2, 100)
         });
         let r1 = h1.join().unwrap();
         let r2 = h2.join().unwrap();
@@ -1494,9 +1494,9 @@ fn r3a_sell_requires_outer_price_bound_and_recovers_on_price_improvement_breach(
     }
 }
 
-fn journal_with(spec: SessionSpec) -> (Temp, ExecutionJournal) {
+fn journal_with(spec: SessionSpec) -> (Temp, DurableAntLedger) {
     let temp = Temp::new();
-    let mut j = ExecutionJournal::create(&temp.0, spec, 100).unwrap();
+    let mut j = DurableAntLedger::create(&temp.0, spec, 100).unwrap();
     reconcile(&mut j);
     (temp, j)
 }
@@ -1649,7 +1649,7 @@ fn r4_schema_2_replay_and_audit_enforce_close_receipt_freshness() {
     #[cfg(unix)]
     {
         assert!(audit_journal(&stale_temp.0, &s).is_err());
-        assert!(ExecutionJournal::recover(&stale_temp.0, &s, 2100).is_err());
+        assert!(DurableAntLedger::recover(&stale_temp.0, &s, 2100).is_err());
     }
 
     // Fresh close in schema 2 (earliest receipt gap 800 <= 1000): both audit and recover accept.
@@ -1659,12 +1659,12 @@ fn r4_schema_2_replay_and_audit_enforce_close_receipt_freshness() {
         let audited = audit_journal(&fresh_temp.0, &s).unwrap();
         assert!(!audited.restart_allowed);
         assert_eq!(audited.records, 3);
-        let recovered = ExecutionJournal::recover(&fresh_temp.0, &s, 2100).unwrap();
+        let recovered = DurableAntLedger::recover(&fresh_temp.0, &s, 2100).unwrap();
         assert!(recovered.requires_reconciliation());
     }
 }
 
-fn fin_at(j: &ExecutionJournal) -> u64 {
+fn fin_at(j: &DurableAntLedger) -> u64 {
     j.ledger
         .written_at_us
         .max(j.recovery_after_us)
@@ -1673,7 +1673,7 @@ fn fin_at(j: &ExecutionJournal) -> u64 {
 }
 
 fn financial_proof(
-    j: &ExecutionJournal,
+    j: &DurableAntLedger,
     leg0_cost: &str,
     leg1_cost: &str,
 ) -> FinancialReconciliation {
@@ -1716,7 +1716,7 @@ fn r3_unconverted_non_quote_fee_keeps_financial_barrier_across_position_reconcil
     let temp = Temp::new();
     let mut s = spec();
     s.legs[0].quote_budget = d("200");
-    let mut j = ExecutionJournal::create(&temp.0, s.clone(), 100).unwrap();
+    let mut j = DurableAntLedger::create(&temp.0, s.clone(), 100).unwrap();
     reconcile(&mut j);
 
     prepare(&mut j, "p-open", Leg::Primary, HedgeSide::Buy, "1");
@@ -1787,7 +1787,7 @@ fn r3_unconverted_non_quote_fee_keeps_financial_barrier_across_position_reconcil
         BTreeMap::from([((0, "OTHER".into()), d("1"))])
     );
 
-    let mut recovered = ExecutionJournal::recover(&temp.0, &s, reopen_ts).unwrap();
+    let mut recovered = DurableAntLedger::recover(&temp.0, &s, reopen_ts).unwrap();
     assert!(recovered.requires_reconciliation());
     assert!(recovered.requires_financial_reconciliation());
     assert_eq!(
@@ -1814,7 +1814,7 @@ fn r3_financial_reconciliation_validates_bounds_is_independent_and_persists_quot
     let temp = Temp::new();
     let mut s = spec();
     s.legs[0].quote_budget = d("150");
-    let mut j = ExecutionJournal::create(&temp.0, s.clone(), 100).unwrap();
+    let mut j = DurableAntLedger::create(&temp.0, s.clone(), 100).unwrap();
     reconcile(&mut j);
 
     prepare(&mut j, "p1", Leg::Primary, HedgeSide::Buy, "1");
@@ -1958,7 +1958,7 @@ fn r3_financial_reconciliation_validates_bounds_is_independent_and_persists_quot
     assert!(!audited.financial_reconciliation_required);
     assert!(audited.unconverted_fees_by_asset.is_empty());
 
-    let recovered = ExecutionJournal::recover(&temp.0, &s, check_recover_ts).unwrap();
+    let recovered = DurableAntLedger::recover(&temp.0, &s, check_recover_ts).unwrap();
     assert!(!recovered.requires_financial_reconciliation());
     assert_eq!(recovered.available_quote().unwrap()[0], d("120"));
 }
@@ -2129,7 +2129,7 @@ fn r3_replay_and_audit_reject_unconverted_risk_increase_and_tampered_close() {
         err1.contains("Financial fee reconciliation required before increasing exposure"),
         "unexpected audit error: {err1}"
     );
-    assert!(ExecutionJournal::recover(&bad_risk_increase.0, &s, 700).is_err());
+    assert!(DurableAntLedger::recover(&bad_risk_increase.0, &s, 700).is_err());
 
     // Case 2: Tampered schema 3 WAL closes session flat without reconciling +1 OTHER financial charge.
     let close_order = PreparedOrder {
@@ -2194,7 +2194,7 @@ fn r3_replay_and_audit_reject_unconverted_risk_increase_and_tampered_close() {
         err2.contains("Session close requires resolved financial fee charges"),
         "unexpected close audit error: {err2}"
     );
-    assert!(ExecutionJournal::recover(&bad_close.0, &s, 800).is_err());
+    assert!(DurableAntLedger::recover(&bad_close.0, &s, 800).is_err());
 }
 
 #[cfg(unix)]
@@ -2315,7 +2315,7 @@ fn r3_schema_2_historical_journals_remain_auditable_and_enforce_dual_gates_after
         BTreeMap::from([((0, "OTHER".into()), d("1"))])
     );
 
-    let mut recovered_closed = ExecutionJournal::recover(&closed_v2.0, &s, 800).unwrap();
+    let mut recovered_closed = DurableAntLedger::recover(&closed_v2.0, &s, 800).unwrap();
     assert!(recovered_closed.requires_reconciliation());
     assert!(recovered_closed.requires_financial_reconciliation());
     assert_eq!(
@@ -2382,7 +2382,7 @@ fn r3_schema_2_historical_journals_remain_auditable_and_enforce_dual_gates_after
         BTreeMap::from([((0, "OTHER".into()), d("1"))])
     );
 
-    let mut active = ExecutionJournal::recover(&active_v2.0, &s, 700).unwrap();
+    let mut active = DurableAntLedger::recover(&active_v2.0, &s, 700).unwrap();
     assert!(active.requires_reconciliation());
     assert!(active.requires_financial_reconciliation());
 
@@ -2452,5 +2452,5 @@ fn r3_schema_2_historical_journals_remain_auditable_and_enforce_dual_gates_after
     assert!(!post_close_audit.restart_allowed);
     assert!(!post_close_audit.financial_reconciliation_required);
     assert!(post_close_audit.unconverted_fees_by_asset.is_empty());
-    assert!(ExecutionJournal::recover(&active_v2.0, &s, final_ts).is_ok());
+    assert!(DurableAntLedger::recover(&active_v2.0, &s, final_ts).is_ok());
 }

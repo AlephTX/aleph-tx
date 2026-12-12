@@ -1,7 +1,7 @@
 use super::*;
 use crate::hedging::{
     OrderIntent,
-    durable::{ExecutionJournal, LegLimits, PositionEvidence, Reconciliation, VenuePriceRules},
+    durable::{DurableAntLedger, LegLimits, PositionEvidence, Reconciliation, VenuePriceRules},
 };
 use serde_json::{Value, json};
 fn d(v: &str) -> Decimal {
@@ -432,7 +432,7 @@ fn normalized_hl_fill_reaches_durable_ledger_without_synthetic_ack_fills() {
     let s = spec();
     let path =
         std::env::temp_dir().join(format!("aleph-native-synthetic-{}", uuid::Uuid::new_v4()));
-    let mut j = ExecutionJournal::create(&path, s.clone(), US - 1000).unwrap();
+    let mut j = DurableAntLedger::create(&path, s.clone(), US - 1000).unwrap();
     let proof = Reconciliation {
         observed_sequence: j.sequence(),
         legs: s.legs.clone().map(|l| PositionEvidence {
@@ -502,7 +502,7 @@ fn pending_cancel_is_an_acknowledgement_not_terminal_evidence() {
 fn normalized_same_ms_hl_multi_fill_ioc_does_not_halt_session() {
     let s = spec();
     let path = std::env::temp_dir().join(format!("aleph-native-same-ms-{}", uuid::Uuid::new_v4()));
-    let mut j = ExecutionJournal::create(&path, s.clone(), US - 1000).unwrap();
+    let mut j = DurableAntLedger::create(&path, s.clone(), US - 1000).unwrap();
     let proof = Reconciliation {
         observed_sequence: j.sequence(),
         legs: s.legs.clone().map(|l| PositionEvidence {

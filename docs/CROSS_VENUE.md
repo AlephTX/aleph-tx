@@ -169,7 +169,7 @@ integration and current evidence.
 
 ### ANT durable execution ledger (offline boundary)
 
-`hedging::durable::ExecutionJournal` adds an independent Arcus ANT / TradeXYZ
+`hedging::durable::DurableAntLedger` adds an independent Arcus ANT / TradeXYZ
 `xyz:ANT` execution ledger. It reuses `OrderIntent`, `Leg`, `HedgeSide` and
 `OrderStatus`; the existing IOC `HedgeMachine` and Lighter journal schema are
 unchanged. There is no live coordinator, signer, dispatch loop or CLI promotion.

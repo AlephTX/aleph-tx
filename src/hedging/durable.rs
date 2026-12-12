@@ -977,7 +977,7 @@ impl Ledger {
 /// Blocking disk operations belong on a dedicated execution writer, never the
 /// hot quote path. All persisted records may contain private activity: store in
 /// an owner-only directory outside Git. No method prints record contents.
-pub struct ExecutionJournal {
+pub struct DurableAntLedger {
     ledger: Ledger,
     writer: storage::Writer,
     recovery_required: bool,
@@ -985,7 +985,7 @@ pub struct ExecutionJournal {
     financial_recovery_after_us: u64,
 }
 
-impl ExecutionJournal {
+impl DurableAntLedger {
     pub fn create(directory: &Path, spec: SessionSpec, now_us: u64) -> Result<Self> {
         let ledger = Ledger::new(spec.clone())?;
         let writer = storage::Writer::create(directory, &spec)?;
