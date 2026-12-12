@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -66,6 +68,8 @@ func main() {
 		}
 		defer eventBuffer.Close()
 		log.Printf("📡 Event ring buffer V1 (legacy opt-in): %s (~64 KB)", shm.Path("aleph-events"))
+	} else if err := cleanupStaleLegacyV1Ring(shm.Path("aleph-events")); err != nil {
+		log.Printf("⚠️ failed to remove stale legacy V1 event ring %s: %v", shm.Path("aleph-events"), err)
 	}
 
 	// Create V2 event ring buffer for per-order tracking (~128 KB)
@@ -207,10 +211,19 @@ func main() {
 }
 
 func parseLegacyV1EventsEnabled(raw string) (bool, error) {
-	if raw == "" {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
 		return false, nil
 	}
-	return strconv.ParseBool(raw)
+	return strconv.ParseBool(trimmed)
+}
+
+func cleanupStaleLegacyV1Ring(path string) error {
+	err := os.Remove(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func startLighterPrivate(ctx context.Context, wg *sync.WaitGroup, ltCfg config.ExchangeConfig, eventBufferV2 *shm.EventRingBufferV2, accountStats *shm.AccountStatsWriter) {

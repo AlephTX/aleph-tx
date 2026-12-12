@@ -249,4 +249,90 @@ fn conservative_queue_passive_never_fills_single_frame_advances_on_trades_and_ha
     assert_eq!(r_can.sim_fills, 0);
     assert_eq!(r_can.cancel_in_flight_fills(), 0);
     assert!(!r_can.has_resting_leg1());
+
+    // Scenario 4: Entry-timestamp trade (ts_ms == posted_ms) is ignored, corrupt/crossed
+    // book does NOT hallucinate book-through fill, multi-print partial CIF fills settle
+    // cleanly on flush_resting_leg1 with cancel_in_flight_fills == 1 <= sim_fills, and
+    // default ConservativeQueuePassive uses non-zero cancel latency (300ms) on wait timeout.
+    let mut r_edge = make_runner();
+    assert_eq!(r_edge.effective_passive_cancel_latency_ms(), 300);
+    let _ = r_edge
+        .step_books(&arc_book, &lt_book, t0 + 20, 20_000_000)
+        .unwrap();
+    // Same-ms trade (ts_ms == posted_ms == t0 + 20) MUST be ignored.
+    let same_ms = ShadowTradePrint {
+        ts_ms: t0 + 20,
+        is_buy_aggressor: !is_buy,
+        price: through_px,
+        qty,
+    };
+    let _ = r_edge
+        .on_passive_trade_print(same_ms, &arc_book, &lt_book, 20_000_000)
+        .unwrap();
+    assert_eq!(r_edge.sim_fills, 0);
+    assert!(r_edge.has_resting_leg1());
+
+    // Corrupt/crossed book (ask_px == 0) MUST NOT trigger book-through fill.
+    let mut bad_book = arc_book.clone();
+    bad_book.ask_px = Decimal::ZERO;
+    let (hold_bad, _) = r_edge
+        .step_books(&bad_book, &lt_book, t0 + 30, 30_000_000)
+        .unwrap();
+    assert!(matches!(
+        hold_bad,
+        SequentialAction::Hold {
+            reason: "shadow_passive_leg1_resting"
+        }
+    ));
+    assert_eq!(r_edge.sim_fills, 0);
+
+    // Wait deadline at t0 + 20 + 2500 enters PendingCancel (300ms default latency) instead of 0ms instant cancel.
+    let (hold_wait, _) = r_edge
+        .step_books(&arc_book, &lt_book, t0 + 2_520, 2_520_000_000)
+        .unwrap();
+    assert!(matches!(
+        hold_wait,
+        SequentialAction::Hold {
+            reason: "shadow_passive_leg1_resting"
+        }
+    ));
+    assert!(r_edge.has_resting_leg1());
+
+    // Two partial CIF trade-through fills arrive before cancel_effective_ms (t0 + 2_820),
+    // then session exits early and calls flush_resting_leg1 -> partial fills are settled & hedged.
+    let half_chunk = (qty / dec("3")).round_dp(2).max(dec("0.01"));
+    for (idx, dt) in [(0_u64, 50_u64), (1, 100)] {
+        let partial = ShadowTradePrint {
+            ts_ms: t0 + 2_520 + dt,
+            is_buy_aggressor: !is_buy,
+            price: through_px,
+            qty: half_chunk,
+        };
+        let recs_p = r_edge
+            .on_passive_trade_print(partial, &arc_book, &lt_book, (2_520 + dt) * 1_000_000)
+            .unwrap();
+        assert!(
+            recs_p.is_empty(),
+            "partial chunk {idx} stays resting until completion/flush"
+        );
+    }
+    let flushed = r_edge
+        .flush_resting_leg1(&arc_book, &lt_book, t0 + 2_650, 2_650_000_000)
+        .unwrap();
+    assert!(!r_edge.has_resting_leg1());
+    assert_eq!(
+        r_edge.cancel_in_flight_fills(),
+        1,
+        "CIF counted once per settled Leg 1"
+    );
+    assert_eq!(
+        r_edge.sim_fills, 2,
+        "flushed partial Leg 1 must trigger Leg 2 hedge"
+    );
+    assert!(r_edge.cancel_in_flight_fills() <= r_edge.sim_fills);
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(
+        r_edge.engine.inv_entropy() + r_edge.engine.inv_lighter(),
+        Decimal::ZERO
+    );
 }

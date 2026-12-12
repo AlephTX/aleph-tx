@@ -50,15 +50,15 @@ from audit_multiple_testing_overfitting import (  # noqa: E402
     series_moments,
 )
 from eval_volume_farming_cost import compute_volume_farming_cost  # noqa: E402
+from track03_sim_kernel import (  # noqa: E402
+    activate_resting_arrivals,
+    process_maker_trade,
+)
 from track_fee_evidence import (  # noqa: E402
     VENUE_CAPABILITY_SNAPSHOT_VERSION,
     build_fee_provenance,
     load_track_fee_evidence,
     resolve_venue_fee,
-)
-from track03_sim_kernel import (  # noqa: E402
-    activate_resting_arrivals,
-    process_maker_trade,
 )
 from wp_r_rate_limit import (  # noqa: E402
     WP0_STOP_RESEARCH_FREEZE_LIST,

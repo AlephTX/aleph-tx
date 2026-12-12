@@ -1,8 +1,9 @@
 #[path = "shadow_passive.rs"]
 mod shadow_passive;
 
-use shadow_passive::RestingPassiveLeg1;
-pub use shadow_passive::{ShadowFillModel, ShadowTradePrint};
+pub(super) use shadow_passive::ShadowOutputs;
+pub use shadow_passive::{DEFAULT_PASSIVE_CANCEL_LATENCY_MS, ShadowFillModel, ShadowTradePrint};
+use shadow_passive::{Leg1Settlement, RestingPassiveLeg1};
 
 use super::preflight::{build_arcus_basis_constraints, build_arcus_lighter_constraints};
 use super::venues::{arcus_bbo_to_normalized, parse_networks};
@@ -25,9 +26,6 @@ use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,9 +37,11 @@ pub struct ArcusShadowRunner {
     pub(crate) daily_loss: DailyLossGuard,
     pub(crate) sim_fills: u64,
     fill_model: ShadowFillModel,
-    passive_cancel_latency_ms: u64,
+    passive_cancel_latency_override: Option<u64>,
     resting_leg1: Option<RestingPassiveLeg1>,
     cancel_in_flight_fills: u64,
+    last_settled_ts_ms: u64,
+    last_settled_mono_ns: u64,
 }
 
 impl ArcusShadowRunner {
@@ -87,9 +87,11 @@ impl ArcusShadowRunner {
             daily_loss,
             sim_fills: 0,
             fill_model: ShadowFillModel::WiringDiagnostic,
-            passive_cancel_latency_ms: 0,
+            passive_cancel_latency_override: None,
             resting_leg1: None,
             cancel_in_flight_fills: 0,
+            last_settled_ts_ms: 0,
+            last_settled_mono_ns: 0,
         })
     }
 
@@ -99,8 +101,19 @@ impl ArcusShadowRunner {
     }
 
     pub fn with_passive_cancel_latency_ms(mut self, cancel_latency_ms: u64) -> Self {
-        self.passive_cancel_latency_ms = cancel_latency_ms;
+        self.passive_cancel_latency_override = Some(cancel_latency_ms);
         self
+    }
+
+    pub const fn effective_passive_cancel_latency_ms(&self) -> u64 {
+        if let Some(ms) = self.passive_cancel_latency_override {
+            ms
+        } else {
+            match self.fill_model {
+                ShadowFillModel::ConservativeQueuePassive => DEFAULT_PASSIVE_CANCEL_LATENCY_MS,
+                ShadowFillModel::WiringDiagnostic => 0,
+            }
+        }
     }
 
     pub const fn fill_model(&self) -> ShadowFillModel {
@@ -208,37 +221,31 @@ impl ArcusShadowRunner {
 
     fn settle_leg1_terminal_and_hedge(
         &mut self,
-        leg: SequentialLeg,
-        client_id: &str,
-        reduce_only: bool,
-        time_in_force: aleph_exec::OmsTimeInForce,
-        fill_qty: Decimal,
-        fill_px: Decimal,
-        status: &str,
-        mut step_ts: u64,
-        mut step_mono: u64,
+        s: Leg1Settlement<'_>,
         arcus_book: &NormalizedLegBook,
         lighter_book: &NormalizedLegBook,
     ) -> Result<()> {
-        if fill_qty > Decimal::ZERO {
+        let mut step_ts = s.step_ts.max(self.last_settled_ts_ms);
+        let mut step_mono = s.step_mono.max(self.last_settled_mono_ns);
+        if s.fill_qty > Decimal::ZERO {
             self.sim_fills += 1;
         }
         let follow = self.engine.on_leg1_terminal(SequentialLegTerminalInput {
             now_ms: step_ts,
             mono_ns: step_mono,
-            client_id,
+            client_id: s.client_id,
             venue_order_id: Some("sim-l1"),
-            filled_qty: fill_qty,
-            avg_fill_px: fill_px,
+            filled_qty: s.fill_qty,
+            avg_fill_px: s.fill_px,
             fee_usd: estimate_leg_fee_usd(
                 &self.cfg,
-                leg,
-                reduce_only,
-                time_in_force,
-                fill_qty,
-                fill_px,
+                s.leg,
+                s.reduce_only,
+                s.time_in_force,
+                s.fill_qty,
+                s.fill_px,
             ),
-            status_label: status,
+            status_label: s.status,
             entropy_book: arcus_book,
             lighter_book,
             daily_loss: &self.daily_loss,
@@ -288,6 +295,8 @@ impl ArcusShadowRunner {
             }
             _ => {}
         }
+        self.last_settled_ts_ms = self.last_settled_ts_ms.max(step_ts);
+        self.last_settled_mono_ns = self.last_settled_mono_ns.max(step_mono);
         Ok(())
     }
 
@@ -299,31 +308,49 @@ impl ArcusShadowRunner {
         arcus_book: &NormalizedLegBook,
         lighter_book: &NormalizedLegBook,
     ) -> Result<()> {
+        if resting.had_cif_fill && resting.filled_qty > Decimal::ZERO {
+            self.cancel_in_flight_fills = self.cancel_in_flight_fills.saturating_add(1);
+        }
         let status = if resting.filled_qty > Decimal::ZERO {
             "filled"
         } else {
             "canceled"
         };
-        let settle_ts = now_ms.max(resting.posted_ms.saturating_add(1));
-        self.settle_leg1_terminal_and_hedge(
-            resting.leg,
-            &resting.client_id,
-            resting.reduce_only,
-            resting.time_in_force,
-            resting.filled_qty,
-            resting.limit_price,
+        let step_ts = now_ms
+            .max(resting.posted_ms.saturating_add(1))
+            .max(self.last_settled_ts_ms);
+        let step_mono = monotonic_ns
+            .max(resting.posted_mono_ns.saturating_add(1))
+            .max(self.last_settled_mono_ns);
+        let settle = Leg1Settlement {
+            leg: resting.leg,
+            client_id: &resting.client_id,
+            reduce_only: resting.reduce_only,
+            time_in_force: resting.time_in_force,
+            fill_qty: resting.filled_qty,
+            fill_px: resting.limit_price,
             status,
-            settle_ts,
-            monotonic_ns,
-            arcus_book,
-            lighter_book,
-        )
+            step_ts,
+            step_mono,
+        };
+        self.settle_leg1_terminal_and_hedge(settle, arcus_book, lighter_book)
     }
 
-    /// Advance a resting passive Leg 1 order against a subsequent public trade print.
-    ///
-    /// Trades arriving while a cancel is in flight (`ts_ms < cancel_effective_ms`) are
-    /// absorbed (never dropped), increment `cancel_in_flight_fills`, and hedge via Leg 2.
+    /// Settle any resting passive Leg 1 at session end so partial fills are hedged and flushed.
+    pub fn flush_resting_leg1(
+        &mut self,
+        arcus_book: &NormalizedLegBook,
+        lighter_book: &NormalizedLegBook,
+        now_ms: u64,
+        monotonic_ns: u64,
+    ) -> Result<Vec<ImplementationShortfallRecord>> {
+        if let Some(resting) = self.resting_leg1.take() {
+            self.finalize_resting_leg1(resting, now_ms, monotonic_ns, arcus_book, lighter_book)?;
+        }
+        Ok(self.engine.drain_is_records())
+    }
+
+    /// Advance a resting passive Leg 1 order against a strictly subsequent public trade print.
     pub fn on_passive_trade_print(
         &mut self,
         trade: ShadowTradePrint,
@@ -338,13 +365,13 @@ impl ArcusShadowRunner {
         let Some(mut resting) = self.resting_leg1.take() else {
             return Ok(Vec::new());
         };
-        if trade.ts_ms < resting.posted_ms {
+        if trade.ts_ms <= resting.posted_ms || monotonic_ns < resting.posted_mono_ns {
             self.resting_leg1 = Some(resting);
             return Ok(Vec::new());
         }
         if resting
             .cancel_effective_ms
-            .is_some_and(|cancel_at| trade.ts_ms >= cancel_at)
+            .is_some_and(|t| trade.ts_ms >= t)
         {
             self.finalize_resting_leg1(
                 resting,
@@ -355,12 +382,7 @@ impl ArcusShadowRunner {
             )?;
             return Ok(self.engine.drain_is_records());
         }
-
-        let (fill_delta, was_cif) = resting.apply_trade_print(trade);
-        if fill_delta > Decimal::ZERO && was_cif {
-            self.cancel_in_flight_fills = self.cancel_in_flight_fills.saturating_add(1);
-        }
-
+        let _ = resting.apply_trade_print(trade);
         if resting.remaining == Decimal::ZERO {
             self.finalize_resting_leg1(
                 resting,
@@ -375,6 +397,61 @@ impl ArcusShadowRunner {
         Ok(self.engine.drain_is_records())
     }
 
+    fn advance_resting_on_book(
+        &mut self,
+        mut resting: RestingPassiveLeg1,
+        step_ts: u64,
+        step_mono: u64,
+        arcus_book: &NormalizedLegBook,
+        lighter_book: &NormalizedLegBook,
+    ) -> Result<SequentialAction> {
+        if step_ts < resting.posted_ms || step_mono < resting.posted_mono_ns {
+            self.resting_leg1 = Some(resting);
+            return Ok(SequentialAction::Hold {
+                reason: "shadow_passive_clock_regressed",
+            });
+        }
+        if resting.cancel_effective_ms.is_some_and(|t| step_ts >= t) {
+            self.finalize_resting_leg1(resting, step_ts, step_mono, arcus_book, lighter_book)?;
+            return Ok(SequentialAction::Hold {
+                reason: "shadow_passive_leg1_cancel_completed",
+            });
+        }
+        let book = match resting.leg {
+            SequentialLeg::Entropy => arcus_book,
+            SequentialLeg::Lighter => lighter_book,
+        };
+        let strict_through = step_ts > resting.posted_ms
+            && RestingPassiveLeg1::is_valid_book(book)
+            && ((resting.is_buy && book.ask_px < resting.limit_price)
+                || (!resting.is_buy && book.bid_px > resting.limit_price));
+        if strict_through {
+            if resting.cancel_effective_ms.is_some_and(|t| step_ts < t) {
+                resting.had_cif_fill = true;
+            }
+            resting.filled_qty += resting.remaining;
+            resting.remaining = Decimal::ZERO;
+            self.finalize_resting_leg1(resting, step_ts, step_mono, arcus_book, lighter_book)?;
+            return Ok(SequentialAction::Hold {
+                reason: "shadow_passive_leg1_book_through_filled",
+            });
+        }
+        if step_ts >= resting.wait_deadline_ms && resting.cancel_effective_ms.is_none() {
+            let latency = self.effective_passive_cancel_latency_ms();
+            if latency == 0 {
+                self.finalize_resting_leg1(resting, step_ts, step_mono, arcus_book, lighter_book)?;
+                return Ok(SequentialAction::Hold {
+                    reason: "shadow_passive_leg1_timed_out",
+                });
+            }
+            resting.cancel_effective_ms = Some(step_ts.saturating_add(latency));
+        }
+        self.resting_leg1 = Some(resting);
+        Ok(SequentialAction::Hold {
+            reason: "shadow_passive_leg1_resting",
+        })
+    }
+
     pub fn step_books(
         &mut self,
         arcus_book: &NormalizedLegBook,
@@ -385,79 +462,23 @@ impl ArcusShadowRunner {
         let mut step_ts = now_ms;
         let mut step_mono = monotonic_ns;
 
-        if let Some(mut resting) = self.resting_leg1.take() {
-            if step_ts < resting.posted_ms {
-                self.resting_leg1 = Some(resting);
-                return Ok((
-                    SequentialAction::Hold {
-                        reason: "shadow_passive_clock_regressed",
-                    },
-                    self.engine.drain_is_records(),
-                ));
-            }
-            if resting
-                .cancel_effective_ms
-                .is_some_and(|cancel_at| step_ts >= cancel_at)
-            {
-                self.finalize_resting_leg1(resting, step_ts, step_mono, arcus_book, lighter_book)?;
-                return Ok((
-                    SequentialAction::Hold {
-                        reason: "shadow_passive_leg1_cancel_completed",
-                    },
-                    self.engine.drain_is_records(),
-                ));
-            }
-            let book = match resting.leg {
-                SequentialLeg::Entropy => arcus_book,
-                SequentialLeg::Lighter => lighter_book,
-            };
-            let strict_book_through = step_ts > resting.posted_ms
-                && ((resting.is_buy && book.ask_px < resting.limit_price)
-                    || (!resting.is_buy && book.bid_px > resting.limit_price));
-            if strict_book_through {
-                if resting
-                    .cancel_effective_ms
-                    .is_some_and(|cancel_at| step_ts < cancel_at)
-                {
-                    self.cancel_in_flight_fills = self.cancel_in_flight_fills.saturating_add(1);
-                }
-                resting.filled_qty += resting.remaining;
-                resting.remaining = Decimal::ZERO;
-                self.finalize_resting_leg1(resting, step_ts, step_mono, arcus_book, lighter_book)?;
-                return Ok((
-                    SequentialAction::Hold {
-                        reason: "shadow_passive_leg1_book_through_filled",
-                    },
-                    self.engine.drain_is_records(),
-                ));
-            }
-            if step_ts >= resting.wait_deadline_ms && resting.cancel_effective_ms.is_none() {
-                if self.passive_cancel_latency_ms == 0 {
-                    self.finalize_resting_leg1(
-                        resting,
-                        step_ts,
-                        step_mono,
-                        arcus_book,
-                        lighter_book,
-                    )?;
-                    return Ok((
-                        SequentialAction::Hold {
-                            reason: "shadow_passive_leg1_timed_out",
-                        },
-                        self.engine.drain_is_records(),
-                    ));
-                }
-                resting.cancel_effective_ms =
-                    Some(step_ts.saturating_add(self.passive_cancel_latency_ms));
-            }
-            self.resting_leg1 = Some(resting);
-            return Ok((
-                SequentialAction::Hold {
-                    reason: "shadow_passive_leg1_resting",
-                },
-                self.engine.drain_is_records(),
-            ));
+        if let Some(resting) = self.resting_leg1.take() {
+            let act = self.advance_resting_on_book(
+                resting,
+                step_ts,
+                step_mono,
+                arcus_book,
+                lighter_book,
+            )?;
+            return Ok((act, self.engine.drain_is_records()));
         }
+        if self.last_settled_ts_ms > 0
+            && step_ts < self.last_settled_ts_ms
+            && self.last_settled_ts_ms - step_ts <= 20
+        {
+            step_ts = self.last_settled_ts_ms;
+        }
+        step_mono = step_mono.max(self.last_settled_mono_ns);
 
         let action = self.engine.on_books_with_context(
             SequentialBooksInput {
@@ -489,21 +510,18 @@ impl ArcusShadowRunner {
                 && time_in_force.is_post_only()
             {
                 if RestingPassiveLeg1::crosses_book(is_buy, limit_price, book) {
-                    step_ts += 5;
-                    step_mono += 5_000_000;
-                    self.settle_leg1_terminal_and_hedge(
+                    let s = Leg1Settlement {
                         leg,
-                        &client_id,
+                        client_id: &client_id,
                         reduce_only,
                         time_in_force,
-                        Decimal::ZERO,
-                        limit_price,
-                        "rejected",
-                        step_ts,
-                        step_mono,
-                        arcus_book,
-                        lighter_book,
-                    )?;
+                        fill_qty: Decimal::ZERO,
+                        fill_px: limit_price,
+                        status: "rejected",
+                        step_ts: step_ts + 5,
+                        step_mono: step_mono + 5_000_000,
+                    };
+                    self.settle_leg1_terminal_and_hedge(s, arcus_book, lighter_book)?;
                 } else {
                     let queue_ahead =
                         RestingPassiveLeg1::initial_queue_ahead(is_buy, limit_price, book);
@@ -521,14 +539,15 @@ impl ArcusShadowRunner {
                         reduce_only,
                         time_in_force,
                         posted_ms: step_ts,
+                        posted_mono_ns: step_mono,
                         wait_deadline_ms: step_ts.saturating_add(wait_ms),
                         queue_ahead,
                         cancel_effective_ms: None,
+                        had_cif_fill: false,
                     });
                 }
                 return Ok((action, self.engine.drain_is_records()));
             }
-
             let touch = if is_buy { book.ask_px } else { book.bid_px };
             let fill_px = if time_in_force.is_post_only() {
                 limit_price
@@ -541,21 +560,18 @@ impl ArcusShadowRunner {
             } else {
                 "canceled"
             };
-            step_ts += 5;
-            step_mono += 5_000_000;
-            self.settle_leg1_terminal_and_hedge(
+            let s = Leg1Settlement {
                 leg,
-                &client_id,
+                client_id: &client_id,
                 reduce_only,
                 time_in_force,
                 fill_qty,
                 fill_px,
                 status,
-                step_ts,
-                step_mono,
-                arcus_book,
-                lighter_book,
-            )?;
+                step_ts: step_ts + 5,
+                step_mono: step_mono + 5_000_000,
+            };
+            self.settle_leg1_terminal_and_hedge(s, arcus_book, lighter_book)?;
         }
         Ok((action, self.engine.drain_is_records()))
     }
@@ -573,56 +589,6 @@ impl ArcusShadowRunner {
             clock.now_unix_ms(),
             clock.now_monotonic_ns().0.saturating_sub(start_mono_ns),
         )
-    }
-}
-
-pub(super) struct ShadowOutputs {
-    shortfall: Option<File>,
-    summary: Option<File>,
-}
-
-impl ShadowOutputs {
-    pub(super) fn open(shortfall_path: Option<&Path>, summary_path: Option<&Path>) -> Result<Self> {
-        fn open_file(path: &Path, append: bool) -> Result<File> {
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                fs::create_dir_all(parent)?;
-            }
-            Ok(OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .append(append)
-                .open(path)?)
-        }
-        let shortfall = shortfall_path.map(|p| open_file(p, true)).transpose()?;
-        let summary = summary_path.map(|p| open_file(p, false)).transpose()?;
-        if let (Some(records), Some(report)) = (&shortfall, &summary) {
-            let records = records.metadata()?;
-            let report = report.metadata()?;
-            ensure!(
-                (records.dev(), records.ino()) != (report.dev(), report.ino()),
-                "--telemetry-out and is_telemetry_path must name distinct files"
-            );
-        }
-        Ok(Self { shortfall, summary })
-    }
-
-    pub(super) fn record(&mut self, record: &ImplementationShortfallRecord) -> Result<()> {
-        if let Some(file) = self.shortfall.as_mut() {
-            let mut line = record.to_log_json();
-            line.push('\n');
-            file.write_all(line.as_bytes())?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn write_summary(&mut self, summary: &serde_json::Value) -> Result<()> {
-        if let Some(mut file) = self.summary.take() {
-            let bytes = serde_json::to_vec_pretty(summary)?;
-            file.write_all(&bytes)?;
-            file.set_len(bytes.len() as u64)?;
-        }
-        Ok(())
     }
 }
 
@@ -707,6 +673,7 @@ pub async fn run_shadow_with_fill_model<C: Clock>(
     };
     let mut ticks = 0_u64;
     let mut hold_reasons: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut last_books: Option<(NormalizedLegBook, NormalizedLegBook)> = None;
 
     while !latch.is_triggered() {
         if check_kill_switch(cfg.kill_switch_path.as_deref()).is_some() {
@@ -737,6 +704,7 @@ pub async fn run_shadow_with_fill_model<C: Clock>(
         };
         if let Some((eb, lb)) = books_opt {
             let (act, emitted) = runner.step_received_books(&eb, &lb, clock, start_mono)?;
+            last_books = Some((eb, lb));
             for rec in &emitted {
                 outputs.record(rec)?;
             }
@@ -754,6 +722,13 @@ pub async fn run_shadow_with_fill_model<C: Clock>(
     }
 
     ensure!(ticks > 0, "shadow loop ran zero ticks");
+    if let Some((last_eb, last_lb)) = &last_books {
+        let flush_ms = clock.now_unix_ms();
+        let flush_mono = clock.now_monotonic_ns().0.saturating_sub(start_mono);
+        for rec in runner.flush_resting_leg1(last_eb, last_lb, flush_ms, flush_mono)? {
+            outputs.record(&rec)?;
+        }
+    }
     let summary = json!({
         "mode": "arcus_lighter_shadow",
         "fill_model": runner.fill_model().as_str(),

@@ -70,15 +70,15 @@ from research_track03_patient_profit_frontier import (  # noqa: E402
     assert_no_w28_leak,
     discover_campaigns_w27,
 )
+from track03_sim_kernel import (  # noqa: E402
+    activate_resting_arrivals,
+    process_maker_trade,
+)
 from track_fee_evidence import (  # noqa: E402
     VENUE_CAPABILITY_SNAPSHOT_VERSION,
     build_fee_provenance,
     load_track_fee_evidence,
     resolve_venue_fee,
-)
-from track03_sim_kernel import (  # noqa: E402
-    activate_resting_arrivals,
-    process_maker_trade,
 )
 
 CORE_4_SYMBOLS: tuple[str, ...] = POSITIVE_MARKOUT_CORE_4  # ("AAPL", "AMZN", "META", "MSFT")

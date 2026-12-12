@@ -27,6 +27,7 @@ include = [
   "scripts/local_strategy.py",
   "scripts/stop_local_exchange.py",
   "scripts/track02_same_event_parity_harness.py",
+  "scripts/track03_sim_kernel.py",
   "scripts/test_aleph_quant_mcp.py",
   "scripts/test_alephtx_research_pkg.py",
   "scripts/test_check_md_links.py",
@@ -43,6 +44,7 @@ include = [
   "scripts/test_quant_tearsheet.py",
   "scripts/test_stop_local_exchange.py",
   "scripts/test_track02_same_event_parity_harness.py",
+  "scripts/test_track03_sim_kernel.py",
 ]
 
 [tool.ruff.lint]
@@ -71,6 +73,7 @@ include = [
   "scripts/local_strategy.py",
   "scripts/stop_local_exchange.py",
   "scripts/track02_same_event_parity_harness.py",
+  "scripts/track03_sim_kernel.py",
   "scripts/test_aleph_quant_mcp.py",
   "scripts/test_alephtx_research_pkg.py",
   "scripts/test_check_md_links.py",
@@ -87,4 +90,5 @@ include = [
   "scripts/test_quant_tearsheet.py",
   "scripts/test_stop_local_exchange.py",
   "scripts/test_track02_same_event_parity_harness.py",
+  "scripts/test_track03_sim_kernel.py",
 ]

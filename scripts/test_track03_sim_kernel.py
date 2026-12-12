@@ -101,6 +101,13 @@ class Track03SimKernelTests(unittest.TestCase):
         self.assertAlmostEqual(fills[1][3], 0.6)
         self.assertTrue(fills[1][6])
 
+        # Unknown aggressor side fails closed with ValueError.
+        with self.assertRaisesRegex(ValueError, "unsupported trade side"):
+            process_maker_trade(
+                bid, ask, 500, "UNKNOWN", 100.00, 1.0,
+                book_fresh=True, cur_bb=100.00, cur_ba=100.04, tol_tick_10=0.001, record_fill=record_fill,
+            )
+
     def test_core4_and_full_universe_simulators_match_bit_for_bit_on_shared_tape(self) -> None:
         events = [
             {"ts": 0, "kind": "book", "bb": 100.00, "bsz": 2.0, "ba": 100.04, "asz": 2.0},

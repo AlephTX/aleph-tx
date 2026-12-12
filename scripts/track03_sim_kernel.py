@@ -98,7 +98,7 @@ def process_maker_trade(
             order.remaining -= filled_qty
             if order.remaining <= 1e-12:
                 ask_ord = None
-    else:
+    elif tr_side == "SELL":
         order = bid_ord
         if order is None or not order.activated:
             return bid_ord, ask_ord
@@ -126,4 +126,6 @@ def process_maker_trade(
             order.remaining -= filled_qty
             if order.remaining <= 1e-12:
                 bid_ord = None
+    else:
+        raise ValueError(f"unsupported trade side: {tr_side!r}")
     return bid_ord, ask_ord
