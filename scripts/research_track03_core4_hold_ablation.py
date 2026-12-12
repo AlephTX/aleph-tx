@@ -76,6 +76,10 @@ from track_fee_evidence import (  # noqa: E402
     load_track_fee_evidence,
     resolve_venue_fee,
 )
+from track03_sim_kernel import (  # noqa: E402
+    activate_resting_arrivals,
+    process_maker_trade,
+)
 
 CORE_4_SYMBOLS: tuple[str, ...] = POSITIVE_MARKOUT_CORE_4  # ("AAPL", "AMZN", "META", "MSFT")
 EX_META_SYMBOLS: tuple[str, ...] = ("AAPL", "AMZN", "MSFT")
@@ -633,89 +637,35 @@ def simulate_core4_arm(
 
     def activate_arrivals(now_ms: int) -> None:
         nonlocal bid_ord, ask_ord, alo_rejected
-        if not book_is_fresh(now_ms):
-            return
-        if bid_ord is not None and not bid_ord.activated and now_ms >= bid_ord.active_at_ms:
-            if bid_ord.price >= cur_ba - 1e-12:
-                bid_ord = None
-                alo_rejected += 1
-            else:
-                if abs(bid_ord.price - cur_bb) <= tol_tick_25 or bid_ord.price <= cur_bb + tol_tick_25:
-                    bid_ord.queue_ahead = arm.queue_ahead_fraction * cur_bsz
-                else:
-                    bid_ord.queue_ahead = 0.0
-                bid_ord.activated = True
-        if ask_ord is not None and not ask_ord.activated and now_ms >= ask_ord.active_at_ms:
-            if ask_ord.price <= cur_bb + 1e-12:
-                ask_ord = None
-                alo_rejected += 1
-            else:
-                if abs(ask_ord.price - cur_ba) <= tol_tick_25 or ask_ord.price >= cur_ba - tol_tick_25:
-                    ask_ord.queue_ahead = arm.queue_ahead_fraction * cur_asz
-                else:
-                    ask_ord.queue_ahead = 0.0
-                ask_ord.activated = True
+        bid_ord, ask_ord, rejected = activate_resting_arrivals(
+            bid_ord,
+            ask_ord,
+            now_ms,
+            book_fresh=book_is_fresh(now_ms),
+            cur_bb=cur_bb,
+            cur_ba=cur_ba,
+            cur_bsz=cur_bsz,
+            cur_asz=cur_asz,
+            tol_tick_25=tol_tick_25,
+            queue_ahead_fraction=arm.queue_ahead_fraction,
+        )
+        alo_rejected += rejected
 
     def handle_trade(ts_ms: int, tr_side: str, tr_px: float, tr_sz: float) -> None:
         nonlocal bid_ord, ask_ord
-        if not book_is_fresh(ts_ms):
-            return
-        if tr_side == "BUY":
-            o = ask_ord
-            if o is None or not o.activated:
-                return
-            filled_qty = 0.0
-            if tr_px > o.price + tol_tick_10:
-                filled_qty = min(o.remaining, tr_sz)
-            elif abs(tr_px - o.price) <= tol_tick_10:
-                if tr_sz > o.queue_ahead:
-                    overflow = tr_sz - o.queue_ahead
-                    o.queue_ahead = 0.0
-                    filled_qty = min(o.remaining, overflow)
-                else:
-                    o.queue_ahead -= tr_sz
-            if filled_qty > 1e-12:
-                cif = o.cancel_effective_ms is not None and ts_ms < o.cancel_effective_ms
-                record_fill(
-                    ts_ms,
-                    "SELL",
-                    o.price,
-                    filled_qty,
-                    "maker",
-                    0.5 * (cur_bb + cur_ba),
-                    was_cancel_in_flight=cif,
-                )
-                o.remaining -= filled_qty
-                if o.remaining <= 1e-12:
-                    ask_ord = None
-        else:
-            o = bid_ord
-            if o is None or not o.activated:
-                return
-            filled_qty = 0.0
-            if tr_px < o.price - tol_tick_10:
-                filled_qty = min(o.remaining, tr_sz)
-            elif abs(tr_px - o.price) <= tol_tick_10:
-                if tr_sz > o.queue_ahead:
-                    overflow = tr_sz - o.queue_ahead
-                    o.queue_ahead = 0.0
-                    filled_qty = min(o.remaining, overflow)
-                else:
-                    o.queue_ahead -= tr_sz
-            if filled_qty > 1e-12:
-                cif = o.cancel_effective_ms is not None and ts_ms < o.cancel_effective_ms
-                record_fill(
-                    ts_ms,
-                    "BUY",
-                    o.price,
-                    filled_qty,
-                    "maker",
-                    0.5 * (cur_bb + cur_ba),
-                    was_cancel_in_flight=cif,
-                )
-                o.remaining -= filled_qty
-                if o.remaining <= 1e-12:
-                    bid_ord = None
+        bid_ord, ask_ord = process_maker_trade(
+            bid_ord,
+            ask_ord,
+            ts_ms,
+            tr_side,
+            tr_px,
+            tr_sz,
+            book_fresh=book_is_fresh(ts_ms),
+            cur_bb=cur_bb,
+            cur_ba=cur_ba,
+            tol_tick_10=tol_tick_10,
+            record_fill=record_fill,
+        )
 
     def cancel_resting_sides(now_ms: int, *, cancel_bid: bool = True, cancel_ask: bool = True) -> None:
         nonlocal can
