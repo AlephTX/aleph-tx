@@ -46,8 +46,8 @@ jobs:
       - run: cargo test --workspace --locked --tests
       - name: Miri UB checks on ABI, domain, and SHM
         run: |
-          rustup toolchain install nightly --profile minimal --component miri --component rust-src
-          MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test --locked -p aleph-shm -p aleph-abi -p aleph-domain
+          rustup toolchain install nightly-2026-12-02 --profile minimal --component miri --component rust-src
+          MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly-2026-12-02 miri test --locked -p aleph-shm -p aleph-abi -p aleph-domain
       - run: make test-python
       - name: Build portable Linux release and verify RPATH
         run: |
