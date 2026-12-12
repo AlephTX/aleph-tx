@@ -39,6 +39,7 @@ use std::collections::{HashSet, VecDeque};
 const MAX_SEEN_TRADE_IDS: usize = 4_096;
 const MAX_PENDING_MARKOUTS: usize = 256;
 const IOC_COOLDOWN_MS: u64 = 600;
+const PRE_SUBMIT_REDUCE_ONLY_ALO_BACKOFF_MS: u64 = 250;
 const SUB_MIN_REDUCE_ONLY_ALO_BACKOFF_MS: u64 = 5_000;
 
 /// Complete single-market OMS + strategy coordinator for `lighter_queue_mm`.
@@ -747,8 +748,12 @@ impl LighterQueueOms {
             self.counters.alo_rejects += 1;
             self.engine.on_alo_reject(side, now_ms);
         } else if reduce_only {
-            self.reduce_only_alo_blocked_until_ms =
-                now_ms.saturating_add(SUB_MIN_REDUCE_ONLY_ALO_BACKOFF_MS);
+            let backoff_ms = if coi.is_some() {
+                SUB_MIN_REDUCE_ONLY_ALO_BACKOFF_MS
+            } else {
+                PRE_SUBMIT_REDUCE_ONLY_ALO_BACKOFF_MS
+            };
+            self.reduce_only_alo_blocked_until_ms = now_ms.saturating_add(backoff_ms);
         }
     }
 }

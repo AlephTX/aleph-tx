@@ -199,7 +199,7 @@ fn config_contract_symbol_margin_and_sub_min_reduce_only_invariants() {
         TargetBookPoll::Valid(VenueBookUpdate {
             received_at_ms: t0 + 20,
             source_ms: Some(t0 + 20),
-            ..book
+            ..book.clone()
         }),
         t0 + 20,
         false,
@@ -219,6 +219,67 @@ fn config_contract_symbol_margin_and_sub_min_reduce_only_invariants() {
         )),
         "expected sub-min_base_amount reduce_only Ask ALO for 0.0100 META residual, got: {cmds:?}"
     );
+
+    // PreSubmit (coi=None) reduce_only reject backs off 250ms, not 5000ms; post-sign (coi=Some) backs off 5000ms.
+    oms.on_place_rejected(QuoteSide::Ask, None, false, true, t0 + 30);
+    let blocked_100 = oms.evaluate_tick(
+        TargetBookPoll::Valid(VenueBookUpdate {
+            received_at_ms: t0 + 130,
+            source_ms: Some(t0 + 130),
+            ..book.clone()
+        }),
+        t0 + 130,
+        false,
+        0.0,
+        false,
+        false,
+    );
+    assert!(!blocked_100.iter().any(|c| matches!(
+        c,
+        OmsCommand::PlaceAlo {
+            reduce_only: true,
+            ..
+        }
+    )));
+    let unblocked_300 = oms.evaluate_tick(
+        TargetBookPoll::Valid(VenueBookUpdate {
+            received_at_ms: t0 + 300,
+            source_ms: Some(t0 + 300),
+            ..book.clone()
+        }),
+        t0 + 300,
+        false,
+        0.0,
+        false,
+        false,
+    );
+    assert!(unblocked_300.iter().any(|c| matches!(
+        c,
+        OmsCommand::PlaceAlo {
+            reduce_only: true,
+            ..
+        }
+    )));
+    oms.on_place_rejected(QuoteSide::Ask, Some(9001), false, true, t0 + 310);
+    let blocked_post_sign = oms.evaluate_tick(
+        TargetBookPoll::Valid(VenueBookUpdate {
+            received_at_ms: t0 + 1_000,
+            source_ms: Some(t0 + 1_000),
+            ..book
+        }),
+        t0 + 1_000,
+        false,
+        0.0,
+        false,
+        false,
+    );
+    assert!(!blocked_post_sign.iter().any(|c| matches!(
+        c,
+        OmsCommand::PlaceAlo {
+            reduce_only: true,
+            ..
+        }
+    )));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

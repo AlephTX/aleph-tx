@@ -76,13 +76,19 @@ impl LiveLighterQueueApi {
     }
 
     /// Resolve a fresh venue-verified position proof for `reduce_only` orders. Uses cached
-    /// WS/REST position evidence on the fast path, refreshing once via authoritative REST
-    /// if the cached proof is absent or lags a brand-new fill.
-    async fn verified_position_for_reduce_only(&self, side: QuoteSide, now_ms: u64) -> Option<f64> {
+    /// WS/REST position evidence on the fast path only when both direction and magnitude
+    /// support `qty`; otherwise refreshes once via authoritative REST.
+    async fn verified_position_for_reduce_only(
+        &self,
+        side: QuoteSide,
+        qty: f64,
+        now_ms: u64,
+    ) -> Option<f64> {
+        let min_mag = (qty - 1e-6).max(1e-9);
         let cached = *self.last_verified_position.lock();
         let agrees = cached.is_some_and(|p| match side {
-            QuoteSide::Ask => p > 1e-9,
-            QuoteSide::Bid => p < -1e-9,
+            QuoteSide::Ask => p >= min_mag,
+            QuoteSide::Bid => p <= -min_mag,
         });
         if agrees {
             return cached;
@@ -509,7 +515,8 @@ impl QueueVenueApi for LiveLighterQueueApi {
             reduce_only,
         };
         let verified_pos = if reduce_only {
-            self.verified_position_for_reduce_only(side, now_ms).await
+            self.verified_position_for_reduce_only(side, qty, now_ms)
+                .await
         } else {
             None
         };
@@ -554,7 +561,9 @@ impl QueueVenueApi for LiveLighterQueueApi {
             price: limit_price,
             reduce_only: true,
         };
-        let verified_pos = self.verified_position_for_reduce_only(side, now_ms).await;
+        let verified_pos = self
+            .verified_position_for_reduce_only(side, qty, now_ms)
+            .await;
         let res = if let Some(ref ws_arc) = self.ws {
             let mut ws = ws_arc.lock().await;
             self.trading
