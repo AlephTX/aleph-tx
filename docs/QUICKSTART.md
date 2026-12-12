@@ -16,7 +16,6 @@ make trade MODE=check CONFIG=config.example.toml
 # 2. 代码格式、静态检查、仓库卫生门禁、全套单元/集成测试与 Release 编译
 make fmt-check
 make check
-cargo clippy --workspace --locked --features research-replay --all-targets -- -D warnings
 make check-repo-hygiene
 make test
 make test-python

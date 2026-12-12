@@ -147,22 +147,6 @@ const orderCols: Column<Order>[] = [
   },
 ]
 
-export function OpenOrders({ orders, error }: { orders: Order[] | undefined; error: unknown }) {
-  return (
-    <Card title={`当前挂单 · ${orders?.length ?? 0}`}>
-      <ErrorNote error={error} />
-      <Table
-        caption="当前挂单列表"
-        columns={orderCols}
-        rows={orders ?? []}
-        rowKey={(o) => `${o.session_id}:${o.client_order_id}`}
-        empty="无挂单"
-        maxHeight="max-h-80"
-      />
-    </Card>
-  )
-}
-
 export function OrdersPanel({ sessionId }: { sessionId?: string }) {
   const [status, setStatus] = useState<'open' | 'all'>('open')
   const [side, setSide] = useState<SideFilter>('all')

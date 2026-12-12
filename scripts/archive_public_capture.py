@@ -26,12 +26,19 @@ SOURCES = {
     'extended': ('extended', 'mainnet'), 'extended_trades': ('extended', 'mainnet'),
     'extended_index': ('extended', 'mainnet'),
     'arcus': ('arcus', 'mainnet'), 'arcus_snapshot': ('arcus', 'mainnet'),
-    'arcus_trades': ('arcus', 'mainnet'),
+    'arcus_trades': ('arcus', 'mainnet'), 'arcus_funding': ('arcus', 'mainnet'),
     'bulk': ('bulk', 'mainnet'), 'bulk_snapshot': ('bulk', 'mainnet'),
     'coinbase': ('coinbase', 'spot'), 'collector': ('collector', 'session'),
     **{source: ('hyperliquid', 'core') for source in
        ('hyperliquid', 'hyperliquid_snapshot', 'hyperliquid_trades', 'hyperliquid_funding')},
 }
+
+
+def capture_times_ms(row):
+    received, available = row.get('received_at_ms'), row.get('available_at_ms')
+    if type(received) is not int or type(available) is not int or not 0 < received <= available:
+        raise ValueError('capture violated receipt/availability order')
+    return received, available
 
 
 def validate_clock_probe(row):
@@ -115,8 +122,8 @@ def ingest(source, root):
     with open_capture(source) as stream, ExitStack() as stack:
         for raw in rows(stream):
             row = json.loads(raw)
-            at, received = row['available_at_ms'], row['received_at_ms']
-            if type(at) is not int or type(received) is not int or not 0 < received <= at or at < previous or ended:
+            _, at = capture_times_ms(row)
+            if at < previous or ended:
                 raise ValueError('invalid capture order or footer')
             venue, domain, channel = route(row)
             event = row['event']

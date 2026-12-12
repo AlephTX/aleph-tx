@@ -360,7 +360,7 @@ archived public market terms and UTC hour boundaries in milliseconds.
 python3 scripts/replay_maker_first_campaign.py target/release/cross_venue \
   "$campaign" "$compiled" "$market_terms" "$study/maker-first" \
   --begin-ms "$begin" --holdout-ms "$holdout" --end-ms "$end"
-python3 scripts/archive/replay_witnessed_carry.py target/release/cross_venue \
+PYTHONPATH=scripts python3 scripts/archive/replay_witnessed_carry.py target/release/cross_venue \
   "$campaign" "$compiled" "$study/carry" --start-ms "$begin" --end-ms "$end"
 ```
 
@@ -1060,9 +1060,9 @@ On Oasis, use the prior study's sealed inputs and the current binary.
 quality="$HOME/aleph-tx-research/2026-11-12-quality-15gb"
 parent="$HOME/aleph-tx-research/2026-11-12-20h-full/results/production-study-2effb88e8816"
 result=$(mktemp -d "$parent/replay-XXXXXXXX")
-python3 scripts/archive/replay_execution_policies.py "$parent/adaptive-strategy-07480bdf7830/study" \
+PYTHONPATH=scripts python3 scripts/archive/replay_execution_policies.py "$parent/adaptive-strategy-07480bdf7830/study" \
   "$quality" config.example.toml target/release/cross_venue target/release/maker_replay "$result/policies"
-python3 scripts/archive/replay_witnessed_carry.py target/release/cross_venue "$quality" \
+PYTHONPATH=scripts python3 scripts/archive/replay_witnessed_carry.py target/release/cross_venue "$quality" \
   "$parent/maker-first-62e4ba4eadda/compiled" "$result/carry" \
   --start-ms 1794510000000 --end-ms 1794531600000 \
   --credit-half-life-ms 3600000 --min-net-return-bps-per-day 0.5
@@ -1217,7 +1217,7 @@ validation are in progress.
 
 ```sh
 cargo build --locked --release --features research-replay --bin maker_replay --bin cross_venue
-python3 scripts/archive/replay_maker_attribution.py target/release/maker_replay \
+PYTHONPATH=scripts python3 scripts/archive/replay_maker_attribution.py target/release/maker_replay \
   "$maker_inputs" "$output/eth-attribution" "$eth_profile_1" "$eth_profile_2"
 python3 scripts/replay_extended_lighter.py target/release/cross_venue \
   "$sealed_shard" "$metadata_directory" "$output/extended-btc" --symbol BTC
@@ -1702,7 +1702,7 @@ Use the existing `replay_trade_preflight.py` before a new offline policy matrix.
 To explain its timing failures against a signed Lighter public archive, run:
 
 ```bash
-python3 scripts/archive/audit_replay_trade_delivery.py \
+PYTHONPATH=scripts python3 scripts/archive/audit_replay_trade_delivery.py \
   /absolute/frozen-config.json /absolute/frozen-tape.jsonl \
   /absolute/sealed-public-archive lighter_robinhood 1 1 \
   /absolute/new-clock-link.json

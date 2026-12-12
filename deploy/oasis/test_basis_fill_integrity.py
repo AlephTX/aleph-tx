@@ -37,6 +37,23 @@ class BasisFillIntegrityTest(unittest.TestCase):
         self.addCleanup(store.db.close)
         return store
 
+    def test_history_recheck_finishes_large_record_only_within_frozen_end(self):
+        store = self.store()
+        self.append(self.header, self.primary)
+        store.ingest()
+        filename = self.sid + ".jsonl"
+        end = (self.root / filename).stat().st_size
+        first_end = len((json.dumps(self.header) + "\n").encode())
+        store.db.execute("INSERT INTO basis_fill_history VALUES (?,0,?)", (self.sid, end - 1))
+        store.ingest(max_bytes=16)
+        self.assertEqual(store.ingested_offsets()[filename][1], first_end)
+        store.ingest(max_bytes=16)
+        self.assertEqual(store.ingested_offsets()[filename][1], first_end)
+        store.db.execute("UPDATE basis_fill_history SET end_offset=? WHERE session_id=?", (end, self.sid))
+        store.ingest(max_bytes=16)
+        self.assertEqual(store.ingested_offsets()[filename][1], end)
+        self.assertFalse(store.basis_fills(self.sid)["coverage"]["primary"]["history_recheck_pending"])
+
     def test_conflicts_are_sticky_and_symmetric_while_compatible_missing_values_can_be_supplied(self):
         store = self.store()
         self.append(self.header)

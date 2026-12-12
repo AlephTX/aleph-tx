@@ -241,6 +241,52 @@ class QuantLakehouseTests(unittest.TestCase):
         per_market.observe(self._timed_row(2, "binance", "message", 20, market="ETHUSDT", epoch=1))
         self.assertAlmostEqual(fnd_rows[0]["funding_rate_bps_f64"], 1.5)
 
+    def test_bronze_and_silver_enforce_legacy_receipt_order(self) -> None:
+        metadata = dict(campaign_id="receipt-test", collector_region="local")
+        row = {"source": "binance", "event": "connected", "received_at_ms": self.t0}
+        end = {"source": "collector", "event": "end", "available_at_ms": self.t0 + 1, "received_at_ms": self.t0 + 1}
+        early = self._write_gz_capture("early.ndjson.gz", [{**row, "available_at_ms": self.t0 - 1}, end])
+        equal = self._write_gz_capture("equal.ndjson.gz", [{**row, "available_at_ms": self.t0}, end])
+        with self.assertRaises(ValueError):
+            seal_bronze_capture(early, split_role="selection_dev", **metadata)
+        self.assertEqual(seal_bronze_capture(equal, split_role="selection_dev", **metadata)["records"], 2)
+        for precise in (False, True):
+            with self.subTest(precise=precise):
+                stage = self.root / f"early-{precise}"
+                with self.assertRaises(ValueError):
+                    normalize_capture(early, stage, precise_times=precise, **metadata)
+                self.assertFalse((stage / "silver_manifest.json").exists())
+                stage = self.root / f"equal-{precise}"
+                normalize_capture(equal, stage, precise_times=precise, **metadata)
+                observed = _read_gz_ndjson(stage / "feed_lifecycle.ndjson.gz")[0]
+                self.assertEqual(observed["received_at_ms"], observed["available_at_ms"])
+
+    def test_duckdb_rejects_incomplete_or_misbound_table_manifest_before_output(self) -> None:
+        capture = self._write_gz_capture("public.ndjson.gz", [self._timed_row(1, "collector", "end", 10)])
+        stage = self.root / "silver"
+        manifest = normalize_capture(capture, stage, campaign_id="example-integrity", collector_region="tokyo")
+        tables = manifest["tables"]
+        trades = tables["public_trades"]
+        invalid = {
+            "missing": {name: info for name, info in tables.items() if name != "public_trades"},
+            "extra": {**tables, "other": trades},
+            "wrong-file": {**tables, "public_trades": tables["bbo_quotes"]},
+            "boolean-rows": {**tables, "public_trades": {**trades, "rows": False}},
+            "negative-rows": {**tables, "public_trades": {**trades, "rows": -1}},
+        }
+        for case, invalid_tables in invalid.items():
+            with self.subTest(case=case):
+                (stage / "silver_manifest.json").write_text(json.dumps({**manifest, "tables": invalid_tables}))
+                destination = self.root / case
+                with self.assertRaises(ValueError):
+                    build_duckdb_lakehouse(stage, destination / "parquet", destination / "lake.duckdb")
+                self.assertFalse(destination.exists())
+        (stage / "silver_manifest.json").write_text(json.dumps({**manifest, "artifact_kind": "unknown"}))
+        destination = self.root / "unknown-kind"
+        with self.assertRaisesRegex(ValueError, "unknown Silver staging artifact kind"):
+            build_duckdb_lakehouse(stage, destination / "parquet", destination / "lake.duckdb")
+        self.assertFalse(destination.exists())
+
     def test_duckdb_checks_digest_of_zero_row_table_before_writing(self) -> None:
         capture = self._write_gz_capture("public-empty.ndjson.gz", [self._timed_row(1, "collector", "end", 10)])
         stage = self.root / "silver"

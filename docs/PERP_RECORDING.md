@@ -94,10 +94,17 @@ feeder/perp-capture -duration 10h15m -segment-duration 1h -gzip \
 ```
 
 `perp-capture` writes each active slice to
-`recordings/tokyo-flywheel.segNNNN.ndjson.gz.partial` and atomically renames it
-to `.segNNNN.ndjson.gz` upon rotation **inside the same process** — WebSocket
-connections, reconstructed L2 books, `capture_timing.run_id`, and monotonic
-`sequence` numbers remain completely unbroken across segment boundaries. An
+`recordings/tokyo-flywheel.segNNNN.ndjson.gz.partial`. After closing and syncing
+the segment, it publishes the final `.segNNNN.ndjson.gz` name with an atomic
+hard link in the same directory. A name collision stops rotation and preserves
+both files. After publication, the recorder syncs the directory, removes the
+partial name, and syncs the directory again. A directory sync failure returns
+an error. Scanners may already see the complete final file. If the first sync
+failed, the partial name also refers to that file. Rolling output requires a
+filesystem that supports hard links and directory sync.
+
+Rotation preserves WebSocket connections, reconstructed L2 books,
+`capture_timing.run_id`, and monotonic `sequence` numbers across segments. An
 individual segment (`coverage_class = "rolling_segment"`) never certifies a
 10-hour validation unit on its own; run
 `python3 scripts/quant_lakehouse.py seal-segment-chain` over the full contiguous

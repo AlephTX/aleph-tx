@@ -16,7 +16,7 @@ const LEVEL_CLASS: Record<string, string> = {
   notice: 'text-accent',
 }
 
-export function Logs({ defaultOpen = false }: { defaultOpen?: boolean }) {
+export function Logs({ active, defaultOpen = false }: { active: boolean; defaultOpen?: boolean }) {
   const liveUnits = useLiveUnits()
   const units = useMemo(
     () => [...liveUnits.map((u) => [u.unit, u.label] as const), ...EXTRA_UNITS],
@@ -25,7 +25,7 @@ export function Logs({ defaultOpen = false }: { defaultOpen?: boolean }) {
   const [open, setOpen] = useState(defaultOpen)
   const [unit, setUnit] = useState<string>(liveUnits[0]?.unit ?? 'aleph-tx-live')
   const [filter, setFilter] = useState('')
-  const { data, error, isFetching } = useLogs(unit, open)
+  const { data, error, isFetching } = useLogs(unit, active && open)
   const lines = useMemo(() => {
     const needle = filter.trim().toLowerCase()
     const all = data?.logs ?? []

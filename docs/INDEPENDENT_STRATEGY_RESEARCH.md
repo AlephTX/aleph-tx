@@ -224,7 +224,7 @@ started/completed cohorts and realized cash PnL by originating posture in
 ```sh
 cargo build --locked --release --features research-replay \
   --bin cross_venue --bin maker_replay
-python3 scripts/archive/replay_turnover_postures.py \
+PYTHONPATH=scripts python3 scripts/archive/replay_turnover_postures.py \
   target/release/cross_venue /path/to/sealed-capture.ndjson.zst \
   /path/to/metadata-000 /path/to/new-study --symbol BTC
 ```

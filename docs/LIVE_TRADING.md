@@ -126,6 +126,10 @@ orders and verifies or closes the primary position. It then closes the
 Hyperliquid hedge and verifies cleanup on both legs. Resting quotes also
 have a ten-minute venue expiry.
 
+`make lighter-up` launches the supervised `lighter_inventory_mm` profile.
+Other strategies use their route binaries with explicit mode and configuration arguments.
+The local Make launcher sends both strategy and feeder logs to the invoking
+terminal. The supervisor manages its own shared-memory directory.
 For a local Make launch, `make lighter-down` requires a strategy PID record
 and checks the executable before sending a signal. A missing strategy
 record or a shutdown timeout leaves the feeder running. The command confirms

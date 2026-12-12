@@ -46,12 +46,14 @@ from typing import Callable
 from archive_public_capture import (
     MAX_ROW,
     PUBLIC_EVENTS,
+    SOURCES,
+    capture_times_ms,
     open_capture,
     records as archive_records,
     rows as stream_rows,
     validate_clock_probe,
 )
-from capture_timing import ClockAudit, precise_available_ms
+from capture_timing import ClockAudit
 from inventory_public_sources import PRIVATE_NAME
 
 
@@ -63,29 +65,6 @@ MAX_LIGHTER_LEVELS = 50_000
 TABLES = ("bbo_quotes", "public_trades", "funding_and_ctx", "feed_lifecycle")
 VALID_REGIONS = ("tokyo", "taiwan", "wsl", "local", "other")
 VALID_ROLES = ("selection_dev", "holdout_vault", "legacy_diagnostic")
-
-RAW_SOURCE_MAP = {
-    "binance": ("binance", "usdm"),
-    "lighter": ("lighter", "core"),
-    "lighter_trades": ("lighter", "core"),
-    "lighter_robinhood": ("lighter_robinhood", "robinhood"),
-    "lighter_robinhood_trades": ("lighter_robinhood", "robinhood"),
-    "extended": ("extended", "mainnet"),
-    "extended_trades": ("extended", "mainnet"),
-    "extended_index": ("extended", "mainnet"),
-    "arcus": ("arcus", "mainnet"),
-    "arcus_funding": ("arcus", "mainnet"),
-    "arcus_snapshot": ("arcus", "mainnet"),
-    "arcus_trades": ("arcus", "mainnet"),
-    "bulk": ("bulk", "mainnet"),
-    "bulk_snapshot": ("bulk", "mainnet"),
-    "coinbase": ("coinbase", "spot"),
-    "collector": ("collector", "session"),
-    "hyperliquid": ("hyperliquid", "core"),
-    "hyperliquid_snapshot": ("hyperliquid", "core"),
-    "hyperliquid_trades": ("hyperliquid", "core"),
-    "hyperliquid_funding": ("hyperliquid", "core"),
-}
 
 
 def reject_unsafe_path(
@@ -166,9 +145,11 @@ def utc_date_str(ms: int) -> str:
 
 
 def classify_venue_domain(raw_source: str, market: str | None) -> tuple[str, str]:
-    if raw_source not in RAW_SOURCE_MAP:
+    if raw_source not in SOURCES:
         raise ValueError(f"unsupported public source: {raw_source}")
-    venue, domain = RAW_SOURCE_MAP[raw_source]
+    venue, domain = SOURCES[raw_source]
+    if venue == "lighter" and domain == "robinhood":
+        return "lighter_robinhood", domain
     if venue == "hyperliquid":
         if market and ":" in market:
             prefix = market.split(":", 1)[0]
@@ -323,9 +304,8 @@ def seal_bronze_capture(
     with open_capture(resolved) as raw_stream:
         for raw_line in stream_rows(raw_stream):
             row = json.loads(raw_line)
-            at = row.get("available_at_ms")
-            received = row.get("received_at_ms")
-            if type(at) is not int or type(received) is not int or not (0 < received <= at) or at < previous_at or ended:
+            _, at = capture_times_ms(row)
+            if at < previous_at or ended:
                 raise ValueError("capture violated receipt/availability order or wrote past collector/end")
             raw_source = row.get("source", "")
             event = row.get("event", "")
@@ -809,6 +789,7 @@ def normalize_capture(
     zero_size_observations = 0
     ended = False
     previous_at = 0
+    previous_raw_at = 0
     clock_audit = ClockAudit() if precise_times else None
 
     with ExitStack() as stack:
@@ -829,14 +810,11 @@ def normalize_capture(
             row = json.loads(raw_line)
             raw_source = row["source"]
             event = row["event"]
-            received_ms = row["received_at_ms"]
-            avail_ms = (
-                clock_audit.observe(row)
-                if (clock_audit is not None and "capture_timing" in row)
-                else (precise_available_ms(row) if (precise_times and "capture_timing" in row) else row["available_at_ms"])
-            )
-            if type(avail_ms) is not int or type(received_ms) is not int or received_ms <= 0 or avail_ms < previous_at or ended:
+            received_ms, raw_at = capture_times_ms(row)
+            avail_ms = clock_audit.observe(row) if clock_audit is not None and "capture_timing" in row else raw_at
+            if raw_at < previous_raw_at or avail_ms < previous_at or ended:
                 raise ValueError("capture receipt/availability invariant violated during normalization")
+            previous_raw_at = raw_at
             previous_at = avail_ms
 
             timing = row.get("capture_timing") or {}
@@ -2068,6 +2046,10 @@ def build_duckdb_lakehouse(
     """Compile normalized Silver staging tables into Zstd Parquet + DuckDB catalog."""
     resolved_staging = reject_unsafe_path(staging_dir, must_be_directory=True)
     manifest = json.loads((resolved_staging / "silver_manifest.json").read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or manifest.get("artifact_kind") not in (
+        "silver_normalized_staging", "silver_partial_market_projection"
+    ):
+        raise ValueError("unknown Silver staging artifact kind")
     partial = manifest.get("artifact_kind") == "silver_partial_market_projection"
     if partial and not allow_partial_projection:
         raise ValueError("partial Silver requires --allow-partial-projection and separate Parquet and DuckDB destinations")
@@ -2087,9 +2069,18 @@ def build_duckdb_lakehouse(
             raise ValueError("invalid partial Silver book counts")
     if partial and not (manifest.get("withheld_arcus_trade_messages") or zero_scope or omitted_book):
         raise ValueError("partial Silver manifest must identify its omissions")
-    for name, info in manifest["tables"].items():
-        sha, size = digest_unchanged(resolved_staging / info["file"])
-        if sha != info["compressed_sha256"] or size != info["compressed_bytes"]:
+    tables = manifest.get("tables")
+    if not isinstance(tables, dict) or set(tables) != set(TABLES):
+        raise ValueError("Silver staging manifest must list all four normalized tables")
+    for name in TABLES:
+        info = tables[name]
+        filename = f"{name}.ndjson.gz"
+        if not isinstance(info, dict) or info.get("file") != filename:
+            raise ValueError(f"Silver staging table {name} must identify {filename}")
+        if type(info.get("rows")) is not int or info["rows"] < 0:
+            raise ValueError(f"invalid row count for Silver staging table {name}")
+        sha, size = digest_unchanged(resolved_staging / filename)
+        if sha != info.get("compressed_sha256") or size != info.get("compressed_bytes"):
             raise ValueError(f"Silver staging table {name} failed hash check")
 
     parquet_root.mkdir(parents=True, exist_ok=True)
@@ -2101,7 +2092,7 @@ def build_duckdb_lakehouse(
     executable_blocks = []
     for blk in blocks:
         skip = False
-        for name, info in manifest["tables"].items():
+        for name, info in tables.items():
             if info["rows"] == 0 and (f"{name}.ndjson.gz" in blk or f"v_{name}" in blk or (name == "feed_lifecycle" and "v_stream_health" in blk)):
                 skip = True
                 break

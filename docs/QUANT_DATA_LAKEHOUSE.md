@@ -227,7 +227,7 @@ rclone copy --transfers 4 --drive-chunk-size 128M \
 # 5. (Optional) Verify and unpack a Silver bundle back onto local storage
 ~/aleph-tx-lakehouse/.venv/bin/python scripts/quant_lakehouse.py unpack-bundle \
   --bundle "$ALEPH_BUNDLE_CACHE/2026-11-16-tokyo-priority.parquet.tar" \
-  --manifest "$ALEPH_BUNDLE_CACHE/2026-11-16-tokyo-priority.manifest.json" \
+  --manifest "$ALEPH_BUNDLE_CACHE/2026-11-16-tokyo-priority.parquet.manifest.json" \
   --target-dir "$ALEPH_PARQUET_ROOT"
 ```
 

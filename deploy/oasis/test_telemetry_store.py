@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import telemetry_store
 from telemetry_store import TelemetryStore, apply_fill
@@ -109,6 +110,36 @@ class StoreTest(unittest.TestCase):
         latest = self.store.latest_session()
         assert latest is not None
         self.assertEqual(latest["stream_lost"], 1)
+
+    def test_ingest_finishes_one_long_record_and_waits_for_a_partial_line(self):
+        self.write({"type": "session", "network": "test", "padding": "x" * 150})
+        first_end = self.file.stat().st_size
+        order = json.dumps({"type": "order", "kind": "stream_lost", "padding": "x" * 100})
+        self.write(partial=order)
+        self.assertEqual(self.store.ingest(max_bytes=32), 1)
+        self.assertEqual(self.store.ingested_offsets()[self.file.name][1], first_end)
+        self.assertEqual(self.store.ingest(max_bytes=32), 0)
+        self.write(partial="\n")
+        self.assertEqual(self.store.ingest(max_bytes=32), 1)
+        self.assertEqual(self.store.ingested_offsets()[self.file.name][1], self.file.stat().st_size)
+        self.assertEqual(self.store.ingest(max_bytes=32), 0)
+        session = self.store.session("s1")
+        assert session is not None
+        self.assertEqual(session["stream_lost"], 1)
+
+    def test_oversize_record_keeps_checkpoint_and_other_files_progress(self):
+        self.write({"type": "session"})
+        first_end = self.file.stat().st_size
+        self.write({"type": "snapshot", "padding": "sensitive-row-body" * 15})
+        self.assertEqual(self.store.ingest(max_bytes=first_end), 1)
+        (self.dir / "s2.jsonl").write_bytes(b'{"type":"session"}\n')
+        with patch.object(telemetry_store, "MAX_RECORD_BYTES", 64), self.assertLogs("telemetry_store") as logs:
+            self.assertEqual(self.store.ingest(max_bytes=1024), 1)
+        self.assertIn("s1.jsonl", logs.output[0])
+        self.assertIn(str(first_end), logs.output[0])
+        self.assertNotIn("sensitive-row-body", logs.output[0])
+        self.assertEqual(self.store.ingested_offsets()[self.file.name][1], first_end)
+        self.assertIsNotNone(self.store.session("s2"))
 
     def test_pnl_series_is_cumulative(self):
         self.write({"type": "session", "ts_ms": 0, "symbol": "ETH"},

@@ -24,6 +24,7 @@ equity.
 
 import argparse
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -35,6 +36,7 @@ from pathlib import Path
 from typing import Any, overload
 
 EPS = 1e-12
+MAX_RECORD_BYTES = 16 * 1024 * 1024  # Includes the terminating newline.
 UNIT_EXCHANGE_FILTERS = {
     "aleph-tx-live": "(exchange IS NULL OR exchange IN ('lighter', 'lighter_robinhood'))",
     "aleph-tx-arcus-xyz": "exchange = 'arcus_xyz_basis'",
@@ -326,6 +328,26 @@ def locked(method):
     return wrapper
 
 
+def _read_record_batch(handle, max_bytes, end_offset):
+    """Read complete JSONL records, allowing the first to exceed the poll budget."""
+    offset = handle.tell()
+    budget_end = end_offset if max_bytes < 0 else min(end_offset, offset + max_bytes)
+    records = []
+    while offset < budget_end:
+        remaining = (budget_end if records else end_offset) - offset
+        raw = handle.readline(min(MAX_RECORD_BYTES, remaining))
+        if not raw.endswith(b"\n"):
+            if len(raw) == MAX_RECORD_BYTES:
+                logging.getLogger(__name__).warning(
+                    "Telemetry record in %s at byte %d exceeds the %d-byte limit; checkpoint retained",
+                    Path(handle.name).name, offset, MAX_RECORD_BYTES,
+                )
+            break
+        records.append(raw)
+        offset += len(raw)
+    return records
+
+
 class TelemetryStore:
     def __init__(self, db_path, source_dir):
         self.lock = threading.RLock()
@@ -388,7 +410,7 @@ class TelemetryStore:
     # ── ingest ──────────────────────────────────────────────────────────
     @locked
     def ingest(self, max_bytes=8_000_000):
-        """Consume new complete lines from every session file. Returns lines read."""
+        """Consume a byte-budgeted batch per file, or one larger complete record. Returns lines read."""
         total = 0
         if not self.source_dir.is_dir():
             return 0
@@ -407,20 +429,20 @@ class TelemetryStore:
         try:
             with path.open("rb") as handle:
                 handle.seek(pos)
-                chunk = handle.read(min(max_bytes, end - pos))
+                records = _read_record_batch(handle, max_bytes, end)
         except FileNotFoundError:
             return
-        boundary = chunk.rfind(b"\n")
-        if boundary < 0:
+        if not records:
             return
         self.db.execute("BEGIN IMMEDIATE")
         try:
             # Restores may replace the inode. Check historical source identity and committed row offsets
             # before certifying a byte range, even if an unrelated file has the same name and length.
+            batch_end = pos + sum(map(len, records))
             expected = {r["offset"]: r for r in self.db.execute(
                 "SELECT offset,leg,venue,account_id,market_id,trade_id,order_id FROM basis_fills"
-                " WHERE session_id=? AND offset>=? AND offset<?", (sid, pos, pos + boundary + 1))}
-            for raw in chunk[:boundary + 1].splitlines(keepends=True):
+                " WHERE session_id=? AND offset>=? AND offset<?", (sid, pos, batch_end))}
+            for raw in records:
                 offset, pos = pos, pos + len(raw)
                 try:
                     record = json.loads(raw)
@@ -460,30 +482,29 @@ class TelemetryStore:
             raise
 
     def _ingest_file(self, path, max_bytes):
-        try:
-            stat = path.stat()
-        except FileNotFoundError:
-            return 0
         row = self.db.execute("SELECT inode, offset FROM ingest_offsets WHERE file=?",
                               (path.name,)).fetchone()
         # A session filename is immutable, even if an archive restore changes
         # its inode. Retain the committed checkpoint, including for databases
         # created before per-record deduplication was introduced.
         offset = row["offset"] if row else 0
-        if stat.st_size <= offset:
+        try:
+            if path.stat().st_size <= offset:
+                return 0
+            with path.open("rb") as handle:
+                stat = os.fstat(handle.fileno())
+                handle.seek(offset)
+                records = _read_record_batch(handle, max_bytes, stat.st_size)
+        except FileNotFoundError:
             return 0
-        with path.open("rb") as handle:
-            handle.seek(offset)
-            chunk = handle.read(max_bytes)
-        end = chunk.rfind(b"\n")
-        if end < 0:
+        if not records:
             return 0
         session_id = path.stem
         count = 0
         self.db.execute("BEGIN IMMEDIATE")
         try:
             position = offset
-            for raw in chunk[:end + 1].splitlines(keepends=True):
+            for raw in records:
                 line_offset, position = position, position + len(raw)
                 try:
                     record = json.loads(raw)

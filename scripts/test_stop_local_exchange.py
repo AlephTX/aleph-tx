@@ -22,6 +22,17 @@ class LocalStopTests(unittest.TestCase):
     def stop(self):
         stop.stop_local_exchange(self.pid_dir, "lighter", Path("feeder-app"))
 
+    def test_unsupported_lighter_launcher_refuses_before_starting_a_feeder(self):
+        makefile = Path(__file__).resolve().parents[1] / "Makefile"
+        # An empty directory has no profiles, feeder, binaries or shared state.
+        result = subprocess.run(
+            ["make", "-f", str(makefile), "lighter-up", "STRATEGY=arcus_lighter_basis"],
+            cwd=self.pid_dir, capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("supports lighter_inventory_mm only", result.stderr)
+        self.assertEqual(list(self.pid_dir.iterdir()), [])
+
     def test_missing_strategy_leaves_feeder_untouched(self):
         self.feeder.write_text("2345")
         with patch.object(stop.os, "kill") as send, self.assertRaisesRegex(ValueError, "Strategy PID"):

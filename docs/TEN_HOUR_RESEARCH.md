@@ -27,6 +27,12 @@ Paired variants may share tape, but repeated configurations do not create
 additional independent market time. Source gaps remain visible, including
 gaps caused by collector restart or subscription refresh.
 
+The sealed evaluation gateway reserves a manifest before starting its evaluator.
+An interrupted attempt can leave a `<ledger>.<manifest-sha256>.pending` marker
+beside the ledger. That manifest is consumed even if it has no final verdict.
+Back up and restore the ledger together with any pending markers. Completed
+attempts have one receipt each.
+
 | Program | Next controlled comparison | Required economic result |
 | --- | --- | --- |
 | Quant profit | Existing ETH/BTC baseline versus event participation filters; inspect fill-conditioned markout, actual quote changes and queue loss | Net dollars/hour, net bps and capacity after fees, funding and final exits; isolate directional inventory PnL |
@@ -336,7 +342,7 @@ cargo build --locked --release --features research-replay \
 python3 scripts/replay_ten_hour_scenarios.py /path/to/campaign \
   target/release/maker_replay target/release/cross_venue \
   config.example.toml /path/to/public-market-terms.json /path/to/new-study
-python3 scripts/archive/replay_ten_hour_arbitrage.py target/release/cross_venue \
+PYTHONPATH=scripts python3 scripts/archive/replay_ten_hour_arbitrage.py target/release/cross_venue \
   /path/to/BTC-freshest.ndjson.zst /path/to/new-arbitrage-study
 ```
 
@@ -424,7 +430,7 @@ the same terminal drain as the native Hyperliquid baseline. A fee override
 is recorded as a sensitivity case. Public fees are account assumptions.
 
 ```sh
-python3 scripts/archive/replay_ten_hour_arbitrage.py target/release/cross_venue \
+PYTHONPATH=scripts python3 scripts/archive/replay_ten_hour_arbitrage.py target/release/cross_venue \
   /path/to/ETH-lighter-extended.ndjson.zst /path/to/new-eth-basis-study \
   --route lighter-extended --public-archive /path/to/venue-archive --start-ms UTC_MS
 ```

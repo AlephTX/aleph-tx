@@ -68,6 +68,7 @@ claude_prompt.md
 deep_review_*.md
 .gstack/
 AGENT_HANDOFF.md
+AGENT_HANDOFF.md.lock
 .agent-state/
 
 # Python

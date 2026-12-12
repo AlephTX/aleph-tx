@@ -66,8 +66,9 @@ The supervised strategy reads `aleph-events-v2`. The V2 ring has a
 with C representation and 64-byte alignment. The Go writer uses the same
 field offsets for the sequence, exchange and symbol IDs, order IDs,
 fill and fee fields, and feeder timestamp. The Rust type assertions and Go layout test
-are the source for exact offsets. Legacy V1 uses 64-byte events in its
-own ring. The V2 header also carries `producer_epoch` at bytes `16..24`,
+are the source for exact offsets. The feeder still opens the legacy 64-byte
+V1 ring for compatibility. Private event publication uses V2.
+The V2 header also carries `producer_epoch` at bytes `16..24`,
 incremented on every writer start, and reopening a non-empty ring pushes
 `PrivateStreamLost` immediately so consumers reconcile fills and cancels
 missed while the feeder was down.

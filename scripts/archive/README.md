@@ -4,6 +4,8 @@ This directory holds point-in-time campaign diagnostics, intermediate ablation s
 
 Active research, breaker, lakehouse, and gate entry points remain in [`scripts/`](../) (see [`AGENTS.md`](../../AGENTS.md)).
 
+Run archived commands from the repository root with the active modules on the import path, for example `PYTHONPATH=scripts python3 scripts/archive/replay_ten_hour_arbitrage.py --help`.
+
 To run archived tests cleanly against the active shared library modules:
 
 ```bash

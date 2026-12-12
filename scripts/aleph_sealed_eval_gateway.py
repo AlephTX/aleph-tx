@@ -4,8 +4,8 @@
 Pure Python stdlib only (verified under `python3 -I` and `python3 -S`). Enforces:
   1. Clean git working tree and manifest resolution strictly inside repo root.
   2. Exact SHA-256 verification of the frozen preregistration manifest file.
-  3. Exclusive `fcntl.flock(LOCK_EX)` over single-shot ledger check, `0o700` sandbox
-     execution with minimal sanitized environment, and `0o600` receipt append.
+  3. Exclusive `fcntl.flock(LOCK_EX)` over the ledger check, durable attempt
+     reservation, sandbox execution and final receipt append.
   4. Allowlisted compiled evaluator binaries only and raw payload redaction on return.
 """
 
@@ -1464,6 +1464,25 @@ def _write_all(fd: int, payload: bytes) -> None:
         view = view[written:]
 
 
+def _reserve_attempt(ledger_path: Path, manifest_sha256: str) -> Path:
+    """Keep an interrupted attempt consumed even when it has no final receipt."""
+    pending = ledger_path.with_name(f"{ledger_path.name}.{manifest_sha256}.pending")
+    try:
+        fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError as exc:
+        raise RuntimeError(f"single-shot violation: unfinished attempt for {manifest_sha256}") from exc
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    directory = os.open(ledger_path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    return pending
+
+
 def run_blind_eval_gateway(
     *,
     prereg_manifest: Path,
@@ -1623,6 +1642,7 @@ def run_blind_eval_gateway(
                 "ALEPH_SEALED_RUN_DIR": str(run_dir),
                 "ALEPH_MCUM_TRIALS": str(m_cum),
             }
+            pending = _reserve_attempt(ledger_path, actual_sha)
             if not multi_window_mode:
                 proc = subprocess.run(
                     cmd,
@@ -1776,6 +1796,11 @@ def run_blind_eval_gateway(
         os.lseek(lock_fd, 0, os.SEEK_END)
         _write_all(lock_fd, payload)
         os.fsync(lock_fd)
+        try:
+            pending.unlink()
+        except OSError:
+            # The durable receipt already prevents a second evaluation.
+            print("Receipt committed. Pending marker cleanup requires attention.", file=sys.stderr)
     finally:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)

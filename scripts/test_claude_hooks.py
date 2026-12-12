@@ -144,6 +144,57 @@ class GuardSecretsAndLiveTests(unittest.TestCase):
 
 
 class SealedEvalGatewayTests(unittest.TestCase):
+    def test_marker_cleanup_error_preserves_committed_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "synthetic.json"
+            manifest.write_text("{}", encoding="utf-8")
+            sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
+            ledger = root / "ledger.jsonl"
+
+            def evaluate():
+                return run_blind_eval_gateway(
+                    prereg_manifest=manifest, expected_manifest_sha256=sha, ledger_path=ledger,
+                    runs_root=root / "runs", eval_command=[sys.executable, "-c", "print('{}')"],
+                    repo_root=root, skip_git_clean_check=True,
+                )
+
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError), mock.patch("sys.stderr"):
+                receipt = evaluate()
+            self.assertEqual(receipt, json.loads(ledger.read_text()))
+            self.assertEqual(receipt["returncode"], 0)
+            with self.assertRaisesRegex(RuntimeError, "already executed"):
+                evaluate()
+
+    def test_interruption_before_receipt_keeps_manifest_consumed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "synthetic.json"
+            manifest.write_text("{}", encoding="utf-8")
+            sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
+            ledger = root / "ledger.jsonl"
+            marker = root / f"ledger.jsonl.{sha}.pending"
+
+            def evaluate() -> None:
+                run_blind_eval_gateway(
+                    prereg_manifest=manifest, expected_manifest_sha256=sha, ledger_path=ledger,
+                    runs_root=root / "runs", eval_command=[sys.executable, "-c", "print('{}')"],
+                    repo_root=root, skip_git_clean_check=True,
+                )
+
+            def interrupted(*args, **kwargs):
+                self.assertTrue(marker.is_file())
+                raise InterruptedError("synthetic evaluator interruption")
+
+            with mock.patch("aleph_sealed_eval_gateway.subprocess.run", side_effect=interrupted) as child:
+                with self.assertRaises(InterruptedError):
+                    evaluate()
+                with self.assertRaisesRegex(RuntimeError, "single-shot violation"):
+                    evaluate()
+                child.assert_called_once()
+            self.assertEqual(ledger.read_bytes(), b"")
+            self.assertEqual(list((root / "runs").iterdir()), [])
+
     def test_production_constants_and_allowlist(self) -> None:
         self.assertEqual(PRODUCTION_LEDGER_PATH, Path("/var/lib/aleph-vault/sealed_eval_ledger.jsonl"))
         self.assertEqual(PRODUCTION_RUNS_ROOT, Path("/var/lib/aleph-vault/runs"))

@@ -49,8 +49,6 @@ export const useOrders = (status: 'open' | 'all' = 'open', limit = 200, session?
     refetchInterval: FAST,
   })
 
-export const useOpenOrders = (session?: string) => useOrders('open', 200, session)
-
 export const useFills = (limit = 150, session?: string, enabled = true) =>
   useQuery({
     queryKey: ['fills', limit, session ?? 'latest'],

@@ -86,7 +86,7 @@
 
 - [ ] **TODO-DATA-01 · 数据湖 `30_external_evidence/` 低频链上白名单立项雷达（严禁入热路径）**
   - **背景**：头部做市金库的公开白名单差集与新链 `Nonce=0` 同址部署可反映新兴链（如 Robinhood Chain、HyperEVM）早期流动性进驻动向。
-  - **落地要求**：仅允许作为 `aleph` 数据湖 `30_external_evidence/` 下的独立低频（日/小时级）Python 离线采集脚本，输出新市场研究立项参考；**严禁接入 Go `feeder` 或写入 `/dev/shm/aleph-events`（128 字节 V2 私有订单恢复通道）**，保持交易热路径与共享内存 ABI 的绝对纯净。
+  - **落地要求**：仅允许作为 `aleph` 数据湖 `30_external_evidence/` 下的独立低频（日/小时级）Python 离线采集脚本，输出新市场研究立项参考；**严禁接入 Go `feeder` 或写入 `/dev/shm/aleph-events-v2`（128 字节 V2 私有订单恢复通道）**，保持交易热路径与共享内存 ABI 的绝对纯净。
 - [ ] **TODO-DATA-02 · 为 `perp-capture` 补齐 `BULK` 逐笔成交（`-bulk-trades`）与资金费率采集**
   - **背景**：当前 `aleph-perp-capture-bulk.service` 已通过物理隔离 systemd 单元持续采集 `BULK` 20 档 L2 快照（`-bulk-ws`），但尚未采集逐笔成交流与资金费率快照，被动队列推进与持仓收益归因仍缺少真实成交驱动。
   - **落地要求**：仿照 [arcus.go](../feeder/cmd/perp-capture/arcus.go) 为 `perp-capture` 新增 `-bulk-trades`（在采集端剥离参与者地址/订单 ID、强制校验 `subscribed` 确认屏障与正十进制价格/数量、复用单连接多币种订阅并豁免空闲读超时）及公开资金费率轮询，打通 [quant_lakehouse.py](../scripts/quant_lakehouse.py) 归一化测试后再合入 `aleph-perp-capture-bulk.service` 独立隔离流。

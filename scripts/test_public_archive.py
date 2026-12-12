@@ -48,6 +48,14 @@ class PublicArchiveTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'shard hash'):
             list(records(archive))
 
+    def test_arcus_funding_archive_round_trip(self):
+        funding = self.row('arcus_funding', 'message', 0, 'SYN-USD',
+                           {'channel': 'market_ctx', 'id': 'SYN-USD', 'contents': {}})
+        source, archive = self.capture([funding, self.row('collector', 'end', 1)])
+        self.assertTrue((archive / 'arcus/mainnet/arcus_funding').is_dir())
+        self.assertEqual(b''.join(records(archive)), source.read_bytes())
+        self.assertEqual([json.loads(row) for row in records(archive, source='arcus_funding')], [funding])
+
     def test_trade_recovery_discards_cached_prints_but_preserves_disconnect(self):
         def trade(at, stamp, ident):
             return self.row('hyperliquid_trades', 'message', at, 'BTC', {'data': [

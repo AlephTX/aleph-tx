@@ -286,7 +286,7 @@ export default function App() {
                 <Markets markets={status.data?.markets} />
                 <Accounts accounts={status.data?.accounts} />
               </div>
-              <Logs defaultOpen />
+              <Logs active={activeTab === 'infra'} defaultOpen />
             </div>
           </div>
 

@@ -121,6 +121,12 @@ validate them; use each runner's own `--check`, `--shadow` and
 `--canary-preflight` modes instead. Every committed example keeps
 `dry_run = true` and `live_enabled = false`.
 
+For `arcus_lighter_basis --shadow`, choose a shadow-specific
+`is_telemetry_path` for simulated fills. The optional `--telemetry-out`
+writes a separate final summary. Its passive-fill model can assign a fill
+from a single book observation. Use trade-driven replay to evaluate passive
+queueing and realized execution costs.
+
 ## Credentials and network
 
 Keep funded credentials in the local environment file or process

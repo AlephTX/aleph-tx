@@ -1,13 +1,12 @@
 # AlephTX build, verification, and operations entry points. Run `make help`.
 
-.PHONY: help build build-rust build-feeder build-release-portable test test-rust test-go check fmt-check benchmark clean status clean-shm
+.PHONY: help build build-rust build-feeder build-release-portable test test-rust test-go check fmt-check benchmark clean status
 .PHONY: trade check-example-profiles test-doc
 .PHONY: dashboard-install dashboard-build dashboard-check dashboard-dev test-python test-research check-repo-hygiene
-.PHONY: lighter-up lighter-down lighter-logs
+.PHONY: lighter-up lighter-down
 
 # Configuration
 STRATEGY      ?= lighter_inventory_mm
-LOG_DIR       ?= logs
 PID_DIR       ?= pids
 BIN_DIR       ?= target/release
 FEEDER_BIN    ?= feeder/feeder-app
@@ -19,7 +18,6 @@ else
 CONFIG        ?= config.toml
 ENV_FILE      ?= .env.lighter
 endif
-SHM_PATHS     ?= /dev/shm/aleph-matrix /dev/shm/aleph-events /dev/shm/aleph-events-v2 /dev/shm/aleph-account-stats /dev/shm/aleph-depth
 
 # Colors for terminal output
 BLUE   := \033[1;34m
@@ -42,9 +40,9 @@ help:
 	@echo "  make trade MODE=live - Run Lighter with optional Hyperliquid inventory hedge"
 	@echo "  make trade MODE=testnet - Run the isolated Lighter/Hyperliquid testnet profile"
 	@echo ""
-	@echo "$(YELLOW)Exchange Commands (<exchange>-up/down/logs):$(NC)"
-	@echo "  Target exchanges: lighter"
-	@echo "  Example: make lighter-up"
+	@echo "$(YELLOW)Local Lighter Session:$(NC)"
+	@echo "  make lighter-up     - Start the supervised Lighter live profile"
+	@echo "  make lighter-down   - Stop the recorded local Lighter session"
 	@echo ""
 	@echo "$(YELLOW)Monitoring:$(NC)"
 	@echo "  make status         - Show all running components"
@@ -53,7 +51,7 @@ help:
 	@echo "  make test-python    - Test the monitor telemetry store"
 	@echo ""
 	@echo "$(YELLOW)Utilities:$(NC)"
-	@echo "  make clean          - Purge build artifacts and logs"
+	@echo "  make clean          - Remove Cargo build artifacts"
 	@echo ""
 
 # Offline verification never starts a strategy or submits exchange orders.
@@ -162,73 +160,18 @@ build-release-portable: build-feeder
 	fi
 	@echo "$(GREEN)✅ Portable release binaries ready$(NC)"
 
-clean-shm:
-	@echo "$(YELLOW)🧹 Cleaning shared memory...$(NC)"
-	@rm -f $(SHM_PATHS)
-
-# Generic Exchange Management Template
-# Usage: $(call exchange_up,exchange_name,env_file,extra_args)
-define exchange_up
-	@echo "$(BLUE)🚀 Starting $(1) - Strategy: $(STRATEGY)$(NC)"
-	@mkdir -p $(LOG_DIR) $(PID_DIR)
-	@# Legacy stacks share one IPC namespace. Refuse to start over another feeder.
-	@if pgrep -f '(^|/)feeder-app($$| )' >/dev/null 2>&1; then \
-		echo "A feeder is already running. Stop its strategy and feeder before using the legacy launcher." >&2; exit 1; \
-	fi
-	@rm -f $(PID_DIR)/$(1)-$(STRATEGY).pid $(PID_DIR)/feeder-$(1).pid
-	@make clean-shm
-	@# Build strategy before starting feeder so SHM readiness is checked immediately before launch
-	@cargo build --release --bin $(STRATEGY)
-	@# Start Feeder
-	@set -a; . ./$(2); set +a; \
-		: > $(LOG_DIR)/feeder-$(1).log; \
-		setsid $(FEEDER_BIN) config.toml >> $(LOG_DIR)/feeder-$(1).log 2>&1 < /dev/null & \
-		feeder_pid=$$!; \
-		echo $$feeder_pid > $(PID_DIR)/feeder-$(1).pid; \
-		ready=0; \
-		for i in $$(seq 1 75); do \
-			if [ -e /dev/shm/aleph-matrix ] && [ -e /dev/shm/aleph-account-stats ] && [ -e /dev/shm/aleph-events-v2 ] && [ -e /dev/shm/aleph-depth ]; then \
-				ready=1; \
-				break; \
-			fi; \
-			if ! kill -0 $$feeder_pid 2>/dev/null; then \
-				echo "$(RED)❌ feeder-$(1) exited before SHM was ready$(NC)"; \
-				tail -n 80 $(LOG_DIR)/feeder-$(1).log; \
-				rm -f $(PID_DIR)/feeder-$(1).pid; \
-				exit 1; \
-			fi; \
-			sleep 0.2; \
-		done; \
-		if [ $$ready -ne 1 ]; then \
-			echo "$(RED)❌ feeder-$(1) did not initialize SHM in time$(NC)"; \
-			tail -n 80 $(LOG_DIR)/feeder-$(1).log; \
-			kill -9 $$feeder_pid 2>/dev/null || true; \
-			rm -f $(PID_DIR)/feeder-$(1).pid; \
-			exit 1; \
-		fi
-	@# Start Strategy
-	@set -a; . ./$(2); set +a; \
-		: > $(LOG_DIR)/$(1)-$(STRATEGY).log; \
-		export LD_LIBRARY_PATH=$$(pwd)/src/native:$$LD_LIBRARY_PATH; \
-		setsid $(BIN_DIR)/$(STRATEGY) >> $(LOG_DIR)/$(1)-$(STRATEGY).log 2>&1 < /dev/null & \
-		echo $$! > $(PID_DIR)/$(1)-$(STRATEGY).pid
-	@echo "$(GREEN)✅ $(1) components started$(NC)"
-endef
-
 # Exchange Targets
 ifeq ($(STRATEGY),lighter_inventory_mm)
 lighter-up:
 	$(MAKE) trade MODE=live CONFIG="$(CONFIG)" ENV_FILE="$(ENV_FILE)"
 else
-lighter-up: build-feeder
-	$(call exchange_up,lighter,.env.lighter)
+lighter-up:
+	@echo "lighter-up supports lighter_inventory_mm only. Use the selected route binary with its documented arguments." >&2
+	@exit 2
 endif
 
 lighter-down:
 	python3 scripts/stop_local_exchange.py "$(PID_DIR)" lighter "$(FEEDER_BIN)"
-
-lighter-logs:
-	@tail -f $(LOG_DIR)/feeder-lighter.log $(LOG_DIR)/lighter-*.log
 
 status:
 	@echo "$(BLUE)📊 AlephTX System Status$(NC)"
