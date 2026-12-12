@@ -1,5 +1,6 @@
 //! Shared runtime application harness, live venue gateway, and runner modules.
 
+pub mod account_guard;
 pub mod app_harness;
 pub mod clock_guard;
 pub mod live_dispatch;

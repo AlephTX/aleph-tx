@@ -654,6 +654,8 @@ pub(super) async fn launch(
         &stop,
         async {
             let symbol = profile.symbol.as_str();
+            crate::clock_preflight::verify_startup_clocks(domain, profile.strategy.market_id)
+                .await?;
             let mut trading =
                 LighterTrading::with_credentials(profile.strategy.market_id, credentials)
                     .await?

@@ -220,3 +220,81 @@ fn missing_chronyc_respects_fail_closed_vs_warn_if_unavailable_and_caches_refres
         "WarnIfUnavailable must stay fail-closed after a prior probe observation"
     );
 }
+
+#[test]
+fn venue_clock_skew_guard_parses_http_date_enforces_worst_case_skew_and_exempts_exits() {
+    let ts_ms = parse_http_date_unix_ms("Sat, 12 Dec 2026 06:50:00 GMT").unwrap();
+    assert_eq!(ts_ms, 1_797_058_200_000);
+    assert!(parse_http_date_unix_ms("").is_err());
+    assert!(parse_http_date_unix_ms("not-a-date").is_err());
+    assert!(parse_http_date_unix_ms("Sat, 12 Dec 2026 06:50:00 +0800").is_err());
+
+    let cfg = VenueClockSkewConfig {
+        max_skew_ms: 5_000,
+        max_probe_rtt_ms: 2_000,
+        snapshot_ttl: Duration::from_secs(30),
+    };
+    let mut guard = VenueClockSkewGuard::new(cfg).unwrap();
+    assert_eq!(guard.verdict(1_000), HostClockVerdict::StaleProbe);
+    assert!(
+        guard
+            .allows_intent(ExecutionIntentKind::RiskIncreasingEntry, 1_000)
+            .is_err()
+    );
+    assert!(
+        guard
+            .allows_intent(ExecutionIntentKind::CancelAll, 1_000)
+            .is_ok()
+    );
+
+    // Healthy sample: raw skew 1200ms + ceil(301/2)=151ms = 1351ms <= 5000ms.
+    let ok_sample = VenueClockSample {
+        venue_unix_ms: ts_ms,
+        local_midpoint_unix_ms: ts_ms + 1_200,
+        rtt_ms: 301,
+        sampled_mono_ns: 10_000_000_000,
+    };
+    assert_eq!(ok_sample.worst_case_skew_ms(), 1_351);
+    assert_eq!(guard.record_sample(ok_sample), HostClockVerdict::Healthy);
+    assert!(
+        guard
+            .allows_intent(ExecutionIntentKind::RiskIncreasingEntry, 20_000_000_000)
+            .is_ok()
+    );
+    // Stale past 30s TTL fails closed.
+    assert_eq!(guard.verdict(40_000_000_001), HostClockVerdict::StaleProbe);
+    // Monotonic regression fails closed.
+    assert_eq!(guard.verdict(9_999_999_999), HostClockVerdict::Unsynced);
+
+    // Excess RTT (> 2000ms) fails closed even if midpoint matches exactly.
+    assert_eq!(
+        guard.record_sample(VenueClockSample {
+            venue_unix_ms: ts_ms,
+            local_midpoint_unix_ms: ts_ms,
+            rtt_ms: 2_500,
+            sampled_mono_ns: 50_000_000_000,
+        }),
+        HostClockVerdict::ProbeFailed
+    );
+
+    // Half-RTT pushing raw skew across 5000ms boundary fails closed for entries, exempts exits.
+    assert_eq!(
+        guard.record_sample(VenueClockSample {
+            venue_unix_ms: ts_ms,
+            local_midpoint_unix_ms: ts_ms + 4_900,
+            rtt_ms: 400,
+            sampled_mono_ns: 60_000_000_000,
+        }),
+        HostClockVerdict::SkewExceeded
+    );
+    assert!(
+        guard
+            .allows_intent(ExecutionIntentKind::RiskIncreasingEntry, 60_000_000_000)
+            .is_err()
+    );
+    assert!(
+        guard
+            .allows_intent(ExecutionIntentKind::ReduceOnlyExit, 60_000_000_000)
+            .is_ok()
+    );
+}

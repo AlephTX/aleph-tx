@@ -532,6 +532,187 @@ pub const fn is_clock_guard_exempt(intent: ExecutionIntentKind) -> bool {
     )
 }
 
+/// Default maximum tolerated venue vs. local wall-clock skew in milliseconds (including half-RTT).
+pub const DEFAULT_MAX_VENUE_CLOCK_SKEW_MS: u64 = 5_000;
+/// Default maximum tolerated probe round-trip time (ms) for a venue clock sample.
+pub const DEFAULT_MAX_VENUE_PROBE_RTT_MS: u64 = 3_000;
+/// Default maximum age of a cached venue clock sample before failing closed.
+pub const DEFAULT_VENUE_CLOCK_TTL: Duration = Duration::from_secs(60);
+
+/// Parse an HTTP `Date` header (RFC 7231 IMF-fixdate / UTC RFC 2822) into Unix epoch milliseconds.
+pub fn parse_http_date_unix_ms(header_value: &str) -> Result<u64, HostClockProbeError> {
+    let trimmed = header_value.trim();
+    if trimmed.is_empty() {
+        return Err(HostClockProbeError::ParseError(
+            "empty HTTP Date header".to_owned(),
+        ));
+    }
+    let dt = chrono::DateTime::parse_from_rfc2822(trimmed).map_err(|err| {
+        HostClockProbeError::ParseError(format!("invalid HTTP Date header: {err}"))
+    })?;
+    if dt.offset().local_minus_utc() != 0 {
+        return Err(HostClockProbeError::ParseError(
+            "HTTP Date header must be UTC/GMT".to_owned(),
+        ));
+    }
+    u64::try_from(dt.timestamp_millis()).map_err(|_| {
+        HostClockProbeError::ParseError("HTTP Date header precedes Unix epoch".to_owned())
+    })
+}
+
+/// Configuration for [`VenueClockSkewGuard`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VenueClockSkewConfig {
+    pub max_skew_ms: u64,
+    pub max_probe_rtt_ms: u64,
+    pub snapshot_ttl: Duration,
+}
+
+impl Default for VenueClockSkewConfig {
+    fn default() -> Self {
+        Self {
+            max_skew_ms: DEFAULT_MAX_VENUE_CLOCK_SKEW_MS,
+            max_probe_rtt_ms: DEFAULT_MAX_VENUE_PROBE_RTT_MS,
+            snapshot_ttl: DEFAULT_VENUE_CLOCK_TTL,
+        }
+    }
+}
+
+impl VenueClockSkewConfig {
+    pub fn validate(&self) -> Result<(), HostClockProbeError> {
+        let bad = |msg: &str| Err(HostClockProbeError::InvalidConfig(msg.to_owned()));
+        if self.max_skew_ms == 0 {
+            return bad("venue max_skew_ms must be > 0");
+        }
+        if self.max_probe_rtt_ms == 0 {
+            return bad("venue max_probe_rtt_ms must be > 0");
+        }
+        if self.snapshot_ttl.is_zero() {
+            return bad("venue snapshot_ttl must be non-zero");
+        }
+        Ok(())
+    }
+}
+
+/// Single local-vs-venue wall-clock comparison sample (Christian's algorithm midpoint).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VenueClockSample {
+    pub venue_unix_ms: u64,
+    pub local_midpoint_unix_ms: u64,
+    pub rtt_ms: u64,
+    pub sampled_mono_ns: u64,
+}
+
+impl VenueClockSample {
+    /// Conservative upper bound on absolute clock skew: `|local_mid - venue| + ceil(rtt / 2)`.
+    #[inline]
+    #[must_use]
+    pub const fn worst_case_skew_ms(self) -> u64 {
+        self.local_midpoint_unix_ms
+            .abs_diff(self.venue_unix_ms)
+            .saturating_add(self.rtt_ms.div_ceil(2))
+    }
+}
+
+/// Fail-closed guard verifying host-to-venue wall-clock skew stays within safe signing/expiry bounds.
+#[derive(Debug, Clone)]
+pub struct VenueClockSkewGuard {
+    config: VenueClockSkewConfig,
+    last_sample: Option<VenueClockSample>,
+}
+
+impl VenueClockSkewGuard {
+    pub fn new(config: VenueClockSkewConfig) -> Result<Self, HostClockProbeError> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            last_sample: None,
+        })
+    }
+
+    pub fn record_sample(&mut self, sample: VenueClockSample) -> HostClockVerdict {
+        self.last_sample = Some(sample);
+        self.verdict(sample.sampled_mono_ns)
+    }
+
+    #[must_use]
+    pub fn verdict(&self, now_mono_ns: u64) -> HostClockVerdict {
+        self.evaluate(now_mono_ns).0
+    }
+
+    /// Zero-I/O admission gate mirroring [`HostClockGuard::allows_intent`].
+    ///
+    /// Risk-reducing exits, emergency hedges, and cancels are ALWAYS exempt.
+    pub fn allows_intent(
+        &self,
+        intent: ExecutionIntentKind,
+        now_mono_ns: u64,
+    ) -> Result<(), HostClockBlock> {
+        if is_clock_guard_exempt(intent) {
+            return Ok(());
+        }
+        let (verdict, detail) = self.evaluate(now_mono_ns);
+        if verdict == HostClockVerdict::Healthy {
+            Ok(())
+        } else {
+            Err(HostClockBlock {
+                intent,
+                verdict,
+                detail,
+            })
+        }
+    }
+
+    fn evaluate(&self, now_mono_ns: u64) -> (HostClockVerdict, String) {
+        use HostClockVerdict::*;
+        let Some(sample) = self.last_sample else {
+            return (StaleProbe, "no venue clock sample recorded".to_owned());
+        };
+        let Some(age_ns) = now_mono_ns.checked_sub(sample.sampled_mono_ns) else {
+            return (
+                Unsynced,
+                format!(
+                    "mono regressed ({now_mono_ns} < {})",
+                    sample.sampled_mono_ns
+                ),
+            );
+        };
+        let ttl_ns = u64::try_from(self.config.snapshot_ttl.as_nanos()).unwrap_or(u64::MAX);
+        if age_ns > ttl_ns {
+            return (
+                StaleProbe,
+                format!("venue clock age {age_ns}ns > ttl {ttl_ns}ns"),
+            );
+        }
+        if sample.venue_unix_ms == 0 || sample.local_midpoint_unix_ms == 0 {
+            return (Unsynced, "zero venue or local epoch timestamp".to_owned());
+        }
+        if sample.rtt_ms > self.config.max_probe_rtt_ms {
+            return (
+                ProbeFailed,
+                format!(
+                    "venue clock probe rtt {}ms > max {}ms",
+                    sample.rtt_ms, self.config.max_probe_rtt_ms
+                ),
+            );
+        }
+        let worst_skew = sample.worst_case_skew_ms();
+        if worst_skew > self.config.max_skew_ms {
+            return (
+                SkewExceeded,
+                format!(
+                    "venue worst-case skew {}ms (raw={}ms, rtt={}ms) > max {}ms",
+                    worst_skew,
+                    sample.local_midpoint_unix_ms.abs_diff(sample.venue_unix_ms),
+                    sample.rtt_ms,
+                    self.config.max_skew_ms
+                ),
+            );
+        }
+        (Healthy, "ok".to_owned())
+    }
+}
+
 #[cfg(test)]
 #[path = "clock_guard_tests.rs"]
 mod tests;
