@@ -140,11 +140,11 @@ fn sample_config(dir: &std::path::Path) -> LighterQueueMmConfig {
 }
 
 #[derive(Clone)]
-struct ManualClock(std::sync::Arc<AtomicU64>);
+struct ManualClock(std::sync::Arc<AtomicU64>, Option<tokio::time::Instant>);
 
 impl ManualClock {
     fn new(start_ms: u64) -> Self {
-        Self(std::sync::Arc::new(AtomicU64::new(start_ms)))
+        Self(std::sync::Arc::new(AtomicU64::new(start_ms)), None)
     }
     fn advance(&self, dt_ms: u64) {
         self.0.fetch_add(dt_ms, Ordering::SeqCst);
@@ -153,7 +153,7 @@ impl ManualClock {
 
 impl Clock for ManualClock {
     fn now_unix_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
+        self.0.load(Ordering::SeqCst) + self.1.map_or(0, |t| t.elapsed().as_millis() as u64)
     }
     fn now_unix_ns(&self) -> u64 {
         self.0.load(Ordering::SeqCst).saturating_mul(1_000_000)
@@ -189,6 +189,10 @@ struct MockState {
     order_reads: usize,
     position_reads: usize,
     missing_cancel_receipt: Option<(i64, ManualClock)>,
+    lookup_delay_ms: u64,
+    ioc_fill: bool,
+    first_ioc_receipt: Option<f64>,
+    lose_ioc_receipt: Option<ManualClock>,
     ws_cold: bool,
     missing_account_time: bool,
     drain_after_reads: Option<((usize, usize), PrivateDrainSnapshot)>,
@@ -228,6 +232,10 @@ impl MockVenueApi {
                 order_reads: 0,
                 position_reads: 0,
                 missing_cancel_receipt: None,
+                lookup_delay_ms: 4000,
+                ioc_fill: false,
+                first_ioc_receipt: None,
+                lose_ioc_receipt: None,
                 ws_cold: false,
                 missing_account_time: false,
                 drain_after_reads: None,
@@ -349,7 +357,7 @@ impl QueueVenueApi for MockVenueApi {
             ws_ready: !st.ws_cold,
             new_fills,
             active_orders,
-            position: (!st.ws_cold).then_some(st.position),
+            position: (!st.ws_cold && st.first_ioc_receipt.is_none()).then_some(st.position),
             position_tx_time: None,
         }
     }
@@ -359,7 +367,7 @@ impl QueueVenueApi for MockVenueApi {
             // Simulate a lost receipt and a slow lookup. Only the next lookup
             // is old enough to resolve NotFoundOnVenue as a local cancel.
             assert!(st.terminals.remove(&coi).is_some());
-            clock.advance(4_000);
+            clock.advance(st.lookup_delay_ms);
         }
         if st.orders.contains_key(&coi) {
             return Ok(OrderLookupStatus::Live);
@@ -480,11 +488,30 @@ impl QueueVenueApi for MockVenueApi {
                 message: "simulated flatten failure".to_owned(),
             };
         }
+        let qty = if st.iocs == 1 {
+            st.first_ioc_receipt.unwrap_or(qty)
+        } else {
+            qty
+        };
+        if let Some(clock) = st.lose_ioc_receipt.take() {
+            st.missing_cancel_receipt = Some((coi, clock));
+        }
         let delta = match side {
             QuoteSide::Bid => qty,
             QuoteSide::Ask => -qty,
         };
         st.position += delta;
+        if st.ioc_fill {
+            st.pending_fills.push(QueueFillEvent {
+                trade_id: 20001,
+                coi: Some(coi),
+                side,
+                price: limit_price,
+                size: qty,
+                fee_usd: 0.0,
+                timestamp_ms: _now_ms,
+            });
+        }
         if st.position.abs() < 1e-6 {
             st.position = 0.0;
         }

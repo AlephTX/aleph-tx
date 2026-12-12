@@ -1,4 +1,5 @@
 use super::*;
+use crate::exchanges::lighter::position::{PositionCache, transaction_time_ms};
 
 pub struct LiveLighterQueueApi {
     trading: LighterTrading,
@@ -355,7 +356,7 @@ impl QueueVenueApi for LiveLighterQueueApi {
         let position_tx_time = proof.and_then(|ev| ev.transaction_time);
         PrivateDrainSnapshot {
             entry_blocked: summary.entry_blocked
-                || cache.time_conflict
+                || cache.time_conflict()
                 || self.waf_breaker.is_tripped(),
             stream_lost_events: summary.stream_lost_events,
             ws_ready: ws.is_ws_ready(),
@@ -500,11 +501,11 @@ impl QueueVenueApi for LiveLighterQueueApi {
             now_ms,
         )
         .await?;
-        let ev = self
-            .last_verified_position
-            .lock()
-            .record(position, false, Instant::now(), self.max_position_age)
-            .context("Lighter REST position is stale or conflicts with newer venue evidence")?;
+        let ev = self.last_verified_position.lock().record_rest(
+            position,
+            Instant::now(),
+            self.max_position_age,
+        )?;
         Ok(VenueAccountSnap {
             account_type: snap.account_type,
             position_qty: snap.position_qty,

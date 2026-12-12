@@ -1,6 +1,7 @@
 pub(crate) mod account;
 pub mod error;
 pub mod ffi;
+pub(crate) mod position;
 pub mod private_ws;
 pub mod rest_guard;
 #[cfg(test)]

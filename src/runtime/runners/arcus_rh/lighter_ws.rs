@@ -4,6 +4,7 @@
 use super::venues::RhMarketDetail;
 use super::{build_http_client, to_lighter_side};
 use crate::exchange::{OrderParams as LighterOrderParams, OrderType as LighterOrderType};
+use crate::exchanges::lighter::position::position_ws_or_rest;
 use crate::exchanges::lighter::rest_guard::{LighterMarketPrecision, RestWafCircuitBreaker};
 use crate::exchanges::lighter::trading::recovery::{HistoricalOrder, OrderState, order_state};
 use crate::exchanges::lighter::trading::{
@@ -112,23 +113,7 @@ impl ArcusLighterWs {
         lt: &LighterTrading,
         now_ms: u64,
     ) -> Result<PositionEvidence> {
-        if let Some(ref ws_arc) = self.session {
-            let mut ws = ws_arc.lock().await;
-            let _ = ws.drain_events(now_ms);
-            if ws.is_ws_ready()
-                && let Some(ev) = ws.position_evidence()
-            {
-                return Ok(ev);
-            }
-        }
-        self.waf_breaker.ensure_rest_allowed()?;
-        match lt.position_evidence().await {
-            Ok(ev) => Ok(ev),
-            Err(err) => {
-                self.waf_breaker.observe_error(&err, now_ms);
-                Err(err)
-            }
-        }
+        position_ws_or_rest(self.session.as_deref(), &self.waf_breaker, lt, now_ms).await
     }
 
     pub(crate) async fn terminal_order(

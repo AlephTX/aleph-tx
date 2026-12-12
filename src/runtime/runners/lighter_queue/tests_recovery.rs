@@ -421,3 +421,169 @@ async fn missing_rest_time_refuses_ws_canary_before_any_session_or_order() {
     assert!(!log.contains("session_start"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+async fn shutdown_replica(reads: Vec<Result<f64>>, ok: bool) -> (usize, Duration) {
+    let dir = temp_dir("shutdown_replica");
+    let cfg = sample_config(&dir);
+    let api = MockVenueApi::new(50.0, (690.0, 690.2));
+    {
+        let mut st = api.state.lock();
+        st.position = 0.04;
+        st.positions = VecDeque::from([Ok(0.0), Ok(0.04)]);
+        st.positions.extend(reads);
+        st.ioc_fill = true;
+    }
+    let start = tokio::time::Instant::now();
+    let result = run_session(
+        &cfg,
+        &api,
+        START,
+        VecDeque::from([(1100, 690.0, 690.2, None)]),
+        1,
+    )
+    .await;
+    let st = api.state.lock();
+    assert_eq!(st.iocs, 1, "never duplicate the filled IOC");
+    assert_eq!(result.is_ok(), ok);
+    assert_eq!(
+        ExecutionJournal::check_clean_restart(&cfg.journal_path).is_ok(),
+        ok
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    (st.position_reads, start.elapsed())
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_converges_after_lagging_position_watermark() {
+    let lag = || Err(crate::exchanges::lighter::position::PositionBehindWatermark.into());
+    let (reads, elapsed) = shutdown_replica(vec![lag(), lag(), Ok(0.0)], true).await;
+    assert_eq!(reads, 6);
+    assert_eq!(elapsed, Duration::from_millis(500));
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_converges_without_resending_against_old_nonzero_position() {
+    let (_, elapsed) = shutdown_replica(vec![Ok(0.04), Ok(0.0)], true).await;
+    assert_eq!(elapsed, Duration::from_millis(250));
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_persistent_lag_or_other_error_fails_closed() {
+    let (reads, elapsed) = shutdown_replica((0..20).map(|_| Ok(0.04)).collect(), false).await;
+    assert!(reads <= 11);
+    assert_eq!(elapsed, Duration::from_secs(2));
+    let (reads, elapsed) = shutdown_replica(vec![Err(anyhow::anyhow!("unavailable"))], false).await;
+    assert_eq!((reads, elapsed), (3, Duration::ZERO));
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_rechecks_young_missing_order_with_fresh_authoritative_count() {
+    for (active, gap, stalled, ioc) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (false, true, false, false),
+        (false, false, true, false),
+        (false, false, false, true),
+    ] {
+        let clean = !(active || gap || stalled);
+        let dir = temp_dir("young_missing");
+        let cfg = sample_config(&dir);
+        let api = MockVenueApi::new(50.0, (690.0, 690.2));
+        let start = tokio::time::Instant::now();
+        let mut clock = ManualClock::new(START);
+        clock.1 = (!stalled).then_some(start);
+        {
+            let mut st = api.state.lock();
+            if ioc {
+                st.position = 0.04;
+                st.positions = VecDeque::from([Ok(0.0), Ok(0.04)]);
+                st.lose_ioc_receipt = Some(clock.clone());
+            } else {
+                st.missing_cancel_receipt =
+                    Some((api.next_coi.load(Ordering::SeqCst), clock.clone()));
+            }
+            st.lookup_delay_ms = 591;
+            st.order_counts = VecDeque::from([Ok(0), Ok(0), Ok(0), Ok(usize::from(active))]);
+            if gap {
+                st.drain_after_reads = Some((
+                    (4, 2),
+                    PrivateDrainSnapshot {
+                        ws_ready: true,
+                        stream_lost_events: 1,
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+        let mut ticks = ScriptedTicks {
+            clock: clock.clone(),
+            steps: VecDeque::from([(1100, 690.0, 690.2, None)]),
+        };
+        let mut journal = ExecutionJournal::open_and_check_restart(&cfg.journal_path).unwrap();
+        let result = run_canary_live_with_api(
+            &cfg,
+            &api,
+            &mut ticks,
+            &mut journal,
+            ShutdownLatch::new(),
+            Some(1),
+            &clock,
+            false,
+        )
+        .await;
+        assert_eq!(start.elapsed(), Duration::from_millis(3409));
+        assert_eq!(api.state.lock().order_reads, 4 + usize::from(ioc));
+        assert_eq!(api.state.lock().iocs, usize::from(ioc));
+        assert_eq!(result.is_ok(), clean);
+        if clean {
+            assert_eq!(result.unwrap()["final_pos_qty"], 0.0);
+        }
+        assert_eq!(journal.unresolved_count(), usize::from(!clean));
+        assert_eq!(
+            ExecutionJournal::check_clean_restart(&cfg.journal_path).is_ok(),
+            clean
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_terminal_without_ws_distinguishes_rounding_from_one_lot_remaining() {
+    for (receipt, expected_iocs) in [(0.0401, 1), (0.0400, 2)] {
+        let dir = temp_dir("receipt_only");
+        let cfg = sample_config(&dir);
+        let api = MockVenueApi::new(50.0, (690.0, 690.2));
+        {
+            let mut st = api.state.lock();
+            st.position = 0.0401;
+            st.first_ioc_receipt = Some(receipt);
+            st.positions = VecDeque::from([Ok(0.0), Ok(0.0401)]);
+            if expected_iocs == 1 {
+                st.positions.push_back(Ok(0.0401));
+            }
+        }
+        let start = tokio::time::Instant::now();
+        let result = run_session(
+            &cfg,
+            &api,
+            START,
+            VecDeque::from([(1100, 690.0, 690.2, None)]),
+            1,
+        )
+        .await;
+        assert_eq!(api.state.lock().iocs, expected_iocs);
+        assert_eq!(result.unwrap()["final_pos_qty"], 0.0);
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_millis(if expected_iocs == 1 { 250 } else { 0 })
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_final_position_must_also_cover_the_fill() {
+    let lag = Err(crate::exchanges::lighter::position::PositionBehindWatermark.into());
+    let (reads, elapsed) = shutdown_replica(vec![Ok(0.0), lag, Ok(0.0)], true).await;
+    assert_eq!((reads, elapsed), (5, Duration::from_millis(250)));
+}

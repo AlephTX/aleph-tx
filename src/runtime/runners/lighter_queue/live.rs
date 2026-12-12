@@ -477,8 +477,7 @@ pub async fn run_canary_live_with_api<C: Clock + 'static>(
                 api.set_reference_price_band(Some(mid), cfg.max_price_band_bps);
             }
             for cmd in shield_cmds {
-                dispatch_command(cmd, cfg, api, &mut oms, &mut budget, journal, tick_now_ms)
-                    .await?;
+                dispatch_command(cmd, cfg, api, &mut oms, &mut budget, journal, clock).await?;
                 journal.check()?;
             }
 
@@ -518,8 +517,7 @@ pub async fn run_canary_live_with_api<C: Clock + 'static>(
                     halted_now = true;
                     continue;
                 }
-                dispatch_command(cmd, cfg, api, &mut oms, &mut budget, journal, eval_now_ms)
-                    .await?;
+                dispatch_command(cmd, cfg, api, &mut oms, &mut budget, journal, clock).await?;
                 journal.check()?;
             }
             if halted_now || oms.is_halted() {
@@ -570,7 +568,7 @@ pub async fn run_canary_live_with_api<C: Clock + 'static>(
         "reconcile_failures": reconcile_failures,
         "consecutive_reconcile_failures": consecutive_reconcile_failures,
         "realized_pnl_usd": oms.realized_pnl_usd(),
-        "final_pos_qty": oms.position_qty(),
+        "final_pos_qty": shutdown_res.as_ref().copied().unwrap_or_else(|_| oms.position_qty()),
         "counters": oms.counters,
         "defense_state": oms.defense_state().as_str(),
     });
@@ -580,7 +578,7 @@ pub async fn run_canary_live_with_api<C: Clock + 'static>(
     );
     if let Err(err) = loop_result {
         return Err(match shutdown_res {
-            Ok(()) => err,
+            Ok(_) => err,
             Err(shutdown) => err.context(format!("shutdown also failed: {shutdown:#}")),
         });
     }

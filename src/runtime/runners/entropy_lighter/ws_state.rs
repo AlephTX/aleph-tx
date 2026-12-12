@@ -13,6 +13,7 @@ use crate::exchanges::hyperliquid::{
     UserFill,
     private_ws::{HyperliquidPrivateWs, HyperliquidPrivateWsConfig, HyperliquidPrivateWsEvent},
 };
+use crate::exchanges::lighter::position::position_ws_or_rest;
 use crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker;
 use crate::exchanges::lighter::trading::pre_send::{PlaceOrderPreSendError, SignedOrderIdentity};
 use crate::exchanges::lighter::trading::{LighterDomain, LighterTrading, PositionEvidence};
@@ -393,23 +394,7 @@ impl EntropyLighterWsBundle {
         lt: &LighterTrading,
         now_ms: u64,
     ) -> Result<PositionEvidence> {
-        if let Some(ref ws_arc) = self.lighter_ws {
-            let mut ws = ws_arc.lock().await;
-            let _ = ws.drain_events(now_ms);
-            if ws.is_ws_ready()
-                && let Some(ev) = ws.position_evidence()
-            {
-                return Ok(ev);
-            }
-        }
-        self.waf_breaker.ensure_rest_allowed()?;
-        match lt.position_evidence().await {
-            Ok(ev) => Ok(ev),
-            Err(err) => {
-                self.waf_breaker.observe_error(&err, now_ms);
-                Err(err)
-            }
-        }
+        position_ws_or_rest(self.lighter_ws.as_deref(), &self.waf_breaker, lt, now_ms).await
     }
 
     /// Submit one Lighter order via WS `jsonapi/sendtx` when ready, or HTTP mock/fallback,

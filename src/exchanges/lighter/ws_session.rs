@@ -291,11 +291,7 @@ impl LighterWsSession {
                 return None;
             }
             // Normalize each timestamp before comparing mixed-precision trades.
-            let ms = match fill.transaction_time? {
-                ms @ 1_000_000_000_000..10_000_000_000_000 => ms,
-                us @ 1_000_000_000_000_000..10_000_000_000_000_000 => us / 1000,
-                _ => return None,
-            };
+            let ms = super::position::transaction_time_ms(fill.transaction_time?)?;
             latest_ms = latest_ms.max(ms);
             total = total.checked_add(fill.size)?;
         }

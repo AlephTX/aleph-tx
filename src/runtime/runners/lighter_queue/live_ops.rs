@@ -1,6 +1,6 @@
 use super::reconcile::{
     no_private_updates, quiet_snapshot, resolve_missing, resolve_terminal,
-    resolve_tracked_cois_at_shutdown,
+    resolve_tracked_cois_at_shutdown, shutdown_position,
 };
 use super::*;
 
@@ -11,8 +11,9 @@ pub(super) async fn dispatch_command(
     oms: &mut LighterQueueOms,
     budget: &mut LighterStandardBudget,
     journal: &mut SessionJournal<'_>,
-    now_ms: u64,
+    clock: &impl Clock,
 ) -> Result<()> {
+    let now_ms = clock.now_unix_ms();
     match cmd {
         OmsCommand::CancelOrder {
             coi,
@@ -134,7 +135,7 @@ pub(super) async fn dispatch_command(
                     budget.record_success();
                     let _ =
                         oms.record_place_pending(side, coi, price, qty, reduce_only, false, now_ms);
-                    journal.tracked.insert(coi, now_ms);
+                    journal.tracked.insert(coi, clock.now_unix_ms());
                     journal.outcome(&ExecutionJournalRecord::IntentAccepted202 {
                         client_id: coi.to_string(),
                         order_id: None,
@@ -192,7 +193,7 @@ pub(super) async fn dispatch_command(
                             true,
                             now_ms,
                         );
-                        journal.tracked.insert(c, now_ms);
+                        journal.tracked.insert(c, clock.now_unix_ms());
                     }
                 }
             }
@@ -241,7 +242,7 @@ pub(super) async fn dispatch_command(
                 PlaceOutcome::Accepted { coi } => {
                     budget.record_success();
                     oms.record_inflight_ioc(coi, side, qty, false, now_ms);
-                    journal.tracked.insert(coi, now_ms);
+                    journal.tracked.insert(coi, clock.now_unix_ms());
                     journal.outcome(&ExecutionJournalRecord::IntentAccepted202 {
                         client_id: coi.to_string(),
                         order_id: None,
@@ -282,7 +283,7 @@ pub(super) async fn dispatch_command(
                     tracing::error!(?coi, reason, %message, "uncertain reduce-only IOC");
                     if let Some(c) = coi.or(signed_coi) {
                         oms.record_inflight_ioc(c, side, qty, true, now_ms);
-                        journal.tracked.insert(c, now_ms);
+                        journal.tracked.insert(c, clock.now_unix_ms());
                     }
                 }
             }
@@ -316,7 +317,8 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
     journal: &mut SessionJournal<'_>,
     clock: &C,
     sleep_step: bool,
-) -> Result<()> {
+) -> Result<f64> {
+    let mut after_ioc = oms.inflight_ioc().is_some();
     let now_ms = clock.now_unix_ms();
     if let Err(err) = api.cancel_all(now_ms).await {
         tracing::error!(error = %err, "cancel_all error during shutdown");
@@ -337,27 +339,29 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
         }
     }
 
-    resolve_tracked_cois_at_shutdown(cfg, api, oms, journal, false, clock).await?;
+    let mut filled_ioc = resolve_tracked_cois_at_shutdown(cfg, api, oms, journal, false, clock)
+        .await?
+        .filled_ioc;
 
     // Check authoritative REST position and flatten any residual with up to 3 bounded reduce-only IOCs.
     let dust = cfg.arm.dust_tolerance();
     let mut verified_ioc_drain = false;
     let mut unidentified_ioc = false;
+    let mut saw_flat = false;
     for attempt in 0..3 {
         let t = clock.now_unix_ms();
         let drain = api.drain_private(t).await;
         apply_drained_fills(&drain, cfg, oms, journal, t)?;
-        let snap = match api.position_and_equity(true, t).await {
-            Ok(s) => s,
-            Err(err) => {
-                let reason = format!("shutdown position read failed: {err:#}");
-                bail!("{reason}");
-            }
-        };
-        let position = snap.position_qty;
-        ensure!(position.is_finite(), "non-finite shutdown position");
+        let expect_flat = filled_ioc
+            || oms.position_qty().abs() <= dust
+            || drain.position.is_some_and(|p| p.abs() <= dust);
+        let position = shutdown_position(api, clock, after_ioc, expect_flat, dust)
+            .await
+            .context("shutdown position read failed")?;
+        let t = clock.now_unix_ms();
         oms.reconcile_venue_position(position, t);
         if position.abs() <= dust {
+            saw_flat = true;
             break;
         }
         // Never replace an unresolved maker or IOC with another full-position
@@ -368,7 +372,9 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
             }
             let t = clock.now_unix_ms();
             drained = matches!(api.active_orders_count(t).await, Ok(0));
-            resolve_tracked_cois_at_shutdown(cfg, api, oms, journal, false, clock).await?;
+            filled_ioc |= resolve_tracked_cois_at_shutdown(cfg, api, oms, journal, false, clock)
+                .await?
+                .filled_ioc;
             continue;
         }
         // Confirm once via REST before the first IOC, even if WS reported zero.
@@ -436,6 +442,11 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
         let res = api
             .place_reduce_only_ioc(side, limit_px, qty, t, &mut on_signed)
             .await;
+        let t = clock.now_unix_ms();
+        after_ioc = matches!(
+            res,
+            PlaceOutcome::Accepted { .. } | PlaceOutcome::Uncertain { .. }
+        );
         match res {
             PlaceOutcome::Accepted { coi } => {
                 oms.record_inflight_ioc(coi, side, qty, false, t);
@@ -476,24 +487,50 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
         let t_post = clock.now_unix_ms();
         let drain_post = api.drain_private(t_post).await;
         apply_drained_fills(&drain_post, cfg, oms, journal, t_post)?;
-        resolve_tracked_cois_at_shutdown(cfg, api, oms, journal, false, clock).await?;
+        filled_ioc |= resolve_tracked_cois_at_shutdown(cfg, api, oms, journal, false, clock)
+            .await?
+            .filled_ioc;
     }
 
-    // Only this pass can prove the market is drained and the position is flat.
-    let end_ms = clock.now_unix_ms();
-    let final_drain = api.drain_private(end_ms).await;
-    apply_drained_fills(&final_drain, cfg, oms, journal, end_ms)?;
-    let open_orders = api.final_active_orders_count(end_ms).await;
+    // Discard the entire count/lookup pass if an intent is too young.
+    // Never use an earlier zero after waiting, or wait again on a stalled clock.
+    let mut waited = false;
+    let (open_orders, missing, orders_quiet) = loop {
+        let t = clock.now_unix_ms();
+        let first = api.drain_private(t).await;
+        apply_drained_fills(&first, cfg, oms, journal, t)?;
+        let count = api.final_active_orders_count(t).await;
+        let after = api.drain_private(clock.now_unix_ms()).await;
+        apply_drained_fills(&after, cfg, oms, journal, clock.now_unix_ms())?;
+        let lookups =
+            resolve_tracked_cois_at_shutdown(cfg, api, oms, journal, matches!(count, Ok(0)), clock)
+                .await?;
+        filled_ioc |= lookups.filled_ioc;
+        let quiet = lookups.quiet
+            && first.ws_ready
+            && first.stream_lost_events == 0
+            && quiet_snapshot(&after)
+            && (!waited || quiet_snapshot(&first));
+        if waited || !quiet || unidentified_ioc || !saw_flat || lookups.wait_until_ms == 0 {
+            break (count, lookups.missing, quiet);
+        }
+        waited = true;
+        let wait_ms = lookups
+            .wait_until_ms
+            .saturating_sub(clock.now_unix_ms())
+            .min(INFLIGHT_STALE_RECONCILE_MS);
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+    };
     let orders_empty = matches!(open_orders, Ok(0));
-    let after_count = api.drain_private(clock.now_unix_ms()).await;
-    apply_drained_fills(&after_count, cfg, oms, journal, clock.now_unix_ms())?;
-    let (lookups_quiet, missing) =
-        resolve_tracked_cois_at_shutdown(cfg, api, oms, journal, orders_empty, clock).await?;
+    let final_pos = shutdown_position(
+        api,
+        clock,
+        after_ioc,
+        filled_ioc || saw_flat || oms.position_qty().abs() <= dust,
+        dust,
+    )
+    .await;
     let end_ms = clock.now_unix_ms();
-    let final_pos = api
-        .position_and_equity(true, end_ms)
-        .await
-        .map(|s| s.position_qty);
     let flat_ok = match final_pos {
         Ok(pos) if pos.is_finite() => {
             oms.reconcile_venue_position(pos, end_ms);
@@ -506,10 +543,7 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
     let end_ms = clock.now_unix_ms();
     apply_drained_fills(&last, cfg, oms, journal, end_ms)?;
     let quiet = !unidentified_ioc
-        && final_drain.ws_ready
-        && final_drain.stream_lost_events == 0
-        && quiet_snapshot(&after_count)
-        && lookups_quiet
+        && orders_quiet
         && quiet_snapshot(&last)
         && last.position.is_none_or(|p| p.abs() <= dust);
     if quiet {
@@ -529,7 +563,8 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
         journal
             .wal
             .write_clean_shutdown(journal_ns_from_ms(end_ms)?)?;
-        Ok(())
+        // The OMS may have deferred drift correction for a pending receipt.
+        final_pos
     } else {
         let open_orders = open_orders.map_or_else(|_| "unavailable".to_owned(), |n| n.to_string());
         let final_pos = final_pos.map_or_else(|_| "unavailable".to_owned(), |p| p.to_string());

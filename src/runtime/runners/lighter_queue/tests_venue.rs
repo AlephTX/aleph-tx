@@ -32,7 +32,7 @@ fn delayed_ws_does_not_replace_or_renew_fresher_rest() {
     );
     assert_eq!(cache.fresh(later, ttl), Some(rest));
     assert!(cache.fresh(later + ttl, ttl).is_none());
-    cache.watermark = EPOCH_US + 106;
+    cache.test_watermark(EPOCH_US + 106);
     assert!(
         cache
             .record(evidence(later, 30, 104), true, later, ttl)
@@ -70,7 +70,7 @@ fn position_proof_requires_fresh_source_and_covers_fills() {
     assert!(cache.record(out_of_order, false, later, ttl).is_none());
     assert!(cache.fresh(later, ttl).is_none());
     assert!(cache.record(rest, false, later, ttl).is_some());
-    cache.watermark = EPOCH_US + 102;
+    cache.test_watermark(EPOCH_US + 102);
     assert!(cache.fresh(later, ttl).is_none());
     let mut missing = evidence(later, 30, 102);
     missing.transaction_time = None;
@@ -179,7 +179,7 @@ async fn queue_reduce_only_checks_proof_before_sign_and_send() {
     let (url, _, sends, server) = spawn_mock_lt(move || {
         if let Some(api) = during_nonce.lock().take() {
             let mut cache = api.last_verified_position.lock();
-            cache.current.as_mut().unwrap().requested_at -= Duration::from_secs(6);
+            cache.test_current().as_mut().unwrap().requested_at -= Duration::from_secs(6);
         }
     })
     .await;
@@ -198,7 +198,7 @@ async fn queue_reduce_only_checks_proof_before_sign_and_send() {
     });
     // Expire a valid proof while awaiting the nonce. It must not reach
     // journal admission or the mock transport even if signing succeeded.
-    api.last_verified_position.lock().current = Some(evidence(Instant::now(), 433, 99));
+    *api.last_verified_position.lock().test_current() = Some(evidence(Instant::now(), 433, 99));
     *expire_once.lock() = Some(Arc::clone(&api));
     assert!(matches!(
         api.place_reduce_only_ioc(QuoteSide::Ask, 692.0, 0.0433, 999, &mut |_| panic!(
@@ -249,7 +249,7 @@ async fn queue_reduce_only_checks_proof_before_sign_and_send() {
         Some(evidence(now, 33, 101)),
         Some(evidence(now, 433, 99)),
     ] {
-        api.last_verified_position.lock().current = proof;
+        *api.last_verified_position.lock().test_current() = proof;
         let side = QuoteSide::Ask;
         assert!(matches!(
             api.place_post_only(side, 691.0, 0.0433, true, 1_011, &mut on_signed)
@@ -365,4 +365,46 @@ fn incomplete_ws_snapshot_can_disprove_but_never_certify_rest_flat() {
             assert!(cache.record(rest, false, now, ttl).is_none());
         }
     }
+}
+
+#[test]
+fn only_fresh_same_precision_lag_is_retryable() {
+    use crate::exchanges::lighter::position::PositionBehindWatermark;
+    let t = Instant::now();
+    let ttl = Duration::from_secs(2);
+    let mut cache = PositionCache::default();
+    let rest = evidence(t, 0, 105);
+    cache.record_rest(rest, t, ttl).unwrap();
+    let lag = evidence(t, 40, 104);
+    assert!(
+        cache
+            .record_rest(lag, t, ttl)
+            .unwrap_err()
+            .is::<PositionBehindWatermark>()
+    );
+    assert!(cache.fresh(t, ttl).is_none());
+    assert!(
+        !cache
+            .record_rest(lag, t + ttl + ttl, ttl)
+            .unwrap_err()
+            .is::<PositionBehindWatermark>()
+    );
+    let mut missing = lag;
+    missing.transaction_time = None;
+    assert!(
+        !cache
+            .record_rest(missing, t, ttl)
+            .unwrap_err()
+            .is::<PositionBehindWatermark>()
+    );
+    assert_eq!(cache.record_rest(rest, t, ttl).unwrap(), rest);
+    let mut mixed = lag;
+    mixed.transaction_time = Some(EPOCH_US / 1000);
+    assert!(
+        !cache
+            .record_rest(mixed, t, ttl)
+            .unwrap_err()
+            .is::<PositionBehindWatermark>()
+    );
+    assert!(cache.record_rest(rest, t, ttl).is_err());
 }

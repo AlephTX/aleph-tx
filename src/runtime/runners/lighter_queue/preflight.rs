@@ -260,7 +260,7 @@ pub async fn run_canary_preflight(
             &cfg,
             position
                 .transaction_time
-                .and_then(super::venue::transaction_time_ms),
+                .and_then(crate::exchanges::lighter::position::transaction_time_ms),
             clock.now_unix_ms(),
         )?;
     }

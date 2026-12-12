@@ -247,6 +247,56 @@ pub(super) async fn reconcile_inflight_orders(
     Ok(())
 }
 
+// A filled IOC can reach the private stream before the REST replica. Only
+// retry that inconsistency. Never use elapsed time as proof of a flat account.
+pub(super) async fn shutdown_position(
+    api: &dyn QueueVenueApi,
+    clock: &impl Clock,
+    after_ioc: bool,
+    expect_flat: bool,
+    dust: f64,
+) -> Result<f64> {
+    let read = || async {
+        let pos = api
+            .position_and_equity(true, clock.now_unix_ms())
+            .await?
+            .position_qty;
+        ensure!(pos.is_finite(), "non-finite shutdown position");
+        Ok(pos)
+    };
+    if !after_ioc {
+        return read().await;
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let result: Result<f64> = read().await;
+            let behind = match &result {
+                Err(err) => {
+                    err.is::<crate::exchanges::lighter::position::PositionBehindWatermark>()
+                }
+                Ok(pos) => expect_flat && pos.abs() > dust,
+            };
+            if !behind {
+                return result;
+            }
+            ensure!(
+                !api.is_waf_tripped(),
+                "REST blocked during shutdown convergence"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .context("shutdown position did not converge within 2s")?
+}
+
+pub(super) struct ShutdownLookups {
+    pub quiet: bool,
+    pub missing: Vec<i64>,
+    pub wait_until_ms: u64,
+    pub filled_ioc: bool,
+}
+
 pub(super) async fn resolve_tracked_cois_at_shutdown<C: Clock>(
     cfg: &LighterQueueMmConfig,
     api: &dyn QueueVenueApi,
@@ -254,9 +304,13 @@ pub(super) async fn resolve_tracked_cois_at_shutdown<C: Clock>(
     journal: &mut SessionJournal<'_>,
     verify_missing: bool,
     clock: &C,
-) -> Result<(bool, Vec<i64>)> {
-    let mut quiet = true;
-    let mut missing = Vec::new();
+) -> Result<ShutdownLookups> {
+    let mut checks = ShutdownLookups {
+        quiet: true,
+        missing: Vec::new(),
+        wait_until_ms: 0,
+        filled_ioc: false,
+    };
     let remaining_cois: Vec<(i64, u64)> = journal.tracked.iter().map(|(&c, &ts)| (c, ts)).collect();
     for (coi, created_at_ms) in remaining_cois {
         let t = clock.now_unix_ms();
@@ -267,21 +321,34 @@ pub(super) async fn resolve_tracked_cois_at_shutdown<C: Clock>(
                 avg_price,
             }) => {
                 let post_drain = api.drain_private(t).await;
-                quiet &= quiet_snapshot(&post_drain);
+                checks.quiet &= quiet_snapshot(&post_drain);
+                // A terminal receipt can precede both the WS fill and the REST
+                // position update. It can veto a duplicate, never prove flat.
+                checks.filled_ioc |= oms.inflight_ioc().is_some_and(|ioc| {
+                    ioc.coi == coi
+                        && filled_qty.is_some_and(|q| {
+                            q.is_finite()
+                                && q + cfg.arm.dust_tolerance()
+                                    >= ioc.qty.max(oms.position_qty().abs())
+                        })
+                });
                 apply_drained_fills(&post_drain, cfg, oms, journal, t)?;
                 resolve_terminal(oms, journal, coi, None, t, status, (filled_qty, avg_price))?;
             }
-            Ok(OrderLookupStatus::NotFoundOnVenue)
-                if verify_missing
-                    && t.saturating_sub(created_at_ms) >= INFLIGHT_STALE_RECONCILE_MS =>
-            {
-                // Wait for the last private drain before releasing an intent without a receipt.
-                missing.push(coi);
+            Ok(OrderLookupStatus::NotFoundOnVenue) if verify_missing => {
+                let deadline = created_at_ms.saturating_add(INFLIGHT_STALE_RECONCILE_MS);
+                if t >= deadline {
+                    checks.missing.push(coi);
+                } else {
+                    // One shared wait for all young intents. A second lookup must
+                    // start after the deadline, even if this lookup itself was slow.
+                    checks.wait_until_ms = checks.wait_until_ms.max(deadline);
+                }
             }
             _ => {}
         }
     }
-    Ok((quiet, missing))
+    Ok(checks)
 }
 
 pub(super) fn quiet_snapshot(snap: &PrivateDrainSnapshot) -> bool {
