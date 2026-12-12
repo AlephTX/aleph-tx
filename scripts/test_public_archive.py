@@ -1,8 +1,11 @@
 import json
+import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 
+import archive_public_capture
 from archive_public_capture import ingest, prepare_verified_stream, records, verify_stream_cache
 from compact_replay_inputs import compact, digest, restore
 from public_replay_sources import funding_samples, trade_events
@@ -209,3 +212,97 @@ class PublicArchiveTests(unittest.TestCase):
         zst.write_bytes(zst.read_bytes() + b'tampered')
         with self.assertRaisesRegex(ValueError, 'verified stream cache hash mismatch'):
             verify_stream_cache(archive)
+
+    def test_ingest_mid_failure_cleans_staging_and_allows_clean_same_path_retry(self):
+        dest = self.root / 'retry-archive'
+        # Missing terminal collector/end footer fails after writing shard data.
+        bad = self.root / 'bad.ndjson'
+        bad.write_text(json.dumps(self.row('hyperliquid', 'connected', 0)) + '\n')
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            ingest(bad, dest)
+        self.assertFalse(os.path.lexists(dest))
+        self.assertEqual([p.name for p in self.root.glob('.retry-archive.staging.*')], [])
+
+        # Retrying the exact same destination path with a valid capture succeeds cleanly.
+        good = self.root / 'good.ndjson'
+        good.write_text(''.join(
+            json.dumps(r) + '\n'
+            for r in (self.row('hyperliquid', 'connected', 0), self.row('collector', 'end', 1))
+        ))
+        manifest = ingest(good, dest)
+        self.assertEqual(manifest['records'], 2)
+        self.assertEqual(b''.join(records(dest)), good.read_bytes())
+        self.assertEqual([p.name for p in self.root.glob('.retry-archive.staging.*')], [])
+
+    def test_ingest_refuses_preexisting_destination_and_handles_publish_race(self):
+        good = self.root / 'good.ndjson'
+        good.write_text(''.join(
+            json.dumps(r) + '\n'
+            for r in (self.row('hyperliquid', 'connected', 0), self.row('collector', 'end', 1))
+        ))
+        # Pre-existing completed archive is preserved untouched.
+        existing = self.root / 'existing-archive'
+        ingest(good, existing)
+        sentinel = existing / 'manifest.json'
+        before_bytes = sentinel.read_bytes()
+        with self.assertRaises(FileExistsError):
+            ingest(good, existing)
+        self.assertEqual(sentinel.read_bytes(), before_bytes)
+        self.assertEqual([p.name for p in self.root.glob('.existing-archive.staging.*')], [])
+
+        # Pre-existing empty directory and broken symlink are also rejected without overwrite.
+        empty_dir = self.root / 'empty-dir'
+        empty_dir.mkdir()
+        with self.assertRaises(FileExistsError):
+            ingest(good, empty_dir)
+        self.assertTrue(empty_dir.is_dir())
+        self.assertEqual(list(empty_dir.iterdir()), [])
+
+        broken_link = self.root / 'broken-link'
+        broken_link.symlink_to(self.root / 'does-not-exist')
+        with self.assertRaises(FileExistsError):
+            ingest(good, broken_link)
+        self.assertTrue(broken_link.is_symlink())
+
+        # Destination appearing mid-staging fails closed at publish and removes ONLY staging.
+        raced = self.root / 'raced-archive'
+        orig_fsync_dir = archive_public_capture._fsync_dir
+
+        def inject_race(path):
+            orig_fsync_dir(path)
+            raced.mkdir(mode=0o700)
+            (raced / 'winner.txt').write_text('winner')
+
+        archive_public_capture._fsync_dir = inject_race
+        try:
+            with self.assertRaises(FileExistsError):
+                ingest(good, raced)
+        finally:
+            archive_public_capture._fsync_dir = orig_fsync_dir
+        self.assertEqual((raced / 'winner.txt').read_text(), 'winner')
+        self.assertEqual([p.name for p in self.root.glob('.raced-archive.staging.*')], [])
+
+        # Concurrent callers targeting the same path: exactly one wins, zero staging leftovers.
+        concurrent_dest = self.root / 'concurrent-archive'
+        barrier = threading.Barrier(2)
+        outcomes = []
+        lock = threading.Lock()
+
+        def worker():
+            barrier.wait()
+            try:
+                manifest = ingest(good, concurrent_dest)
+                result = ('ok', manifest['records'])
+            except FileExistsError:
+                result = ('exists', None)
+            with lock:
+                outcomes.append(result)
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(outcomes), [('exists', None), ('ok', 2)])
+        self.assertEqual(b''.join(records(concurrent_dest)), good.read_bytes())
+        self.assertEqual([p.name for p in self.root.glob('.concurrent-archive.staging.*')], [])

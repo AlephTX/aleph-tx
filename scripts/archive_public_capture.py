@@ -3,6 +3,7 @@
 import argparse
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
+import errno
 import fcntl
 import gzip
 from hashlib import file_digest, sha256
@@ -13,7 +14,8 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
+import threading
 
 HOUR_MS = 3_600_000
 MAX_ROW = 2 * 1024 * 1024
@@ -108,68 +110,148 @@ def rows(stream):
         yield raw
 
 
+_PUBLISH_LOCK = threading.Lock()
+
+
+def _fsync_dir(path):
+    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0)
+    fd = os.open(path, flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def staged_output_dir(target, *, create_parents=False):
+    """Stage directory outputs privately (0o700) and publish atomically without overwriting."""
+    dest = Path(target)
+    if os.path.lexists(dest):
+        raise FileExistsError(f'destination already exists: {dest}')
+    if not dest.name or dest.name in ('.', '..'):
+        raise ValueError(f'invalid destination directory: {dest}')
+    parent = dest.parent if str(dest.parent) else Path('.')
+    if create_parents:
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    staging = Path(mkdtemp(prefix=f'.{dest.name}.staging.', dir=parent))
+    published = False
+    try:
+        yield staging
+        _fsync_dir(staging)
+        with _PUBLISH_LOCK:
+            parent_fd = os.open(parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+            try:
+                fcntl.flock(parent_fd, fcntl.LOCK_EX)
+                if os.path.lexists(dest):
+                    raise FileExistsError(f'destination already exists: {dest}')
+                try:
+                    os.rename(staging, dest)
+                except OSError as exc:
+                    if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                        raise FileExistsError(f'destination already exists: {dest}') from exc
+                    raise
+                published = True
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+    finally:
+        if not published and os.path.lexists(staging):
+            shutil.rmtree(staging)
+
+
+def _close_and_sync_writers(writers):
+    for raw_file, writer, _ in writers.values():
+        try:
+            writer.close()
+            raw_file.flush()
+            os.fsync(raw_file.fileno())
+        finally:
+            raw_file.close()
+    writers.clear()
+
+
 def ingest(source, root):
-    """Seal a new archive by publishing its manifest after all shards close."""
+    """Seal a new archive by staging privately and atomically publishing after verification."""
+    source = Path(source)
+    root = Path(root)
     if '.partial' in source.name or source.name.endswith(('.next', '.tmp')):
         raise ValueError('cannot ingest an active capture')
-    root.mkdir(mode=0o700)
-    sequence, previous, ended = 0, 0, False
-    payload_hash = sha256()
-    artifacts = []
-    hour = None
-    writers = {}
     before = source.stat()
-    with open_capture(source) as stream, ExitStack() as stack:
-        for raw in rows(stream):
-            row = json.loads(raw)
-            _, at = capture_times_ms(row)
-            if at < previous or ended:
-                raise ValueError('invalid capture order or footer')
-            venue, domain, channel = route(row)
-            event = row['event']
-            if event not in PUBLIC_EVENTS:
-                raise ValueError('unsupported public event')
-            if (venue == 'collector') != (event in ('segment_start', 'segment_end', 'end')):
-                raise ValueError('invalid collector footer')
-            if event == 'clock_probe':
-                validate_clock_probe(row)
-            ended = event == 'end'
-            previous = at
-            bucket = at // HOUR_MS
-            if bucket != hour:
-                stack.close()
-                writers.clear()
-                hour = bucket
-            key = venue, domain, channel
-            if key not in writers:
-                stamp = datetime.fromtimestamp(hour * 3600, timezone.utc).strftime('%Y-%m-%d/%H')
-                name = f'{venue}/{domain}/{channel}/{stamp}.ndjson.gz'
-                path = root / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                file = stack.enter_context(path.open('xb'))
-                writer = stack.enter_context(gzip.GzipFile(filename='', fileobj=file, mode='wb', mtime=0, compresslevel=3))
-                artifact = {'path': name, 'hour': hour, 'records': 0, 'first_ms': at, 'last_ms': at}
-                artifacts.append(artifact)
-                writers[key] = writer, artifact
-            writer, artifact = writers[key]
-            writer.write(str(sequence).encode() + b'\t' + raw)
-            artifact['records'] += 1
-            artifact['last_ms'] = at
-            sequence += 1
-            payload_hash.update(raw)
-    capture_sha = digest(source)
-    after = source.stat()
-    if not ended or sequence <= 1 or (before.st_ino, before.st_mtime_ns, before.st_size) != (after.st_ino, after.st_mtime_ns, after.st_size):
-        raise ValueError('capture incomplete or changed during ingest')
-    for artifact in artifacts:
-        path = root / artifact['path']
-        artifact.update(sha256=digest(path), bytes=path.stat().st_size)
-    manifest = {'schema': 1, 'records': sequence, 'stream_sha256': payload_hash.hexdigest(),
-                'capture_sha256': capture_sha, 'capture_bytes': before.st_size, 'shards': artifacts}
-    temporary = root / 'manifest.next'
-    with temporary.open('x') as file:
-        json.dump(manifest, file, indent=2)
-    temporary.rename(root / 'manifest.json')
+    with staged_output_dir(root, create_parents=False) as staging:
+        sequence, previous, ended = 0, 0, False
+        payload_hash = sha256()
+        artifacts = []
+        hour = None
+        writers = {}
+        try:
+            with open_capture(source) as stream:
+                for raw in rows(stream):
+                    row = json.loads(raw)
+                    _, at = capture_times_ms(row)
+                    if at < previous or ended:
+                        raise ValueError('invalid capture order or footer')
+                    venue, domain, channel = route(row)
+                    event = row['event']
+                    if event not in PUBLIC_EVENTS:
+                        raise ValueError('unsupported public event')
+                    if (venue == 'collector') != (event in ('segment_start', 'segment_end', 'end')):
+                        raise ValueError('invalid collector footer')
+                    if event == 'clock_probe':
+                        validate_clock_probe(row)
+                    ended = event == 'end'
+                    previous = at
+                    bucket = at // HOUR_MS
+                    if bucket != hour:
+                        _close_and_sync_writers(writers)
+                        hour = bucket
+                    key = venue, domain, channel
+                    if key not in writers:
+                        stamp = datetime.fromtimestamp(hour * 3600, timezone.utc).strftime('%Y-%m-%d/%H')
+                        name = f'{venue}/{domain}/{channel}/{stamp}.ndjson.gz'
+                        path = staging / name
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        raw_file = path.open('xb')
+                        try:
+                            writer = gzip.GzipFile(
+                                filename='', fileobj=raw_file, mode='wb', mtime=0, compresslevel=3
+                            )
+                        except BaseException:
+                            raw_file.close()
+                            raise
+                        artifact = {'path': name, 'hour': hour, 'records': 0, 'first_ms': at, 'last_ms': at}
+                        artifacts.append(artifact)
+                        writers[key] = raw_file, writer, artifact
+                    _, writer, artifact = writers[key]
+                    writer.write(str(sequence).encode() + b'\t' + raw)
+                    artifact['records'] += 1
+                    artifact['last_ms'] = at
+                    sequence += 1
+                    payload_hash.update(raw)
+            _close_and_sync_writers(writers)
+        except BaseException:
+            for raw_file, writer, _ in writers.values():
+                try:
+                    writer.close()
+                finally:
+                    raw_file.close()
+            writers.clear()
+            raise
+        capture_sha = digest(source)
+        after = source.stat()
+        if (not ended or sequence <= 1
+                or (before.st_ino, before.st_mtime_ns, before.st_size)
+                != (after.st_ino, after.st_mtime_ns, after.st_size)):
+            raise ValueError('capture incomplete or changed during ingest')
+        for artifact in artifacts:
+            path = staging / artifact['path']
+            artifact.update(sha256=digest(path), bytes=path.stat().st_size)
+        manifest = {'schema': 1, 'records': sequence, 'stream_sha256': payload_hash.hexdigest(),
+                    'capture_sha256': capture_sha, 'capture_bytes': before.st_size, 'shards': artifacts}
+        manifest_path = staging / 'manifest.json'
+        with manifest_path.open('x', encoding='utf-8') as file:
+            json.dump(manifest, file, indent=2)
+            file.flush()
+            os.fsync(file.fileno())
     return manifest
 
 

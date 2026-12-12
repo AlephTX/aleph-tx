@@ -36,6 +36,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -51,6 +52,7 @@ from archive_public_capture import (
     open_capture,
     records as archive_records,
     rows as stream_rows,
+    staged_output_dir,
     validate_clock_probe,
 )
 from capture_timing import ClockAudit
@@ -120,24 +122,23 @@ def digest_unchanged(path: Path, *, progress: Callable[[int], None] | None = Non
 
 def write_immutable_json(path: Path, payload: dict) -> None:
     """Write a new read-only JSON artifact without overwriting existing files."""
-    if path.exists() or path.is_symlink():
+    if os.path.lexists(path):
         raise FileExistsError(f"refusing to overwrite immutable artifact: {path}")
     if PRIVATE_NAME.search(path.name):
         raise ValueError(f"private-indicating output name rejected: {path.name}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    encoded = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
-    old_umask = os.umask(0o077)
-    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    encoded = (json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        with tmp_path.open("x", encoding="utf-8") as handle:
+        with os.fdopen(fd, "wb") as handle:
             handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
         os.link(tmp_path, path)
     finally:
-        if tmp_path.exists():
+        if os.path.lexists(tmp_path):
             tmp_path.unlink()
-        os.umask(old_umask)
 
 
 def utc_date_str(ms: int) -> str:
@@ -775,10 +776,32 @@ def normalize_capture(
         raise ValueError(f"invalid collector_region: {collector_region!r}")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{1,120}", campaign_id) or PRIVATE_NAME.search(campaign_id):
         raise ValueError(f"invalid or private-indicating campaign_id: {campaign_id!r}")
-    if output_dir.exists():
+    if os.path.lexists(output_dir):
         raise FileExistsError(f"Silver staging directory already exists: {output_dir}")
-    output_dir.mkdir(parents=True, mode=0o700)
+    with staged_output_dir(output_dir, create_parents=True) as staging_dir:
+        return _normalize_capture_into_staging(
+            input_path,
+            staging_dir,
+            campaign_id=campaign_id,
+            collector_region=collector_region,
+            precise_times=precise_times,
+            withheld_arcus_trade_markets=withheld_arcus_trade_markets,
+            zero_size_trade_scope=zero_size_trade_scope,
+            withheld_book=withheld_book,
+        )
 
+
+def _normalize_capture_into_staging(
+    input_path: Path,
+    output_dir: Path,
+    *,
+    campaign_id: str,
+    collector_region: str,
+    precise_times: bool = False,
+    withheld_arcus_trade_markets: frozenset[str] = frozenset(),
+    zero_size_trade_scope: ZeroSizeTradeScope | None = None,
+    withheld_book: WithheldBookScope | None = None,
+) -> dict:
     table_counts = {name: 0 for name in TABLES}
     table_hashes = {name: sha256() for name in TABLES}
     books: dict[tuple[str, str], StatefulOrderBook] = {}
@@ -791,13 +814,17 @@ def normalize_capture(
     previous_at = 0
     previous_raw_at = 0
     clock_audit = ClockAudit() if precise_times else None
+    sync_on_close = False
 
     with ExitStack() as stack:
         writers = {}
         for name in TABLES:
             file_path = output_dir / f"{name}.ndjson.gz"
             raw_file = stack.enter_context(file_path.open("xb"))
-            gz = stack.enter_context(gzip.GzipFile(filename="", fileobj=raw_file, mode="wb", mtime=0, compresslevel=3))
+            stack.callback(lambda f=raw_file: (f.flush(), os.fsync(f.fileno())) if sync_on_close else None)
+            gz = stack.enter_context(
+                gzip.GzipFile(filename="", fileobj=raw_file, mode="wb", mtime=0, compresslevel=3)
+            )
             writers[name] = gz
 
         def emit(table: str, record: dict) -> None:
@@ -1771,17 +1798,15 @@ def normalize_capture(
                             },
                         )
 
+        sync_on_close = True
+
     if not ended:
-        shutil.rmtree(output_dir, ignore_errors=True)
         raise ValueError("capture stream lacked terminal collector/end footer")
 
     if withheld_book and omitted_books["invalid_nonces"] != withheld_book.invalid_nonces:
-        shutil.rmtree(output_dir)
         raise ValueError("nonpositive book nonce count differs from the audited scope")
 
     if zero_size_trade_scope is not None and zero_size_observations != zero_size_trade_scope.observations:
-        # This invocation exclusively created the staging directory and has closed its writers.
-        shutil.rmtree(output_dir)
         raise ValueError("zero-size observation count differs from the audited scope")
 
     tables_meta = {}

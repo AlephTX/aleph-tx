@@ -1,11 +1,13 @@
 import gzip
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -1805,6 +1807,66 @@ class QuantLakehouseTests(unittest.TestCase):
         cli_receipt = json.loads(proc.stdout)
         self.assertEqual(cli_receipt["same_ms_bbo_audit"], audit)
         self.assertTrue((cli_staging / "repair_manifest.json").exists())
+
+    def test_normalize_mid_failure_retry_preexisting_and_concurrent_publish(self) -> None:
+        row = self._timed_row
+        meta = {"campaign_id": "staging-retry-test", "collector_region": "tokyo"}
+        bad_rows = [
+            row(1, "hyperliquid", "connected", 0),
+            row(2, "lighter", "clock_probe", 10, payload={"bad": True}, request_sent_at_ms=self.t0 + 50),
+            row(3, "collector", "end", 20),
+        ]
+        good_rows = [
+            row(1, "hyperliquid", "connected", 0),
+            row(2, "collector", "end", 20),
+        ]
+        bad_src = self._write_gz_capture("bad-mid-fail.ndjson.gz", bad_rows)
+        good_src = self._write_gz_capture("good-retry.ndjson.gz", good_rows)
+        silver = self.root / "silver-retry"
+
+        # 1. Mid-stream validation failure cleans staging and leaves destination absent for retry.
+        with self.assertRaisesRegex(ValueError, "invalid clock probe request bracket"):
+            normalize_capture(bad_src, silver, precise_times=True, **meta)
+        self.assertFalse(os.path.lexists(silver))
+        self.assertEqual([p.name for p in self.root.glob(".silver-retry.staging.*")], [])
+
+        # 2. Same-path retry with valid input succeeds cleanly.
+        summary = normalize_capture(good_src, silver, precise_times=True, **meta)
+        self.assertEqual(summary["tables"]["feed_lifecycle"]["rows"], 2)
+        self.assertTrue((silver / "silver_manifest.json").is_file())
+        self.assertEqual([p.name for p in self.root.glob(".silver-retry.staging.*")], [])
+
+        # 3. Pre-existing finished output is refused and preserved intact.
+        before_manifest = (silver / "silver_manifest.json").read_bytes()
+        with self.assertRaises(FileExistsError):
+            normalize_capture(good_src, silver, precise_times=True, **meta)
+        self.assertEqual((silver / "silver_manifest.json").read_bytes(), before_manifest)
+        self.assertEqual([p.name for p in self.root.glob(".silver-retry.staging.*")], [])
+
+        # 4. Concurrent normalization to the same destination: exactly one succeeds, zero debris.
+        race_silver = self.root / "silver-concurrent"
+        barrier = threading.Barrier(2)
+        outcomes: list[str] = []
+        lock = threading.Lock()
+
+        def worker() -> None:
+            barrier.wait()
+            try:
+                normalize_capture(good_src, race_silver, precise_times=True, **meta)
+                res = "ok"
+            except FileExistsError:
+                res = "exists"
+            with lock:
+                outcomes.append(res)
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(outcomes), ["exists", "ok"])
+        self.assertTrue((race_silver / "silver_manifest.json").is_file())
+        self.assertEqual([p.name for p in self.root.glob(".silver-concurrent.staging.*")], [])
 
 
 if __name__ == "__main__":
