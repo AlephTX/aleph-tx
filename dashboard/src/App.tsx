@@ -29,7 +29,7 @@ import { dateTime, signedUsd } from './format'
 import {
   useFills,
   useHedgeFills,
-  useOpenOrders,
+  useOrders,
   useSessions,
   useStatus,
   useSummary,
@@ -85,7 +85,7 @@ export default function App() {
   const summary = useSummary(selectedSessionId)
   const session = summary.data?.session ?? null
   const effectiveSessionId = selectedSessionId ?? session?.session_id
-  const openOrders = useOpenOrders(effectiveSessionId)
+  const openOrders = useOrders('open', 200, effectiveSessionId, activeTab === 'infra')
   const accountSnapshotsOnly = session?.valuation?.missing.some(
     (code) => code === 'lighter_hedge_fill_ledger' || code === 'lighter_hedge_fill_ledger_incomplete',
   ) === true

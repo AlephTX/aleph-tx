@@ -42,11 +42,17 @@ export const useSummary = (session?: string) =>
     refetchInterval: FAST,
   })
 
-export const useOrders = (status: 'open' | 'all' = 'open', limit = 200, session?: string) =>
+export const useOrders = (
+  status: 'open' | 'all' = 'open',
+  limit = 200,
+  session?: string,
+  enabled = true,
+) =>
   useQuery({
     queryKey: ['orders', status, limit, session ?? 'latest'],
     queryFn: () => api.orders(status, limit, session),
     refetchInterval: FAST,
+    enabled,
   })
 
 export const useFills = (limit = 150, session?: string, enabled = true) =>

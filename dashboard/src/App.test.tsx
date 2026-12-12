@@ -67,7 +67,6 @@ vi.mock('./queries', async (importOriginal) => {
     useFills: () => ({ data: { fills: [] }, error: null }),
     useHedgeFills: () => ({ data: { fills: [] }, error: null }),
     useOrders: () => ({ data: { orders: [] }, error: null }),
-    useOpenOrders: () => ({ data: { orders: [] }, error: null }),
     usePnl: () => ({ data: { bucket: '5m', pnl: [], equity: [] }, error: null }),
     useLogs: () => ({ data: { logs: [] }, error: null }),
   }
