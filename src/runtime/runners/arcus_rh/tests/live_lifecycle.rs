@@ -436,6 +436,7 @@ async fn fake_venue_202_cancel_order_not_found_stays_pending_until_open_and_disa
 
     let mut init = FakeVenueState {
         publish_maker_cancel_proofs: true,
+        cancel_proof_updated_at_us: Some(now_ns / 1_000),
         arcus_equity: 250.0,
         rh_equity: 250.0,
         rh_tx_time: 100,

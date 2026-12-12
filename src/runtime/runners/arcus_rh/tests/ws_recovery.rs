@@ -28,6 +28,16 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
+async fn advance_virtual_clock_stepped(clock: &VirtualClock, total_ms: u64, step_ms: u64) {
+    let mut remaining = total_ms;
+    while remaining > 0 {
+        let step = remaining.min(step_ms);
+        tokio::time::sleep(Duration::from_millis(step)).await;
+        clock.advance_ms(step);
+        remaining -= step;
+    }
+}
+
 #[tokio::test]
 async fn ws_private_fills_skip_steady_state_rest_and_stream_lost_falls_back_to_rest() {
     let clock = VirtualClock::new(1_704_067_200_000);
@@ -118,8 +128,7 @@ async fn ws_private_fills_skip_steady_state_rest_and_stream_lost_falls_back_to_r
             }
         }
 
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        ws_clock.advance_ms(60);
+        advance_virtual_clock_stepped(&ws_clock, 60, 10).await;
         let snap_baseline = {
             let s = st_for_ws.lock().await;
             s.seen_paths
@@ -178,8 +187,7 @@ async fn ws_private_fills_skip_steady_state_rest_and_stream_lost_falls_back_to_r
                 .into(),
             ))
             .await;
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        ws_clock.advance_ms(80);
+        advance_virtual_clock_stepped(&ws_clock, 80, 10).await;
         {
             let mut s = st_for_ws.lock().await;
             s.arcus_pos = 0.0;
@@ -208,8 +216,7 @@ async fn ws_private_fills_skip_steady_state_rest_and_stream_lost_falls_back_to_r
                 .into(),
             ))
             .await;
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        ws_clock.advance_ms(120);
+        advance_virtual_clock_stepped(&ws_clock, 120, 10).await;
 
         let fills_now = {
             let s = st_for_ws.lock().await;
@@ -609,9 +616,8 @@ async fn configured_ws_blocks_entries_until_initial_snapshots_then_places_quotes
         for _ in 0..4 {
             let _ = ws.next().await;
         }
-        // Hold off sending OrdersSnapshot/FillsSnapshot for ~90ms while ticks run.
-        tokio::time::sleep(Duration::from_millis(90)).await;
-        ws_clock.advance_ms(90);
+        // Hold off sending OrdersSnapshot/FillsSnapshot for ~90ms while ticks and VirtualClock advance.
+        advance_virtual_clock_stepped(&ws_clock, 90, 10).await;
         places_before_snap_ws.store(st_ws.lock().await.seen_arcus_places.len(), Ordering::SeqCst);
         for msg in [
             json!({
@@ -625,8 +631,7 @@ async fn configured_ws_blocks_entries_until_initial_snapshots_then_places_quotes
         ] {
             let _ = ws.send(Message::Text(msg.to_string().into())).await;
         }
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        ws_clock.advance_ms(120);
+        advance_virtual_clock_stepped(&ws_clock, 120, 10).await;
         let _ = ws.close(None).await;
     });
 

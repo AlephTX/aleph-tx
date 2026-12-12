@@ -1,14 +1,6 @@
 //! Deterministic seeded compound fault replay (`VirtualClock` + `SplitMix64`) for `arcus_rh`.
-//!
-//! Replays the compound Wave 3 historical incident **`LBUG-013 + LBUG-014 + LBUG-015`** through
-//! `run_canary_live_with_api` + `HttpFakeVenueApi::with_clock` + local mock WS server:
-//! - **LBUG-015**: Arcus WS `account` `"type": "PLACED"` delta + periodic snapshot absorbed
-//!   without spurious disconnect, followed by seeded backward-regression `StreamLost`.
-//! - **LBUG-014**: Post-`StreamLost` `/v1/fills` REST backfill hits seeded HTTP `429` IP-read
-//!   backoff (`retryAfterMs`), latching halt and aborting the live loop.
-//! - **LBUG-013**: Emergency fail-safe issues `POST /v1/cancelAllOrders`, validates `202
-//!   CANCEL_ALL_ACKNOWLEDGED`, polls `/v1/openOrders` across seeded read lag, records
-//!   `ShutdownUnverified`, and enforces the dirty-journal restart barrier across UTC rollover.
+//! Replays `LBUG-013` (202 cancel-all read-lag + dirty-journal barrier), `LBUG-014` (`/v1/fills`
+//! HTTP 429 halt), and `LBUG-015` (WS `PLACED` delta absorption -> backward-regression `StreamLost`).
 
 use super::super::fills::FillsCursorState;
 use super::super::live::run_canary_live_with_api;
@@ -171,6 +163,8 @@ struct WsSync {
     tick1_fills_done: Notify,
     snapshots_queued: Notify,
     places_done: Notify,
+    post_placed_ticks_remaining: AtomicUsize,
+    post_placed_tick_done: Notify,
     fills_calls: AtomicUsize,
     placed_survived: AtomicBool,
 }
@@ -373,6 +367,14 @@ impl CanaryVenueApi for SeededFaultApi {
     }
     fn rh_set_max_worst_case_position(&self, max_pos: f64) {
         self.inner.rh_set_max_worst_case_position(max_pos);
+        if self.sync.post_placed_ticks_remaining.try_update(
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+            |v| v.checked_sub(1),
+        ) == Ok(1)
+        {
+            self.sync.post_placed_tick_done.notify_one();
+        }
     }
 }
 
@@ -427,6 +429,9 @@ async fn spawn_lbug015_ws_server(
             let _ = ws.send(Message::Text(frame.into())).await;
         }
         let pong_ok = ws_ping_barrier(&mut ws, b"lbug015").await;
+        // Wait for 2 post-barrier ticks so >= 1 full `sync_ws_and_rest_fills` drains `PLACED`.
+        sync.post_placed_ticks_remaining.store(2, Ordering::SeqCst);
+        sync.post_placed_tick_done.notified().await;
         sync.placed_survived.store(
             pong_ok && sync.fills_calls.load(Ordering::SeqCst) == 1,
             Ordering::SeqCst,

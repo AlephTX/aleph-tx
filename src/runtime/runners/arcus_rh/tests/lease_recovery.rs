@@ -17,10 +17,46 @@ use crate::runtime::app_harness::clock_to_monotonic_instant;
 use crate::strategy::arcus_rh_turnover::{
     ArcusMakerOms, ArcusRhTurnoverConfig, ArcusRhTurnoverEngine,
 };
-use aleph_domain::{Clock, VirtualClock};
+use aleph_domain::{Clock, MonotonicNs, VirtualClock};
 use serde_json::json;
 use std::fs;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
+
+#[derive(Clone)]
+struct CountingVirtualClock {
+    inner: VirtualClock,
+    unix_ms_reads: Arc<AtomicUsize>,
+    unix_ms_notify: Arc<Notify>,
+}
+
+impl CountingVirtualClock {
+    fn new(inner: VirtualClock) -> Self {
+        Self {
+            inner,
+            unix_ms_reads: Arc::new(AtomicUsize::new(0)),
+            unix_ms_notify: Arc::new(Notify::new()),
+        }
+    }
+}
+
+impl Clock for CountingVirtualClock {
+    fn now_monotonic_ns(&self) -> MonotonicNs {
+        self.inner.now_monotonic_ns()
+    }
+
+    fn now_unix_ns(&self) -> u64 {
+        self.inner.now_unix_ns()
+    }
+
+    fn now_unix_ms(&self) -> u64 {
+        self.unix_ms_reads.fetch_add(1, Ordering::SeqCst);
+        self.unix_ms_notify.notify_waiters();
+        self.inner.now_unix_ms()
+    }
+}
 
 #[tokio::test]
 async fn cancel_lease_recovery_waits_for_ip_budget_then_backfills_completely() {
@@ -67,20 +103,44 @@ async fn cancel_lease_recovery_waits_for_ip_budget_then_backfills_completely() {
         + ARCUS_IP_WEIGHT_OPEN_ORDERS_BASE
         + 25;
     assert!(ip_bucket.try_acquire(start_ms, drain).is_allowed());
+    let probe_clock = CountingVirtualClock::new(clock.clone());
     let started_ns = clock.now_monotonic_ns().0;
+    let wall_started = Instant::now();
     let srv_state = srv.state.clone();
     let adv_clock = clock.clone();
+    let unix_ms_reads = probe_clock.unix_ms_reads.clone();
+    let unix_ms_notify = probe_clock.unix_ms_notify.clone();
     let clock_driver = tokio::spawn(async move {
+        // Causally wait until `/v1/openOrders` completed AND `mandatory_fills_backfill`
+        // performed its pre-sleep `clock.now_unix_ms()` check (4th `now_unix_ms` read in
+        // `recover_cancel_lease`), eliminating any wall-clock race under loaded CI.
         loop {
-            if srv_state.lock().await.open_orders_reads >= 1 {
+            let notified = unix_ms_notify.notified();
+            if srv_state.lock().await.open_orders_reads >= 1
+                && unix_ms_reads.load(Ordering::SeqCst) >= 4
+            {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
         }
-        // Wait briefly so `mandatory_fills_backfill` has computed its 1_000 ms wait and entered
-        // its budget sleep, then advance the VirtualClock by 1_000 ms for post-sleep refill.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        adv_clock.advance_ms(1_000);
+        // Step 1: advance only +500ms (still underfunded) and prove `/v1/fills` stays blocked.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        adv_clock.advance_ms(500);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !srv_state
+                .lock()
+                .await
+                .seen_paths
+                .iter()
+                .any(|p| p.starts_with("GET /v1/fills")),
+            "mandatory_fills_backfill must stay blocked on IP budget after +500ms"
+        );
+        // Step 2: reach +1_000ms so the post-sleep bucket check succeeds when the 1s wait ends.
+        adv_clock.advance_ms(500);
     });
     let lease = {
         let mut lctx = LeaseRecoveryCtx {
@@ -97,16 +157,20 @@ async fn cancel_lease_recovery_waits_for_ip_budget_then_backfills_completely() {
             observed_dual_eq: &mut obs_eq,
             pnl_at_last_refresh: &mut pnl_ref,
         };
-        recover_cancel_lease(&mut lctx, &clock)
+        recover_cancel_lease(&mut lctx, &probe_clock)
             .await
             .expect("recovery completes once the bucket can fund a full backfill")
     };
-    let _ = clock_driver.await;
+    clock_driver.await.expect("clock_driver assertions passed");
     assert!(lease.allows_new_exposure(clock_to_monotonic_instant(&clock)));
     let elapsed = Duration::from_nanos(clock.now_monotonic_ns().0.saturating_sub(started_ns));
     assert!(
-        elapsed >= Duration::from_millis(900),
-        "must wait for budget"
+        elapsed >= Duration::from_millis(1_000),
+        "virtual clock must advance full budget window"
+    );
+    assert!(
+        wall_started.elapsed() >= Duration::from_millis(900),
+        "mandatory_fills_backfill must actually wait for IP budget refill"
     );
     let fills_calls = srv
         .state
@@ -126,6 +190,7 @@ async fn cancel_lease_recovery_waits_for_ip_budget_then_backfills_completely() {
     );
     let mut engine_b = ArcusRhTurnoverEngine::new(cfg.clone()).unwrap();
     let started_b_ns = clock.now_monotonic_ns().0;
+    let wall_started_b = Instant::now();
     let mut lctx_b = LeaseRecoveryCtx {
         api: &api,
         cfg: &cfg,
@@ -150,6 +215,7 @@ async fn cancel_lease_recovery_waits_for_ip_budget_then_backfills_completely() {
     assert!(engine_b.is_halted());
     let elapsed_b = Duration::from_nanos(clock.now_monotonic_ns().0.saturating_sub(started_b_ns));
     assert!(elapsed_b < Duration::from_millis(500));
+    assert!(wall_started_b.elapsed() < Duration::from_millis(500));
     let _ = fs::remove_dir_all(&dir);
 }
 
