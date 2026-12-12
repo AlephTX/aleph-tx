@@ -41,13 +41,13 @@ const fn safe_regular_open_flags() -> i32 {
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        // O_NOFOLLOW (0x20000) | O_NONBLOCK (0x0800)
-        0x20000 | 0x0800
+        // Linux asm-generic/fcntl.h: O_NOFOLLOW (0o400000 = 0x20000) | O_NONBLOCK (0o4000 = 0x0800)
+        0o400_000 | 0o4_000
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        // O_NOFOLLOW (0x10000) | O_NONBLOCK (0x0800)
-        0x10000 | 0x0800
+        // Linux arch/arm64/include/uapi/asm/fcntl.h: O_NOFOLLOW (0o100000 = 0x8000) | O_NONBLOCK (0o4000 = 0x0800)
+        0o100_000 | 0o4_000
     }
     #[cfg(not(any(
         target_os = "macos",
