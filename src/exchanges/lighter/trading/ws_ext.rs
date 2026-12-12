@@ -467,33 +467,19 @@ impl LighterTrading {
             .unwrap();
     }
 
-    /// Submit one Lighter order over WebSocket `jsonapi/sendtx` when healthy,
-    /// falling back to WAF-checked REST only when WS is absent/unavailable.
-    pub(crate) async fn place_order_ws_preferred<F>(
-        &self,
-        params: crate::exchange::OrderParams,
-        ws: Option<&mut LighterWsSession>,
-        now_ms: u64,
-        on_signed: F,
-    ) -> std::result::Result<crate::exchange::OrderResult, PlaceOrderPreSendError>
-    where
+    /// Core WS-preferred order submission with optional venue-verified position proof for
+    /// reduce-only orders and optional latency trace.
+    pub(super) async fn place_order_ws_preferred_inner<
         F: FnOnce(&SignedOrderIdentity) -> Result<()>,
-    {
-        self.place_order_ws_preferred_traced(params, ws, now_ms, on_signed, None)
-            .await
-    }
-
-    pub(crate) async fn place_order_ws_preferred_traced<F>(
+    >(
         &self,
         params: crate::exchange::OrderParams,
         mut ws: Option<&mut LighterWsSession>,
         now_ms: u64,
+        verified_position: Option<f64>,
         on_signed: F,
         mut trace: Option<&mut aleph_domain::LatencyTrace>,
-    ) -> std::result::Result<crate::exchange::OrderResult, PlaceOrderPreSendError>
-    where
-        F: FnOnce(&SignedOrderIdentity) -> Result<()>,
-    {
+    ) -> std::result::Result<crate::exchange::OrderResult, PlaceOrderPreSendError> {
         let params = self
             .normalize_order(params)
             .map_err(PlaceOrderPreSendError::PreSubmit)?;
@@ -521,7 +507,7 @@ impl LighterTrading {
             )));
         }
 
-        self.ensure_can_place(&params, None)
+        self.ensure_can_place(&params, verified_position)
             .map_err(PlaceOrderPreSendError::PreSubmit)?;
 
         let nonce = self
@@ -547,7 +533,7 @@ impl LighterTrading {
             use aleph_domain::{Clock, SystemClock};
             t.set_signed(SystemClock.now_monotonic_ns());
         }
-        if let Err(err) = self.ensure_can_place(&params, None) {
+        if let Err(err) = self.ensure_can_place(&params, verified_position) {
             lane.release_unconsumed_nonce(nonce);
             return Err(PlaceOrderPreSendError::PreSubmit(err));
         }
@@ -565,8 +551,14 @@ impl LighterTrading {
             return Err(PlaceOrderPreSendError::PreSubmit(err));
         }
 
-        self.reserve_signed_order_tracker(lane, nonce, &params, None, client_order_index)
-            .map_err(PlaceOrderPreSendError::PreSubmit)?;
+        self.reserve_signed_order_tracker(
+            lane,
+            nonce,
+            &params,
+            verified_position,
+            client_order_index,
+        )
+        .map_err(PlaceOrderPreSendError::PreSubmit)?;
 
         let mut guard = SubmissionGuard::new(self.order_tracker.as_deref());
         if ws_ready_for_send && let Some(ws_session) = ws.as_deref_mut() {

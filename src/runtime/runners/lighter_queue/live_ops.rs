@@ -204,6 +204,14 @@ pub(super) async fn dispatch_command(
                     is_alo_reject,
                     message,
                 } => {
+                    tracing::warn!(
+                        ?side,
+                        reduce_only,
+                        is_alo_reject,
+                        ?coi,
+                        %message,
+                        "PlaceAlo rejected"
+                    );
                     let resolved_coi = coi.or(signed_coi);
                     oms.on_place_rejected(side, resolved_coi, is_alo_reject, reduce_only, now_ms);
                     if let Some(c) = resolved_coi {
@@ -298,6 +306,7 @@ pub(super) async fn dispatch_command(
                     });
                 }
                 PlaceOutcome::Rejected { coi, message, .. } => {
+                    tracing::warn!(?side, qty, limit_price, reason, ?coi, %message, "PlaceReduceOnlyIoc rejected");
                     oms.defer_ioc_retry(now_ms.saturating_add(500));
                     if let Some(c) = coi.or(signed_coi) {
                         let _ = journal.append(&ExecutionJournalRecord::IntentCancelledLocally {
@@ -561,6 +570,7 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
             }
             PlaceOutcome::Rejected { coi, message, .. }
             | PlaceOutcome::RateLimited { coi, message, .. } => {
+                tracing::warn!(attempt, ?side, qty, limit_px, ?coi, %message, "shutdown flatten IOC rejected or rate-limited");
                 if let Some(c) = coi.or(signed_coi) {
                     let _ = journal.append(&ExecutionJournalRecord::IntentCancelledLocally {
                         client_id: c.to_string(),

@@ -52,6 +52,54 @@ impl LighterTrading {
         &self.base_url
     }
 
+    /// Submit one Lighter order over WebSocket `jsonapi/sendtx` when healthy,
+    /// falling back to WAF-checked REST only when WS is absent/unavailable.
+    pub(crate) async fn place_order_ws_preferred<F>(
+        &self,
+        params: OrderParams,
+        ws: Option<&mut crate::exchanges::lighter::ws_session::LighterWsSession>,
+        now_ms: u64,
+        on_signed: F,
+    ) -> std::result::Result<OrderResult, PlaceOrderPreSendError>
+    where
+        F: FnOnce(&SignedOrderIdentity) -> Result<()>,
+    {
+        self.place_order_ws_preferred_inner(params, ws, now_ms, None, on_signed, None)
+            .await
+    }
+
+    /// Submit one Lighter order over WebSocket `jsonapi/sendtx` with an explicit venue-verified
+    /// position proof (required for `reduce_only` orders when no `OrderTracker` is attached).
+    pub(crate) async fn place_order_ws_preferred_with_pos<F>(
+        &self,
+        params: OrderParams,
+        ws: Option<&mut crate::exchanges::lighter::ws_session::LighterWsSession>,
+        now_ms: u64,
+        verified_position: Option<f64>,
+        on_signed: F,
+    ) -> std::result::Result<OrderResult, PlaceOrderPreSendError>
+    where
+        F: FnOnce(&SignedOrderIdentity) -> Result<()>,
+    {
+        self.place_order_ws_preferred_inner(params, ws, now_ms, verified_position, on_signed, None)
+            .await
+    }
+
+    pub(crate) async fn place_order_ws_preferred_traced<F>(
+        &self,
+        params: OrderParams,
+        ws: Option<&mut crate::exchanges::lighter::ws_session::LighterWsSession>,
+        now_ms: u64,
+        on_signed: F,
+        trace: Option<&mut LatencyTrace>,
+    ) -> std::result::Result<OrderResult, PlaceOrderPreSendError>
+    where
+        F: FnOnce(&SignedOrderIdentity) -> Result<()>,
+    {
+        self.place_order_ws_preferred_inner(params, ws, now_ms, None, on_signed, trace)
+            .await
+    }
+
     /// Sign a single order, invoke `on_signed` synchronously before tracker
     /// reservation or HTTP dispatch so the caller can durably journal
     /// `(client_id, client_order_index, normalized_size, normalized_price)`,
@@ -440,6 +488,62 @@ mod pre_send_nonce_tests {
             5
         );
 
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_preferred_with_pos_enforces_reduce_only_proof_without_tracker() {
+        let (url, _, send_calls, srv) = spawn_mock_lt(|| {}).await;
+        let trading = LighterTrading::mock_multi_lane_test_client(&url, 10, 7, None, None);
+        let buy_ro_ioc = OrderParams {
+            size: 0.0433,
+            price: 692.0,
+            side: Side::Buy,
+            order_type: OrderType::Ioc,
+            reduce_only: true,
+        };
+
+        // 1. Missing verified_position without OrderTracker must fail closed before signing.
+        let err_none = trading
+            .place_order_ws_preferred_with_pos(buy_ro_ioc.clone(), None, 1_000, None, |_| Ok(()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err_none, PlaceOrderPreSendError::PreSubmit(_)));
+        assert_eq!(send_calls.load(Ordering::Acquire), 0);
+
+        // 2. Wrong-direction verified_position (+0.0433 long vs Buy reduce-only) must fail closed.
+        let err_dir = trading
+            .place_order_ws_preferred_with_pos(
+                buy_ro_ioc.clone(),
+                None,
+                1_005,
+                Some(0.0433),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_dir, PlaceOrderPreSendError::PreSubmit(_)));
+        assert_eq!(send_calls.load(Ordering::Acquire), 0);
+
+        // 3. Matching short verified_position (-0.0433) succeeds for both reduce-only IOC and PostOnly.
+        let ok_ioc = trading
+            .place_order_ws_preferred_with_pos(buy_ro_ioc, None, 1_010, Some(-0.0433), |_| Ok(()))
+            .await
+            .expect("reduce-only IOC with valid short verified_position must succeed");
+        assert!(ok_ioc.client_order_index > 0);
+        let buy_ro_alo = OrderParams {
+            size: 0.0433,
+            price: 691.0,
+            side: Side::Buy,
+            order_type: OrderType::PostOnly,
+            reduce_only: true,
+        };
+        let ok_alo = trading
+            .place_order_ws_preferred_with_pos(buy_ro_alo, None, 1_020, Some(-0.0433), |_| Ok(()))
+            .await
+            .expect("reduce-only PostOnly with valid short verified_position must succeed");
+        assert!(ok_alo.client_order_index > 0);
+        assert_eq!(send_calls.load(Ordering::Acquire), 2);
         srv.abort();
     }
 }
