@@ -18,8 +18,8 @@ use aleph_domain::Clock;
 use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
-use serde_json::json;
-use std::collections::HashMap;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -270,22 +270,227 @@ impl ShadowRunner {
     }
 }
 
-fn shadow_percentiles(samples: &[f64]) -> (Option<f64>, Option<f64>, Option<f64>) {
-    if samples.is_empty() {
-        return (None, None, None);
+/// Maximum number of samples retained per shadow diagnostic metric (32 KiB per tracker).
+pub(crate) const MAX_SHADOW_SAMPLES: usize = 4_096;
+
+/// Fixed-capacity reservoir tracker (Algorithm R) with exact observation count and exact max.
+///
+/// Guarantees O(1) memory upper bound (`<= capacity` floats) during indefinite `--duration-secs 0`
+/// shadow sessions while preserving exact percentiles whenever `count <= capacity` and never
+/// dropping an extreme peak from `max`.
+#[derive(Debug, Clone)]
+pub(crate) struct BoundedSampleStats {
+    capacity: usize,
+    samples: Vec<f64>,
+    count: u64,
+    exact_max: Option<f64>,
+    rng_state: u64,
+}
+
+impl BoundedSampleStats {
+    #[cfg(test)]
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self::with_seed(capacity, 0xA1E9_7754_5EAD_0001)
     }
-    let mut sorted: Vec<f64> = samples.iter().copied().filter(|v| v.is_finite()).collect();
-    if sorted.is_empty() {
-        return (None, None, None);
+
+    pub(crate) fn with_seed(capacity: usize, seed: u64) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            samples: Vec::new(),
+            count: 0,
+            exact_max: None,
+            rng_state: seed,
+        }
     }
-    sorted.sort_by(f64::total_cmp);
-    let idx50 = ((sorted.len() * 50).saturating_sub(1)) / 100;
-    let idx95 = ((sorted.len() * 95).saturating_sub(1)) / 100;
-    (
-        sorted.get(idx50).copied(),
-        sorted.get(idx95).copied(),
-        sorted.last().copied(),
-    )
+
+    #[inline]
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    #[inline]
+    pub(crate) fn count(&self) -> u64 {
+        self.count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_len(&self) -> usize {
+        self.samples.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_capacity(&self) -> usize {
+        self.samples.capacity()
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        self.rng_state = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.rng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    pub(crate) fn record(&mut self, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
+        let value = if value == 0.0 { 0.0 } else { value };
+        self.exact_max = Some(self.exact_max.map_or(value, |cur| cur.max(value)));
+        self.count = self.count.saturating_add(1);
+        if self.samples.len() < self.capacity {
+            if self.samples.len() == self.samples.capacity() {
+                let remaining = self.capacity - self.samples.len();
+                let grow = self.samples.len().max(64).min(remaining);
+                self.samples.reserve_exact(grow);
+            }
+            self.samples.push(value);
+        } else {
+            // Unbiased Lemire multiply-high in [0, count) without division.
+            let idx = ((u128::from(self.next_u64()) * u128::from(self.count)) >> 64) as u64;
+            if let Ok(slot) = usize::try_from(idx)
+                && slot < self.capacity
+            {
+                self.samples[slot] = value;
+            }
+        }
+    }
+
+    pub(crate) fn into_percentiles(mut self) -> (Option<f64>, Option<f64>, Option<f64>) {
+        if self.samples.is_empty() {
+            return (None, None, None);
+        }
+        self.samples.sort_by(f64::total_cmp);
+        let len = self.samples.len();
+        let idx50 = (len * 50).saturating_sub(1) / 100;
+        let idx95 = (len * 95).saturating_sub(1) / 100;
+        (
+            self.samples.get(idx50).copied(),
+            self.samples.get(idx95).copied(),
+            self.exact_max,
+        )
+    }
+}
+
+/// Bounded per-session diagnostics separating SHM and REST poll counts & latencies.
+#[derive(Debug, Clone)]
+pub(crate) struct ShadowDiagnostics {
+    pub(crate) polls: u64,
+    pub(crate) shm_polls: u64,
+    pub(crate) rest_polls: u64,
+    pub(crate) fetch_errs: u64,
+    pub(crate) fetch_rtt_ms: BoundedSampleStats,
+    pub(crate) shm_fetch_rtt_ms: BoundedSampleStats,
+    pub(crate) rest_fetch_rtt_ms: BoundedSampleStats,
+    pub(crate) primary_age_ms: BoundedSampleStats,
+    pub(crate) hedge_age_ms: BoundedSampleStats,
+    pub(crate) combined_spread_bps: BoundedSampleStats,
+    pub(crate) max_abs_basis_bps: f64,
+    pub(crate) hold_reasons: BTreeMap<&'static str, u64>,
+}
+
+impl ShadowDiagnostics {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            polls: 0,
+            shm_polls: 0,
+            rest_polls: 0,
+            fetch_errs: 0,
+            fetch_rtt_ms: BoundedSampleStats::with_seed(capacity, 0xA1E9_7754_5EAD_0001),
+            shm_fetch_rtt_ms: BoundedSampleStats::with_seed(capacity, 0xA1E9_7754_5EAD_0002),
+            rest_fetch_rtt_ms: BoundedSampleStats::with_seed(capacity, 0xA1E9_7754_5EAD_0003),
+            primary_age_ms: BoundedSampleStats::with_seed(capacity, 0xA1E9_7754_5EAD_0004),
+            hedge_age_ms: BoundedSampleStats::with_seed(capacity, 0xA1E9_7754_5EAD_0005),
+            combined_spread_bps: BoundedSampleStats::with_seed(capacity, 0xA1E9_7754_5EAD_0006),
+            max_abs_basis_bps: 0.0,
+            hold_reasons: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn record_poll_source(&mut self, used_shm: bool) {
+        self.polls = self.polls.saturating_add(1);
+        if used_shm {
+            self.shm_polls = self.shm_polls.saturating_add(1);
+        } else {
+            self.rest_polls = self.rest_polls.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn record_fetch_ok(
+        &mut self,
+        used_shm: bool,
+        elapsed_ms: f64,
+        primary_age_ms: f64,
+        hedge_age_ms: f64,
+        combined_spread_bps: Option<f64>,
+        raw_basis_bps: Option<f64>,
+    ) {
+        self.fetch_rtt_ms.record(elapsed_ms);
+        if used_shm {
+            self.shm_fetch_rtt_ms.record(elapsed_ms);
+        } else {
+            self.rest_fetch_rtt_ms.record(elapsed_ms);
+        }
+        self.primary_age_ms.record(primary_age_ms);
+        self.hedge_age_ms.record(hedge_age_ms);
+        if let Some(cspread) = combined_spread_bps {
+            self.combined_spread_bps.record(cspread);
+        }
+        if let Some(basis) = raw_basis_bps
+            && basis.is_finite()
+        {
+            self.max_abs_basis_bps = self.max_abs_basis_bps.max(basis);
+        }
+    }
+
+    pub(crate) fn record_fetch_err(&mut self) {
+        self.fetch_errs = self.fetch_errs.saturating_add(1);
+    }
+
+    pub(crate) fn record_hold(&mut self, reason: &'static str) {
+        *self.hold_reasons.entry(reason).or_insert(0) += 1;
+    }
+
+    pub(crate) fn into_summary_json(
+        self,
+        symbol: &str,
+        lighter_market_id: i64,
+        sim_fills: u64,
+        counters: Value,
+        kill_switch_triggered: bool,
+    ) -> Value {
+        let sample_cap = self.fetch_rtt_ms.capacity();
+        let shm_rtt_count = self.shm_fetch_rtt_ms.count();
+        let rest_rtt_count = self.rest_fetch_rtt_ms.count();
+        let (rtt_p50, rtt_p95, rtt_max) = self.fetch_rtt_ms.into_percentiles();
+        let (shm_p50, shm_p95, shm_max) = self.shm_fetch_rtt_ms.into_percentiles();
+        let (rest_p50, rest_p95, rest_max) = self.rest_fetch_rtt_ms.into_percentiles();
+        let (p_age_p50, p_age_p95, p_age_max) = self.primary_age_ms.into_percentiles();
+        let (h_age_p50, h_age_p95, h_age_max) = self.hedge_age_ms.into_percentiles();
+        let (sp_p50, sp_p95, sp_max) = self.combined_spread_bps.into_percentiles();
+        json!({
+            "mode": "shadow_summary",
+            "symbol": symbol,
+            "lighter_market_id": lighter_market_id,
+            "polls": self.polls,
+            "shm_polls": self.shm_polls,
+            "rest_polls": self.rest_polls,
+            "fetch_errors": self.fetch_errs,
+            "sim_fills": sim_fills,
+            "counters": counters,
+            "sample_cap": sample_cap,
+            "fetch_rtt_ms": {"p50": rtt_p50, "p95": rtt_p95, "max": rtt_max},
+            "shm_fetch_rtt_ms": {"count": shm_rtt_count, "p50": shm_p50, "p95": shm_p95, "max": shm_max},
+            "rest_fetch_rtt_ms": {"count": rest_rtt_count, "p50": rest_p50, "p95": rest_p95, "max": rest_max},
+            "primary_age_ms": {"p50": p_age_p50, "p95": p_age_p95, "max": p_age_max},
+            "hedge_age_ms": {"p50": h_age_p50, "p95": h_age_p95, "max": h_age_max},
+            "combined_spread_bps": {"p50": sp_p50, "p95": sp_p95, "max": sp_max},
+            "max_abs_basis_bps": self.max_abs_basis_bps,
+            "hold_reasons": self.hold_reasons,
+            "kill_switch_triggered": kill_switch_triggered,
+        })
+    }
 }
 
 pub async fn run_shadow<C: Clock>(
@@ -349,14 +554,7 @@ pub async fn run_shadow<C: Clock>(
     let latch = ShutdownLatch::new();
     let _sig_task = latch.install_signal_handlers()?;
 
-    let mut polls = 0_u64;
-    let mut fetch_errs = 0_u64;
-    let mut fetch_rtt_ms: Vec<f64> = Vec::new();
-    let mut primary_age_ms: Vec<f64> = Vec::new();
-    let mut hedge_age_ms: Vec<f64> = Vec::new();
-    let mut combined_spread_bps: Vec<f64> = Vec::new();
-    let mut max_abs_basis_bps = 0.0_f64;
-    let mut hold_reasons: HashMap<String, u64> = HashMap::new();
+    let mut diag = ShadowDiagnostics::with_capacity(MAX_SHADOW_SAMPLES);
     let mut kill_switch_triggered = false;
 
     while !latch.is_triggered() {
@@ -400,7 +598,7 @@ pub async fn run_shadow<C: Clock>(
         };
         let elapsed_ms =
             clock.now_monotonic_ns().0.saturating_sub(fetch_t0_ns) as f64 / 1_000_000.0;
-        polls += 1;
+        diag.record_poll_source(used_shm);
         if let (Ok(e_book), Ok(l_book)) = (e_book_res, l_book_res) {
             let (mut eval_now_ms, eval_mono_ns) = if used_shm {
                 (poll_now_ms, poll_mono_ns)
@@ -416,10 +614,7 @@ pub async fn run_shadow<C: Clock>(
             {
                 eval_now_ms = eval_now_ms.max(e_book.receipt_ms).max(l_book.receipt_ms);
             }
-            fetch_rtt_ms.push(elapsed_ms);
-            primary_age_ms.push(eval_now_ms.saturating_sub(e_book.receipt_ms) as f64);
-            hedge_age_ms.push(eval_now_ms.saturating_sub(l_book.receipt_ms) as f64);
-            if let (Some(eb), Some(ea), Some(lb), Some(la)) = (
+            let (cspread_opt, raw_basis_opt) = if let (Some(eb), Some(ea), Some(lb), Some(la)) = (
                 e_book.bid_px.to_f64(),
                 e_book.ask_px.to_f64(),
                 l_book.bid_px.to_f64(),
@@ -430,11 +625,20 @@ pub async fn run_shadow<C: Clock>(
                 let em = 0.5 * (eb + ea);
                 let lm = 0.5 * (lb + la);
                 let cspread = (((ea - eb) / em + (la - lb) / lm) * 1e4).max(0.0);
-                combined_spread_bps.push(cspread);
                 let raw_pos = (lb / ea - 1.0) * 1e4;
                 let raw_neg = (eb / la - 1.0) * 1e4;
-                max_abs_basis_bps = max_abs_basis_bps.max(raw_pos.max(raw_neg));
-            }
+                (Some(cspread), Some(raw_pos.max(raw_neg)))
+            } else {
+                (None, None)
+            };
+            diag.record_fetch_ok(
+                used_shm,
+                elapsed_ms,
+                eval_now_ms.saturating_sub(e_book.receipt_ms) as f64,
+                eval_now_ms.saturating_sub(l_book.receipt_ms) as f64,
+                cspread_opt,
+                raw_basis_opt,
+            );
             let act = runner.step_books(
                 eval_now_ms,
                 eval_mono_ns,
@@ -443,9 +647,9 @@ pub async fn run_shadow<C: Clock>(
                 Some(hl_market.oracle_price),
             )?;
             if let SequentialAction::Hold { reason } = &act {
-                *hold_reasons.entry((*reason).to_owned()).or_insert(0) += 1;
+                diag.record_hold(reason);
             }
-            if polls == 1
+            if diag.polls == 1
                 || !matches!(
                     act,
                     SequentialAction::Hold {
@@ -457,7 +661,7 @@ pub async fn run_shadow<C: Clock>(
                     "{}",
                     json!({
                         "mode": "shadow",
-                        "poll": polls,
+                        "poll": diag.polls,
                         "ms": eval_now_ms,
                         "used_shm": used_shm,
                         "fetch_ms": (elapsed_ms * 100.0).round() / 100.0,
@@ -467,7 +671,7 @@ pub async fn run_shadow<C: Clock>(
                 );
             }
         } else {
-            fetch_errs += 1;
+            diag.record_fetch_err();
         }
         if deadline_ns
             .is_some_and(|d| clock.now_monotonic_ns().0.saturating_sub(started_mono_ns) >= d)
@@ -477,26 +681,13 @@ pub async fn run_shadow<C: Clock>(
         tokio::time::sleep(Duration::from_millis(cfg.poll_interval_ms)).await;
     }
 
-    let (rtt_p50, rtt_p95, rtt_max) = shadow_percentiles(&fetch_rtt_ms);
-    let (p_age_p50, p_age_p95, p_age_max) = shadow_percentiles(&primary_age_ms);
-    let (h_age_p50, h_age_p95, h_age_max) = shadow_percentiles(&hedge_age_ms);
-    let (sp_p50, sp_p95, sp_max) = shadow_percentiles(&combined_spread_bps);
-    let summary = json!({
-        "mode": "shadow_summary",
-        "symbol": cfg.hl_coin,
-        "lighter_market_id": cfg.lighter_market_id,
-        "polls": polls,
-        "fetch_errors": fetch_errs,
-        "sim_fills": runner.sim_fills,
-        "counters": runner.engine.counters,
-        "fetch_rtt_ms": {"p50": rtt_p50, "p95": rtt_p95, "max": rtt_max},
-        "primary_age_ms": {"p50": p_age_p50, "p95": p_age_p95, "max": p_age_max},
-        "hedge_age_ms": {"p50": h_age_p50, "p95": h_age_p95, "max": h_age_max},
-        "combined_spread_bps": {"p50": sp_p50, "p95": sp_p95, "max": sp_max},
-        "max_abs_basis_bps": max_abs_basis_bps,
-        "hold_reasons": hold_reasons,
-        "kill_switch_triggered": kill_switch_triggered,
-    });
+    let summary = diag.into_summary_json(
+        &cfg.hl_coin,
+        cfg.lighter_market_id,
+        runner.sim_fills,
+        json!(runner.engine.counters),
+        kill_switch_triggered,
+    );
     if let Some(out_path) = telemetry_out {
         if let Some(parent) = out_path.parent()
             && !parent.as_os_str().is_empty()
@@ -508,3 +699,7 @@ pub async fn run_shadow<C: Clock>(
     println!("{summary}");
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "shadow_tests.rs"]
+mod shadow_tests;
