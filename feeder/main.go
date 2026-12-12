@@ -54,13 +54,19 @@ func main() {
 	defer matrix.Close()
 	log.Printf("📡 Shared matrix: %s (~1.55 MB)", shm.Path(shmName))
 
-	// Create V1 event ring buffer for backward compatibility (~64 KB)
-	eventBuffer, err := shm.NewEventRingBuffer()
+	enableLegacyV1, err := parseLegacyV1EventsEnabled(os.Getenv("ALEPH_ENABLE_LEGACY_V1_EVENTS"))
 	if err != nil {
-		log.Fatalf("event ring buffer: %v", err)
+		log.Fatalf("ALEPH_ENABLE_LEGACY_V1_EVENTS: %v", err)
 	}
-	defer eventBuffer.Close()
-	log.Printf("📡 Event ring buffer V1: %s (~64 KB)", shm.Path("aleph-events"))
+	if enableLegacyV1 {
+		// Opt-in legacy V1 event ring (~64 KB). Production consumers exclusively read V2 (`aleph-events-v2`).
+		eventBuffer, err := shm.NewEventRingBuffer()
+		if err != nil {
+			log.Fatalf("event ring buffer: %v", err)
+		}
+		defer eventBuffer.Close()
+		log.Printf("📡 Event ring buffer V1 (legacy opt-in): %s (~64 KB)", shm.Path("aleph-events"))
+	}
 
 	// Create V2 event ring buffer for per-order tracking (~128 KB)
 	eventBufferV2, err := shm.NewEventRingBufferV2()
@@ -198,6 +204,13 @@ func main() {
 	cancel()
 	metricsSrv.Wait()
 	log.Println("👋 Feeder stopped.")
+}
+
+func parseLegacyV1EventsEnabled(raw string) (bool, error) {
+	if raw == "" {
+		return false, nil
+	}
+	return strconv.ParseBool(raw)
 }
 
 func startLighterPrivate(ctx context.Context, wg *sync.WaitGroup, ltCfg config.ExchangeConfig, eventBufferV2 *shm.EventRingBufferV2, accountStats *shm.AccountStatsWriter) {
