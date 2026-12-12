@@ -153,6 +153,8 @@ MARK_MIGRATIONS = (("mark_source", "TEXT"), ("mark_sampled_ms", "INTEGER"),
 DAILY_LOSS_MIGRATIONS = (("daily_loss_day_start_ms", "INTEGER"),
                          ("daily_loss_start_equity", "REAL"), ("daily_loss_limit_pct", "REAL"))
 GUARD_MIGRATIONS = (("volume_quota_remaining", "INTEGER"), ("defense_regime", "TEXT"))
+# Optional account-level equity attribution flows; NULL when absent (never fabricated as 0.0).
+ATTRIBUTION_MIGRATIONS = (("funding_usd", "REAL"), ("transfer_usd", "REAL"))
 DEFENSE_REGIMES = (
     "normal",
     "caution",
@@ -210,6 +212,86 @@ def finite(value: Any, default: float | None = 0.0) -> float | None:
     except (TypeError, ValueError, OverflowError):
         return default
     return value if math.isfinite(value) else default
+
+
+def _opt_finite(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    parsed = finite(value, None)
+    if parsed is None:
+        return None
+    return 0.0 if parsed == 0.0 else parsed
+
+
+def _combine_leg_metric(
+    session: dict[str, Any],
+    primary_key: str,
+    hedge_key: str,
+    has_hedge: bool,
+) -> float | None:
+    primary = _opt_finite(session.get(primary_key))
+    if primary is None:
+        return None
+    if not has_hedge or hedge_key not in session:
+        return primary
+    hedge = _opt_finite(session.get(hedge_key))
+    if hedge is None:
+        return None
+    total = primary + hedge
+    return 0.0 if total == 0.0 else total
+
+
+def compute_equity_attribution(
+    session: dict[str, Any],
+    snapshot: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Break down session equity change into trading PnL, fees, funding, transfers, and drift."""
+    if not isinstance(session, dict):
+        return None
+    equity_change = _opt_finite(session.get("equity_change"))
+    if equity_change is None:
+        return None
+
+    has_hedge = bool(session.get("hedge_account"))
+    realized_pnl = _combine_leg_metric(session, "realized", "hedge_realized", has_hedge)
+    unrealized_pnl = _combine_leg_metric(session, "unrealized", "hedge_unrealized", has_hedge)
+    raw_fees = _combine_leg_metric(session, "fees", "hedge_fees", has_hedge)
+    fees_usd = None if raw_fees is None else (0.0 if raw_fees == 0.0 else -raw_fees)
+
+    funding_usd = _opt_finite(snapshot.get("funding_usd")) if isinstance(snapshot, dict) else None
+    transfers_usd: float | None = None
+    if isinstance(snapshot, dict):
+        raw_transfer = snapshot.get("transfer_usd")
+        if raw_transfer is None:
+            raw_transfer = snapshot.get("transfers_usd")
+        transfers_usd = _opt_finite(raw_transfer)
+
+    explained_pnl = _opt_finite(
+        session.get("combined_pnl") if has_hedge else session.get("total_pnl")
+    )
+    if explained_pnl is None:
+        unexplained_drift: float | None = None
+        drift_flag = "incomplete"
+    else:
+        drift = round(
+            equity_change - explained_pnl - (funding_usd or 0.0) - (transfers_usd or 0.0),
+            6,
+        )
+        unexplained_drift = 0.0 if drift == 0.0 else drift
+        threshold = max(1.0, 0.02 * abs(equity_change))
+        drift_flag = "transfer_or_funding_drift" if abs(unexplained_drift) > threshold else "ok"
+
+    return {
+        "equity_change_usd": equity_change,
+        "realized_pnl_usd": realized_pnl,
+        "unrealized_pnl_usd": unrealized_pnl,
+        "fees_usd": fees_usd,
+        "funding_usd": funding_usd,
+        "transfers_usd": transfers_usd,
+        "explained_pnl_usd": explained_pnl,
+        "unexplained_drift_usd": unexplained_drift,
+        "drift_flag": drift_flag,
+    }
 
 
 def positive_int(value):
@@ -364,7 +446,8 @@ class TelemetryStore:
             if name not in columns:
                 self.db.execute(f"ALTER TABLE sessions ADD COLUMN {name} {ddl}")
         for table, migrations in (("snapshots", SNAPSHOT_MIGRATIONS + MARK_MIGRATIONS
-                                   + DAILY_LOSS_MIGRATIONS + GUARD_MIGRATIONS + BASIS_SNAPSHOT_FIELDS),
+                                   + DAILY_LOSS_MIGRATIONS + GUARD_MIGRATIONS
+                                   + BASIS_SNAPSHOT_FIELDS + ATTRIBUTION_MIGRATIONS),
                                   ("hedge_fills", HEDGE_FILL_MIGRATIONS),
                                   ("fills", FILL_MIGRATIONS)):
             columns = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
@@ -609,8 +692,13 @@ class TelemetryStore:
             values += [quota, defense if defense in DEFENSE_REGIMES else None]
             values += [positive_int(record.get("observed_ms")), *(finite(record.get(name), None)
                        for name, _ in BASIS_SNAPSHOT_FIELDS[1:])]
+            values += [
+                None if isinstance(record.get(name), bool) else finite(record.get(name), None)
+                for name, _ in ATTRIBUTION_MIGRATIONS
+            ]
             fields = (*SNAPSHOT_FIELDS, *extra, *(name for name, _ in
-                      MARK_MIGRATIONS + DAILY_LOSS_MIGRATIONS + GUARD_MIGRATIONS + BASIS_SNAPSHOT_FIELDS))
+                      MARK_MIGRATIONS + DAILY_LOSS_MIGRATIONS + GUARD_MIGRATIONS
+                      + BASIS_SNAPSHOT_FIELDS + ATTRIBUTION_MIGRATIONS))
             self.db.execute(f"INSERT OR REPLACE INTO snapshots (session_id, ts_ms, {', '.join(fields)})"
                             f" VALUES (?,?{',?' * len(fields)})", (sid, ts, *values))
         elif kind == "stopped":
@@ -932,6 +1020,7 @@ class TelemetryStore:
             if snapshot:
                 for name, _ in BASIS_SNAPSHOT_FIELDS:
                     snapshot.pop(name, None)
+        enriched["equity_attribution"] = compute_equity_attribution(enriched, snapshot)
         return enriched, snapshot
 
     @locked

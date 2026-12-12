@@ -5,14 +5,18 @@ import hmac
 import json
 import math
 import os
+import queue
 import re
+import select
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
 import threading
 import time
+import zlib
 from datetime import datetime, timezone
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -71,6 +75,26 @@ ALERT_WEBHOOK = os.environ.get("ALEPH_MONITOR_ALERT_WEBHOOK", "").strip()
 HEARTBEAT_URL = os.environ.get("ALEPH_MONITOR_HEARTBEAT_URL", "").strip()
 HEARTBEAT_INTERVAL = parse_heartbeat_interval(os.environ.get("ALEPH_MONITOR_HEARTBEAT_INTERVAL_SEC"))
 ALERT_INTERVAL = 15
+DEFAULT_REQUEST_TIMEOUT_S = 10.0
+DEFAULT_SSE_WRITE_TIMEOUT_S = 5.0
+DEFAULT_MAX_CONNECTIONS = 32
+DEFAULT_MAX_SSE_CLIENTS = 8
+DEFAULT_BOOK_STREAM_INTERVAL_S = 0.2
+DEFAULT_BOOK_STREAM_KEEPALIVE_S = 15.0
+MAX_COVERAGE_FILE_BYTES = 2_000_000
+SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
+    ("X-Frame-Options", "DENY"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "no-referrer"),
+    (
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
+        "object-src 'none'; base-uri 'self'",
+    ),
+)
+_FORBIDDEN_COVERAGE_RE = re.compile(r"(?i)(holdout|sealed|vault|w4[1-6])")
+_VALID_COVERAGE_STATUSES = frozenset({"healthy", "degraded", "missing"})
 _FLYWHEEL_STATE_LOCK = threading.Lock()
 _FLYWHEEL_STATE_CACHE: dict[str, dict[str, Any]] = {}
 
@@ -263,6 +287,7 @@ def depth_books(config_path: str | Path | None = None) -> list[dict[str, Any]]:
             os.close(fd)
 
 
+
 def configured_markets(config_path=None):
     target = Path(FEEDER_CONFIG if config_path is None else config_path)
     if tomllib is None or not target.is_file():
@@ -315,6 +340,317 @@ def markets(config_path: str | Path | None = None) -> list[dict[str, Any]]:
     finally:
         if fd is not None:
             os.close(fd)
+
+
+def read_markets_shm(config_path: str | Path | None = None) -> list[dict[str, Any]]:
+    """Read BBO quotes strictly from POSIX SHM (`aleph-matrix`); zero subprocesses."""
+    return markets(config_path)
+
+
+def read_depth_shm(config_path: str | Path | None = None) -> list[dict[str, Any]]:
+    """Read top-5 depth books strictly from POSIX SHM (`aleph-depth`); zero subprocesses."""
+    return depth_books(config_path)
+
+
+def _book_fingerprint(
+    markets_rows: list[dict[str, Any]],
+    depth_rows: list[dict[str, Any]],
+) -> str:
+    """Canonical payload fingerprint ignoring wall-clock `age_ms` ticks."""
+    def _strip_age(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{k: v for k, v in row.items() if k != "age_ms"} for row in rows]
+
+    return json.dumps(
+        {"markets": _strip_age(markets_rows), "depth": _strip_age(depth_rows)},
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+
+
+class BookStreamHub:
+    """Lazy single-thread SHM-only SSE broadcaster for `/api/stream/book`.
+
+    Starts a single daemon thread when the first subscriber connects and stops it
+    when subscriber count drops to 0 or `close()` is called. Polls ONLY POSIX SHM
+    (`read_markets_shm` + `read_depth_shm`) with strictly zero subprocess calls.
+    """
+
+    def __init__(
+        self,
+        *,
+        interval_s: float = DEFAULT_BOOK_STREAM_INTERVAL_S,
+        keepalive_s: float = DEFAULT_BOOK_STREAM_KEEPALIVE_S,
+        max_clients: int = DEFAULT_MAX_SSE_CLIENTS,
+        markets_fn: Any = None,
+        depth_fn: Any = None,
+    ) -> None:
+        self._interval_s = max(0.01, float(interval_s))
+        self._keepalive_s = max(0.05, float(keepalive_s))
+        self._max_clients = max(1, int(max_clients))
+        self._markets_fn = markets_fn
+        self._depth_fn = depth_fn
+        self._lock = threading.Lock()
+        self._clients: set[queue.Queue[bytes | None]] = set()
+        self._seq = 0
+        self._last_fp: str | None = None
+        self._last_frame: bytes | None = None
+        self._thread: threading.Thread | None = None
+        self._stop_event: threading.Event | None = None
+        self._closed = False
+
+    def client_count(self) -> int:
+        with self._lock:
+            return len(self._clients)
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    def subscribe(self) -> queue.Queue[bytes | None] | None:
+        with self._lock:
+            if self._closed or len(self._clients) >= self._max_clients:
+                return None
+            q: queue.Queue[bytes | None] = queue.Queue(maxsize=4)
+            self._clients.add(q)
+            if self._last_frame is not None:
+                q.put_nowait(self._last_frame)
+            if self._thread is None or not self._thread.is_alive():
+                stop_ev = threading.Event()
+                self._stop_event = stop_ev
+                thread = threading.Thread(
+                    target=self._run,
+                    args=(stop_ev,),
+                    name="alephtx-book-sse",
+                    daemon=True,
+                )
+                self._thread = thread
+                thread.start()
+            return q
+
+    def unsubscribe(self, q: queue.Queue[bytes | None]) -> None:
+        old_thread: threading.Thread | None = None
+        with self._lock:
+            self._clients.discard(q)
+            if not self._clients:
+                if self._stop_event is not None:
+                    self._stop_event.set()
+                old_thread = self._thread
+                self._thread = None
+                self._stop_event = None
+                self._last_fp = None
+                self._last_frame = None
+        if old_thread is not None and old_thread.is_alive() and old_thread is not threading.current_thread():
+            old_thread.join(timeout=1.0)
+
+    def close(self) -> None:
+        old_thread: threading.Thread | None = None
+        with self._lock:
+            self._closed = True
+            if self._stop_event is not None:
+                self._stop_event.set()
+            old_thread = self._thread
+            self._thread = None
+            self._stop_event = None
+            for q in list(self._clients):
+                self._enqueue_drop_oldest(q, None)
+            self._clients.clear()
+            self._last_fp = None
+            self._last_frame = None
+        if old_thread is not None and old_thread.is_alive() and old_thread is not threading.current_thread():
+            old_thread.join(timeout=2.0)
+
+    @staticmethod
+    def _enqueue_drop_oldest(q: queue.Queue[bytes | None], item: bytes | None) -> None:
+        try:
+            q.put_nowait(item)
+            return
+        except queue.Full:
+            pass
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            q.put_nowait(item)
+        except queue.Full:
+            pass
+
+    def _broadcast_locked(self, chunk: bytes) -> None:
+        for q in self._clients:
+            self._enqueue_drop_oldest(q, chunk)
+
+    def _run(self, stop_ev: threading.Event) -> None:
+        last_emit = time.monotonic()
+        while not stop_ev.is_set():
+            try:
+                m_rows = self._markets_fn() if self._markets_fn is not None else read_markets_shm()
+                d_rows = self._depth_fn() if self._depth_fn is not None else read_depth_shm()
+                fp = _book_fingerprint(m_rows, d_rows)
+                now_mono = time.monotonic()
+                with self._lock:
+                    if stop_ev.is_set() or self._closed or not self._clients:
+                        break
+                    if fp != self._last_fp:
+                        self._seq += 1
+                        body = json.dumps(
+                            {
+                                "ts_ms": int(time.time() * 1000),
+                                "seq": self._seq,
+                                "markets": m_rows,
+                                "depth": d_rows,
+                            },
+                            allow_nan=False,
+                            separators=(",", ":"),
+                        )
+                        frame = f"event: book\ndata: {body}\n\n".encode("utf-8")
+                        self._last_fp = fp
+                        self._last_frame = frame
+                        last_emit = now_mono
+                        self._broadcast_locked(frame)
+                    elif now_mono - last_emit >= self._keepalive_s:
+                        last_emit = now_mono
+                        self._broadcast_locked(b": keepalive\n\n")
+            except Exception:
+                # Never crash the background SHM broadcaster on a transient read error.
+                pass
+            stop_ev.wait(self._interval_s)
+
+
+def _unavailable_coverage() -> dict[str, Any]:
+    return {
+        "scope": "selection_dev_only",
+        "sealed_holdout_excluded": True,
+        "available": False,
+        "rows": [],
+    }
+
+
+def _has_forbidden_coverage_token(value: Any) -> bool:
+    if isinstance(value, str):
+        return _FORBIDDEN_COVERAGE_RE.search(value) is not None
+    if isinstance(value, dict):
+        return any(
+            _has_forbidden_coverage_token(k) or _has_forbidden_coverage_token(v)
+            for k, v in value.items()
+        )
+    if isinstance(value, list):
+        return any(_has_forbidden_coverage_token(item) for item in value)
+    return False
+
+
+def research_coverage(path_override: str | Path | None = None) -> dict[str, Any]:
+    """Read-only `selection_dev`-only coverage loader; fails closed on any holdout/sealed token."""
+    raw_path = (
+        os.environ.get("ALEPH_DEV_COVERAGE_PATH", "").strip()
+        if path_override is None
+        else str(path_override).strip()
+    )
+    if not raw_path:
+        return _unavailable_coverage()
+    target = Path(raw_path)
+    if _FORBIDDEN_COVERAGE_RE.search(str(target)):
+        return _unavailable_coverage()
+    try:
+        if target.is_symlink():
+            return _unavailable_coverage()
+        resolved = target.resolve(strict=True)
+    except OSError:
+        return _unavailable_coverage()
+    if _FORBIDDEN_COVERAGE_RE.search(str(resolved)):
+        return _unavailable_coverage()
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd: int | None = None
+    try:
+        fd = os.open(str(target), flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size < 0 or st.st_size > MAX_COVERAGE_FILE_BYTES:
+            return _unavailable_coverage()
+        chunks: list[bytes] = []
+        remaining = MAX_COVERAGE_FILE_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw_bytes = b"".join(chunks)
+        if len(raw_bytes) > MAX_COVERAGE_FILE_BYTES:
+            return _unavailable_coverage()
+    except OSError:
+        return _unavailable_coverage()
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return _unavailable_coverage()
+
+    if not isinstance(data, dict):
+        return _unavailable_coverage()
+    if data.get("scope") != "selection_dev_only" or data.get("sealed_holdout_excluded") is not True:
+        return _unavailable_coverage()
+    for key, val in data.items():
+        if key in ("sealed_holdout_excluded", "rows"):
+            continue
+        if _has_forbidden_coverage_token(key) or _has_forbidden_coverage_token(val):
+            return _unavailable_coverage()
+
+    raw_rows = data.get("rows")
+    if not isinstance(raw_rows, list):
+        return _unavailable_coverage()
+
+    validated_rows: list[dict[str, Any]] = []
+    for row in raw_rows:
+        if not isinstance(row, dict) or _has_forbidden_coverage_token(row):
+            return _unavailable_coverage()
+        window = row.get("window")
+        venue = row.get("venue")
+        stream = row.get("stream")
+        coverage_pct = row.get("coverage_pct")
+        gap_count = row.get("gap_count")
+        max_gap_ms = row.get("max_gap_ms")
+        row_count = row.get("row_count")
+        status = row.get("status")
+        if not all(isinstance(s, str) and s.strip() for s in (window, venue, stream)):
+            return _unavailable_coverage()
+        if (
+            isinstance(coverage_pct, bool)
+            or not isinstance(coverage_pct, (int, float))
+            or not math.isfinite(float(coverage_pct))
+            or not (0.0 <= float(coverage_pct) <= 100.0)
+        ):
+            return _unavailable_coverage()
+        if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in (gap_count, max_gap_ms, row_count)):
+            return _unavailable_coverage()
+        if not isinstance(status, str) or status not in _VALID_COVERAGE_STATUSES:
+            return _unavailable_coverage()
+        validated_rows.append(
+            {
+                "window": window,
+                "venue": venue,
+                "stream": stream,
+                "coverage_pct": float(coverage_pct),
+                "gap_count": gap_count,
+                "max_gap_ms": max_gap_ms,
+                "row_count": row_count,
+                "status": status,
+            }
+        )
+
+    out: dict[str, Any] = {
+        "scope": "selection_dev_only",
+        "sealed_holdout_excluded": True,
+        "available": True,
+        "rows": validated_rows,
+    }
+    generated_at = data.get("generated_at")
+    if isinstance(generated_at, str) and generated_at.strip():
+        out["generated_at"] = generated_at
+    return out
 
 
 def services():
@@ -897,20 +1233,197 @@ def alert_loop(store, alerter, accounts=None, heartbeat=None):
 
 
 class MonitorHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
     release: Any
     accounts: Accounts
     store: TelemetryStore
     alerter: Alerter
     heartbeat: DeadManHeartbeat | None = None
+    request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S
+    sse_write_timeout_s: float = DEFAULT_SSE_WRITE_TIMEOUT_S
+    max_connections: int = DEFAULT_MAX_CONNECTIONS
+    max_sse_clients: int = DEFAULT_MAX_SSE_CLIENTS
+    book_stream_interval_s: float = DEFAULT_BOOK_STREAM_INTERVAL_S
+    book_stream_keepalive_s: float = DEFAULT_BOOK_STREAM_KEEPALIVE_S
+    _conn_sem: threading.BoundedSemaphore
+    book_hub: BookStreamHub
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        RequestHandlerClass: type[BaseHTTPRequestHandler],
+        bind_and_activate: bool = True,
+        *,
+        request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
+        sse_write_timeout_s: float = DEFAULT_SSE_WRITE_TIMEOUT_S,
+        max_connections: int = DEFAULT_MAX_CONNECTIONS,
+        max_sse_clients: int = DEFAULT_MAX_SSE_CLIENTS,
+        book_stream_interval_s: float = DEFAULT_BOOK_STREAM_INTERVAL_S,
+        book_stream_keepalive_s: float = DEFAULT_BOOK_STREAM_KEEPALIVE_S,
+    ) -> None:
+        self.request_timeout_s = float(request_timeout_s)
+        self.sse_write_timeout_s = float(sse_write_timeout_s)
+        self.max_connections = max(1, int(max_connections))
+        self.max_sse_clients = max(1, int(max_sse_clients))
+        self.book_stream_interval_s = float(book_stream_interval_s)
+        self.book_stream_keepalive_s = float(book_stream_keepalive_s)
+        self._conn_sem = threading.BoundedSemaphore(self.max_connections)
+        self.book_hub = BookStreamHub(
+            interval_s=self.book_stream_interval_s,
+            keepalive_s=self.book_stream_keepalive_s,
+            max_clients=self.max_sse_clients,
+        )
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def shutdown(self) -> None:
+        hub = getattr(self, "book_hub", None)
+        if hub is not None:
+            hub.close()
+        super().shutdown()
+
+    def server_close(self) -> None:
+        hub = getattr(self, "book_hub", None)
+        if hub is not None:
+            hub.close()
+        super().server_close()
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "AlephTX"
     sys_version = ""
+    timeout = DEFAULT_REQUEST_TIMEOUT_S
+    request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S
 
     @property
     def _monitor_server(self) -> MonitorHTTPServer:
         return cast(MonitorHTTPServer, self.server)
+
+    def setup(self) -> None:
+        super().setup()
+        timeout = getattr(self.server, "request_timeout_s", self.request_timeout_s)
+        if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0:
+            self.connection.settimeout(float(timeout))
+
+    def handle(self) -> None:
+        sem = getattr(self.server, "_conn_sem", None)
+        if sem is None:
+            super().handle()
+            return
+        if not sem.acquire(blocking=False):
+            self._send_service_unavailable("server busy")
+            return
+        try:
+            super().handle()
+        finally:
+            sem.release()
+
+    def _send_security_headers(self) -> None:
+        existing: set[str] = set()
+        for raw in getattr(self, "_headers_buffer", ()):
+            if b":" in raw:
+                existing.add(raw.split(b":", 1)[0].decode("latin-1").strip().lower())
+        for name, value in SECURITY_HEADERS:
+            if name.lower() not in existing:
+                self.send_header(name, value)
+
+    def end_headers(self) -> None:
+        self._send_security_headers()
+        super().end_headers()
+
+    def _send_service_unavailable(self, message: str = "service unavailable") -> None:
+        self.close_connection = True
+        payload = json.dumps({"error": message}).encode("utf-8")
+        try:
+            if hasattr(self.connection, "recv") and hasattr(socket, "MSG_DONTWAIT"):
+                self.connection.recv(4096, socket.MSG_DONTWAIT)
+        except OSError:
+            pass
+        if not hasattr(self, "request_version"):
+            self.request_version = self.protocol_version
+        try:
+            self.send_response_only(503, "Service Unavailable")
+            self.send_header("Server", self.version_string())
+            self.send_header("Date", self.date_time_string())
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Retry-After", "1")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+            self.wfile.flush()
+            try:
+                self.connection.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            pass
+
+    def _client_disconnected(self) -> bool:
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0.0)
+            if readable:
+                peek = self.connection.recv(1, socket.MSG_PEEK)
+                if peek == b"":
+                    return True
+        except (OSError, ValueError):
+            return True
+        return False
+
+    def _serve_book_sse(self, query: dict[str, str]) -> None:
+        compress_mode = query.get("compress", "").strip().lower()
+        if compress_mode not in ("", "deflate"):
+            self.json({"error": "unsupported compress parameter"}, 400)
+            return
+        srv = self._monitor_server
+        hub = srv.book_hub
+        q = hub.subscribe()
+        if q is None:
+            self.respond(
+                json.dumps({"error": "too many stream clients"}).encode("utf-8"),
+                "application/json",
+                status=503,
+                extra_headers={"Retry-After": "1"},
+            )
+            return
+
+        compressor = zlib.compressobj() if compress_mode == "deflate" else None
+        self.close_connection = True
+        try:
+            write_timeout = getattr(srv, "sse_write_timeout_s", DEFAULT_SSE_WRITE_TIMEOUT_S)
+            if isinstance(write_timeout, (int, float)) and not isinstance(write_timeout, bool) and write_timeout > 0:
+                self.connection.settimeout(float(write_timeout))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-store")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")
+            if compressor is not None:
+                self.send_header("Content-Encoding", "deflate")
+            self.end_headers()
+            self.wfile.flush()
+
+            while True:
+                try:
+                    chunk = q.get(timeout=0.25)
+                except queue.Empty:
+                    if self._client_disconnected():
+                        break
+                    continue
+                if chunk is None:
+                    break
+                out_bytes = (
+                    compressor.compress(chunk) + compressor.flush(zlib.Z_SYNC_FLUSH)
+                    if compressor is not None
+                    else chunk
+                )
+                self.wfile.write(out_bytes)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            pass
+        finally:
+            hub.unsubscribe(q)
+            self.close_connection = True
 
     def allowed_host(self):
         # Prevent a third-party website from reading the loopback API via DNS rebinding.
@@ -920,6 +1433,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed_host():
             return self.send_error(403)
         url = urlsplit(self.path)
+        if url.path == "/api/stream/book":
+            query = {key: values[-1] for key, values in parse_qs(url.query).items()}
+            return self._serve_book_sse(query)
         if url.path == "/metrics":
             srv = self._monitor_server
             text = format_prometheus_metrics(
@@ -997,6 +1513,8 @@ class Handler(BaseHTTPRequestHandler):
             except (OSError, subprocess.TimeoutExpired) as exc:
                 return {"error": f"journal unavailable: {exc}"}, 503
             return {"logs": rows}
+        if route == "/api/research/coverage":
+            return research_coverage()
         if route.startswith("/api/"):
             return {"error": "unknown endpoint"}, 404
         return None
@@ -1012,8 +1530,11 @@ class Handler(BaseHTTPRequestHandler):
         supplied = self.headers.get("X-Aleph-Control", "")
         if not hmac.compare_digest(supplied.encode(), CONTROL_TOKEN.encode()):
             return self.json({"error": "invalid control token"}, 403)
-        expected = self.headers.get("X-Aleph-Expected-Units")
-        if expected is not None and set(expected.split(",")) != {item["unit"] for item in live_units()}:
+        expected_raw = (self.headers.get("X-Aleph-Expected-Units") or "").strip()
+        expected_units = {u.strip() for u in expected_raw.split(",") if u.strip()}
+        if not expected_units:
+            return self.json({"error": "missing required X-Aleph-Expected-Units header"}, 400)
+        if expected_units != {item["unit"] for item in live_units()}:
             return self.json({"error": "策略单元已变更，请重新打开停止确认框"}, 409)
         try:
             units = stop_live()
@@ -1036,19 +1557,18 @@ class Handler(BaseHTTPRequestHandler):
         return self.respond(json.dumps(payload, allow_nan=False, default=str).encode(),
                             "application/json", status=status)
 
-    def respond(self, payload, kind, status=200, cache="no-store"):
+    def respond(self, payload, kind, status=200, cache="no-store", extra_headers=None):
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", cache)
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline';"
-                         " img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        if extra_headers:
+            for name, value in extra_headers.items():
+                self.send_header(name, value)
         self.end_headers()
         try:
             self.wfile.write(payload)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
             pass
 
     def log_request(self, code="-", size="-"):
@@ -1303,3 +1823,4 @@ if __name__ == "__main__":
     finally:
         sd_notify(b"STOPPING=1")
         stop_watchdog.set()
+        server.server_close()

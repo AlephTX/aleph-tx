@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -769,6 +770,527 @@ class ShmDepthReaderTest(unittest.TestCase):
             self.assertEqual(len(by_key_live[("Lighter", "ETH")]["bids"]), 1)
             self.assertEqual(by_key_live[("Hyperliquid", "ETH")]["state"], "waiting")
             self.assertEqual(by_key_live[("Binance", "ETH")]["state"], "bbo_only")
+
+
+def _write_matrix_shm_file(
+    path: Path,
+    slots: list[tuple[int, int, int, int, float, float, float, float]],
+) -> None:
+    """Create a synthetic binary BBO matrix SHM file matching `feeder/shm/matrix.go`."""
+    total_size = monitor.NUM_SYMBOLS * 8 + monitor.NUM_SYMBOLS * monitor.NUM_EXCHANGES * monitor.BBO.size
+    with path.open("wb") as fh:
+        fh.truncate(total_size)
+        for symbol_id, exchange_id, seq, ts_ns, bid, bid_sz, ask, ask_sz in slots:
+            raw = monitor.BBO.pack(seq, 1, exchange_id, symbol_id, ts_ns, bid, bid_sz, ask, ask_sz)
+            offset = monitor.NUM_SYMBOLS * 8 + (symbol_id * monitor.NUM_EXCHANGES + exchange_id) * monitor.BBO.size
+            fh.seek(offset)
+            fh.write(raw)
+
+
+def _start_test_server(
+    root: Path,
+    **server_kwargs: object,
+) -> tuple[monitor.MonitorHTTPServer, int, threading.Thread]:
+    srv = monitor.MonitorHTTPServer(("127.0.0.1", 0), monitor.Handler, **server_kwargs)  # type: ignore[arg-type]
+    srv.release = {"id": "test"}
+    srv.accounts = monitor.Accounts({})
+    srv.store = TelemetryStore(str(root / "db.sqlite3"), str(root / "telemetry"))
+    srv.alerter = Alerter("")
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    return srv, port, thread
+
+
+def _read_sse_frame(resp: http.client.HTTPResponse) -> str:
+    lines: list[str] = []
+    while True:
+        raw = resp.readline()
+        if not raw:
+            raise EOFError(f"SSE stream closed before frame boundary; partial={lines!r}")
+        line = raw.decode("utf-8").rstrip("\r\n")
+        if line == "":
+            if lines:
+                return "\n".join(lines)
+            continue
+        lines.append(line)
+
+
+class SecurityHardeningAndControlTest(unittest.TestCase):
+    EXPECTED_CSP = (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
+        "object-src 'none'; base-uri 'self'"
+    )
+
+    def _assert_security_headers(self, resp: http.client.HTTPResponse) -> None:
+        self.assertEqual(resp.getheader("X-Frame-Options"), "DENY")
+        self.assertEqual(resp.getheader("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(resp.getheader("Referrer-Policy"), "no-referrer")
+        self.assertEqual(resp.getheader("Content-Security-Policy"), self.EXPECTED_CSP)
+
+    def test_security_headers_on_status_html_and_error_responses(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            static_dir = root / "dist"
+            static_dir.mkdir()
+            (static_dir / "index.html").write_text("<!doctype html><html><body>ok</body></html>", encoding="utf-8")
+            srv, port, thread = _start_test_server(root)
+            try:
+                with (
+                    mock.patch.object(monitor, "STATIC", static_dir.resolve()),
+                    mock.patch.object(monitor, "services", return_value={}),
+                    mock.patch.object(monitor, "markets", return_value=[]),
+                    mock.patch.object(monitor, "depth_books", return_value=[]),
+                    mock.patch.object(monitor, "disk_status", return_value={"state": "ok"}),
+                    mock.patch.object(monitor, "chrony_status", return_value={"state": "ok"}),
+                    mock.patch.object(monitor, "cgroup_cpu_status", return_value={"state": "ok"}),
+                    mock.patch.object(monitor, "flywheel_status", return_value={}),
+                ):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("GET", "/api/status", headers={"Host": f"127.0.0.1:{port}"})
+                    resp = conn.getresponse()
+                    resp.read()
+                    conn.close()
+                    self.assertEqual(resp.status, 200)
+                    self._assert_security_headers(resp)
+
+                    html_conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    html_conn.request("GET", "/", headers={"Host": f"127.0.0.1:{port}"})
+                    html_resp = html_conn.getresponse()
+                    html_body = html_resp.read().decode("utf-8")
+                    html_conn.close()
+                    self.assertEqual(html_resp.status, 200)
+                    self.assertIn("<body>ok</body>", html_body)
+                    self._assert_security_headers(html_resp)
+
+                    err_conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    err_conn.request("GET", "/api/status", headers={"Host": "evil.example:8765"})
+                    err_resp = err_conn.getresponse()
+                    err_resp.read()
+                    err_conn.close()
+                    self.assertEqual(err_resp.status, 403)
+                    self._assert_security_headers(err_resp)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                srv.store.db.close()
+                thread.join(timeout=2)
+
+    def test_stop_post_requires_non_empty_expected_units_header(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            srv, port, thread = _start_test_server(root)
+            try:
+                with (
+                    mock.patch.object(monitor, "CONTROL_TOKEN", "secret-token"),
+                    mock.patch.object(monitor, "stop_live") as stop,
+                ):
+                    for headers in (
+                        {"Host": f"127.0.0.1:{port}", "X-Aleph-Control": "secret-token"},
+                        {
+                            "Host": f"127.0.0.1:{port}",
+                            "X-Aleph-Control": "secret-token",
+                            "X-Aleph-Expected-Units": "   ",
+                        },
+                    ):
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                        conn.request("POST", "/api/live/stop", headers=headers)
+                        resp = conn.getresponse()
+                        body = json.loads(resp.read().decode("utf-8"))
+                        conn.close()
+                        self.assertEqual(resp.status, 400)
+                        self.assertIn("X-Aleph-Expected-Units", body["error"])
+                        self._assert_security_headers(resp)
+                    stop.assert_not_called()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                srv.store.db.close()
+                thread.join(timeout=2)
+
+    def test_connection_semaphore_saturation_returns_503_and_timeout_reaps_stalled_client(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            srv, port, thread = _start_test_server(
+                root,
+                max_connections=1,
+                request_timeout_s=0.35,
+            )
+            stalled: socket.socket | None = None
+            try:
+                # Hold the single allowed connection slot with a slowloris/stalled socket.
+                stalled = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                stalled.sendall(b"GET /api/status ")
+                # Wait briefly until the server thread has acquired the semaphore.
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline:
+                    if not srv._conn_sem.acquire(blocking=False):
+                        break
+                    srv._conn_sem.release()
+                    time.sleep(0.01)
+
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                conn.request("GET", "/api/research/coverage", headers={"Host": f"127.0.0.1:{port}"})
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+                self.assertEqual(resp.status, 503)
+                self.assertEqual(resp.getheader("Retry-After"), "1")
+                self.assertIn("error", body)
+                self._assert_security_headers(resp)
+
+                # After request_timeout_s elapses, the stalled socket is closed and the slot recovers.
+                stalled.settimeout(1.5)
+                self.assertEqual(stalled.recv(1024), b"")
+
+                ok_conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                ok_conn.request("GET", "/api/research/coverage", headers={"Host": f"127.0.0.1:{port}"})
+                ok_resp = ok_conn.getresponse()
+                ok_resp.read()
+                ok_conn.close()
+                self.assertEqual(ok_resp.status, 200)
+            finally:
+                if stalled is not None:
+                    stalled.close()
+                srv.shutdown()
+                srv.server_close()
+                srv.store.db.close()
+                thread.join(timeout=2)
+
+
+class BookStreamSseTest(unittest.TestCase):
+    def test_sse_streams_initial_and_updated_shm_frames_with_zero_subprocesses(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            matrix_path = root / "aleph-matrix"
+            depth_path = root / "aleph-depth"
+            no_cfg = root / "no-feeder.toml"
+            now_ns = time.time_ns()
+            _write_matrix_shm_file(
+                matrix_path,
+                [(1002, 2, 2, now_ns - 50_000_000, 3000.0, 2.0, 3000.5, 1.5)],
+            )
+            _write_depth_shm_file(
+                depth_path,
+                slots=[(1002, 2, 2, 2, 1002, now_ns - 50_000_000, [(3000.0, 2.0)], [(3000.5, 1.5)])],
+            )
+            srv, port, thread = _start_test_server(
+                root,
+                book_stream_interval_s=0.05,
+                book_stream_keepalive_s=10.0,
+                max_sse_clients=2,
+            )
+            try:
+                with (
+                    mock.patch.object(monitor, "MATRIX", str(matrix_path)),
+                    mock.patch.object(monitor, "DEPTH", str(depth_path)),
+                    mock.patch.object(monitor, "FEEDER_CONFIG", str(no_cfg)),
+                    mock.patch.object(
+                        monitor.subprocess,
+                        "run",
+                        side_effect=AssertionError("subprocess.run forbidden in /api/stream/book"),
+                    ) as sub_run,
+                    mock.patch.object(
+                        monitor.subprocess,
+                        "Popen",
+                        side_effect=AssertionError("subprocess.Popen forbidden in /api/stream/book"),
+                    ) as sub_popen,
+                ):
+                    self.assertFalse(srv.book_hub.is_running())
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("GET", "/api/stream/book", headers={"Host": f"127.0.0.1:{port}"})
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.getheader("Content-Type"), "text/event-stream; charset=utf-8")
+                    self.assertEqual(resp.getheader("X-Frame-Options"), "DENY")
+                    self.assertIsNone(resp.getheader("Content-Encoding"))
+
+                    first_raw = _read_sse_frame(resp)
+                    first_lines = first_raw.splitlines()
+                    self.assertEqual(first_lines[0], "event: book")
+                    self.assertTrue(first_lines[1].startswith("data: "))
+                    frame1 = json.loads(first_lines[1].removeprefix("data: "))
+                    self.assertEqual(frame1["seq"], 1)
+                    self.assertIsInstance(frame1["ts_ms"], int)
+                    eth1 = next(m for m in frame1["markets"] if m["venue"] == "Lighter" and m["symbol"] == "ETH")
+                    self.assertEqual(eth1["bid"], 3000.0)
+                    depth1 = next(d for d in frame1["depth"] if d["venue"] == "Lighter" and d["symbol"] == "ETH")
+                    self.assertEqual(depth1["bids"][0]["price"], 3000.0)
+
+                    # Mutate SHM files and confirm an updated SSE frame reflects both books.
+                    now_ns2 = time.time_ns()
+                    _write_matrix_shm_file(
+                        matrix_path,
+                        [(1002, 2, 4, now_ns2 - 20_000_000, 3001.0, 2.5, 3001.5, 1.8)],
+                    )
+                    _write_depth_shm_file(
+                        depth_path,
+                        slots=[(1002, 2, 4, 2, 1002, now_ns2 - 20_000_000, [(3001.0, 2.5)], [(3001.5, 1.8)])],
+                    )
+                    frame2: dict[str, object] | None = None
+                    for _ in range(3):
+                        nxt_raw = _read_sse_frame(resp)
+                        if nxt_raw == ": keepalive":
+                            continue
+                        nxt_lines = nxt_raw.splitlines()
+                        self.assertEqual(nxt_lines[0], "event: book")
+                        candidate = json.loads(nxt_lines[1].removeprefix("data: "))
+                        eth_c = next(
+                            m for m in candidate["markets"]
+                            if m["venue"] == "Lighter" and m["symbol"] == "ETH"
+                        )
+                        depth_c = next(
+                            d for d in candidate["depth"]
+                            if d["venue"] == "Lighter" and d["symbol"] == "ETH"
+                        )
+                        if eth_c.get("bid") == 3001.0 and depth_c["bids"][0]["price"] == 3001.0:
+                            frame2 = candidate
+                            break
+                    self.assertIsNotNone(frame2)
+                    assert frame2 is not None
+                    self.assertGreater(int(frame2["seq"]), frame1["seq"])  # type: ignore[arg-type]
+
+                    # Wall-clock age_ms drift alone must not change the book fingerprint.
+                    fp_a = monitor._book_fingerprint(
+                        [{"venue": "Lighter", "symbol": "ETH", "state": "live", "bid": 3001.0, "age_ms": 10}],
+                        [{"venue": "Lighter", "symbol": "ETH", "state": "live", "bids": [], "asks": [], "age_ms": 10}],
+                    )
+                    fp_b = monitor._book_fingerprint(
+                        [{"venue": "Lighter", "symbol": "ETH", "state": "live", "bid": 3001.0, "age_ms": 250}],
+                        [{"venue": "Lighter", "symbol": "ETH", "state": "live", "bids": [], "asks": [], "age_ms": 250}],
+                    )
+                    fp_c = monitor._book_fingerprint(
+                        [{"venue": "Lighter", "symbol": "ETH", "state": "stale", "bid": 3001.0, "age_ms": 20000}],
+                        [{"venue": "Lighter", "symbol": "ETH", "state": "live", "bids": [], "asks": [], "age_ms": 250}],
+                    )
+                    self.assertEqual(fp_a, fp_b)
+                    self.assertNotEqual(fp_a, fp_c)
+
+                    resp.close()
+                    conn.close()
+                    # Wait for disconnect cleanup so hub stops its daemon thread cleanly.
+                    stop_deadline = time.monotonic() + 2.0
+                    while time.monotonic() < stop_deadline and srv.book_hub.client_count() > 0:
+                        time.sleep(0.02)
+                    self.assertEqual(srv.book_hub.client_count(), 0)
+                    self.assertFalse(srv.book_hub.is_running())
+                    sub_run.assert_not_called()
+                    sub_popen.assert_not_called()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                srv.store.db.close()
+                thread.join(timeout=2)
+
+    def test_sse_enforces_max_clients_and_supports_deflate_compression_and_keepalive(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            srv, port, thread = _start_test_server(
+                root,
+                book_stream_interval_s=0.04,
+                book_stream_keepalive_s=0.12,
+                max_sse_clients=2,
+            )
+            c1: http.client.HTTPConnection | None = None
+            c2: http.client.HTTPConnection | None = None
+            try:
+                sample_m = [{"venue": "Lighter", "symbol": "ETH", "state": "live", "bid": 2500.0, "ask": 2500.5}]
+                sample_d = [
+                    {
+                        "venue": "Lighter",
+                        "symbol": "ETH",
+                        "state": "live",
+                        "bids": [{"price": 2500.0, "size": 3.0}],
+                        "asks": [{"price": 2500.5, "size": 2.0}],
+                    }
+                ]
+                with (
+                    mock.patch.object(monitor, "read_markets_shm", return_value=sample_m),
+                    mock.patch.object(monitor, "read_depth_shm", return_value=sample_d),
+                ):
+                    # Client 1: plain SSE; also verify keepalive arrives when idle.
+                    c1 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    c1.request("GET", "/api/stream/book", headers={"Host": f"127.0.0.1:{port}"})
+                    r1 = c1.getresponse()
+                    self.assertEqual(r1.status, 200)
+                    initial_text = _read_sse_frame(r1)
+                    self.assertIn("event: book", initial_text)
+
+                    # Client 2: zlib streaming deflate compression (?compress=deflate).
+                    c2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    c2.request("GET", "/api/stream/book?compress=deflate", headers={"Host": f"127.0.0.1:{port}"})
+                    r2 = c2.getresponse()
+                    self.assertEqual(r2.status, 200)
+                    self.assertEqual(r2.getheader("Content-Encoding"), "deflate")
+                    decompressor = zlib.decompressobj()
+                    decoded = b""
+                    deadline = time.monotonic() + 2.0
+                    while b"\n\n" not in decoded:
+                        self.assertLess(time.monotonic(), deadline, f"timed out reading deflated frame: {decoded!r}")
+                        raw_chunk = r2.read1(4096)
+                        self.assertTrue(raw_chunk)
+                        decoded += decompressor.decompress(raw_chunk)
+                    frame_text = decoded.split(b"\n\n", 1)[0].decode("utf-8")
+                    lines = frame_text.splitlines()
+                    self.assertEqual(lines[0], "event: book")
+                    parsed = json.loads(lines[1].removeprefix("data: "))
+                    self.assertEqual(parsed["markets"][0]["bid"], 2500.0)
+                    self.assertEqual(parsed["depth"][0]["bids"][0]["size"], 3.0)
+
+                    # Client 3 exceeds max_sse_clients=2 -> 503 Service Unavailable.
+                    c3 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    c3.request("GET", "/api/stream/book", headers={"Host": f"127.0.0.1:{port}"})
+                    r3 = c3.getresponse()
+                    r3_body = json.loads(r3.read().decode("utf-8"))
+                    c3.close()
+                    self.assertEqual(r3.status, 503)
+                    self.assertEqual(r3.getheader("Retry-After"), "1")
+                    self.assertIn("error", r3_body)
+
+                    # Unsupported compress parameter -> 400.
+                    c_bad = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    c_bad.request("GET", "/api/stream/book?compress=gzip", headers={"Host": f"127.0.0.1:{port}"})
+                    r_bad = c_bad.getresponse()
+                    r_bad.read()
+                    c_bad.close()
+                    self.assertEqual(r_bad.status, 400)
+
+                    # Keepalive arrives on idle plain stream without duplicating book frames.
+                    keepalive = _read_sse_frame(r1)
+                    self.assertEqual(keepalive, ": keepalive")
+                    r1.close()
+                    r2.close()
+            finally:
+                if c1 is not None:
+                    c1.close()
+                if c2 is not None:
+                    c2.close()
+                srv.shutdown()
+                srv.server_close()
+                srv.store.db.close()
+                thread.join(timeout=2)
+
+
+class ResearchCoverageEndpointTest(unittest.TestCase):
+    def _sample_row(self, window: str = "w35") -> dict[str, object]:
+        return {
+            "window": window,
+            "venue": "lighter",
+            "stream": "bbo_quotes",
+            "coverage_pct": 99.4,
+            "gap_count": 1,
+            "max_gap_ms": 1200,
+            "row_count": 123456,
+            "status": "healthy",
+        }
+
+    def test_coverage_endpoint_serves_valid_dev_rows_and_rejects_holdout_or_w41(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            srv, port, thread = _start_test_server(root)
+            try:
+                # 1. Unconfigured env -> unavailable default.
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("ALEPH_DEV_COVERAGE_PATH", None)
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("GET", "/api/research/coverage", headers={"Host": f"127.0.0.1:{port}"})
+                    resp = conn.getresponse()
+                    body = json.loads(resp.read().decode("utf-8"))
+                    conn.close()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(
+                    body,
+                    {
+                        "scope": "selection_dev_only",
+                        "sealed_holdout_excluded": True,
+                        "available": False,
+                        "rows": [],
+                    },
+                )
+
+                # 2. Valid selection_dev_only coverage JSON.
+                valid_path = root / "dev_coverage.json"
+                valid_path.write_text(
+                    json.dumps(
+                        {
+                            "scope": "selection_dev_only",
+                            "sealed_holdout_excluded": True,
+                            "generated_at": "2026-12-12T00:00:00Z",
+                            "rows": [self._sample_row("w35"), self._sample_row("w40")],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with mock.patch.dict(os.environ, {"ALEPH_DEV_COVERAGE_PATH": str(valid_path)}):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("GET", "/api/research/coverage", headers={"Host": f"127.0.0.1:{port}"})
+                    resp = conn.getresponse()
+                    body = json.loads(resp.read().decode("utf-8"))
+                    conn.close()
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(body["available"])
+                self.assertEqual(body["scope"], "selection_dev_only")
+                self.assertIs(body["sealed_holdout_excluded"], True)
+                self.assertEqual(body["generated_at"], "2026-12-12T00:00:00Z")
+                self.assertEqual([r["window"] for r in body["rows"]], ["w35", "w40"])
+
+                # 3. Any w41..w46 or holdout_vault payload fails closed to available=False.
+                for bad_name, bad_payload in (
+                    (
+                        "contains_w41.json",
+                        {
+                            "scope": "selection_dev_only",
+                            "sealed_holdout_excluded": True,
+                            "rows": [self._sample_row("w35"), self._sample_row("w41")],
+                        },
+                    ),
+                    (
+                        "contains_holdout_vault.json",
+                        {
+                            "scope": "selection_dev_only",
+                            "sealed_holdout_excluded": True,
+                            "rows": [self._sample_row("holdout_vault")],
+                        },
+                    ),
+                    (
+                        "wrong_scope.json",
+                        {
+                            "scope": "all_windows",
+                            "sealed_holdout_excluded": True,
+                            "rows": [self._sample_row("w35")],
+                        },
+                    ),
+                    (
+                        "holdout_not_excluded.json",
+                        {
+                            "scope": "selection_dev_only",
+                            "sealed_holdout_excluded": False,
+                            "rows": [self._sample_row("w35")],
+                        },
+                    ),
+                ):
+                    bad_path = root / bad_name
+                    bad_path.write_text(json.dumps(bad_payload), encoding="utf-8")
+                    with self.subTest(bad_name):
+                        res = monitor.research_coverage(bad_path)
+                        self.assertFalse(res["available"])
+                        self.assertEqual(res["rows"], [])
+                        self.assertIs(res["sealed_holdout_excluded"], True)
+
+                # 4. Forbidden filename (holdout_vault / w42) and symlinks fail closed.
+                vault_file = root / "holdout_vault_summary.json"
+                vault_file.write_text(valid_path.read_text(encoding="utf-8"), encoding="utf-8")
+                self.assertFalse(monitor.research_coverage(vault_file)["available"])
+
+                link_path = root / "symlink_cov.json"
+                link_path.symlink_to(valid_path)
+                self.assertFalse(monitor.research_coverage(link_path)["available"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                srv.store.db.close()
+                thread.join(timeout=2)
 
 
 if __name__ == "__main__":

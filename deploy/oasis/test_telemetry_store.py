@@ -734,8 +734,25 @@ class DashboardContractTest(unittest.TestCase):
         if os.environ.get("ALEPH_WRITE_FIXTURES"):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(produced, indent=1, sort_keys=True) + "\n")
+        expected = json.loads(path.read_text())
+        comparable = produced
+        if name.startswith("summary_") and isinstance(produced, dict) and isinstance(expected, dict):
+            comparable = json.loads(json.dumps(produced))
+            if isinstance(comparable.get("session"), dict) and isinstance(expected.get("session"), dict):
+                self.assertIn("equity_attribution", comparable["session"])
+                attr = comparable["session"]["equity_attribution"]
+                self.assertIsInstance(attr, dict)
+                self.assertIn(attr["drift_flag"], ("ok", "transfer_or_funding_drift", "incomplete"))
+                if "equity_attribution" not in expected["session"]:
+                    comparable["session"].pop("equity_attribution", None)
+            if isinstance(comparable.get("snapshot"), dict) and isinstance(expected.get("snapshot"), dict):
+                for col in ("funding_usd", "transfer_usd"):
+                    self.assertIn(col, comparable["snapshot"])
+                    if col not in expected["snapshot"]:
+                        self.assertIsNone(comparable["snapshot"][col])
+                        comparable["snapshot"].pop(col, None)
         with self.subTest(name):
-            self.assertEqual(produced, json.loads(path.read_text()))
+            self.assertEqual(comparable, expected)
 
     def test_dashboard_fixtures_match_the_store(self):
         for name, (source, now_ms) in self.CASES.items():
@@ -1293,6 +1310,7 @@ class ExpandOnlyMigrationAndDeployTest(unittest.TestCase):
             telemetry_store.MARK_MIGRATIONS,
             telemetry_store.DAILY_LOSS_MIGRATIONS,
             telemetry_store.GUARD_MIGRATIONS,
+            telemetry_store.ATTRIBUTION_MIGRATIONS,
             telemetry_store.HEDGE_FILL_MIGRATIONS,
             telemetry_store.FILL_MIGRATIONS,
         )
@@ -1542,6 +1560,224 @@ class ExpandOnlyMigrationAndDeployTest(unittest.TestCase):
                 self.assertEqual(store.truncated_files, 2)
             finally:
                 store.db.close()
+
+
+class EquityAttributionTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.file = self.dir / "s_attr.jsonl"
+        self.store = TelemetryStore(":memory:", self.dir)
+
+    def tearDown(self):
+        self.store.db.close()
+        self.tmp.cleanup()
+
+    def write(self, *records):
+        with self.file.open("a", encoding="utf-8") as handle:
+            for record in records:
+                handle.write(json.dumps(record) + "\n")
+
+    def test_balanced_session_reports_ok_and_null_absent_flows(self):
+        self.write(
+            {"type": "session", "ts_ms": 1_000, "network": "Mainnet", "exchange": "lighter",
+             "symbol": "ETH", "market_id": 0, "account": 7},
+            fill(1_100, "buy", 2000.0, 1.0, 0.25, 1, fee_source="rate_derived"),
+            fill(1_200, "sell", 2015.0, 1.0, 0.25, 2, coid=2, fee_source="rate_derived"),
+            {"type": "snapshot", "ts_ms": 1_300, "equity": 1014.5, "session_start_equity": 1000.0,
+             "mid": 2015.0},
+        )
+        self.store.ingest()
+        summary = self.store.summary(now_ms=2_000)
+        snap = summary["snapshot"]
+        assert snap is not None
+        self.assertIsNone(snap["funding_usd"])
+        self.assertIsNone(snap["transfer_usd"])
+
+        attr = summary["session"]["equity_attribution"]
+        self.assertEqual(attr, {
+            "equity_change_usd": 14.5,
+            "realized_pnl_usd": 15.0,
+            "unrealized_pnl_usd": 0.0,
+            "fees_usd": -0.5,
+            "funding_usd": None,
+            "transfers_usd": None,
+            "explained_pnl_usd": 14.5,
+            "unexplained_drift_usd": 0.0,
+            "drift_flag": "ok",
+        })
+
+    def test_unexplained_deposit_or_funding_drift_flags_warning(self):
+        self.write(
+            {"type": "session", "ts_ms": 1_000, "network": "Mainnet", "exchange": "lighter",
+             "symbol": "ETH", "market_id": 0, "account": 7},
+            fill(1_100, "buy", 2000.0, 1.0, 0.5, 1, fee_source="rate_derived"),
+            fill(1_200, "sell", 2010.0, 1.0, 0.5, 2, coid=2, fee_source="rate_derived"),
+            # Trading PnL is +9.0, but equity jumped by +259.0 (unrecorded +250 deposit).
+            {"type": "snapshot", "ts_ms": 1_300, "equity": 1259.0, "session_start_equity": 1000.0,
+             "mid": 2010.0},
+        )
+        self.store.ingest()
+        attr = self.store.summary(now_ms=2_000)["session"]["equity_attribution"]
+        self.assertEqual(attr["equity_change_usd"], 259.0)
+        self.assertEqual(attr["explained_pnl_usd"], 9.0)
+        self.assertIsNone(attr["funding_usd"])
+        self.assertIsNone(attr["transfers_usd"])
+        self.assertEqual(attr["unexplained_drift_usd"], 250.0)
+        self.assertEqual(attr["drift_flag"], "transfer_or_funding_drift")
+
+        # Exact threshold boundary: max(1.0, 0.02 * abs(equity_change_usd)).
+        at_floor = telemetry_store.compute_equity_attribution(
+            {"equity_change": 10.0, "realized": 9.0, "unrealized": 0.0, "fees": 0.0, "total_pnl": 9.0},
+            None,
+        )
+        assert at_floor is not None
+        self.assertEqual(at_floor["unexplained_drift_usd"], 1.0)
+        self.assertEqual(at_floor["drift_flag"], "ok")
+
+        above_floor = telemetry_store.compute_equity_attribution(
+            {"equity_change": 10.0, "realized": 8.99, "unrealized": 0.0, "fees": 0.0, "total_pnl": 8.99},
+            None,
+        )
+        assert above_floor is not None
+        self.assertEqual(above_floor["unexplained_drift_usd"], 1.01)
+        self.assertEqual(above_floor["drift_flag"], "transfer_or_funding_drift")
+
+        at_pct = telemetry_store.compute_equity_attribution(
+            {"equity_change": 200.0, "realized": 196.0, "unrealized": 0.0, "fees": 0.0, "total_pnl": 196.0},
+            None,
+        )
+        assert at_pct is not None
+        self.assertEqual(at_pct["unexplained_drift_usd"], 4.0)
+        self.assertEqual(at_pct["drift_flag"], "ok")
+
+        above_pct = telemetry_store.compute_equity_attribution(
+            {"equity_change": 200.0, "realized": 195.99, "unrealized": 0.0, "fees": 0.0, "total_pnl": 195.99},
+            None,
+        )
+        assert above_pct is not None
+        self.assertEqual(above_pct["unexplained_drift_usd"], 4.01)
+        self.assertEqual(above_pct["drift_flag"], "transfer_or_funding_drift")
+
+    def test_explicit_funding_and_transfer_explain_equity_jump(self):
+        self.write(
+            {"type": "session", "ts_ms": 1_000, "network": "Mainnet", "exchange": "lighter",
+             "symbol": "ETH", "market_id": 0, "account": 7},
+            fill(1_100, "buy", 2000.0, 1.0, 0.25, 1, fee_source="rate_derived"),
+            fill(1_200, "sell", 2010.0, 1.0, 0.25, 2, coid=2, fee_source="rate_derived"),
+            # Trading PnL = +9.5, funding = -1.5, transfer = +500.0 -> equity delta = +508.0.
+            {"type": "snapshot", "ts_ms": 1_300, "equity": 1508.0, "session_start_equity": 1000.0,
+             "mid": 2010.0, "funding_usd": -1.5, "transfer_usd": 500.0},
+        )
+        self.store.ingest()
+        summary = self.store.summary(now_ms=2_000)
+        snap = summary["snapshot"]
+        assert snap is not None
+        self.assertEqual(snap["funding_usd"], -1.5)
+        self.assertEqual(snap["transfer_usd"], 500.0)
+
+        attr = summary["session"]["equity_attribution"]
+        self.assertEqual(attr, {
+            "equity_change_usd": 508.0,
+            "realized_pnl_usd": 10.0,
+            "unrealized_pnl_usd": 0.0,
+            "fees_usd": -0.5,
+            "funding_usd": -1.5,
+            "transfers_usd": 500.0,
+            "explained_pnl_usd": 9.5,
+            "unexplained_drift_usd": 0.0,
+            "drift_flag": "ok",
+        })
+
+    def test_hedged_session_uses_combined_pnl_and_both_legs(self):
+        self.write(
+            {"type": "session", "ts_ms": 1_000, "network": "Mainnet", "exchange": "lighter",
+             "symbol": "ETH", "market_id": 0, "account": 7, "hedge_account": "0xaa"},
+            fill(1_100, "buy", 2000.0, 1.0, 0.2, 1, fee_source="rate_derived"),
+            {"type": "hedge_fill", "ts_ms": 1_150, "venue": "hyperliquid", "client_order_id": "h1",
+             "side": "sell", "price": 2002.0, "price_source": "fill", "size": 1.0, "fee": 0.3,
+             "fee_source": "configured_rate", "position_after": -1.0},
+            # Mid=2010: lighter uPnL=+10.0, hedge uPnL=-8.0, total fees=0.5 -> combined=+1.5.
+            {"type": "snapshot", "ts_ms": 1_300, "equity": 1001.5, "session_start_equity": 1000.0,
+             "mid": 2010.0},
+        )
+        self.store.ingest()
+        attr = self.store.summary(now_ms=2_000)["session"]["equity_attribution"]
+        self.assertEqual(attr["equity_change_usd"], 1.5)
+        self.assertEqual(attr["realized_pnl_usd"], 0.0)
+        self.assertAlmostEqual(attr["unrealized_pnl_usd"], 2.0)
+        self.assertAlmostEqual(attr["fees_usd"], -0.5)
+        self.assertAlmostEqual(attr["explained_pnl_usd"], 1.5)
+        self.assertEqual(attr["unexplained_drift_usd"], 0.0)
+        self.assertEqual(attr["drift_flag"], "ok")
+
+    def test_incomplete_valuation_marks_incomplete_and_none_drift(self):
+        self.write(
+            {"type": "session", "ts_ms": 1_000, "network": "Mainnet", "exchange": "lighter",
+             "symbol": "ETH", "market_id": 0, "account": 7},
+            fill(1_100, "buy", 2000.0, 1.0, 0.25, 1, fee_source="rate_derived"),
+            # Open position with missing mid (0.0) leaves unrealized/total PnL as None.
+            {"type": "snapshot", "ts_ms": 1_300, "equity": 1020.0, "session_start_equity": 1000.0,
+             "mid": 0.0, "funding_usd": 1.0},
+        )
+        self.store.ingest()
+        attr = self.store.summary(now_ms=2_000)["session"]["equity_attribution"]
+        self.assertEqual(attr["equity_change_usd"], 20.0)
+        self.assertIsNone(attr["unrealized_pnl_usd"])
+        self.assertIsNone(attr["explained_pnl_usd"])
+        self.assertIsNone(attr["unexplained_drift_usd"])
+        self.assertEqual(attr["funding_usd"], 1.0)
+        self.assertEqual(attr["drift_flag"], "incomplete")
+
+    def test_missing_or_non_finite_equity_change_returns_none_and_rejects_bad_flows(self):
+        self.assertIsNone(telemetry_store.compute_equity_attribution({"equity_change": None}, None))
+        self.assertIsNone(telemetry_store.compute_equity_attribution({"equity_change": float("nan")}, None))
+        self.assertIsNone(telemetry_store.compute_equity_attribution({"equity_change": float("inf")}, None))
+        self.assertIsNone(telemetry_store.compute_equity_attribution({"equity_change": True}, None))
+
+        # Booleans and non-finite strings in snapshot funding/transfer must stay NULL on ingest.
+        self.write(
+            {"type": "session", "ts_ms": 1_000, "exchange": "lighter", "symbol": "ETH"},
+            {"type": "snapshot", "ts_ms": 1_100, "equity": 1000.0, "session_start_equity": 1000.0,
+             "funding_usd": True, "transfer_usd": "NaN"},
+        )
+        self.store.ingest()
+        snap = self.store.latest_snapshot("s_attr")
+        assert snap is not None
+        self.assertIsNone(snap["funding_usd"])
+        self.assertIsNone(snap["transfer_usd"])
+
+    def test_expand_only_migration_adds_funding_and_transfer_columns_to_legacy_db(self):
+        db_path = self.dir / "legacy_pre_attr.sqlite3"
+        raw = sqlite3.connect(db_path)
+        raw.executescript(telemetry_store.SCHEMA)
+        raw.execute(
+            "INSERT INTO sessions (session_id, exchange, symbol, started_ms, last_ms)"
+            " VALUES ('old_s', 'lighter', 'ETH', 1000, 1200)"
+        )
+        raw.execute(
+            "INSERT INTO snapshots (session_id, ts_ms, equity, session_start_equity, mid)"
+            " VALUES ('old_s', 1200, 1005.0, 1000.0, 2000.0)"
+        )
+        raw.commit()
+        raw.close()
+
+        upgraded = TelemetryStore(str(db_path), self.dir)
+        try:
+            cols = {r["name"] for r in upgraded.db.execute("PRAGMA table_info(snapshots)")}
+            self.assertIn("funding_usd", cols)
+            self.assertIn("transfer_usd", cols)
+            old_snap = upgraded.latest_snapshot("old_s")
+            assert old_snap is not None
+            self.assertIsNone(old_snap["funding_usd"])
+            self.assertIsNone(old_snap["transfer_usd"])
+            summary = upgraded.summary(now_ms=2_000, session_id="old_s")
+            attr = summary["session"]["equity_attribution"]
+            self.assertEqual(attr["equity_change_usd"], 5.0)
+            self.assertEqual(attr["unexplained_drift_usd"], 5.0)
+            self.assertEqual(attr["drift_flag"], "transfer_or_funding_drift")
+        finally:
+            upgraded.db.close()
 
 
 if __name__ == "__main__":
