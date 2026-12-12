@@ -1,0 +1,156 @@
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { afterEach, describe, expect, it } from 'vitest'
+import type { DepthBook, Market, Order } from '../types'
+import { OrderBookLadder } from './OrderBookLadder'
+
+afterEach(cleanup)
+
+const LIGHTER_ETH_DEPTH: DepthBook = {
+  venue: 'Lighter',
+  symbol: 'ETH',
+  state: 'live',
+  age_ms: 200,
+  mid: 3000.25,
+  spread_bps: 1.6665,
+  bids: [
+    { price: 3000.0, size: 1.5 },
+    { price: 2999.5, size: 2.0 },
+    { price: 2999.0, size: 3.0 },
+    { price: 2998.5, size: 4.0 },
+    { price: 2998.0, size: 5.0 },
+  ],
+  asks: [
+    { price: 3000.5, size: 1.2 },
+    { price: 3001.0, size: 2.5 },
+    { price: 3001.5, size: 3.5 },
+    { price: 3002.0, size: 4.5 },
+    { price: 3002.5, size: 5.5 },
+  ],
+}
+
+const HL_ETH_DEPTH: DepthBook = {
+  venue: 'Hyperliquid',
+  symbol: 'ETH',
+  state: 'stale',
+  age_ms: 19_500,
+  mid: 3000.4,
+  spread_bps: 2.0,
+  bids: [{ price: 3000.0, size: 2.0 }],
+  asks: [{ price: 3000.8, size: 2.0 }],
+}
+
+const BINANCE_ETH_DEPTH: DepthBook = {
+  venue: 'Binance',
+  symbol: 'ETH',
+  state: 'bbo_only',
+  bids: [],
+  asks: [],
+}
+
+const MARKETS: Market[] = [
+  { venue: 'Binance', symbol: 'ETH', state: 'live', bid: 3000.1, ask: 3000.3, spread_bps: 0.67, age_ms: 100 },
+]
+
+const SAMPLE_ORDERS: Order[] = [
+  {
+    session_id: 's1',
+    client_order_id: 101,
+    order_index: 1,
+    side: 'buy',
+    price: 3000.0,
+    size: 0.5,
+    status: 'open',
+    filled: 0,
+    fill_notional: 0,
+    fee: 0,
+    created_ms: 1000,
+    updated_ms: 1000,
+  },
+  {
+    session_id: 's1',
+    client_order_id: 102,
+    order_index: 2,
+    side: 'sell',
+    price: 3001.0,
+    size: 0.8,
+    status: 'partial',
+    filled: 0.3,
+    fill_notional: 900.3,
+    fee: 0,
+    created_ms: 1000,
+    updated_ms: 1500,
+  },
+  {
+    session_id: 's1',
+    client_order_id: 103,
+    order_index: 3,
+    side: 'buy',
+    price: 2999.5,
+    size: 1.0,
+    status: 'canceled',
+    filled: 0,
+    fill_notional: 0,
+    fee: 0,
+    created_ms: 1000,
+    updated_ms: 1600,
+  },
+]
+
+describe('OrderBookLadder', () => {
+  it('renders top-5 bids/asks and overlays matching open/partial resting orders only', () => {
+    render(
+      <OrderBookLadder
+        depth={[LIGHTER_ETH_DEPTH, HL_ETH_DEPTH, BINANCE_ETH_DEPTH]}
+        markets={MARKETS}
+        orders={SAMPLE_ORDERS}
+        sessionVenue="Lighter"
+        sessionSymbol="ETH"
+      />,
+    )
+
+    expect(screen.getByTestId('depth-ladder-grid')).toBeTruthy()
+    for (let i = 1; i <= 5; i += 1) {
+      expect(screen.getByTestId(`bid-level-${i}`)).toBeTruthy()
+      expect(screen.getByTestId(`ask-level-${i}`)).toBeTruthy()
+    }
+    expect(screen.getByTestId('own-order-overlay-count').textContent).toContain('2')
+    expect(screen.getByTestId('own-order-bid-1').textContent).toContain('0.5')
+    expect(screen.getByTestId('own-order-ask-2').textContent).toContain('0.5')
+    expect(screen.queryByTestId('own-order-bid-2')).toBeNull()
+  })
+
+  it('does not overlay Lighter orders when switched to another venue and shows Binance BBO-only notice', () => {
+    render(
+      <OrderBookLadder
+        depth={[LIGHTER_ETH_DEPTH, HL_ETH_DEPTH, BINANCE_ETH_DEPTH]}
+        markets={MARKETS}
+        orders={SAMPLE_ORDERS}
+        sessionVenue="Lighter"
+        sessionSymbol="ETH"
+      />,
+    )
+
+    const selector = screen.getByLabelText('选择五档深度市场') as HTMLSelectElement
+    fireEvent.change(selector, { target: { value: 'Hyperliquid:ETH' } })
+    expect(screen.queryByTestId('own-order-overlay-count')).toBeNull()
+    expect(screen.getByText(/过期/)).toBeTruthy()
+
+    fireEvent.change(selector, { target: { value: 'Binance:ETH' } })
+    const bboBox = screen.getByTestId('depth-bbo-only')
+    expect(bboBox.textContent).toContain('BBO only (no depth feed)')
+    expect(bboBox.textContent).toContain('3,000.10')
+    expect(bboBox.textContent).toContain('3,000.30')
+  })
+
+  it('degrades gracefully when depth SHM is missing or unavailable', () => {
+    const { rerender } = render(<OrderBookLadder depth={undefined} />)
+    expect(screen.getByText('暂无 SHM 深度数据')).toBeTruthy()
+
+    rerender(
+      <OrderBookLadder
+        depth={[{ venue: 'Lighter', symbol: 'ETH', state: 'unavailable', bids: [], asks: [] }]}
+      />,
+    )
+    expect(screen.getByText(/五档深度 SHM 不可用/)).toBeTruthy()
+  })
+})

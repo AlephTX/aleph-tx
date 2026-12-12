@@ -1,0 +1,123 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import App from './App'
+import { buildUrlWithState, parseUrlState } from './urlState'
+import type { Session, StatusResp } from './types'
+
+const mockStatus: StatusResp = {
+  host: 'test-oasis',
+  checked_at: '2026-12-12T00:00:00Z',
+  release: { id: 'test-rel' },
+  services: {
+    'aleph-tx-feeder': { ActiveState: 'active', SubState: 'running' },
+    'aleph-tx-monitor': { ActiveState: 'active', SubState: 'running' },
+  },
+  markets: [],
+  depth: [],
+  accounts: {},
+  control_enabled: false,
+}
+
+const mockSession: Session = {
+  session_id: 'sess-42',
+  network: 'mainnet',
+  exchange: 'Lighter',
+  symbol: 'ETH',
+  market_id: 0,
+  account: 100,
+  hedge_account: null,
+  started_ms: 1_796_525_000_000,
+  last_ms: 1_796_525_010_000,
+  stopped_ms: null,
+  position: 0,
+  avg_cost: null,
+  realized: 0,
+  fees: 0,
+  volume: 0,
+  fills: 0,
+  buy_volume: 0,
+  sell_volume: 0,
+  stream_lost: 0,
+  rejected: 0,
+  unrealized: 0,
+  net_pnl: 0,
+  total_pnl: 0,
+  equity_change: 0,
+  open_orders: 0,
+  hedge_position: null,
+  hedge_avg_cost: null,
+  hedge_realized: null,
+  hedge_fees: null,
+  hedge_volume: null,
+  hedge_fills: null,
+  hedge_unrealized: null,
+  hedge_net_pnl: null,
+  hedge_total_pnl: null,
+  combined_pnl: null,
+}
+
+vi.mock('./queries', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./queries')>()
+  return {
+    ...actual,
+    useStatus: () => ({ data: mockStatus, error: null, dataUpdatedAt: Date.now() }),
+    useSessions: () => ({ data: { sessions: [mockSession] }, error: null }),
+    useSummary: () => ({ data: { session: mockSession, snapshot: null, windows: { today: {}, '24h': {}, '7d': {}, all: {} } }, error: null }),
+    useFills: () => ({ data: { fills: [] }, error: null }),
+    useHedgeFills: () => ({ data: { fills: [] }, error: null }),
+    useOrders: () => ({ data: { orders: [] }, error: null }),
+    useOpenOrders: () => ({ data: { orders: [] }, error: null }),
+    usePnl: () => ({ data: { bucket: '5m', pnl: [], equity: [] }, error: null }),
+    useLogs: () => ({ data: { logs: [] }, error: null }),
+  }
+})
+
+vi.mock('./components/PnlChart', () => ({
+  PnlChart: () => <div data-testid="pnl-chart-stub" />,
+}))
+
+afterEach(() => {
+  cleanup()
+  window.history.replaceState(null, '', '/')
+})
+
+describe('URL query-param state sync (?tab=&session=)', () => {
+  it('parses valid/invalid tab and session params and builds canonical URLs', () => {
+    expect(parseUrlState('')).toEqual({ tab: 'overview', session: undefined })
+    expect(parseUrlState('?tab=infra&session=sess-42')).toEqual({ tab: 'infra', session: 'sess-42' })
+    expect(parseUrlState('?tab=unknown&session=%20')).toEqual({ tab: 'overview', session: undefined })
+
+    expect(
+      buildUrlWithState({ pathname: '/', search: '?foo=bar', hash: '#top' }, { tab: 'execution', session: 's1' }),
+    ).toBe('/?foo=bar&tab=execution&session=s1#top')
+    expect(
+      buildUrlWithState({ pathname: '/', search: '?tab=infra&session=s1', hash: '' }, { tab: 'overview', session: undefined }),
+    ).toBe('/')
+  })
+
+  it('initializes from ?tab=&session= and synchronizes updates via history.replaceState', () => {
+    window.history.replaceState(null, '', '/?tab=infra&session=sess-42')
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={client}>
+        <App />
+      </QueryClientProvider>,
+    )
+
+    expect(screen.getByRole('tab', { name: '行情矩阵与系统日志' }).getAttribute('aria-selected')).toBe('true')
+    const selector = screen.getByLabelText('会话切换：') as HTMLSelectElement
+    expect(selector.value).toBe('sess-42')
+
+    fireEvent.click(screen.getByRole('tab', { name: '委托与双腿成交' }))
+    expect(new URLSearchParams(window.location.search).get('tab')).toBe('execution')
+    expect(new URLSearchParams(window.location.search).get('session')).toBe('sess-42')
+
+    fireEvent.change(selector, { target: { value: '' } })
+    expect(new URLSearchParams(window.location.search).get('tab')).toBe('execution')
+    expect(new URLSearchParams(window.location.search).get('session')).toBeNull()
+
+    fireEvent.click(screen.getByRole('tab', { name: '总览与风控护栏' }))
+    expect(window.location.search).toBe('')
+  })
+})

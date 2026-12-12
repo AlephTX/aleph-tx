@@ -11,6 +11,8 @@ import {
 } from './components/Kpis'
 import { Logs } from './components/Logs'
 import { BasisFills } from './components/BasisFills'
+import { HostHealth } from './components/HostHealth'
+import { OrderBookLadder } from './components/OrderBookLadder'
 import { PnlChart } from './components/PnlChart'
 import { ResearchPanel } from './components/ResearchPanel'
 import { StatusBar } from './components/StatusBar'
@@ -27,31 +29,63 @@ import { dateTime, signedUsd } from './format'
 import {
   useFills,
   useHedgeFills,
+  useOpenOrders,
   useSessions,
   useStatus,
   useSummary,
 } from './queries'
+import {
+  WORKSPACE_TABS as TABS,
+  buildUrlWithState,
+  parseUrlState,
+  type WorkspaceTab,
+} from './urlState'
 
-type WorkspaceTab = 'overview' | 'execution' | 'sessions' | 'infra' | 'research'
-
-const TABS: readonly { id: WorkspaceTab; label: string }[] = [
-  { id: 'overview', label: '总览与风控护栏' },
-  { id: 'execution', label: '委托与双腿成交' },
-  { id: 'sessions', label: '会话矩阵与单位成本' },
-  { id: 'infra', label: '行情矩阵与系统日志' },
-  { id: 'research', label: '研究成绩单与 Breaker' },
-]
+function readWindowUrlState(): { tab: WorkspaceTab; session: string | undefined } {
+  if (typeof window === 'undefined') return { tab: 'overview', session: undefined }
+  return parseUrlState(window.location.search)
+}
 
 export default function App() {
   const now = useTicker()
-  const [selectedSessionId, setSelectedSessionId] = useState<string | undefined>(undefined)
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('overview')
+  const [selectedSessionId, setSelectedSessionId] = useState<string | undefined>(
+    () => readWindowUrlState().session,
+  )
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(() => readWindowUrlState().tab)
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.history?.replaceState !== 'function') return
+    const next = buildUrlWithState(window.location, {
+      tab: activeTab,
+      session: selectedSessionId,
+    })
+    const current = `${window.location.pathname}${window.location.search}${window.location.hash}`
+    if (next !== current) {
+      try {
+        window.history.replaceState(null, '', next)
+      } catch {
+        // Ignore SecurityError in sandboxed or opaque origins.
+      }
+    }
+  }, [activeTab, selectedSessionId])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onPopState = () => {
+      const next = parseUrlState(window.location.search)
+      setActiveTab(next.tab)
+      setSelectedSessionId(next.session)
+    }
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [])
 
   const status = useStatus()
   const sessions = useSessions(100)
   const summary = useSummary(selectedSessionId)
   const session = summary.data?.session ?? null
   const effectiveSessionId = selectedSessionId ?? session?.session_id
+  const openOrders = useOpenOrders(effectiveSessionId)
   const accountSnapshotsOnly = session?.valuation?.missing.some(
     (code) => code === 'lighter_hedge_fill_ledger' || code === 'lighter_hedge_fill_ledger_incomplete',
   ) === true
@@ -246,7 +280,18 @@ export default function App() {
               </Card>
             ) : (
               <div className="space-y-3 pt-1">
-                <OrdersPanel sessionId={effectiveSessionId} />
+                <div className="grid grid-cols-1 gap-3 xl:grid-cols-3">
+                  <div className="xl:col-span-2">
+                    <OrdersPanel sessionId={effectiveSessionId} />
+                  </div>
+                  <OrderBookLadder
+                    depth={status.data?.depth}
+                    markets={status.data?.markets}
+                    orders={openOrders.data?.orders}
+                    sessionVenue={session?.exchange}
+                    sessionSymbol={session?.symbol}
+                  />
+                </div>
                 <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
                   <RecentFills fills={fills.data?.fills} error={fills.error} />
                   <HedgeFills
@@ -282,10 +327,25 @@ export default function App() {
             hidden={activeTab !== 'infra'}
           >
             <div className="space-y-3 pt-1">
-              <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
-                <Markets markets={status.data?.markets} />
-                <Accounts accounts={status.data?.accounts} />
+              <HostHealth
+                clock={status.data?.clock}
+                cpuStat={status.data?.cpu_stat}
+                disk={status.data?.disk}
+                flywheel={status.data?.flywheel}
+              />
+              <div className="grid grid-cols-1 gap-3 xl:grid-cols-3">
+                <div className="xl:col-span-2">
+                  <Markets markets={status.data?.markets} />
+                </div>
+                <OrderBookLadder
+                  depth={status.data?.depth}
+                  markets={status.data?.markets}
+                  orders={openOrders.data?.orders}
+                  sessionVenue={session?.exchange}
+                  sessionSymbol={session?.symbol}
+                />
               </div>
+              <Accounts accounts={status.data?.accounts} />
               <Logs active={activeTab === 'infra'} defaultOpen />
             </div>
           </div>

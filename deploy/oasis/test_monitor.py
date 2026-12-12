@@ -4,9 +4,11 @@ import http.client
 import json
 import os
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -603,6 +605,8 @@ class LiveStopScopeTest(unittest.TestCase):
                     [unit.removesuffix(".service") for unit in monitor.LIVE_UNITS],
                 )
                 self.assertTrue(all(entry["label"] for entry in live_units))
+                self.assertIn("depth", payload)
+                self.assertIsInstance(payload["depth"], list)
             finally:
                 srv.shutdown()
                 srv.server_close()
@@ -622,6 +626,148 @@ class LiveStopScopeTest(unittest.TestCase):
         with mock.patch.object(monitor.subprocess, "run", return_value=denied):
             with self.assertRaises(PermissionError):
                 monitor.stop_live()
+
+
+def _write_depth_shm_file(
+    path: Path,
+    *,
+    magic: bytes = monitor.DEPTH_MAGIC_V12,
+    slots: list[tuple[int, int, int, int, int, int, list[tuple[float, float]], list[tuple[float, float]]]]
+    | None = None,
+) -> None:
+    """Create a synthetic binary depth SHM file matching `crates/aleph-abi/src/depth.rs`."""
+    total_size = monitor.DEPTH_HEADER_SIZE + monitor.NUM_SYMBOLS * monitor.NUM_EXCHANGES * monitor.DEPTH_SLOT.size
+    with path.open("wb") as fh:
+        fh.truncate(total_size)
+        fh.seek(monitor.DEPTH_MAGIC_OFFSET)
+        fh.write(magic)
+        for slot_sym, slot_ex, seq, hdr_ex, hdr_sym, ts_ns, bids, asks in slots or []:
+            padded_bids = list(bids[:5]) + [(0.0, 0.0)] * (5 - len(bids[:5]))
+            padded_asks = list(asks[:5]) + [(0.0, 0.0)] * (5 - len(asks[:5]))
+            flat = [v for pair in (*padded_bids, *padded_asks) for v in pair]
+            raw = monitor.DEPTH_SLOT.pack(seq, hdr_ex, hdr_sym, 0, ts_ns, *flat)
+            offset = monitor.DEPTH_HEADER_SIZE + (slot_sym * monitor.NUM_EXCHANGES + slot_ex) * monitor.DEPTH_SLOT.size
+            fh.seek(offset)
+            fh.write(raw)
+
+
+class ShmDepthReaderTest(unittest.TestCase):
+    def test_depth_abi_constants_match_rust_and_go_layout(self) -> None:
+        self.assertEqual(monitor.DEPTH_HEADER_SIZE, 16384)
+        self.assertEqual(monitor.DEPTH_SLOT.size, 256)
+        self.assertEqual(monitor.DEPTH_MAGIC_OFFSET, 16384 + 184)
+        self.assertEqual(monitor.DEPTH_MAGIC_V12, b"ALEPHTX_DEP_V12\x00")
+
+    def test_reads_valid_top5_and_ignores_zero_price_levels(self) -> None:
+        now_ns = 1_796_525_000_000_000_000
+        live_ts = now_ns - 250_000_000  # 250ms old
+        stale_ts = now_ns - 20_000_000_000  # 20s old
+        bids = [(3000.0, 1.5), (2999.5, 2.0), (2999.0, 3.0), (2998.5, 4.0), (2998.0, 5.0)]
+        asks = [(3000.5, 1.2), (3001.0, 2.5), (3001.5, 3.5)]  # 2 empty trailing levels
+        with tempfile.TemporaryDirectory() as td:
+            shm_path = Path(td) / "aleph-depth"
+            _write_depth_shm_file(
+                shm_path,
+                slots=[
+                    (1002, 2, 4, 2, 1002, live_ts, bids, asks),
+                    (1001, 1, 2, 1, 1001, stale_ts, [(90000.0, 0.5)], [(90010.0, 0.4)]),
+                ],
+            )
+            fd = os.open(shm_path, os.O_RDONLY)
+            try:
+                live = monitor.read_depth(fd, 2, 1002, now_ns)
+                self.assertIsNotNone(live)
+                assert live is not None
+                self.assertEqual(live["state"], "live")
+                self.assertEqual(live["age_ms"], 250)
+                self.assertAlmostEqual(live["mid"], 3000.25)
+                self.assertEqual(len(live["bids"]), 5)
+                self.assertEqual(len(live["asks"]), 3)
+                self.assertEqual(live["bids"][0], {"price": 3000.0, "size": 1.5})
+                self.assertEqual(live["asks"][-1], {"price": 3001.5, "size": 3.5})
+
+                stale = monitor.read_depth(fd, 1, 1001, now_ns)
+                self.assertIsNotNone(stale)
+                assert stale is not None
+                self.assertEqual(stale["state"], "stale")
+                self.assertEqual(stale["age_ms"], 20000)
+            finally:
+                os.close(fd)
+
+    def test_rejects_odd_seqlock_torn_read_identity_mismatch_and_bad_magic(self) -> None:
+        now_ns = 1_796_525_000_000_000_000
+        ts = now_ns - 100_000_000
+        with tempfile.TemporaryDirectory() as td:
+            shm_path = Path(td) / "aleph-depth"
+            _write_depth_shm_file(
+                shm_path,
+                slots=[
+                    (1002, 2, 5, 2, 1002, ts, [(3000.0, 1.0)], [(3001.0, 1.0)]),  # odd seqlock
+                    (1002, 1, 4, 2, 1002, ts, [(3000.0, 1.0)], [(3001.0, 1.0)]),  # wrong exchange_id in header
+                    (1001, 2, 4, 2, 1001, 0, [(90000.0, 1.0)], [(90001.0, 1.0)]),  # timestamp_ns == 0
+                    (1001, 1, 4, 1, 1001, ts, [(90000.0, 1.0)], [(90001.0, 1.0)]),  # valid for torn-read mock
+                ],
+            )
+            fd = os.open(shm_path, os.O_RDONLY)
+            try:
+                self.assertIsNone(monitor.read_depth(fd, 2, 1002, now_ns))
+                self.assertIsNone(monitor.read_depth(fd, 1, 1002, now_ns))
+                self.assertIsNone(monitor.read_depth(fd, 2, 1001, now_ns))
+
+                # Simulate a torn seqlock where after != before on every retry.
+                real_pread = os.pread
+                call_idx = [0]
+
+                def torn_pread(target_fd: int, size: int, offset: int) -> bytes:
+                    data = real_pread(target_fd, size, offset)
+                    if size == monitor.SEQUENCE.size:
+                        call_idx[0] += 1
+                        if call_idx[0] % 2 == 0:
+                            return struct.pack("<I", 6)
+                    return data
+
+                with mock.patch.object(monitor.os, "pread", side_effect=torn_pread):
+                    self.assertIsNone(monitor.read_depth(fd, 1, 1001, now_ns, verify_magic=False))
+            finally:
+                os.close(fd)
+
+            bad_magic_path = Path(td) / "aleph-depth-bad-magic"
+            _write_depth_shm_file(
+                bad_magic_path,
+                magic=b"ALEPHTX_DEP_V11\x00",
+                slots=[(1002, 2, 4, 2, 1002, ts, [(3000.0, 1.0)], [(3001.0, 1.0)])],
+            )
+            fd_bad = os.open(bad_magic_path, os.O_RDONLY)
+            try:
+                self.assertFalse(monitor.verify_depth_magic(fd_bad))
+                self.assertIsNone(monitor.read_depth(fd_bad, 2, 1002, now_ns))
+            finally:
+                os.close(fd_bad)
+
+    def test_depth_books_handles_missing_file_and_bbo_only_binance(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            missing = Path(td) / "does-not-exist"
+            with mock.patch.object(monitor, "DEPTH", str(missing)):
+                rows = monitor.depth_books(config_path=Path(td) / "no-feeder.toml")
+            by_key = {(r["venue"], r["symbol"]): r for r in rows}
+            self.assertEqual(by_key[("Binance", "ETH")]["state"], "bbo_only")
+            self.assertEqual(by_key[("Lighter", "ETH")]["state"], "unavailable")
+
+            shm_path = Path(td) / "aleph-depth"
+            now_ns = time.time_ns()
+            _write_depth_shm_file(
+                shm_path,
+                slots=[
+                    (1002, 2, 2, 2, 1002, now_ns - 50_000_000, [(3000.0, 2.0)], [(3000.5, 1.5)]),
+                ],
+            )
+            with mock.patch.object(monitor, "DEPTH", str(shm_path)):
+                rows_live = monitor.depth_books(config_path=Path(td) / "no-feeder.toml")
+            by_key_live = {(r["venue"], r["symbol"]): r for r in rows_live}
+            self.assertEqual(by_key_live[("Lighter", "ETH")]["state"], "live")
+            self.assertEqual(len(by_key_live[("Lighter", "ETH")]["bids"]), 1)
+            self.assertEqual(by_key_live[("Hyperliquid", "ETH")]["state"], "waiting")
+            self.assertEqual(by_key_live[("Binance", "ETH")]["state"], "bbo_only")
 
 
 if __name__ == "__main__":

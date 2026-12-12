@@ -1,6 +1,6 @@
 import { useMemo } from 'react'
-import type { Service, StatusResp } from '../types'
-import { ago, duration } from '../format'
+import type { ClockStatus, CpuStatStatus, Service, StatusResp } from '../types'
+import { ago, duration, num } from '../format'
 import { Badge, type BadgeTone } from './ui'
 import { StopButton } from './StopButton'
 import { useNow } from '../clock'
@@ -23,6 +23,48 @@ function serviceTone(s: Service): BadgeTone {
       return 'warn'
     default:
       return 'idle'
+  }
+}
+
+function clockBadge(clock: ClockStatus): { tone: BadgeTone; label: string; title: string } {
+  if (clock.state !== 'ok') {
+    return {
+      tone: 'warn',
+      label: '时钟不可用',
+      title: `chrony unavailable: ${clock.error ?? 'unknown'}`,
+    }
+  }
+  const offsetMs = clock.offset_s != null && Number.isFinite(clock.offset_s) ? clock.offset_s * 1000 : null
+  const boundMs =
+    clock.worst_case_utc_bound_ms != null && Number.isFinite(clock.worst_case_utc_bound_ms)
+      ? clock.worst_case_utc_bound_ms
+      : null
+  const offsetStr = offsetMs != null ? `${offsetMs >= 0 ? '+' : ''}${offsetMs.toFixed(2)}ms` : '—'
+  const boundStr = boundMs != null ? `${boundMs.toFixed(2)}ms` : '—'
+  const synced = clock.synchronized !== false
+  const tone: BadgeTone = !synced ? 'bad' : (boundMs ?? 0) >= 50 ? 'warn' : 'ok'
+  return {
+    tone,
+    label: synced ? `时钟 ${offsetStr}` : `时钟未同步 (${offsetStr})`,
+    title: `chrony offset=${offsetStr} worst_utc_bound=${boundStr} leap=${clock.leap_status ?? '—'}`,
+  }
+}
+
+function cpuBadge(cpu: CpuStatStatus): { tone: BadgeTone; label: string; title: string } {
+  if (cpu.state !== 'ok') {
+    return {
+      tone: 'idle',
+      label: 'CPU 不可用',
+      title: `cgroup cpu.stat unavailable: ${cpu.error ?? 'unknown'}`,
+    }
+  }
+  const throttled = cpu.nr_throttled ?? 0
+  const ms = cpu.throttled_ms ?? 0
+  const tone: BadgeTone = throttled > 0 ? 'warn' : 'ok'
+  return {
+    tone,
+    label: throttled > 0 ? `CPU 节流 ${num(throttled, 0)}次 (${num(ms, 1)}ms)` : 'CPU 节流 0',
+    title: `cgroup ${cpu.path ?? ''} nr_throttled=${throttled} throttled_ms=${ms.toFixed(2)}`,
   }
 }
 
@@ -87,6 +129,32 @@ export function StatusBar({
               : `会话运行 ${duration(now - sessionStarted)}`
             : '暂无会话'}
         </div>
+        {(status?.clock || status?.cpu_stat) && (
+          <div className="flex flex-wrap items-center gap-2" data-testid="statusbar-host-telemetry">
+            {status.clock &&
+              (() => {
+                const c = clockBadge(status.clock)
+                return (
+                  <span title={c.title}>
+                    <Badge tone={c.tone} dot={status.clock.state === 'ok' && status.clock.synchronized !== false}>
+                      <span className="num">{c.label}</span>
+                    </Badge>
+                  </span>
+                )
+              })()}
+            {status.cpu_stat &&
+              (() => {
+                const c = cpuBadge(status.cpu_stat)
+                return (
+                  <span title={c.title}>
+                    <Badge tone={c.tone}>
+                      <span className="num">{c.label}</span>
+                    </Badge>
+                  </span>
+                )
+              })()}
+          </div>
+        )}
         <div className="ml-auto flex items-center gap-4">
           <div className="hidden text-right text-[11px] leading-tight text-muted sm:block">
             <div className="num">release {status?.release?.id ?? '—'}</div>

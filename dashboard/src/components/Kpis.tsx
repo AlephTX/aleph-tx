@@ -403,12 +403,45 @@ export function Performance({ summary, sessionId }: { summary: SummaryResp | und
   )
 }
 
+function defenseRegimeBadge(regime: string | null | undefined): { tone: BadgeTone; label: string } {
+  if (!regime) return { tone: 'idle', label: '未上报' }
+  const normalized = regime.toLowerCase()
+  if (normalized === 'normal') return { tone: 'ok', label: 'normal (正常)' }
+  if (normalized === 'reduce_only') return { tone: 'warn', label: 'reduce_only (仅平仓)' }
+  if (normalized === 'halt') return { tone: 'bad', label: 'halt (停机保护)' }
+  return { tone: 'info', label: regime }
+}
+
+function quotaTone(quota: number | null | undefined): { tone: BadgeTone; textClass: string } {
+  if (quota == null || !Number.isFinite(quota)) return { tone: 'idle', textClass: '' }
+  if (quota <= 50) return { tone: 'bad', textClass: 'text-down' }
+  if (quota <= 250) return { tone: 'warn', textClass: 'text-warn' }
+  return { tone: 'ok', textClass: 'text-up' }
+}
+
 export function Risk({ summary }: { summary: SummaryResp | undefined }) {
   const snap = summary?.snapshot
   const s = summary?.session
   const warn = (cond: boolean) => (cond ? 'text-warn' : '')
+  const defense = defenseRegimeBadge(snap?.defense_regime)
+  const quota = snap?.volume_quota_remaining
+  const qStyle = quotaTone(quota)
   return (
-    <Card title="风险与执行">
+    <Card
+      title="风险与执行"
+      right={
+        <div className="flex flex-wrap items-center gap-1.5" data-testid="risk-defense-badges">
+          <Badge tone={defense.tone} dot={snap?.defense_regime === 'normal'}>
+            防御: {defense.label}
+          </Badge>
+          {quota != null && Number.isFinite(quota) && (
+            <Badge tone={qStyle.tone}>
+              <span className="num">额度 {num(quota, 0)}</span>
+            </Badge>
+          )}
+        </div>
+      }
+    >
       <div className="grid grid-cols-1 gap-x-6 px-4 py-2 sm:grid-cols-2">
         <WindowRow label="交易所持仓" value={size(snap?.exchange_position)} />
         <WindowRow
@@ -419,6 +452,15 @@ export function Risk({ summary }: { summary: SummaryResp | undefined }) {
         <WindowRow label="在途敞口" value={size(snap?.pending_exposure)} />
         <WindowRow label="最坏多头" value={size(snap?.worst_case_long)} />
         <WindowRow label="最坏空头" value={size(snap?.worst_case_short)} />
+        <WindowRow
+          label="防御状态机"
+          value={<Badge tone={defense.tone}>{defense.label}</Badge>}
+        />
+        <WindowRow
+          label="Lighter 剩余额度"
+          value={num(quota, 0)}
+          valueClass={qStyle.textClass}
+        />
         <WindowRow label="逆向选择分" value={num(snap?.adverse_selection, 3)} />
         <WindowRow
           label="保证金占用"

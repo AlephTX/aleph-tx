@@ -33,6 +33,7 @@ from telemetry_store import TelemetryStore
 
 ROOT = Path(__file__).resolve().parent
 MATRIX = "/run/aleph-tx-market/aleph-matrix"
+DEPTH = "/run/aleph-tx-market/aleph-depth"
 SERVICES = (
     "aleph-tx-feeder",
     "aleph-tx-monitor",
@@ -41,10 +42,16 @@ SERVICES = (
     "aleph-tx-arcus-core-mu",
     "aleph-tx-xyz-lighter",
 )
-# Layout in feeder/shm/matrix.go; symbol and exchange IDs in feeder/exchanges/common.go.
+# Layout in feeder/shm/matrix.go and feeder/shm/depth.go; IDs in feeder/exchanges/common.go.
 NUM_SYMBOLS = 2048
 NUM_EXCHANGES = 12
 BBO = struct.Struct("<IBBHQdddd16x")
+DEPTH_LEVELS = 5
+DEPTH_HEADER_SIZE = NUM_SYMBOLS * 8
+DEPTH_SLOT = struct.Struct("<IBxHB7xQ20d72x")
+DEPTH_MAGIC_V12 = b"ALEPHTX_DEP_V12\x00"
+DEPTH_MAGIC_OFFSET = DEPTH_HEADER_SIZE + 184
+BBO_ONLY_DEPTH_VENUES = frozenset({"Binance"})
 SEQUENCE = struct.Struct("<I")
 MARKETS = (("Lighter", "ETH", 2, 1002), ("Lighter", "BTC", 2, 1001),
            ("Hyperliquid", "ETH", 1, 1002), ("Hyperliquid", "BTC", 1, 1001),
@@ -150,6 +157,110 @@ def read_quote(fd, exchange, symbol, now_ns):
                 "mid": bid + (ask - bid) / 2, "spread_bps": (ask - bid) / (bid / 2 + ask / 2) * 10000,
                 "age_ms": age_ms}
     return None
+
+
+def verify_depth_magic(fd: int) -> bool:
+    """Verify the 16-byte `ALEPHTX_DEP_V12\\0` ABI magic at `16384 + 184`."""
+    try:
+        return os.pread(fd, len(DEPTH_MAGIC_V12), DEPTH_MAGIC_OFFSET) == DEPTH_MAGIC_V12
+    except OSError:
+        return False
+
+
+def read_depth(
+    fd: int,
+    exchange: int,
+    symbol: int,
+    now_ns: int,
+    *,
+    verify_magic: bool = True,
+) -> dict[str, Any] | None:
+    """Read a consistent top-5 depth snapshot from `aleph-depth` SHM via seqlock."""
+    if not (0 <= symbol < NUM_SYMBOLS and 0 <= exchange < NUM_EXCHANGES):
+        return None
+    if verify_magic and not verify_depth_magic(fd):
+        return None
+    offset = DEPTH_HEADER_SIZE + (symbol * NUM_EXCHANGES + exchange) * DEPTH_SLOT.size
+    for _ in range(4):
+        before = os.pread(fd, SEQUENCE.size, offset)
+        raw = os.pread(fd, DEPTH_SLOT.size, offset)
+        after = os.pread(fd, SEQUENCE.size, offset)
+        if len(raw) != DEPTH_SLOT.size or len(before) != SEQUENCE.size or len(after) != SEQUENCE.size:
+            return None
+        unpacked = DEPTH_SLOT.unpack(raw)
+        seq, venue, asset, _pad1, timestamp = unpacked[:5]
+        if seq & 1 or before != after or raw[:4] != before:
+            continue
+        if venue != exchange or asset != symbol or timestamp == 0 or timestamp > now_ns + 10**9:
+            return None
+        values = unpacked[5:]
+        bids: list[dict[str, float]] = []
+        asks: list[dict[str, float]] = []
+        for side_offset, target in ((0, bids), (DEPTH_LEVELS * 2, asks)):
+            for lvl in range(DEPTH_LEVELS):
+                px = values[side_offset + lvl * 2]
+                sz = values[side_offset + lvl * 2 + 1]
+                if not (math.isfinite(px) and math.isfinite(sz)) or px < 0 or sz < 0:
+                    return None
+                if px == 0.0 or sz == 0.0:
+                    continue
+                target.append({"price": px, "size": sz})
+        if not bids or not asks or bids[0]["price"] >= asks[0]["price"]:
+            return None
+        age_ms = max(0, (now_ns - timestamp) // 10**6)
+        best_bid = bids[0]["price"]
+        best_ask = asks[0]["price"]
+        return {
+            "state": "live" if age_ms <= 15000 else "stale",
+            "age_ms": age_ms,
+            "mid": best_bid + (best_ask - best_bid) / 2,
+            "spread_bps": (best_ask - best_bid) / (best_bid / 2 + best_ask / 2) * 10000,
+            "bids": bids,
+            "asks": asks,
+        }
+    return None
+
+
+def depth_books(config_path: str | Path | None = None) -> list[dict[str, Any]]:
+    """Read-only top-5 depth snapshots for configured markets; degrades gracefully if SHM absent."""
+    fd = None
+    valid_magic = False
+    try:
+        fd = os.open(DEPTH, os.O_RDONLY)
+        valid_magic = verify_depth_magic(fd)
+    except OSError:
+        fd = None
+    try:
+        clock = time.time_ns()
+        out: list[dict[str, Any]] = []
+        fallback_state = "waiting" if (fd is not None and valid_magic) else "unavailable"
+        for venue, symbol, exchange_id, symbol_id, is_optional in configured_markets(config_path):
+            if venue in BBO_ONLY_DEPTH_VENUES:
+                entry: dict[str, Any] = {
+                    "venue": venue,
+                    "symbol": symbol,
+                    "state": "bbo_only",
+                    "bids": [],
+                    "asks": [],
+                }
+            else:
+                snap = (
+                    read_depth(fd, exchange_id, symbol_id, clock, verify_magic=False)
+                    if (fd is not None and valid_magic)
+                    else None
+                )
+                entry = {
+                    "venue": venue,
+                    "symbol": symbol,
+                    **(snap or {"state": fallback_state, "bids": [], "asks": []}),
+                }
+            if is_optional:
+                entry["optional"] = True
+            out.append(entry)
+        return out
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def configured_markets(config_path=None):
@@ -841,7 +952,8 @@ class Handler(BaseHTTPRequestHandler):
             return {"host": socket.gethostname(), "checked_at": now_iso(),
                     "release": srv.release, "services": services(),
                     "live_units": live_units(),
-                    "markets": markets(), "accounts": srv.accounts.snapshots.copy(),
+                    "markets": markets(), "depth": depth_books(),
+                    "accounts": srv.accounts.snapshots.copy(),
                     "disk": disk_status(),
                     "flywheel": flywheel_status(),
                     "clock": chrony_status(),

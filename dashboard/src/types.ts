@@ -35,10 +35,119 @@ export interface AccountSnapshot {
 }
 
 export interface DiskStatus {
+  state?: 'ok' | 'unavailable'
   path: string
-  free_gib: number
-  total_gib: number
-  used_pct: number
+  free_gib?: number
+  free_bytes?: number
+  total_gib?: number
+  used_pct?: number
+  error?: string
+}
+
+export interface ClockStatus {
+  state: 'ok' | 'unavailable'
+  offset_s?: number
+  last_offset_s?: number | null
+  root_delay_s?: number
+  root_dispersion_s?: number
+  leap_status?: string
+  synchronized?: boolean
+  worst_case_utc_bound_s?: number
+  worst_case_utc_bound_ms?: number
+  error?: string
+}
+
+export interface CpuStatStatus {
+  state: 'ok' | 'unavailable'
+  path?: string
+  nr_throttled?: number
+  throttled_usec?: number
+  throttled_ms?: number
+  nr_periods?: number | null
+  usage_usec?: number | null
+  error?: string
+}
+
+export interface FlywheelActiveRecord {
+  scope: string
+  lane: string
+  capture: string
+  phase: string
+  artifact: string | null
+  stage_started_at: number
+  last_progress_at: number
+  bytes_done: number | null
+  bytes_total: number | null
+}
+
+export interface FlywheelRejectedArchive {
+  lane: string
+  capture: string
+  bytes: number
+  reason: string
+}
+
+export interface FlywheelQueue {
+  pending_count: number
+  oldest: { capture: string; closed_at: number } | null
+  rejected_count: number
+  rejected_bytes: number
+  rejected: FlywheelRejectedArchive[]
+  unavailable: string[]
+}
+
+export interface FlywheelQuarantine {
+  file_count: number
+  total_bytes: number
+  unavailable: boolean
+}
+
+export interface FlywheelProgress {
+  active: FlywheelActiveRecord[]
+  unavailable: string[]
+  queue?: FlywheelQueue
+  quarantine?: FlywheelQuarantine
+}
+
+export interface FlywheelStatus {
+  capture_dir?: string
+  backoff_active?: boolean | null
+  backoff_state?: string
+  backoff_error?: string
+  backoff_consecutive?: number
+  backoff_expired_by_deadline?: boolean
+  retry_not_before_utc?: string
+  journal_state?: string
+  journal_error?: string
+  upload_failure_count?: number
+  seal_failure_count?: number
+  drive_rate_limit_count?: number
+  drive_deferred_count?: number
+  available_bytes?: number
+  last_error?: {
+    capture?: string
+    operation?: string
+    artifact?: string
+    reason?: string
+  }
+  progress?: FlywheelProgress
+}
+
+export interface DepthLevel {
+  price: number
+  size: number
+}
+
+export interface DepthBook {
+  venue: string
+  symbol: string
+  state: 'live' | 'stale' | 'waiting' | 'unavailable' | 'bbo_only'
+  age_ms?: number
+  mid?: number
+  spread_bps?: number
+  bids: DepthLevel[]
+  asks: DepthLevel[]
+  optional?: boolean
 }
 
 export interface LiveUnit {
@@ -52,8 +161,12 @@ export interface StatusResp {
   release: { id: string; source_sha256?: string; base_commit?: string } | null
   services: Record<string, Service>
   markets: Market[]
+  depth?: DepthBook[]
   accounts: Record<string, AccountSnapshot>
   disk?: DiskStatus | null
+  flywheel?: FlywheelStatus | null
+  clock?: ClockStatus | null
+  cpu_stat?: CpuStatStatus | null
   control_enabled: boolean
   alerts?: Alert[]
   /** Units the emergency stop covers; absent on servers older than the live_units contract. */
