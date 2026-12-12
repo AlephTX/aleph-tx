@@ -348,7 +348,7 @@ async fn submit_journaled_intent_async_conserves_exposure_across_ack_reject_and_
     assert_eq!(cancelled_rej.released_lots, SizeLots::new(20));
     assert_eq!(ledger.reserved_lots(), SizeLots::ZERO);
 
-    // 3. Uncertain timeout returns (CancelledOrRejected, GatewayError::UncertainTimeout) with 0 leaked lots.
+    // 3. Uncertain timeout MUST retain reserved exposure (0 lots released) for WAL/OMS reconciliation.
     let j3 = mk_journaled("cid-tmo", 15, &mut journal, &mut risk);
     assert_eq!(ledger.reserved_lots(), SizeLots::new(15));
     let (cancelled_tmo, err_tmo) = gw
@@ -363,8 +363,8 @@ async fn submit_journaled_intent_async_conserves_exposure_across_ack_reject_and_
         .await
         .unwrap_err();
     assert_eq!(err_tmo, GatewayError::UncertainTimeout);
-    assert_eq!(cancelled_tmo.released_lots, SizeLots::new(15));
-    assert_eq!(ledger.reserved_lots(), SizeLots::ZERO);
+    assert_eq!(cancelled_tmo.released_lots, SizeLots::ZERO);
+    assert_eq!(ledger.reserved_lots(), SizeLots::new(15));
 
     gw.shutdown().await;
     drop(journal);
@@ -708,3 +708,5 @@ async fn hedge_stage_trace_consumes_once_and_feeds_latency_budget_gate() {
 
 #[path = "live_gateway/evidence_tests.rs"]
 mod evidence_tests;
+#[path = "live_gateway/uncertain_receipt_tests.rs"]
+mod uncertain_receipt_tests;

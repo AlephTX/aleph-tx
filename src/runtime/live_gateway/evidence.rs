@@ -207,3 +207,89 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
         Ok(())
     }
 }
+
+pub(super) fn is_confirmed_pre_exposure_reject(err: &GatewayError) -> bool {
+    matches!(
+        err,
+        GatewayError::Rejected {
+            effect: RejectEffect::OriginalSurvives,
+            ..
+        } | GatewayError::RateLimited { .. }
+    )
+}
+
+pub(super) fn map_post_outcome_to_body(outcome: PostOutcome) -> Result<String, GatewayError> {
+    match outcome {
+        PostOutcome::Confirmed200 {
+            order_id,
+            client_id,
+            status,
+        } => Ok(serde_json::json!({
+            "order_id": order_id.or(client_id).unwrap_or_default(),
+            "status": status,
+            "fills": []
+        })
+        .to_string()),
+        PostOutcome::Accepted202 {
+            order_id,
+            client_id,
+        } => Ok(serde_json::json!({
+            "order_id": order_id.or(client_id).unwrap_or_default(),
+            "fills": []
+        })
+        .to_string()),
+        PostOutcome::TransmissionFailed { message } => Err(GatewayError::Rejected {
+            effect: RejectEffect::OriginalSurvives,
+            reason: message,
+        }),
+        PostOutcome::RateLimited429 { retry_after_ms, .. } => {
+            Err(GatewayError::RateLimited { retry_after_ms })
+        }
+        PostOutcome::OrderNotFound { message, .. } => Err(GatewayError::OrderNotFound(message)),
+        PostOutcome::Rejected {
+            status,
+            message,
+            effect,
+            ..
+        } => {
+            let resolved_effect = if status.is_some_and(|s| s >= 500) {
+                RejectEffect::Unknown
+            } else {
+                effect
+            };
+            Err(GatewayError::Rejected {
+                effect: resolved_effect,
+                reason: format!("HTTP {}: {message}", status.unwrap_or(400)),
+            })
+        }
+        PostOutcome::Uncertain { .. } => Err(GatewayError::UncertainTimeout),
+    }
+}
+
+pub(super) fn map_rest_error(rest: RestOutcome) -> Result<String, GatewayError> {
+    match rest {
+        RestOutcome::Confirmed200 { body } | RestOutcome::Accepted202 { body } => Ok(body),
+        RestOutcome::RateLimited429 { retry_after_ms, .. } => {
+            Err(GatewayError::RateLimited { retry_after_ms })
+        }
+        RestOutcome::Uncertain { .. } => Err(GatewayError::UncertainTimeout),
+        RestOutcome::TransmissionFailed { message } => Err(GatewayError::Rejected {
+            effect: RejectEffect::OriginalSurvives,
+            reason: message,
+        }),
+        RestOutcome::Rejected { status, message } => {
+            if status == 404 || message.to_ascii_uppercase().contains("ORDER_NOT_FOUND") {
+                return Err(GatewayError::OrderNotFound(message));
+            }
+            let effect = if (400..500).contains(&status) {
+                RejectEffect::OriginalSurvives
+            } else {
+                RejectEffect::Unknown
+            };
+            Err(GatewayError::Rejected {
+                effect,
+                reason: format!("HTTP {status}: {message}"),
+            })
+        }
+    }
+}

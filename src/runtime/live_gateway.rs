@@ -2,6 +2,7 @@
 //! [`crate::transport::dual_exec::DualExecutionTransport`] and [`LatencyHistogram6`].
 
 mod evidence;
+use evidence::{is_confirmed_pre_exposure_reject, map_post_outcome_to_body, map_rest_error};
 
 use crate::runtime::live_dispatch::{price_ticks_to_decimal, size_lots_to_decimal};
 use crate::transport::{
@@ -14,7 +15,8 @@ use crate::transport::{
     ws_exec::{PostOutcome, WsExecEvent, WsExecutionTransport},
 };
 use aleph_domain::{
-    Clock, LatencyHistogram6, LatencyTrace, PriceTicks, RejectEffect, VenueId, VenueMarketId,
+    Clock, LatencyHistogram6, LatencyTrace, PriceTicks, RejectEffect, SizeLots, VenueId,
+    VenueMarketId,
 };
 use aleph_exec::{
     CancelAck, CancelledOrRejected, DispatchedOrder, GatewayError, JournaledIntent, OmsFill,
@@ -91,7 +93,7 @@ pub struct LiveFillPayload {
 pub struct LiveCancelPayload {
     #[serde(default)]
     pub order_id: Option<String>,
-    #[serde(with = "rust_decimal::serde::str")]
+    #[serde(default, with = "rust_decimal::serde::str")]
     pub venue_filled_qty: Decimal,
 }
 
@@ -332,7 +334,7 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
         &mut self,
         request_tag: &str,
         domain: &mut LatencyTrace,
-    ) -> Result<Option<RestOutcome>, GatewayError> {
+    ) -> Result<Option<String>, GatewayError> {
         let timeout = self.ws_outcome_timeout;
         let wait = async {
             while let Some(ev) = self.event_rx.recv().await {
@@ -357,7 +359,7 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
                         {
                             domain.set_venue_ack(at);
                         }
-                        return Ok(Some(map_post_outcome_to_rest(outcome)));
+                        return map_post_outcome_to_body(outcome).map(Some);
                     }
                     DualExecEvent::CancelledLocally { client_id, .. }
                         if client_id == request_tag =>
@@ -408,10 +410,9 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
                 }
                 map_rest_error(rest).map(Some)
             }
-            DualDispatchOutcome::DispatchedWs => self
-                .await_ws_outcome(request_tag, &mut domain_trace)
-                .await
-                .and_then(|rest| rest.map(map_rest_error).transpose()),
+            DualDispatchOutcome::DispatchedWs => {
+                self.await_ws_outcome(request_tag, &mut domain_trace).await
+            }
             DualDispatchOutcome::DeferredByIpCooldown { retry_after_ms, .. } => {
                 self.deferred_tags.insert(request_tag.to_owned());
                 Err(GatewayError::RateLimited { retry_after_ms })
@@ -456,11 +457,10 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
         else {
             return Err(GatewayError::UncertainTimeout);
         };
-        let payload: LiveSubmitPayload =
-            serde_json::from_str(&body).unwrap_or_else(|_| LiveSubmitPayload {
-                order_id: format!("live-{}", req.client_id),
-                fills: Vec::new(),
-            });
+        let payload: LiveSubmitPayload = serde_json::from_str(&body)
+            .ok()
+            .filter(|p: &LiveSubmitPayload| !p.order_id.trim().is_empty())
+            .ok_or(GatewayError::UncertainTimeout)?;
         let fills = payload
             .fills
             .into_iter()
@@ -517,7 +517,9 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
     }
 
     /// Submit a consuming [`JournaledIntent`] converting typed [`PriceTicks`]/[`SizeLots`] to
-    /// [`OrderSubmitRequest`], guaranteeing RAII [`ReleaseGuard`] rollback on transport/reject/timeout.
+    /// [`OrderSubmitRequest`]. Confirmed pre-send/venue rejects roll back the RAII [`ReleaseGuard`];
+    /// ambiguous/timeout/malformed-2xx outcomes disarm the guard WITHOUT releasing reserved exposure
+    /// so WAL/OMS reconciliation retains exposure accounting.
     pub async fn submit_journaled_intent_async(
         &mut self,
         intent: JournaledIntent,
@@ -585,9 +587,25 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
         };
         match self.submit_quote_async(&req).await {
             Ok(ack) => Ok((intent.into_dispatched(self.clock.now_monotonic_ns()), ack)),
-            Err(err) => {
+            Err(err) if is_confirmed_pre_exposure_reject(&err) => {
                 let cancelled = intent.rollback(format!("gateway_submit_failed:{err}"));
                 Err((cancelled, err))
+            }
+            Err(err) => {
+                let client_id = intent.draft().client_id.clone();
+                let mut dispatched = intent.into_dispatched(self.clock.now_monotonic_ns());
+                let held_lots = dispatched.disarm_guard();
+                Err((
+                    CancelledOrRejected {
+                        client_id,
+                        reason: format!(
+                            "gateway_submit_uncertain_held_lots={}:{err}",
+                            held_lots.get()
+                        ),
+                        released_lots: SizeLots::ZERO,
+                    },
+                    err,
+                ))
             }
         }
     }
@@ -624,11 +642,11 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
             None => (order_id.map(str::to_owned), Decimal::ZERO),
             Some(body) => {
                 let payload: LiveCancelPayload =
-                    serde_json::from_str(&body).unwrap_or_else(|_| LiveCancelPayload {
-                        order_id: order_id.map(str::to_owned),
-                        venue_filled_qty: Decimal::ZERO,
-                    });
-                (payload.order_id, payload.venue_filled_qty)
+                    serde_json::from_str(&body).map_err(|_| GatewayError::UncertainTimeout)?;
+                (
+                    payload.order_id.or_else(|| order_id.map(str::to_owned)),
+                    payload.venue_filled_qty,
+                )
             }
         };
         let removed = self.open_orders.remove(client_id);
@@ -707,47 +725,6 @@ impl<C: Clock + 'static> VenueGateway<C> for LiveVenueGateway<C> {
     ) -> Result<ReconcileSnapshot, GatewayError> {
         let handle = self.runtime_handle.clone();
         run_sync(&handle, self.reconcile_open_orders_async(market_id))
-    }
-}
-
-fn map_post_outcome_to_rest(outcome: PostOutcome) -> RestOutcome {
-    match outcome {
-        PostOutcome::Confirmed200 { order_id, client_id, status } => RestOutcome::Confirmed200 {
-            body: serde_json::json!({ "order_id": order_id.or(client_id).unwrap_or_default(), "status": status, "fills": [] }).to_string(),
-        },
-        PostOutcome::Accepted202 { order_id, client_id } => RestOutcome::Accepted202 {
-            body: serde_json::json!({ "order_id": order_id.or(client_id).unwrap_or_default(), "fills": [] }).to_string(),
-        },
-        PostOutcome::TransmissionFailed { message } => RestOutcome::TransmissionFailed { message },
-        PostOutcome::RateLimited429 { reason, retry_after_ms, message } => {
-            RestOutcome::RateLimited429 { reason, retry_after_ms, message }
-        }
-        PostOutcome::OrderNotFound { message, .. } => RestOutcome::Rejected { status: 404, message },
-        PostOutcome::Rejected { status, message, .. } => RestOutcome::Rejected { status: status.unwrap_or(400), message },
-        PostOutcome::Uncertain { status, message } => RestOutcome::Uncertain { status, message },
-    }
-}
-
-fn map_rest_error(rest: RestOutcome) -> Result<String, GatewayError> {
-    match rest {
-        RestOutcome::Confirmed200 { body } | RestOutcome::Accepted202 { body } => Ok(body),
-        RestOutcome::RateLimited429 { retry_after_ms, .. } => {
-            Err(GatewayError::RateLimited { retry_after_ms })
-        }
-        RestOutcome::Uncertain { .. } => Err(GatewayError::UncertainTimeout),
-        RestOutcome::TransmissionFailed { message } => Err(GatewayError::Rejected {
-            effect: RejectEffect::OriginalSurvives,
-            reason: message,
-        }),
-        RestOutcome::Rejected { status, message } => {
-            if status == 404 || message.to_ascii_uppercase().contains("ORDER_NOT_FOUND") {
-                return Err(GatewayError::OrderNotFound(message));
-            }
-            Err(GatewayError::Rejected {
-                effect: RejectEffect::OriginalSurvives,
-                reason: format!("HTTP {status}: {message}"),
-            })
-        }
     }
 }
 

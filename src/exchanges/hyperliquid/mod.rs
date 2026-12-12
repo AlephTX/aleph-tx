@@ -7,6 +7,7 @@
 
 mod abstraction;
 mod client;
+pub mod dms;
 mod model;
 pub mod private_ws;
 mod signing;
@@ -19,6 +20,10 @@ pub use client::{
     OpenOrder, OrderLookup, Position, PreparedWsOp, SharedNoncePool, SpotBalance,
     SpotClearinghouseState, UserFill, aggregate_multi_dex_equity,
     aggregate_multi_dex_equity_with_unified_spot, aggregate_multi_dex_margin_used,
+};
+pub use dms::{
+    HL_MAX_FIRES_PER_UTC_DAY, HlCancelLeaseConfig, HlCancelLeaseSupervisor, HlScheduleCancelClient,
+    MIN_HL_SCHEDULE_CANCEL_LEAD_MS, clamp_hl_lead_time_ms, validate_hl_lead_time_ms,
 };
 pub use model::*;
 pub use private_ws::{
