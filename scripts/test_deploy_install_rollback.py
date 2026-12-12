@@ -74,6 +74,7 @@ class DeployInstallRollbackTest(unittest.TestCase):
             "arcus_rh_turnover",
             "cross_venue",
             "lighter_inventory_mm",
+            "lighter_queue_mm",
         ):
             _make_exe(repo / "target" / "release" / b, "#!/bin/sh\nexit 0\n")
         for s in (
