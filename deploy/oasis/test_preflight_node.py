@@ -1328,6 +1328,20 @@ ExecStart=/opt/aleph-tx/current/bin/entropy_lighter_basis --canary \\
         codes = {v["code"] for v in preflight_node.check_feeder_alignment(Path("lqm.toml"), bad_cfg, feeder_cfg)}
         self.assertIn("symbol_id_mismatch", codes)
 
+        # P1-6: omitted target_exchange_id under [arm] must STILL extract STP leg via lighter_domain
+        # AND fail feeder alignment with missing_arm_field!
+        arm_no_exch = {k: v for k, v in cfg["arm"].items() if k != "target_exchange_id"}
+        cfg_no_exch = {**cfg, "arm": arm_no_exch}
+        self.assertEqual(
+            preflight_node._extract_stp_legs(cfg_no_exch, feeder_cfg),
+            [("lighter:robinhood", "market:13")],
+        )
+        missing_codes = {
+            v["code"]
+            for v in preflight_node.check_feeder_alignment(Path("lqm.toml"), cfg_no_exch, feeder_cfg)
+        }
+        self.assertIn("missing_arm_field", missing_codes)
+
 
 if __name__ == "__main__":
     unittest.main()

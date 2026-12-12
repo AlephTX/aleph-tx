@@ -1667,6 +1667,10 @@ impl LighterTrading {
         self.quote_expiry = Some(Duration::from_secs(600));
     }
 
+    pub fn set_quote_expiry(&mut self, ttl: Duration) {
+        self.quote_expiry = Some(ttl.max(Duration::from_secs(300)));
+    }
+
     // ─── Lane routing and nonce management ──────────────────────────────────
 
     fn lane_for_order(&self, order_type: OrderType) -> &SigningLane {

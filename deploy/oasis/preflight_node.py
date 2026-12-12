@@ -537,7 +537,7 @@ def check_feeder_alignment(
                 "file": toml_path.name,
             })
         else:
-            violations.extend(_check_multi_arm_feeder_alignment(toml_path, raw_arms, feeder_cfg))
+            violations.extend(_check_multi_arm_feeder_alignment(toml_path, raw_arms, feeder_cfg, cfg))
     if "arm" in cfg:
         raw_arm = cfg["arm"]
         if not isinstance(raw_arm, dict) or not raw_arm:
@@ -547,7 +547,7 @@ def check_feeder_alignment(
                 "file": toml_path.name,
             })
         else:
-            violations.extend(_check_multi_arm_feeder_alignment(toml_path, [raw_arm], feeder_cfg))
+            violations.extend(_check_multi_arm_feeder_alignment(toml_path, [raw_arm], feeder_cfg, cfg))
 
     return violations
 
@@ -556,8 +556,23 @@ def _is_strict_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+def _infer_arm_target_exchange_id(cfg: dict[str, Any], arm: dict[str, Any]) -> Any:
+    exch_id = arm.get("target_exchange_id")
+    if exch_id is not None:
+        return exch_id
+    raw_domain = str(cfg.get("lighter_domain") or "").strip().lower()
+    if raw_domain == "robinhood":
+        return 8
+    if raw_domain == "core":
+        return 2
+    return None
+
+
 def _check_multi_arm_feeder_alignment(
-    toml_path: Path, arms: list[Any], feeder_cfg: dict[str, Any]
+    toml_path: Path,
+    arms: list[Any],
+    feeder_cfg: dict[str, Any],
+    parent_cfg: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Verify multi-arm strategy configs (e.g. Track 3) against `feeder.toml`."""
     violations: list[dict[str, Any]] = []
@@ -623,6 +638,9 @@ def _check_multi_arm_feeder_alignment(
                 "symbol": sym_key,
                 "field": "target_exchange_id",
             })
+            inferred = _infer_arm_target_exchange_id(parent_cfg or {}, arm)
+            if inferred is not None:
+                exch_checks.append(("target", inferred))
         else:
             exch_checks.append(("target", arm.get("target_exchange_id")))
 
@@ -1020,7 +1038,7 @@ def _extract_stp_legs(
             continue
         if arm.get("enabled") is False or arm.get("dry_run") is True or arm.get("live_enabled") is False:
             continue
-        exch_id = arm.get("target_exchange_id")
+        exch_id = _infer_arm_target_exchange_id(cfg, arm)
         if not isinstance(exch_id, int) or isinstance(exch_id, bool) or exch_id not in EXCH_ID_TO_FEEDER_SECTION:
             continue
         sec_name = EXCH_ID_TO_FEEDER_SECTION[exch_id]

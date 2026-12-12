@@ -23,15 +23,16 @@ quote_expiry_secs = 600
 use_lighter_ws = true
 max_tx_per_min = 36
 max_price_band_bps = 100.0
+shared_quota_dir = "state/lighter_queue_mm_quota"
 journal_path = "state/lighter_queue_mm_meta_journal.ndjson"
 daily_loss_state_path = "state/lighter_queue_mm_meta_daily_loss.json"
 nonce_high_water_dir = "state/lighter_queue_mm_nonces"
 telemetry_path = "state/lighter_queue_mm_meta_telemetry.jsonl"
 
 [defense]
-caution_feed_staleness_ms = 1500
-reduce_only_feed_staleness_ms = 3000
-halt_feed_staleness_ms = 8000
+caution_feed_staleness_ms = 5000
+reduce_only_feed_staleness_ms = 10000
+halt_feed_staleness_ms = 120000
 caution_feed_gap_ms = 500
 reduce_only_feed_gap_ms = 1500
 halt_feed_gap_ms = 5000
@@ -48,7 +49,7 @@ reduce_only_daily_loss_utilization = 0.75
 halt_daily_loss_utilization = 1.00
 min_dwell_ms = 5000
 recovery_hysteresis_ratio = 0.80
-caution_size_scale = 0.50
+caution_size_scale = 0.55
 
 [arm]
 symbol = "META"
@@ -101,7 +102,7 @@ alo_reject_stepback_streak = 2
 markout_shield_horizon_ms = 5000
 markout_shield_adverse_threshold_bps = 0.40
 markout_shield_cooldown_ms = 5000
-markout_shield_size_scale = 0.5
+markout_shield_size_scale = 0.55
 submit_rtt_ms = 230.0
 alo_flight_guard_sigma_bps = 0.35
 alo_flight_guard_obi_threshold = 0.55

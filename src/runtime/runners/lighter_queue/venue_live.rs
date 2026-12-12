@@ -34,7 +34,7 @@ impl LiveLighterQueueApi {
         .context("LighterTrading initialization failed")?;
         trading = trading.with_nonce_high_water_dir(&cfg.nonce_high_water_dir)?;
         trading.set_post_only(true);
-        trading.set_supervised_quote_expiry();
+        trading.set_quote_expiry(Duration::from_secs(cfg.quote_expiry_secs));
 
         let ws = if cfg.use_lighter_ws {
             let session = LighterWsSession::spawn(
@@ -73,6 +73,18 @@ fn to_lighter_side(side: QuoteSide) -> LighterSide {
         QuoteSide::Bid => LighterSide::Buy,
         QuoteSide::Ask => LighterSide::Sell,
     }
+}
+
+fn hist_filled_and_vwap(hist: &HistoricalOrder) -> (Option<f64>, Option<f64>) {
+    let qty = hist
+        .filled_base_amount
+        .to_f64()
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let avg = match (qty, hist.filled_quote_amount.and_then(|q| q.to_f64())) {
+        (Some(q), Some(quote)) if q > 0.0 && quote.is_finite() && quote > 0.0 => Some(quote / q),
+        _ => None,
+    };
+    (qty, avg)
 }
 
 fn looks_like_alo_reject(msg: &str) -> bool {
@@ -157,6 +169,22 @@ impl QueueVenueApi for LiveLighterQueueApi {
 
     fn is_waf_tripped(&self) -> bool {
         self.waf_breaker.is_tripped()
+    }
+
+    async fn verify_startup_contract(
+        &self,
+        cfg: &LighterQueueMmConfig,
+        now_ms: u64,
+    ) -> Result<f64> {
+        let meta = fetch_contract_meta(
+            &self.http,
+            self.base_url,
+            self.market_id,
+            Some(&self.waf_breaker),
+            now_ms,
+        )
+        .await?;
+        super::super::preflight::verify_contract_meta(cfg, &meta)
     }
 
     async fn wait_ws_ready(&self, timeout: Duration) -> Result<bool> {
@@ -244,16 +272,31 @@ impl QueueVenueApi for LiveLighterQueueApi {
         }
     }
 
-    async fn terminal_order_status(&self, coi: i64, now_ms: u64) -> Result<Option<String>> {
+    async fn lookup_order_status(&self, coi: i64, now_ms: u64) -> Result<OrderLookupStatus> {
+        let mut ws_active_has_coi = false;
         if let Some(ref ws_arc) = self.ws {
             let mut ws = ws_arc.lock().await;
-            let _ = ws.drain_events(now_ms);
+            ws.drain_events_buffered(now_ms);
             if let Some(hist) = ws.terminal_historical_order(coi) {
-                return Ok(Some(hist.status));
+                let (filled_qty, avg_price) = hist_filled_and_vwap(&hist);
+                return Ok(OrderLookupStatus::Terminal {
+                    status: hist.status,
+                    filled_qty,
+                    avg_price,
+                });
             }
             if ws.is_ws_ready() {
-                return Ok(None);
+                ws_active_has_coi = ws
+                    .active_orders_detail()
+                    .iter()
+                    .any(|o| o.market_index == self.market_id && o.client_order_index == coi);
+                if ws_active_has_coi {
+                    return Ok(OrderLookupStatus::Live);
+                }
             }
+        }
+        if self.waf_breaker.is_tripped() {
+            return Ok(OrderLookupStatus::Unknown);
         }
         self.waf_breaker.ensure_rest_allowed()?;
         let records = match self.trading.account_orders_by_client_ids(&[coi]).await {
@@ -263,21 +306,41 @@ impl QueueVenueApi for LiveLighterQueueApi {
                 return Err(err);
             }
         };
-        Ok(
-            match order_state(&records, coi, self.account_index, self.market_id)? {
-                OrderState::Terminal {
-                    order: HistoricalOrder { status, .. },
-                    ..
-                } => Some(status.clone()),
-                _ => None,
-            },
-        )
+        match order_state(&records, coi, self.account_index, self.market_id)? {
+            OrderState::Terminal { order, .. } => {
+                let (filled_qty, avg_price) = hist_filled_and_vwap(order);
+                Ok(OrderLookupStatus::Terminal {
+                    status: order.status.clone(),
+                    filled_qty,
+                    avg_price,
+                })
+            }
+            OrderState::Live(_) => Ok(OrderLookupStatus::Live),
+            OrderState::Missing => {
+                if ws_active_has_coi {
+                    return Ok(OrderLookupStatus::Live);
+                }
+                match self.trading.get_active_orders().await {
+                    Ok(active) => {
+                        if active.iter().any(|o| o.client_order_index == coi) {
+                            Ok(OrderLookupStatus::Live)
+                        } else {
+                            Ok(OrderLookupStatus::NotFoundOnVenue)
+                        }
+                    }
+                    Err(err) => {
+                        self.waf_breaker.observe_error(&err, now_ms);
+                        Err(err)
+                    }
+                }
+            }
+        }
     }
 
     async fn active_orders_count(&self, now_ms: u64) -> Result<usize> {
         if let Some(ref ws_arc) = self.ws {
             let mut ws = ws_arc.lock().await;
-            let _ = ws.drain_events(now_ms);
+            ws.drain_events_buffered(now_ms);
             if ws.is_ws_ready() {
                 return Ok(ws
                     .active_orders_detail()
@@ -298,12 +361,12 @@ impl QueueVenueApi for LiveLighterQueueApi {
 
     async fn position_and_equity(
         &self,
-        include_equity: bool,
+        authoritative_rest: bool,
         now_ms: u64,
     ) -> Result<VenueAccountSnap> {
-        if !include_equity && let Some(ref ws_arc) = self.ws {
+        if !authoritative_rest && let Some(ref ws_arc) = self.ws {
             let mut ws = ws_arc.lock().await;
-            let _ = ws.drain_events(now_ms);
+            ws.drain_events_buffered(now_ms);
             if ws.is_ws_ready()
                 && let Some(ev) = ws.position_evidence()
                 && let Some(pos_f) = ev.position.to_f64()
@@ -312,6 +375,7 @@ impl QueueVenueApi for LiveLighterQueueApi {
                     account_type: None,
                     position_qty: pos_f,
                     equity_usd: None,
+                    available_balance_usd: None,
                     transaction_time: ev.transaction_time,
                 });
             }
@@ -328,7 +392,8 @@ impl QueueVenueApi for LiveLighterQueueApi {
         Ok(VenueAccountSnap {
             account_type: snap.account_type,
             position_qty: snap.position_qty,
-            equity_usd: include_equity.then_some(snap.equity_usd),
+            equity_usd: authoritative_rest.then_some(snap.equity_usd),
+            available_balance_usd: authoritative_rest.then_some(snap.available_balance_usd),
             transaction_time: snap.transaction_time,
         })
     }
@@ -458,16 +523,18 @@ impl QueueVenueApi for LiveLighterQueueApi {
     }
 
     async fn cancel_order(&self, coi: i64, order_index: Option<i64>, now_ms: u64) -> CancelOutcome {
-        // Resolve missing order_index from live WS active orders before falling back to REST.
         let mut resolved_oi = order_index;
         if resolved_oi.is_none()
             && let Some(ref ws_arc) = self.ws
         {
             let mut ws = ws_arc.lock().await;
-            let _ = ws.drain_events(now_ms);
+            ws.drain_events_buffered(now_ms);
             if let Some(hist) = ws.terminal_historical_order(coi) {
+                let (filled_qty, avg_price) = hist_filled_and_vwap(&hist);
                 return CancelOutcome::AlreadyTerminal {
                     status: hist.status,
+                    filled_qty,
+                    avg_price,
                 };
             }
             resolved_oi = ws
@@ -493,8 +560,18 @@ impl QueueVenueApi for LiveLighterQueueApi {
             }
         }
         let Some(oi) = resolved_oi else {
-            if let Ok(Some(st)) = self.terminal_order_status(coi, now_ms).await {
-                return CancelOutcome::AlreadyTerminal { status: st };
+            if coi > 0
+                && let Ok(OrderLookupStatus::Terminal {
+                    status,
+                    filled_qty,
+                    avg_price,
+                }) = self.lookup_order_status(coi, now_ms).await
+            {
+                return CancelOutcome::AlreadyTerminal {
+                    status,
+                    filled_qty,
+                    avg_price,
+                };
             }
             return CancelOutcome::Failed {
                 message: format!("order_index unknown for coi={coi}"),
@@ -517,8 +594,23 @@ impl QueueVenueApi for LiveLighterQueueApi {
                 let msg = format!("{err:#}");
                 let low = msg.to_ascii_lowercase();
                 if low.contains("not found") || low.contains("already") {
-                    CancelOutcome::AlreadyTerminal {
-                        status: "canceled".to_owned(),
+                    if coi > 0
+                        && let Ok(OrderLookupStatus::Terminal {
+                            status,
+                            filled_qty,
+                            avg_price,
+                        }) = self.lookup_order_status(coi, now_ms).await
+                    {
+                        return CancelOutcome::AlreadyTerminal {
+                            status,
+                            filled_qty,
+                            avg_price,
+                        };
+                    }
+                    CancelOutcome::Failed {
+                        message: format!(
+                            "cancel reported not-found/already before terminal status verified: {msg}"
+                        ),
                     }
                 } else if let Some(ms) = looks_like_rate_limit(&msg) {
                     CancelOutcome::RateLimited {
@@ -533,29 +625,51 @@ impl QueueVenueApi for LiveLighterQueueApi {
     }
 
     async fn cancel_all(&self, now_ms: u64) -> Result<()> {
-        let active: Vec<i64> = if let Some(ref ws_arc) = self.ws {
+        // Strictly market-scoped cancellation: cancel ONLY orders belonging to `self.market_id`
+        // (never account-wide `trading.cancel_all()`, which would interfere with sibling market units).
+        let mut order_indices: BTreeMap<i64, i64> = BTreeMap::new();
+        if let Some(ref ws_arc) = self.ws {
             let mut ws = ws_arc.lock().await;
-            let _ = ws.drain_events(now_ms);
+            ws.drain_events_buffered(now_ms);
             if ws.is_ws_ready() {
-                ws.active_orders_detail()
-                    .into_iter()
-                    .filter(|o| o.market_index == self.market_id)
-                    .map(|o| o.order_index)
-                    .collect()
-            } else {
-                Vec::new()
+                for o in ws.active_orders_detail() {
+                    if o.market_index == self.market_id {
+                        order_indices.insert(o.order_index, o.client_order_index);
+                    }
+                }
             }
-        } else {
-            Vec::new()
-        };
-        for oi in active {
-            let _ = self.cancel_order(0, Some(oi), now_ms).await;
         }
-        if !self.waf_breaker.is_tripped()
-            && let Err(err) = self.trading.cancel_all().await
-        {
-            self.waf_breaker.observe_error(&err, now_ms);
-            bail!("Lighter cancel_all failed: {err:#}");
+        if !self.waf_breaker.is_tripped() {
+            match self.trading.get_active_orders().await {
+                Ok(orders) => {
+                    for o in orders {
+                        order_indices
+                            .entry(o.order_index)
+                            .or_insert(o.client_order_index);
+                    }
+                }
+                Err(err) => {
+                    self.waf_breaker.observe_error(&err, now_ms);
+                    if order_indices.is_empty() {
+                        bail!("Lighter market-scoped cancel_all get_active_orders failed: {err:#}");
+                    }
+                }
+            }
+        }
+        let mut last_err: Option<String> = None;
+        for (oi, coi) in order_indices {
+            match self.cancel_order(coi, Some(oi), now_ms).await {
+                CancelOutcome::Submitted | CancelOutcome::AlreadyTerminal { .. } => {}
+                CancelOutcome::RateLimited { message, .. } | CancelOutcome::Failed { message } => {
+                    last_err = Some(message);
+                }
+            }
+        }
+        if let Some(msg) = last_err {
+            bail!(
+                "Lighter market {} cancel_all encountered cancel error: {msg}",
+                self.market_id
+            );
         }
         Ok(())
     }

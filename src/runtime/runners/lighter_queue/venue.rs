@@ -22,6 +22,7 @@ use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
@@ -91,6 +92,19 @@ pub struct PrivateDrainSnapshot {
     pub position_tx_time: Option<u64>,
 }
 
+/// Authoritative venue lookup result for order/IOC reconciliation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OrderLookupStatus {
+    Live,
+    Terminal {
+        status: String,
+        filled_qty: Option<f64>,
+        avg_price: Option<f64>,
+    },
+    NotFoundOnVenue,
+    Unknown,
+}
+
 #[derive(Debug, Clone)]
 pub enum PlaceOutcome {
     Accepted {
@@ -117,6 +131,8 @@ pub enum CancelOutcome {
     Submitted,
     AlreadyTerminal {
         status: String,
+        filled_qty: Option<f64>,
+        avg_price: Option<f64>,
     },
     RateLimited {
         retry_after_ms: u64,
@@ -132,6 +148,7 @@ pub struct VenueAccountSnap {
     pub account_type: Option<i64>,
     pub position_qty: f64,
     pub equity_usd: Option<f64>,
+    pub available_balance_usd: Option<f64>,
     pub transaction_time: Option<u64>,
 }
 
@@ -141,13 +158,17 @@ pub trait QueueVenueApi: Send + Sync {
     fn market_id(&self) -> i64;
     fn is_waf_tripped(&self) -> bool;
 
+    /// Verify live contract metadata (symbol, decimals, min base/quote, active perp) and return
+    /// live initial margin fraction in bps.
+    async fn verify_startup_contract(&self, cfg: &LighterQueueMmConfig, now_ms: u64)
+    -> Result<f64>;
     async fn wait_ws_ready(&self, timeout: Duration) -> Result<bool>;
     async fn drain_private(&self, now_ms: u64) -> PrivateDrainSnapshot;
-    async fn terminal_order_status(&self, coi: i64, now_ms: u64) -> Result<Option<String>>;
+    async fn lookup_order_status(&self, coi: i64, now_ms: u64) -> Result<OrderLookupStatus>;
     async fn active_orders_count(&self, now_ms: u64) -> Result<usize>;
     async fn position_and_equity(
         &self,
-        include_equity: bool,
+        authoritative_rest: bool,
         now_ms: u64,
     ) -> Result<VenueAccountSnap>;
     async fn latest_bbo_rest(&self, now_ms: u64) -> Result<(f64, f64)>;

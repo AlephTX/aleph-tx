@@ -1,7 +1,8 @@
-//! Offline `--check` and read-only authenticated `--canary-preflight` for `lighter_queue_mm`.
+//! Offline `--check`, shared startup contract/margin verification, and read-only
+//! authenticated `--canary-preflight` for `lighter_queue_mm`.
 
 use super::config::LighterQueueMmConfig;
-use super::venue::{fetch_account_preflight, fetch_contract_meta};
+use super::venue::{LighterContractMeta, fetch_account_preflight, fetch_contract_meta};
 use super::{build_http_client, read_env_map, resolve_lighter_domain};
 use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::exchanges::lighter::trading::{LighterCredentials, LighterTrading};
@@ -10,6 +11,7 @@ use crate::runtime::app_harness::PreflightReport;
 use crate::runtime::runners::common_preflight::{
     ensure_lighter_standard_account, ensure_venue_flat_start, validate_l1_address_isolation,
 };
+use crate::runtime::runners::shadow::{ShmSlotDecode, decode_shm_slot};
 use crate::shm_reader::{NUM_SYMBOLS, ShmReader};
 use aleph_domain::{Clock, SystemClock};
 use anyhow::{Context, Result, bail, ensure};
@@ -53,56 +55,33 @@ pub fn parse_lighter_creds_from_env_map(
     Ok(creds)
 }
 
-pub fn run_check(config_path: &Path) -> Result<serde_json::Value> {
-    let cfg = load_config(config_path)?;
-    let domain = resolve_lighter_domain(&cfg.network, &cfg.lighter_domain)?;
-    Ok(json!({
-        "status": "ok",
-        "runner": "lighter_queue_mm",
-        "network": cfg.network,
-        "lighter_domain": cfg.lighter_domain,
-        "chain_id": domain.chain_id(),
-        "dry_run": cfg.dry_run,
-        "live_enabled": cfg.live_enabled,
-        "symbol": cfg.arm.symbol,
-        "symbol_id": cfg.arm.symbol_id,
-        "market_id": cfg.arm.market_id,
-        "target_exchange_id": cfg.arm.target_exchange_id,
-        "ref_exchange_ids": cfg.arm.ref_exchange_ids,
-        "quote_notional_usd": cfg.arm.strategy.quote_notional_usd,
-        "max_position_notional_usd": cfg.arm.strategy.max_position_notional_usd,
-        "max_session_loss_usd": cfg.arm.strategy.max_session_loss_usd,
-        "daily_loss_limit_pct": cfg.daily_loss_limit_pct,
-        "max_tx_per_min": cfg.max_tx_per_min,
-        "use_lighter_ws": cfg.use_lighter_ws,
-    }))
+pub(crate) fn canonical_symbol_matches(config_sym: &str, venue_sym: &str) -> bool {
+    let c = config_sym.trim().to_ascii_uppercase();
+    let v = venue_sym.trim().to_ascii_uppercase();
+    if c.is_empty() || v.is_empty() {
+        return false;
+    }
+    v == c || v == format!("{c}-USD") || v == format!("{c}-PERP") || v == format!("{c}USD")
 }
 
-/// Read-only authenticated preflight (ZERO orders, ZERO cancels, ZERO state file mutations).
-pub async fn run_canary_preflight(
-    config_path: &Path,
-    env_path: &Path,
-) -> Result<serde_json::Value> {
-    let cfg = load_config(config_path)?;
-    let env = read_env_map(env_path)?;
-    let creds = parse_lighter_creds_from_env_map(&cfg, &env)?;
-    let domain = creds.domain()?;
-    let base_url = domain.rest_url();
-    let account_index = creds.account_index();
-    let market_id = cfg.arm.market_id;
-    let clock = SystemClock;
-    let now_ms = clock.now_unix_ms();
-    let http = build_http_client()?;
-
-    let mut report = PreflightReport::new("lighter_queue_mm", &cfg.network, "canary_preflight");
-
-    // 1. Live contract metadata check (active perp, exact decimals, min base/quote, IM fraction)
-    let meta = fetch_contract_meta(&http, base_url, market_id, None, now_ms).await?;
+/// Validate live Lighter `orderBookDetails` metadata against the configured arm and return the
+/// live initial margin fraction in bps. Shared by both `--canary-preflight` and live startup.
+pub(crate) fn verify_contract_meta(
+    cfg: &LighterQueueMmConfig,
+    meta: &LighterContractMeta,
+) -> Result<f64> {
+    ensure!(
+        canonical_symbol_matches(&cfg.arm.symbol, &meta.symbol),
+        "Lighter market_id={} symbol mismatch: live='{}', config='{}'",
+        cfg.arm.market_id,
+        meta.symbol,
+        cfg.arm.symbol
+    );
     ensure!(
         meta.price_decimals == cfg.arm.price_decimals
             && meta.size_decimals == cfg.arm.size_decimals,
         "Lighter market {} ({}) precision mismatch: live price_dec={} size_dec={}, config price_dec={} size_dec={}",
-        market_id,
+        cfg.arm.market_id,
         meta.symbol,
         meta.price_decimals,
         meta.size_decimals,
@@ -145,16 +124,91 @@ pub async fn run_canary_preflight(
             cfg.arm.strategy.quote_notional_usd
         );
     }
+    let imf_bps = meta.default_initial_margin_fraction.unwrap_or(5_000) as f64;
+    ensure!(
+        imf_bps.is_finite() && (1.0..=10_000.0).contains(&imf_bps),
+        "invalid live default_initial_margin_fraction ({imf_bps} bps)"
+    );
+    Ok(imf_bps)
+}
+
+/// Enforce worst-case initial margin fit against `min(available_balance_usd, allocated_capital_usd)`.
+pub(crate) fn verify_margin_fit(
+    cfg: &LighterQueueMmConfig,
+    available_balance_usd: f64,
+    imf_bps: f64,
+) -> Result<(f64, f64)> {
+    ensure!(
+        available_balance_usd.is_finite() && available_balance_usd > 0.0,
+        "invalid or non-positive available_balance_usd ({available_balance_usd})"
+    );
+    let worst_case_im_usd = cfg.arm.strategy.max_position_notional_usd * (imf_bps / 10_000.0);
+    let effective_capital_usd = available_balance_usd.min(cfg.allocated_capital_usd);
+    let allowed_im_usd = effective_capital_usd * cfg.max_total_im_fraction;
+    ensure!(
+        worst_case_im_usd <= allowed_im_usd + 1e-9,
+        "worst-case IM (${worst_case_im_usd:.2} = max_pos ${:.2} * imf {:.1}%) exceeds {:.0}% of min(available=${available_balance_usd:.2}, allocated=${:.2}) -> cap ${allowed_im_usd:.2}",
+        cfg.arm.strategy.max_position_notional_usd,
+        imf_bps / 100.0,
+        cfg.max_total_im_fraction * 100.0,
+        cfg.allocated_capital_usd
+    );
+    Ok((worst_case_im_usd, allowed_im_usd))
+}
+
+pub fn run_check(config_path: &Path) -> Result<serde_json::Value> {
+    let cfg = load_config(config_path)?;
+    let domain = resolve_lighter_domain(&cfg.network, &cfg.lighter_domain)?;
+    Ok(json!({
+        "status": "ok",
+        "runner": "lighter_queue_mm",
+        "network": cfg.network,
+        "lighter_domain": cfg.lighter_domain,
+        "chain_id": domain.chain_id(),
+        "dry_run": cfg.dry_run,
+        "live_enabled": cfg.live_enabled,
+        "symbol": cfg.arm.symbol,
+        "symbol_id": cfg.arm.symbol_id,
+        "market_id": cfg.arm.market_id,
+        "target_exchange_id": cfg.arm.target_exchange_id,
+        "ref_exchange_ids": cfg.arm.ref_exchange_ids,
+        "quote_notional_usd": cfg.arm.strategy.quote_notional_usd,
+        "max_position_notional_usd": cfg.arm.strategy.max_position_notional_usd,
+        "max_session_loss_usd": cfg.arm.strategy.max_session_loss_usd,
+        "daily_loss_limit_pct": cfg.daily_loss_limit_pct,
+        "max_tx_per_min": cfg.max_tx_per_min,
+        "quote_expiry_secs": cfg.quote_expiry_secs,
+        "use_lighter_ws": cfg.use_lighter_ws,
+    }))
+}
+
+/// Read-only authenticated preflight (ZERO orders, ZERO cancels, ZERO state file mutations).
+pub async fn run_canary_preflight(
+    config_path: &Path,
+    env_path: &Path,
+) -> Result<serde_json::Value> {
+    let cfg = load_config(config_path)?;
+    let env = read_env_map(env_path)?;
+    let creds = parse_lighter_creds_from_env_map(&cfg, &env)?;
+    let domain = creds.domain()?;
+    let base_url = domain.rest_url();
+    let account_index = creds.account_index();
+    let market_id = cfg.arm.market_id;
+    let clock = SystemClock;
+    let now_ms = clock.now_unix_ms();
+    let http = build_http_client()?;
+
+    let mut report = PreflightReport::new("lighter_queue_mm", &cfg.network, "canary_preflight");
+
+    // 1. Live contract metadata check (symbol, active perp, decimals, min base/quote, IM fraction)
+    let meta = fetch_contract_meta(&http, base_url, market_id, None, now_ms).await?;
+    let imf_bps = verify_contract_meta(&cfg, &meta)?;
     report.push(
         "contract_meta",
         true,
         format!(
-            "{} mkt={} active perp (px_dec={}, sz_dec={}, min_base={live_min_base}, min_quote={live_min_quote}, imf={:?})",
-            meta.symbol,
-            market_id,
-            meta.price_decimals,
-            meta.size_decimals,
-            meta.default_initial_margin_fraction
+            "{} mkt={} active perp (px_dec={}, sz_dec={}, imf={imf_bps:.0}bps)",
+            meta.symbol, market_id, meta.price_decimals, meta.size_decimals
         ),
     );
 
@@ -197,23 +251,14 @@ pub async fn run_canary_preflight(
         ),
     );
 
-    let imf_bps = meta.default_initial_margin_fraction.unwrap_or(5_000) as f64;
-    let worst_case_im_usd = cfg.arm.strategy.max_position_notional_usd * (imf_bps / 10_000.0);
-    let allowed_im_usd = acct.available_balance_usd * cfg.max_total_im_fraction;
-    ensure!(
-        worst_case_im_usd <= allowed_im_usd,
-        "worst-case IM (${worst_case_im_usd:.2} = max_pos ${:.2} * imf {:.1}%) exceeds {:.0}% of available_balance (${:.2} -> cap ${allowed_im_usd:.2})",
-        cfg.arm.strategy.max_position_notional_usd,
-        imf_bps / 100.0,
-        cfg.max_total_im_fraction * 100.0,
-        acct.available_balance_usd
-    );
+    let (worst_case_im_usd, allowed_im_usd) =
+        verify_margin_fit(&cfg, acct.available_balance_usd, imf_bps)?;
     report.push(
         "initial_margin_fit",
         true,
         format!(
-            "worst_case_im=${worst_case_im_usd:.2} <= cap=${allowed_im_usd:.2} (avail=${:.2})",
-            acct.available_balance_usd
+            "worst_case_im=${worst_case_im_usd:.2} <= cap=${allowed_im_usd:.2} (avail=${:.2}, alloc=${:.2})",
+            acct.available_balance_usd, cfg.allocated_capital_usd
         ),
     );
 
@@ -244,43 +289,62 @@ pub async fn run_canary_preflight(
         ),
     );
 
-    // 4. Optional SHM feed availability check (non-fatal if feeder not running on offline host,
-    //    strict if shm_path exists)
+    // 4. SHM feed liveness, freshness, and forward clock-skew check
     let shm_info = if cfg.shm_path.exists() {
         let path_str = cfg.shm_path.to_str().context("non-UTF8 shm_path")?;
         let mut reader = ShmReader::open(path_str, NUM_SYMBOLS)?;
         let slots = reader.read_all_exchanges(cfg.arm.symbol_id);
-        let tgt = &slots[usize::from(cfg.arm.target_exchange_id)].1;
-        let tgt_ok = tgt.bid_price > 0.0 && tgt.ask_price > tgt.bid_price;
+        let check_now = clock.now_unix_ms();
+        let tgt = match decode_shm_slot(&slots, cfg.arm.target_exchange_id, cfg.arm.symbol_id) {
+            ShmSlotDecode::Valid(t) => t,
+            ShmSlotDecode::Empty | ShmSlotDecode::InvalidOrCrossed => {
+                bail!(
+                    "SHM target book (exch={}, sid={}) is empty or invalid",
+                    cfg.arm.target_exchange_id,
+                    cfg.arm.symbol_id
+                );
+            }
+        };
+        ensure!(
+            tgt.recv_ms <= check_now.saturating_add(cfg.max_venue_clock_skew_ms),
+            "SHM target book timestamp {} exceeds now {} by more than max_venue_clock_skew_ms={}",
+            tgt.recv_ms,
+            check_now,
+            cfg.max_venue_clock_skew_ms
+        );
+        let age_ms = check_now.saturating_sub(tgt.recv_ms);
+        ensure!(
+            age_ms <= cfg.arm.strategy.max_book_age_ms,
+            "SHM target book is stale ({age_ms}ms > max_book_age_ms={}ms)",
+            cfg.arm.strategy.max_book_age_ms
+        );
         let fresh_refs = cfg
             .arm
             .ref_exchange_ids
             .iter()
             .filter(|&&ex| {
-                let s = &slots[usize::from(ex)].1;
-                s.bid_price > 0.0 && s.ask_price > s.bid_price
+                matches!(
+                    decode_shm_slot(&slots, ex, cfg.arm.symbol_id),
+                    ShmSlotDecode::Valid(r)
+                        if r.recv_ms <= check_now.saturating_add(cfg.max_venue_clock_skew_ms)
+                )
             })
             .count();
-        ensure!(
-            tgt_ok,
-            "SHM target book (exch={}, sid={}) is empty or invalid",
-            cfg.arm.target_exchange_id,
-            cfg.arm.symbol_id
-        );
         report.push(
             "shm_feed",
             true,
             format!(
-                "target bid={:.4} ask={:.4}, active_refs={fresh_refs}/{}",
-                tgt.bid_price,
-                tgt.ask_price,
+                "target bid={:.4} ask={:.4} age={age_ms}ms, active_refs={fresh_refs}/{}",
+                tgt.bid,
+                tgt.ask,
                 cfg.arm.ref_exchange_ids.len()
             ),
         );
         json!({
             "present": true,
-            "target_bid": tgt.bid_price,
-            "target_ask": tgt.ask_price,
+            "target_bid": tgt.bid,
+            "target_ask": tgt.ask,
+            "age_ms": age_ms,
             "active_refs": fresh_refs,
         })
     } else {

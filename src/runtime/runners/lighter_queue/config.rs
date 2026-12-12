@@ -59,9 +59,6 @@ fn default_daily_loss_state_path() -> PathBuf {
 fn default_nonce_high_water_dir() -> PathBuf {
     PathBuf::from("state/lighter_queue_mm_nonces")
 }
-fn default_target_exchange_id() -> u8 {
-    EXCH_LIGHTER_ROBINHOOD
-}
 
 /// Per-market configuration for a single Lighter Queue-Priority MM arm.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,7 +67,6 @@ pub struct LighterQueueArmConfig {
     pub symbol: String,
     pub symbol_id: u16,
     pub market_id: i64,
-    #[serde(default = "default_target_exchange_id")]
     pub target_exchange_id: u8,
     pub ref_exchange_ids: Vec<u8>,
     pub price_decimals: u8,
@@ -308,8 +304,8 @@ impl LighterQueueMmConfig {
             "rest_reconcile_interval_ms must be in 1000..=60000"
         );
         ensure!(
-            (60..=3_600).contains(&self.quote_expiry_secs),
-            "quote_expiry_secs must be in 60..=3600"
+            (300..=3_600).contains(&self.quote_expiry_secs),
+            "quote_expiry_secs must be in 300..=3600 (Lighter pinned signer minimum is 300s)"
         );
         ensure!(
             (1..=40).contains(&self.max_tx_per_min),
@@ -356,6 +352,10 @@ impl LighterQueueMmConfig {
         ensure!(
             confirm_live_canary,
             "refusing live execution: missing explicit --confirm-live-canary CLI flag"
+        );
+        ensure!(
+            self.use_lighter_ws,
+            "refusing live execution: use_lighter_ws must be true for authoritative live fill/order tracking"
         );
         Ok(())
     }

@@ -1,11 +1,11 @@
 use super::cli::{Command, parse_command};
 use super::config::{LighterQueueArmConfig, LighterQueueMmConfig};
 use super::live::{TickSource, run_canary_live_with_api};
-use super::oms::{LighterQueueOms, OmsCommand, SideSlot};
-use super::preflight::run_check;
+use super::oms::{LighterQueueOms, OmsCommand, SideSlot, TargetBookPoll};
+use super::preflight::{run_check, verify_contract_meta, verify_margin_fit};
 use super::venue::{
-    CancelOutcome, PlaceOutcome, PrivateDrainSnapshot, QueueActiveOrder, QueueFillEvent,
-    QueueVenueApi, VenueAccountSnap,
+    CancelOutcome, LighterContractMeta, OrderLookupStatus, PlaceOutcome, PrivateDrainSnapshot,
+    QueueActiveOrder, QueueFillEvent, QueueVenueApi, VenueAccountSnap,
 };
 use crate::config::{EXCH_ARCUS, EXCH_LIGHTER, EXCH_LIGHTER_ROBINHOOD, EXCH_TRADEXYZ};
 use crate::execution::ExecutionJournal;
@@ -175,14 +175,18 @@ struct MockOrder {
 struct MockState {
     account_type: Option<i64>,
     equity_usd: f64,
+    available_balance_usd: f64,
+    imf_bps: f64,
     position: f64,
     bbo: (f64, f64),
     entry_blocked: bool,
     reject_next_as_alo: bool,
     fail_next_cancel: bool,
     fail_flatten: bool,
+    uncertain_flatten_ioc: bool,
+    last_ref_band_mid: Option<f64>,
     orders: HashMap<i64, MockOrder>,
-    terminals: HashMap<i64, String>,
+    terminals: HashMap<i64, (String, Option<f64>, Option<f64>)>,
     pending_fills: Vec<QueueFillEvent>,
     next_trade_id: i64,
     places: usize,
@@ -201,12 +205,16 @@ impl MockVenueApi {
             state: Mutex::new(MockState {
                 account_type: Some(0),
                 equity_usd,
+                available_balance_usd: equity_usd,
+                imf_bps: 5_000.0,
                 position: 0.0,
                 bbo,
                 entry_blocked: false,
                 reject_next_as_alo: false,
                 fail_next_cancel: false,
                 fail_flatten: false,
+                uncertain_flatten_ioc: false,
+                last_ref_band_mid: None,
                 orders: HashMap::new(),
                 terminals: HashMap::new(),
                 pending_fills: Vec::new(),
@@ -223,7 +231,8 @@ impl MockVenueApi {
         let mut st = self.state.lock();
         let coi = st.orders.values().find(|o| o.side == side).map(|o| o.coi)?;
         let ord = st.orders.remove(&coi)?;
-        st.terminals.insert(coi, "filled".to_owned());
+        st.terminals
+            .insert(coi, ("filled".to_owned(), Some(ord.qty), Some(ord.price)));
         st.position += match ord.side {
             QuoteSide::Bid => ord.qty,
             QuoteSide::Ask => -ord.qty,
@@ -241,6 +250,42 @@ impl MockVenueApi {
         });
         Some(coi)
     }
+
+    fn simulate_partial_fills(
+        &self,
+        side: QuoteSide,
+        slices: &[(f64, f64)],
+        now_ms: u64,
+    ) -> Option<i64> {
+        let mut st = self.state.lock();
+        let coi = st.orders.values().find(|o| o.side == side).map(|o| o.coi)?;
+        let ord = st.orders.remove(&coi)?;
+        let mut cum_qty = 0.0;
+        let mut cum_notional = 0.0;
+        for (idx, &(sz, px)) in slices.iter().enumerate() {
+            cum_qty += sz;
+            cum_notional += sz * px;
+            st.position += match ord.side {
+                QuoteSide::Bid => sz,
+                QuoteSide::Ask => -sz,
+            };
+            st.next_trade_id += 1;
+            let tid = st.next_trade_id;
+            st.pending_fills.push(QueueFillEvent {
+                trade_id: tid,
+                coi: Some(coi),
+                side: ord.side,
+                price: px,
+                size: sz,
+                fee_usd: 0.0,
+                timestamp_ms: now_ms + idx as u64,
+            });
+        }
+        let vwap = (cum_qty > 0.0).then_some(cum_notional / cum_qty);
+        st.terminals
+            .insert(coi, ("filled".to_owned(), Some(cum_qty), vwap));
+        Some(coi)
+    }
 }
 
 #[async_trait]
@@ -253,6 +298,13 @@ impl QueueVenueApi for MockVenueApi {
     }
     fn is_waf_tripped(&self) -> bool {
         false
+    }
+    async fn verify_startup_contract(
+        &self,
+        _cfg: &LighterQueueMmConfig,
+        _now_ms: u64,
+    ) -> Result<f64> {
+        Ok(self.state.lock().imf_bps)
     }
     async fn wait_ws_ready(&self, _timeout: Duration) -> Result<bool> {
         Ok(true)
@@ -279,22 +331,34 @@ impl QueueVenueApi for MockVenueApi {
             position_tx_time: None,
         }
     }
-    async fn terminal_order_status(&self, coi: i64, _now_ms: u64) -> Result<Option<String>> {
-        Ok(self.state.lock().terminals.get(&coi).cloned())
+    async fn lookup_order_status(&self, coi: i64, _now_ms: u64) -> Result<OrderLookupStatus> {
+        let st = self.state.lock();
+        if st.orders.contains_key(&coi) {
+            return Ok(OrderLookupStatus::Live);
+        }
+        if let Some((status, filled_qty, avg_price)) = st.terminals.get(&coi).cloned() {
+            return Ok(OrderLookupStatus::Terminal {
+                status,
+                filled_qty,
+                avg_price,
+            });
+        }
+        Ok(OrderLookupStatus::NotFoundOnVenue)
     }
     async fn active_orders_count(&self, _now_ms: u64) -> Result<usize> {
         Ok(self.state.lock().orders.len())
     }
     async fn position_and_equity(
         &self,
-        include_equity: bool,
+        authoritative_rest: bool,
         _now_ms: u64,
     ) -> Result<VenueAccountSnap> {
         let st = self.state.lock();
         Ok(VenueAccountSnap {
             account_type: st.account_type,
             position_qty: st.position,
-            equity_usd: include_equity.then_some(st.equity_usd),
+            equity_usd: authoritative_rest.then_some(st.equity_usd),
+            available_balance_usd: authoritative_rest.then_some(st.available_balance_usd),
             transaction_time: None,
         })
     }
@@ -344,7 +408,7 @@ impl QueueVenueApi for MockVenueApi {
     async fn place_reduce_only_ioc(
         &self,
         side: QuoteSide,
-        _limit_price: f64,
+        limit_price: f64,
         qty: f64,
         _now_ms: u64,
         on_signed: &mut (dyn FnMut(i64) -> Result<()> + Send),
@@ -359,6 +423,12 @@ impl QueueVenueApi for MockVenueApi {
         }
         let mut st = self.state.lock();
         st.iocs += 1;
+        if st.uncertain_flatten_ioc {
+            return PlaceOutcome::Uncertain {
+                coi: Some(coi),
+                message: "simulated uncertain flatten IOC".to_owned(),
+            };
+        }
         if st.fail_flatten {
             return PlaceOutcome::Rejected {
                 coi: Some(coi),
@@ -374,7 +444,8 @@ impl QueueVenueApi for MockVenueApi {
         if st.position.abs() < 1e-6 {
             st.position = 0.0;
         }
-        st.terminals.insert(coi, "filled".to_owned());
+        st.terminals
+            .insert(coi, ("filled".to_owned(), Some(qty), Some(limit_price)));
         PlaceOutcome::Accepted { coi }
     }
     async fn cancel_order(
@@ -392,13 +463,18 @@ impl QueueVenueApi for MockVenueApi {
             };
         }
         if st.orders.remove(&coi).is_some() {
-            st.terminals.insert(coi, "canceled".to_owned());
+            st.terminals
+                .insert(coi, ("canceled".to_owned(), Some(0.0), None));
             CancelOutcome::Submitted
-        } else if let Some(status) = st.terminals.get(&coi).cloned() {
-            CancelOutcome::AlreadyTerminal { status }
-        } else {
+        } else if let Some((status, filled_qty, avg_price)) = st.terminals.get(&coi).cloned() {
             CancelOutcome::AlreadyTerminal {
-                status: "canceled".to_owned(),
+                status,
+                filled_qty,
+                avg_price,
+            }
+        } else {
+            CancelOutcome::Failed {
+                message: "order not found".to_owned(),
             }
         }
     }
@@ -407,12 +483,17 @@ impl QueueVenueApi for MockVenueApi {
         let keys: Vec<i64> = st.orders.keys().copied().collect();
         for k in keys {
             st.orders.remove(&k);
-            st.terminals.insert(k, "canceled".to_owned());
+            st.terminals
+                .insert(k, ("canceled".to_owned(), Some(0.0), None));
         }
         Ok(())
     }
     fn set_max_worst_case_position(&self, _max_base: f64) {}
-    fn set_reference_price_band(&self, _ref_mid: Option<f64>, _max_band_bps: f64) {}
+    fn set_reference_price_band(&self, ref_mid: Option<f64>, _max_band_bps: f64) {
+        if let Some(m) = ref_mid {
+            self.state.lock().last_ref_band_mid = Some(m);
+        }
+    }
 }
 
 type ScriptedStep = (u64, f64, f64, Option<Box<dyn FnOnce() + Send>>);
@@ -428,7 +509,7 @@ impl TickSource for ScriptedTicks {
         _cfg: &LighterQueueMmConfig,
         oms: &mut LighterQueueOms,
         now_ms: u64,
-    ) -> (Option<VenueBookUpdate>, Vec<OmsCommand>) {
+    ) -> (TargetBookPoll, Vec<OmsCommand>) {
         if let Some((dt, bid, ask, hook)) = self.steps.pop_front() {
             self.clock.advance(dt);
             let t = self.clock.now_unix_ms();
@@ -437,7 +518,7 @@ impl TickSource for ScriptedTicks {
             }
             let _ = oms.on_reference_bbo(EXCH_ARCUS, bid, 5.0, ask, 5.0, t, t);
             return (
-                Some(VenueBookUpdate {
+                TargetBookPoll::Valid(VenueBookUpdate {
                     bids: vec![(bid, 2.0)],
                     asks: vec![(ask, 2.0)],
                     received_at_ms: t,
@@ -448,7 +529,7 @@ impl TickSource for ScriptedTicks {
         }
         self.clock.advance(50);
         (
-            Some(VenueBookUpdate {
+            TargetBookPoll::Valid(VenueBookUpdate {
                 bids: vec![(690.00, 2.0)],
                 asks: vec![(690.20, 2.0)],
                 received_at_ms: now_ms,
@@ -512,8 +593,13 @@ fn cli_and_config_validation_fail_closed() {
 fn oms_fill_precedence_idempotency_and_lead_shield_cancel() {
     let dir = temp_dir("oms");
     let cfg = sample_config(&dir);
-    let mut oms =
-        LighterQueueOms::new(cfg.arm.clone(), cfg.max_price_band_bps, None).expect("init oms");
+    let mut oms = LighterQueueOms::new(
+        cfg.arm.clone(),
+        cfg.max_price_band_bps,
+        cfg.max_venue_clock_skew_ms,
+        None,
+    )
+    .expect("init oms");
     let t0 = 1_800_000_000_000_u64;
     let book = VenueBookUpdate {
         bids: vec![(690.00, 2.0)],
@@ -521,10 +607,10 @@ fn oms_fill_precedence_idempotency_and_lead_shield_cancel() {
         received_at_ms: t0,
         source_ms: Some(t0),
     };
-    let _ = oms.evaluate_tick(Some(book), t0, false, 0.0, false, false);
+    let _ = oms.evaluate_tick(TargetBookPoll::Valid(book), t0, false, 0.0, false, false);
 
     // PlacePending -> Resting -> CancelPending -> Fill takes strict precedence!
-    oms.record_place_pending(QuoteSide::Bid, 1001, 690.01, 0.0434, false, t0)
+    oms.record_place_pending(QuoteSide::Bid, 1001, 690.01, 0.0434, false, false, t0)
         .expect("place pending");
     oms.on_order_resting(1001, Some(9001));
     assert!(matches!(
@@ -549,33 +635,45 @@ fn oms_fill_precedence_idempotency_and_lead_shield_cancel() {
 
     // Cancel sent -> fill arrives during CancelPending -> fill wins and deduplicates!
     oms.record_cancel_pending(1001, t0 + 55);
-    assert!(oms.on_fill(
-        777,
-        Some(1001),
-        QuoteSide::Bid,
-        690.01,
-        0.0434,
-        0.0,
-        t0 + 60
-    ));
-    assert!(!oms.on_fill(
-        777,
-        Some(1001),
-        QuoteSide::Bid,
-        690.01,
-        0.0434,
-        0.0,
-        t0 + 61
-    ));
+    assert!(
+        oms.on_fill(
+            777,
+            Some(1001),
+            QuoteSide::Bid,
+            690.01,
+            0.0434,
+            0.0,
+            t0 + 60
+        )
+        .applied
+    );
+    assert!(
+        !oms.on_fill(
+            777,
+            Some(1001),
+            QuoteSide::Bid,
+            690.01,
+            0.0434,
+            0.0,
+            t0 + 61
+        )
+        .applied
+    );
     assert!(oms.bid_slot().is_empty());
     assert!((oms.position_qty() - 0.0434).abs() < 1e-9);
 
     // Closing sell fill realizes profit cleanly.
-    assert!(oms.on_fill(778, None, QuoteSide::Ask, 690.19, 0.0434, 0.0, t0 + 200));
+    assert!(
+        oms.on_fill(778, None, QuoteSide::Ask, 690.19, 0.0434, 0.0, t0 + 200)
+            .applied
+    );
     assert!(oms.position_qty().abs() < 1e-9);
     assert!(oms.realized_pnl_usd() > 0.007);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[path = "tests_oms_regressions.rs"]
+mod oms_regressions;
 
 #[path = "tests_live.rs"]
 mod live_tests;

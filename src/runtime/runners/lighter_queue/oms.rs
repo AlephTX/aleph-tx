@@ -3,13 +3,23 @@
 //!
 //! Safety invariants:
 //!   1. At most ONE active order slot per side (`Empty | PlacePending | Resting | CancelPending`).
-//!      `PlacePending` and `CancelPending` strictly block new opening `PlaceAlo` on that side.
+//!      `PlacePending` and `CancelPending` strictly block new opening `PlaceAlo` on that side,
+//!      and both `PlacePending` and `Resting` are eligible for defensive cancellation.
 //!   2. `on_fill` takes strict precedence over `CancelPending`, deduplicates by `trade_id`,
-//!      and updates `confirmed_pos`, `avg_entry_price`, `realized_pnl_usd`, and engine markout state.
+//!      tracks cumulative filled quantity and VWAP across maker slots and `InflightIoc`, and
+//!      updates `pos_qty`, `avg_entry_price`, `realized_pnl_usd`, and engine markout state.
 //!   3. Opening `PlaceAlo` is checked against worst-case directional exposure, non-crossing price,
 //!      fat-finger price band, min base/quote thresholds, and `DefenseFsm` admission.
 //!   4. `LeadVenueCancelShield` evaluates every fresh reference BBO update and immediately returns
-//!      endangered resting orders to cancel without waiting for the target tick.
+//!      endangered opening orders (`PlacePending` or `Resting`) to cancel on the cancel lane.
+
+#[path = "oms_types.rs"]
+mod types;
+pub use types::{
+    FillApplyResult, InflightIoc, MaturedMarkoutEvent, OmsCommand, OmsCounters, SideSlot,
+    TargetBookPoll,
+};
+use types::{PendingMarkoutSample, RefVenueSlot};
 
 use super::config::LighterQueueArmConfig;
 use crate::order_budget::OrderIntentClass;
@@ -24,182 +34,33 @@ use crate::strategy::track03_shield::{
     DirectionalSweepTracker, LeadVenueCancelShield, RefWindowAnchor,
 };
 use anyhow::{Result, ensure};
-use serde::Serialize;
 use std::collections::{HashSet, VecDeque};
 
 const MAX_SEEN_TRADE_IDS: usize = 4_096;
 const MAX_PENDING_MARKOUTS: usize = 256;
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum SideSlot {
-    Empty,
-    PlacePending {
-        coi: i64,
-        price: f64,
-        qty: f64,
-        filled_qty: f64,
-        reduce_only: bool,
-        placed_at_ms: u64,
-    },
-    Resting {
-        coi: i64,
-        order_index: Option<i64>,
-        price: f64,
-        qty: f64,
-        filled_qty: f64,
-        reduce_only: bool,
-        placed_at_ms: u64,
-    },
-    CancelPending {
-        coi: i64,
-        order_index: Option<i64>,
-        price: f64,
-        qty: f64,
-        filled_qty: f64,
-        reduce_only: bool,
-        placed_at_ms: u64,
-        cancel_sent_ms: u64,
-    },
-}
-
-impl SideSlot {
-    pub fn is_empty(&self) -> bool {
-        matches!(self, Self::Empty)
-    }
-
-    pub fn coi(&self) -> Option<i64> {
-        match self {
-            Self::Empty => None,
-            Self::PlacePending { coi, .. }
-            | Self::Resting { coi, .. }
-            | Self::CancelPending { coi, .. } => Some(*coi),
-        }
-    }
-
-    pub fn order_index(&self) -> Option<i64> {
-        match self {
-            Self::Empty | Self::PlacePending { .. } => None,
-            Self::Resting { order_index, .. } | Self::CancelPending { order_index, .. } => {
-                *order_index
-            }
-        }
-    }
-
-    pub fn remaining_qty(&self) -> f64 {
-        match self {
-            Self::Empty => 0.0,
-            Self::PlacePending {
-                qty, filled_qty, ..
-            }
-            | Self::Resting {
-                qty, filled_qty, ..
-            }
-            | Self::CancelPending {
-                qty, filled_qty, ..
-            } => (qty - filled_qty).max(0.0),
-        }
-    }
-
-    pub fn is_reduce_only(&self) -> bool {
-        match self {
-            Self::Empty => false,
-            Self::PlacePending { reduce_only, .. }
-            | Self::Resting { reduce_only, .. }
-            | Self::CancelPending { reduce_only, .. } => *reduce_only,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum OmsCommand {
-    CancelOrder {
-        coi: i64,
-        order_index: Option<i64>,
-        side: QuoteSide,
-        reason: &'static str,
-    },
-    PlaceAlo {
-        side: QuoteSide,
-        price: f64,
-        qty: f64,
-        reduce_only: bool,
-    },
-    PlaceReduceOnlyIoc {
-        side: QuoteSide,
-        limit_price: f64,
-        qty: f64,
-        reason: &'static str,
-    },
-    Halt {
-        reason: &'static str,
-    },
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct MaturedMarkoutEvent {
-    pub trade_id: i64,
-    pub side: &'static str,
-    pub fill_price: f64,
-    pub fill_qty: f64,
-    pub horizon_ms: u64,
-    pub fill_ts_ms: u64,
-    pub eval_ts_ms: u64,
-    pub eval_mid: f64,
-    pub markout_bps: f64,
-}
-
-#[derive(Debug, Clone)]
-struct PendingMarkoutSample {
-    trade_id: i64,
-    side: QuoteSide,
-    fill_price: f64,
-    fill_qty: f64,
-    fill_ts_ms: u64,
-    horizon_ms: u64,
-}
-
-#[derive(Debug, Clone)]
-struct RefVenueSlot {
-    exchange_id: u8,
-    venue_id: String,
-    anchor: RefWindowAnchor,
-    last_touch: Option<(u64, f64, f64, f64, f64)>,
-    book: Option<ReferenceBookUpdate>,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct OmsCounters {
-    pub ticks: u64,
-    pub places_submitted: u64,
-    pub cancels_submitted: u64,
-    pub shield_cancels: u64,
-    pub alo_rejects: u64,
-    pub fills: u64,
-    pub ioc_flattens: u64,
-    pub defense_blocked_entries: u64,
-    pub exposure_blocked_entries: u64,
-    pub price_band_blocked_entries: u64,
-    pub stale_book_cancels: u64,
-    pub reconcile_drifts: u64,
-    pub total_maker_notional_usd: f64,
-    pub total_fees_usd: f64,
-}
+const IOC_COOLDOWN_MS: u64 = 600;
+const SUB_MIN_REDUCE_ONLY_ALO_BACKOFF_MS: u64 = 5_000;
 
 /// Complete single-market OMS + strategy coordinator for `lighter_queue_mm`.
 pub struct LighterQueueOms {
     arm: LighterQueueArmConfig,
     max_price_band_bps: f64,
+    max_venue_clock_skew_ms: u64,
     engine: QueuePriorityMmEngine,
     lead_shield: Option<LeadVenueCancelShield>,
     defense: DefenseFsm,
     empty_sweeps: DirectionalSweepTracker,
     ref_slots: Vec<RefVenueSlot>,
     last_target_book: Option<VenueBookUpdate>,
+    first_tick_ms: Option<u64>,
     last_tick_ms: u64,
     last_target_recv_ms: u64,
 
     bid_slot: SideSlot,
     ask_slot: SideSlot,
+    inflight_ioc: Option<InflightIoc>,
+    next_ioc_allowed_ms: u64,
+    reduce_only_alo_blocked_until_ms: u64,
     pos_qty: f64,
     avg_entry_price: f64,
     realized_pnl_usd: f64,
@@ -217,6 +78,7 @@ impl LighterQueueOms {
     pub fn new(
         arm: LighterQueueArmConfig,
         max_price_band_bps: f64,
+        max_venue_clock_skew_ms: u64,
         defense_cfg: Option<DefenseFsmConfig>,
     ) -> Result<Self> {
         let engine = QueuePriorityMmEngine::new(arm.strategy.clone())
@@ -238,16 +100,21 @@ impl LighterQueueOms {
         Ok(Self {
             arm,
             max_price_band_bps,
+            max_venue_clock_skew_ms,
             engine,
             lead_shield,
             defense,
             empty_sweeps: DirectionalSweepTracker::new(),
             ref_slots,
             last_target_book: None,
+            first_tick_ms: None,
             last_tick_ms: 0,
             last_target_recv_ms: 0,
             bid_slot: SideSlot::Empty,
             ask_slot: SideSlot::Empty,
+            inflight_ioc: None,
+            next_ioc_allowed_ms: 0,
+            reduce_only_alo_blocked_until_ms: 0,
             pos_qty: 0.0,
             avg_entry_price: 0.0,
             realized_pnl_usd: 0.0,
@@ -316,18 +183,24 @@ impl LighterQueueOms {
         &self.ask_slot
     }
 
+    pub fn inflight_ioc(&self) -> Option<&InflightIoc> {
+        self.inflight_ioc.as_ref()
+    }
+
     pub fn has_any_order(&self) -> bool {
-        !self.bid_slot.is_empty() || !self.ask_slot.is_empty()
+        !self.bid_slot.is_empty() || !self.ask_slot.is_empty() || self.inflight_ioc.is_some()
     }
 
     pub fn has_pending_inflight(&self) -> bool {
-        matches!(
-            self.bid_slot,
-            SideSlot::PlacePending { .. } | SideSlot::CancelPending { .. }
-        ) || matches!(
-            self.ask_slot,
-            SideSlot::PlacePending { .. } | SideSlot::CancelPending { .. }
-        )
+        self.inflight_ioc.is_some()
+            || matches!(
+                self.bid_slot,
+                SideSlot::PlacePending { .. } | SideSlot::CancelPending { .. }
+            )
+            || matches!(
+                self.ask_slot,
+                SideSlot::PlacePending { .. } | SideSlot::CancelPending { .. }
+            )
     }
 
     pub fn last_target_mid(&self) -> Option<f64> {
@@ -338,6 +211,19 @@ impl LighterQueueOms {
 
     pub fn last_target_bbo(&self) -> Option<(f64, f64)> {
         let book = self.last_target_book.as_ref()?;
+        let (b, _) = book.best_bid()?;
+        let (a, _) = book.best_ask()?;
+        Some((b, a))
+    }
+
+    /// Return cached target BBO only when its timestamp is within `max_book_age_ms` of `now_ms`.
+    pub fn fresh_target_bbo(&self, now_ms: u64) -> Option<(f64, f64)> {
+        let book = self.last_target_book.as_ref()?;
+        if !book.is_valid()
+            || now_ms.saturating_sub(book.received_at_ms) > self.arm.strategy.max_book_age_ms
+        {
+            return None;
+        }
         let (b, _) = book.best_bid()?;
         let (a, _) = book.best_ask()?;
         Some((b, a))
@@ -357,107 +243,8 @@ impl LighterQueueOms {
         }
     }
 
-    /// Update a reference venue BBO and immediately evaluate `LeadVenueCancelShield`.
-    /// Returns any immediate defensive cancels to send on the cancel lane.
-    #[allow(clippy::too_many_arguments)]
-    pub fn on_reference_bbo(
-        &mut self,
-        exchange_id: u8,
-        bid: f64,
-        bid_sz: f64,
-        ask: f64,
-        ask_sz: f64,
-        recv_ms: u64,
-        now_ms: u64,
-    ) -> Vec<OmsCommand> {
-        if !bid.is_finite()
-            || !ask.is_finite()
-            || !bid_sz.is_finite()
-            || !ask_sz.is_finite()
-            || bid <= 0.0
-            || ask <= bid
-            || bid_sz <= 0.0
-            || ask_sz <= 0.0
-        {
-            return Vec::new();
-        }
-        let Some(slot_idx) = self
-            .ref_slots
-            .iter()
-            .position(|s| s.exchange_id == exchange_id)
-        else {
-            return Vec::new();
-        };
-        let sample = (recv_ms, bid, ask, bid_sz, ask_sz);
-        if self.ref_slots[slot_idx].last_touch == Some(sample) {
-            return Vec::new();
-        }
-        self.ref_slots[slot_idx].last_touch = Some(sample);
-        self.ref_slots[slot_idx].book = Some(ReferenceBookUpdate {
-            venue_id: self.ref_slots[slot_idx].venue_id.clone(),
-            bid,
-            ask,
-            received_at_ms: recv_ms,
-        });
-
-        let Some(shield) = self.lead_shield else {
-            return Vec::new();
-        };
-        let scfg = shield.cfg();
-        let Some(obs) = self.ref_slots[slot_idx]
-            .anchor
-            .observe(now_ms, bid, ask, bid_sz, ask_sz, &scfg)
-        else {
-            return Vec::new();
-        };
-        let Some(target_bbo) = self.last_target_bbo() else {
-            return Vec::new();
-        };
-        let (drop_bid, rise_ask) = shield.evaluate_anchor_action(
-            &mut self.ref_slots[slot_idx].anchor,
-            &self.empty_sweeps,
-            &self.empty_sweeps,
-            target_bbo,
-            now_ms,
-            Some(obs),
-        );
-        let mut cmds = Vec::new();
-        if drop_bid
-            && let SideSlot::Resting {
-                coi,
-                order_index,
-                reduce_only: false,
-                ..
-            } = self.bid_slot
-        {
-            self.counters.shield_cancels += 1;
-            cmds.push(OmsCommand::CancelOrder {
-                coi,
-                order_index,
-                side: QuoteSide::Bid,
-                reason: "lead_cancel_shield_bid",
-            });
-        }
-        if rise_ask
-            && let SideSlot::Resting {
-                coi,
-                order_index,
-                reduce_only: false,
-                ..
-            } = self.ask_slot
-        {
-            self.counters.shield_cancels += 1;
-            cmds.push(OmsCommand::CancelOrder {
-                coi,
-                order_index,
-                side: QuoteSide::Ask,
-                reason: "lead_cancel_shield_ask",
-            });
-        }
-        cmds
-    }
-
     /// Record that a `PlaceAlo` order was signed and is being dispatched on `side`.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_place_pending(
         &mut self,
         side: QuoteSide,
@@ -465,6 +252,7 @@ impl LighterQueueOms {
         price: f64,
         qty: f64,
         reduce_only: bool,
+        uncertain: bool,
         now_ms: u64,
     ) -> Result<()> {
         ensure!(
@@ -476,80 +264,206 @@ impl LighterQueueOms {
             price,
             qty,
             filled_qty: 0.0,
+            filled_notional: 0.0,
             reduce_only,
+            uncertain,
             placed_at_ms: now_ms,
+            next_cancel_retry_ms: 0,
         };
         self.counters.places_submitted += 1;
         Ok(())
     }
 
+    /// Record an in-flight reduce-only IOC so the main loop suppresses duplicate IOCs across
+    /// Lighter's taker speedbump and reconciles its terminal state cleanly.
+    pub fn record_inflight_ioc(
+        &mut self,
+        coi: i64,
+        side: QuoteSide,
+        qty: f64,
+        uncertain: bool,
+        now_ms: u64,
+    ) {
+        self.inflight_ioc = Some(InflightIoc {
+            coi,
+            side,
+            qty,
+            filled_qty: 0.0,
+            filled_notional: 0.0,
+            sent_at_ms: now_ms,
+            uncertain,
+        });
+        self.next_ioc_allowed_ms = now_ms.saturating_add(IOC_COOLDOWN_MS);
+    }
+
+    pub fn defer_ioc_retry(&mut self, next_allowed_ms: u64) {
+        self.next_ioc_allowed_ms = self.next_ioc_allowed_ms.max(next_allowed_ms);
+    }
+
     /// Confirm an order is resting on the exchange book (called on WS ack / active order snapshot).
     pub fn on_order_resting(&mut self, coi: i64, order_index: Option<i64>) {
         for side in [QuoteSide::Bid, QuoteSide::Ask] {
-            let matched = match self.slot_ref(side) {
+            match *self.slot_ref(side) {
                 SideSlot::PlacePending {
                     coi: c,
                     price,
                     qty,
                     filled_qty,
+                    filled_notional,
                     reduce_only,
                     placed_at_ms,
-                } if *c == coi => Some((*price, *qty, *filled_qty, *reduce_only, *placed_at_ms)),
+                    next_cancel_retry_ms,
+                    ..
+                } if c == coi => {
+                    *self.slot_mut(side) = SideSlot::Resting {
+                        coi,
+                        order_index,
+                        price,
+                        qty,
+                        filled_qty,
+                        filled_notional,
+                        reduce_only,
+                        placed_at_ms,
+                        next_cancel_retry_ms,
+                    };
+                    self.engine.on_alo_accepted(side);
+                    return;
+                }
                 SideSlot::Resting {
                     coi: c,
                     order_index: None,
                     price,
                     qty,
                     filled_qty,
+                    filled_notional,
                     reduce_only,
                     placed_at_ms,
-                } if *c == coi && order_index.is_some() => {
-                    Some((*price, *qty, *filled_qty, *reduce_only, *placed_at_ms))
+                    next_cancel_retry_ms,
+                } if c == coi && order_index.is_some() => {
+                    *self.slot_mut(side) = SideSlot::Resting {
+                        coi,
+                        order_index,
+                        price,
+                        qty,
+                        filled_qty,
+                        filled_notional,
+                        reduce_only,
+                        placed_at_ms,
+                        next_cancel_retry_ms,
+                    };
+                    return;
                 }
-                _ => None,
-            };
-            if let Some((price, qty, filled_qty, reduce_only, placed_at_ms)) = matched {
-                *self.slot_mut(side) = SideSlot::Resting {
-                    coi,
-                    order_index,
+                SideSlot::CancelPending {
+                    coi: c,
+                    order_index: None,
                     price,
                     qty,
                     filled_qty,
+                    filled_notional,
                     reduce_only,
+                    uncertain,
                     placed_at_ms,
-                };
-                self.engine.on_alo_accepted(side);
-                return;
+                    cancel_sent_ms,
+                    ..
+                } if c == coi && order_index.is_some() => {
+                    *self.slot_mut(side) = SideSlot::CancelPending {
+                        coi,
+                        order_index,
+                        price,
+                        qty,
+                        filled_qty,
+                        filled_notional,
+                        reduce_only,
+                        was_place_pending: false,
+                        uncertain,
+                        placed_at_ms,
+                        cancel_sent_ms,
+                    };
+                    return;
+                }
+                _ => {}
             }
         }
     }
 
-    /// Record that a cancel request has been dispatched for `coi`.
+    /// Record that a cancel request has been dispatched for a `Resting` or `PlacePending` `coi`.
     pub fn record_cancel_pending(&mut self, coi: i64, now_ms: u64) {
         for side in [QuoteSide::Bid, QuoteSide::Ask] {
-            if let SideSlot::Resting {
-                coi: c,
-                order_index,
-                price,
-                qty,
-                filled_qty,
-                reduce_only,
-                placed_at_ms,
-            } = *self.slot_ref(side)
-                && c == coi
-            {
-                *self.slot_mut(side) = SideSlot::CancelPending {
+            let next = match *self.slot_ref(side) {
+                SideSlot::Resting {
                     coi: c,
                     order_index,
                     price,
                     qty,
                     filled_qty,
+                    filled_notional,
                     reduce_only,
                     placed_at_ms,
+                    ..
+                } if c == coi => Some(SideSlot::CancelPending {
+                    coi: c,
+                    order_index,
+                    price,
+                    qty,
+                    filled_qty,
+                    filled_notional,
+                    reduce_only,
+                    was_place_pending: false,
+                    uncertain: false,
+                    placed_at_ms,
                     cancel_sent_ms: now_ms,
-                };
+                }),
+                SideSlot::PlacePending {
+                    coi: c,
+                    price,
+                    qty,
+                    filled_qty,
+                    filled_notional,
+                    reduce_only,
+                    uncertain,
+                    placed_at_ms,
+                    ..
+                } if c == coi => Some(SideSlot::CancelPending {
+                    coi: c,
+                    order_index: None,
+                    price,
+                    qty,
+                    filled_qty,
+                    filled_notional,
+                    reduce_only,
+                    was_place_pending: true,
+                    uncertain,
+                    placed_at_ms,
+                    cancel_sent_ms: now_ms,
+                }),
+                _ => None,
+            };
+            if let Some(slot) = next {
+                *self.slot_mut(side) = slot;
                 self.counters.cancels_submitted += 1;
                 return;
+            }
+        }
+    }
+
+    /// Defer cancel emission for an active slot until `next_retry_ms` (e.g. quota denied).
+    pub fn defer_cancel_retry(&mut self, coi: i64, next_retry_ms: u64) {
+        for side in [QuoteSide::Bid, QuoteSide::Ask] {
+            match self.slot_mut(side) {
+                SideSlot::PlacePending {
+                    coi: c,
+                    next_cancel_retry_ms,
+                    ..
+                }
+                | SideSlot::Resting {
+                    coi: c,
+                    next_cancel_retry_ms,
+                    ..
+                } if *c == coi => {
+                    *next_cancel_retry_ms = (*next_cancel_retry_ms).max(next_retry_ms);
+                    return;
+                }
+                _ => {}
             }
         }
     }
@@ -566,13 +480,19 @@ impl LighterQueueOms {
         fill_qty: f64,
         fee_usd: f64,
         fill_ts_ms: u64,
-    ) -> bool {
+    ) -> FillApplyResult {
         if trade_id > 0 && self.seen_trade_ids.contains(&trade_id) {
-            return false;
+            return FillApplyResult {
+                applied: false,
+                completed_order: None,
+            };
         }
         if !fill_price.is_finite() || fill_price <= 0.0 || !fill_qty.is_finite() || fill_qty <= 0.0
         {
-            return false;
+            return FillApplyResult {
+                applied: false,
+                completed_order: None,
+            };
         }
         if trade_id > 0 {
             self.seen_trade_ids.insert(trade_id);
@@ -641,42 +561,71 @@ impl LighterQueueOms {
             });
         }
 
+        let mut completed_order = None;
         if let Some(target_coi) = coi {
             let slot = self.slot_mut(side);
-            let clear = match slot {
+            let slot_done = match slot {
                 SideSlot::PlacePending {
                     coi: c,
                     qty,
                     filled_qty,
+                    filled_notional,
                     ..
                 }
                 | SideSlot::Resting {
                     coi: c,
                     qty,
                     filled_qty,
+                    filled_notional,
                     ..
                 }
                 | SideSlot::CancelPending {
                     coi: c,
                     qty,
                     filled_qty,
+                    filled_notional,
                     ..
                 } if *c == target_coi => {
                     *filled_qty += fill_qty;
-                    *filled_qty + dust >= *qty
+                    *filled_notional += fill_price * fill_qty;
+                    if *filled_qty + dust >= *qty {
+                        Some((*filled_qty, *filled_notional / (*filled_qty).max(1e-12)))
+                    } else {
+                        None
+                    }
                 }
-                _ => false,
+                _ => None,
             };
-            if clear {
+            if let Some((cum_qty, vwap)) = slot_done {
                 *slot = SideSlot::Empty;
+                completed_order = Some((target_coi, cum_qty, vwap));
+            } else if let Some(ref mut ioc) = self.inflight_ioc
+                && ioc.coi == target_coi
+            {
+                ioc.filled_qty += fill_qty;
+                ioc.filled_notional += fill_price * fill_qty;
+                if ioc.filled_qty + dust >= ioc.qty {
+                    let cum_qty = ioc.filled_qty;
+                    let vwap = ioc.vwap().unwrap_or(fill_price);
+                    self.inflight_ioc = None;
+                    completed_order = Some((target_coi, cum_qty, vwap));
+                }
             }
         }
-        true
+        FillApplyResult {
+            applied: true,
+            completed_order,
+        }
     }
 
-    /// Revert a failed, rate-limited, or stale `CancelPending` slot back to `Resting` so the next
-    /// tick retries cancellation instead of leaving an untracked resting order on the exchange.
-    pub fn revert_cancel_pending_to_resting(&mut self, coi: i64, order_index: Option<i64>) {
+    /// Revert a failed, rate-limited, or stale `CancelPending` slot back to `PlacePending` or
+    /// `Resting` with a bounded retry backoff so it retries cleanly without 500 Hz storms.
+    pub fn revert_cancel_pending_to_active(
+        &mut self,
+        coi: i64,
+        order_index: Option<i64>,
+        next_retry_ms: u64,
+    ) {
         for side in [QuoteSide::Bid, QuoteSide::Ask] {
             if let SideSlot::CancelPending {
                 coi: c,
@@ -684,64 +633,109 @@ impl LighterQueueOms {
                 price,
                 qty,
                 filled_qty,
+                filled_notional,
                 reduce_only,
+                was_place_pending,
+                uncertain,
                 placed_at_ms,
                 ..
             } = *self.slot_ref(side)
                 && c == coi
             {
-                *self.slot_mut(side) = SideSlot::Resting {
-                    coi: c,
-                    order_index: order_index.or(existing_oi),
-                    price,
-                    qty,
-                    filled_qty,
-                    reduce_only,
-                    placed_at_ms,
+                let resolved_oi = order_index.or(existing_oi);
+                *self.slot_mut(side) = if was_place_pending && resolved_oi.is_none() {
+                    SideSlot::PlacePending {
+                        coi: c,
+                        price,
+                        qty,
+                        filled_qty,
+                        filled_notional,
+                        reduce_only,
+                        uncertain,
+                        placed_at_ms,
+                        next_cancel_retry_ms: next_retry_ms,
+                    }
+                } else {
+                    SideSlot::Resting {
+                        coi: c,
+                        order_index: resolved_oi,
+                        price,
+                        qty,
+                        filled_qty,
+                        filled_notional,
+                        reduce_only,
+                        placed_at_ms,
+                        next_cancel_retry_ms: next_retry_ms,
+                    }
                 };
                 return;
             }
         }
     }
 
-    /// Clear a slot upon confirmed terminal order status (`canceled`, `filled`, `expired`,
-    /// `rejected`, `canceled-post-only`). Returns cumulative `filled_qty` when matched and maps
-    /// PostOnly crossing rejects to `engine.on_alo_reject`.
-    pub fn on_order_terminal(&mut self, coi: i64, status: &str, now_ms: u64) -> Option<f64> {
+    /// Clear a maker slot or `inflight_ioc` upon confirmed terminal order status. Returns
+    /// `(cum_filled_qty, optional_vwap)` and maps PostOnly crossing rejects to `engine.on_alo_reject`.
+    pub fn on_order_terminal(
+        &mut self,
+        coi: i64,
+        status: &str,
+        now_ms: u64,
+    ) -> Option<(f64, Option<f64>)> {
         let lower = status.to_ascii_lowercase();
         let is_post_only_reject =
             lower.contains("post-only") || lower.contains("post_only") || lower.contains("alo");
         for side in [QuoteSide::Bid, QuoteSide::Ask] {
-            let matched_filled = match *self.slot_ref(side) {
+            let matched = match *self.slot_ref(side) {
                 SideSlot::PlacePending {
-                    coi: c, filled_qty, ..
+                    coi: c,
+                    filled_qty,
+                    filled_notional,
+                    ..
                 }
                 | SideSlot::Resting {
-                    coi: c, filled_qty, ..
+                    coi: c,
+                    filled_qty,
+                    filled_notional,
+                    ..
                 }
                 | SideSlot::CancelPending {
-                    coi: c, filled_qty, ..
-                } if c == coi => Some(filled_qty),
+                    coi: c,
+                    filled_qty,
+                    filled_notional,
+                    ..
+                } if c == coi => Some((
+                    filled_qty,
+                    (filled_qty > 0.0 && filled_notional > 0.0)
+                        .then_some(filled_notional / filled_qty),
+                )),
                 _ => None,
             };
-            if let Some(cum_filled) = matched_filled {
+            if let Some((cum_filled, vwap)) = matched {
                 *self.slot_mut(side) = SideSlot::Empty;
                 if is_post_only_reject {
                     self.counters.alo_rejects += 1;
                     self.engine.on_alo_reject(side, now_ms);
                 }
-                return Some(cum_filled);
+                return Some((cum_filled, vwap));
             }
+        }
+        if let Some(ioc) = self.inflight_ioc.as_ref()
+            && ioc.coi == coi
+        {
+            let out = (ioc.filled_qty, ioc.vwap());
+            self.inflight_ioc = None;
+            return Some(out);
         }
         None
     }
 
-    /// Record an immediate pre-resting ALO/PostOnly rejection from `sendtx` response.
+    /// Record an immediate pre-resting rejection from `sendtx` response.
     pub fn on_place_rejected(
         &mut self,
         side: QuoteSide,
         coi: Option<i64>,
         is_alo_reject: bool,
+        reduce_only: bool,
         now_ms: u64,
     ) {
         if let Some(c) = coi
@@ -752,38 +746,9 @@ impl LighterQueueOms {
         if is_alo_reject {
             self.counters.alo_rejects += 1;
             self.engine.on_alo_reject(side, now_ms);
-        }
-    }
-
-    /// Authoritative position reconciliation from Lighter WS/REST `PositionEvidence`.
-    /// When no orders are in flight, checks for unaccounted drift and adopts venue truth.
-    pub fn reconcile_venue_position(&mut self, venue_pos: f64, now_ms: u64) {
-        if !venue_pos.is_finite() {
-            return;
-        }
-        let dust = self.arm.dust_tolerance();
-        let diff = (venue_pos - self.pos_qty).abs();
-        if diff > dust * 2.0 && !self.has_pending_inflight() {
-            self.counters.reconcile_drifts += 1;
-            self.pos_qty = if venue_pos.abs() <= dust {
-                0.0
-            } else {
-                venue_pos
-            };
-            if self.pos_qty == 0.0 {
-                self.avg_entry_price = 0.0;
-                self.inventory_since_ms = None;
-            } else {
-                if self.avg_entry_price <= 0.0
-                    && let Some(mid) = self.last_target_mid()
-                {
-                    self.avg_entry_price = mid;
-                }
-                self.inventory_since_ms.get_or_insert(now_ms);
-            }
-            self.reconcile_drift_blocked = false;
-        } else {
-            self.reconcile_drift_blocked = diff > dust * 2.0;
+        } else if reduce_only {
+            self.reduce_only_alo_blocked_until_ms =
+                now_ms.saturating_add(SUB_MIN_REDUCE_ONLY_ALO_BACKOFF_MS);
         }
     }
 }

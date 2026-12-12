@@ -347,12 +347,9 @@ run_priv chmod 0755 "$stage"
 run_priv mv "$stage" "$dest"
 run_priv install -d -m 0755 "$dest/bin" "$dest/lib" "$dest/dashboard" "$dest/examples" "$dest/scripts" "$dest/systemd"
 
-release_bins=(arcus_xyz_basis entropy_lighter_basis arcus_lighter_basis arcus_rh_turnover cross_venue lighter_inventory_mm)
+release_bins=(arcus_xyz_basis entropy_lighter_basis arcus_lighter_basis arcus_rh_turnover cross_venue lighter_inventory_mm lighter_queue_mm)
 if [[ -f target/release/track01_track02_shadow ]]; then
   release_bins+=(track01_track02_shadow)
-fi
-if [[ -f target/release/lighter_queue_mm ]]; then
-  release_bins+=(lighter_queue_mm)
 fi
 bin_paths=(feeder/feeder-app feeder/perp-capture)
 for bin_name in "${release_bins[@]}"; do

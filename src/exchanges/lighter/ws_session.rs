@@ -57,6 +57,8 @@ pub struct LighterWsSession {
     last_signed_order: Option<(String, i64)>,
     position: Option<PositionEvidence>,
     last_fallback_hint: Option<LighterRestFallbackHint>,
+    pending_fills: Vec<LighterWsFill>,
+    pending_stream_lost: usize,
     pending_late_outcomes: VecDeque<LighterWsLateOutcome>,
     recent_late_outcomes: VecDeque<LighterWsLateOutcome>,
     ws_submit_timeout: Duration,
@@ -128,6 +130,8 @@ impl LighterWsSession {
             last_signed_order: None,
             position: None,
             last_fallback_hint: None,
+            pending_fills: Vec::new(),
+            pending_stream_lost: 0,
             pending_late_outcomes: VecDeque::new(),
             recent_late_outcomes: VecDeque::new(),
             ws_submit_timeout: DEFAULT_WS_SUBMIT_TIMEOUT,
@@ -341,10 +345,12 @@ impl LighterWsSession {
 
     /// Drain all currently queued private WS & exec WS events without blocking.
     pub fn drain_events(&mut self, _now_ms: u64) -> LighterWsDrainSummary {
-        let mut summary = LighterWsDrainSummary::default();
-        summary
-            .late_post_outcomes
-            .extend(self.pending_late_outcomes.drain(..));
+        let mut summary = LighterWsDrainSummary {
+            new_fills: std::mem::take(&mut self.pending_fills),
+            stream_lost_events: std::mem::take(&mut self.pending_stream_lost),
+            late_post_outcomes: self.pending_late_outcomes.drain(..).collect(),
+            ..Default::default()
+        };
 
         loop {
             match self.private_rx.try_recv() {
@@ -402,7 +408,7 @@ impl LighterWsSession {
     pub async fn wait_until_ready(&mut self, timeout: Duration) -> Result<bool> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let _ = self.drain_events(0);
+            self.drain_events_buffered(0);
             if self.is_ws_ready() {
                 return Ok(true);
             }
@@ -417,7 +423,8 @@ impl LighterWsSession {
                         Some(ev) => {
                             let mut s = LighterWsDrainSummary::default();
                             self.apply_private_event(ev, &mut s);
-                            let _ = self.drain_events(0);
+                            self.buffer_drain_summary(s);
+                            self.drain_events_buffered(0);
                         }
                         None => return Ok(false),
                     }

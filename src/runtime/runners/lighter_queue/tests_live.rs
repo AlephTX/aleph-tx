@@ -293,11 +293,11 @@ async fn non_standard_account_type_refuses_live_startup_and_failed_cancel_retrie
             st.entry_blocked = true;
         })),
     ));
-    // Tick 3: first cancel fails -> reverted to Resting.
+    // Tick 3: first cancel fails -> reverted with 250ms backoff.
     steps.push_back((50, 690.00, 690.20, None));
-    // Tick 4: retry cancel succeeds!
-    steps.push_back((50, 690.00, 690.20, None));
-    // Tick 5: verify both resting orders were cleared after retry!
+    // Tick 4: 50ms later (inside 250ms backoff) -> still backed off; Tick 5 after 300ms -> retry succeeds!
+    steps.push_back((300, 690.00, 690.20, None));
+    // Tick 6: verify both resting orders were cleared after retry!
     steps.push_back((
         50,
         690.00,
@@ -306,7 +306,7 @@ async fn non_standard_account_type_refuses_live_startup_and_failed_cancel_retrie
             assert_eq!(
                 api_assert.state.lock().orders.len(),
                 0,
-                "failed cancel must revert to Resting and retry on next tick"
+                "failed cancel must revert to active and retry once backoff elapses"
             );
         })),
     ));
@@ -331,4 +331,150 @@ async fn non_standard_account_type_refuses_live_startup_and_failed_cancel_retrie
     assert_eq!(report["status"], "clean_shutdown");
     assert!(api.state.lock().cancels >= 3, "expected retry cancel");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn multi_fill_maker_journals_cumulative_qty_and_uncertain_shutdown_ioc_fails_closed() {
+    let dir = temp_dir("multi_fill_and_uncertain_ioc");
+    let mut cfg = sample_config(&dir);
+    cfg.dry_run = false;
+    cfg.live_enabled = true;
+    let clock = ManualClock::new(1_800_000_000_000);
+    let api = std::sync::Arc::new(MockVenueApi::new(50.0, (690.00, 690.20)));
+    let api_fill = std::sync::Arc::clone(&api);
+    let clock_fill = clock.clone();
+
+    // 1. Multi-fill maker order (0.0300 @ 690.01 + 0.0134 @ 690.05 = 0.0434) must journal full 0.0434!
+    let mut steps: VecDeque<ScriptedStep> = VecDeque::new();
+    steps.push_back((10, 690.00, 690.20, None));
+    steps.push_back((
+        20,
+        690.00,
+        690.20,
+        Some(Box::new(move || {
+            let _ = api_fill.simulate_partial_fills(
+                QuoteSide::Bid,
+                &[(0.0300, 690.01), (0.0134, 690.05)],
+                clock_fill.now_unix_ms(),
+            );
+        })),
+    ));
+    steps.push_back((50, 690.00, 690.20, None));
+    // Move REST BBO far away from stale SHM to prove shutdown flatten refreshes price band to REST BBO!
+    let api_bbo = std::sync::Arc::clone(&api);
+    steps.push_back((
+        1_100,
+        690.00,
+        690.20,
+        Some(Box::new(move || {
+            api_bbo.state.lock().bbo = (680.00, 680.20);
+        })),
+    ));
+
+    let mut ticks = ScriptedTicks {
+        clock: clock.clone(),
+        steps,
+    };
+    let mut journal =
+        ExecutionJournal::open_and_check_restart(&cfg.journal_path).expect("open clean journal");
+    let report = run_canary_live_with_api(
+        &cfg,
+        api.as_ref(),
+        &mut ticks,
+        &mut journal,
+        ShutdownLatch::new(),
+        Some(1),
+        &clock,
+        false,
+    )
+    .await
+    .expect("clean shutdown with multi-fill and REST flatten");
+    assert_eq!(report["status"], "clean_shutdown");
+    assert_eq!(
+        api.state.lock().last_ref_band_mid,
+        Some(680.10),
+        "shutdown flatten must refresh reference_price_band from fresh REST BBO"
+    );
+    let journal_raw = std::fs::read_to_string(&cfg.journal_path).expect("read journal");
+    assert!(
+        journal_raw.contains("\"filled_qty\":\"0.04340000\""),
+        "multi-fill IntentTerminal must record cumulative 0.04340000, got:\n{journal_raw}"
+    );
+
+    // 2. Uncertain shutdown flatten IOC must NOT close locally and must fail closed as ShutdownUnverified!
+    let dir2 = temp_dir("uncertain_shutdown_ioc");
+    let mut cfg2 = sample_config(&dir2);
+    cfg2.dry_run = false;
+    cfg2.live_enabled = true;
+    let clock2 = ManualClock::new(1_800_000_000_000);
+    let api2 = std::sync::Arc::new(MockVenueApi::new(50.0, (690.00, 690.20)));
+    api2.state.lock().uncertain_flatten_ioc = true;
+    let api2_fill = std::sync::Arc::clone(&api2);
+    let clock2_fill = clock2.clone();
+    let mut steps2: VecDeque<ScriptedStep> = VecDeque::new();
+    steps2.push_back((10, 690.00, 690.20, None));
+    steps2.push_back((
+        20,
+        690.00,
+        690.20,
+        Some(Box::new(move || {
+            let _ = api2_fill.simulate_passive_fill(QuoteSide::Bid, clock2_fill.now_unix_ms());
+        })),
+    ));
+    steps2.push_back((1_100, 690.00, 690.20, None));
+    let mut ticks2 = ScriptedTicks {
+        clock: clock2.clone(),
+        steps: steps2,
+    };
+    let mut journal2 =
+        ExecutionJournal::open_and_check_restart(&cfg2.journal_path).expect("open clean journal2");
+    let err = run_canary_live_with_api(
+        &cfg2,
+        api2.as_ref(),
+        &mut ticks2,
+        &mut journal2,
+        ShutdownLatch::new(),
+        Some(1),
+        &clock2,
+        false,
+    )
+    .await
+    .expect_err("uncertain shutdown IOC must remain unresolved and fail closed");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("unresolved_journal=") && !msg.contains("unresolved_journal=0"),
+        "expected unresolved_journal > 0, got: {msg}"
+    );
+    assert!(ExecutionJournal::check_clean_restart(&cfg2.journal_path).is_err());
+
+    // 3. Startup worst-case IM check refuses launch when available_balance drops too low!
+    let dir3 = temp_dir("low_im_startup");
+    let mut cfg3 = sample_config(&dir3);
+    cfg3.dry_run = false;
+    cfg3.live_enabled = true;
+    let low_api = MockVenueApi::new(50.0, (690.00, 690.20));
+    low_api.state.lock().available_balance_usd = 20.0; // cap $17 < worst_case_im $30!
+    let mut ticks3 = ScriptedTicks {
+        clock: ManualClock::new(1_800_000_000_000),
+        steps: VecDeque::new(),
+    };
+    let mut journal3 =
+        ExecutionJournal::open_and_check_restart(&cfg3.journal_path).expect("open clean journal3");
+    let im_err = run_canary_live_with_api(
+        &cfg3,
+        &low_api,
+        &mut ticks3,
+        &mut journal3,
+        ShutdownLatch::new(),
+        Some(1),
+        &ManualClock::new(1_800_000_000_000),
+        false,
+    )
+    .await
+    .expect_err("insufficient available_balance must fail closed at startup");
+    assert!(format!("{im_err:#}").contains("worst-case IM"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+    let _ = std::fs::remove_dir_all(&dir3);
 }

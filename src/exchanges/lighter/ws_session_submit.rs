@@ -4,6 +4,22 @@ use aleph_domain::{Clock, LatencyTrace, SystemClock};
 use serde_json::Value;
 
 impl LighterWsSession {
+    pub(super) fn buffer_drain_summary(&mut self, summary: LighterWsDrainSummary) {
+        self.pending_fills.extend(summary.new_fills);
+        self.pending_stream_lost = self
+            .pending_stream_lost
+            .saturating_add(summary.stream_lost_events);
+        self.pending_late_outcomes
+            .extend(summary.late_post_outcomes);
+    }
+
+    /// Refresh internal WS session state without discarding fills, stream-loss counts, or
+    /// late post outcomes; buffered events are returned on the next `drain_events()` call.
+    pub fn drain_events_buffered(&mut self, now_ms: u64) {
+        let summary = self.drain_events(now_ms);
+        self.buffer_drain_summary(summary);
+    }
+
     /// Submit one signed `jsonapi/sendtx` frame over `WsExecutionTransport`.
     #[allow(clippy::too_many_arguments)]
     pub async fn submit_single_tx(
@@ -71,7 +87,7 @@ impl LighterWsSession {
             Some(tag.clone()),
         )?;
 
-        let _ = self.drain_events(now_ms);
+        self.drain_events_buffered(now_ms);
         let exec_ws = self
             .exec_ws
             .as_ref()
