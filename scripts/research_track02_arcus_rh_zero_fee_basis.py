@@ -1058,7 +1058,6 @@ def _build_ws_basis_lifecycle_runner(
         nonlocal hedge_passive_fills, hedge_taker_fallbacks, depth_clipped_entries, fees_usd
         fills += 1
         maker_filled_notl += fn
-        mk_ent_fee_total = fn * mk_mk_fee * 1e-4
 
         hedged_notl = 0.0
         eff_hp = 0.0

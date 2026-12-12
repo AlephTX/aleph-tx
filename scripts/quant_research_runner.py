@@ -23,6 +23,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Mapping, Sequence
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -524,6 +525,38 @@ def evaluate_purged_cv(
     }
 
 
+def _check_family(
+    family: str, reopen_reason: str | None, inventory: Path | str | None, record_inventory: Path | str | None,
+) -> dict[str, Any]:
+    try:
+        decision = assert_hypothesis_allowed(family, reopen_reason=reopen_reason, inventory_path=inventory)
+        if record_inventory is not None and inventory != record_inventory:
+            assert_hypothesis_allowed(family, reopen_reason=reopen_reason, inventory_path=record_inventory)
+        return decision
+    except DeadHypothesisError as exc:
+        raise RunnerGateBlockedError(str(exc)) from exc
+
+
+def _publish_reports(files: Mapping[Path, Path]) -> None:
+    """Replace the manifest last. Restore prior files on a failed rename; never rewind the inventory."""
+    published: list[tuple[Path, Path | None]] = []
+    try:
+        for dest, staged in files.items():
+            backup = None
+            if os.path.lexists(dest):
+                backup = staged.with_suffix(".previous")
+                os.link(dest, backup, follow_symlinks=False)
+            staged.replace(dest)
+            published.append((dest, backup))
+    except BaseException:
+        for dest, backup in reversed(published):
+            if backup is not None:
+                backup.replace(dest)
+            else:
+                dest.unlink()
+        raise
+
+
 def run_research_pipeline(
     *,
     family: str,
@@ -550,6 +583,7 @@ def run_research_pipeline(
     cv_test_groups: int = 2,
     cv_embargo_ms: int = 0,
     env: Mapping[str, str] | None = None,
+    _replay: tuple[str, dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Execute all 5 research runner stages and return the provenance manifest."""
     in_path = Path(input_path)
@@ -562,16 +596,13 @@ def run_research_pipeline(
     check_sealed_holdout_paths([in_path, mk_path, pg_path, dg_path], env=env)
 
     # Stage 2: Dead-hypothesis firewall
-    try:
-        gate_decision = assert_hypothesis_allowed(
-            family,
-            reopen_reason=reopen_reason,
-            inventory_path=inventory_path,
-        )
-    except DeadHypothesisError as exc:
-        raise RunnerGateBlockedError(str(exc)) from exc
-
-    payload = json.loads(in_path.read_text(encoding="utf-8"))
+    gate_decision = _check_family(family, reopen_reason, inventory_path, record_inventory_path)
+    raw = in_path.read_bytes() if _replay is None else _replay[0].encode("utf-8")
+    input_sha256 = hashlib.sha256(raw).hexdigest()
+    text = raw.decode("utf-8")
+    del raw
+    payload = json.loads(text)
+    del text
     if isinstance(payload, Mapping):
         declared_split = str(payload.get("split_role") or payload.get("split") or "").strip().lower()
         if declared_split:
@@ -624,13 +655,6 @@ def run_research_pipeline(
     except ValueError as exc:
         raise RunnerGateBlockedError(str(exc)) from exc
 
-    out_path.mkdir(parents=True, exist_ok=True)
-    breaker_file = out_path / "breaker_report.json"
-    breaker_file.write_text(
-        json.dumps(breaker_report, indent=2, sort_keys=True, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
-
     # Stage 4: Institutional TearSheet (JSON + zero-CDN HTML)
     try:
         tearsheet = generate_tearsheet(
@@ -650,9 +674,6 @@ def run_research_pipeline(
         )
     except ValueError as exc:
         raise RunnerGateBlockedError(str(exc)) from exc
-    tearsheet_json = out_path / "tearsheet.json"
-    tearsheet_html = out_path / "tearsheet.html"
-    input_sha256 = _sha256_file(in_path)
     tearsheet["input_sha256"] = input_sha256
 
     # Stage 5: Provenance manifest + optional append-only inventory record
@@ -693,11 +714,14 @@ def run_research_pipeline(
             kill_reason = ", ".join(rejection[1]) if rejection else "unverified_funding_settlement_slots"
     else:
         kill_reason = ""
+    tearsheet["statistical_verdict"] = {
+        "status": tearsheet["recommended_status"],
+        "reasons": tearsheet["verdict_reasons"],
+    }
     tearsheet["recommended_status"] = recommended_status
+    tearsheet["verdict_reasons"] = [kill_reason] if kill_reason else []
     tearsheet["kill_reason"] = kill_reason
     tearsheet["capacity_evidence"] = capacity
-    write_tearsheet(tearsheet, output_json=tearsheet_json, output_html=tearsheet_html)
-    evidence_sha256 = _sha256_file(tearsheet_json)
     m_cum_env = _parse_positive_int_env("ALEPH_MCUM_TRIALS", env=env)
     ts_summary = tearsheet.get("summary") or {}
     m_cum_effective = ts_summary.get("dsr_effective_trials", max(1, m_cum_env) if m_cum_env else 1)
@@ -720,7 +744,6 @@ def run_research_pipeline(
         "capacity_evidence": capacity,
         "kill_reason": kill_reason,
         "input_sha256": input_sha256,
-        "evidence_sha256": evidence_sha256,
         "summary": {
             "window_count": tearsheet["window_count"],
             "total_pnl_usd": tearsheet["risk"]["total_pnl_usd"],
@@ -737,18 +760,10 @@ def run_research_pipeline(
             "not_evaluated_attacks": breaker_report["not_evaluated_attacks"],
         },
         "artifacts": {
-            "input": {"path": str(in_path), "sha256": _sha256_file(in_path)},
-            "breaker_report_json": {"path": str(breaker_file), "sha256": _sha256_file(breaker_file)},
-            "tearsheet_json": {"path": str(tearsheet_json), "sha256": evidence_sha256},
-            "tearsheet_html": {"path": str(tearsheet_html), "sha256": _sha256_file(tearsheet_html)},
+            "input": {"path": str(in_path), "sha256": input_sha256},
         },
     }
     if purged_cv_report is not None:
-        purged_cv_file = out_path / "purged_cv.json"
-        purged_cv_file.write_text(
-            json.dumps(purged_cv_report, indent=2, sort_keys=True, allow_nan=False) + "\n",
-            encoding="utf-8",
-        )
         manifest["purged_cv"] = purged_cv_report
         manifest["summary"]["purged_cv_mode"] = purged_cv_report["mode"]
         manifest["summary"]["purged_cv_isolation_verified"] = purged_cv_report["isolation_verified"]
@@ -757,24 +772,49 @@ def run_research_pipeline(
             if isinstance(purged_cv_report.get("cpcv_pbo"), Mapping)
             else None
         )
-        manifest["artifacts"]["purged_cv_json"] = {
-            "path": str(purged_cv_file),
-            "sha256": _sha256_file(purged_cv_file),
-        }
-    manifest_file = out_path / "run_manifest.json"
-    manifest_file.write_text(
-        json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
+    # Render privately first. A rejected run must never appear as a candidate, even
+    # to a consumer which imports only the JSON or HTML, or when reusing out_dir.
+    out_path.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=out_path, prefix=".pending-") as tmp:
+        def staged(name: str) -> Path:
+            return Path(tmp) / f"{name}.pending"
 
-    if record_inventory_path is not None:
+        outputs = {
+            "breaker_report_json": "breaker_report.json",
+            "tearsheet_json": "tearsheet.json",
+            "tearsheet_html": "tearsheet.html",
+        }
+        if _replay is not None:
+            manifest["closed_loop"] = _replay[1]
+            staged(in_path.name).write_bytes(_replay[0].encode("utf-8"))
+        staged("breaker_report.json").write_text(
+            json.dumps(breaker_report, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8",
+        )
+        write_tearsheet(tearsheet, output_json=staged("tearsheet.json"), output_html=staged("tearsheet.html"))
+        if purged_cv_report is not None:
+            outputs["purged_cv_json"] = "purged_cv.json"
+            staged("purged_cv.json").write_text(
+                json.dumps(purged_cv_report, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8",
+            )
+        for key, name in outputs.items():
+            manifest["artifacts"][key] = {"path": str(out_path / name), "sha256": _sha256_file(staged(name))}
+        manifest["evidence_sha256"] = manifest["artifacts"]["tearsheet_json"]["sha256"]
+        staged("run_manifest.json").write_text(
+            json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8",
+        )
+
+        names = ([in_path.name] if _replay else []) + [*outputs.values(), "run_manifest.json"]
+        files = {out_path / name: staged(name) for name in names}
+        if record_inventory_path is None:
+            _publish_reports(files)
+            return manifest
         rec_path = Path(record_inventory_path)
         rec_path.parent.mkdir(parents=True, exist_ok=True)
         record = {
             "strategy_family": manifest["strategy_family"],
             "status": recommended_status,
             "kill_reason": kill_reason,
-            "evidence_sha256": evidence_sha256,
+            "evidence_sha256": manifest["evidence_sha256"],
             "observed_utc": observed_utc,
             "track": manifest["track"],
             "arm": manifest["arm"],
@@ -785,16 +825,10 @@ def run_research_pipeline(
         with rec_path.open("a+", encoding="utf-8") as handle:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
             try:
-                try:
-                    assert_hypothesis_allowed(
-                        family,
-                        reopen_reason=reopen_reason,
-                        inventory_path=rec_path,
-                    )
-                except DeadHypothesisError as exc:
-                    raise RunnerGateBlockedError(str(exc)) from exc
+                _check_family(family, reopen_reason, inventory_path, rec_path)
                 handle.write(json.dumps(record, sort_keys=True, allow_nan=False) + "\n")
                 handle.flush()
+                _publish_reports(files)
             finally:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
@@ -822,17 +856,17 @@ def _resolve_cross_venue_bin(explicit: Path | str | None = None) -> Path:
     )
 
 
-def _extract_referenced_paths(config_obj: Any) -> list[str]:
-    paths: list[str] = []
+def _path_fields(config_obj: Any) -> list[tuple[dict[str, Any], str]]:
+    paths = []
     if isinstance(config_obj, dict):
         for key, val in config_obj.items():
             if key in ("tape_path", "config_path", "input_path", "path") and isinstance(val, str):
-                paths.append(val)
+                paths.append((config_obj, key))
             else:
-                paths.extend(_extract_referenced_paths(val))
+                paths.extend(_path_fields(val))
     elif isinstance(config_obj, list):
         for item in config_obj:
-            paths.extend(_extract_referenced_paths(item))
+            paths.extend(_path_fields(item))
     return paths
 
 
@@ -872,49 +906,58 @@ def run_closed_loop_research_pipeline(
     # Check outer paths BEFORE reading cfg_path, then validate nested references against cwd & cfg parent.
     outer_paths: list[Path | str | None] = [cfg_path, markout_path, param_grid_path, degraded_path]
     check_sealed_holdout_paths(outer_paths, env=env)
-    if cfg_path.is_file():
-        try:
-            cfg_obj = json.loads(cfg_path.read_text(encoding="utf-8"))
-            ref_paths: list[Path | str | None] = []
-            for raw_ref in _extract_referenced_paths(cfg_obj):
-                ref_paths.append(raw_ref)
-                ref_p = Path(raw_ref)
-                if not ref_p.is_absolute():
-                    ref_paths.append(cfg_path.parent / ref_p)
-                    ref_paths.append(Path.cwd() / ref_p)
-            if ref_paths:
-                check_sealed_holdout_paths(ref_paths, env=env)
-        except json.JSONDecodeError:
-            pass
-
+    source = cfg_path.read_bytes()
     try:
-        assert_hypothesis_allowed(
-            family,
-            reopen_reason=reopen_reason,
-            inventory_path=inventory_path,
-        )
-    except DeadHypothesisError as exc:
-        raise RunnerGateBlockedError(str(exc)) from exc
+        cfg_obj = json.loads(source.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RunnerGateBlockedError("Unable to validate nested replay paths") from exc
+    fields = _path_fields(cfg_obj)
+    paths = []
+    for obj, key in fields:
+        ref = Path(obj[key])
+        paths.append(ref)
+        if not ref.is_absolute():
+            paths.extend((cfg_path.parent / ref, Path.cwd() / ref))
+    if paths:
+        check_sealed_holdout_paths(paths, env=env)
+    _check_family(family, reopen_reason, inventory_path, record_inventory_path)
 
+    # Match resolve_manifest_path in basis_replay.rs, even when the original
+    # manifest directory is read-only and the snapshot lives elsewhere.
+    changed = False
+    for obj, key in fields:
+        ref = Path(obj[key])
+        if not ref.is_absolute() and not ref.exists() and (cfg_path.parent / ref).exists():
+            obj[key] = str((cfg_path.parent / ref).absolute())
+            changed = True
+    snapshot = json.dumps(cfg_obj, allow_nan=False).encode("utf-8") if changed else source
     bin_path = _resolve_cross_venue_bin(cross_venue_bin)
-    proc = subprocess.run(
-        [str(bin_path), replay_subcommand, str(cfg_path)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    provenance = {
+        "replay_suite_config": str(cfg_path),
+        "replay_suite_config_sha256": hashlib.sha256(source).hexdigest(),
+        "executed_config_sha256": hashlib.sha256(snapshot).hexdigest(),
+        "replay_subcommand": replay_subcommand,
+        "binary_path": str(bin_path),
+        "binary_sha256": _sha256_file(bin_path),
+    }
+    with TemporaryDirectory() as tmp:
+        frozen = Path(tmp) / cfg_path.name
+        frozen.write_bytes(snapshot)
+        proc = subprocess.run(
+            [str(bin_path), replay_subcommand, str(frozen)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     if proc.returncode != 0:
         raise RuntimeError(
             f"{bin_path.name} {replay_subcommand} failed (rc={proc.returncode}): {proc.stderr.strip()}"
         )
 
-    out_path.mkdir(parents=True, exist_ok=True)
-    raw_report_path = out_path / "rust_replay_raw.json"
-    raw_report_path.write_text(proc.stdout, encoding="utf-8")
-
-    manifest = run_research_pipeline(
+    return run_research_pipeline(
         family=family,
-        input_path=raw_report_path,
+        input_path=out_path / "rust_replay_raw.json",
+        _replay=(proc.stdout, provenance),
         out_dir=out_path,
         reopen_reason=reopen_reason,
         inventory_path=inventory_path,
@@ -938,18 +981,6 @@ def run_closed_loop_research_pipeline(
         cv_embargo_ms=cv_embargo_ms,
         env=env,
     )
-    manifest["closed_loop"] = {
-        "replay_suite_config": str(cfg_path),
-        "replay_suite_config_sha256": _sha256_file(cfg_path),
-        "replay_subcommand": replay_subcommand,
-        "binary_path": str(bin_path),
-        "binary_sha256": _sha256_file(bin_path),
-    }
-    (out_path / "run_manifest.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
-    return manifest
 
 
 def main(argv: Sequence[str] | None = None) -> int:

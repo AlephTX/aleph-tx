@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared stdlib-only Track 03 maker arrival & trade-queue matching kernel.
+"""Shared stdlib-only Track 03 maker matching and markout calculations.
 
 Extracted from the duplicated `activate_arrivals` and `handle_trade` closures in
 `research_track03_core4_hold_ablation.py` and
@@ -10,7 +10,19 @@ fill-recording ledger callback) owned by the caller.
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
+
+
+def weighted_markout_bps(rows: Sequence[dict[str, Any]], bps_key: str, den_key: str) -> float | None:
+    """Weight observed markouts by their positive denominators in source order."""
+    numerator = denominator = 0.0
+    for row in rows:
+        value = row.get(bps_key)
+        weight = float(row.get(den_key) or 0.0)
+        if value is not None and weight > 0.0:
+            numerator += float(value) * weight
+            denominator += weight
+    return round(numerator / denominator, 6) if denominator > 0.0 else None
 
 
 def activate_resting_arrivals(

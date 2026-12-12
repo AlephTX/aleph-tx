@@ -53,6 +53,7 @@ from eval_volume_farming_cost import compute_volume_farming_cost  # noqa: E402
 from track03_sim_kernel import (  # noqa: E402
     activate_resting_arrivals,
     process_maker_trade,
+    weighted_markout_bps,
 )
 from track_fee_evidence import (  # noqa: E402
     VENUE_CAPABILITY_SNAPSHOT_VERSION,
@@ -1889,17 +1890,6 @@ def aggregate_rows_bucket(grp: Sequence[dict[str, Any]], *, include_symbol: bool
         rebate_bps=0.0,
     )
 
-    def _agg_mk(bps_key: str, den_key: str) -> float | None:
-        num = 0.0
-        den = 0.0
-        for r in grp:
-            val = r.get(bps_key)
-            d = float(r.get(den_key) or 0.0)
-            if val is not None and d > 0.0:
-                num += float(val) * d
-                den += d
-        return round(num / den, 6) if den > 0.0 else None
-
     cif_fills = sum(int(r.get("cancel_in_flight_fills", 0)) for r in grp)
     cif_notl = sum(float(r.get("cancel_in_flight_notional_usd", 0.0)) for r in grp)
     cif_share = (cif_notl / maker_vol) if maker_vol > 0.0 else 0.0
@@ -2000,14 +1990,14 @@ def aggregate_rows_bucket(grp: Sequence[dict[str, Any]], *, include_symbol: bool
         "toxicity_pauses": tox_pauses,
         "avg_hold_ms": round(hold_wsum / ntl, 2) if ntl > 0.0 else 0.0,
         "max_hold_observed_ms": max_hold_obs,
-        "markout_1s_bps": _agg_mk("markout_1s_bps", "markout_1s_den"),
-        "markout_5s_bps": _agg_mk("markout_5s_bps", "markout_5s_den"),
-        "markout_10s_bps": _agg_mk("markout_10s_bps", "markout_10s_den"),
+        "markout_1s_bps": weighted_markout_bps(grp, "markout_1s_bps", "markout_1s_den"),
+        "markout_5s_bps": weighted_markout_bps(grp, "markout_5s_bps", "markout_5s_den"),
+        "markout_10s_bps": weighted_markout_bps(grp, "markout_10s_bps", "markout_10s_den"),
         "cancel_in_flight_fills": cif_fills,
         "cancel_in_flight_notional_usd": round(cif_notl, 4),
         "cancel_in_flight_share": round(cif_share, 6),
-        "cancel_in_flight_markout_1s_bps": _agg_mk(
-            "cancel_in_flight_markout_1s_bps", "cancel_in_flight_markout_1s_den"
+        "cancel_in_flight_markout_1s_bps": weighted_markout_bps(
+            grp, "cancel_in_flight_markout_1s_bps", "cancel_in_flight_markout_1s_den"
         ),
         "same_side_cluster_fills": cl_fills,
         "same_side_cluster_notional_usd": round(cl_notl, 4),

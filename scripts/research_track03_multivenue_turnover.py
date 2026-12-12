@@ -48,6 +48,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from eval_volume_farming_cost import compute_volume_farming_cost  # noqa: E402
+from track03_sim_kernel import weighted_markout_bps  # noqa: E402
 from track_fee_evidence import (  # noqa: E402
     VENUE_CAPABILITY_SNAPSHOT_VERSION,
     build_fee_provenance,
@@ -1635,17 +1636,6 @@ def annotate_and_aggregate_turnover(
                 "double_sided_usd_per_m": r_cost.double_sided_usd_per_m,
             }
 
-        def _agg_mk(bps_key: str, den_key: str) -> float | None:
-            num = 0.0
-            den = 0.0
-            for r in grp:
-                val = r.get(bps_key)
-                d = float(r.get(den_key) or 0.0)
-                if val is not None and d > 0.0:
-                    num += float(val) * d
-                    den += d
-            return round(num / den, 6) if den > 0.0 else None
-
         n_wins = len(by_win)
         out: dict[str, Any] = {
             "domain": first["domain"],
@@ -1677,9 +1667,9 @@ def annotate_and_aggregate_turnover(
             "double_sided_usd_per_m": cost_bd.double_sided_usd_per_m,
             "maker_volume_usd_per_m": cost_bd.maker_volume_usd_per_m,
             "s_zero_double_sided_floor_usd_per_m": cost_bd.s_zero_double_sided_floor_usd_per_m,
-            "markout_1s_bps": _agg_mk("markout_1s_bps", "markout_1s_den"),
-            "markout_5s_bps": _agg_mk("markout_5s_bps", "markout_5s_den"),
-            "markout_10s_bps": _agg_mk("markout_10s_bps", "markout_10s_den"),
+            "markout_1s_bps": weighted_markout_bps(grp, "markout_1s_bps", "markout_1s_den"),
+            "markout_5s_bps": weighted_markout_bps(grp, "markout_5s_bps", "markout_5s_den"),
+            "markout_10s_bps": weighted_markout_bps(grp, "markout_10s_bps", "markout_10s_den"),
             "positive_window_ratio": round(pos_wins / n_wins, 4) if n_wins > 0 else 0.0,
             "max_drawdown_usd": round(max_dd_usd, 4),
             "worst_10h_window": worst_win,

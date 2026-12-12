@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
 import sys
 import unittest
+from contextlib import chdir
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -17,7 +19,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from _research_test_fixtures import healthy_metrics  # noqa: E402
-from quant_breaker_suite import BreakerThresholds  # noqa: E402
+from quant_breaker_suite import BreakerThresholds, run_breaker_suite  # noqa: E402
 from quant_research_runner import (  # noqa: E402
     RunnerGateBlockedError,
     run_closed_loop_research_pipeline,
@@ -26,6 +28,7 @@ from quant_research_runner import (  # noqa: E402
 from quant_research_runner import (  # noqa: E402
     main as runner_main,
 )
+from quant_tearsheet import format_tearsheet_summary  # noqa: E402
 
 
 def _exec_safe_tempdir() -> TemporaryDirectory[str]:
@@ -36,6 +39,174 @@ def _exec_safe_tempdir() -> TemporaryDirectory[str]:
 
 
 class QuantResearchRunnerTest(unittest.TestCase):
+    def test_write_inventory_refusal_never_publishes_candidate(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, out, inv = root / "input", root / "out", root / "write"
+            source.write_text(json.dumps(healthy_metrics(with_duration=True)))
+            block = json.dumps({"family": "demo", "status": "FROZEN"}) + "\n"
+            inv.write_text(block)
+
+            def run():
+                return run_research_pipeline(
+                    family="demo", input_path=source, out_dir=out, inventory_path=root / "read",
+                    record_inventory_path=inv, env={}, bootstrap_n=16,
+                )
+
+            with self.assertRaises(RunnerGateBlockedError):
+                run()
+            self.assertFalse(out.exists())
+            inv.write_text("")
+            run()
+            previous = {p.name: p.read_bytes() for p in out.iterdir()}
+            first = inv.read_text()
+            source.write_text(json.dumps(healthy_metrics()))
+            def freeze(*args, **kwargs):
+                inv.write_text(first + block)
+                return run_breaker_suite(*args, **kwargs)
+
+            with mock.patch("quant_research_runner.run_breaker_suite", side_effect=freeze):
+                with self.assertRaises(RunnerGateBlockedError):
+                    run()
+            self.assertEqual(inv.read_text(), first + block)
+            self.assertEqual(previous, {p.name: p.read_bytes() for p in out.iterdir()})
+
+    def test_interrupted_publication_restores_previous_reports_and_allows_retry(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, out, inv = root / "input", root / "out", root / "inventory"
+
+            def run():
+                return run_research_pipeline(
+                    family="demo", input_path=source, out_dir=out,
+                    inventory_path=inv, record_inventory_path=inv, env={}, bootstrap_n=16,
+                )
+
+            source.write_text(json.dumps(healthy_metrics()))
+            run()
+            previous = {p.name: p.read_bytes() for p in out.iterdir()}
+            source.write_text(json.dumps(healthy_metrics(with_duration=True)))
+            replace = Path.replace
+
+            def fail_last(path, target):
+                if target == out / "run_manifest.json":
+                    raise OSError("manifest unavailable")
+                return replace(path, target)
+
+            with mock.patch.object(Path, "replace", fail_last), self.assertRaises(OSError):
+                run()
+            self.assertEqual(previous, {p.name: p.read_bytes() for p in out.iterdir()})
+            result = run()
+            for entry in result["artifacts"].values():
+                self.assertEqual(hashlib.sha256(Path(entry["path"]).read_bytes()).hexdigest(), entry["sha256"])
+
+    def test_input_hash_uses_the_parsed_utf8_bytes_only(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "metrics.json"
+            output = root / "out"
+            payload = dict(healthy_metrics(with_duration=True), note="测试")
+            original = (json.dumps(payload, ensure_ascii=False) + "\r\n").encode()
+            digest = hashlib.sha256(original).hexdigest()
+            source.write_bytes(original)
+
+            def run():
+                return run_research_pipeline(
+                    family="example", input_path=source, out_dir=output,
+                    inventory_path=root / "inventory", bootstrap_n=16, env={},
+                )
+
+            original_open = Path.open
+            reads = []
+
+            def switch(path, mode="r", *args, **kwargs):
+                handle = original_open(path, mode, *args, **kwargs)
+                if path == source and mode.startswith("r"):
+                    reads.append(mode)
+                    replacement = root / "replacement"
+                    replacement.write_bytes(b'{"windows":[]}')
+                    replacement.replace(source)
+                return handle
+
+            with mock.patch.object(Path, "open", switch):
+                result = run()
+            self.assertEqual(len(reads), 1)
+            self.assertEqual(result["summary"]["window_count"], 6)
+            self.assertEqual(result["input_sha256"], digest)
+            self.assertEqual(result["artifacts"]["input"]["sha256"], digest)
+            self.assertEqual(json.loads((output / "tearsheet.json").read_bytes())["input_sha256"], digest)
+            for bad in (b"", b"{", b'"\xff"'):
+                source.write_bytes(bad)
+                with self.assertRaises((UnicodeDecodeError, json.JSONDecodeError)):
+                    run()
+
+    def test_closed_loop_replays_checked_snapshot_and_preserves_path_precedence(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent, cwd = root / "suite", root / "cwd"
+            parent.mkdir()
+            cwd.mkdir()
+            for p in (parent / "cfg", parent / "tape", cwd / "tape"):
+                p.touch()
+            source, fake = parent / "config.json", root / "mock"
+            fake.write_bytes(b"dummy")
+            payload = {"entries": [{"config_path": "cfg", "tape_path": "tape"}]}
+            raw = (json.dumps(payload) + "\r\n").encode()
+            source.write_bytes(raw)
+            seen = []
+
+            def run_simulation(cmd, **kwargs):
+                source.write_text('{"entries":[]}')
+                seen.append(Path(cmd[-1]).read_bytes())
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(healthy_metrics(with_duration=True)))
+
+            with chdir(cwd), mock.patch("quant_research_runner.subprocess.run", side_effect=run_simulation):
+                result = run_closed_loop_research_pipeline(
+                    family="example", replay_suite_config=source, cross_venue_bin=fake,
+                    out_dir=root / "out", inventory_path=root / "inventory", env={}, bootstrap_n=16,
+                )
+            entry = json.loads(seen[0])["entries"][0]
+            self.assertEqual(cwd / entry["tape_path"], cwd / "tape")
+            self.assertEqual(cwd / entry["config_path"], parent / "cfg")
+            meta = result["closed_loop"]
+            self.assertEqual(meta["replay_suite_config_sha256"], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(meta["executed_config_sha256"], hashlib.sha256(seen[0]).hexdigest())
+            self.assertEqual(json.loads((root / "out/run_manifest.json").read_bytes()), result)
+
+            source.write_bytes(raw)
+            parent.chmod(0o555)
+            try:
+                with chdir(cwd), mock.patch("quant_research_runner.subprocess.run") as replay:
+                    replay.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps(healthy_metrics()))
+                    readonly = run_closed_loop_research_pipeline(
+                        family="demo", replay_suite_config=source, cross_venue_bin=fake,
+                        out_dir=root / "readonly", inventory_path=root / "inventory", env={}, bootstrap_n=16,
+                    )
+                    self.assertEqual(readonly["closed_loop"]["executed_config_sha256"], meta["executed_config_sha256"])
+            finally:
+                parent.chmod(0o755)
+
+    def test_diagnostic_and_admission_have_distinct_reasons(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, out = root / "input", root / "out"
+            payload = healthy_metrics(with_duration=True)
+            del payload["windows"][0]["terminal_drain_verified"]
+            source.write_text(json.dumps(payload))
+            result = run_research_pipeline(
+                family="demo", input_path=source, out_dir=out, inventory_path=root / "inv", bootstrap_n=16, env={},
+            )
+            sheet = json.loads((out / "tearsheet.json").read_bytes())
+            self.assertEqual(sheet["recommended_status"], result["recommended_status"])
+            self.assertEqual(sheet["recommended_status"], "INCOMPLETE_EVIDENCE")
+            self.assertEqual(sheet["verdict_reasons"], ["missing_terminal_evidence"])
+            self.assertEqual(sheet["statistical_verdict"]["status"], "ADMISSION_READY")
+            self.assertTrue(sheet["statistical_verdict"]["reasons"])
+            for display in (format_tearsheet_summary(sheet), (out / "tearsheet.html").read_text()):
+                self.assertIn("INCOMPLETE_EVIDENCE", display)
+                self.assertIn("missing_terminal_evidence", display)
+                self.assertIn("ADMISSION_READY", display)
+
     def test_capacity_and_coverage_control_candidate_status(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

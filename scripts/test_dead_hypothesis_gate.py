@@ -13,6 +13,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dead_hypothesis_gate import (
+    ALLOWED_STATUSES,
+    BLOCKED_STATUSES,
     CANONICAL_KILLED_FAMILIES,
     DeadHypothesisError,
     assert_hypothesis_allowed,
@@ -22,6 +24,32 @@ from dead_hypothesis_gate import (
 
 
 class DeadHypothesisGateTests(unittest.TestCase):
+    def test_blocked_family_needs_explicit_reopen_even_after_a_new_run(self) -> None:
+        outcomes = {"INCOMPLETE_EVIDENCE", "REJECTED_INCOMPLETE_COVERAGE", "REJECTED_EXECUTION_CAPACITY"}
+        with tempfile.TemporaryDirectory() as tmp:
+            inv = Path(tmp) / "inventory"
+            cases: list[tuple[str, str]] = [("B0_simultaneous_taker", "")]
+            cases.extend(("demo", status) for status in sorted(BLOCKED_STATUSES))
+            for family, previous in cases:
+                history = json.dumps({"family": family, "verdict": previous, "reason": "original"}) + "\n"
+                if not previous:
+                    history = ""
+                for status in sorted(ALLOWED_STATUSES | outcomes | {"UNKNOWN"}):
+                    with self.subTest(family=family, previous=previous, status=status):
+                        rec = dict(strategy_family=family, status=status, reopen_reason="  ", kill_reason="new")
+                        inv.write_text(history + (json.dumps({"payload": rec}) + "\n") * 2)
+                        with self.assertRaises(DeadHypothesisError):
+                            assert_hypothesis_allowed(family, inventory_path=inv)
+                        if previous:
+                            self.assertEqual(build_family_registry(inv)["demo"]["kill_reason"], "original")
+                record = dict(strategy_family=family, status="CANDIDATE", reopen_reason="Revised model")
+                inv.write_text(history + json.dumps(record))
+                self.assertTrue(assert_hypothesis_allowed(family, inventory_path=inv)["allowed"])
+
+            for status in outcomes:
+                inv.write_text(json.dumps(dict(strategy_family="demo", status=status)))
+                self.assertTrue(assert_hypothesis_allowed("demo", inventory_path=inv)["allowed"])
+
     def test_builtin_canonical_killed_families_fail_closed(self) -> None:
         expected = {
             "B0_simultaneous_taker",

@@ -1181,6 +1181,15 @@ def render_tearsheet_html(tearsheet: Mapping[str, Any]) -> str:
         breaker_html = "<p class=\"muted\">Breaker report not attached.</p>"
 
     title = f"AlephTX Quant Tear-Sheet — {badge['label']}"
+    admission = html.escape(str(tearsheet.get("recommended_status") or "NOT_EVALUATED"))
+    if "kill_reason" in tearsheet:
+        reason = tearsheet.get("kill_reason")
+        if reason:
+            admission += f" ({html.escape(str(reason))})"
+        verdict, _ = _statistical_verdict(tearsheet)
+        admission += f" · Statistical verdict: {html.escape(verdict)}"
+    else:
+        admission += " (statistical screen only, no candidate decision)"
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1262,7 +1271,7 @@ def render_tearsheet_html(tearsheet: Mapping[str, Any]) -> str:
       <h1>{html.escape(title)}</h1>
       <div class="muted">
         Decision unit: {html.escape(str(tearsheet.get('decision_unit') or 'unverified_duration_window'))}
-        · Research admission: {html.escape(str(tearsheet.get('recommended_status') or 'NOT_EVALUATED'))}
+        · Research admission: {admission}
         · Arm: {html.escape(str(tearsheet.get('selected_arm') or 'default'))}
       </div>
     </div>
@@ -1373,6 +1382,13 @@ def _evaluate_tearsheet_verdict(tearsheet: Mapping[str, Any]) -> tuple[str, list
     return verdict, reasons
 
 
+def _statistical_verdict(tearsheet: Mapping[str, Any]) -> tuple[str, list[str]]:
+    recorded = tearsheet.get("statistical_verdict")
+    if isinstance(recorded, Mapping) and recorded.get("status") and isinstance(recorded.get("reasons"), list):
+        return str(recorded["status"]), recorded["reasons"]
+    return _evaluate_tearsheet_verdict(tearsheet)
+
+
 def format_tearsheet_summary(tearsheet: Mapping[str, Any]) -> str:
     """Format a concise terminal verdict summary (per-10h decision unit, no 252-day annualization)."""
     badge = tearsheet.get("track_badge") or {}
@@ -1398,8 +1414,12 @@ def format_tearsheet_summary(tearsheet: Mapping[str, Any]) -> str:
     min_trl_95 = _finite_float(stats.get("min_trl_95"))
     pbo_val = _finite_float(cscv.get("pbo"))
     brk_verdict = str(breaker.get("verdict") or "").upper() or None
-    verdict, reasons = _evaluate_tearsheet_verdict(tearsheet)
-
+    verdict, reasons = _statistical_verdict(tearsheet)
+    decision = []
+    if "kill_reason" in tearsheet:
+        decision.append(f"Research admission: {tearsheet.get('recommended_status') or 'NOT_EVALUATED'}")
+        if tearsheet.get("kill_reason"):
+            decision.append(f"Admission reason: {tearsheet['kill_reason']}")
     mean_s = _fmt_num(risk.get("mean_pnl_usd"), 2, "$")
     win_s = _fmt_pct(risk.get("win_rate"), 1, scale_100=True)
     mdd_usd_s = _fmt_num(risk.get("max_drawdown_usd"), 2, "$")
@@ -1421,7 +1441,8 @@ def format_tearsheet_summary(tearsheet: Mapping[str, Any]) -> str:
     be_s = _fmt_num(cb.get("breakeven_extra_bps"), 3, suffix=" bps")
 
     lines = [
-        f"Verdict: {verdict}",
+        *decision,
+        f"Statistical Verdict: {verdict}",
         f"Track / Arm:      {badge.get('label', 'UNSPECIFIED')} | {tearsheet.get('selected_arm') or 'default'}",
         f"Decision unit:    {tearsheet.get('decision_unit')} ({n_windows} windows)",
         f"Net PnL / Mean:   {_fmt_num(total_pnl, 2, '$')} / {mean_s} per win (win rate {win_s})",
@@ -1433,7 +1454,7 @@ def format_tearsheet_summary(tearsheet: Mapping[str, Any]) -> str:
         f"Bootstrap 95% CI: [{ci_lo_s}, {ci_hi_s}], P(mean<=0)={p_nonpos_s}",
         f"CSCV PBO:         {_fmt_pct(pbo_val, 1, scale_100=True)}",
         f"Breakeven / Brk:  {be_s} | {brk_verdict or 'NOT_ATTACHED'}",
-        "Reasons:",
+        "Statistical Reasons:",
     ]
     lines.extend(f"  - {r}" for r in reasons)
     return "\n".join(lines)

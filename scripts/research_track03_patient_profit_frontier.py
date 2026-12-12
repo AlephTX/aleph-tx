@@ -55,6 +55,7 @@ from research_track03_full_universe_speedbump_mm import (  # noqa: E402
     prepare_replay_stream,
     simulate_prepared_arm,
 )
+from track03_sim_kernel import weighted_markout_bps  # noqa: E402
 from track_fee_evidence import (  # noqa: E402
     VENUE_CAPABILITY_SNAPSHOT_VERSION,
     build_fee_provenance,
@@ -443,17 +444,6 @@ def aggregate_frontier_bucket(grp: Sequence[dict[str, Any]], *, include_symbol: 
     # Counterfactual Lighter Premium (0.40/2.80) cost sensitivity on same gross & s.
     prem_cost = compute_volume_farming_cost(mtm_gbp, s_share, 2.80, maker_fee_bps=0.40, rebate_bps=0.0)
 
-    def _agg_mk(bps_key: str, den_key: str) -> float | None:
-        num = 0.0
-        den = 0.0
-        for r in grp:
-            val = r.get(bps_key)
-            d = float(r.get(den_key) or 0.0)
-            if val is not None and d > 0.0:
-                num += float(val) * d
-                den += d
-        return round(num / den, 6) if den > 0.0 else None
-
     cif_fills = sum(int(r.get("cancel_in_flight_fills", 0)) for r in grp)
     cif_notl = sum(float(r.get("cancel_in_flight_notional_usd", 0.0)) for r in grp)
     cif_share = (cif_notl / maker_vol) if maker_vol > 0.0 else 0.0
@@ -554,9 +544,9 @@ def aggregate_frontier_bucket(grp: Sequence[dict[str, Any]], *, include_symbol: 
         "stale_book_cancels": stale_cancels,
         "stale_exit_blocks": stale_blocks,
         "toxicity_pauses": tox_pauses,
-        "markout_1s_bps": _agg_mk("markout_1s_bps", "markout_1s_den"),
-        "markout_5s_bps": _agg_mk("markout_5s_bps", "markout_5s_den"),
-        "markout_10s_bps": _agg_mk("markout_10s_bps", "markout_10s_den"),
+        "markout_1s_bps": weighted_markout_bps(grp, "markout_1s_bps", "markout_1s_den"),
+        "markout_5s_bps": weighted_markout_bps(grp, "markout_5s_bps", "markout_5s_den"),
+        "markout_10s_bps": weighted_markout_bps(grp, "markout_10s_bps", "markout_10s_den"),
         "cancel_in_flight_fills": cif_fills,
         "cancel_in_flight_share": round(cif_share, 6),
         "positive_window_ratio": round(pos_wins / n_wins, 4) if n_wins > 0 else 0.0,

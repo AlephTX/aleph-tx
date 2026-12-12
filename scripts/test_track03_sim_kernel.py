@@ -15,7 +15,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import research_track03_core4_hold_ablation as ab  # noqa: E402
 import research_track03_full_universe_speedbump_mm as sb  # noqa: E402
-from track03_sim_kernel import activate_resting_arrivals, process_maker_trade  # noqa: E402
+from track03_sim_kernel import activate_resting_arrivals, process_maker_trade, weighted_markout_bps  # noqa: E402
 
 
 @dataclass
@@ -29,6 +29,12 @@ class _DummyOrder:
 
 
 class Track03SimKernelTests(unittest.TestCase):
+    def test_markouts_use_only_observed_rows_and_positive_weights(self) -> None:
+        rows = [{}, {"bps": None, "den": 100.0}, {"bps": 7.0, "den": -2.0}, {"bps": 8.0, "den": 0.0}]
+        self.assertIsNone(weighted_markout_bps(rows, "bps", "den"))
+        rows += [{"bps": 2.0, "den": 1.0}, {"bps": 1.0, "den": 2.0}]
+        self.assertEqual(weighted_markout_bps(rows, "bps", "den"), 1.333333)
+
     def test_stdlib_only_import_under_python_dash_s(self) -> None:
         proc = subprocess.run(
             [

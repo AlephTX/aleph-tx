@@ -65,8 +65,6 @@ jobs:
             exit 1
           fi
           echo "$out" | grep -q "Usage: lighter_inventory_mm"
-      - name: Build Go feeder
-        run: make build-feeder
 
   dashboard:
     runs-on: ubuntu-latest

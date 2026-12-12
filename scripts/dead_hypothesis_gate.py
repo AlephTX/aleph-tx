@@ -216,6 +216,11 @@ def build_family_registry(inventory_path: Path | str | None = None) -> dict[str,
         is_builtin = existing is not None and "builtin" in str(existing.get("source", ""))
         source = "builtin+ndjson" if is_builtin else "ndjson"
 
+        # A run with incomplete evidence does not reopen a family or replace its kill evidence.
+        if existing and existing["status"] in BLOCKED_STATUSES and rec["status"] not in BLOCKED_STATUSES:
+            if rec["status"] not in ALLOWED_STATUSES or not rec["reopen_reason"]:
+                continue
+
         merged_entry: dict[str, Any] = {
             "family": existing["family"] if existing else rec["family"],
             "status": rec["status"],
@@ -227,19 +232,8 @@ def build_family_registry(inventory_path: Path | str | None = None) -> dict[str,
             "source": source,
             "builtin_killed": is_builtin,
         }
-        # Built-in canonical kills and prior DEAD records cannot be silently reset to CANDIDATE
-        # without an explicit non-empty reopen_reason.
         if is_builtin and rec["status"] not in ALLOWED_STATUSES:
             merged_entry["status"] = "DEAD"
-        elif (
-            existing is not None
-            and str(existing.get("status") or "").upper() == "DEAD"
-            and rec["status"] == "CANDIDATE"
-            and not rec["reopen_reason"]
-        ):
-            merged_entry["status"] = "DEAD"
-            if not merged_entry["kill_reason"]:
-                merged_entry["kill_reason"] = str(existing.get("kill_reason") or "")
         registry[key] = merged_entry
 
     return registry
