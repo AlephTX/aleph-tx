@@ -28,7 +28,9 @@ use std::time::Duration;
 pub use flatten_cli::run_flatten_once;
 pub use live::run_canary_live;
 pub use preflight::{build_check_json, run_canary_preflight, run_check, validate_canary_live};
-pub use shadow::{ArcusShadowRunner, run_shadow};
+pub use shadow::{
+    ArcusShadowRunner, ShadowFillModel, ShadowTradePrint, run_shadow, run_shadow_with_fill_model,
+};
 
 const CRED_KEYS: &[&str] = &[
     "ARCUS_ACCOUNT_ADDRESS",
@@ -57,6 +59,7 @@ pub enum Command {
         duration_secs: u64,
         env: Option<PathBuf>,
         telemetry_out: Option<PathBuf>,
+        fill_model: ShadowFillModel,
     },
     CanaryPreflight {
         config: PathBuf,
@@ -73,7 +76,7 @@ pub enum Command {
 }
 
 pub fn parse_command(args: &[String]) -> Result<Command> {
-    let usage = "Usage: arcus_lighter_basis --check <config.toml> | --shadow <config.toml> [--duration-secs N] [--env <file>] [--telemetry-out <path>] | --canary-preflight <config.toml> --env <file> | --canary <config.toml> --env <file> --confirm-live-canary | --flatten-once <config.toml> --env <file> --confirm-live-canary";
+    let usage = "Usage: arcus_lighter_basis --check <config.toml> | --shadow <config.toml> [--duration-secs N] [--env <file>] [--telemetry-out <path>] [--fill-model wiring_diagnostic|conservative_queue_passive] | --canary-preflight <config.toml> --env <file> | --canary <config.toml> --env <file> --confirm-live-canary | --flatten-once <config.toml> --env <file> --confirm-live-canary";
     let Some(first) = args.first().map(String::as_str) else {
         bail!("{usage}");
     };
@@ -90,6 +93,7 @@ pub fn parse_command(args: &[String]) -> Result<Command> {
             let mut duration_secs = 0_u64;
             let mut env: Option<PathBuf> = None;
             let mut telemetry_out: Option<PathBuf> = None;
+            let mut fill_model = ShadowFillModel::WiringDiagnostic;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
@@ -110,6 +114,12 @@ pub fn parse_command(args: &[String]) -> Result<Command> {
                             args.get(i).context("missing --telemetry-out path")?,
                         ));
                     }
+                    "--fill-model" => {
+                        i += 1;
+                        fill_model = ShadowFillModel::parse_cli(
+                            args.get(i).context("missing --fill-model value")?,
+                        )?;
+                    }
                     other => bail!("unknown flag {other}\n{usage}"),
                 }
                 i += 1;
@@ -119,6 +129,7 @@ pub fn parse_command(args: &[String]) -> Result<Command> {
                 duration_secs,
                 env,
                 telemetry_out,
+                fill_model,
             })
         }
         "--canary-preflight" | "--canary" | "--flatten-once" => {
@@ -199,12 +210,14 @@ pub async fn run_cli(args: &[String]) -> Result<()> {
             duration_secs,
             env,
             telemetry_out,
+            fill_model,
         } => {
-            run_shadow(
+            run_shadow_with_fill_model(
                 &config,
                 duration_secs,
                 env.as_deref(),
                 telemetry_out.as_deref(),
+                fill_model,
                 &clock,
             )
             .await
