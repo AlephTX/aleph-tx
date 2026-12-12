@@ -248,6 +248,12 @@ mod std_tests {
         assert_eq!(got.ask_price, 50_001.0);
         assert_eq!(got.ask_size, 2.5);
         assert_eq!(got.feeder_receipt_ns(), 1_700_000_500_000);
+        // `read_slot` returns `None` for unwritten (`timestamp_ns == 0`) slots and `Some` for populated slots.
+        assert!(reader.read_slot(1, 0).is_none());
+        assert_eq!(
+            reader.read_slot(1, 2).unwrap().timestamp_ns,
+            1_700_000_000_000
+        );
     }
 
     #[test]

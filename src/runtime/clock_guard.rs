@@ -146,6 +146,18 @@ impl ChronyHostClockProbe {
             timeout: timeout.max(Duration::from_millis(1)),
         }
     }
+
+    /// Run the synchronous `chronyc` subprocess probe on Tokio's blocking pool so
+    /// async executors are never stalled by subprocess polling.
+    pub async fn sample_async(
+        &self,
+        now_mono_ns: u64,
+    ) -> Result<HostClockSnapshot, HostClockProbeError> {
+        let probe = self.clone();
+        tokio::task::spawn_blocking(move || probe.sample(now_mono_ns))
+            .await
+            .map_err(|err| HostClockProbeError::CommandFailed(format!("spawn_blocking: {err}")))?
+    }
 }
 
 impl HostClockProbe for ChronyHostClockProbe {
@@ -164,12 +176,12 @@ impl HostClockProbe for ChronyHostClockProbe {
                 }
             })?;
 
-        let deadline = Instant::now() + self.timeout;
+        let deadline = Instant::now().checked_add(self.timeout);
         loop {
             match child.try_wait() {
                 Ok(Some(_)) => break,
                 Ok(None) => {
-                    if Instant::now() >= deadline {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
                         let _ = child.kill();
                         let _ = child.wait();
                         return Err(HostClockProbeError::Timeout(self.timeout));
@@ -324,6 +336,7 @@ pub struct HostClockGuard<P: HostClockProbe> {
     config: HostClockConfig,
     probe: P,
     state: ProbeState,
+    ever_observed_probe: bool,
     last_refresh_mono_ns: Option<u64>,
 }
 
@@ -334,6 +347,7 @@ impl<P: HostClockProbe> HostClockGuard<P> {
             config,
             probe,
             state: ProbeState::Uninitialized,
+            ever_observed_probe: false,
             last_refresh_mono_ns: None,
         })
     }
@@ -349,6 +363,7 @@ impl<P: HostClockProbe> HostClockGuard<P> {
 
     /// Push a freshly sampled snapshot obtained by an off-hot-path background task.
     pub fn record_snapshot(&mut self, snapshot: HostClockSnapshot) {
+        self.ever_observed_probe = true;
         self.last_refresh_mono_ns = Some(snapshot.sampled_mono_ns);
         self.state = ProbeState::Sampled(snapshot);
     }
@@ -366,18 +381,33 @@ impl<P: HostClockProbe> HostClockGuard<P> {
         self.verdict(now_mono_ns)
     }
 
-    /// Invoke the underlying probe immediately (call strictly off the hot path).
+    /// Invoke the underlying probe immediately (call strictly off the hot path; for async
+    /// Tokio runners use [`ChronyHostClockProbe::sample_async`] + [`Self::record_snapshot`]).
     pub fn refresh_now(&mut self, now_mono_ns: u64) -> HostClockVerdict {
         self.last_refresh_mono_ns = Some(now_mono_ns);
         match self.probe.sample(now_mono_ns) {
-            Ok(snap) => self.state = ProbeState::Sampled(snap),
+            Ok(snap) => {
+                self.ever_observed_probe = true;
+                self.state = ProbeState::Sampled(snap);
+            }
             Err(HostClockProbeError::Unavailable(msg)) => {
-                if self.config.policy == HostClockPolicy::WarnIfUnavailable {
-                    tracing::warn!(detail = %msg, "host clock probe unavailable (WarnIfUnavailable)");
+                if self.ever_observed_probe {
+                    tracing::error!(
+                        detail = %msg,
+                        "host clock probe disappeared after prior observation; failing closed"
+                    );
+                    self.state = ProbeState::Failed(format!(
+                        "probe unavailable after prior observation: {msg}"
+                    ));
+                } else {
+                    if self.config.policy == HostClockPolicy::WarnIfUnavailable {
+                        tracing::warn!(detail = %msg, "host clock probe unavailable (WarnIfUnavailable)");
+                    }
+                    self.state = ProbeState::Unavailable(msg);
                 }
-                self.state = ProbeState::Unavailable(msg);
             }
             Err(err) => {
+                self.ever_observed_probe = true;
                 tracing::error!(error = %err, "host clock probe failed");
                 self.state = ProbeState::Failed(err.to_string());
             }
@@ -438,9 +468,7 @@ impl<P: HostClockProbe> HostClockGuard<P> {
         if age_ns > ttl_ns {
             return (StaleProbe, format!("age {age_ns}ns > ttl {ttl_ns}ns"));
         }
-        let unsynced_leap = snap.leap_status.eq_ignore_ascii_case("not synchronised")
-            || snap.leap_status.eq_ignore_ascii_case("not synchronized");
-        if snap.stratum == 0 || snap.stratum >= 16 || unsynced_leap {
+        if snap.stratum == 0 || snap.stratum >= 16 || !is_synced_leap_status(&snap.leap_status) {
             return (
                 Unsynced,
                 format!("stratum={} leap={:?}", snap.stratum, snap.leap_status),
@@ -478,6 +506,16 @@ impl<P: HostClockProbe> HostClockGuard<P> {
         }
         (Healthy, "ok".to_owned())
     }
+}
+
+/// Allowlist of valid synchronized `chronyc tracking` leap statuses.
+#[inline]
+#[must_use]
+fn is_synced_leap_status(leap_status: &str) -> bool {
+    let norm = leap_status.trim();
+    norm.eq_ignore_ascii_case("normal")
+        || norm.eq_ignore_ascii_case("insert second")
+        || norm.eq_ignore_ascii_case("delete second")
 }
 
 /// Risk-reducing exits, emergency hedges, and cancels are never blocked by host clock skew.

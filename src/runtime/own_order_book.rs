@@ -70,6 +70,33 @@ impl BookLevel {
     pub const fn new(price: Decimal, qty: Decimal) -> Self {
         Self { price, qty }
     }
+
+    /// Construct a tick-quantized [`BookLevel`] from `f64` SHM depth inputs, rejecting
+    /// non-finite, negative, or unrepresentable values (fail-closed).
+    #[must_use]
+    pub fn from_f64_quantized(price: f64, qty: f64, tick_size: Decimal) -> Option<Self> {
+        if !price.is_finite()
+            || !qty.is_finite()
+            || price < 0.0
+            || qty < 0.0
+            || tick_size <= Decimal::ZERO
+        {
+            return None;
+        }
+        let raw_price = Decimal::from_f64_retain(price)?;
+        let raw_qty = Decimal::from_f64_retain(qty)?;
+        if raw_price == Decimal::ZERO && raw_qty == Decimal::ZERO {
+            return Some(Self::new(Decimal::ZERO, Decimal::ZERO));
+        }
+        let quantized = raw_price
+            .checked_div(tick_size)?
+            .round()
+            .checked_mul(tick_size)?;
+        if quantized < Decimal::ZERO {
+            return None;
+        }
+        Some(Self::new(quantized, raw_qty))
+    }
 }
 
 /// Own quote candidate passed to [`strip_own_resting_orders`].
@@ -90,9 +117,21 @@ pub struct StrippedBook {
     pub ask_len: usize,
     pub stripped_bid_qty: Decimal,
     pub stripped_ask_qty: Decimal,
+    raw_corrupt: bool,
 }
 
 impl StrippedBook {
+    const fn invalid_empty() -> Self {
+        Self {
+            bids: [BookLevel::new(Decimal::ZERO, Decimal::ZERO); MAX_BOOK_LEVELS],
+            bid_len: 0,
+            asks: [BookLevel::new(Decimal::ZERO, Decimal::ZERO); MAX_BOOK_LEVELS],
+            ask_len: 0,
+            stripped_bid_qty: Decimal::ZERO,
+            stripped_ask_qty: Decimal::ZERO,
+            raw_corrupt: true,
+        }
+    }
     #[inline]
     #[must_use]
     pub fn bids(&self) -> &[BookLevel] {
@@ -121,7 +160,8 @@ impl StrippedBook {
     /// bids strictly descend, asks strictly ascend, and the book is strictly uncrossed.
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        if self.bid_len == 0
+        if self.raw_corrupt
+            || self.bid_len == 0
             || self.ask_len == 0
             || self.bid_len > MAX_BOOK_LEVELS
             || self.ask_len > MAX_BOOK_LEVELS
@@ -147,16 +187,19 @@ impl StrippedBook {
         bids[0].price < asks[0].price
     }
 
-    /// Mid-price of the stripped book, returning `None` if invalid (fail-closed).
+    /// Mid-price of the stripped book, returning `None` if invalid or on overflow (fail-closed).
     #[must_use]
     pub fn mid_price(&self) -> Option<Decimal> {
         if !self.is_valid() {
             return None;
         }
-        Some((self.bids[0].price + self.asks[0].price) / Decimal::TWO)
+        self.bids[0]
+            .price
+            .checked_add(self.asks[0].price)?
+            .checked_div(Decimal::TWO)
     }
 
-    /// Top-of-book size-weighted TouchMicro price, returning `None` if invalid.
+    /// Top-of-book size-weighted TouchMicro price, returning `None` if invalid or on overflow.
     #[must_use]
     pub fn touch_microprice(&self) -> Option<Decimal> {
         if !self.is_valid() {
@@ -164,24 +207,56 @@ impl StrippedBook {
         }
         let b = self.bids[0];
         let a = self.asks[0];
-        let denom = b.qty + a.qty;
+        let denom = b.qty.checked_add(a.qty)?;
         if denom <= Decimal::ZERO {
             return None;
         }
-        Some((b.price * a.qty + a.price * b.qty) / denom)
+        let lhs = b.price.checked_mul(a.qty)?;
+        let rhs = a.price.checked_mul(b.qty)?;
+        lhs.checked_add(rhs)?.checked_div(denom)
     }
 }
 
 /// Subtract own `Resting` and `PendingCancel` orders from fixed-depth L2 book levels without
-/// heap allocation. Fully depleted levels are skipped so L2 advances naturally into L1.
+/// heap allocation. Fully depleted levels advance naturally into L1; corrupt/crossed raw books
+/// fail closed.
 #[must_use]
 pub fn strip_own_resting_orders(
     raw_bids: &[BookLevel],
     raw_asks: &[BookLevel],
     own_orders: &[OwnOrderQuote],
 ) -> StrippedBook {
-    let (bids, bid_len, stripped_bid_qty) = strip_side(raw_bids, own_orders, OmsSide::Buy);
-    let (asks, ask_len, stripped_ask_qty) = strip_side(raw_asks, own_orders, OmsSide::Sell);
+    strip_own_resting_orders_with_tolerance(raw_bids, raw_asks, own_orders, Decimal::ZERO)
+}
+
+/// Variant of [`strip_own_resting_orders`] accepting a non-negative `price_tolerance` for
+/// matching unquantized feed prices against resting orders.
+#[must_use]
+pub fn strip_own_resting_orders_with_tolerance(
+    raw_bids: &[BookLevel],
+    raw_asks: &[BookLevel],
+    own_orders: &[OwnOrderQuote],
+    price_tolerance: Decimal,
+) -> StrippedBook {
+    if price_tolerance < Decimal::ZERO {
+        return StrippedBook::invalid_empty();
+    }
+    let Some(raw_best_bid) = validate_raw_side(raw_bids, OmsSide::Buy) else {
+        return StrippedBook::invalid_empty();
+    };
+    let Some(raw_best_ask) = validate_raw_side(raw_asks, OmsSide::Sell) else {
+        return StrippedBook::invalid_empty();
+    };
+    if let (Some(bid), Some(ask)) = (raw_best_bid, raw_best_ask)
+        && bid >= ask
+    {
+        return StrippedBook::invalid_empty();
+    }
+
+    let (bids, bid_len, stripped_bid_qty) =
+        strip_side(raw_bids, own_orders, OmsSide::Buy, price_tolerance);
+    let (asks, ask_len, stripped_ask_qty) =
+        strip_side(raw_asks, own_orders, OmsSide::Sell, price_tolerance);
     StrippedBook {
         bids,
         bid_len,
@@ -189,45 +264,73 @@ pub fn strip_own_resting_orders(
         ask_len,
         stripped_bid_qty,
         stripped_ask_qty,
+        raw_corrupt: false,
     }
+}
+
+/// Validate a raw book side before stripping, ignoring only zero-qty / `(0, 0)` SHM padding.
+/// Returns `None` on negative values, zero-price positive-qty levels, or non-monotonic prices,
+/// otherwise `Some(best_active_price)`.
+fn validate_raw_side(levels: &[BookLevel], side: OmsSide) -> Option<Option<Decimal>> {
+    let mut prev_price: Option<Decimal> = None;
+    let mut best_price: Option<Decimal> = None;
+    for level in levels {
+        if level.price < Decimal::ZERO || level.qty < Decimal::ZERO {
+            return None;
+        }
+        if level.qty == Decimal::ZERO {
+            continue;
+        }
+        if level.price == Decimal::ZERO {
+            return None;
+        }
+        if let Some(prev) = prev_price {
+            let monotonic = match side {
+                OmsSide::Buy => level.price < prev,
+                OmsSide::Sell => level.price > prev,
+            };
+            if !monotonic {
+                return None;
+            }
+        } else {
+            best_price = Some(level.price);
+        }
+        prev_price = Some(level.price);
+    }
+    Some(best_price)
 }
 
 fn strip_side(
     raw_levels: &[BookLevel],
     own_orders: &[OwnOrderQuote],
     side: OmsSide,
+    price_tolerance: Decimal,
 ) -> ([BookLevel; MAX_BOOK_LEVELS], usize, Decimal) {
     let mut out = [BookLevel::default(); MAX_BOOK_LEVELS];
     let mut out_len = 0usize;
     let mut total_stripped = Decimal::ZERO;
 
-    for (idx, level) in raw_levels.iter().enumerate() {
+    for level in raw_levels {
         if out_len >= MAX_BOOK_LEVELS {
             break;
         }
         if level.price <= Decimal::ZERO || level.qty <= Decimal::ZERO {
             continue;
         }
-        // Guard against double-subtracting own orders if malformed input repeats a price level.
-        let duplicate_price = raw_levels[..idx]
+        let own_qty = own_orders
             .iter()
-            .any(|prev| prev.price == level.price);
-        let own_qty = if duplicate_price {
-            Decimal::ZERO
-        } else {
-            own_orders
-                .iter()
-                .filter(|o| {
-                    o.side == side
-                        && o.state.is_strippable()
-                        && o.price == level.price
-                        && o.remaining_qty > Decimal::ZERO
-                })
-                .fold(Decimal::ZERO, |acc, o| acc + o.remaining_qty)
-        };
+            .filter(|o| {
+                o.side == side
+                    && o.state.is_strippable()
+                    && o.remaining_qty > Decimal::ZERO
+                    && o.price
+                        .checked_sub(level.price)
+                        .is_some_and(|diff| diff.abs() <= price_tolerance)
+            })
+            .fold(Decimal::ZERO, |acc, o| acc.saturating_add(o.remaining_qty));
 
         let deducted = level.qty.min(own_qty);
-        total_stripped += deducted;
+        total_stripped = total_stripped.saturating_add(deducted);
         let remaining = (level.qty - deducted).max(Decimal::ZERO);
         if remaining > Decimal::ZERO {
             out[out_len] = BookLevel::new(level.price, remaining);
@@ -375,5 +478,89 @@ mod tests {
         assert!(!crossed.is_valid());
         let locked = strip_own_resting_orders(&[lvl("100.10", "5")], &[lvl("100.10", "5")], &[]);
         assert!(!locked.is_valid());
+
+        // Pre-strip crossed raw L1 MUST fail closed even if an own order would deplete the crossed L1.
+        let crossed_masked = strip_own_resting_orders(
+            &[lvl("100.20", "5"), lvl("99.90", "10")],
+            &[lvl("100.10", "5")],
+            &[OwnOrderQuote {
+                side: OmsSide::Buy,
+                price: d("100.20"),
+                remaining_qty: d("5"),
+                state: OwnOrderBookState::Resting,
+            }],
+        );
+        assert!(!crossed_masked.is_valid());
+
+        // Negative raw price/qty and non-monotonic raw levels fail closed (SHM zero padding is allowed).
+        assert!(
+            !strip_own_resting_orders(
+                &[lvl("100.00", "5"), lvl("-1.00", "1")],
+                &[lvl("100.10", "5")],
+                &[]
+            )
+            .is_valid()
+        );
+        assert!(
+            !strip_own_resting_orders(
+                &[lvl("99.90", "5"), lvl("100.00", "5")],
+                &[lvl("100.10", "5")],
+                &[]
+            )
+            .is_valid()
+        );
+        let padded = strip_own_resting_orders(
+            &[lvl("100.00", "5"), lvl("0", "0")],
+            &[lvl("100.10", "5"), lvl("0", "0")],
+            &[],
+        );
+        assert!(padded.is_valid());
+
+        // Extreme Decimal values fail closed with None instead of panicking on overflow.
+        let extreme = strip_own_resting_orders(
+            &[BookLevel::new(Decimal::MAX - Decimal::ONE, Decimal::MAX)],
+            &[BookLevel::new(Decimal::MAX, Decimal::MAX)],
+            &[
+                OwnOrderQuote {
+                    side: OmsSide::Buy,
+                    price: Decimal::MAX - Decimal::ONE,
+                    remaining_qty: Decimal::MAX,
+                    state: OwnOrderBookState::Resting,
+                },
+                OwnOrderQuote {
+                    side: OmsSide::Buy,
+                    price: Decimal::MAX - Decimal::ONE,
+                    remaining_qty: Decimal::ONE,
+                    state: OwnOrderBookState::Resting,
+                },
+            ],
+        );
+        assert!(!extreme.is_valid());
+        let extreme_valid = strip_own_resting_orders(
+            &[BookLevel::new(Decimal::MAX - Decimal::ONE, Decimal::MAX)],
+            &[BookLevel::new(Decimal::MAX, Decimal::MAX)],
+            &[],
+        );
+        assert!(extreme_valid.is_valid());
+        assert_eq!(extreme_valid.mid_price(), None);
+        assert_eq!(extreme_valid.touch_microprice(), None);
+
+        // f64 tick quantization rejects NaN/Inf/negatives and aligns binary float drift cleanly.
+        assert!(BookLevel::from_f64_quantized(f64::NAN, 1.0, d("0.01")).is_none());
+        assert!(BookLevel::from_f64_quantized(100.0, f64::INFINITY, d("0.01")).is_none());
+        assert!(BookLevel::from_f64_quantized(-1.0, 1.0, d("0.01")).is_none());
+        let q_bid = BookLevel::from_f64_quantized(3000.0000000000005, 5.0, d("0.01")).unwrap();
+        let q_ask = BookLevel::from_f64_quantized(3000.05, 4.0, d("0.01")).unwrap();
+        let stripped_q = strip_own_resting_orders(
+            &[q_bid],
+            &[q_ask],
+            &[OwnOrderQuote {
+                side: OmsSide::Buy,
+                price: d("3000.00"),
+                remaining_qty: d("2.0"),
+                state: OwnOrderBookState::Resting,
+            }],
+        );
+        assert_eq!(stripped_q.best_bid(), Some(lvl("3000.00", "3.0")));
     }
 }

@@ -134,3 +134,72 @@ fn positions_rejects_non_numeric_malformed_and_alias_duplicate_outer_keys() {
     });
     assert!(parse_positions(&dup_alias).is_err());
 }
+
+#[test]
+fn raw_json_duplicate_keys_array_duplicates_and_stray_single_keys_fail_closed() {
+    // 1. Raw JSON duplicate outer "15" keys MUST fail BEFORE serde_json::Value collapses them.
+    let raw_dup = r#"{
+        "positions": {
+            "15": {"marketId": 15, "side": "LONG", "size": "5.0"},
+            "15": {"marketId": 15, "side": "LONG", "size": "0.0"}
+        }
+    }"#;
+    let err = parse_positions_from_str(raw_dup).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("duplicate JSON key '15'"),
+        "expected duplicate key rejection, got: {err:#}"
+    );
+
+    // 2. Duplicate marketId within an array payload fails closed.
+    let dup_arr = json!({
+        "positions": [
+            {"marketId": 15, "side": "LONG", "size": "5.0"},
+            {"marketId": 15, "side": "LONG", "size": "0.0"}
+        ]
+    });
+    assert!(parse_positions(&dup_arr).is_err());
+
+    // 3. Single-object position frame with stray numeric sibling key fails closed.
+    let mixed_single = json!({
+        "positions": {
+            "marketId": 15,
+            "side": "LONG",
+            "size": "1.0",
+            "16": {"marketId": 16, "side": "SHORT", "size": "-2.0"}
+        }
+    });
+    assert!(parse_positions(&mixed_single).is_err());
+}
+
+#[tokio::test]
+async fn live_ws_frame_handler_rejects_raw_duplicate_positions_key() {
+    let raw_frame = r#"{
+        "type": "channel_data",
+        "channel": "positions",
+        "contents": {
+            "isSnapshot": true,
+            "lastSequenceId": 10,
+            "positions": {
+                "15": {"marketId": 15, "side": "LONG", "size": "5.0"},
+                "15": {"marketId": 15, "side": "LONG", "size": "0.0"}
+            }
+        }
+    }"#;
+    let cfg = ArcusPrivateWsConfig::new(
+        "wss://api.test/ws",
+        "0x1111111111111111111111111111111111111111",
+        0,
+    )
+    .unwrap();
+    let mut seq = AccountSequenceTracker::default();
+    let mut conn = ConnState::default();
+    let (tx, _rx) = mpsc::channel(8);
+    let err = match handle_private_frame(raw_frame, &cfg, &mut seq, &mut conn, &tx).await {
+        Ok(_) => panic!("handle_private_frame must fail closed on raw duplicate keys"),
+        Err(err) => err,
+    };
+    assert!(
+        format!("{err:#}").contains("duplicate JSON key '15'"),
+        "handle_private_frame must fail closed on raw duplicate keys, got: {err:#}"
+    );
+}

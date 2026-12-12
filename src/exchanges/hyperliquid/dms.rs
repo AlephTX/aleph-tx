@@ -98,6 +98,8 @@ pub struct HlCancelLeaseSupervisor {
     last_wall_ms: Option<u64>,
     last_mono: Option<Instant>,
     last_deadline_ms: Option<u64>,
+    /// Active exchange-side deadline that has neither been cleanly disarmed nor reconciled.
+    armed_exchange_deadline_ms: Option<u64>,
     current_utc_day: i32,
 }
 
@@ -122,13 +124,14 @@ impl HlCancelLeaseSupervisor {
             last_wall_ms: None,
             last_mono: None,
             last_deadline_ms: None,
+            armed_exchange_deadline_ms: None,
             current_utc_day: today_utc_day,
         })
     }
 
     /// Arm or renew Hyperliquid's exchange-side `scheduleCancel` lease using the configured
-    /// policy lifetime. Fails closed on clock rollback, insufficient lead time, daily fire-cap
-    /// exhaustion, or RPC errors.
+    /// policy lifetime. Fails closed on clock rollback, insufficient lead time, post-RTT margin
+    /// breach, in-flight prior-lease expiry race, daily fire-cap exhaustion, or RPC errors.
     pub async fn arm_or_renew(
         &mut self,
         client: &impl HlScheduleCancelClient,
@@ -136,18 +139,51 @@ impl HlCancelLeaseSupervisor {
         now_mono: Instant,
         today_utc_day: i32,
     ) -> Result<u64> {
-        if let Err(err) = self.check_clock_progress(now_wall_ms, now_mono, today_utc_day) {
+        let rpc_start = Instant::now();
+        self.arm_or_renew_with_clock(client, now_wall_ms, now_mono, today_utc_day, || {
+            let elapsed = rpc_start.elapsed();
+            let elapsed_ms =
+                u64::try_from(elapsed.as_millis()).context("HL DMS RTT millisecond overflow")?;
+            let confirm_wall_ms = now_wall_ms
+                .checked_add(elapsed_ms)
+                .context("HL DMS confirm_wall_ms overflow")?;
+            let confirm_mono = now_mono
+                .checked_add(elapsed)
+                .context("HL DMS monotonic confirmation overflow")?;
+            Ok((confirm_wall_ms, confirm_mono))
+        })
+        .await
+    }
+
+    /// Arm or renew while causally sampling post-RPC `(confirm_wall_ms, confirm_mono)` via
+    /// `sample_post_rpc_clock` AFTER `client.schedule_cancel(...).await` returns.
+    ///
+    /// Enforces wall-vs-monotonic step bounds, post-RTT `stop_before_expiry` safety margin,
+    /// and prior-lease in-flight expiry race detection using one consistent `confirm_mono`.
+    pub async fn arm_or_renew_with_clock<F>(
+        &mut self,
+        client: &impl HlScheduleCancelClient,
+        sent_wall_ms: u64,
+        sent_mono: Instant,
+        today_utc_day: i32,
+        sample_post_rpc_clock: F,
+    ) -> Result<u64>
+    where
+        F: FnOnce() -> Result<(u64, Instant)>,
+    {
+        if let Err(err) = self.check_clock_progress(sent_wall_ms, sent_mono, today_utc_day) {
             let _ = self.inner.invalidate(&self.track_id);
             return Err(err);
         }
 
-        let wall_ns = now_wall_ms
-            .checked_mul(1_000_000)
-            .context("HL DMS wall_ms overflow")?;
+        let Some(wall_ns) = sent_wall_ms.checked_mul(1_000_000) else {
+            let _ = self.inner.invalidate(&self.track_id);
+            bail!("HL DMS wall_ms overflow");
+        };
         let deadline_us =
             match self
                 .inner
-                .begin_renewal(&self.track_id, wall_ns, now_mono, today_utc_day)
+                .begin_renewal(&self.track_id, wall_ns, sent_mono, today_utc_day)
             {
                 Ok(us) => us,
                 Err(err) => {
@@ -156,7 +192,7 @@ impl HlCancelLeaseSupervisor {
                 }
             };
         let deadline_ms = deadline_us / 1_000;
-        let lead_ms = deadline_ms.saturating_sub(now_wall_ms);
+        let lead_ms = deadline_ms.saturating_sub(sent_wall_ms);
         if let Err(err) = validate_hl_lead_time_ms(lead_ms) {
             let _ = self.inner.invalidate(&self.track_id);
             return Err(err);
@@ -172,44 +208,24 @@ impl HlCancelLeaseSupervisor {
             );
         }
 
-        let rpc_start = Instant::now();
         if let Err(err) = client.schedule_cancel(Some(deadline_ms)).await {
             let _ = self.inner.invalidate(&self.track_id);
             return Err(err.context("Hyperliquid scheduleCancel renewal failed"));
         }
 
-        let confirm_at = now_mono
-            .checked_add(rpc_start.elapsed())
-            .context("HL DMS monotonic confirmation overflow")?;
-        if let Err(err) = self.inner.confirm_renewal(&self.track_id, confirm_at) {
-            let _ = self.inner.invalidate(&self.track_id);
-            return Err(err);
-        }
-
-        self.last_wall_ms = Some(now_wall_ms);
-        self.last_mono = Some(confirm_at);
-        self.last_deadline_ms = Some(deadline_ms);
-        self.current_utc_day = today_utc_day;
-        Ok(deadline_ms)
-    }
-
-    /// Arm or renew while explicitly validating a caller-supplied post-RPC confirmation clock
-    /// (`confirm_wall_ms`, `confirm_mono`) to detect wall-vs-monotonic clock steps across RTT.
-    pub async fn arm_or_renew_checked(
-        &mut self,
-        client: &impl HlScheduleCancelClient,
-        sent_wall_ms: u64,
-        sent_mono: Instant,
-        confirm_wall_ms: u64,
-        confirm_mono: Instant,
-        today_utc_day: i32,
-    ) -> Result<u64> {
+        let (confirm_wall_ms, confirm_mono) = match sample_post_rpc_clock() {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = self.inner.invalidate(&self.track_id);
+                return Err(err);
+            }
+        };
         if confirm_mono < sent_mono || confirm_wall_ms < sent_wall_ms {
             let _ = self.inner.invalidate(&self.track_id);
             bail!("HL DMS clock rolled back during scheduleCancel RTT");
         }
-        let rtt_ms =
-            u64::try_from(confirm_mono.duration_since(sent_mono).as_millis()).unwrap_or(u64::MAX);
+        let rtt = confirm_mono.duration_since(sent_mono);
+        let rtt_ms = u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX);
         let wall_delta_ms = confirm_wall_ms.saturating_sub(sent_wall_ms);
         let max_step_ms = u64::try_from(self.policy.max_clock_step.as_millis()).unwrap_or(u64::MAX);
         if wall_delta_ms.abs_diff(rtt_ms) > max_step_ms {
@@ -220,19 +236,34 @@ impl HlCancelLeaseSupervisor {
                 max_step_ms
             );
         }
-        let deadline_ms = self
-            .arm_or_renew(client, sent_wall_ms, sent_mono, today_utc_day)
-            .await?;
-        let remaining_after_rtt = self
+        if !self
             .policy
             .lifetime
-            .checked_sub(confirm_mono.duration_since(sent_mono));
-        if !remaining_after_rtt.is_some_and(|left| left > self.policy.stop_before_expiry) {
+            .checked_sub(rtt)
+            .is_some_and(|left| left > self.policy.stop_before_expiry)
+        {
             let _ = self.inner.invalidate(&self.track_id);
-            bail!("HL DMS renewal confirmed inside stop_before_expiry margin");
+            bail!("HL DMS renewal confirmed inside stop_before_expiry margin (rtt={rtt:?})");
         }
+        if let Some(prev_deadline_ms) = self.armed_exchange_deadline_ms
+            && confirm_wall_ms >= prev_deadline_ms
+        {
+            let _ = self.inner.invalidate(&self.track_id);
+            bail!(
+                "HL DMS prior lease ({prev_deadline_ms}ms) may have fired during renewal RTT \
+                 (confirm_wall_ms={confirm_wall_ms}ms)"
+            );
+        }
+        if let Err(err) = self.inner.confirm_renewal(&self.track_id, confirm_mono) {
+            let _ = self.inner.invalidate(&self.track_id);
+            return Err(err);
+        }
+
         self.last_wall_ms = Some(confirm_wall_ms);
         self.last_mono = Some(confirm_mono);
+        self.last_deadline_ms = Some(deadline_ms);
+        self.armed_exchange_deadline_ms = Some(deadline_ms);
+        self.current_utc_day = today_utc_day;
         Ok(deadline_ms)
     }
 
@@ -240,7 +271,7 @@ impl HlCancelLeaseSupervisor {
     ///
     /// When `clean_flat_verified == false`, this method REFUSES to invoke
     /// `client.schedule_cancel(None)` and returns an explicit `Err`, leaving exchange-side
-    /// DMS protection armed.
+    /// DMS protection armed. Any RPC error during disarm fails closed via `invalidate()`.
     pub async fn disarm_after_clean_shutdown(
         &mut self,
         client: &impl HlScheduleCancelClient,
@@ -253,12 +284,15 @@ impl HlCancelLeaseSupervisor {
                 self.track_id
             );
         }
-        client
-            .schedule_cancel(None)
-            .await
-            .context("Hyperliquid scheduleCancel(None) disarm RPC failed")?;
-        self.inner
-            .confirm_disarm(&self.track_id, None, "disarmed")?;
+        if let Err(err) = client.schedule_cancel(None).await {
+            let _ = self.inner.invalidate(&self.track_id);
+            return Err(err.context("Hyperliquid scheduleCancel(None) disarm RPC failed"));
+        }
+        if let Err(err) = self.inner.confirm_disarm(&self.track_id, None, "disarmed") {
+            let _ = self.inner.invalidate(&self.track_id);
+            return Err(err);
+        }
+        self.armed_exchange_deadline_ms = None;
         self.inner.verify_clean_shutdown()?;
         Ok(())
     }
@@ -272,12 +306,14 @@ impl HlCancelLeaseSupervisor {
                 self.current_utc_day
             );
         }
+        self.armed_exchange_deadline_ms = None;
         self.current_utc_day = today_utc_day;
         self.inner.record_dms_fire(&self.track_id, today_utc_day)
     }
 
     /// Clear fault status after full open-order & position reconciliation completes.
     pub fn mark_reconciled(&mut self) -> Result<()> {
+        self.armed_exchange_deadline_ms = None;
         self.inner.mark_reconciled(&self.track_id)
     }
 

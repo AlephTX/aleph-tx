@@ -182,4 +182,41 @@ fn missing_chronyc_respects_fail_closed_vs_warn_if_unavailable_and_caches_refres
         HostClockVerdict::Healthy
     );
     assert_eq!(cached.probe.call_count(), 2);
+
+    // Unknown/corrupt leap_status fails closed via allowlist; Insert/Delete second remain synced.
+    for valid_leap in ["Normal", "Insert second", "Delete second"] {
+        let mut ok_snap = healthy_snap(6_000_000_000, 0.5);
+        ok_snap.leap_status = valid_leap.to_owned();
+        cached.record_snapshot(ok_snap);
+        assert_eq!(cached.verdict(6_500_000_000), HostClockVerdict::Healthy);
+    }
+    for bad_leap in ["Unknown", "Unsynchronised", "corrupt", ""] {
+        let mut bad_snap = healthy_snap(6_000_000_000, 0.5);
+        bad_snap.leap_status = bad_leap.to_owned();
+        cached.record_snapshot(bad_snap);
+        assert_eq!(cached.verdict(6_500_000_000), HostClockVerdict::Unsynced);
+    }
+
+    // WarnIfUnavailable MUST NOT fail open once a prior snapshot or failure has been observed.
+    let mut degraded = HostClockGuard::new(
+        warn_cfg,
+        MockHostClockProbe::with_snapshot(healthy_snap(1_000, 500.0)),
+    )
+    .unwrap();
+    assert_eq!(degraded.refresh_now(1_000), HostClockVerdict::SkewExceeded);
+    assert!(
+        degraded
+            .allows_intent(ExecutionIntentKind::RiskIncreasingEntry, 1_000)
+            .is_err()
+    );
+    degraded
+        .probe
+        .set_result(Err(HostClockProbeError::Unavailable("vanished".into())));
+    assert_eq!(degraded.refresh_now(2_000), HostClockVerdict::ProbeFailed);
+    assert!(
+        degraded
+            .allows_intent(ExecutionIntentKind::RiskIncreasingEntry, 2_000)
+            .is_err(),
+        "WarnIfUnavailable must stay fail-closed after a prior probe observation"
+    );
 }

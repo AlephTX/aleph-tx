@@ -185,13 +185,15 @@ async fn clock_rollback_fails_closed_immediately() {
     // Monotonic rollback / RTT clock step also fails closed.
     sup.mark_reconciled().unwrap();
     assert!(
-        sup.arm_or_renew_checked(
+        sup.arm_or_renew_with_clock(
             &client,
             wall0 + 20_000,
             t1 + Duration::from_secs(2),
-            wall0 + 22_000, // +2000ms wall step vs 10ms mono RTT > 250ms max_clock_step
-            t1 + Duration::from_secs(2) + Duration::from_millis(10),
             day,
+            || Ok((
+                wall0 + 22_000, // +2000ms wall step vs 10ms mono RTT > 250ms max_clock_step
+                t1 + Duration::from_secs(2) + Duration::from_millis(10),
+            )),
         )
         .await
         .is_err()
@@ -200,4 +202,73 @@ async fn clock_rollback_fails_closed_immediately() {
         sup.status(t1 + Duration::from_secs(3), day),
         DmsTrackStatus::RequiresReconciliation
     );
+}
+
+#[tokio::test]
+async fn in_flight_prior_lease_expiry_race_and_failed_disarm_invalidate_track() {
+    let client = MockHlScheduleClient::new();
+    let day = 20_500;
+    let t0 = Instant::now();
+    let wall0 = 1_770_000_000_000_u64;
+
+    let mut sup =
+        HlCancelLeaseSupervisor::new(HlCancelLeaseConfig::high_safety("hl-race", 0), day).unwrap();
+    // Arm lease #1 with deadline = wall0 + 30_000ms.
+    let d1 = sup.arm_or_renew(&client, wall0, t0, day).await.unwrap();
+    assert_eq!(d1, wall0 + 30_000);
+    assert!(sup.allows_new_exposure(t0 + Duration::from_secs(1), day));
+
+    // Renewal #2 starts at T0 + 24_000ms, stalls 7_000ms in transit, and confirms at T0 + 31_000ms
+    // (past d1 = wall0 + 30_000ms): prior lease may have already fired -> MUST fail closed.
+    let sent_t = t0 + Duration::from_secs(24);
+    let confirm_t = t0 + Duration::from_secs(31);
+    let err = sup
+        .arm_or_renew_with_clock(&client, wall0 + 24_000, sent_t, day, || {
+            Ok((wall0 + 31_000, confirm_t))
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("may have fired during renewal RTT"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        sup.status(confirm_t, day),
+        DmsTrackStatus::RequiresReconciliation
+    );
+    assert!(!sup.allows_new_exposure(confirm_t, day));
+
+    // Reconcile, re-arm, then fail disarm RPC -> MUST invalidate track (allows_new_exposure=false).
+    sup.mark_reconciled().unwrap();
+    let t_rearm = confirm_t + Duration::from_secs(1);
+    sup.arm_or_renew(&client, wall0 + 32_000, t_rearm, day)
+        .await
+        .unwrap();
+    assert!(sup.allows_new_exposure(t_rearm + Duration::from_millis(50), day));
+
+    client.fail_next.store(true, Ordering::Release);
+    assert!(
+        sup.disarm_after_clean_shutdown(&client, true)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        sup.status(t_rearm + Duration::from_millis(50), day),
+        DmsTrackStatus::RequiresReconciliation
+    );
+    assert!(!sup.allows_new_exposure(t_rearm + Duration::from_millis(50), day));
+
+    // Overflow on wall_ms also invalidates the track cleanly.
+    sup.mark_reconciled().unwrap();
+    let t_ovf = t_rearm + Duration::from_secs(2);
+    sup.arm_or_renew(&client, wall0 + 40_000, t_ovf, day)
+        .await
+        .unwrap();
+    assert!(
+        sup.arm_or_renew(&client, u64::MAX, t_ovf + Duration::from_secs(1), day)
+            .await
+            .is_err()
+    );
+    assert!(!sup.allows_new_exposure(t_ovf + Duration::from_secs(1), day));
 }

@@ -208,6 +208,11 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
     }
 }
 
+#[inline]
+const fn is_ambiguous_http_status(status: u16) -> bool {
+    status >= 500 || matches!(status, 408 | 425 | 499)
+}
+
 pub(super) fn is_confirmed_pre_exposure_reject(err: &GatewayError) -> bool {
     matches!(
         err,
@@ -252,7 +257,7 @@ pub(super) fn map_post_outcome_to_body(outcome: PostOutcome) -> Result<String, G
             effect,
             ..
         } => {
-            let resolved_effect = if status.is_some_and(|s| s >= 500) {
+            let resolved_effect = if status.is_some_and(is_ambiguous_http_status) {
                 RejectEffect::Unknown
             } else {
                 effect
@@ -281,7 +286,7 @@ pub(super) fn map_rest_error(rest: RestOutcome) -> Result<String, GatewayError> 
             if status == 404 || message.to_ascii_uppercase().contains("ORDER_NOT_FOUND") {
                 return Err(GatewayError::OrderNotFound(message));
             }
-            let effect = if (400..500).contains(&status) {
+            let effect = if (400..500).contains(&status) && !is_ambiguous_http_status(status) {
                 RejectEffect::OriginalSurvives
             } else {
                 RejectEffect::Unknown

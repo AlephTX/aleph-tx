@@ -2357,6 +2357,7 @@ async fn handle_private_frame(
         }
 
         PrivateChannel::Positions => {
+            validate_no_duplicate_json_keys(raw)?;
             let (positions, pos_seq) = parse_positions(contents)?;
             let seq = pos_seq.or(envelope_seq);
             if is_snapshot {
@@ -2541,52 +2542,12 @@ fn parse_user_fills(c: &serde_json::Value, is_sub: bool) -> Result<Vec<ArcusWsFi
     Ok(vec![serde_json::from_value(c.clone())?])
 }
 
-/// Parse `positions` payload supporting both snapshot Map (`{"15": {...}}`) and
-/// live delta single-element Array (`[{...}]`).
-pub fn parse_positions(
-    contents: &serde_json::Value,
-) -> Result<(Vec<ArcusWsPosition>, Option<u64>)> {
-    let seq = contents.get("sequenceNumber").and_then(|v| v.as_u64());
-    let inner = contents.get("positions").unwrap_or(contents);
+#[path = "private_ws_positions.rs"]
+mod positions_parser;
 
-    if inner.is_array() {
-        let list: Vec<ArcusWsPosition> = serde_json::from_value(inner.clone())?;
-        let seq = seq.or_else(|| list.iter().filter_map(|p| p.sequence_number).max());
-        return Ok((list, seq));
-    }
-
-    if let Some(obj) = inner.as_object() {
-        // Distinguish a single position object vs a map keyed by string marketId (`{"15": {...}}`).
-        if obj.contains_key("marketId") {
-            let single: ArcusWsPosition = serde_json::from_value(inner.clone())?;
-            let s = seq.or(single.sequence_number);
-            return Ok((vec![single], s));
-        }
-        let mut keyed: BTreeMap<u16, ArcusWsPosition> = BTreeMap::new();
-        for (raw_key, val) in obj {
-            let key_id: u16 = raw_key
-                .parse()
-                .ok()
-                .filter(|id: &u16| id.to_string() == *raw_key)
-                .with_context(|| format!("invalid Arcus WS position marketId key '{raw_key}'"))?;
-            let pos: ArcusWsPosition = serde_json::from_value(val.clone())?;
-            anyhow::ensure!(
-                key_id == pos.market_id,
-                "Arcus WS position marketId mismatch: key {key_id} != payload {}",
-                pos.market_id
-            );
-            anyhow::ensure!(
-                keyed.insert(key_id, pos).is_none(),
-                "duplicate Arcus WS position marketId {key_id}"
-            );
-        }
-        let list: Vec<ArcusWsPosition> = keyed.into_values().collect();
-        let s = seq.or_else(|| list.iter().filter_map(|p| p.sequence_number).max());
-        return Ok((list, s));
-    }
-
-    anyhow::bail!("unexpected positions payload shape")
-}
+pub use positions_parser::{
+    parse_positions, parse_positions_from_str, validate_no_duplicate_json_keys,
+};
 
 fn parse_account_snapshot(contents: &serde_json::Value) -> Result<ArcusWsAccountSnapshot> {
     // Support both `accountEquity` and `equity` key aliases cleanly.

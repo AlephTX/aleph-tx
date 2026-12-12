@@ -585,7 +585,28 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
                 qty,
             }
         };
-        match self.submit_quote_async(&req).await {
+        /// Keeps reserved exposure pinned if the async submit future is dropped or unwound mid-`.await`.
+        struct InFlightIntentPin {
+            intent: Option<JournaledIntent>,
+            dispatched_at_ns: aleph_domain::MonotonicNs,
+        }
+        impl Drop for InFlightIntentPin {
+            fn drop(&mut self) {
+                if let Some(intent) = self.intent.take() {
+                    let mut dispatched = intent.into_dispatched(self.dispatched_at_ns);
+                    let _ = dispatched.disarm_guard();
+                }
+            }
+        }
+        let mut pin = InFlightIntentPin {
+            intent: Some(intent),
+            dispatched_at_ns: self.clock.now_monotonic_ns(),
+        };
+        let submit_res = self.submit_quote_async(&req).await;
+        let Some(intent) = pin.intent.take() else {
+            unreachable!("InFlightIntentPin holds intent until submit_quote_async returns");
+        };
+        match submit_res {
             Ok(ack) => Ok((intent.into_dispatched(self.clock.now_monotonic_ns()), ack)),
             Err(err) if is_confirmed_pre_exposure_reject(&err) => {
                 let cancelled = intent.rollback(format!("gateway_submit_failed:{err}"));

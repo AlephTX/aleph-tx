@@ -237,3 +237,129 @@ async fn malformed_2xx_cancel_returns_uncertain_without_evicting_open_order() {
     );
     gw.shutdown().await;
 }
+
+struct HangingSubmitBackend {
+    started: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl LiveGatewayBackend for HangingSubmitBackend {
+    async fn execute_http_op(&self, _op: &LiveGatewayOp, _trace: [u64; 7]) -> RestOutcome {
+        self.started.notify_one();
+        std::future::pending::<RestOutcome>().await
+    }
+
+    async fn reconcile_open_orders(
+        &self,
+        _market_id: VenueMarketId,
+    ) -> Result<ReconcileSnapshot, GatewayError> {
+        Err(GatewayError::UncertainTimeout)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_in_flight_submit_future_and_ambiguous_408_425_499_retain_exposure() {
+    let clock = VirtualClock::new(1_800_000_000_000);
+    let dir = std::env::temp_dir().join(format!("aleph_lgw_cancel_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let jpath = dir.join("j.ndjson");
+    let mut journal = ExecutionJournal::open_and_check_restart(&jpath).unwrap();
+    journal
+        .write_session_start("arcus", "test", "NVDA-USD", JournalNs(1))
+        .unwrap();
+
+    let ledger = default_live_exposure_ledger();
+    let mut risk = PreTradeRiskPipeline::new(50_000.0).unwrap();
+    let tick = Decimal::new(1, 2);
+    let lot = Decimal::new(1, 2);
+
+    // 1. Mid-`.await` cancellation MUST NOT drop armed ReleaseGuard and release exposure.
+    let started = Arc::new(tokio::sync::Notify::new());
+    let hang_backend = Arc::new(HangingSubmitBackend {
+        started: Arc::clone(&started),
+    });
+    let mut hang_gw =
+        LiveVenueGateway::http_only(VenueId::ARCUS, clock.clone(), hang_backend).unwrap();
+    let j_hang = mk_journaled_intent(
+        "cid-drop-mid-await",
+        15,
+        &ledger,
+        &mut journal,
+        &mut risk,
+        &clock,
+    );
+    assert_eq!(ledger.reserved_lots(), SizeLots::new(15));
+    {
+        let fut = hang_gw.submit_journaled_intent_async(
+            j_hang,
+            PriceTicks::new(12_500),
+            tick,
+            lot,
+            OmsTimeInForce::Gtt,
+            true,
+        );
+        tokio::select! {
+            _ = fut => panic!("hanging backend should never complete"),
+            _ = started.notified() => {}
+        }
+    }
+    assert_eq!(
+        ledger.reserved_lots(),
+        SizeLots::new(15),
+        "dropping submit_journaled_intent_async mid-await must keep reserved exposure pinned"
+    );
+    hang_gw.shutdown().await;
+
+    // 2. HTTP 408 / 425 / 499 map to RejectEffect::Unknown and retain reserved exposure.
+    let ambig_backend = Arc::new(MockBackend::new(vec![
+        RestOutcome::Rejected {
+            status: 408,
+            message: "request_timeout".into(),
+        },
+        RestOutcome::Rejected {
+            status: 425,
+            message: "too_early".into(),
+        },
+        RestOutcome::Rejected {
+            status: 499,
+            message: "client_closed_request".into(),
+        },
+    ]));
+    let mut ambig_gw =
+        LiveVenueGateway::http_only(VenueId::ARCUS, clock.clone(), ambig_backend).unwrap();
+    let mut expected_reserved = 15_u64;
+    for (idx, status) in [408_u16, 425, 499].into_iter().enumerate() {
+        let j = mk_journaled_intent(
+            &format!("cid-ambig-{status}-{idx}"),
+            5,
+            &ledger,
+            &mut journal,
+            &mut risk,
+            &clock,
+        );
+        expected_reserved += 5;
+        let (res, err) = ambig_gw
+            .submit_journaled_intent_async(
+                j,
+                PriceTicks::new(12_500),
+                tick,
+                lot,
+                OmsTimeInForce::Gtt,
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            GatewayError::Rejected {
+                effect: RejectEffect::Unknown,
+                ..
+            }
+        ));
+        assert_eq!(res.released_lots, SizeLots::ZERO);
+        assert_eq!(ledger.reserved_lots(), SizeLots::new(expected_reserved));
+    }
+    ambig_gw.shutdown().await;
+    drop(journal);
+    let _ = std::fs::remove_dir_all(&dir);
+}

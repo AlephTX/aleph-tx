@@ -261,7 +261,7 @@ impl ShmReader {
             return None;
         }
         if msg.timestamp_ns == 0 {
-            return Some(msg);
+            return None;
         }
         if msg.msg_type != 1 || msg.exchange_id != exchange_id || msg.symbol_id != symbol_id {
             return None;

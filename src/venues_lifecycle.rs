@@ -30,88 +30,91 @@ pub struct VenueOrderLifecycle {
     pub notes: &'static str,
 }
 
+const AUDITED_VENUE_LIFECYCLES: [VenueOrderLifecycle; 6] = [
+    VenueOrderLifecycle {
+        venue_id: "arcus",
+        rejected_modify_keeps_parent: false,
+        cancels_before_ack: false,
+        modify_pipelining: false,
+        supports_exchange_dms: true,
+        dms_min_lead_ms: Some(5_000),
+        dms_max_fires_per_utc_day: Some(10),
+        notes: "Engine modifyOrder reject removes parent (RejectEffect::OriginalRemoved); \
+                HTTP 4xx leaves parent intact; scheduleCancel window (5s, 300s], 10 fires/UTC day, \
+                no cancel-on-disconnect.",
+    },
+    VenueOrderLifecycle {
+        venue_id: "lighter",
+        rejected_modify_keeps_parent: true,
+        cancels_before_ack: false,
+        modify_pipelining: false,
+        supports_exchange_dms: false,
+        dms_min_lead_ms: None,
+        dms_max_fires_per_utc_day: None,
+        notes: "zkLighter nonce-ordered L2 txs fail atomically without removing resting parent; \
+                Standard speed-bumps 300ms (Premium 140ms taker); scheduled cancel unprobed \
+                (SdkDocumentedProbeRequired).",
+    },
+    VenueOrderLifecycle {
+        venue_id: "lighter_robinhood",
+        rejected_modify_keeps_parent: true,
+        cancels_before_ack: false,
+        modify_pipelining: false,
+        supports_exchange_dms: false,
+        dms_min_lead_ms: None,
+        dms_max_fires_per_utc_day: None,
+        notes: "Lighter on Robinhood Chain (USDG) shares zkLighter atomic L2 tx semantics; \
+                200ms post-only/cancel/modify speed-bump on Standard/Plus; scheduled cancel unprobed.",
+    },
+    VenueOrderLifecycle {
+        venue_id: "hyperliquid",
+        rejected_modify_keeps_parent: true,
+        cancels_before_ack: false,
+        modify_pipelining: false,
+        supports_exchange_dms: true,
+        dms_min_lead_ms: Some(5_000),
+        dms_max_fires_per_utc_day: Some(10),
+        notes: "Failed modify/batchModify preserves resting parent; scheduleCancel requires \
+                >=5_000ms lead time, capped at 10 fires/UTC day (00:00 UTC rollover), \
+                no cancel-on-disconnect.",
+    },
+    VenueOrderLifecycle {
+        venue_id: "backpack",
+        rejected_modify_keeps_parent: true,
+        cancels_before_ack: false,
+        modify_pipelining: false,
+        supports_exchange_dms: false,
+        dms_min_lead_ms: None,
+        dms_max_fires_per_utc_day: None,
+        notes: "REST-only execution with cancel-replace (no native modifyOrder); \
+                no exchange-side scheduled cancel.",
+    },
+    VenueOrderLifecycle {
+        venue_id: "bulk",
+        rejected_modify_keeps_parent: true,
+        cancels_before_ack: false,
+        modify_pipelining: false,
+        supports_exchange_dms: false,
+        dms_min_lead_ms: None,
+        dms_max_fires_per_utc_day: None,
+        notes: "ReadOnly in current stack (no native modifyOrder); \
+                no exchange-side scheduled cancel.",
+    },
+];
+
 /// Audited order lifecycle matrix covering all canonical venues in the AlephTX registry.
 #[must_use]
-pub fn audited_venue_lifecycles() -> Vec<VenueOrderLifecycle> {
-    vec![
-        VenueOrderLifecycle {
-            venue_id: "arcus",
-            rejected_modify_keeps_parent: false,
-            cancels_before_ack: false,
-            modify_pipelining: false,
-            supports_exchange_dms: true,
-            dms_min_lead_ms: Some(5_000),
-            dms_max_fires_per_utc_day: Some(10),
-            notes: "Engine modifyOrder reject removes parent (RejectEffect::OriginalRemoved); \
-                    HTTP 4xx leaves parent intact; scheduleCancel window (5s, 300s], 10 fires/UTC day, \
-                    no cancel-on-disconnect.",
-        },
-        VenueOrderLifecycle {
-            venue_id: "lighter",
-            rejected_modify_keeps_parent: true,
-            cancels_before_ack: false,
-            modify_pipelining: false,
-            supports_exchange_dms: false,
-            dms_min_lead_ms: None,
-            dms_max_fires_per_utc_day: None,
-            notes: "zkLighter nonce-ordered L2 txs fail atomically without removing resting parent; \
-                    Standard speed-bumps 300ms (Premium 140ms taker); scheduled cancel unprobed \
-                    (SdkDocumentedProbeRequired).",
-        },
-        VenueOrderLifecycle {
-            venue_id: "lighter_robinhood",
-            rejected_modify_keeps_parent: true,
-            cancels_before_ack: false,
-            modify_pipelining: false,
-            supports_exchange_dms: false,
-            dms_min_lead_ms: None,
-            dms_max_fires_per_utc_day: None,
-            notes: "Lighter on Robinhood Chain (USDG) shares zkLighter atomic L2 tx semantics; \
-                    200ms post-only/cancel/modify speed-bump on Standard/Plus; scheduled cancel unprobed.",
-        },
-        VenueOrderLifecycle {
-            venue_id: "hyperliquid",
-            rejected_modify_keeps_parent: true,
-            cancels_before_ack: false,
-            modify_pipelining: false,
-            supports_exchange_dms: true,
-            dms_min_lead_ms: Some(5_000),
-            dms_max_fires_per_utc_day: Some(10),
-            notes: "Failed modify/batchModify preserves resting parent; scheduleCancel requires \
-                    >=5_000ms lead time, capped at 10 fires/UTC day (00:00 UTC rollover), \
-                    no cancel-on-disconnect.",
-        },
-        VenueOrderLifecycle {
-            venue_id: "backpack",
-            rejected_modify_keeps_parent: true,
-            cancels_before_ack: false,
-            modify_pipelining: false,
-            supports_exchange_dms: false,
-            dms_min_lead_ms: None,
-            dms_max_fires_per_utc_day: None,
-            notes: "REST-only execution with cancel-replace (no native modifyOrder); \
-                    no exchange-side scheduled cancel.",
-        },
-        VenueOrderLifecycle {
-            venue_id: "bulk",
-            rejected_modify_keeps_parent: true,
-            cancels_before_ack: false,
-            modify_pipelining: false,
-            supports_exchange_dms: false,
-            dms_min_lead_ms: None,
-            dms_max_fires_per_utc_day: None,
-            notes: "ReadOnly in current stack (no native modifyOrder); \
-                    no exchange-side scheduled cancel.",
-        },
-    ]
+pub const fn audited_venue_lifecycles() -> &'static [VenueOrderLifecycle] {
+    &AUDITED_VENUE_LIFECYCLES
 }
 
 /// Look up audited order lifecycle semantics by canonical venue ID or known alias.
 #[must_use]
 pub fn venue_lifecycle(venue_id: &str) -> Option<VenueOrderLifecycle> {
     let canonical = canonical_venue_id(venue_id);
-    audited_venue_lifecycles()
-        .into_iter()
+    AUDITED_VENUE_LIFECYCLES
+        .iter()
+        .copied()
         .find(|entry| entry.venue_id == canonical.as_ref())
 }
 
@@ -138,7 +141,7 @@ mod tests {
     fn every_audited_capability_venue_has_consistent_lifecycle_entry() {
         let all = audited_venue_lifecycles();
         let mut seen = BTreeSet::new();
-        for entry in &all {
+        for entry in all {
             assert!(
                 seen.insert(entry.venue_id),
                 "duplicate lifecycle entry for {}",

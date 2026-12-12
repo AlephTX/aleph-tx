@@ -190,8 +190,9 @@ fn bench_event_v2_try_pop(total_reads: usize, batch: usize) -> LatencyStats {
             ev.exchange_order_id = 1000 + next_seq;
             ev.timestamp_ns = 1_800_000_000_000_000_000 + next_seq;
             let off = V2_HDR_BYTES + ((next_seq as usize) % V2_SLOTS) * V2_EVENT_BYTES;
-            // SAFETY: `off` is 128-byte-aligned inside `writer_map` of length `V2_TOTAL_BYTES`.
-            unsafe { std::ptr::write(writer_map.as_mut_ptr().add(off).cast(), ev) };
+            // SAFETY: `off + size_of::<ShmPrivateEventV2>() <= V2_TOTAL_BYTES` inside `writer_map`
+            // (64-byte-aligned); `write_unaligned` is sound regardless of struct alignment.
+            unsafe { std::ptr::write_unaligned(writer_map.as_mut_ptr().add(off).cast(), ev) };
             next_seq += 1;
         }
         fence(Ordering::Release);
