@@ -57,6 +57,8 @@ const mockSession: Session = {
   combined_pnl: null,
 }
 
+const useOrdersMock = vi.fn((..._args: unknown[]) => ({ data: { orders: [] }, error: null }))
+
 vi.mock('./queries', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./queries')>()
   return {
@@ -66,7 +68,7 @@ vi.mock('./queries', async (importOriginal) => {
     useSummary: () => ({ data: { session: mockSession, snapshot: null, windows: { today: {}, '24h': {}, '7d': {}, all: {} } }, error: null }),
     useFills: () => ({ data: { fills: [] }, error: null }),
     useHedgeFills: () => ({ data: { fills: [] }, error: null }),
-    useOrders: () => ({ data: { orders: [] }, error: null }),
+    useOrders: (...args: unknown[]) => useOrdersMock(...args),
     usePnl: () => ({ data: { bucket: '5m', pnl: [], equity: [] }, error: null }),
     useLogs: () => ({ data: { logs: [] }, error: null }),
   }
@@ -78,6 +80,7 @@ vi.mock('./components/PnlChart', () => ({
 
 afterEach(() => {
   cleanup()
+  useOrdersMock.mockClear()
   window.history.replaceState(null, '', '/')
 })
 
@@ -104,19 +107,25 @@ describe('URL query-param state sync (?tab=&session=)', () => {
       </QueryClientProvider>,
     )
 
+    const lastAppOrdersCall = () =>
+      useOrdersMock.mock.calls.filter((call) => call.length === 4).at(-1)
+
     expect(screen.getByRole('tab', { name: '行情矩阵与系统日志' }).getAttribute('aria-selected')).toBe('true')
+    expect(lastAppOrdersCall()).toEqual(['open', 200, 'sess-42', true])
     const selector = screen.getByLabelText('会话切换：') as HTMLSelectElement
     expect(selector.value).toBe('sess-42')
 
     fireEvent.click(screen.getByRole('tab', { name: '委托与双腿成交' }))
     expect(new URLSearchParams(window.location.search).get('tab')).toBe('execution')
     expect(new URLSearchParams(window.location.search).get('session')).toBe('sess-42')
+    expect(lastAppOrdersCall()).toEqual(['open', 200, 'sess-42', true])
 
     fireEvent.change(selector, { target: { value: '' } })
     expect(new URLSearchParams(window.location.search).get('tab')).toBe('execution')
     expect(new URLSearchParams(window.location.search).get('session')).toBeNull()
 
     fireEvent.click(screen.getByRole('tab', { name: '总览与风控护栏' }))
+    expect(lastAppOrdersCall()).toEqual(['open', 200, 'sess-42', false])
     expect(window.location.search).toBe('')
   })
 })

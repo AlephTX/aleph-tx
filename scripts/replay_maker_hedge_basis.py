@@ -227,8 +227,9 @@ def simulate_maker_hedge(
                 fees += qty * h_px * hedge_fee_bps * 1e-4
                 pos_hd -= side * qty
                 if hp is not None:
-                    lo = np.searchsorted(hp["ts"], t_h, side="left")
-                    hi = np.searchsorted(hp["ts"], t_h + print_window_ms, side="left")
+                    t_exec_ms = max(t_h, t0_ms + (j + 1) * STEP_MS)
+                    lo = np.searchsorted(hp["ts"], t_exec_ms, side="left")
+                    hi = np.searchsorted(hp["ts"], t_exec_ms + print_window_ms, side="left")
                     if hi > lo:
                         m = hp["sgn"][lo:hi] == -side
                         if m.any():
@@ -426,6 +427,7 @@ def main() -> int:
             continue
         frozen = {k: chosen[k] for k in ("e0_bps", "tau_s", "improve", "lead_beta")}
         rec["frozen_params"] = frozen
+        oos_complete = True
         for w in ("w24", "w23"):
             data = load_pair(con, args.lakehouse, w, pair)
             if data is None:
@@ -436,13 +438,18 @@ def main() -> int:
             r["span_h"] = data["span_h"]
             r["cadence"] = data["cadence"]
             r["max_gap_ms"] = data["max_gap_ms"]
+            if not r.get("hedge_complete", True):
+                oos_complete = False
             if "arcus" in (pair[0], pair[2]) and pair[4] == "rwa":
-                r["arcus_level0_2p25"] = run_variant(
+                alt = run_variant(
                     data, pair, frozen["e0_bps"], frozen["tau_s"], frozen["improve"], frozen["lead_beta"],
                     arcus_taker_override=2.25
-                ).get("pnl_usd")
+                )
+                r["arcus_level0_2p25_hedge_complete"] = alt.get("hedge_complete", True)
+                r["arcus_level0_2p25"] = alt.get("pnl_usd") if alt.get("hedge_complete", True) else None
             rec[w] = r
-        rec["status"] = "evaluated"
+        rec["oos_hedge_complete"] = oos_complete
+        rec["status"] = "evaluated" if oos_complete else "evaluated_unhedged_oos"
         out["pairs"].append(rec)
         print(json.dumps({"pair": pair[5], "frozen": frozen, "w19": chosen.get("pnl_usd"),
                           "w24": rec.get("w24", {}).get("pnl_usd"), "w23": rec.get("w23", {}).get("pnl_usd")}), flush=True)

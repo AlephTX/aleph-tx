@@ -397,6 +397,46 @@ class MakerHedgeTests(unittest.TestCase):
         self.assertEqual(extended["unhedged_fills"], 0)
         self.assertTrue(extended["hedge_complete"])
 
+    def test_stale_hedge_seek_matches_hedge_prints_at_actual_exec_time(self) -> None:
+        steps = 12
+        mk_bid = np.full(steps, 100.0)
+        mk_ask = np.full(steps, 102.0)
+        mk_age = np.zeros(steps, dtype=int)
+        hd_bid = np.full(steps, 100.0)
+        hd_ask = np.full(steps, 102.0)
+        hd_age = np.zeros(steps, dtype=int)
+        # Stale from j=3..6, becomes fresh at j=7 (t_exec_ms = (7+1)*100 = 800 ms).
+        hd_age[3:7] = 5
+        hd_bid[7:] = 100.0
+        trades = {
+            "ts": np.array([250], dtype=np.int64),
+            "px": np.array([99.0]),
+            "sz": np.array([5.0]),
+            "sgn": np.array([-1], dtype=np.int8),
+        }
+        # Print at 450 ms (pre-seek t_h=450) has price 50.0 (stale period),
+        # while print at 820 ms (post-seek t_exec_ms=800) has price 101.0.
+        hedge_prints = {
+            "ts": np.array([450, 820], dtype=np.int64),
+            "px": np.array([50.0, 101.0]),
+            "sgn": np.array([-1, -1], dtype=np.int8),
+        }
+        res = mh.simulate_maker_hedge(
+            mk_bid, mk_ask, mk_age, hd_bid, hd_ask, hd_age,
+            trades,
+            hedge_prints=hedge_prints,
+            t0_ms=0, e0_bps=0.0, alpha=0.5, improve=False, tick=1.0,
+            maker_delay_ms=40, hedge_delay_ms=200,
+            maker_fee_bps=0.0, maker_taker_fee_bps=0.0, hedge_fee_bps=0.0,
+            warmup_steps=1, decision_steps=3, max_age_steps=1,
+            clip_usd=500.0, print_window_ms=100,
+        )
+        self.assertEqual(res["fills"], 1)
+        self.assertEqual(res["hedge_stale_book_events"], 1)
+        self.assertEqual(res["hedge_print_checked"], 1)
+        # Must use 820 ms print (101.0 vs h_px 100.0 -> +1.0/unit = +4.95), NOT 450 ms (50.0).
+        self.assertAlmostEqual(res["pnl_print_hedge_usd"] - res["pnl_usd"], 4.95, places=4)
+
 
 class FundingCarryTests(unittest.TestCase):
     H = fc.HOUR

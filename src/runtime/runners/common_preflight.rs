@@ -12,6 +12,23 @@ pub(crate) fn ensure_lighter_standard_account(account_type: Option<i64>) -> Resu
     Ok(())
 }
 
+/// Require Lighter Core Standard (`account_type == 0`) whenever either Lighter fee leg assumes
+/// zero/non-positive (or non-finite) fees.
+pub(crate) fn ensure_lighter_fee_tier_account(
+    entry_fee_bps: f64,
+    exit_fee_bps: f64,
+    account_type: Option<i64>,
+) -> Result<()> {
+    if !entry_fee_bps.is_finite()
+        || !exit_fee_bps.is_finite()
+        || entry_fee_bps <= 0.0
+        || exit_fee_bps <= 0.0
+    {
+        ensure_lighter_standard_account(account_type)?;
+    }
+    Ok(())
+}
+
 /// Compute `(min, p50, p95)` latency in milliseconds for non-empty finite sample slices.
 #[must_use]
 pub fn latency_stats_ms(mut samples: Vec<f64>) -> (f64, f64, f64) {

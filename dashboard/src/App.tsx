@@ -85,10 +85,15 @@ export default function App() {
   const summary = useSummary(selectedSessionId)
   const session = summary.data?.session ?? null
   const effectiveSessionId = selectedSessionId ?? session?.session_id
-  const openOrders = useOrders('open', 200, effectiveSessionId, activeTab === 'infra')
   const accountSnapshotsOnly = session?.valuation?.missing.some(
     (code) => code === 'lighter_hedge_fill_ledger' || code === 'lighter_hedge_fill_ledger_incomplete',
   ) === true
+  const openOrders = useOrders(
+    'open',
+    200,
+    effectiveSessionId,
+    activeTab === 'infra' || (activeTab === 'execution' && !accountSnapshotsOnly),
+  )
   const legacyFillsAvailable = Boolean(session && effectiveSessionId === session.session_id &&
     !session.basis_fill_coverage && !accountSnapshotsOnly)
 

@@ -10,7 +10,7 @@ use crate::exchanges::lighter::rest_guard::{RestWafCircuitBreaker, get_json_waf_
 use crate::exchanges::lighter::trading::{LighterCredentials, LighterTrading};
 use crate::order_tracker::OrderTracker;
 use crate::runtime::runners::common_preflight::{
-    ensure_lighter_standard_account, ensure_venue_flat_start, validate_arcus_market_preflight,
+    ensure_lighter_fee_tier_account, ensure_venue_flat_start, validate_arcus_market_preflight,
 };
 use crate::runtime::runners::entropy_lighter::venues::{
     LighterAccountsResp, parse_lighter_equity, parse_lighter_margin_used,
@@ -172,10 +172,11 @@ impl PreflightMode {
             }
             return Ok(());
         }
-        if cfg.lighter_entry_fee_bps == 0.0 && cfg.lighter_exit_fee_bps == 0.0 {
-            ensure_lighter_standard_account(account_type)?;
-        }
-        Ok(())
+        ensure_lighter_fee_tier_account(
+            cfg.lighter_entry_fee_bps,
+            cfg.lighter_exit_fee_bps,
+            account_type,
+        )
     }
 }
 
@@ -456,8 +457,36 @@ mod account_tier_tests {
                     .is_err()
             );
         }
+        for asym_cfg in [
+            EntropyLighterConfig {
+                lighter_entry_fee_bps: 1.0,
+                lighter_exit_fee_bps: 0.0,
+                ..Default::default()
+            },
+            EntropyLighterConfig {
+                lighter_entry_fee_bps: 0.0,
+                lighter_exit_fee_bps: 1.0,
+                ..Default::default()
+            },
+        ] {
+            for mode in [PreflightMode::CanaryPreflight, PreflightMode::CanaryLive] {
+                assert!(
+                    mode.validate_lighter_tier(&asym_cfg, reported_tier(Some(0)))
+                        .is_ok()
+                );
+                assert!(
+                    mode.validate_lighter_tier(&asym_cfg, reported_tier(Some(1)))
+                        .is_err()
+                );
+                assert!(
+                    mode.validate_lighter_tier(&asym_cfg, reported_tier(None))
+                        .is_err()
+                );
+            }
+        }
         let paid_fee_cfg = EntropyLighterConfig {
             lighter_entry_fee_bps: 1.0,
+            lighter_exit_fee_bps: 1.0,
             ..Default::default()
         };
         for mode in [PreflightMode::CanaryPreflight, PreflightMode::CanaryLive] {
