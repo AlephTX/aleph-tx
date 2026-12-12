@@ -426,3 +426,177 @@ fn single_symbol_and_portfolio_drawdown_match_between_legacy_and_same_kernel() {
         same.max_portfolio_drawdown_usd
     );
 }
+
+#[test]
+fn refusing_symbol_reenters_after_shared_hedge_cooldown_without_retry_after() {
+    let window = ReplayWindowSpec {
+        warmup_start_ms: 1_000,
+        eval_start_ms: 2_000,
+        eval_end_ms: 70_000,
+        drain_end_ms: 71_000,
+    };
+    let short_streams = vec![
+        vec![
+            flat(1_000),
+            entry(3_050),
+            flat(3_060),
+            entry(3_200),
+            flat(3_210),
+            exit(3_400),
+            flat(3_410),
+            flat(70_000),
+            flat(71_000),
+        ],
+        vec![flat(1_001), flat(70_000), flat(71_000)],
+    ];
+    let default_cooldown_streams = vec![
+        vec![
+            flat(1_000),
+            entry(3_200),
+            flat(3_210),
+            entry(63_000),
+            flat(63_010),
+            exit(63_200),
+            flat(63_210),
+            flat(70_000),
+            flat(71_000),
+        ],
+        vec![flat(1_001), flat(70_000), flat(71_000)],
+    ];
+    for (label, retry_after_ms, global, streams) in [
+        (
+            "per-symbol retry_after=100ms",
+            Some(100),
+            false,
+            &short_streams,
+        ),
+        ("global retry_after=100ms", Some(100), true, &short_streams),
+        (
+            "per-symbol retry_after=None",
+            None,
+            false,
+            &default_cooldown_streams,
+        ),
+        (
+            "global retry_after=None",
+            None,
+            true,
+            &default_cooldown_streams,
+        ),
+    ] {
+        let mut configs = vec![base_cfg(window); 2];
+        let mut manifest = PortfolioReplayManifest {
+            entries: ["SYMA", "SYMB"]
+                .map(|symbol| PortfolioSymbolSpec {
+                    symbol: symbol.into(),
+                    venue_pair: "entropy-lighter".into(),
+                    ..Default::default()
+                })
+                .into(),
+            shared_hedge_budget: Some(ReplayLegBudgetConfig::SlidingWindow(
+                aleph_tx::order_budget::OrderBudgetConfig {
+                    cooldown_ms_on_rate_limit: 100,
+                    max_consecutive_rate_limits_before_halt: 5,
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let burst = SyntheticRateLimitBurst {
+            trigger_at_ms: 3_000,
+            leg: PairedLeg::Hedge,
+            retry_after_ms,
+        };
+        if global {
+            manifest.synthetic_rate_limit_bursts.push(burst);
+        } else {
+            configs[0]
+                .execution_latency
+                .synthetic_rate_limit_bursts
+                .push(burst);
+        }
+        let legacy =
+            run_portfolio_basis_replay(&manifest, &configs, streams.clone()).expect("legacy");
+        let same = run_same_kernel_portfolio_basis_replay(&manifest, &configs, streams.clone())
+            .expect("same-kernel");
+        assert_portfolio_parity(label, &legacy, &same);
+        assert_eq!(
+            same.symbols[0].report.rate_limit_blocked_entries, 1,
+            "{label}: SYMA entry during active shared cooldown must be blocked"
+        );
+        assert_eq!(
+            same.symbols[0].report.entries_filled, 1,
+            "{label}: SYMA entry must fill identically after shared cooldown recovers"
+        );
+        assert_eq!(same.symbols[0].report.exits_filled, 1, "{label}");
+        assert_eq!(same.unhedged_terminal_residual_symbols, 0, "{label}");
+    }
+}
+
+#[test]
+fn late_symbol_explicit_shared_burst_blocks_sibling_and_empty_stream_fails_identically() {
+    let window = ReplayWindowSpec {
+        warmup_start_ms: 1_000,
+        eval_start_ms: 2_000,
+        eval_end_ms: 10_000,
+        drain_end_ms: 11_000,
+    };
+    let mut configs = vec![base_cfg(window); 2];
+    configs[0]
+        .execution_latency
+        .synthetic_rate_limit_bursts
+        .push(SyntheticRateLimitBurst {
+            trigger_at_ms: 3_000,
+            leg: PairedLeg::Hedge,
+            retry_after_ms: Some(1_000),
+        });
+    let manifest = PortfolioReplayManifest {
+        entries: ["A", "B"]
+            .map(|symbol| PortfolioSymbolSpec {
+                symbol: symbol.into(),
+                venue_pair: "entropy-lighter".into(),
+                ..Default::default()
+            })
+            .into(),
+        shared_hedge_budget: Some(ReplayLegBudgetConfig::SlidingWindow(
+            aleph_tx::order_budget::OrderBudgetConfig {
+                cooldown_ms_on_rate_limit: 100,
+                max_consecutive_rate_limits_before_halt: 2,
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    };
+    let stream_b = vec![
+        flat(1_001),
+        entry(3_200),
+        flat(3_210),
+        exit(3_400),
+        flat(3_410),
+        entry(4_000),
+        flat(4_010),
+        exit(4_200),
+        flat(4_210),
+        flat(10_000),
+        flat(11_000),
+    ];
+
+    // Symbol A starts only at 10_000 (after its explicit 3_000 burst and B's opportunities).
+    let late_streams = vec![vec![flat(10_000), flat(11_000)], stream_b.clone()];
+    let legacy =
+        run_portfolio_basis_replay(&manifest, &configs, late_streams.clone()).expect("legacy");
+    let same = run_same_kernel_portfolio_basis_replay(&manifest, &configs, late_streams)
+        .expect("same-kernel");
+    assert_portfolio_parity("late_symbol_explicit_shared_burst", &legacy, &same);
+    assert_eq!(same.symbols[1].report.rate_limit_blocked_entries, 1);
+    assert_eq!(same.symbols[1].report.entries_filled, 1);
+    assert_eq!(same.symbols[1].report.exits_filled, 1);
+
+    // Public entry points reject empty per-symbol streams consistently across both kernels.
+    let empty_streams = vec![Vec::new(), stream_b];
+    let legacy_err = run_portfolio_basis_replay(&manifest, &configs, empty_streams.clone())
+        .expect_err("legacy rejects empty stream");
+    let same_err = run_same_kernel_portfolio_basis_replay(&manifest, &configs, empty_streams)
+        .expect_err("same-kernel rejects empty stream");
+    assert_eq!(legacy_err.to_string(), same_err.to_string());
+}

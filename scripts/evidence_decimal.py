@@ -17,6 +17,8 @@ def parse_decimal(raw: object, field_name: str) -> Decimal:
 
 def format_decimal(value: Decimal) -> str:
     """Write all input digits even when the active arithmetic precision is lower."""
+    if isinstance(value, bool) or not isinstance(value, Decimal) or not value.is_finite():
+        raise ValueError(f"non-finite or invalid decimal {value!r}")
     if value.is_zero():
         return "0"
     text = format(value, "f")

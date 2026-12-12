@@ -254,26 +254,35 @@ pub struct MarketTerms {
 
 impl MarketTerms {
     fn base_step(&self) -> Decimal {
-        self.lot * self.base_per_contract
+        Decimal::checked_mul(self.lot, self.base_per_contract).unwrap_or(Decimal::MAX)
+    }
+
+    fn min_contracts_base(&self) -> Decimal {
+        Decimal::checked_mul(self.min_contracts, self.base_per_contract).unwrap_or(Decimal::MAX)
     }
 
     fn min_base(&self, limit: Decimal) -> Decimal {
-        self.ceil_base_to_lot(
-            (self.min_contracts * self.base_per_contract).max(self.min_notional / limit),
-        )
+        let min_n = if limit > Decimal::ZERO {
+            Decimal::checked_div(self.min_notional, limit).unwrap_or(Decimal::MAX)
+        } else {
+            Decimal::ZERO
+        };
+        self.ceil_base_to_lot(self.min_contracts_base().max(min_n))
     }
 
     fn min_base_without_notional(&self) -> Decimal {
-        self.ceil_base_to_lot((self.min_contracts * self.base_per_contract).max(self.base_step()))
+        self.ceil_base_to_lot(self.min_contracts_base().max(self.base_step()))
     }
 
     fn ceil_base_to_lot(&self, minimum: Decimal) -> Decimal {
-        let step = self.base_step();
-        let remainder = minimum % step;
-        if remainder == Decimal::ZERO {
-            minimum
-        } else {
-            minimum - remainder + step
+        let (step, min_pos) = (self.base_step(), minimum.max(Decimal::ZERO));
+        if step <= Decimal::ZERO {
+            return min_pos;
+        }
+        match min_pos.checked_rem(step) {
+            Some(rem) if rem == Decimal::ZERO => min_pos,
+            Some(rem) => (min_pos - rem).checked_add(step).unwrap_or(Decimal::MAX),
+            None => Decimal::MAX,
         }
     }
 }
@@ -2338,6 +2347,8 @@ pub fn crossable_marginal_depth(
     }))
 }
 
+#[cfg(test)]
+mod market_terms_tests;
 #[cfg(test)]
 mod tests;
 

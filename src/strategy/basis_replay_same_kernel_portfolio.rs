@@ -350,18 +350,19 @@ impl<'a> same_kernel::SameKernelSession<'a> {
     }
 
     pub(super) fn trigger_rate_limit(&mut self, burst: SyntheticRateLimitBurst) {
-        let leg = match burst.leg {
-            PairedLeg::Primary => SequentialLeg::Entropy,
-            PairedLeg::Hedge => SequentialLeg::Lighter,
-        };
-        self.engine
-            .budget_mut()
-            .record_rate_limit(leg, burst.trigger_at_ms, burst.retry_after_ms);
-        record_replay_rate_limit(
-            leg_budget_ref(burst.leg, &self.primary_budget, &self.hedge_budget),
-            &mut self.synthetic_rate_limit_until_ms,
-            burst,
-        );
+        let budget = leg_budget_ref(burst.leg, &self.primary_budget, &self.hedge_budget);
+        if budget.is_none() {
+            let leg = match burst.leg {
+                PairedLeg::Primary => SequentialLeg::Entropy,
+                PairedLeg::Hedge => SequentialLeg::Lighter,
+            };
+            self.engine.budget_mut().record_rate_limit(
+                leg,
+                burst.trigger_at_ms,
+                burst.retry_after_ms,
+            );
+        }
+        record_replay_rate_limit(budget, &mut self.synthetic_rate_limit_until_ms, burst);
     }
 
     #[inline]

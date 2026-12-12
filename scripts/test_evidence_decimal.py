@@ -1,11 +1,18 @@
 import unittest
 from decimal import Decimal, localcontext
+from typing import Any, cast
 
 try:
-    from scripts import audit_account_fees, audit_venue_specs, screen_cross_venue_pairs
+    from scripts import (
+        audit_account_fees,
+        audit_venue_specs,
+        evidence_decimal,
+        screen_cross_venue_pairs,
+    )
 except ModuleNotFoundError:
     import audit_account_fees
     import audit_venue_specs
+    import evidence_decimal
     import screen_cross_venue_pairs
 
 
@@ -25,3 +32,22 @@ class EvidenceDecimalTests(unittest.TestCase):
                     with self.subTest(module=module.__name__, invalid=invalid):
                         with self.assertRaises(ValueError):
                             module._parse_decimal(invalid, "tick")
+
+    def test_format_decimal_rejects_non_finite_bool_and_non_decimal(self) -> None:
+        invalid_values: tuple[Any, ...] = (
+            Decimal("NaN"),
+            Decimal("sNaN"),
+            Decimal("Infinity"),
+            Decimal("-Infinity"),
+            True,
+            "1.23",
+        )
+        for invalid in invalid_values:
+            raw = cast(Any, invalid)
+            with self.subTest(fn="format_decimal", invalid=invalid):
+                with self.assertRaises(ValueError):
+                    evidence_decimal.format_decimal(raw)
+            for module in (audit_account_fees, audit_venue_specs, screen_cross_venue_pairs):
+                with self.subTest(module=module.__name__, invalid=invalid):
+                    with self.assertRaises(ValueError):
+                        module._format_decimal(raw)
