@@ -427,10 +427,38 @@ const marketCols: Column<Market>[] = [
   },
 ]
 
-export function Markets({ markets }: { markets: Market[] | undefined }) {
+export function Markets({
+  markets,
+  streamMode,
+}: {
+  markets: Market[] | undefined
+  streamMode?: 'sse' | 'rest'
+}) {
   const basisRows = useMemo(() => crossVenueSpreads(markets), [markets])
   return (
-    <Card title="共享内存实时盘口矩阵 (SHM: Lighter / Hyperliquid / Binance)">
+    <Card
+      title="共享内存实时盘口矩阵 (SHM: Lighter / Hyperliquid / Binance)"
+      right={
+        streamMode ? (
+          <span
+            data-testid="markets-stream-mode"
+            className={`inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] font-medium ring-1 ring-inset ${
+              streamMode === 'sse'
+                ? 'bg-emerald-500/15 text-emerald-400 ring-emerald-500/30'
+                : 'bg-zinc-500/15 text-zinc-400 ring-zinc-500/30'
+            }`}
+          >
+            {streamMode === 'sse' && (
+              <span
+                className="size-1.5 rounded-full bg-emerald-400 animate-pulse"
+                aria-hidden="true"
+              />
+            )}
+            {streamMode === 'sse' ? 'SSE 5Hz' : 'REST 2s'}
+          </span>
+        ) : undefined
+      }
+    >
       <Table
         caption="SHM 实时盘口矩阵"
         columns={marketCols}

@@ -11,6 +11,7 @@ import {
 } from './components/Kpis'
 import { Logs } from './components/Logs'
 import { BasisFills } from './components/BasisFills'
+import { EquityAttribution } from './components/EquityAttribution'
 import { HostHealth } from './components/HostHealth'
 import { OrderBookLadder } from './components/OrderBookLadder'
 import { PnlChart } from './components/PnlChart'
@@ -26,6 +27,7 @@ import {
 } from './components/Tables'
 import { Badge, Card } from './components/ui'
 import { dateTime, signedUsd } from './format'
+import { useBookStream } from './hooks/useBookStream'
 import {
   useFills,
   useHedgeFills,
@@ -88,12 +90,17 @@ export default function App() {
   const accountSnapshotsOnly = session?.valuation?.missing.some(
     (code) => code === 'lighter_hedge_fill_ledger' || code === 'lighter_hedge_fill_ledger_incomplete',
   ) === true
+  const bookStreamEnabled =
+    activeTab === 'infra' || (activeTab === 'execution' && !accountSnapshotsOnly)
   const openOrders = useOrders(
     'open',
     200,
     effectiveSessionId,
-    activeTab === 'infra' || (activeTab === 'execution' && !accountSnapshotsOnly),
+    bookStreamEnabled,
   )
+  const bookStream = useBookStream(bookStreamEnabled)
+  const liveMarkets = bookStream.markets ?? status.data?.markets
+  const liveDepth = bookStream.depth ?? status.data?.depth
   const legacyFillsAvailable = Boolean(session && effectiveSessionId === session.session_id &&
     !session.basis_fill_coverage && !accountSnapshotsOnly)
 
@@ -256,6 +263,9 @@ export default function App() {
                 <MarkoutQualityCard summary={summary.data} />
                 <SessionEfficiencyCard summary={summary.data} />
               </div>
+              {session?.equity_attribution && (
+                <EquityAttribution attribution={session.equity_attribution} />
+              )}
               <div className="grid grid-cols-1 gap-3 xl:grid-cols-3">
                 <div className="xl:col-span-2">
                   <PnlChart sessionId={selectedSessionId} exchange={session?.exchange} />
@@ -264,7 +274,7 @@ export default function App() {
               </div>
               <div className="grid grid-cols-1 gap-3 xl:grid-cols-3">
                 <div className="xl:col-span-2">
-                  <Markets markets={status.data?.markets} />
+                  <Markets markets={liveMarkets} streamMode={bookStream.mode} />
                 </div>
                 <Risk summary={summary.data} />
               </div>
@@ -290,11 +300,12 @@ export default function App() {
                     <OrdersPanel sessionId={effectiveSessionId} />
                   </div>
                   <OrderBookLadder
-                    depth={status.data?.depth}
-                    markets={status.data?.markets}
+                    depth={liveDepth}
+                    markets={liveMarkets}
                     orders={openOrders.data?.orders}
                     sessionVenue={session?.exchange}
                     sessionSymbol={session?.symbol}
+                    streamMode={bookStream.mode}
                   />
                 </div>
                 <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
@@ -340,14 +351,15 @@ export default function App() {
               />
               <div className="grid grid-cols-1 gap-3 xl:grid-cols-3">
                 <div className="xl:col-span-2">
-                  <Markets markets={status.data?.markets} />
+                  <Markets markets={liveMarkets} streamMode={bookStream.mode} />
                 </div>
                 <OrderBookLadder
-                  depth={status.data?.depth}
-                  markets={status.data?.markets}
+                  depth={liveDepth}
+                  markets={liveMarkets}
                   orders={openOrders.data?.orders}
                   sessionVenue={session?.exchange}
                   sessionSymbol={session?.symbol}
+                  streamMode={bookStream.mode}
                 />
               </div>
               <Accounts accounts={status.data?.accounts} />
@@ -361,7 +373,7 @@ export default function App() {
             aria-labelledby="tab-research"
             hidden={activeTab !== 'research'}
           >
-            <ResearchPanel />
+            <ResearchPanel active={activeTab === 'research'} />
           </div>
         </main>
       </div>

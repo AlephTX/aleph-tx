@@ -99,3 +99,11 @@ export const useLogs = (unit: string, enabled: boolean) =>
     refetchInterval: 5_000,
     enabled,
   })
+
+export const useCoverage = (enabled: boolean) =>
+  useQuery({
+    queryKey: ['research-coverage'],
+    queryFn: api.coverage,
+    refetchInterval: 60_000,
+    enabled,
+  })

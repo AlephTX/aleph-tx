@@ -3,6 +3,7 @@
 import type {
   BasisFill,
   BasisFillCoverage,
+  CoverageResp,
   Fill,
   HedgeFill,
   LogLine,
@@ -87,6 +88,7 @@ export const api = {
     call<PnLResp>(withQuery('/pnl', { bucket, since, session })),
   sessions: (limit = 50) => call<{ sessions: Session[] }>(withQuery('/sessions', { limit })),
   logs: (unit: string, lines = 200) => call<{ logs: LogLine[] }>(withQuery('/logs', { unit, lines })),
+  coverage: () => call<CoverageResp>('/research/coverage'),
   stopLive: (token: string, expectedUnits: string[], signal?: AbortSignal) =>
     call<StopResp>('/live/stop', {
       method: 'POST',

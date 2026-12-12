@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react'
-import { bps, num, price, size } from '../format'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { bps, DASH, num, price, size } from '../format'
 import type { DepthBook, DepthLevel, Market, Order } from '../types'
 import { Badge, Card, Empty, type BadgeTone } from './ui'
 
@@ -9,6 +9,7 @@ export interface OrderBookLadderProps {
   orders?: Order[]
   sessionVenue?: string | null
   sessionSymbol?: string | null
+  streamMode?: 'sse' | 'rest'
 }
 
 interface LadderRow {
@@ -18,6 +19,69 @@ interface LadderRow {
   cumulative: number
   ownSize: number
   ownCount: number
+}
+
+type PriceFlashDir = 'up' | 'down'
+type SizePulseDir = 'inc' | 'dec'
+
+interface FlashToken<D extends string> {
+  dir: D
+  seq: number
+}
+
+interface LevelEntry {
+  price: number
+  size: number
+}
+
+interface LadderMotionStore {
+  bookKey: string | null
+  levels: Record<string, LevelEntry>
+  priceFlash: Record<string, FlashToken<PriceFlashDir>>
+  sizePulse: Record<string, FlashToken<SizePulseDir>>
+  seq: number
+}
+
+const PRICE_FLASH_MS = 1000
+const SIZE_PULSE_MS = 400
+
+const INITIAL_MOTION_STORE: LadderMotionStore = {
+  bookKey: null,
+  levels: {},
+  priceFlash: {},
+  sizePulse: {},
+  seq: 0,
+}
+
+function buildLevelSnapshot(
+  askRows: readonly LadderRow[],
+  bidRows: readonly LadderRow[],
+): Record<string, LevelEntry> {
+  const levels: Record<string, LevelEntry> = {}
+  for (const row of askRows) {
+    levels[`ask-${row.level}`] = { price: row.price, size: row.size }
+  }
+  for (const row of bidRows) {
+    levels[`bid-${row.level}`] = { price: row.price, size: row.size }
+  }
+  return levels
+}
+
+function snapshotsEqual(
+  a: Record<string, LevelEntry>,
+  b: Record<string, LevelEntry>,
+): boolean {
+  const aKeys = Object.keys(a)
+  const bKeys = Object.keys(b)
+  if (aKeys.length !== bKeys.length) return false
+  for (const key of aKeys) {
+    const ae = a[key]
+    const be = b[key]
+    if (!ae || !be) return false
+    if (!priceMatches(ae.price, be.price)) return false
+    if (Math.abs(ae.size - be.size) > 1e-12) return false
+  }
+  return true
 }
 
 function bookKey(book: Pick<DepthBook, 'venue' | 'symbol'>): string {
@@ -96,12 +160,149 @@ function stateBadge(book: DepthBook): { tone: BadgeTone; label: string } {
   }
 }
 
+function formatImbalancePct(ratio: number): string {
+  const pctVal = ratio * 100
+  if (!Number.isFinite(pctVal)) return DASH
+  if (Math.abs(pctVal) < 0.05) return '0.0%'
+  return `${pctVal > 0 ? '+' : ''}${pctVal.toFixed(1)}%`
+}
+
+function useLadderMotion(
+  activeKey: string | null,
+  askRows: readonly LadderRow[],
+  bidRows: readonly LadderRow[],
+): {
+  priceFlash: Record<string, FlashToken<PriceFlashDir>>
+  sizePulse: Record<string, FlashToken<SizePulseDir>>
+} {
+  const currentLevels = useMemo(
+    () => buildLevelSnapshot(askRows, bidRows),
+    [askRows, bidRows],
+  )
+  const [store, setStore] = useState<LadderMotionStore>(() => ({
+    ...INITIAL_MOTION_STORE,
+    bookKey: activeKey,
+    levels: currentLevels,
+  }))
+  const priceTimersRef = useRef<Map<string, { seq: number; timer: ReturnType<typeof setTimeout> }>>(
+    new Map(),
+  )
+  const sizeTimersRef = useRef<Map<string, { seq: number; timer: ReturnType<typeof setTimeout> }>>(
+    new Map(),
+  )
+
+  if (store.bookKey !== activeKey) {
+    setStore({
+      bookKey: activeKey,
+      levels: currentLevels,
+      priceFlash: {},
+      sizePulse: {},
+      seq: store.seq + 1,
+    })
+  } else if (activeKey !== null && !snapshotsEqual(store.levels, currentLevels)) {
+    const nextSeq = store.seq + 1
+    const addedPriceFlash: Record<string, FlashToken<PriceFlashDir>> = {}
+    const addedSizePulse: Record<string, FlashToken<SizePulseDir>> = {}
+    let hasPriceDiff = false
+    let hasSizeDiff = false
+
+    for (const [key, cur] of Object.entries(currentLevels)) {
+      const prev = store.levels[key]
+      if (!prev) continue
+      if (
+        Number.isFinite(cur.price) &&
+        Number.isFinite(prev.price) &&
+        !priceMatches(cur.price, prev.price)
+      ) {
+        addedPriceFlash[key] = { dir: cur.price > prev.price ? 'up' : 'down', seq: nextSeq }
+        hasPriceDiff = true
+      }
+      if (
+        Number.isFinite(cur.size) &&
+        Number.isFinite(prev.size) &&
+        Math.abs(cur.size - prev.size) > 1e-12
+      ) {
+        addedSizePulse[key] = { dir: cur.size > prev.size ? 'inc' : 'dec', seq: nextSeq }
+        hasSizeDiff = true
+      }
+    }
+
+    setStore({
+      bookKey: activeKey,
+      levels: currentLevels,
+      priceFlash: hasPriceDiff ? { ...store.priceFlash, ...addedPriceFlash } : store.priceFlash,
+      sizePulse: hasSizeDiff ? { ...store.sizePulse, ...addedSizePulse } : store.sizePulse,
+      seq: nextSeq,
+    })
+  }
+
+  useEffect(() => {
+    const pTimers = priceTimersRef.current
+    for (const [key, entry] of pTimers) {
+      const current = store.priceFlash[key]
+      if (!current || current.seq !== entry.seq) {
+        clearTimeout(entry.timer)
+        pTimers.delete(key)
+      }
+    }
+    for (const [key, token] of Object.entries(store.priceFlash)) {
+      if (pTimers.has(key)) continue
+      const timer = setTimeout(() => {
+        pTimers.delete(key)
+        setStore((prev) => {
+          if (prev.priceFlash[key]?.seq !== token.seq) return prev
+          const updated = { ...prev.priceFlash }
+          delete updated[key]
+          return { ...prev, priceFlash: updated }
+        })
+      }, PRICE_FLASH_MS)
+      pTimers.set(key, { seq: token.seq, timer })
+    }
+
+    const sTimers = sizeTimersRef.current
+    for (const [key, entry] of sTimers) {
+      const current = store.sizePulse[key]
+      if (!current || current.seq !== entry.seq) {
+        clearTimeout(entry.timer)
+        sTimers.delete(key)
+      }
+    }
+    for (const [key, token] of Object.entries(store.sizePulse)) {
+      if (sTimers.has(key)) continue
+      const timer = setTimeout(() => {
+        sTimers.delete(key)
+        setStore((prev) => {
+          if (prev.sizePulse[key]?.seq !== token.seq) return prev
+          const updated = { ...prev.sizePulse }
+          delete updated[key]
+          return { ...prev, sizePulse: updated }
+        })
+      }, SIZE_PULSE_MS)
+      sTimers.set(key, { seq: token.seq, timer })
+    }
+  }, [store.priceFlash, store.sizePulse])
+
+  useEffect(() => {
+    const pTimers = priceTimersRef.current
+    const sTimers = sizeTimersRef.current
+    return () => {
+      for (const entry of pTimers.values()) clearTimeout(entry.timer)
+      pTimers.clear()
+      for (const entry of sTimers.values()) clearTimeout(entry.timer)
+      sTimers.clear()
+    }
+  }, [])
+
+  return { priceFlash: store.priceFlash, sizePulse: store.sizePulse }
+}
+
 export function OrderBookLadder({
   depth,
   markets,
   orders,
   sessionVenue,
   sessionSymbol,
+  streamMode = 'rest',
 }: OrderBookLadderProps) {
   const books = useMemo(() => depth ?? [], [depth])
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
@@ -160,6 +361,63 @@ export function OrderBookLadder({
     [askRows, bidRows],
   )
 
+  const imbalance = useMemo(() => {
+    let bidVol = 0
+    for (const r of bidRows) {
+      if (Number.isFinite(r.size) && r.size > 0) bidVol += r.size
+    }
+    let askVol = 0
+    for (const r of askRows) {
+      if (Number.isFinite(r.size) && r.size > 0) askVol += r.size
+    }
+    const total = bidVol + askVol
+    if (!Number.isFinite(bidVol) || !Number.isFinite(askVol) || !Number.isFinite(total) || total <= 0) {
+      return null
+    }
+    const ratio = (bidVol - askVol) / total
+    if (!Number.isFinite(ratio)) return null
+    return {
+      bidVol,
+      askVol,
+      ratio,
+      bidPct: (bidVol / total) * 100,
+      askPct: (askVol / total) * 100,
+    }
+  }, [bidRows, askRows])
+
+  const spreadInfo = useMemo(() => {
+    const bestBid = bidRows[0]?.price
+    const bestAsk = askRows[0]?.price
+    if (bestBid !== undefined && bestAsk !== undefined) {
+      if (
+        !Number.isFinite(bestBid) ||
+        !Number.isFinite(bestAsk) ||
+        bestBid <= 0 ||
+        bestAsk <= 0 ||
+        bestAsk < bestBid
+      ) {
+        return { mid: activeBook?.mid ?? null, spreadBps: null }
+      }
+      const mid = (bestBid + bestAsk) / 2
+      if (!Number.isFinite(mid) || mid <= 0) {
+        return { mid: activeBook?.mid ?? null, spreadBps: null }
+      }
+      const spreadBps = ((bestAsk - bestBid) / mid) * 10_000
+      return {
+        mid,
+        spreadBps: Number.isFinite(spreadBps) ? spreadBps : null,
+      }
+    }
+    const fallbackSpread =
+      activeBook?.spread_bps != null &&
+      Number.isFinite(activeBook.spread_bps) &&
+      activeBook.spread_bps >= 0
+        ? activeBook.spread_bps
+        : null
+    return { mid: activeBook?.mid ?? null, spreadBps: fallbackSpread }
+  }, [bidRows, askRows, activeBook])
+
+  const motion = useLadderMotion(activeKey, askRows, bidRows)
   const badge = activeBook ? stateBadge(activeBook) : null
 
   return (
@@ -167,6 +425,22 @@ export function OrderBookLadder({
       title="SHM 五档深度阶梯 (Top-5 Order Book)"
       right={
         <div className="flex flex-wrap items-center gap-2">
+          <span
+            data-testid="book-stream-mode"
+            className={`inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] font-medium ring-1 ring-inset ${
+              streamMode === 'sse'
+                ? 'bg-emerald-500/15 text-emerald-400 ring-emerald-500/30'
+                : 'bg-zinc-500/15 text-zinc-400 ring-zinc-500/30'
+            }`}
+          >
+            {streamMode === 'sse' && (
+              <span
+                className="size-1.5 rounded-full bg-emerald-400 animate-pulse"
+                aria-hidden="true"
+              />
+            )}
+            {streamMode === 'sse' ? 'SSE 5Hz' : 'REST 2s'}
+          </span>
           {matchedOwnCount > 0 && (
             <span data-testid="own-order-overlay-count">
               <Badge tone="info">自有挂单命中 {matchedOwnCount} 笔</Badge>
@@ -237,9 +511,24 @@ export function OrderBookLadder({
           <div className="space-y-0.5" role="list" aria-label="卖盘五档">
             {[...askRows].reverse().map((row) => {
               const barPct = Math.min(100, (row.cumulative / maxCum) * 100)
+              const slotKey = `ask-${row.level}`
+              const pFlash = motion.priceFlash[slotKey]?.dir
+              const sPulse = motion.sizePulse[slotKey]?.dir
+              const priceMotionClass =
+                pFlash === 'up'
+                  ? 'ladder-price-up'
+                  : pFlash === 'down'
+                    ? 'ladder-price-down'
+                    : ''
+              const sizeMotionClass =
+                sPulse === 'inc'
+                  ? 'ladder-size-inc'
+                  : sPulse === 'dec'
+                    ? 'ladder-size-dec'
+                    : ''
               return (
                 <div
-                  key={`ask-${row.level}`}
+                  key={slotKey}
                   role="listitem"
                   data-testid={`ask-level-${row.level}`}
                   className={`relative grid grid-cols-4 items-center overflow-hidden rounded px-2 py-1 text-xs ${
@@ -248,12 +537,24 @@ export function OrderBookLadder({
                 >
                   <div
                     aria-hidden="true"
-                    className="pointer-events-none absolute inset-y-0 right-0 bg-down/10"
+                    className="pointer-events-none absolute inset-y-0 right-0 bg-down/10 transition-[width] duration-200"
                     style={{ width: `${barPct}%` }}
                   />
                   <span className="num relative text-muted">A{row.level}</span>
-                  <span className="num relative text-right font-medium text-down">{price(row.price)}</span>
-                  <span className="num relative text-right text-text">{size(row.size)}</span>
+                  <span
+                    data-testid={`ask-price-${row.level}`}
+                    data-price-flash={pFlash}
+                    className={`num relative px-1 text-right font-medium text-down ${priceMotionClass}`}
+                  >
+                    {price(row.price)}
+                  </span>
+                  <span
+                    data-testid={`ask-size-${row.level}`}
+                    data-size-pulse={sPulse}
+                    className={`num relative px-1 text-right text-text ${sizeMotionClass}`}
+                  >
+                    {size(row.size)}
+                  </span>
                   <span className="num relative flex items-center justify-end gap-1.5 text-right text-muted">
                     {row.ownCount > 0 && (
                       <span
@@ -273,10 +574,16 @@ export function OrderBookLadder({
           {/* Spread & Mid Divider */}
           <div className="num my-1.5 flex items-center justify-between rounded border border-line bg-panel-2/70 px-2.5 py-1 text-xs">
             <span className="text-muted">
-              中间价 <strong className="text-text">{price(activeBook.mid)}</strong>
+              中间价 <strong className="text-text">{price(spreadInfo.mid)}</strong>
             </span>
-            <span className="text-muted">
-              价差 <strong className="text-text">{bps(activeBook.spread_bps)}</strong>
+            <span
+              data-testid="spread-bps-badge"
+              className="inline-flex items-center gap-1 rounded bg-bg/80 px-1.5 py-0.5 text-[11px] font-medium text-text ring-1 ring-inset ring-line"
+            >
+              <span className="text-muted">价差</span>
+              <strong>
+                {spreadInfo.spreadBps !== null ? `${num(spreadInfo.spreadBps, 2)} bps` : DASH}
+              </strong>
             </span>
           </div>
 
@@ -284,9 +591,24 @@ export function OrderBookLadder({
           <div className="space-y-0.5" role="list" aria-label="买盘五档">
             {bidRows.map((row) => {
               const barPct = Math.min(100, (row.cumulative / maxCum) * 100)
+              const slotKey = `bid-${row.level}`
+              const pFlash = motion.priceFlash[slotKey]?.dir
+              const sPulse = motion.sizePulse[slotKey]?.dir
+              const priceMotionClass =
+                pFlash === 'up'
+                  ? 'ladder-price-up'
+                  : pFlash === 'down'
+                    ? 'ladder-price-down'
+                    : ''
+              const sizeMotionClass =
+                sPulse === 'inc'
+                  ? 'ladder-size-inc'
+                  : sPulse === 'dec'
+                    ? 'ladder-size-dec'
+                    : ''
               return (
                 <div
-                  key={`bid-${row.level}`}
+                  key={slotKey}
                   role="listitem"
                   data-testid={`bid-level-${row.level}`}
                   className={`relative grid grid-cols-4 items-center overflow-hidden rounded px-2 py-1 text-xs ${
@@ -295,12 +617,24 @@ export function OrderBookLadder({
                 >
                   <div
                     aria-hidden="true"
-                    className="pointer-events-none absolute inset-y-0 right-0 bg-up/10"
+                    className="pointer-events-none absolute inset-y-0 right-0 bg-up/10 transition-[width] duration-200"
                     style={{ width: `${barPct}%` }}
                   />
                   <span className="num relative text-muted">B{row.level}</span>
-                  <span className="num relative text-right font-medium text-up">{price(row.price)}</span>
-                  <span className="num relative text-right text-text">{size(row.size)}</span>
+                  <span
+                    data-testid={`bid-price-${row.level}`}
+                    data-price-flash={pFlash}
+                    className={`num relative px-1 text-right font-medium text-up ${priceMotionClass}`}
+                  >
+                    {price(row.price)}
+                  </span>
+                  <span
+                    data-testid={`bid-size-${row.level}`}
+                    data-size-pulse={sPulse}
+                    className={`num relative px-1 text-right text-text ${sizeMotionClass}`}
+                  >
+                    {size(row.size)}
+                  </span>
                   <span className="num relative flex items-center justify-end gap-1.5 text-right text-muted">
                     {row.ownCount > 0 && (
                       <span
@@ -315,6 +649,47 @@ export function OrderBookLadder({
                 </div>
               )
             })}
+          </div>
+
+          {/* Top-5 Depth Imbalance Bar */}
+          <div
+            data-testid="depth-imbalance"
+            className="mt-2.5 space-y-1 border-t border-line/70 pt-2 text-[11px]"
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-muted">Top-5 深度失衡 (Imbalance)</span>
+              <span
+                data-testid="depth-imbalance-value"
+                className={`num font-medium ${
+                  imbalance === null
+                    ? 'text-muted'
+                    : imbalance.ratio > 0.0005
+                      ? 'text-emerald-400'
+                      : imbalance.ratio < -0.0005
+                        ? 'text-rose-400'
+                        : 'text-text'
+                }`}
+              >
+                {imbalance === null ? DASH : formatImbalancePct(imbalance.ratio)}
+              </span>
+            </div>
+            <div
+              className="flex h-1.5 w-full overflow-hidden rounded-full bg-bg ring-1 ring-inset ring-line/60"
+              aria-hidden="true"
+            >
+              {imbalance !== null && (
+                <>
+                  <div
+                    className="h-full bg-emerald-500/75 transition-[width] duration-200"
+                    style={{ width: `${imbalance.bidPct.toFixed(1)}%` }}
+                  />
+                  <div
+                    className="h-full bg-rose-500/75 transition-[width] duration-200"
+                    style={{ width: `${imbalance.askPct.toFixed(1)}%` }}
+                  />
+                </>
+              )}
+            </div>
           </div>
         </div>
       )}

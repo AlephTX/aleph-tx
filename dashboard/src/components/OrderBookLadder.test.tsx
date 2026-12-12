@@ -1,9 +1,12 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
-import { afterEach, describe, expect, it } from 'vitest'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { DepthBook, Market, Order } from '../types'
 import { OrderBookLadder } from './OrderBookLadder'
 
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  vi.useRealTimers()
+})
 
 const LIGHTER_ETH_DEPTH: DepthBook = {
   venue: 'Lighter',
@@ -224,5 +227,103 @@ describe('OrderBookLadder', () => {
     } as unknown as DepthBook
     render(<OrderBookLadder depth={[legacyBook]} orders={SAMPLE_ORDERS} sessionVenue="Lighter" sessionSymbol="ETH" />)
     expect(screen.getByText(/等待五档深度快照/)).toBeTruthy()
+  })
+
+  it('displays SSE 5Hz emerald pill when streamMode is sse and REST 2s zinc pill otherwise', () => {
+    const { rerender } = render(<OrderBookLadder depth={[LIGHTER_ETH_DEPTH]} streamMode="sse" />)
+    const ssePill = screen.getByTestId('book-stream-mode')
+    expect(ssePill.textContent).toContain('SSE 5Hz')
+    expect(ssePill.className).toContain('emerald')
+
+    rerender(<OrderBookLadder depth={[LIGHTER_ETH_DEPTH]} streamMode="rest" />)
+    const restPill = screen.getByTestId('book-stream-mode')
+    expect(restPill.textContent).toContain('REST 2s')
+    expect(restPill.className).toContain('zinc')
+  })
+
+  it('computes Top-5 depth imbalance and spread bps accurately and guards crossed or empty books', () => {
+    const { rerender } = render(<OrderBookLadder depth={[LIGHTER_ETH_DEPTH]} />)
+    // bidVol = 15.5, askVol = 17.2 -> (15.5 - 17.2) / 32.7 = -5.198...% -> -5.2%
+    expect(screen.getByTestId('depth-imbalance-value').textContent).toBe('-5.2%')
+    // bestBid = 3000.0, bestAsk = 3000.5 -> mid = 3000.25 -> 1.67 bps
+    expect(screen.getByTestId('spread-bps-badge').textContent).toContain('1.67 bps')
+
+    const bidHeavyBook: DepthBook = {
+      ...LIGHTER_ETH_DEPTH,
+      bids: [{ price: 100.0, size: 9.0 }],
+      asks: [{ price: 100.2, size: 1.0 }],
+    }
+    rerender(<OrderBookLadder depth={[bidHeavyBook]} />)
+    // (9 - 1) / 10 = +80.0%
+    expect(screen.getByTestId('depth-imbalance-value').textContent).toBe('+80.0%')
+    // (100.2 - 100.0) / 100.1 * 10000 = 19.98 bps
+    expect(screen.getByTestId('spread-bps-badge').textContent).toContain('19.98 bps')
+
+    const crossedZeroBook: DepthBook = {
+      ...LIGHTER_ETH_DEPTH,
+      mid: 0,
+      spread_bps: -5,
+      bids: [{ price: 101.0, size: 0 }],
+      asks: [{ price: 100.0, size: Number.NaN }],
+    }
+    rerender(<OrderBookLadder depth={[crossedZeroBook]} />)
+    expect(screen.getByTestId('depth-imbalance-value').textContent).toBe('—')
+    expect(screen.getByTestId('spread-bps-badge').textContent).toContain('—')
+  })
+
+  it('applies LadderMotion price flash (1000ms) and size pulse (400ms) classes on tick updates and cleans up', () => {
+    vi.useFakeTimers()
+
+    const { rerender, unmount } = render(<OrderBookLadder depth={[LIGHTER_ETH_DEPTH]} streamMode="sse" />)
+    // No motion on initial mount
+    expect(screen.getByTestId('ask-price-1').className).not.toContain('ladder-price-')
+    expect(screen.getByTestId('bid-price-1').className).not.toContain('ladder-price-')
+    expect(screen.getByTestId('ask-size-2').className).not.toContain('ladder-size-')
+    expect(screen.getByTestId('bid-size-2').className).not.toContain('ladder-size-')
+
+    const updatedDepth: DepthBook = {
+      ...LIGHTER_ETH_DEPTH,
+      asks: [
+        { price: 3000.75, size: 1.2 }, // price uptick
+        { price: 3001.0, size: 1.5 }, // size decrease
+        ...LIGHTER_ETH_DEPTH.asks.slice(2),
+      ],
+      bids: [
+        { price: 2999.75, size: 1.5 }, // price downtick
+        { price: 2999.5, size: 3.5 }, // size increase
+        ...LIGHTER_ETH_DEPTH.bids.slice(2),
+      ],
+    }
+
+    rerender(<OrderBookLadder depth={[updatedDepth]} streamMode="sse" />)
+
+    expect(screen.getByTestId('ask-price-1').className).toContain('ladder-price-up')
+    expect(screen.getByTestId('bid-price-1').className).toContain('ladder-price-down')
+    expect(screen.getByTestId('ask-size-2').className).toContain('ladder-size-dec')
+    expect(screen.getByTestId('bid-size-2').className).toContain('ladder-size-inc')
+
+    // After 400ms, size pulses clear while price flashes remain active.
+    act(() => {
+      vi.advanceTimersByTime(400)
+    })
+    expect(screen.getByTestId('ask-size-2').className).not.toContain('ladder-size-')
+    expect(screen.getByTestId('bid-size-2').className).not.toContain('ladder-size-')
+    expect(screen.getByTestId('ask-price-1').className).toContain('ladder-price-up')
+    expect(screen.getByTestId('bid-price-1').className).toContain('ladder-price-down')
+
+    // After another 600ms (total 1000ms), price flashes clear.
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    expect(screen.getByTestId('ask-price-1').className).not.toContain('ladder-price-')
+    expect(screen.getByTestId('bid-price-1').className).not.toContain('ladder-price-')
+
+    // Trigger another flash and immediately unmount to confirm clean timer teardown.
+    rerender(<OrderBookLadder depth={[LIGHTER_ETH_DEPTH]} streamMode="sse" />)
+    expect(screen.getByTestId('ask-price-1').className).toContain('ladder-price-down')
+    unmount()
+    act(() => {
+      vi.advanceTimersByTime(2000)
+    })
   })
 })

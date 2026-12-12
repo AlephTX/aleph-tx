@@ -1,6 +1,7 @@
 import { useMemo, useState, type ChangeEvent } from 'react'
 import sampleBundle from '../fixtures/research_tearsheets_sample.json'
 import { bps, compactUsd, DASH, num, pct, signedUsd, toneClass, usd } from '../format'
+import { useCoverage } from '../queries'
 import {
   filterByTrack,
   parseResearchJsonText,
@@ -11,6 +12,7 @@ import {
   type CostSweepRow,
   type NormalizedResearchRun,
 } from '../research'
+import { CoverageHeatmap } from './CoverageHeatmap'
 import { Badge, Card, Empty, Signed, Table, type Column } from './ui'
 
 const INITIAL_RUNS = parseResearchPayload(sampleBundle)
@@ -147,7 +149,8 @@ function CurveSvg({
   )
 }
 
-export function ResearchPanel() {
+export function ResearchPanel({ active = false }: { active?: boolean } = {}) {
+  const coverage = useCoverage(active)
   const [runs, setRuns] = useState<NormalizedResearchRun[]>(INITIAL_RUNS)
   const [sourceLabel, setSourceLabel] = useState('内置合成三赛道样本（Synthetic Sample）')
   const [trackFilter, setTrackFilter] = useState<string>('ALL')
@@ -492,6 +495,13 @@ export function ResearchPanel() {
           </div>
         )}
       </Card>
+
+      {/* selection_dev-Only Lakehouse Data Coverage Matrix (W41-W43 strictly excluded) */}
+      <CoverageHeatmap
+        data={coverage.data}
+        isLoading={coverage.isLoading}
+        error={coverage.error}
+      />
 
       {/* Isolated Three-Track Summary Cards (no cross-track PnL or budget pooling) */}
       <div className="grid grid-cols-1 gap-3 md:grid-cols-3">

@@ -58,19 +58,26 @@ const mockSession: Session = {
 }
 
 const useOrdersMock = vi.fn((..._args: unknown[]) => ({ data: { orders: [] }, error: null }))
+const useCoverageMock = vi.fn((..._args: unknown[]) => ({
+  data: undefined,
+  isLoading: false,
+  error: null,
+}))
+let activeMockSession: Session = mockSession
 
 vi.mock('./queries', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./queries')>()
   return {
     ...actual,
     useStatus: () => ({ data: mockStatus, error: null, dataUpdatedAt: Date.now() }),
-    useSessions: () => ({ data: { sessions: [mockSession] }, error: null }),
-    useSummary: () => ({ data: { session: mockSession, snapshot: null, windows: { today: {}, '24h': {}, '7d': {}, all: {} } }, error: null }),
+    useSessions: () => ({ data: { sessions: [activeMockSession] }, error: null }),
+    useSummary: () => ({ data: { session: activeMockSession, snapshot: null, windows: { today: {}, '24h': {}, '7d': {}, all: {} } }, error: null }),
     useFills: () => ({ data: { fills: [] }, error: null }),
     useHedgeFills: () => ({ data: { fills: [] }, error: null }),
     useOrders: (...args: unknown[]) => useOrdersMock(...args),
     usePnl: () => ({ data: { bucket: '5m', pnl: [], equity: [] }, error: null }),
     useLogs: () => ({ data: { logs: [] }, error: null }),
+    useCoverage: (...args: unknown[]) => useCoverageMock(...args),
   }
 })
 
@@ -81,6 +88,8 @@ vi.mock('./components/PnlChart', () => ({
 afterEach(() => {
   cleanup()
   useOrdersMock.mockClear()
+  useCoverageMock.mockClear()
+  activeMockSession = mockSession
   window.history.replaceState(null, '', '/')
 })
 
@@ -127,5 +136,35 @@ describe('URL query-param state sync (?tab=&session=)', () => {
     fireEvent.click(screen.getByRole('tab', { name: '总览与风控护栏' }))
     expect(lastAppOrdersCall()).toEqual(['open', 200, 'sess-42', false])
     expect(window.location.search).toBe('')
+  })
+
+  it('gates useCoverage strictly on activeTab === research and renders EquityAttribution when present', () => {
+    activeMockSession = {
+      ...mockSession,
+      equity_attribution: {
+        equity_change_usd: 15.0,
+        realized_pnl_usd: 12.0,
+        unrealized_pnl_usd: 4.0,
+        fees_usd: -1.0,
+        funding_usd: null,
+        transfers_usd: null,
+        explained_pnl_usd: 15.0,
+        unexplained_drift_usd: 0.0,
+        drift_flag: 'ok',
+      },
+    }
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={client}>
+        <App />
+      </QueryClientProvider>,
+    )
+
+    expect(screen.getByTestId('equity-attribution-card')).toBeTruthy()
+    expect(screen.getByTestId('equity-attribution-status').textContent).toBe('ALIGNED')
+    expect(useCoverageMock.mock.calls.at(-1)).toEqual([false])
+
+    fireEvent.click(screen.getByRole('tab', { name: '研究成绩单与 Breaker' }))
+    expect(useCoverageMock.mock.calls.at(-1)).toEqual([true])
   })
 })

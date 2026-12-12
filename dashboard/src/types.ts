@@ -150,6 +150,44 @@ export interface DepthBook {
   optional?: boolean
 }
 
+export interface BookStreamFrame {
+  ts_ms: number
+  seq: number
+  markets: Market[]
+  depth: DepthBook[]
+}
+
+export interface EquityAttribution {
+  equity_change_usd: number
+  realized_pnl_usd: number | null
+  unrealized_pnl_usd: number | null
+  fees_usd: number | null
+  funding_usd: number | null
+  transfers_usd: number | null
+  explained_pnl_usd: number | null
+  unexplained_drift_usd: number | null
+  drift_flag: 'ok' | 'transfer_or_funding_drift' | 'incomplete'
+}
+
+export interface CoverageRow {
+  window: string
+  venue: string
+  stream: string
+  coverage_pct: number
+  gap_count: number
+  max_gap_ms: number
+  row_count: number
+  status: 'healthy' | 'degraded' | 'missing'
+}
+
+export interface CoverageResp {
+  scope: 'selection_dev_only'
+  sealed_holdout_excluded: boolean
+  available?: boolean
+  generated_at?: string
+  rows: CoverageRow[]
+}
+
 export interface LiveUnit {
   unit: string
   label: string
@@ -230,6 +268,8 @@ export interface Session {
   /** Absent on servers older than the cost provenance contract. */
   valuation?: Valuation
   basis_fill_coverage?: BasisFillCoverage
+  /** Absent on servers older than the equity attribution contract, or null when equity_change is unavailable. */
+  equity_attribution?: EquityAttribution | null
 }
 
 export interface BasisLegCoverage {

@@ -128,3 +128,37 @@ th.sortable-col > button:focus-visible {
 th[aria-sort] {
   color: var(--color-accent);
 }
+
+/* Sub-second LadderMotion DOM tick flashes (pure CSS transitions, zero canvas overhead). */
+.ladder-price-up {
+  background-color: color-mix(in oklab, var(--color-up) 24%, transparent);
+  border-radius: 3px;
+  transition: background-color 1000ms ease-out;
+}
+
+.ladder-price-down {
+  background-color: color-mix(in oklab, var(--color-down) 24%, transparent);
+  border-radius: 3px;
+  transition: background-color 1000ms ease-out;
+}
+
+.ladder-size-inc {
+  background-color: color-mix(in oklab, var(--color-up) 18%, transparent);
+  border-radius: 3px;
+  transition: background-color 400ms ease-out;
+}
+
+.ladder-size-dec {
+  background-color: color-mix(in oklab, var(--color-down) 18%, transparent);
+  border-radius: 3px;
+  transition: background-color 400ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ladder-price-up,
+  .ladder-price-down,
+  .ladder-size-inc,
+  .ladder-size-dec {
+    transition: none;
+  }
+}
