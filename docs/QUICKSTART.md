@@ -6,7 +6,7 @@
 
 ## 1. 环境校验与全栈编译验证
 
-请使用 **Rust 1.100.0**（含 `rustfmt` 与 `Clippy`）以及 **Go 1.27.4** 工具链（参见 `rust-toolchain.toml` 与 `feeder/go.mod`）。
+请使用 **Rust 1.100.0**（含 `rustfmt` 与 `Clippy`）以及 **Go 1.27.5** 工具链（参见 `rust-toolchain.toml` 与 `feeder/go.mod`）。
 [构建与 CI 说明](../README.md#validate-locally) · [Go 模块定义](../feeder/go.mod) · [配置参考手册](CONFIGURATION.md)
 
 ```sh
