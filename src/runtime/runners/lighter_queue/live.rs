@@ -3,12 +3,19 @@
 
 #[path = "live_ops.rs"]
 mod ops;
+#[path = "live_reconcile.rs"]
+mod reconcile;
+#[cfg(test)]
+pub(super) use ops::flatten_once_with_api;
 pub use ops::run_flatten_once;
-use ops::{apply_drained_fills, dispatch_command, perform_clean_shutdown};
+use ops::{dispatch_command, perform_clean_shutdown};
+use reconcile::{apply_drained_fills, reconcile_inflight_orders};
 
 use super::config::LighterQueueMmConfig;
 use super::oms::{LighterQueueOms, OmsCommand, SideSlot, TargetBookPoll};
-use super::preflight::{load_config, parse_lighter_creds_from_env_map, verify_margin_fit};
+use super::preflight::{
+    load_config, meta_pre_close, parse_lighter_creds_from_env_map, verify_margin_fit,
+};
 use super::venue::{
     CancelOutcome, LiveLighterQueueApi, OrderLookupStatus, PlaceOutcome, PrivateDrainSnapshot,
     QueueVenueApi,
@@ -45,6 +52,33 @@ fn journal_ns_from_ms(ms: u64) -> Result<JournalNs> {
     let ns = ms.saturating_mul(1_000_000);
     ensure!(ns > 0, "journal timestamp must be positive");
     Ok(JournalNs(ns))
+}
+
+/// A failed write must stop new entries without short-circuiting shutdown cleanup.
+struct SessionJournal<'a> {
+    wal: &'a mut ExecutionJournal,
+    write_failed: bool,
+    // Submission time of each intent still waiting for a terminal venue receipt.
+    tracked: HashMap<i64, u64>,
+}
+
+impl SessionJournal<'_> {
+    fn persist(&mut self, record: &ExecutionJournalRecord) -> Result<()> {
+        self.wal.append(record).inspect_err(|_| {
+            self.write_failed = true;
+        })
+    }
+
+    fn outcome(&mut self, record: &ExecutionJournalRecord) {
+        if let Err(err) = self.persist(record) {
+            tracing::error!(error = %err, "failed to persist order outcome");
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        ensure!(!self.write_failed, "execution journal write failed");
+        Ok(())
+    }
 }
 
 fn build_budget(cfg: &LighterQueueMmConfig) -> Result<LighterStandardBudget> {
@@ -269,6 +303,10 @@ pub async fn run_canary_live_with_api<C: Clock + 'static>(
     );
 
     let startup_ms = clock.now_unix_ms();
+    ensure!(
+        !meta_pre_close(cfg, startup_ms),
+        "META multi-day pre-close window"
+    );
     let imf_bps = api.verify_startup_contract(cfg, startup_ms).await?;
     let open_orders = api.active_orders_count(startup_ms).await?;
     ensure!(
@@ -280,13 +318,7 @@ pub async fn run_canary_live_with_api<C: Clock + 'static>(
     crate::runtime::runners::common_preflight::ensure_lighter_standard_account(
         start_acct.account_type,
     )?;
-    if let Some(tx_ms) = start_acct.transaction_time {
-        ensure!(
-            tx_ms <= startup_ms.saturating_add(cfg.max_venue_clock_skew_ms),
-            "Lighter account transaction_time ({tx_ms}) exceeds local clock ({startup_ms}) by > {}ms",
-            cfg.max_venue_clock_skew_ms
-        );
-    }
+    super::preflight::verify_account_time(cfg, start_acct.transaction_time, clock.now_unix_ms())?;
     ensure!(
         start_acct.position_qty.abs() <= cfg.arm.dust_tolerance(),
         "refusing live startup with non-flat position ({}) on market {}",
@@ -342,161 +374,189 @@ pub async fn run_canary_live_with_api<C: Clock + 'static>(
         context: None,
     })?;
 
+    let journal = &mut SessionJournal {
+        wal: journal,
+        write_failed: false,
+        tracked: HashMap::new(),
+    };
     let deadline_ms = duration_secs.map(|s| startup_ms.saturating_add(s.saturating_mul(1_000)));
     let mut last_reconcile_ms = startup_ms;
     let mut last_observed_equity = start_equity;
-    let mut tracked_open_cois: HashMap<i64, u64> = HashMap::new();
+    let mut reconcile_failures = 0u64;
+    let mut consecutive_reconcile_failures = 0u64;
+    let mut last_verified_ms = startup_ms;
+    // The equity calendar has minute resolution. Keep it off the per-tick hot path.
+    let mut checked_minute = startup_ms / 60_000;
+    let mut in_pre_close = |ms: u64| {
+        let minute = ms / 60_000;
+        if minute == checked_minute {
+            return false;
+        }
+        checked_minute = minute;
+        meta_pre_close(cfg, ms)
+    };
     let mut exit_reason = "shutdown_signal";
 
-    while !latch.is_triggered() {
-        let now_ms = clock.now_unix_ms();
-        if deadline_ms.is_some_and(|dl| now_ms >= dl) {
-            exit_reason = "duration_elapsed";
-            break;
-        }
+    let loop_result: Result<()> = async {
+        'session: while !latch.is_triggered() {
+            let now_ms = clock.now_unix_ms();
+            if in_pre_close(now_ms) {
+                exit_reason = "rwa_pre_close";
+                break;
+            }
+            if deadline_ms.is_some_and(|dl| now_ms >= dl) {
+                exit_reason = "duration_elapsed";
+                break;
+            }
 
-        // 1. Drain private WS fills, active orders, and positions.
-        let priv_snap = api.drain_private(now_ms).await;
-        apply_drained_fills(
-            &priv_snap,
-            cfg,
-            &mut oms,
-            journal,
-            &mut tracked_open_cois,
-            now_ms,
-        )?;
-        for active in &priv_snap.active_orders {
-            oms.on_order_resting(active.coi, Some(active.order_index));
-        }
-        if let Some(vpos) = priv_snap.position {
-            oms.reconcile_venue_position(vpos, now_ms);
-        }
+            // 1. Drain private WS fills, active orders, and positions.
+            let priv_snap = api.drain_private(now_ms).await;
+            apply_drained_fills(&priv_snap, cfg, &mut oms, journal, now_ms)?;
+            journal.check()?;
+            for active in &priv_snap.active_orders {
+                oms.on_order_resting(active.coi, Some(active.order_index));
+            }
+            if let Some(vpos) = priv_snap.position {
+                oms.reconcile_venue_position(vpos, now_ms);
+            }
 
-        // Reconcile any tracked maker slot or inflight IOC whose WS state needs venue lookup.
-        reconcile_inflight_orders(
-            cfg,
-            api,
-            &mut oms,
-            journal,
-            &mut tracked_open_cois,
-            &priv_snap,
-            now_ms,
-        )
-        .await?;
+            // Reconcile any tracked maker slot or inflight IOC whose WS state needs venue lookup.
+            reconcile_inflight_orders(cfg, api, &mut oms, journal, &priv_snap, now_ms).await?;
 
-        // 2. Periodic REST equity & position reconciliation + DailyLossGuard check.
-        let est_equity = start_equity + oms.total_pnl_usd();
-        let cur_day = utc_day_from_ms(now_ms);
-        if daily_loss.check(est_equity, cur_day).is_err() {
-            exit_reason = "daily_loss_breach";
-            break;
-        }
-        if now_ms.saturating_sub(last_reconcile_ms) >= cfg.rest_reconcile_interval_ms
-            && !api.is_waf_tripped()
-        {
-            last_reconcile_ms = now_ms;
-            if let Ok(snap) = api.position_and_equity(true, now_ms).await {
-                oms.reconcile_venue_position(snap.position_qty, now_ms);
-                if let Some(eq) = snap.equity_usd
-                    && eq.is_finite()
+            journal.check()?;
+
+            // 2. Periodic REST equity & position reconciliation + DailyLossGuard check.
+            let est_equity = start_equity + oms.total_pnl_usd();
+            let cur_day = utc_day_from_ms(now_ms);
+            if daily_loss.check(est_equity, cur_day).is_err() {
+                exit_reason = "daily_loss_breach";
+                break;
+            }
+            if now_ms.saturating_sub(last_reconcile_ms) >= cfg.rest_reconcile_interval_ms
+                && !api.is_waf_tripped()
+            {
+                last_reconcile_ms = now_ms;
+                let snap = api.position_and_equity(true, now_ms).await;
+                if let Ok(snap) = snap
+                    && snap.position_qty.is_finite()
+                    && let Some(eq) = snap.equity_usd.filter(|v| v.is_finite())
                 {
+                    oms.reconcile_venue_position(snap.position_qty, now_ms);
                     last_observed_equity = eq;
                     if daily_loss.check(eq, cur_day).is_err() {
                         exit_reason = "daily_loss_rest_breach";
                         break;
                     }
+                    last_verified_ms = now_ms;
+                    consecutive_reconcile_failures = 0;
+                } else {
+                    reconcile_failures += 1;
+                    consecutive_reconcile_failures += 1;
+                    tracing::warn!(
+                        consecutive_reconcile_failures,
+                        age_ms = now_ms.saturating_sub(last_verified_ms),
+                        "REST reconciliation incomplete; blocking entries until verified"
+                    );
                 }
             }
-        }
 
-        // 3. Mature 1s / 5s markouts to telemetry.
-        let tick_now_ms = clock.now_unix_ms();
-        for mo in oms.mature_markouts(tick_now_ms) {
-            append_telemetry_line(
-                cfg.telemetry_path.as_deref(),
-                &json!({"event": "markout", "data": mo}),
-            );
-        }
-
-        // 4. Re-sample fresh clock after REST awaits, then read SHM market data.
-        let (target, shield_cmds) = ticks.poll_tick(cfg, &mut oms, tick_now_ms);
-        if let TargetBookPoll::Valid(ref b) = target
-            && let Some(mid) = b.mid()
-        {
-            api.set_reference_price_band(Some(mid), cfg.max_price_band_bps);
-        }
-        for cmd in shield_cmds {
-            dispatch_command(
-                cmd,
-                cfg,
-                api,
-                &mut oms,
-                &mut budget,
-                journal,
-                &mut tracked_open_cois,
-                tick_now_ms,
-            )
-            .await?;
-        }
-
-        // 5. Evaluate deterministic QueuePriorityMmEngine tick.
-        let eval_now_ms = clock.now_unix_ms().max(tick_now_ms);
-        let dl_util = daily_loss.drawdown_budget_ratio(est_equity.min(last_observed_equity));
-        let budget_cd = budget.cooldown_remaining_ms(eval_now_ms) > 0;
-        let budget_halt = budget.is_halted();
-        let cmds = oms.evaluate_tick(
-            target,
-            eval_now_ms,
-            priv_snap.entry_blocked,
-            dl_util,
-            budget_cd,
-            budget_halt,
-        );
-        let mut halted_now = false;
-        for cmd in cmds {
-            if let OmsCommand::Halt { reason } = cmd {
-                exit_reason = reason;
-                halted_now = true;
-                continue;
+            // 3. Mature 1s / 5s markouts to telemetry.
+            let tick_now_ms = clock.now_unix_ms();
+            for mo in oms.mature_markouts(tick_now_ms) {
+                append_telemetry_line(
+                    cfg.telemetry_path.as_deref(),
+                    &json!({"event": "markout", "data": mo}),
+                );
             }
-            dispatch_command(
-                cmd,
-                cfg,
-                api,
-                &mut oms,
-                &mut budget,
-                journal,
-                &mut tracked_open_cois,
+
+            // 4. Re-sample fresh clock after REST awaits, then read SHM market data.
+            let (target, shield_cmds) = ticks.poll_tick(cfg, &mut oms, tick_now_ms);
+            if let TargetBookPoll::Valid(ref b) = target
+                && let Some(mid) = b.mid()
+            {
+                api.set_reference_price_band(Some(mid), cfg.max_price_band_bps);
+            }
+            for cmd in shield_cmds {
+                dispatch_command(cmd, cfg, api, &mut oms, &mut budget, journal, tick_now_ms)
+                    .await?;
+                journal.check()?;
+            }
+
+            // 5. Evaluate deterministic QueuePriorityMmEngine tick.
+            let eval_now_ms = clock.now_unix_ms().max(tick_now_ms);
+            if latch.is_triggered() {
+                break;
+            }
+            if in_pre_close(eval_now_ms) {
+                exit_reason = "rwa_pre_close";
+                break;
+            }
+            let dl_util = daily_loss.drawdown_budget_ratio(est_equity.min(last_observed_equity));
+            let budget_cd = budget.cooldown_remaining_ms(eval_now_ms) > 0;
+            let budget_halt = budget.is_halted();
+            let cmds = oms.evaluate_tick(
+                target,
                 eval_now_ms,
-            )
-            .await?;
-        }
-        if halted_now || oms.is_halted() {
-            if exit_reason == "shutdown_signal" {
-                exit_reason = oms.halted_reason().unwrap_or("engine_halt");
+                priv_snap.entry_blocked
+                    || consecutive_reconcile_failures != 0
+                    || api.is_waf_tripped(),
+                dl_util,
+                budget_cd,
+                budget_halt,
+            );
+            let mut halted_now = false;
+            for cmd in cmds {
+                if latch.is_triggered() {
+                    break 'session;
+                }
+                if in_pre_close(clock.now_unix_ms()) {
+                    exit_reason = "rwa_pre_close";
+                    break 'session;
+                }
+                if let OmsCommand::Halt { reason } = cmd {
+                    exit_reason = reason;
+                    halted_now = true;
+                    continue;
+                }
+                dispatch_command(cmd, cfg, api, &mut oms, &mut budget, journal, eval_now_ms)
+                    .await?;
+                journal.check()?;
             }
-            break;
+            if halted_now || oms.is_halted() {
+                if exit_reason == "shutdown_signal" {
+                    exit_reason = oms.halted_reason().unwrap_or("engine_halt");
+                }
+                break;
+            }
+            if sleep_step {
+                tokio::time::sleep(Duration::from_millis(cfg.poll_interval_ms)).await;
+            } else {
+                tokio::task::yield_now().await;
+            }
         }
-        if sleep_step {
-            tokio::time::sleep(Duration::from_millis(cfg.poll_interval_ms)).await;
-        } else {
-            tokio::task::yield_now().await;
-        }
+        Ok(())
+    }
+    .await;
+    if loop_result.is_err() {
+        exit_reason = "loop_error";
     }
 
     // 6. Mandatory fail-closed clean shutdown (cancel all, reconcile, flatten residual, verify flat).
-    let shutdown_res = perform_clean_shutdown(
-        cfg,
-        api,
-        &mut oms,
-        journal,
-        &mut tracked_open_cois,
-        session_epoch,
-        clock,
-        sleep_step,
-    )
-    .await;
+    let shutdown_res = perform_clean_shutdown(cfg, api, &mut oms, journal, clock, sleep_step).await;
 
+    let shutdown_res = shutdown_res.map_err(|err| {
+        let stamp = journal_ns_from_ms(clock.now_unix_ms());
+        match stamp.and_then(|ns| {
+            journal
+                .wal
+                .write_shutdown_unverified(format!("{err:#}"), ns)
+        }) {
+            Ok(()) => err,
+            Err(write_err) => err.context(format!(
+                "could not record unverified shutdown: {write_err:#}"
+            )),
+        }
+    });
     let clean_verified = shutdown_res.is_ok();
     let shutdown_err_msg = shutdown_res.as_ref().err().map(|e| format!("{e:#}"));
     let summary = json!({
@@ -507,6 +567,8 @@ pub async fn run_canary_live_with_api<C: Clock + 'static>(
         "market_id": cfg.arm.market_id,
         "start_equity_usd": start_equity,
         "last_observed_equity_usd": last_observed_equity,
+        "reconcile_failures": reconcile_failures,
+        "consecutive_reconcile_failures": consecutive_reconcile_failures,
         "realized_pnl_usd": oms.realized_pnl_usd(),
         "final_pos_qty": oms.position_qty(),
         "counters": oms.counters,
@@ -516,183 +578,14 @@ pub async fn run_canary_live_with_api<C: Clock + 'static>(
         cfg.telemetry_path.as_deref(),
         &json!({"event": "session_summary", "data": &summary}),
     );
+    if let Err(err) = loop_result {
+        return Err(match shutdown_res {
+            Ok(()) => err,
+            Err(shutdown) => err.context(format!("shutdown also failed: {shutdown:#}")),
+        });
+    }
     shutdown_res?;
     Ok(summary)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn reconcile_inflight_orders(
-    cfg: &LighterQueueMmConfig,
-    api: &dyn QueueVenueApi,
-    oms: &mut LighterQueueOms,
-    journal: &mut ExecutionJournal,
-    tracked_open_cois: &mut HashMap<i64, u64>,
-    priv_snap: &PrivateDrainSnapshot,
-    now_ms: u64,
-) -> Result<()> {
-    for side in [QuoteSide::Bid, QuoteSide::Ask] {
-        let slot_copy = match side {
-            QuoteSide::Bid => oms.bid_slot().clone(),
-            QuoteSide::Ask => oms.ask_slot().clone(),
-        };
-        let (check_coi, sent_at_ms) = match slot_copy {
-            SideSlot::PlacePending {
-                coi, placed_at_ms, ..
-            } if now_ms.saturating_sub(placed_at_ms) >= INFLIGHT_STALE_RECONCILE_MS => {
-                (Some(coi), placed_at_ms)
-            }
-            SideSlot::CancelPending {
-                coi,
-                cancel_sent_ms,
-                placed_at_ms,
-                ..
-            } if now_ms.saturating_sub(cancel_sent_ms) >= 500 => (Some(coi), placed_at_ms),
-            SideSlot::Resting {
-                coi, placed_at_ms, ..
-            } if priv_snap.ws_ready && !priv_snap.active_orders.iter().any(|o| o.coi == coi) => {
-                (Some(coi), placed_at_ms)
-            }
-            _ => (None, 0),
-        };
-        if let Some(coi) = check_coi {
-            let lookup = api.lookup_order_status(coi, now_ms).await;
-            match lookup {
-                Ok(OrderLookupStatus::Terminal {
-                    status,
-                    filled_qty,
-                    avg_price,
-                }) => {
-                    let post_drain = api.drain_private(now_ms).await;
-                    apply_drained_fills(&post_drain, cfg, oms, journal, tracked_open_cois, now_ms)?;
-                    let oms_cum = oms.on_order_terminal(coi, &status, now_ms);
-                    let final_qty = filled_qty
-                        .unwrap_or(0.0)
-                        .max(oms_cum.map(|(q, _)| q).unwrap_or(0.0));
-                    let final_avg = avg_price.or_else(|| oms_cum.and_then(|(_, p)| p));
-                    if tracked_open_cois.remove(&coi).is_some() {
-                        let _ = journal.append(&ExecutionJournalRecord::IntentTerminal {
-                            client_id: coi.to_string(),
-                            order_id: None,
-                            status,
-                            filled_qty: format!("{final_qty:.8}"),
-                            avg_price: final_avg.map(|p| format!("{p:.8}")),
-                            journal_ns: journal_ns_from_ms(now_ms)?,
-                            positions: None,
-                        });
-                    }
-                }
-                Ok(OrderLookupStatus::NotFoundOnVenue)
-                    if now_ms.saturating_sub(sent_at_ms) >= INFLIGHT_STALE_RECONCILE_MS =>
-                {
-                    let post_drain = api.drain_private(now_ms).await;
-                    apply_drained_fills(&post_drain, cfg, oms, journal, tracked_open_cois, now_ms)?;
-                    let oms_cum = oms.on_order_terminal(coi, "not_found_on_venue", now_ms);
-                    if tracked_open_cois.remove(&coi).is_some() {
-                        let (cum_qty, vwap) = oms_cum.unwrap_or((0.0, None));
-                        if cum_qty > 0.0 {
-                            let _ = journal.append(&ExecutionJournalRecord::IntentTerminal {
-                                client_id: coi.to_string(),
-                                order_id: None,
-                                status: "not_found_after_partial".to_owned(),
-                                filled_qty: format!("{cum_qty:.8}"),
-                                avg_price: vwap.map(|p| format!("{p:.8}")),
-                                journal_ns: journal_ns_from_ms(now_ms)?,
-                                positions: None,
-                            });
-                        } else {
-                            let _ =
-                                journal.append(&ExecutionJournalRecord::IntentCancelledLocally {
-                                    client_id: coi.to_string(),
-                                    reason: "not_found_on_venue_after_reconcile".to_owned(),
-                                    journal_ns: journal_ns_from_ms(now_ms)?,
-                                });
-                        }
-                    }
-                }
-                _ => {
-                    if let SideSlot::CancelPending {
-                        coi: cp_coi,
-                        cancel_sent_ms,
-                        ..
-                    } = slot_copy
-                        && now_ms.saturating_sub(cancel_sent_ms) >= 1_000
-                    {
-                        let live_oi = priv_snap
-                            .active_orders
-                            .iter()
-                            .find(|o| o.coi == cp_coi)
-                            .map(|o| o.order_index);
-                        oms.revert_cancel_pending_to_active(
-                            cp_coi,
-                            live_oi,
-                            now_ms.saturating_add(CANCEL_RETRY_BACKOFF_MS),
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    // Reconcile any tracked in-flight reduce-only IOC past Lighter's taker speedbump.
-    if let Some(ioc) = oms.inflight_ioc().cloned()
-        && now_ms.saturating_sub(ioc.sent_at_ms) >= 500
-    {
-        match api.lookup_order_status(ioc.coi, now_ms).await {
-            Ok(OrderLookupStatus::Terminal {
-                status,
-                filled_qty,
-                avg_price,
-            }) => {
-                let post_drain = api.drain_private(now_ms).await;
-                apply_drained_fills(&post_drain, cfg, oms, journal, tracked_open_cois, now_ms)?;
-                let oms_cum = oms.on_order_terminal(ioc.coi, &status, now_ms);
-                let final_qty = filled_qty
-                    .unwrap_or(0.0)
-                    .max(oms_cum.map(|(q, _)| q).unwrap_or(0.0));
-                let final_avg = avg_price.or_else(|| oms_cum.and_then(|(_, p)| p));
-                if tracked_open_cois.remove(&ioc.coi).is_some() {
-                    let _ = journal.append(&ExecutionJournalRecord::IntentTerminal {
-                        client_id: ioc.coi.to_string(),
-                        order_id: None,
-                        status,
-                        filled_qty: format!("{final_qty:.8}"),
-                        avg_price: final_avg.map(|p| format!("{p:.8}")),
-                        journal_ns: journal_ns_from_ms(now_ms)?,
-                        positions: None,
-                    });
-                }
-            }
-            Ok(OrderLookupStatus::NotFoundOnVenue)
-                if now_ms.saturating_sub(ioc.sent_at_ms) >= INFLIGHT_STALE_RECONCILE_MS =>
-            {
-                let post_drain = api.drain_private(now_ms).await;
-                apply_drained_fills(&post_drain, cfg, oms, journal, tracked_open_cois, now_ms)?;
-                let oms_cum = oms.on_order_terminal(ioc.coi, "not_found_on_venue", now_ms);
-                if tracked_open_cois.remove(&ioc.coi).is_some() {
-                    let (cum_qty, vwap) = oms_cum.unwrap_or((0.0, None));
-                    if cum_qty > 0.0 {
-                        let _ = journal.append(&ExecutionJournalRecord::IntentTerminal {
-                            client_id: ioc.coi.to_string(),
-                            order_id: None,
-                            status: "not_found_after_partial".to_owned(),
-                            filled_qty: format!("{cum_qty:.8}"),
-                            avg_price: vwap.map(|p| format!("{p:.8}")),
-                            journal_ns: journal_ns_from_ms(now_ms)?,
-                            positions: None,
-                        });
-                    } else {
-                        let _ = journal.append(&ExecutionJournalRecord::IntentCancelledLocally {
-                            client_id: ioc.coi.to_string(),
-                            reason: "ioc_not_found_on_venue_after_reconcile".to_owned(),
-                            journal_ns: journal_ns_from_ms(now_ms)?,
-                        });
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 /// Production entry point for `--canary`.

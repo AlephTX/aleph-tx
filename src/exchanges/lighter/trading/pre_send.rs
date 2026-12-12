@@ -293,12 +293,12 @@ mod counter_tests {
 }
 
 #[cfg(test)]
-mod pre_send_nonce_tests {
+pub(crate) mod pre_send_nonce_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-    async fn spawn_mock_lt(
+    pub(crate) async fn spawn_mock_lt(
         on_next_nonce: impl Fn() + Send + Sync + 'static,
     ) -> (
         String,

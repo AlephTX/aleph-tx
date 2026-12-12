@@ -241,6 +241,21 @@ impl LighterWsSession {
         self.position
     }
 
+    /// The last frame can regress within one drain. Keep the highest market
+    /// position time available to consumers that must reject a stale frame.
+    pub(crate) fn position_transaction_time(&self) -> Option<u64> {
+        self.watermarks
+            .position_transaction_time(self.account_index, self.market_id)
+    }
+
+    pub(crate) fn has_pending_position_gap(&self) -> bool {
+        self.pending_stream_lost > 0
+            || self
+                .pending_fills
+                .iter()
+                .any(|fill| fill.transaction_time.is_none())
+    }
+
     pub(crate) fn remember_signed_order(&mut self, hash: String, coi: i64) {
         self.last_signed_order = Some((hash, coi));
     }

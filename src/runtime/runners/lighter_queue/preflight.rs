@@ -2,7 +2,7 @@
 //! authenticated `--canary-preflight` for `lighter_queue_mm`.
 
 use super::config::LighterQueueMmConfig;
-use super::venue::{LighterContractMeta, fetch_account_preflight, fetch_contract_meta};
+use super::venue::{LighterContractMeta, fetch_account_with_evidence, fetch_contract_meta};
 use super::{build_http_client, read_env_map, resolve_lighter_domain};
 use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::exchanges::lighter::trading::{LighterCredentials, LighterTrading};
@@ -62,6 +62,19 @@ pub(crate) fn canonical_symbol_matches(config_sym: &str, venue_sym: &str) -> boo
         return false;
     }
     v == c || v == format!("{c}-USD") || v == format!("{c}-PERP") || v == format!("{c}USD")
+}
+
+pub(super) fn meta_pre_close(cfg: &LighterQueueMmConfig, now_ms: u64) -> bool {
+    use crate::strategy::rwa_calendar::{
+        DEFAULT_MULTI_DAY_GAP_MS, DEFAULT_RWA_FLATTEN_LEAD_MS, is_in_rwa_pre_close_flatten_window,
+    };
+    cfg.lighter_domain == "robinhood"
+        && canonical_symbol_matches("META", &cfg.arm.symbol)
+        && is_in_rwa_pre_close_flatten_window(
+            now_ms,
+            DEFAULT_RWA_FLATTEN_LEAD_MS,
+            DEFAULT_MULTI_DAY_GAP_MS,
+        )
 }
 
 /// Validate live Lighter `orderBookDetails` metadata against the configured arm and return the
@@ -182,6 +195,20 @@ pub fn run_check(config_path: &Path) -> Result<serde_json::Value> {
     }))
 }
 
+pub(super) fn verify_account_time(
+    cfg: &LighterQueueMmConfig,
+    time_ms: Option<u64>,
+    now_ms: u64,
+) -> Result<()> {
+    let tx_ms =
+        time_ms.context("missing or unsupported REST transaction_time for WS reconciliation")?;
+    ensure!(
+        tx_ms <= now_ms.saturating_add(cfg.max_venue_clock_skew_ms),
+        "Lighter account transaction_time exceeds max_venue_clock_skew_ms"
+    );
+    Ok(())
+}
+
 /// Read-only authenticated preflight (ZERO orders, ZERO cancels, ZERO state file mutations).
 pub async fn run_canary_preflight(
     config_path: &Path,
@@ -196,6 +223,10 @@ pub async fn run_canary_preflight(
     let market_id = cfg.arm.market_id;
     let clock = SystemClock;
     let now_ms = clock.now_unix_ms();
+    ensure!(
+        !meta_pre_close(&cfg, now_ms),
+        "META multi-day pre-close window"
+    );
     let http = build_http_client()?;
 
     let mut report = PreflightReport::new("lighter_queue_mm", &cfg.network, "canary_preflight");
@@ -213,11 +244,27 @@ pub async fn run_canary_preflight(
     );
 
     // 2. Account fee tier (Standard 0/0), flat position, and worst-case initial margin fit
-    let acct =
-        fetch_account_preflight(&http, base_url, account_index, market_id, None, now_ms).await?;
+    let (acct, position) = fetch_account_with_evidence(
+        &http,
+        base_url,
+        account_index,
+        market_id,
+        Some(&cfg.arm.symbol),
+        None,
+        now_ms,
+    )
+    .await?;
     ensure_lighter_standard_account(acct.account_type)?;
-    let pos_dec =
-        Decimal::from_f64_retain(acct.position_qty).context("non-finite Lighter position")?;
+    if cfg.use_lighter_ws {
+        verify_account_time(
+            &cfg,
+            position
+                .transaction_time
+                .and_then(super::venue::transaction_time_ms),
+            clock.now_unix_ms(),
+        )?;
+    }
+    let pos_dec = position.position;
     let dust_dec =
         Decimal::from_f64_retain(cfg.arm.dust_tolerance()).context("non-finite dust tolerance")?;
     let trading = LighterTrading::with_credentials_and_precision(
@@ -247,7 +294,7 @@ pub async fn run_canary_preflight(
         true,
         format!(
             "account={account_index} Standard(0) flat pos={} open_orders=0 equity=${:.4} avail=${:.4}",
-            acct.position_qty, acct.equity_usd, acct.available_balance_usd
+            pos_dec, acct.equity_usd, acct.available_balance_usd
         ),
     );
 

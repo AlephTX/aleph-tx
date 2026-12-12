@@ -7,6 +7,179 @@ use crate::strategy::defense_fsm::{DefenseFsmConfig, DefenseState};
 use rust_decimal::Decimal;
 use tokio::sync::mpsc;
 
+fn reduction_tick(oms: &mut LighterQueueOms, now_ms: u64) -> Vec<OmsCommand> {
+    oms.evaluate_tick(
+        TargetBookPoll::Valid(VenueBookUpdate {
+            bids: vec![(690.00, 2.0)],
+            asks: vec![(690.20, 2.0)],
+            received_at_ms: now_ms,
+            source_ms: Some(now_ms),
+        }),
+        now_ms,
+        false,
+        0.0,
+        false,
+        false,
+    )
+}
+
+#[test]
+fn timeout_ioc_waits_for_same_side_maker_terminal() {
+    let dir = temp_dir("maker_to_ioc");
+    let mut cfg = sample_config(&dir);
+    cfg.arm.strategy.max_inventory_hold_ms = 100;
+    cfg.arm.strategy.passive_timeout_unwind.enabled = false;
+    let t = 1_800_000_000_000;
+    for (entry, exit) in [
+        (QuoteSide::Bid, QuoteSide::Ask),
+        (QuoteSide::Ask, QuoteSide::Bid),
+    ] {
+        let mut oms = LighterQueueOms::new(cfg.arm.clone(), 100.0, 1_500, None).expect("init");
+        reduction_tick(&mut oms, t);
+        assert!(
+            oms.on_fill(900, None, entry, 690.10, 0.04, 0.0, t + 10)
+                .applied
+        );
+        oms.record_place_pending(exit, 20, 690.10, 0.04, true, false, t + 20)
+            .expect("maker");
+        let pending = reduction_tick(&mut oms, t + 115);
+        assert!(
+            pending
+                .iter()
+                .any(|c| matches!(c, OmsCommand::CancelOrder { coi: 20, .. }))
+        );
+        assert!(
+            !pending
+                .iter()
+                .any(|c| matches!(c, OmsCommand::PlaceReduceOnlyIoc { .. }))
+        );
+        oms.on_order_resting(20, Some(30));
+        let cmds = reduction_tick(&mut oms, t + 120);
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, OmsCommand::CancelOrder { coi: 20, .. }))
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, OmsCommand::PlaceReduceOnlyIoc { .. })),
+            "{cmds:?}"
+        );
+        oms.record_cancel_pending(20, t + 120);
+        assert!(
+            oms.on_fill(901, Some(20), exit, 690.10, 0.01, 0.0, t + 150)
+                .applied
+        );
+        assert!(
+            !reduction_tick(&mut oms, t + 180)
+                .iter()
+                .any(|c| matches!(c, OmsCommand::PlaceReduceOnlyIoc { .. }))
+        );
+        oms.revert_cancel_pending_to_active(20, Some(30), t + 500);
+        assert!(
+            !reduction_tick(&mut oms, t + 210)
+                .iter()
+                .any(|c| matches!(c, OmsCommand::PlaceReduceOnlyIoc { .. }))
+        );
+        oms.on_order_terminal(20, "canceled", t + 220);
+        assert!(reduction_tick(&mut oms, t + 230).iter().any(|c| matches!(c, OmsCommand::PlaceReduceOnlyIoc {side, qty, ..} if *side == exit && (*qty - 0.03).abs() < 1e-9)));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inflight_ioc_blocks_passive_reduction_until_terminal() {
+    let dir = temp_dir("ioc_to_maker");
+    let cfg = sample_config(&dir);
+    let t = 1_800_000_000_000;
+    let mut oms = LighterQueueOms::new(cfg.arm, 100.0, 1_500, None).expect("init");
+    reduction_tick(&mut oms, t);
+    oms.on_fill(900, None, QuoteSide::Bid, 690.10, 0.04, 0.0, t + 10);
+    oms.record_inflight_ioc(30, QuoteSide::Ask, 0.04, true, t + 20);
+    let cmds = reduction_tick(&mut oms, t + 30);
+    assert!(
+        !cmds.iter().any(|c| matches!(
+            c,
+            OmsCommand::PlaceAlo {
+                side: QuoteSide::Ask,
+                ..
+            }
+        )),
+        "{cmds:?}"
+    );
+    oms.on_order_terminal(30, "expired", t + 40);
+    assert!(reduction_tick(&mut oms, t + 50).iter().any(|c| matches!(
+        c,
+        OmsCommand::PlaceAlo {
+            side: QuoteSide::Ask,
+            reduce_only: true,
+            ..
+        }
+    )));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn flatten_once_allows_both_exit_directions_and_retries_definite_rejects() {
+    let dir = temp_dir("flatten_once_controls");
+    let cfg = sample_config(&dir);
+    let clock = ManualClock::new(1_800_000_000_000);
+    for (position, rejected, attempts) in [(0.04, false, 1), (-0.04, false, 1), (0.04, true, 3)] {
+        let api = MockVenueApi::new(50.0, (690.00, 690.20));
+        api.state.lock().position = position;
+        api.state.lock().fail_flatten = rejected;
+        let result = super::super::live::flatten_once_with_api(&cfg, &api, &clock, false).await;
+        assert_eq!(api.state.lock().iocs, attempts);
+        assert_eq!(result.is_err(), rejected);
+        if !rejected {
+            assert_eq!(api.state.lock().position, 0.0);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn flatten_once_requires_drained_orders_before_ioc() {
+    let dir = temp_dir("flatten_once_drain");
+    let cfg = sample_config(&dir);
+    let clock = ManualClock::new(1_800_000_000_000);
+    let api = MockVenueApi::new(50.0, (690.00, 690.20));
+    api.state.lock().position = 0.04;
+    api.state.lock().order_counts = (0..10).map(|_| Ok(1)).collect();
+    let result = super::super::live::flatten_once_with_api(&cfg, &api, &clock, false).await;
+    assert_eq!(api.state.lock().iocs, 0);
+    assert!(result.is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn flatten_once_rechecks_orders_after_early_empty_read() {
+    let dir = temp_dir("flatten_once_drain_change");
+    let cfg = sample_config(&dir);
+    let clock = ManualClock::new(1_800_000_000_000);
+    let api = MockVenueApi::new(50.0, (690.00, 690.20));
+    api.state.lock().position = 0.04;
+    api.state.lock().order_counts = VecDeque::from([Ok(0), Ok(1)]);
+    let result = super::super::live::flatten_once_with_api(&cfg, &api, &clock, false).await;
+    assert!(result.is_err());
+    assert_eq!(api.state.lock().iocs, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn flatten_once_does_not_repeat_uncertain_ioc() {
+    let dir = temp_dir("flatten_once_pending");
+    let cfg = sample_config(&dir);
+    let clock = ManualClock::new(1_800_000_000_000);
+    let api = MockVenueApi::new(50.0, (690.00, 690.20));
+    api.state.lock().position = -0.04;
+    api.state.lock().uncertain_flatten_ioc = true;
+    let result = super::super::live::flatten_once_with_api(&cfg, &api, &clock, false).await;
+    assert_eq!(api.state.lock().iocs, 1);
+    assert!(result.is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn invalid_or_empty_target_book_pulls_quotes_and_shields_place_pending() {
     let dir = temp_dir("p0_2_p0_4");

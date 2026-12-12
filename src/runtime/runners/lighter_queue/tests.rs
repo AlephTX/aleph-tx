@@ -184,6 +184,15 @@ struct MockState {
     fail_next_cancel: bool,
     fail_flatten: bool,
     uncertain_flatten_ioc: bool,
+    order_counts: VecDeque<Result<usize>>,
+    positions: VecDeque<Result<f64>>,
+    order_reads: usize,
+    position_reads: usize,
+    missing_cancel_receipt: Option<(i64, ManualClock)>,
+    ws_cold: bool,
+    missing_account_time: bool,
+    drain_after_reads: Option<((usize, usize), PrivateDrainSnapshot)>,
+    cancel_all_calls: usize,
     last_ref_band_mid: Option<f64>,
     orders: HashMap<i64, MockOrder>,
     terminals: HashMap<i64, (String, Option<f64>, Option<f64>)>,
@@ -214,6 +223,15 @@ impl MockVenueApi {
                 fail_next_cancel: false,
                 fail_flatten: false,
                 uncertain_flatten_ioc: false,
+                order_counts: VecDeque::new(),
+                positions: VecDeque::new(),
+                order_reads: 0,
+                position_reads: 0,
+                missing_cancel_receipt: None,
+                ws_cold: false,
+                missing_account_time: false,
+                drain_after_reads: None,
+                cancel_all_calls: 0,
                 last_ref_band_mid: None,
                 orders: HashMap::new(),
                 terminals: HashMap::new(),
@@ -311,6 +329,10 @@ impl QueueVenueApi for MockVenueApi {
     }
     async fn drain_private(&self, _now_ms: u64) -> PrivateDrainSnapshot {
         let mut st = self.state.lock();
+        let reads = (st.order_reads, st.position_reads);
+        if let Some((_, snap)) = st.drain_after_reads.take_if(|(at, _)| *at == reads) {
+            return snap;
+        }
         let new_fills = std::mem::take(&mut st.pending_fills);
         let active_orders = st
             .orders
@@ -324,15 +346,21 @@ impl QueueVenueApi for MockVenueApi {
         PrivateDrainSnapshot {
             entry_blocked: st.entry_blocked,
             stream_lost_events: 0,
-            ws_ready: true,
+            ws_ready: !st.ws_cold,
             new_fills,
             active_orders,
-            position: Some(st.position),
+            position: (!st.ws_cold).then_some(st.position),
             position_tx_time: None,
         }
     }
     async fn lookup_order_status(&self, coi: i64, _now_ms: u64) -> Result<OrderLookupStatus> {
-        let st = self.state.lock();
+        let mut st = self.state.lock();
+        if let Some((_, clock)) = st.missing_cancel_receipt.take_if(|(id, _)| *id == coi) {
+            // Simulate a lost receipt and a slow lookup. Only the next lookup
+            // is old enough to resolve NotFoundOnVenue as a local cancel.
+            assert!(st.terminals.remove(&coi).is_some());
+            clock.advance(4_000);
+        }
         if st.orders.contains_key(&coi) {
             return Ok(OrderLookupStatus::Live);
         }
@@ -345,21 +373,37 @@ impl QueueVenueApi for MockVenueApi {
         }
         Ok(OrderLookupStatus::NotFoundOnVenue)
     }
+    async fn final_active_orders_count(&self, now_ms: u64) -> Result<usize> {
+        self.active_orders_count(now_ms).await
+    }
     async fn active_orders_count(&self, _now_ms: u64) -> Result<usize> {
-        Ok(self.state.lock().orders.len())
+        let mut st = self.state.lock();
+        st.order_reads += 1;
+        st.order_counts
+            .pop_front()
+            .unwrap_or_else(|| Ok(st.orders.len()))
+    }
+    fn confirms_flat_position(&self, last: &PrivateDrainSnapshot, dust: f64) -> bool {
+        // A cold private stream has no position of its own. Model the adapter's REST cache.
+        last.position
+            .unwrap_or_else(|| self.state.lock().position)
+            .abs()
+            <= dust
     }
     async fn position_and_equity(
         &self,
         authoritative_rest: bool,
-        _now_ms: u64,
+        now_ms: u64,
     ) -> Result<VenueAccountSnap> {
-        let st = self.state.lock();
+        let mut st = self.state.lock();
+        st.position_reads += 1;
+        let position_qty = st.positions.pop_front().unwrap_or(Ok(st.position))?;
         Ok(VenueAccountSnap {
             account_type: st.account_type,
-            position_qty: st.position,
+            position_qty,
             equity_usd: authoritative_rest.then_some(st.equity_usd),
             available_balance_usd: authoritative_rest.then_some(st.available_balance_usd),
-            transaction_time: None,
+            transaction_time: (!st.missing_account_time).then_some(now_ms),
         })
     }
     async fn latest_bbo_rest(&self, _now_ms: u64) -> Result<(f64, f64)> {
@@ -480,6 +524,7 @@ impl QueueVenueApi for MockVenueApi {
     }
     async fn cancel_all(&self, _now_ms: u64) -> Result<()> {
         let mut st = self.state.lock();
+        st.cancel_all_calls += 1;
         let keys: Vec<i64> = st.orders.keys().copied().collect();
         for k in keys {
             st.orders.remove(&k);
@@ -677,3 +722,6 @@ mod oms_regressions;
 
 #[path = "tests_live.rs"]
 mod live_tests;
+
+#[path = "tests_recovery.rs"]
+mod recovery_tests;

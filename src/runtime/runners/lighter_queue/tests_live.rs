@@ -1,5 +1,124 @@
 use super::*;
 
+// None injects a failed final read. Startup and the first shutdown reads return zero.
+async fn check_shutdown_evidence(
+    orders: Option<usize>,
+    position: Option<f64>,
+    missing_order: bool,
+    expect_clean: bool,
+) {
+    use anyhow::Context;
+
+    let dir = temp_dir("shutdown_evidence");
+    let mut cfg = sample_config(&dir);
+    cfg.dry_run = false;
+    cfg.live_enabled = true;
+    let clock = ManualClock::new(1_800_000_000_000);
+    let api = MockVenueApi::new(50.0, (690.00, 690.20));
+    {
+        let mut st = api.state.lock();
+        st.order_counts = VecDeque::from([Ok(0), Ok(0), orders.context("order read failed")]);
+        st.positions = VecDeque::from([Ok(0.0), Ok(0.0), position.context("position read failed")]);
+        if missing_order {
+            let first = api.next_coi.load(Ordering::SeqCst);
+            st.missing_cancel_receipt = Some((first, clock.clone()));
+        }
+    }
+    let mut ticks = ScriptedTicks {
+        clock: clock.clone(),
+        steps: VecDeque::from([(1_100, 690.00, 690.20, None)]),
+    };
+    let mut journal =
+        ExecutionJournal::open_and_check_restart(&cfg.journal_path).expect("open journal");
+    let result = run_canary_live_with_api(
+        &cfg,
+        &api,
+        &mut ticks,
+        &mut journal,
+        ShutdownLatch::new(),
+        Some(1),
+        &clock,
+        false,
+    )
+    .await;
+    let log = std::fs::read_to_string(&cfg.journal_path).expect("read journal");
+    let telemetry = std::fs::read_to_string(cfg.telemetry_path.expect("telemetry configured"))
+        .expect("read telemetry");
+    let summary: serde_json::Value =
+        serde_json::from_str(telemetry.lines().last().expect("session summary"))
+            .expect("parse session summary");
+    let restart = ExecutionJournal::check_clean_restart(&cfg.journal_path).is_ok();
+    let pending = journal.unresolved_count();
+    let st = api.state.lock();
+    assert!(st.places > 0);
+    assert!(st.missing_cancel_receipt.is_none());
+    assert_eq!((st.order_reads, st.position_reads), (3, 3));
+    assert_eq!(summary["event"], "session_summary");
+
+    let status = &summary["data"]["status"];
+    let clean = log.matches("\"event\":\"clean_shutdown\"").count();
+    let unverified = log.matches("\"event\":\"shutdown_unverified\"").count();
+    let local = log
+        .matches("\"event\":\"intent_cancelled_locally\"")
+        .count();
+    assert_eq!(
+        result.is_ok(),
+        expect_clean,
+        "{status} restart={restart} clean={clean} unverified={unverified} local={local} pending={pending}"
+    );
+    assert_eq!(restart, expect_clean);
+    assert_eq!(clean, usize::from(expect_clean));
+    assert_eq!(unverified, usize::from(!expect_clean));
+    assert_eq!(
+        status,
+        if expect_clean {
+            "clean_shutdown"
+        } else {
+            "shutdown_unverified"
+        }
+    );
+    // Order evidence can resolve the missing order independently of the position read.
+    let allow_local = missing_order && orders == Some(0);
+    assert_eq!(local, usize::from(allow_local));
+    assert_eq!(pending, usize::from(missing_order && !allow_local));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn shutdown_rejects_failed_final_order_count() {
+    check_shutdown_evidence(None, Some(0.0), false, false).await;
+}
+
+#[tokio::test]
+async fn shutdown_rejects_failed_final_position() {
+    check_shutdown_evidence(Some(0), None, false, false).await;
+}
+
+#[tokio::test]
+async fn shutdown_rejects_both_final_reads_failing() {
+    check_shutdown_evidence(None, None, false, false).await;
+}
+
+#[tokio::test]
+async fn shutdown_missing_order_requires_final_drain_evidence() {
+    check_shutdown_evidence(Some(0), Some(0.0), true, true).await;
+    check_shutdown_evidence(Some(1), Some(0.0), true, false).await;
+    check_shutdown_evidence(None, Some(0.0), true, false).await;
+}
+
+#[tokio::test]
+async fn shutdown_verified_drain_can_resolve_order_even_if_position_read_fails() {
+    check_shutdown_evidence(Some(0), None, true, false).await;
+}
+
+#[tokio::test]
+async fn shutdown_checks_final_values_after_earlier_zeroes() {
+    check_shutdown_evidence(Some(0), Some(0.0), false, true).await;
+    check_shutdown_evidence(Some(1), Some(0.0), false, false).await;
+    check_shutdown_evidence(Some(0), Some(0.01), false, false).await;
+    check_shutdown_evidence(Some(0), Some(f64::NAN), false, false).await;
+}
+
 #[tokio::test]
 async fn mock_live_loop_places_fills_flattens_and_writes_clean_shutdown() {
     let dir = temp_dir("mock_live");
@@ -276,6 +395,7 @@ async fn non_standard_account_type_refuses_live_startup_and_failed_cancel_retrie
     .await
     .expect_err("non-Standard account_type must refuse startup");
     assert!(format!("{err:#}").contains("account_type 0 required"));
+    assert_eq!(bad_api.state.lock().cancel_all_calls, 0);
 
     // 2. Transient CancelOutcome::Failed reverts CancelPending -> Resting so next tick retries!
     let api = std::sync::Arc::new(MockVenueApi::new(50.0, (690.00, 690.20)));
@@ -446,6 +566,11 @@ async fn multi_fill_maker_journals_cumulative_qty_and_uncertain_shutdown_ioc_fai
         "expected unresolved_journal > 0, got: {msg}"
     );
     assert!(ExecutionJournal::check_clean_restart(&cfg2.journal_path).is_err());
+    assert_eq!(
+        api2.state.lock().iocs,
+        1,
+        "uncertain IOC must retain its reservation"
+    );
 
     // 3. Startup worst-case IM check refuses launch when available_balance drops too low!
     let dir3 = temp_dir("low_im_startup");

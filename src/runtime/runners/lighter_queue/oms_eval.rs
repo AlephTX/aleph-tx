@@ -417,6 +417,23 @@ impl LighterQueueOms {
                     if self.inflight_ioc.is_some() || now_ms < self.next_ioc_allowed_ms {
                         continue;
                     }
+                    // Sending a cancel does not release the maker's reservation. The
+                    // engine only sees resting quotes, so also pull a pending maker.
+                    let slot = self.slot_ref(side);
+                    if !slot.is_empty() {
+                        if matches!(slot, SideSlot::PlacePending { .. })
+                            && let Some((coi, order_index, _)) =
+                                slot.active_order_for_cancel(now_ms)
+                        {
+                            cancels.push(OmsCommand::CancelOrder {
+                                coi,
+                                order_index,
+                                side,
+                                reason,
+                            });
+                        }
+                        continue;
+                    }
                     let max_reduce = match side {
                         QuoteSide::Bid if self.pos_qty < -self.arm.dust_tolerance() => {
                             self.pos_qty.abs()
@@ -442,7 +459,12 @@ impl LighterQueueOms {
                     reduce_only,
                     ..
                 } => {
-                    if !self.slot_ref(side).is_empty() {
+                    if !self.slot_ref(side).is_empty()
+                        || self
+                            .inflight_ioc
+                            .as_ref()
+                            .is_some_and(|ioc| ioc.side == side)
+                    {
                         continue;
                     }
                     let is_opening = !reduce_only;

@@ -9,7 +9,8 @@ pub struct LiveLighterQueueApi {
     account_index: i64,
     market_id: i64,
     symbol: String,
-    last_verified_position: parking_lot::Mutex<Option<f64>>,
+    last_verified_position: parking_lot::Mutex<PositionCache>,
+    max_position_age: Duration,
     clock: SystemClock,
 }
 
@@ -60,7 +61,8 @@ impl LiveLighterQueueApi {
             account_index,
             market_id,
             symbol: cfg.arm.symbol.clone(),
-            last_verified_position: parking_lot::Mutex::new(None),
+            last_verified_position: parking_lot::Mutex::default(),
+            max_position_age: Duration::from_millis(cfg.rest_reconcile_interval_ms),
             clock: SystemClock,
         })
     }
@@ -69,10 +71,12 @@ impl LiveLighterQueueApi {
         self.trading.set_max_worst_case_position(max_base);
     }
 
-    fn record_verified_position(&self, pos: f64) {
-        if pos.is_finite() {
-            *self.last_verified_position.lock() = Some(pos);
-        }
+    fn current_position(&self) -> Option<f64> {
+        self.last_verified_position
+            .lock()
+            .fresh(Instant::now(), self.max_position_age)
+            .filter(|ev| ev.account_index == self.account_index && ev.market_id == self.market_id)
+            .and_then(|ev| ev.position.to_f64())
     }
 
     /// Resolve a fresh venue-verified position proof for `reduce_only` orders. Uses cached
@@ -80,34 +84,78 @@ impl LiveLighterQueueApi {
     /// support `qty`; otherwise refreshes once via authoritative REST.
     async fn verified_position_for_reduce_only(
         &self,
-        side: QuoteSide,
+        side: LighterSide,
         qty: f64,
         now_ms: u64,
     ) -> Option<f64> {
         let min_mag = (qty - 1e-6).max(1e-9);
-        let cached = *self.last_verified_position.lock();
-        let agrees = cached.is_some_and(|p| match side {
-            QuoteSide::Ask => p >= min_mag,
-            QuoteSide::Bid => p <= -min_mag,
-        });
-        if agrees {
-            return cached;
+        if let Some(ws) = &self.ws {
+            let mut ws = ws.lock().await;
+            ws.drain_events_buffered(now_ms);
+            self.last_verified_position.lock().observe_ws(
+                &ws,
+                false,
+                Instant::now(),
+                self.max_position_age,
+            );
         }
-        if !self.waf_breaker.is_tripped()
-            && let Ok(snap) = fetch_account_preflight(
-                &self.http,
-                self.base_url,
-                self.account_index,
-                self.market_id,
-                Some(&self.waf_breaker),
-                now_ms,
-            )
+        let cached = self.current_position();
+        let agrees = |p: &f64| match side {
+            LighterSide::Sell => *p >= min_mag,
+            LighterSide::Buy => *p <= -min_mag,
+        };
+        if let Some(pos) = cached.filter(agrees) {
+            return Some(pos);
+        }
+        self.position_and_equity(true, now_ms)
             .await
-        {
-            self.record_verified_position(snap.position_qty);
-            return Some(snap.position_qty);
+            .ok()
+            .map(|snap| snap.position_qty)
+            .filter(agrees)
+    }
+
+    async fn submit_order(
+        &self,
+        params: OrderParams,
+        now_ms: u64,
+        on_signed: &mut (dyn FnMut(i64) -> Result<()> + Send),
+    ) -> PlaceOutcome {
+        let reduce_only = params.reduce_only;
+        let verified_pos = if reduce_only {
+            self.verified_position_for_reduce_only(params.side, params.size, now_ms)
+                .await
+        } else {
+            None
+        };
+        let mut ws = match &self.ws {
+            Some(ws) => Some(ws.lock().await),
+            None => None,
+        };
+        let res = self
+            .trading
+            .place_order_ws_preferred_with_pos(
+                params,
+                ws.as_deref_mut(),
+                now_ms,
+                verified_pos,
+                |id| {
+                    // A slow nonce refresh or signer consumes the same freshness budget.
+                    if reduce_only {
+                        ensure!(
+                            verified_pos.is_some() && self.current_position() == verified_pos,
+                            "Lighter reduce-only position expired or changed before submission"
+                        );
+                    }
+                    on_signed(id.client_order_index)
+                },
+            )
+            .await;
+        match res {
+            Ok(order) => PlaceOutcome::Accepted {
+                coi: order.client_order_index,
+            },
+            Err(err) => classify_place_err(err),
         }
-        cached
     }
 }
 
@@ -296,22 +344,19 @@ impl QueueVenueApi for LiveLighterQueueApi {
                 }
             })
             .collect();
-        let (position, position_tx_time) = match ws.position_evidence() {
-            Some(PositionEvidence {
-                position,
-                transaction_time,
-                ..
-            }) => {
-                let p = position.to_f64();
-                if let Some(pf) = p {
-                    self.record_verified_position(pf);
-                }
-                (p, transaction_time)
-            }
-            None => (None, None),
-        };
+        let gap = summary.stream_lost_events > 0
+            || summary
+                .new_fills
+                .iter()
+                .any(|fill| fill.transaction_time.is_none());
+        let mut cache = self.last_verified_position.lock();
+        let proof = cache.observe_ws(&ws, gap, Instant::now(), self.max_position_age);
+        let position = proof.and_then(|ev| ev.position.to_f64());
+        let position_tx_time = proof.and_then(|ev| ev.transaction_time);
         PrivateDrainSnapshot {
-            entry_blocked: summary.entry_blocked || self.waf_breaker.is_tripped(),
+            entry_blocked: summary.entry_blocked
+                || cache.time_conflict
+                || self.waf_breaker.is_tripped(),
             stream_lost_events: summary.stream_lost_events,
             ws_ready: ws.is_ws_ready(),
             new_fills,
@@ -322,7 +367,6 @@ impl QueueVenueApi for LiveLighterQueueApi {
     }
 
     async fn lookup_order_status(&self, coi: i64, now_ms: u64) -> Result<OrderLookupStatus> {
-        let mut ws_active_has_coi = false;
         if let Some(ref ws_arc) = self.ws {
             let mut ws = ws_arc.lock().await;
             ws.drain_events_buffered(now_ms);
@@ -334,14 +378,13 @@ impl QueueVenueApi for LiveLighterQueueApi {
                     avg_price,
                 });
             }
-            if ws.is_ws_ready() {
-                ws_active_has_coi = ws
+            if ws.is_ws_ready()
+                && ws
                     .active_orders_detail()
                     .iter()
-                    .any(|o| o.market_index == self.market_id && o.client_order_index == coi);
-                if ws_active_has_coi {
-                    return Ok(OrderLookupStatus::Live);
-                }
+                    .any(|o| o.market_index == self.market_id && o.client_order_index == coi)
+            {
+                return Ok(OrderLookupStatus::Live);
             }
         }
         if self.waf_breaker.is_tripped() {
@@ -365,24 +408,19 @@ impl QueueVenueApi for LiveLighterQueueApi {
                 })
             }
             OrderState::Live(_) => Ok(OrderLookupStatus::Live),
-            OrderState::Missing => {
-                if ws_active_has_coi {
-                    return Ok(OrderLookupStatus::Live);
-                }
-                match self.trading.get_active_orders().await {
-                    Ok(active) => {
-                        if active.iter().any(|o| o.client_order_index == coi) {
-                            Ok(OrderLookupStatus::Live)
-                        } else {
-                            Ok(OrderLookupStatus::NotFoundOnVenue)
-                        }
-                    }
-                    Err(err) => {
-                        self.waf_breaker.observe_error(&err, now_ms);
-                        Err(err)
+            OrderState::Missing => match self.trading.get_active_orders().await {
+                Ok(active) => {
+                    if active.iter().any(|o| o.client_order_index == coi) {
+                        Ok(OrderLookupStatus::Live)
+                    } else {
+                        Ok(OrderLookupStatus::NotFoundOnVenue)
                     }
                 }
-            }
+                Err(err) => {
+                    self.waf_breaker.observe_error(&err, now_ms);
+                    Err(err)
+                }
+            },
         }
     }
 
@@ -398,6 +436,11 @@ impl QueueVenueApi for LiveLighterQueueApi {
                     .count());
             }
         }
+        self.final_active_orders_count(now_ms).await
+    }
+
+    async fn final_active_orders_count(&self, now_ms: u64) -> Result<usize> {
+        // The WS snapshot has no barrier tying it to our last submission.
         self.waf_breaker.ensure_rest_allowed()?;
         match self.trading.get_active_orders().await {
             Ok(orders) => Ok(orders.len()),
@@ -408,6 +451,21 @@ impl QueueVenueApi for LiveLighterQueueApi {
         }
     }
 
+    fn confirms_flat_position(&self, last: &PrivateDrainSnapshot, dust: f64) -> bool {
+        // Not ready can also mean a nonce is under reconciliation or the stream
+        // failed. Neither represents a cold start awaiting the first snapshot.
+        if !last.ws_ready
+            && let Some(ws) = &self.ws
+            && !ws
+                .try_lock()
+                .is_ok_and(|ws| !ws.any_lane_reconciling() && ws.last_fallback_hint().is_none())
+        {
+            return false;
+        }
+        // A conflicting WS frame returns no quantity and invalidates the cache.
+        self.current_position().is_some_and(|p| p.abs() <= dust)
+    }
+
     async fn position_and_equity(
         &self,
         authoritative_rest: bool,
@@ -416,36 +474,43 @@ impl QueueVenueApi for LiveLighterQueueApi {
         if !authoritative_rest && let Some(ref ws_arc) = self.ws {
             let mut ws = ws_arc.lock().await;
             ws.drain_events_buffered(now_ms);
-            if ws.is_ws_ready()
-                && let Some(ev) = ws.position_evidence()
-                && let Some(pos_f) = ev.position.to_f64()
+            if let Some(ev) = self.last_verified_position.lock().observe_ws(
+                &ws,
+                false,
+                Instant::now(),
+                self.max_position_age,
+            ) && let Some(pos_f) = ev.position.to_f64()
             {
-                self.record_verified_position(pos_f);
                 return Ok(VenueAccountSnap {
                     account_type: None,
                     position_qty: pos_f,
                     equity_usd: None,
                     available_balance_usd: None,
-                    transaction_time: ev.transaction_time,
+                    transaction_time: ev.transaction_time.and_then(transaction_time_ms),
                 });
             }
         }
-        let snap = fetch_account_preflight(
+        let (snap, position) = fetch_account_with_evidence(
             &self.http,
             self.base_url,
             self.account_index,
             self.market_id,
+            Some(&self.symbol),
             Some(&self.waf_breaker),
             now_ms,
         )
         .await?;
-        self.record_verified_position(snap.position_qty);
+        let ev = self
+            .last_verified_position
+            .lock()
+            .record(position, false, Instant::now(), self.max_position_age)
+            .context("Lighter REST position is stale or conflicts with newer venue evidence")?;
         Ok(VenueAccountSnap {
             account_type: snap.account_type,
             position_qty: snap.position_qty,
             equity_usd: authoritative_rest.then_some(snap.equity_usd),
             available_balance_usd: authoritative_rest.then_some(snap.available_balance_usd),
-            transaction_time: snap.transaction_time,
+            transaction_time: ev.transaction_time.and_then(transaction_time_ms),
         })
     }
 
@@ -506,7 +571,6 @@ impl QueueVenueApi for LiveLighterQueueApi {
         now_ms: u64,
         on_signed: &mut (dyn FnMut(i64) -> Result<()> + Send),
     ) -> PlaceOutcome {
-        let _ = &self.symbol;
         let params = OrderParams {
             side: to_lighter_side(side),
             order_type: OrderType::PostOnly,
@@ -514,36 +578,7 @@ impl QueueVenueApi for LiveLighterQueueApi {
             price,
             reduce_only,
         };
-        let verified_pos = if reduce_only {
-            self.verified_position_for_reduce_only(side, qty, now_ms)
-                .await
-        } else {
-            None
-        };
-        let res = if let Some(ref ws_arc) = self.ws {
-            let mut ws = ws_arc.lock().await;
-            self.trading
-                .place_order_ws_preferred_with_pos(
-                    params,
-                    Some(&mut ws),
-                    now_ms,
-                    verified_pos,
-                    |id| on_signed(id.client_order_index),
-                )
-                .await
-        } else {
-            self.trading
-                .place_order_ws_preferred_with_pos(params, None, now_ms, verified_pos, |id| {
-                    on_signed(id.client_order_index)
-                })
-                .await
-        };
-        match res {
-            Ok(order) => PlaceOutcome::Accepted {
-                coi: order.client_order_index,
-            },
-            Err(err) => classify_place_err(err),
-        }
+        self.submit_order(params, now_ms, on_signed).await
     }
 
     async fn place_reduce_only_ioc(
@@ -561,33 +596,7 @@ impl QueueVenueApi for LiveLighterQueueApi {
             price: limit_price,
             reduce_only: true,
         };
-        let verified_pos = self
-            .verified_position_for_reduce_only(side, qty, now_ms)
-            .await;
-        let res = if let Some(ref ws_arc) = self.ws {
-            let mut ws = ws_arc.lock().await;
-            self.trading
-                .place_order_ws_preferred_with_pos(
-                    params,
-                    Some(&mut ws),
-                    now_ms,
-                    verified_pos,
-                    |id| on_signed(id.client_order_index),
-                )
-                .await
-        } else {
-            self.trading
-                .place_order_ws_preferred_with_pos(params, None, now_ms, verified_pos, |id| {
-                    on_signed(id.client_order_index)
-                })
-                .await
-        };
-        match res {
-            Ok(order) => PlaceOutcome::Accepted {
-                coi: order.client_order_index,
-            },
-            Err(err) => classify_place_err(err),
-        }
+        self.submit_order(params, now_ms, on_signed).await
     }
 
     async fn cancel_order(&self, coi: i64, order_index: Option<i64>, now_ms: u64) -> CancelOutcome {
@@ -755,3 +764,7 @@ impl QueueVenueApi for LiveLighterQueueApi {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests_venue.rs"]
+mod tests;

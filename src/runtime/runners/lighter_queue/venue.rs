@@ -24,7 +24,7 @@ use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 /// Full Lighter `orderBookDetails` record including margin and minimum order constraints.
@@ -166,6 +166,14 @@ pub trait QueueVenueApi: Send + Sync {
     async fn drain_private(&self, now_ms: u64) -> PrivateDrainSnapshot;
     async fn lookup_order_status(&self, coi: i64, now_ms: u64) -> Result<OrderLookupStatus>;
     async fn active_orders_count(&self, now_ms: u64) -> Result<usize>;
+    /// Fresh, market-scoped count after the last cancel/flatten. A cached zero is insufficient.
+    async fn final_active_orders_count(&self, _now_ms: u64) -> Result<usize> {
+        bail!("authoritative final order count unavailable")
+    }
+    /// The final private drain can invalidate a successful REST read.
+    fn confirms_flat_position(&self, last: &PrivateDrainSnapshot, dust: f64) -> bool {
+        last.position.is_some_and(|p| p.abs() <= dust)
+    }
     async fn position_and_equity(
         &self,
         authoritative_rest: bool,
@@ -232,7 +240,30 @@ pub async fn fetch_account_preflight(
     waf_breaker: Option<&RestWafCircuitBreaker>,
     now_ms: u64,
 ) -> Result<AccountPreflightSnap> {
+    let (snap, _) = fetch_account_with_evidence(
+        http,
+        base_url,
+        account_index,
+        market_id,
+        None,
+        waf_breaker,
+        now_ms,
+    )
+    .await?;
+    Ok(snap)
+}
+
+pub(super) async fn fetch_account_with_evidence(
+    http: &reqwest::Client,
+    base_url: &str,
+    account_index: i64,
+    market_id: i64,
+    symbol: Option<&str>,
+    waf_breaker: Option<&RestWafCircuitBreaker>,
+    now_ms: u64,
+) -> Result<(AccountPreflightSnap, PositionEvidence)> {
     let url = format!("{base_url}/api/v1/account?by=index&value={account_index}");
+    let requested_at = Instant::now();
     let resp: AccountSummaries = get_json_waf_aware(http, &url, &[], waf_breaker, now_ms).await?;
     let acct = resp
         .account(account_index)
@@ -253,25 +284,185 @@ pub async fn fetch_account_preflight(
         .context("invalid Lighter available_balance")?
         .unwrap_or(collateral_usd);
     let equity_usd = acct.reported_equity()?.unwrap_or(collateral_usd);
-    let mut position_qty = 0.0_f64;
-    for p in &acct.positions {
-        if p.market_id == market_id {
-            let mag: f64 = p
-                .position
-                .parse()
-                .context("invalid Lighter position magnitude")?;
-            let sign = if p.sign < 0 { -1.0 } else { 1.0 };
-            position_qty = sign * mag;
-        }
+    let market_symbol = acct
+        .positions
+        .iter()
+        .find(|p| p.market_id == market_id)
+        .map_or(symbol.unwrap_or_default(), |p| p.symbol.as_str());
+    ensure!(
+        symbol.is_none_or(|expected| super::preflight::canonical_symbol_matches(
+            expected,
+            market_symbol
+        )),
+        "Lighter account market symbol mismatch"
+    );
+    let position = acct.market_position(market_id, market_symbol)?;
+    let transaction_time = (acct.transaction_time > 0).then_some(acct.transaction_time);
+    Ok((
+        AccountPreflightSnap {
+            account_type: acct.account_type,
+            collateral_usd,
+            available_balance_usd,
+            equity_usd,
+            position_qty: position
+                .to_f64()
+                .context("Lighter position does not fit f64")?,
+            transaction_time,
+        },
+        PositionEvidence {
+            account_index,
+            market_id,
+            position,
+            transaction_time,
+            requested_at,
+            received_at: Instant::now(),
+        },
+    ))
+}
+
+// The two supported epoch precisions are also used by LighterWsSession.
+// Compare watermarks at their native precision. Only clock-skew checks use ms.
+fn transaction_time_divisor(raw: u64) -> Option<u64> {
+    match raw {
+        1_000_000_000_000..10_000_000_000_000 => Some(1),
+        1_000_000_000_000_000..10_000_000_000_000_000 => Some(1_000),
+        _ => None,
     }
-    Ok(AccountPreflightSnap {
-        account_type: acct.account_type,
-        collateral_usd,
-        available_balance_usd,
-        equity_usd,
-        position_qty,
-        transaction_time: None,
-    })
+}
+
+pub(super) fn transaction_time_ms(raw: u64) -> Option<u64> {
+    Some(raw / transaction_time_divisor(raw)?)
+}
+
+#[derive(Default)]
+struct PositionCache {
+    current: Option<PositionEvidence>,
+    from_ws: bool,
+    // Keep the venue watermark even when a local proof expires or a stream is lost.
+    watermark: u64,
+    // A fresh REST read cannot prove it covers an incomparable WS watermark.
+    time_conflict: bool,
+    ws_after: Option<Instant>,
+}
+
+impl PositionCache {
+    fn observe_ws(
+        &mut self,
+        ws: &LighterWsSession,
+        gap: bool,
+        now: Instant,
+        max_age: Duration,
+    ) -> Option<PositionEvidence> {
+        let frame = ws.position_evidence();
+        for time in [
+            ws.fill_transaction_time(),
+            ws.position_transaction_time(),
+            frame.and_then(|ev| ev.transaction_time),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !self.accepts_time(Some(time)) {
+                return None;
+            }
+            self.watermark = self.watermark.max(time);
+        }
+        // Even a partial snapshot can contradict REST. It cannot certify a
+        // position until the private session is ready and past the last gap.
+        if let (Some(rest), Some(ev)) = (self.current, frame)
+            && !self.from_ws
+            && rest.position != ev.position
+            && (ev.transaction_time.is_none() || ev.transaction_time == rest.transaction_time)
+        {
+            self.current = None;
+            self.ws_after = Some(now);
+            return None;
+        }
+        let gap = gap || ws.has_pending_position_gap();
+        if gap || !ws.is_ws_ready() {
+            self.ws_after = Some(now);
+            if gap || self.from_ws {
+                self.current = None;
+            }
+            return None;
+        }
+        let ev = frame?;
+        if self.ws_after.is_some_and(|limit| ev.received_at <= limit) {
+            return None;
+        }
+        self.record(ev, true, now, max_age)
+    }
+
+    fn accepts_time(&mut self, time: Option<u64>) -> bool {
+        if let Some(time) = time {
+            let unit = transaction_time_divisor(time);
+            if unit.is_none()
+                || (self.watermark != 0 && transaction_time_divisor(self.watermark) != unit)
+            {
+                self.time_conflict = true;
+                self.current = None;
+            }
+        }
+        !self.time_conflict
+    }
+
+    fn record(
+        &mut self,
+        ev: PositionEvidence,
+        from_ws: bool,
+        now: Instant,
+        max_age: Duration,
+    ) -> Option<PositionEvidence> {
+        if !self.accepts_time(ev.transaction_time) {
+            return None;
+        }
+        if let Some(old) = self.current {
+            if ev.requested_at < old.requested_at {
+                return None;
+            }
+            // A delayed private frame is neither a new position nor a reason to
+            // discard an independently verified REST read that still covers all fills.
+            if from_ws
+                && !self.from_ws
+                && ev.account_index == old.account_index
+                && ev.market_id == old.market_id
+                && matches!((ev.transaction_time, old.transaction_time), (Some(frame), Some(rest)) if frame < rest)
+                && self.fresh(now, max_age).is_some()
+            {
+                return None;
+            }
+            // Re-draining the same WS frame must never refresh its age or replace REST.
+            if from_ws && ev.transaction_time == old.transaction_time && ev.position == old.position
+            {
+                return self.fresh(now, max_age).filter(|_| self.from_ws);
+            }
+            if ev.transaction_time.is_some()
+                && ev.transaction_time == old.transaction_time
+                && ev.position != old.position
+            {
+                self.current = None;
+                self.ws_after = Some(now);
+                return None;
+            }
+        }
+        if ev.age(now) > max_age
+            || !ev.covers(self.watermark)
+            || (from_ws && ev.transaction_time.is_none())
+        {
+            self.current = None;
+            return None;
+        }
+        // REST can omit transaction_time only before we have a watermark to cover.
+        self.watermark = ev.transaction_time.unwrap_or_default();
+        self.current = Some(ev);
+        self.from_ws = from_ws;
+        Some(ev)
+    }
+
+    fn fresh(&self, now: Instant, max_age: Duration) -> Option<PositionEvidence> {
+        self.current
+            .filter(|ev| ev.covers(self.watermark) && ev.age(now) <= max_age)
+    }
 }
 
 #[path = "venue_live.rs"]
