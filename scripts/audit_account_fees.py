@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
@@ -21,6 +21,11 @@ import sys
 from typing import Any, Callable, Iterable
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+
+if __package__:
+    from .evidence_decimal import format_decimal as _format_decimal, parse_decimal as _parse_decimal
+else:
+    from evidence_decimal import format_decimal as _format_decimal, parse_decimal as _parse_decimal
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -255,32 +260,10 @@ def _live_request_json(
     return json.loads(raw.decode("utf-8"))
 
 
-def _parse_decimal(raw: Any, field_name: str) -> Decimal:
-    if raw is None or isinstance(raw, bool):
-        raise ValueError(f"missing or invalid decimal for {field_name}")
-    try:
-        val = Decimal(str(raw).strip())
-    except (InvalidOperation, ValueError) as exc:
-        raise ValueError(f"invalid decimal {raw!r} for {field_name}") from exc
-    if not val.is_finite():
-        raise ValueError(f"non-finite decimal {raw!r} for {field_name}")
-    return val
-
-
 def _parse_optional_decimal(raw: Any, field_name: str) -> Decimal | None:
     if raw is None or raw == "":
         return None
     return _parse_decimal(raw, field_name)
-
-
-def _format_decimal(val: Decimal) -> str:
-    if val == 0:
-        return "0"
-    norm = val.normalize()
-    text = format(norm, "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    return text
 
 
 def _reject_error_envelope(payload: Any, label: str) -> None:

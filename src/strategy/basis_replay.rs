@@ -225,7 +225,7 @@ impl OrphanUnwindConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SyntheticRateLimitBurst {
-    /// Simulation timestamp (`ms`) at or after which the 429 burst fires once.
+    /// Simulation timestamp of the refusal (ms). Zero uses the first observed frame.
     pub trigger_at_ms: u64,
     /// Target leg whose budget records the 429 (`Hedge` default = shared Lighter L1).
     pub leg: PairedLeg,
@@ -244,6 +244,25 @@ impl Default for SyntheticRateLimitBurst {
 }
 
 impl SyntheticRateLimitBurst {
+    fn scheduled(bursts: &[Self]) -> VecDeque<Self> {
+        let mut ordered = bursts.to_vec();
+        ordered.sort_by_key(|burst| burst.trigger_at_ms);
+        ordered.into()
+    }
+
+    fn next_due(queue: &mut VecDeque<Self>, now_ms: u64) -> Option<Self> {
+        if queue.front()?.trigger_at_ms == 0 {
+            // Once the first observation is known, anchor omitted times after any earlier refusals.
+            for burst in queue.iter_mut().take_while(|b| b.trigger_at_ms == 0) {
+                burst.trigger_at_ms = now_ms;
+            }
+            queue
+                .make_contiguous()
+                .sort_by_key(|burst| burst.trigger_at_ms);
+        }
+        queue.pop_front_if(|burst| burst.trigger_at_ms <= now_ms)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if let Some(ms) = self.retry_after_ms {
             ensure!(
@@ -1248,6 +1267,23 @@ fn admit_replay_entry_budget(
     ) && admit_replay_leg_budget(hedge_budget, now_ms, OrderIntentClass::RiskIncreasingEntry)
 }
 
+fn record_replay_rate_limit(
+    budget: Option<&SharedBudgetHandle>,
+    deadlines: &mut [u64; 2],
+    burst: SyntheticRateLimitBurst,
+) {
+    if let Some(pool) = budget {
+        pool.borrow_mut()
+            .record_rate_limit_with_retry(burst.trigger_at_ms, burst.retry_after_ms);
+    } else {
+        let until = &mut deadlines[usize::from(burst.leg == PairedLeg::Hedge)];
+        let cooldown = burst
+            .retry_after_ms
+            .unwrap_or(LighterStandardBudget::MIN_COOLDOWN_MS);
+        *until = (*until).max(burst.trigger_at_ms.saturating_add(cooldown));
+    }
+}
+
 fn record_replay_leg_dispatch(budget: Option<&SharedBudgetHandle>, now_ms: u64) {
     if let Some(b) = budget {
         b.borrow_mut().record_create(now_ms);
@@ -1539,21 +1575,12 @@ impl<'a> ReplayRunner<'a> {
         self.apply_order_delay_jitter(base)
     }
 
-    fn trigger_rate_limit(&mut self, leg: PairedLeg, now_ms: u64, retry_after_ms: Option<u64>) {
-        let budget = leg_budget_ref(leg, &self.primary_budget, &self.hedge_budget);
-        if let Some(b) = budget {
-            let _ = b
-                .borrow_mut()
-                .record_rate_limit_with_retry(now_ms, retry_after_ms);
-        } else {
-            let idx = match leg {
-                PairedLeg::Primary => 0,
-                PairedLeg::Hedge => 1,
-            };
-            let cooldown = retry_after_ms.unwrap_or(LighterStandardBudget::MIN_COOLDOWN_MS);
-            self.synthetic_rate_limit_until_ms[idx] =
-                self.synthetic_rate_limit_until_ms[idx].max(now_ms.saturating_add(cooldown));
-        }
+    fn trigger_rate_limit(&mut self, burst: SyntheticRateLimitBurst) {
+        record_replay_rate_limit(
+            leg_budget_ref(burst.leg, &self.primary_budget, &self.hedge_budget),
+            &mut self.synthetic_rate_limit_until_ms,
+            burst,
+        );
     }
 
     fn has_active_execution(&self) -> bool {
@@ -3056,7 +3083,7 @@ impl<'a> ReplayRunner<'a> {
 struct ReplaySession<'a> {
     cfg: &'a BasisReplayConfig,
     runner: ReplayRunner<'a>,
-    fired_config_bursts: Vec<bool>,
+    pending_bursts: VecDeque<SyntheticRateLimitBurst>,
     prev_ms: u64,
     first_eval_ms: Option<u64>,
     last_eval_ms: Option<u64>,
@@ -3088,11 +3115,12 @@ impl<'a> ReplaySession<'a> {
             cfg.execution_latency.decision_interval_ms.is_none(),
             "an independent decision clock requires the same-kernel evaluator"
         );
-        let burst_len = cfg.execution_latency.synthetic_rate_limit_bursts.len();
         Ok(Self {
             cfg,
             runner: ReplayRunner::new_with_budgets(cfg, None, shared_hedge_budget, sym_idx)?,
-            fired_config_bursts: vec![false; burst_len],
+            pending_bursts: SyntheticRateLimitBurst::scheduled(
+                &cfg.execution_latency.synthetic_rate_limit_bursts,
+            ),
             prev_ms: 0,
             first_eval_ms: None,
             last_eval_ms: None,
@@ -3228,18 +3256,9 @@ impl<'a> ReplaySession<'a> {
         }
         self.prev_ms = now_ms;
 
-        for (b_idx, burst) in self
-            .cfg
-            .execution_latency
-            .synthetic_rate_limit_bursts
-            .iter()
-            .enumerate()
+        while let Some(burst) = SyntheticRateLimitBurst::next_due(&mut self.pending_bursts, now_ms)
         {
-            if !self.fired_config_bursts[b_idx] && now_ms >= burst.trigger_at_ms {
-                self.fired_config_bursts[b_idx] = true;
-                self.runner
-                    .trigger_rate_limit(burst.leg, now_ms, burst.retry_after_ms);
-            }
+            self.runner.trigger_rate_limit(burst);
         }
 
         let in_warmup = now_ms < self.cfg.window.eval_start_ms;
@@ -4449,192 +4468,7 @@ fn run_portfolio_with_streams(
     configs: &[BasisReplayConfig],
     streams: &mut [BasisTapeStream],
 ) -> Result<PortfolioBasisReplayReport> {
-    let shared_hedge_budget = manifest
-        .shared_hedge_budget
-        .map(|b| ReplayLegBudget::from_config(b).map(|rb| Rc::new(RefCell::new(rb))))
-        .transpose()?;
-    let n = manifest.entries.len();
-    let mut sessions = Vec::with_capacity(n);
-    for (sym_idx, cfg) in configs.iter().enumerate() {
-        sessions.push(ReplaySession::new(
-            cfg,
-            shared_hedge_budget.clone(),
-            sym_idx,
-        )?);
-    }
-
-    let mut current_frames: Vec<Option<BasisReplayFrame>> = Vec::with_capacity(n);
-    let mut heap: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::with_capacity(n);
-    for (idx, stream) in streams.iter_mut().enumerate() {
-        let first = stream.next_frame()?;
-        if let Some(ref f) = first {
-            heap.push(Reverse((f.now_ms, idx)));
-        }
-        current_frames.push(first);
-    }
-
-    let mut fired_manifest_bursts = vec![false; manifest.synthetic_rate_limit_bursts.len()];
-    let mut sym_gross = vec![0.0_f64; n];
-    let mut sym_reserved_gross = vec![0.0_f64; n];
-    let mut sym_entry_reserved_gross = vec![0.0_f64; n];
-    let mut sym_eq_delta = vec![0.0_f64; n];
-    let mut portfolio_gross = 0.0_f64;
-    let mut portfolio_reserved_gross = 0.0_f64;
-    let mut portfolio_entry_reserved_gross = 0.0_f64;
-    let mut peak_portfolio_gross_notional_usd = 0.0_f64;
-    let mut peak_portfolio_reserved_gross_notional_usd = 0.0_f64;
-    let mut peak_portfolio_entry_reserved_gross_notional_usd = 0.0_f64;
-    let mut mtm_drift_above_cap_events = 0_u64;
-    let mut portfolio_equity_delta = 0.0_f64;
-    let mut peak_portfolio_equity_delta = 0.0_f64;
-    let mut max_portfolio_drawdown_usd = 0.0_f64;
-    let mut sym_edges_bps: Vec<f64> = vec![0.0_f64; n];
-    let mut sym_off_hours: Vec<bool> = vec![false; n];
-    let mut allocator_state = manifest
-        .track02_allocator
-        .map(|cfg| (cfg, vec![None::<(NormalizedLegBook, NormalizedLegBook)>; n]));
-    let sym_imrs: Vec<f64> = manifest
-        .entries
-        .iter()
-        .map(|e| e.base_imr_fraction.unwrap_or(0.20))
-        .collect();
-    let total_capital_usd: f64 = configs.iter().map(|c| c.initial_capital_usd).sum();
-    let allocator_blocked_entries = Cell::new(0_u64);
-
-    while let Some(Reverse((_, sym_idx))) = heap.pop() {
-        let frame = current_frames[sym_idx]
-            .take()
-            .expect("heap entry implies frame present");
-        sym_off_hours[sym_idx] =
-            same_kernel_helpers::session_is_off_hours_at(&configs[sym_idx], frame.now_ms);
-        if let Some((_, observed_books)) = &mut allocator_state {
-            for (i, sess) in sessions.iter_mut().enumerate() {
-                if i == sym_idx {
-                    continue;
-                }
-                sym_off_hours[i] =
-                    same_kernel_helpers::session_is_off_hours_at(&configs[i], frame.now_ms);
-                if let Some((vp, vh)) = sess.delayed_books_at(frame.now_ms) {
-                    sym_edges_bps[i] =
-                        same_kernel_helpers::compute_visible_pair_edge_bps(&configs[i], &vp, &vh);
-                    observed_books[i] = Some((vp, vh));
-                }
-            }
-        }
-
-        for (b_idx, burst) in manifest.synthetic_rate_limit_bursts.iter().enumerate() {
-            if !fired_manifest_bursts[b_idx] && frame.now_ms >= burst.trigger_at_ms {
-                fired_manifest_bursts[b_idx] = true;
-                if burst.leg == PairedLeg::Hedge
-                    && let Some(ref sb) = shared_hedge_budget
-                {
-                    let _ = sb
-                        .borrow_mut()
-                        .record_rate_limit_with_retry(frame.now_ms, burst.retry_after_ms);
-                } else {
-                    for sess in &mut sessions {
-                        sess.runner.trigger_rate_limit(
-                            burst.leg,
-                            frame.now_ms,
-                            burst.retry_after_ms,
-                        );
-                    }
-                }
-            }
-        }
-
-        let quota_util_pct = if manifest.quota_priority.is_some() {
-            shared_hedge_budget
-                .as_ref()
-                .map_or(0.0, |sb| sb.borrow_mut().utilization_pct(frame.now_ms))
-        } else {
-            0.0
-        };
-
-        let gate_ctx = same_kernel_portfolio::PortfolioGateContext {
-            manifest,
-            configs,
-            sym_idx,
-            frame: &frame,
-            reserved_before: portfolio_reserved_gross,
-            has_shared_budget: shared_hedge_budget.is_some(),
-            quota_util_pct,
-            sym_reserved_gross: &sym_reserved_gross,
-            sym_edges_bps: &sym_edges_bps,
-            sym_off_hours: &sym_off_hours,
-            sym_imrs: &sym_imrs,
-            total_capital_usd,
-            allocator_state: &allocator_state,
-            allocator_blocked_entries: &allocator_blocked_entries,
-        };
-        let gross_cap = manifest.portfolio_max_gross_notional_usd;
-        sessions[sym_idx].step_frame(
-            &frame,
-            Some(&|cand| same_kernel_portfolio::evaluate_portfolio_entry_gate(&gate_ctx, cand)),
-        )?;
-
-        let new_gross = sessions[sym_idx].current_gross_notional_usd();
-        portfolio_gross = (portfolio_gross - sym_gross[sym_idx] + new_gross).max(0.0);
-        sym_gross[sym_idx] = new_gross;
-        peak_portfolio_gross_notional_usd = peak_portfolio_gross_notional_usd.max(portfolio_gross);
-
-        let new_reserved = sessions[sym_idx].current_reserved_gross_notional_usd();
-        portfolio_reserved_gross =
-            (portfolio_reserved_gross - sym_reserved_gross[sym_idx] + new_reserved).max(0.0);
-        sym_reserved_gross[sym_idx] = new_reserved;
-        peak_portfolio_reserved_gross_notional_usd =
-            peak_portfolio_reserved_gross_notional_usd.max(portfolio_reserved_gross);
-
-        let new_entry_reserved = sessions[sym_idx].current_entry_reserved_gross_notional_usd();
-        portfolio_entry_reserved_gross = (portfolio_entry_reserved_gross
-            - sym_entry_reserved_gross[sym_idx]
-            + new_entry_reserved)
-            .max(0.0);
-        sym_entry_reserved_gross[sym_idx] = new_entry_reserved;
-        peak_portfolio_entry_reserved_gross_notional_usd =
-            peak_portfolio_entry_reserved_gross_notional_usd.max(portfolio_entry_reserved_gross);
-        if let Some(cap) = gross_cap
-            && (portfolio_gross > cap + 1e-9 || portfolio_reserved_gross > cap + 1e-9)
-            && portfolio_entry_reserved_gross <= cap + 0.01
-        {
-            mtm_drift_above_cap_events += 1;
-        }
-
-        let new_eq = sessions[sym_idx].current_mid_equity_delta_usd();
-        portfolio_equity_delta += new_eq - sym_eq_delta[sym_idx];
-        sym_eq_delta[sym_idx] = new_eq;
-        peak_portfolio_equity_delta = peak_portfolio_equity_delta.max(portfolio_equity_delta);
-        max_portfolio_drawdown_usd =
-            max_portfolio_drawdown_usd.max(peak_portfolio_equity_delta - portfolio_equity_delta);
-
-        if let Some((_, observed_books)) = &mut allocator_state {
-            let vis = sessions[sym_idx].delayed_books_at(frame.now_ms);
-            if let Some((ref vp, ref vh)) = vis {
-                sym_edges_bps[sym_idx] =
-                    same_kernel_helpers::compute_visible_pair_edge_bps(&configs[sym_idx], vp, vh);
-            }
-            observed_books[sym_idx] = vis;
-        }
-        if let Some(next_f) = streams[sym_idx].next_frame()? {
-            heap.push(Reverse((next_f.now_ms, sym_idx)));
-            current_frames[sym_idx] = Some(next_f);
-        }
-    }
-
-    let mut reports_and_blocked = Vec::with_capacity(n);
-    for session in sessions {
-        reports_and_blocked.push(session.finalize()?);
-    }
-    Ok(same_kernel_portfolio::finalize_portfolio_report(
-        manifest,
-        reports_and_blocked,
-        peak_portfolio_gross_notional_usd,
-        peak_portfolio_reserved_gross_notional_usd,
-        peak_portfolio_entry_reserved_gross_notional_usd,
-        mtm_drift_above_cap_events,
-        max_portfolio_drawdown_usd,
-        allocator_blocked_entries.get(),
-    ))
+    portfolio::run::<ReplaySession>(manifest, configs, streams)
 }
 
 fn resolve_manifest_path(base_dir: Option<&Path>, raw: &Path) -> PathBuf {
@@ -5213,6 +5047,8 @@ mod same_kernel_episodes;
 #[path = "basis_replay_same_kernel_orders.rs"]
 mod same_kernel_orders;
 use same_kernel_orders::effective_core_with_roundtrip_fee_gate;
+#[path = "basis_replay_portfolio.rs"]
+mod portfolio;
 #[path = "basis_replay_same_kernel_helpers.rs"]
 mod same_kernel_helpers;
 #[path = "basis_replay_same_kernel_passive.rs"]

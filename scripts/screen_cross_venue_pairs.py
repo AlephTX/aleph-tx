@@ -27,6 +27,11 @@ from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
+if __package__:
+    from .evidence_decimal import format_decimal as _format_decimal
+else:
+    from evidence_decimal import format_decimal as _format_decimal
+
 SCHEMA_VERSION = "cross_venue_pair_screener_v1"
 EXPECTED_INPUT_SCHEMA = "opt01_venue_spec_audit_v1"
 EXPECTED_ACCOUNT_FEE_EVIDENCE_SCHEMA = "aleph_account_fee_evidence_v1"
@@ -360,16 +365,6 @@ def _parse_optional_decimal(raw: Any) -> Decimal | None:
     if not val.is_finite():
         return None
     return val
-
-
-def _format_decimal(val: Decimal) -> str:
-    if val == 0:
-        return "0"
-    norm = val.normalize()
-    text = format(norm, "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    return text
 
 
 def _normalize_scaled_base(raw_base: str, *, allow_uppercase_k: bool = False) -> tuple[str, str, int]:

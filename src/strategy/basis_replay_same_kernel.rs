@@ -27,7 +27,7 @@ pub(super) struct SameKernelSession<'a> {
     pub(super) ledger: ReplayCashLedger,
     pub(super) jitter_state: Option<u64>,
     pub(super) last_cancel_or_order_ms: Option<u64>,
-    pub(super) fired_config_bursts: Vec<bool>,
+    pub(super) pending_bursts: VecDeque<SyntheticRateLimitBurst>,
     pub(super) synthetic_rate_limit_until_ms: [u64; 2],
     pub(super) dust: Decimal,
     pub(super) last_primary: Option<NormalizedLegBook>,
@@ -90,7 +90,6 @@ impl<'a> SameKernelSession<'a> {
             .execution_latency
             .jitter_seed
             .map(|s| s ^ ((sym_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
-        let burst_len = cfg.execution_latency.synthetic_rate_limit_bursts.len();
         Ok(Self {
             cfg,
             clock,
@@ -122,7 +121,9 @@ impl<'a> SameKernelSession<'a> {
             },
             jitter_state,
             last_cancel_or_order_ms: None,
-            fired_config_bursts: vec![false; burst_len],
+            pending_bursts: SyntheticRateLimitBurst::scheduled(
+                &cfg.execution_latency.synthetic_rate_limit_bursts,
+            ),
             synthetic_rate_limit_until_ms: [0, 0],
             dust,
             last_primary: None,
@@ -474,12 +475,9 @@ impl<'a> SameKernelSession<'a> {
         self.clock.set_ms(now_ms);
         self.st.rate_limit_already_blocked_tick = false;
 
-        for b_idx in 0..self.fired_config_bursts.len() {
-            let burst = self.cfg.execution_latency.synthetic_rate_limit_bursts[b_idx];
-            if !self.fired_config_bursts[b_idx] && now_ms >= burst.trigger_at_ms {
-                self.fired_config_bursts[b_idx] = true;
-                self.trigger_rate_limit(burst.leg, now_ms, burst.retry_after_ms);
-            }
+        while let Some(burst) = SyntheticRateLimitBurst::next_due(&mut self.pending_bursts, now_ms)
+        {
+            self.trigger_rate_limit(burst);
         }
         let (in_warmup, in_drain) = (
             now_ms < self.cfg.window.eval_start_ms,

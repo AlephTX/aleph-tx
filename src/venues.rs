@@ -1,4 +1,7 @@
 //! Venue discovery and validation outside the fixed-size SHM matrix.
+mod aliases;
+use aliases::canonical_venue_id;
+
 use crate::strategy::cross_venue::{QuoteKind, VenueSnapshot};
 use crate::strategy::tail_risk::{
     StablecoinPegSample, TailRiskAction, TailRiskConfig, VenueMarginSnapshot, evaluate_tail_risk,
@@ -913,33 +916,6 @@ impl VenueRegistry {
         self.0.values()
     }
 
-    /// Register another verified HIP-3 namespace without allocating a SHM slot.
-    /// Aliases resolve to the same liquidity domain as the original book.
-    pub fn register_hip3(&mut self, id: &str, dex: &str) -> Result<()> {
-        let valid = |s: &str| {
-            !s.is_empty()
-                && s.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        };
-        ensure!(
-            valid(id) && valid(dex) && dex != "core",
-            "Invalid venue or deployer name"
-        );
-        ensure!(!self.0.contains_key(id), "Venue {id} is already registered");
-        self.0.insert(
-            id.into(),
-            Venue {
-                id: id.into(),
-                liquidity_domain: format!("hyperliquid:{dex}"),
-                risk_domain: "hyperliquid".into(),
-                hyperliquid_dex: Some(dex.into()),
-                order_support: OrderSupport::RestClient,
-                market_data: MarketDataSupport::LimitOrderBook,
-            },
-        );
-        Ok(())
-    }
-
     pub fn validate_snapshot(&self, snapshot: &VenueSnapshot) -> Result<&Venue> {
         let venue = self.get(&snapshot.venue)?;
         ensure!(
@@ -990,12 +966,7 @@ impl VenueRegistry {
     /// Look up a venue's onboarding profile by canonical ID, known alias,
     /// or registered HIP-3 liquidity domain (`OPT-01`).
     pub fn lookup_onboarding_profile(&self, venue_id: &str) -> Option<VenueOnboardingProfile> {
-        let canonical = match venue_id {
-            "lighter_core" => "lighter",
-            "lighter_rh" | "lighter-robinhood" => "lighter_robinhood",
-            "tradexyz" | "trade-xyz" => "trade_xyz",
-            other => other,
-        };
+        let canonical = canonical_venue_id(venue_id);
         let profiles = self.onboarding_profiles();
         if let Some(profile) = profiles.iter().find(|p| p.venue_id == canonical) {
             return Some(profile.clone());
@@ -1402,15 +1373,7 @@ pub fn audited_transport_profiles() -> Vec<VenueTransportProfile> {
 
 /// Look up a venue's transport profile by canonical ID or known alias.
 pub fn lookup_venue_transport_profile(venue_id: &str) -> Option<VenueTransportProfile> {
-    let canonical = match venue_id {
-        "lighter_core" | "lighter-core" => "lighter",
-        "lighter_rh" | "lighter-robinhood" => "lighter_robinhood",
-        "hl" => "hyperliquid",
-        "tradexyz" | "trade-xyz" | "xyz" => "trade_xyz",
-        "io" => "entropy",
-        "bp" => "backpack",
-        other => other,
-    };
+    let canonical = canonical_venue_id(venue_id);
     audited_transport_profiles()
         .into_iter()
         .find(|profile| profile.venue_id == canonical)

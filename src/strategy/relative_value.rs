@@ -258,9 +258,17 @@ impl MarketTerms {
     }
 
     fn min_base(&self, limit: Decimal) -> Decimal {
+        self.ceil_base_to_lot(
+            (self.min_contracts * self.base_per_contract).max(self.min_notional / limit),
+        )
+    }
+
+    fn min_base_without_notional(&self) -> Decimal {
+        self.ceil_base_to_lot((self.min_contracts * self.base_per_contract).max(self.base_step()))
+    }
+
+    fn ceil_base_to_lot(&self, minimum: Decimal) -> Decimal {
         let step = self.base_step();
-        // Align both exchange minimums to the native size lattice.
-        let minimum = (self.min_contracts * self.base_per_contract).max(self.min_notional / limit);
         let remainder = minimum % step;
         if remainder == Decimal::ZERO {
             minimum

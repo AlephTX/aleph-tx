@@ -23,6 +23,11 @@ from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
+if __package__:
+    from .evidence_decimal import format_decimal as _format_decimal, parse_decimal as _parse_decimal
+else:
+    from evidence_decimal import format_decimal as _format_decimal, parse_decimal as _parse_decimal
+
 SCHEMA_VERSION = "opt01_venue_spec_audit_v1"
 ACCOUNT_FEE_STATUS_UNKNOWN = "unknown_requires_account_evidence"
 NOT_EXPOSED_FEE_EVIDENCE: dict[str, str] = {
@@ -221,28 +226,6 @@ def _decode_json_bytes(raw_bytes: bytes, label: str) -> Any:
         return json.loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"invalid JSON payload for {label}: {exc}") from exc
-
-
-def _parse_decimal(raw: Any, field_name: str) -> Decimal:
-    if raw is None or isinstance(raw, bool):
-        raise ValueError(f"missing or invalid decimal for {field_name}")
-    try:
-        val = Decimal(str(raw).strip())
-    except (InvalidOperation, ValueError) as exc:
-        raise ValueError(f"invalid decimal {raw!r} for {field_name}") from exc
-    if not val.is_finite():
-        raise ValueError(f"non-finite decimal {raw!r} for {field_name}")
-    return val
-
-
-def _format_decimal(val: Decimal) -> str:
-    if val == 0:
-        return "0"
-    norm = val.normalize()
-    text = format(norm, "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    return text
 
 
 def _format_decimal_str(raw: Any, field_name: str, *, allow_zero: bool = False) -> str:

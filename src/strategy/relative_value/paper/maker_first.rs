@@ -1722,7 +1722,7 @@ fn cash(side: HedgeSide, notional: Decimal, fee_bps: Decimal) -> Decimal {
 
 fn min_order_base(terms: &MarketTerms, limit: Decimal, reduces_leg: bool) -> Decimal {
     if reduces_leg && terms.venue == "arcus" {
-        (terms.min_contracts * terms.base_per_contract).max(terms.base_step())
+        terms.min_base_without_notional()
     } else {
         terms.min_base(limit)
     }
@@ -1731,9 +1731,7 @@ fn min_order_base(terms: &MarketTerms, limit: Decimal, reduces_leg: bool) -> Dec
 fn min_reduce_ioc_base(terms: &MarketTerms, limit: Decimal) -> Decimal {
     match terms.venue.as_str() {
         "lighter" | "lighter_robinhood" | "trade_xyz" | "entropy" => terms.base_step(),
-        "arcus" | "extended" => {
-            (terms.min_contracts * terms.base_per_contract).max(terms.base_step())
-        }
+        "arcus" | "extended" => terms.min_base_without_notional(),
         _ => terms.min_base(limit),
     }
 }
@@ -5465,8 +5463,7 @@ impl Replay<'_> {
             let Ok(base) = floor_step(net.abs(), terms.base_step()) else {
                 return false;
             };
-            let min_contracts_base =
-                (terms.min_contracts * terms.base_per_contract).max(terms.base_step());
+            let min_contracts_base = terms.min_base_without_notional();
             if base < min_contracts_base {
                 return true;
             }
@@ -5499,9 +5496,7 @@ impl Replay<'_> {
                     .first()
                     .map(|top| min_reduce_ioc_base(terms, top.price))
             })
-            .unwrap_or_else(|| {
-                (terms.min_contracts * terms.base_per_contract).max(terms.base_step())
-            });
+            .unwrap_or_else(|| terms.min_base_without_notional());
         pos < min_reduce
     }
 
@@ -6549,6 +6544,24 @@ mod tests {
             order_latency: None,
             quant_alpha_v2: None,
         }
+    }
+
+    #[test]
+    fn reduce_only_minimums_are_executable_lots_for_both_order_types() {
+        let mut terms = config().pair.legs[0].clone();
+        terms.venue = "arcus".into();
+        terms.lot = d("2");
+        terms.base_per_contract = d("0.5");
+        terms.min_contracts = d("3");
+        terms.min_notional = d("5");
+        assert_eq!(min_order_base(&terms, Decimal::ONE, false), d("5"));
+        assert_eq!(min_order_base(&terms, Decimal::ONE, true), d("2"));
+        assert_eq!(min_reduce_ioc_base(&terms, Decimal::ONE), d("2"));
+        terms.venue = "extended".into();
+        assert_eq!(min_order_base(&terms, Decimal::ONE, true), d("5"));
+        assert_eq!(min_reduce_ioc_base(&terms, Decimal::ONE), d("2"));
+        terms.min_contracts = d("4");
+        assert_eq!(min_reduce_ioc_base(&terms, Decimal::ONE), d("2"));
     }
 
     fn d(value: &str) -> Decimal {

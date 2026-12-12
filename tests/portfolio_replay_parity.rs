@@ -248,6 +248,28 @@ fn assert_portfolio_parity(
         leg.peak_portfolio_gross_notional_usd,
         sk.peak_portfolio_gross_notional_usd
     );
+    for (metric, legacy, same) in [
+        (
+            "reserved gross",
+            leg.peak_portfolio_reserved_gross_notional_usd,
+            sk.peak_portfolio_reserved_gross_notional_usd,
+        ),
+        (
+            "entry reservation",
+            leg.peak_portfolio_entry_reserved_gross_notional_usd,
+            sk.peak_portfolio_entry_reserved_gross_notional_usd,
+        ),
+        (
+            "drawdown",
+            leg.max_portfolio_drawdown_usd,
+            sk.max_portfolio_drawdown_usd,
+        ),
+    ] {
+        assert!(
+            (legacy - same).abs() < 1e-6,
+            "{label} {metric}: {legacy} != {same}"
+        );
+    }
     for (l, s) in leg.symbols.iter().zip(sk.symbols.iter()) {
         assert_eq!(l.symbol, s.symbol);
         assert_eq!(
@@ -698,3 +720,6 @@ fn portfolio_shared_budget_cap_allocator_and_delayed_fills_match_legacy() {
     assert!(sk.total_exits_filled >= 1);
     assert!(sk.total_rate_limit_blocked_entries >= 2);
 }
+
+#[path = "portfolio_replay_parity/cooldown_clock.rs"]
+mod cooldown_clock;
