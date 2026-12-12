@@ -326,4 +326,29 @@ describe('OrderBookLadder', () => {
       vi.advanceTimersByTime(2000)
     })
   })
+
+  it('does not enter an infinite render loop or poison cumulative depth bars on NaN/non-finite level prices or sizes', () => {
+    const poisonedBook: DepthBook = {
+      ...LIGHTER_ETH_DEPTH,
+      bids: [
+        { price: Number.NaN, size: Number.NaN },
+        { price: 2999.5, size: 2.0 },
+      ],
+      asks: [
+        { price: 3000.5, size: -1.0 },
+        { price: 3001.0, size: Number.POSITIVE_INFINITY },
+        { price: 3001.5, size: 3.0 },
+      ],
+    }
+    const { rerender } = render(<OrderBookLadder depth={[poisonedBook]} streamMode="sse" />)
+    expect(screen.getByTestId('depth-ladder-grid')).toBeTruthy()
+    expect(screen.getByTestId('bid-price-1').textContent).toBe('—')
+    expect(screen.getByTestId('bid-size-1').textContent).toBe('—')
+    // Cumulative sizes stay finite (NaN / negative / Infinity coerced to 0 in cumulative sum).
+    expect(screen.getByTestId('bid-level-2').textContent).toContain('2')
+    expect(screen.getByTestId('ask-level-3').textContent).toContain('3')
+    // Re-rendering with the same non-finite snapshot remains reflexive without throwing.
+    rerender(<OrderBookLadder depth={[{ ...poisonedBook }]} streamMode="sse" />)
+    expect(screen.getByTestId('depth-ladder-grid')).toBeTruthy()
+  })
 })

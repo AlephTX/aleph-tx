@@ -21,19 +21,46 @@ const REST_STATE: BookStreamState = {
   lastTsMs: null,
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isValidMarketItem(value: unknown): value is Market {
+  return isRecord(value) && typeof value.venue === 'string' && typeof value.symbol === 'string'
+}
+
+function isValidLevelArray(value: unknown): boolean {
+  if (value === undefined) return true
+  if (!Array.isArray(value)) return false
+  return value.every((lvl) => isRecord(lvl))
+}
+
+function isValidDepthItem(value: unknown): value is DepthBook {
+  return (
+    isRecord(value) &&
+    typeof value.venue === 'string' &&
+    typeof value.symbol === 'string' &&
+    isValidLevelArray(value.bids) &&
+    isValidLevelArray(value.asks)
+  )
+}
+
 export function parseBookStreamFrame(raw: string): BookStreamFrame | null {
   try {
     const parsed: unknown = JSON.parse(raw)
-    if (!parsed || typeof parsed !== 'object') return null
-    const rec = parsed as Record<string, unknown>
-    if (!Array.isArray(rec.markets) || !Array.isArray(rec.depth)) return null
-    const seq = typeof rec.seq === 'number' && Number.isFinite(rec.seq) ? rec.seq : 0
-    const ts_ms = typeof rec.ts_ms === 'number' && Number.isFinite(rec.ts_ms) ? rec.ts_ms : 0
+    if (!isRecord(parsed)) return null
+    if (!Array.isArray(parsed.markets) || !Array.isArray(parsed.depth)) return null
+    if (!parsed.markets.every(isValidMarketItem) || !parsed.depth.every(isValidDepthItem)) {
+      return null
+    }
+    const seq = typeof parsed.seq === 'number' && Number.isFinite(parsed.seq) ? parsed.seq : 0
+    const ts_ms =
+      typeof parsed.ts_ms === 'number' && Number.isFinite(parsed.ts_ms) ? parsed.ts_ms : 0
     return {
       ts_ms,
       seq,
-      markets: rec.markets as Market[],
-      depth: rec.depth as DepthBook[],
+      markets: parsed.markets,
+      depth: parsed.depth,
     }
   } catch {
     return null
@@ -108,6 +135,7 @@ function createBookStreamStore(enabled: boolean): BookStreamStore {
 
       return () => {
         disposed = true
+        snapshot = REST_STATE
         source.removeEventListener('book', handleBook)
         source.onerror = null
         source.close()

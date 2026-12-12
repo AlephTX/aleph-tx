@@ -129,29 +129,61 @@ th[aria-sort] {
   color: var(--color-accent);
 }
 
-/* Sub-second LadderMotion DOM tick flashes (pure CSS transitions, zero canvas overhead). */
+/* Sub-second LadderMotion DOM tick flashes (pure CSS keyframes, zero canvas overhead). */
+@keyframes ladder-flash-up {
+  from {
+    background-color: color-mix(in oklab, var(--color-up) 24%, transparent);
+  }
+  to {
+    background-color: transparent;
+  }
+}
+
+@keyframes ladder-flash-down {
+  from {
+    background-color: color-mix(in oklab, var(--color-down) 24%, transparent);
+  }
+  to {
+    background-color: transparent;
+  }
+}
+
+@keyframes ladder-pulse-inc {
+  from {
+    background-color: color-mix(in oklab, var(--color-up) 18%, transparent);
+  }
+  to {
+    background-color: transparent;
+  }
+}
+
+@keyframes ladder-pulse-dec {
+  from {
+    background-color: color-mix(in oklab, var(--color-down) 18%, transparent);
+  }
+  to {
+    background-color: transparent;
+  }
+}
+
 .ladder-price-up {
-  background-color: color-mix(in oklab, var(--color-up) 24%, transparent);
   border-radius: 3px;
-  transition: background-color 1000ms ease-out;
+  animation: ladder-flash-up 1000ms ease-out forwards;
 }
 
 .ladder-price-down {
-  background-color: color-mix(in oklab, var(--color-down) 24%, transparent);
   border-radius: 3px;
-  transition: background-color 1000ms ease-out;
+  animation: ladder-flash-down 1000ms ease-out forwards;
 }
 
 .ladder-size-inc {
-  background-color: color-mix(in oklab, var(--color-up) 18%, transparent);
   border-radius: 3px;
-  transition: background-color 400ms ease-out;
+  animation: ladder-pulse-inc 400ms ease-out forwards;
 }
 
 .ladder-size-dec {
-  background-color: color-mix(in oklab, var(--color-down) 18%, transparent);
   border-radius: 3px;
-  transition: background-color 400ms ease-out;
+  animation: ladder-pulse-dec 400ms ease-out forwards;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -159,6 +191,6 @@ th[aria-sort] {
   .ladder-price-down,
   .ladder-size-inc,
   .ladder-size-dec {
-    transition: none;
+    animation: none;
   }
 }

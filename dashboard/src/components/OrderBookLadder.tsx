@@ -78,8 +78,13 @@ function snapshotsEqual(
     const ae = a[key]
     const be = b[key]
     if (!ae || !be) return false
-    if (!priceMatches(ae.price, be.price)) return false
-    if (Math.abs(ae.size - be.size) > 1e-12) return false
+    if (!Object.is(ae.price, be.price) && !priceMatches(ae.price, be.price)) return false
+    const sameSize =
+      Object.is(ae.size, be.size) ||
+      (Number.isFinite(ae.size) &&
+        Number.isFinite(be.size) &&
+        Math.abs(ae.size - be.size) <= 1e-12)
+    if (!sameSize) return false
   }
   return true
 }
@@ -126,12 +131,15 @@ function buildRows(
 ): LadderRow[] {
   let cumulative = 0
   return (levels ?? []).slice(0, 5).map((lvl, idx) => {
-    cumulative += lvl.size
-    const own = restingOrdersForSide(eligibleOrders, side, lvl.price)
+    const lvlPrice = lvl && typeof lvl.price === 'number' ? lvl.price : Number.NaN
+    const lvlSize = lvl && typeof lvl.size === 'number' ? lvl.size : Number.NaN
+    const safeSize = Number.isFinite(lvlSize) && lvlSize > 0 ? lvlSize : 0
+    cumulative += safeSize
+    const own = restingOrdersForSide(eligibleOrders, side, lvlPrice)
     return {
       level: idx + 1,
-      price: lvl.price,
-      size: lvl.size,
+      price: lvlPrice,
+      size: lvlSize,
       cumulative,
       ownSize: own.size,
       ownCount: own.count,

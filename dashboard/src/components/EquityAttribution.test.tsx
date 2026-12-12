@@ -52,7 +52,7 @@ describe('EquityAttribution', () => {
           equity_change_usd: 512.5,
           funding_usd: -0.25,
           transfers_usd: 0.0,
-          explained_pnl_usd: 12.5,
+          explained_pnl_usd: 12.25,
           unexplained_drift_usd: 500.25,
           drift_flag: 'transfer_or_funding_drift',
         }}
@@ -90,5 +90,20 @@ describe('EquityAttribution', () => {
     expect(screen.getByTestId('attr-equity_change').textContent).toContain('-$4.20')
     expect(screen.getByTestId('attr-explained').textContent).toContain('—')
     expect(screen.getByTestId('attr-drift').textContent).toContain('—')
+  })
+
+  it('guards prototype-key drift_flag and non-finite metric values without crashing', () => {
+    const malformed = {
+      ...ALIGNED_ATTR,
+      equity_change_usd: Number.NaN,
+      realized_pnl_usd: Number.POSITIVE_INFINITY,
+      drift_flag: 'toString',
+    } as unknown as EquityAttributionData
+
+    render(<EquityAttribution attribution={malformed} />)
+    const status = screen.getByTestId('equity-attribution-status')
+    expect(status.textContent).toBe('INCOMPLETE')
+    expect(screen.getByTestId('attr-equity_change').textContent).toContain('—')
+    expect(screen.getByTestId('attr-realized').textContent).toContain('—')
   })
 })

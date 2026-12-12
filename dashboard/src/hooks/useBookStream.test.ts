@@ -229,15 +229,54 @@ describe('useBookStream', () => {
     expect(second.closed).toBe(true)
   })
 
-  it('parseBookStreamFrame rejects invalid JSON and non-array shapes', () => {
+  it('parseBookStreamFrame rejects invalid JSON, non-array shapes, and malformed item elements', () => {
     expect(parseBookStreamFrame('')).toBeNull()
     expect(parseBookStreamFrame('123')).toBeNull()
+    expect(parseBookStreamFrame('[]')).toBeNull()
     expect(parseBookStreamFrame('{"markets":[]}')).toBeNull()
+    expect(parseBookStreamFrame('{"markets":[null],"depth":[]}')).toBeNull()
+    expect(parseBookStreamFrame('{"markets":[{"venue":123,"symbol":"ETH"}],"depth":[]}')).toBeNull()
+    expect(parseBookStreamFrame('{"markets":[],"depth":[null]}')).toBeNull()
+    expect(parseBookStreamFrame('{"markets":[],"depth":[{"venue":"Lighter"}]}')).toBeNull()
+    expect(
+      parseBookStreamFrame(
+        '{"markets":[],"depth":[{"venue":"Lighter","symbol":"ETH","bids":"bad"}]}',
+      ),
+    ).toBeNull()
+    expect(
+      parseBookStreamFrame(
+        '{"markets":[],"depth":[{"venue":"Lighter","symbol":"ETH","bids":[null]}]}',
+      ),
+    ).toBeNull()
     expect(parseBookStreamFrame('{"markets":[],"depth":[]}')).toEqual({
       ts_ms: 0,
       seq: 0,
       markets: [],
       depth: [],
     })
+  })
+
+  it('resets store snapshot to REST state on unmount/re-mount (StrictMode-safe)', () => {
+    const { result, unmount } = renderHook(() => useBookStream(true))
+    const first = MockEventSource.instances[0]!
+    act(() => {
+      first.emit(
+        'book',
+        JSON.stringify({
+          ts_ms: 1_796_525_002_000,
+          seq: 9,
+          markets: SAMPLE_MARKETS,
+          depth: SAMPLE_DEPTH,
+        }),
+      )
+    })
+    expect(result.current.mode).toBe('sse')
+    unmount()
+    expect(first.closed).toBe(true)
+
+    const { result: remounted } = renderHook(() => useBookStream(true))
+    expect(remounted.current.mode).toBe('rest')
+    expect(remounted.current.markets).toBeUndefined()
+    expect(remounted.current.depth).toBeUndefined()
   })
 })

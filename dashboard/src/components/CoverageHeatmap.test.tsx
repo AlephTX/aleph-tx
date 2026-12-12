@@ -143,8 +143,34 @@ describe('CoverageHeatmap', () => {
     )
 
     expect(screen.queryByTestId('coverage-heatmap-table')).toBeNull()
+    expect(screen.queryByTestId('coverage-scope-badge')).toBeNull()
+    expect(screen.getByTestId('coverage-scope-rejected').textContent).toBe('SCOPE REJECTED')
+    expect(screen.queryByText(/2026-12-12T04:00:00Z/)).toBeNull()
     expect(screen.getByTestId('coverage-guard-alert')).toBeTruthy()
     expect(screen.getByTestId('coverage-empty-state').textContent).toContain('拒绝渲染')
+  })
+
+  it('fails closed on null/malformed rows and separator-obfuscated holdout tokens (w_41, window-43, hold_out)', () => {
+    const malicious = {
+      scope: 'selection_dev_only',
+      sealed_holdout_excluded: true,
+      available: true,
+      rows: [
+        ...VALID_COVERAGE.rows,
+        null,
+        { window: 41, venue: 'lighter', stream: 'bbo_quotes', coverage_pct: 99, gap_count: 0, max_gap_ms: 0, row_count: 1, status: 'healthy' },
+        { window: 'w_41', venue: 'lighter', stream: 'bbo_quotes', coverage_pct: 99, gap_count: 0, max_gap_ms: 0, row_count: 1, status: 'healthy' },
+        { window: 'window-43', venue: 'lighter', stream: 'bbo_quotes', coverage_pct: 99, gap_count: 0, max_gap_ms: 0, row_count: 1, status: 'healthy' },
+        { window: 'hold_out_eval', venue: 'lighter', stream: 'bbo_quotes', coverage_pct: 99, gap_count: 0, max_gap_ms: 0, row_count: 1, status: 'healthy' },
+        { window: '   ', venue: 'lighter', stream: 'bbo_quotes', coverage_pct: 99, gap_count: 0, max_gap_ms: 0, row_count: 1, status: 'healthy' },
+      ],
+    } as unknown as CoverageResp
+
+    render(<CoverageHeatmap data={malicious} />)
+    expect(screen.getByTestId('coverage-guard-alert').textContent).toContain('6')
+    const table = screen.getByTestId('coverage-heatmap-table')
+    expect(within(table).queryByText(/w_41|window-43|hold_out/i)).toBeNull()
+    expect(screen.getByTestId('coverage-cell-lighter-bbo_quotes-w35')).toBeTruthy()
   })
 
   it('renders graceful empty state when available is false or rows is empty', () => {

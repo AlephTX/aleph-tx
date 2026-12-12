@@ -34,7 +34,9 @@ interface MetricCell {
 export function EquityAttribution({ attribution }: EquityAttributionProps) {
   if (!attribution) return null
 
-  const flag = FLAG_META[attribution.drift_flag] ?? FLAG_META.incomplete
+  const flag = Object.hasOwn(FLAG_META, attribution.drift_flag)
+    ? FLAG_META[attribution.drift_flag]
+    : FLAG_META.incomplete
   const isDrift = attribution.drift_flag === 'transfer_or_funding_drift'
 
   const metrics: MetricCell[] = [
@@ -70,12 +72,13 @@ export function EquityAttribution({ attribution }: EquityAttributionProps) {
         className="grid grid-cols-2 gap-2 px-4 py-2.5 sm:grid-cols-4 xl:grid-cols-8"
       >
         {metrics.map((m) => {
-          const formatted = signedUsd(m.value)
+          const val = typeof m.value === 'number' && Number.isFinite(m.value) ? m.value : null
+          const formatted = signedUsd(val)
           const valueCls = m.highlightDrift
             ? 'text-amber-300'
-            : m.value === null
+            : val === null
               ? 'text-muted'
-              : toneClass[tone(m.value)]
+              : toneClass[tone(val)]
           return (
             <div
               key={m.key}

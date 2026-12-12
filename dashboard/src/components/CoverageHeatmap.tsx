@@ -9,17 +9,30 @@ export interface CoverageHeatmapProps {
   error?: unknown
 }
 
-const FORBIDDEN_HOLD_OUT_RE = /w4[1-6]|holdout|sealed/i
+const FORBIDDEN_HOLD_OUT_RE = /w(?:indow)?[-_]?4[1-6]|hold[-_]?out|sealed|vault/i
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
 
 type CellStatus = 'healthy' | 'degraded' | 'missing'
 
-function isForbiddenRow(row: CoverageRow): boolean {
+function isValidNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function isForbiddenRow(row: unknown): boolean {
+  if (!row || typeof row !== 'object') return true
+  const rec = row as Record<string, unknown>
+  if (
+    !isValidNonEmptyString(rec.window) ||
+    !isValidNonEmptyString(rec.venue) ||
+    !isValidNonEmptyString(rec.stream)
+  ) {
+    return true
+  }
   return (
-    FORBIDDEN_HOLD_OUT_RE.test(row.window) ||
-    FORBIDDEN_HOLD_OUT_RE.test(row.venue) ||
-    FORBIDDEN_HOLD_OUT_RE.test(row.stream)
+    FORBIDDEN_HOLD_OUT_RE.test(rec.window) ||
+    FORBIDDEN_HOLD_OUT_RE.test(rec.venue) ||
+    FORBIDDEN_HOLD_OUT_RE.test(rec.stream)
   )
 }
 
@@ -96,17 +109,26 @@ export function CoverageHeatmap({ data, isLoading, error }: CoverageHeatmapProps
     <Card
       title="湖仓数据覆盖率热力图 (Venue × Window Coverage)"
       right={
-        <div className="flex flex-wrap items-center gap-2">
+        scopeValid ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              data-testid="coverage-scope-badge"
+              className="inline-flex items-center rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold tracking-wide text-emerald-300 ring-1 ring-inset ring-emerald-500/35"
+            >
+              selection_dev ONLY · W41–W43 SEALED
+            </span>
+            {data?.generated_at && (
+              <span className="num text-[11px] text-muted">更新于 {data.generated_at}</span>
+            )}
+          </div>
+        ) : (
           <span
-            data-testid="coverage-scope-badge"
-            className="inline-flex items-center rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold tracking-wide text-emerald-300 ring-1 ring-inset ring-emerald-500/35"
+            data-testid="coverage-scope-rejected"
+            className="inline-flex items-center rounded bg-rose-500/15 px-2 py-0.5 text-[11px] font-semibold tracking-wide text-rose-300 ring-1 ring-inset ring-rose-500/35"
           >
-            selection_dev ONLY · W41–W43 SEALED
+            SCOPE REJECTED
           </span>
-          {data?.generated_at && (
-            <span className="num text-[11px] text-muted">更新于 {data.generated_at}</span>
-          )}
-        </div>
+        )
       }
     >
       <ErrorNote error={error} />
