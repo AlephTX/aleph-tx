@@ -175,13 +175,57 @@ def simulate_shielded_maker_hedge(
     import numpy as np
 
     n = len(mk_bid)
+    hp = hd_trades if hd_trades is not None and len(hd_trades["ts"]) > 0 else None
+    if n == 0:
+        return {
+            "fills": 0,
+            "blocked_toxic": 0,
+            "unhedged_stale_skips": 0,
+            "maker_notional_usd": 0.0,
+            "pnl_usd": None,
+            "verified_terminal_pnl_usd": None,
+            "terminal_valuation_pnl_usd": None,
+            "entry_cash_net_fees_usd": 0.0,
+            "entry_fees_usd": 0.0,
+            "modeled_drain_fees_usd": None,
+            "terminal_maker_qty": 0.0,
+            "terminal_hedge_qty": 0.0,
+            "terminal_maker_bbo_age_ms": None,
+            "terminal_hedge_bbo_age_ms": None,
+            "terminal_drain_status": "unverified_invalid_quote",
+            "terminal_drain_verified": False,
+            "pnl_print_hedge_usd": None,
+            "hedge_print_checked": 0,
+            "mean_hedge_slip_bps": 0.0,
+        }
+    if mk_trades is None or len(mk_trades["ts"]) == 0:
+        idx_end = n - 1
+        return {
+            "fills": 0,
+            "blocked_toxic": 0,
+            "unhedged_stale_skips": 0,
+            "maker_notional_usd": 0.0,
+            "pnl_usd": 0.0,
+            "verified_terminal_pnl_usd": 0.0,
+            "terminal_valuation_pnl_usd": 0.0,
+            "entry_cash_net_fees_usd": 0.0,
+            "entry_fees_usd": 0.0,
+            "modeled_drain_fees_usd": 0.0,
+            "terminal_maker_qty": 0.0,
+            "terminal_hedge_qty": 0.0,
+            "terminal_maker_bbo_age_ms": int(mk_age[idx_end]) * STEP_MS,
+            "terminal_hedge_bbo_age_ms": int(hd_age[idx_end]) * STEP_MS,
+            "terminal_drain_status": "flat",
+            "terminal_drain_verified": True,
+            "pnl_print_hedge_usd": 0.0 if hp is not None else None,
+            "hedge_print_checked": 0,
+            "mean_hedge_slip_bps": 0.0,
+        }
     mk_mid = 0.5 * (mk_bid + mk_ask)
     hd_mid = 0.5 * (hd_bid + hd_ask)
     with np.errstate(invalid="ignore", divide="ignore"):
         b = np.log(mk_mid) - np.log(hd_mid)
     bbar = lg.ema_causal(b, alpha)
-    if mk_trades is None or len(mk_trades["ts"]) == 0:
-        return {"fills": 0, "blocked_toxic": 0, "unhedged_stale_skips": 0, "pnl_usd": 0.0, "pnl_print_hedge_usd": None}
 
     # Passive quote computed at index k (wall time t0 + (k+1)*STEP_MS) goes live after 40ms maker RTT.
     maker_delay_ms = rtt_ms
@@ -195,8 +239,6 @@ def simulate_shielded_maker_hedge(
     uniq, starts = np.unique(ks, return_index=True)
     ends = np.append(starts[1:], len(ks))
 
-    hp = hd_trades if hd_trades is not None and len(hd_trades["ts"]) > 0 else None
-
     pos_mk = 0.0
     pos_hd = 0.0
     cash = 0.0
@@ -209,12 +251,13 @@ def simulate_shielded_maker_hedge(
     print_delta = 0.0
     print_checked = 0
     last_k = warmup_steps + decision_steps
+    t_end_ms = t0_ms + n * STEP_MS
 
     def ref_idx_at(t_ms: int) -> int:
         idx = int((t_ms - t0_ms) // STEP_MS) - 1
         return min(max(idx, 0), n - 1)
 
-    for k, s, e in zip(uniq, starts, ends):
+    for k, s, e in zip(uniq, starts, ends, strict=True):
         if k < warmup_steps or k >= last_k or k >= n:
             continue
         if mk_age[k] > max_age_steps or hd_age[k] > max_age_steps:
@@ -251,7 +294,7 @@ def simulate_shielded_maker_hedge(
                     and ref_mid[i_end] > 0
                 ):
                     ref_ret_bps = (ref_mid[i_end] / ref_mid[i_start] - 1.0) * 1e4
-                    # Bid (side=+1) is toxic when ref dumps <= -shield_bps; Ask (side=-1) when ref spikes >= +shield_bps.
+                    # Bid (+1) is toxic when ref dumps <= -shield_bps; Ask (-1) when ref spikes >= +shield_bps.
                     if (side == 1 and ref_ret_bps <= -shield_bps) or (side == -1 and ref_ret_bps >= shield_bps):
                         blocked_toxic += 1
                         continue
@@ -259,7 +302,12 @@ def simulate_shielded_maker_hedge(
             if notional <= 0:
                 continue
             qty = notional / qp
-            j = min(max(int((tf + hedge_delay_ms - t0_ms) // STEP_MS) - 1, 0), n - 1)
+            t_h = tf + hedge_delay_ms
+            j_raw = int((t_h - t0_ms) // STEP_MS) - 1
+            if t_h > t_end_ms or j_raw >= n:
+                unhedged_stale_skips += 1
+                continue
+            j = max(j_raw, 0)
             if hd_age[j] > max_age_steps:
                 j_f = j
                 while j_f < n - 1 and hd_age[j_f] > max_age_steps and j_f - j < 1_200:
@@ -281,9 +329,9 @@ def simulate_shielded_maker_hedge(
                 fees += fill_notl * cross_stablecoin_bps * 1e-4
             hedge_slip.append(side * (h_px / h_ref - 1.0) * 1e4)
             if hp is not None:
-                t_h = tf + hedge_delay_ms
-                lo = int(np.searchsorted(hp["ts"], t_h, side="left"))
-                hi = int(np.searchsorted(hp["ts"], t_h + 1_000, side="left"))
+                t_exec_ms = max(t_h, t0_ms + (j + 1) * STEP_MS)
+                lo = int(np.searchsorted(hp["ts"], t_exec_ms, side="left"))
+                hi = int(np.searchsorted(hp["ts"], t_exec_ms + 1_000, side="left"))
                 if hi > lo:
                     m = hp["sgn"][lo:hi] == -side
                     if m.any():
@@ -295,25 +343,87 @@ def simulate_shielded_maker_hedge(
             else:
                 fills_ask += 1
 
+    eps = 1e-12
     idx_end = n - 1
-    drain_cash = drain_fees = 0.0
-    if pos_mk:
-        p = float(mk_bid[idx_end] if pos_mk > 0 else mk_ask[idx_end])
-        drain_cash += pos_mk * p
-        drain_fees += abs(pos_mk) * p * maker_taker_fee_bps * 1e-4
-    if pos_hd:
-        p = float(hd_bid[idx_end] if pos_hd > 0 else hd_ask[idx_end])
-        drain_cash += pos_hd * p
-        drain_fees += abs(pos_hd) * p * hedge_fee_bps * 1e-4
-    pnl = cash - fees + drain_cash - drain_fees
+    has_mk = abs(pos_mk) > eps
+    has_hd = abs(pos_hd) > eps
+    mk_bid_end = float(mk_bid[idx_end])
+    mk_ask_end = float(mk_ask[idx_end])
+    mk_age_end = int(mk_age[idx_end])
+    hd_bid_end = float(hd_bid[idx_end])
+    hd_ask_end = float(hd_ask[idx_end])
+    hd_age_end = int(hd_age[idx_end])
+    mk_valid_px = (
+        math.isfinite(mk_bid_end) and math.isfinite(mk_ask_end) and mk_bid_end > 0.0 and mk_ask_end > mk_bid_end
+    )
+    hd_valid_px = (
+        math.isfinite(hd_bid_end) and math.isfinite(hd_ask_end) and hd_bid_end > 0.0 and hd_ask_end > hd_bid_end
+    )
+    mk_fresh = 0 <= mk_age_end <= max_age_steps
+    hd_fresh = 0 <= hd_age_end <= max_age_steps
+    entry_cash_net_fees = cash - fees
+    cash_finite = math.isfinite(entry_cash_net_fees) and math.isfinite(fees)
+    if not cash_finite:
+        terminal_drain_status = "unverified_invalid_quote"
+        terminal_drain_verified = False
+    elif not has_mk and not has_hd:
+        terminal_drain_status = "flat"
+        terminal_drain_verified = True
+    elif (not has_mk or (mk_valid_px and mk_fresh)) and (not has_hd or (hd_valid_px and hd_fresh)):
+        terminal_drain_status = "verified"
+        terminal_drain_verified = True
+    elif (has_mk and not mk_valid_px) or (has_hd and not hd_valid_px):
+        terminal_drain_status = "unverified_invalid_quote"
+        terminal_drain_verified = False
+    else:
+        terminal_drain_status = "unverified_stale_quote"
+        terminal_drain_verified = False
+
+    can_value = cash_finite and (not has_mk or mk_valid_px) and (not has_hd or hd_valid_px)
+    if can_value:
+        drain_cash = 0.0
+        drain_fees: float | None = 0.0
+        if has_mk:
+            p = mk_bid_end if pos_mk > 0 else mk_ask_end
+            drain_cash += pos_mk * p
+            drain_fees += abs(pos_mk) * p * maker_taker_fee_bps * 1e-4
+        if has_hd:
+            p = hd_bid_end if pos_hd > 0 else hd_ask_end
+            drain_cash += pos_hd * p
+            drain_fees += abs(pos_hd) * p * hedge_fee_bps * 1e-4
+        valuation_pnl: float | None = entry_cash_net_fees + drain_cash - drain_fees
+    else:
+        drain_fees = None
+        valuation_pnl = None
+
+    if terminal_drain_verified and valuation_pnl is not None:
+        pnl_out: float | None = round(float(valuation_pnl), 4)
+        pnl_print_out: float | None = round(float(valuation_pnl + print_delta), 4) if hp is not None else None
+        verified_pnl_out: float | None = pnl_out
+    else:
+        pnl_out = None
+        pnl_print_out = None
+        verified_pnl_out = None
+
     fills = int(fills_bid + fills_ask)
     return {
         "fills": fills,
         "blocked_toxic": int(blocked_toxic),
         "unhedged_stale_skips": int(unhedged_stale_skips),
         "maker_notional_usd": round(float(mk_notional), 2),
-        "pnl_usd": round(float(pnl), 4),
-        "pnl_print_hedge_usd": round(float(pnl + print_delta), 4) if hp is not None else None,
+        "pnl_usd": pnl_out,
+        "verified_terminal_pnl_usd": verified_pnl_out,
+        "terminal_valuation_pnl_usd": round(float(valuation_pnl), 4) if valuation_pnl is not None else None,
+        "entry_cash_net_fees_usd": round(float(entry_cash_net_fees), 4) if cash_finite else None,
+        "entry_fees_usd": round(float(fees), 4) if math.isfinite(fees) else None,
+        "modeled_drain_fees_usd": round(float(drain_fees), 4) if drain_fees is not None else None,
+        "terminal_maker_qty": round(float(pos_mk), 8),
+        "terminal_hedge_qty": round(float(pos_hd), 8),
+        "terminal_maker_bbo_age_ms": mk_age_end * STEP_MS,
+        "terminal_hedge_bbo_age_ms": hd_age_end * STEP_MS,
+        "terminal_drain_status": terminal_drain_status,
+        "terminal_drain_verified": terminal_drain_verified,
+        "pnl_print_hedge_usd": pnl_print_out,
         "hedge_print_checked": int(print_checked),
         "mean_hedge_slip_bps": round(float(np.mean(hedge_slip)), 3) if hedge_slip else 0.0,
     }
@@ -405,26 +515,45 @@ def eval_pair_variant(
 COHORT_B_SELECTED_LABELS = ("lighter>arcus ETH", "lighter>arcus QQQ", "lighter>arcus NVDA")
 
 
+def _sum_opt(values: list[float | None], *, require_all: bool = True) -> float | None:
+    if not values:
+        return None
+    if require_all and any(v is None for v in values):
+        return None
+    present = [float(v) for v in values if v is not None]
+    return round(float(sum(present)), 2) if present else None
+
+
 def _summarize_cohort(records: list[dict[str, Any]], split_key: str) -> dict[str, Any]:
-    rows = [r[split_key] for r in records if r.get("status") == "evaluated" and r.get(split_key)]
-    rows = [x for x in rows if x.get("windows", 0) > 0]
-    if not rows:
+    eval_pairs = [
+        (r, r[split_key])
+        for r in records
+        if r.get("status") == "evaluated"
+        and r.get(split_key)
+        and r[split_key].get("windows", 0) > 0
+        and r[split_key].get("terminal_drain_verified", True)
+        and r[split_key].get("pnl_usd") is not None
+        and r[split_key].get("unshielded_pnl_usd") is not None
+    ]
+    if not eval_pairs:
         return {"pairs": 0, "windows": 0}
+    rows = [split for _, split in eval_pairs]
     pr = [x["print_hedge_pnl_usd"] for x in rows if x.get("print_hedge_pnl_usd") is not None]
     upr = [x["unshielded_print_hedge_pnl_usd"] for x in rows if x.get("unshielded_print_hedge_pnl_usd") is not None]
-    cs1 = [x["cross_stablecoin_1bp_pnl_usd"] for x in rows if x.get("cross_stablecoin_1bp_pnl_usd") is not None]
-    cs2 = [x["cross_stablecoin_2bp_pnl_usd"] for x in rows if x.get("cross_stablecoin_2bp_pnl_usd") is not None]
+    cs_rows = [split for rec, split in eval_pairs if rec.get("cross_stablecoin")]
+    cs1_vals = [x.get("cross_stablecoin_1bp_pnl_usd") for x in cs_rows]
+    cs2_vals = [x.get("cross_stablecoin_2bp_pnl_usd") for x in cs_rows]
     return {
         "pairs": len(rows),
-        "pnl_usd": round(float(sum(x["pnl_usd"] for x in rows)), 2),
-        "unshielded_pnl_usd": round(float(sum(x["unshielded_pnl_usd"] for x in rows)), 2),
+        "pnl_usd": _sum_opt([x.get("pnl_usd") for x in rows]),
+        "unshielded_pnl_usd": _sum_opt([x.get("unshielded_pnl_usd") for x in rows]),
         "print_hedge_pnl_usd": round(float(sum(pr)), 2) if pr else None,
         "unshielded_print_hedge_pnl_usd": round(float(sum(upr)), 2) if upr else None,
         "fills": int(sum(x["fills"] for x in rows)),
         "blocked_toxic": int(sum(x["blocked_toxic"] for x in rows)),
         "unhedged_stale_skips": int(sum(x.get("unhedged_stale_skips", 0) for x in rows)),
-        "cross_stablecoin_1bp_pnl_usd": round(float(sum(cs1)), 2) if cs1 else None,
-        "cross_stablecoin_2bp_pnl_usd": round(float(sum(cs2)), 2) if cs2 else None,
+        "cross_stablecoin_1bp_pnl_usd": _sum_opt(cs1_vals),
+        "cross_stablecoin_2bp_pnl_usd": _sum_opt(cs2_vals),
     }
 
 
@@ -447,7 +576,10 @@ def main() -> int:
 
     out: dict[str, Any] = {
         "schema": "track02_shielded_maker_hedge_v1",
-        "protocol": "W19 selects (e0, tau_s, shield_bps); frozen replay on W20-W24 holdout + W15-W18 regression (optional W25 separate)",
+        "protocol": (
+            "W19 selects (e0, tau_s, shield_bps); "
+            "frozen replay on W20-W24 holdout + W15-W18 regression (optional W25 separate)"
+        ),
         "max_window": int(args.max_window),
         "rwa_external_ref_mode": bool(args.rwa_external_ref),
         "variants_per_pair": len(E0_GRID) * len(TAU_GRID_S) * len(SHIELD_GRID_BPS),
@@ -480,23 +612,33 @@ def main() -> int:
                     r = eval_pair_variant(d19, pair, e0, tau, sh)
                     r.update({"e0_bps": e0, "tau_s": tau, "shield_bps": sh})
                     grid.append(r)
-        ok = [g for g in grid if g["fills"] >= MIN_FILLS_SEL and g["pnl_usd"] > 0]
+        ok = [
+            g
+            for g in grid
+            if g["fills"] >= MIN_FILLS_SEL
+            and g.get("terminal_drain_verified", True)
+            and g.get("pnl_usd") is not None
+            and g["pnl_usd"] > 0
+        ]
         rec["w19_grid"] = grid
-        rec["w19_best_unshielded"] = max(
-            [g for g in grid if g["shield_bps"] is None and g["fills"] >= 5],
-            key=lambda g: g["pnl_usd"],
-            default=None,
-        )
+        unsh_ok = [
+            g
+            for g in grid
+            if g["shield_bps"] is None
+            and g["fills"] >= 5
+            and g.get("terminal_drain_verified", True)
+            and g.get("pnl_usd") is not None
+        ]
+        rec["w19_best_unshielded"] = max(unsh_ok, key=lambda g: float(g["pnl_usd"]), default=None)
         if not ok:
             rec["status"] = "no_go_w19"
             out["pairs"].append(rec)
             del d19
             continue
-        best = max(ok, key=lambda g: g["pnl_usd"])
+        best = max(ok, key=lambda g: float(g["pnl_usd"]))
         fz = {"e0_bps": best["e0_bps"], "tau_s": best["tau_s"], "shield_bps": best["shield_bps"]}
         rec["frozen"] = fz
         rec["w19_best"] = best
-        best_unsh = rec["w19_best_unshielded"]
         del d19
 
         hold_rows, reg_rows, w25_rows = [], [], []
@@ -534,46 +676,103 @@ def main() -> int:
 
         def _agg(rows):
             if not rows:
-                return {"windows": 0}
+                return {"windows": 0, "terminal_drain_verified": True, "unverified_terminal_drain_windows": 0}
+            unverified_sh = sum(
+                1
+                for x in rows
+                if not x["shielded"].get("terminal_drain_verified", True) or x["shielded"].get("pnl_usd") is None
+            )
+            unverified_un = sum(
+                1
+                for x in rows
+                if not x["unshielded_same_params"].get("terminal_drain_verified", True)
+                or x["unshielded_same_params"].get("pnl_usd") is None
+            )
+            unverified_any = sum(
+                1
+                for x in rows
+                if not x["shielded"].get("terminal_drain_verified", True)
+                or x["shielded"].get("pnl_usd") is None
+                or not x["unshielded_same_params"].get("terminal_drain_verified", True)
+                or x["unshielded_same_params"].get("pnl_usd") is None
+            )
             pnls = [x["shielded"]["pnl_usd"] for x in rows]
             upnls = [x["unshielded_same_params"]["pnl_usd"] for x in rows]
-            pr_pnls = [x["shielded"]["pnl_print_hedge_usd"] for x in rows
-                       if x["shielded"]["pnl_print_hedge_usd"] is not None]
-            upr_pnls = [x["unshielded_same_params"]["pnl_print_hedge_usd"] for x in rows
-                        if x["unshielded_same_params"]["pnl_print_hedge_usd"] is not None]
+            all_sh_verified = unverified_sh == 0
+            all_un_verified = unverified_un == 0
+            all_verified = all_sh_verified and all_un_verified
+            pr_pnls = (
+                [
+                    x["shielded"]["pnl_print_hedge_usd"]
+                    for x in rows
+                    if x["shielded"]["pnl_print_hedge_usd"] is not None
+                ]
+                if all_sh_verified
+                else []
+            )
+            upr_pnls = (
+                [
+                    x["unshielded_same_params"]["pnl_print_hedge_usd"]
+                    for x in rows
+                    if x["unshielded_same_params"]["pnl_print_hedge_usd"] is not None
+                ]
+                if all_un_verified
+                else []
+            )
             sh_slips = [x["shielded"]["mean_hedge_slip_bps"] for x in rows if x["shielded"]["fills"] > 0]
-            un_slips = [x["unshielded_same_params"]["mean_hedge_slip_bps"] for x in rows
-                        if x["unshielded_same_params"]["fills"] > 0]
+            un_slips = [
+                x["unshielded_same_params"]["mean_hedge_slip_bps"]
+                for x in rows
+                if x["unshielded_same_params"]["fills"] > 0
+            ]
+            rtt80_pnls = [x["rtt80_pnl_usd"] for x in rows]
+            arcus_vals = (
+                [x["arcus_level0_2p25_pnl_usd"] for x in rows] if "arcus_level0_2p25_pnl_usd" in rows[0] else []
+            )
+            cs1_vals = (
+                [x["cross_stablecoin_1bp_pnl_usd"] for x in rows]
+                if "cross_stablecoin_1bp_pnl_usd" in rows[0]
+                else []
+            )
+            cs2_vals = (
+                [x["cross_stablecoin_2bp_pnl_usd"] for x in rows]
+                if "cross_stablecoin_2bp_pnl_usd" in rows[0]
+                else []
+            )
             return {
                 "windows": int(len(rows)),
-                "positive_windows": int(sum(1 for v in pnls if v > 0)),
-                "pnl_usd": round(float(sum(pnls)), 2),
-                "unshielded_pnl_usd": round(float(sum(upnls)), 2),
+                "terminal_drain_verified": all_verified,
+                "unverified_terminal_drain_windows": int(unverified_any),
+                "positive_windows": int(sum(1 for v in pnls if v is not None and v > 0)) if all_sh_verified else None,
+                "pnl_usd": _sum_opt(pnls),
+                "unshielded_pnl_usd": _sum_opt(upnls),
                 "print_hedge_pnl_usd": round(float(sum(pr_pnls)), 2) if pr_pnls else None,
                 "unshielded_print_hedge_pnl_usd": round(float(sum(upr_pnls)), 2) if upr_pnls else None,
                 "mean_hedge_slip_bps": round(float(sum(sh_slips) / len(sh_slips)), 3) if sh_slips else None,
                 "unshielded_mean_hedge_slip_bps": round(float(sum(un_slips) / len(un_slips)), 3) if un_slips else None,
-                "rtt80_pnl_usd": round(float(sum(x["rtt80_pnl_usd"] for x in rows)), 2),
+                "rtt80_pnl_usd": _sum_opt(rtt80_pnls),
                 "fills": int(sum(int(x["shielded"]["fills"]) for x in rows)),
                 "unshielded_fills": int(sum(int(x["unshielded_same_params"]["fills"]) for x in rows)),
                 "blocked_toxic": int(sum(int(x["shielded"]["blocked_toxic"]) for x in rows)),
                 "unhedged_stale_skips": int(sum(int(x["shielded"].get("unhedged_stale_skips", 0)) for x in rows)),
-                "arcus_level0_2p25_pnl_usd": round(
-                    float(sum(x["arcus_level0_2p25_pnl_usd"] for x in rows)), 2
-                ) if "arcus_level0_2p25_pnl_usd" in rows[0] else None,
-                "cross_stablecoin_1bp_pnl_usd": round(
-                    float(sum(x["cross_stablecoin_1bp_pnl_usd"] for x in rows)), 2
-                ) if "cross_stablecoin_1bp_pnl_usd" in rows[0] else None,
-                "cross_stablecoin_2bp_pnl_usd": round(
-                    float(sum(x["cross_stablecoin_2bp_pnl_usd"] for x in rows)), 2
-                ) if "cross_stablecoin_2bp_pnl_usd" in rows[0] else None,
+                "arcus_level0_2p25_pnl_usd": _sum_opt(arcus_vals),
+                "cross_stablecoin_1bp_pnl_usd": _sum_opt(cs1_vals),
+                "cross_stablecoin_2bp_pnl_usd": _sum_opt(cs2_vals),
             }
 
-        rec["status"] = "evaluated"
-        rec["w19_best_unshielded"] = best_unsh
-        rec["holdout_w20_w24"] = _agg(hold_rows)
-        rec["regression_w15_w18"] = _agg(reg_rows)
-        rec["holdout_w25_untouched"] = _agg(w25_rows) if w25_rows else None
+        hold_agg = _agg(hold_rows)
+        reg_agg = _agg(reg_rows)
+        w25_agg = _agg(w25_rows) if w25_rows else None
+        oos_terminal_verified = (
+            hold_agg["terminal_drain_verified"]
+            and reg_agg["terminal_drain_verified"]
+            and (w25_agg is None or w25_agg["terminal_drain_verified"])
+        )
+        rec["terminal_drain_verified"] = oos_terminal_verified
+        rec["status"] = "evaluated" if oos_terminal_verified else "evaluated_unverified_terminal_drain"
+        rec["holdout_w20_w24"] = hold_agg
+        rec["regression_w15_w18"] = reg_agg
+        rec["holdout_w25_untouched"] = w25_agg
         rec["per_window_holdout"] = hold_rows
         if w25_rows:
             rec["per_window_w25"] = w25_rows
@@ -589,18 +788,24 @@ def main() -> int:
         "cohort_a_full": {
             "holdout_w20_w24": _summarize_cohort(cohort_a, "holdout_w20_w24"),
             "regression_w15_w18": _summarize_cohort(cohort_a, "regression_w15_w18"),
-            "holdout_w25_untouched": _summarize_cohort(cohort_a, "holdout_w25_untouched") if args.max_window >= 25 else None,
+            "holdout_w25_untouched": (
+                _summarize_cohort(cohort_a, "holdout_w25_untouched") if args.max_window >= 25 else None
+            ),
         },
         "cohort_b_full": {
             "holdout_w20_w24": _summarize_cohort(cohort_b, "holdout_w20_w24"),
             "regression_w15_w18": _summarize_cohort(cohort_b, "regression_w15_w18"),
-            "holdout_w25_untouched": _summarize_cohort(cohort_b, "holdout_w25_untouched") if args.max_window >= 25 else None,
+            "holdout_w25_untouched": (
+                _summarize_cohort(cohort_b, "holdout_w25_untouched") if args.max_window >= 25 else None
+            ),
         },
         "cohort_b_selected_eth_qqq_nvda": {
             "labels": list(COHORT_B_SELECTED_LABELS),
             "holdout_w20_w24": _summarize_cohort(cohort_b_sel, "holdout_w20_w24"),
             "regression_w15_w18": _summarize_cohort(cohort_b_sel, "regression_w15_w18"),
-            "holdout_w25_untouched": _summarize_cohort(cohort_b_sel, "holdout_w25_untouched") if args.max_window >= 25 else None,
+            "holdout_w25_untouched": (
+                _summarize_cohort(cohort_b_sel, "holdout_w25_untouched") if args.max_window >= 25 else None
+            ),
         },
     }
 

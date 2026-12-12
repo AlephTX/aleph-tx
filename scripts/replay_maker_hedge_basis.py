@@ -116,14 +116,82 @@ def simulate_maker_hedge(
     import numpy as np
 
     n = len(mk_bid)
+    hp = hedge_prints if hedge_prints is not None and len(hedge_prints["ts"]) else None
+    if n == 0:
+        return {
+            "fills": 0,
+            "fills_bid": 0,
+            "fills_ask": 0,
+            "maker_notional_usd": 0.0,
+            "total_notional_usd": 0.0,
+            "pnl_usd": None,
+            "verified_terminal_pnl_usd": None,
+            "terminal_valuation_pnl_usd": None,
+            "entry_cash_net_fees_usd": 0.0,
+            "entry_fees_usd": 0.0,
+            "modeled_drain_fees_usd": None,
+            "mtm_before_drain_usd": None,
+            "drain_cost_usd": None,
+            "fees_usd": 0.0,
+            "pnl_bps_of_maker_notional": None,
+            "mean_entry_edge_vs_fair_bps": 0.0,
+            "mean_hedge_slip_bps": 0.0,
+            "max_abs_clips": 0.0,
+            "terminal_clips": None,
+            "terminal_maker_qty": 0.0,
+            "terminal_hedge_qty": 0.0,
+            "terminal_maker_bbo_age_ms": None,
+            "terminal_hedge_bbo_age_ms": None,
+            "terminal_drain_status": "unverified_invalid_quote",
+            "terminal_drain_verified": False,
+            "hedge_print_checked": 0,
+            "hedge_stale_book_events": 0,
+            "unhedged_fills": 0,
+            "unhedged_notional_usd": 0.0,
+            "hedge_complete": True,
+            "pnl_print_hedge_usd": None,
+        }
+    if trades is None or len(trades["ts"]) == 0:
+        idx_end = n - 1
+        return {
+            "fills": 0,
+            "fills_bid": 0,
+            "fills_ask": 0,
+            "maker_notional_usd": 0.0,
+            "total_notional_usd": 0.0,
+            "pnl_usd": 0.0,
+            "verified_terminal_pnl_usd": 0.0,
+            "terminal_valuation_pnl_usd": 0.0,
+            "entry_cash_net_fees_usd": 0.0,
+            "entry_fees_usd": 0.0,
+            "modeled_drain_fees_usd": 0.0,
+            "mtm_before_drain_usd": 0.0,
+            "drain_cost_usd": 0.0,
+            "fees_usd": 0.0,
+            "pnl_bps_of_maker_notional": 0.0,
+            "mean_entry_edge_vs_fair_bps": 0.0,
+            "mean_hedge_slip_bps": 0.0,
+            "max_abs_clips": 0.0,
+            "terminal_clips": 0.0,
+            "terminal_maker_qty": 0.0,
+            "terminal_hedge_qty": 0.0,
+            "terminal_maker_bbo_age_ms": int(mk_age[idx_end]) * STEP_MS,
+            "terminal_hedge_bbo_age_ms": int(hd_age[idx_end]) * STEP_MS,
+            "terminal_drain_status": "flat",
+            "terminal_drain_verified": True,
+            "hedge_print_checked": 0,
+            "hedge_stale_book_events": 0,
+            "unhedged_fills": 0,
+            "unhedged_notional_usd": 0.0,
+            "hedge_complete": True,
+            "pnl_print_hedge_usd": 0.0 if hp is not None else None,
+        }
+    res: dict[str, Any] = {"fills": 0}
     mk_mid = 0.5 * (mk_bid + mk_ask)
     hd_mid = 0.5 * (hd_bid + hd_ask)
     with np.errstate(invalid="ignore", divide="ignore"):
         b = np.log(mk_mid) - np.log(hd_mid)
     bbar = lg.ema_causal(b, alpha)
-    res: dict[str, Any] = {"fills": 0}
-    if trades is None or len(trades["ts"]) == 0:
-        return res
     # Quote computed at decision step k (time t0+(k+1)*step) is live in
     # [t0+(k+1)*step + delay, t0+(k+2)*step + delay)  ->  k = floor((ts-delay-t0)/step) - 1.
     ks = (trades["ts"] - maker_delay_ms - t0_ms) // STEP_MS - 1
@@ -147,10 +215,9 @@ def simulate_maker_hedge(
     unhedged_fills = 0
     unhedged_notional = 0.0
     print_checked = 0
-    hp = hedge_prints if hedge_prints is not None and len(hedge_prints["ts"]) else None
     last_k = warmup_steps + decision_steps
     t_end_ms = t0_ms + n * STEP_MS
-    for k, s, e in zip(uniq, starts, ends):
+    for k, s, e in zip(uniq, starts, ends, strict=True):
         if k < warmup_steps or k >= last_k or k >= n:
             continue
         if mk_age[k] > max_age_steps or hd_age[k] > max_age_steps:
@@ -247,19 +314,95 @@ def simulate_maker_hedge(
                     fills_ask += 1
                 max_q = max(max_q, abs(pos_mk * mk_mid[k] / clip_usd))
     # Terminal drain at end of data with takers on both legs.
+    eps = 1e-12
     idx_end = n - 1
-    mtm_pre = cash - fees + pos_mk * mk_mid[idx_end] + pos_hd * hd_mid[idx_end]
-    drain_cash = 0.0
-    drain_fees = 0.0
-    if pos_mk:
-        p = mk_bid[idx_end] if pos_mk > 0 else mk_ask[idx_end]
-        drain_cash += pos_mk * p
-        drain_fees += abs(pos_mk) * p * maker_taker_fee_bps * 1e-4
-    if pos_hd:
-        p = hd_bid[idx_end] if pos_hd > 0 else hd_ask[idx_end]
-        drain_cash += pos_hd * p
-        drain_fees += abs(pos_hd) * p * hedge_fee_bps * 1e-4
-    pnl = cash - fees + drain_cash - drain_fees
+    has_mk = abs(pos_mk) > eps
+    has_hd = abs(pos_hd) > eps
+    mk_bid_end = float(mk_bid[idx_end])
+    mk_ask_end = float(mk_ask[idx_end])
+    mk_mid_end = float(mk_mid[idx_end])
+    mk_age_end = int(mk_age[idx_end])
+    hd_bid_end = float(hd_bid[idx_end])
+    hd_ask_end = float(hd_ask[idx_end])
+    hd_mid_end = float(hd_mid[idx_end])
+    hd_age_end = int(hd_age[idx_end])
+    mk_valid_px = (
+        math.isfinite(mk_bid_end) and math.isfinite(mk_ask_end) and mk_bid_end > 0.0 and mk_ask_end > mk_bid_end
+    )
+    hd_valid_px = (
+        math.isfinite(hd_bid_end) and math.isfinite(hd_ask_end) and hd_bid_end > 0.0 and hd_ask_end > hd_bid_end
+    )
+    mk_fresh = 0 <= mk_age_end <= max_age_steps
+    hd_fresh = 0 <= hd_age_end <= max_age_steps
+    entry_cash_net_fees = cash - fees
+    cash_finite = math.isfinite(entry_cash_net_fees) and math.isfinite(fees)
+    if not cash_finite:
+        terminal_drain_status = "unverified_invalid_quote"
+        terminal_drain_verified = False
+    elif not has_mk and not has_hd:
+        terminal_drain_status = "flat"
+        terminal_drain_verified = True
+    elif (not has_mk or (mk_valid_px and mk_fresh)) and (not has_hd or (hd_valid_px and hd_fresh)):
+        terminal_drain_status = "verified"
+        terminal_drain_verified = True
+    elif (has_mk and not mk_valid_px) or (has_hd and not hd_valid_px):
+        terminal_drain_status = "unverified_invalid_quote"
+        terminal_drain_verified = False
+    else:
+        terminal_drain_status = "unverified_stale_quote"
+        terminal_drain_verified = False
+
+    can_value = cash_finite and (not has_mk or mk_valid_px) and (not has_hd or hd_valid_px)
+    if can_value:
+        mtm_pre: float | None = (
+            entry_cash_net_fees
+            + (pos_mk * mk_mid_end if has_mk else 0.0)
+            + (pos_hd * hd_mid_end if has_hd else 0.0)
+        )
+        drain_cash = 0.0
+        drain_fees: float | None = 0.0
+        if has_mk:
+            p = mk_bid_end if pos_mk > 0 else mk_ask_end
+            drain_cash += pos_mk * p
+            drain_fees += abs(pos_mk) * p * maker_taker_fee_bps * 1e-4
+        if has_hd:
+            p = hd_bid_end if pos_hd > 0 else hd_ask_end
+            drain_cash += pos_hd * p
+            drain_fees += abs(pos_hd) * p * hedge_fee_bps * 1e-4
+        valuation_pnl: float | None = entry_cash_net_fees + drain_cash - drain_fees
+        drain_cost: float | None = mtm_pre - valuation_pnl
+    else:
+        mtm_pre = None
+        drain_fees = None
+        valuation_pnl = None
+        drain_cost = None
+
+    if not has_mk:
+        terminal_clips: float | None = 0.0
+    elif mk_valid_px:
+        terminal_clips = round(pos_mk * mk_mid_end / clip_usd, 2)
+    else:
+        terminal_clips = None
+
+    if (
+        terminal_drain_verified
+        and valuation_pnl is not None
+        and mtm_pre is not None
+        and drain_cost is not None
+        and drain_fees is not None
+    ):
+        pnl_usd_out: float | None = round(valuation_pnl, 4)
+        total_fees_out = round(fees + drain_fees, 4)
+        pnl_bps_out: float | None = round(valuation_pnl / mk_notional * 1e4, 3) if mk_notional else 0.0
+        pnl_print_out: float | None = round(valuation_pnl + print_delta, 4) if hp is not None else None
+        verified_pnl_out: float | None = round(valuation_pnl, 4)
+    else:
+        pnl_usd_out = None
+        total_fees_out = round(fees, 4)
+        pnl_bps_out = None
+        pnl_print_out = None
+        verified_pnl_out = None
+
     total_notional = mk_notional + hd_notional
     fills = fills_bid + fills_ask
     res.update(
@@ -269,21 +412,32 @@ def simulate_maker_hedge(
             "fills_ask": fills_ask,
             "maker_notional_usd": round(mk_notional, 2),
             "total_notional_usd": round(total_notional, 2),
-            "pnl_usd": round(pnl, 4),
-            "mtm_before_drain_usd": round(mtm_pre, 4),
-            "drain_cost_usd": round(mtm_pre - pnl, 4),
-            "fees_usd": round(fees + drain_fees, 4),
-            "pnl_bps_of_maker_notional": round(pnl / mk_notional * 1e4, 3) if mk_notional else 0.0,
+            "pnl_usd": pnl_usd_out,
+            "verified_terminal_pnl_usd": verified_pnl_out,
+            "terminal_valuation_pnl_usd": round(valuation_pnl, 4) if valuation_pnl is not None else None,
+            "entry_cash_net_fees_usd": round(entry_cash_net_fees, 4) if cash_finite else None,
+            "entry_fees_usd": round(fees, 4) if math.isfinite(fees) else None,
+            "modeled_drain_fees_usd": round(drain_fees, 4) if drain_fees is not None else None,
+            "mtm_before_drain_usd": round(mtm_pre, 4) if mtm_pre is not None else None,
+            "drain_cost_usd": round(drain_cost, 4) if drain_cost is not None else None,
+            "fees_usd": total_fees_out if math.isfinite(fees) else None,
+            "pnl_bps_of_maker_notional": pnl_bps_out,
             "mean_entry_edge_vs_fair_bps": round(float(np.mean(edges)), 3) if edges else 0.0,
             "mean_hedge_slip_bps": round(float(np.mean(hedge_slip)), 3) if hedge_slip else 0.0,
             "max_abs_clips": round(max_q, 2),
-            "terminal_clips": round(pos_mk * mk_mid[idx_end] / clip_usd, 2),
+            "terminal_clips": terminal_clips,
+            "terminal_maker_qty": round(pos_mk, 8),
+            "terminal_hedge_qty": round(pos_hd, 8),
+            "terminal_maker_bbo_age_ms": mk_age_end * STEP_MS,
+            "terminal_hedge_bbo_age_ms": hd_age_end * STEP_MS,
+            "terminal_drain_status": terminal_drain_status,
+            "terminal_drain_verified": terminal_drain_verified,
             "hedge_print_checked": print_checked,
             "hedge_stale_book_events": hedge_stale,
             "unhedged_fills": unhedged_fills,
             "unhedged_notional_usd": round(unhedged_notional, 2),
             "hedge_complete": unhedged_fills == 0,
-            "pnl_print_hedge_usd": round(pnl + print_delta, 4) if hp is not None else None,
+            "pnl_print_hedge_usd": pnl_print_out,
         }
     )
     return res
@@ -353,9 +507,13 @@ def select_params(grid: list[dict[str, Any]]) -> dict[str, Any] | None:
     ok = [
         r
         for r in grid
-        if r["fills"] >= MIN_FILLS and r.get("pnl_usd", 0) > 0 and r.get("hedge_complete", True)
+        if r["fills"] >= MIN_FILLS
+        and r.get("pnl_usd") is not None
+        and r["pnl_usd"] > 0
+        and r.get("hedge_complete", True)
+        and r.get("terminal_drain_verified", True)
     ]
-    return max(ok, key=lambda r: r["pnl_usd"]) if ok else None
+    return max(ok, key=lambda r: float(r["pnl_usd"])) if ok else None
 
 
 def main() -> int:
@@ -403,7 +561,13 @@ def main() -> int:
                         r.update({"e0_bps": e0, "tau_s": tau, "improve": imp, "lead_beta": beta})
                         grid.append(r)
         rec["w19_positive_variants"] = sum(
-            1 for r in grid if r["fills"] >= MIN_FILLS and r.get("pnl_usd", 0) > 0 and r.get("hedge_complete", True)
+            1
+            for r in grid
+            if r["fills"] >= MIN_FILLS
+            and r.get("pnl_usd") is not None
+            and r["pnl_usd"] > 0
+            and r.get("hedge_complete", True)
+            and r.get("terminal_drain_verified", True)
         )
         chosen = select_params(grid)
         rec["w19_best"] = chosen
@@ -414,6 +578,9 @@ def main() -> int:
             "lead_beta",
             "fills",
             "pnl_usd",
+            "terminal_drain_status",
+            "terminal_drain_verified",
+            "terminal_valuation_pnl_usd",
             "maker_notional_usd",
             "unhedged_fills",
             "mean_hedge_slip_bps",
@@ -429,6 +596,7 @@ def main() -> int:
         rec["frozen_params"] = frozen
         oos_data_missing = False
         oos_complete = True
+        oos_terminal_verified = True
         for w in ("w24", "w23"):
             data = load_pair(con, args.lakehouse, w, pair)
             if data is None:
@@ -442,22 +610,42 @@ def main() -> int:
             r["max_gap_ms"] = data["max_gap_ms"]
             if not r.get("hedge_complete", True):
                 oos_complete = False
+            if not r.get("terminal_drain_verified", True):
+                oos_terminal_verified = False
             if "arcus" in (pair[0], pair[2]) and pair[4] == "rwa":
                 alt = run_variant(
                     data, pair, frozen["e0_bps"], frozen["tau_s"], frozen["improve"], frozen["lead_beta"],
                     arcus_taker_override=2.25
                 )
-                r["arcus_level0_2p25_hedge_complete"] = alt.get("hedge_complete", True)
-                r["arcus_level0_2p25"] = alt.get("pnl_usd") if alt.get("hedge_complete", True) else None
+                alt_hedge_ok = alt.get("hedge_complete", True)
+                alt_terminal_ok = alt.get("terminal_drain_verified", True)
+                r["arcus_level0_2p25_hedge_complete"] = alt_hedge_ok
+                r["arcus_level0_2p25_terminal_drain_verified"] = alt_terminal_ok
+                r["arcus_level0_2p25"] = alt.get("pnl_usd") if (alt_hedge_ok and alt_terminal_ok) else None
             rec[w] = r
         rec["oos_hedge_complete"] = oos_complete and not oos_data_missing
+        rec["oos_terminal_drain_verified"] = oos_terminal_verified and not oos_data_missing
         if oos_data_missing:
             rec["status"] = "missing_oos_data"
+        elif not oos_complete:
+            rec["status"] = "evaluated_unhedged_oos"
+        elif not oos_terminal_verified:
+            rec["status"] = "evaluated_unverified_terminal_drain"
         else:
-            rec["status"] = "evaluated" if oos_complete else "evaluated_unhedged_oos"
+            rec["status"] = "evaluated"
         out["pairs"].append(rec)
-        print(json.dumps({"pair": pair[5], "frozen": frozen, "w19": chosen.get("pnl_usd"),
-                          "w24": rec.get("w24", {}).get("pnl_usd"), "w23": rec.get("w23", {}).get("pnl_usd")}), flush=True)
+        print(
+            json.dumps(
+                {
+                    "pair": pair[5],
+                    "frozen": frozen,
+                    "w19": chosen.get("pnl_usd"),
+                    "w24": rec.get("w24", {}).get("pnl_usd"),
+                    "w23": rec.get("w23", {}).get("pnl_usd"),
+                }
+            ),
+            flush=True,
+        )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(out, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     return 0

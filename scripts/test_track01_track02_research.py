@@ -324,20 +324,41 @@ class MakerHedgeTests(unittest.TestCase):
         self.assertTrue(inside["hedge_complete"])
         self.assertEqual(inside["hedge_stale_book_events"], 1)
 
-        for unhedged in (outside, eof):
+        for name, unhedged in (("outside", outside), ("eof", eof)):
             self.assertEqual(unhedged["fills"], 2)
             self.assertEqual(unhedged["maker_notional_usd"], 990.0)
             self.assertEqual(unhedged["total_notional_usd"], 1490.0)
-            self.assertAlmostEqual(unhedged["pnl_usd"], -10.0, places=4)
             self.assertEqual(unhedged["unhedged_fills"], 1)
             self.assertEqual(unhedged["unhedged_notional_usd"], 495.0)
             self.assertFalse(unhedged["hedge_complete"])
             self.assertEqual(unhedged["hedge_stale_book_events"], 1)
+            self.assertAlmostEqual(unhedged["terminal_valuation_pnl_usd"], -10.0, places=4)
+            if name == "outside":
+                self.assertTrue(unhedged["terminal_drain_verified"])
+                self.assertEqual(unhedged["terminal_drain_status"], "verified")
+                self.assertAlmostEqual(unhedged["pnl_usd"], -10.0, places=4)
+                self.assertAlmostEqual(unhedged["verified_terminal_pnl_usd"], -10.0, places=4)
+            else:
+                self.assertFalse(unhedged["terminal_drain_verified"])
+                self.assertEqual(unhedged["terminal_drain_status"], "unverified_stale_quote")
+                self.assertIsNone(unhedged["pnl_usd"])
+                self.assertIsNone(unhedged["verified_terminal_pnl_usd"])
+                self.assertAlmostEqual(unhedged["entry_cash_net_fees_usd"], -490.0, places=4)
+                self.assertAlmostEqual(unhedged["terminal_maker_qty"], 10.0, places=6)
+                self.assertAlmostEqual(unhedged["terminal_hedge_qty"], -5.0, places=6)
+                self.assertEqual(unhedged["terminal_hedge_bbo_age_ms"], 200)
 
-        bad_best = {"fills": mh.MIN_FILLS, "pnl_usd": 50.0, "hedge_complete": False}
-        good_best = {"fills": mh.MIN_FILLS, "pnl_usd": 10.0, "hedge_complete": True}
-        self.assertEqual(mh.select_params([bad_best, good_best]), good_best)
-        self.assertIsNone(mh.select_params([bad_best]))
+        bad_best = {"fills": mh.MIN_FILLS, "pnl_usd": 50.0, "hedge_complete": False, "terminal_drain_verified": True}
+        stale_drain_best = {
+            "fills": mh.MIN_FILLS,
+            "pnl_usd": None,
+            "hedge_complete": True,
+            "terminal_drain_verified": False,
+            "terminal_valuation_pnl_usd": 50.0,
+        }
+        good_best = {"fills": mh.MIN_FILLS, "pnl_usd": 10.0, "hedge_complete": True, "terminal_drain_verified": True}
+        self.assertEqual(mh.select_params([bad_best, stale_drain_best, good_best]), good_best)
+        self.assertIsNone(mh.select_params([bad_best, stale_drain_best]))
 
     def test_hedge_arrival_after_recording_cutoff_stays_unhedged_even_when_last_bucket_fresh(self) -> None:
         maker_bid = np.array([100, 100, 100, 100, 100, 103, 103, 103], dtype=float)
@@ -440,6 +461,121 @@ class MakerHedgeTests(unittest.TestCase):
         # Must use 820 ms print (101.0 vs h_px 100.0 -> +1.0/unit = +4.95), NOT 450 ms (50.0).
         self.assertAlmostEqual(res["pnl_print_hedge_usd"] - res["pnl_usd"], 4.95, places=4)
 
+    def test_stale_and_invalid_terminal_quotes_fail_closed_while_flat_stays_verified(self) -> None:
+        steps = 10
+        mk_bid = np.full(steps, 100.0)
+        mk_ask = np.full(steps, 102.0)
+        mk_age = np.zeros(steps, dtype=int)
+        hd_bid = np.full(steps, 101.0)
+        hd_ask = np.full(steps, 101.2)
+        hd_age = np.zeros(steps, dtype=int)
+        trades = {
+            "ts": np.array([250], dtype=np.int64),
+            "px": np.array([99.0]),
+            "sz": np.array([10.0]),
+            "sgn": np.array([-1], dtype=np.int8),
+        }
+        hedge_prints = {
+            "ts": np.array([380], dtype=np.int64),
+            "px": np.array([101.5]),
+            "sgn": np.array([-1], dtype=np.int8),
+        }
+        kw = {
+            "t0_ms": 0,
+            "e0_bps": 0.0,
+            "alpha": 0.1,
+            "improve": False,
+            "tick": 0.01,
+            "maker_delay_ms": 40,
+            "hedge_delay_ms": 100,
+            "maker_fee_bps": 0.0,
+            "maker_taker_fee_bps": 0.0,
+            "hedge_fee_bps": 1.0,
+            "warmup_steps": 1,
+            "decision_steps": 3,
+            "max_age_steps": 1,
+            "clip_usd": 500.0,
+            "hedge_prints": hedge_prints,
+        }
+
+        # 1. Entry hedge succeeds, but terminal hedge quote is stale (age=3 > max_age_steps=1).
+        hd_age_stale = hd_age.copy()
+        hd_bid_stale = hd_bid.copy()
+        hd_ask_stale = hd_ask.copy()
+        hd_age_stale[-1] = 3
+        hd_bid_stale[-1] = 101.0
+        hd_ask_stale[-1] = 103.0
+        stale = mh.simulate_maker_hedge(
+            mk_bid, mk_ask, mk_age, hd_bid_stale, hd_ask_stale, hd_age_stale, trades, **kw
+        )
+        self.assertTrue(stale["hedge_complete"])
+        self.assertFalse(stale["terminal_drain_verified"])
+        self.assertEqual(stale["terminal_drain_status"], "unverified_stale_quote")
+        self.assertIsNone(stale["pnl_usd"])
+        self.assertIsNone(stale["verified_terminal_pnl_usd"])
+        self.assertIsNone(stale["pnl_bps_of_maker_notional"])
+        self.assertIsNone(stale["pnl_print_hedge_usd"])
+        self.assertEqual(stale["terminal_hedge_bbo_age_ms"], 300)
+        self.assertAlmostEqual(stale["terminal_maker_qty"], 5.0, places=6)
+        self.assertAlmostEqual(stale["terminal_hedge_qty"], -5.0, places=6)
+        # Entry cash: -5*100 + 5*101 - 5*101*1e-4 = +4.9495; drain valuation adds +5*100 - 5*103 - 5*103*1e-4 = -15.0515
+        self.assertAlmostEqual(stale["entry_cash_net_fees_usd"], 4.9495, places=4)
+        self.assertAlmostEqual(stale["terminal_valuation_pnl_usd"], -10.102, places=4)
+        json.dumps(stale, allow_nan=False)
+
+        # 2. Invalid (NaN) terminal quote fails closed without emitting NaN into JSON.
+        hd_bid_nan = hd_bid.copy()
+        hd_ask_nan = hd_ask.copy()
+        hd_bid_nan[-1] = float("nan")
+        hd_ask_nan[-1] = float("nan")
+        invalid = mh.simulate_maker_hedge(
+            mk_bid, mk_ask, mk_age, hd_bid_nan, hd_ask_nan, hd_age, trades, **kw
+        )
+        self.assertTrue(invalid["hedge_complete"])
+        self.assertFalse(invalid["terminal_drain_verified"])
+        self.assertEqual(invalid["terminal_drain_status"], "unverified_invalid_quote")
+        self.assertIsNone(invalid["pnl_usd"])
+        self.assertIsNone(invalid["verified_terminal_pnl_usd"])
+        self.assertIsNone(invalid["terminal_valuation_pnl_usd"])
+        self.assertIsNone(invalid["mtm_before_drain_usd"])
+        self.assertIsNone(invalid["drain_cost_usd"])
+        self.assertIsNone(invalid["modeled_drain_fees_usd"])
+        self.assertAlmostEqual(invalid["entry_cash_net_fees_usd"], 4.9495, places=4)
+        json.dumps(invalid, allow_nan=False)
+
+        # 3. Round-trip back to flat stays verified="flat" even if terminal quote is stale + NaN.
+        mk_bid_flat = mk_bid.copy()
+        mk_ask_flat = mk_ask.copy()
+        mk_bid_flat[2:] = 98.0
+        mk_ask_flat[2:] = 100.0
+        hd_bid_flat = hd_bid.copy()
+        hd_ask_flat = hd_ask.copy()
+        hd_bid_flat[2:] = 99.0
+        hd_ask_flat[2:] = 99.2
+        mk_bid_flat[-1] = float("nan")
+        mk_age_flat = mk_age.copy()
+        mk_age_flat[-1] = 99
+        hd_age_flat = hd_age.copy()
+        hd_age_flat[-1] = 99
+        trades_flat = {
+            "ts": np.array([250, 350], dtype=np.int64),
+            "px": np.array([99.0, 101.0]),
+            "sz": np.array([10.0, 10.0]),
+            "sgn": np.array([-1, 1], dtype=np.int8),
+        }
+        flat = mh.simulate_maker_hedge(
+            mk_bid_flat, mk_ask_flat, mk_age_flat, hd_bid_flat, hd_ask_flat, hd_age_flat, trades_flat, **kw
+        )
+        self.assertEqual(flat["fills"], 2)
+        self.assertTrue(flat["hedge_complete"])
+        self.assertTrue(flat["terminal_drain_verified"])
+        self.assertEqual(flat["terminal_drain_status"], "flat")
+        self.assertAlmostEqual(flat["terminal_maker_qty"], 0.0, places=8)
+        self.assertAlmostEqual(flat["terminal_hedge_qty"], 0.0, places=8)
+        self.assertAlmostEqual(flat["pnl_usd"], flat["entry_cash_net_fees_usd"], places=4)
+        self.assertAlmostEqual(flat["verified_terminal_pnl_usd"], flat["entry_cash_net_fees_usd"], places=4)
+        json.dumps(flat, allow_nan=False)
+
 
 class MakerHedgeReportTests(unittest.TestCase):
     def test_missing_out_of_sample_windows_are_not_reported_as_evaluated(self) -> None:
@@ -456,7 +592,12 @@ class MakerHedgeReportTests(unittest.TestCase):
                     patch.object(mh, "load_pair", side_effect=loaded),
                     patch.object(
                         mh, "run_variant",
-                        side_effect=lambda *args: {"fills": mh.MIN_FILLS, "pnl_usd": 1.0, "hedge_complete": True},
+                        side_effect=lambda *args: {
+                            "fills": mh.MIN_FILLS,
+                            "pnl_usd": 1.0,
+                            "hedge_complete": True,
+                            "terminal_drain_verified": True,
+                        },
                     ),
                     patch("builtins.print"),
                 ):
@@ -464,8 +605,79 @@ class MakerHedgeReportTests(unittest.TestCase):
                 record = json.loads(output.read_text())["pairs"][0]
                 self.assertEqual(record["status"], "missing_oos_data" if missing else "evaluated")
                 self.assertEqual(record["oos_hedge_complete"], not missing)
+                self.assertEqual(record["oos_terminal_drain_verified"], not missing)
                 for name in missing:
                     self.assertEqual(record[name], {"status": "missing"})
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_stale_terminal_drain_is_not_reported_as_evaluated_in_cli_report(self) -> None:
+        from types import SimpleNamespace
+
+        pair = next(entry for entry in mh.PAIRS if entry[5] == "arcus>lighter_rh QQQ")
+
+        def _make_window(*, count: int, stale_terminal_hedge: bool) -> dict:
+            steps = 9_101
+            mk_bid = np.full(steps, 100.0)
+            mk_ask = np.full(steps, 102.0)
+            mk_age = np.zeros(steps, dtype=int)
+            hd_bid = np.full(steps, 101.0)
+            hd_ask = np.full(steps, 101.1)
+            hd_age = np.zeros(steps, dtype=int)
+            if stale_terminal_hedge:
+                hd_age[-1] = 60  # 6,000 ms > MAX_AGE_MS (5,000 ms) at terminal step
+            times = np.arange(count, dtype=np.int64) * 100 + 900_150
+            buys = np.arange(count) % 2 == 0
+            return {
+                "mk": SimpleNamespace(bid=mk_bid, ask=mk_ask, age_steps=mk_age, cadence={}),
+                "hd": SimpleNamespace(bid=hd_bid, ask=hd_ask, age_steps=hd_age, cadence={}),
+                "trades": {
+                    "ts": times,
+                    "px": np.where(buys, 99.0, 103.0),
+                    "sz": np.full(count, 5.0),
+                    "sgn": np.where(buys, -1, 1),
+                },
+                "hedge_prints": None,
+                "cadence": {"maker": {}, "hedge": {}},
+                "t0": 0,
+                "tick": 0.01,
+                "continuous_10h": True,
+                "maker_prints": count,
+                "span_h": 10.0,
+                "max_gap_ms": {"maker": 100, "hedge": 100},
+            }
+
+        for stale_w24 in (True, False):
+            loaded = [
+                _make_window(count=24, stale_terminal_hedge=False),
+                _make_window(count=25, stale_terminal_hedge=stale_w24),
+                _make_window(count=24, stale_terminal_hedge=False),
+            ]
+            with self.subTest(stale_w24=stale_w24), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "report.json"
+                with (
+                    patch.object(sys, "argv", ["replay", "--output", str(output)]),
+                    patch.object(mh, "PAIRS", (pair,)),
+                    patch.object(mh.lg, "connect"),
+                    patch.object(mh, "load_pair", side_effect=loaded),
+                    patch("builtins.print"),
+                ):
+                    self.assertEqual(mh.main(), 0)
+                record = json.loads(output.read_text())["pairs"][0]
+                self.assertTrue(record["oos_hedge_complete"])
+                if stale_w24:
+                    self.assertEqual(record["status"], "evaluated_unverified_terminal_drain")
+                    self.assertFalse(record["oos_terminal_drain_verified"])
+                    self.assertIsNone(record["w24"]["pnl_usd"])
+                    self.assertEqual(record["w24"]["terminal_drain_status"], "unverified_stale_quote")
+                    self.assertIsNotNone(record["w24"]["terminal_valuation_pnl_usd"])
+                    self.assertFalse(record["w24"]["arcus_level0_2p25_terminal_drain_verified"])
+                    self.assertIsNone(record["w24"]["arcus_level0_2p25"])
+                else:
+                    self.assertEqual(record["status"], "evaluated")
+                    self.assertTrue(record["oos_terminal_drain_verified"])
+                    self.assertIsNotNone(record["w24"]["pnl_usd"])
+                    self.assertTrue(record["w24"]["arcus_level0_2p25_terminal_drain_verified"])
+                    self.assertIsNotNone(record["w24"]["arcus_level0_2p25"])
 
 
 class FundingCarryTests(unittest.TestCase):
@@ -527,8 +739,14 @@ class HybridAndShieldedTests(unittest.TestCase):
             alpha=0.05, delay_steps=3, taker_fee_bps=0.0, exit_mode="passive_static_touch",
             warmup_steps=10, decision_steps=n,
         )
+        empty_prints = {
+            "ts": np.array([]),
+            "sgn": np.array([]),
+            "px": np.array([]),
+            "sz": np.array([]),
+        }
         r_taker = hl.simulate_hybrid(
-            ref, bid, ask, bsz, asz, age, age, {"ts": np.array([]), "sgn": np.array([]), "px": np.array([]), "sz": np.array([])},
+            ref, bid, ask, bsz, asz, age, age, empty_prints,
             t0_ms=0, theta_bps=3.0, hold_steps=50, alpha=0.05, delay_steps=3, taker_fee_bps=0.0,
             exit_mode="taker_only", warmup_steps=10, decision_steps=n,
         )
@@ -680,12 +898,284 @@ class HybridAndShieldedTests(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            for w, cid in ((19, "tokyo-crypto-20261123T061504Z-w19"),
-                           (24, "tokyo-crypto-20261125T093007Z-w24"),
-                           (25, "tokyo-crypto-20261125T194507Z-w25")):
-                (root / "parquet/bbo_quotes/collector_region=tokyo/venue=lighter/utc_date=2026-11-25" / f"campaign_id={cid}").mkdir(parents=True, exist_ok=True)
+            for _w, cid in (
+                (19, "tokyo-crypto-20261123T061504Z-w19"),
+                (24, "tokyo-crypto-20261125T093007Z-w24"),
+                (25, "tokyo-crypto-20261125T194507Z-w25"),
+            ):
+                base = root / "parquet/bbo_quotes/collector_region=tokyo/venue=lighter/utc_date=2026-11-25"
+                (base / f"campaign_id={cid}").mkdir(parents=True, exist_ok=True)
             self.assertEqual(sorted(sm.discover_windows(root, "crypto", max_window=24).keys()), [19, 24])
             self.assertEqual(sorted(sm.discover_windows(root, "crypto", max_window=25).keys()), [19, 24, 25])
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_shielded_maker_cutoff_and_terminal_drain_fail_closed(self):
+        n = 30
+        mk_bid = np.full(n, 100.0)
+        mk_ask = np.full(n, 102.0)
+        hd_bid = np.full(n, 101.0)
+        hd_ask = np.full(n, 101.1)
+        ref_mid = np.full(n, 100.0)
+        z = np.zeros(n, int)
+        # n=30, STEP_MS=50 -> t_end_ms=1_500ms; k=22 is at [1150, 1200)+40=[1190, 1240).
+        # Trade at 1200ms has hedge time t_h = 1200 + 330 = 1530ms > t_end_ms (1500ms),
+        # so it must skip cleanly rather than clamping to the last fresh bucket n - 1.
+        cutoff_mt = {
+            "ts": np.array([1_200], dtype=np.int64),
+            "sgn": np.array([-1]),
+            "px": np.array([99.0]),
+            "sz": np.array([10.0]),
+        }
+        r_cut = sm.simulate_shielded_maker_hedge(
+            mk_bid, mk_ask, z, hd_bid, hd_ask, z, ref_mid, z, cutoff_mt, None,
+            t0_ms=0, e0_bps=2.0, alpha=0.1, tick=0.01, speedbump_ms=200, rtt_ms=40,
+            hedge_delay_ms=330, maker_taker_fee_bps=0.0, hedge_fee_bps=0.0, shield_bps=None,
+            warmup_steps=1, decision_steps=n, max_age_steps=5,
+        )
+        self.assertEqual(r_cut["fills"], 0)
+        self.assertEqual(r_cut["unhedged_stale_skips"], 1)
+        self.assertEqual(r_cut["terminal_drain_status"], "flat")
+        self.assertTrue(r_cut["terminal_drain_verified"])
+
+        # Hedged entry at ts=200ms (k=2, j=8) followed by stale terminal hedge quote.
+        mt = {
+            "ts": np.array([200], dtype=np.int64),
+            "sgn": np.array([-1]),
+            "px": np.array([99.0]),
+            "sz": np.array([12.0]),
+        }
+        hp = {
+            "ts": np.array([560], dtype=np.int64),
+            "sgn": np.array([-1]),
+            "px": np.array([101.5]),
+            "sz": np.array([5.0]),
+        }
+        hd_age_stale = z.copy()
+        hd_age_stale[-1] = 10  # 500ms > max_age_steps(5)*50=250ms
+        hd_ask_stale = hd_ask.copy()
+        hd_ask_stale[-1] = 103.0
+        r_stale = sm.simulate_shielded_maker_hedge(
+            mk_bid, mk_ask, z, hd_bid, hd_ask_stale, hd_age_stale, ref_mid, z, mt, hp,
+            t0_ms=0, e0_bps=2.0, alpha=0.1, tick=0.01, speedbump_ms=200, rtt_ms=40,
+            hedge_delay_ms=330, maker_taker_fee_bps=0.0, hedge_fee_bps=1.0, shield_bps=None,
+            warmup_steps=1, decision_steps=n, max_age_steps=5, clip_usd=500.0,
+        )
+        self.assertEqual(r_stale["fills"], 1)
+        self.assertFalse(r_stale["terminal_drain_verified"])
+        self.assertEqual(r_stale["terminal_drain_status"], "unverified_stale_quote")
+        self.assertIsNone(r_stale["pnl_usd"])
+        self.assertIsNone(r_stale["verified_terminal_pnl_usd"])
+        self.assertIsNone(r_stale["pnl_print_hedge_usd"])
+        self.assertEqual(r_stale["terminal_hedge_bbo_age_ms"], 500)
+        self.assertIsNotNone(r_stale["terminal_valuation_pnl_usd"])
+        self.assertAlmostEqual(r_stale["terminal_maker_qty"], 5.0, places=6)
+        self.assertAlmostEqual(r_stale["terminal_hedge_qty"], -5.0, places=6)
+        json.dumps(r_stale, allow_nan=False)
+
+        # Invalid NaN terminal hedge quote fails closed without NaN JSON leak.
+        hd_bid_nan = hd_bid.copy()
+        hd_ask_nan = hd_ask.copy()
+        hd_bid_nan[-1] = float("nan")
+        hd_ask_nan[-1] = float("nan")
+        r_nan = sm.simulate_shielded_maker_hedge(
+            mk_bid, mk_ask, z, hd_bid_nan, hd_ask_nan, z, ref_mid, z, mt, hp,
+            t0_ms=0, e0_bps=2.0, alpha=0.1, tick=0.01, speedbump_ms=200, rtt_ms=40,
+            hedge_delay_ms=330, maker_taker_fee_bps=0.0, hedge_fee_bps=1.0, shield_bps=None,
+            warmup_steps=1, decision_steps=n, max_age_steps=5, clip_usd=500.0,
+        )
+        self.assertFalse(r_nan["terminal_drain_verified"])
+        self.assertEqual(r_nan["terminal_drain_status"], "unverified_invalid_quote")
+        self.assertIsNone(r_nan["pnl_usd"])
+        self.assertIsNone(r_nan["terminal_valuation_pnl_usd"])
+        json.dumps(r_nan, allow_nan=False)
+
+        # Negative age sentinel fails closed (never treated as fresh).
+        hd_age_neg = z.copy()
+        hd_age_neg[-1] = -1
+        r_neg_age = sm.simulate_shielded_maker_hedge(
+            mk_bid, mk_ask, z, hd_bid, hd_ask, hd_age_neg, ref_mid, z, mt, hp,
+            t0_ms=0, e0_bps=2.0, alpha=0.1, tick=0.01, speedbump_ms=200, rtt_ms=40,
+            hedge_delay_ms=330, maker_taker_fee_bps=0.0, hedge_fee_bps=1.0, shield_bps=None,
+            warmup_steps=1, decision_steps=n, max_age_steps=5, clip_usd=500.0,
+        )
+        self.assertFalse(r_neg_age["terminal_drain_verified"])
+        self.assertEqual(r_neg_age["terminal_drain_status"], "unverified_stale_quote")
+        self.assertIsNone(r_neg_age["pnl_usd"])
+
+        # Empty BBO (n == 0) fails closed, while n > 0 with 0 trades returns full flat schema (pnl_usd == 0.0).
+        empty_f = np.array([], dtype=float)
+        empty_i = np.array([], dtype=int)
+        r_empty_sh = sm.simulate_shielded_maker_hedge(
+            empty_f, empty_f, empty_i, empty_f, empty_f, empty_i, empty_f, empty_i, None, None,
+            t0_ms=0, e0_bps=2.0, alpha=0.1, tick=0.01, speedbump_ms=200, rtt_ms=40,
+            hedge_delay_ms=330, maker_taker_fee_bps=0.0, hedge_fee_bps=1.0, shield_bps=None,
+            warmup_steps=1, decision_steps=0, max_age_steps=5,
+        )
+        self.assertFalse(r_empty_sh["terminal_drain_verified"])
+        self.assertEqual(r_empty_sh["terminal_drain_status"], "unverified_invalid_quote")
+        self.assertIsNone(r_empty_sh["pnl_usd"])
+
+        r_empty_mk = mh.simulate_maker_hedge(
+            empty_f, empty_f, empty_i, empty_f, empty_f, empty_i, None,
+            t0_ms=0, e0_bps=2.0, alpha=0.1, tick=0.01, improve=False,
+            maker_delay_ms=50, hedge_delay_ms=100,
+            maker_fee_bps=0.0, maker_taker_fee_bps=0.0, hedge_fee_bps=1.0,
+            warmup_steps=1, decision_steps=0, max_age_steps=5,
+        )
+        self.assertFalse(r_empty_mk["terminal_drain_verified"])
+        self.assertEqual(r_empty_mk["terminal_drain_status"], "unverified_invalid_quote")
+        self.assertIsNone(r_empty_mk["pnl_usd"])
+
+        r_zero_trades_mk = mh.simulate_maker_hedge(
+            mk_bid, mk_ask, z, hd_bid, hd_ask, z, None,
+            t0_ms=0, e0_bps=2.0, alpha=0.1, tick=0.01, improve=False,
+            maker_delay_ms=50, hedge_delay_ms=100,
+            maker_fee_bps=0.0, maker_taker_fee_bps=0.0, hedge_fee_bps=1.0,
+            warmup_steps=1, decision_steps=n, max_age_steps=5,
+        )
+        self.assertTrue(r_zero_trades_mk["terminal_drain_verified"])
+        self.assertEqual(r_zero_trades_mk["terminal_drain_status"], "flat")
+        self.assertEqual(r_zero_trades_mk["pnl_usd"], 0.0)
+        self.assertEqual(r_zero_trades_mk["unhedged_fills"], 0)
+        self.assertEqual(r_zero_trades_mk["fees_usd"], 0.0)
+
+        # Cohort cross-stablecoin sum must fail closed (None) if any evaluated cross-stablecoin pair is None.
+        cohort_rec = sm._summarize_cohort(
+            [
+                {
+                    "status": "evaluated",
+                    "cross_stablecoin": True,
+                    "holdout_w20_w24": {
+                        "windows": 1,
+                        "terminal_drain_verified": True,
+                        "pnl_usd": 10.0,
+                        "unshielded_pnl_usd": 8.0,
+                        "fills": 5,
+                        "blocked_toxic": 1,
+                        "cross_stablecoin_1bp_pnl_usd": 9.0,
+                        "cross_stablecoin_2bp_pnl_usd": 8.0,
+                    },
+                },
+                {
+                    "status": "evaluated",
+                    "cross_stablecoin": True,
+                    "holdout_w20_w24": {
+                        "windows": 1,
+                        "terminal_drain_verified": True,
+                        "pnl_usd": 5.0,
+                        "unshielded_pnl_usd": 4.0,
+                        "fills": 3,
+                        "blocked_toxic": 0,
+                        "cross_stablecoin_1bp_pnl_usd": None,
+                        "cross_stablecoin_2bp_pnl_usd": 4.0,
+                    },
+                },
+            ],
+            "holdout_w20_w24",
+        )
+        self.assertIsNone(cohort_rec["cross_stablecoin_1bp_pnl_usd"])
+        self.assertEqual(cohort_rec["cross_stablecoin_2bp_pnl_usd"], 12.0)
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_shielded_cli_report_fails_closed_on_unverified_terminal_drain(self):
+        from types import SimpleNamespace
+
+        pair = next(p for p in sm.ALL_PAIRS if p[8] == "lighter>arcus QQQ")
+        steps = 18_200
+
+        def _make_data(*, stale_terminal_hedge: bool) -> dict:
+            mk_bid = np.full(steps, 100.0)
+            mk_ask = np.full(steps, 102.0)
+            hd_bid = np.full(steps, 101.0)
+            hd_ask = np.full(steps, 101.1)
+            ref_mid = np.full(steps, 100.0)
+            z = np.zeros(steps, dtype=int)
+            hd_age = z.copy()
+            if stale_terminal_hedge:
+                hd_age[-1] = 120  # 6,000 ms > MAX_AGE_MS (5,000 ms)
+            times = np.arange(17, dtype=np.int64) * 200 + 900_250
+            bid_fills = np.arange(17) % 2 == 0
+            return {
+                "mk": SimpleNamespace(bid=mk_bid, ask=mk_ask, age_steps=z),
+                "hd": SimpleNamespace(bid=hd_bid, ask=hd_ask, age_steps=hd_age),
+                "ref": SimpleNamespace(mid=lambda: ref_mid, age_steps=z),
+                "mt": {
+                    "ts": times,
+                    "px": np.where(bid_fills, 99.0, 103.0),
+                    "sz": np.full(17, 12.0),
+                    "sgn": np.where(bid_fills, -1, 1).astype(np.int8),
+                },
+                "ht": None,
+                "t0": 0,
+                "tick": 0.01,
+            }
+
+        for case_name, stale_w21, stale_w25 in (
+            ("stale_w21", True, False),
+            ("stale_w25", False, True),
+            ("clean", False, False),
+        ):
+            windows = {
+                19: "tokyo-rwa-w19",
+                20: "tokyo-rwa-w20",
+                21: "tokyo-rwa-w21",
+                25: "tokyo-rwa-w25",
+            }
+            data_by_cid = {
+                "tokyo-rwa-w19": _make_data(stale_terminal_hedge=False),
+                "tokyo-rwa-w20": _make_data(stale_terminal_hedge=False),
+                "tokyo-rwa-w21": _make_data(stale_terminal_hedge=stale_w21),
+                "tokyo-rwa-w25": _make_data(stale_terminal_hedge=stale_w25),
+            }
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "shielded.json"
+                with (
+                    patch.object(sys, "argv", ["shielded", "--max-window", "25", "--output", str(output)]),
+                    patch.object(sm, "ALL_PAIRS", [pair]),
+                    patch.object(sm.lg, "connect", return_value=None),
+                    patch.object(
+                        sm,
+                        "discover_windows",
+                        side_effect=lambda _lh, dom, max_window=24, w=windows: w if dom == "rwa" else {},
+                    ),
+                    patch.object(
+                        sm,
+                        "load_pair_data",
+                        side_effect=lambda _con, _lh, cid, _p, _cache=None, d=data_by_cid: d[cid],
+                    ),
+                    patch("builtins.print"),
+                ):
+                    self.assertEqual(sm.main(), 0)
+                report = json.loads(output.read_text())
+                record = report["pairs"][0]
+                hold = record["holdout_w20_w24"]
+                w25 = record["holdout_w25_untouched"]
+                cohort_hold = report["summary"]["cohort_b_full"]["holdout_w20_w24"]
+                if stale_w21:
+                    self.assertEqual(record["status"], "evaluated_unverified_terminal_drain")
+                    self.assertFalse(record["terminal_drain_verified"])
+                    self.assertFalse(hold["terminal_drain_verified"])
+                    self.assertEqual(hold["unverified_terminal_drain_windows"], 1)
+                    self.assertIsNone(hold["pnl_usd"])
+                    self.assertIsNone(hold["arcus_level0_2p25_pnl_usd"])
+                    self.assertEqual(cohort_hold["pairs"], 0)
+                elif stale_w25:
+                    self.assertEqual(record["status"], "evaluated_unverified_terminal_drain")
+                    self.assertFalse(record["terminal_drain_verified"])
+                    self.assertTrue(hold["terminal_drain_verified"])
+                    self.assertFalse(w25["terminal_drain_verified"])
+                    self.assertEqual(w25["unverified_terminal_drain_windows"], 1)
+                    self.assertIsNone(w25["pnl_usd"])
+                    self.assertEqual(cohort_hold["pairs"], 0)
+                else:
+                    self.assertEqual(record["status"], "evaluated")
+                    self.assertTrue(record["terminal_drain_verified"])
+                    self.assertTrue(hold["terminal_drain_verified"])
+                    self.assertTrue(w25["terminal_drain_verified"])
+                    self.assertEqual(hold["unverified_terminal_drain_windows"], 0)
+                    self.assertGreater(hold["pnl_usd"], 0.0)
+                    self.assertGreater(hold["arcus_level0_2p25_pnl_usd"], 0.0)
+                    self.assertEqual(cohort_hold["pairs"], 1)
 
     @unittest.skipIf(np is None, "numpy not installed")
     def test_hybrid_taker_only_print_verified_matches_quant_mean(self):
@@ -733,7 +1223,7 @@ class HybridAndShieldedTests(unittest.TestCase):
         self.assertEqual(len(ext_pairs), len(sm.ALL_PAIRS))
         rwa_pairs = [p for p in ext_pairs if p[7] == "rwa"]
         self.assertGreater(len(rwa_pairs), 0)
-        for cohort, mv, mm, hv, hm, rv, rm, domain, label in rwa_pairs:
+        for _cohort, mv, _mm, hv, hm, rv, rm, _domain, label in rwa_pairs:
             self.assertNotEqual(rv, hv, f"{label}: ref_venue must differ from hd_venue")
             self.assertNotEqual(rv, mv, f"{label}: ref_venue must differ from mk_venue")
             self.assertFalse(rv == hv and rm == hm, f"{label}: shield_is_self_hedge_venue must be False")
